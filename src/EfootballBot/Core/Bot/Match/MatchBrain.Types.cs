@@ -88,6 +88,43 @@ public enum MatchScreen
     CampaignGridPage,
 }
 
+/// <summary>
+/// 界面枚举 → 日志里给人看的中文名。挂机日志是用户排障的第一现场，直接印 InMatch /
+/// HasConfirm 这种枚举名，等于让人回源码里对表；而且「界面：」这行正是判断卡在哪一屏的
+/// 唯一依据，写成人话才用得上。
+/// </summary>
+public static class MatchScreenNames
+{
+    public static string Describe(MatchScreen screen) => screen switch
+    {
+        MatchScreen.Unknown => "识别中",
+        MatchScreen.MainMenu => "主菜单",
+        MatchScreen.MatchHub => "比赛页",
+        MatchScreen.ItemList => "物品列表",
+        MatchScreen.HasConfirm => "确认/下一步页",
+        MatchScreen.LeaguePage => "联赛主页",
+        MatchScreen.InMatch => "比赛中",
+        MatchScreen.FullTime => "全场结束",
+        MatchScreen.PointsPage => "积分页",
+        MatchScreen.PurchaseDialog => "购买确认弹窗",
+        MatchScreen.DifficultyPage => "难度选择页",
+        MatchScreen.LeagueSquadPage => "首发站位页",
+        MatchScreen.KeyMatchDialog => "关键比赛弹窗",
+        MatchScreen.MatchStartPage => "开赛确认页",
+        MatchScreen.TitleScreen => "启动标题页",
+        MatchScreen.LeagueInfoPage => "联赛说明页",
+        MatchScreen.MatchPause => "比赛暂停菜单",
+        MatchScreen.BootSplash => "登录标题页",
+        MatchScreen.GachaPage => "抽卡页",
+        MatchScreen.PaymentConfirmDialog => "付款确认弹窗",
+        MatchScreen.NotLoggedIn => "未登录页",
+        MatchScreen.AnnouncementPage => "登录公告页",
+        MatchScreen.MatchHistory => "比赛历史页",
+        MatchScreen.CampaignGridPage => "活动奖励页",
+        _ => screen.ToString(),
+    };
+}
+
 public enum MatchActionKind
 {
     PadEnterMatch,

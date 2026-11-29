@@ -618,8 +618,21 @@ public sealed class WorkerHost : IDisposable
         var ring = _previewRing;
         if (ring is null) { frame = null!; return false; }
         try { return ring.TryReadLatest(out frame); }
-        catch { frame = null!; return false; } // 旧环刚被关闭/替换，迟到通知直接丢弃
+        catch (Exception ex)
+        {
+            // 旧环刚被关闭/替换时这里的异常是预期噪音，但如果每帧都抛（环被写坏了），
+            // 界面会一直空着而日志一句话都没有——30 秒节流记一次，够定位用。
+            long now = Environment.TickCount64;
+            if (now - Volatile.Read(ref _previewReadErrAt) > 30_000)
+            {
+                Volatile.Write(ref _previewReadErrAt, now);
+                EmitLog("Warn", $"读取预览帧失败：{ex.GetType().Name}: {ex.Message}");
+            }
+            frame = null!; return false;
+        }
     }
+
+    private long _previewReadErrAt;
 
     /// <summary>发送预览开关命令。用 start/stop 同级的写超时：自动开预览恰在开始挂机后，
     /// Worker 正忙着引擎启动（手柄接管/停靠，实测最长 20s+），5s 写超时会把「启动中」

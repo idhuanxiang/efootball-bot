@@ -495,7 +495,15 @@ public static class WorkerProgram
                 {
                     bool on = msg.On == true;
                     Volatile.Write(ref previewOn, on ? 1 : 0);
-                    if (on) StartPreviewLoop();
+                    if (on)
+                    {
+                        StartPreviewLoop();
+                        // 帧环名只在首次创建时发过一次。那条消息若丢了（GUI 刚重连、进程刚重启），
+                        // GUI 就永远打不开环：Worker 这边照常推帧，界面却一直空着。每次开预览
+                        // 补发一次名字，GUI 侧是幂等的（重新打开并换掉旧环）。
+                        if (Volatile.Read(ref previewRing) is { } ring)
+                            _ = SendAsync(PipeProtocol.EvPreviewRing(ring.Name));
+                    }
                     else StopPreviewLoop();
                     if (console) Console.WriteLine($"[Worker] 预览={(on ? "开" : "关")}");
                 }

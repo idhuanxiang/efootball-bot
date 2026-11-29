@@ -718,6 +718,11 @@ public partial class MainWindow
                 PixelFormats.Bgra32, null, frame.Bgra, frame.Width * 4);
             bmp.Freeze();
             Preview.Source = bmp;
+            if (!_previewFramesSeen)
+            {
+                _previewFramesSeen = true;
+                AppendLog($"[预览] 已收到画面帧（{frame.Width}×{frame.Height}），此后按帧流显示", LogLevel.Info);
+            }
         }
         catch { /* 帧损坏或控件已卸载：跳过这一帧 */ }
     }

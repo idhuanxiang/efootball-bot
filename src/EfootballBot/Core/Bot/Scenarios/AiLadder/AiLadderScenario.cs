@@ -479,7 +479,7 @@ public sealed class AiLadderScenario : IScenario
     private static string DescribeScreen(AlScreen al, WkScreen wk, MatchScreen ml) =>
         al != AlScreen.None ? $"AI天梯.{al}"
         : wk != WkScreen.None ? $"周活动.{wk}"
-        : ml.ToString();
+        : MatchScreenNames.Describe(ml);
     private void SetPhase(AlPhase phase)
     {
         _phase = phase;

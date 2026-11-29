@@ -32,16 +32,15 @@ public partial class MainWindow
         if (_previewBusy) return;
         if (!_previewOn)
         {
-            // 首选 DWM 零拷贝缩略图（任务栏悬停预览同一机制）：不经过 Worker 抓帧/PNG/管道，
-            // 帧率等于显示器刷新率、CPU≈0；注册失败（或 DWM 合成关闭）再退回原来的帧流预览。
-            if (TryStartDwmPreview())
-            {
-                ApplyPreviewOnUi();
-                return;
-            }
+            // DWM 零拷贝缩略图（任务栏悬停预览同一机制）：不经过 Worker 抓帧/PNG/管道，
+            // 帧率等于显示器刷新率、CPU≈0。但它只是「更省的那一路」，不再独占预览：
+            // 缩略图一旦被 DWM 判成无表面（停靠离屏、切显示器、独占全屏），界面上就只剩
+            // 一个空框——用户看到的是「一直在取游戏画面」。所以帧流照旧要开，做底图兜底。
+            bool dwm = TryStartDwmPreview();
             var host = GetOrCreateWorkerHost();
             if (!host.ScenarioRunning)
             {
+                if (dwm) { ApplyPreviewOnUi(); return; }   // 没挂机时只有 DWM 这一路可用
                 AppendLog("预览需要先开始挂机（Worker 未运行）。", LogLevel.Warn);
                 return;
             }
@@ -56,6 +55,7 @@ public partial class MainWindow
             catch (Exception ex)
             {
                 AppendLog($"预览启动失败：{ex.Message}", LogLevel.Error);
+                if (dwm) ApplyPreviewOnUi();   // 帧流没起来，缩略图这一路还能顶一阵
             }
             finally
             {
@@ -103,6 +103,7 @@ public partial class MainWindow
         _previewOn = true;
         _previewOnSince = DateTime.Now;
         _previewNoFrameWarnedAt = DateTime.MinValue;
+        _previewFramesSeen = false;
         BtnPreview.Content = "关闭预览";
         TxtPreviewHint.Text = "正在取游戏画面…";
         _previewTimer.Start();
@@ -117,11 +118,12 @@ public partial class MainWindow
     private DateTime _lastPreviewResend = DateTime.MinValue;
     private DateTime _previewOnSince = DateTime.MinValue;
     private DateTime _previewNoFrameWarnedAt = DateTime.MinValue;
+    /// <summary>本次预览是否已经显示过一帧（用于「已收到画面」只记一次，而不是每帧一条）。</summary>
+    private bool _previewFramesSeen;
 
     private void UpdatePreviewFrame()
     {
         if (!_previewOn) return;
-        if (_dwmPreview is not null) return; // DWM 路径不依赖 Worker 推帧，不参与看门狗重发
         if (_workerHost is not { ScenarioRunning: true }) return;
         if ((DateTime.Now - _lastPreviewAt).TotalSeconds > 4 &&
             (DateTime.Now - _lastPreviewResend).TotalSeconds > 4)
@@ -132,11 +134,15 @@ public partial class MainWindow
 
         // 开着却超过 20 秒一帧没到：重发也救不回来，多半是 Worker 侧根本没推（预览帧环
         // 创建失败、引擎没帧）。隔一分钟记一次，反馈日志里能看出是预览链断了，而不是没开。
+        // DWM 缩略图自己还能出画面时不算异常（两路并行，有一路通就行）。
+        bool dwmHealthy = _dwmPreview?.TryGetSourceSize(out _, out _) == true;
         var since = _lastPreviewAt > _previewOnSince ? _lastPreviewAt : _previewOnSince;
-        if ((DateTime.Now - since).TotalSeconds > 20 &&
+        if (!dwmHealthy &&
+            (DateTime.Now - since).TotalSeconds > 20 &&
             (DateTime.Now - _previewNoFrameWarnedAt).TotalMinutes >= 1)
         {
             _previewNoFrameWarnedAt = DateTime.Now;
+            TxtPreviewHint.Text = "已开启，但没收到画面帧（详见运行日志）";
             AppendLog("[预览] 已开启预览但 20 秒没有收到画面帧：Worker 没在推预览（预览帧环或引擎捕获异常）。持续无画面请生成反馈包。", LogLevel.Warn);
         }
     }
@@ -148,15 +154,14 @@ public partial class MainWindow
     private void AutoOpenPreview()
     {
         if (_previewOn) return;
-        // 先试 DWM 零拷贝路径：挂机时游戏窗口通常已停靠，若 DWM 无表面会自动回退帧流
-        if (TryStartDwmPreview())
-        {
-            ApplyPreviewOnUi();
-            return;
-        }
+        // DWM 能挂就挂（省 CPU），但帧流同时开：缩略图不可见时界面上还有底图，
+        // 而不是永远停在「正在取游戏画面」。
+        TryStartDwmPreview();
         _lastPreviewAt = DateTime.MinValue;
         _lastPreviewResend = DateTime.MinValue;
+        _previewFramesSeen = false;
         ApplyPreviewOnUi();
+        _ = SendPreviewOnQuietlyAsync();   // 立刻要一次，不等 4 秒看门狗
     }
 
     /// <summary>看门狗重发预览开启命令：失败静默，留给下一次 4 秒重试。
@@ -210,7 +215,7 @@ public partial class MainWindow
         _dwmPreview = pv;
         _dwmUnhealthyTicks = 0;
         _dwmHidden = false;
-        Preview.Source = null; // 让位：占位提示被缩略图覆盖，不必留旧帧
+        // 不清 Preview.Source：帧流在下层做底图，缩略图有画面就盖住它，没画面时界面不至于空着
         PreviewFrame.SizeChanged += OnDwmPreviewLayoutEvent;
         LocationChanged += OnDwmPreviewLayoutEvent;
         UpdateDwmPlacement();

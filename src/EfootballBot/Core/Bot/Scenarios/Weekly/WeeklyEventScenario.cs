@@ -120,6 +120,8 @@ public sealed partial class WeeklyEventScenario : IScenario
 
 
     private string _lastScreenName = "";
+    /// <summary>上一次写进日志的界面名（抖动时状态照常更新，只是不记）。</summary>
+    private string _lastLoggedScreenName = "";
 
     private int _streak;
 
@@ -232,9 +234,16 @@ public sealed partial class WeeklyEventScenario : IScenario
             _log($"[周活动] 球员满级提示（累计 {_engine.Stats.PlayersMaxed} 次）", LogLevel.Success);
             _engine.ReportMaxLevel("比赛中满级提示");
         }
-        string screenName = wk != WkScreen.None ? $"周活动.{wk}" : ml.ToString();
+        string screenName = wk != WkScreen.None ? $"周活动.{wk}" : MatchScreenNames.Describe(ml);
         if (screenName == _lastScreenName) _streak++;
-        else { _streak = 0; _lastScreenName = screenName; _log($"[周活动] 界面：{screenName}", LogLevel.Info); }
+        else { _streak = 0; _lastScreenName = screenName; }
+        // 同一界面连续两轮才记（与我的联赛同规则）：比赛中 InMatch/HasConfirm 一秒一翻时
+        // 逐次记录只会把日志刷成两行循环。
+        if (_streak >= 1 && _lastLoggedScreenName != screenName)
+        {
+            _lastLoggedScreenName = screenName;
+            _log($"[周活动] 界面：{screenName}", LogLevel.Info);
+        }
         // ---- 周活动菜单侧状态机：接管周活动界面与阶段内无特征界面 ----
         int? weeklyWait = await HandleWeeklyAsync(wk, ml, obs, ct);
         if (weeklyWait is not null) return weeklyWait.Value;

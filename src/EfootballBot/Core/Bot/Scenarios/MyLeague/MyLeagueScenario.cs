@@ -35,6 +35,11 @@ public class MyLeagueScenario : IScenario, IModuleLifecycle
     protected readonly Action<string, LogLevel> _log;
 
     private MatchScreen _lastScreen = MatchScreen.Unknown;
+    /// <summary>上一次写进日志的界面（与 _lastScreen 分开：抖动时状态照常更新，只是不记）。</summary>
+    private MatchScreen _lastLoggedScreen = MatchScreen.Unknown;
+    /// <summary>连续换屏次数与上次「识别抖动」提醒时间（60 秒节流）。</summary>
+    private int _screenFlipCount;
+    private DateTime _lastScreenFlipLogAt = DateTime.MinValue;
 
     private int _streak;
     /// <summary>流程帧记忆：给决策提供"最近见过什么界面"的时间上下文。</summary>
@@ -521,11 +526,27 @@ public class MyLeagueScenario : IScenario, IModuleLifecycle
         if (screen == _lastScreen)
         {
             _streak++;
+            if (_streak >= 2) _screenFlipCount = 0;   // 连稳三轮：抖动计数归零
         }
         else
         {
             _streak = 0;
             _lastScreen = screen;
+            // 界面每轮都在换 = 识别在抖（比赛中的 InMatch ↔ HasConfirm 最常见）。次数到了记一条，
+            // 否则日志里一片安静，反而看不出画面正在被反复判成两屏。
+            if (++_screenFlipCount >= 8 && (now - _lastScreenFlipLogAt).TotalSeconds > 60)
+            {
+                _screenFlipCount = 0;
+                _lastScreenFlipLogAt = now;
+                _log("[我的联赛] 界面在快速来回切换（识别抖动），已按当前判定的界面继续处理", LogLevel.Warn);
+            }
+        }
+        // 界面日志：同一界面连续两轮才落笔。比赛中 InMatch 与 HasConfirm 常常一秒一翻，
+        // 逐次记录会把日志刷成两行循环，真正有用的「进场 / 终场 / 卡在弹窗」反而被淹掉；
+        // 等一轮确认，真切换只是晚一拍（约 1 秒）。
+        if (_streak >= 1 && _lastLoggedScreen != screen)
+        {
+            _lastLoggedScreen = screen;
             _log($"[我的联赛] 界面：{DescribeScreen(screen)}", LogLevel.Info);
         }
         // 错误点标记：误入「我的联赛」说明页（光标停在 i 图标时按了 A）
@@ -957,7 +978,7 @@ public class MyLeagueScenario : IScenario, IModuleLifecycle
             ScreenProbe.CornerHasContent(obs.Frame),
             ScreenProbe.IsMostlyLightPage(obs.Frame));
     /// <summary>日志里的界面显示名（旧客户端子类把主页 Unknown 显示成旧客户端页签名，便于远程排障）。</summary>
-    protected virtual string DescribeScreen(MatchScreen screen) => screen.ToString();
+    protected virtual string DescribeScreen(MatchScreen screen) => MatchScreenNames.Describe(screen);
     /// <summary>
     /// 模块自有界面拦截：在共享决策（Decide/购买状态机/难度页）之前接管。
     /// 返回非 null = 本轮已处理（值为下一轮延时）；null = 交给共享流程。国际服无自有界面，恒 null。

@@ -222,24 +222,66 @@ public partial class MainWindow
         lock (_monitorEventsLock) return _monitorEvents.ToList();
     }
 
+    // 连续重复行合并：挂机时「手柄 A：右下角下一步：立刻点」这类行每秒一条，几分钟就把
+    // 面板刷满，真正有用的「进场 / 终场 / 卡住」被顶上去看不见。显示层把连续相同的行并成
+    // 「… ×12」并把时间戳更新为最后一次；文件日志不合并（排障要看完整时间序列）。
+    private const int LogMergeWindowSeconds = 4;
+    private string _logMergeKey = "";
+    private string _logMergeBody = "";
+    private int _logMergeCount;
+    private DateTime _logMergeAt = DateTime.MinValue;
+    private TextBlock? _logMergeBlock;
+    private Run? _logMergeTimeRun;
+    private Run? _logMergeBodyRun;
+
+    private void ResetLogMerge()
+    {
+        _logMergeBlock = null;
+        _logMergeKey = "";
+        _logMergeBody = "";
+        _logMergeCount = 0;
+    }
+
     private void AppendLogItem(string msg, LogLevel lv)
     {
         bool autoScroll = ShouldAutoScrollLogs();
-        TextBlock tb;
         var m = LogPrefixRegex.Match(msg);
-        if (m.Success)
+        string time = m.Success ? m.Groups["t"].Value : DateTime.Now.ToString("HH:mm:ss");
+        string tag = m.Success ? m.Groups["tag"].Value : "";
+        string body = m.Success ? m.Groups["rest"].Value : msg;
+
+        // 与上一条同级别、同文案、且在合并窗口内 → 只累加计数，不新增行
+        if (_logMergeBlock is not null
+            && _logMergeKey == $"{lv}|{tag}|{body}"
+            && (DateTime.Now - _logMergeAt).TotalSeconds <= LogMergeWindowSeconds
+            && LogList.Items.Contains(_logMergeBlock))
         {
-            tb = BuildLogLine(m.Groups["t"].Value, m.Groups["tag"].Value, m.Groups["rest"].Value, lv);
+            _logMergeAt = DateTime.Now;
+            _logMergeCount++;
+            if (_logMergeTimeRun is not null) _logMergeTimeRun.Text = $"[{time}] ";
+            if (_logMergeBodyRun is not null) _logMergeBodyRun.Text = $"{_logMergeBody}  ×{_logMergeCount}";
+            return;
         }
-        else
-        {
-            tb = new TextBlock { TextWrapping = TextWrapping.Wrap, LineHeight = 18 };
-            tb.Inlines.Add(new Run(msg) { Foreground = LevelBrush(lv) });
-        }
+
+        var tb = new TextBlock { TextWrapping = TextWrapping.Wrap, LineHeight = 18 };
+        var timeRun = new Run($"[{time}] ") { Foreground = BrushLogTime };
+        tb.Inlines.Add(timeRun);
+        if (!string.IsNullOrEmpty(tag))
+            tb.Inlines.Add(new Run($"{tag} ") { Foreground = BrushLogTag });
+        var bodyRun = new Run(body) { Foreground = LevelBrush(lv) };
+        tb.Inlines.Add(bodyRun);
 
         LogList.Items.Add(tb);
         while (LogList.Items.Count > 300) LogList.Items.RemoveAt(0);
         if (autoScroll) LogList.ScrollIntoView(tb);
+
+        _logMergeKey = $"{lv}|{tag}|{body}";
+        _logMergeBody = body;
+        _logMergeCount = 1;
+        _logMergeAt = DateTime.Now;
+        _logMergeBlock = tb;
+        _logMergeTimeRun = timeRun;
+        _logMergeBodyRun = bodyRun;
     }
 
     private void CmbRuntimeLogFilter_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -258,6 +300,7 @@ public partial class MainWindow
         (string Msg, LogLevel Lv)[] snapshot;
         lock (_logBuffer) snapshot = _logBuffer.ToArray();
         LogList.Items.Clear();
+        ResetLogMerge();
         foreach (var (msg, lv) in snapshot)
             if (PassesLogFilter(lv, _runtimeLogFilter))
                 AppendLogItem(msg, lv);
@@ -279,6 +322,7 @@ public partial class MainWindow
     {
         lock (_logBuffer) _logBuffer.Clear();
         LogList.Items.Clear();
+        ResetLogMerge();
     }
 
     private async void BtnCopyLog_Click(object sender, RoutedEventArgs e)
