@@ -2769,7 +2769,7 @@
                                       StrokeStartLineCap="Round"
                                       Data="M6 5 L29 28"/>
                             </Grid>
-                            <TextBlock Text="预览未开启" FontSize="11.5" Foreground="{DynamicResource TextMuted}"
+                            <TextBlock x:Name="TxtPreviewHint" Text="预览未开启" FontSize="11.5" Foreground="{DynamicResource TextMuted}"
                                        HorizontalAlignment="Center" Margin="0,7,0,0"/>
                         </StackPanel>
                         <!-- 当前画面状态芯片 -->

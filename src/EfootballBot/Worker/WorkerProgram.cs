@@ -99,6 +99,7 @@ public static class WorkerProgram
         Task? previewTask = null;
         UploadFrameRing? previewRing = null;   // 预览帧走共享内存，管道只传序号
         object previewRingGate = new();        // 串行化环创建：并发进来第二个会撞同名 MMF
+        long previewErrorLoggedAt = 0;         // 预览推帧异常的上报节流（30 秒一次）
         NamedPipeServerStream? pipe = null;
         CancellationTokenSource? readCts = null;
 
@@ -307,7 +308,19 @@ public static class WorkerProgram
                     {
                         break;
                     }
-                    catch { }
+                    catch (Exception ex)
+                    {
+                        // 预览只是旁路，出错绝不能影响挂机主循环；但也不能全静默——
+                        // 帧环写失败或帧尺寸异常会让预览一直黑着，日志里总得留下痕迹。
+                        long now = Environment.TickCount64;
+                        if (now - Volatile.Read(ref previewErrorLoggedAt) > 30_000)
+                        {
+                            Volatile.Write(ref previewErrorLoggedAt, now);
+                            FileLogger.Instance.Write(
+                                $"预览推帧失败：{ex.GetType().Name}: {ex.Message}", LogLevel.Warn);
+                        }
+                        try { await Task.Delay(500, ct); } catch { break; }
+                    }
                 }
             }, ct);
         }

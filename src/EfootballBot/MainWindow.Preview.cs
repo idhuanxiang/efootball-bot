@@ -36,9 +36,7 @@ public partial class MainWindow
             // 帧率等于显示器刷新率、CPU≈0；注册失败（或 DWM 合成关闭）再退回原来的帧流预览。
             if (TryStartDwmPreview())
             {
-                _previewOn = true;
-                BtnPreview.Content = "关闭预览";
-                _previewTimer.Start();
+                ApplyPreviewOnUi();
                 return;
             }
             var host = GetOrCreateWorkerHost();
@@ -53,9 +51,7 @@ public partial class MainWindow
             {
                 await host.SendPreviewAsync(true);
                 if (!ReferenceEquals(host, _workerHost) || !host.ScenarioRunning) return;
-                _previewTimer.Start();
-                _previewOn = true;
-                BtnPreview.Content = "关闭预览";
+                ApplyPreviewOnUi();
             }
             catch (Exception ex)
             {
@@ -95,7 +91,21 @@ public partial class MainWindow
         _previewTimer.Stop();
         _previewOn = false;
         Preview.Source = null;
+        TxtPreviewHint.Text = "预览未开启";
         BtnPreview.Content = "开启预览";
+    }
+
+    /// <summary>预览开关落到「开」时的界面状态：按钮、占位提示、看门狗定时器。
+    /// 占位提示区分「没开」与「开了但还没出帧」——以前两种情况都写「预览未开启」，
+    /// 开着却卡在等帧时用户会以为没开，去点按钮反而把预览关掉。</summary>
+    private void ApplyPreviewOnUi()
+    {
+        _previewOn = true;
+        _previewOnSince = DateTime.Now;
+        _previewNoFrameWarnedAt = DateTime.MinValue;
+        BtnPreview.Content = "关闭预览";
+        TxtPreviewHint.Text = "正在取游戏画面…";
+        _previewTimer.Start();
     }
 
     /// <summary>
@@ -105,6 +115,8 @@ public partial class MainWindow
     /// </summary>
     private DateTime _lastPreviewAt = DateTime.MinValue;
     private DateTime _lastPreviewResend = DateTime.MinValue;
+    private DateTime _previewOnSince = DateTime.MinValue;
+    private DateTime _previewNoFrameWarnedAt = DateTime.MinValue;
 
     private void UpdatePreviewFrame()
     {
@@ -116,6 +128,16 @@ public partial class MainWindow
         {
             _lastPreviewResend = DateTime.Now;
             _ = SendPreviewOnQuietlyAsync();
+        }
+
+        // 开着却超过 20 秒一帧没到：重发也救不回来，多半是 Worker 侧根本没推（预览帧环
+        // 创建失败、引擎没帧）。隔一分钟记一次，反馈日志里能看出是预览链断了，而不是没开。
+        var since = _lastPreviewAt > _previewOnSince ? _lastPreviewAt : _previewOnSince;
+        if ((DateTime.Now - since).TotalSeconds > 20 &&
+            (DateTime.Now - _previewNoFrameWarnedAt).TotalMinutes >= 1)
+        {
+            _previewNoFrameWarnedAt = DateTime.Now;
+            AppendLog("[预览] 已开启预览但 20 秒没有收到画面帧：Worker 没在推预览（预览帧环或引擎捕获异常）。持续无画面请生成反馈包。", LogLevel.Warn);
         }
     }
 
@@ -129,22 +151,19 @@ public partial class MainWindow
         // 先试 DWM 零拷贝路径：挂机时游戏窗口通常已停靠，若 DWM 无表面会自动回退帧流
         if (TryStartDwmPreview())
         {
-            _previewOn = true;
-            BtnPreview.Content = "关闭预览";
-            _previewTimer.Start();
+            ApplyPreviewOnUi();
             return;
         }
-        _previewOn = true;
         _lastPreviewAt = DateTime.MinValue;
         _lastPreviewResend = DateTime.MinValue;
-        BtnPreview.Content = "关闭预览";
-        _previewTimer.Start();
+        ApplyPreviewOnUi();
     }
 
-    /// <summary>看门狗重发预览开启命令：失败静默，留给下一次 4 秒重试。</summary>
+    /// <summary>看门狗重发预览开启命令：失败静默，留给下一次 4 秒重试。
+    /// 场景没在跑就不发——发给空闲的 Worker 只会让它在没有引擎的情况下空转取帧。</summary>
     private async Task SendPreviewOnQuietlyAsync()
     {
-        if (_workerHost is not { } host) return;
+        if (_workerHost is not { ScenarioRunning: true } host) return;
         try { await host.SendPreviewAsync(true); }
         catch { /* 启动期/暂停期发送失败属预期，下一拍重试 */ }
     }
@@ -213,17 +232,15 @@ public partial class MainWindow
     {
         if (_dwmPreview is null) return;
 
-        // 游戏进程退出/重启：旧句柄作废，直接放弃 DWM 路径
+        // 游戏窗口不可用（已退出 / 重建，或停靠后被缩到极小、客户区清零）：放弃 DWM 路径。
+        // 这里只回退帧流、不动预览开关——早先的实现在这里顺手把 _previewOn 置 false，
+        // 而触发点常出现在停靠瞬态、Worker 的 ScenarioRunning 恰好还没转 true，于是开关被
+        // 永久关掉，场景跑起来也没人再打开它，表现就是「比赛开始了，实时画面一直是关闭的」。
         if (!IsDwmSourceAlive(_dwmPreview.SourceHandle))
         {
-            AppendLog("[预览] 游戏窗口已关闭或重建，DWM 实时预览已自动回退到帧流", LogLevel.Info);
+            AppendLog("[预览] 游戏窗口当前不适用于 DWM 缩略图，实时画面回退为帧流预览", LogLevel.Info);
             StopDwmPreview();
-            if (_workerHost is null || !_workerHost.ScenarioRunning)
-            {
-                _previewOn = false;
-                _previewTimer.Stop();
-                BtnPreview.Content = "开启预览";
-            }
+            _ = SendPreviewOnQuietlyAsync(); // 帧流由看门狗周期重发，这里先推一次
             return;
         }
 
