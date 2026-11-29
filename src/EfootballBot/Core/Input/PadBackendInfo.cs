@@ -66,10 +66,12 @@ public static class PadBackendInfo
     public static bool RequiresSlotZero(PadBackendKind kind)
         => kind != PadBackendKind.XInputProxy;
 
-    /// <summary>连接失败时的回退顺序（请求的后端在首位；代理失败退 ViGEm）。</summary>
+    /// <summary>连接失败时的回退顺序。代理用户明确选了「不占设备」，代理没生效时绝不能
+    /// 偷偷换成 ViGEmBus——那会创建系统手柄、占玩家 1，正是用户要避开的「手柄占用」弹窗。
+    /// 失败的代理应当停机并说清楚「重启游戏后重试」或「手动切到 ViGEmBus」。</summary>
     public static PadBackendKind[] FallbackChain(PadBackendKind requested) => requested switch
     {
-        PadBackendKind.XInputProxy when ProxyBackendEnabled => [PadBackendKind.XInputProxy, PadBackendKind.Vigem],
+        PadBackendKind.XInputProxy when ProxyBackendEnabled => [PadBackendKind.XInputProxy],
         _ => [PadBackendKind.Vigem],
     };
 }

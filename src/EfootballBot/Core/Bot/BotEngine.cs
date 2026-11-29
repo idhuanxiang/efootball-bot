@@ -1144,49 +1144,24 @@ public sealed class BotEngine : IDisposable
                     LogLevel.Success);
                 if (!proxy.WaitForProxy(ProxyPad.DefaultProbeTimeoutMs))
                 {
-                    // 2026-11-19 反馈包 R4：代理没被游戏加载时只打一行 Warn 就继续跑，
-                    // 之后每一次按键都落空、画面停在同一个菜单页 —— 现场表现就是「挂机卡死」。
-                    // 现在：先把目录现状说清楚，再自动换回 ViGEmBus；换不上就停机并写错误。
+                    // 代理没被游戏加载时，旧实现会偷偷换成 ViGEmBus。用户明明选了「不占设备」，
+                    // 却被创建了一个占玩家 1 的系统手柄，还弹出「无法接管手柄 / 手柄占用」。
+                    // 现在严格尊重选择：说清怎么修，然后停机，绝不擅自占设备。
                     string? binDir = null;
                     try { binDir = GameSettingsLocator.LocateGameBinDir(); } catch { }
                     string where = binDir ?? "（未能定位游戏的 Binaries\\Win64 目录）";
-                    LogInternal(GameSettingsLocator.HasProxyDll(binDir)
-                            ? $"代理尚未被游戏读取：{where} 里已有 {GameSettingsLocator.ProxyDllName}，" +
-                              "但游戏没加载它（替换 DLL 后必须重启游戏才会生效）。"
-                            : $"代理尚未被游戏读取：{where} 里缺少 {GameSettingsLocator.ProxyDllName}。" +
-                              "设置 → 手柄与输入 → 投放代理到游戏目录 可一键投放。",
-                        LogLevel.Warn);
-
-                    LogInternal("尝试换回 ViGEmBus 虚拟手柄接管…", LogLevel.Warn);
+                    bool hasDll = GameSettingsLocator.HasProxyDll(binDir);
+                    string detail = hasDll
+                        ? $"{where} 里已有 {GameSettingsLocator.ProxyDllName}，但游戏没加载它——替换 DLL 后必须完全退出游戏再启动。"
+                        : $"{where} 里缺少 {GameSettingsLocator.ProxyDllName}——到 设置 → 手柄与输入 → 投放代理到游戏目录 一键投放，然后重启游戏。";
+                    string fail = "手柄接管失败：进程内代理未被当前游戏进程读取。" + detail +
+                        " 若确实需要占用手柄，请到 设置 → 手柄与输入 手动切换 ViGEmBus。" +
+                        " 本次挂机不启动；代理模式下不会自动创建虚拟手柄。";
+                    LogInternal(fail, LogLevel.Error);
+                    Stats.LastError = fail;
+                    EmitStats();
                     try { Pad360.Dispose(); } catch { }
-                    await EnsureVigemReadyAsync(); // 驱动缺失/需重启等异常直接透出真实原因，不被误判为物理手柄占用
-                    bool recovered = false;
-                    try
-                    {
-                        Pad360 = CreatePad(PadBackendKind.Vigem);
-                        Pad = new Pad(Pad360, _cfg.Timing);
-                        Pad360.Connect();
-                        recovered = true;
-                    }
-                    catch (Exception ex)
-                    {
-                        LogInternal("换回 ViGEmBus 失败：" + ex.Message, LogLevel.Error);
-                    }
-
-                    if (!recovered)
-                    {
-                        const string fail = "手柄接管失败：进程内代理未被游戏读取，换回 ViGEmBus 也连不上 —— " +
-                            "游戏现在收不到任何按键，本次挂机不启动（先修好手柄接管再开始）。";
-                        Stats.LastError = fail;
-                        EmitStats();
-                        try { Pad360.Dispose(); } catch { }
-                        throw new PadTakeoverBlockedException(PadTakeoverBlockedException.Code + " " + fail);
-                    }
-
-                    LogInternal("已改用 ViGEmBus 虚拟手柄接管（代理 DLL 可留待下次重启游戏后再生效）。", LogLevel.Warn);
-                    // 换回 ViGEm 后必须重新验证玩家 1 归属：代理模式下真实手柄没被禁用，
-                    // 换回虚拟手柄正好可能撞上真实手柄占着 slot0 的情况。
-                    await VerifyVirtualPadSlotAsync();
+                    throw new PadTakeoverBlockedException(PadTakeoverBlockedException.Code + " " + fail);
                 }
             }
             else if (Pad360 is DryRunPad { Kind: PadBackendKind.XInputProxy })

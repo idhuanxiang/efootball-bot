@@ -185,7 +185,8 @@ public class PadProxyTests
         {
             Assert.Contains(PadBackendKind.XInputProxy, PadBackendInfo.UiOrder);
             Assert.Equal(PadBackendKind.XInputProxy, PadBackendInfo.Normalize(PadBackendKind.XInputProxy));
-            Assert.Equal([PadBackendKind.XInputProxy, PadBackendKind.Vigem],
+            // 用户选了不占设备的代理，代理失败就停机，绝不回退成占 slot0 的 ViGEm
+            Assert.Equal([PadBackendKind.XInputProxy],
                 PadBackendInfo.FallbackChain(PadBackendKind.XInputProxy));
         }
         else
