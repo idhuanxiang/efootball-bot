@@ -70,7 +70,12 @@ internal static class MatchShared
         var words = ocr.MergedWords.Count > 0
             ? string.Join("|", ocr.MergedWords.Take(6).Select(w => w.Text))
             : "(无文字)";
-        log($"[{module}] 决策快照：{screen} streak={streak} 动作={action.Kind}:{action.Target} OCR[{words}]", LogLevel.Debug);
+        // Wait 没有目标文案，单看「动作=Wait:」等于没写原因；把等待时长带上，
+        // 回看日志时能区分「主动等节奏」和「卡住空转」。
+        string act = action.Kind == MatchActionKind.Wait && string.IsNullOrEmpty(action.Target)
+            ? $"Wait({action.WaitMs}ms)"
+            : $"{action.Kind}:{action.Target}";
+        log($"[{module}] 决策快照：{screen} streak={streak} 动作={act} OCR[{words}]", LogLevel.Debug);
     }
 }
 
