@@ -508,56 +508,6 @@
                                           Stretch="Uniform" VerticalAlignment="Center"/>
                                 </Grid>
                             </Border>
-                            <Border Style="{StaticResource HomeRow}" Tag="Logs"
-                                    MouseLeftButtonUp="BtnHomeTile_Click">
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="Auto"/>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                    </Grid.ColumnDefinitions>
-                                    <Border Width="32" Height="32" CornerRadius="8" Background="{DynamicResource AccentSoft}"
-                                            Margin="0,0,12,0" VerticalAlignment="Center">
-                                        <Path Style="{StaticResource IconPath}" HorizontalAlignment="Center"
-                                              Stroke="{DynamicResource AccentGlow}"
-                                              Data="M5.5 4h13v16h-13Z M9 8.5h6 M9 12h6 M9 15.5h4"/>
-                                    </Border>
-                                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                        <TextBlock Text="日志历史" FontSize="13" FontWeight="SemiBold"
-                                                   Foreground="{DynamicResource TextPrimary}"/>
-                                        <TextBlock Text="按日期与级别翻历史运行记录" FontSize="11.5"
-                                                   Margin="0,2,0,0" Foreground="{DynamicResource TextMuted}"/>
-                                    </StackPanel>
-                                    <Path Grid.Column="2" Data="M9 6l6 6-6 6" StrokeThickness="1.6"
-                                          Stroke="{DynamicResource TextMuted}" Width="12" Height="12"
-                                          Stretch="Uniform" VerticalAlignment="Center"/>
-                                </Grid>
-                            </Border>
-                            <Border Style="{StaticResource HomeRow}" Tag="Github"
-                                    MouseLeftButtonUp="BtnHomeTile_Click">
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="Auto"/>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                    </Grid.ColumnDefinitions>
-                                    <Border Width="32" Height="32" CornerRadius="8" Background="{DynamicResource AccentSoft}"
-                                            Margin="0,0,12,0" VerticalAlignment="Center">
-                                        <Path Style="{StaticResource IconPath}" HorizontalAlignment="Center"
-                                              Stroke="{DynamicResource AccentGlow}"
-                                              Data="M6.5 3.5v9a3.5 3.5 0 0 0 3.5 3.5h6 M6.5 3.5a2 2 0 1 1 .01 0Z M17.5 5.5a2 2 0 1 1 .01 0Z M17.5 16a2 2 0 1 1 .01 0Z M17.5 5.5v9"/>
-                                    </Border>
-                                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                        <TextBlock Text="GitHub 加速" FontSize="13" FontWeight="SemiBold"
-                                                   Foreground="{DynamicResource TextPrimary}"/>
-                                        <TextBlock Text="hosts 择优直连，下载与访问提速" FontSize="11.5"
-                                                   Margin="0,2,0,0" Foreground="{DynamicResource TextMuted}"/>
-                                    </StackPanel>
-                                    <Path Grid.Column="2" Data="M9 6l6 6-6 6" StrokeThickness="1.6"
-                                          Stroke="{DynamicResource TextMuted}" Width="12" Height="12"
-                                          Stretch="Uniform" VerticalAlignment="Center"/>
-                                </Grid>
-                            </Border>
                             <Border Style="{StaticResource HomeRow}" Tag="Settings"
                                     MouseLeftButtonUp="BtnHomeTile_Click">
                                 <Grid>
