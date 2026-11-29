@@ -34,7 +34,7 @@ jobs:
           # csproj 里有两条 <Version>（正式版 / 测试版各一条），且都带 Condition 属性。
           # 带属性的元素在 [xml] 里不会自动折成字符串——取到的是 XmlElement，-match 对
           # "System.Xml.XmlElement" 永远不匹配，于是「取第一个 x.y.z」实际一个都取不到。
-          # 先取 InnerText 再筛；用三段式把测试版的 1.0.1.1 排除在外。
+          # 先取 InnerText 再筛；用三段式把测试版的 1.0.2.1 排除在外。
           [xml]$xml = Get-Content -Raw 'src/EfootballBot/EfootballBot.csproj'
           $v = @($xml.Project.PropertyGroup.Version) |
                ForEach-Object { if ($_ -is [System.Xml.XmlElement]) { $_.InnerText } else { $_ } } |
