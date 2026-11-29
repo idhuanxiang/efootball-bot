@@ -2892,7 +2892,7 @@
                         <StackPanel Orientation="Horizontal" Grid.Column="2" VerticalAlignment="Center">
                             <ComboBox x:Name="CmbRuntimeLogFilter" Width="104" FontSize="11.5" Height="26" MinHeight="26"
                                       VerticalAlignment="Center" SelectedIndex="0"
-                                      ToolTip="应用内日志显示过滤（文件日志始终全量；仅关键流程含里程碑与提醒/报错）"
+                                      ToolTip="面板显示过滤：关键流程 = 界面切换、开赛终场、引擎启停 + 提醒与报错（文件日志始终全量）"
                                       SelectionChanged="CmbRuntimeLogFilter_SelectionChanged">
                                 <ComboBoxItem Content="全部"/>
                                 <ComboBoxItem Content="仅关键流程"/>
@@ -2908,36 +2908,54 @@
                         </StackPanel>
                     </Grid>
                     <Border Grid.Row="1" Style="{StaticResource Inset}" Margin="0,9,0,0" Padding="4,4">
-                        <ListBox x:Name="LogList" Background="Transparent" BorderThickness="0"
-                                 Margin="2" FontFamily="{StaticResource NumberFont}" FontSize="11.5"
-                                 MouseDoubleClick="LogList_MouseDoubleClick"
-                                 ScrollViewer.VerticalScrollBarVisibility="Auto"
-                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled">
-                            <ListBox.ItemContainerStyle>
-                                <Style TargetType="ListBoxItem">
-                                    <Setter Property="Padding" Value="6,2"/>
-                                    <Setter Property="Background" Value="Transparent"/>
-                                    <Setter Property="Template">
-                                        <Setter.Value>
-                                            <ControlTemplate TargetType="ListBoxItem">
-                                                <Border x:Name="bd" Background="{TemplateBinding Background}"
-                                                        CornerRadius="4" Padding="{TemplateBinding Padding}">
-                                                    <ContentPresenter/>
-                                                </Border>
-                                                <ControlTemplate.Triggers>
-                                                    <Trigger Property="IsMouseOver" Value="True">
-                                                        <Setter TargetName="bd" Property="Background" Value="{DynamicResource HoverOverlay}"/>
-                                                    </Trigger>
-                                                    <Trigger Property="IsSelected" Value="True">
-                                                        <Setter TargetName="bd" Property="Background" Value="{DynamicResource AccentLight}"/>
-                                                    </Trigger>
-                                                </ControlTemplate.Triggers>
-                                            </ControlTemplate>
-                                        </Setter.Value>
-                                    </Setter>
-                                </Style>
-                            </ListBox.ItemContainerStyle>
-                        </ListBox>
+                        <Grid>
+                            <ListBox x:Name="LogList" Background="Transparent" BorderThickness="0"
+                                     Margin="2" FontFamily="{StaticResource NumberFont}" FontSize="11.5"
+                                     MouseDoubleClick="LogList_MouseDoubleClick"
+                                     ScrollViewer.ScrollChanged="LogList_ScrollChanged"
+                                     ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                     ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                                <ListBox.ItemContainerStyle>
+                                    <Style TargetType="ListBoxItem">
+                                        <Setter Property="Padding" Value="6,2"/>
+                                        <Setter Property="Background" Value="Transparent"/>
+                                        <Setter Property="Template">
+                                            <Setter.Value>
+                                                <ControlTemplate TargetType="ListBoxItem">
+                                                    <Border x:Name="bd" Background="{TemplateBinding Background}"
+                                                            CornerRadius="4" Padding="{TemplateBinding Padding}">
+                                                        <ContentPresenter/>
+                                                    </Border>
+                                                    <ControlTemplate.Triggers>
+                                                        <Trigger Property="IsMouseOver" Value="True">
+                                                            <Setter TargetName="bd" Property="Background" Value="{DynamicResource HoverOverlay}"/>
+                                                        </Trigger>
+                                                        <Trigger Property="IsSelected" Value="True">
+                                                            <Setter TargetName="bd" Property="Background" Value="{DynamicResource AccentLight}"/>
+                                                        </Trigger>
+                                                    </ControlTemplate.Triggers>
+                                                </ControlTemplate>
+                                            </Setter.Value>
+                                        </Setter>
+                                    </Style>
+                                </ListBox.ItemContainerStyle>
+                            </ListBox>
+                            <!-- 空状态：还没开始挂机时不留一个空框，顺手把「上翻/回到最新」的操作教一遍 -->
+                            <TextBlock x:Name="LogEmptyHint" TextWrapping="Wrap" TextAlignment="Center"
+                                       FontSize="11.5" LineHeight="19" Margin="26,0"
+                                       Foreground="{DynamicResource TextMuted}"
+                                       HorizontalAlignment="Center" VerticalAlignment="Center"
+                                       IsHitTestVisible="False"
+                                       Text="开始挂机后，这里会显示识屏与操作记录&#10;上翻可暂停跟随，右下角按钮回到最新"/>
+                            <!-- 上翻阅读时的新日志浮层：显示未读条数，点一下回到最新 -->
+                            <Button x:Name="BtnLogJump" Content="↓ 回到最新" Visibility="Collapsed"
+                                    Style="{StaticResource GhostBtn}" Background="{DynamicResource DialogBg}"
+                                    HorizontalAlignment="Right" VerticalAlignment="Bottom"
+                                    Margin="0,0,12,12" Height="26" MinHeight="26" Padding="10,0"
+                                    FontSize="11.5" Panel.ZIndex="2"
+                                    ToolTip="日志已上翻，点击回到最新一条"
+                                    Click="BtnLogJump_Click"/>
+                        </Grid>
                     </Border>
                 </Grid>
             </Grid>

@@ -84,6 +84,25 @@ public class BugFixRegressionTests
     }
 
     [Fact]
+    public void MainWindow_LogFilter_KeyKeepsMilestonesAndDropsButtonFlow()
+    {
+        // 界面切换、引擎启停都是 Info 级：勾「仅关键流程」时必须留在面板上，否则档位名不副实
+        Assert.True(MainWindow.PassesLogFilter("[12:00:00] [我的联赛] 界面：比赛中", LogLevel.Info, "Key"));
+        Assert.True(MainWindow.PassesLogFilter("[12:00:00] [启动] 场景就绪：我的联赛", LogLevel.Info, "Key"));
+        Assert.True(MainWindow.PassesLogFilter("[12:00:00] [停止] 挂机引擎循环已结束。", LogLevel.Info, "Key"));
+        Assert.True(MainWindow.PassesLogFilter("[12:00:00] [我的联赛] 一场比赛结束（用时 6:12）", LogLevel.Info, "Key"));
+
+        // 按键流水不是里程碑，关键流程档照旧滤掉
+        Assert.False(MainWindow.PassesLogFilter("[12:00:00] [我的联赛] 手柄 A：右下角下一步", LogLevel.Info, "Key"));
+        // 报错/提醒档只认级别，不因为文案像里程碑就放行 Info
+        Assert.False(MainWindow.PassesLogFilter("[12:00:00] [我的联赛] 界面：比赛中", LogLevel.Info, "Warn"));
+
+        // 面板弱化只针对机械按键流水，里程碑保持正常亮度
+        Assert.True(MainWindow.IsRoutineLog("手柄 A：右下角下一步"));
+        Assert.False(MainWindow.IsRoutineLog("界面：比赛中"));
+    }
+
+    [Fact]
     public void DiagReporter_RedactSecrets_MasksWebhooksAndKeys()
     {
         string input = """

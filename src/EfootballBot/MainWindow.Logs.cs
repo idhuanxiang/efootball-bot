@@ -33,7 +33,10 @@ public partial class MainWindow
     private static Brush BrushLogInfo => (Brush)Application.Current.Resources["LogInfo"];
     // 日志分段配色（跟随主题，保证浅色与深色主题下都清晰可读）
     private static Brush BrushLogTime => (Brush)Application.Current.Resources["LogTime"];
-    private static Brush BrushLogTag => (Brush)Application.Current.Resources["LogTag"];
+    // 模块前缀（[我的联赛] / [启动]）用次级灰：它是每行都一样的常量，不该跟正文抢注意力
+    private static Brush BrushLogTag => (Brush)Application.Current.Resources["TextMuted"];
+    // 机械流水（「手柄 A：右下角下一步」这类每轮一条）同样压到次级灰
+    private static Brush BrushLogRoutine => (Brush)Application.Current.Resources["TextMuted"];
 
     private ScrollViewer? _logScrollViewer;
     private int _copyLogBadgeSeq;
@@ -50,8 +53,8 @@ public partial class MainWindow
         _ => BrushLogInfo,
     };
 
-    /// <summary>
-    /// 运行日志与日志历史共用的三段分色行：[时间] / [模块前缀] / 正文按级别，自动换行。
+    /// <summary>运行日志与日志历史共用的三段分色行：[时间] / [模块前缀] / 正文按级别，自动换行。
+    /// 正文配色走 <see cref="BodyBrush"/>：信息级里的机械流水与周期指标弱化，里程碑与告警保持醒目。
     /// </summary>
     private static TextBlock BuildLogLine(string time, string? tag, string rest, LogLevel lv)
     {
@@ -59,9 +62,28 @@ public partial class MainWindow
         tb.Inlines.Add(new Run($"[{time}] ") { Foreground = BrushLogTime });
         if (!string.IsNullOrEmpty(tag))
             tb.Inlines.Add(new Run($"{tag} ") { Foreground = BrushLogTag });
-        tb.Inlines.Add(new Run(rest) { Foreground = LevelBrush(lv) });
+        tb.Inlines.Add(new Run(rest) { Foreground = BodyBrush(lv, tag, rest) });
         return tb;
     }
+
+    /// <summary>正文配色：Info 级里两类「看着有信息量、实际每轮都一样的行」压到次级灰——
+    /// 按键动作流水与周期指标——让界面切换、开赛终场、引擎启停这些里程碑从一屏同色文字里跳出来。
+    /// Warn/Error/Success 永远用自己的颜色，不参与弱化。</summary>
+    private static Brush BodyBrush(LogLevel lv, string? tag, string body)
+    {
+        if (lv != LogLevel.Info) return LevelBrush(lv);
+        return IsRoutineLog(body) || IsTechnicalTag(tag) ? BrushLogRoutine : BrushLogInfo;
+    }
+
+    /// <summary>机械流水判定：所有模块的按键日志都是「手柄 A：<目标>」形状（见 MatchActionExecutor），
+    /// 一局下来成百上千条，是日志噪音的主体。</summary>
+    internal static bool IsRoutineLog(string body)
+        => body.StartsWith("手柄 ", StringComparison.Ordinal);
+
+    /// <summary>周期指标类标签：性能分段耗时、侧车往返、OCR 原文都是排障时才看的数字，
+    /// 常驻面板只需弱化显示，不必和流程节点抢亮度。</summary>
+    internal static bool IsTechnicalTag(string? tag)
+        => tag is "[性能]" or "[sidecar 耗时]" or "[sidecar]" or "[OCR原文]";
 
     private static string ExtractLogBlockText(TextBlock tb)
         => tb.Inlines.Count > 0
@@ -125,7 +147,7 @@ public partial class MainWindow
             while (_logBuffer.Count > 300) _logBuffer.Dequeue();
         }
         TrackMonitorEvent(concise);
-        if (PassesLogFilter(LogLevel.Error, _runtimeLogFilter))
+        if (PassesLogFilter(concise, LogLevel.Error, _runtimeLogFilter))
             AppendLogItem(concise, LogLevel.Error);
     }
 
@@ -145,7 +167,7 @@ public partial class MainWindow
             while (_logBuffer.Count > 300) _logBuffer.Dequeue();
         }
         TrackMonitorEvent(displayMsg);
-        if (!PassesLogFilter(lv, _runtimeLogFilter)) return;
+        if (!PassesLogFilter(displayMsg, lv, _runtimeLogFilter)) return;
         AppendLogItem(displayMsg, lv);
     }
 
@@ -163,6 +185,19 @@ public partial class MainWindow
         "Warn" => lv is LogLevel.Warn or LogLevel.Error,
         _ => true,
     };
+
+    /// <summary>里程碑：能说明「流程走到哪一步」的 Info 级日志。引擎启停与界面切换都是 Info，
+    /// 只按级别筛会让「仅关键流程」把它们一起藏掉——档位名字就成了假的。</summary>
+    private static readonly System.Text.RegularExpressions.Regex MilestoneLogRegex = new(
+        @"界面：|比赛结束|球员满级|\[启动\]|\[停止\]|挂机已停止",
+        System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    internal static bool IsMilestoneLog(string msg) => MilestoneLogRegex.IsMatch(msg);
+
+    /// <summary>带文案的过滤判定：「仅关键流程」= Success/Warn/Error + 里程碑；其余档位与级别一致。</summary>
+    internal static bool PassesLogFilter(string msg, LogLevel lv, string mode)
+        => PassesLogFilter(lv, mode)
+           || (mode == "Key" && lv == LogLevel.Info && IsMilestoneLog(msg));
 
     // ---------------- 监控页动态（比赛完成 / 球员满级，从日志流提取） ----------------
 
@@ -226,20 +261,63 @@ public partial class MainWindow
     // 面板刷满，真正有用的「进场 / 终场 / 卡住」被顶上去看不见。显示层把连续相同的行并成
     // 「… ×12」并把时间戳更新为最后一次；文件日志不合并（排障要看完整时间序列）。
     private const int LogMergeWindowSeconds = 4;
+
+    /// <summary>面板行数上限：贴底跟随时保持 300 行；用户上翻阅读时放宽到一倍，
+    /// 免得正在看的那几行被新日志从顶上抽走。</summary>
+    private const int LogPanelMaxItems = 300;
+
     private string _logMergeKey = "";
-    private string _logMergeBody = "";
     private int _logMergeCount;
     private DateTime _logMergeAt = DateTime.MinValue;
     private TextBlock? _logMergeBlock;
     private Run? _logMergeTimeRun;
-    private Run? _logMergeBodyRun;
+    private Run? _logMergeCountRun;
+
+    // 上翻阅读期间新到的条数（只算真正新增的行，合并计数不算）
+    private int _logUnread;
 
     private void ResetLogMerge()
     {
         _logMergeBlock = null;
         _logMergeKey = "";
-        _logMergeBody = "";
         _logMergeCount = 0;
+    }
+
+    private void TrimLogItems(int limit)
+    {
+        while (LogList.Items.Count > limit) LogList.Items.RemoveAt(0);
+    }
+
+    private void UpdateLogEmptyHint()
+    {
+        if (LogEmptyHint is null || LogList is null) return;
+        LogEmptyHint.Visibility = LogList.Items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    /// <summary>同步「回到最新」浮层：贴底时隐藏并清零未读；上翻时显示未读条数。</summary>
+    private void UpdateLogJumpBadge()
+    {
+        if (BtnLogJump is null || LogList is null) return;
+        bool atBottom = ShouldAutoScrollLogs();
+        if (atBottom) _logUnread = 0;
+        BtnLogJump.Content = _logUnread > 0 ? $"↓ {_logUnread} 条新日志" : "↓ 回到最新";
+        BtnLogJump.Visibility = atBottom ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void LogList_ScrollChanged(object sender, ScrollChangedEventArgs e)
+    {
+        // 内容增长、视口变化、用户滚动才需要重新判断；纯布局微调不重复算
+        if (e.ExtentHeightChange == 0 && e.VerticalChange == 0 && e.ViewportHeightChange == 0) return;
+        UpdateLogJumpBadge();
+    }
+
+    private void BtnLogJump_Click(object sender, RoutedEventArgs e)
+    {
+        // 回来时顺手把上翻期间多留的行收回到常规上限，再回到最后一条
+        TrimLogItems(LogPanelMaxItems);
+        _logUnread = 0;
+        if (LogList.Items.Count > 0) LogList.ScrollIntoView(LogList.Items[LogList.Items.Count - 1]);
+        UpdateLogJumpBadge();
     }
 
     private void AppendLogItem(string msg, LogLevel lv)
@@ -259,7 +337,14 @@ public partial class MainWindow
             _logMergeAt = DateTime.Now;
             _logMergeCount++;
             if (_logMergeTimeRun is not null) _logMergeTimeRun.Text = $"[{time}] ";
-            if (_logMergeBodyRun is not null) _logMergeBodyRun.Text = $"{_logMergeBody}  ×{_logMergeCount}";
+            if (_logMergeCountRun is not null) _logMergeCountRun.Text = $"  ×{_logMergeCount}";
+            _logMergeBlock.ToolTip =
+                $"同一提示在 {LogMergeWindowSeconds} 秒内出现了 {_logMergeCount} 次，已折叠成一行；完整时间序列见日志文件。";
+            if (!autoScroll)
+            {
+                _logUnread++;
+                UpdateLogJumpBadge();
+            }
             return;
         }
 
@@ -268,20 +353,30 @@ public partial class MainWindow
         tb.Inlines.Add(timeRun);
         if (!string.IsNullOrEmpty(tag))
             tb.Inlines.Add(new Run($"{tag} ") { Foreground = BrushLogTag });
-        var bodyRun = new Run(body) { Foreground = LevelBrush(lv) };
-        tb.Inlines.Add(bodyRun);
+        tb.Inlines.Add(new Run(body) { Foreground = BodyBrush(lv, tag, body) });
+        // 合并计数单独一段：颜色比正文更弱，折叠后整行仍像一条「流水」而不是正文被改写
+        var countRun = new Run(string.Empty) { Foreground = BrushLogTime };
+        tb.Inlines.Add(countRun);
 
         LogList.Items.Add(tb);
-        while (LogList.Items.Count > 300) LogList.Items.RemoveAt(0);
-        if (autoScroll) LogList.ScrollIntoView(tb);
+        TrimLogItems(autoScroll ? LogPanelMaxItems : LogPanelMaxItems * 2);
+        UpdateLogEmptyHint();
+        if (autoScroll)
+        {
+            LogList.ScrollIntoView(tb);
+        }
+        else
+        {
+            _logUnread++;
+            UpdateLogJumpBadge();
+        }
 
         _logMergeKey = $"{lv}|{tag}|{body}";
-        _logMergeBody = body;
         _logMergeCount = 1;
         _logMergeAt = DateTime.Now;
         _logMergeBlock = tb;
         _logMergeTimeRun = timeRun;
-        _logMergeBodyRun = bodyRun;
+        _logMergeCountRun = countRun;
     }
 
     private void CmbRuntimeLogFilter_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -302,8 +397,14 @@ public partial class MainWindow
         LogList.Items.Clear();
         ResetLogMerge();
         foreach (var (msg, lv) in snapshot)
-            if (PassesLogFilter(lv, _runtimeLogFilter))
+            if (PassesLogFilter(msg, lv, _runtimeLogFilter))
                 AppendLogItem(msg, lv);
+        // 重渲后回到最新一条：切档时用户要的是「从现在起只看这几档」，不是停留在旧位置
+        if (LogList.Items.Count > 0)
+            LogList.ScrollIntoView(LogList.Items[LogList.Items.Count - 1]);
+        _logUnread = 0;
+        UpdateLogEmptyHint();
+        UpdateLogJumpBadge();
     }
 
     /// <summary>
@@ -323,6 +424,9 @@ public partial class MainWindow
         lock (_logBuffer) _logBuffer.Clear();
         LogList.Items.Clear();
         ResetLogMerge();
+        _logUnread = 0;
+        UpdateLogEmptyHint();
+        UpdateLogJumpBadge();
     }
 
     private async void BtnCopyLog_Click(object sender, RoutedEventArgs e)
@@ -522,7 +626,7 @@ public partial class MainWindow
                         lv = GuessLegacyLevel(raw);
                     }
                     total++;
-                    if (!PassesLogFilter(lv, filterVal)) continue;
+                    if (!PassesLogFilter(msg, lv, filterVal)) continue;
                     if (searchVal.Length > 0 && !msg.Contains(searchVal, StringComparison.OrdinalIgnoreCase)) continue;
 
                     var pm = LogPrefixRegex.Match(msg);
