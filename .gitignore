@@ -90,3 +90,6 @@ training/dataset/labels/*.cache
 
 # 会话上传的临时文件（只读素材，不入库）
 .uploads/
+
+# 本地临时脚本
+.tmp_*
