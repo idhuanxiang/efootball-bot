@@ -40,6 +40,9 @@ public static class PadPanicGate
     private const int OffLy = 46;
     private const int OffRx = 48;
     private const int OffRy = 50;
+    // reserved[0]：接管世代号。手动拉闸 +1，ProxyPad 据此区分「用户真的停了」和
+    // 「别的进程误写了共享内存」，后者允许自愈夺回，前者绝不允许。
+    private const int OffControlEpoch = 72;
 
     /// <summary>PANIC：代理读到本帧时只回空状态（全松手），不再喂按键。</summary>
     public const uint FlagPanic = 0x0004;
@@ -72,6 +75,8 @@ public static class PadPanicGate
             view.Write(OffRy, (short)0);
             // 撤 ACTIVE + 置 PANIC：此后 Worker 即使还活着继续写按键，代理也不会合成给游戏
             view.Write(OffFlags, FlagPanic);
+            // 世代 +1：Worker 的自愈逻辑看到世代变化就不再夺回，尊重用户这次手动停止
+            view.Write(OffControlEpoch, unchecked(view.ReadInt32(OffControlEpoch) + 1));
 
             view.Write(OffSeq, writing + 1); // 偶数 = 稳定，代理可读
             LastPanicApplied = true;

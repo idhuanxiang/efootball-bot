@@ -292,7 +292,10 @@ public class BugFixRegressionTests
     [Fact]
     public void DryRunPad_XInputProxy_ExposesInnerAndSkipsConnectDisconnect()
     {
-        using var inner = new ProxyPad();
+        // 绝不碰生产共享内存：这里若要 Connect/Disconnect，会把正在挂机的实例的总闸拉下。
+        // 2026-11-30 实机踩到——测试跑完以后游戏侧代理一直透传，决策层继续记「手柄 A」，
+        // 终场页按了三百多次也不动，表现出来就是「又卡住了」。
+        using var inner = new ProxyPad(sharedName: @"Local\EfootballBot.Tests." + Guid.NewGuid().ToString("N"));
         using var dry = new DryRunPad(inner, (_, _) => { });
         Assert.Same(inner, dry.Inner);
         dry.Connect();

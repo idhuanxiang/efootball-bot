@@ -21,7 +21,7 @@ public sealed unsafe class SharedPadWriter : IDisposable
                       OffHeartbeat = 20, OffWriterPid = 28, OffFlags = 32, OffTargetMask = 36,
                       OffButtons = 40, OffLt = 42, OffRt = 43, OffLx = 44, OffLy = 46,
                       OffRx = 48, OffRy = 50, OffProxySeen = 52, OffProxyPid = 60,
-                      OffProxyCalls = 64, OffProxyFlags = 68;
+                      OffProxyCalls = 64, OffProxyFlags = 68, OffControlEpoch = 72;
 
     private readonly MemoryMappedFile _mmf;
     private readonly MemoryMappedViewAccessor _view;
@@ -34,6 +34,7 @@ public sealed unsafe class SharedPadWriter : IDisposable
     private ushort _buttons;
     private byte _lt, _rt;
     private short _lx, _ly, _rx, _ry;
+    private uint _targetMask = TargetGlobal;
 
     public SharedPadWriter(string name = EfootballBot.Core.System.AppIdentity.PadSharedMemory)
     {
@@ -92,7 +93,39 @@ public sealed unsafe class SharedPadWriter : IDisposable
         lock (_gate)
         {
             if (_disposed) return;
+            _targetMask = mask;
             Volatile.Write(ref *(uint*)(_p + OffTargetMask), mask);
+        }
+    }
+
+    /// <summary>
+    /// 手动总闸的世代号（PadPanicGate.Panic 每次拉闸 +1，存在 reserved[0]）。
+    /// Worker 只在世代不变的前提下才允许夺回接管权；世代变了说明用户真的停过，不能被自愈覆盖。
+    /// </summary>
+    public int ControlEpoch => Volatile.Read(ref *(int*)(_p + OffControlEpoch));
+
+    /// <summary>这块映射是否仍由本进程持有且处于接管状态。</summary>
+    public bool IsOwned()
+    {
+        if (_disposed) return false;
+        int pid = Volatile.Read(ref *(int*)(_p + OffWriterPid));
+        uint flags = Volatile.Read(ref *(uint*)(_p + OffFlags));
+        return pid == Environment.ProcessId && (flags & FlagActive) != 0;
+    }
+
+    /// <summary>
+    /// 夺回被别的进程改写的映射：恢复 writerPid / ACTIVE / READY / 目标位，并清掉 PANIC。
+    /// 只由 ProxyPad.EnsureControl 在世代未变时调用；不是手动停止就永远不该被别的进程接管。
+    /// </summary>
+    public void Reclaim()
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            Volatile.Write(ref *(int*)(_p + OffWriterPid), Environment.ProcessId);
+            Volatile.Write(ref *(uint*)(_p + OffTargetMask), _targetMask);
+            Volatile.Write(ref *(uint*)(_p + OffFlags), FlagActive | FlagReady);
+            Publish();
         }
     }
 

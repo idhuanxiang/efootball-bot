@@ -31,6 +31,8 @@ public sealed class ProxyPad : IVirtualPad
     private byte _leftTrigger;
     private byte _rightTrigger;
     private short _leftX, _leftY, _rightX, _rightY;
+    private int _controlEpoch;
+    private DateTime _lastControlWarn = DateTime.MinValue;
 
     public ProxyPad(uint targetMask = SharedPadWriter.TargetGlobal,
                     string sharedName = EfootballBot.Core.System.AppIdentity.PadSharedMemory,
@@ -58,6 +60,7 @@ public sealed class ProxyPad : IVirtualPad
             _leftX = _leftY = _rightX = _rightY = 0;
             _writer.ResetAll();
             _writer.SetActive(true);
+            _controlEpoch = _writer.ControlEpoch;
             _connected = true;
         }
         _log?.Invoke("代理手柄已接管 XInput 玩家 1（共享内存通道，游戏进程内生效）。");
@@ -96,10 +99,37 @@ public sealed class ProxyPad : IVirtualPad
         _log?.Invoke("代理手柄已交还 XInput 玩家 1。");
     }
 
+    /// <summary>
+    /// 每次下发输入前确认这块映射还是我们在接管。别的进程（另一个实例、跑在实机上的测试、
+    /// 另一套分叉软件）用同一个名字建过映射时，会把 writerPid/ACTIVE 改掉甚至置成 PANIC，
+    /// 表现是决策层还在记「手柄 A」，游戏却一点反应都没有。手动总闸用世代号区分，
+    /// 世代变了就不再夺回，尊重用户主动停止。
+    /// </summary>
+    private void EnsureControl()
+    {
+        if (!_connected) return;
+        int epoch = _writer.ControlEpoch;
+        if (epoch != _controlEpoch)
+        {
+            _connected = false;
+            _log?.Invoke("[手柄代理] 检测到手动总闸已拉下，本次挂机不再接管手柄；要继续请重新开始挂机。");
+            return;
+        }
+        if (_writer.IsOwned()) return;
+        _writer.Reclaim();
+        if ((DateTime.Now - _lastControlWarn).TotalMinutes >= 1)
+        {
+            _lastControlWarn = DateTime.Now;
+            _log?.Invoke("[手柄代理] 共享内存被别的进程改写，已自动夺回接管权；若按键仍无反应请重启软件。");
+        }
+    }
+
     public void SetButton(PadButton btn, bool pressed)
     {
         lock (_gate)
         {
+            if (!_connected) return;
+            EnsureControl();
             if (!_connected) return;
             var bit = (ushort)btn;
             _buttons = pressed ? (ushort)(_buttons | bit) : (ushort)(_buttons & ~bit);
@@ -112,6 +142,8 @@ public sealed class ProxyPad : IVirtualPad
         const ushort mask = (ushort)(PadButton.DpadUp | PadButton.DpadDown | PadButton.DpadLeft | PadButton.DpadRight);
         lock (_gate)
         {
+            if (!_connected) return;
+            EnsureControl();
             if (!_connected) return;
             _buttons = (ushort)(_buttons & ~mask);
             _buttons |= dir switch
@@ -131,6 +163,8 @@ public sealed class ProxyPad : IVirtualPad
         lock (_gate)
         {
             if (!_connected) return;
+            EnsureControl();
+            if (!_connected) return;
             _leftX = x; _leftY = y; _writer.SetLeftStick(x, y);
         }
     }
@@ -139,6 +173,8 @@ public sealed class ProxyPad : IVirtualPad
     {
         lock (_gate)
         {
+            if (!_connected) return;
+            EnsureControl();
             if (!_connected) return;
             _rightX = x; _rightY = y; _writer.SetRightStick(x, y);
         }
@@ -149,6 +185,8 @@ public sealed class ProxyPad : IVirtualPad
         lock (_gate)
         {
             if (!_connected) return;
+            EnsureControl();
+            if (!_connected) return;
             _leftTrigger = value; _writer.SetTriggers(_leftTrigger, _rightTrigger);
         }
     }
@@ -158,6 +196,8 @@ public sealed class ProxyPad : IVirtualPad
         lock (_gate)
         {
             if (!_connected) return;
+            EnsureControl();
+            if (!_connected) return;
             _rightTrigger = value; _writer.SetTriggers(_leftTrigger, _rightTrigger);
         }
     }
@@ -166,6 +206,8 @@ public sealed class ProxyPad : IVirtualPad
     {
         lock (_gate)
         {
+            if (!_connected) return;
+            EnsureControl();
             if (!_connected) return;
             _buttons = 0; _leftTrigger = _rightTrigger = 0;
             _leftX = _leftY = _rightX = _rightY = 0;

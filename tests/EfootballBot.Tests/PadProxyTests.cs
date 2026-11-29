@@ -119,6 +119,48 @@ public class PadProxyTests
         Assert.Equal(0u, ReadRaw(name, OffFlags, (v, o) => v.ReadUInt32(o)) & SharedPadWriter.FlagActive);
     }
 
+    // 实机 2026-11-30：在挂机中的机器上跑单元测试，测试用默认共享内存名建了 ProxyPad，
+    // Dispose 时把 ACTIVE 撤掉并置 PANIC，游戏侧从此收不到按键；决策层却继续记「手柄 A」，
+    // 终场页按了三百多次也不动。测试隔离 + 运行时夺回两道都要有。
+    [Fact]
+    public void ProxyPad_ReclaimsMappingOverwrittenByForeignProcess()
+    {
+        var name = UniqueName();
+        using var pad = new ProxyPad(SharedPadWriter.TargetGlobal, name);
+        pad.Connect();
+        Assert.True(pad.IsConnected);
+
+        // 模拟另一个进程建同名映射：改写 writerPid、撤 ACTIVE、置 PANIC（世代未变）
+        using (var mmf = MemoryMappedFile.OpenExisting(name, MemoryMappedFileRights.ReadWrite))
+        using (var view = mmf.CreateViewAccessor(0, SharedPadWriter.StructSize))
+        {
+            view.Write(28, 424242);
+            view.Write(OffFlags, PadPanicGate.FlagPanic);
+        }
+
+        // 下一次下发输入前必须自动夺回，否则就是「决策层在按、游戏没反应」
+        pad.SetButton(PadButton.A, true);
+        Assert.Equal((ushort)0x1000, ReadRaw(name, OffButtons, (v, o) => v.ReadUInt16(o)));
+        uint flags = ReadRaw(name, OffFlags, (v, o) => v.ReadUInt32(o));
+        Assert.NotEqual(0u, flags & SharedPadWriter.FlagActive);
+        Assert.Equal(0u, flags & PadPanicGate.FlagPanic);
+        Assert.Equal(Environment.ProcessId, ReadRaw(name, 28, (v, o) => v.ReadInt32(o)));
+    }
+
+    [Fact]
+    public void PadPanicGate_EpochChange_StopsReclaim()
+    {
+        var name = UniqueName();
+        using var pad = new ProxyPad(SharedPadWriter.TargetGlobal, name);
+        pad.Connect();
+        Assert.True(PadPanicGate.Panic(name));
+
+        // 手动停止后即使 Worker 还在调 SetButton，也不能把接管权抢回来
+        pad.SetButton(PadButton.A, true);
+        Assert.False(pad.IsConnected);
+        Assert.Equal(0u, ReadRaw(name, OffFlags, (v, o) => v.ReadUInt32(o)) & SharedPadWriter.FlagActive);
+    }
+
     [Fact]
     public void PadPanicGate_NoSharedMemory_IsNoOp()
     {
