@@ -455,7 +455,7 @@ public sealed class ObservationService : IDisposable
             }
             catch (Exception ex)
             {
-                LogInternal($"[sidecar] observe 失败：{ex.Message}", LogLevel.Warn);
+                LogInternal($"[侧车] 观察失败：{ex.Message}", LogLevel.Warn);
             }
             if (r is not null)
             {
@@ -494,7 +494,7 @@ public sealed class ObservationService : IDisposable
             if (++_sidecarObserveFailures >= 2)
             {
                 SidecarObserver = null;
-                LogInternal("[sidecar] observe 连续失败，已回退进程内观察链", LogLevel.Warn);
+                LogInternal("[侧车] 观察连续失败，已回退进程内观察链", LogLevel.Warn);
             }
         }
 

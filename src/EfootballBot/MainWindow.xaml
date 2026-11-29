@@ -1608,7 +1608,7 @@
                                 <TextBlock Text="Rust 侧车捕获" Style="{StaticResource FieldLabel}" Width="104" VerticalAlignment="Center"/>
                                 <CheckBox x:Name="ChkVisionSidecar" VerticalAlignment="Center" Content="交给 vision-svc"
                                           Checked="ChkVisionSidecar_Changed" Unchecked="ChkVisionSidecar_Changed"
-                                          ToolTip="外置 Rust 进程 vision-svc 接管 WGC/DXGI 捕获，帧走共享内存回主进程；OCR 也由它跑（引擎下拉选 sidecar 时）。启动会自检 exe/模型/握手，任一失败自动回退进程内并写一条日志。下次开始挂机生效。"/>
+                                          ToolTip="外置 Rust 进程 vision-svc 接管 WGC/DXGI 捕获，帧走共享内存回主进程；OCR 也由它跑（引擎下拉选侧车时）。启动会自检 exe/模型/握手，任一失败自动回退进程内并写一条日志。下次开始挂机生效。"/>
                                 <TextBlock x:Name="TxtVisionSidecarState" Margin="10,0,0,0" VerticalAlignment="Center" Opacity="0.65"/>
                             </StackPanel>
                             <TextBlock x:Name="TxtParkSidecarHint" Margin="114,6,0,0" MaxWidth="520"
@@ -1626,7 +1626,7 @@
                                     <ComboBoxItem Content="SimdPaddle（推荐，默认）"/>
                                     <ComboBoxItem Content="RapidOCR Small（备用）"/>
                                     <ComboBoxItem Content="Unlimited-OCR（外部服务，慢）"/>
-                                    <ComboBoxItem Content="Rust sidecar（vision-svc，实验：更快但弱字）"/>
+                                    <ComboBoxItem Content="Rust 侧车（vision-svc，实验：更快但弱字）"/>
                                 </ComboBox>
                             </Grid>
                             <Grid x:Name="PnlUnlimitedOcr" Margin="0,10,0,0" Visibility="Collapsed">

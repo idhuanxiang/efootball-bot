@@ -83,7 +83,7 @@ public partial class MainWindow
     /// <summary>周期指标类标签：性能分段耗时、侧车往返、OCR 原文都是排障时才看的数字，
     /// 常驻面板只需弱化显示，不必和流程节点抢亮度。</summary>
     internal static bool IsTechnicalTag(string? tag)
-        => tag is "[性能]" or "[sidecar]" or "[OCR原文]";
+        => tag is "[性能]" or "[侧车]" or "[OCR原文]";
 
     private static string ExtractLogBlockText(TextBlock tb)
         => tb.Inlines.Count > 0

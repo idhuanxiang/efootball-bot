@@ -57,7 +57,7 @@ public sealed class PerceptionPipeline : IDisposable
                 }
                 catch (Exception ex)
                 {
-                    log($"sidecar 检测器初始化失败，回退进程内 YOLO：{ex.Message}", LogLevel.Warn);
+                    log($"侧车检测器初始化失败，回退进程内 YOLO：{ex.Message}", LogLevel.Warn);
                     yolo = null;
                 }
             }

@@ -278,7 +278,7 @@ public sealed class VisionSidecarClient : IAsyncDisposable
             }
         }
         if (reply.Ev == "error")
-            throw new InvalidOperationException($"sidecar OCR 失败：{reply.Text}");
+            throw new InvalidOperationException($"侧车 OCR 失败：{reply.Text}");
         LastOcrInfo = reply.Text;
         LastOcrStages = new StageTiming(sw.Elapsed.TotalMilliseconds,
             reply.PrepMs ?? 0, reply.InferMs ?? 0, reply.PostMs ?? 0);
@@ -320,7 +320,7 @@ public sealed class VisionSidecarClient : IAsyncDisposable
             }
         }
         if (reply.Ev == "error")
-            throw new InvalidOperationException($"sidecar detect 失败：{reply.Text}");
+            throw new InvalidOperationException($"侧车检测失败：{reply.Text}");
         LastDetectInfo = reply.Text;
         LastDetectStages = new StageTiming(sw.Elapsed.TotalMilliseconds,
             reply.PrepMs ?? 0, reply.InferMs ?? 0, reply.PostMs ?? 0);

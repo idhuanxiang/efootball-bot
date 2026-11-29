@@ -79,12 +79,12 @@ public sealed class SidecarCaptureProvider : ICaptureProvider
                     5000, ct).ConfigureAwait(false);
                 if (start.Ev == "error")
                 {
-                    SidecarLog?.Invoke("Error", $"sidecar start 失败：{start.Text}");
+                    SidecarLog?.Invoke("Error", $"侧车启动失败：{start.Text}");
                     sessionFailed = true;
                 }
                 else
                 {
-                    SidecarLog?.Invoke("Info", $"sidecar 已接管捕获（PID {client.Pid} v{client.Version}，帧环 {client.Ring.Name}）");
+                    SidecarLog?.Invoke("Info", $"已接管捕获（PID {client.Pid} v{client.Version}，帧环 {client.Ring.Name}）");
 
                     while (!ct.IsCancellationRequested && !client.IsDisconnected)
                     {
@@ -125,7 +125,7 @@ public sealed class SidecarCaptureProvider : ICaptureProvider
             catch (Exception ex)
             {
                 sessionFailed = true;
-                SidecarLog?.Invoke("Error", $"sidecar 捕获失败：{ex.Message}");
+                SidecarLog?.Invoke("Error", $"捕获失败：{ex.Message}");
             }
             finally
             {
@@ -148,12 +148,12 @@ public sealed class SidecarCaptureProvider : ICaptureProvider
             failStreak++;
             if (failStreak >= MaxConsecutiveFailures)
             {
-                SidecarLog?.Invoke("Error", $"sidecar 连续 {failStreak} 次异常中断，停止重建并交由主引擎回退进程内捕获");
+                SidecarLog?.Invoke("Error", $"连续 {failStreak} 次异常中断，停止重建并交由主引擎回退进程内捕获");
                 break;
             }
 
             int backoffMs = 1000 * (1 << (failStreak - 1));
-            SidecarLog?.Invoke("Warn", $"sidecar 异常断开（第 {failStreak}/{MaxConsecutiveFailures} 次），{backoffMs}ms 后自动重建");
+            SidecarLog?.Invoke("Warn", $"异常断开（第 {failStreak}/{MaxConsecutiveFailures} 次），{backoffMs}ms 后自动重建");
             try
             {
                 await Task.Delay(backoffMs, ct).ConfigureAwait(false);
@@ -173,7 +173,7 @@ public sealed class SidecarCaptureProvider : ICaptureProvider
                 SidecarLog?.Invoke(msg.Level ?? "Info", msg.Text ?? "");
                 break;
             case "error":
-                SidecarLog?.Invoke("Error", msg.Text ?? "sidecar 报错");
+                SidecarLog?.Invoke("Error", msg.Text ?? "侧车进程报错");
                 break;
             case "frame":
                 // 帧通知只用于统计；实际像素从帧环读（事件里不带图像）。
@@ -182,7 +182,7 @@ public sealed class SidecarCaptureProvider : ICaptureProvider
                 {
                     _backendLogged = true;
                     _backend = b;
-                    SidecarLog?.Invoke("Info", $"sidecar 捕获后端 = {b}");
+                    SidecarLog?.Invoke("Info", $"捕获后端 = {b}");
                 }
                 break;
         }
@@ -216,8 +216,8 @@ public sealed class SidecarCaptureProvider : ICaptureProvider
                     _blackWarned = true;
                     bool alreadyWgc = string.Equals(_backend, "wgc", StringComparison.OrdinalIgnoreCase);
                     SidecarLog?.Invoke("Warn", alreadyWgc
-                        ? "sidecar 捕获到的画面持续全黑（已持续 1.5 秒以上；当前已是 WGC 窗口捕获，无需切换）。请检查游戏窗口是否被遮挡、最小化，或游戏是否还在输出画面"
-                        : "sidecar 捕获到的画面持续全黑（已持续 1.5 秒以上；桌面复制在黑屏/虚拟显示器/远程会话下会这样），建议改用 WGC 窗口捕获");
+                        ? "捕获画面持续全黑（已持续 1.5 秒以上；当前已是 WGC 窗口捕获，无需切换）。请检查游戏窗口是否被遮挡、最小化，或游戏是否还在输出画面"
+                        : "捕获画面持续全黑（已持续 1.5 秒以上；桌面复制在黑屏/虚拟显示器/远程会话下会这样），建议改用 WGC 窗口捕获");
                 }
             }
             else

@@ -353,7 +353,7 @@ public sealed class BotEngine : IDisposable
         _cfg = cfg;
         Capture = new CaptureHost();
         Capture.SidecarLog += (level, text) =>
-            LogInternal($"[sidecar] {text}", level switch
+            LogInternal($"[侧车] {text}", level switch
             {
                 "Error" => LogLevel.Error,
                 "Warn" => LogLevel.Warn,
@@ -513,7 +513,7 @@ public sealed class BotEngine : IDisposable
                 if (now - _lastPerfLogTick < 60_000) return;
                 _lastPerfLogTick = now;
                 Stats.PerfNote = Perf.Describe();
-                // 侧车分段耗时并入同一条：原来「[性能]」和「[sidecar 耗时]」各自 60s 一次，
+                // 侧车分段耗时并入同一条：原来「[性能]」和「侧车耗时」各自 60s 一次，
                 // 一分钟两条数字行；合成一条后日志更短，也省掉「本轮无 OCR 样本」这类空行。
                 string line = Stats.PerfNote;
                 if (Capture.SidecarActive
@@ -1604,14 +1604,14 @@ public sealed class BotEngine : IDisposable
         {
             try
             {
-                LogInternal($"开始捕获游戏窗口（Rust sidecar vision-svc，{sw}×{sh}，DXGI 复制走独立进程）", LogLevel.Info);
+                LogInternal($"开始捕获游戏窗口（Rust 侧车 vision-svc，{sw}×{sh}，DXGI 复制走独立进程）", LogLevel.Info);
                 Capture.EnableSidecar(_cfg.VisionSidecar);
                 if (!Capture.IsRunning) Capture.Start(_window!.Handle, sw, sh);
                 var deadline = DateTime.Now.AddSeconds(6);
                 while (DateTime.Now < deadline && Capture.LastFrameAt == DateTime.MinValue)
                     await Task.Delay(80);
                 if (Capture.LastFrameAt == DateTime.MinValue)
-                    throw new TimeoutException("sidecar 6s 内未产出帧（exe 缺失/管道未连接/DXGI 被占用）");
+                    throw new TimeoutException("侧车 6 秒内未产出帧（exe 缺失/管道未连接/DXGI 被占用）");
                 // 黑帧校验（与 DXGI 路径同口径）：HDR 降位失败/虚拟显示器会产出全黑帧
                 var checkDeadline = DateTime.Now.AddSeconds(3);
                 bool sawContent = false;
@@ -1622,7 +1622,7 @@ public sealed class BotEngine : IDisposable
                     if (probeFrame is not null && !IsMostlyBlack(probeFrame)) { sawContent = true; break; }
                 }
                 if (!sawContent)
-                    throw new TimeoutException("sidecar 捕获画面全黑（显示器输出/HDR 降位异常）");
+                    throw new TimeoutException("侧车捕获画面全黑（显示器输出/HDR 降位异常）");
                 if (Observation.Provider != Capture)
                 {
                     try { _dxgi?.Stop(); } catch { }
@@ -1630,14 +1630,14 @@ public sealed class BotEngine : IDisposable
                     Observation.AttachProvider(Capture);
                 }
                 Observation.SidecarObserver = ObserveViaSidecarAsync;
-                LogInternal("Rust sidecar 捕获已就绪（vision-svc 独立进程）", LogLevel.Success);
+                LogInternal("Rust 侧车捕获已就绪（vision-svc 独立进程）", LogLevel.Success);
                 return true;
             }
             catch (Exception ex)
             {
-                LogInternal($"sidecar 捕获不可用：{ex.Message}", LogLevel.Warn);
+                LogInternal($"侧车捕获不可用：{ex.Message}", LogLevel.Warn);
                 Capture.DisableSidecar();
-                fails.Add($"sidecar：{ex.Message}");
+                fails.Add($"侧车：{ex.Message}");
                 return false;
             }
         }
@@ -2422,7 +2422,7 @@ public sealed class BotEngine : IDisposable
     {
         var sidecar = (Observation.Provider as CaptureHost)?.Sidecar;
         if (sidecar is not null)
-            return $"Rust sidecar（{sidecar.Backend ?? "auto"}）";
+            return $"Rust 侧车（{sidecar.Backend ?? "auto"}）";
         return Observation.Provider switch
         {
             GdiWindowCapture => "GDI PrintWindow",
