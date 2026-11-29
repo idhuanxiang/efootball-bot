@@ -31,14 +31,16 @@ jobs:
         id: get_version
         shell: pwsh
         run: |
-          # csproj 里有两条 <Version>（正式版 / 测试版各一条），直接取 PropertyGroup.Version
-          # 会拿到数组（"1.0.0 1.0.0.1"）。取第一个形如 x.y.z 的值，并写进 step output
-          # （Write-Output 只进日志，不会被下游 steps.*.outputs 读到）。
-          [xml]$xml = Get-Content 'src/EfootballBot/EfootballBot.csproj'
+          # csproj 里有两条 <Version>（正式版 / 测试版各一条），且都带 Condition 属性。
+          # 带属性的元素在 [xml] 里不会自动折成字符串——取到的是 XmlElement，-match 对
+          # "System.Xml.XmlElement" 永远不匹配，于是「取第一个 x.y.z」实际一个都取不到。
+          # 先取 InnerText 再筛；用三段式把测试版的 1.0.1.1 排除在外。
+          [xml]$xml = Get-Content -Raw 'src/EfootballBot/EfootballBot.csproj'
           $v = @($xml.Project.PropertyGroup.Version) |
-               Where-Object { $_ -match '^\d+\.\d+' } |
+               ForEach-Object { if ($_ -is [System.Xml.XmlElement]) { $_.InnerText } else { $_ } } |
+               Where-Object { $_ -match '^\d+\.\d+\.\d+$' } |
                Select-Object -First 1
-          if (-not $v) { throw 'csproj 里没有找到版本号' }
+          if (-not $v) { throw 'csproj 里没有找到形如 x.y.z 的正式版版本号' }
           "version=$v" >> $env:GITHUB_OUTPUT
           Write-Host "version=$v"
 
