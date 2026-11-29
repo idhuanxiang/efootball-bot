@@ -27,7 +27,7 @@
     --name     用例名（同时作为 TestData 文件名主干，建议带日期）
     --copy     把帧复制到 tests/EfootballBot.Tests/TestData/
     --out DIR  把生成的 .cs 写到 DIR（默认只打印）
-    --brain    MyLeagueBrain / PeakLadderBrain / WeeklyBrain / CnWeeklyBrain（默认 MyLeagueBrain）
+    --brain    MatchBrain（共享界面分类）/ WeeklyBrain（默认 MatchBrain）
 """
 
 import argparse
@@ -38,7 +38,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TESTDATA = os.path.join(ROOT, "tests", "EfootballBot.Tests", "TestData")
 
-TEMPLATE = """using EfootballBot.Core.Bot.Scenarios.{ns};
+TEMPLATE = """using EfootballBot.Core.{ns};
 using EfootballBot.Core.Capture;
 using EfootballBot.Core.Vision;
 using EfootballBot.Core.Vision.Yolo;
@@ -104,8 +104,8 @@ def main():
     ap.add_argument("--name", required=True, help="用例名（同时作为 TestData 文件名主干）")
     ap.add_argument("--copy", action="store_true", help="把帧复制到 tests/EfootballBot.Tests/TestData/")
     ap.add_argument("--out", default="", help="把生成的 .cs 写到该目录（默认只打印）")
-    ap.add_argument("--brain", default="MyLeagueBrain",
-                    choices=["MyLeagueBrain", "PeakLadderBrain", "WeeklyBrain", "CnWeeklyBrain"])
+    ap.add_argument("--brain", default="MatchBrain",
+                    choices=["MatchBrain", "WeeklyBrain"])
     ap.add_argument("--ns", default="", help="Brain 所在命名空间（默认按 brain 推断）")
     args = ap.parse_args()
 
@@ -129,11 +129,10 @@ def main():
         print(f"[已复制] {args.frame} → {dest}")
 
     ns_map = {
-        "MyLeagueBrain": ("MyLeague", "Classify(new List<YoloDetection>(), res)",
-                          "MlScreen.Unknown", "MlActionKind.PadConfirm", True),
-        "PeakLadderBrain": ("PeakLadder", "Classify(res)", "PlScreen.None", "", False),
-        "WeeklyBrain": ("Weekly", "Classify(new List<YoloDetection>(), res)", "WkScreen.None", "", False),
-        "CnWeeklyBrain": ("CnWeekly", "Classify(new List<YoloDetection>(), res)", "CwScreen.None", "", False),
+        "MatchBrain": ("Bot.Match", "Classify(new List<YoloDetection>(), res)",
+                       "MatchScreen.Unknown", "MatchActionKind.PadConfirm", True),
+        "WeeklyBrain": ("Bot.Scenarios.Weekly", "Classify(new List<YoloDetection>(), res)",
+                        "WkScreen.None", "", False),
     }
     ns, classify_call, screen_default, action_default, has_decide = ns_map[args.brain]
     if args.ns:

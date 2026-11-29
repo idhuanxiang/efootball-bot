@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   架构锁：分层规则的构建期强制检查（v7.2：挂机模块 + 工具模块两套）。
 
@@ -109,7 +109,6 @@ foreach ($f in $allCs) {
     $isToolIds = $norm.EndsWith('/Core/Tools/ToolIds.cs')
     $isToolCatalog = $norm.EndsWith('/Core/Tools/ToolCatalog.cs')
     $isUi = ($norm -match '/MainWindow[^/]*[.]cs$')
-    $isServerKeyFile = $norm.EndsWith('/Core/ServerRegion.cs')
 
     $module = ''
     if ($isScenario) {
@@ -140,8 +139,8 @@ foreach ($f in $allCs) {
             }
         }
 
-        # ARCH-ID-LITERAL（模块 id；分区键文件豁免）
-        if (-not $isRegistry -and -not $isServerKeyFile) {
+        # ARCH-ID-LITERAL（模块 id）
+        if (-not $isRegistry) {
             foreach ($id in $moduleIds) {
                 if ($text.Contains($q + $id + $q)) {
                     Add-Violation 'ARCH-ID-LITERAL' $full $line ('出现模块 id 字面量 ' + $q + $id + $q + '，请用 ModuleIds 常量')

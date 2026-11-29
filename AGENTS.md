@@ -31,7 +31,7 @@ Core/Tools           工具层：赛前设置 / 打开路径 / 窗口防卡死�
 | 规则 | 含义 |
 |---|---|
 | `ARCH-MATCH-DEP` | 共享层不许反向依赖模块（`using ...Scenarios.*`） |
-| `ARCH-SCENARIO-CROSS` | 模块之间不许引用别的模块的 `*Scenario`（白名单：`CnMyLeagueScenario->MyLeagueScenario` 继承） |
+| `ARCH-SCENARIO-CROSS` | 模块之间不许引用别的模块的 `*Scenario` |
 | `ARCH-ID-LITERAL` | 模块 id 字面量只许出现在 `Core/Bot/Modules`，别处用 `ModuleIds` 常量 |
 | `ARCH-ENGINE-KNOWLEDGE` | `BotEngine.cs` 不许出现任何具体场景类型 |
 | `ARCH-SCENARIO-CREATE` | 场景只许在注册表里 `new`（工厂唯一入口） |
