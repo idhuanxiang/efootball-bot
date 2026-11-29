@@ -23,9 +23,11 @@ public class UpdaterVersionTests
     [Fact]
     public void CurrentVersion_KeepsFourthSegment()
     {
-        // 程序集版本来自 csproj <Version>：测试版第 4 段必须在（截断则本断言失败）
+        // 程序集版本来自 csproj <Version>：测试版第 4 段必须在（截断则本断言失败）。
+        // 版本线 2026-11-29 从 9.x 重置为 1.0.0 起算，这里的"合理基线"下限随之降到 1；
+        // 它挡的是读到 0.0.0（csproj 未被取到）这种失败形态，不是锁某个具体版本。
         var v = Updater.CurrentVersion;
-        Assert.True(v.Major >= 2);
+        Assert.True(v.Major >= 1);
         Assert.NotEqual(-1, v.Revision);
     }
 
