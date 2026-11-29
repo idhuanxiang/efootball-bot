@@ -1,0 +1,62 @@
+using System.IO;
+using EfootballBot.Core.Config;
+using EfootballBot.Core.System;
+
+// ===========================================================================
+// 架构锁 · 工具层 Core/Tools（v7.2）
+// 本层职责：本地工具（赛前设置 / 打开路径 / 窗口防卡死 …），与挂机模块完全解耦。
+// 硬约束（构建期 tools/arch-guard/arch-guard.ps1 强制，违反即编译失败）：
+//   · 不许引用挂机层（EfootballBot.Core.Bot）—— 共享件放 Core/**，不要借挂机的件
+//   · 工具 id 字面量只许在 ToolIds.cs，具体工具只许在 ToolCatalog 里实例化
+//   · 界面层（MainWindow*.cs）不许直接 Process.Start：起进程/打开路径一律走 ToolCatalog
+// 新增工具：ToolIds 加常量 + ToolCatalog 加一条 + 本目录一个 *Tool.cs 实现。
+// 除非用户明确要求更换写法，否则按本层约定写。
+// ===========================================================================
+
+namespace EfootballBot.Core.Tools;
+
+/// <summary>
+/// 工具层共享件：游戏路径的定位（Settings.exe / 游戏目录 / 游戏本体）。
+/// 从 MainWindow 搬出来的——原来每段「打开设置工具/打开目录/启动游戏」都各写一遍定位逻辑，
+/// 路径记忆写配置也散在界面里。
+/// </summary>
+public static class ToolPaths
+{
+    /// <summary>上次定位记忆里保存的 Settings.exe 路径（可能为空/失效）。</summary>
+    public static string SavedSettingsTool(AppConfig cfg) => cfg.GamePaths.IntlSettingsTool;
+
+    /// <summary>
+    /// 定位 Settings.exe：运行中的游戏进程锚定 → 上次定位记忆兜底，成功后写回记忆。
+    /// </summary>
+    public static string? LocateSettingsTool(AppConfig cfg, Action<string, LogLevel>? log = null)
+    {
+        string? path = GameSettingsLocator.Locate(GameProcesses.Intl);
+        if (path is null)
+        {
+            string saved = SavedSettingsTool(cfg);
+            if (saved.Length > 0 && File.Exists(saved)) path = saved;
+        }
+        if (path is not null)
+        {
+            cfg.GamePaths.IntlSettingsTool = path;
+            try
+            {
+                // 只把「路径记忆」这一个字段合并进磁盘配置（审查修复）：
+                // 直接 cfg.Save() 是整份快照落盘，会把 GUI/Worker 另一侧刚写入的
+                // 其他设置（手柄恢复清单、挂机参数）静默覆盖。
+                string located = path;
+                AppConfig.UpdateOnDisk(fresh => fresh.GamePaths.IntlSettingsTool = located);
+            }
+            catch (Exception ex) { log?.Invoke($"路径记忆保存失败（不影响使用）：{ex.Message}", LogLevel.Debug); }
+        }
+        return path;
+    }
+
+    /// <summary>定位游戏本体 exe：以 Settings.exe 所在目录为提示向上找。</summary>
+    public static string? LocateGameExe(AppConfig cfg)
+        => GameSettingsLocator.LocateGameExe(Path.GetDirectoryName(SavedSettingsTool(cfg)));
+
+    /// <summary>游戏安装目录（借 Settings.exe 定位）；null = 没定位到。</summary>
+    public static string? GameDirectory(AppConfig cfg, Action<string, LogLevel>? log = null)
+        => Path.GetDirectoryName(LocateSettingsTool(cfg, log));
+}

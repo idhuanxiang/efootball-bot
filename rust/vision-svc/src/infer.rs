@@ -1,0 +1,531 @@
+//! ONNX 推理：PP-OCR（det + rec）与 YOLO26n 检测，全部走 ort（ONNX Runtime C API）。
+//!
+//! 线程模型：引擎只在捕获线程之外的单线程里跑（主循环收到 ocr/detect 才调用），
+//! 避免多线程同时进同一个 Session（ORT 的 Session 本身可并发，但这边没必要）。
+
+use std::time::Instant;
+
+use ort::session::Session;
+use ort::value::{Tensor, TensorRef};
+
+use crate::ocr::{ctc_decode, db_postprocess, det_preprocess, load_dict, rec_preprocess, DetBox, Word};
+use crate::preproc::{letterbox_rgb, rgb_to_chw_f32, Bgra};
+
+/// 一个检测框（坐标归一化到 0..1，与 C# YoloDetection 同语义）。
+#[derive(Debug, Clone)]
+pub struct Detect {
+    pub c: i32,
+    pub s: f32,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// YOLO26n 目标检测（end-to-end NMS-free 与常规预测头两种输出都吃）。
+pub struct YoloEngine {
+    session: Session,
+    pub classes: Vec<String>,
+    input_w: u32,
+    input_h: u32,
+    /// 预处理缓冲逐帧复用：省掉每帧重建 1.2MB(RGB24) + 4.9MB(CHW) 的分配/清零
+    rgb: Vec<u8>,
+    chw: Vec<f32>,
+    pub last_ms: f64,
+    /// 三阶段耗时（毫秒）：预处理 / 推理 / 后处理（解析 + NMS）
+    pub last_prep_ms: f64,
+    pub last_infer_ms: f64,
+    pub last_post_ms: f64,
+    pub last_dims: Vec<usize>,
+    pub last_max_score: f32,
+}
+
+impl YoloEngine {
+    pub fn new(model: &str, classes_txt: Option<&str>, threads: usize, ep: Ep) -> Result<YoloEngine, Box<dyn std::error::Error>> {
+        let session = commit_session(ep, threads, model)?;
+        let classes = match classes_txt.and_then(|p| std::fs::read_to_string(p).ok()) {
+            Some(t) => t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect(),
+            None => Vec::new(),
+        };
+        Ok(YoloEngine {
+            session,
+            classes,
+            input_w: 640,
+            input_h: 640,
+            rgb: Vec::new(),
+            chw: Vec::new(),
+            last_ms: 0.0,
+            last_prep_ms: 0.0,
+            last_infer_ms: 0.0,
+            last_post_ms: 0.0,
+            last_dims: Vec::new(),
+            last_max_score: 0.0,
+        })
+    }
+
+    pub fn detect(&mut self, img: &Bgra<'_>, score_thresh: f32, iou_thresh: f32) -> Result<Vec<Detect>, Box<dyn std::error::Error>> {
+        let t0 = Instant::now();
+        let (iw, ih) = (self.input_w, self.input_h);
+        let t_prep = Instant::now();
+        let mut rgb = std::mem::take(&mut self.rgb);
+        let (scale, ox, oy, nw, nh) = letterbox_rgb(img, iw, ih, 114, &mut rgb);
+        let mut chw = std::mem::take(&mut self.chw);
+        let chw_len = (iw * ih * 3) as usize;
+        if chw.len() != chw_len {
+            chw.resize(chw_len, 0.0);
+        }
+        rgb_to_chw_f32(&rgb, iw, ih, &mut chw);
+        self.last_prep_ms = t_prep.elapsed().as_secs_f64() * 1000.0;
+
+        let t_infer = Instant::now();
+        // 借用张量输入：chw 就地复用，不再把 4.9MB Vec 交给 ORT 所有权
+        let input = TensorRef::<f32>::from_array_view(
+            ([1usize, 3, ih as usize, iw as usize], &chw[..]),
+        )?;
+        let outputs = self.session.run(ort::inputs![input])?;
+        let (shape, data) = outputs[0].try_extract_tensor::<f32>()?;
+        let dims: Vec<usize> = shape.iter().map(|d| *d as usize).collect();
+        self.last_infer_ms = t_infer.elapsed().as_secs_f64() * 1000.0;
+        let t_post = Instant::now();
+
+        self.last_dims = dims.clone();
+        self.last_max_score = data.iter().copied().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
+        // 两种布局：[1, N, 4+nc] / [1, 4+nc, N] / 端到端 [1, N, 6]
+        let mut dets = Vec::new();
+        if dims.len() == 3 {
+            let (d1, d2) = (dims[1], dims[2]);
+            if d2 == 6 {
+                for i in 0..d1 {
+                    let base = i * 6;
+                    let s = data[base + 4];
+                    if !(s >= score_thresh) {
+                        continue;
+                    }
+                    dets.push(map_box_xyxy(data[base], data[base + 1], data[base + 2], data[base + 3], s, data[base + 5] as i32, scale, ox, oy, iw, ih, img));
+                }
+            } else if d1 == 6 {
+                for i in 0..d2 {
+                    let s = data[4 * d2 + i];
+                    if !(s >= score_thresh) {
+                        continue;
+                    }
+                    dets.push(map_box_xyxy(data[i], data[d2 + i], data[2 * d2 + i], data[3 * d2 + i], s, data[5 * d2 + i] as i32, scale, ox, oy, iw, ih, img));
+                }
+            } else {
+                // 常规预测头：默认 [1, 4+nc, N]；若 d2 <= 512 && d1 > d2 则是转置 [1, N, 4+nc]
+                let (rows, cols, transposed) = if d2 <= 512 && d1 > d2 { (d2, d1, true) } else { (d1, d2, false) };
+                let at = |r: usize, c: usize| -> f32 {
+                    if transposed { data[c * rows + r] } else { data[r * cols + c] }
+                };
+                let nc = rows.saturating_sub(4);
+                for c in 0..cols {
+                    let mut best = 0usize;
+                    let mut best_s = 0f32;
+                    for k in 0..nc {
+                        let s = at(4 + k, c);
+                        if s > best_s { best_s = s; best = k; }
+                    }
+                    if !(best_s >= score_thresh) {
+                        continue;
+                    }
+                    dets.push(map_box(at(0, c), at(1, c), at(2, c), at(3, c), best_s, best as i32, scale, ox, oy, iw, ih, img));
+                }
+                let _ = (nw, nh);
+            }
+        }
+        self.rgb = rgb;
+        self.chw = chw;
+        self.last_post_ms = t_post.elapsed().as_secs_f64() * 1000.0;
+        self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok(nms(dets, iou_thresh))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn map_box_xyxy(x0: f32, y0: f32, x1: f32, y1: f32, score: f32, cls: i32, scale: f32, ox: u32, oy: u32, iw: u32, ih: u32, img: &Bgra<'_>) -> Detect {
+    let w = (x1 - x0).max(0.0);
+    let h = (y1 - y0).max(0.0);
+    map_box(x0 + w * 0.5, y0 + h * 0.5, w, h, score, cls, scale, ox, oy, iw, ih, img)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn map_box(cx: f32, cy: f32, w: f32, h: f32, score: f32, cls: i32, scale: f32, ox: u32, oy: u32, iw: u32, ih: u32, img: &Bgra<'_>) -> Detect {
+    // 反 letterbox：先减 padding，再除 scale，最后归一化
+    let x0 = (cx - w * 0.5 - ox as f32) / scale;
+    let y0 = (cy - h * 0.5 - oy as f32) / scale;
+    let x1 = (cx + w * 0.5 - ox as f32) / scale;
+    let y1 = (cy + h * 0.5 - oy as f32) / scale;
+    let _ = (iw, ih);
+    Detect {
+        c: cls,
+        s: score,
+        x: (x0 / img.w as f32).clamp(0.0, 1.0),
+        y: (y0 / img.h as f32).clamp(0.0, 1.0),
+        w: ((x1 - x0) / img.w as f32).clamp(0.0, 1.0),
+        h: ((y1 - y0) / img.h as f32).clamp(0.0, 1.0),
+    }
+}
+
+fn nms(mut dets: Vec<Detect>, iou_thresh: f32) -> Vec<Detect> {
+    dets.sort_by(|a, b| b.s.total_cmp(&a.s));
+    let mut out: Vec<Detect> = Vec::new();
+    for d in dets {
+        let mut keep = true;
+        for k in &out {
+            if k.c != d.c {
+                continue;
+            }
+            let ix0 = k.x.max(d.x);
+            let iy0 = k.y.max(d.y);
+            let ix1 = (k.x + k.w).min(d.x + d.w);
+            let iy1 = (k.y + k.h).min(d.y + d.h);
+            if ix1 <= ix0 || iy1 <= iy0 {
+                continue;
+            }
+            let inter = (ix1 - ix0) * (iy1 - iy0);
+            let uni = k.w * k.h + d.w * d.h - inter;
+            if uni > 0.0 && inter / uni > iou_thresh {
+                keep = false;
+                break;
+            }
+        }
+        if keep {
+            out.push(d);
+        }
+    }
+    out
+}
+
+/// 由 rec 输出最后两维判断 `(steps, classes, t_major)`：类别维 = 与词典规模接近的那一维。
+/// PP-OCR rec 类别数 = 词典 + blank（不同导出可能是 dict+1 或 dict+2），旧实现要求
+/// 精确等于 dict+2，一旦不符就按 [1,T,C] 解读；而 PP-OCRv6 实测是 [1,C,T]——
+/// 维度顺序读反会把整行解成乱码。这里按「哪一维接近词典大小」判断，兼容两种类别数。
+fn rec_layout(d1: usize, d2: usize, dict_n: usize) -> (usize, usize, bool) {
+    let near = |d: usize| d >= dict_n.saturating_sub(4) && d <= dict_n + 8;
+    if near(d2) {
+        (d1, d2, true) // [1, T, C]
+    } else if near(d1) {
+        (d2, d1, false) // [1, C, T]（PP-OCRv6 实测）
+    } else {
+        (d1, d2, true) // 兜底：沿用历史行为
+    }
+}
+
+pub struct ModelPaths {
+    pub det: String,
+    pub rec: String,
+    pub dict: String,
+    pub yolo: Option<String>,
+    pub classes: Option<String>,
+}
+
+impl ModelPaths {
+    /// 从 models 目录推导：{dir}/v6/PP-OCRv6_det_small.onnx 等（与本仓库 models 布局一致）。
+    pub fn from_dir(dir: &str) -> ModelPaths {
+        let base = std::path::Path::new(dir);
+        ModelPaths {
+            det: base.join("v6").join("PP-OCRv6_det_small.onnx").to_string_lossy().into_owned(),
+            rec: base.join("v6").join("PP-OCRv6_rec_small.onnx").to_string_lossy().into_owned(),
+            dict: base.join("v6").join("ppocrv6_small_dict.txt").to_string_lossy().into_owned(),
+            yolo: {
+                let p = base.join("yolo").join("yolo26n.onnx");
+                if p.exists() { Some(p.to_string_lossy().into_owned()) } else { None }
+            },
+            classes: {
+                let p = base.join("yolo").join("classes.txt");
+                if p.exists() { Some(p.to_string_lossy().into_owned()) } else { None }
+            },
+        }
+    }
+}
+
+static ENV: std::sync::OnceLock<ort::environment::Environment> = std::sync::OnceLock::new();
+
+/// ort 全进程只允许一个 Environment：OCR 与 YOLO 共用。
+pub fn env() -> &'static ort::environment::Environment {
+    ENV.get_or_init(|| {
+        ort::init()
+            .with_name("vision-svc")
+            .build()
+            .expect("初始化 ONNX Runtime 环境失败")
+    })
+}
+
+/// 推理后端：cpu / dml（DirectML，需带 DML 的 onnxruntime.dll）
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ep {
+    Cpu,
+    Dml,
+}
+
+impl Ep {
+    pub fn from_name(s: &str) -> Ep {
+        match s {
+            // auto/gpu：先试 DirectML，初始化失败由 commit_session 回落 CPU
+            "dml" | "directml" | "auto" | "gpu" => Ep::Dml,
+            _ => Ep::Cpu,
+        }
+    }
+    pub fn name(&self) -> &'static str {
+        match self {
+            Ep::Cpu => "cpu",
+            Ep::Dml => "dml",
+        }
+    }
+}
+
+fn builder(ep: Ep, threads: usize) -> Result<ort::session::builder::SessionBuilder, Box<dyn std::error::Error>> {
+    let b = Session::builder(env())?.with_intra_threads(threads.max(1))?;
+    match ep {
+        Ep::Cpu => Ok(b),
+        Ep::Dml => Ok(b.with_execution_providers([ort::ep::DirectML::default().build()])?),
+    }
+}
+
+/// 建会话：DML 不可用（缺 DirectML.dll / 驱动不支持）时回落 CPU。
+/// 注册 EP 与建会话两个失败点都要兜住，否则 GUI 一旦传 `--ep dml` 整个推理就不可用。
+fn commit_session(ep: Ep, threads: usize, path: &str) -> Result<Session, Box<dyn std::error::Error>> {
+    let first = match builder(ep, threads) {
+        Ok(mut b) => b
+            .commit_from_file(path)
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error>),
+        Err(e) => Err(e),
+    };
+    match first {
+        Ok(s) => Ok(s),
+        Err(e) if ep == Ep::Dml => {
+            eprintln!("[vision] DirectML 初始化失败（{e}），回落 CPU: {path}");
+            Ok(builder(Ep::Cpu, threads)?.commit_from_file(path)?)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub struct OcrEngine {
+    det: Session,
+    rec: Session,
+    dict: Vec<String>,
+    det_limit: u32,
+    pub last_det_ms: f64,
+    pub last_rec_ms: f64,
+    /// 三阶段耗时（毫秒）：预处理 / 推理 / 后处理，供 C# 做每帧耗时分解
+    pub last_prep_ms: f64,
+    pub last_infer_ms: f64,
+    pub last_post_ms: f64,
+    pub last_boxes: usize,
+    pub last_classes: usize,
+    pub last_dims: Vec<usize>,
+}
+
+impl OcrEngine {
+    pub fn new(paths: &ModelPaths, det_limit: u32, threads: usize, ep: Ep) -> Result<OcrEngine, Box<dyn std::error::Error>> {
+        let det = commit_session(ep, threads, &paths.det)?;
+        let rec = commit_session(ep, threads, &paths.rec)?;
+        let dict = load_dict(&paths.dict)?;
+        Ok(OcrEngine {
+            det,
+            rec,
+            dict,
+            det_limit: det_limit.max(320),
+            last_det_ms: 0.0,
+            last_rec_ms: 0.0,
+            last_prep_ms: 0.0,
+            last_infer_ms: 0.0,
+            last_post_ms: 0.0,
+            last_boxes: 0,
+            last_classes: 0,
+            last_dims: Vec::new(),
+        })
+    }
+
+    pub fn dict_len(&self) -> usize {
+        self.dict.len()
+    }
+
+    /// 全帧/区域 OCR。返回归一化坐标的词块。
+    pub fn recognize(&mut self, img: &Bgra<'_>) -> Result<Vec<Word>, Box<dyn std::error::Error>> {
+        // 三阶段累计（秒）：预处理 = det/rec 的前处理与分桶拷贝；推理 = ORT run + 取张量；
+        // 后处理 = DB 后处理 + CTC 解码 + 行聚类排序。
+        let mut prep_s = 0f64;
+        let mut infer_s = 0f64;
+        let mut post_s = 0f64;
+        // ---- det ----
+        let t_det = Instant::now();
+        let t_prep = Instant::now();
+        let (chw, iw, ih, rw, rh) = det_preprocess(img, self.det_limit);
+        prep_s += t_prep.elapsed().as_secs_f64();
+        let t_infer = Instant::now();
+        let input = Tensor::<f32>::from_array(([1usize, 3, ih as usize, iw as usize], chw))?;
+        let outputs = self.det.run(ort::inputs![input])?;
+        let (shape, prob) = outputs[0].try_extract_tensor::<f32>()?;
+        let dims: Vec<usize> = shape.iter().map(|d| *d as usize).collect();
+        infer_s += t_infer.elapsed().as_secs_f64();
+        let (ph, pw) = if dims.len() >= 4 {
+            (dims[dims.len() - 2], dims[dims.len() - 1])
+        } else {
+            (ih as usize, iw as usize)
+        };
+
+        // 坐标还原按实际缩放后的有效内容区 (rw, rh) 计算，不把右侧/底部 32 对齐补零区算进去
+        let scale_x = (img.w as f32 / rw.max(1) as f32) * (iw.max(1) as f32 / pw.max(1) as f32);
+        let scale_y = (img.h as f32 / rh.max(1) as f32) * (ih.max(1) as f32 / ph.max(1) as f32);
+        let boxes: Vec<DetBox> = {
+            let t_post = Instant::now();
+            let b = db_postprocess(prob, pw, ph, scale_x, scale_y, 0.3, 3, 1.7);
+            post_s += t_post.elapsed().as_secs_f64();
+            b
+        };
+        self.last_det_ms = t_det.elapsed().as_secs_f64() * 1000.0;
+        self.last_boxes = boxes.len();
+
+        // ---- rec（按宽度分桶批量推理：PP-OCR rec 是热点，逐框跑会白等）----
+        let t_rec = Instant::now();
+        let mut words: Vec<(DetBox, Word)> = Vec::with_capacity(boxes.len());
+
+        // 1) 每个框先算好目标宽度并按 16 对齐分桶
+        struct Item {
+            b: DetBox,
+            chw: Vec<f32>,
+            rw: u32,
+            bucket: u32,
+        }
+        let mut items: Vec<Item> = Vec::with_capacity(boxes.len());
+        for b in &boxes {
+            let t = Instant::now();
+            let (chw, rw) = rec_preprocess(img, b, 48, 320);
+            prep_s += t.elapsed().as_secs_f64();
+            if rw < 4 {
+                continue;
+            }
+            let bucket = ((rw + 15) / 16) * 16;
+            items.push(Item { b: *b, chw, rw, bucket });
+        }
+        items.sort_by_key(|i| i.bucket);
+
+        let mut k = 0usize;
+        while k < items.len() {
+            let bucket = items[k].bucket;
+            let mut end = k;
+            while end < items.len() && items[end].bucket == bucket {
+                end += 1;
+            }
+            // 同一桶内按 8 个一批
+            let mut s = k;
+            while s < end {
+                let n = (end - s).min(8);
+                let bw = bucket as usize;
+                let t_pad = Instant::now();
+                let mut data = vec![0f32; n * 3 * 48 * bw];
+                for i in 0..n {
+                    let it = &items[s + i];
+                    let src = &it.chw;
+                    let w = it.rw as usize;
+                    for c in 0..3 {
+                        for y in 0..48usize {
+                            let src_off = (c * 48 + y) * w;
+                            let dst_off = ((i * 3 + c) * 48 + y) * bw;
+                            data[dst_off..dst_off + w].copy_from_slice(&src[src_off..src_off + w]);
+                        }
+                    }
+                }
+                prep_s += t_pad.elapsed().as_secs_f64();
+                let t_run = Instant::now();
+                let input = Tensor::<f32>::from_array(([n, 3usize, 48usize, bw], data))?;
+                let outputs = match self.rec.run(ort::inputs![input]) {
+                    Ok(o) => o,
+                    Err(_) => {
+                        s += n;
+                        continue;
+                    }
+                };
+                let (shape, logits) = outputs[0].try_extract_tensor::<f32>()?;
+                let dims: Vec<usize> = shape.iter().map(|d| *d as usize).collect();
+                infer_s += t_run.elapsed().as_secs_f64();
+                if dims.len() < 3 {
+                    s += n;
+                    continue;
+                }
+                let (d1, d2) = (dims[dims.len() - 2], dims[dims.len() - 1]);
+                let (steps, classes, t_major) = rec_layout(d1, d2, self.dict.len());
+                self.last_classes = classes;
+                self.last_dims = dims.clone();
+                let per_sample = steps * classes;
+                let t_decode = Instant::now();
+                for i in 0..n {
+                    let off = i * per_sample;
+                    if off + per_sample > logits.len() {
+                        continue;
+                    }
+                    let slice = &logits[off..off + per_sample];
+                    let (text, score) = ctc_decode(slice, steps, classes, &self.dict, t_major);
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    let it = &items[s + i];
+                    words.push((
+                        it.b,
+                        Word {
+                            text,
+                            x: it.b.x0 / img.w as f32,
+                            y: it.b.y0 / img.h as f32,
+                            w: it.b.w() / img.w as f32,
+                            h: it.b.h() / img.h as f32,
+                            score,
+                        },
+                    ));
+                }
+                post_s += t_decode.elapsed().as_secs_f64();
+                s += n;
+            }
+            k = end;
+        }
+
+        self.last_rec_ms = t_rec.elapsed().as_secs_f64() * 1000.0;
+        let t_sort = Instant::now();
+        // 分桶批量推理会打乱顺序：按严格全序先按行聚类，再行内按 x 排序
+        words.sort_by(|a, b| a.0.center().1.total_cmp(&b.0.center().1));
+        let mut start = 0usize;
+        while start < words.len() {
+            let anchor_y = words[start].0.center().1;
+            let mut band_h = words[start].0.h();
+            let mut end = start + 1;
+            while end < words.len() {
+                let cy = words[end].0.center().1;
+                let tol = band_h.max(words[end].0.h()) * 0.6;
+                if (cy - anchor_y).abs() > tol {
+                    break;
+                }
+                band_h = band_h.max(words[end].0.h());
+                end += 1;
+            }
+            words[start..end].sort_by(|a, b| a.0.center().0.total_cmp(&b.0.center().0));
+            start = end;
+        }
+        post_s += t_sort.elapsed().as_secs_f64();
+        self.last_prep_ms = prep_s * 1000.0;
+        self.last_infer_ms = infer_s * 1000.0;
+        self.last_post_ms = post_s * 1000.0;
+        Ok(words.into_iter().map(|(_, w)| w).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rec_layout;
+
+    #[test]
+    fn rec_layout_accepts_both_class_counts() {
+        let dict = 6623usize; // PP-OCRv6 small 词典规模（classes = dict + 1 或 + 2）
+        for classes in [dict + 1, dict + 2] {
+            // [1, C, T]（v6 实测）：steps 在前、classes 在后
+            assert_eq!(rec_layout(classes, 40, dict), (40, classes, false));
+            // [1, T, C]：classes 在后
+            assert_eq!(rec_layout(40, classes, dict), (40, classes, true));
+        }
+    }
+
+    #[test]
+    fn rec_layout_falls_back_to_t_major_on_unknown_shape() {
+        assert_eq!(rec_layout(7, 9, 6623), (7, 9, true));
+    }
+}

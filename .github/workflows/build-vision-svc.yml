@@ -1,0 +1,41 @@
+name: Build vision-svc (Rust)
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths:
+      - 'rust/**'
+      - '.github/workflows/build-vision-svc.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: 'rust -> target'
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path rust/Cargo.toml
+
+      - name: Build release vision-svc.exe
+        run: cargo build --release --manifest-path rust/Cargo.toml
+
+      - name: Upload vision-svc artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vision-svc-win-x64
+          path: rust/target/release/vision-svc.exe
+          if-no-files-found: error
