@@ -63,6 +63,12 @@ public partial class MainWindow
             case "Network":
                 NavigateTo(NavMode.Network);
                 return;
+            case "Logs":
+                NavigateTo(NavMode.LogViewer);
+                return;
+            case "Github":
+                NavigateTo(NavMode.GitHub);
+                return;
             case "Settings":
                 _devMode = false;
                 NavigateTo(NavMode.Settings);
