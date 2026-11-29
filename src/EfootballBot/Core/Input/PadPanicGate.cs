@@ -26,7 +26,7 @@ namespace EfootballBot.Core.Input;
 public static class PadPanicGate
 {
     /// <summary>与 <see cref="SharedPadWriter"/> / tools/xinput-proxy 一致的共享内存名。</summary>
-    public const string DefaultName = @"Local\EfootballBot.Pad.v1";
+    public const string DefaultName = EfootballBot.Core.System.AppIdentity.PadSharedMemory;
 
     /// <summary>结构体大小（PadSharedV1）。</summary>
     public const int StructSize = 104;

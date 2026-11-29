@@ -274,14 +274,21 @@ static BOOL ProcessIsTarget(void)
 
 static void OpenShared(void)
 {
-    WCHAR name[256];
-    GetPrivateProfileStringW(L"proxy", L"SharedName", PAD_SHM_NAME, name, _countof(name), g_iniPath);
-    g_shmHandle = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, name);
+    /* 共享内存名固定用编译期常量 PAD_SHM_NAME，不跟 ini 里的 SharedName 走。
+     * 原因：旧版本（以及上游分叉版）投放时会在 ini 里写各自的名字，跟着 ini 打开就可能
+     * 连到另一套程序的映射上——读到的是别人的按键状态，或者自己写的按键被对方覆盖。
+     * ini 里的值只在名字不一致时留一条日志，便于排查"为什么改了名却没生效"。 */
+    WCHAR iniName[256] = {0};
+    GetPrivateProfileStringW(L"proxy", L"SharedName", PAD_SHM_NAME, iniName, _countof(iniName), g_iniPath);
+    if (iniName[0] && _wcsicmp(iniName, PAD_SHM_NAME) != 0)
+        LogW(L"ini 里的 SharedName=%ls 与内置名 %ls 不一致，已忽略 ini、按内置名连接", iniName, PAD_SHM_NAME);
+
+    g_shmHandle = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, PAD_SHM_NAME);
     if (!g_shmHandle) {
-        // Worker 没起 / 名字不一致：自己建一个空映射，避免崩溃，但必须留下可诊断的日志。
+        // Worker 没起：自己建一个空映射，避免崩溃，但必须留下可诊断的日志。
         g_shmHandle = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0,
-                                         sizeof(PadSharedV1), name);
-        LogW(L"共享内存不存在，已自建空映射：名字=%ls（Worker 未启动或 ini 里的名字不一致）", name);
+                                         sizeof(PadSharedV1), PAD_SHM_NAME);
+        LogW(L"共享内存不存在，已自建空映射：名字=%ls（Worker 未启动）", PAD_SHM_NAME);
     }
     if (g_shmHandle) {
         g_shm = (PadSharedV1*)MapViewOfFile(g_shmHandle, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(PadSharedV1));

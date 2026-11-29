@@ -52,7 +52,7 @@ CI（`.github/workflows/xinput-proxy.yml`）用的是 **msys2 的 mingw-w64 gcc*
 |---|---|
 | `TargetProcess` | 进程名白名单，分号分隔；不命中则整体透传 |
 | `TargetId` | 固定 1（targetMask bit0），必须与 Worker 写侧一致 |
-| `SharedName` | 共享内存名，默认 `Local\EfootballBot.Pad.v1` |
+| `SharedName` | 共享内存名，默认 `Local\EfootballBot-Intl.Pad.v1`。**仅留档**：代理只认编译期内置名（见 `pad_shared.h`），不跟 ini 走 |
 | `Enable` | 0 = 永远透传（对照实验） |
 | `CounterHook` | 1 = 每秒复检并抢回被 Steam overlay 改写的导出入口 |
 | `HeartbeatTimeoutMs` | Worker 心跳超时，超时立即透传（fail-safe） |

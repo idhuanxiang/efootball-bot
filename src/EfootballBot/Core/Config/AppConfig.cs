@@ -930,7 +930,7 @@ public sealed class AppConfig
 
     private static bool WithConfigMutex(Action action, int timeoutMs = 3000)
     {
-        string mutexName = @"Local\EfootballBot-Config-Save"
+        string mutexName = AppIdentity.ConfigSaveMutex
             + (AppPaths.Profile.Length == 0 ? "" : "-" + AppPaths.Profile);
         using var mutex = new Mutex(false, mutexName);
         bool owned = false;

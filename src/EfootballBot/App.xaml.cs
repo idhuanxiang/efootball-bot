@@ -205,13 +205,16 @@ public partial class App : Application
     private const string InstanceTag = "";
 #endif
 
-    // 单实例锁与唤醒管道按档案命名：多个 --profile 实例可同时驻留（各自挂一个账号）
-    private static string SingleMutexName =>
-        $@"Local\EfootballBot-SingleInstance-Mutex{InstanceTag}"
-        + (AppPaths.Profile.Length == 0 ? "" : $"-{AppPaths.Profile}");
-    private static string SinglePipeName =>
-        $"EfootballBot-SingleInstance-Pipe{InstanceTag}"
-        + (AppPaths.Profile.Length == 0 ? "" : $"-{AppPaths.Profile}");
+    // 单实例锁与唤醒管道按档案命名：多个 --profile 实例可同时驻留（各自挂一个账号）。
+    // 基础名一律取自 AppIdentity：与上游分叉版同进程名，名字若还用上游那套，
+    // 两套软件就会抢同一把锁（后启动的直接退出），见 AppIdentity.cs 头注释。
+    private static string ProfileSuffix => AppPaths.Profile.Length == 0 ? "" : $"-{AppPaths.Profile}";
+    private static string SingleMutexName => AppIdentity.SingleInstanceMutex + InstanceTag + ProfileSuffix;
+    private static string SinglePipeName => AppIdentity.SingleInstancePipe + InstanceTag + ProfileSuffix;
+
+    /// <summary>1.0.2 之前的单实例锁名（无 -Intl 后缀）。只在"更新重启"时用于等旧实例退出。</summary>
+    private static string LegacySingleMutexName =>
+        @"Local\EfootballBot-SingleInstance-Mutex" + InstanceTag + ProfileSuffix;
 
     private Mutex? _singleMutex;
     private CancellationTokenSource? _pipeCts;
@@ -231,6 +234,10 @@ public partial class App : Application
         if (fromUpdate)
         {
             UpdateApplier.Log("更新重启：新实例等待旧实例退出…");
+            // 旧实例（1.0.2 之前）持的是不带 -Intl 后缀的锁：必须先等它退出。否则新名字
+            // 一开始就能拿到，界面会与仍在收尾（存配置、停 Worker）的旧实例并存一小会儿。
+            for (int i = 0; i < 40 && LegacyInstanceAlive(); i++)
+                Thread.Sleep(500);
             for (int i = 0; i < 40 && !TryOwnSingleMutex(); i++)
                 Thread.Sleep(500);
         }
@@ -279,6 +286,17 @@ public partial class App : Application
         _singleMutex.Dispose();
         _singleMutex = null;
         return false;
+    }
+
+    /// <summary>旧版本（无 -Intl 后缀）的单实例锁是否仍被持有——只用于更新重启时等旧进程退干净。</summary>
+    private static bool LegacyInstanceAlive()
+    {
+        try
+        {
+            if (!Mutex.TryOpenExisting(LegacySingleMutexName, out var m)) return false;
+            using (m) return true;
+        }
+        catch { return false; }   // 名字非法/无权限：当作不在了，继续走正常启动
     }
 
     private void StartPipeServer()

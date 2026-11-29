@@ -23,11 +23,13 @@ public static class PhysicalPadControl
     /// <summary>pad-hide 任务的一次性执行凭证（data\tmp\ 下；挂机启动前由 Worker 写入）。</summary>
     public const string HideRequestFileName = "padhide.req";
 
-    /// <summary>禁用真实手柄任务（挂机启动前由 Worker 触发；请求凭证防登录误触发）。</summary>
-    public const string PadHideTaskName = "EfootballBotPadHide";
+    /// <summary>禁用真实手柄任务（挂机启动前由 Worker 触发；请求凭证防登录误触发）。
+    /// 名字带本项目后缀：与上游分叉版同名任务会互相覆盖（后注册的 /F 直接把对方的删掉），
+    /// 于是"禁用物理手柄"变成谁最后启动谁说了算。</summary>
+    public const string PadHideTaskName = "EfootballBotIntlPadHide";
 
     /// <summary>恢复真实手柄任务（程序退出/启动/登录时触发）。</summary>
-    public const string PadRestoreTaskName = "EfootballBotPadRestore";
+    public const string PadRestoreTaskName = "EfootballBotIntlPadRestore";
 
     /// <summary>已剔除的旧 HidHide 同步任务（一次性清理目标）。</summary>
     public const string LegacySyncTaskName = "EfootballBotHidHideSync";
@@ -42,9 +44,12 @@ public static class PhysicalPadControl
     /// <summary>
     /// shim 目录：必须是与安装位置无关的稳定路径，否则 exe 搬家后任务照样失效。
     /// 仅存放自动生成的启动跳板（约 200B/个），不属于用户数据，故允许落在 %LOCALAPPDATA%。
+    /// 目录名带本项目后缀：同名 shim 文件（pad-hide.vbs 等）若与上游分叉版共用，
+    /// 后写的一方会把计划任务的目标改成自己的 exe。
     /// </summary>
     public static string ShimDir => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "EfootballBot");
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        EfootballBot.Core.System.AppIdentity.TempFolderName);
 
     /// <summary>shim vbs 文件路径（文件名与任务参数同名）。</summary>
     public static string ShimPathFor(string arg) => Path.Combine(ShimDir, $"pad-{arg}.vbs");
@@ -291,8 +296,11 @@ public static class PhysicalPadControl
             string[] parts = raw.Split('|');
             int pid = int.Parse(parts[0]);
             using var p = global::System.Diagnostics.Process.GetProcessById(pid);
+            // 精确匹配本程序的 exe 名（不再用"名字里含 EfootballBot"）：同机可能装着
+            // 同名的上游分叉版，Contains 会把它的进程也算成自己
+            string self = global::System.IO.Path.GetFileNameWithoutExtension(Environment.ProcessPath ?? "");
             if (p is not { HasExited: false } ||
-                !p.ProcessName.Contains("EfootballBot", StringComparison.OrdinalIgnoreCase))
+                !string.Equals(p.ProcessName, self, StringComparison.OrdinalIgnoreCase))
                 return false;
             // 标记带启动时间时校验：PID 被新进程复用则 ticks 不同 → 判为旧残留，允许恢复
             if (parts.Length > 1 && long.TryParse(parts[1], out long expectedTicks) && expectedTicks > 0)

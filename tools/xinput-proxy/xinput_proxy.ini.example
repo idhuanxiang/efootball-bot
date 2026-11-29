@@ -4,8 +4,9 @@
 TargetProcess=eFootball.exe
 ; 固定 1（PAD_TARGET_GLOBAL，本期只支持国际服）
 TargetId=1
-; 共享内存名（与 Worker 侧一致）
-SharedName=Local\EfootballBot.Pad.v1
+; 共享内存名（固定，仅作留档：代理只认编译期内置名，不跟 ini 走——旧 ini 里可能写着
+; 上游分叉版的名字，跟着它打开会连到别人的映射上）
+SharedName=Local\EfootballBot-Intl.Pad.v1
 ; 1=启用接管；0=永远透传（用于回归对比测试）
 Enable=1
 ; 1=写 xinput_proxy.log

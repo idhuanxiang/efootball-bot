@@ -896,7 +896,9 @@ public partial class MainWindow
                 // 注意：这里是普通字符串（非逐字），\\ 会写成单个反斜杠；
                 // 写成 @"...Local\\EfootballBot..." 会让 ini 里出现两个反斜杠，
                 // 代理与 Worker 的映射名对不上 → 永远读不到状态（2026-11-11 实机踩到）。
-                "SharedName=Local\\EfootballBot.Pad.v1",
+                // 名字取自 AppIdentity，与 C 侧 PAD_SHM_NAME 一致；代理已不再信任 ini 里的
+                // 自定义名（旧 ini 可能写着上游的名字，跟着它走会连到别人的映射上）。
+                "SharedName=" + EfootballBot.Core.System.AppIdentity.PadSharedMemory,
                 "Enable=1",
                 "Log=1",
                 "CounterHook=1",

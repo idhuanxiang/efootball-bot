@@ -75,7 +75,7 @@ public static class PadProxyAssets
 
         // 程序放在 Program Files 下时 data\ 不可写 → 退到系统临时目录，投放照样能走。
         return Extract(fileName, Path.Combine(
-            Path.GetTempPath(), "EfootballBot", "proxy", VersionTag));
+            Path.GetTempPath(), EfootballBot.Core.System.AppIdentity.TempFolderName, "proxy", VersionTag));
     }
 
     /// <summary>解压缓存目录：data\tmp\proxy\v{程序版本}\——版本一换就换目录，不会拿到上一版的旧 DLL。</summary>

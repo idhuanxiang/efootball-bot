@@ -156,6 +156,9 @@ public sealed class BotEngine : IDisposable
     private DateTime _lastSidecarStatAt;
     /// <summary>黑帧暂停告警上次输出时间（30s 节流）。</summary>
     private DateTime _lastBlackLogAt;
+    /// <summary>连续全黑帧计数：单帧黑是过场/回放闪黑，连续 3 帧才是捕获看不见画面。
+    /// 出现任一正常帧即清零（见决策前的黑帧分支）。</summary>
+    private int _blackFrameStreak;
     /// <summary>不可信帧（软件自身界面/游戏被遮挡）暂停告警上次输出时间（30s 节流）。</summary>
     private DateTime _lastUntrustedLogAt;
     /// <summary>本轮观测到的帧为何不可信：null=可信，"own_gui"=拍到了本软件界面，
@@ -691,18 +694,27 @@ public sealed class BotEngine : IDisposable
                         // 输出属主不匹配）→ 感知全盲，此时的任何"识别"都是噪声。挂起场景决策，
                         // 绝不盲按：2026-10-11 用户实机，黑帧被角区探针连续判成 InMatch，
                         // 随机按 A 把联赛主页当比赛挂机、误开新比赛、不选难度不买道具。
+                        //
+                        // 但单帧全黑不等于捕获坏了：比赛里的回放、慢镜头、庆祝与场景切换会闪出一帧
+                        // 纯黑（2026-11-30 实机日志：00:35 / 00:42 / 00:55 / 01:02 各一次，下一轮就有
+                        // 画面）。原实现单帧即 WARN 并停 1 秒，日志看着像故障、实际只是过场。现在按
+                        // "连续"分档：前两帧只静默跳过本轮（照样不按键，安全性不变），连续 3 帧才
+                        // 判定捕获真的看不见画面并告警（30 秒节流）。
                         if (Observation.LatestFrame is { } blindFrame && IsMostlyBlack(blindFrame))
                         {
-                            if ((DateTime.Now - _lastBlackLogAt).TotalSeconds >= 30)
+                            _blackFrameStreak++;
+                            bool sustained = _blackFrameStreak >= 3;
+                            if (sustained && (DateTime.Now - _lastBlackLogAt).TotalSeconds >= 30)
                             {
                                 _lastBlackLogAt = DateTime.Now;
-                                LogInternal("捕获画面全黑：已暂停挂机操作（黑帧下不识别不按键），等待画面恢复…" +
+                                LogInternal($"捕获画面连续 {_blackFrameStreak} 帧全黑：已暂停挂机操作（黑帧下不识别不按键），等待画面恢复…" +
                                     "若持续出现，请勿最小化游戏窗口，或到设置里切换捕获模式", LogLevel.Warn);
                             }
                             RecordPerf(roundStartTick, actionStartMs);
-                            await Task.Delay(1000, token);
+                            await Task.Delay(sustained ? 1000 : 350, token);
                             continue;
                         }
+                        _blackFrameStreak = 0;
                         // 掉线重连弹窗（系统级）：与服务器通讯中断时游戏自己弹出，盖在任何界面上
                         // （实机 2026-11-20 11:10：天梯巅峰赛跑到一半弹出「要重新连接吗？」
                         //   和 实况足球 进行通讯时发生未知错误 / 上＝取消（默认焦点）、下＝重试）。

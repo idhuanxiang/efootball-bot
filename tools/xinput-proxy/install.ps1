@@ -23,7 +23,7 @@ param(
     [switch]$ConfirmProxy,
     [string]$TargetDir,
     [string]$ProcessName = 'eFootball.exe',
-    [string]$SharedName = 'Local\EfootballBot.Pad.v1'
+    [string]$SharedName = 'Local\EfootballBot-Intl.Pad.v1'
 )
 
 $ErrorActionPreference = 'Stop'

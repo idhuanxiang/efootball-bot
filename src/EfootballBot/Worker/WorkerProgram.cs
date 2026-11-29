@@ -258,7 +258,7 @@ public static class WorkerProgram
                     ring = Volatile.Read(ref previewRing);
                     if (ring is null)
                     {
-                        string ringName = $@"Local\EfootballBot.Preview-{pid}";
+                        string ringName = AppIdentity.PreviewRingPrefix + pid;
                         try
                         {
                             var created = new UploadFrameRing(ringName, 640, 360, slots: 2);

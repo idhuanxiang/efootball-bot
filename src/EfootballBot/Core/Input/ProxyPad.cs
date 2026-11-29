@@ -33,7 +33,7 @@ public sealed class ProxyPad : IVirtualPad
     private short _leftX, _leftY, _rightX, _rightY;
 
     public ProxyPad(uint targetMask = SharedPadWriter.TargetGlobal,
-                    string sharedName = @"Local\EfootballBot.Pad.v1",
+                    string sharedName = EfootballBot.Core.System.AppIdentity.PadSharedMemory,
                     Action<string>? log = null)
     {
         _writer = new SharedPadWriter(sharedName);

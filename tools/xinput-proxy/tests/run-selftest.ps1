@@ -31,7 +31,7 @@ $ini = @"
 [proxy]
 TargetProcess=pad_proxy_selftest.exe
 TargetId=1
-SharedName=Local\EfootballBot.Pad.v1
+SharedName=Local\EfootballBot-Intl.Pad.v1
 Enable=1
 Log=1
 CounterHook=1

@@ -189,6 +189,8 @@ public sealed class SidecarCaptureProvider : ICaptureProvider
     }
 
     private bool _blackWarned;
+    /// <summary>连续全黑的起始时刻（TickCount64；0 = 当前帧不是黑帧）。</summary>
+    private long _blackSinceTick;
     private bool _backendLogged;
     /// <summary>sidecar 实际使用的捕获后端（auto 模式可能已从 DXGI 切到 WGC）。</summary>
     private string? _backend;
@@ -200,13 +202,28 @@ public sealed class SidecarCaptureProvider : ICaptureProvider
         // 上层 BotEngine 的黑帧校验会据此暂停决策等画面恢复。
         // 注意：后端已经是 WGC 时不存在"回退 WGC"这回事（旧文案就错在这里——日志里
         // 7 次全是「后端 = wgc」之后的同一条「将回退 WGC」，看日志的人会以为切换没生效）。
-        if (!_blackWarned && IsMostlyBlack(frame))
+        //
+        // 单帧黑不算故障：比赛回放/切场景会闪一帧纯黑，而这里是每帧都过的推送口，
+        // 一帧就提示等于把正常过场报成捕获坏了。改成"黑帧持续 ≥1.5 秒"才提示一次。
+        if (!_blackWarned)
         {
-            _blackWarned = true;
-            bool alreadyWgc = string.Equals(_backend, "wgc", StringComparison.OrdinalIgnoreCase);
-            SidecarLog?.Invoke("Warn", alreadyWgc
-                ? "sidecar 捕获到的画面接近全黑（当前已是 WGC 窗口捕获，无需切换；多为加载/切页过渡帧，持续出现请检查游戏窗口是否被遮挡或最小化）"
-                : "sidecar 捕获到的画面接近全黑（桌面复制在黑屏/虚拟显示器/远程会话下会这样），建议改用 WGC 窗口捕获");
+            if (IsMostlyBlack(frame))
+            {
+                long blackNow = Environment.TickCount64;
+                if (_blackSinceTick == 0) _blackSinceTick = blackNow;
+                else if (blackNow - _blackSinceTick >= 1500)
+                {
+                    _blackWarned = true;
+                    bool alreadyWgc = string.Equals(_backend, "wgc", StringComparison.OrdinalIgnoreCase);
+                    SidecarLog?.Invoke("Warn", alreadyWgc
+                        ? "sidecar 捕获到的画面持续全黑（已持续 1.5 秒以上；当前已是 WGC 窗口捕获，无需切换）。请检查游戏窗口是否被遮挡、最小化，或游戏是否还在输出画面"
+                        : "sidecar 捕获到的画面持续全黑（已持续 1.5 秒以上；桌面复制在黑屏/虚拟显示器/远程会话下会这样），建议改用 WGC 窗口捕获");
+                }
+            }
+            else
+            {
+                _blackSinceTick = 0;
+            }
         }
 
         _latest = frame;

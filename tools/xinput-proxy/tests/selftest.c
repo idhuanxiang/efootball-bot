@@ -67,7 +67,7 @@ int main(int argc, char** argv)
         else if (strcmp(argv[i], "--expect-passthrough") == 0) expectPassthrough = true;
         else if (strcmp(argv[i], "--expect-foreign-caller") == 0) expectForeignCaller = true;
     }
-    const char* shmName = "Local\\EfootballBot.Pad.v1";
+    const char* shmName = "Local\\EfootballBot-Intl.Pad.v1";   // 必须与 pad_shared.h 一致
     HANDLE map = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0,
                                     sizeof(PadSharedV1), shmName);
     if (!map) { printf("FATAL: CreateFileMapping failed %lu\n", GetLastError()); return 2; }

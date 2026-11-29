@@ -6,7 +6,10 @@
 #include <stdint.h>
 #include <windows.h>
 
-#define PAD_SHM_NAME      L"Local\\EfootballBot.Pad.v1"
+/* 共享内存名必须与 Worker 侧 Core/System/AppIdentity.cs 的 PadSharedMemory 完全一致。
+ * "-Intl" 后缀是刻意加的：与上游分叉版同进程名，若共用一块映射，一边写的按键会被
+ * 另一边的代理读到（两套软件同时开着时表现为手柄乱跳）。 */
+#define PAD_SHM_NAME      L"Local\\EfootballBot-Intl.Pad.v1"
 #define PAD_SHM_MAGIC     0x44415045u   /* 'EPAD' */
 #define PAD_SHM_VERSION   1u
 

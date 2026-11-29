@@ -82,7 +82,10 @@ public static class FastGithubKernel
 
     private static string MirrorFile => Path.Combine(KernelDataDir, "mirror.txt");
     private static string CacheFile => Path.Combine(KernelDataDir, "nodes.txt");
-    private static string CliReportFile => Path.Combine(Path.GetTempPath(), "fastgithub_cli.txt");
+    /// <summary>CLI 一次性报告文件：按进程唯一命名。固定名（fastgithub_cli.txt）在同机
+    /// 开着上游分叉版时会被两边交替覆盖，读到的节点可能来自对方的调用。</summary>
+    private static string CliReportFile => Path.Combine(Path.GetTempPath(),
+        $"{AppIdentity.TempFolderName}-fastgithub-{Environment.ProcessId}.txt");
 
     /// <summary>内核下载包地址（未套镜像的原始地址）。</summary>
     public static string ReleaseAssetUrl =>

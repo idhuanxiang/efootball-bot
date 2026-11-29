@@ -35,7 +35,7 @@ public sealed unsafe class SharedPadWriter : IDisposable
     private byte _lt, _rt;
     private short _lx, _ly, _rx, _ry;
 
-    public SharedPadWriter(string name = @"Local\EfootballBot.Pad.v1")
+    public SharedPadWriter(string name = EfootballBot.Core.System.AppIdentity.PadSharedMemory)
     {
         _mmf = MemoryMappedFile.CreateOrOpen(name, StructSize);
         _view = _mmf.CreateViewAccessor(0, StructSize);
