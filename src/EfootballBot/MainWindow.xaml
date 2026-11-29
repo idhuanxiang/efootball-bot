@@ -370,16 +370,18 @@
                     <StackPanel Orientation="Horizontal" Margin="0,20,0,0">
                         <Button Content="开始挂机" Style="{StaticResource PrimaryBtn}" MinWidth="132"
                                 Click="BtnHomeStart_Click"/>
-                        <Button Content="加群与反馈" Style="{StaticResource GhostBtn}" MinWidth="118"
+                        <Button Content="反馈与 Issue" Style="{StaticResource GhostBtn}" MinWidth="118"
                                 Margin="10,0,0,0" Click="BtnHomeFeedback_Click"/>
                     </StackPanel>
 
-                    <!-- 模块目录：两栏分组（挂机模块 / 工具），一行一个去处 -->
+                    <!-- 模块目录：两栏分组（挂机模块 / 工具），一行一个去处。
+                         左右不等宽：左栏四个挂机模块、副标题长，给宽一些；右栏两个短条目给窄一些，
+                         右栏卡片按行高等分拉满，两栏底部自然齐平，不留空档。 -->
                     <Grid Margin="0,30,0,0">
                         <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="28"/>
-                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="1.15*"/>
+                            <ColumnDefinition Width="26"/>
+                            <ColumnDefinition Width="0.85*"/>
                         </Grid.ColumnDefinitions>
 
                         <StackPanel Grid.Column="0">
@@ -482,9 +484,14 @@
                             </Border>
                         </StackPanel>
 
-                        <StackPanel Grid.Column="2">
-                            <TextBlock Text="工具" Style="{StaticResource GroupLabel}"/>
-                            <Border Style="{StaticResource HomeRow}" Tag="Network"
+                        <Grid Grid.Column="2">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="*"/>
+                                <RowDefinition Height="*"/>
+                            </Grid.RowDefinitions>
+                            <TextBlock Grid.Row="0" Text="工具" Style="{StaticResource GroupLabel}"/>
+                            <Border Grid.Row="1" Style="{StaticResource HomeRow}" Tag="Network"
                                     MouseLeftButtonUp="BtnHomeTile_Click">
                                 <Grid>
                                     <Grid.ColumnDefinitions>
@@ -508,7 +515,7 @@
                                           Stretch="Uniform" VerticalAlignment="Center"/>
                                 </Grid>
                             </Border>
-                            <Border Style="{StaticResource HomeRow}" Tag="Settings"
+                            <Border Grid.Row="2" Style="{StaticResource HomeRow}" Tag="Settings"
                                     MouseLeftButtonUp="BtnHomeTile_Click">
                                 <Grid>
                                     <Grid.ColumnDefinitions>
@@ -533,10 +540,10 @@
                                           Stretch="Uniform" VerticalAlignment="Center"/>
                                 </Grid>
                             </Border>
-                        </StackPanel>
+                        </Grid>
                     </Grid>
 
-                    <!-- 页脚：群号 + 反馈入口 + 版本（版本号仍由代码写入 TxtVersionChip） -->
+                    <!-- 页脚：反馈入口 + 版本（版本号仍由代码写入 TxtVersionChip） -->
                     <Rectangle Style="{StaticResource Hairline}" Margin="0,26,0,0"/>
                     <Grid Margin="0,12,0,0">
                         <Grid.ColumnDefinitions>
@@ -544,9 +551,7 @@
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
                         <StackPanel>
-                            <TextBlock FontSize="12" Foreground="{DynamicResource TextSecondary}"
-                                       Text="QQ 群 1128646247"/>
-                            <TextBlock FontSize="11.5" Margin="0,3,0,0" TextWrapping="Wrap"
+                            <TextBlock FontSize="11.5" TextWrapping="Wrap"
                                        Foreground="{DynamicResource TextMuted}"
                                        Text="反馈走「工具 → 反馈 → 诊断报告」一键打包；挂机中出问题点「发现问题手动停止」，会自动截取游戏画面一起打包。"/>
                         </StackPanel>
@@ -2039,7 +2044,7 @@
                                     <RowDefinition Height="Auto"/>
                                 </Grid.RowDefinitions>
                                 <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
-                                <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="出问题点这里：一键打包"/><Run Text="系统环境、程序日志与崩溃记录"/><Run Text="，"/><Run Text="发到群里即可远程排查"/></TextBlock>
+                                <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="出问题点这里：一键打包"/><Run Text="系统环境、程序日志与崩溃记录"/><Run Text="，"/><Run Text="随 Issue 一起提交即可远程排查"/></TextBlock>
                                 <Ellipse Grid.Row="1" Style="{StaticResource BulletDot}"/>
                                 <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="全程只读"/><Run Text="，不改系统设置，生成约 1~2 分钟"/></TextBlock>
                             </Grid>
@@ -2061,24 +2066,34 @@
                         </StackPanel>
                     </Border>
 
-                    <!-- ===== 反馈交流 ===== -->
+                    <!-- ===== 问题反馈（GitHub Issue） ===== -->
                     <Border Style="{StaticResource Card}" Margin="0,0,0,0">
                         <StackPanel>
                             <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
                                 <Rectangle Style="{StaticResource CardTitleBar}"/>
-                                <TextBlock Text="反馈交流" Style="{StaticResource H2}"/>
+                                <TextBlock Text="问题反馈" Style="{StaticResource H2}"/>
                             </StackPanel>
-                            <Grid Margin="0,3,0,2" MaxWidth="520" HorizontalAlignment="Left">
+                            <Grid Margin="0,3,0,2" MaxWidth="560" HorizontalAlignment="Left">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="Auto"/>
                                     <ColumnDefinition Width="*"/>
                                 </Grid.ColumnDefinitions>
                                 <Grid.RowDefinitions>
                                     <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
                                 </Grid.RowDefinitions>
                                 <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
-                                <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="问题反馈与交流请加 QQ 群："/><Run Text="1128646247"/></TextBlock>
+                                <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="Bug、功能建议、模块跑不通都走项目 Issue 区，"/><Run Text="反馈包（zip）作为附件一起提交"/></TextBlock>
+                                <Ellipse Grid.Row="1" Style="{StaticResource BulletDot}"/>
+                                <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="写清现象比只发压缩包管用"/><Run Text="：卡在哪一步、点了什么没反应、什么时候开始的，版本号在页面右下角"/></TextBlock>
                             </Grid>
+                            <WrapPanel Margin="0,12,0,0">
+                                <Button x:Name="BtnOpenIssue" Content="提交 Issue" Style="{StaticResource GhostBtn}"
+                                        Padding="14,7" Click="BtnOpenIssue_Click"/>
+                                <TextBlock x:Name="TxtIssueUrl" Text="github.com/idhuanxiang/efootball-bot/issues"
+                                           FontSize="11.5" VerticalAlignment="Center" Margin="12,0,0,0"
+                                           Foreground="{DynamicResource TextMuted}"/>
+                            </WrapPanel>
                         </StackPanel>
                     </Border>
                 </StackPanel>

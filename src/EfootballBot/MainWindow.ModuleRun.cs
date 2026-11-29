@@ -85,7 +85,7 @@ public partial class MainWindow
         => await ManualStopWithReportAsync();
     /// <summary>
     /// 发现问题手动停止：≈一键结束，但先自动截取当前游戏画面，走诊断报告渠道生成反馈包，
-    /// 并提示用户把包发给作者、可一键打开目录。
+    /// 并提示用户把包提交到 Issue、可一键打开目录。
     /// 顺序：截图（趁游戏还在运行）→ 停止 → 可选补充说明弹窗 → 生成反馈包 → 提示+跳转目录。
     /// </summary>
     private async Task ManualStopWithReportAsync()
@@ -139,7 +139,7 @@ public partial class MainWindow
             AppendLog($"[手动停止] 反馈包已生成：{result}", LogLevel.Success);
             if (EfootballBot.Views.AppDialog.Confirm(this,
                 "反馈包已生成",
-                "反馈包已生成完毕。\n\n请把下面这个文件直接发给作者（或发到反馈群），即可帮你定位问题：\n\n" +
+                "反馈包已生成完毕。\n\n请把下面这个文件作为附件提交到项目 Issue（工具 → 反馈 → 提交 Issue），即可帮你定位问题：\n\n" +
                 result + "\n\n是否现在打开反馈包所在目录？",
                 "打开目录", "暂不"))
                 OpenDiagResult(result);

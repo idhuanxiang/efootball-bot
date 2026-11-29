@@ -86,7 +86,7 @@
                                         <ColumnDefinition Width="*"/>
                                     </Grid.ColumnDefinitions>
                                     <Ellipse Style="{StaticResource BulletDot}"/>
-                                    <TextBlock Grid.Column="1" Style="{StaticResource BulletText}" Margin="0"><Run Text="本项目原始作者为 "/><Run Text="Dabao#1392" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}"/><Run Text="；本仓库在其基础上剥离国服相关功能后，仅面向 Steam 国际服继续维护"/></TextBlock>
+                                    <TextBlock Grid.Column="1" Style="{StaticResource BulletText}" Margin="0"><Run Text="本项目源于 "/><Run Text="Dabao#1392" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}"/><Run Text=" 的开源作品；在本仓库剥离国服相关功能后，仅面向 Steam 国际服继续维护"/></TextBlock>
                                 </Grid>
                             </StackPanel>
                         </Border>
@@ -99,8 +99,14 @@
                                         <ColumnDefinition Width="Auto"/>
                                         <ColumnDefinition Width="*"/>
                                     </Grid.ColumnDefinitions>
-                                    <Ellipse Style="{StaticResource BulletDot}"/>
-                                    <TextBlock Grid.Column="1" Style="{StaticResource BulletText}" Margin="0"><Run Text="Henry"/><Run Text="　·　原始仓库：github.com/abababaaaa/efootball-bot"/></TextBlock>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                    </Grid.RowDefinitions>
+                                    <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
+                                    <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}" Margin="0"><Run Text="Henry"/><Run Text="　·　项目地址：github.com/idhuanxiang/efootball-bot"/></TextBlock>
+                                    <Ellipse Grid.Row="1" Style="{StaticResource BulletDot}"/>
+                                    <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}" Margin="0"><Run Text="问题反馈：github.com/idhuanxiang/efootball-bot/issues"/><Run Text="（新版本也在 Release 区发布）"/></TextBlock>
                                 </Grid>
                             </StackPanel>
                         </Border>

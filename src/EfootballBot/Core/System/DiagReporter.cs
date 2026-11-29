@@ -371,7 +371,7 @@ if ($steam) {
         }
     }
 
-    /// <summary>附带最近崩溃 dump（最多 2 份，单份 ≤100MB——QQ 群文件友好），返回结果说明。</summary>
+    /// <summary>附带最近崩溃 dump（最多 2 份，单份 ≤100MB——GitHub Issue 附件上限之内），返回结果说明。</summary>
     private static string CopyCrashDumps(string dir, StringBuilder report)
     {
         try

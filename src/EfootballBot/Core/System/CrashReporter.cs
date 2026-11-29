@@ -62,8 +62,8 @@ public static class CrashReporter
             if (latest.Count == 0) return null;
             var t = latest[0].LastWriteTime.ToString("MM-dd HH:mm");
             return latest.Count == 1
-                ? $"检测到 {t} 的一次崩溃记录（{latest[0].Name}）。请到 设置→关于 生成反馈包发到群里，便于定位问题。"
-                : $"检测到 {latest.Count} 份崩溃记录（最近 {t}）。请到 设置→关于 生成反馈包发到群里，便于定位问题。";
+                ? $"检测到 {t} 的一次崩溃记录（{latest[0].Name}）。请到 工具→反馈 生成反馈包，作为附件提交到项目 Issue，便于定位问题。"
+                : $"检测到 {latest.Count} 份崩溃记录（最近 {t}）。请到 工具→反馈 生成反馈包，作为附件提交到项目 Issue，便于定位问题。";
         }
         catch { return null; }
     }

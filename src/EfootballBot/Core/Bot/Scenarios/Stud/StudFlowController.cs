@@ -1280,7 +1280,7 @@ public sealed class StudFlowController
 
     private int Abort(string reason)
     {
-        _log($"[种马] {reason}，已停止挂机；请把当前画面截图与日志发到反馈群", LogLevel.Error);
+        _log($"[种马] {reason}，已停止挂机；请把当前画面截图与日志提交到项目 Issue（工具 → 反馈）", LogLevel.Error);
         _engine.Stop();
         return 0;
     }

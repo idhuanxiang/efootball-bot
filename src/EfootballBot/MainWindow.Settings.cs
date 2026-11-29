@@ -1099,6 +1099,11 @@ public partial class MainWindow
     private void OpenDiagResult(string result)
         => _ = OpenPathAsync(result, reveal: File.Exists(result));
 
+    /// <summary>跳到项目的 Issue 新建页：仓库地址取自 Updater.DefaultRepository，
+    /// 换仓库只改那一处常量，这里跟着走。</summary>
+    private void BtnOpenIssue_Click(object sender, RoutedEventArgs e)
+        => _ = OpenUrlAsync($"https://github.com/{Updater.DefaultRepository}/issues/new");
+
     // ================= 自动更新事件 =================
 
     private UpdateInfo? _pendingUpdate;
