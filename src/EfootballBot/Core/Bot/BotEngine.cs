@@ -1069,9 +1069,8 @@ public sealed class BotEngine : IDisposable
         }
         processName ??= GameWindow.GlobalProcessName;
         _window = GameWindow.FindFirst(processName)
-            ?? throw new InvalidOperationException(processName.Contains("Online")
-                ? "未找到正在运行的游戏窗口，请先启动游戏。"
-                : "未找到正在运行的 eFootball 游戏窗口，请先启动游戏。");
+            ?? throw new InvalidOperationException(
+                "未找到正在运行的 eFootball 游戏窗口，请先启动游戏。");
         // 管理员权限失配检测：游戏提权而本程序未提权时，UIPI 会拦截跨完整性级别的窗口操作与
         // 窗口消息（后台停靠 SetWindowPos 恒 ERROR_ACCESS_DENIED、后台鼠标注入失效；
         // WGC 捕获走 DWM，部分环境仍正常出图——2026-10-15 实机：画面正常但停靠失效）。
@@ -1373,7 +1372,7 @@ public sealed class BotEngine : IDisposable
             return false;
         }
         // ④ 拉起游戏
-        if (!TryLaunchGame(procName, out string launchError))
+        if (!TryLaunchGame(out string launchError))
         {
             LogInternal($"[跳过普通比赛] 启动游戏失败：{launchError}——游戏已被关闭且无法拉起，停止挂机", LogLevel.Error);
             StopWithError("跳过普通比赛时游戏无法重新启动：" + launchError);
@@ -1443,7 +1442,8 @@ public sealed class BotEngine : IDisposable
     /// 拉起游戏：优先 Steam 正式链路（steam://rungameid/1665460，等效库内快捷方式，
     /// Steam 未启动会自动带起且不依赖安装位置），无 Steam 时回退定位到的 exe 直启。
     /// </summary>
-    private bool TryLaunchGame(string procName, out string error)
+    /// <summary>拉起游戏：先走 Steam 协议，失败再直接启动本体 exe。</summary>
+    private bool TryLaunchGame(out string error)
     {
         error = "";
         try

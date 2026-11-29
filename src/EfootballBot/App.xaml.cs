@@ -37,7 +37,7 @@ public partial class App : Application
             else if (args[i].StartsWith("--page=", StringComparison.Ordinal))
                 StartupPage = args[i]["--page=".Length..];
         }
-        if (args.Length > 0 && args[0] is "--dump" or "--cn-dump")
+        if (args.Length > 0 && args[0] == "--dump")
         {
             Startup += async (_, _) =>
             {

@@ -348,7 +348,6 @@
                 <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
 
-            <!-- ===== 首页（开屏页） ===== -->
             <!-- ===== 首页（开屏页）：一句话定位 + 两个动作 + 两栏模块目录 ===== -->
             <ScrollViewer x:Name="HomePanel" Grid.Row="2" Visibility="Collapsed"
                           Style="{StaticResource PageScroll}" HorizontalScrollBarVisibility="Disabled"

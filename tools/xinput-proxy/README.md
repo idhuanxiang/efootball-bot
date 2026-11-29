@@ -21,13 +21,18 @@ XINPUT1_3.dll ILT: 0x8000000000000002 (XInputGetState), 0x8000000000000003 (XInp
 
 ## 构建
 
-本地没有 MSVC 时走 CI（`.github/workflows/xinput-proxy.yml`，windows-latest 自带 MSVC）：
+产物是**两个** DLL（同一份源码、两个 `.def`）：`xinput1_3.dll` 管游戏自身的静态导入，
+`xinput1_4.dll` 管 SDL2 / 中间件的动态加载。csproj 内嵌、设置页投放、CI 都成对使用，
+本地构建请两个一起出，别只编 1_3。
 
 ```bat
-build.bat                 :: 需要 x64 Native Tools Command Prompt
+build.bat                 :: 需要 x64 Native Tools Command Prompt（MSVC，两个 DLL 都编）
 ```
 
-产物：`xinput1_3.dll`（x64，约 30–60 KB）+ `xinput_proxy.ini`。
+CI（`.github/workflows/xinput-proxy.yml`）用的是 **msys2 的 mingw-w64 gcc**，不是 MSVC
+（MSVC 与 `/DEF` 的组合在 CI 上历史失败）；发版产物以 CI 为准。
+
+产物：`xinput1_3.dll` + `xinput1_4.dll`（x64，各约 30–60 KB）+ `xinput_proxy.ini`。
 
 > 分发形态：主程序把这两个 DLL 作为 `EmbeddedResource`（逻辑名 `EfootballBot.Proxy.xinput1_3.dll` /
 > `EfootballBot.Proxy.xinput1_4.dll`）打进单文件 exe，运行时由 `Core/Input/PadProxyAssets.cs` 解压到
@@ -73,15 +78,17 @@ build.bat                 :: 需要 x64 Native Tools Command Prompt
 
 ## 本机无 MSVC 也能构建/验证
 
-本仓库自带便携 gcc（`tools/_toolchain/w64devkit`，仅构建用，不入发布）：
+仓库**不自带**编译器（`tools/_toolchain` 不入库）。装 msys2 的 mingw-w64 或 w64devkit，
+把 `gcc` 放进 PATH 即可：
 
 ```powershell
-& tools\_toolchain\w64devkit\w64devkit\bin\gcc.exe -shared -O2 -Wall `
-  -o tools\xinput-proxy\xinput1_3.dll `
+gcc -shared -O2 -Wall -o tools\xinput-proxy\xinput1_3.dll `
   tools\xinput-proxy\xinput1_3.c tools\xinput-proxy\xinput1_3.def -lkernel32 -luser32 -static-libgcc
+gcc -shared -O2 -Wall -o tools\xinput-proxy\xinput1_4.dll `
+  tools\xinput-proxy\xinput1_3.c tools\xinput-proxy\xinput1_4.def -lkernel32 -luser32 -static-libgcc
 
 powershell -File tools\xinput-proxy\verify-dll.ps1        # 序号校验（PASS/FAIL）
-powershell -File tools\xinput-proxy\tests\run-selftest.ps1   # 13 项功能自测
+powershell -File tools\xinput-proxy\tests\run-selftest.ps1   # 13 项功能自测（gcc 不在 PATH 时用 -Gcc 指定）
 powershell -File tools\xinput-proxy\install.ps1 -Install -ConfirmProxy   # 投放（缺省 DryRun）
 ```
 

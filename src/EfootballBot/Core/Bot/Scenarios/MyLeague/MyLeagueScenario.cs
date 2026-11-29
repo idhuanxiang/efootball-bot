@@ -223,10 +223,10 @@ public class MyLeagueScenario : IScenario, IModuleLifecycle
             screen = MatchScreen.Unknown;
         }
         _memory.Record(screen, now);
-        // 启动引导（国际服）：若游戏停在其他模块页（周活动/天梯/巅峰赛），先 B 收敛回主页，
+        // 启动引导：若游戏停在其他模块页（周活动/AI 天梯），先 B 收敛回主页，
         // 否则共享分类会把该页当"前往比赛"直接开赛，导致从别的模块页启动本模块时永远到不了。
         // 借其他模块 Brain 认残留页（架构锁允许只读借用 Brain.Classify）；本模块页/主页/比赛中跳过。
-        if (SupportsOcrTileNav && !_enteredFromHub) // 国际服标志（进错卡交下方 _enteredFromHub 恢复；旧客户端子类关闭此引导）
+        if (SupportsOcrTileNav && !_enteredFromHub) // 进错卡交下方 _enteredFromHub 恢复
         {
             // AI 天梯「组别主页」专有词（用户 2026-11-29 实机：站在该页启动我的联赛，
             // 共享决策把「前往比赛」当本模块主按钮直接按下 → 开了 AI 天梯的比赛）。

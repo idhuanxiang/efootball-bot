@@ -246,9 +246,15 @@ static void LoadIni(void)
         }
     }
     UINT id = GetPrivateProfileIntW(L"proxy", L"TargetId", 1, g_iniPath);
-    g_targetBit = (id == 2) ? PAD_TARGET_CN : PAD_TARGET_GLOBAL;
-    g_proxyEnabled = GetPrivateProfileIntW(L"proxy", L"Enable", 1, g_iniPath) != 0;
     g_logEnabled = GetPrivateProfileIntW(L"proxy", L"Log", 1, g_iniPath) != 0;
+    /* 目标位固定 PAD_TARGET_GLOBAL（0x0001）：本仓库只支持国际服，Worker 写侧也只写这一位。
+     * 旧双服部署残留的 TargetId=2 曾映射到 0x0002，而 0x0002 现在没有任何一方会写 ——
+     * 按它算 targetMask 会恒不匹配，表现为「BotOwns 永远 false、按键全无反应」。
+     * 所以非 1 的值一律归一到 GLOBAL，并留一条日志便于排查旧 ini。 */
+    g_targetBit = PAD_TARGET_GLOBAL;
+    if (id != 1)
+        LogW(L"xinput_proxy.ini 的 TargetId=%u 已废弃（本仓库只支持国际服），已按 TargetId=1（PAD_TARGET_GLOBAL）处理", id);
+    g_proxyEnabled = GetPrivateProfileIntW(L"proxy", L"Enable", 1, g_iniPath) != 0;
     g_counterHook = GetPrivateProfileIntW(L"proxy", L"CounterHook", 1, g_iniPath) != 0;
     g_callerScope = GetPrivateProfileIntW(L"proxy", L"CallerScope", 1, g_iniPath) != 0;
     g_heartbeatTimeout = (ULONGLONG)GetPrivateProfileIntW(L"proxy", L"HeartbeatTimeoutMs",

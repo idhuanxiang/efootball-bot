@@ -12,7 +12,7 @@ namespace EfootballBot.Core.Bot.Modules;
 
 /// <summary>
 /// 一个挂机模块的全部元信息。注册表（<see cref="BotModuleCatalog"/>）里的每条记录就是
-/// 一个模块的「身份证」：属于哪个服、叫什么、是不是场景、怎么造、能否被接力。
+/// 一个模块的「身份证」：叫什么、是不是场景、怎么造、能否被接力。
 /// 新增模块 = 在注册表里加一条，别处不改。
 /// </summary>
 public sealed class BotModuleDescriptor
@@ -32,7 +32,7 @@ public sealed class BotModuleDescriptor
     public Func<BotEngine, Action<string, LogLevel>, IScenario>? Factory { get; init; }
     /// <summary>
     /// 是否允许作为「全部完成后接力」的目标。默认 false：只有把全部内容刷完才有意义的
-    /// 模块（我的联赛/AI 天梯/天梯巅峰赛）才配 true；周活动本身、种马、换人测试都不配。
+    /// 模块（我的联赛/AI 天梯）才配 true；周活动本身、种马、换人测试都不配。
     /// </summary>
     public bool HandoffEligible { get; init; }
     /// <summary>是否需要接管/连接虚拟手柄。纯手动采样等只读观察场景设为 false。</summary>

@@ -59,7 +59,7 @@ public partial class MainWindow
     private readonly SemaphoreSlim _muteGate = new(1, 1);
     private long _muteOpGen;
 
-    /// <summary>任一模块页的开关变动：写配置 + 同步其余 5 个复选框 + 立刻生效。</summary>
+    /// <summary>任一模块页的开关变动：写配置 + 同步其余复选框 + 立刻生效。</summary>
     private void ChkMuteGame_Toggled(object sender, RoutedEventArgs e)
     {
         if (_syncingMuteUi || _cfg is null) return;

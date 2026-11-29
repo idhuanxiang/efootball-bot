@@ -34,7 +34,7 @@ public partial class MainWindow
 
     private void BtnHomeStart_Click(object sender, RoutedEventArgs e) => NavigateTo(NavMode.Game);
 
-    /// <summary>首页功能磁贴：直接跳到对应模块（服务器 + 三级页签一起切好）。</summary>
+    /// <summary>首页功能磁贴：直接跳到对应模块（模块胶囊 + 三级页签一起切好）。</summary>
     private void BtnHomeTile_Click(object sender, MouseButtonEventArgs e)
     {
         if (sender is not FrameworkElement { Tag: string tag }) return;
@@ -601,7 +601,7 @@ public partial class MainWindow
     /// 点击模块胶囊：已选中的那一项再点一次也能回到游戏模块页。
     /// 必须用 Click 而不是 Checked——点已选中的 RadioButton 时 IsChecked 不变，Checked 不触发，
     /// 旧实现下从设置页想回游戏模块得先点别的再点回来（用户 2026-10-28 反馈）。
-    /// 切换服务器时 Checked 先跑（已是目标面板），这里因 _currentNav 已是 Game 而跳过。
+    /// 已是 Game 分区时 Checked 先跑（面板已就位），这里因 _currentNav 已是 Game 而跳过。
     /// </summary>
     private void RbModule_Click(object sender, RoutedEventArgs e)
     {

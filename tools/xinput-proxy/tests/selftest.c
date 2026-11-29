@@ -152,9 +152,10 @@ int main(int argc, char** argv)
     r = GetState(0, &st);
     Check(!(r == 0 && st.Gamepad.sThumbLX == 12345), "心跳过期: 不再返回合成状态", r, 0);
 
-    /* 目标位不匹配 → 透传 */
+    /* 目标位不匹配 → 透传。用一个真正未分配的位：PAD_TARGET_CN(0x0002) 已标为保留位，
+       拿它当负例会让「保留位被复用」这种事故测不出来。 */
     Publish(0x1000, 12345, -12345);
-    g_shm->targetMask = PAD_TARGET_CN;
+    g_shm->targetMask = 0x0080u;
     memset(&st, 0, sizeof(st));
     r = GetState(0, &st);
     Check(!(r == 0 && st.Gamepad.sThumbLX == 12345), "目标位不匹配: 透传", r, 0);

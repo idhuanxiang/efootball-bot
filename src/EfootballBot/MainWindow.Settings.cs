@@ -779,7 +779,7 @@ public partial class MainWindow
 
     private void BtnProxyRefresh_Click(object sender, RoutedEventArgs e) => RefreshPadBackendState();
 
-    /// <summary>自动投放：按当前解析到的两服目录写入代理。</summary>
+    /// <summary>自动投放：按当前解析到的游戏目录写入代理。</summary>
     private void BtnProxyInstall_Click(object sender, RoutedEventArgs e)
     {
         var targets = ResolvePadTargets();
@@ -800,7 +800,7 @@ public partial class MainWindow
     {
         var dlg = new Microsoft.Win32.OpenFolderDialog
         {
-            Title = "选择游戏的 Binaries\\Win64 目录（里面有 eFootball.exe / eFootballOnline.exe）",
+            Title = "选择游戏的 Binaries\\Win64 目录（里面有 eFootball.exe）",
             Multiselect = false,
         };
         if (dlg.ShowDialog(this) != true) return;
@@ -812,7 +812,7 @@ public partial class MainWindow
             .ToList();
         if (exes.Count == 0)
         {
-            TxtPadBackendState.Text = "该目录里没有 eFootball.exe / eFootballOnline.exe，换个目录（要选 Binaries\\Win64 本身）。";
+            TxtPadBackendState.Text = "该目录里没有 eFootball.exe，换个目录（要选 Binaries\\Win64 本身）。";
             return;
         }
 
@@ -821,8 +821,8 @@ public partial class MainWindow
         foreach (var exe in exes)
         {
             string name = Path.GetFileName(exe);
-            int targetId = name.Contains("Online", StringComparison.OrdinalIgnoreCase) ? 2 : 1;
-            DeployProxyTo(dir, name, targetId, report);
+            // 目标位固定 1（PAD_TARGET_GLOBAL）：本仓库只认 eFootball.exe 一个进程
+            DeployProxyTo(dir, name, 1, report);
         }
         RefreshPadBackendState();
         TxtPadBackendState.Text = report.ToString().TrimEnd() + Environment.NewLine + TxtPadBackendState.Text;
@@ -971,7 +971,7 @@ public partial class MainWindow
                                   + Environment.NewLine + TxtPadBackendState.Text;
     }
 
-    /// <summary>刷新状态行：当前后端 + 两服投放情况 + 程序目录源文件。</summary>
+    /// <summary>刷新状态行：当前后端 + 投放情况 + 程序目录源文件。</summary>
     private void RefreshPadBackendState()
     {
         if (TxtPadBackendState is null) return;

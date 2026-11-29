@@ -122,7 +122,7 @@ public sealed class AiLadderScenario : IScenario
                 MatchShared.LoginRecovery(_memory, now), pitch)
             : MatchScreen.Unknown;
         _memory.Record(ml, now);
-        // 启动引导：停在其他模块页（周活动/巅峰赛/我的联赛）时先 B 收敛回主页。
+        // 启动引导：停在其他模块页（周活动/我的联赛）时先 B 收敛回主页。
         bool inMatchFlow = matchContext || _matchSession.Active || ReturnToHomeGuide.IsSharedMatchFlow(ml);
         bool myLeagueResidual = al == AlScreen.None &&
                                 (ml is MatchScreen.PointsPage or MatchScreen.ItemList ||

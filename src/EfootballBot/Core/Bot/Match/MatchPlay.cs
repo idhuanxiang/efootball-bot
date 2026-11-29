@@ -45,7 +45,7 @@ public sealed class MatchPlay
     /// <summary>「菜单类关场被拦下」日志的节流时间戳（进球 CG 可能连续几帧都像菜单，别刷屏）。</summary>
     private DateTime _lastMenuVetoLogAt = DateTime.MinValue;
     /// <param name="engine">引擎（取挂机节奏配置、累计场次、微信动态）。</param>
-    /// <param name="module">日志前缀里的模块名（如「天梯巅峰赛」）。</param>
+    /// <param name="module">日志前缀里的模块名（如「我的联赛」）。</param>
     /// <param name="log">日志回调（用引擎的 LogInternal）。</param>
     public MatchPlay(BotEngine engine, string module, Action<string, LogLevel> log)
     {

@@ -31,9 +31,16 @@ jobs:
         id: get_version
         shell: pwsh
         run: |
+          # csproj 里有两条 <Version>（正式版 / 测试版各一条），直接取 PropertyGroup.Version
+          # 会拿到数组（"1.0.0 1.0.0.1"）。取第一个形如 x.y.z 的值，并写进 step output
+          # （Write-Output 只进日志，不会被下游 steps.*.outputs 读到）。
           [xml]$xml = Get-Content 'src/EfootballBot/EfootballBot.csproj'
-          $v = $xml.Project.PropertyGroup.Version
-          Write-Output "version=$v"
+          $v = @($xml.Project.PropertyGroup.Version) |
+               Where-Object { $_ -match '^\d+\.\d+' } |
+               Select-Object -First 1
+          if (-not $v) { throw 'csproj 里没有找到版本号' }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          Write-Host "version=$v"
 
       # 侧车（2026-11-29）：先在 CI 编出 vision-svc.exe，再通过 -p:SidecarExe 内嵌进主 exe。
       # 用户勾选开关时由 SidecarInstaller 释放到 data\vision 并启动，本机不需要装 Rust；

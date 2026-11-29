@@ -187,7 +187,14 @@ else {
 }
 
 # ---------------------------------------------------------------- 3. 剩下的手工步骤
-$secretsUrl = 'https://github.com/abababaaaa/efootball-bot/settings/secrets/actions'
+# 仓库地址动态取：脚本可能在本仓库、fork 或别人的克隆里跑，写死会把人带到不相干的仓库。
+$repoSlug = $null
+try {
+    $originUrl = & git -C (Split-Path -Parent $PSScriptRoot) remote get-url origin 2>$null
+    if ($originUrl -match 'github\.com[:/]([^/]+/[^/]+?)(\.git)?$') { $repoSlug = $Matches[1] }
+} catch { $repoSlug = $null }
+if ($repoSlug) { $secretsUrl = 'https://github.com/' + $repoSlug + '/settings/secrets/actions' }
+else { $secretsUrl = 'https://github.com/<你的仓库>/settings/secrets/actions' }
 $tokenUrl = if ($accountId) { 'https://dash.cloudflare.com/' + $accountId + '/r2/api-tokens' } else { 'https://dash.cloudflare.com/?to=/:account/r2/api-tokens' }
 
 Write-Host ($NL + '====================================================================' + $NL + ' 还差两步（只有你能点，约 3 分钟）' + $NL + '====================================================================' + $NL + ' A. 建 R2 API Token（给 CI 上传用），打开：') -ForegroundColor Gray

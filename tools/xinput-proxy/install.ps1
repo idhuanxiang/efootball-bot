@@ -12,7 +12,7 @@
 .EXAMPLE
   .\install.ps1                       # 预览
   .\install.ps1 -Install              # 投放国际服（自动探测 Steam 库）
-  .\install.ps1 -Install -TargetDir 'D:\...\Binaries\Win64' -ProcessName eFootballOnline.exe -TargetId 2
+  .\install.ps1 -Install -TargetDir 'D:\...\Binaries\Win64' -ProcessName eFootball.exe
   .\install.ps1 -Remove
 #>
 [CmdletBinding()]

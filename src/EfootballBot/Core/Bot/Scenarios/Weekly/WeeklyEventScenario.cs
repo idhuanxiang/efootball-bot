@@ -177,7 +177,7 @@ public sealed partial class WeeklyEventScenario : IScenario
                 MatchShared.LoginRecovery(_memory, now), pitch)
             : MatchScreen.Unknown;
         _memory.Record(ml, now);
-        // 启动引导：停在其他模块页（我的联赛/天梯/巅峰赛）时先 B 收敛回主页，
+        // 启动引导：停在其他模块页（我的联赛/AI 天梯）时先 B 收敛回主页，
         // 否则共享分类会把该页当"前往比赛"直接开赛，导致从别的模块页启动周活动到不了。
         // ★双守卫：
         // 1) 已处于比赛上下文或共用比赛流程（开赛页/比赛中/过场弹窗/终场）时不触发引导，立即放行清零；
