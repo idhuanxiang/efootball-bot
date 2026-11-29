@@ -290,8 +290,8 @@
 - 篡改、移除作者信息后重新发布
 - 未经授权用于商业用途
 
-如需转载，请注明原作者 **Dabao#1392** 并附[原始仓库链接](https://github.com/abababaaaa/efootball-bot)。
+如需转载，请注明作者 **Henry** 并附[原始仓库链接](https://github.com/idhuanxiang)。
 
 ---
 
-*由 [Henry](https://github.com/idhuanxiang) 维护 · 原始作者 [Dabao#1392](https://github.com/abababaaaa) · 无偿分享，请勿倒卖*
+*由 [Henry](https://github.com/idhuanxiang) 维护 · 基于efootball-bot [Dabao#1392](https://github.com/abababaaaa) · 无偿分享，请勿倒卖*
