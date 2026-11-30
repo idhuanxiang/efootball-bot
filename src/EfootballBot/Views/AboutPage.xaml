@@ -62,7 +62,7 @@
                                         <ColumnDefinition Width="*"/>
                                     </Grid.ColumnDefinitions>
                                     <Ellipse Style="{StaticResource BulletDot}"/>
-                                    <TextBlock Grid.Column="1" Style="{StaticResource BulletText}" Margin="0"><Run Text="本软件无偿免费，"/><Run Text="禁止二次售卖、付费分发" Foreground="{DynamicResource Warning}" FontWeight="SemiBold"/><Run Text="，禁止篡改或移除作者信息后重新发布；转载请注明原作者 Dabao#1392"/></TextBlock>
+                                    <TextBlock Grid.Column="1" Style="{StaticResource BulletText}" Margin="0"><Run Text="本软件无偿免费，"/><Run Text="禁止二次售卖、付费分发" Foreground="{DynamicResource Warning}" FontWeight="SemiBold"/><Run Text="，禁止篡改或移除作者信息后重新发布"/></TextBlock>
                                 </Grid>
                             </StackPanel>
                         </Border>
@@ -85,8 +85,14 @@
                                         <ColumnDefinition Width="Auto"/>
                                         <ColumnDefinition Width="*"/>
                                     </Grid.ColumnDefinitions>
-                                    <Ellipse Style="{StaticResource BulletDot}"/>
-                                    <TextBlock Grid.Column="1" Style="{StaticResource BulletText}" Margin="0"><Run Text="本项目源于 "/><Run Text="Dabao#1392" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}"/><Run Text=" 的开源作品；在本仓库剥离国服相关功能后，仅面向 Steam 国际服继续维护"/></TextBlock>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                    </Grid.RowDefinitions>
+                                    <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
+                                    <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}" Margin="0"><Run Text="本项目源于 "/><Run Text="Dabao#1392" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}"/><Run Text=" 的开源作品；在本仓库剥离国服相关功能后，仅面向 Steam 国际服继续维护"/></TextBlock>
+                                    <Ellipse Grid.Row="1" Style="{StaticResource BulletDot}"/>
+                                    <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}" Margin="0"><Run Text="原作者项目地址：github.com/abababaaaa/efootball-bot"/></TextBlock>
                                 </Grid>
                             </StackPanel>
                         </Border>
