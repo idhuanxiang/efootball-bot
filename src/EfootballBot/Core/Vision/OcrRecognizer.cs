@@ -618,6 +618,8 @@ public sealed class OcrRecognizer : IDisposable
         _downscaleLongSide = downscaleLongSide;
         _preferInt8 = preferInt8;
         _tuning = tuning ?? OcrTuning.Off;
+        _wantsSidecar = engine == OcrEngineKind.Sidecar;
+        _sidecarCfg = sidecar;
         switch (engine)
         {
             case OcrEngineKind.UnlimitedOcr:
@@ -649,6 +651,7 @@ public sealed class OcrRecognizer : IDisposable
                 {
                     // sidecar 没构建/没启动：绝不因为试验引擎断了挂机
                     FallbackNote = $"vision-svc 后端加载失败已回退 SimdPaddle：{ex.Message}";
+                    _sidecarRetryAt = DateTime.UtcNow.AddMinutes(5);
                     try
                     {
                         _backend = new SimdPaddleOcrBackend(_tuning);
@@ -685,6 +688,9 @@ public sealed class OcrRecognizer : IDisposable
     private readonly int _downscaleLongSide;
     private readonly bool _preferInt8;
     private readonly OcrTuning _tuning;
+    private readonly bool _wantsSidecar;
+    private readonly EfootballBot.Core.Config.VisionSidecarConfig? _sidecarCfg;
+    private DateTime _sidecarRetryAt;
 
     /// <summary>
     /// 串行闸（P0-10）：引擎实例现在跨会话复用同一个 OCR 实例（EngineServices），
@@ -735,12 +741,33 @@ public sealed class OcrRecognizer : IDisposable
         }
     }
 
+    /// <summary>sidecar 异常回退后每 5 分钟尝试恢复一次；成功后自动切回，避免一次抖动整晚跑 CPU OCR。</summary>
+    private void TryRestoreSidecar()
+    {
+        if (!_wantsSidecar || _backend is SidecarOcrBackend || DateTime.UtcNow < _sidecarRetryAt) return;
+        try
+        {
+            var restored = new SidecarOcrBackend(_sidecarCfg ?? new EfootballBot.Core.Config.VisionSidecarConfig());
+            var old = _backend;
+            _backend = restored;
+            EngineKind = OcrEngineKind.Sidecar;
+            FallbackNote = null;
+            try { old.Dispose(); } catch { }
+        }
+        catch (Exception ex)
+        {
+            _sidecarRetryAt = DateTime.UtcNow.AddMinutes(5);
+            FallbackNote = $"vision-svc 重试失败，继续使用 {EngineKind}：{ex.Message}";
+        }
+    }
+
     public async Task<OcrResult> RecognizeAsync(FrameData frame, CancellationToken ct = default)
     {
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            TryRestoreSidecar();
             var scaled = ImageScaling.DownscaleBilinear(frame, _downscaleLongSide);
             OcrResult result;
             try
@@ -759,6 +786,7 @@ public sealed class OcrRecognizer : IDisposable
                     _backend = new SimdPaddleOcrBackend(_tuning);
                     EngineKind = OcrEngineKind.SimdPaddle;
                     FallbackNote = $"vision-svc 运行时异常已回退 SimdPaddle：{ex.Message}";
+                    _sidecarRetryAt = DateTime.UtcNow.AddMinutes(5);
                 }
                 catch (Exception ex2)
                 {

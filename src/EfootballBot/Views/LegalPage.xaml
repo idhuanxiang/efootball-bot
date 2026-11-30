@@ -54,7 +54,7 @@
                         <StackPanel>
                             <TextBlock Text="免费与禁止转售" Style="{StaticResource GroupLabel}" Margin="0,0,0,6"/>
                             <TextBlock Style="{StaticResource BulletText}" Margin="0"
-                                       Text="本项目无偿免费，不含付费功能、激活码或会员制。禁止二次售卖、付费分发、以本项目招揽付费代练或代打、打包进收费产品，以及篡改或移除作者信息后重新发布。转载请注明原作者 Dabao#1392。"/>
+                                       Text="本项目无偿免费，不含付费功能、激活码或会员制。禁止二次售卖、付费分发、以本项目招揽付费代练或代打、未经授权用于商业用途，或打包进收费产品；也禁止篡改或移除作者信息后重新发布。转载请注明原作者 Dabao#1392。"/>
                         </StackPanel>
                     </Border>
 
@@ -105,6 +105,14 @@
                         <TextBlock Grid.Row="3" Grid.Column="1" Style="{StaticResource BulletText}" Margin="0"
                                    Text="反馈包仅在手动生成时打包日志与脱敏后的诊断摘要；原始内存转储不会打入反馈包。"/>
                     </Grid>
+
+                    <Border Style="{StaticResource Inset}" Padding="14,12" Margin="0,12,0,0">
+                        <StackPanel>
+                            <TextBlock Text="系统权限" Style="{StaticResource GroupLabel}" Margin="0,0,0,6"/>
+                            <TextBlock Style="{StaticResource BulletText}" Margin="0" TextWrapping="Wrap"
+                                       Text="程序需以管理员身份运行（游戏本身提权运行，否则模拟输入会被系统拦截），会读取游戏窗口画面、模拟键盘与手柄输入；修改 Windows 防火墙规则与 hosts 文件等网络功能默认关闭，需手动开启，并提供一键还原。"/>
+                        </StackPanel>
+                    </Border>
                 </StackPanel>
             </Border>
 

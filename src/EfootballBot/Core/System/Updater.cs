@@ -216,8 +216,9 @@ public static class Updater
     {
         string name = includePrerelease ? "latest-pre.json" : "latest.json";
         string direct = $"{RawManifestBaseUrl}/{name}";
-        var urls = new List<string>();
-        urls.AddRange(FastGithubKernel.WithMirrors(direct)); // 镜像 → 直连（WithMirrors 内部去重、直连恒在最后）
+        // 清单决定版本与 SHA256，只能走直连可信源；第三方镜像不得参与（否则镜像可同时伪造 exe 与哈希）。
+        // 直连不可达时返回 null，由主源 R2 / GitHub API 兜底。
+        var urls = new List<string> { direct };
         bool sawSameVersionFromMirror = false;
         foreach (string url in urls)
         {

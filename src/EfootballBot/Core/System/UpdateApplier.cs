@@ -294,6 +294,7 @@ public static class UpdateApplier
         using var hasher = expected is null ? null : IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
 
         await using var file = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None);
+        var startedAt = DateTime.UtcNow;
         foreach (var url in candidates)
         {
             try
@@ -312,9 +313,16 @@ public static class UpdateApplier
                 int n;
                 while ((n = await stream.ReadAsync(buffer, stall.Token)) > 0)
                 {
+                    if ((DateTime.UtcNow - startedAt).TotalMinutes >= 15)
+                        throw new TimeoutException("下载总时长超过 15 分钟，已中止");
                     await file.WriteAsync(buffer.AsMemory(0, n), stall.Token);
                     hasher?.AppendData(buffer, 0, n);
                     written += n;
+                    // 总体上限：正常更新约 130 MB；未知大小（差量补丁）放宽到 1.5 GB，
+                    // 防止伪造清单/慢速无限流把磁盘写满（此前只在流结束后比对大小）。
+                    long hardCap = expectedTotal > 0 ? (long)(expectedTotal * 1.05) + 1 : 1_500_000_000L;
+                    if (written > hardCap)
+                        throw new IOException($"下载内容超过预期上限（已接收 {written} 字节），已中止");
                     stall.CancelAfter(TimeSpan.FromSeconds(60)); // 收到数据即续命
                     progress?.Report((written, total));
                 }

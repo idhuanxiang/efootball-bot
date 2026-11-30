@@ -4,6 +4,7 @@ using System.IO.Compression;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -25,7 +26,7 @@ public static class FastGithubKernel
     /// <summary>Release tag（上游用固定 tag "fast" 发版，不跟随语义化标签）。</summary>
     public const string ReleaseTag = "fast";
 
-    /// <summary>内核版本（下载地址与说明文本共用；升级时改这里 + AssetName）。</summary>
+    /// <summary>内核版本（下载地址与说明文本共用；升级时改这里 + AssetName + AssetSha256 + ExeSha256）。</summary>
     public const string Version = "1.2.0";
 
     /// <summary>Windows 单文件发布包文件名（38 MB 压缩 → 解包后 44 MB 单文件 exe）。</summary>
@@ -33,6 +34,12 @@ public static class FastGithubKernel
 
     /// <summary>解包后 exe 文件名。</summary>
     public const string ExeName = "FastGithub.exe";
+
+    /// <summary>官方 Release 包 SHA256（升级 Version/AssetName 时必须同步更新）。镜像链下载后先校验再解包。</summary>
+    public const string AssetSha256 = "6c87cb9d48ba9380dadb35ad96d685bce45bce8c8865864c430e312465f1ea3b";
+
+    /// <summary>解包后 FastGithub.exe 的 SHA256；执行前也会再校验一次，防预置替换。</summary>
+    public const string ExeSha256 = "c29a97f961d2c1dbad8279ff0e50d6ae9c730d590f8bb16345c85fadf0c4d837";
 
     /// <summary>压缩包内层目录。</summary>
     private const string InnerDir = "FastGithub_Light";
@@ -185,11 +192,17 @@ public static class FastGithubKernel
         }
     }
 
-    /// <summary>校验：够大 + 是 ZIP（防镜像返回 HTML 错误页被当成安装包）。</summary>
+    /// <summary>校验：官方 SHA256 + 够大 + 是 ZIP。任一镜像被投毒/返回错误页都在解包前拦下。</summary>
     private static void ValidateZip(string path)
     {
         var info = new FileInfo(path);
         if (!info.Exists || info.Length < 5_000_000) throw new IOException($"安装包不完整（{info.Length} 字节）");
+        using (var hashStream = File.OpenRead(path))
+        {
+            string actual = Convert.ToHexString(SHA256.HashData(hashStream)).ToLowerInvariant();
+            if (!string.Equals(actual, AssetSha256, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"内核包 SHA256 校验失败（实际 {actual[..12]}…）");
+        }
         using var fs = File.OpenRead(path);
         var head = new byte[4];
         if (fs.Read(head, 0, 4) < 4 || head[0] != 0x50 || head[1] != 0x4B)
@@ -210,6 +223,14 @@ public static class FastGithubKernel
 
             string staged = ExePath + ".new";
             File.Copy(exe, staged, true);
+            string exeHash;
+            using (var hs = File.OpenRead(staged))
+                exeHash = Convert.ToHexString(SHA256.HashData(hs)).ToLowerInvariant();
+            if (!string.Equals(exeHash, ExeSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                TryDelete(staged);
+                throw new InvalidDataException($"内核 exe SHA256 校验失败（实际 {exeHash[..12]}…）");
+            }
             File.Move(staged, ExePath, true);
 
             string doc = Path.Combine(work, InnerDir, "FastGithub 使用说明.txt");
@@ -254,6 +275,7 @@ public static class FastGithubKernel
     public static async Task<ApplyResult> ApplyAsync(CancellationToken ct = default)
     {
         if (!IsInstalled) return ApplyResult.Fail("FastGithub 内核未下载");
+        if (!VerifyInstalledExe(out string badExe)) return ApplyResult.Fail(badExe);
         if (!GitHostsOptimizer.IsAdministrator())
             return ApplyResult.Fail("需要管理员权限：hosts 只能由提权进程改写，请以管理员身份运行本程序");
 
@@ -288,7 +310,9 @@ public static class FastGithubKernel
     public static async Task<(bool Ok, string Message)> RestoreAsync(CancellationToken ct = default)
     {
         StopWatchdog();
-        if (!HasBlock(ReadHosts()))
+        if (!TryReadHosts(out string currentHosts))
+            return (false, "读取 hosts 失败（被占用或权限不足），已中止还原；请稍后重试");
+        if (!HasBlock(currentHosts))
             return (true, "当前没有生效的加速段，hosts 无需还原");
 
         if (IsInstalled)
@@ -308,6 +332,7 @@ public static class FastGithubKernel
     public static async Task<ProbeOutcome> ProbeAsync(CancellationToken ct = default)
     {
         if (!IsInstalled) return new ProbeOutcome(Array.Empty<FastGithubNode>(), "FastGithub 内核未下载");
+        if (!VerifyInstalledExe(out string badExe)) return new ProbeOutcome(Array.Empty<FastGithubNode>(), badExe);
         Directory.CreateDirectory(AppPaths.TempDir);
         string outFile = Path.Combine(AppPaths.TempDir, "fastgithub-selftest.txt");
         TryDelete(outFile);
@@ -352,13 +377,12 @@ public static class FastGithubKernel
         }
     }
 
-    /// <summary>镜像前缀归一：空/非 http(s) 落回预设首选，补末尾 /。</summary>
+    /// <summary>镜像前缀归一：空/非 https 落回预设首选，补末尾 /。只允许 https，避免明文通道被替换。</summary>
     internal static string NormalizeMirror(string? prefix)
     {
         string text = (prefix ?? "").Trim();
         if (text.Length == 0) return MirrorPrefixes[0];
-        if (!text.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
-            !text.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        if (!text.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
             return MirrorPrefixes[0];
         return text.EndsWith('/') ? text : text + "/";
     }
@@ -571,7 +595,9 @@ public static class FastGithubKernel
         {
             lock (HostsFileLock)
             {
-                string merged = StripBlock(ReadHosts()).TrimEnd('\r', '\n') + "\r\n\r\n" + BuildBlock(map);
+                if (!TryReadHosts(out string hosts)) return new RepairResult(checkedCount, ok, repairs, removed,
+                    "hosts 读取失败，已跳过写回（保留原文件）");
+                string merged = StripBlock(hosts).TrimEnd('\r', '\n') + "\r\n\r\n" + BuildBlock(map);
                 if (WriteHosts(merged))
                 {
                     SaveCache(map);
@@ -605,10 +631,32 @@ public static class FastGithubKernel
 
     // ---------------- hosts 读写（与内核同一套标记） ----------------
 
-    internal static string ReadHosts()
+    /// <summary>校验已落盘的内核 exe 与官方哈希一致；不一致多半是旧版/被替换，提示重新下载。</summary>
+    private static bool VerifyInstalledExe(out string error)
     {
-        try { return File.ReadAllText(HostsPath); } catch { return ""; }
+        error = "";
+        try
+        {
+            using var fs = File.OpenRead(ExePath);
+            string actual = Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
+            if (string.Equals(actual, ExeSha256, StringComparison.OrdinalIgnoreCase)) return true;
+            error = "FastGithub 内核文件校验失败（可能已损坏或被替换），请重新下载内核";
+        }
+        catch (Exception ex)
+        {
+            error = "无法校验 FastGithub 内核文件：" + ex.Message;
+        }
+        return false;
     }
+
+    /// <summary>读 hosts；返回 false 表示读取失败（被占用/权限不足），调用方必须中止写入，绝不能当成空文件。</summary>
+    internal static bool TryReadHosts(out string text)
+    {
+        try { text = File.ReadAllText(HostsPath); return true; }
+        catch { text = ""; return false; }
+    }
+
+    internal static string ReadHosts() => TryReadHosts(out var text) ? text : "";
 
     internal static bool HasBlock(string text) => text.Contains(MarkBegin, StringComparison.Ordinal);
 
@@ -720,8 +768,7 @@ public static class FastGithubKernel
     {
         lock (HostsFileLock)
         {
-            string text = ReadHosts();
-            if (text.Length == 0) return false;
+            if (!TryReadHosts(out string text) || text.Length == 0) return false;
             string restored = RestoreOverrides(StripBlock(text)).TrimEnd('\r', '\n') + "\r\n";
             if (!WriteHosts(restored)) return false;
         }
@@ -783,7 +830,8 @@ public static class FastGithubKernel
         if (cache.Count == 0) return false;
         lock (HostsFileLock)
         {
-            string merged = StripBlock(ReadHosts()).TrimEnd('\r', '\n') + "\r\n\r\n" + BuildBlock(cache);
+            if (!TryReadHosts(out string hosts)) return false;
+            string merged = StripBlock(hosts).TrimEnd('\r', '\n') + "\r\n\r\n" + BuildBlock(cache);
             if (!WriteHosts(merged)) return false;
         }
         FlushDns();
@@ -822,15 +870,17 @@ public static class FastGithubKernel
         try
         {
             if (Volatile.Read(ref _watchdogGen) != gen) return;
-            if (HasBlock(ReadHosts())) return;
+            if (!TryReadHosts(out string hosts)) return;   // 读取失败：保持现状，绝不用空内容覆盖
+            if (HasBlock(hosts)) return;
             if (Volatile.Read(ref _watchdogGen) != gen) return;
             var cache = LoadCache();
             if (cache.Count == 0) return;
             lock (HostsFileLock)
             {
                 if (Volatile.Read(ref _watchdogGen) != gen) return;
-                if (HasBlock(ReadHosts())) return;
-                string merged = StripBlock(ReadHosts()).TrimEnd('\r', '\n') + "\r\n\r\n" + BuildBlock(cache);
+                if (!TryReadHosts(out string latest)) return;
+                if (HasBlock(latest)) return;
+                string merged = StripBlock(latest).TrimEnd('\r', '\n') + "\r\n\r\n" + BuildBlock(cache);
                 if (!WriteHosts(merged)) return;
             }
             FlushDns();

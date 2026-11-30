@@ -3020,7 +3020,15 @@
                         Effect="{StaticResource FloatShadow}" IsHitTestVisible="False"/>
                 <Border x:Name="ThemeDialogCard" Background="{DynamicResource DialogBg}"
                         BorderBrush="{DynamicResource LiquidGlassStroke}"
-                        BorderThickness="1" CornerRadius="16" Padding="30,24" Width="690">
+                        BorderThickness="1" CornerRadius="16" Padding="30,24" Width="690"
+                        MaxHeight="{Binding ActualHeight, ElementName=ThemeOverlay}">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollBarVisibility="Disabled">
                 <StackPanel>
                     <TextBlock Text="选择主题与外观风格" FontSize="21" FontWeight="Bold"
                                HorizontalAlignment="Center"/>
@@ -3259,8 +3267,11 @@
                                FontSize="11.5" Foreground="{DynamicResource TextMuted}"
                                TextWrapping="Wrap" MaxWidth="420" HorizontalAlignment="Center" Margin="0,6,0,0"/>
 
-                    <!-- 操作按钮（保存 / 取消还原） -->
-                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,18,0,0">
+                    </StackPanel>
+                    </ScrollViewer>
+
+                    <!-- 操作按钮固定底栏：小窗口下内容可滚动，按钮始终可见 -->
+                    <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,18,0,0">
                         <Button x:Name="BtnThemeCancel" Content="取消" Style="{StaticResource GhostBtn}"
                                 Width="112" Height="36" Margin="0,0,10,0"
                                 Click="BtnThemeCancel_Click"/>
@@ -3268,7 +3279,7 @@
                                 Width="156" Height="36"
                                 Click="BtnThemeConfirm_Click" Visibility="Collapsed"/>
                     </StackPanel>
-                </StackPanel>
+                </Grid>
                 </Border>
             </Grid>
         </Border>

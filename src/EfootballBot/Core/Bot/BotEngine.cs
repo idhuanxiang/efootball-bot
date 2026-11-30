@@ -700,7 +700,9 @@ public sealed class BotEngine : IDisposable
                         // 画面）。原实现单帧即 WARN 并停 1 秒，日志看着像故障、实际只是过场。现在按
                         // "连续"分档：前两帧只静默跳过本轮（照样不按键，安全性不变），连续 3 帧才
                         // 判定捕获真的看不见画面并告警（30 秒节流）。
-                        if (Observation.LatestFrame is { } blindFrame && IsMostlyBlack(blindFrame))
+                        // 必须用本轮实际要决策的帧：OCR 期间捕获线程仍在刷新 LatestFrame，
+                        // 用 LatestFrame 可能放行「本轮全黑帧」，场景会拿空 OCR 盲按。
+                        if (obs.Frame is { } blindFrame && IsMostlyBlack(blindFrame))
                         {
                             _blackFrameStreak++;
                             bool sustained = _blackFrameStreak >= 3;

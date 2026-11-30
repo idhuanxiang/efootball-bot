@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -406,6 +407,10 @@ public partial class MainWindow
 
     private void SaveUiToConfig()
     {
+        // 先快照：导航/切页也会调用本方法，配置没变就不写盘，
+        // 避免每次点页签都抢跨进程锁并整份重写 config.json。
+        string before = JsonSerializer.Serialize(_cfg);
+
         // 设置面板
         _cfg.AutoCloseWhenDone = ChkAutoClose.IsChecked == true;
 
@@ -602,7 +607,9 @@ public partial class MainWindow
         _cfg.Update.IncludePrerelease = ChkIncludePrerelease.IsChecked == true;
         _cfg.Update.AutoDownloadInstall = ChkAutoDownloadInstall.IsChecked == true;
 
-        PersistConfigSafe("保存UI配置");
+        // 导航/切页也会调用本方法：配置没变就不写盘。
+        if (!string.Equals(before, JsonSerializer.Serialize(_cfg), StringComparison.Ordinal))
+            PersistConfigSafe("保存UI配置");
         if (_workerHost?.ScenarioRunning == true)
             _ = _workerHost.SendReloadConfigAsync();
     }

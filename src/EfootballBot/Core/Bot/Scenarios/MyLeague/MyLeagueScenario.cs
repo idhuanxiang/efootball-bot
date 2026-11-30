@@ -802,7 +802,9 @@ public class MyLeagueScenario : IScenario, IModuleLifecycle
         if (!IsNormalMatchForSkip(_nextMatchIsKey, obs.Ocr)) return null;
         // 时钟必须真的走起来：刚跳进比赛画面的第一帧服务端可能还没登记这一场，
         // 此时杀进程等于白重启（赛程不推进，回来还是同一场）。
-        int delaySec = Math.Clamp(cfg.SkipNormalMatchDelaySeconds, 0, 300);
+        // 与关场判定对齐：<60 秒的 InMatch 在该仓库被明确视为误判（MatchSessionTracker.MenuCloseMinDuration），
+        // 不能凭 15 秒 + 单帧 InMatch 就杀游戏进程；配置值强制下限 60 秒。
+        int delaySec = Math.Clamp(cfg.SkipNormalMatchDelaySeconds, 60, 300);
         if (_matchSession.StartedAt is not { } started) return null;
         if ((now - started).TotalSeconds < delaySec)
         {

@@ -93,8 +93,11 @@ public static class PhysicalPadControl
     {
         try
         {
-            // wscript（GUI 子系统）执行 shim：登录触发时不闪控制台窗口
-            string action = $"\"{Environment.SystemDirectory}\\wscript.exe\" \"{ShimPathFor(arg)}\"";
+            // 直接指向 exe，不再经 wscript 执行 %LOCALAPPDATA% 下用户可写的 VBS：
+            // 计划任务是 /RL HIGHEST，脚本层会成为同用户进程的提权跳板。
+            string exe = Environment.ProcessPath ?? "";
+            if (exe.Length == 0) return false;
+            string action = $"\"{exe}\" --pad-config {arg}";
             // /TR 内部嵌套引号：值整体加引号，内部路径引号用 \" 转义
             var psi = new ProcessStartInfo("schtasks",
                 $"/Create /TN {name} /TR \"{action.Replace("\"", "\\\"")}\" " +

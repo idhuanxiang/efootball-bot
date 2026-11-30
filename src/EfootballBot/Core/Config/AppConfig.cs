@@ -403,7 +403,7 @@ public sealed class MyLeagueConfig
 
     /// <summary>判定为普通比赛后，等比赛时钟走满该秒数再重启游戏：服务端要先登记这一场，
     /// 刚跳进比赛画面就杀进程等于白重启一次（赛程不推进）。</summary>
-    public int SkipNormalMatchDelaySeconds { get; set; } = 15;
+    public int SkipNormalMatchDelaySeconds { get; set; } = 60;
 }
 
 /// <summary>游戏路径记忆（赛前快捷设置）：Settings.exe 上次定位结果。
