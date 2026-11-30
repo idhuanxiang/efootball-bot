@@ -1,5 +1,7 @@
 using System.IO;
+using System.Text.RegularExpressions;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Media;
 using EfootballBot.Core;
@@ -15,15 +17,15 @@ namespace EfootballBot.Core.UI;
 public static class LogFormat
 {
     /// <summary>日志行头：[时间] [模块前缀] 正文。多行正文用 Singleline 让 `.*` 跨行。</summary>
-    public static readonly System.Text.RegularExpressions.Regex PrefixRegex = new(
+    public static readonly Regex PrefixRegex = new(
         @"^\[(?<t>\d{2}:\d{2}:\d{2})\]\s*(?<tag>\[[^\]]+\])?\s*(?<rest>.*)$",
-        System.Text.RegularExpressions.RegexOptions.Compiled | System.Text.RegularExpressions.RegexOptions.Singleline);
+        RegexOptions.Compiled | RegexOptions.Singleline);
 
     /// <summary>里程碑：能说明「流程走到哪一步」的 Info 级日志。引擎启停与界面切换都是 Info，
     /// 只按级别筛会让「仅关键流程」把它们一起藏掉——档位名字就成了假的。</summary>
-    private static readonly System.Text.RegularExpressions.Regex MilestoneRegex = new(
+    private static readonly Regex MilestoneRegex = new(
         @"界面：|比赛结束|球员满级|\[启动\]|\[停止\]|挂机已停止",
-        System.Text.RegularExpressions.RegexOptions.Compiled);
+        RegexOptions.Compiled);
 
     private static Brush Ok => (Brush)Application.Current.Resources["Success"];
     private static Brush Bad => (Brush)Application.Current.Resources["Danger"];

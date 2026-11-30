@@ -3,6 +3,8 @@ using System.Linq;
 using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Documents;
+using EfootballBot.Core;
 using EfootballBot.Core.Logging;
 using EfootballBot.Core.UI;
 
@@ -216,7 +218,7 @@ public partial class LogViewerPage : UserControl
                 else
                 {
                     tb = new TextBlock { TextWrapping = TextWrapping.Wrap, LineHeight = 18 };
-                    tb.Inlines.Add(new System.Windows.Documents.Run(it.Body) { Foreground = LogFormat.LevelBrush(it.Level) });
+                    tb.Inlines.Add(new Run(it.Body) { Foreground = LogFormat.LevelBrush(it.Level) });
                 }
                 LogFileContent.Items.Add(tb);
             }
