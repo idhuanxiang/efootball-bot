@@ -417,7 +417,7 @@ public partial class MainWindow
         ThemeManager.ApplyTheme(_cfg.Theme, _cfg.Appearance.World);
         ApplyWindowAppearance();   // ApplyTheme 复原了纯色外壳，材质要重新贴上去
         PersistConfigSafe("保存主题外观设置");
-        AppendLog($"[设置] 主题外观已更新：{_cfg.Theme}/{_cfg.Appearance.World}，液体玻璃 {_pendingTint}", LogLevel.Info);
+        AppendLog($"[设置] 主题外观已更新：{_cfg.Theme}/{_cfg.Appearance.World}，液态玻璃 {_pendingTint}", LogLevel.Info);
         HideThemeOverlay();
     }
 

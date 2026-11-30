@@ -113,7 +113,7 @@
         <GradientStop Color="#0DFFFFFF" Offset="0.16"/>
         <GradientStop Color="#09FFFFFF" Offset="1"/>
     </LinearGradientBrush>
-    <!-- 液体玻璃：斜向镜面高光 + 边缘反光（运行时由 ThemeManager 按主题重建） -->
+    <!-- 液态玻璃：斜向镜面高光 + 边缘反光（运行时由 ThemeManager 按主题重建） -->
     <LinearGradientBrush x:Key="LiquidGlassFill" StartPoint="0,0" EndPoint="0.65,1">
         <GradientStop Color="#3AFFFFFF" Offset="0"/>
         <GradientStop Color="#1EFFFFFF" Offset="0.45"/>
@@ -134,7 +134,7 @@
         <GradientStop Color="#26FFFFFF" Offset="0.55"/>
         <GradientStop Color="#26FFFFFF" Offset="1"/>
     </LinearGradientBrush>
-    <!-- 液体玻璃浓度滑块的实时预览底图（天空/草地，用来衬托玻璃胶囊的通透度） -->
+    <!-- 液态玻璃浓度滑块的实时预览底图（天空/草地，用来衬托玻璃胶囊的通透度） -->
     <LinearGradientBrush x:Key="LiquidGlassPreview" StartPoint="0,0" EndPoint="1,1">
         <GradientStop Color="#FF6DB8EA" Offset="0"/>
         <GradientStop Color="#FF8FD3AE" Offset="0.55"/>

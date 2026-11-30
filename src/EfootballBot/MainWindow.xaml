@@ -84,7 +84,7 @@
                 <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
 
-        <!-- ============ 左栏：导航轨道（浮起的液体玻璃侧板） ============ -->
+        <!-- ============ 左栏：导航轨道（浮起的液态玻璃侧板） ============ -->
         <Border Grid.Column="0" Margin="8,8,4,8" CornerRadius="16"
                 Background="{DynamicResource SideLeftBg}"
                 BorderBrush="{DynamicResource LiquidGlassStroke}" BorderThickness="1">
@@ -3220,8 +3220,8 @@
                         </Border>
                     </StackPanel>
 
-                    <!-- 液体玻璃浓度：透明 ↔ 色调，实时预览，保存后写入配置 -->
-                    <TextBlock Text="液体玻璃" FontSize="13" FontWeight="SemiBold"
+                    <!-- 液态玻璃浓度：透明 ↔ 色调，实时预览，保存后写入配置 -->
+                    <TextBlock Text="液态玻璃" FontSize="13" FontWeight="SemiBold"
                                Foreground="{DynamicResource TextSecondary}"
                                HorizontalAlignment="Center" Margin="0,16,0,8"/>
                     <!-- 实时预览：彩色背景上的玻璃胶囊，拖动滑块即时看到透明度/色调变化 -->

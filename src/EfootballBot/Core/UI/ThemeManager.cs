@@ -71,7 +71,7 @@ public static class ThemeManager
     private static IReadOnlyDictionary<string, string>? _activeColors;
     private static int _glassTint = 50;
 
-    /// <summary>当前液体玻璃浓度（0=最通透，100=色调最重，50=默认观感）。</summary>
+    /// <summary>当前液态玻璃浓度（0=最通透，100=色调最重，50=默认观感）。</summary>
     public static int GlassTint => _glassTint;
 
     /// <summary>当前生效的外观世界（供无边框弹窗零 I/O 读取）。</summary>
@@ -121,7 +121,7 @@ public static class ThemeManager
         // ---- 世界级复合资源（渐变色块 / 投影 / 主题辉光 / 噪点）----
         _activeColors = colors;
 
-        // 液体玻璃：斜向多停点渐变（左上镜面高光 → 中部薄雾 → 底部微反光），
+        // 液态玻璃：斜向多停点渐变（左上镜面高光 → 中部薄雾 → 底部微反光），
         // 描边用 135° 渐变做「迎光边亮、背光边弱」的玻璃边缘反光。WPF 无法真实折射，以此近似。
         // 浓度滑块（透明度↔色调）通过 ApplyGlassTint 即时重建这些画刷。
         BuildLiquidGlassResources(colors);
@@ -166,7 +166,7 @@ public static class ThemeManager
     }
 
     /// <summary>
-    /// 即时调整液体玻璃浓度（0~100）并重建玻璃渐变。
+    /// 即时调整液态玻璃浓度（0~100）并重建玻璃渐变。
     /// 未应用主题时只记录数值，等下一次 <see cref="ApplyTheme"/> 生效。
     /// </summary>
     public static void ApplyGlassTint(int tint)

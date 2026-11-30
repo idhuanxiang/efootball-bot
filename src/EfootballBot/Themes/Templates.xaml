@@ -106,7 +106,7 @@
             </Setter.Value>
         </Setter>
     </Style>
-    <!-- 上栏一级菜单：选中 = 液体玻璃胶囊（上亮下暗 + 镜面描边） + 底部主题色微光指示条 -->
+    <!-- 上栏一级菜单：选中 = 液态玻璃胶囊（上亮下暗 + 镜面描边） + 底部主题色微光指示条 -->
     <Style x:Key="TopNavTab" TargetType="RadioButton">
         <Setter Property="Foreground" Value="{DynamicResource TextSecondary}"/>
         <Setter Property="FontSize" Value="13.5"/>

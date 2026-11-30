@@ -616,7 +616,7 @@ public sealed class AppearanceConfig
     /// <summary>窗口材质：Acrylic（默认，毛玻璃）/ Mica / Tabbed / Auto（Win11 用 Mica）/ None。Win10 自动回退纯色。</summary>
     public string Backdrop { get; set; } = "Acrylic";
 
-    /// <summary>液体玻璃浓度 0~100：0 最通透，100 色调最重；50 为默认观感。只影响玻璃渐变与窗口不透明度。</summary>
+    /// <summary>液态玻璃浓度 0~100：0 最通透，100 色调最重；50 为默认观感。只影响玻璃渐变与窗口不透明度。</summary>
     public int GlassTint { get; set; } = 50;
 
     /// <summary>切页动效：180 ms 淡入 + 4 px 上浮。关闭后页面瞬时切换。</summary>

@@ -246,7 +246,7 @@ public static class ThemePalette
             colors["GlassFillTop"] = colors["CardBg"];
             colors["GlassFillMid"] = colors["CardBg"];
             colors["GlassFillBottom"] = colors["CardBg"];
-            // 云母世界不用液体玻璃：渐变退化为单色、描边回落到普通卡片描边
+            // 云母世界不用液态玻璃：渐变退化为单色、描边回落到普通卡片描边
             colors["LiquidGlassTop"] = colors["CardBg"];
             colors["LiquidGlassMid"] = colors["CardBg"];
             colors["LiquidGlassLow"] = colors["CardBg"];
@@ -321,7 +321,7 @@ public static class ThemePalette
         string sideLeftBg = "#59000000",
         string sideRightBg = "#42000000",
         string cardBg = "#12FFFFFF",
-        // 液体玻璃（Liquid Glass）：镜面高光 → 薄雾 → 底部微反光；描边左上有反光、右下有弱边光
+        // 液态玻璃（Liquid Glass）：镜面高光 → 薄雾 → 底部微反光；描边左上有反光、右下有弱边光
         string liquidTop = "#3AFFFFFF",
         string liquidMid = "#1EFFFFFF",
         string liquidLow = "#0AFFFFFF",

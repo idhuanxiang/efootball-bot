@@ -649,7 +649,7 @@
         </Style.Triggers>
     </Style>
 
-    <!-- ============ 操作栏容器（本次运行 / 主要操作 / 运行日志）：液体玻璃，不挂 Effect 保持 ClearType 锐利 ============ -->
+    <!-- ============ 操作栏容器（本次运行 / 主要操作 / 运行日志）：液态玻璃，不挂 Effect 保持 ClearType 锐利 ============ -->
     <Style x:Key="RailCard" TargetType="Border">
         <Setter Property="Background" Value="{DynamicResource LiquidGlassFill}"/>
         <Setter Property="BorderBrush" Value="{DynamicResource LiquidGlassStroke}"/>
@@ -701,7 +701,7 @@
         </Setter>
     </Style>
 
-    <!-- ============ 右键菜单（全局液体玻璃浮层，阴影层与文本层分离） ============ -->
+    <!-- ============ 右键菜单（全局液态玻璃浮层，阴影层与文本层分离） ============ -->
     <Style TargetType="ContextMenu">
         <Setter Property="Background" Value="{DynamicResource DialogBg}"/>
         <Setter Property="BorderBrush" Value="{DynamicResource LiquidGlassStroke}"/>

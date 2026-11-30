@@ -12,7 +12,7 @@
     <Thickness x:Key="HeadGap">0,0,0,14</Thickness>
     <Thickness x:Key="FieldGap">0,0,0,14</Thickness>
 
-    <!-- ============ 容器（液体玻璃卡片：斜向镜面高光 + 渐变边缘反光，不挂 Effect 避免文字光栅化发虚） ============ -->
+    <!-- ============ 容器（液态玻璃卡片：斜向镜面高光 + 渐变边缘反光，不挂 Effect 避免文字光栅化发虚） ============ -->
     <Style x:Key="Card" TargetType="Border">
         <Setter Property="Background" Value="{DynamicResource LiquidGlassFill}"/>
         <Setter Property="BorderBrush" Value="{DynamicResource LiquidGlassStroke}"/>
