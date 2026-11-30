@@ -289,8 +289,11 @@ public partial class MainWindow
     {
         _origTheme = current;
         _origWorld = ThemeManager.NormalizeWorld(world ?? _cfg.Appearance.World);
+        _origTint = Math.Clamp(_cfg.Appearance.GlassTint, 0, 100);
         _pendingTheme = _origTheme;
         _pendingWorld = _origWorld;
+        _pendingTint = _origTint;
+        SldGlassTint.Value = _pendingTint;
         HighlightThemeCard(_pendingTheme);
         HighlightWorldCard(_pendingWorld);
         ThemeOverlay.Visibility = Visibility.Visible;
@@ -313,6 +316,7 @@ public partial class MainWindow
     private void CancelThemeOverlay()
     {
         if (ThemeOverlay.Visibility != Visibility.Visible) return;
+        ThemeManager.ApplyGlassTint(_origTint);
         ThemeManager.ApplyTheme(_origTheme, _origWorld);
         ApplyWindowAppearance(_origWorld);
         HideThemeOverlay();
@@ -344,7 +348,7 @@ public partial class MainWindow
         selected.BorderBrush = (Brush)Application.Current.Resources["Accent"];
     }
 
-    /// <summary>外观风格（视觉世界）卡片选中态：Fluent = Win11 云母，Glass = Apple 黑玻璃。</summary>
+    /// <summary>外观风格（视觉世界）卡片选中态：Fluent = Win11 云母，Glass = Liquid Glass 黑玻璃。</summary>
     private void HighlightWorldCard(string world)
     {
         void Reset(Border card)
@@ -407,12 +411,32 @@ public partial class MainWindow
     {
         _cfg.Theme = _pendingTheme;
         _cfg.Appearance.World = ThemeManager.NormalizeWorld(_pendingWorld);
+        _cfg.Appearance.GlassTint = _pendingTint;
         // 两个轴一起下发：颜色 Token + 渐变/投影/噪点 + 窗口不透明度都由 ApplyTheme 重建
+        ThemeManager.ApplyGlassTint(_pendingTint);
         ThemeManager.ApplyTheme(_cfg.Theme, _cfg.Appearance.World);
         ApplyWindowAppearance();   // ApplyTheme 复原了纯色外壳，材质要重新贴上去
         PersistConfigSafe("保存主题外观设置");
-        AppendLog($"[设置] 主题外观已更新：{_cfg.Theme}/{_cfg.Appearance.World}", LogLevel.Info);
+        AppendLog($"[设置] 主题外观已更新：{_cfg.Theme}/{_cfg.Appearance.World}，液体玻璃 {_pendingTint}", LogLevel.Info);
         HideThemeOverlay();
+    }
+
+    private void SldGlassTint_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (ThemeOverlay is null || ThemeOverlay.Visibility != Visibility.Visible) return;
+        _pendingTint = (int)Math.Round(e.NewValue);
+        ThemeManager.ApplyGlassTint(_pendingTint);
+    }
+
+    private void SldGlassTint_Committed(object sender, MouseButtonEventArgs e) => CommitGlassTintPreview();
+
+    private void SldGlassTint_KeyCommitted(object sender, KeyEventArgs e) => CommitGlassTintPreview();
+
+    /// <summary>拖完/键盘调完后刷新窗口外壳透明度；拖动过程中只重建卡片玻璃，避免每次都调 DWM。</summary>
+    private void CommitGlassTintPreview()
+    {
+        if (ThemeOverlay.Visibility == Visibility.Visible)
+            ApplyWindowAppearance(_pendingWorld);
     }
 
     private void BtnTheme_Click(object sender, RoutedEventArgs e)

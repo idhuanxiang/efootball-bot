@@ -3200,6 +3200,53 @@
                         </Border>
                     </StackPanel>
 
+                    <!-- 液体玻璃浓度：透明 ↔ 色调，实时预览，保存后写入配置 -->
+                    <TextBlock Text="液体玻璃" FontSize="13" FontWeight="SemiBold"
+                               Foreground="{DynamicResource TextSecondary}"
+                               HorizontalAlignment="Center" Margin="0,16,0,8"/>
+                    <!-- 实时预览：彩色背景上的玻璃胶囊，拖动滑块即时看到透明度/色调变化 -->
+                    <Border Width="420" Height="72" CornerRadius="12" ClipToBounds="True"
+                            HorizontalAlignment="Center" Margin="0,0,0,10"
+                            Background="{DynamicResource LiquidGlassPreview}">
+                        <Grid>
+                            <Border Width="34" Height="34" CornerRadius="17" HorizontalAlignment="Left"
+                                    VerticalAlignment="Center" Margin="26,0,0,0"
+                                    Background="{DynamicResource LiquidGlassFill}"
+                                    BorderBrush="{DynamicResource LiquidGlassStroke}" BorderThickness="1">
+                                <TextBlock Text="≡" FontSize="15" HorizontalAlignment="Center"
+                                           VerticalAlignment="Center" Foreground="{DynamicResource TextPrimary}"/>
+                            </Border>
+                            <Border Width="236" Height="34" CornerRadius="17" HorizontalAlignment="Center"
+                                    VerticalAlignment="Center"
+                                    Background="{DynamicResource LiquidGlassFill}"
+                                    BorderBrush="{DynamicResource LiquidGlassStroke}" BorderThickness="1">
+                                <TextBlock Text="搜索" FontSize="12" Margin="16,0,0,0"
+                                           VerticalAlignment="Center" Foreground="{DynamicResource TextPrimary}"/>
+                            </Border>
+                        </Grid>
+                    </Border>
+
+                    <Grid Width="420" HorizontalAlignment="Center">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="透明" VerticalAlignment="Center" FontSize="11.5"
+                                   Foreground="{DynamicResource TextMuted}"/>
+                        <Slider x:Name="SldGlassTint" Grid.Column="1" Margin="12,0"
+                                Minimum="0" Maximum="100" Value="50"
+                                IsSnapToTickEnabled="True" TickFrequency="1"
+                                ValueChanged="SldGlassTint_ValueChanged"
+                                PreviewMouseLeftButtonUp="SldGlassTint_Committed"
+                                PreviewKeyUp="SldGlassTint_KeyCommitted"/>
+                        <TextBlock Grid.Column="2" Text="色调" VerticalAlignment="Center" FontSize="11.5"
+                                   Foreground="{DynamicResource TextMuted}"/>
+                    </Grid>
+                    <TextBlock Text="「透明」更通透；「色调」增加不透明度，提升内容与控件的对比度。"
+                               FontSize="11.5" Foreground="{DynamicResource TextMuted}"
+                               TextWrapping="Wrap" MaxWidth="420" HorizontalAlignment="Center" Margin="0,6,0,0"/>
+
                     <!-- 操作按钮（保存 / 取消还原） -->
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,18,0,0">
                         <Button x:Name="BtnThemeCancel" Content="取消" Style="{StaticResource GhostBtn}"

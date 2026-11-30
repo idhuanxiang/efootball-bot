@@ -129,6 +129,12 @@
         <GradientStop Color="#00FFFFFF" Offset="0.55"/>
         <GradientStop Color="#1FFFFFFF" Offset="1"/>
     </LinearGradientBrush>
+    <!-- 液体玻璃浓度滑块的实时预览底图（天空/草地，用来衬托玻璃胶囊的通透度） -->
+    <LinearGradientBrush x:Key="LiquidGlassPreview" StartPoint="0,0" EndPoint="1,1">
+        <GradientStop Color="#FF6DB8EA" Offset="0"/>
+        <GradientStop Color="#FF8FD3AE" Offset="0.55"/>
+        <GradientStop Color="#FF33523D" Offset="1"/>
+    </LinearGradientBrush>
     <LinearGradientBrush x:Key="AccentPillFill" StartPoint="0,0" EndPoint="0,1">
         <GradientStop Color="{DynamicResource AccentHoverColor}" Offset="0"/>
         <GradientStop Color="{DynamicResource AccentColor}" Offset="1"/>
