@@ -82,6 +82,8 @@
     <Resource Include="app.ico" />
     <Resource Include="Assets\autoswap_guide.png" />
     <Resource Include="Assets\dither-noise.png" />
+    <!-- 顶栏品牌小徽标（与 app.ico 同一张图，256px 缩放版） -->
+    <Resource Include="Assets\brandmark.png" />
   </ItemGroup>
 
   <ItemGroup>

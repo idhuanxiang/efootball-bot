@@ -39,14 +39,9 @@
                 </Grid.ColumnDefinitions>
 
                 <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,26,0">
-                    <Border Width="28" Height="28" CornerRadius="8" Background="{DynamicResource Accent}">
-                        <Grid Width="15" Height="15">
-                            <Path Data="M7.5,0.6 V3.3 M7.5,11.7 V14.4" Stroke="{DynamicResource TextOnAccent}" StrokeThickness="1.2"
-                                  StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
-                            <Ellipse Width="10.8" Height="10.8" Stroke="{DynamicResource TextOnAccent}" StrokeThickness="1.2"/>
-                            <Path Data="M6.2,4.7 L10.2,7.5 L6.2,10.3 Z" Fill="{DynamicResource TextOnAccent}" StrokeLineJoin="Round"/>
-                        </Grid>
-                    </Border>
+                    <!-- 品牌徽标：与 app.ico 同源（Assets/brandmark.png），自带透明圆角 -->
+                    <Image Width="28" Height="28" Source="pack://application:,,,/Assets/brandmark.png"
+                           RenderOptions.BitmapScalingMode="HighQuality"/>
                     <StackPanel VerticalAlignment="Center" Margin="9,0,0,0">
                         <TextBlock Text="eFootball 挂机助手" FontSize="13" FontWeight="SemiBold"
                                    Foreground="{DynamicResource TextPrimary}"/>
