@@ -689,6 +689,12 @@ public partial class MainWindow
         SaveUiToConfig();
         NavigateTo(NavMode.About);
     }
+
+    private void BtnLegal_Click(object sender, RoutedEventArgs e)
+    {
+        SaveUiToConfig();
+        NavigateTo(NavMode.Legal);
+    }
 }
 
 

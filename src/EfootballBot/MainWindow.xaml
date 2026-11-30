@@ -209,6 +209,15 @@
                             <TextBlock Text="关于" VerticalAlignment="Center" Margin="10,0,0,0"/>
                         </StackPanel>
                     </Button>
+                    <Button x:Name="BtnLegal" Style="{StaticResource NavToolBtn}" Click="BtnLegal_Click"
+                            ToolTip="使用条款、隐私与第三方许可">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Style="{StaticResource IconPath}"
+                                  Stroke="{Binding Foreground,RelativeSource={RelativeSource AncestorType=Button}}"
+                                  Data="M12 3l7 3v5.2c0 4.3-2.9 7.4-7 8.8-4.1-1.4-7-4.5-7-8.8V6l7-3Z M9.3 12.1l1.9 1.9 3.6-3.7"/>
+                            <TextBlock Text="法律与隐私" VerticalAlignment="Center" Margin="10,0,0,0"/>
+                        </StackPanel>
+                    </Button>
 
                     <!-- 环境检测：左栏里最贵的是垂直空间——不做卡片，只用发丝线 + 状态行 -->
                     <Rectangle Style="{StaticResource Hairline}" Margin="2,18,2,14"/>
@@ -2109,6 +2118,9 @@
 
             <!-- ===== 关于面板（声明）：视图本体见 Views/AboutPage.xaml ===== -->
             <views:AboutPage x:Name="PageAbout" Grid.Row="2" Visibility="Collapsed"/>
+
+            <!-- ===== 法律与隐私面板：视图本体见 Views/LegalPage.xaml ===== -->
+            <views:LegalPage x:Name="PageLegal" Grid.Row="2" Visibility="Collapsed"/>
 
             <!-- ===== GitHub 面板（FastGithub 访问加速 / 镜像下载加速 / 域名测速） ===== -->
             <ScrollViewer x:Name="GitHubPanel" Grid.Row="2" Visibility="Collapsed"

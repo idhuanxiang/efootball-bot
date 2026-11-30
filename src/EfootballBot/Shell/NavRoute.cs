@@ -12,7 +12,7 @@ public enum TopSection { Home, Game, Tools, About }
 /// 左栏导航模式：一个值 = 一个「页面」。这是壳里唯一需要登记的 id，
 /// 页面名叫什么、面板是哪个、左栏按钮亮不亮，全部由 <see cref="NavRoute"/> 那一行数据决定。
 /// </summary>
-public enum NavMode { Home, Game, Settings, Update, GitHub, Network, LogViewer, Feedback, About }
+public enum NavMode { Home, Game, Settings, Update, GitHub, Network, LogViewer, Feedback, About, Legal }
 
 /// <summary>
 /// 面板插槽：一条路由下可以有多个互斥面板（例如游戏模块的国际服 / 旧客户端）。
@@ -69,6 +69,8 @@ public static class NavKey
             ["log"] = NavMode.LogViewer,
             ["feedback"] = NavMode.Feedback,
             ["about"] = NavMode.About,
+            ["legal"] = NavMode.Legal,
+            ["law"] = NavMode.Legal,
         };
 
     /// <summary>解析 --page 的值（支持 "settings" 与带二级段的 "settings:display"）。</summary>
