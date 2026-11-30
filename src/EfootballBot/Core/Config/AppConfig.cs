@@ -155,16 +155,6 @@ public sealed class OcrPerfConfig
     public bool AnyEnabled => DetLimitSideLength > 0 || LineReread;
 }
 
-/// <summary>训练数据采集配置：把观察帧按间隔存为 JPG（captures\日期\），供 YOLO 标注训练用。</summary>
-public sealed class FrameDumpConfig
-{
-    /// <summary>是否开启自动存帧。</summary>
-    public bool Enabled { get; set; } = false;
-
-    /// <summary>存帧间隔毫秒（≥2000，过密会产生大量近似重复帧）。</summary>
-    public int IntervalMs { get; set; } = 10000;
-}
-
 /// <summary>
 /// 可疑帧自动收集（半自动学习闭环的输入）：判定卡住/低置信度时把当前画面存到
 /// data\suspicious\日期\，供用户抽查后补进 OcrText 替换表/探针。只存图，不改任何判定行为。
@@ -268,9 +258,6 @@ public sealed class HotkeyConfig
 /// <summary>自动更新配置（主源清单 + GitHub Releases 兜底）。</summary>
 public sealed class UpdateConfig
 {
-    /// <summary>GitHub 仓库 owner/repo 格式（如 "myname/efootball-bot"）。</summary>
-    public string Repository { get; set; } = "";
-
     /// <summary>
     /// 主更新源基址（对象存储 / CDN 直链根，如 Cloudflare R2 公开桶 https://pub-xxxx.r2.dev）。
     /// 客户端从 {基址}/latest.json（测试版 latest-pre.json）读版本，从 {基址}/{file} 下二进制；
@@ -690,7 +677,6 @@ public sealed class AppConfig
 
     /// <summary>Unlimited-OCR 外部服务配置（仅 OcrEngine=UnlimitedOcr 时使用）。</summary>
     public UnlimitedOcrConfig UnlimitedOcr { get; set; } = new();
-    public bool AutoLaunchGame { get; set; }
     /// <summary>画面捕获后端：WGC 窗口捕获（默认，支持后台挂机/窗口被遮挡；已绑定真实 GPU 适配器）或 DXGI 桌面复制（高性能但窗口须可见）。</summary>
     public CaptureMode CaptureMode { get; set; } = CaptureMode.Wgc;
     public TimingConfig Timing { get; set; } = new();
@@ -704,9 +690,6 @@ public sealed class AppConfig
 
     /// <summary>OCR 性能档（检测降采样 / 行级重读）：默认全关。</summary>
     public OcrPerfConfig OcrPerf { get; set; } = new();
-
-    // —— 训练数据采集 ——
-    public FrameDumpConfig FrameDump { get; set; } = new();
 
     // —— 可疑帧自动收集（半自动学习的输入；只存图不改判定）——
     public LearningConfig Learning { get; set; } = new();
@@ -907,7 +890,6 @@ public sealed class AppConfig
         VisionSidecar ??= new();
         Yolo ??= new();
         OcrPerf ??= new();
-        FrameDump ??= new();
         Learning ??= new();
         Appearance ??= new();
         Hotkey ??= new();

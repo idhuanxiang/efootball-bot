@@ -97,21 +97,26 @@ public sealed class ObservationService : IDisposable
 
     private void OnFrame(object? sender, EventArgs e)
     {
-        var p = _provider;
-        var f = p.TryGetLatest();
-        if (f is null) return;
-        // 取到帧的瞬间后端已被换掉（DXGI 切 WGC 等）：这是旧后端的在途回调，丢弃即可，
-        // 否则新后端刚启动就会拿到一张过期画面。
-        if (!ReferenceEquals(p, _provider)) return;
-        _frame = f;
+        // 捕获线程回调：任何异常都不能外泄——上层捕获循环会把异常当成“会话失败”而拆掉重建。
         try
         {
-            if (_frameSignal.CurrentCount == 0)
-                _frameSignal.Release();
+            var p = _provider;
+            var f = p.TryGetLatest();
+            if (f is null) return;
+            // 取到帧的瞬间后端已被换掉（DXGI 切 WGC 等）：这是旧后端的在途回调，丢弃即可，
+            // 否则新后端刚启动就会拿到一张过期画面。
+            if (!ReferenceEquals(p, _provider)) return;
+            _frame = f;
+            try
+            {
+                if (_frameSignal.CurrentCount == 0)
+                    _frameSignal.Release();
+            }
+            catch (SemaphoreFullException) { }
+            catch (ObjectDisposedException) { }
+            FrameUpdated?.Invoke(this, EventArgs.Empty);
         }
-        catch (SemaphoreFullException) { }
-        catch (ObjectDisposedException) { }
-        FrameUpdated?.Invoke(this, EventArgs.Empty);
+        catch { /* 帧回调失败不影响捕获会话 */ }
     }
 
     /// <summary>切换捕获提供者（DXGI / WGC）。会停止旧提供者并开始新提供者。</summary>

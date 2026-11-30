@@ -232,7 +232,8 @@ public sealed class SidecarCaptureProvider : ICaptureProvider
         if (min > 0 && now - _lastPublishTick < min) return;
         _lastPublishTick = now;
         _lastFrameAt = DateTime.Now;
-        FrameUpdated?.Invoke(this, EventArgs.Empty);
+        try { FrameUpdated?.Invoke(this, EventArgs.Empty); }
+        catch { /* 订阅方异常不能拖垮捕获会话 */ }
     }
 
     private static bool IsMostlyBlack(FrameData frame)
