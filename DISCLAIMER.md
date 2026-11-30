@@ -10,7 +10,7 @@
 
 本项目由个人（Henry）独立开发与维护，与 KONAMI 株式会社、eFootball 官方以及任何地区的游戏代理运营方**没有任何隶属、合作、授权或背书关系**。项目中出现的「eFootball」「实况足球」等名称与标识，其商标与著作权归各自权利人所有，仅用于说明本工具的适用对象。
 
-本项目的原始作者为 **Dabao#1392**（原始仓库：[https://github.com/abababaaaa/efootball-bot](https://github.com/abababaaaa/efootball-bot)）；本仓库在其基础上剥离国服（网易代理版）相关功能后，仅面向 Steam 国际服继续维护。
+本项目的原始作者为 **Dabao#1392**（原始仓库：[https://github.com/abababaaaa/efootball-bot](https://github.com/abababaaaa/efootball-bot)）；本仓库在其基础上剥离国服（网易代理版）相关功能后进行优化并仅面向 Steam 国际服继续维护。
 
 本项目不提供、不分发、不修改游戏本体及其任何资源文件，全部功能均通过识别屏幕画面与模拟输入实现。
 
@@ -30,8 +30,6 @@
 - 篡改、移除作者信息后重新发布
 - 未经授权用于商业用途
 - 将本项目打包进任何收费产品或服务中
-
-如需转载或引用，请注明原作者 **Dabao#1392** 并附[原始仓库链接](https://github.com/abababaaaa/efootball-bot)。
 
 ## 四、无担保
 
