@@ -46,6 +46,9 @@ public static class UnknownPagePromptBuilder
         return prefix + hex;
     }
 
+    /// <summary>未知页自动采样的节流键：按聚类 ID 分别节流，保证一段时间内能抓到多种不同未知页。</summary>
+    public static string BuildUnknownThrottleKey(OcrResult ocr) => "unknown:" + BuildUnknownId(ocr);
+
     /// <summary>
     /// 生成未知页面的结构化提示词文档（prompt.md）。
     /// </summary>

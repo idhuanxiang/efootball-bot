@@ -129,6 +129,20 @@ public sealed class SamplingPipelineTests
     }
 
     [Fact]
+    public void UnknownPageThrottleKey_SeparatesDistinctUnknownPages()
+    {
+        var activity = MakeOcr(("特别活动", 0.25, 0.12, 0.92f));
+        var error = MakeOcr(("通信错误", 0.25, 0.12, 0.92f));
+
+        string activityKey = UnknownPagePromptBuilder.BuildUnknownThrottleKey(activity);
+        string errorKey = UnknownPagePromptBuilder.BuildUnknownThrottleKey(error);
+
+        Assert.StartsWith("unknown:", activityKey);
+        Assert.Equal(activityKey, UnknownPagePromptBuilder.BuildUnknownThrottleKey(activity));
+        Assert.NotEqual(activityKey, errorKey);
+    }
+
+    [Fact]
     public async Task DatasetSampleWriter_WritesLosslessPngMetadataPromptAndNavigationGraph()
     {
         string tempRoot = Path.Combine(Path.GetTempPath(), "efootball_sample_test_" + Guid.NewGuid().ToString("N"));
