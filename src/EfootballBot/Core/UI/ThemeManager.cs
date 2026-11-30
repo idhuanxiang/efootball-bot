@@ -8,7 +8,7 @@ using Wpf.Ui.Controls;
 namespace EfootballBot.Core.UI;
 
 /// <summary>
-/// 主题切换管理：5 套暗黑毛玻璃配色 × 2 种外观世界（默认 Apple Glass 黑玻璃 / Windows 11 云母）。
+/// 主题切换管理：5 套暗黑毛玻璃配色 × 2 种外观世界（默认 Liquid Glass 黑玻璃 / Windows 11 云母）。
 /// 1. Obsidian（黑曜极夜 · 默认）
 /// 2. Silver（霜银流光）
 /// 3. Violet（玄夜幻紫）
@@ -25,7 +25,7 @@ public static class ThemeManager
 
     public static readonly string[] All = [Obsidian, Silver, Violet, Emerald, Crimson];
 
-    /// <summary>视觉世界：Apple Glass（默认，近纯黑毛玻璃 + 玻璃渐变卡片 + 抖色噪点）。</summary>
+    /// <summary>视觉世界：Liquid Glass（默认，近纯黑毛玻璃 + 玻璃渐变卡片 + 抖色噪点）。</summary>
     public const string WorldGlass = "Glass";
     /// <summary>视觉世界：Windows 11 云母（系统云母/亚克力 + 现代扁平卡片）。</summary>
     public const string WorldFluent = "Fluent";
@@ -60,10 +60,10 @@ public static class ThemeManager
     };
 
     public static string WorldDisplayName(string? world) => IsGlassWorld(world)
-        ? "Apple Glass"
+        ? "Liquid Glass"
         : "Windows 11（云母）";
 
-    /// <summary>是否是 Apple Glass 世界（空值或未知值一律视为默认的 Glass）。</summary>
+    /// <summary>是否是 Liquid Glass 世界（空值或未知值一律视为默认的 Glass）。</summary>
     public static bool IsGlassWorld(string? world)
         => !string.Equals(world?.Trim(), WorldFluent, StringComparison.OrdinalIgnoreCase);
 

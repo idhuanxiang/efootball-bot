@@ -3171,7 +3171,7 @@
                         </Border>
                     </StackPanel>
 
-                    <!-- 外观风格（Apple Glass 排第一且默认；Windows 11 云母排第二） -->
+                    <!-- 外观风格（Liquid Glass 排第一且默认；Windows 11 云母排第二） -->
                     <TextBlock Text="外观风格" FontSize="13" FontWeight="SemiBold"
                                Foreground="{DynamicResource TextSecondary}"
                                HorizontalAlignment="Center" Margin="0,16,0,8"/>
@@ -3181,7 +3181,7 @@
                                 BorderBrush="{DynamicResource CardBorder}" BorderThickness="2"
                                 MouseLeftButtonUp="WorldCard_Click" Tag="Glass">
                             <StackPanel>
-                                <TextBlock Text="Apple Glass" FontSize="13.5" FontWeight="SemiBold"/>
+                                <TextBlock Text="Liquid Glass" FontSize="13.5" FontWeight="SemiBold"/>
                                 <TextBlock Text="深邃通透磨砂 + 渐变质感卡片" FontSize="11.5"
                                            Foreground="{DynamicResource TextMuted}" Margin="0,3,0,0"
                                            TextWrapping="Wrap"/>

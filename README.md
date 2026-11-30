@@ -234,7 +234,7 @@
 - `src/EfootballBot/Themes/` —— 样式字典：`Tokens`（颜色）/ `Surfaces`（容器与字体）/ `Controls`（控件）/ `Templates`（页面局部样式）
 - `src/EfootballBot/MainWindow.Shell.cs` —— 导航路由表：加一个页面 = 一行数据 + 一个 UserControl
 - `src/EfootballBot/Views/` —— 独立页面（`AboutPage` 是新页面的样板）
-- `src/EfootballBot/Core/UI/ThemePalette.cs` —— 五套暗黑毛玻璃主题 × 双外观世界（Apple Glass / Windows 11 云母）的 token 值（启动自带完整性自检）
+- `src/EfootballBot/Core/UI/ThemePalette.cs` —— 五套暗黑毛玻璃主题 × 双外观世界（Liquid Glass / Windows 11 云母）的 token 值（启动自带完整性自检）
 
 自测界面：`EfootballBot.exe --page settings:display` 可把任意页面直接开到指定状态（应用需要管理员权限，
 模拟点击不可靠），配合 `tools/ui-shots.ps1` 批量截图、`tools/ui-crop.ps1` 局部放大看细节。

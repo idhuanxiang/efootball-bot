@@ -98,7 +98,7 @@ Glass 世界强制 Acrylic（Mica 只有"纸感"，做不出透过去的黑玻�
    Fluent 侧由既有 token 派生、Glass 侧给常数，各写一次就够。
 
 漏第 2 步不会崩，但那个主题下这块区域会退回默认值 —— 所以启动时会自检并写日志：
-`主题 Token 不完整：Apple Glass（黑玻璃)/亮色 缺 Xxx…`（见 `data\app.log`）。
+`主题 Token 不完整：Liquid Glass（黑玻璃)/亮色 缺 Xxx…`（见 `data\app.log`）。
 
 ### 3.3 渐变怎么写
 

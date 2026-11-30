@@ -76,7 +76,7 @@ public partial class MainWindow
         // 会按「未配置主源」跑，白白退回 GitHub。
         Updater.Configure(_cfg.Update.PrimaryBaseUrl);
 
-        // 规范化主题与外观世界（老配置 Dark/Light/DeepBlue 回落为 Obsidian；默认 Apple Glass）
+        // 规范化主题与外观世界（老配置 Dark/Light/DeepBlue 回落为 Obsidian；默认 Liquid Glass）
         _cfg.Theme = ThemeManager.NormalizeTheme(_cfg.Theme);
         _cfg.Appearance.World = ThemeManager.NormalizeWorld(_cfg.Appearance.World);
         ThemeManager.ApplyTheme(_cfg.Theme, _cfg.Appearance.World);
