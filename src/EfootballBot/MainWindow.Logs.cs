@@ -35,55 +35,20 @@ public partial class MainWindow
     private static Brush BrushLogTime => (Brush)Application.Current.Resources["LogTime"];
     // 模块前缀（[我的联赛] / [启动]）用次级灰：它是每行都一样的常量，不该跟正文抢注意力
     private static Brush BrushLogTag => (Brush)Application.Current.Resources["TextMuted"];
-    // 机械流水（「手柄 A：右下角下一步」这类每轮一条）同样压到次级灰
-    private static Brush BrushLogRoutine => (Brush)Application.Current.Resources["TextMuted"];
 
     private ScrollViewer? _logScrollViewer;
     private int _copyLogBadgeSeq;
 
-    internal static readonly System.Text.RegularExpressions.Regex LogPrefixRegex = new(
-        @"^\[(?<t>\d{2}:\d{2}:\d{2})\]\s*(?<tag>\[[^\]]+\])?\s*(?<rest>.*)$",
-        System.Text.RegularExpressions.RegexOptions.Compiled | System.Text.RegularExpressions.RegexOptions.Singleline);
+    // 日志行排版与过滤的实现在 Core/UI/LogFormat（历史日志页拆出去后两处共用）。
+    // 这里保留同名门面，运行日志与既有单测都不用改。
+    internal static readonly System.Text.RegularExpressions.Regex LogPrefixRegex = LogFormat.PrefixRegex;
 
-    private static Brush LevelBrush(LogLevel lv) => lv switch
-    {
-        LogLevel.Success => BrushOk,
-        LogLevel.Warn => BrushWarn,
-        LogLevel.Error => BrushBad,
-        _ => BrushLogInfo,
-    };
-
-    /// <summary>运行日志与日志历史共用的三段分色行：[时间] / [模块前缀] / 正文按级别，自动换行。
-    /// 正文配色走 <see cref="BodyBrush"/>：信息级里的机械流水与周期指标弱化，里程碑与告警保持醒目。
-    /// </summary>
-    private static TextBlock BuildLogLine(string time, string? tag, string rest, LogLevel lv)
-    {
-        var tb = new TextBlock { TextWrapping = TextWrapping.Wrap, LineHeight = 18 };
-        tb.Inlines.Add(new Run($"[{time}] ") { Foreground = BrushLogTime });
-        if (!string.IsNullOrEmpty(tag))
-            tb.Inlines.Add(new Run($"{tag} ") { Foreground = BrushLogTag });
-        tb.Inlines.Add(new Run(rest) { Foreground = BodyBrush(lv, tag, rest) });
-        return tb;
-    }
-
-    /// <summary>正文配色：Info 级里两类「看着有信息量、实际每轮都一样的行」压到次级灰——
-    /// 按键动作流水与周期指标——让界面切换、开赛终场、引擎启停这些里程碑从一屏同色文字里跳出来。
-    /// Warn/Error/Success 永远用自己的颜色，不参与弱化。</summary>
     private static Brush BodyBrush(LogLevel lv, string? tag, string body)
-    {
-        if (lv != LogLevel.Info) return LevelBrush(lv);
-        return IsRoutineLog(body) || IsTechnicalTag(tag) ? BrushLogRoutine : BrushLogInfo;
-    }
+        => LogFormat.BodyBrush(lv, tag, body);
 
-    /// <summary>机械流水判定：所有模块的按键日志都是「手柄 A：<目标>」形状（见 MatchActionExecutor），
-    /// 一局下来成百上千条，是日志噪音的主体。</summary>
-    internal static bool IsRoutineLog(string body)
-        => body.StartsWith("手柄 ", StringComparison.Ordinal);
+    internal static bool IsRoutineLog(string body) => LogFormat.IsRoutine(body);
 
-    /// <summary>周期指标类标签：性能分段耗时、侧车往返、OCR 原文都是排障时才看的数字，
-    /// 常驻面板只需弱化显示，不必和流程节点抢亮度。</summary>
-    internal static bool IsTechnicalTag(string? tag)
-        => tag is "[性能]" or "[sidecar 耗时]" or "[sidecar]" or "[OCR原文]";
+    internal static bool IsTechnicalTag(string? tag) => LogFormat.IsTechnicalTag(tag);
 
     private static string ExtractLogBlockText(TextBlock tb)
         => tb.Inlines.Count > 0
@@ -176,30 +141,15 @@ public partial class MainWindow
     /// <summary>应用内显示过滤档：All=全部 / Key=仅关键流程（Success+Warn+Error）/ Warn=仅报错与提醒（Warn+Error）。仅影响 UI，文件日志全量。</summary>
     private string _runtimeLogFilter = "All";
 
-    /// <summary>日志历史查看器的显示过滤档（与运行日志同款三档，选择持久化到配置）。</summary>
-    private string _historyLogFilter = "All";
-
     private readonly Queue<(string Msg, LogLevel Lv)> _logBuffer = new();
 
-    internal static bool PassesLogFilter(LogLevel lv, string mode) => mode switch
-    {
-        "Key" => lv is LogLevel.Success or LogLevel.Warn or LogLevel.Error,
-        "Warn" => lv is LogLevel.Warn or LogLevel.Error,
-        _ => true,
-    };
+    internal static bool PassesLogFilter(LogLevel lv, string mode) => LogFormat.PassesLevel(lv, mode);
 
-    /// <summary>里程碑：能说明「流程走到哪一步」的 Info 级日志。引擎启停与界面切换都是 Info，
-    /// 只按级别筛会让「仅关键流程」把它们一起藏掉——档位名字就成了假的。</summary>
-    private static readonly System.Text.RegularExpressions.Regex MilestoneLogRegex = new(
-        @"界面：|比赛结束|球员满级|\[启动\]|\[停止\]|挂机已停止",
-        System.Text.RegularExpressions.RegexOptions.Compiled);
-
-    internal static bool IsMilestoneLog(string msg) => MilestoneLogRegex.IsMatch(msg);
+    internal static bool IsMilestoneLog(string msg) => LogFormat.IsMilestone(msg);
 
     /// <summary>带文案的过滤判定：「仅关键流程」= Success/Warn/Error + 里程碑；其余档位与级别一致。</summary>
     internal static bool PassesLogFilter(string msg, LogLevel lv, string mode)
-        => PassesLogFilter(lv, mode)
-           || (mode == "Key" && lv == LogLevel.Info && IsMilestoneLog(msg));
+        => LogFormat.Passes(msg, lv, mode);
 
     // ---------------- 监控页动态（比赛完成 / 球员满级，从日志流提取） ----------------
 
@@ -466,272 +416,6 @@ public partial class MainWindow
         catch (Exception ex)
         {
             AppendLog($"打开日志文件夹失败：{ex.Message}", LogLevel.Error);
-        }
-    }
-
-    // ---------------- 历史日志查看器 ----------------
-
-    private static readonly System.Text.RegularExpressions.Regex YamlLogLineRegex = new(
-        @"^- \{time: ""(?<t>.*?)"", level: ""(?<l>.*?)"", msg: ""(?<m>.*)""\}\s*$",
-        System.Text.RegularExpressions.RegexOptions.Compiled);
-
-    private void RefreshLogFileList()
-    {
-        try
-        {
-            CmbLogFiles.Items.Clear();
-            if (!Directory.Exists(FileLogger.LogDir))
-            {
-                LogFileStatus.Text = "日志目录不存在（尚未产生日志）";
-                LogFileContent.Items.Clear();
-                return;
-            }
-            var files = new[] { "*.yml", "*.log", "*.txt" }
-                .SelectMany(p => Directory.GetFiles(FileLogger.LogDir, p))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .Select(f => new FileInfo(f))
-                .OrderByDescending(f => f.CreationTime)
-                .ToList();
-
-            if (files.Count == 0)
-            {
-                LogFileStatus.Text = "暂无日志文件";
-                LogFileContent.Items.Clear();
-                return;
-            }
-
-            foreach (var f in files)
-            {
-                string sizeText = f.Length >= 1024 * 1024
-                    ? $"{f.Length / (1024.0 * 1024.0):F1} MB"
-                    : $"{Math.Max(1, f.Length / 1024)} KB";
-                CmbLogFiles.Items.Add(new ComboBoxItem { Content = $"{f.Name}（{sizeText}）", Tag = f.FullName });
-            }
-
-            // 默认选中当前活跃日志
-            string current = FileLogger.Instance.CurrentLogPath;
-            if (!string.IsNullOrEmpty(current))
-            {
-                var match = CmbLogFiles.Items.Cast<ComboBoxItem>()
-                    .FirstOrDefault(ci => (string)ci.Tag == current);
-                if (match is not null) CmbLogFiles.SelectedItem = match;
-                else CmbLogFiles.SelectedIndex = 0;
-            }
-            else
-            {
-                CmbLogFiles.SelectedIndex = 0;
-            }
-        }
-        catch (Exception ex)
-        {
-            AppendLog($"刷新日志列表失败：{ex.Message}", LogLevel.Error);
-        }
-    }
-
-    private void CmbLogFiles_SelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (CmbLogFiles.SelectedItem is not ComboBoxItem ci) return;
-        string path = (string)ci.Tag;
-        LoadLogFile(path);
-    }
-
-    private string _historyLogSearch = "";
-
-    private void TxtHistoryLogSearch_TextChanged(object sender, TextChangedEventArgs e)
-    {
-        if (LogFileContent is null || CmbLogFiles is null || _loadingConfig) return;
-        _historyLogSearch = TxtHistoryLogSearch.Text.Trim();
-        if (CmbLogFiles.SelectedItem is ComboBoxItem ci && ci.Tag is string path)
-            LoadLogFile(path);
-    }
-
-    private void CmbHistoryLogFilter_SelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-        // XAML 的 SelectedIndex=0 在 InitializeComponent 期间即触发，此时控件尚未就绪
-        if (LogFileContent is null || CmbLogFiles is null || _loadingConfig) return;
-        _historyLogFilter = CmbHistoryLogFilter.SelectedIndex switch
-        {
-            1 => "Key",
-            2 => "Warn",
-            _ => "All",
-        };
-        _cfg.HistoryLogFilter = _historyLogFilter;
-        PersistConfigSafe("保存历史日志过滤设置");
-        // 当前已加载的文件按新档重渲
-        if (CmbLogFiles.SelectedItem is ComboBoxItem ci && ci.Tag is string path)
-            LoadLogFile(path);
-    }
-
-    /// <summary>YAML 级别标签 → 显示级别（与 FileLogger.WriteYamlLine 的写出对应）。</summary>
-    private static LogLevel ParseFileLevel(string tag) => tag?.Trim().ToUpperInvariant() switch
-    {
-        "OK" => LogLevel.Success,
-        "WARN" or "WARNING" => LogLevel.Warn,
-        "ERROR" or "FATAL" => LogLevel.Error,
-        "DEBUG" => LogLevel.Debug,
-        _ => LogLevel.Info,
-    };
-
-    /// <summary>旧版 .txt/.log 行内级别标记猜测（无 YAML level 字段时兜底）。</summary>
-    private static LogLevel GuessLegacyLevel(string line)
-    {
-        if (line.Contains("[ERROR]")) return LogLevel.Error;
-        if (line.Contains("[WARN]")) return LogLevel.Warn;
-        if (line.Contains("[OK]")) return LogLevel.Success;
-        if (line.Contains("[DEBUG]")) return LogLevel.Debug;
-        return LogLevel.Info;
-    }
-
-    private int _logLoadGen;
-
-    private async void LoadLogFile(string path)
-    {
-        LogFileContent.Items.Clear();
-        int gen = ++_logLoadGen;   // 连续切换文件/筛选档时，只让最后一次加载落地
-        try
-        {
-            if (!File.Exists(path))
-            {
-                LogFileStatus.Text = "文件不存在";
-                return;
-            }
-
-            // Debug 级 8 小时会话的日志文件可达数十万行，ReadToEnd 全量渲染会内存暴涨 +
-            // UI 冻结——恰是远程排障最需要打开的时刻。只取末尾一段。
-            // P2-19：旧实现"先数总行数 → 再回读尾部"= 两遍全文件扫描；这里改成单遍流式读取，
-            // 用一个定长环形队列只保留最后 N 行（内存恒定，大文件也只扫一次）。
-            const int MaxLoadedLines = 5000;
-            string filterVal = _historyLogFilter;
-            string searchVal = _historyLogSearch;
-            LogFileStatus.Text = $"{path} | 正在读取…";
-            // 文件扫描 + 正则解析放后台：避免 5000 行 ~10000 次正则匹配阻塞 UI 线程
-            var parsed = await Task.Run(() =>
-            {
-                var tail = ReadLogTail(path, MaxLoadedLines, out long totalLines);
-                var items = new List<(string? Time, string? Tag, string Body, LogLevel Level, bool Plain)>(tail.Length);
-                int total = 0;
-                foreach (var raw in tail)
-                {
-                    var m = YamlLogLineRegex.Match(raw);
-                    string msg;
-                    LogLevel lv;
-                    string? yamlTime = null;
-                    if (m.Success)
-                    {
-                        yamlTime = m.Groups["t"].Value;
-                        lv = ParseFileLevel(m.Groups["l"].Value);
-                        msg = m.Groups["m"].Value.Replace("\\\"", "\"").Replace("\\\\", "\\");
-                    }
-                    else
-                    {
-                        msg = raw;
-                        lv = GuessLegacyLevel(raw);
-                    }
-                    total++;
-                    if (!PassesLogFilter(msg, lv, filterVal)) continue;
-                    if (searchVal.Length > 0 && !msg.Contains(searchVal, StringComparison.OrdinalIgnoreCase)) continue;
-
-                    var pm = LogPrefixRegex.Match(msg);
-                    if (pm.Success)
-                    {
-                        string t = yamlTime is not null && yamlTime.Length >= 19
-                            ? yamlTime.Substring(11, 8)
-                            : pm.Groups["t"].Value;
-                        items.Add((t, pm.Groups["tag"].Value, pm.Groups["rest"].Value, lv, false));
-                    }
-                    else if (yamlTime is not null)
-                    {
-                        string t = yamlTime.Length >= 19 ? yamlTime.Substring(11, 8) : yamlTime;
-                        items.Add((t, null, msg, lv, false));
-                    }
-                    else
-                    {
-                        items.Add((null, null, msg, lv, true));
-                    }
-                }
-                return (totalLines, total, items);
-            });
-            if (gen != _logLoadGen) return;   // 期间用户已切到别的文件
-            long skip = Math.Max(0, parsed.totalLines - MaxLoadedLines);
-
-            foreach (var it in parsed.items)
-            {
-                TextBlock tb;
-                if (!it.Plain)
-                {
-                    tb = BuildLogLine(it.Time!, it.Tag, it.Body, it.Level);
-                }
-                else
-                {
-                    tb = new TextBlock { TextWrapping = TextWrapping.Wrap, LineHeight = 18 };
-                    tb.Inlines.Add(new Run(it.Body) { Foreground = LevelBrush(it.Level) });
-                }
-                LogFileContent.Items.Add(tb);
-            }
-
-            int totalCount = parsed.total;
-            int shown = parsed.items.Count;
-            LogFileStatus.Text = skip > 0
-                ? $"{path} | 末尾 {totalCount}/{parsed.totalLines} 条日志（大文件仅载入末尾 {MaxLoadedLines} 行）"
-                : $"{path} | {shown}/{totalCount} 条日志";
-        }
-        catch (Exception ex)
-        {
-            LogFileStatus.Text = $"读取失败：{ex.Message}";
-        }
-    }
-
-    /// <summary>
-    /// 单遍读日志尾部（P2-19）：流式逐行读，定长环形队列只保留最后 maxLines 行。
-    /// 相比旧实现（数一遍总行数 + 再读一遍）少扫一整个文件；几十万行的 Debug 日志从
-    /// 两次 O(n) 变成一次，且内存只与 maxLines 有关。
-    /// </summary>
-    internal static string[] ReadLogTail(string path, int maxLines, out long totalLines)
-    {
-        totalLines = 0;
-        int cap = Math.Max(1, maxLines);
-        var ring = new Queue<string>(cap + 1);
-        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        using var sr = new StreamReader(fs, global::System.Text.Encoding.UTF8,
-            detectEncodingFromByteOrderMarks: true, bufferSize: 64 * 1024);
-        string? line;
-        while ((line = sr.ReadLine()) is not null)
-        {
-            totalLines++;
-            if (ring.Count == cap) ring.Dequeue();
-            ring.Enqueue(line);
-        }
-        return ring.ToArray();
-    }
-
-    private void BtnRefreshLogs_Click(object sender, RoutedEventArgs e)
-    {
-        SaveUiToConfig();
-        RefreshLogFileList();
-    }
-
-    private void BtnDeleteLog_Click(object sender, RoutedEventArgs e)
-    {
-        if (CmbLogFiles.SelectedItem is not ComboBoxItem ci) return;
-        string path = (string)ci.Tag;
-
-        if (path == FileLogger.Instance.CurrentLogPath)
-        {
-            EfootballBot.Views.AppDialog.Info(this, "无法删除", "当前正在写入的日志文件不能删除。");
-            return;
-        }
-
-        if (!EfootballBot.Views.AppDialog.Confirm(this, "确认删除", $"确定要删除 {ci.Content} 吗？", "删除", "取消", danger: true))
-            return;
-
-        try
-        {
-            File.Delete(path);
-            RefreshLogFileList();
-        }
-        catch (Exception ex)
-        {
-            AppendLog($"删除日志失败：{ex.Message}", LogLevel.Error);
         }
     }
 }

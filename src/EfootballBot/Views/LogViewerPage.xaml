@@ -1,0 +1,101 @@
+<UserControl x:Class="EfootballBot.Views.LogViewerPage"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             mc:Ignorable="d"
+             d:DesignHeight="600" d:DesignWidth="900">
+    <!-- 历史日志查看器：独立 UserControl。
+         只负责「列文件 / 读文件 / 按档过滤 / 删除」，宿主通过 LogMessage/OpenPath/
+         SaveUiToConfig/PersistFilter 四个委托提供跨页能力（写日志、打开路径、保存配置）。 -->
+    <Border Style="{StaticResource Card}" Margin="0">
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+
+            <!-- 工具栏两行（必须包在同一个行容器里：两行都直接放 Grid 会都落在 Row 0 叠在一起） -->
+            <StackPanel Grid.Row="0">
+            <Grid>
+                <StackPanel Orientation="Horizontal">
+                    <Rectangle Style="{StaticResource CardTitleBar}"/>
+                    <TextBlock Text="日志历史" Style="{StaticResource CardTitle}" VerticalAlignment="Center"/>
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                    <Button x:Name="BtnRefreshLogs" Content="刷新" Style="{StaticResource GhostBtn}"
+                            Height="26" MinHeight="26" Padding="11,0" FontSize="11.5" Click="BtnRefreshLogs_Click"/>
+                    <Button x:Name="BtnOpenLogFolder2" Content="打开文件夹" Style="{StaticResource GhostBtn}"
+                            Height="26" MinHeight="26" Padding="11,0" FontSize="11.5" Margin="7,0,0,0" Click="BtnOpenLogFolder_Click"/>
+                    <Button x:Name="BtnDeleteLog" Content="删除选中" Style="{StaticResource DangerOutlineBtn}"
+                            Height="26" MinHeight="26" Padding="11,0" FontSize="11.5" Margin="7,0,0,0" Click="BtnDeleteLog_Click"/>
+                </StackPanel>
+            </Grid>
+            <Grid Margin="0,9,0,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" MinWidth="110"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <ComboBox x:Name="CmbLogFiles" Grid.Column="0" MinWidth="110" MaxWidth="300"
+                          VerticalAlignment="Center"
+                          SelectionChanged="CmbLogFiles_SelectionChanged"/>
+                <TextBox x:Name="TxtHistoryLogSearch" Grid.Column="1" Width="136" Height="28"
+                         Margin="8,0,0,0" Padding="6,3" FontSize="11.5" VerticalContentAlignment="Center"
+                         Background="{DynamicResource Surface2}" BorderBrush="{DynamicResource HairlineStrong}"
+                         ToolTip="按关键词过滤当前日志内容（不区分大小写）"
+                         TextChanged="TxtHistoryLogSearch_TextChanged"/>
+                <ComboBox x:Name="CmbHistoryLogFilter" Grid.Column="2" Width="118" FontSize="11.5"
+                          Margin="8,0,0,0" VerticalAlignment="Center" SelectedIndex="0"
+                          ToolTip="历史日志显示过滤（文件内容不受影响：仅关键流程含里程碑与提醒/报错）"
+                          SelectionChanged="CmbHistoryLogFilter_SelectionChanged">
+                    <ComboBoxItem Content="全部"/>
+                    <ComboBoxItem Content="仅关键流程"/>
+                    <ComboBoxItem Content="仅报错/提醒"/>
+                </ComboBox>
+            </Grid>
+            </StackPanel>
+
+            <!-- 日志内容 -->
+            <Border Grid.Row="1" Style="{StaticResource Inset}" Margin="0,10,0,0">
+                <ListBox x:Name="LogFileContent" Background="Transparent" BorderThickness="0"
+                         Margin="6" FontFamily="{StaticResource NumberFont}" FontSize="11.5"
+                         VirtualizingStackPanel.IsVirtualizing="True"
+                         VirtualizingStackPanel.VirtualizationMode="Recycling"
+                         ScrollViewer.VerticalScrollBarVisibility="Auto"
+                         ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                    <ListBox.ItemContainerStyle>
+                        <Style TargetType="ListBoxItem">
+                            <Setter Property="Padding" Value="5,1.5"/>
+                            <Setter Property="Background" Value="Transparent"/>
+                            <Setter Property="Template">
+                                <Setter.Value>
+                                    <ControlTemplate TargetType="ListBoxItem">
+                                        <Border x:Name="bd" Background="{TemplateBinding Background}"
+                                                CornerRadius="4" Padding="{TemplateBinding Padding}">
+                                            <ContentPresenter/>
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsMouseOver" Value="True">
+                                                <Setter TargetName="bd" Property="Background" Value="{DynamicResource HoverOverlay}"/>
+                                            </Trigger>
+                                            <Trigger Property="IsSelected" Value="True">
+                                                <Setter TargetName="bd" Property="Background" Value="{DynamicResource AccentLight}"/>
+                                            </Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </Setter.Value>
+                            </Setter>
+                        </Style>
+                    </ListBox.ItemContainerStyle>
+                </ListBox>
+            </Border>
+
+            <!-- 状态栏 -->
+            <Grid Grid.Row="2" Margin="2,8,0,0">
+                <TextBlock x:Name="LogFileStatus" Text="—" Foreground="{DynamicResource TextMuted}" FontSize="11.5"/>
+            </Grid>
+        </Grid>
+    </Border>
+</UserControl>

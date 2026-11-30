@@ -104,9 +104,9 @@ public partial class MainWindow
             {
                 Mode = NavMode.LogViewer,
                 Section = TopSection.Tools,
-                Panels = [Slot(LogViewerPanel)],
+                Panels = [Slot(PageLogViewer)],
                 RailButton = BtnLogViewer,
-                OnEnter = RefreshLogFileList,
+                OnEnter = PageLogViewer.RefreshLogFileList,
             },
 
             new()

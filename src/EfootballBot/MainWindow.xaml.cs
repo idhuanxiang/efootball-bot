@@ -72,6 +72,17 @@ public partial class MainWindow
     public MainWindow()
     {
         InitializeComponent();
+
+        // 日志历史页：页面只管自己的文件列表与过滤，跨页能力由宿主注入
+        PageLogViewer.LogMessage = AppendLog;
+        PageLogViewer.OpenPath = path => OpenPathAsync(path);
+        PageLogViewer.SaveUiToConfig = SaveUiToConfig;
+        PageLogViewer.PersistFilter = mode =>
+        {
+            _cfg.HistoryLogFilter = mode;
+            PersistConfigSafe("保存历史日志过滤设置");
+        };
+
         InitModuleRuns();
         _cfg = AppConfig.Load();
 

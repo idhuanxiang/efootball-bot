@@ -379,8 +379,7 @@ public partial class MainWindow
         _runtimeLogFilter = _cfg.RuntimeLogFilter is "Key" or "Warn" ? _cfg.RuntimeLogFilter : "All";
         CmbRuntimeLogFilter.SelectedIndex = _runtimeLogFilter switch { "Key" => 1, "Warn" => 2, _ => 0 };
         // 日志历史过滤档（与运行日志同款三档，持久化）
-        _historyLogFilter = _cfg.HistoryLogFilter is "Key" or "Warn" ? _cfg.HistoryLogFilter : "All";
-        CmbHistoryLogFilter.SelectedIndex = _historyLogFilter switch { "Key" => 1, "Warn" => 2, _ => 0 };
+        PageLogViewer.LoadFilterFromConfig(_cfg.HistoryLogFilter);
 
         // 热键（记录式配置，加载时只同步开关，键位显示由 RefreshHotkeyUi 负责）
         ChkHotkeyEnabled.IsChecked = _cfg.Hotkey.Enabled;
