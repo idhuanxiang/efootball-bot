@@ -142,6 +142,26 @@ public class SessionSchedulerTests
     }
 
     [Fact]
+    public void ApplyConfig_KeepsElapsedHoursAndRestDay()
+    {
+        // 热更新只换作息配置，不能把当日已累计时长、休息日、短暂离开排程清零。
+        // 早先 BotEngine.ApplyHotConfig 直接 new SessionScheduler，热更新一次就等于
+        // 凭空续了一整天额度（每日上限被绕过，行为指纹反而更明显）。
+        var s = Make(Cfg(cap: 6, drift: 0));
+        DateTime t = Day1.AddHours(10);
+        for (int i = 0; i < 120; i++) { t = t.AddMinutes(1); _ = s.ShouldRunNow(t); }
+        // 短暂离开会扣掉几分钟，所以累计略小于 2 小时但不为 0
+        Assert.True(s.Note.Contains("已挂机 1.", StringComparison.Ordinal), "热更新前应已累计近 2 小时：" + s.Note);
+
+        // 把上限收紧到 1 小时：若热更新把当日累计清零，会误判「还有 1 小时可用」继续跑
+        s.ApplyConfig(Cfg(cap: 1, drift: 0));
+        bool runs = s.ShouldRunNow(t.AddSeconds(1));
+        Assert.False(runs, "收紧上限到 1 小时、已累计近 2 小时，应立即休息");
+        Assert.True(s.Note.Contains("1.9", StringComparison.Ordinal) || s.Note.Contains("1.8", StringComparison.Ordinal),
+            "热更新后当日累计时长不应丢失：" + s.Note);
+    }
+
+    [Fact]
     public void OvernightWindow_NegativeDriftAtMidnight_WorksAcrossDayBoundary()
     {
         // 00:15~05:00 窗口 + 60 分钟负漂移 → 起点跨前一天 23:15，在 23:45 仍应正常允许运行且不抛异常

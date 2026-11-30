@@ -162,7 +162,7 @@
 
 换源不用重新编译：`data\config.json` 的 `Update.PrimaryBaseUrl` 优先于程序内置地址，环境变量 `EFOOTBALL_UPDATE_BASE` 优先级最高（自测新桶时用）。
 
-> 开通主源（维护者，一次性）：Cloudflare → R2 建桶 → 开启 r2.dev 公开访问 → 建 Object Read & Write 的 API Token → 仓库 Secrets 填 `R2_ACCOUNT_ID` / `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` / `R2_BUCKET` → 把桶地址填进 `Updater.BuiltInPrimaryBaseUrl` 发一版。之后每次打 tag，CI 自动上传版本包与清单（桶里只保留最近 3 个版本包）。详见 [主更源设计](docs/superpowers/specs/2026-11-07-primary-update-source-design.md)。
+> 开通主源（维护者，一次性）：Cloudflare → R2 建桶 → 开启 r2.dev 公开访问 → 建 Object Read & Write 的 API Token → 仓库 Secrets 填 `R2_ACCOUNT_ID` / `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` / `R2_BUCKET` → 把桶地址填进 `Updater.BuiltInPrimaryBaseUrl` 发一版。之后每次打 tag，CI 自动上传版本包与清单（桶里只保留最近 3 个版本包）。CI 会在每次发版时自动上传版本包、清单与差量补丁，并只保留最近 3 个版本包。
 
 更新用 rename-swap 方式替换自身：旧 exe 先改名 → 新 exe 就位 → 失败自动回滚 → 重启后清理备份。
 

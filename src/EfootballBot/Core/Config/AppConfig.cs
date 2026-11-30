@@ -943,6 +943,14 @@ public sealed class AppConfig
         Audio ??= new();
     }
 
+    /// <summary>按目标路径派生锁名后缀：默认路径与自定义路径互不阻塞，同一路径跨进程串行。</summary>
+    private static string PathLockSuffix(string path)
+    {
+        var hash = global::System.Security.Cryptography.SHA256.HashData(
+            global::System.Text.Encoding.UTF8.GetBytes(path));
+        return Convert.ToHexString(hash.AsSpan(0, 4));
+    }
+
     private static bool WithConfigMutex(Action action, int timeoutMs = 3000)
     {
         string mutexName = AppIdentity.ConfigSaveMutex
@@ -1020,7 +1028,23 @@ public sealed class AppConfig
         }
         else
         {
-            WriteCore(target);
+            // 显式路径也要走跨进程锁：迁移回写（TryLoadFrom → cfg.Save(path)）与
+            // GUI/Worker 的 reloadConfig 可能同时发生，锁外整份序列化会覆盖对方刚写的字段。
+            // 锁名按目标路径派生，自定义路径与默认配置互不阻塞。
+            string pathLock = AppIdentity.ConfigSaveMutex + "-" + PathLockSuffix(target);
+            using var mutex = new Mutex(false, pathLock);
+            bool owned = false;
+            try
+            {
+                try { owned = mutex.WaitOne(3000); }
+                catch (AbandonedMutexException) { owned = true; }
+                if (!owned) { LogMutexTimeout("Save(path)"); return; }
+                WriteCore(target);
+            }
+            finally
+            {
+                if (owned) { try { mutex.ReleaseMutex(); } catch { } }
+            }
         }
     }
 

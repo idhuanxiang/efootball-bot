@@ -225,13 +225,22 @@ if ($Release) {
     $changelogPath = Join-Path $RepoRoot 'CHANGELOG.md'
     $csproj = [System.IO.File]::ReadAllText($csprojPath, [System.Text.Encoding]::UTF8)
     $bumped = 0
-    foreach ($vm in [regex]::Matches($csproj, '<Version Condition="[^"]*">([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)</Version>')) {
+    # 两条 <Version> 都要升：正式版三段、测试版四段。早先只匹配四段号，正式版
+    # 永远停在旧值——tag/清单/Release 是新号、exe 程序集还是旧号，更新提示反复出现。
+    foreach ($vm in [regex]::Matches($csproj, '<Version Condition="[^"]*">(\d+\.\d+\.\d+(?:\.\d+)?)</Version>')) {
         $oldVer = $vm.Groups[1].Value
         $parts = $oldVer.Split('.')
-        $newVer = $Version + '.' + $parts[3]
+        $newVer = if ($parts.Count -ge 4) { $Version + '.' + $parts[3] } else { $Version }
         if ($oldVer -ne $newVer) { $csproj = $csproj.Replace($oldVer, $newVer); $bumped++ }
     }
-    if ($bumped -eq 0) { Warn 'csproj 版本号已是目标版本' } else { Ok ('csproj 版本 → ' + $Version + '.x（' + $bumped + ' 处）') }
+    if ($bumped -eq 0) { Warn 'csproj 版本号已是目标版本' } else { Ok ('csproj 版本号已升到 v' + $Version + '（' + $bumped + ' 处）') }
+    # 升完立刻回读校验：tag 与程序集版本不一致是自动更新反复提示的根因，不能放过。
+    $checkCsproj = [System.IO.File]::ReadAllText($csprojPath, [System.Text.Encoding]::UTF8)
+    # 三段号只会匹配正式版那条；测试版是四段 \d+\.\d+\.\d+\.\d+，自然不匹配
+    $official = [regex]::Match($checkCsproj, '<Version Condition="[^"]*ChildSessionBeta[^"]*">(\d+\.\d+\.\d+)</Version>')
+    if (-not $official.Success -or $official.Groups[1].Value -ne $Version) {
+        Die ('csproj 正式版号未升到 ' + $Version + '（当前 ' + $(if ($official.Success) { $official.Groups[1].Value } else { '未找到' }) + '），已中止，避免 tag 与程序集版本错配')
+    }
 
     $cl = [System.IO.File]::ReadAllText($changelogPath, [System.Text.Encoding]::UTF8)
     if ($cl -match ('(?m)^## v' + [regex]::Escape($Version) + '\b')) {
@@ -239,7 +248,9 @@ if ($Release) {
     } else {
         # 必须是「行首的 ## v」：CHANGELOG 开头的格式说明里也出现过 ## v<版本号>，
         # 按子串找会把新段落插进那句话中间（实测踩过）
-        $anchor = [regex]::Match($cl, '(?m)^## vd')
+        # 行首的「## v」+ 一段版本号。早先写成 '## vd'（字面 d），一个段落都匹配不到，
+        # 手工 -Release 发版走到这里必挂。
+        $anchor = [regex]::Match($cl, '(?m)^## v\d')
         if (-not $anchor.Success) { Die 'CHANGELOG.md 格式不认识（找不到行首的 ## v 段落）' }
         $idx = $anchor.Index
         $section = '## v' + $Version + $NL + $NL + $Changelog.Trim() + $NL + $NL

@@ -171,6 +171,9 @@ public static class FastGithubKernel
         using var resp = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
         long total = resp.Content.Headers.ContentLength ?? 38_886_278;
+        // 写入硬上限：官方包约 38MB，给四倍余量。镜像被劫持/故障反代持续推流时，
+        // 不能等下载完再哈希校验（那时磁盘可能已经写满），必须在写入循环里截断。
+        const long hardCap = 160L * 1024 * 1024;
 
         long done = 0;
         // ★句柄必须先关再返回：Windows 上拿着未释放的写句柄，后面 File.Move/解包会直接 IOException
@@ -182,6 +185,8 @@ public static class FastGithubKernel
             int n;
             while ((n = await src.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
             {
+                if (done + n > hardCap)
+                    throw new IOException($"内核包超过 {hardCap / 1048576}MB 上限（已收 {done / 1048576.0:0.0}MB），已中止下载");
                 await dst.WriteAsync(buffer.AsMemory(0, n), ct).ConfigureAwait(false);
                 done += n;
                 // 每 256 KB 报一次：38 MB 的包不会把界面刷新成刷屏（Progress 每次都要切回 UI 线程）

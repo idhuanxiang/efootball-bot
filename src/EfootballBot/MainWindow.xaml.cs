@@ -251,7 +251,7 @@ public partial class MainWindow
         // 否则用户只会看到"点开始就停"，根本不知道要去关手柄
         host.ActionRequired += reason => Dispatcher.BeginInvoke(() =>
         {
-            if (!ReferenceEquals(host, _workerHost)) return;
+            if (IsWindowClosing || !IsLoaded || !ReferenceEquals(host, _workerHost)) return;
             AppendLog($"需要处理：{reason.Replace("\n", " ")}", LogLevel.Error);
             EfootballBot.Views.AppDialog.Warn(this,
                 "无法接管手柄",
@@ -743,8 +743,14 @@ public partial class MainWindow
         catch { /* 帧损坏或控件已卸载：跳过这一帧 */ }
     }
 
+    /// <summary>关窗流程已开始。长等待（停止 Worker、生成反馈包）回来后据此跳过弹窗——
+    /// 关窗时若还有模态子窗或悬浮窗存活，Dispatcher 不会退出，await 的 continuation 照跑，
+    /// 早先会在主窗已关之后弹出没有属主的孤儿窗口。</summary>
+    internal bool IsWindowClosing { get; private set; }
+
     protected override void OnClosing(CancelEventArgs e)
     {
+        IsWindowClosing = true;
         CancelAutoClose();
         SaveUiToConfig();
         StopDwmPreview();
@@ -771,6 +777,8 @@ public partial class MainWindow
         //   而还原记录已被删除，游戏就永远留在屏幕外（挂机中直接关主窗口的实测路径）
         // 先拉下手柄急停门控再杀 Worker（避免 XInputProxy 等 1.5s 心跳超时才松手），再走停靠还原
         try { Core.Input.PadPanicGate.Panic(); } catch { }
+        // 不在这里置 _workerHost=null：Disconnected 回调靠 ReferenceEquals 判断是不是当前
+        // 宿主，置空会让它跳过停靠/手柄兜底还原。弹窗问题由 IsWindowClosing 守卫解决。
         _workerHost?.Dispose();
         // 停靠中的游戏窗口还原兜底：Worker 已死，看门狗不会再对抗还原
         EfootballBot.Core.System.BackgroundParker.TryRestoreFromRecord();

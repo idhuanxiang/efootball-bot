@@ -109,7 +109,9 @@ public sealed class BotEngine : IDisposable
         if (!dryRunChanged || Pad360 is null)
             _cfg.DryRun = next.DryRun;
         _cfg.Schedule = next.Schedule;
-        _scheduler = new SessionScheduler(_cfg.Schedule, LogInternal);
+        // 原地换配置，别 new：新调度器会把当日累计时长、休息日、短暂离开排程全部清零，
+        // 热更新一次就等于凭空续了一天额度（见 SessionScheduler.ApplyConfig）。
+        _scheduler?.ApplyConfig(_cfg.Schedule);
         _cfg.Notify = next.Notify;
         _cfg.PostMatchActivity = next.PostMatchActivity;
         _cfg.MyLeague = next.MyLeague;
@@ -206,16 +208,18 @@ public sealed class BotEngine : IDisposable
         if (!changed && !active) return;
         try
         {
+            // 捕获节流严格跟随用户选的预览间隔：界面有 500/1000ms 省电档，早先的
+            // Math.Min(300, …) 会把这两档压回 300ms——推帧慢了但捕获还在全速跑，省电落空。
             Observation.ApplyCaptureThrottle(active
-                ? Math.Min(NormalCaptureIntervalMs, _previewIntervalMs)
+                ? _previewIntervalMs
                 : (_captureIdle ? IdleCaptureIntervalMs : NormalCaptureIntervalMs));
         }
         catch { /* 捕获尚未启动：StartAsync 里会按 CaptureThrottleMs 重新应用 */ }
     }
 
-    /// <summary>当前常规捕获节流间隔：预览开启时跟随预览刷新间隔（不超过 300ms），否则 300ms。</summary>
+    /// <summary>当前常规捕获节流间隔：预览开启时严格跟随所选刷新间隔（含 500/1000ms 省电档），否则 300ms。</summary>
     private int CaptureThrottleMs =>
-        _previewActive ? Math.Min(NormalCaptureIntervalMs, _previewIntervalMs) : NormalCaptureIntervalMs;
+        _previewActive ? _previewIntervalMs : NormalCaptureIntervalMs;
 
     /// <summary>常规抓帧节奏（画面/决策都在跑）。</summary>
     private void ApplyActiveThrottle()

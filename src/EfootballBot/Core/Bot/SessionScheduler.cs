@@ -13,12 +13,12 @@ namespace EfootballBot.Core.Bot;
 /// </summary>
 public sealed class SessionScheduler
 {
-    private readonly ScheduleConfig _cfg;
+    private ScheduleConfig _cfg;
     private readonly Action<string, LogLevel> _log;
     private readonly Random _rnd;
 
-    private readonly TimeSpan _start;
-    private readonly TimeSpan _end;
+    private TimeSpan _start;
+    private TimeSpan _end;
 
     private DateTime _lastDate = DateTime.MinValue;
     private TimeSpan _drift;
@@ -45,6 +45,18 @@ public sealed class SessionScheduler
         _log = log;
         _rnd = rnd ?? new Random();
         (_start, _end) = (ParseTime(cfg.StartTime, "09:00"), ParseTime(cfg.EndTime, "23:30"));
+    }
+
+    /// <summary>
+    /// 热更新作息配置：只换配置与解析后的窗口，保留当日累计时长 _acc、漂移 _drift、
+    /// 休息日 _restDay、短暂离开 _breakUntil 与下次离开排程 _nextBreakAt。
+    /// 不能 new 一个新调度器——那会把「今天已挂机 6 小时、今日是休息日」这些状态清零，
+    /// 热更新一次就凭空多出好几个小时的额度，行为指纹反而更明显。
+    /// </summary>
+    public void ApplyConfig(ScheduleConfig next)
+    {
+        _cfg = next;
+        (_start, _end) = (ParseTime(next.StartTime, "09:00"), ParseTime(next.EndTime, "23:30"));
     }
 
     private static TimeSpan ParseTime(string text, string fallback)

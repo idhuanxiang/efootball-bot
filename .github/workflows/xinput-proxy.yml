@@ -33,6 +33,7 @@ jobs:
         working-directory: tools/xinput-proxy
         run: |
           ./verify-dll.ps1 -Path ./xinput1_3.dll
+          ./verify-dll.ps1 -Path ./xinput1_4.dll
 
       - uses: actions/upload-artifact@v4
         with:

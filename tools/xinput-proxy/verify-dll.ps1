@@ -90,14 +90,31 @@ $info = Get-PeInfo $Path
 Write-Host "== $Path ==" -ForegroundColor Cyan
 Write-Host ("imports: " + (($info.Imports | Sort-Object -Unique) -join ', '))
 
-$expected = [ordered]@{
-    2 = 'XInputGetState'
-    3 = 'XInputSetState'
-    4 = 'XInputGetCapabilities'
-    5 = 'XInputEnable'
-    6 = 'XInputGetDSoundAudioDeviceGuids'
-    7 = 'XInputGetBatteryInformation'
-    8 = 'XInputGetKeystroke'
+# 两个 DLL 都用序号导入，但布局不同：1_3 的 #6 是 DSound，1_4 的 #6 未用、
+# #10 才是 GetAudioDeviceIds（见 xinput1_4.def）。按文件名选期望表，
+# 早先 CI 只校验 1_3 且脚本写死 1_3 布局，1_4 序号错了也绿灯。
+$name = Split-Path -Leaf $Path
+if ($name -match '1_4') {
+    $expected = [ordered]@{
+        2 = 'XInputGetState'
+        3 = 'XInputSetState'
+        4 = 'XInputGetCapabilities'
+        5 = 'XInputEnable'
+        7 = 'XInputGetBatteryInformation'
+        8 = 'XInputGetKeystroke'
+        10 = 'XInputGetAudioDeviceIds'
+    }
+}
+else {
+    $expected = [ordered]@{
+        2 = 'XInputGetState'
+        3 = 'XInputSetState'
+        4 = 'XInputGetCapabilities'
+        5 = 'XInputEnable'
+        6 = 'XInputGetDSoundAudioDeviceGuids'
+        7 = 'XInputGetBatteryInformation'
+        8 = 'XInputGetKeystroke'
+    }
 }
 
 $fail = 0

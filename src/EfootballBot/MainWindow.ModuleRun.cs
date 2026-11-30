@@ -126,6 +126,8 @@ public partial class MainWindow
             }
             await StopScenarioAsync(allowAutoClose: false);
             AppendLog("[手动停止] 挂机已停止。", LogLevel.Info);
+            // 停止 Worker 可能等好几秒；这期间用户关窗的话不要弹孤儿窗口
+            if (IsWindowClosing || !IsLoaded) return;
             string? note = NotePromptWindow.Ask(this,
                 "已为你截取当前游戏画面。可选：描述遇到的问题（卡在哪一步、点了什么没反应、什么时候开始），" +
                 "会写进反馈包，帮助作者快速定位。");
@@ -137,6 +139,8 @@ public partial class MainWindow
             AppendLog("[手动停止] 正在生成反馈包（约 1~2 分钟，请勿关闭程序）…", LogLevel.Info);
             string result = await Task.Run(() => DiagReporter.CollectAsync(userNote: note, screenshotPath: shotPath));
             AppendLog($"[手动停止] 反馈包已生成：{result}", LogLevel.Success);
+            // 生成反馈包注释写「约 1~2 分钟，请勿关闭程序」——真关了也别在关窗后弹确认框
+            if (IsWindowClosing || !IsLoaded) return;
             if (EfootballBot.Views.AppDialog.Confirm(this,
                 "反馈包已生成",
                 "反馈包已生成完毕。\n\n请把下面这个文件作为附件提交到项目 Issue（工具 → 反馈 → 提交 Issue），即可帮你定位问题：\n\n" +
@@ -147,6 +151,7 @@ public partial class MainWindow
         catch (Exception ex)
         {
             AppendLogError($"[手动停止] 生成反馈包失败：{ex.Message}", ex);
+            if (IsWindowClosing || !IsLoaded) return;
             EfootballBot.Views.AppDialog.Warn(this,
                 "反馈包生成失败",
                 "生成反馈包失败：" + ex.Message + "\n\n截图与日志仍保留在程序 data 目录。");

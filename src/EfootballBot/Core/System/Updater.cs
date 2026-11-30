@@ -187,18 +187,24 @@ public static class Updater
         if (!force && _cachedResult is not null && _cacheKey == key && DateTime.Now - _cacheTime < CacheTtl)
             return _cachedResult;
 
-        // 主源有结论（有新版本 / 已是最新）就以它为准，不再问 GitHub——否则「已是最新」的用户
-        // 在 GitHub 连不上的网络里照样会看到「无法连接更新源」，等于主源白配。主源未配置 /
-        // 不可达 / 清单损坏时才回退 GitHub，两条路都失败才报错。
+        // 主源有新版本就以它为准；主源未配置 / 不可达 / 清单损坏时才回退后面几路。
         var primary = await CheckPrimaryAsync(includePrerelease);
-        if (primary is not null)
+        if (primary is { IsAvailable: true })
             return Cache(primary, key);
 
         // GitHub Raw 清单（2026-11-26）：与 api.github.com 不同域，不受 60 次/小时限流；
         // 国内可直连、失败还有 ghfast.top 镜像兜底。优先于 GitHub API。
+        // ★主源报「已是最新」也必须走这里：发版时 Raw 清单早于 R2 二进制提交，R2 上传失败
+        // 或 secrets 被撤销后桶里残留旧清单，无条件短路主源会把 GitHub 上的新版本吞掉。
+        // 只有 Raw 明确带回一个更高版本才推翻主源的「已是最新」；Raw 拿不到时沿用主源结论，
+        // 这样 GitHub 连不上的用户也不会看到「无法连接更新源」。
         var raw = await CheckRawAsync(includePrerelease);
-        if (raw is not null)
+        if (raw is { IsAvailable: true })
             return Cache(raw, key);
+        if (raw is { UpToDate: true })
+            return Cache(raw, key);
+        if (primary is { UpToDate: true })
+            return Cache(primary, key);
 
         var github = await CheckGitHubAsync(repository, includePrerelease);
         if (!github.IsError)
