@@ -79,6 +79,7 @@ public partial class MainWindow
         PageLogViewer.SaveUiToConfig = SaveUiToConfig;
         PageLogViewer.PersistFilter = mode =>
         {
+            if (_cfg is null) return;
             _cfg.HistoryLogFilter = mode;
             PersistConfigSafe("保存历史日志过滤设置");
         };
