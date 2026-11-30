@@ -113,6 +113,22 @@
         <GradientStop Color="#0DFFFFFF" Offset="0.16"/>
         <GradientStop Color="#09FFFFFF" Offset="1"/>
     </LinearGradientBrush>
+    <!-- 液体玻璃：斜向镜面高光 + 边缘反光（运行时由 ThemeManager 按主题重建） -->
+    <LinearGradientBrush x:Key="LiquidGlassFill" StartPoint="0,0" EndPoint="0.65,1">
+        <GradientStop Color="#2EFFFFFF" Offset="0"/>
+        <GradientStop Color="#16FFFFFF" Offset="0.45"/>
+        <GradientStop Color="#08FFFFFF" Offset="1"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="LiquidGlassStroke" StartPoint="0,0" EndPoint="1,1">
+        <GradientStop Color="#8CFFFFFF" Offset="0"/>
+        <GradientStop Color="#00FFFFFF" Offset="0.55"/>
+        <GradientStop Color="#1FFFFFFF" Offset="1"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="LiquidGlassStrokeHover" StartPoint="0,0" EndPoint="1,1">
+        <GradientStop Color="#B8FFFFFF" Offset="0"/>
+        <GradientStop Color="#00FFFFFF" Offset="0.55"/>
+        <GradientStop Color="#1FFFFFFF" Offset="1"/>
+    </LinearGradientBrush>
     <LinearGradientBrush x:Key="AccentPillFill" StartPoint="0,0" EndPoint="0,1">
         <GradientStop Color="{DynamicResource AccentHoverColor}" Offset="0"/>
         <GradientStop Color="{DynamicResource AccentColor}" Offset="1"/>

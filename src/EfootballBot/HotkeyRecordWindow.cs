@@ -41,11 +41,11 @@ public sealed class HotkeyRecordWindow : Window
 
         var shell = new Border
         {
-            CornerRadius = new CornerRadius(12),
+            CornerRadius = new CornerRadius(14),
             BorderThickness = new Thickness(1),
         };
         shell.SetResourceReference(Border.BackgroundProperty, "DialogBg");
-        shell.SetResourceReference(Border.BorderBrushProperty, "GlassStroke");
+        shell.SetResourceReference(Border.BorderBrushProperty, "LiquidGlassStroke");
         if (TryFindResource("FloatShadow") is System.Windows.Media.Effects.Effect fx)
             shell.Effect = fx;
 

@@ -2304,24 +2304,32 @@ public sealed class BotEngine : IDisposable
                 ScreenProbe.IsMostlyLightPage(f),
                 pitchLike: ScreenProbe.LooksLikePitch(f));
             var training = MatchBrain.CollectTrainingFrame(ocr, dets);
-            string? tag = training?.Tag ?? (screen == MatchScreen.Unknown ? null : screen.ToString());
-            string reason = training?.Reason ?? (screen == MatchScreen.Unknown ? "挂机遇到未知页面" : $"挂机采样：{screen}");
-            string throttleKey = tag ?? "unknown_auto";
-            long nowSample = Environment.TickCount64;
-            int throttleMs = Math.Max(5, _cfg.Learning.ThrottleSeconds) * 1000;
-            bool allow = false;
-            lock (_suspiciousDumpTicks)
+            // 水印/加载页只是过场，不是需要“应变”的未知界面；写进 unknown 只会污染数据集。
+            bool loadingPage = screen == MatchScreen.Unknown && training is null && InputLivenessProbe.IsWatermarkPage(ocr);
+            if (!loadingPage)
             {
-                if (!_suspiciousDumpTicks.TryGetValue(throttleKey, out long last) || nowSample - last >= throttleMs)
+                string? tag = training?.Tag ?? (screen == MatchScreen.Unknown ? null : screen.ToString());
+                string reason = training?.Reason ?? (screen == MatchScreen.Unknown ? "挂机遇到未知页面" : $"挂机采样：{screen}");
+                // 未知页按聚类分别节流：原来共用一个 unknown_auto，60 秒内只能抓到一种未知页。
+                string throttleKey = tag ?? UnknownPagePromptBuilder.BuildUnknownThrottleKey(ocr);
+                long nowSample = Environment.TickCount64;
+                int throttleMs = Math.Max(5, _cfg.Learning.ThrottleSeconds) * 1000;
+                bool allow = false;
+                lock (_suspiciousDumpTicks)
                 {
-                    _suspiciousDumpTicks[throttleKey] = nowSample;
-                    allow = true;
+                    if (!_suspiciousDumpTicks.TryGetValue(throttleKey, out long last) || nowSample - last >= throttleMs)
+                    {
+                        _suspiciousDumpTicks[throttleKey] = nowSample;
+                        allow = true;
+                    }
                 }
-            }
-            if (allow)
-            {
-                SampleWriter.TryRecordFrame(f, ocr, dets, screen, "auto",
-                    pageTagOverride: training?.Tag, note: reason);
+                if (allow)
+                {
+                    var saved = SampleWriter.TryRecordFrame(f, ocr, dets, screen, "auto",
+                        pageTagOverride: training?.Tag, note: reason);
+                    if (saved.Saved && saved.Bucket == "unknown")
+                        LogInternal($"采样 → 未知页 {saved.PageId}（{ocr.Words.Count} 词）", LogLevel.Debug);
+                }
             }
         }
         // ---------------- 事件派发 ----------------

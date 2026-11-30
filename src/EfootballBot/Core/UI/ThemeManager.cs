@@ -115,6 +115,16 @@ public static class ThemeManager
 
         // ---- 世界级复合资源（渐变色块 / 投影 / 主题辉光 / 噪点）----
         app["GlassFill"] = BuildGradient(colors, "GlassFillTop", "GlassFillMid", "GlassFillBottom", 0.0, 0.16, 1.0);
+
+        // 液体玻璃：斜向多停点渐变（左上镜面高光 → 中部薄雾 → 底部微反光），
+        // 描边用 135° 渐变做「迎光边亮、背光边弱」的玻璃边缘反光。WPF 无法真实折射，以此近似。
+        app["LiquidGlassFill"] = BuildGradient(colors, "LiquidGlassTop", "LiquidGlassMid", "LiquidGlassLow",
+            0.0, 0.45, 1.0, new Point(0, 0), new Point(0.65, 1));
+        app["LiquidGlassStroke"] = BuildGradient(colors, "LiquidGlassEdge", "LiquidGlassEdgeFade", "LiquidGlassEdgeLow",
+            0.0, 0.55, 1.0, new Point(0, 0), new Point(1, 1));
+        app["LiquidGlassStrokeHover"] = BuildGradient(colors, "LiquidGlassEdgeHover", "LiquidGlassEdgeFade", "LiquidGlassEdgeLow",
+            0.0, 0.55, 1.0, new Point(0, 0), new Point(1, 1));
+
         app["PrimaryBtnFill"] = BuildGradient(colors, "PrimaryBtnFrom", "PrimaryBtnMid", "PrimaryBtnTo", 0.0, 0.55, 1.0);
         if (glass)
         {
@@ -244,7 +254,7 @@ public static class ThemeManager
             want = WindowBackdropType.Mica;
 
         byte shellAlpha = IsGlassWorld(world)
-            ? (_activeTheme == Obsidian ? (byte)0x8C : (byte)0x9A)
+            ? (_activeTheme == Obsidian ? (byte)0x84 : (byte)0x92)
             : (byte)0xF2;
 
         try

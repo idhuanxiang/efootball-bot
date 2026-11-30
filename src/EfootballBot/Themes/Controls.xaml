@@ -649,16 +649,16 @@
         </Style.Triggers>
     </Style>
 
-    <!-- ============ 操作栏容器（本次运行 / 主要操作 / 运行日志）：不挂 Effect 保持 ClearType 锐利 ============ -->
+    <!-- ============ 操作栏容器（本次运行 / 主要操作 / 运行日志）：液体玻璃，不挂 Effect 保持 ClearType 锐利 ============ -->
     <Style x:Key="RailCard" TargetType="Border">
-        <Setter Property="Background" Value="{DynamicResource GlassFill}"/>
-        <Setter Property="BorderBrush" Value="{DynamicResource CardBorder}"/>
+        <Setter Property="Background" Value="{DynamicResource LiquidGlassFill}"/>
+        <Setter Property="BorderBrush" Value="{DynamicResource LiquidGlassStroke}"/>
         <Setter Property="BorderThickness" Value="1"/>
-        <Setter Property="CornerRadius" Value="10"/>
+        <Setter Property="CornerRadius" Value="12"/>
         <Setter Property="Padding" Value="12,12"/>
         <Style.Triggers>
             <Trigger Property="IsMouseOver" Value="True">
-                <Setter Property="BorderBrush" Value="{DynamicResource HairlineStrong}"/>
+                <Setter Property="BorderBrush" Value="{DynamicResource LiquidGlassStrokeHover}"/>
             </Trigger>
         </Style.Triggers>
     </Style>
@@ -701,10 +701,10 @@
         </Setter>
     </Style>
 
-    <!-- ============ 右键菜单（全局深色毛玻璃，阴影层与文本层分离） ============ -->
+    <!-- ============ 右键菜单（全局液体玻璃浮层，阴影层与文本层分离） ============ -->
     <Style TargetType="ContextMenu">
         <Setter Property="Background" Value="{DynamicResource DialogBg}"/>
-        <Setter Property="BorderBrush" Value="{DynamicResource GlassStroke}"/>
+        <Setter Property="BorderBrush" Value="{DynamicResource LiquidGlassStroke}"/>
         <Setter Property="BorderThickness" Value="1"/>
         <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
         <Setter Property="FontFamily" Value="{StaticResource UiFont}"/>

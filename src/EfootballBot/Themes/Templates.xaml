@@ -118,8 +118,8 @@
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="RadioButton">
-                    <Border x:Name="bd" CornerRadius="8" Background="Transparent"
-                            BorderBrush="Transparent" BorderThickness="1" Margin="3,8" Padding="12,0"
+                    <Border x:Name="bd" CornerRadius="9" Background="Transparent"
+                            BorderBrush="Transparent" BorderThickness="1" Margin="3,4" Padding="12,0"
                             RenderTransformOrigin="0.5,0.5">
                         <Border.RenderTransform>
                             <ScaleTransform ScaleX="1" ScaleY="1"/>

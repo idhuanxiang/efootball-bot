@@ -12,17 +12,17 @@
     <Thickness x:Key="HeadGap">0,0,0,14</Thickness>
     <Thickness x:Key="FieldGap">0,0,0,14</Thickness>
 
-    <!-- ============ 容器（玻璃卡片：渐变底 + 高光描边，不挂 Effect 避免文字光栅化发虚） ============ -->
+    <!-- ============ 容器（液体玻璃卡片：斜向镜面高光 + 渐变边缘反光，不挂 Effect 避免文字光栅化发虚） ============ -->
     <Style x:Key="Card" TargetType="Border">
-        <Setter Property="Background" Value="{DynamicResource GlassFill}"/>
-        <Setter Property="BorderBrush" Value="{DynamicResource CardBorder}"/>
+        <Setter Property="Background" Value="{DynamicResource LiquidGlassFill}"/>
+        <Setter Property="BorderBrush" Value="{DynamicResource LiquidGlassStroke}"/>
         <Setter Property="BorderThickness" Value="1"/>
-        <Setter Property="CornerRadius" Value="12"/>
+        <Setter Property="CornerRadius" Value="14"/>
         <Setter Property="Padding" Value="16,15"/>
         <Setter Property="Margin" Value="0,0,0,12"/>
         <Style.Triggers>
             <Trigger Property="IsMouseOver" Value="True">
-                <Setter Property="BorderBrush" Value="{DynamicResource HairlineStrong}"/>
+                <Setter Property="BorderBrush" Value="{DynamicResource LiquidGlassStrokeHover}"/>
             </Trigger>
         </Style.Triggers>
     </Style>
