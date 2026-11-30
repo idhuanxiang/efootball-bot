@@ -1715,12 +1715,12 @@
                             </Grid>
                             <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
                                 <TextBlock Text="预览刷新间隔" Style="{StaticResource FieldLabel}" Width="104" VerticalAlignment="Center"/>
-                                <ComboBox x:Name="CmbPreviewInterval" Width="116" Margin="10,0,0,0" SelectedIndex="1">
-                                    <ComboBoxItem Content="150 ms"/>
-                                    <ComboBoxItem Content="300 ms"/>
+                                <ComboBox x:Name="CmbPreviewInterval" Width="116" Margin="10,0,0,0" SelectedIndex="0">
+                                    <ComboBoxItem Content="50 ms"/>
+                                    <ComboBoxItem Content="100 ms"/>
+                                    <ComboBoxItem Content="200 ms"/>
                                     <ComboBoxItem Content="500 ms"/>
                                     <ComboBoxItem Content="1000 ms"/>
-                                    <ComboBoxItem Content="2000 ms"/>
                                 </ComboBox>
                             </StackPanel>
                         </StackPanel>

@@ -182,6 +182,54 @@ public sealed class BotEngine : IDisposable
     private volatile bool _paused;
     /// <summary>单步请求：暂停状态下执行一轮「观察 + 决策」后自动回到暂停（见 RequestStep）。</summary>
     private volatile bool _stepOnce;
+
+    // ---- 实时画面（右侧预览）----
+    // 预览是唯一需要连续画面的消费者：开启时把捕获节流压到预览刷新间隔（默认 50ms≈20fps），
+    // 关闭恢复主循环当前档位。此前的 300ms 固定节流让共享帧从源头就只有 ~3fps，预览再怎么做都卡。
+    private volatile bool _previewActive;
+    private volatile int _previewIntervalMs = 50;
+    /// <summary>主循环当前是否处于省电档（暂停/作息休息，2000ms/帧）。关预览时据此恢复正确档位。</summary>
+    private volatile bool _captureIdle;
+    private const int MinPreviewIntervalMs = 33;
+    private const int MaxPreviewIntervalMs = 2000;
+    private const int NormalCaptureIntervalMs = 300;
+    private const int IdleCaptureIntervalMs = 2000;
+
+    /// <summary>实时画面开关 + 刷新间隔（毫秒）。开启时捕获节流跟随预览间隔，
+    /// 关闭恢复主循环当前档位（常规 300ms / 暂停或作息休息 2000ms）。</summary>
+    public void SetPreview(bool active, int intervalMs = 0)
+    {
+        if (intervalMs > 0)
+            _previewIntervalMs = Math.Clamp(intervalMs, MinPreviewIntervalMs, MaxPreviewIntervalMs);
+        bool changed = _previewActive != active;
+        _previewActive = active;
+        if (!changed && !active) return;
+        try
+        {
+            Observation.ApplyCaptureThrottle(active
+                ? Math.Min(NormalCaptureIntervalMs, _previewIntervalMs)
+                : (_captureIdle ? IdleCaptureIntervalMs : NormalCaptureIntervalMs));
+        }
+        catch { /* 捕获尚未启动：StartAsync 里会按 CaptureThrottleMs 重新应用 */ }
+    }
+
+    /// <summary>当前常规捕获节流间隔：预览开启时跟随预览刷新间隔（不超过 300ms），否则 300ms。</summary>
+    private int CaptureThrottleMs =>
+        _previewActive ? Math.Min(NormalCaptureIntervalMs, _previewIntervalMs) : NormalCaptureIntervalMs;
+
+    /// <summary>常规抓帧节奏（画面/决策都在跑）。</summary>
+    private void ApplyActiveThrottle()
+    {
+        _captureIdle = false;
+        Observation.ApplyCaptureThrottle(CaptureThrottleMs);
+    }
+
+    /// <summary>省电抓帧节奏（暂停/作息休息）。</summary>
+    private void ApplyIdleThrottle()
+    {
+        _captureIdle = true;
+        Observation.ApplyCaptureThrottle(IdleCaptureIntervalMs);
+    }
     /// <summary>暂停/继续场景循环（幂等）。暂停即刻清空手柄输出防残留半按状态
     /// （真实手柄本就处于禁用让位态，无需断开虚拟手柄）。</summary>
     public void SetPaused(bool on)
@@ -419,9 +467,10 @@ public sealed class BotEngine : IDisposable
         try
         {
             token = await PrepareSessionAsync(null, connectPad: needsPad);
-            // 所有模式统一节流到 300ms（场景决策周期 ≥2s，300ms 感知粒度足够）：
-            // 全速 30fps 逐帧 SoftwareBitmap 拷贝 + CPU 降采样（LOH 高速churn）会打满 CPU 卡死系统
-            Observation.ApplyCaptureThrottle(300);
+            // 常规节流 300ms（场景决策周期 ≥2s，300ms 感知粒度足够）；实时画面开启时
+            // ApplyActiveThrottle 会跟随预览间隔（默认 50ms）临时提速，关闭后自动回到 300ms。
+            // 全速 30fps 逐帧 SoftwareBitmap 拷贝 + CPU 降采样（LOH 高速 churn）会打满 CPU，故不设全速。
+            ApplyActiveThrottle();
             // 感知管线（YOLO 模型缺失时仅 OCR，不阻塞启动）；同样跨会话复用，
             // 避免每次开始都重建 ONNX 会话（DirectML/CPU 会话初始化本身就是百毫秒级）
             _perception = EngineServices.AcquirePerception(_cfg, _factory, LogInternal, out bool yoloReused);
@@ -532,13 +581,13 @@ public sealed class BotEngine : IDisposable
                         // 捕获同时降到 2s/帧——暂停可能持续整夜，300ms 全速抓帧是纯空转
                         if (_paused)
                         {
-                            if (!idleThrottled) { idleThrottled = true; Observation.ApplyCaptureThrottle(2000); }
+                            if (!idleThrottled) { idleThrottled = true; ApplyIdleThrottle(); }
                             // 单步：临时恢复常规捕获节奏跑一轮「观察 + 场景决策」，然后回到暂停。
                             // 排障用——陌生界面上先看 Bot 会做什么，且只做一步。
                             if (_stepOnce)
                             {
                                 _stepOnce = false;
-                                Observation.ApplyCaptureThrottle(300);
+                                ApplyActiveThrottle();
                                 // 单步要真正走一拍按键：暂停令牌此刻是取消态，临时恢复让 Pad 动作能执行；
                                 // finally 里再 Pause 回去保持暂停（审查修复）
                                 try { Pad.ResumeActions(); } catch { }
@@ -565,7 +614,7 @@ public sealed class BotEngine : IDisposable
                                 }
                                 finally
                                 {
-                                    Observation.ApplyCaptureThrottle(2000);
+                                    ApplyIdleThrottle();
                                     if (_paused) { try { Pad.PauseActions(); } catch { } }
                                 }
                             }
@@ -579,7 +628,7 @@ public sealed class BotEngine : IDisposable
                             if (idleThrottled)
                             {
                                 idleThrottled = false;
-                                Observation.ApplyCaptureThrottle(300);
+                                ApplyActiveThrottle();
                             }
                             int readOnlyDelayMs = 400;
                             if (Scenario is not null)
@@ -605,7 +654,7 @@ public sealed class BotEngine : IDisposable
                         // 作息调度：超出活跃时段/当日上限/模拟短暂离开时，复位手柄空转等待自动恢复
                         if (!_scheduler.ShouldRunNow(DateTime.Now))
                         {
-                            if (!idleThrottled) { idleThrottled = true; Observation.ApplyCaptureThrottle(2000); }
+                            if (!idleThrottled) { idleThrottled = true; ApplyIdleThrottle(); }
                             if (_scheduler.PauseJustBegan)
                             {
                                 try { Pad360.ResetAll(); } catch { }
@@ -617,7 +666,7 @@ public sealed class BotEngine : IDisposable
                         if (idleThrottled)
                         {
                             idleThrottled = false;
-                            Observation.ApplyCaptureThrottle(300);
+                            ApplyActiveThrottle();
                         }
                         long roundStartTick = Environment.TickCount64;
                         long actionStartMs = Pad.BusyMs;
@@ -840,7 +889,7 @@ public sealed class BotEngine : IDisposable
                                 //  ObservationService 出帧后还会再写一次，这里的写入只为把原因记准。）
                                 CaptureBackendMemory.Save(CaptureBackendKind.Gdi, "WGC/DXGI 捕获熔断降级（GDI 首帧已验证）");
                                 Observation.ResetCaptureHealth();
-                                Observation.ApplyCaptureThrottle(300);
+                                ApplyActiveThrottle();
                                 Stats.LastError = "捕获反复中断，已降级 GDI PrintWindow 捕获";
                                 EmitStats();
                                 continue;
@@ -1397,7 +1446,7 @@ public sealed class BotEngine : IDisposable
             if (w <= 0 || h <= 0) (w, h) = (1280, 720);
             await StartCaptureAsync(w, h);
             Observation.ResetCaptureHealth();
-            Observation.ApplyCaptureThrottle(300);
+            ApplyActiveThrottle();
         }
         catch (Exception ex)
         {

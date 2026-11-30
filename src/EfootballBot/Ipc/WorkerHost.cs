@@ -617,7 +617,7 @@ public sealed class WorkerHost : IDisposable
     {
         var ring = _previewRing;
         if (ring is null) { frame = null!; return false; }
-        try { return ring.TryReadLatest(out frame); }
+        try { return ring.TryReadLatest(out frame, reuseBuffer: true); }
         catch (Exception ex)
         {
             // 旧环刚被关闭/替换时这里的异常是预期噪音，但如果每帧都抛（环被写坏了），

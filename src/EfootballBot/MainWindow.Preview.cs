@@ -26,6 +26,8 @@ public partial class MainWindow
     // ---------------- 预览 ----------------
 
     private bool _previewBusy;
+    /// <summary>窗口最小化时临时让 Worker 停推预览（保持预览开关不变，恢复窗口后自动重开）。</summary>
+    private bool _previewSuspended;
 
     private async void BtnPreview_Click(object sender, RoutedEventArgs e)
     {
@@ -90,7 +92,9 @@ public partial class MainWindow
         StopDwmPreview();
         _previewTimer.Stop();
         _previewOn = false;
+        _previewSuspended = false;
         Preview.Source = null;
+        _previewWriteBmp = null;
         TxtPreviewHint.Text = "预览未开启";
         BtnPreview.Content = "开启预览";
     }
@@ -101,6 +105,8 @@ public partial class MainWindow
     private void ApplyPreviewOnUi()
     {
         _previewOn = true;
+        // 最小化状态下开始的挂机：先不发 ON，恢复窗口时由 ResumePreviewFromMinimize 补发
+        _previewSuspended = WindowState == WindowState.Minimized;
         _previewOnSince = DateTime.Now;
         _previewNoFrameWarnedAt = DateTime.MinValue;
         _previewFramesSeen = false;
@@ -123,7 +129,7 @@ public partial class MainWindow
 
     private void UpdatePreviewFrame()
     {
-        if (!_previewOn) return;
+        if (!_previewOn || _previewSuspended) return;
         if (_workerHost is not { ScenarioRunning: true }) return;
         if ((DateTime.Now - _lastPreviewAt).TotalSeconds > 4 &&
             (DateTime.Now - _lastPreviewResend).TotalSeconds > 4)
@@ -161,7 +167,7 @@ public partial class MainWindow
         _lastPreviewResend = DateTime.MinValue;
         _previewFramesSeen = false;
         ApplyPreviewOnUi();
-        _ = SendPreviewOnQuietlyAsync();   // 立刻要一次，不等 4 秒看门狗
+        if (!_previewSuspended) _ = SendPreviewOnQuietlyAsync();   // 立刻要一次，不等 4 秒看门狗
     }
 
     /// <summary>看门狗重发预览开启命令：失败静默，留给下一次 4 秒重试。
@@ -171,6 +177,34 @@ public partial class MainWindow
         if (_workerHost is not { ScenarioRunning: true } host) return;
         try { await host.SendPreviewAsync(true); }
         catch { /* 启动期/暂停期发送失败属预期，下一拍重试 */ }
+    }
+
+    /// <summary>最小化：让 Worker 停推预览。预览刷新已提到 20fps，窗口最小化后继续抓帧
+    /// 会让整夜的无人值守挂机白白多耗一份 CPU/内存带宽。</summary>
+    private void SuspendPreviewForMinimize()
+    {
+        if (!_previewOn || _previewSuspended) return;
+        _previewSuspended = true;
+        _ = SendPreviewOffQuietlyAsync();
+    }
+
+    /// <summary>从最小化恢复：重新开启预览并重置看门狗，避免立刻误判「没收到画面」。</summary>
+    private void ResumePreviewFromMinimize()
+    {
+        if (!_previewSuspended) return;
+        _previewSuspended = false;
+        if (!_previewOn) return;
+        _previewOnSince = DateTime.Now;
+        _lastPreviewAt = DateTime.MinValue;
+        _lastPreviewResend = DateTime.MinValue;
+        _ = SendPreviewOnQuietlyAsync();
+    }
+
+    private async Task SendPreviewOffQuietlyAsync()
+    {
+        if (_workerHost is not { ScenarioRunning: true } host) return;
+        try { await host.SendPreviewAsync(false); }
+        catch { /* 停止期发送失败：Worker 退出时本就会停推 */ }
     }
 
     // ---------------- DWM 零拷贝预览（与任务栏悬停预览同一机制） ----------------

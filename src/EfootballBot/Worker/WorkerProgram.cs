@@ -165,7 +165,7 @@ public static class WorkerProgram
             // 写超时（审查修复⑮）：GUI 假死/管道缓冲区满时，预览帧写会永久独占 writeLock，
             // 让 EvStopped 永远拿不到锁、GUI 只能靠 Kill 兜底（打断手柄恢复）。
             // 预览帧用 1.5s 短超时丢弃即可，控制类消息用 10s 保证可靠送达。
-            bool isPreview = msg.Ev == "preview";
+            bool isPreview = msg.Ev is "preview" or "previewFrame";
             int timeoutMs = isPreview ? 1500 : 10000;
             // ★写入本身不能带取消令牌（复查修复）：PipeStream.WriteAsync 非原子，
             // 超时取消可能只写了半条 JSON 且没有换行，后续所有消息都会解析错位、整条丢弃，
@@ -302,7 +302,7 @@ public static class WorkerProgram
                             long seq = PublishScaledPreview(ring, f.Bgra, f.Width, f.Height, f.TimestampMs);
                             await SendAsync(PipeProtocol.EvPreviewFrame(seq));
                         }
-                        await Task.Delay(Math.Clamp(Volatile.Read(ref previewIntervalMs), 100, 2000), ct);
+                        await Task.Delay(Math.Clamp(Volatile.Read(ref previewIntervalMs), 33, 2000), ct);
                     }
                     catch (OperationCanceledException)
                     {
@@ -429,8 +429,9 @@ public static class WorkerProgram
                         BridgeEvents(engine);
                         await engine.StartAsync(msg.Mode);
                         if (console) Console.WriteLine($"[Worker] 场景已启动: {msg.Mode}");
-                        // 预览开关若处于开启状态：引擎重建后重新启动推送循环
+                        // 预览开关若处于开启状态：捕获提到预览节奏 + 重新启动推送循环
                         //（每次 start 都重建引擎，旧循环虽引用同一变量但重启更稳）
+                        engine.SetPreview(Volatile.Read(ref previewOn) != 0, Volatile.Read(ref previewIntervalMs));
                         if (Volatile.Read(ref previewOn) != 0) StartPreviewLoop();
                     }
                     catch (Exception ex)
@@ -498,20 +499,32 @@ public static class WorkerProgram
                     if (on)
                     {
                         StartPreviewLoop();
+                        // 捕获节流跟随预览：否则源头 300ms/帧，推送再快也只有 ~3fps
+                        if (Volatile.Read(ref engine) is { } previewEngine)
+                            previewEngine.SetPreview(true, Volatile.Read(ref previewIntervalMs));
                         // 帧环名只在首次创建时发过一次。那条消息若丢了（GUI 刚重连、进程刚重启），
                         // GUI 就永远打不开环：Worker 这边照常推帧，界面却一直空着。每次开预览
                         // 补发一次名字，GUI 侧是幂等的（重新打开并换掉旧环）。
                         if (Volatile.Read(ref previewRing) is { } ring)
                             _ = SendAsync(PipeProtocol.EvPreviewRing(ring.Name));
                     }
-                    else StopPreviewLoop();
+                    else
+                    {
+                        if (Volatile.Read(ref engine) is { } previewEngine)
+                            previewEngine.SetPreview(false);
+                        StopPreviewLoop();
+                    }
                     if (console) Console.WriteLine($"[Worker] 预览={(on ? "开" : "关")}");
                 }
                 else if (msg.Cmd == "reloadConfig")
                 {
                     var latest = AppConfig.Load();
+                    Volatile.Write(ref previewIntervalMs, latest.PreviewIntervalMs);
                     if (engine is { } active)
                     {
+                        // 预览正开着：热更新立即生效，不必重开挂机才变流畅
+                        if (Volatile.Read(ref previewOn) != 0)
+                            active.SetPreview(true, latest.PreviewIntervalMs);
                         active.ApplyHotConfig(latest);
                         await SendAsync(PipeProtocol.EvLog("Info", "已热更新运行中引擎配置（捕获/OCR 引擎/窗口绑定需重开挂机生效）"));
                     }
@@ -565,11 +578,11 @@ public static class WorkerProgram
     }
 
     /// <summary>
-    /// 预览帧间隔（毫秒）。挂机感知本身只需 ≤300ms 粒度，但右侧实时画面是给人看的：
-    /// 100ms ≈ 10fps，配合 JPEG(q70) 后单帧约 15~20KB，管道带宽 ~200KB/s、GUI 解码 ~2ms/帧，
-    /// 在"看得清动作"与"不抢引擎 CPU"之间取平衡。旧实现是 500ms（2fps）+ PNG，观感像卡住的截图。
+    /// 预览帧间隔默认值（毫秒）。右侧实时画面是给人看的连续画面，50ms ≈ 20fps 才不显卡；
+    /// 旧实现 500ms→100ms，且捕获端固定在 300ms/帧，实际只有 ~3fps。
+    /// 该值会被设置里的「预览刷新间隔」覆盖（写进 config，Worker 每次 start 读取）。
     /// </summary>
-    private const int PreviewFrameIntervalMs = 100;
+    private const int PreviewFrameIntervalMs = 50;
 
     /// <summary>
     /// 将 BGRA 帧降采样到 640×360、按 UI 背景色补边，**并在同一把锁内**写进共享帧环。
@@ -590,11 +603,16 @@ public static class WorkerProgram
 
         lock (s_previewLock)
         {
-            // 复用 900KB 预览缓冲，避免每 100~300ms 分配一次进 LOH 引发长期挂机 Gen2 GC
+            // 复用 900KB 预览缓冲，避免每 20fps 分配一次进 LOH 引发长期挂机 Gen2 GC
             var buf = s_previewBuf ??= new byte[pw * ph * 4];
-            for (int i = 0; i < buf.Length; i += 4)
+            // 源就是 16:9（绝大多数情况）时没有补边区域，整块缓冲都会被下面的像素循环覆盖，
+            // 省掉每帧 230k 次背景填充的纯浪费。
+            if (offX != 0 || offY != 0 || cw != pw || ch != ph)
             {
-                buf[i] = 0x14; buf[i + 1] = 0x0F; buf[i + 2] = 0x0B; buf[i + 3] = 0xFF;
+                for (int i = 0; i < buf.Length; i += 4)
+                {
+                    buf[i] = 0x14; buf[i + 1] = 0x0F; buf[i + 2] = 0x0B; buf[i + 3] = 0xFF;
+                }
             }
 
             for (int y = 0; y < ch; y++)

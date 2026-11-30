@@ -281,7 +281,7 @@ public partial class MainWindow
         int[] ocrMsValues = { 500, 900, 1500, 2500, 5000 };
         CmbOcrInterval.SelectedIndex = NearestPresetIndex(ocrMsValues, _cfg.Timing.OcrIntervalMs);
 
-        int[] previewMsValues = { 150, 300, 500, 1000, 2000 };
+        int[] previewMsValues = { 50, 100, 200, 500, 1000 };
         CmbPreviewInterval.SelectedIndex = NearestPresetIndex(previewMsValues, _cfg.PreviewIntervalMs);
 
         // 挂机节奏：加载期间屏蔽 TextChanged，避免逐框赋值的中间态触发校验/保存
@@ -512,9 +512,10 @@ public partial class MainWindow
         _cfg.VisionSidecar.Enabled = ChkVisionSidecar.IsChecked == true;
         if (CmbPreviewInterval.SelectedIndex >= 0)
         {
-            int[] pvMs = { 150, 300, 500, 1000, 2000 };
+            // 预览间隔只影响 Worker 推帧与捕获节奏（经 reloadConfig 热更新），
+            // 不再顺带改 GUI 看门狗定时器——那个定时器只做「4 秒没帧重发」巡检。
+            int[] pvMs = { 50, 100, 200, 500, 1000 };
             _cfg.PreviewIntervalMs = pvMs[CmbPreviewInterval.SelectedIndex];
-            _previewTimer.Interval = TimeSpan.FromMilliseconds(_cfg.PreviewIntervalMs);
         }
 
         // 挂机节奏兜底（导航离开/点开始时）：成功随末尾统一保存，失败保留旧值

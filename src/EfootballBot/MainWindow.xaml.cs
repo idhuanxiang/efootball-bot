@@ -27,6 +27,8 @@ namespace EfootballBot;
 public partial class MainWindow
 {
     private int _previewDispatchQueued;
+    /// <summary>预览复用的绘制位图：帧尺寸不变时不重新分配（每帧新建会让 900KB 缓冲反复进 LOH）。</summary>
+    private WriteableBitmap? _previewWriteBmp;
 
     private readonly AppConfig _cfg;
     private WorkerHost? _workerHost;
@@ -117,17 +119,19 @@ public partial class MainWindow
         // 首次启动尚未挂机：四格默认全隐藏（XAML 默认可见会摆着一组无意义的 0）
         ApplyStatsLayoutForMode();
 
-        // 挂机最小化时暂停预览重采样与 DWM 巡检；恢复窗口时若预览开着则重启
+        // 挂机最小化时暂停预览：帧流会让 Worker 继续按预览节奏抓帧，整夜空转太浪费
         StateChanged += (_, _) =>
         {
             if (WindowState == WindowState.Minimized)
             {
                 _previewTimer.Stop();
                 _dwmLayoutTimer?.Stop();
+                SuspendPreviewForMinimize();
             }
             else
             {
                 if (_previewOn) _previewTimer.Start();
+                ResumePreviewFromMinimize();
                 if (_dwmPreview is not null)
                 {
                     _dwmLayoutTimer?.Start();
@@ -207,7 +211,7 @@ public partial class MainWindow
             Dispatcher.BeginInvoke(() =>
             {
                 global::System.Threading.Interlocked.Exchange(ref _previewDispatchQueued, 0);
-                if (!_previewOn || !ReferenceEquals(host, _workerHost)) return;
+                if (!_previewOn || _previewSuspended || !ReferenceEquals(host, _workerHost)) return;
                 if (host.TryReadPreviewFrame(out var frame)) ShowPreviewFrame(frame);
             });
         };
@@ -714,13 +718,22 @@ public partial class MainWindow
         // 关闭预览后管道里仍有迟到通知（BeginInvoke 排队中），若不检查开关会把刚清空的画面
         // 又显示回来、停在最后一帧"关不掉"（审查修复⑨）
         if (!_previewOn) return;
+        // 最小化期间 Worker 已停推（残留的在途帧直接丢掉），避免恢复窗口时闪一帧旧画面
+        if (_previewSuspended) return;
         try
         {
             _lastPreviewAt = DateTime.Now;
-            var bmp = BitmapSource.Create(frame.Width, frame.Height, 96, 96,
-                PixelFormats.Bgra32, null, frame.Bgra, frame.Width * 4);
-            bmp.Freeze();
-            Preview.Source = bmp;
+            var bmp = _previewWriteBmp;
+            if (bmp is null || bmp.PixelWidth != frame.Width || bmp.PixelHeight != frame.Height)
+            {
+                bmp = new WriteableBitmap(frame.Width, frame.Height, 96, 96, PixelFormats.Bgra32, null);
+                _previewWriteBmp = bmp;
+                Preview.Source = bmp;
+            }
+            // 复用同一块 WriteableBitmap 原位刷新：旧实现每帧 BitmapSource.Create 都在 LOH
+            // 分配 ~900KB（20fps ≈ 18MB/s），GC 会把流畅的帧流变成周期性一顿。
+            bmp.WritePixels(new Int32Rect(0, 0, frame.Width, frame.Height),
+                frame.Bgra, frame.Width * 4, 0);
             if (!_previewFramesSeen)
             {
                 _previewFramesSeen = true;

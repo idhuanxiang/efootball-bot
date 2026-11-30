@@ -17,6 +17,7 @@ public sealed class SharedFrameRing : IDisposable
     private readonly MemoryMappedFile _mmf;
     private readonly MemoryMappedViewAccessor _view;
     private ulong _lastSeq;
+    private byte[]? _reuseBuf;
 
     public string Name { get; }
     public int SlotCount { get; }
@@ -64,8 +65,10 @@ public sealed class SharedFrameRing : IDisposable
         throw new InvalidOperationException($"打开帧环 {name} 超时", last);
     }
 
-    /// <summary>取最新一帧；无新帧返回 false（调用方应继续用上一帧）。</summary>
-    public bool TryReadLatest(out Capture.FrameData frame)
+    /// <summary>取最新一帧；无新帧返回 false（调用方应继续用上一帧）。
+    /// <paramref name="reuseBuffer"/> = true 时复用内部缓冲（预览这种「读完立即画掉」的消费者），
+    /// 避免每个预览帧分配一个 900KB 的 LOH 数组；调用方不得跨次读取持有该帧。</summary>
+    public bool TryReadLatest(out Capture.FrameData frame, bool reuseBuffer = false)
     {
         frame = null!;
         for (var attempt = 0; attempt < 3; attempt++)
@@ -91,7 +94,10 @@ public sealed class SharedFrameRing : IDisposable
 
             // 直接读进最终缓冲：旧实现先读 _buf 再整块拷一份，同一帧白拷两遍，
             // 且每帧多押一个 3.7MB 的临时数组。行对齐不一致时按行读，同样只有一次拷贝。
-            var copy = new byte[packedLen];
+            byte[] copy;
+            if (!reuseBuffer) copy = new byte[packedLen];
+            else if (_reuseBuf is { Length: var len } && len == packedLen) copy = _reuseBuf;
+            else copy = _reuseBuf = new byte[packedLen];
             if (stride == rowBytes)
             {
                 _view.ReadArray(basePos, copy, 0, packedLen);

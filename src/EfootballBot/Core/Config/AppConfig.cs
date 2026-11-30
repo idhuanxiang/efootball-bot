@@ -718,7 +718,11 @@ public sealed class AppConfig
     public bool AutoCloseWhenDone { get; set; } = false;
 
     // —— 设置面板：性能 / 内存 ——
-    public int PreviewIntervalMs { get; set; } = 300;
+    /// <summary>右侧实时画面的刷新间隔（毫秒）。50ms ≈ 20fps；预览开启时捕获节流也会跟随它。</summary>
+    public int PreviewIntervalMs { get; set; } = 50;
+    /// <summary>预览间隔默认值迁移标记：老配置里 300ms 是历史默认（实际只有 ~3fps），
+    /// 首次加载时一次性迁到 50ms；之后用户显式选择的档位不再改动。</summary>
+    public bool PreviewIntervalMigrated { get; set; }
 
     // —— 设置面板：日志 ——
     public bool FileLogEnabled { get; set; } = true;
@@ -837,13 +841,21 @@ public sealed class AppConfig
                 if (!text.Contains("\"SchemaVersion\"", StringComparison.Ordinal))
                     cfg.SchemaVersion = 1;
                 bool upgraded = cfg.SchemaVersion < CurrentSchemaVersion;
+                // 实时画面默认值迁移（不升 SchemaVersion，避免误触其它按版本执行的迁移）：
+                // 老配置没有 PreviewIntervalMigrated 字段 → 300ms 是历史默认，一次性提到 50ms。
+                bool previewMigrated = !text.Contains("\"PreviewIntervalMigrated\"", StringComparison.Ordinal);
+                if (previewMigrated)
+                {
+                    if (cfg.PreviewIntervalMs == 300) cfg.PreviewIntervalMs = 50;
+                    cfg.PreviewIntervalMigrated = true;
+                }
                 cfg.Migrate();
                 // 旧默认 1~10s 收紧只在老 schema 升级时做（审查修复②）：
                 // 无条件调用会把用户经 UI 合法设置的 1~10s 也悄悄重置成 1~4s。
                 if (upgraded) cfg.Timing.MigrateIdleTapDefaults();
                 if (upgraded) cfg.HidHide.MigrateDefaults();
                 cfg.Pad.MigrateDefaults();
-                if (upgraded && saveOnUpgrade)
+                if ((upgraded || previewMigrated) && saveOnUpgrade)
                 {
                     // 升级结果立即回写到本次加载的路径（审查修复③）：
                     // 此前无条件 cfg.Save() 固定写默认路径，自定义路径永远重复迁移且覆盖主配置。
