@@ -19,13 +19,12 @@
     <Grid Background="Transparent">
         <Grid.RowDefinitions>
             <RowDefinition Height="52"/>
-            <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
 
         <!-- 抖动噪点覆盖层：铺在窗口毛玻璃上、所有内容之下，打散深色渐变的色带。
              极淡(0~14/255)且不参与命中测试；顶栏/卡片等子层会盖住它，只在空隙透出。 -->
-        <Rectangle Grid.RowSpan="3" Fill="{DynamicResource DitherNoiseBrush}"
+        <Rectangle Grid.RowSpan="2" Fill="{DynamicResource DitherNoiseBrush}"
                    IsHitTestVisible="False" Panel.ZIndex="0"/>
 
         <Border x:Name="TopBar" Grid.Row="0" Background="{DynamicResource TopBarBg}"
@@ -72,36 +71,7 @@
             </Grid>
         </Border>
 
-        <!-- ===== 全局运行条：挂机运行期间常驻，任何页面都能看状态 / 暂停 / 停止 / 切换模式（逻辑见 MainWindow.RunBar.cs） ===== -->
-        <Border x:Name="RunBar" Grid.Row="1" Visibility="Collapsed" Padding="18,6,12,6"
-                Background="{DynamicResource CardBg}"
-                BorderBrush="{DynamicResource Divider}" BorderThickness="0,0,0,1">
-            <DockPanel>
-                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                    <Button x:Name="BtnRunBarSwitch" AutomationProperties.Name="切换挂机模式" Content="⇄ 切换模式" Style="{StaticResource GhostBtn}"
-                            Height="30" MinWidth="96" Margin="0,0,8,0"
-                            ToolTip="直接切换到另一个挂机模式（先停掉当前模式再启动目标，不再二次确认）"
-                            Click="BtnRunBarSwitch_Click"/>
-                    <Button x:Name="BtnRunBarPause" AutomationProperties.Name="暂停或继续挂机" Content="⏸ 暂停" Style="{StaticResource GhostBtn}"
-                            Height="30" MinWidth="84" Margin="0,0,8,0" Click="BtnRunBarPause_Click"/>
-                    <Button x:Name="BtnRunBarStop" AutomationProperties.Name="停止挂机" Content="■ 停止" Style="{StaticResource DangerBtn}"
-                            Height="30" MinWidth="84" Click="BtnRunBarStop_Click"/>
-                </StackPanel>
-                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                    <Ellipse x:Name="RunBarDot" Width="8" Height="8" Margin="0,0,8,0"
-                             Fill="{DynamicResource Success}"/>
-                    <TextBlock x:Name="TxtRunBarState" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                    <TextBlock x:Name="TxtRunBarMode" Margin="14,0,0,0" VerticalAlignment="Center"
-                               Foreground="{DynamicResource TextSecondary}"/>
-                    <TextBlock x:Name="TxtRunBarMatches" Margin="14,0,0,0" VerticalAlignment="Center"
-                               Foreground="{DynamicResource TextMuted}"/>
-                    <TextBlock x:Name="TxtRunBarElapsed" Margin="14,0,0,0" VerticalAlignment="Center"
-                               Foreground="{DynamicResource TextMuted}"/>
-                </StackPanel>
-            </DockPanel>
-        </Border>
-
-        <Grid Grid.Row="2">
+        <Grid Grid.Row="1">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="196"/>
                 <ColumnDefinition Width="1.45*" MinWidth="460"/>
@@ -412,64 +382,6 @@
                         <Button Content="反馈与 Issue" Style="{StaticResource GhostBtn}" MinWidth="118"
                                 Margin="10,0,0,0" Click="BtnHomeFeedback_Click"/>
                     </StackPanel>
-
-                    <!-- 环境就绪一行：开始前一眼看到能不能跑（逻辑见 MainWindow.Readiness.cs；仅提示，不拦截） -->
-                    <StackPanel Orientation="Horizontal" Margin="2,12,0,0"
-                                AutomationProperties.Name="环境就绪状态">
-                        <Ellipse x:Name="HomeReadyDot" Width="7" Height="7" Margin="0,1,8,0"
-                                 Fill="{DynamicResource ModuleDot}" VerticalAlignment="Center"/>
-                        <TextBlock x:Name="TxtHomeReady" FontSize="12" Text="正在检测环境…"
-                                   Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center"/>
-                    </StackPanel>
-
-                    <!-- 今日看板：本机累计（场次 / 关键 / 满级 / 时长）+ 近 7 天场次柱图；数据见 MainWindow.DailyStats.cs -->
-                    <Border Margin="0,18,0,0" Padding="16,12" CornerRadius="12" MaxWidth="620" HorizontalAlignment="Left"
-                            Background="{DynamicResource CardBg}" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1"
-                            AutomationProperties.Name="今日挂机汇总">
-                        <Grid>
-                            <Grid.RowDefinitions>
-                                <RowDefinition Height="Auto"/>
-                                <RowDefinition Height="Auto"/>
-                                <RowDefinition Height="Auto"/>
-                            </Grid.RowDefinitions>
-                            <TextBlock Text="今日" FontSize="11" Margin="0,0,0,6" Foreground="{DynamicResource TextMuted}"/>
-                            <Grid Grid.Row="1">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*"/><ColumnDefinition Width="*"/>
-                                    <ColumnDefinition Width="*"/><ColumnDefinition Width="*"/>
-                                    <ColumnDefinition Width="Auto"/>
-                                </Grid.ColumnDefinitions>
-                                <StackPanel Grid.Column="0">
-                                    <TextBlock x:Name="TxtTodayMatches" Text="0" FontSize="20" FontWeight="SemiBold"/>
-                                    <TextBlock Text="完成场次" FontSize="11" Foreground="{DynamicResource TextMuted}"/>
-                                </StackPanel>
-                                <StackPanel Grid.Column="1">
-                                    <TextBlock x:Name="TxtTodayKey" Text="0" FontSize="20" FontWeight="SemiBold"/>
-                                    <TextBlock Text="关键比赛" FontSize="11" Foreground="{DynamicResource TextMuted}"/>
-                                </StackPanel>
-                                <StackPanel Grid.Column="2">
-                                    <TextBlock x:Name="TxtTodayMaxed" Text="0" FontSize="20" FontWeight="SemiBold"/>
-                                    <TextBlock Text="球员满级" FontSize="11" Foreground="{DynamicResource TextMuted}"/>
-                                </StackPanel>
-                                <StackPanel Grid.Column="3">
-                                    <TextBlock x:Name="TxtTodayTime" Text="0分" FontSize="20" FontWeight="SemiBold"/>
-                                    <TextBlock Text="运行时长" FontSize="11" Foreground="{DynamicResource TextMuted}"/>
-                                </StackPanel>
-                                <StackPanel Grid.Column="4" VerticalAlignment="Bottom" HorizontalAlignment="Right"
-                                            ToolTip="近 7 天完成场次（最右为今天）">
-                                    <StackPanel x:Name="HomeWeekBars" Orientation="Horizontal" Height="36"/>
-                                    <TextBlock Text="近 7 天" FontSize="10" Margin="0,2,0,0" HorizontalAlignment="Right"
-                                               Foreground="{DynamicResource TextMuted}"/>
-                                </StackPanel>
-                            </Grid>
-                            <DockPanel x:Name="HomeLastRow" Grid.Row="2" Margin="0,10,0,0" Visibility="Collapsed">
-                                <Button DockPanel.Dock="Right" Content="回到上次模块" Style="{StaticResource LinkBtn}"
-                                        Click="BtnHomeResume_Click"/>
-                                <TextBlock x:Name="TxtHomeLast" FontSize="12" VerticalAlignment="Center"
-                                           Foreground="{DynamicResource TextSecondary}"/>
-                            </DockPanel>
-                        </Grid>
-                    </Border>
 
                     <!-- 模块目录：两栏分组（挂机模块 / 工具），一行一个去处。
                          左右不等宽：左栏四个挂机模块、副标题长，给宽一些；右栏两个短条目给窄一些，
@@ -1422,18 +1334,6 @@
             <ScrollViewer x:Name="SettingsPanel" Grid.Row="2" Visibility="Collapsed"
                           Style="{StaticResource PageScroll}">
                 <StackPanel>
-                    <!-- 设置搜索：输入关键字 → 列出命中卡片 → 点击跳转并高亮（逻辑见 MainWindow.SettingsSearch.cs） -->
-                    <StackPanel x:Name="SettingsSearchHost" Margin="0,0,0,12" MaxWidth="520" HorizontalAlignment="Left">
-                        <Grid>
-                            <TextBox x:Name="TxtSettingsSearch" Height="32" Padding="10,0" VerticalContentAlignment="Center"
-                                     AutomationProperties.Name="搜索设置" TextChanged="TxtSettingsSearch_TextChanged"/>
-                            <TextBlock x:Name="TxtSettingsSearchHint" IsHitTestVisible="False" Margin="12,0,0,0" FontSize="12"
-                                       VerticalAlignment="Center" Foreground="{DynamicResource TextMuted}"
-                                       Text="搜索设置…（如：拟人节奏、OCR、热键）"/>
-                        </Grid>
-                        <StackPanel x:Name="SettingsSearchResults" Margin="2,8,0,0" Visibility="Collapsed"/>
-                    </StackPanel>
-
                     <!-- 一级分类（分段页签，与模块页签同一套视觉）；WrapPanel：窄窗时自动换行，避免页签被裁 -->
                     <Border Style="{StaticResource TabTrack}" Margin="0,0,0,12" Visibility="Collapsed">
                         <WrapPanel Orientation="Horizontal">

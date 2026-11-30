@@ -155,8 +155,6 @@ public partial class MainWindow
             WorkerHost.KillOrphanedWorkers((lv, msg) =>
                 AppendLog(msg, Enum.TryParse<LogLevel>(lv, out var l) ? l : LogLevel.Info));
             RunEnvChecks();
-            RefreshHomeStats();    // 首页「今日」看板首次填充
-            StartReadinessWatch(); // 每 5 秒刷新「游戏窗口」状态（游戏后开/中途关闭时左栏与首页提示不再过期）
 
             // 绑定全局热键（低级钩子：键盘任意键/鼠标键；单热键：第一次暂停，第二次终止）
             _hotkey.Attach(this);
@@ -633,7 +631,6 @@ public partial class MainWindow
         RbIntl.IsEnabled = true;
         _statsTimer.Stop();
         ApplyStatsLayoutForMode(); // 停止后按「未启动」隐藏全部统计框
-        EndDailySession();         // 会话结束：今日汇总立即落盘
     }
 
     private void UpdateStats()
@@ -657,8 +654,6 @@ public partial class MainWindow
         StPerf.Text = string.IsNullOrEmpty(s.PerfNote) ? "" : $"性能：{s.PerfNote}";
         StPerf.Visibility = string.IsNullOrEmpty(s.PerfNote) ? Visibility.Collapsed : Visibility.Visible;
         ApplyStatsLayoutForMode();
-        RefreshRunBar(); // 运行条的场次/时长每秒随统计刷新
-        ObserveDailyStats(s); // 首页「今日」汇总（增量累加，30 秒落盘一次）
     }
 
     /// <summary>
@@ -756,7 +751,6 @@ public partial class MainWindow
     protected override void OnClosing(CancelEventArgs e)
     {
         IsWindowClosing = true;
-        try { _daily?.EndSession(DateTime.Now); } catch { /* 关窗路径不因汇总落盘失败而受阻 */ }
         CancelAutoClose();
         SaveUiToConfig();
         StopDwmPreview();

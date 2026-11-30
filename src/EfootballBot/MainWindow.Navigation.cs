@@ -38,12 +38,6 @@ public partial class MainWindow
     private void BtnHomeTile_Click(object sender, MouseButtonEventArgs e)
     {
         if (sender is not FrameworkElement { Tag: string tag }) return;
-        OpenHomeTarget(tag);
-    }
-
-    /// <summary>首页磁贴 / 「回到上次模块」共用的跳转入口。</summary>
-    private void OpenHomeTarget(string tag)
-    {
         switch (tag)
         {
             case "League":
@@ -461,12 +455,10 @@ public partial class MainWindow
         TxtPad.Text = vigem ? "虚拟手柄驱动（ViGEmBus 已就绪）"
             : "ViGEmBus 驱动未安装（开始挂机时自动装）";
         bool padMissing = !vigem;
-        _envPadOk = vigem;
 
         // WGC 后台捕获
         bool wgc = WindowCapture.IsSupported();
         DotWgc.Fill = wgc ? BrushOk : BrushBad;
-        _envCaptureOk = wgc;
 
         // OCR 引擎：PP-OCRv6 模型随程序自带、不依赖系统语言包
         try
@@ -484,15 +476,12 @@ public partial class MainWindow
         {
             DotOcr.Fill = BrushBad;
             TxtOcr.Text = "OCR 不可用";
-            _envOcrOk = false;
         }
 
         // 游戏窗口
         TxtGame.Text = "游戏窗口（eFootball）";
         var win = GameWindow.FindFirst(ActiveProcessName);
         DotGame.Fill = win is not null ? BrushOk : BrushIdle;
-        _envGameFound = win is not null;
-        UpdateHomeReadiness();
 
         if (padMissing)
         {
