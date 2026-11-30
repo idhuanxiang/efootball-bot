@@ -114,7 +114,7 @@
                                  Checked="RbModule_Checked" Click="RbModule_Click">
                         <StackPanel>
                             <TextBlock Text="eFootball" FontSize="14" FontWeight="SemiBold"/>
-                            <TextBlock Text="国际服 · Steam PC 版" FontSize="11.5" Margin="0,3,0,0"
+                            <TextBlock Text="国际服 · Steam PC 版" FontSize="11.5" TextWrapping="Wrap" Margin="0,3,0,0"
                                        Foreground="{DynamicResource NavDescFg}"/>
                         </StackPanel>
                     </RadioButton>
@@ -407,7 +407,7 @@
                                     <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                         <TextBlock Text="我的联赛" FontSize="13" FontWeight="SemiBold"
                                                    Foreground="{DynamicResource TextPrimary}"/>
-                                        <TextBlock Text="核对难度 → 开赛 → 满级自动换人" FontSize="11.5"
+                                        <TextBlock Text="核对难度 → 开赛 → 满级自动换人" FontSize="11.5" TextWrapping="Wrap"
                                                    Margin="0,2,0,0" Foreground="{DynamicResource TextMuted}"/>
                                     </StackPanel>
                                     <Path Grid.Column="2" Data="M9 6l6 6-6 6" StrokeThickness="1.6"
@@ -431,7 +431,7 @@
                                     <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                         <TextBlock Text="周活动" FontSize="13" FontWeight="SemiBold"
                                                    Foreground="{DynamicResource TextPrimary}"/>
-                                        <TextBlock Text="按活动地图推进，刷满自动换活动" FontSize="11.5"
+                                        <TextBlock Text="按活动地图推进，刷满自动换活动" FontSize="11.5" TextWrapping="Wrap"
                                                    Margin="0,2,0,0" Foreground="{DynamicResource TextMuted}"/>
                                     </StackPanel>
                                     <Path Grid.Column="2" Data="M9 6l6 6-6 6" StrokeThickness="1.6"
@@ -455,7 +455,7 @@
                                     <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                         <TextBlock Text="AI 天梯联赛" FontSize="13" FontWeight="SemiBold"
                                                    Foreground="{DynamicResource TextPrimary}"/>
-                                        <TextBlock Text="组别循环冲级，可设达到组别停止" FontSize="11.5"
+                                        <TextBlock Text="组别循环冲级，可设达到组别停止" FontSize="11.5" TextWrapping="Wrap"
                                                    Margin="0,2,0,0" Foreground="{DynamicResource TextMuted}"/>
                                     </StackPanel>
                                     <Path Grid.Column="2" Data="M9 6l6 6-6 6" StrokeThickness="1.6"
@@ -479,7 +479,7 @@
                                     <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                         <TextBlock Text="种马培训" FontSize="13" FontWeight="SemiBold"
                                                    Foreground="{DynamicResource TextPrimary}"/>
-                                        <TextBlock Text="批量买入 0GP 种马或筛人练技巧" FontSize="11.5"
+                                        <TextBlock Text="批量买入 0GP 种马或筛人练技巧" FontSize="11.5" TextWrapping="Wrap"
                                                    Margin="0,2,0,0" Foreground="{DynamicResource TextMuted}"/>
                                     </StackPanel>
                                     <Path Grid.Column="2" Data="M9 6l6 6-6 6" StrokeThickness="1.6"
@@ -512,7 +512,7 @@
                                     <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                         <TextBlock Text="网络监测" FontSize="13" FontWeight="SemiBold"
                                                    Foreground="{DynamicResource TextPrimary}"/>
-                                        <TextBlock Text="服务器测速 + 游戏内连接监控" FontSize="11.5"
+                                        <TextBlock Text="服务器测速 + 游戏内连接监控" FontSize="11.5" TextWrapping="Wrap"
                                                    Margin="0,2,0,0" Foreground="{DynamicResource TextMuted}"/>
                                     </StackPanel>
                                     <Path Grid.Column="2" Data="M9 6l6 6-6 6" StrokeThickness="1.6"
@@ -537,7 +537,7 @@
                                     <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                         <TextBlock Text="常规设置" FontSize="13" FontWeight="SemiBold"
                                                    Foreground="{DynamicResource TextPrimary}"/>
-                                        <TextBlock Text="防检测、全局热键、捕获识别与通知" FontSize="11.5"
+                                        <TextBlock Text="防检测、全局热键、捕获识别与通知" FontSize="11.5" TextWrapping="Wrap"
                                                    Margin="0,2,0,0" Foreground="{DynamicResource TextMuted}"/>
                                     </StackPanel>
                                     <Path Grid.Column="2" Data="M9 6l6 6-6 6" StrokeThickness="1.6"
@@ -1640,7 +1640,7 @@
                                     <ColumnDefinition Width="*"/>
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Text="服务地址" Style="{StaticResource FieldLabel}" VerticalAlignment="Center"/>
-                                <TextBox x:Name="TxtUnlimitedOcrEndpoint" Grid.Column="1" HorizontalAlignment="Left" Width="420" Margin="10,0,0,0" VerticalAlignment="Center"
+                                <TextBox x:Name="TxtUnlimitedOcrEndpoint" Grid.Column="1" Margin="10,0,0,0" VerticalAlignment="Center"
                                          ToolTip="OpenAI 兼容的 chat/completions 地址（vLLM / SGLang 官方默认 10000 端口）"/>
                             </Grid>
                             <Grid Margin="0,6,0,9">
@@ -1870,7 +1870,8 @@
                                 <Button x:Name="BtnNotifyTest" Content="测试发送" Style="{StaticResource GhostBtn}"
                                         Click="BtnNotifyTest_Click"/>
                                 <TextBlock x:Name="TxtNotifyTestResult" VerticalAlignment="Center" Margin="10,0,0,0"
-                                           Foreground="{DynamicResource TextMuted}" FontSize="11.5"/>
+                                           Foreground="{DynamicResource TextMuted}" FontSize="11.5"
+                                           TextWrapping="Wrap" MaxWidth="280"/>
                             </StackPanel>
 
                             <Rectangle Style="{StaticResource Hairline}" Margin="0,12,0,10"/>
@@ -2002,7 +2003,7 @@
                                 <TextBlock Text="自学习（手柄复现）" Style="{StaticResource H2}"/>
                             </StackPanel>
                             <CheckBox x:Name="ChkTeachingEnabled" Content="启用：自学习（录制 / 复现手柄操作）" Margin="0,4,0,0"/>
-                            <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                            <WrapPanel Margin="0,8,0,0">
                                 <TextBlock Text="模式" Style="{StaticResource FieldLabel}" Width="104" VerticalAlignment="Center"/>
                                 <ComboBox x:Name="CmbTeachingMode" Width="170" Margin="10,0,0,0" SelectedIndex="0">
                                     <ComboBoxItem Content="关闭"/>
@@ -2010,9 +2011,11 @@
                                     <ComboBoxItem Content="顺序复现（Sequential）"/>
                                     <ComboBoxItem Content="规则库复现（RuleBook）"/>
                                 </ComboBox>
-                                <TextBlock Text="轨迹名" Style="{StaticResource FieldLabel}" Width="56" Margin="12,0,0,0" VerticalAlignment="Center"/>
-                                <TextBox x:Name="TxtTeachingTrace" Width="120" Margin="8,0,0,0" VerticalAlignment="Center" VerticalContentAlignment="Center"/>
-                            </StackPanel>
+                                <StackPanel Orientation="Horizontal" Margin="12,0,0,0">
+                                    <TextBlock Text="轨迹名" Style="{StaticResource FieldLabel}" Width="56" VerticalAlignment="Center"/>
+                                    <TextBox x:Name="TxtTeachingTrace" Width="120" Margin="8,0,0,0" VerticalAlignment="Center" VerticalContentAlignment="Center"/>
+                                </StackPanel>
+                            </WrapPanel>
                             <Grid Margin="0,8,0,0" MaxWidth="560" HorizontalAlignment="Left">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="Auto"/>
@@ -2211,14 +2214,15 @@
                                         Padding="14,7" Margin="10,0,0,0" Click="BtnFastGithubProbe_Click"
                                         ToolTip="调用 FastGithub --selftest：TCP 初筛 + HTTPS 复验，只测速不改 hosts"/>
                                 <TextBlock x:Name="TxtGithubSummary" FontSize="11.5" Foreground="{DynamicResource TextMuted}"
-                                           VerticalAlignment="Center" Margin="14,0,0,0"/>
+                                           VerticalAlignment="Center" Margin="14,0,0,0"
+                                           TextWrapping="Wrap" MaxWidth="380"/>
                             </WrapPanel>
                             <ListView x:Name="LvGithub" Height="236" FontSize="12.5" Margin="0,8,0,0"
                                       Background="Transparent" BorderThickness="0"
                                       Foreground="{DynamicResource TextPrimary}"
                                       ItemContainerStyle="{StaticResource NetRowStyle}"
                                       ScrollViewer.VerticalScrollBarVisibility="Auto"
-                                      ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                      ScrollViewer.HorizontalScrollBarVisibility="Auto"
                                       SelectionMode="Single">
                                 <ListView.View>
                                     <GridView ColumnHeaderContainerStyle="{StaticResource NetHeaderStyle}">
@@ -2549,7 +2553,7 @@
 
                             <ProgressBar x:Name="PbUpdate" Margin="0,10,0,0" Visibility="Collapsed"/>
                             <TextBlock x:Name="TxtUpdateStatus" Text="" Foreground="{DynamicResource TextSecondary}"
-                                       FontSize="11.5" Margin="0,6,0,0"/>
+                                       FontSize="11.5" Margin="0,6,0,0" TextWrapping="Wrap"/>
 
                             <Border Margin="0,10,0,0" Background="{DynamicResource Surface2}" CornerRadius="8"
                                     Padding="12" Visibility="Collapsed" x:Name="ChangelogBox">
