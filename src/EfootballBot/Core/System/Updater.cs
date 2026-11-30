@@ -171,6 +171,8 @@ public static class Updater
 
     // ---- 缓存：避免频繁调用 API 触发限流（两源统一缓存，用户感知的是同一个"最新版本"） ----
     private static readonly TimeSpan CacheTtl = TimeSpan.FromMinutes(30);
+    /// <summary>整条版本检查链的总预算：主源 → Raw 镜像 → GitHub 串行，单源超时合计可接近 1 分钟。</summary>
+    private static readonly TimeSpan TotalCheckTimeout = TimeSpan.FromSeconds(25);
     private static UpdateResult? _cachedResult;
     private static DateTime _cacheTime = DateTime.MinValue;
     private static string? _cacheKey; // 区分不同 includePrerelease
@@ -187,24 +189,38 @@ public static class Updater
         if (!force && _cachedResult is not null && _cacheKey == key && DateTime.Now - _cacheTime < CacheTtl)
             return _cachedResult;
 
-        // 主源有结论（有新版本 / 已是最新）就以它为准，不再问 GitHub——否则「已是最新」的用户
-        // 在 GitHub 连不上的网络里照样会看到「无法连接更新源」，等于主源白配。主源未配置 /
-        // 不可达 / 清单损坏时才回退 GitHub，两条路都失败才报错。
-        var primary = await CheckPrimaryAsync(includePrerelease);
-        if (primary is not null)
-            return Cache(primary, key);
+        // 整条链（主源 10s + 多个镜像各 12s + GitHub 15s 串行）最坏接近 1 分钟：
+        // 用户点「检查更新」不能一直转圈，这里给总预算，超时统一返回可读结论。
+        using var cts = new CancellationTokenSource(TotalCheckTimeout);
+        try
+        {
+            // 主源有结论（有新版本 / 已是最新）就以它为准，不再问 GitHub——否则「已是最新」的用户
+            // 在 GitHub 连不上的网络里照样会看到「无法连接更新源」，等于主源白配。主源未配置 /
+            // 不可达 / 清单损坏时才回退 GitHub，两条路都失败才报错。
+            var primary = await CheckPrimaryAsync(includePrerelease, cts.Token);
+            if (primary is not null)
+                return Cache(primary, key);
 
-        // GitHub Raw 清单（2026-11-26）：与 api.github.com 不同域，不受 60 次/小时限流；
-        // 国内可直连、失败还有 ghfast.top 镜像兜底。优先于 GitHub API。
-        var raw = await CheckRawAsync(includePrerelease);
-        if (raw is not null)
-            return Cache(raw, key);
+            // GitHub Raw 清单（2026-11-26）：与 api.github.com 不同域，不受 60 次/小时限流；
+            // 国内可直连、失败还有 ghfast.top 镜像兜底。优先于 GitHub API。
+            var raw = await CheckRawAsync(includePrerelease, cts.Token);
+            if (raw is not null)
+                return Cache(raw, key);
 
-        var github = await CheckGitHubAsync(repository, includePrerelease);
-        if (!github.IsError)
-            return Cache(github, key);
+            var github = await CheckGitHubAsync(repository, includePrerelease, cts.Token);
+            if (!github.IsError)
+                return Cache(github, key);
 
-        return UpdateResult.Error("无法连接更新源（主源/Raw 清单与 GitHub 均失败），请检查网络后重试");
+            // 保留 GitHub 的具体原因（限流/没有 Release/没有 exe 资产），比统一文案可操作。
+            return UpdateResult.Error(string.IsNullOrWhiteSpace(github.Message)
+                ? "无法连接更新源（主源/Raw 清单与 GitHub 均失败），请检查网络后重试"
+                : github.Message);
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested)
+        {
+            return UpdateResult.Error(
+                $"检查更新超时（{(int)TotalCheckTimeout.TotalSeconds} 秒内主源/Raw/GitHub 均未返回），请检查网络后重试");
+        }
     }
 
     /// <summary>
@@ -212,7 +228,7 @@ public static class Updater
     /// 读仓库内 update/latest.json（CI 发版时写入），raw.githubusercontent.com 无限流、国内可直连。
     /// 网络失败时按 镜像前缀 → raw 直连 顺序重试；清单不存在/损坏返回 null 交 GitHub 兜底。
     /// </summary>
-    private static async Task<UpdateResult?> CheckRawAsync(bool includePrerelease)
+    private static async Task<UpdateResult?> CheckRawAsync(bool includePrerelease, CancellationToken ct)
     {
         string name = includePrerelease ? "latest-pre.json" : "latest.json";
         string direct = $"{RawManifestBaseUrl}/{name}";
@@ -225,7 +241,7 @@ public static class Updater
             {
                 using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(12) };
                 http.DefaultRequestHeaders.UserAgent.ParseAdd("EfootballBot");
-                var m = await http.GetFromJsonAsync<R2Manifest>(url, JsonOpts);
+                var m = await http.GetFromJsonAsync<R2Manifest>(url, JsonOpts, ct);
                 if (m?.Version is null || !TryParseVersion(m.Version, out var remoteVer)) continue;
                 // 第三方反代镜像可能缓存旧版 latest.json：只有直连确认版本相等才立即判「已是最新」，
                 // 镜像返回同版本时记下标记并继续校验直连源，避免漏报新版本。
@@ -242,6 +258,10 @@ public static class Updater
                     m.Size, null, singleExecutable: true,
                     expectedSha256: string.IsNullOrWhiteSpace(m.Sha256) ? null : m.Sha256.ToLowerInvariant());
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw; // 总预算用完：不再逐个镜像空等
+            }
             catch
             {
                 continue; // 该通道不通，试下一个
@@ -256,7 +276,7 @@ public static class Updater
     /// 结论（有新版本 / 已是最新）；只有「未配置、不可达、清单损坏」才返回 null 交 GitHub 兜底。
     /// 已是最新也返回结论，是为了让配了主源的机器彻底不依赖 GitHub——发版时 CI 会同时更新
     /// 两份清单，上传失败会让 release job 直接失败，不会静默停留在旧版本。</summary>
-    private static async Task<UpdateResult?> CheckPrimaryAsync(bool includePrerelease)
+    private static async Task<UpdateResult?> CheckPrimaryAsync(bool includePrerelease, CancellationToken ct)
     {
         if (string.IsNullOrEmpty(PrimaryBaseUrl)) return null;
         try
@@ -265,7 +285,7 @@ public static class Updater
             http.DefaultRequestHeaders.UserAgent.ParseAdd("EfootballBot");
             string manifestName = includePrerelease ? "latest-pre.json" : "latest.json";
             var m = await http.GetFromJsonAsync<R2Manifest>(
-                $"{PrimaryBaseUrl}/{manifestName}", JsonOpts);
+                $"{PrimaryBaseUrl}/{manifestName}", JsonOpts, ct);
             if (m?.Version is null || !TryParseVersion(m.Version, out var remoteVer)) return null;
             // 清单版本落后本机 → 不可信（桶漏传/旧清单），交兜底源，不误报"已是最新"（审查修复①）
             if (CompareVersion(remoteVer, CurrentVersion) == 0)
@@ -279,6 +299,10 @@ public static class Updater
                 m.Size, null, singleExecutable: true,
                 expectedSha256: string.IsNullOrWhiteSpace(m.Sha256) ? null : m.Sha256.ToLowerInvariant());
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw; // 总预算用完：交给 CheckAsync 统一报超时
+        }
         catch
         {
             return null; // 主源不可达/清单损坏：回退 GitHub，不打扰用户
@@ -286,7 +310,7 @@ public static class Updater
     }
 
     /// <summary>兜底源检查：GitHub Releases API。</summary>
-    private static async Task<UpdateResult> CheckGitHubAsync(string repository, bool includePrerelease)
+    private static async Task<UpdateResult> CheckGitHubAsync(string repository, bool includePrerelease, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(repository) || !repository.Contains('/'))
             return UpdateResult.Error("未配置 GitHub 仓库地址（格式：owner/repo）");
@@ -299,12 +323,12 @@ public static class Updater
                 http.DefaultRequestHeaders.Authorization =
                     new global::System.Net.Http.Headers.AuthenticationHeaderValue("token", GithubToken);
 
-            using var resp = await http.GetAsync(url);
+            using var resp = await http.GetAsync(url, ct);
             if ((int)resp.StatusCode == 403 || (int)resp.StatusCode == 429)
                 return UpdateResult.Error("GitHub API 限流，请稍后再试（匿名 60 次/小时）");
             resp.EnsureSuccessStatusCode();
 
-            var releases = await resp.Content.ReadFromJsonAsync<List<GhRelease>>(JsonOpts);
+            var releases = await resp.Content.ReadFromJsonAsync<List<GhRelease>>(JsonOpts, ct);
             var latest = (releases ?? new())
                 .Where(r => includePrerelease || !r.Prerelease)
                 .OrderByDescending(r => r.Published_at)
@@ -329,6 +353,10 @@ public static class Updater
                 BuildDownloadUrls(remoteVer, single.Name), single.Size, latest.Body,
                 single.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase),
                 expectedSha256: ParseExpectedSha256(latest.Body, single.Name));
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw; // 总预算用完：交给 CheckAsync 统一报超时
         }
         catch (HttpRequestException ex)
         {

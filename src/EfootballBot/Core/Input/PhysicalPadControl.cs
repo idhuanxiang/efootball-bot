@@ -101,8 +101,9 @@ public static class PhysicalPadControl
                 "/SC ONLOGON /RL HIGHEST /F")
             { CreateNoWindow = true, UseShellExecute = false };
             using var p = Process.Start(psi);
-            p?.WaitForExit(15000);
-            return p is null || (p.HasExited && p.ExitCode == 0);
+            if (p is null) return false; // 进程没起来不能算成功（旧实现按 true 处理，注册失败被吞）
+            p.WaitForExit(15000);
+            return p.HasExited && p.ExitCode == 0;
         }
         catch { return false; }
     }

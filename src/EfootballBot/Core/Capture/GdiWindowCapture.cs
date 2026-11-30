@@ -112,7 +112,11 @@ public sealed class GdiWindowCapture : ICaptureProvider
             var hdcScreen = GetDC(nint.Zero);
             try { hdcMem = CreateCompatibleDC(hdcScreen); }
             finally { ReleaseDC(nint.Zero, hdcScreen); }
-            if (hdcMem == nint.Zero) return;
+            if (hdcMem == nint.Zero)
+            {
+                LastError = "CreateCompatibleDC 失败（无法创建内存 DC）";
+                return;
+            }
 
             // 循环条件加代际检查（审查修复⑧）：Stop 的 Join(2000) 超时后旧线程可能仍卡在
             // PrintWindow 里；Start 重置 _stopRequested 会让它复活并与新线程并发抓帧。
@@ -230,16 +234,29 @@ public sealed class GdiWindowCapture : ICaptureProvider
         Marshal.Copy(bits, full, 0, full.Length);
 
         // PrintWindow 黑帧（实机 2026-10-11：全屏 D3D 交换链下 PrintWindow 客户区全黑、
-        // 仅标题栏可见）→ 退化为屏幕区域 BitBlt：窗口矩形所对的屏幕内容（全屏游戏即游戏画面）
+        // 仅标题栏可见）→ 退化为屏幕区域 BitBlt：窗口矩形所对的屏幕内容（全屏游戏即游戏画面）。
+        // 但屏幕 BitBlt 拍的是该矩形处最顶层的窗口：游戏被别的窗口盖住时拿到的是遮挡窗口，
+        // 而引擎的遮挡防护只认 DXGI/侧车 dxgi，GDI 不在其中 → 会对别人的窗口连按 A。
+        // 因此客户区中心被遮挡时不允许回退，整帧清黑（含标题栏），让引擎的黑帧/停靠兜底
+        // 接管暂停——不然「黑底 + 可见标题栏」可能骗过引擎的 99% 黑帧判定。
         if (IsMostlyBlackLocal(full, w, h))
         {
-            var sdc = GetDC(nint.Zero);
-            try
+            if (EfootballBot.Core.System.GameWindow.IsClientCovered(_hwnd))
             {
-                if (BitBlt(hdcMem, 0, 0, w, h, sdc, rc.Left, rc.Top, SRCCOPY))
-                    Marshal.Copy(bits, full, 0, full.Length);
+                Array.Clear(full);
             }
-            finally { ReleaseDC(nint.Zero, sdc); }
+            else
+            {
+                var sdc = GetDC(nint.Zero);
+                try
+                {
+                    if (BitBlt(hdcMem, 0, 0, w, h, sdc, rc.Left, rc.Top, SRCCOPY))
+                        Marshal.Copy(bits, full, 0, full.Length);
+                    else
+                        Array.Clear(full); // 回退也失败：清成全黑，避免半黑半标题栏的帧骗过黑帧检测
+                }
+                finally { ReleaseDC(nint.Zero, sdc); }
+            }
         }
 
         // 出帧前校验代际（审查修复）：Join 超时后旧线程从 PrintWindow 返回，
@@ -309,10 +326,11 @@ public sealed class GdiWindowCapture : ICaptureProvider
     public void Stop()
     {
         Thread? t;
+        int myGen;
         lock (_gate)
         {
             if (!_running && _thread is null) return;
-            Interlocked.Increment(ref _sessionGen);
+            myGen = Interlocked.Increment(ref _sessionGen);
             _stopRequested = true;
             _running = false;
             t = _thread;
@@ -322,8 +340,13 @@ public sealed class GdiWindowCapture : ICaptureProvider
         {
             if (ReferenceEquals(_thread, t))
                 _thread = null;
-            _latest = null;
-            _lastFrameAt = DateTime.MinValue;
+            // Join 期间可能已有新的 Start：只在代际没被推进时清帧，
+            // 否则会把新会话刚产出的首帧清掉（下一轮误判"无帧"再去重建一次）。
+            if (Volatile.Read(ref _sessionGen) == myGen)
+            {
+                _latest = null;
+                _lastFrameAt = DateTime.MinValue;
+            }
         }
     }
 
