@@ -1,7 +1,7 @@
 namespace EfootballBot.Core.UI;
 
 /// <summary>
-/// 5 套主题 × 2 种外观世界（Apple Glass 毛玻璃 / Windows 11 云母）调色板数据：
+/// 5 套主题 × 2 种外观世界（Liquid Glass 毛玻璃 / Windows 11 云母）调色板数据：
 /// 1. Obsidian（黑曜极夜 · 默认，纯黑毛玻璃，无紫无蓝）
 /// 2. Silver（霜银流光 · 冷调银灰毛玻璃，极简工业质感）
 /// 3. Violet（玄夜幻紫 · 幽邃暗紫毛玻璃，幻紫霓虹点缀）
@@ -225,7 +225,7 @@ public static class ThemePalette
         liquidEdgeLow: "#2AE11D48",
         liquidEdgeHover: "#C8FDA4AF");
 
-    /// <summary>按 (主题名, 外观世界) 取调色板；默认回落到黑曜极夜 / Apple Glass。</summary>
+    /// <summary>按 (主题名, 外观世界) 取调色板；默认回落到黑曜极夜 / Liquid Glass。</summary>
     public static IReadOnlyDictionary<string, string> For(string? themeName, string? world = null)
     {
         var baseDict = ThemeManager.NormalizeTheme(themeName) switch

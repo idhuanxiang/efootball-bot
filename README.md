@@ -142,7 +142,7 @@
 | **统一操作与跨模式切换** | 开始 → 一键结束 / 暂停（再点继续）/ 发现问题手动停止（自动截图 + 打包反馈）；运行中其余挂机模式按钮变为「切换」，支持免二次弹窗一键切换模式 |
 | **单机多开隔离** | 每个实例独立配置与锁，可同时跑两份互不干扰 |
 | **预览与样本存储** | 实时预览帧走进程间共享内存环（管道只递序号，不再传 JPEG/base64）；自动采样默认单日 4000 帧上限，到限停写并保留已有样本，长期挂机不会把磁盘吃满（`Learning.MaxFramesPerDay`，0 = 不限） |
-| **现代双世界界面** | 支持 Windows 11 Fluent 与 Apple 黑玻璃（Glass）双视觉世界 × 暗色/浅色/深蓝 6 套配色，支持即时预览与回滚；响应式三栏布局、2×2 实时统计，全日志自动带 `[HH:mm:ss]` 时间戳与 `[分类]` 前缀，「仅关键流程」同步保留警告/错误、报错堆栈落盘且界面仅提示摘要 |
+| **现代双世界界面** | 支持 Windows 11 Fluent 与 Liquid Glass 黑玻璃（Glass）双视觉世界 × 暗色/浅色/深蓝 6 套配色，支持即时预览与回滚；响应式三栏布局、2×2 实时统计，全日志自动带 `[HH:mm:ss]` 时间戳与 `[分类]` 前缀，「仅关键流程」同步保留警告/错误、报错堆栈落盘且界面仅提示摘要 |
 
 ---
 
@@ -234,7 +234,7 @@
 - `src/EfootballBot/Themes/` —— 样式字典：`Tokens`（颜色）/ `Surfaces`（容器与字体）/ `Controls`（控件）/ `Templates`（页面局部样式）
 - `src/EfootballBot/MainWindow.Shell.cs` —— 导航路由表：加一个页面 = 一行数据 + 一个 UserControl
 - `src/EfootballBot/Views/` —— 独立页面（`AboutPage` 是新页面的样板）
-- `src/EfootballBot/Core/UI/ThemePalette.cs` —— 五套暗黑毛玻璃主题 × 双外观世界（Apple Glass / Windows 11 云母）的 token 值（启动自带完整性自检）
+- `src/EfootballBot/Core/UI/ThemePalette.cs` —— 五套暗黑毛玻璃主题 × 双外观世界（Liquid Glass / Windows 11 云母）的 token 值（启动自带完整性自检）
 
 自测界面：`EfootballBot.exe --page settings:display` 可把任意页面直接开到指定状态（应用需要管理员权限，
 模拟点击不可靠），配合 `tools/ui-shots.ps1` 批量截图、`tools/ui-crop.ps1` 局部放大看细节。
