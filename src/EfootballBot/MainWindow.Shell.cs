@@ -126,6 +126,14 @@ public partial class MainWindow
                 Panels = [Slot(PageAbout)],
                 RailButton = BtnAbout,
             },
+
+            new()
+            {
+                Mode = NavMode.Legal,
+                Section = TopSection.About,
+                Panels = [Slot(PageLegal)],
+                RailButton = BtnLegal,
+            },
         }.ToDictionary(r => r.Mode);
 
         _sectionMembers = new Dictionary<TopSection, FrameworkElement[]>
@@ -133,7 +141,7 @@ public partial class MainWindow
             [TopSection.Game] = [NavLabelGame, RbIntl, BtnWindowRescue],
             [TopSection.Tools] =
                 [NavLabelTools, BtnSettings, BtnDevTools, BtnUpdate, BtnGitHub, BtnNetwork, BtnLogViewer, BtnFeedback],
-            [TopSection.About] = [NavLabelAbout, BtnAbout],
+            [TopSection.About] = [NavLabelAbout, BtnAbout, BtnLegal],
         };
     }
 
