@@ -197,6 +197,10 @@ public static class ThemeManager
         app["LiquidGlassStrokeHover"] = MakeGradient(
             Pick("LiquidGlassEdgeHover"), Pick("LiquidGlassEdgeFade"), Pick("LiquidGlassEdgeLow"),
             0.0, 0.55, 1.0, new Point(0, 0), new Point(1, 1));
+        // 顶部一级导航的选中胶囊：上亮下暗的玻璃渐变 + 镜面描边（随浓度滑块一起变化）
+        app["NavPillFill"] = MakeGradient(
+            Pick("SelectFillStrong"), Pick("SelectFill"), Pick("SelectFill"),
+            0.0, 0.55, 1.0, new Point(0, 0), new Point(0.4, 1));
     }
 
     private static LinearGradientBrush MakeGradient(

@@ -322,13 +322,13 @@ public static class ThemePalette
         string sideRightBg = "#42000000",
         string cardBg = "#12FFFFFF",
         // 液体玻璃（Liquid Glass）：镜面高光 → 薄雾 → 底部微反光；描边左上有反光、右下有弱边光
-        string liquidTop = "#2EFFFFFF",
-        string liquidMid = "#16FFFFFF",
-        string liquidLow = "#08FFFFFF",
-        string liquidEdge = "#8CFFFFFF",
-        string liquidEdgeFade = "#00FFFFFF",
-        string liquidEdgeLow = "#1FFFFFFF",
-        string liquidEdgeHover = "#B8FFFFFF")
+        string liquidTop = "#3AFFFFFF",
+        string liquidMid = "#1EFFFFFF",
+        string liquidLow = "#0AFFFFFF",
+        string liquidEdge = "#B4FFFFFF",
+        string liquidEdgeFade = "#0AFFFFFF",
+        string liquidEdgeLow = "#3AFFFFFF",
+        string liquidEdgeHover = "#D9FFFFFF")
     {
         return new Dictionary<string, string>(StringComparer.Ordinal)
         {

@@ -55,9 +55,9 @@
                     </StackPanel>
                 </StackPanel>
 
-                <Border Grid.Column="1" VerticalAlignment="Center" CornerRadius="12"
+                <Border Grid.Column="1" VerticalAlignment="Center" CornerRadius="22"
                         Background="{DynamicResource ControlFill}"
-                        BorderBrush="{DynamicResource Divider}" BorderThickness="1" Padding="2">
+                        BorderBrush="{DynamicResource LiquidGlassStroke}" BorderThickness="1" Padding="3">
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center"
                                 WindowChrome.IsHitTestVisibleInChrome="True">
                         <RadioButton x:Name="TopNavHome" GroupName="TopNav" Style="{StaticResource TopNavTab}"
