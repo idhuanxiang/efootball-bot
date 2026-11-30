@@ -79,6 +79,8 @@ public partial class MainWindow
         BtnManualSample.Content = sampleActive ? $"停止手动采样{hk}" : "开始手动采样";
         BtnManualSample.Style = (Style)FindResource(sampleActive ? "DangerBtn" : "PrimaryBtn");
         BtnManualSample.IsEnabled = !busy && (!running || sampleActive);
+        // 全局运行条与按钮状态同源刷新
+        RefreshRunBar();
     }
 
     private async void BtnManualStop_Click(object sender, RoutedEventArgs e)
