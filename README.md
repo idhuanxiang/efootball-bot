@@ -1,7 +1,5 @@
 # eFootball 挂机助手
 
-**[使用说明](README.md)**　·　**[法律](LEGAL.md)**
-
 > 为实况足球（eFootball，Steam 国际服）端游打造的自动化挂机工具：自动比赛、自动领奖、自动换人、自动切活动，解放双手。
 
 [![version](https://img.shields.io/github/v/release/idhuanxiang/efootball-bot?label=version&sort=semver&color=2ea44f)](https://github.com/idhuanxiang/efootball-bot/releases)
