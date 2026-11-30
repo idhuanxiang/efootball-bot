@@ -41,6 +41,8 @@ public partial class MainWindow
     private string _pendingWorld = ThemeManager.WorldGlass;
     private string _origTheme = ThemeManager.Obsidian;
     private string _origWorld = ThemeManager.WorldGlass;
+    private int _pendingTint = 50;
+    private int _origTint = 50;
 
     // 代码颜色统一在 MainWindow.Logs.cs 定义（运行时从 Application 资源读取，跟随主题）
 
@@ -79,6 +81,7 @@ public partial class MainWindow
         // 规范化主题与外观世界（老配置 Dark/Light/DeepBlue 回落为 Obsidian；默认 Apple Glass）
         _cfg.Theme = ThemeManager.NormalizeTheme(_cfg.Theme);
         _cfg.Appearance.World = ThemeManager.NormalizeWorld(_cfg.Appearance.World);
+        ThemeManager.ApplyGlassTint(_cfg.Appearance.GlassTint);
         ThemeManager.ApplyTheme(_cfg.Theme, _cfg.Appearance.World);
 
         // 窗口材质（Mica/Acrylic）：句柄就绪后才应用到 DWM；不支持的系统自动回退纯色

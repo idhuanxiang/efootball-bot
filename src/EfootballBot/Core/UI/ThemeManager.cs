@@ -68,6 +68,11 @@ public static class ThemeManager
         => !string.Equals(world?.Trim(), WorldFluent, StringComparison.OrdinalIgnoreCase);
 
     private static string _activeWorld = WorldGlass;
+    private static IReadOnlyDictionary<string, string>? _activeColors;
+    private static int _glassTint = 50;
+
+    /// <summary>当前液体玻璃浓度（0=最通透，100=色调最重，50=默认观感）。</summary>
+    public static int GlassTint => _glassTint;
 
     /// <summary>当前生效的外观世界（供无边框弹窗零 I/O 读取）。</summary>
     public static string ActiveWorld => _activeWorld;
@@ -114,16 +119,12 @@ public static class ThemeManager
         }
 
         // ---- 世界级复合资源（渐变色块 / 投影 / 主题辉光 / 噪点）----
-        app["GlassFill"] = BuildGradient(colors, "GlassFillTop", "GlassFillMid", "GlassFillBottom", 0.0, 0.16, 1.0);
+        _activeColors = colors;
 
         // 液体玻璃：斜向多停点渐变（左上镜面高光 → 中部薄雾 → 底部微反光），
         // 描边用 135° 渐变做「迎光边亮、背光边弱」的玻璃边缘反光。WPF 无法真实折射，以此近似。
-        app["LiquidGlassFill"] = BuildGradient(colors, "LiquidGlassTop", "LiquidGlassMid", "LiquidGlassLow",
-            0.0, 0.45, 1.0, new Point(0, 0), new Point(0.65, 1));
-        app["LiquidGlassStroke"] = BuildGradient(colors, "LiquidGlassEdge", "LiquidGlassEdgeFade", "LiquidGlassEdgeLow",
-            0.0, 0.55, 1.0, new Point(0, 0), new Point(1, 1));
-        app["LiquidGlassStrokeHover"] = BuildGradient(colors, "LiquidGlassEdgeHover", "LiquidGlassEdgeFade", "LiquidGlassEdgeLow",
-            0.0, 0.55, 1.0, new Point(0, 0), new Point(1, 1));
+        // 浓度滑块（透明度↔色调）通过 ApplyGlassTint 即时重建这些画刷。
+        BuildLiquidGlassResources(colors);
 
         app["PrimaryBtnFill"] = BuildGradient(colors, "PrimaryBtnFrom", "PrimaryBtnMid", "PrimaryBtnTo", 0.0, 0.55, 1.0);
         if (glass)
@@ -162,6 +163,56 @@ public static class ThemeManager
                 // 主题服务尚未初始化时忽略：自定义 Token 仍然生效
             }
         }
+    }
+
+    /// <summary>
+    /// 即时调整液体玻璃浓度（0~100）并重建玻璃渐变。
+    /// 未应用主题时只记录数值，等下一次 <see cref="ApplyTheme"/> 生效。
+    /// </summary>
+    public static void ApplyGlassTint(int tint)
+    {
+        _glassTint = Math.Clamp(tint, 0, 100);
+        if (Application.Current is not null && _activeColors is not null)
+            BuildLiquidGlassResources(_activeColors);
+    }
+
+    /// <summary>按当前浓度缩放玻璃 Token 的透明度：50 保持原样，越低越通透，越高越接近实色。</summary>    private static void BuildLiquidGlassResources(IReadOnlyDictionary<string, string> colors)
+    {
+        var app = Application.Current?.Resources;
+        if (app is null) return;
+
+        double factor = 0.3 + _glassTint / 100.0 * 1.4;
+        Color Pick(string key) => ScaleAlpha(ParseColor(colors.GetValueOrDefault(key), key), factor);
+
+        app["GlassFill"] = MakeGradient(
+            Pick("GlassFillTop"), Pick("GlassFillMid"), Pick("GlassFillBottom"),
+            0.0, 0.16, 1.0, new Point(0, 0), new Point(0, 1));
+        app["LiquidGlassFill"] = MakeGradient(
+            Pick("LiquidGlassTop"), Pick("LiquidGlassMid"), Pick("LiquidGlassLow"),
+            0.0, 0.45, 1.0, new Point(0, 0), new Point(0.65, 1));
+        app["LiquidGlassStroke"] = MakeGradient(
+            Pick("LiquidGlassEdge"), Pick("LiquidGlassEdgeFade"), Pick("LiquidGlassEdgeLow"),
+            0.0, 0.55, 1.0, new Point(0, 0), new Point(1, 1));
+        app["LiquidGlassStrokeHover"] = MakeGradient(
+            Pick("LiquidGlassEdgeHover"), Pick("LiquidGlassEdgeFade"), Pick("LiquidGlassEdgeLow"),
+            0.0, 0.55, 1.0, new Point(0, 0), new Point(1, 1));
+    }
+
+    private static LinearGradientBrush MakeGradient(
+        Color from, Color mid, Color to, double at0, double at1, double at2, Point start, Point end)
+    {
+        var brush = new LinearGradientBrush { StartPoint = start, EndPoint = end };
+        brush.GradientStops.Add(new GradientStop(from, at0));
+        brush.GradientStops.Add(new GradientStop(mid, at1));
+        brush.GradientStops.Add(new GradientStop(to, at2));
+        brush.Freeze();
+        return brush;
+    }
+
+    private static Color ScaleAlpha(Color color, double factor)
+    {
+        int alpha = (int)Math.Round(color.A * factor);
+        return Color.FromArgb((byte)Math.Clamp(alpha, 0, 255), color.R, color.G, color.B);
     }
 
     /// <summary>解析 #RRGGBB / #AARRGGBB；非法值返回透明并写调试输出，绝不让主题切换抛异常。</summary>
@@ -253,9 +304,12 @@ public static class ThemeManager
         else if (!IsGlassWorld(world) && want == WindowBackdropType.Acrylic)
             want = WindowBackdropType.Mica;
 
-        byte shellAlpha = IsGlassWorld(world)
-            ? (_activeTheme == Obsidian ? (byte)0x84 : (byte)0x92)
-            : (byte)0xF2;
+        int baseShellAlpha = IsGlassWorld(world)
+            ? (_activeTheme == Obsidian ? 0x84 : 0x92)
+            : 0xF2;
+        if (IsGlassWorld(world))
+            baseShellAlpha = Math.Clamp(baseShellAlpha + (_glassTint - 50) * 2 / 5, 0x60, 0xE6);
+        byte shellAlpha = (byte)baseShellAlpha;
 
         try
         {
