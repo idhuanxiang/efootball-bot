@@ -80,7 +80,13 @@ public static class ThemePalette
         glassFillBottom: "#14FFFFFF",
         sideLeftBg: "#663A3D46",
         sideRightBg: "#5432353E",
-        cardBg: "#1FFFFFFF");
+        cardBg: "#1FFFFFFF",
+        liquidTop: "#30FFFFFF",
+        liquidMid: "#1AFFFFFF",
+        liquidLow: "#0CFFFFFF",
+        liquidEdge: "#96FFFFFF",
+        liquidEdgeLow: "#26FFFFFF",
+        liquidEdgeHover: "#C0FFFFFF");
 
     private static readonly Dictionary<string, string> VioletPalette = BuildDarkPalette(
         windowBg: "#FF1D112C",
@@ -118,7 +124,13 @@ public static class ThemePalette
         glassFillBottom: "#0E1D112C",
         sideLeftBg: "#662A1840",
         sideRightBg: "#54221334",
-        cardBg: "#1CA855F7");
+        cardBg: "#1CA855F7",
+        liquidTop: "#40C084FC",
+        liquidMid: "#1EA855F7",
+        liquidLow: "#0A1D112C",
+        liquidEdge: "#A8D8B4FE",
+        liquidEdgeLow: "#2AA855F7",
+        liquidEdgeHover: "#C8E9D0FF");
 
     private static readonly Dictionary<string, string> EmeraldPalette = BuildDarkPalette(
         windowBg: "#FF0D261D",
@@ -156,7 +168,13 @@ public static class ThemePalette
         glassFillBottom: "#0E0D261D",
         sideLeftBg: "#66103628",
         sideRightBg: "#540D2C21",
-        cardBg: "#1C10B981");
+        cardBg: "#1C10B981",
+        liquidTop: "#4034D399",
+        liquidMid: "#1E10B981",
+        liquidLow: "#0A0D261D",
+        liquidEdge: "#A86EE7B7",
+        liquidEdgeLow: "#2A10B981",
+        liquidEdgeHover: "#C8A7F3CF");
 
     private static readonly Dictionary<string, string> CrimsonPalette = BuildDarkPalette(
         windowBg: "#FF2B0F18",
@@ -199,7 +217,13 @@ public static class ThemePalette
         glassFillBottom: "#0E2B0F18",
         sideLeftBg: "#663D1422",
         sideRightBg: "#5431101B",
-        cardBg: "#1CE11D48");
+        cardBg: "#1CE11D48",
+        liquidTop: "#40F43F5E",
+        liquidMid: "#1EE11D48",
+        liquidLow: "#0A2B0F18",
+        liquidEdge: "#A8FB7185",
+        liquidEdgeLow: "#2AE11D48",
+        liquidEdgeHover: "#C8FDA4AF");
 
     /// <summary>按 (主题名, 外观世界) 取调色板；默认回落到黑曜极夜 / Apple Glass。</summary>
     public static IReadOnlyDictionary<string, string> For(string? themeName, string? world = null)
@@ -222,6 +246,14 @@ public static class ThemePalette
             colors["GlassFillTop"] = colors["CardBg"];
             colors["GlassFillMid"] = colors["CardBg"];
             colors["GlassFillBottom"] = colors["CardBg"];
+            // 云母世界不用液体玻璃：渐变退化为单色、描边回落到普通卡片描边
+            colors["LiquidGlassTop"] = colors["CardBg"];
+            colors["LiquidGlassMid"] = colors["CardBg"];
+            colors["LiquidGlassLow"] = colors["CardBg"];
+            colors["LiquidGlassEdge"] = colors["CardBorder"];
+            colors["LiquidGlassEdgeFade"] = colors["CardBorder"];
+            colors["LiquidGlassEdgeLow"] = colors["CardBorder"];
+            colors["LiquidGlassEdgeHover"] = colors["HairlineStrong"];
             colors["TopBarBg"] = "#00000000";
             colors["ChromeGlass"] = "#00000000";
         }
@@ -288,7 +320,15 @@ public static class ThemePalette
         string glassFillBottom = "#09FFFFFF",
         string sideLeftBg = "#59000000",
         string sideRightBg = "#42000000",
-        string cardBg = "#12FFFFFF")
+        string cardBg = "#12FFFFFF",
+        // 液体玻璃（Liquid Glass）：镜面高光 → 薄雾 → 底部微反光；描边左上有反光、右下有弱边光
+        string liquidTop = "#2EFFFFFF",
+        string liquidMid = "#16FFFFFF",
+        string liquidLow = "#08FFFFFF",
+        string liquidEdge = "#8CFFFFFF",
+        string liquidEdgeFade = "#00FFFFFF",
+        string liquidEdgeLow = "#1FFFFFFF",
+        string liquidEdgeHover = "#B8FFFFFF")
     {
         return new Dictionary<string, string>(StringComparer.Ordinal)
         {
@@ -352,6 +392,14 @@ public static class ThemePalette
             ["GlassFillTop"] = glassFillTop,
             ["GlassFillMid"] = glassFillMid,
             ["GlassFillBottom"] = glassFillBottom,
+
+            ["LiquidGlassTop"] = liquidTop,
+            ["LiquidGlassMid"] = liquidMid,
+            ["LiquidGlassLow"] = liquidLow,
+            ["LiquidGlassEdge"] = liquidEdge,
+            ["LiquidGlassEdgeFade"] = liquidEdgeFade,
+            ["LiquidGlassEdgeLow"] = liquidEdgeLow,
+            ["LiquidGlassEdgeHover"] = liquidEdgeHover,
 
             ["Danger"] = danger,
             ["DangerHover"] = dangerHover,
