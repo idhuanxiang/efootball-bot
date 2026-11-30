@@ -234,4 +234,18 @@
             </Trigger>
         </Style.Triggers>
     </Style>
+
+    <!-- 首页看板：大号数字与标签。字号收在样式里，页面不再手写 FontSize。 -->
+    <Style x:Key="DashValue" TargetType="TextBlock">
+        <Setter Property="FontFamily" Value="{StaticResource DisplayFont}"/>
+        <Setter Property="FontSize" Value="27"/>
+        <Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
+        <Setter Property="LineHeight" Value="32"/>
+        <Setter Property="Typography.NumeralAlignment" Value="Tabular"/>
+    </Style>
+    <Style x:Key="DashLabel" TargetType="TextBlock">
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="Foreground" Value="{DynamicResource TextMuted}"/>
+    </Style>
 </ResourceDictionary>

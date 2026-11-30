@@ -35,7 +35,7 @@ public partial class MainWindow
                 Mode = NavMode.Home,
                 Section = TopSection.Home,
                 Panels = [Slot(HomePanel)],
-                OnEnter = ApplyHomeLayout,
+                OnEnter = () => { ApplyHomeLayout(); RefreshHomeStats(); RefreshHomeEvents(); },
             },
 
             // ---- 挂机模块 ----

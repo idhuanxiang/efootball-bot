@@ -357,215 +357,251 @@
                 <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
 
-            <!-- ===== 首页（开屏页）：一句话定位 + 两个动作 + 两栏模块目录 ===== -->
+            <!-- ===== 首页（看板）：标题 + 今日四格 + 左「快速开始/模块」右「就绪/最近事件」 ===== -->
             <ScrollViewer x:Name="HomePanel" Grid.Row="2" Visibility="Collapsed"
-                          Style="{StaticResource PageScroll}" HorizontalScrollBarVisibility="Disabled"
-                          VerticalContentAlignment="Center">
-                <StackPanel MaxWidth="900" HorizontalAlignment="Stretch" Margin="0,0,0,0">
-                    <!-- 首页品牌眉题：与顶栏品牌呼应，让开屏标题区更完整和谐 -->
-                    <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
-                        <Rectangle Width="7" Height="7" RadiusX="3.5" RadiusY="3.5"
-                                   Fill="{DynamicResource AccentGlow}" VerticalAlignment="Center" Margin="0,0,9,0"/>
-                        <TextBlock Text="eFootball 挂机助手" FontSize="12.5" FontWeight="SemiBold"
-                                   Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center"/>
-                    </StackPanel>
-                    <TextBlock Text="把比赛跑完，剩下的交给它" TextWrapping="Wrap"
-                               FontSize="26" FontWeight="SemiBold" LineHeight="34"
-                               Foreground="{DynamicResource TextPrimary}"/>
-                    <TextBlock Style="{StaticResource PageSub}" MaxWidth="600" HorizontalAlignment="Left" FontSize="13" LineHeight="21"
-                               Margin="0,10,0,0"
+                          Style="{StaticResource PageScroll}" HorizontalScrollBarVisibility="Disabled">
+                <StackPanel MaxWidth="1080" HorizontalAlignment="Stretch" Margin="0,2,0,0">
+
+                    <TextBlock Style="{StaticResource PageTitle}" FontSize="27" LineHeight="34"
+                               TextWrapping="Wrap" Text="把比赛跑完，剩下的交给它"/>
+                    <TextBlock Style="{StaticResource PageSub}" Margin="0,8,0,0" MaxWidth="640"
                                Text="手柄模拟 + 后台挂机：我的联赛、周活动、AI 天梯、种马培训自动跑完，游戏窗口不用置顶。"/>
 
-                    <StackPanel Orientation="Horizontal" Margin="0,20,0,0">
-                        <Button Content="开始挂机" Style="{StaticResource PrimaryBtn}" MinWidth="132"
-                                Click="BtnHomeStart_Click"/>
-                        <Button Content="反馈与 Issue" Style="{StaticResource GhostBtn}" MinWidth="118"
-                                Margin="10,0,0,0" Click="BtnHomeFeedback_Click"/>
-                    </StackPanel>
-
-                    <!-- 模块目录：两栏分组（挂机模块 / 工具），一行一个去处。
-                         左右不等宽：左栏四个挂机模块、副标题长，给宽一些；右栏两个短条目给窄一些，
-                         右栏卡片按行高等分拉满，两栏底部自然齐平，不留空档。 -->
-                    <Grid Margin="0,30,0,0">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="1.15*"/>
-                            <ColumnDefinition Width="26"/>
-                            <ColumnDefinition Width="0.85*"/>
-                        </Grid.ColumnDefinitions>
-
-                        <StackPanel Grid.Column="0">
-                            <TextBlock Text="挂机模块" Style="{StaticResource GroupLabel}"/>
-                            <Border Style="{StaticResource HomeRow}" Tag="League"
-                                    MouseLeftButtonUp="BtnHomeTile_Click">
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="Auto"/>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                    </Grid.ColumnDefinitions>
-                                    <Border Width="32" Height="32" CornerRadius="8" Background="{DynamicResource AccentSoft}"
-                                            Margin="0,0,12,0" VerticalAlignment="Center">
-                                        <ui:SymbolIcon Symbol="Trophy24" FontSize="16" HorizontalAlignment="Center"
-                                                       Foreground="{DynamicResource AccentGlow}" VerticalAlignment="Center"/>
-                                    </Border>
-                                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                        <TextBlock Text="我的联赛" FontSize="13" FontWeight="SemiBold"
-                                                   Foreground="{DynamicResource TextPrimary}"/>
-                                        <TextBlock Text="核对难度 → 开赛 → 满级自动换人" FontSize="11.5" TextWrapping="Wrap"
-                                                   Margin="0,2,0,0" Foreground="{DynamicResource TextMuted}"/>
-                                    </StackPanel>
-                                    <Path Grid.Column="2" Data="M9 6l6 6-6 6" StrokeThickness="1.6"
-                                          Stroke="{DynamicResource TextMuted}" Width="12" Height="12"
-                                          Stretch="Uniform" VerticalAlignment="Center"/>
-                                </Grid>
-                            </Border>
-                            <Border Style="{StaticResource HomeRow}" Tag="Weekly"
-                                    MouseLeftButtonUp="BtnHomeTile_Click">
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="Auto"/>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                    </Grid.ColumnDefinitions>
-                                    <Border Width="32" Height="32" CornerRadius="8" Background="{DynamicResource AccentSoft}"
-                                            Margin="0,0,12,0" VerticalAlignment="Center">
-                                        <ui:SymbolIcon Symbol="CalendarLtr24" FontSize="16" HorizontalAlignment="Center"
-                                                       Foreground="{DynamicResource AccentGlow}" VerticalAlignment="Center"/>
-                                    </Border>
-                                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                        <TextBlock Text="周活动" FontSize="13" FontWeight="SemiBold"
-                                                   Foreground="{DynamicResource TextPrimary}"/>
-                                        <TextBlock Text="按活动地图推进，刷满自动换活动" FontSize="11.5" TextWrapping="Wrap"
-                                                   Margin="0,2,0,0" Foreground="{DynamicResource TextMuted}"/>
-                                    </StackPanel>
-                                    <Path Grid.Column="2" Data="M9 6l6 6-6 6" StrokeThickness="1.6"
-                                          Stroke="{DynamicResource TextMuted}" Width="12" Height="12"
-                                          Stretch="Uniform" VerticalAlignment="Center"/>
-                                </Grid>
-                            </Border>
-                            <Border Style="{StaticResource HomeRow}" Tag="AiLadder"
-                                    MouseLeftButtonUp="BtnHomeTile_Click">
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="Auto"/>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                    </Grid.ColumnDefinitions>
-                                    <Border Width="32" Height="32" CornerRadius="8" Background="{DynamicResource AccentSoft}"
-                                            Margin="0,0,12,0" VerticalAlignment="Center">
-                                        <ui:SymbolIcon Symbol="ArrowTrendingLines24" FontSize="16" HorizontalAlignment="Center"
-                                                       Foreground="{DynamicResource AccentGlow}" VerticalAlignment="Center"/>
-                                    </Border>
-                                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                        <TextBlock Text="AI 天梯联赛" FontSize="13" FontWeight="SemiBold"
-                                                   Foreground="{DynamicResource TextPrimary}"/>
-                                        <TextBlock Text="组别循环冲级，可设达到组别停止" FontSize="11.5" TextWrapping="Wrap"
-                                                   Margin="0,2,0,0" Foreground="{DynamicResource TextMuted}"/>
-                                    </StackPanel>
-                                    <Path Grid.Column="2" Data="M9 6l6 6-6 6" StrokeThickness="1.6"
-                                          Stroke="{DynamicResource TextMuted}" Width="12" Height="12"
-                                          Stretch="Uniform" VerticalAlignment="Center"/>
-                                </Grid>
-                            </Border>
-                            <Border Style="{StaticResource HomeRow}" Tag="Stud"
-                                    MouseLeftButtonUp="BtnHomeTile_Click">
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="Auto"/>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                    </Grid.ColumnDefinitions>
-                                    <Border Width="32" Height="32" CornerRadius="8" Background="{DynamicResource AccentSoft}"
-                                            Margin="0,0,12,0" VerticalAlignment="Center">
-                                        <ui:SymbolIcon Symbol="Person24" FontSize="16" HorizontalAlignment="Center"
-                                                       Foreground="{DynamicResource AccentGlow}" VerticalAlignment="Center"/>
-                                    </Border>
-                                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                        <TextBlock Text="种马培训" FontSize="13" FontWeight="SemiBold"
-                                                   Foreground="{DynamicResource TextPrimary}"/>
-                                        <TextBlock Text="批量买入 0GP 种马或筛人练技巧" FontSize="11.5" TextWrapping="Wrap"
-                                                   Margin="0,2,0,0" Foreground="{DynamicResource TextMuted}"/>
-                                    </StackPanel>
-                                    <Path Grid.Column="2" Data="M9 6l6 6-6 6" StrokeThickness="1.6"
-                                          Stroke="{DynamicResource TextMuted}" Width="12" Height="12"
-                                          Stretch="Uniform" VerticalAlignment="Center"/>
-                                </Grid>
-                            </Border>
-                        </StackPanel>
-
-                        <Grid Grid.Column="2">
-                            <Grid.RowDefinitions>
-                                <RowDefinition Height="Auto"/>
-                                <RowDefinition Height="*"/>
-                                <RowDefinition Height="*"/>
-                            </Grid.RowDefinitions>
-                            <TextBlock Grid.Row="0" Text="工具" Style="{StaticResource GroupLabel}"/>
-                            <Border Grid.Row="1" Style="{StaticResource HomeRow}" Tag="Network"
-                                    MouseLeftButtonUp="BtnHomeTile_Click">
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="Auto"/>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                    </Grid.ColumnDefinitions>
-                                    <Border Width="32" Height="32" CornerRadius="8" Background="{DynamicResource AccentSoft}"
-                                            Margin="0,0,12,0" VerticalAlignment="Center">
-                                        <ui:SymbolIcon Symbol="Globe24" FontSize="16" HorizontalAlignment="Center"
-                                                       Foreground="{DynamicResource AccentGlow}" VerticalAlignment="Center"/>
-                                    </Border>
-                                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                        <TextBlock Text="网络监测" FontSize="13" FontWeight="SemiBold"
-                                                   Foreground="{DynamicResource TextPrimary}"/>
-                                        <TextBlock Text="服务器测速 + 游戏内连接监控" FontSize="11.5" TextWrapping="Wrap"
-                                                   Margin="0,2,0,0" Foreground="{DynamicResource TextMuted}"/>
-                                    </StackPanel>
-                                    <Path Grid.Column="2" Data="M9 6l6 6-6 6" StrokeThickness="1.6"
-                                          Stroke="{DynamicResource TextMuted}" Width="12" Height="12"
-                                          Stretch="Uniform" VerticalAlignment="Center"/>
-                                </Grid>
-                            </Border>
-                            <Border Grid.Row="2" Style="{StaticResource HomeRow}" Tag="Settings"
-                                    MouseLeftButtonUp="BtnHomeTile_Click">
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="Auto"/>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                    </Grid.ColumnDefinitions>
-                                    <Border Width="32" Height="32" CornerRadius="8" Background="{DynamicResource AccentSoft}"
-                                            Margin="0,0,12,0" VerticalAlignment="Center">
-                                        <Path Style="{StaticResource IconPath}" HorizontalAlignment="Center"
-                                              Stroke="{DynamicResource AccentGlow}"
-                                              Data="M4 7h4.5 M13.5 7H20 M4 12h7.5 M16.5 12H20 M4 17h2.5 M11.5 17H20 M11 5v4 M17 10v4 M9 15v4"/>
-                                    </Border>
-                                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                        <TextBlock Text="常规设置" FontSize="13" FontWeight="SemiBold"
-                                                   Foreground="{DynamicResource TextPrimary}"/>
-                                        <TextBlock Text="防检测、全局热键、捕获识别与通知" FontSize="11.5" TextWrapping="Wrap"
-                                                   Margin="0,2,0,0" Foreground="{DynamicResource TextMuted}"/>
-                                    </StackPanel>
-                                    <Path Grid.Column="2" Data="M9 6l6 6-6 6" StrokeThickness="1.6"
-                                          Stroke="{DynamicResource TextMuted}" Width="12" Height="12"
-                                          Stretch="Uniform" VerticalAlignment="Center"/>
-                                </Grid>
-                            </Border>
-                        </Grid>
-                    </Grid>
-
-                    <!-- 页脚：反馈入口 + 版本（版本号仍由代码写入 TxtVersionChip） -->
-                    <Rectangle Style="{StaticResource Hairline}" Margin="0,26,0,0"/>
-                    <Grid Margin="0,12,0,0">
+                    <!-- 今日四格：今日完成场次 / 关键比赛 / 球员满级 / 运行时长（数据见 MainWindow.DailyStats.cs） -->
+                    <Grid Margin="0,20,0,0">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="12"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="12"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="12"/>
+                            <ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
-                        <StackPanel>
-                            <TextBlock FontSize="11.5" TextWrapping="Wrap"
-                                       Foreground="{DynamicResource TextMuted}"
-                                       Text="反馈走「工具 → 反馈 → 诊断报告」一键打包；挂机中出问题点「发现问题手动停止」，会自动截取游戏画面一起打包。"/>
+
+                        <Border Grid.Column="0" Style="{StaticResource Card}" Padding="16,14" Margin="0">
+                            <StackPanel>
+                                <TextBlock x:Name="TxtTodayMatches" Text="0" Style="{StaticResource DashValue}"/>
+                                <TextBlock Text="今日完成场次" Style="{StaticResource DashLabel}" Margin="0,4,0,0"/>
+                            </StackPanel>
+                        </Border>
+                        <Border Grid.Column="2" Style="{StaticResource Card}" Padding="16,14" Margin="0">
+                            <StackPanel>
+                                <TextBlock x:Name="TxtTodayKey" Text="0" Style="{StaticResource DashValue}"/>
+                                <TextBlock Text="关键比赛" Style="{StaticResource DashLabel}" Margin="0,4,0,0"/>
+                            </StackPanel>
+                        </Border>
+                        <Border Grid.Column="4" Style="{StaticResource Card}" Padding="16,14" Margin="0">
+                            <StackPanel>
+                                <TextBlock x:Name="TxtTodayMaxed" Text="0" Style="{StaticResource DashValue}"/>
+                                <TextBlock Text="球员满级" Style="{StaticResource DashLabel}" Margin="0,4,0,0"/>
+                            </StackPanel>
+                        </Border>
+                        <Border Grid.Column="6" Style="{StaticResource Card}" Padding="16,14" Margin="0">
+                            <StackPanel>
+                                <TextBlock x:Name="TxtTodayTime" Text="0分" Style="{StaticResource DashValue}"/>
+                                <TextBlock x:Name="TxtTodayTimeLabel" Text="运行时长" Style="{StaticResource DashLabel}" Margin="0,4,0,0"/>
+                            </StackPanel>
+                        </Border>
+                    </Grid>
+
+                    <!-- 两栏：左（快速开始 + 模块） / 右（就绪检查 + 最近事件） -->
+                    <Grid Margin="0,16,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="1.5*"/>
+                            <ColumnDefinition Width="16"/>
+                            <ColumnDefinition Width="1*" MinWidth="300"/>
+                        </Grid.ColumnDefinitions>
+
+                        <!-- 左栏 -->
+                        <StackPanel Grid.Column="0">
+
+                            <!-- 快速开始 -->
+                            <Border Style="{StaticResource Card}" Padding="18,16">
+                                <StackPanel>
+                                    <TextBlock Text="快速开始" Style="{StaticResource H2}"/>
+                                    <TextBlock x:Name="TxtHomeLast" Text="上次：—" Style="{StaticResource CardSub}"
+                                               Margin="0,6,0,12"/>
+                                    <WrapPanel>
+                                        <Button Content="▶ 继续上次配置" Style="{StaticResource PrimaryBtn}"
+                                                Click="BtnHomeContinue_Click"/>
+                                        <Button Content="切换模块" Style="{StaticResource GhostBtn}" Margin="8,0,0,0"
+                                                Click="BtnHomeSwitch_Click"/>
+                                        <Button Content="赛前设置" Style="{StaticResource GhostBtn}" Margin="8,0,0,0"
+                                                Click="BtnHomePreMatch_Click"/>
+                                    </WrapPanel>
+                                    <Grid Height="42" Margin="0,16,0,0" HorizontalAlignment="Left">
+                                        <StackPanel x:Name="HomeWeekBars" Orientation="Horizontal" VerticalAlignment="Bottom"/>
+                                    </Grid>
+                                    <TextBlock Text="近 7 天场次" Style="{StaticResource CardSub}" Margin="0,6,0,0"/>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- 模块入口（Tag 与 BtnHomeTile_Click 的分支对应） -->
+                            <Border Style="{StaticResource Card}" Padding="14,12">
+                                <StackPanel>
+                                    <Border Style="{StaticResource HomeRow}" Tag="League" MouseLeftButtonUp="BtnHomeTile_Click">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <Border Width="32" Height="32" CornerRadius="8" Background="{DynamicResource AccentSoft}"
+                                                    Margin="0,0,12,0" VerticalAlignment="Center">
+                                                <ui:SymbolIcon Symbol="Trophy24" FontSize="16" HorizontalAlignment="Center"
+                                                               Foreground="{DynamicResource AccentGlow}" VerticalAlignment="Center"/>
+                                            </Border>
+                                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                                <TextBlock Text="我的联赛" Style="{StaticResource CardTitle}"/>
+                                                <TextBlock Text="核对难度 → 开赛 → 满级自动换人" Style="{StaticResource CardSub}"
+                                                           Margin="0,2,0,0"/>
+                                            </StackPanel>
+                                            <Path Grid.Column="2" Data="M9 6l6 6-6 6" StrokeThickness="1.6"
+                                                  Stroke="{DynamicResource TextMuted}" Width="12" Height="12"
+                                                  Stretch="Uniform" VerticalAlignment="Center"/>
+                                        </Grid>
+                                    </Border>
+
+                                    <Border Style="{StaticResource HomeRow}" Tag="Weekly" MouseLeftButtonUp="BtnHomeTile_Click">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <Border Width="32" Height="32" CornerRadius="8" Background="{DynamicResource AccentSoft}"
+                                                    Margin="0,0,12,0" VerticalAlignment="Center">
+                                                <ui:SymbolIcon Symbol="CalendarLtr24" FontSize="16" HorizontalAlignment="Center"
+                                                               Foreground="{DynamicResource AccentGlow}" VerticalAlignment="Center"/>
+                                            </Border>
+                                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                                <TextBlock Text="周活动" Style="{StaticResource CardTitle}"/>
+                                                <TextBlock Text="按活动地图推进，刷满自动换活动" Style="{StaticResource CardSub}"
+                                                           Margin="0,2,0,0"/>
+                                            </StackPanel>
+                                            <Path Grid.Column="2" Data="M9 6l6 6-6 6" StrokeThickness="1.6"
+                                                  Stroke="{DynamicResource TextMuted}" Width="12" Height="12"
+                                                  Stretch="Uniform" VerticalAlignment="Center"/>
+                                        </Grid>
+                                    </Border>
+
+                                    <Border Style="{StaticResource HomeRow}" Tag="AiLadder" MouseLeftButtonUp="BtnHomeTile_Click">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <Border Width="32" Height="32" CornerRadius="8" Background="{DynamicResource AccentSoft}"
+                                                    Margin="0,0,12,0" VerticalAlignment="Center">
+                                                <ui:SymbolIcon Symbol="ArrowTrendingLines24" FontSize="16" HorizontalAlignment="Center"
+                                                               Foreground="{DynamicResource AccentGlow}" VerticalAlignment="Center"/>
+                                            </Border>
+                                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                                <TextBlock Text="AI 天梯联赛" Style="{StaticResource CardTitle}"/>
+                                                <TextBlock Text="组别循环冲级，可设达到组别停止" Style="{StaticResource CardSub}"
+                                                           Margin="0,2,0,0"/>
+                                            </StackPanel>
+                                            <Path Grid.Column="2" Data="M9 6l6 6-6 6" StrokeThickness="1.6"
+                                                  Stroke="{DynamicResource TextMuted}" Width="12" Height="12"
+                                                  Stretch="Uniform" VerticalAlignment="Center"/>
+                                        </Grid>
+                                    </Border>
+
+                                    <Border Style="{StaticResource HomeRow}" Tag="Stud" MouseLeftButtonUp="BtnHomeTile_Click">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <Border Width="32" Height="32" CornerRadius="8" Background="{DynamicResource AccentSoft}"
+                                                    Margin="0,0,12,0" VerticalAlignment="Center">
+                                                <ui:SymbolIcon Symbol="Person24" FontSize="16" HorizontalAlignment="Center"
+                                                               Foreground="{DynamicResource AccentGlow}" VerticalAlignment="Center"/>
+                                            </Border>
+                                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                                <TextBlock Text="种马培训" Style="{StaticResource CardTitle}"/>
+                                                <TextBlock Text="批量买入 0GP 种马或筛人练技巧" Style="{StaticResource CardSub}"
+                                                           Margin="0,2,0,0"/>
+                                            </StackPanel>
+                                            <Path Grid.Column="2" Data="M9 6l6 6-6 6" StrokeThickness="1.6"
+                                                  Stroke="{DynamicResource TextMuted}" Width="12" Height="12"
+                                                  Stretch="Uniform" VerticalAlignment="Center"/>
+                                        </Grid>
+                                    </Border>
+                                </StackPanel>
+                            </Border>
                         </StackPanel>
-                        <TextBlock x:Name="TxtVersionChip" Grid.Column="1" Text="PITCH CONSOLE"
-                                   FontSize="11" VerticalAlignment="Bottom" Margin="16,0,0,2"
+
+                        <!-- 右栏 -->
+                        <StackPanel Grid.Column="2">
+
+                            <!-- 就绪检查（逻辑见 MainWindow.Readiness.cs；只提示，不拦截） -->
+                            <Border Style="{StaticResource Card}" Padding="18,16">
+                                <StackPanel>
+                                    <TextBlock Text="就绪检查" Style="{StaticResource H2}"/>
+                                    <WrapPanel Margin="0,10,0,0">
+                                        <StackPanel Orientation="Horizontal" Margin="0,0,16,6">
+                                            <Ellipse x:Name="HomeDotPad" Width="7" Height="7" VerticalAlignment="Center"
+                                                     Fill="{DynamicResource EnvDotIdle}"/>
+                                            <TextBlock Text="驱动" Margin="6,0,0,0" FontSize="12" VerticalAlignment="Center"
+                                                       Foreground="{DynamicResource TextSecondary}"/>
+                                        </StackPanel>
+                                        <StackPanel Orientation="Horizontal" Margin="0,0,16,6">
+                                            <Ellipse x:Name="HomeDotCapture" Width="7" Height="7" VerticalAlignment="Center"
+                                                     Fill="{DynamicResource EnvDotIdle}"/>
+                                            <TextBlock Text="捕获" Margin="6,0,0,0" FontSize="12" VerticalAlignment="Center"
+                                                       Foreground="{DynamicResource TextSecondary}"/>
+                                        </StackPanel>
+                                        <StackPanel Orientation="Horizontal" Margin="0,0,16,6">
+                                            <Ellipse x:Name="HomeDotOcr" Width="7" Height="7" VerticalAlignment="Center"
+                                                     Fill="{DynamicResource EnvDotIdle}"/>
+                                            <TextBlock Text="OCR" Margin="6,0,0,0" FontSize="12" VerticalAlignment="Center"
+                                                       Foreground="{DynamicResource TextSecondary}"/>
+                                        </StackPanel>
+                                        <StackPanel Orientation="Horizontal" Margin="0,0,16,6">
+                                            <Ellipse x:Name="HomeDotGame" Width="7" Height="7" VerticalAlignment="Center"
+                                                     Fill="{DynamicResource EnvDotIdle}"/>
+                                            <TextBlock Text="游戏窗口" Margin="6,0,0,0" FontSize="12" VerticalAlignment="Center"
+                                                       Foreground="{DynamicResource TextSecondary}"/>
+                                        </StackPanel>
+                                    </WrapPanel>
+                                    <Border x:Name="HomeReadyBanner" Margin="0,10,0,0" Padding="10,9" CornerRadius="8"
+                                            Background="{DynamicResource Surface2}"
+                                            BorderBrush="{DynamicResource Warning}" BorderThickness="1">
+                                        <StackPanel>
+                                            <TextBlock x:Name="TxtHomeReady" Text="正在检测环境…" TextWrapping="Wrap"
+                                                       FontSize="12" LineHeight="17"
+                                                       Foreground="{DynamicResource TextSecondary}"/>
+                                            <Button x:Name="BtnHomeQuickGame" Content="快速打开游戏 →"
+                                                    Style="{StaticResource LinkBtn}" HorizontalAlignment="Left"
+                                                    Margin="0,4,0,0" Visibility="Collapsed"
+                                                    Click="BtnHomeLaunchGame_Click"/>
+                                        </StackPanel>
+                                    </Border>
+                                    <Button Content="重新检测" Style="{StaticResource GhostBtn}" HorizontalAlignment="Left"
+                                            Margin="0,12,0,0" Click="BtnRecheck_Click"/>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- 最近事件（数据见 MainWindow.HomeEvents.cs） -->
+                            <Border Style="{StaticResource Card}" Padding="18,16">
+                                <StackPanel>
+                                    <TextBlock Text="最近事件" Style="{StaticResource H2}"/>
+                                    <StackPanel x:Name="HomeEventList" Margin="0,12,0,0">
+                                        <TextBlock Text="暂无事件" Style="{StaticResource CardSub}"/>
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+                    </Grid>
+
+                    <!-- 页脚：版本（版本号仍由代码写入 TxtVersionChip） -->
+                    <Grid Margin="0,4,0,0">
+                        <TextBlock x:Name="TxtVersionChip" Text="PITCH CONSOLE"
+                                   HorizontalAlignment="Right" FontSize="11" Margin="0,0,0,2"
                                    Foreground="{DynamicResource TextMuted}"/>
                     </Grid>
                 </StackPanel>

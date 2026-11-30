@@ -147,6 +147,7 @@ public partial class MainWindow
             while (_logBuffer.Count > 300) _logBuffer.Dequeue();
         }
         TrackMonitorEvent(concise);
+        TrackRecentEvent(concise, LogLevel.Error);
         if (PassesLogFilter(concise, LogLevel.Error, _runtimeLogFilter))
             AppendLogItem(concise, LogLevel.Error);
     }
@@ -167,6 +168,7 @@ public partial class MainWindow
             while (_logBuffer.Count > 300) _logBuffer.Dequeue();
         }
         TrackMonitorEvent(displayMsg);
+        TrackRecentEvent(displayMsg, lv);
         if (!PassesLogFilter(displayMsg, lv, _runtimeLogFilter)) return;
         AppendLogItem(displayMsg, lv);
     }
