@@ -7,7 +7,7 @@
         ShowInTaskbar="False" FontFamily="{StaticResource UiFont}"
         TextOptions.TextFormattingMode="Ideal" TextOptions.TextRenderingMode="ClearType"
         Foreground="{DynamicResource TextPrimary}">
-    <Border x:Name="Shell" CornerRadius="12" BorderBrush="{DynamicResource GlassStroke}"
+    <Border x:Name="Shell" CornerRadius="14" BorderBrush="{DynamicResource LiquidGlassStroke}"
             BorderThickness="1" Background="{DynamicResource DialogBg}" Padding="0"
             Effect="{StaticResource FloatShadow}">
         <StackPanel>

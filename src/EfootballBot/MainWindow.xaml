@@ -55,17 +55,21 @@
                     </StackPanel>
                 </StackPanel>
 
-                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Stretch"
-                            WindowChrome.IsHitTestVisibleInChrome="True">
-                    <RadioButton x:Name="TopNavHome" GroupName="TopNav" Style="{StaticResource TopNavTab}"
-                                 Content="首页" Tag="Home" Checked="TopNav_Checked" IsChecked="True"/>
-                    <RadioButton x:Name="TopNavGame" GroupName="TopNav" Style="{StaticResource TopNavTab}"
-                                 Content="挂机" Tag="Game" Checked="TopNav_Checked"/>
-                    <RadioButton x:Name="TopNavTools" GroupName="TopNav" Style="{StaticResource TopNavTab}"
-                                 Content="工具" Tag="Tools" Checked="TopNav_Checked"/>
-                    <RadioButton x:Name="TopNavAbout" GroupName="TopNav" Style="{StaticResource TopNavTab}"
-                                 Content="关于" Tag="About" Checked="TopNav_Checked"/>
-                </StackPanel>
+                <Border Grid.Column="1" VerticalAlignment="Center" CornerRadius="12"
+                        Background="{DynamicResource ControlFill}"
+                        BorderBrush="{DynamicResource Divider}" BorderThickness="1" Padding="2">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center"
+                                WindowChrome.IsHitTestVisibleInChrome="True">
+                        <RadioButton x:Name="TopNavHome" GroupName="TopNav" Style="{StaticResource TopNavTab}"
+                                     Content="首页" Tag="Home" Checked="TopNav_Checked" IsChecked="True"/>
+                        <RadioButton x:Name="TopNavGame" GroupName="TopNav" Style="{StaticResource TopNavTab}"
+                                     Content="挂机" Tag="Game" Checked="TopNav_Checked"/>
+                        <RadioButton x:Name="TopNavTools" GroupName="TopNav" Style="{StaticResource TopNavTab}"
+                                     Content="工具" Tag="Tools" Checked="TopNav_Checked"/>
+                        <RadioButton x:Name="TopNavAbout" GroupName="TopNav" Style="{StaticResource TopNavTab}"
+                                     Content="关于" Tag="About" Checked="TopNav_Checked"/>
+                    </StackPanel>
+                </Border>
 
                 <ui:TitleBar Grid.Column="3" Title="" ShowMinimize="True" ShowMaximize="True" ShowClose="True"
                              VerticalAlignment="Center" WindowChrome.IsHitTestVisibleInChrome="True"/>
@@ -80,10 +84,11 @@
                 <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
 
-        <!-- ============ 左栏：导航轨道 ============ -->
-        <Border Grid.Column="0" Background="{DynamicResource SideLeftBg}"
-                BorderBrush="{DynamicResource Divider}" BorderThickness="0,0,1,0">
-            <DockPanel Margin="14,16">
+        <!-- ============ 左栏：导航轨道（浮起的液体玻璃侧板） ============ -->
+        <Border Grid.Column="0" Margin="8,8,4,8" CornerRadius="16"
+                Background="{DynamicResource SideLeftBg}"
+                BorderBrush="{DynamicResource LiquidGlassStroke}" BorderThickness="1">
+            <DockPanel Margin="6,8">
                 <!-- 底部：主题切换 -->
                 <StackPanel DockPanel.Dock="Bottom">
                     <Rectangle Style="{StaticResource Hairline}" Margin="2,0,2,10"/>
@@ -100,7 +105,7 @@
                 </StackPanel>
 
                 <ScrollViewer Style="{StaticResource PageScroll}" HorizontalScrollBarVisibility="Disabled"
-                              Margin="0,0,-8,0" Padding="0,0,8,0" Focusable="False">
+                              Margin="0,0,-4,0" Padding="0,0,4,0" Focusable="False">
                 <StackPanel>
                     <!-- 游戏模块 -->
                     <TextBlock x:Name="NavLabelGame" Text="游戏模块" Style="{StaticResource SectionLabel}"/>
@@ -265,7 +270,7 @@
         <!-- ============ 中栏：功能卡 + 日志卡 ============
              内容层近实色（Win11 的「外框玻璃 + 内容层实色」）：材质留在顶栏与左右栏，
              正文区域保持可读——壁纸不会从字缝里透出来。 -->
-                <Grid Grid.Column="1">
+                <Grid Grid.Column="1" Margin="0,8,0,8">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto"/>
                 <RowDefinition Height="*"/>
@@ -2713,9 +2718,10 @@
                 </ControlTemplate>
             </GridSplitter.Template>
         </GridSplitter>
-        <Border x:Name="RightPanel" Grid.Column="2" Background="{DynamicResource SideRightBg}"
-                BorderBrush="{DynamicResource Divider}" BorderThickness="1,0,0,0">
-            <Grid Margin="16,16,16,14">
+        <Border x:Name="RightPanel" Grid.Column="2" Margin="4,8,8,8" CornerRadius="16"
+                Background="{DynamicResource SideRightBg}"
+                BorderBrush="{DynamicResource LiquidGlassStroke}" BorderThickness="1">
+            <Grid Margin="14,14,14,12">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="Auto"/>
@@ -2997,7 +3003,7 @@
                 <Border Background="{DynamicResource DialogBg}" CornerRadius="16"
                         Effect="{StaticResource FloatShadow}" IsHitTestVisible="False"/>
                 <Border x:Name="ThemeDialogCard" Background="{DynamicResource DialogBg}"
-                        BorderBrush="{DynamicResource HairlineStrong}"
+                        BorderBrush="{DynamicResource LiquidGlassStroke}"
                         BorderThickness="1" CornerRadius="16" Padding="30,24" Width="690">
                 <StackPanel>
                     <TextBlock Text="选择主题与外观风格" FontSize="21" FontWeight="Bold"
