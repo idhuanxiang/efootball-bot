@@ -7,7 +7,9 @@
 ![runtime](https://img.shields.io/badge/.NET-10%20%E8%87%AA%E5%B8%A6%E8%BF%90%E8%A1%8C%E6%97%B6-512bd4)
 ![license](https://img.shields.io/badge/license-%E5%85%8D%E8%B4%B9%E4%B8%AA%E4%BA%BA%E4%BD%BF%E7%94%A8-lightgrey)
 
-> ⚠️ **免责声明**：本项目是非官方的个人学习项目，与 KONAMI 及 eFootball 官方**无任何关联**。使用自动化工具存在**账号被封禁的风险，后果完全由使用者自负**；本项目**完全免费**，禁止售卖与付费分发。
+**[使用说明](README.md)**　·　**[法律与隐私](LEGAL.md)**　·　**[网站版](legal/index.html)**
+
+> ⚠️ **免责声明**：本项目是非官方的个人学习项目，与 KONAMI 及 eFootball 官方**无任何关联**。使用自动化工具存在**账号被封禁的风险，后果完全由使用者自负**；本项目**完全免费**，禁止售卖与付费分发。完整条款见 **[LEGAL.md](LEGAL.md)**（与 [DISCLAIMER.md](DISCLAIMER.md) 同源）。
 
 
 ---
