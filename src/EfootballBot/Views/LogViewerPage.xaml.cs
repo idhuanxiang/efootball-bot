@@ -22,6 +22,7 @@ public partial class LogViewerPage : UserControl
 {
     private readonly LogViewerViewModel _vm = new();
     private bool _applyingConfig;
+    private bool _refreshingLogList;
 
     /// <summary>写一条 GUI 日志（文件 + 运行日志 / 首页事件）。</summary>
     public Action<string, LogLevel>? LogMessage { get; set; }
@@ -51,21 +52,26 @@ public partial class LogViewerPage : UserControl
 
     public void RefreshLogFileList()
     {
+        // 目录扫描/文件状态查询放到后台，避免日志文件多时卡住 UI 线程
+        if (_refreshingLogList) return;
+        _refreshingLogList = true;
+        _ = RefreshLogFileListAsync();
+    }
+
+    private async Task RefreshLogFileListAsync()
+    {
         try
         {
             CmbLogFiles.Items.Clear();
-            if (!Directory.Exists(FileLogger.LogDir))
+            string dir = FileLogger.LogDir;
+            var files = await Task.Run(() => ScanLogFiles(dir));
+
+            if (files is null)
             {
                 LogFileStatus.Text = "日志目录不存在（尚未产生日志）";
                 LogFileContent.Items.Clear();
                 return;
             }
-            var files = new[] { "*.yml", "*.log", "*.txt" }
-                .SelectMany(p => Directory.GetFiles(FileLogger.LogDir, p))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .Select(f => new FileInfo(f))
-                .OrderByDescending(f => f.CreationTime)
-                .ToList();
 
             if (files.Count == 0)
             {
@@ -100,6 +106,22 @@ public partial class LogViewerPage : UserControl
         {
             LogMessage?.Invoke($"刷新日志列表失败：{ex.Message}", LogLevel.Error);
         }
+        finally
+        {
+            _refreshingLogList = false;
+        }
+    }
+
+    private static List<(string Name, string FullName, long Length)>? ScanLogFiles(string dir)
+    {
+        if (!Directory.Exists(dir)) return null;
+        return new[] { "*.yml", "*.log", "*.txt" }
+            .SelectMany(p => Directory.GetFiles(dir, p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Select(f => new FileInfo(f))
+            .OrderByDescending(f => f.CreationTime)
+            .Select(f => (f.Name, f.FullName, f.Length))
+            .ToList();
     }
 
     private void CmbLogFiles_SelectionChanged(object sender, SelectionChangedEventArgs e)
