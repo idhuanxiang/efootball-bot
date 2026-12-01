@@ -128,13 +128,15 @@ public static class EngineServices
         => $"{cfg.OcrEngine}|{cfg.OcrPerf.DetLimitSideLength}|{cfg.OcrPerf.LineReread}|" +
            $"{cfg.UnlimitedOcr.Endpoint}|{cfg.UnlimitedOcr.Model}|{cfg.UnlimitedOcr.Prompt}|{cfg.UnlimitedOcr.TimeoutSeconds}|" +
            $"{cfg.VisionSidecar.ExePath}|{cfg.VisionSidecar.ModelsDir}|{cfg.VisionSidecar.Verbose}|" +
-           $"{cfg.VisionSidecar.Enabled}";
+           // 侧车推理后端（cpu/auto/dml）进指纹：改了它必须重建引擎，否则新 OCR 实例会沿用
+           // 上次的侧车进程（旧 EP）直到进程退出，用户以为切换生效、实际没变。
+           $"{cfg.VisionSidecar.Enabled}|{cfg.VisionSidecar.Ep}";
 
     private static string PerceptionKey(AppConfig cfg)
         => $"{cfg.Yolo.Enabled}|{cfg.Yolo.ScoreThreshold:F3}|{cfg.Yolo.NmsIou:F3}|" +
            $"{cfg.Yolo.ClassifyScore:F3}|{cfg.Inference.PreferredProvider}|" +
            $"{cfg.VisionSidecar.Enabled}|{cfg.VisionSidecar.UseForYolo}|" +
-           $"{cfg.VisionSidecar.ExePath}|{cfg.VisionSidecar.ModelsDir}";
+           $"{cfg.VisionSidecar.ExePath}|{cfg.VisionSidecar.ModelsDir}|{cfg.VisionSidecar.Ep}";
 
     /// <summary>把配置里的性能档翻译成 OcrTuning（全关时返回 Off，与历史行为逐字节一致）。</summary>
     private static OcrTuning BuildTuning(AppConfig cfg)
