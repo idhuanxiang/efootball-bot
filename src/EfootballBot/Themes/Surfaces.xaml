@@ -17,7 +17,7 @@
         <Setter Property="Background" Value="{DynamicResource LiquidGlassFill}"/>
         <Setter Property="BorderBrush" Value="{DynamicResource LiquidGlassStroke}"/>
         <Setter Property="BorderThickness" Value="1"/>
-        <Setter Property="CornerRadius" Value="14"/>
+        <Setter Property="CornerRadius" Value="{StaticResource RadiusLG}"/>
         <Setter Property="Padding" Value="16,15"/>
         <Setter Property="Margin" Value="0,0,0,12"/>
         <Style.Triggers>
@@ -31,7 +31,7 @@
         <Setter Property="Background" Value="{DynamicResource InsetBg}"/>
         <Setter Property="BorderBrush" Value="{DynamicResource CardBorder}"/>
         <Setter Property="BorderThickness" Value="1"/>
-        <Setter Property="CornerRadius" Value="10"/>
+        <Setter Property="CornerRadius" Value="{StaticResource RadiusMD}"/>
         <Setter Property="Padding" Value="14,12"/>
     </Style>
 
@@ -133,7 +133,7 @@
         <Setter Property="Background" Value="{DynamicResource ChipFill}"/>
         <Setter Property="BorderBrush" Value="{DynamicResource ChipStroke}"/>
         <Setter Property="BorderThickness" Value="1"/>
-        <Setter Property="CornerRadius" Value="6"/>
+        <Setter Property="CornerRadius" Value="{StaticResource RadiusSM}"/>
         <Setter Property="Padding" Value="9,4"/>
         <Setter Property="VerticalAlignment" Value="Center"/>
     </Style>

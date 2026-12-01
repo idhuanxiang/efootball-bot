@@ -1,4 +1,7 @@
 using System.Collections.ObjectModel;
+using System.Diagnostics;
+using System.Net.Sockets;
+using EfootballBot.Shell;
 using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
@@ -137,7 +140,7 @@ public partial class MainWindow
     /// </summary>
     private void CheckSectionCoverage()
     {
-        if (NetworkPanel?.Content is not Panel content) return;
+        if (NetworkPanel?.RootScroll.Content is not Panel content) return;
         var covered = new HashSet<int>();
         foreach (var tab in new[] { NetTabPing, NetTabMonitor, NetTabLine })
         {
@@ -467,6 +470,43 @@ public partial class MainWindow
     }
 
     /// <summary>打开内核自带面板（可视化测速 / 镜像开关），与本页共用同一份 hosts 与配置。</summary>
+    private async void BtnNetOvRefresh_Click(object sender, RoutedEventArgs e)
+    {
+        BtnNetOvRefresh.IsEnabled = false;
+        TxtNetOvGame.Text = "测速中…";
+        TxtNetOvGh.Text = "测速中…";
+        TxtNetOvUpd.Text = "测速中…";
+        try
+        {
+            static async Task<string> ProbeTcp(string host, int port)
+            {
+                try
+                {
+                    var sw = Stopwatch.StartNew();
+                    using var tcp = new TcpClient();
+                    using var cts = new CancellationTokenSource(3000);
+                    await tcp.ConnectAsync(host, port, cts.Token);
+                    sw.Stop();
+                    return $"{sw.ElapsedMilliseconds} ms";
+                }
+                catch { return "超时"; }
+            }
+            var tGame = ProbeTcp("api.github.com", 443);
+            var tGh = ProbeTcp("github.com", 443);
+            var tUpd = ProbeTcp("objects.githubusercontent.com", 443);
+            await Task.WhenAll(tGame, tGh, tUpd);
+            TxtNetOvGame.Text = $"网络通道 {tGame.Result}";
+            TxtNetOvGh.Text = $"GitHub {tGh.Result}";
+            TxtNetOvUpd.Text = $"更新源 {tUpd.Result}";
+        }
+        finally
+        {
+            BtnNetOvRefresh.IsEnabled = true;
+        }
+    }
+
+    private void BtnNetOvGoGh_Click(object sender, RoutedEventArgs e) => NavigateTo(NavMode.GitHub);
+
     private void BtnFastGithubPanel_Click(object sender, System.Windows.RoutedEventArgs e)
     {
         if (!FastGithubKernel.IsInstalled)

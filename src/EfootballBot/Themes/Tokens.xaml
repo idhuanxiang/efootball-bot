@@ -208,4 +208,15 @@
                 ImageSource="pack://application:,,,/Assets/dither-noise.png"
                 TileMode="Tile" Viewport="0,0,128,128" ViewportUnits="Absolute"
                 Stretch="None" AlignmentX="Left" AlignmentY="Top"/>
+
+    <!-- ===== 间距与圆角 Token ===== -->
+    <sys:Double x:Key="SpaceXS">4</sys:Double>
+    <sys:Double x:Key="SpaceSM">8</sys:Double>
+    <sys:Double x:Key="SpaceMD">12</sys:Double>
+    <sys:Double x:Key="SpaceLG">16</sys:Double>
+    <sys:Double x:Key="SpaceXL">24</sys:Double>
+    <CornerRadius x:Key="RadiusSM">6</CornerRadius>
+    <CornerRadius x:Key="RadiusMD">10</CornerRadius>
+    <CornerRadius x:Key="RadiusLG">14</CornerRadius>
+    <CornerRadius x:Key="RadiusPill">17</CornerRadius>
 </ResourceDictionary>

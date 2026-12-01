@@ -237,6 +237,8 @@ public partial class MainWindow
     /// <summary>设置页二级页签：恢复上一次选中的设置页签内容，开发者模式只显示开发者内容。</summary>
     private void ApplySettingsTabs()
     {
+        if (SettingsSearchHost is not null)
+            SettingsSearchHost.Visibility = _devMode ? Visibility.Collapsed : Visibility.Visible;
         if (_devMode)
         {
             SetTabImportant.Visibility = Visibility.Collapsed;

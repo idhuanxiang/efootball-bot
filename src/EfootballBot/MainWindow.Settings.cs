@@ -212,9 +212,9 @@ public partial class MainWindow
     /// </summary>
     private void RefreshParkSidecarHint()
     {
-        if (TxtParkSidecarHint is null || ChkBackgroundParking is null || ChkVisionSidecar is null) return;
+        if (BannerSidecarParkConflict is null || ChkBackgroundParking is null || ChkVisionSidecar is null) return;
         bool both = ChkBackgroundParking.IsChecked == true && ChkVisionSidecar.IsChecked == true;
-        TxtParkSidecarHint.Visibility = both ? Visibility.Visible : Visibility.Collapsed;
+        BannerSidecarParkConflict.Visibility = both ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void ChkBackgroundParking_Changed(object sender, RoutedEventArgs e)
@@ -251,6 +251,7 @@ public partial class MainWindow
 
         // 画面捕获方式（0=WGC 默认 / 1=DXGI 桌面复制）
         CmbCaptureMode.SelectedIndex = _cfg.CaptureMode == EfootballBot.Core.Config.CaptureMode.Dxgi ? 1 : 0;
+        ChkPageTransition.IsChecked = _cfg.Appearance.PageTransition;
 
         // OCR 引擎（下拉项：0=SimdPaddle 默认 / 1=RapidV6 / 2=Unlimited-OCR 外部服务 / 3=Rust sidecar；
         // 旧配置 Windows 值已删引擎，一并落 SimdPaddle）
@@ -318,20 +319,20 @@ public partial class MainWindow
         ChkOnlyKeyMatches.IsChecked = _cfg.MyLeague.OnlyKeyMatches;
 
         // 场次计数停止（0=无限；预设 1/3/5/10/20，其他值进自定义输入框）
-        LoadStopAfterUi(CmbStopAfterMatches, TxtStopAfterMatches, _cfg.MyLeague.StopAfterMatches);
-        LoadStopAfterUi(CmbStopAfterKeyMatches, TxtStopAfterKeyMatches, _cfg.MyLeague.StopAfterKeyMatches);
+        StopMyLeagueMatches.Value = _cfg.MyLeague.StopAfterMatches;
+        StopMyLeagueKeyMatches.Value = _cfg.MyLeague.StopAfterKeyMatches;
 
         // 周活动（国际服）：赛事等级默认传奇（索引 6）；场次停止同款档位；全部完成后接力
         int weeklyLevelIdx = Array.IndexOf(MyLeagueDifficulties, _cfg.Weekly.EventLevel);
         CmbWeeklyLevel.SelectedIndex = weeklyLevelIdx >= 0 ? weeklyLevelIdx : 6;
-        LoadStopAfterUi(CmbWeeklyStopAfter, TxtWeeklyStopAfter, _cfg.Weekly.StopAfterMatches);
+        StopWeeklyMatches.Value = _cfg.Weekly.StopAfterMatches;
         int weeklyAfterIdx = Array.IndexOf(WeeklyAfterModules, _cfg.Weekly.AfterCompleteModule);
         CmbWeeklyAfter.SelectedIndex = weeklyAfterIdx >= 0 ? weeklyAfterIdx : 0;
 
         // AI天梯联赛（国际服）：达到组别停止（索引 0=不启用，1~10 对应 组别10~组别1）+ 场次停止
         int aiDiv = _cfg.AiLadder.StopAtDivision;
         CmbAiStopAtDivision.SelectedIndex = aiDiv is >= 1 and <= 10 ? 11 - aiDiv : 0;
-        LoadStopAfterUi(CmbAiStopAfterMatches, TxtAiStopAfterMatches, _cfg.AiLadder.StopAfterMatches);
+        StopAiMatches.Value = _cfg.AiLadder.StopAfterMatches;
         TxtAiStopAtRating.Text = _cfg.AiLadder.StopAtRating > 0 ? _cfg.AiLadder.StopAtRating.ToString() : "0";
 
         // 种马球员培训（购买）：两类买入数量 + 培训开关 + 技能卡消耗数量
@@ -485,6 +486,7 @@ public partial class MainWindow
         _cfg.CaptureMode = CmbCaptureMode.SelectedIndex == 1
             ? EfootballBot.Core.Config.CaptureMode.Dxgi
             : EfootballBot.Core.Config.CaptureMode.Wgc;
+        _cfg.Appearance.PageTransition = ChkPageTransition.IsChecked == true;
 
         // 下拉项 → 引擎（0=SimdPaddle 默认 / 1=RapidV6-small / 2=Unlimited-OCR 外部服务 / 3=Rust sidecar）
         _cfg.OcrEngine = CmbOcrEngine.SelectedIndex switch
@@ -543,13 +545,13 @@ public partial class MainWindow
         _cfg.MyLeague.AutoSwapMaxLevel = ChkAutoSwapMaxLevel.IsChecked == true;
         _cfg.MyLeague.AutoSwapEveryMatches = AutoSwapEveryValue(CmbAutoSwapEvery.SelectedIndex);
         _cfg.MyLeague.OnlyKeyMatches = ChkOnlyKeyMatches.IsChecked == true;
-        _cfg.MyLeague.StopAfterMatches = SaveStopAfterUi(CmbStopAfterMatches, TxtStopAfterMatches);
-        _cfg.MyLeague.StopAfterKeyMatches = SaveStopAfterUi(CmbStopAfterKeyMatches, TxtStopAfterKeyMatches);
+        _cfg.MyLeague.StopAfterMatches = StopMyLeagueMatches.Value;
+        _cfg.MyLeague.StopAfterKeyMatches = StopMyLeagueKeyMatches.Value;
 
         // 周活动（国际服）
         if (CmbWeeklyLevel.SelectedIndex >= 0)
             _cfg.Weekly.EventLevel = MyLeagueDifficulties[CmbWeeklyLevel.SelectedIndex];
-        _cfg.Weekly.StopAfterMatches = SaveStopAfterUi(CmbWeeklyStopAfter, TxtWeeklyStopAfter);
+        _cfg.Weekly.StopAfterMatches = StopWeeklyMatches.Value;
         _cfg.Weekly.AfterCompleteModule = WeeklyAfterModules[
             CmbWeeklyAfter.SelectedIndex >= 0 && CmbWeeklyAfter.SelectedIndex < WeeklyAfterModules.Length
                 ? CmbWeeklyAfter.SelectedIndex : 0];
@@ -558,7 +560,7 @@ public partial class MainWindow
         _cfg.AiLadder.StopAtDivision = CmbAiStopAtDivision.SelectedIndex is >= 1 and <= 10
             ? 11 - CmbAiStopAtDivision.SelectedIndex
             : 0;
-        _cfg.AiLadder.StopAfterMatches = SaveStopAfterUi(CmbAiStopAfterMatches, TxtAiStopAfterMatches);
+        _cfg.AiLadder.StopAfterMatches = StopAiMatches.Value;
         // 用户直接填数字：0=无限；非法输入（负/非数字）按 0 处理，避免误停
         _cfg.AiLadder.StopAtRating = int.TryParse(TxtAiStopAtRating.Text.Trim(), out int stopRating) && stopRating > 0
             ? stopRating : 0;

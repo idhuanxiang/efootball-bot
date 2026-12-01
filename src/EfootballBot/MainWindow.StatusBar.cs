@@ -15,21 +15,21 @@ public partial class MainWindow
     private void RefreshStatusBar()
     {
         if (StatusBar is null) return;
-        SbDotPad.Fill = _homeVm.PadOk ? BrushOk : BrushWarn;   // 缺驱动：开始挂机时自动安装，黄灯而非红灯
-        SbDotCapture.Fill = _homeVm.CaptureOk ? BrushOk : BrushBad;
-        SbDotOcr.Fill = _homeVm.OcrOk ? BrushOk : BrushBad;
-        SbDotGame.Fill = _homeVm.GameFound ? BrushOk : BrushIdle;
-        TxtStatusGame.Text = _homeVm.GameFound ? "游戏窗口" : "游戏窗口（未找到）";
+        StatusBar.SbDotPad.Fill = _homeVm.PadOk ? BrushOk : BrushWarn;   // 缺驱动：开始挂机时自动安装，黄灯而非红灯
+        StatusBar.SbDotCapture.Fill = _homeVm.CaptureOk ? BrushOk : BrushBad;
+        StatusBar.SbDotOcr.Fill = _homeVm.OcrOk ? BrushOk : BrushBad;
+        StatusBar.SbDotGame.Fill = _homeVm.GameFound ? BrushOk : BrushIdle;
+        StatusBar.TxtStatusGame.Text = _homeVm.GameFound ? "游戏窗口" : "游戏窗口（未找到）";
 
         var sch = _cfg?.Schedule;
         if (sch is null || !sch.Enabled)
         {
-            TxtStatusSchedule.Text = "作息调度：未启用";
+            StatusBar.TxtStatusSchedule.Text = "作息调度：未启用";
             return;
         }
         string done = FormatDur(Daily.GetDay(DateTime.Now).Seconds);
         string cap = sch.DailyCapHours > 0 ? $" / {sch.DailyCapHours:0.#} 小时" : "（不限）";
-        TxtStatusSchedule.Text = $"作息 {sch.StartTime}–{sch.EndTime} · 今日已挂机 {done}{cap}";
+        StatusBar.TxtStatusSchedule.Text = $"作息 {sch.StartTime}–{sch.EndTime} · 今日已挂机 {done}{cap}";
     }
 
     /// <summary>点击状态栏环境区：等同左栏「重新检测」。</summary>

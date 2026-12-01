@@ -1,0 +1,141 @@
+<UserControl x:Class="EfootballBot.Views.GitHubPage"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:views="clr-namespace:EfootballBot.Views">
+    <ScrollViewer x:Name="RootScroll" x:FieldModifier="internal" Style="{StaticResource PageScroll}">
+                <StackPanel Margin="0,2,0,0">
+
+                    <!-- ===== 第 0 段：访问加速 + 下载加速 ===== -->
+                    <StackPanel>
+
+                        <!-- 访问加速（FastGithub 内核：hosts 择优直连） -->
+                        <Border Style="{StaticResource Card}" Margin="0,0,0,12">
+                            <StackPanel>
+                                <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                                    <Rectangle Style="{StaticResource CardTitleBar}"/>
+                                    <TextBlock Style="{StaticResource H2}">GitHub 访问加速</TextBlock>
+                                    <Ellipse x:Name="DotFastGithub" x:FieldModifier="internal" Width="8" Height="8" Margin="12,0,6,0"
+                                             VerticalAlignment="Center" Fill="{DynamicResource EnvDotIdle}"/>
+                                    <TextBlock x:Name="TxtFastGithubState" x:FieldModifier="internal" Text="内核未下载" FontSize="{StaticResource FontSize12}"
+                                               VerticalAlignment="Center" Foreground="{DynamicResource TextSecondary}"/>
+                                </StackPanel>
+                                <Grid Margin="0,4,0,0" MaxWidth="640" HorizontalAlignment="Left">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                    </Grid.RowDefinitions>
+                                    <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
+                                    <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="把 github.com、api、raw、codeload 等 "/><Run Text="21 个域名指向实测最快边缘节点"/><Run Text="（TCP 初筛 + HTTPS 复验择优）：不改系统代理、不装证书，全程 HTTPS"/></TextBlock>
+                                    <Ellipse Grid.Row="1" Style="{StaticResource BulletDot}"/>
+                                    <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="内核来自开源项目 "/><Run Text="FastGithub"/><Run Text="（单文件 44 MB），首次使用下载一次；每次「一键加速」实测 21 个域名，约 20–60 秒"/></TextBlock>
+                                    <Ellipse Grid.Row="2" Style="{StaticResource BulletDot}"/>
+                                    <TextBlock Grid.Row="2" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="只改 hosts 的固定标记段，其它行原样保留；"/><Run Text="被其它加速器（Steam++ 等）占用的行会临时注释，点「停止还原」一起复原"/></TextBlock>
+                                </Grid>
+                                <WrapPanel Margin="0,10,0,0">
+                                    <Button x:Name="BtnFastGithubAction" x:FieldModifier="internal" Content="下载内核" Style="{StaticResource GhostBtn}"
+                                            Padding="14,7" Click="On_BtnFastGithubAction_Click"/>
+                                    <Button x:Name="BtnFastGithubPanel" x:FieldModifier="internal" Content="内核面板" Style="{StaticResource GhostBtn}"
+                                            Padding="14,7" Margin="10,0,0,0" Click="On_BtnFastGithubPanel_Click"
+                                            ToolTip="打开 FastGithub 自带界面（可视化测速 / 镜像开关 / 还原），与这里共用同一份 hosts 与配置"/>
+                                </WrapPanel>
+                                <TextBlock x:Name="TxtFastGithubStatus" x:FieldModifier="internal" FontSize="{StaticResource FontSize11_5}" Foreground="{DynamicResource TextSecondary}"
+                                           Margin="0,8,0,0" TextWrapping="Wrap"/>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- 下载加速（镜像链） -->
+                        <Border Style="{StaticResource Card}" Margin="0,0,0,12">
+                            <StackPanel>
+                                <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                                    <Rectangle Style="{StaticResource CardTitleBar}"/>
+                                    <TextBlock Style="{StaticResource H2}">下载加速</TextBlock>
+                                </StackPanel>
+                                <Grid Margin="0,4,0,0" MaxWidth="640" HorizontalAlignment="Left">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                    </Grid.RowDefinitions>
+                                    <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
+                                    <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="镜像前缀套在原始链接前（Release / raw / archive 全适用），"/><Run Text="不依赖 hosts 是否已加速"/></TextBlock>
+                                    <Ellipse Grid.Row="1" Style="{StaticResource BulletDot}"/>
+                                    <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="本程序的更新下载与内核下载共用同一条镜像链："/><Run Text="默认镜像 → 其余预设 → GitHub 直连兜底"/><Run Text="，任一通道失败自动换下一个"/></TextBlock>
+                                </Grid>
+                                <WrapPanel Margin="0,10,0,0" VerticalAlignment="Center">
+                                    <ComboBox x:Name="CbFastGithubMirror" x:FieldModifier="internal" Width="240" Height="30" FontSize="{StaticResource FontSize12}"
+                                              IsEditable="True" IsTextSearchEnabled="False"
+                                              VerticalContentAlignment="Center"
+                                              ToolTip="镜像前缀（可下拉选预设，也可直接填任意 http(s) 反代前缀）"/>
+                                    <Button x:Name="BtnFastGithubMirrorProbe" x:FieldModifier="internal" Content="镜像测速" Style="{StaticResource GhostBtn}"
+                                            Padding="14,7" Margin="10,0,0,0" Click="On_BtnFastGithubMirrorProbe_Click"/>
+                                    <Button x:Name="BtnFastGithubMirrorApply" x:FieldModifier="internal" Content="设为默认" Style="{StaticResource GhostBtn}"
+                                            Padding="14,7" Margin="10,0,0,0" Click="On_BtnFastGithubMirrorApply_Click"/>
+                                </WrapPanel>
+                                <TextBlock x:Name="TxtFastGithubMirrorState" x:FieldModifier="internal" FontSize="{StaticResource FontSize11_5}" Foreground="{DynamicResource TextSecondary}"
+                                           Margin="0,8,0,0" TextWrapping="Wrap"/>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+
+                    <!-- ===== 第 1 段：域名测速 ===== -->
+                    <Border Style="{StaticResource Card}" Margin="0,0,0,12">
+                        <StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                                <Rectangle Style="{StaticResource CardTitleBar}"/>
+                                <TextBlock Style="{StaticResource H2}">GitHub 域名延迟</TextBlock>
+                            </StackPanel>
+                            <TextBlock FontSize="{StaticResource FontSize11_5}" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap"
+                                       Text="先看这张表：域名延迟都在 200ms 以上或大量无响应 = 该开加速了；加速后再测一遍对比。「内核测速」走 FastGithub 的 TCP+HTTPS 复验，比纯 ping 更接近真实可用性。"/>
+                            <WrapPanel Margin="0,10,0,0">
+                                <Button x:Name="BtnGithubMeasure" x:FieldModifier="internal" Content="测量 GitHub" Style="{StaticResource GhostBtn}"
+                                        Padding="14,7" Click="On_BtnGithubMeasure_Click"
+                                        ToolTip="本机 DNS 解析 + TCP 443 直连测速（不依赖内核）"/>
+                                <Button x:Name="BtnGithubCancel" x:FieldModifier="internal" Content="取消" Style="{StaticResource GhostBtn}"
+                                        Padding="14,7" Margin="10,0,0,0" Click="On_BtnMeasureCancel_Click" IsEnabled="False"/>
+                                <Button x:Name="BtnFastGithubProbe" x:FieldModifier="internal" Content="内核测速" Style="{StaticResource GhostBtn}"
+                                        Padding="14,7" Margin="10,0,0,0" Click="On_BtnFastGithubProbe_Click"
+                                        ToolTip="调用 FastGithub --selftest：TCP 初筛 + HTTPS 复验，只测速不改 hosts"/>
+                                <TextBlock x:Name="TxtGithubSummary" x:FieldModifier="internal" FontSize="{StaticResource FontSize11_5}" Foreground="{DynamicResource TextMuted}"
+                                           VerticalAlignment="Center" Margin="14,0,0,0"
+                                           TextWrapping="Wrap" MaxWidth="380"/>
+                            </WrapPanel>
+                            <ListView x:Name="LvGithub" x:FieldModifier="internal" Height="236" FontSize="{StaticResource FontSize12_5}" Margin="0,8,0,0"
+                                      Background="Transparent" BorderThickness="0"
+                                      Foreground="{DynamicResource TextPrimary}"
+                                      ItemContainerStyle="{StaticResource NetRowStyle}"
+                                      ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                      ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                                      SelectionMode="Single">
+                                <ListView.View>
+                                    <GridView ColumnHeaderContainerStyle="{StaticResource NetHeaderStyle}">
+                                        <GridViewColumn Header="域名" Width="190" DisplayMemberBinding="{Binding Label}"/>
+                                        <GridViewColumn Header="IP" Width="115" DisplayMemberBinding="{Binding Ip}"/>
+                                        <GridViewColumn Header="延迟" Width="95">
+                                            <GridViewColumn.CellTemplate>
+                                                <DataTemplate>
+                                                    <StackPanel Orientation="Horizontal">
+                                                        <Ellipse Width="7" Height="7" VerticalAlignment="Center" Margin="0,0,5,0"
+                                                                 Fill="{Binding DotBrush}"/>
+                                                        <TextBlock Text="{Binding DelayText}" VerticalAlignment="Center"/>
+                                                    </StackPanel>
+                                                </DataTemplate>
+                                            </GridViewColumn.CellTemplate>
+                                        </GridViewColumn>
+                                        <GridViewColumn Header="状态" Width="70" DisplayMemberBinding="{Binding StateText}"/>
+                                    </GridView>
+                                </ListView.View>
+                            </ListView>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            
+    </ScrollViewer>
+</UserControl>

@@ -38,8 +38,8 @@
 | `Themes/Surfaces.xaml` | 容器与文字：Card / Inset / Hairline / Chip / 全部 TextBlock 样式 | 改字号阶梯、加一种文字样式 |
 | `Themes/Controls.xaml` | 交互控件：按钮 / 页签 / 勾选 / 输入框 / 下拉 / 滚动条 / 进度条 / ToolTip | **改控件观感** |
 | `Themes/Templates.xaml` | 页面级局部样式：上栏页签 TopNavTab、横幅按钮 BannerBtn、网络表格行 NetRowStyle… | 改某个局部元素 |
-| `MainWindow.xaml` | 外壳：顶栏 / 左栏导航 / 右栏实时辅助 / 中栏容器（3.3k 行，内容页正在陆续搬出） | 改外壳布局 |
-| `Views/*.xaml` | 独立页面（UserControl），自带 code-behind | **加/改一个页面** |
+| `MainWindow.xaml` | 外壳：顶栏 / 左栏导航 / 右栏实时辅助 / 中栏容器（已精简至 ~1.28k 行，业务页已全部拆出） | 改外壳布局 |
+| `Views/*.xaml` / `Views/Shell/*.xaml` | 独立页面与外壳组件（UserControl）及复用控件（`StopConditionEditor` / `CommandPaletteOverlay`） | **加/改一个页面或组件** |
 | `MainWindow.Shell.cs` | **路由表**：一个页面在壳里的全部接线，一行数据 | **加一个页面 / 改导航** |
 | `Core/UI/ThemePalette.cs` | 6 张 token 表（2 世界 × 3 亮度）+ 世界维度派生（`ApplyWorldTokens`） | **改配色 / 加 token** |
 | `Core/UI/ThemeManager.cs` | 应用 (主题, 世界)：写 token、重建渐变/投影/噪点、窗口材质与不透明度、完整性自检 | 加一个世界才动 |

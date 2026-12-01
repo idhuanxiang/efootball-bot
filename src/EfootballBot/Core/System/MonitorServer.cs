@@ -178,6 +178,9 @@ public sealed class MonitorServer : IDisposable
                 case "/assets/monitor.css":
                     await AssetAsync(ctx, "monitor.css", "text/css; charset=utf-8");
                     return;
+                case "/assets/theme.css":
+                    await WriteAsync(ctx, 200, "text/css; charset=utf-8", BuildThemeCss());
+                    return;
                 case "/assets/monitor.js":
                     await AssetAsync(ctx, "monitor.js", "application/javascript; charset=utf-8");
                     return;
@@ -429,6 +432,26 @@ public sealed class MonitorServer : IDisposable
             if (t.Trim('"') == target) return true;
         }
         return false;
+    }
+
+    private static string BuildThemeCss()
+    {
+        var p = EfootballBot.Core.UI.ThemePalette.For(EfootballBot.Core.UI.ThemeManager.ActiveTheme);
+        static string Hex(IReadOnlyDictionary<string, string> d, string key, string fallback)
+        {
+            if (!d.TryGetValue(key, out var v) || string.IsNullOrEmpty(v)) return fallback;
+            return v.Length == 9 && v[0] == '#' ? "#" + v[3..] : v;
+        }
+        string bg = Hex(p, "WindowBg", "#0C1015");
+        string card = Hex(p, "DialogBg", "#151B23");
+        string tx = Hex(p, "TextPrimary", "#ECF1F7");
+        string tx2 = Hex(p, "TextSecondary", "#A6B1C0");
+        string tx3 = Hex(p, "TextMuted", "#6C7686");
+        string acc = Hex(p, "Accent", "#0FA968");
+        string glow = Hex(p, "AccentGlow", "#35D392");
+        string warn = Hex(p, "Warning", "#F2B13E");
+        string danger = Hex(p, "Danger", "#E5484D");
+        return $":root{{--bg:{bg};--card:{card};--tx:{tx};--tx2:{tx2};--tx3:{tx3};--accent:{acc};--glow:{glow};--warn:{warn};--danger:{danger};}}";
     }
 
     private static async Task WriteAsync(HttpListenerContext ctx, int code, string contentType, string body)

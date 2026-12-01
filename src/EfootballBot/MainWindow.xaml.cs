@@ -105,6 +105,7 @@ public partial class MainWindow
         };
 
         LoadConfigToUi();
+        RefreshAllPresetCombos();
         InitGameMute(); // 各模块页的「挂机时静音游戏」开关回填 + 巡检计时器
         // 启动默认页固定为「更新」：在窗口显示前完成切换，避免先闪一下游戏模块。
         NavigateTo(NavMode.Home);
@@ -643,6 +644,7 @@ public partial class MainWindow
         _activeMode = "";
         RefreshRunButtons();
         RbIntl.IsEnabled = true;
+        _runState.Reset();
         _statsTimer.Stop();
         ApplyStatsLayoutForMode(); // 停止后按「未启动」隐藏全部统计框
         EndDailySession();         // 会话结束：今日汇总立即落盘
@@ -652,6 +654,7 @@ public partial class MainWindow
     {
         var s = _workerHost?.LastStats;
         if (s is null) return;
+        _runState.UpdateStats(s, DateTime.Now);
         if (!string.IsNullOrEmpty(s.ActiveMode) && s.ActiveMode != _activeMode)
             _activeMode = s.ActiveMode;
         StMatches.Text = s.MatchesDone.ToString();

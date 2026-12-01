@@ -6,7 +6,21 @@
          ================================================================== -->
 
     <!-- ============ 左栏模块选择（WorkBuddy 风格：规整小圆角矩形 + 左侧细指示条） ============ -->
+    <!-- 统一键盘焦点环（Tab 导航可见，不与卡片边框混为一谈） -->
+    <Style x:Key="AppFocusVisual">
+        <Setter Property="Control.Template">
+            <Setter.Value>
+                <ControlTemplate>
+                    <Rectangle Margin="-2" RadiusX="8" RadiusY="8"
+                               Stroke="{DynamicResource AccentBorderStrong}" StrokeThickness="2"
+                               IsHitTestVisible="False"/>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
     <Style x:Key="ModuleRadio" TargetType="RadioButton">
+        <Setter Property="FocusVisualStyle" Value="{StaticResource AppFocusVisual}"/>
         <Setter Property="Margin" Value="0,0,0,5"/>
         <Setter Property="Foreground" Value="{DynamicResource TextSecondary}"/>
         <Setter Property="FontSize" Value="13.5"/>
@@ -56,6 +70,7 @@
 
     <!-- ============ 左栏工具导航（WorkBuddy 风格：规整小圆角 + 左侧细指示条） ============ -->
     <Style x:Key="NavToolBtn" TargetType="Button">
+        <Setter Property="FocusVisualStyle" Value="{StaticResource AppFocusVisual}"/>
         <Setter Property="Background" Value="Transparent"/>
         <Setter Property="Foreground" Value="{DynamicResource TextSecondary}"/>
         <Setter Property="BorderThickness" Value="0"/>
@@ -103,6 +118,7 @@
     <!-- ============ 主按钮（一屏一个）：通透半透明玻璃渐变 + 主题色高光描边 + 顶部细高光 + 纯白清晰文字，
          与底色融为一体又明显区分于普通 GhostBtn ============ -->
     <Style x:Key="PrimaryBtn" TargetType="Button">
+        <Setter Property="FocusVisualStyle" Value="{StaticResource AppFocusVisual}"/>
         <Setter Property="Background" Value="{DynamicResource PrimaryBtnFill}"/>
         <Setter Property="Foreground" Value="{DynamicResource TextOnPrimary}"/>
         <Setter Property="BorderBrush" Value="{DynamicResource PrimaryBtnStroke}"/>
@@ -170,6 +186,7 @@
 
     <!-- ============ 危险操作（描边版）：默认低饱和，悬停才泛红 ============ -->
     <Style x:Key="DangerOutlineBtn" TargetType="Button">
+        <Setter Property="FocusVisualStyle" Value="{StaticResource AppFocusVisual}"/>
         <Setter Property="Background" Value="Transparent"/>
         <Setter Property="Foreground" Value="{DynamicResource DangerText}"/>
         <Setter Property="BorderBrush" Value="{DynamicResource DangerBorder}"/>
@@ -212,6 +229,7 @@
 
     <!-- ============ 文字按钮：最低视觉等级（单步调试等辅助操作） ============ -->
     <Style x:Key="LinkBtn" TargetType="Button">
+        <Setter Property="FocusVisualStyle" Value="{StaticResource AppFocusVisual}"/>
         <Setter Property="Background" Value="Transparent"/>
         <Setter Property="Foreground" Value="{DynamicResource TextMuted}"/>
         <Setter Property="BorderThickness" Value="0"/>
@@ -241,6 +259,7 @@
 
     <!-- ============ 幽灵按钮（透明底，hover 浮现） ============ -->
     <Style x:Key="GhostBtn" TargetType="Button">
+        <Setter Property="FocusVisualStyle" Value="{StaticResource AppFocusVisual}"/>
         <Setter Property="Background" Value="{DynamicResource ControlFill}"/>
         <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
         <Setter Property="BorderBrush" Value="{DynamicResource ControlStroke}"/>
@@ -284,6 +303,7 @@
 
     <!-- ============ 复选框：默认=小型胶囊开关（开=主题绿+圆点右移）；CheckTick=方框对勾 ============ -->
     <Style x:Key="CheckTick" TargetType="CheckBox">
+        <Setter Property="FocusVisualStyle" Value="{StaticResource AppFocusVisual}"/>
         <Setter Property="Foreground" Value="{DynamicResource TextSecondary}"/>
         <Setter Property="FontSize" Value="12.5"/>
         <Setter Property="Cursor" Value="Hand"/>
@@ -371,6 +391,7 @@
 
     <!-- ============ 文本框（圆角 + 悬停与聚焦亮边） ============ -->
     <Style TargetType="TextBox">
+        <Setter Property="FocusVisualStyle" Value="{StaticResource AppFocusVisual}"/>
         <Setter Property="Background" Value="{DynamicResource InputBg}"/>
         <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
         <Setter Property="BorderBrush" Value="{DynamicResource InputBorder}"/>
@@ -408,6 +429,7 @@
 
     <!-- ============ 下拉框 ============ -->
     <Style TargetType="ComboBox">
+        <Setter Property="FocusVisualStyle" Value="{StaticResource AppFocusVisual}"/>
         <Setter Property="Background" Value="{DynamicResource ComboBg}"/>
         <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
         <Setter Property="BorderBrush" Value="{DynamicResource InputBorder}"/>
@@ -536,6 +558,7 @@
         <Setter Property="HorizontalAlignment" Value="Center"/>
     </Style>
     <Style x:Key="SegTab" TargetType="RadioButton">
+        <Setter Property="FocusVisualStyle" Value="{StaticResource AppFocusVisual}"/>
         <Setter Property="Foreground" Value="{DynamicResource SegTabFg}"/>
         <Setter Property="FontSize" Value="14"/>
         <Setter Property="FontWeight" Value="SemiBold"/>
@@ -581,6 +604,7 @@
 
     <!-- 顶部功能分类页签：次于顶栏导航一级的紧凑页签 -->
     <Style x:Key="SubTab" TargetType="RadioButton">
+        <Setter Property="FocusVisualStyle" Value="{StaticResource AppFocusVisual}"/>
         <Setter Property="Foreground" Value="{DynamicResource SegTabFg}"/>
         <Setter Property="FontSize" Value="13"/>
         <Setter Property="FontWeight" Value="Medium"/>

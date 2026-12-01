@@ -165,7 +165,15 @@ public partial class MainWindow
     /// <summary>只显示某个工具页滚动内容里的第 idx 段。</summary>
     private void ShowSection(string panelName, int idx)
     {
-        if (FindName(panelName) is not ScrollViewer sv || sv.Content is not Panel content) return;
+        ScrollViewer? sv = panelName switch
+        {
+            "FeedbackPanel" => FeedbackPanel.RootScroll,
+            "GitHubPanel" => GitHubPanel.RootScroll,
+            "UpdatePanel" => UpdatePanel.RootScroll,
+            "NetworkPanel" => NetworkPanel.RootScroll,
+            _ => FindName(panelName) as ScrollViewer,
+        };
+        if (sv is null || sv.Content is not Panel content) return;
         if (idx < 0 || idx >= content.Children.Count) return;
         for (var k = 0; k < content.Children.Count; k++)
             content.Children[k].Visibility = k == idx ? Visibility.Visible : Visibility.Collapsed;
@@ -404,6 +412,18 @@ public partial class MainWindow
 
     protected override void OnPreviewKeyDown(KeyEventArgs e)
     {
+        if (e.Key == Key.K && Keyboard.Modifiers == ModifierKeys.Control)
+        {
+            OpenCommandPalette();
+            e.Handled = true;
+            return;
+        }
+        if (e.Key == Key.Escape && CommandPalette is { IsOpen: true })
+        {
+            CommandPalette.Close();
+            e.Handled = true;
+            return;
+        }
         if (e.Key == Key.Escape && ThemeOverlay.Visibility == Visibility.Visible)
         {
             CancelThemeOverlay();
@@ -620,16 +640,49 @@ public partial class MainWindow
         RightRail.Visibility = Visibility.Collapsed;
     }
 
+    private bool _userPinnedRightPanel;
+    private bool _autoCollapsedRightPanel;
+
     private void BtnRightCollapse_Click(object sender, RoutedEventArgs e)
     {
         _rightUserCollapsed = true;
+        _userPinnedRightPanel = false;
+        _autoCollapsedRightPanel = false;
         SetRightPanelCollapsed(true);
     }
 
     private void BtnRightExpand_Click(object sender, RoutedEventArgs e)
     {
         _rightUserCollapsed = false;
+        _userPinnedRightPanel = ActualWidth < 1120;
+        _autoCollapsedRightPanel = false;
         SetRightPanelCollapsed(false);
+    }
+
+    private void RightDrawerTab_Checked(object sender, RoutedEventArgs e)
+    {
+        if (!IsLoaded || sender is not RadioButton { Tag: string tag }) return;
+        if (RightPreviewHeader is null || PreviewFrame is null || RightStatsBox is null || LogCard is null) return;
+        bool all = tag == "All";
+        RightPreviewHeader.Visibility = (all || tag == "Preview") ? Visibility.Visible : Visibility.Collapsed;
+        PreviewFrame.Visibility = (all || tag == "Preview") ? Visibility.Visible : Visibility.Collapsed;
+        RightStatsBox.Visibility = (all || tag == "Stats") ? Visibility.Visible : Visibility.Collapsed;
+        LogCard.Visibility = (all || tag == "Log") ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void MainWindow_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (!IsLoaded || _currentNav == NavMode.Home) return;
+        if (e.NewSize.Width < 1120 && !_rightUserCollapsed && !_userPinnedRightPanel && RightRail.Visibility != Visibility.Visible)
+        {
+            _autoCollapsedRightPanel = true;
+            SetRightPanelCollapsed(true);
+        }
+        else if (e.NewSize.Width >= 1120 && _autoCollapsedRightPanel)
+        {
+            _autoCollapsedRightPanel = false;
+            if (!_rightUserCollapsed) SetRightPanelCollapsed(false);
+        }
     }
 
 

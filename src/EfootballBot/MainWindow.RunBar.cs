@@ -5,6 +5,7 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Media;
 using EfootballBot.Core;
 using EfootballBot.Core.Bot.Modules;
+using EfootballBot.ViewModels;
 
 // ===========================================================================
 // 全局运行条（RunBar）：胶囊形，嵌在顶栏中部空白处；挂机运行期间出现，任何页面都能看到状态并控制。
@@ -20,6 +21,8 @@ namespace EfootballBot;
 
 public partial class MainWindow
 {
+    private readonly RunStateViewModel _runState = new();
+
     /// <summary>刷新运行条：随 RefreshRunButtons / UpdateStats 调用，幂等。</summary>
     private void RefreshRunBar()
     {
@@ -27,38 +30,25 @@ public partial class MainWindow
 
         bool running = _workerHost is { ScenarioRunning: true };
         bool busy = _starting || _stopping || _manualStopBusy;
-        bool visible = running || _starting || _stopping;
-        RunBar.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
-        if (!visible) return;
+        _runState.UpdateLifecycle(running, _paused, _starting, _stopping, _activeMode);
+        _runState.UpdateStats(_workerHost?.LastStats, DateTime.Now);
 
-        // 状态文字 + 状态点颜色
-        string state;
-        string dotKey;
-        if (_stopping) { state = "停止中…"; dotKey = "Warning"; }
-        else if (_starting) { state = "启动中…"; dotKey = "Warning"; }
-        else if (_paused) { state = "已暂停"; dotKey = "Warning"; }
-        else { state = "运行中"; dotKey = "Success"; }
-        TxtRunBarState.Text = state;
-        RunBarDot.Fill = (Brush)FindResource(dotKey);
+        RunBar.Visibility = _runState.IsVisible ? Visibility.Visible : Visibility.Collapsed;
+        if (!_runState.IsVisible) return;
 
-        // 当前模式名（来自注册表；种马两个子模式共用一枚开始按钮，名称由注册表给出）
-        string modeName = string.IsNullOrEmpty(_activeMode)
-            ? "—"
-            : (BotModuleCatalog.Find(_activeMode)?.DisplayName ?? _activeMode);
-        TxtRunBarMode.Text = modeName;
-
-        // 已完成场次 / 运行时长：读 Worker 回报的统计快照
-        var s = _workerHost?.LastStats;
-        TxtRunBarMatches.Text = s is null ? "" : $"{s.MatchesDone} 场";
-        TxtRunBarElapsed.Text = s?.StartedAt is { } st ? (DateTime.Now - st).ToString(@"hh\:mm\:ss") : "";
+        RunBar.TxtRunBarState.Text = _runState.StateText;
+        RunBar.RunBarDot.Fill = (Brush)FindResource(_runState.DotKey);
+        RunBar.TxtRunBarMode.Text = _runState.ModeDisplayName;
+        RunBar.TxtRunBarMatches.Text = _workerHost?.LastStats is null ? "" : $"{_runState.MatchesDone} 场";
+        RunBar.TxtRunBarElapsed.Text = _runState.ElapsedText;
 
         // 暂停/继续、停止、切换：与 RefreshRunButtons 的口径一致
         bool orphan = running && _activeStartBtn is null;
-        BtnRunBarPause.Content = _paused ? "▶" : "⏸";
-        BtnRunBarPause.ToolTip = _paused ? "继续挂机" : "暂停挂机";
-        BtnRunBarPause.IsEnabled = !busy && running;
-        BtnRunBarStop.IsEnabled = !busy && running;
-        BtnRunBarSwitch.IsEnabled = !busy && running && !orphan && GetSwitchTargets().Any();
+        RunBar.BtnRunBarPause.Content = _paused ? "▶" : "⏸";
+        RunBar.BtnRunBarPause.ToolTip = _paused ? "继续挂机" : "暂停挂机";
+        RunBar.BtnRunBarPause.IsEnabled = !busy && running;
+        RunBar.BtnRunBarStop.IsEnabled = !busy && running;
+        RunBar.BtnRunBarSwitch.IsEnabled = !busy && running && !orphan && GetSwitchTargets().Any();
     }
 
     /// <summary>可切换的目标模块：能切换、且不是当前正在运行的那个。</summary>
@@ -73,7 +63,7 @@ public partial class MainWindow
     private void BtnRunBarSwitch_Click(object sender, RoutedEventArgs e)
     {
         if (_starting || _stopping || _manualStopBusy) return;
-        var menu = new ContextMenu { PlacementTarget = BtnRunBarSwitch, Placement = PlacementMode.Bottom };
+        var menu = new ContextMenu { PlacementTarget = RunBar.BtnRunBarSwitch, Placement = PlacementMode.Bottom };
         foreach (var m in GetSwitchTargets())
         {
             var run = m;

@@ -265,4 +265,24 @@
             </Setter.Value>
         </Setter>
     </Style>
+    <!-- 设置风险分级标签：建议保持 / 有风险 / 仅测试版 -->
+    <Style x:Key="BadgeBase" TargetType="Border">
+        <Setter Property="CornerRadius" Value="5"/>
+        <Setter Property="Padding" Value="6,1"/>
+        <Setter Property="Margin" Value="8,0,0,0"/>
+        <Setter Property="VerticalAlignment" Value="Center"/>
+        <Setter Property="BorderThickness" Value="1"/>
+    </Style>
+    <Style x:Key="BadgeRec" TargetType="Border" BasedOn="{StaticResource BadgeBase}">
+        <Setter Property="Background" Value="{DynamicResource AccentSoft}"/>
+        <Setter Property="BorderBrush" Value="{DynamicResource AccentBorder}"/>
+    </Style>
+    <Style x:Key="BadgeRisk" TargetType="Border" BasedOn="{StaticResource BadgeBase}">
+        <Setter Property="Background" Value="{DynamicResource DangerSoft}"/>
+        <Setter Property="BorderBrush" Value="{DynamicResource DangerBorder}"/>
+    </Style>
+    <Style x:Key="BadgeBeta" TargetType="Border" BasedOn="{StaticResource BadgeBase}">
+        <Setter Property="Background" Value="{DynamicResource ChipFill}"/>
+        <Setter Property="BorderBrush" Value="{DynamicResource ChipStroke}"/>
+    </Style>
 </ResourceDictionary>

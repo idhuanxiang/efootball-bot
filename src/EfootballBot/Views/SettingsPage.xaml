@@ -1,0 +1,742 @@
+<UserControl x:Class="EfootballBot.Views.SettingsPage"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:views="clr-namespace:EfootballBot.Views">
+    <ScrollViewer x:Name="RootScroll" x:FieldModifier="internal" Style="{StaticResource PageScroll}">
+                <StackPanel>
+                    <!-- 设置搜索与「仅看已修改」（逻辑见 MainWindow.SettingsSearch.cs） -->
+                    <StackPanel x:Name="SettingsSearchHost" x:FieldModifier="internal" Margin="0,0,0,12" MaxWidth="580" HorizontalAlignment="Left">
+                        <DockPanel>
+                            <CheckBox x:Name="ChkSettingsModifiedOnly" x:FieldModifier="internal" DockPanel.Dock="Right" Margin="12,0,0,0"
+                                      VerticalAlignment="Center" Content="仅看已修改"
+                                      AutomationProperties.Name="仅看已修改的设置"
+                                      Checked="On_ChkSettingsModifiedOnly_Changed" Unchecked="On_ChkSettingsModifiedOnly_Changed"/>
+                            <Grid>
+                                <TextBox x:Name="TxtSettingsSearch" x:FieldModifier="internal" Height="32" Padding="10,0" VerticalContentAlignment="Center"
+                                         AutomationProperties.Name="搜索设置" TextChanged="On_TxtSettingsSearch_TextChanged"/>
+                                <TextBlock x:Name="TxtSettingsSearchHint" x:FieldModifier="internal" IsHitTestVisible="False" Margin="12,0,0,0"
+                                           FontSize="{StaticResource FontSize12}" VerticalAlignment="Center"
+                                           Foreground="{DynamicResource TextMuted}"
+                                           Text="搜索设置…（如：拟人节奏、OCR、热键）"/>
+                            </Grid>
+                        </DockPanel>
+                        <StackPanel x:Name="SettingsSearchResults" x:FieldModifier="internal" Margin="2,8,0,0" Visibility="Collapsed"/>
+                    </StackPanel>
+
+                    <!-- 一级分类（分段页签，与模块页签同一套视觉）；WrapPanel：窄窗时自动换行，避免页签被裁 -->
+                    <Border Style="{StaticResource TabTrack}" Margin="0,0,0,12" Visibility="Collapsed">
+                        <WrapPanel Orientation="Horizontal">
+                            <RadioButton x:Name="RbSetImportant" x:FieldModifier="internal" GroupName="SettingsNav" Style="{StaticResource SegTab}"
+                                         IsChecked="True" Checked="On_SettingsTab_Checked">
+                                <StackPanel Orientation="Horizontal">
+                                    
+                                    <TextBlock Text="重要设定" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </RadioButton>
+                            <RadioButton x:Name="RbSetDisplay" x:FieldModifier="internal" GroupName="SettingsNav" Style="{StaticResource SegTab}"
+                                         Content="画面与性能" Checked="On_SettingsTab_Checked"/>
+                            <RadioButton x:Name="RbSetInput" x:FieldModifier="internal" GroupName="SettingsNav" Style="{StaticResource SegTab}"
+                                         Content="手柄与输入" Checked="On_SettingsTab_Checked"/>
+                            <RadioButton x:Name="RbSetDaily" x:FieldModifier="internal" GroupName="SettingsNav" Style="{StaticResource SegTab}"
+                                         Content="挂机与日志" Checked="On_SettingsTab_Checked"/>
+                            <RadioButton x:Name="RbSetDev" x:FieldModifier="internal" GroupName="SettingsNav" Style="{StaticResource SegTab}"
+                                         Content="开发者选项" Checked="On_SettingsTab_Checked"
+                                         ToolTip="训练数据采集等面向开发调试的功能，普通用户无需改动"/>
+                        </WrapPanel>
+                    </Border>
+
+                    <!-- ============ 二级页： 重要设定（防检测 + 热键） ============ -->
+                    <StackPanel x:Name="SetTabImportant" x:FieldModifier="internal">
+                    <Border Style="{StaticResource Card}" Tag="Imp1" Margin="0,0,0,12">
+                        <StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                                <Rectangle Style="{StaticResource CardTitleBar}"/>
+                                <TextBlock Style="{StaticResource H2}">防检测保护</TextBlock>
+                            </StackPanel>
+                                                        <Grid Margin="0,6,0,0" MaxWidth="520" HorizontalAlignment="Left">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                            <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
+                            <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="封号风险来自服务端"/><Run Text="行为检测" Foreground="{DynamicResource Warning}"/><Run Text="（7×24 在线、恒定节奏），与窗口摆放无关；三项保护"/><Run Text="建议保持开启"/></TextBlock>
+                            </Grid>
+
+                            <!-- 后台停靠 -->
+                            <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                                <CheckBox x:Name="ChkBackgroundParking" x:FieldModifier="internal" FontWeight="SemiBold"
+                                          Checked="On_ChkBackgroundParking_Changed" Unchecked="On_ChkBackgroundParking_Changed"
+                                          Content="后台停靠：挂机时把游戏窗口移出屏幕"/>
+                                <Border Style="{StaticResource BadgeRec}">
+                                    <TextBlock Text="建议保持" FontSize="{StaticResource FontSize10_5}" Foreground="{DynamicResource AccentGlow}"/>
+                                </Border>
+                            </StackPanel>
+                                                        <Grid Margin="0,4,0,0" MaxWidth="520" HorizontalAlignment="Left">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                            <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
+                            <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="挂机时窗口"/><Run Text="整体移出屏幕"/><Run Text="，停止时"/><Run Text="自动还原"/><Run Text="（异常退出下次启动也会还原）"/></TextBlock>
+                            <Ellipse Grid.Row="1" Style="{StaticResource BulletDot}"/>
+                            <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="全屏模式无法移出" Foreground="{DynamicResource Warning}"/><Run Text="，请用无边框窗口"/></TextBlock>
+                            </Grid>
+                            <StackPanel Orientation="Horizontal" Margin="0,9,0,0">
+                                <CheckBox x:Name="ChkHumanPacing" x:FieldModifier="internal" FontWeight="SemiBold"
+                                          Content="拟人节奏：按键时长/间隔对数正态随机化"/>
+                                <Border Style="{StaticResource BadgeRec}">
+                                    <TextBlock Text="建议保持" FontSize="{StaticResource FontSize10_5}" Foreground="{DynamicResource AccentGlow}"/>
+                                </Border>
+                            </StackPanel>
+                                                        <Grid Margin="0,4,0,0" MaxWidth="520" HorizontalAlignment="Left">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                            <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
+                            <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="按键时长/间隔"/><Run Text="按真人节奏随机化"/><Run Text="，并随机插入「犹豫」停顿，消除恒定节奏这一机器签名"/></TextBlock>
+                            </Grid>
+                            <StackPanel Orientation="Horizontal" Margin="0,9,0,0">
+                                <CheckBox x:Name="ChkVirtualDisplay" x:FieldModifier="internal" FontWeight="SemiBold"
+                                          Content="虚拟显示器后台：游戏停靠到一块看不见的屏幕"/>
+                                <Border Style="{StaticResource BadgeBeta}">
+                                    <TextBlock Text="仅测试版" FontSize="{StaticResource FontSize10_5}" Foreground="{DynamicResource TextSecondary}"/>
+                                </Border>
+                            </StackPanel>
+                                                        <Grid Margin="0,4,0,0" MaxWidth="520" HorizontalAlignment="Left">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                            <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
+                            <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="游戏跑在"/><Run Text="控制台会话" Foreground="{DynamicResource Warning}"/><Run Text="（非远程登录，游戏不拒绝），渲染/捕获/手柄全部正常，物理屏幕完全看不到"/></TextBlock>
+                            <Ellipse Grid.Row="1" Style="{StaticResource BulletDot}"/>
+                            <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="仅测试版构建生效，正式版忽略本项；首次使用需安装 WHQL 签名的虚拟显示器驱动（自动静默安装）"/></TextBlock>
+                            </Grid>
+                            <CheckBox x:Name="ChkScheduleEnabled" x:FieldModifier="internal" FontWeight="SemiBold" Margin="0,9,0,0"
+                                      Content="作息调度：每日活跃时段与时长上限"/>
+                            <Grid Margin="20,10,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Margin="0,0,24,0">
+                                    <TextBlock Text="活跃时段" Style="{StaticResource FieldLabel}" Margin="0,0,0,5"/>
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBox x:Name="TxtScheduleStart" x:FieldModifier="internal" Width="72" Text="09:00"
+                                                 TextChanged="On_ScheduleField_TextChanged"/>
+                                        <TextBlock Text="至" Style="{StaticResource FieldLabel}" Margin="7,0,7,0"/>
+                                        <TextBox x:Name="TxtScheduleEnd" x:FieldModifier="internal" Width="72" Text="23:30"
+                                                 TextChanged="On_ScheduleField_TextChanged"/>
+                                    </StackPanel>
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Margin="0,0,24,0">
+                                    <TextBlock Text="每日上限" Style="{StaticResource FieldLabel}" Margin="0,0,0,5"/>
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBox x:Name="TxtScheduleCap" x:FieldModifier="internal" Width="58" Text="6"
+                                                 TextChanged="On_ScheduleField_TextChanged"/>
+                                        <TextBlock Text="小时" Style="{StaticResource FieldLabel}" Margin="7,0,0,0"/>
+                                    </StackPanel>
+                                </StackPanel>
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock Text="启停漂移" Style="{StaticResource FieldLabel}" Margin="0,0,0,5"/>
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBox x:Name="TxtScheduleDrift" x:FieldModifier="internal" Width="58" Text="20"
+                                                 TextChanged="On_ScheduleField_TextChanged"/>
+                                        <TextBlock Text="分钟" Style="{StaticResource FieldLabel}" Margin="7,0,0,0"/>
+                                    </StackPanel>
+                                </StackPanel>
+                            </Grid>
+                            <TextBlock x:Name="TxtScheduleError" x:FieldModifier="internal" Foreground="{DynamicResource Danger}" FontSize="{StaticResource FontSize11_5}"
+                                       Margin="20,6,0,0" Visibility="Collapsed" TextWrapping="Wrap"/>
+                            <Grid Margin="0,6,0,0" MaxWidth="600" HorizontalAlignment="Left">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                                <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
+                                <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}" Text="只在活跃时段挂机，每日累计到上限自动休息；启停时间每日随机漂移，运行中会随机短暂离开"/>
+                                <Ellipse Grid.Row="1" Style="{StaticResource BulletDot}"/>
+                                <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}" Text="支持跨午夜时段（如 22:00–02:00）；到点自动暂停/恢复，无需人工干预"/>
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- 赛后活动任务页（全屏活动地图，仅国际服）：重要设定 -->
+                    <Border Style="{StaticResource Card}" Tag="Imp2" Margin="0,0,0,12">
+                        <StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                                <Rectangle Style="{StaticResource CardTitleBar}"/>
+                                <TextBlock Style="{StaticResource H2}">赛后活动任务（仅国际服）</TextBlock>
+                            </StackPanel>
+                            <TextBlock Style="{StaticResource SmallText}" Margin="0,6,0,0" MaxWidth="520"
+                                       HorizontalAlignment="Left" TextAlignment="Left"><Run Text="比赛结束后 / 开始前会出现的全屏活动地图（活动名与图标每周随服务器推送变化）。"/><Run Text="仅国际服独享" Foreground="{DynamicResource Warning}"/></TextBlock>
+                            <CheckBox x:Name="ChkPmAutoAdvance" x:FieldModifier="internal" FontWeight="SemiBold" Margin="0,10,0,0"
+                                      Content="自动完成（推进）周任务"/>
+                                                        <Grid Margin="0,4,0,0" MaxWidth="520" HorizontalAlignment="Left">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                            <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
+                            <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="开启后在活动地图上按"/><Run Text="Y 回初始位置 → ↑ → 下一步"/><Run Text="，循环左侧小图标旁的数字次数并领取奖励后退出"/></TextBlock>
+                            <Ellipse Grid.Row="1" Style="{StaticResource BulletDot}"/>
+                            <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="关闭（默认）时只执行退出（→ 下一步），不推进任何任务"/></TextBlock>
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- 挂机节奏（自「挂机与日志」移入：属于挂机行为的重要设定） -->
+                    <Border Style="{StaticResource Card}" Tag="Imp3" Margin="0,0,0,12">
+                        <StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
+                                <Rectangle Style="{StaticResource CardTitleBar}"/>
+                                <StackPanel>
+                                    <TextBlock Text="挂机节奏" Style="{StaticResource H2}"/>
+                                    <TextBlock FontSize="{StaticResource FontSize11_5}" Foreground="{DynamicResource TextMuted}" Margin="0,2,0,0"
+                                               Text="比赛中挂机点按的间隔区间"/>
+                                </StackPanel>
+                            </StackPanel>
+                                                        <Grid Margin="0,6,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                            <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
+                            <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="越小点得越勤，越大越像真人；"/><Run Text="必须立即响应的按钮不受影响"/></TextBlock>
+                            </Grid>
+                            <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+                                <TextBlock Text="最小" Style="{StaticResource FieldLabel}"/>
+                                <TextBox x:Name="TxtIdleMin" x:FieldModifier="internal" Width="68" Margin="9,0,0,0" Text="1"
+                                         TextChanged="On_IdleTap_TextChanged"/>
+                                <TextBlock Text="秒" Style="{StaticResource FieldLabel}" Margin="8,0,0,0"/>
+                                <TextBlock Text="最大" Style="{StaticResource FieldLabel}" Margin="20,0,0,0"/>
+                                <TextBox x:Name="TxtIdleMax" x:FieldModifier="internal" Width="68" Margin="9,0,0,0" Text="4"
+                                         TextChanged="On_IdleTap_TextChanged"/>
+                                <TextBlock Text="秒" Style="{StaticResource FieldLabel}" Margin="8,0,0,0"/>
+                            </StackPanel>
+                            <TextBlock x:Name="TxtIdleError" x:FieldModifier="internal" Foreground="{DynamicResource Danger}" FontSize="{StaticResource FontSize11_5}"
+                                       Margin="0,9,0,0" Visibility="Collapsed" TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource Card}" Margin="0,0,0,12" Tag="Imp1">
+                        <StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
+                                <Rectangle Style="{StaticResource CardTitleBar}"/>
+                                <StackPanel>
+                                    <TextBlock Text="全局热键" Style="{StaticResource H2}"/>
+                                    <TextBlock Text="单热键：第一次暂停，第二次终止；游戏全屏时也能响应" Foreground="{DynamicResource TextMuted}"
+                                               FontSize="{StaticResource FontSize11_5}" Margin="0,2,0,0"/>
+                                </StackPanel>
+                            </StackPanel>
+
+                            <CheckBox x:Name="ChkHotkeyEnabled" x:FieldModifier="internal" Content="启用全局热键" IsChecked="True"
+                                      Checked="On_ChkHotkeyEnabled_Changed" Unchecked="On_ChkHotkeyEnabled_Changed"/>
+
+                            <views:SettingRow Label="暂停/终止" Margin="0,12,0,0">
+                                <StackPanel Orientation="Horizontal">
+                                    <Button x:Name="BtnRecordHotkeyMain" x:FieldModifier="internal" Content="点击记录按键" Width="180"
+                                            Style="{StaticResource GhostBtn}" Click="On_BtnRecordHotkeyMain_Click"/>
+                                    <TextBlock x:Name="LblHotkeyMain" x:FieldModifier="internal" Text="Ctrl+Shift+Q"
+                                               Foreground="{DynamicResource AccentGlow}" FontSize="{StaticResource FontSize12}" FontWeight="SemiBold"
+                                               VerticalAlignment="Center" Margin="12,0,0,0"/>
+                                </StackPanel>
+                            </views:SettingRow>
+                                                        <Grid Margin="0,4,0,0" MaxWidth="520" HorizontalAlignment="Left">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                            <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
+                            <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="运行中"/><Run Text="第一次按 = 暂停"/><Run Text="，"/><Run Text="第二次按 = 终止"/><Run Text="；恢复挂机请点界面「继续」。支持键盘任意键与鼠标键，全屏也能响应"/></TextBlock>
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+                    </StackPanel>
+
+                    <!-- ============ 二级页：画面与性能 ============ -->
+                    <StackPanel x:Name="SetTabDisplay" x:FieldModifier="internal" Visibility="Collapsed">
+                    <Border Style="{StaticResource Card}" Margin="0,0,0,12">
+                        <StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
+                                <Rectangle Style="{StaticResource CardTitleBar}"/>
+                                <TextBlock Text="捕获与识别" Style="{StaticResource H2}"/>
+                            </StackPanel>
+                            <views:SettingRow Label="画面捕获方式">
+                                <ComboBox x:Name="CmbCaptureMode" x:FieldModifier="internal" Width="240" SelectedIndex="0">
+                                    <ComboBoxItem Content="WGC 窗口捕获（后台挂机，推荐）"/>
+                                    <ComboBoxItem Content="DXGI 桌面复制（更快，但窗口须可见）"/>
+                                </ComboBox>
+                            </views:SettingRow>
+                                                        <Grid Margin="0,6,0,9">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                            <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
+                            <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="WGC"/><Run Text="：Windows 官方后台捕获（Discord/OBS 同款），游戏被遮挡、操作其他软件时照常挂机"/></TextBlock>
+                            <Ellipse Grid.Row="1" Style="{StaticResource BulletDot}"/>
+                            <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="DXGI"/><Run Text="：速度略快，但 "/><Run Text="窗口必须可见" Foreground="{DynamicResource Warning}"/><Run Text="，会被遮挡"/></TextBlock>
+                            <Ellipse Grid.Row="2" Style="{StaticResource BulletDot}"/>
+                            <TextBlock Grid.Row="2" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="游戏建议 "/><Run Text="无边框窗口"/><Run Text="；更改在下次开始挂机时生效"/></TextBlock>
+                            </Grid>
+                            <!-- Rust 侧车捕获（M1.5）：勾选后由 vision-svc 进程做 WGC/DXGI 捕获，
+                                 帧经共享内存回零拷贝回主进程；失败自动回退进程内 WGC/DXGI/GDI 链。 -->
+                            <views:SettingRow Label="Rust 侧车捕获" Margin="0,10,0,0">
+                                <StackPanel Orientation="Horizontal">
+                                    <CheckBox x:Name="ChkVisionSidecar" x:FieldModifier="internal" VerticalAlignment="Center" Content="交给 vision-svc"
+                                              Checked="On_ChkVisionSidecar_Changed" Unchecked="On_ChkVisionSidecar_Changed"
+                                              ToolTip="外置 Rust 进程 vision-svc 接管 WGC/DXGI 捕获，帧走共享内存回主进程；OCR 也由它跑（引擎下拉选 sidecar 时）。启动会自检 exe/模型/握手，任一失败自动回退进程内并写一条日志。下次开始挂机生效。"/>
+                                    <TextBlock x:Name="TxtVisionSidecarState" x:FieldModifier="internal" Margin="10,0,0,0" VerticalAlignment="Center" Opacity="0.65"/>
+                                </StackPanel>
+                            </views:SettingRow>
+                            <Border x:Name="BannerSidecarParkConflict" x:FieldModifier="internal" Margin="114,8,0,0" MaxWidth="540"
+                                    HorizontalAlignment="Left" Visibility="Collapsed"
+                                    CornerRadius="{StaticResource RadiusSM}" Padding="10,8"
+                                    Background="{DynamicResource DangerSoft}" BorderBrush="{DynamicResource Warning}" BorderThickness="1">
+                                <TextBlock x:Name="TxtParkSidecarHint" x:FieldModifier="internal" TextWrapping="Wrap"
+                                           Foreground="{DynamicResource Warning}" FontSize="{StaticResource FontSize11_5}"
+                                           Text="冲突提醒：与「后台停靠」同时开启时，侧车若走 dxgi（或回退桌面复制）拍的是整屏，游戏窗口移出屏幕后画面里没有游戏——连续黑帧时程序会自动还原窗口并停用本次停靠。想同时保留隐藏，请把侧车后端设为 wgc。"/>
+                            </Border>
+                            <views:SettingRow Label="OCR 识别引擎" Margin="0,12,0,0">
+                                <ComboBox x:Name="CmbOcrEngine" x:FieldModifier="internal" HorizontalAlignment="Left" Width="280" SelectedIndex="0"
+                                          SelectionChanged="On_CmbOcrEngine_SelectionChanged">
+                                    <ComboBoxItem Content="SimdPaddle（推荐，默认）"/>
+                                    <ComboBoxItem Content="RapidOCR Small（备用）"/>
+                                    <ComboBoxItem Content="Unlimited-OCR（外部服务，慢）"/>
+                                    <ComboBoxItem Content="Rust sidecar（vision-svc，实验：更快但弱字）"/>
+                                </ComboBox>
+                            </views:SettingRow>
+                            <views:SettingRow x:Name="PnlUnlimitedOcr" x:FieldModifier="internal" Label="服务地址" Margin="0,10,0,0" Visibility="Collapsed">
+                                <TextBox x:Name="TxtUnlimitedOcrEndpoint" x:FieldModifier="internal" VerticalAlignment="Center"
+                                         ToolTip="OpenAI 兼容的 chat/completions 地址（vLLM / SGLang 官方默认 10000 端口）"/>
+                            </views:SettingRow>
+                            <Grid Margin="0,6,0,9">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                            <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
+                            <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="前两项共用随程序自带的 "/><Run Text="离线 PP-OCRv6 Small 模型"/><Run Text="，不联网、不装第三方软件"/></TextBlock>
+                            <Ellipse Grid.Row="1" Style="{StaticResource BulletDot}"/>
+                            <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="SimdPaddle"/><Run Text=" 更快更稳（真机 1085ms/帧 vs 1764ms），异常时自动回落 RapidOCR"/></TextBlock>
+                            <Ellipse Grid.Row="2" Style="{StaticResource BulletDot}"/>
+                            <TextBlock Grid.Row="2" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="Unlimited-OCR 是外部"/><Run Text=" VLM 服务"/><Run Text="（需自行部署 vLLM/SGLang），秒级~数十秒/帧，仅作精度参照；服务不可达自动回落 SimdPaddle"/></TextBlock>
+                            </Grid>
+                            <views:SettingRow Label="OCR 识别频率">
+                                <ComboBox x:Name="CmbOcrInterval" x:FieldModifier="internal" Width="116" SelectedIndex="1">
+                                    <ComboBoxItem Content="500 ms"/>
+                                    <ComboBoxItem Content="900 ms"/>
+                                    <ComboBoxItem Content="1500 ms"/>
+                                    <ComboBoxItem Content="2500 ms"/>
+                                    <ComboBoxItem Content="5000 ms"/>
+                                </ComboBox>
+                            </views:SettingRow>
+                                                        <Grid Margin="0,6,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                            <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
+                            <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="识别频率为"/><Run Text="最短间隔"/><Run Text="，实际节奏 = 设定值与引擎单帧耗时取大者（具体耗时见右栏「性能」行，随机器差异很大），换引擎自动跟随"/></TextBlock>
+                            <Ellipse Grid.Row="1" Style="{StaticResource BulletDot}"/>
+                            <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="比赛画面文字为零时自动放宽 3 倍（封顶 5s），弹窗一出现立即恢复"/></TextBlock>
+                            </Grid>
+                            <!-- OCR 性能档（P0-9）：把 DetLimitSideLength 这个原本只有测试工程在用的旋钮接到界面，
+                                 默认关 = 历史行为；开启后检测阶段长边上限 960→640，检测像素量约 -55%。
+                                 生效点：引擎启动时读取配置并构造 OcrRecognizer，所以"下次开始挂机"才生效。 -->
+                            <views:SettingRow Label="OCR 性能档" Margin="0,12,0,0">
+                                <ComboBox x:Name="CmbOcrPerf" x:FieldModifier="internal" Width="230" SelectedIndex="0"
+                                          ToolTip="提速档把检测阶段长边上限从 960 降到 640。实机帧 A/B：单帧快约 35%（259→174ms / 352→241ms），代价是密集页面的小字召回下降（约少 15~25% 词）。按钮/标题这类大字仍稳定可读，建议只在识别偶发超时时试用。下次开始挂机生效。">
+                                    <ComboBoxItem Content="默认（精度优先）"/>
+                                    <ComboBoxItem Content="提速（检测 640，快约 1/3）"/>
+                                </ComboBox>
+                            </views:SettingRow>
+                            <Grid Margin="0,6,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                            <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
+                            <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="提速档只改"/><Run Text="检测"/><Run Text="阶段分辨率，识别模型与判定逻辑完全不变；遇到漏读可一键切回默认"/></TextBlock>
+                            <Ellipse Grid.Row="1" Style="{StaticResource BulletDot}"/>
+                            <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="侧栏会显示每轮分段耗时（取帧/OCR/YOLO/动作），改完可直接对比"/></TextBlock>
+                            </Grid>
+                            <views:SettingRow Label="预览刷新间隔" Margin="0,12,0,0">
+                                <ComboBox x:Name="CmbPreviewInterval" x:FieldModifier="internal" Width="116" SelectedIndex="0">
+                                    <ComboBoxItem Content="50 ms"/>
+                                    <ComboBoxItem Content="100 ms"/>
+                                    <ComboBoxItem Content="200 ms"/>
+                                    <ComboBoxItem Content="500 ms"/>
+                                    <ComboBoxItem Content="1000 ms"/>
+                                </ComboBox>
+                            </views:SettingRow>
+                            <views:SettingRow Label="页面动效" Margin="0,12,0,0">
+                                <CheckBox x:Name="ChkPageTransition" x:FieldModifier="internal" VerticalAlignment="Center"
+                                          AutomationProperties.Name="启用页面切换与高亮动效"
+                                          Content="启用页面切换与高亮动效（关闭可减少低配/远程桌面开销）"/>
+                            </views:SettingRow>
+                        </StackPanel>
+                    </Border>
+                    </StackPanel>
+
+                    <!-- ============ 二级页：手柄与输入 ============ -->
+                    <StackPanel x:Name="SetTabInput" x:FieldModifier="internal" Visibility="Collapsed">
+                    <!-- ===== 手柄后端（v6.5：进程内代理 / ViGEmBus） ===== -->
+                    <Border Style="{StaticResource Card}" Margin="0,0,0,12">
+                        <StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
+                                <Rectangle Style="{StaticResource CardTitleBar}"/>
+                                <TextBlock Text="手柄后端" Style="{StaticResource H2}"/>
+                            </StackPanel>
+                            <TextBlock Style="{StaticResource BulletText}" TextWrapping="Wrap" Margin="0,2,0,8">
+                                <Run Text="进程内代理：不创建设备、不占 XInput 槽位，按键只出现在目标游戏进程里，前台其他应用收不到；需要把 xinput1_3.dll 放到游戏 Binaries\Win64（下面按钮可直接投放）。"/>
+                                <LineBreak/>
+                                <Run Text="ViGEmBus 接管：传统方式，会占用玩家 1，真实手柄需要让位。切换后下次开始挂机生效。"/>
+                            </TextBlock>
+                            <views:SettingRow Label="后端" LabelWidth="64" Margin="0,2,0,6">
+                                <ComboBox x:Name="CmbPadBackend" x:FieldModifier="internal" Width="240" HorizontalAlignment="Left"
+                                          SelectionChanged="On_CmbPadBackend_Changed"/>
+                            </views:SettingRow>
+                            <TextBlock x:Name="TxtPadBackendState" x:FieldModifier="internal" Style="{StaticResource BulletText}"
+                                       TextWrapping="Wrap" Margin="0,2,0,8" Text="检测中…"/>
+                            <WrapPanel>
+                                <Button x:Name="BtnProxyInstall" x:FieldModifier="internal" Content="投放代理到游戏目录" Style="{StaticResource GhostBtn}" Padding="12,5" Margin="0,0,8,0"
+                                        Click="On_BtnProxyInstall_Click"/>
+                                <Button x:Name="BtnProxyRemove" x:FieldModifier="internal" Content="撤回代理" Style="{StaticResource GhostBtn}" Padding="12,5" Margin="0,0,8,0"
+                                        Click="On_BtnProxyRemove_Click"/>
+                                <Button x:Name="BtnProxyRefresh" x:FieldModifier="internal" Content="重新检测" Style="{StaticResource GhostBtn}" Padding="12,5" Margin="0,0,8,0"
+                                        Click="On_BtnProxyRefresh_Click"/>
+                                <Button x:Name="BtnProxyPick" x:FieldModifier="internal" Content="手动选择目录…" Style="{StaticResource GhostBtn}" Padding="12,5"
+                                        Click="On_BtnProxyPick_Click"/>
+                            </WrapPanel>
+                        </StackPanel>
+                    </Border>
+                    <!-- ===== 手柄接管（v6.5 起可用：设备级兜底 DirectInput/HID） ===== -->
+                    <Border Style="{StaticResource Card}" Margin="0,0,0,12">
+                        <StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
+                                <Rectangle Style="{StaticResource CardTitleBar}"/>
+                                <TextBlock Text="手柄接管" Style="{StaticResource H2}"/>
+                            </StackPanel>
+
+                            <CheckBox x:Name="ChkPadTakeover" x:FieldModifier="internal" Content="挂机时禁止真实手柄输入（设备级，停止挂机自动恢复）"
+                                      Margin="0,4,0,0" FontWeight="SemiBold"
+                                      Checked="On_ChkPadTakeover_Changed" Unchecked="On_ChkPadTakeover_Changed"/>
+                            <Grid Margin="0,6,0,0" MaxWidth="580" HorizontalAlignment="Left">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                                <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
+                                <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="虚拟手柄为 Xbox 360 形态，必须占用玩家 1：开始挂机时"/><Run Text="自动禁用真实手柄"/><Run Text="，"/><Run Text="停止挂机自动恢复"/><Run Text="；中途崩溃下次启动也会恢复"/></TextBlock>
+                                <Ellipse Grid.Row="1" Style="{StaticResource BulletDot}"/>
+                                <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="首次启用需要"/><Run Text="管理员授权一次" Foreground="{DynamicResource Warning}"/></TextBlock>
+                                <Ellipse Grid.Row="2" Style="{StaticResource BulletDot}"/>
+                                <TextBlock Grid.Row="2" Grid.Column="1" Style="{StaticResource BulletText}" Margin="0"><Run Text="挂机运行中请勿同时玩其他手柄游戏" Foreground="{DynamicResource Warning}"/><Run Text="——玩之前请先停止挂机，真实手柄立即恢复可用"/></TextBlock>
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+
+                    </StackPanel>
+                    <StackPanel x:Name="SetTabDaily" x:FieldModifier="internal" Visibility="Collapsed">
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                                <Rectangle Style="{StaticResource CardTitleBar}"/>
+                                <TextBlock Text="结束行为" Style="{StaticResource H2}"/>
+                            </StackPanel>
+                            <WrapPanel Margin="0,2,0,0">
+                                <CheckBox x:Name="ChkAutoClose" x:FieldModifier="internal" Content="全部流程完毕后自动关闭程序" IsChecked="False"/>
+                                <CheckBox x:Name="ChkMinimizeTray" x:FieldModifier="internal" Content="结束后最小化到托盘（暂未实现）" IsChecked="False" IsEnabled="False" Margin="20,0,0,0"/>
+                            </WrapPanel>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- （挂机节奏已移至「重要设定」页） -->
+
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                                <Rectangle Style="{StaticResource CardTitleBar}"/>
+                                <TextBlock Text="通知与远程监控" Style="{StaticResource H2}"/>
+                            </StackPanel>
+                            <TextBlock Text="挂机事件（完赛 / 满级 / 异常 / 警告 / 摘要）可实时推送到微信或群机器人；留空不发送，改动下次开始挂机生效。"
+                                       TextWrapping="Wrap" Foreground="{DynamicResource TextSecondary}" FontSize="{StaticResource FontSize12}" Margin="0,0,0,8"/>
+                            <Grid Margin="0,0,0,10" MaxWidth="620" HorizontalAlignment="Left">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                                <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
+                                <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}" Text="支持 GET 占位（如 {msg} 或 {title}/{body}/{instance}，适配 Server酱/PushPlus），无占位符时默认 POST JSON（飞书/钉钉）"/>
+                                <Ellipse Grid.Row="1" Style="{StaticResource BulletDot}"/>
+                                <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}" Text="填写企微机器人地址（qyapi.weixin.qq.com）自动转为企微格式；微信免安装可在个人微信绑企微消息"/>
+                                <Ellipse Grid.Row="2" Style="{StaticResource BulletDot}"/>
+                                <TextBlock Grid.Row="2" Grid.Column="1" Style="{StaticResource BulletText}" Margin="0" Text="免费通道有条数上限（如 Server酱免费版 5 条/天），可通过下方「合并分钟」与「每日上限」控量"/>
+                            </Grid>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Margin="0,0,12,0">
+                                    <TextBlock Text="Webhook URL" Style="{StaticResource FieldLabel}" Margin="0,0,0,5"/>
+                                    <TextBox x:Name="TxtWebhookUrl" x:FieldModifier="internal" VerticalAlignment="Center"
+                                             ToolTip="含 msg 或 title/body 占位符则发 GET，否则 POST JSON；留空 = 不发送"/>
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Width="132">
+                                    <TextBlock Text="实例名" Style="{StaticResource FieldLabel}" Margin="0,0,0,5"/>
+                                    <TextBox x:Name="TxtNotifyName" x:FieldModifier="internal" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </Grid>
+                            <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                                <CheckBox x:Name="ChkNotifyStop" x:FieldModifier="internal" Content="正常停止时通知" IsChecked="True"/>
+                                <CheckBox x:Name="ChkNotifyError" x:FieldModifier="internal" Content="异常停止时通知" IsChecked="True" Margin="18,0,0,0"/>
+                            </StackPanel>
+                            <!-- WrapPanel：窄窗时自动换行，避免第四个勾选被面板右缘裁掉 -->
+                            <WrapPanel Orientation="Horizontal" Margin="0,6,0,0">
+                                <CheckBox x:Name="ChkNotifyMatch" x:FieldModifier="internal" Content="比赛完成推送" IsChecked="True" Margin="0,0,18,0"/>
+                                <CheckBox x:Name="ChkNotifyMaxed" x:FieldModifier="internal" Content="球员满级推送" IsChecked="True" Margin="0,0,18,0"/>
+                                <CheckBox x:Name="ChkNotifyWarn" x:FieldModifier="internal" Content="警告/错误日志推送" IsChecked="True" Margin="0,0,18,0"/>
+                                <CheckBox x:Name="ChkNotifySummary" x:FieldModifier="internal" Content="运行中定时摘要" IsChecked="False"/>
+                            </WrapPanel>
+                            <WrapPanel Orientation="Horizontal" Margin="0,8,0,0" VerticalAlignment="Center">
+                                <TextBlock Text="合并分钟" Style="{StaticResource FieldLabel}" VerticalAlignment="Center"/>
+                                <TextBox x:Name="TxtNotifyMerge" x:FieldModifier="internal" Width="50" Margin="6,0,0,0" Text="5" VerticalAlignment="Center"
+                                         ToolTip="同类事件在此间隔内只推一条并合并计数，防刷爆免费渠道条数"/>
+                                <TextBlock Text="每日上限" Style="{StaticResource FieldLabel}" Margin="14,0,0,0" VerticalAlignment="Center"/>
+                                <TextBox x:Name="TxtNotifyDaily" x:FieldModifier="internal" Width="50" Margin="6,0,0,0" Text="50" VerticalAlignment="Center"
+                                         ToolTip="全部事件每日推送总条数上限，0 = 不限制"/>
+                                <TextBlock Text="摘要间隔分钟" Style="{StaticResource FieldLabel}" Margin="14,0,0,0" VerticalAlignment="Center"/>
+                                <TextBox x:Name="TxtNotifySummaryMin" x:FieldModifier="internal" Width="50" Margin="6,0,0,0" Text="60" VerticalAlignment="Center"
+                                         ToolTip="运行中摘要推送间隔（5~1440）"/>
+                            </WrapPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                                <Button x:Name="BtnNotifyTest" x:FieldModifier="internal" Content="测试发送" Style="{StaticResource GhostBtn}"
+                                        Click="On_BtnNotifyTest_Click"/>
+                                <TextBlock x:Name="TxtNotifyTestResult" x:FieldModifier="internal" VerticalAlignment="Center" Margin="10,0,0,0"
+                                           Foreground="{DynamicResource TextMuted}" FontSize="{StaticResource FontSize11_5}"
+                                           TextWrapping="Wrap" MaxWidth="280"/>
+                            </StackPanel>
+
+                            <Rectangle Style="{StaticResource Hairline}" Margin="0,12,0,10"/>
+
+                            <CheckBox x:Name="ChkMonitor" x:FieldModifier="internal" Content="开启局域网监控页" IsChecked="False" Margin="0,2,0,0"/>
+                            <Grid Margin="20,8,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="端口" Style="{StaticResource FieldLabel}" VerticalAlignment="Center"/>
+                                <TextBox Grid.Column="1" x:Name="TxtMonitorPort" x:FieldModifier="internal" Width="70" Margin="8,0,0,0" Text="18321"
+                                         VerticalAlignment="Center"/>
+                                <TextBlock Grid.Column="2" Text="token" Style="{StaticResource FieldLabel}"
+                                           Margin="16,0,0,0" VerticalAlignment="Center"/>
+                                <TextBox Grid.Column="3" x:Name="TxtMonitorToken" x:FieldModifier="internal" Width="150" Margin="8,0,0,0"
+                                         HorizontalAlignment="Left" VerticalAlignment="Center"/>
+                            </Grid>
+                            <TextBlock Text="同一 WiFi 下手机访问 http://本机IP:端口/?t=token 可看实时日志、对局动态并远程暂停/继续/单步（仅监听局域网，不上传任何数据）。"
+                                       TextWrapping="Wrap" Foreground="{DynamicResource TextMuted}" FontSize="{StaticResource FontSize11_5}" Margin="20,6,0,0"/>
+                        </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,8">
+                                <StackPanel Orientation="Horizontal">
+                                    <Rectangle Style="{StaticResource CardTitleBar}"/>
+                                    <TextBlock Text="日志" Style="{StaticResource H2}"/>
+                                </StackPanel>
+                                <TextBlock Text="所有改动自动保存" Foreground="{DynamicResource TextMuted}" FontSize="{StaticResource FontSize11_5}"
+                                           HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                            </Grid>
+                            <CheckBox x:Name="ChkFileLog" x:FieldModifier="internal" Content="启用文件日志（写入 logs\ 目录）" IsChecked="True"/>
+                            <CheckBox x:Name="ChkShowRuntimeLog" x:FieldModifier="internal" Content="显示底部运行日志卡" IsChecked="True" Margin="0,6,0,0"/>
+                            <views:SettingRow Label="保留数量" Margin="0,10,0,0">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBox x:Name="TxtMaxLogFiles" x:FieldModifier="internal" Width="56" Text="10"/>
+                                    <TextBlock Text="个，超过" Style="{StaticResource FieldLabel}" Margin="8,0,0,0"/>
+                                    <TextBox x:Name="TxtLogRetentionDays" x:FieldModifier="internal" Width="56" Margin="8,0,0,0" Text="7"/>
+                                    <TextBlock Text="天自动清理" Style="{StaticResource FieldLabel}" Margin="8,0,0,0"/>
+                                </StackPanel>
+                            </views:SettingRow>
+                            <views:SettingRow Label="文件日志级别" Margin="0,10,0,0">
+                                <StackPanel Orientation="Horizontal">
+                                    <ComboBox x:Name="CmbFileLogLevel" x:FieldModifier="internal" Width="116" SelectedIndex="3">
+                                        <ComboBoxItem Content="Info"/>
+                                        <ComboBoxItem Content="Warn"/>
+                                        <ComboBoxItem Content="Error"/>
+                                        <ComboBoxItem Content="Debug"/>
+                                    </ComboBox>
+                                    <Button x:Name="BtnOpenLogFolder" x:FieldModifier="internal" Content="打开日志文件夹" Style="{StaticResource GhostBtn}"
+                                            Padding="13,5" Margin="16,0,0,0" Click="On_BtnOpenLogFolder_Click"/>
+                                </StackPanel>
+                            </views:SettingRow>
+                        </StackPanel>
+                    </Border>
+                    </StackPanel>
+
+                    <!-- ============ 二级页：开发者选项（训练数据采集等开发调试功能） ============ -->
+                    <StackPanel x:Name="SetTabDev" x:FieldModifier="internal" Visibility="Collapsed">
+                    <Border Style="{StaticResource Card}" Margin="0,2,0,12">
+                        <StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                                <Rectangle Style="{StaticResource CardTitleBar}"/>
+                                <TextBlock Text="单步排障（试走一步）" Style="{StaticResource H2}"/>
+                            </StackPanel>
+                            <TextBlock Style="{StaticResource BulletText}" TextWrapping="Wrap" Margin="0,4,0,0"
+                                       Text="挂机暂停时点一下，让 Bot 只对当前画面做一拍「观察 + 决策」，随后继续保持暂停。用于排查卡在陌生界面时它到底看到了什么。"/>
+                            <Button x:Name="BtnStep" x:FieldModifier="internal" Content="试走一步" Style="{StaticResource GhostBtn}"
+                                    Height="30" Padding="14,0" HorizontalAlignment="Left" Margin="0,12,0,0"
+                                    IsEnabled="False" Click="On_BtnStep_Click"/>
+                        </StackPanel>
+                    </Border>
+                    <Border Style="{StaticResource Card}" Margin="0,2,0,12">
+                        <StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                                <Rectangle Style="{StaticResource CardTitleBar}"/>
+                                <TextBlock Text="影子模式（干跑验证）" Style="{StaticResource H2}"/>
+                            </StackPanel>
+                            <CheckBox x:Name="ChkDryRun" x:FieldModifier="internal" Content="启用：不实际按键，只记录「本来会按什么」" IsChecked="False"/>
+                            <TextBlock Text="感知与判定照常运行，仅拦截虚拟手柄输出并记录日志，用于版本更新后零风险验证决策（下次开始挂机生效）。"
+                                       TextWrapping="Wrap" Foreground="{DynamicResource TextMuted}" FontSize="{StaticResource FontSize11_5}" Margin="20,4,0,0"/>
+                        </StackPanel>
+                    </Border>
+                    <Border Style="{StaticResource Card}" Margin="0,2,0,12">
+                        <StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                                <Rectangle Style="{StaticResource CardTitleBar}"/>
+                                <TextBlock Text="智能素材与路径采样（OCR / YOLO / 导航）" Style="{StaticResource H2}"/>
+                            </StackPanel>
+                            <Grid Margin="0,6,0,0" MaxWidth="560" HorizontalAlignment="Left">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
+                                <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}" TextWrapping="Wrap"
+                                           Text="统一保存为分辨率自适应的无损 PNG 与标准 YOLO/OCR 标注（data\samples\日期\），自动剔除黑屏过渡、静止重复帧以及过场右下角「跳过」反标 btn_back 样本，未知页自动聚类并生成提示词与路径导航图。"/>
+                            </Grid>
+                            <CheckBox x:Name="ChkCollectSuspicious" x:FieldModifier="internal" Content="启用：挂机时自动采样高质量素材与未知页（可随时热生效）" Margin="0,12,0,0"
+                                      Checked="On_ChkCollectSuspicious_Changed" Unchecked="On_ChkCollectSuspicious_Changed"/>
+                            <views:SettingRow Label="同类节流" Margin="0,8,0,0">
+                                <StackPanel Orientation="Horizontal">
+                                    <ComboBox x:Name="CmbSuspiciousThrottle" x:FieldModifier="internal" Width="110" SelectedIndex="2"
+                                              SelectionChanged="On_CmbSuspiciousThrottle_SelectionChanged">
+                                        <ComboBoxItem Content="10 秒"/>
+                                        <ComboBoxItem Content="30 秒"/>
+                                        <ComboBoxItem Content="60 秒"/>
+                                        <ComboBoxItem Content="120 秒"/>
+                                        <ComboBoxItem Content="300 秒"/>
+                                    </ComboBox>
+                                    <Button x:Name="BtnOpenSamples" x:FieldModifier="internal" Content="打开采样目录" Margin="10,0,0,0" Height="30"
+                                            Style="{StaticResource GhostBtn}" Click="On_BtnOpenSamples_Click"/>
+                                </StackPanel>
+                            </views:SettingRow>
+                            <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+                                <Button x:Name="BtnManualSample" x:FieldModifier="internal" Content="开始手动采样" Height="30" Padding="14,0"
+                                        Style="{StaticResource PrimaryBtn}" Click="On_BtnManualSample_Click"/>
+                                <TextBlock Text="不接管手柄、不自动点击：随左侧当前服区监听手柄/键盘操作，采样目标界面与跳转路径"
+                                           Style="{StaticResource BulletText}" Margin="10,0,0,0" VerticalAlignment="Center"
+                                           TextWrapping="Wrap" MaxWidth="380"/>
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+                    <Border Style="{StaticResource Card}" Margin="0,2,0,12">
+                        <StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                                <Rectangle Style="{StaticResource CardTitleBar}"/>
+                                <TextBlock Text="自学习（手柄复现）" Style="{StaticResource H2}"/>
+                            </StackPanel>
+                            <CheckBox x:Name="ChkTeachingEnabled" x:FieldModifier="internal" Content="启用：自学习（录制 / 复现手柄操作）" Margin="0,4,0,0"/>
+                            <WrapPanel Margin="0,8,0,0">
+                                <TextBlock Text="模式" Style="{StaticResource FieldLabel}" Width="104" VerticalAlignment="Center"/>
+                                <ComboBox x:Name="CmbTeachingMode" x:FieldModifier="internal" Width="170" Margin="10,0,0,0" SelectedIndex="0">
+                                    <ComboBoxItem Content="关闭"/>
+                                    <ComboBoxItem Content="录制（Record）"/>
+                                    <ComboBoxItem Content="顺序复现（Sequential）"/>
+                                    <ComboBoxItem Content="规则库复现（RuleBook）"/>
+                                </ComboBox>
+                                <StackPanel Orientation="Horizontal" Margin="12,0,0,0">
+                                    <views:SettingRow Label="轨迹名" LabelWidth="56">
+                                        <TextBox x:Name="TxtTeachingTrace" x:FieldModifier="internal" Width="120" VerticalAlignment="Center" VerticalContentAlignment="Center"/>
+                                    </views:SettingRow>
+                                </StackPanel>
+                            </WrapPanel>
+                            <Grid Margin="0,8,0,0" MaxWidth="560" HorizontalAlignment="Left">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
+                                <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}" TextWrapping="Wrap"
+                                           Text="录制只监听物理手柄白名单按键与 RT，仅游戏窗口前台生效；轨迹只存 OCR 词 + 检测计数 + 按键到 data\traces\，不存截图、不联网。复现时画面不匹配就停手，连续 3 次不匹配自动交回正常挂机。"/>
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+                    </StackPanel>
+                </StackPanel>
+            
+    </ScrollViewer>
+</UserControl>

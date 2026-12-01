@@ -113,7 +113,7 @@ public partial class MainWindow
         }
         TrackMonitorEvent(concise);
         TrackRecentEvent(concise, LogLevel.Error);
-        if (PassesLogFilter(concise, LogLevel.Error, _runtimeLogFilter))
+        if (PassesLiveLogFilter(concise, LogLevel.Error))
             AppendLogItem(concise, LogLevel.Error);
     }
 
@@ -134,7 +134,7 @@ public partial class MainWindow
         }
         TrackMonitorEvent(displayMsg);
         TrackRecentEvent(displayMsg, lv);
-        if (!PassesLogFilter(displayMsg, lv, _runtimeLogFilter)) return;
+        if (!PassesLiveLogFilter(displayMsg, lv)) return;
         AppendLogItem(displayMsg, lv);
     }
 
@@ -147,9 +147,20 @@ public partial class MainWindow
 
     internal static bool IsMilestoneLog(string msg) => LogFormat.IsMilestone(msg);
 
+    private string _liveLogSearch = "";
+    private bool _liveLogErrorsOnly;
+
     /// <summary>带文案的过滤判定：「仅关键流程」= Success/Warn/Error + 里程碑；其余档位与级别一致。</summary>
     internal static bool PassesLogFilter(string msg, LogLevel lv, string mode)
         => LogFormat.Passes(msg, lv, mode);
+
+    private bool PassesLiveLogFilter(string msg, LogLevel lv)
+    {
+        if (_liveLogErrorsOnly && lv is not (LogLevel.Warn or LogLevel.Error)) return false;
+        if (!PassesLogFilter(msg, lv, _runtimeLogFilter)) return false;
+        if (_liveLogSearch.Length > 0 && !msg.Contains(_liveLogSearch, StringComparison.OrdinalIgnoreCase)) return false;
+        return true;
+    }
 
     // ---------------- 监控页动态（比赛完成 / 球员满级，从日志流提取） ----------------
 
@@ -301,6 +312,11 @@ public partial class MainWindow
         }
 
         var tb = new TextBlock { TextWrapping = TextWrapping.Wrap, LineHeight = 18 };
+        if (lv is LogLevel.Warn or LogLevel.Error or LogLevel.Success)
+        {
+            var barBrush = lv == LogLevel.Error ? BrushBad : lv == LogLevel.Warn ? BrushWarn : BrushOk;
+            tb.Inlines.Add(new Run("▎ ") { Foreground = barBrush, FontWeight = FontWeights.Bold });
+        }
         var timeRun = new Run($"[{time}] ") { Foreground = BrushLogTime };
         tb.Inlines.Add(timeRun);
         if (!string.IsNullOrEmpty(tag))
@@ -348,15 +364,38 @@ public partial class MainWindow
         lock (_logBuffer) snapshot = _logBuffer.ToArray();
         LogList.Items.Clear();
         ResetLogMerge();
+        RebuildLiveLogList();
+    }
+
+    private void RebuildLiveLogList()
+    {
+        (string Msg, LogLevel Lv)[] snapshot;
+        lock (_logBuffer) snapshot = _logBuffer.ToArray();
+        LogList.Items.Clear();
+        ResetLogMerge();
         foreach (var (msg, lv) in snapshot)
-            if (PassesLogFilter(msg, lv, _runtimeLogFilter))
+            if (PassesLiveLogFilter(msg, lv))
                 AppendLogItem(msg, lv);
-        // 重渲后回到最新一条：切档时用户要的是「从现在起只看这几档」，不是停留在旧位置
         if (LogList.Items.Count > 0)
             LogList.ScrollIntoView(LogList.Items[LogList.Items.Count - 1]);
         _logUnread = 0;
         UpdateLogEmptyHint();
         UpdateLogJumpBadge();
+    }
+
+    private void TxtLiveLogSearch_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (!IsLoaded) return;
+        _liveLogSearch = TxtLiveLogSearch.Text.Trim();
+        TxtLiveLogSearchHint.Visibility = TxtLiveLogSearch.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        RebuildLiveLogList();
+    }
+
+    private void ChkLiveLogErrorsOnly_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!IsLoaded) return;
+        _liveLogErrorsOnly = ChkLiveLogErrorsOnly.IsChecked == true;
+        RebuildLiveLogList();
     }
 
     /// <summary>

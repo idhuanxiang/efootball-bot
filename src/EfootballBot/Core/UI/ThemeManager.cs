@@ -36,6 +36,7 @@ public static class ThemeManager
 #endif
     private static bool _wpfUiDarkApplied;
     private static string _activeTheme = Obsidian;
+    public static string ActiveTheme => _activeTheme;
     private static readonly Lazy<Brush> _cachedNoiseBrush = new(CreateNoiseBrush);
 
     /// <summary>规范化主题名称；旧配置（Dark / Light / DeepBlue / Amber）及未知值回落到黑曜极夜。</summary>
