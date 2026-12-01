@@ -612,7 +612,8 @@ public sealed class OcrRecognizer : IDisposable
     public OcrRecognizer(OcrEngineKind engine, string? preferredTag = null,
         int downscaleLongSide = DefaultDownscaleLongSide, bool preferInt8 = true,
         EfootballBot.Core.Config.UnlimitedOcrConfig? unlimitedOcr = null, OcrTuning? tuning = null,
-        EfootballBot.Core.Config.VisionSidecarConfig? sidecar = null)
+        EfootballBot.Core.Config.VisionSidecarConfig? sidecar = null,
+        Action<string, LogLevel>? log = null)
     {
         EngineKind = engine;
         _downscaleLongSide = downscaleLongSide;
@@ -620,6 +621,7 @@ public sealed class OcrRecognizer : IDisposable
         _tuning = tuning ?? OcrTuning.Off;
         _wantsSidecar = engine == OcrEngineKind.Sidecar;
         _sidecarCfg = sidecar;
+        _log = log;
         switch (engine)
         {
             case OcrEngineKind.UnlimitedOcr:
@@ -690,6 +692,7 @@ public sealed class OcrRecognizer : IDisposable
     private readonly OcrTuning _tuning;
     private readonly bool _wantsSidecar;
     private readonly EfootballBot.Core.Config.VisionSidecarConfig? _sidecarCfg;
+    private readonly Action<string, LogLevel>? _log;
     private DateTime _sidecarRetryAt;
 
     /// <summary>
@@ -752,6 +755,7 @@ public sealed class OcrRecognizer : IDisposable
             _backend = restored;
             EngineKind = OcrEngineKind.Sidecar;
             FallbackNote = null;
+            _log?.Invoke("vision-svc 重试成功，OCR 已切回侧车", LogLevel.Info);
             try { old.Dispose(); } catch { }
         }
         catch (Exception ex)
@@ -787,12 +791,15 @@ public sealed class OcrRecognizer : IDisposable
                     EngineKind = OcrEngineKind.SimdPaddle;
                     FallbackNote = $"vision-svc 运行时异常已回退 SimdPaddle：{ex.Message}";
                     _sidecarRetryAt = DateTime.UtcNow.AddMinutes(5);
+                    _log?.Invoke(FallbackNote + "（5 分钟后重试侧车）", LogLevel.Warn);
                 }
                 catch (Exception ex2)
                 {
                     _backend = new RapidV6OcrBackend(_preferInt8);
                     EngineKind = OcrEngineKind.RapidV6;
-                    FallbackNote = $"vision-svc 运行时异常且 SimdPaddle 失败，已回退 RapidV6：{ex.Message}；{ex2.Message}";
+                    string rapidNote = $"vision-svc 运行时异常且 SimdPaddle 失败，已回退 RapidV6：{ex.Message}；{ex2.Message}";
+                    FallbackNote = rapidNote;
+                    _log?.Invoke(rapidNote, LogLevel.Warn);
                 }
                 result = await _backend.RecognizeAsync(scaled, ct).ConfigureAwait(false);
             }

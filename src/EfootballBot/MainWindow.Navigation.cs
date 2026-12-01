@@ -468,25 +468,35 @@ public partial class MainWindow
         DotWgc.Fill = wgc ? BrushOk : BrushBad;
         _homeVm.CaptureOk = wgc;
 
-        // OCR 引擎：PP-OCRv6 模型随程序自带、不依赖系统语言包
-        try
+        // OCR 引擎：PP-OCRv6 模型随程序自带、不依赖系统语言包。
+        // 就绪点必须真检查模型文件：模型缺失时 SimdPaddle / RapidV6 都加载不了（侧车也共用
+        // 这套 models）。原实现无条件置绿，用户要等运行时日志报错才知道 OCR 坏了。
+        string? missingModel = null;
+        foreach (var rel in new[]
+                 {
+                     new[] { "models", "v6", "PP-OCRv6_det_small.onnx" },
+                     new[] { "models", "v6", "PP-OCRv6_rec_small.onnx" },
+                     new[] { "models", "v6", "ppocrv6_small_dict.txt" },
+                     new[] { "models", "v5", "ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx" },
+                 })
         {
-            DotOcr.Fill = BrushOk;
-            _homeVm.OcrOk = true;
-            TxtOcr.Text = _cfg.OcrEngine switch
+            if (AppPaths.FindBundledFile(rel) is null)
+            {
+                missingModel = $"{rel[1]}/{rel[2]}";
+                break;
+            }
+        }
+        DotOcr.Fill = missingModel is null ? BrushOk : BrushBad;
+        _homeVm.OcrOk = missingModel is null;
+        TxtOcr.Text = missingModel is null
+            ? _cfg.OcrEngine switch
             {
                 OcrEngineKind.RapidV6 => "OCR 引擎（RapidOCR Small）",
                 OcrEngineKind.UnlimitedOcr => "OCR 引擎（Unlimited-OCR 外部服务）",
                 OcrEngineKind.Sidecar => "OCR 引擎（Rust Sidecar）",
                 _ => "OCR 引擎（SimdPaddle）",
-            };
-        }
-        catch
-        {
-            DotOcr.Fill = BrushBad;
-            TxtOcr.Text = "OCR 不可用";
-            _homeVm.OcrOk = false;
-        }
+            }
+            : $"OCR 不可用（缺少 {missingModel}）";
 
         // 游戏窗口
         TxtGame.Text = "游戏窗口（eFootball）";

@@ -171,6 +171,10 @@ public partial class MainWindow
     {
         if (PnlUnlimitedOcr is null) return; // XAML 初始化早期可能尚未建好
         PnlUnlimitedOcr.Visibility = CmbOcrEngine.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
+        // 选「Rust sidecar」引擎时必须同时打开侧车总开关：SidecarOcrBackend 构造第一件事就是
+        // 检查 Enabled，未勾选会立即回退 SimdPaddle——用户以为在用侧车，实际跑的是进程内引擎。
+        if (CmbOcrEngine.SelectedIndex == 3 && ChkVisionSidecar is { IsChecked: not true })
+            ChkVisionSidecar.IsChecked = true;
     }
 
     /// <summary>按当前勾选状态刷新侧车提示（勾选/启用后不再一直显示“已关闭”）。</summary>
@@ -274,6 +278,13 @@ public partial class MainWindow
 
         // Rust 视觉 sidecar：开关 + 就绪/自检状态（只做提示，找不到或自检失败时引擎自动回退）
         ChkVisionSidecar.IsChecked = _cfg.VisionSidecar.Enabled;
+        // 引擎选了 Sidecar 但总开关关着：SidecarOcrBackend 会直接回退进程内，界面与实际不符。
+        // 加载时把配置纠成一致（勾选后 SaveConfigFromUi 会回写为 true）。
+        if (_cfg.OcrEngine == OcrEngineKind.Sidecar && !_cfg.VisionSidecar.Enabled)
+        {
+            _cfg.VisionSidecar.Enabled = true;
+            ChkVisionSidecar.IsChecked = true;
+        }
         RefreshVisionSidecarState();
 
         // OCR 频率 / 预览间隔：配置值可能是手改的（不在预设档位里）。原来匹配不到就什么都不设，

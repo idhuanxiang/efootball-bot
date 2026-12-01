@@ -102,7 +102,11 @@ public sealed class PerceptionPipeline : IDisposable
         {
             return await _detector.DetectAsync(frame, ct);
         }
-        catch (InvalidOperationException ex) when (_detector is SidecarDetector)
+        // 侧车检测的失败形态不止 InvalidOperationException：启动管道连接超时是 TimeoutException，
+        // 管道写失败可能是 IOException。只捕 InvalidOperationException 会让这些异常冒泡到主循环，
+        // 只能靠「连续异常」退避重试，迟迟不回退进程内 YOLO。这里除取消/已释放外一律熔断回退。
+        catch (Exception ex) when (ex is not (OperationCanceledException or ObjectDisposedException)
+                                   && _detector is SidecarDetector)
         {
             try { _detector.Dispose(); } catch { }
             _detector = _cfg is not null && _factory is not null && _log is not null

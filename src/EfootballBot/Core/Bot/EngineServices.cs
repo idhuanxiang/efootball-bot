@@ -61,7 +61,7 @@ public static class EngineServices
                 return _ocr;
             }
 
-            var created = new OcrRecognizer(cfg.OcrEngine, unlimitedOcr: cfg.UnlimitedOcr, tuning: BuildTuning(cfg), sidecar: cfg.VisionSidecar);
+            var created = new OcrRecognizer(cfg.OcrEngine, unlimitedOcr: cfg.UnlimitedOcr, tuning: BuildTuning(cfg), sidecar: cfg.VisionSidecar, log: log);
             var old = _ocr;
             _ocr = created;
             _ocrKey = key;

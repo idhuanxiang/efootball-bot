@@ -425,6 +425,11 @@ public sealed class BotEngine : IDisposable
         // 推理资源走进程级缓存（P0-10）：停止挂机后 Worker 保活，下次开始直接复用，
         // 不再重新加载 30MB 级 OCR 模型（旧实现每次开始白花 1~3 秒）。
         _factory = EngineServices.AcquireFactory(cfg, LogInternal);
+        // 每次新建引擎都清掉上次会话的侧车自检结论：失败可能是暂时的（如模型刚下载完），
+        // 而 StartCaptureAsync 里的 Reset 只在 UseForCapture=true 时执行——只用侧车 OCR/YOLO 时
+        // 旧结论会一直挡住侧车，直到 5 分钟重试或重启进程。
+        if (cfg.VisionSidecar.Enabled)
+            Vision.Sidecar.VisionSidecarSelfCheck.Reset();
         Ocr = EngineServices.AcquireOcr(cfg, LogInternal, out bool ocrReused);
         if (Ocr.FallbackNote is { } fallbackNote)
             LogInternal($"OCR 引擎回退：{fallbackNote}（现用 {Ocr.LanguageTag}）", LogLevel.Warn);
