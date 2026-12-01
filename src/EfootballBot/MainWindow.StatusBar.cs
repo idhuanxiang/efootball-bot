@@ -5,7 +5,7 @@ using System.Windows.Media;
 // ===========================================================================
 // 底部状态栏：环境四项（手柄驱动 / 后台捕获 / OCR / 游戏窗口）常驻显示，
 // 不必切回首页或左栏就能看到；右侧显示作息调度（启用时：活跃时段 + 今日已挂机/每日上限）。
-// 数据全部来自已有状态（_env* 标志、每日汇总、配置），本文件只负责显示，不做任何检测。
+// 数据全部来自 HomeViewModel 与每日汇总、配置，本文件只负责显示，不做任何检测。
 // ===========================================================================
 
 namespace EfootballBot;
@@ -15,11 +15,11 @@ public partial class MainWindow
     private void RefreshStatusBar()
     {
         if (StatusBar is null) return;
-        SbDotPad.Fill = _envPadOk ? BrushOk : BrushWarn;   // 缺驱动：开始挂机时自动安装，黄灯而非红灯
-        SbDotCapture.Fill = _envCaptureOk ? BrushOk : BrushBad;
-        SbDotOcr.Fill = _envOcrOk ? BrushOk : BrushBad;
-        SbDotGame.Fill = _envGameFound ? BrushOk : BrushIdle;
-        TxtStatusGame.Text = _envGameFound ? "游戏窗口" : "游戏窗口（未找到）";
+        SbDotPad.Fill = _homeVm.PadOk ? BrushOk : BrushWarn;   // 缺驱动：开始挂机时自动安装，黄灯而非红灯
+        SbDotCapture.Fill = _homeVm.CaptureOk ? BrushOk : BrushBad;
+        SbDotOcr.Fill = _homeVm.OcrOk ? BrushOk : BrushBad;
+        SbDotGame.Fill = _homeVm.GameFound ? BrushOk : BrushIdle;
+        TxtStatusGame.Text = _homeVm.GameFound ? "游戏窗口" : "游戏窗口（未找到）";
 
         var sch = _cfg?.Schedule;
         if (sch is null || !sch.Enabled)

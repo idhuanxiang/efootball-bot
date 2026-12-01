@@ -4,7 +4,8 @@
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
              mc:Ignorable="d"
-             d:DesignHeight="600" d:DesignWidth="900">
+             d:DesignHeight="600" d:DesignWidth="900"
+             KeyDown="Page_KeyDown">
     <!-- 历史日志查看器：独立 UserControl。
          只负责「列文件 / 读文件 / 按档过滤 / 删除」，宿主通过 LogMessage/OpenPath/
          SaveUiToConfig/PersistFilter 四个委托提供跨页能力（写日志、打开路径、保存配置）。 -->
@@ -19,18 +20,25 @@
             <!-- 工具栏两行（必须包在同一个行容器里：两行都直接放 Grid 会都落在 Row 0 叠在一起） -->
             <StackPanel Grid.Row="0">
             <Grid>
-                <StackPanel Orientation="Horizontal">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0" Orientation="Horizontal">
                     <Rectangle Style="{StaticResource CardTitleBar}"/>
                     <TextBlock Text="日志历史" Style="{StaticResource CardTitle}" VerticalAlignment="Center"/>
                 </StackPanel>
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                <WrapPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right">
                     <Button x:Name="BtnRefreshLogs" Content="刷新" Style="{StaticResource GhostBtn}"
+                            AutomationProperties.Name="刷新日志列表"
                             Height="26" MinHeight="26" Padding="11,0" FontSize="{StaticResource FontSize11_5}" Click="BtnRefreshLogs_Click"/>
                     <Button x:Name="BtnOpenLogFolder2" Content="打开文件夹" Style="{StaticResource GhostBtn}"
+                            AutomationProperties.Name="打开日志文件夹"
                             Height="26" MinHeight="26" Padding="11,0" FontSize="{StaticResource FontSize11_5}" Margin="7,0,0,0" Click="BtnOpenLogFolder_Click"/>
                     <Button x:Name="BtnDeleteLog" Content="删除选中" Style="{StaticResource DangerOutlineBtn}"
+                            AutomationProperties.Name="删除选中的日志文件"
                             Height="26" MinHeight="26" Padding="11,0" FontSize="{StaticResource FontSize11_5}" Margin="7,0,0,0" Click="BtnDeleteLog_Click"/>
-                </StackPanel>
+                </WrapPanel>
             </Grid>
             <Grid Margin="0,9,0,0">
                 <Grid.ColumnDefinitions>
@@ -40,14 +48,17 @@
                 </Grid.ColumnDefinitions>
                 <ComboBox x:Name="CmbLogFiles" Grid.Column="0" MinWidth="110" MaxWidth="300"
                           VerticalAlignment="Center"
+                          AutomationProperties.Name="日志文件列表"
                           SelectionChanged="CmbLogFiles_SelectionChanged"/>
                 <TextBox x:Name="TxtHistoryLogSearch" Grid.Column="1" Width="136" Height="28"
                          Margin="8,0,0,0" Padding="6,3" FontSize="{StaticResource FontSize11_5}" VerticalContentAlignment="Center"
                          Background="{DynamicResource Surface2}" BorderBrush="{DynamicResource HairlineStrong}"
-                         ToolTip="按关键词过滤当前日志内容（不区分大小写）"
-                         TextChanged="TxtHistoryLogSearch_TextChanged"/>
+                         AutomationProperties.Name="搜索日志内容"
+                         ToolTip="按关键词过滤当前日志内容（不区分大小写）；Ctrl+F 聚焦，Esc 清空"
+                         TextChanged="TxtHistoryLogSearch_TextChanged" KeyDown="TxtHistoryLogSearch_KeyDown"/>
                 <ComboBox x:Name="CmbHistoryLogFilter" Grid.Column="2" Width="118" FontSize="{StaticResource FontSize11_5}"
                           Margin="8,0,0,0" VerticalAlignment="Center" SelectedIndex="0"
+                          AutomationProperties.Name="日志显示过滤"
                           ToolTip="历史日志显示过滤（文件内容不受影响：仅关键流程含里程碑与提醒/报错）"
                           SelectionChanged="CmbHistoryLogFilter_SelectionChanged">
                     <ComboBoxItem Content="全部"/>
@@ -61,6 +72,7 @@
             <Border Grid.Row="1" Style="{StaticResource Inset}" Margin="0,10,0,0">
                 <ListBox x:Name="LogFileContent" Background="Transparent" BorderThickness="0"
                          Margin="6" FontFamily="{StaticResource NumberFont}" FontSize="{StaticResource FontSize11_5}"
+                         AutomationProperties.Name="日志内容"
                          VirtualizingStackPanel.IsVirtualizing="True"
                          VirtualizingStackPanel.VirtualizationMode="Recycling"
                          ScrollViewer.VerticalScrollBarVisibility="Auto"
@@ -94,7 +106,8 @@
 
             <!-- 状态栏 -->
             <Grid Grid.Row="2" Margin="2,8,0,0">
-                <TextBlock x:Name="LogFileStatus" Text="—" Foreground="{DynamicResource TextMuted}" FontSize="{StaticResource FontSize11_5}"/>
+                <TextBlock x:Name="LogFileStatus" Text="—" Foreground="{DynamicResource TextMuted}" FontSize="{StaticResource FontSize11_5}"
+                           AutomationProperties.Name="日志状态" AutomationProperties.LiveSetting="Polite"/>
             </Grid>
         </Grid>
     </Border>

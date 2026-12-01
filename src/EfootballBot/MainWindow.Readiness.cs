@@ -16,10 +16,6 @@ public partial class MainWindow
 {
     private DispatcherTimer? _readinessTimer;
     private bool _readinessBusy;
-    private bool _envPadOk = true;
-    private bool _envCaptureOk = true;
-    private bool _envOcrOk = true;
-    private bool _envGameFound;
 
     /// <summary>启动游戏窗口轮询（幂等）。</summary>
     private void StartReadinessWatch()
@@ -40,9 +36,9 @@ public partial class MainWindow
             string proc = ActiveProcessName;
             bool found = await Task.Run(() => GameWindow.FindFirst(proc) is not null);
             if (IsWindowClosing || !IsLoaded) return;
-            if (found != _envGameFound)
+            if (found != _homeVm.GameFound)
             {
-                _envGameFound = found;
+                _homeVm.GameFound = found;
                 DotGame.Fill = found ? BrushOk : BrushIdle;
                 RefreshHomeReadiness();
             }
@@ -56,22 +52,15 @@ public partial class MainWindow
     {
         if (TxtHomeReady is null) return;
 
-        HomeDotPad.Fill = _envPadOk ? BrushOk : BrushBad;
-        HomeDotCapture.Fill = _envCaptureOk ? BrushOk : BrushBad;
-        HomeDotOcr.Fill = _envOcrOk ? BrushOk : BrushBad;
-        HomeDotGame.Fill = _envGameFound ? BrushOk : BrushIdle;
+        HomeDotPad.Fill = _homeVm.PadOk ? BrushOk : BrushBad;
+        HomeDotCapture.Fill = _homeVm.CaptureOk ? BrushOk : BrushBad;
+        HomeDotOcr.Fill = _homeVm.OcrOk ? BrushOk : BrushBad;
+        HomeDotGame.Fill = _homeVm.GameFound ? BrushOk : BrushIdle;
 
-        var problems = new List<string>();
-        if (!_envCaptureOk) problems.Add("后台捕获不可用");
-        if (!_envOcrOk) problems.Add("OCR 不可用");
-        if (!_envPadOk) problems.Add("ViGEmBus 驱动未安装（开始时自动安装）");
-        if (!_envGameFound) problems.Add("未找到 eFootball 窗口，请先启动游戏");
-
-        bool allOk = problems.Count == 0;
-        bool hard = !_envCaptureOk || !_envOcrOk;
+        var (allOk, hard, message) = _homeVm.Readiness();
         HomeReadyBanner.BorderBrush = allOk ? BrushOk : hard ? BrushBad : BrushWarn;
-        TxtHomeReady.Text = allOk ? "环境就绪，可以开始挂机。" : string.Join(" · ", problems);
-        BtnHomeQuickGame.Visibility = _envGameFound ? Visibility.Collapsed : Visibility.Visible;
+        TxtHomeReady.Text = message;
+        BtnHomeQuickGame.Visibility = _homeVm.GameFound ? Visibility.Collapsed : Visibility.Visible;
         RefreshStatusBar(); // 底部状态栏与首页就绪检查同源刷新
     }
 }

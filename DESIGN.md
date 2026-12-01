@@ -180,6 +180,9 @@ Glass 世界强制 Acrylic（Mica 只有"纸感"，做不出透过去的黑玻�
 - **容器**：`Card`（扁平分区：只留上发丝线，不画闭合框）、`Inset`（凹槽）、`RailCard`（操作栏）、`StatTile`（右栏统计格）、`Chip`（胶囊标签）。
 - **滚动**：默认 `ScrollBar` 常显（日志用）；`PageScroll` 是悬浮细条（页面用，静止不可见）。
 - **表格**：`NetRowStyle` / `NetHeaderStyle`（ListView）、`NetDataHeader` / `NetDataCell` / `NetDataRow`（DataGrid）。
+- **设置行**：`views:SettingRow`（`Views/SettingRow.cs` + `Templates.xaml` 隐式模板）——
+  左标签（默认 104px）+ 右控件，垂直居中；`LabelWidth` 可覆盖。设置页不再手抄
+  「FieldLabel + 10px 间距 + StackPanel」这段布局。
 
 **状态规则**：一个控件的默认/悬停/按下/选中/禁用**四态写在同一个 ControlTemplate 里**。
 不要用触发器从外面改别人的属性（曾经的"点了没反应""悬停变白底看不见字"都出自这里）。
@@ -223,6 +226,8 @@ Glass 世界强制 Acrylic（Mica 只有"纸感"，做不出透过去的黑玻�
    **不用**写 `Visibility` 之外的任何接线 —— 那是路由表的事。
 5. **左栏按钮**：`<Button x:Name="BtnXxx" Style="{StaticResource NavToolBtn}" Click="BtnXxx_Click">`，
    `Click` 里只写 `SaveUiToConfig(); NavigateTo(NavMode.Xxx);`。
+6. **页面状态放 ViewModel**：`ViewModels/XxxViewModel.cs` 持有该页的筛选/搜索/加载代号等状态与
+   纯逻辑（例：`LogViewerViewModel`、`HomeViewModel`）；code-behind 只做「事件 → VM → 更新控件」。
 
 新增页面**不需要**：改 `NavigateTo` 的 Visibility 墙、改 `ShowByTag`、改 `SyncSubTabs`、改分区显隐。
 （这些墙都已经删掉，换成表驱动了。）
