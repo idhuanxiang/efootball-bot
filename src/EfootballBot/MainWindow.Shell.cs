@@ -44,7 +44,6 @@ public partial class MainWindow
                 Mode = NavMode.Game,
                 Section = TopSection.Game,
                 Panels = [Slot(PanelIntl)],
-                SubMenus = [Slot(SubMenuIntl)],
             },
 
             // ---- 设置：开发者页复用同一个面板，只是页签与左栏高亮不同 ----
@@ -138,7 +137,7 @@ public partial class MainWindow
 
         _sectionMembers = new Dictionary<TopSection, FrameworkElement[]>
         {
-            [TopSection.Game] = [NavLabelGame, RbIntl, BtnWindowRescue],
+            [TopSection.Game] = [NavLabelGame, SubMenuIntl],
             [TopSection.Tools] =
                 [NavLabelTools, BtnSettings, BtnDevTools, BtnUpdate, BtnGitHub, BtnNetwork, BtnLogViewer, BtnFeedback],
             [TopSection.About] = [NavLabelAbout, BtnAbout, BtnLegal],
@@ -196,6 +195,11 @@ public partial class MainWindow
         }
         SubMenuHost.Visibility = anySubMenu ? Visibility.Visible : Visibility.Collapsed;
 
+        // ---------- 左栏布局（首页与挂机页均整块隐藏，工具/关于页保留） ----------
+        bool hideLeft = mode == NavMode.Home;
+        LeftRailBorder.Visibility = hideLeft ? Visibility.Collapsed : Visibility.Visible;
+        LeftCol.Width = hideLeft ? new GridLength(0) : new GridLength(196);
+
         // ---------- 右栏布局 ----------
         if (mode == NavMode.Home) ApplyHomeLayout();
         else if (mode != NavMode.Game) SetRightPanelCollapsed(true);   // 工具页默认收起实时画面，保留展开条
@@ -228,7 +232,7 @@ public partial class MainWindow
         if (mode == NavMode.Settings && !_devMode)
         {
             bool anyVisibleChecked =
-                SubRbImp1.IsChecked == true || SubRbImp2.IsChecked == true || SubRbImp3.IsChecked == true ||
+                SubRbImp1.IsChecked == true || SubRbImp2.IsChecked == true || SubRbImp3.IsChecked == true || SubRbImp4.IsChecked == true ||
                 SubRbSetDisplay.IsChecked == true || SubRbSetInput.IsChecked == true || SubRbSetDaily.IsChecked == true;
             if (!anyVisibleChecked) SubRbImp1.IsChecked = true;
         }
@@ -253,6 +257,7 @@ public partial class MainWindow
             SubRbImp1.IsChecked == true ? (SubRbImp1.Tag as string ?? "Imp1") :
             SubRbImp2.IsChecked == true ? (SubRbImp2.Tag as string ?? "Imp2") :
             SubRbImp3.IsChecked == true ? (SubRbImp3.Tag as string ?? "Imp3") :
+            SubRbImp4.IsChecked == true ? (SubRbImp4.Tag as string ?? "Imp4") :
             SubRbSetDisplay.IsChecked == true ? (SubRbSetDisplay.Tag as string ?? "RbSetDisplay") :
             SubRbSetInput.IsChecked == true ? (SubRbSetInput.Tag as string ?? "RbSetInput") :
             SubRbSetDaily.IsChecked == true ? (SubRbSetDaily.Tag as string ?? "RbSetDaily") :

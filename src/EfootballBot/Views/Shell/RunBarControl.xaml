@@ -4,27 +4,119 @@
              Visibility="Collapsed" Height="34"
              HorizontalAlignment="Right" VerticalAlignment="Center" Margin="12,0,12,0"
              AutomationProperties.Name="挂机运行状态">
-    <Border CornerRadius="{StaticResource RadiusPill}" Padding="13,0,4,0"
+    <UserControl.Resources>
+        <Style x:Key="RunBarCircleBtn" TargetType="Button">
+            <Setter Property="Width" Value="26"/>
+            <Setter Property="Height" Value="26"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextSecondary}"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource AppFocusVisual}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bg" CornerRadius="13"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bg" Property="Background" Value="{DynamicResource HoverBg}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="bg" Property="Background" Value="{DynamicResource ControlFill}"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.35"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="RunBarStopBtn" TargetType="Button" BasedOn="{StaticResource RunBarCircleBtn}">
+            <Setter Property="Background" Value="{DynamicResource DangerSoft}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource DangerBorder}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Foreground" Value="{DynamicResource DangerText}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bg" CornerRadius="13"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bg" Property="Background" Value="{DynamicResource Danger}"/>
+                                <Setter TargetName="bg" Property="BorderBrush" Value="{DynamicResource Danger}"/>
+                                <Setter Property="Foreground" Value="White"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="bg" Property="Opacity" Value="0.85"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.35"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </UserControl.Resources>
+
+    <Border CornerRadius="17" Padding="12,0,4,0"
             Background="{DynamicResource ControlFill}"
             BorderBrush="{DynamicResource LiquidGlassStroke}" BorderThickness="1">
         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
             <Ellipse x:Name="RunBarDot" x:FieldModifier="internal" Width="7" Height="7" Margin="0,0,7,0" Fill="{DynamicResource Success}"/>
-            <TextBlock x:Name="TxtRunBarState" x:FieldModifier="internal" FontSize="{StaticResource FontSize12}" FontWeight="SemiBold" VerticalAlignment="Center"/>
-            <TextBlock x:Name="TxtRunBarMode" x:FieldModifier="internal" FontSize="{StaticResource FontSize12}" Margin="9,0,0,0" MaxWidth="120" TextTrimming="CharacterEllipsis"
+            <TextBlock x:Name="TxtRunBarState" x:FieldModifier="internal" FontSize="{StaticResource FontSize12}" FontWeight="SemiBold"
+                       Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center"/>
+            <Border Width="1" Height="12" Background="{DynamicResource Divider}" Margin="9,0" VerticalAlignment="Center"/>
+            <TextBlock x:Name="TxtRunBarMode" x:FieldModifier="internal" FontSize="{StaticResource FontSize12}" MaxWidth="112" TextTrimming="CharacterEllipsis"
                        VerticalAlignment="Center" Foreground="{DynamicResource TextSecondary}"/>
-            <TextBlock x:Name="TxtRunBarMatches" x:FieldModifier="internal" FontSize="{StaticResource FontSize11}" Margin="9,0,0,0" VerticalAlignment="Center"
-                       Foreground="{DynamicResource TextMuted}"/>
-            <TextBlock x:Name="TxtRunBarElapsed" x:FieldModifier="internal" FontSize="{StaticResource FontSize11}" Margin="9,0,8,0" VerticalAlignment="Center"
-                       Foreground="{DynamicResource TextMuted}"/>
-            <Button x:Name="BtnRunBarSwitch" x:FieldModifier="internal" Content="⇄" Style="{StaticResource GhostBtn}" Width="28" Height="26" MinWidth="0" Padding="0"
+            <TextBlock x:Name="TxtRunBarMatches" x:FieldModifier="internal" FontSize="{StaticResource FontSize11_5}" FontFamily="{StaticResource NumberFont}"
+                       Margin="8,0,0,0" VerticalAlignment="Center" Foreground="{DynamicResource TextMuted}"/>
+            <TextBlock x:Name="TxtRunBarElapsed" x:FieldModifier="internal" FontSize="{StaticResource FontSize11_5}" FontFamily="{StaticResource NumberFont}"
+                       Margin="7,0,0,0" VerticalAlignment="Center" Foreground="{DynamicResource TextMuted}"/>
+            <Border Width="1" Height="14" Background="{DynamicResource Divider}" Margin="10,0,6,0" VerticalAlignment="Center"/>
+            <Button x:Name="BtnRunBarSwitch" x:FieldModifier="internal" Style="{StaticResource RunBarCircleBtn}"
                     AutomationProperties.Name="切换挂机模式" Margin="0,0,2,0"
                     ToolTip="切换模式：直接切到另一个挂机模式（先停当前再启动目标，不二次确认）"
-                    Click="OnSwitch"/>
-            <Button x:Name="BtnRunBarPause" x:FieldModifier="internal" Content="⏸" Style="{StaticResource GhostBtn}" Width="28" Height="26" MinWidth="0" Padding="0"
-                    AutomationProperties.Name="暂停或继续挂机" Margin="0,0,2,0" ToolTip="暂停挂机"
-                    Click="OnPause"/>
-            <Button x:Name="BtnRunBarStop" x:FieldModifier="internal" Content="■" Style="{StaticResource DangerBtn}" Width="28" Height="26" MinWidth="0" Padding="0"
-                    AutomationProperties.Name="停止挂机" ToolTip="停止挂机" Click="OnStop"/>
+                    Click="OnSwitch">
+                <Canvas Width="14" Height="14">
+                    <Path Data="M2.5,4.8 H11.5 M9,2.3 L11.5,4.8 L9,7.3 M11.5,9.2 H2.5 M5,6.7 L2.5,9.2 L5,11.7"
+                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                          StrokeThickness="1.35" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                </Canvas>
+            </Button>
+            <Button x:Name="BtnRunBarPause" x:FieldModifier="internal" Style="{StaticResource RunBarCircleBtn}"
+                    AutomationProperties.Name="暂停或继续挂机" Margin="0,0,3,0" ToolTip="暂停挂机"
+                    Click="OnPause">
+                <Grid Width="12" Height="12">
+                    <Path x:Name="IconRunBarPause" x:FieldModifier="internal"
+                          Data="M3,2 V10 M9,2 V10"
+                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                          StrokeThickness="2" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                    <Path x:Name="IconRunBarPlay" x:FieldModifier="internal" Visibility="Collapsed"
+                          Data="M3.2,2.2 L10.2,6 L3.2,9.8 Z"
+                          Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                          StrokeThickness="1" StrokeLineJoin="Round"/>
+                </Grid>
+            </Button>
+            <Button x:Name="BtnRunBarStop" x:FieldModifier="internal" Style="{StaticResource RunBarStopBtn}"
+                    AutomationProperties.Name="停止挂机" ToolTip="停止挂机" Click="OnStop">
+                <Border Width="8" Height="8" CornerRadius="1.5"
+                        Background="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+            </Button>
         </StackPanel>
     </Border>
 </UserControl>

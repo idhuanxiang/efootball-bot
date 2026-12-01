@@ -99,18 +99,7 @@
                     <StackPanel x:Name="LeagueContent" x:FieldModifier="internal">
                         <Border Style="{StaticResource Card}">
                             <StackPanel>
-                                <DockPanel>
-                                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                                        <ComboBox x:Name="CmbPresetMyLeague" x:FieldModifier="internal" Width="136" Height="28"
-                                                  AutomationProperties.Name="我的联赛预设"
-                                                  SelectionChanged="On_CmbPreset_SelectionChanged"/>
-                                        <Button Content="保存预设" Style="{StaticResource GhostBtn}" Height="28" Margin="6,0,0,0"
-                                                Tag="League" Click="On_BtnSavePreset_Click"/>
-                                        <Button Content="删除" Style="{StaticResource GhostBtn}" Height="28" Margin="4,0,0,0"
-                                                Tag="League" Click="On_BtnDeletePreset_Click"/>
-                                    </StackPanel>
-                                    <TextBlock Text="我的联赛挂机" Style="{StaticResource PageTitle}"/>
-                                </DockPanel>
+                                <TextBlock Text="我的联赛挂机" Style="{StaticResource PageTitle}"/>
                                 <TextBlock Style="{StaticResource PageSub}" Text="自动核对难度、购加成道具并打完「我的联赛」全部比赛"/>
 
                                 <WrapPanel Orientation="Horizontal" Margin="0,16,0,0" VerticalAlignment="Center">
@@ -214,7 +203,8 @@
                                 <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
                                     <Rectangle Style="{StaticResource CardTitleBar}"/>
                                     <TextBlock Text="满级换人" Style="{StaticResource H2}"/>
-                                <Border Style="{StaticResource BadgeRisk}">
+                                <Border Style="{StaticResource BadgeRisk}" Cursor="Help" ToolTipService.InitialShowDelay="150"
+                                        ToolTip="现阶段只能自动更换色卡，普卡无法自动培养，请切换手动模式">
                                     <TextBlock Text="有风险" FontSize="{StaticResource FontSize10_5}" Foreground="{DynamicResource DangerText}"/>
                                 </Border>
                                 </StackPanel>
@@ -223,7 +213,7 @@
                                               Margin="0,0,10,4" Checked="On_ChkAutoSwapMaxLevel_Checked">
                                         <TextBlock Text="满级自动换人" VerticalAlignment="Center"/>
                                     </CheckBox>
-                                    <ComboBox x:Name="CmbAutoSwapEvery" x:FieldModifier="internal" Height="30" Width="86"
+                                    <ComboBox x:Name="CmbAutoSwapEvery" x:FieldModifier="internal" Height="32" Width="86"
                                               Margin="0,0,10,4" SelectedIndex="3" VerticalAlignment="Center">
                                         <ComboBoxItem Content="每1场"/>
                                         <ComboBoxItem Content="每2场"/>
@@ -232,12 +222,9 @@
                                         <ComboBoxItem Content="每10场"/>
                                     </ComboBox>
                                     <Button x:Name="BtnTestSwap" x:FieldModifier="internal" Content="一键测试换人" Style="{StaticResource GhostBtn}"
-                                            Height="34" Padding="14,0" FontSize="{StaticResource FontSize12_5}" Margin="0,0,0,4"
+                                            Height="32" Padding="14,0" FontSize="{StaticResource FontSize12_5}" Margin="0,0,0,4"
                                             Click="On_BtnTestSwap_Click"/>
                                 </WrapPanel>
-                                <TextBlock Style="{StaticResource SmallText}"
-                                           Text="现阶段只能自动更换色卡，普卡无法自动培养，请切换手动模式"
-                                           Foreground="{DynamicResource Warning}" Margin="0,8,0,0"/>
                             </StackPanel>
                         </Border>
                     </StackPanel>
@@ -246,18 +233,7 @@
                     <StackPanel x:Name="WeeklyContent" x:FieldModifier="internal" Visibility="Collapsed">
                         <Border Style="{StaticResource Card}">
                             <StackPanel>
-                                <DockPanel>
-                                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                                        <ComboBox x:Name="CmbPresetWeekly" x:FieldModifier="internal" Width="136" Height="28"
-                                                  AutomationProperties.Name="周活动预设"
-                                                  SelectionChanged="On_CmbPreset_SelectionChanged"/>
-                                        <Button Content="保存预设" Style="{StaticResource GhostBtn}" Height="28" Margin="6,0,0,0"
-                                                Tag="Weekly" Click="On_BtnSavePreset_Click"/>
-                                        <Button Content="删除" Style="{StaticResource GhostBtn}" Height="28" Margin="4,0,0,0"
-                                                Tag="Weekly" Click="On_BtnDeletePreset_Click"/>
-                                    </StackPanel>
-                                    <TextBlock Text="周活动挂机" Style="{StaticResource PageTitle}"/>
-                                </DockPanel>
+                                <TextBlock Text="周活动挂机" Style="{StaticResource PageTitle}"/>
                                 <TextBlock Style="{StaticResource PageSub}" Text="自动刷「周活动」，主要奖励拿满后自动换下一个"/>
 
                                 <WrapPanel Orientation="Horizontal" Margin="0,16,0,0" VerticalAlignment="Center">
@@ -371,18 +347,7 @@
                     <StackPanel x:Name="AiLadderContent" x:FieldModifier="internal" Visibility="Collapsed">
                         <Border Style="{StaticResource Card}">
                             <StackPanel>
-                                <DockPanel>
-                                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                                        <ComboBox x:Name="CmbPresetAiLadder" x:FieldModifier="internal" Width="136" Height="28"
-                                                  AutomationProperties.Name="AI天梯预设"
-                                                  SelectionChanged="On_CmbPreset_SelectionChanged"/>
-                                        <Button Content="保存预设" Style="{StaticResource GhostBtn}" Height="28" Margin="6,0,0,0"
-                                                Tag="AiLadder" Click="On_BtnSavePreset_Click"/>
-                                        <Button Content="删除" Style="{StaticResource GhostBtn}" Height="28" Margin="4,0,0,0"
-                                                Tag="AiLadder" Click="On_BtnDeletePreset_Click"/>
-                                    </StackPanel>
-                                    <TextBlock Text="AI天梯联赛挂机" Style="{StaticResource PageTitle}"/>
-                                </DockPanel>
+                                <TextBlock Text="AI天梯联赛挂机" Style="{StaticResource PageTitle}"/>
                                 <TextBlock Style="{StaticResource PageSub}" Text="自动打「eFootball™ 联赛 · 对阵AI」，组别循环冲级"/>
 
                                 <WrapPanel Orientation="Horizontal" Margin="0,16,0,0" VerticalAlignment="Center">
@@ -465,6 +430,7 @@
                                                    HorizontalAlignment="Left"/>
                                         <StackPanel Orientation="Horizontal">
                                             <TextBox x:Name="TxtAiStopAtRating" x:FieldModifier="internal" Width="108" Height="30" Text="0"
+                                                     views:NumericInputBehavior.DigitsOnly="True"
                                                      Background="{DynamicResource Surface2}" BorderBrush="{DynamicResource HairlineStrong}"
                                                      VerticalAlignment="Center" ToolTip="达到该实力评分或更高时自动停止；0=不启用（无限），自定义请输入正整数"/>
                                             <TextBlock Text="分（0=无限）" FontSize="{StaticResource FontSize11_5}" VerticalAlignment="Center" Margin="6,0,0,0"
@@ -591,6 +557,7 @@
                                                     <ComboBoxItem Content="自定义"/>
                                                 </ComboBox>
                                                 <TextBox x:Name="TxtStudGkCount" x:FieldModifier="internal" Width="54" Height="30" Margin="6,0,0,0"
+                                                         views:NumericInputBehavior.DigitsOnly="True"
                                                          VerticalAlignment="Center" Visibility="Collapsed" Text="1"
                                                          ToolTip="输入 0~999 的整数"/>
                                                 <TextBlock Text="个" FontSize="{StaticResource FontSize12}" VerticalAlignment="Center" Margin="6,0,0,0"
@@ -610,6 +577,7 @@
                                                     <ComboBoxItem Content="自定义"/>
                                                 </ComboBox>
                                                 <TextBox x:Name="TxtStudOutfieldCount" x:FieldModifier="internal" Width="54" Height="30" Margin="6,0,0,0"
+                                                         views:NumericInputBehavior.DigitsOnly="True"
                                                          VerticalAlignment="Center" Visibility="Collapsed" Text="1"
                                                          ToolTip="输入 0~999 的整数"/>
                                                 <TextBlock Text="个" FontSize="{StaticResource FontSize12}" VerticalAlignment="Center" Margin="6,0,0,0"
@@ -666,6 +634,7 @@
                                                 <ComboBoxItem Content="全部"/>
                                             </ComboBox>
                                             <TextBox x:Name="TxtStudSkillCount" x:FieldModifier="internal" Width="54" Height="30" Margin="6,0,0,0"
+                                                     views:NumericInputBehavior.DigitsOnly="True"
                                                      VerticalAlignment="Center" Visibility="Collapsed" Text="1"
                                                      ToolTip="输入 0~999 的整数"/>
                                             <TextBlock Text="张" FontSize="{StaticResource FontSize11_5}" VerticalAlignment="Center" Margin="6,0,0,0"

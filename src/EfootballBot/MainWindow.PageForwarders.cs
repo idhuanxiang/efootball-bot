@@ -11,6 +11,9 @@ namespace EfootballBot;
 
 public partial class MainWindow
 {
+    // StatusBar
+    private TextBlock TxtVersionChip => StatusBar.TxtVersionChip;
+
     // FeedbackPage
     private TextBox TxtDiagNote => FeedbackPanel.TxtDiagNote;
     private TextBlock TxtDiagStatus => FeedbackPanel.TxtDiagStatus;
@@ -117,8 +120,6 @@ public partial class MainWindow
     private ComboBox CmbCaptureMode => SettingsPanel.CmbCaptureMode;
     private CheckBox ChkVisionSidecar => SettingsPanel.ChkVisionSidecar;
     private TextBlock TxtVisionSidecarState => SettingsPanel.TxtVisionSidecarState;
-    private Border BannerSidecarParkConflict => SettingsPanel.BannerSidecarParkConflict;
-    private TextBlock TxtParkSidecarHint => SettingsPanel.TxtParkSidecarHint;
     private ComboBox CmbOcrEngine => SettingsPanel.CmbOcrEngine;
     private FrameworkElement PnlUnlimitedOcr => SettingsPanel.PnlUnlimitedOcr;
     private TextBox TxtUnlimitedOcrEndpoint => SettingsPanel.TxtUnlimitedOcrEndpoint;
@@ -182,7 +183,6 @@ public partial class MainWindow
     private Button BtnOpenGameDir => PanelIntl.BtnOpenGameDir;
     private TextBlock TxtPreMatchPath => PanelIntl.TxtPreMatchPath;
     private StackPanel LeagueContent => PanelIntl.LeagueContent;
-    private ComboBox CmbPresetMyLeague => PanelIntl.CmbPresetMyLeague;
     private Button BtnStartMyLeague => PanelIntl.BtnStartMyLeague;
     private Button BtnPauseMyLeague => PanelIntl.BtnPauseMyLeague;
     private Button BtnManualMyLeague => PanelIntl.BtnManualMyLeague;
@@ -201,7 +201,6 @@ public partial class MainWindow
     private ComboBox CmbAutoSwapEvery => PanelIntl.CmbAutoSwapEvery;
     private Button BtnTestSwap => PanelIntl.BtnTestSwap;
     private StackPanel WeeklyContent => PanelIntl.WeeklyContent;
-    private ComboBox CmbPresetWeekly => PanelIntl.CmbPresetWeekly;
     private Button BtnStartWeekly => PanelIntl.BtnStartWeekly;
     private Button BtnPauseWeekly => PanelIntl.BtnPauseWeekly;
     private Button BtnManualWeekly => PanelIntl.BtnManualWeekly;
@@ -211,7 +210,6 @@ public partial class MainWindow
     private EfootballBot.Views.StopConditionEditor StopWeeklyMatches => PanelIntl.StopWeeklyMatches;
     private ComboBox CmbWeeklyAfter => PanelIntl.CmbWeeklyAfter;
     private StackPanel AiLadderContent => PanelIntl.AiLadderContent;
-    private ComboBox CmbPresetAiLadder => PanelIntl.CmbPresetAiLadder;
     private Button BtnStartAiLadder => PanelIntl.BtnStartAiLadder;
     private Button BtnPauseAiLadder => PanelIntl.BtnPauseAiLadder;
     private Button BtnManualAiLadder => PanelIntl.BtnManualAiLadder;

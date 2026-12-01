@@ -60,9 +60,29 @@ public partial class StopConditionEditor : UserControl
             Rb5.IsChecked = match == Rb5;
             Rb10.IsChecked = match == Rb10;
             Rb20.IsChecked = match == Rb20;
-            TxtCustom.Text = match is null && val > 0 ? val.ToString() : "";
+            bool customActive = match is null && val > 0;
+            TxtCustom.Text = customActive ? val.ToString() : "";
+            UpdateCustomHighlight(customActive);
         }
         finally { _syncing = false; }
+    }
+
+    private void UpdateCustomHighlight(bool active)
+    {
+        if (active)
+        {
+            TxtCustom.SetResourceReference(BorderBrushProperty, "AccentBorderStrong");
+            TxtCustom.SetResourceReference(BackgroundProperty, "SelectFill");
+            TxtCustom.SetResourceReference(ForegroundProperty, "SelectFg");
+            TxtCustom.FontWeight = FontWeights.SemiBold;
+        }
+        else
+        {
+            TxtCustom.ClearValue(BorderBrushProperty);
+            TxtCustom.ClearValue(BackgroundProperty);
+            TxtCustom.ClearValue(ForegroundProperty);
+            TxtCustom.ClearValue(FontWeightProperty);
+        }
     }
 
     private void Chip_Checked(object sender, RoutedEventArgs e)
@@ -72,6 +92,7 @@ public partial class StopConditionEditor : UserControl
         try
         {
             TxtCustom.Text = "";
+            UpdateCustomHighlight(false);
             Value = v;
         }
         finally { _syncing = false; }
@@ -87,7 +108,7 @@ public partial class StopConditionEditor : UserControl
                 && Rb10.IsChecked != true && Rb20.IsChecked != true)
             {
                 _syncing = true;
-                try { Rb0.IsChecked = true; Value = 0; }
+                try { Rb0.IsChecked = true; UpdateCustomHighlight(false); Value = 0; }
                 finally { _syncing = false; }
             }
             return;
@@ -98,6 +119,7 @@ public partial class StopConditionEditor : UserControl
             try
             {
                 Rb0.IsChecked = Rb3.IsChecked = Rb5.IsChecked = Rb10.IsChecked = Rb20.IsChecked = false;
+                UpdateCustomHighlight(v > 0);
                 Value = v;
             }
             finally { _syncing = false; }

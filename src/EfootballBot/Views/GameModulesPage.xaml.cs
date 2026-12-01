@@ -14,9 +14,6 @@ public partial class GameModulesPage : UserControl
     public event RoutedEventHandler? Ev_BtnLaunchGame_Click;
     public event RoutedEventHandler? Ev_BtnOpenGameSettings_Click;
     public event RoutedEventHandler? Ev_BtnOpenGameDir_Click;
-    public event SelectionChangedEventHandler? Ev_CmbPreset_SelectionChanged;
-    public event RoutedEventHandler? Ev_BtnSavePreset_Click;
-    public event RoutedEventHandler? Ev_BtnDeletePreset_Click;
     public event RoutedEventHandler? Ev_BtnStartMyLeague_Click;
     public event RoutedEventHandler? Ev_BtnPause_Click;
     public event RoutedEventHandler? Ev_BtnManualStop_Click;
@@ -40,9 +37,6 @@ public partial class GameModulesPage : UserControl
     private void On_BtnLaunchGame_Click(object sender, RoutedEventArgs e) => Ev_BtnLaunchGame_Click?.Invoke(sender, e);
     private void On_BtnOpenGameSettings_Click(object sender, RoutedEventArgs e) => Ev_BtnOpenGameSettings_Click?.Invoke(sender, e);
     private void On_BtnOpenGameDir_Click(object sender, RoutedEventArgs e) => Ev_BtnOpenGameDir_Click?.Invoke(sender, e);
-    private void On_CmbPreset_SelectionChanged(object sender, SelectionChangedEventArgs e) => Ev_CmbPreset_SelectionChanged?.Invoke(sender, e);
-    private void On_BtnSavePreset_Click(object sender, RoutedEventArgs e) => Ev_BtnSavePreset_Click?.Invoke(sender, e);
-    private void On_BtnDeletePreset_Click(object sender, RoutedEventArgs e) => Ev_BtnDeletePreset_Click?.Invoke(sender, e);
     private void On_BtnStartMyLeague_Click(object sender, RoutedEventArgs e) => Ev_BtnStartMyLeague_Click?.Invoke(sender, e);
     private void On_BtnPause_Click(object sender, RoutedEventArgs e) => Ev_BtnPause_Click?.Invoke(sender, e);
     private void On_BtnManualStop_Click(object sender, RoutedEventArgs e) => Ev_BtnManualStop_Click?.Invoke(sender, e);

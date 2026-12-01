@@ -9,7 +9,7 @@ public partial class SettingsPage : UserControl
     public event RoutedEventHandler? Ev_ChkSettingsModifiedOnly_Changed;
     public event TextChangedEventHandler? Ev_TxtSettingsSearch_TextChanged;
     public event RoutedEventHandler? Ev_SettingsTab_Checked;
-    public event RoutedEventHandler? Ev_ChkBackgroundParking_Changed;
+    public event RoutedEventHandler? Ev_ChkScheduleEnabled_Changed;
     public event TextChangedEventHandler? Ev_ScheduleField_TextChanged;
     public event TextChangedEventHandler? Ev_IdleTap_TextChanged;
     public event RoutedEventHandler? Ev_ChkHotkeyEnabled_Changed;
@@ -35,7 +35,7 @@ public partial class SettingsPage : UserControl
     private void On_ChkSettingsModifiedOnly_Changed(object sender, RoutedEventArgs e) => Ev_ChkSettingsModifiedOnly_Changed?.Invoke(sender, e);
     private void On_TxtSettingsSearch_TextChanged(object sender, TextChangedEventArgs e) => Ev_TxtSettingsSearch_TextChanged?.Invoke(sender, e);
     private void On_SettingsTab_Checked(object sender, RoutedEventArgs e) => Ev_SettingsTab_Checked?.Invoke(sender, e);
-    private void On_ChkBackgroundParking_Changed(object sender, RoutedEventArgs e) => Ev_ChkBackgroundParking_Changed?.Invoke(sender, e);
+    private void On_ChkScheduleEnabled_Changed(object sender, RoutedEventArgs e) => Ev_ChkScheduleEnabled_Changed?.Invoke(sender, e);
     private void On_ScheduleField_TextChanged(object sender, TextChangedEventArgs e) => Ev_ScheduleField_TextChanged?.Invoke(sender, e);
     private void On_IdleTap_TextChanged(object sender, TextChangedEventArgs e) => Ev_IdleTap_TextChanged?.Invoke(sender, e);
     private void On_ChkHotkeyEnabled_Changed(object sender, RoutedEventArgs e) => Ev_ChkHotkeyEnabled_Changed?.Invoke(sender, e);

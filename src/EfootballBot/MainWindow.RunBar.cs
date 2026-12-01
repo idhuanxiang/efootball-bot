@@ -34,6 +34,7 @@ public partial class MainWindow
         _runState.UpdateStats(_workerHost?.LastStats, DateTime.Now);
 
         RunBar.Visibility = _runState.IsVisible ? Visibility.Visible : Visibility.Collapsed;
+        RefreshHomeStatusCards();
         if (!_runState.IsVisible) return;
 
         RunBar.TxtRunBarState.Text = _runState.StateText;
@@ -44,7 +45,7 @@ public partial class MainWindow
 
         // 暂停/继续、停止、切换：与 RefreshRunButtons 的口径一致
         bool orphan = running && _activeStartBtn is null;
-        RunBar.BtnRunBarPause.Content = _paused ? "▶" : "⏸";
+        RunBar.SetPaused(_paused);
         RunBar.BtnRunBarPause.ToolTip = _paused ? "继续挂机" : "暂停挂机";
         RunBar.BtnRunBarPause.IsEnabled = !busy && running;
         RunBar.BtnRunBarStop.IsEnabled = !busy && running;

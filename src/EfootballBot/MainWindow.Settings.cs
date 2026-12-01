@@ -201,26 +201,6 @@ public partial class MainWindow
         if (ChkVisionSidecar.IsChecked == true)
             EfootballBot.Core.Vision.Sidecar.VisionSidecarSelfCheck.Reset();
         RefreshVisionSidecarState();
-        RefreshParkSidecarHint();
-    }
-
-    /// <summary>
-    /// 「后台停靠 + Rust 侧车捕获」同开时的提示。这两项单看都合理，凑在一起才有问题：
-    /// 侧车的 dxgi 后端（以及自检失败后回退的桌面复制）拍的是整屏，窗口移出屏幕后画面里
-    /// 根本没有游戏，引擎只能连续黑帧停手（2026-11-29 实机整夜空转）。运行期已有兜底：
-    /// 连续 3 帧全黑自动还原窗口并停用本次停靠——但用户得先知道代价，否则会以为黑屏是 bug。
-    /// </summary>
-    private void RefreshParkSidecarHint()
-    {
-        if (BannerSidecarParkConflict is null || ChkBackgroundParking is null || ChkVisionSidecar is null) return;
-        bool both = ChkBackgroundParking.IsChecked == true && ChkVisionSidecar.IsChecked == true;
-        BannerSidecarParkConflict.Visibility = both ? Visibility.Visible : Visibility.Collapsed;
-    }
-
-    private void ChkBackgroundParking_Changed(object sender, RoutedEventArgs e)
-    {
-        if (_loadingConfig) return;
-        RefreshParkSidecarHint();
     }
 
     private void LoadConfigToUi()
@@ -396,8 +376,6 @@ public partial class MainWindow
 
         // 手柄接管（赋值会触发 Changed：加载期间必须屏蔽）
         ChkPadTakeover.IsChecked = _cfg.HidHide.HidePhysicalGamepad;
-        // 停靠 + 侧车同开的提示要在两项都赋值完再刷（Changed 事件在加载期间被屏蔽）
-        RefreshParkSidecarHint();
         }
         finally
         {
@@ -694,6 +672,17 @@ public partial class MainWindow
         ApplySchedule(persist: true);
     }
 
+    private void ChkScheduleEnabled_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_loadingConfig || _cfg is null) return;
+        _cfg.Schedule.Enabled = ChkScheduleEnabled.IsChecked == true;
+        PersistConfigSafe("保存作息调度开关");
+        if (_workerHost?.ScenarioRunning == true)
+            _ = _workerHost.SendReloadConfigAsync();
+        RefreshStatusBar();
+        RefreshHomeStats();
+    }
+
     /// <summary>
     /// 校验并应用作息调度字段：时段 HH:mm（支持跨午夜）、每日上限 0~24 小时（0=不限）、
     /// 启停漂移 0~120 分钟。成功写入配置；失败红框+错误提示、保留旧值。
@@ -728,6 +717,8 @@ public partial class MainWindow
             PersistConfigSafe("保存作息调度设置");
             if (_workerHost?.ScenarioRunning == true)
                 _ = _workerHost.SendReloadConfigAsync();
+            RefreshStatusBar();
+            RefreshHomeStats();
         }
         return true;
     }

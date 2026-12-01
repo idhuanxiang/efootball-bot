@@ -67,12 +67,10 @@ public partial class MainWindow
         _homeStatsKey = key;
 
         TxtTodayMatches.Text = d.Matches.ToString();
-        TxtTodayKey.Text = d.KeyMatches.ToString();
-        TxtTodayMaxed.Text = d.PlayersMaxed.ToString();
         TxtTodayTime.Text = FormatDur(d.Seconds);
+        RefreshHomeStatusCards();
 
-        double cap = _cfg.Schedule.DailyCapHours;
-        TxtTodayTimeLabel.Text = cap > 0 ? $"运行 / 上限 {cap:0.#}h" : "运行时长";
+        TxtTodayTimeLabel.Text = "运行时间";
 
         HomeWeekBars.Children.Clear();
         int max = Math.Max(1, week.Max(w => w.Matches));
@@ -81,9 +79,9 @@ public partial class MainWindow
             var day = today.AddDays(i - (week.Length - 1));
             HomeWeekBars.Children.Add(new Border
             {
-                Width = 16,
-                Height = Math.Max(3, 38.0 * week[i].Matches / max),
-                Margin = new Thickness(0, 0, i == week.Length - 1 ? 0 : 8, 0),
+                Width = 24,
+                Height = Math.Max(4, 50.0 * week[i].Matches / max),
+                Margin = new Thickness(0, 0, i == week.Length - 1 ? 0 : 10, 0),
                 CornerRadius = new CornerRadius(3),
                 VerticalAlignment = VerticalAlignment.Bottom,
                 Background = (System.Windows.Media.Brush)FindResource(i == week.Length - 1 ? "AccentGlow" : "AccentBorder"),
@@ -127,5 +125,37 @@ public partial class MainWindow
     }
 
     private async void BtnHomeLaunchGame_Click(object sender, RoutedEventArgs e)
-        => await RunToolAsync(ToolIds.PreMatch, ToolAction.LaunchGame, null);
+    {
+        await RunToolAsync(ToolIds.PreMatch, ToolAction.LaunchGame, null);
+        foreach (int delayMs in new[] { 3000, 5000, 7000 })
+        {
+            await Task.Delay(delayMs);
+            if (IsWindowClosing || !IsLoaded || _homeVm.GameFound) break;
+            await PollGameWindowAsync();
+        }
+    }
+
+    /// <summary>首页顶部前两格：挂机状态 + 环境状态（与运行条和就绪检查同源）。</summary>
+    private void RefreshHomeStatusCards()
+    {
+        if (TxtHomeRunState is null || TxtHomeEnvCount is null) return;
+
+        TxtHomeRunState.Text = _runState.StateText;
+        TxtHomeRunState.Foreground = _runState.IsPaused || _runState.IsStarting || _runState.IsStopping
+            ? BrushWarn
+            : _runState.IsRunning
+                ? BrushOk
+                : (System.Windows.Media.Brush)FindResource("TextPrimary");
+        TxtHomeRunSub.Text = _runState.IsVisible ? $"挂机状态 · {_runState.ModeDisplayName}" : "挂机状态 · 待机中";
+
+        int ok = (_homeVm.PadOk ? 1 : 0) + (_homeVm.CaptureOk ? 1 : 0) + (_homeVm.OcrOk ? 1 : 0) + (_homeVm.GameFound ? 1 : 0);
+        var (allOk, hard, _) = _homeVm.Readiness();
+        TxtHomeEnvCount.Text = $"{ok}/4";
+        TxtHomeEnvCount.Foreground = allOk ? BrushOk : hard ? BrushBad : BrushWarn;
+        TxtHomeEnvSub.Text = allOk ? "环境状态 · 全部就绪"
+            : !_homeVm.CaptureOk ? "环境状态 · 捕获不可用"
+            : !_homeVm.OcrOk ? "环境状态 · OCR 不可用"
+            : !_homeVm.PadOk ? "环境状态 · 缺手柄驱动"
+            : "环境状态 · 未找到游戏";
+    }
 }

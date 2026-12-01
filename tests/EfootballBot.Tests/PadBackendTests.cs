@@ -8,10 +8,10 @@ namespace EfootballBot.Tests;
 public class PadBackendTests
 {
     [Fact]
-    public void PadConfig_默认值_Vigem后端()
+    public void PadConfig_默认值_进程内代理后端()
     {
         var cfg = new PadConfig();
-        Assert.Equal(PadBackendKind.Vigem, cfg.Backend);
+        Assert.Equal(PadBackendKind.XInputProxy, cfg.Backend);
     }
 
     [Fact]
@@ -21,10 +21,15 @@ public class PadBackendTests
         pad.MigrateDefaults();
         Assert.Equal(PadBackendKind.Vigem, pad.Backend);
 
-        // 3.2.x 的 HidMaestro 档（枚举值同为 0）天然兼容
-        var padHm = new PadConfig();
-        padHm.MigrateDefaults();
-        Assert.Equal(PadBackendKind.Vigem, padHm.Backend);
+        // 默认进程内代理保持不变
+        var padFresh = new PadConfig();
+        padFresh.MigrateDefaults();
+        Assert.Equal(PadBackendKind.XInputProxy, padFresh.Backend);
+
+        // 显式 Vigem 保持兼容
+        var padVigem = new PadConfig { Backend = PadBackendKind.Vigem };
+        padVigem.MigrateDefaults();
+        Assert.Equal(PadBackendKind.Vigem, padVigem.Backend);
     }
 
     [Fact]

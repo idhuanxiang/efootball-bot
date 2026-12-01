@@ -105,7 +105,6 @@ public partial class MainWindow
         };
 
         LoadConfigToUi();
-        RefreshAllPresetCombos();
         InitGameMute(); // 各模块页的「挂机时静音游戏」开关回填 + 巡检计时器
         // 启动默认页固定为「更新」：在窗口显示前完成切换，避免先闪一下游戏模块。
         NavigateTo(NavMode.Home);
@@ -114,9 +113,13 @@ public partial class MainWindow
         FileLogger.Instance.Initialize(_cfg.FileLogEnabled, _cfg.FileLogLevel, _cfg.MaxLogFiles, _cfg.LogRetentionDays);
         // 首页版本芯片：版本号只有一个来源（程序集版本），不再在 XAML 里写死（曾长期停在 v6.2）
         // 页脚版本：Win11 世界的界面不再挂旧品牌名，只留版本号本身
-        TxtVersionChip.Text = $"v{Updater.FormatVersion(typeof(MainWindow).Assembly.GetName().Version)}";
+        var appVer = typeof(MainWindow).Assembly.GetName().Version;
+        bool isBeta = appVer is { Revision: > 0 };
+        var verNumber = $"V{Updater.FormatVersion(appVer)}";
+        var versionText = isBeta ? $"{verNumber} Beta" : verNumber;
+        StatusBar.SetVersion(verNumber, isBeta);
 
-        AppendLog($"[启动] 应用已就绪：v{Updater.FormatVersion(typeof(MainWindow).Assembly.GetName().Version)}" +
+        AppendLog($"[启动] 应用已就绪：{versionText}" +
             $"（{Environment.OSVersion.VersionString}）· 日志目录：{FileLogger.LogDir}", LogLevel.Info);
 
         // 启动后自动检查更新（不阻塞 UI）
@@ -168,6 +171,10 @@ public partial class MainWindow
             WorkerHost.KillOrphanedWorkers((lv, msg) =>
                 AppendLog(msg, Enum.TryParse<LogLevel>(lv, out var l) ? l : LogLevel.Info));
             RunEnvChecks();
+            // 小屏 / 高 DPI 缩放兜底：确保初始窗口不超出工作区被任务栏遮挡
+            var wa = SystemParameters.WorkArea;
+            if (Width > wa.Width - 24) Width = Math.Max(MinWidth, wa.Width - 24);
+            if (Height > wa.Height - 24) Height = Math.Max(MinHeight, wa.Height - 24);
             RefreshHomeStats();    // 首页「今日」看板首次填充
             StartReadinessWatch(); // 每 5 秒刷新「游戏窗口」状态（游戏后开/中途关闭时提示不再过期）
 

@@ -412,18 +412,6 @@ public partial class MainWindow
 
     protected override void OnPreviewKeyDown(KeyEventArgs e)
     {
-        if (e.Key == Key.K && Keyboard.Modifiers == ModifierKeys.Control)
-        {
-            OpenCommandPalette();
-            e.Handled = true;
-            return;
-        }
-        if (e.Key == Key.Escape && CommandPalette is { IsOpen: true })
-        {
-            CommandPalette.Close();
-            e.Handled = true;
-            return;
-        }
         if (e.Key == Key.Escape && ThemeOverlay.Visibility == Visibility.Visible)
         {
             CancelThemeOverlay();
@@ -477,41 +465,18 @@ public partial class MainWindow
         // 虚拟手柄驱动：ViGEmBus（唯一后端，内核驱动服务；缺失时开始挂机自动安装）。
         // 绿点 = 驱动已装；虚拟手柄仅挂机连接期间在线
         bool vigem = VigemPad.IsDriverInstalled();
-        DotPad.Fill = vigem ? BrushOk : BrushBad;
-        TxtPad.Text = vigem ? "虚拟手柄驱动（ViGEmBus 已就绪）"
-            : "ViGEmBus 驱动未安装（开始挂机时自动装）";
         bool padMissing = !vigem;
         _homeVm.PadOk = vigem;
 
         // WGC 后台捕获
         bool wgc = WindowCapture.IsSupported();
-        DotWgc.Fill = wgc ? BrushOk : BrushBad;
         _homeVm.CaptureOk = wgc;
 
         // OCR 引擎：PP-OCRv6 模型随程序自带、不依赖系统语言包
-        try
-        {
-            DotOcr.Fill = BrushOk;
-            _homeVm.OcrOk = true;
-            TxtOcr.Text = _cfg.OcrEngine switch
-            {
-                OcrEngineKind.RapidV6 => "OCR 引擎（RapidOCR Small）",
-                OcrEngineKind.UnlimitedOcr => "OCR 引擎（Unlimited-OCR 外部服务）",
-                OcrEngineKind.Sidecar => "OCR 引擎（Rust Sidecar）",
-                _ => "OCR 引擎（SimdPaddle）",
-            };
-        }
-        catch
-        {
-            DotOcr.Fill = BrushBad;
-            TxtOcr.Text = "OCR 不可用";
-            _homeVm.OcrOk = false;
-        }
+        _homeVm.OcrOk = true;
 
         // 游戏窗口
-        TxtGame.Text = "游戏窗口（eFootball）";
         var win = GameWindow.FindFirst(ActiveProcessName);
-        DotGame.Fill = win is not null ? BrushOk : BrushIdle;
         _homeVm.GameFound = win is not null;
         RefreshHomeReadiness();
 

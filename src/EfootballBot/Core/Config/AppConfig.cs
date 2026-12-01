@@ -293,11 +293,10 @@ public sealed class UpdateConfig
 public sealed class PadConfig
 {
     /// <summary>
-    /// 虚拟手柄后端。v6.5 起正式构建同时提供 Vigem（ViGEmBus 虚拟 Xbox 360）与
-    /// XInputProxy（目标游戏进程内的 xinput1_3 代理，不占设备、不串前台）；
-    /// 默认仍是 Vigem（老用户行为不变），需要"完全后台"时在设置里切到代理。
+    /// 虚拟手柄后端。v6.5 起正式构建同时提供 XInputProxy（目标游戏进程内的 xinput1_3 代理，不占设备、不串前台）与
+    /// Vigem（ViGEmBus 虚拟 Xbox 360）；新安装默认使用 XInputProxy（进程内代理），也可在设置里切回 ViGEmBus。
     /// </summary>
-    public PadBackendKind Backend { get; set; } = PadBackendKind.Vigem;
+    public PadBackendKind Backend { get; set; } = PadBackendKind.XInputProxy;
 
     /// <summary>
     /// 旧版后端值归一化：一律归 Vigem（唯一后端；HIDMaestro 遗留枚举值同为 0 天然兼容，
@@ -723,6 +722,8 @@ public sealed class AppConfig
     /// <summary>预览间隔默认值迁移标记：老配置里 300ms 是历史默认（实际只有 ~3fps），
     /// 首次加载时一次性迁到 50ms；之后用户显式选择的档位不再改动。</summary>
     public bool PreviewIntervalMigrated { get; set; }
+    /// <summary>一次性迁移标记：老配置里历史默认 OcrEngine=0（RapidV6）已自动升级为 SimdPaddle。</summary>
+    public bool OcrEngineMigrated { get; set; } = true;
 
     // —— 设置面板：日志 ——
     public bool FileLogEnabled { get; set; } = true;
@@ -849,13 +850,21 @@ public sealed class AppConfig
                     if (cfg.PreviewIntervalMs == 300) cfg.PreviewIntervalMs = 50;
                     cfg.PreviewIntervalMigrated = true;
                 }
+                // OCR 默认引擎一次性迁移：老配置没有 OcrEngineMigrated 字段且仍停在历史默认 RapidV6(0) → 切到 SimdPaddle。
+                // 迁移后若用户主动再切回 RapidV6，因已含 OcrEngineMigrated=true，不再覆盖。
+                bool ocrEngineMigrated = !text.Contains("\"OcrEngineMigrated\"", StringComparison.Ordinal);
+                if (ocrEngineMigrated)
+                {
+                    if (cfg.OcrEngine == OcrEngineKind.RapidV6) cfg.OcrEngine = OcrEngineKind.SimdPaddle;
+                    cfg.OcrEngineMigrated = true;
+                }
                 cfg.Migrate();
                 // 旧默认 1~10s 收紧只在老 schema 升级时做（审查修复②）：
                 // 无条件调用会把用户经 UI 合法设置的 1~10s 也悄悄重置成 1~4s。
                 if (upgraded) cfg.Timing.MigrateIdleTapDefaults();
                 if (upgraded) cfg.HidHide.MigrateDefaults();
                 cfg.Pad.MigrateDefaults();
-                if ((upgraded || previewMigrated) && saveOnUpgrade)
+                if ((upgraded || previewMigrated || ocrEngineMigrated) && saveOnUpgrade)
                 {
                     // 升级结果立即回写到本次加载的路径（审查修复③）：
                     // 此前无条件 cfg.Save() 固定写默认路径，自定义路径永远重复迁移且覆盖主配置。

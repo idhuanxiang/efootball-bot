@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Media;
+using EfootballBot.Shell;
 
 // ===========================================================================
 // 底部状态栏：环境四项（手柄驱动 / 后台捕获 / OCR / 游戏窗口）常驻显示，
@@ -24,14 +25,26 @@ public partial class MainWindow
         var sch = _cfg?.Schedule;
         if (sch is null || !sch.Enabled)
         {
-            StatusBar.TxtStatusSchedule.Text = "作息调度：未启用";
+            StatusBar.SetScheduleState(false, "作息调度未启用，点击进入设置");
             return;
         }
         string done = FormatDur(Daily.GetDay(DateTime.Now).Seconds);
         string cap = sch.DailyCapHours > 0 ? $" / {sch.DailyCapHours:0.#} 小时" : "（不限）";
-        StatusBar.TxtStatusSchedule.Text = $"作息 {sch.StartTime}–{sch.EndTime} · 今日已挂机 {done}{cap}";
+        StatusBar.SetScheduleState(true, $"作息 {sch.StartTime}–{sch.EndTime} · 今日已挂机 {done}{cap}（点击进入设置）");
     }
 
     /// <summary>点击状态栏环境区：等同左栏「重新检测」。</summary>
     private void StatusBarEnv_Click(object sender, MouseButtonEventArgs e) => RunEnvChecks();
+
+    /// <summary>点击状态栏作息调度胶囊：进入设置页「作息调度」。</summary>
+    private void StatusBarSchedule_Click(object sender, MouseButtonEventArgs e)
+    {
+        _devMode = false;
+        NavigateTo(NavMode.Settings);
+        SubRbImp4.IsChecked = true;
+        ApplySettingsSection("Imp4");
+    }
+
+    /// <summary>点击状态栏版本号：进入「更新」页。</summary>
+    private void StatusBarVersion_Click(object sender, MouseButtonEventArgs e) => NavigateTo(NavMode.Update);
 }

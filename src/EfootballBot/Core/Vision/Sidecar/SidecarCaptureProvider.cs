@@ -37,6 +37,28 @@ public sealed class SidecarCaptureProvider : ICaptureProvider
     public static bool IsAvailable(VisionSidecarConfig? cfg) =>
         VisionSidecarLocator.Locate(cfg?.ExePath) is not null;
 
+    /// <summary>
+    /// 当「后台停靠」开启时，强制侧车捕获使用 wgc 窗口捕获，避免 dxgi 整屏复制在窗口移出屏幕后连续黑帧。
+    /// 返回有效配置副本（不改写用户原配置对象）。
+    /// </summary>
+    public static VisionSidecarConfig ResolveEffectiveConfig(VisionSidecarConfig cfg, bool backgroundParkingEnabled)
+    {
+        if (!backgroundParkingEnabled || string.Equals(cfg.Backend, "wgc", StringComparison.OrdinalIgnoreCase))
+            return cfg;
+        return new VisionSidecarConfig
+        {
+            Enabled = cfg.Enabled,
+            ExePath = cfg.ExePath,
+            ModelsDir = cfg.ModelsDir,
+            Backend = "wgc",
+            Fps = cfg.Fps,
+            UseForCapture = cfg.UseForCapture,
+            UseForYolo = cfg.UseForYolo,
+            Verbose = cfg.Verbose,
+            Ep = cfg.Ep,
+        };
+    }
+
     public void Start(nint hwnd, int clientW, int clientH)
     {
         if (IsRunning) return;

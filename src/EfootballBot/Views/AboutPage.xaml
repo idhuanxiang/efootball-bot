@@ -17,6 +17,23 @@
                        Text="使用建议、风险提示与版权信息。"/>
 
             <StackPanel Margin="0,2,0,0">
+                <!-- ===== 适配 ===== -->
+                <Border Style="{StaticResource Card}" Margin="0,0,0,12">
+                    <StackPanel>
+                        <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
+                            <Rectangle Style="{StaticResource CardTitleBar}"/>
+                            <TextBlock Text="适配" Style="{StaticResource H2}"/>
+                        </StackPanel>
+                        <Border Style="{StaticResource Inset}" Padding="14,12">
+                            <StackPanel>
+                                <TextBlock Text="eFootball 国际服 PC 版" FontWeight="SemiBold"
+                                           Foreground="{DynamicResource TextPrimary}" FontSize="{StaticResource FontSize13}"/>
+                                <TextBlock Text="Steam PC 版（进程 eFootball）" Style="{StaticResource CardSub}" Margin="0,3,0,0"/>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </Border>
+
                 <!-- ===== 声明 ===== -->
                 <Border Style="{StaticResource Card}" Margin="0">
                     <StackPanel>

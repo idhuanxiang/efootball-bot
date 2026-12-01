@@ -39,7 +39,6 @@ public partial class MainWindow
             if (found != _homeVm.GameFound)
             {
                 _homeVm.GameFound = found;
-                DotGame.Fill = found ? BrushOk : BrushIdle;
                 RefreshHomeReadiness();
             }
         }
@@ -62,5 +61,6 @@ public partial class MainWindow
         TxtHomeReady.Text = message;
         BtnHomeQuickGame.Visibility = _homeVm.GameFound ? Visibility.Collapsed : Visibility.Visible;
         RefreshStatusBar(); // 底部状态栏与首页就绪检查同源刷新
+        RefreshHomeStatusCards();
     }
 }

@@ -163,7 +163,7 @@ public partial class MainWindow
                 if (text.Length == 0) continue;
                 if (!terms.All(t => text.Contains(t, StringComparison.OrdinalIgnoreCase))) continue;
                 string tag = fixedTag ?? (card.Tag as string ?? "Imp1");
-                string sec = tag switch { "Imp1" => "防检测", "Imp2" => "赛后活动任务", "Imp3" => "挂机节奏", _ => name };
+                string sec = tag switch { "Imp1" => "防检测", "Imp2" => "赛后活动任务", "Imp3" => "挂机节奏", "Imp4" => "作息调度", _ => name };
                 yield return new SettingsHit(CardTitle(card), sec, tag, card);
             }
         }
@@ -216,6 +216,7 @@ public partial class MainWindow
             "Imp1" => SubRbImp1,
             "Imp2" => SubRbImp2,
             "Imp3" => SubRbImp3,
+            "Imp4" => SubRbImp4,
             "RbSetDisplay" => SubRbSetDisplay,
             "RbSetInput" => SubRbSetInput,
             "RbSetDaily" => SubRbSetDaily,

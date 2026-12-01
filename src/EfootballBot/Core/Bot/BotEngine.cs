@@ -1660,8 +1660,16 @@ public sealed class BotEngine : IDisposable
         {
             try
             {
-                LogInternal($"开始捕获游戏窗口（Rust sidecar vision-svc，{sw}×{sh}，DXGI 复制走独立进程）", LogLevel.Info);
-                Capture.EnableSidecar(_cfg.VisionSidecar);
+                var effectiveSidecar = Vision.Sidecar.SidecarCaptureProvider.ResolveEffectiveConfig(
+                    _cfg.VisionSidecar, _cfg.BackgroundParking.Enabled);
+                if (!ReferenceEquals(effectiveSidecar, _cfg.VisionSidecar))
+                {
+                    LogInternal(
+                        $"检测到「后台停靠」已开启，侧车捕获后端已自动锁定为 wgc（原设置：{_cfg.VisionSidecar.Backend}），避免窗口移出屏幕后黑帧",
+                        LogLevel.Info);
+                }
+                LogInternal($"开始捕获游戏窗口（Rust sidecar vision-svc，{sw}×{sh}，后端={effectiveSidecar.Backend}）", LogLevel.Info);
+                Capture.EnableSidecar(effectiveSidecar);
                 if (!Capture.IsRunning) Capture.Start(_window!.Handle, sw, sh);
                 var deadline = DateTime.Now.AddSeconds(6);
                 while (DateTime.Now < deadline && Capture.LastFrameAt == DateTime.MinValue)
