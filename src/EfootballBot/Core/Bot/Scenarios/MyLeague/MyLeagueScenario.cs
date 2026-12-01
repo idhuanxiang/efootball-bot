@@ -620,6 +620,11 @@ public class MyLeagueScenario : IScenario, IModuleLifecycle
                 _entryDialogAdvances = 0;
                 return 2800;
             }
+            if (_hubScanMoves == 0 && _streak == 0)
+            {
+                _log("[我的联赛] 比赛页：首帧未读出聚焦卡，稍等一帧再一次定位", LogLevel.Debug);
+                return 500;
+            }
             // 焦点判定：几何/白框两路（见 HubTileLocator.FindFocusedSlot）。三种结果分开处理——
             // 焦点位置都读不出（白框暗相位、卡排正在滚动）→ 原地等一拍再读，绝不盲移：
             // 盲移会把本来就在目标卡上的焦点移走，连移 6 次还认不出就只能 B 回主菜单重导航

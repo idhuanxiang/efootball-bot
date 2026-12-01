@@ -148,6 +148,11 @@ fn parse_hex_or_dec(s: &str) -> isize {
 }
 
 fn main() {
+    unsafe {
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        );
+    }
     let args = Args::parse();
     let code = match run(args) {
         Ok(()) => 0,
@@ -1166,9 +1171,9 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
                                         let engine = eng.as_mut().unwrap();
                                         match engine.recognize(&img) {
                                             Ok(ws) => {
-                                                prep_ms = engine.last_prep_ms;
-                                                infer_ms = engine.last_infer_ms;
-                                                post_ms = engine.last_post_ms;
+                                                prep_ms += engine.last_prep_ms;
+                                                infer_ms += engine.last_infer_ms;
+                                                post_ms += engine.last_post_ms;
                                                 info.push_str(&format!(
                                                     " · ocr {:.1}ms {} 词",
                                                     engine.last_det_ms + engine.last_rec_ms,
@@ -1338,7 +1343,7 @@ fn spawn_capture_thread(
                             None => (0, 0),
                         }
                     };
-                    if shared.want_frames.load(Ordering::Relaxed) {
+                    if shared.want_frames.load(Ordering::Relaxed) && shared.ring.lock().unwrap().is_none() {
                         *shared.last.lock().unwrap() = Some(StdArc::new(Snap {
                             bgra: f.bgra.clone(),
                             w: f.w,

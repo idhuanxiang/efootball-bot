@@ -624,15 +624,27 @@ public partial class MainWindow
         SetRightPanelCollapsed(false);
     }
 
+    private string _rightDrawerTag = "All";
+
+    private void ApplyLogCardVisibility()
+    {
+        if (LogCard is null) return;
+        bool tabAllowsLog = _rightDrawerTag == "All" || _rightDrawerTag == "Log";
+        LogCard.Visibility = _currentNav == NavMode.Game && _cfg.ShowRuntimeLog && tabAllowsLog
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+    }
+
     private void RightDrawerTab_Checked(object sender, RoutedEventArgs e)
     {
         if (!IsLoaded || sender is not RadioButton { Tag: string tag }) return;
         if (RightPreviewHeader is null || PreviewFrame is null || RightStatsBox is null || LogCard is null) return;
+        _rightDrawerTag = tag;
         bool all = tag == "All";
         RightPreviewHeader.Visibility = (all || tag == "Preview") ? Visibility.Visible : Visibility.Collapsed;
         PreviewFrame.Visibility = (all || tag == "Preview") ? Visibility.Visible : Visibility.Collapsed;
         RightStatsBox.Visibility = (all || tag == "Stats") ? Visibility.Visible : Visibility.Collapsed;
-        LogCard.Visibility = (all || tag == "Log") ? Visibility.Visible : Visibility.Collapsed;
+        ApplyLogCardVisibility();
     }
 
     private void MainWindow_SizeChanged(object sender, SizeChangedEventArgs e)

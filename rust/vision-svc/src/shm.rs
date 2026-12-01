@@ -138,6 +138,11 @@ impl FrameRing {
         let base = self.base;
         let slots = self.slots as usize;
         let slot_bytes = self.slot_bytes;
+        let need = (stride as usize).saturating_mul(h as usize);
+        if need == 0 || need > slot_bytes || data.len() < need {
+            self.note_drop();
+            return self.seq;
+        }
         let captures = self.captures + 1;
 
         unsafe {
@@ -148,8 +153,7 @@ impl FrameRing {
 
             let slot = ((odd + 1) / 2) as usize % slots;
             let dst_off = HEADER_BYTES + slot * slot_bytes;
-            let n = data.len().min(slot_bytes);
-            std::ptr::copy_nonoverlapping(data.as_ptr(), base.add(dst_off), n);
+            std::ptr::copy_nonoverlapping(data.as_ptr(), base.add(dst_off), need);
 
             std::ptr::write_volatile(base.add(OFF_WIDTH) as *mut u32, w);
             std::ptr::write_volatile(base.add(OFF_HEIGHT) as *mut u32, h);
@@ -171,9 +175,17 @@ impl FrameRing {
         let base = self.base;
         unsafe {
             let seq = atomic_at(base, OFF_SEQ).load(Ordering::Acquire);
-            if seq == 0 || seq % 2 != 0 {
+            if seq == 0 {
                 return None;
             }
+            // 若捕获线程正在写最新槽位（奇数），且至少有 2 个槽位，则安全读取上一已完成槽位（seq - 1）
+            let target_seq = if seq % 2 == 0 {
+                seq
+            } else if seq > 1 && self.slots >= 2 {
+                seq - 1
+            } else {
+                return None;
+            };
             let w = std::ptr::read_volatile(base.add(OFF_WIDTH) as *const u32);
             let h = std::ptr::read_volatile(base.add(OFF_HEIGHT) as *const u32);
             let stride = std::ptr::read_volatile(base.add(OFF_STRIDE) as *const u32);
@@ -184,11 +196,12 @@ impl FrameRing {
             if need == 0 || need > self.slot_bytes {
                 return None;
             }
-            let slot = ((seq / 2) as usize) % self.slots as usize;
+            let slot = ((target_seq / 2) as usize) % self.slots as usize;
             let mut out = vec![0u8; need];
             std::ptr::copy_nonoverlapping(base.add(HEADER_BYTES + slot * self.slot_bytes), out.as_mut_ptr(), need);
             fence(Ordering::Acquire);
-            if atomic_at(base, OFF_SEQ).load(Ordering::Acquire) != seq {
+            let after = atomic_at(base, OFF_SEQ).load(Ordering::Acquire);
+            if after >= target_seq + 2 {
                 return None;
             }
             Some((out, w, h, stride))

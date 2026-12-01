@@ -220,4 +220,28 @@ public class HubTileFocusTests
         Assert.Equal(1, plan.Delta);
         Assert.True(plan.TargetVisible);
     }
+
+    [Fact]
+    public void PlanOneShotMove_DoesNotMisclassify16By10FrameAsTitleBar()
+    {
+        // 1280×800（16:10，比 16:9 多出 72px > 56px 上限）不应被误判为超大标题栏
+        const int W = 1280, H = 800;
+        var px = new byte[W * H * 4];
+        int xa = (int)(W * 0.355), xb = (int)(W * 0.645);
+        int pya = (int)(H * 0.14), pyb = (int)(H * 0.19);
+        for (int y = pya; y < pyb; y++)
+            for (int x = xa + 20; x < xb - 20; x++)
+            {
+                int i = (y * W + x) * 4;
+                px[i] = px[i + 1] = px[i + 2] = 200;
+                px[i + 3] = 255;
+            }
+
+        var frame = new FrameData(px, W, H, 0);
+        var ocr = MakeHubOcr(("锦标赛", 0.20), ("活动", 0.50), ("eFootball™联赛", 0.80));
+        Assert.Equal(1, HubTileLocator.FindFocusedSlot(frame));
+        var plan = HubTileLocator.PlanOneShotMove(ocr, frame, "我的联赛");
+        Assert.NotNull(plan);
+        Assert.Equal(2, plan!.Delta);
+    }
 }

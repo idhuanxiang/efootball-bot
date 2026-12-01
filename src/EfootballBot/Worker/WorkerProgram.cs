@@ -417,6 +417,7 @@ public static class WorkerProgram
                         // 每次 start 重建引擎（干净状态）
                         engine?.Dispose();
                         var freshCfg = AppConfig.Load(); // 每次 start 读最新配置
+                        Updater.Configure(freshCfg.Update.PrimaryBaseUrl);
                         Volatile.Write(ref previewIntervalMs, freshCfg.PreviewIntervalMs);
                         // 瘦身发布（ExternalModels）：模型可能不在包里 → 首次开始前按需下载一次。
                         // 失败不阻断启动：OCR 会给出明确的缺失提示，用户也可手动放 models 目录。
@@ -495,18 +496,22 @@ public static class WorkerProgram
                 else if (msg.Cmd == "preview")
                 {
                     bool on = msg.On == true;
-                    Volatile.Write(ref previewOn, on ? 1 : 0);
+                    int prevOn = Interlocked.Exchange(ref previewOn, on ? 1 : 0);
                     if (on)
                     {
-                        StartPreviewLoop();
+                        bool alreadyRunning = prevOn != 0 && previewTask is { IsCompleted: false };
+                        if (!alreadyRunning)
+                        {
+                            StartPreviewLoop();
+                            // 帧环名只在首次创建时发过一次。那条消息若丢了（GUI 刚重连、进程刚重启），
+                            // GUI 就永远打不开环：Worker 这边照常推帧，界面却一直空着。每次开预览
+                            // 补发一次名字，GUI 侧是幂等的（重新打开并换掉旧环）。
+                            if (Volatile.Read(ref previewRing) is { } ring)
+                                _ = SendAsync(PipeProtocol.EvPreviewRing(ring.Name));
+                        }
                         // 捕获节流跟随预览：否则源头 300ms/帧，推送再快也只有 ~3fps
                         if (Volatile.Read(ref engine) is { } previewEngine)
                             previewEngine.SetPreview(true, Volatile.Read(ref previewIntervalMs));
-                        // 帧环名只在首次创建时发过一次。那条消息若丢了（GUI 刚重连、进程刚重启），
-                        // GUI 就永远打不开环：Worker 这边照常推帧，界面却一直空着。每次开预览
-                        // 补发一次名字，GUI 侧是幂等的（重新打开并换掉旧环）。
-                        if (Volatile.Read(ref previewRing) is { } ring)
-                            _ = SendAsync(PipeProtocol.EvPreviewRing(ring.Name));
                     }
                     else
                     {

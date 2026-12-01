@@ -44,7 +44,9 @@ public sealed class DatasetSampleWriter
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
     private static readonly JsonSerializerOptions JsonLineOpts = new() { WriteIndented = false };
 
-    private readonly string _rootDir;
+    private string _rootDir;
+    private readonly bool _isDefaultDateRoot;
+    private string _currentDate;
     private readonly object _gate = new();
     private readonly object _writeGate = new();
     private Task _writeChain = Task.CompletedTask;
@@ -74,16 +76,35 @@ public sealed class DatasetSampleWriter
 
     public DatasetSampleWriter(string? rootDir = null, int maxFramesPerDay = 0)
     {
-        _rootDir = rootDir ?? Path.Combine(AppPaths.DataDir, "samples", DateTime.Now.ToString("yyyyMMdd"));
+        _isDefaultDateRoot = rootDir is null;
+        _currentDate = DateTime.Now.ToString("yyyyMMdd");
+        _rootDir = rootDir ?? Path.Combine(AppPaths.DataDir, "samples", _currentDate);
         _maxFramesPerDay = maxFramesPerDay;
+    }
+
+    private void EnsureCurrentDateLocked()
+    {
+        if (!_isDefaultDateRoot) return;
+        string today = DateTime.Now.ToString("yyyyMMdd");
+        if (today == _currentDate) return;
+        _currentDate = today;
+        _rootDir = Path.Combine(AppPaths.DataDir, "samples", today);
+        _dayFrameCount = 0;
+    }
+
+    private bool IsQuotaExhaustedLocked()
+    {
+        if (_maxFramesPerDay <= 0) return false;
+        if (_dayFrameCount < 0) _dayFrameCount = CountDayFrames();
+        return _dayFrameCount >= _maxFramesPerDay;
     }
 
     /// <summary>配额预占：调用方必须持有 _gate。首次调用时枚举当日目录校准计数（只在挂机早期发生一次）。</summary>
     private bool TryReserveDaySlotLocked()
     {
+        EnsureCurrentDateLocked();
         if (_maxFramesPerDay <= 0) return true;
-        if (_dayFrameCount < 0) _dayFrameCount = CountDayFrames();
-        if (_dayFrameCount >= _maxFramesPerDay) return false;
+        if (IsQuotaExhaustedLocked()) return false;
         _dayFrameCount++;
         return true;
     }
@@ -112,6 +133,18 @@ public sealed class DatasetSampleWriter
         string? note = null,
         FocusShiftResult? focusShift = null)
     {
+        string targetDirSnapshot;
+        lock (_gate)
+        {
+            EnsureCurrentDateLocked();
+            if (IsQuotaExhaustedLocked())
+            {
+                DroppedByQuotaCount++;
+                return new SampleWriteResult(false, "filtered", pageTagOverride ?? screen.ToString(), null, "quota_exceeded");
+            }
+            targetDirSnapshot = _rootDir;
+        }
+
         var dets = detections ?? Array.Empty<YoloDetection>();
 
         // ① 画面质量门控：剔除黑屏/过暗过渡帧与纯色过渡帧
@@ -223,7 +256,7 @@ public sealed class DatasetSampleWriter
             stamp = new DateTime(nowMs * TimeSpan.TicksPerMillisecond).ToString("HHmmss_fff");
         }
         string fileStem = $"{stamp}_{pageId}_{width}x{height}";
-        string targetDir = Path.Combine(_rootDir, subDir);
+        string targetDir = Path.Combine(targetDirSnapshot, subDir);
         string imgDir = bucket is "unknown" ? targetDir : Path.Combine(targetDir, "images");
         string lblDir = bucket is "unknown" ? targetDir : Path.Combine(targetDir, "labels");
         string metaDir = bucket is "unknown" ? targetDir : Path.Combine(targetDir, "meta");

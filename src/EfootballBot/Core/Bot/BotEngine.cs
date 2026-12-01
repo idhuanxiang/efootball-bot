@@ -684,8 +684,18 @@ public sealed class BotEngine : IDisposable
                             var fw = Observation.LatestFrame?.Width ?? 0;
                             var fh = Observation.LatestFrame?.Height ?? 0;
                             Capture.DisableSidecar();
-                            try { await StartCaptureAsync(fw > 0 ? fw : 1280, fh > 0 ? fh : 720); }
-                            catch (Exception ex) { LogInternal($"切回进程内捕获失败：{ex.Message}", LogLevel.Error); }
+                            try
+                            {
+                                await StartCaptureAsync(fw > 0 ? fw : 1280, fh > 0 ? fh : 720);
+                                ApplyActiveThrottle();
+                                Observation.ResetCaptureHealth();
+                            }
+                            catch (Exception ex)
+                            {
+                                LogInternal($"切回进程内捕获失败：{ex.Message}", LogLevel.Error);
+                                await Task.Delay(1000, token);
+                                continue;
+                            }
                         }
                         // 每 60s 落一条 sidecar 分段耗时：让"快不快"在日常日志里可见，而不是只能靠探针。
                         if (Capture.SidecarActive && (DateTime.Now - _lastSidecarStatAt).TotalSeconds >= 60)
@@ -2545,20 +2555,20 @@ public sealed class BotEngine : IDisposable
 
     public void Dispose()
     {
-        Stop();
-        // 主循环还没退出就释放它正在使用的资源 = 必然的 ObjectDisposedException。
-        // Dispose 是同步入口，这里等一段（远大于一轮观察耗时），场景线程内调用则跳过自等。
+        // 先取消并等待主循环退出，再执行 StopInternal()，避免 _loop 与 OnModuleStopped/_parker.Stop 并发竞态
+        try { _cts?.Cancel(); } catch { }
         var loop = _loop;
         if (loop is { IsCompleted: false }
             && Volatile.Read(ref _loopThreadId) != Environment.CurrentManagedThreadId)
         {
             try
             {
-                if (!loop.Wait(3000))
-                    LogInternal("[停止] 主循环 3 秒内未退出，Dispose 仍继续回收资源", LogLevel.Warn);
+                if (!loop.Wait(1500))
+                    LogInternal("[停止] 主循环 1.5 秒内未退出，Dispose 仍继续清理", LogLevel.Warn);
             }
             catch { /* 循环内部异常由循环自己记录，这里只关心是否退出 */ }
         }
+        Stop();
         Pad.SetSessionToken(CancellationToken.None);
         // 推理资源（OCR/YOLO/ONNX）由 EngineServices 进程级持有，这里只回收引擎自己的
         // 捕获/观察资源；下次开始挂机直接复用，不要再 Dispose（否则模型又得重载一遍）

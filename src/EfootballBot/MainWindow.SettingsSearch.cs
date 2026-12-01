@@ -65,9 +65,26 @@ public partial class MainWindow
                 DockPanel.SetDock(resetBtn, Dock.Right);
                 resetBtn.Click += (_, _) =>
                 {
+                    bool monitorWasEnabled = _cfg.Monitor.Enabled;
+                    int monitorOldPort = _cfg.Monitor.Port;
+                    string monitorOldToken = _cfg.Monitor.Token;
+
                     item.Reset();
                     LoadConfigToUi();
-                    SaveUiToConfig();
+                    PersistConfigSafe("恢复默认");
+                    ApplyLogCardVisibility();
+
+                    bool monitorChanged = _cfg.Monitor.Enabled != monitorWasEnabled ||
+                                          (_cfg.Monitor.Enabled && (_cfg.Monitor.Port != monitorOldPort || _cfg.Monitor.Token != monitorOldToken));
+                    if (monitorChanged)
+                    {
+                        try { _monitor?.Dispose(); } catch { }
+                        _monitor = null;
+                        if (_cfg.Monitor.Enabled) StartMonitorIfEnabled();
+                        else AppendLog("局域网监控页已关闭。", LogLevel.Info);
+                    }
+                    _ = _workerHost?.SendReloadConfigAsync();
+
                     RefreshSettingsSearchPanel();
                     AppendLog($"[设置] 已将「{item.Label}」恢复为默认值（{item.Default}）。", LogLevel.Info);
                 };

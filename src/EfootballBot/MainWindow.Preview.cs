@@ -127,11 +127,16 @@ public partial class MainWindow
     /// <summary>本次预览是否已经显示过一帧（用于「已收到画面」只记一次，而不是每帧一条）。</summary>
     private bool _previewFramesSeen;
 
+    private bool IsDwmPreviewHealthy()
+        => _dwmPreview?.TryGetSourceSize(out _, out _) == true && !_cfg.BackgroundParking.Enabled;
+
     private void UpdatePreviewFrame()
     {
         if (!_previewOn || _previewSuspended) return;
         if (_workerHost is not { ScenarioRunning: true }) return;
-        if ((DateTime.Now - _lastPreviewAt).TotalSeconds > 4 &&
+        bool dwmHealthy = IsDwmPreviewHealthy();
+        if (!dwmHealthy &&
+            (DateTime.Now - _lastPreviewAt).TotalSeconds > 4 &&
             (DateTime.Now - _lastPreviewResend).TotalSeconds > 4)
         {
             _lastPreviewResend = DateTime.Now;
@@ -141,7 +146,6 @@ public partial class MainWindow
         // 开着却超过 20 秒一帧没到：重发也救不回来，多半是 Worker 侧根本没推（预览帧环
         // 创建失败、引擎没帧）。隔一分钟记一次，反馈日志里能看出是预览链断了，而不是没开。
         // DWM 缩略图自己还能出画面时不算异常（两路并行，有一路通就行）。
-        bool dwmHealthy = _dwmPreview?.TryGetSourceSize(out _, out _) == true;
         var since = _lastPreviewAt > _previewOnSince ? _lastPreviewAt : _previewOnSince;
         if (!dwmHealthy &&
             (DateTime.Now - since).TotalSeconds > 20 &&
@@ -167,7 +171,7 @@ public partial class MainWindow
         _lastPreviewResend = DateTime.MinValue;
         _previewFramesSeen = false;
         ApplyPreviewOnUi();
-        if (!_previewSuspended) _ = SendPreviewOnQuietlyAsync();   // 立刻要一次，不等 4 秒看门狗
+        if (!_previewSuspended && !IsDwmPreviewHealthy()) _ = SendPreviewOnQuietlyAsync();   // DWM 不可用时才拉起 Worker 帧流
     }
 
     /// <summary>看门狗重发预览开启命令：失败静默，留给下一次 4 秒重试。

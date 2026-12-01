@@ -125,8 +125,10 @@ public static class HubTileLocator
     private static (double TopOffsetPx, double ClientHeight) EstimateClientVerticalBounds(FrameData frame)
     {
         double expectedH = frame.Width * 9.0 / 16.0;
-        return frame.Height > expectedH + 12.0
-            ? (frame.Height - expectedH, expectedH)
+        double extra = frame.Height - expectedH;
+        // 仅在多出 12~56px（典型 Windows 标题栏 30~48px）时按标题栏偏移补偿，避免 16:10/4:3 画面被误裁
+        return extra is > 12.0 and <= 56.0
+            ? (extra, expectedH)
             : (0.0, frame.Height);
     }
 
@@ -156,8 +158,9 @@ public static class HubTileLocator
         int ya = Math.Clamp((int)(f.Height * y0), 0, f.Height);
         int yb = Math.Clamp((int)(f.Height * y1), 0, f.Height);
         int n = 0, total = 0;
-        for (int y = ya; y < yb; y++)
-            for (int x = xa; x < xb; x++)
+        const int step = 2;
+        for (int y = ya; y < yb; y += step)
+            for (int x = xa; x < xb; x += step)
             {
                 int i = (y * f.Width + x) * 4;
                 int lum = (f.Bgra[i] * 29 + f.Bgra[i + 1] * 150 + f.Bgra[i + 2] * 77) >> 8;
@@ -196,18 +199,35 @@ public static class HubTileLocator
         int xb = Math.Clamp((int)(f.Width * x1), 0, f.Width);
         int ya = Math.Clamp((int)(f.Height * y0), 0, f.Height);
         int yb = Math.Clamp((int)(f.Height * y1), 0, f.Height);
+        if (xb <= xa || yb <= ya) return 0;
         int rx = Math.Max(1, (int)(f.Width * ring));
         int ry = Math.Max(1, (int)(f.Height * ring));
-        for (int y = ya; y < yb; y++)
-            for (int x = xa; x < xb; x++)
-            {
-                bool onRing = x < xa + rx || x >= xb - rx || y < ya + ry || y >= yb - ry;
-                if (!onRing) continue;
-                int i = (y * f.Width + x) * 4;
-                int b = f.Bgra[i], g = f.Bgra[i + 1], r = f.Bgra[i + 2];
-                int mx = Math.Max(r, Math.Max(g, b)), mn = Math.Min(r, Math.Min(g, b));
-                if (mx >= 215 && mx - mn <= 35) count++;
-            }
+
+        int CountStrip(int xStart, int xEnd, int yStart, int yEnd)
+        {
+            int c = 0;
+            for (int y = yStart; y < yEnd; y++)
+                for (int x = xStart; x < xEnd; x++)
+                {
+                    int i = (y * f.Width + x) * 4;
+                    int b = f.Bgra[i], g = f.Bgra[i + 1], r = f.Bgra[i + 2];
+                    int mx = Math.Max(r, Math.Max(g, b)), mn = Math.Min(r, Math.Min(g, b));
+                    if (mx >= 215 && mx - mn <= 35) c++;
+                }
+            return c;
+        }
+
+        int topEnd = Math.Min(yb, ya + ry);
+        int botStart = Math.Max(topEnd, yb - ry);
+        count += CountStrip(xa, xb, ya, topEnd);
+        count += CountStrip(xa, xb, botStart, yb);
+        if (botStart > topEnd)
+        {
+            int leftEnd = Math.Min(xb, xa + rx);
+            int rightStart = Math.Max(leftEnd, xb - rx);
+            count += CountStrip(xa, leftEnd, topEnd, botStart);
+            count += CountStrip(rightStart, xb, topEnd, botStart);
+        }
         return count;
     }
 

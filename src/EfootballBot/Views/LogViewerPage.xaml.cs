@@ -109,8 +109,24 @@ public partial class LogViewerPage : UserControl
         LoadLogFile(path);
     }
 
+    private System.Windows.Threading.DispatcherTimer? _searchDebounce;
+
     private void TxtHistoryLogSearch_TextChanged(object sender, TextChangedEventArgs e)
     {
+        if (_applyingConfig || LogFileContent is null || CmbLogFiles is null) return;
+        _searchDebounce ??= new System.Windows.Threading.DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(150),
+        };
+        _searchDebounce.Stop();
+        _searchDebounce.Tick -= OnSearchDebounceTick;
+        _searchDebounce.Tick += OnSearchDebounceTick;
+        _searchDebounce.Start();
+    }
+
+    private void OnSearchDebounceTick(object? sender, EventArgs e)
+    {
+        _searchDebounce?.Stop();
         if (_applyingConfig || LogFileContent is null || CmbLogFiles is null) return;
         _vm.SetSearch(TxtHistoryLogSearch.Text);
         if (CmbLogFiles.SelectedItem is ComboBoxItem ci && ci.Tag is string path)

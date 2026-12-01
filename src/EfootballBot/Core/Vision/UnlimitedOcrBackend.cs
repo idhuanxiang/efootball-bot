@@ -150,9 +150,11 @@ internal sealed class UnlimitedOcrBackend : IOcrBackend
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
             using var resp = _http.GetAsync(ModelsUrl(cfg.Endpoint), cts.Token).GetAwaiter().GetResult();
+            resp.EnsureSuccessStatusCode();
         }
         catch (Exception ex)
         {
+            _http.Dispose();
             throw new InvalidOperationException(
                 $"Unlimited-OCR 服务不可达（{cfg.Endpoint}）：{ex.Message}");
         }

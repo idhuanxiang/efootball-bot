@@ -423,19 +423,25 @@ public sealed class VisionSidecarClient : IAsyncDisposable
             _pending.TryRemove(id, out _);
             return new VisionMsg { Ev = "error", Id = id, Text = closed };
         }
+        using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        sendCts.CancelAfter(TimeSpan.FromMilliseconds(Math.Max(1, timeoutMs)));
+        var sendCt = sendCts.Token;
         try
         {
-            if (!await _writeLock.WaitAsync(TimeSpan.FromMilliseconds(timeoutMs), ct).ConfigureAwait(false))
-                return new VisionMsg { Ev = "error", Id = id, Text = $"等到 {timeoutMs}ms 无响应" };
+            await _writeLock.WaitAsync(sendCt).ConfigureAwait(false);
             try
             {
-                await _writer.WriteLineAsync(json.AsMemory(), ct).ConfigureAwait(false);
+                await _writer.WriteLineAsync(json.AsMemory(), sendCt).ConfigureAwait(false);
             }
             finally
             {
                 _writeLock.Release();
             }
-            return await tcs.Task.WaitAsync(TimeSpan.FromMilliseconds(timeoutMs), ct).ConfigureAwait(false);
+            return await tcs.Task.WaitAsync(sendCt).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (sendCts.IsCancellationRequested && !ct.IsCancellationRequested)
+        {
+            return new VisionMsg { Ev = "error", Id = id, Text = $"等到 {timeoutMs}ms 无响应" };
         }
         catch (TimeoutException)
         {

@@ -1027,7 +1027,10 @@ public sealed class AppConfig
             return;
         }
         string target = string.IsNullOrWhiteSpace(path) ? ConfigPath : path;
-        if (string.IsNullOrWhiteSpace(path))
+        bool isDefaultConfigPath = string.IsNullOrWhiteSpace(path) ||
+                                   string.Equals(Path.GetFullPath(target), Path.GetFullPath(ConfigPath),
+                                       StringComparison.OrdinalIgnoreCase);
+        if (isDefaultConfigPath)
         {
             if (!WithConfigMutex(() => WriteCore(target)))
             {

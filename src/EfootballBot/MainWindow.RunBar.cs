@@ -34,14 +34,15 @@ public partial class MainWindow
         _runState.UpdateStats(_workerHost?.LastStats, DateTime.Now);
 
         RunBar.Visibility = _runState.IsVisible ? Visibility.Visible : Visibility.Collapsed;
-        RefreshHomeStatusCards();
+        if (HomePanel?.Visibility == Visibility.Visible)
+            RefreshHomeStatusCards();
         if (!_runState.IsVisible) return;
 
         RunBar.TxtRunBarState.Text = _runState.StateText;
         RunBar.RunBarDot.Fill = (Brush)FindResource(_runState.DotKey);
         RunBar.TxtRunBarMode.Text = _runState.ModeDisplayName;
-        RunBar.TxtRunBarMatches.Text = _workerHost?.LastStats is null ? "" : $"{_runState.MatchesDone} 场";
-        RunBar.TxtRunBarElapsed.Text = _runState.ElapsedText;
+        RunBar.TxtRunBarMatches.Text = _starting || _workerHost?.LastStats is null ? "" : $"{_runState.MatchesDone} 场";
+        RunBar.TxtRunBarElapsed.Text = _starting ? "" : _runState.ElapsedText;
 
         // 暂停/继续、停止、切换：与 RefreshRunButtons 的口径一致
         bool orphan = running && _activeStartBtn is null;

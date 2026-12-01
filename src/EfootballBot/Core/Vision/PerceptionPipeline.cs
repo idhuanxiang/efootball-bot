@@ -102,7 +102,8 @@ public sealed class PerceptionPipeline : IDisposable
         {
             return await _detector.DetectAsync(frame, ct);
         }
-        catch (InvalidOperationException ex) when (_detector is SidecarDetector)
+        catch (Exception ex) when (_detector is SidecarDetector
+                                    && ex is not (OperationCanceledException or ObjectDisposedException))
         {
             try { _detector.Dispose(); } catch { }
             _detector = _cfg is not null && _factory is not null && _log is not null

@@ -177,7 +177,7 @@ public sealed class AiLadderScenario : IScenario
             _log($"[AI天梯联赛] 界面：{screenName}", LogLevel.Info);
         }
         // ---- 菜单侧状态机：接管本模块界面与阶段内无特征界面 ----
-        int? wait = await HandleAlAsync(al, wk, ml, obs);
+        int? wait = await HandleAlAsync(al, wk, ml, obs, ct);
         if (wait is > 0) return wait.Value;
         if (wait is not null) return 1500;
         // 实力评分只在「组别主页」读取（用户 2026-11-25 最终确认）：赛后弹窗不再读，
@@ -200,7 +200,7 @@ public sealed class AiLadderScenario : IScenario
 
     // ---------------- 菜单侧状态机 ----------------
     /// <summary>返回正数/0=本轮已处理（下一轮延时）；null=未接管（走共享决策）。</summary>
-    private async Task<int?> HandleAlAsync(AlScreen al, WkScreen wk, MatchScreen ml, Observation obs)
+    private async Task<int?> HandleAlAsync(AlScreen al, WkScreen wk, MatchScreen ml, Observation obs, CancellationToken ct)
     {
         switch (_phase)
         {
@@ -287,7 +287,7 @@ public sealed class AiLadderScenario : IScenario
                     if (_hubNextSlot is null && _hubTry == 0 &&
                         HubTileLocator.PlanOneShotMove(obs.Ocr, obs.Frame, "eFootball联赛") is { } move)
                     {
-                        if (_streak == 0) await Task.Delay(500); // 刚切回比赛页留足过场稳定，防前两下方向键被吞
+                        if (_streak == 0) await Task.Delay(500, ct); // 刚切回比赛页留足过场稳定，防前两下方向键被吞
                         if (move.Delta > 0) await _engine.Pad.DpadRepeat(PadDir.Right, move.Delta);
                         else if (move.Delta < 0) await _engine.Pad.DpadRepeat(PadDir.Left, -move.Delta);
                         await _engine.Pad.Confirm();

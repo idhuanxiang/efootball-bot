@@ -571,9 +571,8 @@ public partial class MainWindow
         _cfg.FileLogLevel = newFileLogLevel;
 
         _cfg.ShowRuntimeLog = ChkShowRuntimeLog.IsChecked == true;
-        // 实时生效：如果当前在游戏模块，直接切换 LogCard 可见性
-        if (_currentNav == NavMode.Game)
-            LogCard.Visibility = _cfg.ShowRuntimeLog ? Visibility.Visible : Visibility.Collapsed;
+        // 实时生效：如果当前在游戏模块，同步更新 LogCard 可见性（兼顾右栏页签）
+        ApplyLogCardVisibility();
 
         // 热键：键位由记录弹窗直接写配置并保存，这里只同步启用开关
         _cfg.Hotkey.Enabled = ChkHotkeyEnabled.IsChecked == true;

@@ -727,9 +727,22 @@ public sealed class OcrRecognizer : IDisposable
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             var scaled = ImageScaling.DownscaleBilinear(frame, _downscaleLongSide);
-            var (merged, stats) = await LineReread.ApplyAsync(
-                    baseResult, scaled, _backend.RecognizeAsync, OnDemandFragmentTuning, ct)
-                .ConfigureAwait(false);
+            LineReread.Stats stats;
+            OcrResult merged;
+            try
+            {
+                (merged, stats) = await LineReread.ApplyAsync(
+                        baseResult, scaled, _backend.RecognizeAsync, OnDemandFragmentTuning, ct)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (_backend is SidecarOcrBackend
+                                        && ex is not (OperationCanceledException or ObjectDisposedException))
+            {
+                FallbackFromSidecar(ex);
+                (merged, stats) = await LineReread.ApplyAsync(
+                        baseResult, scaled, _backend.RecognizeAsync, OnDemandFragmentTuning, ct)
+                    .ConfigureAwait(false);
+            }
             LastRereadStats = stats;
             if (merged.OsdMaskRects.Count == 0 && baseResult.OsdMaskRects.Count > 0)
                 merged = merged with { OsdMaskRects = baseResult.OsdMaskRects };
@@ -738,6 +751,24 @@ public sealed class OcrRecognizer : IDisposable
         finally
         {
             _gate.Release();
+        }
+    }
+
+    private void FallbackFromSidecar(Exception ex)
+    {
+        try { _backend.Dispose(); } catch { }
+        try
+        {
+            _backend = new SimdPaddleOcrBackend(_tuning);
+            EngineKind = OcrEngineKind.SimdPaddle;
+            FallbackNote = $"vision-svc 运行时异常已回退 SimdPaddle：{ex.Message}";
+            _sidecarRetryAt = DateTime.UtcNow.AddMinutes(5);
+        }
+        catch (Exception ex2)
+        {
+            _backend = new RapidV6OcrBackend(_preferInt8);
+            EngineKind = OcrEngineKind.RapidV6;
+            FallbackNote = $"vision-svc 运行时异常且 SimdPaddle 失败，已回退 RapidV6：{ex.Message}；{ex2.Message}";
         }
     }
 
@@ -778,22 +809,7 @@ public sealed class OcrRecognizer : IDisposable
                                         && ex is not (OperationCanceledException or ObjectDisposedException))
             {
                 // vision-svc 运行期熔断/断连/启动失败：立即回退进程内引擎并重跑本帧，绝不把挂机卡死。
-                // 自检现在只查文件、不再预启动进程，所以这里的异常类型不止 InvalidOperationException
-                // （exe 缺 DLL、端口/共享内存失败等都可能是 Win32Exception/TimeoutException）。
-                try { _backend.Dispose(); } catch { }
-                try
-                {
-                    _backend = new SimdPaddleOcrBackend(_tuning);
-                    EngineKind = OcrEngineKind.SimdPaddle;
-                    FallbackNote = $"vision-svc 运行时异常已回退 SimdPaddle：{ex.Message}";
-                    _sidecarRetryAt = DateTime.UtcNow.AddMinutes(5);
-                }
-                catch (Exception ex2)
-                {
-                    _backend = new RapidV6OcrBackend(_preferInt8);
-                    EngineKind = OcrEngineKind.RapidV6;
-                    FallbackNote = $"vision-svc 运行时异常且 SimdPaddle 失败，已回退 RapidV6：{ex.Message}；{ex2.Message}";
-                }
+                FallbackFromSidecar(ex);
                 result = await _backend.RecognizeAsync(scaled, ct).ConfigureAwait(false);
             }
             result = OcrResult.FilterWindowTitlebar(result);

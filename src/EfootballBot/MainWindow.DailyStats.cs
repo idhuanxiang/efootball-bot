@@ -78,16 +78,17 @@ public partial class MainWindow
         for (int i = 0; i < week.Length; i++)
         {
             var day = today.AddDays(i - (week.Length - 1));
-            HomeWeekBars.Children.Add(new Border
+            var bar = new Border
             {
                 Width = 24,
                 Height = Math.Max(4, 50.0 * week[i].Matches / max),
                 Margin = new Thickness(0, 0, i == week.Length - 1 ? 0 : 10, 0),
                 CornerRadius = new CornerRadius(3),
                 VerticalAlignment = VerticalAlignment.Bottom,
-                Background = (System.Windows.Media.Brush)FindResource(i == week.Length - 1 ? "AccentGlow" : "AccentBorder"),
                 ToolTip = $"{day:MM-dd}：{week[i].Matches} 场 · {FormatDur(week[i].Seconds)}",
-            });
+            };
+            bar.SetResourceReference(Border.BackgroundProperty, i == week.Length - 1 ? "AccentGlow" : "AccentBorder");
+            HomeWeekBars.Children.Add(bar);
         }
 
         string? name = string.IsNullOrEmpty(last) ? null : BotModuleCatalog.Find(last)?.DisplayName;

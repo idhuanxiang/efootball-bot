@@ -205,8 +205,8 @@ public partial class MainWindow
         else if (mode != NavMode.Game) SetRightPanelCollapsed(true);   // 工具页默认收起实时画面，保留展开条
         else SetRightPanelCollapsed(_rightUserCollapsed);
 
-        // 底部实时日志卡：仅游戏模块显示（且用户开着运行日志）
-        LogCard.Visibility = mode == NavMode.Game && _cfg.ShowRuntimeLog ? Visibility.Visible : Visibility.Collapsed;
+        // 底部实时日志卡：仅游戏模块显示（且用户开着运行日志 + 右栏处于全部/日志页签）
+        ApplyLogCardVisibility();
 
         // ---------- 左栏高亮（NavToolBtn / ModuleRadio 模板识别 Tag=Active） ----------
         foreach (var r in routes.Values)
@@ -280,38 +280,57 @@ public partial class MainWindow
         NavigateTo(mode);
         if (sub is null) return;
 
-        // 深链切二级段后把可见页签同步过去：镜像页签 IsChecked 变了，可见那一排不会自己跟着亮
-        // （SyncSubTabs 是镜像 → 可见的单向同步）。
-        void SyncVisibleTab() => SyncSubTabs();
-
         switch (mode)
         {
             case NavMode.Settings:
                 switch (sub)
                 {
-                    case "important": RbSetImportant.IsChecked = true; break;
-                    case "display": RbSetDisplay.IsChecked = true; break;
-                    case "input": RbSetInput.IsChecked = true; break;
-                    case "daily": RbSetDaily.IsChecked = true; break;
-                    case "dev": RbSetDaily.IsChecked = false; break;
+                    case "important": SubRbImp1.IsChecked = true; break;
+                    case "display": SubRbSetDisplay.IsChecked = true; break;
+                    case "input": SubRbSetInput.IsChecked = true; break;
+                    case "daily": SubRbSetDaily.IsChecked = true; break;
+                    case "dev":
+                        _devMode = true;
+                        ApplySettingsTabs();
+                        break;
                 }
-                SyncVisibleTab();
                 break;
 
             case NavMode.Update:
-                if (int.TryParse(sub, out var upIdx)) ShowSection("UpdatePanel", upIdx);
+                if (int.TryParse(sub, out var upIdx))
+                {
+                    if (upIdx == 1) UpTabLog.IsChecked = true;
+                    else UpTabAuto.IsChecked = true;
+                    ShowSection("UpdatePanel", upIdx);
+                }
                 break;
 
             case NavMode.GitHub:
-                if (int.TryParse(sub, out var ghIdx)) ShowSection("GitHubPanel", ghIdx);
+                if (int.TryParse(sub, out var ghIdx))
+                {
+                    if (ghIdx == 1) GhTabSpeed.IsChecked = true;
+                    else GhTabPort.IsChecked = true;
+                    ShowSection("GitHubPanel", ghIdx);
+                }
                 break;
 
             case NavMode.Network:
-                if (int.TryParse(sub, out var netIdx)) ShowSection("NetworkPanel", netIdx);
+                if (int.TryParse(sub, out var netIdx))
+                {
+                    if (netIdx == 1) NetTabMonitor.IsChecked = true;
+                    else if (netIdx == 2) NetTabLine.IsChecked = true;
+                    else NetTabPing.IsChecked = true;
+                    ShowSection("NetworkPanel", netIdx);
+                }
                 break;
 
             case NavMode.Feedback:
-                if (int.TryParse(sub, out var fbIdx)) ShowSection("FeedbackPanel", fbIdx);
+                if (int.TryParse(sub, out var fbIdx))
+                {
+                    if (fbIdx == 1) FbTabTalk.IsChecked = true;
+                    else FbTabDiag.IsChecked = true;
+                    ShowSection("FeedbackPanel", fbIdx);
+                }
                 break;
         }
     }

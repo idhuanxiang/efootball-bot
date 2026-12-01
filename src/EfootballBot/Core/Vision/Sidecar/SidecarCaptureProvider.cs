@@ -59,6 +59,8 @@ public sealed class SidecarCaptureProvider : ICaptureProvider
         };
     }
 
+    private int _sessionGen;
+
     public void Start(nint hwnd, int clientW, int clientH)
     {
         if (IsRunning) return;
@@ -66,13 +68,14 @@ public sealed class SidecarCaptureProvider : ICaptureProvider
         _cts?.Dispose();
         _cts = new CancellationTokenSource();
         var ct = _cts.Token;
-        _loop = Task.Run(() => RunAsync(hwnd, clientW, clientH, ct), ct);
+        int sessionId = Interlocked.Increment(ref _sessionGen);
+        _loop = Task.Run(() => RunAsync(hwnd, clientW, clientH, sessionId, ct), ct);
     }
 
     private const int MaxConsecutiveFailures = 3;
     private const long HealthyResetMs = 30_000;
 
-    private async Task RunAsync(nint hwnd, int w, int h, CancellationToken ct)
+    private async Task RunAsync(nint hwnd, int w, int h, int sessionId, CancellationToken ct)
     {
         int failStreak = 0;
 
@@ -151,14 +154,16 @@ public sealed class SidecarCaptureProvider : ICaptureProvider
             }
             finally
             {
-                VisionSidecarRuntime.UnregisterCapture(this);
+                if (Volatile.Read(ref _sessionGen) == sessionId)
+                    VisionSidecarRuntime.UnregisterCapture(this);
                 if (client is not null)
                 {
                     client.Notification -= OnNotification;
                     try { await client.SendAsync(VisionMsg.CmdOf("stop"), 1000).ConfigureAwait(false); } catch { }
                     await client.DisposeAsync().ConfigureAwait(false);
                 }
-                Client = null;
+                if (Volatile.Read(ref _sessionGen) == sessionId)
+                    Client = null;
             }
 
             if (ct.IsCancellationRequested || !sessionFailed)
@@ -288,6 +293,7 @@ public sealed class SidecarCaptureProvider : ICaptureProvider
 
     public void Stop()
     {
+        Interlocked.Increment(ref _sessionGen);
         var cts = _cts;
         var loop = _loop;
         _cts = null;

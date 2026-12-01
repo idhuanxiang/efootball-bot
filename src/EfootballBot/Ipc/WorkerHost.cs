@@ -418,8 +418,11 @@ public sealed class WorkerHost : IDisposable
                 await Task.Delay(TimeSpan.FromSeconds(AutoRestartDelaySeconds));
                 if (_disposed || !_expectedRunning) return; // 用户恰好在延迟内点了停止
                 await StartInternalAsync(_lastMode!);
+                _autoRestarting = false;
                 _lastRunStartAt = DateTime.Now;
                 EmitLog("Success", "[恢复] Worker 已自动重启，挂机继续。");
+                if (!_scenarioRunning)
+                    Exited?.Invoke("Worker 重启后场景已退出");
             }
             catch (Exception ex)
             {
