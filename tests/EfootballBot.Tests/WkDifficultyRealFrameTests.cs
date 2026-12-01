@@ -19,6 +19,8 @@ public class WkDifficultyRealFrameTests
     private readonly ITestOutputHelper _out;
     public WkDifficultyRealFrameTests(ITestOutputHelper output) => _out = output;
 
+    private static readonly Lazy<OcrRecognizer> SharedOcr = new(() => new OcrRecognizer());
+
     private static string TestDir => Path.Combine(AppContext.BaseDirectory, "..", "..", "..");
     private static string WeeklyDir => Path.Combine(TestDir, "TestData", "weekly");
 
@@ -53,7 +55,7 @@ public class WkDifficultyRealFrameTests
             Path.Combine(AppContext.BaseDirectory, "models", "yolo", "yolo26n.onnx"),
             Path.Combine(AppContext.BaseDirectory, "models", "yolo", "classes.txt"),
             new OnnxSessionFactory("CPU"));
-        using var ocr = new OcrRecognizer();
+        var ocr = SharedOcr.Value;
 
         foreach (var name in Frames)
         {
@@ -111,7 +113,7 @@ public class WkDifficultyRealFrameTests
         // ③ 未滚动帧聚焦=新手（默认光标）、滚动一行的帧聚焦=传奇（白底高亮 1283/1285 vs 其余≤81）；
         // ④ issue #1 手机照（GUI 覆盖层盖住列表）标题仍可读：整页判定可落空，由共享分类
         //    兜 DifficultyPage、场景层双信号接管——此处只锁定弹窗 OK 可检出。
-        using var ocr0 = new OcrRecognizer();
+        var ocr0 = SharedOcr.Value;
         foreach (var name in Frames)
         {
             var path = Path.Combine(WeeklyDir, name);

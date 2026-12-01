@@ -11,6 +11,7 @@ namespace EfootballBot.Tests;
 // 口径与前三批一致（12 帧 + 期望词，ContainsJoined 命中），并额外给出**词级相同率**
 // 与逐帧词表 diff——本批的核心指标是词级，命中数在碎词场景会掩盖退化。
 // 16 帧 = 12 固定帧 + 4 硬帧（entry_maxlevel 大字「1」/ focus_fail_live / difficulty_live / inmatch_popup_tr）。
+[Trait("Category", "Diagnostic")]
 public class OcrHardTextAb20261028
 {
     private readonly ITestOutputHelper _out;

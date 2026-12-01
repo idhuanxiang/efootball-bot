@@ -19,6 +19,8 @@ public class MatchHubNewUiRealFrameTests
     private readonly ITestOutputHelper _out;
     public MatchHubNewUiRealFrameTests(ITestOutputHelper output) => _out = output;
 
+    private static readonly Lazy<OcrRecognizer> SharedOcr = new(() => new OcrRecognizer(OcrEngineKind.SimdPaddle, preferInt8: false));
+
     private static FrameData LoadFrame(string name)
     {
         var data = TestFrameLoader.LoadPngBgra(
@@ -31,7 +33,7 @@ public class MatchHubNewUiRealFrameTests
     {
         // 无 YOLO 检测（空 dets）也要正判——比生产环境（有 btn_back 框）更严
         var frame = LoadFrame("matchhub_new_ui_20261021.jpg");
-        using var ocr = new OcrRecognizer(OcrEngineKind.SimdPaddle, preferInt8: false);
+        var ocr = SharedOcr.Value;
         var res = TestOcr.Run(ocr, frame);
 
         var ml = MatchBrain.Classify(
@@ -44,7 +46,7 @@ public class MatchHubNewUiRealFrameTests
     {
         // 未聚焦时最右 我的联赛 卡被裁掉（只读出 我/自 碎片）→ 必须右移，不得直接按 A
         var frame = LoadFrame("matchhub_new_ui_20261021.jpg");
-        using var ocr = new OcrRecognizer(OcrEngineKind.SimdPaddle, preferInt8: false);
+        var ocr = SharedOcr.Value;
         var res = TestOcr.Run(ocr, frame);
 
         var act = MatchBrain.Decide(MatchScreen.MatchHub, res, screenStreak: 0);
@@ -56,7 +58,7 @@ public class MatchHubNewUiRealFrameTests
     {
         // 旧 UI 实机帧不回归：磁贴词 + 精确标题路径仍有效
         var frame = LoadFrame("matchhub_user_1.png");
-        using var ocr = new OcrRecognizer(OcrEngineKind.SimdPaddle, preferInt8: false);
+        var ocr = SharedOcr.Value;
         var res = TestOcr.Run(ocr, frame);
 
         var ml = MatchBrain.Classify(

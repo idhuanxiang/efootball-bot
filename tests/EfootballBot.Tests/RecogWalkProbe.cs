@@ -14,6 +14,7 @@ namespace EfootballBot.Tests;
 /// （探针 → OCR 行 → 界面 → 动作）。诊断用，不做断言。
 /// 用法：设置环境变量 RECOG_WALK_FRAME=图片路径 后运行本用例。
 /// </summary>
+[Trait("Category", "Diagnostic")]
 public class RecogWalkProbe
 {
     private readonly ITestOutputHelper _out;

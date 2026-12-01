@@ -15,6 +15,8 @@ public class StudTrainingTests
     private readonly ITestOutputHelper _out;
     public StudTrainingTests(ITestOutputHelper output) => _out = output;
 
+    private static readonly Lazy<OcrRecognizer> SharedOcr = new(() => new OcrRecognizer());
+
     private static string TestDir => Path.Combine(AppContext.BaseDirectory, "..", "..", "..");
     private static string StudDir => Path.Combine(TestDir, "TestData", "stud");
 
@@ -65,7 +67,7 @@ public class StudTrainingTests
             ("stud_34_skill_training_after.png", StudScreen.SkillTraining),
         };
 
-        using var ocr = new OcrRecognizer();
+        var ocr = SharedOcr.Value;
         foreach (var (file, want) in expected)
         {
             string path = Path.Combine(StudDir, file);
@@ -80,7 +82,7 @@ public class StudTrainingTests
     [Fact]
     public void Position_Subpage_Selected_Row_Is_Gk()
     {
-        using var ocr = new OcrRecognizer();
+        var ocr = SharedOcr.Value;
         string path = Path.Combine(StudDir, "stud_19_position.png");
         var res = RunOcr(ocr, path, out var frame);
         string? row = StudTrainingBrain.SelectedRightRowText(res, frame);
@@ -92,7 +94,7 @@ public class StudTrainingTests
     [Fact]
     public void Skill_Slot_And_Result_Probes()
     {
-        using var ocr = new OcrRecognizer();
+        var ocr = SharedOcr.Value;
 
         var empty = RunOcr(ocr, Path.Combine(StudDir, "stud_29_skill_training.png"), out var emptyFrame);
         Assert.True(StudTrainingBrain.HasEmptyFirstSkillSlot(emptyFrame), "技巧训练第一格应为蓝色加号");

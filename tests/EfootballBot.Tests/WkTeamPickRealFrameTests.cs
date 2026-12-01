@@ -18,6 +18,8 @@ public class WkTeamPickRealFrameTests
     private readonly ITestOutputHelper _out;
     public WkTeamPickRealFrameTests(ITestOutputHelper output) => _out = output;
 
+    private static readonly Lazy<OcrRecognizer> SharedOcr = new(() => new OcrRecognizer());
+
     private static string TestDir => Path.Combine(AppContext.BaseDirectory, "..", "..", "..");
     private static string WeeklyDir => Path.Combine(TestDir, "TestData", "weekly");
 
@@ -37,7 +39,7 @@ public class WkTeamPickRealFrameTests
             Path.Combine(AppContext.BaseDirectory, "models", "yolo", "yolo26n.onnx"),
             Path.Combine(AppContext.BaseDirectory, "models", "yolo", "classes.txt"),
             new OnnxSessionFactory("CPU"));
-        using var ocr = new OcrRecognizer();
+        var ocr = SharedOcr.Value;
 
         var dets = det.Detect(frame);
         var ocrRes = TestOcr.Run(ocr, frame);
@@ -62,7 +64,7 @@ public class WkTeamPickRealFrameTests
 
         var data = TestFrameLoader.LoadPngBgra(path, out int w, out int h);
         var frame = new FrameData(data, w, h, 0);
-        using var ocr = new OcrRecognizer();
+        var ocr = SharedOcr.Value;
         var ocrRes = TestOcr.Run(ocr, frame);
         var dets = new[]
         {

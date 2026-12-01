@@ -13,6 +13,8 @@ public class CampaignMapRealFrameTests
     private readonly ITestOutputHelper _out;
     public CampaignMapRealFrameTests(ITestOutputHelper output) => _out = output;
 
+    private static readonly Lazy<OcrRecognizer> SharedOcr = new(() => new OcrRecognizer());
+
     private static string WeeklyDir => Path.Combine(
         AppContext.BaseDirectory, "..", "..", "..", "TestData", "weekly");
 
@@ -20,7 +22,7 @@ public class CampaignMapRealFrameTests
     {
         var data = TestFrameLoader.LoadPngBgra(Path.Combine(WeeklyDir, name), out int w, out int h);
         frame = new FrameData(data, w, h, 0);
-        using var ocr = new OcrRecognizer();
+        var ocr = SharedOcr.Value;
         return TestOcr.Run(ocr, frame);
     }
 
@@ -55,7 +57,7 @@ public class CampaignMapRealFrameTests
         // 全帧 OCR 会把图标旁的数字并进图标读成「C'」，裁切放大后应稳定读出 1
         var data = TestFrameLoader.LoadPngBgra(Path.Combine(WeeklyDir, name), out int w, out int h);
         var crop = ImageScaling.CropUpscale(new FrameData(data, w, h, 0), 0.03, 0.20, 0.22, 0.33, 8);
-        using var ocr = new OcrRecognizer();
+        var ocr = SharedOcr.Value;
         var res = TestOcr.Run(ocr, crop);
         foreach (var wd in res.Words) _out.WriteLine($"  {wd.Text}");
         Assert.Contains(res.Words, wd => wd.NormText.Contains('1'));

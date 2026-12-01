@@ -8,6 +8,7 @@ using Xunit.Abstractions;
 namespace EfootballBot.Tests;
 
 // 临时诊断（校准用，跑完可删）：打印实机帧 OCR 全部词 / 网格亮度，定位读不出与暗卡阈值。
+[Trait("Category", "Diagnostic")]
 public class SwapCalibrationDiagnostics
 {
     private readonly ITestOutputHelper _out;

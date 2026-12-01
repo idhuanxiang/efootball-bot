@@ -12,6 +12,7 @@ namespace EfootballBot.Tests;
 
 // 统计训练集 val 帧：各界面分类下 OCR 是否出现"我的联赛"——
 // 用于确认"OCR 含我的联赛 → MatchHub"判定的误伤面
+[Trait("Category", "Diagnostic")]
 public class ValFrameOcrSurvey
 {
     private readonly ITestOutputHelper _out;

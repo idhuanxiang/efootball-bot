@@ -20,6 +20,8 @@ public class ChallengeRealFrameTests
     private readonly ITestOutputHelper _out;
     public ChallengeRealFrameTests(ITestOutputHelper output) => _out = output;
 
+    private static readonly Lazy<OcrRecognizer> SharedOcr = new(() => new OcrRecognizer());
+
     private static string TestDir => Path.Combine(
         AppContext.BaseDirectory, "..", "..", "..");
 
@@ -54,7 +56,7 @@ public class ChallengeRealFrameTests
             Path.Combine(AppContext.BaseDirectory, "models", "yolo", "yolo26n.onnx"),
             Path.Combine(AppContext.BaseDirectory, "models", "yolo", "classes.txt"),
             new OnnxSessionFactory("CPU"));
-        using var ocr = new OcrRecognizer();
+        var ocr = SharedOcr.Value;
 
         foreach (var name in Frames)
         {
@@ -117,7 +119,7 @@ public class ChallengeRealFrameTests
         Assert.True(File.Exists(path), $"缺少实机帧: {path}");
         var data = LoadPngBgra(path, out int w, out int h);
         var frame = new FrameData(data, w, h, 0);
-        var ocr = new OcrRecognizer();
+        var ocr = SharedOcr.Value;
         var ocrRes = TestOcr.Run(ocr, frame);
         return (WeeklyBrain.Classify(Array.Empty<YoloDetection>(), ocrRes,
             ScreenProbe.CornerHasContent(frame),

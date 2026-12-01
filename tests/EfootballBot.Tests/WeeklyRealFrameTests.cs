@@ -19,6 +19,13 @@ public class WeeklyRealFrameTests
     private readonly ITestOutputHelper _out;
     public WeeklyRealFrameTests(ITestOutputHelper output) => _out = output;
 
+    private static readonly Lazy<YoloDetector> SharedDet = new(() => new YoloDetector(
+        Path.Combine(AppContext.BaseDirectory, "models", "yolo", "yolo26n.onnx"),
+        Path.Combine(AppContext.BaseDirectory, "models", "yolo", "classes.txt"),
+        new OnnxSessionFactory("CPU")));
+
+    private static readonly Lazy<OcrRecognizer> SharedOcr = new(() => new OcrRecognizer());
+
     private static string TestDir => Path.Combine(
         AppContext.BaseDirectory, "..", "..", "..");
 
@@ -54,11 +61,8 @@ public class WeeklyRealFrameTests
     [Fact]
     public void Dump_Weekly_Frames()
     {
-        using var det = new YoloDetector(
-            Path.Combine(AppContext.BaseDirectory, "models", "yolo", "yolo26n.onnx"),
-            Path.Combine(AppContext.BaseDirectory, "models", "yolo", "classes.txt"),
-            new OnnxSessionFactory("CPU"));
-        using var ocr = new OcrRecognizer();
+        var det = SharedDet.Value;
+        var ocr = SharedOcr.Value;
 
         foreach (var name in Frames)
         {
@@ -86,11 +90,8 @@ public class WeeklyRealFrameTests
     [Fact]
     public void Classify_Weekly_Frames_Asserted()
     {
-        using var det = new YoloDetector(
-            Path.Combine(AppContext.BaseDirectory, "models", "yolo", "yolo26n.onnx"),
-            Path.Combine(AppContext.BaseDirectory, "models", "yolo", "classes.txt"),
-            new OnnxSessionFactory("CPU"));
-        using var ocr = new OcrRecognizer();
+        var det = SharedDet.Value;
+        var ocr = SharedOcr.Value;
 
         var expected = new (string Name, WkScreen Screen)[]
         {
@@ -137,11 +138,8 @@ public class WeeklyRealFrameTests
         // 2026-10-13 用户实机校准帧：完成态两处探针（主要奖励勾 + 列表卡绿勾）。
         // 主页帧必须带真实 YOLO 检测——底栏「B 返回」蓝框会检出 btn_confirm 0.91，
         // 弹窗门控不得把干净主页吃成 EntryPopup（实机 bug：完成态从未被评估）
-        using var ocr = new OcrRecognizer();
-        using var det = new YoloDetector(
-            Path.Combine(AppContext.BaseDirectory, "models", "yolo", "yolo26n.onnx"),
-            Path.Combine(AppContext.BaseDirectory, "models", "yolo", "classes.txt"),
-            new OnnxSessionFactory("CPU"));
+        var ocr = SharedOcr.Value;
+        var det = SharedDet.Value;
 
         // 帧1：主要奖励已完成的主页（English Clubs 实机帧）
         var p1 = Path.Combine(WeeklyDir, "weekly_reward_done.png");
@@ -206,11 +204,8 @@ public class WeeklyRealFrameTests
     [Fact]
     public void Dump_DoneState_Frames()
     {
-        using var ocr = new OcrRecognizer();
-        using var det = new YoloDetector(
-            Path.Combine(AppContext.BaseDirectory, "models", "yolo", "yolo26n.onnx"),
-            Path.Combine(AppContext.BaseDirectory, "models", "yolo", "classes.txt"),
-            new OnnxSessionFactory("CPU"));
+        var ocr = SharedOcr.Value;
+        var det = SharedDet.Value;
 
         // 用户实机回归帧（2026-10-13 晚）：Titani del calcio 主页主要奖励已完成，
         // 实机未被识别（整场日志再无 EventHome）——dump 完整判定依据
@@ -233,7 +228,7 @@ public class WeeklyRealFrameTests
                            $"勾区绿像素={CountGreen(frame, 0.920, 0.965, 0.635, 0.715)}");
         }
 
-        using var ocr2 = new OcrRecognizer();
+        var ocr2 = SharedOcr.Value;
 
         // 帧1：主要奖励已获得的活动主页（右栏「获得的主要奖励」+ 绿勾）
         var p1 = Path.Combine(WeeklyDir, "weekly_reward_done.png");
@@ -271,7 +266,7 @@ public class WeeklyRealFrameTests
     {
         // 2026-11-13 用户实机截图（weekly_hub）：大活动页第一格是「锦标赛」，第二格「活动」。
         // 用真实 OCR 词表跑磁贴定位，锁定「第一格锦标赛不被按进」这条规则的数据基础。
-        using var ocr = new OcrRecognizer();
+        var ocr = SharedOcr.Value;
         var data = LoadPngBgra(Path.Combine(WeeklyDir, "weekly_hub.png"), out int w, out int h);
         var frame = new FrameData(data, w, h, 0);
         var ocrRes = TestOcr.Run(ocr, frame);

@@ -16,6 +16,8 @@ namespace EfootballBot.Tests;
 // 等级列 x≈0.527、能力点列 x≈0.602；排序弹窗右上箭头 x≈0.937~0.969 / y≈0.080~0.149。
 public class MaxLevelSwapTests
 {
+    private static readonly Lazy<OcrRecognizer> SharedOcr = new(() => new OcrRecognizer());
+
     /// <summary>构造以中心点定位的 OCR 词（宽 0.15 / 高 0.03，与实机词块量级一致）。</summary>
     private static OcrWord W(string text, double cx, double cy)
         => new(text, cx - 0.075, cy - 0.015, 0.15, 0.03);
@@ -310,7 +312,7 @@ public class MaxLevelSwapTests
     private static string SwapDir => Path.Combine(
         AppContext.BaseDirectory, "..", "..", "..", "TestData", "swap");
 
-    private static OcrRecognizer RealOcr() => new();
+    private static OcrRecognizer RealOcr() => SharedOcr.Value;
 
     private static FrameData LoadFrame(string file)
     {
@@ -334,7 +336,7 @@ public class MaxLevelSwapTests
     [Fact]
     public void RealSortPopup_OcrClassifySort()
     {
-        using var ocr = new OcrRecognizer();
+        var ocr = SharedOcr.Value;
         foreach (var f in new[] { "sort_arrow_down.png", "sort_arrow_up.png" })
             Assert.Equal(SwapScreen.Sort, MaxLevelSwapBrain.Classify(TestOcr.Run(ocr, LoadFrame(f))));
     }
@@ -378,7 +380,7 @@ public class MaxLevelSwapTests
         // 实机落帧（引擎捕获 1227×720）：全帧 OCR 大字「1」漏读只剩 /31 → 曾判「读不出」跳过；
         // 分列放大重读必须救回 (1, 31, 能力点 0)
         var frame = LoadFrame("read_fail_1227.png");
-        using var ocrEngine = RealOcr();
+        var ocrEngine = SharedOcr.Value;
         var full = TestOcr.Run(ocrEngine, frame);
         var status = await MaxLevelSwapController.ReadPartsFromFrameAsync(
             ocrEngine, full, frame, CancellationToken.None);
@@ -813,7 +815,7 @@ public class MaxLevelSwapTests
         // 用户 2026-10-25 截图：第一排左一（Koné）与第三排右一（Torres）头像压暗不可选，
         // 第一张亮卡 = 第一排第二张（下标 1）→ BenchSwap 按 →×1 再 A
         var frame = LoadFrame("bench_dark_cards.png");
-        using var ocr = RealOcr();
+        var ocr = SharedOcr.Value;
         var res = TestOcr.Run(ocr, frame);
         Assert.Equal(1, MaxLevelSwapBrain.FirstBrightCardIndex(res, frame));
 
@@ -831,7 +833,7 @@ public class MaxLevelSwapTests
         // 实机 2026-10-25 第二次进后备列表（跳过排序/筛选时）：网格列距 0.097 vs 标定 0.116，
         // 固定列会探错格按到暗卡——动态列（名字行聚类）必须仍然跳过压暗的第一张
         var frame = LoadFrame("bench_second_entry.png");
-        using var ocr = RealOcr();
+        var ocr = SharedOcr.Value;
         var res = TestOcr.Run(ocr, frame);
         Assert.Equal(5, MaxLevelSwapBrain.BenchColumnCenters(res).Length);
         Assert.Equal(1, MaxLevelSwapBrain.FirstBrightCardIndex(res, frame));
@@ -849,7 +851,7 @@ public class MaxLevelSwapTests
     {
         // 暗卡（r1c1/r3c5）高亮像素远低于亮卡（r1c2/r4c3），阈值分离度见 CardHighlightPixels
         var frame = LoadFrame("bench_dark_cards.png");
-        using var ocr = RealOcr();
+        var ocr = SharedOcr.Value;
         var res = TestOcr.Run(ocr, frame);
         var cols = MaxLevelSwapBrain.BenchColumnCenters(res);
         Assert.Equal(5, cols.Length); // 名字行聚类得 5 列
@@ -867,7 +869,7 @@ public class MaxLevelSwapTests
         // 实机落帧（2026-10-25 引擎捕获 1227×720，swap_read_fail_20261025_032020）：
         // 整帧 OCR 读到「/32」漏「1」、裁切帧读到「1」丢「/32」——两源合并必须救回 (1, 32, 0)
         var frame = LoadFrame("read_fail_split_1231.png");
-        using var ocrEngine = RealOcr();
+        var ocrEngine = SharedOcr.Value;
         var full = TestOcr.Run(ocrEngine, frame);
         var status = await MaxLevelSwapController.ReadPartsFromFrameAsync(
             ocrEngine, full, frame, CancellationToken.None);
@@ -881,7 +883,7 @@ public class MaxLevelSwapTests
         // 实机 2026-10-25 11:04 四连读不出（Manu Koné 1/29）：大字「1」整帧恒漏、
         // 紧窗原始读 L/J、紧窗二值读 1、宽窗原始混碎片 5——多配置投票收敛到 1；
         // 110447/110454 连 /29 都全配置丢 → max 哨兵 0（等级 1 远低于上限按未满级放行）
-        using var ocrEngine = RealOcr();
+        var ocrEngine = SharedOcr.Value;
         foreach (var (f, lv, mx) in new[] {
             ("read_fail_110427.png", 1, 29), ("read_fail_110447.png", 1, 0),
             ("read_fail_110454.png", 1, 0), ("read_fail_110500.png", 1, 29) })
@@ -949,7 +951,7 @@ public class MaxLevelSwapTests
         // ContainsJoined("战术") 误命中 → 详情页判成站位页 → Y 重按死循环。
         // 修复后：详情页判 Detail；侧栏式站位页（整词「战术」）仍判 Lineup
         var frame = LoadFrame("detail_zico_7of7.png");
-        using var ocr = new OcrRecognizer();
+        var ocr = SharedOcr.Value;
         var res = TestOcr.Run(ocr, frame);
         Assert.Equal(SwapScreen.Detail, MaxLevelSwapBrain.Classify(res));
 

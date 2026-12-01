@@ -15,6 +15,7 @@ namespace EfootballBot.Tests;
 // 全部落在 tools/ocr_candidates_20261023/（开发机专用，不进仓库、不随包发布）；
 // 目录不存在或模型缺失时整段跳过，不影响 CI。
 // 命中口径与 OcrModelComparisonSurvey 一致（ContainsJoined，同 12 帧、同期望词）。
+[Trait("Category", "Diagnostic")]
 public class OcrModelSweep20261023
 {
     private readonly ITestOutputHelper _out;
