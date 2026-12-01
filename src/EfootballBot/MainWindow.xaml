@@ -1643,14 +1643,15 @@
                             <CheckBox x:Name="ChkHotkeyEnabled" Content="启用全局热键" IsChecked="True"
                                       Checked="ChkHotkeyEnabled_Changed" Unchecked="ChkHotkeyEnabled_Changed"/>
 
-                            <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
-                                <TextBlock Text="暂停/终止" Style="{StaticResource FieldLabel}" Width="104"/>
-                                <Button x:Name="BtnRecordHotkeyMain" Content="点击记录按键" Width="180"
-                                        Style="{StaticResource GhostBtn}" Click="BtnRecordHotkeyMain_Click"/>
-                                <TextBlock x:Name="LblHotkeyMain" Text="Ctrl+Shift+Q"
-                                           Foreground="{DynamicResource AccentGlow}" FontSize="{StaticResource FontSize12}" FontWeight="SemiBold"
-                                           VerticalAlignment="Center" Margin="12,0,0,0"/>
-                            </StackPanel>
+                            <views:SettingRow Label="暂停/终止" Margin="0,12,0,0">
+                                <StackPanel Orientation="Horizontal">
+                                    <Button x:Name="BtnRecordHotkeyMain" Content="点击记录按键" Width="180"
+                                            Style="{StaticResource GhostBtn}" Click="BtnRecordHotkeyMain_Click"/>
+                                    <TextBlock x:Name="LblHotkeyMain" Text="Ctrl+Shift+Q"
+                                               Foreground="{DynamicResource AccentGlow}" FontSize="{StaticResource FontSize12}" FontWeight="SemiBold"
+                                               VerticalAlignment="Center" Margin="12,0,0,0"/>
+                                </StackPanel>
+                            </views:SettingRow>
                                                         <Grid Margin="0,4,0,0" MaxWidth="520" HorizontalAlignment="Left">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="Auto"/>
@@ -1674,13 +1675,12 @@
                                 <Rectangle Style="{StaticResource CardTitleBar}"/>
                                 <TextBlock Text="捕获与识别" Style="{StaticResource H2}"/>
                             </StackPanel>
-                            <StackPanel Orientation="Horizontal">
-                                <TextBlock Text="画面捕获方式" Style="{StaticResource FieldLabel}" Width="104" VerticalAlignment="Center"/>
-                                <ComboBox x:Name="CmbCaptureMode" Width="240" Margin="10,0,0,0" SelectedIndex="0">
+                            <views:SettingRow Label="画面捕获方式">
+                                <ComboBox x:Name="CmbCaptureMode" Width="240" SelectedIndex="0">
                                     <ComboBoxItem Content="WGC 窗口捕获（后台挂机，推荐）"/>
                                     <ComboBoxItem Content="DXGI 桌面复制（更快，但窗口须可见）"/>
                                 </ComboBox>
-                            </StackPanel>
+                            </views:SettingRow>
                                                         <Grid Margin="0,6,0,9">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="Auto"/>
@@ -1700,40 +1700,31 @@
                             </Grid>
                             <!-- Rust 侧车捕获（M1.5）：勾选后由 vision-svc 进程做 WGC/DXGI 捕获，
                                  帧经共享内存回零拷贝回主进程；失败自动回退进程内 WGC/DXGI/GDI 链。 -->
-                            <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
-                                <TextBlock Text="Rust 侧车捕获" Style="{StaticResource FieldLabel}" Width="104" VerticalAlignment="Center"/>
-                                <CheckBox x:Name="ChkVisionSidecar" VerticalAlignment="Center" Content="交给 vision-svc"
-                                          Checked="ChkVisionSidecar_Changed" Unchecked="ChkVisionSidecar_Changed"
-                                          ToolTip="外置 Rust 进程 vision-svc 接管 WGC/DXGI 捕获，帧走共享内存回主进程；OCR 也由它跑（引擎下拉选 sidecar 时）。启动会自检 exe/模型/握手，任一失败自动回退进程内并写一条日志。下次开始挂机生效。"/>
-                                <TextBlock x:Name="TxtVisionSidecarState" Margin="10,0,0,0" VerticalAlignment="Center" Opacity="0.65"/>
-                            </StackPanel>
+                            <views:SettingRow Label="Rust 侧车捕获" Margin="0,10,0,0">
+                                <StackPanel Orientation="Horizontal">
+                                    <CheckBox x:Name="ChkVisionSidecar" VerticalAlignment="Center" Content="交给 vision-svc"
+                                              Checked="ChkVisionSidecar_Changed" Unchecked="ChkVisionSidecar_Changed"
+                                              ToolTip="外置 Rust 进程 vision-svc 接管 WGC/DXGI 捕获，帧走共享内存回主进程；OCR 也由它跑（引擎下拉选 sidecar 时）。启动会自检 exe/模型/握手，任一失败自动回退进程内并写一条日志。下次开始挂机生效。"/>
+                                    <TextBlock x:Name="TxtVisionSidecarState" Margin="10,0,0,0" VerticalAlignment="Center" Opacity="0.65"/>
+                                </StackPanel>
+                            </views:SettingRow>
                             <TextBlock x:Name="TxtParkSidecarHint" Margin="114,6,0,0" MaxWidth="520"
                                        HorizontalAlignment="Left" TextWrapping="Wrap" Visibility="Collapsed"
                                        Foreground="{DynamicResource Warning}" FontSize="{StaticResource FontSize11_5}"
                                        Text="与「后台停靠」同时开启：侧车若走 dxgi（或回退桌面复制）拍的是整屏，游戏窗口移出屏幕后画面里没有游戏——连续黑帧时程序会自动还原窗口并停用本次停靠（放弃隐藏保挂机）。想同时保留隐藏，请把侧车后端设为 wgc。"/>
-                            <Grid Margin="0,12,0,0">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="104"/>
-                                    <ColumnDefinition Width="*"/>
-                                </Grid.ColumnDefinitions>
-                                <TextBlock Text="OCR 识别引擎" Style="{StaticResource FieldLabel}" VerticalAlignment="Center"/>
-                                <ComboBox x:Name="CmbOcrEngine" Grid.Column="1" HorizontalAlignment="Left" Width="280" Margin="10,0,0,0" SelectedIndex="0"
+                            <views:SettingRow Label="OCR 识别引擎" Margin="0,12,0,0">
+                                <ComboBox x:Name="CmbOcrEngine" HorizontalAlignment="Left" Width="280" SelectedIndex="0"
                                           SelectionChanged="CmbOcrEngine_SelectionChanged">
                                     <ComboBoxItem Content="SimdPaddle（推荐，默认）"/>
                                     <ComboBoxItem Content="RapidOCR Small（备用）"/>
                                     <ComboBoxItem Content="Unlimited-OCR（外部服务，慢）"/>
                                     <ComboBoxItem Content="Rust sidecar（vision-svc，实验：更快但弱字）"/>
                                 </ComboBox>
-                            </Grid>
-                            <Grid x:Name="PnlUnlimitedOcr" Margin="0,10,0,0" Visibility="Collapsed">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="104"/>
-                                    <ColumnDefinition Width="*"/>
-                                </Grid.ColumnDefinitions>
-                                <TextBlock Text="服务地址" Style="{StaticResource FieldLabel}" VerticalAlignment="Center"/>
-                                <TextBox x:Name="TxtUnlimitedOcrEndpoint" Grid.Column="1" Margin="10,0,0,0" VerticalAlignment="Center"
+                            </views:SettingRow>
+                            <views:SettingRow x:Name="PnlUnlimitedOcr" Label="服务地址" Margin="0,10,0,0" Visibility="Collapsed">
+                                <TextBox x:Name="TxtUnlimitedOcrEndpoint" VerticalAlignment="Center"
                                          ToolTip="OpenAI 兼容的 chat/completions 地址（vLLM / SGLang 官方默认 10000 端口）"/>
-                            </Grid>
+                            </views:SettingRow>
                             <Grid Margin="0,6,0,9">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="Auto"/>
@@ -1751,16 +1742,15 @@
                             <Ellipse Grid.Row="2" Style="{StaticResource BulletDot}"/>
                             <TextBlock Grid.Row="2" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="Unlimited-OCR 是外部"/><Run Text=" VLM 服务"/><Run Text="（需自行部署 vLLM/SGLang），秒级~数十秒/帧，仅作精度参照；服务不可达自动回落 SimdPaddle"/></TextBlock>
                             </Grid>
-                            <StackPanel Orientation="Horizontal" Margin="0,0,0,0">
-                                <TextBlock Text="OCR 识别频率" Style="{StaticResource FieldLabel}" Width="104" VerticalAlignment="Center"/>
-                                <ComboBox x:Name="CmbOcrInterval" Width="116" Margin="10,0,0,0" SelectedIndex="1">
+                            <views:SettingRow Label="OCR 识别频率">
+                                <ComboBox x:Name="CmbOcrInterval" Width="116" SelectedIndex="1">
                                     <ComboBoxItem Content="500 ms"/>
                                     <ComboBoxItem Content="900 ms"/>
                                     <ComboBoxItem Content="1500 ms"/>
                                     <ComboBoxItem Content="2500 ms"/>
                                     <ComboBoxItem Content="5000 ms"/>
                                 </ComboBox>
-                            </StackPanel>
+                            </views:SettingRow>
                                                         <Grid Margin="0,6,0,0">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="Auto"/>
@@ -1778,14 +1768,13 @@
                             <!-- OCR 性能档（P0-9）：把 DetLimitSideLength 这个原本只有测试工程在用的旋钮接到界面，
                                  默认关 = 历史行为；开启后检测阶段长边上限 960→640，检测像素量约 -55%。
                                  生效点：引擎启动时读取配置并构造 OcrRecognizer，所以"下次开始挂机"才生效。 -->
-                            <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
-                                <TextBlock Text="OCR 性能档" Style="{StaticResource FieldLabel}" Width="104" VerticalAlignment="Center"/>
-                                <ComboBox x:Name="CmbOcrPerf" Width="230" Margin="10,0,0,0" SelectedIndex="0"
+                            <views:SettingRow Label="OCR 性能档" Margin="0,12,0,0">
+                                <ComboBox x:Name="CmbOcrPerf" Width="230" SelectedIndex="0"
                                           ToolTip="提速档把检测阶段长边上限从 960 降到 640。实机帧 A/B：单帧快约 35%（259→174ms / 352→241ms），代价是密集页面的小字召回下降（约少 15~25% 词）。按钮/标题这类大字仍稳定可读，建议只在识别偶发超时时试用。下次开始挂机生效。">
                                     <ComboBoxItem Content="默认（精度优先）"/>
                                     <ComboBoxItem Content="提速（检测 640，快约 1/3）"/>
                                 </ComboBox>
-                            </StackPanel>
+                            </views:SettingRow>
                             <Grid Margin="0,6,0,0">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="Auto"/>
@@ -1800,16 +1789,15 @@
                             <Ellipse Grid.Row="1" Style="{StaticResource BulletDot}"/>
                             <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="侧栏会显示每轮分段耗时（取帧/OCR/YOLO/动作），改完可直接对比"/></TextBlock>
                             </Grid>
-                            <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
-                                <TextBlock Text="预览刷新间隔" Style="{StaticResource FieldLabel}" Width="104" VerticalAlignment="Center"/>
-                                <ComboBox x:Name="CmbPreviewInterval" Width="116" Margin="10,0,0,0" SelectedIndex="0">
+                            <views:SettingRow Label="预览刷新间隔" Margin="0,12,0,0">
+                                <ComboBox x:Name="CmbPreviewInterval" Width="116" SelectedIndex="0">
                                     <ComboBoxItem Content="50 ms"/>
                                     <ComboBoxItem Content="100 ms"/>
                                     <ComboBoxItem Content="200 ms"/>
                                     <ComboBoxItem Content="500 ms"/>
                                     <ComboBoxItem Content="1000 ms"/>
                                 </ComboBox>
-                            </StackPanel>
+                            </views:SettingRow>
                         </StackPanel>
                     </Border>
                     </StackPanel>
@@ -1828,11 +1816,10 @@
                                 <LineBreak/>
                                 <Run Text="ViGEmBus 接管：传统方式，会占用玩家 1，真实手柄需要让位。切换后下次开始挂机生效。"/>
                             </TextBlock>
-                            <StackPanel Orientation="Horizontal" Margin="0,2,0,6">
-                                <TextBlock Text="后端" Style="{StaticResource FieldLabel}" Width="64" VerticalAlignment="Center"/>
+                            <views:SettingRow Label="后端" LabelWidth="64" Margin="0,2,0,6">
                                 <ComboBox x:Name="CmbPadBackend" Width="240" HorizontalAlignment="Left"
                                           SelectionChanged="CmbPadBackend_Changed"/>
-                            </StackPanel>
+                            </views:SettingRow>
                             <TextBlock x:Name="TxtPadBackendState" Style="{StaticResource BulletText}"
                                        TextWrapping="Wrap" Margin="0,2,0,8" Text="检测中…"/>
                             <WrapPanel>
@@ -2000,24 +1987,26 @@
                             </Grid>
                             <CheckBox x:Name="ChkFileLog" Content="启用文件日志（写入 logs\ 目录）" IsChecked="True"/>
                             <CheckBox x:Name="ChkShowRuntimeLog" Content="显示底部运行日志卡" IsChecked="True" Margin="0,6,0,0"/>
-                            <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
-                                <TextBlock Text="保留数量" Style="{StaticResource FieldLabel}" Width="104" VerticalAlignment="Center"/>
-                                <TextBox x:Name="TxtMaxLogFiles" Width="56" Margin="8,0,0,0" Text="10"/>
-                                <TextBlock Text="个，超过" Style="{StaticResource FieldLabel}" Margin="8,0,0,0"/>
-                                <TextBox x:Name="TxtLogRetentionDays" Width="56" Margin="8,0,0,0" Text="7"/>
-                                <TextBlock Text="天自动清理" Style="{StaticResource FieldLabel}" Margin="8,0,0,0"/>
-                            </StackPanel>
-                            <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
-                                <TextBlock Text="文件日志级别" Style="{StaticResource FieldLabel}" Width="104" VerticalAlignment="Center"/>
-                                <ComboBox x:Name="CmbFileLogLevel" Width="116" Margin="10,0,0,0" SelectedIndex="3">
-                                    <ComboBoxItem Content="Info"/>
-                                    <ComboBoxItem Content="Warn"/>
-                                    <ComboBoxItem Content="Error"/>
-                                    <ComboBoxItem Content="Debug"/>
-                                </ComboBox>
-                                <Button x:Name="BtnOpenLogFolder" Content="打开日志文件夹" Style="{StaticResource GhostBtn}"
-                                        Padding="13,5" Margin="16,0,0,0" Click="BtnOpenLogFolder_Click"/>
-                            </StackPanel>
+                            <views:SettingRow Label="保留数量" Margin="0,10,0,0">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBox x:Name="TxtMaxLogFiles" Width="56" Text="10"/>
+                                    <TextBlock Text="个，超过" Style="{StaticResource FieldLabel}" Margin="8,0,0,0"/>
+                                    <TextBox x:Name="TxtLogRetentionDays" Width="56" Margin="8,0,0,0" Text="7"/>
+                                    <TextBlock Text="天自动清理" Style="{StaticResource FieldLabel}" Margin="8,0,0,0"/>
+                                </StackPanel>
+                            </views:SettingRow>
+                            <views:SettingRow Label="文件日志级别" Margin="0,10,0,0">
+                                <StackPanel Orientation="Horizontal">
+                                    <ComboBox x:Name="CmbFileLogLevel" Width="116" SelectedIndex="3">
+                                        <ComboBoxItem Content="Info"/>
+                                        <ComboBoxItem Content="Warn"/>
+                                        <ComboBoxItem Content="Error"/>
+                                        <ComboBoxItem Content="Debug"/>
+                                    </ComboBox>
+                                    <Button x:Name="BtnOpenLogFolder" Content="打开日志文件夹" Style="{StaticResource GhostBtn}"
+                                            Padding="13,5" Margin="16,0,0,0" Click="BtnOpenLogFolder_Click"/>
+                                </StackPanel>
+                            </views:SettingRow>
                         </StackPanel>
                     </Border>
                     </StackPanel>
@@ -2065,19 +2054,20 @@
                             </Grid>
                             <CheckBox x:Name="ChkCollectSuspicious" Content="启用：挂机时自动采样高质量素材与未知页（可随时热生效）" Margin="0,12,0,0"
                                       Checked="ChkCollectSuspicious_Changed" Unchecked="ChkCollectSuspicious_Changed"/>
-                            <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
-                                <TextBlock Text="同类节流" Style="{StaticResource FieldLabel}" Width="104" VerticalAlignment="Center"/>
-                                <ComboBox x:Name="CmbSuspiciousThrottle" Width="110" Margin="10,0,0,0" SelectedIndex="2"
-                                          SelectionChanged="CmbSuspiciousThrottle_SelectionChanged">
-                                    <ComboBoxItem Content="10 秒"/>
-                                    <ComboBoxItem Content="30 秒"/>
-                                    <ComboBoxItem Content="60 秒"/>
-                                    <ComboBoxItem Content="120 秒"/>
-                                    <ComboBoxItem Content="300 秒"/>
-                                </ComboBox>
-                                <Button x:Name="BtnOpenSamples" Content="打开采样目录" Margin="10,0,0,0" Height="30"
-                                        Style="{StaticResource GhostBtn}" Click="BtnOpenSamples_Click"/>
-                            </StackPanel>
+                            <views:SettingRow Label="同类节流" Margin="0,8,0,0">
+                                <StackPanel Orientation="Horizontal">
+                                    <ComboBox x:Name="CmbSuspiciousThrottle" Width="110" SelectedIndex="2"
+                                              SelectionChanged="CmbSuspiciousThrottle_SelectionChanged">
+                                        <ComboBoxItem Content="10 秒"/>
+                                        <ComboBoxItem Content="30 秒"/>
+                                        <ComboBoxItem Content="60 秒"/>
+                                        <ComboBoxItem Content="120 秒"/>
+                                        <ComboBoxItem Content="300 秒"/>
+                                    </ComboBox>
+                                    <Button x:Name="BtnOpenSamples" Content="打开采样目录" Margin="10,0,0,0" Height="30"
+                                            Style="{StaticResource GhostBtn}" Click="BtnOpenSamples_Click"/>
+                                </StackPanel>
+                            </views:SettingRow>
                             <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
                                 <Button x:Name="BtnManualSample" Content="开始手动采样" Height="30" Padding="14,0"
                                         Style="{StaticResource PrimaryBtn}" Click="BtnManualSample_Click"/>
@@ -2103,8 +2093,9 @@
                                     <ComboBoxItem Content="规则库复现（RuleBook）"/>
                                 </ComboBox>
                                 <StackPanel Orientation="Horizontal" Margin="12,0,0,0">
-                                    <TextBlock Text="轨迹名" Style="{StaticResource FieldLabel}" Width="56" VerticalAlignment="Center"/>
-                                    <TextBox x:Name="TxtTeachingTrace" Width="120" Margin="8,0,0,0" VerticalAlignment="Center" VerticalContentAlignment="Center"/>
+                                    <views:SettingRow Label="轨迹名" LabelWidth="56">
+                                        <TextBox x:Name="TxtTeachingTrace" Width="120" VerticalAlignment="Center" VerticalContentAlignment="Center"/>
+                                    </views:SettingRow>
                                 </StackPanel>
                             </WrapPanel>
                             <Grid Margin="0,8,0,0" MaxWidth="560" HorizontalAlignment="Left">
