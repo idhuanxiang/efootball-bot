@@ -670,6 +670,7 @@ public partial class MainWindow
         StPerf.Visibility = string.IsNullOrEmpty(s.PerfNote) ? Visibility.Collapsed : Visibility.Visible;
         ApplyStatsLayoutForMode();
         ObserveDailyStats(s); // 首页「今日」汇总（增量累加，30 秒落盘一次）
+        RefreshRunBar();      // 顶栏胶囊运行条的场次/时长每秒随统计刷新
     }
 
     /// <summary>

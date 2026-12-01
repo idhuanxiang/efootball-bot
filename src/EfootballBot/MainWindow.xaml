@@ -66,6 +66,34 @@
                     </StackPanel>
                 </Border>
 
+                <!-- 胶囊运行条：挂机运行/启动/停止中才显示；状态点 + 模式 + 场次 + 时长，右侧三枚图标按钮。
+                     只转发到各模块页已有的启停流程（逻辑见 MainWindow.RunBar.cs） -->
+                <Border x:Name="RunBar" Grid.Column="2" Visibility="Collapsed" Height="34" CornerRadius="17"
+                        HorizontalAlignment="Right" VerticalAlignment="Center" Margin="12,0,12,0" Padding="13,0,4,0"
+                        Background="{DynamicResource ControlFill}"
+                        BorderBrush="{DynamicResource LiquidGlassStroke}" BorderThickness="1"
+                        WindowChrome.IsHitTestVisibleInChrome="True" AutomationProperties.Name="挂机运行状态">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Ellipse x:Name="RunBarDot" Width="7" Height="7" Margin="0,0,7,0" Fill="{DynamicResource Success}"/>
+                        <TextBlock x:Name="TxtRunBarState" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="TxtRunBarMode" FontSize="12" Margin="9,0,0,0" MaxWidth="120" TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center" Foreground="{DynamicResource TextSecondary}"/>
+                        <TextBlock x:Name="TxtRunBarMatches" FontSize="11" Margin="9,0,0,0" VerticalAlignment="Center"
+                                   Foreground="{DynamicResource TextMuted}"/>
+                        <TextBlock x:Name="TxtRunBarElapsed" FontSize="11" Margin="9,0,8,0" VerticalAlignment="Center"
+                                   Foreground="{DynamicResource TextMuted}"/>
+                        <Button x:Name="BtnRunBarSwitch" Content="⇄" Style="{StaticResource GhostBtn}" Width="28" Height="26" MinWidth="0" Padding="0"
+                                AutomationProperties.Name="切换挂机模式" Margin="0,0,2,0"
+                                ToolTip="切换模式：直接切到另一个挂机模式（先停当前再启动目标，不二次确认）"
+                                Click="BtnRunBarSwitch_Click"/>
+                        <Button x:Name="BtnRunBarPause" Content="⏸" Style="{StaticResource GhostBtn}" Width="28" Height="26" MinWidth="0" Padding="0"
+                                AutomationProperties.Name="暂停或继续挂机" Margin="0,0,2,0" ToolTip="暂停挂机"
+                                Click="BtnRunBarPause_Click"/>
+                        <Button x:Name="BtnRunBarStop" Content="■" Style="{StaticResource DangerBtn}" Width="28" Height="26" MinWidth="0" Padding="0"
+                                AutomationProperties.Name="停止挂机" ToolTip="停止挂机" Click="BtnRunBarStop_Click"/>
+                    </StackPanel>
+                </Border>
+
                 <ui:TitleBar Grid.Column="3" Title="" ShowMinimize="True" ShowMaximize="True" ShowClose="True"
                              VerticalAlignment="Center" WindowChrome.IsHitTestVisibleInChrome="True"/>
             </Grid>
