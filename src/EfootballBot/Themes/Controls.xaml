@@ -993,7 +993,7 @@
                                 BorderBrush="{DynamicResource ControlStroke}" BorderThickness="0.8"/>
                         <Track x:Name="PART_Track">
                             <Track.DecreaseRepeatButton>
-                                <RepeatButton Command="Slider.IncreaseLarge" IsTabStop="False">
+                                <RepeatButton Command="Slider.DecreaseLarge" IsTabStop="False">
                                     <RepeatButton.Template>
                                         <ControlTemplate TargetType="RepeatButton">
                                             <Border Height="5" CornerRadius="2.5,0,0,2.5"
@@ -1003,7 +1003,7 @@
                                 </RepeatButton>
                             </Track.DecreaseRepeatButton>
                             <Track.IncreaseRepeatButton>
-                                <RepeatButton Command="Slider.DecreaseLarge" IsTabStop="False">
+                                <RepeatButton Command="Slider.IncreaseLarge" IsTabStop="False">
                                     <RepeatButton.Template>
                                         <ControlTemplate TargetType="RepeatButton">
                                             <Border Height="5" Background="Transparent"/>
@@ -1023,7 +1023,7 @@
                                             </Border>
                                             <ControlTemplate.Triggers>
                                                 <Trigger Property="IsMouseOver" Value="True">
-                                                    <Setter TargetName="knob" Property="BorderBrush" Value="{DynamicResource AccentColor}"/>
+                                                    <Setter TargetName="knob" Property="BorderBrush" Value="{DynamicResource AccentPillFill}"/>
                                                     <Setter TargetName="knob" Property="BorderThickness" Value="1.8"/>
                                                 </Trigger>
                                                 <Trigger Property="IsDragging" Value="True">
