@@ -7,9 +7,9 @@ namespace EfootballBot.Core.System;
 
 /// <summary>
 /// 外置模型包（瘦身发布用）：
-/// 用 <c>-p:ExternalModels=true</c> 发布时，models\ 不再内嵌进单文件 exe；
-/// 用户拿到「纯 exe」（没有 models\）时，首次开始挂机按需下载一次。
-/// 下载顺序：R2 主源 → 同一版本的 GitHub Release 资产（两者内容一致）。
+/// 用 <c>-p:ExternalModels=true</c> 发布时，models\ 不再内嵌进单文件 exe，
+/// 而是随包输出为 exe 同级的 models\ 目录；如果用户拿到的是「纯 exe」（没有 models\），
+/// 首次开始挂机时按需下载一次。
 ///
 /// 为什么不是默认：内嵌模型换来的「一个 exe 拷走就能用」很值钱，而瘦身省下的约 30MB
 /// 只在弱网用户身上有感知。开关交给发布侧决定，运行侧只保证两条路径都能工作。
@@ -41,62 +41,38 @@ public static class ModelPack
     }
 
     /// <summary>
-    /// 确保模型可用：已就位直接返回 true；缺失则下载模型包（R2 → Release 资产）解压到 data\models\。
+    /// 确保模型可用：已就位直接返回 true；缺失则从 R2 下载模型包解压到 data\models\。
     /// 下载失败不抛异常，只返回 false 并给出可执行的处理建议（不影响 GUI 打开）。
     /// </summary>
     public static async Task<bool> EnsureAsync(Action<string, LogLevel> log, CancellationToken ct = default)
     {
         if (IsPresent(out _)) return true;
 
-        var urls = new List<string>();
         string baseUrl = Updater.R2PublicBaseUrl;
-        if (!string.IsNullOrWhiteSpace(baseUrl))
+        if (string.IsNullOrWhiteSpace(baseUrl))
         {
-            urls.Add(baseUrl.TrimEnd('/') + "/models/ppocr-v6.zip");
+            log("OCR 模型文件缺失，且当前版本未配置模型下载地址。请重新下载完整版程序（含 models 目录）。", LogLevel.Error);
+            return false;
         }
-        // 兜底：同版本的 Release 资产（R2 未配置或临时不可用时仍能首启下载）。
-        // 版本号与 tag 同口径：正式版 v1.1.0、测试版 v1.1.0.5。
-        urls.Add($"https://github.com/{Updater.DefaultRepository}/releases/download/v" +
-                 $"{Updater.FormatVersion(Updater.CurrentVersion)}/ppocr-v6.zip");
 
+        string url = baseUrl.TrimEnd('/') + "/models/ppocr-v6.zip";
         string tmpZip = Path.Combine(AppPaths.TempDir, $"ppocr-v6-{Guid.NewGuid():N}.zip");
         string stageDir = Path.Combine(AppPaths.TempDir, $"ppocr-stage-{Guid.NewGuid():N}");
         try
         {
             Directory.CreateDirectory(AppPaths.TempDir);
+            log($"OCR 模型未随包提供，正在下载模型包（约 30MB）：{url}", LogLevel.Info);
 
-            bool downloaded = false;
-            foreach (string url in urls)
+            using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
+            using (var resp = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct))
             {
-                log($"OCR 模型未随包提供，正在下载模型包（约 30MB）：{url}", LogLevel.Info);
-                try
+                if (!resp.IsSuccessStatusCode)
                 {
-                    using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
-                    using var resp = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
-                    if (!resp.IsSuccessStatusCode)
-                    {
-                        log($"模型包下载失败（HTTP {(int)resp.StatusCode}），尝试下一个地址…", LogLevel.Warn);
-                        continue;
-                    }
-                    await using var fs = File.Create(tmpZip);
-                    await resp.Content.CopyToAsync(fs, ct);
-                    downloaded = true;
-                    break;
+                    log($"模型包下载失败（HTTP {(int)resp.StatusCode}）。请检查网络后重试，或重新下载完整版程序。", LogLevel.Error);
+                    return false;
                 }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    log($"模型包下载失败：{ex.Message}，尝试下一个地址…", LogLevel.Warn);
-                }
-            }
-
-            if (!downloaded)
-            {
-                log("模型包下载失败。请检查网络后重试，或从 Release 下载 ppocr-v6.zip 解压到 exe 旁的 models 目录。", LogLevel.Error);
-                return false;
+                await using var fs = File.Create(tmpZip);
+                await resp.Content.CopyToAsync(fs, ct);
             }
 
             // 先解压到临时目录并校验完整性，再覆盖写入 data\models（防半包损坏现有模型）
