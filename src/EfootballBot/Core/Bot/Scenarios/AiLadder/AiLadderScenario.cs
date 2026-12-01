@@ -296,6 +296,11 @@ public sealed class AiLadderScenario : IScenario
                         _log($"[AI天梯联赛] 比赛页：一次定位「{move.FocusedTitle}」→「eFootball™联赛」（{(move.Delta >= 0 ? "右" : "左")}×{Math.Abs(move.Delta)} → A）", LogLevel.Info);
                         return 2800;
                     }
+                    if (_hubNextSlot is null && _hubTry == 0 && _streak == 0)
+                    {
+                        _log("[AI天梯联赛] 比赛页：首帧未读出聚焦卡，稍等一帧再一次定位", LogLevel.Debug);
+                        return 650;
+                    }
                     int? ocrSlot = _hubNextSlot is null
                         ? HubTileLocator.FindTileOffset(obs.Ocr, "eFootball联赛")
                         : null;

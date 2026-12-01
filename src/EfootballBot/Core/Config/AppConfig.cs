@@ -651,9 +651,8 @@ public sealed class VisionSidecarConfig
     public bool UseForCapture { get; set; } = true;
 
     /// <summary>是否用 sidecar 跑 YOLO 检测。默认 true：用户一旦勾上「交给 vision-svc」，
-    /// 检测也一起走侧车（不再需要第二个开关）。实测（1280x720 同帧多次均值）侧车往返 23~31ms、
-    /// 纯推理 15~24ms，进程内 40~66ms。sidecar 不可用时 PerceptionPipeline 自动回退进程内。</summary>
-    public bool UseForYolo { get; set; } = true;
+    /// <summary>是否让 sidecar 跑 YOLO 检测。默认关闭（走进程内 YOLO，避免纯 CPU 侧车开销；需要时可在配置手动开启）。</summary>
+    public bool UseForYolo { get; set; } = false;
 
     /// <summary>把 sidecar 的 stdout/stderr 也打进日志（排障用）。</summary>
     public bool Verbose { get; set; } = false;

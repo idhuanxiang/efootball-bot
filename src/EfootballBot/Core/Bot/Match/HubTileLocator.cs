@@ -122,11 +122,22 @@ public static class HubTileLocator
     private const int ProtrudeMinPercent = 8;
     private const int ProtrudeGapPercent = 10;
 
+    private static (double TopOffsetPx, double ClientHeight) EstimateClientVerticalBounds(FrameData frame)
+    {
+        double expectedH = frame.Width * 9.0 / 16.0;
+        return frame.Height > expectedH + 12.0
+            ? (frame.Height - expectedH, expectedH)
+            : (0.0, frame.Height);
+    }
+
     private static int? FocusSlotByProtrusion(FrameData frame)
     {
+        var (topOff, clientH) = EstimateClientVerticalBounds(frame);
+        double y0 = (topOff + ProtrudeBandTop * clientH) / frame.Height;
+        double y1 = (topOff + ProtrudeBandBottom * clientH) / frame.Height;
         var bands = new int[Slots.Length];
         for (int i = 0; i < Slots.Length; i++)
-            bands[i] = BrightPercent(frame, Slots[i][0], Slots[i][1], ProtrudeBandTop, ProtrudeBandBottom);
+            bands[i] = BrightPercent(frame, Slots[i][0], Slots[i][1], y0, y1);
 
         int best = 0;
         for (int i = 1; i < bands.Length; i++)
@@ -161,9 +172,12 @@ public static class HubTileLocator
 
     private static int? FocusSlotByRing(FrameData frame)
     {
+        var (topOff, clientH) = EstimateClientVerticalBounds(frame);
+        double y0 = (topOff + 0.22 * clientH) / frame.Height;
+        double y1 = (topOff + 0.78 * clientH) / frame.Height;
         var scores = new List<int>();
         for (int i = 0; i < Slots.Length; i++)
-            scores.Add(CountWhiteRing(frame, Slots[i][0], Slots[i][1], 0.22, 0.78, 0.005));
+            scores.Add(CountWhiteRing(frame, Slots[i][0], Slots[i][1], y0, y1, 0.007));
 
         int best = 0;
         for (int i = 1; i < scores.Count; i++)

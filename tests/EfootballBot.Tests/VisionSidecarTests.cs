@@ -121,13 +121,13 @@ public class VisionSidecarTests
     }
 
     [Fact]
-    public void Config_defaults_keep_sidecar_disabled_but_yolo_ready_when_enabled()
+    public void Config_defaults_keep_sidecar_and_yolo_disabled_with_auto_backend()
     {
         var cfg = new VisionSidecarConfig();
         // 默认关：发布包未随附 vision-svc.exe，避免每次启动都做一次注定失败的自检
         Assert.False(cfg.Enabled);
-        // 但一旦用户勾上开关，检测也走侧车（实测比进程内快 40%~60%，见 UseForYolo 注释）
-        Assert.True(cfg.UseForYolo);
+        // 侧车 YOLO 默认关：走进程内 YOLO，避免纯 CPU 侧车开销
+        Assert.False(cfg.UseForYolo);
         Assert.Equal("auto", cfg.Backend);
     }
 

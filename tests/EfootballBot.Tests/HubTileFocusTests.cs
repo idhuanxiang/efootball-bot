@@ -179,4 +179,45 @@ public class HubTileFocusTests
         // 白框灭相（无白框）→ null 交给回退扫描
         Assert.Null(HubTileLocator.PlanOneShotMove(oRight, MakeHubWhiteRingFrame(-1), "活动"));
     }
+
+    [Fact]
+    public void PlanOneShotMove_CompensatesTitleBarOffsetOnWindowedWgcFrame()
+    {
+        // 1282×759 带 Windows 标题栏窗口帧（顶部多出 ~38px，纯客户区高 721.125px）
+        const int W = 1282, H = 759;
+        double clientH = W * 9.0 / 16.0;
+        int topOff = (int)Math.Round(H - clientH);
+        var px = new byte[W * H * 4];
+
+        // 在第 1 格（索引 1：「活动」）画纯客户区坐标的突出横带 + 白色焦点环，并故意在未聚焦的第 0 格放一段干扰白块
+        int xa = (int)(W * 0.355), xb = (int)(W * 0.645);
+        int ya = topOff + (int)(clientH * 0.22), yb = topOff + (int)(clientH * 0.78);
+        for (int y = ya; y < yb; y++)
+            for (int x = xa; x < xb; x++)
+            {
+                bool onRing = x < xa + 4 || x >= xb - 4 || y < ya + 4 || y >= yb - 4;
+                if (!onRing) continue;
+                int i = (y * W + x) * 4;
+                px[i] = px[i + 1] = px[i + 2] = px[i + 3] = 255;
+            }
+        // 在突出带（客户区 y 0.14..0.19）画上第 1 格放大卡顶部的亮色像素
+        int pya = topOff + (int)(clientH * 0.14), pyb = topOff + (int)(clientH * 0.19);
+        for (int y = pya; y < pyb; y++)
+            for (int x = xa + 20; x < xb - 20; x++)
+            {
+                int i = (y * W + x) * 4;
+                px[i] = px[i + 1] = px[i + 2] = 200;
+                px[i + 3] = 255;
+            }
+
+        var frame = new FrameData(px, W, H, 0);
+        var ocr = MakeHubOcr(("锦标赛", 0.20), ("活动", 0.50), ("eFootball™联赛", 0.80));
+
+        Assert.Equal(1, HubTileLocator.FindFocusedSlot(frame));
+        var plan = HubTileLocator.PlanOneShotMove(ocr, frame, "eFootball联赛");
+        Assert.NotNull(plan);
+        Assert.Equal("活动", plan!.FocusedTitle);
+        Assert.Equal(1, plan.Delta);
+        Assert.True(plan.TargetVisible);
+    }
 }

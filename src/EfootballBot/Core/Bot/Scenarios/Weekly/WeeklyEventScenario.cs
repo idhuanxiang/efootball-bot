@@ -507,6 +507,11 @@ public sealed partial class WeeklyEventScenario : IScenario
                             _hubStep = 1;
                             return 2800;
                         }
+                        if (_streak == 0)
+                        {
+                            _log("[周活动] 比赛页：首帧未读出聚焦卡，稍等一帧再一次定位", LogLevel.Debug);
+                            return 650;
+                        }
                         int? activityTile = WeeklyBrain.FindActivityTileOffset(obs.Ocr);
                         if (activityTile is int offset)
                         {
