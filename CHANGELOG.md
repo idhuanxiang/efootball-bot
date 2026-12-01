@@ -6,6 +6,12 @@
 > 本仓库自 v1.0.0 起独立维护，仅面向 Steam 国际服。v9.4.7 及更早的历史条目属于原始项目
 > （原作者 Dabao#1392，原始仓库 https://github.com/abababaaaa/efootball-bot），不在本仓库重复记录。
 
+## v1.1.2
+
+正式版：聚焦界面交互稳定性与设置页排版打磨，修复 `v1.1.1` 中的两项高影响界面问题并全面升级文档体系。针对设置页通用行 `SettingRow` 将 `double` 类型的 `LabelWidth` 直接绑定到 `ColumnDefinition.Width`（`GridLength`）导致静默失效、进而引发右侧控件整体右偏与下拉框居中错位的问题，重构模板列宽为 `Auto` 并显式绑定 `HorizontalContentAlignment="Left"`（同时保留 `Unlimited-OCR` 服务地址输入框的自适应拉伸）；针对主题弹窗内「液态玻璃」滑块 `LiquidGlassSlider` 悬停圆点时误将 `<Color>` 资源（`AccentColor`）赋给 `BorderBrush` 引发的闪退，改为绑定画刷资源 `AccentPillFill` 并一并修正左右轨道步进命令写反的问题。
+
+同时，本版对设置页全部分页进行了系统的文字层级与排版优化：提亮 `FieldLabel` 字号与对比度、收敛 `BulletText` 与解释说明宽度（统一 `MaxWidth="680"` 消除尴尬短行折断），并在「防检测」「画面与性能」等卡片内补齐逻辑分组分割线与复选框子说明缩进，统一手柄后端项目符号列表与多行控件换行间距。此外，同步重写优化了 `README.md` 与 `LICENSE` 排版及 `v1.1.1+` 说明，将版本徽章固定为仅追踪最新正式版（`/releases/latest`），并在发版流水线中接入正式版法律文档日期与版本号的自动同步。
+
 ## v1.1.1
 
 正式版：聚焦比赛页「一次定位」跨捕获形态精准度修复、首页「快速开始」与「液态玻璃」体验升级，以及全库审计闭环与测试提速。针对未启用 Rust 侧车时进程内 WGC 捕获含 Windows 标题栏窗口帧（如 `1282×759`）导致 `HubTileLocator` 纵向采样整体上移 5% 的根因，新增 `12~56px` 标题栏高度自动补偿（并避开 16:10 与 4:3 分辨率误判），同时将 `CountWhiteRing` 优化为四边条带扫描、`BrightPercent` 改为 2px 步进；AI 天梯、周活动与我的联赛统一补齐比赛页首帧白框灭相等待，彻底避免视野滚偏时提前退回 `左×6` 误进他页，并将 `VisionSidecar.UseForYolo` 默认改回关闭以优先采用进程内 YOLO。
