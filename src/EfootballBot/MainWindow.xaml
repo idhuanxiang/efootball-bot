@@ -427,13 +427,13 @@
                                     <TextBlock x:Name="TxtHomeLast" Text="上次：—" Style="{StaticResource CardSub}"
                                                FontSize="{StaticResource FontSize12_5}" Margin="0,8,0,14"/>
                                     <WrapPanel>
-                                        <Button Content="▶ 继续上次配置" Style="{StaticResource PrimaryBtn}"
+                                        <Button x:Name="BtnHomeContinue" Content="▶ 继续上次配置" Style="{StaticResource PrimaryBtn}"
                                                 Height="34" Padding="16,0" FontSize="{StaticResource FontSize13}"
                                                 Click="BtnHomeContinue_Click"/>
-                                        <Button Content="切换模块" Style="{StaticResource GhostBtn}" Margin="8,0,0,0"
+                                        <Button x:Name="BtnHomeSwitch" Content="切换模块" Style="{StaticResource GhostBtn}" Margin="8,0,0,0"
                                                 Height="34" Padding="16,0" FontSize="{StaticResource FontSize13}"
                                                 Click="BtnHomeSwitch_Click"/>
-                                        <Button Content="赛前设置" Style="{StaticResource GhostBtn}" Margin="8,0,0,0"
+                                        <Button x:Name="BtnHomePreMatch" Content="赛前设置" Style="{StaticResource GhostBtn}" Margin="8,0,0,0"
                                                 Height="34" Padding="16,0" FontSize="{StaticResource FontSize13}"
                                                 Click="BtnHomePreMatch_Click"/>
                                     </WrapPanel>

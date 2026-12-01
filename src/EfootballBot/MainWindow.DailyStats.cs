@@ -1,6 +1,7 @@
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using EfootballBot.Core;
 using EfootballBot.Core.Bot;
 using EfootballBot.Core.Bot.Modules;
@@ -12,7 +13,7 @@ using EfootballBot.Shell;
 // 首页「今日」看板 + 快速开始（MainWindow.DailyStats.cs）：
 //   · 数据源 DailyStatsStore（data\daily-stats.json，本地、不上传）；
 //   · 运行中每秒随 UpdateStats 喂入统计快照，结束/关窗时落盘；
-//   · 「继续上次配置 / 切换模块 / 赛前设置」只做跳转，不绕过任何既有启停守卫。
+//   · 「继续上次配置 / 切换模块 / 赛前设置」复用既有模块启停与工具流程，不绕过任何守卫。
 // ===========================================================================
 
 namespace EfootballBot;
@@ -91,6 +92,7 @@ public partial class MainWindow
 
         string? name = string.IsNullOrEmpty(last) ? null : BotModuleCatalog.Find(last)?.DisplayName;
         TxtHomeLast.Text = name is null ? "上次：暂无记录，先选一个模块开始" : $"上次：{name}";
+        RefreshHomeQuickStartButtons();
         RefreshStatusBar(); // 状态栏的「今日已挂机」随汇总刷新
     }
 
@@ -103,25 +105,155 @@ public partial class MainWindow
         _ => "League",
     };
 
-    private void BtnHomeContinue_Click(object sender, RoutedEventArgs e)
+    private Button ResolveStartButtonForMode(string mode) => mode switch
     {
-        string last = Daily.LastMode;
-        OpenHomeTarget(string.IsNullOrEmpty(last) ? "League" : HomeTagForMode(last));
+        ModuleIds.IntlWeekly => BtnStartWeekly,
+        ModuleIds.IntlAiLadder => BtnStartAiLadder,
+        ModuleIds.IntlStudBuy or ModuleIds.IntlStudTrain => BtnStartStud,
+        _ => BtnStartMyLeague,
+    };
+
+    private void RefreshHomeQuickStartButtons()
+    {
+        if (BtnHomeContinue is null) return;
+
+        bool running = _workerHost is { ScenarioRunning: true };
+        bool busy = _starting || _stopping || _manualStopBusy;
+
+        if (_starting)
+        {
+            BtnHomeContinue.Content = "启动中…";
+            BtnHomeContinue.IsEnabled = false;
+            BtnHomeContinue.ToolTip = "正在启动挂机，请稍候";
+        }
+        else if (_stopping || _manualStopBusy)
+        {
+            BtnHomeContinue.Content = "停止中…";
+            BtnHomeContinue.IsEnabled = false;
+            BtnHomeContinue.ToolTip = "正在停止挂机并恢复状态";
+        }
+        else if (running && _paused)
+        {
+            BtnHomeContinue.Content = "▶ 恢复挂机";
+            BtnHomeContinue.IsEnabled = true;
+            BtnHomeContinue.ToolTip = "恢复当前已暂停的挂机";
+        }
+        else if (running)
+        {
+            BtnHomeContinue.Content = "⏹ 停止挂机";
+            BtnHomeContinue.IsEnabled = true;
+            BtnHomeContinue.ToolTip = "停止当前正在运行的挂机";
+        }
+        else
+        {
+            string targetMode = string.IsNullOrEmpty(Daily.LastMode) ? ModuleIds.IntlMyLeague : Daily.LastMode;
+            string targetName = BotModuleCatalog.Find(targetMode)?.DisplayName ?? "我的联赛";
+            BtnHomeContinue.Content = $"▶ 开始：{targetName}";
+            BtnHomeContinue.IsEnabled = true;
+            BtnHomeContinue.ToolTip = $"切换到「{targetName}」并立即启动挂机";
+        }
+
+        if (BtnHomeSwitch is not null)
+            BtnHomeSwitch.IsEnabled = !busy;
+    }
+
+    private async void BtnHomeContinue_Click(object sender, RoutedEventArgs e)
+    {
+        if (_starting || _stopping || _manualStopBusy) return;
+
+        if (_workerHost is { ScenarioRunning: true })
+        {
+            try
+            {
+                if (_paused)
+                {
+                    await TogglePauseAsync();
+                }
+                else if (_activeStartBtn is { } activeBtn)
+                {
+                    activeBtn.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                }
+                else
+                {
+                    await StopScenarioAsync();
+                }
+            }
+            catch (Exception ex)
+            {
+                AppendLogError($"[首页] 操作挂机失败：{ex.Message}", ex);
+            }
+            return;
+        }
+
+        string targetMode = string.IsNullOrEmpty(Daily.LastMode) ? ModuleIds.IntlMyLeague : Daily.LastMode;
+        OpenHomeTarget(HomeTagForMode(targetMode));
+        if (targetMode == ModuleIds.IntlStudTrain) RbStudTrain.IsChecked = true;
+        else if (targetMode == ModuleIds.IntlStudBuy) RbStudBuy.IsChecked = true;
+        ResolveStartButtonForMode(targetMode).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
     }
 
     private void BtnHomeSwitch_Click(object sender, RoutedEventArgs e)
     {
-        RbIntl.IsChecked = true;
-        NavigateTo(NavMode.Game);
-        SyncSubTabs();
+        if (_starting || _stopping || _manualStopBusy) return;
+
+        bool running = _workerHost is { ScenarioRunning: true };
+        string lastTag = string.IsNullOrEmpty(Daily.LastMode) ? "" : HomeTagForMode(Daily.LastMode);
+
+        var menu = new ContextMenu { PlacementTarget = BtnHomeSwitch, Placement = PlacementMode.Bottom };
+        foreach (var m in _moduleRuns.Where(m => m.CanSwitch))
+        {
+            var run = m;
+            string title = ModuleTitle(run);
+            if (running && _activeStartBtn == run.Start)
+                title += "（运行中）";
+            else if (!running && !string.IsNullOrEmpty(lastTag) && HomeTagForMode(run.Mode) == lastTag)
+                title += "（上次）";
+
+            var item = new MenuItem { Header = title };
+            item.Click += (_, _) =>
+            {
+                OpenHomeTarget(HomeTagForMode(run.Mode));
+                if (_workerHost is { ScenarioRunning: true } && run.Start != _activeStartBtn)
+                {
+                    AppendLog($"[首页] 切换模块 → {ModuleTitle(run)}", LogLevel.Info);
+                    run.Start.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                }
+            };
+            menu.Items.Add(item);
+        }
+        if (menu.Items.Count == 0) return;
+        menu.IsOpen = true;
     }
 
     private void BtnHomePreMatch_Click(object sender, RoutedEventArgs e)
     {
-        RbIntl.IsChecked = true;
-        NavigateTo(NavMode.Game);
-        RbPreMatch.IsChecked = true;
-        SyncSubTabs();
+        var menu = new ContextMenu { PlacementTarget = BtnHomePreMatch, Placement = PlacementMode.Bottom };
+
+        var launchItem = new MenuItem { Header = "启动游戏" };
+        launchItem.Click += (_, _) => BtnHomeLaunchGame_Click(sender, e);
+        menu.Items.Add(launchItem);
+
+        var settingsItem = new MenuItem { Header = "打开游戏 Settings.exe（分辨率/窗口化）" };
+        settingsItem.Click += async (_, _) => await RunToolAsync(ToolIds.PreMatch, ToolAction.OpenSettingsTool, null);
+        menu.Items.Add(settingsItem);
+
+        var dirItem = new MenuItem { Header = "打开游戏安装目录" };
+        dirItem.Click += async (_, _) => await RunToolAsync(ToolIds.PreMatch, ToolAction.OpenGameDirectory, null);
+        menu.Items.Add(dirItem);
+
+        menu.Items.Add(new Separator());
+
+        var pageItem = new MenuItem { Header = "进入赛前设置页…" };
+        pageItem.Click += (_, _) =>
+        {
+            RbIntl.IsChecked = true;
+            NavigateTo(NavMode.Game);
+            RbPreMatch.IsChecked = true;
+            SyncSubTabs();
+        };
+        menu.Items.Add(pageItem);
+
+        menu.IsOpen = true;
     }
 
     private async void BtnHomeLaunchGame_Click(object sender, RoutedEventArgs e)
@@ -157,5 +289,6 @@ public partial class MainWindow
             : !_homeVm.OcrOk ? "环境状态 · OCR 不可用"
             : !_homeVm.PadOk ? "环境状态 · 缺手柄驱动"
             : "环境状态 · 未找到游戏";
+        RefreshHomeQuickStartButtons();
     }
 }
