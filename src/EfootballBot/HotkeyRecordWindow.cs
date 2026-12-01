@@ -2,6 +2,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using EfootballBot.Core.UI;
 
 namespace EfootballBot;
 
@@ -70,7 +71,7 @@ public sealed class HotkeyRecordWindow : Window
         var titleText = new TextBlock
         {
             Text = title,
-            FontSize = 12.5,
+            FontSize = Typography.Size12_5,
             FontWeight = FontWeights.SemiBold,
             VerticalAlignment = VerticalAlignment.Center,
         };
@@ -87,7 +88,7 @@ public sealed class HotkeyRecordWindow : Window
             Background = Brushes.Transparent,
             BorderThickness = new Thickness(0),
             Cursor = Cursors.Hand,
-            FontSize = 14,
+            FontSize = Typography.Size14,
             ToolTip = "关闭",
         };
         closeBtn.SetResourceReference(Control.ForegroundProperty, "TextMuted");
@@ -100,7 +101,7 @@ public sealed class HotkeyRecordWindow : Window
         {
             Text = "请按下要记录的按键组合（键盘任意键或鼠标键，可含 Ctrl / Shift / Alt / Win）",
             TextWrapping = TextWrapping.Wrap,
-            FontSize = 12.5,
+            FontSize = Typography.Size12_5,
             LineHeight = 19,
         };
         hint.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
@@ -118,7 +119,7 @@ public sealed class HotkeyRecordWindow : Window
         _badgeText = new TextBlock
         {
             Text = "等待按键输入…",
-            FontSize = 14,
+            FontSize = Typography.Size14,
             FontWeight = FontWeights.SemiBold,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
@@ -130,7 +131,7 @@ public sealed class HotkeyRecordWindow : Window
         var escHint = new TextBlock
         {
             Text = "按 Esc 取消",
-            FontSize = 11.5,
+            FontSize = Typography.Size11_5,
             HorizontalAlignment = HorizontalAlignment.Right,
         };
         escHint.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");

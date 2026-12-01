@@ -162,6 +162,10 @@ Glass 世界强制 Acrylic（Mica 只有"纸感"，做不出透过去的黑玻�
 > 2026-11-18 全线上调一档：1280×800 下 11~11.5px 的中文在 ClearType 里发糊，
 > 正文/小字统一到 12~12.5、行高 19~21；标题从 18 到 19.5，层级靠字重与留白拉开，不靠加粗堆叠。
 
+> 2026-12-01 字号 token 化：页面 / Views / 弹窗里的 `FontSize` 一律引用 `Themes/Tokens.xaml`
+> 的 `FontSize*` 资源（如 `FontSize="{StaticResource FontSize12_5}"`），代码构建的窗口用
+> `Core/UI/Typography.cs` 的同名常量。两处是同一批数字，改阶梯时一起改；页面里不再出现字号字面量。
+
 ---
 
 ## 5. 控件清单（都在 `Themes/Controls.xaml`）

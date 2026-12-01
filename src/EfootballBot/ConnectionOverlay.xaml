@@ -16,37 +16,37 @@
             <Grid Margin="0,0,0,6">
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                     <Ellipse x:Name="Dot" Width="7" Height="7" Fill="{DynamicResource EnvDotIdle}" VerticalAlignment="Center"/>
-                    <TextBlock x:Name="TxtState" Text="未启动" FontSize="11.5" FontWeight="SemiBold" Margin="6,0,0,0"
+                    <TextBlock x:Name="TxtState" Text="未启动" FontSize="{StaticResource FontSize11_5}" FontWeight="SemiBold" Margin="6,0,0,0"
                                Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center"/>
                 </StackPanel>
                 <Border x:Name="BadgeClickThrough" HorizontalAlignment="Right" VerticalAlignment="Center"
                         Visibility="Collapsed" CornerRadius="8" Padding="6,2"
                         Background="{DynamicResource AccentSoft}" BorderBrush="{DynamicResource AccentBorder}" BorderThickness="1">
-                    <TextBlock Text="穿透中" FontSize="9.5" FontWeight="SemiBold"
+                    <TextBlock Text="穿透中" FontSize="{StaticResource FontSize9_5}" FontWeight="SemiBold"
                                Foreground="{DynamicResource AccentGlow}"/>
                 </Border>
             </Grid>
             <StackPanel Orientation="Horizontal">
                 <StackPanel Width="96">
-                    <TextBlock Text="延迟" FontSize="10" Foreground="{DynamicResource TextMuted}"/>
-                    <TextBlock x:Name="TxtDelay" Text="—" FontSize="22" FontWeight="Bold"
+                    <TextBlock Text="延迟" FontSize="{StaticResource FontSize10}" Foreground="{DynamicResource TextMuted}"/>
+                    <TextBlock x:Name="TxtDelay" Text="—" FontSize="{StaticResource FontSize22}" FontWeight="Bold"
                                Typography.NumeralAlignment="Tabular" Foreground="{DynamicResource Success}"/>
                 </StackPanel>
                 <StackPanel Width="80" Margin="6,0,0,0">
-                    <TextBlock Text="丢包" FontSize="10" Foreground="{DynamicResource TextMuted}"/>
-                    <TextBlock x:Name="TxtLoss" Text="—" FontSize="22" FontWeight="Bold"
+                    <TextBlock Text="丢包" FontSize="{StaticResource FontSize10}" Foreground="{DynamicResource TextMuted}"/>
+                    <TextBlock x:Name="TxtLoss" Text="—" FontSize="{StaticResource FontSize22}" FontWeight="Bold"
                                Typography.NumeralAlignment="Tabular" Foreground="{DynamicResource TextPrimary}"/>
                 </StackPanel>
                 <StackPanel Margin="4,0,0,0">
-                    <TextBlock Text="区域" FontSize="10" Foreground="{DynamicResource TextMuted}"/>
-                    <TextBlock x:Name="TxtRegion" Text="—" FontSize="12" FontWeight="SemiBold"
+                    <TextBlock Text="区域" FontSize="{StaticResource FontSize10}" Foreground="{DynamicResource TextMuted}"/>
+                    <TextBlock x:Name="TxtRegion" Text="—" FontSize="{StaticResource FontSize12}" FontWeight="SemiBold"
                                Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" MaxWidth="90"/>
                 </StackPanel>
             </StackPanel>
-            <TextBlock x:Name="TxtRemote" Text="远端 —" FontSize="10.5" Foreground="{DynamicResource TextSecondary}" Margin="0,6,0,0"/>
+            <TextBlock x:Name="TxtRemote" Text="远端 —" FontSize="{StaticResource FontSize10_5}" Foreground="{DynamicResource TextSecondary}" Margin="0,6,0,0"/>
             <Canvas x:Name="CvSpark" Height="30" Margin="0,6,0,0" ClipToBounds="True"/>
             <TextBlock x:Name="TxtHint" Text="拖动移位 · 双击贴回 · 中键穿透 · 右键关闭"
-                       FontSize="9.5" Foreground="{DynamicResource TextMuted}" Margin="0,5,0,0"/>
+                       FontSize="{StaticResource FontSize9_5}" Foreground="{DynamicResource TextMuted}" Margin="0,5,0,0"/>
         </StackPanel>
     </Border>
 </Window>

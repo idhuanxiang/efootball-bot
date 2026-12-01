@@ -2,6 +2,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using EfootballBot.Core.UI;
 
 namespace EfootballBot;
 
@@ -58,7 +59,7 @@ public sealed class SwapGuideWindow : Window
         var titleText = new TextBlock
         {
             Text = "开启满级自动换人",
-            FontSize = 12.5,
+            FontSize = Typography.Size12_5,
             FontWeight = FontWeights.SemiBold,
             VerticalAlignment = VerticalAlignment.Center,
         };
@@ -75,7 +76,7 @@ public sealed class SwapGuideWindow : Window
             Background = Brushes.Transparent,
             BorderThickness = new Thickness(0),
             Cursor = Cursors.Hand,
-            FontSize = 14,
+            FontSize = Typography.Size14,
             ToolTip = "关闭",
         };
         closeBtn.SetResourceReference(Control.ForegroundProperty, "TextMuted");
@@ -94,7 +95,7 @@ public sealed class SwapGuideWindow : Window
         var head = new TextBlock
         {
             Text = "开启前请先手动验证巡检路径",
-            FontSize = 15,
+            FontSize = Typography.Size15,
             FontWeight = FontWeights.Bold,
         };
         head.SetResourceReference(TextBlock.ForegroundProperty, "Warning");
@@ -107,7 +108,7 @@ public sealed class SwapGuideWindow : Window
                    "· 替补球员不参与自动换人流程（只换首发 11 人）。\n" +
                    "· 现阶段只能自动更换色卡，普卡无法自动培养，请切换手动模式。",
             TextWrapping = TextWrapping.Wrap,
-            FontSize = 12.5,
+            FontSize = Typography.Size12_5,
             LineHeight = 20,
             Margin = new Thickness(0, 8, 0, 0),
         };
@@ -126,7 +127,7 @@ public sealed class SwapGuideWindow : Window
             Text = "★ 请先按下面的图手动验证一遍：在游戏「比赛计划」页，从门将(GK)开始按 ↑ ← ↑ → → → → → ↓ ← " +
                    "逐格移动光标，确认能依次选中全部 11 名首发。若你的阵型走不完这条路径，请勿开启本功能。",
             TextWrapping = TextWrapping.Wrap,
-            FontSize = 12.5,
+            FontSize = Typography.Size12_5,
             LineHeight = 20,
         };
         warnText.SetResourceReference(TextBlock.ForegroundProperty, "Warning");
@@ -147,7 +148,7 @@ public sealed class SwapGuideWindow : Window
         {
             Text = "路径：门将(GK) → ↑ → ← → ↑ → → → → → → → ↓ → ←（共 11 名首发，光标默认落在门将上）",
             TextWrapping = TextWrapping.Wrap,
-            FontSize = 11.5,
+            FontSize = Typography.Size11_5,
             Margin = new Thickness(0, 6, 0, 0),
         };
         pathHint.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");

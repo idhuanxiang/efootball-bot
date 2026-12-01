@@ -9,6 +9,7 @@ using System.Windows.Threading;
 using EfootballBot.Core;
 using EfootballBot.Core.Bot;
 using EfootballBot.Core.System;
+using EfootballBot.Core.UI;
 
 namespace EfootballBot;
 
@@ -873,7 +874,7 @@ public partial class MainWindow
             SpRecentMatches.Children.Add(new TextBlock
             {
                 Text = "还没有结束的对局。打一把，比赛结束（对手切换/数据停止）时会自动出一条。",
-                FontSize = 11,
+                FontSize = Typography.Size11,
                 Foreground = (Brush)Application.Current.Resources["TextMuted"],
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 2, 0, 0),
@@ -895,7 +896,7 @@ public partial class MainWindow
             var text = new TextBlock
             {
                 Text = m.Line,
-                FontSize = 11,
+                FontSize = Typography.Size11,
                 Foreground = (Brush)Application.Current.Resources["TextSecondary"],
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 Margin = new Thickness(8, 1, 0, 1),

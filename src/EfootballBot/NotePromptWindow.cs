@@ -2,6 +2,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using EfootballBot.Core.UI;
 
 namespace EfootballBot;
 
@@ -32,7 +33,7 @@ public sealed class NotePromptWindow : Window
         SetResourceReference(FontFamilyProperty, "UiFont");
         TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
         TextOptions.SetTextRenderingMode(this, TextRenderingMode.ClearType);
-        FontSize = 13;
+        FontSize = Typography.Size13;
 
         var shell = new Border
         {
@@ -64,7 +65,7 @@ public sealed class NotePromptWindow : Window
         var titleText = new TextBlock
         {
             Text = title,
-            FontSize = 12.5,
+            FontSize = Typography.Size12_5,
             FontWeight = FontWeights.SemiBold,
             VerticalAlignment = VerticalAlignment.Center,
         };
@@ -81,7 +82,7 @@ public sealed class NotePromptWindow : Window
             Background = Brushes.Transparent,
             BorderThickness = new Thickness(0),
             Cursor = Cursors.Hand,
-            FontSize = 14,
+            FontSize = Typography.Size14,
             ToolTip = "关闭",
         };
         closeBtn.SetResourceReference(Control.ForegroundProperty, "TextMuted");
@@ -108,7 +109,7 @@ public sealed class NotePromptWindow : Window
             TextWrapping = TextWrapping.Wrap,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             VerticalContentAlignment = VerticalAlignment.Top,
-            FontSize = 13,
+            FontSize = Typography.Size13,
             MaxLength = 800,
         };
         body.Children.Add(_box);

@@ -16,13 +16,13 @@
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                     <Ellipse x:Name="TitleDot" Width="7" Height="7" Fill="{DynamicResource Accent}"
                              VerticalAlignment="Center" Margin="0,0,8,0"/>
-                    <TextBlock x:Name="TxtTitle" Text="提示" FontSize="12.5" FontWeight="SemiBold"
+                    <TextBlock x:Name="TxtTitle" Text="提示" FontSize="{StaticResource FontSize12_5}" FontWeight="SemiBold"
                                Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center"/>
                 </StackPanel>
                 <Button HorizontalAlignment="Right" VerticalAlignment="Center"
                         Width="28" Height="28" Background="Transparent" BorderThickness="0"
                         Cursor="Hand" ToolTip="关闭" Click="OnCancel"
-                        Foreground="{DynamicResource TextMuted}" FontSize="14"
+                        Foreground="{DynamicResource TextMuted}" FontSize="{StaticResource FontSize14}"
                         Content="✕">
                     <Button.Template>
                         <ControlTemplate TargetType="Button">
@@ -40,7 +40,7 @@
             </Grid>
 
             <StackPanel Margin="20,4,20,18">
-                <TextBlock x:Name="TxtMessage" FontSize="13" LineHeight="20"
+                <TextBlock x:Name="TxtMessage" FontSize="{StaticResource FontSize13}" LineHeight="20"
                            Foreground="{DynamicResource TextPrimary}" TextWrapping="Wrap"
                            Margin="0,0,0,18"/>
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">

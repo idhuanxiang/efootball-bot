@@ -44,9 +44,9 @@
                     <Image Width="28" Height="28" Source="pack://application:,,,/Assets/brandmark.png"
                            RenderOptions.BitmapScalingMode="HighQuality"/>
                     <StackPanel VerticalAlignment="Center" Margin="9,0,0,0">
-                        <TextBlock Text="eFootball 挂机助手" FontSize="13" FontWeight="SemiBold"
+                        <TextBlock Text="eFootball 挂机助手" FontSize="{StaticResource FontSize13}" FontWeight="SemiBold"
                                    Foreground="{DynamicResource TextPrimary}"/>
-                        <TextBlock Text="自动化控制台" FontSize="10.5" Margin="0,2,0,0"
+                        <TextBlock Text="自动化控制台" FontSize="{StaticResource FontSize10_5}" Margin="0,2,0,0"
                                    Foreground="{DynamicResource TextMuted}"/>
                     </StackPanel>
                 </StackPanel>
@@ -76,12 +76,12 @@
                         WindowChrome.IsHitTestVisibleInChrome="True" AutomationProperties.Name="挂机运行状态">
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                         <Ellipse x:Name="RunBarDot" Width="7" Height="7" Margin="0,0,7,0" Fill="{DynamicResource Success}"/>
-                        <TextBlock x:Name="TxtRunBarState" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                        <TextBlock x:Name="TxtRunBarMode" FontSize="12" Margin="9,0,0,0" MaxWidth="120" TextTrimming="CharacterEllipsis"
+                        <TextBlock x:Name="TxtRunBarState" FontSize="{StaticResource FontSize12}" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="TxtRunBarMode" FontSize="{StaticResource FontSize12}" Margin="9,0,0,0" MaxWidth="120" TextTrimming="CharacterEllipsis"
                                    VerticalAlignment="Center" Foreground="{DynamicResource TextSecondary}"/>
-                        <TextBlock x:Name="TxtRunBarMatches" FontSize="11" Margin="9,0,0,0" VerticalAlignment="Center"
+                        <TextBlock x:Name="TxtRunBarMatches" FontSize="{StaticResource FontSize11}" Margin="9,0,0,0" VerticalAlignment="Center"
                                    Foreground="{DynamicResource TextMuted}"/>
-                        <TextBlock x:Name="TxtRunBarElapsed" FontSize="11" Margin="9,0,8,0" VerticalAlignment="Center"
+                        <TextBlock x:Name="TxtRunBarElapsed" FontSize="{StaticResource FontSize11}" Margin="9,0,8,0" VerticalAlignment="Center"
                                    Foreground="{DynamicResource TextMuted}"/>
                         <Button x:Name="BtnRunBarSwitch" Content="⇄" Style="{StaticResource GhostBtn}" Width="28" Height="26" MinWidth="0" Padding="0"
                                 AutomationProperties.Name="切换挂机模式" Margin="0,0,2,0"
@@ -106,18 +106,18 @@
                 BorderBrush="{DynamicResource Divider}" BorderThickness="0,1,0,0"
                 AutomationProperties.Name="状态栏">
             <DockPanel>
-                <TextBlock x:Name="TxtStatusSchedule" DockPanel.Dock="Right" FontSize="11" VerticalAlignment="Center"
+                <TextBlock x:Name="TxtStatusSchedule" DockPanel.Dock="Right" FontSize="{StaticResource FontSize11}" VerticalAlignment="Center"
                            Foreground="{DynamicResource TextMuted}"/>
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Cursor="Hand" Background="Transparent"
                             ToolTip="点击重新检测环境" MouseLeftButtonUp="StatusBarEnv_Click">
                     <Ellipse x:Name="SbDotPad" Width="6" Height="6" Margin="0,0,5,0" Fill="{DynamicResource ModuleDot}"/>
-                    <TextBlock Text="手柄驱动" FontSize="11" Margin="0,0,14,0" Foreground="{DynamicResource TextMuted}"/>
+                    <TextBlock Text="手柄驱动" FontSize="{StaticResource FontSize11}" Margin="0,0,14,0" Foreground="{DynamicResource TextMuted}"/>
                     <Ellipse x:Name="SbDotCapture" Width="6" Height="6" Margin="0,0,5,0" Fill="{DynamicResource ModuleDot}"/>
-                    <TextBlock Text="后台捕获" FontSize="11" Margin="0,0,14,0" Foreground="{DynamicResource TextMuted}"/>
+                    <TextBlock Text="后台捕获" FontSize="{StaticResource FontSize11}" Margin="0,0,14,0" Foreground="{DynamicResource TextMuted}"/>
                     <Ellipse x:Name="SbDotOcr" Width="6" Height="6" Margin="0,0,5,0" Fill="{DynamicResource ModuleDot}"/>
-                    <TextBlock Text="OCR" FontSize="11" Margin="0,0,14,0" Foreground="{DynamicResource TextMuted}"/>
+                    <TextBlock Text="OCR" FontSize="{StaticResource FontSize11}" Margin="0,0,14,0" Foreground="{DynamicResource TextMuted}"/>
                     <Ellipse x:Name="SbDotGame" Width="6" Height="6" Margin="0,0,5,0" Fill="{DynamicResource ModuleDot}"/>
-                    <TextBlock x:Name="TxtStatusGame" Text="游戏窗口" FontSize="11" Foreground="{DynamicResource TextMuted}"/>
+                    <TextBlock x:Name="TxtStatusGame" Text="游戏窗口" FontSize="{StaticResource FontSize11}" Foreground="{DynamicResource TextMuted}"/>
                 </StackPanel>
             </DockPanel>
         </Border>
@@ -159,8 +159,8 @@
                                  ToolTip="eFootball 国际服（Steam PC 版，进程 eFootball）"
                                  Checked="RbModule_Checked" Click="RbModule_Click">
                         <StackPanel>
-                            <TextBlock Text="eFootball" FontSize="14" FontWeight="SemiBold"/>
-                            <TextBlock Text="国际服 · Steam PC 版" FontSize="11.5" TextWrapping="Wrap" Margin="0,3,0,0"
+                            <TextBlock Text="eFootball" FontSize="{StaticResource FontSize14}" FontWeight="SemiBold"/>
+                            <TextBlock Text="国际服 · Steam PC 版" FontSize="{StaticResource FontSize11_5}" TextWrapping="Wrap" Margin="0,3,0,0"
                                        Foreground="{DynamicResource NavDescFg}"/>
                         </StackPanel>
                     </RadioButton>
@@ -276,7 +276,7 @@
                         </Grid.ColumnDefinitions>
                         <Ellipse x:Name="DotPad" Width="6" Height="6" Fill="{DynamicResource ModuleDot}"
                                  Margin="0,6,8,0" VerticalAlignment="Top"/>
-                        <TextBlock x:Name="TxtPad" Grid.Column="1" Text="虚拟手柄驱动" FontSize="12"
+                        <TextBlock x:Name="TxtPad" Grid.Column="1" Text="虚拟手柄驱动" FontSize="{StaticResource FontSize12}"
                                    TextWrapping="Wrap" LineHeight="17"
                                    Foreground="{DynamicResource TextSecondary}"/>
                     </Grid>
@@ -287,7 +287,7 @@
                         </Grid.ColumnDefinitions>
                         <Ellipse x:Name="DotWgc" Width="6" Height="6" Fill="{DynamicResource ModuleDot}"
                                  Margin="0,6,8,0" VerticalAlignment="Top"/>
-                        <TextBlock Grid.Column="1" Text="后台画面捕获" FontSize="12"
+                        <TextBlock Grid.Column="1" Text="后台画面捕获" FontSize="{StaticResource FontSize12}"
                                    TextWrapping="Wrap" LineHeight="17"
                                    Foreground="{DynamicResource TextSecondary}"/>
                     </Grid>
@@ -298,7 +298,7 @@
                         </Grid.ColumnDefinitions>
                         <Ellipse x:Name="DotOcr" Width="6" Height="6" Fill="{DynamicResource ModuleDot}"
                                  Margin="0,6,8,0" VerticalAlignment="Top"/>
-                        <TextBlock x:Name="TxtOcr" Grid.Column="1" Text="OCR 语言" FontSize="12"
+                        <TextBlock x:Name="TxtOcr" Grid.Column="1" Text="OCR 语言" FontSize="{StaticResource FontSize12}"
                                    TextWrapping="Wrap" LineHeight="17"
                                    Foreground="{DynamicResource TextSecondary}"/>
                     </Grid>
@@ -309,7 +309,7 @@
                         </Grid.ColumnDefinitions>
                         <Ellipse x:Name="DotGame" Width="6" Height="6" Fill="{DynamicResource ModuleDot}"
                                  Margin="0,6,8,0" VerticalAlignment="Top"/>
-                        <TextBlock x:Name="TxtGame" Grid.Column="1" Text="游戏窗口（国际服）" FontSize="12"
+                        <TextBlock x:Name="TxtGame" Grid.Column="1" Text="游戏窗口（国际服）" FontSize="{StaticResource FontSize12}"
                                    TextWrapping="Wrap" LineHeight="17"
                                    Foreground="{DynamicResource TextSecondary}"/>
                     </Grid>
@@ -413,7 +413,7 @@
                           Style="{StaticResource PageScroll}" HorizontalScrollBarVisibility="Disabled">
                 <StackPanel MaxWidth="1080" HorizontalAlignment="Stretch" Margin="0,2,0,0">
 
-                    <TextBlock Style="{StaticResource PageTitle}" FontSize="27" LineHeight="34"
+                    <TextBlock Style="{StaticResource PageTitle}" FontSize="{StaticResource FontSize27}" LineHeight="34"
                                TextWrapping="Wrap" Text="把比赛跑完，剩下的交给它"/>
                     <TextBlock Style="{StaticResource PageSub}" Margin="0,8,0,0" MaxWidth="640"
                                Text="手柄模拟 + 后台挂机：我的联赛、周活动、AI 天梯、种马培训自动跑完，游戏窗口不用置顶。"/>
@@ -500,7 +500,7 @@
                                             </Grid.ColumnDefinitions>
                                             <Border Width="32" Height="32" CornerRadius="8" Background="{DynamicResource AccentSoft}"
                                                     Margin="0,0,12,0" VerticalAlignment="Center">
-                                                <ui:SymbolIcon Symbol="Trophy24" FontSize="16" HorizontalAlignment="Center"
+                                                <ui:SymbolIcon Symbol="Trophy24" FontSize="{StaticResource FontSize16}" HorizontalAlignment="Center"
                                                                Foreground="{DynamicResource AccentGlow}" VerticalAlignment="Center"/>
                                             </Border>
                                             <StackPanel Grid.Column="1" VerticalAlignment="Center">
@@ -523,7 +523,7 @@
                                             </Grid.ColumnDefinitions>
                                             <Border Width="32" Height="32" CornerRadius="8" Background="{DynamicResource AccentSoft}"
                                                     Margin="0,0,12,0" VerticalAlignment="Center">
-                                                <ui:SymbolIcon Symbol="CalendarLtr24" FontSize="16" HorizontalAlignment="Center"
+                                                <ui:SymbolIcon Symbol="CalendarLtr24" FontSize="{StaticResource FontSize16}" HorizontalAlignment="Center"
                                                                Foreground="{DynamicResource AccentGlow}" VerticalAlignment="Center"/>
                                             </Border>
                                             <StackPanel Grid.Column="1" VerticalAlignment="Center">
@@ -546,7 +546,7 @@
                                             </Grid.ColumnDefinitions>
                                             <Border Width="32" Height="32" CornerRadius="8" Background="{DynamicResource AccentSoft}"
                                                     Margin="0,0,12,0" VerticalAlignment="Center">
-                                                <ui:SymbolIcon Symbol="ArrowTrendingLines24" FontSize="16" HorizontalAlignment="Center"
+                                                <ui:SymbolIcon Symbol="ArrowTrendingLines24" FontSize="{StaticResource FontSize16}" HorizontalAlignment="Center"
                                                                Foreground="{DynamicResource AccentGlow}" VerticalAlignment="Center"/>
                                             </Border>
                                             <StackPanel Grid.Column="1" VerticalAlignment="Center">
@@ -569,7 +569,7 @@
                                             </Grid.ColumnDefinitions>
                                             <Border Width="32" Height="32" CornerRadius="8" Background="{DynamicResource AccentSoft}"
                                                     Margin="0,0,12,0" VerticalAlignment="Center">
-                                                <ui:SymbolIcon Symbol="Person24" FontSize="16" HorizontalAlignment="Center"
+                                                <ui:SymbolIcon Symbol="Person24" FontSize="{StaticResource FontSize16}" HorizontalAlignment="Center"
                                                                Foreground="{DynamicResource AccentGlow}" VerticalAlignment="Center"/>
                                             </Border>
                                             <StackPanel Grid.Column="1" VerticalAlignment="Center">
@@ -597,25 +597,25 @@
                                         <StackPanel Orientation="Horizontal" Margin="0,0,16,6">
                                             <Ellipse x:Name="HomeDotPad" Width="7" Height="7" VerticalAlignment="Center"
                                                      Fill="{DynamicResource EnvDotIdle}"/>
-                                            <TextBlock Text="驱动" Margin="6,0,0,0" FontSize="12" VerticalAlignment="Center"
+                                            <TextBlock Text="驱动" Margin="6,0,0,0" FontSize="{StaticResource FontSize12}" VerticalAlignment="Center"
                                                        Foreground="{DynamicResource TextSecondary}"/>
                                         </StackPanel>
                                         <StackPanel Orientation="Horizontal" Margin="0,0,16,6">
                                             <Ellipse x:Name="HomeDotCapture" Width="7" Height="7" VerticalAlignment="Center"
                                                      Fill="{DynamicResource EnvDotIdle}"/>
-                                            <TextBlock Text="捕获" Margin="6,0,0,0" FontSize="12" VerticalAlignment="Center"
+                                            <TextBlock Text="捕获" Margin="6,0,0,0" FontSize="{StaticResource FontSize12}" VerticalAlignment="Center"
                                                        Foreground="{DynamicResource TextSecondary}"/>
                                         </StackPanel>
                                         <StackPanel Orientation="Horizontal" Margin="0,0,16,6">
                                             <Ellipse x:Name="HomeDotOcr" Width="7" Height="7" VerticalAlignment="Center"
                                                      Fill="{DynamicResource EnvDotIdle}"/>
-                                            <TextBlock Text="OCR" Margin="6,0,0,0" FontSize="12" VerticalAlignment="Center"
+                                            <TextBlock Text="OCR" Margin="6,0,0,0" FontSize="{StaticResource FontSize12}" VerticalAlignment="Center"
                                                        Foreground="{DynamicResource TextSecondary}"/>
                                         </StackPanel>
                                         <StackPanel Orientation="Horizontal" Margin="0,0,16,6">
                                             <Ellipse x:Name="HomeDotGame" Width="7" Height="7" VerticalAlignment="Center"
                                                      Fill="{DynamicResource EnvDotIdle}"/>
-                                            <TextBlock Text="游戏窗口" Margin="6,0,0,0" FontSize="12" VerticalAlignment="Center"
+                                            <TextBlock Text="游戏窗口" Margin="6,0,0,0" FontSize="{StaticResource FontSize12}" VerticalAlignment="Center"
                                                        Foreground="{DynamicResource TextSecondary}"/>
                                         </StackPanel>
                                     </WrapPanel>
@@ -624,7 +624,7 @@
                                             BorderBrush="{DynamicResource Warning}" BorderThickness="1">
                                         <StackPanel>
                                             <TextBlock x:Name="TxtHomeReady" Text="正在检测环境…" TextWrapping="Wrap"
-                                                       FontSize="12" LineHeight="17"
+                                                       FontSize="{StaticResource FontSize12}" LineHeight="17"
                                                        Foreground="{DynamicResource TextSecondary}"/>
                                             <Button x:Name="BtnHomeQuickGame" Content="快速打开游戏 →"
                                                     Style="{StaticResource LinkBtn}" HorizontalAlignment="Left"
@@ -652,7 +652,7 @@
                     <!-- 页脚：版本（版本号仍由代码写入 TxtVersionChip） -->
                     <Grid Margin="0,4,0,0">
                         <TextBlock x:Name="TxtVersionChip" Text="PITCH CONSOLE"
-                                   HorizontalAlignment="Right" FontSize="11" Margin="0,0,0,2"
+                                   HorizontalAlignment="Right" FontSize="{StaticResource FontSize11}" Margin="0,0,0,2"
                                    Foreground="{DynamicResource TextMuted}"/>
                     </Grid>
                 </StackPanel>
@@ -678,11 +678,11 @@
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                         <Border Width="30" Height="30" CornerRadius="15" Background="{DynamicResource HairlineStrong}"
                                 VerticalAlignment="Center" Margin="0,0,11,0">
-                            <TextBlock Text="🎉" FontSize="15" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            <TextBlock Text="🎉" FontSize="{StaticResource FontSize15}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         </Border>
                         <StackPanel>
-                            <TextBlock x:Name="TxtUpdateBannerTitle" Text="发现新版本" FontWeight="Bold" Foreground="White" FontSize="13"/>
-                            <TextBlock x:Name="TxtUpdateBannerDesc" Text="" Foreground="{DynamicResource TextOnBanner}" FontSize="11.5" Margin="0,2,0,0"/>
+                            <TextBlock x:Name="TxtUpdateBannerTitle" Text="发现新版本" FontWeight="Bold" Foreground="White" FontSize="{StaticResource FontSize13}"/>
+                            <TextBlock x:Name="TxtUpdateBannerDesc" Text="" Foreground="{DynamicResource TextOnBanner}" FontSize="{StaticResource FontSize11_5}" Margin="0,2,0,0"/>
                         </StackPanel>
                     </StackPanel>
                     <Button Grid.Column="1" x:Name="BtnBannerUpdate" Content="立即更新"
@@ -808,10 +808,10 @@
                                     <Border Style="{StaticResource Chip}" Margin="0,0,0,8"
                                             ToolTip="全局热键：运行中按一次=暂停，暂停中再按一次=彻底终止">
                                         <StackPanel Orientation="Horizontal">
-                                            <TextBlock Text="暂停/终止热键" FontSize="11"
+                                            <TextBlock Text="暂停/终止热键" FontSize="{StaticResource FontSize11}"
                                                        Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center"/>
                                             <TextBlock x:Name="TxtHkIntlLeague" Text="—" Foreground="{DynamicResource TextPrimary}"
-                                                       FontSize="11" FontWeight="SemiBold" Margin="7,0,0,0"
+                                                       FontSize="{StaticResource FontSize11}" FontWeight="SemiBold" Margin="7,0,0,0"
                                                        VerticalAlignment="Center"/>
                                         </StackPanel>
                                     </Border>
@@ -854,7 +854,7 @@
                                             </ComboBox>
                                             <TextBox x:Name="TxtStopAfterMatches" Width="44" Height="30"
                                                      Margin="6,0,0,0" VerticalAlignment="Center" Visibility="Collapsed" Text="1"/>
-                                            <TextBlock Text="场" FontSize="12" VerticalAlignment="Center" Margin="6,0,0,0"
+                                            <TextBlock Text="场" FontSize="{StaticResource FontSize12}" VerticalAlignment="Center" Margin="6,0,0,0"
                                                        Foreground="{DynamicResource TextMuted}"/>
                                         </StackPanel>
                                     </StackPanel>
@@ -873,7 +873,7 @@
                                             </ComboBox>
                                             <TextBox x:Name="TxtStopAfterKeyMatches" Width="44" Height="30"
                                                      Margin="6,0,0,0" VerticalAlignment="Center" Visibility="Collapsed" Text="1"/>
-                                            <TextBlock Text="场" FontSize="12" VerticalAlignment="Center" Margin="6,0,0,0"
+                                            <TextBlock Text="场" FontSize="{StaticResource FontSize12}" VerticalAlignment="Center" Margin="6,0,0,0"
                                                        Foreground="{DynamicResource TextMuted}"/>
                                         </StackPanel>
                                     </StackPanel>
@@ -938,7 +938,7 @@
                                         <ComboBoxItem Content="每10场"/>
                                     </ComboBox>
                                     <Button x:Name="BtnTestSwap" Content="一键测试换人" Style="{StaticResource GhostBtn}"
-                                            Height="34" Padding="14,0" FontSize="12.5" Margin="0,0,0,4"
+                                            Height="34" Padding="14,0" FontSize="{StaticResource FontSize12_5}" Margin="0,0,0,4"
                                             Click="BtnTestSwap_Click"/>
                                 </WrapPanel>
                                 <TextBlock Style="{StaticResource SmallText}"
@@ -968,16 +968,16 @@
                                             IsEnabled="False" Click="BtnManualStop_Click"
                                             ToolTip="停止挂机并自动截取当前游戏画面，生成反馈包发给作者"/>
                                     <CheckBox x:Name="ChkMuteWeekly" Content="挂机时静音游戏" Margin="0,0,12,8"
-                                              FontSize="12" VerticalAlignment="Center"
+                                              FontSize="{StaticResource FontSize12}" VerticalAlignment="Center"
                                               Checked="ChkMuteGame_Toggled" Unchecked="ChkMuteGame_Toggled"
                                               ToolTip="开始挂机后只把游戏的声音静音（系统音量与其他软件不受影响）；点它随时开关游戏声音，停止挂机自动恢复"/>
                                     <Border Style="{StaticResource Chip}" Margin="0,0,0,8"
                                             ToolTip="全局热键：运行中按一次=暂停，暂停中再按一次=彻底终止（设置页可改键，可关闭）">
                                         <StackPanel Orientation="Horizontal">
-                                            <TextBlock Text="暂停/终止热键" FontSize="11"
+                                            <TextBlock Text="暂停/终止热键" FontSize="{StaticResource FontSize11}"
                                                        Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center"/>
                                             <TextBlock x:Name="TxtHkIntlWeekly" Text="—" Foreground="{DynamicResource TextPrimary}"
-                                                       FontSize="11" FontWeight="SemiBold" Margin="7,0,0,0" VerticalAlignment="Center"/>
+                                                       FontSize="{StaticResource FontSize11}" FontWeight="SemiBold" Margin="7,0,0,0" VerticalAlignment="Center"/>
                                         </StackPanel>
                                     </Border>
                                 </WrapPanel>
@@ -1044,7 +1044,7 @@
                                             </ComboBox>
                                             <TextBox x:Name="TxtWeeklyStopAfter" Width="46" Height="30" Margin="6,0,0,0" VerticalAlignment="Center"
                                                      Visibility="Collapsed" Text="1" ToolTip="完成多少场后停止（正整数）"/>
-                                            <TextBlock Text="场" FontSize="11.5" VerticalAlignment="Center" Margin="6,0,0,0"
+                                            <TextBlock Text="场" FontSize="{StaticResource FontSize11_5}" VerticalAlignment="Center" Margin="6,0,0,0"
                                                        Foreground="{DynamicResource TextMuted}"/>
                                         </StackPanel>
                                     </StackPanel>
@@ -1097,16 +1097,16 @@
                                             IsEnabled="False" Click="BtnManualStop_Click"
                                             ToolTip="停止挂机并自动截取当前游戏画面，生成反馈包发给作者"/>
                                     <CheckBox x:Name="ChkMuteAiLadder" Content="挂机时静音游戏" Margin="0,0,12,8"
-                                              FontSize="12" VerticalAlignment="Center"
+                                              FontSize="{StaticResource FontSize12}" VerticalAlignment="Center"
                                               Checked="ChkMuteGame_Toggled" Unchecked="ChkMuteGame_Toggled"
                                               ToolTip="开始挂机后只把游戏的声音静音（系统音量与其他软件不受影响）；点它随时开关游戏声音，停止挂机自动恢复"/>
                                     <Border Style="{StaticResource Chip}" Margin="0,0,0,8"
                                             ToolTip="全局热键：运行中按一次=暂停，暂停中再按一次=彻底终止（设置页可改键，可关闭）">
                                         <StackPanel Orientation="Horizontal">
-                                            <TextBlock Text="暂停/终止热键" FontSize="11"
+                                            <TextBlock Text="暂停/终止热键" FontSize="{StaticResource FontSize11}"
                                                        Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center"/>
                                             <TextBlock x:Name="TxtHkIntlLadder" Text="—" Foreground="{DynamicResource TextPrimary}"
-                                                       FontSize="11" FontWeight="SemiBold" Margin="7,0,0,0" VerticalAlignment="Center"/>
+                                                       FontSize="{StaticResource FontSize11}" FontWeight="SemiBold" Margin="7,0,0,0" VerticalAlignment="Center"/>
                                         </StackPanel>
                                     </Border>
                                 </WrapPanel>
@@ -1166,7 +1166,7 @@
                                             <TextBox x:Name="TxtAiStopAtRating" Width="108" Height="30" Text="0"
                                                      Background="{DynamicResource Surface2}" BorderBrush="{DynamicResource HairlineStrong}"
                                                      VerticalAlignment="Center" ToolTip="达到该实力评分或更高时自动停止；0=不启用（无限），自定义请输入正整数"/>
-                                            <TextBlock Text="分（0=无限）" FontSize="11.5" VerticalAlignment="Center" Margin="6,0,0,0"
+                                            <TextBlock Text="分（0=无限）" FontSize="{StaticResource FontSize11_5}" VerticalAlignment="Center" Margin="6,0,0,0"
                                                        Foreground="{DynamicResource TextMuted}"/>
                                         </StackPanel>
                                     </StackPanel>
@@ -1186,7 +1186,7 @@
                                             </ComboBox>
                                             <TextBox x:Name="TxtAiStopAfterMatches" Width="48" Height="30" Margin="6,0,0,0" VerticalAlignment="Center"
                                                      Visibility="Collapsed" Text="1" ToolTip="完成多少场后停止（正整数）"/>
-                                            <TextBlock Text="场" FontSize="11.5" VerticalAlignment="Center" Margin="6,0,0,0"
+                                            <TextBlock Text="场" FontSize="{StaticResource FontSize11_5}" VerticalAlignment="Center" Margin="6,0,0,0"
                                                        Foreground="{DynamicResource TextMuted}"/>
                                         </StackPanel>
                                     </StackPanel>
@@ -1238,10 +1238,10 @@
                                     <Border Style="{StaticResource Chip}" Margin="0,0,0,8"
                                             ToolTip="全局热键：运行中按一次=暂停，暂停中再按一次=彻底终止（设置页可改键，可关闭）">
                                         <StackPanel Orientation="Horizontal">
-                                            <TextBlock Text="暂停/终止热键" FontSize="11"
+                                            <TextBlock Text="暂停/终止热键" FontSize="{StaticResource FontSize11}"
                                                        Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center"/>
                                             <TextBlock x:Name="TxtHkStud" Text="—" Foreground="{DynamicResource TextPrimary}"
-                                                       FontSize="11" FontWeight="SemiBold" Margin="7,0,0,0" VerticalAlignment="Center"/>
+                                                       FontSize="{StaticResource FontSize11}" FontWeight="SemiBold" Margin="7,0,0,0" VerticalAlignment="Center"/>
                                         </StackPanel>
                                     </Border>
                                 </WrapPanel>
@@ -1307,7 +1307,7 @@
                                                 <TextBox x:Name="TxtStudGkCount" Width="54" Height="30" Margin="6,0,0,0"
                                                          VerticalAlignment="Center" Visibility="Collapsed" Text="1"
                                                          ToolTip="输入 0~999 的整数"/>
-                                                <TextBlock Text="个" FontSize="12" VerticalAlignment="Center" Margin="6,0,0,0"
+                                                <TextBlock Text="个" FontSize="{StaticResource FontSize12}" VerticalAlignment="Center" Margin="6,0,0,0"
                                                            Foreground="{DynamicResource TextMuted}"/>
                                             </StackPanel>
                                         </StackPanel>
@@ -1326,7 +1326,7 @@
                                                 <TextBox x:Name="TxtStudOutfieldCount" Width="54" Height="30" Margin="6,0,0,0"
                                                          VerticalAlignment="Center" Visibility="Collapsed" Text="1"
                                                          ToolTip="输入 0~999 的整数"/>
-                                                <TextBlock Text="个" FontSize="12" VerticalAlignment="Center" Margin="6,0,0,0"
+                                                <TextBlock Text="个" FontSize="{StaticResource FontSize12}" VerticalAlignment="Center" Margin="6,0,0,0"
                                                            Foreground="{DynamicResource TextMuted}"/>
                                             </StackPanel>
                                         </StackPanel>
@@ -1382,7 +1382,7 @@
                                             <TextBox x:Name="TxtStudSkillCount" Width="54" Height="30" Margin="6,0,0,0"
                                                      VerticalAlignment="Center" Visibility="Collapsed" Text="1"
                                                      ToolTip="输入 0~999 的整数"/>
-                                            <TextBlock Text="张" FontSize="11.5" VerticalAlignment="Center" Margin="6,0,0,0"
+                                            <TextBlock Text="张" FontSize="{StaticResource FontSize11_5}" VerticalAlignment="Center" Margin="6,0,0,0"
                                                        Foreground="{DynamicResource TextMuted}"/>
                                         </StackPanel>
                                     </StackPanel>
@@ -1545,7 +1545,7 @@
                                     </StackPanel>
                                 </StackPanel>
                             </Grid>
-                            <TextBlock x:Name="TxtScheduleError" Foreground="{DynamicResource Danger}" FontSize="11.5"
+                            <TextBlock x:Name="TxtScheduleError" Foreground="{DynamicResource Danger}" FontSize="{StaticResource FontSize11_5}"
                                        Margin="20,6,0,0" Visibility="Collapsed" TextWrapping="Wrap"/>
                             <Grid Margin="0,6,0,0" MaxWidth="600" HorizontalAlignment="Left">
                                 <Grid.ColumnDefinitions>
@@ -1599,7 +1599,7 @@
                                 <Rectangle Style="{StaticResource CardTitleBar}"/>
                                 <StackPanel>
                                     <TextBlock Text="挂机节奏" Style="{StaticResource H2}"/>
-                                    <TextBlock FontSize="11.5" Foreground="{DynamicResource TextMuted}" Margin="0,2,0,0"
+                                    <TextBlock FontSize="{StaticResource FontSize11_5}" Foreground="{DynamicResource TextMuted}" Margin="0,2,0,0"
                                                Text="比赛中挂机点按的间隔区间"/>
                                 </StackPanel>
                             </StackPanel>
@@ -1624,7 +1624,7 @@
                                          TextChanged="IdleTap_TextChanged"/>
                                 <TextBlock Text="秒" Style="{StaticResource FieldLabel}" Margin="8,0,0,0"/>
                             </StackPanel>
-                            <TextBlock x:Name="TxtIdleError" Foreground="{DynamicResource Danger}" FontSize="11.5"
+                            <TextBlock x:Name="TxtIdleError" Foreground="{DynamicResource Danger}" FontSize="{StaticResource FontSize11_5}"
                                        Margin="0,9,0,0" Visibility="Collapsed" TextWrapping="Wrap"/>
                         </StackPanel>
                     </Border>
@@ -1636,7 +1636,7 @@
                                 <StackPanel>
                                     <TextBlock Text="全局热键" Style="{StaticResource H2}"/>
                                     <TextBlock Text="单热键：第一次暂停，第二次终止；游戏全屏时也能响应" Foreground="{DynamicResource TextMuted}"
-                                               FontSize="11.5" Margin="0,2,0,0"/>
+                                               FontSize="{StaticResource FontSize11_5}" Margin="0,2,0,0"/>
                                 </StackPanel>
                             </StackPanel>
 
@@ -1648,7 +1648,7 @@
                                 <Button x:Name="BtnRecordHotkeyMain" Content="点击记录按键" Width="180"
                                         Style="{StaticResource GhostBtn}" Click="BtnRecordHotkeyMain_Click"/>
                                 <TextBlock x:Name="LblHotkeyMain" Text="Ctrl+Shift+Q"
-                                           Foreground="{DynamicResource AccentGlow}" FontSize="12" FontWeight="SemiBold"
+                                           Foreground="{DynamicResource AccentGlow}" FontSize="{StaticResource FontSize12}" FontWeight="SemiBold"
                                            VerticalAlignment="Center" Margin="12,0,0,0"/>
                             </StackPanel>
                                                         <Grid Margin="0,4,0,0" MaxWidth="520" HorizontalAlignment="Left">
@@ -1709,7 +1709,7 @@
                             </StackPanel>
                             <TextBlock x:Name="TxtParkSidecarHint" Margin="114,6,0,0" MaxWidth="520"
                                        HorizontalAlignment="Left" TextWrapping="Wrap" Visibility="Collapsed"
-                                       Foreground="{DynamicResource Warning}" FontSize="11.5"
+                                       Foreground="{DynamicResource Warning}" FontSize="{StaticResource FontSize11_5}"
                                        Text="与「后台停靠」同时开启：侧车若走 dxgi（或回退桌面复制）拍的是整屏，游戏窗口移出屏幕后画面里没有游戏——连续黑帧时程序会自动还原窗口并停用本次停靠（放弃隐藏保挂机）。想同时保留隐藏，请把侧车后端设为 wgc。"/>
                             <Grid Margin="0,12,0,0">
                                 <Grid.ColumnDefinitions>
@@ -1902,7 +1902,7 @@
                                 <TextBlock Text="通知与远程监控" Style="{StaticResource H2}"/>
                             </StackPanel>
                             <TextBlock Text="挂机事件（完赛 / 满级 / 异常 / 警告 / 摘要）可实时推送到微信或群机器人；留空不发送，改动下次开始挂机生效。"
-                                       TextWrapping="Wrap" Foreground="{DynamicResource TextSecondary}" FontSize="12" Margin="0,0,0,8"/>
+                                       TextWrapping="Wrap" Foreground="{DynamicResource TextSecondary}" FontSize="{StaticResource FontSize12}" Margin="0,0,0,8"/>
                             <Grid Margin="0,0,0,10" MaxWidth="620" HorizontalAlignment="Left">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="Auto"/>
@@ -1961,7 +1961,7 @@
                                 <Button x:Name="BtnNotifyTest" Content="测试发送" Style="{StaticResource GhostBtn}"
                                         Click="BtnNotifyTest_Click"/>
                                 <TextBlock x:Name="TxtNotifyTestResult" VerticalAlignment="Center" Margin="10,0,0,0"
-                                           Foreground="{DynamicResource TextMuted}" FontSize="11.5"
+                                           Foreground="{DynamicResource TextMuted}" FontSize="{StaticResource FontSize11_5}"
                                            TextWrapping="Wrap" MaxWidth="280"/>
                             </StackPanel>
 
@@ -1984,7 +1984,7 @@
                                          HorizontalAlignment="Left" VerticalAlignment="Center"/>
                             </Grid>
                             <TextBlock Text="同一 WiFi 下手机访问 http://本机IP:端口/?t=token 可看实时日志、对局动态并远程暂停/继续/单步（仅监听局域网，不上传任何数据）。"
-                                       TextWrapping="Wrap" Foreground="{DynamicResource TextMuted}" FontSize="11.5" Margin="20,6,0,0"/>
+                                       TextWrapping="Wrap" Foreground="{DynamicResource TextMuted}" FontSize="{StaticResource FontSize11_5}" Margin="20,6,0,0"/>
                         </StackPanel>
                     </Border>
 
@@ -1995,7 +1995,7 @@
                                     <Rectangle Style="{StaticResource CardTitleBar}"/>
                                     <TextBlock Text="日志" Style="{StaticResource H2}"/>
                                 </StackPanel>
-                                <TextBlock Text="所有改动自动保存" Foreground="{DynamicResource TextMuted}" FontSize="11.5"
+                                <TextBlock Text="所有改动自动保存" Foreground="{DynamicResource TextMuted}" FontSize="{StaticResource FontSize11_5}"
                                            HorizontalAlignment="Right" VerticalAlignment="Center"/>
                             </Grid>
                             <CheckBox x:Name="ChkFileLog" Content="启用文件日志（写入 logs\ 目录）" IsChecked="True"/>
@@ -2045,7 +2045,7 @@
                             </StackPanel>
                             <CheckBox x:Name="ChkDryRun" Content="启用：不实际按键，只记录「本来会按什么」" IsChecked="False"/>
                             <TextBlock Text="感知与判定照常运行，仅拦截虚拟手柄输出并记录日志，用于版本更新后零风险验证决策（下次开始挂机生效）。"
-                                       TextWrapping="Wrap" Foreground="{DynamicResource TextMuted}" FontSize="11.5" Margin="20,4,0,0"/>
+                                       TextWrapping="Wrap" Foreground="{DynamicResource TextMuted}" FontSize="{StaticResource FontSize11_5}" Margin="20,4,0,0"/>
                         </StackPanel>
                     </Border>
                     <Border Style="{StaticResource Card}" Margin="0,2,0,12">
@@ -2147,12 +2147,12 @@
                                 <Ellipse Grid.Row="1" Style="{StaticResource BulletDot}"/>
                                 <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="全程只读"/><Run Text="，不改系统设置，生成约 1~2 分钟"/></TextBlock>
                             </Grid>
-                            <TextBlock FontSize="11.5" Foreground="{DynamicResource TextSecondary}" Margin="0,8,0,0"
+                            <TextBlock FontSize="{StaticResource FontSize11_5}" Foreground="{DynamicResource TextSecondary}" Margin="0,8,0,0"
                                        Text="补充说明（可选）：描述遇到的现象，比如卡在哪一步、点了什么没反应、什么时候开始的——会写进反馈包，帮我们更快定位。"/>
                             <TextBox x:Name="TxtDiagNote" Height="48" Margin="0,4,0,0" Padding="6,4"
                                      VerticalScrollBarVisibility="Auto" MaxLength="500"
                                      VerticalContentAlignment="Top" AcceptsReturn="True"
-                                     TextWrapping="Wrap" FontSize="11.5"
+                                     TextWrapping="Wrap" FontSize="{StaticResource FontSize11_5}"
                                      Background="{DynamicResource Surface2}" BorderBrush="{DynamicResource HairlineStrong}"/>
                             <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
                                 <Button x:Name="BtnDiagReport" Content="生成反馈包" Style="{StaticResource GhostBtn}"
@@ -2160,7 +2160,7 @@
                                 <Button x:Name="BtnOpenDiagFolder" Content="打开报告目录" Style="{StaticResource GhostBtn}"
                                         Padding="14,7" Margin="10,0,0,0" Click="BtnOpenDiagFolder_Click"/>
                             </StackPanel>
-                            <TextBlock x:Name="TxtDiagStatus" FontSize="11.5" Foreground="{DynamicResource TextSecondary}"
+                            <TextBlock x:Name="TxtDiagStatus" FontSize="{StaticResource FontSize11_5}" Foreground="{DynamicResource TextSecondary}"
                                        Margin="0,8,0,0" TextWrapping="Wrap"/>
                         </StackPanel>
                     </Border>
@@ -2190,7 +2190,7 @@
                                 <Button x:Name="BtnOpenIssue" Content="提交 Issue" Style="{StaticResource GhostBtn}"
                                         Padding="14,7" Click="BtnOpenIssue_Click"/>
                                 <TextBlock x:Name="TxtIssueUrl" Text="github.com/idhuanxiang/efootball-bot/issues"
-                                           FontSize="11.5" VerticalAlignment="Center" Margin="12,0,0,0"
+                                           FontSize="{StaticResource FontSize11_5}" VerticalAlignment="Center" Margin="12,0,0,0"
                                            Foreground="{DynamicResource TextMuted}"/>
                             </WrapPanel>
                         </StackPanel>
@@ -2220,7 +2220,7 @@
                                     <TextBlock Style="{StaticResource H2}">GitHub 访问加速</TextBlock>
                                     <Ellipse x:Name="DotFastGithub" Width="8" Height="8" Margin="12,0,6,0"
                                              VerticalAlignment="Center" Fill="{DynamicResource EnvDotIdle}"/>
-                                    <TextBlock x:Name="TxtFastGithubState" Text="内核未下载" FontSize="12"
+                                    <TextBlock x:Name="TxtFastGithubState" Text="内核未下载" FontSize="{StaticResource FontSize12}"
                                                VerticalAlignment="Center" Foreground="{DynamicResource TextSecondary}"/>
                                 </StackPanel>
                                 <Grid Margin="0,4,0,0" MaxWidth="640" HorizontalAlignment="Left">
@@ -2247,7 +2247,7 @@
                                             Padding="14,7" Margin="10,0,0,0" Click="BtnFastGithubPanel_Click"
                                             ToolTip="打开 FastGithub 自带界面（可视化测速 / 镜像开关 / 还原），与这里共用同一份 hosts 与配置"/>
                                 </WrapPanel>
-                                <TextBlock x:Name="TxtFastGithubStatus" FontSize="11.5" Foreground="{DynamicResource TextSecondary}"
+                                <TextBlock x:Name="TxtFastGithubStatus" FontSize="{StaticResource FontSize11_5}" Foreground="{DynamicResource TextSecondary}"
                                            Margin="0,8,0,0" TextWrapping="Wrap"/>
                             </StackPanel>
                         </Border>
@@ -2274,7 +2274,7 @@
                                     <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="本程序的更新下载与内核下载共用同一条镜像链："/><Run Text="默认镜像 → 其余预设 → GitHub 直连兜底"/><Run Text="，任一通道失败自动换下一个"/></TextBlock>
                                 </Grid>
                                 <WrapPanel Margin="0,10,0,0" VerticalAlignment="Center">
-                                    <ComboBox x:Name="CbFastGithubMirror" Width="240" Height="30" FontSize="12"
+                                    <ComboBox x:Name="CbFastGithubMirror" Width="240" Height="30" FontSize="{StaticResource FontSize12}"
                                               IsEditable="True" IsTextSearchEnabled="False"
                                               VerticalContentAlignment="Center"
                                               ToolTip="镜像前缀（可下拉选预设，也可直接填任意 http(s) 反代前缀）"/>
@@ -2283,7 +2283,7 @@
                                     <Button x:Name="BtnFastGithubMirrorApply" Content="设为默认" Style="{StaticResource GhostBtn}"
                                             Padding="14,7" Margin="10,0,0,0" Click="BtnFastGithubMirrorApply_Click"/>
                                 </WrapPanel>
-                                <TextBlock x:Name="TxtFastGithubMirrorState" FontSize="11.5" Foreground="{DynamicResource TextSecondary}"
+                                <TextBlock x:Name="TxtFastGithubMirrorState" FontSize="{StaticResource FontSize11_5}" Foreground="{DynamicResource TextSecondary}"
                                            Margin="0,8,0,0" TextWrapping="Wrap"/>
                             </StackPanel>
                         </Border>
@@ -2296,7 +2296,7 @@
                                 <Rectangle Style="{StaticResource CardTitleBar}"/>
                                 <TextBlock Style="{StaticResource H2}">GitHub 域名延迟</TextBlock>
                             </StackPanel>
-                            <TextBlock FontSize="11.5" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap"
+                            <TextBlock FontSize="{StaticResource FontSize11_5}" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap"
                                        Text="先看这张表：域名延迟都在 200ms 以上或大量无响应 = 该开加速了；加速后再测一遍对比。「内核测速」走 FastGithub 的 TCP+HTTPS 复验，比纯 ping 更接近真实可用性。"/>
                             <WrapPanel Margin="0,10,0,0">
                                 <Button x:Name="BtnGithubMeasure" Content="测量 GitHub" Style="{StaticResource GhostBtn}"
@@ -2307,11 +2307,11 @@
                                 <Button x:Name="BtnFastGithubProbe" Content="内核测速" Style="{StaticResource GhostBtn}"
                                         Padding="14,7" Margin="10,0,0,0" Click="BtnFastGithubProbe_Click"
                                         ToolTip="调用 FastGithub --selftest：TCP 初筛 + HTTPS 复验，只测速不改 hosts"/>
-                                <TextBlock x:Name="TxtGithubSummary" FontSize="11.5" Foreground="{DynamicResource TextMuted}"
+                                <TextBlock x:Name="TxtGithubSummary" FontSize="{StaticResource FontSize11_5}" Foreground="{DynamicResource TextMuted}"
                                            VerticalAlignment="Center" Margin="14,0,0,0"
                                            TextWrapping="Wrap" MaxWidth="380"/>
                             </WrapPanel>
-                            <ListView x:Name="LvGithub" Height="236" FontSize="12.5" Margin="0,8,0,0"
+                            <ListView x:Name="LvGithub" Height="236" FontSize="{StaticResource FontSize12_5}" Margin="0,8,0,0"
                                       Background="Transparent" BorderThickness="0"
                                       Foreground="{DynamicResource TextPrimary}"
                                       ItemContainerStyle="{StaticResource NetRowStyle}"
@@ -2363,38 +2363,38 @@
                                 <Rectangle Style="{StaticResource CardTitleBar}"/>
                                 <TextBlock Style="{StaticResource H2}">国际服网络监测</TextBlock>
                             </StackPanel>
-                            <TextBlock FontSize="11.5" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap"
+                            <TextBlock FontSize="{StaticResource FontSize11_5}" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap"
                                        Text="内置 eFootball 服务器清单（游戏服走 ICMP、更新服/候选服走 TCP，与 ETK 工具同源）：测哪个服务器离你最近、当前能不能连。也可手动添加 IP。" />
                             <WrapPanel Margin="0,10,0,0">
                                 <Button x:Name="BtnMeasureAll" Content="测量全部" Style="{StaticResource GhostBtn}"
                                         Padding="14,7" Click="BtnMeasureAll_Click"/>
                                 <Button x:Name="BtnMeasureCancel" Content="取消" Style="{StaticResource GhostBtn}"
                                         Padding="14,7" Margin="10,0,0,0" Click="BtnMeasureCancel_Click" IsEnabled="False"/>
-                                <TextBlock FontSize="11.5" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center"
+                                <TextBlock FontSize="{StaticResource FontSize11_5}" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center"
                                            Margin="16,0,6,0" Text="只看 ≤"/>
-                                <TextBox x:Name="TxtFilterMs" Width="52" Padding="4,3" FontSize="11.5" Text="150"
+                                <TextBox x:Name="TxtFilterMs" Width="52" Padding="4,3" FontSize="{StaticResource FontSize11_5}" Text="150"
                                          Background="{DynamicResource Surface2}" BorderBrush="{DynamicResource HairlineStrong}"
                                          TextChanged="TxtFilterMs_TextChanged"/>
-                                <TextBlock FontSize="11.5" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center"
+                                <TextBlock FontSize="{StaticResource FontSize11_5}" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center"
                                            Margin="4,0,12,0" Text="ms"/>
-                                <TextBlock FontSize="11.5" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center"
+                                <TextBlock FontSize="{StaticResource FontSize11_5}" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center"
                                            Margin="0,0,6,0" Text="筛选"/>
-                                <TextBox x:Name="TxtServerFilter" Width="150" Padding="4,3" FontSize="11.5"
+                                <TextBox x:Name="TxtServerFilter" Width="150" Padding="4,3" FontSize="{StaticResource FontSize11_5}"
                                          Background="{DynamicResource Surface2}" BorderBrush="{DynamicResource HairlineStrong}"
                                          TextChanged="TxtServerFilter_TextChanged"/>
                             </WrapPanel>
                             <StackPanel Orientation="Horizontal" Margin="0,8,0,6">
                                 <Ellipse Width="7" Height="7" Fill="{DynamicResource Success}" VerticalAlignment="Center" Margin="0,0,4,0"/>
-                                <TextBlock Text="&lt;60" FontSize="11" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                                <TextBlock Text="&lt;60" FontSize="{StaticResource FontSize11}" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center" Margin="0,0,10,0"/>
                                 <Ellipse Width="7" Height="7" Fill="{DynamicResource Warning}" VerticalAlignment="Center" Margin="0,0,4,0"/>
-                                <TextBlock Text="&lt;150" FontSize="11" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                                <TextBlock Text="&lt;150" FontSize="{StaticResource FontSize11}" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center" Margin="0,0,10,0"/>
                                 <Ellipse Width="7" Height="7" Fill="{DynamicResource Danger}" VerticalAlignment="Center" Margin="0,0,4,0"/>
-                                <TextBlock Text="高" FontSize="11" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                                <TextBlock Text="高" FontSize="{StaticResource FontSize11}" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center" Margin="0,0,10,0"/>
                                 <Ellipse Width="7" Height="7" Fill="{DynamicResource EnvDotIdle}" VerticalAlignment="Center" Margin="0,0,4,0"/>
-                                <TextBlock Text="无响应" FontSize="11" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center"/>
+                                <TextBlock Text="无响应" FontSize="{StaticResource FontSize11}" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center"/>
                             </StackPanel>
                             </StackPanel>
-                            <DataGrid x:Name="LvServers" MinHeight="200" Grid.Row="1" VerticalAlignment="Stretch" FontSize="12.5" HorizontalAlignment="Stretch"
+                            <DataGrid x:Name="LvServers" MinHeight="200" Grid.Row="1" VerticalAlignment="Stretch" FontSize="{StaticResource FontSize12_5}" HorizontalAlignment="Stretch"
                                       AutoGenerateColumns="False" IsReadOnly="True"
                                       CanUserAddRows="False" CanUserResizeRows="False"
                                       HeadersVisibility="Column" GridLinesVisibility="None"
@@ -2446,7 +2446,7 @@
                                 </DataGrid>
                             <StackPanel Grid.Row="2">
                             <WrapPanel Margin="0,8,0,0">
-                                <TextBox x:Name="TxtAddTarget" Width="200" Padding="4,3" FontSize="11.5"
+                                <TextBox x:Name="TxtAddTarget" Width="200" Padding="4,3" FontSize="{StaticResource FontSize11_5}"
                                          Background="{DynamicResource Surface2}" BorderBrush="{DynamicResource HairlineStrong}"
                                          KeyDown="TxtAddTarget_KeyDown"/>
                                 <Button x:Name="BtnAddTarget" Content="添加 IP / 域名" Style="{StaticResource GhostBtn}"
@@ -2454,7 +2454,7 @@
                                 <Button x:Name="BtnRemoveTarget" Content="移除选中" Style="{StaticResource GhostBtn}"
                                         Padding="12,5" Margin="10,0,0,0" Click="BtnRemoveTarget_Click"/>
                             </WrapPanel>
-                            <TextBlock x:Name="TxtServerSummary" FontSize="11.5" Foreground="{DynamicResource TextMuted}"
+                            <TextBlock x:Name="TxtServerSummary" FontSize="{StaticResource FontSize11_5}" Foreground="{DynamicResource TextMuted}"
                                        Margin="0,8,0,0" TextWrapping="Wrap"/>
                         </StackPanel>
                         </Grid>
@@ -2469,10 +2469,10 @@
                                     <TextBlock Style="{StaticResource H2}">游戏内连接监控</TextBlock>
                                     <Ellipse x:Name="DotInGame" Width="8" Height="8" Margin="12,0,6,0"
                                              VerticalAlignment="Center" Fill="{DynamicResource EnvDotIdle}"/>
-                                    <TextBlock x:Name="TxtInGameState" Text="未启动" FontSize="12"
+                                    <TextBlock x:Name="TxtInGameState" Text="未启动" FontSize="{StaticResource FontSize12}"
                                                VerticalAlignment="Center" Foreground="{DynamicResource TextSecondary}"/>
                                 </StackPanel>
-                                <TextBlock FontSize="12" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap"
+                                <TextBlock FontSize="{StaticResource FontSize12}" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap"
                                            Text="按游戏进程 PID 自动识别 eFootball.exe 真实 UDP 流量（含加速器隧道）：实测抖动与上下行 pps；延迟仅在 gameping.json 已配置偏移时读取客户端值（否则显示「—」）。"/>
                                 <WrapPanel Margin="0,10,0,0">
                                     <Button x:Name="BtnInGameMonitor" Content="启动监控" Style="{StaticResource GhostBtn}"
@@ -2504,24 +2504,24 @@
                                     </Border>
                                     <Border Grid.Column="2" Style="{StaticResource StatTile}" Margin="5,0,5,0">
                                         <StackPanel>
-                                            <TextBlock x:Name="TxtIgRemote" Text="—" Style="{StaticResource MetricValue}" FontSize="13.5"
+                                            <TextBlock x:Name="TxtIgRemote" Text="—" Style="{StaticResource MetricValue}" FontSize="{StaticResource FontSize13_5}"
                                                        TextTrimming="CharacterEllipsis"/>
                                             <TextBlock Text="远端地址" Style="{StaticResource MetricLabel}"/>
                                         </StackPanel>
                                     </Border>
                                     <Border Grid.Column="3" Style="{StaticResource StatTile}" Margin="5,0,0,0">
                                         <StackPanel>
-                                            <TextBlock x:Name="TxtIgRegion" Text="—" Style="{StaticResource MetricValue}" FontSize="13.5"
+                                            <TextBlock x:Name="TxtIgRegion" Text="—" Style="{StaticResource MetricValue}" FontSize="{StaticResource FontSize13_5}"
                                                        TextTrimming="CharacterEllipsis"/>
                                             <TextBlock Text="区域" Style="{StaticResource MetricLabel}"/>
                                         </StackPanel>
                                     </Border>
                                 </Grid>
                                 <Canvas x:Name="CvIgSpark" Height="64" Margin="0,10,0,4" ClipToBounds="True"/>
-                                <TextBlock x:Name="TxtIgDetail" FontSize="11.5" Foreground="{DynamicResource TextSecondary}"
+                                <TextBlock x:Name="TxtIgDetail" FontSize="{StaticResource FontSize11_5}" Foreground="{DynamicResource TextSecondary}"
                                            Margin="0,2,0,0" TextWrapping="Wrap" Text="点「启动监控」后，进比赛会自动认出服务器连接；每场结束自动追加 data\network\matchlog.csv。"/>
                                 <TextBlock Text="最近对局（结束一把就出一条：最低/平均/最高、P95、抖动、丢包、评级）"
-                                           FontSize="10.5" Foreground="{DynamicResource TextMuted}" Margin="0,10,0,4"/>
+                                           FontSize="{StaticResource FontSize10_5}" Foreground="{DynamicResource TextMuted}" Margin="0,10,0,4"/>
                                 <ScrollViewer MaxHeight="150" VerticalScrollBarVisibility="Auto"
                                               HorizontalScrollBarVisibility="Disabled">
                                     <StackPanel x:Name="SpRecentMatches"/>
@@ -2541,7 +2541,7 @@
                                     <TextBlock Style="{StaticResource H2}">对战线路</TextBlock>
                                     <Ellipse x:Name="DotP2P" Width="8" Height="8" Margin="12,0,6,0"
                                              VerticalAlignment="Center" Fill="{DynamicResource EnvDotIdle}"/>
-                                    <TextBlock x:Name="TxtP2PState" Text="未启用" FontSize="12"
+                                    <TextBlock x:Name="TxtP2PState" Text="未启用" FontSize="{StaticResource FontSize12}"
                                                VerticalAlignment="Center" Foreground="{DynamicResource TextSecondary}"/>
                                 </StackPanel>
                                 <Grid Margin="0,0,0,10" MaxWidth="620" HorizontalAlignment="Left">
@@ -2568,13 +2568,13 @@
                                     <Button x:Name="BtnP2PToggle" Content="启用强制 P2P" Style="{StaticResource GhostBtn}"
                                             Padding="14,7" Click="BtnP2PToggle_Click"/>
                                     <CheckBox x:Name="ChkP2PTcp" Content="同时屏蔽 TCP 服务器模式" VerticalAlignment="Center"
-                                              Margin="14,0,0,0" FontSize="11.5"/>
+                                              Margin="14,0,0,0" FontSize="{StaticResource FontSize11_5}"/>
                                     <Button x:Name="BtnUpdateHosts" Content="更新服测速加速" Style="{StaticResource GhostBtn}"
                                             Padding="14,7" Margin="18,0,0,0" Click="BtnUpdateHosts_Click"/>
                                     <Button x:Name="BtnUpdateHostsRestore" Content="还原 hosts" Style="{StaticResource GhostBtn}"
                                             Padding="12,5" Margin="10,0,0,0" Click="BtnUpdateHostsRestore_Click"/>
                                 </WrapPanel>
-                                <TextBlock x:Name="TxtLineDetail" FontSize="11.5" Foreground="{DynamicResource TextMuted}"
+                                <TextBlock x:Name="TxtLineDetail" FontSize="{StaticResource FontSize11_5}" Foreground="{DynamicResource TextMuted}"
                                            Margin="0,8,0,0" TextWrapping="Wrap"/>
                             </StackPanel>
                         </Border>
@@ -2605,17 +2605,17 @@
                                 </Grid.RowDefinitions>
                                 <Border Background="{DynamicResource Surface2}" CornerRadius="8" Padding="12,9" Margin="0,0,6,0">
                                     <StackPanel>
-                                        <TextBlock Text="当前版本" Foreground="{DynamicResource TextMuted}" FontSize="10.5"/>
+                                        <TextBlock Text="当前版本" Foreground="{DynamicResource TextMuted}" FontSize="{StaticResource FontSize10_5}"/>
                                         <TextBlock x:Name="TxtCurrentVersion" Text="v1.1.0" Foreground="{DynamicResource AccentGlow}"
-                                                   FontSize="15" FontWeight="Bold" Margin="0,3,0,0"/>
+                                                   FontSize="{StaticResource FontSize15}" FontWeight="Bold" Margin="0,3,0,0"/>
                                     </StackPanel>
                                 </Border>
                                 <Border Grid.Column="1" Background="{DynamicResource Surface2}" CornerRadius="8"
                                         Padding="12,9" Margin="6,0,0,0">
                                     <StackPanel>
-                                        <TextBlock Text="GitHub 仓库" Foreground="{DynamicResource TextMuted}" FontSize="10.5"/>
+                                        <TextBlock Text="GitHub 仓库" Foreground="{DynamicResource TextMuted}" FontSize="{StaticResource FontSize10_5}"/>
                                         <TextBlock x:Name="TxtUpdateRepo" Text="idhuanxiang/efootball-bot"
-                                                   Foreground="{DynamicResource AccentGlow}" FontSize="12"
+                                                   Foreground="{DynamicResource AccentGlow}" FontSize="{StaticResource FontSize12}"
                                                    Margin="0,5,0,0" Cursor="Hand" ToolTip="打开仓库主页"
                                                    MouseLeftButtonUp="TxtUpdateRepo_MouseLeftButtonUp"/>
                                     </StackPanel>
@@ -2623,9 +2623,9 @@
                                 <Border Grid.Row="1" Grid.ColumnSpan="2" Background="{DynamicResource Surface2}" CornerRadius="8"
                                         Padding="12,9" Margin="0,8,0,0">
                                     <StackPanel>
-                                        <TextBlock Text="下载通道" Foreground="{DynamicResource TextMuted}" FontSize="10.5"/>
+                                        <TextBlock Text="下载通道" Foreground="{DynamicResource TextMuted}" FontSize="{StaticResource FontSize10_5}"/>
                                         <TextBlock x:Name="TxtUpdateChannel" Text="Raw 清单查版本 → 加速镜像 / GitHub 下载，自动选路 + SHA256 完整性校验"
-                                                   Foreground="{DynamicResource TextMuted}" FontSize="10.5"
+                                                   Foreground="{DynamicResource TextMuted}" FontSize="{StaticResource FontSize10_5}"
                                                    TextWrapping="Wrap" Margin="0,4,0,0"/>
                                     </StackPanel>
                                 </Border>
@@ -2635,7 +2635,7 @@
                             <CheckBox x:Name="ChkIncludePrerelease" Content="包含测试版（pre-release）" IsChecked="False"/>
                             <CheckBox x:Name="ChkAutoDownloadInstall" Content="发现更新后自动下载安装" IsChecked="False"/>
                             <TextBlock Text="注：启动检查/自动安装为下次启动生效；「包含测试版」点检查更新时立即生效"
-                                       Foreground="{DynamicResource TextMuted}" FontSize="10.5" TextWrapping="Wrap"
+                                       Foreground="{DynamicResource TextMuted}" FontSize="{StaticResource FontSize10_5}" TextWrapping="Wrap"
                                        Margin="0,2,0,0"/>
 
                             <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
@@ -2647,17 +2647,17 @@
 
                             <ProgressBar x:Name="PbUpdate" Margin="0,10,0,0" Visibility="Collapsed"/>
                             <TextBlock x:Name="TxtUpdateStatus" Text="" Foreground="{DynamicResource TextSecondary}"
-                                       FontSize="11.5" Margin="0,6,0,0" TextWrapping="Wrap"/>
+                                       FontSize="{StaticResource FontSize11_5}" Margin="0,6,0,0" TextWrapping="Wrap"/>
 
                             <Border Margin="0,10,0,0" Background="{DynamicResource Surface2}" CornerRadius="8"
                                     Padding="12" Visibility="Collapsed" x:Name="ChangelogBox">
                                 <StackPanel>
-                                    <TextBlock Text="本次更新内容" Foreground="{DynamicResource AccentGlow}" FontSize="12"
+                                    <TextBlock Text="本次更新内容" Foreground="{DynamicResource AccentGlow}" FontSize="{StaticResource FontSize12}"
                                                FontWeight="Bold" Margin="0,0,0,6"/>
                                     <TextBox x:Name="TxtChangelog" IsReadOnly="True" TextWrapping="Wrap" AcceptsReturn="True"
                                              VerticalScrollBarVisibility="Auto" MaxHeight="200"
                                              Background="Transparent" BorderThickness="0" Padding="0"
-                                             Foreground="{DynamicResource TextPrimary}" FontSize="12"
+                                             Foreground="{DynamicResource TextPrimary}" FontSize="{StaticResource FontSize12}"
                                              Cursor="Arrow"/>
                                 </StackPanel>
                             </Border>
@@ -2678,7 +2678,7 @@
                                 <TextBlock Text="更新日志" Style="{StaticResource H2}"/>
                             </StackPanel>
                             <TextBlock Grid.Row="1" Text="程序内已内置每个版本的更新说明，不需要联网即可翻看。"
-                                       Foreground="{DynamicResource TextMuted}" FontSize="10.5" TextWrapping="Wrap"
+                                       Foreground="{DynamicResource TextMuted}" FontSize="{StaticResource FontSize10_5}" TextWrapping="Wrap"
                                        Margin="0,0,0,10"/>
 
                             <StackPanel Grid.Row="2" Orientation="Horizontal" VerticalAlignment="Center">
@@ -2694,7 +2694,7 @@
                                          AcceptsReturn="True" VerticalScrollBarVisibility="Auto" VerticalAlignment="Stretch"
                                          Background="Transparent" BorderThickness="0" Padding="0"
                                          VerticalContentAlignment="Top"
-                                         Foreground="{DynamicResource TextPrimary}" FontSize="12"
+                                         Foreground="{DynamicResource TextPrimary}" FontSize="{StaticResource FontSize12}"
                                          Cursor="Arrow"/>
                             </Border>
                         </Grid>
@@ -2746,7 +2746,7 @@
                     </StackPanel>
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
                         <Button x:Name="BtnPreview" Content="开启预览" Style="{StaticResource GhostBtn}"
-                                Height="26" MinHeight="26" Padding="10,0" FontSize="11.5"
+                                Height="26" MinHeight="26" Padding="10,0" FontSize="{StaticResource FontSize11_5}"
                                 Click="BtnPreview_Click"/>
                         <Button x:Name="BtnRightCollapse" Style="{StaticResource GhostBtn}" Height="26" MinHeight="26" Width="28"
                                 Padding="0" Margin="7,0,0,0" ToolTip="收起右侧栏（中栏铺满）"
@@ -2784,14 +2784,14 @@
                                       StrokeStartLineCap="Round"
                                       Data="M6 5 L29 28"/>
                             </Grid>
-                            <TextBlock x:Name="TxtPreviewHint" Text="预览未开启" FontSize="11.5" Foreground="{DynamicResource TextMuted}"
+                            <TextBlock x:Name="TxtPreviewHint" Text="预览未开启" FontSize="{StaticResource FontSize11_5}" Foreground="{DynamicResource TextMuted}"
                                        HorizontalAlignment="Center" Margin="0,7,0,0"/>
                         </StackPanel>
                         <!-- 当前画面状态芯片 -->
                         <Border HorizontalAlignment="Left" VerticalAlignment="Bottom" MaxWidth="260"
                                 Margin="8,0,8,8" Background="{DynamicResource ScrimSoft}" CornerRadius="6" Padding="8,3.5">
                             <TextBlock x:Name="TxtScreen" Text="当前画面：—" Foreground="{DynamicResource TextPrimary}"
-                                       FontSize="10.5" TextTrimming="CharacterEllipsis"/>
+                                       FontSize="{StaticResource FontSize10_5}" TextTrimming="CharacterEllipsis"/>
                         </Border>
                     </Grid>
                 </Border>
@@ -2879,12 +2879,12 @@
                         </Border>
                     </Grid>
                     <!-- P2-20：最近错误可点击 → 切到运行日志的报错档，省掉用户自己找 -->
-                    <TextBlock x:Name="StError" Foreground="{DynamicResource Danger}" FontSize="11.5"
+                    <TextBlock x:Name="StError" Foreground="{DynamicResource Danger}" FontSize="{StaticResource FontSize11_5}"
                                TextWrapping="Wrap" Margin="2,8,0,0" Cursor="Hand"
                                Visibility="Collapsed" ToolTip="点击查看报错日志"
                                MouseLeftButtonUp="StError_Click"/>
                     <!-- 分段耗时（P1-14）：帧/OCR/YOLO/动作，1 分钟刷新一次；空串时不占高度 -->
-                    <TextBlock x:Name="StPerf" Foreground="{DynamicResource TextMuted}" FontSize="10.5"
+                    <TextBlock x:Name="StPerf" Foreground="{DynamicResource TextMuted}" FontSize="{StaticResource FontSize10_5}"
                                TextWrapping="Wrap" Margin="2,4,0,0" Text="" Visibility="Collapsed"/>
                 </StackPanel>
 
@@ -2905,7 +2905,7 @@
                             <TextBlock Text="运行日志" Style="{StaticResource CardTitle}" VerticalAlignment="Center"/>
                         </StackPanel>
                         <StackPanel Orientation="Horizontal" Grid.Column="2" VerticalAlignment="Center">
-                            <ComboBox x:Name="CmbRuntimeLogFilter" Width="104" FontSize="11.5" Height="26" MinHeight="26"
+                            <ComboBox x:Name="CmbRuntimeLogFilter" Width="104" FontSize="{StaticResource FontSize11_5}" Height="26" MinHeight="26"
                                       VerticalAlignment="Center" SelectedIndex="0"
                                       ToolTip="面板显示过滤：关键流程 = 界面切换、开赛终场、引擎启停 + 提醒与报错（文件日志始终全量）"
                                       SelectionChanged="CmbRuntimeLogFilter_SelectionChanged">
@@ -2914,18 +2914,18 @@
                                 <ComboBoxItem Content="仅报错/提醒"/>
                             </ComboBox>
                             <Button x:Name="BtnCopyLog" Content="复制" Style="{StaticResource GhostBtn}"
-                                    Height="26" MinHeight="26" Padding="9,0" FontSize="11.5" Margin="6,0,0,0"
+                                    Height="26" MinHeight="26" Padding="9,0" FontSize="{StaticResource FontSize11_5}" Margin="6,0,0,0"
                                     VerticalAlignment="Center" Click="BtnCopyLog_Click"
                                     ToolTip="复制当前显示的全部日志（双击单行可复制该行）"/>
                             <Button Content="清空" Style="{StaticResource GhostBtn}"
-                                    Height="26" MinHeight="26" Padding="9,0" FontSize="11.5" Margin="6,0,0,0"
+                                    Height="26" MinHeight="26" Padding="9,0" FontSize="{StaticResource FontSize11_5}" Margin="6,0,0,0"
                                     VerticalAlignment="Center" Click="BtnClearLog_Click"/>
                         </StackPanel>
                     </Grid>
                     <Border Grid.Row="1" Style="{StaticResource Inset}" Margin="0,9,0,0" Padding="4,4">
                         <Grid>
                             <ListBox x:Name="LogList" Background="Transparent" BorderThickness="0"
-                                     Margin="2" FontFamily="{StaticResource NumberFont}" FontSize="11.5"
+                                     Margin="2" FontFamily="{StaticResource NumberFont}" FontSize="{StaticResource FontSize11_5}"
                                      MouseDoubleClick="LogList_MouseDoubleClick"
                                      ScrollViewer.ScrollChanged="LogList_ScrollChanged"
                                      ScrollViewer.VerticalScrollBarVisibility="Auto"
@@ -2957,7 +2957,7 @@
                             </ListBox>
                             <!-- 空状态：还没开始挂机时不留一个空框，顺手把「上翻/回到最新」的操作教一遍 -->
                             <TextBlock x:Name="LogEmptyHint" TextWrapping="Wrap" TextAlignment="Center"
-                                       FontSize="11.5" LineHeight="19" Margin="26,0"
+                                       FontSize="{StaticResource FontSize11_5}" LineHeight="19" Margin="26,0"
                                        Foreground="{DynamicResource TextMuted}"
                                        HorizontalAlignment="Center" VerticalAlignment="Center"
                                        IsHitTestVisible="False"
@@ -2967,7 +2967,7 @@
                                     Style="{StaticResource GhostBtn}" Background="{DynamicResource DialogBg}"
                                     HorizontalAlignment="Right" VerticalAlignment="Bottom"
                                     Margin="0,0,12,12" Height="26" MinHeight="26" Padding="10,0"
-                                    FontSize="11.5" Panel.ZIndex="2"
+                                    FontSize="{StaticResource FontSize11_5}" Panel.ZIndex="2"
                                     ToolTip="日志已上翻，点击回到最新一条"
                                     Click="BtnLogJump_Click"/>
                         </Grid>
@@ -3023,9 +3023,9 @@
                     <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto"
                                   HorizontalScrollBarVisibility="Disabled">
                 <StackPanel>
-                    <TextBlock Text="选择主题与外观风格" FontSize="21" FontWeight="Bold"
+                    <TextBlock Text="选择主题与外观风格" FontSize="{StaticResource FontSize21}" FontWeight="Bold"
                                HorizontalAlignment="Center"/>
-                    <TextBlock Text="背景色调随主题切换，点击卡片即时预览" FontSize="12.5"
+                    <TextBlock Text="背景色调随主题切换，点击卡片即时预览" FontSize="{StaticResource FontSize12_5}"
                                Foreground="{DynamicResource TextSecondary}"
                                HorizontalAlignment="Center" Margin="0,5,0,18"/>
 
@@ -3054,9 +3054,9 @@
                                 </Border>
                                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,7,0,1">
                                     <Ellipse Width="7" Height="7" Fill="#FF18181C" Stroke="#99FFFFFF" StrokeThickness="1" Margin="0,0,6,0" VerticalAlignment="Center"/>
-                                    <TextBlock Text="黑曜极夜" FontSize="13.5" FontWeight="SemiBold"/>
+                                    <TextBlock Text="黑曜极夜" FontSize="{StaticResource FontSize13_5}" FontWeight="SemiBold"/>
                                 </StackPanel>
-                                <TextBlock Text="Obsidian" FontSize="11" Margin="0,2,0,2"
+                                <TextBlock Text="Obsidian" FontSize="{StaticResource FontSize11}" Margin="0,2,0,2"
                                            Foreground="{DynamicResource TextMuted}" HorizontalAlignment="Center"/>
                             </StackPanel>
                         </Border>
@@ -3084,9 +3084,9 @@
                                 </Border>
                                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,7,0,1">
                                     <Ellipse Width="7" Height="7" Fill="#FFE4E4E7" Margin="0,0,6,0" VerticalAlignment="Center"/>
-                                    <TextBlock Text="霜银流光" FontSize="13.5" FontWeight="SemiBold"/>
+                                    <TextBlock Text="霜银流光" FontSize="{StaticResource FontSize13_5}" FontWeight="SemiBold"/>
                                 </StackPanel>
-                                <TextBlock Text="Silver" FontSize="11" Margin="0,2,0,2"
+                                <TextBlock Text="Silver" FontSize="{StaticResource FontSize11}" Margin="0,2,0,2"
                                            Foreground="{DynamicResource TextMuted}" HorizontalAlignment="Center"/>
                             </StackPanel>
                         </Border>
@@ -3114,9 +3114,9 @@
                                 </Border>
                                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,7,0,1">
                                     <Ellipse Width="7" Height="7" Fill="#FFA855F7" Margin="0,0,6,0" VerticalAlignment="Center"/>
-                                    <TextBlock Text="玄夜幻紫" FontSize="13.5" FontWeight="SemiBold"/>
+                                    <TextBlock Text="玄夜幻紫" FontSize="{StaticResource FontSize13_5}" FontWeight="SemiBold"/>
                                 </StackPanel>
-                                <TextBlock Text="Violet" FontSize="11" Margin="0,2,0,2"
+                                <TextBlock Text="Violet" FontSize="{StaticResource FontSize11}" Margin="0,2,0,2"
                                            Foreground="{DynamicResource TextMuted}" HorizontalAlignment="Center"/>
                             </StackPanel>
                         </Border>
@@ -3146,9 +3146,9 @@
                                 </Border>
                                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,7,0,1">
                                     <Ellipse Width="7" Height="7" Fill="#FF10B981" Margin="0,0,6,0" VerticalAlignment="Center"/>
-                                    <TextBlock Text="翡翠绿茵" FontSize="13.5" FontWeight="SemiBold"/>
+                                    <TextBlock Text="翡翠绿茵" FontSize="{StaticResource FontSize13_5}" FontWeight="SemiBold"/>
                                 </StackPanel>
-                                <TextBlock Text="Emerald" FontSize="11" Margin="0,2,0,2"
+                                <TextBlock Text="Emerald" FontSize="{StaticResource FontSize11}" Margin="0,2,0,2"
                                            Foreground="{DynamicResource TextMuted}" HorizontalAlignment="Center"/>
                             </StackPanel>
                         </Border>
@@ -3176,16 +3176,16 @@
                                 </Border>
                                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,7,0,1">
                                     <Ellipse Width="7" Height="7" Fill="#FFE11D48" Margin="0,0,6,0" VerticalAlignment="Center"/>
-                                    <TextBlock Text="绯焰流火" FontSize="13.5" FontWeight="SemiBold"/>
+                                    <TextBlock Text="绯焰流火" FontSize="{StaticResource FontSize13_5}" FontWeight="SemiBold"/>
                                 </StackPanel>
-                                <TextBlock Text="Crimson" FontSize="11" Margin="0,2,0,2"
+                                <TextBlock Text="Crimson" FontSize="{StaticResource FontSize11}" Margin="0,2,0,2"
                                            Foreground="{DynamicResource TextMuted}" HorizontalAlignment="Center"/>
                             </StackPanel>
                         </Border>
                     </StackPanel>
 
                     <!-- 外观风格（Liquid Glass 排第一且默认；Windows 11 云母排第二） -->
-                    <TextBlock Text="外观风格" FontSize="13" FontWeight="SemiBold"
+                    <TextBlock Text="外观风格" FontSize="{StaticResource FontSize13}" FontWeight="SemiBold"
                                Foreground="{DynamicResource TextSecondary}"
                                HorizontalAlignment="Center" Margin="0,16,0,8"/>
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
@@ -3194,8 +3194,8 @@
                                 BorderBrush="{DynamicResource CardBorder}" BorderThickness="2"
                                 MouseLeftButtonUp="WorldCard_Click" Tag="Glass">
                             <StackPanel>
-                                <TextBlock Text="Liquid Glass" FontSize="13.5" FontWeight="SemiBold"/>
-                                <TextBlock Text="深邃通透磨砂 + 渐变质感卡片" FontSize="11.5"
+                                <TextBlock Text="Liquid Glass" FontSize="{StaticResource FontSize13_5}" FontWeight="SemiBold"/>
+                                <TextBlock Text="深邃通透磨砂 + 渐变质感卡片" FontSize="{StaticResource FontSize11_5}"
                                            Foreground="{DynamicResource TextMuted}" Margin="0,3,0,0"
                                            TextWrapping="Wrap"/>
                             </StackPanel>
@@ -3205,8 +3205,8 @@
                                 BorderBrush="{DynamicResource CardBorder}" BorderThickness="2"
                                 MouseLeftButtonUp="WorldCard_Click" Tag="Fluent">
                             <StackPanel>
-                                <TextBlock Text="Windows 11（云母）" FontSize="13.5" FontWeight="SemiBold"/>
-                                <TextBlock Text="系统云母/亚克力 + 现代扁平卡片" FontSize="11.5"
+                                <TextBlock Text="Windows 11（云母）" FontSize="{StaticResource FontSize13_5}" FontWeight="SemiBold"/>
+                                <TextBlock Text="系统云母/亚克力 + 现代扁平卡片" FontSize="{StaticResource FontSize11_5}"
                                            Foreground="{DynamicResource TextMuted}" Margin="0,3,0,0"
                                            TextWrapping="Wrap"/>
                             </StackPanel>
@@ -3214,7 +3214,7 @@
                     </StackPanel>
 
                     <!-- 液态玻璃浓度：透明 ↔ 色调，实时预览，保存后写入配置 -->
-                    <TextBlock Text="液态玻璃" FontSize="13" FontWeight="SemiBold"
+                    <TextBlock Text="液态玻璃" FontSize="{StaticResource FontSize13}" FontWeight="SemiBold"
                                Foreground="{DynamicResource TextSecondary}"
                                HorizontalAlignment="Center" Margin="0,16,0,8"/>
                     <!-- 实时预览：彩色背景上的玻璃胶囊，拖动滑块即时看到透明度/色调变化 -->
@@ -3226,14 +3226,14 @@
                                     VerticalAlignment="Center" Margin="26,0,0,0"
                                     Background="{DynamicResource LiquidGlassFill}"
                                     BorderBrush="{DynamicResource LiquidGlassStroke}" BorderThickness="1">
-                                <TextBlock Text="≡" FontSize="15" HorizontalAlignment="Center"
+                                <TextBlock Text="≡" FontSize="{StaticResource FontSize15}" HorizontalAlignment="Center"
                                            VerticalAlignment="Center" Foreground="{DynamicResource TextPrimary}"/>
                             </Border>
                             <Border Width="236" Height="34" CornerRadius="17" HorizontalAlignment="Center"
                                     VerticalAlignment="Center"
                                     Background="{DynamicResource LiquidGlassFill}"
                                     BorderBrush="{DynamicResource LiquidGlassStroke}" BorderThickness="1">
-                                <TextBlock Text="搜索" FontSize="12" Margin="16,0,0,0"
+                                <TextBlock Text="搜索" FontSize="{StaticResource FontSize12}" Margin="16,0,0,0"
                                            VerticalAlignment="Center" Foreground="{DynamicResource TextPrimary}"/>
                             </Border>
                         </Grid>
@@ -3245,7 +3245,7 @@
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <TextBlock Text="透明" VerticalAlignment="Center" FontSize="11.5"
+                        <TextBlock Text="透明" VerticalAlignment="Center" FontSize="{StaticResource FontSize11_5}"
                                    Foreground="{DynamicResource TextMuted}"/>
                         <Slider x:Name="SldGlassTint" Grid.Column="1" Margin="12,0"
                                 Minimum="0" Maximum="100" Value="50"
@@ -3253,11 +3253,11 @@
                                 ValueChanged="SldGlassTint_ValueChanged"
                                 PreviewMouseLeftButtonUp="SldGlassTint_Committed"
                                 PreviewKeyUp="SldGlassTint_KeyCommitted"/>
-                        <TextBlock Grid.Column="2" Text="色调" VerticalAlignment="Center" FontSize="11.5"
+                        <TextBlock Grid.Column="2" Text="色调" VerticalAlignment="Center" FontSize="{StaticResource FontSize11_5}"
                                    Foreground="{DynamicResource TextMuted}"/>
                     </Grid>
                     <TextBlock Text="「透明」更通透；「色调」增加不透明度，提升内容与控件的对比度。"
-                               FontSize="11.5" Foreground="{DynamicResource TextMuted}"
+                               FontSize="{StaticResource FontSize11_5}" Foreground="{DynamicResource TextMuted}"
                                TextWrapping="Wrap" MaxWidth="420" HorizontalAlignment="Center" Margin="0,6,0,0"/>
 
                     </StackPanel>

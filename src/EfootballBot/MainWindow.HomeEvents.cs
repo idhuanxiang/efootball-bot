@@ -2,6 +2,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using EfootballBot.Core;
+using EfootballBot.Core.UI;
 using EfootballBot.Shell;
 
 // ===========================================================================
@@ -68,7 +69,7 @@ public partial class MainWindow
             {
                 Text = time,
                 Width = 46,
-                FontSize = 11.5,
+                FontSize = Typography.Size11_5,
                 VerticalAlignment = VerticalAlignment.Top,
                 Foreground = (Brush)Application.Current.Resources["TextMuted"],
             };
@@ -77,7 +78,7 @@ public partial class MainWindow
             {
                 Text = text,
                 TextWrapping = TextWrapping.Wrap,
-                FontSize = 12,
+                FontSize = Typography.Size12,
                 LineHeight = 17,
                 VerticalAlignment = VerticalAlignment.Top,
                 Foreground = lv switch
