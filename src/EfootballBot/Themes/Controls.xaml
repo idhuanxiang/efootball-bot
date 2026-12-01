@@ -437,7 +437,14 @@
                         <ContentPresenter Margin="12,0,32,0" VerticalAlignment="Center"
                                           HorizontalAlignment="Left" ContentSource="SelectionBoxItem"
                                           IsHitTestVisible="False"
-                                          TextElement.Foreground="{TemplateBinding Foreground}"/>
+                                          TextElement.Foreground="{TemplateBinding Foreground}">
+                            <ContentPresenter.Resources>
+                                <!-- 窄栏（日志页文件下拉最窄 110px）下长选项以省略号收尾，不再硬裁半个字 -->
+                                <Style TargetType="TextBlock">
+                                    <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+                                </Style>
+                            </ContentPresenter.Resources>
+                        </ContentPresenter>
                         <Grid Width="16" Height="16" HorizontalAlignment="Right" VerticalAlignment="Center"
                               Margin="0,0,10,0" IsHitTestVisible="False">
                             <Path x:Name="arrow" Data="M0,0 L5,5 L10,0" Stroke="{DynamicResource TextMuted}"

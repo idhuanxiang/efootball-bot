@@ -31,12 +31,18 @@
                 <WrapPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right">
                     <Button x:Name="BtnRefreshLogs" Content="刷新" Style="{StaticResource GhostBtn}"
                             AutomationProperties.Name="刷新日志列表"
+                            AutomationProperties.HelpText="重新读取日志目录并刷新文件列表，快捷键 F5"
+                            ToolTip="刷新日志列表（F5）"
                             Height="26" MinHeight="26" Padding="11,0" FontSize="{StaticResource FontSize11_5}" Click="BtnRefreshLogs_Click"/>
                     <Button x:Name="BtnOpenLogFolder2" Content="打开文件夹" Style="{StaticResource GhostBtn}"
                             AutomationProperties.Name="打开日志文件夹"
+                            AutomationProperties.HelpText="在文件资源管理器中打开日志所在目录"
+                            ToolTip="在资源管理器中打开日志目录"
                             Height="26" MinHeight="26" Padding="11,0" FontSize="{StaticResource FontSize11_5}" Margin="7,0,0,0" Click="BtnOpenLogFolder_Click"/>
                     <Button x:Name="BtnDeleteLog" Content="删除选中" Style="{StaticResource DangerOutlineBtn}"
                             AutomationProperties.Name="删除选中的日志文件"
+                            AutomationProperties.HelpText="删除当前选中的历史日志文件；正在写入的当前日志不能删除"
+                            ToolTip="删除选中的历史日志（当前正在写入的日志不可删）"
                             Height="26" MinHeight="26" Padding="11,0" FontSize="{StaticResource FontSize11_5}" Margin="7,0,0,0" Click="BtnDeleteLog_Click"/>
                 </WrapPanel>
             </Grid>
@@ -49,16 +55,20 @@
                 <ComboBox x:Name="CmbLogFiles" Grid.Column="0" MinWidth="110" MaxWidth="300"
                           VerticalAlignment="Center"
                           AutomationProperties.Name="日志文件列表"
+                          AutomationProperties.HelpText="选择要查看的历史日志文件，按创建时间倒序排列"
+                          ToolTip="选择要查看的历史日志文件"
                           SelectionChanged="CmbLogFiles_SelectionChanged"/>
                 <TextBox x:Name="TxtHistoryLogSearch" Grid.Column="1" Width="136" Height="28"
                          Margin="8,0,0,0" Padding="6,3" FontSize="{StaticResource FontSize11_5}" VerticalContentAlignment="Center"
                          Background="{DynamicResource Surface2}" BorderBrush="{DynamicResource HairlineStrong}"
                          AutomationProperties.Name="搜索日志内容"
+                         AutomationProperties.HelpText="按关键词过滤当前日志内容，不区分大小写；Ctrl+F 聚焦，Esc 清空"
                          ToolTip="按关键词过滤当前日志内容（不区分大小写）；Ctrl+F 聚焦，Esc 清空"
                          TextChanged="TxtHistoryLogSearch_TextChanged" KeyDown="TxtHistoryLogSearch_KeyDown"/>
                 <ComboBox x:Name="CmbHistoryLogFilter" Grid.Column="2" Width="118" FontSize="{StaticResource FontSize11_5}"
                           Margin="8,0,0,0" VerticalAlignment="Center" SelectedIndex="0"
                           AutomationProperties.Name="日志显示过滤"
+                          AutomationProperties.HelpText="历史日志显示过滤：全部 / 仅关键流程 / 仅报错提醒；不会修改日志文件"
                           ToolTip="历史日志显示过滤（文件内容不受影响：仅关键流程含里程碑与提醒/报错）"
                           SelectionChanged="CmbHistoryLogFilter_SelectionChanged">
                     <ComboBoxItem Content="全部"/>
@@ -73,6 +83,7 @@
                 <ListBox x:Name="LogFileContent" Background="Transparent" BorderThickness="0"
                          Margin="6" FontFamily="{StaticResource NumberFont}" FontSize="{StaticResource FontSize11_5}"
                          AutomationProperties.Name="日志内容"
+                         AutomationProperties.HelpText="日志内容列表：方向键逐行浏览，PageUp/PageDown 翻页；Ctrl+F 可搜索"
                          VirtualizingStackPanel.IsVirtualizing="True"
                          VirtualizingStackPanel.VirtualizationMode="Recycling"
                          ScrollViewer.VerticalScrollBarVisibility="Auto"
@@ -107,6 +118,8 @@
             <!-- 状态栏 -->
             <Grid Grid.Row="2" Margin="2,8,0,0">
                 <TextBlock x:Name="LogFileStatus" Text="—" Foreground="{DynamicResource TextMuted}" FontSize="{StaticResource FontSize11_5}"
+                           TextTrimming="CharacterEllipsis"
+                           ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"
                            AutomationProperties.Name="日志状态" AutomationProperties.LiveSetting="Polite"/>
             </Grid>
         </Grid>
