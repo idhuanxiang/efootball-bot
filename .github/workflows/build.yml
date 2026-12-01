@@ -108,27 +108,16 @@ jobs:
           -p:DebugType=embedded
           -p:Version=${{ steps.assembly_version.outputs.version }}
           -p:SidecarExe=${{ github.workspace }}\rust\target\release\vision-svc.exe
-          -p:ExternalModels=true
-          -p:ExternalDriver=true
           -o publish
 
       - name: Create zip
         shell: pwsh
         # zip 供新装/手动下载；旧版更新器（≤2.0.2）也认这个资产。
-        # 模型/驱动已外置（见 ExternalModels / ExternalDriver）：zip 里只有 exe，
-        # 首次挂机从 R2 下载模型（约 30MB），安装驱动时按需下载安装器。
+        # 模型与驱动安装器均内嵌进单文件 exe（不再外置），解压/拷贝即用。
         run: |
           $ErrorActionPreference = 'Stop'
           Compress-Archive -Path publish\EfootballBot.exe -DestinationPath publish\efootball-bot-win-x64.zip -Force
           Write-Host ("exe: {0:N0} B, zip: {1:N1} MB" -f (Get-Item 'publish\EfootballBot.exe').Length, ((Get-Item 'publish\efootball-bot-win-x64.zip').Length / 1MB))
-
-      # 外置模型包：挂到 Release 作离线/兜底下载，发版时同步传 R2（ModelPack 首选 R2）。
-      - name: Package external models
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          Compress-Archive -Path 'src\EfootballBot\models' -DestinationPath 'publish\ppocr-v6.zip' -Force
-          Write-Host ("models zip: {0:N1} MB" -f ((Get-Item 'publish\ppocr-v6.zip').Length / 1MB))
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -137,7 +126,6 @@ jobs:
           path: |
             publish/EfootballBot.exe
             publish/efootball-bot-win-x64.zip
-            publish/ppocr-v6.zip
 
   release:
     needs: build
@@ -183,7 +171,6 @@ jobs:
           files: |
             release-artifact/EfootballBot.exe
             release-artifact/efootball-bot-win-x64.zip
-            release-artifact/ppocr-v6.zip
           body: ${{ steps.changelog.outputs.body }}
           generate_release_notes: true
           draft: false
@@ -297,16 +284,8 @@ jobs:
           }
           Push-Object $exe $file 'application/octet-stream' 'public, max-age=31536000, immutable' $sha
           Write-Host "R2 binary uploaded: $file ($size bytes)"
-          # 外置资源：模型包（首次挂机下载）与驱动安装器（一键装驱动时下载）。
-          # 模型包用短缓存（模型更新后一天内生效）；驱动安装器固定 1.22.0，长期缓存。
-          $modelsZip = 'release-artifact/ppocr-v6.zip'
-          if (Test-Path $modelsZip) {
-            $modelsSha = (Get-FileHash -Algorithm SHA256 $modelsZip).Hash.ToLower()
-            Push-Object $modelsZip 'models/ppocr-v6.zip' 'application/zip' 'public, max-age=86400' $modelsSha
-            Write-Host 'R2 models uploaded: models/ppocr-v6.zip'
-          } else {
-            Write-Host 'WARNING: 缺少 ppocr-v6.zip，外置模型发布后客户端将无法自动下载'
-          }
+          # 模型已随 exe 内嵌，不再上传模型包；R2 上历史版本的 models/ppocr-v6.zip
+          # 继续保留，供 1.1.0.7 等外置模型版本下载。
           Push-Object 'assets/ViGEmBusSetup.exe' 'drivers/ViGEmBusSetup.exe' 'application/octet-stream' 'public, max-age=31536000, immutable'
           Write-Host 'R2 driver installer uploaded: drivers/ViGEmBusSetup.exe'
           $manifest = @{ version = $ver; file = $file; sha256 = $sha; size = $size } | ConvertTo-Json -Compress

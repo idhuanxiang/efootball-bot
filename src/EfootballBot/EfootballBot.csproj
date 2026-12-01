@@ -27,7 +27,7 @@
     <ApplicationIcon>app.ico</ApplicationIcon>
     <!-- 测试版版本号按 4 段测试版约定（未发版，仅本地构建）；正式版按 x.y 递增 -->
     <Version Condition="'$(ChildSessionBeta)' != 'true'">1.1.0</Version>
-    <Version Condition="'$(ChildSessionBeta)' == 'true'">1.1.0.6</Version>
+    <Version Condition="'$(ChildSessionBeta)' == 'true'">1.1.0.8</Version>
     <DefineConstants Condition="'$(ChildSessionBeta)' == 'true'">$(DefineConstants);CHILD_SESSION_BETA</DefineConstants>
     <Product>eFootball 挂机助手</Product>
     <Company>Henry</Company>
@@ -117,9 +117,10 @@
   <ItemGroup>
     <!-- PP-OCRv6-small 多语言识别模型（简繁英日，约 35MB）。
          默认：单文件发布时随 IncludeAllContentForSelfExtract 内嵌进 exe（一个文件拷走就能用）。
-         瘦身发布：dotnet publish ... -p:ExternalModels=true → models 不再进 exe，
-         首次开始挂机时从 R2 下载模型包（约 30MB，GitHub Release 资产兜底，见 ModelPack）；
-         CI 发版即走这条，exe 少约 36MB。离线用户也可从 Release 下载 ppocr-v6.zip 解压到 exe 旁。 -->
+         瘦身发布可选：dotnet publish ... -p:ExternalModels=true → models 不再进 exe，
+         首次开始挂机时从 R2 下载模型包（约 30MB，GitHub Release 资产兜底，见 ModelPack）。
+         默认/当前 CI 发版不传该开关，模型内嵌（离线可用）；离线用户仍可从历史 Release
+         下载 ppocr-v6.zip 解压到 exe 旁。 -->
     <Content Include="models\**\*.*">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
