@@ -600,6 +600,9 @@ public sealed class OcrRecognizer : IDisposable
     /// <summary>非空 = 选定引擎加载失败已自动回退（内容为原因），日志须播报。</summary>
     public string? FallbackNote { get; private set; }
 
+    /// <summary>引擎配置指纹：同指纹 + 同帧内容 → OCR 结果确定（诊断日志与测试缓存用）。</summary>
+    public string ConfigSignature { get; }
+
     /// <summary>旧签名兼容：默认使用当前默认引擎（离线命令行自检 --check-frame/--dump 走此入口）。
     /// preferredTag 曾用于选择 Windows OCR 语言包，该引擎已删除，参数保留仅防调用方破坏。</summary>
     public OcrRecognizer(string? preferredTag = null) : this(OcrEngineKind.SimdPaddle) { }
@@ -682,6 +685,7 @@ public sealed class OcrRecognizer : IDisposable
                 _backend = new RapidV6OcrBackend(preferInt8);
                 break;
         }
+        ConfigSignature = $"{_backend.Label}|{_downscaleLongSide}|{_preferInt8}|{_tuning.Signature}";
     }
 
     /// <summary>降采样上限默认值（1080p 长边）。</summary>

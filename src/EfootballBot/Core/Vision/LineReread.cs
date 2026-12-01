@@ -61,6 +61,10 @@ public sealed class OcrTuning
     public bool IsOff =>
         DetBitmapThreshold is null && DetBoxThreshold is null && DetUnclipRatio is null
         && DetLimitSideLength is null && DetUseDilation is null && !LineReread;
+
+    /// <summary>调优配置指纹：供诊断日志与测试结果缓存判等（同指纹即同一识别配置）。</summary>
+    public string Signature => System.FormattableString.Invariant(
+        $"{DetBitmapThreshold:R}|{DetBoxThreshold:R}|{DetUnclipRatio:R}|{DetLimitSideLength}|{DetUseDilation}|{LineReread}|{LineRereadScale}|{LineRereadPadRatio:R}|{LineRereadMaxLines}|{LineRereadMinWords}|{LineRereadRequireFragments}");
 }
 
 /// <summary>
