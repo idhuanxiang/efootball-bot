@@ -93,6 +93,7 @@ public partial class MainWindow
 
         string? name = string.IsNullOrEmpty(last) ? null : BotModuleCatalog.Find(last)?.DisplayName;
         TxtHomeLast.Text = name is null ? "上次：暂无记录，先选一个模块开始" : $"上次：{name}";
+        RefreshStatusBar(); // 状态栏的「今日已挂机」随汇总刷新
     }
 
     /// <summary>模块 id → 首页磁贴 Tag（与 BtnHomeTile_Click 的分支保持一致）。</summary>

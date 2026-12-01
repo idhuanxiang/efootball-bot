@@ -72,5 +72,6 @@ public partial class MainWindow
         HomeReadyBanner.BorderBrush = allOk ? BrushOk : hard ? BrushBad : BrushWarn;
         TxtHomeReady.Text = allOk ? "环境就绪，可以开始挂机。" : string.Join(" · ", problems);
         BtnHomeQuickGame.Visibility = _envGameFound ? Visibility.Collapsed : Visibility.Visible;
+        RefreshStatusBar(); // 底部状态栏与首页就绪检查同源刷新
     }
 }

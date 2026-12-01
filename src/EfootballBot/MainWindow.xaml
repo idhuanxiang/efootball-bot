@@ -20,11 +20,12 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="52"/>
             <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
         <!-- 抖动噪点覆盖层：铺在窗口毛玻璃上、所有内容之下，打散深色渐变的色带。
              极淡(0~14/255)且不参与命中测试；顶栏/卡片等子层会盖住它，只在空隙透出。 -->
-        <Rectangle Grid.RowSpan="2" Fill="{DynamicResource DitherNoiseBrush}"
+        <Rectangle Grid.RowSpan="3" Fill="{DynamicResource DitherNoiseBrush}"
                    IsHitTestVisible="False" Panel.ZIndex="0"/>
 
         <Border x:Name="TopBar" Grid.Row="0" Background="{DynamicResource TopBarBg}"
@@ -97,6 +98,28 @@
                 <ui:TitleBar Grid.Column="3" Title="" ShowMinimize="True" ShowMaximize="True" ShowClose="True"
                              VerticalAlignment="Center" WindowChrome.IsHitTestVisibleInChrome="True"/>
             </Grid>
+        </Border>
+
+        <!-- ===== 底部状态栏：环境四项常驻（点击重新检测）+ 作息进度；逻辑见 MainWindow.StatusBar.cs ===== -->
+        <Border x:Name="StatusBar" Grid.Row="2" Height="26" Padding="16,0"
+                Background="{DynamicResource CardBg}"
+                BorderBrush="{DynamicResource Divider}" BorderThickness="0,1,0,0"
+                AutomationProperties.Name="状态栏">
+            <DockPanel>
+                <TextBlock x:Name="TxtStatusSchedule" DockPanel.Dock="Right" FontSize="11" VerticalAlignment="Center"
+                           Foreground="{DynamicResource TextMuted}"/>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Cursor="Hand" Background="Transparent"
+                            ToolTip="点击重新检测环境" MouseLeftButtonUp="StatusBarEnv_Click">
+                    <Ellipse x:Name="SbDotPad" Width="6" Height="6" Margin="0,0,5,0" Fill="{DynamicResource ModuleDot}"/>
+                    <TextBlock Text="手柄驱动" FontSize="11" Margin="0,0,14,0" Foreground="{DynamicResource TextMuted}"/>
+                    <Ellipse x:Name="SbDotCapture" Width="6" Height="6" Margin="0,0,5,0" Fill="{DynamicResource ModuleDot}"/>
+                    <TextBlock Text="后台捕获" FontSize="11" Margin="0,0,14,0" Foreground="{DynamicResource TextMuted}"/>
+                    <Ellipse x:Name="SbDotOcr" Width="6" Height="6" Margin="0,0,5,0" Fill="{DynamicResource ModuleDot}"/>
+                    <TextBlock Text="OCR" FontSize="11" Margin="0,0,14,0" Foreground="{DynamicResource TextMuted}"/>
+                    <Ellipse x:Name="SbDotGame" Width="6" Height="6" Margin="0,0,5,0" Fill="{DynamicResource ModuleDot}"/>
+                    <TextBlock x:Name="TxtStatusGame" Text="游戏窗口" FontSize="11" Foreground="{DynamicResource TextMuted}"/>
+                </StackPanel>
+            </DockPanel>
         </Border>
 
         <Grid Grid.Row="1">
