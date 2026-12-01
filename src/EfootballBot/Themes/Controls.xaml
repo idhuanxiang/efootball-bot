@@ -977,4 +977,70 @@
         </Setter>
     </Style>
 
+    <!-- ============ 液态玻璃滑块（磨砂轨道 + 主题色进度 + 纯白圆点拇指） ============ -->
+    <Style x:Key="LiquidGlassSlider" TargetType="Slider">
+        <Setter Property="Height" Value="24"/>
+        <Setter Property="VerticalAlignment" Value="Center"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="IsMoveToPointEnabled" Value="True"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource AppFocusVisual}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Slider">
+                    <Grid VerticalAlignment="Center" Background="Transparent">
+                        <Border Height="5" CornerRadius="2.5" VerticalAlignment="Center"
+                                Background="{DynamicResource ControlFill}"
+                                BorderBrush="{DynamicResource ControlStroke}" BorderThickness="0.8"/>
+                        <Track x:Name="PART_Track">
+                            <Track.DecreaseRepeatButton>
+                                <RepeatButton Command="Slider.IncreaseLarge" IsTabStop="False">
+                                    <RepeatButton.Template>
+                                        <ControlTemplate TargetType="RepeatButton">
+                                            <Border Height="5" CornerRadius="2.5,0,0,2.5"
+                                                    Background="{DynamicResource AccentPillFill}"/>
+                                        </ControlTemplate>
+                                    </RepeatButton.Template>
+                                </RepeatButton>
+                            </Track.DecreaseRepeatButton>
+                            <Track.IncreaseRepeatButton>
+                                <RepeatButton Command="Slider.DecreaseLarge" IsTabStop="False">
+                                    <RepeatButton.Template>
+                                        <ControlTemplate TargetType="RepeatButton">
+                                            <Border Height="5" Background="Transparent"/>
+                                        </ControlTemplate>
+                                    </RepeatButton.Template>
+                                </RepeatButton>
+                            </Track.IncreaseRepeatButton>
+                            <Track.Thumb>
+                                <Thumb x:Name="Thumb" Width="18" Height="18">
+                                    <Thumb.Template>
+                                        <ControlTemplate TargetType="Thumb">
+                                            <Border x:Name="knob" Width="18" Height="18" CornerRadius="9"
+                                                    Background="#FFFFFFFF"
+                                                    BorderBrush="#40000000" BorderThickness="1.2">
+                                                <Border Width="8" Height="8" CornerRadius="4"
+                                                        Background="{DynamicResource AccentPillFill}" Opacity="0.9"/>
+                                            </Border>
+                                            <ControlTemplate.Triggers>
+                                                <Trigger Property="IsMouseOver" Value="True">
+                                                    <Setter TargetName="knob" Property="BorderBrush" Value="{DynamicResource AccentColor}"/>
+                                                    <Setter TargetName="knob" Property="BorderThickness" Value="1.8"/>
+                                                </Trigger>
+                                                <Trigger Property="IsDragging" Value="True">
+                                                    <Setter TargetName="knob" Property="Width" Value="20"/>
+                                                    <Setter TargetName="knob" Property="Height" Value="20"/>
+                                                    <Setter TargetName="knob" Property="CornerRadius" Value="10"/>
+                                                </Trigger>
+                                            </ControlTemplate.Triggers>
+                                        </ControlTemplate>
+                                    </Thumb.Template>
+                                </Thumb>
+                            </Track.Thumb>
+                        </Track>
+                    </Grid>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
 </ResourceDictionary>

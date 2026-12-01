@@ -1338,28 +1338,76 @@
                     </StackPanel>
 
                     <!-- 液态玻璃浓度：透明 ↔ 色调，实时预览，保存后写入配置 -->
-                    <TextBlock Text="液态玻璃" FontSize="{StaticResource FontSize13}" FontWeight="SemiBold"
-                               Foreground="{DynamicResource TextSecondary}"
-                               HorizontalAlignment="Center" Margin="0,16,0,8"/>
-                    <!-- 实时预览：彩色背景上的玻璃胶囊，拖动滑块即时看到透明度/色调变化 -->
-                    <Border Width="420" Height="72" CornerRadius="12" ClipToBounds="True"
-                            HorizontalAlignment="Center" Margin="0,0,0,10"
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,16,0,8">
+                        <TextBlock Text="液态玻璃" FontSize="{StaticResource FontSize13}" FontWeight="SemiBold"
+                                   Foreground="{DynamicResource TextSecondary}"/>
+                        <TextBlock x:Name="TxtGlassTintValue" Text="50%" FontSize="{StaticResource FontSize12}"
+                                   Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center" Margin="8,0,0,0"/>
+                    </StackPanel>
+                    <!-- 实时预览：分层液态玻璃（柔和光斑背景 + 独立投影层 + 高光描边 + 内高光） -->
+                    <Border Width="420" Height="84" CornerRadius="14" ClipToBounds="True"
+                            HorizontalAlignment="Center" Margin="0,0,0,12"
+                            BorderBrush="{DynamicResource CardBorder}" BorderThickness="1"
                             Background="{DynamicResource LiquidGlassPreview}">
                         <Grid>
-                            <Border Width="34" Height="34" CornerRadius="17" HorizontalAlignment="Left"
-                                    VerticalAlignment="Center" Margin="26,0,0,0"
-                                    Background="{DynamicResource LiquidGlassFill}"
-                                    BorderBrush="{DynamicResource LiquidGlassStroke}" BorderThickness="1">
+                            <!-- 柔光斑装饰（仅纯矢量渐变，不使用 BlurEffect 以免影响锐度） -->
+                            <Ellipse Width="120" Height="120" HorizontalAlignment="Left" VerticalAlignment="Top"
+                                     Margin="-18,-36,0,0" IsHitTestVisible="False">
+                                <Ellipse.Fill>
+                                    <RadialGradientBrush>
+                                        <GradientStop Color="#707DD3FC" Offset="0"/>
+                                        <GradientStop Color="#007DD3FC" Offset="1"/>
+                                    </RadialGradientBrush>
+                                </Ellipse.Fill>
+                            </Ellipse>
+                            <Ellipse Width="150" Height="150" HorizontalAlignment="Right" VerticalAlignment="Bottom"
+                                     Margin="0,0,-24,-52" IsHitTestVisible="False">
+                                <Ellipse.Fill>
+                                    <RadialGradientBrush>
+                                        <GradientStop Color="#6634D399" Offset="0"/>
+                                        <GradientStop Color="#0034D399" Offset="1"/>
+                                    </RadialGradientBrush>
+                                </Ellipse.Fill>
+                            </Ellipse>
+
+                            <!-- 圆形菜单玻璃按钮 -->
+                            <Grid Width="38" Height="38" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="26,0,0,0">
+                                <Border CornerRadius="19" Background="#38000000" Margin="0,3,0,-3">
+                                    <Border.Effect>
+                                        <BlurEffect Radius="10"/>
+                                    </Border.Effect>
+                                </Border>
+                                <Border CornerRadius="19"
+                                        Background="{DynamicResource LiquidGlassFill}"
+                                        BorderBrush="{DynamicResource LiquidGlassStroke}" BorderThickness="1.2">
+                                    <Border CornerRadius="18" Background="{DynamicResource LiquidGlassSheen}" IsHitTestVisible="False"/>
+                                </Border>
                                 <TextBlock Text="≡" FontSize="{StaticResource FontSize15}" HorizontalAlignment="Center"
                                            VerticalAlignment="Center" Foreground="{DynamicResource TextPrimary}"/>
-                            </Border>
-                            <Border Width="236" Height="34" CornerRadius="17" HorizontalAlignment="Center"
-                                    VerticalAlignment="Center"
-                                    Background="{DynamicResource LiquidGlassFill}"
-                                    BorderBrush="{DynamicResource LiquidGlassStroke}" BorderThickness="1">
-                                <TextBlock Text="搜索" FontSize="{StaticResource FontSize12}" Margin="16,0,0,0"
-                                           VerticalAlignment="Center" Foreground="{DynamicResource TextPrimary}"/>
-                            </Border>
+                            </Grid>
+
+                            <!-- 搜索胶囊玻璃条 -->
+                            <Grid Width="248" Height="38" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="18,0,0,0">
+                                <Border CornerRadius="19" Background="#38000000" Margin="0,3,0,-3">
+                                    <Border.Effect>
+                                        <BlurEffect Radius="10"/>
+                                    </Border.Effect>
+                                </Border>
+                                <Border CornerRadius="19"
+                                        Background="{DynamicResource LiquidGlassFill}"
+                                        BorderBrush="{DynamicResource LiquidGlassStroke}" BorderThickness="1.2">
+                                    <Border CornerRadius="18" Background="{DynamicResource LiquidGlassSheen}" IsHitTestVisible="False"/>
+                                </Border>
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,0,0">
+                                    <Path Data="M11,2 A7,7 0 1,1 4,9 A7,7 0 0,1 11,2 Z M16,14 L20,18"
+                                          Width="13" Height="13" Stretch="Uniform"
+                                          Stroke="{DynamicResource TextSecondary}" StrokeThickness="1.7"
+                                          StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                          VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                    <TextBlock Text="搜索" FontSize="{StaticResource FontSize12_5}"
+                                               VerticalAlignment="Center" Foreground="{DynamicResource TextPrimary}"/>
+                                </StackPanel>
+                            </Grid>
                         </Grid>
                     </Border>
 
@@ -1372,6 +1420,7 @@
                         <TextBlock Text="透明" VerticalAlignment="Center" FontSize="{StaticResource FontSize11_5}"
                                    Foreground="{DynamicResource TextMuted}"/>
                         <Slider x:Name="SldGlassTint" Grid.Column="1" Margin="12,0"
+                                Style="{StaticResource LiquidGlassSlider}"
                                 Minimum="0" Maximum="100" Value="50"
                                 IsSnapToTickEnabled="True" TickFrequency="1"
                                 ValueChanged="SldGlassTint_ValueChanged"

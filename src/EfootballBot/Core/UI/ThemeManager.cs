@@ -177,27 +177,59 @@ public static class ThemeManager
             BuildLiquidGlassResources(_activeColors);
     }
 
-    /// <summary>按当前浓度缩放玻璃 Token 的透明度：50 保持原样，越低越通透，越高越接近实色。</summary>
+    /// <summary>按当前浓度缩放玻璃 Token 的透明度与色深：0 最通透，100 色调最重且对比度最高。</summary>
     private static void BuildLiquidGlassResources(IReadOnlyDictionary<string, string> colors)
     {
         var app = Application.Current?.Resources;
         if (app is null) return;
 
-        double factor = 0.3 + _glassTint / 100.0 * 1.4;
+        double t = _glassTint / 100.0;
+        double factor = 0.3 + t * 1.4;
+        double edgeFactor = 0.72 + t * 0.48;
         Color Pick(string key) => ScaleAlpha(ParseColor(colors.GetValueOrDefault(key), key), factor);
+        Color PickEdge(string key) => ScaleAlpha(ParseColor(colors.GetValueOrDefault(key), key), edgeFactor);
+
+        static byte BlendByte(byte a, byte b, double ratio)
+            => (byte)Math.Clamp((int)Math.Round(a + (b - a) * ratio), 0, 255);
+
+        static Color BlendColor(Color a, Color b, double ratio) => Color.FromArgb(
+            BlendByte(a.A, b.A, ratio),
+            BlendByte(a.R, b.R, ratio),
+            BlendByte(a.G, b.G, ratio),
+            BlendByte(a.B, b.B, ratio));
+
+        var glassBase = ParseColor(colors.GetValueOrDefault("GlassBg"), "GlassBg");
+        if (glassBase == Colors.Transparent)
+            glassBase = Color.FromRgb(0x1A, 0x1A, 0x22);
+
+        var clearTop = Color.FromArgb(0x2E, 0xFF, 0xFF, 0xFF);
+        var clearMid = Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF);
+        var clearLow = Color.FromArgb(0x08, 0xFF, 0xFF, 0xFF);
+
+        var tintTop = Color.FromArgb(0xC8, BlendByte(glassBase.R, 255, 0.20), BlendByte(glassBase.G, 255, 0.20), BlendByte(glassBase.B, 255, 0.20));
+        var tintMid = Color.FromArgb(0xBA, glassBase.R, glassBase.G, glassBase.B);
+        var tintLow = Color.FromArgb(0xCC, (byte)(glassBase.R * 0.85), (byte)(glassBase.G * 0.85), (byte)(glassBase.B * 0.85));
 
         app["GlassFill"] = MakeGradient(
             Pick("GlassFillTop"), Pick("GlassFillMid"), Pick("GlassFillBottom"),
             0.0, 0.16, 1.0, new Point(0, 0), new Point(0, 1));
         app["LiquidGlassFill"] = MakeGradient(
-            Pick("LiquidGlassTop"), Pick("LiquidGlassMid"), Pick("LiquidGlassLow"),
-            0.0, 0.45, 1.0, new Point(0, 0), new Point(0.65, 1));
+            BlendColor(clearTop, tintTop, t),
+            BlendColor(clearMid, tintMid, t),
+            BlendColor(clearLow, tintLow, t),
+            0.0, 0.48, 1.0, new Point(0, 0), new Point(0.55, 1));
         app["LiquidGlassStroke"] = MakeGradient(
-            Pick("LiquidGlassEdge"), Pick("LiquidGlassEdgeFade"), Pick("LiquidGlassEdgeLow"),
+            PickEdge("LiquidGlassEdge"), PickEdge("LiquidGlassEdgeFade"), PickEdge("LiquidGlassEdgeLow"),
             0.0, 0.55, 1.0, new Point(0, 0), new Point(1, 1));
         app["LiquidGlassStrokeHover"] = MakeGradient(
-            Pick("LiquidGlassEdgeHover"), Pick("LiquidGlassEdgeFade"), Pick("LiquidGlassEdgeLow"),
+            PickEdge("LiquidGlassEdgeHover"), PickEdge("LiquidGlassEdgeFade"), PickEdge("LiquidGlassEdgeLow"),
             0.0, 0.55, 1.0, new Point(0, 0), new Point(1, 1));
+        double sheenFactor = 1.0 - t * 0.35;
+        app["LiquidGlassSheen"] = MakeGradient(
+            ScaleAlpha(Color.FromArgb(0x4C, 0xFF, 0xFF, 0xFF), sheenFactor),
+            ScaleAlpha(Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF), sheenFactor),
+            Colors.Transparent,
+            0.0, 0.38, 0.65, new Point(0, 0), new Point(0, 1));
         // 顶部一级导航的选中胶囊：上亮下暗的玻璃渐变 + 镜面描边（随浓度滑块一起变化）
         app["NavPillFill"] = MakeGradient(
             Pick("SelectFillStrong"), Pick("SelectFill"), Pick("SelectFill"),

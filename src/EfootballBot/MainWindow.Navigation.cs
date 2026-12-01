@@ -308,6 +308,7 @@ public partial class MainWindow
         _pendingWorld = _origWorld;
         _pendingTint = _origTint;
         SldGlassTint.Value = _pendingTint;
+        if (TxtGlassTintValue is not null) TxtGlassTintValue.Text = $"{_pendingTint}%";
         HighlightThemeCard(_pendingTheme);
         HighlightWorldCard(_pendingWorld);
         ThemeOverlay.Visibility = Visibility.Visible;
@@ -439,6 +440,7 @@ public partial class MainWindow
     {
         if (ThemeOverlay is null || ThemeOverlay.Visibility != Visibility.Visible) return;
         _pendingTint = (int)Math.Round(e.NewValue);
+        if (TxtGlassTintValue is not null) TxtGlassTintValue.Text = $"{_pendingTint}%";
         ThemeManager.ApplyGlassTint(_pendingTint);
     }
 
