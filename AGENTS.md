@@ -64,4 +64,24 @@ dotnet build src\EfootballBot\EfootballBot.csproj -c Debug -v q      # 0 警告 
 dotnet test tests\EfootballBot.Tests                                 # 全量（含实机帧 OCR 用例）
 ```
 
+### 本地全量（推荐：与 CI 同配置，快很多）
+
+```powershell
+dotnet build tests\EfootballBot.Tests -c Release
+dotnet test tests\EfootballBot.Tests -c Release --no-build
+```
+
+- 默认 OCR 是托管 SIMD 推理，Debug 未优化明显更慢；CI 的测试门禁本来就跑 `-c Release`（`.github/workflows/build.yml`）。
+- `--no-build` 必带：主工程默认 `SelfContained` + `win-x64`，每次 `dotnet test` 重新构建都很慢。
+- 测试里的 `OcrRecognizer` / `YoloDetector` 已按测试类用 `Lazy` 共享（热点类），不要再改回每个用例 `new`，否则模型加载成本会回来；有状态断言的用例（侧车降级、双重 Dispose）保持每用例新建。
+
+### 开发期快车道（纯逻辑，秒级）
+
+```powershell
+dotnet test tests\EfootballBot.Tests -c Release --no-build --filter "Category!=Diagnostic&FullyQualifiedName!~RealFrame"
+```
+
+改了 OCR / 捕获 / 界面分类时，再补跑对应域：`--filter "FullyQualifiedName~RealFrame"`。
+诊断类（OcrModelSweep / ValFrameOcrSurvey / RecogWalkProbe / SwapCalibrationDiagnostics / OcrHardTextAb）带 `[Trait("Category","Diagnostic")]`，全量时照跑，快车道可过滤。
+
 现场核对模块清单：`EfootballBot.exe --worker --list-modules`（不建会话、不碰游戏）。
