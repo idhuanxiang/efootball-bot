@@ -40,7 +40,7 @@ public class MatchHubRealFrameTests
             Path.Combine(AppContext.BaseDirectory, "models", "yolo", "yolo26n.onnx"),
             Path.Combine(AppContext.BaseDirectory, "models", "yolo", "classes.txt"),
             new OnnxSessionFactory("CPU"));
-        using var ocr = new OcrRecognizer(); // RapidV6
+        var ocr = TestOcr.Shared; // RapidV6
 
         // 帧1：进入比赛页默认焦点（不在我的联赛）→ 判 MatchHub，决策右移
         var (screen1, action1, dets1, ocr1) = Run(det, ocr, "matchhub_user_1.png");

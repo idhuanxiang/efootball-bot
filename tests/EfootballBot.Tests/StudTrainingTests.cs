@@ -65,7 +65,7 @@ public class StudTrainingTests
             ("stud_34_skill_training_after.png", StudScreen.SkillTraining),
         };
 
-        using var ocr = new OcrRecognizer();
+        var ocr = TestOcr.Shared;
         foreach (var (file, want) in expected)
         {
             string path = Path.Combine(StudDir, file);
@@ -80,7 +80,7 @@ public class StudTrainingTests
     [Fact]
     public void Position_Subpage_Selected_Row_Is_Gk()
     {
-        using var ocr = new OcrRecognizer();
+        var ocr = TestOcr.Shared;
         string path = Path.Combine(StudDir, "stud_19_position.png");
         var res = RunOcr(ocr, path, out var frame);
         string? row = StudTrainingBrain.SelectedRightRowText(res, frame);
@@ -92,7 +92,7 @@ public class StudTrainingTests
     [Fact]
     public void Skill_Slot_And_Result_Probes()
     {
-        using var ocr = new OcrRecognizer();
+        var ocr = TestOcr.Shared;
 
         var empty = RunOcr(ocr, Path.Combine(StudDir, "stud_29_skill_training.png"), out var emptyFrame);
         Assert.True(StudTrainingBrain.HasEmptyFirstSkillSlot(emptyFrame), "技巧训练第一格应为蓝色加号");

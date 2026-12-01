@@ -35,7 +35,7 @@ public class HubTileFocusTests
         var data = new byte[(int)(bgra.Total() * bgra.ElemSize())];
         System.Runtime.InteropServices.Marshal.Copy(bgra.Data, data, 0, data.Length);
         var frame = new FrameData(data, mat.Width, mat.Height, 0);
-        using var recognizer = new OcrRecognizer();
+        var recognizer = TestOcr.Shared;
         return (frame, TestOcr.Run(recognizer, frame));
     }
 

@@ -29,7 +29,7 @@ public class MatchStartPageTests
         var data = new byte[byteCount];
         System.Runtime.InteropServices.Marshal.Copy(bgra.Data, data, 0, byteCount);
         var frame = new FrameData(data, mat.Width, mat.Height, 0);
-        using var ocr = new OcrRecognizer();
+        var ocr = TestOcr.Shared;
         var ocrRes = TestOcr.Run(ocr, frame);
 
         Assert.Equal(MatchScreen.MatchStartPage, MatchBrain.Classify(

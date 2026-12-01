@@ -58,7 +58,7 @@ public class WeeklyRealFrameTests
             Path.Combine(AppContext.BaseDirectory, "models", "yolo", "yolo26n.onnx"),
             Path.Combine(AppContext.BaseDirectory, "models", "yolo", "classes.txt"),
             new OnnxSessionFactory("CPU"));
-        using var ocr = new OcrRecognizer();
+        var ocr = TestOcr.Shared;
 
         foreach (var name in Frames)
         {
@@ -90,7 +90,7 @@ public class WeeklyRealFrameTests
             Path.Combine(AppContext.BaseDirectory, "models", "yolo", "yolo26n.onnx"),
             Path.Combine(AppContext.BaseDirectory, "models", "yolo", "classes.txt"),
             new OnnxSessionFactory("CPU"));
-        using var ocr = new OcrRecognizer();
+        var ocr = TestOcr.Shared;
 
         var expected = new (string Name, WkScreen Screen)[]
         {
@@ -137,7 +137,7 @@ public class WeeklyRealFrameTests
         // 2026-10-13 用户实机校准帧：完成态两处探针（主要奖励勾 + 列表卡绿勾）。
         // 主页帧必须带真实 YOLO 检测——底栏「B 返回」蓝框会检出 btn_confirm 0.91，
         // 弹窗门控不得把干净主页吃成 EntryPopup（实机 bug：完成态从未被评估）
-        using var ocr = new OcrRecognizer();
+        var ocr = TestOcr.Shared;
         using var det = new YoloDetector(
             Path.Combine(AppContext.BaseDirectory, "models", "yolo", "yolo26n.onnx"),
             Path.Combine(AppContext.BaseDirectory, "models", "yolo", "classes.txt"),
@@ -206,7 +206,7 @@ public class WeeklyRealFrameTests
     [Fact]
     public void Dump_DoneState_Frames()
     {
-        using var ocr = new OcrRecognizer();
+        var ocr = TestOcr.Shared;
         using var det = new YoloDetector(
             Path.Combine(AppContext.BaseDirectory, "models", "yolo", "yolo26n.onnx"),
             Path.Combine(AppContext.BaseDirectory, "models", "yolo", "classes.txt"),
@@ -233,7 +233,7 @@ public class WeeklyRealFrameTests
                            $"勾区绿像素={CountGreen(frame, 0.920, 0.965, 0.635, 0.715)}");
         }
 
-        using var ocr2 = new OcrRecognizer();
+        var ocr2 = TestOcr.Shared;
 
         // 帧1：主要奖励已获得的活动主页（右栏「获得的主要奖励」+ 绿勾）
         var p1 = Path.Combine(WeeklyDir, "weekly_reward_done.png");
@@ -271,7 +271,7 @@ public class WeeklyRealFrameTests
     {
         // 2026-11-13 用户实机截图（weekly_hub）：大活动页第一格是「锦标赛」，第二格「活动」。
         // 用真实 OCR 词表跑磁贴定位，锁定「第一格锦标赛不被按进」这条规则的数据基础。
-        using var ocr = new OcrRecognizer();
+        var ocr = TestOcr.Shared;
         var data = LoadPngBgra(Path.Combine(WeeklyDir, "weekly_hub.png"), out int w, out int h);
         var frame = new FrameData(data, w, h, 0);
         var ocrRes = TestOcr.Run(ocr, frame);

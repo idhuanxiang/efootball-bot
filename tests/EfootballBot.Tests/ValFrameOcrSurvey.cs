@@ -29,7 +29,7 @@ public class ValFrameOcrSurvey
             Path.Combine(AppContext.BaseDirectory, "models", "yolo", "yolo26n.onnx"),
             Path.Combine(AppContext.BaseDirectory, "models", "yolo", "classes.txt"),
             new OnnxSessionFactory("CPU"));
-        using var ocr = new OcrRecognizer();
+        var ocr = TestOcr.Shared;
 
         var counts = new Dictionary<MatchScreen, (int Total, int ContainsMl, int ContainsMatch)>();
         foreach (var img in Directory.GetFiles(ValDir, "*.jpg").Take(60))

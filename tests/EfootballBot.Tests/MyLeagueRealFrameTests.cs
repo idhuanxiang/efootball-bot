@@ -93,7 +93,7 @@ public class MyLeagueRealFrameTests
         var frame = new FrameData(data, mat.Width, mat.Height, 0);
 
         using var det = CreateDetector();
-        using var ocr = new OcrRecognizer();
+        var ocr = TestOcr.Shared;
         var dets = det.Detect(frame);
         var ocrRes = TestOcr.Run(ocr, frame);
 

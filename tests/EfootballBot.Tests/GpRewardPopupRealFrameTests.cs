@@ -29,7 +29,7 @@ public class GpRewardPopupRealFrameTests
             Path.Combine(AppContext.BaseDirectory, "models", "yolo", "yolo26n.onnx"),
             Path.Combine(AppContext.BaseDirectory, "models", "yolo", "classes.txt"),
             new OnnxSessionFactory("CPU"));
-        using var ocr = new OcrRecognizer();
+        var ocr = TestOcr.Shared;
 
         string img = Path.Combine(TestDir, "TestData", "myleague_gp_reward_popup.png");
         using var mat = Cv2.ImRead(img, ImreadModes.Color);

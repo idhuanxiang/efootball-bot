@@ -32,7 +32,7 @@ public class SwapCalibrationDiagnostics
     public async Task Dump_ReadMaxedDetailFrames()
     {
         // 用户 2026-10-25 午后：Zico 7/7、Salah 22/22 满级未识别——直接对截图跑读取器
-        using var ocrEngine = new OcrRecognizer();
+        var ocrEngine = TestOcr.Shared;
         foreach (var file in new[] { "detail_zico_74_7of7.png", "detail_salah_22of22.png", "detail_zico_7of7.png" })
         {
             var frame = LoadFrame(file);
@@ -82,7 +82,7 @@ public class SwapCalibrationDiagnostics
         foreach (var file in new[] { "bench_dark_cards.png", "bench_second_entry.png" })
         {
             var frame = LoadFrame(file);
-            using var ocr = new OcrRecognizer();
+            var ocr = TestOcr.Shared;
             var res = TestOcr.Run(ocr, frame);
             var words = res.Words.Where(w => w.CenterY is > 0.28 and < 0.345 && w.CenterX is > 0.08 and < 0.68)
                 .OrderBy(w => w.CenterX).ToList();
@@ -111,7 +111,7 @@ public class SwapCalibrationDiagnostics
         foreach (var file in new[] { "detail_zico_7of7.png", "read_fail_110427.png" })
         {
             var frame = LoadFrame(file);
-            using var ocr = new OcrRecognizer();
+            var ocr = TestOcr.Shared;
             var res = TestOcr.Run(ocr, frame);
             var screen = MaxLevelSwapBrain.Classify(res);
             _out.WriteLine($"== {file}: class={screen} words={res.Words.Count}");
@@ -129,7 +129,7 @@ public class SwapCalibrationDiagnostics
             "read_fail_110447.png", "read_fail_110454.png", "read_fail_110500.png" })
         {
             var frame = LoadFrame(file);
-            using var ocr = new OcrRecognizer();
+            var ocr = TestOcr.Shared;
             var res = TestOcr.Run(ocr, frame);
             var (pair, pts) = MaxLevelSwapBrain.ReadParts(res);
             var lvText = MaxLevelSwapBrain.ReadLevelText(res);

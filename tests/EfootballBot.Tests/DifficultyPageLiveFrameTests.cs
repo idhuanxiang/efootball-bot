@@ -30,7 +30,7 @@ public class DifficultyPageLiveFrameTests
     public void CheckedDifficulty_NarrowWindow_ReadsLegendNotFocusedRow(string file)
     {
         var frame = LoadFrame(file);
-        using var ocr = new OcrRecognizer();
+        var ocr = TestOcr.Shared;
         var ocrRes = TestOcr.Run(ocr, frame);
 
         // 两张帧蓝勾都在传奇、光标都在新手（用户备注：光标在新手上）——窄窗必须读出传奇
@@ -71,7 +71,7 @@ public class DifficultyPageLiveFrameTests
         // 手动实截与后台停靠捕获存在几何差异（3.1.0.4 已知疑点）：此处只 dump 窄窗读数
         // 供对照，不作断言——生产判定只见实机捕获帧，以上两帧锁回归。
         var frame = LoadFrame(file);
-        using var ocr = new OcrRecognizer();
+        var ocr = TestOcr.Shared;
         var ocrRes = TestOcr.Run(ocr, frame);
         _out.WriteLine($"{file}: DetectCheckedDifficulty={MyLeagueBrain.DetectCheckedDifficulty(frame, ocrRes) ?? "null"}, " +
                        $"DetectSelectedDifficulty={MyLeagueBrain.DetectSelectedDifficulty(frame, ocrRes) ?? "null"}");

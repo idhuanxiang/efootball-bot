@@ -166,7 +166,7 @@ public class PopupBrainTests
         if (!File.Exists(path)) { _out.WriteLine("popup_inbox_ok_1109.png missing, skip"); return; }
         var data = TestFrameLoader.LoadPngBgra(path, out int w, out int h);
         var frame = new FrameData(data, w, h, 0);
-        using var ocrEngine = new OcrRecognizer();
+        var ocrEngine = TestOcr.Shared;
         var ocr = TestOcr.Run(ocrEngine, frame);
 
         var buttons = PopupBrain.FindButtons(frame, ocr);
@@ -356,7 +356,7 @@ public class PopupBrainTests
         Assert.True(PopupBrain.IsReconnectDialog(frame, OcrResult.Empty),
             "黑底 + 中央浅色面板的实机重连帧必须被识别");
 
-        using var ocrEngine = new OcrRecognizer();
+        var ocrEngine = TestOcr.Shared;
         var ocr = TestOcr.Run(ocrEngine, frame);
         _out.WriteLine("ocr: " + ocr.JoinedText);
         var action = PopupBrain.DecideReconnect(frame, ocr, out var note);
@@ -541,7 +541,7 @@ public class PopupBrainTests
         var data = TestFrameLoader.LoadPngBgra(path, out int w, out int h);
         var frame = new FrameData(data, w, h, 0);
 
-        using var ocrEngine = new OcrRecognizer();
+        var ocrEngine = TestOcr.Shared;
         var ocr = TestOcr.Run(ocrEngine, frame);
         _out.WriteLine($"ocr words={ocr.Words.Count}: " + ocr.JoinedText);
         Assert.True(ocr.Words.Count > PopupBrain.StructuralMaxOcrWords,

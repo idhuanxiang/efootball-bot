@@ -34,7 +34,7 @@ public class SharedClassifyRegressionTests
         var data = new byte[(int)(bgra.Total() * bgra.ElemSize())];
         System.Runtime.InteropServices.Marshal.Copy(bgra.Data, data, 0, data.Length);
         var frame = new FrameData(data, mat.Width, mat.Height, 0);
-        using var recognizer = new OcrRecognizer();
+        var recognizer = TestOcr.Shared;
         var ocr = TestOcr.Run(recognizer, frame);
         using var det = new YoloDetector(
             Path.Combine(AppContext.BaseDirectory, "models", "yolo", "yolo26n.onnx"),

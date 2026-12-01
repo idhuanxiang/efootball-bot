@@ -45,7 +45,7 @@ public class TeamEffortRealFrameTests
     public void Dump_TeamEffort_Frames()
     {
         using var det = NewDetector();
-        using var ocr = new OcrRecognizer();
+        var ocr = TestOcr.Shared;
 
         foreach (var name in Frames)
         {
@@ -89,7 +89,7 @@ public class TeamEffortRealFrameTests
     public void Classify_TeamEffort_Frames_Asserted()
     {
         using var det = NewDetector();
-        using var ocr = new OcrRecognizer();
+        var ocr = TestOcr.Shared;
 
         var expected = new (string Name, WkScreen Screen)[]
         {
@@ -150,7 +150,7 @@ public class TeamEffortRealFrameTests
         if (!File.Exists(path)) return;
         var data = TestFrameLoader.LoadPngBgra(path, out int w, out int h);
         var frame = new FrameData(data, w, h, 0);
-        using var ocr = new OcrRecognizer();
+        var ocr = TestOcr.Shared;
         var ocrRes = TestOcr.Run(ocr, frame);
         var buttons = PopupBrain.FindButtons(frame, ocrRes);
         Assert.Single(buttons);
@@ -173,7 +173,7 @@ public class TeamEffortRealFrameTests
         // 用户规则：回到活动页先看底栏「Y 比赛计划」右上角有没有红色叹号，有就得先进 Y 修阵容。
         // 红点帧必须命中；红点消失帧（可开赛）与入场弹窗帧必须不命中——误判会在干净主页上
         // 反复进比赛计划，把开赛拖成零场次。
-        using var ocr = new OcrRecognizer();
+        var ocr = TestOcr.Shared;
         var (badgeFrame, badgeOcr) = Load("weekly_teameffort_plan_badge.png", ocr);
         Assert.True(WeeklyBrain.DetectPlanBadge(badgeFrame, badgeOcr));
 
@@ -189,7 +189,7 @@ public class TeamEffortRealFrameTests
     {
         // 比赛计划编辑页：光标在「自动配置球员」行时该行是白底圆角块（可 A 下一步）；
         // 光标在阵容板上时侧边栏没有白底行（必须先左移归位，不能盲按下移）。
-        using var ocr = new OcrRecognizer();
+        var ocr = TestOcr.Shared;
         var (autoFrame, autoOcr) = Load("weekly_teameffort_autoconfig.png", ocr);
         Assert.Equal("自动配置球员", WeeklyBrain.DetectFocusedSidebarItem(autoFrame, autoOcr));
 
@@ -202,7 +202,7 @@ public class TeamEffortRealFrameTests
     public void CannotPlayPopup_SingleOk_PressConfirm()
     {
         // 赛后「无法进行比赛 / OK」：单键弹窗 → 直接 A 继续（用户规则），不按方向键
-        using var ocr = new OcrRecognizer();
+        var ocr = TestOcr.Shared;
         var (frame, ocrRes) = Load("weekly_teameffort_cannot_play.png", ocr);
         Assert.True(WeeklyBrain.IsMatchPlanInvalidPopup(ocrRes));
         var buttons = PopupBrain.FindButtons(frame, ocrRes);

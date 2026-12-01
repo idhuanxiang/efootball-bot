@@ -129,7 +129,7 @@ public class InputLivenessWatermarkTests
         var data = TestFrameLoader.LoadPngBgra(
             Path.Combine(TestDir, "cnmatch", "cn_input_dead_load_20261120.jpg"), out int w, out int h);
         var frame = new FrameData(data, w, h, 0);
-        using var ocrEngine = new OcrRecognizer(OcrEngineKind.SimdPaddle, preferInt8: false);
+        var ocrEngine = TestOcr.Shared;
         var res = TestOcr.Run(ocrEngine, frame);
         string words = string.Join(" | ", res.Words.Select(x => x.NormText));
         bool watermark = InputLivenessProbe.IsWatermarkPage(res);

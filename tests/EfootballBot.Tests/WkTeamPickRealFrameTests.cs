@@ -37,7 +37,7 @@ public class WkTeamPickRealFrameTests
             Path.Combine(AppContext.BaseDirectory, "models", "yolo", "yolo26n.onnx"),
             Path.Combine(AppContext.BaseDirectory, "models", "yolo", "classes.txt"),
             new OnnxSessionFactory("CPU"));
-        using var ocr = new OcrRecognizer();
+        var ocr = TestOcr.Shared;
 
         var dets = det.Detect(frame);
         var ocrRes = TestOcr.Run(ocr, frame);
@@ -62,7 +62,7 @@ public class WkTeamPickRealFrameTests
 
         var data = TestFrameLoader.LoadPngBgra(path, out int w, out int h);
         var frame = new FrameData(data, w, h, 0);
-        using var ocr = new OcrRecognizer();
+        var ocr = TestOcr.Shared;
         var ocrRes = TestOcr.Run(ocr, frame);
         var dets = new[]
         {

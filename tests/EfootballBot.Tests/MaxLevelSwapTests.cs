@@ -334,7 +334,7 @@ public class MaxLevelSwapTests
     [Fact]
     public void RealSortPopup_OcrClassifySort()
     {
-        using var ocr = new OcrRecognizer();
+        var ocr = TestOcr.Shared;
         foreach (var f in new[] { "sort_arrow_down.png", "sort_arrow_up.png" })
             Assert.Equal(SwapScreen.Sort, MaxLevelSwapBrain.Classify(TestOcr.Run(ocr, LoadFrame(f))));
     }
@@ -949,7 +949,7 @@ public class MaxLevelSwapTests
         // ContainsJoined("战术") 误命中 → 详情页判成站位页 → Y 重按死循环。
         // 修复后：详情页判 Detail；侧栏式站位页（整词「战术」）仍判 Lineup
         var frame = LoadFrame("detail_zico_7of7.png");
-        using var ocr = new OcrRecognizer();
+        var ocr = TestOcr.Shared;
         var res = TestOcr.Run(ocr, frame);
         Assert.Equal(SwapScreen.Detail, MaxLevelSwapBrain.Classify(res));
 

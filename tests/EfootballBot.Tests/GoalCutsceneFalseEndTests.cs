@@ -142,7 +142,7 @@ public class GoalCutsceneFalseEndTests
     public void 实机比赛帧_带球场标志仍判比赛中()
     {
         var frame = LoadFrame("inmatch_user_1.png");
-        using var ocr = new OcrRecognizer(OcrEngineKind.SimdPaddle, preferInt8: false);
+        var ocr = TestOcr.Shared;
         var res = TestOcr.Run(ocr, frame);
         bool pitch = ScreenProbe.LooksLikePitch(frame);
         var ml = MatchBrain.Classify(Array.Empty<Core.Vision.Yolo.YoloDetection>(), res, pitchLike: pitch);

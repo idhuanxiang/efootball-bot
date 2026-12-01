@@ -99,7 +99,7 @@ public class WeeklyIntroFocusTests
             ("weekly_intro_national_teams_1109.png", WeeklyBrain.WkIntroFocus.Detail),
         };
 
-        using var ocr = new OcrRecognizer();
+        var ocr = TestOcr.Shared;
         foreach (var (name, want) in expected)
         {
             var path = Path.Combine(WeeklyDir, name);
@@ -125,7 +125,7 @@ public class WeeklyIntroFocusTests
         if (!File.Exists(path)) return;
         var data = TestFrameLoader.LoadPngBgra(path, out int w, out int h);
         var frame = new FrameData(data, w, h, 0);
-        using var ocr = new OcrRecognizer();
+        var ocr = TestOcr.Shared;
         var res = TestOcr.Run(ocr, frame);
         var screen = WeeklyBrain.Classify(Array.Empty<EfootballBot.Core.Vision.Yolo.YoloDetection>(), res);
         _out.WriteLine($"weekly_intro_national_teams_1109: {screen}");

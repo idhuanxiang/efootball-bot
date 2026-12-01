@@ -18,7 +18,7 @@ public class ItemPageInUseAnalysisTests
     [Fact]
     public void Analyze_InUse_Rows()
     {
-        using var ocr = new OcrRecognizer();
+        var ocr = TestOcr.Shared;
         foreach (var name in new[] { "itempage_inuse_1.png", "itempage_inuse_2.png" })
         {
             string img = Path.Combine(TestDir, "TestData", name);
