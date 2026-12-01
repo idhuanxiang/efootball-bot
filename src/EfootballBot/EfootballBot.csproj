@@ -27,7 +27,7 @@
     <ApplicationIcon>app.ico</ApplicationIcon>
     <!-- 测试版版本号按 4 段测试版约定（未发版，仅本地构建）；正式版按 x.y 递增 -->
     <Version Condition="'$(ChildSessionBeta)' != 'true'">1.1.0</Version>
-    <Version Condition="'$(ChildSessionBeta)' == 'true'">1.1.0.5</Version>
+    <Version Condition="'$(ChildSessionBeta)' == 'true'">1.1.0.6</Version>
     <DefineConstants Condition="'$(ChildSessionBeta)' == 'true'">$(DefineConstants);CHILD_SESSION_BETA</DefineConstants>
     <Product>eFootball 挂机助手</Product>
     <Company>Henry</Company>
@@ -35,6 +35,9 @@
     <InvariantGlobalization>false</InvariantGlobalization>
     <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- 只保留简体中文（zh-Hans）卫星资源：WPF / 框架自带的 cs/de/fr/ja/zh-Hant 等
+         本地化资源程序集不再随包发布，单文件 exe 可小几 MB。界面语言本来就只有中文。 -->
+    <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>
   </PropertyGroup>
 
   <!-- 默认发布形态：单个自包含 exe（方便携带）；模型与原生库内嵌、首启自解压到 %TEMP%。
@@ -114,8 +117,9 @@
   <ItemGroup>
     <!-- PP-OCRv6-small 多语言识别模型（简繁英日，约 35MB）。
          默认：单文件发布时随 IncludeAllContentForSelfExtract 内嵌进 exe（一个文件拷走就能用）。
-         瘦身发布：dotnet publish ... -p:ExternalModels=true → models 输出为 exe 同级的 models\
-         目录，exe 约小 30MB；运行时按需从 R2 下载（见 ModelPack）。 -->
+         瘦身发布：dotnet publish ... -p:ExternalModels=true → models 不再进 exe，
+         首次开始挂机时从 R2 下载模型包（约 30MB，GitHub Release 资产兜底，见 ModelPack）；
+         CI 发版即走这条，exe 少约 36MB。离线用户也可从 Release 下载 ppocr-v6.zip 解压到 exe 旁。 -->
     <Content Include="models\**\*.*">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
@@ -162,9 +166,12 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- 内置 ViGEmBus 1.22.0 官方三架构安装器（离线安装，Advanced Installer 打包）：
-         DriverPayload 释放 + SHA256 校验 + DriverInstaller 静默安装，用户机器无需手动装驱动 -->
-    <EmbeddedResource Include="..\..\assets\ViGEmBusSetup.exe">
+    <!-- ViGEmBus 1.22.0 官方三架构安装器（Advanced Installer 打包）：
+         DriverPayload 释放/下载 + SHA256 校验 + DriverInstaller 静默安装。
+         默认内嵌进 exe（离线也能一键装驱动）；CI 用 -p:ExternalDriver=true 发布时改为
+         点「安装驱动」时从 R2 下载 6MB 安装器，exe 相应变小（SHA256 校验仍在）。 -->
+    <EmbeddedResource Include="..\..\assets\ViGEmBusSetup.exe"
+                      Condition="'$(ExternalDriver)' != 'true'">
       <LogicalName>EfootballBot.ViGEmBusSetup.exe</LogicalName>
     </EmbeddedResource>
   </ItemGroup>
