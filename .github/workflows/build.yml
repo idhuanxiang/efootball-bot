@@ -361,6 +361,35 @@ jobs:
             -Body ($payload | ConvertTo-Json) -ContentType 'application/json' | Out-Null
           Write-Host "Raw manifest published: $path ($manifest)"
 
+      - name: Sync legal doc date & version
+        if: steps.meta.outputs.prerelease == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $ver = '${{ github.ref_name }}'.TrimStart('v')
+          $today = [DateTimeOffset]::UtcNow.ToOffset([TimeSpan]::FromHours(8)).ToString('yyyy-MM-dd')
+          $hdr = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
+          foreach ($f in @('LICENSE', 'DISCLAIMER.md', 'src/EfootballBot/Views/LegalPage.xaml')) {
+            try {
+              $api = "$env:GITHUB_API_URL/repos/${{ github.repository }}/contents/$f"
+              $res = Invoke-RestMethod -TimeoutSec 30 -Headers $hdr "${api}?ref=main"
+              $rawBytes = [Convert]::FromBase64String(($res.content -replace '\s', ''))
+              $text = [System.Text.Encoding]::UTF8.GetString($rawBytes)
+              $updated = [regex]::Replace($text, '最后更新：\d{4}-\d{2}-\d{2}', "最后更新：$today")
+              $updated = [regex]::Replace($updated, '适用版本：v[^\r\n\s]+', "适用版本：v$ver")
+              if ($updated -ne $text) {
+                $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($updated))
+                $body = @{ message = "chore(docs): update legal date & version for v$ver [skip ci]"; content = $b64; sha = $res.sha; branch = 'main' } | ConvertTo-Json
+                Invoke-RestMethod -TimeoutSec 30 -Method Put -Headers $hdr -Uri $api -Body $body -ContentType 'application/json; charset=utf-8' | Out-Null
+                Write-Host "Updated legal doc: $f ($today / v$ver)"
+              }
+            } catch {
+              Write-Host "Sync legal doc skipped for ${f}: $_"
+            }
+          }
+
       # ---- 国内直连主源（Cloudflare R2：免费 10GB、流量免费、免实名，r2.dev 公开桶）----
       # 前提（一次性）：Cloudflare → R2 建桶并启用 r2.dev 公开访问 → 创建 API Token
       # （Object Read & Write），仓库 Secrets：R2_ACCOUNT_ID / R2_ACCESS_KEY_ID /
