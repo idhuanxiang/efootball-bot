@@ -178,7 +178,62 @@ public static class Updater
     /// <summary>可选 GitHub Token（从环境变量 GITHUB_TOKEN 读取），用于提高 API 限流上限。</summary>
     private static string? GithubToken => Environment.GetEnvironmentVariable("GITHUB_TOKEN");
 
-    /// <summary>检查最新版本：主源清单优先、GitHub API 兜底（带 30 分钟缓存）。</summary>
+    private static readonly string[] TrustedRawCdnTemplates =
+    {
+        "https://fastly.jsdelivr.net/gh/idhuanxiang/efootball-bot@main/update/{0}",
+        "https://gcore.jsdelivr.net/gh/idhuanxiang/efootball-bot@main/update/{0}",
+        "https://cdn.jsdelivr.net/gh/idhuanxiang/efootball-bot@main/update/{0}",
+    };
+
+    internal sealed record FallbackManifestCandidate(
+        string Source,
+        bool IsTrustedCdn,
+        Version Version,
+        long Size,
+        string? Sha256,
+        string? File);
+
+    private static bool IsValidSha256Hex(string? sha)
+    {
+        if (string.IsNullOrWhiteSpace(sha) || sha.Trim().Length != 64) return false;
+        foreach (char c in sha.Trim())
+        {
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+                return false;
+        }
+        return true;
+    }
+
+    internal static FallbackManifestCandidate? SelectFallbackManifest(
+        IReadOnlyList<FallbackManifestCandidate> candidates)
+    {
+        if (candidates.Count == 0) return null;
+
+        FallbackManifestCandidate? best = null;
+        var groups = candidates
+            .Where(c => IsValidSha256Hex(c.Sha256))
+            .GroupBy(c => (
+                Major: Math.Max(c.Version.Major, 0),
+                Minor: Math.Max(c.Version.Minor, 0),
+                Build: Math.Max(c.Version.Build, 0),
+                Revision: Math.Max(c.Version.Revision, 0),
+                Sha: c.Sha256!.Trim().ToLowerInvariant()));
+
+        foreach (var g in groups)
+        {
+            bool trusted = g.Any(c => c.IsTrustedCdn)
+                || g.Select(c => c.Source).Distinct(StringComparer.OrdinalIgnoreCase).Count() >= 2;
+            if (!trusted) continue;
+
+            var pick = g.FirstOrDefault(c => c.IsTrustedCdn) ?? g.First();
+            if (best is null || CompareVersion(pick.Version, best.Version) > 0)
+                best = pick;
+        }
+
+        return best;
+    }
+
+    /// <summary>检查最新版本：主源与 Raw 直连并发优先，均不可达时并发走 jsDelivr CDN 与多镜像共识，最后 GitHub API 兜底。</summary>
     /// <param name="force">true 时跳过缓存（手动检查时用）。</param>
     public static async Task<UpdateResult> CheckAsync(string? repository = null, bool includePrerelease = false, bool force = false)
     {
@@ -187,108 +242,156 @@ public static class Updater
         if (!force && _cachedResult is not null && _cacheKey == key && DateTime.Now - _cacheTime < CacheTtl)
             return _cachedResult;
 
-        // 主源有新版本就以它为准；主源未配置 / 不可达 / 清单损坏时才回退后面几路。
-        var primary = await CheckPrimaryAsync(includePrerelease);
-        if (primary is { IsAvailable: true })
-            return Cache(primary, key);
+        var errors = new List<string>();
+        var primaryTask = CheckPrimaryAsync(includePrerelease, errors);
+        var rawTask = CheckRawDirectAsync(includePrerelease, errors);
+        await Task.WhenAll(primaryTask, rawTask).ConfigureAwait(false);
 
-        // GitHub Raw 清单（2026-11-26）：与 api.github.com 不同域，不受 60 次/小时限流；
-        // 国内可直连、失败还有 ghfast.top 镜像兜底。优先于 GitHub API。
-        // ★主源报「已是最新」也必须走这里：发版时 Raw 清单早于 R2 二进制提交，R2 上传失败
-        // 或 secrets 被撤销后桶里残留旧清单，无条件短路主源会把 GitHub 上的新版本吞掉。
-        // 只有 Raw 明确带回一个更高版本才推翻主源的「已是最新」；Raw 拿不到时沿用主源结论，
-        // 这样 GitHub 连不上的用户也不会看到「无法连接更新源」。
-        var raw = await CheckRawAsync(includePrerelease);
+        var primary = primaryTask.Result;
+        var raw = rawTask.Result;
+
+        if (primary is { IsAvailable: true } && raw is { IsAvailable: true })
+            return Cache(CompareVersion(raw.Info!.Version, primary.Info!.Version) >= 0 ? raw : primary, key);
         if (raw is { IsAvailable: true })
             return Cache(raw, key);
+        if (primary is { IsAvailable: true })
+            return Cache(primary, key);
         if (raw is { UpToDate: true })
             return Cache(raw, key);
         if (primary is { UpToDate: true })
             return Cache(primary, key);
 
-        var github = await CheckGitHubAsync(repository, includePrerelease);
+        // 主源 R2 与 Raw 直连均不可达（常见于国内裸网）：并发探测可信 jsDelivr CDN 与多镜像共识清单
+        var fallback = await CheckRawFallbackAsync(includePrerelease, errors).ConfigureAwait(false);
+        if (fallback is not null)
+            return Cache(fallback, key);
+
+        var github = await CheckGitHubAsync(repository, includePrerelease).ConfigureAwait(false);
         if (!github.IsError)
             return Cache(github, key);
 
-        return UpdateResult.Error("无法连接更新源（主源/Raw 清单与 GitHub 均失败），请检查网络后重试");
+        if (!string.IsNullOrWhiteSpace(github.Message))
+            errors.Add($"GitHub: {github.Message}");
+        string summary = errors.Count > 0 ? string.Join("；", errors.Take(4)) : "全部通道超时或不可达";
+        UpdateApplier.Log($"更新检查全部失败：{summary}");
+        return UpdateResult.Error($"无法连接更新源（{summary}），请检查网络后重试");
     }
 
-    /// <summary>
-    /// GitHub Raw 清单检查（2026-11-26，替代 api.github.com 匿名限流的首选通道）：
-    /// 读仓库内 update/latest.json（CI 发版时写入），raw.githubusercontent.com 无限流、国内可直连。
-    /// 网络失败时按 镜像前缀 → raw 直连 顺序重试；清单不存在/损坏返回 null 交 GitHub 兜底。
-    /// </summary>
-    private static async Task<UpdateResult?> CheckRawAsync(bool includePrerelease)
+    private static async Task<R2Manifest?> FetchManifestAsync(string url, TimeSpan timeout)
+    {
+        using var http = new HttpClient { Timeout = timeout };
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("EfootballBot");
+        return await http.GetFromJsonAsync<R2Manifest>(url, JsonOpts).ConfigureAwait(false);
+    }
+
+    /// <summary>GitHub Raw 直连清单检查（8 秒超时）。</summary>
+    private static async Task<UpdateResult?> CheckRawDirectAsync(bool includePrerelease, List<string> errors)
     {
         string name = includePrerelease ? "latest-pre.json" : "latest.json";
-        string direct = $"{RawManifestBaseUrl}/{name}";
-        // 清单决定版本与 SHA256，只能走直连可信源；第三方镜像不得参与（否则镜像可同时伪造 exe 与哈希）。
-        // 直连不可达时返回 null，由主源 R2 / GitHub API 兜底。
-        var urls = new List<string> { direct };
-        bool sawSameVersionFromMirror = false;
-        foreach (string url in urls)
-        {
-            try
-            {
-                using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(12) };
-                http.DefaultRequestHeaders.UserAgent.ParseAdd("EfootballBot");
-                var m = await http.GetFromJsonAsync<R2Manifest>(url, JsonOpts);
-                if (m?.Version is null || !TryParseVersion(m.Version, out var remoteVer)) continue;
-                // 第三方反代镜像可能缓存旧版 latest.json：只有直连确认版本相等才立即判「已是最新」，
-                // 镜像返回同版本时记下标记并继续校验直连源，避免漏报新版本。
-                if (CompareVersion(remoteVer, CurrentVersion) == 0)
-                {
-                    if (string.Equals(url, direct, StringComparison.Ordinal))
-                        return UpdateResult.AlreadyLatest($"已是最新版本 v{FormatVersion(CurrentVersion)}");
-                    sawSameVersionFromMirror = true;
-                    continue;
-                }
-                if (CompareVersion(remoteVer, CurrentVersion) < 0) continue;
-                return UpdateResult.Available(remoteVer, $"v{remoteVer}",
-                    BuildDownloadUrls(remoteVer, ResolveManifestFileName(m.File), githubFileName: "EfootballBot.exe"),
-                    m.Size, null, singleExecutable: true,
-                    expectedSha256: string.IsNullOrWhiteSpace(m.Sha256) ? null : m.Sha256.ToLowerInvariant());
-            }
-            catch
-            {
-                continue; // 该通道不通，试下一个
-            }
-        }
-        if (sawSameVersionFromMirror)
-            return UpdateResult.AlreadyLatest($"已是最新版本 v{FormatVersion(CurrentVersion)}");
-        return null;
-    }
-
-    /// <summary>主源检查：读桶内版本清单（匿名、无 API 限流、不用翻墙）。清单能读到就给出
-    /// 结论（有新版本 / 已是最新）；只有「未配置、不可达、清单损坏」才返回 null 交 GitHub 兜底。
-    /// 已是最新也返回结论，是为了让配了主源的机器彻底不依赖 GitHub——发版时 CI 会同时更新
-    /// 两份清单，上传失败会让 release job 直接失败，不会静默停留在旧版本。</summary>
-    private static async Task<UpdateResult?> CheckPrimaryAsync(bool includePrerelease)
-    {
-        if (string.IsNullOrEmpty(PrimaryBaseUrl)) return null;
+        string url = $"{RawManifestBaseUrl}/{name}";
         try
         {
-            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
-            http.DefaultRequestHeaders.UserAgent.ParseAdd("EfootballBot");
-            string manifestName = includePrerelease ? "latest-pre.json" : "latest.json";
-            var m = await http.GetFromJsonAsync<R2Manifest>(
-                $"{PrimaryBaseUrl}/{manifestName}", JsonOpts);
+            var m = await FetchManifestAsync(url, TimeSpan.FromSeconds(8)).ConfigureAwait(false);
             if (m?.Version is null || !TryParseVersion(m.Version, out var remoteVer)) return null;
-            // 清单版本落后本机 → 不可信（桶漏传/旧清单），交兜底源，不误报"已是最新"（审查修复①）
             if (CompareVersion(remoteVer, CurrentVersion) == 0)
                 return UpdateResult.AlreadyLatest($"已是最新版本 v{FormatVersion(CurrentVersion)}");
             if (CompareVersion(remoteVer, CurrentVersion) < 0) return null;
-
-            // 清单自带文件名（带版本号）时按它下；老清单没有该字段则用固定名。远端清单是
-            // 不可信输入，文件名先过一遍净化，拼不出桶外路径。
             return UpdateResult.Available(remoteVer, $"v{remoteVer}",
                 BuildDownloadUrls(remoteVer, ResolveManifestFileName(m.File), githubFileName: "EfootballBot.exe"),
                 m.Size, null, singleExecutable: true,
                 expectedSha256: string.IsNullOrWhiteSpace(m.Sha256) ? null : m.Sha256.ToLowerInvariant());
         }
-        catch
+        catch (Exception ex)
         {
-            return null; // 主源不可达/清单损坏：回退 GitHub，不打扰用户
+            string msg = $"Raw直连失败({ex.GetType().Name})";
+            lock (errors) errors.Add(msg);
+            UpdateApplier.Log($"更新检查：{msg} - {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>国内裸网兜底：并发探测 jsDelivr CDN 与多镜像前缀，通过可信 CDN 或 ≥2 镜像哈希共识防篡改。</summary>
+    private static async Task<UpdateResult?> CheckRawFallbackAsync(bool includePrerelease, List<string> errors)
+    {
+        string name = includePrerelease ? "latest-pre.json" : "latest.json";
+        string direct = $"{RawManifestBaseUrl}/{name}";
+
+        var probes = new List<(string Url, string Source, bool IsTrustedCdn)>();
+        foreach (string tpl in TrustedRawCdnTemplates)
+        {
+            string url = string.Format(tpl, name);
+            string host = Uri.TryCreate(url, UriKind.Absolute, out var u) ? u.Host : url;
+            probes.Add((url, host, true));
+        }
+        foreach (string prefix in FastGithubKernel.MirrorPrefixes)
+        {
+            string p = prefix.EndsWith('/') ? prefix : prefix + "/";
+            string url = p + direct;
+            string host = Uri.TryCreate(p, UriKind.Absolute, out var u) ? u.Host : p;
+            probes.Add((url, host, false));
+        }
+
+        var tasks = probes.Select(async p =>
+        {
+            try
+            {
+                var m = await FetchManifestAsync(p.Url, TimeSpan.FromSeconds(8)).ConfigureAwait(false);
+                if (m?.Version is null || !TryParseVersion(m.Version, out var ver)) return null;
+                return new FallbackManifestCandidate(p.Source, p.IsTrustedCdn, ver, m.Size, m.Sha256, m.File);
+            }
+            catch
+            {
+                return null;
+            }
+        }).ToArray();
+
+        var results = await Task.WhenAll(tasks).ConfigureAwait(false);
+        var valid = results.Where(r => r is not null && CompareVersion(r.Version, CurrentVersion) >= 0)
+            .Cast<FallbackManifestCandidate>()
+            .ToList();
+
+        var picked = SelectFallbackManifest(valid);
+        if (picked is null)
+        {
+            lock (errors) errors.Add("CDN/镜像兜底未取得可信清单");
+            UpdateApplier.Log("更新检查：CDN/镜像兜底均未取得可信清单，回退 GitHub API");
+            return null;
+        }
+
+        UpdateApplier.Log($"更新检查命中兜底通道：{picked.Source} (v{FormatVersion(picked.Version)})");
+        if (CompareVersion(picked.Version, CurrentVersion) == 0)
+            return UpdateResult.AlreadyLatest($"已是最新版本 v{FormatVersion(CurrentVersion)}");
+
+        return UpdateResult.Available(picked.Version, $"v{picked.Version}",
+            BuildDownloadUrls(picked.Version, ResolveManifestFileName(picked.File), githubFileName: "EfootballBot.exe"),
+            picked.Size, null, singleExecutable: true,
+            expectedSha256: picked.Sha256!.Trim().ToLowerInvariant());
+    }
+
+    /// <summary>主源检查：读桶内版本清单（8 秒超时）。</summary>
+    private static async Task<UpdateResult?> CheckPrimaryAsync(bool includePrerelease, List<string> errors)
+    {
+        if (string.IsNullOrEmpty(PrimaryBaseUrl)) return null;
+        try
+        {
+            string manifestName = includePrerelease ? "latest-pre.json" : "latest.json";
+            var m = await FetchManifestAsync($"{PrimaryBaseUrl}/{manifestName}", TimeSpan.FromSeconds(8)).ConfigureAwait(false);
+            if (m?.Version is null || !TryParseVersion(m.Version, out var remoteVer)) return null;
+            if (CompareVersion(remoteVer, CurrentVersion) == 0)
+                return UpdateResult.AlreadyLatest($"已是最新版本 v{FormatVersion(CurrentVersion)}");
+            if (CompareVersion(remoteVer, CurrentVersion) < 0) return null;
+
+            return UpdateResult.Available(remoteVer, $"v{remoteVer}",
+                BuildDownloadUrls(remoteVer, ResolveManifestFileName(m.File), githubFileName: "EfootballBot.exe"),
+                m.Size, null, singleExecutable: true,
+                expectedSha256: string.IsNullOrWhiteSpace(m.Sha256) ? null : m.Sha256.ToLowerInvariant());
+        }
+        catch (Exception ex)
+        {
+            string msg = $"主源R2失败({ex.GetType().Name})";
+            lock (errors) errors.Add(msg);
+            UpdateApplier.Log($"更新检查：{msg} - {ex.Message}");
+            return null;
         }
     }
 
@@ -299,7 +402,7 @@ public static class Updater
             return UpdateResult.Error("未配置 GitHub 仓库地址（格式：owner/repo）");
         try
         {
-            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(12) };
             var url = $"https://api.github.com/repos/{repository}/releases";
             http.DefaultRequestHeaders.UserAgent.ParseAdd("EfootballBot");
             if (!string.IsNullOrWhiteSpace(GithubToken))

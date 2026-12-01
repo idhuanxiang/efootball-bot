@@ -104,7 +104,16 @@ public partial class MainWindow
         // 单选框只作为视觉状态，内容可见性由这里统一决定。
         ShowByTag(target);
 
-        if (FindName(target) is not RadioButton src) return;
+        RadioButton? src = target switch
+        {
+            "RbPreMatch" => RbPreMatch,
+            "RbMyLeague" => RbMyLeague,
+            "RbWeekly" => RbWeekly,
+            "RbAiLadder" => RbAiLadder,
+            "RbStud" => RbStud,
+            _ => FindName(target) as RadioButton,
+        };
+        if (src is null) return;
         if (src.IsChecked == true)
         {
             // 目标页签本来就是选中态（默认页）：先复位再置位，强制触发一次 Checked，
@@ -253,6 +262,7 @@ public partial class MainWindow
         Sync(SubRbWeekly, RbWeekly);
         Sync(SubRbAiLadder, RbAiLadder);
         Sync(SubRbStud, RbStud);
+        SwitchIntlModule();
         // SubRbSetImportant/Display/Input/Daily 均为 Collapsed 兼容占位项，不再同步，
         // 避免从其他一级页签切回设置时把 RbSetImportant（恒 true）顶掉用户选中的可见设置页签。
         // 开发者选项已独立成左栏入口，不再参与三级菜单同步

@@ -55,4 +55,55 @@ public class UpdaterVersionTests
     public void RawManifestBaseUrl_指向本仓库main分支()
         => Assert.Equal("https://raw.githubusercontent.com/idhuanxiang/efootball-bot/main/update",
             Updater.RawManifestBaseUrl);
+
+    [Fact]
+    public void SelectFallbackManifest_TrustedCdnSingleCandidate_IsAccepted()
+    {
+        const string sha = "161bd4183c22deb32149de8b6c1baecce7dcdc6e277b0f05d942637e927e4fb2";
+        var picked = Updater.SelectFallbackManifest(new[]
+        {
+            new Updater.FallbackManifestCandidate("cdn.jsdelivr.net", true, new Version(1, 1, 2), 129004049, sha, "EfootballBot-1.1.2.exe"),
+        });
+        Assert.NotNull(picked);
+        Assert.Equal("cdn.jsdelivr.net", picked!.Source);
+    }
+
+    [Fact]
+    public void SelectFallbackManifest_SingleUntrustedMirror_IsRejected()
+    {
+        const string sha = "161bd4183c22deb32149de8b6c1baecce7dcdc6e277b0f05d942637e927e4fb2";
+        var picked = Updater.SelectFallbackManifest(new[]
+        {
+            new Updater.FallbackManifestCandidate("ghfast.top", false, new Version(1, 1, 2), 129004049, sha, "EfootballBot-1.1.2.exe"),
+        });
+        Assert.Null(picked);
+    }
+
+    [Fact]
+    public void SelectFallbackManifest_TwoIndependentMirrorsSameHash_AreAccepted()
+    {
+        const string sha = "161bd4183c22deb32149de8b6c1baecce7dcdc6e277b0f05d942637e927e4fb2";
+        var picked = Updater.SelectFallbackManifest(new[]
+        {
+            new Updater.FallbackManifestCandidate("ghfast.top", false, new Version(1, 1, 2), 129004049, sha, "EfootballBot-1.1.2.exe"),
+            new Updater.FallbackManifestCandidate("ghproxy.net", false, new Version(1, 1, 2), 129004049, sha.ToUpperInvariant(), "EfootballBot-1.1.2.exe"),
+        });
+        Assert.NotNull(picked);
+        Assert.Equal(new Version(1, 1, 2), picked!.Version);
+    }
+
+    [Fact]
+    public void SelectFallbackManifest_TwoMirrorsNewerVersion_OverridesStaleCdn()
+    {
+        const string shaOld = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const string shaNew = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        var picked = Updater.SelectFallbackManifest(new[]
+        {
+            new Updater.FallbackManifestCandidate("cdn.jsdelivr.net", true, new Version(1, 1, 1), 128000000, shaOld, "EfootballBot-1.1.1.exe"),
+            new Updater.FallbackManifestCandidate("ghfast.top", false, new Version(1, 1, 2), 129004049, shaNew, "EfootballBot-1.1.2.exe"),
+            new Updater.FallbackManifestCandidate("gh-proxy.com", false, new Version(1, 1, 2), 129004049, shaNew, "EfootballBot-1.1.2.exe"),
+        });
+        Assert.NotNull(picked);
+        Assert.Equal(new Version(1, 1, 2), picked!.Version);
+    }
 }
