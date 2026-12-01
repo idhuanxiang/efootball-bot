@@ -349,7 +349,7 @@
                                     <ComboBoxItem Content="Rust sidecar（vision-svc，实验：更快但弱字）"/>
                                 </ComboBox>
                             </views:SettingRow>
-                            <views:SettingRow x:Name="PnlUnlimitedOcr" x:FieldModifier="internal" Label="服务地址" Margin="0,10,0,0" Visibility="Collapsed">
+                            <views:SettingRow x:Name="PnlUnlimitedOcr" x:FieldModifier="internal" Label="服务地址" Margin="0,10,0,0" HorizontalContentAlignment="Stretch" Visibility="Collapsed">
                                 <TextBox x:Name="TxtUnlimitedOcrEndpoint" x:FieldModifier="internal" VerticalAlignment="Center"
                                          ToolTip="OpenAI 兼容的 chat/completions 地址（vLLM / SGLang 官方默认 10000 端口）"/>
                             </views:SettingRow>

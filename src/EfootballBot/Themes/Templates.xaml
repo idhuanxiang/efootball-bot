@@ -253,17 +253,21 @@
     <!-- 设置页通用行：左标签 + 右控件（标签列默认 104px，10px 间距，垂直居中）。
          页面里直接写 <views:SettingRow Label="…">控件</views:SettingRow>，不再手抄这段布局。 -->
     <Style TargetType="{x:Type views:SettingRow}">
+        <Setter Property="HorizontalContentAlignment" Value="Left"/>
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="{x:Type views:SettingRow}">
                     <Grid>
                         <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="{TemplateBinding LabelWidth}"/>
+                            <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
                         <TextBlock Grid.Column="0" Text="{TemplateBinding Label}"
+                                   Width="{TemplateBinding LabelWidth}"
                                    Style="{StaticResource FieldLabel}" VerticalAlignment="Center"/>
-                        <ContentPresenter Grid.Column="1" Margin="10,0,0,0" VerticalAlignment="Center"/>
+                        <ContentPresenter Grid.Column="1" Margin="10,0,0,0"
+                                          HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                          VerticalAlignment="Center"/>
                     </Grid>
                 </ControlTemplate>
             </Setter.Value>
