@@ -830,7 +830,8 @@ public partial class MainWindow
         bool allPresent = targets.All(t => GameSettingsLocator.HasProxyDll(t.Dir));
         bool noErrorText = !result.Contains("失败", StringComparison.Ordinal)
             && !result.Contains("错误", StringComparison.Ordinal)
-            && !result.Contains("无法", StringComparison.Ordinal);
+            && !result.Contains("无法", StringComparison.Ordinal)
+            && !result.Contains("缺失", StringComparison.Ordinal);
 
         if (allPresent && noErrorText)
         {
@@ -1369,9 +1370,10 @@ public partial class MainWindow
             var result = await Task.Run(() => Updater.CheckAsync(includePrerelease: _cfg.Update.IncludePrerelease));
             if (result.IsAvailable && result.Info is not null)
             {
-                _pendingUpdate = result.Info;
                 Dispatcher.Invoke(() =>
                 {
+                    if (_updateInProgress || IsWindowClosing) return;
+                    _pendingUpdate = result.Info;
                     TxtUpdateStatus.Text = $"发现新版本 v{result.Info.Version}";
                     BtnApplyUpdate.IsEnabled = true;
                     ShowChangelog(result.Info.Body);

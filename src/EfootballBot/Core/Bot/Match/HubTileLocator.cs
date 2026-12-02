@@ -340,6 +340,7 @@ public static class HubTileLocator
         // 交叉验证：至少认出 3 个不同标签，才认为这帧的底部行读全了
         if (tiles.Select(t => t.Label).Distinct().Count() < 3) return null;
         tiles.Sort((a, b) => a.X.CompareTo(b.X));
+        if (tiles[0].X > 0.28) return null;
         int idx = tiles.FindIndex(t => t.Label == targetLabel);
         return idx >= 0 ? idx : null;
     }

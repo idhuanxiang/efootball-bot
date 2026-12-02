@@ -57,7 +57,8 @@ public partial class MainWindow
             catch (Exception ex)
             {
                 AppendLog($"预览启动失败：{ex.Message}", LogLevel.Error);
-                if (dwm) ApplyPreviewOnUi();   // 帧流没起来，缩略图这一路还能顶一阵
+                if (dwm && _dwmPreview is not null && ReferenceEquals(host, _workerHost) && host.ScenarioRunning)
+                    ApplyPreviewOnUi();   // 帧流没起来，缩略图这一路还能顶一阵
             }
             finally
             {
@@ -128,7 +129,9 @@ public partial class MainWindow
     private bool _previewFramesSeen;
 
     private bool IsDwmPreviewHealthy()
-        => _dwmPreview?.TryGetSourceSize(out _, out _) == true && !_cfg.BackgroundParking.Enabled;
+        => _dwmPreview?.TryGetSourceSize(out _, out _) == true
+        && _lastDwmRect != default
+        && !_cfg.BackgroundParking.Enabled;
 
     private void UpdatePreviewFrame()
     {
@@ -253,6 +256,7 @@ public partial class MainWindow
         _dwmPreview = pv;
         _dwmUnhealthyTicks = 0;
         _dwmHidden = false;
+        _lastDwmRect = default;
         // 不清 Preview.Source：帧流在下层做底图，缩略图有画面就盖住它，没画面时界面不至于空着
         PreviewFrame.SizeChanged += OnDwmPreviewLayoutEvent;
         LocationChanged += OnDwmPreviewLayoutEvent;
@@ -356,6 +360,7 @@ public partial class MainWindow
         PreviewFrame.SizeChanged -= OnDwmPreviewLayoutEvent;
         LocationChanged -= OnDwmPreviewLayoutEvent;
         _dwmHidden = false;
+        _lastDwmRect = default;
         if (_dwmLayoutTimer is not null)
         {
             _dwmLayoutTimer.Stop();

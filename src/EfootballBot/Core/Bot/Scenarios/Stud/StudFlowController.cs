@@ -91,6 +91,8 @@ public sealed class StudFlowController
 
     private int _unexpectedBackTries;
 
+    private int _confirmAdvanceTries;
+
     private Phase _phase;
 
     private StudScreen _lastScreen = StudScreen.Unknown;
@@ -220,9 +222,11 @@ public sealed class StudFlowController
         bool isOwn = _training
             ? StudTrainingBrain.IsTrainOwnScreen(screen)
             : StudTrainingBrain.IsBuyOwnScreen(screen);
+        bool matchMainMenu = false;
         if (isOwn)
         {
             _unexpectedBackTries = 0;
+            _confirmAdvanceTries = 0;
             _homeGuide.Reset();
         }
         else
@@ -230,13 +234,15 @@ public sealed class StudFlowController
             var ml = MatchBrain.Classify(obs.Detections, obs.Ocr);
             var wk = WeeklyBrain.Classify(obs.Detections, obs.Ocr);
             var al = AiLadderBrain.Classify(obs.Ocr);
-            bool isMainMenu = screen == StudScreen.MainMenu || ml == MatchScreen.MainMenu;
+            matchMainMenu = ml == MatchScreen.MainMenu;
+            bool isMainMenu = screen == StudScreen.MainMenu || matchMainMenu;
             bool isOppositeStud = _training
                 ? StudTrainingBrain.IsBuyOwnScreen(screen)
                 : StudTrainingBrain.IsTrainOwnScreen(screen);
             bool isOtherModule = isOppositeStud || wk != WkScreen.None || al != AlScreen.None
                 || (ml != MatchScreen.Unknown && ml != MatchScreen.MainMenu && ml != MatchScreen.InMatch
-                    && ml != MatchScreen.TitleScreen && ml != MatchScreen.BootSplash && ml != MatchScreen.HasConfirm);
+                    && ml != MatchScreen.TitleScreen && ml != MatchScreen.BootSplash && ml != MatchScreen.HasConfirm
+                    && (ml != MatchScreen.LeaguePage || MyLeagueBrain.LooksLikeLeagueHome(obs.Ocr)));
 
             if (await _homeGuide.StepAsync(obs.Frame, isMainMenu, isOwn, isOtherModule,
                     () => _engine.Pad.Back(), isMatchHub: false) is int guideWait)
@@ -256,12 +262,13 @@ public sealed class StudFlowController
                     _noProgressRounds = 0;
                     return 2000;
                 }
-                if (ml is MatchScreen.HasConfirm or MatchScreen.BootSplash)
+                if (ml is MatchScreen.HasConfirm or MatchScreen.BootSplash
+                    && _stall >= 2 && _confirmAdvanceTries < 6)
                 {
-                    _log($"[{_tag}] 检测到登录/公告弹窗（{MatchScreenNames.Describe(ml)}），按 A 推进", LogLevel.Info);
+                    _confirmAdvanceTries++;
+                    _log($"[{_tag}] 检测到登录/公告弹窗（{MatchScreenNames.Describe(ml)}），按 A 推进（{_confirmAdvanceTries}/6）", LogLevel.Info);
                     await _engine.Pad.Confirm();
                     _stall = 0;
-                    _noProgressRounds = 0;
                     return 1600;
                 }
                 if (_stall >= 3 && _unexpectedBackTries < 4 &&
@@ -278,10 +285,11 @@ public sealed class StudFlowController
             }
         }
 
-        if (screen == StudScreen.MainMenu &&
+        if ((screen == StudScreen.MainMenu || (screen == StudScreen.Unknown && matchMainMenu)) &&
             _phase is not (Phase.BuyGoContract or Phase.TrainGoMyTeam or Phase.BuyDone or Phase.TrainStopped))
         {
             _log($"[{_tag}] 意外回到主菜单，自动重新进入流程", LogLevel.Warn);
+            ResetSubstepState();
             _phase = _training ? Phase.TrainGoMyTeam : Phase.BuyGoContract;
             _stall = 0;
             _noProgressRounds = 0;
@@ -369,7 +377,8 @@ public sealed class StudFlowController
             _phase = Phase.BuySortOpen;
             return 300;
         }
-        if (screen != StudScreen.MainMenu)
+        if (screen != StudScreen.MainMenu
+            && MatchBrain.Classify(obs.Detections, obs.Ocr) != MatchScreen.MainMenu)
             return await WaitAsync("等待游戏主菜单");
         _stall = 0;
         await EnterMainMenuTileAsync(obs, "合约", fallbackOffset: 2, ct);
@@ -387,14 +396,16 @@ public sealed class StudFlowController
         if (screen == StudScreen.ContractHome)
         {
             _stall = 0;
-            int? ocrOffset = StudTrainingBrain.FindContractCardOffset(obs.Ocr, "普通球员");
+            var pad = _engine.Pad;
+            await pad.DpadRepeatFast(PadDir.Left, 9);
+            await Task.Delay(350, ct);
+            var settled = await _engine.ObserveAsync(ct, forceOcr: true);
+            int? ocrOffset = StudTrainingBrain.FindContractCardOffset(settled.Ocr, "普通球员");
             int offset = ocrOffset ?? 3;
             string basis = ocrOffset is not null
                 ? $"OCR 定位普通球员在第 {offset + 1} 格"
                 : $"OCR 未读全合约卡片，回退默认第 {offset + 1} 格";
             _log($"[种马购买] 合约：左×9 归位 → 右×{offset}（普通球员）→ A（{basis}）", LogLevel.Info);
-            var pad = _engine.Pad;
-            await pad.DpadRepeatFast(PadDir.Left, 9);
             if (offset > 0) await pad.DpadRepeatFast(PadDir.Right, offset);
             await pad.Confirm();
             return 1600;
@@ -700,7 +711,8 @@ public sealed class StudFlowController
             _phase = Phase.TrainFilterReset;
             return 300;
         }
-        if (screen != StudScreen.MainMenu)
+        if (screen != StudScreen.MainMenu
+            && MatchBrain.Classify(obs.Detections, obs.Ocr) != MatchScreen.MainMenu)
             return await WaitAsync("等待游戏主菜单");
         _stall = 0;
         await EnterMainMenuTileAsync(obs, "我的球队", fallbackOffset: 1, ct);
@@ -727,14 +739,16 @@ public sealed class StudFlowController
         if (screen != StudScreen.MyTeamHome)
             return await WaitAsync("等待我的球队首页");
         _stall = 0;
-        int? ocrOffset = StudTrainingBrain.FindMyTeamCardOffset(obs.Ocr, "球员");
+        var pad = _engine.Pad;
+        await pad.DpadRepeatFast(PadDir.Left, 9);
+        await Task.Delay(350, ct);
+        var settled = await _engine.ObserveAsync(ct, forceOcr: true);
+        int? ocrOffset = StudTrainingBrain.FindMyTeamCardOffset(settled.Ocr, "球员");
         int offset = ocrOffset ?? 1;
         string basis = ocrOffset is not null
             ? $"OCR 定位球员在第 {offset + 1} 格"
             : $"OCR 未读全我的球队卡片，回退默认第 {offset + 1} 格";
         _log($"[种马培训] 我的球队：左×9 归位 → 右×{offset}（球员）→ A（{basis}）", LogLevel.Info);
-        var pad = _engine.Pad;
-        await pad.DpadRepeatFast(PadDir.Left, 9);
         if (offset > 0) await pad.DpadRepeatFast(PadDir.Right, offset);
         await pad.Confirm();
         return 1600;
@@ -1388,6 +1402,23 @@ public sealed class StudFlowController
     }
 
     // ================= 公共 =================
+    private void ResetSubstepState()
+    {
+        _filterReset = false;
+        _positionStarted = false;
+        _positionIndex = 0;
+        _trainingSeekStarted = false;
+        _trainingSeekSteps = 0;
+        _ratingStarted = false;
+        _ratingMoved = false;
+        _ratingSelected = false;
+        _sortFlips = 0;
+        _skillSlotEmpty = false;
+        _slotProbeTries = 0;
+        _confirmAdvanceTries = 0;
+        _unexpectedBackTries = 0;
+    }
+
     private async Task<int> WaitAsync(string what)
     {
         if (_stall == 0)

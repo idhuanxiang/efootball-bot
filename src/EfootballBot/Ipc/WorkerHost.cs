@@ -473,11 +473,15 @@ public sealed class WorkerHost : IDisposable
         if (!await TryEnterLifecycleAsync())
         {
             // 上一次启停还卡着（Worker 半死）：不再排队，直接硬杀进程兜底
-            try { _process?.Kill(); } catch { }
+            try { _process?.Kill(entireProcessTree: true); }
+            catch { try { _process?.Kill(); } catch { } }
             _scenarioRunning = false;
             // 锁超时也必须推进代际并清句柄（审查修复⑯）：否则被 kill 进程的迟到消息
             // 仍可能匹配旧 sessionId，且 _pipe/_readCts 留到下次启动才清理。
             Interlocked.Increment(ref _sessionId);
+            Interlocked.Increment(ref _previewRingGen);
+            try { _previewRing?.Dispose(); } catch { }
+            _previewRing = null;
             try { _readCts?.Cancel(); } catch { }
             try { _readCts?.Dispose(); } catch { }
             _readCts = null;

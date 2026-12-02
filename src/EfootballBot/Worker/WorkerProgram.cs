@@ -161,7 +161,14 @@ public static class WorkerProgram
         async Task SendAsync(PipeProtocol.Msg msg)
         {
             var p = pipe;
-            if (p is null || !p.IsConnected) return;
+            try
+            {
+                if (p is null || !p.IsConnected) return;
+            }
+            catch (ObjectDisposedException)
+            {
+                return;
+            }
             // 写超时（审查修复⑮）：GUI 假死/管道缓冲区满时，预览帧写会永久独占 writeLock，
             // 让 EvStopped 永远拿不到锁、GUI 只能靠 Kill 兜底（打断手柄恢复）。
             // 预览帧用 1.5s 短超时丢弃即可，控制类消息用 10s 保证可靠送达。

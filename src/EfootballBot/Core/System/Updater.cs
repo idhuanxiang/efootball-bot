@@ -52,6 +52,8 @@ public static class Updater
         internal set => PrimaryBaseUrl = NormalizeBaseUrl(value);
     }
 
+    private static readonly object CacheLock = new();
+
     /// <summary>应用配置里的主源基址（启动时调一次；不调则用内置常量）。
     /// 优先级：环境变量 &gt; 传入值（config.json）&gt; 内置常量。切源后版本检查缓存作废。</summary>
     public static void Configure(string? configuredBaseUrl)
@@ -61,9 +63,12 @@ public static class Updater
             : !string.IsNullOrWhiteSpace(configuredBaseUrl) ? configuredBaseUrl!
             : BuiltInPrimaryBaseUrl;
         PrimaryBaseUrl = NormalizeBaseUrl(picked);
-        _cachedResult = null;
-        _cacheKey = null;
-        _cacheTime = DateTime.MinValue;
+        lock (CacheLock)
+        {
+            _cachedResult = null;
+            _cacheKey = null;
+            _cacheTime = DateTime.MinValue;
+        }
     }
 
     /// <summary>基址归一化：去首尾空白、去末尾斜杠、只认 http/https 绝对地址。
@@ -239,16 +244,28 @@ public static class Updater
     {
         repository ??= DefaultRepository;
         string key = $"{includePrerelease}";
-        if (!force && _cachedResult is not null && _cacheKey == key && DateTime.Now - _cacheTime < CacheTtl)
-            return _cachedResult;
+        if (!force)
+        {
+            lock (CacheLock)
+            {
+                if (_cachedResult is not null && _cacheKey == key && DateTime.Now - _cacheTime < CacheTtl)
+                    return _cachedResult;
+            }
+        }
 
         var errors = new List<string>();
         var primaryTask = CheckPrimaryAsync(includePrerelease, errors);
         var rawTask = CheckRawDirectAsync(includePrerelease, errors);
-        await Task.WhenAll(primaryTask, rawTask).ConfigureAwait(false);
+        var first = await Task.WhenAny(primaryTask, rawTask).ConfigureAwait(false);
+        var other = ReferenceEquals(first, primaryTask) ? rawTask : primaryTask;
+        var firstResult = await first.ConfigureAwait(false);
+        if (firstResult is not null)
+            await Task.WhenAny(other, Task.Delay(1500)).ConfigureAwait(false);
+        else
+            await other.ConfigureAwait(false);
 
-        var primary = primaryTask.Result;
-        var raw = rawTask.Result;
+        var primary = primaryTask.IsCompletedSuccessfully ? primaryTask.Result : null;
+        var raw = rawTask.IsCompletedSuccessfully ? rawTask.Result : null;
 
         if (primary is { IsAvailable: true } && raw is { IsAvailable: true })
             return Cache(CompareVersion(raw.Info!.Version, primary.Info!.Version) >= 0 ? raw : primary, key);
@@ -296,10 +313,16 @@ public static class Updater
             if (CompareVersion(remoteVer, CurrentVersion) == 0)
                 return UpdateResult.AlreadyLatest($"已是最新版本 v{FormatVersion(CurrentVersion)}");
             if (CompareVersion(remoteVer, CurrentVersion) < 0) return null;
+            if (!IsValidSha256Hex(m.Sha256))
+            {
+                lock (errors) errors.Add("Raw清单缺少合法SHA256");
+                UpdateApplier.Log("更新检查：Raw 直连清单缺少合法 SHA256，跳过该通道");
+                return null;
+            }
             return UpdateResult.Available(remoteVer, $"v{remoteVer}",
                 BuildDownloadUrls(remoteVer, ResolveManifestFileName(m.File), githubFileName: "EfootballBot.exe"),
                 m.Size, null, singleExecutable: true,
-                expectedSha256: string.IsNullOrWhiteSpace(m.Sha256) ? null : m.Sha256.ToLowerInvariant());
+                expectedSha256: m.Sha256!.Trim().ToLowerInvariant());
         }
         catch (Exception ex)
         {
@@ -380,11 +403,17 @@ public static class Updater
             if (CompareVersion(remoteVer, CurrentVersion) == 0)
                 return UpdateResult.AlreadyLatest($"已是最新版本 v{FormatVersion(CurrentVersion)}");
             if (CompareVersion(remoteVer, CurrentVersion) < 0) return null;
+            if (!IsValidSha256Hex(m.Sha256))
+            {
+                lock (errors) errors.Add("主源R2清单缺少合法SHA256");
+                UpdateApplier.Log("更新检查：主源 R2 清单缺少合法 SHA256，跳过该通道");
+                return null;
+            }
 
             return UpdateResult.Available(remoteVer, $"v{remoteVer}",
                 BuildDownloadUrls(remoteVer, ResolveManifestFileName(m.File), githubFileName: "EfootballBot.exe"),
                 m.Size, null, singleExecutable: true,
-                expectedSha256: string.IsNullOrWhiteSpace(m.Sha256) ? null : m.Sha256.ToLowerInvariant());
+                expectedSha256: m.Sha256!.Trim().ToLowerInvariant());
         }
         catch (Exception ex)
         {
@@ -478,9 +507,12 @@ public static class Updater
 
     private static UpdateResult Cache(UpdateResult r, string key)
     {
-        _cachedResult = r;
-        _cacheKey = key;
-        _cacheTime = DateTime.Now;
+        lock (CacheLock)
+        {
+            _cachedResult = r;
+            _cacheKey = key;
+            _cacheTime = DateTime.Now;
+        }
         return r;
     }
 }

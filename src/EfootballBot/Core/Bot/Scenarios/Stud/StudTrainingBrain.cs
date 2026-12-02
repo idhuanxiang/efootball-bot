@@ -356,6 +356,7 @@ public static class StudTrainingBrain
         }
         if (cards.Select(c => c.Label).Distinct().Count() < 2) return null;
         cards.Sort((a, b) => a.X.CompareTo(b.X));
+        if (cards[0].X > 0.35) return null;
         int idx = cards.FindIndex(c => c.Label == target);
         return idx >= 0 ? idx : null;
     }
