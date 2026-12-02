@@ -794,24 +794,56 @@ public partial class MainWindow
         TxtPadBackendState.Text = report.ToString().TrimEnd() + Environment.NewLine + TxtPadBackendState.Text;
     }
 
-    /// <summary>弹窗一键投放代理：自动定位游戏目录写入，定位不到时弹出目录选择框并回显结果。</summary>
+    /// <summary>弹窗一键投放代理：自动定位游戏目录写入，并复检是否就绪后弹出对应提醒。</summary>
     private void DeployProxyWithFeedback()
     {
         var targets = ResolvePadTargets();
         if (targets.Count == 0)
         {
-            BtnProxyPick_Click(this, new RoutedEventArgs());
-            return;
+            var dlg = new Microsoft.Win32.OpenFolderDialog
+            {
+                Title = "选择游戏的 Binaries\\Win64 目录（里面有 eFootball.exe）",
+                Multiselect = false,
+            };
+            if (dlg.ShowDialog(this) != true) return;
+            string dir = dlg.FolderName;
+            string exePath = Path.Combine(dir, "eFootball.exe");
+            if (!File.Exists(exePath))
+            {
+                EfootballBot.Views.AppDialog.Warn(this, "目录不正确",
+                    "所选目录里未找到 eFootball.exe，请重新选择游戏的 Binaries\\Win64 目录。");
+                return;
+            }
+            _manualProxyDirs.Add(dir);
+            targets = new List<(string Dir, string ExeName, int TargetId)> { (dir, "eFootball.exe", 1) };
         }
+
         var report = new System.Text.StringBuilder();
         foreach (var (dir, exeName, targetId) in targets)
             DeployProxyTo(dir, exeName, targetId, report);
         RefreshPadBackendState();
+
         string result = report.ToString().TrimEnd();
         TxtPadBackendState.Text = result + Environment.NewLine + TxtPadBackendState.Text;
-        AppendLog($"[手柄代理] 一键投放完成：{result.Replace("\r\n", " ").Replace("\n", " ")}", LogLevel.Success);
-        EfootballBot.Views.AppDialog.Info(this, "代理投放完成",
-            $"{result}\n\n请完全退出游戏后重新启动，再点击「开始挂机」。");
+        string resultSingleLine = result.Replace("\r\n", " ").Replace("\n", " ");
+
+        bool allPresent = targets.All(t => GameSettingsLocator.HasProxyDll(t.Dir));
+        bool noErrorText = !result.Contains("失败", StringComparison.Ordinal)
+            && !result.Contains("错误", StringComparison.Ordinal)
+            && !result.Contains("无法", StringComparison.Ordinal);
+
+        if (allPresent && noErrorText)
+        {
+            AppendLog($"[手柄代理] 投放并检测通过：{resultSingleLine}", LogLevel.Success);
+            EfootballBot.Views.AppDialog.Info(this, "已解决：代理已就绪",
+                $"检测通过，手柄代理（xinput1_3.dll）已成功投放到游戏目录：\n{result}\n\n请完全退出游戏后重新启动，再点击「开始挂机」即可正常接管。");
+        }
+        else
+        {
+            AppendLog($"[手柄代理] 投放后检测未通过：{resultSingleLine}", LogLevel.Warn);
+            EfootballBot.Views.AppDialog.Warn(this, "投放未完全生效",
+                $"检测未通过，可能原因：游戏正在运行占用了旧文件，或目录无写入权限。\n\n{result}\n\n请先完全退出游戏，再重新尝试「投放代理」。");
+        }
     }
 
     /// <summary>手动选目录投放（自动定位失败/多副本时的逃生门）。</summary>
