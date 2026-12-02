@@ -80,11 +80,9 @@ public partial class MainWindow
         int max = Math.Max(1, week.Max(w => w.Matches));
         int weekMatches = week.Sum(w => w.Matches);
         double weekSeconds = week.Sum(w => w.Seconds);
-        int activeDays = week.Count(w => w.Matches > 0);
         if (_selectedWeekIndex >= week.Length) _selectedWeekIndex = -1;
 
-        if (TxtHomeWeekSummary is not null)
-            TxtHomeWeekSummary.Text = weekMatches == 0 ? "近 7 天暂无记录" : $"累计 {weekMatches} 场 · {FormatDur(weekSeconds)}";
+        var numFont = TryFindResource("NumberFont") as FontFamily;
 
         for (int i = 0; i < week.Length; i++)
         {
@@ -95,12 +93,27 @@ public partial class MainWindow
             bool isSelected = i == _selectedWeekIndex;
             string dayName = WeekDayCn(day.DayOfWeek);
 
-            var cell = new Grid
+            var colWrap = new Border
             {
+                CornerRadius = new CornerRadius(6),
+                Margin = new Thickness(2, 0, 2, 0),
+                Padding = new Thickness(0, 4, 0, 4),
                 Cursor = Cursors.Hand,
                 Background = Brushes.Transparent,
-                ToolTip = $"{day:MM-dd}（{dayName}）：{w.Matches} 场 · 关键 {w.KeyMatches} · 满级 {w.PlayersMaxed} · {FormatDur(w.Seconds)}",
+                ToolTip = $"{day:MM-dd}（{dayName}）：{w.Matches} 场 · {FormatDur(w.Seconds)}",
             };
+            if (isSelected)
+                colWrap.SetResourceReference(Border.BackgroundProperty, "SubTabSelFill");
+            colWrap.MouseEnter += (_, _) =>
+            {
+                if (!isSelected) colWrap.SetResourceReference(Border.BackgroundProperty, "HoverOverlay");
+            };
+            colWrap.MouseLeave += (_, _) =>
+            {
+                if (!isSelected) colWrap.Background = Brushes.Transparent;
+            };
+
+            var cell = new Grid();
             cell.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             cell.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             cell.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -110,58 +123,71 @@ public partial class MainWindow
                 Text = w.Matches > 0 ? w.Matches.ToString() : "",
                 FontSize = 10,
                 HorizontalAlignment = HorizontalAlignment.Center,
-                Margin = new Thickness(0, 0, 0, 2),
+                Margin = new Thickness(0, 0, 0, 3),
             };
+            if (numFont is not null) countTb.FontFamily = numFont;
             countTb.SetResourceReference(TextBlock.ForegroundProperty, isToday || isSelected ? "AccentGlow" : "TextSecondary");
             Grid.SetRow(countTb, 0);
 
-            var bar = new Border
+            var trackHost = new Grid
             {
-                Width = 22,
-                Height = Math.Max(4, 40.0 * w.Matches / max),
-                CornerRadius = new CornerRadius(4),
+                Width = 10,
+                Height = 40,
                 VerticalAlignment = VerticalAlignment.Bottom,
                 HorizontalAlignment = HorizontalAlignment.Center,
             };
+            var ghostTrack = new Border
+            {
+                CornerRadius = new CornerRadius(5),
+                Background = new SolidColorBrush(Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF)),
+            };
+            var bar = new Border
+            {
+                CornerRadius = new CornerRadius(5),
+                Height = w.Matches > 0 ? Math.Max(6, 40.0 * w.Matches / max) : 0,
+                VerticalAlignment = VerticalAlignment.Bottom,
+            };
             bar.SetResourceReference(Border.BackgroundProperty, isToday || isSelected ? "AccentGlow" : "AccentBorder");
-            Grid.SetRow(bar, 1);
+            trackHost.Children.Add(ghostTrack);
+            trackHost.Children.Add(bar);
+            Grid.SetRow(trackHost, 1);
 
             var dayTb = new TextBlock
             {
                 Text = isToday ? "今天" : dayName,
                 FontSize = 10,
                 HorizontalAlignment = HorizontalAlignment.Center,
-                Margin = new Thickness(0, 4, 0, 0),
+                Margin = new Thickness(0, 5, 0, 0),
             };
             dayTb.SetResourceReference(TextBlock.ForegroundProperty, isToday || isSelected ? "TextPrimary" : "TextMuted");
             Grid.SetRow(dayTb, 2);
 
             cell.Children.Add(countTb);
-            cell.Children.Add(bar);
+            cell.Children.Add(trackHost);
             cell.Children.Add(dayTb);
-            cell.MouseLeftButtonUp += (_, _) =>
+            colWrap.Child = cell;
+            colWrap.MouseLeftButtonUp += (_, _) =>
             {
                 _selectedWeekIndex = _selectedWeekIndex == idx ? -1 : idx;
                 _homeStatsKey = "";
                 RefreshHomeStats();
             };
-            HomeWeekBars.Children.Add(cell);
+            HomeWeekBars.Children.Add(colWrap);
         }
 
-        if (TxtHomeWeekDetail is not null)
+        if (TxtHomeWeekSummary is not null)
         {
             if (_selectedWeekIndex >= 0 && _selectedWeekIndex < week.Length)
             {
                 var sw = week[_selectedWeekIndex];
                 var sday = today.AddDays(_selectedWeekIndex - (week.Length - 1));
-                TxtHomeWeekDetail.Text =
-                    $"{sday:MM-dd}（{WeekDayCn(sday.DayOfWeek)}）：{sw.Matches} 场 · 关键比赛 {sw.KeyMatches} 场 · 球员满级 {sw.PlayersMaxed} 人 · 时长 {FormatDur(sw.Seconds)}";
+                TxtHomeWeekSummary.Text = $"{sday:MM-dd} {WeekDayCn(sday.DayOfWeek)} · {sw.Matches} 场 · {FormatDur(sw.Seconds)}";
+                TxtHomeWeekSummary.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
             }
             else
             {
-                TxtHomeWeekDetail.Text = weekMatches == 0
-                    ? "开始挂机后将按天记录场次与时长"
-                    : $"日均 {weekMatches / 7.0:0.0} 场（活跃 {activeDays} 天）· 点击柱条查看当日详情";
+                TxtHomeWeekSummary.Text = weekMatches == 0 ? "暂无记录" : $"共 {weekMatches} 场 · {FormatDur(weekSeconds)}";
+                TxtHomeWeekSummary.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
             }
         }
 
