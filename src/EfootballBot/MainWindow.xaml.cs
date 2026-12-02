@@ -275,9 +275,26 @@ public partial class MainWindow
         {
             if (IsWindowClosing || !IsLoaded || !ReferenceEquals(host, _workerHost)) return;
             AppendLog($"需要处理：{reason.Replace("\n", " ")}", LogLevel.Error);
-            EfootballBot.Views.AppDialog.Warn(this,
-                "无法接管手柄",
-                reason + "\n\n处理后点击「开始挂机」重试。");
+            string display = reason.StartsWith("启动失败：", StringComparison.Ordinal)
+                ? reason["启动失败：".Length..].TrimStart()
+                : reason;
+            bool isProxyIssue = display.Contains("手柄代理", StringComparison.Ordinal)
+                || display.Contains("进程内代理", StringComparison.Ordinal)
+                || display.Contains("xinput1_3.dll", StringComparison.OrdinalIgnoreCase);
+            if (isProxyIssue)
+            {
+                if (EfootballBot.Views.AppDialog.WarnConfirm(
+                    this, "无法接管手柄", display, actionText: "投放代理", closeText: "确定"))
+                {
+                    DeployProxyWithFeedback();
+                }
+            }
+            else
+            {
+                EfootballBot.Views.AppDialog.Warn(this,
+                    "无法接管手柄",
+                    display + "\n\n处理后点击「开始挂机」重试。");
+            }
         });
         return host;
     }

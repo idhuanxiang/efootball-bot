@@ -1218,14 +1218,22 @@ public sealed class BotEngine : IDisposable
                     try { binDir = GameSettingsLocator.LocateGameBinDir(); } catch { }
                     string where = binDir ?? "（未能定位游戏的 Binaries\\Win64 目录）";
                     bool hasDll = GameSettingsLocator.HasProxyDll(binDir);
-                    string detail = hasDll
-                        ? $"{where} 里已有 {GameSettingsLocator.ProxyDllName}，但游戏没加载它——替换 DLL 后必须完全退出游戏再启动。"
-                        : $"{where} 里缺少 {GameSettingsLocator.ProxyDllName}——到 设置 → 手柄与输入 → 投放代理到游戏目录 一键投放，然后重启游戏。";
-                    string fail = "手柄接管失败：进程内代理未被当前游戏进程读取。" + detail +
-                        " 若确实需要占用手柄，请到 设置 → 手柄与输入 手动切换 ViGEmBus。" +
-                        " 本次挂机不启动；代理模式下不会自动创建虚拟手柄。";
-                    LogInternal(fail, LogLevel.Error);
-                    Stats.LastError = fail;
+                    LogInternal($"[手柄代理] 探测未就绪，目录={where}，已存在DLL={hasDll}", LogLevel.Warn);
+                    string fail = hasDll
+                        ? "游戏尚未加载手柄代理（xinput1_3.dll）。\n\n" +
+                          "游戏目录中已有代理文件，但当前游戏进程未读取它（通常是因为游戏运行中才投放/更新了代理，或代理文件已过期）。\n\n" +
+                          "解决步骤：\n" +
+                          "1. 点击下方「投放代理」重新写入最新代理文件；\n" +
+                          "2. 完全退出游戏后重新启动，再点「开始挂机」。\n\n" +
+                          "（如需改用传统虚拟手柄，可到 设置 → 手柄与输入 切换为 ViGEmBus）"
+                        : "游戏目录缺少手柄代理（xinput1_3.dll）。\n\n" +
+                          "当前为「进程内代理」模式，需先将代理文件投放到游戏目录，游戏才能接收挂机按键。\n\n" +
+                          "解决步骤：\n" +
+                          "1. 点击下方「投放代理」一键写入游戏目录；\n" +
+                          "2. 完全退出游戏后重新启动，再点「开始挂机」。\n\n" +
+                          "（如需改用传统虚拟手柄，可到 设置 → 手柄与输入 切换为 ViGEmBus）";
+                    LogInternal(fail.Replace("\n\n", " ").Replace("\n", " "), LogLevel.Error);
+                    Stats.LastError = fail.Replace("\n\n", " ").Replace("\n", " ");
                     EmitStats();
                     try { Pad360.Dispose(); } catch { }
                     throw new PadTakeoverBlockedException(PadTakeoverBlockedException.Code + " " + fail);

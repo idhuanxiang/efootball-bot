@@ -794,6 +794,26 @@ public partial class MainWindow
         TxtPadBackendState.Text = report.ToString().TrimEnd() + Environment.NewLine + TxtPadBackendState.Text;
     }
 
+    /// <summary>弹窗一键投放代理：自动定位游戏目录写入，定位不到时弹出目录选择框并回显结果。</summary>
+    private void DeployProxyWithFeedback()
+    {
+        var targets = ResolvePadTargets();
+        if (targets.Count == 0)
+        {
+            BtnProxyPick_Click(this, new RoutedEventArgs());
+            return;
+        }
+        var report = new System.Text.StringBuilder();
+        foreach (var (dir, exeName, targetId) in targets)
+            DeployProxyTo(dir, exeName, targetId, report);
+        RefreshPadBackendState();
+        string result = report.ToString().TrimEnd();
+        TxtPadBackendState.Text = result + Environment.NewLine + TxtPadBackendState.Text;
+        AppendLog($"[手柄代理] 一键投放完成：{result.Replace("\r\n", " ").Replace("\n", " ")}", LogLevel.Success);
+        EfootballBot.Views.AppDialog.Info(this, "代理投放完成",
+            $"{result}\n\n请完全退出游戏后重新启动，再点击「开始挂机」。");
+    }
+
     /// <summary>手动选目录投放（自动定位失败/多副本时的逃生门）。</summary>
     private void BtnProxyPick_Click(object sender, RoutedEventArgs e)
     {

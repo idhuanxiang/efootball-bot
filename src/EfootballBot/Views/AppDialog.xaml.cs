@@ -32,6 +32,14 @@ public partial class AppDialog : Window
     public static void Warn(Window? owner, string title, string message, string okText = "确定")
         => ShowCore(owner, title, message, okText, cancelText: null, isWarn: true, danger: false);
 
+    public static bool WarnConfirm(
+        Window? owner,
+        string title,
+        string message,
+        string actionText,
+        string closeText = "确定")
+        => ShowCore(owner, title, message, okText: actionText, cancelText: closeText, isWarn: true, danger: false);
+
     public static bool Confirm(
         Window? owner,
         string title,
