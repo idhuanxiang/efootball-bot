@@ -333,8 +333,15 @@ public partial class MainWindow
     private void SwitchStudModule()
     {
         if (StudBuyContent is null || StudTrainContent is null) return;
-        StudBuyContent.Visibility = RbStudBuy.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
-        StudTrainContent.Visibility = RbStudTrain.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        bool isTrain = RbStudTrain.IsChecked == true;
+        StudBuyContent.Visibility = isTrain ? Visibility.Collapsed : Visibility.Visible;
+        StudTrainContent.Visibility = isTrain ? Visibility.Visible : Visibility.Collapsed;
+        if (TxtStudTitle is not null)
+            TxtStudTitle.Text = isTrain ? "种马球员培训（培训）" : "种马球员培训（购买）";
+        if (TxtStudSub is not null)
+            TxtStudSub.Text = isTrain
+                ? "筛选待培训球员并自动消耗随机技巧训练道具"
+                : "批量签下 0GP 种马（按价格升序取前两张，第 1 张留给门将）";
     }
 
     // ---------------- 赛前快捷设置（工具层：Core/Tools/PreMatchTool） ----------------

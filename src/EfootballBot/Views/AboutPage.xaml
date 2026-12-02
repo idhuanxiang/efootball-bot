@@ -14,72 +14,82 @@
         <StackPanel Margin="0,2,0,0" MaxWidth="760" HorizontalAlignment="Left">
             <TextBlock Text="关于" Style="{StaticResource PageTitle}"/>
             <TextBlock Style="{StaticResource PageSub}" Margin="0,6,0,16"
-                       Text="使用建议、风险提示与版权信息。"/>
+                       Text="面向 Steam 国际服的桌面挂机控制台：适配说明、运行建议、免责声明与开源致谢。"/>
 
             <StackPanel Margin="0,2,0,0">
-                <!-- ===== 适配 ===== -->
+                <!-- ===== 适配与建议 ===== -->
                 <Border Style="{StaticResource Card}" Margin="0,0,0,12">
                     <StackPanel>
                         <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
                             <Rectangle Style="{StaticResource CardTitleBar}"/>
-                            <TextBlock Text="适配" Style="{StaticResource H2}"/>
+                            <TextBlock Text="适配与建议" Style="{StaticResource H2}"/>
                         </StackPanel>
+
+                        <Border Style="{StaticResource Inset}" Padding="14,12" Margin="0,0,0,10">
+                            <StackPanel>
+                                <TextBlock Text="适用范围" Style="{StaticResource GroupLabel}" Margin="0,0,0,6"/>
+                                <TextBlock Text="eFootball™ 国际服 PC 版（Steam）" FontWeight="SemiBold"
+                                           Foreground="{DynamicResource TextPrimary}" FontSize="{StaticResource FontSize13}"/>
+                                <TextBlock Text="仅适配 Steam 国际服桌面端（进程 eFootball），支持 Windows 10 / 11 x64；游戏界面语言需设为简体中文。"
+                                           Style="{StaticResource CardSub}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                            </StackPanel>
+                        </Border>
+
                         <Border Style="{StaticResource Inset}" Padding="14,12">
                             <StackPanel>
-                                <TextBlock Text="eFootball 国际服 PC 版" FontWeight="SemiBold"
-                                           Foreground="{DynamicResource TextPrimary}" FontSize="{StaticResource FontSize13}"/>
-                                <TextBlock Text="Steam PC 版（进程 eFootball）" Style="{StaticResource CardSub}" Margin="0,3,0,0"/>
+                                <TextBlock Text="画面与运行建议" Style="{StaticResource GroupLabel}" Margin="0,0,0,6"/>
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                    </Grid.RowDefinitions>
+                                    <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
+                                    <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}" Margin="0,0,0,6"><Run Text="理论支持全分辨率，强烈建议游戏以"/><Run Text="「窗口化 1280×720（720p）」" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}"/><Run Text="并"/><Run Text="关闭系统 HDR" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}"/><Run Text=" 运行：高分辨率与 HDR 会拖慢后台捕获、导致 OCR/色块识别偏移。"/></TextBlock>
+                                    <Ellipse Grid.Row="1" Style="{StaticResource BulletDot}"/>
+                                    <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}" Margin="0"
+                                               Text="如使用进程内手柄代理，投放后需重启一次游戏生效；挂机期间随时拿起真实手柄会自动暂停让路。"/>
+                                </Grid>
                             </StackPanel>
                         </Border>
                     </StackPanel>
                 </Border>
 
-                <!-- ===== 声明 ===== -->
+                <!-- ===== 免责与版权声明 ===== -->
                 <Border Style="{StaticResource Card}" Margin="0">
                     <StackPanel>
                         <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
                             <Rectangle Style="{StaticResource CardTitleBar}"/>
-                            <TextBlock Text="声明" Style="{StaticResource H2}"/>
+                            <TextBlock Text="免责与版权声明" Style="{StaticResource H2}"/>
                         </StackPanel>
 
                         <Border Style="{StaticResource Inset}" Padding="14,12" Margin="0,0,0,10">
                             <StackPanel>
-                                <TextBlock Text="分辨率建议" Style="{StaticResource GroupLabel}" Margin="0,0,0,6"/>
+                                <TextBlock Text="风险提示" Style="{StaticResource GroupLabel}" Margin="0,0,0,6"/>
                                 <Grid>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="Auto"/>
                                         <ColumnDefinition Width="*"/>
                                     </Grid.ColumnDefinitions>
                                     <Ellipse Style="{StaticResource BulletDot}"/>
-                                    <TextBlock Grid.Column="1" Style="{StaticResource BulletText}" Margin="0"><Run Text="理论支持全分辨率，强烈建议游戏以"/><Run Text="「窗口化 720p」" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}"/><Run Text="运行：分辨率过高会拖慢后台捕获与 OCR，影响稳定性"/></TextBlock>
-                                </Grid>
-                            </StackPanel>
-                        </Border>
-
-                        <Border Style="{StaticResource Inset}" Padding="14,12" Margin="0,0,0,10">
-                            <StackPanel>
-                                <TextBlock Text="封号风险" Style="{StaticResource GroupLabel}" Margin="0,0,0,6"/>
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="Auto"/>
-                                        <ColumnDefinition Width="*"/>
-                                    </Grid.ColumnDefinitions>
-                                    <Ellipse Style="{StaticResource BulletDot}"/>
-                                    <TextBlock Grid.Column="1" Style="{StaticResource BulletText}" Margin="0"><Run Text="仅供学习交流与个人使用；使用自动化工具"/><Run Text="存在被官方封号的风险" Foreground="{DynamicResource Warning}" FontWeight="SemiBold"/><Run Text="，后果自负，与作者无关"/></TextBlock>
+                                    <TextBlock Grid.Column="1" Style="{StaticResource BulletText}" Margin="0"><Run Text="本项目为非官方个人学习项目，与 KONAMI 及 eFootball 官方无任何关联；使用自动化工具"/><Run Text="存在账号受限或封禁的风险" Foreground="{DynamicResource Warning}" FontWeight="SemiBold"/><Run Text="，一切后果由使用者自行承担。"/></TextBlock>
                                 </Grid>
                             </StackPanel>
                         </Border>
 
                         <Border Style="{StaticResource Inset}" Padding="14,12">
                             <StackPanel>
-                                <TextBlock Text="版权与分发" Style="{StaticResource GroupLabel}" Margin="0,0,0,6"/>
+                                <TextBlock Text="免费与分发" Style="{StaticResource GroupLabel}" Margin="0,0,0,6"/>
                                 <Grid>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="Auto"/>
                                         <ColumnDefinition Width="*"/>
                                     </Grid.ColumnDefinitions>
                                     <Ellipse Style="{StaticResource BulletDot}"/>
-                                    <TextBlock Grid.Column="1" Style="{StaticResource BulletText}" Margin="0"><Run Text="本软件无偿免费，"/><Run Text="禁止二次售卖、付费分发" Foreground="{DynamicResource Warning}" FontWeight="SemiBold"/><Run Text="，禁止篡改或移除作者信息后重新发布"/></TextBlock>
+                                    <TextBlock Grid.Column="1" Style="{StaticResource BulletText}" Margin="0"><Run Text="本软件完全免费开源，"/><Run Text="严禁任何形式的倒卖、付费分发" Foreground="{DynamicResource Warning}" FontWeight="SemiBold"/><Run Text="，或篡改/移除作者信息后二次发布。"/></TextBlock>
                                 </Grid>
                             </StackPanel>
                         </Border>
@@ -96,7 +106,7 @@
 
                         <Border Style="{StaticResource Inset}" Padding="14,12" Margin="0,0,0,10">
                             <StackPanel>
-                                <TextBlock Text="原作者" Style="{StaticResource GroupLabel}" Margin="0,0,0,6"/>
+                                <TextBlock Text="原始项目" Style="{StaticResource GroupLabel}" Margin="0,0,0,6"/>
                                 <Grid>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="Auto"/>
@@ -107,16 +117,16 @@
                                         <RowDefinition Height="Auto"/>
                                     </Grid.RowDefinitions>
                                     <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
-                                    <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}" Margin="0"><Run Text="本项目源于 "/><Run Text="Dabao#1392" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}"/><Run Text=" 的开源作品；在本仓库剥离国服相关功能后，仅面向 Steam 国际服继续维护"/></TextBlock>
+                                    <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}" Margin="0,0,0,6"><Run Text="本项目源于 "/><Run Text="Dabao#1392" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}"/><Run Text=" 的开源作品；本仓库在移除国服相关功能后，独立面向 Steam 国际服持续维护与迭代。"/></TextBlock>
                                     <Ellipse Grid.Row="1" Style="{StaticResource BulletDot}"/>
-                                    <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}" Margin="0"><Run Text="原作者项目地址：github.com/abababaaaa/efootball-bot"/></TextBlock>
+                                    <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}" Margin="0"><Run Text="原项目仓库："/><Hyperlink NavigateUri="https://github.com/abababaaaa/efootball-bot" RequestNavigate="OnLinkNavigate" Foreground="{DynamicResource AccentGlow}">github.com/abababaaaa/efootball-bot</Hyperlink></TextBlock>
                                 </Grid>
                             </StackPanel>
                         </Border>
 
                         <Border Style="{StaticResource Inset}" Padding="14,12">
                             <StackPanel>
-                                <TextBlock Text="维护者" Style="{StaticResource GroupLabel}" Margin="0,0,0,6"/>
+                                <TextBlock Text="当前维护" Style="{StaticResource GroupLabel}" Margin="0,0,0,6"/>
                                 <Grid>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="Auto"/>
@@ -127,9 +137,9 @@
                                         <RowDefinition Height="Auto"/>
                                     </Grid.RowDefinitions>
                                     <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
-                                    <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}" Margin="0"><Run Text="Henry"/><Run Text="　·　项目地址：github.com/idhuanxiang/efootball-bot"/></TextBlock>
+                                    <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}" Margin="0,0,0,6"><Run Text="维护者："/><Run Text="Henry" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}"/><Run Text="　·　项目主页："/><Hyperlink NavigateUri="https://github.com/idhuanxiang/efootball-bot" RequestNavigate="OnLinkNavigate" Foreground="{DynamicResource AccentGlow}">github.com/idhuanxiang/efootball-bot</Hyperlink></TextBlock>
                                     <Ellipse Grid.Row="1" Style="{StaticResource BulletDot}"/>
-                                    <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}" Margin="0"><Run Text="问题反馈：github.com/idhuanxiang/efootball-bot/issues"/><Run Text="（新版本也在 Release 区发布）"/></TextBlock>
+                                    <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}" Margin="0"><Run Text="问题反馈与建议："/><Hyperlink NavigateUri="https://github.com/idhuanxiang/efootball-bot/issues" RequestNavigate="OnLinkNavigate" Foreground="{DynamicResource AccentGlow}">github.com/idhuanxiang/efootball-bot/issues</Hyperlink><Run Text="（正式版亦在 Releases 区同步发布）"/></TextBlock>
                                 </Grid>
                             </StackPanel>
                         </Border>

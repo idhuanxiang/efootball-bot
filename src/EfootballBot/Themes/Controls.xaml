@@ -598,6 +598,49 @@
         </Setter>
     </Style>
 
+    <!-- 胶囊式分段页签（用于种马「购买 / 培训」等子模块切换） -->
+    <Style x:Key="PillTabTrack" TargetType="Border" BasedOn="{StaticResource TabTrack}">
+        <Setter Property="CornerRadius" Value="999"/>
+        <Setter Property="Padding" Value="4"/>
+    </Style>
+    <Style x:Key="PillSegTab" TargetType="RadioButton" BasedOn="{StaticResource SegTab}">
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="RadioButton">
+                    <Border x:Name="bd" CornerRadius="999" Padding="20,8" Background="Transparent"
+                            BorderBrush="Transparent" BorderThickness="1"
+                            RenderTransformOrigin="0.5,0.5">
+                        <Border.RenderTransform>
+                            <ScaleTransform ScaleX="1" ScaleY="1"/>
+                        </Border.RenderTransform>
+                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsChecked" Value="True">
+                            <Setter TargetName="bd" Property="Background" Value="{DynamicResource SelectFillStrong}"/>
+                            <Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource SelectBorder}"/>
+                            <Setter Property="Foreground" Value="{DynamicResource SelectFg}"/>
+                        </Trigger>
+                        <MultiTrigger>
+                            <MultiTrigger.Conditions>
+                                <Condition Property="IsMouseOver" Value="True"/>
+                                <Condition Property="IsChecked" Value="False"/>
+                            </MultiTrigger.Conditions>
+                            <Setter TargetName="bd" Property="Background" Value="{DynamicResource SegTabHover}"/>
+                            <Setter Property="Foreground" Value="{DynamicResource SegTabHoverFg}"/>
+                        </MultiTrigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="bd" Property="RenderTransform"><Setter.Value><ScaleTransform ScaleX="0.97" ScaleY="0.97"/></Setter.Value></Setter>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Opacity" Value="0.4"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
 
     <!-- 左栏游戏模块竖排导航（与工具页 NavToolBtn 同款：左侧竖条 + 图标 + 文字） -->
     <Style x:Key="LeftGameNavRadio" TargetType="RadioButton">

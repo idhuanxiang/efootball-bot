@@ -224,6 +224,8 @@ public partial class MainWindow
     private Button BtnManualStud => PanelIntl.BtnManualStud;
     private CheckBox ChkMuteStud => PanelIntl.ChkMuteStud;
     private TextBlock TxtHkStud => PanelIntl.TxtHkStud;
+    private TextBlock TxtStudTitle => PanelIntl.TxtStudTitle;
+    private TextBlock TxtStudSub => PanelIntl.TxtStudSub;
     private RadioButton RbStudBuy => PanelIntl.RbStudBuy;
     private RadioButton RbStudTrain => PanelIntl.RbStudTrain;
     private StackPanel StudBuyContent => PanelIntl.StudBuyContent;

@@ -468,8 +468,8 @@
                     <StackPanel x:Name="StudContent" x:FieldModifier="internal" Visibility="Collapsed">
                         <Border Style="{StaticResource Card}">
                             <StackPanel>
-                                <TextBlock Text="种马球员培训（购买）" Style="{StaticResource PageTitle}"/>
-                                <TextBlock Style="{StaticResource PageSub}" Text="批量签下 0GP 种马，或筛选待培训球员后消耗技能卡"/>
+                                <TextBlock x:Name="TxtStudTitle" x:FieldModifier="internal" Text="种马球员培训（购买）" Style="{StaticResource PageTitle}"/>
+                                <TextBlock x:Name="TxtStudSub" x:FieldModifier="internal" Style="{StaticResource PageSub}" Text="批量签下 0GP 种马（按价格升序取前两张，第 1 张留给门将）"/>
 
                                 <WrapPanel Orientation="Horizontal" Margin="0,16,0,0" VerticalAlignment="Center">
                                     <Button x:Name="BtnStartStud" x:FieldModifier="internal" Content="开始"
@@ -523,14 +523,14 @@
                             </StackPanel>
                         </Border>
 
-                        <!-- 子模块页签 -->
-                        <Border Style="{StaticResource TabTrack}" HorizontalAlignment="Left" Margin="0,0,0,12">
+                        <!-- 子模块页签（胶囊切换） -->
+                        <Border Style="{StaticResource PillTabTrack}" HorizontalAlignment="Left" Margin="0,0,0,12">
                             <StackPanel Orientation="Horizontal">
                                 <RadioButton x:Name="RbStudBuy" x:FieldModifier="internal" GroupName="StudModule" Content="购买"
-                                             Style="{StaticResource SegTab}" IsChecked="True"
+                                             Style="{StaticResource PillSegTab}" IsChecked="True"
                                              Checked="On_RbStudBuy_Checked"/>
                                 <RadioButton x:Name="RbStudTrain" x:FieldModifier="internal" GroupName="StudModule" Content="培训"
-                                             Style="{StaticResource SegTab}"
+                                             Style="{StaticResource PillSegTab}"
                                              Checked="On_RbStudTrain_Checked"/>
                             </StackPanel>
                         </Border>
