@@ -93,3 +93,6 @@ training/dataset/labels/*.cache
 
 # 本地临时脚本
 .tmp_*
+
+# 独立项目，代码在私有仓库 qqbot-framework
+/qqbot/
