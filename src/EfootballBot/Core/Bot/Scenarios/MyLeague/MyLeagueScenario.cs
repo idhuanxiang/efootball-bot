@@ -604,26 +604,25 @@ public class MyLeagueScenario : IScenario, IModuleLifecycle
                 await _engine.Pad.Back();
                 return 2600;
             }
-            // 一次到位优化：白框读得出当前聚焦卡时，直接按相对偏移跨到「我的联赛」并 A，省掉逐格右移与多次 OCR
+            // 一次到位优化：首帧刚切入时先等 500ms 待焦点动画落定，再由白框/几何读出聚焦卡并按相对偏移跨到「我的联赛」
+            if (_hubScanMoves == 0 && _streak == 0)
+            {
+                _log("[我的联赛] 比赛页：首帧刚切入，稍等 500ms 待焦点动画稳定后再一次定位", LogLevel.Debug);
+                return 500;
+            }
             if (_hubScanMoves == 0 &&
                 HubTileLocator.PlanOneShotMove(obs.Ocr, obs.Frame, "我的联赛") is { } move)
             {
-                if (_streak == 0) await Task.Delay(500, ct);
                 if (move.Delta > 0) await _engine.Pad.DpadRepeat(PadDir.Right, move.Delta);
                 else if (move.Delta < 0) await _engine.Pad.DpadRepeat(PadDir.Left, -move.Delta);
                 await _engine.Pad.Confirm();
-                _log($"[我的联赛] 比赛页：一次定位「{move.FocusedTitle}」→「我的联赛」（{(move.Delta >= 0 ? "右" : "左")}×{Math.Abs(move.Delta)} → A）", LogLevel.Info);
+                _log($"[我的联赛] 比赛页：一次定位「{move.FocusedTitle}」→「我的联赛」（{(move.Delta >= 0 ? "右" : "左")}×{Math.Abs(move.Delta)} → A） {move.Diag}", LogLevel.Info);
                 _hubScanMoves = 0;
                 _enteredFromHub = true;
                 _entryVerifyRounds = 0;
                 _entryLoadingRounds = 0;
                 _entryDialogAdvances = 0;
                 return 2800;
-            }
-            if (_hubScanMoves == 0 && _streak == 0)
-            {
-                _log("[我的联赛] 比赛页：首帧未读出聚焦卡，稍等一帧再一次定位", LogLevel.Debug);
-                return 500;
             }
             // 焦点判定：几何/白框两路（见 HubTileLocator.FindFocusedSlot）。三种结果分开处理——
             // 焦点位置都读不出（白框暗相位、卡排正在滚动）→ 原地等一拍再读，绝不盲移：

@@ -4,7 +4,7 @@ using EfootballBot.Core.Vision;
 namespace EfootballBot.Core.Bot.Match;
 
 /// <summary>一次到位磁贴移动计划：Delta &gt; 0 右移，&lt; 0 左移，0 直接按 A。</summary>
-public sealed record HubTileMovePlan(int Delta, bool TargetVisible, string FocusedTitle);
+public sealed record HubTileMovePlan(int Delta, bool TargetVisible, string FocusedTitle, string Diag = "");
 
 /// <summary>
 /// 比赛页（大活动页）磁贴行的 OCR 动态定位（共享层）：从画面文字认出各磁贴标题并按 x 排序，
@@ -44,19 +44,19 @@ public static class HubTileLocator
     /// </summary>
     public static HubTileMovePlan? PlanOneShotMove(OcrResult ocr, FrameData frame, string target)
     {
-        int? focusedSlot = FindFocusedSlot(frame);
+        var (focusedSlot, diag) = FindFocusedSlotWithDiag(frame);
         if (focusedSlot is null) return null;
         string focusedTitle = TitleAtSlot(ocr, focusedSlot.Value) ?? "";
 
         int targetSlot = Array.FindIndex(Slots, s =>
             CollectTilesForFocus(ocr).Any(t => t.Title == target && t.X >= s[0] && t.X < s[1]));
         if (targetSlot >= 0)
-            return new HubTileMovePlan(targetSlot - focusedSlot.Value, TargetVisible: true, focusedTitle);
+            return new HubTileMovePlan(targetSlot - focusedSlot.Value, TargetVisible: true, focusedTitle, diag);
 
         int curCanonical = Array.IndexOf(CanonicalOrder, focusedTitle);
         int dstCanonical = Array.IndexOf(CanonicalOrder, target);
         if (curCanonical >= 0 && dstCanonical >= 0)
-            return new HubTileMovePlan(dstCanonical - curCanonical, TargetVisible: false, focusedTitle);
+            return new HubTileMovePlan(dstCanonical - curCanonical, TargetVisible: false, focusedTitle, diag);
 
         return null;
     }
@@ -96,12 +96,14 @@ public static class HubTileLocator
     /// 2 倍判据直接失效 → 定位器返回 null → 逐格右移时明明经过目标卡也认不出 →
     /// 一路刷到最右再 B 回主菜单。几何判据与卡面图案无关，不会倒挂。
     /// </summary>
-    public static int? FindFocusedSlot(FrameData frame)
+    public static int? FindFocusedSlot(FrameData frame) => FindFocusedSlotWithDiag(frame).Slot;
+
+    internal static (int? Slot, string Diag) FindFocusedSlotWithDiag(FrameData frame)
     {
-        if (frame.Width < 100 || frame.Height < 100) return null;
-        if (frame.Bgra.Length < frame.Width * frame.Height * 4) return null;
-        int? byShape = FocusSlotByProtrusion(frame);
-        if (byShape is not null) return byShape;
+        if (frame.Width < 100 || frame.Height < 100) return (null, "invalid");
+        if (frame.Bgra.Length < frame.Width * frame.Height * 4) return (null, "short-buf");
+        var (byShape, shapeDiag) = FocusSlotByProtrusion(frame);
+        if (byShape is not null) return (byShape, shapeDiag);
         return FocusSlotByRing(frame);
     }
 
@@ -132,7 +134,7 @@ public static class HubTileLocator
             : (0.0, frame.Height);
     }
 
-    private static int? FocusSlotByProtrusion(FrameData frame)
+    private static (int? Slot, string Diag) FocusSlotByProtrusion(FrameData frame)
     {
         var (topOff, clientH) = EstimateClientVerticalBounds(frame);
         double y0 = (topOff + ProtrudeBandTop * clientH) / frame.Height;
@@ -145,9 +147,10 @@ public static class HubTileLocator
         for (int i = 1; i < bands.Length; i++)
             if (bands[i] > bands[best]) best = i;
         int second = bands.Where((_, i) => i != best).DefaultIfEmpty(0).Max();
+        string diag = $"protrusion[{string.Join(',', bands)}]";
         return bands[best] >= ProtrudeMinPercent && bands[best] - second >= ProtrudeGapPercent
-            ? best
-            : null;
+            ? (best, diag)
+            : (null, diag);
     }
 
     /// <summary>矩形内"非近黑"像素占比（%）。</summary>
@@ -158,9 +161,8 @@ public static class HubTileLocator
         int ya = Math.Clamp((int)(f.Height * y0), 0, f.Height);
         int yb = Math.Clamp((int)(f.Height * y1), 0, f.Height);
         int n = 0, total = 0;
-        const int step = 2;
-        for (int y = ya; y < yb; y += step)
-            for (int x = xa; x < xb; x += step)
+        for (int y = ya; y < yb; y++)
+            for (int x = xa; x < xb; x++)
             {
                 int i = (y * f.Width + x) * 4;
                 int lum = (f.Bgra[i] * 29 + f.Bgra[i + 1] * 150 + f.Bgra[i + 2] * 77) >> 8;
@@ -173,20 +175,21 @@ public static class HubTileLocator
     // 焦点白框阈值（8 张用户实机帧标定：聚焦卡边框环 151~591，未聚焦卡 0~41）
     private const int FocusRingMin = 100;
 
-    private static int? FocusSlotByRing(FrameData frame)
+    private static (int? Slot, string Diag) FocusSlotByRing(FrameData frame)
     {
         var (topOff, clientH) = EstimateClientVerticalBounds(frame);
         double y0 = (topOff + 0.22 * clientH) / frame.Height;
         double y1 = (topOff + 0.78 * clientH) / frame.Height;
         var scores = new List<int>();
         for (int i = 0; i < Slots.Length; i++)
-            scores.Add(CountWhiteRing(frame, Slots[i][0], Slots[i][1], y0, y1, 0.007));
+            scores.Add(CountWhiteRing(frame, Slots[i][0], Slots[i][1], y0, y1, 0.005));
 
         int best = 0;
         for (int i = 1; i < scores.Count; i++)
             if (scores[i] > scores[best]) best = i;
         int restMax = scores.Where((_, i) => i != best).DefaultIfEmpty(0).Max();
-        return scores[best] >= FocusRingMin && scores[best] >= restMax * 2 ? best : null;
+        string diag = $"ring[{string.Join(',', scores)}]";
+        return scores[best] >= FocusRingMin && scores[best] >= restMax * 2 ? (best, diag) : (null, diag);
     }
 
     /// <summary>卡片矩形边框环上的近白像素数（r/g/b 都高且彼此接近 = 白色亮边）。</summary>
