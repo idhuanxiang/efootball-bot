@@ -6,6 +6,14 @@
 > 本仓库自 v1.0.0 起独立维护，仅面向 Steam 国际服。v9.4.7 及更早的历史条目属于原始项目
 > （原作者 Dabao#1392，原始仓库 https://github.com/abababaaaa/efootball-bot），不在本仓库重复记录。
 
+## v1.1.3
+
+正式版：聚焦国内免代理更新检测、比赛页一次定位稳定性、挂机页导航同步以及运行日志跟随滚动与可读性打磨。针对国内裸网环境下直连 R2 主源与 GitHub Raw 常受阻断的问题，重构 `Updater.CheckAsync` 为主源 R2 与 Raw 直连并发探测（各 8 秒超时），均不可达时自动并发探测 jsDelivr CDN（`fastly` / `gcore` / `cdn`）与多加速镜像前缀（`ghfast.top` / `ghproxy.net` / `gh-proxy.com` / `mirror.ghproxy.com`），通过可信 CDN 或 ≥ 2 个独立镜像哈希一致共识防篡改，并在日志与错误提示中保留各通道失败诊断。
+
+导航与定位方面，修复 `SubTab_Checked` 使用 `FindName` 无法跨名称作用域找到 `PanelIntl` 子页签、并在 `SyncSubTabs` 末尾补充 `SwitchIntlModule()`，彻底消除点击「挂机」时左侧高亮「我的联赛」而右侧误显「赛前快捷设置」的错位现象；同时针对 `B` 退回比赛页首帧焦点上浮动画尚未落定的问题，调整 AI 天梯、周活动与我的联赛三场景在 `_streak == 0` 时先等待 500ms 再执行 `PlanOneShotMove`，并将 `HubTileLocator` 白框环宽恢复为 `0.005`、几何采样恢复逐像素精度且在日志输出 `protrusion[...]` / `ring[...]` 三格诊断分值，避免「锦标赛」亮白卡面干扰导致一次定位偏移。
+
+运行日志方面，为 `LogList` 启用像素级滚动（`VirtualizingPanel.ScrollUnit="Pixel"`）并改用显式 `_logFollowTail` 状态配合后台补底与可见性监听，确保多行折行或切页返回后始终稳定贴底，仅在用户主动上翻时暂停跟随；同时精简时间戳与加粗模块标签、去除 `EP=` 空值与重复的 `（vision-svc）` 后缀、修正 `wgc` 后端误报 `dxgi` 警告，并将冗长的帧环 GUID 与重复热更新提示降为 `Debug` 落盘保留。
+
 ## v1.1.2
 
 正式版：聚焦界面交互稳定性与设置页排版打磨，修复 `v1.1.1` 中的两项高影响界面问题并全面升级文档体系。针对设置页通用行 `SettingRow` 将 `double` 类型的 `LabelWidth` 直接绑定到 `ColumnDefinition.Width`（`GridLength`）导致静默失效、进而引发右侧控件整体右偏与下拉框居中错位的问题，重构模板列宽为 `Auto` 并显式绑定 `HorizontalContentAlignment="Left"`（同时保留 `Unlimited-OCR` 服务地址输入框的自适应拉伸）；针对主题弹窗内「液态玻璃」滑块 `LiquidGlassSlider` 悬停圆点时误将 `<Color>` 资源（`AccentColor`）赋给 `BorderBrush` 引发的闪退，改为绑定画刷资源 `AccentPillFill` 并一并修正左右轨道步进命令写反的问题。
