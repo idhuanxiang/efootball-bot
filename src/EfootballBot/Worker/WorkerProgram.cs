@@ -531,7 +531,7 @@ public static class WorkerProgram
                         if (Volatile.Read(ref previewOn) != 0)
                             active.SetPreview(true, latest.PreviewIntervalMs);
                         active.ApplyHotConfig(latest);
-                        await SendAsync(PipeProtocol.EvLog("Info", "已热更新运行中引擎配置（捕获/OCR 引擎/窗口绑定需重开挂机生效）"));
+                        await SendAsync(PipeProtocol.EvLog("Debug", "已热更新运行中引擎配置（捕获/OCR 引擎/窗口绑定需重开挂机生效）"));
                     }
                     else
                     {

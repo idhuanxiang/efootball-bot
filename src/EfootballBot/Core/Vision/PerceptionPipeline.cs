@@ -52,7 +52,7 @@ public sealed class PerceptionPipeline : IDisposable
                 try
                 {
                     yolo = new SidecarDetector(sidecar);
-                    log($"目标检测已启用：{yolo.Label}（vision-svc）", LogLevel.Success);
+                    log($"目标检测已启用：{yolo.Label}", LogLevel.Success);
                     return new PerceptionPipeline(yolo, cfg, factory, log);
                 }
                 catch (Exception ex)

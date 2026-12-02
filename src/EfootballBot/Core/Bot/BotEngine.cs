@@ -506,9 +506,10 @@ public sealed class BotEngine : IDisposable
         string parkSummary = _cfg.BackgroundParking.Enabled
             ? (_cfg.VirtualDisplayPark.Enabled ? "虚拟屏" : "屏外")
             : "关";
+        string epSummary = string.IsNullOrWhiteSpace(_factory.ActiveProvider) ? "" : $" · EP={_factory.ActiveProvider}";
         LogInternal(
             $"[启动] 场景就绪：{Scenario?.Name ?? mode} · 捕获={captureSummary} · " +
-            $"OCR={Ocr.EngineKind} · EP={_factory.ActiveProvider} · 手柄={PadBackendInfo.DisplayName(_cfg.Pad.Backend)} · " +
+            $"OCR={Ocr.EngineKind}{epSummary} · 手柄={PadBackendInfo.DisplayName(_cfg.Pad.Backend)} · " +
             $"停靠={parkSummary}{(_cfg.DryRun ? " · 影子模式" : "")} · " +
             (_perception.YoloEnabled ? $"YOLO={_perception.YoloLabel}" : "YOLO=无"),
             LogLevel.Success);
@@ -545,7 +546,8 @@ public sealed class BotEngine : IDisposable
             _parkTarget = parkTarget; // 重启游戏后按同一目标重新停靠（虚拟屏矩形不随进程变化）
             _parker ??= new BackgroundParker(LogInternal, _cfg.BackgroundParking.WatchdogIntervalMs);
             _parker.Start(parkWin.Handle, parkTarget);
-            if (_parker.IsParked && Capture.SidecarActive)
+            if (_parker.IsParked && Capture.SidecarActive &&
+                !string.Equals(Capture.Sidecar?.Backend, "wgc", StringComparison.OrdinalIgnoreCase))
                 LogInternal($"后台停靠与 Rust 侧车捕获同时开启（侧车后端={Capture.Sidecar?.Backend ?? "auto"}）：" +
                     "侧车走 dxgi/桌面复制时拍到的是整屏，窗口移出屏幕后画面里没有游戏——" +
                     "若连续 3 帧全黑会自动还原窗口并停用本次停靠（放弃隐藏保挂机）", LogLevel.Warn);

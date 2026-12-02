@@ -109,7 +109,7 @@ public sealed class SidecarCaptureProvider : ICaptureProvider
                 }
                 else
                 {
-                    SidecarLog?.Invoke("Info", $"sidecar 已接管捕获（PID {client.Pid} v{client.Version}，帧环 {client.Ring.Name}）");
+                    SidecarLog?.Invoke("Debug", $"sidecar 已接管捕获（PID {client.Pid} v{client.Version}，帧环 {client.Ring.Name}）");
 
                     while (!ct.IsCancellationRequested && !client.IsDisconnected)
                     {

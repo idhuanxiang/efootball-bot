@@ -68,12 +68,26 @@ public partial class MainWindow
         return null;
     }
 
-    private bool ShouldAutoScrollLogs()
+    private bool _logFollowTail = true;
+
+    private bool IsScrollAtBottom()
     {
         _logScrollViewer ??= FindVisualChild<ScrollViewer>(LogList);
         if (_logScrollViewer is null) return true;
         return _logScrollViewer.ScrollableHeight <= 1
             || _logScrollViewer.VerticalOffset >= _logScrollViewer.ScrollableHeight - 24;
+    }
+
+    private void ScrollLogsToBottom()
+    {
+        _logScrollViewer ??= FindVisualChild<ScrollViewer>(LogList);
+        _logScrollViewer?.ScrollToEnd();
+        Dispatcher.BeginInvoke(global::System.Windows.Threading.DispatcherPriority.Background, new Action(() =>
+        {
+            if (!_logFollowTail || LogList is null || !LogList.IsVisible) return;
+            _logScrollViewer ??= FindVisualChild<ScrollViewer>(LogList);
+            _logScrollViewer?.ScrollToEnd();
+        }));
     }
 
     private bool PersistConfigSafe(string context = "保存配置")
@@ -257,35 +271,55 @@ public partial class MainWindow
         LogEmptyHint.Visibility = LogList.Items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    /// <summary>同步「回到最新」浮层：贴底时隐藏并清零未读；上翻时显示未读条数。</summary>
+    /// <summary>同步「回到最新」浮层：跟随时隐藏并清零未读；上翻时显示未读条数。</summary>
     private void UpdateLogJumpBadge()
     {
         if (BtnLogJump is null || LogList is null) return;
-        bool atBottom = ShouldAutoScrollLogs();
-        if (atBottom) _logUnread = 0;
+        if (_logFollowTail) _logUnread = 0;
         BtnLogJump.Content = _logUnread > 0 ? $"↓ {_logUnread} 条新日志" : "↓ 回到最新";
-        BtnLogJump.Visibility = atBottom ? Visibility.Collapsed : Visibility.Visible;
+        BtnLogJump.Visibility = _logFollowTail ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private void LogList_ScrollChanged(object sender, ScrollChangedEventArgs e)
     {
-        // 内容增长、视口变化、用户滚动才需要重新判断；纯布局微调不重复算
         if (e.ExtentHeightChange == 0 && e.VerticalChange == 0 && e.ViewportHeightChange == 0) return;
+
+        if (e.ExtentHeightChange > 0 && _logFollowTail)
+        {
+            _logScrollViewer ??= FindVisualChild<ScrollViewer>(LogList);
+            _logScrollViewer?.ScrollToEnd();
+        }
+        else if (e.ExtentHeightChange == 0 && e.VerticalChange < 0)
+        {
+            _logFollowTail = false;
+        }
+        else if (e.VerticalChange > 0 && IsScrollAtBottom())
+        {
+            _logFollowTail = true;
+        }
+
         UpdateLogJumpBadge();
+    }
+
+    private void LogList_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (e.NewValue is true && _logFollowTail)
+            ScrollLogsToBottom();
     }
 
     private void BtnLogJump_Click(object sender, RoutedEventArgs e)
     {
+        _logFollowTail = true;
         // 回来时顺手把上翻期间多留的行收回到常规上限，再回到最后一条
         TrimLogItems(LogPanelMaxItems);
         _logUnread = 0;
-        if (LogList.Items.Count > 0) LogList.ScrollIntoView(LogList.Items[LogList.Items.Count - 1]);
+        ScrollLogsToBottom();
         UpdateLogJumpBadge();
     }
 
     private void AppendLogItem(string msg, LogLevel lv)
     {
-        bool autoScroll = ShouldAutoScrollLogs();
+        bool autoScroll = _logFollowTail;
         var m = LogPrefixRegex.Match(msg);
         string time = m.Success ? m.Groups["t"].Value : DateTime.Now.ToString("HH:mm:ss");
         string tag = m.Success ? m.Groups["tag"].Value : "";
@@ -299,7 +333,7 @@ public partial class MainWindow
         {
             _logMergeAt = DateTime.Now;
             _logMergeCount++;
-            if (_logMergeTimeRun is not null) _logMergeTimeRun.Text = $"[{time}] ";
+            if (_logMergeTimeRun is not null) _logMergeTimeRun.Text = $"{time} ";
             if (_logMergeCountRun is not null) _logMergeCountRun.Text = $"  ×{_logMergeCount}";
             _logMergeBlock.ToolTip =
                 $"同一提示在 {LogMergeWindowSeconds} 秒内出现了 {_logMergeCount} 次，已折叠成一行；完整时间序列见日志文件。";
@@ -311,16 +345,16 @@ public partial class MainWindow
             return;
         }
 
-        var tb = new TextBlock { TextWrapping = TextWrapping.Wrap, LineHeight = 18 };
+        var tb = new TextBlock { TextWrapping = TextWrapping.Wrap, LineHeight = 19 };
         if (lv is LogLevel.Warn or LogLevel.Error or LogLevel.Success)
         {
             var barBrush = lv == LogLevel.Error ? BrushBad : lv == LogLevel.Warn ? BrushWarn : BrushOk;
             tb.Inlines.Add(new Run("▎ ") { Foreground = barBrush, FontWeight = FontWeights.Bold });
         }
-        var timeRun = new Run($"[{time}] ") { Foreground = BrushLogTime };
+        var timeRun = new Run($"{time} ") { Foreground = BrushLogTime };
         tb.Inlines.Add(timeRun);
         if (!string.IsNullOrEmpty(tag))
-            tb.Inlines.Add(new Run($"{tag} ") { Foreground = BrushLogTag });
+            tb.Inlines.Add(new Run($"{tag} ") { Foreground = BrushLogTag, FontWeight = FontWeights.SemiBold });
         tb.Inlines.Add(new Run(body) { Foreground = BodyBrush(lv, tag, body) });
         // 合并计数单独一段：颜色比正文更弱，折叠后整行仍像一条「流水」而不是正文被改写
         var countRun = new Run(string.Empty) { Foreground = BrushLogTime };
@@ -331,7 +365,7 @@ public partial class MainWindow
         UpdateLogEmptyHint();
         if (autoScroll)
         {
-            LogList.ScrollIntoView(tb);
+            ScrollLogsToBottom();
         }
         else
         {
@@ -376,8 +410,8 @@ public partial class MainWindow
         foreach (var (msg, lv) in snapshot)
             if (PassesLiveLogFilter(msg, lv))
                 AppendLogItem(msg, lv);
-        if (LogList.Items.Count > 0)
-            LogList.ScrollIntoView(LogList.Items[LogList.Items.Count - 1]);
+        if (LogList.Items.Count > 0 && _logFollowTail)
+            ScrollLogsToBottom();
         _logUnread = 0;
         UpdateLogEmptyHint();
         UpdateLogJumpBadge();

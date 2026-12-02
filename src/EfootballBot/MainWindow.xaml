@@ -1048,13 +1048,15 @@
                         <Grid>
                             <ListBox x:Name="LogList" Background="Transparent" BorderThickness="0"
                                      Margin="2" FontFamily="{StaticResource NumberFont}" FontSize="{StaticResource FontSize11_5}"
+                                     VirtualizingPanel.ScrollUnit="Pixel"
+                                     IsVisibleChanged="LogList_IsVisibleChanged"
                                      MouseDoubleClick="LogList_MouseDoubleClick"
                                      ScrollViewer.ScrollChanged="LogList_ScrollChanged"
                                      ScrollViewer.VerticalScrollBarVisibility="Auto"
                                      ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                                 <ListBox.ItemContainerStyle>
                                     <Style TargetType="ListBoxItem">
-                                        <Setter Property="Padding" Value="6,2"/>
+                                        <Setter Property="Padding" Value="6,3"/>
                                         <Setter Property="Background" Value="Transparent"/>
                                         <Setter Property="Template">
                                             <Setter.Value>
