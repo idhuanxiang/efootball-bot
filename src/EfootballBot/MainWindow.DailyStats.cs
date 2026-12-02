@@ -83,6 +83,8 @@ public partial class MainWindow
         if (_selectedWeekIndex >= week.Length) _selectedWeekIndex = -1;
 
         var numFont = TryFindResource("NumberFont") as FontFamily;
+        var glowColor = (TryFindResource("AccentGlow") as SolidColorBrush)?.Color ?? Color.FromRgb(0xC0, 0x84, 0xFC);
+        var accentColor = (TryFindResource("Accent") as SolidColorBrush)?.Color ?? Color.FromRgb(0x8B, 0x5C, 0xF6);
 
         for (int i = 0; i < week.Length; i++)
         {
@@ -95,9 +97,9 @@ public partial class MainWindow
 
             var colWrap = new Border
             {
-                CornerRadius = new CornerRadius(6),
-                Margin = new Thickness(2, 0, 2, 0),
-                Padding = new Thickness(0, 4, 0, 4),
+                CornerRadius = new CornerRadius(8),
+                Margin = new Thickness(3, 0, 3, 0),
+                Padding = new Thickness(4, 6, 4, 6),
                 Cursor = Cursors.Hand,
                 Background = Brushes.Transparent,
                 ToolTip = $"{day:MM-dd}（{dayName}）：{w.Matches} 场 · {FormatDur(w.Seconds)}",
@@ -121,7 +123,7 @@ public partial class MainWindow
             var countTb = new TextBlock
             {
                 Text = w.Matches > 0 ? w.Matches.ToString() : "",
-                FontSize = 10,
+                FontSize = 10.5,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 Margin = new Thickness(0, 0, 0, 3),
             };
@@ -131,23 +133,40 @@ public partial class MainWindow
 
             var trackHost = new Grid
             {
-                Width = 10,
-                Height = 40,
+                Height = 48,
                 VerticalAlignment = VerticalAlignment.Bottom,
-                HorizontalAlignment = HorizontalAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
             };
             var ghostTrack = new Border
             {
-                CornerRadius = new CornerRadius(5),
-                Background = new SolidColorBrush(Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF)),
+                CornerRadius = new CornerRadius(7),
+                Background = new SolidColorBrush(Color.FromArgb(0x16, 0xFF, 0xFF, 0xFF)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(0x10, 0xFF, 0xFF, 0xFF)),
+                BorderThickness = new Thickness(1),
             };
             var bar = new Border
             {
-                CornerRadius = new CornerRadius(5),
-                Height = w.Matches > 0 ? Math.Max(6, 40.0 * w.Matches / max) : 0,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
                 VerticalAlignment = VerticalAlignment.Bottom,
             };
-            bar.SetResourceReference(Border.BackgroundProperty, isToday || isSelected ? "AccentGlow" : "AccentBorder");
+            if (w.Matches > 0)
+            {
+                bool bright = isToday || isSelected;
+                bar.CornerRadius = new CornerRadius(7);
+                bar.Height = Math.Max(10, 48.0 * w.Matches / max);
+                bar.Background = new LinearGradientBrush(
+                    bright ? glowColor : Color.FromArgb(0xD8, accentColor.R, accentColor.G, accentColor.B),
+                    bright ? Color.FromArgb(0x8C, accentColor.R, accentColor.G, accentColor.B) : Color.FromArgb(0x59, accentColor.R, accentColor.G, accentColor.B),
+                    new Point(0, 0), new Point(0, 1));
+            }
+            else
+            {
+                bar.CornerRadius = new CornerRadius(0, 0, 7, 7);
+                bar.Height = 4;
+                bar.Background = new SolidColorBrush(isToday
+                    ? Color.FromArgb(0x8C, glowColor.R, glowColor.G, glowColor.B)
+                    : Color.FromArgb(0x24, 0xFF, 0xFF, 0xFF));
+            }
             trackHost.Children.Add(ghostTrack);
             trackHost.Children.Add(bar);
             Grid.SetRow(trackHost, 1);
@@ -155,9 +174,10 @@ public partial class MainWindow
             var dayTb = new TextBlock
             {
                 Text = isToday ? "今天" : dayName,
-                FontSize = 10,
+                FontSize = 11,
+                FontWeight = isToday || isSelected ? FontWeights.SemiBold : FontWeights.Normal,
                 HorizontalAlignment = HorizontalAlignment.Center,
-                Margin = new Thickness(0, 5, 0, 0),
+                Margin = new Thickness(0, 6, 0, 0),
             };
             dayTb.SetResourceReference(TextBlock.ForegroundProperty, isToday || isSelected ? "TextPrimary" : "TextMuted");
             Grid.SetRow(dayTb, 2);
