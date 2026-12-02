@@ -2,7 +2,10 @@ using EfootballBot.Core.Capture;
 using EfootballBot.Core.Config;
 using EfootballBot.Core.Input;
 using EfootballBot.Core.Vision;
+using EfootballBot.Core.Bot.Match;
+using EfootballBot.Core.Bot.Scenarios.AiLadder;
 using EfootballBot.Core.Bot.Scenarios.MyLeague;
+using EfootballBot.Core.Bot.Scenarios.Weekly;
 
 // ===========================================================================
 // 架构锁 · 模块层 Core/Bot/Scenarios（v7.2）
@@ -77,6 +80,16 @@ public sealed class StudFlowController
     private readonly Action<string, LogLevel> _log;
 
     private readonly StudTrainingConfig _cfg;
+
+    private readonly bool _training;
+
+    private readonly string _tag;
+
+    private readonly ReturnToHomeGuide _homeGuide;
+
+    private bool _takenOver;
+
+    private int _unexpectedBackTries;
 
     private Phase _phase;
 
@@ -153,6 +166,9 @@ public sealed class StudFlowController
     {
         _engine = engine;
         _log = log;
+        _training = training;
+        _tag = training ? "种马培训" : "种马购买";
+        _homeGuide = new ReturnToHomeGuide(_tag, log, engine.DumpSuspiciousFrame);
         _cfg = engine.Config.StudTraining;
         _gkLeft = Math.Clamp(_cfg.BuyGoalkeeperCount, 0, 999);
         _outfieldLeft = Math.Clamp(_cfg.BuyOutfieldCount, 0, 999);
@@ -184,16 +200,98 @@ public sealed class StudFlowController
             _lastScreen = screen;
             _stall = 0;
             if (screen != StudScreen.Unknown)
-                _log($"[种马] 界面：{Describe(screen)}", LogLevel.Debug);
+            {
+                if (!_takenOver)
+                {
+                    _takenOver = true;
+                    _log($"[{_tag}] 接管：{Describe(screen)}", LogLevel.Success);
+                }
+                else
+                {
+                    _log($"[{_tag}] 界面：{Describe(screen)}", LogLevel.Info);
+                }
+            }
         }
         else if (++_stall > MaxStall)
         {
             return Abort($"在「{Describe(screen)}」停留过久");
         }
+
+        bool isOwn = _training
+            ? StudTrainingBrain.IsTrainOwnScreen(screen)
+            : StudTrainingBrain.IsBuyOwnScreen(screen);
+        if (isOwn)
+        {
+            _unexpectedBackTries = 0;
+            _homeGuide.Reset();
+        }
+        else
+        {
+            var ml = MatchBrain.Classify(obs.Detections, obs.Ocr);
+            var wk = WeeklyBrain.Classify(obs.Detections, obs.Ocr);
+            var al = AiLadderBrain.Classify(obs.Ocr);
+            bool isMainMenu = screen == StudScreen.MainMenu || ml == MatchScreen.MainMenu;
+            bool isOppositeStud = _training
+                ? StudTrainingBrain.IsBuyOwnScreen(screen)
+                : StudTrainingBrain.IsTrainOwnScreen(screen);
+            bool isOtherModule = isOppositeStud || wk != WkScreen.None || al != AlScreen.None
+                || (ml != MatchScreen.Unknown && ml != MatchScreen.MainMenu && ml != MatchScreen.InMatch
+                    && ml != MatchScreen.TitleScreen && ml != MatchScreen.BootSplash && ml != MatchScreen.HasConfirm);
+
+            if (await _homeGuide.StepAsync(obs.Frame, isMainMenu, isOwn, isOtherModule,
+                    () => _engine.Pad.Back(), isMatchHub: false) is int guideWait)
+            {
+                _stall = 0;
+                _noProgressRounds = 0;
+                return guideWait;
+            }
+
+            if (screen == StudScreen.Unknown)
+            {
+                if (ml == MatchScreen.TitleScreen)
+                {
+                    _log($"[{_tag}] 检测到标题页，按 X 进入", LogLevel.Info);
+                    await _engine.Pad.X();
+                    _stall = 0;
+                    _noProgressRounds = 0;
+                    return 2000;
+                }
+                if (ml is MatchScreen.HasConfirm or MatchScreen.BootSplash)
+                {
+                    _log($"[{_tag}] 检测到登录/公告弹窗（{MatchScreenNames.Describe(ml)}），按 A 推进", LogLevel.Info);
+                    await _engine.Pad.Confirm();
+                    _stall = 0;
+                    _noProgressRounds = 0;
+                    return 1600;
+                }
+                if (_stall >= 3 && _unexpectedBackTries < 4 &&
+                    (obs.Detections.Any(d => d.ClassName == "btn_back")
+                     || obs.Ocr.ContainsJoined("返回")
+                     || obs.Ocr.ContainsJoined("取消")))
+                {
+                    _unexpectedBackTries++;
+                    _stall = 0;
+                    _log($"[{_tag}] 当前处于非预期页面，按 B 尝试自动收敛（{_unexpectedBackTries}/4）", LogLevel.Warn);
+                    await _engine.Pad.Back();
+                    return 1800;
+                }
+            }
+        }
+
+        if (screen == StudScreen.MainMenu &&
+            _phase is not (Phase.BuyGoContract or Phase.TrainGoMyTeam or Phase.BuyDone or Phase.TrainStopped))
+        {
+            _log($"[{_tag}] 意外回到主菜单，自动重新进入流程", LogLevel.Warn);
+            _phase = _training ? Phase.TrainGoMyTeam : Phase.BuyGoContract;
+            _stall = 0;
+            _noProgressRounds = 0;
+            return 400;
+        }
+
         return _phase switch
         {
-            Phase.BuyGoContract => await BuyGoContractAsync(screen, ct),
-            Phase.BuyGoNormal => await BuyGoNormalAsync(screen, ct),
+            Phase.BuyGoContract => await BuyGoContractAsync(screen, obs, ct),
+            Phase.BuyGoNormal => await BuyGoNormalAsync(screen, obs, ct),
             Phase.BuySortOpen => await BuySortOpenAsync(screen, ct),
             Phase.BuySortNavigate => await BuySortNavigateAsync(screen, ct),
             Phase.BuySortConfirm => await BuySortConfirmAsync(screen, obs.Frame, ct),
@@ -205,8 +303,8 @@ public sealed class StudFlowController
             Phase.BuyPostAcquire => await BuyPostAcquireAsync(screen, ct),
             Phase.BuyAfterList => await BuyAfterListAsync(screen, ct),
             Phase.BuyDone => 0,
-            Phase.TrainGoMyTeam => await TrainGoMyTeamAsync(screen, ct),
-            Phase.TrainGoPlayers => await TrainGoPlayersAsync(screen, ct),
+            Phase.TrainGoMyTeam => await TrainGoMyTeamAsync(screen, obs, ct),
+            Phase.TrainGoPlayers => await TrainGoPlayersAsync(screen, obs, ct),
             Phase.TrainOpenAction => await TrainOpenActionAsync(screen, ct),
             Phase.TrainOpenFilter => await TrainOpenFilterAsync(screen, ct),
             Phase.TrainFilterReset => await TrainFilterResetAsync(screen, ct),
@@ -234,8 +332,30 @@ public sealed class StudFlowController
         };
     }
 
+    private async Task EnterMainMenuTileAsync(
+        Observation obs, string targetLabel, int fallbackOffset, CancellationToken ct)
+    {
+        var pad = _engine.Pad;
+        await pad.DpadRepeat(PadDir.Down, 4);
+        Observation navObs = obs;
+        try { navObs = await _engine.ObserveAsync(ct, forceOcr: true); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { navObs = obs; }
+
+        int? ocrOffset = HubTileLocator.FindMainMenuTileOffset(navObs.Ocr, targetLabel);
+        int offset = ocrOffset ?? fallbackOffset;
+        string rightPart = offset > 0 ? $" → 右×{offset}（{targetLabel}）" : $"（{targetLabel}）";
+        string basis = ocrOffset is not null
+            ? $"OCR 定位{targetLabel}在第 {offset + 1} 格"
+            : $"OCR 未读全底部磁贴，回退默认第 {offset + 1} 格";
+        _log($"[{_tag}] 主菜单：下×4 → 左×6 归位{rightPart} → A（{basis}）", LogLevel.Info);
+
+        await pad.DpadRepeatFast(PadDir.Left, 6);
+        if (offset > 0) await pad.DpadRepeatFast(PadDir.Right, offset);
+        await pad.Confirm();
+    }
+
     // ================= 购买 =================
-    private async Task<int> BuyGoContractAsync(StudScreen screen, CancellationToken ct)
+    private async Task<int> BuyGoContractAsync(StudScreen screen, Observation obs, CancellationToken ct)
     {
         if (screen == StudScreen.ContractHome)
         {
@@ -252,17 +372,11 @@ public sealed class StudFlowController
         if (screen != StudScreen.MainMenu)
             return await WaitAsync("等待游戏主菜单");
         _stall = 0;
-        _log("[种马购买] 主菜单：下×2 → 左×6（比赛）→ 右×2（合约）→ A", LogLevel.Info);
-        var pad = _engine.Pad;
-        await pad.Dpad(PadDir.Down);
-        await pad.Dpad(PadDir.Down);
-        await pad.DpadRepeatFast(PadDir.Left, 6);
-        await pad.DpadRepeatFast(PadDir.Right, 2);
-        await pad.Confirm();
+        await EnterMainMenuTileAsync(obs, "合约", fallbackOffset: 2, ct);
         return 1800;
     }
 
-    private async Task<int> BuyGoNormalAsync(StudScreen screen, CancellationToken ct)
+    private async Task<int> BuyGoNormalAsync(StudScreen screen, Observation obs, CancellationToken ct)
     {
         if (screen == StudScreen.ContractPlayerList)
         {
@@ -273,10 +387,15 @@ public sealed class StudFlowController
         if (screen == StudScreen.ContractHome)
         {
             _stall = 0;
-            _log("[种马购买] 合约：左×9 归位 → 右×3（普通球员）→ A", LogLevel.Info);
+            int? ocrOffset = StudTrainingBrain.FindContractCardOffset(obs.Ocr, "普通球员");
+            int offset = ocrOffset ?? 3;
+            string basis = ocrOffset is not null
+                ? $"OCR 定位普通球员在第 {offset + 1} 格"
+                : $"OCR 未读全合约卡片，回退默认第 {offset + 1} 格";
+            _log($"[种马购买] 合约：左×9 归位 → 右×{offset}（普通球员）→ A（{basis}）", LogLevel.Info);
             var pad = _engine.Pad;
             await pad.DpadRepeatFast(PadDir.Left, 9);
-            await pad.DpadRepeatFast(PadDir.Right, 3);
+            if (offset > 0) await pad.DpadRepeatFast(PadDir.Right, offset);
             await pad.Confirm();
             return 1600;
         }
@@ -559,7 +678,7 @@ public sealed class StudFlowController
     }
 
     // ================= 培训（筛选） =================
-    private async Task<int> TrainGoMyTeamAsync(StudScreen screen, CancellationToken ct)
+    private async Task<int> TrainGoMyTeamAsync(StudScreen screen, Observation obs, CancellationToken ct)
     {
         if (screen == StudScreen.MyTeamHome)
         {
@@ -584,17 +703,11 @@ public sealed class StudFlowController
         if (screen != StudScreen.MainMenu)
             return await WaitAsync("等待游戏主菜单");
         _stall = 0;
-        _log("[种马培训] 主菜单：下×2 → 左×6（比赛）→ 右×1（我的球队）→ A", LogLevel.Info);
-        var pad = _engine.Pad;
-        await pad.Dpad(PadDir.Down);
-        await pad.Dpad(PadDir.Down);
-        await pad.DpadRepeatFast(PadDir.Left, 6);
-        await pad.DpadRepeatFast(PadDir.Right, 1);
-        await pad.Confirm();
+        await EnterMainMenuTileAsync(obs, "我的球队", fallbackOffset: 1, ct);
         return 1800;
     }
 
-    private async Task<int> TrainGoPlayersAsync(StudScreen screen, CancellationToken ct)
+    private async Task<int> TrainGoPlayersAsync(StudScreen screen, Observation obs, CancellationToken ct)
     {
         if (screen == StudScreen.SquadList)
         {
@@ -614,10 +727,15 @@ public sealed class StudFlowController
         if (screen != StudScreen.MyTeamHome)
             return await WaitAsync("等待我的球队首页");
         _stall = 0;
-        _log("[种马培训] 我的球队：左×9 归位 → 右×1（球员）→ A", LogLevel.Info);
+        int? ocrOffset = StudTrainingBrain.FindMyTeamCardOffset(obs.Ocr, "球员");
+        int offset = ocrOffset ?? 1;
+        string basis = ocrOffset is not null
+            ? $"OCR 定位球员在第 {offset + 1} 格"
+            : $"OCR 未读全我的球队卡片，回退默认第 {offset + 1} 格";
+        _log($"[种马培训] 我的球队：左×9 归位 → 右×{offset}（球员）→ A（{basis}）", LogLevel.Info);
         var pad = _engine.Pad;
         await pad.DpadRepeatFast(PadDir.Left, 9);
-        await pad.DpadRepeatFast(PadDir.Right, 1);
+        if (offset > 0) await pad.DpadRepeatFast(PadDir.Right, offset);
         await pad.Confirm();
         return 1600;
     }

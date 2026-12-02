@@ -1,6 +1,9 @@
+using EfootballBot.Core.Bot.Match;
 using EfootballBot.Core.Bot.Scenarios.Stud;
 using EfootballBot.Core.Capture;
+using EfootballBot.Core.Inference;
 using EfootballBot.Core.Vision;
+using EfootballBot.Core.Vision.Yolo;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -123,4 +126,94 @@ public class StudTrainingTests
         => new(text, cx - 0.08, cy - 0.015, 0.16, 0.03);
 
     private static OcrResult Ocr(params OcrWord[] words) => new(words, 1, 1);
+
+    [Fact]
+    public void MainMenu_Contract_And_MyTeam_Dynamic_Offset_On_Real_Frames()
+    {
+        var ocr = TestOcr.Shared;
+
+        var menu = RunOcr(ocr, Path.Combine(StudDir, "stud_01_main_menu.png"), out _);
+        Assert.Equal(0, HubTileLocator.FindMainMenuTileOffset(menu, "比赛"));
+        Assert.Equal(1, HubTileLocator.FindMainMenuTileOffset(menu, "我的球队"));
+        Assert.Equal(2, HubTileLocator.FindMainMenuTileOffset(menu, "合约"));
+
+        var contractHome = RunOcr(ocr, Path.Combine(StudDir, "stud_03_contract_home.png"), out _);
+        Assert.Equal(2, StudTrainingBrain.FindContractCardOffset(contractHome, "可自定义物品"));
+
+        var contractNormal = RunOcr(ocr, Path.Combine(StudDir, "stud_04_contract_normal.png"), out _);
+        int? normalOff = StudTrainingBrain.FindContractCardOffset(contractNormal, "普通球员");
+        _out.WriteLine($"contract 普通球员 offset = {normalOff}");
+        Assert.Equal(2, normalOff);
+
+        var myteam = RunOcr(ocr, Path.Combine(StudDir, "stud_13_myteam_home.png"), out _);
+        int? playersOff = StudTrainingBrain.FindMyTeamCardOffset(myteam, "球员");
+        _out.WriteLine($"myteam 球员 offset = {playersOff}");
+        Assert.Equal(1, playersOff);
+
+        // 合成乱序卡片验证动态坐标排序
+        var reorderedContract = Ocr(
+            W("普通球员", 0.20, 0.55),
+            W("组合包", 0.50, 0.55),
+            W("特殊球员名单", 0.80, 0.55));
+        Assert.Equal(0, StudTrainingBrain.FindContractCardOffset(reorderedContract, "普通球员"));
+
+        var reorderedMyTeam = Ocr(
+            W("球衣", 0.20, 0.55),
+            W("比赛计划", 0.50, 0.55),
+            W("球员", 0.80, 0.55));
+        Assert.Equal(2, StudTrainingBrain.FindMyTeamCardOffset(reorderedMyTeam, "球员"));
+    }
+
+    [Fact]
+    public void OwnScreenHelpers_AreMutuallyExclusive()
+    {
+        foreach (StudScreen s in Enum.GetValues<StudScreen>())
+        {
+            bool buy = StudTrainingBrain.IsBuyOwnScreen(s);
+            bool train = StudTrainingBrain.IsTrainOwnScreen(s);
+            Assert.False(buy && train, $"界面 {s} 不能同时属于购买和培训");
+        }
+        Assert.False(StudTrainingBrain.IsBuyOwnScreen(StudScreen.MainMenu));
+        Assert.False(StudTrainingBrain.IsTrainOwnScreen(StudScreen.MainMenu));
+        Assert.False(StudTrainingBrain.IsBuyOwnScreen(StudScreen.Unknown));
+        Assert.False(StudTrainingBrain.IsTrainOwnScreen(StudScreen.Unknown));
+    }
+
+    [Fact]
+    public void Probe_YoloConfidence_On_StudFrames()
+    {
+        string repoRoot = Path.GetFullPath(Path.Combine(TestDir, "..", ".."));
+        string modelPath = Path.Combine(repoRoot, "src", "EfootballBot", "models", "yolo", "yolo26n.onnx");
+        string classesPath = Path.Combine(repoRoot, "src", "EfootballBot", "models", "yolo", "classes.txt");
+        Assert.True(File.Exists(modelPath), $"缺少 YOLO 模型: {modelPath}");
+
+        var factory = new OnnxSessionFactory(null);
+        using var yolo = new YoloDetector(modelPath, classesPath, factory, 0.25f, 0.45f);
+
+        string[] files =
+        {
+            "stud_01_main_menu.png",
+            "stud_03_contract_home.png",
+            "stud_06_normal_list.png",
+            "stud_08_contract_detail.png",
+            "stud_09_payment.png",
+            "stud_13_myteam_home.png",
+            "stud_15_squad_list.png",
+            "stud_17_filter_top.png",
+            "stud_26_player_detail.png",
+            "stud_29_skill_training.png",
+            "stud_33_skill_result.png",
+        };
+
+        foreach (string file in files)
+        {
+            string path = Path.Combine(StudDir, file);
+            var bgra = TestFrameLoader.LoadPngBgra(path, out int w, out int h);
+            var dets = yolo.Detect(new FrameData(bgra, w, h, 0));
+            string summary = dets.Count == 0
+                ? "(none)"
+                : string.Join(", ", dets.OrderByDescending(d => d.Score).Select(d => $"{d.ClassName}:{d.Score:F3}"));
+            _out.WriteLine($"YOLO {file} => {summary}");
+        }
+    }
 }

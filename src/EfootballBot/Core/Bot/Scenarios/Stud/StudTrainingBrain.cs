@@ -290,6 +290,48 @@ public static class StudTrainingBrain
         return null;
     }
 
+    public static bool IsBuyOwnScreen(StudScreen screen) => screen is
+        StudScreen.ContractHome or StudScreen.ContractPlayerList or StudScreen.SortPopup
+        or StudScreen.ContractDetail or StudScreen.PaymentConfirm or StudScreen.AcquiredPopup
+        or StudScreen.PostAcquireDetail;
+
+    public static bool IsTrainOwnScreen(StudScreen screen) => screen is
+        StudScreen.MyTeamHome or StudScreen.SquadList or StudScreen.ActionMenu
+        or StudScreen.Filter or StudScreen.PositionFilter or StudScreen.TrainingFilter
+        or StudScreen.RatingFilter or StudScreen.TrainingPlayerDetail or StudScreen.PlayerActions
+        or StudScreen.SkillTraining or StudScreen.SkillItemSelect or StudScreen.SkillConfirm
+        or StudScreen.SkillResult;
+
+    private static readonly string[] ContractCards = { "特殊球员名单", "组合包", "可自定义物品", "普通球员" };
+    private static readonly string[] MyTeamCards = { "比赛计划", "球员", "球衣", "自定义球场" };
+
+    /// <summary>合约首页横向卡片 OCR 动态定位（如「普通球员」）。</summary>
+    public static int? FindContractCardOffset(OcrResult ocr, string target = "普通球员")
+        => FindCardOffset(ocr, ContractCards, target);
+
+    /// <summary>我的球队首页横向卡片 OCR 动态定位（如「球员」）。</summary>
+    public static int? FindMyTeamCardOffset(OcrResult ocr, string target = "球员")
+        => FindCardOffset(ocr, MyTeamCards, target);
+
+    private static int? FindCardOffset(OcrResult ocr, IReadOnlyList<string> labels, string target)
+    {
+        var cards = new List<(double X, string Label)>();
+        foreach (var w in ocr.Words)
+        {
+            if (w.CenterY is < 0.25 or > 0.92 || w.CenterX > 0.99) continue;
+            string norm = w.NormText.Replace(" ", "");
+            string? label = labels.FirstOrDefault(l => norm == l)
+                ?? (labels == MyTeamCards && norm == "球场" ? "自定义球场" : null);
+            if (label is null) continue;
+            if (cards.Any(c => Math.Abs(c.X - w.CenterX) < 0.04)) continue;
+            cards.Add((w.CenterX, label));
+        }
+        if (cards.Select(c => c.Label).Distinct().Count() < 2) return null;
+        cards.Sort((a, b) => a.X.CompareTo(b.X));
+        int idx = cards.FindIndex(c => c.Label == target);
+        return idx >= 0 ? idx : null;
+    }
+
     private static bool IsBrightBand(FrameData f, double cy, double h)
     {
         int y0 = Math.Clamp((int)((cy - Math.Max(0.012, h * 0.45)) * f.Height), 0, f.Height - 1);

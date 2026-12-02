@@ -317,7 +317,13 @@ public static class HubTileLocator
     /// 只在底部行 y≈0.62~0.92 且认出 ≥3 个不同标签时才可信；否则返回 null 让调用方
     /// 回退原「下×2→左×6」饱和归位——主菜单标签 OCR 偶发读不全，绝不瞎猜格位。
     /// </summary>
-    public static int? FindMainMenuMatchOffset(OcrResult ocr)
+    public static int? FindMainMenuMatchOffset(OcrResult ocr) => FindMainMenuTileOffset(ocr, "比赛");
+
+    /// <summary>
+    /// 主菜单指定磁贴在底部卡片行的格位（0 起，按屏幕从左到右）。
+    /// 只在底部行 y≈0.62~0.92 且认出 ≥3 个不同标签时才可信；否则返回 null 让调用方回退固定归位。
+    /// </summary>
+    public static int? FindMainMenuTileOffset(OcrResult ocr, string targetLabel)
     {
         var tiles = new List<(double X, string Label)>();
         foreach (var w in ocr.Words)
@@ -334,7 +340,7 @@ public static class HubTileLocator
         // 交叉验证：至少认出 3 个不同标签，才认为这帧的底部行读全了
         if (tiles.Select(t => t.Label).Distinct().Count() < 3) return null;
         tiles.Sort((a, b) => a.X.CompareTo(b.X));
-        int idx = tiles.FindIndex(t => t.Label == "比赛");
+        int idx = tiles.FindIndex(t => t.Label == targetLabel);
         return idx >= 0 ? idx : null;
     }
 }
