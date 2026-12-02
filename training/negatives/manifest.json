@@ -6,7 +6,10 @@
     "btn_confirm",
     "coin_bar",
     "main_menu",
-    "item_row"
+    "item_row",
+    "skill_slot_empty",
+    "sort_arrow_up",
+    "sort_arrow_down"
   ],
   "label_rule": "每帧只标确定存在的目标。这批页面共有的只有左下蓝色返回按钮（class 1）；顶部「对阵AI/对阵玩家」白色胶囊、活动横版卡、灰色「进入/继续」按钮都不是 6 类目标，不标。按 labeling_guide.md 第 4 条，看不清/不确定的宁可不标。",
   "btn_back_box": "1 0.127 0.936 0.186 0.058（labeling_guide.md 实测参考坐标，返回按钮在所有页面位置固定）",

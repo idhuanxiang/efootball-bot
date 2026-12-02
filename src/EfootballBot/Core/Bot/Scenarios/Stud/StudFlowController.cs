@@ -294,7 +294,7 @@ public sealed class StudFlowController
             Phase.BuyGoNormal => await BuyGoNormalAsync(screen, obs, ct),
             Phase.BuySortOpen => await BuySortOpenAsync(screen, ct),
             Phase.BuySortNavigate => await BuySortNavigateAsync(screen, ct),
-            Phase.BuySortConfirm => await BuySortConfirmAsync(screen, obs.Frame, ct),
+            Phase.BuySortConfirm => await BuySortConfirmAsync(screen, obs, ct),
             Phase.BuySortClose => await BuySortCloseAsync(screen, ct),
             Phase.BuyPick => await BuyPickAsync(screen, ct),
             Phase.BuyDetail => await BuyDetailAsync(screen, ct),
@@ -320,7 +320,7 @@ public sealed class StudFlowController
             Phase.TrainPickPlayer => await TrainPickPlayerAsync(screen, ct),
             Phase.TrainPlayerDetail => await TrainPlayerDetailAsync(screen, ct),
             Phase.TrainPlayerActions => await TrainPlayerActionsAsync(screen, ct),
-            Phase.TrainSkillPage => await TrainSkillPageAsync(screen, obs.Frame, ct),
+            Phase.TrainSkillPage => await TrainSkillPageAsync(screen, obs, ct),
             Phase.TrainSkillItem => await TrainSkillItemAsync(screen, ct),
             Phase.TrainSkillConfirm => await TrainSkillConfirmAsync(screen, ct),
             Phase.TrainSkillResult => await TrainSkillResultAsync(screen, obs.Ocr, ct),
@@ -444,7 +444,7 @@ public sealed class StudFlowController
         return 900;
     }
 
-    private async Task<int> BuySortConfirmAsync(StudScreen screen, FrameData frame, CancellationToken ct)
+    private async Task<int> BuySortConfirmAsync(StudScreen screen, Observation obs, CancellationToken ct)
     {
         if (screen == StudScreen.ContractPlayerList)
         {
@@ -454,7 +454,7 @@ public sealed class StudFlowController
         if (screen != StudScreen.SortPopup)
             return await WaitAsync("等待排序弹窗");
         _stall = 0;
-        bool? up = MaxLevelSwapBrain.IsSortArrowUp(frame);
+        bool? up = StudTrainingBrain.IsSortArrowUp(obs.Detections, obs.Frame);
         if (up == false && _sortFlips < 2)
         {
             _sortFlips++;
@@ -1149,7 +1149,7 @@ public sealed class StudFlowController
         return 1300;
     }
 
-    private async Task<int> TrainSkillPageAsync(StudScreen screen, FrameData frame, CancellationToken ct)
+    private async Task<int> TrainSkillPageAsync(StudScreen screen, Observation obs, CancellationToken ct)
     {
         if (screen == StudScreen.SkillItemSelect)
         {
@@ -1168,13 +1168,13 @@ public sealed class StudFlowController
         _stall = 0;
         if (!_skillSlotEmpty)
         {
-            _skillSlotEmpty = StudTrainingBrain.HasEmptySkillSlot(frame);
+            _skillSlotEmpty = StudTrainingBrain.HasEmptySkillSlot(obs.Detections, obs.Frame);
             if (!_skillSlotEmpty && ++_slotProbeTries <= 3)
                 return 500; // 过场帧未渲染完，重探
             if (!_skillSlotEmpty)
             {
                 _log("[种马培训] 5 个附加技巧槽都没有蓝色加号（已满/已学）：B 退出，换下一名；" +
-                     $"蓝色像素={string.Join("/", StudTrainingBrain.SkillSlotBlueCounts(frame))}", LogLevel.Warn);
+                     $"蓝色像素={string.Join("/", StudTrainingBrain.SkillSlotBlueCounts(obs.Frame))}", LogLevel.Warn);
                 await _engine.Pad.Back();
                 _phase = Phase.TrainSkillBackDetail;
                 return 1200;

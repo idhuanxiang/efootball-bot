@@ -61,6 +61,9 @@ public static class AutoLabelGuard
         "coin_bar",
         "main_menu",
         "item_row",
+        "skill_slot_empty",
+        "sort_arrow_up",
+        "sort_arrow_down",
     };
 
     private static readonly Dictionary<string, int> ClassMap = BuildClassMap();

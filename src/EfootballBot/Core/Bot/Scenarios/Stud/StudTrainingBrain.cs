@@ -1,5 +1,7 @@
 using EfootballBot.Core.Capture;
 using EfootballBot.Core.Vision;
+using EfootballBot.Core.Vision.Yolo;
+using EfootballBot.Core.Bot.Scenarios.MyLeague;
 
 // ===========================================================================
 // 架构锁 · 模块层 Core/Bot/Scenarios（v7.2）
@@ -167,6 +169,32 @@ public static class StudTrainingBrain
     /// 「第一格不是加号」并把所有球员跳过，因此改为扫描 5 个槽位。
     /// </summary>
     public static bool HasEmptySkillSlot(FrameData f) => SkillSlotBlueCounts(f).Any(c => c >= 25);
+
+    /// <summary>优先采信 YOLO 检出的空附加技巧槽（skill_slot_empty），未检出时回退像素蓝加号探针。</summary>
+    public static bool HasEmptySkillSlot(IReadOnlyList<YoloDetection> dets, FrameData f)
+    {
+        if (dets.Any(d => d.ClassName == "skill_slot_empty" && d.Score >= 0.45f))
+            return true;
+        return HasEmptySkillSlot(f);
+    }
+
+    /// <summary>优先采信 YOLO 检出的排序箭头方向（sort_arrow_up / sort_arrow_down），未检出时回退像素探针。</summary>
+    public static bool? IsSortArrowUp(IReadOnlyList<YoloDetection> dets, FrameData f)
+    {
+        YoloDetection? best = null;
+        foreach (var d in dets)
+        {
+            if (d.Score < 0.45f) continue;
+            if (d.ClassName is "sort_arrow_up" or "sort_arrow_down")
+            {
+                if (best is null || d.Score > best.Score)
+                    best = d;
+            }
+        }
+        if (best is not null)
+            return best.ClassName == "sort_arrow_up";
+        return MaxLevelSwapBrain.IsSortArrowUp(f);
+    }
     /// <summary>5 个附加技巧槽中心区域的蓝色像素数（排障日志用；顺序=左上/右上/左中/右中/左下）。</summary>
     public static int[] SkillSlotBlueCounts(FrameData f) => new[]
     {

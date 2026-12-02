@@ -9,3 +9,6 @@ names:
   3: coin_bar
   4: main_menu
   5: item_row
+  6: skill_slot_empty
+  7: sort_arrow_up
+  8: sort_arrow_down

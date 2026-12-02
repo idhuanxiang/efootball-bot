@@ -216,4 +216,23 @@ public class StudTrainingTests
             _out.WriteLine($"YOLO {file} => {summary}");
         }
     }
+
+    [Fact]
+    public void Yolo_SkillSlot_And_SortArrow_Precedence_And_Fallback()
+    {
+        var blackFrame = new FrameData(new byte[1280 * 720 * 4], 1280, 720, 0);
+
+        Assert.False(StudTrainingBrain.HasEmptySkillSlot(Array.Empty<YoloDetection>(), blackFrame));
+        Assert.True(StudTrainingBrain.HasEmptySkillSlot(
+            new[] { new YoloDetection("skill_slot_empty", 6, 0.72f, 0.52f, 0.24f, 0.11f, 0.13f) },
+            blackFrame));
+
+        Assert.Null(StudTrainingBrain.IsSortArrowUp(Array.Empty<YoloDetection>(), blackFrame));
+        Assert.True(StudTrainingBrain.IsSortArrowUp(
+            new[] { new YoloDetection("sort_arrow_up", 7, 0.81f, 0.94f, 0.08f, 0.03f, 0.06f) },
+            blackFrame));
+        Assert.False(StudTrainingBrain.IsSortArrowUp(
+            new[] { new YoloDetection("sort_arrow_down", 8, 0.85f, 0.94f, 0.08f, 0.03f, 0.06f) },
+            blackFrame));
+    }
 }

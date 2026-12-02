@@ -78,8 +78,8 @@ def class_order() -> list[str]:
     yaml_order = [yaml_names[i] for i in sorted(yaml_names)]
     if yaml_order != classes:
         fail(f"data.yaml 与 classes.txt 类别顺序不一致：{yaml_order} vs {classes}")
-    if len(classes) != 6:
-        fail(f"类别数应为 6，实读 {len(classes)}；运行时 C# 侧按 6 类硬编码了类名")
+    if len(classes) < 6:
+        fail(f"类别数至少应为 6，实读 {len(classes)}；运行时 C# 侧依赖前 6 类")
     return classes
 
 

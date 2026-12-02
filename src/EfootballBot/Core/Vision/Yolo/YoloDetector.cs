@@ -198,10 +198,14 @@ public sealed class YoloDetector : IDisposable
         }
 
         // 常规预测头：[1, 4+nc, N]（Ultralytics 默认）或 [1, N, 4+nc]
-        int attrs = 4 + numClasses;
-        if (d1 == attrs || d2 == attrs)
+        // 兼容旧 6 类 ONNX（[1, 10, N]）与新 9 类 ONNX（[1, 13, N]）共用 9 类 classes.txt
+        int maxAttrs = 4 + numClasses;
+        bool chFirst = d1 >= 5 && d1 <= maxAttrs && d2 > d1;
+        bool chLast = !chFirst && d2 >= 5 && d2 <= maxAttrs && d1 > d2;
+        if (chFirst || chLast)
         {
-            bool chFirst = d1 == attrs; // [1, attrs, N]
+            int attrs = chFirst ? d1 : d2;
+            int modelClasses = Math.Min(numClasses, attrs - 4);
             int n = chFirst ? d2 : d1;
             for (int i = 0; i < n; i++)
             {
@@ -212,7 +216,7 @@ public sealed class YoloDetector : IDisposable
 
                 int best = -1;
                 float bestScore = 0f;
-                for (int c = 0; c < numClasses; c++)
+                for (int c = 0; c < modelClasses; c++)
                 {
                     float s = chFirst ? output[0, 4 + c, i] : output[0, i, 4 + c];
                     if (s > bestScore) { bestScore = s; best = c; }

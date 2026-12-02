@@ -20,7 +20,7 @@ DEFAULT_SRC = pathlib.Path(r"C:\Users\20603\Desktop\新建文件夹\data\samples
 DATASET = ROOT / "training" / "dataset"
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 NEGATIVE_PAGES = {"InMatch", "BootSplash", "TitleScreen"}
-NUM_CLASSES = 6
+NUM_CLASSES = 9
 VAL_EVERY = 10
 
 
