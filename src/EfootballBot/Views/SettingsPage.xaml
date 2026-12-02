@@ -113,6 +113,67 @@
 
                             <Rectangle Style="{StaticResource Hairline}" Margin="0,10,0,12"/>
 
+                            <!-- 作息调度（状态栏胶囊点击直达本页） -->
+                            <StackPanel Orientation="Horizontal">
+                                <CheckBox x:Name="ChkScheduleEnabled" x:FieldModifier="internal" FontWeight="SemiBold"
+                                          Content="作息调度：每日活跃时段与挂机时长上限"
+                                          Checked="On_ChkScheduleEnabled_Changed" Unchecked="On_ChkScheduleEnabled_Changed"/>
+                                <Border Style="{StaticResource BadgeRec}">
+                                    <TextBlock Text="建议开启" FontSize="{StaticResource FontSize10_5}" Foreground="{DynamicResource AccentGlow}"/>
+                                </Border>
+                            </StackPanel>
+                            <Grid Margin="24,10,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Margin="0,0,24,0">
+                                    <TextBlock Text="活跃时段" Style="{StaticResource FieldLabel}" Margin="0,0,0,5"/>
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBox x:Name="TxtScheduleStart" x:FieldModifier="internal" Width="72" Text="09:00"
+                                                 TextChanged="On_ScheduleField_TextChanged"/>
+                                        <TextBlock Text="至" Style="{StaticResource FieldLabel}" Margin="7,0,7,0"/>
+                                        <TextBox x:Name="TxtScheduleEnd" x:FieldModifier="internal" Width="72" Text="23:30"
+                                                 TextChanged="On_ScheduleField_TextChanged"/>
+                                    </StackPanel>
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Margin="0,0,24,0">
+                                    <TextBlock Text="每日上限" Style="{StaticResource FieldLabel}" Margin="0,0,0,5"/>
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBox x:Name="TxtScheduleCap" x:FieldModifier="internal" Width="58" Text="6"
+                                                 TextChanged="On_ScheduleField_TextChanged"/>
+                                        <TextBlock Text="小时" Style="{StaticResource FieldLabel}" Margin="7,0,0,0"/>
+                                    </StackPanel>
+                                </StackPanel>
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock Text="启停漂移" Style="{StaticResource FieldLabel}" Margin="0,0,0,5"/>
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBox x:Name="TxtScheduleDrift" x:FieldModifier="internal" Width="58" Text="20"
+                                                 TextChanged="On_ScheduleField_TextChanged"/>
+                                        <TextBlock Text="分钟" Style="{StaticResource FieldLabel}" Margin="7,0,0,0"/>
+                                    </StackPanel>
+                                </StackPanel>
+                            </Grid>
+                            <TextBlock x:Name="TxtScheduleError" x:FieldModifier="internal" Foreground="{DynamicResource Danger}" FontSize="{StaticResource FontSize11_5}"
+                                       Margin="24,8,0,0" Visibility="Collapsed" TextWrapping="Wrap"/>
+                            <Grid Margin="24,8,0,0" MaxWidth="680" HorizontalAlignment="Left">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                                <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
+                                <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}" Text="只在活跃时段挂机，每日累计到上限自动休息；启停时间每日随机漂移，运行中会随机短暂离开"/>
+                                <Ellipse Grid.Row="1" Style="{StaticResource BulletDot}"/>
+                                <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}" Text="支持跨午夜时段（如 22:00–02:00）；到点自动暂停/恢复，无需人工干预"/>
+                            </Grid>
+
+                            <Rectangle Style="{StaticResource Hairline}" Margin="0,10,0,12"/>
+
                             <StackPanel Orientation="Horizontal">
                                 <CheckBox x:Name="ChkVirtualDisplay" x:FieldModifier="internal" FontWeight="SemiBold"
                                           Content="虚拟显示器后台：游戏停靠到一块看不见的屏幕"/>
@@ -200,72 +261,6 @@
                             </StackPanel>
                             <TextBlock x:Name="TxtIdleError" x:FieldModifier="internal" Foreground="{DynamicResource Danger}" FontSize="{StaticResource FontSize11_5}"
                                        Margin="0,9,0,0" Visibility="Collapsed" TextWrapping="Wrap"/>
-                        </StackPanel>
-                    </Border>
-
-                    <!-- 作息调度（归属防检测 Imp1：状态栏胶囊点击直达） -->
-                    <Border Style="{StaticResource Card}" Tag="Imp1" Margin="0,0,0,12">
-                        <StackPanel>
-                            <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
-                                <Rectangle Style="{StaticResource CardTitleBar}"/>
-                                <StackPanel>
-                                    <TextBlock Text="作息调度" Style="{StaticResource H2}"/>
-                                    <TextBlock Text="设置每日活跃时段与挂机时长上限，到点自动休息并恢复，避免全天候在线" Foreground="{DynamicResource TextMuted}"
-                                               FontSize="{StaticResource FontSize11_5}" Margin="0,2,0,0"/>
-                                </StackPanel>
-                            </StackPanel>
-                            <CheckBox x:Name="ChkScheduleEnabled" x:FieldModifier="internal" FontWeight="SemiBold"
-                                      Content="启用作息调度（每日活跃时段与时长上限）"
-                                      Checked="On_ChkScheduleEnabled_Changed" Unchecked="On_ChkScheduleEnabled_Changed"/>
-                            <Grid Margin="0,12,0,0">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="Auto"/>
-                                    <ColumnDefinition Width="Auto"/>
-                                    <ColumnDefinition Width="*"/>
-                                </Grid.ColumnDefinitions>
-                                <StackPanel Grid.Column="0" Margin="0,0,24,0">
-                                    <TextBlock Text="活跃时段" Style="{StaticResource FieldLabel}" Margin="0,0,0,5"/>
-                                    <StackPanel Orientation="Horizontal">
-                                        <TextBox x:Name="TxtScheduleStart" x:FieldModifier="internal" Width="72" Text="09:00"
-                                                 TextChanged="On_ScheduleField_TextChanged"/>
-                                        <TextBlock Text="至" Style="{StaticResource FieldLabel}" Margin="7,0,7,0"/>
-                                        <TextBox x:Name="TxtScheduleEnd" x:FieldModifier="internal" Width="72" Text="23:30"
-                                                 TextChanged="On_ScheduleField_TextChanged"/>
-                                    </StackPanel>
-                                </StackPanel>
-                                <StackPanel Grid.Column="1" Margin="0,0,24,0">
-                                    <TextBlock Text="每日上限" Style="{StaticResource FieldLabel}" Margin="0,0,0,5"/>
-                                    <StackPanel Orientation="Horizontal">
-                                        <TextBox x:Name="TxtScheduleCap" x:FieldModifier="internal" Width="58" Text="6"
-                                                 TextChanged="On_ScheduleField_TextChanged"/>
-                                        <TextBlock Text="小时" Style="{StaticResource FieldLabel}" Margin="7,0,0,0"/>
-                                    </StackPanel>
-                                </StackPanel>
-                                <StackPanel Grid.Column="2">
-                                    <TextBlock Text="启停漂移" Style="{StaticResource FieldLabel}" Margin="0,0,0,5"/>
-                                    <StackPanel Orientation="Horizontal">
-                                        <TextBox x:Name="TxtScheduleDrift" x:FieldModifier="internal" Width="58" Text="20"
-                                                 TextChanged="On_ScheduleField_TextChanged"/>
-                                        <TextBlock Text="分钟" Style="{StaticResource FieldLabel}" Margin="7,0,0,0"/>
-                                    </StackPanel>
-                                </StackPanel>
-                            </Grid>
-                            <TextBlock x:Name="TxtScheduleError" x:FieldModifier="internal" Foreground="{DynamicResource Danger}" FontSize="{StaticResource FontSize11_5}"
-                                       Margin="0,8,0,0" Visibility="Collapsed" TextWrapping="Wrap"/>
-                            <Grid Margin="0,12,0,0" MaxWidth="680" HorizontalAlignment="Left">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="Auto"/>
-                                    <ColumnDefinition Width="*"/>
-                                </Grid.ColumnDefinitions>
-                                <Grid.RowDefinitions>
-                                    <RowDefinition Height="Auto"/>
-                                    <RowDefinition Height="Auto"/>
-                                </Grid.RowDefinitions>
-                                <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
-                                <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}" Text="只在活跃时段挂机，每日累计到上限自动休息；启停时间每日随机漂移，运行中会随机短暂离开"/>
-                                <Ellipse Grid.Row="1" Style="{StaticResource BulletDot}"/>
-                                <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}" Text="支持跨午夜时段（如 22:00–02:00）；到点自动暂停/恢复，无需人工干预"/>
-                            </Grid>
                         </StackPanel>
                     </Border>
 
