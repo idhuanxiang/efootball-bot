@@ -203,14 +203,14 @@
                         </StackPanel>
                     </Border>
 
-                    <!-- 作息调度（独立二级页 Imp4：状态栏胶囊点击直达） -->
-                    <Border Style="{StaticResource Card}" Tag="Imp4" Margin="0,0,0,12">
+                    <!-- 作息调度（归属防检测 Imp1：状态栏胶囊点击直达） -->
+                    <Border Style="{StaticResource Card}" Tag="Imp1" Margin="0,0,0,12">
                         <StackPanel>
                             <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
                                 <Rectangle Style="{StaticResource CardTitleBar}"/>
                                 <StackPanel>
                                     <TextBlock Text="作息调度" Style="{StaticResource H2}"/>
-                                    <TextBlock Text="每日活跃时段与挂机时长上限，到点自动暂停与恢复" Foreground="{DynamicResource TextMuted}"
+                                    <TextBlock Text="设置每日活跃时段与挂机时长上限，到点自动休息并恢复，避免全天候在线" Foreground="{DynamicResource TextMuted}"
                                                FontSize="{StaticResource FontSize11_5}" Margin="0,2,0,0"/>
                                 </StackPanel>
                             </StackPanel>
@@ -287,7 +287,7 @@
                                 <StackPanel Orientation="Horizontal">
                                     <Button x:Name="BtnRecordHotkeyMain" x:FieldModifier="internal" Content="点击记录按键" Width="180"
                                             Style="{StaticResource GhostBtn}" Click="On_BtnRecordHotkeyMain_Click"/>
-                                    <TextBlock x:Name="LblHotkeyMain" x:FieldModifier="internal" Text="Ctrl+Shift+Q"
+                                    <TextBlock x:Name="LblHotkeyMain" x:FieldModifier="internal" Text="Ctrl+T"
                                                Foreground="{DynamicResource AccentGlow}" FontSize="{StaticResource FontSize12}" FontWeight="SemiBold"
                                                VerticalAlignment="Center" Margin="12,0,0,0"/>
                                 </StackPanel>

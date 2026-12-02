@@ -49,7 +49,7 @@
                         <Border Style="{StaticResource Card}" Margin="0">
                             <StackPanel>
                                 <TextBlock Text="赛前快捷设置" Style="{StaticResource PageTitle}"/>
-                                <TextBlock Style="{StaticResource PageSub}" Text="开赛前先把画质、分辨率与键位调好"/>
+                                <TextBlock Style="{StaticResource PageSub}" Text="挂机前快速启动游戏或打开官方 Settings 工具，调好 720p 窗口化与键位"/>
 
                                 <WrapPanel Orientation="Horizontal" Margin="0,16,0,0">
                                     <Button x:Name="BtnLaunchGame" x:FieldModifier="internal" Content="快速打开游戏" Style="{StaticResource PrimaryBtn}"
@@ -100,7 +100,7 @@
                         <Border Style="{StaticResource Card}">
                             <StackPanel>
                                 <TextBlock Text="我的联赛挂机" Style="{StaticResource PageTitle}"/>
-                                <TextBlock Style="{StaticResource PageSub}" Text="自动核对难度、购加成道具并打完「我的联赛」全部比赛"/>
+                                <TextBlock Style="{StaticResource PageSub}" Text="自动核对难度、按需购买加成道具，全程打完「我的联赛」并支持满级换人"/>
 
                                 <WrapPanel Orientation="Horizontal" Margin="0,16,0,0" VerticalAlignment="Center">
                                     <Button x:Name="BtnStartMyLeague" x:FieldModifier="internal" Content="开始"
@@ -234,7 +234,7 @@
                         <Border Style="{StaticResource Card}">
                             <StackPanel>
                                 <TextBlock Text="周活动挂机" Style="{StaticResource PageTitle}"/>
-                                <TextBlock Style="{StaticResource PageSub}" Text="自动刷「周活动」，主要奖励拿满后自动换下一个"/>
+                                <TextBlock Style="{StaticResource PageSub}" Text="自动刷完各类周活动，拿满主要奖励后无缝切换到下一活动或接力其他模块"/>
 
                                 <WrapPanel Orientation="Horizontal" Margin="0,16,0,0" VerticalAlignment="Center">
                                     <Button x:Name="BtnStartWeekly" x:FieldModifier="internal" Content="开始"
@@ -348,7 +348,7 @@
                         <Border Style="{StaticResource Card}">
                             <StackPanel>
                                 <TextBlock Text="AI天梯联赛挂机" Style="{StaticResource PageTitle}"/>
-                                <TextBlock Style="{StaticResource PageSub}" Text="自动打「eFootball™ 联赛 · 对阵AI」，组别循环冲级"/>
+                                <TextBlock Style="{StaticResource PageSub}" Text="自动进行「eFootball™ 联赛 · 对阵 AI」循环冲级，达到目标组别自动停止"/>
 
                                 <WrapPanel Orientation="Horizontal" Margin="0,16,0,0" VerticalAlignment="Center">
                                     <Button x:Name="BtnStartAiLadder" x:FieldModifier="internal" Content="开始"

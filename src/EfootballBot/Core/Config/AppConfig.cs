@@ -203,14 +203,14 @@ public sealed class LearningConfig
 /// 主热键语义：第一次按=暂停，暂停中再按=彻底停止；恢复热键：从暂停恢复。</summary>
 public sealed class HotkeyConfig
 {
-    /// <summary>虚拟键码（VK），默认 Q。</summary>
-    public int VirtualKey { get; set; } = 0x51; // VK_Q
+    /// <summary>虚拟键码（VK），默认 T。</summary>
+    public int VirtualKey { get; set; } = 0x54; // VK_T
 
     /// <summary>主热键是否为鼠标键（true 时 VirtualKey 为鼠标键码：1=左 2=右 4=中 5=X1 6=X2）。</summary>
     public bool IsMouse { get; set; } = false;
 
-    /// <summary>修饰键位：位掩码，Alt=1 Ctrl=2 Shift=4 Win=8。默认 Ctrl+Shift。</summary>
-    public int Modifiers { get; set; } = 2 | 4; // Ctrl + Shift
+    /// <summary>修饰键位：位掩码，Alt=1 Ctrl=2 Shift=4 Win=8。默认 Ctrl。</summary>
+    public int Modifiers { get; set; } = 2; // Ctrl
 
     /// <summary>是否启用全局热键。</summary>
     public bool Enabled { get; set; } = true;

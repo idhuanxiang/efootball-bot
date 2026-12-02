@@ -2,6 +2,8 @@ using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Media;
 using EfootballBot.Core;
 using EfootballBot.Core.Bot;
 using EfootballBot.Core.Bot.Modules;
@@ -22,6 +24,7 @@ public partial class MainWindow
 {
     private DailyStatsStore? _daily;
     private string _homeStatsKey = "";
+    private int _selectedWeekIndex = -1;
 
     private DailyStatsStore Daily => _daily ??= new DailyStatsStore(Path.Combine(AppPaths.DataDir, "daily-stats.json"));
 
@@ -75,20 +78,91 @@ public partial class MainWindow
 
         HomeWeekBars.Children.Clear();
         int max = Math.Max(1, week.Max(w => w.Matches));
+        int weekMatches = week.Sum(w => w.Matches);
+        double weekSeconds = week.Sum(w => w.Seconds);
+        int activeDays = week.Count(w => w.Matches > 0);
+        if (_selectedWeekIndex >= week.Length) _selectedWeekIndex = -1;
+
+        if (TxtHomeWeekSummary is not null)
+            TxtHomeWeekSummary.Text = weekMatches == 0 ? "近 7 天暂无记录" : $"累计 {weekMatches} 场 · {FormatDur(weekSeconds)}";
+
         for (int i = 0; i < week.Length; i++)
         {
+            int idx = i;
+            var w = week[i];
             var day = today.AddDays(i - (week.Length - 1));
+            bool isToday = i == week.Length - 1;
+            bool isSelected = i == _selectedWeekIndex;
+            string dayName = WeekDayCn(day.DayOfWeek);
+
+            var cell = new Grid
+            {
+                Cursor = Cursors.Hand,
+                Background = Brushes.Transparent,
+                ToolTip = $"{day:MM-dd}（{dayName}）：{w.Matches} 场 · 关键 {w.KeyMatches} · 满级 {w.PlayersMaxed} · {FormatDur(w.Seconds)}",
+            };
+            cell.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            cell.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            cell.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            var countTb = new TextBlock
+            {
+                Text = w.Matches > 0 ? w.Matches.ToString() : "",
+                FontSize = 10,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 0, 0, 2),
+            };
+            countTb.SetResourceReference(TextBlock.ForegroundProperty, isToday || isSelected ? "AccentGlow" : "TextSecondary");
+            Grid.SetRow(countTb, 0);
+
             var bar = new Border
             {
-                Width = 24,
-                Height = Math.Max(4, 50.0 * week[i].Matches / max),
-                Margin = new Thickness(0, 0, i == week.Length - 1 ? 0 : 10, 0),
-                CornerRadius = new CornerRadius(3),
+                Width = 22,
+                Height = Math.Max(4, 40.0 * w.Matches / max),
+                CornerRadius = new CornerRadius(4),
                 VerticalAlignment = VerticalAlignment.Bottom,
-                ToolTip = $"{day:MM-dd}：{week[i].Matches} 场 · {FormatDur(week[i].Seconds)}",
+                HorizontalAlignment = HorizontalAlignment.Center,
             };
-            bar.SetResourceReference(Border.BackgroundProperty, i == week.Length - 1 ? "AccentGlow" : "AccentBorder");
-            HomeWeekBars.Children.Add(bar);
+            bar.SetResourceReference(Border.BackgroundProperty, isToday || isSelected ? "AccentGlow" : "AccentBorder");
+            Grid.SetRow(bar, 1);
+
+            var dayTb = new TextBlock
+            {
+                Text = isToday ? "今天" : dayName,
+                FontSize = 10,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 4, 0, 0),
+            };
+            dayTb.SetResourceReference(TextBlock.ForegroundProperty, isToday || isSelected ? "TextPrimary" : "TextMuted");
+            Grid.SetRow(dayTb, 2);
+
+            cell.Children.Add(countTb);
+            cell.Children.Add(bar);
+            cell.Children.Add(dayTb);
+            cell.MouseLeftButtonUp += (_, _) =>
+            {
+                _selectedWeekIndex = _selectedWeekIndex == idx ? -1 : idx;
+                _homeStatsKey = "";
+                RefreshHomeStats();
+            };
+            HomeWeekBars.Children.Add(cell);
+        }
+
+        if (TxtHomeWeekDetail is not null)
+        {
+            if (_selectedWeekIndex >= 0 && _selectedWeekIndex < week.Length)
+            {
+                var sw = week[_selectedWeekIndex];
+                var sday = today.AddDays(_selectedWeekIndex - (week.Length - 1));
+                TxtHomeWeekDetail.Text =
+                    $"{sday:MM-dd}（{WeekDayCn(sday.DayOfWeek)}）：{sw.Matches} 场 · 关键比赛 {sw.KeyMatches} 场 · 球员满级 {sw.PlayersMaxed} 人 · 时长 {FormatDur(sw.Seconds)}";
+            }
+            else
+            {
+                TxtHomeWeekDetail.Text = weekMatches == 0
+                    ? "开始挂机后将按天记录场次与时长"
+                    : $"日均 {weekMatches / 7.0:0.0} 场（活跃 {activeDays} 天）· 点击柱条查看当日详情";
+            }
         }
 
         string? name = string.IsNullOrEmpty(last) ? null : BotModuleCatalog.Find(last)?.DisplayName;
@@ -96,6 +170,17 @@ public partial class MainWindow
         RefreshHomeQuickStartButtons();
         RefreshStatusBar(); // 状态栏的「今日已挂机」随汇总刷新
     }
+
+    private static string WeekDayCn(DayOfWeek d) => d switch
+    {
+        DayOfWeek.Monday => "周一",
+        DayOfWeek.Tuesday => "周二",
+        DayOfWeek.Wednesday => "周三",
+        DayOfWeek.Thursday => "周四",
+        DayOfWeek.Friday => "周五",
+        DayOfWeek.Saturday => "周六",
+        _ => "周日",
+    };
 
     /// <summary>模块 id → 首页磁贴 Tag（与 BtnHomeTile_Click 的分支保持一致）。</summary>
     private static string HomeTagForMode(string mode) => mode switch

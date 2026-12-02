@@ -598,37 +598,56 @@
         </Setter>
     </Style>
 
-    <!-- 胶囊式分段页签（用于种马「购买 / 培训」等子模块切换） -->
+    <!-- 胶囊式分段页签（参考上栏 TopNavTab 真跑道圆角 + 底部微光指示条，色调略沉稳，用于种马「购买 / 培训」等子模块切换） -->
     <Style x:Key="PillTabTrack" TargetType="Border" BasedOn="{StaticResource TabTrack}">
-        <Setter Property="CornerRadius" Value="999"/>
-        <Setter Property="Padding" Value="4"/>
+        <Setter Property="CornerRadius" Value="19"/>
+        <Setter Property="Background" Value="{DynamicResource TabTrackBg}"/>
+        <Setter Property="BorderBrush" Value="{DynamicResource CardBorder}"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="Padding" Value="3"/>
     </Style>
-    <Style x:Key="PillSegTab" TargetType="RadioButton" BasedOn="{StaticResource SegTab}">
+    <Style x:Key="PillSegTab" TargetType="RadioButton">
+        <Setter Property="FocusVisualStyle" Value="{StaticResource AppFocusVisual}"/>
+        <Setter Property="Foreground" Value="{DynamicResource TextSecondary}"/>
+        <Setter Property="FontSize" Value="13"/>
+        <Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Height" Value="32"/>
+        <Setter Property="MinWidth" Value="76"/>
+        <Setter Property="HorizontalContentAlignment" Value="Center"/>
+        <Setter Property="VerticalContentAlignment" Value="Center"/>
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="RadioButton">
-                    <Border x:Name="bd" CornerRadius="999" Padding="20,8" Background="Transparent"
-                            BorderBrush="Transparent" BorderThickness="1"
+                    <Border x:Name="bd" CornerRadius="16" Background="Transparent"
+                            BorderBrush="Transparent" BorderThickness="1" Margin="1,0" Padding="18,0"
                             RenderTransformOrigin="0.5,0.5">
                         <Border.RenderTransform>
                             <ScaleTransform ScaleX="1" ScaleY="1"/>
                         </Border.RenderTransform>
-                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        <Grid>
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            <Border x:Name="ind" Width="20" Height="2" CornerRadius="1"
+                                    Background="{DynamicResource SelectBar}"
+                                    HorizontalAlignment="Center" VerticalAlignment="Bottom"
+                                    Margin="0,0,0,4" Opacity="0"/>
+                        </Grid>
                     </Border>
                     <ControlTemplate.Triggers>
-                        <Trigger Property="IsChecked" Value="True">
-                            <Setter TargetName="bd" Property="Background" Value="{DynamicResource SelectFillStrong}"/>
-                            <Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource SelectBorder}"/>
-                            <Setter Property="Foreground" Value="{DynamicResource SelectFg}"/>
-                        </Trigger>
                         <MultiTrigger>
                             <MultiTrigger.Conditions>
                                 <Condition Property="IsMouseOver" Value="True"/>
                                 <Condition Property="IsChecked" Value="False"/>
                             </MultiTrigger.Conditions>
-                            <Setter TargetName="bd" Property="Background" Value="{DynamicResource SegTabHover}"/>
-                            <Setter Property="Foreground" Value="{DynamicResource SegTabHoverFg}"/>
+                            <Setter TargetName="bd" Property="Background" Value="{DynamicResource HoverOverlay}"/>
+                            <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
                         </MultiTrigger>
+                        <Trigger Property="IsChecked" Value="True">
+                            <Setter TargetName="bd" Property="Background" Value="{DynamicResource SubTabSelFill}"/>
+                            <Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource SubTabSelStroke}"/>
+                            <Setter TargetName="ind" Property="Opacity" Value="1"/>
+                            <Setter Property="Foreground" Value="{DynamicResource SelectFg}"/>
+                        </Trigger>
                         <Trigger Property="IsPressed" Value="True">
                             <Setter TargetName="bd" Property="RenderTransform"><Setter.Value><ScaleTransform ScaleX="0.97" ScaleY="0.97"/></Setter.Value></Setter>
                         </Trigger>

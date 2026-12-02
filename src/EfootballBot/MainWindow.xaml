@@ -328,7 +328,6 @@
                                      Content="防检测" IsChecked="True"/>
                         <RadioButton x:Name="SubRbImp2" GroupName="SettingsMirror" Tag="Imp2" Checked="SecTab_Checked" Content="赛后活动任务"/>
                         <RadioButton x:Name="SubRbImp3" GroupName="SettingsMirror" Tag="Imp3" Checked="SecTab_Checked" Content="挂机节奏"/>
-                        <RadioButton x:Name="SubRbImp4" GroupName="SettingsMirror" Tag="Imp4" Checked="SecTab_Checked" Content="作息调度"/>
                         <RadioButton x:Name="SubRbSetImportant" GroupName="SettingsMirror" Tag="RbSetImportant"
                                      Checked="SubTab_Checked" Content="重要设定" Visibility="Collapsed"/>
                         <RadioButton x:Name="SubRbSetDisplay" GroupName="SettingsMirror" Tag="RbSetDisplay"
@@ -437,13 +436,21 @@
                                                 Height="34" Padding="16,0" FontSize="{StaticResource FontSize13}"
                                                 Click="BtnHomePreMatch_Click"/>
                                     </WrapPanel>
-                                    <Grid Height="54" Margin="0,18,0,0" HorizontalAlignment="Left">
-
-                                        <StackPanel x:Name="HomeWeekBars" Orientation="Horizontal" VerticalAlignment="Bottom"/>
-
-                                    </Grid>
-
-                                    <TextBlock Text="近 7 天场次" Style="{StaticResource CardSub}" Margin="0,6,0,0"/>
+                                    <Border Margin="0,16,0,0" Padding="12,10" CornerRadius="8"
+                                            Background="{DynamicResource InsetBg}" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1">
+                                        <StackPanel>
+                                            <DockPanel Margin="0,0,0,8">
+                                                <TextBlock x:Name="TxtHomeWeekSummary" DockPanel.Dock="Right"
+                                                           Text="累计 0 场 · 0分" FontSize="{StaticResource FontSize11}"
+                                                           Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center"/>
+                                                <TextBlock Text="近 7 天场次" FontSize="{StaticResource FontSize11_5}" FontWeight="SemiBold"
+                                                           Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center"/>
+                                            </DockPanel>
+                                            <UniformGrid x:Name="HomeWeekBars" Rows="1" Columns="7" Height="74"/>
+                                            <TextBlock x:Name="TxtHomeWeekDetail" Margin="0,6,0,0" FontSize="{StaticResource FontSize10_5}"
+                                                       Foreground="{DynamicResource TextMuted}" Text="点击柱条查看当日详情"/>
+                                        </StackPanel>
+                                    </Border>
 
                                 </StackPanel>
 

@@ -36,13 +36,13 @@ public partial class MainWindow
     /// <summary>点击状态栏环境区：等同左栏「重新检测」。</summary>
     private void StatusBarEnv_Click(object sender, MouseButtonEventArgs e) => RunEnvChecks();
 
-    /// <summary>点击状态栏作息调度胶囊：进入设置页「作息调度」。</summary>
+    /// <summary>点击状态栏作息调度胶囊：进入设置页「防检测」。</summary>
     private void StatusBarSchedule_Click(object sender, MouseButtonEventArgs e)
     {
         _devMode = false;
         NavigateTo(NavMode.Settings);
-        SubRbImp4.IsChecked = true;
-        ApplySettingsSection("Imp4");
+        SubRbImp1.IsChecked = true;
+        ApplySettingsSection("Imp1");
     }
 
     /// <summary>点击状态栏版本号：进入「更新」页。</summary>

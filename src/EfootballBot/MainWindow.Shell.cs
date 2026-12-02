@@ -232,7 +232,7 @@ public partial class MainWindow
         if (mode == NavMode.Settings && !_devMode)
         {
             bool anyVisibleChecked =
-                SubRbImp1.IsChecked == true || SubRbImp2.IsChecked == true || SubRbImp3.IsChecked == true || SubRbImp4.IsChecked == true ||
+                SubRbImp1.IsChecked == true || SubRbImp2.IsChecked == true || SubRbImp3.IsChecked == true ||
                 SubRbSetDisplay.IsChecked == true || SubRbSetInput.IsChecked == true || SubRbSetDaily.IsChecked == true;
             if (!anyVisibleChecked) SubRbImp1.IsChecked = true;
         }
@@ -257,7 +257,6 @@ public partial class MainWindow
             SubRbImp1.IsChecked == true ? (SubRbImp1.Tag as string ?? "Imp1") :
             SubRbImp2.IsChecked == true ? (SubRbImp2.Tag as string ?? "Imp2") :
             SubRbImp3.IsChecked == true ? (SubRbImp3.Tag as string ?? "Imp3") :
-            SubRbImp4.IsChecked == true ? (SubRbImp4.Tag as string ?? "Imp4") :
             SubRbSetDisplay.IsChecked == true ? (SubRbSetDisplay.Tag as string ?? "RbSetDisplay") :
             SubRbSetInput.IsChecked == true ? (SubRbSetInput.Tag as string ?? "RbSetInput") :
             SubRbSetDaily.IsChecked == true ? (SubRbSetDaily.Tag as string ?? "RbSetDaily") :

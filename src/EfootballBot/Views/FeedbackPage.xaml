@@ -21,9 +21,9 @@
                                     <RowDefinition Height="Auto"/>
                                 </Grid.RowDefinitions>
                                 <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
-                                <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="出问题点这里：一键打包"/><Run Text="系统环境、程序日志与崩溃记录"/><Run Text="，"/><Run Text="随 Issue 一起提交即可远程排查"/></TextBlock>
+                                <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}" Text="遇到卡死、识别异常或闪退时点这里：一键收集运行日志、环境信息与崩溃记录，打包后随 Issue 提交即可快速定位"/>
                                 <Ellipse Grid.Row="1" Style="{StaticResource BulletDot}"/>
-                                <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="全程只读"/><Run Text="，不改系统设置，生成约 1~2 分钟"/></TextBlock>
+                                <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}" Text="全程只读采集，不修改任何系统设置，也不含游戏账号密码，通常 1 分钟内生成"/>
                             </Grid>
                             <TextBlock FontSize="{StaticResource FontSize11_5}" Foreground="{DynamicResource TextSecondary}" Margin="0,8,0,0"
                                        Text="补充说明（可选）：描述遇到的现象，比如卡在哪一步、点了什么没反应、什么时候开始的——会写进反馈包，帮我们更快定位。"/>
@@ -60,9 +60,9 @@
                                     <RowDefinition Height="Auto"/>
                                 </Grid.RowDefinitions>
                                 <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
-                                <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="Bug、功能建议、模块跑不通都走项目 Issue 区，"/><Run Text="反馈包（zip）作为附件一起提交"/></TextBlock>
+                                <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}" Text="遇到 Bug、流程卡住或有新功能想法，欢迎前往 GitHub Issue 反馈，顺手附上上方生成的反馈包（zip）排查更快"/>
                                 <Ellipse Grid.Row="1" Style="{StaticResource BulletDot}"/>
-                                <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="写清现象比只发压缩包管用"/><Run Text="：卡在哪一步、点了什么没反应、什么时候开始的，版本号在页面右下角"/></TextBlock>
+                                <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}" Text="简单说明「卡在哪个界面、当时在跑什么模块、大概什么时候发生的」，比单独发压缩包更容易一次定位"/>
                             </Grid>
                             <WrapPanel Margin="0,12,0,0">
                                 <Button x:Name="BtnOpenIssue" x:FieldModifier="internal" Content="提交 Issue" Style="{StaticResource GhostBtn}"
