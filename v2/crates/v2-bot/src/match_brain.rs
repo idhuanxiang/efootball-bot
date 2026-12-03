@@ -992,10 +992,11 @@ impl MatchBrain {
         BotAction::Confirm
     }
 
-    /// 比赛中分支（C# 同名分支同顺序，668de24 补了标题词快跳）。
+    /// 比赛中分支（C# 同名分支同顺序，668de24 补了标题词快跳，6ff2f69 补了无 HUD 快跳）。
     ///
-    /// 只发 A 不发 B（B = 场内铲球）；无任何弹窗 / 跳过提示 = 真在踢，
-    /// 回 `IdleTap` 保持挂机节奏，不乱按 A。
+    /// 只发 A 不发 B（B = 场内铲球）。无任何弹窗 / 跳过提示、但整块比赛 HUD
+    /// 也没有（进球庆祝 / 中场过渡 / 开球前全景）= 过场，按 A 快跳；有 HUD
+    /// 才是真在踢，回 `IdleTap` 保持挂机节奏，不乱按 A。
     fn decide_in_match(&mut self, obs: &Observation, streak: u32) -> BotAction {
         // 比赛中超时兜底：远超一场比赛时长仍停留才 B 逃生。
         if streak >= IN_MATCH_ESCAPE_STREAK {
@@ -1021,7 +1022,23 @@ impl MatchBrain {
         if find_bottom_push_word(obs, 0.78).is_some() {
             return BotAction::Confirm;
         }
-        // 没有任何弹窗 / 跳过提示 = 真在踢：按挂机节奏随机点。
+        // 「无时钟时刻」快跳（v1.2.4 6ff2f69，2026-12 用户回报）：进球庆祝、中场过渡、
+        // 开球前的球场全景——满屏草地、左上比分框整块消失，也没有任何跳过提示或推进键
+        // 可读。旧逻辑落到最后一行 IdleTap（1~4 秒随机点），提示一闪就过的过场基本照播完。
+        // ★判据为什么用 HasLiveMatchHud 而不是「有没有时钟」：2026-11-25 有过一次事故——
+        //   时钟被 OCR 读成全角冒号、整场被判「无时钟过场」，每秒连按 A 把球乱传，那版
+        //   补丁因此整体撤掉。HasLiveMatchHud 比时钟宽一档（队名 + 数字排、冒号被吞、
+        //   比分拆成两词都算），真在踢的帧几乎不可能整块读不到；它不成立 = 这一屏确实
+        //   没有比赛 HUD，是过场而不是踢球。
+        // ★三道护栏：① 0 词（黑屏 / 捕获退化）只等待，绝不按键；② 词数 ≤ 8 才认过场——
+        //   中场数据页 / 赛后统计动辄二十词以上，仍走前面的标题词与本条之外的路径；
+        //   ③ 只发 A，不碰 B（比赛中 B 是铲球键）。
+        // C# 这条是 PadConfirm 600ms；Rust 的 BotAction 没有等待字段，200ms 节拍近似
+        // （与既有快跳分支同口径，见 M2 已知缺口）。
+        if !has_live_match_hud(obs) && obs.word_count() > 0 && obs.word_count() <= 8 {
+            return BotAction::Confirm;
+        }
+        // 没有任何弹窗 / 跳过提示、且比赛 HUD 还在 = 真在踢：按挂机节奏随机点。
         BotAction::IdleTap
     }
 

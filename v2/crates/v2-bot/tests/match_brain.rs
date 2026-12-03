@@ -420,6 +420,101 @@ fn decide_in_match_real_match_frame_keeps_idle_tap() {
     assert_eq!(brain.decide(&clock_obs()), BotAction::IdleTap);
 }
 
+/// 带草地探针的比赛帧决策：满屏草地 → 分类进 InMatch，对应 C# 直接传
+/// MatchScreen.InMatch。没草地探针这些帧会分类进 Unknown（Unknown 分支本来就快按，
+/// 测不出 InMatch 分支的新规则）。
+fn decide_pitch(brain: &mut MatchBrain, o: &Observation) -> BotAction {
+    brain.decide_with_probes(
+        o,
+        &ScreenProbes {
+            pitch_like: true,
+            ..Default::default()
+        },
+    )
+}
+
+// ---------------- 「比赛中无时钟时刻」快跳（v1.2.4 6ff2f69） ----------------
+
+#[test]
+fn decide_in_match_no_clock_no_overlay_taps_fast() {
+    // 2026-12-04 用户重新划分了口径：有比赛 HUD（时钟/比分框）才是真在踢，走 1~4s
+    // 随机点；无 HUD = 过场（入场分镜/庆祝/镜头切换），按 A 快跳。
+    let mut brain = brain_in_match();
+    let o = obs(vec![
+        w("REAL MADRID", 0.30, 0.40),
+        w("BARCELONA", 0.60, 0.40),
+    ]);
+    assert_eq!(decide_pitch(&mut brain, &o), BotAction::Confirm);
+}
+
+#[test]
+fn decide_in_match_clock_lost_taps_fast() {
+    // 实机 2026-11-25 那一帧的 OCR 形态：只有球员名/教练名/小图例，没有时钟、没有
+    // 覆盖层按钮。2026-12-04 重新定口径后，这一帧归到「过场」而不是「真在踢」。
+    let mut brain = brain_in_match();
+    let o = obs(vec![
+        w("Victor San Bartolomé", 0.56, 0.075),
+        w("Deco", 0.10, 0.885),
+        w("20", 0.10, 0.86),
+        w("14", 0.80, 0.885),
+    ]);
+    assert_eq!(decide_pitch(&mut brain, &o), BotAction::Confirm);
+}
+
+#[test]
+fn decide_in_match_no_clock_no_hud_few_words_taps_fast() {
+    // 进球庆祝 / 中场过渡 / 开球前的球场全景：满屏草地，左上比分框整块不在，
+    // 也没有跳过提示、推进键、回放标题词可读。
+    let mut brain = brain_in_match();
+    let o = obs(vec![
+        w("Ettifaq", 0.50, 0.46),
+        w("Al Nassr", 0.50, 0.54),
+        w("Wembley", 0.50, 0.86),
+    ]);
+    assert_eq!(decide_pitch(&mut brain, &o), BotAction::Confirm);
+}
+
+#[test]
+fn decide_in_match_clock_lost_but_score_row_alive_keeps_idle_tap() {
+    // 2026-11-25 事故的回归：时钟读丢（全角冒号 / 整条漏读），但队名 + 比分数字排还在。
+    // HasSplitHudRow 成立 → 这一屏仍有比赛 HUD → 不许走「无时钟」快跳，保持挂机节奏。
+    let mut brain = brain_in_match();
+    let o = obs(vec![
+        w("FRA", 0.06, 0.055),
+        w("ALB", 0.20, 0.055),
+        w("1", 0.10, 0.13),
+        w("0", 0.16, 0.13),
+    ]);
+    assert_eq!(decide_pitch(&mut brain, &o), BotAction::IdleTap);
+}
+
+#[test]
+fn decide_in_match_zero_words_does_not_take_no_clock_fast_tap() {
+    // 0 词（黑屏 / 捕获退化）：新判据要求词数 > 0，绝不按键。
+    let mut brain = brain_in_match();
+    let o = obs(vec![]);
+    assert_eq!(decide_pitch(&mut brain, &o), BotAction::IdleTap);
+}
+
+#[test]
+fn decide_in_match_stats_page_many_words_does_not_take_no_clock_fast_tap() {
+    // 中场数据页：词数远超 8，不走「无时钟过场」这条（交标题词与既有路径）。
+    let mut brain = brain_in_match();
+    let o = obs(vec![
+        w("统计一", 0.20, 0.20),
+        w("统计二", 0.60, 0.20),
+        w("统计三", 0.20, 0.26),
+        w("统计四", 0.60, 0.26),
+        w("统计五", 0.20, 0.32),
+        w("统计六", 0.60, 0.32),
+        w("统计七", 0.20, 0.38),
+        w("统计八", 0.60, 0.38),
+        w("统计九", 0.20, 0.44),
+        w("统计十", 0.60, 0.44),
+    ]);
+    assert_eq!(decide_pitch(&mut brain, &o), BotAction::IdleTap);
+}
+
 #[test]
 fn decide_in_match_timeout_escapes() {
     // 远超一场比赛时长仍停在比赛画面才 B 逃生（streak 300）。
