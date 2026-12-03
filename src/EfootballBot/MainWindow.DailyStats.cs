@@ -977,7 +977,6 @@ public partial class MainWindow
                 OpenHomeTarget(HomeTagForMode(run.Mode));
                 if (_workerHost is { ScenarioRunning: true } && run.Start != _activeStartBtn)
                 {
-                    AppendLog($"[首页] 切换模块 → {ModuleTitle(run)}", LogLevel.Info);
                     run.Start.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
                 }
             };

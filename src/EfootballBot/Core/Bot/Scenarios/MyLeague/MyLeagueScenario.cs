@@ -922,7 +922,7 @@ public class MyLeagueScenario : IScenario, IModuleLifecycle
             // 测试模式：巡检跑完（含中途放弃）即自动停止挂机；普通挂机继续正常流程
             if (_swapTestOnly && _swapSeen)
             {
-                _log("[我的联赛] 换人测试结束，自动停止", LogLevel.Success);
+                _log("[我的联赛] 换人测试结束（巡检已中止），自动停止", LogLevel.Success);
                 _engine.Stop();
                 return 0;
             }
@@ -959,7 +959,7 @@ public class MyLeagueScenario : IScenario, IModuleLifecycle
         var stepDelay = await _maxSwap.StepAsync(_engine, obs, _log, ct);
         if (stepDelay is null && _swapTestOnly && _maxSwap.Idle)
         {
-            _log("[我的联赛] 换人测试结束，自动停止", LogLevel.Success);
+            _log("[我的联赛] 换人测试结束（已达目标），自动停止", LogLevel.Success);
             _engine.Stop();
             return 0;
         }

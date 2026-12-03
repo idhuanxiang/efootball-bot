@@ -253,12 +253,11 @@ public sealed class BotEngine : IDisposable
                 try { Pad360.ResetAll(); } catch { }
                 if (i < 3) global::System.Threading.Thread.Sleep(60);
             }
-            LogInternal("已暂停：已中断当前按键并清空手柄输出，暂停观察与操作", LogLevel.Warn);
+            LogInternal("已暂停：按键已停，手柄输出已清空（真实手柄仍处让位态，停止挂机后恢复）", LogLevel.Info);
         }
         else
         {
             try { Pad.ResumeActions(); } catch { }
-            LogInternal("已继续", LogLevel.Info);
         }
     }
 
@@ -912,7 +911,7 @@ public sealed class BotEngine : IDisposable
                             }
                         }
                         Stats.LastError = ex.Message;
-                        LogInternal(ex.Message, LogLevel.Error);
+                        LogInternal($"捕获反复中断，已降级 GDI 捕获（{ex.Message}）", LogLevel.Error);
                         EmitStats();
                         StopWithError("捕获熔断终停");
                         return;
@@ -986,11 +985,11 @@ public sealed class BotEngine : IDisposable
                         await Task.Delay(backoffMs, token);
                     }
                 }
-                LogInternal("[停止] 挂机引擎循环已结束。", LogLevel.Info);
+                LogInternal("[停止] 挂机引擎循环已结束（正常退出）", LogLevel.Info);
             }
             catch (OperationCanceledException)
             {
-                LogInternal("[停止] 挂机引擎循环已结束。", LogLevel.Info);
+                LogInternal("[停止] 挂机引擎循环已结束（已取消）", LogLevel.Info);
             }
             finally
             {
@@ -1057,7 +1056,7 @@ public sealed class BotEngine : IDisposable
     {
         if (!Input.VigemPad.IsDriverInstalled())
         {
-            LogInternal("未检测到 ViGEmBus 驱动，开始静默安装（内置官方安装器，首次约 10-30 秒）…", LogLevel.Warn);
+            LogInternal("正在安装 ViGEmBus 驱动（首次约 10–30 秒）…", LogLevel.Warn);
             try
             {
                 var result = await new EfootballBot.Core.System.DriverInstaller(m => LogInternal(m, LogLevel.Info))
@@ -1087,7 +1086,7 @@ public sealed class BotEngine : IDisposable
 
             if (connectedPads.Count > 0)
             {
-                LogInternal("检测到真实手柄：自动禁用以让虚拟手柄独占游戏输入（停止挂机时自动恢复）…", LogLevel.Warn);
+                LogInternal("检测到真实手柄，已自动禁用（停止挂机后恢复），让虚拟手柄独占输入", LogLevel.Warn);
                 var (inProcess, _, hideMsg) = await Task.Run(Input.PhysicalPadControl.HidePhysicalPads);
                 if (inProcess)
                 {
@@ -1176,7 +1175,7 @@ public sealed class BotEngine : IDisposable
             var (w, h) = GameWindow.GetClientSize(_window.Handle);
             if (w <= 0 || h <= 0) (w, h) = (1280, 720);
             if (h > 760)
-                LogInternal($"当前游戏分辨率 {w}×{h} 高于 720p，已自动降采样；DXGI 模式可显著降低高分辨率下的捕获开销", LogLevel.Warn);
+                LogInternal($"游戏分辨率 {w}×{h} 超过 720p，已自动降采样；想更省性能可切 DXGI 捕获", LogLevel.Warn);
             await StartCaptureAsync(w, h);
         }
         Observation.Window = _window;
@@ -1312,7 +1311,7 @@ public sealed class BotEngine : IDisposable
                 else
                     Pad360.Connect();
                 if (i > 0)
-                    LogInternal($"已回退到 {PadBackendInfo.DisplayName(chain[i])}", LogLevel.Warn);
+                    LogInternal($"已回退到 {PadBackendInfo.DisplayName(chain[i])}（第 {i} 次回退）", LogLevel.Warn);
                 return;
             }
             catch (Exception ex) when (
@@ -1320,7 +1319,7 @@ public sealed class BotEngine : IDisposable
                 && _cfg.HidHide.HidePhysicalGamepad && !_cfg.DryRun
                 && PadBackendProbe.IsSlot0Occupied())
             {
-                LogInternal($"虚拟手柄首次连接受阻（{ex.Message}），复查是否有新连入物理手柄并重试一次…", LogLevel.Warn);
+                LogInternal($"虚拟手柄首次连接失败：{ex.Message}，正在检查新连入的手柄并重试一次", LogLevel.Warn);
                 if (HidDeviceEnumerator.FindPhysicalGamepadDevNodes().Count > 0)
                     await Task.Run(Input.PhysicalPadControl.HidePhysicalPads);
                 await Task.Delay(500);
@@ -1328,7 +1327,7 @@ public sealed class BotEngine : IDisposable
                 {
                     Pad360.Connect();
                     if (i > 0)
-                        LogInternal($"已回退到 {PadBackendInfo.DisplayName(chain[i])}", LogLevel.Warn);
+                        LogInternal($"已回退到 {PadBackendInfo.DisplayName(chain[i])}（第 {i} 次回退）", LogLevel.Warn);
                     return;
                 }
                 catch (Exception retryEx)
@@ -1734,7 +1733,7 @@ public sealed class BotEngine : IDisposable
                 if (!_dxgi.IsRunning)
                 {
                     LogInternal($"开始捕获游戏窗口（DXGI 桌面复制，{w}×{h}，高性能全分辨率）", LogLevel.Info);
-                    LogInternal("DXGI 捕获整个显示器画面：挂机时游戏窗口请勿最小化或被其他窗口遮挡", LogLevel.Warn);
+                    LogInternal("DXGI 捕获的是整屏：挂机时别最小化游戏，也别让别的窗口盖住它", LogLevel.Warn);
                     await Task.Run(() => _dxgi.Start(_window!.Handle, w, h));
                 }
                 // Desktop Duplication 仅在桌面内容变化时产出帧，等待首帧最多 5s
@@ -1828,7 +1827,7 @@ public sealed class BotEngine : IDisposable
                     break;
                 case CaptureBackendKind.Warp:
                     Capture.ForceWarpDevice = true;
-                    LogInternal("上次运行判定本机需 WARP 兼容模式，WGC 直接以软渲染设备启动", LogLevel.Info);
+                    LogInternal("上次判定本机要用兼容模式，WGC 已用软渲染启动", LogLevel.Info);
                     break;
             }
         }
@@ -1836,7 +1835,7 @@ public sealed class BotEngine : IDisposable
         // 此时无论用户选什么都强制走 WGC → GDI 链（两者按窗口捕获，窗口在屏幕外照常出帧）
         bool park = _cfg.BackgroundParking.Enabled;
         if (park && _cfg.CaptureMode == CaptureMode.Dxgi)
-            LogInternal("后台停靠已开启：游戏窗口将移出屏幕，DXGI 桌面复制无法捕获，本次自动改用 WGC/GDI 捕获链", LogLevel.Warn);
+            LogInternal("后台停靠已开：游戏窗口已移出屏幕，自动改用 WGC/GDI 捕获", LogLevel.Warn);
         if (!park && _cfg.CaptureMode == CaptureMode.Dxgi)
         {
             if (await TryStartDxgiAsync()) return;
@@ -2184,7 +2183,7 @@ public sealed class BotEngine : IDisposable
         var r = await InputLivenessProbe.ProbeAsync(obs, o => ObserveAsync(o, forceOcr: true), Pad, null, ct);
         if (r.Alive)
         {
-            LogInternal($"[输入自检] 输入正常（{r.Detail}），继续挂机", LogLevel.Info);
+            LogInternal("[输入自检] 通过：第一轮探针正常，继续挂机", LogLevel.Info);
             _stuckText = "";
             _livenessDeadStreak = 0;
             _livenessDeadSig = "";
@@ -2196,7 +2195,7 @@ public sealed class BotEngine : IDisposable
         var after = await ObserveAsync(ct, forceOcr: true);
         if (InputLivenessProbe.TextSignature(after.Ocr) != sig)
         {
-            LogInternal("[输入自检] 页面自行更新（加载/过场），判定输入正常，继续挂机", LogLevel.Info);
+            LogInternal("[输入自检] 通过：页面自行更新（加载/过场），继续挂机", LogLevel.Info);
             _stuckText = "";
             _livenessDeadStreak = 0;
             _livenessDeadSig = "";
@@ -2206,7 +2205,7 @@ public sealed class BotEngine : IDisposable
         var r2 = await InputLivenessProbe.ProbeAsync(after, o => ObserveAsync(o, forceOcr: true), Pad, null, ct);
         if (r2.Alive)
         {
-            LogInternal($"[输入自检] 输入正常（第二轮：{r2.Detail}），继续挂机", LogLevel.Info);
+            LogInternal("[输入自检] 通过：第二轮探针正常，继续挂机", LogLevel.Info);
             _stuckText = "";
             _livenessDeadStreak = 0;
             _livenessDeadSig = "";
@@ -2216,7 +2215,7 @@ public sealed class BotEngine : IDisposable
         var last = await ObserveAsync(ct, forceOcr: true);
         if (InputLivenessProbe.IsWatermarkPage(last.Ocr) || ScreenProbe.LooksLikePitch(last.Frame))
         {
-            LogInternal("[输入自检] 复核时画面已进入加载/过场（水印或球场），判定输入正常，继续挂机", LogLevel.Info);
+            LogInternal("[输入自检] 通过：已进加载或球场画面，继续挂机", LogLevel.Info);
             _stuckText = "";
             _livenessDeadStreak = 0;
             _livenessDeadSig = "";
@@ -2268,7 +2267,7 @@ public sealed class BotEngine : IDisposable
             {
                 _padOwnershipLostLogged = false;
                 Stats.LastError = "";
-                LogInternal("玩家 1 归属已恢复：虚拟手柄重新独占游戏输入", LogLevel.Success);
+                LogInternal("已抢回玩家 1：虚拟手柄重新独占游戏输入（引擎监控）", LogLevel.Success);
                 EmitStats();
             }
             return;
@@ -2285,7 +2284,7 @@ public sealed class BotEngine : IDisposable
         await Task.Delay(800, ct);
         if (PadSlotWitness.Probe(Pad360).VirtualInSlot0)
         {
-            LogInternal("已抢回玩家 1：虚拟手柄重新独占游戏输入", LogLevel.Success);
+            LogInternal("已抢回玩家 1：虚拟手柄重新独占游戏输入（引擎监控）", LogLevel.Success);
             return;
         }
         _padOwnershipLostLogged = true;

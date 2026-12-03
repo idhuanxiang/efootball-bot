@@ -250,7 +250,7 @@ public partial class MainWindow
         var dest = new WindowInteropHelper(this).Handle;
         if (!DwmLivePreview.TryAttach(dest, src, out var pv, out var err) || pv is null)
         {
-            AppendLog($"实时画面使用帧流预览（DWM 缩略图不可用：{err}）", LogLevel.Info);
+            AppendLog($"实时画面已回退为帧流预览（DWM 缩略图不可用：{err}）", LogLevel.Warn);
             return false;
         }
 
@@ -293,7 +293,7 @@ public partial class MainWindow
         // 永久关掉，场景跑起来也没人再打开它，表现就是「比赛开始了，实时画面一直是关闭的」。
         if (!IsDwmSourceAlive(_dwmPreview.SourceHandle))
         {
-            AppendLog("[预览] 游戏窗口当前不适用于 DWM 缩略图，实时画面回退为帧流预览", LogLevel.Info);
+            AppendLog("实时画面已回退为帧流预览（DWM 缩略图不可用：游戏窗口不可用）", LogLevel.Debug);
             StopDwmPreview();
             _ = SendPreviewOnQuietlyAsync(); // 帧流由看门狗周期重发，这里先推一次
             return;
@@ -346,7 +346,7 @@ public partial class MainWindow
         }
         if (!fromTimer || ++_dwmUnhealthyTicks < 3) return;
 
-        AppendLog("DWM 缩略图不可用（游戏窗口可能已停靠到屏幕外），实时画面回退为帧流预览", LogLevel.Warn);
+        AppendLog("实时画面已回退为帧流预览（DWM 缩略图不可用：游戏窗口可能已停靠到屏幕外）", LogLevel.Debug);
         StopDwmPreview();
         _ = SendPreviewOnQuietlyAsync(); // 帧流预览由看门狗周期重发，这里先推一次
     }

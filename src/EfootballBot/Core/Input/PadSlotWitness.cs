@@ -219,7 +219,7 @@ public static class PadSlotWitness
         log(DescribeWitness(r2, VigemPad.IdentityCode), LogLevel.Info);
         if (r2.VirtualInSlot0)
         {
-            log("已抢回玩家 1：虚拟手柄独占游戏输入", LogLevel.Success);
+            log("已抢回玩家 1：虚拟手柄重新独占游戏输入（监听器）", LogLevel.Success);
             return (YieldOutcome.Recovered, "");
         }
 

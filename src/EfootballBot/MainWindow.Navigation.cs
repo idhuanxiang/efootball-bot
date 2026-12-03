@@ -659,7 +659,7 @@ public partial class MainWindow
 
         if (padMissing)
         {
-            AppendLog("ViGEmBus 驱动未安装：开始挂机时会自动静默安装（需管理员授权，首次约 10-30 秒）。", LogLevel.Warn);
+            AppendLog("未检测到 ViGEmBus 驱动：开始挂机时会自动安装（需管理员授权，首次约 10–30 秒）", LogLevel.Warn);
         }
         if (win is null)
             AppendLog("未找到 eFootball 游戏窗口，请先启动游戏（无需置顶）。", LogLevel.Warn);
@@ -700,7 +700,7 @@ public partial class MainWindow
                         || EfootballBot.Core.Input.PhysicalPadControl.HasDisabledGamepad())
                     {
                         Dispatcher.BeginInvoke(() =>
-                            AppendLog("检测到仍被禁用的真实手柄，正在恢复…", LogLevel.Info));
+                            AppendLog("检测到仍被禁用的真实手柄，正在恢复（启动时）…", LogLevel.Info));
                         if (EfootballBot.Core.System.Elevation.IsCurrentProcessElevated())
                         {
                             if (!EfootballBot.Core.Input.PhysicalPadControl.IsBotSessionActive())

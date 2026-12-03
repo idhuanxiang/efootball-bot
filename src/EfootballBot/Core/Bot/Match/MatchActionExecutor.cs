@@ -121,7 +121,14 @@ public static class MatchActionExecutor
                 break;
 
             case MatchActionKind.GamepadBack:
-                log($"[{module}] {backLogOverride ?? action.Target}", LogLevel.Warn);
+                // 例行导航回退（目标含"→B 返回"）只是正常导航，记 Info；自愈/逃生/超时类
+                // 仍是 Warn（会进"最近事件"并推微信警告）。其余未分类目标默认保留 Warn。
+                string backText = backLogOverride ?? action.Target;
+                bool backIsRoutine = !backText.Contains("自愈", StringComparison.Ordinal)
+                    && !backText.Contains("逃生", StringComparison.Ordinal)
+                    && !backText.Contains("超时", StringComparison.Ordinal)
+                    && backText.Contains("→B 返回", StringComparison.Ordinal);
+                log($"[{module}] {backText}", backIsRoutine ? LogLevel.Info : LogLevel.Warn);
                 await engine.Pad.Back();
                 break;
 

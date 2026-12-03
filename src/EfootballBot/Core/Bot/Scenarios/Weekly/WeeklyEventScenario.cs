@@ -837,7 +837,7 @@ public sealed partial class WeeklyEventScenario : IScenario
             await _engine.Pad.Back();
             return 2200;
         }
-        _log("[周活动] 周活动挂机结束", LogLevel.Success);
+        _log("[周活动] 周活动挂机结束（已打完）", LogLevel.Success);
         _engine.Stop();
         return 0;
     }
@@ -851,7 +851,7 @@ public sealed partial class WeeklyEventScenario : IScenario
         {
             if (_engine.HandoffTo(_engine.Config.Weekly.AfterCompleteModule, "周活动"))
                 return 1500; // 交接完成：下一轮由新模块接管
-            _log("[周活动] 周活动挂机结束", LogLevel.Success);
+            _log("[周活动] 周活动挂机结束（异常退出）", LogLevel.Success);
             _engine.Stop();
             return 0;
         }

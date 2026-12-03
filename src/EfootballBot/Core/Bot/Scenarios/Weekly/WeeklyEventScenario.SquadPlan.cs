@@ -157,10 +157,10 @@ public sealed partial class WeeklyEventScenario : IScenario
         {
             if (WeeklyBrain.DetectPlanBadge(obs.Frame, obs.Ocr))
             {
-                _log("[周活动·阵容挑战] 返回后比赛计划仍有红色叹号，走总尝试计数复修", LogLevel.Warn);
+                _log($"[周活动·阵容挑战] 返回后比赛计划仍有红色叹号，走总尝试计数复修（第 {_planFixAttempts + 1} 次复修）", LogLevel.Warn);
                 return await BeginMatchPlanFixAsync();
             }
-            _log("[周活动·阵容挑战] 比赛计划红色叹号已消失：回主页开下一场", LogLevel.Success);
+            _log("[周活动·阵容挑战] 比赛计划红色叹号已消失（等待验收）：回主页开下一场", LogLevel.Success);
             _planFixAttempts = 0;
             _planStep = PlanStep.Open;
             SetPhase(WkPhase.LaunchReady);
@@ -171,7 +171,7 @@ public sealed partial class WeeklyEventScenario : IScenario
             // 比赛计划的兄弟页（计划列表/球员详情/保存确认后的落点）：B 继续退回活动主页，
             // 红点只在阵容挑战主页版式上认，其它页不判。
             if (++_attempts > 4) return await AbandonPlanFixAsync("B 退不回活动主页");
-            _log("[周活动·阵容挑战] 停在比赛计划周边页面：B 退回活动主页", LogLevel.Info);
+            _log($"[周活动·阵容挑战] 停在比赛计划周边页面（{ml}）：B 退回活动主页", LogLevel.Info);
             await _engine.Pad.Back();
             return 2200;
         }
@@ -325,10 +325,10 @@ public sealed partial class WeeklyEventScenario : IScenario
             _planExitAttempts = 0;
             if (WeeklyBrain.DetectPlanBadge(obs.Frame, obs.Ocr))
             {
-                _log("[周活动·阵容挑战] 返回后比赛计划仍有红色叹号，走总尝试计数复修", LogLevel.Warn);
+                _log($"[周活动·阵容挑战] 返回后比赛计划仍有红色叹号，走总尝试计数复修（第 {_planFixAttempts + 1} 次复修）", LogLevel.Warn);
                 return await BeginMatchPlanFixAsync();
             }
-            _log("[周活动·阵容挑战] 比赛计划红色叹号已消失：回主页开下一场", LogLevel.Success);
+            _log("[周活动·阵容挑战] 比赛计划红色叹号已消失（退出验收）：回主页开下一场", LogLevel.Success);
             _planFixAttempts = 0;
             _planStep = PlanStep.Open;
             SetPhase(WkPhase.LaunchReady);
@@ -337,7 +337,7 @@ public sealed partial class WeeklyEventScenario : IScenario
         if (wk == WkScreen.None && ml == MatchScreen.LeagueSquadPage)
         {
             if (++_attempts > 4) return await AbandonPlanFixAsync("B 退不回活动主页");
-            _log("[周活动·阵容挑战] 停在比赛计划周边页面：B 退回活动主页", LogLevel.Info);
+            _log($"[周活动·阵容挑战] 停在比赛计划周边页面（{ml}）：B 退回活动主页", LogLevel.Info);
             await _engine.Pad.Back();
             return 2200;
         }

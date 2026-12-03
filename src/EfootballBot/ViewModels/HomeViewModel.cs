@@ -16,7 +16,7 @@ public sealed class HomeViewModel
     /// <summary>信息级里值得上首页的流程关键词（其余 Info 多为界面切换/机械流水）。</summary>
     private static readonly string[] EventKeywords =
     {
-        "满级", "换人", "弹窗", "连接", "实力评分", "开赛", "终场", "开始挂机", "已停止", "断开", "组别",
+        "满级", "换人", "连接", "实力评分", "开赛", "终场", "开始挂机", "已停止", "断开", "组别",
     };
 
     private readonly List<HomeEvent> _events = new();
@@ -35,6 +35,7 @@ public sealed class HomeViewModel
 
     public void AddEvent(string time, string text, LogLevel level)
     {
+        if (_events.Count > 0 && string.Equals(_events[0].Text, text, StringComparison.Ordinal)) return;
         _events.Insert(0, new HomeEvent(time, text, level));
         if (_events.Count > EventLimit) _events.RemoveAt(_events.Count - 1);
     }

@@ -283,7 +283,7 @@ public partial class MainWindow
             // Worker 非正常退出（更新重启/崩溃/强杀）可能没机会还原停靠的窗口：兜底还原
             EfootballBot.Core.System.BackgroundParker.TryRestoreFromRecord();
             // Worker 非正常退出（崩溃/强杀）没走停止流程：兜底恢复被禁用的真实手柄
-            RestoreDisabledPadsIfNeeded();
+            RestoreDisabledPadsIfNeeded("Worker 断开时");
         });
         // 需要用户动手的阻断（真实手柄占着玩家 1）：日志之外必须弹窗，
         // 否则用户只会看到"点开始就停"，根本不知道要去关手柄
@@ -501,11 +501,11 @@ public partial class MainWindow
                         if (_hotkey.Register(_cfg.Hotkey))
                             AppendLog($"[热键] 全局热键已注册：{_cfg.Hotkey.DisplayString()}（第一次暂停，第二次终止）", LogLevel.Info);
                         else
-                            AppendLog("[热键] 全局热键注册失败。", LogLevel.Warn);
+                            AppendLog("[热键] 全局热键注册失败（启动时）", LogLevel.Warn);
                     }
                     catch (Exception ex)
                     {
-                        AppendLog($"[热键] 全局热键注册异常：{ex.Message}", LogLevel.Warn);
+                        AppendLog($"[热键] 全局热键注册异常（启动时）：{ex.Message}", LogLevel.Warn);
                     }
                 }
             }
@@ -557,13 +557,13 @@ public partial class MainWindow
     /// 手柄会卡在禁用态。按禁用清单 + 已禁用节点兜底扫描进程内启用（需管理员；未提权则
     /// 下次启动重试，pad-restore 提权任务也会在登录/启动时兜底）。
     /// </summary>
-    private void RestoreDisabledPadsIfNeeded()
+    private void RestoreDisabledPadsIfNeeded(string trigger)
     {
         try
         {
             if (!EfootballBot.Core.Input.PhysicalPadControl.HasPendingRestore()
                 && !EfootballBot.Core.Input.PhysicalPadControl.HasDisabledGamepad()) return;
-            AppendLog("检测到仍被禁用的真实手柄，正在自动恢复…", LogLevel.Info);
+            AppendLog($"检测到仍被禁用的真实手柄，正在恢复（{trigger}）…", LogLevel.Info);
             var (_, msg) = EfootballBot.Core.Input.PhysicalPadControl.RestoreAll();
             AppendLog($"手柄恢复：{msg}", LogLevel.Info);
         }
@@ -870,7 +870,7 @@ public partial class MainWindow
         _workerHost?.Dispose();
         // 停靠中的游戏窗口还原兜底：Worker 已死，看门狗不会再对抗还原
         EfootballBot.Core.System.BackgroundParker.TryRestoreFromRecord();
-        RestoreDisabledPadsIfNeeded();
+        RestoreDisabledPadsIfNeeded("退出时");
         try { FileLogger.Instance.Write("[退出] 应用正在关闭，已完成工作进程清理与窗口/手柄/音频恢复。", LogLevel.Info); } catch { }
         FileLogger.Instance.Dispose();
         base.OnClosing(e);
