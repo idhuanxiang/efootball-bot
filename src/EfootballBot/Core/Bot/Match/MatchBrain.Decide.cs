@@ -139,6 +139,9 @@ public static partial class MatchBrain
                 // 不许走下面的弹窗退避链（2s→5s，最后还会 B 铲球）
                 if (inMatchRecently && HasLiveMatchHud(ocr))
                     return new MatchAction(MatchActionKind.MatchIdleTap, 0, "比赛中随机点击（弹窗误判纠正）");
+                if (inMatchRecently && !ocr.ContainsJoined("取消") && !ocr.ContainsJoined("关闭") &&
+                    (ocr.ContainsJoined("今天的进球") || ocr.ContainsJoined("比赛回放") || IsSkipOverlay(ocr)))
+                    return new MatchAction(MatchActionKind.PadConfirm, 600, "过场/回放动画：连点 A 跳过");
                 // 带取消类按钮的弹窗（关键比赛 P3：OK 在上、取消在下且是默认焦点；购买弹窗
                 // 同型；跳过比赛确认弹窗默认焦点在关闭）：盲按 A 正好按在取消/关闭上把弹窗
                 // 关掉。★统一规则（用户 2026-10-18）：弹窗出现 取消/关闭 类字眼一律先上移

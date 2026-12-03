@@ -539,6 +539,9 @@ public sealed partial class WeeklyEventScenario : IScenario
                 // 日志「打开的是其他板块页面（HasConfirm）」刷屏 6 小时、零场次。
                 if (wk == WkScreen.None && ml == MatchScreen.HasConfirm)
                 {
+                    if (MatchShared.MatchContext(_memory, DateTime.Now)
+                        && !obs.Ocr.ContainsJoined("取消") && !obs.Ocr.ContainsJoined("关闭"))
+                        return null; // 比赛中/刚退出比赛的过场回放弹窗：交还 MatchBrain.Decide 600ms 快跳，避免 HandlePopupAsync 空等 4 拍
                     _hubStep = 0;
                     _hubRound = 0;
                     if (_streak >= 6) return null; // 弹窗多轮未推进：交还 MatchBrain.Decide 走裸 A / 周期 B 逃生
@@ -952,10 +955,11 @@ public sealed partial class WeeklyEventScenario : IScenario
                     await _engine.Pad.Confirm();
                     return 2400;
                 }
-                // 按钮词没读到：有推进词（含底栏「前往比赛/开始比赛/下一步」等）就按 A，否则等一拍由上层重判
+                // 按钮词没读到：有推进词（含底栏「前往比赛/开始比赛/下一步」或「今天的进球/比赛回放」）就按 A，否则等一拍由上层重判
                 if (obs.Ocr.ContainsJoined("下一步") || obs.Ocr.ContainsJoined("OK") ||
                     obs.Ocr.ContainsJoined("确认") || obs.Ocr.ContainsJoined("进入") ||
                     obs.Ocr.ContainsJoined("继续") || obs.Ocr.ContainsJoined("前往比赛") ||
+                    obs.Ocr.ContainsJoined("今天的进球") || obs.Ocr.ContainsJoined("比赛回放") ||
                     MatchBrain.FindBottomPushWord(obs.Ocr) is not null)
                 {
                     _log($"[周活动] {context}：{note}，OCR 有推进词 → A", LogLevel.Info);
