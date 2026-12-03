@@ -242,13 +242,17 @@ public class RecogWalkHardeningTests
     // ---------------- 开赛入场与过场动画快速跳过 ----------------
 
     [Fact]
-    public void Decide_InMatch_NoOverlay_FallsBackToIdleTap()
+    public void Decide_InMatch_NoClockNoOverlay_TapsFast()
     {
-        // 用户 2026-11-25 定：比赛里没有弹窗/跳过提示时，回到最初行为——按挂机节奏随机点（1~4s）。
-        // 入场分镜也不再快按：过场由「跳过提示」「右下推进键像素探针」两条兜住，其余一律当比赛画面。
+        // 2026-12-04 用户重新划分了口径：**有比赛 HUD（时钟/比分框）才是真在踢**，走 1~4s 随机点；
+        // 无时钟 = 过场（入场分镜/庆祝/镜头切换），按 A 快跳。
+        // 这条用例以前叫 Decide_InMatch_NoOverlay_FallsBackToIdleTap、期望 MatchIdleTap——那是
+        // 2026-11-25「没有弹窗就随机点」的口径；当时只有「跳过提示」「右下推进键像素」两条兜过场，
+        // 这两条都靠 OCR/像素读得到提示才生效，纯球场分镜读不到提示就照播。现改为按 HUD 判定。
         var ocr = Ocr(("REAL MADRID", 0.30, 0.40, 0.15, 0.04), ("BARCELONA", 0.60, 0.40, 0.15, 0.04));
         var action = MatchBrain.Decide(MatchScreen.InMatch, ocr, 0, inMatchRecently: true);
-        Assert.Equal(MatchActionKind.MatchIdleTap, action.Kind);
+        Assert.Equal(MatchActionKind.PadConfirm, action.Kind);
+        Assert.Equal(600, action.WaitMs);
     }
 
     // ---------------- 起始页底栏「X 设置 | Y 球场 | RT 下一步」 ----------------
@@ -440,17 +444,21 @@ public class RecogWalkHardeningTests
     }
 
     [Fact]
-    public void Decide_InMatch_ClockLost_BackToIdleTap()
+    public void Decide_InMatch_ClockLost_TapsFast()
     {
         // 实机 2026-11-25 那一帧的 OCR 形态：只有球员名/教练名/小图例，没有时钟、没有覆盖层按钮。
-        // 用户要求「没有弹窗就 1~4s 随机点击」→ 走 MatchIdleTap（节奏由设置决定），不再快按/慢按
+        // 2026-12-04 用户重新定口径后，这一帧归到「过场」而不是「真在踢」——没有比赛 HUD（时钟/
+        // 比分框）就按 A 快跳，600ms 一拍。旧期望是 MatchIdleTap（11-25 的「无弹窗就随机点」）。
+        // ★保留的边界：只要比分框还在（队名 + 数字排，哪怕时钟读丢），仍走 MatchIdleTap——
+        //   见 ReplayCutsceneSkipTests.Decide_InMatch_ClockLostButScoreRowAlive_KeepsIdleTap。
         var ocr = Ocr(
             ("Victor San Bartolomé", 0.56, 0.075, 0.12, 0.02),
             ("Deco", 0.10, 0.885, 0.05, 0.02),
             ("20", 0.10, 0.86, 0.02, 0.02),
             ("14", 0.80, 0.885, 0.02, 0.02));
         var action = MatchBrain.Decide(MatchScreen.InMatch, ocr, 0, inMatchRecently: true);
-        Assert.Equal(MatchActionKind.MatchIdleTap, action.Kind);
+        Assert.Equal(MatchActionKind.PadConfirm, action.Kind);
+        Assert.Equal(600, action.WaitMs);
     }
 
     // ---------------- 弹窗/设置优先于「右下角下一步」（用户 2026-11-25 实机回报两连） ----------------

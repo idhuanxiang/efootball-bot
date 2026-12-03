@@ -222,4 +222,59 @@ public class ReplayCutsceneSkipTests
         var action = MatchBrain.Decide(MatchScreen.InMatch, ocr, 0, inMatchRecently: true);
         Assert.Equal(MatchActionKind.MatchIdleTap, action.Kind);
     }
+
+    // ---------------- ⑤ 「比赛中无时钟时刻」快跳（2026-12） ----------------
+
+    [Fact]
+    public void Decide_InMatch_NoClockNoHud_FewWords_TapsFast()
+    {
+        // 进球庆祝 / 中场过渡 / 开球前的球场全景：满屏草地（pitchLike 判进 InMatch），
+        // 左上比分框整块不在，也没有跳过提示、推进键、回放标题词可读。
+        // 旧逻辑落到最后一行 MatchIdleTap（1~4 秒随机点），提示一闪就过的过场基本照播完。
+        var ocr = Ocr(
+            W("Ettifaq", 0.50, 0.46),
+            W("Al Nassr", 0.50, 0.54),
+            W("Wembley", 0.50, 0.86));
+        var action = MatchBrain.Decide(MatchScreen.InMatch, ocr, 3, inMatchRecently: true);
+        Assert.Equal(MatchActionKind.PadConfirm, action.Kind);
+        Assert.Equal(600, action.WaitMs);
+        Assert.Contains("无时钟过场", action.Target);
+    }
+
+    [Fact]
+    public void Decide_InMatch_ClockLostButScoreRowAlive_KeepsIdleTap()
+    {
+        // 2026-11-25 事故的回归：时钟读丢（全角冒号 / 整条漏读），但队名 + 比分数字排还在。
+        // HasSplitHudRow 成立 → 这一屏仍有比赛 HUD → 不许走「无时钟」快跳，保持挂机节奏。
+        // 当年那版只看「有没有时钟」，这种帧就会被判成过场、每秒连按 A 把球乱传。
+        var ocr = Ocr(
+            W("FRA", 0.06, 0.055),
+            W("ALB", 0.20, 0.055),
+            W("1", 0.10, 0.13),
+            W("0", 0.16, 0.13));
+        var action = MatchBrain.Decide(MatchScreen.InMatch, ocr, 3, inMatchRecently: true);
+        Assert.Equal(MatchActionKind.MatchIdleTap, action.Kind);
+    }
+
+    [Fact]
+    public void Decide_InMatch_ZeroWords_DoesNotTakeNoClockFastTap()
+    {
+        // 0 词（黑屏 / 捕获退化）：新判据要求 Words.Count > 0，绝不按键。
+        var action = MatchBrain.Decide(MatchScreen.InMatch, Ocr(), 3, inMatchRecently: true);
+        Assert.DoesNotContain("无时钟过场", action.Target);
+    }
+
+    [Fact]
+    public void Decide_InMatch_StatsPageManyWords_DoesNotTakeNoClockFastTap()
+    {
+        // 中场数据页：词数远超 8，不走「无时钟过场」这条（交标题词与既有路径）。
+        var ocr = Ocr(
+            W("统计一", 0.20, 0.20), W("统计二", 0.60, 0.20),
+            W("统计三", 0.20, 0.26), W("统计四", 0.60, 0.26),
+            W("统计五", 0.20, 0.32), W("统计六", 0.60, 0.32),
+            W("统计七", 0.20, 0.38), W("统计八", 0.60, 0.38),
+            W("统计九", 0.20, 0.44), W("统计十", 0.60, 0.44));
+        var action = MatchBrain.Decide(MatchScreen.InMatch, ocr, 3, inMatchRecently: true);
+        Assert.DoesNotContain("无时钟过场", action.Target);
+    }
 }

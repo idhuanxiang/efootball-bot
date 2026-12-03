@@ -347,10 +347,25 @@ public static partial class MatchBrain
                     return new MatchAction(MatchActionKind.PadConfirm, 400, "比赛中推进键：快按 A");
                 if (FindBottomPushWord(ocr, 0.78) is { } push)
                     return new MatchAction(MatchActionKind.PadConfirm, 400, $"比赛中底栏推进键「{push}」：快按 A");
+                // 「无时钟时刻」快跳（用户 2026-12 回报）：进球庆祝、中场过渡、开球前的球场全景
+                // 这些帧满屏草地、左上比分框整块消失（时钟与比分都没有），也没有任何跳过提示或
+                // 推进键可读。旧逻辑落到最后一行 MatchIdleTap（1~4 秒随机点），跳过提示一闪就过
+                // 的过场基本照播完。
+                //
+                // ★判据为什么用 HasLiveMatchHud 而不是「有没有时钟」：2026-11-25 有过一次事故——
+                //   时钟被 OCR 读成全角冒号、整场被判「无时钟过场」，每秒连按 A 把球乱传，那版
+                //   补丁因此整体撤掉。HasLiveMatchHud 比时钟宽一档（队名 + 数字拍、冒号被吞、
+                //   比分拆成两词都算），真在踢的帧几乎不可能整块读不到；它不成立 = 这一屏确实
+                //   没有比赛 HUD，是过场而不是踢球。
+                // ★三道护栏：① 0 词（黑屏/捕获退化）只等待，绝不按键；② 词数 ≤ 8 才认过场——
+                //   中场数据页/赛后统计动辄二十词以上，仍走前面的标题词与本条之外的路径；
+                //   ③ 只发 A，不碰 B（比赛中 B 是铲球键）。
+                if (!HasLiveMatchHud(ocr) && ocr.Words.Count > 0 && ocr.Words.Count <= 8)
+                    return new MatchAction(MatchActionKind.PadConfirm, 600, "比赛中无时钟过场：快按 A 跳过");
                 // 没有任何弹窗/跳过提示 = 真在踢（用户 2026-11-25 定：回到最初行为）：
                 // 按设置里的「挂机节奏」随机点（默认 1~4s），既不干等也不连点乱传。
-                // 2026-11-25 那版「无时钟就 350ms/1.5s 连按」的补丁已撤——时钟读不出来不等于过场，
-                // 过场前面两条（跳过提示 + 右下推进键像素）已经兜住了。
+                // ★2026-12 补充：上面那条「无时钟过场」是 11-25 撤掉那版的安全重做——旧版只看
+                // 「有没有时钟」，时钟本就读不稳；新版看「整块比赛 HUD 在不在」，宽一档才敢按。
                 return new MatchAction(MatchActionKind.MatchIdleTap, 0, "比赛中随机点击");
             }
             case MatchScreen.MatchPause:
