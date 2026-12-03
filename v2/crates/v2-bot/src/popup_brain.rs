@@ -1,0 +1,532 @@
+//! 弹窗大脑：移植 C# `PopupBrain`（`Core/Bot/Match/PopupBrain.cs`，基线 main v1.2.3）。
+//!
+//! 决策是纯函数（只读 [`Observation`]，不碰手柄），便于离线单测。
+//!
+//! # 与 C# 版的对照
+//!
+//! 保留的决策点（词表与阈值与 C# 一致）：
+//! - 按钮扫描：纵带 y 0.30~0.92、横带 x 0.10~0.90、字高 ≥ 0.022、
+//!   词芯（去尾部数字残留后）≤ 6 字、按标签去重（只留字高最大的一枚）；
+//! - 推进键词：确认/確定/确定/下一步/进行/进入/继续/领取/获取/覆盖/购买/使用/
+//!   ok/yes/next/confirm；非推进键词：取消/返回/关闭/稍后/否/离开/退出/
+//!   cancel/back/close/no；
+//! - 单确认按钮 → [`BotAction::Confirm`]（2026-11-09 夜间事故帧
+//!   「物品已送到收件箱 / OK」同款）；
+//! - 单枚非推进键（如只读出「取消」）→ [`BotAction::Nothing`]，绝不当成单键
+//!   确认弹窗直接按 A（C# `PopupAction::None`，交由调用方兜底）；
+//! - 替换物品确认弹窗（标题含「覆盖」+ 屏上有「取消」）→ 上 ×1 再 A
+//!   （C# `UpThenConfirm`；两拍由本大脑的待确认状态机拆成连续两轮）；
+//! - 掉线重连弹窗（标题「重新连接/重新连线」+ 「重试」，弹窗带内整词，
+//!   另有它弹窗反向证据与满屏词数闸）→ 挪一格到「重试」再 A；
+//!   文字证据一票通过（[`ReconnectWatch`]）；
+//! - 多按钮含取消类词 → **绝不盲快跳**：走 [`CONFIRM_ESCAPE_STREAK`]
+//!   节奏（见 [`PopupBrain::decide`]）。
+//!
+//! # 有意的偏离（无像素帧）
+//!
+//! [`Observation`] 只有 OCR 词块 + YOLO 检测，没有像素帧，所以 C# 里靠像素
+//! 的三件套无法移植：按钮底色亮度（`BandLuma`）、青蓝填充占比
+//! （`AccentShare`）、黑底居中面板（`IsDialogPanelOnBlack`）。
+//! 后果与补偿：
+//! - 多按钮弹窗认不出「白底高亮」焦点：C# 在高光读不出时退回直接 A；
+//!   本移植不跟这条——按任务规则，含取消类词的多按钮弹窗一律先
+//!   [`BotAction::Wait`]（2000ms）等画面变化，连续
+//!   [`CONFIRM_ESCAPE_STREAK`]（30）轮仍无进展才每 5 轮按一次 B 逃生
+//!   （C# `MatchBrain.Decide` 的 `PeriodicBackAction` 同款节奏）。
+//!   偏保守，但绝不会把 A 落在「取消/关闭」上；像素帧接入
+//!   [`Observation`] 后应恢复「高光在推进键 → 直接 A / 否则挪一格再 A」。
+//! - 掉线弹窗的版式兜底（`ReconnectVerdict::Pending`）同样需要像素帧，
+//!   目前文字证据是唯一通过路径；[`ReconnectWatch::observe`] 在无文字
+//!   证据时返回 `None`（不等两轮，因为没有版式信号可累计）。
+
+use crate::{BotAction, Observation};
+
+/// HasConfirm 弹窗连续该轮数仍无进展时周期性按 B 逃生
+/// （C# `MatchBrain.Types.ConfirmEscapeStreak`，正常奖励弹窗链 9+ 页远到不了该值）。
+pub const CONFIRM_ESCAPE_STREAK: u32 = 30;
+
+/// 多按钮取消类弹窗每轮的等待时长（C# HasConfirm 分支常速 2000ms）。
+pub const MULTI_BUTTON_WAIT_MS: u64 = 2000;
+
+/// 只有版式证据时要连续几轮都成立才动手（C# `StructuralConfirmRounds`）。
+/// 目前无像素帧，版式路径未启用；保留常量供像素接入后使用。
+pub const STRUCTURAL_CONFIRM_ROUNDS: u32 = 2;
+
+/// 掉线弹窗版式兜底的 OCR 词数上限（C# `StructuralMaxOcrWords`）。
+pub const STRUCTURAL_MAX_OCR_WORDS: usize = 6;
+
+/// 推进键词素（规范化 + 去尾部数字后整词比较）。
+const CONFIRM_WORDS: &[&str] = &[
+    "确认", "確定", "确定", "下一步", "进行", "进入", "继续", "领取", "获取", "覆盖", "购买", "使用",
+    "ok", "yes", "next", "confirm",
+];
+
+/// 非推进键词素：命中这些一律视为「不该按的键」。
+const CANCEL_WORDS: &[&str] = &[
+    "取消", "返回", "关闭", "稍后", "否", "离开", "退出", "cancel", "back", "close", "no",
+];
+
+/// 按钮候选纵向带：按钮在屏幕中部偏下（底栏 B/A 提示在 y>0.92，排除掉）。
+const MIN_BUTTON_Y: f32 = 0.30;
+const MAX_BUTTON_Y: f32 = 0.92;
+/// 按钮候选横向带：按钮居中，左右边缘的「奖励/条件」面板词不算。
+const MIN_BUTTON_X: f32 = 0.10;
+const MAX_BUTTON_X: f32 = 0.90;
+/// 按钮字高下限（实机按钮词 H≈0.026~0.05，正文 H≈0.02）。
+const MIN_BUTTON_H: f32 = 0.022;
+/// 按钮词长度上限（「取消比赛」「返回主页」这类正文短语不算按钮）。
+const MAX_BUTTON_CHARS: usize = 6;
+
+/// 弹窗文字所在的纵向带（弹窗盖黑整屏后只剩中央这几行字）。
+const DIALOG_WORD_MIN_Y: f32 = 0.20;
+const DIALOG_WORD_MAX_Y: f32 = 0.85;
+/// 弹窗文字的横向带（面板居中；贴边的页眉/页脚词不算）。
+const DIALOG_WORD_MIN_X: f32 = 0.18;
+const DIALOG_WORD_MAX_X: f32 = 0.82;
+/// 标题词长度上限（「要重新连接吗」7 字；整行页眉拼出来的是几十字，不是标题）。
+const TITLE_MAX_CHARS: usize = 12;
+/// 标题与「重试」之间的最大纵向距离（一枚弹窗的标题/按钮不会跨越半屏）。
+const TITLE_RETRY_MAX_GAP: f32 = 0.45;
+
+/// 别的弹窗的动作词（掉线弹窗只有「取消/返回/重试」，不含这些）。
+const FOREIGN_DIALOG_WORDS: &[&str] = &[
+    "单场", "连续比赛", "确定", "确认", "进入", "继续", "开始", "下一步", "退出", "结束", "领取",
+    "获得", "购买", "关闭", "重来", "重新开始",
+];
+/// 别的弹窗的标题语义（掉线弹窗标题只有「重新连接/重新连线」）。
+const FOREIGN_DIALOG_TITLES: &[&str] =
+    &["选择", "是否", "提示", "奖励", "失败", "成功", "注意", "请稍候"];
+
+/// 弹窗里识别到的一枚按钮（C# `PopupButton` 的无像素版：没有亮度/青蓝填充）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PopupButton {
+    /// 规范化后的标签（词芯）。
+    pub label: String,
+    /// 是否推进键。
+    pub is_confirm: bool,
+    /// 中心 x（归一化）。
+    pub center_x: f32,
+    /// 中心 y（归一化）。
+    pub center_y: f32,
+    /// 字高（归一化）。
+    pub h: f32,
+}
+
+/// 词块的规范化词芯：去空白、去尾部数字残留（OCR 常把图标读进词尾，如「OK7」「确定2」）。
+fn core(text: &str) -> String {
+    let norm: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_lowercase();
+    let end = norm
+        .trim_end_matches(|c: char| c.is_ascii_digit())
+        .len();
+    norm[..end].to_string()
+}
+
+/// 词块中心坐标（`Word.x/y` 是左上角，`w/h` 是归一化宽高）。
+fn center(word: &crate::Word) -> (f32, f32) {
+    (word.x + word.w / 2.0, word.y + word.h / 2.0)
+}
+
+/// 词块是否落在弹窗的文字带里（贴边的页眉/页脚、角落提示一律不算）。
+fn in_dialog_band(word: &crate::Word) -> bool {
+    let (cx, cy) = center(word);
+    (DIALOG_WORD_MIN_Y..=DIALOG_WORD_MAX_Y).contains(&cy)
+        && (DIALOG_WORD_MIN_X..=DIALOG_WORD_MAX_X).contains(&cx)
+}
+
+/// 弹窗大脑：有状态（待确认挪格 + 多按钮连轮计数），决策本身不碰手柄。
+#[derive(Debug, Default)]
+pub struct PopupBrain {
+    /// 上一轮刚挪过格、等本轮按 A 的待确认（C# `UpThenConfirm` /
+    /// `DownThenConfirm` 的两拍拆法：单轮只返回一个 [`BotAction`]）。
+    pending: Option<Pending>,
+    /// 多按钮取消类弹窗的当前签名（按钮标签按 y 排序后拼接）。
+    multi_sig: String,
+    /// 同一多按钮弹窗连续出现的轮数。
+    multi_streak: u32,
+}
+
+/// 待确认的种类：下一轮同一弹窗仍在就按 A，否则丢弃。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Pending {
+    /// 替换弹窗（按钮常漏读「覆盖」）：按标题是否仍在核对。
+    Replace,
+    /// 掉线重连弹窗：按重连标题 + 「重试」是否仍在核对。
+    Reconnect,
+}
+
+impl PopupBrain {
+    /// 新建（无状态）。
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 清掉全部内部状态（换局 / 重新开始挂机时调用，别让上一局的证据串场）。
+    pub fn reset(&mut self) {
+        self.pending = None;
+        self.multi_sig.clear();
+        self.multi_streak = 0;
+    }
+
+    /// 当前多按钮取消类弹窗已连续出现的轮数（测试与日志用）。
+    #[must_use]
+    pub const fn multi_streak(&self) -> u32 {
+        self.multi_streak
+    }
+
+    /// 找弹窗上的按钮：按标签去重，同一标签只留字高最大的一枚
+    /// （OCR 常把同一按钮读成两枚），按 y 排序。
+    #[must_use]
+    pub fn find_buttons(obs: &Observation) -> Vec<PopupButton> {
+        let mut map: Vec<PopupButton> = Vec::new();
+        for w in &obs.words {
+            let (cx, cy) = center(w);
+            if !(MIN_BUTTON_Y..=MAX_BUTTON_Y).contains(&cy) {
+                continue;
+            }
+            if !(MIN_BUTTON_X..=MAX_BUTTON_X).contains(&cx) {
+                continue;
+            }
+            if w.h < MIN_BUTTON_H {
+                continue;
+            }
+            let c = core(&w.text);
+            if c.is_empty() || c.chars().count() > MAX_BUTTON_CHARS {
+                continue;
+            }
+            let is_confirm = CONFIRM_WORDS.contains(&c.as_str());
+            let is_cancel = CANCEL_WORDS.contains(&c.as_str());
+            if !is_confirm && !is_cancel {
+                continue;
+            }
+            let hit = PopupButton {
+                label: c,
+                is_confirm,
+                center_x: cx,
+                center_y: cy,
+                h: w.h,
+            };
+            match map.iter_mut().find(|b| b.label == hit.label) {
+                Some(exist) => {
+                    if exist.h < hit.h {
+                        *exist = hit;
+                    }
+                }
+                None => map.push(hit),
+            }
+        }
+        map.sort_by(|a, b| {
+            a.center_y
+                .partial_cmp(&b.center_y)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        map
+    }
+
+    /// 按钮列表的可读摘要（日志用，与 C# `Describe` 同格式）。
+    #[must_use]
+    pub fn describe(buttons: &[PopupButton]) -> String {
+        buttons
+            .iter()
+            .map(|b| {
+                format!(
+                    "{}{}@y{:.2}",
+                    b.label,
+                    if b.is_confirm { "·推进" } else { "·取消" },
+                    b.center_y
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" / ")
+    }
+
+    /// 是不是「要覆盖目前的物品吗？」这类替换确认弹窗。
+    /// 收紧的三条闸（C# `IsReplaceDialog`）：① 词必须落在弹窗文字带内；
+    /// ② 同屏必须读到「取消」按钮词；③ 词必须是这句标题的说法
+    /// （含 目前/物品/吗）或按钮整词「覆盖」，单看「覆盖」二字不算。
+    #[must_use]
+    pub fn is_replace_dialog(obs: &Observation) -> bool {
+        if !obs.contains_joined("取消") {
+            return false;
+        }
+        for w in &obs.words {
+            if !in_dialog_band(w) {
+                continue;
+            }
+            let t = core(&w.text);
+            if t.is_empty() || t.chars().count() > TITLE_MAX_CHARS {
+                continue;
+            }
+            if !t.contains("覆盖") {
+                continue;
+            }
+            if t.contains("目前") || t.contains("物品") || t.contains('吗') || t == "覆盖" {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 是不是掉线重连弹窗（文字证据：弹窗带里的标题整词 + 「重试」整词）。
+    #[must_use]
+    pub fn is_reconnect_dialog(obs: &Observation) -> bool {
+        let title = find_title_word(obs);
+        let retry = title.as_ref().and_then(|_| find_retry_word(obs));
+        if let (Some(t), Some(r)) = (title, retry) {
+            if (t.1 - r.1).abs() <= TITLE_RETRY_MAX_GAP {
+                return true;
+            }
+        }
+        // 读到了别的弹窗的字：这是场景层该处理的弹窗，不是掉线弹窗。
+        if looks_like_other_dialog(obs) {
+            return false;
+        }
+        // 满屏字却没读出「标题 + 重试」：画面还完整，不是盖黑整屏的系统弹窗。
+        if obs.word_count() > STRUCTURAL_MAX_OCR_WORDS {
+            return false;
+        }
+        // 无像素帧：版式兜底（黑底居中面板）无法判定。
+        false
+    }
+
+    /// 弹窗决策：单按钮 → A；多按钮含取消类词 → Wait 节奏（见模块文档）；
+    /// 认不出按钮 → [`BotAction::Nothing`]（调用方按原逻辑处理）。
+    pub fn decide(&mut self, obs: &Observation) -> BotAction {
+        let buttons = Self::find_buttons(obs);
+        let sig = buttons
+            .iter()
+            .map(|b| b.label.as_str())
+            .collect::<Vec<_>>()
+            .join("|");
+
+        // 上一轮刚挪过格：同一弹窗仍在 → 按 A；画面变了 → 丢弃，重新判定。
+        // 掉线重连的待确认归 decide_reconnect 管，这里只在它已消失时清掉。
+        if let Some(pending) = self.pending.take() {
+            match pending {
+                Pending::Replace if Self::is_replace_dialog(obs) => {
+                    return BotAction::Confirm;
+                }
+                Pending::Reconnect if Self::is_reconnect_dialog(obs) => {
+                    self.pending = Some(Pending::Reconnect);
+                }
+                _ => {}
+            }
+        }
+
+        // 替换物品确认弹窗：版式固定（覆盖在上、取消在下），不靠按钮 OCR，
+        // 只认标题里的「覆盖」→ 上 ×1 再 A。
+        if Self::is_replace_dialog(obs) {
+            self.pending = Some(Pending::Replace);
+            self.reset_multi();
+            return BotAction::DpadUp;
+        }
+
+        if buttons.is_empty() {
+            self.reset_multi();
+            return BotAction::Nothing;
+        }
+        if buttons.len() == 1 {
+            self.reset_multi();
+            if buttons[0].is_confirm {
+                return BotAction::Confirm;
+            }
+            // 仅识别到非推进键（疑似双按钮漏读推进词），绝不盲按 A。
+            return BotAction::Nothing;
+        }
+
+        let has_cancel = buttons.iter().any(|b| !b.is_confirm);
+        let has_confirm = buttons.iter().any(|b| b.is_confirm);
+        if !has_cancel {
+            // 全是推进键：没有按错的风险，直接 A。
+            self.reset_multi();
+            return BotAction::Confirm;
+        }
+        if !has_confirm {
+            // 有取消类词、没有推进键：同样走等待节奏，不盲按。
+        }
+        // 多按钮含取消类词：无像素帧认不出焦点，绝不盲快跳。
+        // 同一弹窗连轮计数，到 CONFIRM_ESCAPE_STREAK 仍无进展 → 每 5 轮 B 逃生。
+        if sig == self.multi_sig {
+            self.multi_streak += 1;
+        } else {
+            self.multi_sig = sig;
+            self.multi_streak = 1;
+        }
+        if self.multi_streak >= CONFIRM_ESCAPE_STREAK
+            && (self.multi_streak - CONFIRM_ESCAPE_STREAK).is_multiple_of(5)
+        {
+            return BotAction::Back;
+        }
+        BotAction::Wait(MULTI_BUTTON_WAIT_MS)
+    }
+
+    /// 掉线重连弹窗这一轮按什么（引擎在 [`ReconnectWatch`] 判定 `Act` 后调用）。
+    /// 焦点已在「重试」无法用像素确认：默认焦点在「取消」上，按按钮上下关系
+    /// 挪一格再 A；「重试」读不到也先下移一格再 A（绝不在未知焦点上直接 A）。
+    pub fn decide_reconnect(&mut self, obs: &Observation) -> BotAction {
+        // 上一轮刚挪过格：弹窗仍在 → 按 A。
+        if self.pending == Some(Pending::Reconnect) {
+            if Self::is_reconnect_dialog(obs) {
+                self.pending = None;
+                return BotAction::Confirm;
+            }
+            self.pending = None;
+        }
+        let retry = find_retry_word(obs);
+        let cancel = find_cancel_word(obs);
+        self.pending = Some(Pending::Reconnect);
+        match (retry, cancel) {
+            (None, _) => BotAction::DpadDown,
+            (Some((_, ry)), Some((_, cy))) => {
+                if ry > cy {
+                    BotAction::DpadDown
+                } else {
+                    BotAction::DpadUp
+                }
+            }
+            (Some(_), None) => BotAction::DpadDown,
+        }
+    }
+
+    fn reset_multi(&mut self) {
+        self.multi_sig.clear();
+        self.multi_streak = 0;
+    }
+}
+
+/// 弹窗标题整词：落在弹窗纵带/横带、长度 ≤ 12 字、命中
+/// 「重新连接 / 重新连线」，或同一行里同时有「重新」与「连接/连线」。
+/// 返回 `(词, 中心 y)`；候选多枚取字高最大的一枚。
+fn find_title_word(obs: &Observation) -> Option<(crate::Word, f32)> {
+    let mut best: Option<(crate::Word, f32, f32)> = None;
+    for w in &obs.words {
+        if !in_dialog_band(w) {
+            continue;
+        }
+        let t = core(&w.text);
+        if t.is_empty() || t.chars().count() > TITLE_MAX_CHARS {
+            continue;
+        }
+        let hit = t.contains("重新连接")
+            || t.contains("重新连线")
+            || (t.contains("重新") && (t.contains("连接") || t.contains("连线")));
+        if !hit {
+            continue;
+        }
+        let (_, cy) = center(w);
+        if best.as_ref().is_none_or(|b| w.h > b.2) {
+            best = Some((w.clone(), cy, w.h));
+        }
+    }
+    best.map(|(w, cy, _)| (w, cy))
+}
+
+/// 「重试」整词（词尾 OCR 数字残留忽略）：只认整词，长短语里的「重试」不算按钮。
+fn find_retry_word(obs: &Observation) -> Option<(crate::Word, f32)> {
+    find_dialog_word(obs, "重试")
+}
+
+/// 「取消」整词（判方向用；读不到不影响决策方向）。
+fn find_cancel_word(obs: &Observation) -> Option<(crate::Word, f32)> {
+    find_dialog_word(obs, "取消")
+}
+
+fn find_dialog_word(obs: &Observation, want: &str) -> Option<(crate::Word, f32)> {
+    let mut best: Option<(crate::Word, f32, f32)> = None;
+    for w in &obs.words {
+        if !in_dialog_band(w) {
+            continue;
+        }
+        if core(&w.text) != want {
+            continue;
+        }
+        let (_, cy) = center(w);
+        if best.as_ref().is_none_or(|b| w.h > b.2) {
+            best = Some((w.clone(), cy, w.h));
+        }
+    }
+    best.map(|(w, cy, _)| (w, cy))
+}
+
+/// 弹窗带里是否读到了「别的弹窗」的字：动作词或标题语义。
+/// 命中即说明这一屏是场景层自己的弹窗，不是掉线弹窗。
+/// 掉线弹窗自己的词先被排除，不会自伤。
+fn looks_like_other_dialog(obs: &Observation) -> bool {
+    for w in &obs.words {
+        if !in_dialog_band(w) {
+            continue;
+        }
+        let t = core(&w.text);
+        if t.is_empty() || t.chars().count() > TITLE_MAX_CHARS {
+            continue;
+        }
+        if t.contains("重试")
+            || t.contains("重新连接")
+            || t.contains("重新连线")
+            || (t.contains("重新") && (t.contains("连接") || t.contains("连线")))
+        {
+            continue;
+        }
+        if FOREIGN_DIALOG_WORDS.iter().any(|k| t.contains(k)) {
+            return true;
+        }
+        if FOREIGN_DIALOG_TITLES.iter().any(|k| t.contains(k)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 掉线弹窗这一轮该做什么（C# `ReconnectVerdict`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconnectVerdict {
+    /// 没看到掉线弹窗（或画面满是别页文字，压根不是盖黑整屏的弹窗）。
+    None,
+    /// 只有版式证据、还没连成两轮：本轮不动手，等下一轮确认。
+    /// 无像素帧时到不了这一档（保留给像素接入后）。
+    Pending,
+    /// 证据够了，该按「重试」。
+    Act,
+}
+
+/// 掉线弹窗的连轮判定（引擎每轮观察一次）：文字证据一票通过；
+/// 只有版式证据时要连续 [`STRUCTURAL_CONFIRM_ROUNDS`] 轮都成立才动手。
+/// 无像素帧时版式路径不启用，`observe` 只认文字证据。
+#[derive(Debug, Default)]
+pub struct ReconnectWatch {
+    structural_hits: u32,
+}
+
+impl ReconnectWatch {
+    /// 新建。
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 看一轮。返回 `(裁决, 文字证据)`：`text_evidence` 为 true 说明本轮
+    /// 是靠画面文字认出来的，false 说明是靠版式兜底（目前恒为 false）。
+    pub fn observe(&mut self, obs: &Observation) -> (ReconnectVerdict, bool) {
+        if PopupBrain::is_reconnect_dialog(obs) {
+            self.structural_hits = 0;
+            return (ReconnectVerdict::Act, true);
+        }
+        self.structural_hits = 0;
+        (ReconnectVerdict::None, false)
+    }
+
+    /// 清零（重新开始挂机 / 换局时调用，别让上一局的版式证据串场）。
+    pub fn reset(&mut self) {
+        self.structural_hits = 0;
+    }
+
+    /// 当前连续版式命中轮数（日志与测试用；无像素帧时恒为 0）。
+    #[must_use]
+    pub const fn structural_hits(&self) -> u32 {
+        self.structural_hits
+    }
+}

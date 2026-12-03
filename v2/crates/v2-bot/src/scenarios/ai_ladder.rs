@@ -1,0 +1,516 @@
+//! AI 天梯联赛场景（`intlladder`）。
+//!
+//! 对应 C# `Scenarios/AiLadder/AiLadderScenario.cs` + `AiLadderBrain.cs`，
+//! 参考基线 main v1.2.3。流程：
+//!
+//! ```text
+//! 主菜单 → 比赛页（扫格进「eFootball™联赛」）→ 类别选择页（对阵AI类别）
+//!   → 组别主页（读组别/实力评分，查停止条件）→ 前往比赛 → 比赛中
+//!   → 赛后回组别主页循环
+//! ```
+//!
+//! 停止条件（C# 原样）：
+//! - 达到设定组别（`StopAtDivision` 1~10，组别数字越小越高，当前 ≤ 目标即停）；
+//! - 达到实力评分（`StopAtRating`，主页读到的真实评分 ≥ 目标即停）；
+//! - 完成设定场次（`StopAfterMatches`，记账在引擎，见
+//!   [`AiLadderScenario::check_match_stop`]）。
+//!
+//! 移植口径与缺口：
+//! - 界面分类与组别/评分解析用 [`classify_ai_ladder`] / [`parse_division`] /
+//!   [`parse_home_rating`]（`AiLadderBrain` 的 OCR 移植；组别数字用
+//!   手写解析代替正则，`Observation` 里无正则依赖）；
+//! - 磁贴焦点白框探针未移植：比赛页扫格改用 OCR 槽位定位 + 固定扫描；
+//! - 识别退化兜底保留：组别主页没被正判、但也没离开本模块时
+//!   （无特征 `LeaguePage`），仍按主页流程盲归位开赛；
+//! - 比赛内挂机节奏与场次记账只走引擎：比赛中只返回 `IdleTap`。
+
+use std::time::{Duration, Instant};
+
+use v2_core::AppConfig;
+
+use crate::scenarios::{
+    classify_menu, cx, cy, has_ok_button, norm, word_contains, MenuScreen, Seq,
+};
+use crate::{BotAction, Observation, Scenario};
+
+/// AI 天梯联赛界面（C# `AlScreen`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlScreen {
+    /// 非本模块界面。
+    None,
+    /// eFootball™联赛 类别选择页。
+    CategorySelect,
+    /// 组别主页。
+    DivisionHome,
+}
+
+/// 界面分类（C# `AiLadderBrain.Classify` 原样移植）。
+/// 判定顺序：组别主页 → 类别选择页。
+#[must_use]
+pub fn classify_ai_ladder(obs: &Observation) -> AlScreen {
+    // 组别主页：「前往比赛」+ 组别特征词组任一。
+    if obs.contains_joined("前往比赛")
+        && (obs.contains_joined("组别分布")
+            || obs.contains_joined("比赛场次")
+            || obs.contains_joined("当前积分")
+            || parse_division(obs).is_some())
+    {
+        return AlScreen::DivisionHome;
+    }
+    // 类别选择页：两卡标题带「类别」后缀。
+    if obs.contains_joined("对阵AI类别")
+        || obs.contains_joined("对阵玩家类别")
+        || obs.contains_joined("AI类别")
+        || obs.contains_joined("玩家类别")
+    {
+        return AlScreen::CategorySelect;
+    }
+    // 兜底：页面标题「eFootball™联赛」在顶部（y<0.2）。
+    let top_title = obs
+        .words
+        .iter()
+        .any(|w| cy(w) < 0.2 && word_contains(w, "联赛"));
+    let top_brand = obs.words.iter().any(|w| {
+        cy(w) < 0.2 && norm(&w.text).to_ascii_lowercase().contains("efootball")
+    });
+    if top_title && top_brand {
+        return AlScreen::CategorySelect;
+    }
+    AlScreen::None
+}
+
+/// 解析组别主页左上角的当前组别（`组别8` → 8；10 最低、1 最高）。
+/// 只认「组别+数字」相邻且位置在左上（y<0.22 / x<0.45）的词；
+/// 找不到/越界返回 `None`（绝不猜——组别是停止判据，误读会误停）。
+/// 对应 C# `AiLadderBrain.ParseDivision`（手写解析，无正则依赖）。
+#[must_use]
+pub fn parse_division(obs: &Observation) -> Option<i32> {
+    for w in &obs.words {
+        if cy(w) >= 0.22 || cx(w) >= 0.45 {
+            continue;
+        }
+        let t = norm(&w.text);
+        for key in ["组别", "組别"] {
+            if let Some(pos) = t.find(key) {
+                let rest = &t[pos + key.len()..];
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(d) = digits.parse::<i32>() {
+                    if (1..=10).contains(&d) {
+                        return Some(d);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 从组别主页读「当前实力评分」下方的数值（C# `AiLadderBrain.ParseHomeRating`）。
+/// 只认标签正下方近邻（|Δx|<0.08、Δy 0.02~0.12）的千位数字词；
+/// 多个候选取最长的（防 `1869` 被读成 `869`）；读不到返回 `None`。
+#[must_use]
+pub fn parse_home_rating(obs: &Observation) -> Option<i32> {
+    let label = obs
+        .words
+        .iter()
+        .find(|w| word_contains(w, "当前实力评分"))?;
+    let (lx, ly) = (cx(label), cy(label));
+    let mut best: Option<String> = None;
+    for w in &obs.words {
+        let dx = (cx(w) - lx).abs();
+        let dy = cy(w) - ly;
+        if dx >= 0.08 || dy < 0.02 || dy > 0.12 {
+            continue;
+        }
+        let t: String = norm(&w.text).replace([',', '，', ' '], "");
+        if t.len() < 3 || t.len() > 7 || !t.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if best.as_ref().is_none_or(|b: &String| t.len() > b.len()) {
+            best = Some(t);
+        }
+    }
+    best.and_then(|t| t.parse::<i32>().ok())
+        .filter(|s| (100..=99999).contains(s))
+}
+
+/// 组别主页上的盖层弹窗探测（C# `AiLadderScenario.PopupOnTop`）。
+#[must_use]
+pub fn popup_on_top(obs: &Observation) -> bool {
+    obs.contains_joined("下一步")
+        || obs.contains_joined("确认")
+        || has_ok_button(obs)
+}
+
+/// 菜单侧流程阶段（C# `AiLadderScenario.AlPhase`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlPhase {
+    /// 屏幕驱动导航：主菜单→比赛页→类别选择→组别主页。
+    Flow,
+    /// 组别主页：读组别/查停止条件 → A 前往比赛循环。
+    Home,
+}
+
+/// 比赛页卡行中「eFootball™联赛」卡槽位（0 起；C# `HubStartSlot = 2`）。
+pub const HUB_START_SLOT: i32 = 2;
+
+/// AI 天梯联赛场景。
+pub struct AiLadderScenario {
+    seq: Seq,
+    phase: AlPhase,
+    attempts: i32,
+    hub_try: i32,
+    hub_round: i32,
+    hub_ocr_pinned: Option<i32>,
+    hub_next_slot: Option<i32>,
+    home_round: i32,
+    division_logged: i32,
+    last_division: Option<i32>,
+    last_rating: Option<i32>,
+    stop_requested: bool,
+    last_screen: MenuScreen,
+    last_al: AlScreen,
+    streak: i32,
+    title_since: Option<Instant>,
+}
+
+impl AiLadderScenario {
+    /// 新建。
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            seq: Seq::new(),
+            phase: AlPhase::Flow,
+            attempts: 0,
+            hub_try: 0,
+            hub_round: 0,
+            hub_ocr_pinned: None,
+            hub_next_slot: None,
+            home_round: 0,
+            division_logged: 0,
+            last_division: None,
+            last_rating: None,
+            stop_requested: false,
+            last_screen: MenuScreen::Unknown,
+            last_al: AlScreen::None,
+            streak: 0,
+            title_since: None,
+        }
+    }
+
+    /// 是否应停止挂机（达到设定组别/评分，或场次达标）。
+    #[must_use]
+    pub fn should_stop(&self) -> bool {
+        self.stop_requested
+    }
+
+    /// 最近读到的当前组别（主页左上角）。
+    #[must_use]
+    pub fn last_division(&self) -> Option<i32> {
+        self.last_division
+    }
+
+    /// 最近读到的当前实力评分（组别主页）。
+    #[must_use]
+    pub fn last_rating(&self) -> Option<i32> {
+        self.last_rating
+    }
+
+    /// 场次停止判定（纯判定，记账在引擎）：`StopAfterMatches` 达标即请求停止。
+    pub fn check_match_stop(&mut self, matches_done: i32, cfg: &AppConfig) -> bool {
+        if cfg.ai_ladder.stop_after_matches > 0
+            && matches_done >= cfg.ai_ladder.stop_after_matches
+        {
+            self.stop_requested = true;
+        }
+        self.stop_requested
+    }
+
+    fn set_phase(&mut self, phase: AlPhase) {
+        self.phase = phase;
+        self.attempts = 0;
+    }
+
+    /// 类别选择页：左移归位「对阵AI类别」后 A 进组别主页
+    ///（C# `HandleCategoryAsync`）。
+    fn handle_category(&mut self) -> BotAction {
+        if self.streak < 1 {
+            return BotAction::Wait(800);
+        }
+        if self.attempts >= 5 {
+            return BotAction::Back;
+        }
+        self.attempts += 1;
+        self.seq.push_n(BotAction::DpadLeft, 2);
+        self.seq.push(BotAction::Confirm);
+        // 乐观进入主页阶段：A 后的组别主页在识别退化机器上可能认不出，
+        // Home 阶段对无特征 LeaguePage 页按盲归位配方开赛。
+        self.hub_try = 0;
+        self.hub_round = 0;
+        self.hub_next_slot = None;
+        self.set_phase(AlPhase::Home);
+        self.seq.next().unwrap_or(BotAction::Confirm)
+    }
+
+    /// Flow 阶段（C# `HandleAlAsync` 的 `AlPhase.Flow` 分支）。
+    /// 返回 `Some(action)` = 已接管本轮，`None` = 交通用流程。
+    fn handle_flow(
+        &mut self,
+        al: AlScreen,
+        wk_home_words: bool,
+        ml: MenuScreen,
+        obs: &Observation,
+    ) -> Option<BotAction> {
+        // 扫格途中按 A 打开了别的板块页：B 退回比赛页，下一轮换下一格。
+        if self.hub_try > 0
+            && al == AlScreen::None
+            && matches!(
+                ml,
+                MenuScreen::LeaguePage | MenuScreen::PointsPage | MenuScreen::ItemList
+            )
+        {
+            if let Some(pinned) = self.hub_ocr_pinned {
+                self.hub_next_slot = Some((pinned + 1) % 4);
+            }
+            self.hub_ocr_pinned = None;
+            return Some(BotAction::Back);
+        }
+        // 误入周活动板块页：同上 B 退回。
+        if self.hub_try > 0 && al == AlScreen::None && wk_home_words {
+            if let Some(pinned) = self.hub_ocr_pinned {
+                self.hub_next_slot = Some((pinned + 1) % 4);
+            }
+            self.hub_ocr_pinned = None;
+            return Some(BotAction::Back);
+        }
+        match al {
+            AlScreen::CategorySelect => return Some(self.handle_category()),
+            AlScreen::DivisionHome => {
+                self.hub_try = 0;
+                self.hub_round = 0;
+                self.home_round = 0;
+                self.hub_next_slot = None;
+                self.set_phase(AlPhase::Home);
+                return Some(BotAction::Wait(700));
+            }
+            AlScreen::None => {}
+        }
+        match ml {
+            MenuScreen::MainMenu => {
+                if self.streak >= 20 && (self.streak - 20) % 5 == 0 {
+                    return Some(BotAction::Back);
+                }
+                // 主菜单 → 比赛页：下×2 → 左×6 → A。
+                self.seq.push_n(BotAction::DpadDown, 2);
+                self.seq.push_n(BotAction::DpadLeft, 6);
+                self.seq.push(BotAction::Confirm);
+                Some(self.seq.next().unwrap_or(BotAction::Confirm))
+            }
+            MenuScreen::MatchHub => {
+                if self.streak >= 20 && (self.streak - 20) % 5 == 0 {
+                    return Some(BotAction::Back);
+                }
+                if self.hub_try >= 4 {
+                    self.hub_round += 1;
+                    if self.hub_round > 2 {
+                        self.hub_try = 0;
+                        self.hub_round = 0;
+                        self.hub_next_slot = None;
+                        return Some(BotAction::Wait(30000));
+                    }
+                    self.hub_try = 0;
+                    self.hub_next_slot = None;
+                    return Some(BotAction::Back);
+                }
+                if self.hub_next_slot.is_none() && self.hub_try == 0 && self.streak == 0 {
+                    return Some(BotAction::Wait(500));
+                }
+                // OCR 实时定位「eFootball联赛」磁贴（磁贴随活动增减会漂移）。
+                if self.hub_next_slot.is_none() && self.hub_try == 0 {
+                    let tiles = ["锦标赛", "我的联赛", "活动", "eFootball联赛", "友谊赛"];
+                    if let Some(slot) =
+                        crate::scenarios::find_tile_offset(obs, "eFootball联赛", &tiles)
+                    {
+                        self.seq.push_n(BotAction::DpadLeft, 6);
+                        self.seq.push_n(BotAction::DpadRight, slot);
+                        self.seq.push(BotAction::Confirm);
+                        self.hub_ocr_pinned = Some(slot as i32);
+                        self.hub_try += 1;
+                        return self.seq.next();
+                    }
+                }
+                let slot = if let Some(forced) = self.hub_next_slot.take() {
+                    self.hub_ocr_pinned = None;
+                    forced
+                } else {
+                    // OCR 读不全时回退固定扫描（读不到就不瞎猜）。
+                    self.hub_ocr_pinned = None;
+                    (HUB_START_SLOT + self.hub_try) % 4
+                };
+                self.seq.push_n(BotAction::DpadLeft, 6);
+                if slot > 0 {
+                    self.seq.push_n(BotAction::DpadRight, slot as usize);
+                }
+                self.seq.push(BotAction::Confirm);
+                self.hub_try += 1;
+                self.seq.next()
+            }
+            _ => None,
+        }
+    }
+
+    /// Home 阶段（C# `HandleAlAsync` 的 `AlPhase.Home` 分支）。
+    /// 返回 `Some(action)` = 已接管本轮，`None` = 交通用流程。
+    fn handle_home(
+        &mut self,
+        al: AlScreen,
+        ml: MenuScreen,
+        obs: &Observation,
+        cfg: &AppConfig,
+    ) -> Option<BotAction> {
+        // 已按 A 离开主页（开赛链/比赛中/赛后弹窗链）：交共享流程。
+        let on_home = al == AlScreen::DivisionHome;
+        if !on_home && !(al == AlScreen::None && ml == MenuScreen::LeaguePage) {
+            self.set_phase(AlPhase::Flow);
+            return None;
+        }
+        if on_home {
+            self.home_round = 0;
+        }
+        // 盖层弹窗：先 A 清掉，绝不在弹窗上盲归位。
+        if popup_on_top(obs) {
+            self.attempts += 1;
+            if self.attempts > 10 {
+                self.set_phase(AlPhase::Flow);
+                self.hub_try = 0;
+                return Some(BotAction::Back);
+            }
+            return Some(BotAction::Confirm);
+        }
+        if self.streak < 1 {
+            return Some(BotAction::Wait(800));
+        }
+        // 当前实力评分：只在组别主页读取；达到设定分数停止。
+        if let Some(rating) = parse_home_rating(obs) {
+            if self.last_rating != Some(rating) {
+                self.last_rating = Some(rating);
+            }
+            let stop_rating = cfg.ai_ladder.stop_at_rating;
+            if stop_rating > 0 && rating >= stop_rating {
+                self.stop_requested = true;
+                return Some(BotAction::Nothing);
+            }
+        }
+        // 组别检测：达到设定组别（含更高组别）即停。
+        if let Some(div) = parse_division(obs) {
+            if div != self.division_logged {
+                self.division_logged = div;
+                self.last_division = Some(div);
+                // 升到组 4+ 不再有赛后实力评分弹窗：清掉旧值。
+                if (4..=10).contains(&div) {
+                    self.last_rating = None;
+                }
+            }
+            let stop_at = cfg.ai_ladder.stop_at_division;
+            if (1..=10).contains(&stop_at) && div <= stop_at {
+                self.stop_requested = true;
+                return Some(BotAction::Nothing);
+            }
+        }
+        self.attempts += 1;
+        if self.attempts > 5 {
+            self.home_round += 1;
+            if self.home_round > 3 {
+                self.home_round = 0;
+                self.hub_try = 0;
+                self.set_phase(AlPhase::Flow);
+                return Some(BotAction::Wait(30000));
+            }
+            self.set_phase(AlPhase::Flow);
+            self.hub_try = 0;
+            return Some(BotAction::Back);
+        }
+        if self.attempts == 1 {
+            // 首轮直接 A：刚进组别主页时默认焦点已在「前往比赛」。
+            return Some(BotAction::Confirm);
+        }
+        // 第 2 次起盲归位到「前往比赛」（左×4+上×6）后开赛。
+        self.seq.push_n(BotAction::DpadLeft, 4);
+        self.seq.push_n(BotAction::DpadUp, 6);
+        self.seq.push(BotAction::Confirm);
+        self.seq.next()
+    }
+}
+
+impl Default for AiLadderScenario {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Scenario for AiLadderScenario {
+    fn id(&self) -> &'static str {
+        "intlladder"
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
+        if let Some(a) = self.seq.next() {
+            return a;
+        }
+        let al = classify_ai_ladder(obs);
+        // 周活动残留页特征（Flow 扫格误入时 B 退回用）。
+        let wk_home_words = (obs.contains_joined("对阵AI") || obs.contains_joined("对阵玩家"))
+            && (obs.contains_joined("Team Effort")
+                || obs.contains_joined("阵容挑战")
+                || obs.contains_joined("巡回活动")
+                || obs.contains_joined("结束倒数")
+                || obs.contains_joined("挑战清单"));
+        let ml = if al == AlScreen::None {
+            classify_menu(obs)
+        } else {
+            MenuScreen::Unknown
+        };
+        let screen_name = (al, ml);
+        if screen_name == (self.last_al, self.last_screen) {
+            self.streak += 1;
+        } else {
+            self.streak = 0;
+            self.last_al = al;
+            self.last_screen = ml;
+            self.attempts = 0;
+        }
+        let handled = match self.phase {
+            AlPhase::Flow => self.handle_flow(al, wk_home_words, ml, obs),
+            AlPhase::Home => self.handle_home(al, ml, obs, cfg),
+        };
+        if let Some(a) = handled {
+            return a;
+        }
+        // 通用流程（比赛中/终场/弹窗/起始页/标题画面）。
+        match ml {
+            MenuScreen::InMatch => BotAction::IdleTap,
+            MenuScreen::FullTime
+            | MenuScreen::HasConfirm
+            | MenuScreen::KeyMatchDialog
+            | MenuScreen::PurchaseDialog => BotAction::Confirm,
+            MenuScreen::MatchStartPage => BotAction::Confirm,
+            MenuScreen::MatchPause => BotAction::Back,
+            MenuScreen::TitleScreen => match self.title_since {
+                None => {
+                    self.title_since = Some(Instant::now());
+                    BotAction::Wait(2000)
+                }
+                Some(since) if since.elapsed() > Duration::from_secs(30) => {
+                    self.title_since = None;
+                    BotAction::PressX
+                }
+                Some(_) => BotAction::Wait(2000),
+            },
+            _ => BotAction::Wait(1500),
+        }
+    }
+}

@@ -4059,6 +4059,11 @@ dependencies = [
 [[package]]
 name = "v2-bot"
 version = "0.1.0"
+dependencies = [
+ "v2-core",
+ "v2-input",
+ "v2-vision",
+]
 
 [[package]]
 name = "v2-core"

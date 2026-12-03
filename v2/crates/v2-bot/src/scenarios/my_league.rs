@@ -1,0 +1,1237 @@
+//! 我的联赛场景（`intl`）。
+//!
+//! 对应 C# `Scenarios/MyLeague/MyLeagueScenario.cs` + `MyLeagueBrain.cs`
+//!（参考基线 main v1.2.3）。状态机：
+//!
+//! ```text
+//! 主菜单 → 比赛页（磁贴定位「我的联赛」）→ 联赛主页
+//!   → [道具核验/购买] → [满级换人巡检] → 前往比赛 → 难度页 → 开赛
+//!   → 比赛中（OnlyKeyMatches 跳过判定）→ 终场/结算 → 回主页循环
+//! ```
+//!
+//! 移植口径与缺口：
+//! - 界面分类用共享的 [`crate::scenarios::classify_menu`]（OCR+YOLO 子集；
+//!   像素探针——焦点白框、蓝勾、磁贴亮度、角区/草地——不在 `Observation`
+//!   里，故磁贴焦点改用 OCR 槽位定位、难度蓝勾恒按「未检出」走盲改选）；
+//! - `BotAction` 没有右摇杆拨动（`RsFlick`）：「使用的物品」面板切换
+//!   与面板收回两步无法发出，道具核验只在面板已显示「使用的物品」时
+//!   介入，否则直接放行开赛（下场回主页再试），绝不盲动；
+//! - 比赛内挂机节奏与场次记账只走引擎：本场景在比赛中只返回
+//!   `IdleTap`，停止场次由引擎调 [`MyLeagueScenario::check_match_stop`]
+//!   判定；
+//! - 满级换人巡检本体（`MaxLevelSwapBrain/Controller`，逐人像素探针）
+//!   未移植：只保留排队/进入/撞开赛链中止，见 `swap_active` 相关说明。
+
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use v2_core::AppConfig;
+
+use crate::scenarios::{
+    classify_menu, cy, detect_difficulty_options, find_tile_offset, has_ok_button, word_contains,
+    MenuScreen, Seq, DIFFICULTIES,
+};
+use crate::{BotAction, Observation, Scenario};
+
+/// 道具类别（与游戏内「我的联赛物品」页一一对应）。
+/// 对应 C# `MyLeagueBrain.MlItemKind`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MlItemKind {
+    /// 经验值加成。
+    ExpBoost,
+    /// 教练强化。
+    CoachBoost,
+    /// 状态加成。
+    ConditionBoost,
+}
+
+/// 一个待购道具目标：类别 + 档位（`2x/3x/4x`；`普通+/好+/杰出`；教练强化无档位）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MlItemTarget {
+    /// 类别。
+    pub kind: MlItemKind,
+    /// 档位（教练强化为空）。
+    pub level: String,
+}
+
+/// 物品页固定行序（C# `MyLeagueBrain.ExpectedItemRow`，用户提供）：
+///
+/// 第 1~3 行 = 状态加成（普通+/好+/杰出），第 4~6 行 = 经验值加成
+///（2x/3x/4x），第 13 行 = 主教练强化。
+#[must_use]
+pub fn expected_item_row(target: &MlItemTarget) -> i32 {
+    match target.kind {
+        MlItemKind::ConditionBoost => match target.level.as_str() {
+            "好+" => 2,
+            "杰出" => 3,
+            _ => 1,
+        },
+        MlItemKind::ExpBoost => match target.level.as_str() {
+            "3x" => 5,
+            "4x" => 6,
+            _ => 4,
+        },
+        MlItemKind::CoachBoost => 13,
+    }
+}
+
+/// 目标按物品页行序升序排序（增量下移购买，不回顶）。
+/// 对应 C# `MyLeagueBrain.SortByItemRow`。
+#[must_use]
+pub fn sort_by_item_row(mut targets: Vec<MlItemTarget>) -> Vec<MlItemTarget> {
+    targets.sort_by_key(expected_item_row);
+    targets
+}
+
+/// 档位里的数字位：`"4x"` → 4。
+fn exp_digit(level: &str) -> Option<i32> {
+    level
+        .chars()
+        .find(|c| c.is_ascii_digit())
+        .and_then(|c| c.to_digit(10).map(|d| d as i32))
+}
+
+/// 状态档位等级：普通+ 1 / 好+ 2 / 杰出 3。
+fn condition_rank(level: &str) -> i32 {
+    match level {
+        "杰出" => 3,
+        "好+" => 2,
+        _ => 1,
+    }
+}
+
+/// 主页面板是否已拥有该道具（C# `MyLeagueBrain.IsOwned` 的词级近似：
+/// C# 按 OCR 行判，Rust 侧只有词块，按同行邻近词判）。
+/// - 经验值：同行「经验值」词带数字位 ≥ 需求档位；
+/// - 教练：出现「教练」；
+/// - 状态：「状态」行档位 ≥ 需求档位。
+#[must_use]
+pub fn is_owned(obs: &Observation, target: &MlItemTarget) -> bool {
+    match target.kind {
+        MlItemKind::ExpBoost => {
+            let want = exp_digit(&target.level).unwrap_or(2);
+            obs.words.iter().any(|w| {
+                if !word_contains(w, "经验值") {
+                    return false;
+                }
+                // 同词内的数字位，或同行邻近词里的 `Nx`。
+                let in_word = w
+                    .text
+                    .chars()
+                    .filter(|c| c.is_ascii_digit())
+                    .filter_map(|c| c.to_digit(10).map(|d| d as i32))
+                    .any(|d| d >= want);
+                let near = obs.words.iter().any(|w2| {
+                    (cy(w2) - cy(w)).abs() < 0.05
+                        && w2
+                            .text
+                            .chars()
+                            .filter(|c| c.is_ascii_digit())
+                            .filter_map(|c| c.to_digit(10).map(|d| d as i32))
+                            .any(|d| d >= want)
+                });
+                in_word || near
+            })
+        }
+        MlItemKind::CoachBoost => obs.contains_joined("教练"),
+        MlItemKind::ConditionBoost => {
+            if !obs.contains_joined("状态") {
+                return false;
+            }
+            let want = condition_rank(&target.level);
+            ["普通+", "好+", "杰出"]
+                .iter()
+                .filter(|lv| obs.contains_joined(lv))
+                .map(|lv| condition_rank(lv))
+                .max()
+                .is_some_and(|best| best >= want)
+        }
+    }
+}
+
+/// 联赛主页固定特征词（C# `MyLeagueBrain.LeagueHomeFixedWords`）。
+pub const LEAGUE_HOME_FIXED_WORDS: [&str; 11] = [
+    "前往比赛",
+    "下个赛季",
+    "排名",
+    "比赛记录",
+    "最近5场比赛",
+    "兑换积分",
+    "赛季纪录",
+    "赛季记录",
+    "赛事信息",
+    "建议",
+    "赛程表",
+];
+
+/// 主页专有强词（C# `MyLeagueBrain.LeagueHomeStrongWords`）。
+pub const LEAGUE_HOME_STRONG_WORDS: [&str; 7] = [
+    "比赛记录",
+    "最近5场比赛",
+    "兑换积分",
+    "赛季纪录",
+    "赛季记录",
+    "赛事信息",
+    "赛程表",
+];
+
+/// 「差不多就是我的联赛主页」：命中 ≥2 个固定特征词，且至少一个是主页专有强词。
+/// 对应 C# `MyLeagueBrain.LooksLikeLeagueHome`。
+#[must_use]
+pub fn looks_like_league_home(obs: &Observation) -> bool {
+    let hits = LEAGUE_HOME_FIXED_WORDS
+        .iter()
+        .filter(|w| obs.contains_joined(w))
+        .count();
+    hits >= 2 && LEAGUE_HOME_STRONG_WORDS.iter().any(|w| obs.contains_joined(w))
+}
+
+/// 本场是否「可以确定是普通比赛」（纯函数，可单测，C# `IsNormalMatchForSkip` 原样移植）。
+///
+/// 代价不对称——把关键比赛误弃（丢额外积分/经验、可能影响赛程奖励）
+/// 远比多打一场普通比赛严重，所以任何一项关键比赛证据都否决跳过：
+/// ① 上一场关键比赛弹窗/主页预告置位的 `next_match_is_key`；
+/// ② 当前帧 OCR 出现「关键比赛」/「重要比赛」。
+#[must_use]
+pub fn is_normal_match_for_skip(next_match_is_key: bool, obs: &Observation) -> bool {
+    !next_match_is_key && !obs.contains_joined("关键比赛") && !obs.contains_joined("重要比赛")
+}
+
+/// 难度页确认腿计划（C# `MyLeagueBrain.DifficultyLegPlan` 原样移植）。
+/// 返回 `(先上移回顶, 下移格数, 右移格数)`；`None` = B 逃生轮（第 4/7 轮）或超限（>9 轮）。
+#[must_use]
+pub fn difficulty_leg_plan(round: i32) -> Option<(bool, usize, usize)> {
+    if round == 4 || round == 7 {
+        return None;
+    }
+    if round > 9 {
+        return None;
+    }
+    if round == 1 {
+        return Some((false, 0, 0));
+    }
+    Some((true, 10, if round % 2 == 0 { 2 } else { 1 }))
+}
+
+/// 关键比赛时尊重游戏难度（不改选）。对应 C# `MyLeagueBrain.RespectGameDifficulty`。
+#[must_use]
+pub fn respect_game_difficulty(next_match_is_key: bool, obs: &Observation) -> bool {
+    next_match_is_key || obs.contains_joined("关键比赛")
+}
+
+/// 购买流程阶段（C# `MyLeagueScenario.PurchasePhase`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PurchasePhase {
+    /// 未介入（未配置/已满足）。
+    Idle,
+    /// 盲归位导航至兑换积分。
+    GoingPoints,
+    /// 积分页进入我的联赛物品。
+    GoingItems,
+    /// 物品页选购。
+    Buying,
+    /// 购完返回主页（重新判断）。
+    Returning,
+}
+
+/// 我的联赛场景。
+pub struct MyLeagueScenario {
+    seq: Seq,
+    phase: PurchasePhase,
+    nav_attempts: i32,
+    bought: HashSet<MlItemTarget>,
+    /// 物品页当前光标所在行（1 起；0 = 未知需锚定）。
+    item_row: i32,
+    /// 本轮待购目标（已按 A 买下、等弹窗链回列表后记账）。
+    pending_target: Option<MlItemTarget>,
+    purchase_satisfied: bool,
+    insufficient_points: bool,
+    verify_retries: i32,
+    hub_scan_moves: i32,
+    hub_force_right: bool,
+    hub_wrong_entries: i32,
+    entered_from_hub: bool,
+    entry_verify_rounds: i32,
+    entry_loading_rounds: i32,
+    entry_dialog_advances: i32,
+    wrong_card_backs: i32,
+    next_match_is_key: bool,
+    key_match_announced: bool,
+    go_match_attempts: i32,
+    difficulty_confirm_round: i32,
+    difficulty_switch_attempts: i32,
+    difficulty_blind_applied: Option<String>,
+    swap_queued: bool,
+    matches_since_swap: i32,
+    swap_active: bool,
+    swap_test_only: bool,
+    swap_seen: bool,
+    /// 满级换人巡检因无像素探针而安全中止过一次（见模块文档）。
+    swap_skipped_no_probe: bool,
+    skip_count: i32,
+    skip_fail_streak: i32,
+    skip_requested_for_this_match: bool,
+    skip_blocked_this_match: bool,
+    skip_disabled_logged: bool,
+    skip_countdown_logged: bool,
+    restart_requested: bool,
+    in_match_since: Option<Instant>,
+    title_since: Option<Instant>,
+    last_screen: MenuScreen,
+    streak: i32,
+    stop_requested: bool,
+    /// 测试钩子：覆盖跳过倒计时（C# 下限 60s，单测用 0 立即触发）。
+    skip_delay_override_secs: Option<u64>,
+}
+
+/// 本次运行最多跳过几场普通比赛后自动停用该功能（C# `MaxSkipRetriesPerRun = 30`）。
+pub const MAX_SKIP_RETRIES_PER_RUN: i32 = 30;
+
+/// 比赛页最多右移几格再放弃（C# `MaxHubScanSteps = 6`）。
+pub const MAX_HUB_SCAN_STEPS: i32 = 6;
+
+/// 连续进错卡上限（C# `HubWrongEntryLimit = 6`）。
+pub const HUB_WRONG_ENTRY_LIMIT: i32 = 6;
+
+impl MyLeagueScenario {
+    /// 新建（正常挂机模式）。
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            seq: Seq::new(),
+            phase: PurchasePhase::Idle,
+            nav_attempts: 0,
+            bought: HashSet::new(),
+            item_row: 0,
+            pending_target: None,
+            purchase_satisfied: false,
+            insufficient_points: false,
+            verify_retries: 0,
+            hub_scan_moves: 0,
+            hub_force_right: false,
+            hub_wrong_entries: 0,
+            entered_from_hub: false,
+            entry_verify_rounds: 0,
+            entry_loading_rounds: 0,
+            entry_dialog_advances: 0,
+            wrong_card_backs: 0,
+            next_match_is_key: false,
+            key_match_announced: false,
+            go_match_attempts: 0,
+            difficulty_confirm_round: 0,
+            difficulty_switch_attempts: 0,
+            difficulty_blind_applied: None,
+            swap_queued: false,
+            matches_since_swap: 0,
+            swap_active: false,
+            swap_test_only: false,
+            swap_seen: false,
+            swap_skipped_no_probe: false,
+            skip_count: 0,
+            skip_fail_streak: 0,
+            skip_requested_for_this_match: false,
+            skip_blocked_this_match: false,
+            skip_disabled_logged: false,
+            skip_countdown_logged: false,
+            restart_requested: false,
+            in_match_since: None,
+            title_since: None,
+            last_screen: MenuScreen::Unknown,
+            streak: 0,
+            stop_requested: false,
+            skip_delay_override_secs: None,
+        }
+    }
+
+    /// 换人测试模式：启动即排队一次巡检，巡检结束自动停止
+    ///（C# `swapTestOnly`，对应 `intlswaptest` 的工厂参数）。
+    #[must_use]
+    pub fn swap_test() -> Self {
+        let mut s = Self::new();
+        s.swap_test_only = true;
+        s.swap_queued = true;
+        s
+    }
+
+    /// 是否应停止挂机（引擎每轮后读）。
+    #[must_use]
+    pub fn should_stop(&self) -> bool {
+        self.stop_requested || (self.swap_test_only && self.swap_seen && !self.swap_active)
+    }
+
+    /// 是否已请求重启游戏（跳过普通比赛）。引擎读到后执行重启。
+    #[must_use]
+    pub fn restart_requested(&self) -> bool {
+        self.restart_requested
+    }
+
+    /// 取走重启请求（消费一次）。
+    pub fn take_restart_request(&mut self) -> bool {
+        let r = self.restart_requested;
+        self.restart_requested = false;
+        r
+    }
+
+    /// 本次运行已跳过普通比赛场次。
+    #[must_use]
+    pub fn skip_count(&self) -> i32 {
+        self.skip_count
+    }
+
+    /// 下一场是否为关键比赛（预告弹窗/主页预告已置位）。
+    #[must_use]
+    pub fn next_match_is_key(&self) -> bool {
+        self.next_match_is_key
+    }
+
+    /// 满级换人巡检是否因无像素探针而安全中止过。
+    #[must_use]
+    pub fn swap_skipped_no_probe(&self) -> bool {
+        self.swap_skipped_no_probe
+    }
+
+    /// 测试钩子：把跳过倒计时写死为指定秒数（`Some(0)` 立即触发）。
+    pub fn set_skip_delay_override_secs(&mut self, secs: Option<u64>) {
+        self.skip_delay_override_secs = secs;
+    }
+
+    /// 测试钩子：把「进入比赛」时刻拨到 `secs_ago` 秒前。
+    pub fn force_in_match_since_secs_ago(&mut self, secs_ago: u64) {
+        self.in_match_since = Some(Instant::now() - Duration::from_secs(secs_ago));
+    }
+
+    /// 引擎钩子：每场比赛结束时调一次（场次记账在引擎，本方法只推进
+    /// 换人巡检间隔计数与购买状态复位）。
+    /// 对应 C# `RunOnceAsync` 里 `tick.Ended && tick.EndedTrusted` 的分支。
+    pub fn on_match_ended(&mut self, cfg: &AppConfig) {
+        self.bought.clear();
+        self.verify_retries = 0;
+        self.purchase_satisfied = false;
+        self.insufficient_points = false;
+        self.phase = PurchasePhase::Idle;
+        self.nav_attempts = 0;
+        self.go_match_attempts = 0;
+        self.next_match_is_key = false;
+        self.pending_target = None;
+        self.item_row = 0;
+        if cfg.my_league.auto_swap_max_level {
+            self.matches_since_swap += 1;
+            if self.matches_since_swap >= cfg.my_league.auto_swap_every_matches.max(1) {
+                self.swap_queued = true;
+            }
+        }
+    }
+
+    /// 场次停止判定（纯判定，记账在引擎）：总场次 / 关键比赛任一达标
+    /// 即请求停止。引擎在每场结束后调一次。
+    /// 对应 C# `StopAfterMatches` / `StopAfterKeyMatches` 分支。
+    pub fn check_match_stop(
+        &mut self,
+        matches_done: i32,
+        key_matches_done: i32,
+        cfg: &AppConfig,
+    ) -> bool {
+        if cfg.my_league.stop_after_matches > 0 && matches_done >= cfg.my_league.stop_after_matches
+        {
+            self.stop_requested = true;
+        }
+        if cfg.my_league.stop_after_key_matches > 0
+            && key_matches_done >= cfg.my_league.stop_after_key_matches
+        {
+            self.stop_requested = true;
+        }
+        self.stop_requested
+    }
+
+    /// 重启游戏成功后由引擎回调（C# `OnGameRestarted` 原样移植）：
+    /// 成功 → 跳过计数 +1，清旧会话状态；失败 → 连续失败计数 +1，
+    /// 本场保持「已请求」不再重复杀同一场（≥3 次停用跳过功能）。
+    pub fn on_restarted(&mut self, success: bool) {
+        if !success {
+            self.skip_fail_streak += 1;
+            self.skip_requested_for_this_match = true;
+            return;
+        }
+        self.skip_fail_streak = 0;
+        self.skip_count += 1;
+        self.skip_requested_for_this_match = false;
+        self.skip_blocked_this_match = false;
+        self.skip_countdown_logged = false;
+        self.in_match_since = None;
+        self.last_screen = MenuScreen::Unknown;
+        self.streak = 0;
+        self.entered_from_hub = false;
+        self.entry_verify_rounds = 0;
+        self.entry_loading_rounds = 0;
+        self.entry_dialog_advances = 0;
+        self.title_since = None;
+        self.go_match_attempts = 0;
+        self.next_match_is_key = false;
+        self.key_match_announced = false;
+        self.bought.clear();
+        self.verify_retries = 0;
+        self.purchase_satisfied = false;
+        self.insufficient_points = false;
+        self.phase = PurchasePhase::Idle;
+        self.nav_attempts = 0;
+    }
+
+    /// 按配置生成待购道具清单（C# `EnsureConfiguredItems`，按行序排序）。
+    fn configured_items(cfg: &AppConfig) -> Vec<MlItemTarget> {
+        let c = &cfg.my_league;
+        let mut targets = Vec::new();
+        if c.buy_exp_boost {
+            targets.push(MlItemTarget {
+                kind: MlItemKind::ExpBoost,
+                level: c.exp_boost_level.clone(),
+            });
+        }
+        if c.buy_coach_boost {
+            targets.push(MlItemTarget {
+                kind: MlItemKind::CoachBoost,
+                level: String::new(),
+            });
+        }
+        if c.buy_condition_boost {
+            targets.push(MlItemTarget {
+                kind: MlItemKind::ConditionBoost,
+                level: c.condition_level.clone(),
+            });
+        }
+        sort_by_item_row(targets)
+    }
+
+    /// 只打关键比赛：普通比赛杀进程跳过（C# `HandleSkipNormalMatch` 原样移植）。
+    /// 返回 `Some(action)` = 本轮已处理。
+    fn handle_skip_normal_match(
+        &mut self,
+        screen: MenuScreen,
+        obs: &Observation,
+        cfg: &AppConfig,
+    ) -> Option<BotAction> {
+        if !cfg.my_league.only_key_matches {
+            return None;
+        }
+        // 场次结束 / 回到菜单 / 离开比赛流程：复位本场的一次性状态。
+        if screen != MenuScreen::InMatch {
+            if matches!(
+                screen,
+                MenuScreen::LeaguePage
+                    | MenuScreen::MatchHub
+                    | MenuScreen::MainMenu
+                    | MenuScreen::DifficultyPage
+                    | MenuScreen::MatchStartPage
+            ) {
+                self.skip_requested_for_this_match = false;
+                self.skip_countdown_logged = false;
+            }
+            return None;
+        }
+        // 本场在暂停菜单已确认无法跳过，避免继续 Start↔B 循环。
+        if self.skip_blocked_this_match {
+            return None;
+        }
+        // 熔断检查必须在「已请求」提前返回之前。
+        if self.skip_fail_streak >= 3 {
+            if !self.skip_disabled_logged {
+                self.skip_disabled_logged = true;
+            }
+            return None;
+        }
+        if self.skip_requested_for_this_match {
+            return None;
+        }
+        if !is_normal_match_for_skip(self.next_match_is_key, obs) {
+            return None;
+        }
+        // 时钟必须真的走起来：配置值强制下限 60 秒（与关场判定对齐，
+        // <60s 的 InMatch 在 C# 仓库被明确视为误判）。
+        let delay_secs = self
+            .skip_delay_override_secs
+            .unwrap_or_else(|| cfg.my_league.skip_normal_match_delay_seconds.clamp(60, 300) as u64);
+        let started = self.in_match_since?;
+        if started.elapsed() < Duration::from_secs(delay_secs) {
+            if !self.skip_countdown_logged {
+                self.skip_countdown_logged = true;
+            }
+            return None;
+        }
+        if self.skip_count >= MAX_SKIP_RETRIES_PER_RUN {
+            if !self.skip_disabled_logged {
+                self.skip_disabled_logged = true;
+            }
+            return None;
+        }
+        self.skip_requested_for_this_match = true;
+        self.skip_countdown_logged = false;
+        self.restart_requested = true;
+        Some(BotAction::Wait(1500))
+    }
+
+    /// 主页面板核验（C# `EvaluatePanelAsync` 的 RsFlick 两步除外，见模块文档）：
+    /// 全部已拥有 → 满足，正常开赛；缺项 → 进 `GoingPoints`；
+    /// 重验超 2 次仍缺 → 本场放弃核验（下场自动重试）。
+    /// 返回 `Some(action)` = 本轮已处理。
+    fn evaluate_panel(
+        &mut self,
+        obs: &Observation,
+        targets: &[MlItemTarget],
+    ) -> Option<BotAction> {
+        let missing: Vec<&MlItemTarget> =
+            targets.iter().filter(|t| !is_owned(obs, t)).collect();
+        if missing.is_empty() {
+            self.purchase_satisfied = true;
+            self.phase = PurchasePhase::Idle;
+            self.nav_attempts = 0;
+            return Some(BotAction::Wait(300));
+        }
+        if self.verify_retries >= 2 {
+            self.verify_retries += 1;
+            self.purchase_satisfied = true;
+            self.phase = PurchasePhase::Idle;
+            self.nav_attempts = 0;
+            return Some(BotAction::Wait(300));
+        }
+        self.verify_retries += 1;
+        self.bought.clear();
+        self.phase = PurchasePhase::GoingPoints;
+        self.nav_attempts = 0;
+        Some(BotAction::Wait(1200))
+    }
+
+    /// 道具购买状态机（C# `HandlePurchaseAsync` 移植；RsFlick 步骤见模块文档）。
+    /// 返回 `Some(action)` = 已介入，`None` = 交正常流程。
+    fn handle_purchase(
+        &mut self,
+        screen: MenuScreen,
+        obs: &Observation,
+        cfg: &AppConfig,
+    ) -> Option<BotAction> {
+        let targets = Self::configured_items(cfg);
+        if targets.is_empty() || self.purchase_satisfied {
+            return None;
+        }
+        // 「积分不足」弹窗后本场跳过核验直接开赛，不再反复进店空转。
+        if self.insufficient_points {
+            return None;
+        }
+        match self.phase {
+            PurchasePhase::Idle => {
+                if screen != MenuScreen::LeaguePage || !obs.contains_joined("前往比赛") {
+                    return None;
+                }
+                if obs.contains_joined("使用的物品") {
+                    return self.evaluate_panel(obs, &targets);
+                }
+                // 面板是「挑战」或读不出：无 RsFlick 可切换面板，不介入，
+                // 正常开赛（下场回主页再试）。
+                None
+            }
+            PurchasePhase::GoingPoints => {
+                if screen == MenuScreen::PointsPage {
+                    self.phase = PurchasePhase::GoingItems;
+                    self.nav_attempts = 0;
+                    return Some(BotAction::Wait(300));
+                }
+                if screen != MenuScreen::LeaguePage {
+                    self.nav_attempts += 1;
+                    if self.nav_attempts > 4 {
+                        self.phase = PurchasePhase::Idle;
+                        self.nav_attempts = 0;
+                        return Some(BotAction::Back);
+                    }
+                    return None;
+                }
+                if self.nav_attempts >= 4 {
+                    self.phase = PurchasePhase::Idle;
+                    self.nav_attempts = 0;
+                    return None;
+                }
+                self.nav_attempts += 1;
+                // 盲归位序列（全确定边）：前往比赛 → 下×2 → 右 → 上×2 → A。
+                self.seq.push_n(BotAction::DpadDown, 2);
+                self.seq.push(BotAction::DpadRight);
+                self.seq.push_n(BotAction::DpadUp, 2);
+                self.seq.push(BotAction::Confirm);
+                self.seq.next()
+            }
+            PurchasePhase::GoingItems => {
+                if screen == MenuScreen::ItemList && obs.contains_joined("我的联赛物品") {
+                    self.phase = PurchasePhase::Buying;
+                    self.nav_attempts = 0;
+                    self.item_row = 0;
+                    return Some(BotAction::Wait(300));
+                }
+                if screen != MenuScreen::PointsPage {
+                    self.nav_attempts += 1;
+                    if self.nav_attempts > 3 {
+                        self.phase = PurchasePhase::Idle;
+                        self.nav_attempts = 0;
+                        return None;
+                    }
+                    return None;
+                }
+                // 积分页：锚定顶部后右移选「我的联赛物品」再 A。
+                // 第 1 次右×1，第 2 次右×2（C# 原样）。
+                self.nav_attempts += 1;
+                self.seq.push_n(BotAction::DpadUp, 16);
+                if self.nav_attempts == 1 {
+                    self.seq.push(BotAction::DpadRight);
+                } else if self.nav_attempts == 2 {
+                    self.seq.push_n(BotAction::DpadRight, 2);
+                }
+                self.seq.push(BotAction::Confirm);
+                self.seq.next()
+            }
+            PurchasePhase::Buying => {
+                // 「积分不足」弹窗：本场关弹窗回主页后跳过核验直接开赛，
+                // 不再反复进店空转。
+                if screen == MenuScreen::PurchaseDialog && obs.contains_joined("积分不足") {
+                    self.insufficient_points = true;
+                    self.phase = PurchasePhase::Idle;
+                    self.pending_target = None;
+                    return Some(BotAction::Back);
+                }
+                if screen == MenuScreen::PurchaseDialog || screen == MenuScreen::HasConfirm {
+                    // 确认弹窗交给通用推进（按 A）。
+                    return None;
+                }
+                if screen != MenuScreen::ItemList {
+                    return None;
+                }
+                // 回到列表：上一单已按 A，若弹窗链已走完就记账。
+                if let Some(done) = self.pending_target.take() {
+                    self.bought.insert(done);
+                }
+                let next = targets
+                    .iter()
+                    .find(|t| !self.bought.contains(t))
+                    .cloned();
+                let Some(target) = next else {
+                    self.phase = PurchasePhase::Returning;
+                    return Some(BotAction::Back);
+                };
+                // OCR「使用中」预检：该类已在用 → 跳过购买。
+                if obs.contains_joined("使用中")
+                    && match target.kind {
+                        MlItemKind::ExpBoost => obs.contains_joined("经验值"),
+                        MlItemKind::CoachBoost => obs.contains_joined("教练"),
+                        MlItemKind::ConditionBoost => obs.contains_joined("状态"),
+                    }
+                {
+                    self.bought.insert(target);
+                    return Some(BotAction::Wait(300));
+                }
+                let want_row = expected_item_row(&target);
+                if self.item_row == 0 {
+                    // 锚定列表顶部作为扫描起点。
+                    self.seq.push_n(BotAction::DpadUp, 16);
+                    self.item_row = 1;
+                    return self.seq.next();
+                }
+                let delta = want_row - self.item_row;
+                if delta > 0 {
+                    self.seq.push_n(BotAction::DpadDown, delta as usize);
+                } else if delta < 0 {
+                    self.seq.push_n(BotAction::DpadUp, (-delta) as usize);
+                }
+                self.seq.push(BotAction::Confirm);
+                self.item_row = want_row;
+                self.pending_target = Some(target);
+                self.seq.next()
+            }
+            PurchasePhase::Returning => {
+                if screen == MenuScreen::LeaguePage && obs.contains_joined("前往比赛") {
+                    self.phase = PurchasePhase::Idle;
+                    self.nav_attempts = 0;
+                    return Some(BotAction::Wait(600));
+                }
+                self.nav_attempts += 1;
+                if self.nav_attempts > 5 {
+                    self.phase = PurchasePhase::Idle;
+                    self.nav_attempts = 0;
+                    return None;
+                }
+                Some(BotAction::Back)
+            }
+        }
+    }
+
+    /// 难度选择页（C# `HandleDifficultyAsync` 移植；蓝勾恒按「未检出」，
+    /// 见模块文档）。
+    fn handle_difficulty(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
+        let wanted = cfg.my_league.difficulty.clone();
+        let options = detect_difficulty_options(obs);
+        // 蓝勾读不出（无像素探针）：恒按「未检出」走盲改选。
+        if !respect_game_difficulty(self.next_match_is_key, obs) {
+            let canonical = DIFFICULTIES.iter().position(|d| *d == wanted);
+            let blind_done = self.difficulty_blind_applied.as_deref() == Some(wanted.as_str());
+            let plan = canonical.and_then(|idx| {
+                if options.is_empty() || options.contains(&wanted) {
+                    if blind_done {
+                        return None;
+                    }
+                    let target_idx = if looks_like_full_table(&options, obs) {
+                        idx
+                    } else {
+                        options.iter().position(|o| *o == wanted).unwrap_or(idx)
+                    };
+                    Some((9usize, target_idx))
+                } else {
+                    None
+                }
+            });
+            if let Some((up, down)) = plan {
+                if self.difficulty_switch_attempts < 2 {
+                    self.difficulty_switch_attempts += 1;
+                    self.difficulty_blind_applied = Some(wanted);
+                    self.seq.push_n(BotAction::DpadUp, up);
+                    self.seq.push_n(BotAction::DpadDown, down);
+                    self.seq.push(BotAction::Confirm);
+                    if let Some(a) = self.seq.next() {
+                        return a;
+                    }
+                }
+            }
+        }
+        // 确认腿（C# `DifficultyLegPlan`）。
+        if self.difficulty_switch_attempts > 0 && self.difficulty_confirm_round == 0 {
+            self.difficulty_confirm_round = 1;
+        }
+        self.difficulty_confirm_round += 1;
+        let round = self.difficulty_confirm_round;
+        if round > 9 {
+            self.stop_requested = true;
+            return BotAction::Wait(3500);
+        }
+        match difficulty_leg_plan(round) {
+            None => {
+                // 第 4/7 轮：B 退出对话框回联赛主页重进。
+                self.difficulty_switch_attempts = 0;
+                BotAction::Back
+            }
+            Some((up_first, downs, rights)) => {
+                if up_first {
+                    self.seq.push_n(BotAction::DpadUp, 9);
+                }
+                self.seq.push_n(BotAction::DpadDown, downs);
+                self.seq.push_n(BotAction::DpadRight, rights);
+                self.seq.push(BotAction::Confirm);
+                self.seq.next().unwrap_or(BotAction::Confirm)
+            }
+        }
+    }
+
+    /// 满级换人巡检入口（C# `HandleMaxLevelSwapAsync` 的排队/进入/中止部分；
+    /// 巡检本体未移植，见模块文档）。
+    /// 返回 `Some(action)` = 已接管本轮。
+    fn handle_max_level_swap(
+        &mut self,
+        screen: MenuScreen,
+        obs: &Observation,
+        cfg: &AppConfig,
+    ) -> Option<BotAction> {
+        if self.swap_test_only && self.swap_seen && !self.swap_active {
+            self.stop_requested = true;
+            return Some(BotAction::Nothing);
+        }
+        if self.swap_active {
+            // 巡检进行中却闯进开赛链：立刻中止，交还正常开赛。
+            let swap_owned_confirm = screen == MenuScreen::HasConfirm
+                && (obs.contains_joined("错误") || has_ok_button(obs));
+            if !swap_owned_confirm
+                && matches!(
+                    screen,
+                    MenuScreen::DifficultyPage
+                        | MenuScreen::MatchStartPage
+                        | MenuScreen::InMatch
+                        | MenuScreen::FullTime
+                        | MenuScreen::HasConfirm
+                        | MenuScreen::KeyMatchDialog
+                )
+            {
+                self.swap_active = false;
+                return None;
+            }
+            if screen == MenuScreen::LeagueSquadPage {
+                // 已进首发站位页：逐人满级探针需要像素，无法继续；
+                // 安全退出（B 回主页），绝不在阵容页乱按。
+                self.swap_active = false;
+                self.swap_seen = true;
+                self.swap_skipped_no_probe = true;
+                return Some(BotAction::Back);
+            }
+            // 等待站位页出现。
+            return Some(BotAction::Wait(900));
+        }
+        if !cfg.my_league.auto_swap_max_level && !self.swap_queued && !self.swap_test_only {
+            return None;
+        }
+        if !self.swap_queued {
+            return None;
+        }
+        // 用户手动停在首发站位页时直接开跑，不绕道主页重按 Y。
+        if screen == MenuScreen::LeagueSquadPage {
+            self.swap_queued = false;
+            self.matches_since_swap = 0;
+            self.swap_seen = true;
+            self.swap_active = true;
+            return Some(BotAction::Wait(900));
+        }
+        if screen != MenuScreen::LeaguePage || !obs.contains_joined("前往比赛") {
+            return None;
+        }
+        self.swap_queued = false;
+        self.matches_since_swap = 0;
+        self.swap_seen = true;
+        self.swap_active = true;
+        // 主页底栏 Y 打开比赛计划（首发站位页）。
+        Some(BotAction::PressY)
+    }
+
+    /// 比赛页磁贴导航（C# 比赛页分支移植；焦点白框改用 OCR 槽位定位）。
+    /// 返回 `Some(action)` = 已接管本轮。
+    fn handle_match_hub(&mut self, obs: &Observation) -> Option<BotAction> {
+        if self.hub_force_right {
+            self.hub_force_right = false;
+            self.hub_scan_moves = self.hub_scan_moves.max(1) + 1;
+            return Some(BotAction::DpadRight);
+        }
+        if self.hub_wrong_entries >= HUB_WRONG_ENTRY_LIMIT {
+            self.hub_wrong_entries = 0;
+            self.hub_scan_moves = 0;
+            return Some(BotAction::Back);
+        }
+        if self.hub_scan_moves == 0 && self.streak == 0 {
+            return Some(BotAction::Wait(500));
+        }
+        // 一次定位：OCR 读出「我的联赛」槽位 → 饱和左移后右移进卡。
+        let tiles = ["锦标赛", "我的联赛", "活动", "eFootball联赛", "友谊赛", "联赛"];
+        if let Some(slot) = find_tile_offset(obs, "我的联赛", &tiles) {
+            self.seq.push_n(BotAction::DpadLeft, 6);
+            self.seq.push_n(BotAction::DpadRight, slot);
+            self.seq.push(BotAction::Confirm);
+            self.hub_scan_moves = 0;
+            self.entered_from_hub = true;
+            self.entry_verify_rounds = 0;
+            self.entry_loading_rounds = 0;
+            self.entry_dialog_advances = 0;
+            return self.seq.next();
+        }
+        // 槽位读不出：逐格右移找卡（不盲按 A，焦点读不出就绝不进卡）。
+        if self.hub_scan_moves < MAX_HUB_SCAN_STEPS {
+            if self.hub_scan_moves == 0 {
+                self.seq.push_n(BotAction::DpadLeft, 6);
+            }
+            self.seq.push(BotAction::DpadRight);
+            self.hub_scan_moves += 1;
+            return self.seq.next();
+        }
+        self.hub_scan_moves = 0;
+        Some(BotAction::Back)
+    }
+
+    /// 进卡守卫：刚从比赛页按 A 进「我的联赛」，核验是否真进了本模块
+    ///（C# `_enteredFromHub` 分支移植）。返回 `Some(action)` = 已接管本轮。
+    fn handle_entered_from_hub(
+        &mut self,
+        screen: MenuScreen,
+        obs: &Observation,
+    ) -> Option<BotAction> {
+        // 其它模块特征：周活动 Brain / AI 天梯 / 锦标赛页 / 活动特征词。
+        let weekly_page = (obs.contains_joined("对阵AI") || obs.contains_joined("对阵玩家"))
+            && (obs.contains_joined("Team Effort")
+                || obs.contains_joined("阵容挑战")
+                || obs.contains_joined("巡回活动")
+                || obs.contains_joined("结束倒数"));
+        let ai_ladder_page = obs.contains_joined("前往比赛")
+            && (obs.contains_joined("组别分布")
+                || obs.contains_joined("当前实力评分")
+                || obs.contains_joined("比赛历史")
+                || obs.contains_joined("升级不再提供奖励"));
+        let other_brain = weekly_page || ai_ladder_page;
+        let event_feature = obs.contains_joined("赛事等级")
+            || obs.contains_joined("Team Effort")
+            || (obs.contains_joined("对阵AI") && !obs.contains_joined("对阵AI类别"));
+        let tournament_page = obs.contains_joined("自定义锦标赛")
+            || obs.contains_joined("参加锦标赛")
+            || obs.contains_joined("淘汰赛")
+            || obs.contains_joined("小组赛");
+        let no_other_module = !other_brain && !event_feature && !tournament_page;
+        let main_button = obs.contains_joined("前往比赛") || obs.contains_joined("下个赛季");
+        let is_my_league_home = looks_like_league_home(obs)
+            || (no_other_module && main_button && screen == MenuScreen::LeaguePage);
+        let is_league_flow = matches!(
+            screen,
+            MenuScreen::LeagueInfoPage
+                | MenuScreen::LeagueSquadPage
+                | MenuScreen::PointsPage
+                | MenuScreen::ItemList
+                | MenuScreen::MatchStartPage
+                | MenuScreen::InMatch
+                | MenuScreen::DifficultyPage
+                | MenuScreen::FullTime
+                | MenuScreen::MainMenu
+        );
+        let is_real_hub = screen == MenuScreen::MatchHub;
+        if is_my_league_home || is_league_flow || is_real_hub {
+            self.entered_from_hub = false;
+            self.wrong_card_backs = 0;
+            self.entry_verify_rounds = 0;
+            self.entry_loading_rounds = 0;
+            self.entry_dialog_advances = 0;
+            if is_my_league_home {
+                self.hub_wrong_entries = 0;
+            }
+            return None;
+        }
+        if tournament_page || other_brain || event_feature {
+            self.wrong_card_backs += 1;
+            let escalate = self.wrong_card_backs >= 3;
+            if escalate {
+                self.seq.push(BotAction::DpadUp);
+                self.seq.push(BotAction::Confirm);
+                self.seq.push(BotAction::Back);
+                self.wrong_card_backs = 0;
+            } else {
+                self.seq.push(BotAction::Back);
+            }
+            self.entry_verify_rounds = 0;
+            self.entry_loading_rounds = 0;
+            self.entry_dialog_advances = 0;
+            self.hub_force_right = true;
+            if self.wrong_card_backs == 1 {
+                self.hub_wrong_entries += 1;
+            }
+            return self.seq.next();
+        }
+        if matches!(
+            screen,
+            MenuScreen::HasConfirm | MenuScreen::PurchaseDialog | MenuScreen::KeyMatchDialog
+        ) && self.entry_dialog_advances < 3
+            && has_ok_button(obs)
+        {
+            // 进卡后弹窗链（奖励/关键比赛预告）：放行推进，最多 3 次。
+            self.entry_dialog_advances += 1;
+            return None;
+        }
+        let is_loading_frame = matches!(screen, MenuScreen::Unknown | MenuScreen::TitleScreen)
+            && obs.word_count() == 0
+            && obs.detects.is_empty();
+        if is_loading_frame && self.entry_loading_rounds < 7 {
+            self.entry_loading_rounds += 1;
+            return Some(BotAction::Wait(1500));
+        }
+        self.entry_verify_rounds += 1;
+        if self.entry_verify_rounds < 3 {
+            return Some(BotAction::Wait(1500));
+        }
+        self.entered_from_hub = false;
+        self.entry_verify_rounds = 0;
+        self.entry_loading_rounds = 0;
+        self.entry_dialog_advances = 0;
+        self.hub_force_right = true;
+        self.hub_wrong_entries += 1;
+        Some(BotAction::Back)
+    }
+
+    /// 联赛主页「前往比赛」：盲归位（左×4+上×6）后按 A（C# `HandleHomeGoMatchAsync`）。
+    /// 第 3 次先收面板（RsFlick，无动作等价，跳过）；第 6/9/… 次 B 退出重进自愈。
+    fn go_match(&mut self) -> BotAction {
+        self.go_match_attempts += 1;
+        if self.go_match_attempts >= 6 && (self.go_match_attempts - 6) % 3 == 0 {
+            return BotAction::Back;
+        }
+        self.seq.push_n(BotAction::DpadLeft, 4);
+        self.seq.push_n(BotAction::DpadUp, 6);
+        self.seq.push(BotAction::Confirm);
+        self.seq.next().unwrap_or(BotAction::Confirm)
+    }
+}
+
+impl Default for MyLeagueScenario {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 难度选项是否来自「全表」（C# `LooksLikeFullDifficultyTable` 移植）。
+fn looks_like_full_table(options: &[String], obs: &Observation) -> bool {
+    if options.is_empty() {
+        return true;
+    }
+    if options.first().map(String::as_str) == Some(DIFFICULTIES[0]) {
+        return true;
+    }
+    if options.len() >= DIFFICULTIES.len() - 1 {
+        return true;
+    }
+    let mut ys: Vec<f32> = options
+        .iter()
+        .filter_map(|name| {
+            obs.words
+                .iter()
+                .find(|w| word_contains(w, name))
+                .map(cy)
+        })
+        .collect();
+    if ys.len() < 3 {
+        return false;
+    }
+    ys.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut gaps: Vec<f32> = ys.windows(2).map(|w| w[1] - w[0]).collect();
+    gaps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median = gaps[gaps.len() / 2];
+    median > 0.005 && gaps.iter().fold(0.0f32, |m, g| m.max(*g)) > median * 1.6
+}
+
+impl Scenario for MyLeagueScenario {
+    fn id(&self) -> &'static str {
+        "intl"
+    }
+
+    fn reset(&mut self) {
+        let swap_test_only = self.swap_test_only;
+        *self = Self::new();
+        self.swap_test_only = swap_test_only;
+        if swap_test_only {
+            self.swap_queued = true;
+        }
+    }
+
+    fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
+        // 待发动作队列先排空（多键序列一拍发一个）。
+        if let Some(a) = self.seq.next() {
+            return a;
+        }
+        let screen = classify_menu(obs);
+        if screen == self.last_screen {
+            self.streak += 1;
+        } else {
+            self.streak = 0;
+            self.last_screen = screen;
+        }
+        // 比赛上下文计时（OnlyKeyMatches 跳过倒计时用）。
+        match screen {
+            MenuScreen::InMatch => {
+                if self.in_match_since.is_none() {
+                    self.in_match_since = Some(Instant::now());
+                }
+            }
+            MenuScreen::LeaguePage
+            | MenuScreen::MainMenu
+            | MenuScreen::MatchHub
+            | MenuScreen::DifficultyPage
+            | MenuScreen::MatchStartPage
+            | MenuScreen::FullTime
+            | MenuScreen::TitleScreen => {
+                self.in_match_since = None;
+            }
+            _ => {}
+        }
+        // 关键比赛预告：弹窗置位；主页出现「关键比赛」字样置位（离开复位）。
+        if screen == MenuScreen::KeyMatchDialog {
+            self.next_match_is_key = true;
+        }
+        let key_hint =
+            screen == MenuScreen::LeaguePage && obs.contains_joined("关键比赛");
+        if key_hint && !self.key_match_announced {
+            self.key_match_announced = true;
+            self.next_match_is_key = true;
+        } else if !key_hint {
+            self.key_match_announced = false;
+        }
+        // 主页无响应自愈计数：真正推进（开赛/比赛中/关键弹窗/回菜单/比赛页）时复位。
+        if matches!(
+            screen,
+            MenuScreen::MatchStartPage
+                | MenuScreen::InMatch
+                | MenuScreen::KeyMatchDialog
+                | MenuScreen::MainMenu
+                | MenuScreen::MatchHub
+        ) {
+            self.go_match_attempts = 0;
+        }
+        // 进卡守卫（刚从比赛页按 A 进联赛）。
+        if self.entered_from_hub {
+            if let Some(a) = self.handle_entered_from_hub(screen, obs) {
+                return a;
+            }
+        }
+        // 只打关键比赛：普通比赛杀进程跳过。
+        if let Some(a) = self.handle_skip_normal_match(screen, obs, cfg) {
+            return a;
+        }
+        // 满级自动换人（先于购买状态机，巡检期间独占流程）。
+        if let Some(a) = self.handle_max_level_swap(screen, obs, cfg) {
+            return a;
+        }
+        // 比赛页磁贴导航。
+        if screen == MenuScreen::MatchHub {
+            if let Some(a) = self.handle_match_hub(obs) {
+                return a;
+            }
+        } else {
+            self.hub_scan_moves = 0;
+        }
+        // 难度选择页。
+        if screen == MenuScreen::DifficultyPage {
+            return self.handle_difficulty(obs, cfg);
+        }
+        // 离开难度页：确认腿轮数与改选次数清零。
+        self.difficulty_confirm_round = 0;
+        self.difficulty_switch_attempts = 0;
+        // 道具购买状态机（只在联赛主页/积分页/物品页介入）。
+        if let Some(a) = self.handle_purchase(screen, obs, cfg) {
+            return a;
+        }
+        // 通用流程。
+        match screen {
+            MenuScreen::MainMenu => {
+                // 主菜单 → 比赛页：下×2 → 左×6 → A。
+                self.seq.push_n(BotAction::DpadDown, 2);
+                self.seq.push_n(BotAction::DpadLeft, 6);
+                self.seq.push(BotAction::Confirm);
+                self.seq.next().unwrap_or(BotAction::Confirm)
+            }
+            MenuScreen::LeaguePage => {
+                if obs.contains_joined("前往比赛") || obs.contains_joined("下个赛季") {
+                    self.go_match()
+                } else {
+                    BotAction::Wait(800)
+                }
+            }
+            MenuScreen::KeyMatchDialog | MenuScreen::HasConfirm | MenuScreen::PurchaseDialog => {
+                BotAction::Confirm
+            }
+            MenuScreen::MatchStartPage => BotAction::Confirm,
+            MenuScreen::FullTime => BotAction::Confirm,
+            MenuScreen::InMatch => BotAction::IdleTap,
+            MenuScreen::MatchPause => {
+                self.skip_blocked_this_match = true;
+                BotAction::Back
+            }
+            MenuScreen::LeagueInfoPage | MenuScreen::LeagueSquadPage => BotAction::Back,
+            MenuScreen::ItemList | MenuScreen::PointsPage => BotAction::Back,
+            MenuScreen::TitleScreen => {
+                // 标题画面宽限 30s：比赛上下文中的品牌过场不按 X，
+                // 真标题画面停留超宽限才按 X 重进。
+                match self.title_since {
+                    None => {
+                        self.title_since = Some(Instant::now());
+                        BotAction::Wait(2000)
+                    }
+                    Some(since) if since.elapsed() > Duration::from_secs(30) => {
+                        self.title_since = None;
+                        BotAction::PressX
+                    }
+                    Some(_) => BotAction::Wait(2000),
+                }
+            }
+            MenuScreen::PaymentConfirm => BotAction::Confirm,
+            // DifficultyPage 在上面已提前返回，这里不可达。
+            MenuScreen::DifficultyPage => BotAction::Wait(1500),
+            MenuScreen::Unknown | MenuScreen::MatchHub => BotAction::Wait(1500),
+        }
+    }
+}

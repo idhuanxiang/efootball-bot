@@ -1,0 +1,1171 @@
+//! M2 五个场景的对照测试：合成 Observation 夹具 + TestData 实机帧离线对照。
+//!
+//! 对照基准：C# 单测（`tests/EfootballBot.Tests/` 的 `MyLeagueBrainTests`、
+//! `MyLeagueRealFrameTests`、`WeeklyBrainTests`、`WeeklyRealFrameTests`、
+//! `WeeklyIntroFocusTests`、`MyLeagueItemsAnalysisTests`、`StudTrainingTests`、
+//! `AiLadderBrainTests`）与导出在 `/tmp/m2_ref*` 的 C# 原文。
+//!
+//! 运行：`cargo test --release -p v2-bot --test scenarios`（本 crate 内）。
+//! 实机帧测试需要 ORT 动态库：`ORT_DYLIB_PATH=$HOME/.cache/ort-1.31.0-linux-x64/lib/libonnxruntime.so`。
+
+use std::path::{Path, PathBuf};
+
+use v2_bot::scenarios::ai_ladder::{classify_ai_ladder, parse_division, parse_home_rating};
+use v2_bot::scenarios::stud::{
+    classify_stud, is_rating_filter, is_skill_result, is_training_filter,
+    read_skill_result_name, read_visible_player_count, sort_arrow_up,
+};
+use v2_bot::scenarios::weekly::{
+    classify_weekly, has_challenge_list_card_numbers, is_activity_completed,
+    parse_activity_settings, scan_challenge_cards,
+};
+use v2_bot::scenarios::{
+    all_scenarios, find_module, is_scenario_mode, AiLadderScenario, MyLeagueScenario,
+    StudScenario, WeeklyScenario,
+};
+use v2_bot::{BotAction, Detect, Observation, Scenario, Word};
+use v2_core::AppConfig;
+
+// ---------- 夹具 ----------
+
+fn w(text: &str, x: f32, y: f32) -> Word {
+    Word { text: text.to_string(), x, y, w: 0.10, h: 0.04, score: 0.9 }
+}
+
+fn w2(text: &str, x: f32, y: f32, ww: f32, hh: f32) -> Word {
+    Word { text: text.to_string(), x, y, w: ww, h: hh, score: 0.9 }
+}
+
+fn obs(words: Vec<Word>) -> Observation {
+    Observation { words, detects: vec![], mostly_black: false, width: 1280, height: 720 }
+}
+
+fn obs_d(words: Vec<Word>, detects: Vec<Detect>) -> Observation {
+    Observation { words, detects, mostly_black: false, width: 1280, height: 720 }
+}
+
+fn det(c: i32, s: f32, x: f32, y: f32) -> Detect {
+    Detect { c, s, x, y, w: 0.08, h: 0.05 }
+}
+
+fn cfg() -> AppConfig {
+    AppConfig::default()
+}
+
+/// 用同一帧连续调 `n` 次 step，返回最后一次动作。
+fn pump<S: Scenario>(s: &mut S, o: &Observation, c: &AppConfig, n: usize) -> BotAction {
+    let mut a = BotAction::Nothing;
+    for _ in 0..n {
+        a = s.step(o, c);
+    }
+    a
+}
+
+// ---------- 注册表 ----------
+
+#[test]
+fn registry_lists_five_scenarios_in_catalog_order() {
+    let ids: Vec<&str> = all_scenarios().iter().map(|s| s.id()).collect();
+    assert_eq!(ids, ["intl", "intlweekly", "intlladder", "intlstudbuy", "intlstudtrain"]);
+    assert!(is_scenario_mode("intl"));
+    assert!(is_scenario_mode("intlstudbuy"));
+    assert!(!is_scenario_mode("intlswaptest"));
+    let intl = find_module("intl").expect("intl 应在注册表");
+    assert!(intl.handoff_eligible);
+    let ladder = find_module("intlladder").expect("intlladder 应在注册表");
+    assert!(ladder.handoff_eligible);
+    let weekly = find_module("intlweekly").expect("intlweekly 应在注册表");
+    assert!(!weekly.handoff_eligible);
+    assert!(find_module("不存在").is_none());
+}
+
+// ---------- MyLeague：夹具 ----------
+
+fn ml_main_menu() -> Observation {
+    // 主菜单分类要 YOLO main_menu 框（类别 4），见 classify_menu。
+    obs_d(
+        vec![
+            w("游戏主菜单", 0.50, 0.05),
+            w("比赛", 0.20, 0.50),
+            w("锦标赛", 0.40, 0.50),
+            w("我的联赛", 0.60, 0.50),
+            w("我的球队", 0.80, 0.50),
+        ],
+        vec![det(4, 0.90, 0.50, 0.50)],
+    )
+}
+
+fn ml_league_home() -> Observation {
+    obs(vec![
+        w("我的联赛", 0.50, 0.10),
+        w("前往比赛", 0.50, 0.40),
+        w("赛程", 0.20, 0.60),
+        w("使用的物品", 0.50, 0.80),
+        w("经验值加成", 0.50, 0.85),
+        w("4x", 0.70, 0.85),
+    ])
+}
+
+fn ml_league_home_missing_boost() -> Observation {
+    obs(vec![
+        w("我的联赛", 0.50, 0.10),
+        w("前往比赛", 0.50, 0.40),
+        w("赛程", 0.20, 0.60),
+        w("使用的物品", 0.50, 0.80),
+        w("经验值加成", 0.50, 0.85),
+        w("2x", 0.70, 0.85),
+    ])
+}
+
+fn ml_keymatch_dialog() -> Observation {
+    // 关键比赛弹窗分类要「关键比赛」+ OK 按钮（OCR OK 或 YOLO btn_confirm）。
+    obs(vec![
+        w("关键比赛", 0.50, 0.40),
+        w("OK", 0.50, 0.75),
+        w("确认", 0.50, 0.70),
+        w("取消", 0.30, 0.70),
+    ])
+}
+
+fn ml_match_start() -> Observation {
+    obs(vec![w("球场", 0.50, 0.30), w("下一步", 0.50, 0.90)])
+}
+
+fn ml_inmatch() -> Observation {
+    obs(vec![w("上半场", 0.10, 0.10), w("00:12", 0.20, 0.10)])
+}
+
+fn ml_inmatch_key_evidence() -> Observation {
+    obs(vec![w("上半场", 0.10, 0.10), w("00:12", 0.20, 0.10), w("关键比赛", 0.50, 0.50)])
+}
+
+fn ml_difficulty() -> Observation {
+    obs(vec![
+        // 难度页分类要顶部（cy<0.15）含「选择赛事等级」的词。
+        w("选择赛事等级", 0.50, 0.10),
+        w("新手", 0.30, 0.30),
+        w("业余", 0.30, 0.40),
+        w("标准", 0.30, 0.50),
+        w("职业", 0.30, 0.60),
+        w("顶尖球员", 0.30, 0.70),
+        w("超级球星", 0.30, 0.80),
+        w("传奇", 0.30, 0.90),
+    ])
+}
+
+#[test]
+fn my_league_main_menu_starts_navigation_down() {
+    let mut s = MyLeagueScenario::new();
+    let c = cfg();
+    assert_eq!(s.step(&ml_main_menu(), &c), BotAction::DpadDown);
+}
+
+#[test]
+fn my_league_league_home_goes_to_match_after_item_check() {
+    let mut s = MyLeagueScenario::new();
+    let mut c = cfg();
+    c.my_league.buy_exp_boost = true;
+    c.my_league.exp_boost_level = "4x".to_string();
+    // 面板显示 4x 已满足：先 Wait(300) 复核，再进前往比赛盲归位（左×4 首键）。
+    assert_eq!(s.step(&ml_league_home(), &c), BotAction::Wait(300));
+    assert_eq!(s.step(&ml_league_home(), &c), BotAction::DpadLeft);
+}
+
+#[test]
+fn my_league_missing_boost_goes_to_points_shop() {
+    let mut s = MyLeagueScenario::new();
+    let mut c = cfg();
+    c.my_league.buy_exp_boost = true;
+    c.my_league.exp_boost_level = "4x".to_string();
+    // 面板只有 2x：核验不通过 → 先 Wait(1200)，再去兑换积分（导航首键 DpadDown）。
+    assert_eq!(s.step(&ml_league_home_missing_boost(), &c), BotAction::Wait(1200));
+    assert_eq!(s.step(&ml_league_home_missing_boost(), &c), BotAction::DpadDown);
+}
+
+#[test]
+fn my_league_key_match_dialog_marks_key_and_confirms() {
+    let mut s = MyLeagueScenario::new();
+    let c = cfg();
+    assert_eq!(s.step(&ml_keymatch_dialog(), &c), BotAction::Confirm);
+    assert!(s.next_match_is_key());
+}
+
+#[test]
+fn my_league_difficulty_first_visit_blind_selects_then_confirms() {
+    let mut s = MyLeagueScenario::new();
+    let c = cfg(); // 默认难度 新手（下标 0）：上×9 首键
+    assert_eq!(s.step(&ml_difficulty(), &c), BotAction::DpadUp);
+    // 排空 上×9 + Confirm（共 10 键，第 1 键已发）。
+    assert_eq!(pump(&mut s, &ml_difficulty(), &c, 9), BotAction::Confirm);
+    // 盲改已做完：再进难度页走确认腿第 2 轮（上×9 下×10 右×2 A），首键仍是上。
+    assert_eq!(s.step(&ml_difficulty(), &c), BotAction::DpadUp);
+    assert_eq!(pump(&mut s, &ml_difficulty(), &c, 21), BotAction::Confirm);
+    // 第 3 轮（奇数轮右×1）首键仍是上。
+    assert_eq!(s.step(&ml_difficulty(), &c), BotAction::DpadUp);
+}
+
+#[test]
+fn my_league_difficulty_key_match_respects_game_difficulty() {
+    let mut s = MyLeagueScenario::new();
+    let c = cfg();
+    assert_eq!(s.step(&ml_keymatch_dialog(), &c), BotAction::Confirm);
+    assert!(s.next_match_is_key());
+    // 关键比赛：尊重游戏内难度，首访不盲改选，直接确认腿第 1 轮纯 A；
+    // 第 2 轮仍走改选腿（上×9 首键）。
+    assert_eq!(s.step(&ml_difficulty(), &c), BotAction::Confirm);
+    assert_eq!(s.step(&ml_difficulty(), &c), BotAction::DpadUp);
+}
+
+#[test]
+fn my_league_check_match_stop_thresholds() {
+    let mut s = MyLeagueScenario::new();
+    let mut c = cfg();
+    c.my_league.stop_after_matches = 2;
+    c.my_league.stop_after_key_matches = 1;
+    assert!(!s.check_match_stop(1, 0, &c));
+    assert!(s.check_match_stop(2, 0, &c));
+    let mut s2 = MyLeagueScenario::new();
+    assert!(s2.check_match_stop(0, 1, &c));
+}
+
+// ---------- MyLeague：OnlyKeyMatches 重启保护 ----------
+
+fn skip_cfg() -> AppConfig {
+    let mut c = cfg();
+    c.my_league.only_key_matches = true;
+    c.my_league.skip_normal_match_delay_seconds = 60;
+    c
+}
+
+/// 普通比赛 + 倒计时满 → 请求重启；再喂同场不重复请求。
+#[test]
+fn only_key_matches_normal_match_requests_restart_once() {
+    let mut s = MyLeagueScenario::new();
+    let c = skip_cfg();
+    s.set_skip_delay_override_secs(Some(0));
+    s.force_in_match_since_secs_ago(70);
+    assert_eq!(s.step(&ml_inmatch(), &c), BotAction::Wait(1500));
+    assert!(s.restart_requested());
+    assert!(s.take_restart_request());
+    assert!(!s.take_restart_request());
+    // 同场再调：已请求，不再重复。
+    assert!(!s.restart_requested());
+    assert_eq!(s.step(&ml_inmatch(), &c), BotAction::IdleTap);
+}
+
+/// 关键比赛证据（画面含「关键比赛」）否决跳过。
+#[test]
+fn only_key_matches_key_evidence_vetoes_skip() {
+    let mut s = MyLeagueScenario::new();
+    s.set_skip_delay_override_secs(Some(0));
+    s.force_in_match_since_secs_ago(70);
+    let c = skip_cfg();
+    assert_eq!(s.step(&ml_inmatch_key_evidence(), &c), BotAction::IdleTap);
+    assert!(!s.restart_requested());
+}
+
+/// 上一场已在关键比赛弹窗确认过：本场不跳过。
+#[test]
+fn only_key_matches_known_key_match_never_skips() {
+    let mut s = MyLeagueScenario::new();
+    let c = skip_cfg();
+    assert_eq!(s.step(&ml_keymatch_dialog(), &c), BotAction::Confirm);
+    s.set_skip_delay_override_secs(Some(0));
+    s.force_in_match_since_secs_ago(70);
+    assert_eq!(s.step(&ml_inmatch(), &c), BotAction::IdleTap);
+    assert!(!s.restart_requested());
+}
+
+/// 倒计时未满：不请求。
+#[test]
+fn only_key_matches_countdown_not_elapsed_no_restart() {
+    let mut s = MyLeagueScenario::new();
+    let c = skip_cfg();
+    // 倒计时 60s、只走了 10s：不请求，比赛中 IdleTap。
+    s.set_skip_delay_override_secs(Some(60));
+    s.force_in_match_since_secs_ago(10);
+    assert_eq!(s.step(&ml_inmatch(), &c), BotAction::IdleTap);
+    assert!(!s.restart_requested());
+}
+
+/// 重启成功：计数 +1、清会话；新一场普通比赛可再次请求。
+#[test]
+fn only_key_matches_restart_success_clears_session() {
+    let mut s = MyLeagueScenario::new();
+    let c = skip_cfg();
+    s.set_skip_delay_override_secs(Some(0));
+    s.force_in_match_since_secs_ago(70);
+    assert_eq!(s.step(&ml_inmatch(), &c), BotAction::Wait(1500));
+    assert!(s.take_restart_request());
+    s.on_restarted(true);
+    assert_eq!(s.skip_count(), 1);
+    assert!(!s.next_match_is_key());
+    // 新一场：重设进场时间后可再次请求。
+    s.force_in_match_since_secs_ago(70);
+    assert_eq!(s.step(&ml_inmatch(), &c), BotAction::Wait(1500));
+    assert!(s.take_restart_request());
+}
+
+/// 连续重启失败 ≥3 次：停用跳过。
+#[test]
+fn only_key_matches_three_failed_restarts_disable_skip() {
+    let mut s = MyLeagueScenario::new();
+    let c = skip_cfg();
+    s.set_skip_delay_override_secs(Some(0));
+    for _ in 0..3 {
+        s.force_in_match_since_secs_ago(70);
+        assert_eq!(s.step(&ml_inmatch(), &c), BotAction::Wait(1500));
+        assert!(s.take_restart_request());
+        s.on_restarted(false);
+        // 离开比赛页（进比赛起始页）清「本场已请求」标记，模拟下一场；
+        // 起始页只回 Confirm，不排导航键，不污染下一轮。
+        assert_eq!(s.step(&ml_match_start(), &c), BotAction::Confirm);
+    }
+    // 第 4 场：即使倒计时满也不再请求。
+    s.force_in_match_since_secs_ago(70);
+    assert_eq!(s.step(&ml_inmatch(), &c), BotAction::IdleTap);
+    assert!(!s.restart_requested());
+}
+
+/// 每运行最多跳过 30 场（第 31 次不再请求）。
+#[test]
+fn only_key_matches_skip_cap_thirty() {
+    let mut s = MyLeagueScenario::new();
+    let c = skip_cfg();
+    s.set_skip_delay_override_secs(Some(0));
+    for _ in 0..30 {
+        s.force_in_match_since_secs_ago(70);
+        assert_eq!(s.step(&ml_inmatch(), &c), BotAction::Wait(1500));
+        assert!(s.take_restart_request());
+        s.on_restarted(true);
+    }
+    assert_eq!(s.skip_count(), 30);
+    s.force_in_match_since_secs_ago(70);
+    assert_eq!(s.step(&ml_inmatch(), &c), BotAction::IdleTap);
+    assert!(!s.restart_requested());
+}
+
+// ---------- WeeklyEvent：夹具 ----------
+
+fn wk_events_list() -> Observation {
+    obs(vec![
+        w("活动", 0.50, 0.03),
+        w("对阵AI", 0.25, 0.08),
+        w("对阵玩家", 0.75, 0.08),
+        w("奖励", 0.50, 0.60),
+    ])
+}
+
+fn wk_intro() -> Observation {
+    obs(vec![
+        w("活动介绍", 0.50, 0.10),
+        w("参加活动", 0.50, 0.50),
+        w("下一步", 0.50, 0.90),
+    ])
+}
+
+fn wk_event_home() -> Observation {
+    // EventHome 分类要「前往比赛」+ 积分/奖励栏词（总活动积分等）。
+    obs(vec![
+        w("活动主页", 0.50, 0.05),
+        w("总活动积分", 0.50, 0.20),
+        w("前往比赛", 0.50, 0.40),
+        w("赛程", 0.20, 0.60),
+    ])
+}
+
+fn wk_team_effort_home(completed: bool) -> Observation {
+    let mut words = vec![
+        w("团队努力", 0.50, 0.05),
+        w("前往比赛", 0.50, 0.40),
+        w("赛程", 0.20, 0.60),
+        w("下一场比赛", 0.50, 0.70),
+    ];
+    if completed {
+        words.push(w("活动已完成", 0.50, 0.30));
+    }
+    obs(words)
+}
+
+fn wk_settings(level: &str, auto: &str, flex: &str) -> Observation {
+    obs(vec![
+        w("活动设置", 0.50, 0.10),
+        w("赛事等级", 0.50, 0.30),
+        w(level, 0.60, 0.36),
+        w("自动控制", 0.50, 0.50),
+        w(auto, 0.60, 0.56),
+        w("弹性自动控制", 0.50, 0.70),
+        w(flex, 0.60, 0.76),
+    ])
+}
+
+fn wk_challenge_list() -> Observation {
+    // 卡号判定要左右两张卡号 + 含「返回」。
+    obs(vec![
+        w("挑战清单", 0.50, 0.05),
+        w2("01", 0.11, 0.20, 0.08, 0.12),
+        w2("02", 0.42, 0.20, 0.08, 0.12),
+        w("返回", 0.10, 0.90),
+    ])
+}
+
+fn wk_main_menu() -> Observation {
+    obs_d(
+        vec![w("游戏主菜单", 0.50, 0.05), w("比赛", 0.50, 0.50), w("我的联赛", 0.30, 0.50)],
+        vec![det(4, 0.90, 0.50, 0.50)],
+    )
+}
+
+#[test]
+fn weekly_events_list_enters_first_slot() {
+    let mut s = WeeklyScenario::new();
+    let c = cfg();
+    assert_eq!(classify_weekly(&wk_events_list()), v2_bot::scenarios::weekly::WkScreen::EventsList);
+    // 进卡：下×1 首键（槽位 0 不右移）。
+    assert_eq!(s.step(&wk_events_list(), &c), BotAction::DpadDown);
+}
+
+#[test]
+fn weekly_intro_presses_enter() {
+    let mut s = WeeklyScenario::new();
+    let c = cfg();
+    // 列表进卡后到介绍页：介绍页首轮按 A 进入。
+    assert_eq!(s.step(&wk_events_list(), &c), BotAction::DpadDown);
+    let _ = pump(&mut s, &wk_events_list(), &c, 7);
+    assert_eq!(s.step(&wk_intro(), &c), BotAction::Confirm);
+}
+
+#[test]
+fn weekly_settings_all_correct_goes_back_to_launch() {
+    let mut s = WeeklyScenario::new();
+    let c = cfg(); // 默认 赛事等级=传奇，自动控制开，弹性关
+    let st = parse_activity_settings(&wk_settings("传奇", "开", "关"));
+    assert_eq!(st.level.as_deref(), Some("传奇"));
+    assert_eq!(st.auto_control, Some(true));
+    assert_eq!(st.flexible_auto_control, Some(false));
+    // 活动主页：首拍等 800ms、次拍进 AtHome（等 600ms）、第三拍按 X 打开设置；
+    // 再喂设置页：三项全对 → B 回主页待开赛。
+    assert_eq!(s.step(&wk_event_home(), &c), BotAction::Wait(800));
+    assert_eq!(s.step(&wk_event_home(), &c), BotAction::Wait(600));
+    assert_eq!(s.step(&wk_event_home(), &c), BotAction::PressX);
+    assert_eq!(s.step(&wk_settings("传奇", "开", "关"), &c), BotAction::Back);
+}
+
+#[test]
+fn weekly_settings_level_mismatch_opens_dropdown() {
+    let mut s = WeeklyScenario::new();
+    let c = cfg();
+    let st = parse_activity_settings(&wk_settings("标准", "开", "关"));
+    assert_eq!(st.level.as_deref(), Some("标准"));
+    assert_eq!(s.step(&wk_event_home(), &c), BotAction::Wait(800));
+    assert_eq!(s.step(&wk_event_home(), &c), BotAction::Wait(600));
+    assert_eq!(s.step(&wk_event_home(), &c), BotAction::PressX);
+    // 等级不符 → 打开下拉（首键 DpadUp：上×9 归位再 A 展开）。
+    assert_eq!(s.step(&wk_settings("标准", "开", "关"), &c), BotAction::DpadUp);
+}
+
+#[test]
+fn weekly_completed_team_effort_retires_slot() {
+    let mut s = WeeklyScenario::new();
+    let c = cfg();
+    assert!(is_activity_completed(&wk_team_effort_home(true)));
+    assert!(!is_activity_completed(&wk_team_effort_home(false)));
+    assert_eq!(s.step(&wk_team_effort_home(true), &c), BotAction::Wait(800));
+    assert_eq!(s.step(&wk_team_effort_home(true), &c), BotAction::Wait(600));
+    // 第三拍：已完成 → 拉黑槽位 0、B 退列表。
+    assert_eq!(s.step(&wk_team_effort_home(true), &c), BotAction::Back);
+    assert!(s.done_slots().contains(&0));
+}
+
+#[test]
+fn weekly_challenge_list_scans_cards_and_enters_first() {
+    let mut s = WeeklyScenario::new();
+    let c = cfg();
+    let cards = scan_challenge_cards(&wk_challenge_list());
+    assert_eq!(cards.len(), 2);
+    assert_eq!(cards[0].index, 1);
+    assert_eq!(cards[1].index, 2);
+    assert!(has_challenge_list_card_numbers(&wk_challenge_list()));
+    // 列表页首拍等 800ms（进 ChallengeList 阶段），第二拍进卡 1（左×6 首键）。
+    assert_eq!(s.step(&wk_challenge_list(), &c), BotAction::Wait(800));
+    assert_eq!(s.step(&wk_challenge_list(), &c), BotAction::DpadLeft);
+}
+
+#[test]
+fn weekly_handoff_after_all_four_slots_done() {
+    let mut s = WeeklyScenario::new();
+    let mut c = cfg();
+    c.weekly.after_complete_module = "intl".to_string();
+    for slot in 0..4 {
+        // 列表进卡：下×1 + 左×6 + 右×slot + A。
+        let n = 8 + slot as usize;
+        assert_eq!(pump(&mut s, &wk_events_list(), &c, n), BotAction::Confirm);
+        // 介绍页按 A。
+        assert_eq!(s.step(&wk_intro(), &c), BotAction::Confirm);
+        // 团队努力主页（已完成）：IntroPopups 阶段直接进 AtHome（等 600ms），
+        // 再一拍拉黑退列表。
+        assert_eq!(s.step(&wk_team_effort_home(true), &c), BotAction::Wait(600));
+        assert_eq!(s.step(&wk_team_effort_home(true), &c), BotAction::Back);
+        assert!(s.done_slots().contains(&slot));
+        // 回列表：槽位 +1。
+        assert_eq!(s.step(&wk_events_list(), &c), BotAction::Wait(800));
+        assert_eq!(s.slot_index(), slot + 1);
+    }
+    // 4 槽全刷完：再进列表触发完成 → Handoff（先 B）。
+    assert_eq!(s.step(&wk_events_list(), &c), BotAction::Back);
+    // 到主菜单后交出接力目标 intl 并停机。
+    assert_eq!(s.step(&wk_main_menu(), &c), BotAction::Nothing);
+    assert_eq!(s.take_handoff().as_deref(), Some("intl"));
+    assert!(s.should_stop());
+}
+
+#[test]
+fn weekly_check_match_stop_threshold() {
+    let mut s = WeeklyScenario::new();
+    let mut c = cfg();
+    c.weekly.stop_after_matches = 2;
+    assert!(!s.check_match_stop(1, &c));
+    assert!(s.check_match_stop(2, &c));
+    assert!(s.should_stop());
+}
+
+// ---------- AiLadder：夹具 ----------
+
+fn al_category() -> Observation {
+    obs(vec![w("对阵AI类别", 0.50, 0.10), w("联赛", 0.30, 0.50), w("杯赛", 0.60, 0.50)])
+}
+
+fn al_division_home(division: &str, rating: Option<&str>) -> Observation {
+    let mut words = vec![
+        w("组别分布", 0.50, 0.10),
+        w(division, 0.10, 0.10),
+        w("前往比赛", 0.50, 0.40),
+        w("赛程", 0.20, 0.60),
+    ];
+    if let Some(r) = rating {
+        words.push(w("当前实力评分", 0.525, 0.240));
+        words.push(w(r, 0.538, 0.284));
+    }
+    obs(words)
+}
+
+fn al_hub() -> Observation {
+    // 词数须 >8，否则含 eFootball 的词会把分类抢成 TitleScreen。
+    obs(vec![
+        w("比赛", 0.50, 0.10),
+        w("锦标赛", 0.20, 0.50),
+        w("我的联赛", 0.40, 0.50),
+        w("eFootball联赛", 0.60, 0.50),
+        w("赛季", 0.20, 0.70),
+        w("排名", 0.40, 0.70),
+        w("奖励", 0.60, 0.70),
+        w("设置", 0.80, 0.70),
+        w("梦幻球队", 0.80, 0.30),
+    ])
+}
+
+#[test]
+fn ai_ladder_parse_division_and_rating() {
+    assert_eq!(parse_division(&al_division_home("组别3", None)), Some(3));
+    assert_eq!(parse_division(&al_division_home("组别8", None)), Some(8));
+    assert_eq!(parse_division(&al_division_home("组别分布", None)), None);
+    assert_eq!(parse_home_rating(&al_division_home("组别3", Some("1869"))), Some(1869));
+    assert_eq!(parse_home_rating(&al_division_home("组别3", None)), None);
+}
+
+#[test]
+fn ai_ladder_category_select_goes_left_twice_then_confirm() {
+    let mut s = AiLadderScenario::new();
+    let c = cfg();
+    assert_eq!(classify_ai_ladder(&al_category()), v2_bot::scenarios::ai_ladder::AlScreen::CategorySelect);
+    assert_eq!(s.step(&al_category(), &c), BotAction::Wait(800));
+    // 类别页：左×2 首键。
+    assert_eq!(s.step(&al_category(), &c), BotAction::DpadLeft);
+    assert_eq!(s.step(&al_category(), &c), BotAction::DpadLeft);
+    assert_eq!(s.step(&al_category(), &c), BotAction::Confirm);
+}
+
+#[test]
+fn ai_ladder_home_first_round_confirms_match() {
+    let mut s = AiLadderScenario::new();
+    let c = cfg();
+    // Flow 阶段首拍进 Home（等 700ms），次拍首轮直接 A。
+    assert_eq!(s.step(&al_division_home("组别8", None), &c), BotAction::Wait(700));
+    assert_eq!(s.step(&al_division_home("组别8", None), &c), BotAction::Confirm);
+}
+
+#[test]
+fn ai_ladder_division_target_stops() {
+    let mut s = AiLadderScenario::new();
+    let mut c = cfg();
+    c.ai_ladder.stop_at_division = 3;
+    assert_eq!(s.step(&al_division_home("组别3", None), &c), BotAction::Wait(700));
+    // 组别 3 ≤ 目标 3（数字越小越高）：停机。
+    assert_eq!(s.step(&al_division_home("组别3", None), &c), BotAction::Nothing);
+    assert!(s.should_stop());
+    assert_eq!(s.last_division(), Some(3));
+}
+
+#[test]
+fn ai_ladder_division_below_target_keeps_playing() {
+    let mut s = AiLadderScenario::new();
+    let mut c = cfg();
+    c.ai_ladder.stop_at_division = 3;
+    assert_eq!(s.step(&al_division_home("组别8", None), &c), BotAction::Wait(700));
+    assert_eq!(s.step(&al_division_home("组别8", None), &c), BotAction::Confirm);
+    assert!(!s.should_stop());
+}
+
+#[test]
+fn ai_ladder_rating_target_stops() {
+    let mut s = AiLadderScenario::new();
+    let mut c = cfg();
+    c.ai_ladder.stop_at_rating = 1500;
+    assert_eq!(s.step(&al_division_home("组别8", Some("1869")), &c), BotAction::Wait(700));
+    // 实测评分 1869 ≥ 目标 1500：停机。
+    assert_eq!(s.step(&al_division_home("组别8", Some("1869")), &c), BotAction::Nothing);
+    assert!(s.should_stop());
+    assert_eq!(s.last_rating(), Some(1869));
+}
+
+#[test]
+fn ai_ladder_hub_locates_league_tile_once() {
+    let mut s = AiLadderScenario::new();
+    let c = cfg();
+    assert_eq!(s.step(&al_hub(), &c), BotAction::Wait(500));
+    // eFootball联赛 在第 3 格（锦标赛 0、我的联赛 1、eFootball联赛 2）：
+    // 左×6 + 右×2 + A（共 9 键）。
+    assert_eq!(pump(&mut s, &al_hub(), &c, 6), BotAction::DpadLeft);
+    assert_eq!(pump(&mut s, &al_hub(), &c, 2), BotAction::DpadRight);
+    assert_eq!(s.step(&al_hub(), &c), BotAction::Confirm);
+}
+
+#[test]
+fn ai_ladder_check_match_stop_threshold() {
+    let mut s = AiLadderScenario::new();
+    let mut c = cfg();
+    c.ai_ladder.stop_after_matches = 3;
+    assert!(!s.check_match_stop(2, &c));
+    assert!(s.check_match_stop(3, &c));
+    assert!(s.should_stop());
+}
+
+// ---------- Stud：夹具 ----------
+
+fn st_main_menu() -> Observation {
+    obs(vec![
+        w("游戏主菜单", 0.50, 0.05),
+        w("比赛", 0.20, 0.80),
+        w("我的球队", 0.40, 0.80),
+        w("合约", 0.60, 0.80),
+    ])
+}
+
+fn st_contract_home() -> Observation {
+    obs(vec![
+        w("合约", 0.20, 0.30),
+        w("特殊球员名单", 0.40, 0.30),
+        w("普通球员", 0.60, 0.30),
+    ])
+}
+
+fn st_contract_list() -> Observation {
+    obs(vec![
+        w("普通球员", 0.50, 0.10),
+        w("排序", 0.80, 0.10),
+        w("筛选", 0.90, 0.10),
+        w("球员A", 0.30, 0.40),
+        w("球员B", 0.30, 0.60),
+    ])
+}
+
+fn st_sort_popup() -> Observation {
+    obs(vec![w("排序", 0.50, 0.10), w("价格", 0.50, 0.30), w("取消", 0.50, 0.90)])
+}
+
+fn st_sort_popup_down_arrow() -> Observation {
+    obs_d(
+        vec![w("排序", 0.50, 0.10), w("价格", 0.50, 0.30), w("取消", 0.50, 0.90)],
+        vec![det(8, 0.90, 0.50, 0.30)],
+    )
+}
+
+fn st_contract_detail() -> Observation {
+    obs(vec![w("商品详情", 0.50, 0.10), w("签下", 0.50, 0.70)])
+}
+
+fn st_payment() -> Observation {
+    obs(vec![w("付款确认", 0.50, 0.10), w("取消", 0.30, 0.70), w("确认", 0.60, 0.70)])
+}
+
+fn st_acquired() -> Observation {
+    obs(vec![w("获得", 0.50, 0.50), w("OK", 0.50, 0.60), w("球员", 0.50, 0.30)])
+}
+
+fn st_post_acquire() -> Observation {
+    obs(vec![w("下一步", 0.50, 0.80), w("球员动作", 0.50, 0.10), w("切换显示", 0.50, 0.20)])
+}
+
+fn st_myteam_home() -> Observation {
+    obs(vec![w("我的球队", 0.20, 0.20), w("比赛计划", 0.50, 0.20), w("球员", 0.60, 0.50)])
+}
+
+fn st_squad_list() -> Observation {
+    obs(vec![w("储备球员", 0.50, 0.10), w("数量9/900", 0.80, 0.10)])
+}
+
+fn st_action_menu() -> Observation {
+    obs(vec![w("选择视图", 0.50, 0.10), w("筛选", 0.50, 0.30), w("取消", 0.50, 0.90)])
+}
+
+fn st_filter() -> Observation {
+    obs(vec![w("球员筛选", 0.50, 0.10), w("完成", 0.50, 0.90)])
+}
+
+fn st_position_filter() -> Observation {
+    obs(vec![
+        w("最佳位置", 0.50, 0.10),
+        w("搜索将基于任一选定的筛选条件", 0.50, 0.30),
+        w("完成", 0.50, 0.90),
+    ])
+}
+
+fn st_training_filter() -> Observation {
+    obs(vec![w("培育", 0.50, 0.10), w("未完成培育", 0.50, 0.40)])
+}
+
+fn st_rating_filter() -> Observation {
+    obs(vec![w("球员评价", 0.50, 0.10)])
+}
+
+fn st_player_detail() -> Observation {
+    obs(vec![w("球员动作", 0.50, 0.10), w("切换显示", 0.50, 0.20)])
+}
+
+fn st_player_actions() -> Observation {
+    obs(vec![w("球员动作", 0.50, 0.10), w("技巧训练", 0.50, 0.30), w("取消", 0.50, 0.90)])
+}
+
+fn st_skill_training() -> Observation {
+    obs_d(
+        vec![w("技巧训练", 0.50, 0.10), w("附加技巧", 0.50, 0.30), w("技巧列表", 0.50, 0.50)],
+        vec![det(6, 0.90, 0.50, 0.40)],
+    )
+}
+
+fn st_skill_item() -> Observation {
+    obs(vec![w("选择要使用的物品", 0.50, 0.10), w("技巧卡", 0.50, 0.40)])
+}
+
+fn st_skill_confirm() -> Observation {
+    obs(vec![w("执行训练课", 0.50, 0.10), w("确认", 0.50, 0.70)])
+}
+
+fn st_skill_result() -> Observation {
+    obs(vec![
+        w("OK", 0.50, 0.85),
+        w("技巧列表", 0.50, 0.30),
+        w2("守门员低弹道凌空球", 0.30, 0.55, 0.30, 0.05),
+    ])
+}
+
+#[test]
+fn stud_classify_covers_buy_and_train_screens() {
+    use v2_bot::scenarios::stud::StudScreen as S;
+    assert_eq!(classify_stud(&st_main_menu()), S::MainMenu);
+    assert_eq!(classify_stud(&st_contract_home()), S::ContractHome);
+    assert_eq!(classify_stud(&st_contract_list()), S::ContractPlayerList);
+    assert_eq!(classify_stud(&st_sort_popup()), S::SortPopup);
+    assert_eq!(classify_stud(&st_contract_detail()), S::ContractDetail);
+    assert_eq!(classify_stud(&st_payment()), S::PaymentConfirm);
+    assert_eq!(classify_stud(&st_acquired()), S::AcquiredPopup);
+    assert_eq!(classify_stud(&st_post_acquire()), S::PostAcquireDetail);
+    assert_eq!(classify_stud(&st_myteam_home()), S::MyTeamHome);
+    assert_eq!(classify_stud(&st_squad_list()), S::SquadList);
+    assert_eq!(classify_stud(&st_action_menu()), S::ActionMenu);
+    assert_eq!(classify_stud(&st_filter()), S::Filter);
+    assert_eq!(classify_stud(&st_position_filter()), S::PositionFilter);
+    assert!(is_training_filter(&st_training_filter()));
+    assert_eq!(classify_stud(&st_training_filter()), S::TrainingFilter);
+    assert!(is_rating_filter(&st_rating_filter()));
+    assert_eq!(classify_stud(&st_rating_filter()), S::RatingFilter);
+    assert_eq!(classify_stud(&st_player_detail()), S::TrainingPlayerDetail);
+    assert_eq!(classify_stud(&st_player_actions()), S::PlayerActions);
+    assert_eq!(classify_stud(&st_skill_training()), S::SkillTraining);
+    assert_eq!(classify_stud(&st_skill_item()), S::SkillItemSelect);
+    assert_eq!(classify_stud(&st_skill_confirm()), S::SkillConfirm);
+    assert!(is_skill_result(&st_skill_result()));
+    assert_eq!(classify_stud(&st_skill_result()), S::SkillResult);
+}
+
+#[test]
+fn stud_read_visible_player_count() {
+    assert_eq!(read_visible_player_count(&st_squad_list()), Some(9));
+    assert_eq!(read_visible_player_count(&obs(vec![w("数量9900", 0.80, 0.10)])), Some(9));
+    assert_eq!(read_visible_player_count(&obs(vec![w("数量", 0.80, 0.10)])), None);
+}
+
+#[test]
+fn stud_read_skill_result_name() {
+    assert_eq!(
+        read_skill_result_name(&st_skill_result()).as_deref(),
+        Some("守门员低弹道凌空球")
+    );
+}
+
+/// 购买全链（默认配置：门将 0、非门将 1）：
+///
+/// 主菜单（合约槽位 2：下×4 左×6 右×2 A）→ 合约主页（普通球员槽位 1：
+/// 左×9 右×1 A）→ 列表 X 开排序 → 排序弹窗（上×9 下×3）→ 确认 → B 关
+/// → 选第 2 张（非门将：上×9 下×1 A）→ 详情 A → 付款（上 A）→ 获得 A
+/// → 详情页 A → 回列表买完停机。
+#[test]
+fn stud_buy_full_chain_one_outfield() {
+    let mut s = StudScenario::buy();
+    let c = cfg();
+    assert_eq!(s.id(), "intlstudbuy");
+    assert_eq!(pump(&mut s, &st_main_menu(), &c, 13), BotAction::Confirm);
+    // 合约主页首拍：阶段切换（BuyGoContract → BuyGoNormal），等 300ms。
+    assert_eq!(s.step(&st_contract_home(), &c), BotAction::Wait(300));
+    assert_eq!(pump(&mut s, &st_contract_home(), &c, 11), BotAction::Confirm);
+    assert_eq!(s.step(&st_contract_list(), &c), BotAction::Wait(300));
+    assert_eq!(s.step(&st_contract_list(), &c), BotAction::PressX);
+    assert_eq!(pump(&mut s, &st_sort_popup(), &c, 12), BotAction::DpadDown);
+    assert_eq!(s.step(&st_sort_popup(), &c), BotAction::Confirm);
+    assert_eq!(s.step(&st_sort_popup(), &c), BotAction::Back);
+    assert_eq!(pump(&mut s, &st_contract_list(), &c, 11), BotAction::Confirm);
+    assert_eq!(s.step(&st_contract_detail(), &c), BotAction::Confirm);
+    assert_eq!(pump(&mut s, &st_payment(), &c, 2), BotAction::Confirm);
+    assert_eq!(s.step(&st_acquired(), &c), BotAction::Confirm);
+    assert_eq!(s.step(&st_post_acquire(), &c), BotAction::Confirm);
+    assert_eq!(s.step(&st_contract_list(), &c), BotAction::Nothing);
+    assert!(s.should_stop());
+    assert_eq!(s.remaining(), (0, 0));
+}
+
+/// 门将优先：先买第 1 张（门将，上×9 A），再买第 2 张（非门将，上×9 下×1 A）。
+#[test]
+fn stud_buy_goalkeeper_first_then_outfield() {
+    let mut s = StudScenario::buy();
+    let mut c = cfg();
+    c.stud_training.buy_goalkeeper_count = 1;
+    c.stud_training.buy_outfield_count = 1;
+    assert_eq!(pump(&mut s, &st_main_menu(), &c, 13), BotAction::Confirm);
+    assert_eq!(s.step(&st_contract_home(), &c), BotAction::Wait(300));
+    assert_eq!(pump(&mut s, &st_contract_home(), &c, 11), BotAction::Confirm);
+    assert_eq!(s.step(&st_contract_list(), &c), BotAction::Wait(300));
+    assert_eq!(s.step(&st_contract_list(), &c), BotAction::PressX);
+    assert_eq!(pump(&mut s, &st_sort_popup(), &c, 12), BotAction::DpadDown);
+    assert_eq!(s.step(&st_sort_popup(), &c), BotAction::Confirm);
+    assert_eq!(s.step(&st_sort_popup(), &c), BotAction::Back);
+    // 门将：第 1 张（上×9 A，共 10 键）。
+    assert_eq!(pump(&mut s, &st_contract_list(), &c, 10), BotAction::Confirm);
+    assert_eq!(s.step(&st_contract_detail(), &c), BotAction::Confirm);
+    assert_eq!(pump(&mut s, &st_payment(), &c, 2), BotAction::Confirm);
+    assert_eq!(s.step(&st_acquired(), &c), BotAction::Confirm);
+    assert_eq!(s.step(&st_post_acquire(), &c), BotAction::Confirm);
+    assert_eq!(s.remaining(), (0, 1));
+    // 回列表：还有 1 张非门将待买 → 等一拍再进选人。
+    assert_eq!(s.step(&st_contract_list(), &c), BotAction::Wait(600));
+    assert_eq!(pump(&mut s, &st_contract_list(), &c, 11), BotAction::Confirm);
+    assert_eq!(s.step(&st_contract_detail(), &c), BotAction::Confirm);
+    assert_eq!(pump(&mut s, &st_payment(), &c, 2), BotAction::Confirm);
+    assert_eq!(s.step(&st_acquired(), &c), BotAction::Confirm);
+    assert_eq!(s.step(&st_post_acquire(), &c), BotAction::Confirm);
+    assert_eq!(s.step(&st_contract_list(), &c), BotAction::Nothing);
+    assert!(s.should_stop());
+    assert_eq!(s.remaining(), (0, 0));
+}
+
+/// 价格升序：排序箭头朝下时按 Y 翻向（最多 2 次），第 3 次直接确认。
+#[test]
+fn stud_buy_sort_arrow_down_flips_twice_then_confirms() {
+    let mut s = StudScenario::buy();
+    let c = cfg();
+    assert_eq!(pump(&mut s, &st_main_menu(), &c, 13), BotAction::Confirm);
+    assert_eq!(s.step(&st_contract_home(), &c), BotAction::Wait(300));
+    assert_eq!(pump(&mut s, &st_contract_home(), &c, 11), BotAction::Confirm);
+    assert_eq!(s.step(&st_contract_list(), &c), BotAction::Wait(300));
+    assert_eq!(s.step(&st_contract_list(), &c), BotAction::PressX);
+    assert_eq!(pump(&mut s, &st_sort_popup(), &c, 12), BotAction::DpadDown);
+    assert_eq!(sort_arrow_up(&st_sort_popup_down_arrow()), Some(false));
+    assert_eq!(s.step(&st_sort_popup_down_arrow(), &c), BotAction::PressY);
+    assert_eq!(s.step(&st_sort_popup_down_arrow(), &c), BotAction::PressY);
+    assert_eq!(s.step(&st_sort_popup_down_arrow(), &c), BotAction::Confirm);
+}
+
+/// 培训全链（技能卡 1 张、不训门将）：主菜单 → 我的球队 → 球员列表 →
+/// X 开动作 → 下×2 选筛选 → Y 重设 → 最佳位置 12 类 → 培育未完成 →
+/// 球员评价最后一档 → 完成 → 选第 1 名 → X 球员动作 → 技巧训练 →
+/// 空槽确认 → 选物品 → 执行训练课 → 结果记录 → B/B 回列表 → 训完停机。
+#[test]
+fn stud_train_full_chain_one_skill_card() {
+    let mut s = StudScenario::train();
+    let mut c = cfg();
+    c.stud_training.skill_card_count = 1;
+    c.stud_training.train_goalkeepers = false;
+    assert_eq!(s.id(), "intlstudtrain");
+    // 我的球队槽位 1：下×4 左×6 右×1 A（12 键）。
+    assert_eq!(pump(&mut s, &st_main_menu(), &c, 12), BotAction::Confirm);
+    // 我的球队主页首拍：阶段切换（TrainGoMyTeam → TrainGoPlayers），等 300ms。
+    assert_eq!(s.step(&st_myteam_home(), &c), BotAction::Wait(300));
+    // 球员槽位 1：左×9 右×1 A（11 键）。
+    assert_eq!(pump(&mut s, &st_myteam_home(), &c, 11), BotAction::Confirm);
+    // 球员列表首拍：阶段切换（TrainGoPlayers → TrainOpenAction），等 300ms。
+    assert_eq!(s.step(&st_squad_list(), &c), BotAction::Wait(300));
+    assert_eq!(s.step(&st_squad_list(), &c), BotAction::PressX);
+    // 动作侧栏：下×2 + A 选「筛选」（3 键）。
+    assert_eq!(pump(&mut s, &st_action_menu(), &c, 3), BotAction::Confirm);
+    // Y 重设筛选，再进最佳位置。
+    assert_eq!(s.step(&st_filter(), &c), BotAction::PressY);
+    assert_eq!(s.step(&st_filter(), &c), BotAction::Wait(300));
+    // 最佳位置子页入口：上×9 下×3 A（13 键）。
+    assert_eq!(pump(&mut s, &st_filter(), &c, 13), BotAction::Confirm);
+    // 归顶上×9，再逐项下+确认 12 类，最后 B。
+    assert_eq!(pump(&mut s, &st_position_filter(), &c, 9), BotAction::DpadUp);
+    assert_eq!(pump(&mut s, &st_position_filter(), &c, 24), BotAction::Confirm);
+    assert_eq!(s.step(&st_position_filter(), &c), BotAction::Back);
+    // 培育子页入口：上×9 下×9 A（19 键）。
+    assert_eq!(pump(&mut s, &st_filter(), &c, 19), BotAction::Confirm);
+    // 归顶上×9，帧含「未完成培育」即按 A。
+    assert_eq!(pump(&mut s, &st_training_filter(), &c, 9), BotAction::DpadUp);
+    assert_eq!(s.step(&st_training_filter(), &c), BotAction::Confirm);
+    assert_eq!(s.step(&st_training_filter(), &c), BotAction::Back);
+    // 球员评价子页入口：上×9 下×10 A（20 键）。
+    assert_eq!(pump(&mut s, &st_filter(), &c, 20), BotAction::Confirm);
+    // 归顶上×9，下×4 到最后一档，A 选定，B 返回。
+    assert_eq!(pump(&mut s, &st_rating_filter(), &c, 9), BotAction::DpadUp);
+    assert_eq!(pump(&mut s, &st_rating_filter(), &c, 4), BotAction::DpadDown);
+    assert_eq!(s.step(&st_rating_filter(), &c), BotAction::Confirm);
+    assert_eq!(s.step(&st_rating_filter(), &c), BotAction::Back);
+    // 完成筛选：下×20 + A（21 键）。
+    assert_eq!(pump(&mut s, &st_filter(), &c, 21), BotAction::Confirm);
+    // 应用后回列表：读出 9 名，训 1 张。
+    assert_eq!(s.step(&st_squad_list(), &c), BotAction::Wait(500));
+    // 选第 1 名：上×9 + A（10 键）。
+    assert_eq!(pump(&mut s, &st_squad_list(), &c, 10), BotAction::Confirm);
+    assert_eq!(s.step(&st_player_detail(), &c), BotAction::PressX);
+    // 球员动作：上×9 下×2 A（12 键）。
+    assert_eq!(pump(&mut s, &st_player_actions(), &c, 12), BotAction::Confirm);
+    // 空技能槽（YOLO 类别 6）→ A 进物品选择。
+    assert_eq!(s.step(&st_skill_training(), &c), BotAction::Confirm);
+    // 选物品：上 右 A（3 键）。
+    assert_eq!(pump(&mut s, &st_skill_item(), &c, 3), BotAction::Confirm);
+    // 执行训练课：上 A（2 键）。
+    assert_eq!(pump(&mut s, &st_skill_confirm(), &c, 2), BotAction::Confirm);
+    // 结果页：A 确认并记录技巧名。
+    assert_eq!(s.step(&st_skill_result(), &c), BotAction::Confirm);
+    assert_eq!(s.skill_results().get("守门员低弹道凌空球"), Some(&1));
+    // B 回技巧页、B 回详情、B 回列表 → 训完停机。
+    assert_eq!(s.step(&st_skill_training(), &c), BotAction::Back);
+    assert_eq!(s.step(&st_player_detail(), &c), BotAction::Back);
+    assert_eq!(s.step(&st_squad_list(), &c), BotAction::Nothing);
+    assert!(s.should_stop());
+    assert_eq!(s.trained_runs(), 1);
+}
+
+// ---------- 实机帧离线对照 ----------
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize().expect("仓库根目录解析失败")
+}
+
+fn ensure_ort_dylib() {
+    if std::env::var_os("ORT_DYLIB_PATH").is_some() {
+        return;
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let candidate = home.join(".cache/ort-1.31.0-linux-x64/lib/libonnxruntime.so");
+    assert!(candidate.exists(), "找不到 ORT 动态库：请设置 ORT_DYLIB_PATH 或放到 {:?}", candidate);
+    std::env::set_var("ORT_DYLIB_PATH", &candidate);
+}
+
+fn frame_observation(root: &Path, rel: &str) -> Observation {
+    ensure_ort_dylib();
+    let models = root.join("src/EfootballBot/models");
+    let mut vision = v2_vision::Vision::from_models_dir(&models, v2_vision::default_ep())
+        .expect("模型加载失败");
+    let path = root.join("tests/EfootballBot.Tests/TestData").join(rel);
+    let (bgra, w, h) = v2_vision::load_image_bgra(&path).expect("图片读取失败");
+    let img = v2_vision::Bgra { data: &bgra, w, h, stride: w * 4 };
+    let words = vision.recognize(&img).expect("OCR 推理失败");
+    let detects = vision
+        .detect(&img, 0.45, 0.5)
+        .expect("YOLO 推理失败");
+    Observation { words, detects, mostly_black: false, width: w, height: h }
+}
+
+#[test]
+fn real_frame_keymatch_dialog_confirms_and_marks_key() {
+    // keymatch_dialog.png 的 v2 OCR 把「关键比赛」读成繁体「关键比賽」，
+    // 简体谓词命中不了（见下方 teameffort 的同类问题）；keymatch_p2.png
+    // 的 OCR 读简体正常，C# 的关键比赛弹窗断言用它对照。
+    let root = repo_root();
+    let frame = frame_observation(&root, "keymatch_p2.png");
+    let mut s = MyLeagueScenario::new();
+    let c = cfg();
+    assert_eq!(s.step(&frame, &c), BotAction::Confirm);
+    assert!(s.next_match_is_key());
+}
+
+#[test]
+fn real_frame_difficulty_page_blind_selects() {
+    // difficulty_1.png 是助手窗口的桌面截图（非纯难度页），不用；
+    // difficulty_2.png 是纯难度页：分类 DifficultyPage，首轮盲改选上×9。
+    let root = repo_root();
+    let frame = frame_observation(&root, "difficulty_2.png");
+    let mut s = MyLeagueScenario::new();
+    let c = cfg();
+    assert_eq!(s.step(&frame, &c), BotAction::DpadUp);
+}
+
+#[test]
+fn real_frame_inmatch_user_idle() {
+    let root = repo_root();
+    let frame = frame_observation(&root, "inmatch_user_1.png");
+    let mut s = MyLeagueScenario::new();
+    let c = cfg();
+    // 未开 OnlyKeyMatches：比赛中只做 IdleTap。
+    assert_eq!(s.step(&frame, &c), BotAction::IdleTap);
+}
+
+#[test]
+fn real_frame_weekly_events_list_enters_first_slot() {
+    let root = repo_root();
+    let frame = frame_observation(&root, "weekly/weekly_events_list.png");
+    let mut s = WeeklyScenario::new();
+    let c = cfg();
+    assert_eq!(s.step(&frame, &c), BotAction::DpadDown);
+}
+
+#[test]
+fn real_frame_weekly_event_home_flow() {
+    // C# WeeklyRealFrameTests：weekly_event_home.png → EventHome。
+    let root = repo_root();
+    let frame = frame_observation(&root, "weekly/weekly_event_home.png");
+    assert_eq!(
+        classify_weekly(&frame),
+        v2_bot::scenarios::weekly::WkScreen::EventHome
+    );
+    let mut s = WeeklyScenario::new();
+    let c = cfg();
+    assert_eq!(s.step(&frame, &c), BotAction::Wait(800));
+    assert_eq!(s.step(&frame, &c), BotAction::Wait(600));
+}
+
+#[test]
+fn real_frame_weekly_event_settings_back_when_ready() {
+    // C# WeeklyRealFrameTests：weekly_event_settings.png → EventSettings。
+    let root = repo_root();
+    let frame = frame_observation(&root, "weekly/weekly_event_settings.png");
+    assert_eq!(
+        classify_weekly(&frame),
+        v2_bot::scenarios::weekly::WkScreen::EventSettings
+    );
+    let mut s = WeeklyScenario::new();
+    let c = cfg();
+    assert_eq!(s.step(&frame, &c), BotAction::Wait(800));
+    // 设置页三项就绪（默认 传奇/自动开/弹性关）→ B 回主页待开赛。
+    assert_eq!(s.step(&frame, &c), BotAction::Back);
+}
+
+#[test]
+fn real_frame_weekly_event_intro_closes_detail_panel() {
+    // C# WeeklyRealFrameTests：weekly_event_intro.png → EventIntro。
+    // 该帧 OCR 同时读出「详情」与「关闭」，按移植的 PressIntroEnter 逻辑
+    // 视为详情说明面板已打开 → 当场 B 关闭（与 C# 同口径）。
+    let root = repo_root();
+    let frame = frame_observation(&root, "weekly/weekly_event_intro.png");
+    assert_eq!(
+        classify_weekly(&frame),
+        v2_bot::scenarios::weekly::WkScreen::EventIntro
+    );
+    let mut s = WeeklyScenario::new();
+    let c = cfg();
+    assert_eq!(s.step(&frame, &c), BotAction::Back);
+}
+
+#[test]
+fn real_frame_weekly_match_history_and_advice_panel_classify() {
+    // C# WeeklyRealFrameTests 的两帧回归断言：比赛历史页与建议面板
+    // 不能被误判成 EventHome；Flow 阶段不处理这两页，只等（Wait(1500)）。
+    let root = repo_root();
+    let history = frame_observation(&root, "weekly/weekly_match_history.png");
+    assert_eq!(
+        classify_weekly(&history),
+        v2_bot::scenarios::weekly::WkScreen::MatchHistory
+    );
+    let advice = frame_observation(&root, "weekly/weekly_advice_panel.png");
+    assert_eq!(
+        classify_weekly(&advice),
+        v2_bot::scenarios::weekly::WkScreen::AdvicePanel
+    );
+}
+
+#[test]
+fn real_frame_weekly_team_effort_home_ocr_traditional_gap() {
+    // 已知缺口（见汇报）：v2 OCR 把该帧的「前往比赛」读成繁体「前往比賽」，
+    // 且主页标题是英文 Team Effort，简体谓词命中不了 → classify 为 None，
+    // Flow 按比赛页扫格处理（首拍等 500ms）。C# 用 RapidOCR 读简体正常。
+    // 修复方向：感知层做繁简归一，或 OCR 换简体字典；不在本移植里改。
+    let root = repo_root();
+    let frame = frame_observation(&root, "weekly/weekly_teameffort_home.png");
+    assert_eq!(classify_weekly(&frame), v2_bot::scenarios::weekly::WkScreen::None);
+    let mut s = WeeklyScenario::new();
+    let c = cfg();
+    assert_eq!(s.step(&frame, &c), BotAction::Wait(500));
+}
+
+#[test]
+fn real_frame_stud_contract_home_starts_normal_nav() {
+    // stud_05 帧的 OCR 只够认出合约主页（ContractHome），不是球员列表：
+    // 首拍阶段切换等 300ms，次拍左×9 归位进「普通球员」。
+    let root = repo_root();
+    let frame = frame_observation(&root, "stud/stud_05_contract_normal_list.png");
+    assert_eq!(
+        classify_stud(&frame),
+        v2_bot::scenarios::stud::StudScreen::ContractHome
+    );
+    let mut s = StudScenario::buy();
+    let c = cfg();
+    assert_eq!(s.step(&frame, &c), BotAction::Wait(300));
+    assert_eq!(s.step(&frame, &c), BotAction::DpadLeft);
+}
+
+#[test]
+fn real_frame_stud_sort_popup_navigates_up() {
+    // 先用合成夹具走到 BuySortNavigate，再喂真实排序帧：上×9 归位首键。
+    // 该帧 YOLO 检出 sort_arrow_up（类别 7，0.77），价格升序已就绪。
+    let root = repo_root();
+    let sort = frame_observation(&root, "stud/stud_07_sort.png");
+    assert_eq!(
+        classify_stud(&sort),
+        v2_bot::scenarios::stud::StudScreen::SortPopup
+    );
+    assert_eq!(sort_arrow_up(&sort), Some(true));
+    let mut s = StudScenario::buy();
+    let c = cfg();
+    assert_eq!(pump(&mut s, &st_main_menu(), &c, 13), BotAction::Confirm);
+    assert_eq!(s.step(&st_contract_home(), &c), BotAction::Wait(300));
+    assert_eq!(pump(&mut s, &st_contract_home(), &c, 11), BotAction::Confirm);
+    assert_eq!(s.step(&st_contract_list(), &c), BotAction::Wait(300));
+    assert_eq!(s.step(&st_contract_list(), &c), BotAction::PressX);
+    assert_eq!(s.step(&sort, &c), BotAction::DpadUp);
+}
+
+#[test]
+fn real_frame_stud_skill_result_reads_name() {
+    let root = repo_root();
+    let frame = frame_observation(&root, "stud/stud_33_skill_result.png");
+    assert!(is_skill_result(&frame), "应识别为技能结果页，实际: {}", frame.joined_text());
+    assert!(read_skill_result_name(&frame).is_some());
+}
+
+#[test]
+fn real_frame_stud_main_menu_starts_contract_nav() {
+    let root = repo_root();
+    let frame = frame_observation(&root, "stud/stud_01_main_menu.png");
+    let mut s = StudScenario::buy();
+    let c = cfg();
+    assert_eq!(s.step(&frame, &c), BotAction::DpadDown);
+}

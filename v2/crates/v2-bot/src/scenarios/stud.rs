@@ -1,0 +1,1558 @@
+//! 种马球员购买 / 培训场景（`intlstudbuy` / `intlstudtrain`）。
+//!
+//! 对应 C# `Scenarios/Stud/StudTrainingScenario.cs`（薄壳）+
+//! `StudFlowController.cs`（状态机）+ `StudTrainingBrain.cs`（判定），
+//! 参考基线 main v1.2.3。两个场景共用一个状态机，`training` 开关区分：
+//!
+//! ```text
+//! 购买：主菜单 → 合约 → 普通球员 → X 排序（价格·升序）→ 选第 1 张（门将）/
+//!       第 2 张（非门将）→ 签下 → 付款确认上移 + A → 获得弹窗 A → 详情 A
+//!       → 回列表重复，直到买够配置数量后停止。
+//! 培训：主菜单 → 我的球队 → 球员 → X 动作 → 筛选（最佳位置除 GK 外 12 类、
+//!       培育→未完成培育、球员评价→最后一档）→ 完成 → 逐名球员 → X 球员动作
+//!       → 技巧训练 → 确认当前空槽为蓝色加号 → 随机道具 → 执行训练课
+//!       → 记录结果大字 → B/B 回列表，循环到设定数量。
+//! ```
+//!
+//! 移植口径与缺口：
+//! - 界面分类用 [`classify_stud`]（`StudTrainingBrain.Classify` 的 OCR
+//!   移植；子页高亮行、技能槽蓝像素、排序箭头像素探针未移植，
+//!   其中排序箭头与技能空槽有 YOLO 分支可替：
+//!   排序箭头用 `sort_arrow_up/down`（类别 7/8）检出，技能空槽用
+//!   `skill_slot_empty`（类别 6）检出；读不出时按 C# 原样保守处理）；
+//! - 培育子页「未完成培育」选中行读取（`SelectedRightRowText`，白底行
+//!   亮度探针）未移植：本移植归顶后逐行下移，帧里出现「未完成培育」
+//!   即按 A（固定步数假设，需实机验证，见 `TrainTrainingSelect` 注释）；
+//! - 主菜单/合约/我的球队的磁贴槽位用 OCR 定位，读不出回退 C# 默认槽位；
+//! - 流程轮数（1500）、同屏停滞（45）、无进展（45）三档熔断按 C# 原样保留。
+
+use std::collections::HashMap;
+
+use v2_core::AppConfig;
+
+use crate::scenarios::{
+    cx, cy, find_tile_offset, norm, word_contains, Seq,
+};
+use crate::{BotAction, Observation, Scenario};
+
+/// 种马流程涉及的界面（C# `StudScreen`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StudScreen {
+    /// 认不出。
+    Unknown,
+    /// 游戏主菜单。
+    MainMenu,
+    /// 合约首页。
+    ContractHome,
+    /// 合约 → 普通球员列表。
+    ContractPlayerList,
+    /// 普通球员列表的「排序」弹窗。
+    SortPopup,
+    /// 普通球员商品详情。
+    ContractDetail,
+    /// 付款确认弹窗。
+    PaymentConfirm,
+    /// 获得球员弹窗。
+    AcquiredPopup,
+    /// 签下完成后的商品详情。
+    PostAcquireDetail,
+    /// 我的球队首页。
+    MyTeamHome,
+    /// 全部球员列表。
+    SquadList,
+    /// 全部球员的「动作」侧栏。
+    ActionMenu,
+    /// 筛选页。
+    Filter,
+    /// 最佳位置子页。
+    PositionFilter,
+    /// 培育子页。
+    TrainingFilter,
+    /// 球员评价子页。
+    RatingFilter,
+    /// 培训球员详情。
+    TrainingPlayerDetail,
+    /// 球员动作侧栏。
+    PlayerActions,
+    /// 技巧训练页。
+    SkillTraining,
+    /// 选择要使用的物品弹窗。
+    SkillItemSelect,
+    /// 执行训练课确认弹窗。
+    SkillConfirm,
+    /// 训练结果弹窗。
+    SkillResult,
+}
+
+/// 筛选页底部「B 返回 / 完成」按钮（C# `HasFilterDoneButton`：
+/// 词尾是「完成」且 y>0.85；「未完成培育」不算）。
+fn has_filter_done_button(obs: &Observation) -> bool {
+    obs.words
+        .iter()
+        .any(|w| cy(w) > 0.85 && norm(&w.text).ends_with("完成"))
+}
+
+/// 界面分类（C# `StudTrainingBrain.Classify` 原样移植，判定顺序一致）。
+#[must_use]
+pub fn classify_stud(obs: &Observation) -> StudScreen {
+    // 盖层/弹窗优先，避免背景词把当前页判错。
+    if obs.contains_joined("付款确认") {
+        return StudScreen::PaymentConfirm;
+    }
+    if obs.contains_joined("获得") && obs.contains_joined("OK") {
+        return StudScreen::AcquiredPopup;
+    }
+    if is_skill_result(obs) {
+        return StudScreen::SkillResult;
+    }
+    if obs.contains_joined("选择要使用的物品") {
+        return StudScreen::SkillItemSelect;
+    }
+    if obs.contains_joined("执行训练课") {
+        return StudScreen::SkillConfirm;
+    }
+    if obs.contains_joined("技巧训练")
+        && obs.contains_joined("附加技巧")
+        && (obs.contains_joined("技巧列表") || obs.contains_joined("关闭"))
+    {
+        return StudScreen::SkillTraining;
+    }
+    if obs.contains_joined("球员动作")
+        && obs.contains_joined("技巧训练")
+        && obs.contains_joined("取消")
+    {
+        return StudScreen::PlayerActions;
+    }
+    if obs.contains_joined("球员动作")
+        && obs.contains_joined("切换显示")
+        && !obs.contains_joined("下一步")
+        && !obs.contains_joined("商品详情")
+        && !obs.contains_joined("技巧训练")
+        && !obs.contains_joined("取消")
+    {
+        return StudScreen::TrainingPlayerDetail;
+    }
+    if obs.contains_joined("排序") && obs.contains_joined("价格") && obs.contains_joined("取消") {
+        return StudScreen::SortPopup;
+    }
+    // 子页标题优先于背景行：球员评价子页背景也印着「最佳位置」。
+    if is_training_filter(obs) {
+        return StudScreen::TrainingFilter;
+    }
+    if is_rating_filter(obs) {
+        return StudScreen::RatingFilter;
+    }
+    if obs.contains_joined("最佳位置")
+        && obs.contains_joined("搜索将基于任一选定的筛选条件")
+    {
+        return StudScreen::PositionFilter;
+    }
+    if obs.contains_joined("选择视图") && obs.contains_joined("筛选") && obs.contains_joined("取消")
+    {
+        return StudScreen::ActionMenu;
+    }
+    if obs.contains_joined("下一步")
+        && obs.contains_joined("球员动作")
+        && obs.contains_joined("切换显示")
+        && !obs.contains_joined("商品详情")
+    {
+        return StudScreen::PostAcquireDetail;
+    }
+    if obs.contains_joined("商品详情") && obs.contains_joined("签下") {
+        return StudScreen::ContractDetail;
+    }
+    if obs.contains_joined("储备球员") && obs.contains_joined("数量") {
+        return StudScreen::SquadList;
+    }
+    if has_filter_done_button(obs)
+        && (obs.contains_joined("球员筛选") || obs.contains_joined("俱乐部球队"))
+    {
+        return StudScreen::Filter;
+    }
+    if obs.contains_joined("普通球员") && obs.contains_joined("排序") && obs.contains_joined("筛选")
+    {
+        return StudScreen::ContractPlayerList;
+    }
+    if obs.contains_joined("我的球队") && obs.contains_joined("比赛计划") {
+        return StudScreen::MyTeamHome;
+    }
+    if obs.contains_joined("合约")
+        && (obs.contains_joined("特殊球员名单") || obs.contains_joined("可自定义物品"))
+    {
+        return StudScreen::ContractHome;
+    }
+    if obs.contains_joined("游戏主菜单") && obs.contains_joined("合约") && obs.contains_joined("我的球队")
+    {
+        return StudScreen::MainMenu;
+    }
+    StudScreen::Unknown
+}
+
+/// 培育子页（C# `IsTrainingFilter`）。
+#[must_use]
+pub fn is_training_filter(obs: &Observation) -> bool {
+    !has_filter_done_button(obs)
+        && obs.contains_joined("培育")
+        && (obs.contains_joined("未完成培育") || obs.contains_joined("已完成培育"))
+}
+
+/// 球员评价子页（C# `IsRatingFilter`）。
+#[must_use]
+pub fn is_rating_filter(obs: &Observation) -> bool {
+    obs.contains_joined("球员评价") && !has_filter_done_button(obs) && !obs.contains_joined("价格")
+}
+
+/// 训练结果弹窗（C# `IsSkillResult`）。
+#[must_use]
+pub fn is_skill_result(obs: &Observation) -> bool {
+    obs.contains_joined("OK")
+        && !obs.contains_joined("获得")
+        && (obs.contains_joined("技巧列表")
+            || obs.contains_joined("技巧训练")
+            || obs.contains_joined("使"))
+        && !obs.contains_joined("选择要使用的物品")
+        && !obs.contains_joined("执行训练课")
+        && !obs.contains_joined("付款确认")
+}
+
+/// 排序箭头方向（C# `IsSortArrowUp` 的 YOLO 分支）：
+/// `Some(true)` = 朝上（升序），`Some(false)` = 朝下，`None` = 读不出。
+#[must_use]
+pub fn sort_arrow_up(obs: &Observation) -> Option<bool> {
+    let up = obs
+        .detects
+        .iter()
+        .any(|d| d.c == 7 && d.s >= 0.45);
+    let down = obs
+        .detects
+        .iter()
+        .any(|d| d.c == 8 && d.s >= 0.45);
+    if up {
+        Some(true)
+    } else if down {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// 技巧训练页是否有空槽（蓝色加号，C# `HasEmptySkillSlot` 的 YOLO 分支：
+/// 类别 6 `skill_slot_empty` 检出即有空槽；像素计数分支未移植）。
+#[must_use]
+pub fn has_empty_skill_slot(obs: &Observation) -> bool {
+    obs.detects.iter().any(|d| d.c == 6 && d.s >= 0.45)
+}
+
+/// 读训练结果大字技巧名（C# `ReadSkillResultName` 的词级近似：
+/// y 0.46~0.70 间最大最宽的词，排除 OK/技巧列表）。
+#[must_use]
+pub fn read_skill_result_name(obs: &Observation) -> Option<String> {
+    obs.words
+        .iter()
+        .filter(|w| {
+            cy(w) > 0.46
+                && cy(w) < 0.70
+                && w.h >= 0.030
+                && !word_contains(w, "OK")
+                && !word_contains(w, "技巧列表")
+        })
+        .max_by(|a, b| {
+            a.h.partial_cmp(&b.h)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.w.partial_cmp(&b.w).unwrap_or(std::cmp::Ordering::Equal))
+        })
+        .map(|w| norm(&w.text))
+}
+
+/// 读筛选后列表可见人数（C# `ReadVisiblePlayerCount` 的词级移植：
+/// 「数量」头词同行数字 `cur/max`，或末 3/4 位容量切片回退）。
+#[must_use]
+pub fn read_visible_player_count(obs: &Observation) -> Option<i32> {
+    let head = obs
+        .words
+        .iter()
+        .find(|w| word_contains(w, "数量"))
+        .or_else(|| obs.words.iter().find(|w| word_contains(w, "储备球员")))?;
+    let mut raw = norm(&head.text);
+    if !raw.chars().any(|c| c.is_ascii_digit()) {
+        if let Some(right) = obs.words.iter().find(|w| {
+            (cy(w) - cy(head)).abs() < 0.03 && cx(w) > cx(head) && norm(&w.text).chars().any(|c| c.is_ascii_digit())
+        }) {
+            raw = norm(&right.text);
+        }
+    }
+    // `cur/max` 斜杠解析。
+    if let Some((a, b)) = raw.split_once('/') {
+        let cur: String = a.chars().filter(|c| c.is_ascii_digit()).collect();
+        let cap: String = b.chars().filter(|c| c.is_ascii_digit()).collect();
+        if let (Ok(cur), Ok(cap)) = (cur.parse::<i32>(), cap.parse::<i32>()) {
+            if cap >= 10 {
+                return Some(cur.clamp(0, cap.max(2000)));
+            }
+        }
+    }
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() >= 5 && digits.ends_with("1000") {
+        return digits[..digits.len() - 4]
+            .parse::<i32>()
+            .ok()
+            .map(|v| v.clamp(0, 2000));
+    }
+    if digits.len() >= 4 && digits.ends_with("900") {
+        return digits[..digits.len() - 3]
+            .parse::<i32>()
+            .ok()
+            .map(|v| v.clamp(0, 2000));
+    }
+    if digits.len() < 4 {
+        return None;
+    }
+    digits[..digits.len() - 3]
+        .parse::<i32>()
+        .ok()
+        .map(|v| v.clamp(0, 2000))
+}
+
+/// 流程阶段（C# `StudFlowController.Phase` 原样）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    BuyGoContract,
+    BuyGoNormal,
+    BuySortOpen,
+    BuySortNavigate,
+    BuySortConfirm,
+    BuySortClose,
+    BuyPick,
+    BuyDetail,
+    BuyPayment,
+    BuyAcquired,
+    BuyPostAcquire,
+    BuyAfterList,
+    BuyDone,
+    TrainGoMyTeam,
+    TrainGoPlayers,
+    TrainOpenAction,
+    TrainOpenFilter,
+    TrainFilterReset,
+    TrainFilterPosition,
+    TrainPositionSelect,
+    TrainFilterTraining,
+    TrainTrainingSelect,
+    TrainTrainingConfirm,
+    TrainFilterRating,
+    TrainRatingSelect,
+    TrainFilterComplete,
+    TrainApplied,
+    TrainPickPlayer,
+    TrainPlayerDetail,
+    TrainPlayerActions,
+    TrainSkillPage,
+    TrainSkillItem,
+    TrainSkillConfirm,
+    TrainSkillResult,
+    TrainSkillBackPage,
+    TrainSkillBackDetail,
+    TrainSkillBackList,
+    TrainStopped,
+}
+
+/// 流程轮数上限（C# `MaxRounds = 1500` 轮；C# 每轮约 1s，引擎每 200ms
+/// 调一次 `step`，故按 5 倍换算成 tick 数，墙钟口径与 C# 接近）。
+pub const MAX_ROUNDS: i32 = 1500 * 5;
+/// 同屏停滞上限（C# `MaxStall = 45` 轮，同上按 5 倍换算）。
+pub const MAX_STALL: i32 = 45 * 5;
+/// 无实质进展上限（C# `MaxNoProgressRounds = 45` 轮，同上按 5 倍换算）。
+pub const MAX_NO_PROGRESS_ROUNDS: i32 = 45 * 5;
+/// 列表人数未识别时连续跳过无空槽球员上限
+///（C# `MaxConsecutiveSkipsWhenCountUnknown = 12`）。
+pub const MAX_CONSECUTIVE_SKIPS_WHEN_COUNT_UNKNOWN: i32 = 12;
+
+/// 种马场景（购买 `training=false` / 培训 `training=true` 共用一个状态机）。
+pub struct StudScenario {
+    training: bool,
+    seq: Seq,
+    phase: Phase,
+    gk_left: i32,
+    outfield_left: i32,
+    buying_gk: bool,
+    acquired_counted: bool,
+    sort_flips: i32,
+    filter_reset: bool,
+    position_started: bool,
+    position_index: i32,
+    training_seek_started: bool,
+    training_seek_steps: i32,
+    rating_started: bool,
+    rating_moved: bool,
+    rating_selected: bool,
+    train_remaining: i32,
+    train_all: bool,
+    trained_runs: i32,
+    player_index: i32,
+    list_player_count: i32,
+    list_count_exact: bool,
+    consecutive_skips: i32,
+    skill_completed: bool,
+    skill_result_recorded: bool,
+    skill_slot_empty: bool,
+    slot_probe_tries: i32,
+    skill_results: HashMap<String, i32>,
+    rounds: i32,
+    stall: i32,
+    no_progress_rounds: i32,
+    last_progress_key: (i32, i32, i32, i32, i32, i32),
+    last_screen: StudScreen,
+    stop_requested: bool,
+    aborted: Option<String>,
+    cfg_snapshot: Option<(i32, i32, bool, i32, bool)>,
+}
+
+impl StudScenario {
+    /// 种马购买场景（`intlstudbuy`）。
+    #[must_use]
+    pub fn buy() -> Self {
+        Self::new(false)
+    }
+
+    /// 种马培训场景（`intlstudtrain`）。
+    #[must_use]
+    pub fn train() -> Self {
+        Self::new(true)
+    }
+
+    fn new(training: bool) -> Self {
+        Self {
+            training,
+            seq: Seq::new(),
+            phase: if training {
+                Phase::TrainGoMyTeam
+            } else {
+                Phase::BuyGoContract
+            },
+            gk_left: 0,
+            outfield_left: 0,
+            buying_gk: false,
+            acquired_counted: false,
+            sort_flips: 0,
+            filter_reset: false,
+            position_started: false,
+            position_index: 0,
+            training_seek_started: false,
+            training_seek_steps: 0,
+            rating_started: false,
+            rating_moved: false,
+            rating_selected: false,
+            train_remaining: 0,
+            train_all: false,
+            trained_runs: 0,
+            player_index: 0,
+            list_player_count: 0,
+            list_count_exact: false,
+            consecutive_skips: 0,
+            skill_completed: false,
+            skill_result_recorded: false,
+            skill_slot_empty: false,
+            slot_probe_tries: 0,
+            skill_results: HashMap::new(),
+            rounds: 0,
+            stall: 0,
+            no_progress_rounds: 0,
+            last_progress_key: (0, 0, 0, 0, 0, 0),
+            last_screen: StudScreen::Unknown,
+            stop_requested: false,
+            aborted: None,
+            cfg_snapshot: None,
+        }
+    }
+
+    /// 是否为培训模式（`false` = 购买）。
+    #[must_use]
+    pub fn is_training(&self) -> bool {
+        self.training
+    }
+
+    /// 是否应停止挂机（买完/训完/熔断中止）。
+    #[must_use]
+    pub fn should_stop(&self) -> bool {
+        self.stop_requested
+    }
+
+    /// 熔断中止原因（`None` = 正常结束或进行中）。
+    #[must_use]
+    pub fn aborted_reason(&self) -> Option<&str> {
+        self.aborted.as_deref()
+    }
+
+    /// 已买入门将 / 非门将种马剩余数。
+    #[must_use]
+    pub fn remaining(&self) -> (i32, i32) {
+        (self.gk_left, self.outfield_left)
+    }
+
+    /// 已完成技巧训练的球员数。
+    #[must_use]
+    pub fn trained_runs(&self) -> i32 {
+        self.trained_runs
+    }
+
+    /// 各技巧名的获得次数统计。
+    #[must_use]
+    pub fn skill_results(&self) -> &HashMap<String, i32> {
+        &self.skill_results
+    }
+
+    /// 从配置初始化计数（首次 `step` 时执行一次；运行中改配置不重算，
+    /// 与 C# 构造时一次性读取一致）。
+    fn ensure_cfg(&mut self, cfg: &AppConfig) {
+        let key = (
+            cfg.stud_training.buy_goalkeeper_count,
+            cfg.stud_training.buy_outfield_count,
+            cfg.stud_training.train_goalkeepers,
+            cfg.stud_training.skill_card_count,
+            cfg.stud_training.skill_card_all,
+        );
+        if self.cfg_snapshot == Some(key) {
+            return;
+        }
+        self.cfg_snapshot = Some(key);
+        let c = &cfg.stud_training;
+        self.gk_left = c.buy_goalkeeper_count.clamp(0, 999);
+        self.outfield_left = c.buy_outfield_count.clamp(0, 999);
+        self.train_all = c.skill_card_all;
+        self.train_remaining = if self.train_all {
+            0
+        } else {
+            c.skill_card_count.clamp(0, 999)
+        };
+    }
+
+    /// 熔断中止（C# `Abort`）：停止挂机并记录原因。
+    fn abort(&mut self, reason: &str) -> BotAction {
+        self.aborted = Some(reason.to_string());
+        self.stop_requested = true;
+        BotAction::Nothing
+    }
+
+    /// 主菜单磁贴进入（C# `EnterMainMenuTileAsync`）：
+    /// 下×4 → 左×6 归位 → 右×槽位 → A（槽位 OCR 定位，读不出回退默认）。
+    fn enter_main_menu_tile(&mut self, obs: &Observation, target: &str, fallback: usize) {
+        let tiles = ["比赛", "我的球队", "合约", "商店", "学院"];
+        let offset = find_tile_offset(obs, target, &tiles).unwrap_or(fallback);
+        self.seq.push_n(BotAction::DpadDown, 4);
+        self.seq.push_n(BotAction::DpadLeft, 6);
+        if offset > 0 {
+            self.seq.push_n(BotAction::DpadRight, offset);
+        }
+        self.seq.push(BotAction::Confirm);
+    }
+
+    /// 下一单：门将优先，买完门将再买非门将（C# `PrepareNextPurchase`）。
+    fn prepare_next_purchase(&mut self) -> bool {
+        if self.gk_left > 0 {
+            self.buying_gk = true;
+            return true;
+        }
+        if self.outfield_left > 0 {
+            self.buying_gk = false;
+            return true;
+        }
+        false
+    }
+
+    /// 购买全部完成（C# `BuyFinishAsync`）。
+    fn buy_finish(&mut self) -> BotAction {
+        self.phase = Phase::BuyDone;
+        self.stop_requested = true;
+        BotAction::Nothing
+    }
+
+    /// 培训结束（C# `FinishTrainingAsync`）。
+    fn finish_training(&mut self) -> BotAction {
+        self.phase = Phase::TrainStopped;
+        self.stop_requested = true;
+        BotAction::Nothing
+    }
+
+    fn wait(&self) -> BotAction {
+        BotAction::Wait(900)
+    }
+
+    // ---- 购买分支（每函数返回本轮动作；阶段切换由调用方在 step 里完成） ----
+
+    fn buy_go_contract(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
+        match screen {
+            StudScreen::ContractHome => {
+                self.stall = 0;
+                self.phase = Phase::BuyGoNormal;
+                BotAction::Wait(300)
+            }
+            StudScreen::ContractPlayerList => {
+                self.stall = 0;
+                self.phase = Phase::BuySortOpen;
+                BotAction::Wait(300)
+            }
+            StudScreen::MainMenu => {
+                self.stall = 0;
+                self.enter_main_menu_tile(obs, "合约", 2);
+                self.seq.next().unwrap_or(BotAction::Confirm)
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn buy_go_normal(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
+        match screen {
+            StudScreen::ContractPlayerList => {
+                self.stall = 0;
+                self.phase = Phase::BuySortOpen;
+                BotAction::Wait(300)
+            }
+            StudScreen::ContractHome => {
+                self.stall = 0;
+                let tiles = ["普通球员", "特殊球员名单", "组合包", "可自定义物品"];
+                let offset = find_tile_offset(obs, "普通球员", &tiles).unwrap_or(3);
+                self.seq.push_n(BotAction::DpadLeft, 9);
+                if offset > 0 {
+                    self.seq.push_n(BotAction::DpadRight, offset);
+                }
+                self.seq.push(BotAction::Confirm);
+                self.seq.next().unwrap_or(BotAction::Confirm)
+            }
+            StudScreen::MainMenu => {
+                self.phase = Phase::BuyGoContract;
+                BotAction::Wait(200)
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn buy_sort_open(&mut self, screen: StudScreen) -> BotAction {
+        match screen {
+            StudScreen::SortPopup => {
+                self.stall = 0;
+                self.phase = Phase::BuySortNavigate;
+                BotAction::Wait(300)
+            }
+            StudScreen::ContractPlayerList => {
+                self.stall = 0;
+                self.phase = Phase::BuySortNavigate;
+                BotAction::PressX
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn buy_sort_navigate(&mut self, screen: StudScreen) -> BotAction {
+        match screen {
+            StudScreen::ContractPlayerList => {
+                self.phase = Phase::BuySortOpen;
+                BotAction::Wait(700)
+            }
+            StudScreen::SortPopup => {
+                self.stall = 0;
+                self.sort_flips = 0;
+                self.seq.push_n(BotAction::DpadUp, 9);
+                self.seq.push_n(BotAction::DpadDown, 3);
+                self.phase = Phase::BuySortConfirm;
+                self.seq.next().unwrap_or(BotAction::Confirm)
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn buy_sort_confirm(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
+        match screen {
+            StudScreen::ContractPlayerList => {
+                self.phase = Phase::BuyPick;
+                BotAction::Wait(300)
+            }
+            StudScreen::SortPopup => {
+                self.stall = 0;
+                match sort_arrow_up(obs) {
+                    Some(false) if self.sort_flips < 2 => {
+                        self.sort_flips += 1;
+                        BotAction::PressY
+                    }
+                    _ => {
+                        self.phase = Phase::BuySortClose;
+                        BotAction::Confirm
+                    }
+                }
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn buy_sort_close(&mut self, screen: StudScreen) -> BotAction {
+        match screen {
+            StudScreen::ContractPlayerList => {
+                self.stall = 0;
+                self.phase = Phase::BuyPick;
+                BotAction::Wait(400)
+            }
+            StudScreen::SortPopup => {
+                self.stall = 0;
+                self.phase = Phase::BuyPick;
+                BotAction::Back
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn buy_pick(&mut self, screen: StudScreen) -> BotAction {
+        match screen {
+            StudScreen::SortPopup => {
+                self.phase = Phase::BuySortConfirm;
+                BotAction::Wait(300)
+            }
+            StudScreen::ContractHome => {
+                self.phase = Phase::BuyGoNormal;
+                BotAction::Wait(300)
+            }
+            StudScreen::ContractPlayerList => {
+                self.stall = 0;
+                if !self.prepare_next_purchase() {
+                    return self.buy_finish();
+                }
+                // 归顶 → 第 1 张（门将）/ 下 1 格第 2 张（非门将）→ A。
+                self.seq.push_n(BotAction::DpadUp, 9);
+                if !self.buying_gk {
+                    self.seq.push(BotAction::DpadDown);
+                }
+                self.seq.push(BotAction::Confirm);
+                self.acquired_counted = false;
+                self.phase = Phase::BuyDetail;
+                self.seq.next().unwrap_or(BotAction::Confirm)
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn buy_detail(&mut self, screen: StudScreen) -> BotAction {
+        match screen {
+            StudScreen::ContractDetail => {
+                self.stall = 0;
+                self.phase = Phase::BuyPayment;
+                BotAction::Confirm
+            }
+            StudScreen::PaymentConfirm => {
+                self.phase = Phase::BuyPayment;
+                BotAction::Wait(300)
+            }
+            StudScreen::AcquiredPopup => {
+                self.phase = Phase::BuyAcquired;
+                BotAction::Wait(300)
+            }
+            StudScreen::ContractPlayerList => {
+                self.phase = Phase::BuyAfterList;
+                BotAction::Wait(300)
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn buy_payment(&mut self, screen: StudScreen) -> BotAction {
+        match screen {
+            StudScreen::AcquiredPopup => {
+                self.phase = Phase::BuyAcquired;
+                BotAction::Wait(300)
+            }
+            StudScreen::ContractDetail => {
+                self.phase = Phase::BuyDetail;
+                BotAction::Wait(300)
+            }
+            StudScreen::PaymentConfirm => {
+                self.stall = 0;
+                // 付款确认：上移焦点（取消 → 0GP 确认）→ A。
+                self.seq.push(BotAction::DpadUp);
+                self.seq.push(BotAction::Confirm);
+                self.phase = Phase::BuyAcquired;
+                self.seq.next().unwrap_or(BotAction::Confirm)
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn buy_acquired(&mut self, screen: StudScreen) -> BotAction {
+        match screen {
+            StudScreen::PostAcquireDetail => {
+                self.phase = Phase::BuyPostAcquire;
+                BotAction::Wait(300)
+            }
+            StudScreen::ContractPlayerList => {
+                self.phase = Phase::BuyAfterList;
+                BotAction::Wait(300)
+            }
+            StudScreen::AcquiredPopup => {
+                self.stall = 0;
+                if !self.acquired_counted {
+                    self.acquired_counted = true;
+                    if self.buying_gk {
+                        self.gk_left -= 1;
+                    } else {
+                        self.outfield_left -= 1;
+                    }
+                }
+                self.phase = Phase::BuyPostAcquire;
+                BotAction::Confirm
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn buy_post_acquire(&mut self, screen: StudScreen) -> BotAction {
+        match screen {
+            StudScreen::ContractPlayerList => {
+                self.stall = 0;
+                self.phase = Phase::BuyAfterList;
+                BotAction::Wait(300)
+            }
+            StudScreen::AcquiredPopup => {
+                self.phase = Phase::BuyAcquired;
+                BotAction::Wait(300)
+            }
+            StudScreen::PostAcquireDetail => {
+                self.stall = 0;
+                self.phase = Phase::BuyAfterList;
+                BotAction::Confirm
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn buy_after_list(&mut self, screen: StudScreen) -> BotAction {
+        match screen {
+            StudScreen::ContractHome => {
+                self.phase = Phase::BuyGoNormal;
+                BotAction::Wait(300)
+            }
+            StudScreen::ContractPlayerList => {
+                self.stall = 0;
+                if !self.prepare_next_purchase() {
+                    return self.buy_finish();
+                }
+                self.phase = Phase::BuyPick;
+                BotAction::Wait(600)
+            }
+            StudScreen::PostAcquireDetail => {
+                self.phase = Phase::BuyPostAcquire;
+                BotAction::Wait(300)
+            }
+            StudScreen::AcquiredPopup => {
+                self.phase = Phase::BuyAcquired;
+                BotAction::Wait(300)
+            }
+            _ => self.wait(),
+        }
+    }
+
+    // ---- 培训分支 ----
+
+    fn train_go_my_team(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
+        match screen {
+            StudScreen::MyTeamHome => {
+                self.phase = Phase::TrainGoPlayers;
+                BotAction::Wait(300)
+            }
+            StudScreen::SquadList => {
+                self.phase = Phase::TrainOpenAction;
+                BotAction::Wait(300)
+            }
+            StudScreen::ActionMenu => {
+                self.phase = Phase::TrainOpenFilter;
+                BotAction::Wait(300)
+            }
+            StudScreen::Filter => {
+                self.phase = Phase::TrainFilterReset;
+                BotAction::Wait(300)
+            }
+            StudScreen::MainMenu => {
+                self.stall = 0;
+                self.enter_main_menu_tile(obs, "我的球队", 1);
+                self.seq.next().unwrap_or(BotAction::Confirm)
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn train_go_players(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
+        match screen {
+            StudScreen::SquadList => {
+                self.phase = Phase::TrainOpenAction;
+                BotAction::Wait(300)
+            }
+            StudScreen::ActionMenu => {
+                self.phase = Phase::TrainOpenFilter;
+                BotAction::Wait(300)
+            }
+            StudScreen::Filter => {
+                self.phase = Phase::TrainFilterReset;
+                BotAction::Wait(300)
+            }
+            StudScreen::MyTeamHome => {
+                self.stall = 0;
+                let tiles = ["球员", "比赛计划", "球衣", "自定义球场"];
+                let offset = find_tile_offset(obs, "球员", &tiles).unwrap_or(1);
+                self.seq.push_n(BotAction::DpadLeft, 9);
+                if offset > 0 {
+                    self.seq.push_n(BotAction::DpadRight, offset);
+                }
+                self.seq.push(BotAction::Confirm);
+                self.seq.next().unwrap_or(BotAction::Confirm)
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn train_open_action(&mut self, screen: StudScreen) -> BotAction {
+        match screen {
+            StudScreen::ActionMenu => {
+                self.phase = Phase::TrainOpenFilter;
+                BotAction::Wait(300)
+            }
+            StudScreen::Filter => {
+                self.phase = Phase::TrainFilterReset;
+                BotAction::Wait(300)
+            }
+            StudScreen::SquadList => {
+                self.stall = 0;
+                self.phase = Phase::TrainOpenFilter;
+                BotAction::PressX
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn train_open_filter(&mut self, screen: StudScreen) -> BotAction {
+        match screen {
+            StudScreen::Filter => {
+                self.phase = Phase::TrainFilterReset;
+                BotAction::Wait(300)
+            }
+            StudScreen::ActionMenu => {
+                self.stall = 0;
+                // 动作：下×2（筛选）→ A。
+                self.seq.push_n(BotAction::DpadDown, 2);
+                self.seq.push(BotAction::Confirm);
+                self.phase = Phase::TrainFilterReset;
+                self.seq.next().unwrap_or(BotAction::Confirm)
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn train_filter_reset(&mut self, screen: StudScreen, train_goalkeepers: bool) -> BotAction {
+        match screen {
+            StudScreen::PositionFilter => {
+                self.phase = Phase::TrainPositionSelect;
+                BotAction::Wait(300)
+            }
+            StudScreen::TrainingFilter => {
+                self.phase = Phase::TrainTrainingSelect;
+                BotAction::Wait(300)
+            }
+            StudScreen::RatingFilter => {
+                self.phase = Phase::TrainRatingSelect;
+                BotAction::Wait(300)
+            }
+            StudScreen::Filter => {
+                self.stall = 0;
+                if !self.filter_reset {
+                    self.filter_reset = true;
+                    return BotAction::PressY;
+                }
+                self.phase = if train_goalkeepers {
+                    Phase::TrainFilterTraining
+                } else {
+                    Phase::TrainFilterPosition
+                };
+                BotAction::Wait(300)
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn train_filter_position(&mut self, screen: StudScreen) -> BotAction {
+        match screen {
+            StudScreen::PositionFilter => {
+                self.phase = Phase::TrainPositionSelect;
+                BotAction::Wait(300)
+            }
+            StudScreen::Filter => {
+                self.stall = 0;
+                // 筛选：上×9 归位 → 下×3（最佳位置）→ A。
+                self.seq.push_n(BotAction::DpadUp, 9);
+                self.seq.push_n(BotAction::DpadDown, 3);
+                self.seq.push(BotAction::Confirm);
+                self.phase = Phase::TrainPositionSelect;
+                self.seq.next().unwrap_or(BotAction::Confirm)
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn train_position_select(&mut self, screen: StudScreen) -> BotAction {
+        match screen {
+            StudScreen::Filter => {
+                self.position_started = false;
+                self.phase = Phase::TrainFilterTraining;
+                BotAction::Wait(500)
+            }
+            StudScreen::PositionFilter => {
+                self.stall = 0;
+                if !self.position_started {
+                    self.position_started = true;
+                    self.position_index = 0;
+                    // 归顶到 GK（不选 GK），随后逐项选择其余 12 类。
+                    self.seq.push_n(BotAction::DpadUp, 9);
+                    return self.seq.next().unwrap_or(BotAction::Confirm);
+                }
+                if self.position_index < 12 {
+                    self.seq.push(BotAction::DpadDown);
+                    self.seq.push(BotAction::Confirm);
+                    self.position_index += 1;
+                    return self.seq.next().unwrap_or(BotAction::Confirm);
+                }
+                self.seq.push(BotAction::Back);
+                self.position_started = false;
+                self.phase = Phase::TrainFilterTraining;
+                self.seq.next().unwrap_or(BotAction::Back)
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn train_filter_training(&mut self, screen: StudScreen) -> BotAction {
+        match screen {
+            StudScreen::TrainingFilter => {
+                self.phase = Phase::TrainTrainingSelect;
+                BotAction::Wait(300)
+            }
+            StudScreen::Filter => {
+                self.stall = 0;
+                // 筛选：上×9 归位 → 下×9（培育）→ A。
+                self.seq.push_n(BotAction::DpadUp, 9);
+                self.seq.push_n(BotAction::DpadDown, 9);
+                self.seq.push(BotAction::Confirm);
+                self.phase = Phase::TrainTrainingSelect;
+                self.seq.next().unwrap_or(BotAction::Confirm)
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn train_training_select(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
+        match screen {
+            StudScreen::Filter => {
+                self.training_seek_started = false;
+                self.phase = Phase::TrainFilterRating;
+                BotAction::Wait(500)
+            }
+            StudScreen::TrainingFilter => {
+                self.stall = 0;
+                if !self.training_seek_started {
+                    self.training_seek_started = true;
+                    self.training_seek_steps = 0;
+                    self.seq.push_n(BotAction::DpadUp, 9);
+                    return self.seq.next().unwrap_or(BotAction::Confirm);
+                }
+                // 选中行读取需白底亮度探针（未移植）：归顶后逐行下移，
+                // 帧里出现「未完成培育」即按 A（固定步数假设，需实机验证）。
+                if obs.contains_joined("未完成培育") {
+                    self.phase = Phase::TrainTrainingConfirm;
+                    return BotAction::Confirm;
+                }
+                if self.training_seek_steps >= 15 {
+                    self.training_seek_started = false;
+                    self.phase = Phase::TrainFilterRating;
+                    return BotAction::Back;
+                }
+                self.training_seek_steps += 1;
+                BotAction::DpadDown
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn train_training_confirm(&mut self, screen: StudScreen) -> BotAction {
+        match screen {
+            StudScreen::Filter => {
+                self.training_seek_started = false;
+                self.phase = Phase::TrainFilterRating;
+                BotAction::Wait(300)
+            }
+            StudScreen::TrainingFilter => {
+                self.stall = 0;
+                self.training_seek_started = false;
+                self.phase = Phase::TrainFilterRating;
+                BotAction::Back
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn train_filter_rating(&mut self, screen: StudScreen) -> BotAction {
+        match screen {
+            StudScreen::RatingFilter => {
+                self.phase = Phase::TrainRatingSelect;
+                BotAction::Wait(300)
+            }
+            StudScreen::Filter => {
+                self.stall = 0;
+                // 筛选：上×9 归位 → 下×10（球员评价）→ A。
+                self.seq.push_n(BotAction::DpadUp, 9);
+                self.seq.push_n(BotAction::DpadDown, 10);
+                self.seq.push(BotAction::Confirm);
+                self.phase = Phase::TrainRatingSelect;
+                self.seq.next().unwrap_or(BotAction::Confirm)
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn train_rating_select(&mut self, screen: StudScreen) -> BotAction {
+        match screen {
+            StudScreen::Filter => {
+                self.rating_started = false;
+                self.phase = Phase::TrainFilterComplete;
+                BotAction::Wait(500)
+            }
+            StudScreen::RatingFilter => {
+                self.stall = 0;
+                if !self.rating_started {
+                    self.rating_started = true;
+                    self.rating_moved = false;
+                    self.rating_selected = false;
+                    // 归顶 → 下×4（最后一档，一颗星）。
+                    self.seq.push_n(BotAction::DpadUp, 9);
+                    return self.seq.next().unwrap_or(BotAction::Confirm);
+                }
+                if !self.rating_moved {
+                    self.rating_moved = true;
+                    self.seq.push_n(BotAction::DpadDown, 4);
+                    return self.seq.next().unwrap_or(BotAction::Confirm);
+                }
+                if !self.rating_selected {
+                    self.rating_selected = true;
+                    self.seq.push(BotAction::Confirm);
+                    return self.seq.next().unwrap_or(BotAction::Confirm);
+                }
+                self.seq.push(BotAction::Back);
+                self.rating_started = false;
+                self.phase = Phase::TrainFilterComplete;
+                self.seq.next().unwrap_or(BotAction::Back)
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn train_filter_complete(&mut self, screen: StudScreen) -> BotAction {
+        match screen {
+            StudScreen::SquadList => {
+                self.phase = Phase::TrainApplied;
+                BotAction::Wait(300)
+            }
+            StudScreen::Filter => {
+                self.stall = 0;
+                // 筛选完成：下移光标至「完成」→ A 应用。
+                self.seq.push_n(BotAction::DpadDown, 20);
+                self.seq.push(BotAction::Confirm);
+                self.phase = Phase::TrainApplied;
+                self.seq.next().unwrap_or(BotAction::Confirm)
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn train_applied(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
+        match screen {
+            StudScreen::Filter => {
+                // A 没点到「完成」：再下移饱和后按一次。
+                self.stall = 0;
+                self.seq.push_n(BotAction::DpadDown, 8);
+                self.seq.push(BotAction::Confirm);
+                self.seq.next().unwrap_or(BotAction::Confirm)
+            }
+            StudScreen::SquadList => {
+                if self.train_remaining == 0 && !self.train_all {
+                    return self.finish_training();
+                }
+                if self.train_all {
+                    let visible = read_visible_player_count(obs).unwrap_or(50);
+                    self.train_remaining = visible.clamp(0, 50);
+                    self.list_player_count = self.train_remaining;
+                    self.list_count_exact = read_visible_player_count(obs).is_some();
+                    if self.train_remaining == 0 {
+                        return self.finish_training();
+                    }
+                } else {
+                    if let Some(v) = read_visible_player_count(obs) {
+                        self.list_player_count = v.max(0);
+                        self.list_count_exact = true;
+                        if self.list_player_count < self.train_remaining {
+                            self.train_remaining = self.list_player_count;
+                        }
+                    }
+                    if self.train_remaining == 0 {
+                        return self.finish_training();
+                    }
+                }
+                self.phase = Phase::TrainPickPlayer;
+                BotAction::Wait(500)
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn train_pick_player(&mut self, screen: StudScreen) -> BotAction {
+        match screen {
+            StudScreen::TrainingPlayerDetail => {
+                self.phase = Phase::TrainPlayerDetail;
+                BotAction::Wait(300)
+            }
+            StudScreen::Filter => {
+                self.phase = Phase::TrainApplied;
+                BotAction::Wait(300)
+            }
+            StudScreen::SquadList => {
+                self.stall = 0;
+                self.skill_result_recorded = false;
+                self.skill_slot_empty = false;
+                self.skill_completed = false;
+                self.slot_probe_tries = 0;
+                let up = (9).max(self.player_index + 3) as usize;
+                self.seq.push_n(BotAction::DpadUp, up);
+                if self.player_index > 0 {
+                    self.seq
+                        .push_n(BotAction::DpadDown, self.player_index as usize);
+                }
+                self.seq.push(BotAction::Confirm);
+                self.phase = Phase::TrainPlayerDetail;
+                self.seq.next().unwrap_or(BotAction::Confirm)
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn train_player_detail(&mut self, screen: StudScreen) -> BotAction {
+        match screen {
+            StudScreen::PlayerActions => {
+                self.phase = Phase::TrainPlayerActions;
+                BotAction::Wait(300)
+            }
+            StudScreen::SquadList => {
+                // A 没进详情：回选人重试。
+                self.phase = Phase::TrainPickPlayer;
+                BotAction::Wait(500)
+            }
+            StudScreen::TrainingPlayerDetail => {
+                self.stall = 0;
+                self.phase = Phase::TrainPlayerActions;
+                BotAction::PressX
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn train_player_actions(&mut self, screen: StudScreen) -> BotAction {
+        match screen {
+            StudScreen::SkillTraining => {
+                self.phase = Phase::TrainSkillPage;
+                BotAction::Wait(300)
+            }
+            StudScreen::TrainingPlayerDetail => {
+                self.phase = Phase::TrainPlayerDetail;
+                BotAction::Wait(300)
+            }
+            StudScreen::PlayerActions => {
+                self.stall = 0;
+                // 球员动作：上×9 归位 → 下×2（技巧训练）→ A。
+                self.seq.push_n(BotAction::DpadUp, 9);
+                self.seq.push_n(BotAction::DpadDown, 2);
+                self.seq.push(BotAction::Confirm);
+                self.phase = Phase::TrainSkillPage;
+                self.seq.next().unwrap_or(BotAction::Confirm)
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn train_skill_page(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
+        match screen {
+            StudScreen::SkillItemSelect => {
+                self.phase = Phase::TrainSkillItem;
+                BotAction::Wait(300)
+            }
+            StudScreen::PlayerActions => {
+                self.phase = Phase::TrainPlayerActions;
+                BotAction::Wait(300)
+            }
+            StudScreen::SkillTraining => {
+                self.stall = 0;
+                if !self.skill_slot_empty {
+                    self.skill_slot_empty = has_empty_skill_slot(obs);
+                    if !self.skill_slot_empty {
+                        self.slot_probe_tries += 1;
+                        if self.slot_probe_tries <= 3 {
+                            // 过场帧未渲染完，重探。
+                            return BotAction::Wait(500);
+                        }
+                        // 5 个附加技巧槽都没有蓝色加号：B 退出，换下一名。
+                        self.phase = Phase::TrainSkillBackDetail;
+                        return BotAction::Back;
+                    }
+                }
+                self.phase = Phase::TrainSkillItem;
+                BotAction::Confirm
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn train_skill_item(&mut self, screen: StudScreen) -> BotAction {
+        match screen {
+            StudScreen::SkillConfirm => {
+                self.phase = Phase::TrainSkillConfirm;
+                BotAction::Wait(300)
+            }
+            StudScreen::SkillTraining => {
+                self.phase = Phase::TrainSkillPage;
+                BotAction::Wait(300)
+            }
+            StudScreen::SkillItemSelect => {
+                self.stall = 0;
+                // 选择物品：上 → 右（随机）→ A。
+                self.seq.push(BotAction::DpadUp);
+                self.seq.push(BotAction::DpadRight);
+                self.seq.push(BotAction::Confirm);
+                self.phase = Phase::TrainSkillConfirm;
+                self.seq.next().unwrap_or(BotAction::Confirm)
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn train_skill_confirm(&mut self, screen: StudScreen) -> BotAction {
+        match screen {
+            StudScreen::SkillResult => {
+                self.phase = Phase::TrainSkillResult;
+                BotAction::Wait(300)
+            }
+            StudScreen::SkillItemSelect => {
+                self.phase = Phase::TrainSkillItem;
+                BotAction::Wait(300)
+            }
+            StudScreen::SkillConfirm => {
+                self.stall = 0;
+                // 执行训练课：上移焦点 → A 确认。
+                self.seq.push(BotAction::DpadUp);
+                self.seq.push(BotAction::Confirm);
+                self.phase = Phase::TrainSkillResult;
+                self.seq.next().unwrap_or(BotAction::Confirm)
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn train_skill_result(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
+        match screen {
+            StudScreen::SkillTraining => {
+                self.phase = Phase::TrainSkillBackPage;
+                BotAction::Wait(300)
+            }
+            StudScreen::SkillConfirm => {
+                self.phase = Phase::TrainSkillConfirm;
+                BotAction::Wait(300)
+            }
+            StudScreen::SkillItemSelect => {
+                self.phase = Phase::TrainSkillItem;
+                BotAction::Wait(300)
+            }
+            StudScreen::SkillResult => {
+                if !self.skill_result_recorded {
+                    self.skill_result_recorded = true;
+                    self.skill_completed = true;
+                    let name = read_skill_result_name(obs).unwrap_or_else(|| "未知技巧".to_string());
+                    *self.skill_results.entry(name).or_insert(0) += 1;
+                }
+                self.phase = Phase::TrainSkillBackPage;
+                BotAction::Confirm
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn train_skill_back_page(&mut self, screen: StudScreen) -> BotAction {
+        match screen {
+            StudScreen::SkillTraining => {
+                self.phase = Phase::TrainSkillBackDetail;
+                BotAction::Back
+            }
+            StudScreen::SkillResult => {
+                self.phase = Phase::TrainSkillResult;
+                BotAction::Wait(300)
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn train_skill_back_detail(&mut self, screen: StudScreen) -> BotAction {
+        match screen {
+            StudScreen::TrainingPlayerDetail => {
+                self.phase = Phase::TrainSkillBackList;
+                BotAction::Back
+            }
+            StudScreen::SkillTraining => {
+                self.phase = Phase::TrainSkillBackPage;
+                BotAction::Wait(300)
+            }
+            _ => self.wait(),
+        }
+    }
+
+    fn train_skill_back_list(&mut self, screen: StudScreen) -> BotAction {
+        match screen {
+            StudScreen::TrainingPlayerDetail => {
+                self.phase = Phase::TrainSkillBackDetail;
+                BotAction::Wait(300)
+            }
+            StudScreen::SkillTraining => {
+                self.phase = Phase::TrainSkillBackPage;
+                BotAction::Wait(300)
+            }
+            StudScreen::SquadList => {
+                self.stall = 0;
+                self.player_index += 1;
+                if self.skill_completed {
+                    self.trained_runs += 1;
+                    self.consecutive_skips = 0;
+                    if self.train_remaining > 0 {
+                        self.train_remaining -= 1;
+                    }
+                } else {
+                    self.consecutive_skips += 1;
+                }
+                self.skill_completed = false;
+                if self.train_remaining <= 0 {
+                    return self.finish_training();
+                }
+                if self.list_player_count > 0 && self.player_index >= self.list_player_count {
+                    return self.finish_training();
+                }
+                if !self.list_count_exact
+                    && self.consecutive_skips >= MAX_CONSECUTIVE_SKIPS_WHEN_COUNT_UNKNOWN
+                {
+                    return self.finish_training();
+                }
+                self.phase = Phase::TrainPickPlayer;
+                BotAction::Wait(800)
+            }
+            _ => self.wait(),
+        }
+    }
+}
+
+impl Default for StudScenario {
+    fn default() -> Self {
+        Self::buy()
+    }
+}
+
+impl Scenario for StudScenario {
+    fn id(&self) -> &'static str {
+        if self.training {
+            "intlstudtrain"
+        } else {
+            "intlstudbuy"
+        }
+    }
+
+    fn reset(&mut self) {
+        let training = self.training;
+        *self = Self::new(training);
+    }
+
+    fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
+        if let Some(a) = self.seq.next() {
+            return a;
+        }
+        if self.stop_requested {
+            return BotAction::Nothing;
+        }
+        self.ensure_cfg(cfg);
+        // 熔断：流程轮数 / 同屏停滞 / 无进展。
+        self.rounds += 1;
+        if self.rounds > MAX_ROUNDS {
+            return self.abort("流程轮数超限");
+        }
+        let progress_key = (
+            self.gk_left,
+            self.outfield_left,
+            self.trained_runs,
+            self.player_index,
+            self.position_index,
+            self.training_seek_steps,
+        );
+        if progress_key != self.last_progress_key {
+            self.last_progress_key = progress_key;
+            self.no_progress_rounds = 0;
+        } else {
+            self.no_progress_rounds += 1;
+            if self.no_progress_rounds > MAX_NO_PROGRESS_ROUNDS {
+                return self.abort("流程长时间无进展");
+            }
+        }
+        let screen = classify_stud(obs);
+        if screen != self.last_screen {
+            self.last_screen = screen;
+            self.stall = 0;
+        } else {
+            self.stall += 1;
+            if self.stall > MAX_STALL {
+                return self.abort("在同一界面停留过久");
+            }
+        }
+        match self.phase {
+            Phase::BuyGoContract => self.buy_go_contract(screen, obs),
+            Phase::BuyGoNormal => self.buy_go_normal(screen, obs),
+            Phase::BuySortOpen => self.buy_sort_open(screen),
+            Phase::BuySortNavigate => self.buy_sort_navigate(screen),
+            Phase::BuySortConfirm => self.buy_sort_confirm(screen, obs),
+            Phase::BuySortClose => self.buy_sort_close(screen),
+            Phase::BuyPick => self.buy_pick(screen),
+            Phase::BuyDetail => self.buy_detail(screen),
+            Phase::BuyPayment => self.buy_payment(screen),
+            Phase::BuyAcquired => self.buy_acquired(screen),
+            Phase::BuyPostAcquire => self.buy_post_acquire(screen),
+            Phase::BuyAfterList => self.buy_after_list(screen),
+            Phase::BuyDone => BotAction::Nothing,
+            Phase::TrainGoMyTeam => self.train_go_my_team(screen, obs),
+            Phase::TrainGoPlayers => self.train_go_players(screen, obs),
+            Phase::TrainOpenAction => self.train_open_action(screen),
+            Phase::TrainOpenFilter => self.train_open_filter(screen),
+            Phase::TrainFilterReset => {
+                self.train_filter_reset(screen, cfg.stud_training.train_goalkeepers)
+            }
+            Phase::TrainFilterPosition => self.train_filter_position(screen),
+            Phase::TrainPositionSelect => self.train_position_select(screen),
+            Phase::TrainFilterTraining => self.train_filter_training(screen),
+            Phase::TrainTrainingSelect => self.train_training_select(screen, obs),
+            Phase::TrainTrainingConfirm => self.train_training_confirm(screen),
+            Phase::TrainFilterRating => self.train_filter_rating(screen),
+            Phase::TrainRatingSelect => self.train_rating_select(screen),
+            Phase::TrainFilterComplete => self.train_filter_complete(screen),
+            Phase::TrainApplied => self.train_applied(screen, obs),
+            Phase::TrainPickPlayer => self.train_pick_player(screen),
+            Phase::TrainPlayerDetail => self.train_player_detail(screen),
+            Phase::TrainPlayerActions => self.train_player_actions(screen),
+            Phase::TrainSkillPage => self.train_skill_page(screen, obs),
+            Phase::TrainSkillItem => self.train_skill_item(screen),
+            Phase::TrainSkillConfirm => self.train_skill_confirm(screen),
+            Phase::TrainSkillResult => self.train_skill_result(screen, obs),
+            Phase::TrainSkillBackPage => self.train_skill_back_page(screen),
+            Phase::TrainSkillBackDetail => self.train_skill_back_detail(screen),
+            Phase::TrainSkillBackList => self.train_skill_back_list(screen),
+            Phase::TrainStopped => BotAction::Nothing,
+        }
+    }
+}

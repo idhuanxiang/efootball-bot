@@ -1,0 +1,490 @@
+//! 场景注册表 + 场景间共享的纯判定 helpers。
+//!
+//! 对应 C# `Core/Bot/Modules/BotModuleCatalog`（注册表唯一来源）与共享层
+//! `Core/Bot/Match/MatchBrain.Classify` 的 OCR/YOLO 子集：
+//! - 注册表：`all_scenarios()` 按 C# 注册表顺序造出五个场景；`MODULES`
+//!   是同一份清单的元数据（id / 显示名 / 摘要 / 是否可接力），
+//!   与 C# `BotModuleDescriptor` 同口径；
+//! - 共享分类：`classify_menu` 是 `MatchBrain.Classify` 的纯 OCR+YOLO
+//!   移植（像素探针——角区/亮度/草地绿占比——不在 `Observation` 里，
+//!   见 [`MenuScreen`] 上的说明），供我的联赛/周活动/AI 天梯三个
+//!   场景共用；场景之间不互相引用（`ARCH-SCENARIO-CROSS` 同款约束）。
+//!
+//! 动作序列：`Scenario::step` 每节拍只返回一个 `BotAction`，而 C#
+//! 场景常在一轮里连发多个方向键 + 确认（如盲归位 左×4+上×6+A）。
+//! [`Seq`] 是各场景私有的待发动作队列：`step` 先排空队列（每调一次
+//! 发一个），再做新决策；多键序列的键序与 C# 完全一致，只是被引擎
+//! 的 200ms 节拍摊开执行。
+//!
+//! 引擎侧约定（`BotAction` 里没有这些动作，见各场景结构体的文档）：
+//! - 停止：引擎每轮后读场景的 `should_stop()`；
+//! - 重启游戏（只打关键比赛跳过普通比赛）：引擎读
+//!   `MyLeagueScenario::take_restart_request()`，执行完回调
+//!   `on_restarted(success)`；
+//! - 接力：引擎读 `WeeklyScenario::take_handoff()` 拿目标模块 id；
+//! - 场次停止（`StopAfterMatches` / `StopAfterKeyMatches`）：场次记账
+//!   只走引擎，场景只提供 `check_match_stop(...)` 纯判定，引擎在每场
+//!   结束后调一次。
+
+pub mod ai_ladder;
+pub mod my_league;
+pub mod stud;
+pub mod weekly;
+
+pub use ai_ladder::AiLadderScenario;
+pub use my_league::MyLeagueScenario;
+pub use stud::StudScenario;
+pub use weekly::WeeklyScenario;
+
+use std::collections::VecDeque;
+
+use crate::{BotAction, Detect, Observation, Scenario, Word};
+
+/// 一个挂机模块的注册表元数据（与 C# `BotModuleDescriptor` 同口径）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModuleInfo {
+    /// 模块 id（与 C# `ModuleIds` 常量同名）。
+    pub id: &'static str,
+    /// GUI 里的显示名。
+    pub display_name: &'static str,
+    /// 摘要。
+    pub summary: &'static str,
+    /// 是否可作为周活动刷完后的接力目标。
+    pub handoff_eligible: bool,
+}
+
+/// 注册表（顺序 = C# `BotModuleCatalog.Registry` 里 GUI 的模块顺序）。
+/// 本文件只含本次 M2 任务的五个场景；C# 注册表里其余条目
+/// （满级换人测试 `intlswaptest`、手动采样 `intlmanualsample`、
+/// 赛前设置工具 `intlprematch`）不在本次移植范围，不在此列。
+pub const MODULES: &[ModuleInfo] = &[
+    ModuleInfo {
+        id: "intl",
+        display_name: "我的联赛",
+        summary: "我的联赛：道具核验/难度选择/开赛/满级换人巡检",
+        handoff_eligible: true,
+    },
+    ModuleInfo {
+        id: "intlweekly",
+        display_name: "周活动",
+        summary: "周活动：活动列表/介绍页/挑战清单/阵容挑战(Team Effort)/赛后活动地图",
+        handoff_eligible: false,
+    },
+    ModuleInfo {
+        id: "intlladder",
+        display_name: "AI天梯联赛",
+        summary: "AI 天梯联赛：组别主页→比赛循环",
+        handoff_eligible: true,
+    },
+    ModuleInfo {
+        id: "intlstudbuy",
+        display_name: "种马购买",
+        summary: "种马购买：合同页筛选/购买/到手确认",
+        handoff_eligible: false,
+    },
+    ModuleInfo {
+        id: "intlstudtrain",
+        display_name: "种马培训",
+        summary: "种马培训：筛选 + 技巧训练",
+        handoff_eligible: false,
+    },
+];
+
+/// 全部挂机场景（不含工具页），按注册表顺序。
+/// 对应 C# `BotModuleCatalog.Scenarios`；场景只许在这里 `new`
+///（`ARCH-SCENARIO-CREATE` 同款约束）。
+#[must_use]
+pub fn all_scenarios() -> Vec<Box<dyn Scenario>> {
+    vec![
+        Box::new(MyLeagueScenario::new()),
+        Box::new(WeeklyScenario::new()),
+        Box::new(AiLadderScenario::new()),
+        Box::new(StudScenario::buy()),
+        Box::new(StudScenario::train()),
+    ]
+}
+
+/// 按 id 找模块元数据；未注册返回 `None`（C# `Find` 同款：不抛异常）。
+#[must_use]
+pub fn find_module(id: &str) -> Option<&'static ModuleInfo> {
+    MODULES.iter().find(|m| m.id == id)
+}
+
+/// id 是否是已注册的挂机场景。
+#[must_use]
+pub fn is_scenario_mode(id: &str) -> bool {
+    find_module(id).is_some()
+}
+
+// ---------------------------------------------------------------------------
+// 词几何 / 按钮探针（OCR+YOLO 子集）
+// ---------------------------------------------------------------------------
+
+/// 词中心 x（归一化）。
+#[must_use]
+pub fn cx(w: &Word) -> f32 {
+    w.x + w.w / 2.0
+}
+
+/// 词中心 y（归一化）。
+#[must_use]
+pub fn cy(w: &Word) -> f32 {
+    w.y + w.h / 2.0
+}
+
+/// 检测框中心 x（归一化；`Detect` 的 x/y 是左上角）。
+#[must_use]
+pub fn dcx(d: &Detect) -> f32 {
+    d.x + d.w / 2.0
+}
+
+/// 检测框中心 y（归一化；`Detect` 的 x/y 是左上角）。
+#[must_use]
+pub fn dcy(d: &Detect) -> f32 {
+    d.y + d.h / 2.0
+}
+
+/// 去空格后的词文本（与 C# `NormText` 同语义）。
+#[must_use]
+pub fn norm(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// 词文本（去空格）是否包含 `needle`。
+#[must_use]
+pub fn word_contains(w: &Word, needle: &str) -> bool {
+    norm(&w.text).contains(needle)
+}
+
+/// 某 YOLO 类别的检出数（`score >= 0.45`，与 C# `MatchBrain.MinScore` 同值）。
+/// 类别 id 见 `v2_vision::YOLO_CLASSES`：0 player_card，1 btn_back，
+/// 2 btn_confirm，3 coin_bar，4 main_menu，5 item_row，
+/// 6 skill_slot_empty，7 sort_arrow_up，8 sort_arrow_down。
+#[must_use]
+pub fn count_detect(obs: &Observation, class_id: i32) -> usize {
+    obs.detects
+        .iter()
+        .filter(|d| d.c == class_id && d.s >= 0.45)
+        .count()
+}
+
+/// 屏幕中部（`cy < 0.85`）是否有确认按钮：OCR 的 `OK` 整词
+///（`0K` 归一为 `OK`，C# `HasOkButton` 同款）或 YOLO `btn_confirm`。
+/// 底栏「B 返回」蓝框会被 YOLO 判 `btn_confirm`，故限 `cy < 0.85`。
+#[must_use]
+pub fn has_ok_button(obs: &Observation) -> bool {
+    let ocr_ok = obs.words.iter().any(|w| {
+        cy(w) < 0.85 && norm(&w.text).replace('0', "O").eq_ignore_ascii_case("OK")
+    });
+    let yolo_ok = obs
+        .detects
+        .iter()
+        .any(|d| d.c == 2 && d.s >= 0.45 && dcy(d) < 0.85);
+    ocr_ok || yolo_ok
+}
+
+/// 仅 OCR 的 `OK` 整词（`cy < 0.85`），不含 YOLO 证据。
+/// 用于周活动/种马里「标题漏读时靠副标题 + OK 兜底」的判定。
+#[must_use]
+pub fn has_ocr_ok_button(obs: &Observation) -> bool {
+    obs.words.iter().any(|w| {
+        cy(w) < 0.85 && norm(&w.text).replace('0', "O").eq_ignore_ascii_case("OK")
+    })
+}
+
+/// 左上比分板时钟词（`HasScoreboard` 的 OCR 部分）：左上区
+///（`cx < 0.45`，`cy < 0.25`）含冒号的数字词，如 `38:28`。
+#[must_use]
+pub fn has_scoreboard_clock(obs: &Observation) -> bool {
+    obs.words.iter().any(|w| {
+        if cx(w) >= 0.45 || cy(w) >= 0.25 {
+            return false;
+        }
+        let t = norm(&w.text);
+        let mut parts = t.split(':');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(a), Some(b), None) => {
+                !a.is_empty()
+                    && !b.is_empty()
+                    && a.chars().all(|c| c.is_ascii_digit())
+                    && b.chars().all(|c| c.is_ascii_digit())
+            }
+            _ => false,
+        }
+    })
+}
+
+/// 难度名（与游戏内「选择赛事等级」一一对应，顺序 = 列表行序第 1~7 行）。
+/// 对应 C# `MatchBrain.Difficulties`。
+pub const DIFFICULTIES: [&str; 7] =
+    ["新手", "业余", "标准", "职业", "顶尖球员", "超级球星", "传奇"];
+
+/// 在一帧 OCR 里找出读到的难度名（按 y 排序，与 C# `DetectDifficultyOptions` 同款）。
+#[must_use]
+pub fn detect_difficulty_options(obs: &Observation) -> Vec<String> {
+    let mut found: Vec<(f32, String)> = Vec::new();
+    for name in DIFFICULTIES {
+        if let Some(w) = obs.words.iter().find(|w| word_contains(w, name)) {
+            found.push((cy(w), name.to_string()));
+        }
+    }
+    found.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    found.into_iter().map(|(_, n)| n).collect()
+}
+
+/// 磁贴行里目标磁贴的槽位（0 起）：把候选磁贴词按中心 x 排序，
+/// 目标在第几格就返回几。OCR 读不全/目标不在行里返回 `None`
+///（调用方回退固定扫描，绝不瞎猜）。
+/// 对应 C# `HubTileLocator.FindTileOffset` 的 OCR 部分。
+#[must_use]
+pub fn find_tile_offset(obs: &Observation, target: &str, tiles: &[&str]) -> Option<usize> {
+    let mut slots: Vec<(f32, &str)> = Vec::new();
+    for w in &obs.words {
+        let t = norm(&w.text);
+        for tile in tiles {
+            if t.contains(tile) && !slots.iter().any(|(_, s)| *s == *tile) {
+                slots.push((cx(w), tile));
+            }
+        }
+    }
+    slots.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    slots.iter().position(|(_, s)| *s == target)
+}
+
+// ---------------------------------------------------------------------------
+// 通用菜单界面分类（MatchBrain.Classify 的 OCR+YOLO 子集）
+// ---------------------------------------------------------------------------
+
+/// 通用菜单/比赛界面（`MatchBrain.Classify` 的子集）。
+///
+/// 移植口径：只用 OCR 词 + YOLO 框。C# 原版还用的像素探针
+///（角区内容 `CornerHasContent`、亮度 `IsMostlyLightPage`、草地绿占比
+///`LooksLikePitch`、蓝勾/白框亮度）需要原始帧像素，`Observation`
+///里没有，故这里不做：角区兜底 `InMatch`、草地帧守卫、焦点白框检测
+///均未移植，见各场景文件的遗留说明。分类顺序与 C# 原版一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuScreen {
+    /// 认不出（加载帧/过场/新版改版页）。
+    Unknown,
+    /// 游戏主菜单。
+    MainMenu,
+    /// 比赛页磁贴行。
+    MatchHub,
+    /// 我的联赛主页（或其它含「前往比赛」的联赛类主页）。
+    LeaguePage,
+    /// 我的联赛首发站位页。
+    LeagueSquadPage,
+    /// 我的联赛说明页。
+    LeagueInfoPage,
+    /// 兑换积分页。
+    PointsPage,
+    /// 物品列表页。
+    ItemList,
+    /// 购买确认弹窗。
+    PurchaseDialog,
+    /// 关键比赛预告弹窗。
+    KeyMatchDialog,
+    /// 难度选择页。
+    DifficultyPage,
+    /// 比赛起始页。
+    MatchStartPage,
+    /// 比赛中。
+    InMatch,
+    /// 比赛暂停菜单。
+    MatchPause,
+    /// 全场结束。
+    FullTime,
+    /// 通用确认弹窗（下一步/确认/OK/比赛回放…）。
+    HasConfirm,
+    /// 标题画面（eFootball 品牌页）。
+    TitleScreen,
+    /// 付款确认弹窗。
+    PaymentConfirm,
+}
+
+/// 通用菜单界面分类（纯函数，可单测）。
+#[must_use]
+pub fn classify_menu(obs: &Observation) -> MenuScreen {
+    // 难度选择页置顶：该页盖在联赛主页上，不先判会被 LeaguePage 抢走。
+    if obs
+        .words
+        .iter()
+        .any(|w| cy(w) < 0.15 && word_contains(w, "选择赛事等级"))
+    {
+        return MenuScreen::DifficultyPage;
+    }
+    // 关键比赛弹窗：含「关键比赛」/「重要比赛」+ OK。
+    if (obs.contains_joined("关键比赛") || obs.contains_joined("重要比赛"))
+        && has_ok_button(obs)
+    {
+        return MenuScreen::KeyMatchDialog;
+    }
+    // 首发站位页：侧栏 + 右侧「整体实力」，无「前往比赛」。
+    if !obs.contains_joined("前往比赛")
+        && !obs.contains_joined("下个赛季")
+        && (obs.contains_joined("替补球员") || obs.contains_joined("自动配置球员"))
+        && obs.contains_joined("整体实力")
+    {
+        return MenuScreen::LeagueSquadPage;
+    }
+    // 比赛起始页：球场 + 底栏推进词 / 设置+球场 + 底栏词。
+    let stadium = obs.contains_joined("球场")
+        || obs.contains_joined("Stadium")
+        || obs.contains_joined("体育场");
+    let bottom_next = obs
+        .words
+        .iter()
+        .any(|w| cy(w) > 0.80 && word_contains(w, "下一步"));
+    let bottom_word = obs.words.iter().any(|w| cy(w) > 0.78);
+    if stadium
+        && (bottom_next
+            || (!obs.contains_joined("取消")
+                && !obs.contains_joined("关闭")
+                && obs.contains_joined("设置")
+                && bottom_word))
+    {
+        return MenuScreen::MatchStartPage;
+    }
+    // 暖身/替补名单形态的起始页：替补/首发名单 + 前往比赛。
+    if !obs.contains_joined("整体实力")
+        && !obs.contains_joined("赛程表")
+        && !obs.contains_joined("活动设置")
+        && ((obs.contains_joined("替补球员")
+            || obs.contains_joined("首发球员")
+            || obs.contains_joined("首发阵容"))
+            && obs.contains_joined("前往比赛"))
+    {
+        return MenuScreen::MatchStartPage;
+    }
+    // 付款确认弹窗（最先判：底下抽取页含「取消」，落 HasConfirm 会误操作）。
+    if obs.contains_joined("付款确认") {
+        return MenuScreen::PaymentConfirm;
+    }
+    // 全场结束：顶部「全场」或终场标题词；「比赛历史」页里的终场比分不算。
+    if !obs.contains_joined("比赛历史")
+        && obs.words.iter().any(|w| {
+            (cy(w) < 0.35 && word_contains(w, "全场"))
+                || (cy(w) < 0.45
+                    && (word_contains(w, "比赛结束")
+                        || word_contains(w, "终场")
+                        || word_contains(w, "赛事结束")
+                        || norm(&w.text).to_ascii_uppercase().contains("MATCHEND")
+                        || norm(&w.text).to_ascii_uppercase().contains("FULLTIME")))
+        })
+    {
+        return MenuScreen::FullTime;
+    }
+    // 比赛暂停菜单：「跳过比赛」+ 左列词。
+    if obs.contains_joined("跳过比赛")
+        && (obs.contains_joined("比赛回放")
+            || obs.contains_joined("重新开始")
+            || obs.contains_joined("放弃"))
+    {
+        return MenuScreen::MatchPause;
+    }
+    // 购买确认弹窗。
+    if obs.contains_joined("覆盖目前的物品")
+        || obs.contains_joined("要覆盖")
+        || (obs.contains_joined("取消")
+            && (obs.contains_joined("使用物品") || obs.contains_joined("消耗我的联赛积分")))
+    {
+        return MenuScreen::PurchaseDialog;
+    }
+    // 主菜单：YOLO main_menu。
+    if count_detect(obs, 4) >= 1 {
+        return MenuScreen::MainMenu;
+    }
+    // 物品列表：item_row ≥ 2 + btn_back ≥ 1。
+    if count_detect(obs, 5) >= 2 && count_detect(obs, 1) >= 1 {
+        return MenuScreen::ItemList;
+    }
+    // 通用确认弹窗：确认按钮 + 推进词，或回放类词。
+    let popup_words = obs.contains_any(&[
+        "取消", "关闭", "确定", "确认", "下一步", "今天的进球", "比赛回放",
+    ]);
+    if (count_detect(obs, 2) >= 1 && popup_words)
+        || obs.contains_joined("今天的进球")
+        || obs.contains_joined("比赛回放")
+    {
+        return MenuScreen::HasConfirm;
+    }
+    // 标题画面：品牌词 + 词数少（加载/品牌过场）。
+    if obs.word_count() <= 8
+        && obs
+            .words
+            .iter()
+            .any(|w| norm(&w.text).to_ascii_lowercase().contains("efootball"))
+    {
+        return MenuScreen::TitleScreen;
+    }
+    // 比赛中：左上比分板时钟，或半场词。
+    if has_scoreboard_clock(obs)
+        || obs.contains_any(&["上半场", "下半场", "加时赛", "点球大战"])
+    {
+        return MenuScreen::InMatch;
+    }
+    // 兑换积分页。
+    if (obs.contains_joined("兑换积分") || obs.contains_joined("我的联赛积分"))
+        && obs.contains_joined("租借球员")
+    {
+        return MenuScreen::PointsPage;
+    }
+    // 我的联赛说明页。
+    if obs.contains_joined("联赛介绍") {
+        return MenuScreen::LeagueInfoPage;
+    }
+    // 比赛页磁贴行：顶部含「比赛」的标题行 + 磁贴词，且无「前往比赛」。
+    let hub_title = obs
+        .words
+        .iter()
+        .any(|w| cy(w) < 0.25 && word_contains(w, "比赛"));
+    let hub_tile = obs.contains_any(&["锦标赛", "自定义", "活动", "我的联赛", "友谊", "联赛"]);
+    if hub_title && hub_tile && !obs.contains_joined("前往比赛") {
+        return MenuScreen::MatchHub;
+    }
+    // 联赛主页。
+    if obs.contains_joined("前往比赛") || obs.contains_joined("下个赛季") {
+        return MenuScreen::LeaguePage;
+    }
+    // 兜底：有返回键且不是其它模块页 → 联赛类页面。
+    if count_detect(obs, 1) >= 1
+        && !obs.contains_any(&["对阵AI", "对阵玩家", "特殊球员名单", "组合包"])
+    {
+        return MenuScreen::LeaguePage;
+    }
+    MenuScreen::Unknown
+}
+
+// ---------------------------------------------------------------------------
+// 待发动作队列
+// ---------------------------------------------------------------------------
+
+/// 待发动作队列：C# 一轮里连发的方向键序列在这里排队，
+/// `step` 每节拍发一个（见模块文档）。
+#[derive(Debug, Default)]
+pub(crate) struct Seq {
+    q: VecDeque<BotAction>,
+}
+
+impl Seq {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn push(&mut self, a: BotAction) {
+        self.q.push_back(a);
+    }
+
+    /// 同一个动作连发 `n` 次（对应 C# `DpadRepeat`）。
+    pub(crate) fn push_n(&mut self, a: BotAction, n: usize) {
+        for _ in 0..n {
+            self.q.push_back(a);
+        }
+    }
+
+    /// 下一个待发动作；队空返回 `None`。
+    pub(crate) fn next(&mut self) -> Option<BotAction> {
+        self.q.pop_front()
+    }
+
+}

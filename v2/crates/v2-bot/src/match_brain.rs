@@ -1,0 +1,1909 @@
+//! MatchBrain：C# `MatchBrain`（Decide / Classify / Types + TrainingFrames）的 Rust 移植。
+//!
+//! 参考基线：main 分支 v1.2.3（`7528fe8`），含 668de24 的回放/过场快跳 fix。
+//! 只读参考，不合并 main。
+//!
+//! # 移植口径
+//!
+//! - `decide()` 每 200ms 被引擎调一次；`screen_streak` 是“连续同页帧数”，首见为 0。
+//! - 比赛上下文（`in_match_recently`）与掉线重登窗口用 `Instant` 按真实毫秒算
+//!   （90s / 100s，与 C# `MatchShared::MatchContext` / `LoginRecovery` 同口径），
+//!   不用 tick 计数近似；水印宽限仍按 C# 的轮数（`WATERMARK_WAIT_GRACE_STREAK`）。
+//! - C# 的 `MatchAction{Kind, WaitMs}` 在 Rust 契约里只剩一个 `BotAction`：
+//!   按 A 的分支返回 `BotAction::Confirm`（拍间等待由引擎的 200ms 节拍负责）；
+//!   纯等待的分支原样返回 `BotAction::Wait(ms)`，毫秒数与 C# 一致。
+//! - C# 里一个动作内做完的多步序列（上移+A、下→右→A、主菜单下×2→左×6→A、
+//!   上→A→B 换招）在 Rust 里拆成内部动作队列，按 200ms 一拍依次发出；
+//!   页面变了就丢弃队列。
+//!
+//! # 已知缺口（Observation 里没有的输入）
+//!
+//! - **像素**：`Observation` 只有 OCR 词 + YOLO 检测 + `mostly_black`，没有帧像素，
+//!   所以 `ScreenProbe` 的四条像素探针（右下蓝推进键、草地绿、右上角内容、
+//!   整幅亮色）与“跳过比赛”横幅的绿勾核验都跑不了：
+//!   - `skip_ready` 只按词证据（“跳过比赛”+ 非挑战 toast），与 C# `frame == null`
+//!     分支同义；绿草皮像素 alone 永远触发不了它（2026-12 fix 的核心安全边界）。
+//!   - `classify()` 默认三项像素探针全为 false；引擎拿到像素后再走
+//!     [`MatchBrain::classify_with_probes`] / [`MatchBrain::decide_with_probes`]。
+//! - **PopupBrain**：还没落地。`HasConfirm` 里多按钮弹窗（btn_confirm ≥ 2）
+//!   返回 `BotAction::Nothing` 交给 PopupBrain；取消类单按钮弹窗先按 C# 旧规则
+//!   上移+A（`ConfirmRepositionRounds` 轮未变改直接 A），高光方向等 PopupBrain
+//!   落地后再接。
+//! - **标题画面宽限**（`MatchShared::TitleGrace`，30s/90s）：属于场景/引擎层，
+//!   不在 MatchBrain 内；`TitleScreen` 在此直接返回 `PressX`，引擎层必须先过宽限。
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use crate::{BotAction, Observation, Word};
+
+/// 状态判定 / 点击目标的最低检测置信度（C# `MinScore`，默认 0.45）。
+pub const MIN_SCORE: f32 = 0.45;
+/// 同一界面连续该轮数后操作退避放慢（C# `StuckStreak`）。
+pub const STUCK_STREAK: u32 = 8;
+/// 导航类界面连续该轮数仍无进展时升级为周期性 B 逃生（C# `NavEscapeStreak`）。
+pub const NAV_ESCAPE_STREAK: u32 = 20;
+/// B 逃生连续失败这么多次后升级为“上 → A → B”换招（C# `BackFailEscalations`）。
+pub const BACK_FAIL_ESCALATIONS: u32 = 3;
+/// HasConfirm 弹窗连续该轮数仍无进展时周期性 B 逃生（C# `ConfirmEscapeStreak`）。
+pub const CONFIRM_ESCAPE_STREAK: u32 = 30;
+/// 无特征界面（非比赛上下文）连续该轮数后 B 逃生（C# `UnknownEscapeStreak`）。
+pub const UNKNOWN_ESCAPE_STREAK: u32 = 6;
+/// 高光挪格连续该轮数画面仍不变 → 改用直接 A（C# `ConfirmRepositionRounds`）。
+pub const CONFIRM_REPOSITION_ROUNDS: u32 = 2;
+/// 水印页最多只等这么多轮再不按键地干等（C# `WatermarkWaitGraceStreak`）。
+pub const WATERMARK_WAIT_GRACE_STREAK: u32 = 20;
+/// 认不出的界面连续该轮数后按一次 A 试探（C# `UnknownProbeAStreak`）。
+pub const UNKNOWN_PROBE_A_STREAK: u32 = 3;
+/// 标题页前几轮走“下→右→A”登录序列的轮数上限（C# `BootLoginNavRounds`）。
+pub const BOOT_LOGIN_NAV_ROUNDS: u32 = 3;
+/// 比赛上下文中的无特征逃生轮数（C# `UnknownEscapeStreakInMatch`）。
+pub const UNKNOWN_ESCAPE_STREAK_IN_MATCH: u32 = 30;
+/// 比赛上下文里“认不出但确实有字”的画面按过场快按 A 的词数上限
+/// （C# `UnknownCutsceneMaxWords`，668de24 由 5 放宽到 12）。
+pub const UNKNOWN_CUTSCENE_MAX_WORDS: usize = 12;
+/// 比赛中超时逃生轮数（C# `InMatchEscapeStreak`，约 30 分钟）。
+pub const IN_MATCH_ESCAPE_STREAK: u32 = 300;
+/// 比赛上下文窗口：最近 90s 见过比赛画面或起始页（C# `MatchShared::MatchContext`）。
+pub const MATCH_CONTEXT_WINDOW: Duration = Duration::from_secs(90);
+/// 掉线重登窗口：最近 100s 见过标题页或未登录页（C# `MatchShared::LoginRecovery`）。
+pub const LOGIN_RECOVERY_WINDOW: Duration = Duration::from_secs(100);
+
+/// 难度选项（C# `Difficulties`，顺序 = 列表行序）。
+pub const DIFFICULTIES: [&str; 7] = ["新手", "业余", "标准", "职业", "顶尖球员", "超级球星", "传奇"];
+
+/// 底部推进键词表（C# `PushWords`）。
+pub const PUSH_WORDS: [&str; 24] = [
+    "下一步", "下一步骤", "点击继续", "继续比赛", "继续", "确认", "确定", "开始比赛", "开赛", "开始",
+    "进入比赛", "进入", "前往比赛", "前往", "领取", "接受", "跳过", "NEXT", "START", "CONTINUE",
+    "CONFIRM", "PLAY", "ENTER", "SKIP",
+];
+
+/// 比赛中覆盖层上的推进键（C# `InMatchPushWords`）。
+const IN_MATCH_PUSH_WORDS: [&str; 7] =
+    ["下一步", "下一步骤", "继续比赛", "继续", "确认", "确定", "领取"];
+
+/// 水印 / 版本号片段（C# `InputLivenessProbe::WatermarkFragments`）。
+const WATERMARK_FRAGMENTS: [&str; 9] = [
+    "实况足球", "efootball", "proevolutionsoccer", "pes", "konami", "football", "online", "手游",
+    "版本",
+];
+
+/// YOLO 类别 id（`v2_vision::YOLO_CLASSES` 的下标；见 `yolo_class_ids_match` 测试）。
+const CLASS_BTN_BACK: i32 = 1;
+const CLASS_BTN_CONFIRM: i32 = 2;
+const CLASS_MAIN_MENU: i32 = 4;
+const CLASS_ITEM_ROW: i32 = 5;
+
+/// 界面类型（C# `MatchScreen` + 两个 Rust 侧细分：`Watermark` / `Black`）。
+///
+/// C# 里水印页与黑屏都判 `Unknown`，由 `Decide` 的 Unknown 分支内部分流；
+/// Rust 在 `classify` 里就把它们拆出来，让 `decide` 的分支更直观，判定顺序与
+/// C# 完全一致（水印 / 黑屏只在其它规则都不命中、即本应判 `Unknown` 时才认）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PageKind {
+    /// 无特征界面（过场 / 加载等）。
+    Unknown,
+    /// 游戏主菜单。
+    MainMenu,
+    /// 比赛页。
+    MatchHub,
+    /// 物品列表页。
+    ItemList,
+    /// 存在确定 / 下一步按钮的页面（弹窗、比赛日结果等）。
+    HasConfirm,
+    /// 我的联赛内部页面。
+    LeaguePage,
+    /// 比赛进行中。绝不按 B——B 在比赛中是铲球键。
+    InMatch,
+    /// 全场结束。
+    FullTime,
+    /// 我的联赛积分页。
+    PointsPage,
+    /// 物品使用（购买）确认弹窗。
+    PurchaseDialog,
+    /// 选择赛事等级页（难度选择）。
+    DifficultyPage,
+    /// 我的联赛·首发站位页。
+    LeagueSquadPage,
+    /// 关键比赛弹窗。
+    KeyMatchDialog,
+    /// 比赛起始页。
+    MatchStartPage,
+    /// 游戏启动标题画面。
+    TitleScreen,
+    /// 「我的联赛」说明页（整幅白底文档）。
+    LeagueInfoPage,
+    /// 比赛内暂停菜单。
+    MatchPause,
+    /// eFootball 2027 启动标题页。
+    BootSplash,
+    /// 抽取界面。
+    GachaPage,
+    /// 付款确认弹窗。
+    PaymentConfirmDialog,
+    /// 未登录页。
+    NotLoggedIn,
+    /// 登录后公告白页。
+    AnnouncementPage,
+    /// 「比赛历史」页。
+    MatchHistory,
+    /// New Playing Style 活动奖励网格页。
+    CampaignGridPage,
+    /// 只有水印（游戏名 / 版本号）的加载页。
+    Watermark,
+    /// 0 词且基本全黑（捕获黑屏 / 驱动异常）。
+    Black,
+}
+
+impl PageKind {
+    /// 界面中文名（C# `MatchScreenNames::Describe`）。
+    #[must_use]
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Unknown => "识别中",
+            Self::MainMenu => "主菜单",
+            Self::MatchHub => "比赛页",
+            Self::ItemList => "物品列表",
+            Self::HasConfirm => "确认/下一步页",
+            Self::LeaguePage => "联赛主页",
+            Self::InMatch => "比赛中",
+            Self::FullTime => "全场结束",
+            Self::PointsPage => "积分页",
+            Self::PurchaseDialog => "购买确认弹窗",
+            Self::DifficultyPage => "难度选择页",
+            Self::LeagueSquadPage => "首发站位页",
+            Self::KeyMatchDialog => "关键比赛弹窗",
+            Self::MatchStartPage => "开赛确认页",
+            Self::TitleScreen => "启动标题页",
+            Self::LeagueInfoPage => "联赛说明页",
+            Self::MatchPause => "比赛暂停菜单",
+            Self::BootSplash => "登录标题页",
+            Self::GachaPage => "抽卡页",
+            Self::PaymentConfirmDialog => "付款确认弹窗",
+            Self::NotLoggedIn => "未登录页",
+            Self::AnnouncementPage => "登录公告页",
+            Self::MatchHistory => "比赛历史页",
+            Self::CampaignGridPage => "活动奖励页",
+            Self::Watermark => "水印加载页",
+            Self::Black => "黑屏",
+        }
+    }
+}
+
+/// `classify` / `decide` 的像素探针输入（`Observation` 里没有像素时全为 false）。
+///
+/// 由引擎在有帧像素时填：`top_right_has_content` = 右上角 AI 徽标区有内容
+/// （`ScreenProbe::CornerHasContent`），`pitch_like` = 画面还是球场
+/// （`ScreenProbe::LooksLikePitch`），`mostly_light_page` = 中央大面积亮色
+/// （`ScreenProbe::IsMostlyLightPage`，说明页特征）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScreenProbes {
+    /// 右上角（AI 徽标区）有画面内容。
+    pub top_right_has_content: bool,
+    /// 画面还是球场（草地）。
+    pub pitch_like: bool,
+    /// 中央区域大面积亮色（白底说明页）。
+    pub mostly_light_page: bool,
+}
+
+/// 共享决策大脑（C# `MatchBrain` 的 Rust 版，有状态：流程记忆 + 连续轮数 + 动作队列）。
+#[derive(Debug)]
+pub struct MatchBrain {
+    /// 上一拍的界面。
+    last_page: Option<PageKind>,
+    /// 连续同界面帧数（首见为 0，对应 C# `screenStreak`）。
+    screen_streak: u32,
+    /// 最近一次见到 `InMatch` 的时刻。
+    last_in_match_at: Option<Instant>,
+    /// 最近一次见到 `MatchStartPage` 的时刻。
+    last_match_start_at: Option<Instant>,
+    /// 最近一次见到 `BootSplash` 的时刻。
+    last_boot_splash_at: Option<Instant>,
+    /// 最近一次见到 `NotLoggedIn` 的时刻。
+    last_not_logged_in_at: Option<Instant>,
+    /// 是否允许“跳过比赛”全链路（C# `allowMatchSkip`，默认开）。
+    allow_match_skip: bool,
+    /// 待发出的多步动作序列（上移+A / 下→右→A / 下×2→左×6→A / 上→A→B）。
+    queue: VecDeque<BotAction>,
+    /// 队列所属的界面；页面变了就丢弃队列。
+    queue_ctx: Option<PageKind>,
+}
+
+impl Default for MatchBrain {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MatchBrain {
+    /// 新建一个大脑（`allow_match_skip` 默认开）。
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            last_page: None,
+            screen_streak: 0,
+            last_in_match_at: None,
+            last_match_start_at: None,
+            last_boot_splash_at: None,
+            last_not_logged_in_at: None,
+            allow_match_skip: true,
+            queue: VecDeque::new(),
+            queue_ctx: None,
+        }
+    }
+
+    /// 复位全部内部状态（流程记忆、连续轮数、动作队列）。
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// 开关“跳过比赛”全链路（C# `allowMatchSkip` 的安全阀，默认开）。
+    pub fn set_allow_match_skip(&mut self, allow: bool) {
+        self.allow_match_skip = allow;
+    }
+
+    /// 当前是否允许“跳过比赛”全链路。
+    #[must_use]
+    pub fn allow_match_skip(&self) -> bool {
+        self.allow_match_skip
+    }
+
+    /// 最近 90s 内是否见过比赛画面或起始页（C# `MatchShared::MatchContext`）。
+    #[must_use]
+    pub fn in_match_recently(&self) -> bool {
+        let now = Instant::now();
+        self.last_in_match_at
+            .is_some_and(|t| now.duration_since(t) <= MATCH_CONTEXT_WINDOW)
+            || self
+                .last_match_start_at
+                .is_some_and(|t| now.duration_since(t) <= MATCH_CONTEXT_WINDOW)
+    }
+
+    /// 最近 100s 内是否见过标题页或未登录页（C# `MatchShared::LoginRecovery`）。
+    #[must_use]
+    pub fn login_recovery(&self) -> bool {
+        let now = Instant::now();
+        self.last_boot_splash_at
+            .is_some_and(|t| now.duration_since(t) <= LOGIN_RECOVERY_WINDOW)
+            || self
+                .last_not_logged_in_at
+                .is_some_and(|t| now.duration_since(t) <= LOGIN_RECOVERY_WINDOW)
+    }
+
+    /// 当前连续同界面帧数（首见为 0）。
+    #[must_use]
+    pub fn screen_streak(&self) -> u32 {
+        self.screen_streak
+    }
+
+    /// 上一拍的界面（还没有为 `None`）。
+    #[must_use]
+    pub fn last_page(&self) -> Option<PageKind> {
+        self.last_page
+    }
+}
+
+impl MatchBrain {
+    /// 界面分类（C# `MatchBrain::Classify`，像素探针全按 false）。
+    ///
+    /// 分类顺序与 C# 一致（弹窗先于比赛、终场先于比赛、掉线链先于菜单）。
+    /// 角区兜底（右上角有内容 → `InMatch`）用内部流程记忆门控：最近 90s 没见过
+    /// 比赛才不开这条兜底，与 C# 引擎层传 `MatchContext` 同义。
+    #[must_use]
+    pub fn classify(&self, obs: &Observation) -> PageKind {
+        self.classify_with_probes(obs, &ScreenProbes::default())
+    }
+
+    /// 界面分类（带像素探针输入）。
+    #[must_use]
+    pub fn classify_with_probes(&self, obs: &Observation, probes: &ScreenProbes) -> PageKind {
+        let lines = text_lines(obs);
+        let count = |class: i32| count_class(obs, class);
+
+        // 难度选择页标题置顶：覆盖在联赛主页上，不先判会被 LeaguePage 抢走。
+        if lines
+            .iter()
+            .any(|l| l.center_y < 0.15 && l.text.contains("选择赛事等级"))
+        {
+            return PageKind::DifficultyPage;
+        }
+        // 关键比赛弹窗：必须先于 MatchHub 兜底。
+        if (contains(obs, "关键比赛") || contains(obs, "重要比赛")) && has_ok_button(obs) {
+            return PageKind::KeyMatchDialog;
+        }
+        // 我的联赛·首发站位页：先于 btn_confirm / LeaguePage 兜底。
+        if !contains(obs, "前往比赛")
+            && !contains(obs, "下个赛季")
+            && (contains(obs, "替补球员") || contains(obs, "自动配置球员"))
+            && contains(obs, "整体实力")
+        {
+            return PageKind::LeagueSquadPage;
+        }
+        // 比赛起始页：三种形态，先于通用 btn_confirm。
+        let stadium_start_page = (contains(obs, "球场")
+            || contains(obs, "Stadium")
+            || contains(obs, "体育场"))
+            && (find_bottom_push_word(obs, 0.80).is_some()
+                || lines
+                    .iter()
+                    .any(|l| l.center_y > 0.80 && l.text.contains("下一步")));
+        let bottom_buttons_start_page = !contains(obs, "取消")
+            && !contains(obs, "关闭")
+            && contains(obs, "球场")
+            && contains(obs, "设置")
+            && obs.words.iter().any(|w| word_cy(w) > 0.78);
+        let warmup_start_page = !contains(obs, "整体实力")
+            && !contains(obs, "赛程表")
+            && !contains(obs, "活动设置")
+            && (((contains(obs, "替补球员")
+                || contains(obs, "首发球员")
+                || contains(obs, "首发阵容"))
+                && contains(obs, "前往比赛"))
+                || (contains(obs, "比赛计划")
+                    && (obs.words.iter().any(|w| {
+                        word_cy(w) > 0.80 && strip_spaces(&w.text).contains("前往比赛")
+                    }) || lines.iter().any(|l| {
+                        l.center_y > 0.80 && strip_spaces(&l.text).contains("前往比赛")
+                    }))));
+        if stadium_start_page || bottom_buttons_start_page || warmup_start_page {
+            return PageKind::MatchStartPage;
+        }
+        // ---- 防掉线重登链 ----
+        // 付款确认弹窗：必须最先判（底下就是抽取页，落入 HasConfirm 会上移到付款键）。
+        if contains(obs, "付款确认") {
+            return PageKind::PaymentConfirmDialog;
+        }
+        // 抽取界面。
+        if contains(obs, "有限次数抽取")
+            || (contains(obs, "查看全部") && contains(obs, "名球员"))
+        {
+            return PageKind::GachaPage;
+        }
+        // 登录后公告白页。
+        if contains(obs, "官方网站问题") || contains(obs, "深表歉意") {
+            return PageKind::AnnouncementPage;
+        }
+        // 未登录页：先于一切菜单判定。
+        if contains(obs, "未登录") || contains(obs, "网络环境") {
+            return PageKind::NotLoggedIn;
+        }
+        // New Playing Style 活动奖励网格页（标题在页首 y<0.35，不门控重登窗口）。
+        if lines.iter().any(|l| {
+            l.center_y < 0.35
+                && strip_spaces(&l.text)
+                    .to_lowercase()
+                    .contains("playingstyle")
+        }) && (contains(obs, "继续")
+            || has_ok_button(obs)
+            || contains(obs, "下一步")
+            || contains(obs, "确定"))
+        {
+            return PageKind::CampaignGridPage;
+        }
+        // 掉线重登后的弹窗链：只认推进按钮词，必须 loginRecovery 门控。
+        if self.login_recovery()
+            && (contains(obs, "继续")
+                || has_ok_button(obs)
+                || contains(obs, "下一步")
+                || contains(obs, "确定"))
+        {
+            return PageKind::HasConfirm;
+        }
+        // eFootball 2027 标题页。
+        if contains(obs, "法律及隐私政策")
+            || (contains(obs, "确认按钮")
+                && (contains(obs, "footbal")
+                    || contains(obs, "konami")
+                    || contains(obs, "版本")))
+            || (self.login_recovery()
+                && count(CLASS_MAIN_MENU) == 0
+                && !has_main_menu_nav_bar(obs)
+                && obs.word_count() <= 8
+                && contains(obs, "footbal"))
+        {
+            return PageKind::BootSplash;
+        }
+        // 游戏启动设定窗（画面模式 / 分辨率）：默认光标在确认，按 A 保留设置继续。
+        if contains(obs, "画面模式") || contains(obs, "分辨率") {
+            return PageKind::HasConfirm;
+        }
+        // 标题画面：几乎只有 eFootball 标志 + X 提示（纯 ASCII，无中文）。
+        if obs.word_count() > 0
+            && obs.word_count() <= 5
+            && obs
+                .words
+                .iter()
+                .all(|w| !w.text.chars().any(|ch| ch >= '\u{2E80}'))
+            && contains(obs, "footbal")
+        {
+            return PageKind::TitleScreen;
+        }
+        // 「要覆盖目前的物品吗？」替换确认弹窗：按购买弹窗处理。
+        if contains(obs, "覆盖目前的物品") || contains(obs, "要覆盖") {
+            return PageKind::PurchaseDialog;
+        }
+        // 物品购买确认弹窗：标题 + 取消，焦点默认在取消。
+        if contains(obs, "取消")
+            && (contains(obs, "使用物品") || contains(obs, "消耗我的联赛积分"))
+        {
+            return PageKind::PurchaseDialog;
+        }
+        if count(CLASS_MAIN_MENU) >= 1 {
+            return PageKind::MainMenu;
+        }
+        if count(CLASS_ITEM_ROW) >= 2 && count(CLASS_BTN_BACK) >= 1 {
+            return PageKind::ItemList;
+        }
+        // 全场结束：优先于一切比赛判定。
+        if !contains(obs, "比赛历史")
+            && lines.iter().any(|l| {
+                (l.center_y < 0.35 && l.text.contains("全场"))
+                    || (l.center_y < 0.45
+                        && (l.text.contains("比赛结束")
+                            || l.text.contains("终场")
+                            || l.text.contains("赛事结束")
+                            || strip_spaces(&l.text)
+                                .to_lowercase()
+                                .contains("matchend")
+                            || strip_spaces(&l.text)
+                                .to_lowercase()
+                                .contains("fulltime")))
+            })
+        {
+            return PageKind::FullTime;
+        }
+        // 比赛暂停菜单：先于“比赛回放”→ HasConfirm 弹窗判定。
+        if contains(obs, "跳过比赛")
+            && (contains(obs, "比赛回放")
+                || contains(obs, "重新开始")
+                || contains(obs, "放弃"))
+        {
+            return PageKind::MatchPause;
+        }
+        // 难度选择页兜底：标题漏读时用确认按钮 + 纵向难度名列表识别。
+        if count(CLASS_BTN_CONFIRM) >= 1 && has_difficulty_list(obs) {
+            return PageKind::DifficultyPage;
+        }
+        // 比赛历史页：先于通用 btn_confirm 兜底。
+        if !contains(obs, "前往比赛")
+            && contains(obs, "返回")
+            && obs
+                .words
+                .iter()
+                .any(|w| word_cy(w) < 0.22 && strip_spaces(&w.text).contains("比赛历史"))
+        {
+            return PageKind::MatchHistory;
+        }
+        // 确认按钮优先于比赛判定（剔除“跳过比赛✅”横幅右端的绿勾误检）。
+        let mut confirm_btns = count(CLASS_BTN_CONFIRM);
+        if contains(obs, "跳过比赛") {
+            confirm_btns = confirm_btns.saturating_sub(banner_corner_confirms(obs));
+        }
+        if confirm_btns >= 1 {
+            let popup_words = contains(obs, "取消")
+                || contains(obs, "关闭")
+                || contains(obs, "确定")
+                || contains(obs, "确认")
+                || contains(obs, "下一步")
+                || contains(obs, "今天的进球")
+                || contains(obs, "比赛回放");
+            if !popup_words
+                && probes.pitch_like
+                && has_scoreboard(obs)
+                && !is_difficulty_choice(obs)
+                && !is_game_settings_dialog(obs)
+            {
+                return PageKind::InMatch;
+            }
+            return PageKind::HasConfirm;
+        }
+        // 赛中 / 赛后弹窗：先于比赛判定。
+        if contains(obs, "今天的进球") || contains(obs, "比赛回放") {
+            return PageKind::HasConfirm;
+        }
+        // 我的联赛积分页。
+        if lines
+            .iter()
+            .any(|l| l.center_y < 0.2 && l.text.contains("我的联赛积分"))
+            && contains(obs, "租借球员")
+        {
+            return PageKind::PointsPage;
+        }
+        // 比赛主判据①：左上比分框。
+        if has_scoreboard(obs) {
+            return PageKind::InMatch;
+        }
+        // 「我的联赛」说明页（整幅白底文档）：先于一切 LeaguePage 判定。
+        if probes.mostly_light_page && obs.word_count() >= 5 {
+            return PageKind::LeagueInfoPage;
+        }
+        // 草地绿守卫：画面还是球场 → 一律按比赛中处理。
+        if probes.pitch_like {
+            return PageKind::InMatch;
+        }
+        // 比赛选择页。
+        if is_match_hub(obs) {
+            return PageKind::MatchHub;
+        }
+        // 我的联赛主页 OCR 兜底。
+        if contains(obs, "前往比赛") || contains(obs, "下个赛季") {
+            return PageKind::LeaguePage;
+        }
+        // 比赛页无 YOLO 训练特征时的兜底。
+        let has_my_league = lines
+            .iter()
+            .any(|l| strip_spaces(&l.text).contains("我的联赛"));
+        let has_exit = lines
+            .iter()
+            .any(|l| strip_spaces(&l.text).contains("退出游戏"));
+        if has_my_league && !has_exit {
+            return PageKind::MatchHub;
+        }
+        // 主菜单导航条 OCR 兜底。
+        if has_main_menu_nav_bar(obs) {
+            return PageKind::MainMenu;
+        }
+        // 联赛内部页兜底：显式排除其它模块页。
+        let other_module_page = (contains(obs, "对阵AI") && contains(obs, "对阵玩家"))
+            || contains(obs, "特殊球员名单")
+            || contains(obs, "组合包");
+        if !other_module_page && count(CLASS_BTN_BACK) >= 1 {
+            return PageKind::LeaguePage;
+        }
+        // 比赛辅助判据②：右上角有内容（须有比赛上下文门控）。
+        if probes.top_right_has_content && self.in_match_recently() {
+            return PageKind::InMatch;
+        }
+        // 其它规则都不命中：黑屏 / 水印页 / 无特征。
+        if obs.word_count() == 0 && obs.mostly_black {
+            return PageKind::Black;
+        }
+        if is_watermark_page(obs) {
+            return PageKind::Watermark;
+        }
+        PageKind::Unknown
+    }
+
+    /// 训练素材主动收集（C# `MatchBrain::CollectTrainingFrame`，fork 侧 v8.1.1）。
+    ///
+    /// 只产出 tag + 说明，不读回、不改任何判定/动作。优先级：弹窗盖主菜单 >
+    /// 真主菜单 > 周活动卡片 > 锦标赛卡片 > 比赛选择页 > 联赛主页；每帧至多一类。
+    #[must_use]
+    pub fn collect_training_frame(&self, obs: &Observation) -> Option<(&'static str, &'static str)> {
+        let nav_bar = has_main_menu_nav_bar(obs);
+        let has_confirm = count_class(obs, CLASS_BTN_CONFIRM) >= 1;
+
+        // ① 弹窗盖住真主菜单：导航条可见 + 确认按钮 / 弹窗标题词同屏。
+        let popup_word = contains(obs, "覆盖目前的物品")
+            || contains(obs, "关键比赛")
+            || contains(obs, "确认")
+            || contains(obs, "使用物品");
+        if nav_bar && (has_confirm || popup_word) {
+            return Some((
+                "train_popup_over_menu",
+                "弹窗盖主菜单：导航条 + 确认按钮/弹窗词同屏（补遮挡主菜单样本）",
+            ));
+        }
+        // ② 真主菜单导航条（干净、无弹窗）。
+        if nav_bar {
+            return Some((
+                "train_main_menu",
+                "真主菜单导航条：游戏主菜单/商店/学院 三词同屏（补 main_menu 正样本）",
+            ));
+        }
+        // ③ 周活动卡片页：复用 HasWeeklyEvidence（与联赛门控同一份词表）。
+        if has_weekly_evidence(obs) {
+            return Some((
+                "train_weekly_cards",
+                "周活动卡片页：胶囊/Team Effort/赛事等级词（补 main_menu 困难负样本）",
+            ));
+        }
+        // ④ 锦标赛卡片页：标题 + 卡上“查看”/ Round N Ranking，无赛段词。
+        let tournament_title = contains(obs, "锦标赛") || contains(obs, "Championship");
+        let tournament_card =
+            contains(obs, "查看") && (contains(obs, "Ranking") || contains(obs, "已结束"));
+        if tournament_title && tournament_card {
+            return Some((
+                "train_tournament_cards",
+                "锦标赛卡片页：锦标赛标题 + 查看/Ranking 卡片（补误判联赛页负样本）",
+            ));
+        }
+        // ⑤ 比赛选择页（磁贴横排）。
+        if is_match_hub(obs) {
+            return Some((
+                "train_match_hub",
+                "比赛选择页：锦标赛/活动/我的联赛磁贴词同屏（补磁贴定位样本）",
+            ));
+        }
+        // ⑥ 联赛主页“前往比赛”：放最后，避免抢走上面更特殊的页面。
+        if has_confirm && (contains(obs, "前往比赛") || contains(obs, "下个赛季")) {
+            return Some((
+                "train_league_home",
+                "联赛主页：前往比赛/下个赛季 + 确认按钮（补联赛流程正样本）",
+            ));
+        }
+        None
+    }
+}
+
+impl MatchBrain {
+    /// 一个节拍的决策：分类 → 记流程记忆与连续轮数 → 按界面 + OCR + 轮数决策。
+    pub fn decide(&mut self, obs: &Observation) -> BotAction {
+        self.decide_with_probes(obs, &ScreenProbes::default())
+    }
+
+    /// 一个节拍的决策（带像素探针输入）。
+    pub fn decide_with_probes(&mut self, obs: &Observation, probes: &ScreenProbes) -> BotAction {
+        let page = self.classify_with_probes(obs, probes);
+        let now = Instant::now();
+        match page {
+            PageKind::InMatch => self.last_in_match_at = Some(now),
+            PageKind::MatchStartPage => self.last_match_start_at = Some(now),
+            PageKind::BootSplash => self.last_boot_splash_at = Some(now),
+            PageKind::NotLoggedIn => self.last_not_logged_in_at = Some(now),
+            _ => {}
+        }
+        if self.last_page == Some(page) {
+            self.screen_streak += 1;
+        } else {
+            self.screen_streak = 0;
+            self.last_page = Some(page);
+        }
+        let streak = self.screen_streak;
+
+        // 排队中的多步动作先打完；页面变了就丢弃队列。
+        if let Some(ctx) = self.queue_ctx {
+            if ctx == page {
+                if let Some(action) = self.queue.pop_front() {
+                    if self.queue.is_empty() {
+                        self.queue_ctx = None;
+                    }
+                    return action;
+                }
+                self.queue_ctx = None;
+            } else {
+                self.queue.clear();
+                self.queue_ctx = None;
+            }
+        }
+
+        let in_match = self.in_match_recently();
+        // ★右下角「下一步」快通道（C# Decide 开头的 quickAdvance 块，2026-11-25 收紧版）：
+        // 优先级：弹窗 > 设置/难度面板 > 右下角下一步。
+        // “确定/确认/OK”只在不是弹窗时才当快通道，否则交回 HasConfirm 分支走弹窗阶梯。
+        {
+            let next_step_word = contains(obs, "下一步") || contains(obs, "继续");
+            let popup_buttons = popup_button_count(obs);
+            let popup_has_cancel = has_cancel_words(obs) || popup_buttons >= 2;
+            let dialog_buttons = popup_buttons > 0;
+            let settings_like = is_difficulty_choice(obs) || is_game_settings_dialog(obs);
+            // 蓝推进键像素探针无帧输入，恒为 false，快通道只剩词路。
+            let quick_advance = next_step_word;
+            let skip_ready = self.skip_ready(obs, page);
+            let screen_allows_quick = !skip_ready
+                && (page == PageKind::InMatch
+                    || (page == PageKind::HasConfirm
+                        && (in_match || (!dialog_buttons && next_step_word)))
+                    || (page == PageKind::Unknown && in_match && !is_watermark_page(obs)));
+            if quick_advance
+                && !popup_has_cancel
+                && !settings_like
+                && streak < CONFIRM_ESCAPE_STREAK
+                && screen_allows_quick
+            {
+                return BotAction::Confirm;
+            }
+        }
+
+        match page {
+            PageKind::MainMenu => self.decide_main_menu(streak),
+            PageKind::MatchHub => self.decide_match_hub(obs, streak),
+            PageKind::ItemList => self.decide_item_list(streak),
+            PageKind::HasConfirm => self.decide_has_confirm(obs, streak),
+            PageKind::LeaguePage => self.decide_league_page(obs, streak),
+            PageKind::LeagueSquadPage => BotAction::Back,
+            PageKind::FullTime => BotAction::Confirm,
+            PageKind::KeyMatchDialog => self.start_sequence(
+                PageKind::KeyMatchDialog,
+                &[BotAction::DpadUp, BotAction::Confirm],
+            ),
+            PageKind::MatchStartPage => BotAction::Confirm,
+            PageKind::TitleScreen => BotAction::PressX,
+            PageKind::LeagueInfoPage => {
+                if streak < 1 {
+                    BotAction::Wait(1200)
+                } else {
+                    BotAction::Back
+                }
+            }
+            PageKind::MatchHistory => {
+                if streak < 1 {
+                    BotAction::Wait(1200)
+                } else {
+                    BotAction::Back
+                }
+            }
+            PageKind::PurchaseDialog => self.decide_purchase_dialog(streak),
+            PageKind::PointsPage => self.decide_points_page(streak),
+            PageKind::InMatch => self.decide_in_match(obs, streak),
+            PageKind::MatchPause => self.decide_match_pause(obs),
+            PageKind::BootSplash => {
+                if streak < BOOT_LOGIN_NAV_ROUNDS {
+                    self.start_sequence(
+                        PageKind::BootSplash,
+                        &[
+                            BotAction::DpadDown,
+                            BotAction::DpadRight,
+                            BotAction::Confirm,
+                        ],
+                    )
+                } else {
+                    BotAction::Confirm
+                }
+            }
+            PageKind::GachaPage => BotAction::Back,
+            PageKind::PaymentConfirmDialog => BotAction::Confirm,
+            PageKind::CampaignGridPage => self.decide_campaign_grid_page(streak),
+            PageKind::NotLoggedIn => self.start_sequence(
+                PageKind::NotLoggedIn,
+                &[
+                    BotAction::DpadDown,
+                    BotAction::DpadRight,
+                    BotAction::Confirm,
+                ],
+            ),
+            PageKind::AnnouncementPage => BotAction::Back,
+            // C# Decide 没有 DifficultyPage 专支，落 default（Unknown 逻辑）；
+            // 难度页本身由场景层先行拦截，这里只保留兜底。
+            PageKind::Unknown | PageKind::DifficultyPage | PageKind::Watermark => {
+                self.decide_unknown(obs, page, streak)
+            }
+            // 0 词界面一律 Wait（不盲按 B）：黑屏 / 捕获退化时按键只会雪上加霜。
+            PageKind::Black => BotAction::Wait(4000),
+        }
+    }
+
+    /// 主菜单：复合导航（下×2 → 左×6 → A）；导航失效时周期 B 清盖层。
+    fn decide_main_menu(&mut self, streak: u32) -> BotAction {
+        if streak >= NAV_ESCAPE_STREAK && (streak - NAV_ESCAPE_STREAK).is_multiple_of(5) {
+            return self.periodic_back(PageKind::MainMenu, streak, NAV_ESCAPE_STREAK, 5);
+        }
+        self.start_sequence(
+            PageKind::MainMenu,
+            &[
+                BotAction::DpadDown,
+                BotAction::DpadDown,
+                BotAction::DpadLeft,
+                BotAction::DpadLeft,
+                BotAction::DpadLeft,
+                BotAction::DpadLeft,
+                BotAction::DpadLeft,
+                BotAction::DpadLeft,
+                BotAction::Confirm,
+            ],
+        )
+    }
+
+    /// 比赛页：焦点在目标卡才按 A，否则右移；不盲按 A 试进当前卡。
+    fn decide_match_hub(&mut self, obs: &Observation, streak: u32) -> BotAction {
+        if streak >= NAV_ESCAPE_STREAK && (streak - NAV_ESCAPE_STREAK).is_multiple_of(5) {
+            return self.periodic_back(PageKind::MatchHub, streak, NAV_ESCAPE_STREAK, 5);
+        }
+        // 无帧输入时退回标题词判据（C# frame == null 的降级路径）。
+        let focused = text_lines(obs)
+            .iter()
+            .any(|l| l.text.contains("我的联赛"));
+        if focused {
+            BotAction::Confirm
+        } else {
+            BotAction::DpadRight
+        }
+    }
+
+    /// 物品列表：A 选中当前焦点行；多轮无效 B 退出由购买状态机重导航。
+    fn decide_item_list(&mut self, streak: u32) -> BotAction {
+        if streak >= NAV_ESCAPE_STREAK && (streak - NAV_ESCAPE_STREAK).is_multiple_of(5) {
+            return self.periodic_back(PageKind::ItemList, streak, NAV_ESCAPE_STREAK, 5);
+        }
+        BotAction::Confirm
+    }
+
+    /// HasConfirm 分支（C# 同名分支同顺序）。
+    ///
+    /// 比赛内这条链只做一件事：0.6s 一拍连按 A，直到弹窗消失；绝不挪格、绝不 B。
+    /// 多按钮弹窗（btn_confirm ≥ 2）返回 `Nothing`，交给 PopupBrain 处理。
+    fn decide_has_confirm(&mut self, obs: &Observation, streak: u32) -> BotAction {
+        let in_match = self.in_match_recently();
+        // 比赛内推进键：真的在比赛里（画面还有比赛 HUD/时钟）才走连点。
+        if in_match
+            && has_live_match_hud(obs)
+            && is_in_match_advance(obs)
+            && !is_difficulty_choice(obs)
+            && !is_game_settings_dialog(obs)
+        {
+            return BotAction::Confirm;
+        }
+        // 比赛内没有推进词、但左上时钟还在：被 btn_confirm 误判成弹窗的比赛画面。
+        if in_match && has_live_match_hud(obs) {
+            return BotAction::IdleTap;
+        }
+        // 多按钮弹窗不盲快跳：交给 PopupBrain。
+        if popup_button_count(obs) >= 2 {
+            return BotAction::Nothing;
+        }
+        // 过场 / 回放动画：连点 A 跳过（668de24：判据并入 IsReplayCutscene）。
+        if in_match
+            && streak < CONFIRM_ESCAPE_STREAK
+            && !has_cancel_words(obs)
+            && (contains(obs, "今天的进球")
+                || contains(obs, "比赛回放")
+                || is_replay_cutscene(obs)
+                || is_skip_overlay(obs))
+        {
+            return BotAction::Confirm;
+        }
+        // 弹窗久按无效，B 逃生。
+        if streak >= CONFIRM_ESCAPE_STREAK && (streak - CONFIRM_ESCAPE_STREAK).is_multiple_of(5) {
+            return self.periodic_back(PageKind::HasConfirm, streak, CONFIRM_ESCAPE_STREAK, 5);
+        }
+        // 弹窗按键规则（PopupBrain 未落地前的近似：取消类字眼一律先上移再 A；
+        // 挪格多轮画面未变改直接 A。难度选择页 / 启动设定窗不挪格。）
+        if !is_difficulty_choice(obs) && !is_game_settings_dialog(obs) {
+            if has_cancel_words(obs) {
+                if streak >= CONFIRM_REPOSITION_ROUNDS {
+                    return BotAction::Confirm;
+                }
+                return self.start_sequence(
+                    PageKind::HasConfirm,
+                    &[BotAction::DpadUp, BotAction::Confirm],
+                );
+            }
+            return BotAction::Confirm;
+        }
+        BotAction::Confirm
+    }
+
+    /// 联赛主页：有其它模块证据且无联赛上下文时不盲按 A。
+    fn decide_league_page(&mut self, obs: &Observation, streak: u32) -> BotAction {
+        let league_context = contains(obs, "我的联赛")
+            || contains(obs, "前往比赛")
+            || contains(obs, "下个赛季")
+            || contains(obs, "赛程表")
+            || contains(obs, "比赛记录")
+            || contains(obs, "排名")
+            || contains(obs, "兑换积分")
+            || contains(obs, "赛季纪")
+            || contains(obs, "对阵AI类别")
+            || contains(obs, "对阵玩家类别")
+            || contains(obs, "AI类别")
+            || contains(obs, "玩家类别")
+            || contains(obs, "下一步")
+            || contains(obs, "开始比赛")
+            || contains(obs, "开赛")
+            || contains(obs, "进入比赛");
+        if !league_context && has_other_module_evidence(obs) {
+            return if streak >= STUCK_STREAK {
+                BotAction::Back
+            } else {
+                BotAction::Wait(2500)
+            };
+        }
+        if find_line(
+            obs,
+            &[
+                "下一步",
+                "开始比赛",
+                "开赛",
+                "继续",
+                "前往比赛",
+                "进入比赛",
+                "下个赛季",
+                "开始",
+                "对阵AI类别",
+                "对阵玩家类别",
+                "AI类别",
+                "玩家类别",
+            ],
+        )
+        .is_some()
+        {
+            return BotAction::Confirm;
+        }
+        if find_bottom_push_word(obs, 0.80).is_some() {
+            return BotAction::Confirm;
+        }
+        if streak >= STUCK_STREAK {
+            BotAction::Back
+        } else {
+            BotAction::Wait(2500)
+        }
+    }
+
+    /// 购买弹窗：焦点默认在取消 → 上移一格点上方带数字的确认按钮。
+    fn decide_purchase_dialog(&mut self, streak: u32) -> BotAction {
+        if streak >= CONFIRM_ESCAPE_STREAK && (streak - CONFIRM_ESCAPE_STREAK).is_multiple_of(5) {
+            return self.periodic_back(PageKind::PurchaseDialog, streak, CONFIRM_ESCAPE_STREAK, 5);
+        }
+        self.start_sequence(
+            PageKind::PurchaseDialog,
+            &[BotAction::DpadUp, BotAction::Confirm],
+        )
+    }
+
+    /// 积分页：进入「我的联赛物品」；导航失效时 B 回退重导航。
+    fn decide_points_page(&mut self, streak: u32) -> BotAction {
+        if streak >= NAV_ESCAPE_STREAK && (streak - NAV_ESCAPE_STREAK).is_multiple_of(5) {
+            return self.periodic_back(PageKind::PointsPage, streak, NAV_ESCAPE_STREAK, 5);
+        }
+        BotAction::Confirm
+    }
+
+    /// 比赛中分支（C# 同名分支同顺序，668de24 补了标题词快跳）。
+    ///
+    /// 只发 A 不发 B（B = 场内铲球）；无任何弹窗 / 跳过提示 = 真在踢，
+    /// 回 `IdleTap` 保持挂机节奏，不乱按 A。
+    fn decide_in_match(&mut self, obs: &Observation, streak: u32) -> BotAction {
+        // 比赛中超时兜底：远超一场比赛时长仍停留才 B 逃生。
+        if streak >= IN_MATCH_ESCAPE_STREAK {
+            return BotAction::Back;
+        }
+        // 右上角「跳过比赛✅」横幅：按暂停键打开暂停菜单（对局获胜二次把关在 MatchPause）。
+        if self.skip_ready(obs, PageKind::InMatch) {
+            return BotAction::Start;
+        }
+        // 过场动画（进球回放 / 庆祝 / 入场）：出现「跳过」提示就快节奏连按 A。
+        if is_skip_overlay(obs) {
+            return BotAction::Confirm;
+        }
+        // 回放 / 过场「标题词」兜底（668de24 新增）：跳过提示被 OCR 漏读时靠标题字认。
+        if is_replay_cutscene(obs) {
+            return BotAction::Confirm;
+        }
+        // 右下推进键像素探针无帧输入，跳过。
+        // 比赛中覆盖层上的推进键：快一拍连点 A。
+        if is_in_match_advance(obs) {
+            return BotAction::Confirm;
+        }
+        if find_bottom_push_word(obs, 0.78).is_some() {
+            return BotAction::Confirm;
+        }
+        // 没有任何弹窗 / 跳过提示 = 真在踢：按挂机节奏随机点。
+        BotAction::IdleTap
+    }
+
+    /// 暂停菜单：跳过确认弹窗先于对局获胜判定；无“对局获胜”小字就 B 回比赛。
+    fn decide_match_pause(&mut self, obs: &Observation) -> BotAction {
+        if contains(obs, "确认跳过") {
+            return if self.allow_match_skip {
+                self.start_sequence(
+                    PageKind::MatchPause,
+                    &[BotAction::DpadUp, BotAction::Confirm],
+                )
+            } else {
+                BotAction::Back
+            };
+        }
+        if self.allow_match_skip && contains(obs, "对局获胜") {
+            return BotAction::Confirm;
+        }
+        BotAction::Back
+    }
+
+    /// 活动奖励网格页：底部「继续」即默认焦点，直接 A 推进。
+    fn decide_campaign_grid_page(&mut self, streak: u32) -> BotAction {
+        if streak >= CONFIRM_ESCAPE_STREAK && (streak - CONFIRM_ESCAPE_STREAK).is_multiple_of(5) {
+            return self.periodic_back(PageKind::CampaignGridPage, streak, CONFIRM_ESCAPE_STREAK, 5);
+        }
+        BotAction::Confirm
+    }
+
+    /// 无特征界面分支（C# `Decide` 的 `default:`，668de24 重排后的四级 + 兜底）。
+    ///
+    /// 安全边界：0 词只等待（不盲按 B）；认出比赛中 HUD 时不算过场；
+    /// 先连看 3 拍（`UNKNOWN_PROBE_A_STREAK`）再动手。
+    fn decide_unknown(&mut self, obs: &Observation, page: PageKind, streak: u32) -> BotAction {
+        let in_match = self.in_match_recently();
+        // 比赛上下文中的弹窗：直接按 A 推进。
+        if in_match && is_in_match_advance(obs) {
+            return BotAction::Confirm;
+        }
+        // 词表没命中但底栏确实印着推进键：同样连点，别等到 4s 逃生节奏。
+        if in_match && find_bottom_push_word(obs, 0.78).is_some() {
+            return BotAction::Confirm;
+        }
+        // 水印页宽限：只等固定轮数就交回常规逃生（不能无限干等）。
+        if page == PageKind::Watermark && streak <= WATERMARK_WAIT_GRACE_STREAK {
+            return BotAction::Wait(if streak >= UNKNOWN_PROBE_A_STREAK {
+                6000
+            } else {
+                3000
+            });
+        }
+        let escape_at = if in_match {
+            UNKNOWN_ESCAPE_STREAK_IN_MATCH
+        } else {
+            UNKNOWN_ESCAPE_STREAK
+        };
+        // 过场回放（带「跳过」提示的加载 / 回放帧）：快按 A 跳过。
+        if in_match && is_skip_overlay(obs) {
+            return BotAction::Confirm;
+        }
+        // 回放 / 过场「标题词」证据：跳过提示被 OCR 漏读时靠标题字认，同样快按 A。
+        if in_match && is_replay_cutscene(obs) {
+            return BotAction::Confirm;
+        }
+        // 右下推进键像素探针无帧输入，跳过（多按钮弹窗仍交 PopupBrain）。
+        // 开赛过渡期：比赛上下文下画面认不出且词少（≤12 词，窗口到逃生阈值为止）。
+        if in_match
+            && streak < escape_at
+            && obs.word_count() > 0
+            && obs.word_count() <= UNKNOWN_CUTSCENE_MAX_WORDS
+        {
+            return BotAction::Confirm;
+        }
+        // 认不出的普通界面（非比赛上下文）：等 3 轮还认不出，就按一次 A 试探。
+        if !in_match
+            && streak >= UNKNOWN_PROBE_A_STREAK
+            && streak < escape_at
+            && obs.word_count() > 0
+        {
+            return BotAction::Confirm;
+        }
+        // 逃生：每 5 轮才真正按一次 B，其余轮次只等。
+        if streak >= escape_at && obs.word_count() > 0 {
+            if !(streak - escape_at).is_multiple_of(5) {
+                return BotAction::Wait(1200);
+            }
+            return self.periodic_back(page, streak, escape_at, 2);
+        }
+        // 比赛上下文里认不出、但画面确实有字：当过场处理快按 A，
+        // 绝不掉进 Wait(4000) 干等 4 秒（668de24 新增兜底）。
+        if in_match
+            && streak >= UNKNOWN_PROBE_A_STREAK
+            && obs.word_count() > 0
+            && !has_live_match_hud(obs)
+        {
+            return BotAction::Confirm;
+        }
+        // 0 词界面一律 Wait（不盲按 B）。
+        BotAction::Wait(4000)
+    }
+
+    /// 「跳过比赛」横幅是否就绪（C# `skipReady`，与 InMatch 分支跳过链路同源）。
+    ///
+    /// 必须同时满足：`InMatch` + 允许跳过 + 读到「跳过比赛」+ 非挑战目标 toast。
+    /// 绿草皮像素 alone 绝不能触发：像素绿勾核验需要帧输入，`Observation`
+    /// 里没有像素，这里只按词证据，与 C# `frame == null` 分支一致。
+    fn skip_ready(&self, obs: &Observation, page: PageKind) -> bool {
+        page == PageKind::InMatch
+            && self.allow_match_skip
+            && contains(obs, "跳过比赛")
+            && !is_challenge_goal_toast(obs)
+    }
+
+    /// 开始一个多步动作序列，返回第一拍，其余排进队列。
+    fn start_sequence(&mut self, ctx: PageKind, seq: &[BotAction]) -> BotAction {
+        debug_assert!(!seq.is_empty(), "动作序列不能为空");
+        let first = seq[0];
+        self.queue = seq[1..].iter().copied().collect();
+        self.queue_ctx = if self.queue.is_empty() { None } else { Some(ctx) };
+        first
+    }
+
+    /// 周期性 B 逃生：每 `period` 轮按一次 B；连续失败 `BACK_FAIL_ESCALATIONS`
+    /// 次后升级为“上 → A → B”换招（C# `PeriodicBackAction`）。
+    fn periodic_back(
+        &mut self,
+        ctx: PageKind,
+        streak: u32,
+        threshold: u32,
+        period: u32,
+    ) -> BotAction {
+        let k = (streak - threshold) / period.max(1);
+        let escalate =
+            k >= BACK_FAIL_ESCALATIONS - 1 && (k - (BACK_FAIL_ESCALATIONS - 1)).is_multiple_of(BACK_FAIL_ESCALATIONS);
+        if escalate {
+            self.start_sequence(
+                ctx,
+                &[BotAction::DpadUp, BotAction::Confirm, BotAction::Back],
+            )
+        } else {
+            BotAction::Back
+        }
+    }
+}
+
+// ---------------- 内部辅助 ----------------
+
+/// 词块中心 x（`Word.x/y` 是左上角，与 C# `OcrWord.CenterX` 对应关系：中心 = 左上 + 宽/2）。
+fn word_cx(w: &Word) -> f32 {
+    w.x + w.w / 2.0
+}
+
+/// 词块中心 y。
+fn word_cy(w: &Word) -> f32 {
+    w.y + w.h / 2.0
+}
+
+/// 检测框中心 x（`Detect.x/y` 也是左上角）。
+fn det_cx(d: &crate::Detect) -> f32 {
+    d.x + d.w / 2.0
+}
+
+/// 检测框中心 y。
+fn det_cy(d: &crate::Detect) -> f32 {
+    d.y + d.h / 2.0
+}
+
+/// 去掉全部空白字符（近似 C# `string.Replace(" ", "")`，还多去制表符等）。
+fn strip_spaces(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// 一条排版行：行内词按 X 排序后的拼接文本 + 整行包围盒中心 y。
+struct TextLine {
+    text: String,
+    center_y: f32,
+}
+
+/// 按排版行聚类（C# `OcrResult::GetGroupedLines` 同款：按 Y 再按 X 排序，
+/// `|平均行心 y - 词心 y| < max(词高, 平均行高) * 0.7` 即同行）。
+fn text_lines(obs: &Observation) -> Vec<TextLine> {
+    let mut words: Vec<&Word> = obs.words.iter().collect();
+    words.sort_by(|a, b| {
+        a.y.partial_cmp(&b.y)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    // 每组：(词, 中心 y 之和, 高之和)。
+    let mut groups: Vec<(Vec<&Word>, f32, f32)> = Vec::new();
+    for w in words {
+        let cy = word_cy(w);
+        let mut hit: Option<usize> = None;
+        for (i, g) in groups.iter().enumerate() {
+            let n = g.0.len() as f32;
+            let avg_y = g.1 / n;
+            let avg_h = g.2 / n;
+            if (avg_y - cy).abs() < w.h.max(avg_h) * 0.7 {
+                hit = Some(i);
+                break;
+            }
+        }
+        match hit {
+            Some(i) => {
+                groups[i].0.push(w);
+                groups[i].1 += cy;
+                groups[i].2 += w.h;
+            }
+            None => groups.push((vec![w], cy, w.h)),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(mut ws, _, _)| {
+            ws.sort_by(|a, b| {
+                a.x.partial_cmp(&b.x)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let y0 = ws
+                .iter()
+                .map(|w| w.y)
+                .fold(f32::INFINITY, f32::min);
+            let y1 = ws
+                .iter()
+                .map(|w| w.y + w.h)
+                .fold(f32::NEG_INFINITY, f32::max);
+            TextLine {
+                text: ws.iter().map(|w| w.text.as_str()).collect(),
+                center_y: (y0 + y1) / 2.0,
+            }
+        })
+        .collect()
+}
+
+/// 阅读顺序拼接（先 y 后 x）并只保留字母数字，近似 C# `OcrText::Norm`
+///（FormKC + 去空白/标点/符号）：`ContainsJoined` 的匹配底本。
+fn compact_joined(obs: &Observation) -> String {
+    let mut words: Vec<&Word> = obs.words.iter().collect();
+    words.sort_by(|a, b| {
+        a.y.partial_cmp(&b.y)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    let mut out = String::new();
+    for w in words {
+        for ch in w.text.chars() {
+            if ch.is_alphanumeric() {
+                out.push(ch);
+            }
+        }
+    }
+    out
+}
+
+/// 全文拼接里找子串（C# `OcrResult::ContainsJoined`，拉丁词大小写不敏感）。
+fn contains(obs: &Observation, needle: &str) -> bool {
+    let hay = compact_joined(obs);
+    if needle.chars().any(|c| c.is_ascii_alphabetic()) {
+        let n: String = needle
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+            .to_lowercase();
+        hay.to_lowercase().contains(&n)
+    } else {
+        let n: String = needle.chars().filter(|c| c.is_alphanumeric()).collect();
+        hay.contains(&n)
+    }
+}
+
+/// 某 YOLO 类别的检出数（`score >= MIN_SCORE`）。
+fn count_class(obs: &Observation, class: i32) -> usize {
+    obs.detects
+        .iter()
+        .filter(|d| d.c == class && d.s >= MIN_SCORE)
+        .count()
+}
+
+/// 落在右上角横幅区（中心 x>0.85 / y<0.15）的 btn_confirm 检测数。
+///
+/// 「跳过比赛✅」横幅右端的绿勾会被 YOLO 当成确认按钮，真正的确认按钮永远在
+/// 画面中部/底部——按位置剔除，避免它把整帧从 InMatch 抢成 HasConfirm。
+fn banner_corner_confirms(obs: &Observation) -> usize {
+    obs.detects
+        .iter()
+        .filter(|d| {
+            d.c == CLASS_BTN_CONFIRM && d.s >= MIN_SCORE && det_cx(d) > 0.85 && det_cy(d) < 0.15
+        })
+        .count()
+}
+
+/// 弹窗按钮候选数（C# `PopupBrain::FindButtons` 的 YOLO 侧近似：btn_confirm
+/// 检出数，减去“跳过比赛”横幅角落的绿勾误检；PopupBrain 落地后由它接管）。
+fn popup_button_count(obs: &Observation) -> usize {
+    let mut n = count_class(obs, CLASS_BTN_CONFIRM);
+    if contains(obs, "跳过比赛") {
+        n = n.saturating_sub(banner_corner_confirms(obs));
+    }
+    n
+}
+
+/// 是否含取消类按钮词（取消 / 关闭 / 稍后 / 离开 / 退出 / 返回）。
+fn has_cancel_words(obs: &Observation) -> bool {
+    contains(obs, "取消")
+        || contains(obs, "关闭")
+        || contains(obs, "稍后")
+        || contains(obs, "离开")
+        || contains(obs, "退出")
+        || contains(obs, "返回")
+}
+
+/// 记分牌时钟词（独立短词，如 0:57 / 45:00 / 38：28）。
+/// 冒号放宽到 `: ： ;` 三种并允许空白（C# `ClockStandalone`）。
+fn is_clock_standalone(text: &str) -> bool {
+    let chars: Vec<char> = text.trim().chars().collect();
+    let mut i = 0usize;
+    let mut digits = 0usize;
+    while i < chars.len() && chars[i].is_ascii_digit() {
+        i += 1;
+        digits += 1;
+    }
+    if digits == 0 || digits > 3 {
+        return false;
+    }
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    if i >= chars.len() || !matches!(chars[i], ':' | '：' | ';') {
+        return false;
+    }
+    i += 1;
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    if i + 2 != chars.len() {
+        return false;
+    }
+    chars[i].is_ascii_digit() && chars[i] <= '5' && chars[i + 1].is_ascii_digit()
+}
+
+/// 比分框内嵌时钟（OCR 常把时钟与队名合并成一个词，如 "GS 14:47 e"）。
+/// （C# `ClockEmbedded`。）
+fn contains_clock_embedded(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut start = 0usize;
+    while start < n {
+        if !chars[start].is_ascii_digit() {
+            start += 1;
+            continue;
+        }
+        let mut j = start;
+        let mut digits = 0usize;
+        while j < n && chars[j].is_ascii_digit() && digits < 3 {
+            j += 1;
+            digits += 1;
+        }
+        let mut k = j;
+        while k < n && chars[k].is_whitespace() {
+            k += 1;
+        }
+        if k < n && matches!(chars[k], ':' | '：' | ';') {
+            let mut m = k + 1;
+            while m < n && chars[m].is_whitespace() {
+                m += 1;
+            }
+            if m + 1 < n
+                && chars[m].is_ascii_digit()
+                && chars[m] <= '5'
+                && chars[m + 1].is_ascii_digit()
+            {
+                return true;
+            }
+        }
+        start += 1;
+    }
+    false
+}
+
+/// 左上比分框内的队名缩写（2~4 位 ASCII 全大写字母，如 FRA / ALB / GS）。
+fn has_team_abbrev(obs: &Observation) -> bool {
+    obs.words.iter().any(|w| {
+        if word_cx(w) >= 0.45 || word_cy(w) >= 0.25 {
+            return false;
+        }
+        let t = w.text.trim();
+        let len = t.chars().count();
+        (2..=4).contains(&len) && t.chars().all(|c| c.is_ascii_uppercase())
+    })
+}
+
+/// 左上比分框的「数字排」：同一行两枚 1~2 位纯数字，且该区有队名缩写。
+fn has_split_hud_row(obs: &Observation) -> bool {
+    if !has_team_abbrev(obs) {
+        return false;
+    }
+    let nums: Vec<(f32, f32)> = obs
+        .words
+        .iter()
+        .filter(|w| word_cx(w) < 0.45 && word_cy(w) < 0.25)
+        .map(|w| (word_cx(w), word_cy(w), w.text.trim()))
+        .filter(|(_, _, t)| {
+            let len = t.chars().count();
+            (1..=2).contains(&len) && t.chars().all(|c| c.is_ascii_digit())
+        })
+        .map(|(x, y, _)| (x, y))
+        .collect();
+    for i in 0..nums.len() {
+        for j in (i + 1)..nums.len() {
+            if (nums[i].1 - nums[j].1).abs() < 0.02 && (nums[i].0 - nums[j].0).abs() < 0.20 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 比分框区（左上，x<0.45 / y<0.25）有时钟词 = 比赛进行中（主判据）。
+fn has_scoreboard_inner(obs: &Observation, allow_glued_clock: bool) -> bool {
+    obs.words.iter().any(|w| {
+        if word_cx(w) >= 0.45 || word_cy(w) >= 0.25 {
+            return false;
+        }
+        let t = w.text.trim();
+        if is_clock_standalone(t) {
+            return true;
+        }
+        if t.chars().count() <= 20 && contains_clock_embedded(t) {
+            return true;
+        }
+        if !allow_glued_clock
+            || t.chars().count() != 4
+            || !t.chars().all(|c| c.is_ascii_digit())
+        {
+            return false;
+        }
+        // 「3828」= 38:28 丢了冒号。要求秒位 ≤59，且同一帧左上确实有队名缩写。
+        let secs: u32 = t[2..].parse().unwrap_or(99);
+        secs <= 59 && has_team_abbrev(obs)
+    })
+}
+
+/// 难度选择页特征（标题行或 ≥2 难度名列表）。
+fn is_difficulty_choice(obs: &Observation) -> bool {
+    text_lines(obs)
+        .iter()
+        .any(|l| strip_spaces(&l.text).contains("选择赛事等级"))
+        || has_difficulty_list(obs)
+}
+
+/// 游戏启动设定窗（画面模式 / 分辨率）。
+fn is_game_settings_dialog(obs: &Observation) -> bool {
+    contains(obs, "画面模式") || contains(obs, "分辨率")
+}
+
+/// OCR 里是否出现「纵向排列的 ≥2 个难度名」（难度列表页特征）。
+fn has_difficulty_list(obs: &Observation) -> bool {
+    let mut rows: Vec<i32> = Vec::new();
+    for d in DIFFICULTIES {
+        if let Some(w) = obs
+            .words
+            .iter()
+            .find(|w| strip_spaces(&w.text).contains(d))
+        {
+            rows.push((word_cy(w) * 10.0).round() as i32);
+        }
+    }
+    rows.sort_unstable();
+    rows.dedup();
+    rows.len() >= 2
+}
+
+/// 主菜单顶部导航条的 OCR 证据（四项固定 UI 词同在 y≈0.08 一行）。
+fn has_main_menu_nav_bar(obs: &Observation) -> bool {
+    text_lines(obs)
+        .iter()
+        .any(|l| l.center_y < 0.20 && l.text.contains("游戏主菜单"))
+        && contains(obs, "商店")
+        && contains(obs, "学院")
+}
+
+/// 比赛选择页判定（新旧 UI 双形态）。
+fn is_match_hub(obs: &Observation) -> bool {
+    let has_tile_words = contains(obs, "锦标赛")
+        || contains(obs, "自定义")
+        || contains(obs, "活动")
+        || contains(obs, "我的联赛")
+        || contains(obs, "友谊")
+        || contains(obs, "联赛");
+    if !has_tile_words {
+        return false;
+    }
+    if contains(obs, "锦标赛") && contains(obs, "争取升级至更高组别") {
+        return true;
+    }
+    text_lines(obs).iter().any(|l| {
+        l.center_y < 0.25
+            && strip_spaces(&l.text).contains("比赛")
+            && !l.text.contains("前往")
+            && !l.text.contains("排名")
+            && !l.text.contains("记录")
+    })
+}
+
+/// 周活动板块页的 OCR 证据（与联赛门控同一份词表）。
+fn has_weekly_evidence(obs: &Observation) -> bool {
+    (contains(obs, "对阵AI") && !contains(obs, "对阵AI类别"))
+        || (contains(obs, "对阵玩家") && !contains(obs, "对阵玩家类别"))
+        || contains(obs, "赛事等级")
+        || contains(obs, "Team Effort")
+        || contains(obs, "巡回活动")
+        || contains(obs, "结束倒数")
+}
+
+/// 其它模块页的 OCR 证据（联赛门控用）。
+fn has_other_module_evidence(obs: &Observation) -> bool {
+    has_weekly_evidence(obs)
+        || contains(obs, "特殊球员名单")
+        || contains(obs, "组合包")
+        || contains(obs, "锦标赛")
+        || contains(obs, "Championship")
+        || contains(obs, "淘汰赛")
+        || contains(obs, "小组赛")
+}
+
+/// 在 OCR 排版行里找包含任一关键词的行，返回命中词（C# `FindLine`）。
+fn find_line(obs: &Observation, keywords: &[&'static str]) -> Option<&'static str> {
+    for line in text_lines(obs) {
+        let compact = strip_spaces(&line.text);
+        for kw in keywords {
+            if compact.contains(kw) {
+                return Some(kw);
+            }
+        }
+    }
+    None
+}
+
+/// 拉丁词整词匹配（避免 Opoku 含 ok 之类的子串误判），中文走子串包含。
+fn push_word_hit(line_text: &str, word: &str) -> bool {
+    if word.chars().all(|c| c.is_ascii_alphabetic()) {
+        let lower = line_text.to_lowercase();
+        lower
+            .split_whitespace()
+            .any(|t| t == word.to_lowercase())
+            || lower == word.to_lowercase()
+    } else {
+        line_text.contains(word)
+    }
+}
+
+/// 「跳过比赛」横幅 vs 挑战目标提示 toast 的排除词。
+fn is_challenge_goal_toast(obs: &Observation) -> bool {
+    contains(obs, "累计进球") || contains(obs, "至少打进")
+}
+
+/// 水印词剥离：去掉水印词、版本号里的数字与标点，只留字母/汉字。
+fn strip_watermark(text: &str) -> String {
+    let mut t = text.to_lowercase();
+    for frag in WATERMARK_FRAGMENTS {
+        t = t.replace(frag, "");
+    }
+    t.chars().filter(|c| c.is_alphabetic()).collect()
+}
+
+/// 词块规范化后是否等于 "OK"（O/0 归一，白底白字小字常读成 0K）。
+fn norm_is_ok(text: &str) -> bool {
+    let n: String = text
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect::<String>()
+        .replace('0', "O")
+        .to_lowercase();
+    n == "ok"
+}
+
+// ---------------- 对外复用的公开判据（C# 侧同为 public static） ----------------
+
+/// 比赛进行中（左上比分框时钟可见，严格口径，不放宽粘连时钟）。
+#[must_use]
+pub fn has_scoreboard(obs: &Observation) -> bool {
+    has_scoreboard_inner(obs, false)
+}
+
+/// 比赛内「这帧真在踢」的证据：比分框（含全角冒号、冒号被吞、拆行数字）。
+/// 只给 InMatch 分支用——那里画面已由草地/角区探针确认为球场。
+#[must_use]
+pub fn has_live_match_hud(obs: &Observation) -> bool {
+    has_scoreboard_inner(obs, true) || has_split_hud_row(obs)
+}
+
+/// 比赛中覆盖层/小弹窗上的推进键（下一步/继续/确认/OK）。
+/// OK 走整词 O/0 归一——球员名 Koke / Opoku 不会误命中。
+#[must_use]
+pub fn is_in_match_advance(obs: &Observation) -> bool {
+    if IN_MATCH_PUSH_WORDS.iter().any(|w| contains(obs, w)) {
+        return true;
+    }
+    obs.words.iter().any(|w| norm_is_ok(&w.text))
+}
+
+/// OK 按钮词证据：拼接文含 OK，或某词做 O/0 归一后恰为 OK。
+#[must_use]
+pub fn has_ok_button(obs: &Observation) -> bool {
+    contains(obs, "OK") || obs.words.iter().any(|w| norm_is_ok(&w.text))
+}
+
+/// 比赛中的过场动画提示（进球回放 / 庆祝 / 入场）：出现「跳过」就算。
+/// 排除「跳过比赛」（旧客户端右上角横幅）与暂停菜单的「比赛回放」。
+#[must_use]
+pub fn is_skip_overlay(obs: &Observation) -> bool {
+    if contains(obs, "跳过比赛") || contains(obs, "比赛回放") {
+        return false;
+    }
+    if contains(obs, "跳过")
+        || contains(obs, "重播")
+        || contains(obs, "回放")
+        || contains(obs, "快进")
+        || contains(obs, "按任意键")
+    {
+        return true;
+    }
+    obs.words
+        .iter()
+        .any(|w| word_cy(w) > 0.45 && norm_is_skip(&w.text))
+}
+
+/// 回放 / 过场 / 过渡画面的「标题词」证据（668de24 新增）。
+///
+/// 覆盖 今天的进球 / 比赛回放 / 进球回放 / 精彩回放 / 集锦 / 全场最佳；
+/// 暂停菜单与旧客户端横幅（同屏印着「跳过比赛 / 重新开始 / 放弃」）一律不成立。
+#[must_use]
+pub fn is_replay_cutscene(obs: &Observation) -> bool {
+    if contains(obs, "跳过比赛") || contains(obs, "重新开始") || contains(obs, "放弃") {
+        return false;
+    }
+    contains(obs, "今天的进球")
+        || contains(obs, "比赛回放")
+        || contains(obs, "进球回放")
+        || contains(obs, "精彩回放")
+        || contains(obs, "集锦")
+        || contains(obs, "全场最佳")
+}
+
+/// 底栏（y ≥ `y_min`）里命中的第一枚推进键，没有则 `None`（C# `FindBottomPushWord`）。
+#[must_use]
+pub fn find_bottom_push_word(obs: &Observation, y_min: f32) -> Option<&'static str> {
+    for line in text_lines(obs) {
+        if line.center_y < y_min {
+            continue;
+        }
+        for word in PUSH_WORDS {
+            if push_word_hit(&line.text, word) {
+                return Some(word);
+            }
+        }
+    }
+    None
+}
+
+/// 判断这一屏是不是“只有水印”（C# `InputLivenessProbe::IsWatermarkPage`）。
+///
+/// 只剩游戏名与版本号，别的一个字都没有。0 词返回 false（完全空页另有处理）；
+/// 两个以上字母/汉字 = 真内容；单个汉字也算真内容；单个拉丁字母算水印噪声。
+#[must_use]
+pub fn is_watermark_page(obs: &Observation) -> bool {
+    if obs.word_count() == 0 {
+        return false;
+    }
+    let mut texts: Vec<String> = obs.words.iter().map(|w| w.text.clone()).collect();
+    for line in text_lines(obs) {
+        texts.push(line.text);
+    }
+    for text in texts {
+        let rest = strip_watermark(&text);
+        let len = rest.chars().count();
+        if len >= 2 {
+            return false;
+        }
+        if len == 1 {
+            let ch = rest.chars().next().unwrap_or('\0');
+            if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// 词块规范化后是否等于 "SKIP"（拉丁词整词匹配）。
+fn norm_is_skip(text: &str) -> bool {
+    let n: String = text
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect::<String>()
+        .to_lowercase();
+    n == "skip"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use v2_vision::YOLO_CLASSES;
+
+    fn w(text: &str, cx: f32, cy: f32) -> Word {
+        Word {
+            text: text.to_string(),
+            x: cx - 0.05,
+            y: cy - 0.015,
+            w: 0.1,
+            h: 0.03,
+            score: 0.9,
+        }
+    }
+
+    fn obs(words: Vec<Word>) -> Observation {
+        Observation {
+            words,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn yolo_class_ids_match() {
+        assert_eq!(YOLO_CLASSES.len(), 9);
+        assert_eq!(YOLO_CLASSES[CLASS_BTN_BACK as usize], "btn_back");
+        assert_eq!(YOLO_CLASSES[CLASS_BTN_CONFIRM as usize], "btn_confirm");
+        assert_eq!(YOLO_CLASSES[CLASS_MAIN_MENU as usize], "main_menu");
+        assert_eq!(YOLO_CLASSES[CLASS_ITEM_ROW as usize], "item_row");
+    }
+
+    #[test]
+    fn clock_standalone_accepts_colon_variants() {
+        assert!(is_clock_standalone("0:57"));
+        assert!(is_clock_standalone("45:00"));
+        assert!(is_clock_standalone("38：28"));
+        assert!(is_clock_standalone("38;28"));
+        assert!(is_clock_standalone("38: 28"));
+        assert!(!is_clock_standalone("38:68"));
+        assert!(!is_clock_standalone("1234:56"));
+        assert!(!is_clock_standalone("abc"));
+    }
+
+    #[test]
+    fn clock_embedded_matches_scoreboard_line() {
+        assert!(contains_clock_embedded("FRA 2 - 0 ALB 38:28"));
+        assert!(contains_clock_embedded("GS 14:47 e"));
+        assert!(!contains_clock_embedded("FRA ALB"));
+    }
+
+    #[test]
+    fn has_live_match_hud_variants() {
+        // 全角冒号 / 分号抖动照认（RecogWalkHardeningTests 对照）。
+        let o = obs(vec![w("FRA", 0.06, 0.055), w("38：28", 0.27, 0.055)]);
+        assert!(has_live_match_hud(&o));
+        // 粘连时钟 3828 + 队名缩写照认；无队名不认。
+        let glued = obs(vec![w("FRA", 0.06, 0.055), w("3828", 0.27, 0.055)]);
+        assert!(has_live_match_hud(&glued));
+        let bare = obs(vec![w("3828", 0.27, 0.055)]);
+        assert!(!has_live_match_hud(&bare));
+        // 时钟被拆成两个词 + 队名照认。
+        let split = obs(vec![
+            w("FRA", 0.06, 0.055),
+            w("38", 0.27, 0.055),
+            w("28", 0.33, 0.055),
+        ]);
+        assert!(has_live_match_hud(&split));
+        // 菜单页左上之外的数字不认（位置门控）。
+        let menu = obs(vec![w("FRA", 0.60, 0.50), w("38:28", 0.70, 0.50)]);
+        assert!(!has_live_match_hud(&menu));
+        // 严格口径 has_scoreboard 不放宽粘连时钟。
+        assert!(!has_scoreboard(&glued));
+    }
+
+    #[test]
+    fn is_replay_cutscene_title_words_and_exclusions() {
+        for word in ["今天的进球", "比赛回放", "精彩回放", "进球回放", "集锦", "全场最佳"] {
+            assert!(is_replay_cutscene(&obs(vec![w(word, 0.5, 0.2)])), "{word}");
+        }
+        // 暂停菜单左列同屏印着菜单词：一律不成立。
+        let pause = obs(vec![w("跳过比赛", 0.14, 0.13), w("比赛回放", 0.14, 0.35)]);
+        assert!(!is_replay_cutscene(&pause));
+        let pause2 = obs(vec![w("重新开始", 0.14, 0.28), w("比赛回放", 0.14, 0.35)]);
+        assert!(!is_replay_cutscene(&pause2));
+        // 普通比赛帧（队名/球员名）不得被误认。
+        let plain = obs(vec![w("REAL MADRID", 0.30, 0.40), w("BARCELONA", 0.60, 0.40)]);
+        assert!(!is_replay_cutscene(&plain));
+    }
+
+    #[test]
+    fn is_skip_overlay_rules() {
+        assert!(is_skip_overlay(&obs(vec![w("跳过", 0.5, 0.5)])));
+        assert!(is_skip_overlay(&obs(vec![w("回放", 0.5, 0.5)])));
+        assert!(is_skip_overlay(&obs(vec![w("SKIP", 0.5, 0.6)])));
+        assert!(!is_skip_overlay(&obs(vec![w("SKIP", 0.5, 0.3)])));
+        // “跳过比赛”是旧客户端横幅，不是过场提示；暂停菜单的“比赛回放”也排除。
+        assert!(!is_skip_overlay(&obs(vec![w("跳过比赛", 0.5, 0.5)])));
+        assert!(!is_skip_overlay(&obs(vec![w("比赛回放", 0.5, 0.5)])));
+    }
+
+    #[test]
+    fn is_in_match_advance_ok_substring_does_not_count() {
+        assert!(is_in_match_advance(&obs(vec![w("下一步", 0.5, 0.9)])));
+        assert!(is_in_match_advance(&obs(vec![w("0K", 0.5, 0.9)])));
+        // 球员名 Koke 含 ok 子串：整词匹配，不算推进键。
+        assert!(!is_in_match_advance(&obs(vec![w("Koke", 0.5, 0.5)])));
+    }
+
+    #[test]
+    fn is_watermark_page_rules() {
+        let wm = obs(vec![w("eFootball", 0.50, 0.50), w("11.1.0.1", 0.50, 0.55)]);
+        assert!(is_watermark_page(&wm));
+        let wm_cn = obs(vec![w("eFootball", 0.50, 0.50), w("实况足球", 0.50, 0.55)]);
+        assert!(is_watermark_page(&wm_cn));
+        // 真内容：两个以上字母/汉字，或单个汉字。
+        let real = obs(vec![w("eFootball", 0.50, 0.50), w("比赛回放", 0.50, 0.55)]);
+        assert!(!is_watermark_page(&real));
+        let single_cjk = obs(vec![w("eFootball", 0.50, 0.50), w("号", 0.50, 0.55)]);
+        assert!(!is_watermark_page(&single_cjk));
+        // 完全空页不是水印页（另有黑屏/空等处理）。
+        assert!(!is_watermark_page(&obs(vec![])));
+    }
+
+    #[test]
+    fn text_lines_group_by_row() {
+        let o = obs(vec![
+            w("B", 0.30, 0.10),
+            w("A", 0.10, 0.10),
+            w("C", 0.10, 0.50),
+        ]);
+        let lines = text_lines(&o);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "AB");
+        assert_eq!(lines[1].text, "C");
+    }
+
+    #[test]
+    fn collect_training_frame_tags() {
+        let brain = MatchBrain::new();
+        // 真主菜单导航条。
+        let menu = obs(vec![
+            w("游戏主菜单", 0.10, 0.08),
+            w("商店", 0.30, 0.08),
+            w("学院", 0.50, 0.08),
+        ]);
+        assert_eq!(
+            brain.collect_training_frame(&menu).map(|(t, _)| t),
+            Some("train_main_menu")
+        );
+        // 周活动卡片页。
+        let weekly = obs(vec![w("对阵AI", 0.30, 0.30), w("赛事等级", 0.50, 0.30)]);
+        assert_eq!(
+            brain.collect_training_frame(&weekly).map(|(t, _)| t),
+            Some("train_weekly_cards")
+        );
+        // 锦标赛卡片页。
+        let tourney = obs(vec![
+            w("锦标赛", 0.30, 0.10),
+            w("查看", 0.50, 0.50),
+            w("已结束", 0.60, 0.50),
+        ]);
+        assert_eq!(
+            brain.collect_training_frame(&tourney).map(|(t, _)| t),
+            Some("train_tournament_cards")
+        );
+        // 无关帧不抓。
+        let plain = obs(vec![w("FRA", 0.06, 0.055), w("38:28", 0.27, 0.055)]);
+        assert_eq!(brain.collect_training_frame(&plain), None);
+    }
+
+    #[test]
+    fn classify_scoreboard_frame_is_in_match() {
+        let brain = MatchBrain::new();
+        let o = obs(vec![
+            w("FRA", 0.06, 0.055),
+            w("ALB", 0.20, 0.055),
+            w("38:28", 0.27, 0.055),
+        ]);
+        assert_eq!(brain.classify(&o), PageKind::InMatch);
+    }
+
+    #[test]
+    fn classify_title_screen_and_full_time() {
+        let brain = MatchBrain::new();
+        let title = obs(vec![w("eFootball", 0.50, 0.50), w("X", 0.50, 0.60)]);
+        assert_eq!(brain.classify(&title), PageKind::TitleScreen);
+        let full = obs(vec![w("全场", 0.62, 0.074), w("下一步", 0.86, 0.92)]);
+        assert_eq!(brain.classify(&full), PageKind::FullTime);
+    }
+
+    #[test]
+    fn classify_black_and_watermark() {
+        let brain = MatchBrain::new();
+        let black = Observation {
+            words: vec![],
+            mostly_black: true,
+            ..Default::default()
+        };
+        assert_eq!(brain.classify(&black), PageKind::Black);
+        // 只有水印词（含中文水印词，避开 TitleScreen 的纯 ASCII 规则）。
+        let wm = obs(vec![w("eFootball", 0.50, 0.50), w("实况足球", 0.50, 0.55)]);
+        assert_eq!(brain.classify(&wm), PageKind::Watermark);
+        // 0 词且不黑：Unknown，不是 Black。
+        assert_eq!(brain.classify(&obs(vec![])), PageKind::Unknown);
+    }
+
+    #[test]
+    fn decide_black_waits_and_title_presses_x() {
+        let mut brain = MatchBrain::new();
+        let black = Observation {
+            words: vec![],
+            mostly_black: true,
+            ..Default::default()
+        };
+        assert_eq!(brain.decide(&black), BotAction::Wait(4000));
+        let title = obs(vec![w("eFootball", 0.50, 0.50), w("X", 0.50, 0.60)]);
+        assert_eq!(brain.decide(&title), BotAction::PressX);
+    }
+}

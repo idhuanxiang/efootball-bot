@@ -1,0 +1,1390 @@
+//! 周活动场景（`intlweekly`）。
+//!
+//! 对应 C# `Scenarios/Weekly/WeeklyEventScenario.cs`（+
+//! `WeeklyEventScenario.Challenge/SingleMatch/SquadPlan.cs`）与
+//! `WeeklyBrain.cs`（+ `WeeklyBrain.Challenge/Entry/Pick/SquadPlan.cs`），
+//! 参考基线 main v1.2.3。菜单侧状态机：
+//!
+//! ```text
+//! 主菜单 → 比赛页（扫格进活动板块）→ 活动列表 → 介绍页/入场弹窗
+//!   → 活动主页（主要奖励复查）→ X 活动设置（赛事等级/自动控制）
+//!   → 前往比赛 → 比赛中（共用流程）→ 赛后回主页循环
+//!   → 全部刷完 → 接力到联赛/天梯（配置 AfterCompleteModule）
+//! ```
+//!
+//! 子流程：挑战清单（逐卡扫描）、阵容挑战 Team Effort（比赛计划失效修复）。
+//!
+//! 移植口径与缺口：
+//! - 界面分类用 [`classify_weekly`]（`WeeklyBrain.Classify` 的 OCR+YOLO
+//!   移植；像素探针——列表绿勾、挑战卡锁/勾、侧边栏/介绍页按钮焦点、
+//!   比赛计划红点、主要奖励绿勾——不在 `Observation` 里，故：
+//!   绿勾完成态只认 OCR「获得的主要奖励」；挑战卡锁/勾读不出，
+//!   清单扫描按卡号顺序进卡、进过即记已尝试；介绍页/侧边栏焦点
+//!   改用固定归位导航）；
+//! - 赛后活动任务页（`PostMatchActivityController`，全屏活动地图）
+//!   是独立状态机，本文件未移植，见遗留说明；
+//! - 比赛内挂机节奏与场次记账只走引擎：比赛中只返回 `IdleTap`，
+//!   停止场次由引擎调 [`WeeklyScenario::check_match_stop`] 判定。
+
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use v2_core::AppConfig;
+
+use crate::scenarios::{
+    classify_menu, count_detect, cx, cy, detect_difficulty_options, find_tile_offset,
+    has_ocr_ok_button, has_ok_button, norm, word_contains, MenuScreen, Seq, DIFFICULTIES,
+};
+use crate::{BotAction, Observation, Scenario};
+
+/// 周活动菜单侧界面（C# `WkScreen`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WkScreen {
+    /// 非周活动界面，交给通用分类。
+    None,
+    /// 活动列表页（对阵AI / 对阵玩家 两个页签）。
+    EventsList,
+    /// 活动介绍页（巡回活动大图，光标默认在「进入」）。
+    EventIntro,
+    /// 进入活动时的弹窗（「设置专用比赛计划」等）。
+    EntryPopup,
+    /// 活动主页（左上「前往比赛」+ 右栏活动积分/主要奖励进度）。
+    EventHome,
+    /// 活动主页左列「比赛历史」面板点开的赛事列表页。
+    MatchHistory,
+    /// 活动设置浮层（按 X 呼出）。
+    EventSettings,
+    /// 左列「建议」被 A 点开后的建议面板。
+    AdvicePanel,
+    /// 挑战活动「挑战清单」弹窗。
+    ChallengeList,
+    /// 挑战解锁弹窗「挑战N已解锁 / OK」。
+    ChallengeUnlockPopup,
+    /// 单场周活动「选择赛事等级」整页。
+    EventDifficulty,
+    /// 挑战活动「选择地区」页。
+    RegionSelect,
+    /// 挑战活动「选择球队」页。
+    TeamSelect,
+    /// 球队选择后的确认弹窗「要使用<队名>吗？」。
+    TeamConfirm,
+    /// 阵容挑战（Team Effort）主页。
+    TeamEffortHome,
+    /// 阵容挑战入场弹窗「球员卡限制 / OK」。
+    PlayerCardRestrictPopup,
+    /// 赛后「无法进行比赛」弹窗。
+    MatchPlanInvalidPopup,
+    /// 比赛计划编辑页。
+    SquadLineupEdit,
+    /// 「自动配置球员」的选项弹窗。
+    AutoConfigOptions,
+}
+
+/// 阵容挑战是否已完成（C# `WeeklyBrain.IsActivityCompleted`）。
+/// 「活动已完成 / 不要忘记从收件箱领取奖励哦。」+ 全 100 GP 安慰奖
+///（奖励区 ≥2 处独立的「100 GP」；词级近似，见实现注释）。
+#[must_use]
+pub fn is_activity_completed(obs: &Observation) -> bool {
+    if obs.contains_joined("活动已完成") || obs.contains_joined("收件箱领取奖励") {
+        return true;
+    }
+    let hits = obs
+        .words
+        .iter()
+        .filter(|w| cx(w) > 0.35 && cy(w) > 0.50 && norm(&w.text) == "100GP")
+        .count();
+    hits >= 2
+}
+
+/// 阵容挑战（Team Effort）主页判定（C# `WeeklyBrain.IsTeamEffortHome`）。
+#[must_use]
+pub fn is_team_effort_home(obs: &Observation) -> bool {
+    obs.contains_joined("前往比赛")
+        && obs.contains_joined("赛程")
+        && (obs.contains_joined("下一场比赛")
+            || obs.contains_joined("赛事等级")
+            || is_activity_completed(obs))
+}
+
+/// 活动主页右栏「主要奖励已获得」的 OCR 部分
+///（C# `WeeklyBrain.IsMainRewardDone` 的 OCR 分支；绿勾像素探针未移植）。
+#[must_use]
+pub fn is_main_reward_done(obs: &Observation) -> bool {
+    obs.contains_joined("获得的主要奖励")
+}
+
+/// 阵容挑战入场弹窗「球员卡限制 / OK」（C# `IsPlayerCardRestrictPopup`）。
+#[must_use]
+pub fn is_player_card_restrict_popup(obs: &Observation) -> bool {
+    obs.contains_joined("球员卡限制")
+        || (obs.contains_joined("将无法在后续比赛中使用") && has_ocr_ok_button(obs))
+}
+
+/// 赛后「无法进行比赛」弹窗（C# `IsMatchPlanInvalidPopup`）。
+#[must_use]
+pub fn is_match_plan_invalid_popup(obs: &Observation) -> bool {
+    obs.contains_joined("无法进行比赛")
+        || (obs.contains_joined("不能在后续比赛中使用") && has_ocr_ok_button(obs))
+}
+
+/// 比赛计划编辑页左列侧边栏是否有「自动配置球员」（`x < 0.30` 限定在侧边栏列）。
+fn has_squad_sidebar(obs: &Observation) -> bool {
+    obs.words
+        .iter()
+        .any(|w| cx(w) < 0.30 && word_contains(w, "自动配置球员"))
+}
+
+/// 比赛计划编辑页（C# `IsSquadLineupEdit`）。
+#[must_use]
+pub fn is_squad_lineup_edit(obs: &Observation) -> bool {
+    has_squad_sidebar(obs)
+        && (obs.contains_joined("实时更新评价") || obs.contains_joined("球员详细数据"))
+}
+
+/// 「自动配置球员」选项弹窗（C# `IsAutoConfigOptionsPopup`）。
+#[must_use]
+pub fn is_auto_config_options_popup(obs: &Observation) -> bool {
+    has_squad_sidebar(obs) && obs.words.iter().any(|w| word_contains(w, "重视"))
+}
+
+/// 挑战解锁弹窗（C# `IsChallengeUnlockPopup`）。
+#[must_use]
+pub fn is_challenge_unlock_popup(obs: &Observation) -> bool {
+    if obs.contains_joined("已解锁")
+        && (has_ocr_ok_button(obs) || obs.contains_joined("测试自己的技巧"))
+    {
+        return true;
+    }
+    // 兜底：盖在挑战清单上的其它单按钮 OK 弹窗。
+    has_ocr_ok_button(obs)
+        && (obs.contains_joined("挑战清单") || has_challenge_list_card_numbers(obs))
+}
+
+/// 挑战清单卡号兜底特征（C# `HasChallengeListCardNumbers`）：
+/// 卡号带（y 0.15~0.40、x<0.72）左右两卡位各一枚 H≥0.08 的两位数字大字 + 底栏「返回」。
+#[must_use]
+pub fn has_challenge_list_card_numbers(obs: &Observation) -> bool {
+    let mut left = false;
+    let mut right = false;
+    for w in &obs.words {
+        if w.h < 0.08 || cy(w) < 0.15 || cy(w) > 0.40 || cx(w) >= 0.72 {
+            continue;
+        }
+        let t: String = norm(&w.text).to_ascii_uppercase().replace('O', "0");
+        if t.len() != 2 || !t.chars().all(|c| c.is_ascii_digit()) || t == "00" {
+            continue;
+        }
+        if cx(w) < 0.33 {
+            left = true;
+        } else {
+            right = true;
+        }
+    }
+    left && right && obs.contains_joined("返回")
+}
+
+/// 建议面板（C# `IsAdvicePanel`）。
+#[must_use]
+pub fn is_advice_panel(obs: &Observation) -> bool {
+    if obs.contains_joined("建议列表") || obs.contains_joined("场比赛的建议") {
+        return true;
+    }
+    let close_header = obs
+        .words
+        .iter()
+        .any(|w| cy(w) < 0.16 && word_contains(w, "关闭"));
+    close_header && (obs.contains_joined("分析师") || obs.contains_joined("建议"))
+}
+
+/// 顶部页签行是否有「对阵AI / 对阵玩家」（C# `HasMatchTabRow`，限 y<0.16）。
+fn has_match_tab_row(obs: &Observation) -> bool {
+    obs.words.iter().any(|w| {
+        cy(w) < 0.16 && (word_contains(w, "对阵AI") || word_contains(w, "对阵玩家"))
+    })
+}
+
+/// 单场周活动「选择赛事等级」整页（C# `IsEventDifficultyPage`）。
+#[must_use]
+pub fn is_event_difficulty_page(obs: &Observation) -> bool {
+    let title = obs
+        .words
+        .iter()
+        .any(|w| cy(w) < 0.18 && word_contains(w, "选择赛事等级"));
+    let left_count = DIFFICULTIES
+        .iter()
+        .filter(|d| {
+            obs.words
+                .iter()
+                .any(|w| cx(w) < 0.25 && word_contains(w, d))
+        })
+        .count();
+    title && left_count >= 2
+}
+
+/// 底栏「Y 随机」胶囊（词「随机」落在屏幕底部 y>0.85）。
+fn has_random_chip(obs: &Observation) -> bool {
+    obs.words
+        .iter()
+        .any(|w| cy(w) > 0.85 && word_contains(w, "随机"))
+}
+
+/// 球队确认弹窗「要使用<队名>吗？」（C# `IsTeamConfirmPopup`）。
+#[must_use]
+pub fn is_team_confirm_popup(obs: &Observation) -> bool {
+    obs.contains_joined("更改选择的球队")
+        || (obs.contains_joined("要使用") && obs.contains_joined("取消"))
+}
+
+/// 「选择地区」页（C# `IsRegionSelectPage`）。
+#[must_use]
+pub fn is_region_select_page(obs: &Observation) -> bool {
+    has_random_chip(obs) && obs.words.iter().any(|w| word_contains(w, "选择地区"))
+}
+
+/// 「选择球队」页（C# `IsTeamSelectPage`）。
+#[must_use]
+pub fn is_team_select_page(obs: &Observation) -> bool {
+    has_random_chip(obs) && obs.words.iter().any(|w| word_contains(w, "选择球队"))
+}
+
+/// 误入锦标赛页（C# `WeeklyBrain.IsTournamentPage`）。
+#[must_use]
+pub fn is_tournament_page(obs: &Observation) -> bool {
+    obs.contains_joined("参加锦标赛")
+        || (obs.contains_joined("自定义锦标赛")
+            && obs
+                .words
+                .iter()
+                .any(|w| cy(w) < 0.25 && word_contains(w, "锦标赛")))
+}
+
+/// 周活动界面分类（C# `WeeklyBrain.Classify` 的 OCR+YOLO 移植；
+/// 判定顺序与原版一致，像素探针分支除外，见模块文档）。
+#[must_use]
+pub fn classify_weekly(obs: &Observation) -> WkScreen {
+    if is_player_card_restrict_popup(obs) {
+        return WkScreen::PlayerCardRestrictPopup;
+    }
+    if is_match_plan_invalid_popup(obs) {
+        return WkScreen::MatchPlanInvalidPopup;
+    }
+    if is_auto_config_options_popup(obs) {
+        return WkScreen::AutoConfigOptions;
+    }
+    if is_squad_lineup_edit(obs) {
+        return WkScreen::SquadLineupEdit;
+    }
+    if is_challenge_unlock_popup(obs) {
+        return WkScreen::ChallengeUnlockPopup;
+    }
+    if obs.contains_joined("挑战清单") || has_challenge_list_card_numbers(obs) {
+        return WkScreen::ChallengeList;
+    }
+    if is_advice_panel(obs) {
+        return WkScreen::AdvicePanel;
+    }
+    // 比赛历史页：页首「比赛历史」（y<0.22）+ 底栏「返回」，且无「前往比赛」。
+    if !obs.contains_joined("前往比赛")
+        && obs.contains_joined("返回")
+        && obs
+            .words
+            .iter()
+            .any(|w| cy(w) < 0.22 && word_contains(w, "比赛历史"))
+    {
+        return WkScreen::MatchHistory;
+    }
+    if is_team_confirm_popup(obs) {
+        return WkScreen::TeamConfirm;
+    }
+    if is_region_select_page(obs) {
+        return WkScreen::RegionSelect;
+    }
+    if is_team_select_page(obs) {
+        return WkScreen::TeamSelect;
+    }
+    if is_event_difficulty_page(obs) {
+        return WkScreen::EventDifficulty;
+    }
+    // 盖层弹窗探测：主页词透过暗化背景仍可读，命中推进词/确认按钮即先清弹窗。
+    let ocr_popup_on_top = obs.contains_joined("下一步")
+        || obs.contains_joined("确认")
+        || has_ocr_ok_button(obs);
+    let yolo_confirm_on_top = count_detect(obs, 2) >= 1
+        && obs
+            .detects
+            .iter()
+            .any(|d| d.c == 2 && d.s >= 0.45 && d.y + d.h / 2.0 < 0.85);
+    let settings_title = obs
+        .words
+        .iter()
+        .any(|w| cy(w) < 0.2 && word_contains(w, "活动设置"));
+    let event_home_body = obs.contains_joined("前往比赛")
+        && (obs.contains_joined("总活动积分")
+            || obs.contains_joined("胜场积分")
+            || obs.contains_joined("球员加分")
+            || obs.contains_joined("主要奖励"));
+    let team_effort_home_body = is_team_effort_home(obs);
+    let team_effort_completed = team_effort_home_body && is_activity_completed(obs);
+    let popup_on_top = ocr_popup_on_top || (yolo_confirm_on_top && !team_effort_completed);
+    let events_list_tabs = has_match_tab_row(obs);
+    if popup_on_top && (settings_title || event_home_body || team_effort_home_body || events_list_tabs)
+    {
+        return WkScreen::EntryPopup;
+    }
+    if settings_title {
+        return WkScreen::EventSettings;
+    }
+    if obs.contains_joined("专用比赛计划") {
+        return WkScreen::EntryPopup;
+    }
+    if event_home_body {
+        return WkScreen::EventHome;
+    }
+    if team_effort_home_body {
+        return WkScreen::TeamEffortHome;
+    }
+    if events_list_tabs {
+        return WkScreen::EventsList;
+    }
+    // 活动介绍页：「进入」+「详情」两枚按钮同屏。
+    if obs.contains_joined("进入") && obs.contains_joined("详情") {
+        return WkScreen::EventIntro;
+    }
+    WkScreen::None
+}
+
+/// 活动设置浮层的解析结果（C# `WkActivitySettings`）。
+/// `None` = 该项 OCR 未读出（调用方保守处理，绝不盲按）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WkActivitySettings {
+    /// 赛事等级。
+    pub level: Option<String>,
+    /// 自动控制（开/关）。
+    pub auto_control: Option<bool>,
+    /// 弹性自动控制（开/关）。
+    pub flexible_auto_control: Option<bool>,
+}
+
+/// 解析活动设置浮层当前值（C# `WeeklyBrain.ParseActivitySettings` 的词级移植；
+/// C# 用 OCR 行，本移植用词块几何：值在标签下一行右半屏）。
+#[must_use]
+pub fn parse_activity_settings(obs: &Observation) -> WkActivitySettings {
+    let label_y = |needle: &str, exact: bool| -> Option<f32> {
+        obs.words
+            .iter()
+            .find(|w| {
+                if exact {
+                    norm(&w.text) == needle
+                } else {
+                    word_contains(w, needle)
+                }
+            })
+            .map(cy)
+    };
+    let value_below = |label_y: Option<f32>, is_level: bool| -> Option<String> {
+        let y = label_y?;
+        obs.words
+            .iter()
+            .find(|w| {
+                cx(w) > 0.45 && cy(w) > y + 0.015 && cy(w) < y + 0.13 && {
+                    let t = norm(&w.text);
+                    if is_level {
+                        DIFFICULTIES.iter().any(|d| t.contains(d))
+                    } else {
+                        t == "开" || t == "关"
+                    }
+                }
+            })
+            .map(|w| norm(&w.text))
+    };
+    let level_y = label_y("赛事等级", false);
+    let auto_y = label_y("自动控制", true);
+    let flex_y = label_y("弹性", false);
+    let level = value_below(level_y, true).and_then(|t| {
+        DIFFICULTIES
+            .iter()
+            .find(|d| t.contains(*d))
+            .map(|d| (*d).to_string())
+    });
+    let parse_switch = |y: Option<f32>| -> Option<bool> {
+        value_below(y, false).map(|t| t == "开")
+    };
+    WkActivitySettings {
+        level,
+        auto_control: parse_switch(auto_y),
+        flexible_auto_control: parse_switch(flex_y),
+    }
+}
+
+/// 挑战清单里一张可见卡的解析结果（C# `WkChallengeCard` 的 OCR 部分；
+/// 锁/勾像素探针未移植，`locked`/`checked` 恒为 `false`，见模块文档）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WkChallengeCard {
+    /// 卡上大字编号（1 起）。
+    pub index: i32,
+    /// 屏幕卡位（0=左卡，1=右卡）。
+    pub slot: i32,
+}
+
+/// 扫描挑战清单当前可见卡（C# `WeeklyBrain.ScanChallengeCards` 的 OCR 部分）。
+#[must_use]
+pub fn scan_challenge_cards(obs: &Observation) -> Vec<WkChallengeCard> {
+    let mut cards: Vec<WkChallengeCard> = Vec::new();
+    for w in &obs.words {
+        if w.h < 0.08 || cy(w) < 0.15 || cy(w) > 0.40 || cx(w) >= 0.72 {
+            continue;
+        }
+        let t: String = norm(&w.text).to_ascii_uppercase().replace('O', "0");
+        if t.len() != 2 || !t.chars().all(|c| c.is_ascii_digit()) || t == "00" {
+            continue;
+        }
+        if let Ok(n) = t.parse::<i32>() {
+            cards.push(WkChallengeCard {
+                index: n,
+                slot: if cx(w) < 0.33 { 0 } else { 1 },
+            });
+        }
+    }
+    cards.sort_by_key(|c| c.index);
+    cards.dedup_by_key(|c| c.index);
+    cards
+}
+
+/// 菜单侧流程阶段（C# `WeeklyEventScenario.WkPhase`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WkPhase {
+    /// 菜单导航：主菜单→比赛页→活动列表→进入当前槽位活动。
+    Flow,
+    /// 活动介绍页 + 入场弹窗连点推进，直到活动主页。
+    IntroPopups,
+    /// 活动主页：复查主要奖励 → 已完成拉黑返回 / 未完成按 X 开设置。
+    AtHome,
+    /// 活动设置浮层：逐项核验修正，全部就绪 B 返回。
+    Settings,
+    /// 赛事等级下拉已展开：按配置选择。
+    LevelDropdown,
+    /// 设置完成回活动主页：A 前往比赛，之后交给共用比赛流程。
+    LaunchReady,
+    /// 阵容挑战「比赛计划失效」修复。
+    MatchPlanSetup,
+    /// 主要奖励已完成：B 返回活动列表换下一个。
+    Retreating,
+    /// 挑战活动「挑战清单」。
+    ChallengeList,
+    /// 挑战全部完成/异常放弃：B 退介绍页退活动列表。
+    ChallengeRetreat,
+    /// 全部活动刷完且配置了接力模块：先 B 退回中性页后换场景。
+    Handoff,
+}
+
+/// 比赛计划修复子步骤（C# `WeeklyEventScenario.PlanStep`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlanStep {
+    /// 等主页/阵容页出现（弹窗关掉后先看主页红点，不重复按 Y）。
+    Waiting,
+    /// Y 已按：等比赛计划页/弹窗。
+    Open,
+    /// 阵容页：左移到侧边栏，走到「自动配置球员」。
+    Lineup,
+    /// 自动配置选项弹窗：选「重视能力值」。
+    Options,
+    /// 修复完成退出中。
+    Exiting,
+}
+
+/// 周活动场景。
+pub struct WeeklyScenario {
+    seq: Seq,
+    phase: WkPhase,
+    attempts: i32,
+    hub_step: i32,
+    hub_round: i32,
+    slot_index: i32,
+    done_slots: HashSet<i32>,
+    launch_nudge: i32,
+    focus_miss_at_advice: bool,
+    blacklist_escape: i32,
+    intro_enter_tries: i32,
+    challenge_slot: i32,
+    challenge_tried: HashSet<i32>,
+    challenge_attempts: i32,
+    pick_random_pressed: bool,
+    pick_same_frames: i32,
+    pick_next_attempts: i32,
+    pick_escapes: i32,
+    plan_step: PlanStep,
+    plan_attempts: i32,
+    options_tries: i32,
+    handoff_target: Option<String>,
+    handoff_done: bool,
+    stop_requested: bool,
+    last_screen: MenuScreen,
+    last_wk: WkScreen,
+    streak: i32,
+    title_since: Option<Instant>,
+}
+
+impl WeeklyScenario {
+    /// 新建。
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            seq: Seq::new(),
+            phase: WkPhase::Flow,
+            attempts: 0,
+            hub_step: 0,
+            hub_round: 0,
+            slot_index: 0,
+            done_slots: HashSet::new(),
+            launch_nudge: 0,
+            focus_miss_at_advice: false,
+            blacklist_escape: 0,
+            intro_enter_tries: 0,
+            challenge_slot: 0,
+            challenge_tried: HashSet::new(),
+            challenge_attempts: 0,
+            pick_random_pressed: false,
+            pick_same_frames: 0,
+            pick_next_attempts: 0,
+            pick_escapes: 0,
+            plan_step: PlanStep::Waiting,
+            plan_attempts: 0,
+            options_tries: 0,
+            handoff_target: None,
+            handoff_done: false,
+            stop_requested: false,
+            last_screen: MenuScreen::Unknown,
+            last_wk: WkScreen::None,
+            streak: 0,
+            title_since: None,
+        }
+    }
+
+    /// 是否应停止挂机（全部刷完且无接力，或接力已交出）。
+    #[must_use]
+    pub fn should_stop(&self) -> bool {
+        self.stop_requested
+    }
+
+    /// 取走接力目标（`AfterCompleteModule` 的值，`"intl"` / `"intlladder"`）。
+    /// 引擎在中性页（主菜单/比赛页）读到后切换场景。
+    pub fn take_handoff(&mut self) -> Option<String> {
+        self.handoff_target.take()
+    }
+
+    /// 当前槽位（0 起，按可见卡位计）。
+    #[must_use]
+    pub fn slot_index(&self) -> i32 {
+        self.slot_index
+    }
+
+    /// 已拉黑（完成）的槽位。
+    #[must_use]
+    pub fn done_slots(&self) -> &HashSet<i32> {
+        &self.done_slots
+    }
+
+    /// 场次停止判定（纯判定，记账在引擎）：`StopAfterMatches` 达标即请求停止。
+    pub fn check_match_stop(&mut self, matches_done: i32, cfg: &AppConfig) -> bool {
+        if cfg.weekly.stop_after_matches > 0 && matches_done >= cfg.weekly.stop_after_matches {
+            self.stop_requested = true;
+        }
+        self.stop_requested
+    }
+
+    fn set_phase(&mut self, phase: WkPhase) {
+        self.phase = phase;
+        self.attempts = 0;
+    }
+
+    /// 全部活动刷完：有接力配置 → `Handoff`，否则停止挂机
+    ///（C# `FinishAllEventsAsync`）。
+    fn finish_all_events(&mut self, cfg: &AppConfig) -> BotAction {
+        if !cfg.weekly.after_complete_module.trim().is_empty() {
+            self.set_phase(WkPhase::Handoff);
+            return BotAction::Back;
+        }
+        self.stop_requested = true;
+        BotAction::Nothing
+    }
+
+    /// 下一个未拉黑槽位（C# `ResolveNextEventSlot`）；≥4 = 全部刷完。
+    fn resolve_next_slot(&self) -> i32 {
+        let mut slot = self.slot_index;
+        while slot < 4 && self.done_slots.contains(&slot) {
+            slot += 1;
+        }
+        slot
+    }
+
+    /// 进入当前槽位活动（C# `EnterNextEventAsync`）：
+    /// 下×1（页签行→卡行）→ 饱和左移 → 右×槽位 → A。
+    fn enter_next_event(&mut self, cfg: &AppConfig) -> BotAction {
+        self.slot_index = self.resolve_next_slot();
+        if self.slot_index >= 4 {
+            return self.finish_all_events(cfg);
+        }
+        self.seq.push(BotAction::DpadDown);
+        self.seq.push_n(BotAction::DpadLeft, 6);
+        if self.slot_index > 0 {
+            self.seq
+                .push_n(BotAction::DpadRight, self.slot_index as usize);
+        }
+        self.seq.push(BotAction::Confirm);
+        self.set_phase(WkPhase::IntroPopups);
+        self.seq.next().unwrap_or(BotAction::Confirm)
+    }
+
+    /// 通用弹窗推进（C# `HandlePopupAsync` 的键序部分）：
+    /// 有「取消/关闭」先上移再 A（防 A 落在取消上），否则直接 A。
+    fn handle_popup(&mut self, obs: &Observation) -> BotAction {
+        if obs.contains_joined("取消") || obs.contains_joined("关闭") {
+            self.seq.push(BotAction::DpadUp);
+            self.seq.push(BotAction::Confirm);
+        } else {
+            self.seq.push(BotAction::Confirm);
+        }
+        self.seq.next().unwrap_or(BotAction::Confirm)
+    }
+
+    /// 介绍页按「进入」（C# `PressIntroEnterAsync`）：
+    /// 光标默认在「进入」直接 A；连续 4 次没推进改上移归位；
+    /// 详情说明面板已打开时当场 B 关闭。
+    fn press_intro_enter(&mut self, obs: &Observation) -> BotAction {
+        if obs.contains_joined("详情") && obs.contains_joined("关闭") {
+            return BotAction::Back;
+        }
+        self.intro_enter_tries += 1;
+        if self.intro_enter_tries >= 4 {
+            self.seq.push(BotAction::DpadUp);
+            self.seq.push(BotAction::Confirm);
+        } else {
+            self.seq.push(BotAction::Confirm);
+        }
+        self.seq.next().unwrap_or(BotAction::Confirm)
+    }
+
+    /// 活动已完成 → 拉黑槽位并返回列表换下一个（C# `RetireCompletedEventAsync`）。
+    fn retire_completed_event(&mut self) -> BotAction {
+        self.done_slots.insert(self.slot_index);
+        self.set_phase(WkPhase::Retreating);
+        BotAction::Back
+    }
+
+    /// 比赛计划失效修复：放弃，回到开赛准备（C# `AbandonPlanFixAsync`）。
+    fn abandon_plan_fix(&mut self) -> BotAction {
+        self.plan_step = PlanStep::Waiting;
+        self.set_phase(WkPhase::LaunchReady);
+        BotAction::Back
+    }
+
+    /// 比赛计划修复总调度（C# `HandleMatchPlanFixAsync` + `PlanStep` 分派）。
+    fn handle_match_plan_fix(&mut self, wk: WkScreen, obs: &Observation) -> BotAction {
+        // 弹窗优先清掉。
+        if matches!(
+            wk,
+            WkScreen::EntryPopup | WkScreen::ChallengeUnlockPopup | WkScreen::MatchPlanInvalidPopup
+        ) {
+            self.plan_attempts += 1;
+            if self.plan_attempts > 8 {
+                return self.abandon_plan_fix();
+            }
+            return self.handle_popup(obs);
+        }
+        match self.plan_step {
+            PlanStep::Waiting => {
+                if wk == WkScreen::SquadLineupEdit {
+                    self.plan_step = PlanStep::Lineup;
+                    self.plan_attempts = 0;
+                    return BotAction::Wait(900);
+                }
+                if wk == WkScreen::AutoConfigOptions {
+                    self.plan_step = PlanStep::Options;
+                    self.plan_attempts = 0;
+                    return BotAction::Wait(900);
+                }
+                if wk == WkScreen::TeamEffortHome {
+                    // 底栏 Y 打开比赛计划（C# BeginMatchPlanFixAsync）。
+                    self.plan_step = PlanStep::Open;
+                    self.plan_attempts = 0;
+                    return BotAction::PressY;
+                }
+                self.plan_attempts += 1;
+                if self.plan_attempts > 8 {
+                    return self.abandon_plan_fix();
+                }
+                BotAction::Wait(1200)
+            }
+            PlanStep::Open => {
+                // Y 已按：等比赛计划页/弹窗出现。
+                self.plan_attempts += 1;
+                if self.plan_attempts > 4 {
+                    return self.abandon_plan_fix();
+                }
+                self.plan_step = PlanStep::Waiting;
+                BotAction::Wait(2000)
+            }
+            PlanStep::Lineup => {
+                if wk == WkScreen::AutoConfigOptions {
+                    self.plan_step = PlanStep::Options;
+                    self.plan_attempts = 0;
+                    return BotAction::Wait(900);
+                }
+                if wk == WkScreen::TeamEffortHome {
+                    self.plan_step = PlanStep::Waiting;
+                    self.plan_attempts = 0;
+                    return BotAction::Wait(900);
+                }
+                if wk != WkScreen::SquadLineupEdit {
+                    self.plan_attempts += 1;
+                    if self.plan_attempts > 8 {
+                        return self.abandon_plan_fix();
+                    }
+                    return BotAction::Wait(1000);
+                }
+                self.plan_attempts += 1;
+                if self.plan_attempts > 16 {
+                    return self.abandon_plan_fix();
+                }
+                // 侧边栏焦点读不出（像素探针未移植）：固定归位——
+                // 左×6 到侧边栏 → 上×5 回顶 → 下×4 到「自动配置球员」→ A。
+                //（C# 常量：侧边栏 5 项，自动配置球员为最后一项。）
+                self.seq.push_n(BotAction::DpadLeft, 6);
+                self.seq.push_n(BotAction::DpadUp, 5);
+                self.seq.push_n(BotAction::DpadDown, 4);
+                self.seq.push(BotAction::Confirm);
+                self.plan_step = PlanStep::Options;
+                self.seq.next().unwrap_or(BotAction::Confirm)
+            }
+            PlanStep::Options => {
+                if wk != WkScreen::AutoConfigOptions {
+                    // 选项弹窗已关 → 退出修复。
+                    self.plan_step = PlanStep::Exiting;
+                    self.plan_attempts = 0;
+                    return BotAction::Wait(900);
+                }
+                self.options_tries += 1;
+                if self.options_tries > 5 {
+                    return self.abandon_plan_fix();
+                }
+                // 「重视能力值」选项：下移一格选中后 A（首次），之后直接 A。
+                if self.options_tries == 1 {
+                    self.seq.push(BotAction::DpadDown);
+                    self.seq.push(BotAction::Confirm);
+                } else {
+                    self.seq.push(BotAction::Confirm);
+                }
+                self.plan_step = PlanStep::Exiting;
+                self.seq.next().unwrap_or(BotAction::Confirm)
+            }
+            PlanStep::Exiting => {
+                if wk == WkScreen::TeamEffortHome {
+                    self.plan_step = PlanStep::Waiting;
+                    self.set_phase(WkPhase::LaunchReady);
+                    return BotAction::Wait(900);
+                }
+                self.plan_attempts += 1;
+                if self.plan_attempts > 4 {
+                    return self.abandon_plan_fix();
+                }
+                BotAction::Back
+            }
+        }
+    }
+
+    /// Flow 阶段（菜单导航）。
+    /// 返回 `Some(action)` = 已接管本轮，`None` = 交通用流程。
+    fn handle_flow(
+        &mut self,
+        wk: WkScreen,
+        ml: MenuScreen,
+        obs: &Observation,
+        cfg: &AppConfig,
+    ) -> Option<BotAction> {
+        let wk_handled: Option<BotAction> = match wk {
+            WkScreen::EventsList => Some(self.enter_next_event(cfg)),
+            WkScreen::EventIntro => {
+                if self.hub_step > 0 && is_tournament_page(obs) {
+                    return Some(BotAction::Back);
+                }
+                if self.done_slots.contains(&self.slot_index) {
+                    self.blacklist_escape += 1;
+                    if self.blacklist_escape > 3 {
+                        self.slot_index += 1;
+                        self.blacklist_escape = 0;
+                        self.set_phase(WkPhase::Flow);
+                        return Some(BotAction::Wait(800));
+                    }
+                    return Some(BotAction::Back);
+                }
+                self.hub_step = 0;
+                self.blacklist_escape = 0;
+                self.set_phase(WkPhase::IntroPopups);
+                Some(self.press_intro_enter(obs))
+            }
+            WkScreen::EventHome | WkScreen::TeamEffortHome => {
+                self.hub_step = 0;
+                if self.streak < 1 {
+                    return Some(BotAction::Wait(800));
+                }
+                self.set_phase(WkPhase::AtHome);
+                Some(BotAction::Wait(600))
+            }
+            WkScreen::EventSettings => {
+                self.hub_step = 0;
+                self.set_phase(WkPhase::Settings);
+                Some(BotAction::Wait(800))
+            }
+            WkScreen::ChallengeList => {
+                self.set_phase(WkPhase::ChallengeList);
+                Some(BotAction::Wait(800))
+            }
+            _ => None,
+        };
+        if let Some(a) = wk_handled {
+            return Some(a);
+        }
+        match ml {
+            MenuScreen::MainMenu => {
+                // 主菜单 → 比赛页：下×2 → 左×6 → A。
+                self.seq.push_n(BotAction::DpadDown, 2);
+                self.seq.push_n(BotAction::DpadLeft, 6);
+                self.seq.push(BotAction::Confirm);
+                Some(self.seq.next().unwrap_or(BotAction::Confirm))
+            }
+            MenuScreen::MatchHub => {
+                if self.hub_step > 3 {
+                    self.hub_round += 1;
+                    if self.hub_round > 2 {
+                        self.hub_step = 0;
+                        self.hub_round = 0;
+                        return Some(BotAction::Wait(30000));
+                    }
+                    self.hub_step = 0;
+                    return Some(BotAction::Back);
+                }
+                if self.hub_step == 0 && self.streak == 0 {
+                    return Some(BotAction::Wait(500));
+                }
+                // 一次定位「活动」磁贴；读不出退回逐格扫描。
+                let tiles = ["锦标赛", "活动", "我的联赛", "eFootball联赛", "友谊赛"];
+                if self.hub_step == 0 {
+                    if let Some(offset) = find_tile_offset(obs, "活动", &tiles) {
+                        self.seq.push_n(BotAction::DpadLeft, 6);
+                        self.seq.push_n(BotAction::DpadRight, offset);
+                        self.seq.push(BotAction::Confirm);
+                        self.hub_step = 1;
+                        return self.seq.next();
+                    }
+                }
+                self.seq.push_n(BotAction::DpadLeft, 6);
+                if self.hub_step > 0 {
+                    self.seq.push_n(BotAction::DpadRight, self.hub_step as usize);
+                }
+                self.seq.push(BotAction::Confirm);
+                self.hub_step += 1;
+                self.seq.next()
+            }
+            MenuScreen::HasConfirm => {
+                // 弹窗一律先按弹窗规则推进；比赛中/刚退出比赛的过场回放弹窗交通用流程快跳。
+                if obs.contains_any(&["今天的进球", "比赛回放", "进球回放", "精彩回放", "集锦"]) {
+                    return None;
+                }
+                if self.streak >= 6 {
+                    return None;
+                }
+                self.hub_step = 0;
+                Some(self.handle_popup(obs))
+            }
+            MenuScreen::LeaguePage | MenuScreen::PointsPage | MenuScreen::ItemList
+                if self.hub_step > 0 && wk == WkScreen::None =>
+            {
+                // 扫格途中按 A 打开了别的板块页：B 退回比赛页换下一格。
+                Some(BotAction::Back)
+            }
+            _ => None,
+        }
+    }
+
+    /// IntroPopups 阶段。
+    fn handle_intro_popups(
+        &mut self,
+        wk: WkScreen,
+        ml: MenuScreen,
+        obs: &Observation,
+    ) -> Option<BotAction> {
+        let wk_handled: Option<BotAction> = match wk {
+            WkScreen::EventIntro => Some(self.press_intro_enter(obs)),
+            WkScreen::EntryPopup
+            | WkScreen::PlayerCardRestrictPopup
+            | WkScreen::ChallengeUnlockPopup => Some(self.handle_popup(obs)),
+            WkScreen::ChallengeList => {
+                self.set_phase(WkPhase::ChallengeList);
+                Some(BotAction::Wait(800))
+            }
+            WkScreen::EventHome | WkScreen::TeamEffortHome => {
+                self.intro_enter_tries = 0;
+                self.set_phase(WkPhase::AtHome);
+                Some(BotAction::Wait(600))
+            }
+            WkScreen::EventsList => {
+                self.set_phase(WkPhase::Flow);
+                Some(BotAction::Wait(800))
+            }
+            WkScreen::RegionSelect | WkScreen::TeamSelect => {
+                // 选择页：各按一次 Y 随机后直接 A 下一步（无确认键、不来回随机）。
+                if !self.pick_random_pressed {
+                    self.pick_random_pressed = true;
+                    self.pick_same_frames = 0;
+                    return Some(BotAction::PressY);
+                }
+                self.pick_same_frames += 1;
+                if self.pick_same_frames < 2 {
+                    return Some(BotAction::Wait(1400));
+                }
+                if self.pick_next_attempts < 3 {
+                    self.pick_next_attempts += 1;
+                    return Some(BotAction::Confirm);
+                }
+                self.pick_escapes += 1;
+                if self.pick_escapes > 3 {
+                    self.stop_requested = true;
+                    return Some(BotAction::Nothing);
+                }
+                self.pick_random_pressed = false;
+                self.pick_next_attempts = 0;
+                Some(BotAction::Back)
+            }
+            WkScreen::TeamConfirm => {
+                // 默认焦点在「取消」：先上×1 再 A。
+                self.seq.push(BotAction::DpadUp);
+                self.seq.push(BotAction::Confirm);
+                Some(self.seq.next().unwrap_or(BotAction::Confirm))
+            }
+            _ => None,
+        };
+        if let Some(a) = wk_handled {
+            return Some(a);
+        }
+        // 已开赛（开赛链/比赛中/赛后弹窗链）：交通用流程。
+        if matches!(
+            ml,
+            MenuScreen::MatchStartPage | MenuScreen::InMatch | MenuScreen::FullTime
+        ) {
+            return None;
+        }
+        if obs.contains_any(&["下一步", "OK", "确认", "进入"]) {
+            return Some(self.handle_popup(obs));
+        }
+        self.attempts += 1;
+        if self.attempts > 10 {
+            self.set_phase(WkPhase::Flow);
+            return Some(BotAction::Back);
+        }
+        Some(BotAction::Wait(1500))
+    }
+
+    /// AtHome 阶段。
+    fn handle_at_home(&mut self, wk: WkScreen, obs: &Observation) -> Option<BotAction> {
+        match wk {
+            WkScreen::TeamEffortHome => {
+                if is_activity_completed(obs) {
+                    return Some(self.retire_completed_event());
+                }
+                // 阵容挑战主页无积分/主要奖励栏：跳过活动设置核验直接开赛。
+                self.set_phase(WkPhase::LaunchReady);
+                Some(BotAction::Wait(400))
+            }
+            WkScreen::EventHome => {
+                if is_main_reward_done(obs) {
+                    return Some(self.retire_completed_event());
+                }
+                self.set_phase(WkPhase::Settings);
+                Some(BotAction::PressX)
+            }
+            WkScreen::MatchPlanInvalidPopup => {
+                self.set_phase(WkPhase::MatchPlanSetup);
+                self.plan_step = PlanStep::Waiting;
+                self.plan_attempts = 0;
+                Some(self.handle_popup(obs))
+            }
+            WkScreen::ChallengeList => {
+                self.set_phase(WkPhase::ChallengeList);
+                Some(BotAction::Wait(800))
+            }
+            WkScreen::EventSettings => {
+                self.set_phase(WkPhase::Settings);
+                Some(BotAction::Wait(800))
+            }
+            WkScreen::EventsList => {
+                self.set_phase(WkPhase::Flow);
+                Some(BotAction::Wait(800))
+            }
+            _ => None,
+        }
+    }
+
+    /// Settings 阶段：逐项核验修正（每轮最多一个动作），全部就绪 B 返回。
+    /// 设置行顺序：0 赛事等级 / 1 自动控制 / 2 弹性自动控制。
+    fn handle_settings(
+        &mut self,
+        wk: WkScreen,
+        obs: &Observation,
+        cfg: &AppConfig,
+    ) -> Option<BotAction> {
+        // 单场周活动的「选择赛事等级」整页：在此选等级开赛。
+        if wk == WkScreen::EventDifficulty {
+            let wanted = &cfg.weekly.event_level;
+            if let Some(idx) = DIFFICULTIES.iter().position(|d| d == wanted) {
+                self.seq.push_n(BotAction::DpadUp, 4);
+                self.seq.push_n(BotAction::DpadDown, idx);
+                self.seq.push(BotAction::Confirm);
+                return self.seq.next();
+            }
+            return Some(BotAction::Wait(600));
+        }
+        if wk == WkScreen::EntryPopup {
+            return Some(self.handle_popup(obs));
+        }
+        if wk != WkScreen::EventSettings {
+            return None;
+        }
+        let settings = parse_activity_settings(obs);
+        let wanted_level = &cfg.weekly.event_level;
+        // 赛事等级不对 → 打开下拉选等级。
+        if let Some(level) = &settings.level {
+            if level != wanted_level {
+                self.set_phase(WkPhase::LevelDropdown);
+                // 归位到首行（赛事等级）后 A 展开下拉。
+                self.seq.push_n(BotAction::DpadUp, 9);
+                self.seq.push(BotAction::Confirm);
+                return self.seq.next();
+            }
+        }
+        // 自动控制强制开。
+        if settings.auto_control == Some(false) {
+            self.seq.push_n(BotAction::DpadUp, 9);
+            self.seq.push_n(BotAction::DpadDown, 1);
+            self.seq.push(BotAction::Confirm);
+            return self.seq.next();
+        }
+        // 弹性自动控制强制关。
+        if settings.flexible_auto_control == Some(true) {
+            self.seq.push_n(BotAction::DpadUp, 9);
+            self.seq.push_n(BotAction::DpadDown, 2);
+            self.seq.push(BotAction::Confirm);
+            return self.seq.next();
+        }
+        // 有项读不出：保守等待，不盲按。
+        if settings.level.is_none()
+            || settings.auto_control.is_none()
+            || settings.flexible_auto_control.is_none()
+        {
+            return Some(BotAction::Wait(600));
+        }
+        // 全部就绪：B 返回主页开赛。
+        self.set_phase(WkPhase::LaunchReady);
+        Some(BotAction::Back)
+    }
+
+    /// LevelDropdown 阶段：按配置选等级（下拉内焦点默认在首项，见实现注释）。
+    fn handle_level_dropdown(&mut self, obs: &Observation, cfg: &AppConfig) -> Option<BotAction> {
+        let wanted = &cfg.weekly.event_level;
+        let options = detect_difficulty_options(obs);
+        if options.is_empty() {
+            self.set_phase(WkPhase::Settings);
+            return Some(BotAction::Back);
+        }
+        if let Some(idx) = options.iter().position(|o| o == wanted) {
+            self.seq.push_n(BotAction::DpadDown, idx);
+            self.seq.push(BotAction::Confirm);
+            self.set_phase(WkPhase::Settings);
+            return self.seq.next();
+        }
+        self.set_phase(WkPhase::Settings);
+        Some(BotAction::Back)
+    }
+
+    /// LaunchReady 阶段：A 前往比赛（焦点归位档位递增）。
+    fn handle_launch_ready(
+        &mut self,
+        wk: WkScreen,
+        ml: MenuScreen,
+        obs: &Observation,
+    ) -> Option<BotAction> {
+        match wk {
+            WkScreen::MatchPlanInvalidPopup => {
+                self.set_phase(WkPhase::MatchPlanSetup);
+                self.plan_step = PlanStep::Waiting;
+                self.plan_attempts = 0;
+                return Some(self.handle_popup(obs));
+            }
+            WkScreen::MatchHistory => {
+                // A 落在比赛历史页：归位档位递增，B 退回主页再试。
+                self.launch_nudge = (self.launch_nudge + 1).min(3);
+                return Some(BotAction::Back);
+            }
+            WkScreen::AdvicePanel => {
+                // A 落在建议上：归位第一档改用上×2。
+                self.focus_miss_at_advice = true;
+                self.launch_nudge = (self.launch_nudge + 1).min(3);
+                return Some(BotAction::Back);
+            }
+            WkScreen::EventsList => {
+                self.set_phase(WkPhase::Flow);
+                return Some(BotAction::Wait(800));
+            }
+            WkScreen::TeamEffortHome | WkScreen::EventHome => {}
+            _ => return None,
+        }
+        // 已开赛（开赛链/比赛中/赛后弹窗链）：交通用流程，赛后回主页自动循环。
+        if matches!(
+            ml,
+            MenuScreen::MatchStartPage | MenuScreen::InMatch | MenuScreen::FullTime
+        ) {
+            self.set_phase(WkPhase::Flow);
+            self.launch_nudge = 0;
+            return None;
+        }
+        self.attempts += 1;
+        if self.attempts > 5 {
+            self.set_phase(WkPhase::Flow);
+            return Some(BotAction::Back);
+        }
+        // 开赛前的焦点归位档位：0=直接 A；1=上×1；2=左×2+上×2；3=左×4+上×6。
+        // 建议面板实证后第一档改用上×2。
+        match self.launch_nudge {
+            0 => {
+                self.seq.push(BotAction::Confirm);
+            }
+            1 => {
+                let ups = if self.focus_miss_at_advice { 2 } else { 1 };
+                self.seq.push_n(BotAction::DpadUp, ups);
+                self.seq.push(BotAction::Confirm);
+            }
+            2 => {
+                self.seq.push_n(BotAction::DpadLeft, 2);
+                self.seq.push_n(BotAction::DpadUp, 2);
+                self.seq.push(BotAction::Confirm);
+            }
+            _ => {
+                self.seq.push_n(BotAction::DpadLeft, 4);
+                self.seq.push_n(BotAction::DpadUp, 6);
+                self.seq.push(BotAction::Confirm);
+            }
+        }
+        self.seq.next()
+    }
+
+    /// ChallengeList 阶段：逐卡进卡（锁/勾探针未移植，按卡号顺序进卡）。
+    fn handle_challenge_list(&mut self, wk: WkScreen, obs: &Observation) -> Option<BotAction> {
+        match wk {
+            WkScreen::EventHome => {
+                self.set_phase(WkPhase::AtHome);
+                return Some(BotAction::Wait(600));
+            }
+            WkScreen::EventSettings => {
+                self.set_phase(WkPhase::Settings);
+                return Some(BotAction::Wait(800));
+            }
+            WkScreen::EventsList => {
+                self.set_phase(WkPhase::Flow);
+                return Some(BotAction::Wait(800));
+            }
+            WkScreen::ChallengeUnlockPopup => {
+                self.set_phase(WkPhase::ChallengeList);
+                return Some(self.handle_popup(obs));
+            }
+            WkScreen::ChallengeList => {}
+            _ => {
+                self.challenge_attempts += 1;
+                if self.challenge_attempts > 10 {
+                    self.set_phase(WkPhase::Flow);
+                    return Some(BotAction::Wait(600));
+                }
+                return Some(BotAction::Wait(1200));
+            }
+        }
+        let cards = scan_challenge_cards(obs);
+        let next = cards
+            .iter()
+            .find(|c| !self.challenge_tried.contains(&c.index));
+        let Some(card) = next else {
+            // 扫到尾全试过 = 全通关，退列表。
+            self.set_phase(WkPhase::ChallengeRetreat);
+            return Some(BotAction::Back);
+        };
+        self.challenge_tried.insert(card.index);
+        self.challenge_slot = card.slot;
+        // 饱和左移归位后右移到该卡 → A 进入。
+        self.seq.push_n(BotAction::DpadLeft, 6);
+        if card.slot > 0 {
+            self.seq.push_n(BotAction::DpadRight, card.slot as usize);
+        }
+        self.seq.push(BotAction::Confirm);
+        self.seq.next()
+    }
+
+    /// ChallengeRetreat 阶段。
+    fn handle_challenge_retreat(&mut self, wk: WkScreen) -> Option<BotAction> {
+        match wk {
+            WkScreen::ChallengeList => {
+                self.set_phase(WkPhase::ChallengeList);
+                Some(BotAction::Wait(800))
+            }
+            WkScreen::EventSettings => {
+                self.set_phase(WkPhase::Settings);
+                Some(BotAction::Wait(800))
+            }
+            WkScreen::EventsList => {
+                self.set_phase(WkPhase::Flow);
+                Some(BotAction::Wait(800))
+            }
+            _ => {
+                self.attempts += 1;
+                if self.attempts > 3 {
+                    self.set_phase(WkPhase::Flow);
+                    return Some(BotAction::Wait(600));
+                }
+                Some(BotAction::Back)
+            }
+        }
+    }
+
+    /// Handoff 阶段：到中性页（主菜单/比赛页）后交出接力目标。
+    fn handle_handoff(&mut self, ml: MenuScreen, obs: &Observation) -> Option<BotAction> {
+        if self.handoff_done {
+            return Some(BotAction::Nothing);
+        }
+        if matches!(ml, MenuScreen::MainMenu | MenuScreen::MatchHub) {
+            // 活动列表的词会干扰目标模块的界面判定，绝不在列表上直接交班。
+            return None;
+        }
+        if ml == MenuScreen::HasConfirm || has_ok_button(obs) {
+            return Some(self.handle_popup(obs));
+        }
+        self.attempts += 1;
+        if self.attempts > 3 {
+            return Some(BotAction::Confirm);
+        }
+        Some(BotAction::Back)
+    }
+}
+
+impl Default for WeeklyScenario {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Scenario for WeeklyScenario {
+    fn id(&self) -> &'static str {
+        "intlweekly"
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
+        if let Some(a) = self.seq.next() {
+            return a;
+        }
+        let wk = classify_weekly(obs);
+        let ml = if wk == WkScreen::None {
+            classify_menu(obs)
+        } else {
+            MenuScreen::Unknown
+        };
+        if wk == self.last_wk && ml == self.last_screen {
+            self.streak += 1;
+        } else {
+            self.streak = 0;
+            self.last_wk = wk;
+            self.last_screen = ml;
+        }
+        // 开赛成功清零（赛后回主页焦点通常已回前往比赛）。
+        if matches!(ml, MenuScreen::MatchStartPage | MenuScreen::InMatch) {
+            self.launch_nudge = 0;
+            self.focus_miss_at_advice = false;
+            self.intro_enter_tries = 0;
+        }
+        // Handoff：到中性页即交出目标。
+        if self.phase == WkPhase::Handoff {
+            if matches!(ml, MenuScreen::MainMenu | MenuScreen::MatchHub)
+                || (wk == WkScreen::None
+                    && matches!(ml, MenuScreen::MainMenu | MenuScreen::MatchHub))
+            {
+                let target = cfg.weekly.after_complete_module.trim().to_string();
+                if !target.is_empty() {
+                    self.handoff_target = Some(target);
+                    self.handoff_done = true;
+                    self.stop_requested = true;
+                    return BotAction::Nothing;
+                }
+                self.stop_requested = true;
+                return BotAction::Nothing;
+            }
+            if let Some(a) = self.handle_handoff(ml, obs) {
+                return a;
+            }
+        }
+        let handled = match self.phase {
+            WkPhase::Flow => self.handle_flow(wk, ml, obs, cfg),
+            WkPhase::IntroPopups => self.handle_intro_popups(wk, ml, obs),
+            WkPhase::AtHome => self.handle_at_home(wk, obs),
+            WkPhase::Settings => self.handle_settings(wk, obs, cfg),
+            WkPhase::LevelDropdown => self.handle_level_dropdown(obs, cfg),
+            WkPhase::LaunchReady => self.handle_launch_ready(wk, ml, obs),
+            WkPhase::MatchPlanSetup => Some(self.handle_match_plan_fix(wk, obs)),
+            WkPhase::Retreating => match wk {
+                WkScreen::EventsList => {
+                    self.slot_index += 1;
+                    self.set_phase(WkPhase::Flow);
+                    Some(BotAction::Wait(800))
+                }
+                _ => {
+                    self.attempts += 1;
+                    if self.attempts > 3 {
+                        self.set_phase(WkPhase::Flow);
+                        Some(BotAction::Wait(600))
+                    } else {
+                        Some(BotAction::Back)
+                    }
+                }
+            },
+            WkPhase::ChallengeList => self.handle_challenge_list(wk, obs),
+            WkPhase::ChallengeRetreat => self.handle_challenge_retreat(wk),
+            WkPhase::Handoff => None,
+        };
+        if let Some(a) = handled {
+            return a;
+        }
+        // 通用流程（比赛中/终场/弹窗/起始页/标题画面）。
+        match ml {
+            MenuScreen::InMatch => BotAction::IdleTap,
+            MenuScreen::FullTime
+            | MenuScreen::HasConfirm
+            | MenuScreen::KeyMatchDialog
+            | MenuScreen::PurchaseDialog => BotAction::Confirm,
+            MenuScreen::MatchStartPage => BotAction::Confirm,
+            MenuScreen::MatchPause => BotAction::Back,
+            MenuScreen::MainMenu => {
+                self.set_phase(WkPhase::Flow);
+                BotAction::Wait(800)
+            }
+            MenuScreen::TitleScreen => match self.title_since {
+                None => {
+                    self.title_since = Some(Instant::now());
+                    BotAction::Wait(2000)
+                }
+                Some(since) if since.elapsed() > Duration::from_secs(30) => {
+                    self.title_since = None;
+                    BotAction::PressX
+                }
+                Some(_) => BotAction::Wait(2000),
+            },
+            _ => BotAction::Wait(1500),
+        }
+    }
+}
