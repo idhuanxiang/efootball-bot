@@ -1,12 +1,13 @@
 namespace EfootballBot.Core.UI;
 
 /// <summary>
-/// 5 套主题 × 2 种外观世界（Liquid Glass 毛玻璃 / Windows 11 云母）调色板数据：
+/// 6 套主题 × 2 种外观世界（Liquid Glass 毛玻璃 / Windows 11 云母）调色板数据：
 /// 1. Obsidian（黑曜极夜 · 默认，纯黑毛玻璃，无紫无蓝）
 /// 2. Silver（霜银流光 · 冷调银灰毛玻璃，极简工业质感）
 /// 3. Violet（玄夜幻紫 · 幽邃暗紫毛玻璃，幻紫霓虹点缀）
 /// 4. Emerald（翡翠绿茵 · 深翡翠绿茵毛玻璃，战术仪表盘）
 /// 5. Crimson（绯焰流火 · 暗酒红绯焰毛玻璃，电竞锋芒）
+/// 6. Sky（天蓝晴空 · 深海军蓝毛玻璃，天蓝霓虹点缀）
 /// </summary>
 public static class ThemePalette
 {
@@ -225,6 +226,50 @@ public static class ThemePalette
         liquidEdgeLow: "#2AE11D48",
         liquidEdgeHover: "#C8FDA4AF");
 
+    private static readonly Dictionary<string, string> SkyPalette = BuildDarkPalette(
+        windowBg: "#FF0A1A2A",
+        contentBg: "#EA0A1A2A",
+        dialogBg: "#F40D2033",
+        glassBg: "#D9081826",
+        comboPopupBg: "#F00B1C2E",
+        chromeGlass: "#6B0F2438",
+        accent: "#FF38BDF8",
+        accentHover: "#FF7DD3FC",
+        accentGlow: "#FFBAE6FD",
+        accentLight: "#3338BDF8",
+        accentBorder: "#667DD3FC",
+        accentSoft: "#2438BDF8",
+        accentBorderStrong: "#99BAE6FD",
+        textOnAccent: "#FF111113",
+        logTag: "#FFBAE6FD",
+        brandFrom: "#FF7DD3FC",
+        brandTo: "#FF0284C7",
+        bannerFrom: "#FF0284C7",
+        bannerTo: "#FF075985",
+        heroGlowFrom: "#1F38BDF8",
+        heroGlowFade: "#0038BDF8",
+        heroTitleMid: "#FFE0F2FE",
+        heroTitleTo: "#FFBAE6FD",
+        toggleOn: "#FF38BDF8",
+        toggleThumbOn: "#FFFFFFFF",
+        primaryBtnFrom: "#667DD3FC",
+        primaryBtnMid: "#5238BDF8",
+        primaryBtnTo: "#3E0284C7",
+        primaryBtnStroke: "#99BAE6FD",
+        cardBorder: "#3E7DD3FC",
+        glassFillTop: "#287DD3FC",
+        glassFillMid: "#1638BDF8",
+        glassFillBottom: "#0E0A1A2A",
+        sideLeftBg: "#660E2233",
+        sideRightBg: "#540B1D2B",
+        cardBg: "#1C38BDF8",
+        liquidTop: "#407DD3FC",
+        liquidMid: "#1E38BDF8",
+        liquidLow: "#0A0A1A2A",
+        liquidEdge: "#A8BAE6FD",
+        liquidEdgeLow: "#2A38BDF8",
+        liquidEdgeHover: "#C8E0F2FE");
+
     /// <summary>按 (主题名, 外观世界) 取调色板；默认回落到黑曜极夜 / Liquid Glass。</summary>
     public static IReadOnlyDictionary<string, string> For(string? themeName, string? world = null)
     {
@@ -234,6 +279,7 @@ public static class ThemePalette
             ThemeManager.Violet => VioletPalette,
             ThemeManager.Emerald => EmeraldPalette,
             ThemeManager.Crimson => CrimsonPalette,
+            ThemeManager.Sky => SkyPalette,
             _ => ObsidianPalette,
         };
         var colors = new Dictionary<string, string>(baseDict, StringComparer.Ordinal);
@@ -260,7 +306,7 @@ public static class ThemePalette
         return colors;
     }
 
-    /// <summary>自检：2 世界 × 5 主题共 10 组调色板的 Token 键集必须完全一致。返回空数组表示完整。</summary>
+    /// <summary>自检：2 世界 × 6 主题共 12 组调色板的 Token 键集必须完全一致。返回空数组表示完整。</summary>
     public static string[] Validate()
     {
         var reference = For(ThemeManager.Obsidian, ThemeManager.WorldGlass);

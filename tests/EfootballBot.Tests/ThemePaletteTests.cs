@@ -9,7 +9,7 @@ public class ThemePaletteTests
     public void ThemeOrderAndWorldsMatchExpectedDefaults()
     {
         Assert.Equal(
-            [ThemeManager.Obsidian, ThemeManager.Silver, ThemeManager.Violet, ThemeManager.Emerald, ThemeManager.Crimson],
+            [ThemeManager.Obsidian, ThemeManager.Silver, ThemeManager.Violet, ThemeManager.Emerald, ThemeManager.Crimson, ThemeManager.Sky],
             ThemeManager.All);
         Assert.Equal([ThemeManager.WorldGlass, ThemeManager.WorldFluent], ThemeManager.Worlds);
         Assert.True(ThemeManager.IsGlassWorld(null));
@@ -65,8 +65,8 @@ public class ThemePaletteTests
         var windowBgs = ThemeManager.All.Select(t => ThemePalette.For(t, ThemeManager.WorldGlass)["WindowBg"]).ToList();
         var sideBgs = ThemeManager.All.Select(t => ThemePalette.For(t, ThemeManager.WorldGlass)["SideLeftBg"]).ToList();
 
-        Assert.Equal(5, windowBgs.Distinct().Count());
-        Assert.Equal(5, sideBgs.Distinct().Count());
+        Assert.Equal(6, windowBgs.Distinct().Count());
+        Assert.Equal(6, sideBgs.Distinct().Count());
         Assert.Equal("#FF08080A", windowBgs[0]); // Obsidian 默认纯黑毛玻璃
     }
 

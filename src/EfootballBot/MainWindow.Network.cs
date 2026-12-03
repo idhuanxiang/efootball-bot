@@ -84,7 +84,7 @@ public partial class MainWindow
         // AccentGlow 的 fallback：只在 Application 资源未建好 / token 缺失时用，
         // 取值 = 默认主题（黑曜极夜 / Glass）的 token 真实值 #FFD4D4DC（浅灰）。
         // 正常运行时 ThemeManager.ApplyThemeCore 全量写入 palette，fallback 不触发；
-        // 旧 fallback MediumSeaGreen 是饱和绿，与 5 套主题的 AccentGlow（浅灰/淡紫/薄荷/浅红）全都不符。
+        // 旧 fallback MediumSeaGreen 是饱和绿，与 6 套主题的 AccentGlow（浅灰/淡紫/薄荷/浅红/浅蓝）全都不符。
         private static readonly Brush AccentGlowFallback = new SolidColorBrush(Color.FromRgb(0xD4, 0xD4, 0xDC));
         private static Brush Ok => ResourceBrush("AccentGlow", AccentGlowFallback);
         private static Brush Warn => ResourceBrush("Warning", Brushes.Orange);

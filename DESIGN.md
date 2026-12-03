@@ -23,8 +23,8 @@
 - **Glass**：Liquid Glass 黑玻璃 —— 近纯黑毛玻璃 + 中性浅灰选中（不靠色相）+ 玻璃渐变卡片 + 抖色噪点。
 
 版式、字体阶梯、圆角、间距、响应式布局、页签体系两个世界**共用**（v7.4 的统一优化）；
-只有颜色 / 材质 / 投影 / 噪点 / 窗口不透明度随世界变。主题共 5 套（Obsidian / Silver / Violet / Emerald / Crimson，全部为暗黑），
-所以 token 表是 **5 主题 × 2 世界 = 10 组**。
+只有颜色 / 材质 / 投影 / 噪点 / 窗口不透明度随世界变。主题共 6 套（Obsidian / Silver / Violet / Emerald / Crimson / Sky，全部为暗黑），
+所以 token 表是 **6 主题 × 2 世界 = 12 组**。
 入口：左栏底部「主题与外观」→ 主题卡 + 外观风格卡；落盘为 `config.json` 的 `Theme` 与 `Appearance.World`。
 
 ---
@@ -41,7 +41,7 @@
 | `MainWindow.xaml` | 外壳：顶栏 / 左栏导航 / 右栏实时辅助 / 中栏容器（已精简至 ~1.28k 行，业务页已全部拆出） | 改外壳布局 |
 | `Views/*.xaml` / `Views/Shell/*.xaml` | 独立页面与外壳组件（UserControl）及复用控件（`StopConditionEditor` / `CommandPaletteOverlay`） | **加/改一个页面或组件** |
 | `MainWindow.Shell.cs` | **路由表**：一个页面在壳里的全部接线，一行数据 | **加一个页面 / 改导航** |
-| `Core/UI/ThemePalette.cs` | 10 组 token 表（5 主题 × 2 世界）+ 世界维度派生（`For()` 的 Fluent 分支） | **改配色 / 加 token** |
+| `Core/UI/ThemePalette.cs` | 12 组 token 表（6 主题 × 2 世界）+ 世界维度派生（`For()` 的 Fluent 分支） | **改配色 / 加 token** |
 | `Core/UI/ThemeManager.cs` | 应用 (主题, 世界)：写 token、重建渐变/投影/噪点、窗口材质与不透明度、完整性自检 | 加一个世界才动 |
 
 **一条硬规则**：`BasedOn="{StaticResource X}"` 只认同一个 ResourceDictionary 或上游字典里的 `X`。
@@ -93,9 +93,9 @@ Glass 世界强制 Acrylic（Mica 只有"纸感"，做不出透过去的黑玻�
 
 1. `Themes/Tokens.xaml` 加默认（Glass 暗色）值：
    `<SolidColorBrush x:Key="Xxx" Color="#FFxxxxxx"/>`
-2. `Core/UI/ThemePalette.cs` 里 **5 套主题的基础表**各加一行（共 5 行；Fluent 世界不另建表，
-   由 `ThemePalette.For()` 的 Fluent 分支在取表时派生覆盖，所以 5 主题 × 2 世界 = 10 组）。
-3. 如果它只跟世界走（不需要每个主题单独调色），别写 5 遍 —— 加进 `For()` 的 Fluent 分支，
+2. `Core/UI/ThemePalette.cs` 里 **6 套主题的基础表**各加一行（共 6 行；Fluent 世界不另建表，
+   由 `ThemePalette.For()` 的 Fluent 分支在取表时派生覆盖，所以 6 主题 × 2 世界 = 12 组）。
+3. 如果它只跟世界走（不需要每个主题单独调色），别写 6 遍 —— 加进 `For()` 的 Fluent 分支，
    Fluent 侧由既有 token 派生、Glass 侧给常数，各写一次就够。
 
 漏第 2 步不会崩，但那个主题下这块区域会退回默认值 —— 所以启动时会自检并写日志：
@@ -279,7 +279,7 @@ pwsh -File tools\ui-crop.ps1 -In "_reference\shots\check\page-settings.png" `
 `network:2`、`github:1`、`update:1`、`feedback:1`、`game:cn`。
 
 检查清单（每次改 UI 都过一遍）：
-- [ ] 5 套主题各看一遍（改 `data\config.json` 的 `Theme` 后重启）
+- [ ] 6 套主题各看一遍（改 `data\config.json` 的 `Theme` 后重启）
 - [ ] 文字没有被栏宽裁掉（左栏 212px、卡片最窄 ~380px）
 - [ ] 一排页签里"当前在哪一页"一眼可辨
 - [ ] 悬停/按下/禁用都有反馈，禁用态看得懂

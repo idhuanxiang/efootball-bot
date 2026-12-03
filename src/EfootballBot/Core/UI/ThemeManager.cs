@@ -9,12 +9,13 @@ using Wpf.Ui.Controls;
 namespace EfootballBot.Core.UI;
 
 /// <summary>
-/// 主题切换管理：5 套暗黑毛玻璃配色 × 2 种外观世界（默认 Liquid Glass 黑玻璃 / Windows 11 云母）。
+/// 主题切换管理：6 套暗黑毛玻璃配色 × 2 种外观世界（默认 Liquid Glass 黑玻璃 / Windows 11 云母）。
 /// 1. Obsidian（黑曜极夜 · 默认）
 /// 2. Silver（霜银流光）
 /// 3. Violet（玄夜幻紫）
 /// 4. Emerald（翡翠绿茵）
 /// 5. Crimson（绯焰流火）
+/// 6. Sky（天蓝晴空 · 浅蓝主题，曲线与示意图同色）
 /// </summary>
 public static class ThemeManager
 {
@@ -23,8 +24,9 @@ public static class ThemeManager
     public const string Violet = "Violet";
     public const string Emerald = "Emerald";
     public const string Crimson = "Crimson";
+    public const string Sky = "Sky";
 
-    public static readonly string[] All = [Obsidian, Silver, Violet, Emerald, Crimson];
+    public static readonly string[] All = [Obsidian, Silver, Violet, Emerald, Crimson, Sky];
 
     /// <summary>视觉世界：Liquid Glass（默认，近纯黑毛玻璃 + 玻璃渐变卡片 + 抖色噪点）。</summary>
     public const string WorldGlass = "Glass";
@@ -56,6 +58,7 @@ public static class ThemeManager
         Violet => "玄夜幻紫",
         Emerald => "翡翠绿茵",
         Crimson => "绯焰流火",
+        Sky => "天蓝晴空",
         _ => "黑曜极夜",
     };
 

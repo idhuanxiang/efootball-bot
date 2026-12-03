@@ -735,7 +735,7 @@ public sealed class AppConfig
     [JsonPropertyName("SchemaVersion")]
     public int SchemaVersion { get; set; } = CurrentSchemaVersion;
 
-    public string Theme { get; set; } = "Obsidian"; // Obsidian / Silver / Violet / Emerald / Crimson
+    public string Theme { get; set; } = "Obsidian"; // Obsidian / Silver / Violet / Emerald / Crimson / Sky
     /// <summary>OCR 识别引擎：SimdPaddle（纯托管 PP-OCR，默认）/ RapidV6（ONNX Runtime CPU）/
     /// Sidecar（Rust vision-svc）/ UnlimitedOcr（外部 VLM 服务，HTTP 接入）。
     /// 旧版按 index 逐条比对得到的「约 12% 一致率」会在两侧框数/排序不同时整体错位，

@@ -443,7 +443,7 @@ public partial class MainWindow
     // 取值 = 默认主题（黑曜极夜 / Glass）的 token 真实值（ThemePalette.cs ObsidianPalette）：
     // Accent #FFF2F2F7（近白）、AccentLight #26FFFFFF（15% 白半透明）、CardBorder #20FFFFFF（12.5% 白半透明）。
     // 正常运行时 ThemeManager.ApplyThemeCore 全量写入 palette，ResourceBrush 直接命中资源，fallback 不触发；
-    // 旧 fallback（LightBlue / DodgerBlue / DimGray）与 5 套主题的真实值全都不符，触发时整张卡片会变蓝/变灰。
+    // 旧 fallback（LightBlue / DodgerBlue / DimGray）与 6 套主题的真实值全都不符，触发时整张卡片会变蓝/变灰。
     // 写法照抄 ConnectionOverlay.xaml.cs 的静态 fallback 画笔先例，不动正常路径的颜色。
     private static readonly Brush FallbackAccent = new SolidColorBrush(Color.FromRgb(0xF2, 0xF2, 0xF7));
     private static readonly Brush FallbackAccentLight = new SolidColorBrush(Color.FromArgb(0x26, 0xFF, 0xFF, 0xFF));
@@ -513,6 +513,7 @@ public partial class MainWindow
         Reset(CardViolet);
         Reset(CardEmerald);
         Reset(CardCrimson);
+        Reset(CardSky);
 
         var selected = ThemeManager.NormalizeTheme(theme) switch
         {
@@ -520,6 +521,7 @@ public partial class MainWindow
             ThemeManager.Violet => CardViolet,
             ThemeManager.Emerald => CardEmerald,
             ThemeManager.Crimson => CardCrimson,
+            ThemeManager.Sky => CardSky,
             _ => CardObsidian,
         };
         selected.Background = ResourceBrush("AccentLight", FallbackAccentLight);

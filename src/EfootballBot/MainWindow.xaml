@@ -86,7 +86,7 @@
                     </Button>
                     <Button x:Name="BtnTheme" Style="{StaticResource GhostBtn}" Height="32" MinHeight="32" Width="32" Padding="0"
                             AutomationProperties.Name="主题与外观"
-                            ToolTip="切换 5 套主题与外观风格（黑曜极夜 / 霜银流光 / 玄夜幻紫 / 翡翠绿茵 / 绯焰流火）"
+                            ToolTip="切换 6 套主题与外观风格（黑曜极夜 / 霜银流光 / 玄夜幻紫 / 翡翠绿茵 / 绯焰流火 / 天蓝晴空）"
                             Click="BtnTheme_Click">
                         <Path Style="{StaticResource IconPath}"
                               Stroke="{Binding Foreground,RelativeSource={RelativeSource AncestorType=Button}}"
@@ -1189,7 +1189,7 @@
                                Foreground="{DynamicResource TextSecondary}"
                                HorizontalAlignment="Center" Margin="0,5,0,18"/>
 
-                    <!-- 5 套主题卡片：背景毛玻璃色随主题变化，上排 3 张 + 下排 2 张居中 -->
+                    <!-- 6 套主题卡片：背景毛玻璃色随主题变化，上排 3 张 + 下排 3 张 -->
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
                         <!-- 1. 黑曜极夜 · 经典纯黑毛玻璃（默认） -->
                         <Border x:Name="CardObsidian" Style="{StaticResource ThemePickCard}" CornerRadius="12"
@@ -1352,6 +1352,37 @@
                                            Foreground="{DynamicResource TextMuted}" HorizontalAlignment="Center"/>
                             </StackPanel>
                         </Border>
+                        <!-- 6. 天蓝晴空 · 深海军蓝毛玻璃 -->
+                        <Border x:Name="CardSky" Style="{StaticResource ThemePickCard}" CornerRadius="12"
+                                Padding="4" Margin="6" Background="Transparent"
+                                BorderBrush="{DynamicResource CardBorder}" BorderThickness="2"
+                                MouseLeftButtonUp="ThemeCard_Click" Tag="Sky"
+                                Focusable="True" FocusVisualStyle="{StaticResource AppFocusVisual}"
+                                KeyDown="ThemeCard_KeyDown" AutomationProperties.Name="天蓝晴空">
+                            <StackPanel>
+                                <Border CornerRadius="10" Width="178" Height="96" Background="#FF0A1A2A"
+                                        BorderBrush="#4838BDF8" BorderThickness="1" Padding="8">
+                                    <Grid>
+                                        <Rectangle Width="32" Height="78" Fill="#FF0E2233" RadiusX="5" RadiusY="5"
+                                                   HorizontalAlignment="Left" VerticalAlignment="Top"/>
+                                        <Rectangle Width="22" Height="8" Fill="#FF38BDF8" RadiusX="4" RadiusY="4"
+                                                   HorizontalAlignment="Left" Margin="5,10,0,0" VerticalAlignment="Top"/>
+                                        <StackPanel Margin="41,4,0,0">
+                                            <Rectangle Height="6" Width="84" Fill="#FFFFFFFF" RadiusX="3" RadiusY="3" Margin="0,0,0,7"/>
+                                            <Rectangle Height="4" Width="64" Fill="#FFBAE6FD" Opacity="0.7" RadiusX="2" RadiusY="2" Margin="0,0,0,5"/>
+                                            <Rectangle Height="4" Width="74" Fill="#FF8FB8CC" RadiusX="2" RadiusY="2" Margin="0,0,0,7"/>
+                                            <Rectangle Height="12" Width="46" Fill="#FF38BDF8" RadiusX="4" RadiusY="4" HorizontalAlignment="Left"/>
+                                        </StackPanel>
+                                    </Grid>
+                                </Border>
+                                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,7,0,1">
+                                    <Ellipse Width="7" Height="7" Fill="#FF38BDF8" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                    <TextBlock Text="天蓝晴空" FontSize="{StaticResource FontSize13_5}" FontWeight="SemiBold"/>
+                                </StackPanel>
+                                <TextBlock Text="Sky" FontSize="{StaticResource FontSize11}" Margin="0,2,0,2"
+                                           Foreground="{DynamicResource TextMuted}" HorizontalAlignment="Center"/>
+                            </StackPanel>
+                        </Border>
                     </StackPanel>
 
                     <!-- 外观风格（Liquid Glass 排第一且默认；Windows 11 云母排第二） -->
@@ -1488,12 +1519,12 @@
 
                     <!-- 操作按钮固定底栏：小窗口下内容可滚动，按钮始终可见 -->
                     <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,18,0,0">
-                        <Button x:Name="BtnThemeCancel" Content="取消" Style="{StaticResource GhostBtn}"
-                                Width="112" Height="36" Margin="0,0,10,0"
-                                Click="BtnThemeCancel_Click"/>
                         <Button x:Name="BtnThemeConfirm" Content="保存应用" Style="{StaticResource PrimaryBtn}"
-                                Width="156" Height="36"
+                                Width="156" Height="36" Margin="0,0,10,0"
                                 Click="BtnThemeConfirm_Click" Visibility="Collapsed"/>
+                        <Button x:Name="BtnThemeCancel" Content="取消" Style="{StaticResource GhostBtn}"
+                                Width="112" Height="36"
+                                Click="BtnThemeCancel_Click"/>
                     </StackPanel>
                 </Grid>
                 </Border>
