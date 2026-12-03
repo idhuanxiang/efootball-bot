@@ -6,6 +6,10 @@
 > 本仓库自 v1.0.0 起独立维护，仅面向 Steam 国际服。v9.4.7 及更早的历史条目属于原始项目
 > （原作者 Dabao#1392，原始仓库 https://github.com/abababaaaa/efootball-bot），不在本仓库重复记录。
 
+## v1.2.1
+
+本版推进了底层核心模块的 Rust 混合架构落地。首先清理了 Rust 视觉侧车 `vision-svc` 全部 11 条编译警告，并补充 9 类 YOLO 输出解码（`[1, 13, 8400]`）与 NMS 单元测试；其次新增零第三方依赖的 Rust 网络抓包解析库 `rust/net-probe`（`efootball_net.dll`）与 C# `NativeNetProbe` 桥接，在 `InGameConnectionMonitor` 高频抓包回调中实现零分配 IPv4/UDP/STUN 解析并保留自动回退托管解析；最后将进程内虚拟手柄代理迁入 Rust workspace（`rust/xinput-proxy`），严格对齐 `pad_shared.h` 104 字节 `PadSharedV1` 共享内存 ABI 与 `System32` 导出序号布局（`xinput1_3.dll` / `xinput1_4.dll`），并接入 CI 自动校验与产线打包。
+
 ## v1.2.0
 
 界面与动效方面，新增第六套「天蓝晴空（Sky）」主题并实现主题切换与弹窗开合全直达无排队，重构全仓动效缓动与三态减弱动态门控（支持交错入场、右栏防抽搐、列表与悬浮窗过渡）；首页「近 7 天场次」重做为股票图风格曲线，采用 Fritsch–Carlson 单调三次样条、铺满边距与像素对齐参考线、极简节点、星期轴标签与峰值自适应避让准星胶囊，并支持切主题实时重绘。

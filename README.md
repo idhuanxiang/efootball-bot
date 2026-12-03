@@ -95,7 +95,7 @@
 
 ## 工具与增强
 
-- **网络监测**：内置 155 条中文名 eFootball 服务器清单（游戏服 ICMP / 更新服 TCP）一键测速与排序筛选；基于 Npcap 捕获本机 UDP 自动识别对战连接，提供每秒延迟/丢包实时统计、游戏内**置顶悬浮窗**及 `data\network\matchlog.csv` 对战日志记录。
+- **网络监测**：内置 155 条中文名 eFootball 服务器清单（游戏服 ICMP / 更新服 TCP）一键测速与排序筛选；基于 Npcap 捕获本机 UDP 自动识别对战连接（支持 Rust 原生零分配抓包解析 `efootball_net.dll` 与托管自动回退），提供每秒延迟/丢包实时统计、游戏内**置顶悬浮窗**及 `data\network\matchlog.csv` 对战日志记录。
 - **对战线路**：提供「强制 P2P 匹配」（通过 Windows 防火墙绑定 `eFootball.exe` 屏蔽测速端口，**零驱动、不触发杀软误报**，关闭即清理规则还原，可选同时屏蔽 TCP 服务器模式）与「更新服测速加速」（将最快 CDN 边缘 IP 写入独立 hosts 标记块）。
 - **GitHub 加速**：内置开源 [FastGithub](https://github.com/Yoolk233/FastGithub) 1.2.0 内核（约 44 MB，首次按需从镜像链下载），通过「候选池 + DoH → TCP 初筛 → HTTPS 复验」择优写入 hosts，不接管系统代理也不安装根证书；同步支持镜像下载加速与 `--selftest` 域名测速。
 - **窗口防卡死**：当游戏窗口被移出屏幕、停靠异常或难以找回时，一键拉回原位或主屏居中。
