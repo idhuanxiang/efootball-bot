@@ -60,7 +60,7 @@ public partial class MainWindow
                 Width = 46,
                 FontSize = Typography.Size11_5,
                 VerticalAlignment = VerticalAlignment.Top,
-                Foreground = (Brush)Application.Current.Resources["TextMuted"],
+                Foreground = ResourceBrush("TextMuted", Brushes.Gray),
             };
             DockPanel.SetDock(tb, Dock.Left);
             var body = new TextBlock

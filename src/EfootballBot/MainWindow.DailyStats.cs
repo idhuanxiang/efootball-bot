@@ -174,7 +174,7 @@ public partial class MainWindow
             var countTb = new TextBlock
             {
                 Text = w.Matches > 0 ? w.Matches.ToString() : "",
-                FontSize = 10.5,
+                FontSize = Typography.Size10_5,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 Margin = new Thickness(0, 0, 0, 2),
             };
@@ -188,7 +188,7 @@ public partial class MainWindow
             var dayTb = new TextBlock
             {
                 Text = isToday ? "今天" : dayName,
-                FontSize = 11,
+                FontSize = Typography.Size11,
                 FontWeight = isToday || isSelected ? FontWeights.SemiBold : FontWeights.Normal,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Bottom,
@@ -541,7 +541,7 @@ public partial class MainWindow
         var bubbleText = new TextBlock
         {
             Text = $"{week[0].Matches} 场",
-            FontSize = 11, FontWeight = FontWeights.SemiBold,
+            FontSize = Typography.Size11, FontWeight = FontWeights.SemiBold,
             Foreground = Brushes.White,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,

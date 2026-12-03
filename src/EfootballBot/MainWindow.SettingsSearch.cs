@@ -72,7 +72,7 @@ public partial class MainWindow
                 SettingsSearchResults.Children.Add(new TextBlock
                 {
                     Text = "当前所有常用设置均为默认值。",
-                    FontSize = 12,
+                    FontSize = Typography.Size12,
                     Foreground = (System.Windows.Media.Brush)FindResource("TextMuted"),
                 });
                 return;
@@ -117,7 +117,7 @@ public partial class MainWindow
                 row.Children.Add(new TextBlock
                 {
                     Text = $"{item.Label}：{item.Current}（默认：{item.Default}）",
-                    FontSize = 12,
+                    FontSize = Typography.Size12,
                     VerticalAlignment = VerticalAlignment.Center,
                     Foreground = (System.Windows.Media.Brush)FindResource("TextSecondary"),
                 });
@@ -136,7 +136,7 @@ public partial class MainWindow
             SettingsSearchResults.Children.Add(new TextBlock
             {
                 Text = "没有匹配的设置项，换个关键字试试（如：热键、OCR、节奏）",
-                FontSize = 12,
+                FontSize = Typography.Size12,
                 Foreground = (System.Windows.Media.Brush)FindResource("TextMuted"),
                 Margin = new Thickness(2, 0, 0, 0),
             });

@@ -26,15 +26,19 @@ public partial class MainWindow
     // ---------------- 日志 / 统计 ----------------
 
     // 代码颜色改为运行时从 Application 资源读取（跟随主题）
-    private static Brush BrushOk => (Brush)Application.Current.Resources["Success"];
-    private static Brush BrushBad => (Brush)Application.Current.Resources["Danger"];
-    private static Brush BrushIdle => (Brush)Application.Current.Resources["EnvDotIdle"];
-    private static Brush BrushWarn => (Brush)Application.Current.Resources["Warning"];
-    private static Brush BrushLogInfo => (Brush)Application.Current.Resources["LogInfo"];
+    // #1 同款写法（见 Core/UI/LogFormat.cs）：Application 未建好或 key 缺失时回落到同色系统画笔，
+    // 绝不抛 NullReferenceException / KeyNotFoundException（单测与早期调用无 Application）。
+    private static Brush ResourceBrush(string key, Brush fallback)
+        => Application.Current?.TryFindResource(key) as Brush ?? fallback;
+    private static Brush BrushOk => ResourceBrush("Success", Brushes.MediumSeaGreen);
+    private static Brush BrushBad => ResourceBrush("Danger", Brushes.Red);
+    private static Brush BrushIdle => ResourceBrush("EnvDotIdle", Brushes.Gray);
+    private static Brush BrushWarn => ResourceBrush("Warning", Brushes.Orange);
+    private static Brush BrushLogInfo => ResourceBrush("LogInfo", Brushes.WhiteSmoke);
     // 日志分段配色（跟随主题，保证浅色与深色主题下都清晰可读）
-    private static Brush BrushLogTime => (Brush)Application.Current.Resources["LogTime"];
+    private static Brush BrushLogTime => ResourceBrush("LogTime", Brushes.SlateGray);
     // 模块前缀（[我的联赛] / [启动]）用次级灰：它是每行都一样的常量，不该跟正文抢注意力
-    private static Brush BrushLogTag => (Brush)Application.Current.Resources["TextMuted"];
+    private static Brush BrushLogTag => ResourceBrush("TextMuted", Brushes.Gray);
 
     private ScrollViewer? _logScrollViewer;
     private int _copyLogBadgeSeq;

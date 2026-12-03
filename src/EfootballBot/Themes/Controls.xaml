@@ -6,10 +6,13 @@
          同一控件的所有状态（默认/悬停/按下/选中/禁用）必须写在同一个 ControlTemplate 里。
          ================================================================== -->
 
-    <!-- 减弱动态门控（#6 返工）：全应用唯一用到 VSM 过渡的是默认 CheckBox 的 CheckStates；
-         该样式用 CustomVisualStateManager 指向此共享实例；其余模板动画（Trigger /
-         EventTrigger 里的 BeginStoryboard）接不上 VSM 门控，减弱动态时照常播放，见
-         Core/UI/ReducedMotionVisualStateManager.cs。 -->
+    <!-- 减弱动态门控（#6 返工）：VSM 过渡已接管默认 CheckBox 的 CheckStates（滑块滑动）、
+         SegTab / PillSegTab / LeftGameNavRadio / SubTab 的 CheckStates（选中淡入）与
+         PrimaryBtn / DangerOutlineBtn 的 CommonStates（松开回弹）；各样式用
+         CustomVisualStateManager 指向此共享实例。仍走 Trigger Enter/ExitActions、
+         减弱动态时照常播放的只剩 ModuleRadio（IsChecked ∧ Tag=Active 双条件）、
+         NavToolBtn（Tag=Active）、PageScroll 滚动条（ScrollViewer 没有 VSM 状态）——
+         框架没有对应的状态可驱动，见 Core/UI/ReducedMotionVisualStateManager.cs。 -->
     <ui:ReducedMotionVisualStateManager x:Key="ReducedMotionVSM"/>
 
     <!-- ============ 左栏模块选择（WorkBuddy 风格：规整小圆角矩形 + 左侧细指示条） ============ -->
@@ -180,6 +183,7 @@
          与底色融为一体又明显区分于普通 GhostBtn ============ -->
     <Style x:Key="PrimaryBtn" TargetType="Button">
         <Setter Property="FocusVisualStyle" Value="{StaticResource AppFocusVisual}"/>
+        <Setter Property="VisualStateManager.CustomVisualStateManager" Value="{StaticResource ReducedMotionVSM}"/>
         <Setter Property="Background" Value="{DynamicResource PrimaryBtnFill}"/>
         <Setter Property="Foreground" Value="{DynamicResource TextOnPrimary}"/>
         <Setter Property="BorderBrush" Value="{DynamicResource PrimaryBtnStroke}"/>
@@ -193,6 +197,41 @@
             <Setter.Value>
                 <ControlTemplate TargetType="Button">
                     <Grid x:Name="root" RenderTransformOrigin="0.5,0.5">
+                        <!-- 松开回弹改走 VSM CommonStates（见下组过渡），减弱动态时门控跳过过渡直接落回 1。 -->
+                        <VisualStateManager.VisualStateGroups>
+                            <VisualStateGroup x:Name="CommonStates">
+                                <VisualStateGroup.Transitions>
+                                    <VisualTransition From="Pressed" To="Normal">
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetName="root"
+                                                             Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)"
+                                                             From="0.985" To="1" Duration="{StaticResource DurationFast}"
+                                                             EasingFunction="{StaticResource EasingStandard}"/>
+                                            <DoubleAnimation Storyboard.TargetName="root"
+                                                             Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)"
+                                                             From="0.985" To="1" Duration="{StaticResource DurationFast}"
+                                                             EasingFunction="{StaticResource EasingStandard}"/>
+                                        </Storyboard>
+                                    </VisualTransition>
+                                    <VisualTransition From="Pressed" To="MouseOver">
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetName="root"
+                                                             Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)"
+                                                             From="0.985" To="1" Duration="{StaticResource DurationFast}"
+                                                             EasingFunction="{StaticResource EasingStandard}"/>
+                                            <DoubleAnimation Storyboard.TargetName="root"
+                                                             Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)"
+                                                             From="0.985" To="1" Duration="{StaticResource DurationFast}"
+                                                             EasingFunction="{StaticResource EasingStandard}"/>
+                                        </Storyboard>
+                                    </VisualTransition>
+                                </VisualStateGroup.Transitions>
+                                <VisualState x:Name="Normal"/>
+                                <VisualState x:Name="MouseOver"/>
+                                <VisualState x:Name="Pressed"/>
+                                <VisualState x:Name="Disabled"/>
+                            </VisualStateGroup>
+                        </VisualStateManager.VisualStateGroups>
                         <Grid.RenderTransform>
                             <ScaleTransform ScaleX="1" ScaleY="1"/>
                         </Grid.RenderTransform>
@@ -225,20 +264,7 @@
                         <Trigger Property="IsPressed" Value="True">
                             <Setter TargetName="root" Property="RenderTransform"><Setter.Value><ScaleTransform ScaleX="0.985" ScaleY="0.985"/></Setter.Value></Setter>
                             <Setter TargetName="flash" Property="Opacity" Value="0.22"/>
-                            <Trigger.ExitActions>
-                                <BeginStoryboard>
-                                    <Storyboard>
-                                        <DoubleAnimation Storyboard.TargetName="root"
-                                                         Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)"
-                                                         From="0.985" To="1" Duration="{StaticResource DurationFast}"
-                                                         EasingFunction="{StaticResource EasingStandard}"/>
-                                        <DoubleAnimation Storyboard.TargetName="root"
-                                                         Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)"
-                                                         From="0.985" To="1" Duration="{StaticResource DurationFast}"
-                                                         EasingFunction="{StaticResource EasingStandard}"/>
-                                    </Storyboard>
-                                </BeginStoryboard>
-                            </Trigger.ExitActions>
+                            <!-- 松开回弹已改走 VSM CommonStates 过渡 Pressed→Normal / Pressed→MouseOver -->
                         </Trigger>
                         <Trigger Property="IsEnabled" Value="False">
                             <Setter Property="Opacity" Value="0.34"/>
@@ -261,6 +287,7 @@
     <!-- ============ 危险操作（描边版）：默认低饱和，悬停才泛红 ============ -->
     <Style x:Key="DangerOutlineBtn" TargetType="Button">
         <Setter Property="FocusVisualStyle" Value="{StaticResource AppFocusVisual}"/>
+        <Setter Property="VisualStateManager.CustomVisualStateManager" Value="{StaticResource ReducedMotionVSM}"/>
         <Setter Property="Background" Value="Transparent"/>
         <Setter Property="Foreground" Value="{DynamicResource DangerText}"/>
         <Setter Property="BorderBrush" Value="{DynamicResource DangerBorder}"/>
@@ -281,6 +308,41 @@
                         <Border.RenderTransform>
                             <ScaleTransform ScaleX="1" ScaleY="1"/>
                         </Border.RenderTransform>
+                        <!-- 松开回弹改走 VSM CommonStates（见下组过渡），减弱动态时门控跳过过渡直接落回 1。 -->
+                        <VisualStateManager.VisualStateGroups>
+                            <VisualStateGroup x:Name="CommonStates">
+                                <VisualStateGroup.Transitions>
+                                    <VisualTransition From="Pressed" To="Normal">
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetName="bd"
+                                                             Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)"
+                                                             From="0.975" To="1" Duration="{StaticResource DurationFast}"
+                                                             EasingFunction="{StaticResource EasingStandard}"/>
+                                            <DoubleAnimation Storyboard.TargetName="bd"
+                                                             Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)"
+                                                             From="0.975" To="1" Duration="{StaticResource DurationFast}"
+                                                             EasingFunction="{StaticResource EasingStandard}"/>
+                                        </Storyboard>
+                                    </VisualTransition>
+                                    <VisualTransition From="Pressed" To="MouseOver">
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetName="bd"
+                                                             Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)"
+                                                             From="0.975" To="1" Duration="{StaticResource DurationFast}"
+                                                             EasingFunction="{StaticResource EasingStandard}"/>
+                                            <DoubleAnimation Storyboard.TargetName="bd"
+                                                             Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)"
+                                                             From="0.975" To="1" Duration="{StaticResource DurationFast}"
+                                                             EasingFunction="{StaticResource EasingStandard}"/>
+                                        </Storyboard>
+                                    </VisualTransition>
+                                </VisualStateGroup.Transitions>
+                                <VisualState x:Name="Normal"/>
+                                <VisualState x:Name="MouseOver"/>
+                                <VisualState x:Name="Pressed"/>
+                                <VisualState x:Name="Disabled"/>
+                            </VisualStateGroup>
+                        </VisualStateManager.VisualStateGroups>
                         <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                     </Border>
                     <ControlTemplate.Triggers>
@@ -291,20 +353,7 @@
                         </Trigger>
                         <Trigger Property="IsPressed" Value="True">
                             <Setter TargetName="bd" Property="RenderTransform"><Setter.Value><ScaleTransform ScaleX="0.975" ScaleY="0.975"/></Setter.Value></Setter>
-                            <Trigger.ExitActions>
-                                <BeginStoryboard>
-                                    <Storyboard>
-                                        <DoubleAnimation Storyboard.TargetName="bd"
-                                                         Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)"
-                                                         From="0.975" To="1" Duration="{StaticResource DurationFast}"
-                                                         EasingFunction="{StaticResource EasingStandard}"/>
-                                        <DoubleAnimation Storyboard.TargetName="bd"
-                                                         Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)"
-                                                         From="0.975" To="1" Duration="{StaticResource DurationFast}"
-                                                         EasingFunction="{StaticResource EasingStandard}"/>
-                                    </Storyboard>
-                                </BeginStoryboard>
-                            </Trigger.ExitActions>
+                            <!-- 松开回弹已改走 VSM CommonStates 过渡 Pressed→Normal / Pressed→MouseOver -->
                         </Trigger>
                         <Trigger Property="IsEnabled" Value="False">
                             <Setter Property="Opacity" Value="0.32"/>
@@ -694,6 +743,7 @@
     </Style>
     <Style x:Key="SegTab" TargetType="RadioButton">
         <Setter Property="FocusVisualStyle" Value="{StaticResource AppFocusVisual}"/>
+        <Setter Property="VisualStateManager.CustomVisualStateManager" Value="{StaticResource ReducedMotionVSM}"/>
         <Setter Property="Foreground" Value="{DynamicResource SegTabFg}"/>
         <Setter Property="FontSize" Value="{StaticResource FontSize14}"/>
         <Setter Property="FontWeight" Value="SemiBold"/>
@@ -703,6 +753,50 @@
             <Setter.Value>
                 <ControlTemplate TargetType="RadioButton">
                     <Grid x:Name="root" RenderTransformOrigin="0.5,0.5">
+                        <!-- 选中淡入改走 VSM CheckStates（见下组过渡），减弱动态时门控跳过过渡直接落终值。 -->
+                        <VisualStateManager.VisualStateGroups>
+                            <VisualStateGroup x:Name="CheckStates">
+                                <VisualStateGroup.Transitions>
+                                    <VisualTransition To="Checked">
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetName="selBg"
+                                                             Storyboard.TargetProperty="Opacity"
+                                                             To="1" Duration="{StaticResource DurationFast}"
+                                                             EasingFunction="{StaticResource EasingStandard}"/>
+                                        </Storyboard>
+                                    </VisualTransition>
+                                    <VisualTransition To="Unchecked">
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetName="selBg"
+                                                             Storyboard.TargetProperty="Opacity"
+                                                             To="0" Duration="{StaticResource DurationFast}"
+                                                             EasingFunction="{StaticResource EasingStandard}"/>
+                                        </Storyboard>
+                                    </VisualTransition>
+                                </VisualStateGroup.Transitions>
+                                <VisualState x:Name="Checked">
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="selBg"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         To="1" Duration="0"/>
+                                    </Storyboard>
+                                </VisualState>
+                                <VisualState x:Name="Unchecked">
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="selBg"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         To="0" Duration="0"/>
+                                    </Storyboard>
+                                </VisualState>
+                                <VisualState x:Name="Indeterminate">
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="selBg"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         To="0" Duration="0"/>
+                                    </Storyboard>
+                                </VisualState>
+                            </VisualStateGroup>
+                        </VisualStateManager.VisualStateGroups>
                         <Grid.RenderTransform>
                             <ScaleTransform ScaleX="1" ScaleY="1"/>
                         </Grid.RenderTransform>
@@ -716,26 +810,7 @@
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsChecked" Value="True">
                             <Setter Property="Foreground" Value="{DynamicResource SelectFg}"/>
-                            <Trigger.EnterActions>
-                                <BeginStoryboard>
-                                    <Storyboard>
-                                        <DoubleAnimation Storyboard.TargetName="selBg"
-                                                         Storyboard.TargetProperty="Opacity"
-                                                         To="1" Duration="{StaticResource DurationFast}"
-                                                         EasingFunction="{StaticResource EasingStandard}"/>
-                                    </Storyboard>
-                                </BeginStoryboard>
-                            </Trigger.EnterActions>
-                            <Trigger.ExitActions>
-                                <BeginStoryboard>
-                                    <Storyboard>
-                                        <DoubleAnimation Storyboard.TargetName="selBg"
-                                                         Storyboard.TargetProperty="Opacity"
-                                                         To="0" Duration="{StaticResource DurationFast}"
-                                                         EasingFunction="{StaticResource EasingStandard}"/>
-                                    </Storyboard>
-                                </BeginStoryboard>
-                            </Trigger.ExitActions>
+                            <!-- 选中淡入已改走 VSM CheckStates（模板根部的 VisualStateGroups），减弱动态时门控跳过过渡 -->
                         </Trigger>
                         <MultiTrigger>
                             <MultiTrigger.Conditions>
@@ -767,6 +842,7 @@
     </Style>
     <Style x:Key="PillSegTab" TargetType="RadioButton">
         <Setter Property="FocusVisualStyle" Value="{StaticResource AppFocusVisual}"/>
+        <Setter Property="VisualStateManager.CustomVisualStateManager" Value="{StaticResource ReducedMotionVSM}"/>
         <Setter Property="Foreground" Value="{DynamicResource TextSecondary}"/>
         <Setter Property="FontSize" Value="{StaticResource FontSize13}"/>
         <Setter Property="FontWeight" Value="SemiBold"/>
@@ -779,6 +855,67 @@
             <Setter.Value>
                 <ControlTemplate TargetType="RadioButton">
                     <Grid x:Name="root" RenderTransformOrigin="0.5,0.5">
+                        <!-- 选中淡入改走 VSM CheckStates（见下组过渡），减弱动态时门控跳过过渡直接落终值。 -->
+                        <VisualStateManager.VisualStateGroups>
+                            <VisualStateGroup x:Name="CheckStates">
+                                <VisualStateGroup.Transitions>
+                                    <VisualTransition To="Checked">
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetName="selBg"
+                                                             Storyboard.TargetProperty="Opacity"
+                                                             To="1" Duration="{StaticResource DurationFast}"
+                                                             EasingFunction="{StaticResource EasingStandard}"/>
+                                            <DoubleAnimation Storyboard.TargetName="ind"
+                                                             Storyboard.TargetProperty="Opacity"
+                                                             To="1" Duration="{StaticResource DurationFast}"
+                                                             EasingFunction="{StaticResource EasingStandard}"/>
+                                        </Storyboard>
+                                    </VisualTransition>
+                                    <VisualTransition To="Unchecked">
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetName="selBg"
+                                                             Storyboard.TargetProperty="Opacity"
+                                                             To="0" Duration="{StaticResource DurationFast}"
+                                                             EasingFunction="{StaticResource EasingStandard}"/>
+                                            <DoubleAnimation Storyboard.TargetName="ind"
+                                                             Storyboard.TargetProperty="Opacity"
+                                                             To="0" Duration="{StaticResource DurationFast}"
+                                                             EasingFunction="{StaticResource EasingStandard}"/>
+                                        </Storyboard>
+                                    </VisualTransition>
+                                </VisualStateGroup.Transitions>
+                                <VisualState x:Name="Checked">
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="selBg"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         To="1" Duration="0"/>
+                                        <DoubleAnimation Storyboard.TargetName="ind"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         To="1" Duration="0"/>
+                                    </Storyboard>
+                                </VisualState>
+                                <VisualState x:Name="Unchecked">
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="selBg"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         To="0" Duration="0"/>
+                                        <DoubleAnimation Storyboard.TargetName="ind"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         To="0" Duration="0"/>
+                                    </Storyboard>
+                                </VisualState>
+                                <VisualState x:Name="Indeterminate">
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="selBg"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         To="0" Duration="0"/>
+                                        <DoubleAnimation Storyboard.TargetName="ind"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         To="0" Duration="0"/>
+                                    </Storyboard>
+                                </VisualState>
+                            </VisualStateGroup>
+                        </VisualStateManager.VisualStateGroups>
                         <Grid.RenderTransform>
                             <ScaleTransform ScaleX="1" ScaleY="1"/>
                         </Grid.RenderTransform>
@@ -806,34 +943,7 @@
                         </MultiTrigger>
                         <Trigger Property="IsChecked" Value="True">
                             <Setter Property="Foreground" Value="{DynamicResource SelectFg}"/>
-                            <Trigger.EnterActions>
-                                <BeginStoryboard>
-                                    <Storyboard>
-                                        <DoubleAnimation Storyboard.TargetName="selBg"
-                                                         Storyboard.TargetProperty="Opacity"
-                                                         To="1" Duration="{StaticResource DurationFast}"
-                                                         EasingFunction="{StaticResource EasingStandard}"/>
-                                        <DoubleAnimation Storyboard.TargetName="ind"
-                                                         Storyboard.TargetProperty="Opacity"
-                                                         To="1" Duration="{StaticResource DurationFast}"
-                                                         EasingFunction="{StaticResource EasingStandard}"/>
-                                    </Storyboard>
-                                </BeginStoryboard>
-                            </Trigger.EnterActions>
-                            <Trigger.ExitActions>
-                                <BeginStoryboard>
-                                    <Storyboard>
-                                        <DoubleAnimation Storyboard.TargetName="selBg"
-                                                         Storyboard.TargetProperty="Opacity"
-                                                         To="0" Duration="{StaticResource DurationFast}"
-                                                         EasingFunction="{StaticResource EasingStandard}"/>
-                                        <DoubleAnimation Storyboard.TargetName="ind"
-                                                         Storyboard.TargetProperty="Opacity"
-                                                         To="0" Duration="{StaticResource DurationFast}"
-                                                         EasingFunction="{StaticResource EasingStandard}"/>
-                                    </Storyboard>
-                                </BeginStoryboard>
-                            </Trigger.ExitActions>
+                            <!-- 选中淡入已改走 VSM CheckStates（模板根部的 VisualStateGroups），减弱动态时门控跳过过渡 -->
                         </Trigger>
                         <Trigger Property="IsPressed" Value="True">
                             <Setter TargetName="root" Property="RenderTransform"><Setter.Value><ScaleTransform ScaleX="0.97" ScaleY="0.97"/></Setter.Value></Setter>
@@ -851,6 +961,7 @@
     <!-- 左栏游戏模块竖排导航（与工具页 NavToolBtn 同款：左侧竖条 + 图标 + 文字） -->
     <Style x:Key="LeftGameNavRadio" TargetType="RadioButton">
         <Setter Property="FocusVisualStyle" Value="{StaticResource AppFocusVisual}"/>
+        <Setter Property="VisualStateManager.CustomVisualStateManager" Value="{StaticResource ReducedMotionVSM}"/>
         <Setter Property="Foreground" Value="{DynamicResource TextSecondary}"/>
         <Setter Property="FontSize" Value="{StaticResource FontSize13}"/>
         <Setter Property="FontWeight" Value="Medium"/>
@@ -861,6 +972,67 @@
             <Setter.Value>
                 <ControlTemplate TargetType="RadioButton">
                     <Grid>
+                        <!-- 选中淡入改走 VSM CheckStates（见下组过渡），减弱动态时门控跳过过渡直接落终值。 -->
+                        <VisualStateManager.VisualStateGroups>
+                            <VisualStateGroup x:Name="CheckStates">
+                                <VisualStateGroup.Transitions>
+                                    <VisualTransition To="Checked">
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetName="selBg"
+                                                             Storyboard.TargetProperty="Opacity"
+                                                             To="1" Duration="{StaticResource DurationFast}"
+                                                             EasingFunction="{StaticResource EasingStandard}"/>
+                                            <DoubleAnimation Storyboard.TargetName="bar"
+                                                             Storyboard.TargetProperty="Opacity"
+                                                             To="1" Duration="{StaticResource DurationFast}"
+                                                             EasingFunction="{StaticResource EasingStandard}"/>
+                                        </Storyboard>
+                                    </VisualTransition>
+                                    <VisualTransition To="Unchecked">
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetName="selBg"
+                                                             Storyboard.TargetProperty="Opacity"
+                                                             To="0" Duration="{StaticResource DurationFast}"
+                                                             EasingFunction="{StaticResource EasingStandard}"/>
+                                            <DoubleAnimation Storyboard.TargetName="bar"
+                                                             Storyboard.TargetProperty="Opacity"
+                                                             To="0" Duration="{StaticResource DurationFast}"
+                                                             EasingFunction="{StaticResource EasingStandard}"/>
+                                        </Storyboard>
+                                    </VisualTransition>
+                                </VisualStateGroup.Transitions>
+                                <VisualState x:Name="Checked">
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="selBg"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         To="1" Duration="0"/>
+                                        <DoubleAnimation Storyboard.TargetName="bar"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         To="1" Duration="0"/>
+                                    </Storyboard>
+                                </VisualState>
+                                <VisualState x:Name="Unchecked">
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="selBg"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         To="0" Duration="0"/>
+                                        <DoubleAnimation Storyboard.TargetName="bar"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         To="0" Duration="0"/>
+                                    </Storyboard>
+                                </VisualState>
+                                <VisualState x:Name="Indeterminate">
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="selBg"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         To="0" Duration="0"/>
+                                        <DoubleAnimation Storyboard.TargetName="bar"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         To="0" Duration="0"/>
+                                    </Storyboard>
+                                </VisualState>
+                            </VisualStateGroup>
+                        </VisualStateManager.VisualStateGroups>
                         <Border x:Name="bd" CornerRadius="9" Background="Transparent"
                                 BorderBrush="Transparent" BorderThickness="1"/>
                         <Border x:Name="selBg" CornerRadius="9" Background="{DynamicResource SelectFill}"
@@ -875,34 +1047,7 @@
                         <Trigger Property="IsChecked" Value="True">
                             <Setter Property="Foreground" Value="{DynamicResource SelectFg}"/>
                             <Setter Property="FontWeight" Value="SemiBold"/>
-                            <Trigger.EnterActions>
-                                <BeginStoryboard>
-                                    <Storyboard>
-                                        <DoubleAnimation Storyboard.TargetName="selBg"
-                                                         Storyboard.TargetProperty="Opacity"
-                                                         To="1" Duration="{StaticResource DurationFast}"
-                                                         EasingFunction="{StaticResource EasingStandard}"/>
-                                        <DoubleAnimation Storyboard.TargetName="bar"
-                                                         Storyboard.TargetProperty="Opacity"
-                                                         To="1" Duration="{StaticResource DurationFast}"
-                                                         EasingFunction="{StaticResource EasingStandard}"/>
-                                    </Storyboard>
-                                </BeginStoryboard>
-                            </Trigger.EnterActions>
-                            <Trigger.ExitActions>
-                                <BeginStoryboard>
-                                    <Storyboard>
-                                        <DoubleAnimation Storyboard.TargetName="selBg"
-                                                         Storyboard.TargetProperty="Opacity"
-                                                         To="0" Duration="{StaticResource DurationFast}"
-                                                         EasingFunction="{StaticResource EasingStandard}"/>
-                                        <DoubleAnimation Storyboard.TargetName="bar"
-                                                         Storyboard.TargetProperty="Opacity"
-                                                         To="0" Duration="{StaticResource DurationFast}"
-                                                         EasingFunction="{StaticResource EasingStandard}"/>
-                                    </Storyboard>
-                                </BeginStoryboard>
-                            </Trigger.ExitActions>
+                            <!-- 选中淡入已改走 VSM CheckStates（模板根部的 VisualStateGroups），减弱动态时门控跳过过渡 -->
                         </Trigger>
                         <MultiTrigger>
                             <MultiTrigger.Conditions>
@@ -924,6 +1069,7 @@
     <!-- 顶部功能分类页签：次于顶栏导航一级的紧凑页签 -->
     <Style x:Key="SubTab" TargetType="RadioButton">
         <Setter Property="FocusVisualStyle" Value="{StaticResource AppFocusVisual}"/>
+        <Setter Property="VisualStateManager.CustomVisualStateManager" Value="{StaticResource ReducedMotionVSM}"/>
         <Setter Property="Foreground" Value="{DynamicResource SegTabFg}"/>
         <Setter Property="FontSize" Value="{StaticResource FontSize13}"/>
         <Setter Property="FontWeight" Value="Medium"/>
@@ -935,6 +1081,50 @@
             <Setter.Value>
                 <ControlTemplate TargetType="RadioButton">
                     <Grid x:Name="root" RenderTransformOrigin="0.5,0.5">
+                        <!-- 选中淡入改走 VSM CheckStates（见下组过渡），减弱动态时门控跳过过渡直接落终值。 -->
+                        <VisualStateManager.VisualStateGroups>
+                            <VisualStateGroup x:Name="CheckStates">
+                                <VisualStateGroup.Transitions>
+                                    <VisualTransition To="Checked">
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetName="selBg"
+                                                             Storyboard.TargetProperty="Opacity"
+                                                             To="1" Duration="{StaticResource DurationFast}"
+                                                             EasingFunction="{StaticResource EasingStandard}"/>
+                                        </Storyboard>
+                                    </VisualTransition>
+                                    <VisualTransition To="Unchecked">
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetName="selBg"
+                                                             Storyboard.TargetProperty="Opacity"
+                                                             To="0" Duration="{StaticResource DurationFast}"
+                                                             EasingFunction="{StaticResource EasingStandard}"/>
+                                        </Storyboard>
+                                    </VisualTransition>
+                                </VisualStateGroup.Transitions>
+                                <VisualState x:Name="Checked">
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="selBg"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         To="1" Duration="0"/>
+                                    </Storyboard>
+                                </VisualState>
+                                <VisualState x:Name="Unchecked">
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="selBg"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         To="0" Duration="0"/>
+                                    </Storyboard>
+                                </VisualState>
+                                <VisualState x:Name="Indeterminate">
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="selBg"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         To="0" Duration="0"/>
+                                    </Storyboard>
+                                </VisualState>
+                            </VisualStateGroup>
+                        </VisualStateManager.VisualStateGroups>
                         <Grid.RenderTransform>
                             <ScaleTransform ScaleX="1" ScaleY="1"/>
                         </Grid.RenderTransform>
@@ -950,26 +1140,7 @@
                         <Trigger Property="IsChecked" Value="True">
                             <Setter Property="Foreground" Value="{DynamicResource SelectFg}"/>
                             <Setter Property="FontWeight" Value="SemiBold"/>
-                            <Trigger.EnterActions>
-                                <BeginStoryboard>
-                                    <Storyboard>
-                                        <DoubleAnimation Storyboard.TargetName="selBg"
-                                                         Storyboard.TargetProperty="Opacity"
-                                                         To="1" Duration="{StaticResource DurationFast}"
-                                                         EasingFunction="{StaticResource EasingStandard}"/>
-                                    </Storyboard>
-                                </BeginStoryboard>
-                            </Trigger.EnterActions>
-                            <Trigger.ExitActions>
-                                <BeginStoryboard>
-                                    <Storyboard>
-                                        <DoubleAnimation Storyboard.TargetName="selBg"
-                                                         Storyboard.TargetProperty="Opacity"
-                                                         To="0" Duration="{StaticResource DurationFast}"
-                                                         EasingFunction="{StaticResource EasingStandard}"/>
-                                    </Storyboard>
-                                </BeginStoryboard>
-                            </Trigger.ExitActions>
+                            <!-- 选中淡入已改走 VSM CheckStates（模板根部的 VisualStateGroups），减弱动态时门控跳过过渡 -->
                         </Trigger>
                         <MultiTrigger>
                             <MultiTrigger.Conditions>

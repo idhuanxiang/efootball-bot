@@ -57,7 +57,7 @@ public partial class MainWindow
         /// <summary>内核测速给出的可用性（可用 / 受限 / 不可用 / 失败）；空 = 未测。</summary>
         public string StateText { get => _stateText; set { _stateText = value; Raise(nameof(StateText)); } }
 
-        private Brush _dotBrush = (Brush)Application.Current.Resources["EnvDotIdle"];
+        private Brush _dotBrush = ResourceBrush("EnvDotIdle", Brushes.Gray);
         public Brush DotBrush { get => _dotBrush; set { _dotBrush = value; Raise(nameof(DotBrush)); } }
 
         private int _ms = int.MinValue; // int.MinValue=未测，-1=失败
@@ -77,10 +77,10 @@ public partial class MainWindow
             }
         }
 
-        private static Brush Ok => (Brush)Application.Current.Resources["AccentGlow"];
-        private static Brush Warn => (Brush)Application.Current.Resources["Warning"];
-        private static Brush Bad => (Brush)Application.Current.Resources["Danger"];
-        private static Brush Idle => (Brush)Application.Current.Resources["EnvDotIdle"];
+        private static Brush Ok => ResourceBrush("AccentGlow", Brushes.MediumSeaGreen);
+        private static Brush Warn => ResourceBrush("Warning", Brushes.Orange);
+        private static Brush Bad => ResourceBrush("Danger", Brushes.Red);
+        private static Brush Idle => ResourceBrush("EnvDotIdle", Brushes.Gray);
 
         public event PropertyChangedEventHandler? PropertyChanged;
         private void Raise(string name) => PropertyChanged?.Invoke(this, new(name));
@@ -809,7 +809,7 @@ public partial class MainWindow
             }
             if (!_inGame.Start(out var err))
             {
-                DotInGame.Fill = (Brush)Application.Current.Resources["Danger"];
+                DotInGame.Fill = ResourceBrush("Danger", Brushes.Red);
                 TxtInGameState.Text = "启动失败";
                 TxtIgDetail.Text = err;
                 AppendLog(err, LogLevel.Warn);
@@ -915,7 +915,7 @@ public partial class MainWindow
             {
                 Text = "还没有结束的对局。打一把，比赛结束（对手切换/数据停止）时会自动出一条。",
                 FontSize = Typography.Size11,
-                Foreground = (Brush)Application.Current.Resources["TextMuted"],
+                Foreground = ResourceBrush("TextMuted", Brushes.Gray),
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 2, 0, 0),
             });
@@ -925,8 +925,8 @@ public partial class MainWindow
         {
             Brush color = m.Grade.StartsWith("优秀", StringComparison.Ordinal) ? BrushOk
                 : m.Grade.StartsWith("良好", StringComparison.Ordinal) ? BrushOk
-                : m.Grade.StartsWith("一般", StringComparison.Ordinal) ? (Brush)Application.Current.Resources["Warning"]
-                : (Brush)Application.Current.Resources["Danger"];
+                : m.Grade.StartsWith("一般", StringComparison.Ordinal) ? ResourceBrush("Warning", Brushes.Orange)
+                : ResourceBrush("Danger", Brushes.Red);
             var row = new Grid { Margin = new Thickness(0, 1, 0, 1) };
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(3) });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -937,7 +937,7 @@ public partial class MainWindow
             {
                 Text = m.Line,
                 FontSize = Typography.Size11,
-                Foreground = (Brush)Application.Current.Resources["TextSecondary"],
+                Foreground = ResourceBrush("TextSecondary", Brushes.LightGray),
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 Margin = new Thickness(8, 1, 0, 1),
             };
@@ -952,8 +952,8 @@ public partial class MainWindow
     {
         TxtInGameState.Text = s.State;
         DotInGame.Fill = s.DelayMs < 0 ? BrushIdle : s.DelayMs < 60 ? BrushOk
-            : s.DelayMs < 150 ? (Brush)Application.Current.Resources["Warning"]
-            : (Brush)Application.Current.Resources["Danger"];
+            : s.DelayMs < 150 ? ResourceBrush("Warning", Brushes.Orange)
+            : ResourceBrush("Danger", Brushes.Red);
 
         // 「延迟」这一格显示真延迟（到对局地域服务器的实测 RTT，与游戏内天线格同口径）；
         // 拿不到服务器实测时退回链路 RTT，并在明细里注明口径
@@ -971,16 +971,16 @@ public partial class MainWindow
         };
         TxtIgDelay.Text = shownMs < 0 ? "—" : shownMs + " ms";
         TxtIgDelay.Foreground = shownMs < 0 ? BrushIdle : shownMs < 60 ? BrushOk
-            : shownMs < 150 ? (Brush)Application.Current.Resources["Warning"]
-            : (Brush)Application.Current.Resources["Danger"];
+            : shownMs < 150 ? ResourceBrush("Warning", Brushes.Orange)
+            : ResourceBrush("Danger", Brushes.Red);
 
         // LossPct < 0 = 不可测（对端从不回 ICMP / 还没探测）：显示「—」而不是 0%，更不是 100%
         bool lossKnown = s.LossPct >= 0;
         TxtIgLoss.Text = !lossKnown ? "—" : s.LossPct <= 0.05 ? "0%" : $"{s.LossPct:0.#}%";
         TxtIgLoss.Foreground = !lossKnown ? BrushIdle
             : s.LossPct < 1 ? BrushOk
-            : s.LossPct < 5 ? (Brush)Application.Current.Resources["Warning"]
-            : (Brush)Application.Current.Resources["Danger"];
+            : s.LossPct < 5 ? ResourceBrush("Warning", Brushes.Orange)
+            : ResourceBrush("Danger", Brushes.Red);
 
         TxtIgRemote.Text = s.Remote;
         TxtIgRegion.Text = s.Region;

@@ -50,12 +50,17 @@ public partial class NetworkPage : UserControl
         return ms < 60 ? 2 : ms < 150 ? 3 : 4;
     }
 
+    // 与 MainWindow.Logs.cs / Core/UI/LogFormat.cs 同款写法：Application 未建好或 key 缺失时
+    // 回落到同色系统画笔，绝不抛 NullReferenceException / KeyNotFoundException。
+    private static Brush ResourceBrush(string key, Brush fallback)
+        => Application.Current?.TryFindResource(key) as Brush ?? fallback;
+
     private static Brush DelayTierBrush(int tier) => tier switch
     {
-        2 => (Brush)Application.Current.Resources["AccentGlow"],
-        3 => (Brush)Application.Current.Resources["Warning"],
-        4 => (Brush)Application.Current.Resources["Danger"],
-        _ => (Brush)Application.Current.Resources["EnvDotIdle"],
+        2 => ResourceBrush("AccentGlow", Brushes.MediumSeaGreen),
+        3 => ResourceBrush("Warning", Brushes.Orange),
+        4 => ResourceBrush("Danger", Brushes.Red),
+        _ => ResourceBrush("EnvDotIdle", Brushes.Gray),
     };
 
     /// <summary>挂在新值 TextBlock.Tag 上的上一次状态（旧值 + 档位 + 所属行）。</summary>

@@ -14,10 +14,17 @@ namespace EfootballBot.Core.UI;
 /// （状态直接落到终值，不播过渡），否则原样委托给 base。其余一切（状态查找、Storyboard
 /// 启停、终态应用）都由基类完成，本类不碰。
 ///
-/// 覆盖范围：全应用唯一用到 VSM 过渡的是 Themes/Controls.xaml 默认 CheckBox 模板的
-/// CheckStates 组（滑块左右滑动）；该样式以共享实例 <c>ReducedMotionVSM</c> 挂载本类。
-/// Trigger.EnterActions / EventTrigger 里的 BeginStoryboard（按钮回弹、导航高亮、行悬停
-/// 淡入、滚动条淡入淡出等）不走 VSM，没有最小安全改动能接门控，减弱动态时照常播放。
+/// 覆盖范围：凡是框架会用 VSM 驱动的状态都已改走本类门控——默认 CheckBox 的
+/// CheckStates（滑块滑动）、SegTab / PillSegTab / LeftGameNavRadio / SubTab /
+/// TopNavTab 的 CheckStates（选中淡入）、PrimaryBtn / DangerOutlineBtn /
+/// TopNavTab 的 CommonStates（松开回弹过渡，只接 Pressed→Normal 与
+/// Pressed→MouseOver：正常点按松开时鼠标仍在按钮上，走后一条）。各样式以共享实例
+/// <c>ReducedMotionVSM</c>（Templates.xaml 内自带一份同款实例）挂载本类。
+/// 仍不走 VSM、减弱动态时照常播放的有：ModuleRadio（IsChecked ∧ Tag=Active
+/// 双条件，VSM 没有“与”）、NavToolBtn（Tag=Active，Button 没有对应状态）、
+/// PageScroll（ScrollViewer 没有 VSM 状态）、NetworkPage 的 DataGridRow
+/// （DataGridRow 没有框架驱动的选中 / 悬停状态）；它们要接门控需改代码侧状态驱动，
+/// 不在本轮 XAML 安全改动内。
 /// </summary>
 public sealed class ReducedMotionVisualStateManager : VisualStateManager
 {

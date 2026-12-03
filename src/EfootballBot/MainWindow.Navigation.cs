@@ -397,7 +397,7 @@ public partial class MainWindow
         void Reset(Border card)
         {
             card.Background = Brushes.Transparent;
-            card.BorderBrush = (Brush)Application.Current.Resources["CardBorder"];
+            card.BorderBrush = ResourceBrush("CardBorder", Brushes.DimGray);
         }
 
         Reset(CardObsidian);
@@ -414,8 +414,8 @@ public partial class MainWindow
             ThemeManager.Crimson => CardCrimson,
             _ => CardObsidian,
         };
-        selected.Background = (Brush)Application.Current.Resources["AccentLight"];
-        selected.BorderBrush = (Brush)Application.Current.Resources["Accent"];
+        selected.Background = ResourceBrush("AccentLight", Brushes.LightBlue);
+        selected.BorderBrush = ResourceBrush("Accent", Brushes.DodgerBlue);
     }
 
     /// <summary>外观风格（视觉世界）卡片选中态：Fluent = Win11 云母，Glass = Liquid Glass 黑玻璃。</summary>
@@ -424,15 +424,15 @@ public partial class MainWindow
         void Reset(Border card)
         {
             card.Background = Brushes.Transparent;
-            card.BorderBrush = (Brush)Application.Current.Resources["CardBorder"];
+            card.BorderBrush = ResourceBrush("CardBorder", Brushes.DimGray);
         }
 
         Reset(CardWorldFluent);
         Reset(CardWorldGlass);
 
         var selected = ThemeManager.IsGlassWorld(world) ? CardWorldGlass : CardWorldFluent;
-        selected.Background = (Brush)Application.Current.Resources["AccentLight"];
-        selected.BorderBrush = (Brush)Application.Current.Resources["Accent"];
+        selected.Background = ResourceBrush("AccentLight", Brushes.LightBlue);
+        selected.BorderBrush = ResourceBrush("Accent", Brushes.DodgerBlue);
     }
 
     private void ThemeCard_Click(object sender, System.Windows.Input.MouseButtonEventArgs e)
