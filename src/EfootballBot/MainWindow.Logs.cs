@@ -342,7 +342,14 @@ public partial class MainWindow
             if (_logMergeCountRun is not null) _logMergeCountRun.Text = $"  ×{_logMergeCount}";
             _logMergeBlock.ToolTip =
                 $"同一提示在 {LogMergeWindowSeconds} 秒内出现了 {_logMergeCount} 次，已折叠成一行；完整时间序列见日志文件。";
-            if (!autoScroll)
+            if (autoScroll)
+            {
+                // 合并行只改文案、不新增项：CollectionChanged 不触发，平滑跟进收不到通知；
+                // 文案换行撑高 extent 后视图会差一行，直到下一条新行才追上。这里补一次跟进
+                // （extent 没变时内部直接返回，不起动画）。
+                ScrollViewerHelper.RequestLogFollow(LogList);
+            }
+            else
             {
                 _logUnread++;
                 UpdateLogJumpBadge();

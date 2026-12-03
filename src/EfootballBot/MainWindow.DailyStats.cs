@@ -51,6 +51,12 @@ public partial class MainWindow
     private TranslateTransform? _weekIntroTravel;
     private TextBlock? _weekIntroBubbleText;
     private int _weekIntroBubbleIndex = -1;
+    // 停动画时要一次性写终态的元素（进度回调与 Storyboard 子动画不覆盖它们，见 StopWeekLineIntro）。
+    private System.Windows.Shapes.Path? _weekIntroFill;
+    private Canvas? _weekIntroTraveler;
+    private List<System.Windows.Shapes.Ellipse>? _weekIntroDots;
+    private IReadOnlyList<TextBlock>? _weekIntroLabels;
+    private Border? _weekIntroBubble;
     // 曲线绘图区顶部：给顶部场次数字留位（与 RefreshHomeStats 的 plotTop 同值）。
     private const double WeekPlotTop = 26;
 
@@ -228,14 +234,40 @@ public partial class MainWindow
         RefreshStatusBar(); // 状态栏的「今日已挂机」随汇总刷新
     }
 
-    /// <summary>停掉正在跑的曲线开场动画（重建 / 切页离开时调用，不让 Storyboard 在已丢弃的元素上残留）。</summary>
+    /// <summary>停掉正在跑的曲线开场动画（重建 / 切页离开时调用，不让 Storyboard 在已丢弃的元素上残留）。
+    /// Stop 会把动画属性打回基础值（面积 0、圆点缩 0、标签 0、线 dashoffset 回满程），而进度回调
+    /// 的守卫在引用清掉后会拦住更新，所以顺序必须是：先 Stop、再把终态直接写死到元素上、最后清引用。
+    /// 重建路径（RefreshHomeStats 开头）随后就清掉重建，置终态在那条路径无害。</summary>
     private void StopWeekLineIntro()
     {
         if (_weekLineIntro is null) return;
         var sb = _weekLineIntro;
         _weekLineIntro = null;
-        ClearWeekIntroState();
         try { sb.Stop(); } catch { /* 已卸载：直接丢弃 */ }
+        FinishWeekLineIntro();
+        ClearWeekIntroState();
+    }
+
+    /// <summary>把开场动画涉及的全部属性一次性置为终态（线画满、面积/圆点/标签全显、行走圆点隐藏）。</summary>
+    private void FinishWeekLineIntro()
+    {
+        if (_weekIntroLine is not null)
+        {
+            _weekIntroLine.StrokeDashArray = new DoubleCollection();
+            _weekIntroLine.StrokeDashOffset = 0;
+        }
+        if (_weekIntroHalo is not null)
+        {
+            _weekIntroHalo.StrokeDashArray = new DoubleCollection();
+            _weekIntroHalo.StrokeDashOffset = 0;
+        }
+        if (_weekIntroFill is not null) _weekIntroFill.Opacity = 1;
+        if (_weekIntroDots is not null)
+            foreach (var dot in _weekIntroDots)
+                if (dot.RenderTransform is ScaleTransform st) { st.ScaleX = 1; st.ScaleY = 1; }
+        if (_weekIntroLabels is not null)
+            foreach (var label in _weekIntroLabels) label.Opacity = 1;
+        if (_weekIntroTraveler is not null) _weekIntroTraveler.Visibility = Visibility.Collapsed;
     }
 
     /// <summary>清掉开场动画的进度回调状态（动画结束 / 停掉后调用，不留旧元素引用）。</summary>
@@ -249,6 +281,11 @@ public partial class MainWindow
         _weekIntroTravel = null;
         _weekIntroBubbleText = null;
         _weekIntroBubbleIndex = -1;
+        _weekIntroFill = null;
+        _weekIntroTraveler = null;
+        _weekIntroDots = null;
+        _weekIntroLabels = null;
+        _weekIntroBubble = null;
     }
 
     /// <summary>开场动画进度回调：按同一进度统一更新线 dashoffset、行走圆点位置、气泡文字。</summary>
@@ -271,6 +308,13 @@ public partial class MainWindow
         _weekIntroFlatGeo.GetPointAtFractionLength(progress, out Point pt, out _);
         _weekIntroTravel.X = pt.X;
         _weekIntroTravel.Y = pt.Y;
+        if (_weekIntroBubble is not null && CvWeekLine is not null)
+        {
+            // 气泡跟圆点走：每帧按当前画布宽重夹紧，窗口窄时也不超左右缘、不顶出画布上缘。
+            var (bubbleLeft, bubbleTop) = ClampWeekBubbleOffset(pt, CvWeekLine.ActualWidth);
+            Canvas.SetLeft(_weekIntroBubble, bubbleLeft);
+            Canvas.SetTop(_weekIntroBubble, bubbleTop);
+        }
         int idx = 0;
         for (int i = 0; i < _weekIntroFracs.Length; i++)
             if (progress + 1e-6 >= _weekIntroFracs[i]) idx = i;
@@ -330,6 +374,18 @@ public partial class MainWindow
             fracs[i] = total > 0 ? cum[best] / total : 0;
         }
         return (total, fracs);
+    }
+
+    /// <summary>气泡偏移夹紧：气泡 44 宽、想居中于圆点、上方 40px；窗口窄时末点超右缘、
+    /// 首点超左缘，最大值那天顶到 y=-14 压住上方数字行。左右按当前画布宽夹紧（画布比气泡
+    /// 还窄时退到左缘贴 0），顶部不超出画布上缘。</summary>
+    private static (double left, double top) ClampWeekBubbleOffset(Point pt, double canvasWidth)
+    {
+        double minLeft = -pt.X;
+        double maxLeft = Math.Max(minLeft, canvasWidth - 44 - pt.X);
+        double left = Math.Clamp(-22, minLeft, maxLeft);
+        double top = Math.Max(-40, -pt.Y);
+        return (left, top);
     }
 
     /// <summary>近 7 天曲线：水平切线三次贝塞尔平滑折线 + 面积填充 + 圆点 + 首次描绘展开。
@@ -428,11 +484,12 @@ public partial class MainWindow
         // 减弱动态开时直接显示终态；画布不可见时不消耗这一次。
         PathGeometry flatGeo = lineGeo.GetFlattenedPathGeometry();
         (double totalLen, double[] pointFracs) = MeasureWeekLine(flatGeo, pts);
-        bool firstDraw = !_weekLineIntroPlayed;
-        _weekLineIntroPlayed = true;
-        bool playIntro = firstDraw && MotionGate.AnimationsEnabled
+        // 只在真正开播的分支里消耗这一次：减弱动态开、画布不可见时不置标志，
+        // 否则唯一一次开场会被白白消耗掉（上面注释与旧代码自相矛盾）。
+        bool playIntro = !_weekLineIntroPlayed && MotionGate.AnimationsEnabled
                          && CvWeekLine.IsVisible && totalLen >= 1;
         if (!playIntro) return;
+        _weekLineIntroPlayed = true;
 
         var ease = MotionGate.EaseOut();
         var sb = new Storyboard();
@@ -489,8 +546,9 @@ public partial class MainWindow
             VerticalAlignment = VerticalAlignment.Center,
         };
         bubble.Child = bubbleText;
-        Canvas.SetLeft(bubble, -22);
-        Canvas.SetTop(bubble, -40);
+        var (bubbleLeft, bubbleTop) = ClampWeekBubbleOffset(pts[0], CvWeekLine.ActualWidth);
+        Canvas.SetLeft(bubble, bubbleLeft);
+        Canvas.SetTop(bubble, bubbleTop);
         traveler.Children.Add(travelerHalo);
         traveler.Children.Add(travelerDot);
         traveler.Children.Add(bubble);
@@ -507,6 +565,11 @@ public partial class MainWindow
         _weekIntroTravel = travelTransform;
         _weekIntroBubbleText = bubbleText;
         _weekIntroBubbleIndex = -1;
+        _weekIntroFill = fillPath;
+        _weekIntroTraveler = traveler;
+        _weekIntroDots = dots;
+        _weekIntroLabels = countLabels;
+        _weekIntroBubble = bubble;
         var progress = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(introMs))
         {
             EasingFunction = ease,

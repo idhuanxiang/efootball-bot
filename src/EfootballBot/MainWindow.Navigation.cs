@@ -344,8 +344,9 @@ public partial class MainWindow
     private void ShowThemeOverlay(string current, string? world = null)
     {
         // 退场进行中又打开（100ms 淡出未跑完，浮层仍是 Visible，不触发 IsVisibleChanged）：
-        // 取消待定的隐藏回调，清掉重显抑制，恢复可点——否则退场回调会把刚打开的
-        // 浮层又关掉，且浮层一直禁点。
+        // 只清标志不够——正在跑的 PlayExit 淡出动画没人停，也没人补播入场，浮层最后会
+        // Visible、可点、全透明，直到下次开关才自愈。这里记下是否在退场中，末尾补播入场。
+        bool wasExiting = _themeOverlayExiting;
         _themeOverlayExiting = false;
         _themeOverlaySuppressEnter = false;
         if (ThemeOverlay is not null) ThemeOverlay.IsHitTestVisible = true;
@@ -361,6 +362,11 @@ public partial class MainWindow
         HighlightWorldCard(_pendingWorld);
         if (ThemeOverlay is not null) ThemeOverlay.Visibility = Visibility.Visible;
         BtnThemeConfirm.Visibility = Visibility.Visible;
+        // 退场动画进行中重开：Visibility 本来就是 Visible，不触发 IsVisibleChanged，
+        // PlayEnter 必须这里显式补播（它先清掉淡出动画，再从 0 淡入 + 0.97 缩放）。
+        // 正常打开（Collapsed→Visible）走 IsVisibleChanged 的入场，这里不重复播。
+        if (wasExiting && ThemeOverlay is not null && ThemeDialogCard is not null)
+            OverlayTransition.PlayEnter(ThemeOverlay, ThemeDialogCard);
     }
 
     private void HideThemeOverlay()

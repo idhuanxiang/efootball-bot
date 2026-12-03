@@ -110,6 +110,21 @@ public static class ScrollViewerHelper
         listBox.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => PlayFollowBatch(listBox, state)));
     }
 
+    /// <summary>
+    /// 合并行文本变化撑高 extent 时的跟进：没有新增行，不触发 CollectionChanged，
+    /// ScrollChanged 的跟随分支在动效开时又让路，平滑滚动收不到通知。
+    /// 调用方在改完合并行文案后调一次；内部复用同一批处理（Background 优先级等布局跑完再播，
+    /// extent 没变时 target-from &lt; 1 直接返回，不起动画）。
+    /// </summary>
+    public static void RequestLogFollow(ListBox listBox)
+    {
+        if (listBox is null || !MotionGate.AnimationsEnabled) return;
+        if (!_states.TryGetValue(listBox, out var state)) return;
+        if (state.Pending) return; // 同帧已有新增行在排队：那一批本来就会跟到新的 extent
+        state.Pending = true;
+        listBox.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => PlayFollowBatch(listBox, state)));
+    }
+
     private static void PlayFollowBatch(ListBox listBox, LogFollowState state)
     {
         state.Pending = false;
