@@ -57,15 +57,18 @@ public static partial class MatchBrain
             bool quickAdvance = nextStepWord ||
                 (blueAdvance && !dialogButtons && !settingsLike && !popupHasCancel);
             // skipReady 必须与下方 InMatch 分支跳过链路的触发条件同源，否则快通道与跳过链路互相抢跑：
-            // · frame 非空：以像素绿勾核验为准（SkipBannerHasCheck 含 OCR 漏读小字、仅剩蓝底的实机帧）；
-            // · frame 为 null（纯函数单测/无帧降级）：SkipBannerHasCheck 的旧约定是保守返回 true，
-            //   直接接入会把右下角「下一步」快通道在无帧路径整体关闭（v9.3.1 首发挂了
-            //   RecogWalkHardeningTests 两个 InMatch 回归用例）——改为按词证据判定：
-            //   OCR 里真有「跳过比赛」且非挑战 toast 才拦快通道，与跳过链路可触发条件一致。
+            // · 「跳过比赛」词 + 非挑战 toast 是**前提**（与 InMatch 分支第 312 行逐字一致）；
+            // · frame 非空时再叠加像素绿勾核验（SkipBannerHasCheck 含 OCR 漏读小字、仅剩蓝底的实机帧）；
+            // · frame 为 null（纯函数单测/无帧降级）：词证据已经足够，不再让 SkipBannerHasCheck
+            //   的"保守 true"把快通道整体关掉（v9.3.1 首发挂过 RecogWalkHardeningTests 两个用例）。
+            // ★2026-12 修正：旧版在 frame 非空时**只**调 SkipBannerHasCheck(frame, ocr)，没有要求
+            //   「跳过比赛」词。而 SkipBannerHasCheck 的固定窗 (0.930~0.990, 0.015~0.095) 只有 30 个
+            //   绿像素的低门槛——球场/回放帧右上角是一整片草绿（G>100 且压过 R/B），轻松达标 →
+            //   skipReady 被误置 true → 右下角「下一步/跳过」的 200ms 快通道被静默关掉，退到 350~400ms。
+            //   现在加上词前提，与 InMatch 分支同源，绿草背景不再误拦。
             bool skipReady = screen == MatchScreen.InMatch && allowMatchSkip &&
-                (frame is not null
-                    ? SkipBannerHasCheck(frame, ocr)
-                    : ocr.ContainsJoined("跳过比赛") && !IsChallengeGoalToast(ocr));
+                ocr.ContainsJoined("跳过比赛") && !IsChallengeGoalToast(ocr) &&
+                (frame is null || SkipBannerHasCheck(frame, ocr));
             bool screenAllowsQuick = !skipReady && (screen == MatchScreen.InMatch
                 || (screen == MatchScreen.HasConfirm && (inMatchRecently || (!dialogButtons && nextStepWord)))
                 || (screen == MatchScreen.Unknown && inMatchRecently && !InputLivenessProbe.IsWatermarkPage(ocr)));
@@ -144,7 +147,8 @@ public static partial class MatchBrain
                     !ocr.ContainsJoined("稍后") && !ocr.ContainsJoined("离开") &&
                     !ocr.ContainsJoined("退出") && !ocr.ContainsJoined("返回") &&
                     (cachedPopupButtons is null || cachedPopupButtons.Count < 2) &&
-                    (ocr.ContainsJoined("今天的进球") || ocr.ContainsJoined("比赛回放") || IsSkipOverlay(ocr)))
+                    (ocr.ContainsJoined("今天的进球") || ocr.ContainsJoined("比赛回放") ||
+                     IsReplayCutscene(ocr) || IsSkipOverlay(ocr)))
                     return new MatchAction(MatchActionKind.PadConfirm, 600, "过场/回放动画：连点 A 跳过");
                 // 带取消类按钮的弹窗（关键比赛 P3：OK 在上、取消在下且是默认焦点；购买弹窗
                 // 同型；跳过比赛确认弹窗默认焦点在关闭）：盲按 A 正好按在取消/关闭上把弹窗
@@ -319,6 +323,13 @@ public static partial class MatchBrain
                 // 提示消失立即回到原节奏（见 IsSkipOverlay 的排除项，不碰旧客户端「跳过比赛」链路）。
                 if (IsSkipOverlay(ocr))
                     return new MatchAction(MatchActionKind.PadConfirm, 300, "过场回放：快按 A 跳过");
+                // 回放/过场「标题词」兜底（2026-12 用户回报「回放/过场不会被跳过」）：新版把跳过提示
+                // 做成右下角一枚 12px 蓝底白字按钮，OCR 常整块漏读（见 HasBlueAdvanceButton 的标定），
+                // 整屏只剩标题字可读（今天的进球 / 精彩回放 / 进球回放 / 集锦 / 全场最佳）。
+                // 这类帧旧逻辑落到最后一行 MatchIdleTap（1~4 秒随机点），提示一闪就过的动画基本照播完。
+                // 处置：快节奏按 A。**只按 A**——比赛中 A 是传球/跳过，B 才是铲球，绝不 B。
+                if (IsReplayCutscene(ocr))
+                    return new MatchAction(MatchActionKind.PadConfirm, 350, "回放/过场动画（标题词）：快按 A 跳过");
                 // 右下角挂着一枚推进键但 OCR 读丢小字（实机 2026-11-25 进球庆祝帧：
                 // 「跳过 A ▶」蓝底白字 12px，OCR 常整块漏读）→ 用像素探针补一刀。
                 // 标定：带这枚按钮的帧右下蓝占比 0.374，其他比赛帧 0.000~0.002。
@@ -437,14 +448,30 @@ public static partial class MatchBrain
                 // 注意 screenStreak 是"连续同界面帧数"，黑帧先行会提前耗尽宽限，属已知取舍。
                 if (screenStreak <= WatermarkWaitGraceStreak && InputLivenessProbe.IsWatermarkPage(ocr))
                     return MatchAction.Wait(screenStreak >= UnknownProbeAStreak ? 6000 : 3000);
+                int escapeAt = inMatchRecently ? UnknownEscapeStreakInMatch : UnknownEscapeStreak;
                 // 过场回放（带「跳过」提示的加载/回放帧）：快按 A 跳过，别等到 4 秒的逃生节奏
                 if (inMatchRecently && IsSkipOverlay(ocr))
                     return new MatchAction(MatchActionKind.PadConfirm, 350, "过场回放：快按 A 跳过");
+                // 回放/过场「标题词」证据（今天的进球 / 精彩回放 / 集锦 / 全场最佳）：
+                // 跳过提示被 OCR 漏读时靠标题字认，同样快按 A（只 A，绝不 B——B 是铲球键）
+                if (inMatchRecently && IsReplayCutscene(ocr))
+                    return new MatchAction(MatchActionKind.PadConfirm, 350, "回放/过场动画（标题词）：快按 A 跳过");
+                // 右下角挂着推进键、但 OCR 把小字读丢（与 InMatch 分支同一个像素探针）。
+                // 这条分支只在上面 200ms 快通道被弹窗按钮判定挡住时才用得上——仍先排除
+                // 取消/关闭类弹窗词，绝不盲按（多按钮弹窗交 PopupBrain / ConfirmEscapeStreak）。
+                if (inMatchRecently && !ocr.ContainsJoined("取消") && !ocr.ContainsJoined("关闭") &&
+                    !ocr.ContainsJoined("稍后") && !ocr.ContainsJoined("离开") &&
+                    !ocr.ContainsJoined("退出") && !ocr.ContainsJoined("返回") &&
+                    ScreenProbe.HasBlueAdvanceButton(frame))
+                    return new MatchAction(MatchActionKind.PadConfirm, 350, "右下推进键（像素探针）：快按 A 跳过");
                 // 开赛过渡期避免死等 4 秒：比赛上下文下画面认不出且词少（入场、分镜切换），
                 // 快节奏按 A 跳过入场。与 InMatch 分支的过场快跳同一意图，但不碰 B（B 是铲球键）。
-                if (inMatchRecently && screenStreak < 8 && ocr.Words.Count <= 5)
+                // ★2026-12 放宽：旧版是「8 拍以内 + ≤5 词」。过场字幕一旦带球员名/比分条就超 5 词，
+                //   8 拍之后整段掉进底部 Wait(4000) 干等 4 秒（用户回报的「照播」另一半根因）。
+                //   现改为 ≤UnknownCutsceneMaxWords(12) 词，窗口到逃生阈值为止（不遮蔽下方 B 逃生）。
+                if (inMatchRecently && screenStreak < escapeAt && ocr.Words.Count > 0 &&
+                    ocr.Words.Count <= UnknownCutsceneMaxWords)
                     return new MatchAction(MatchActionKind.PadConfirm, 400, "开赛过场过渡：按 A 跳过");
-                int escapeAt = inMatchRecently ? UnknownEscapeStreakInMatch : UnknownEscapeStreak;
                 // 认不出的普通界面（非比赛上下文）：等 UnknownProbeAStreak 轮还认不出，就按一次 A
                 // 试探。此前只等到 B 逃生，若 B 这条链路也被吞（网页层页面常见），画面就永远不动；
                 // A 是各页共有的"选中/推进"，先动一下比空等更接近人手，误进由 B 逃生收尾。
@@ -461,6 +488,15 @@ public static partial class MatchBrain
                     // 第 3 次（非比赛约 10 轮）升级为「上→A→B」。水印/加载页已在前面 return，不会误触发。
                     return PeriodicBackAction(screenStreak, escapeAt, "B 键逃生", period: 2);
                 }
+                // 比赛上下文里认不出、但画面确实有字（球员名 + 比分条 + 统计字，典型的中场数据页
+                // 与庆祝镜头）：一律当过场处理快按 A，绝不掉进 Wait(4000) 干等 4 秒。
+                // ★三条安全边界：① 0 词不在此列（黑屏/捕获退化只等待，见最下方注释）；
+                //   ② 能认出比赛中 HUD 时不算过场——那是真在踢，交回 InMatch 分支的挂机节奏，
+                //      不退化成全场连点 A；③ 先连看 3 拍再动手（UnknownProbeAStreak），
+                //      给切页/加载后的第一帧留出分类收敛的时间，避免单帧误判就盲按。
+                if (inMatchRecently && screenStreak >= UnknownProbeAStreak &&
+                    ocr.Words.Count > 0 && !HasLiveMatchHud(ocr))
+                    return new MatchAction(MatchActionKind.PadConfirm, 600, "过场画面（无提示词）：按 A 跳过");
                 // 0 词界面一律 Wait（不盲按 B）：黑屏/捕获退化时按键只会雪上加霜，
                 // 这是有意设计（见测试「完全无感知时绝不盲按B」与 2026-10-10 实机事故），
                 // 真硬件故障由输入自检兜底停机，不需要在这里加超时逃生。

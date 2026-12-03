@@ -448,6 +448,30 @@ public static partial class MatchBrain
             w.CenterY > 0.45 && w.NormText.Equals("SKIP", StringComparison.OrdinalIgnoreCase));
     }
 
+    /// <summary>
+    /// 回放 / 过场 / 过渡画面的「标题词」证据：进球重播、庆祝、中场数据页、集锦、全场最佳。
+    /// <para>
+    /// 与 <see cref="IsSkipOverlay"/> 的分工：那边认的是「跳过」这个提示动作，这边认的是
+    /// 「这一屏是什么动画」的标题字。为什么要单独认（2026-12 用户回报「回放/过场不会自动
+    /// 跳过」）：新版把跳过提示做成右下角一枚 12px 蓝底白字按钮，OCR 常整块漏读
+    /// （标定见 <see cref="ScreenProbe.HasBlueAdvanceButton"/>），只剩标题字稳定可读；
+    /// 而旧逻辑在 InMatch 分支里只认「跳过/回放/重播」，词表一变整段动画就照播，一场多耗十几分钟。
+    /// </para>
+    /// <para>
+    /// ★排除暂停菜单与旧客户端横幅：它们的左列同屏印着「跳过比赛 / 比赛回放 / 重新开始 / 放弃」，
+    /// 在那一页按 A 会落在「比赛回放」上直接重播比赛（暂停菜单的处置在 MatchPause 分支）。
+    /// 因此只要读到这四个词中的任何一个，本判据一律不成立——宁可交给上层按 B/暂停键处理。
+    /// </para>
+    /// </summary>
+    public static bool IsReplayCutscene(OcrResult ocr)
+    {
+        if (ocr.ContainsJoined("跳过比赛") || ocr.ContainsJoined("重新开始") || ocr.ContainsJoined("放弃"))
+            return false;
+        return ocr.ContainsJoined("今天的进球") || ocr.ContainsJoined("比赛回放") ||
+               ocr.ContainsJoined("进球回放") || ocr.ContainsJoined("精彩回放") ||
+               ocr.ContainsJoined("集锦") || ocr.ContainsJoined("全场最佳");
+    }
+
     // ---------------- 通用推进键（识别走查 2026-11-18） ----------------
     //
     // 背景：比赛流程里「按 A 推进」的语义是稳定的，但按钮文案随版本变
