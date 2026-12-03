@@ -4,6 +4,9 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
+using ShapePath = System.Windows.Shapes.Path;
+using ShapeLine = System.Windows.Shapes.Line;
+using ShapeEllipse = System.Windows.Shapes.Ellipse;
 using EfootballBot.Core;
 using EfootballBot.Core.Bot;
 using EfootballBot.Core.Bot.Modules;
@@ -25,6 +28,10 @@ public partial class MainWindow
     private DailyStatsStore? _daily;
     private string _homeStatsKey = "";
     private int _selectedWeekIndex = -1;
+    private int _hoverWeekIndex = -1;
+    private WeekPoint[] _weekPoints = Array.Empty<WeekPoint>();
+
+    private readonly record struct WeekPoint(DateTime Date, int Matches, double Seconds);
 
     private DailyStatsStore Daily => _daily ??= new DailyStatsStore(Path.Combine(AppPaths.DataDir, "daily-stats.json"));
 
@@ -58,7 +65,7 @@ public partial class MainWindow
         return m < 60 ? $"{m}分" : $"{m / 60}h{m % 60:00}m";
     }
 
-    /// <summary>刷新首页四格今日数字 + 近 7 天柱图 + 「上次模块」；内容没变不重建。</summary>
+    /// <summary>刷新首页四格今日数字 + 近 7 天曲线图 + 「上次模块」；内容没变不重建。</summary>
     private void RefreshHomeStats()
     {
         if (TxtTodayMatches is null) return;
@@ -76,21 +83,21 @@ public partial class MainWindow
 
         TxtTodayTimeLabel.Text = "运行时间";
 
-        HomeWeekBars.Children.Clear();
-        int max = Math.Max(1, week.Max(w => w.Matches));
+        HomeWeekHits.Children.Clear();
         int weekMatches = week.Sum(w => w.Matches);
         double weekSeconds = week.Sum(w => w.Seconds);
         if (_selectedWeekIndex >= week.Length) _selectedWeekIndex = -1;
+        _hoverWeekIndex = -1;
 
-        var numFont = TryFindResource("NumberFont") as FontFamily;
-        var glowColor = (TryFindResource("AccentGlow") as SolidColorBrush)?.Color ?? Color.FromRgb(0xC0, 0x84, 0xFC);
-        var accentColor = (TryFindResource("Accent") as SolidColorBrush)?.Color ?? Color.FromRgb(0x8B, 0x5C, 0xF6);
+        _weekPoints = new WeekPoint[week.Length];
+        for (int i = 0; i < week.Length; i++)
+            _weekPoints[i] = new WeekPoint(today.AddDays(i - (week.Length - 1)), week[i].Matches, week[i].Seconds);
 
         for (int i = 0; i < week.Length; i++)
         {
             int idx = i;
             var w = week[i];
-            var day = today.AddDays(i - (week.Length - 1));
+            var day = _weekPoints[i].Date;
             bool isToday = i == week.Length - 1;
             bool isSelected = i == _selectedWeekIndex;
             string dayName = WeekDayCn(day.DayOfWeek);
@@ -99,7 +106,6 @@ public partial class MainWindow
             {
                 CornerRadius = new CornerRadius(8),
                 Margin = new Thickness(2, 0, 2, 0),
-                Padding = new Thickness(4, 4, 4, 4),
                 Cursor = Cursors.Hand,
                 Background = Brushes.Transparent,
                 ToolTip = $"{day:MM-dd}（{dayName}）：{w.Matches} 场 · {FormatDur(w.Seconds)}",
@@ -108,54 +114,26 @@ public partial class MainWindow
                 colWrap.SetResourceReference(Border.BackgroundProperty, "SubTabSelFill");
             colWrap.MouseEnter += (_, _) =>
             {
+                _hoverWeekIndex = idx;
                 if (!isSelected) colWrap.SetResourceReference(Border.BackgroundProperty, "HoverOverlay");
+                RedrawWeekChart();
             };
             colWrap.MouseLeave += (_, _) =>
             {
+                if (_hoverWeekIndex == idx) _hoverWeekIndex = -1;
                 if (!isSelected) colWrap.Background = Brushes.Transparent;
+                RedrawWeekChart();
+            };
+            colWrap.MouseLeftButtonUp += (_, _) =>
+            {
+                _selectedWeekIndex = _selectedWeekIndex == idx ? -1 : idx;
+                _homeStatsKey = "";
+                RefreshHomeStats();
             };
 
             var cell = new Grid();
-            cell.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             cell.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             cell.RowDefinitions.Add(new RowDefinition { Height = new GridLength(22) });
-
-            var countTb = new TextBlock
-            {
-                Text = w.Matches > 0 ? w.Matches.ToString() : "",
-                FontSize = 10.5,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                Margin = new Thickness(0, 0, 0, 2),
-            };
-            if (numFont is not null) countTb.FontFamily = numFont;
-            countTb.SetResourceReference(TextBlock.ForegroundProperty, isToday || isSelected ? "AccentGlow" : "TextSecondary");
-            Grid.SetRow(countTb, 0);
-
-            var bar = new Border
-            {
-                HorizontalAlignment = HorizontalAlignment.Stretch,
-                Margin = new Thickness(3, 0, 3, 0),
-                VerticalAlignment = VerticalAlignment.Bottom,
-            };
-            if (w.Matches > 0)
-            {
-                bool bright = isToday || isSelected;
-                bar.CornerRadius = new CornerRadius(6, 6, 2, 2);
-                bar.Height = Math.Max(10, 50.0 * w.Matches / max);
-                bar.Background = new LinearGradientBrush(
-                    bright ? glowColor : Color.FromArgb(0xD8, accentColor.R, accentColor.G, accentColor.B),
-                    bright ? Color.FromArgb(0x8C, accentColor.R, accentColor.G, accentColor.B) : Color.FromArgb(0x59, accentColor.R, accentColor.G, accentColor.B),
-                    new Point(0, 0), new Point(0, 1));
-            }
-            else
-            {
-                bar.CornerRadius = new CornerRadius(2, 2, 0, 0);
-                bar.Height = 3;
-                bar.Background = new SolidColorBrush(isToday
-                    ? Color.FromArgb(0xA6, glowColor.R, glowColor.G, glowColor.B)
-                    : Color.FromArgb(0x2E, 0xFF, 0xFF, 0xFF));
-            }
-            Grid.SetRow(bar, 1);
 
             var dayTb = new TextBlock
             {
@@ -164,23 +142,18 @@ public partial class MainWindow
                 FontWeight = isToday || isSelected ? FontWeights.SemiBold : FontWeights.Normal,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Bottom,
+                IsHitTestVisible = false,
             };
             dayTb.SetResourceReference(TextBlock.ForegroundProperty,
                 isToday ? "AccentGlow" : isSelected ? "TextPrimary" : "TextMuted");
-            Grid.SetRow(dayTb, 2);
+            Grid.SetRow(dayTb, 1);
 
-            cell.Children.Add(countTb);
-            cell.Children.Add(bar);
             cell.Children.Add(dayTb);
             colWrap.Child = cell;
-            colWrap.MouseLeftButtonUp += (_, _) =>
-            {
-                _selectedWeekIndex = _selectedWeekIndex == idx ? -1 : idx;
-                _homeStatsKey = "";
-                RefreshHomeStats();
-            };
-            HomeWeekBars.Children.Add(colWrap);
+            HomeWeekHits.Children.Add(colWrap);
         }
+
+        RedrawWeekChart();
 
         if (TxtHomeWeekSummary is not null)
         {
@@ -202,6 +175,165 @@ public partial class MainWindow
         TxtHomeLast.Text = name is null ? "上次：暂无记录，先选一个模块开始" : $"上次：{name}";
         RefreshHomeQuickStartButtons();
         RefreshStatusBar(); // 状态栏的「今日已挂机」随汇总刷新
+    }
+
+    private void HomeWeekCanvas_SizeChanged(object sender, SizeChangedEventArgs e) => RedrawWeekChart();
+
+    /// <summary>
+    /// 近 7 天曲线：面积渐变 + 平滑折线 + 数据点 + 顶部场次数字。
+    /// 只画在 HomeWeekCanvas 上，命中/悬停由上层 UniformGrid 的 7 个透明列负责。
+    /// </summary>
+    private void RedrawWeekChart()
+    {
+        if (HomeWeekCanvas is null) return;
+        var canvas = HomeWeekCanvas;
+        canvas.Children.Clear();
+        double w = canvas.ActualWidth, h = canvas.ActualHeight;
+        if (w < 24 || h < 12 || _weekPoints.Length == 0) return;
+
+        var accent = (TryFindResource("Accent") as SolidColorBrush)?.Color ?? Color.FromRgb(0xF2, 0xF2, 0xF7);
+        var glow = (TryFindResource("AccentGlow") as SolidColorBrush)?.Color ?? accent;
+        var divider = (TryFindResource("Divider") as SolidColorBrush)?.Color ?? Color.FromArgb(0x24, 0xFF, 0xFF, 0xFF);
+        var numFont = TryFindResource("NumberFont") as FontFamily;
+
+        int n = _weekPoints.Length;
+        double baseline = h - 1;
+        double amp = Math.Max(1, h - 18);
+        int max = Math.Max(1, _weekPoints.Max(p => p.Matches));
+        double step = w / n;
+        var pts = new Point[n];
+        for (int i = 0; i < n; i++)
+        {
+            double x = step * (i + 0.5);
+            double v = _weekPoints[i].Matches;
+            pts[i] = new Point(x, v <= 0 ? baseline - 2 : baseline - amp * v / max);
+        }
+
+        // 悬停或选中的日期画一条竖向参考线（在曲线下方）
+        int guide = _hoverWeekIndex >= 0 ? _hoverWeekIndex : _selectedWeekIndex;
+        if (guide >= 0 && guide < n)
+        {
+            canvas.Children.Add(new ShapeLine
+            {
+                X1 = pts[guide].X,
+                X2 = pts[guide].X,
+                Y1 = pts[guide].Y,
+                Y2 = baseline,
+                Stroke = new SolidColorBrush(Color.FromArgb(0x66, glow.R, glow.G, glow.B)),
+                StrokeThickness = 1,
+                StrokeDashArray = new DoubleCollection { 2, 3 },
+                IsHitTestVisible = false,
+            });
+        }
+
+        bool hasData = _weekPoints.Any(p => p.Matches > 0);
+
+        // 曲线下面积
+        if (hasData)
+        {
+            var area = new StreamGeometry();
+            using (var ctx = area.Open())
+            {
+                ctx.BeginFigure(new Point(pts[0].X, baseline), true, true);
+                ctx.LineTo(pts[0], false, false);
+                AddSmoothSegments(ctx, pts);
+                ctx.LineTo(new Point(pts[n - 1].X, baseline), false, false);
+            }
+            area.Freeze();
+            canvas.Children.Add(new ShapePath
+            {
+                Data = area,
+                Fill = new LinearGradientBrush(
+                    Color.FromArgb(0x52, accent.R, accent.G, accent.B),
+                    Color.FromArgb(0x00, accent.R, accent.G, accent.B), 90),
+                IsHitTestVisible = false,
+            });
+        }
+
+        // 曲线本体
+        var lineGeo = new StreamGeometry();
+        using (var ctx = lineGeo.Open())
+        {
+            ctx.BeginFigure(pts[0], false, false);
+            AddSmoothSegments(ctx, pts);
+        }
+        lineGeo.Freeze();
+        canvas.Children.Add(new ShapePath
+        {
+            Data = lineGeo,
+            Stroke = new SolidColorBrush(Color.FromArgb(hasData ? (byte)0xE6 : (byte)0x59, accent.R, accent.G, accent.B)),
+            StrokeThickness = 2,
+            StrokeLineJoin = PenLineJoin.Round,
+            StrokeStartLineCap = PenLineCap.Round,
+            StrokeEndLineCap = PenLineCap.Round,
+            IsHitTestVisible = false,
+        });
+
+        // 数据点与顶部场次数字
+        for (int i = 0; i < n; i++)
+        {
+            bool zero = _weekPoints[i].Matches <= 0;
+            bool hot = i == _selectedWeekIndex || i == _hoverWeekIndex || i == n - 1;
+            double cx = pts[i].X, cy = pts[i].Y;
+            double r = zero ? 2.0 : hot ? 3.6 : 2.4;
+
+            if (hot && !zero)
+            {
+                var halo = new ShapeEllipse
+                {
+                    Width = 16,
+                    Height = 16,
+                    Fill = new SolidColorBrush(Color.FromArgb(0x2E, glow.R, glow.G, glow.B)),
+                    IsHitTestVisible = false,
+                };
+                Canvas.SetLeft(halo, cx - 8);
+                Canvas.SetTop(halo, cy - 8);
+                canvas.Children.Add(halo);
+            }
+
+            var dot = new ShapeEllipse
+            {
+                Width = r * 2,
+                Height = r * 2,
+                Fill = new SolidColorBrush(zero
+                    ? Color.FromArgb(0x59, divider.R, divider.G, divider.B)
+                    : hot ? glow : accent),
+                IsHitTestVisible = false,
+            };
+            Canvas.SetLeft(dot, cx - r);
+            Canvas.SetTop(dot, cy - r);
+            canvas.Children.Add(dot);
+
+            if (zero) continue;
+            var tb = new TextBlock
+            {
+                Text = _weekPoints[i].Matches.ToString(),
+                FontSize = 10.5,
+                IsHitTestVisible = false,
+            };
+            if (numFont is not null) tb.FontFamily = numFont;
+            tb.SetResourceReference(TextBlock.ForegroundProperty,
+                i == n - 1 || i == _selectedWeekIndex ? "AccentGlow" : "TextSecondary");
+            tb.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            Canvas.SetLeft(tb, cx - tb.DesiredSize.Width / 2);
+            Canvas.SetTop(tb, Math.Max(0, cy - tb.DesiredSize.Height - 4));
+            canvas.Children.Add(tb);
+        }
+    }
+
+    /// <summary>Catmull-Rom 转三次贝塞尔，得到不过冲的平滑折线。</summary>
+    private static void AddSmoothSegments(StreamGeometryContext ctx, IReadOnlyList<Point> pts)
+    {
+        for (int i = 0; i < pts.Count - 1; i++)
+        {
+            var p0 = i == 0 ? pts[0] : pts[i - 1];
+            var p1 = pts[i];
+            var p2 = pts[i + 1];
+            var p3 = i + 2 < pts.Count ? pts[i + 2] : p2;
+            var c1 = new Point(p1.X + (p2.X - p0.X) / 6, p1.Y + (p2.Y - p0.Y) / 6);
+            var c2 = new Point(p2.X - (p3.X - p1.X) / 6, p2.Y - (p3.Y - p1.Y) / 6);
+            ctx.BezierTo(c1, c2, p2, true, false);
+        }
     }
 
     private static string WeekDayCn(DayOfWeek d) => d switch
