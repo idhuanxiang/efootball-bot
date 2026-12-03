@@ -1,0 +1,122 @@
+//! 命名共享内存映射（Windows-only）：`Local\EfootballBot-Intl.Pad.v1`。
+//!
+//! 写法复用 `rust/vision-svc/src/shm.rs` 的 `FrameRing` 模式：
+//! `CreateFileMappingW(INVALID_HANDLE_VALUE, PAGE_READWRITE)` 建页文件映射 →
+//! `MapViewOfFile(FILE_MAP_ALL_ACCESS)` 取视图 → 视图首地址即 104 字节
+//! `PadSharedV1` 缓冲区，交给 [`PadWriter`](crate::pad::PadWriter) /
+//! [`PadReader`](crate::pad::PadReader) 做 seqlock 读写。
+//!
+//! 心跳计时：调用方用 [`tick_ms`]（`GetTickCount64`，与 C# `Environment.TickCount64`
+//! 同源）每 200 ms 调一次 [`PadWriter::heartbeat`](crate::pad::PadWriter::heartbeat)。
+
+use std::io;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows::Win32::System::Memory::{
+    CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
+    MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
+};
+use windows::Win32::System::SystemInformation::GetTickCount64;
+
+use crate::pad::{PadReader, PadWriter, SHM_NAME, STRUCT_SIZE};
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 当前 tick 计数（ms），与 C# `Environment.TickCount64` 同源，供心跳使用。
+#[must_use]
+pub fn tick_ms() -> u64 {
+    unsafe { GetTickCount64() }
+}
+
+/// `PadSharedV1` 的命名共享内存映射（创建/打开 + 视图），RAII 释放。
+pub struct PadSharedMapping {
+    handle: HANDLE,
+    view: MEMORY_MAPPED_VIEW_ADDRESS,
+    base: *mut u8,
+}
+
+// 单写者 + 进程外读者，内部只有句柄与裸指针，手动声明可跨线程传递
+//（与 `FrameRing` 相同的做法）。
+unsafe impl Send for PadSharedMapping {}
+
+impl PadSharedMapping {
+    /// 创建或打开同名映射（与 C# `MemoryMappedFile.CreateOrOpen(name, 104)` 一致）。
+    ///
+    /// # Errors
+    /// 映射创建或视图映射失败时返回 Win32 错误。
+    pub fn create_or_open(name: &str) -> io::Result<Self> {
+        let n = wide(name);
+        let handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                None,
+                PAGE_READWRITE,
+                0,
+                STRUCT_SIZE as u32,
+                PCWSTR(n.as_ptr()),
+            )
+        }
+        .map_err(|e| io::Error::other(format!("CreateFileMappingW({name}) 失败: {e}")))?;
+        Self::from_handle(handle, name)
+    }
+
+    /// 只打开已存在的映射（代理侧 / 诊断工具用；不存在时报错，不新建）。
+    ///
+    /// # Errors
+    /// 映射不存在或视图映射失败时返回 Win32 错误。
+    pub fn open_existing(name: &str) -> io::Result<Self> {
+        let n = wide(name);
+        let handle = unsafe {
+            OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(n.as_ptr()))
+        }
+        .map_err(|e| io::Error::other(format!("OpenFileMappingW({name}) 失败: {e}")))?;
+        Self::from_handle(handle, name)
+    }
+
+    fn from_handle(handle: HANDLE, name: &str) -> io::Result<Self> {
+        let view = unsafe { MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, STRUCT_SIZE) };
+        if view.Value.is_null() {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            return Err(io::Error::other(format!("MapViewOfFile({name}) 失败")));
+        }
+        Ok(Self {
+            handle,
+            view,
+            base: view.Value as *mut u8,
+        })
+    }
+
+    /// 默认名 [`SHM_NAME`] 的创建或打开。
+    ///
+    /// # Errors
+    /// 见 [`PadSharedMapping::create_or_open`]。
+    pub fn create_or_open_default() -> io::Result<Self> {
+        Self::create_or_open(SHM_NAME)
+    }
+
+    /// 写侧视图：独占这块 104 字节缓冲区做 seqlock 发布。
+    pub fn writer(&mut self) -> PadWriter<'_> {
+        let buf = unsafe { std::slice::from_raw_parts_mut(self.base, STRUCT_SIZE) };
+        // 长度恒为 STRUCT_SIZE，`new` 不会失败。
+        PadWriter::new(buf).expect("PadSharedMapping 视图长度恒为 104")
+    }
+
+    /// 读侧视图：读无撕裂快照（诊断 / 自检用）。
+    pub fn reader(&self) -> PadReader<'_> {
+        let buf = unsafe { std::slice::from_raw_parts(self.base, STRUCT_SIZE) };
+        PadReader::new(buf).expect("PadSharedMapping 视图长度恒为 104")
+    }
+}
+
+impl Drop for PadSharedMapping {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = UnmapViewOfFile(self.view);
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}

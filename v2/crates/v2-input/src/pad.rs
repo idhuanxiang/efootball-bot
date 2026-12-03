@@ -1,0 +1,692 @@
+//! `PadSharedV1` seqlock 写侧 / 读侧：与 `tools/xinput-proxy/pad_shared.h` 的 ABI 逐字节对应。
+//!
+//! 布局（`#pragma pack(push, 1)`，小端，共 104 字节；偏移与 C# `SharedPadWriter` 的
+//! `Off*` 常量、`tools/xinput-proxy/pad_shared.h` 完全一致）：
+//! ```text
+//! off  0  u32 magic        0x44415045 'EPAD'
+//! off  4  u32 version      1
+//! off  8  u32 struct_size  104
+//! off 12  i64 seq          seqlock：奇数 = 正在写，偶数 = 稳定
+//! off 20  i64 heartbeat_ms Worker 的 GetTickCount64()
+//! off 28  u32 writer_pid
+//! off 32  u32 flags        PAD_FLAG_*
+//! off 36  u32 target_mask  PAD_TARGET_*
+//! off 40  u16 buttons      XINPUT_GAMEPAD_* 位掩码
+//! off 42  u8  left_trigger
+//! off 43  u8  right_trigger
+//! off 44  i16 thumb_lx
+//! off 46  i16 thumb_ly
+//! off 48  i16 thumb_rx
+//! off 50  i16 thumb_ry
+//! off 52  i64 proxy_seen_ms 代理回写：最后一次消费本状态的时刻
+//! off 60  u32 proxy_pid
+//! off 64  i32 proxy_calls
+//! off 68  u32 proxy_flags  bit0 = 本进程已加载并接管
+//! off 72  u32 reserved[8]  reserved[0] = 手动总闸世代号（见 PadPanicGate）
+//! ```
+//!
+//! 写协议（与 C# `SharedPadWriter.Publish`、`xinput1_3.c` 的 `ReadSnapshot` 配对）：
+//! 写侧 `seq +1`（变奇数）→ 全 fence → 写 16 字节载荷（off 40..56）→ 全 fence →
+//! `seq +1`（变偶数）。读侧最多重试 8 次：读 `s1`，奇数则跳过；拷贝整块后复核 `seq == s1`
+//! 才算一次无撕裂快照；另由调用方校验 `magic` / `version` / `ACTIVE` / 心跳新鲜度
+//! （1500 ms 超时，见 [`HEARTBEAT_TIMEOUT_MS`]）。
+//!
+//! 对齐说明：头文件是 `#pragma pack(1)`，`seq` 落在偏移 12（仅 4 字节对齐），
+//! 因此 `i64` 字段不能用原子类型直接寻址；本模块一律用非对齐读写（`read_unaligned` /
+//! `write_unaligned`）配合 `SeqCst` fence，与 C# 侧对同一地址的 `Volatile long*` 访问
+//! 行为一致。x86-64 上 12..20 不跨缓存行，单次 8 字节非对齐访问在实践中是原子的，
+//! 但协议本身不依赖这一点——读侧只认"首尾 seq 相等且为偶数"的快照。
+
+use std::mem::{offset_of, size_of};
+use std::sync::atomic::{fence, Ordering};
+
+/// 共享内存名：必须与 C 侧 `PAD_SHM_NAME`、C# `AppIdentity.PadSharedMemory` 完全一致。
+/// `-Intl` 后缀是刻意加的：与上游分叉版同进程名，若共用一块映射，一边写的按键会被
+/// 另一边的代理读到。
+pub const SHM_NAME: &str = r"Local\EfootballBot-Intl.Pad.v1";
+/// `'EPAD'`。
+pub const MAGIC: u32 = 0x4441_5045;
+/// ABI 版本。
+pub const VERSION: u32 = 1;
+/// `sizeof(PadSharedV1)`。
+pub const STRUCT_SIZE: usize = 104;
+
+/// bot 接管 slot0；0 = 代理完全透传。
+pub const FLAG_ACTIVE: u32 = 0x0001;
+/// Worker 已完成初始化（供 UI/诊断）。
+pub const FLAG_READY: u32 = 0x0002;
+/// 紧急全松手（停止挂机/看门狗）。
+pub const FLAG_PANIC: u32 = 0x0004;
+
+/// `eFootball.exe`（当前唯一目标）。
+pub const TARGET_GLOBAL: u32 = 0x0001;
+/// 保留位：历史双目标 ABI，写侧已不再使用（勿复用）。
+pub const TARGET_CN: u32 = 0x0002;
+/// 全部目标。
+pub const TARGET_ALL: u32 = 0xFFFF_FFFF;
+
+/// 心跳超时（ms）：超过即视为 Worker 已死，代理立刻退回透传（fail-safe）。
+pub const HEARTBEAT_TIMEOUT_MS: u64 = 1500;
+
+/// 读侧单次快照最多重试次数（与 `xinput1_3.c` 的 `ReadSnapshot` 一致）。
+pub const READ_RETRIES: usize = 8;
+
+/// XInput 手柄按键位（与 C# `PadButton` 的值一致，即标准 `XINPUT_GAMEPAD_*`）。
+pub mod buttons {
+    pub const DPAD_UP: u16 = 0x0001;
+    pub const DPAD_DOWN: u16 = 0x0002;
+    pub const DPAD_LEFT: u16 = 0x0004;
+    pub const DPAD_RIGHT: u16 = 0x0008;
+    pub const START: u16 = 0x0010;
+    pub const BACK: u16 = 0x0020;
+    pub const LEFT_THUMB: u16 = 0x0040;
+    pub const RIGHT_THUMB: u16 = 0x0080;
+    pub const LEFT_SHOULDER: u16 = 0x0100;
+    pub const RIGHT_SHOULDER: u16 = 0x0200;
+    pub const A: u16 = 0x1000;
+    pub const B: u16 = 0x2000;
+    pub const X: u16 = 0x4000;
+    pub const Y: u16 = 0x8000;
+}
+
+/// 字段偏移（与 `pad_shared.h` / C# `SharedPadWriter.Off*` 逐一核对）。
+pub mod off {
+    pub const MAGIC: usize = 0;
+    pub const VERSION: usize = 4;
+    pub const STRUCT_SIZE: usize = 8;
+    pub const SEQ: usize = 12;
+    pub const HEARTBEAT_MS: usize = 20;
+    pub const WRITER_PID: usize = 28;
+    pub const FLAGS: usize = 32;
+    pub const TARGET_MASK: usize = 36;
+    pub const BUTTONS: usize = 40;
+    pub const LEFT_TRIGGER: usize = 42;
+    pub const RIGHT_TRIGGER: usize = 43;
+    pub const THUMB_LX: usize = 44;
+    pub const THUMB_LY: usize = 46;
+    pub const THUMB_RX: usize = 48;
+    pub const THUMB_RY: usize = 50;
+    /// 16 字节 seqlock 保护载荷的起止：`[40, 56)`。
+    pub const PAYLOAD: std::ops::Range<usize> = 40..56;
+    pub const PROXY_SEEN_MS: usize = 52;
+    pub const PROXY_PID: usize = 60;
+    pub const PROXY_CALLS: usize = 64;
+    pub const PROXY_FLAGS: usize = 68;
+    /// `reserved[0]`：手动总闸世代号（`PadPanicGate.Panic` 每次拉闸 +1）。
+    pub const CONTROL_EPOCH: usize = 72;
+    pub const RESERVED: usize = 72;
+}
+
+/// 与 `pad_shared.h` 逐字节对齐的 ABI 结构体。
+///
+/// `#[repr(C, packed)]`（即 `#pragma pack(1)`）：字段顺序与偏移与头文件一致，
+/// 总大小 104 字节。packed 字段不可直接读写——一律经 [`PadSharedV1::from_bytes`] /
+/// [`PadSharedV1::to_bytes`] 整块拷贝，或经 `addr_of!` + 非对齐读写。
+#[repr(C, packed)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PadSharedV1 {
+    pub magic: u32,
+    pub version: u32,
+    pub struct_size: u32,
+    pub seq: i64,
+    pub heartbeat_ms: i64,
+    pub writer_pid: u32,
+    pub flags: u32,
+    pub target_mask: u32,
+    pub buttons: u16,
+    pub left_trigger: u8,
+    pub right_trigger: u8,
+    pub thumb_lx: i16,
+    pub thumb_ly: i16,
+    pub thumb_rx: i16,
+    pub thumb_ry: i16,
+    pub proxy_seen_ms: i64,
+    pub proxy_pid: u32,
+    pub proxy_calls: i32,
+    pub proxy_flags: u32,
+    pub reserved: [u32; 8],
+}
+
+// —— 编译期 ABI 断言：布局一变就必须升版本号（头文件同款 static_assert）。——
+const _: () = assert!(size_of::<PadSharedV1>() == STRUCT_SIZE);
+const _: () = assert!(offset_of!(PadSharedV1, magic) == off::MAGIC);
+const _: () = assert!(offset_of!(PadSharedV1, version) == off::VERSION);
+const _: () = assert!(offset_of!(PadSharedV1, struct_size) == off::STRUCT_SIZE);
+const _: () = assert!(offset_of!(PadSharedV1, seq) == off::SEQ);
+const _: () = assert!(offset_of!(PadSharedV1, heartbeat_ms) == off::HEARTBEAT_MS);
+const _: () = assert!(offset_of!(PadSharedV1, writer_pid) == off::WRITER_PID);
+const _: () = assert!(offset_of!(PadSharedV1, flags) == off::FLAGS);
+const _: () = assert!(offset_of!(PadSharedV1, target_mask) == off::TARGET_MASK);
+const _: () = assert!(offset_of!(PadSharedV1, buttons) == off::BUTTONS);
+const _: () = assert!(offset_of!(PadSharedV1, left_trigger) == off::LEFT_TRIGGER);
+const _: () = assert!(offset_of!(PadSharedV1, right_trigger) == off::RIGHT_TRIGGER);
+const _: () = assert!(offset_of!(PadSharedV1, thumb_lx) == off::THUMB_LX);
+const _: () = assert!(offset_of!(PadSharedV1, thumb_ly) == off::THUMB_LY);
+const _: () = assert!(offset_of!(PadSharedV1, thumb_rx) == off::THUMB_RX);
+const _: () = assert!(offset_of!(PadSharedV1, thumb_ry) == off::THUMB_RY);
+const _: () = assert!(offset_of!(PadSharedV1, proxy_seen_ms) == off::PROXY_SEEN_MS);
+const _: () = assert!(offset_of!(PadSharedV1, proxy_pid) == off::PROXY_PID);
+const _: () = assert!(offset_of!(PadSharedV1, proxy_calls) == off::PROXY_CALLS);
+const _: () = assert!(offset_of!(PadSharedV1, proxy_flags) == off::PROXY_FLAGS);
+const _: () = assert!(offset_of!(PadSharedV1, reserved) == off::RESERVED);
+
+impl PadSharedV1 {
+    /// 从 104 字节小端原始内容解析（不做魔数校验，校验由调用方做）。
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8; STRUCT_SIZE]) -> Self {
+        // SAFETY：`PadSharedV1` 是纯数据 packed 结构，任意字节序列都是合法值。
+        unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<Self>()) }
+    }
+
+    /// 序列化为 104 字节小端原始内容。
+    #[must_use]
+    pub fn to_bytes(self) -> [u8; STRUCT_SIZE] {
+        let mut out = [0u8; STRUCT_SIZE];
+        // SAFETY：目标缓冲区与结构体等长且对齐要求为 1。
+        unsafe { std::ptr::write_unaligned(out.as_mut_ptr().cast::<Self>(), self) };
+        out
+    }
+}
+
+/// seqlock 保护的 16 字节手柄状态快照（off 40..56）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PadState {
+    pub buttons: u16,
+    pub left_trigger: u8,
+    pub right_trigger: u8,
+    pub thumb_lx: i16,
+    pub thumb_ly: i16,
+    pub thumb_rx: i16,
+    pub thumb_ry: i16,
+}
+
+impl PadState {
+    /// 全松手 / 摇杆回中。
+    #[must_use]
+    pub const fn neutral() -> Self {
+        Self {
+            buttons: 0,
+            left_trigger: 0,
+            right_trigger: 0,
+            thumb_lx: 0,
+            thumb_ly: 0,
+            thumb_rx: 0,
+            thumb_ry: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_button(mut self, button: u16) -> Self {
+        self.buttons |= button;
+        self
+    }
+}
+
+// —— 底层非对齐读写（`seq` / `heartbeat_ms` / `proxy_seen_ms` 落在 4 字节对齐偏移上，
+//    不能用原子类型直接寻址；fence 由调用方按协议放置，与 C# 的 Volatile + MemoryBarrier 对应）。——
+#[inline]
+unsafe fn read_i64(base: *const u8, off: usize) -> i64 {
+    std::ptr::read_unaligned(base.add(off).cast::<i64>())
+}
+#[inline]
+unsafe fn write_i64(base: *mut u8, off: usize, v: i64) {
+    std::ptr::write_unaligned(base.add(off).cast::<i64>(), v);
+}
+#[inline]
+unsafe fn read_u32(base: *const u8, off: usize) -> u32 {
+    std::ptr::read_unaligned(base.add(off).cast::<u32>())
+}
+#[inline]
+unsafe fn write_u32(base: *mut u8, off: usize, v: u32) {
+    std::ptr::write_unaligned(base.add(off).cast::<u32>(), v);
+}
+
+/// 写侧：独占一块 104 字节共享内存，按 seqlock 协议发布手柄状态。
+///
+/// 单写者假设（与 C# `SharedPadWriter` 相同）：同一时刻只有一个写者调用
+/// [`PadWriter::publish`]；多写者会互相撕裂序列号。读侧见 [`PadReader`]。
+pub struct PadWriter<'a> {
+    buf: &'a mut [u8],
+    seq: i64,
+}
+
+impl<'a> PadWriter<'a> {
+    /// 接管一块 104 字节缓冲区。长度不对返回 `Err(实际长度)`。
+    pub fn new(buf: &'a mut [u8]) -> Result<Self, usize> {
+        if buf.len() != STRUCT_SIZE {
+            return Err(buf.len());
+        }
+        Ok(Self { buf, seq: 0 })
+    }
+
+    /// 从已有映射恢复写者（不改头部）：从内存读当前 `seq`（奇数则扶正为偶数，
+    /// 与 [`PadWriter::init`] 的处理一致）。用于写者对象重建后继续发布。
+    pub fn resume(buf: &'a mut [u8]) -> Result<Self, usize> {
+        if buf.len() != STRUCT_SIZE {
+            return Err(buf.len());
+        }
+        let existing = unsafe { read_i64(buf.as_ptr(), off::SEQ) };
+        let seq = if existing % 2 == 0 {
+            existing
+        } else {
+            existing + 1
+        };
+        if existing % 2 != 0 {
+            unsafe { write_i64(buf.as_mut_ptr(), off::SEQ, seq) };
+        }
+        Ok(Self { buf, seq })
+    }
+
+    /// 初始化头部（新建映射或接管已有映射时调用一次）。
+    ///
+    /// 与 C# 构造器一致：写 magic/version/struct_size/writer_pid，清 flags/target，
+    /// 清空上一轮遗留的代理遥测（避免重启 3s 内 `proxy_seen` 误判代理仍在线），
+    /// 若既有 `seq` 为奇数（上一任写者死在写一半），把它扶正为偶数。
+    pub fn init(&mut self, writer_pid: u32) {
+        let base = self.buf.as_mut_ptr();
+        unsafe {
+            write_u32(base, off::MAGIC, MAGIC);
+            write_u32(base, off::VERSION, VERSION);
+            write_u32(base, off::STRUCT_SIZE, STRUCT_SIZE as u32);
+            write_u32(base, off::WRITER_PID, writer_pid);
+            write_u32(base, off::FLAGS, 0);
+            write_u32(base, off::TARGET_MASK, 0);
+            write_i64(base, off::PROXY_SEEN_MS, 0);
+            write_u32(base, off::PROXY_PID, 0);
+            write_u32(base, off::PROXY_CALLS, 0);
+            write_u32(base, off::PROXY_FLAGS, 0);
+            let existing = read_i64(base, off::SEQ);
+            self.seq = if existing % 2 == 0 {
+                existing
+            } else {
+                existing + 1
+            };
+            if existing % 2 != 0 {
+                write_i64(base, off::SEQ, self.seq);
+            }
+        }
+    }
+
+    /// 当前本地序列号（最后一次成功发布后的偶数值；`init` 前为 0）。
+    #[must_use]
+    pub fn seq(&self) -> i64 {
+        self.seq
+    }
+
+    /// 一次完整状态发布：`seq` 奇数 → fence → 写 16 字节载荷 → fence → `seq` 偶数。
+    /// 返回发布后的偶数序列号。
+    pub fn publish(&mut self, state: &PadState) -> i64 {
+        let base = self.buf.as_mut_ptr();
+        unsafe {
+            self.seq += 1; // 奇数：正在写
+            write_i64(base, off::SEQ, self.seq);
+            fence(Ordering::SeqCst);
+            let payload = self.buf.as_mut_ptr().add(off::PAYLOAD.start);
+            std::ptr::write_unaligned(payload.cast::<u16>(), state.buttons);
+            *payload.add(2) = state.left_trigger;
+            *payload.add(3) = state.right_trigger;
+            std::ptr::write_unaligned(payload.add(4).cast::<i16>(), state.thumb_lx);
+            std::ptr::write_unaligned(payload.add(6).cast::<i16>(), state.thumb_ly);
+            std::ptr::write_unaligned(payload.add(8).cast::<i16>(), state.thumb_rx);
+            std::ptr::write_unaligned(payload.add(10).cast::<i16>(), state.thumb_ry);
+            fence(Ordering::SeqCst);
+            self.seq += 1; // 偶数：稳定
+            write_i64(base, off::SEQ, self.seq);
+            self.seq
+        }
+    }
+
+    /// 接管开关：`ACTIVE` 时目标游戏看到的是本程序的手柄；否则代理完全透传。
+    /// `panic = true` 时同时置 `PANIC`（紧急全松手）。
+    pub fn set_active(&mut self, active: bool, panic: bool) {
+        let base = self.buf.as_mut_ptr();
+        unsafe {
+            let mut f = read_u32(base, off::FLAGS);
+            if active {
+                f |= FLAG_ACTIVE;
+            } else {
+                f &= !FLAG_ACTIVE;
+            }
+            if panic {
+                f |= FLAG_PANIC;
+            } else {
+                f &= !FLAG_PANIC;
+            }
+            write_u32(base, off::FLAGS, f);
+            fence(Ordering::SeqCst);
+        }
+    }
+
+    /// 设置目标掩码（默认只喂 `TARGET_GLOBAL`）。
+    pub fn set_targets(&mut self, mask: u32) {
+        let base = self.buf.as_mut_ptr();
+        unsafe {
+            write_u32(base, off::TARGET_MASK, mask);
+            fence(Ordering::SeqCst);
+        }
+    }
+
+    /// 写心跳（调用方以 `GetTickCount64()` 计时；C# 侧为 200 ms 定时器）。
+    pub fn heartbeat(&mut self, now_ms: u64) {
+        let base = self.buf.as_mut_ptr();
+        unsafe {
+            write_i64(base, off::HEARTBEAT_MS, now_ms as i64);
+        }
+    }
+
+    /// 紧急全松手：清 `ACTIVE`、置 `PANIC`、发布一次中性状态。
+    /// 与 C# `Dispose` 的收尾顺序一致（先拉闸再释放映射）。
+    pub fn panic_release(&mut self) {
+        self.set_active(false, true);
+        self.publish(&PadState::neutral());
+    }
+
+    /// 夺回被别的进程改写的映射：恢复 writer_pid / `ACTIVE | READY` / 目标位，清 `PANIC`，
+    /// 再发布一次当前状态。只在总闸世代未变时调用（见 [`PadWriter::control_epoch`]）。
+    pub fn reclaim(&mut self, writer_pid: u32, target_mask: u32, state: &PadState) {
+        let base = self.buf.as_mut_ptr();
+        unsafe {
+            write_u32(base, off::WRITER_PID, writer_pid);
+            write_u32(base, off::TARGET_MASK, target_mask);
+            write_u32(base, off::FLAGS, FLAG_ACTIVE | FLAG_READY);
+            fence(Ordering::SeqCst);
+        }
+        self.publish(state);
+    }
+
+    /// 手动总闸的世代号（`reserved[0]`；`PadPanicGate.Panic` 每次拉闸 +1）。
+    /// Worker 只在世代不变的前提下才允许夺回接管权。
+    #[must_use]
+    pub fn control_epoch(&self) -> u32 {
+        unsafe { read_u32(self.buf.as_ptr(), off::CONTROL_EPOCH) }
+    }
+
+    /// 这块映射是否仍由本进程持有且处于接管状态。
+    #[must_use]
+    pub fn is_owned(&self, pid: u32) -> bool {
+        unsafe {
+            read_u32(self.buf.as_ptr(), off::WRITER_PID) == pid
+                && (read_u32(self.buf.as_ptr(), off::FLAGS) & FLAG_ACTIVE) != 0
+        }
+    }
+
+    /// 游戏进程是否真的在读我们的状态（`proxy_seen_ms > 0` 且新鲜）。
+    #[must_use]
+    pub fn proxy_seen(&self, now_ms: u64, within_ms: u64) -> bool {
+        let seen = unsafe { read_i64(self.buf.as_ptr(), off::PROXY_SEEN_MS) };
+        seen > 0 && (now_ms as i64).saturating_sub(seen) <= within_ms as i64
+    }
+}
+
+/// 读侧：从一块 104 字节共享内存读无撕裂快照（代理 `ReadSnapshot` 的 Rust 版）。
+pub struct PadReader<'a> {
+    buf: &'a [u8],
+}
+
+impl<'a> PadReader<'a> {
+    /// 接管一块 104 字节缓冲区（只读视图）。长度不对返回 `Err(实际长度)`。
+    pub fn new(buf: &'a [u8]) -> Result<Self, usize> {
+        if buf.len() != STRUCT_SIZE {
+            return Err(buf.len());
+        }
+        Ok(Self { buf })
+    }
+
+    /// 读一次无撕裂快照：最多重试 [`READ_RETRIES`] 次；写侧正在写（奇数 `seq`）
+    /// 或首尾 `seq` 不一致时返回 `None`。
+    #[must_use]
+    pub fn read_snapshot(&self) -> Option<PadSharedV1> {
+        let base = self.buf.as_ptr();
+        for _ in 0..READ_RETRIES {
+            // SAFETY：缓冲区长 104 字节，所有偏移均在其内；非对齐读。
+            unsafe {
+                let s1 = read_i64(base, off::SEQ);
+                if s1 % 2 != 0 {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                fence(Ordering::Acquire);
+                let mut raw = [0u8; STRUCT_SIZE];
+                std::ptr::copy_nonoverlapping(base, raw.as_mut_ptr(), STRUCT_SIZE);
+                fence(Ordering::Acquire);
+                if read_i64(base, off::SEQ) == s1 {
+                    return Some(PadSharedV1::from_bytes(&raw));
+                }
+                std::hint::spin_loop();
+            }
+        }
+        None
+    }
+}
+
+impl PadSharedV1 {
+    /// 头部魔数 / 版本是否与本 ABI 一致（代理 `BotOwns` 的第一道校验）。
+    #[must_use]
+    pub fn header_valid(&self) -> bool {
+        // SAFETY：仅通过 `addr_of!` 读 packed 字段，不产生非对齐引用。
+        let (magic, version) = unsafe {
+            (
+                std::ptr::read_unaligned(std::ptr::addr_of!(self.magic)),
+                std::ptr::read_unaligned(std::ptr::addr_of!(self.version)),
+            )
+        };
+        magic == MAGIC && version == VERSION
+    }
+
+    /// 是否处于接管状态（`ACTIVE` 置位）。
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        let flags = unsafe { std::ptr::read_unaligned(std::ptr::addr_of!(self.flags)) };
+        flags & FLAG_ACTIVE != 0
+    }
+
+    /// 心跳是否新鲜（`now_ms - heartbeat_ms <= timeout_ms`；心跳为 0 视为未初始化）。
+    /// 与代理 `BotOwns` 的判活条件一致：超时即视为 Worker 已死，退回透传。
+    #[must_use]
+    pub fn heartbeat_fresh(&self, now_ms: u64, timeout_ms: u64) -> bool {
+        let hb = unsafe { std::ptr::read_unaligned(std::ptr::addr_of!(self.heartbeat_ms)) };
+        hb > 0 && (now_ms as i64).saturating_sub(hb) <= timeout_ms as i64
+    }
+
+    /// 快照里的 16 字节手柄状态。
+    #[must_use]
+    pub fn state(&self) -> PadState {
+        unsafe {
+            PadState {
+                buttons: std::ptr::read_unaligned(std::ptr::addr_of!(self.buttons)),
+                left_trigger: std::ptr::read_unaligned(std::ptr::addr_of!(self.left_trigger)),
+                right_trigger: std::ptr::read_unaligned(std::ptr::addr_of!(self.right_trigger)),
+                thumb_lx: std::ptr::read_unaligned(std::ptr::addr_of!(self.thumb_lx)),
+                thumb_ly: std::ptr::read_unaligned(std::ptr::addr_of!(self.thumb_ly)),
+                thumb_rx: std::ptr::read_unaligned(std::ptr::addr_of!(self.thumb_rx)),
+                thumb_ry: std::ptr::read_unaligned(std::ptr::addr_of!(self.thumb_ry)),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fresh_buffer() -> [u8; STRUCT_SIZE] {
+        [0u8; STRUCT_SIZE]
+    }
+
+    #[test]
+    fn layout_matches_header() {
+        assert_eq!(size_of::<PadSharedV1>(), 104);
+        assert_eq!(offset_of!(PadSharedV1, magic), 0);
+        assert_eq!(offset_of!(PadSharedV1, version), 4);
+        assert_eq!(offset_of!(PadSharedV1, struct_size), 8);
+        assert_eq!(offset_of!(PadSharedV1, seq), 12);
+        assert_eq!(offset_of!(PadSharedV1, heartbeat_ms), 20);
+        assert_eq!(offset_of!(PadSharedV1, writer_pid), 28);
+        assert_eq!(offset_of!(PadSharedV1, flags), 32);
+        assert_eq!(offset_of!(PadSharedV1, target_mask), 36);
+        assert_eq!(offset_of!(PadSharedV1, buttons), 40);
+        assert_eq!(offset_of!(PadSharedV1, left_trigger), 42);
+        assert_eq!(offset_of!(PadSharedV1, right_trigger), 43);
+        assert_eq!(offset_of!(PadSharedV1, thumb_lx), 44);
+        assert_eq!(offset_of!(PadSharedV1, thumb_ly), 46);
+        assert_eq!(offset_of!(PadSharedV1, thumb_rx), 48);
+        assert_eq!(offset_of!(PadSharedV1, thumb_ry), 50);
+        assert_eq!(offset_of!(PadSharedV1, proxy_seen_ms), 52);
+        assert_eq!(offset_of!(PadSharedV1, proxy_pid), 60);
+        assert_eq!(offset_of!(PadSharedV1, proxy_calls), 64);
+        assert_eq!(offset_of!(PadSharedV1, proxy_flags), 68);
+        assert_eq!(offset_of!(PadSharedV1, reserved), 72);
+        // reserved[8] 正好填满 104 字节。
+        assert_eq!(off::RESERVED + size_of::<[u32; 8]>(), STRUCT_SIZE);
+    }
+
+    #[test]
+    fn roundtrip_struct_bytes() {
+        let mut v = PadSharedV1::default();
+        // packed 字段只能经非对齐写赋值。
+        unsafe {
+            std::ptr::write_unaligned(std::ptr::addr_of_mut!(v.magic), MAGIC);
+            std::ptr::write_unaligned(std::ptr::addr_of_mut!(v.version), VERSION);
+            std::ptr::write_unaligned(std::ptr::addr_of_mut!(v.seq), 42);
+            std::ptr::write_unaligned(std::ptr::addr_of_mut!(v.buttons), buttons::A);
+        }
+        let bytes = v.to_bytes();
+        assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), MAGIC);
+        assert_eq!(i64::from_le_bytes(bytes[12..20].try_into().unwrap()), 42);
+        assert_eq!(u16::from_le_bytes(bytes[40..42].try_into().unwrap()), buttons::A);
+        let back = PadSharedV1::from_bytes(&bytes);
+        assert!(back.header_valid());
+        assert_eq!(back.state().buttons, buttons::A);
+    }
+
+    #[test]
+    fn seqlock_publish_read_roundtrip() {
+        let mut buf = fresh_buffer();
+        let s1 = PadState {
+            buttons: buttons::A | buttons::DPAD_UP,
+            left_trigger: 255,
+            right_trigger: 0,
+            thumb_lx: -31000,
+            thumb_ly: 1234,
+            thumb_rx: 0,
+            thumb_ry: -999,
+        };
+        let seq = {
+            let mut w = PadWriter::new(&mut buf).unwrap();
+            w.init(1234);
+            w.set_targets(TARGET_GLOBAL);
+            w.set_active(true, false);
+            w.heartbeat(10_000);
+            w.publish(&s1)
+        };
+        assert_eq!(seq, 2, "第一次发布应从 0 → 1（奇）→ 2（偶）");
+        assert_eq!(seq % 2, 0);
+
+        {
+            let r = PadReader::new(&buf).unwrap();
+            let snap = r.read_snapshot().expect("稳定期应读到快照");
+            assert!(snap.header_valid());
+            assert!(snap.is_active());
+            assert!(snap.heartbeat_fresh(10_500, HEARTBEAT_TIMEOUT_MS));
+            assert!(!snap.heartbeat_fresh(12_000, HEARTBEAT_TIMEOUT_MS));
+            assert_eq!(snap.state(), s1);
+        }
+
+        // 第二次发布：序列号 +2，状态更新，旧快照不再出现。
+        // 写者重建用 resume（不重置头部），验证 seq 从内存正确恢复。
+        let s2 = PadState::neutral().with_button(buttons::B);
+        let seq2 = {
+            let mut w = PadWriter::resume(&mut buf).unwrap();
+            assert_eq!(w.seq(), 2);
+            w.publish(&s2)
+        };
+        assert_eq!(seq2, 4);
+        {
+            let r = PadReader::new(&buf).unwrap();
+            let snap2 = r.read_snapshot().unwrap();
+            assert_eq!(snap2.state(), s2);
+        }
+        assert_eq!(i64::from_le_bytes(buf[12..20].try_into().unwrap()), 4);
+    }
+
+    #[test]
+    fn reader_rejects_torn_write() {
+        let mut buf = fresh_buffer();
+        let mut w = PadWriter::new(&mut buf).unwrap();
+        w.init(7);
+        let good = PadState::neutral().with_button(buttons::X);
+        w.publish(&good);
+
+        // 模拟写侧死在写一半：seq 为奇数、载荷已被部分改写。
+        buf[12..20].copy_from_slice(&3i64.to_le_bytes());
+        buf[40..42].copy_from_slice(&buttons::Y.to_le_bytes());
+        let torn = {
+            let r = PadReader::new(&buf).unwrap();
+            r.read_snapshot().is_none()
+        };
+        assert!(torn, "奇数 seq 必须拒绝快照");
+
+        // 写侧完成：seq 扶正为偶数后，读到的必须是新状态而非撕裂混合。
+        buf[12..20].copy_from_slice(&4i64.to_le_bytes());
+        let snap = {
+            let r = PadReader::new(&buf).unwrap();
+            r.read_snapshot().unwrap()
+        };
+        assert_eq!(snap.state().buttons, buttons::Y);
+    }
+
+    #[test]
+    fn init_normalizes_odd_seq() {
+        let mut buf = fresh_buffer();
+        // 上一任写者死在写一半，留下奇数 seq。
+        buf[12..20].copy_from_slice(&5i64.to_le_bytes());
+        let mut w = PadWriter::new(&mut buf).unwrap();
+        w.init(9);
+        assert_eq!(w.seq(), 6);
+        assert_eq!(i64::from_le_bytes(buf[12..20].try_into().unwrap()), 6);
+        // 偶数 seq 不动。
+        let mut buf2 = fresh_buffer();
+        buf2[12..20].copy_from_slice(&8i64.to_le_bytes());
+        let mut w2 = PadWriter::new(&mut buf2).unwrap();
+        w2.init(9);
+        assert_eq!(w2.seq(), 8);
+    }
+
+    #[test]
+    fn init_clears_stale_proxy_telemetry() {
+        let mut buf = fresh_buffer();
+        buf[52..60].copy_from_slice(&9999i64.to_le_bytes()); // 旧 proxy_seen_ms
+        buf[60..64].copy_from_slice(&4242u32.to_le_bytes()); // 旧 proxy_pid
+        let mut w = PadWriter::new(&mut buf).unwrap();
+        w.init(1);
+        assert!(!w.proxy_seen(10_000, 3000), "重启后旧遥测必须清零，不得误判代理在线");
+        assert_eq!(i64::from_le_bytes(buf[52..60].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(buf[60..64].try_into().unwrap()), 0);
+    }
+
+    #[test]
+    fn panic_release_clears_active_and_neutralizes() {
+        let mut buf = fresh_buffer();
+        let mut w = PadWriter::new(&mut buf).unwrap();
+        w.init(1);
+        w.set_active(true, false);
+        w.publish(&PadState::neutral().with_button(buttons::A));
+        assert!(w.is_owned(1));
+
+        w.panic_release();
+        assert!(!w.is_owned(1));
+        let flags = u32::from_le_bytes(buf[32..36].try_into().unwrap());
+        assert_eq!(flags & FLAG_ACTIVE, 0);
+        assert_ne!(flags & FLAG_PANIC, 0);
+        let r = PadReader::new(&buf).unwrap();
+        assert_eq!(r.read_snapshot().unwrap().state(), PadState::neutral());
+    }
+
+    #[test]
+    fn writer_rejects_wrong_size() {
+        let mut small = [0u8; 103];
+        assert!(matches!(PadWriter::new(&mut small), Err(103)));
+        let big = [0u8; 105];
+        assert!(matches!(PadReader::new(&big), Err(105)));
+    }
+}

@@ -8,6 +8,10 @@ description = "eFootball bot 的 Rust 视觉 sidecar：DXGI 捕获 + 共享内�
 name = "vision-svc"
 path = "src/main.rs"
 
+[lib]
+name = "vision_svc"
+path = "src/lib.rs"
+
 [dependencies]
 ort = { version = "2.0.0-rc.15", features = ["load-dynamic", "directml"] }
 serde = { version = "1", features = ["derive"] }
