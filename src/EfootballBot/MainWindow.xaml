@@ -447,10 +447,9 @@
                                         </DockPanel>
                                         <Grid x:Name="WeekLineGrid" Height="96" Background="Transparent"
                                               MouseMove="WeekLineGrid_MouseMove" MouseLeave="WeekLineGrid_MouseLeave">
-                                            <!-- 50% 淡参考线 + 底部基线（对齐柱体底部） -->
-                                            <Border VerticalAlignment="Bottom" Margin="4,0,4,52" Height="1" Background="{DynamicResource Divider}" IsHitTestVisible="False"/>
-                                            <Border VerticalAlignment="Bottom" Margin="4,0,4,26" Height="1" Background="{DynamicResource Divider}" IsHitTestVisible="False"/>
-                                            <UniformGrid x:Name="HomeWeekBars" Rows="1" Columns="7"/>
+                                            <!-- 50% 淡参考线 + 底部基线（对齐曲线基线） -->
+                                            <Border VerticalAlignment="Bottom" Margin="4,0,4,48" Height="1" Background="{DynamicResource Divider}" IsHitTestVisible="False"/>
+                                            <Border VerticalAlignment="Bottom" Margin="4,0,4,8" Height="1" Background="{DynamicResource Divider}" IsHitTestVisible="False"/>
                                             <Canvas x:Name="CvWeekLine" IsHitTestVisible="False" SizeChanged="CvWeekLine_SizeChanged"/>
                                         </Grid>
                                     </StackPanel>
@@ -1166,8 +1165,7 @@
 
         <!-- ===== 主题选择覆盖层（首次启动 / 手动触发） ===== -->
         <Border x:Name="ThemeOverlay" Grid.ColumnSpan="4" Background="{DynamicResource Scrim}"
-                Visibility="Collapsed" Panel.ZIndex="999" MouseLeftButtonDown="ThemeOverlay_BackdropClick"
-                IsVisibleChanged="ThemeOverlay_IsVisibleChanged">
+                Visibility="Collapsed" Panel.ZIndex="999" MouseLeftButtonDown="ThemeOverlay_BackdropClick">
             <Grid HorizontalAlignment="Center" VerticalAlignment="Center">
                 <Border Background="{DynamicResource DialogBg}" CornerRadius="16"
                         Effect="{StaticResource FloatShadow}" IsHitTestVisible="False"/>

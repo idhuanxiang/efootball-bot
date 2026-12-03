@@ -30,7 +30,6 @@ public partial class MainWindow
     // 今日数字的去重 key（W1）：只含今日四格数字；曲线 key 另算。
     // 分钟进位只改今日数字时走轻量路径，不停开场、不重建曲线。
     private string _homeTodayKey = "";
-    private int _selectedWeekIndex = -1;
     // 曲线开场动画：每次进入首页播一次（本字段只守本次进首页，进首页时重置，见 EnterHomeStats）；
     // 进行中的 Storyboard（重建 / 切页时停掉，不残留）。
     private bool _weekLineIntroPlayedThisVisit;
@@ -63,10 +62,9 @@ public partial class MainWindow
     private System.Windows.Shapes.Path? _weekIntroFill;
     private Canvas? _weekIntroTraveler;
     private List<System.Windows.Shapes.Ellipse>? _weekIntroDots;
-    private IReadOnlyList<TextBlock>? _weekIntroLabels;
     private Border? _weekIntroBubble;
-    // 曲线绘图区顶部：给顶部场次数字留位（与 RefreshHomeStats 的 plotTop 同值）。
-    private const double WeekPlotTop = 26;
+    // 曲线绘图区上下边距：柱状图壳子已删，顶部不再给场次数字留位、底部不再给星期行留位，线用满画布高度。
+    private const double WeekPlotTop = 8;
 
     // 准星（W15 股票图样式）：吸附在最近一天的数据点上，只改已有元素位置，不重建曲线。
     // 开场等待/进行中 _weekLineIntro 非空，准星不出现；重建时 Children.Clear() 会丢弃元素，
@@ -125,7 +123,7 @@ public partial class MainWindow
         RefreshHomeStats();
     }
 
-    /// <summary>刷新首页四格今日数字 + 近 7 天柱图 + 「上次模块」；内容没变不重建。</summary>
+    /// <summary>刷新首页四格今日数字 + 近 7 天曲线 + 「上次模块」；内容没变不重建。</summary>
     private void RefreshHomeStats()
     {
         if (TxtTodayMatches is null) return;
@@ -134,9 +132,9 @@ public partial class MainWindow
         var week = Daily.GetRecent(today, 7);
         string last = Daily.LastMode;
         // W1 拆 key：今日数字（场次/关键/满级/分钟）只影响四格文本；曲线只看近 7 天场次 +
-        // 上次模块 + 选中天。分钟进位不再触发 StopWeekLineIntro + 全量重建，开场不会被截断。
+        // 上次模块。分钟进位不再触发 StopWeekLineIntro + 全量重建，开场不会被截断。
         string todayKey = $"{d.Matches}|{d.KeyMatches}|{d.PlayersMaxed}|{(int)(d.Seconds / 60)}";
-        string key = $"{string.Join(",", week.Select(w => w.Matches))}|{last}|{_selectedWeekIndex}";
+        string key = $"{string.Join(",", week.Select(w => w.Matches))}|{last}";
         if (key == _homeStatsKey && todayKey == _homeTodayKey) return;
         bool curveChanged = key != _homeStatsKey;
         _homeStatsKey = key;
@@ -151,114 +149,38 @@ public partial class MainWindow
         if (!curveChanged)
         {
             // 轻量路径：只改数字与汇总行（周总时长随今日分钟变），不碰画布与开场。
-            UpdateHomeWeekSummary(week, today);
+            UpdateHomeWeekSummary(week);
             RefreshStatusBar();
             RefreshWeekCrosshairCapsule();
             return;
         }
 
         StopWeekLineIntro();
-        HomeWeekBars.Children.Clear();
         CvWeekLine.Children.Clear();
         ClearWeekCrosshairRefs();
         int max = Math.Max(1, week.Max(w => w.Matches));
-        if (_selectedWeekIndex >= week.Length) _selectedWeekIndex = -1;
 
-        var numFont = TryFindResource("NumberFont") as FontFamily;
         var glowColor = (TryFindResource("AccentGlow") as SolidColorBrush)?.Color ?? Color.FromRgb(0xC0, 0x84, 0xFC);
         var accentColor = (TryFindResource("Accent") as SolidColorBrush)?.Color ?? Color.FromRgb(0x8B, 0x5C, 0xF6);
 
         // 折线点位：x 取列中心，y 按场次映射到 plotTop..plotBottom。
-        // plotTop = 26：给顶部场次数字留位；plotBottom = 高 - 26：底部 22 留给星期行。
+        // 上下各留 WeekPlotTop（8px）边距，线用满画布高度，不再给场次数字与星期行留位。
         double cw = CvWeekLine.ActualWidth;
         double ch = CvWeekLine.ActualHeight;
         var pts = new Point[week.Length];
         if (cw >= 10 && ch >= 10)
         {
-            double plotTop = WeekPlotTop, plotBottom = ch - 26;
+            double plotTop = WeekPlotTop, plotBottom = ch - WeekPlotTop;
             for (int i = 0; i < week.Length; i++)
                 pts[i] = new Point((i + 0.5) * cw / week.Length,
                                    plotBottom - (plotBottom - plotTop) * week[i].Matches / max);
         }
 
-        var countLabels = new List<TextBlock>();
-        for (int i = 0; i < week.Length; i++)
-        {
-            int idx = i;
-            var w = week[i];
-            var day = today.AddDays(i - (week.Length - 1));
-            bool isToday = i == week.Length - 1;
-            bool isSelected = i == _selectedWeekIndex;
-            string dayName = WeekDayCn(day.DayOfWeek);
-
-            var colWrap = new Border
-            {
-                CornerRadius = new CornerRadius(8),
-                Margin = new Thickness(2, 0, 2, 0),
-                Padding = new Thickness(4, 4, 4, 4),
-                Cursor = Cursors.Hand,
-                Background = Brushes.Transparent,
-                ToolTip = $"{day:MM-dd}（{dayName}）：{w.Matches} 场 · {FormatDur(w.Seconds)}",
-            };
-            if (isSelected)
-                colWrap.SetResourceReference(Border.BackgroundProperty, "SubTabSelFill");
-            colWrap.MouseEnter += (_, _) =>
-            {
-                if (!isSelected) colWrap.SetResourceReference(Border.BackgroundProperty, "HoverOverlay");
-            };
-            colWrap.MouseLeave += (_, _) =>
-            {
-                if (!isSelected) colWrap.Background = Brushes.Transparent;
-            };
-
-            var cell = new Grid();
-            cell.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            cell.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-            cell.RowDefinitions.Add(new RowDefinition { Height = new GridLength(22) });
-
-            var countTb = new TextBlock
-            {
-                Text = w.Matches > 0 ? w.Matches.ToString() : "",
-                FontSize = Typography.Size10_5,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                Margin = new Thickness(0, 0, 0, 2),
-            };
-            if (numFont is not null) countTb.FontFamily = numFont;
-            countTb.SetResourceReference(TextBlock.ForegroundProperty, isToday || isSelected ? "AccentGlow" : "TextSecondary");
-            Grid.SetRow(countTb, 0);
-            countLabels.Add(countTb);
-
-            // 柱子已删（改曲线图）：中间那行空着，只起占位作用，线画在 CvWeekLine 上。
-
-            var dayTb = new TextBlock
-            {
-                Text = isToday ? "今天" : dayName,
-                FontSize = Typography.Size11,
-                FontWeight = isToday || isSelected ? FontWeights.SemiBold : FontWeights.Normal,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Bottom,
-            };
-            dayTb.SetResourceReference(TextBlock.ForegroundProperty,
-                isToday ? "AccentGlow" : isSelected ? "TextPrimary" : "TextMuted");
-            Grid.SetRow(dayTb, 2);
-
-            cell.Children.Add(countTb);
-            cell.Children.Add(dayTb);
-            colWrap.Child = cell;
-            colWrap.MouseLeftButtonUp += (_, _) =>
-            {
-                _selectedWeekIndex = _selectedWeekIndex == idx ? -1 : idx;
-                _homeStatsKey = "";
-                RefreshHomeStats();
-            };
-            HomeWeekBars.Children.Add(colWrap);
-        }
-
-        // 画线（循环结束后，汇总行之前）
+        // 画线
         if (pts.Length >= 2 && cw >= 10 && ch >= 10)
-            DrawWeekLine(pts, WeekPlotTop, ch - 26, accentColor, glowColor, week, countLabels);
+            DrawWeekLine(pts, WeekPlotTop, ch - WeekPlotTop, accentColor, glowColor, week);
 
-        UpdateHomeWeekSummary(week, today);
+        UpdateHomeWeekSummary(week);
 
         string? name = string.IsNullOrEmpty(last) ? null : BotModuleCatalog.Find(last)?.DisplayName;
         TxtHomeLast.Text = name is null ? "上次：暂无记录，先选一个模块开始" : $"上次：{name}";
@@ -267,7 +189,7 @@ public partial class MainWindow
     }
 
     /// <summary>停掉正在跑的曲线开场动画（重建 / 切页离开时调用，不让 Storyboard 在已丢弃的元素上残留）。
-    /// Stop 会把动画属性打回基础值（面积 0、圆点缩 0、标签 0、线 dashoffset 回满程），而进度回调
+    /// Stop 会把动画属性打回基础值（面积 0、圆点缩 0、线 dashoffset 回满程），而进度回调
     /// 的守卫在引用清掉后会拦住更新，所以顺序必须是：先 Stop、再把终态直接写死到元素上、最后清引用。
     /// 重建路径（RefreshHomeStats 开头）随后就清掉重建，置终态在那条路径无害。</summary>
     private void StopWeekLineIntro()
@@ -285,24 +207,14 @@ public partial class MainWindow
         if (!begun) _weekLineIntroPlayedThisVisit = false;
     }
 
-    /// <summary>首页「近 7 天」汇总行：选中某天显示那天，否则显示周总计。W1 轻量路径与全量重建共用。</summary>
-    private void UpdateHomeWeekSummary(DayStat[] week, DateTime today)
+    /// <summary>首页「近 7 天」汇总行：固定显示周总计（点选已随柱状图壳子删掉，某天数据只在准星胶囊里看）。W1 轻量路径与全量重建共用。</summary>
+    private void UpdateHomeWeekSummary(DayStat[] week)
     {
         if (TxtHomeWeekSummary is null) return;
-        if (_selectedWeekIndex >= 0 && _selectedWeekIndex < week.Length)
-        {
-            var sw = week[_selectedWeekIndex];
-            var sday = today.AddDays(_selectedWeekIndex - (week.Length - 1));
-            TxtHomeWeekSummary.Text = $"{sday:MM-dd} {WeekDayCn(sday.DayOfWeek)} · {sw.Matches} 场 · {FormatDur(sw.Seconds)}";
-            TxtHomeWeekSummary.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
-        }
-        else
-        {
-            int weekMatches = week.Sum(w => w.Matches);
-            double weekSeconds = week.Sum(w => w.Seconds);
-            TxtHomeWeekSummary.Text = weekMatches == 0 ? "暂无记录" : $"共 {weekMatches} 场 · {FormatDur(weekSeconds)}";
-            TxtHomeWeekSummary.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
-        }
+        int weekMatches = week.Sum(w => w.Matches);
+        double weekSeconds = week.Sum(w => w.Seconds);
+        TxtHomeWeekSummary.Text = weekMatches == 0 ? "暂无记录" : $"共 {weekMatches} 场 · {FormatDur(weekSeconds)}";
+        TxtHomeWeekSummary.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
     }
 
     /// <summary>准星胶囊文字：与汇总行同一格式（日期 + 场次 + 时长，不新造格式）。</summary>
@@ -425,8 +337,6 @@ public partial class MainWindow
         if (_weekIntroDots is not null)
             foreach (var dot in _weekIntroDots)
                 if (dot.RenderTransform is ScaleTransform st) { st.ScaleX = 1; st.ScaleY = 1; }
-        if (_weekIntroLabels is not null)
-            foreach (var label in _weekIntroLabels) label.Opacity = 1;
         if (_weekIntroTraveler is not null) _weekIntroTraveler.Visibility = Visibility.Collapsed;
     }
 
@@ -444,7 +354,6 @@ public partial class MainWindow
         _weekIntroFill = null;
         _weekIntroTraveler = null;
         _weekIntroDots = null;
-        _weekIntroLabels = null;
         _weekIntroBubble = null;
     }
 
@@ -561,7 +470,7 @@ public partial class MainWindow
     /// 减弱动态开时全部跳过、一次画到终态；已起播的开场被重建打断后不再重播。
     /// 画法照搬 ConnectionOverlay.DrawSpark（StreamGeometry + Freeze）。</summary>
     private void DrawWeekLine(Point[] pts, double plotTop, double baselineY, Color accent, Color glow,
-                              DayStat[] week, IReadOnlyList<TextBlock> countLabels)
+                              DayStat[] week)
     {
         // 兜底：控制点 y 夹紧到绘图区（水平切线算法的控制点 y 本来就等于端点 y，不会越界）。
         var clamped = new Point[pts.Length];
@@ -628,11 +537,11 @@ public partial class MainWindow
         CvWeekLine.Children.Add(haloPath);
         CvWeekLine.Children.Add(linePath);
 
-        // 圆点：今日/选中更大更亮，0 场那天用淡色点，线不断
+        // 圆点：今日更大更亮，0 场那天用淡色点，线不断
         var dots = new List<System.Windows.Shapes.Ellipse>(pts.Length);
         for (int i = 0; i < pts.Length; i++)
         {
-            bool hot = i == week.Length - 1 || i == _selectedWeekIndex;
+            bool hot = i == week.Length - 1;
             bool empty = week[i].Matches == 0;
             double r = hot ? 5.5 : 4;
             var dot = new System.Windows.Shapes.Ellipse
@@ -799,7 +708,6 @@ public partial class MainWindow
         _weekIntroFill = fillPath;
         _weekIntroTraveler = traveler;
         _weekIntroDots = dots;
-        _weekIntroLabels = countLabels;
         _weekIntroBubble = bubble;
         var progress = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(introMs))
         {
@@ -832,25 +740,9 @@ public partial class MainWindow
             }
         }
 
-        // 6. 数字标签：开场完成后再淡入，150ms——行走气泡在 1000ms 瞬间隐藏（见 6b），
-        //    不再盖住正在淡入的峰值日数字（旧设计 0.8×750ms 开始会与气泡重叠约 150ms）。
-        foreach (var label in countLabels)
-        {
-            label.Opacity = 0;
-            var labFade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(150))
-            {
-                BeginTime = TimeSpan.FromMilliseconds(introMs),
-                EasingFunction = ease,
-            };
-            Storyboard.SetTarget(labFade, label);
-            Storyboard.SetTargetProperty(labFade, new PropertyPath(UIElement.OpacityProperty));
-            sb.Children.Add(labFade);
-        }
-
-        // 6b. 行走圆点在开场完成瞬间（1000ms）隐藏：数字标签同在 1000ms 开始淡入，
-        //     气泡已不在，不会盖住峰值日的数字。Storyboard 因此跑到 1150ms 才 Completed，
-        //     Completed 里再收一次尾（已隐藏则无操作）；
-        //     中途 Stop 时 FinishWeekLineIntro 同样收尾。
+        // 6. 行走圆点在开场完成瞬间（1000ms）隐藏：Storyboard 因此跑到 1000ms 才 Completed，
+        //    Completed 里再收一次尾（已隐藏则无操作）；
+        //    中途 Stop 时 FinishWeekLineIntro 同样收尾。
         var hideTraveler = new ObjectAnimationUsingKeyFrames
         {
             BeginTime = TimeSpan.FromMilliseconds(introMs),

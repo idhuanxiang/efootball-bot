@@ -134,8 +134,8 @@ Glass 世界强制 Acrylic（Mica 只有"纸感"，做不出透过去的黑玻�
 - `ThemeManager.ApplyTheme(theme, world)` 负责一次下发全部：颜色 Brush+Color、`GlassFill` 与
   `PrimaryBtnFill`（运行时按三停重建）、`CardShadowEffect`（Fluent 换成零强度投影）、
   `DitherNoiseBrush`（Fluent 换成透明）。
-- 窗口不透明度在 `ShellAlpha`（`ThemeManager.cs:221`，`ApplyWindowBackdrop` 与 `RefreshWindowBackground` 共用）里：
-  Fluent 0xF2；Glass 世界 Obsidian 0x84、其余 4 套主题 0x92（基值，另受玻璃浓度滑块 `_glassTint` 微调，
+- 窗口不透明度在 `ShellAlpha`（`ApplyWindowBackdrop` 调用）里：
+  Fluent 0xF2；Glass 世界 Obsidian 0x84、其余 5 套主题 0x92（基值，另受玻璃浓度滑块 `_glassTint` 微调，
   夹在 0x60~0xE6）。`ThemeManager.cs:473` 注释里写的 0x8C 是旧值，不要照抄。
 - 想知道"当前是什么世界"：`ThemeManager.IsGlassWorld(world)`，别自己比字符串。
 

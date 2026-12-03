@@ -395,93 +395,22 @@ public partial class MainWindow
         _dwmUnhealthyTicks = 0;
     }
 
-    // ---------------- 主题浮层 / 右栏动效（H1/H8/O6 + H9 门控接线） ----------------
+    // ---------------- 右栏动效（O6 + H9 门控接线） ----------------
     // 注意：ShowThemeOverlay / HideThemeOverlay / SetRightPanelCollapsed 在
     // MainWindow.Navigation.cs（另一代理范围），这里只挂 XAML 事件钩子
-    // （ThemeOverlay / RightPanel 的 IsVisibleChanged），不动导航逻辑。
+    // （RightPanel 的 IsVisibleChanged），不动导航逻辑。
+    // 主题浮层的入场/退场与玻璃浓度收尾（旧 H1/H8）已在 v1.1.5.11 删掉，
+    // 主题切换全部直达，不再播任何动画。
 
-    /// <summary>H9 门控接线：Loaded 时把静态 helper 的门控接到 _cfg（MotionMode 三态 × 系统值），
-    /// 并把 O1 的淡入目标接到中栏内容 Grid。未接线前 helper 回落为跟随系统。</summary>
+    /// <summary>H9 门控接线：Loaded 时把静态 helper 的门控接到 _cfg（MotionMode 三态 × 系统值）。未接线前 helper 回落为跟随系统。</summary>
     private void MainWindow_MotionGateLoaded(object sender, RoutedEventArgs e)
     {
         MotionGate.AnimationsEnabledProvider = () => _cfg.Appearance.AnimationsEnabled;
-        ThemeManager.ThemeFadeTargetProvider = () => CenterContentGrid;
-        // O1：延迟重写落定后，用实际落定的值重跑卡片高亮（HighlightThemeCard /
-        // HighlightWorldCard 在 ApplyTheme 返回后同步读资源，延迟重写时读到旧 Token）
+        // 主题重写落定后，用实际落定的值重跑卡片高亮
         ThemeManager.DeferredApplyCompleted = (theme, world) =>
         {
             HighlightThemeCard(theme);
             HighlightWorldCard(world);
-        };
-    }
-
-    // ----- H1 主题浮层 -----
-    private bool _themeOverlayExiting;
-    private bool _themeOverlaySuppressEnter;
-
-    private void ThemeOverlay_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
-    {
-        if (ThemeOverlay is null || ThemeDialogCard is null) return;
-        if (e.NewValue is true)
-        {
-            if (_themeOverlaySuppressEnter)
-            {
-                // 退场重显（见下方 false 分支）：只为播淡出而短暂 Visible，不播入场
-                _themeOverlaySuppressEnter = false;
-                return;
-            }
-            // 浮层可点（退场期间曾禁点，见 false 分支）
-            ThemeOverlay.IsHitTestVisible = true;
-            if (_themeOverlayExiting)
-            {
-                // 退场动画进行中用户又打开了浮层：取消待定的隐藏，重新播入场
-                _themeOverlayExiting = false;
-            }
-            if (SldGlassTint is not null && !_glassTintSettleHooked)
-                HookGlassTintSettle();
-            OverlayTransition.PlayEnter(ThemeOverlay, ThemeDialogCard);
-        }
-        else
-        {
-            if (_themeOverlayExiting)
-            {
-                // 退场动画播完后的最终隐藏（或退场中又被关一次）：只清标志，不再播
-                _themeOverlayExiting = false;
-                return;
-            }
-            if (!IsLoaded || !MotionGate.AnimationsEnabled) return; // 门控关：瞬时隐藏，不动
-            // HideThemeOverlay 已把 Visibility 置为 Collapsed；为播 100ms 淡出，
-            // 先短暂重显（不播入场、禁点 100ms），淡出播完再真正隐藏。
-            ThemeOverlay.IsHitTestVisible = false;
-            _themeOverlaySuppressEnter = true;
-            _themeOverlayExiting = true;
-            ThemeOverlay.Visibility = Visibility.Visible;
-            OverlayTransition.PlayExit(ThemeOverlay, () =>
-            {
-                if (!_themeOverlayExiting) return; // 期间又打开了：不隐藏
-                ThemeOverlay.Visibility = Visibility.Collapsed; // 触发 false 分支清标志
-            });
-        }
-    }
-
-    // ----- H8 玻璃浓度滑杆：松手收尾 -----
-    private bool _glassTintSettleHooked;
-
-    /// <summary>
-    /// H8：只挂抬起/按键。拖动中 ValueChanged 只重建画笔（即时跟手，不加动画）；
-    /// 松手（鼠标抬起）或键盘调完（方向键/翻页/Home/End）后，对预览区做一次
-    /// 150ms 透明度淡入收尾。绝不对每次 ApplyGlassTint 调用加动画。
-    /// </summary>
-    private void HookGlassTintSettle()
-    {
-        if (SldGlassTint is null || _glassTintSettleHooked) return;
-        _glassTintSettleHooked = true;
-        SldGlassTint.PreviewMouseLeftButtonUp += (_, _) => OverlayTransition.PlayGlassSettle(GlassPreviewBox);
-        SldGlassTint.PreviewKeyUp += (_, e) =>
-        {
-            if (e.Key is Key.Left or Key.Right or Key.Up or Key.Down
-                or Key.PageUp or Key.PageDown or Key.Home or Key.End)
-                OverlayTransition.PlayGlassSettle(GlassPreviewBox);
         };
     }
 

@@ -452,12 +452,7 @@ public partial class MainWindow
     /// <summary>显示主题选择覆盖层，current 为当前生效主题（高亮选中），world 为当前外观世界。</summary>
     private void ShowThemeOverlay(string current, string? world = null)
     {
-        // 退场进行中又打开（100ms 淡出未跑完，浮层仍是 Visible，不触发 IsVisibleChanged）：
-        // 只清标志不够——正在跑的 PlayExit 淡出动画没人停，也没人补播入场，浮层最后会
-        // Visible、可点、全透明，直到下次开关才自愈。这里记下是否在退场中，末尾补播入场。
-        bool wasExiting = _themeOverlayExiting;
-        _themeOverlayExiting = false;
-        _themeOverlaySuppressEnter = false;
+        // v1.1.5.11 起直达：不再播入场动画，Visibility 一置 Visible 就全显。
         if (ThemeOverlay is not null) ThemeOverlay.IsHitTestVisible = true;
         _origTheme = current;
         _origWorld = ThemeManager.NormalizeWorld(world ?? _cfg.Appearance.World);
@@ -471,11 +466,6 @@ public partial class MainWindow
         HighlightWorldCard(_pendingWorld);
         if (ThemeOverlay is not null) ThemeOverlay.Visibility = Visibility.Visible;
         BtnThemeConfirm.Visibility = Visibility.Visible;
-        // 退场动画进行中重开：Visibility 本来就是 Visible，不触发 IsVisibleChanged，
-        // PlayEnter 必须这里显式补播（它先清掉淡出动画，再从 0 淡入 + 0.97 缩放）。
-        // 正常打开（Collapsed→Visible）走 IsVisibleChanged 的入场，这里不重复播。
-        if (wasExiting && ThemeOverlay is not null && ThemeDialogCard is not null)
-            OverlayTransition.PlayEnter(ThemeOverlay, ThemeDialogCard);
     }
 
     private void HideThemeOverlay()
