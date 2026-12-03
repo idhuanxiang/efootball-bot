@@ -2,7 +2,7 @@
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                     xmlns:sys="clr-namespace:System;assembly=System.Runtime">
     <!-- ==================================================================
-         Tokens.xaml —— 颜色 / 阴影：全应用唯一的颜色真相（5 套主题）
+         Tokens.xaml —— 颜色 / 阴影：全应用唯一的颜色真相（6 套主题）
          本文件为默认主题 Obsidian（黑曜极夜）的兜底 / 设计器预览值：
          运行时 ThemeManager.ApplyTheme 会按所选主题覆盖全部 token。
          ================================================================== -->
@@ -65,9 +65,12 @@
     <SolidColorBrush x:Key="InputBorder" Color="#33FFFFFF"/>
     <SolidColorBrush x:Key="HoverOverlay" Color="#1AFFFFFF"/>
     <SolidColorBrush x:Key="ScrollThumb" Color="#66FFFFFF"/>
+    <SolidColorBrush x:Key="SliderKnobFill" Color="#FFFFFFFF"/>
+    <SolidColorBrush x:Key="SliderKnobBorder" Color="#40000000"/>
     <SolidColorBrush x:Key="ToggleOff" Color="#38FFFFFF"/>
     <SolidColorBrush x:Key="ToggleOn" Color="#FF30D158"/>
     <SolidColorBrush x:Key="ToggleThumbOn" Color="#FFFFFFFF"/>
+    <SolidColorBrush x:Key="ToggleThumbBorder" Color="#33000000"/>
     <SolidColorBrush x:Key="ModuleDot" Color="#FF8E8E93"/>
     <SolidColorBrush x:Key="EnvDotIdle" Color="#FF8E8E93"/>
 
@@ -113,8 +116,11 @@
     <sys:Double x:Key="FontSize13">13</sys:Double>
     <sys:Double x:Key="FontSize13_5">13.5</sys:Double>
     <sys:Double x:Key="FontSize14">14</sys:Double>
+    <sys:Double x:Key="FontSize14_5">14.5</sys:Double>
     <sys:Double x:Key="FontSize15">15</sys:Double>
     <sys:Double x:Key="FontSize16">16</sys:Double>
+    <sys:Double x:Key="FontSize19_5">19.5</sys:Double>
+    <sys:Double x:Key="FontSize20">20</sys:Double>
     <sys:Double x:Key="FontSize21">21</sys:Double>
     <sys:Double x:Key="FontSize22">22</sys:Double>
     <sys:Double x:Key="FontSize27">27</sys:Double>
@@ -126,6 +132,22 @@
                       ShadowDepth="0" Opacity="0.24"/>
     <DropShadowEffect x:Key="CardShadowEffect" Color="#FF000000" BlurRadius="16"
                       ShadowDepth="4" Opacity="0.36"/>
+
+    <!-- ===== 调色板 key 的默认值（ThemePalette.cs 各表同名；此处为 Obsidian 值，与下方的
+         GlassFill / PrimaryBtnFill 渐变停点一致；运行时 ApplyTheme 按所选主题覆盖） ===== -->
+    <SolidColorBrush x:Key="GlassFillTop" Color="#14FFFFFF"/>
+    <SolidColorBrush x:Key="GlassFillMid" Color="#0DFFFFFF"/>
+    <SolidColorBrush x:Key="GlassFillBottom" Color="#09FFFFFF"/>
+    <SolidColorBrush x:Key="LiquidGlassTop" Color="#3AFFFFFF"/>
+    <SolidColorBrush x:Key="LiquidGlassMid" Color="#1EFFFFFF"/>
+    <SolidColorBrush x:Key="LiquidGlassLow" Color="#0AFFFFFF"/>
+    <SolidColorBrush x:Key="LiquidGlassEdge" Color="#B4FFFFFF"/>
+    <SolidColorBrush x:Key="LiquidGlassEdgeFade" Color="#0AFFFFFF"/>
+    <SolidColorBrush x:Key="LiquidGlassEdgeLow" Color="#3AFFFFFF"/>
+    <SolidColorBrush x:Key="LiquidGlassEdgeHover" Color="#D9FFFFFF"/>
+    <SolidColorBrush x:Key="PrimaryBtnFrom" Color="#4AFFFFFF"/>
+    <SolidColorBrush x:Key="PrimaryBtnMid" Color="#36FFFFFF"/>
+    <SolidColorBrush x:Key="PrimaryBtnTo" Color="#28FFFFFF"/>
 
     <!-- ===== 玻璃质感渐变 ===== -->
     <LinearGradientBrush x:Key="GlassFill" StartPoint="0,0" EndPoint="0,1">
@@ -209,6 +231,9 @@
     <Color x:Key="HeroTitleToColor">#FFA1A1AA</Color>
     <Color x:Key="BannerFromColor">#FF2C2C34</Color>
     <Color x:Key="BannerToColor">#FF18181E</Color>
+    <!-- 主按钮顶高光渐变（#23：原 Controls.xaml:203-205 字面量收口；各主题恒为白色，与主题无关） -->
+    <Color x:Key="BtnGlossEdgeColor">#00FFFFFF</Color>
+    <Color x:Key="BtnGlossMidColor">#59FFFFFF</Color>
 
     <ImageBrush x:Key="DitherNoiseBrush"
                 ImageSource="pack://application:,,,/Assets/dither-noise.png"
@@ -225,4 +250,12 @@
     <CornerRadius x:Key="RadiusMD">10</CornerRadius>
     <CornerRadius x:Key="RadiusLG">14</CornerRadius>
     <CornerRadius x:Key="RadiusPill">17</CornerRadius>
+
+    <!-- ===== 动效令牌（与 MainWindow.Navigation.cs:AnimatePageIn 同款：280ms + CubicEase EaseInOut）=====
+         本次新增的所有动画只用这三个时长、一种缓动，不自造时长，不引入弹性 / 弹跳缓动。
+         ThemeManager.ApplyTheme 只按 key 逐个覆盖颜色令牌，不清空字典，本组 key 不会被主题切换抹掉。 -->
+    <Duration x:Key="DurationFast">0:0:0.12</Duration>
+    <Duration x:Key="DurationMedium">0:0:0.16</Duration>
+    <Duration x:Key="DurationNormal">0:0:0.18</Duration>
+    <CubicEase x:Key="EasingStandard" EasingMode="EaseInOut"/>
 </ResourceDictionary>

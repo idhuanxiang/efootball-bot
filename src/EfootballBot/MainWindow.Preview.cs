@@ -7,6 +7,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using EfootballBot.Core;
@@ -249,7 +250,7 @@ public partial class MainWindow
         var dest = new WindowInteropHelper(this).Handle;
         if (!DwmLivePreview.TryAttach(dest, src, out var pv, out var err) || pv is null)
         {
-            AppendLog($"实时画面使用帧流预览（DWM 缩略图不可用：{err}）", LogLevel.Info);
+            AppendLog($"实时画面已回退为帧流预览（DWM 缩略图不可用：{err}）", LogLevel.Warn);
             return false;
         }
 
@@ -271,6 +272,13 @@ public partial class MainWindow
     }
 
     private bool _dwmHidden;
+
+    /// <summary>W3：右栏淡入期间暂藏 DWM 缩略图（FadeIn 起播时置位、Completed 时清掉；
+    /// 推迟回调分发新一轮右栏动画时也清掉，避免上一轮淡入被取代后标志滞留）。
+    /// UpdateDwmPlacement 见到它时只藏不摆——否则 250ms 巡检定时器会在淡入中途
+    /// 把缩略图以全亮度重新摆出来。</summary>
+    private bool _suppressDwmForFade;
+
     private Int32Rect _lastDwmRect;
     private void OnDwmPreviewLayoutEvent(object? sender, EventArgs e) => UpdateDwmPlacement(fromTimer: false);
 
@@ -285,9 +293,22 @@ public partial class MainWindow
         // 永久关掉，场景跑起来也没人再打开它，表现就是「比赛开始了，实时画面一直是关闭的」。
         if (!IsDwmSourceAlive(_dwmPreview.SourceHandle))
         {
-            AppendLog("[预览] 游戏窗口当前不适用于 DWM 缩略图，实时画面回退为帧流预览", LogLevel.Info);
+            AppendLog("实时画面已回退为帧流预览（DWM 缩略图不可用：游戏窗口不可用）", LogLevel.Debug);
             StopDwmPreview();
             _ = SendPreviewOnQuietlyAsync(); // 帧流由看门狗周期重发，这里先推一次
+            return;
+        }
+
+        // W3：右栏淡入期间缩略图暂藏（淡入结束的 Completed 会清标志并重新摆一次）。
+        // 这里必须挡住 250ms 巡检定时器——只在起播时 SetVisible(false) 不够，
+        // 定时器下一拍见 _dwmHidden/矩形变化就会调 UpdatePlacement 把它以全亮度摆回来。
+        if (_suppressDwmForFade)
+        {
+            if (!_dwmHidden)
+            {
+                _dwmPreview.SetVisible(false);
+                _dwmHidden = true;
+            }
             return;
         }
 
@@ -325,7 +346,7 @@ public partial class MainWindow
         }
         if (!fromTimer || ++_dwmUnhealthyTicks < 3) return;
 
-        AppendLog("DWM 缩略图不可用（游戏窗口可能已停靠到屏幕外），实时画面回退为帧流预览", LogLevel.Warn);
+        AppendLog("实时画面已回退为帧流预览（DWM 缩略图不可用：游戏窗口可能已停靠到屏幕外）", LogLevel.Debug);
         StopDwmPreview();
         _ = SendPreviewOnQuietlyAsync(); // 帧流预览由看门狗周期重发，这里先推一次
     }
@@ -372,6 +393,265 @@ public partial class MainWindow
             _dwmPreview = null;
         }
         _dwmUnhealthyTicks = 0;
+    }
+
+    // ---------------- 右栏动效（O6 + H9 门控接线） ----------------
+    // 注意：ShowThemeOverlay / HideThemeOverlay / SetRightPanelCollapsed 在
+    // MainWindow.Navigation.cs（另一代理范围），这里只挂 XAML 事件钩子
+    // （RightPanel 的 IsVisibleChanged），不动导航逻辑。
+    // 主题浮层的入场/退场与玻璃浓度收尾（旧 H1/H8）已在 v1.1.5.11 删掉，
+    // 主题切换全部直达，不再播任何动画。
+
+    /// <summary>H9 门控接线：Loaded 时把静态 helper 的门控接到 _cfg（MotionMode 三态 × 系统值）。未接线前 helper 回落为跟随系统。</summary>
+    private void MainWindow_MotionGateLoaded(object sender, RoutedEventArgs e)
+    {
+        MotionGate.AnimationsEnabledProvider = () => _cfg.Appearance.AnimationsEnabled;
+        // 主题重写落定后，用实际落定的值重跑卡片高亮
+        ThemeManager.DeferredApplyCompleted = (theme, world) =>
+        {
+            HighlightThemeCard(theme);
+            HighlightWorldCard(world);
+        };
+    }
+
+    // ----- O6 右栏收起/展开 -----
+    private int _rightPanelAnimGen;
+    private bool _rightPanelSuppressNext;
+
+    /// <summary>
+    /// 下一次右栏展开只做淡入、不做列宽动画（一次性，推迟回调在代号校验通过后消费，
+    /// 展开/收起分支都清，不滞留到下一次手动展开）。
+    /// 由窄窗自动恢复（MainWindow_SizeChanged）置位；导航进页走 _lastPageFadeAt 时间戳，
+    /// 不走本标志（NavigateTo 在 MainWindow.Shell.cs，不在本任务可改文件内）。
+    /// 不复用 _rightPanelSuppressNext：它是收起动画临时重显/隐藏的协议标志，语义是
+    /// “整段跳过不处理”，复用会把淡入也吞掉，还会干扰收起流程。
+    /// </summary>
+    private bool _suppressRightPanelAnim;
+
+    private void RightPanel_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (_rightPanelSuppressNext)
+        {
+            // 本动画为收尾而做的短暂重显/隐藏，不是用户切换：不重复起播
+            _rightPanelSuppressNext = false;
+            return;
+        }
+        if (!IsLoaded || RightPanel is null || RightCol is null) return;
+        if (!MotionGate.AnimationsEnabled) return; // 门控关：瞬时切换，不动列宽
+        int gen = ++_rightPanelAnimGen;
+        // SetRightPanelCollapsed 正在同步执行中（Visibility 先改、列宽后改），布局还没跑：
+        // 用 Normal 优先级排到它后面、布局前面，再读最终列宽并起播。
+        Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() =>
+        {
+            if (gen != _rightPanelAnimGen) return;
+            // W11 附带：一次性标志在这里消费——无论展开/收起分支，代号校验通过后先清掉，
+            // 避免收起分支绕过 TakeRightPanelFadeOnly、标志滞留到下一次手动展开。
+            bool suppressAnim = _suppressRightPanelAnim;
+            _suppressRightPanelAnim = false;
+            // W3：新一轮右栏动画接管，上一轮淡入的 DWM 暂藏随之失效（FadeIn 会重新置位）。
+            _suppressDwmForFade = false;
+            if (e.NewValue is true)
+            {
+                // 导航进挂机页 / 窄窗自动恢复：只淡入，不做列宽动画。列宽已由
+                // SetRightPanelCollapsed 同步落到最终值；180ms 列宽动画与 280ms 切页
+                // 淡入时长不同、起播错开一拍，中栏会被持续横向挤压——就是进挂机页
+                // 抽搐的直接原因。手动点展开条时照常走列宽动画。
+                if (TakeRightPanelFadeOnly(suppressAnim)) PlayRightPanelFadeIn(gen);
+                else PlayRightPanelExpand(gen);
+            }
+            else PlayRightPanelCollapse(gen);
+        }));
+    }
+
+    /// <summary>
+    /// 本次展开是否只做淡入、不做列宽动画（一次性判定）：
+    /// ① suppressAnim：窄窗自动恢复（MainWindow_SizeChanged）置位，推迟回调在代号校验
+    /// 通过后统一消费（展开/收起分支都清），不由本方法再碰；
+    /// ② 切页淡入刚起播：AnimatePageIn 在 NavigateTo 末尾同步记录 _lastPageFadeAt，
+    /// 本回调排在 NavigateTo 之后执行，导航进页时一定新鲜（350ms 窗口：280ms 淡入 + 余量，
+    /// W11：500ms 会把切段/切页后 500ms 内的手动展开也误判成只淡入）；手动展开
+    /// 时没有切页淡入，时间戳早已过期。时间戳无状态，不会泄漏。
+    /// </summary>
+    private bool TakeRightPanelFadeOnly(bool suppressAnim)
+    {
+        return suppressAnim
+            || (DateTime.UtcNow - _lastPageFadeAt).TotalMilliseconds <= 350;
+    }
+
+    /// <summary>
+    /// 导航进页 / 窄窗自动恢复时的右栏出现：只淡入（Opacity 0→1）+ 平移
+    /// （TranslateTransform.X 24→0），时长与切页淡入同为 PageFade（280ms），
+    /// 缓动同款 CubicEase EaseInOut。绝不动列宽：RightCol.Width / MinWidth /
+    /// MaxWidth 已由 SetRightPanelCollapsed 同步落到最终值。
+    /// R2：起播前先把残留的列宽代理动画安全停掉（见方法内注释的顺序）——收起动画
+    /// 未播完就导航回挂机页时，旧动画逐帧把列宽写回 0，Completed 又因代号失配直接
+    /// 返回，无人恢复列宽（最终被钉在 MinWidth 320）。
+    /// W3：淡入期间 DWM 缩略图暂藏，Completed 后再显示并摆一次位置。
+    /// </summary>
+    private void PlayRightPanelFadeIn(int gen)
+    {
+        // R2：先停残留的列宽代理动画，顺序不能乱——直接清动画会让代理属性回到旧 base 值
+        //（收起起点的 fromWidth）并回调写回列宽。所以：① 按 SetRightPanelCollapsed 的同一
+        // 规则算出最终列宽（保存像素或 0.55*，不直接读 RightCol.Width——残留动画若已在
+        // SetRightPanelCollapsed 之后抢跑一拍，读到的就是被往 0 写过的中间值），把代理属性
+        // 基值写成最终像素；② 再清动画——回调写回的即最终像素；③ 最后把 RightCol.Width
+        // 恢复为原 finalWidth（星号保持缩放跟随，像素保持保存值）。无残留动画时这三步
+        // 是空操作（同值写回）。
+        double saved = _cfg?.Appearance.RightPanelWidth ?? 0;
+        var finalWidth = saved is >= 320 and <= 540
+            ? new GridLength(saved, GridUnitType.Pixel)
+            : new GridLength(0.55, GridUnitType.Star);
+        double finalPx = finalWidth.IsStar ? ComputeRightStarWidth() : Math.Clamp(finalWidth.Value, 320, 540);
+        OverlayTransition.SetAnimatedRightWidth(RightPanel, finalPx);
+        RightPanel.BeginAnimation(OverlayTransition.AnimatedRightWidthProperty, null);
+        RightCol.Width = finalWidth;
+
+        // W3：淡入期间先藏起 DWM 缩略图（面板还近乎透明时它会以全亮度弹出、再跳一次归位）；
+        // 只藏不够——UpdateDwmPlacement 的 250ms 巡检会把它摆回来，所以同步置位
+        // _suppressDwmForFade，由 UpdateDwmPlacement 在淡入期间只藏不摆。
+        _suppressDwmForFade = true;
+        if (_dwmPreview is not null)
+        {
+            _dwmPreview.SetVisible(false);
+            _dwmHidden = true;
+        }
+
+        var ease = MotionGate.EaseOut();
+        var slide = RightPanel.RenderTransform as TranslateTransform;
+        if (slide is null)
+        {
+            slide = new TranslateTransform();
+            RightPanel.RenderTransform = slide;
+        }
+        RightPanel.BeginAnimation(UIElement.OpacityProperty, null);
+        RightPanel.Opacity = 0;
+        slide.BeginAnimation(TranslateTransform.XProperty, null);
+        slide.X = 24;
+        var fade = new DoubleAnimation(1.0, PageFade) { EasingFunction = ease };
+        fade.Completed += (_, _) =>
+        {
+            if (gen != _rightPanelAnimGen) return;
+            RightPanel.BeginAnimation(UIElement.OpacityProperty, null);
+            RightPanel.Opacity = 1;
+            slide.BeginAnimation(TranslateTransform.XProperty, null);
+            slide.X = 0;
+            // W3：淡入结束，恢复缩略图并按最终位置摆一次（UpdatePlacement 自带 Visible=1）。
+            // 代号失配时直接返回、不清标志：新一轮动画已接管（推迟回调清过一次，FadeIn 会重新置位）。
+            _suppressDwmForFade = false;
+            UpdateDwmPlacement(fromTimer: false);
+        };
+        RightPanel.BeginAnimation(UIElement.OpacityProperty, fade);
+        slide.BeginAnimation(TranslateTransform.XProperty,
+            new DoubleAnimation(0, PageFade) { EasingFunction = ease });
+    }
+
+    private void PlayRightPanelExpand(int gen)
+    {
+        // SetRightPanelCollapsed 已定好最终列宽（像素保存值或 0.55*）与 Min/MaxWidth 320/540；
+        // 先记下来，动画结束时原样恢复，避免像素目标与星号布局的微小偏差造成跳变。
+        var finalWidth = RightCol.Width;
+        double targetPx = finalWidth.IsStar ? ComputeRightStarWidth() : Math.Clamp(finalWidth.Value, 320, 540);
+        if (targetPx <= 0) return;
+        RightCol.MinWidth = 0;
+        RightCol.MaxWidth = 540;
+        RightCol.Width = new GridLength(0, GridUnitType.Pixel);
+        StartRightPanelSlide(gen, fromX: 24, toX: 0, fromOpacity: 0, toOpacity: 1,
+            fromWidth: 0, toWidth: targetPx,
+            onDone: () =>
+            {
+                RightCol.MinWidth = 320;
+                RightCol.MaxWidth = 540;
+                if (!finalWidth.IsStar)
+                {
+                    RightCol.Width = finalWidth;
+                    return;
+                }
+                // 星号恢复：先落回星号再强制同步布局，读实际落定像素，与起播时
+                // ComputeRightStarWidth 算的目标校验。窄窗（或启动时布局未跑完）下
+                // 两者可能不符——460 保护分支会把目标压到 MinWidth 320 以下，
+                // ActualWidth 为 0 时又走 320 兜底；直接恢复星号会在尾部跳变。
+                // 不一致时以落定像素为准钉住，一致时保持星号（窗口缩放仍跟随）。
+                RightCol.Width = finalWidth;
+                if (VisualTreeHelper.GetParent(RightPanel) is UIElement host)
+                {
+                    try { host.UpdateLayout(); } catch { /* 强制同步失败：保持星号恢复，不钉像素 */ }
+                }
+                double settled = RightCol.ActualWidth;
+                double target = ComputeRightStarWidth();
+                if (settled > 0 && Math.Abs(settled - target) > 1.0)
+                    RightCol.Width = new GridLength(Math.Clamp(settled, 320, 540), GridUnitType.Pixel);
+            });
+    }
+
+    private void PlayRightPanelCollapse(int gen)
+    {
+        // SetRightPanelCollapsed 已把列宽/Min/MaxWidth 置 0；布局还没跑，
+        // ActualWidth 仍是收起前的宽度——用它做动画起点。
+        double startWidth = RightCol.ActualWidth;
+        if (startWidth <= 0) return;
+        _rightPanelSuppressNext = true;
+        RightPanel.Visibility = Visibility.Visible;
+        RightCol.MinWidth = 0;
+        RightCol.MaxWidth = 540;
+        RightCol.Width = new GridLength(startWidth, GridUnitType.Pixel);
+        StartRightPanelSlide(gen, fromX: 0, toX: 24, fromOpacity: 1, toOpacity: 0,
+            fromWidth: startWidth, toWidth: 0,
+            onDone: () =>
+            {
+                _rightPanelSuppressNext = true;
+                RightPanel.Visibility = Visibility.Collapsed;
+                RightCol.Width = new GridLength(0);
+                RightCol.MinWidth = 0;
+                RightCol.MaxWidth = 0;
+            });
+    }
+
+    /// <summary>0.55* 列的目标像素：按中栏 Grid 的星号分配算（中 1.45* / 右 0.55*，左栏 196 固定），再按 320–540 夹紧；中栏 MinWidth 460 不足时右栏让位。</summary>
+    private double ComputeRightStarWidth()
+    {
+        if (VisualTreeHelper.GetParent(RightPanel) is not Grid host || host.ActualWidth <= 0)
+            return 320;
+        double available = Math.Max(0, host.ActualWidth - LeftCol.ActualWidth);
+        double target = Math.Clamp(available * 0.55 / 2.0, 320, 540);
+        if (available - target < 460) target = Math.Max(0, available - 460);
+        return target;
+    }
+
+    /// <summary>O6：180ms 平移（RenderTransform）+ 透明度 + 列宽代理动画，三者并行；只在收起/展开切换时跑一次。</summary>
+    private void StartRightPanelSlide(int gen, double fromX, double toX, double fromOpacity, double toOpacity,
+        double fromWidth, double toWidth, Action onDone)
+    {
+        var ease = MotionGate.EaseOut();
+        var duration = MotionGate.NormalDuration;
+        var slide = RightPanel.RenderTransform as TranslateTransform;
+        if (slide is null)
+        {
+            slide = new TranslateTransform();
+            RightPanel.RenderTransform = slide;
+        }
+        RightPanel.BeginAnimation(UIElement.OpacityProperty, null);
+        RightPanel.Opacity = fromOpacity;
+        slide.BeginAnimation(TranslateTransform.XProperty, null);
+        slide.X = fromX;
+
+        var widthAnim = new DoubleAnimation(fromWidth, toWidth, duration) { EasingFunction = ease };
+        widthAnim.Completed += (_, _) =>
+        {
+            if (gen != _rightPanelAnimGen) return;
+            // 宽度代理动画不清掉：清掉会让代理属性回到初值并回调写回旧宽度；
+            // HoldEnd 留着即最终值，下次切换起播新动画时会替换。
+            RightPanel.BeginAnimation(UIElement.OpacityProperty, null);
+            RightPanel.Opacity = 1;
+            slide.BeginAnimation(TranslateTransform.XProperty, null);
+            slide.X = 0;
+            onDone();
+        };
+        RightPanel.BeginAnimation(UIElement.OpacityProperty,
+            new DoubleAnimation(toOpacity, duration) { EasingFunction = ease });
+        slide.BeginAnimation(TranslateTransform.XProperty,
+            new DoubleAnimation(toX, duration) { EasingFunction = ease });
+        OverlayTransition.SetAnimatedRightWidth(RightPanel, fromWidth);
+        RightPanel.BeginAnimation(OverlayTransition.AnimatedRightWidthProperty, widthAnim);
     }
 }
 

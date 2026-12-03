@@ -4,6 +4,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Input;
+using System.Windows.Media;
 using EfootballBot.Core;
 using EfootballBot.Core.Logging;
 using EfootballBot.Core.UI;
@@ -38,6 +39,99 @@ public partial class LogViewerPage : UserControl
     public LogViewerPage()
     {
         InitializeComponent();
+        // 行控件由虚拟化按需生成：ItemsSource 只给数据（LogLine），TextBlock 在容器实现时才由模板建出，
+        // 不再一次性 new 出 5000 个 TextBlock。
+        LogFileContent.ItemTemplate = BuildLogRowTemplate();
+        // W7：主题切换后已物化行的颜色不跟随（RenderLogRow 取的是当时的画笔实例）；
+        // Loaded/Unloaded 成对订阅，页面常驻可视树、只挂一次，不会重复订阅。
+        Loaded += OnLogViewerPageLoaded;
+        Unloaded += OnLogViewerPageUnloaded;
+    }
+
+    /// <summary>日志行模板：一个自动换行的 TextBlock，Inlines 在 DataContext 落定时按行数据重建。</summary>
+    private static DataTemplate BuildLogRowTemplate()
+    {
+        var tbFactory = new FrameworkElementFactory(typeof(TextBlock));
+        tbFactory.SetValue(TextBlock.TextWrappingProperty, TextWrapping.Wrap);
+        tbFactory.SetValue(TextBlock.LineHeightProperty, 18.0);
+        // Recycling 复用时容器不重建，只换 DataContext：初次实现走 Loaded，在 Loaded 里再挂实例 DataContextChanged
+        //（FrameworkElement 没有 DataContextChangedEvent 这个静态路由事件字段，不能 AddHandler，只能实例订阅）。
+        tbFactory.AddHandler(FrameworkElement.LoadedEvent, new RoutedEventHandler(OnLogRowLoaded));
+        return new DataTemplate(typeof(LogLine)) { VisualTree = tbFactory };
+    }
+
+    private static void OnLogRowLoaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is not TextBlock tb) return;
+        // 先 -= 再 +=：Loaded 在容器重实现时可能再触发，避免同一处理挂两次。
+        tb.DataContextChanged -= OnLogRowDataContextChanged;
+        tb.DataContextChanged += OnLogRowDataContextChanged;
+        RenderLogRow(tb);
+    }
+
+    private static void OnLogRowDataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (sender is TextBlock tb) RenderLogRow(tb);
+    }
+
+    /// <summary>
+    /// 按当前行数据重建 Inlines。分段与配色与 <see cref="LogFormat.BuildLine"/> 逐字一致
+    /// （[时间] / [模块前缀] / 正文三段分色；Plain 行整行按级别着色），只是创建时机从
+    /// “加载时全量”改成“虚拟化实现该行时”。
+    /// </summary>
+    private static void RenderLogRow(TextBlock tb)
+    {
+        tb.Inlines.Clear();
+        if (tb.DataContext is not LogLine line) return;
+        if (line.Plain)
+        {
+            tb.Inlines.Add(new Run(line.Body) { Foreground = LogFormat.LevelBrush(line.Level) });
+            return;
+        }
+        tb.Inlines.Add(new Run($"[{line.Time}] ")
+        {
+            Foreground = Application.Current?.TryFindResource("LogTime") as Brush ?? LogFormat.LevelBrush(line.Level)
+        });
+        if (!string.IsNullOrEmpty(line.Tag))
+            tb.Inlines.Add(new Run($"{line.Tag} ")
+            {
+                Foreground = Application.Current?.TryFindResource("TextMuted") as Brush ?? LogFormat.LevelBrush(line.Level)
+            });
+        tb.Inlines.Add(new Run(line.Body) { Foreground = LogFormat.BodyBrush(line.Level, line.Tag, line.Body) });
+    }
+
+    private void OnLogViewerPageLoaded(object sender, RoutedEventArgs e)
+    {
+        ThemeManager.ThemeApplied -= RefreshVisibleLogRows;
+        ThemeManager.ThemeApplied += RefreshVisibleLogRows;
+    }
+
+    private void OnLogViewerPageUnloaded(object sender, RoutedEventArgs e)
+    {
+        ThemeManager.ThemeApplied -= RefreshVisibleLogRows;
+    }
+
+    /// <summary>
+    /// W7：主题切换后重渲已物化的可见行（RenderLogRow 按当前资源取画笔，旧行不会跟主题走；
+    /// 未物化的行在虚拟化实现时按新主题渲染，不用全量重建）。
+    /// </summary>
+    private void RefreshVisibleLogRows()
+    {
+        if (LogFileContent is null || !IsLoaded) return;
+        foreach (var tb in FindVisualChildren<TextBlock>(LogFileContent))
+            if (tb.DataContext is LogLine)
+                RenderLogRow(tb);
+    }
+
+    private static IEnumerable<T> FindVisualChildren<T>(DependencyObject root) where T : DependencyObject
+    {
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is T typed) yield return typed;
+            foreach (var sub in FindVisualChildren<T>(child)) yield return sub;
+        }
     }
 
     /// <summary>把配置里的过滤档灌进下拉，不触发回写。</summary>
@@ -49,15 +143,19 @@ public partial class LogViewerPage : UserControl
         _applyingConfig = false;
     }
 
+    /// <summary>上次建好的文件列表快照（文件名|长度|最后写时间）：目录没变时不重建。</summary>
+    private string? _lastLogFileListKey;
+
     public void RefreshLogFileList()
     {
         try
         {
-            CmbLogFiles.Items.Clear();
             if (!Directory.Exists(FileLogger.LogDir))
             {
+                _lastLogFileListKey = null;
+                CmbLogFiles.Items.Clear();
                 LogFileStatus.Text = "日志目录不存在（尚未产生日志）";
-                LogFileContent.Items.Clear();
+                LogFileContent.ItemsSource = null;
                 return;
             }
             var files = new[] { "*.yml", "*.log", "*.txt" }
@@ -67,10 +165,24 @@ public partial class LogViewerPage : UserControl
                 .OrderByDescending(f => f.CreationTime)
                 .ToList();
 
+            // 未变不重建：每次进日志页 OnEnter 都会调一次（切页淡入窗口内）。
+            // 旧实现先 Items.Clear 再重建，必触发 SelectionChanged → LoadLogFile
+            // 全量重读当前日志尾部并重置 ItemsSource，白耗一次淡入窗口；
+            // 目录快照没变时列表与选中项都还有效，直接返回，内容原样保留。
+            string key = string.Join("\n", files.Select(f => $"{f.Name}|{f.Length}|{f.LastWriteTimeUtc.Ticks}"));
+            if (key == _lastLogFileListKey && CmbLogFiles.Items.Count > 0) return;
+
+            // W6：重建前记下选中项——重进时快照常因当前日志变长而失效，无条件选回当前日志
+            // 会把正在看的旧文件换掉。
+            string? selectedPath = CmbLogFiles.SelectedItem is ComboBoxItem prevSel
+                && prevSel.Tag is string prevPath ? prevPath : null;
+
+            CmbLogFiles.Items.Clear();
             if (files.Count == 0)
             {
+                _lastLogFileListKey = key;
                 LogFileStatus.Text = "暂无日志文件";
-                LogFileContent.Items.Clear();
+                LogFileContent.ItemsSource = null;
                 return;
             }
 
@@ -80,6 +192,19 @@ public partial class LogViewerPage : UserControl
                     ? $"{f.Length / (1024.0 * 1024.0):F1} MB"
                     : $"{Math.Max(1, f.Length / 1024)} KB";
                 CmbLogFiles.Items.Add(new ComboBoxItem { Content = $"{f.Name}（{sizeText}）", Tag = f.FullName });
+            }
+            _lastLogFileListKey = key;
+
+            // W6：仍在列表里就恢复重建前的选中；被删/轮转则回落到下面的当前日志。
+            if (!string.IsNullOrEmpty(selectedPath))
+            {
+                var prev = CmbLogFiles.Items.Cast<ComboBoxItem>()
+                    .FirstOrDefault(ci => string.Equals((string)ci.Tag, selectedPath, StringComparison.OrdinalIgnoreCase));
+                if (prev is not null)
+                {
+                    CmbLogFiles.SelectedItem = prev;
+                    return;
+                }
             }
 
             // 默认选中当前活跃日志
@@ -151,13 +276,15 @@ public partial class LogViewerPage : UserControl
 
     private async void LoadLogFile(string path)
     {
-        LogFileContent.Items.Clear();
+        // 旧内容留到新数据就绪才撤：await 之前先置空，切过滤档/搜索时会闪空。
+        // 只让最后一次加载落地：期间用户切走时 IsCurrent(gen) 为假，旧内容原样保留。
         int gen = _vm.BeginLoad();   // 连续切换文件/筛选档时，只让最后一次加载落地
         try
         {
             if (!File.Exists(path))
             {
                 LogFileStatus.Text = "文件不存在";
+                LogFileContent.ItemsSource = null;
                 return;
             }
 
@@ -166,32 +293,24 @@ public partial class LogViewerPage : UserControl
             LogFileStatus.Text = $"{path} | 正在读取…";
             var parsed = await LogViewerViewModel.ReadAsync(path, _vm.Filter, _vm.Search);
             if (!_vm.IsCurrent(gen)) return;   // 期间用户已切到别的文件
+            LogFileContent.ItemsSource = null;
             long skip = Math.Max(0, parsed.TotalLines - LogViewerViewModel.MaxLoadedLines);
 
-            foreach (var it in parsed.Items)
-            {
-                TextBlock tb;
-                if (!it.Plain)
-                {
-                    tb = LogFormat.BuildLine(it.Time!, it.Tag, it.Body, it.Level);
-                }
-                else
-                {
-                    tb = new TextBlock { TextWrapping = TextWrapping.Wrap, LineHeight = 18 };
-                    tb.Inlines.Add(new Run(it.Body) { Foreground = LogFormat.LevelBrush(it.Level) });
-                }
-                LogFileContent.Items.Add(tb);
-            }
+            // 只交数据：行控件由 ItemTemplate 在虚拟化实现可见行时按需生成。
+            LogFileContent.ItemsSource = parsed.Items;
 
             int totalCount = parsed.Total;
             int shown = parsed.Items.Count;
             LogFileStatus.Text = skip > 0
-                ? $"{path} | 末尾 {totalCount}/{parsed.TotalLines} 条日志（大文件仅载入末尾 {LogViewerViewModel.MaxLoadedLines} 行）"
+                ? $"{path} | 末尾 {shown}/{totalCount} 条日志（过滤后），文件共 {parsed.TotalLines} 行"
                 : $"{path} | {shown}/{totalCount} 条日志";
         }
         catch (Exception ex)
         {
+            // W9：期间用户已切到别的文件时，别清空新文件的内容（与成功路径同一 IsCurrent 守卫）。
+            if (!_vm.IsCurrent(gen)) return;
             LogFileStatus.Text = $"读取失败：{ex.Message}";
+            LogFileContent.ItemsSource = null;
         }
     }
 

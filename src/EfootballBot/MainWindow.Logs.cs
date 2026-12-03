@@ -26,17 +26,30 @@ public partial class MainWindow
     // ---------------- 日志 / 统计 ----------------
 
     // 代码颜色改为运行时从 Application 资源读取（跟随主题）
-    private static Brush BrushOk => (Brush)Application.Current.Resources["Success"];
-    private static Brush BrushBad => (Brush)Application.Current.Resources["Danger"];
-    private static Brush BrushIdle => (Brush)Application.Current.Resources["EnvDotIdle"];
-    private static Brush BrushWarn => (Brush)Application.Current.Resources["Warning"];
-    private static Brush BrushLogInfo => (Brush)Application.Current.Resources["LogInfo"];
+    // #1 同款写法（见 Core/UI/LogFormat.cs）：Application 未建好或 key 缺失时回落到同色系统画笔，
+    // 绝不抛 NullReferenceException / KeyNotFoundException（单测与早期调用无 Application）。
+    private static Brush ResourceBrush(string key, Brush fallback)
+        => Application.Current?.TryFindResource(key) as Brush ?? fallback;
+    private static Brush BrushOk => ResourceBrush("Success", Brushes.MediumSeaGreen);
+    private static Brush BrushBad => ResourceBrush("Danger", Brushes.Red);
+    private static Brush BrushIdle => ResourceBrush("EnvDotIdle", Brushes.Gray);
+    private static Brush BrushWarn => ResourceBrush("Warning", Brushes.Orange);
+    private static Brush BrushLogInfo => ResourceBrush("LogInfo", Brushes.WhiteSmoke);
     // 日志分段配色（跟随主题，保证浅色与深色主题下都清晰可读）
-    private static Brush BrushLogTime => (Brush)Application.Current.Resources["LogTime"];
+    private static Brush BrushLogTime => ResourceBrush("LogTime", Brushes.SlateGray);
     // 模块前缀（[我的联赛] / [启动]）用次级灰：它是每行都一样的常量，不该跟正文抢注意力
-    private static Brush BrushLogTag => (Brush)Application.Current.Resources["TextMuted"];
+    private static Brush BrushLogTag => ResourceBrush("TextMuted", Brushes.Gray);
 
     private ScrollViewer? _logScrollViewer;
+
+    // 模板重建会换掉 LogList 里面的 ScrollViewer，??= 永不刷新会让旧实例残值一直用下去
+    // （IsScrollAtBottom 读旧偏移、ScrollToEnd 滚旧实例），每次用之前复核 IsLoaded，失效就重新查找。
+    private ScrollViewer? GetLogScrollViewer()
+    {
+        if (_logScrollViewer is not { IsLoaded: true })
+            _logScrollViewer = FindVisualChild<ScrollViewer>(LogList);
+        return _logScrollViewer;
+    }
     private int _copyLogBadgeSeq;
 
     // 日志行排版与过滤的实现在 Core/UI/LogFormat（历史日志页拆出去后两处共用）。
@@ -72,20 +85,22 @@ public partial class MainWindow
 
     private bool IsScrollAtBottom()
     {
-        _logScrollViewer ??= FindVisualChild<ScrollViewer>(LogList);
+        _logScrollViewer = GetLogScrollViewer();
         if (_logScrollViewer is null) return true;
+        // 跟随判定阈值与 ScrollViewerHelper.NearBottomThreshold 同源（40px）：
+        // 原 24px 与 helper 的 40px 打架，上翻 24–40px 区间新行会把人拽回底部。
         return _logScrollViewer.ScrollableHeight <= 1
-            || _logScrollViewer.VerticalOffset >= _logScrollViewer.ScrollableHeight - 24;
+            || _logScrollViewer.VerticalOffset >= _logScrollViewer.ScrollableHeight - ScrollViewerHelper.NearBottomThreshold;
     }
 
     private void ScrollLogsToBottom()
     {
-        _logScrollViewer ??= FindVisualChild<ScrollViewer>(LogList);
+        _logScrollViewer = GetLogScrollViewer();
         _logScrollViewer?.ScrollToEnd();
         Dispatcher.BeginInvoke(global::System.Windows.Threading.DispatcherPriority.Background, new Action(() =>
         {
             if (!_logFollowTail || LogList is null || !LogList.IsVisible) return;
-            _logScrollViewer ??= FindVisualChild<ScrollViewer>(LogList);
+            _logScrollViewer = GetLogScrollViewer();
             _logScrollViewer?.ScrollToEnd();
         }));
     }
@@ -245,7 +260,10 @@ public partial class MainWindow
 
     private string _logMergeKey = "";
     private int _logMergeCount;
-    private DateTime _logMergeAt = DateTime.MinValue;
+    // 上一合并行自带的时间戳（从行前缀 [HH:mm:ss] 解析，当日日期；无前缀/解析失败为 null）。
+    // 合并窗口按它算，不按 DateTime.Now：切过滤档/搜索重放缓存时，旧行若按 Now 算会把
+    // 跨时间相同行误并成一行。
+    private DateTime? _logMergeTime;
     private TextBlock? _logMergeBlock;
     private Run? _logMergeTimeRun;
     private Run? _logMergeCountRun;
@@ -258,6 +276,7 @@ public partial class MainWindow
         _logMergeBlock = null;
         _logMergeKey = "";
         _logMergeCount = 0;
+        _logMergeTime = null;
     }
 
     private void TrimLogItems(int limit)
@@ -286,11 +305,18 @@ public partial class MainWindow
 
         if (e.ExtentHeightChange > 0 && _logFollowTail)
         {
-            _logScrollViewer ??= FindVisualChild<ScrollViewer>(LogList);
-            _logScrollViewer?.ScrollToEnd();
+            // H5：动效开时不动，等 ScrollViewerHelper 的平滑滚动；减弱动态时才瞬时到底。
+            // 否则平滑滚动起播时起点已等于终点、直接 return，等于没生效。
+            if (!MotionGate.AnimationsEnabled)
+            {
+                _logScrollViewer = GetLogScrollViewer();
+                _logScrollViewer?.ScrollToEnd();
+            }
         }
-        else if (e.ExtentHeightChange == 0 && e.VerticalChange < 0)
+        else if (e.ExtentHeightChange == 0 && e.VerticalChange < 0 && !IsScrollAtBottom())
         {
+            // W5：只在真的离开近底区（40px）时才断开跟随——视口变大导致偏移被钳制回落、
+            // 或只上滚 1px（仍在近底区内）都不该静默断开跟随。
             _logFollowTail = false;
         }
         else if (e.VerticalChange > 0 && IsScrollAtBottom())
@@ -317,27 +343,61 @@ public partial class MainWindow
         UpdateLogJumpBadge();
     }
 
+    // W7：主题切换后运行日志行的颜色不跟随（AppendLogItem 建行时捕获了当时的画笔实例）。
+    // 首次写日志时一次性挂上 ThemeManager.ThemeApplied，用既有的 RebuildLiveLogList 从回放缓存
+    // 重渲（≤300 行，只在用户切主题时跑一次）；未读数原样保留，阅读位置不被打断。
+    private bool _logThemeRefreshHooked;
+
+    private void EnsureLogThemeRefreshHooked()
+    {
+        if (_logThemeRefreshHooked) return;
+        _logThemeRefreshHooked = true;
+        ThemeManager.ThemeApplied += OnThemeAppliedRefreshLiveLogs;
+    }
+
+    private void OnThemeAppliedRefreshLiveLogs()
+    {
+        if (LogList is null || !IsLoaded) return;
+        int unread = _logUnread;
+        RebuildLiveLogList();
+        _logUnread = unread;
+        UpdateLogJumpBadge();
+    }
+
     private void AppendLogItem(string msg, LogLevel lv)
     {
+        EnsureLogThemeRefreshHooked();
         bool autoScroll = _logFollowTail;
         var m = LogPrefixRegex.Match(msg);
         string time = m.Success ? m.Groups["t"].Value : DateTime.Now.ToString("HH:mm:ss");
         string tag = m.Success ? m.Groups["tag"].Value : "";
         string body = m.Success ? m.Groups["rest"].Value : msg;
+        // 行自带的时间戳（前缀 [HH:mm:ss]，当日日期）；无前缀或解析失败时为 null，不参与合并。
+        DateTime? rowTime = m.Success && TimeSpan.TryParse(m.Groups["t"].Value, out var ts)
+            ? DateTime.Today.Add(ts)
+            : null;
 
         // 与上一条同级别、同文案、且在合并窗口内 → 只累加计数，不新增行
         if (_logMergeBlock is not null
             && _logMergeKey == $"{lv}|{tag}|{body}"
-            && (DateTime.Now - _logMergeAt).TotalSeconds <= LogMergeWindowSeconds
+            && rowTime.HasValue && _logMergeTime.HasValue
+            && (rowTime.Value - _logMergeTime.Value).TotalSeconds is >= 0 and <= LogMergeWindowSeconds
             && LogList.Items.Contains(_logMergeBlock))
         {
-            _logMergeAt = DateTime.Now;
+            _logMergeTime = rowTime.Value;
             _logMergeCount++;
             if (_logMergeTimeRun is not null) _logMergeTimeRun.Text = $"{time} ";
             if (_logMergeCountRun is not null) _logMergeCountRun.Text = $"  ×{_logMergeCount}";
             _logMergeBlock.ToolTip =
                 $"同一提示在 {LogMergeWindowSeconds} 秒内出现了 {_logMergeCount} 次，已折叠成一行；完整时间序列见日志文件。";
-            if (!autoScroll)
+            if (autoScroll)
+            {
+                // 合并行只改文案、不新增项：CollectionChanged 不触发，平滑跟进收不到通知；
+                // 文案换行撑高 extent 后视图会差一行，直到下一条新行才追上。这里补一次跟进
+                // （extent 没变时内部直接返回，不起动画）。
+                ScrollViewerHelper.RequestLogFollow(LogList);
+            }
+            else
             {
                 _logUnread++;
                 UpdateLogJumpBadge();
@@ -361,11 +421,16 @@ public partial class MainWindow
         tb.Inlines.Add(countRun);
 
         LogList.Items.Add(tb);
-        TrimLogItems(autoScroll ? LogPanelMaxItems : LogPanelMaxItems * 2);
+        // W4：上翻阅读时暂停顶部裁剪——每来一条新日志就从顶删一行，VerticalOffset 数值不变、
+        // 可视内容随之上移约一行高，正在读的那行会被一行行顶走。回到跟随时 BtnLogJump_Click
+        // 已一次性 TrimLogItems(LogPanelMaxItems)，这里不再裁剪。
+        if (autoScroll) TrimLogItems(LogPanelMaxItems);
         UpdateLogEmptyHint();
         if (autoScroll)
         {
-            ScrollLogsToBottom();
+            // H5：动效开时不瞬时 ScrollToEnd，由 ScrollViewerHelper 平滑跟到底
+            // （新行到达时它已在 Background 优先级排好队）；减弱动态时保持原样瞬时到底。
+            if (!MotionGate.AnimationsEnabled) ScrollLogsToBottom();
         }
         else
         {
@@ -375,7 +440,7 @@ public partial class MainWindow
 
         _logMergeKey = $"{lv}|{tag}|{body}";
         _logMergeCount = 1;
-        _logMergeAt = DateTime.Now;
+        _logMergeTime = rowTime;
         _logMergeBlock = tb;
         _logMergeTimeRun = timeRun;
         _logMergeCountRun = countRun;
@@ -422,6 +487,29 @@ public partial class MainWindow
         if (!IsLoaded) return;
         _liveLogSearch = TxtLiveLogSearch.Text.Trim();
         TxtLiveLogSearchHint.Visibility = TxtLiveLogSearch.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        StartLiveLogSearchDebounce();
+    }
+
+    // 实时日志搜索防抖：每键只重启 150ms 计时器，停稳后才全量 RebuildLiveLogList；
+    // 与 SettingsSearch 的搜索防抖同款写法。
+    private System.Windows.Threading.DispatcherTimer? _liveLogSearchDebounce;
+
+    private void StartLiveLogSearchDebounce()
+    {
+        _liveLogSearchDebounce ??= new System.Windows.Threading.DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(150),
+        };
+        _liveLogSearchDebounce.Stop();
+        _liveLogSearchDebounce.Tick -= OnLiveLogSearchDebounceTick;
+        _liveLogSearchDebounce.Tick += OnLiveLogSearchDebounceTick;
+        _liveLogSearchDebounce.Start();
+    }
+
+    private void OnLiveLogSearchDebounceTick(object? sender, EventArgs e)
+    {
+        _liveLogSearchDebounce?.Stop();
+        if (!IsLoaded) return;
         RebuildLiveLogList();
     }
 

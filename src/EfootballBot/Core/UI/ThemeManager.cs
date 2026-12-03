@@ -8,12 +8,13 @@ using Wpf.Ui.Controls;
 namespace EfootballBot.Core.UI;
 
 /// <summary>
-/// 主题切换管理：5 套暗黑毛玻璃配色 × 2 种外观世界（默认 Liquid Glass 黑玻璃 / Windows 11 云母）。
+/// 主题切换管理：6 套暗黑毛玻璃配色 × 2 种外观世界（默认 Liquid Glass 黑玻璃 / Windows 11 云母）。
 /// 1. Obsidian（黑曜极夜 · 默认）
 /// 2. Silver（霜银流光）
 /// 3. Violet（玄夜幻紫）
 /// 4. Emerald（翡翠绿茵）
 /// 5. Crimson（绯焰流火）
+/// 6. Sky（天蓝晴空 · 浅蓝主题，曲线与示意图同色）
 /// </summary>
 public static class ThemeManager
 {
@@ -22,8 +23,9 @@ public static class ThemeManager
     public const string Violet = "Violet";
     public const string Emerald = "Emerald";
     public const string Crimson = "Crimson";
+    public const string Sky = "Sky";
 
-    public static readonly string[] All = [Obsidian, Silver, Violet, Emerald, Crimson];
+    public static readonly string[] All = [Obsidian, Silver, Violet, Emerald, Crimson, Sky];
 
     /// <summary>视觉世界：Liquid Glass（默认，近纯黑毛玻璃 + 玻璃渐变卡片 + 抖色噪点）。</summary>
     public const string WorldGlass = "Glass";
@@ -31,9 +33,7 @@ public static class ThemeManager
     public const string WorldFluent = "Fluent";
     public static readonly string[] Worlds = [WorldGlass, WorldFluent];
 
-#if DEBUG
     private static bool _validated;
-#endif
     private static bool _wpfUiDarkApplied;
     private static string _activeTheme = Obsidian;
     public static string ActiveTheme => _activeTheme;
@@ -57,6 +57,7 @@ public static class ThemeManager
         Violet => "玄夜幻紫",
         Emerald => "翡翠绿茵",
         Crimson => "绯焰流火",
+        Sky => "天蓝晴空",
         _ => "黑曜极夜",
     };
 
@@ -80,8 +81,43 @@ public static class ThemeManager
 
     public static string NormalizeWorld(string? world) => IsGlassWorld(world) ? WorldGlass : WorldFluent;
 
-    /// <summary>把指定暗黑主题 + 外观世界的所有 Token 颜色写入 Application.Current.Resources。</summary>
+    /// <summary>
+    /// 主题重写完成后的回调（主题, 世界）：MainWindow 接线后用它重跑
+    /// HighlightThemeCard/HighlightWorldCard。v1.1.5.11 起 ApplyTheme 全同步，
+    /// 回调在重写落定后立即触发；调用方随后也会再跑一次高亮（幂等）。
+    /// </summary>
+    internal static Action<string, string>? DeferredApplyCompleted { get; set; }
+
+    /// <summary>
+    /// 主题 token 落定后触发（同步与延迟淡入两条路径都汇到 ApplyThemeCore，落点唯一）：
+    /// 代码侧捕获了旧画笔实例的行（网络延迟圆点、运行日志行、历史日志已渲染行）用它重算/重渲，
+    /// 否则已物化行保持旧主题色、新行用新色，同屏混色。订阅方只做轻量重算/重渲，不做全量重建。
+    /// </summary>
+    public static event Action? ThemeApplied;
+
+    /// <summary>
+    /// 主题切换（v1.1.5.11 起全部直达）：点主题卡/世界卡、保存、取消都同步重写，
+    /// 不播淡入淡出。O1 的 120ms 淡出 + 180ms 淡入已删（用户嫌慢，连点还排队）。
+    /// 调用方随后即调 ApplyWindowAppearance 贴窗口材质。
+    /// </summary>
     public static void ApplyTheme(string? themeName, string? world = null)
+    {
+        var normalized = NormalizeTheme(themeName);
+        var worldNorm = NormalizeWorld(world);
+        ApplyThemeCore(normalized, worldNorm);
+        try { DeferredApplyCompleted?.Invoke(normalized, worldNorm); } catch { /* 高亮重跑失败不影响切换 */ }
+    }
+
+    /// <summary>窗口底色玻璃不透明度（与 ApplyWindowBackdrop 同一套算式，抽出来共用）。</summary>
+    private static byte ShellAlpha(string? world)
+    {
+        int a = IsGlassWorld(world) ? (_activeTheme == Obsidian ? 0x84 : 0x92) : 0xF2;
+        if (IsGlassWorld(world)) a = Math.Clamp(a + (_glassTint - 50) * 2 / 5, 0x60, 0xE6);
+        return (byte)a;
+    }
+
+    /// <summary>把指定暗黑主题 + 外观世界的所有 Token 颜色写入 Application.Current.Resources。</summary>
+    private static void ApplyThemeCore(string? themeName, string? world = null)
     {
         bool glass = IsGlassWorld(world);
         _activeWorld = NormalizeWorld(world);
@@ -90,24 +126,28 @@ public static class ThemeManager
         var source = ThemePalette.For(normalized, world);
 
         // 对齐同层轨道 token，避免滚动条/页签轨道与栏底出现色差接缝。
+        // NavSectionBg 不再强制写成 TrackBg：palette（#33FFFFFF）与 Tokens.xaml 的值
+        // 原来被这行静默覆盖、永远不生效；删掉覆盖后以 palette 为准（全文搜过，
+        // 目前没有任何 XAML 引用 NavSectionBg，Tokens.xaml 侧无需改动）。
         var colors = new Dictionary<string, string>(source, StringComparer.Ordinal);
-        foreach (var key in new[] { "NavSectionBg", "TrackBg", "TabTrackBg" })
+        foreach (var key in new[] { "TrackBg", "TabTrackBg" })
             colors[key] = colors["TrackBg"];
 
-#if DEBUG
-        if (!_validated && ThemePalette.Validate() is { Length: > 0 } problems)
+        if (!_validated)
         {
             _validated = true;
-            var msg = "主题 Token 不完整：" + string.Join("；", problems);
-            global::System.Diagnostics.Debug.WriteLine(msg);
-            try
+            if (ThemePalette.Validate() is { Length: > 0 } problems)
             {
-                global::EfootballBot.Core.Logging.FileLogger.Instance
-                    .Write(msg, global::EfootballBot.Core.LogLevel.Warn);
+                var msg = "主题 Token 不完整：" + string.Join("；", problems);
+                global::System.Diagnostics.Debug.WriteLine(msg);
+                try
+                {
+                    global::EfootballBot.Core.Logging.FileLogger.Instance
+                        .Write(msg, global::EfootballBot.Core.LogLevel.Warn);
+                }
+                catch { /* 日志未初始化：忽略 */ }
             }
-            catch { /* 日志未初始化：忽略 */ }
         }
-#endif
 
         var app = Application.Current.Resources;
         foreach (var (key, hex) in colors)
@@ -164,6 +204,10 @@ public static class ThemeManager
                 // 主题服务尚未初始化时忽略：自定义 Token 仍然生效
             }
         }
+
+        // W7：token 已全部落定，通知代码侧捕获了旧画笔实例的行重算/重渲。
+        // 订阅方失败不影响主题落定。
+        try { ThemeApplied?.Invoke(); } catch { /* 行重刷失败不影响主题落定 */ }
     }
 
     /// <summary>
@@ -342,12 +386,7 @@ public static class ThemeManager
         else if (!IsGlassWorld(world) && want == WindowBackdropType.Acrylic)
             want = WindowBackdropType.Mica;
 
-        int baseShellAlpha = IsGlassWorld(world)
-            ? (_activeTheme == Obsidian ? 0x84 : 0x92)
-            : 0xF2;
-        if (IsGlassWorld(world))
-            baseShellAlpha = Math.Clamp(baseShellAlpha + (_glassTint - 50) * 2 / 5, 0x60, 0xE6);
-        byte shellAlpha = (byte)baseShellAlpha;
+        byte shellAlpha = ShellAlpha(world);
 
         try
         {

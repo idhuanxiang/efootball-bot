@@ -1,6 +1,7 @@
 using System.IO;
 using System.Windows;
 using System.Windows.Threading;
+using EfootballBot.Core.UI;
 
 namespace EfootballBot.Views;
 
@@ -18,6 +19,9 @@ public partial class StartConfirmDialog : Window
     {
         InitializeComponent();
         ApplyShellBackdrop(); // 跟随本体外观世界：Glass=毛玻璃薄透 / Fluent=云母薄透
+        // H1 入场动画：只动 Shell 的 Opacity/RenderTransform，与下面的倒计时计时器
+        // 无共享状态，不阻塞、不延迟、不重置倒计时。
+        Loaded += (_, _) => DialogTransition.PlayEnter(Shell);
         // 取消或点标题栏 X 关闭时也要停表，避免 timer 持有已关闭 Window 继续 tick 5 秒
         Closed += (_, _) => _countdown.Stop();
         if (AlreadyRead())
@@ -52,14 +56,28 @@ public partial class StartConfirmDialog : Window
     private void OnOk(object sender, RoutedEventArgs e)
     {
         MarkRead();
-        DialogResult = true;
-        Close();
+        CloseWithResult(true);
     }
 
-    private void OnCancel(object sender, RoutedEventArgs e)
+    private void OnCancel(object sender, RoutedEventArgs e) => CloseWithResult(false);
+
+    /// <summary>
+    /// H1：先播 100ms 淡出再真正关闭。DialogResult 一设即关窗，所以结果先存
+    /// 字段，淡出播完才设；ShowDialog() 的返回值不变。倒计时计时器不受影响：
+    /// 退场动画只动 Shell 的透明度，Closed 触发时原有停表逻辑照常执行。
+    /// </summary>
+    private bool _pendingResult;
+
+    private void CloseWithResult(bool result)
     {
-        DialogResult = false;
-        Close();
+        _pendingResult = result;
+        DialogTransition.PlayExit(this, Shell, FinishClose);
+    }
+
+    private void FinishClose()
+    {
+        try { DialogResult = _pendingResult; }
+        catch (InvalidOperationException) { Close(); } // 退场 100ms 内窗口已被关掉（如 Alt+F4）：直接关即可
     }
 
     /// <summary>

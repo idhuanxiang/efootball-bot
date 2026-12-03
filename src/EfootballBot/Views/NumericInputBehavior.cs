@@ -5,6 +5,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using System.Windows.Threading;
+using EfootballBot.Core.UI;
 
 namespace EfootballBot.Views;
 
@@ -149,7 +150,7 @@ public static class NumericInputBehavior
             var label = new TextBlock
             {
                 Text = "仅支持输入数字",
-                FontSize = 11.5,
+                FontSize = Typography.Size11_5,
                 FontWeight = FontWeights.SemiBold,
                 VerticalAlignment = VerticalAlignment.Center
             };

@@ -35,10 +35,14 @@ internal static class MatchShared
             memory.SawWithin(MatchScreen.LeaguePage, TimeSpan.FromMinutes(3), now);
         bool postMatchChain = memory.SawWithin(MatchScreen.FullTime, TimeSpan.FromMinutes(2), now);
         var grace = postMatchChain ? TimeSpan.FromSeconds(90) : TimeSpan.FromSeconds(30);
+        bool firstTitleFrame = titleSince is null;
         titleSince ??= now;
         if (recentFlow && now - titleSince.Value < grace)
         {
-            log($"[{module}] eFootball 标志帧（疑似比赛加载/赛后过场画面），暂不按 X，继续观察", LogLevel.Info);
+            // 只在首次进入标题画面宽限时记一条：调用方在非 X 动作时清 titleSince，
+            // 其余轮次不再重复记（一次过场约 2 秒一轮，最长 90 秒会刷几十条）。
+            if (firstTitleFrame)
+                log($"[{module}] eFootball 标志帧（疑似比赛加载/赛后过场画面），暂不按 X，继续观察", LogLevel.Info);
             return true;
         }
         return false;

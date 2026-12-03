@@ -22,7 +22,7 @@ body{padding-bottom:calc(84px + env(safe-area-inset-bottom))}
   background:rgba(108,118,134,.14);border:1px solid rgba(108,118,134,.28);color:var(--tx2)}
 .pill i{width:6px;height:6px;border-radius:50%;background:currentColor}
 .pill[data-state="run"]{background:rgba(15,169,104,.12);border-color:rgba(15,169,104,.3);color:var(--glow)}
-.pill[data-state="run"] i{animation:pulse 1.9s ease-out infinite}
+.pill[data-state="run"] i.pulse-once{animation:pulse 1.9s ease-out 2}
 .pill[data-state="pause"]{background:rgba(242,177,62,.12);border-color:rgba(242,177,62,.32);color:var(--warn)}
 .pill[data-state="stop"]{color:var(--tx2)}
 @keyframes pulse{0%{box-shadow:0 0 0 0 rgba(53,211,146,.5)}70%{box-shadow:0 0 0 6px rgba(53,211,146,0)}100%{box-shadow:0 0 0 0 rgba(53,211,146,0)}}
@@ -99,7 +99,7 @@ footer{position:fixed;left:0;right:0;bottom:0;z-index:10;display:grid;
   backdrop-filter:blur(16px);border-top:1px solid var(--line)}
 button{height:44px;border-radius:12px;border:1px solid var(--line2);background:#1A212B;
   color:var(--tx);font-size:13.5px;font-weight:600;font-family:inherit;letter-spacing:.02em;
-  transition:transform .12s ease,background .15s ease,border-color .15s ease,opacity .15s ease}
+  transition:transform .15s ease,background .15s ease,border-color .15s ease,opacity .15s ease}
 button:active{transform:scale(.97)}
 button:disabled{opacity:.35}
 button.primary{background:var(--accent);border-color:var(--accent);color:#06120C;
@@ -110,6 +110,9 @@ button.danger{color:#F2A0A3;border-color:rgba(229,72,77,.4);background:rgba(229,
 .toast{position:fixed;left:50%;bottom:calc(96px + env(safe-area-inset-bottom));transform:translate(-50%,8px);
   padding:9px 14px;border-radius:10px;font-size:12.5px;background:rgba(24,32,42,.96);
   border:1px solid var(--line2);color:var(--tx);opacity:0;pointer-events:none;
-  transition:opacity .18s ease,transform .18s ease;z-index:20}
+  transition:opacity .15s ease,transform .15s ease;z-index:20}
 .toast.on{opacity:1;transform:translate(-50%,0)}
 .toast.bad{border-color:rgba(229,72,77,.5);color:#F2A0A3}
+
+/* H9/O7 对应：系统要求减弱动态时关掉全部动效（脉冲与过渡） */
+@media (prefers-reduced-motion: reduce){*,*::before,*::after{animation:none !important;transition:none !important}}

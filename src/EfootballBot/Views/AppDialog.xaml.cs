@@ -15,13 +15,13 @@ public partial class AppDialog : Window
     {
         InitializeComponent();
         ApplyShellBackdrop();
+        Loaded += (_, _) => DialogTransition.PlayEnter(Shell);
         PreviewKeyDown += (_, e) =>
         {
             if (e.Key == Key.Escape)
             {
                 e.Handled = true;
-                DialogResult = false;
-                Close();
+                CloseWithResult(false);
             }
         };
     }
@@ -70,7 +70,12 @@ public partial class AppDialog : Window
         dlg.TxtTitle.Text = title;
         dlg.TxtMessage.Text = message;
         dlg.OkBtn.Content = okText;
-        dlg.OkBtn.IsDefault = !danger;
+        // Enter = 确认（含危险确认框）：以前这里是 IsDefault = !danger，危险框按 Enter
+        // 毫无反应。查过注释与提交历史，!danger 没有任何防误触的设计说明（随初始
+        // 导入进来，无注释无提交说明）；同类弹窗 NotePromptWindow / StartConfirmDialog
+        // 一律默认 Enter 确认，危险操作本身已有红色按钮与二次确认。Esc 仍由构造器
+        // 里的 PreviewKeyDown 接管（= 取消），这里不动。
+        dlg.OkBtn.IsDefault = true;
 
         if (!string.IsNullOrEmpty(cancelText))
         {
@@ -126,15 +131,25 @@ public partial class AppDialog : Window
         }
     }
 
-    private void OnOk(object sender, RoutedEventArgs e)
+    private void OnOk(object sender, RoutedEventArgs e) => CloseWithResult(true);
+
+    private void OnCancel(object sender, RoutedEventArgs e) => CloseWithResult(false);
+
+    /// <summary>
+    /// H1：先播 100ms 淡出再真正关闭。DialogResult 一设即关窗，所以结果先存
+    /// 字段，淡出播完才设；ShowDialog() 的返回值不变。
+    /// </summary>
+    private bool _pendingResult;
+
+    private void CloseWithResult(bool result)
     {
-        DialogResult = true;
-        Close();
+        _pendingResult = result;
+        DialogTransition.PlayExit(this, Shell, FinishClose);
     }
 
-    private void OnCancel(object sender, RoutedEventArgs e)
+    private void FinishClose()
     {
-        DialogResult = false;
-        Close();
+        try { DialogResult = _pendingResult; }
+        catch (InvalidOperationException) { Close(); } // 退场 100ms 内窗口已被关掉（如 Alt+F4）：直接关即可
     }
 }

@@ -78,7 +78,7 @@ public partial class MainWindow
         // 全权接管（v3.3.0）：暂停=纯场景暂停并清空手柄输出。真实手柄挂机期间本就处于
         // 禁用让位态，拿去玩其他游戏请先停止挂机（停止即自动恢复）。
         if (next)
-            AppendLog("[暂停] 已暂停观察与操作并清空手柄输出（真实手柄仍处让位态，需先停止挂机才能自用）。", LogLevel.Success);
+            AppendLog("[暂停] 按键已停，手柄输出已清空（真实手柄仍处让位态，停止挂机后恢复）", LogLevel.Success);
         else
             AppendLog("[继续] 已恢复挂机执行。", LogLevel.Info);
     }
@@ -218,7 +218,7 @@ public partial class MainWindow
         AppendLog($"[设置] 全局热键：{(_cfg.Hotkey.Enabled ? "已启用" : "已禁用")}", LogLevel.Info);
         if (_workerHost is { ScenarioRunning: true })
         {
-            if (_cfg.Hotkey.Enabled) ReregisterIfRunning("热键");
+            if (_cfg.Hotkey.Enabled) ReregisterIfRunning("全局");
             else _hotkey.Unregister();
         }
         RefreshHotkeyUi();
@@ -230,13 +230,13 @@ public partial class MainWindow
         try
         {
             if (!_hotkey.Register(_cfg.Hotkey))
-                AppendLog($"[热键] {what}热键注册失败。", LogLevel.Warn);
+                AppendLog($"[热键] {what}热键注册失败（设置里）", LogLevel.Warn);
             else
                 AppendLog($"[热键] {what}热键已更新：{_cfg.Hotkey.DisplayString()}（第一次暂停，第二次终止）", LogLevel.Info);
         }
         catch (System.Exception ex)
         {
-            AppendLog($"[热键] {what}热键注册异常：{ex.Message}", LogLevel.Warn);
+            AppendLog($"[热键] {what}热键注册异常（设置里）：{ex.Message}", LogLevel.Warn);
         }
     }
 }

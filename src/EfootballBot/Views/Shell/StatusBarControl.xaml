@@ -29,12 +29,15 @@
                         AutomationProperties.Name="作息调度设置"
                         MouseLeftButtonUp="OnScheduleClick">
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                        <Ellipse x:Name="DotStatusSchedule" x:FieldModifier="internal" Width="5.5" Height="5.5" Margin="0,0,5,0"
-                                 Fill="{DynamicResource ModuleDot}" VerticalAlignment="Center"/>
-                        <TextBlock Text="作息调度" FontSize="10.5" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center"/>
+                        <!-- H4 状态点交叉淡化：后层旧色 + 前层新色，只动两层 Opacity；SetScheduleState 仍改 Fill，见 StatusBarControl.xaml.cs -->
+                        <Grid x:Name="DotStatusScheduleHost" Margin="0,0,5,0" VerticalAlignment="Center">
+                            <Ellipse x:Name="DotStatusScheduleBack" Width="5.5" Height="5.5" Opacity="0" Fill="{DynamicResource ModuleDot}"/>
+                            <Ellipse x:Name="DotStatusSchedule" x:FieldModifier="internal" Width="5.5" Height="5.5" Fill="{DynamicResource ModuleDot}" VerticalAlignment="Center"/>
+                        </Grid>
+                        <TextBlock Text="作息调度" FontSize="{StaticResource FontSize10_5}" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center"/>
                         <Border Width="1" Height="9" Margin="6,0,5,0" Background="{DynamicResource Divider}" VerticalAlignment="Center"/>
                         <TextBlock x:Name="TxtStatusSchedule" x:FieldModifier="internal" Text="未启用"
-                                   FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center"/>
+                                   FontSize="{StaticResource FontSize10_5}" FontWeight="SemiBold" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center"/>
                     </StackPanel>
                 </Border>
                 <Border Style="{StaticResource StatusPill}" VerticalAlignment="Center"
@@ -43,26 +46,39 @@
                         MouseLeftButtonUp="OnVersionClick">
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                         <TextBlock x:Name="TxtVersionChip" x:FieldModifier="internal" Text="V1.1.0"
-                                   FontFamily="{StaticResource NumberFont}" FontSize="10.5" FontWeight="SemiBold"
+                                   FontFamily="{StaticResource NumberFont}" FontSize="{StaticResource FontSize10_5}" FontWeight="SemiBold"
                                    VerticalAlignment="Center" Foreground="{DynamicResource TextPrimary}"/>
                         <Border x:Name="VersionBetaSep" x:FieldModifier="internal" Width="1" Height="9"
                                 Margin="6,0,5,0" Background="{DynamicResource Divider}" VerticalAlignment="Center"
                                 Visibility="Collapsed"/>
                         <TextBlock x:Name="TxtVersionBeta" x:FieldModifier="internal" Text="Beta"
-                                   FontSize="10" FontWeight="SemiBold" VerticalAlignment="Center"
+                                   FontSize="{StaticResource FontSize10}" FontWeight="SemiBold" VerticalAlignment="Center"
                                    Foreground="{DynamicResource AccentGlow}" Visibility="Collapsed"/>
                     </StackPanel>
                 </Border>
             </StackPanel>
+            <!-- H4 状态点交叉淡化：每点均为后层旧色 + 前层新色两层叠加，只动 Opacity；外部仍直接改 Fill，见 StatusBarControl.xaml.cs -->
             <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Cursor="Hand" Background="Transparent"
                         ToolTip="点击重新检测环境" MouseLeftButtonUp="OnEnvClick">
-                <Ellipse x:Name="SbDotPad" x:FieldModifier="internal" Width="6" Height="6" Margin="0,0,5,0" Fill="{DynamicResource ModuleDot}"/>
+                <Grid x:Name="SbDotPadHost" Margin="0,0,5,0" VerticalAlignment="Center">
+                    <Ellipse x:Name="SbDotPadBack" Width="6" Height="6" Opacity="0" Fill="{DynamicResource ModuleDot}"/>
+                    <Ellipse x:Name="SbDotPad" x:FieldModifier="internal" Width="6" Height="6" Fill="{DynamicResource ModuleDot}"/>
+                </Grid>
                 <TextBlock Text="手柄驱动" FontSize="{StaticResource FontSize11}" Margin="0,0,14,0" Foreground="{DynamicResource TextMuted}"/>
-                <Ellipse x:Name="SbDotCapture" x:FieldModifier="internal" Width="6" Height="6" Margin="0,0,5,0" Fill="{DynamicResource ModuleDot}"/>
+                <Grid x:Name="SbDotCaptureHost" Margin="0,0,5,0" VerticalAlignment="Center">
+                    <Ellipse x:Name="SbDotCaptureBack" Width="6" Height="6" Opacity="0" Fill="{DynamicResource ModuleDot}"/>
+                    <Ellipse x:Name="SbDotCapture" x:FieldModifier="internal" Width="6" Height="6" Fill="{DynamicResource ModuleDot}"/>
+                </Grid>
                 <TextBlock Text="后台捕获" FontSize="{StaticResource FontSize11}" Margin="0,0,14,0" Foreground="{DynamicResource TextMuted}"/>
-                <Ellipse x:Name="SbDotOcr" x:FieldModifier="internal" Width="6" Height="6" Margin="0,0,5,0" Fill="{DynamicResource ModuleDot}"/>
+                <Grid x:Name="SbDotOcrHost" Margin="0,0,5,0" VerticalAlignment="Center">
+                    <Ellipse x:Name="SbDotOcrBack" Width="6" Height="6" Opacity="0" Fill="{DynamicResource ModuleDot}"/>
+                    <Ellipse x:Name="SbDotOcr" x:FieldModifier="internal" Width="6" Height="6" Fill="{DynamicResource ModuleDot}"/>
+                </Grid>
                 <TextBlock Text="OCR" FontSize="{StaticResource FontSize11}" Margin="0,0,14,0" Foreground="{DynamicResource TextMuted}"/>
-                <Ellipse x:Name="SbDotGame" x:FieldModifier="internal" Width="6" Height="6" Margin="0,0,5,0" Fill="{DynamicResource ModuleDot}"/>
+                <Grid x:Name="SbDotGameHost" Margin="0,0,5,0" VerticalAlignment="Center">
+                    <Ellipse x:Name="SbDotGameBack" Width="6" Height="6" Opacity="0" Fill="{DynamicResource ModuleDot}"/>
+                    <Ellipse x:Name="SbDotGame" x:FieldModifier="internal" Width="6" Height="6" Fill="{DynamicResource ModuleDot}"/>
+                </Grid>
                 <TextBlock x:Name="TxtStatusGame" x:FieldModifier="internal" Text="游戏窗口" FontSize="{StaticResource FontSize11}" Foreground="{DynamicResource TextMuted}"/>
             </StackPanel>
         </DockPanel>

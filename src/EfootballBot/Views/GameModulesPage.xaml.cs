@@ -29,6 +29,29 @@ public partial class GameModulesPage : UserControl
 
     public GameModulesPage() => InitializeComponent();
 
+    // #20：四组开始行已抽成 ModuleStartRow；以下属性保持旧字段名，
+    // 供 MainWindow.PageForwarders 等沿用（旧字段随 XAML 里的具名控件一起消失）。
+    internal Button BtnStartMyLeague => RowMyLeague.StartButton;
+    internal Button BtnPauseMyLeague => RowMyLeague.PauseButton;
+    internal Button BtnManualMyLeague => RowMyLeague.ManualButton;
+    internal CheckBox ChkMuteMyLeague => RowMyLeague.MuteCheckBox;
+    internal TextBlock TxtHkIntlLeague => RowMyLeague.HotkeyTextBlock;
+    internal Button BtnStartWeekly => RowWeekly.StartButton;
+    internal Button BtnPauseWeekly => RowWeekly.PauseButton;
+    internal Button BtnManualWeekly => RowWeekly.ManualButton;
+    internal CheckBox ChkMuteWeekly => RowWeekly.MuteCheckBox;
+    internal TextBlock TxtHkIntlWeekly => RowWeekly.HotkeyTextBlock;
+    internal Button BtnStartAiLadder => RowAiLadder.StartButton;
+    internal Button BtnPauseAiLadder => RowAiLadder.PauseButton;
+    internal Button BtnManualAiLadder => RowAiLadder.ManualButton;
+    internal CheckBox ChkMuteAiLadder => RowAiLadder.MuteCheckBox;
+    internal TextBlock TxtHkIntlLadder => RowAiLadder.HotkeyTextBlock;
+    internal Button BtnStartStud => RowStud.StartButton;
+    internal Button BtnPauseStud => RowStud.PauseButton;
+    internal Button BtnManualStud => RowStud.ManualButton;
+    internal CheckBox ChkMuteStud => RowStud.MuteCheckBox;
+    internal TextBlock TxtHkStud => RowStud.HotkeyTextBlock;
+
     private void On_RbPreMatch_Checked(object sender, RoutedEventArgs e) => Ev_RbPreMatch_Checked?.Invoke(sender, e);
     private void On_RbMyLeague_Checked(object sender, RoutedEventArgs e) => Ev_RbMyLeague_Checked?.Invoke(sender, e);
     private void On_RbWeekly_Checked(object sender, RoutedEventArgs e) => Ev_RbWeekly_Checked?.Invoke(sender, e);

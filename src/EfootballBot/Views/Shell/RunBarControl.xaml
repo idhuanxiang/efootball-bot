@@ -4,6 +4,10 @@
              Visibility="Collapsed" Height="34"
              HorizontalAlignment="Right" VerticalAlignment="Center" Margin="12,0,12,0"
              AutomationProperties.Name="挂机运行状态">
+    <!-- H4 胶囊显隐动效：只动自身 Opacity 与 RenderTransform（出现 150ms 淡入 + 4px 下浮，消失 120ms 淡出），逻辑见 RunBarControl.xaml.cs -->
+    <UserControl.RenderTransform>
+        <TranslateTransform x:Name="RunBarSlide" Y="0"/>
+    </UserControl.RenderTransform>
     <UserControl.Resources>
         <Style x:Key="RunBarCircleBtn" TargetType="Button">
             <Setter Property="Width" Value="26"/>
@@ -76,17 +80,21 @@
             Background="{DynamicResource ControlFill}"
             BorderBrush="{DynamicResource LiquidGlassStroke}" BorderThickness="1">
         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-            <Ellipse x:Name="RunBarDot" x:FieldModifier="internal" Width="7" Height="7" Margin="0,0,7,0" Fill="{DynamicResource Success}"/>
+            <!-- H4 状态点交叉淡化：后层放旧色、前层放新色，只动两层 Opacity；外部仍直接改 RunBarDot.Fill，见 RunBarControl.xaml.cs -->
+            <Grid x:Name="RunBarDotHost" Margin="0,0,7,0" VerticalAlignment="Center">
+                <Ellipse x:Name="RunBarDotBack" Width="7" Height="7" Opacity="0" Fill="{DynamicResource Success}"/>
+                <Ellipse x:Name="RunBarDot" x:FieldModifier="internal" Width="7" Height="7" Fill="{DynamicResource Success}"/>
+            </Grid>
             <TextBlock x:Name="TxtRunBarState" x:FieldModifier="internal" FontSize="{StaticResource FontSize12}" FontWeight="SemiBold"
                        Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center"/>
-            <Border Width="1" Height="12" Background="{DynamicResource Divider}" Margin="9,0" VerticalAlignment="Center"/>
+            <Border x:Name="RunBarSepState" x:FieldModifier="internal" Width="1" Height="12" Background="{DynamicResource Divider}" Margin="9,0" VerticalAlignment="Center"/>
             <TextBlock x:Name="TxtRunBarMode" x:FieldModifier="internal" FontSize="{StaticResource FontSize12}" MaxWidth="112" TextTrimming="CharacterEllipsis"
                        VerticalAlignment="Center" Foreground="{DynamicResource TextSecondary}"/>
             <TextBlock x:Name="TxtRunBarMatches" x:FieldModifier="internal" FontSize="{StaticResource FontSize11_5}" FontFamily="{StaticResource NumberFont}"
                        Margin="8,0,0,0" VerticalAlignment="Center" Foreground="{DynamicResource TextMuted}"/>
             <TextBlock x:Name="TxtRunBarElapsed" x:FieldModifier="internal" FontSize="{StaticResource FontSize11_5}" FontFamily="{StaticResource NumberFont}"
                        Margin="7,0,0,0" VerticalAlignment="Center" Foreground="{DynamicResource TextMuted}"/>
-            <Border Width="1" Height="14" Background="{DynamicResource Divider}" Margin="10,0,6,0" VerticalAlignment="Center"/>
+            <Border x:Name="RunBarSepButtons" x:FieldModifier="internal" Width="1" Height="14" Background="{DynamicResource Divider}" Margin="10,0,6,0" VerticalAlignment="Center"/>
             <Button x:Name="BtnRunBarSwitch" x:FieldModifier="internal" Style="{StaticResource RunBarCircleBtn}"
                     AutomationProperties.Name="切换挂机模式" Margin="0,0,2,0"
                     ToolTip="切换模式：直接切到另一个挂机模式（先停当前再启动目标，不二次确认）"

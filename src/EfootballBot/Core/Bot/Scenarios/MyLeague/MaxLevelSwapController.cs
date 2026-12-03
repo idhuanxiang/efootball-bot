@@ -246,7 +246,7 @@ public sealed class MaxLevelSwapController
                             data.SaveTo(fs);
                         }
                     }
-                    log($"[我的联赛] 已存实机帧：{file}", LogLevel.Info);
+                    log($"[换人巡检] 已存实机帧：{file}", LogLevel.Info);
                 }
                 catch { }
             });
@@ -422,7 +422,7 @@ public sealed class MaxLevelSwapController
                     _stall = 0;
                     if (_pos >= CursorMoves.Length)
                     {
-                        log($"[我的联赛] 首发巡检完成：满级 {_maxed} 名，换人 {_swapped} 名", LogLevel.Success);
+                        log($"[我的联赛] 首发巡检完成（逐位巡检）：满级 {_maxed} 名，换人 {_swapped} 名", LogLevel.Success);
                         _phase = Phase.Done;
                         await pad.Back();
                         return 1200;
@@ -787,7 +787,7 @@ public sealed class MaxLevelSwapController
                             await pad.Dpad(PadDir.Up);
                             await Task.Delay(250, ct);
                         }
-                        log("[我的联赛] 退出确认弹窗：按 A 确认", LogLevel.Info);
+                        log("[我的联赛] 退出确认弹窗：按 A 确认（巡检中）", LogLevel.Info);
                         await pad.Confirm();
                         _exitUsedA = true;
                         return 1300;
@@ -892,7 +892,7 @@ public sealed class MaxLevelSwapController
                 _phase = _pos > lastPos ? Phase.Done : Phase.Inspect;
                 if (_phase == Phase.Done)
                 {
-                    log($"[我的联赛] 首发巡检完成：满级 {_maxed} 名，换人 {_swapped} 名", LogLevel.Success);
+                    log($"[我的联赛] 首发巡检完成（换人后回绕）：满级 {_maxed} 名，换人 {_swapped} 名", LogLevel.Success);
                     await pad.Back();
                     return 1200;
                 }
@@ -924,7 +924,7 @@ public sealed class MaxLevelSwapController
                             await pad.Dpad(PadDir.Up);
                             await Task.Delay(250, ct);
                         }
-                        log("[我的联赛] 退出确认弹窗：按 A 确认", LogLevel.Info);
+                        log("[我的联赛] 退出确认弹窗：按 A 确认（收尾）", LogLevel.Info);
                         await pad.Confirm();
                         return 1300;
                     }

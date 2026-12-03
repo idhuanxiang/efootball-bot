@@ -57,8 +57,8 @@
                            Margin="0,0,0,8" Visibility="Collapsed"/>
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
                     <Button x:Name="OkBtn" Content="确定" Style="{StaticResource PrimaryBtn}"
-                            Width="96" Margin="0,0,10,0" Click="OnOk"/>
-                    <Button Content="取消" Style="{StaticResource GhostBtn}" Width="96" Click="OnCancel"/>
+                            Width="96" Margin="0,0,10,0" Click="OnOk" IsDefault="True"/>
+                    <Button Content="取消" Style="{StaticResource GhostBtn}" Width="96" Click="OnCancel" IsCancel="True"/>
                 </StackPanel>
             </StackPanel>
         </StackPanel>

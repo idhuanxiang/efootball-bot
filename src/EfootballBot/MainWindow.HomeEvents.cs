@@ -36,9 +36,16 @@ public partial class MainWindow
         catch { /* 事件板失败不影响挂机 */ }
     }
 
+    private HomeEvent[]? _lastRenderedHomeEvents;
+
     private void RefreshHomeEvents()
     {
         if (HomeEventList is null) return;
+        // 未变不重建：每次进首页 OnEnter 都会调一次（切页淡入窗口内）；事件没变时
+        // 重建 8 行 DockPanel + TextBlock 纯属白耗 UI 线程。HomeEvent 是 record，
+        // SequenceEqual 按值比对，新增/淘汰旧事件都会命中变化。
+        if (_lastRenderedHomeEvents is not null && _lastRenderedHomeEvents.SequenceEqual(_homeVm.Events)) return;
+        _lastRenderedHomeEvents = _homeVm.Events.ToArray();
         HomeEventList.Children.Clear();
 
         if (_homeVm.Events.Count == 0)
@@ -60,7 +67,7 @@ public partial class MainWindow
                 Width = 46,
                 FontSize = Typography.Size11_5,
                 VerticalAlignment = VerticalAlignment.Top,
-                Foreground = (Brush)Application.Current.Resources["TextMuted"],
+                Foreground = ResourceBrush("TextMuted", Brushes.Gray),
             };
             DockPanel.SetDock(tb, Dock.Left);
             var body = new TextBlock

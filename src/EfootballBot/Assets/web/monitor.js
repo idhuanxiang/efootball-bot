@@ -32,7 +32,20 @@
   function renderStatus(s) {
     if (!s) return;
     var st = statusState(s);
+    var prevState = el.pill.dataset.state;
     el.pill.dataset.state = st.state;
+    // O7：脉冲只在刚变为“运行中”时播 2 次然后停止（CSS 侧 .pulse-once，播完即停，不无限循环）。
+    // 状态不变时不重触发；离开运行中时摘掉 class，下次再进入可重新播。
+    var dot = el.pill.querySelector("i");
+    if (dot) {
+      if (st.state === "run" && prevState !== "run") {
+        dot.classList.remove("pulse-once");
+        void dot.offsetWidth; // 强制重排，使同 class 可重启动画
+        dot.classList.add("pulse-once");
+      } else if (st.state !== "run") {
+        dot.classList.remove("pulse-once");
+      }
+    }
     el.pillText.textContent = st.text;
     text(el.sub, s.mode, "空闲");
     text(el.matches, s.matches, "0");

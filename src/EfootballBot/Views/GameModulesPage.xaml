@@ -67,12 +67,11 @@
                                 </WrapPanel>
 
                                 <Border Style="{StaticResource Inset}" Margin="0,8,0,0" Padding="12,10">
-                                    <StackPanel>
-                                        <TextBlock Text="定位路径" Style="{StaticResource FieldLabel}" Margin="0,0,0,4"/>
+                                    <views:SettingRow Label="定位路径" LabelWidth="56">
                                         <TextBlock x:Name="TxtPreMatchPath" x:FieldModifier="internal" Style="{StaticResource MonoText}"
                                                    TextWrapping="Wrap" Opacity="0.9"
                                                    Text="尚未定位（点击上方按钮后显示结果）"/>
-                                    </StackPanel>
+                                    </views:SettingRow>
                                 </Border>
 
                                 <Grid Margin="0,14,0,0">
@@ -102,30 +101,9 @@
                                 <TextBlock Text="我的联赛挂机" Style="{StaticResource PageTitle}"/>
                                 <TextBlock Style="{StaticResource PageSub}" Text="自动核对难度、按需购买加成道具，全程打完「我的联赛」并支持满级换人"/>
 
-                                <WrapPanel Orientation="Horizontal" Margin="0,16,0,0" VerticalAlignment="Center">
-                                    <Button x:Name="BtnStartMyLeague" x:FieldModifier="internal" Content="开始"
-                                            Style="{StaticResource PrimaryBtn}" MinWidth="104" Height="34" Margin="0,0,8,8"
-                                            Click="On_BtnStartMyLeague_Click"/>
-                                    <Button x:Name="BtnPauseMyLeague" x:FieldModifier="internal" Content="暂停"
-                                            Style="{StaticResource GhostBtn}" MinWidth="96" Height="34" Margin="0,0,8,8"
-                                            IsEnabled="False" Click="On_BtnPause_Click"/>
-                                    <Button x:Name="BtnManualMyLeague" x:FieldModifier="internal" Content="发现问题手动停止"
-                                            Style="{StaticResource DangerOutlineBtn}" Height="34" Margin="0,0,12,8"
-                                            IsEnabled="False" Click="On_BtnManualStop_Click"/>
-                                    <CheckBox x:Name="ChkMuteMyLeague" x:FieldModifier="internal" Content="挂机时静音游戏" Margin="0,0,12,8"
-                                              VerticalAlignment="Center"
-                                              Checked="On_ChkMuteGame_Toggled" Unchecked="On_ChkMuteGame_Toggled"/>
-                                    <Border Style="{StaticResource Chip}" Margin="0,0,0,8"
-                                            ToolTip="全局热键：运行中按一次=暂停，暂停中再按一次=彻底终止">
-                                        <StackPanel Orientation="Horizontal">
-                                            <TextBlock Text="暂停/终止热键" FontSize="{StaticResource FontSize11}"
-                                                       Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center"/>
-                                            <TextBlock x:Name="TxtHkIntlLeague" x:FieldModifier="internal" Text="—" Foreground="{DynamicResource TextPrimary}"
-                                                       FontSize="{StaticResource FontSize11}" FontWeight="SemiBold" Margin="7,0,0,0"
-                                                       VerticalAlignment="Center"/>
-                                        </StackPanel>
-                                    </Border>
-                                </WrapPanel>
+                                <views:ModuleStartRow x:Name="RowMyLeague"
+                                    StartClicked="On_BtnStartMyLeague_Click" PauseClicked="On_BtnPause_Click" ManualStopClicked="On_BtnManualStop_Click" MuteToggled="On_ChkMuteGame_Toggled"
+                                    HotkeyToolTip="全局热键：运行中按一次=暂停，暂停中再按一次=彻底终止" />
                             </StackPanel>
                         </Border>
 
@@ -136,8 +114,7 @@
                                     <TextBlock Text="运行设置" Style="{StaticResource H2}"/>
                                 </StackPanel>
                                 <WrapPanel Orientation="Horizontal">
-                                    <StackPanel Margin="0,0,16,8">
-                                        <TextBlock Text="比赛难度" Style="{StaticResource FieldLabel}" Margin="0,0,0,6"/>
+                                    <views:SettingRow Label="比赛难度" Margin="0,0,16,8">
                                         <ComboBox x:Name="CmbDifficulty" x:FieldModifier="internal" Height="30" Width="128"
                                                   HorizontalAlignment="Left" SelectedIndex="0">
                                             <ComboBoxItem Content="新手"/>
@@ -148,15 +125,13 @@
                                             <ComboBoxItem Content="超级球星"/>
                                             <ComboBoxItem Content="传奇"/>
                                         </ComboBox>
-                                    </StackPanel>
-                                    <StackPanel Margin="0,0,16,8">
-                                        <TextBlock Text="完成场次停止" Style="{StaticResource FieldLabel}" Margin="0,0,0,6"/>
+                                    </views:SettingRow>
+                                    <views:SettingRow Label="完成场次停止" Margin="0,0,16,8">
                                         <views:StopConditionEditor x:Name="StopMyLeagueMatches" x:FieldModifier="internal"/>
-                                    </StackPanel>
-                                    <StackPanel Margin="0,0,0,8">
-                                        <TextBlock Text="关键比赛停止" Style="{StaticResource FieldLabel}" Margin="0,0,0,6"/>
+                                    </views:SettingRow>
+                                    <views:SettingRow Label="关键比赛停止" Margin="0,0,0,8">
                                         <views:StopConditionEditor x:Name="StopMyLeagueKeyMatches" x:FieldModifier="internal"/>
-                                    </StackPanel>
+                                    </views:SettingRow>
                                 </WrapPanel>
 
                                 <Rectangle Style="{StaticResource Hairline}" Margin="0,6,0,10"/>
@@ -236,32 +211,9 @@
                                 <TextBlock Text="周活动挂机" Style="{StaticResource PageTitle}"/>
                                 <TextBlock Style="{StaticResource PageSub}" Text="自动刷完各类周活动，拿满主要奖励后无缝切换到下一活动或接力其他模块"/>
 
-                                <WrapPanel Orientation="Horizontal" Margin="0,16,0,0" VerticalAlignment="Center">
-                                    <Button x:Name="BtnStartWeekly" x:FieldModifier="internal" Content="开始"
-                                            Style="{StaticResource PrimaryBtn}" MinWidth="104" Height="34" Margin="0,0,8,8"
-                                            Click="On_BtnStartWeekly_Click"
-                                            ToolTip="开始挂机；开始后此按钮变为「一键结束」"/>
-                                    <Button x:Name="BtnPauseWeekly" x:FieldModifier="internal" Content="暂停"
-                                            Style="{StaticResource GhostBtn}" MinWidth="96" Height="34" Margin="0,0,8,8"
-                                            IsEnabled="False" Click="On_BtnPause_Click"/>
-                                    <Button x:Name="BtnManualWeekly" x:FieldModifier="internal" Content="发现问题手动停止"
-                                            Style="{StaticResource DangerOutlineBtn}" Height="34" Margin="0,0,12,8"
-                                            IsEnabled="False" Click="On_BtnManualStop_Click"
-                                            ToolTip="停止挂机并自动截取当前游戏画面，生成反馈包发给作者"/>
-                                    <CheckBox x:Name="ChkMuteWeekly" x:FieldModifier="internal" Content="挂机时静音游戏" Margin="0,0,12,8"
-                                              FontSize="{StaticResource FontSize12}" VerticalAlignment="Center"
-                                              Checked="On_ChkMuteGame_Toggled" Unchecked="On_ChkMuteGame_Toggled"
-                                              ToolTip="开始挂机后只把游戏的声音静音（系统音量与其他软件不受影响）；点它随时开关游戏声音，停止挂机自动恢复"/>
-                                    <Border Style="{StaticResource Chip}" Margin="0,0,0,8"
-                                            ToolTip="全局热键：运行中按一次=暂停，暂停中再按一次=彻底终止（设置页可改键，可关闭）">
-                                        <StackPanel Orientation="Horizontal">
-                                            <TextBlock Text="暂停/终止热键" FontSize="{StaticResource FontSize11}"
-                                                       Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center"/>
-                                            <TextBlock x:Name="TxtHkIntlWeekly" x:FieldModifier="internal" Text="—" Foreground="{DynamicResource TextPrimary}"
-                                                       FontSize="{StaticResource FontSize11}" FontWeight="SemiBold" Margin="7,0,0,0" VerticalAlignment="Center"/>
-                                        </StackPanel>
-                                    </Border>
-                                </WrapPanel>
+                                <views:ModuleStartRow x:Name="RowWeekly"
+                                    StartClicked="On_BtnStartWeekly_Click" PauseClicked="On_BtnPause_Click" ManualStopClicked="On_BtnManualStop_Click" MuteToggled="On_ChkMuteGame_Toggled"
+                                    StartToolTip="开始挂机；开始后此按钮变为「一键结束」" ManualToolTip="停止挂机并自动截取当前游戏画面，生成反馈包发给作者" MuteToolTip="开始挂机后只把游戏的声音静音（系统音量与其他软件不受影响）；点它随时开关游戏声音，停止挂机自动恢复" HotkeyToolTip="全局热键：运行中按一次=暂停，暂停中再按一次=彻底终止（设置页可改键，可关闭）" MuteFontSize="{StaticResource FontSize12}" />
 
                                 <Rectangle Style="{StaticResource Hairline}" Margin="0,6,0,12"/>
 
@@ -296,9 +248,7 @@
                                     <TextBlock Text="运行设置" Style="{StaticResource H2}"/>
                                 </StackPanel>
                                 <WrapPanel Orientation="Horizontal">
-                                    <StackPanel Margin="0,0,16,8">
-                                        <TextBlock Text="赛事等级" Style="{StaticResource FieldLabel}" Margin="0,0,0,5"
-                                                   HorizontalAlignment="Left"/>
+                                    <views:SettingRow Label="赛事等级" Margin="0,0,16,8">
                                         <ComboBox x:Name="CmbWeeklyLevel" x:FieldModifier="internal" Width="136" Height="30" HorizontalAlignment="Left" SelectedIndex="6">
                                             <ComboBoxItem Content="新手"/>
                                             <ComboBoxItem Content="业余"/>
@@ -308,22 +258,15 @@
                                             <ComboBoxItem Content="超级球星"/>
                                             <ComboBoxItem Content="传奇"/>
                                         </ComboBox>
-                                    </StackPanel>
-                                    <StackPanel Margin="0,0,16,8">
-                                        <TextBlock Text="完成场次停止" Style="{StaticResource FieldLabel}" Margin="0,0,0,5"
-                                                   HorizontalAlignment="Left"/>
+                                    </views:SettingRow>
+                                    <views:SettingRow Label="完成场次停止" Margin="0,0,16,8">
                                         <views:StopConditionEditor x:Name="StopWeeklyMatches" x:FieldModifier="internal"/>
-                                    </StackPanel>
-                                    <StackPanel Margin="0,0,0,8">
-                                        <TextBlock Text="全部完成后" Style="{StaticResource FieldLabel}" Margin="0,0,0,5"
-                                                   HorizontalAlignment="Left"/>
-                                        <ComboBox x:Name="CmbWeeklyAfter" x:FieldModifier="internal" Width="136" Height="30" HorizontalAlignment="Left" SelectedIndex="0"
-                                                  ToolTip="周活动全部刷完后自动接力：切到所选模块继续挂机（同一会话，场次从 0 重新计数）；选「不跳转」则停止挂机">
-                                            <ComboBoxItem Content="不跳转（停止）"/>
-                                            <ComboBoxItem Content="我的联赛"/>
-                                            <ComboBoxItem Content="AI天梯联赛"/>
-                                        </ComboBox>
-                                    </StackPanel>
+                                    </views:SettingRow>
+                                    <views:SettingRow Label="全部完成后" Margin="0,0,0,8">
+                                        <!-- 下拉项不写死：由 MainWindow.Settings.cs 按 BotModuleCatalog.HandoffCandidates 动态生成，显示名查注册表 -->
+                                        <ComboBox x:Name="CmbWeeklyAfter" x:FieldModifier="internal" Width="136" Height="30" HorizontalAlignment="Left"
+                                                  ToolTip="周活动全部刷完后自动接力：切到所选模块继续挂机（同一会话，场次从 0 重新计数）；选「不跳转」则停止挂机"/>
+                                    </views:SettingRow>
                                 </WrapPanel>
                                 <Grid Margin="0,6,0,0">
                                     <Grid.ColumnDefinitions>
@@ -350,32 +293,9 @@
                                 <TextBlock Text="AI天梯联赛挂机" Style="{StaticResource PageTitle}"/>
                                 <TextBlock Style="{StaticResource PageSub}" Text="自动进行「eFootball™ 联赛 · 对阵 AI」循环冲级，达到目标组别自动停止"/>
 
-                                <WrapPanel Orientation="Horizontal" Margin="0,16,0,0" VerticalAlignment="Center">
-                                    <Button x:Name="BtnStartAiLadder" x:FieldModifier="internal" Content="开始"
-                                            Style="{StaticResource PrimaryBtn}" MinWidth="104" Height="34" Margin="0,0,8,8"
-                                            Click="On_BtnStartAiLadder_Click"
-                                            ToolTip="开始挂机；开始后此按钮变为「一键结束」"/>
-                                    <Button x:Name="BtnPauseAiLadder" x:FieldModifier="internal" Content="暂停"
-                                            Style="{StaticResource GhostBtn}" MinWidth="96" Height="34" Margin="0,0,8,8"
-                                            IsEnabled="False" Click="On_BtnPause_Click"/>
-                                    <Button x:Name="BtnManualAiLadder" x:FieldModifier="internal" Content="发现问题手动停止"
-                                            Style="{StaticResource DangerOutlineBtn}" Height="34" Margin="0,0,12,8"
-                                            IsEnabled="False" Click="On_BtnManualStop_Click"
-                                            ToolTip="停止挂机并自动截取当前游戏画面，生成反馈包发给作者"/>
-                                    <CheckBox x:Name="ChkMuteAiLadder" x:FieldModifier="internal" Content="挂机时静音游戏" Margin="0,0,12,8"
-                                              FontSize="{StaticResource FontSize12}" VerticalAlignment="Center"
-                                              Checked="On_ChkMuteGame_Toggled" Unchecked="On_ChkMuteGame_Toggled"
-                                              ToolTip="开始挂机后只把游戏的声音静音（系统音量与其他软件不受影响）；点它随时开关游戏声音，停止挂机自动恢复"/>
-                                    <Border Style="{StaticResource Chip}" Margin="0,0,0,8"
-                                            ToolTip="全局热键：运行中按一次=暂停，暂停中再按一次=彻底终止（设置页可改键，可关闭）">
-                                        <StackPanel Orientation="Horizontal">
-                                            <TextBlock Text="暂停/终止热键" FontSize="{StaticResource FontSize11}"
-                                                       Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center"/>
-                                            <TextBlock x:Name="TxtHkIntlLadder" x:FieldModifier="internal" Text="—" Foreground="{DynamicResource TextPrimary}"
-                                                       FontSize="{StaticResource FontSize11}" FontWeight="SemiBold" Margin="7,0,0,0" VerticalAlignment="Center"/>
-                                        </StackPanel>
-                                    </Border>
-                                </WrapPanel>
+                                <views:ModuleStartRow x:Name="RowAiLadder"
+                                    StartClicked="On_BtnStartAiLadder_Click" PauseClicked="On_BtnPause_Click" ManualStopClicked="On_BtnManualStop_Click" MuteToggled="On_ChkMuteGame_Toggled"
+                                    StartToolTip="开始挂机；开始后此按钮变为「一键结束」" ManualToolTip="停止挂机并自动截取当前游戏画面，生成反馈包发给作者" MuteToolTip="开始挂机后只把游戏的声音静音（系统音量与其他软件不受影响）；点它随时开关游戏声音，停止挂机自动恢复" HotkeyToolTip="全局热键：运行中按一次=暂停，暂停中再按一次=彻底终止（设置页可改键，可关闭）" MuteFontSize="{StaticResource FontSize12}" />
 
                                 <Rectangle Style="{StaticResource Hairline}" Margin="0,6,0,12"/>
 
@@ -406,9 +326,7 @@
                                     <TextBlock Text="运行设置" Style="{StaticResource H2}"/>
                                 </StackPanel>
                                 <WrapPanel Orientation="Horizontal">
-                                    <StackPanel Margin="0,0,16,8">
-                                        <TextBlock Text="达到组别停止" Style="{StaticResource FieldLabel}" Margin="0,0,0,5"
-                                                   HorizontalAlignment="Left"/>
+                                    <views:SettingRow Label="达到组别停止" Margin="0,0,16,8">
                                         <ComboBox x:Name="CmbAiStopAtDivision" x:FieldModifier="internal" Width="120" Height="30" HorizontalAlignment="Left" SelectedIndex="0"
                                                   ToolTip="达到该组别或更高（数字更小）时自动停止">
                                             <ComboBoxItem Content="不启用"/>
@@ -423,11 +341,9 @@
                                             <ComboBoxItem Content="组别2"/>
                                             <ComboBoxItem Content="组别1"/>
                                         </ComboBox>
-                                    </StackPanel>
+                                    </views:SettingRow>
                                     <!-- 达到实力评分停止（2026-11-26）：用户直接填数字，0=无限 -->
-                                    <StackPanel Margin="0,0,16,8">
-                                        <TextBlock Text="达到分数停止" Style="{StaticResource FieldLabel}" Margin="0,0,0,5"
-                                                   HorizontalAlignment="Left"/>
+                                    <views:SettingRow Label="达到分数停止" Margin="0,0,16,8">
                                         <StackPanel Orientation="Horizontal">
                                             <TextBox x:Name="TxtAiStopAtRating" x:FieldModifier="internal" Width="108" Height="30" Text="0"
                                                      views:NumericInputBehavior.DigitsOnly="True"
@@ -436,12 +352,10 @@
                                             <TextBlock Text="分（0=无限）" FontSize="{StaticResource FontSize11_5}" VerticalAlignment="Center" Margin="6,0,0,0"
                                                        Foreground="{DynamicResource TextMuted}"/>
                                         </StackPanel>
-                                    </StackPanel>
-                                    <StackPanel Margin="0,0,0,8">
-                                        <TextBlock Text="完成场次停止" Style="{StaticResource FieldLabel}" Margin="0,0,0,5"
-                                                   HorizontalAlignment="Left"/>
+                                    </views:SettingRow>
+                                    <views:SettingRow Label="完成场次停止" Margin="0,0,0,8">
                                         <views:StopConditionEditor x:Name="StopAiMatches" x:FieldModifier="internal"/>
-                                    </StackPanel>
+                                    </views:SettingRow>
                                 </WrapPanel>
                                 <Grid Margin="0,6,0,0">
                                     <Grid.ColumnDefinitions>
@@ -471,32 +385,9 @@
                                 <TextBlock x:Name="TxtStudTitle" x:FieldModifier="internal" Text="种马球员培训（购买）" Style="{StaticResource PageTitle}"/>
                                 <TextBlock x:Name="TxtStudSub" x:FieldModifier="internal" Style="{StaticResource PageSub}" Text="批量签下 0GP 种马（按价格升序取前两张，第 1 张留给门将）"/>
 
-                                <WrapPanel Orientation="Horizontal" Margin="0,16,0,0" VerticalAlignment="Center">
-                                    <Button x:Name="BtnStartStud" x:FieldModifier="internal" Content="开始"
-                                            Style="{StaticResource PrimaryBtn}" MinWidth="104" Height="34" Margin="0,0,8,8"
-                                            Click="On_BtnStartStud_Click"
-                                            ToolTip="按当前子模块开始；开始后此按钮变为「一键结束」"/>
-                                    <Button x:Name="BtnPauseStud" x:FieldModifier="internal" Content="暂停"
-                                            Style="{StaticResource GhostBtn}" MinWidth="96" Height="34" Margin="0,0,8,8"
-                                            IsEnabled="False" Click="On_BtnPause_Click"/>
-                                    <Button x:Name="BtnManualStud" x:FieldModifier="internal" Content="发现问题手动停止"
-                                            Style="{StaticResource DangerOutlineBtn}" Height="34" Margin="0,0,12,8"
-                                            IsEnabled="False" Click="On_BtnManualStop_Click"
-                                            ToolTip="停止挂机并自动截取当前游戏画面，生成反馈包发给作者"/>
-                                    <CheckBox x:Name="ChkMuteStud" x:FieldModifier="internal" Content="挂机时静音游戏" Margin="0,0,12,8"
-                                              VerticalAlignment="Center"
-                                              Checked="On_ChkMuteGame_Toggled" Unchecked="On_ChkMuteGame_Toggled"
-                                              ToolTip="开始挂机后只把游戏的声音静音（系统音量与其他软件不受影响）；点它随时开关游戏声音，停止挂机自动恢复"/>
-                                    <Border Style="{StaticResource Chip}" Margin="0,0,0,8"
-                                            ToolTip="全局热键：运行中按一次=暂停，暂停中再按一次=彻底终止（设置页可改键，可关闭）">
-                                        <StackPanel Orientation="Horizontal">
-                                            <TextBlock Text="暂停/终止热键" FontSize="{StaticResource FontSize11}"
-                                                       Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center"/>
-                                            <TextBlock x:Name="TxtHkStud" x:FieldModifier="internal" Text="—" Foreground="{DynamicResource TextPrimary}"
-                                                       FontSize="{StaticResource FontSize11}" FontWeight="SemiBold" Margin="7,0,0,0" VerticalAlignment="Center"/>
-                                        </StackPanel>
-                                    </Border>
-                                </WrapPanel>
+                                <views:ModuleStartRow x:Name="RowStud"
+                                    StartClicked="On_BtnStartStud_Click" PauseClicked="On_BtnPause_Click" ManualStopClicked="On_BtnManualStop_Click" MuteToggled="On_ChkMuteGame_Toggled"
+                                    StartToolTip="按当前子模块开始；开始后此按钮变为「一键结束」" ManualToolTip="停止挂机并自动截取当前游戏画面，生成反馈包发给作者" MuteToolTip="开始挂机后只把游戏的声音静音（系统音量与其他软件不受影响）；点它随时开关游戏声音，停止挂机自动恢复" HotkeyToolTip="全局热键：运行中按一次=暂停，暂停中再按一次=彻底终止（设置页可改键，可关闭）" />
 
                                 <Rectangle Style="{StaticResource Hairline}" Margin="0,6,0,12"/>
 
@@ -544,9 +435,7 @@
                                         <TextBlock Text="买入设置" Style="{StaticResource H2}"/>
                                     </StackPanel>
                                     <WrapPanel Orientation="Horizontal">
-                                        <StackPanel Margin="0,0,16,8">
-                                            <TextBlock Text="门将数量" Style="{StaticResource FieldLabel}" Margin="0,0,0,5"
-                                                       HorizontalAlignment="Left"/>
+                                        <views:SettingRow Label="门将数量" Margin="0,0,16,8">
                                             <StackPanel Orientation="Horizontal">
                                                 <ComboBox x:Name="CmbStudGkCount" x:FieldModifier="internal" Width="104" Height="30" SelectedIndex="0"
                                                           SelectionChanged="On_CmbStudCount_SelectionChanged">
@@ -563,10 +452,8 @@
                                                 <TextBlock Text="个" FontSize="{StaticResource FontSize12}" VerticalAlignment="Center" Margin="6,0,0,0"
                                                            Foreground="{DynamicResource TextMuted}"/>
                                             </StackPanel>
-                                        </StackPanel>
-                                        <StackPanel Margin="0,0,0,8">
-                                            <TextBlock Text="非门将数量（默认）" Style="{StaticResource FieldLabel}" Margin="0,0,0,5"
-                                                       HorizontalAlignment="Left"/>
+                                        </views:SettingRow>
+                                        <views:SettingRow Label="非门将数量（默认）" LabelWidth="116" Margin="0,0,0,8">
                                             <StackPanel Orientation="Horizontal">
                                                 <ComboBox x:Name="CmbStudOutfieldCount" x:FieldModifier="internal" Width="104" Height="30" SelectedIndex="1"
                                                           SelectionChanged="On_CmbStudCount_SelectionChanged">
@@ -583,7 +470,7 @@
                                                 <TextBlock Text="个" FontSize="{StaticResource FontSize12}" VerticalAlignment="Center" Margin="6,0,0,0"
                                                            Foreground="{DynamicResource TextMuted}"/>
                                             </StackPanel>
-                                        </StackPanel>
+                                        </views:SettingRow>
                                     </WrapPanel>
                                     <TextBlock Style="{StaticResource SmallText}" Margin="0,4,0,0"
                                                Text="两类可分别设置、可同时购买（0 = 不买）。每买 1 个都会重新归顶并按「价格·升序」选人；门将取第 1 张，非门将取第 2 张。"/>
@@ -620,9 +507,7 @@
                                     <TextBlock Style="{StaticResource SmallText}" Margin="0,6,0,0"
                                                Foreground="{DynamicResource Warning}"
                                                Text="注意：开启「培训门将种马」后，筛选会保留全部位置（不再排除 GK）；游戏内无法单独设定只培训几个门将种马，请谨慎开启。"/>
-                                    <StackPanel Margin="0,12,0,0">
-                                        <TextBlock Text="技能卡培训（消耗）个数" Style="{StaticResource FieldLabel}" Margin="0,0,0,5"
-                                                   HorizontalAlignment="Left"/>
+                                    <views:SettingRow Label="技能卡培训（消耗）个数" LabelWidth="140" Margin="0,12,0,0">
                                         <StackPanel Orientation="Horizontal">
                                             <ComboBox x:Name="CmbStudSkillCount" x:FieldModifier="internal" Width="116" Height="30" SelectedIndex="0"
                                                       SelectionChanged="On_CmbStudCount_SelectionChanged">
@@ -640,7 +525,7 @@
                                             <TextBlock Text="张" FontSize="{StaticResource FontSize11_5}" VerticalAlignment="Center" Margin="6,0,0,0"
                                                        Foreground="{DynamicResource TextMuted}"/>
                                         </StackPanel>
-                                    </StackPanel>
+                                    </views:SettingRow>
                                     <TextBlock Style="{StaticResource SmallText}" Margin="0,7,0,0"
                                                Text="每名球员执行一次随机技巧训练（消耗 1 张随机技巧卡）；0 = 只筛选不训练，「全部」= 训练筛选后的所有球员。"/>
                                     <Grid Margin="0,10,0,0">

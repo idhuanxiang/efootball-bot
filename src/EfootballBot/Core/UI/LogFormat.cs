@@ -27,12 +27,17 @@ public static class LogFormat
         @"界面：|比赛结束|球员满级|\[启动\]|\[停止\]|挂机已停止",
         RegexOptions.Compiled);
 
-    private static Brush Ok => (Brush)Application.Current.Resources["Success"];
-    private static Brush Bad => (Brush)Application.Current.Resources["Danger"];
-    private static Brush Warn => (Brush)Application.Current.Resources["Warning"];
-    private static Brush Info => (Brush)Application.Current.Resources["LogInfo"];
-    private static Brush TimeFg => (Brush)Application.Current.Resources["LogTime"];
-    private static Brush Muted => (Brush)Application.Current.Resources["TextMuted"];
+    /// <summary>主题资源画笔：Application 未建好或 key 缺失时回落到同色系统画笔，
+    /// 绝不抛 NullReferenceException / KeyNotFoundException（单测与早期调用无 Application）。</summary>
+    private static Brush ResourceBrush(string key, Brush fallback)
+        => Application.Current?.TryFindResource(key) as Brush ?? fallback;
+
+    private static Brush Ok => ResourceBrush("Success", Brushes.MediumSeaGreen);
+    private static Brush Bad => ResourceBrush("Danger", Brushes.Red);
+    private static Brush Warn => ResourceBrush("Warning", Brushes.Orange);
+    private static Brush Info => ResourceBrush("LogInfo", Brushes.WhiteSmoke);
+    private static Brush TimeFg => ResourceBrush("LogTime", Brushes.SlateGray);
+    private static Brush Muted => ResourceBrush("TextMuted", Brushes.Gray);
 
     public static Brush LevelBrush(LogLevel lv) => lv switch
     {

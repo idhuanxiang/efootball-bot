@@ -167,15 +167,31 @@ public partial class MainWindow
             // --page 深链：启动即停在指定页面（截图回归 / QA 复现）；未指定则回默认页
             if (App.StartupPage is { Length: > 0 } startupPage) ShowPage(startupPage);
             else NavigateTo(_currentNav);
-            // 上代异常退出遗留的 Worker 先清理（它会占着玩家 1，导致开始挂机抢不到手柄）
-            WorkerHost.KillOrphanedWorkers((lv, msg) =>
-                AppendLog(msg, Enum.TryParse<LogLevel>(lv, out var l) ? l : LogLevel.Info));
-            RunEnvChecks();
+            // W14：启动黑窗——上代孤儿清理与环境检测不在 Loaded 里同步跑，推迟到首帧呈现后
+            // （ApplicationIdle 低于 Render，首帧先上屏）；回调内先守卫，关窗极快时直接丢弃。
+            // 注意：推迟只能缩短 Loaded 阻塞，不承诺根治 2s 黑窗——2s 更可能来自冷启动 JIT +
+            // 主题应用 + 首帧整窗布局，需 Loaded 前后打点真机计时定位。
+            Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(() =>
+            {
+                if (IsWindowClosing || !IsLoaded) return;
+                RunStartupEnvChecks();
+            }));
             // 小屏 / 高 DPI 缩放兜底：确保初始窗口不超出工作区被任务栏遮挡
             var wa = SystemParameters.WorkArea;
             if (Width > wa.Width - 24) Width = Math.Max(MinWidth, wa.Width - 24);
             if (Height > wa.Height - 24) Height = Math.Max(MinHeight, wa.Height - 24);
-            RefreshHomeStats();    // 首页「今日」看板首次填充
+            // 切页离开首页时停掉曲线开场动画：不让 Storyboard 在隐藏面板上残留。
+            HomePanel.IsVisibleChanged += (_, e) =>
+            {
+                if (e.NewValue is false) StopWeekLineIntro();
+            };
+            // 启动只走 NavigateTo 的推迟路径一次重建：_currentNav 是 Home 时，
+            // 上面 NavigateTo 已在 280ms 后经 EnterHomeStats 刷一次；这里再同步
+            // 刷一次会先起播开场 #1，再被 EnterHomeStats 的 StopWeekLineIntro
+            // 停掉重播 #2，两次开场都在呈现滞后里跑完。
+            // 深链到别的页时 NavigateTo 不经过首页，仍需这里先填一次首页数据
+            //（此时首页不可见，DrawWeekLine 的画布守卫会拦住开场，不会误播）。
+            if (_currentNav != NavMode.Home) RefreshHomeStats();
             StartReadinessWatch(); // 每 5 秒刷新「游戏窗口」状态（游戏后开/中途关闭时提示不再过期）
 
             // 绑定全局热键（低级钩子：键盘任意键/鼠标键；单热键：第一次暂停，第二次终止）
@@ -267,7 +283,7 @@ public partial class MainWindow
             // Worker 非正常退出（更新重启/崩溃/强杀）可能没机会还原停靠的窗口：兜底还原
             EfootballBot.Core.System.BackgroundParker.TryRestoreFromRecord();
             // Worker 非正常退出（崩溃/强杀）没走停止流程：兜底恢复被禁用的真实手柄
-            RestoreDisabledPadsIfNeeded();
+            RestoreDisabledPadsIfNeeded("Worker 断开时");
         });
         // 需要用户动手的阻断（真实手柄占着玩家 1）：日志之外必须弹窗，
         // 否则用户只会看到"点开始就停"，根本不知道要去关手柄
@@ -389,9 +405,29 @@ public partial class MainWindow
         await ToggleScenarioAsync(BtnStartStud, training ? ModuleIds.IntlStudTrain : ModuleIds.IntlStudBuy);
     }
 
+    // W14：启动时推迟的环境检查（孤儿清理 + RunEnvChecks），幂等，只跑一次。
+    // 推迟回调与开始入口共用：推迟窗口内用户点开始，入口就地同步补跑，保证
+    // KillOrphanedWorkers 一定在第一次 StartAsync 之前跑完。
+    private bool _startupEnvChecksDone;
+
+    private void RunStartupEnvChecks()
+    {
+        if (_startupEnvChecksDone) return;
+        _startupEnvChecksDone = true;
+        // 上代异常退出遗留的 Worker 先清理（它会占着玩家 1，导致开始挂机抢不到手柄）
+        WorkerHost.KillOrphanedWorkers((lv, msg) =>
+            AppendLog(msg, Enum.TryParse<LogLevel>(lv, out var l) ? l : LogLevel.Info));
+        RunEnvChecks();
+    }
+
+    private void EnsureStartupEnvChecks() => RunStartupEnvChecks();
+
     private async Task ToggleScenarioAsync(Button btn, string? mode)
     {
         if (_starting || _stopping || _manualStopBusy) return;
+        // W14：推迟的环境检查若还没跑（首帧后 ApplicationIdle 回调未到），就地同步补跑一次——
+        // 孤儿清理必须在第一次 StartAsync 之前完成；幂等，已跑过直接返回。
+        EnsureStartupEnvChecks();
         var host = GetOrCreateWorkerHost();
 
         bool switching = false;
@@ -465,11 +501,11 @@ public partial class MainWindow
                         if (_hotkey.Register(_cfg.Hotkey))
                             AppendLog($"[热键] 全局热键已注册：{_cfg.Hotkey.DisplayString()}（第一次暂停，第二次终止）", LogLevel.Info);
                         else
-                            AppendLog("[热键] 全局热键注册失败。", LogLevel.Warn);
+                            AppendLog("[热键] 全局热键注册失败（启动时）", LogLevel.Warn);
                     }
                     catch (Exception ex)
                     {
-                        AppendLog($"[热键] 全局热键注册异常：{ex.Message}", LogLevel.Warn);
+                        AppendLog($"[热键] 全局热键注册异常（启动时）：{ex.Message}", LogLevel.Warn);
                     }
                 }
             }
@@ -521,13 +557,13 @@ public partial class MainWindow
     /// 手柄会卡在禁用态。按禁用清单 + 已禁用节点兜底扫描进程内启用（需管理员；未提权则
     /// 下次启动重试，pad-restore 提权任务也会在登录/启动时兜底）。
     /// </summary>
-    private void RestoreDisabledPadsIfNeeded()
+    private void RestoreDisabledPadsIfNeeded(string trigger)
     {
         try
         {
             if (!EfootballBot.Core.Input.PhysicalPadControl.HasPendingRestore()
                 && !EfootballBot.Core.Input.PhysicalPadControl.HasDisabledGamepad()) return;
-            AppendLog("检测到仍被禁用的真实手柄，正在自动恢复…", LogLevel.Info);
+            AppendLog($"检测到仍被禁用的真实手柄，正在恢复（{trigger}）…", LogLevel.Info);
             var (_, msg) = EfootballBot.Core.Input.PhysicalPadControl.RestoreAll();
             AppendLog($"手柄恢复：{msg}", LogLevel.Info);
         }
@@ -834,7 +870,7 @@ public partial class MainWindow
         _workerHost?.Dispose();
         // 停靠中的游戏窗口还原兜底：Worker 已死，看门狗不会再对抗还原
         EfootballBot.Core.System.BackgroundParker.TryRestoreFromRecord();
-        RestoreDisabledPadsIfNeeded();
+        RestoreDisabledPadsIfNeeded("退出时");
         try { FileLogger.Instance.Write("[退出] 应用正在关闭，已完成工作进程清理与窗口/手柄/音频恢复。", LogLevel.Info); } catch { }
         FileLogger.Instance.Dispose();
         base.OnClosing(e);

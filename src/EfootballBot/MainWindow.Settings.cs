@@ -7,6 +7,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using EfootballBot.Core;
@@ -46,6 +47,30 @@ public partial class MainWindow
     private static readonly string[] WeeklyAfterModules =
         new[] { "" }.Concat(BotModuleCatalog
             .HandoffCandidates(ModuleIds.IntlWeekly).Select(d => d.Id)).ToArray();
+
+    /// <summary>
+    /// 周活动「全部完成后」下拉由注册表动态生成（首项空串 = 不跳转）。
+    /// 显示名查 <see cref="BotModuleCatalog"/>：以前 XAML 里写死三项，注册表新增
+    /// 可接力模块时下拉跟不上，Load 按索引映射还会越界丢配置。
+    /// </summary>
+    private void RefreshWeeklyAfterItems()
+    {
+        CmbWeeklyAfter.Items.Clear();
+        CmbWeeklyAfter.Items.Add(new ComboBoxItem { Content = "不跳转（停止）", Tag = "" });
+        foreach (string id in WeeklyAfterModules.Skip(1))
+        {
+            string name = BotModuleCatalog.Find(id)?.DisplayName ?? id;
+            CmbWeeklyAfter.Items.Add(new ComboBoxItem { Content = name, Tag = id });
+        }
+    }
+
+    /// <summary>按 id 找接力下拉索引；未知/已下线 id 回落 0（不跳转），不按索引越界。</summary>
+    private static int WeeklyAfterIndex(string? id)
+    {
+        if (string.IsNullOrEmpty(id)) return 0;
+        int idx = Array.IndexOf(WeeklyAfterModules, id);
+        return idx >= 0 ? idx : 0;
+    }
 
     /// <summary>满级自动换人间隔档位（索引=下拉序）；非档位值载入时就近收敛，缺省每 5 场。</summary>
     private static readonly int[] AutoSwapEveryPresets = { 1, 2, 3, 5, 10 };
@@ -231,7 +256,7 @@ public partial class MainWindow
 
         // 画面捕获方式（0=WGC 默认 / 1=DXGI 桌面复制）
         CmbCaptureMode.SelectedIndex = _cfg.CaptureMode == EfootballBot.Core.Config.CaptureMode.Dxgi ? 1 : 0;
-        ChkPageTransition.IsChecked = _cfg.Appearance.PageTransition;
+        CmbMotionMode.SelectedIndex = (int)_cfg.Appearance.MotionMode;
 
         // OCR 引擎（下拉项：0=SimdPaddle 默认 / 1=RapidV6 / 2=Unlimited-OCR 外部服务 / 3=Rust sidecar；
         // 旧配置 Windows 值已删引擎，一并落 SimdPaddle）
@@ -306,8 +331,8 @@ public partial class MainWindow
         int weeklyLevelIdx = Array.IndexOf(MyLeagueDifficulties, _cfg.Weekly.EventLevel);
         CmbWeeklyLevel.SelectedIndex = weeklyLevelIdx >= 0 ? weeklyLevelIdx : 6;
         StopWeeklyMatches.Value = _cfg.Weekly.StopAfterMatches;
-        int weeklyAfterIdx = Array.IndexOf(WeeklyAfterModules, _cfg.Weekly.AfterCompleteModule);
-        CmbWeeklyAfter.SelectedIndex = weeklyAfterIdx >= 0 ? weeklyAfterIdx : 0;
+        RefreshWeeklyAfterItems();
+        CmbWeeklyAfter.SelectedIndex = WeeklyAfterIndex(_cfg.Weekly.AfterCompleteModule);
 
         // AI天梯联赛（国际服）：达到组别停止（索引 0=不启用，1~10 对应 组别10~组别1）+ 场次停止
         int aiDiv = _cfg.AiLadder.StopAtDivision;
@@ -464,7 +489,16 @@ public partial class MainWindow
         _cfg.CaptureMode = CmbCaptureMode.SelectedIndex == 1
             ? EfootballBot.Core.Config.CaptureMode.Dxgi
             : EfootballBot.Core.Config.CaptureMode.Wgc;
-        _cfg.Appearance.PageTransition = ChkPageTransition.IsChecked == true;
+        _cfg.Appearance.MotionMode = CmbMotionMode.SelectedIndex switch
+        {
+            1 => MotionPreference.ForceOn,
+            2 => MotionPreference.ForceOff,
+            _ => MotionPreference.FollowSystem,
+        };
+        // 旧版二态字段随新三态同步，降级到旧版时仍读得到等效值。
+#pragma warning disable CS0618 // 旧配置兼容镜像：有意写旧二态字段，供降级旧版读取
+        _cfg.Appearance.PageTransition = _cfg.Appearance.AnimationsEnabled;
+#pragma warning restore CS0618
 
         // 下拉项 → 引擎（0=SimdPaddle 默认 / 1=RapidV6-small / 2=Unlimited-OCR 外部服务 / 3=Rust sidecar）
         _cfg.OcrEngine = CmbOcrEngine.SelectedIndex switch
@@ -530,9 +564,11 @@ public partial class MainWindow
         if (CmbWeeklyLevel.SelectedIndex >= 0)
             _cfg.Weekly.EventLevel = MyLeagueDifficulties[CmbWeeklyLevel.SelectedIndex];
         _cfg.Weekly.StopAfterMatches = StopWeeklyMatches.Value;
-        _cfg.Weekly.AfterCompleteModule = WeeklyAfterModules[
-            CmbWeeklyAfter.SelectedIndex >= 0 && CmbWeeklyAfter.SelectedIndex < WeeklyAfterModules.Length
-                ? CmbWeeklyAfter.SelectedIndex : 0];
+        // 按选中项的 Tag（模块 id）保存，不按索引：下拉项由注册表动态生成，索引会变；
+        // 非法 id（如下线模块残留）回落为空串 = 不跳转，引擎侧 HandoffTo 同样会拒绝。
+        string afterId = CmbWeeklyAfter.SelectedItem is ComboBoxItem { Tag: string tag } ? tag : "";
+        _cfg.Weekly.AfterCompleteModule = afterId.Length == 0 || BotModuleCatalog.IsHandoffTarget(afterId)
+            ? afterId : "";
 
         // AI天梯联赛（国际服）：索引 1~10 对应 组别10~组别1（10 最低、1 最高）
         _cfg.AiLadder.StopAtDivision = CmbAiStopAtDivision.SelectedIndex is >= 1 and <= 10
@@ -558,8 +594,24 @@ public partial class MainWindow
         // 无条件 Initialize 会新建会话文件，把"应用启动/主界面就绪"留在上一个文件里
         // （用户回传的"日志只有一行"半数由此而来，v1.1.19 修复）
         bool newFileLogEnabled = ChkFileLog.IsChecked == true;
-        int newMaxLogFiles = int.TryParse(TxtMaxLogFiles.Text, out int mf) && mf >= 1 && mf <= 50 ? mf : _cfg.MaxLogFiles;
-        int newRetention = int.TryParse(TxtLogRetentionDays.Text, out int rd) && rd >= 1 && rd <= 365 ? rd : _cfg.LogRetentionDays;
+        int newMaxLogFiles;
+        if (int.TryParse(TxtMaxLogFiles.Text.Trim(), out int mf) && mf >= 1 && mf <= 50)
+            newMaxLogFiles = mf;
+        else
+        {
+            AppendLog($"[设置] 日志保留数量无效（需 1–50），已保留原值 {_cfg.MaxLogFiles}。", LogLevel.Warn);
+            TxtMaxLogFiles.Text = _cfg.MaxLogFiles.ToString(); // 回写生效值，避免输入框显示的值与实际配置不一致
+            newMaxLogFiles = _cfg.MaxLogFiles;
+        }
+        int newRetention;
+        if (int.TryParse(TxtLogRetentionDays.Text.Trim(), out int rd) && rd >= 1 && rd <= 365)
+            newRetention = rd;
+        else
+        {
+            AppendLog($"[设置] 日志保留天数无效（需 1–365），已保留原值 {_cfg.LogRetentionDays}。", LogLevel.Warn);
+            TxtLogRetentionDays.Text = _cfg.LogRetentionDays.ToString(); // 回写生效值，避免输入框显示的值与实际配置不一致
+            newRetention = _cfg.LogRetentionDays;
+        }
         string newFileLogLevel = CmbFileLogLevel.SelectedItem is ComboBoxItem li ? (string)li.Content : _cfg.FileLogLevel;
         bool logCfgChanged = newFileLogEnabled != _cfg.FileLogEnabled
             || newMaxLogFiles != _cfg.MaxLogFiles
@@ -750,8 +802,32 @@ public partial class MainWindow
         SetTabDaily.Visibility = RbSetDaily.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         SetTabDev.Visibility = RbSetDev.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
 
+        // 开发者页签与 _devMode 必须同步（W8）：否则搜一次开发者、再点左栏分类切走，
+        // 下次进设置页 ApplySettingsTabs 仍按旧 _devMode 把开发者内容收回去。
+        // 点 RbSetDev 时这里同时把搜索框、左栏高亮、三级页签条一次落到开发者态。
+        _devMode = RbSetDev.IsChecked == true;
+        SyncDevModeState();
+
         // 切到「手柄与输入」时重算代理投放状态（用户可能刚在资源管理器里删/加了文件）
         if (RbSetInput.IsChecked == true) RefreshPadBackendState();
+    }
+
+    /// <summary>
+    /// 开发者模式的可见状态同步：搜索框显隐、左栏高亮、三级页签条与 _devMode 一次落定。
+    /// 与 NavigateTo 里 _devMode=true 的那次落点一致（搜索框收起、左栏亮「开发者」、
+    /// 三级页签条收起）；非开发者态则全部恢复。调用方：SettingsTab_Checked 与
+    /// GoToSettingsHit——搜索跳转不走 NavigateTo，不在这里同步就会留下半套状态。
+    /// 左栏高亮与页签条只在设置页内同步，切页时 NavigateTo 会按路由重算。
+    /// </summary>
+    private void SyncDevModeState()
+    {
+        if (SettingsSearchHost is not null)
+            SettingsSearchHost.Visibility = _devMode ? Visibility.Collapsed : Visibility.Visible;
+        if (_currentNav != NavMode.Settings) return;
+        if (BtnSettings is not null) BtnSettings.Tag = _devMode ? null : "Active";
+        if (BtnDevTools is not null) BtnDevTools.Tag = _devMode ? "Active" : null;
+        if (SubMenuSettings is not null) SubMenuSettings.Visibility = _devMode ? Visibility.Collapsed : Visibility.Visible;
+        if (SubMenuHost is not null) SubMenuHost.Visibility = _devMode ? Visibility.Collapsed : Visibility.Visible;
     }
 
     // ---------------- 手柄后端（v6.5：进程内代理 / ViGEmBus） ----------------
@@ -1286,6 +1362,70 @@ public partial class MainWindow
         BtnApplyUpdate_Click(sender, e);
     }
 
+    // O4：更新进度条平滑（复用同一个 DoubleAnimation，回调只改 To，不排队）。
+    private DoubleAnimation? _pbUpdateAnim;
+    private double _pbUpdateAnimTarget;
+    private DateTime _pbUpdateLastReportAt = DateTime.MinValue;
+    private bool _pbUpdateAnimating;
+
+    /// <summary>
+    /// O4：进度条平滑。180ms CubicEase EaseInOut（DurationNormal）。
+    /// 只在 |Δ| &gt; Maximum 的 2% 或距上次回调 ≥200ms 时播；高频小步进直接跟上。
+    /// 播着时新回调到达只改动画目标（To），不新建 Storyboard、不排队。
+    /// 门控关时直接赋值。播完把 Value 落到最新目标值。
+    /// </summary>
+    private void SetUpdateProgressSmooth(long bytes, long total)
+    {
+        double max = Math.Max(1, total > 0 ? total : PbUpdate.Maximum);
+        if (total > 0) PbUpdate.Maximum = total;
+        double target = Math.Clamp(bytes, 0, max);
+        if (!_cfg.Appearance.AnimationsEnabled)
+        {
+            if (_pbUpdateAnimating)
+            {
+                PbUpdate.BeginAnimation(ProgressBar.ValueProperty, null);
+                _pbUpdateAnimating = false;
+            }
+            PbUpdate.Value = target;
+            return;
+        }
+        _pbUpdateAnimTarget = target;
+        var now = DateTime.Now;
+        double delta = Math.Abs(target - PbUpdate.Value);
+        bool bigJump = delta > max * 0.02;
+        bool quietGap = (now - _pbUpdateLastReportAt).TotalMilliseconds >= 200;
+        _pbUpdateLastReportAt = now;
+        if (_pbUpdateAnimating)
+        {
+            // 已在播：只改目标，不新建动画/不排队
+            if (_pbUpdateAnim is not null) _pbUpdateAnim.To = target;
+            return;
+        }
+        if (!bigJump && !quietGap)
+        {
+            PbUpdate.Value = target; // 高频小步进：直接跟上，不起动画
+            return;
+        }
+        if (_pbUpdateAnim is null)
+        {
+            _pbUpdateAnim = new DoubleAnimation
+            {
+                Duration = MotionGate.NormalDuration,
+                EasingFunction = MotionGate.EaseOut(),
+            };
+            _pbUpdateAnim.Completed += (_, _) =>
+            {
+                _pbUpdateAnimating = false;
+                PbUpdate.BeginAnimation(ProgressBar.ValueProperty, null);
+                PbUpdate.Value = _pbUpdateAnimTarget;
+            };
+        }
+        _pbUpdateAnim.From = null; // 从当前显示值起
+        _pbUpdateAnim.To = target;
+        _pbUpdateAnimating = true;
+        PbUpdate.BeginAnimation(ProgressBar.ValueProperty, _pbUpdateAnim);
+    }
+
     private async void BtnApplyUpdate_Click(object sender, RoutedEventArgs e)
     {
         // 守卫：正在下载/应用时再次点击（横幅或面板任一入口）直接忽略，
@@ -1301,13 +1441,14 @@ public partial class MainWindow
         // 先按整包大小定好量程：连接/等首字节阶段进度条也是「有刻度」的，
         // 而不是停在默认的 100 空槽上看着像坏了。差量补丁会按补丁实际大小重置。
         PbUpdate.Maximum = Math.Max(1, _pendingUpdate.TotalBytes);
+        PbUpdate.BeginAnimation(ProgressBar.ValueProperty, null);
+        _pbUpdateAnimating = false;
         PbUpdate.Value = 0;
         TxtUpdateStatus.Text = $"下载 v{_pendingUpdate.Version}…";
 
         var progress = new Progress<(long Bytes, long Total)>(p =>
         {
-            if (p.Total > 0) PbUpdate.Maximum = p.Total;
-            PbUpdate.Value = p.Bytes;
+            SetUpdateProgressSmooth(p.Bytes, p.Total);
             // 差量流程会先下补丁再本地应用：下满后到进程重启之间还有一段校验/打补丁，
             // 不能一直显示“下载中 100%”。
             TxtUpdateStatus.Text = p.Total > 0 && p.Bytes >= p.Total

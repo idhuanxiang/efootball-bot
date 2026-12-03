@@ -126,7 +126,7 @@ public partial class MainWindow
     private ComboBox CmbOcrInterval => SettingsPanel.CmbOcrInterval;
     private ComboBox CmbOcrPerf => SettingsPanel.CmbOcrPerf;
     private ComboBox CmbPreviewInterval => SettingsPanel.CmbPreviewInterval;
-    private CheckBox ChkPageTransition => SettingsPanel.ChkPageTransition;
+    private ComboBox CmbMotionMode => SettingsPanel.CmbMotionMode;
     private StackPanel SetTabInput => SettingsPanel.SetTabInput;
     private ComboBox CmbPadBackend => SettingsPanel.CmbPadBackend;
     private TextBlock TxtPadBackendState => SettingsPanel.TxtPadBackendState;

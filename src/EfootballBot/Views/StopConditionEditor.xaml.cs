@@ -115,6 +115,16 @@ public partial class StopConditionEditor : UserControl
         }
         if (int.TryParse(raw, out int v) && v >= 0)
         {
+            if (v == 0)
+            {
+                // 0 = 无限：走 SyncUi 点亮 Rb0 并清空输入框。不能像下面那样在 _syncing
+                // 里设 Value——OnValueChanged 调的 SyncUi 会被 _syncing 拦住，Rb0 永远
+                // 点不亮、输入框里还留着 "0"。Value 已是 0 时 DP 回调不触发，补一次
+                // SyncUi(0) 同样点亮 Rb0。
+                Value = 0;
+                SyncUi(0);
+                return;
+            }
             _syncing = true;
             try
             {
@@ -123,6 +133,13 @@ public partial class StopConditionEditor : UserControl
                 Value = v;
             }
             finally { _syncing = false; }
+        }
+        else
+        {
+            // 解析失败：超大数字溢出 int（DigitsOnly 只拦非数字，任意长数字串都能进来），
+            // 或粘贴/程序赋值绕过 DigitsOnly。静默忽略会让输入框显示的值与保存值脱节，
+            // 直接按当前 Value 回写，面板与保存值重新对齐。
+            SyncUi(Value);
         }
     }
 }

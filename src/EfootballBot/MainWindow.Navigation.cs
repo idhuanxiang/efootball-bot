@@ -32,12 +32,19 @@ public partial class MainWindow
     private bool _suppressTopNav;
     private bool _suppressSubTab;
 
-    private void BtnHomeStart_Click(object sender, RoutedEventArgs e) => NavigateTo(NavMode.Game);
-
     /// <summary>首页功能磁贴：直接跳到对应模块（模块胶囊 + 三级页签一起切好）。</summary>
     private void BtnHomeTile_Click(object sender, MouseButtonEventArgs e)
     {
         if (sender is not FrameworkElement { Tag: string tag }) return;
+        OpenHomeTarget(tag);
+    }
+
+    /// <summary>首页功能磁贴的键盘操作路径：回车/空格与鼠标点击同一入口。</summary>
+    private void BtnHomeTile_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key is not (Key.Enter or Key.Space)) return;
+        if (sender is not FrameworkElement { Tag: string tag }) return;
+        e.Handled = true;
         OpenHomeTarget(tag);
     }
 
@@ -123,12 +130,6 @@ public partial class MainWindow
         src.IsChecked = true;
     }
 
-    /// <summary>
-    /// 工具页分段：Tag 形如 "UpdatePanel:1" —— 把该 ScrollViewer 的内容按顺序只显示第 N 段。
-    /// 不改动页面本身的结构，因此不会影响任何控件与绑定。
-    /// </summary>
-    private void SecTabByIndex_Checked(object sender, RoutedEventArgs e) { }
-
     /// <summary>设置页子分段：只显示 Tag 指定的那块（防检测 / 赛后活动 / 挂机节奏）。</summary>
     private void SecTab_Checked(object sender, RoutedEventArgs e)
     {
@@ -155,6 +156,9 @@ public partial class MainWindow
     /// <summary>按设置二级页签 Tag 同步显示设置内容区。</summary>
     private void ApplySettingsSection(string target)
     {
+        // W8 纵深防御：本方法恒收起 SetTabDev（见下），走到这里即在显示非开发者段，
+        // _devMode 必须为 false——以后新增调用方也由本体兜底，不依赖调用点逐个清。
+        _devMode = false;
         bool isImp = target.StartsWith("Imp");
         SetTabImportant.Visibility = isImp ? Visibility.Visible : Visibility.Collapsed;
         SetTabDisplay.Visibility = target == "RbSetDisplay" ? Visibility.Visible : Visibility.Collapsed;
@@ -186,7 +190,9 @@ public partial class MainWindow
         if (idx < 0 || idx >= content.Children.Count) return;
         for (var k = 0; k < content.Children.Count; k++)
             content.Children[k].Visibility = k == idx ? Visibility.Visible : Visibility.Collapsed;
-        AnimatePageIn(content.Children[idx] as FrameworkElement);
+        // 导航期间 OnEnter 正在跑（_suppressSectionFade）：外层切页淡入已覆盖整个面板，内层再淡入一次是重复动画，还会与交错抢 UI 线程、加重顿挫。页内切段（用户点三级页签）时照常播。
+        if (!_suppressSectionFade)
+            AnimatePageIn(content.Children[idx] as FrameworkElement);
 
         // 服务器测速页：关掉外层纵向滚动，内容才能拿到视口高度，
         // 表格的 Star 行才会真正向下撑满（否则 ScrollViewer 用无限高度测量，* 等于 Auto）。
@@ -197,24 +203,78 @@ public partial class MainWindow
         sv.ScrollToTop();
     }
 
-    /// <summary>切页动效时长：180 ms（短到不拖节奏，长到能看清方向）。</summary>
-    private static readonly Duration PageFade = new(TimeSpan.FromMilliseconds(180));
+    /// <summary>切页动效时长：280 ms（v1.1.5.7 柔和化：180 → 280，起手不再一下蹦过去）。</summary>
+    private static readonly Duration PageFade = new(TimeSpan.FromMilliseconds(280));
 
     /// <summary>
-    /// 切页动效：淡入 + 4 px 上浮，EaseOut。页面已有的 RenderTransform 不动它（只做淡入）；
+    /// 最近一次切页淡入起播的时刻（AnimatePageIn 记录）。右栏展开动画用它判断本次展开
+    /// 是否与导航进页重叠：NavigateTo 里先改右栏 Visibility、末尾才播切页淡入，而右栏
+    /// 展开动画是经 Dispatcher.BeginInvoke(Normal) 推迟执行的——回调跑到时淡入刚起播，
+    /// 时间戳一定新鲜；手动点展开条时没有切页淡入，时间戳早已过期，不会误判。
+    /// 只记时刻、不置标志位，所以没有“泄漏到后续操作”的问题。
+    /// </summary>
+    private DateTime _lastPageFadeAt = DateTime.MinValue;
+
+    /// <summary>切页代号：每次 AnimatePageIn 递增，交错淡入的 Completed 里核对——代号已过期直接返回，避免陈旧回调清掉新一轮淡入动画（W2）。</summary>
+    private int _pageFadeGen;
+
+    /// <summary>切页上浮距离：8 px（v1.1.5.7 柔和化：4 → 8）。</summary>
+    private const double PageSlideDistance = 8;
+
+    /// <summary>切页交错级差：页面内卡片组逐个晚 40 ms 起播。</summary>
+    private static readonly TimeSpan StaggerStep = TimeSpan.FromMilliseconds(40);
+
+    /// <summary>
+    /// H9：系统“动画效果”开关（Windows 设置 → 辅助功能 → 视觉效果 → “动画效果”，
+    /// 底层 SPI_GETCLIENTAREAANIMATION；WPF 映射即 SystemParameters.ClientAreaAnimation）。
+    /// MainWindow 类型首次加载（即启动建窗）时由静态构造读一次并缓存到
+    /// AppearanceConfig.MotionReduced，之后所有动画入口只读该标志，不重复读系统值。
+    /// 读失败（如无桌面环境的测试进程）默认 false（动效开），绝不让类型初始化失败。
+    /// 更理想的调用点是 App.StartGui() 建窗前调 AppearanceConfig.RefreshMotionReduced
+    ///（App.xaml.cs 不在本任务范围内，见汇报）；此处静态初始化是兜底，保证不调也生效。
+    /// 静态构造只跑一次，结果已缓存进 AppearanceConfig.MotionReduced，不另存字段。
+    /// </summary>
+    static MainWindow()
+    {
+        _ = ReadSystemMotionReduced();
+    }
+
+    private static bool ReadSystemMotionReduced()
+    {
+        try
+        {
+            bool clientAreaAnimation = SystemParameters.ClientAreaAnimation;
+            AppearanceConfig.RefreshMotionReduced(clientAreaAnimation);
+            return !clientAreaAnimation;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 切页动效：淡入 + 8 px 上浮，缓动走 MotionGate.EaseOut（= Tokens.xaml 的 EasingStandard，
+    /// v1.1.5.8 改为 CubicEase EaseInOut）。页面已有的 RenderTransform 不动它（只做淡入）；
+    /// 页面内可枚举的卡片组再逐个晚 40 ms 淡入 + 上浮（见 StaggerChildrenIn）。
     /// 配置关闭或窗口未加载时直接落到稳定态，避免出现半透明页面。
     /// </summary>
     private void AnimatePageIn(FrameworkElement? el)
     {
         if (el is null) return;
-        if (_cfg.Appearance.PageTransition != true || !IsLoaded)
+        // H9：总门控改为 AnimationsEnabled（MotionMode 三态 × 系统 MotionReduced）：
+        // 跟随系统且系统关动画 → 关；强制关闭 → 关；强制开启 → 开。
+        // 旧二态 PageTransition 已由配置迁移折进 MotionMode，此处不再单读它。
+        if (!_cfg.Appearance.AnimationsEnabled || !IsLoaded)
         {
             el.BeginAnimation(OpacityProperty, null);
             el.Opacity = 1;
             return;
         }
 
-        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+        _lastPageFadeAt = DateTime.UtcNow;
+        int pageGen = ++_pageFadeGen;
+        var ease = MotionGate.EaseOut();
         el.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, 1.0, PageFade) { EasingFunction = ease });
 
         if (el.RenderTransform is null or MatrixTransform)
@@ -222,8 +282,79 @@ public partial class MainWindow
             var slide = new TranslateTransform();
             el.RenderTransform = slide;
             slide.BeginAnimation(TranslateTransform.YProperty,
-                new DoubleAnimation(4, 0, PageFade) { EasingFunction = ease });
+                new DoubleAnimation(PageSlideDistance, 0, PageFade) { EasingFunction = ease });
         }
+
+        StaggerChildrenIn(el, pageGen);
+    }
+
+    /// <summary>
+    /// 切页交错：页面内容面板的直接可见子元素（卡片组）逐个晚 40 ms 淡入 + 上浮，
+    /// 只错开起播时间，不改时长 / 位移 / 缓动。
+    /// 只取一层直接子元素：单卡片 / 单容器页面自然只有 0–1 个起播项，不硬凑。
+    /// 子元素沿用页面同一规则：已有 RenderTransform 的只淡入、不上浮。
+    /// 延迟起播前先把子元素基值 Opacity 置 0（否则延迟期内会以满透明闪现），
+    /// 播完按 FadeHelper 的收尾语义清动画并把基值扶回 1。
+    /// Completed 里按 AnimatePageIn 的页代号核对，过期直接返回（W2）。
+    /// </summary>
+    private void StaggerChildrenIn(FrameworkElement el, int pageGen)
+    {
+        Panel? panel = FindContentPanel(el);
+        if (panel is null) return;
+        int index = 0;
+        foreach (UIElement child in panel.Children)
+        {
+            if (child is not FrameworkElement card || card.Visibility != Visibility.Visible) continue;
+            var delay = TimeSpan.FromMilliseconds(StaggerStep.TotalMilliseconds * index++);
+            var ease = MotionGate.EaseOut();
+            // FadeHelper.FadeFromTo 的同一写法：先清旧动画并落到起点，避免与上一轮残留动画叠加跳变。
+            card.BeginAnimation(OpacityProperty, null);
+            card.Opacity = 0;
+            var fade = new DoubleAnimation(0.0, 1.0, PageFade) { EasingFunction = ease, BeginTime = delay };
+            fade.Completed += (_, _) =>
+            {
+                // W2：代号已过期（期间又进了一次页、起了新一轮交错）直接返回，
+                // 别清掉新一轮的淡入动画。
+                if (pageGen != _pageFadeGen) return;
+                card.BeginAnimation(OpacityProperty, null);
+                card.Opacity = 1;
+            };
+            card.BeginAnimation(OpacityProperty, fade);
+            if (card.RenderTransform is null or MatrixTransform)
+            {
+                var slide = new TranslateTransform();
+                card.RenderTransform = slide;
+                slide.BeginAnimation(TranslateTransform.YProperty,
+                    new DoubleAnimation(PageSlideDistance, 0, PageFade) { EasingFunction = ease, BeginTime = delay });
+            }
+        }
+    }
+
+    /// <summary>
+    /// 找页面内可枚举卡片组的容器：el 本身是面板就取它；否则沿 Content / Child 单链解开
+    /// （ScrollViewer → 内容面板；UserControl → ScrollViewer → 内容面板 / Border → 内容面板；
+    /// Border 卡片 → 内层 StackPanel / Grid）。只解单链、不按名找元素，找不到返回 null。
+    /// </summary>
+    private static Panel? FindContentPanel(FrameworkElement el)
+    {
+        DependencyObject current = el;
+        for (int depth = 0; depth < 3; depth++)
+        {
+            switch (current)
+            {
+                case Panel panel:
+                    return panel;
+                case ContentControl content when content.Content is DependencyObject inner:
+                    current = inner;
+                    break;
+                case Decorator decorator when decorator.Child is not null:
+                    current = decorator.Child;
+                    break;
+                default:
+                    return null;
+            }
+        }
+        return current as Panel;
     }
 
     private void ShowByTag(string tag)
@@ -308,9 +439,21 @@ public partial class MainWindow
 
     // ---------------- 主题选择 ----------------
 
+    // 主题卡片选中态的 fallback 画笔：只在 Application 资源未建好 / token 缺失时用，
+    // 取值 = 默认主题（黑曜极夜 / Glass）的 token 真实值（ThemePalette.cs ObsidianPalette）：
+    // Accent #FFF2F2F7（近白）、AccentLight #26FFFFFF（15% 白半透明）、CardBorder #20FFFFFF（12.5% 白半透明）。
+    // 正常运行时 ThemeManager.ApplyThemeCore 全量写入 palette，ResourceBrush 直接命中资源，fallback 不触发；
+    // 旧 fallback（LightBlue / DodgerBlue / DimGray）与 6 套主题的真实值全都不符，触发时整张卡片会变蓝/变灰。
+    // 写法照抄 ConnectionOverlay.xaml.cs 的静态 fallback 画笔先例，不动正常路径的颜色。
+    private static readonly Brush FallbackAccent = new SolidColorBrush(Color.FromRgb(0xF2, 0xF2, 0xF7));
+    private static readonly Brush FallbackAccentLight = new SolidColorBrush(Color.FromArgb(0x26, 0xFF, 0xFF, 0xFF));
+    private static readonly Brush FallbackCardBorder = new SolidColorBrush(Color.FromArgb(0x20, 0xFF, 0xFF, 0xFF));
+
     /// <summary>显示主题选择覆盖层，current 为当前生效主题（高亮选中），world 为当前外观世界。</summary>
     private void ShowThemeOverlay(string current, string? world = null)
     {
+        // v1.1.5.11 起直达：不再播入场动画，Visibility 一置 Visible 就全显。
+        if (ThemeOverlay is not null) ThemeOverlay.IsHitTestVisible = true;
         _origTheme = current;
         _origWorld = ThemeManager.NormalizeWorld(world ?? _cfg.Appearance.World);
         _origTint = Math.Clamp(_cfg.Appearance.GlassTint, 0, 100);
@@ -321,7 +464,7 @@ public partial class MainWindow
         if (TxtGlassTintValue is not null) TxtGlassTintValue.Text = $"{_pendingTint}%";
         HighlightThemeCard(_pendingTheme);
         HighlightWorldCard(_pendingWorld);
-        ThemeOverlay.Visibility = Visibility.Visible;
+        if (ThemeOverlay is not null) ThemeOverlay.Visibility = Visibility.Visible;
         BtnThemeConfirm.Visibility = Visibility.Visible;
     }
 
@@ -352,7 +495,7 @@ public partial class MainWindow
         void Reset(Border card)
         {
             card.Background = Brushes.Transparent;
-            card.BorderBrush = (Brush)Application.Current.Resources["CardBorder"];
+            card.BorderBrush = ResourceBrush("CardBorder", FallbackCardBorder);
         }
 
         Reset(CardObsidian);
@@ -360,6 +503,7 @@ public partial class MainWindow
         Reset(CardViolet);
         Reset(CardEmerald);
         Reset(CardCrimson);
+        Reset(CardSky);
 
         var selected = ThemeManager.NormalizeTheme(theme) switch
         {
@@ -367,10 +511,11 @@ public partial class MainWindow
             ThemeManager.Violet => CardViolet,
             ThemeManager.Emerald => CardEmerald,
             ThemeManager.Crimson => CardCrimson,
+            ThemeManager.Sky => CardSky,
             _ => CardObsidian,
         };
-        selected.Background = (Brush)Application.Current.Resources["AccentLight"];
-        selected.BorderBrush = (Brush)Application.Current.Resources["Accent"];
+        selected.Background = ResourceBrush("AccentLight", FallbackAccentLight);
+        selected.BorderBrush = ResourceBrush("Accent", FallbackAccent);
     }
 
     /// <summary>外观风格（视觉世界）卡片选中态：Fluent = Win11 云母，Glass = Liquid Glass 黑玻璃。</summary>
@@ -379,15 +524,15 @@ public partial class MainWindow
         void Reset(Border card)
         {
             card.Background = Brushes.Transparent;
-            card.BorderBrush = (Brush)Application.Current.Resources["CardBorder"];
+            card.BorderBrush = ResourceBrush("CardBorder", FallbackCardBorder);
         }
 
         Reset(CardWorldFluent);
         Reset(CardWorldGlass);
 
         var selected = ThemeManager.IsGlassWorld(world) ? CardWorldGlass : CardWorldFluent;
-        selected.Background = (Brush)Application.Current.Resources["AccentLight"];
-        selected.BorderBrush = (Brush)Application.Current.Resources["Accent"];
+        selected.Background = ResourceBrush("AccentLight", FallbackAccentLight);
+        selected.BorderBrush = ResourceBrush("Accent", FallbackAccent);
     }
 
     private void ThemeCard_Click(object sender, System.Windows.Input.MouseButtonEventArgs e)
@@ -399,6 +544,16 @@ public partial class MainWindow
         }
     }
 
+    /// <summary>主题卡片的键盘操作路径：回车/空格与鼠标点击同一入口。</summary>
+    private void ThemeCard_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key is not (Key.Enter or Key.Space)) return;
+        if (sender is not Border { Tag: string tag }) return;
+        e.Handled = true;
+        _pendingTheme = tag;
+        ApplyThemePreview();
+    }
+
     private void WorldCard_Click(object sender, System.Windows.Input.MouseButtonEventArgs e)
     {
         if (sender is Border { Tag: string tag })
@@ -406,6 +561,16 @@ public partial class MainWindow
             _pendingWorld = ThemeManager.NormalizeWorld(tag);
             ApplyThemePreview();
         }
+    }
+
+    /// <summary>外观风格卡片的键盘操作路径：回车/空格与鼠标点击同一入口。</summary>
+    private void WorldCard_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key is not (Key.Enter or Key.Space)) return;
+        if (sender is not Border { Tag: string tag }) return;
+        e.Handled = true;
+        _pendingWorld = ThemeManager.NormalizeWorld(tag);
+        ApplyThemePreview();
     }
 
     private void BtnThemeCancel_Click(object sender, RoutedEventArgs e) => CancelThemeOverlay();
@@ -494,7 +659,7 @@ public partial class MainWindow
 
         if (padMissing)
         {
-            AppendLog("ViGEmBus 驱动未安装：开始挂机时会自动静默安装（需管理员授权，首次约 10-30 秒）。", LogLevel.Warn);
+            AppendLog("未检测到 ViGEmBus 驱动：开始挂机时会自动安装（需管理员授权，首次约 10–30 秒）", LogLevel.Warn);
         }
         if (win is null)
             AppendLog("未找到 eFootball 游戏窗口，请先启动游戏（无需置顶）。", LogLevel.Warn);
@@ -517,12 +682,14 @@ public partial class MainWindow
                 || _workerHost is { ScenarioRunning: true } || _starting)
                 return;
 
-            EfootballBot.Core.Input.PhysicalPadControl.WriteShimScripts();
-
             await Task.Run(() =>
             {
                 try
                 {
+                    // W14：shim 写盘（建目录 + 写文件）也放进后台——之前在 await 之前同步跑，
+                    // 仍堵 UI 线程。顺序保持：先写 shim，再清遗留/注册任务
+                    //（EnsureTasksRegistered 内部也会写一次 shim）。
+                    EfootballBot.Core.Input.PhysicalPadControl.WriteShimScripts();
                     EfootballBot.Core.Input.PhysicalPadControl.LegacyHidHideCleanupOnce();
                     EfootballBot.Core.Input.PhysicalPadControl.EnsureTasksRegistered();
 
@@ -533,7 +700,7 @@ public partial class MainWindow
                         || EfootballBot.Core.Input.PhysicalPadControl.HasDisabledGamepad())
                     {
                         Dispatcher.BeginInvoke(() =>
-                            AppendLog("检测到仍被禁用的真实手柄，正在恢复…", LogLevel.Info));
+                            AppendLog("检测到仍被禁用的真实手柄，正在恢复（启动时）…", LogLevel.Info));
                         if (EfootballBot.Core.System.Elevation.IsCurrentProcessElevated())
                         {
                             if (!EfootballBot.Core.Input.PhysicalPadControl.IsBotSessionActive())
@@ -661,17 +828,44 @@ public partial class MainWindow
 
     private void MainWindow_SizeChanged(object sender, SizeChangedEventArgs e)
     {
+        // 窄窗（< 1120）下收起 RunBar 的文本，只留状态点与三个圆形按钮，顶栏不再溢出压住导航胶囊。
+        // 放在 Home 提前返回之前：顶栏常驻，与当前页无关。
+        ApplyRunBarCompact(e.NewSize.Width < 1120);
         if (!IsLoaded || _currentNav == NavMode.Home) return;
         if (e.NewSize.Width < 1120 && !_rightUserCollapsed && !_userPinnedRightPanel && RightRail.Visibility != Visibility.Visible)
         {
             _autoCollapsedRightPanel = true;
             SetRightPanelCollapsed(true);
         }
-        else if (e.NewSize.Width >= 1120 && _autoCollapsedRightPanel)
+        else if (e.NewSize.Width >= 1120 && _autoCollapsedRightPanel && _currentNav == NavMode.Game)
         {
+            // 自动恢复只在挂机页执行：工具页/关于页的右栏默认收起，不应被拉宽动作展开。
+            // 离开挂机页时 NavigateTo 已清掉该标志，这里是第二道 guard。
             _autoCollapsedRightPanel = false;
-            if (!_rightUserCollapsed) SetRightPanelCollapsed(false);
+            if (!_rightUserCollapsed)
+            {
+                // 与导航进页同一待遇：只淡入、不做列宽动画——拉宽瞬间列宽动画会与窗口
+                // 缩放抢布局，同样造成横向挤压抖动。仅当右栏确实处于收起态才置位，
+                // 否则 IsVisibleChanged 不触发、标志会泄漏到下一次手动展开。
+                if (RightPanel.Visibility != Visibility.Visible) _suppressRightPanelAnim = true;
+                SetRightPanelCollapsed(false);
+            }
         }
+    }
+
+    /// <summary>
+    /// RunBar 窄窗紧凑模式：收起状态/模式/场次/时长四段文本与两条 1px 分隔线，只留状态点与三个圆形按钮。
+    /// </summary>
+    private void ApplyRunBarCompact(bool compact)
+    {
+        if (RunBar is null) return;
+        var visibility = compact ? Visibility.Collapsed : Visibility.Visible;
+        RunBar.TxtRunBarState.Visibility = visibility;
+        RunBar.TxtRunBarMode.Visibility = visibility;
+        RunBar.TxtRunBarMatches.Visibility = visibility;
+        RunBar.TxtRunBarElapsed.Visibility = visibility;
+        RunBar.RunBarSepState.Visibility = visibility;
+        RunBar.RunBarSepButtons.Visibility = visibility;
     }
 
 

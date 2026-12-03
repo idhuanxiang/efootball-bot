@@ -57,7 +57,7 @@ public partial class MainWindow
         /// <summary>内核测速给出的可用性（可用 / 受限 / 不可用 / 失败）；空 = 未测。</summary>
         public string StateText { get => _stateText; set { _stateText = value; Raise(nameof(StateText)); } }
 
-        private Brush _dotBrush = (Brush)Application.Current.Resources["EnvDotIdle"];
+        private Brush _dotBrush = ResourceBrush("EnvDotIdle", Brushes.Gray);
         public Brush DotBrush { get => _dotBrush; set { _dotBrush = value; Raise(nameof(DotBrush)); } }
 
         private int _ms = int.MinValue; // int.MinValue=未测，-1=失败
@@ -67,20 +67,29 @@ public partial class MainWindow
             set
             {
                 _ms = value;
-                if (value == int.MinValue) { DelayText = "—"; DotBrush = Idle; }
-                else if (value < 0) { DelayText = "×"; DotBrush = Idle; }
-                else
-                {
-                    DelayText = $"{value} ms";
-                    DotBrush = value < 60 ? Ok : value < 150 ? Warn : Bad;
-                }
+                if (value == int.MinValue) DelayText = "—";
+                else if (value < 0) DelayText = "×";
+                else DelayText = $"{value} ms";
+                RefreshDotBrush();
             }
         }
 
-        private static Brush Ok => (Brush)Application.Current.Resources["AccentGlow"];
-        private static Brush Warn => (Brush)Application.Current.Resources["Warning"];
-        private static Brush Bad => (Brush)Application.Current.Resources["Danger"];
-        private static Brush Idle => (Brush)Application.Current.Resources["EnvDotIdle"];
+        /// <summary>W7：按当前 Ms 重算延迟圆点色。构造/Ms 里捕获的画笔实例在主题切换后不会
+        /// 跟着变（ThemeManager.ApplyThemeCore 是替换实例），主题落定后由本方法统一重算。</summary>
+        internal void RefreshDotBrush()
+        {
+            DotBrush = _ms == int.MinValue || _ms < 0 ? Idle : _ms < 60 ? Ok : _ms < 150 ? Warn : Bad;
+        }
+
+        // AccentGlow 的 fallback：只在 Application 资源未建好 / token 缺失时用，
+        // 取值 = 默认主题（黑曜极夜 / Glass）的 token 真实值 #FFD4D4DC（浅灰）。
+        // 正常运行时 ThemeManager.ApplyThemeCore 全量写入 palette，fallback 不触发；
+        // 旧 fallback MediumSeaGreen 是饱和绿，与 6 套主题的 AccentGlow（浅灰/淡紫/薄荷/浅红/浅蓝）全都不符。
+        private static readonly Brush AccentGlowFallback = new SolidColorBrush(Color.FromRgb(0xD4, 0xD4, 0xDC));
+        private static Brush Ok => ResourceBrush("AccentGlow", AccentGlowFallback);
+        private static Brush Warn => ResourceBrush("Warning", Brushes.Orange);
+        private static Brush Bad => ResourceBrush("Danger", Brushes.Red);
+        private static Brush Idle => ResourceBrush("EnvDotIdle", Brushes.Gray);
 
         public event PropertyChangedEventHandler? PropertyChanged;
         private void Raise(string name) => PropertyChanged?.Invoke(this, new(name));
@@ -102,6 +111,7 @@ public partial class MainWindow
 
     private void InitNetworkPage()
     {
+        EnsureNetworkThemeRefreshHooked();
         if (LvServers.ItemsSource is null)
         {
             foreach (var t in Probe.Targets)
@@ -131,6 +141,23 @@ public partial class MainWindow
         UpdateServerSummary();
         RefreshLineState();
         CheckSectionCoverage();
+    }
+
+    // W7：主题切换后两张表的延迟圆点不跟随（DotBrush 在构造/Ms 时捕获了旧画笔实例）。
+    // 只订阅一次，沿两张 live 集合重算——行可增删，逐行订阅会让已删的行被静态事件继续持有。
+    private bool _networkThemeHooked;
+
+    private void EnsureNetworkThemeRefreshHooked()
+    {
+        if (_networkThemeHooked) return;
+        _networkThemeHooked = true;
+        ThemeManager.ThemeApplied += OnThemeAppliedRefreshServerDots;
+    }
+
+    private void OnThemeAppliedRefreshServerDots()
+    {
+        foreach (var row in _serverRows) row.RefreshDotBrush();
+        foreach (var row in _githubRows) row.RefreshDotBrush();
     }
 
     /// <summary>
@@ -809,7 +836,7 @@ public partial class MainWindow
             }
             if (!_inGame.Start(out var err))
             {
-                DotInGame.Fill = (Brush)Application.Current.Resources["Danger"];
+                DotInGame.Fill = ResourceBrush("Danger", Brushes.Red);
                 TxtInGameState.Text = "启动失败";
                 TxtIgDetail.Text = err;
                 AppendLog(err, LogLevel.Warn);
@@ -915,7 +942,7 @@ public partial class MainWindow
             {
                 Text = "还没有结束的对局。打一把，比赛结束（对手切换/数据停止）时会自动出一条。",
                 FontSize = Typography.Size11,
-                Foreground = (Brush)Application.Current.Resources["TextMuted"],
+                Foreground = ResourceBrush("TextMuted", Brushes.Gray),
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 2, 0, 0),
             });
@@ -925,8 +952,8 @@ public partial class MainWindow
         {
             Brush color = m.Grade.StartsWith("优秀", StringComparison.Ordinal) ? BrushOk
                 : m.Grade.StartsWith("良好", StringComparison.Ordinal) ? BrushOk
-                : m.Grade.StartsWith("一般", StringComparison.Ordinal) ? (Brush)Application.Current.Resources["Warning"]
-                : (Brush)Application.Current.Resources["Danger"];
+                : m.Grade.StartsWith("一般", StringComparison.Ordinal) ? ResourceBrush("Warning", Brushes.Orange)
+                : ResourceBrush("Danger", Brushes.Red);
             var row = new Grid { Margin = new Thickness(0, 1, 0, 1) };
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(3) });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -937,7 +964,7 @@ public partial class MainWindow
             {
                 Text = m.Line,
                 FontSize = Typography.Size11,
-                Foreground = (Brush)Application.Current.Resources["TextSecondary"],
+                Foreground = ResourceBrush("TextSecondary", Brushes.LightGray),
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 Margin = new Thickness(8, 1, 0, 1),
             };
@@ -952,8 +979,8 @@ public partial class MainWindow
     {
         TxtInGameState.Text = s.State;
         DotInGame.Fill = s.DelayMs < 0 ? BrushIdle : s.DelayMs < 60 ? BrushOk
-            : s.DelayMs < 150 ? (Brush)Application.Current.Resources["Warning"]
-            : (Brush)Application.Current.Resources["Danger"];
+            : s.DelayMs < 150 ? ResourceBrush("Warning", Brushes.Orange)
+            : ResourceBrush("Danger", Brushes.Red);
 
         // 「延迟」这一格显示真延迟（到对局地域服务器的实测 RTT，与游戏内天线格同口径）；
         // 拿不到服务器实测时退回链路 RTT，并在明细里注明口径
@@ -971,16 +998,16 @@ public partial class MainWindow
         };
         TxtIgDelay.Text = shownMs < 0 ? "—" : shownMs + " ms";
         TxtIgDelay.Foreground = shownMs < 0 ? BrushIdle : shownMs < 60 ? BrushOk
-            : shownMs < 110 ? (Brush)Application.Current.Resources["Warning"]
-            : (Brush)Application.Current.Resources["Danger"];
+            : shownMs < 150 ? ResourceBrush("Warning", Brushes.Orange)
+            : ResourceBrush("Danger", Brushes.Red);
 
         // LossPct < 0 = 不可测（对端从不回 ICMP / 还没探测）：显示「—」而不是 0%，更不是 100%
         bool lossKnown = s.LossPct >= 0;
         TxtIgLoss.Text = !lossKnown ? "—" : s.LossPct <= 0.05 ? "0%" : $"{s.LossPct:0.#}%";
         TxtIgLoss.Foreground = !lossKnown ? BrushIdle
             : s.LossPct < 1 ? BrushOk
-            : s.LossPct < 5 ? (Brush)Application.Current.Resources["Warning"]
-            : (Brush)Application.Current.Resources["Danger"];
+            : s.LossPct < 5 ? ResourceBrush("Warning", Brushes.Orange)
+            : ResourceBrush("Danger", Brushes.Red);
 
         TxtIgRemote.Text = s.Remote;
         TxtIgRegion.Text = s.Region;
@@ -1007,13 +1034,25 @@ public partial class MainWindow
         if (_overlay is { IsVisible: true }) _overlay.Update(s);
     }
 
+    // 网络页延迟折线上次画出的样本与画布尺寸：相同则跳过全量重建（快照每秒来一次，样本常无变化）。
+    // 只在真正重建时更新快照；面板隐藏时不记快照（画布可能还是空的，显示后仍需画一次）。
+    private int[]? _igSparkLastSamples;
+    private double _igSparkLastW;
+    private double _igSparkLastH;
+
     private void DrawIgSpark(IReadOnlyList<int> samples)
     {
         if (NetworkPanel.Visibility != Visibility.Visible) return;
-        CvIgSpark.Children.Clear();
-        if (samples.Count < 2) return;
         double w = CvIgSpark.ActualWidth;
         double h = CvIgSpark.ActualHeight;
+        if (_igSparkLastSamples is not null && w == _igSparkLastW && h == _igSparkLastH
+            && _igSparkLastSamples.Length == samples.Count && samples.SequenceEqual(_igSparkLastSamples))
+            return;
+        _igSparkLastSamples = samples.ToArray();
+        _igSparkLastW = w;
+        _igSparkLastH = h;
+        CvIgSpark.Children.Clear();
+        if (samples.Count < 2) return;
         if (w < 10 || h < 5) return;
         int peak = Math.Max(200, samples.Where(v => v > 0).DefaultIfEmpty(200).Max());
         var geo = new StreamGeometry();

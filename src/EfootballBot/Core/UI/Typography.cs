@@ -18,8 +18,11 @@ public static class Typography
     public const double Size13 = 13;
     public const double Size13_5 = 13.5;
     public const double Size14 = 14;
+    public const double Size14_5 = 14.5;
     public const double Size15 = 15;
     public const double Size16 = 16;
+    public const double Size19_5 = 19.5;
+    public const double Size20 = 20;
     public const double Size21 = 21;
     public const double Size22 = 22;
     public const double Size27 = 27;

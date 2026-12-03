@@ -45,6 +45,14 @@ public sealed class NavRoute
 
     /// <summary>进入本页要跑的一次性刷新（重扫日志文件、刷新网络页状态…）。</summary>
     public Action? OnEnter { get; init; }
+
+    /// <summary>
+    /// 进入本页要跑的重活（曲线重建、建表、磁盘读…）：不在切页淡入的同一个 UI tick 里跑，
+    /// NavigateTo 会把它推迟到淡入（PageFade）结束后再执行，到时若已切走则丢弃。
+    /// 只做数据刷新，不做可见性/页签切换——后者必须留在 <see cref="OnEnter"/> 里同步跑，
+    /// 否则切段会闪错内容。
+    /// </summary>
+    public Action? OnEnterDeferred { get; init; }
 }
 
 /// <summary>
