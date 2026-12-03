@@ -63,8 +63,10 @@ public partial class MainWindow
     private Canvas? _weekIntroTraveler;
     private List<System.Windows.Shapes.Ellipse>? _weekIntroDots;
     private Border? _weekIntroBubble;
-    // 曲线绘图区上下边距：柱状图壳子已删，顶部不再给场次数字留位、底部不再给星期行留位，线用满画布高度。
-    private const double WeekPlotTop = 8;
+    // 曲线绘图区上下左右边距：顶部留准星胶囊/峰值圆点呼吸空间，底部留星期轴标签，左右贴边留 12px 边距。
+    private const double WeekPlotTop = 14;
+    private const double WeekPlotBottom = 24;
+    private const double WeekPlotPadX = 12;
 
     // 准星（W15 股票图样式）：吸附在最近一天的数据点上，只改已有元素位置，不重建曲线。
     // 开场等待/进行中 _weekLineIntro 非空，准星不出现；重建时 Children.Clear() 会丢弃元素，
@@ -163,22 +165,23 @@ public partial class MainWindow
         var glowColor = (TryFindResource("AccentGlow") as SolidColorBrush)?.Color ?? Color.FromRgb(0xC0, 0x84, 0xFC);
         var accentColor = (TryFindResource("Accent") as SolidColorBrush)?.Color ?? Color.FromRgb(0x8B, 0x5C, 0xF6);
 
-        // 折线点位：x 取列中心，y 按场次映射到 plotTop..plotBottom。
-        // 上下各留 WeekPlotTop（8px）边距，线用满画布高度，不再给场次数字与星期行留位。
+        // 折线点位：x 铺满左右边距，y 按场次映射到 plotTop..plotBottom。
         double cw = CvWeekLine.ActualWidth;
         double ch = CvWeekLine.ActualHeight;
         var pts = new Point[week.Length];
         if (cw >= 10 && ch >= 10)
         {
-            double plotTop = WeekPlotTop, plotBottom = ch - WeekPlotTop;
+            double plotTop = WeekPlotTop, plotBottom = ch - WeekPlotBottom;
+            double spanW = Math.Max(1, cw - WeekPlotPadX * 2);
+            int denom = Math.Max(1, week.Length - 1);
             for (int i = 0; i < week.Length; i++)
-                pts[i] = new Point((i + 0.5) * cw / week.Length,
+                pts[i] = new Point(WeekPlotPadX + i * spanW / denom,
                                    plotBottom - (plotBottom - plotTop) * week[i].Matches / max);
-        }
 
-        // 画线
-        if (pts.Length >= 2 && cw >= 10 && ch >= 10)
-            DrawWeekLine(pts, WeekPlotTop, ch - WeekPlotTop, accentColor, glowColor, week);
+            // 画线
+            if (pts.Length >= 2)
+                DrawWeekLine(pts, plotTop, plotBottom, accentColor, glowColor, week);
+        }
 
         UpdateHomeWeekSummary(week);
 
@@ -225,7 +228,7 @@ public partial class MainWindow
         return $"{day:MM-dd} {WeekDayCn(day.DayOfWeek)} · {w.Matches} 场 · {FormatDur(w.Seconds)}";
     }
 
-    /// <summary>准星胶囊定位：居中于数据点上方 34px，左右按当前画布宽夹紧，顶部不超画布上缘。</summary>
+    /// <summary>准星胶囊定位：平时居中于数据点上方；接近峰值顶边时自动避让到点左/右侧，不遮挡数据点。</summary>
     private void PositionWeekCrosshairCapsule()
     {
         if (_weekCrossCapsule is null || _weekLinePts is null || CvWeekLine is null) return;
@@ -234,8 +237,20 @@ public partial class MainWindow
         _weekCrossCapsule.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
         double w = _weekCrossCapsule.DesiredSize.Width;
         double cw = CvWeekLine.ActualWidth;
-        double left = Math.Clamp(_weekLinePts[i].X - w / 2, 0, Math.Max(0, cw - w));
-        double top = Math.Max(0, _weekLinePts[i].Y - 34);
+        var pt = _weekLinePts[i];
+        double left, top;
+        if (pt.Y >= 32)
+        {
+            left = Math.Clamp(pt.X - w / 2, 0, Math.Max(0, cw - w));
+            top = pt.Y - 30;
+        }
+        else
+        {
+            top = Math.Max(0, pt.Y - 11);
+            left = pt.X - w - 12 >= 0
+                ? pt.X - w - 12
+                : Math.Min(Math.Max(0, cw - w), pt.X + 12);
+        }
         Canvas.SetLeft(_weekCrossCapsule, left);
         Canvas.SetTop(_weekCrossCapsule, top);
     }
@@ -252,10 +267,10 @@ public partial class MainWindow
         _weekCrossLine.X2 = pt.X;
         _weekCrossLine.Y1 = _weekLinePlotTop;
         _weekCrossLine.Y2 = _weekLineBaselineY;
-        Canvas.SetLeft(_weekCrossHalo, pt.X - 9);
-        Canvas.SetTop(_weekCrossHalo, pt.Y - 9);
-        Canvas.SetLeft(_weekCrossDot, pt.X - 5.5);
-        Canvas.SetTop(_weekCrossDot, pt.Y - 5.5);
+        Canvas.SetLeft(_weekCrossHalo, pt.X - 8);
+        Canvas.SetTop(_weekCrossHalo, pt.Y - 8);
+        Canvas.SetLeft(_weekCrossDot, pt.X - 4.5);
+        Canvas.SetTop(_weekCrossDot, pt.Y - 4.5);
         _weekCrossCapsuleText.Text = WeekCrosshairText(index);
         PositionWeekCrosshairCapsule();
         _weekCrossLine.Visibility = Visibility.Visible;
@@ -457,22 +472,45 @@ public partial class MainWindow
         return (left, top);
     }
 
-    /// <summary>近 7 天曲线：水平切线三次贝塞尔平滑折线 + 面积填充 + 圆点 + 描绘展开。
-    /// 平滑算法：控制点只水平拉（c1=(x_i+0.35dx, y_i)，c2=(x_{i+1}-0.35dx, y_{i+1})），
-    /// 曲线过全部数据点、y 不超出数据范围，不会像 Catmull-Rom 那样在 0 场日附近越界。
-    /// 面积填充（W15 已有，沿用）：沿曲线向下的 Accent 渐变（上 0x48 → 下 0x04 至底部接近透明），
-    /// 复用现有线条色，深/浅主题共用，不写死只适合深色的颜色。
-    /// 准星（W15 股票图样式）：鼠标在图表上移动时，垂直虚线 + 发光圆点吸附在最近一天的数据点上，
-    /// 顶部等宽字体胶囊同步显示该天日期/场次/时长；只改已有元素位置，不重建曲线，不新增 BlurEffect。
-    /// 开场描绘期间准星不出现（_weekLineIntro 非空即拦住），描绘结束后圆点停在最后一天、准星接管。
-    /// 开场动画（每次进入首页播一次）：线与光晕 1000ms 从左往右描出，行走圆点带着
-    /// 数值气泡沿同一几何走，面积从 35% 处淡入，7 个圆点依次弹出，数字标签末尾淡入。
-    /// 减弱动态开时全部跳过、一次画到终态；已起播的开场被重建打断后不再重播。
-    /// 画法照搬 ConnectionOverlay.DrawSpark（StreamGeometry + Freeze）。</summary>
+    /// <summary>Fritsch–Carlson 单调三次样条切线斜率，保证曲线平滑、过全部数据点且严格保单调不越界。</summary>
+    private static double[] ComputeMonotoneTangents(Point[] pts)
+    {
+        int n = pts.Length;
+        var m = new double[n];
+        if (n < 2) return m;
+        var d = new double[n - 1];
+        for (int i = 0; i < n - 1; i++)
+            d[i] = (pts[i + 1].Y - pts[i].Y) / Math.Max(1e-6, pts[i + 1].X - pts[i].X);
+        m[0] = d[0];
+        m[n - 1] = d[n - 2];
+        for (int i = 1; i < n - 1; i++)
+            m[i] = d[i - 1] * d[i] <= 0 ? 0 : 2 * d[i - 1] * d[i] / (d[i - 1] + d[i]);
+        for (int i = 0; i < n - 1; i++)
+        {
+            if (Math.Abs(d[i]) < 1e-6)
+            {
+                m[i] = 0;
+                m[i + 1] = 0;
+                continue;
+            }
+            double a = m[i] / d[i];
+            double b = m[i + 1] / d[i];
+            double s = a * a + b * b;
+            if (s > 9)
+            {
+                double tau = 3.0 / Math.Sqrt(s);
+                m[i] = tau * a * d[i];
+                m[i + 1] = tau * b * d[i];
+            }
+        }
+        return m;
+    }
+
+    /// <summary>近 7 天曲线：单调三次样条平滑曲线 + 3 段渐变面积 + 极简节点 + 星期轴 + 描绘展开。</summary>
     private void DrawWeekLine(Point[] pts, double plotTop, double baselineY, Color accent, Color glow,
                               DayStat[] week)
     {
-        // 兜底：控制点 y 夹紧到绘图区（水平切线算法的控制点 y 本来就等于端点 y，不会越界）。
+        // 兜底：点位 y 夹紧到绘图区
         var clamped = new Point[pts.Length];
         for (int i = 0; i < pts.Length; i++)
             clamped[i] = new Point(pts[i].X, Math.Clamp(pts[i].Y, plotTop, baselineY));
@@ -483,6 +521,32 @@ public partial class MainWindow
         _weekLinePlotTop = plotTop;
         _weekLineBaselineY = baselineY;
 
+        // 像素对齐的 50% 虚线参考线与底部基线（与曲线左右端点对齐，避免 XAML 硬编码边距错位）
+        double midY = Math.Round((plotTop + baselineY) / 2.0) + 0.5;
+        var midGuide = new System.Windows.Shapes.Line
+        {
+            X1 = pts[0].X, X2 = pts[^1].X, Y1 = midY, Y2 = midY,
+            StrokeThickness = 1,
+            StrokeDashArray = new DoubleCollection { 3, 4 },
+            Opacity = 0.45,
+            SnapsToDevicePixels = true,
+            IsHitTestVisible = false,
+        };
+        midGuide.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty, "Divider");
+        double baseY = Math.Round(baselineY) + 0.5;
+        var baseGuide = new System.Windows.Shapes.Line
+        {
+            X1 = pts[0].X, X2 = pts[^1].X, Y1 = baseY, Y2 = baseY,
+            StrokeThickness = 1,
+            Opacity = 0.75,
+            SnapsToDevicePixels = true,
+            IsHitTestVisible = false,
+        };
+        baseGuide.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty, "Divider");
+        CvWeekLine.Children.Add(midGuide);
+        CvWeekLine.Children.Add(baseGuide);
+
+        double[] tangents = ComputeMonotoneTangents(pts);
         var lineGeo = new StreamGeometry();
         var fillGeo = new StreamGeometry();
         using (var lctx = lineGeo.Open())
@@ -493,9 +557,9 @@ public partial class MainWindow
             fctx.LineTo(pts[0], false, false);
             for (int i = 0; i < pts.Length - 1; i++)
             {
-                double k = (pts[i + 1].X - pts[i].X) * 0.35;
-                Point c1 = new Point(pts[i].X + k, pts[i].Y);
-                Point c2 = new Point(pts[i + 1].X - k, pts[i + 1].Y);
+                double dx = pts[i + 1].X - pts[i].X;
+                Point c1 = new Point(pts[i].X + dx / 3.0, Math.Clamp(pts[i].Y + tangents[i] * dx / 3.0, plotTop, baselineY));
+                Point c2 = new Point(pts[i + 1].X - dx / 3.0, Math.Clamp(pts[i + 1].Y - tangents[i + 1] * dx / 3.0, plotTop, baselineY));
                 lctx.BezierTo(c1, c2, pts[i + 1], true, false);
                 fctx.BezierTo(c1, c2, pts[i + 1], false, false);
             }
@@ -504,30 +568,37 @@ public partial class MainWindow
         lineGeo.Freeze();
         fillGeo.Freeze();
 
-        var fillBrush = new LinearGradientBrush(
-            Color.FromArgb(0x48, accent.R, accent.G, accent.B),
-            Color.FromArgb(0x04, accent.R, accent.G, accent.B),
-            new Point(0, 0), new Point(0, 1));
+        var fillBrush = new LinearGradientBrush
+        {
+            StartPoint = new Point(0, 0),
+            EndPoint = new Point(0, 1),
+        };
+        fillBrush.GradientStops.Add(new GradientStop(Color.FromArgb(0x2E, accent.R, accent.G, accent.B), 0.0));
+        fillBrush.GradientStops.Add(new GradientStop(Color.FromArgb(0x0E, accent.R, accent.G, accent.B), 0.55));
+        fillBrush.GradientStops.Add(new GradientStop(Color.FromArgb(0x00, accent.R, accent.G, accent.B), 1.0));
         fillBrush.Freeze();
         var fillPath = new System.Windows.Shapes.Path { Data = fillGeo, Fill = fillBrush };
 
-        // 光晕：同几何、粗 5px、Accent 色、透明度 0.3（不新增 BlurEffect）
+        // 光晕：柔和内敛（4.5px / 0.14 透明），不发白不糊
         var haloBrush = new SolidColorBrush(accent);
         haloBrush.Freeze();
         var haloPath = new System.Windows.Shapes.Path
         {
-            Data = lineGeo, Stroke = haloBrush, StrokeThickness = 6, Opacity = 0.35,
+            Data = lineGeo, Stroke = haloBrush, StrokeThickness = 4.5, Opacity = 0.14,
             StrokeLineJoin = PenLineJoin.Round,
             StrokeStartLineCap = PenLineCap.Round,
             StrokeEndLineCap = PenLineCap.Round,
         };
 
-        // 主线：2px、紫色渐变 #C084FC → #8B5CF6
-        var lineBrush = new LinearGradientBrush(glow, accent, new Point(0, 0), new Point(1, 0));
+        // 主线：2px 渐变，从柔和 Accent 过渡到高光 Glow
+        var lineBrush = new LinearGradientBrush(
+            Color.FromArgb(0xB8, accent.R, accent.G, accent.B),
+            glow,
+            new Point(0, 0), new Point(1, 0));
         lineBrush.Freeze();
         var linePath = new System.Windows.Shapes.Path
         {
-            Data = lineGeo, Stroke = lineBrush, StrokeThickness = 2.5,
+            Data = lineGeo, Stroke = lineBrush, StrokeThickness = 2.0,
             StrokeLineJoin = PenLineJoin.Round,
             StrokeStartLineCap = PenLineCap.Round,
             StrokeEndLineCap = PenLineCap.Round,
@@ -537,51 +608,110 @@ public partial class MainWindow
         CvWeekLine.Children.Add(haloPath);
         CvWeekLine.Children.Add(linePath);
 
-        // 圆点：今日更大更亮，0 场那天用淡色点，线不断
-        var dots = new List<System.Windows.Shapes.Ellipse>(pts.Length);
+        // 极简数据点：0 场历史天不画大圆珠，保留干净基线；有场次天用小圆点；今日配柔光外环 + 亮心
+        var dots = new List<System.Windows.Shapes.Ellipse>(pts.Length + 1);
+        var dotEntries = new List<(System.Windows.Shapes.Ellipse dot, int dayIndex)>(pts.Length + 1);
         for (int i = 0; i < pts.Length; i++)
         {
             bool hot = i == week.Length - 1;
             bool empty = week[i].Matches == 0;
-            double r = hot ? 5.5 : 4;
-            var dot = new System.Windows.Shapes.Ellipse
+            if (!hot && empty) continue;
+            if (hot)
             {
-                Width = r * 2,
-                Height = r * 2,
-                Fill = new SolidColorBrush(empty ? Color.FromArgb(0x59, 0xFF, 0xFF, 0xFF)
-                                                 : hot ? glow : accent),
-                Stroke = hot ? new SolidColorBrush(Color.FromArgb(0xD9, 0xFF, 0xFF, 0xFF)) : null,
-                StrokeThickness = hot ? 1.5 : 0,
+                const double rRing = 7.5;
+                var ring = new System.Windows.Shapes.Ellipse
+                {
+                    Width = rRing * 2,
+                    Height = rRing * 2,
+                    Fill = new SolidColorBrush(Color.FromArgb(0x26, accent.R, accent.G, accent.B)),
+                    IsHitTestVisible = false,
+                };
+                Canvas.SetLeft(ring, pts[i].X - rRing);
+                Canvas.SetTop(ring, pts[i].Y - rRing);
+                CvWeekLine.Children.Add(ring);
+                dots.Add(ring);
+                dotEntries.Add((ring, i));
+
+                const double r = 3.5;
+                var dot = new System.Windows.Shapes.Ellipse
+                {
+                    Width = r * 2,
+                    Height = r * 2,
+                    Fill = new SolidColorBrush(empty ? accent : glow),
+                    Stroke = new SolidColorBrush(Color.FromArgb(0xE6, 0xFF, 0xFF, 0xFF)),
+                    StrokeThickness = 1.5,
+                    IsHitTestVisible = false,
+                };
+                Canvas.SetLeft(dot, pts[i].X - r);
+                Canvas.SetTop(dot, pts[i].Y - r);
+                CvWeekLine.Children.Add(dot);
+                dots.Add(dot);
+                dotEntries.Add((dot, i));
+            }
+            else
+            {
+                const double r = 2.6;
+                var dot = new System.Windows.Shapes.Ellipse
+                {
+                    Width = r * 2,
+                    Height = r * 2,
+                    Fill = new SolidColorBrush(accent),
+                    Stroke = new SolidColorBrush(Color.FromArgb(0xB0, 0x10, 0x10, 0x14)),
+                    StrokeThickness = 1.0,
+                    IsHitTestVisible = false,
+                };
+                Canvas.SetLeft(dot, pts[i].X - r);
+                Canvas.SetTop(dot, pts[i].Y - r);
+                CvWeekLine.Children.Add(dot);
+                dots.Add(dot);
+                dotEntries.Add((dot, i));
+            }
+        }
+
+        // 底部星期轴标签（今天高亮、其余柔和）
+        double cwLabel = CvWeekLine.ActualWidth;
+        var todayDate = DateTime.Now.Date;
+        for (int i = 0; i < week.Length; i++)
+        {
+            var day = todayDate.AddDays(i - (week.Length - 1));
+            bool isToday = i == week.Length - 1;
+            var lbl = new TextBlock
+            {
+                Text = isToday ? "今天" : WeekDayCn(day.DayOfWeek),
+                FontSize = 10,
+                FontWeight = isToday ? FontWeights.SemiBold : FontWeights.Normal,
+                Opacity = isToday ? 0.9 : 0.6,
+                IsHitTestVisible = false,
             };
-            Canvas.SetLeft(dot, pts[i].X - r);
-            Canvas.SetTop(dot, pts[i].Y - r);
-            CvWeekLine.Children.Add(dot);
-            dots.Add(dot);
+            lbl.SetResourceReference(TextBlock.ForegroundProperty, isToday ? "TextSecondary" : "TextMuted");
+            lbl.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            double lx = Math.Clamp(pts[i].X - lbl.DesiredSize.Width / 2.0, 0, Math.Max(0, cwLabel - lbl.DesiredSize.Width));
+            Canvas.SetLeft(lbl, lx);
+            Canvas.SetTop(lbl, baselineY + 6);
+            CvWeekLine.Children.Add(lbl);
         }
 
         // 准星（W15）：垂直虚线 + 发光圆点 + 顶部等宽胶囊，初始隐藏，鼠标移动时吸附到最近数据点。
-        // 与开场描绘共用同一条线色（accent/glow），虚线用 AccentGlow token 跟随主题，
-        // 胶囊沿用开场气泡的深底白字（深/浅主题下都看得清）；不新增 BlurEffect。
         var crossLine = new System.Windows.Shapes.Line
         {
             StrokeThickness = 1,
-            StrokeDashArray = new DoubleCollection { 4, 3 },
-            Opacity = 0.8,
+            StrokeDashArray = new DoubleCollection { 3, 3 },
+            Opacity = 0.55,
             Visibility = Visibility.Collapsed,
             IsHitTestVisible = false,
         };
         crossLine.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty, "AccentGlow");
         var crossHalo = new System.Windows.Shapes.Ellipse
         {
-            Width = 18, Height = 18,
-            Fill = new SolidColorBrush(Color.FromArgb(0x40, accent.R, accent.G, accent.B)),
+            Width = 16, Height = 16,
+            Fill = new SolidColorBrush(Color.FromArgb(0x30, accent.R, accent.G, accent.B)),
             Visibility = Visibility.Collapsed,
             IsHitTestVisible = false,
         };
         var crossDot = new System.Windows.Shapes.Ellipse
         {
-            Width = 11, Height = 11, Fill = Brushes.White,
-            Stroke = new SolidColorBrush(glow), StrokeThickness = 2,
+            Width = 9, Height = 9, Fill = Brushes.White,
+            Stroke = new SolidColorBrush(glow), StrokeThickness = 1.8,
             Visibility = Visibility.Collapsed,
             IsHitTestVisible = false,
         };
@@ -596,10 +726,10 @@ public partial class MainWindow
         if (crossNumFont is not null) crossCapsuleText.FontFamily = crossNumFont;
         var crossCapsule = new Border
         {
-            Height = 20, CornerRadius = new CornerRadius(10),
-            Padding = new Thickness(8, 0, 8, 0),
+            Height = 22, CornerRadius = new CornerRadius(11),
+            Padding = new Thickness(9, 0, 9, 0),
             Background = new SolidColorBrush(Color.FromArgb(0xF2, 0x12, 0x12, 0x1A)),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(0x4D, 0xFF, 0xFF, 0xFF)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(0x38, 0xFF, 0xFF, 0xFF)),
             BorderThickness = new Thickness(1),
             Visibility = Visibility.Collapsed,
             IsHitTestVisible = false,
@@ -720,12 +850,12 @@ public partial class MainWindow
         // 4. 气泡文字：由进度回调按弧长占比切换（见 UpdateWeekLineIntro），不用关键帧——
         //    关键帧按 x 占比估算到达时间，与线上实际位置对不上。
 
-        // 5. 7 个静态圆点：行走圆点经过时依次弹出，200ms
-        for (int i = 0; i < dots.Count; i++)
+        // 5. 静态圆点（含今日外环）：行走圆点经过时依次弹出，200ms
+        foreach (var (dot, dayIdx) in dotEntries)
         {
-            double frac = pointFracs[i];
-            dots[i].RenderTransform = new ScaleTransform(0, 0);
-            dots[i].RenderTransformOrigin = new Point(0.5, 0.5);
+            double frac = pointFracs[dayIdx];
+            dot.RenderTransform = new ScaleTransform(0, 0);
+            dot.RenderTransformOrigin = new Point(0.5, 0.5);
             foreach (var prop in new[] { "(UIElement.RenderTransform).(ScaleTransform.ScaleX)",
                                          "(UIElement.RenderTransform).(ScaleTransform.ScaleY)" })
             {
@@ -734,7 +864,7 @@ public partial class MainWindow
                     BeginTime = TimeSpan.FromMilliseconds(introMs * frac),
                     EasingFunction = ease,
                 };
-                Storyboard.SetTarget(pop, dots[i]);
+                Storyboard.SetTarget(pop, dot);
                 Storyboard.SetTargetProperty(pop, new PropertyPath(prop));
                 sb.Children.Add(pop);
             }

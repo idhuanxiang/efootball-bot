@@ -445,11 +445,8 @@
                                             <TextBlock Text="近 7 天场次" FontSize="{StaticResource FontSize11_5}" FontWeight="SemiBold"
                                                        Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center"/>
                                         </DockPanel>
-                                        <Grid x:Name="WeekLineGrid" Height="96" Background="Transparent"
+                                        <Grid x:Name="WeekLineGrid" Height="110" Background="Transparent"
                                               MouseMove="WeekLineGrid_MouseMove" MouseLeave="WeekLineGrid_MouseLeave">
-                                            <!-- 50% 淡参考线 + 底部基线（对齐曲线基线） -->
-                                            <Border VerticalAlignment="Bottom" Margin="4,0,4,48" Height="1" Background="{DynamicResource Divider}" IsHitTestVisible="False"/>
-                                            <Border VerticalAlignment="Bottom" Margin="4,0,4,8" Height="1" Background="{DynamicResource Divider}" IsHitTestVisible="False"/>
                                             <Canvas x:Name="CvWeekLine" IsHitTestVisible="False" SizeChanged="CvWeekLine_SizeChanged"/>
                                         </Grid>
                                     </StackPanel>
