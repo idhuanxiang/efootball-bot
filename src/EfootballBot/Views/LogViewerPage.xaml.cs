@@ -50,16 +50,19 @@ public partial class LogViewerPage : UserControl
         var tbFactory = new FrameworkElementFactory(typeof(TextBlock));
         tbFactory.SetValue(TextBlock.TextWrappingProperty, TextWrapping.Wrap);
         tbFactory.SetValue(TextBlock.LineHeightProperty, 18.0);
-        // Recycling 复用时容器不重建，只换 DataContext，所以两个事件都接：初次实现走 Loaded，复用走 DataContextChanged。
+        // Recycling 复用时容器不重建，只换 DataContext：初次实现走 Loaded，在 Loaded 里再挂实例 DataContextChanged
+        //（FrameworkElement 没有 DataContextChangedEvent 这个静态路由事件字段，不能 AddHandler，只能实例订阅）。
         tbFactory.AddHandler(FrameworkElement.LoadedEvent, new RoutedEventHandler(OnLogRowLoaded));
-        tbFactory.AddHandler(FrameworkElement.DataContextChangedEvent,
-            new DependencyPropertyChangedEventHandler(OnLogRowDataContextChanged));
         return new DataTemplate(typeof(LogLine)) { VisualTree = tbFactory };
     }
 
     private static void OnLogRowLoaded(object sender, RoutedEventArgs e)
     {
-        if (sender is TextBlock tb) RenderLogRow(tb);
+        if (sender is not TextBlock tb) return;
+        // 先 -= 再 +=：Loaded 在容器重实现时可能再触发，避免同一处理挂两次。
+        tb.DataContextChanged -= OnLogRowDataContextChanged;
+        tb.DataContextChanged += OnLogRowDataContextChanged;
+        RenderLogRow(tb);
     }
 
     private static void OnLogRowDataContextChanged(object sender, DependencyPropertyChangedEventArgs e)

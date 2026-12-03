@@ -158,7 +158,8 @@ public static class ScrollViewerHelper
         // 平滑滚动自身的 ScrollChanged 都是向下（> 0），不会误触。
         if (state.ScrollHandler is not null)
             sv.ScrollChanged -= state.ScrollHandler;
-        ScrollChangedEventHandler handler = (_, e) =>
+        ScrollChangedEventHandler? handler = null;
+        handler = (_, e) =>
         {
             if (e.VerticalChange < 0)
             {
