@@ -43,7 +43,12 @@ pub struct CorruptConfig {
 
 impl fmt::Display for CorruptConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "config.json 损坏({}): {}", self.path.display(), self.reason)
+        write!(
+            f,
+            "config.json 损坏({}): {}",
+            self.path.display(),
+            self.reason
+        )
     }
 }
 
@@ -228,10 +233,7 @@ impl TimingConfig {
     /// 规则：0.2s ≤ min ≤ max ≤ 30s。先转毫秒整数再比较，规避二进制浮点边界误差；
     /// 舍入用 C# `Math.Round` 默认的 round-half-to-even（Rust `f64::round` 是
     /// half-away-from-zero，故这里手写）。
-    pub fn try_parse_seconds(
-        min_text: &str,
-        max_text: &str,
-    ) -> Result<(i32, i32), &'static str> {
+    pub fn try_parse_seconds(min_text: &str, max_text: &str) -> Result<(i32, i32), &'static str> {
         let min_sec: f64 = min_text.parse().map_err(|_| "请输入有效数字")?;
         let max_sec: f64 = max_text.parse().map_err(|_| "请输入有效数字")?;
         // C# `(int)double` 是向零截断，且 NaN/越界时得 i32::MIN（x86 CVTTSD2SI 语义）。
@@ -1913,13 +1915,19 @@ mod tests {
             Err("请输入有效数字")
         );
         // round-half-to-even：2.5005s -> 2500.5ms -> 2500（偶数），与 C# Math.Round 一致。
-        assert_eq!(TimingConfig::try_parse_seconds("2.5005", "4"), Ok((2500, 4000)));
+        assert_eq!(
+            TimingConfig::try_parse_seconds("2.5005", "4"),
+            Ok((2500, 4000))
+        );
     }
 
     #[test]
     fn hotkey_display_strings() {
         assert_eq!(HotkeyConfig::spec_display(0x54, 2, false), "Ctrl+T");
-        assert_eq!(HotkeyConfig::spec_display(0x52, 2 | 4, false), "Ctrl+Shift+R");
+        assert_eq!(
+            HotkeyConfig::spec_display(0x52, 2 | 4, false),
+            "Ctrl+Shift+R"
+        );
         assert_eq!(HotkeyConfig::spec_display(1, 0, true), "鼠标左键");
         assert_eq!(HotkeyConfig::spec_display(0x70, 0, false), "F1");
         assert_eq!(HotkeyConfig::spec_display(0x20, 8, false), "Win+空格");
@@ -1966,19 +1974,13 @@ mod tests {
             theme: "Sky".to_string(),
             ..AppConfig::default()
         };
-        cfg.extra.insert(
-            "FutureFeature".to_string(),
-            serde_json::json!({"x": 1}),
-        );
+        cfg.extra
+            .insert("FutureFeature".to_string(), serde_json::json!({"x": 1}));
         cfg.save_to(&path).unwrap();
         // 原子写盘不应残留 .tmp 文件。
-        assert!(
-            !fs::read_dir(&dir)
-                .unwrap()
-                .any(|e| e
-                    .map(|e| e.path().extension().is_some_and(|x| x == "tmp"))
-                    .unwrap_or(false))
-        );
+        assert!(!fs::read_dir(&dir).unwrap().any(|e| e
+            .map(|e| e.path().extension().is_some_and(|x| x == "tmp"))
+            .unwrap_or(false)));
         let back = AppConfig::load_from(&path, false).unwrap();
         assert_eq!(cfg, back);
 
@@ -2029,8 +2031,7 @@ mod tests {
         let path = dir.join("config.json");
         AppConfig::default().save_to(&path).unwrap();
 
-        AppConfig::update_on_disk(&path, |c| c.theme = "Violet".to_string())
-            .unwrap();
+        AppConfig::update_on_disk(&path, |c| c.theme = "Violet".to_string()).unwrap();
         let cfg = AppConfig::load_from(&path, false).unwrap();
         assert_eq!(cfg.theme, "Violet");
 
@@ -2042,15 +2043,10 @@ mod tests {
         let mut stale = AppConfig::load_from(&path, false).unwrap();
         stale.hid_hide.disabled_pad_devs = vec![];
         stale.game_paths.intl_settings_tool = String::new();
-        stale
-            .save_preserving_cross_process_fields(&path)
-            .unwrap();
+        stale.save_preserving_cross_process_fields(&path).unwrap();
         let back = AppConfig::load_from(&path, false).unwrap();
         assert_eq!(back.hid_hide.disabled_pad_devs, vec!["DEV\\X".to_string()]);
-        assert_eq!(
-            back.game_paths.intl_settings_tool,
-            "C:\\game\\Settings.exe"
-        );
+        assert_eq!(back.game_paths.intl_settings_tool, "C:\\game\\Settings.exe");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2063,10 +2059,7 @@ mod tests {
         // Windows 上同一函数会拼出 `...\data\profile-A`。
         let exe = Path::new("/opt/bot");
         assert_eq!(data_dir(exe, ""), PathBuf::from("/opt/bot/data"));
-        assert_eq!(
-            data_dir(exe, "A"),
-            PathBuf::from("/opt/bot/data/profile-A")
-        );
+        assert_eq!(data_dir(exe, "A"), PathBuf::from("/opt/bot/data/profile-A"));
         assert_eq!(
             config_path(&data_dir(exe, "")),
             PathBuf::from("/opt/bot/data/config.json")

@@ -553,7 +553,10 @@ mod tests {
         let bytes = v.to_bytes();
         assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), MAGIC);
         assert_eq!(i64::from_le_bytes(bytes[12..20].try_into().unwrap()), 42);
-        assert_eq!(u16::from_le_bytes(bytes[40..42].try_into().unwrap()), buttons::A);
+        assert_eq!(
+            u16::from_le_bytes(bytes[40..42].try_into().unwrap()),
+            buttons::A
+        );
         let back = PadSharedV1::from_bytes(&bytes);
         assert!(back.header_valid());
         assert_eq!(back.state().buttons, buttons::A);
@@ -659,7 +662,10 @@ mod tests {
         buf[60..64].copy_from_slice(&4242u32.to_le_bytes()); // 旧 proxy_pid
         let mut w = PadWriter::new(&mut buf).unwrap();
         w.init(1);
-        assert!(!w.proxy_seen(10_000, 3000), "重启后旧遥测必须清零，不得误判代理在线");
+        assert!(
+            !w.proxy_seen(10_000, 3000),
+            "重启后旧遥测必须清零，不得误判代理在线"
+        );
         assert_eq!(i64::from_le_bytes(buf[52..60].try_into().unwrap()), 0);
         assert_eq!(u32::from_le_bytes(buf[60..64].try_into().unwrap()), 0);
     }

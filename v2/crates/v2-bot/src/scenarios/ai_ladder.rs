@@ -70,9 +70,10 @@ pub fn classify_ai_ladder(obs: &Observation) -> AlScreen {
         .words
         .iter()
         .any(|w| cy(w) < 0.2 && word_contains(w, "联赛"));
-    let top_brand = obs.words.iter().any(|w| {
-        cy(w) < 0.2 && norm(&w.text).to_ascii_lowercase().contains("efootball")
-    });
+    let top_brand = obs
+        .words
+        .iter()
+        .any(|w| cy(w) < 0.2 && norm(&w.text).to_ascii_lowercase().contains("efootball"));
     if top_title && top_brand {
         return AlScreen::CategorySelect;
     }
@@ -137,9 +138,7 @@ pub fn parse_home_rating(obs: &Observation) -> Option<i32> {
 /// 组别主页上的盖层弹窗探测（C# `AiLadderScenario.PopupOnTop`）。
 #[must_use]
 pub fn popup_on_top(obs: &Observation) -> bool {
-    obs.contains_joined("下一步")
-        || obs.contains_joined("确认")
-        || has_ok_button(obs)
+    obs.contains_joined("下一步") || obs.contains_joined("确认") || has_ok_button(obs)
 }
 
 /// 菜单侧流程阶段（C# `AiLadderScenario.AlPhase`）。
@@ -218,8 +217,7 @@ impl AiLadderScenario {
 
     /// 场次停止判定（纯判定，记账在引擎）：`StopAfterMatches` 达标即请求停止。
     pub fn check_match_stop(&mut self, matches_done: i32, cfg: &AppConfig) -> bool {
-        if cfg.ai_ladder.stop_after_matches > 0
-            && matches_done >= cfg.ai_ladder.stop_after_matches
+        if cfg.ai_ladder.stop_after_matches > 0 && matches_done >= cfg.ai_ladder.stop_after_matches
         {
             self.stop_requested = true;
         }

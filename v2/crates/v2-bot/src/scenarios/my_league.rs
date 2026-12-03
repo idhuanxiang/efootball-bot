@@ -183,7 +183,10 @@ pub fn looks_like_league_home(obs: &Observation) -> bool {
         .iter()
         .filter(|w| obs.contains_joined(w))
         .count();
-    hits >= 2 && LEAGUE_HOME_STRONG_WORDS.iter().any(|w| obs.contains_joined(w))
+    hits >= 2
+        && LEAGUE_HOME_STRONG_WORDS
+            .iter()
+            .any(|w| obs.contains_joined(w))
 }
 
 /// 本场是否「可以确定是普通比赛」（纯函数，可单测，C# `IsNormalMatchForSkip` 原样移植）。
@@ -572,13 +575,8 @@ impl MyLeagueScenario {
     /// 全部已拥有 → 满足，正常开赛；缺项 → 进 `GoingPoints`；
     /// 重验超 2 次仍缺 → 本场放弃核验（下场自动重试）。
     /// 返回 `Some(action)` = 本轮已处理。
-    fn evaluate_panel(
-        &mut self,
-        obs: &Observation,
-        targets: &[MlItemTarget],
-    ) -> Option<BotAction> {
-        let missing: Vec<&MlItemTarget> =
-            targets.iter().filter(|t| !is_owned(obs, t)).collect();
+    fn evaluate_panel(&mut self, obs: &Observation, targets: &[MlItemTarget]) -> Option<BotAction> {
+        let missing: Vec<&MlItemTarget> = targets.iter().filter(|t| !is_owned(obs, t)).collect();
         if missing.is_empty() {
             self.purchase_satisfied = true;
             self.phase = PurchasePhase::Idle;
@@ -703,10 +701,7 @@ impl MyLeagueScenario {
                 if let Some(done) = self.pending_target.take() {
                     self.bought.insert(done);
                 }
-                let next = targets
-                    .iter()
-                    .find(|t| !self.bought.contains(t))
-                    .cloned();
+                let next = targets.iter().find(|t| !self.bought.contains(t)).cloned();
                 let Some(target) = next else {
                     self.phase = PurchasePhase::Returning;
                     return Some(BotAction::Back);
@@ -906,7 +901,14 @@ impl MyLeagueScenario {
             return Some(BotAction::Wait(500));
         }
         // 一次定位：OCR 读出「我的联赛」槽位 → 饱和左移后右移进卡。
-        let tiles = ["锦标赛", "我的联赛", "活动", "eFootball联赛", "友谊赛", "联赛"];
+        let tiles = [
+            "锦标赛",
+            "我的联赛",
+            "活动",
+            "eFootball联赛",
+            "友谊赛",
+            "联赛",
+        ];
         if let Some(slot) = find_tile_offset(obs, "我的联赛", &tiles) {
             self.seq.push_n(BotAction::DpadLeft, 6);
             self.seq.push_n(BotAction::DpadRight, slot);
@@ -1068,12 +1070,7 @@ fn looks_like_full_table(options: &[String], obs: &Observation) -> bool {
     }
     let mut ys: Vec<f32> = options
         .iter()
-        .filter_map(|name| {
-            obs.words
-                .iter()
-                .find(|w| word_contains(w, name))
-                .map(cy)
-        })
+        .filter_map(|name| obs.words.iter().find(|w| word_contains(w, name)).map(cy))
         .collect();
     if ys.len() < 3 {
         return false;
@@ -1155,8 +1152,7 @@ impl Scenario for MyLeagueScenario {
         if screen == MenuScreen::KeyMatchDialog {
             self.next_match_is_key = true;
         }
-        let key_hint =
-            screen == MenuScreen::LeaguePage && obs.contains_joined("关键比赛");
+        let key_hint = screen == MenuScreen::LeaguePage && obs.contains_joined("关键比赛");
         if key_hint && !self.key_match_announced {
             self.key_match_announced = true;
             self.next_match_is_key = true;

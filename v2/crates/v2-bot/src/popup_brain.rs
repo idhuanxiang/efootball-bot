@@ -57,8 +57,22 @@ pub const STRUCTURAL_MAX_OCR_WORDS: usize = 6;
 
 /// 推进键词素（规范化 + 去尾部数字后整词比较）。
 const CONFIRM_WORDS: &[&str] = &[
-    "确认", "確定", "确定", "下一步", "进行", "进入", "继续", "领取", "获取", "覆盖", "购买", "使用",
-    "ok", "yes", "next", "confirm",
+    "确认",
+    "確定",
+    "确定",
+    "下一步",
+    "进行",
+    "进入",
+    "继续",
+    "领取",
+    "获取",
+    "覆盖",
+    "购买",
+    "使用",
+    "ok",
+    "yes",
+    "next",
+    "confirm",
 ];
 
 /// 非推进键词素：命中这些一律视为「不该按的键」。
@@ -90,12 +104,34 @@ const TITLE_RETRY_MAX_GAP: f32 = 0.45;
 
 /// 别的弹窗的动作词（掉线弹窗只有「取消/返回/重试」，不含这些）。
 const FOREIGN_DIALOG_WORDS: &[&str] = &[
-    "单场", "连续比赛", "确定", "确认", "进入", "继续", "开始", "下一步", "退出", "结束", "领取",
-    "获得", "购买", "关闭", "重来", "重新开始",
+    "单场",
+    "连续比赛",
+    "确定",
+    "确认",
+    "进入",
+    "继续",
+    "开始",
+    "下一步",
+    "退出",
+    "结束",
+    "领取",
+    "获得",
+    "购买",
+    "关闭",
+    "重来",
+    "重新开始",
 ];
 /// 别的弹窗的标题语义（掉线弹窗标题只有「重新连接/重新连线」）。
-const FOREIGN_DIALOG_TITLES: &[&str] =
-    &["选择", "是否", "提示", "奖励", "失败", "成功", "注意", "请稍候"];
+const FOREIGN_DIALOG_TITLES: &[&str] = &[
+    "选择",
+    "是否",
+    "提示",
+    "奖励",
+    "失败",
+    "成功",
+    "注意",
+    "请稍候",
+];
 
 /// 弹窗里识别到的一枚按钮（C# `PopupButton` 的无像素版：没有亮度/青蓝填充）。
 #[derive(Debug, Clone, PartialEq)]
@@ -119,9 +155,7 @@ fn core(text: &str) -> String {
         .filter(|c| !c.is_whitespace())
         .collect::<String>()
         .to_lowercase();
-    let end = norm
-        .trim_end_matches(|c: char| c.is_ascii_digit())
-        .len();
+    let end = norm.trim_end_matches(|c: char| c.is_ascii_digit()).len();
     norm[..end].to_string()
 }
 

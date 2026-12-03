@@ -20,6 +20,7 @@ pub mod vigem;
 
 pub use error::InputError;
 pub use hotkey::{HotkeyAction, HotkeyConfig, HotkeyState, MainPressOutcome};
+pub use pad::buttons;
 pub use pad::{PadReader, PadSharedV1, PadState, PadWriter};
 #[cfg(target_os = "windows")]
 pub use shm::PadSharedMapping;

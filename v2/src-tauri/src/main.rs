@@ -35,11 +35,27 @@ fn apply_windows_vibrancy(window: &tauri::WebviewWindow) {
 fn main() {
     tauri::Builder::default()
         .manage(BotHost::new())
-        .setup(|_app| {
+        .setup(|app| {
             #[cfg(target_os = "windows")]
-            if let Some(window) = _app.get_webview_window("main") {
+            if let Some(window) = app.get_webview_window("main") {
                 apply_windows_vibrancy(&window);
             }
+            // M4：游戏内网络覆盖层（第二窗口，默认隐藏；与主窗口同 URL，
+            // 前端按窗口 label 识别后渲染覆盖层页，不靠 URL 区分）。
+            // 鼠标穿透；独占全屏下会被游戏盖掉是已知限制。
+            let overlay = tauri::WebviewWindowBuilder::new(
+                app,
+                "net-overlay",
+                tauri::WebviewUrl::App("/".into()),
+            )
+            .decorations(false)
+            .transparent(true)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .visible(false)
+            .inner_size(320.0, 140.0)
+            .build()?;
+            let _ = overlay.set_ignore_cursor_events(true);
             // Linux/macOS: nothing to do — plain window, no error.
             Ok(())
         })
@@ -57,7 +73,19 @@ fn main() {
             bot_host::get_config,
             bot_host::set_config,
             bot_host::get_logs,
-            bot_host::net_status
+            bot_host::net_status,
+            bot_host::net_measure_all,
+            bot_host::net_targets,
+            bot_host::net_add_target,
+            bot_host::net_remove_target,
+            bot_host::net_set_monitor,
+            bot_host::net_start_monitor,
+            bot_host::net_stop_monitor,
+            bot_host::net_recent_matches,
+            bot_host::net_p2p_status,
+            bot_host::net_p2p_enable,
+            bot_host::net_p2p_disable,
+            bot_host::net_overlay_set_visible
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

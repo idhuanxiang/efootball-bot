@@ -399,7 +399,10 @@ fn paused_step_once_runs_one_tick_then_pauses_again() {
 #[test]
 fn action_to_pad_state_mapping() {
     use v2_bot::engine::BotEngine as E;
-    assert_eq!(E::action_to_pad_state(BotAction::Confirm).buttons, buttons::A);
+    assert_eq!(
+        E::action_to_pad_state(BotAction::Confirm).buttons,
+        buttons::A
+    );
     assert_eq!(E::action_to_pad_state(BotAction::Back).buttons, buttons::B);
     assert_eq!(
         E::action_to_pad_state(BotAction::DpadUp).buttons,
@@ -417,17 +420,20 @@ fn action_to_pad_state_mapping() {
         E::action_to_pad_state(BotAction::DpadRight).buttons,
         buttons::DPAD_RIGHT
     );
-    assert_eq!(E::action_to_pad_state(BotAction::PressX).buttons, buttons::X);
-    assert_eq!(E::action_to_pad_state(BotAction::PressY).buttons, buttons::Y);
+    assert_eq!(
+        E::action_to_pad_state(BotAction::PressX).buttons,
+        buttons::X
+    );
+    assert_eq!(
+        E::action_to_pad_state(BotAction::PressY).buttons,
+        buttons::Y
+    );
     assert_eq!(
         E::action_to_pad_state(BotAction::Start).buttons,
         buttons::START
     );
     // Wait / IdleTap / Nothing 不按键。
-    assert_eq!(
-        E::action_to_pad_state(BotAction::Wait(2000)).buttons,
-        0
-    );
+    assert_eq!(E::action_to_pad_state(BotAction::Wait(2000)).buttons, 0);
     assert_eq!(E::action_to_pad_state(BotAction::IdleTap).buttons, 0);
     assert_eq!(E::action_to_pad_state(BotAction::Nothing).buttons, 0);
 }
@@ -522,9 +528,8 @@ fn open_capturer_on_linux_reports_capture_unavailable() {
 fn load_vision_with_missing_models_dir_degrades_without_engines() {
     // 与 C#「YOLO 缺失不阻塞启动」一致：模型目录缺失时装配成功，
     // 只是 yolo/ocr 均为 None（只跑 OCR 的场景 / 纯离线决策仍可用）。
-    let vision =
-        BotEngine::load_vision(std::path::Path::new("/tmp/no-such-models-dir"), "cpu")
-            .expect("缺模型目录应成功降级，而非报错");
+    let vision = BotEngine::load_vision(std::path::Path::new("/tmp/no-such-models-dir"), "cpu")
+        .expect("缺模型目录应成功降级，而非报错");
     assert!(vision.yolo.is_none());
     assert!(vision.ocr.is_none());
 }
@@ -566,8 +571,7 @@ fn offline_real_frame_smoke() {
         bgra,
         dbg: String::new(),
     };
-    let mut vision = Vision::from_models_dir(&models, v2_vision::Ep::Cpu)
-        .expect("装配 Vision");
+    let mut vision = Vision::from_models_dir(&models, v2_vision::Ep::Cpu).expect("装配 Vision");
     let mut e = engine();
     let obs = e.observe(&frame, &mut vision).expect("observe");
     assert!(!obs.words.is_empty(), "OCR 应读出词块");

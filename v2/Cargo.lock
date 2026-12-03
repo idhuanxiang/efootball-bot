@@ -744,6 +744,7 @@ dependencies = [
  "v2-bot",
  "v2-core",
  "v2-input",
+ "v2-net",
  "v2-vision",
  "window-vibrancy 0.5.3",
 ]
@@ -4090,6 +4091,12 @@ dependencies = [
 [[package]]
 name = "v2-net"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "v2-core",
+ "windows 0.62.2",
+]
 
 [[package]]
 name = "v2-vision"

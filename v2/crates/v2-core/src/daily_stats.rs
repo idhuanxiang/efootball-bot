@@ -274,7 +274,12 @@ impl DailyStatsStore {
         }
         self.last_observe = Some(now);
 
-        if dm == 0 && dk == 0 && dx == 0 && sec <= 0.0 && (mode.is_empty() || mode == self.data.last_mode) {
+        if dm == 0
+            && dk == 0
+            && dx == 0
+            && sec <= 0.0
+            && (mode.is_empty() || mode == self.data.last_mode)
+        {
             return;
         }
 
@@ -291,9 +296,7 @@ impl DailyStatsStore {
 
         let due = match self.last_flush {
             None => true,
-            Some(last) => now
-                .duration_since(last)
-                .is_ok_and(|d| d >= FLUSH_INTERVAL),
+            Some(last) => now.duration_since(last).is_ok_and(|d| d >= FLUSH_INTERVAL),
         };
         if due {
             self.flush(now);
@@ -422,10 +425,8 @@ mod tests {
         // 写回是紧凑 JSON，且未知字段按 C# 行为丢弃。
         let out = data.to_json().unwrap();
         assert!(!out.contains('\n'));
-        let data2 = DailyStatsData::from_json(
-            r#"{"Days":{},"LastMode":"","FutureField":1}"#,
-        )
-        .unwrap();
+        let data2 =
+            DailyStatsData::from_json(r#"{"Days":{},"LastMode":"","FutureField":1}"#).unwrap();
         assert!(!data2.to_json().unwrap().contains("FutureField"));
     }
 

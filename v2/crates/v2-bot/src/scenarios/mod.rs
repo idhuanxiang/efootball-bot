@@ -173,9 +173,10 @@ pub fn count_detect(obs: &Observation, class_id: i32) -> usize {
 /// 底栏「B 返回」蓝框会被 YOLO 判 `btn_confirm`，故限 `cy < 0.85`。
 #[must_use]
 pub fn has_ok_button(obs: &Observation) -> bool {
-    let ocr_ok = obs.words.iter().any(|w| {
-        cy(w) < 0.85 && norm(&w.text).replace('0', "O").eq_ignore_ascii_case("OK")
-    });
+    let ocr_ok = obs
+        .words
+        .iter()
+        .any(|w| cy(w) < 0.85 && norm(&w.text).replace('0', "O").eq_ignore_ascii_case("OK"));
     let yolo_ok = obs
         .detects
         .iter()
@@ -187,9 +188,9 @@ pub fn has_ok_button(obs: &Observation) -> bool {
 /// 用于周活动/种马里「标题漏读时靠副标题 + OK 兜底」的判定。
 #[must_use]
 pub fn has_ocr_ok_button(obs: &Observation) -> bool {
-    obs.words.iter().any(|w| {
-        cy(w) < 0.85 && norm(&w.text).replace('0', "O").eq_ignore_ascii_case("OK")
-    })
+    obs.words
+        .iter()
+        .any(|w| cy(w) < 0.85 && norm(&w.text).replace('0', "O").eq_ignore_ascii_case("OK"))
 }
 
 /// 左上比分板时钟词（`HasScoreboard` 的 OCR 部分）：左上区
@@ -216,8 +217,15 @@ pub fn has_scoreboard_clock(obs: &Observation) -> bool {
 
 /// 难度名（与游戏内「选择赛事等级」一一对应，顺序 = 列表行序第 1~7 行）。
 /// 对应 C# `MatchBrain.Difficulties`。
-pub const DIFFICULTIES: [&str; 7] =
-    ["新手", "业余", "标准", "职业", "顶尖球员", "超级球星", "传奇"];
+pub const DIFFICULTIES: [&str; 7] = [
+    "新手",
+    "业余",
+    "标准",
+    "职业",
+    "顶尖球员",
+    "超级球星",
+    "传奇",
+];
 
 /// 在一帧 OCR 里找出读到的难度名（按 y 排序，与 C# `DetectDifficultyOptions` 同款）。
 #[must_use]
@@ -314,8 +322,7 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
         return MenuScreen::DifficultyPage;
     }
     // 关键比赛弹窗：含「关键比赛」/「重要比赛」+ OK。
-    if (obs.contains_joined("关键比赛") || obs.contains_joined("重要比赛"))
-        && has_ok_button(obs)
+    if (obs.contains_joined("关键比赛") || obs.contains_joined("重要比赛")) && has_ok_button(obs)
     {
         return MenuScreen::KeyMatchDialog;
     }
@@ -400,7 +407,13 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
     }
     // 通用确认弹窗：确认按钮 + 推进词，或回放类词。
     let popup_words = obs.contains_any(&[
-        "取消", "关闭", "确定", "确认", "下一步", "今天的进球", "比赛回放",
+        "取消",
+        "关闭",
+        "确定",
+        "确认",
+        "下一步",
+        "今天的进球",
+        "比赛回放",
     ]);
     if (count_detect(obs, 2) >= 1 && popup_words)
         || obs.contains_joined("今天的进球")
@@ -418,8 +431,7 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
         return MenuScreen::TitleScreen;
     }
     // 比赛中：左上比分板时钟，或半场词。
-    if has_scoreboard_clock(obs)
-        || obs.contains_any(&["上半场", "下半场", "加时赛", "点球大战"])
+    if has_scoreboard_clock(obs) || obs.contains_any(&["上半场", "下半场", "加时赛", "点球大战"])
     {
         return MenuScreen::InMatch;
     }
@@ -486,5 +498,4 @@ impl Seq {
     pub(crate) fn next(&mut self) -> Option<BotAction> {
         self.q.pop_front()
     }
-
 }

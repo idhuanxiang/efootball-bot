@@ -70,22 +70,65 @@ pub const MATCH_CONTEXT_WINDOW: Duration = Duration::from_secs(90);
 pub const LOGIN_RECOVERY_WINDOW: Duration = Duration::from_secs(100);
 
 /// 难度选项（C# `Difficulties`，顺序 = 列表行序）。
-pub const DIFFICULTIES: [&str; 7] = ["新手", "业余", "标准", "职业", "顶尖球员", "超级球星", "传奇"];
+pub const DIFFICULTIES: [&str; 7] = [
+    "新手",
+    "业余",
+    "标准",
+    "职业",
+    "顶尖球员",
+    "超级球星",
+    "传奇",
+];
 
 /// 底部推进键词表（C# `PushWords`）。
 pub const PUSH_WORDS: [&str; 24] = [
-    "下一步", "下一步骤", "点击继续", "继续比赛", "继续", "确认", "确定", "开始比赛", "开赛", "开始",
-    "进入比赛", "进入", "前往比赛", "前往", "领取", "接受", "跳过", "NEXT", "START", "CONTINUE",
-    "CONFIRM", "PLAY", "ENTER", "SKIP",
+    "下一步",
+    "下一步骤",
+    "点击继续",
+    "继续比赛",
+    "继续",
+    "确认",
+    "确定",
+    "开始比赛",
+    "开赛",
+    "开始",
+    "进入比赛",
+    "进入",
+    "前往比赛",
+    "前往",
+    "领取",
+    "接受",
+    "跳过",
+    "NEXT",
+    "START",
+    "CONTINUE",
+    "CONFIRM",
+    "PLAY",
+    "ENTER",
+    "SKIP",
 ];
 
 /// 比赛中覆盖层上的推进键（C# `InMatchPushWords`）。
-const IN_MATCH_PUSH_WORDS: [&str; 7] =
-    ["下一步", "下一步骤", "继续比赛", "继续", "确认", "确定", "领取"];
+const IN_MATCH_PUSH_WORDS: [&str; 7] = [
+    "下一步",
+    "下一步骤",
+    "继续比赛",
+    "继续",
+    "确认",
+    "确定",
+    "领取",
+];
 
 /// 水印 / 版本号片段（C# `InputLivenessProbe::WatermarkFragments`）。
 const WATERMARK_FRAGMENTS: [&str; 9] = [
-    "实况足球", "efootball", "proevolutionsoccer", "pes", "konami", "football", "online", "手游",
+    "实况足球",
+    "efootball",
+    "proevolutionsoccer",
+    "pes",
+    "konami",
+    "football",
+    "online",
+    "手游",
     "版本",
 ];
 
@@ -341,13 +384,12 @@ impl MatchBrain {
             return PageKind::LeagueSquadPage;
         }
         // 比赛起始页：三种形态，先于通用 btn_confirm。
-        let stadium_start_page = (contains(obs, "球场")
-            || contains(obs, "Stadium")
-            || contains(obs, "体育场"))
-            && (find_bottom_push_word(obs, 0.80).is_some()
-                || lines
-                    .iter()
-                    .any(|l| l.center_y > 0.80 && l.text.contains("下一步")));
+        let stadium_start_page =
+            (contains(obs, "球场") || contains(obs, "Stadium") || contains(obs, "体育场"))
+                && (find_bottom_push_word(obs, 0.80).is_some()
+                    || lines
+                        .iter()
+                        .any(|l| l.center_y > 0.80 && l.text.contains("下一步")));
         let bottom_buttons_start_page = !contains(obs, "取消")
             && !contains(obs, "关闭")
             && contains(obs, "球场")
@@ -375,8 +417,7 @@ impl MatchBrain {
             return PageKind::PaymentConfirmDialog;
         }
         // 抽取界面。
-        if contains(obs, "有限次数抽取")
-            || (contains(obs, "查看全部") && contains(obs, "名球员"))
+        if contains(obs, "有限次数抽取") || (contains(obs, "查看全部") && contains(obs, "名球员"))
         {
             return PageKind::GachaPage;
         }
@@ -413,9 +454,7 @@ impl MatchBrain {
         // eFootball 2027 标题页。
         if contains(obs, "法律及隐私政策")
             || (contains(obs, "确认按钮")
-                && (contains(obs, "footbal")
-                    || contains(obs, "konami")
-                    || contains(obs, "版本")))
+                && (contains(obs, "footbal") || contains(obs, "konami") || contains(obs, "版本")))
             || (self.login_recovery()
                 && count(CLASS_MAIN_MENU) == 0
                 && !has_main_menu_nav_bar(obs)
@@ -444,8 +483,7 @@ impl MatchBrain {
             return PageKind::PurchaseDialog;
         }
         // 物品购买确认弹窗：标题 + 取消，焦点默认在取消。
-        if contains(obs, "取消")
-            && (contains(obs, "使用物品") || contains(obs, "消耗我的联赛积分"))
+        if contains(obs, "取消") && (contains(obs, "使用物品") || contains(obs, "消耗我的联赛积分"))
         {
             return PageKind::PurchaseDialog;
         }
@@ -463,21 +501,15 @@ impl MatchBrain {
                         && (l.text.contains("比赛结束")
                             || l.text.contains("终场")
                             || l.text.contains("赛事结束")
-                            || strip_spaces(&l.text)
-                                .to_lowercase()
-                                .contains("matchend")
-                            || strip_spaces(&l.text)
-                                .to_lowercase()
-                                .contains("fulltime")))
+                            || strip_spaces(&l.text).to_lowercase().contains("matchend")
+                            || strip_spaces(&l.text).to_lowercase().contains("fulltime")))
             })
         {
             return PageKind::FullTime;
         }
         // 比赛暂停菜单：先于“比赛回放”→ HasConfirm 弹窗判定。
         if contains(obs, "跳过比赛")
-            && (contains(obs, "比赛回放")
-                || contains(obs, "重新开始")
-                || contains(obs, "放弃"))
+            && (contains(obs, "比赛回放") || contains(obs, "重新开始") || contains(obs, "放弃"))
         {
             return PageKind::MatchPause;
         }
@@ -590,7 +622,10 @@ impl MatchBrain {
     /// 只产出 tag + 说明，不读回、不改任何判定/动作。优先级：弹窗盖主菜单 >
     /// 真主菜单 > 周活动卡片 > 锦标赛卡片 > 比赛选择页 > 联赛主页；每帧至多一类。
     #[must_use]
-    pub fn collect_training_frame(&self, obs: &Observation) -> Option<(&'static str, &'static str)> {
+    pub fn collect_training_frame(
+        &self,
+        obs: &Observation,
+    ) -> Option<(&'static str, &'static str)> {
         let nav_bar = has_main_menu_nav_bar(obs);
         let has_confirm = count_class(obs, CLASS_BTN_CONFIRM) >= 1;
 
@@ -811,9 +846,7 @@ impl MatchBrain {
             return self.periodic_back(PageKind::MatchHub, streak, NAV_ESCAPE_STREAK, 5);
         }
         // 无帧输入时退回标题词判据（C# frame == null 的降级路径）。
-        let focused = text_lines(obs)
-            .iter()
-            .any(|l| l.text.contains("我的联赛"));
+        let focused = text_lines(obs).iter().any(|l| l.text.contains("我的联赛"));
         if focused {
             BotAction::Confirm
         } else {
@@ -1013,7 +1046,12 @@ impl MatchBrain {
     /// 活动奖励网格页：底部「继续」即默认焦点，直接 A 推进。
     fn decide_campaign_grid_page(&mut self, streak: u32) -> BotAction {
         if streak >= CONFIRM_ESCAPE_STREAK && (streak - CONFIRM_ESCAPE_STREAK).is_multiple_of(5) {
-            return self.periodic_back(PageKind::CampaignGridPage, streak, CONFIRM_ESCAPE_STREAK, 5);
+            return self.periodic_back(
+                PageKind::CampaignGridPage,
+                streak,
+                CONFIRM_ESCAPE_STREAK,
+                5,
+            );
         }
         BotAction::Confirm
     }
@@ -1107,7 +1145,11 @@ impl MatchBrain {
         debug_assert!(!seq.is_empty(), "动作序列不能为空");
         let first = seq[0];
         self.queue = seq[1..].iter().copied().collect();
-        self.queue_ctx = if self.queue.is_empty() { None } else { Some(ctx) };
+        self.queue_ctx = if self.queue.is_empty() {
+            None
+        } else {
+            Some(ctx)
+        };
         first
     }
 
@@ -1121,8 +1163,8 @@ impl MatchBrain {
         period: u32,
     ) -> BotAction {
         let k = (streak - threshold) / period.max(1);
-        let escalate =
-            k >= BACK_FAIL_ESCALATIONS - 1 && (k - (BACK_FAIL_ESCALATIONS - 1)).is_multiple_of(BACK_FAIL_ESCALATIONS);
+        let escalate = k >= BACK_FAIL_ESCALATIONS - 1
+            && (k - (BACK_FAIL_ESCALATIONS - 1)).is_multiple_of(BACK_FAIL_ESCALATIONS);
         if escalate {
             self.start_sequence(
                 ctx,
@@ -1202,14 +1244,8 @@ fn text_lines(obs: &Observation) -> Vec<TextLine> {
     groups
         .into_iter()
         .map(|(mut ws, _, _)| {
-            ws.sort_by(|a, b| {
-                a.x.partial_cmp(&b.x)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            let y0 = ws
-                .iter()
-                .map(|w| w.y)
-                .fold(f32::INFINITY, f32::min);
+            ws.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
+            let y0 = ws.iter().map(|w| w.y).fold(f32::INFINITY, f32::min);
             let y1 = ws
                 .iter()
                 .map(|w| w.y + w.h)
@@ -1418,10 +1454,7 @@ fn has_scoreboard_inner(obs: &Observation, allow_glued_clock: bool) -> bool {
         if t.chars().count() <= 20 && contains_clock_embedded(t) {
             return true;
         }
-        if !allow_glued_clock
-            || t.chars().count() != 4
-            || !t.chars().all(|c| c.is_ascii_digit())
-        {
+        if !allow_glued_clock || t.chars().count() != 4 || !t.chars().all(|c| c.is_ascii_digit()) {
             return false;
         }
         // 「3828」= 38:28 丢了冒号。要求秒位 ≤59，且同一帧左上确实有队名缩写。
@@ -1447,11 +1480,7 @@ fn is_game_settings_dialog(obs: &Observation) -> bool {
 fn has_difficulty_list(obs: &Observation) -> bool {
     let mut rows: Vec<i32> = Vec::new();
     for d in DIFFICULTIES {
-        if let Some(w) = obs
-            .words
-            .iter()
-            .find(|w| strip_spaces(&w.text).contains(d))
-        {
+        if let Some(w) = obs.words.iter().find(|w| strip_spaces(&w.text).contains(d)) {
             rows.push((word_cy(w) * 10.0).round() as i32);
         }
     }
@@ -1530,10 +1559,7 @@ fn find_line(obs: &Observation, keywords: &[&'static str]) -> Option<&'static st
 fn push_word_hit(line_text: &str, word: &str) -> bool {
     if word.chars().all(|c| c.is_ascii_alphabetic()) {
         let lower = line_text.to_lowercase();
-        lower
-            .split_whitespace()
-            .any(|t| t == word.to_lowercase())
-            || lower == word.to_lowercase()
+        lower.split_whitespace().any(|t| t == word.to_lowercase()) || lower == word.to_lowercase()
     } else {
         line_text.contains(word)
     }
@@ -1764,7 +1790,14 @@ mod tests {
 
     #[test]
     fn is_replay_cutscene_title_words_and_exclusions() {
-        for word in ["今天的进球", "比赛回放", "精彩回放", "进球回放", "集锦", "全场最佳"] {
+        for word in [
+            "今天的进球",
+            "比赛回放",
+            "精彩回放",
+            "进球回放",
+            "集锦",
+            "全场最佳",
+        ] {
             assert!(is_replay_cutscene(&obs(vec![w(word, 0.5, 0.2)])), "{word}");
         }
         // 暂停菜单左列同屏印着菜单词：一律不成立。
@@ -1773,7 +1806,10 @@ mod tests {
         let pause2 = obs(vec![w("重新开始", 0.14, 0.28), w("比赛回放", 0.14, 0.35)]);
         assert!(!is_replay_cutscene(&pause2));
         // 普通比赛帧（队名/球员名）不得被误认。
-        let plain = obs(vec![w("REAL MADRID", 0.30, 0.40), w("BARCELONA", 0.60, 0.40)]);
+        let plain = obs(vec![
+            w("REAL MADRID", 0.30, 0.40),
+            w("BARCELONA", 0.60, 0.40),
+        ]);
         assert!(!is_replay_cutscene(&plain));
     }
 

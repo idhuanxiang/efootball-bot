@@ -526,7 +526,11 @@ impl BotEngine {
     /// # Errors
     /// - OCR 引擎缺失且无可复用的上次结果时返回 `Inference`；
     /// - YOLO 已加载但本轮推理失败时返回 `Inference`。
-    pub fn observe(&mut self, frame: &Frame, vision: &mut Vision) -> Result<Observation, EngineError> {
+    pub fn observe(
+        &mut self,
+        frame: &Frame,
+        vision: &mut Vision,
+    ) -> Result<Observation, EngineError> {
         let interval = self.cfg.timing.ocr_interval_ms.max(0) as u128;
         let ocr_due = match self.last_ocr_at {
             None => true,

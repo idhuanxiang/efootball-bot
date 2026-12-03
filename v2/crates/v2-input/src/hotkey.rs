@@ -268,7 +268,10 @@ mod tests {
         assert!(st.is_paused());
         // 暂停中再按主热键 = 彻底停止。
         assert_eq!(st.on_main_press(), MainPressOutcome::Stop);
-        assert!(st.is_paused(), "Stop 由调用方收尾并复位状态机，状态机本身不擅自清暂停");
+        assert!(
+            st.is_paused(),
+            "Stop 由调用方收尾并复位状态机，状态机本身不擅自清暂停"
+        );
     }
 
     #[test]

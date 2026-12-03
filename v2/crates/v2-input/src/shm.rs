@@ -68,10 +68,8 @@ impl PadSharedMapping {
     /// 映射不存在或视图映射失败时返回 Win32 错误。
     pub fn open_existing(name: &str) -> io::Result<Self> {
         let n = wide(name);
-        let handle = unsafe {
-            OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(n.as_ptr()))
-        }
-        .map_err(|e| io::Error::other(format!("OpenFileMappingW({name}) 失败: {e}")))?;
+        let handle = unsafe { OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(n.as_ptr())) }
+            .map_err(|e| io::Error::other(format!("OpenFileMappingW({name}) 失败: {e}")))?;
         Self::from_handle(handle, name)
     }
 

@@ -94,7 +94,14 @@ fn drive_all(brain: &mut MatchBrain, o: &Observation, n: usize) -> Vec<BotAction
 
 #[test]
 fn is_replay_cutscene_recognizes_title_words() {
-    for word in ["今天的进球", "比赛回放", "精彩回放", "进球回放", "集锦", "全场最佳"] {
+    for word in [
+        "今天的进球",
+        "比赛回放",
+        "精彩回放",
+        "进球回放",
+        "集锦",
+        "全场最佳",
+    ] {
         assert!(is_replay_cutscene(&obs(vec![w(word, 0.5, 0.2)])), "{word}");
     }
 }
@@ -594,8 +601,5 @@ fn decide_history_and_info_pages_wait_once_then_back() {
         brain2.decide_with_probes(&info, &probes),
         BotAction::Wait(1200)
     );
-    assert_eq!(
-        brain2.decide_with_probes(&info, &probes),
-        BotAction::Back
-    );
+    assert_eq!(brain2.decide_with_probes(&info, &probes), BotAction::Back);
 }

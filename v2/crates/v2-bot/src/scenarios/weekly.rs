@@ -198,9 +198,9 @@ pub fn is_advice_panel(obs: &Observation) -> bool {
 
 /// 顶部页签行是否有「对阵AI / 对阵玩家」（C# `HasMatchTabRow`，限 y<0.16）。
 fn has_match_tab_row(obs: &Observation) -> bool {
-    obs.words.iter().any(|w| {
-        cy(w) < 0.16 && (word_contains(w, "对阵AI") || word_contains(w, "对阵玩家"))
-    })
+    obs.words
+        .iter()
+        .any(|w| cy(w) < 0.16 && (word_contains(w, "对阵AI") || word_contains(w, "对阵玩家")))
 }
 
 /// 单场周活动「选择赛事等级」整页（C# `IsEventDifficultyPage`）。
@@ -306,9 +306,8 @@ pub fn classify_weekly(obs: &Observation) -> WkScreen {
         return WkScreen::EventDifficulty;
     }
     // 盖层弹窗探测：主页词透过暗化背景仍可读，命中推进词/确认按钮即先清弹窗。
-    let ocr_popup_on_top = obs.contains_joined("下一步")
-        || obs.contains_joined("确认")
-        || has_ocr_ok_button(obs);
+    let ocr_popup_on_top =
+        obs.contains_joined("下一步") || obs.contains_joined("确认") || has_ocr_ok_button(obs);
     let yolo_confirm_on_top = count_detect(obs, 2) >= 1
         && obs
             .detects
@@ -327,7 +326,8 @@ pub fn classify_weekly(obs: &Observation) -> WkScreen {
     let team_effort_completed = team_effort_home_body && is_activity_completed(obs);
     let popup_on_top = ocr_popup_on_top || (yolo_confirm_on_top && !team_effort_completed);
     let events_list_tabs = has_match_tab_row(obs);
-    if popup_on_top && (settings_title || event_home_body || team_effort_home_body || events_list_tabs)
+    if popup_on_top
+        && (settings_title || event_home_body || team_effort_home_body || events_list_tabs)
     {
         return WkScreen::EntryPopup;
     }
@@ -406,9 +406,8 @@ pub fn parse_activity_settings(obs: &Observation) -> WkActivitySettings {
             .find(|d| t.contains(*d))
             .map(|d| (*d).to_string())
     });
-    let parse_switch = |y: Option<f32>| -> Option<bool> {
-        value_below(y, false).map(|t| t == "开")
-    };
+    let parse_switch =
+        |y: Option<f32>| -> Option<bool> { value_below(y, false).map(|t| t == "开") };
     WkActivitySettings {
         level,
         auto_control: parse_switch(auto_y),
@@ -879,7 +878,8 @@ impl WeeklyScenario {
                 }
                 self.seq.push_n(BotAction::DpadLeft, 6);
                 if self.hub_step > 0 {
-                    self.seq.push_n(BotAction::DpadRight, self.hub_step as usize);
+                    self.seq
+                        .push_n(BotAction::DpadRight, self.hub_step as usize);
                 }
                 self.seq.push(BotAction::Confirm);
                 self.hub_step += 1;
@@ -887,7 +887,8 @@ impl WeeklyScenario {
             }
             MenuScreen::HasConfirm => {
                 // 弹窗一律先按弹窗规则推进；比赛中/刚退出比赛的过场回放弹窗交通用流程快跳。
-                if obs.contains_any(&["今天的进球", "比赛回放", "进球回放", "精彩回放", "集锦"]) {
+                if obs.contains_any(&["今天的进球", "比赛回放", "进球回放", "精彩回放", "集锦"])
+                {
                     return None;
                 }
                 if self.streak >= 6 {

@@ -18,11 +18,11 @@
 //! 调用方选择后端的约定：优先走共享内存代理（xinput-proxy）；代理不可用
 //! （如游戏进程未加载代理 DLL）且驱动已安装时，才由 M2 的 ViGEm 实现接管。
 
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
 };
-use windows::core::PCWSTR;
 
 use crate::error::InputError;
 use crate::pad::PadState;

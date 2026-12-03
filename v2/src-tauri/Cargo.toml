@@ -20,6 +20,8 @@ v2-core = { path = "../crates/v2-core" }
 # Windows 真机循环用：v2-vision（Capturer/Vision）、v2-input（手柄共享内存）。
 v2-vision = { path = "../crates/v2-vision" }
 v2-input = { path = "../crates/v2-input" }
+# M4: 网络层（目标表 / 监控 / 测速 / P2P / 抓包解析）。
+v2-net = { path = "../crates/v2-net" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 window-vibrancy = "0.5"

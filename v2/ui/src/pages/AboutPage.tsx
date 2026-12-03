@@ -37,7 +37,7 @@ const STAGES: { id: string; title: string; desc: string; state: string }[] = [
     id: "m4",
     title: "M4 · 联网",
     desc: "v2-net 接入：net_status 真实数据、游戏内覆盖层。",
-    state: "未开始",
+    state: "已完成（前端接线：网络页 1 秒轮询 + 目标表 + 最近对局 + 强制 P2P + 覆盖层窗口；覆盖层真机置顶与独占全屏行为待 Windows 验证）",
   },
 ];
 

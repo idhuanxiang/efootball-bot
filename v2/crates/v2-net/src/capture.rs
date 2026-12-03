@@ -1,0 +1,432 @@
+//! Npcap 抓包（仅 Windows；Linux 上整个模块不存在）。
+//!
+//! 不用 `pcap` crate 链接（开发机没有 Npcap SDK）：用 `windows` crate 的
+//! `LoadLibraryW` / `GetProcAddress` 在运行时动态加载 `wpcap.dll`，
+//! 找不到即返回 [`NetError::Unavailable`]（只显示、不崩）。
+//! 手工绑定最少需要的 pcap 函数：`pcap_findalldevs` / `pcap_freealldevs` /
+//! `pcap_open_live` / `pcap_compile` / `pcap_setfilter` / `pcap_next_ex` /
+//! `pcap_close` / `pcap_geterr`。
+//!
+//! 职责与 C# `InGameConnectionMonitor::Start` 相同：选出口网卡（用 UDP
+//! connect 探测 8.8.8.8 定出口 IP）+ TAP/TUN/WireGuard/Wintun/VPN 描述的
+//! 网卡（最多 4 块）、混杂模式、snaplen 65535、过滤
+//! `udp and not port 53 and not port 123 and not port 5353 and not port 1900
+//! and not port 3702`，回调里调 [`crate::parse`] 模块。
+
+use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
+use std::net::{IpAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+
+use windows::core::{PCSTR, PCWSTR};
+use windows::Win32::Foundation::HMODULE;
+
+use crate::error::NetError;
+use crate::parse::parse_udp_packet;
+
+/// 抓包过滤表达式（与 C# 相同：系统噪音在驱动层就丢掉）。
+pub const CAPTURE_FILTER: &str =
+    "udp and not port 53 and not port 123 and not port 5353 and not port 1900 and not port 3702";
+/// 抓包 snaplen（与 C# `DeviceConfiguration.Snaplen` 一致）。
+pub const CAPTURE_SNAPLEN: c_int = 65535;
+/// 最多同时抓的网卡数（出口网卡 + 虚拟网卡）。
+pub const MAX_CAPTURE_DEVICES: usize = 4;
+/// `pcap_open_live` 读超时（ms）：超时即返回，让循环有机会检查停止位。
+const READ_TIMEOUT_MS: c_int = 500;
+
+// ---------------------------------------------------------------------------
+// 最小 pcap C 结构（只取用到的字段，布局与 wpcap 对齐）
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+struct PcapIf {
+    next: *mut PcapIf,
+    name: *const c_char,
+    description: *const c_char,
+    addresses: *mut PcapAddr,
+    flags: c_uint,
+}
+
+#[repr(C)]
+struct PcapAddr {
+    next: *mut PcapAddr,
+    addr: *mut Sockaddr,
+    netmask: *mut Sockaddr,
+    broadaddr: *mut Sockaddr,
+    dstaddr: *mut Sockaddr,
+}
+
+#[repr(C)]
+struct Sockaddr {
+    sa_family: u16,
+    sa_data: [u8; 14],
+}
+
+#[repr(C)]
+struct PcapPkthdr {
+    ts_sec: i32,
+    ts_usec: i32,
+    caplen: u32,
+    len: u32,
+}
+
+#[repr(C)]
+struct BpfProgram {
+    bf_len: c_uint,
+    bf_insns: *mut c_void,
+}
+
+/// 不透明的 pcap 句柄类型：用 `u8` 作占位（从不解引用）。
+type PcapT = u8;
+
+/// 一个 pcap 句柄（`*mut PcapT` 的 newtype：原始指针本身不是 `Send`）。
+#[derive(Clone, Copy)]
+struct PcapHandle(*mut PcapT);
+
+// SAFETY：句柄只在抓包线程内调 `pcap_next_ex`；主线程只在 `join` 之后才
+// `pcap_close`，两者永不同时触碰同一句柄。
+unsafe impl Send for PcapHandle {}
+
+// ---------------------------------------------------------------------------
+// 函数指针类型
+// ---------------------------------------------------------------------------
+
+type PcapFindalldevsFn = unsafe extern "C" fn(*mut *mut PcapIf, *mut c_char) -> c_int;
+type PcapFreealldevsFn = unsafe extern "C" fn(*mut PcapIf);
+type PcapOpenLiveFn =
+    unsafe extern "C" fn(*const c_char, c_int, c_int, c_int, *mut c_char) -> *mut PcapT;
+type PcapCompileFn =
+    unsafe extern "C" fn(*mut PcapT, *mut BpfProgram, *const c_char, c_int, u32) -> c_int;
+type PcapSetfilterFn = unsafe extern "C" fn(*mut PcapT, *mut BpfProgram) -> c_int;
+type PcapNextExFn = unsafe extern "C" fn(*mut PcapT, *mut *mut PcapPkthdr, *mut *const u8) -> c_int;
+type PcapCloseFn = unsafe extern "C" fn(*mut PcapT);
+type PcapGeterrFn = unsafe extern "C" fn(*mut PcapT) -> *const c_char;
+
+struct PcapLib {
+    module: HMODULE,
+    findalldevs: PcapFindalldevsFn,
+    freealldevs: PcapFreealldevsFn,
+    open_live: PcapOpenLiveFn,
+    compile: PcapCompileFn,
+    setfilter: PcapSetfilterFn,
+    next_ex: PcapNextExFn,
+    close: PcapCloseFn,
+    // pcap_geterr：加载时校验导出存在即可（错误文本走各函数的 errbuf），
+    // 运行时不需要保存函数指针。
+}
+
+impl PcapLib {
+    /// 动态加载 `wpcap.dll` 并取全部 8 个函数指针；缺一个即失败。
+    fn load() -> Result<Self, NetError> {
+        use windows::Win32::System::LibraryLoader::LoadLibraryW;
+        let wide: Vec<u16> = "wpcap.dll\0".encode_utf16().collect();
+        let module = unsafe { LoadLibraryW(PCWSTR::from_raw(wide.as_ptr())) }
+            .map_err(|_| NetError::Unavailable("未找到 wpcap.dll（需安装 Npcap）".to_string()))?;
+        unsafe fn load_fn<F>(module: HMODULE, name: &[u8]) -> Option<F> {
+            use windows::Win32::System::LibraryLoader::GetProcAddress;
+            let proc = GetProcAddress(module, PCSTR::from_raw(name.as_ptr()));
+            proc.map(|f| std::mem::transmute_copy(&f))
+        }
+        // SAFETY：函数名均为带 NUL 的静态字节串；transmute_copy 只在
+        // FARPROC（8 字节函数指针）与目标函数指针类型之间转换。
+        let findalldevs = unsafe { load_fn(module, b"pcap_findalldevs\0") }
+            .ok_or_else(|| NetError::Unavailable("wpcap.dll 缺少 pcap_findalldevs".to_string()))?;
+        let freealldevs = unsafe { load_fn(module, b"pcap_freealldevs\0") }
+            .ok_or_else(|| NetError::Unavailable("wpcap.dll 缺少 pcap_freealldevs".to_string()))?;
+        let open_live = unsafe { load_fn(module, b"pcap_open_live\0") }
+            .ok_or_else(|| NetError::Unavailable("wpcap.dll 缺少 pcap_open_live".to_string()))?;
+        let compile = unsafe { load_fn(module, b"pcap_compile\0") }
+            .ok_or_else(|| NetError::Unavailable("wpcap.dll 缺少 pcap_compile".to_string()))?;
+        let setfilter = unsafe { load_fn(module, b"pcap_setfilter\0") }
+            .ok_or_else(|| NetError::Unavailable("wpcap.dll 缺少 pcap_setfilter".to_string()))?;
+        let next_ex = unsafe { load_fn(module, b"pcap_next_ex\0") }
+            .ok_or_else(|| NetError::Unavailable("wpcap.dll 缺少 pcap_next_ex".to_string()))?;
+        let close = unsafe { load_fn(module, b"pcap_close\0") }
+            .ok_or_else(|| NetError::Unavailable("wpcap.dll 缺少 pcap_close".to_string()))?;
+        // 校验 pcap_geterr 导出存在（运行时错误文本走 errbuf，不保存指针）。
+        let _geterr: PcapGeterrFn = unsafe { load_fn(module, b"pcap_geterr\0") }
+            .ok_or_else(|| NetError::Unavailable("wpcap.dll 缺少 pcap_geterr".to_string()))?;
+        Ok(Self {
+            module,
+            findalldevs,
+            freealldevs,
+            open_live,
+            compile,
+            setfilter,
+            next_ex,
+            close,
+        })
+    }
+}
+
+impl Drop for PcapLib {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::FreeLibrary;
+        let _ = unsafe { FreeLibrary(self.module) };
+    }
+}
+
+// SAFETY：PcapLib 只含模块句柄（纯数值）与函数指针（代码地址），
+// 跨线程共享只读访问是安全的；句柄本身只在抓包线程内使用。
+unsafe impl Send for PcapLib {}
+unsafe impl Sync for PcapLib {}
+
+/// 出口 IP（= 走默认路由的那块网卡）。
+/// 必须按路由问，不能拿「本机地址集合的第一个」：机器上同时有虚拟地址时，
+/// 按集合顺序取会挑到虚拟网卡 → 抓包成功但一包都收不到。
+#[must_use]
+pub fn primary_local_ip() -> Option<IpAddr> {
+    for probe in ["8.8.8.8", "223.5.5.5", "114.114.114.114"] {
+        let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
+            continue;
+        };
+        if sock.connect(format!("{probe}:65530")).is_err() {
+            continue;
+        }
+        if let Ok(local) = sock.local_addr() {
+            let ip = local.ip();
+            if !ip.is_loopback() && !ip.to_string().starts_with("169.254.") {
+                return Some(ip);
+            }
+        }
+    }
+    None
+}
+
+struct DeviceInfo {
+    name: String,
+    description: String,
+    has_ipv4: bool,
+    has_local_ip: bool,
+}
+
+/// Npcap 抓包器：打开设备、起线程循环读包、回调解析。
+///
+/// `start` 后在后台线程里循环 `pcap_next_ex`，每帧经
+/// [`parse_udp_packet`] 解析后交给回调；`stop` 后线程退出并关闭全部句柄。
+pub struct PcapCapture {
+    lib: Arc<PcapLib>,
+    handles: Vec<PcapHandle>,
+    devices: Vec<String>,
+    stop_flag: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+// SAFETY：句柄只在构造线程与抓包线程之间转移（start 时 move 进线程，
+// stop 时 join 后才在主线程关闭）；PcapLib 的函数指针是纯数据。
+unsafe impl Send for PcapCapture {}
+
+impl PcapCapture {
+    /// 枚举并打开网卡：出口网卡优先，另加 TAP/TUN/WireGuard/Wintun/VPN
+    /// 描述的网卡（最多 4 块）；混杂模式、snaplen 65535、设好过滤表达式。
+    /// 启动失败返回 [`NetError::Unavailable`]（只显示、不崩）。
+    pub fn open() -> Result<Self, NetError> {
+        let lib = Arc::new(PcapLib::load()?);
+        let devices = Self::list_devices(&lib)?;
+        if devices.is_empty() {
+            return Err(NetError::Unavailable(
+                "未找到任何抓包网卡（Npcap 未安装或未启动）".to_string(),
+            ));
+        }
+        // 选出口网卡：承载本机出口 IP 的那块；没有则取第一块有 IPv4 的；再没有取第一块。
+        let mut picked: Vec<&DeviceInfo> = Vec::new();
+        let primary = devices
+            .iter()
+            .find(|d| d.has_local_ip)
+            .or_else(|| devices.iter().find(|d| d.has_ipv4))
+            .or_else(|| devices.first());
+        if let Some(p) = primary {
+            picked.push(p);
+        }
+        for d in &devices {
+            if picked.len() >= MAX_CAPTURE_DEVICES {
+                break;
+            }
+            if picked.iter().any(|p| std::ptr::eq(*p, d)) {
+                continue;
+            }
+            let desc = format!("{} {}", d.description, d.name).to_lowercase();
+            if desc.contains("tap")
+                || desc.contains("tun")
+                || desc.contains("wireguard")
+                || desc.contains("wintun")
+                || desc.contains("vpn")
+            {
+                picked.push(d);
+            }
+        }
+        let mut handles = Vec::new();
+        let mut names = Vec::new();
+        for dev in picked {
+            let cname = std::ffi::CString::new(dev.name.clone())
+                .unwrap_or_else(|_| std::ffi::CString::new("").expect("空串无 NUL"));
+            let mut errbuf = [0i8; 256];
+            // SAFETY：cname 为合法 C 字符串；errbuf 为 256 字节可写缓冲。
+            let handle = unsafe {
+                (lib.open_live)(
+                    cname.as_ptr(),
+                    CAPTURE_SNAPLEN,
+                    1,
+                    READ_TIMEOUT_MS,
+                    errbuf.as_mut_ptr(),
+                )
+            };
+            if handle.is_null() {
+                continue;
+            }
+            let filter = std::ffi::CString::new(CAPTURE_FILTER).expect("过滤表达式无 NUL");
+            let mut prog = BpfProgram {
+                bf_len: 0,
+                bf_insns: std::ptr::null_mut(),
+            };
+            // SAFETY：handle 来自 open_live；prog 为栈上可写结构。
+            let rc = unsafe { (lib.compile)(handle, &mut prog, filter.as_ptr(), 1, 0) };
+            if rc == 0 {
+                let _ = unsafe { (lib.setfilter)(handle, &mut prog) };
+            }
+            handles.push(PcapHandle(handle));
+            names.push(dev.name.clone());
+        }
+        if handles.is_empty() {
+            return Err(NetError::Unavailable(
+                "抓包启动失败：Npcap 驱动打不开（需要管理员运行本程序）".to_string(),
+            ));
+        }
+        Ok(Self {
+            lib,
+            handles,
+            devices: names,
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            thread: None,
+        })
+    }
+
+    /// 已打开的网卡名。
+    #[must_use]
+    pub fn device_names(&self) -> &[String] {
+        &self.devices
+    }
+
+    /// 启动抓包线程：每帧解析后调用 `on_packet`（回调在抓包线程里执行，
+    /// 应尽快返回；解析失败的帧直接丢弃）。
+    pub fn start<F>(&mut self, mut on_packet: F)
+    where
+        F: FnMut(&[u8]) + Send + 'static,
+    {
+        if self.thread.is_some() {
+            return;
+        }
+        self.stop_flag.store(false, Ordering::SeqCst);
+        let lib = Arc::clone(&self.lib);
+        let handles = self.handles.clone();
+        let stop_flag = Arc::clone(&self.stop_flag);
+        self.thread = Some(thread::spawn(move || {
+            while !stop_flag.load(Ordering::SeqCst) {
+                for &h in &handles {
+                    let handle = h.0;
+                    if stop_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let mut header: *mut PcapPkthdr = std::ptr::null_mut();
+                    let mut data: *const u8 = std::ptr::null();
+                    // SAFETY：handle 来自 open_live；header/data 由 pcap_next_ex 回填。
+                    let rc = unsafe { (lib.next_ex)(handle, &mut header, &mut data) };
+                    if rc != 1 || header.is_null() || data.is_null() {
+                        continue;
+                    }
+                    let caplen = unsafe { (*header).caplen } as usize;
+                    if caplen == 0 {
+                        continue;
+                    }
+                    // SAFETY：caplen 字节由 pcap 保证可读。
+                    let frame = unsafe { std::slice::from_raw_parts(data, caplen) };
+                    if parse_udp_packet(frame).is_some() {
+                        on_packet(frame);
+                    }
+                }
+            }
+        }));
+    }
+
+    /// 停止抓包线程并关闭全部句柄。
+    pub fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+        for &h in &self.handles {
+            unsafe { (self.lib.close)(h.0) };
+        }
+        self.handles.clear();
+    }
+
+    fn list_devices(lib: &PcapLib) -> Result<Vec<DeviceInfo>, NetError> {
+        let local_ip = primary_local_ip();
+        let mut errbuf = [0i8; 256];
+        let mut all: *mut PcapIf = std::ptr::null_mut();
+        // SAFETY：all/errbuf 为可写指针，pcap_findalldevs 回填链表。
+        let rc = unsafe { (lib.findalldevs)(&mut all, errbuf.as_mut_ptr()) };
+        if rc != 0 || all.is_null() {
+            return Err(NetError::Unavailable(
+                "未找到任何抓包网卡（Npcap 未安装或未启动）".to_string(),
+            ));
+        }
+        let mut out = Vec::new();
+        let mut cur = all;
+        while !cur.is_null() {
+            // SAFETY：cur 来自 pcap_findalldevs 的链表。
+            let dev = unsafe { &*cur };
+            let name = if dev.name.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(dev.name) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            let description = if dev.description.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(dev.description) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            let mut has_ipv4 = false;
+            let mut has_local_ip = false;
+            let mut addr = dev.addresses;
+            while !addr.is_null() {
+                // SAFETY：addr 来自 pcap_if 的地址链表。
+                let a = unsafe { &*addr };
+                if !a.addr.is_null() {
+                    // SAFETY：sockaddr 至少 16 字节可读。
+                    let sa = unsafe { &*a.addr };
+                    if sa.sa_family == 2 {
+                        has_ipv4 = true;
+                        let octets = [sa.sa_data[2], sa.sa_data[3], sa.sa_data[4], sa.sa_data[5]];
+                        if let Some(want) = local_ip {
+                            if IpAddr::from(octets) == want {
+                                has_local_ip = true;
+                            }
+                        }
+                    }
+                }
+                addr = a.next;
+            }
+            out.push(DeviceInfo {
+                name,
+                description,
+                has_ipv4,
+                has_local_ip,
+            });
+            cur = dev.next;
+        }
+        unsafe { (lib.freealldevs)(all) };
+        Ok(out)
+    }
+}
+
+impl Drop for PcapCapture {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}

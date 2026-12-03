@@ -12,16 +12,16 @@ use std::path::{Path, PathBuf};
 
 use v2_bot::scenarios::ai_ladder::{classify_ai_ladder, parse_division, parse_home_rating};
 use v2_bot::scenarios::stud::{
-    classify_stud, is_rating_filter, is_skill_result, is_training_filter,
-    read_skill_result_name, read_visible_player_count, sort_arrow_up,
+    classify_stud, is_rating_filter, is_skill_result, is_training_filter, read_skill_result_name,
+    read_visible_player_count, sort_arrow_up,
 };
 use v2_bot::scenarios::weekly::{
     classify_weekly, has_challenge_list_card_numbers, is_activity_completed,
     parse_activity_settings, scan_challenge_cards,
 };
 use v2_bot::scenarios::{
-    all_scenarios, find_module, is_scenario_mode, AiLadderScenario, MyLeagueScenario,
-    StudScenario, WeeklyScenario,
+    all_scenarios, find_module, is_scenario_mode, AiLadderScenario, MyLeagueScenario, StudScenario,
+    WeeklyScenario,
 };
 use v2_bot::{BotAction, Detect, Observation, Scenario, Word};
 use v2_core::AppConfig;
@@ -29,23 +29,56 @@ use v2_core::AppConfig;
 // ---------- 夹具 ----------
 
 fn w(text: &str, x: f32, y: f32) -> Word {
-    Word { text: text.to_string(), x, y, w: 0.10, h: 0.04, score: 0.9 }
+    Word {
+        text: text.to_string(),
+        x,
+        y,
+        w: 0.10,
+        h: 0.04,
+        score: 0.9,
+    }
 }
 
 fn w2(text: &str, x: f32, y: f32, ww: f32, hh: f32) -> Word {
-    Word { text: text.to_string(), x, y, w: ww, h: hh, score: 0.9 }
+    Word {
+        text: text.to_string(),
+        x,
+        y,
+        w: ww,
+        h: hh,
+        score: 0.9,
+    }
 }
 
 fn obs(words: Vec<Word>) -> Observation {
-    Observation { words, detects: vec![], mostly_black: false, width: 1280, height: 720 }
+    Observation {
+        words,
+        detects: vec![],
+        mostly_black: false,
+        width: 1280,
+        height: 720,
+    }
 }
 
 fn obs_d(words: Vec<Word>, detects: Vec<Detect>) -> Observation {
-    Observation { words, detects, mostly_black: false, width: 1280, height: 720 }
+    Observation {
+        words,
+        detects,
+        mostly_black: false,
+        width: 1280,
+        height: 720,
+    }
 }
 
 fn det(c: i32, s: f32, x: f32, y: f32) -> Detect {
-    Detect { c, s, x, y, w: 0.08, h: 0.05 }
+    Detect {
+        c,
+        s,
+        x,
+        y,
+        w: 0.08,
+        h: 0.05,
+    }
 }
 
 fn cfg() -> AppConfig {
@@ -66,7 +99,16 @@ fn pump<S: Scenario>(s: &mut S, o: &Observation, c: &AppConfig, n: usize) -> Bot
 #[test]
 fn registry_lists_five_scenarios_in_catalog_order() {
     let ids: Vec<&str> = all_scenarios().iter().map(|s| s.id()).collect();
-    assert_eq!(ids, ["intl", "intlweekly", "intlladder", "intlstudbuy", "intlstudtrain"]);
+    assert_eq!(
+        ids,
+        [
+            "intl",
+            "intlweekly",
+            "intlladder",
+            "intlstudbuy",
+            "intlstudtrain"
+        ]
+    );
     assert!(is_scenario_mode("intl"));
     assert!(is_scenario_mode("intlstudbuy"));
     assert!(!is_scenario_mode("intlswaptest"));
@@ -136,7 +178,11 @@ fn ml_inmatch() -> Observation {
 }
 
 fn ml_inmatch_key_evidence() -> Observation {
-    obs(vec![w("上半场", 0.10, 0.10), w("00:12", 0.20, 0.10), w("关键比赛", 0.50, 0.50)])
+    obs(vec![
+        w("上半场", 0.10, 0.10),
+        w("00:12", 0.20, 0.10),
+        w("关键比赛", 0.50, 0.50),
+    ])
 }
 
 fn ml_difficulty() -> Observation {
@@ -178,8 +224,14 @@ fn my_league_missing_boost_goes_to_points_shop() {
     c.my_league.buy_exp_boost = true;
     c.my_league.exp_boost_level = "4x".to_string();
     // 面板只有 2x：核验不通过 → 先 Wait(1200)，再去兑换积分（导航首键 DpadDown）。
-    assert_eq!(s.step(&ml_league_home_missing_boost(), &c), BotAction::Wait(1200));
-    assert_eq!(s.step(&ml_league_home_missing_boost(), &c), BotAction::DpadDown);
+    assert_eq!(
+        s.step(&ml_league_home_missing_boost(), &c),
+        BotAction::Wait(1200)
+    );
+    assert_eq!(
+        s.step(&ml_league_home_missing_boost(), &c),
+        BotAction::DpadDown
+    );
 }
 
 #[test]
@@ -411,7 +463,11 @@ fn wk_challenge_list() -> Observation {
 
 fn wk_main_menu() -> Observation {
     obs_d(
-        vec![w("游戏主菜单", 0.50, 0.05), w("比赛", 0.50, 0.50), w("我的联赛", 0.30, 0.50)],
+        vec![
+            w("游戏主菜单", 0.50, 0.05),
+            w("比赛", 0.50, 0.50),
+            w("我的联赛", 0.30, 0.50),
+        ],
         vec![det(4, 0.90, 0.50, 0.50)],
     )
 }
@@ -420,7 +476,10 @@ fn wk_main_menu() -> Observation {
 fn weekly_events_list_enters_first_slot() {
     let mut s = WeeklyScenario::new();
     let c = cfg();
-    assert_eq!(classify_weekly(&wk_events_list()), v2_bot::scenarios::weekly::WkScreen::EventsList);
+    assert_eq!(
+        classify_weekly(&wk_events_list()),
+        v2_bot::scenarios::weekly::WkScreen::EventsList
+    );
     // 进卡：下×1 首键（槽位 0 不右移）。
     assert_eq!(s.step(&wk_events_list(), &c), BotAction::DpadDown);
 }
@@ -448,7 +507,10 @@ fn weekly_settings_all_correct_goes_back_to_launch() {
     assert_eq!(s.step(&wk_event_home(), &c), BotAction::Wait(800));
     assert_eq!(s.step(&wk_event_home(), &c), BotAction::Wait(600));
     assert_eq!(s.step(&wk_event_home(), &c), BotAction::PressX);
-    assert_eq!(s.step(&wk_settings("传奇", "开", "关"), &c), BotAction::Back);
+    assert_eq!(
+        s.step(&wk_settings("传奇", "开", "关"), &c),
+        BotAction::Back
+    );
 }
 
 #[test]
@@ -461,7 +523,10 @@ fn weekly_settings_level_mismatch_opens_dropdown() {
     assert_eq!(s.step(&wk_event_home(), &c), BotAction::Wait(600));
     assert_eq!(s.step(&wk_event_home(), &c), BotAction::PressX);
     // 等级不符 → 打开下拉（首键 DpadUp：上×9 归位再 A 展开）。
-    assert_eq!(s.step(&wk_settings("标准", "开", "关"), &c), BotAction::DpadUp);
+    assert_eq!(
+        s.step(&wk_settings("标准", "开", "关"), &c),
+        BotAction::DpadUp
+    );
 }
 
 #[test]
@@ -532,7 +597,11 @@ fn weekly_check_match_stop_threshold() {
 // ---------- AiLadder：夹具 ----------
 
 fn al_category() -> Observation {
-    obs(vec![w("对阵AI类别", 0.50, 0.10), w("联赛", 0.30, 0.50), w("杯赛", 0.60, 0.50)])
+    obs(vec![
+        w("对阵AI类别", 0.50, 0.10),
+        w("联赛", 0.30, 0.50),
+        w("杯赛", 0.60, 0.50),
+    ])
 }
 
 fn al_division_home(division: &str, rating: Option<&str>) -> Observation {
@@ -569,7 +638,10 @@ fn ai_ladder_parse_division_and_rating() {
     assert_eq!(parse_division(&al_division_home("组别3", None)), Some(3));
     assert_eq!(parse_division(&al_division_home("组别8", None)), Some(8));
     assert_eq!(parse_division(&al_division_home("组别分布", None)), None);
-    assert_eq!(parse_home_rating(&al_division_home("组别3", Some("1869"))), Some(1869));
+    assert_eq!(
+        parse_home_rating(&al_division_home("组别3", Some("1869"))),
+        Some(1869)
+    );
     assert_eq!(parse_home_rating(&al_division_home("组别3", None)), None);
 }
 
@@ -577,7 +649,10 @@ fn ai_ladder_parse_division_and_rating() {
 fn ai_ladder_category_select_goes_left_twice_then_confirm() {
     let mut s = AiLadderScenario::new();
     let c = cfg();
-    assert_eq!(classify_ai_ladder(&al_category()), v2_bot::scenarios::ai_ladder::AlScreen::CategorySelect);
+    assert_eq!(
+        classify_ai_ladder(&al_category()),
+        v2_bot::scenarios::ai_ladder::AlScreen::CategorySelect
+    );
     assert_eq!(s.step(&al_category(), &c), BotAction::Wait(800));
     // 类别页：左×2 首键。
     assert_eq!(s.step(&al_category(), &c), BotAction::DpadLeft);
@@ -590,8 +665,14 @@ fn ai_ladder_home_first_round_confirms_match() {
     let mut s = AiLadderScenario::new();
     let c = cfg();
     // Flow 阶段首拍进 Home（等 700ms），次拍首轮直接 A。
-    assert_eq!(s.step(&al_division_home("组别8", None), &c), BotAction::Wait(700));
-    assert_eq!(s.step(&al_division_home("组别8", None), &c), BotAction::Confirm);
+    assert_eq!(
+        s.step(&al_division_home("组别8", None), &c),
+        BotAction::Wait(700)
+    );
+    assert_eq!(
+        s.step(&al_division_home("组别8", None), &c),
+        BotAction::Confirm
+    );
 }
 
 #[test]
@@ -599,9 +680,15 @@ fn ai_ladder_division_target_stops() {
     let mut s = AiLadderScenario::new();
     let mut c = cfg();
     c.ai_ladder.stop_at_division = 3;
-    assert_eq!(s.step(&al_division_home("组别3", None), &c), BotAction::Wait(700));
+    assert_eq!(
+        s.step(&al_division_home("组别3", None), &c),
+        BotAction::Wait(700)
+    );
     // 组别 3 ≤ 目标 3（数字越小越高）：停机。
-    assert_eq!(s.step(&al_division_home("组别3", None), &c), BotAction::Nothing);
+    assert_eq!(
+        s.step(&al_division_home("组别3", None), &c),
+        BotAction::Nothing
+    );
     assert!(s.should_stop());
     assert_eq!(s.last_division(), Some(3));
 }
@@ -611,8 +698,14 @@ fn ai_ladder_division_below_target_keeps_playing() {
     let mut s = AiLadderScenario::new();
     let mut c = cfg();
     c.ai_ladder.stop_at_division = 3;
-    assert_eq!(s.step(&al_division_home("组别8", None), &c), BotAction::Wait(700));
-    assert_eq!(s.step(&al_division_home("组别8", None), &c), BotAction::Confirm);
+    assert_eq!(
+        s.step(&al_division_home("组别8", None), &c),
+        BotAction::Wait(700)
+    );
+    assert_eq!(
+        s.step(&al_division_home("组别8", None), &c),
+        BotAction::Confirm
+    );
     assert!(!s.should_stop());
 }
 
@@ -621,9 +714,15 @@ fn ai_ladder_rating_target_stops() {
     let mut s = AiLadderScenario::new();
     let mut c = cfg();
     c.ai_ladder.stop_at_rating = 1500;
-    assert_eq!(s.step(&al_division_home("组别8", Some("1869")), &c), BotAction::Wait(700));
+    assert_eq!(
+        s.step(&al_division_home("组别8", Some("1869")), &c),
+        BotAction::Wait(700)
+    );
     // 实测评分 1869 ≥ 目标 1500：停机。
-    assert_eq!(s.step(&al_division_home("组别8", Some("1869")), &c), BotAction::Nothing);
+    assert_eq!(
+        s.step(&al_division_home("组别8", Some("1869")), &c),
+        BotAction::Nothing
+    );
     assert!(s.should_stop());
     assert_eq!(s.last_rating(), Some(1869));
 }
@@ -680,12 +779,20 @@ fn st_contract_list() -> Observation {
 }
 
 fn st_sort_popup() -> Observation {
-    obs(vec![w("排序", 0.50, 0.10), w("价格", 0.50, 0.30), w("取消", 0.50, 0.90)])
+    obs(vec![
+        w("排序", 0.50, 0.10),
+        w("价格", 0.50, 0.30),
+        w("取消", 0.50, 0.90),
+    ])
 }
 
 fn st_sort_popup_down_arrow() -> Observation {
     obs_d(
-        vec![w("排序", 0.50, 0.10), w("价格", 0.50, 0.30), w("取消", 0.50, 0.90)],
+        vec![
+            w("排序", 0.50, 0.10),
+            w("价格", 0.50, 0.30),
+            w("取消", 0.50, 0.90),
+        ],
         vec![det(8, 0.90, 0.50, 0.30)],
     )
 }
@@ -695,19 +802,35 @@ fn st_contract_detail() -> Observation {
 }
 
 fn st_payment() -> Observation {
-    obs(vec![w("付款确认", 0.50, 0.10), w("取消", 0.30, 0.70), w("确认", 0.60, 0.70)])
+    obs(vec![
+        w("付款确认", 0.50, 0.10),
+        w("取消", 0.30, 0.70),
+        w("确认", 0.60, 0.70),
+    ])
 }
 
 fn st_acquired() -> Observation {
-    obs(vec![w("获得", 0.50, 0.50), w("OK", 0.50, 0.60), w("球员", 0.50, 0.30)])
+    obs(vec![
+        w("获得", 0.50, 0.50),
+        w("OK", 0.50, 0.60),
+        w("球员", 0.50, 0.30),
+    ])
 }
 
 fn st_post_acquire() -> Observation {
-    obs(vec![w("下一步", 0.50, 0.80), w("球员动作", 0.50, 0.10), w("切换显示", 0.50, 0.20)])
+    obs(vec![
+        w("下一步", 0.50, 0.80),
+        w("球员动作", 0.50, 0.10),
+        w("切换显示", 0.50, 0.20),
+    ])
 }
 
 fn st_myteam_home() -> Observation {
-    obs(vec![w("我的球队", 0.20, 0.20), w("比赛计划", 0.50, 0.20), w("球员", 0.60, 0.50)])
+    obs(vec![
+        w("我的球队", 0.20, 0.20),
+        w("比赛计划", 0.50, 0.20),
+        w("球员", 0.60, 0.50),
+    ])
 }
 
 fn st_squad_list() -> Observation {
@@ -715,7 +838,11 @@ fn st_squad_list() -> Observation {
 }
 
 fn st_action_menu() -> Observation {
-    obs(vec![w("选择视图", 0.50, 0.10), w("筛选", 0.50, 0.30), w("取消", 0.50, 0.90)])
+    obs(vec![
+        w("选择视图", 0.50, 0.10),
+        w("筛选", 0.50, 0.30),
+        w("取消", 0.50, 0.90),
+    ])
 }
 
 fn st_filter() -> Observation {
@@ -743,18 +870,29 @@ fn st_player_detail() -> Observation {
 }
 
 fn st_player_actions() -> Observation {
-    obs(vec![w("球员动作", 0.50, 0.10), w("技巧训练", 0.50, 0.30), w("取消", 0.50, 0.90)])
+    obs(vec![
+        w("球员动作", 0.50, 0.10),
+        w("技巧训练", 0.50, 0.30),
+        w("取消", 0.50, 0.90),
+    ])
 }
 
 fn st_skill_training() -> Observation {
     obs_d(
-        vec![w("技巧训练", 0.50, 0.10), w("附加技巧", 0.50, 0.30), w("技巧列表", 0.50, 0.50)],
+        vec![
+            w("技巧训练", 0.50, 0.10),
+            w("附加技巧", 0.50, 0.30),
+            w("技巧列表", 0.50, 0.50),
+        ],
         vec![det(6, 0.90, 0.50, 0.40)],
     )
 }
 
 fn st_skill_item() -> Observation {
-    obs(vec![w("选择要使用的物品", 0.50, 0.10), w("技巧卡", 0.50, 0.40)])
+    obs(vec![
+        w("选择要使用的物品", 0.50, 0.10),
+        w("技巧卡", 0.50, 0.40),
+    ])
 }
 
 fn st_skill_confirm() -> Observation {
@@ -801,8 +939,14 @@ fn stud_classify_covers_buy_and_train_screens() {
 #[test]
 fn stud_read_visible_player_count() {
     assert_eq!(read_visible_player_count(&st_squad_list()), Some(9));
-    assert_eq!(read_visible_player_count(&obs(vec![w("数量9900", 0.80, 0.10)])), Some(9));
-    assert_eq!(read_visible_player_count(&obs(vec![w("数量", 0.80, 0.10)])), None);
+    assert_eq!(
+        read_visible_player_count(&obs(vec![w("数量9900", 0.80, 0.10)])),
+        Some(9)
+    );
+    assert_eq!(
+        read_visible_player_count(&obs(vec![w("数量", 0.80, 0.10)])),
+        None
+    );
 }
 
 #[test]
@@ -827,13 +971,19 @@ fn stud_buy_full_chain_one_outfield() {
     assert_eq!(pump(&mut s, &st_main_menu(), &c, 13), BotAction::Confirm);
     // 合约主页首拍：阶段切换（BuyGoContract → BuyGoNormal），等 300ms。
     assert_eq!(s.step(&st_contract_home(), &c), BotAction::Wait(300));
-    assert_eq!(pump(&mut s, &st_contract_home(), &c, 11), BotAction::Confirm);
+    assert_eq!(
+        pump(&mut s, &st_contract_home(), &c, 11),
+        BotAction::Confirm
+    );
     assert_eq!(s.step(&st_contract_list(), &c), BotAction::Wait(300));
     assert_eq!(s.step(&st_contract_list(), &c), BotAction::PressX);
     assert_eq!(pump(&mut s, &st_sort_popup(), &c, 12), BotAction::DpadDown);
     assert_eq!(s.step(&st_sort_popup(), &c), BotAction::Confirm);
     assert_eq!(s.step(&st_sort_popup(), &c), BotAction::Back);
-    assert_eq!(pump(&mut s, &st_contract_list(), &c, 11), BotAction::Confirm);
+    assert_eq!(
+        pump(&mut s, &st_contract_list(), &c, 11),
+        BotAction::Confirm
+    );
     assert_eq!(s.step(&st_contract_detail(), &c), BotAction::Confirm);
     assert_eq!(pump(&mut s, &st_payment(), &c, 2), BotAction::Confirm);
     assert_eq!(s.step(&st_acquired(), &c), BotAction::Confirm);
@@ -852,14 +1002,20 @@ fn stud_buy_goalkeeper_first_then_outfield() {
     c.stud_training.buy_outfield_count = 1;
     assert_eq!(pump(&mut s, &st_main_menu(), &c, 13), BotAction::Confirm);
     assert_eq!(s.step(&st_contract_home(), &c), BotAction::Wait(300));
-    assert_eq!(pump(&mut s, &st_contract_home(), &c, 11), BotAction::Confirm);
+    assert_eq!(
+        pump(&mut s, &st_contract_home(), &c, 11),
+        BotAction::Confirm
+    );
     assert_eq!(s.step(&st_contract_list(), &c), BotAction::Wait(300));
     assert_eq!(s.step(&st_contract_list(), &c), BotAction::PressX);
     assert_eq!(pump(&mut s, &st_sort_popup(), &c, 12), BotAction::DpadDown);
     assert_eq!(s.step(&st_sort_popup(), &c), BotAction::Confirm);
     assert_eq!(s.step(&st_sort_popup(), &c), BotAction::Back);
     // 门将：第 1 张（上×9 A，共 10 键）。
-    assert_eq!(pump(&mut s, &st_contract_list(), &c, 10), BotAction::Confirm);
+    assert_eq!(
+        pump(&mut s, &st_contract_list(), &c, 10),
+        BotAction::Confirm
+    );
     assert_eq!(s.step(&st_contract_detail(), &c), BotAction::Confirm);
     assert_eq!(pump(&mut s, &st_payment(), &c, 2), BotAction::Confirm);
     assert_eq!(s.step(&st_acquired(), &c), BotAction::Confirm);
@@ -867,7 +1023,10 @@ fn stud_buy_goalkeeper_first_then_outfield() {
     assert_eq!(s.remaining(), (0, 1));
     // 回列表：还有 1 张非门将待买 → 等一拍再进选人。
     assert_eq!(s.step(&st_contract_list(), &c), BotAction::Wait(600));
-    assert_eq!(pump(&mut s, &st_contract_list(), &c, 11), BotAction::Confirm);
+    assert_eq!(
+        pump(&mut s, &st_contract_list(), &c, 11),
+        BotAction::Confirm
+    );
     assert_eq!(s.step(&st_contract_detail(), &c), BotAction::Confirm);
     assert_eq!(pump(&mut s, &st_payment(), &c, 2), BotAction::Confirm);
     assert_eq!(s.step(&st_acquired(), &c), BotAction::Confirm);
@@ -884,7 +1043,10 @@ fn stud_buy_sort_arrow_down_flips_twice_then_confirms() {
     let c = cfg();
     assert_eq!(pump(&mut s, &st_main_menu(), &c, 13), BotAction::Confirm);
     assert_eq!(s.step(&st_contract_home(), &c), BotAction::Wait(300));
-    assert_eq!(pump(&mut s, &st_contract_home(), &c, 11), BotAction::Confirm);
+    assert_eq!(
+        pump(&mut s, &st_contract_home(), &c, 11),
+        BotAction::Confirm
+    );
     assert_eq!(s.step(&st_contract_list(), &c), BotAction::Wait(300));
     assert_eq!(s.step(&st_contract_list(), &c), BotAction::PressX);
     assert_eq!(pump(&mut s, &st_sort_popup(), &c, 12), BotAction::DpadDown);
@@ -922,20 +1084,32 @@ fn stud_train_full_chain_one_skill_card() {
     // 最佳位置子页入口：上×9 下×3 A（13 键）。
     assert_eq!(pump(&mut s, &st_filter(), &c, 13), BotAction::Confirm);
     // 归顶上×9，再逐项下+确认 12 类，最后 B。
-    assert_eq!(pump(&mut s, &st_position_filter(), &c, 9), BotAction::DpadUp);
-    assert_eq!(pump(&mut s, &st_position_filter(), &c, 24), BotAction::Confirm);
+    assert_eq!(
+        pump(&mut s, &st_position_filter(), &c, 9),
+        BotAction::DpadUp
+    );
+    assert_eq!(
+        pump(&mut s, &st_position_filter(), &c, 24),
+        BotAction::Confirm
+    );
     assert_eq!(s.step(&st_position_filter(), &c), BotAction::Back);
     // 培育子页入口：上×9 下×9 A（19 键）。
     assert_eq!(pump(&mut s, &st_filter(), &c, 19), BotAction::Confirm);
     // 归顶上×9，帧含「未完成培育」即按 A。
-    assert_eq!(pump(&mut s, &st_training_filter(), &c, 9), BotAction::DpadUp);
+    assert_eq!(
+        pump(&mut s, &st_training_filter(), &c, 9),
+        BotAction::DpadUp
+    );
     assert_eq!(s.step(&st_training_filter(), &c), BotAction::Confirm);
     assert_eq!(s.step(&st_training_filter(), &c), BotAction::Back);
     // 球员评价子页入口：上×9 下×10 A（20 键）。
     assert_eq!(pump(&mut s, &st_filter(), &c, 20), BotAction::Confirm);
     // 归顶上×9，下×4 到最后一档，A 选定，B 返回。
     assert_eq!(pump(&mut s, &st_rating_filter(), &c, 9), BotAction::DpadUp);
-    assert_eq!(pump(&mut s, &st_rating_filter(), &c, 4), BotAction::DpadDown);
+    assert_eq!(
+        pump(&mut s, &st_rating_filter(), &c, 4),
+        BotAction::DpadDown
+    );
     assert_eq!(s.step(&st_rating_filter(), &c), BotAction::Confirm);
     assert_eq!(s.step(&st_rating_filter(), &c), BotAction::Back);
     // 完成筛选：下×20 + A（21 键）。
@@ -946,7 +1120,10 @@ fn stud_train_full_chain_one_skill_card() {
     assert_eq!(pump(&mut s, &st_squad_list(), &c, 10), BotAction::Confirm);
     assert_eq!(s.step(&st_player_detail(), &c), BotAction::PressX);
     // 球员动作：上×9 下×2 A（12 键）。
-    assert_eq!(pump(&mut s, &st_player_actions(), &c, 12), BotAction::Confirm);
+    assert_eq!(
+        pump(&mut s, &st_player_actions(), &c, 12),
+        BotAction::Confirm
+    );
     // 空技能槽（YOLO 类别 6）→ A 进物品选择。
     assert_eq!(s.step(&st_skill_training(), &c), BotAction::Confirm);
     // 选物品：上 右 A（3 键）。
@@ -967,32 +1144,50 @@ fn stud_train_full_chain_one_skill_card() {
 // ---------- 实机帧离线对照 ----------
 
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize().expect("仓库根目录解析失败")
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .expect("仓库根目录解析失败")
 }
 
 fn ensure_ort_dylib() {
     if std::env::var_os("ORT_DYLIB_PATH").is_some() {
         return;
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
     let candidate = home.join(".cache/ort-1.31.0-linux-x64/lib/libonnxruntime.so");
-    assert!(candidate.exists(), "找不到 ORT 动态库：请设置 ORT_DYLIB_PATH 或放到 {:?}", candidate);
+    assert!(
+        candidate.exists(),
+        "找不到 ORT 动态库：请设置 ORT_DYLIB_PATH 或放到 {:?}",
+        candidate
+    );
     std::env::set_var("ORT_DYLIB_PATH", &candidate);
 }
 
 fn frame_observation(root: &Path, rel: &str) -> Observation {
     ensure_ort_dylib();
     let models = root.join("src/EfootballBot/models");
-    let mut vision = v2_vision::Vision::from_models_dir(&models, v2_vision::default_ep())
-        .expect("模型加载失败");
+    let mut vision =
+        v2_vision::Vision::from_models_dir(&models, v2_vision::default_ep()).expect("模型加载失败");
     let path = root.join("tests/EfootballBot.Tests/TestData").join(rel);
     let (bgra, w, h) = v2_vision::load_image_bgra(&path).expect("图片读取失败");
-    let img = v2_vision::Bgra { data: &bgra, w, h, stride: w * 4 };
+    let img = v2_vision::Bgra {
+        data: &bgra,
+        w,
+        h,
+        stride: w * 4,
+    };
     let words = vision.recognize(&img).expect("OCR 推理失败");
-    let detects = vision
-        .detect(&img, 0.45, 0.5)
-        .expect("YOLO 推理失败");
-    Observation { words, detects, mostly_black: false, width: w, height: h }
+    let detects = vision.detect(&img, 0.45, 0.5).expect("YOLO 推理失败");
+    Observation {
+        words,
+        detects,
+        mostly_black: false,
+        width: w,
+        height: h,
+    }
 }
 
 #[test]
@@ -1110,7 +1305,10 @@ fn real_frame_weekly_team_effort_home_ocr_traditional_gap() {
     // 修复方向：感知层做繁简归一，或 OCR 换简体字典；不在本移植里改。
     let root = repo_root();
     let frame = frame_observation(&root, "weekly/weekly_teameffort_home.png");
-    assert_eq!(classify_weekly(&frame), v2_bot::scenarios::weekly::WkScreen::None);
+    assert_eq!(
+        classify_weekly(&frame),
+        v2_bot::scenarios::weekly::WkScreen::None
+    );
     let mut s = WeeklyScenario::new();
     let c = cfg();
     assert_eq!(s.step(&frame, &c), BotAction::Wait(500));
@@ -1147,7 +1345,10 @@ fn real_frame_stud_sort_popup_navigates_up() {
     let c = cfg();
     assert_eq!(pump(&mut s, &st_main_menu(), &c, 13), BotAction::Confirm);
     assert_eq!(s.step(&st_contract_home(), &c), BotAction::Wait(300));
-    assert_eq!(pump(&mut s, &st_contract_home(), &c, 11), BotAction::Confirm);
+    assert_eq!(
+        pump(&mut s, &st_contract_home(), &c, 11),
+        BotAction::Confirm
+    );
     assert_eq!(s.step(&st_contract_list(), &c), BotAction::Wait(300));
     assert_eq!(s.step(&st_contract_list(), &c), BotAction::PressX);
     assert_eq!(s.step(&sort, &c), BotAction::DpadUp);
@@ -1157,7 +1358,11 @@ fn real_frame_stud_sort_popup_navigates_up() {
 fn real_frame_stud_skill_result_reads_name() {
     let root = repo_root();
     let frame = frame_observation(&root, "stud/stud_33_skill_result.png");
-    assert!(is_skill_result(&frame), "应识别为技能结果页，实际: {}", frame.joined_text());
+    assert!(
+        is_skill_result(&frame),
+        "应识别为技能结果页，实际: {}",
+        frame.joined_text()
+    );
     assert!(read_skill_result_name(&frame).is_some());
 }
 

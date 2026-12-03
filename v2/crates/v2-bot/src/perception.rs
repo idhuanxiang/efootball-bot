@@ -109,9 +109,30 @@ mod tests {
     fn has_detect_and_best_detect_pick_highest_score() {
         let obs = Observation {
             detects: vec![
-                Detect { c: 2, s: 0.6, x: 0.1, y: 0.1, w: 0.1, h: 0.1 },
-                Detect { c: 2, s: 0.9, x: 0.5, y: 0.5, w: 0.1, h: 0.1 },
-                Detect { c: 1, s: 0.8, x: 0.2, y: 0.2, w: 0.1, h: 0.1 },
+                Detect {
+                    c: 2,
+                    s: 0.6,
+                    x: 0.1,
+                    y: 0.1,
+                    w: 0.1,
+                    h: 0.1,
+                },
+                Detect {
+                    c: 2,
+                    s: 0.9,
+                    x: 0.5,
+                    y: 0.5,
+                    w: 0.1,
+                    h: 0.1,
+                },
+                Detect {
+                    c: 1,
+                    s: 0.8,
+                    x: 0.2,
+                    y: 0.2,
+                    w: 0.1,
+                    h: 0.1,
+                },
             ],
             ..Default::default()
         };

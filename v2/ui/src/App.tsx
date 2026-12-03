@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { MotionProvider, useMotion } from "./motion";
 import { ThemeProvider } from "./theme";
 import HomePage from "./pages/HomePage";
@@ -8,6 +9,7 @@ import SettingsPage from "./pages/SettingsPage";
 import LogsPage from "./pages/LogsPage";
 import NetworkPage from "./pages/NetworkPage";
 import AboutPage from "./pages/AboutPage";
+import OverlayPage from "./pages/OverlayPage";
 
 /**
  * M3 路由壳：左侧导航 + 6 页（首页 / 挂机 / 设置 / 日志 / 网络 / 诊断·关于）。
@@ -107,6 +109,18 @@ function Shell() {
 }
 
 export default function App() {
+  // 覆盖层窗口（label "net-overlay"）只渲染 OverlayPage。
+  // 同步取 label（getCurrentWindow().label 是同步属性），不拖慢主窗口首屏；
+  // 取不到 label 时（纯浏览器预览）一律渲染正常主界面。
+  const [isOverlay] = useState(() => {
+    try {
+      return getCurrentWindow().label === "net-overlay";
+    } catch {
+      return false;
+    }
+  });
+  if (isOverlay) return <OverlayPage />;
+
   return (
     <ThemeProvider>
       <MotionProvider>

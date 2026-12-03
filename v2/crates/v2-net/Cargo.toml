@@ -2,5 +2,24 @@
 name = "v2-net"
 version = "0.1.0"
 edition = "2021"
+description = "efootball-bot v2 network layer: server probing, live monitoring, in-game connection capture (Npcap), STUN/flow analysis, game-ping memory read and forced-P2P firewall rules"
+license = "MIT OR Apache-2.0"
 
 [dependencies]
+v2-core = { path = "../v2-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
+  "Win32_Networking_WinSock",
+  "Win32_Security",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_LibraryLoader",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+] }

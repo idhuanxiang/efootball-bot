@@ -66,7 +66,9 @@ fn ensure_ort_dylib(root: &Path) {
     if std::env::var_os("ORT_DYLIB_PATH").is_some() {
         return;
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
     let candidates = [
         home.join(".cache/ort-1.31.0-linux-x64/lib/libonnxruntime.so"),
         root.join("v2/.ort-linux-x64/lib/libonnxruntime.so"),
@@ -89,7 +91,9 @@ fn collect_images(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
         for e in rd.flatten() {
             let p = e.path();
             if p.is_dir() {
@@ -207,18 +211,15 @@ fn is_clock_token(raw: &str) -> bool {
 }
 
 fn has_live_match_hud(words: &[Word]) -> bool {
-    let clock_here = words.iter().any(|w| {
-        w.y < 0.20 && w.x < 0.40 && is_clock_token(&w.text)
-    });
+    let clock_here = words
+        .iter()
+        .any(|w| w.y < 0.20 && w.x < 0.40 && is_clock_token(&w.text));
     if clock_here {
         return true;
     }
     // 冒号被吞成 "3828"：需同时有左上队名缩写（2~4 位大写字母）
     let glued = words.iter().any(|w| {
-        w.y < 0.20
-            && w.x < 0.40
-            && w.text.len() == 4
-            && w.text.chars().all(|c| c.is_ascii_digit())
+        w.y < 0.20 && w.x < 0.40 && w.text.len() == 4 && w.text.chars().all(|c| c.is_ascii_digit())
     });
     let abbrev = words.iter().any(|w| {
         w.y < 0.20
@@ -234,7 +235,11 @@ fn offline_samples_contrast() {
     let root = repo_root();
     ensure_ort_dylib(&root);
     let models = root.join("src/EfootballBot/models");
-    assert!(models.join("yolo/yolo26n.onnx").exists(), "缺模型: {}", models.display());
+    assert!(
+        models.join("yolo/yolo26n.onnx").exists(),
+        "缺模型: {}",
+        models.display()
+    );
     assert!(
         models.join("v6/PP-OCRv6_det_small.onnx").exists(),
         "缺模型: {}",
@@ -242,8 +247,7 @@ fn offline_samples_contrast() {
     );
 
     let t_load = Instant::now();
-    let mut vision =
-        Vision::from_models_dir(&models, default_ep()).expect("模型加载失败");
+    let mut vision = Vision::from_models_dir(&models, default_ep()).expect("模型加载失败");
     assert_eq!(vision.classes, YOLO_CLASSES);
     println!("引擎加载: {:.1}s", t_load.elapsed().as_secs_f64());
 
@@ -252,7 +256,11 @@ fn offline_samples_contrast() {
     let label_dir = root.join("training/dataset/labels/val");
     let samples = collect_images(&testdata);
     let val_samples = collect_images(&val_dir);
-    println!("样本: TestData {} 张, val {} 张", samples.len(), val_samples.len());
+    println!(
+        "样本: TestData {} 张, val {} 张",
+        samples.len(),
+        val_samples.len()
+    );
     assert!(!samples.is_empty(), "TestData 为空: {}", testdata.display());
     assert!(!val_samples.is_empty(), "val 集为空: {}", val_dir.display());
 
@@ -267,9 +275,18 @@ fn offline_samples_contrast() {
 
     // ---- val 集：YOLO 全量 + IoU 对照（标签真值）----
     for path in &val_samples {
-        let stem = path.file_stem().and_then(|x| x.to_str()).unwrap_or("").to_string();
+        let stem = path
+            .file_stem()
+            .and_then(|x| x.to_str())
+            .unwrap_or("")
+            .to_string();
         let (bgra, w, h) = load_image_bgra(path).expect("图片读取失败");
-        let img = Bgra { data: &bgra, w, h, stride: w * 4 };
+        let img = Bgra {
+            data: &bgra,
+            w,
+            h,
+            stride: w * 4,
+        };
         let dets = vision
             .detect(&img, YOLO_DEFAULT_SCORE_THRESH, YOLO_DEFAULT_IOU_THRESH)
             .expect("YOLO 推理失败");
@@ -278,7 +295,10 @@ fn offline_samples_contrast() {
             .map(|d| format!("{}:{:.2}", vision.class_name(d.c), d.s))
             .collect::<Vec<_>>()
             .join(",");
-        rows.push(format!("val/{stem} {w}x{h} dets={} [{det_sum}]", dets.len()));
+        rows.push(format!(
+            "val/{stem} {w}x{h} dets={} [{det_sum}]",
+            dets.len()
+        ));
 
         // C# YoloRealImageValTests / MyLeagueRealFrameTests 的 4 张锚点图
         match stem.as_str() {
@@ -396,7 +416,12 @@ fn offline_samples_contrast() {
         let rel = path.strip_prefix(&testdata).unwrap_or(path);
         let name = rel.to_string_lossy().to_string();
         let (bgra, w, h) = load_image_bgra(path).expect("图片读取失败");
-        let img = Bgra { data: &bgra, w, h, stride: w * 4 };
+        let img = Bgra {
+            data: &bgra,
+            w,
+            h,
+            stride: w * 4,
+        };
         let dets = vision
             .detect(&img, YOLO_DEFAULT_SCORE_THRESH, YOLO_DEFAULT_IOU_THRESH)
             .expect("YOLO 推理失败");
@@ -536,7 +561,11 @@ fn offline_samples_contrast() {
     }
 
     // ---- 输出对照表 ----
-    println!("==== 对照表（{} 张 val + {} 张 TestData）====", val_samples.len(), samples.len());
+    println!(
+        "==== 对照表（{} 张 val + {} 张 TestData）====",
+        val_samples.len(),
+        samples.len()
+    );
     for r in &rows {
         println!("  {r}");
     }
@@ -551,7 +580,12 @@ fn offline_samples_contrast() {
     println!("---- C# 期望断言（{} 项）----", checks.len());
     let mut failed: Vec<&Check> = Vec::new();
     for c in &checks {
-        println!("  [{}] {} -- {}", if c.passed { "一致" } else { "不一致" }, c.name, c.detail);
+        println!(
+            "  [{}] {} -- {}",
+            if c.passed { "一致" } else { "不一致" },
+            c.name,
+            c.detail
+        );
         if !c.passed {
             failed.push(c);
         }
@@ -564,7 +598,11 @@ fn offline_samples_contrast() {
     );
     // val IoU 汇总断言：GT 框匹配率不得低于 80%（低于则说明阈值/预处理/
     // 后处理与 C# 训练集口径有系统性偏差，需定位修掉）。
-    let iou_rate = if val_gt == 0 { 1.0 } else { val_matched as f64 / val_gt as f64 };
+    let iou_rate = if val_gt == 0 {
+        1.0
+    } else {
+        val_matched as f64 / val_gt as f64
+    };
     assert!(
         iou_rate >= 0.80,
         "val IoU 匹配率 {iou_rate:.2} < 0.80（{val_matched}/{val_gt}），漏检见上表"

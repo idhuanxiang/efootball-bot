@@ -2,7 +2,7 @@
 //!
 //! 前端（`v2/ui/`，另一个工人在写）通过这里的命令驱动挂机：
 //! 模块清单 / 启动 / 停止 / 暂停 / 恢复 / 单步 / 切场景 / 状态 /
-//! 每日统计 / 配置读写 / 运行日志 / 联网状态（M4 前为诚实 stub）。
+//! 每日统计 / 配置读写 / 运行日志 / 联网状态（M4：`NetMonitor` 真实数据）。
 //!
 //! 结构：
 //! - `BotHost` 持有两把锁：`engine: Mutex<Option<BotEngine>>`（200ms 节拍
@@ -23,19 +23,24 @@
 
 use std::collections::VecDeque;
 use std::fs;
-use std::path::PathBuf;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime};
 
 use chrono::Local;
-use serde::Serialize;
-use tauri::State;
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Manager, State};
 use v2_bot::engine::{BotEngine, SideChannelOutcome};
 use v2_bot::scenarios::{all_scenarios, find_module, MODULES};
 use v2_core::config::{config_path, daily_stats_path, data_dir};
 use v2_core::{AppConfig, CalDate, DailyStatsStore};
+use v2_net::{measure, resolve_domain};
+use v2_net::{
+    MatchSummary, NetMonitor, ProbeMethod, ProbeTarget, TargetKind, TargetStore, STORE_VERSION,
+};
 
 #[cfg(target_os = "windows")]
 use v2_input::PadSharedMapping;
@@ -134,13 +139,161 @@ pub struct DailyStatsDto {
     pub last_mode: String,
 }
 
-/// 联网状态：M4 前为诚实 stub，不许造假数据。
+/// 联网状态（M4：取 `NetMonitor` 的真实快照；未知一律 -1/空串/false，不造假）。
+/// 字段名、类型、顺序按与前端的契约，前 4 个字段与 M3 的 stub 保持原样做兼容。
 #[derive(Debug, Clone, Serialize)]
 pub struct NetStatus {
     pub connected: bool,
     pub reason: String,
     pub servers_total: u32,
     pub servers_tested: u32,
+    pub monitoring: bool,
+    pub delay_ms: i32,
+    pub delay_source: String,
+    pub loss_pct: f64,
+    pub remote: String,
+    pub region: String,
+    pub mode: String,
+    pub jitter_ms: i32,
+    pub up_pps: u32,
+    pub down_pps: u32,
+    pub up_kbps: u32,
+    pub down_kbps: u32,
+    pub peers: u32,
+    pub stun_rtt_ms: i32,
+    pub via_relay: bool,
+    pub server_rtt_ms: i32,
+    pub server_label: String,
+    pub bars: f64,
+    pub ping_status: String,
+    pub tcping_ms: i32,
+    pub direction: String,
+    pub speed_tests: String,
+    pub note: String,
+    pub curve: Vec<i32>,
+    pub recent_matches: Vec<MatchSummaryDto>,
+}
+
+impl Default for NetStatus {
+    /// 全未知状态（监控未启动时 `net_status` 的返回值）。
+    fn default() -> Self {
+        Self {
+            connected: false,
+            reason: String::new(),
+            servers_total: 0,
+            servers_tested: 0,
+            monitoring: false,
+            delay_ms: -1,
+            delay_source: String::new(),
+            loss_pct: -1.0,
+            remote: String::new(),
+            region: String::new(),
+            mode: String::new(),
+            jitter_ms: -1,
+            up_pps: 0,
+            down_pps: 0,
+            up_kbps: 0,
+            down_kbps: 0,
+            peers: 0,
+            stun_rtt_ms: -1,
+            via_relay: false,
+            server_rtt_ms: -1,
+            server_label: String::new(),
+            bars: -1.0,
+            ping_status: String::new(),
+            tcping_ms: -1,
+            direction: String::new(),
+            speed_tests: String::new(),
+            note: String::new(),
+            curve: Vec::new(),
+            recent_matches: Vec::new(),
+        }
+    }
+}
+
+/// 一场对局的网络小结（前端按此契约消费）。
+/// 注意：v2-net 的 `MatchSummary` 不能直接用——它的 `samples` 是 `usize`、
+/// `duration_sec` 是 `u64`，还多了 `curve` / `server_rtt_ms` 字段；
+/// 这里按契约转成 `u32`，`bars` 取 `est_bars`。
+#[derive(Debug, Clone, Serialize)]
+pub struct MatchSummaryDto {
+    pub started_at: String,
+    pub mode: String,
+    pub remote: String,
+    pub region: String,
+    pub min_ms: i32,
+    pub avg_ms: i32,
+    pub max_ms: i32,
+    pub p95_ms: i32,
+    pub jitter_ms: i32,
+    pub loss_pct: f64,
+    pub samples: u32,
+    pub duration_sec: u32,
+    pub grade: String,
+    pub bars: f64,
+    pub tcping_ms: i32,
+}
+
+impl From<&MatchSummary> for MatchSummaryDto {
+    fn from(m: &MatchSummary) -> Self {
+        Self {
+            started_at: m.started_at.clone(),
+            mode: m.mode.clone(),
+            remote: m.remote.clone(),
+            region: m.region.clone(),
+            min_ms: m.min_ms,
+            avg_ms: m.avg_ms,
+            max_ms: m.max_ms,
+            p95_ms: m.p95_ms,
+            jitter_ms: m.jitter_ms,
+            loss_pct: m.loss_pct,
+            samples: u32::try_from(m.samples).unwrap_or(u32::MAX),
+            duration_sec: u32::try_from(m.duration_sec).unwrap_or(u32::MAX),
+            grade: m.grade.clone(),
+            bars: m.est_bars,
+            tcping_ms: m.tcping_ms,
+        }
+    }
+}
+
+/// 一次批量测速里一个目标的结果（失败记 -1，不抛错）。
+#[derive(Debug, Clone, Serialize)]
+pub struct TargetResult {
+    pub id: u32,
+    pub ms: i32,
+}
+
+/// 目标表里的一行（前端按此契约消费）。
+#[derive(Debug, Clone, Serialize)]
+pub struct TargetDto {
+    pub id: u32,
+    pub label: String,
+    pub kind: String,
+    pub country: String,
+    pub region: String,
+    pub ip: String,
+    pub port: u16,
+    pub use_icmp: bool,
+    pub monitor: bool,
+    pub last_ms: i32,
+}
+
+/// 前端新建目标的入参（`kind` 为 game/update/candidate/domain/manual 字符串）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct NewTarget {
+    pub label: String,
+    pub kind: String,
+    pub ip: String,
+    pub port: u16,
+    pub use_icmp: bool,
+}
+
+/// 强制 P2P 状态（`net_p2p_status` 的返回值）。
+#[derive(Debug, Clone, Serialize)]
+pub struct P2pStatus {
+    pub enabled: bool,
+    pub tcp_enabled: bool,
+    pub diagnose: String,
 }
 
 /// 运行日志的一条（环形缓冲倒序取 `limit` 条）。
@@ -200,11 +353,50 @@ impl HostState {
     }
 }
 
-/// Bot 宿主：引擎 + 状态 + 数据目录。由 `main.rs` 用 `tauri::Builder::manage` 注册。
+/// Bot 宿主：引擎 + 状态 + 数据目录 + 网络层。由 `main.rs` 用 `tauri::Builder::manage` 注册。
 pub struct BotHost {
     engine: Arc<Mutex<Option<BotEngine>>>,
     state: Arc<Mutex<HostState>>,
     data_dir: PathBuf,
+    /// M4：实时监控器（`new` 只记 `data_dir`，不做 IO、不启动线程）。
+    net: Arc<Mutex<NetMonitor>>,
+    /// M4：目标表（懒加载：首次使用时 `TargetStore::open` 加载/播种并写盘）。
+    net_targets: Arc<Mutex<Option<NetTargets>>>,
+    /// M4：最近一次批量测速已测的目标数（监控轮次的已测数在 `net_status` 里
+    /// 另从监控统计里现算，两者取大者）。
+    net_tested: Arc<Mutex<u32>>,
+}
+
+/// 网络目标表（内存态）：`TargetStore` 没有「按完整字段新增」API
+///（`add` 只认一个输入串、其余字段写死），所以新增/删除/改 monitor 标志
+/// 直接改这份内存表并经 `save_net_targets` 写盘；文件格式与 v2-net 的
+/// `StoreFile { targets, next_id, version }` 一字不差，下次启动
+/// `TargetStore::open` 能原样读回（version 3，无迁移）。
+struct NetTargets {
+    targets: Vec<ProbeTarget>,
+    next_id: u32,
+}
+
+/// 目标表写盘（格式与 v2-net `StoreFile` 一致：version 3）。
+fn save_net_targets(data_dir: &Path, targets: &NetTargets) -> Result<(), String> {
+    #[derive(Serialize)]
+    struct StoreFile<'a> {
+        targets: &'a [ProbeTarget],
+        next_id: u32,
+        version: i32,
+    }
+    let path = data_dir.join("network").join("servers.json");
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建网络数据目录失败：{e}"))?;
+    }
+    let doc = StoreFile {
+        targets: &targets.targets,
+        next_id: targets.next_id,
+        version: STORE_VERSION,
+    };
+    let text = serde_json::to_string_pretty(&doc).map_err(|e| format!("目标表序列化失败：{e}"))?;
+    fs::write(&path, text).map_err(|e| format!("目标表写盘失败：{e}"))?;
+    Ok(())
 }
 
 impl Default for BotHost {
@@ -214,13 +406,17 @@ impl Default for BotHost {
 }
 
 impl BotHost {
-    /// 新建宿主（只解析数据目录，不读配置、不启动线程）。
+    /// 新建宿主（只解析数据目录，不读配置、不启动线程、不碰目标表文件）。
     #[must_use]
     pub fn new() -> Self {
+        let data_dir = resolve_data_dir();
         Self {
             engine: Arc::new(Mutex::new(None)),
             state: Arc::new(Mutex::new(HostState::default())),
-            data_dir: resolve_data_dir(),
+            net: Arc::new(Mutex::new(NetMonitor::new(data_dir.clone()))),
+            net_targets: Arc::new(Mutex::new(None)),
+            net_tested: Arc::new(Mutex::new(0)),
+            data_dir,
         }
     }
 
@@ -297,7 +493,10 @@ impl BotHost {
             }
         };
         if cfg.load_failed {
-            self.log("warn", "config.json 读取失败（可能被锁），本次用默认配置启动");
+            self.log(
+                "warn",
+                "config.json 读取失败（可能被锁），本次用默认配置启动",
+            );
         }
         let mut engine = BotEngine::new(cfg);
         for scenario in all_scenarios() {
@@ -476,8 +675,7 @@ impl BotHost {
                     "warn",
                     format!("config.json 损坏，已改名 .bad 留档，返回默认配置：{e}"),
                 );
-                serde_json::to_value(AppConfig::default())
-                    .unwrap_or(serde_json::Value::Null)
+                serde_json::to_value(AppConfig::default()).unwrap_or(serde_json::Value::Null)
             }
         }
     }
@@ -487,15 +685,15 @@ impl BotHost {
     /// 写坏旧文件前先备份为 `config.json.bak`。
     /// 注意：运行中的会话继续用启动时的旧配置，改配置后需重启挂机才生效。
     pub fn save_config(&self, config: serde_json::Value) -> Result<(), String> {
-        let text =
-            serde_json::to_string(&config).map_err(|e| format!("配置序列化失败：{e}"))?;
+        let text = serde_json::to_string(&config).map_err(|e| format!("配置序列化失败：{e}"))?;
         let cfg = AppConfig::from_json(&text).map_err(|e| format!("配置校验失败：{e}"))?;
         let path = config_path(&self.data_dir);
         if path.exists() {
             let bak = PathBuf::from(format!("{}.bak", path.display()));
             fs::copy(&path, &bak).map_err(|e| format!("备份旧配置失败：{e}"))?;
         }
-        cfg.save_to(&path).map_err(|e| format!("写回配置失败：{e}"))?;
+        cfg.save_to(&path)
+            .map_err(|e| format!("写回配置失败：{e}"))?;
         self.log("info", "配置已保存");
         Ok(())
     }
@@ -510,6 +708,374 @@ impl BotHost {
             .take(limit)
             .cloned()
             .collect()
+    }
+
+    // -- M4 网络 -----------------------------------------------------------
+
+    /// 目标表懒加载（首次调用时 `TargetStore::open`：文件不存在则播种
+    /// 155 条服务器 + 5 个验证域并写盘）。返回一份快照。
+    fn ensure_net_targets(&self) -> Result<Vec<ProbeTarget>, String> {
+        let mut guard = lock(&self.net_targets);
+        load_net_targets_if_needed(&self.data_dir, &mut guard)?;
+        Ok(guard.as_ref().expect("刚填入的目标表").targets.clone())
+    }
+
+    /// 改目标表：先保证已加载，改完写盘，返回改动后的快照。
+    fn update_net_targets<F>(&self, f: F) -> Result<Vec<ProbeTarget>, String>
+    where
+        F: FnOnce(&mut NetTargets) -> Result<(), String>,
+    {
+        let mut guard = lock(&self.net_targets);
+        load_net_targets_if_needed(&self.data_dir, &mut guard)?;
+        let current = guard.as_mut().expect("刚填入的目标表");
+        f(current)?;
+        save_net_targets(&self.data_dir, current)?;
+        Ok(current.targets.clone())
+    }
+
+    /// 批量测速：目标表全部目标分批并行（每批 16 个，超时 1500ms，
+    /// 与 `NetMonitor` 的单目标口径一致），失败记 -1，不抛错。
+    pub fn measure_all(&self) -> Result<Vec<TargetResult>, String> {
+        let targets = self.ensure_net_targets()?;
+        let results: Vec<TargetResult> = thread::scope(|s| {
+            let mut out = Vec::with_capacity(targets.len());
+            for chunk in targets.chunks(16) {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|t| {
+                        s.spawn(|| TargetResult {
+                            id: t.id,
+                            ms: measure_target(t),
+                        })
+                    })
+                    .collect();
+                for (i, h) in handles.into_iter().enumerate() {
+                    let id = chunk[i].id;
+                    out.push(h.join().unwrap_or(TargetResult { id, ms: -1 }));
+                }
+            }
+            out
+        });
+        *lock(&self.net_tested) = results.len() as u32;
+        Ok(results)
+    }
+
+    /// 目标表清单；`last_ms` 只在监控运行时取实时统计，否则为 -1。
+    #[must_use]
+    pub fn net_target_list(&self) -> Vec<TargetDto> {
+        let Ok(targets) = self.ensure_net_targets() else {
+            return Vec::new();
+        };
+        let net = lock(&self.net);
+        let monitoring = net.monitoring();
+        targets
+            .iter()
+            .map(|t| {
+                let last_ms = if monitoring {
+                    net.stats_for(t.id).current
+                } else {
+                    -1
+                };
+                target_dto(t, last_ms)
+            })
+            .collect()
+    }
+
+    /// 新增目标并写盘。`label` 为空时用 `ip:port` 补；`kind` 非法时报错；
+    /// `port` 为 0 时按类型补默认（game 5735，其余 443）。
+    pub fn add_net_target(&self, input: NewTarget) -> Result<TargetDto, String> {
+        let kind = match input.kind.as_str() {
+            "game" => TargetKind::Game,
+            "update" => TargetKind::Update,
+            "candidate" => TargetKind::Candidate,
+            "domain" => TargetKind::Domain,
+            "manual" => TargetKind::Manual,
+            other => {
+                return Err(format!(
+                    "未知的目标类型：{other}，应为 game/update/candidate/domain/manual"
+                ));
+            }
+        };
+        let host_part = input.ip.trim().to_string();
+        if host_part.is_empty() {
+            return Err("IP 或域名不能为空".to_string());
+        }
+        let port = if input.port == 0 {
+            if kind == TargetKind::Game {
+                5735
+            } else {
+                443
+            }
+        } else {
+            input.port
+        };
+        // 域名目标：`domain` 记域名、`ip` 留空（与 `TargetStore::add` 的口径一致）；
+        // 其余类型必须是合法 IP（域名请用 kind=domain）。
+        let (domain, ip) = if kind == TargetKind::Domain {
+            (Some(host_part.clone()), String::new())
+        } else {
+            if host_part.parse::<IpAddr>().is_err() {
+                return Err(format!(
+                    "IP 格式不正确：{host_part}（域名请用 kind=domain）"
+                ));
+            }
+            (None, host_part.clone())
+        };
+        let label = if input.label.trim().is_empty() {
+            format!("{host_part}:{port}")
+        } else {
+            input.label.trim().to_string()
+        };
+        let use_icmp = input.use_icmp;
+        let mut added: Option<TargetDto> = None;
+        self.update_net_targets(|store| {
+            let t = ProbeTarget {
+                id: store.next_id,
+                label,
+                kind,
+                country: String::new(),
+                region: String::new(),
+                domain,
+                ip,
+                port,
+                use_icmp,
+                monitor: false,
+            };
+            store.next_id += 1;
+            store.targets.push(t.clone());
+            added = Some(target_dto(&t, -1));
+            Ok(())
+        })?;
+        Ok(added.expect("刚加入的目标"))
+    }
+
+    /// 按 id 删除目标并写盘；不存在时报错。
+    pub fn remove_net_target(&self, id: u32) -> Result<(), String> {
+        self.update_net_targets(|store| {
+            let before = store.targets.len();
+            store.targets.retain(|t| t.id != id);
+            if store.targets.len() == before {
+                return Err(format!("目标不存在：{id}"));
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// 改目标的 monitor 标志并写盘；不存在时报错。
+    pub fn set_net_monitor_flag(&self, id: u32, on: bool) -> Result<(), String> {
+        self.update_net_targets(|store| {
+            let Some(t) = store.targets.iter_mut().find(|t| t.id == id) else {
+                return Err(format!("目标不存在：{id}"));
+            };
+            t.monitor = on;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// 启动实时监控（用目标表中 monitor=true 的目标；`NetMonitor::start`
+    /// 内部再按 monitor 标志过滤一次）。已在运行时只记一条日志，不报错。
+    pub fn start_net_monitor(&self, csv: bool) -> Result<(), String> {
+        if lock(&self.net).monitoring() {
+            self.log("info", "网络监控已在运行");
+            return Ok(());
+        }
+        let targets = self.ensure_net_targets()?;
+        lock(&self.net).start(targets, csv);
+        self.log("info", "网络监控已启动");
+        Ok(())
+    }
+
+    /// 停止实时监控（未在跑时也是 Ok，幂等）。
+    pub fn stop_net_monitor(&self) -> Result<(), String> {
+        lock(&self.net).stop();
+        self.log("info", "网络监控已停止");
+        Ok(())
+    }
+
+    /// 对局小结：`NetMonitor` 目前没有对局小结存储（小结需抓包驱动的
+    /// 会话跟踪，Windows-only），返回空数组，不编造。
+    #[must_use]
+    pub fn recent_matches(&self) -> Vec<MatchSummaryDto> {
+        Vec::new()
+    }
+
+    /// 强制 P2P 状态（实读规则，不读配置）。
+    #[must_use]
+    pub fn p2p_status(&self) -> P2pStatus {
+        P2pStatus {
+            enabled: v2_net::p2p_enabled(),
+            tcp_enabled: v2_net::p2p_tcp_enabled(),
+            diagnose: v2_net::p2p_diagnose(),
+        }
+    }
+
+    /// 启用强制 P2P（Linux 上 v2-net 返回「仅 Windows」错误）。
+    pub fn p2p_enable(&self, exe_path: &str, tcp_too: bool) -> Result<String, String> {
+        v2_net::p2p_enable(exe_path, tcp_too).map_err(|e| e.to_string())
+    }
+
+    /// 关闭强制 P2P（Linux 上 v2-net 返回「仅 Windows」错误）。
+    pub fn p2p_disable(&self) -> Result<String, String> {
+        v2_net::p2p_disable().map_err(|e| e.to_string())
+    }
+}
+
+/// 目标表懒加载的公共一步：空时 `TargetStore::open`（加载/播种/写盘）。
+fn load_net_targets_if_needed(
+    data_dir: &Path,
+    guard: &mut MutexGuard<'_, Option<NetTargets>>,
+) -> Result<(), String> {
+    if guard.is_none() {
+        let store = TargetStore::open(data_dir).map_err(|e| format!("目标表加载失败：{e}"))?;
+        let next_id = store
+            .targets()
+            .iter()
+            .map(|t| t.id)
+            .max()
+            .map_or(1, |m| m + 1);
+        **guard = Some(NetTargets {
+            targets: store.targets().to_vec(),
+            next_id,
+        });
+    }
+    Ok(())
+}
+
+/// 测一个目标（与 `NetMonitor` 的单目标口径一致：域名先解析逐 IP 测，
+/// 取首个成功值；ICMP 目标走回显、其余走 TCP 建连；超时 1500ms；失败 -1）。
+fn measure_target(t: &ProbeTarget) -> i32 {
+    let method = if t.use_icmp {
+        ProbeMethod::Icmp
+    } else {
+        ProbeMethod::Tcp(t.port)
+    };
+    let timeout = Duration::from_millis(1500);
+    let ips: Vec<IpAddr> = match &t.domain {
+        Some(d) => resolve_domain(d),
+        None => {
+            t.ip.parse::<IpAddr>()
+                .map_or_else(|_| Vec::new(), |ip| vec![ip])
+        }
+    };
+    for ip in &ips {
+        let ms = measure(*ip, method, timeout);
+        if ms >= 0 {
+            return ms;
+        }
+    }
+    -1
+}
+
+/// `ProbeTarget` → `TargetDto`（`kind` 转成前端约定的字符串）。
+fn target_dto(t: &ProbeTarget, last_ms: i32) -> TargetDto {
+    TargetDto {
+        id: t.id,
+        label: t.label.clone(),
+        kind: t.kind.as_str().to_string(),
+        country: t.country.clone(),
+        region: t.region.clone(),
+        ip: t.ip.clone(),
+        port: t.port,
+        use_icmp: t.use_icmp,
+        monitor: t.monitor,
+        last_ms,
+    }
+}
+
+/// `net_status` 的核心逻辑（无 State，可单测）：目标表 + 监控快照 +
+/// 已测计数拼成 `NetStatus`。诚实红线：未知一律 -1/空串/false，不造假。
+fn net_status_inner(host: &BotHost) -> NetStatus {
+    let targets = match host.ensure_net_targets() {
+        Ok(t) => t,
+        Err(e) => {
+            return NetStatus {
+                reason: e,
+                ..NetStatus::default()
+            };
+        }
+    };
+    // 目标表总数只计服务器行：播种为 155 条服务器 + 5 个 GitHub 验证域
+    //（`TargetStore::open` 的口径，见 v2-net `store.rs`），验证域不是服务器。
+    let servers_total = targets
+        .iter()
+        .filter(|t| t.kind != TargetKind::Domain)
+        .count() as u32;
+    let (monitoring, snap, tested) = {
+        let net = lock(&host.net);
+        let monitoring = net.monitoring();
+        let snap = net.latest_snapshot();
+        // 已测数：批量测量记的数，与监控轮次里已出结果的目标数，取大者。
+        let hit = targets
+            .iter()
+            .filter(|t| {
+                let s = net.stats_for(t.id);
+                s.ok + s.fail > 0
+            })
+            .count() as u32;
+        (monitoring, snap, hit)
+    };
+    let tested = tested.max(*lock(&host.net_tested));
+    let connected = monitoring && (snap.delay_ms >= 0 || snap.server_rtt_ms >= 0);
+    let reason = if connected {
+        let remote = if snap.remote.is_empty() || snap.remote == "—" {
+            snap.server_label.clone()
+        } else {
+            snap.remote.clone()
+        };
+        let region = if snap.region.is_empty() {
+            "未知区域".to_string()
+        } else {
+            snap.region.clone()
+        };
+        if remote.is_empty() {
+            "已连接".to_string()
+        } else {
+            format!("已连接：{remote}（{region}）")
+        }
+    } else if monitoring {
+        "测量中".to_string()
+    } else if tested > 0 {
+        format!("监控未启动（最近一次测速已测 {tested} 个目标，游戏内抓包仅 Windows）")
+    } else {
+        "监控未启动".to_string()
+    };
+    NetStatus {
+        connected,
+        reason,
+        servers_total,
+        servers_tested: tested,
+        monitoring,
+        delay_ms: snap.delay_ms,
+        delay_source: snap.delay_source.clone(),
+        loss_pct: snap.loss_pct,
+        remote: snap.remote.clone(),
+        region: snap.region.clone(),
+        mode: snap.mode.clone(),
+        jitter_ms: snap.jitter_ms,
+        up_pps: snap.up_pps,
+        down_pps: snap.down_pps,
+        up_kbps: snap.up_kbps,
+        down_kbps: snap.down_kbps,
+        peers: snap.peers,
+        stun_rtt_ms: snap.stun_rtt_ms,
+        via_relay: snap.via_relay,
+        server_rtt_ms: snap.server_rtt_ms,
+        server_label: snap.server_label.clone(),
+        // 格数优先取实测延迟换算的 `bars_estimate`，没有再退到服务器 RTT 换算的 `est_bars`。
+        bars: if snap.bars_estimate >= 0.0 {
+            snap.bars_estimate
+        } else {
+            snap.est_bars
+        },
+        ping_status: snap.ping_status.clone(),
+        tcping_ms: snap.tcping_ms,
+        direction: snap.direction.clone(),
+        speed_tests: snap.speed_tests.clone(),
+        note: snap.note.clone(),
+        curve: snap.curve.clone(),
+        recent_matches: Vec::new(),
     }
 }
 
@@ -802,15 +1368,95 @@ pub fn get_logs(host: State<'_, BotHost>, limit: usize) -> Vec<LogEntry> {
     host.logs(limit)
 }
 
-/// 联网状态：M4 前为诚实 stub（`connected: false`，不造假数据）。
+/// 联网状态（M4：`NetMonitor` 真实快照，未知一律 -1/空串/false）。
 #[tauri::command]
-pub fn net_status() -> NetStatus {
-    NetStatus {
-        connected: false,
-        reason: "v2-net 未接入（M4）".to_string(),
-        servers_total: 0,
-        servers_tested: 0,
+pub fn net_status(host: State<'_, BotHost>) -> NetStatus {
+    net_status_inner(&host)
+}
+
+/// 批量测速：目标表全部目标分批并行测一次，失败记 -1；测完更新已测计数。
+#[tauri::command]
+pub fn net_measure_all(host: State<'_, BotHost>) -> Result<Vec<TargetResult>, String> {
+    host.measure_all()
+}
+
+/// 目标表清单（`last_ms` 只在监控运行时取实时统计，否则为 -1）。
+#[tauri::command]
+pub fn net_targets(host: State<'_, BotHost>) -> Vec<TargetDto> {
+    host.net_target_list()
+}
+
+/// 新增目标并写盘（`label` 为空时用 `ip:port` 补；`kind` 非法时返回中文错误）。
+#[tauri::command]
+pub fn net_add_target(host: State<'_, BotHost>, input: NewTarget) -> Result<TargetDto, String> {
+    host.add_net_target(input)
+}
+
+/// 按 id 删除目标并写盘；不存在时返回中文错误。
+#[tauri::command]
+pub fn net_remove_target(host: State<'_, BotHost>, id: u32) -> Result<(), String> {
+    host.remove_net_target(id)
+}
+
+/// 改目标的 monitor 标志并写盘；不存在时返回中文错误。
+#[tauri::command]
+pub fn net_set_monitor(host: State<'_, BotHost>, id: u32, on: bool) -> Result<(), String> {
+    host.set_net_monitor_flag(id, on)
+}
+
+/// 启动实时监控（用目标表中 monitor=true 的目标；已在运行时只记日志，不报错）。
+#[tauri::command]
+pub fn net_start_monitor(host: State<'_, BotHost>, csv: bool) -> Result<(), String> {
+    host.start_net_monitor(csv)
+}
+
+/// 停止实时监控（未在跑时也是 Ok，幂等）。
+#[tauri::command]
+pub fn net_stop_monitor(host: State<'_, BotHost>) -> Result<(), String> {
+    host.stop_net_monitor()
+}
+
+/// 对局小结：`NetMonitor` 目前没有对局小结存储，返回空数组（不编造）。
+#[tauri::command]
+pub fn net_recent_matches(host: State<'_, BotHost>) -> Vec<MatchSummaryDto> {
+    host.recent_matches()
+}
+
+/// 强制 P2P 状态（实读规则，不读配置）。
+#[tauri::command]
+pub fn net_p2p_status(host: State<'_, BotHost>) -> P2pStatus {
+    host.p2p_status()
+}
+
+/// 启用强制 P2P（Linux 上返回中文「仅 Windows」错误）。
+#[tauri::command]
+pub fn net_p2p_enable(
+    host: State<'_, BotHost>,
+    exe_path: String,
+    tcp_too: bool,
+) -> Result<String, String> {
+    host.p2p_enable(&exe_path, tcp_too)
+}
+
+/// 关闭强制 P2P（Linux 上返回中文「仅 Windows」错误）。
+#[tauri::command]
+pub fn net_p2p_disable(host: State<'_, BotHost>) -> Result<String, String> {
+    host.p2p_disable()
+}
+
+/// 游戏内覆盖层窗口（label `net-overlay`）的显示/隐藏；显示时鼠标穿透。
+#[tauri::command]
+pub fn net_overlay_set_visible(app: AppHandle, visible: bool) -> Result<(), String> {
+    let Some(window) = app.get_webview_window("net-overlay") else {
+        return Err("覆盖层窗口不存在（net-overlay 未创建）".to_string());
+    };
+    if visible {
+        window.show().map_err(|e| format!("显示覆盖层失败：{e}"))?;
+        let _ = window.set_ignore_cursor_events(true);
+    } else {
+        window.hide().map_err(|e| format!("隐藏覆盖层失败：{e}"))?;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -919,7 +1565,11 @@ mod tests {
         assert!(messages.iter().any(|m| m.contains("启动场景 intl")));
         assert!(messages.iter().any(|m| m.contains("切换场景")));
         assert!(messages.iter().any(|m| m.contains("已停止")));
-        assert!(logs.len() < 50, "生命周期日志不应刷屏，实际 {} 条", logs.len());
+        assert!(
+            logs.len() < 50,
+            "生命周期日志不应刷屏，实际 {} 条",
+            logs.len()
+        );
     }
 
     #[test]
@@ -936,11 +1586,52 @@ mod tests {
     }
 
     #[test]
-    fn net_status_is_honest_stub() {
-        let net = net_status();
+    fn net_status_defaults_are_honest() {
+        let host = BotHost::new();
+        let net = net_status_inner(&host);
         assert!(!net.connected);
-        assert_eq!(net.reason, "v2-net 未接入（M4）");
-        assert_eq!(net.servers_total, 0);
+        assert!(!net.reason.is_empty());
+        // 播种后目标表为 155 条服务器（+ 5 个验证域不计入 servers_total）。
+        assert_eq!(net.servers_total, 155);
         assert_eq!(net.servers_tested, 0);
+        assert!(!net.monitoring);
+        assert_eq!(net.delay_ms, -1);
+        assert_eq!(net.server_rtt_ms, -1);
+        assert!(net.recent_matches.is_empty());
+        // snake_case 序列化：前端按此契约消费。
+        let json = serde_json::to_value(&net).unwrap();
+        assert_eq!(json["servers_total"], 155);
+        assert_eq!(json["delay_ms"], -1);
+        assert_eq!(json["servers_tested"], 0);
+        assert_eq!(json["monitoring"], false);
+    }
+
+    #[test]
+    fn match_summary_dto_converts_from_v2_net() {
+        let m = MatchSummary {
+            started_at: "12:00".to_string(),
+            mode: "服务器".to_string(),
+            remote: "1.2.3.4:5735".to_string(),
+            region: "日本 · 东京".to_string(),
+            min_ms: 30,
+            avg_ms: 42,
+            max_ms: 80,
+            p95_ms: 70,
+            jitter_ms: 5,
+            loss_pct: 0.0,
+            samples: 120,
+            duration_sec: 300,
+            grade: "优秀".to_string(),
+            curve: vec![30, 42],
+            server_rtt_ms: 40,
+            est_bars: 4.5,
+            tcping_ms: 41,
+        };
+        let dto = MatchSummaryDto::from(&m);
+        assert_eq!(dto.samples, 120);
+        assert_eq!(dto.duration_sec, 300);
+        assert_eq!(dto.bars, 4.5);
+        assert_eq!(dto.tcping_ms, 41);
+        assert_eq!(dto.grade, "优秀");
     }
 }

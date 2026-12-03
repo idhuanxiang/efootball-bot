@@ -132,9 +132,9 @@ fn load_jpeg_bgra(path: &Path) -> io::Result<(Vec<u8>, u32, u32)> {
     let file = std::fs::File::open(path)?;
     let mut dec = jpeg_decoder::Decoder::new(file);
     let pixels = dec.decode().map_err(io::Error::other)?;
-    let info = dec.info().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "JPEG 解码后读不到图片信息")
-    })?;
+    let info = dec
+        .info()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "JPEG 解码后读不到图片信息"))?;
     let (w, h) = (u32::from(info.width), u32::from(info.height));
     let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
     match info.pixel_format {
@@ -303,8 +303,7 @@ impl RereadRec {
                     .copy_from_slice(&chw[src_off..src_off + rw as usize]);
             }
         }
-        let input =
-            Tensor::<f32>::from_array(([1usize, 3usize, 48usize, bw as usize], data))?;
+        let input = Tensor::<f32>::from_array(([1usize, 3usize, 48usize, bw as usize], data))?;
         let outputs = self.session.run(ort::inputs![input])?;
         let (shape, logits) = outputs[0].try_extract_tensor::<f32>()?;
         let dims: Vec<usize> = shape.iter().map(|d| *d as usize).collect();
@@ -332,14 +331,9 @@ fn rec_layout(d1: usize, d2: usize, dict_n: usize) -> (usize, usize, bool) {
 
 /// 建长行重读的 rec 会话（与 vision-svc `commit_session` 同口径：
 /// DML 建不出时回落 CPU）。任一步失败返回 `Err`，调用方降级为无重读。
-fn build_reread_session(
-    ep: Ep,
-    threads: usize,
-    path: &str,
-) -> Result<Session, Box<dyn Error>> {
+fn build_reread_session(ep: Ep, threads: usize, path: &str) -> Result<Session, Box<dyn Error>> {
     let attempt = |ep: Ep| -> Result<Session, Box<dyn Error>> {
-        let mut b =
-            Session::builder(vision_svc::infer::env())?.with_intra_threads(threads)?;
+        let mut b = Session::builder(vision_svc::infer::env())?.with_intra_threads(threads)?;
         if ep == Ep::Dml {
             b = b.with_execution_providers([ort::ep::DirectML::default().build()])?;
         }
@@ -358,15 +352,9 @@ fn build_reread_session(
 impl Vision {
     /// 从模型目录装配。`ep` 见 [`resolve_ep`]；线程数沿用 vision-svc
     /// 主程序的口径（OCR 8 线程，YOLO 按物理核数/2 夹到 2~8）。
-    pub fn from_models_dir(
-        dir: impl AsRef<Path>,
-        ep: Ep,
-    ) -> Result<Self, Box<dyn Error>> {
+    pub fn from_models_dir(dir: impl AsRef<Path>, ep: Ep) -> Result<Self, Box<dyn Error>> {
         let dir = dir.as_ref().to_path_buf();
-        let paths = ModelPaths::from_dir(
-            dir.to_str()
-                .ok_or("模型目录路径不是合法 UTF-8")?,
-        );
+        let paths = ModelPaths::from_dir(dir.to_str().ok_or("模型目录路径不是合法 UTF-8")?);
         let classes = paths
             .classes
             .as_deref()

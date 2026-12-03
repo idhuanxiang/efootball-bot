@@ -30,9 +30,7 @@ use std::collections::HashMap;
 
 use v2_core::AppConfig;
 
-use crate::scenarios::{
-    cx, cy, find_tile_offset, norm, word_contains, Seq,
-};
+use crate::scenarios::{cx, cy, find_tile_offset, norm, word_contains, Seq};
 use crate::{BotAction, Observation, Scenario};
 
 /// 种马流程涉及的界面（C# `StudScreen`）。
@@ -132,7 +130,8 @@ pub fn classify_stud(obs: &Observation) -> StudScreen {
     {
         return StudScreen::TrainingPlayerDetail;
     }
-    if obs.contains_joined("排序") && obs.contains_joined("价格") && obs.contains_joined("取消") {
+    if obs.contains_joined("排序") && obs.contains_joined("价格") && obs.contains_joined("取消")
+    {
         return StudScreen::SortPopup;
     }
     // 子页标题优先于背景行：球员评价子页背景也印着「最佳位置」。
@@ -142,8 +141,7 @@ pub fn classify_stud(obs: &Observation) -> StudScreen {
     if is_rating_filter(obs) {
         return StudScreen::RatingFilter;
     }
-    if obs.contains_joined("最佳位置")
-        && obs.contains_joined("搜索将基于任一选定的筛选条件")
+    if obs.contains_joined("最佳位置") && obs.contains_joined("搜索将基于任一选定的筛选条件")
     {
         return StudScreen::PositionFilter;
     }
@@ -181,7 +179,9 @@ pub fn classify_stud(obs: &Observation) -> StudScreen {
     {
         return StudScreen::ContractHome;
     }
-    if obs.contains_joined("游戏主菜单") && obs.contains_joined("合约") && obs.contains_joined("我的球队")
+    if obs.contains_joined("游戏主菜单")
+        && obs.contains_joined("合约")
+        && obs.contains_joined("我的球队")
     {
         return StudScreen::MainMenu;
     }
@@ -219,14 +219,8 @@ pub fn is_skill_result(obs: &Observation) -> bool {
 /// `Some(true)` = 朝上（升序），`Some(false)` = 朝下，`None` = 读不出。
 #[must_use]
 pub fn sort_arrow_up(obs: &Observation) -> Option<bool> {
-    let up = obs
-        .detects
-        .iter()
-        .any(|d| d.c == 7 && d.s >= 0.45);
-    let down = obs
-        .detects
-        .iter()
-        .any(|d| d.c == 8 && d.s >= 0.45);
+    let up = obs.detects.iter().any(|d| d.c == 7 && d.s >= 0.45);
+    let down = obs.detects.iter().any(|d| d.c == 8 && d.s >= 0.45);
     if up {
         Some(true)
     } else if down {
@@ -276,7 +270,9 @@ pub fn read_visible_player_count(obs: &Observation) -> Option<i32> {
     let mut raw = norm(&head.text);
     if !raw.chars().any(|c| c.is_ascii_digit()) {
         if let Some(right) = obs.words.iter().find(|w| {
-            (cy(w) - cy(head)).abs() < 0.03 && cx(w) > cx(head) && norm(&w.text).chars().any(|c| c.is_ascii_digit())
+            (cy(w) - cy(head)).abs() < 0.03
+                && cx(w) > cx(head)
+                && norm(&w.text).chars().any(|c| c.is_ascii_digit())
         }) {
             raw = norm(&right.text);
         }
@@ -1372,7 +1368,8 @@ impl StudScenario {
                 if !self.skill_result_recorded {
                     self.skill_result_recorded = true;
                     self.skill_completed = true;
-                    let name = read_skill_result_name(obs).unwrap_or_else(|| "未知技巧".to_string());
+                    let name =
+                        read_skill_result_name(obs).unwrap_or_else(|| "未知技巧".to_string());
                     *self.skill_results.entry(name).or_insert(0) += 1;
                 }
                 self.phase = Phase::TrainSkillBackPage;
