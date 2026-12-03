@@ -7,6 +7,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Shapes;
+using EfootballBot.Core.UI;
 
 namespace EfootballBot.Views;
 
@@ -131,6 +132,14 @@ public partial class NetworkPage : UserControl
         // BeginAnimation 会替换同属性上正在跑的动画，不排队。
         oldText.Text = state.Text;
         oldDot.Fill = DelayTierBrush(state.Tier);
+        if (!MotionGate.AnimationsEnabled)
+        {
+            // H9：减弱动态开时直接换文本、不播淡化，两层一次放到终态。
+            ResetDelayLayers(grid);
+            state.Text = text;
+            state.Tier = tier;
+            return;
+        }
         oldLayer.BeginAnimation(UIElement.OpacityProperty, null);
         oldLayer.Opacity = 1;
         oldLayer.BeginAnimation(UIElement.OpacityProperty, FadeTo(0));

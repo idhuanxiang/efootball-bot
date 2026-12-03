@@ -435,11 +435,56 @@
             <Setter.Value>
                 <ControlTemplate TargetType="CheckBox">
                     <Grid>
+                        <VisualStateManager.VisualStateGroups>
+                            <VisualStateGroup x:Name="CheckStates">
+                                <VisualStateGroup.Transitions>
+                                    <VisualTransition To="Checked">
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetName="thumb"
+                                                             Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.X)"
+                                                             To="17" Duration="{StaticResource DurationFast}"
+                                                             EasingFunction="{StaticResource EasingStandard}"/>
+                                        </Storyboard>
+                                    </VisualTransition>
+                                    <VisualTransition To="Unchecked">
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetName="thumb"
+                                                             Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.X)"
+                                                             To="0" Duration="{StaticResource DurationFast}"
+                                                             EasingFunction="{StaticResource EasingStandard}"/>
+                                        </Storyboard>
+                                    </VisualTransition>
+                                </VisualStateGroup.Transitions>
+                                <VisualState x:Name="Checked">
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="thumb"
+                                                         Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.X)"
+                                                         To="17" Duration="0"/>
+                                    </Storyboard>
+                                </VisualState>
+                                <VisualState x:Name="Unchecked">
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="thumb"
+                                                         Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.X)"
+                                                         To="0" Duration="0"/>
+                                    </Storyboard>
+                                </VisualState>
+                                <VisualState x:Name="Indeterminate">
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="thumb"
+                                                         Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.X)"
+                                                         To="0" Duration="0"/>
+                                    </Storyboard>
+                                </VisualState>
+                            </VisualStateGroup>
+                        </VisualStateManager.VisualStateGroups>
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
-                        <!-- 胶囊拨片：Trigger 直接驱动（勿用 VSM ColorAnimation 动画模板内联冻结画笔，会静默失效） -->
+                        <!-- 胶囊拨片：颜色仍由 Trigger 直接驱动（勿用 VSM ColorAnimation 动画模板内联冻结画笔，会静默失效）；
+                             滑块位置改走 VSM CheckStates（只动 RenderTransform，不碰画笔）——框架加载时以无过渡方式
+                             应用初始态，已勾选直接落在终态、不滑一下；切换时才播 120ms 过渡。 -->
                         <Grid Grid.Column="0" Width="38" Height="21" VerticalAlignment="Center" Margin="0,0,10,0">
                             <Border x:Name="track" CornerRadius="10.5" Background="{DynamicResource ToggleOff}"
                                     BorderBrush="{DynamicResource Divider}" BorderThickness="1"/>
@@ -458,26 +503,6 @@
                             <Setter TargetName="track" Property="Background" Value="{DynamicResource ToggleOn}"/>
                             <Setter TargetName="track" Property="BorderBrush" Value="Transparent"/>
                             <Setter TargetName="thumb" Property="Background" Value="{DynamicResource ToggleThumbOn}"/>
-                            <Trigger.EnterActions>
-                                <BeginStoryboard>
-                                    <Storyboard>
-                                        <DoubleAnimation Storyboard.TargetName="thumb"
-                                                         Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.X)"
-                                                         To="17" Duration="{StaticResource DurationFast}"
-                                                         EasingFunction="{StaticResource EasingStandard}"/>
-                                    </Storyboard>
-                                </BeginStoryboard>
-                            </Trigger.EnterActions>
-                            <Trigger.ExitActions>
-                                <BeginStoryboard>
-                                    <Storyboard>
-                                        <DoubleAnimation Storyboard.TargetName="thumb"
-                                                         Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.X)"
-                                                         To="0" Duration="{StaticResource DurationFast}"
-                                                         EasingFunction="{StaticResource EasingStandard}"/>
-                                    </Storyboard>
-                                </BeginStoryboard>
-                            </Trigger.ExitActions>
                         </Trigger>
                         <Trigger Property="IsMouseOver" Value="True">
                             <Setter TargetName="track" Property="Opacity" Value="0.88"/>

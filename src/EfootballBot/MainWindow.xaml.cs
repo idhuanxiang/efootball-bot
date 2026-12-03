@@ -175,6 +175,11 @@ public partial class MainWindow
             var wa = SystemParameters.WorkArea;
             if (Width > wa.Width - 24) Width = Math.Max(MinWidth, wa.Width - 24);
             if (Height > wa.Height - 24) Height = Math.Max(MinHeight, wa.Height - 24);
+            // 切页离开首页时停掉曲线开场动画：不让 Storyboard 在隐藏面板上残留。
+            HomePanel.IsVisibleChanged += (_, e) =>
+            {
+                if (e.NewValue is false) StopWeekLineIntro();
+            };
             RefreshHomeStats();    // 首页「今日」看板首次填充
             StartReadinessWatch(); // 每 5 秒刷新「游戏窗口」状态（游戏后开/中途关闭时提示不再过期）
 

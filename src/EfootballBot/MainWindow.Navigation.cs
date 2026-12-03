@@ -343,6 +343,12 @@ public partial class MainWindow
     /// <summary>显示主题选择覆盖层，current 为当前生效主题（高亮选中），world 为当前外观世界。</summary>
     private void ShowThemeOverlay(string current, string? world = null)
     {
+        // 退场进行中又打开（100ms 淡出未跑完，浮层仍是 Visible，不触发 IsVisibleChanged）：
+        // 取消待定的隐藏回调，清掉重显抑制，恢复可点——否则退场回调会把刚打开的
+        // 浮层又关掉，且浮层一直禁点。
+        _themeOverlayExiting = false;
+        _themeOverlaySuppressEnter = false;
+        if (ThemeOverlay is not null) ThemeOverlay.IsHitTestVisible = true;
         _origTheme = current;
         _origWorld = ThemeManager.NormalizeWorld(world ?? _cfg.Appearance.World);
         _origTint = Math.Clamp(_cfg.Appearance.GlassTint, 0, 100);

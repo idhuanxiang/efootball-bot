@@ -467,6 +467,8 @@ public partial class ConnectionOverlay : Window
 
     private void DrawSpark(IReadOnlyList<int> samples)
     {
+        // O5：只在首次画出（此前无子元素）时淡入；之后每秒重绘直接落定，不再每秒闪一次。
+        bool firstDraw = CvSpark.Children.Count == 0;
         CvSpark.Children.Clear();
         if (samples.Count < 2) return;
         double w = CvSpark.ActualWidth;
@@ -540,8 +542,9 @@ public partial class ConnectionOverlay : Window
 
         // O5：整条线重绘时 150ms 透明度淡入（CubicEase EaseOut）；只做淡入，不做逐点生长。
         // 只有真正画出线才到这里（样本 <2 或画布尺寸无效时上面已 return），空画布不播动画。
+        // 只在首次画出时淡入，之后每秒重绘直接落定（否则整条线每秒黑一下再淡回来）。
         // H9：减弱动态时直接落到终态、不播淡入。
-        if (MotionGate.AnimationsEnabled)
+        if (MotionGate.AnimationsEnabled && firstDraw)
         {
             CvSpark.BeginAnimation(OpacityProperty,
                 new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(150))

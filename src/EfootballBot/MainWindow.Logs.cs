@@ -286,8 +286,13 @@ public partial class MainWindow
 
         if (e.ExtentHeightChange > 0 && _logFollowTail)
         {
-            _logScrollViewer ??= FindVisualChild<ScrollViewer>(LogList);
-            _logScrollViewer?.ScrollToEnd();
+            // H5：动效开时不动，等 ScrollViewerHelper 的平滑滚动；减弱动态时才瞬时到底。
+            // 否则平滑滚动起播时起点已等于终点、直接 return，等于没生效。
+            if (!MotionGate.AnimationsEnabled)
+            {
+                _logScrollViewer ??= FindVisualChild<ScrollViewer>(LogList);
+                _logScrollViewer?.ScrollToEnd();
+            }
         }
         else if (e.ExtentHeightChange == 0 && e.VerticalChange < 0)
         {
@@ -365,7 +370,9 @@ public partial class MainWindow
         UpdateLogEmptyHint();
         if (autoScroll)
         {
-            ScrollLogsToBottom();
+            // H5：动效开时不瞬时 ScrollToEnd，由 ScrollViewerHelper 平滑跟到底
+            // （新行到达时它已在 Background 优先级排好队）；减弱动态时保持原样瞬时到底。
+            if (!MotionGate.AnimationsEnabled) ScrollLogsToBottom();
         }
         else
         {

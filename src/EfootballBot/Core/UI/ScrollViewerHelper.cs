@@ -21,9 +21,10 @@ namespace EfootballBot.Core.UI;
 ///     不能直接动画，动画本文件的 SmoothOffset 附加属性，回调里调 ScrollToVerticalOffset；
 ///   · 虚拟化下的容器用 ItemContainerGenerator.ContainerFromItem 获取，拿不到就跳过淡入。
 ///
-/// 与既有逻辑的关系：AppendLogItem / ScrollLogsToBottom（MainWindow.Logs.cs，
-/// 不在本任务范围内）仍做瞬时 ScrollToEnd；本行为在布局后（Background 优先级）
-/// 再播一次 150ms 平滑滚动——瞬时跳转的那一帧后，动画把偏移量从旧底带到新底。
+/// 与既有逻辑的关系：跟随路径（新行到达）由本行为负责平滑滚动——
+/// MainWindow.Logs.cs 在动效开时不做瞬时 ScrollToEnd（AppendLogItem 与 ScrollChanged
+/// 的跟随分支都让路），只在减弱动态时瞬时到底；显式跳到底（回到最新按钮、
+/// 面板重现、过滤重建）仍走 ScrollLogsToBottom 瞬时跳转。
 /// 门控：AnimationsEnabled 为 false 时不挂任何动画，瞬时行为保持原样。
 /// </summary>
 public static class ScrollViewerHelper
@@ -105,7 +106,7 @@ public static class ScrollViewerHelper
         if (state.Pending) return; // 同一帧多行到达：合并成一次，只播最后一行
         state.Pending = true;
         // Background 优先级：等布局跑完（ScrollableHeight 已更新）再播；
-        // ScrollLogsToBottom 的同优先级 deferred ScrollToEnd 先排队，不影响本动画起播。
+        // 动效开时跟随路径不再瞬时 ScrollToEnd，起播时起点仍是旧底，动画能正常跑。
         listBox.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => PlayFollowBatch(listBox, state)));
     }
 

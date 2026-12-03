@@ -4,11 +4,13 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using EfootballBot.Core;
 using EfootballBot.Core.Bot;
 using EfootballBot.Core.Bot.Modules;
 using EfootballBot.Core.System;
 using EfootballBot.Core.Tools;
+using EfootballBot.Core.UI;
 using EfootballBot.Shell;
 
 // ===========================================================================
@@ -25,6 +27,11 @@ public partial class MainWindow
     private DailyStatsStore? _daily;
     private string _homeStatsKey = "";
     private int _selectedWeekIndex = -1;
+    // 曲线开场动画：只播一次；进行中的 Storyboard（重建 / 切页时停掉，不残留）。
+    private bool _weekLineIntroPlayed;
+    private Storyboard? _weekLineIntro;
+    // 曲线绘图区顶部：给顶部场次数字留位（与 RefreshHomeStats 的 plotTop 同值）。
+    private const double WeekPlotTop = 26;
 
     private DailyStatsStore Daily => _daily ??= new DailyStatsStore(Path.Combine(AppPaths.DataDir, "daily-stats.json"));
 
@@ -76,6 +83,7 @@ public partial class MainWindow
 
         TxtTodayTimeLabel.Text = "运行时间";
 
+        StopWeekLineIntro();
         HomeWeekBars.Children.Clear();
         CvWeekLine.Children.Clear();
         int max = Math.Max(1, week.Max(w => w.Matches));
@@ -94,12 +102,13 @@ public partial class MainWindow
         var pts = new Point[week.Length];
         if (cw >= 10 && ch >= 10)
         {
-            double plotTop = 26, plotBottom = ch - 26;
+            double plotTop = WeekPlotTop, plotBottom = ch - 26;
             for (int i = 0; i < week.Length; i++)
                 pts[i] = new Point((i + 0.5) * cw / week.Length,
                                    plotBottom - (plotBottom - plotTop) * week[i].Matches / max);
         }
 
+        var countLabels = new List<TextBlock>();
         for (int i = 0; i < week.Length; i++)
         {
             int idx = i;
@@ -144,6 +153,7 @@ public partial class MainWindow
             if (numFont is not null) countTb.FontFamily = numFont;
             countTb.SetResourceReference(TextBlock.ForegroundProperty, isToday || isSelected ? "AccentGlow" : "TextSecondary");
             Grid.SetRow(countTb, 0);
+            countLabels.Add(countTb);
 
             // 柱子已删（改曲线图）：中间那行空着，只起占位作用，线画在 CvWeekLine 上。
 
@@ -173,7 +183,7 @@ public partial class MainWindow
 
         // 画线（循环结束后，汇总行之前）
         if (pts.Length >= 2 && cw >= 10 && ch >= 10)
-            DrawWeekLine(pts, ch - 26, accentColor, glowColor, week);
+            DrawWeekLine(pts, WeekPlotTop, ch - 26, accentColor, glowColor, week, countLabels);
 
         if (TxtHomeWeekSummary is not null)
         {
@@ -197,10 +207,31 @@ public partial class MainWindow
         RefreshStatusBar(); // 状态栏的「今日已挂机」随汇总刷新
     }
 
-    /// <summary>近 7 天曲线：Catmull-Rom 转三次贝塞尔的平滑折线 + 面积填充 + 圆点。
-    /// 画法照搬 ConnectionOverlay.DrawSpark（StreamGeometry + Freeze）。</summary>
-    private void DrawWeekLine(Point[] pts, double baselineY, Color accent, Color glow, DayStat[] week)
+    /// <summary>停掉正在跑的曲线开场动画（重建 / 切页离开时调用，不让 Storyboard 在已丢弃的元素上残留）。</summary>
+    private void StopWeekLineIntro()
     {
+        if (_weekLineIntro is null) return;
+        var sb = _weekLineIntro;
+        _weekLineIntro = null;
+        try { sb.Stop(); } catch { /* 已卸载：直接丢弃 */ }
+    }
+
+    /// <summary>近 7 天曲线：水平切线三次贝塞尔平滑折线 + 面积填充 + 圆点 + 首次描绘展开。
+    /// 平滑算法：控制点只水平拉（c1=(x_i+0.35dx, y_i)，c2=(x_{i+1}-0.35dx, y_{i+1})），
+    /// 曲线过全部数据点、y 不超出数据范围，不会像 Catmull-Rom 那样在 0 场日附近越界。
+    /// 开场动画（只播一次、只在首次显示时）：线与光晕 750ms 从左往右描出，行走圆点带着
+    /// 数值气泡沿同一几何走，面积从 35% 处淡入，7 个圆点依次弹出，数字标签末尾淡入。
+    /// 减弱动态开时全部跳过、一次画到终态；重建（数据刷新/尺寸变化）不再重播。
+    /// 画法照搬 ConnectionOverlay.DrawSpark（StreamGeometry + Freeze）。</summary>
+    private void DrawWeekLine(Point[] pts, double plotTop, double baselineY, Color accent, Color glow,
+                              DayStat[] week, IReadOnlyList<TextBlock> countLabels)
+    {
+        // 兜底：控制点 y 夹紧到绘图区（水平切线算法的控制点 y 本来就等于端点 y，不会越界）。
+        var clamped = new Point[pts.Length];
+        for (int i = 0; i < pts.Length; i++)
+            clamped[i] = new Point(pts[i].X, Math.Clamp(pts[i].Y, plotTop, baselineY));
+        pts = clamped;
+
         var lineGeo = new StreamGeometry();
         var fillGeo = new StreamGeometry();
         using (var lctx = lineGeo.Open())
@@ -211,14 +242,11 @@ public partial class MainWindow
             fctx.LineTo(pts[0], false, false);
             for (int i = 0; i < pts.Length - 1; i++)
             {
-                Point p0 = pts[Math.Max(0, i - 1)];
-                Point p1 = pts[i];
-                Point p2 = pts[i + 1];
-                Point p3 = pts[Math.Min(pts.Length - 1, i + 2)];
-                Point c1 = new Point(p1.X + (p2.X - p0.X) / 6, p1.Y + (p2.Y - p0.Y) / 6);
-                Point c2 = new Point(p2.X - (p3.X - p1.X) / 6, p2.Y - (p3.Y - p1.Y) / 6);
-                lctx.BezierTo(c1, c2, p2, true, false);
-                fctx.BezierTo(c1, c2, p2, false, false);
+                double k = (pts[i + 1].X - pts[i].X) * 0.35;
+                Point c1 = new Point(pts[i].X + k, pts[i].Y);
+                Point c2 = new Point(pts[i + 1].X - k, pts[i + 1].Y);
+                lctx.BezierTo(c1, c2, pts[i + 1], true, false);
+                fctx.BezierTo(c1, c2, pts[i + 1], false, false);
             }
             fctx.LineTo(new Point(pts[^1].X, baselineY), false, false);
         }
@@ -230,19 +258,36 @@ public partial class MainWindow
             Color.FromArgb(0x04, accent.R, accent.G, accent.B),
             new Point(0, 0), new Point(0, 1));
         fillBrush.Freeze();
-        var lineBrush = new SolidColorBrush(accent);
-        lineBrush.Freeze();
+        var fillPath = new System.Windows.Shapes.Path { Data = fillGeo, Fill = fillBrush };
 
-        CvWeekLine.Children.Add(new System.Windows.Shapes.Path { Data = fillGeo, Fill = fillBrush });
-        CvWeekLine.Children.Add(new System.Windows.Shapes.Path
+        // 光晕：同几何、粗 5px、Accent 色、透明度 0.3（不新增 BlurEffect）
+        var haloBrush = new SolidColorBrush(accent);
+        haloBrush.Freeze();
+        var haloPath = new System.Windows.Shapes.Path
+        {
+            Data = lineGeo, Stroke = haloBrush, StrokeThickness = 5, Opacity = 0.3,
+            StrokeLineJoin = PenLineJoin.Round,
+            StrokeStartLineCap = PenLineCap.Round,
+            StrokeEndLineCap = PenLineCap.Round,
+        };
+
+        // 主线：2px、紫色渐变 #C084FC → #8B5CF6
+        var lineBrush = new LinearGradientBrush(glow, accent, new Point(0, 0), new Point(1, 0));
+        lineBrush.Freeze();
+        var linePath = new System.Windows.Shapes.Path
         {
             Data = lineGeo, Stroke = lineBrush, StrokeThickness = 2,
             StrokeLineJoin = PenLineJoin.Round,
             StrokeStartLineCap = PenLineCap.Round,
             StrokeEndLineCap = PenLineCap.Round,
-        });
+        };
+
+        CvWeekLine.Children.Add(fillPath);
+        CvWeekLine.Children.Add(haloPath);
+        CvWeekLine.Children.Add(linePath);
 
         // 圆点：今日/选中更大更亮，0 场那天用淡色点，线不断
+        var dots = new List<System.Windows.Shapes.Ellipse>(pts.Length);
         for (int i = 0; i < pts.Length; i++)
         {
             bool hot = i == week.Length - 1 || i == _selectedWeekIndex;
@@ -260,7 +305,166 @@ public partial class MainWindow
             Canvas.SetLeft(dot, pts[i].X - r);
             Canvas.SetTop(dot, pts[i].Y - r);
             CvWeekLine.Children.Add(dot);
+            dots.Add(dot);
         }
+
+        // 开场动画：只在首次显示时播一次。数据刷新/尺寸变化重建不再重播；
+        // 减弱动态开时直接显示终态；画布不可见时不消耗这一次。
+        PathGeometry flatGeo = lineGeo.GetFlattenedPathGeometry();
+        double totalLen = flatGeo.GetTotalLength();
+        bool firstDraw = !_weekLineIntroPlayed;
+        _weekLineIntroPlayed = true;
+        bool playIntro = firstDraw && MotionGate.AnimationsEnabled
+                         && CvWeekLine.IsVisible && totalLen >= 1;
+        if (!playIntro) return;
+
+        var ease = MotionGate.EaseOut();
+        var sb = new Storyboard();
+        const double introMs = 750;
+
+        // 1. 线与光晕描绘展开：dashoffset totalLen → 0，750ms
+        linePath.StrokeDashArray = new DoubleCollection { totalLen };
+        linePath.StrokeDashOffset = totalLen;
+        haloPath.StrokeDashArray = new DoubleCollection { totalLen };
+        haloPath.StrokeDashOffset = totalLen;
+        foreach (var target in new[] { linePath, haloPath })
+        {
+            var draw = new DoubleAnimation(totalLen, 0, TimeSpan.FromMilliseconds(introMs))
+            {
+                EasingFunction = ease,
+            };
+            Storyboard.SetTarget(draw, target);
+            Storyboard.SetTargetProperty(draw, new PropertyPath(System.Windows.Shapes.Path.StrokeDashOffsetProperty));
+            sb.Children.Add(draw);
+        }
+
+        // 2. 面积淡入：从 35% 处开始，300ms
+        fillPath.Opacity = 0;
+        var areaFade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(300))
+        {
+            BeginTime = TimeSpan.FromMilliseconds(introMs * 0.35),
+            EasingFunction = ease,
+        };
+        Storyboard.SetTarget(areaFade, fillPath);
+        Storyboard.SetTargetProperty(areaFade, new PropertyPath(UIElement.OpacityProperty));
+        sb.Children.Add(areaFade);
+
+        // 3. 行走圆点 + 数值气泡：沿同一几何走 750ms，与描绘同步
+        var travelTransform = new TranslateTransform(pts[0].X, pts[0].Y);
+        var traveler = new Canvas { IsHitTestVisible = false, RenderTransform = travelTransform };
+        var travelerHalo = new System.Windows.Shapes.Ellipse
+        {
+            Width = 16, Height = 16,
+            Fill = new SolidColorBrush(Color.FromArgb(0x40, accent.R, accent.G, accent.B)),
+        };
+        Canvas.SetLeft(travelerHalo, -8);
+        Canvas.SetTop(travelerHalo, -8);
+        var travelerDot = new System.Windows.Shapes.Ellipse
+        {
+            Width = 9, Height = 9, Fill = Brushes.White,
+            Stroke = new SolidColorBrush(glow), StrokeThickness = 2,
+        };
+        Canvas.SetLeft(travelerDot, -4.5);
+        Canvas.SetTop(travelerDot, -4.5);
+        var bubble = new Border
+        {
+            Width = 44, Height = 20, CornerRadius = new CornerRadius(10),
+            Background = new SolidColorBrush(Color.FromArgb(0xEB, 0x12, 0x12, 0x1A)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(0x2E, 0xFF, 0xFF, 0xFF)),
+            BorderThickness = new Thickness(1),
+        };
+        var bubbleText = new TextBlock
+        {
+            Text = $"{week[0].Matches} 场",
+            FontSize = 11, FontWeight = FontWeights.SemiBold,
+            Foreground = Brushes.White,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        bubble.Child = bubbleText;
+        Canvas.SetLeft(bubble, -22);
+        Canvas.SetTop(bubble, -40);
+        traveler.Children.Add(travelerHalo);
+        traveler.Children.Add(travelerDot);
+        traveler.Children.Add(bubble);
+        CvWeekLine.Children.Add(traveler);
+
+        var moveX = new DoubleAnimationUsingPath
+        {
+            Duration = TimeSpan.FromMilliseconds(introMs),
+            PathGeometry = flatGeo,
+            Source = PathAnimationSource.X,
+            EasingFunction = ease,
+        };
+        Storyboard.SetTarget(moveX, traveler);
+        Storyboard.SetTargetProperty(moveX, new PropertyPath("(UIElement.RenderTransform).(TranslateTransform.X)"));
+        sb.Children.Add(moveX);
+        var moveY = new DoubleAnimationUsingPath
+        {
+            Duration = TimeSpan.FromMilliseconds(introMs),
+            PathGeometry = flatGeo,
+            Source = PathAnimationSource.Y,
+            EasingFunction = ease,
+        };
+        Storyboard.SetTarget(moveY, traveler);
+        Storyboard.SetTargetProperty(moveY, new PropertyPath("(UIElement.RenderTransform).(TranslateTransform.Y)"));
+        sb.Children.Add(moveY);
+
+        // 4. 气泡文字：行走圆点经过某天时切换为该天场次（按各点 x 占比估算到达时间）
+        double spanX = pts[^1].X - pts[0].X;
+        var textKeys = new ObjectAnimationUsingKeyFrames();
+        for (int i = 0; i < week.Length; i++)
+        {
+            double frac = spanX > 0 ? (pts[i].X - pts[0].X) / spanX : 0;
+            textKeys.KeyFrames.Add(new DiscreteObjectKeyFrame(
+                $"{week[i].Matches} 场",
+                KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(introMs * frac))));
+        }
+        Storyboard.SetTarget(textKeys, bubbleText);
+        Storyboard.SetTargetProperty(textKeys, new PropertyPath(TextBlock.TextProperty));
+        sb.Children.Add(textKeys);
+
+        // 5. 7 个静态圆点：行走圆点经过时依次弹出，200ms
+        for (int i = 0; i < dots.Count; i++)
+        {
+            double frac = spanX > 0 ? (pts[i].X - pts[0].X) / spanX : 0;
+            dots[i].RenderTransform = new ScaleTransform(0, 0);
+            dots[i].RenderTransformOrigin = new Point(0.5, 0.5);
+            foreach (var prop in new[] { "(UIElement.RenderTransform).(ScaleTransform.ScaleX)",
+                                         "(UIElement.RenderTransform).(ScaleTransform.ScaleY)" })
+            {
+                var pop = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(200))
+                {
+                    BeginTime = TimeSpan.FromMilliseconds(introMs * frac),
+                    EasingFunction = ease,
+                };
+                Storyboard.SetTarget(pop, dots[i]);
+                Storyboard.SetTargetProperty(pop, new PropertyPath(prop));
+                sb.Children.Add(pop);
+            }
+        }
+
+        // 6. 数字标签：末尾淡入，150ms
+        foreach (var label in countLabels)
+        {
+            label.Opacity = 0;
+            var labFade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(150))
+            {
+                BeginTime = TimeSpan.FromMilliseconds(introMs * 0.8),
+                EasingFunction = ease,
+            };
+            Storyboard.SetTarget(labFade, label);
+            Storyboard.SetTargetProperty(labFade, new PropertyPath(UIElement.OpacityProperty));
+            sb.Children.Add(labFade);
+        }
+
+        sb.Completed += (_, _) =>
+        {
+            traveler.Visibility = Visibility.Collapsed;
+            if (ReferenceEquals(_weekLineIntro, sb)) _weekLineIntro = null;
+        };
+        _weekLineIntro = sb;
+        sb.Begin();
     }
 
     /// <summary>窗口缩放时重画曲线：只清去重 key 就走正常刷新，不动数据。</summary>
