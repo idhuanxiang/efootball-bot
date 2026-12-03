@@ -30,6 +30,27 @@ public partial class MainWindow
     // 曲线开场动画：只播一次；进行中的 Storyboard（重建 / 切页时停掉，不残留）。
     private bool _weekLineIntroPlayed;
     private Storyboard? _weekLineIntro;
+    // 开场动画的进度驱动：一个 0→1 的 DoubleAnimation（带 CubicEase）作用在这个 DP 上，
+    // 回调里统一更新线 dashoffset、行走圆点位置、气泡文字——圆点全程贴在线的笔尖上。
+    // （DoubleAnimationUsingPath 没有 EasingFunction，线与圆点各走各的缓动会错位，所以改走单进度驱动。）
+    private static readonly DependencyProperty WeekLineIntroProgressProperty =
+        DependencyProperty.Register(nameof(WeekLineIntroProgress), typeof(double), typeof(MainWindow),
+            new PropertyMetadata(0.0, OnWeekLineIntroProgressChanged));
+    private double WeekLineIntroProgress
+    {
+        get => (double)GetValue(WeekLineIntroProgressProperty);
+        set => SetValue(WeekLineIntroProgressProperty, value);
+    }
+    // 进行中开场动画的绘制状态（进度回调读取；动画结束 / 停掉后清空，不留旧元素引用）。
+    private PathGeometry? _weekIntroFlatGeo;
+    private double _weekIntroTotalLen;
+    private double[]? _weekIntroFracs;
+    private DayStat[]? _weekIntroWeek;
+    private System.Windows.Shapes.Path? _weekIntroLine;
+    private System.Windows.Shapes.Path? _weekIntroHalo;
+    private TranslateTransform? _weekIntroTravel;
+    private TextBlock? _weekIntroBubbleText;
+    private int _weekIntroBubbleIndex = -1;
     // 曲线绘图区顶部：给顶部场次数字留位（与 RefreshHomeStats 的 plotTop 同值）。
     private const double WeekPlotTop = 26;
 
@@ -213,7 +234,102 @@ public partial class MainWindow
         if (_weekLineIntro is null) return;
         var sb = _weekLineIntro;
         _weekLineIntro = null;
+        ClearWeekIntroState();
         try { sb.Stop(); } catch { /* 已卸载：直接丢弃 */ }
+    }
+
+    /// <summary>清掉开场动画的进度回调状态（动画结束 / 停掉后调用，不留旧元素引用）。</summary>
+    private void ClearWeekIntroState()
+    {
+        _weekIntroFlatGeo = null;
+        _weekIntroFracs = null;
+        _weekIntroWeek = null;
+        _weekIntroLine = null;
+        _weekIntroHalo = null;
+        _weekIntroTravel = null;
+        _weekIntroBubbleText = null;
+        _weekIntroBubbleIndex = -1;
+    }
+
+    /// <summary>开场动画进度回调：按同一进度统一更新线 dashoffset、行走圆点位置、气泡文字。</summary>
+    private static void OnWeekLineIntroProgressChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+    {
+        if (d is MainWindow w) w.UpdateWeekLineIntro((double)e.NewValue);
+    }
+
+    private void UpdateWeekLineIntro(double progress)
+    {
+        // 动画已停 / 已结束：不碰旧元素（Stop 时 DP 会弹回基值 0，会再触发一次回调）。
+        if (_weekLineIntro is null) return;
+        if (_weekIntroFlatGeo is null || _weekIntroLine is null || _weekIntroHalo is null
+            || _weekIntroTravel is null || _weekIntroBubbleText is null
+            || _weekIntroFracs is null || _weekIntroWeek is null) return;
+        progress = Math.Clamp(progress, 0, 1);
+        double offset = _weekIntroTotalLen * (1 - progress);
+        _weekIntroLine.StrokeDashOffset = offset;
+        _weekIntroHalo.StrokeDashOffset = offset;
+        _weekIntroFlatGeo.GetPointAtFractionLength(progress, out Point pt, out _);
+        _weekIntroTravel.X = pt.X;
+        _weekIntroTravel.Y = pt.Y;
+        int idx = 0;
+        for (int i = 0; i < _weekIntroFracs.Length; i++)
+            if (progress + 1e-6 >= _weekIntroFracs[i]) idx = i;
+        if (idx == _weekIntroBubbleIndex) return;
+        _weekIntroBubbleIndex = idx;
+        _weekIntroBubbleText.Text = $"{_weekIntroWeek[idx].Matches} 场";
+    }
+
+    /// <summary>量一下展平后的折线总长，以及各数据点在折线上的弧长占比（气泡文字与圆点弹出用）。
+    /// WPF 的 PathGeometry 没有 GetTotalLength，自己沿折线把相邻点距离加起来；
+    /// 数据点就是折线的顶点（贝塞尔端点展平后保留），找最近的顶点下标即可。</summary>
+    private static (double totalLen, double[] fracs) MeasureWeekLine(PathGeometry flatGeo, Point[] pts)
+    {
+        var poly = new List<Point>();
+        foreach (PathFigure fig in flatGeo.Figures)
+        {
+            poly.Add(fig.StartPoint);
+            foreach (PathSegment seg in fig.Segments)
+            {
+                switch (seg)
+                {
+                    case PolyLineSegment pls:
+                        poly.AddRange(pls.Points);
+                        break;
+                    case LineSegment ls:
+                        poly.Add(ls.Point);
+                        break;
+                    case BezierSegment bz:
+                        poly.Add(bz.Point3); // 展平后不应出现，兜底按端点算
+                        break;
+                    case QuadraticBezierSegment qb:
+                        poly.Add(qb.Point2);
+                        break;
+                    case ArcSegment arc:
+                        poly.Add(arc.Point);
+                        break;
+                }
+            }
+        }
+        var cum = new double[poly.Count];
+        double total = 0;
+        for (int i = 1; i < poly.Count; i++)
+        {
+            total += (poly[i] - poly[i - 1]).Length;
+            cum[i] = total;
+        }
+        var fracs = new double[pts.Length];
+        for (int i = 0; i < pts.Length; i++)
+        {
+            int best = 0;
+            double bestD = double.MaxValue;
+            for (int j = 0; j < poly.Count; j++)
+            {
+                double d = (poly[j] - pts[i]).LengthSquared;
+                if (d < bestD) { bestD = d; best = j; }
+            }
+            fracs[i] = total > 0 ? cum[best] / total : 0;
+        }
+        return (total, fracs);
     }
 
     /// <summary>近 7 天曲线：水平切线三次贝塞尔平滑折线 + 面积填充 + 圆点 + 首次描绘展开。
@@ -311,7 +427,7 @@ public partial class MainWindow
         // 开场动画：只在首次显示时播一次。数据刷新/尺寸变化重建不再重播；
         // 减弱动态开时直接显示终态；画布不可见时不消耗这一次。
         PathGeometry flatGeo = lineGeo.GetFlattenedPathGeometry();
-        double totalLen = flatGeo.GetTotalLength();
+        (double totalLen, double[] pointFracs) = MeasureWeekLine(flatGeo, pts);
         bool firstDraw = !_weekLineIntroPlayed;
         _weekLineIntroPlayed = true;
         bool playIntro = firstDraw && MotionGate.AnimationsEnabled
@@ -322,21 +438,12 @@ public partial class MainWindow
         var sb = new Storyboard();
         const double introMs = 750;
 
-        // 1. 线与光晕描绘展开：dashoffset totalLen → 0，750ms
+        // 1. 线与光晕描绘展开：dashoffset 由下面的进度动画统一驱动（totalLen → 0，750ms），
+        //    不再各建 DoubleAnimation——线与圆点必须共用同一个缓动后的进度，否则会错位。
         linePath.StrokeDashArray = new DoubleCollection { totalLen };
         linePath.StrokeDashOffset = totalLen;
         haloPath.StrokeDashArray = new DoubleCollection { totalLen };
         haloPath.StrokeDashOffset = totalLen;
-        foreach (var target in new[] { linePath, haloPath })
-        {
-            var draw = new DoubleAnimation(totalLen, 0, TimeSpan.FromMilliseconds(introMs))
-            {
-                EasingFunction = ease,
-            };
-            Storyboard.SetTarget(draw, target);
-            Storyboard.SetTargetProperty(draw, new PropertyPath(System.Windows.Shapes.Path.StrokeDashOffsetProperty));
-            sb.Children.Add(draw);
-        }
 
         // 2. 面积淡入：从 35% 处开始，300ms
         fillPath.Opacity = 0;
@@ -389,45 +496,32 @@ public partial class MainWindow
         traveler.Children.Add(bubble);
         CvWeekLine.Children.Add(traveler);
 
-        var moveX = new DoubleAnimationUsingPath
+        // 3b. 进度驱动：一个 0→1 的 DoubleAnimation（带 CubicEase）作用在进度 DP 上，
+        //     回调里统一更新线 dashoffset、行走圆点位置、气泡文字，圆点全程贴在线的笔尖上。
+        _weekIntroFlatGeo = flatGeo;
+        _weekIntroTotalLen = totalLen;
+        _weekIntroFracs = pointFracs;
+        _weekIntroWeek = week;
+        _weekIntroLine = linePath;
+        _weekIntroHalo = haloPath;
+        _weekIntroTravel = travelTransform;
+        _weekIntroBubbleText = bubbleText;
+        _weekIntroBubbleIndex = -1;
+        var progress = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(introMs))
         {
-            Duration = TimeSpan.FromMilliseconds(introMs),
-            PathGeometry = flatGeo,
-            Source = PathAnimationSource.X,
             EasingFunction = ease,
         };
-        Storyboard.SetTarget(moveX, traveler);
-        Storyboard.SetTargetProperty(moveX, new PropertyPath("(UIElement.RenderTransform).(TranslateTransform.X)"));
-        sb.Children.Add(moveX);
-        var moveY = new DoubleAnimationUsingPath
-        {
-            Duration = TimeSpan.FromMilliseconds(introMs),
-            PathGeometry = flatGeo,
-            Source = PathAnimationSource.Y,
-            EasingFunction = ease,
-        };
-        Storyboard.SetTarget(moveY, traveler);
-        Storyboard.SetTargetProperty(moveY, new PropertyPath("(UIElement.RenderTransform).(TranslateTransform.Y)"));
-        sb.Children.Add(moveY);
+        Storyboard.SetTarget(progress, this);
+        Storyboard.SetTargetProperty(progress, new PropertyPath(WeekLineIntroProgressProperty));
+        sb.Children.Add(progress);
 
-        // 4. 气泡文字：行走圆点经过某天时切换为该天场次（按各点 x 占比估算到达时间）
-        double spanX = pts[^1].X - pts[0].X;
-        var textKeys = new ObjectAnimationUsingKeyFrames();
-        for (int i = 0; i < week.Length; i++)
-        {
-            double frac = spanX > 0 ? (pts[i].X - pts[0].X) / spanX : 0;
-            textKeys.KeyFrames.Add(new DiscreteObjectKeyFrame(
-                $"{week[i].Matches} 场",
-                KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(introMs * frac))));
-        }
-        Storyboard.SetTarget(textKeys, bubbleText);
-        Storyboard.SetTargetProperty(textKeys, new PropertyPath(TextBlock.TextProperty));
-        sb.Children.Add(textKeys);
+        // 4. 气泡文字：由进度回调按弧长占比切换（见 UpdateWeekLineIntro），不用关键帧——
+        //    关键帧按 x 占比估算到达时间，与线上实际位置对不上。
 
         // 5. 7 个静态圆点：行走圆点经过时依次弹出，200ms
         for (int i = 0; i < dots.Count; i++)
         {
-            double frac = spanX > 0 ? (pts[i].X - pts[0].X) / spanX : 0;
+            double frac = pointFracs[i];
             dots[i].RenderTransform = new ScaleTransform(0, 0);
             dots[i].RenderTransformOrigin = new Point(0.5, 0.5);
             foreach (var prop in new[] { "(UIElement.RenderTransform).(ScaleTransform.ScaleX)",
@@ -462,6 +556,7 @@ public partial class MainWindow
         {
             traveler.Visibility = Visibility.Collapsed;
             if (ReferenceEquals(_weekLineIntro, sb)) _weekLineIntro = null;
+            ClearWeekIntroState();
         };
         _weekLineIntro = sb;
         sb.Begin();

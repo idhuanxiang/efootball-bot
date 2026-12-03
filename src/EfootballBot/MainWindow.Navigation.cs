@@ -359,7 +359,7 @@ public partial class MainWindow
         if (TxtGlassTintValue is not null) TxtGlassTintValue.Text = $"{_pendingTint}%";
         HighlightThemeCard(_pendingTheme);
         HighlightWorldCard(_pendingWorld);
-        ThemeOverlay.Visibility = Visibility.Visible;
+        if (ThemeOverlay is not null) ThemeOverlay.Visibility = Visibility.Visible;
         BtnThemeConfirm.Visibility = Visibility.Visible;
     }
 
