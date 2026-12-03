@@ -20,7 +20,7 @@ namespace EfootballBot.Core.UI;
 ///   · UpdateStats 每秒都会重设 Text，但 WPF 只在值真正变化时才触发本回调，
 ///     所以“没变不播”是天然保证的。
 ///
-/// H7（TxtScreen）：文字变化时 120ms 淡入（FadeFrom=0）。
+/// H7（TxtScreen）：文字变化时 120ms 淡入（FadeFrom=0.35）。
 ///
 /// 门控：AnimationsEnabled 为 false 时不播，文本直接替换（瞬时）。
 /// </summary>

@@ -491,6 +491,9 @@ public partial class MainWindow
             // 开发者页没有镜像页签（SubRbSetDev 不存在），也不走 ApplySettingsSection
             //（它会把 SetTabDev 强制收起）：直接点真实页签 RbSetDev，
             // SettingsTab_Checked 负责切显隐；已选中时 Checked 不再触发，手动显隐一次。
+            // W8：只切显隐不够——_devMode 也要置位并同步搜索框显隐与左栏高亮，
+            // 否则下次进设置页 ApplySettingsTabs 按旧 _devMode 把开发者内容收回去。
+            _devMode = true;
             if (RbSetDev.IsChecked == true)
             {
                 SetTabImportant.Visibility = Visibility.Collapsed;
@@ -498,11 +501,19 @@ public partial class MainWindow
                 SetTabInput.Visibility = Visibility.Collapsed;
                 SetTabDaily.Visibility = Visibility.Collapsed;
                 SetTabDev.Visibility = Visibility.Visible;
+                SyncDevModeState();
             }
-            else RbSetDev.IsChecked = true;
+            else RbSetDev.IsChecked = true; // Checked → SettingsTab_Checked 同步 _devMode 与显隐
         }
-        else if (target.IsChecked == true) ApplySettingsSection(hit.Tag);
-        else target.IsChecked = true;
+        else
+        {
+            // 非开发者命中：清掉搜索跳开发者页留下的 _devMode（ApplySettingsSection
+            // 本身在 Navigation.cs、不动它，这里在调用点清，防下次进设置页被旧态收回）。
+            _devMode = false;
+            if (target.IsChecked == true) ApplySettingsSection(hit.Tag);
+            else target.IsChecked = true;
+            SyncDevModeState();
+        }
         // Imp4 与 Imp1 共用同一镜像页签：IsChecked=true 触发的 SecTab_Checked 只会切到 Imp1，须再显式切到 Imp4。
         if (hit.Tag == "Imp4") ApplySettingsSection("Imp4");
 

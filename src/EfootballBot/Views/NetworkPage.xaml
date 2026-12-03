@@ -11,6 +11,8 @@
              模板故意不 TemplateBinding Background：基样式的瞬时 Background Setter
              再也盖不住淡入层。行容器会被虚拟化复用：Loaded 与 DataGrid.LoadingRow
              把两层覆盖层瞬时同步到当前行的悬停 / 选中状态，不把动画状态残留在复用容器上。
+             W13：纯模板重实例化（行本身不卸载）时行 Loaded 与 LoadingRow 都不触发，
+             两个覆盖层各挂 Loaded="On_RowOverlay_Loaded"，新 Border 一建出来就按所属行同步一次。
              本表无行细节模板、无行头（HeadersVisibility="Column"），模板只保留
              CellsPresenter + DetailsPresenter；若以后加行细节 / 行头，需恢复完整模板。
              #9：淡入不走 XAML Trigger 里的 Storyboard，改走代码侧（本页 .xaml.cs 的
@@ -37,8 +39,8 @@
                                     <RowDefinition Height="*"/>
                                     <RowDefinition Height="Auto"/>
                                 </Grid.RowDefinitions>
-                                <Border x:Name="HoverOverlay" Grid.RowSpan="2" Background="{DynamicResource Surface2}" Opacity="0"/>
-                                <Border x:Name="SelectedOverlay" Grid.RowSpan="2" Background="{DynamicResource AccentLight}" Opacity="0"/>
+                                <Border x:Name="HoverOverlay" Grid.RowSpan="2" Background="{DynamicResource Surface2}" Opacity="0" Loaded="On_RowOverlay_Loaded"/>
+                                <Border x:Name="SelectedOverlay" Grid.RowSpan="2" Background="{DynamicResource AccentLight}" Opacity="0" Loaded="On_RowOverlay_Loaded"/>
                                 <DataGridCellsPresenter ItemsPanel="{TemplateBinding ItemsPanel}" SnapsToDevicePixels="{TemplateBinding SnapsToDevicePixels}"/>
                                 <DataGridDetailsPresenter Grid.Row="1" Visibility="{TemplateBinding DetailsVisibility}"/>
                             </Grid>

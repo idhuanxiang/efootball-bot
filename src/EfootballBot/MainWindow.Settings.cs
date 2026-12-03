@@ -802,8 +802,32 @@ public partial class MainWindow
         SetTabDaily.Visibility = RbSetDaily.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         SetTabDev.Visibility = RbSetDev.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
 
+        // 开发者页签与 _devMode 必须同步（W8）：否则搜一次开发者、再点左栏分类切走，
+        // 下次进设置页 ApplySettingsTabs 仍按旧 _devMode 把开发者内容收回去。
+        // 点 RbSetDev 时这里同时把搜索框、左栏高亮、三级页签条一次落到开发者态。
+        _devMode = RbSetDev.IsChecked == true;
+        SyncDevModeState();
+
         // 切到「手柄与输入」时重算代理投放状态（用户可能刚在资源管理器里删/加了文件）
         if (RbSetInput.IsChecked == true) RefreshPadBackendState();
+    }
+
+    /// <summary>
+    /// 开发者模式的可见状态同步：搜索框显隐、左栏高亮、三级页签条与 _devMode 一次落定。
+    /// 与 NavigateTo 里 _devMode=true 的那次落点一致（搜索框收起、左栏亮「开发者」、
+    /// 三级页签条收起）；非开发者态则全部恢复。调用方：SettingsTab_Checked 与
+    /// GoToSettingsHit——搜索跳转不走 NavigateTo，不在这里同步就会留下半套状态。
+    /// 左栏高亮与页签条只在设置页内同步，切页时 NavigateTo 会按路由重算。
+    /// </summary>
+    private void SyncDevModeState()
+    {
+        if (SettingsSearchHost is not null)
+            SettingsSearchHost.Visibility = _devMode ? Visibility.Collapsed : Visibility.Visible;
+        if (_currentNav != NavMode.Settings) return;
+        if (BtnSettings is not null) BtnSettings.Tag = _devMode ? null : "Active";
+        if (BtnDevTools is not null) BtnDevTools.Tag = _devMode ? "Active" : null;
+        if (SubMenuSettings is not null) SubMenuSettings.Visibility = _devMode ? Visibility.Collapsed : Visibility.Visible;
+        if (SubMenuHost is not null) SubMenuHost.Visibility = _devMode ? Visibility.Collapsed : Visibility.Visible;
     }
 
     // ---------------- 手柄后端（v6.5：进程内代理 / ViGEmBus） ----------------

@@ -67,14 +67,18 @@ public partial class MainWindow
             set
             {
                 _ms = value;
-                if (value == int.MinValue) { DelayText = "—"; DotBrush = Idle; }
-                else if (value < 0) { DelayText = "×"; DotBrush = Idle; }
-                else
-                {
-                    DelayText = $"{value} ms";
-                    DotBrush = value < 60 ? Ok : value < 150 ? Warn : Bad;
-                }
+                if (value == int.MinValue) DelayText = "—";
+                else if (value < 0) DelayText = "×";
+                else DelayText = $"{value} ms";
+                RefreshDotBrush();
             }
+        }
+
+        /// <summary>W7：按当前 Ms 重算延迟圆点色。构造/Ms 里捕获的画笔实例在主题切换后不会
+        /// 跟着变（ThemeManager.ApplyThemeCore 是替换实例），主题落定后由本方法统一重算。</summary>
+        internal void RefreshDotBrush()
+        {
+            DotBrush = _ms == int.MinValue || _ms < 0 ? Idle : _ms < 60 ? Ok : _ms < 150 ? Warn : Bad;
         }
 
         // AccentGlow 的 fallback：只在 Application 资源未建好 / token 缺失时用，
@@ -107,6 +111,7 @@ public partial class MainWindow
 
     private void InitNetworkPage()
     {
+        EnsureNetworkThemeRefreshHooked();
         if (LvServers.ItemsSource is null)
         {
             foreach (var t in Probe.Targets)
@@ -136,6 +141,23 @@ public partial class MainWindow
         UpdateServerSummary();
         RefreshLineState();
         CheckSectionCoverage();
+    }
+
+    // W7：主题切换后两张表的延迟圆点不跟随（DotBrush 在构造/Ms 时捕获了旧画笔实例）。
+    // 只订阅一次，沿两张 live 集合重算——行可增删，逐行订阅会让已删的行被静态事件继续持有。
+    private bool _networkThemeHooked;
+
+    private void EnsureNetworkThemeRefreshHooked()
+    {
+        if (_networkThemeHooked) return;
+        _networkThemeHooked = true;
+        ThemeManager.ThemeApplied += OnThemeAppliedRefreshServerDots;
+    }
+
+    private void OnThemeAppliedRefreshServerDots()
+    {
+        foreach (var row in _serverRows) row.RefreshDotBrush();
+        foreach (var row in _githubRows) row.RefreshDotBrush();
     }
 
     /// <summary>

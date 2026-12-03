@@ -313,8 +313,10 @@ public partial class MainWindow
                 _logScrollViewer?.ScrollToEnd();
             }
         }
-        else if (e.ExtentHeightChange == 0 && e.VerticalChange < 0)
+        else if (e.ExtentHeightChange == 0 && e.VerticalChange < 0 && !IsScrollAtBottom())
         {
+            // W5：只在真的离开近底区（40px）时才断开跟随——视口变大导致偏移被钳制回落、
+            // 或只上滚 1px（仍在近底区内）都不该静默断开跟随。
             _logFollowTail = false;
         }
         else if (e.VerticalChange > 0 && IsScrollAtBottom())
@@ -341,8 +343,30 @@ public partial class MainWindow
         UpdateLogJumpBadge();
     }
 
+    // W7：主题切换后运行日志行的颜色不跟随（AppendLogItem 建行时捕获了当时的画笔实例）。
+    // 首次写日志时一次性挂上 ThemeManager.ThemeApplied，用既有的 RebuildLiveLogList 从回放缓存
+    // 重渲（≤300 行，只在用户切主题时跑一次）；未读数原样保留，阅读位置不被打断。
+    private bool _logThemeRefreshHooked;
+
+    private void EnsureLogThemeRefreshHooked()
+    {
+        if (_logThemeRefreshHooked) return;
+        _logThemeRefreshHooked = true;
+        ThemeManager.ThemeApplied += OnThemeAppliedRefreshLiveLogs;
+    }
+
+    private void OnThemeAppliedRefreshLiveLogs()
+    {
+        if (LogList is null || !IsLoaded) return;
+        int unread = _logUnread;
+        RebuildLiveLogList();
+        _logUnread = unread;
+        UpdateLogJumpBadge();
+    }
+
     private void AppendLogItem(string msg, LogLevel lv)
     {
+        EnsureLogThemeRefreshHooked();
         bool autoScroll = _logFollowTail;
         var m = LogPrefixRegex.Match(msg);
         string time = m.Success ? m.Groups["t"].Value : DateTime.Now.ToString("HH:mm:ss");
@@ -397,7 +421,10 @@ public partial class MainWindow
         tb.Inlines.Add(countRun);
 
         LogList.Items.Add(tb);
-        TrimLogItems(autoScroll ? LogPanelMaxItems : LogPanelMaxItems * 2);
+        // W4：上翻阅读时暂停顶部裁剪——每来一条新日志就从顶删一行，VerticalOffset 数值不变、
+        // 可视内容随之上移约一行高，正在读的那行会被一行行顶走。回到跟随时 BtnLogJump_Click
+        // 已一次性 TrimLogItems(LogPanelMaxItems)，这里不再裁剪。
+        if (autoScroll) TrimLogItems(LogPanelMaxItems);
         UpdateLogEmptyHint();
         if (autoScroll)
         {

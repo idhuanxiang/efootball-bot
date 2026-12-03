@@ -90,6 +90,13 @@ public static class ThemeManager
     /// </summary>
     internal static Action<string, string>? DeferredApplyCompleted { get; set; }
 
+    /// <summary>
+    /// 主题 token 落定后触发（同步与延迟淡入两条路径都汇到 ApplyThemeCore，落点唯一）：
+    /// 代码侧捕获了旧画笔实例的行（网络延迟圆点、运行日志行、历史日志已渲染行）用它重算/重渲，
+    /// 否则已物化行保持旧主题色、新行用新色，同屏混色。订阅方只做轻量重算/重渲，不做全量重建。
+    /// </summary>
+    public static event Action? ThemeApplied;
+
     // O1 主题切换过渡的状态机：0 空闲，1 淡出中（重写待定），2 淡入中。
     private static int _themeTransitionState;
     private static string? _pendingTransitionTheme;
@@ -313,6 +320,10 @@ public static class ThemeManager
                 // 主题服务尚未初始化时忽略：自定义 Token 仍然生效
             }
         }
+
+        // W7：token 已全部落定，通知代码侧捕获了旧画笔实例的行重算/重渲。
+        // 订阅方失败不影响主题落定。
+        try { ThemeApplied?.Invoke(); } catch { /* 行重刷失败不影响主题落定 */ }
     }
 
     /// <summary>

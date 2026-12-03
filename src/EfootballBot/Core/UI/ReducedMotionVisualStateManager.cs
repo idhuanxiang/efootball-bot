@@ -20,9 +20,9 @@ namespace EfootballBot.Core.UI;
 /// TopNavTab 的 CommonStates（松开回弹过渡，只接 Pressed→Normal 与
 /// Pressed→MouseOver：正常点按松开时鼠标仍在按钮上，走后一条）。各样式以共享实例
 /// <c>ReducedMotionVSM</c>（Templates.xaml 内自带一份同款实例）挂载本类。
-/// 仍不走 VSM 的只有：ModuleRadio（IsChecked ∧ Tag=Active 双条件，VSM 没有“与”）、
-/// NavToolBtn（Tag=Active，Button 没有对应状态）；它俩要接门控需改导航代码在改 Tag 时
-/// 同步调 GoToState，不在本轮改动内。PageScroll（ScrollViewer 没有 VSM 状态）与
+/// v1.1.5.9 起 ModuleRadio 与 NavToolBtn 也走 VSM：模板根加 ActiveStates 组
+/// （Active/Inactive 两态、120ms 过渡），NavigateTo 在全部 Tag 写完之后统一调
+/// GoToState 同步一次，门控开时直接落终值。PageScroll（ScrollViewer 没有 VSM 状态）与
 /// NetworkPage 的 DataGridRow（DataGridRow 没有框架驱动的选中 / 悬停状态）已分别在
 /// v1.1.5.5（PageScrollFade 附加行为）与 v1.1.5.4（行事件驱动）走代码侧门控
 /// （读 MotionGate.AnimationsEnabled 后直接置终值）。

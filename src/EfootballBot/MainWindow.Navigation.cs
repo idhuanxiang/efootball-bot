@@ -156,6 +156,9 @@ public partial class MainWindow
     /// <summary>按设置二级页签 Tag 同步显示设置内容区。</summary>
     private void ApplySettingsSection(string target)
     {
+        // W8 纵深防御：本方法恒收起 SetTabDev（见下），走到这里即在显示非开发者段，
+        // _devMode 必须为 false——以后新增调用方也由本体兜底，不依赖调用点逐个清。
+        _devMode = false;
         bool isImp = target.StartsWith("Imp");
         SetTabImportant.Visibility = isImp ? Visibility.Visible : Visibility.Collapsed;
         SetTabDisplay.Visibility = target == "RbSetDisplay" ? Visibility.Visible : Visibility.Collapsed;
@@ -212,6 +215,9 @@ public partial class MainWindow
     /// </summary>
     private DateTime _lastPageFadeAt = DateTime.MinValue;
 
+    /// <summary>切页代号：每次 AnimatePageIn 递增，交错淡入的 Completed 里核对——代号已过期直接返回，避免陈旧回调清掉新一轮淡入动画（W2）。</summary>
+    private int _pageFadeGen;
+
     /// <summary>切页上浮距离：8 px（v1.1.5.7 柔和化：4 → 8）。</summary>
     private const double PageSlideDistance = 8;
 
@@ -267,6 +273,7 @@ public partial class MainWindow
         }
 
         _lastPageFadeAt = DateTime.UtcNow;
+        int pageGen = ++_pageFadeGen;
         var ease = MotionGate.EaseOut();
         el.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, 1.0, PageFade) { EasingFunction = ease });
 
@@ -278,7 +285,7 @@ public partial class MainWindow
                 new DoubleAnimation(PageSlideDistance, 0, PageFade) { EasingFunction = ease });
         }
 
-        StaggerChildrenIn(el);
+        StaggerChildrenIn(el, pageGen);
     }
 
     /// <summary>
@@ -288,8 +295,9 @@ public partial class MainWindow
     /// 子元素沿用页面同一规则：已有 RenderTransform 的只淡入、不上浮。
     /// 延迟起播前先把子元素基值 Opacity 置 0（否则延迟期内会以满透明闪现），
     /// 播完按 FadeHelper 的收尾语义清动画并把基值扶回 1。
+    /// Completed 里按 AnimatePageIn 的页代号核对，过期直接返回（W2）。
     /// </summary>
-    private static void StaggerChildrenIn(FrameworkElement el)
+    private void StaggerChildrenIn(FrameworkElement el, int pageGen)
     {
         Panel? panel = FindContentPanel(el);
         if (panel is null) return;
@@ -305,6 +313,9 @@ public partial class MainWindow
             var fade = new DoubleAnimation(0.0, 1.0, PageFade) { EasingFunction = ease, BeginTime = delay };
             fade.Completed += (_, _) =>
             {
+                // W2：代号已过期（期间又进了一次页、起了新一轮交错）直接返回，
+                // 别清掉新一轮的淡入动画。
+                if (pageGen != _pageFadeGen) return;
                 card.BeginAnimation(OpacityProperty, null);
                 card.Opacity = 1;
             };
@@ -679,12 +690,14 @@ public partial class MainWindow
                 || _workerHost is { ScenarioRunning: true } || _starting)
                 return;
 
-            EfootballBot.Core.Input.PhysicalPadControl.WriteShimScripts();
-
             await Task.Run(() =>
             {
                 try
                 {
+                    // W14：shim 写盘（建目录 + 写文件）也放进后台——之前在 await 之前同步跑，
+                    // 仍堵 UI 线程。顺序保持：先写 shim，再清遗留/注册任务
+                    //（EnsureTasksRegistered 内部也会写一次 shim）。
+                    EfootballBot.Core.Input.PhysicalPadControl.WriteShimScripts();
                     EfootballBot.Core.Input.PhysicalPadControl.LegacyHidHideCleanupOnce();
                     EfootballBot.Core.Input.PhysicalPadControl.EnsureTasksRegistered();
 

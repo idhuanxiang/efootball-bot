@@ -244,6 +244,15 @@ public partial class NetworkPage : UserControl
         if (sender is DataGridRow row) SyncRowOverlays(row);
     }
 
+    private void On_RowOverlay_Loaded(object sender, RoutedEventArgs e)
+    {
+        // W13：模板重实例化只重建 Border、不触发行 Loaded / LoadingRow，新 Border 从
+        // Opacity="0" 起步会丢掉当前悬停 / 选中态；每个新 Border 的 Loaded 都按所属行同步一次。
+        // TemplatedParent 即所属 DataGridRow；取不到时直接返回，不碰任何行状态。
+        if ((sender as FrameworkElement)?.TemplatedParent is not DataGridRow row) return;
+        SyncRowOverlays(row);
+    }
+
     private void On_LvServers_LoadingRow(object sender, DataGridRowEventArgs e)
         => SyncRowOverlays(e.Row);
 

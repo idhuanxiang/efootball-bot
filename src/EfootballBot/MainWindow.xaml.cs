@@ -167,10 +167,15 @@ public partial class MainWindow
             // --page 深链：启动即停在指定页面（截图回归 / QA 复现）；未指定则回默认页
             if (App.StartupPage is { Length: > 0 } startupPage) ShowPage(startupPage);
             else NavigateTo(_currentNav);
-            // 上代异常退出遗留的 Worker 先清理（它会占着玩家 1，导致开始挂机抢不到手柄）
-            WorkerHost.KillOrphanedWorkers((lv, msg) =>
-                AppendLog(msg, Enum.TryParse<LogLevel>(lv, out var l) ? l : LogLevel.Info));
-            RunEnvChecks();
+            // W14：启动黑窗——上代孤儿清理与环境检测不在 Loaded 里同步跑，推迟到首帧呈现后
+            // （ApplicationIdle 低于 Render，首帧先上屏）；回调内先守卫，关窗极快时直接丢弃。
+            // 注意：推迟只能缩短 Loaded 阻塞，不承诺根治 2s 黑窗——2s 更可能来自冷启动 JIT +
+            // 主题应用 + 首帧整窗布局，需 Loaded 前后打点真机计时定位。
+            Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(() =>
+            {
+                if (IsWindowClosing || !IsLoaded) return;
+                RunStartupEnvChecks();
+            }));
             // 小屏 / 高 DPI 缩放兜底：确保初始窗口不超出工作区被任务栏遮挡
             var wa = SystemParameters.WorkArea;
             if (Width > wa.Width - 24) Width = Math.Max(MinWidth, wa.Width - 24);
@@ -400,9 +405,29 @@ public partial class MainWindow
         await ToggleScenarioAsync(BtnStartStud, training ? ModuleIds.IntlStudTrain : ModuleIds.IntlStudBuy);
     }
 
+    // W14：启动时推迟的环境检查（孤儿清理 + RunEnvChecks），幂等，只跑一次。
+    // 推迟回调与开始入口共用：推迟窗口内用户点开始，入口就地同步补跑，保证
+    // KillOrphanedWorkers 一定在第一次 StartAsync 之前跑完。
+    private bool _startupEnvChecksDone;
+
+    private void RunStartupEnvChecks()
+    {
+        if (_startupEnvChecksDone) return;
+        _startupEnvChecksDone = true;
+        // 上代异常退出遗留的 Worker 先清理（它会占着玩家 1，导致开始挂机抢不到手柄）
+        WorkerHost.KillOrphanedWorkers((lv, msg) =>
+            AppendLog(msg, Enum.TryParse<LogLevel>(lv, out var l) ? l : LogLevel.Info));
+        RunEnvChecks();
+    }
+
+    private void EnsureStartupEnvChecks() => RunStartupEnvChecks();
+
     private async Task ToggleScenarioAsync(Button btn, string? mode)
     {
         if (_starting || _stopping || _manualStopBusy) return;
+        // W14：推迟的环境检查若还没跑（首帧后 ApplicationIdle 回调未到），就地同步补跑一次——
+        // 孤儿清理必须在第一次 StartAsync 之前完成；幂等，已跑过直接返回。
+        EnsureStartupEnvChecks();
         var host = GetOrCreateWorkerHost();
 
         bool switching = false;

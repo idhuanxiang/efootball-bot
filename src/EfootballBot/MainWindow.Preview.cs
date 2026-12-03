@@ -272,6 +272,13 @@ public partial class MainWindow
     }
 
     private bool _dwmHidden;
+
+    /// <summary>W3：右栏淡入期间暂藏 DWM 缩略图（FadeIn 起播时置位、Completed 时清掉；
+    /// 推迟回调分发新一轮右栏动画时也清掉，避免上一轮淡入被取代后标志滞留）。
+    /// UpdateDwmPlacement 见到它时只藏不摆——否则 250ms 巡检定时器会在淡入中途
+    /// 把缩略图以全亮度重新摆出来。</summary>
+    private bool _suppressDwmForFade;
+
     private Int32Rect _lastDwmRect;
     private void OnDwmPreviewLayoutEvent(object? sender, EventArgs e) => UpdateDwmPlacement(fromTimer: false);
 
@@ -289,6 +296,19 @@ public partial class MainWindow
             AppendLog("[预览] 游戏窗口当前不适用于 DWM 缩略图，实时画面回退为帧流预览", LogLevel.Info);
             StopDwmPreview();
             _ = SendPreviewOnQuietlyAsync(); // 帧流由看门狗周期重发，这里先推一次
+            return;
+        }
+
+        // W3：右栏淡入期间缩略图暂藏（淡入结束的 Completed 会清标志并重新摆一次）。
+        // 这里必须挡住 250ms 巡检定时器——只在起播时 SetVisible(false) 不够，
+        // 定时器下一拍见 _dwmHidden/矩形变化就会调 UpdatePlacement 把它以全亮度摆回来。
+        if (_suppressDwmForFade)
+        {
+            if (!_dwmHidden)
+            {
+                _dwmPreview.SetVisible(false);
+                _dwmHidden = true;
+            }
             return;
         }
 
@@ -470,7 +490,8 @@ public partial class MainWindow
     private bool _rightPanelSuppressNext;
 
     /// <summary>
-    /// 下一次右栏展开只做淡入、不做列宽动画（一次性，TakeRightPanelFadeOnly 消费）。
+    /// 下一次右栏展开只做淡入、不做列宽动画（一次性，推迟回调在代号校验通过后消费，
+    /// 展开/收起分支都清，不滞留到下一次手动展开）。
     /// 由窄窗自动恢复（MainWindow_SizeChanged）置位；导航进页走 _lastPageFadeAt 时间戳，
     /// 不走本标志（NavigateTo 在 MainWindow.Shell.cs，不在本任务可改文件内）。
     /// 不复用 _rightPanelSuppressNext：它是收起动画临时重显/隐藏的协议标志，语义是
@@ -494,13 +515,19 @@ public partial class MainWindow
         Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() =>
         {
             if (gen != _rightPanelAnimGen) return;
+            // W11 附带：一次性标志在这里消费——无论展开/收起分支，代号校验通过后先清掉，
+            // 避免收起分支绕过 TakeRightPanelFadeOnly、标志滞留到下一次手动展开。
+            bool suppressAnim = _suppressRightPanelAnim;
+            _suppressRightPanelAnim = false;
+            // W3：新一轮右栏动画接管，上一轮淡入的 DWM 暂藏随之失效（FadeIn 会重新置位）。
+            _suppressDwmForFade = false;
             if (e.NewValue is true)
             {
                 // 导航进挂机页 / 窄窗自动恢复：只淡入，不做列宽动画。列宽已由
                 // SetRightPanelCollapsed 同步落到最终值；180ms 列宽动画与 280ms 切页
                 // 淡入时长不同、起播错开一拍，中栏会被持续横向挤压——就是进挂机页
                 // 抽搐的直接原因。手动点展开条时照常走列宽动画。
-                if (TakeRightPanelFadeOnly()) PlayRightPanelFadeIn(gen);
+                if (TakeRightPanelFadeOnly(suppressAnim)) PlayRightPanelFadeIn(gen);
                 else PlayRightPanelExpand(gen);
             }
             else PlayRightPanelCollapse(gen);
@@ -509,30 +536,57 @@ public partial class MainWindow
 
     /// <summary>
     /// 本次展开是否只做淡入、不做列宽动画（一次性判定）：
-    /// ① _suppressRightPanelAnim：窄窗自动恢复（MainWindow_SizeChanged）置位，用一次即清；
+    /// ① suppressAnim：窄窗自动恢复（MainWindow_SizeChanged）置位，推迟回调在代号校验
+    /// 通过后统一消费（展开/收起分支都清），不由本方法再碰；
     /// ② 切页淡入刚起播：AnimatePageIn 在 NavigateTo 末尾同步记录 _lastPageFadeAt，
-    /// 本回调排在 NavigateTo 之后执行，导航进页时一定新鲜（500ms 窗口）；手动展开
+    /// 本回调排在 NavigateTo 之后执行，导航进页时一定新鲜（350ms 窗口：280ms 淡入 + 余量，
+    /// W11：500ms 会把切段/切页后 500ms 内的手动展开也误判成只淡入）；手动展开
     /// 时没有切页淡入，时间戳早已过期。时间戳无状态，不会泄漏。
     /// </summary>
-    private bool TakeRightPanelFadeOnly()
+    private bool TakeRightPanelFadeOnly(bool suppressAnim)
     {
-        if (_suppressRightPanelAnim)
-        {
-            _suppressRightPanelAnim = false;
-            return true;
-        }
-        return (DateTime.UtcNow - _lastPageFadeAt).TotalMilliseconds <= 500;
+        return suppressAnim
+            || (DateTime.UtcNow - _lastPageFadeAt).TotalMilliseconds <= 350;
     }
 
     /// <summary>
     /// 导航进页 / 窄窗自动恢复时的右栏出现：只淡入（Opacity 0→1）+ 平移
     /// （TranslateTransform.X 24→0），时长与切页淡入同为 PageFade（280ms），
     /// 缓动同款 CubicEase EaseInOut。绝不动列宽：RightCol.Width / MinWidth /
-    /// MaxWidth 已由 SetRightPanelCollapsed 同步落到最终值。也不碰残留的宽度
-    /// 代理动画——清掉它会触发回调把旧宽度写回列宽（见 StartRightPanelSlide 注释）。
+    /// MaxWidth 已由 SetRightPanelCollapsed 同步落到最终值。
+    /// R2：起播前先把残留的列宽代理动画安全停掉（见方法内注释的顺序）——收起动画
+    /// 未播完就导航回挂机页时，旧动画逐帧把列宽写回 0，Completed 又因代号失配直接
+    /// 返回，无人恢复列宽（最终被钉在 MinWidth 320）。
+    /// W3：淡入期间 DWM 缩略图暂藏，Completed 后再显示并摆一次位置。
     /// </summary>
     private void PlayRightPanelFadeIn(int gen)
     {
+        // R2：先停残留的列宽代理动画，顺序不能乱——直接清动画会让代理属性回到旧 base 值
+        //（收起起点的 fromWidth）并回调写回列宽。所以：① 按 SetRightPanelCollapsed 的同一
+        // 规则算出最终列宽（保存像素或 0.55*，不直接读 RightCol.Width——残留动画若已在
+        // SetRightPanelCollapsed 之后抢跑一拍，读到的就是被往 0 写过的中间值），把代理属性
+        // 基值写成最终像素；② 再清动画——回调写回的即最终像素；③ 最后把 RightCol.Width
+        // 恢复为原 finalWidth（星号保持缩放跟随，像素保持保存值）。无残留动画时这三步
+        // 是空操作（同值写回）。
+        double saved = _cfg?.Appearance.RightPanelWidth ?? 0;
+        var finalWidth = saved is >= 320 and <= 540
+            ? new GridLength(saved, GridUnitType.Pixel)
+            : new GridLength(0.55, GridUnitType.Star);
+        double finalPx = finalWidth.IsStar ? ComputeRightStarWidth() : Math.Clamp(finalWidth.Value, 320, 540);
+        OverlayTransition.SetAnimatedRightWidth(RightPanel, finalPx);
+        RightPanel.BeginAnimation(OverlayTransition.AnimatedRightWidthProperty, null);
+        RightCol.Width = finalWidth;
+
+        // W3：淡入期间先藏起 DWM 缩略图（面板还近乎透明时它会以全亮度弹出、再跳一次归位）；
+        // 只藏不够——UpdateDwmPlacement 的 250ms 巡检会把它摆回来，所以同步置位
+        // _suppressDwmForFade，由 UpdateDwmPlacement 在淡入期间只藏不摆。
+        _suppressDwmForFade = true;
+        if (_dwmPreview is not null)
+        {
+            _dwmPreview.SetVisible(false);
+            _dwmHidden = true;
+        }
+
         var ease = MotionGate.EaseOut();
         var slide = RightPanel.RenderTransform as TranslateTransform;
         if (slide is null)
@@ -552,6 +606,10 @@ public partial class MainWindow
             RightPanel.Opacity = 1;
             slide.BeginAnimation(TranslateTransform.XProperty, null);
             slide.X = 0;
+            // W3：淡入结束，恢复缩略图并按最终位置摆一次（UpdatePlacement 自带 Visible=1）。
+            // 代号失配时直接返回、不清标志：新一轮动画已接管（推迟回调清过一次，FadeIn 会重新置位）。
+            _suppressDwmForFade = false;
+            UpdateDwmPlacement(fromTimer: false);
         };
         RightPanel.BeginAnimation(UIElement.OpacityProperty, fade);
         slide.BeginAnimation(TranslateTransform.XProperty,

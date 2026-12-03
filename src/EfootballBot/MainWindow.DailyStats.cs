@@ -27,10 +27,16 @@ public partial class MainWindow
 {
     private DailyStatsStore? _daily;
     private string _homeStatsKey = "";
+    // 今日数字的去重 key（W1）：只含今日四格数字；曲线 key 另算。
+    // 分钟进位只改今日数字时走轻量路径，不停开场、不重建曲线。
+    private string _homeTodayKey = "";
     private int _selectedWeekIndex = -1;
     // 曲线开场动画：每次进入首页播一次（本字段只守本次进首页，进首页时重置，见 EnterHomeStats）；
     // 进行中的 Storyboard（重建 / 切页时停掉，不残留）。
     private bool _weekLineIntroPlayedThisVisit;
+    // 开场是否已真正 Begin（R1）：标志只在 sb.Begin() 执行的那一刻置位；
+    // 等待中（200ms 尾巴 + 数 2 帧）被 Stop 掉时不消耗本次开场，下次重建还能播。
+    private bool _weekLineIntroBegun;
     private Storyboard? _weekLineIntro;
     // 开场动画的进度驱动：一个 0→1 的 DoubleAnimation（带 EaseInOut 缓动）作用在这个 DP 上，
     // 回调里统一更新线 dashoffset、行走圆点位置、气泡文字——圆点全程贴在线的笔尖上。
@@ -61,6 +67,20 @@ public partial class MainWindow
     private Border? _weekIntroBubble;
     // 曲线绘图区顶部：给顶部场次数字留位（与 RefreshHomeStats 的 plotTop 同值）。
     private const double WeekPlotTop = 26;
+
+    // 准星（W15 股票图样式）：吸附在最近一天的数据点上，只改已有元素位置，不重建曲线。
+    // 开场等待/进行中 _weekLineIntro 非空，准星不出现；重建时 Children.Clear() 会丢弃元素，
+    // 引用在 RefreshHomeStats 里随重建清掉，DrawWeekLine 重建后重新赋值。
+    private Point[]? _weekLinePts;
+    private DayStat[]? _weekLineWeek;
+    private double _weekLinePlotTop;
+    private double _weekLineBaselineY;
+    private int _weekCrossIndex = -1;
+    private System.Windows.Shapes.Line? _weekCrossLine;
+    private System.Windows.Shapes.Ellipse? _weekCrossHalo;
+    private System.Windows.Shapes.Ellipse? _weekCrossDot;
+    private Border? _weekCrossCapsule;
+    private TextBlock? _weekCrossCapsuleText;
 
     private DailyStatsStore Daily => _daily ??= new DailyStatsStore(Path.Combine(AppPaths.DataDir, "daily-stats.json"));
 
@@ -99,7 +119,9 @@ public partial class MainWindow
     private void EnterHomeStats()
     {
         _weekLineIntroPlayedThisVisit = false;
+        _weekLineIntroBegun = false;
         _homeStatsKey = string.Empty;
+        _homeTodayKey = string.Empty;
         RefreshHomeStats();
     }
 
@@ -111,9 +133,14 @@ public partial class MainWindow
         var d = Daily.GetDay(today);
         var week = Daily.GetRecent(today, 7);
         string last = Daily.LastMode;
-        string key = $"{d.Matches}|{d.KeyMatches}|{d.PlayersMaxed}|{(int)(d.Seconds / 60)}|{string.Join(",", week.Select(w => w.Matches))}|{last}";
-        if (key == _homeStatsKey) return;
+        // W1 拆 key：今日数字（场次/关键/满级/分钟）只影响四格文本；曲线只看近 7 天场次 +
+        // 上次模块 + 选中天。分钟进位不再触发 StopWeekLineIntro + 全量重建，开场不会被截断。
+        string todayKey = $"{d.Matches}|{d.KeyMatches}|{d.PlayersMaxed}|{(int)(d.Seconds / 60)}";
+        string key = $"{string.Join(",", week.Select(w => w.Matches))}|{last}|{_selectedWeekIndex}";
+        if (key == _homeStatsKey && todayKey == _homeTodayKey) return;
+        bool curveChanged = key != _homeStatsKey;
         _homeStatsKey = key;
+        _homeTodayKey = todayKey;
 
         TxtTodayMatches.Text = d.Matches.ToString();
         TxtTodayTime.Text = FormatDur(d.Seconds);
@@ -121,12 +148,20 @@ public partial class MainWindow
 
         TxtTodayTimeLabel.Text = "运行时间";
 
+        if (!curveChanged)
+        {
+            // 轻量路径：只改数字与汇总行（周总时长随今日分钟变），不碰画布与开场。
+            UpdateHomeWeekSummary(week, today);
+            RefreshStatusBar();
+            RefreshWeekCrosshairCapsule();
+            return;
+        }
+
         StopWeekLineIntro();
         HomeWeekBars.Children.Clear();
         CvWeekLine.Children.Clear();
+        ClearWeekCrosshairRefs();
         int max = Math.Max(1, week.Max(w => w.Matches));
-        int weekMatches = week.Sum(w => w.Matches);
-        double weekSeconds = week.Sum(w => w.Seconds);
         if (_selectedWeekIndex >= week.Length) _selectedWeekIndex = -1;
 
         var numFont = TryFindResource("NumberFont") as FontFamily;
@@ -223,21 +258,7 @@ public partial class MainWindow
         if (pts.Length >= 2 && cw >= 10 && ch >= 10)
             DrawWeekLine(pts, WeekPlotTop, ch - 26, accentColor, glowColor, week, countLabels);
 
-        if (TxtHomeWeekSummary is not null)
-        {
-            if (_selectedWeekIndex >= 0 && _selectedWeekIndex < week.Length)
-            {
-                var sw = week[_selectedWeekIndex];
-                var sday = today.AddDays(_selectedWeekIndex - (week.Length - 1));
-                TxtHomeWeekSummary.Text = $"{sday:MM-dd} {WeekDayCn(sday.DayOfWeek)} · {sw.Matches} 场 · {FormatDur(sw.Seconds)}";
-                TxtHomeWeekSummary.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
-            }
-            else
-            {
-                TxtHomeWeekSummary.Text = weekMatches == 0 ? "暂无记录" : $"共 {weekMatches} 场 · {FormatDur(weekSeconds)}";
-                TxtHomeWeekSummary.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
-            }
-        }
+        UpdateHomeWeekSummary(week, today);
 
         string? name = string.IsNullOrEmpty(last) ? null : BotModuleCatalog.Find(last)?.DisplayName;
         TxtHomeLast.Text = name is null ? "上次：暂无记录，先选一个模块开始" : $"上次：{name}";
@@ -254,10 +275,138 @@ public partial class MainWindow
         if (_weekLineIntro is null) return;
         var sb = _weekLineIntro;
         _weekLineIntro = null;
+        // R1：只有真正 Begin 过的开场才算“已播”；等待中（200ms 尾巴 + 数 2 帧）被杀时
+        // 标志保持 false，下次重建还能播，不会把本次进首页的开场永久消耗掉。
+        bool begun = _weekLineIntroBegun;
+        _weekLineIntroBegun = false;
         try { sb.Stop(); } catch { /* 已卸载：直接丢弃 */ }
         FinishWeekLineIntro();
         ClearWeekIntroState();
+        if (!begun) _weekLineIntroPlayedThisVisit = false;
     }
+
+    /// <summary>首页「近 7 天」汇总行：选中某天显示那天，否则显示周总计。W1 轻量路径与全量重建共用。</summary>
+    private void UpdateHomeWeekSummary(DayStat[] week, DateTime today)
+    {
+        if (TxtHomeWeekSummary is null) return;
+        if (_selectedWeekIndex >= 0 && _selectedWeekIndex < week.Length)
+        {
+            var sw = week[_selectedWeekIndex];
+            var sday = today.AddDays(_selectedWeekIndex - (week.Length - 1));
+            TxtHomeWeekSummary.Text = $"{sday:MM-dd} {WeekDayCn(sday.DayOfWeek)} · {sw.Matches} 场 · {FormatDur(sw.Seconds)}";
+            TxtHomeWeekSummary.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
+        }
+        else
+        {
+            int weekMatches = week.Sum(w => w.Matches);
+            double weekSeconds = week.Sum(w => w.Seconds);
+            TxtHomeWeekSummary.Text = weekMatches == 0 ? "暂无记录" : $"共 {weekMatches} 场 · {FormatDur(weekSeconds)}";
+            TxtHomeWeekSummary.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
+        }
+    }
+
+    /// <summary>准星胶囊文字：与汇总行同一格式（日期 + 场次 + 时长，不新造格式）。</summary>
+    private string WeekCrosshairText(int index)
+    {
+        var w = _weekLineWeek![index];
+        var day = DateTime.Now.Date.AddDays(index - (_weekLineWeek.Length - 1));
+        return $"{day:MM-dd} {WeekDayCn(day.DayOfWeek)} · {w.Matches} 场 · {FormatDur(w.Seconds)}";
+    }
+
+    /// <summary>准星胶囊定位：居中于数据点上方 34px，左右按当前画布宽夹紧，顶部不超画布上缘。</summary>
+    private void PositionWeekCrosshairCapsule()
+    {
+        if (_weekCrossCapsule is null || _weekLinePts is null || CvWeekLine is null) return;
+        int i = _weekCrossIndex;
+        if (i < 0 || i >= _weekLinePts.Length) return;
+        _weekCrossCapsule.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        double w = _weekCrossCapsule.DesiredSize.Width;
+        double cw = CvWeekLine.ActualWidth;
+        double left = Math.Clamp(_weekLinePts[i].X - w / 2, 0, Math.Max(0, cw - w));
+        double top = Math.Max(0, _weekLinePts[i].Y - 34);
+        Canvas.SetLeft(_weekCrossCapsule, left);
+        Canvas.SetTop(_weekCrossCapsule, top);
+    }
+
+    /// <summary>准星显示到指定数据点：只改已有线/点/胶囊的位置与文字，不重建曲线。</summary>
+    private void ShowWeekCrosshair(int index)
+    {
+        if (_weekCrossLine is null || _weekCrossHalo is null || _weekCrossDot is null
+            || _weekCrossCapsule is null || _weekCrossCapsuleText is null
+            || _weekLinePts is null || _weekLineWeek is null) return;
+        _weekCrossIndex = index;
+        var pt = _weekLinePts[index];
+        _weekCrossLine.X1 = pt.X;
+        _weekCrossLine.X2 = pt.X;
+        _weekCrossLine.Y1 = _weekLinePlotTop;
+        _weekCrossLine.Y2 = _weekLineBaselineY;
+        Canvas.SetLeft(_weekCrossHalo, pt.X - 9);
+        Canvas.SetTop(_weekCrossHalo, pt.Y - 9);
+        Canvas.SetLeft(_weekCrossDot, pt.X - 5.5);
+        Canvas.SetTop(_weekCrossDot, pt.Y - 5.5);
+        _weekCrossCapsuleText.Text = WeekCrosshairText(index);
+        PositionWeekCrosshairCapsule();
+        _weekCrossLine.Visibility = Visibility.Visible;
+        _weekCrossHalo.Visibility = Visibility.Visible;
+        _weekCrossDot.Visibility = Visibility.Visible;
+        _weekCrossCapsule.Visibility = Visibility.Visible;
+    }
+
+    private void HideWeekCrosshair()
+    {
+        _weekCrossIndex = -1;
+        if (_weekCrossLine is not null) _weekCrossLine.Visibility = Visibility.Collapsed;
+        if (_weekCrossHalo is not null) _weekCrossHalo.Visibility = Visibility.Collapsed;
+        if (_weekCrossDot is not null) _weekCrossDot.Visibility = Visibility.Collapsed;
+        if (_weekCrossCapsule is not null) _weekCrossCapsule.Visibility = Visibility.Collapsed;
+    }
+
+    /// <summary>重建时清掉准星引用（Children.Clear() 已丢弃元素，旧引用不能再碰）。</summary>
+    private void ClearWeekCrosshairRefs()
+    {
+        _weekCrossIndex = -1;
+        _weekCrossLine = null;
+        _weekCrossHalo = null;
+        _weekCrossDot = null;
+        _weekCrossCapsule = null;
+        _weekCrossCapsuleText = null;
+        _weekLinePts = null;
+        _weekLineWeek = null;
+    }
+
+    /// <summary>轻量刷新时若准星正停在某天，同步胶囊文字（今日分钟进位会改时长，鼠标不动也要跟上）。</summary>
+    private void RefreshWeekCrosshairCapsule()
+    {
+        if (_weekCrossIndex < 0 || _weekCrossCapsuleText is null || _weekLineWeek is null) return;
+        _weekCrossCapsuleText.Text = WeekCrosshairText(_weekCrossIndex);
+        PositionWeekCrosshairCapsule();
+    }
+
+    /// <summary>准星跟随（W15）：鼠标在图表区移动时吸附到最近一天的数据点，不插值；
+    /// 只改已有线/点/胶囊的位置，不重建曲线。开场等待/进行中（_weekLineIntro 非空）不出现；
+    /// 减弱动态开时 _weekLineIntro 为空，准星照常可用（鼠标操作不是定时动画）。</summary>
+    private void WeekLineGrid_MouseMove(object sender, MouseEventArgs e)
+    {
+        if (_weekLineIntro is not null) return;
+        if (_weekLinePts is null || _weekLineWeek is null || CvWeekLine is null) return;
+        if (!CvWeekLine.IsVisible) return;
+        var p = e.GetPosition(CvWeekLine);
+        if (p.X < 0 || p.X > CvWeekLine.ActualWidth || p.Y < 0 || p.Y > CvWeekLine.ActualHeight)
+        {
+            HideWeekCrosshair();
+            return;
+        }
+        int best = 0;
+        double bestD = double.MaxValue;
+        for (int i = 0; i < _weekLinePts.Length; i++)
+        {
+            double d = Math.Abs(_weekLinePts[i].X - p.X);
+            if (d < bestD) { bestD = d; best = i; }
+        }
+        ShowWeekCrosshair(best);
+    }
+
+    private void WeekLineGrid_MouseLeave(object sender, MouseEventArgs e) => HideWeekCrosshair();
 
     /// <summary>把开场动画涉及的全部属性一次性置为终态（线画满、面积/圆点/标签全显、行走圆点隐藏）。</summary>
     private void FinishWeekLineIntro()
@@ -402,9 +551,14 @@ public partial class MainWindow
     /// <summary>近 7 天曲线：水平切线三次贝塞尔平滑折线 + 面积填充 + 圆点 + 描绘展开。
     /// 平滑算法：控制点只水平拉（c1=(x_i+0.35dx, y_i)，c2=(x_{i+1}-0.35dx, y_{i+1})），
     /// 曲线过全部数据点、y 不超出数据范围，不会像 Catmull-Rom 那样在 0 场日附近越界。
+    /// 面积填充（W15 已有，沿用）：沿曲线向下的 Accent 渐变（上 0x48 → 下 0x04 至底部接近透明），
+    /// 复用现有线条色，深/浅主题共用，不写死只适合深色的颜色。
+    /// 准星（W15 股票图样式）：鼠标在图表上移动时，垂直虚线 + 发光圆点吸附在最近一天的数据点上，
+    /// 顶部等宽字体胶囊同步显示该天日期/场次/时长；只改已有元素位置，不重建曲线，不新增 BlurEffect。
+    /// 开场描绘期间准星不出现（_weekLineIntro 非空即拦住），描绘结束后圆点停在最后一天、准星接管。
     /// 开场动画（每次进入首页播一次）：线与光晕 1000ms 从左往右描出，行走圆点带着
     /// 数值气泡沿同一几何走，面积从 35% 处淡入，7 个圆点依次弹出，数字标签末尾淡入。
-    /// 减弱动态开时全部跳过、一次画到终态；中途重建（数据刷新/尺寸变化）不再重播。
+    /// 减弱动态开时全部跳过、一次画到终态；已起播的开场被重建打断后不再重播。
     /// 画法照搬 ConnectionOverlay.DrawSpark（StreamGeometry + Freeze）。</summary>
     private void DrawWeekLine(Point[] pts, double plotTop, double baselineY, Color accent, Color glow,
                               DayStat[] week, IReadOnlyList<TextBlock> countLabels)
@@ -414,6 +568,11 @@ public partial class MainWindow
         for (int i = 0; i < pts.Length; i++)
             clamped[i] = new Point(pts[i].X, Math.Clamp(pts[i].Y, plotTop, baselineY));
         pts = clamped;
+        // W15：准星吸附用——记下本次曲线的点位/数据与绘图区上下界（重建时 RefreshHomeStats 先清引用）。
+        _weekLinePts = pts;
+        _weekLineWeek = week;
+        _weekLinePlotTop = plotTop;
+        _weekLineBaselineY = baselineY;
 
         var lineGeo = new StreamGeometry();
         var fillGeo = new StreamGeometry();
@@ -491,16 +650,75 @@ public partial class MainWindow
             dots.Add(dot);
         }
 
+        // 准星（W15）：垂直虚线 + 发光圆点 + 顶部等宽胶囊，初始隐藏，鼠标移动时吸附到最近数据点。
+        // 与开场描绘共用同一条线色（accent/glow），虚线用 AccentGlow token 跟随主题，
+        // 胶囊沿用开场气泡的深底白字（深/浅主题下都看得清）；不新增 BlurEffect。
+        var crossLine = new System.Windows.Shapes.Line
+        {
+            StrokeThickness = 1,
+            StrokeDashArray = new DoubleCollection { 4, 3 },
+            Opacity = 0.8,
+            Visibility = Visibility.Collapsed,
+            IsHitTestVisible = false,
+        };
+        crossLine.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty, "AccentGlow");
+        var crossHalo = new System.Windows.Shapes.Ellipse
+        {
+            Width = 18, Height = 18,
+            Fill = new SolidColorBrush(Color.FromArgb(0x40, accent.R, accent.G, accent.B)),
+            Visibility = Visibility.Collapsed,
+            IsHitTestVisible = false,
+        };
+        var crossDot = new System.Windows.Shapes.Ellipse
+        {
+            Width = 11, Height = 11, Fill = Brushes.White,
+            Stroke = new SolidColorBrush(glow), StrokeThickness = 2,
+            Visibility = Visibility.Collapsed,
+            IsHitTestVisible = false,
+        };
+        var crossCapsuleText = new TextBlock
+        {
+            FontSize = Typography.Size11, FontWeight = FontWeights.SemiBold,
+            Foreground = Brushes.White,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var crossNumFont = TryFindResource("NumberFont") as FontFamily;
+        if (crossNumFont is not null) crossCapsuleText.FontFamily = crossNumFont;
+        var crossCapsule = new Border
+        {
+            Height = 20, CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(8, 0, 8, 0),
+            Background = new SolidColorBrush(Color.FromArgb(0xF2, 0x12, 0x12, 0x1A)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(0x4D, 0xFF, 0xFF, 0xFF)),
+            BorderThickness = new Thickness(1),
+            Visibility = Visibility.Collapsed,
+            IsHitTestVisible = false,
+            Child = crossCapsuleText,
+        };
+        CvWeekLine.Children.Add(crossLine);
+        CvWeekLine.Children.Add(crossHalo);
+        CvWeekLine.Children.Add(crossDot);
+        CvWeekLine.Children.Add(crossCapsule);
+        _weekCrossLine = crossLine;
+        _weekCrossHalo = crossHalo;
+        _weekCrossDot = crossDot;
+        _weekCrossCapsule = crossCapsule;
+        _weekCrossCapsuleText = crossCapsuleText;
+
         // 开场动画：每次进入首页播一次（进首页时重置标志，见 EnterHomeStats）。
-        // 数据刷新/尺寸变化重建不再重播；减弱动态开时直接显示终态；画布不可见时不消耗这一次。
+        // 已起播的开场被重建打断后不再重播；尚在等待起播时被打断不消耗本次开场，下次重建还能播（R1）。
+        // 减弱动态开时直接显示终态；画布不可见时不消耗这一次。
         PathGeometry flatGeo = lineGeo.GetFlattenedPathGeometry();
         (double totalLen, double[] pointFracs) = MeasureWeekLine(flatGeo, pts);
-        // 只在真正开播的分支里置标志：减弱动态开、画布不可见、画布还没量出尺寸时不置标志，
-        // 否则本次进首页的开场会被白白消耗掉（之后 SizeChanged 重画时还能播）。
+        // R1：这里只决定“是否建开场”，不置标志——减弱动态开、画布不可见、画布还没量出尺寸时
+        // 直接返回，本次开场不被消耗（之后 SizeChanged 重画时还能播）；标志在真正 Begin 时才置位。
         bool playIntro = !_weekLineIntroPlayedThisVisit && MotionGate.AnimationsEnabled
                          && CvWeekLine.IsVisible && totalLen >= 1;
         if (!playIntro) return;
-        _weekLineIntroPlayedThisVisit = true;
+        // R1：标志不在这里置位——开场要等 200ms 尾巴 + 数满 2 帧才 Begin，
+        // 在这里置位会被等待窗口内的 RefreshHomeStats 永久消耗掉。
+        // 置位点在 BeginWeekLineIntroWhenPresented 里 sb.Begin() 真正执行的那一刻。
 
         // 柔和缓动：直接复用 MotionGate.EaseOut()（CubicEase EaseInOut，方法名未改）；
         // 不另造缓动，MotionGate 没就位时它回落为旧值也不影响编译。
@@ -648,6 +866,8 @@ public partial class MainWindow
             if (ReferenceEquals(_weekLineIntro, sb)) _weekLineIntro = null;
             ClearWeekIntroState();
         };
+        // R1：新开场尚未 Begin（等待中被 Stop 不消耗标志，见 StopWeekLineIntro）。
+        _weekLineIntroBegun = false;
         _weekLineIntro = sb;
         BeginWeekLineIntroWhenPresented(sb);
     }
@@ -690,7 +910,16 @@ public partial class MainWindow
                 return;
             }
             Cleanup();
-            if (_weekIntroLine is null || CvWeekLine is null || !CvWeekLine.IsVisible) return;
+            // R1 附带：2 帧数满后画布已空/不可见，既不 Begin 也不留残留——
+            // 走 StopWeekLineIntro 收尾（置终态、清引用、标志保持 false），本次开场不被静默吞掉。
+            if (_weekIntroLine is null || CvWeekLine is null || !CvWeekLine.IsVisible)
+            {
+                StopWeekLineIntro();
+                return;
+            }
+            // R1：标志在 sb.Begin() 真正执行的那一刻才置位。
+            _weekLineIntroPlayedThisVisit = true;
+            _weekLineIntroBegun = true;
             sb.Begin();
         };
         timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(WeekLineIntroStaggerTailMs) };

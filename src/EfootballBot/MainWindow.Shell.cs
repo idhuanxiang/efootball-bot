@@ -163,6 +163,18 @@ public partial class MainWindow
     }
 
     /// <summary>
+    /// W12：按 Tag 把一个左栏按钮的高亮同步到模板的 VSM ActiveStates 组。
+    /// Tag 是唯一状态来源（"Active" → Active，其余 → Inactive）。减弱动态开时
+    /// ReducedMotionVSM 会把 useTransitions 强制为 false，高亮直接落终值、不播过渡。
+    /// 模板尚未应用时 GoToState 静默返回 false，不抛错；Loaded 的 NavigateTo 会再同步一次。
+    /// </summary>
+    private static void SyncRailHighlight(FrameworkElement? el)
+    {
+        if (el is null) return;
+        VisualStateManager.GoToState(el, el.Tag as string == "Active" ? "Active" : "Inactive", true);
+    }
+
+    /// <summary>
     /// 切页：一次调用把一级分区、中栏面板、左栏三级页签、右栏布局、左栏高亮全部落到目标状态。
     /// 数据来自 <see cref="_routes"/>，本方法不含任何「具体某个页面」的 if。
     /// </summary>
@@ -246,6 +258,19 @@ public partial class MainWindow
 
         // 模块胶囊：只有正在看游戏模块时才亮（模板要求 IsChecked && Tag==Active）
         RbIntl.Tag = mode == NavMode.Game ? "Active" : null;
+
+        // W12：左栏高亮同步到 VSM ActiveStates（ModuleRadio / NavToolBtn 的高亮淡入已改走
+        // VSM，Trigger 的 Enter/ExitActions 已删）。同步点必须在全部 Tag 写完之后、OnEnter
+        // 之前，绝不能放进上面那个循环体内——紧接着的设置 / 开发者两行会覆盖循环里 BtnSettings 的 Tag，
+        // 先 GoToState 再改 Tag 会让高亮错一位。构造期 NavigateTo(Home) 时模板尚未应用，
+        // GoToState 会静默丢失，但 Loaded 里必再走一次 NavigateTo，状态重新落定。
+        // 将来新增 Tag 写入点，必须在这里补一调 SyncRailHighlight，否则高亮 stale。
+        // 8 个 RailButton 由路由表派生（新路由自动带上），另补路由表外的 BtnDevTools 与 RbIntl。
+        foreach (var r in routes.Values)
+            if (r.RailButton is not null)
+                SyncRailHighlight(r.RailButton);
+        SyncRailHighlight(BtnDevTools);
+        SyncRailHighlight(RbIntl);
 
         // ---------- 进入本页的一次性刷新（轻量同步部分：可见性 / 页签切换） ----------
         // ShowSection 的内层淡入在导航期间跳过（见 _suppressSectionFade）：外层切页淡入已覆盖整个面板，内层再淡入一次是重复动画，还会与交错抢 UI 线程、加重顿挫。
