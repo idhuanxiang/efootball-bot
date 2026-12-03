@@ -12,6 +12,14 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# M3: 宿主接线用。chrono 只为本地时区日期（每日统计的日期键与日志时间戳）；
+# v2-bot / v2-core 为引擎、场景注册表与配置/每日统计。
+chrono = "0.4"
+v2-bot = { path = "../crates/v2-bot" }
+v2-core = { path = "../crates/v2-core" }
+# Windows 真机循环用：v2-vision（Capturer/Vision）、v2-input（手柄共享内存）。
+v2-vision = { path = "../crates/v2-vision" }
+v2-input = { path = "../crates/v2-input" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 window-vibrancy = "0.5"

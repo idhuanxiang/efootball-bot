@@ -1,6 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod bot_host;
+
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use bot_host::BotHost;
 
 #[cfg(target_os = "windows")]
 use tauri::Manager;
@@ -30,6 +34,7 @@ fn apply_windows_vibrancy(window: &tauri::WebviewWindow) {
 
 fn main() {
     tauri::Builder::default()
+        .manage(BotHost::new())
         .setup(|_app| {
             #[cfg(target_os = "windows")]
             if let Some(window) = _app.get_webview_window("main") {
@@ -38,7 +43,22 @@ fn main() {
             // Linux/macOS: nothing to do — plain window, no error.
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![ping])
+        .invoke_handler(tauri::generate_handler![
+            ping,
+            bot_host::list_modules,
+            bot_host::bot_start,
+            bot_host::bot_stop,
+            bot_host::bot_pause,
+            bot_host::bot_resume,
+            bot_host::bot_step_once,
+            bot_host::bot_switch_scenario,
+            bot_host::bot_status,
+            bot_host::get_daily_stats,
+            bot_host::get_config,
+            bot_host::set_config,
+            bot_host::get_logs,
+            bot_host::net_status
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

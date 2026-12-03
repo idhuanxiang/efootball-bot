@@ -1472,6 +1472,11 @@ impl Scenario for StudScenario {
         *self = Self::new(training);
     }
 
+    // M2 遗留边信道：委托给固有方法（`Self::…` 调固有方法，避免递归）。
+    fn should_stop(&self) -> bool {
+        Self::should_stop(self)
+    }
+
     fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
         if let Some(a) = self.seq.next() {
             return a;

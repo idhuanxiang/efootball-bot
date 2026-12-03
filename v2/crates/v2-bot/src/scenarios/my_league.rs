@@ -1099,6 +1099,28 @@ impl Scenario for MyLeagueScenario {
         }
     }
 
+    // M2 遗留边信道：委托给固有方法（`Self::…` 调固有方法，避免递归）。
+    fn should_stop(&self) -> bool {
+        Self::should_stop(self)
+    }
+
+    fn take_restart_request(&mut self) -> bool {
+        Self::take_restart_request(self)
+    }
+
+    fn on_restarted(&mut self, success: bool) {
+        Self::on_restarted(self, success);
+    }
+
+    fn check_match_stop(
+        &mut self,
+        matches_done: i32,
+        key_matches_done: i32,
+        cfg: &AppConfig,
+    ) -> bool {
+        Self::check_match_stop(self, matches_done, key_matches_done, cfg)
+    }
+
     fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
         // 待发动作队列先排空（多键序列一拍发一个）。
         if let Some(a) = self.seq.next() {

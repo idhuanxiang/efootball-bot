@@ -457,6 +457,20 @@ impl Scenario for AiLadderScenario {
         *self = Self::new();
     }
 
+    // M2 遗留边信道：委托给固有方法（`Self::…` 调固有方法，避免递归）。
+    fn should_stop(&self) -> bool {
+        Self::should_stop(self)
+    }
+
+    fn check_match_stop(
+        &mut self,
+        matches_done: i32,
+        _key_matches_done: i32,
+        cfg: &AppConfig,
+    ) -> bool {
+        Self::check_match_stop(self, matches_done, cfg)
+    }
+
     fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
         if let Some(a) = self.seq.next() {
             return a;

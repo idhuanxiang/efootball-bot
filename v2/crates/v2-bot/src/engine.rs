@@ -112,7 +112,21 @@ const RECONNECT_PENDING_WAIT_MS: u64 = 1200;
 /// 主循环一轮的默认延时（C# 主循环场景返回后的 `300ms` 档）。
 pub const DEFAULT_TICK_DELAY_MS: u64 = 300;
 
-/// 挂机引擎：配置 + 三个大脑 + 已注册场景 + 热键/暂停/记账状态。
+/// `poll_side_channels` 的结果：宿主按它记日志/更新状态。
+/// 引擎本身只做状态变迁（停机/切场景/重启回调），日志归宿主，
+/// 这样引擎保持纯决策、可离线单测。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SideChannelOutcome {
+    /// 当前场景请求停机（引擎已置 `stopped = true`）。
+    pub stop_requested: bool,
+    /// 接力成功切换到的场景 id。
+    pub handoff_switched: Option<String>,
+    /// 接力目标不在注册表里（引擎未切换，宿主记错误）。
+    pub handoff_unknown: Option<String>,
+    /// 当前场景请求重启游戏（引擎已按“失败”回调 `on_restarted(false)`；
+    /// 真重启是 Windows 进程操作，v2 尚未接入，宿主据此记 `last_error`）。
+    pub restart_requested: bool,
+}
 pub struct BotEngine {
     cfg: AppConfig,
     popup: PopupBrain,
@@ -278,10 +292,20 @@ impl BotEngine {
     // ---- 场次记账（只在引擎里做）----
 
     /// 一场比赛完成（由 `MatchBrain` 的完赛信号调用，场景不直接改计数）。
+    /// 随后调当前场景的 `check_match_stop` 做场次停止判定：
+    /// 总场次 / 关键场次任一达标，引擎直接停机（与下一轮
+    /// `poll_side_channels` 读 `should_stop` 是同一结果，只是更早一拍）。
     pub fn note_match_done(&mut self, key_match: bool) {
         self.matches_done += 1;
         if key_match {
             self.key_matches += 1;
+        }
+        if let Some(i) = self.active {
+            let (m, k) = (self.matches_done as i32, self.key_matches as i32);
+            let cfg = self.cfg.clone();
+            if self.scenarios[i].check_match_stop(m, k, &cfg) {
+                self.stopped = true;
+            }
         }
     }
 
@@ -306,6 +330,46 @@ impl BotEngine {
     #[must_use]
     pub const fn skipped_matches(&self) -> u32 {
         self.skipped_matches
+    }
+
+    // ---- M2 遗留边信道（M3 接线）----
+
+    /// 每轮 `run_step` 后由宿主调一次：读当前场景的边信道钩子并应用。
+    ///
+    /// 顺序：停机优先（`should_stop` 为真 → `stopped = true`，不再切场景
+    /// 或处理重启）；接力（`take_handoff` 有值 → `set_active` 切场景，
+    /// 找不到 id 则只报 `handoff_unknown`，不崩）；重启请求
+    /// （`take_restart_request` 为真 → 直接回调 `on_restarted(false)`，
+    /// 因为真重启是 Windows 进程操作、v2 尚未接入，绝不假装重启成功；
+    /// 回调作用在发出请求的原场景上，即使本轮同时发生了接力切换）。
+    /// 不改 `tick` / `run_step` 的既有派发顺序。
+    #[must_use]
+    pub fn poll_side_channels(&mut self) -> SideChannelOutcome {
+        let mut out = SideChannelOutcome::default();
+        let Some(i) = self.active else {
+            return out;
+        };
+        // 三个信号一次性读出来（take_* 会消费），再应用，避免借用冲突。
+        let stop = self.scenarios[i].should_stop();
+        let handoff = self.scenarios[i].take_handoff();
+        let restart = self.scenarios[i].take_restart_request();
+        if stop {
+            self.stopped = true;
+            out.stop_requested = true;
+            return out;
+        }
+        if let Some(target) = handoff {
+            if self.set_active(&target) {
+                out.handoff_switched = Some(target);
+            } else {
+                out.handoff_unknown = Some(target);
+            }
+        }
+        if restart {
+            out.restart_requested = true;
+            self.scenarios[i].on_restarted(false);
+        }
+        out
     }
 
     // ---- 纯决策：派发 ----

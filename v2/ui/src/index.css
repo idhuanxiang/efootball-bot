@@ -13,6 +13,12 @@
   --text-secondary: #a1a1aa;
   --text-muted: #71717a;
   --border: rgba(255, 255, 255, 0.08);
+  /*
+   * M3 Mica 修复：卡片用半透明 --card-glass（由各主题 --card 混 58% 透明），
+   * 配合透明 body 让 Windows 的 Mica/Acrylic 底纹透出来；backdrop-filter
+   * 再补一层毛玻璃。color-mix 在使用时才解析 var(--card)，各主题自动生效。
+   */
+  --card-glass: color-mix(in srgb, var(--card) 58%, transparent);
 }
 
 html[data-theme="obsidian"] {
@@ -99,9 +105,23 @@ body,
   height: 100%;
 }
 
+/*
+ * M3 Mica 修复（M0 遗留）：body 原先用主题 --bg 实色，会盖住 Windows 上
+ * 的 Mica 底纹。改成：只有在 Tauri 内运行时（main.tsx 给 <html> 加
+ * in-tauri）html/body 才透明；纯浏览器打开时仍用 --bg 实色兜底，
+ * 避免白底。tauri.conf.json 的窗口已是 transparent: true。
+ */
+html {
+  background: var(--bg);
+}
+
+html.in-tauri {
+  background: transparent;
+}
+
 body {
   margin: 0;
-  background: var(--bg);
+  background: transparent;
   color: var(--text-primary);
   font-family:
     ui-sans-serif,
@@ -112,6 +132,10 @@ body {
     "Microsoft YaHei",
     sans-serif;
   transition: background 0.2s ease;
+}
+
+html:not(.in-tauri) body {
+  background: var(--bg);
 }
 
 /*
