@@ -42,7 +42,7 @@ public static class PadProxyAssets
         try
         {
             var fi = new FileInfo(path);
-            if (!fi.Exists || fi.Length == 0 || fi.Length > 512 * 1024) return false;
+            if (!fi.Exists || fi.Length == 0 || fi.Length > 2 * 1024 * 1024) return false;
             byte[] bytes = File.ReadAllBytes(path);
             return bytes.AsSpan().IndexOf(OwnDllMarker) >= 0;
         }

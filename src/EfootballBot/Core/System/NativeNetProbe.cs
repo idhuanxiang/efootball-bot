@@ -57,15 +57,46 @@ public static unsafe class NativeNetProbe
             foreach (string candidate in CandidatePaths())
             {
                 if (!File.Exists(candidate)) continue;
-                if (!NativeLibrary.TryLoad(candidate, out nint lib)) continue;
-                if (NativeLibrary.TryGetExport(lib, "efootball_parse_udp_packet", out nint pParse))
-                    _parseUdp = Marshal.GetDelegateForFunctionPointer<ParseUdpFn>(pParse);
-                if (NativeLibrary.TryGetExport(lib, "efootball_compute_jitter", out nint pJitter))
-                    _computeJitter = Marshal.GetDelegateForFunctionPointer<IntSliceFn>(pJitter);
-                if (NativeLibrary.TryGetExport(lib, "efootball_compute_p95", out nint pP95))
-                    _computeP95 = Marshal.GetDelegateForFunctionPointer<IntSliceFn>(pP95);
-                if (_parseUdp is not null) break;
+                if (TryLoadLib(candidate)) return;
             }
+            if (TryExtractEmbeddedNetProbe() is { } extracted && File.Exists(extracted))
+                TryLoadLib(extracted);
+        }
+    }
+
+    private static bool TryLoadLib(string path)
+    {
+        if (!NativeLibrary.TryLoad(path, out nint lib)) return false;
+        if (NativeLibrary.TryGetExport(lib, "efootball_parse_udp_packet", out nint pParse))
+            _parseUdp = Marshal.GetDelegateForFunctionPointer<ParseUdpFn>(pParse);
+        if (NativeLibrary.TryGetExport(lib, "efootball_compute_jitter", out nint pJitter))
+            _computeJitter = Marshal.GetDelegateForFunctionPointer<IntSliceFn>(pJitter);
+        if (NativeLibrary.TryGetExport(lib, "efootball_compute_p95", out nint pP95))
+            _computeP95 = Marshal.GetDelegateForFunctionPointer<IntSliceFn>(pP95);
+        return _parseUdp is not null;
+    }
+
+    private static string? TryExtractEmbeddedNetProbe()
+    {
+        try
+        {
+            using var stream = typeof(NativeNetProbe).Assembly
+                .GetManifestResourceStream("EfootballBot.Native.efootball_net.dll");
+            if (stream is null) return null;
+            string dir = Path.Combine(AppPaths.DataDir, "native");
+            Directory.CreateDirectory(dir);
+            string dest = Path.Combine(dir, "efootball_net.dll");
+            if (File.Exists(dest) && new FileInfo(dest).Length == stream.Length)
+                return dest;
+            string tmp = dest + ".tmp";
+            using (var fs = File.Create(tmp))
+                stream.CopyTo(fs);
+            File.Move(tmp, dest, overwrite: true);
+            return dest;
+        }
+        catch
+        {
+            return null;
         }
     }
 
@@ -86,6 +117,7 @@ public static unsafe class NativeNetProbe
 
     public static bool TryParseUdp(ReadOnlySpan<byte> frame, out ParsedUdpPacket pkt)
     {
+        pkt = default;
         EnsureLoaded();
         if (_parseUdp is { } fn && !frame.IsEmpty)
         {
@@ -158,7 +190,7 @@ public static unsafe class NativeNetProbe
             && udp[4] == 0x21 && udp[5] == 0x12 && udp[6] == 0xA4 && udp[7] == 0x42)
         {
             ushort msgType = (ushort)((udp[0] << 8) | udp[1]);
-            if (msgType == 0x0001) pkt.StunKind = 1;
+            if (msgType is 0x0001 or 0x0003) pkt.StunKind = 1;
             else if (msgType == 0x0101) pkt.StunKind = 2;
             if (pkt.StunKind != 0)
             {

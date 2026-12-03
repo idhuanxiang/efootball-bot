@@ -1,11 +1,11 @@
 //! `xinput_proxy` — Rust 版虚拟手柄「进程内代理」DLL（兼容 `tools/xinput-proxy/pad_shared.h` ABI v1）。
-//! 与 `xinput1_3.def` / `xinput1_4.def` 导出序号完全一致；零第三方 crate 依赖，仅链接 `kernel32.dll`。
+//! 与 `xinput1_3.def` / `xinput1_4.def` 导出序号完全一致；零第三方 crate 依赖。
 
 #![allow(non_snake_case, non_camel_case_types, static_mut_refs)]
 
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{fence, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicI32, AtomicIsize, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 pub const PAD_SHM_NAME_UTF16: &[u16] = &[
     b'L' as u16, b'o' as u16, b'c' as u16, b'a' as u16, b'l' as u16, b'\\' as u16,
@@ -20,6 +20,10 @@ pub const PAD_FLAG_ACTIVE: u32 = 0x0001;
 pub const PAD_FLAG_PANIC: u32 = 0x0004;
 pub const PAD_TARGET_GLOBAL: u32 = 0x0001;
 pub const PAD_HEARTBEAT_TIMEOUT_MS: u64 = 1500;
+
+/// 供 `PadProxyAssets.IsOwnProxyDll` 识别自有代理 DLL 的 ASCII 字面量标记。
+#[used]
+static OWN_DLL_MARKER: [u8; 17] = *b"xinput_proxy.ini\0";
 
 const ERROR_SUCCESS: u32 = 0;
 const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
@@ -118,6 +122,19 @@ pub struct GUID {
     pub Data4: [u8; 8],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SYSTEMTIME {
+    wYear: u16,
+    wMonth: u16,
+    wDayOfWeek: u16,
+    wDay: u16,
+    wHour: u16,
+    wMinute: u16,
+    wSecond: u16,
+    wMilliseconds: u16,
+}
+
 type PfnGetState = unsafe extern "system" fn(u32, *mut XINPUT_STATE) -> u32;
 type PfnSetState = unsafe extern "system" fn(u32, *mut XINPUT_VIBRATION) -> u32;
 type PfnGetCaps = unsafe extern "system" fn(u32, u32, *mut XINPUT_CAPABILITIES) -> u32;
@@ -127,16 +144,22 @@ type PfnGetKeystroke = unsafe extern "system" fn(u32, u32, *mut XINPUT_KEYSTROKE
 type PfnGetGuids = unsafe extern "system" fn(u32, *mut GUID, *mut GUID) -> u32;
 type PfnGetAudioIds = unsafe extern "system" fn(u32, *mut u16, *mut u32, *mut u16, *mut u32) -> u32;
 type PfnRtlCapture = unsafe extern "system" fn(u32, u32, *mut *mut c_void, *mut u32) -> u16;
+type PfnThreadStart = unsafe extern "system" fn(*mut c_void) -> u32;
 
 const MAX_PATH: usize = 260;
 const INVALID_HANDLE_VALUE: isize = -1;
 const PAGE_READWRITE: u32 = 0x04;
+const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const FILE_SHARE_READ: u32 = 0x0000_0001;
+const FILE_SHARE_WRITE: u32 = 0x0000_0002;
 const OPEN_EXISTING: u32 = 3;
+const OPEN_ALWAYS: u32 = 4;
+const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 const FILE_BEGIN: u32 = 0;
+const FILE_END: u32 = 2;
 const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
 const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
@@ -168,6 +191,12 @@ extern "system" {
     fn GetPrivateProfileIntW(lpAppName: *const u16, lpKeyName: *const u16, nDefault: i32, lpFileName: *const u16) -> u32;
     fn GetTickCount64() -> u64;
     fn GetCurrentProcessId() -> u32;
+    fn GetCurrentProcess() -> isize;
+    fn VirtualProtect(lpAddress: *mut c_void, dwSize: usize, flNewProtect: u32, lpflOldProtect: *mut u32) -> i32;
+    fn FlushInstructionCache(hProcess: isize, lpBaseAddress: *const c_void, dwSize: usize) -> i32;
+    fn CreateThread(lpThreadAttributes: *const c_void, dwStackSize: usize, lpStartAddress: PfnThreadStart, lpParameter: *mut c_void, dwCreationFlags: u32, lpThreadId: *mut u32) -> isize;
+    fn GetLocalTime(lpSystemTime: *mut SYSTEMTIME);
+    fn WideCharToMultiByte(codePage: u32, dwFlags: u32, lpWideCharStr: *const u16, cchWideChar: i32, lpMultiByteStr: *mut u8, cbMultiByte: i32, lpDefaultChar: *const u8, lpUsedDefaultChar: *mut i32) -> i32;
     fn Sleep(dwMilliseconds: u32);
 }
 
@@ -176,21 +205,26 @@ static PACKET_SEQ: AtomicI32 = AtomicI32::new(0);
 static USER_ENABLED: AtomicI32 = AtomicI32::new(1);
 static SHM_RETRY_BUSY: AtomicI32 = AtomicI32::new(0);
 static LAST_SHM_RETRY: AtomicU64 = AtomicU64::new(0);
+static LAST_SCOPE_LOG: AtomicU64 = AtomicU64::new(0);
+static WATCHDOG_STOP: AtomicI32 = AtomicI32::new(0);
+static WATCHDOG_THREAD: AtomicIsize = AtomicIsize::new(0);
+static SHM_HANDLE: AtomicIsize = AtomicIsize::new(0);
+static SHM_PTR: AtomicPtr<PadSharedV1> = AtomicPtr::new(null_mut());
 
 static mut SELF_MODULE: *mut c_void = null_mut();
 static mut CAPTURE_FN: Option<PfnRtlCapture> = None;
 static mut DLL_DIR: [u16; MAX_PATH] = [0; MAX_PATH];
 static mut DLL_DIR_LEN: usize = 0;
 static mut INI_PATH: [u16; MAX_PATH] = [0; MAX_PATH];
+static mut LOG_PATH: [u16; MAX_PATH] = [0; MAX_PATH];
 static mut TARGETS: [[u16; 64]; 8] = [[0; 64]; 8];
 static mut TARGET_COUNT: usize = 0;
 static mut WHITELISTED: bool = false;
 static mut PROXY_ENABLED: bool = true;
+static mut LOG_ENABLED: bool = true;
+static mut COUNTER_HOOK: bool = true;
 static mut CALLER_SCOPE: bool = true;
 static mut HEARTBEAT_TIMEOUT: u64 = PAD_HEARTBEAT_TIMEOUT_MS;
-
-static mut SHM_HANDLE: isize = 0;
-static mut SHM_PTR: *mut PadSharedV1 = null_mut();
 
 static mut REAL_GET_STATE: Option<PfnGetState> = None;
 static mut REAL_GET_STATE_EX: Option<PfnGetState> = None;
@@ -225,6 +259,53 @@ fn eq_ignore_ascii_case_u16(a: &[u16], b: &[u16]) -> bool {
         let ly = if y <= 0x7F { (y as u8).to_ascii_lowercase() as u16 } else { y };
         lx == ly
     })
+}
+
+fn u16_slice_to_utf8(src: &[u16], buf: &mut [u8]) -> usize {
+    if src.is_empty() || buf.is_empty() {
+        return 0;
+    }
+    let n = unsafe {
+        WideCharToMultiByte(
+            65001,
+            0,
+            src.as_ptr(),
+            src.len() as i32,
+            buf.as_mut_ptr(),
+            buf.len() as i32,
+            null(),
+            null_mut(),
+        )
+    };
+    if n > 0 { n as usize } else { 0 }
+}
+
+unsafe fn log_utf8(msg: &str) {
+    if !LOG_ENABLED || LOG_PATH[0] == 0 {
+        return;
+    }
+    let f = CreateFileW(
+        LOG_PATH.as_ptr(),
+        GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        null(),
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        0,
+    );
+    if f == INVALID_HANDLE_VALUE || f == 0 {
+        return;
+    }
+    SetFilePointer(f, 0, null_mut(), FILE_END);
+    let mut st = SYSTEMTIME::default();
+    GetLocalTime(&mut st);
+    let line = format!(
+        "[{:04}-{:02}-{:02} {:02}:{:02}:{:02}] {}\r\n",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, msg
+    );
+    let mut wrote = 0u32;
+    WriteFile(f, line.as_ptr(), line.len() as u32, &mut wrote, null_mut());
+    CloseHandle(f);
 }
 
 pub fn strip_utf8_bom_slice(data: &[u8]) -> Option<&[u8]> {
@@ -298,10 +379,16 @@ unsafe fn normalize_ini(ini_path: *const u16) {
             let mut buf = vec![0u8; rest.max(1)];
             let mut got = 0u32;
             SetFilePointer(f, 3, null_mut(), FILE_BEGIN);
-            if rest == 0 || (ReadFile(f, buf.as_mut_ptr(), rest as u32, &mut got, null_mut()) != 0 && got as usize == rest) {
+            if rest == 0
+                || (ReadFile(f, buf.as_mut_ptr(), rest as u32, &mut got, null_mut()) != 0
+                    && got as usize == rest)
+            {
                 SetFilePointer(f, 0, null_mut(), FILE_BEGIN);
                 let mut wrote = 0u32;
-                if rest == 0 || (WriteFile(f, buf.as_ptr(), got, &mut wrote, null_mut()) != 0 && wrote == got) {
+                if rest == 0
+                    || (WriteFile(f, buf.as_ptr(), got, &mut wrote, null_mut()) != 0
+                        && wrote == got)
+                {
                     SetFilePointer(f, got as i32, null_mut(), FILE_BEGIN);
                     SetEndOfFile(f);
                 }
@@ -312,6 +399,7 @@ unsafe fn normalize_ini(ini_path: *const u16) {
 }
 
 unsafe fn open_shared() {
+    let mut created_empty = false;
     let mut h = OpenFileMappingW(FILE_MAP_ALL_ACCESS, 0, PAD_SHM_NAME_UTF16.as_ptr());
     if h == 0 {
         h = CreateFileMappingW(
@@ -322,16 +410,75 @@ unsafe fn open_shared() {
             std::mem::size_of::<PadSharedV1>() as u32,
             PAD_SHM_NAME_UTF16.as_ptr(),
         );
+        created_empty = h != 0;
     }
     if h != 0 {
         let p = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, std::mem::size_of::<PadSharedV1>());
         if !p.is_null() {
-            SHM_HANDLE = h;
-            SHM_PTR = p as *mut PadSharedV1;
+            SHM_HANDLE.store(h, Ordering::Release);
+            SHM_PTR.store(p as *mut PadSharedV1, Ordering::Release);
+            if created_empty {
+                log_utf8("共享内存不存在，已自建空映射（Worker 未启动）");
+            }
         } else {
             CloseHandle(h);
         }
     }
+}
+
+unsafe fn patch_jmp(at: *mut c_void, to: *const c_void) {
+    let mut old = 0u32;
+    if VirtualProtect(at, 8, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+        return;
+    }
+    let slot = at as *mut AtomicU64;
+    let rel = ((to as isize) - ((at as isize) + 5)) as i32;
+    for _ in 0..4 {
+        let cur = (*slot).load(Ordering::Acquire);
+        let mut bytes = cur.to_ne_bytes();
+        bytes[0] = 0xE9;
+        bytes[1..5].copy_from_slice(&rel.to_ne_bytes());
+        let next = u64::from_ne_bytes(bytes);
+        if (*slot).compare_exchange(cur, next, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            break;
+        }
+    }
+    VirtualProtect(at, 8, old, &mut old);
+    FlushInstructionCache(GetCurrentProcess(), at, 8);
+}
+
+unsafe extern "system" fn filter_get_state_hook(idx: u32, st: *mut XINPUT_STATE) -> u32 {
+    filter_get_state(idx, st, false)
+}
+
+unsafe fn ensure_own_hook() {
+    if !COUNTER_HOOK {
+        return;
+    }
+    let p = XInputGetState as *mut u8;
+    if *p != 0xE9 {
+        return;
+    }
+    let mut rel_bytes = [0u8; 4];
+    std::ptr::copy_nonoverlapping(p.add(1), rel_bytes.as_mut_ptr(), 4);
+    let rel = i32::from_ne_bytes(rel_bytes);
+    let target = p.offset(5 + rel as isize) as *const c_void;
+    if target == (filter_get_state_hook as *const c_void) {
+        return;
+    }
+    patch_jmp(p as *mut c_void, filter_get_state_hook as *const c_void);
+    log_utf8(&format!("反 hook：XInputGetState 被改写为 {:p}，已指回本代理", target));
+}
+
+unsafe extern "system" fn hook_watchdog(_unused: *mut c_void) -> u32 {
+    while WATCHDOG_STOP.load(Ordering::Acquire) == 0 {
+        Sleep(1000);
+        if WATCHDOG_STOP.load(Ordering::Acquire) != 0 {
+            break;
+        }
+        ensure_own_hook();
+    }
+    0
 }
 
 unsafe fn init_once() {
@@ -372,7 +519,9 @@ unsafe fn init_once() {
     };
 
     let ini_name = wide_lit::<20>(b"xinput_proxy.ini");
+    let log_name = wide_lit::<20>(b"xinput_proxy.log");
     build_path(&DLL_DIR, DLL_DIR_LEN, &ini_name, &mut INI_PATH);
+    build_path(&DLL_DIR, DLL_DIR_LEN, &log_name, &mut LOG_PATH);
     normalize_ini(INI_PATH.as_ptr());
 
     let sec = wide_lit::<8>(b"proxy");
@@ -382,12 +531,34 @@ unsafe fn init_once() {
     GetPrivateProfileStringW(sec.as_ptr(), k_tp.as_ptr(), def_tp.as_ptr(), tmp.as_mut_ptr(), 512, INI_PATH.as_ptr());
     TARGET_COUNT = parse_targets_list(&tmp, &mut TARGETS);
 
+    let k_id = wide_lit::<12>(b"TargetId");
+    let k_log = wide_lit::<8>(b"Log");
     let k_en = wide_lit::<8>(b"Enable");
+    let k_ch = wide_lit::<16>(b"CounterHook");
     let k_cs = wide_lit::<16>(b"CallerScope");
     let k_hb = wide_lit::<24>(b"HeartbeatTimeoutMs");
+    let k_sn = wide_lit::<16>(b"SharedName");
+
+    let target_id = GetPrivateProfileIntW(sec.as_ptr(), k_id.as_ptr(), 1, INI_PATH.as_ptr());
+    LOG_ENABLED = GetPrivateProfileIntW(sec.as_ptr(), k_log.as_ptr(), 1, INI_PATH.as_ptr()) != 0;
     PROXY_ENABLED = GetPrivateProfileIntW(sec.as_ptr(), k_en.as_ptr(), 1, INI_PATH.as_ptr()) != 0;
+    COUNTER_HOOK = GetPrivateProfileIntW(sec.as_ptr(), k_ch.as_ptr(), 1, INI_PATH.as_ptr()) != 0;
     CALLER_SCOPE = GetPrivateProfileIntW(sec.as_ptr(), k_cs.as_ptr(), 1, INI_PATH.as_ptr()) != 0;
     HEARTBEAT_TIMEOUT = GetPrivateProfileIntW(sec.as_ptr(), k_hb.as_ptr(), PAD_HEARTBEAT_TIMEOUT_MS as i32, INI_PATH.as_ptr()) as u64;
+
+    if target_id != 1 {
+        log_utf8(&format!("xinput_proxy.ini 的 TargetId={} 已废弃，已按 TargetId=1 处理", target_id));
+    }
+
+    let mut ini_shm = [0u16; 256];
+    GetPrivateProfileStringW(sec.as_ptr(), k_sn.as_ptr(), PAD_SHM_NAME_UTF16.as_ptr(), ini_shm.as_mut_ptr(), 256, INI_PATH.as_ptr());
+    let ini_shm_len = cstr16_len(&ini_shm);
+    if ini_shm_len > 0 && !eq_ignore_ascii_case_u16(&ini_shm[..ini_shm_len], &PAD_SHM_NAME_UTF16[..PAD_SHM_NAME_UTF16.len() - 1]) {
+        let mut u8buf = [0u8; 512];
+        let n = u16_slice_to_utf8(&ini_shm[..ini_shm_len], &mut u8buf);
+        let s = std::str::from_utf8(&u8buf[..n]).unwrap_or("");
+        log_utf8(&format!("ini 里的 SharedName={} 与内置名不一致，已忽略并按内置名连接", s));
+    }
 
     let mut exe_path = [0u16; MAX_PATH];
     GetModuleFileNameW(null_mut(), exe_path.as_mut_ptr(), MAX_PATH as u32);
@@ -445,6 +616,25 @@ unsafe fn init_once() {
         open_shared();
     }
 
+    let mut name_buf = [0u8; 64];
+    let nlen = u16_slice_to_utf8(self_name, &mut name_buf);
+    let self_name_str = std::str::from_utf8(&name_buf[..nlen]).unwrap_or("xinput1_3.dll");
+    log_utf8(&format!(
+        "Rust 代理({})已加载：Enable={} 白名单={} 共享内存={:p} 真身={:p}",
+        self_name_str,
+        PROXY_ENABLED as u8,
+        WHITELISTED as u8,
+        SHM_PTR.load(Ordering::Acquire),
+        real
+    ));
+
+    if PROXY_ENABLED && WHITELISTED && COUNTER_HOOK {
+        let th = CreateThread(null(), 0, hook_watchdog, null_mut(), 0, null_mut());
+        if th != 0 {
+            WATCHDOG_THREAD.store(th, Ordering::Release);
+        }
+    }
+
     INIT_STATE.store(2, Ordering::Release);
 }
 
@@ -476,8 +666,21 @@ unsafe fn caller_is_game_module() -> bool {
         if plen == 0 || plen < DLL_DIR_LEN {
             return false;
         }
-        return eq_ignore_ascii_case_u16(&path[..DLL_DIR_LEN], &DLL_DIR[..DLL_DIR_LEN])
+        let inside = eq_ignore_ascii_case_u16(&path[..DLL_DIR_LEN], &DLL_DIR[..DLL_DIR_LEN])
             && (plen == DLL_DIR_LEN || path[DLL_DIR_LEN] == b'\\' as u16);
+        if !inside {
+            let now = GetTickCount64();
+            let prev = LAST_SCOPE_LOG.load(Ordering::Relaxed);
+            if now.saturating_sub(prev) > 5000
+                && LAST_SCOPE_LOG.compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+            {
+                let mut u8buf = [0u8; 512];
+                let n = u16_slice_to_utf8(&path[..plen], &mut u8buf);
+                let s = std::str::from_utf8(&u8buf[..n]).unwrap_or("");
+                log_utf8(&format!("非游戏模块的 XInput 调用已透传（不喂合成状态）：{}", s));
+            }
+        }
+        return inside;
     }
     false
 }
@@ -502,8 +705,34 @@ pub fn validate_snapshot(snap: &PadSharedV1, now_ms: u64, timeout_ms: u64) -> bo
     true
 }
 
+/// 从未对齐 packed 共享内存读取 seqlock 快照（零未对齐原子/易失 UB）。
+pub unsafe fn read_packed_seqlock(shm: *const PadSharedV1, out: &mut PadSharedV1) -> bool {
+    if shm.is_null() {
+        return false;
+    }
+    let seq_ptr = std::ptr::addr_of!((*shm).seq);
+    for _ in 0..8 {
+        fence(Ordering::Acquire);
+        let s1 = std::ptr::read_unaligned(seq_ptr);
+        if (s1 & 1) != 0 {
+            std::hint::spin_loop();
+            continue;
+        }
+        fence(Ordering::Acquire);
+        *out = std::ptr::read_unaligned(shm);
+        fence(Ordering::Acquire);
+        let s2 = std::ptr::read_unaligned(seq_ptr);
+        if s2 == s1 {
+            return true;
+        }
+        std::hint::spin_loop();
+    }
+    false
+}
+
 unsafe fn read_snapshot(out: &mut PadSharedV1) -> bool {
-    if SHM_PTR.is_null() {
+    let mut shm = SHM_PTR.load(Ordering::Acquire);
+    if shm.is_null() {
         let now = GetTickCount64();
         let last = LAST_SHM_RETRY.load(Ordering::Relaxed);
         if now.saturating_sub(last) > 1000
@@ -513,26 +742,12 @@ unsafe fn read_snapshot(out: &mut PadSharedV1) -> bool {
             open_shared();
             SHM_RETRY_BUSY.store(0, Ordering::Release);
         }
-        if SHM_PTR.is_null() {
+        shm = SHM_PTR.load(Ordering::Acquire);
+        if shm.is_null() {
             return false;
         }
     }
-    let seq_ptr = std::ptr::addr_of!((*SHM_PTR).seq) as *const AtomicI64;
-    for _ in 0..8 {
-        let s1 = (*seq_ptr).load(Ordering::Acquire);
-        if (s1 & 1) != 0 {
-            std::hint::spin_loop();
-            continue;
-        }
-        fence(Ordering::Acquire);
-        *out = std::ptr::read_volatile(SHM_PTR);
-        fence(Ordering::Acquire);
-        if (*seq_ptr).load(Ordering::Acquire) == s1 {
-            return true;
-        }
-        std::hint::spin_loop();
-    }
-    false
+    read_packed_seqlock(shm, out)
 }
 
 unsafe fn bot_owns(idx: u32, snap: &mut PadSharedV1) -> bool {
@@ -552,15 +767,16 @@ unsafe fn bot_owns(idx: u32, snap: &mut PadSharedV1) -> bool {
 }
 
 unsafe fn note_proxy_use() {
-    if SHM_PTR.is_null() {
+    let shm = SHM_PTR.load(Ordering::Acquire);
+    if shm.is_null() {
         return;
     }
-    let seen_ptr = std::ptr::addr_of_mut!((*SHM_PTR).proxy_seen_ms);
-    let pid_ptr = std::ptr::addr_of_mut!((*SHM_PTR).proxy_pid);
-    let calls_ptr = std::ptr::addr_of!((*SHM_PTR).proxy_calls) as *const AtomicI32;
-    let flags_ptr = std::ptr::addr_of!((*SHM_PTR).proxy_flags) as *const AtomicU32;
-    std::ptr::write_volatile(seen_ptr, GetTickCount64() as i64);
-    std::ptr::write_volatile(pid_ptr, GetCurrentProcessId());
+    // 偏移 52（proxy_seen_ms）仅 4 字节对齐，必须走 write_unaligned 避免 UB；
+    // 偏移 64（proxy_calls）与 68（proxy_flags）为 4 字节对齐，走 AtomicI32/AtomicU32。
+    std::ptr::write_unaligned(std::ptr::addr_of_mut!((*shm).proxy_seen_ms), GetTickCount64() as i64);
+    std::ptr::write_unaligned(std::ptr::addr_of_mut!((*shm).proxy_pid), GetCurrentProcessId());
+    let calls_ptr = std::ptr::addr_of!((*shm).proxy_calls) as *const AtomicI32;
+    let flags_ptr = std::ptr::addr_of!((*shm).proxy_flags) as *const AtomicU32;
     (*calls_ptr).fetch_add(1, Ordering::Relaxed);
     (*flags_ptr).fetch_or(1, Ordering::Relaxed);
 }
@@ -596,7 +812,7 @@ unsafe fn filter_get_state(idx: u32, st: *mut XINPUT_STATE, is_ex: bool) -> u32 
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn ProxyOrdinal1() {}
+unsafe extern "system" fn ProxyOrdinal1() {}
 
 #[no_mangle]
 pub unsafe extern "system" fn XInputGetState(idx: u32, st: *mut XINPUT_STATE) -> u32 {
@@ -605,13 +821,13 @@ pub unsafe extern "system" fn XInputGetState(idx: u32, st: *mut XINPUT_STATE) ->
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn XInputGetStateEx(idx: u32, st: *mut XINPUT_STATE) -> u32 {
+unsafe extern "system" fn XInputGetStateEx(idx: u32, st: *mut XINPUT_STATE) -> u32 {
     init_once();
     filter_get_state(idx, st, true)
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn XInputSetState(idx: u32, vib: *mut XINPUT_VIBRATION) -> u32 {
+unsafe extern "system" fn XInputSetState(idx: u32, vib: *mut XINPUT_VIBRATION) -> u32 {
     init_once();
     let mut snap = std::mem::zeroed::<PadSharedV1>();
     if bot_owns(idx, &mut snap) {
@@ -625,7 +841,7 @@ pub unsafe extern "system" fn XInputSetState(idx: u32, vib: *mut XINPUT_VIBRATIO
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn XInputGetCapabilities(idx: u32, flags: u32, caps: *mut XINPUT_CAPABILITIES) -> u32 {
+unsafe extern "system" fn XInputGetCapabilities(idx: u32, flags: u32, caps: *mut XINPUT_CAPABILITIES) -> u32 {
     init_once();
     let mut snap = std::mem::zeroed::<PadSharedV1>();
     if !caps.is_null() && bot_owns(idx, &mut snap) {
@@ -657,7 +873,7 @@ pub unsafe extern "system" fn XInputGetCapabilities(idx: u32, flags: u32, caps: 
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn XInputEnable(enable: i32) {
+unsafe extern "system" fn XInputEnable(enable: i32) {
     init_once();
     USER_ENABLED.store(if enable != 0 { 1 } else { 0 }, Ordering::Release);
     if let Some(f) = REAL_ENABLE {
@@ -666,7 +882,7 @@ pub unsafe extern "system" fn XInputEnable(enable: i32) {
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn XInputGetBatteryInformation(idx: u32, dev_type: u8, b: *mut XINPUT_BATTERY_INFORMATION) -> u32 {
+unsafe extern "system" fn XInputGetBatteryInformation(idx: u32, dev_type: u8, b: *mut XINPUT_BATTERY_INFORMATION) -> u32 {
     init_once();
     let mut snap = std::mem::zeroed::<PadSharedV1>();
     if !b.is_null() && bot_owns(idx, &mut snap) {
@@ -682,7 +898,7 @@ pub unsafe extern "system" fn XInputGetBatteryInformation(idx: u32, dev_type: u8
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn XInputGetKeystroke(idx: u32, reserved: u32, ks: *mut XINPUT_KEYSTROKE) -> u32 {
+unsafe extern "system" fn XInputGetKeystroke(idx: u32, reserved: u32, ks: *mut XINPUT_KEYSTROKE) -> u32 {
     init_once();
     let mut snap = std::mem::zeroed::<PadSharedV1>();
     if bot_owns(idx, &mut snap) {
@@ -696,7 +912,7 @@ pub unsafe extern "system" fn XInputGetKeystroke(idx: u32, reserved: u32, ks: *m
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn XInputGetDSoundAudioDeviceGuids(idx: u32, render: *mut GUID, capture: *mut GUID) -> u32 {
+unsafe extern "system" fn XInputGetDSoundAudioDeviceGuids(idx: u32, render: *mut GUID, capture: *mut GUID) -> u32 {
     init_once();
     let mut snap = std::mem::zeroed::<PadSharedV1>();
     if bot_owns(idx, &mut snap) {
@@ -715,7 +931,7 @@ pub unsafe extern "system" fn XInputGetDSoundAudioDeviceGuids(idx: u32, render: 
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn XInputGetAudioDeviceIds(
+unsafe extern "system" fn XInputGetAudioDeviceIds(
     idx: u32,
     render: *mut u16,
     render_count: *mut u32,
@@ -741,32 +957,39 @@ pub unsafe extern "system" fn XInputGetAudioDeviceIds(
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn XInputWaitForGuideButton(_idx: u32, _flags: u32, _p: *mut c_void) -> u32 {
+unsafe extern "system" fn XInputWaitForGuideButton(_idx: u32, _flags: u32, _p: *mut c_void) -> u32 {
     ERROR_DEVICE_NOT_CONNECTED
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn XInputCancelGuideButtonWait(_idx: u32) -> u32 {
+unsafe extern "system" fn XInputCancelGuideButtonWait(_idx: u32) -> u32 {
     ERROR_DEVICE_NOT_CONNECTED
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn XInputPowerOffController(_idx: u32) -> u32 {
+unsafe extern "system" fn XInputPowerOffController(_idx: u32) -> u32 {
     ERROR_DEVICE_NOT_CONNECTED
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn DllMain(inst: *mut c_void, reason: u32, reserved: *mut c_void) -> i32 {
+unsafe extern "system" fn DllMain(inst: *mut c_void, reason: u32, reserved: *mut c_void) -> i32 {
     if reason == DLL_PROCESS_ATTACH {
         DisableThreadLibraryCalls(inst);
-    } else if reason == DLL_PROCESS_DETACH && reserved.is_null() {
-        if !SHM_PTR.is_null() {
-            UnmapViewOfFile(SHM_PTR as *const c_void);
-            SHM_PTR = null_mut();
+    } else if reason == DLL_PROCESS_DETACH {
+        WATCHDOG_STOP.store(1, Ordering::Release);
+        let th = WATCHDOG_THREAD.swap(0, Ordering::AcqRel);
+        if th != 0 {
+            CloseHandle(th);
         }
-        if SHM_HANDLE != 0 {
-            CloseHandle(SHM_HANDLE);
-            SHM_HANDLE = 0;
+        if reserved.is_null() {
+            let ptr = SHM_PTR.swap(null_mut(), Ordering::AcqRel);
+            if !ptr.is_null() {
+                UnmapViewOfFile(ptr as *const c_void);
+            }
+            let h = SHM_HANDLE.swap(0, Ordering::AcqRel);
+            if h != 0 {
+                CloseHandle(h);
+            }
         }
     }
     1
@@ -785,23 +1008,30 @@ mod tests {
         assert_eq!(offset_of!(PadSharedV1, buttons), 40);
         assert_eq!(offset_of!(PadSharedV1, proxy_seen_ms), 52);
         assert_eq!(offset_of!(PadSharedV1, reserved), 72);
+        assert_eq!(&OWN_DLL_MARKER[..16], b"xinput_proxy.ini");
     }
 
     #[test]
-    fn validate_snapshot_enforces_abi_and_heartbeat() {
-        let mut snap = unsafe { std::mem::zeroed::<PadSharedV1>() };
-        snap.magic = PAD_SHM_MAGIC;
-        snap.version = PAD_SHM_VERSION;
-        snap.struct_size = 104;
-        snap.flags = PAD_FLAG_ACTIVE;
-        snap.target_mask = PAD_TARGET_GLOBAL;
-        snap.heartbeat_ms = 5000;
+    fn unaligned_seqlock_read_and_validate() {
+        let mut src = unsafe { std::mem::zeroed::<PadSharedV1>() };
+        src.magic = PAD_SHM_MAGIC;
+        src.version = PAD_SHM_VERSION;
+        src.struct_size = 104;
+        src.seq = 4;
+        src.flags = PAD_FLAG_ACTIVE;
+        src.target_mask = PAD_TARGET_GLOBAL;
+        src.heartbeat_ms = 5000;
+        src.buttons = 0x1000;
 
-        assert!(validate_snapshot(&snap, 5500, 1500));
-        assert!(!validate_snapshot(&snap, 7000, 1500));
+        let mut out = unsafe { std::mem::zeroed::<PadSharedV1>() };
+        assert!(unsafe { read_packed_seqlock(&src as *const PadSharedV1, &mut out) });
+        let btn = out.buttons;
+        assert_eq!(btn, 0x1000);
+        assert!(validate_snapshot(&out, 5500, 1500));
+        assert!(!validate_snapshot(&out, 7000, 1500));
 
-        snap.magic = 0;
-        assert!(!validate_snapshot(&snap, 5500, 1500));
+        src.seq = 5; // odd seq -> writer in progress
+        assert!(!unsafe { read_packed_seqlock(&src as *const PadSharedV1, &mut out) });
     }
 
     #[test]

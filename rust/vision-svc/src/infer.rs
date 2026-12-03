@@ -116,7 +116,7 @@ fn decode_yolo_head(
     img: &Bgra<'_>,
 ) -> Vec<Detect> {
     let mut dets = Vec::new();
-    if dims.len() == 3 {
+    if dims.len() == 3 && dims[0] > 0 && !data.is_empty() {
         let (d1, d2) = (dims[1], dims[2]);
         if d2 == 6 {
             for i in 0..d1 {

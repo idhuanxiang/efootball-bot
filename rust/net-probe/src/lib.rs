@@ -81,7 +81,7 @@ pub fn parse_udp_packet(s: &[u8]) -> Option<ParsedUdpPacket> {
         && udp_payload[4..8] == [0x21, 0x12, 0xA4, 0x42]
     {
         let msg_type = u16::from_be_bytes([udp_payload[0], udp_payload[1]]);
-        if msg_type == 0x0001 {
+        if msg_type == 0x0001 || msg_type == 0x0003 {
             stun_kind = 1;
         } else if msg_type == 0x0101 {
             stun_kind = 2;
@@ -125,7 +125,7 @@ pub fn compute_jitter(gaps: &[i32]) -> i32 {
     }
     let mut sum: i64 = 0;
     for w in gaps.windows(2) {
-        sum += (w[1] - w[0]).abs() as i64;
+        sum += (w[1] as i64 - w[0] as i64).abs();
     }
     ((sum as f64) / ((gaps.len() - 1) as f64)).round() as i32
 }

@@ -6,6 +6,10 @@
 > 本仓库自 v1.0.0 起独立维护，仅面向 Steam 国际服。v9.4.7 及更早的历史条目属于原始项目
 > （原作者 Dabao#1392，原始仓库 https://github.com/abababaaaa/efootball-bot），不在本仓库重复记录。
 
+## v1.2.2
+
+本版对 `v1.2.1` 引入的 Rust 混合架构进行了全面审查与闭环修复。针对 `rust/xinput-proxy`，消除 `PadSharedV1` 紧凑结构体中 64 位字段的未对齐原子/易失读写 UB 与 `SHM_PTR` 多线程数据竞争，补回 `CounterHook` 反 Steam 覆盖层劫持看门狗、`xinput_proxy.log` 运行日志及 `OWN_DLL_MARKER` 识别标记，并开启符号裁剪与体积优化同时收敛 `.def` 导出冲突；针对网络抓包加速，在 CI 与项目工程中正式将 `efootball_net.dll` 内嵌进单文件发布包并在首次使用时按需释放到 `data\native`，同步补齐 STUN `0x0003`、`compute_jitter` 防溢出、`TryParseUdp` 失败清零与 YOLO 空 batch 防护等边界细节。
+
 ## v1.2.1
 
 本版推进了底层核心模块的 Rust 混合架构落地。首先清理了 Rust 视觉侧车 `vision-svc` 全部 11 条编译警告，并补充 9 类 YOLO 输出解码（`[1, 13, 8400]`）与 NMS 单元测试；其次新增零第三方依赖的 Rust 网络抓包解析库 `rust/net-probe`（`efootball_net.dll`）与 C# `NativeNetProbe` 桥接，在 `InGameConnectionMonitor` 高频抓包回调中实现零分配 IPv4/UDP/STUN 解析并保留自动回退托管解析；最后将进程内虚拟手柄代理迁入 Rust workspace（`rust/xinput-proxy`），严格对齐 `pad_shared.h` 104 字节 `PadSharedV1` 共享内存 ABI 与 `System32` 导出序号布局（`xinput1_3.dll` / `xinput1_4.dll`），并接入 CI 自动校验与产线打包。

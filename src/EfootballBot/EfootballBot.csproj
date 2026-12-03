@@ -26,8 +26,8 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>app.ico</ApplicationIcon>
     <!-- 测试版版本号按 4 段测试版约定（未发版，仅本地构建）；正式版按 x.y 递增 -->
-    <Version Condition="'$(ChildSessionBeta)' != 'true'">1.2.1</Version>
-    <Version Condition="'$(ChildSessionBeta)' == 'true'">1.2.1.1</Version>
+    <Version Condition="'$(ChildSessionBeta)' != 'true'">1.2.2</Version>
+    <Version Condition="'$(ChildSessionBeta)' == 'true'">1.2.2.1</Version>
     <DefineConstants Condition="'$(ChildSessionBeta)' == 'true'">$(DefineConstants);CHILD_SESSION_BETA</DefineConstants>
     <Product>eFootball 挂机助手</Product>
     <Company>Henry</Company>
@@ -144,7 +144,15 @@
   <Target Name="EnsureSidecarExe" BeforeTargets="BeforeBuild">
     <Error Condition="'$(SidecarExe)' != '' and !Exists('$(SidecarExe)')"
            Text="SidecarExe 指定的侧车不存在：$(SidecarExe)" />
+    <Error Condition="'$(NetProbeDll)' != '' and !Exists('$(NetProbeDll)')"
+           Text="NetProbeDll 指定的原生抓包库不存在：$(NetProbeDll)" />
   </Target>
+
+  <ItemGroup>
+    <EmbeddedResource Include="$(NetProbeDll)"
+                      LogicalName="EfootballBot.Native.efootball_net.dll"
+                      Condition="'$(NetProbeDll)' != '' and Exists('$(NetProbeDll)')" />
+  </ItemGroup>
 
   <ItemGroup>
     <!-- 更新日志（仓库根 CHANGELOG.md）内嵌进程序集：更新页的「更新日志」模块要能离线翻看
