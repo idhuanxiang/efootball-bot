@@ -1,0 +1,163 @@
+using System.Collections.Specialized;
+using System.Runtime.CompilerServices;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Threading;
+
+namespace EfootballBot.Core.UI;
+
+/// <summary>
+/// H5 右栏实时日志（LogList）：新行淡入 + 平滑滚动到底部。
+/// 只做右栏实时日志，不动 LogViewerPage。
+///
+/// 规则（审计 H5 + 监控页 monitor.js 照搬）：
+///   · 新行 120ms 透明度淡入，只在用户停留在底部时播；上翻看旧日志时不播、不打扰；
+///   · 近底部阈值 40px（monitor.js:109 同款；注意 MainWindow.Logs.cs 的
+///     IsScrollAtBottom 用的是 24px，那是跟随开关的判定，这里按任务要求用 40px）；
+///   · 同一帧多行到达只播一次淡入（只对最后一行做动画），不要每行都起 Storyboard；
+///   · 滚动到底部用 150ms 平滑滚动；ScrollViewer.VerticalOffset 是只读 DP，
+///     不能直接动画，动画本文件的 SmoothOffset 附加属性，回调里调 ScrollToVerticalOffset；
+///   · 虚拟化下的容器用 ItemContainerGenerator.ContainerFromItem 获取，拿不到就跳过淡入。
+///
+/// 与既有逻辑的关系：AppendLogItem / ScrollLogsToBottom（MainWindow.Logs.cs，
+/// 不在本任务范围内）仍做瞬时 ScrollToEnd；本行为在布局后（Background 优先级）
+/// 再播一次 150ms 平滑滚动——瞬时跳转的那一帧后，动画把偏移量从旧底带到新底。
+/// 门控：AnimationsEnabled 为 false 时不挂任何动画，瞬时行为保持原样。
+/// </summary>
+public static class ScrollViewerHelper
+{
+    /// <summary>近底部阈值 40px：照搬 Assets/web/monitor.js:109。</summary>
+    public const double NearBottomThreshold = 40;
+
+    /// <summary>平滑滚动时长 150ms（审计 H5 明示）。</summary>
+    private static readonly Duration ScrollDuration = new(TimeSpan.FromMilliseconds(150));
+
+    public static readonly DependencyProperty EnableSmoothLogFollowProperty =
+        DependencyProperty.RegisterAttached(
+            "EnableSmoothLogFollow", typeof(bool), typeof(ScrollViewerHelper),
+            new PropertyMetadata(false, OnEnableSmoothLogFollowChanged));
+
+    public static bool GetEnableSmoothLogFollow(DependencyObject d)
+        => (bool)d.GetValue(EnableSmoothLogFollowProperty);
+
+    public static void SetEnableSmoothLogFollow(DependencyObject d, bool value)
+        => d.SetValue(EnableSmoothLogFollowProperty, value);
+
+    /// <summary>滚动代理属性：动画它，回调里调 ScrollToVerticalOffset。</summary>
+    private static readonly DependencyProperty SmoothOffsetProperty =
+        DependencyProperty.RegisterAttached(
+            "SmoothOffset", typeof(double), typeof(ScrollViewerHelper),
+            new PropertyMetadata(0.0, OnSmoothOffsetChanged));
+
+    private static void OnSmoothOffsetChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+    {
+        if (d is ScrollViewer sv && e.NewValue is double v)
+            sv.ScrollToVerticalOffset(v);
+    }
+
+    private sealed class LogFollowState
+    {
+        public ScrollViewer? ScrollViewer;
+        public bool Pending;
+        public object? LastAdded;
+        public NotifyCollectionChangedEventHandler? ItemsHandler;
+        public RoutedEventHandler? LoadedHandler;
+    }
+
+    private static readonly ConditionalWeakTable<ListBox, LogFollowState> _states = new();
+
+    private static void OnEnableSmoothLogFollowChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+    {
+        if (d is not ListBox listBox) return;
+        if (e.NewValue is true)
+        {
+            var state = _states.GetOrCreateValue(listBox);
+            if (state.ItemsHandler is not null) return; // 已挂过，不重复挂
+            state.ItemsHandler = (_, args) => OnLogItemsChanged(listBox, state, args);
+            ((INotifyCollectionChanged)listBox.Items).CollectionChanged += state.ItemsHandler;
+            state.LoadedHandler = (_, _) => state.ScrollViewer ??= FindScrollViewer(listBox);
+            listBox.Loaded += state.LoadedHandler;
+            state.ScrollViewer = FindScrollViewer(listBox);
+        }
+        else if (_states.TryGetValue(listBox, out var old))
+        {
+            if (old.ItemsHandler is not null)
+                ((INotifyCollectionChanged)listBox.Items).CollectionChanged -= old.ItemsHandler;
+            if (old.LoadedHandler is not null)
+                listBox.Loaded -= old.LoadedHandler;
+            _states.Remove(listBox);
+        }
+    }
+
+    private static void OnLogItemsChanged(ListBox listBox, LogFollowState state, NotifyCollectionChangedEventArgs e)
+    {
+        if (e.Action != NotifyCollectionChangedAction.Add || e.NewItems is null || e.NewItems.Count == 0) return;
+        if (!MotionGate.AnimationsEnabled) return;
+        var sv = state.ScrollViewer ??= FindScrollViewer(listBox);
+        if (sv is null || !listBox.IsVisible) return;
+        // 只在用户停留在底部（40px）时播；上翻阅读旧日志时不播、不打扰。
+        // 此刻布局还没跑，ScrollableHeight 还是加行前的值——正好用它判断“加行前是否在底部”。
+        bool nearBottom = sv.VerticalOffset + sv.ViewportHeight >= sv.ScrollableHeight - NearBottomThreshold;
+        if (!nearBottom) return;
+        state.LastAdded = e.NewItems[e.NewItems.Count - 1];
+        if (state.Pending) return; // 同一帧多行到达：合并成一次，只播最后一行
+        state.Pending = true;
+        // Background 优先级：等布局跑完（ScrollableHeight 已更新）再播；
+        // ScrollLogsToBottom 的同优先级 deferred ScrollToEnd 先排队，不影响本动画起播。
+        listBox.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => PlayFollowBatch(listBox, state)));
+    }
+
+    private static void PlayFollowBatch(ListBox listBox, LogFollowState state)
+    {
+        state.Pending = false;
+        if (!MotionGate.AnimationsEnabled) return;
+        var sv = state.ScrollViewer ??= FindScrollViewer(listBox);
+        if (sv is null || !listBox.IsVisible) return;
+
+        if (state.LastAdded is not null)
+        {
+            var container = listBox.ItemContainerGenerator.ContainerFromItem(state.LastAdded) as FrameworkElement;
+            state.LastAdded = null;
+            if (container is not null)
+            {
+                container.Opacity = 0;
+                var fade = new DoubleAnimation(1.0, MotionGate.FastDuration)
+                {
+                    EasingFunction = MotionGate.EaseOut(),
+                };
+                fade.Completed += (_, _) =>
+                {
+                    container.BeginAnimation(UIElement.OpacityProperty, null);
+                    container.Opacity = 1;
+                };
+                container.BeginAnimation(UIElement.OpacityProperty, fade);
+            }
+        }
+
+        double target = sv.ScrollableHeight;
+        double from = sv.VerticalOffset;
+        if (target - from < 1) return;
+        var scroll = new DoubleAnimation(from, target, ScrollDuration)
+        {
+            EasingFunction = MotionGate.EaseOut(),
+        };
+        // 注意：播完不清除 SmoothOffset 动画——清掉会让代理属性回到 0 并回调
+        // ScrollToVerticalOffset(0)，等于瞬间滚回顶部。HoldEnd 留着即最终值，无害。
+        sv.BeginAnimation(SmoothOffsetProperty, scroll);
+    }
+
+    private static ScrollViewer? FindScrollViewer(DependencyObject root)
+    {
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is ScrollViewer sv) return sv;
+            var sub = FindScrollViewer(child);
+            if (sub is not null) return sub;
+        }
+        return null;
+    }
+}

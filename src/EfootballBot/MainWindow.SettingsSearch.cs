@@ -136,6 +136,12 @@ public partial class MainWindow
     {
         var def = new AppConfig();
         static string OnOff(bool b) => b ? "开启" : "关闭";
+        static string MotionModeName(MotionPreference m) => m switch
+        {
+            MotionPreference.ForceOn => "强制开启",
+            MotionPreference.ForceOff => "强制关闭",
+            _ => "跟随系统",
+        };
         if (_cfg.BackgroundParking.Enabled != def.BackgroundParking.Enabled)
             yield return new("后台停靠", OnOff(_cfg.BackgroundParking.Enabled), OnOff(def.BackgroundParking.Enabled), () => _cfg.BackgroundParking.Enabled = def.BackgroundParking.Enabled);
         if (_cfg.Timing.HumanPacingEnabled != def.Timing.HumanPacingEnabled)
@@ -150,8 +156,8 @@ public partial class MainWindow
             yield return new("Rust 侧车捕获", OnOff(_cfg.VisionSidecar.Enabled), OnOff(def.VisionSidecar.Enabled), () => _cfg.VisionSidecar.Enabled = def.VisionSidecar.Enabled);
         if (_cfg.OcrEngine != def.OcrEngine)
             yield return new("OCR 识别引擎", _cfg.OcrEngine.ToString(), def.OcrEngine.ToString(), () => _cfg.OcrEngine = def.OcrEngine);
-        if (_cfg.Appearance.PageTransition != def.Appearance.PageTransition)
-            yield return new("页面切换动效", OnOff(_cfg.Appearance.PageTransition), OnOff(def.Appearance.PageTransition), () => _cfg.Appearance.PageTransition = def.Appearance.PageTransition);
+        if (_cfg.Appearance.MotionMode != def.Appearance.MotionMode)
+            yield return new("页面切换动效", MotionModeName(_cfg.Appearance.MotionMode), MotionModeName(def.Appearance.MotionMode), () => _cfg.Appearance.MotionMode = def.Appearance.MotionMode);
         if (_cfg.Hotkey.Enabled != def.Hotkey.Enabled)
             yield return new("全局热键", OnOff(_cfg.Hotkey.Enabled), OnOff(def.Hotkey.Enabled), () => _cfg.Hotkey.Enabled = def.Hotkey.Enabled);
         if (_cfg.ShowRuntimeLog != def.ShowRuntimeLog)
@@ -245,7 +251,7 @@ public partial class MainWindow
         Dispatcher.BeginInvoke(() =>
         {
             hit.Card.BringIntoView();
-            if (_cfg.Appearance.PageTransition)
+            if (_cfg.Appearance.AnimationsEnabled)
                 hit.Card.BeginAnimation(OpacityProperty,
                     new DoubleAnimation(0.35, 1.0, new Duration(TimeSpan.FromMilliseconds(700))));
         }, System.Windows.Threading.DispatcherPriority.Loaded);

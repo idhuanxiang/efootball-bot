@@ -599,6 +599,20 @@ public sealed class MonitorConfig
 }
 
 /// <summary>
+/// 页面动效偏好（H9 三态覆盖）：跟随系统（默认）/ 强制开启 / 强制关闭。
+/// 序列化与 <see cref="OcrEngineKind"/> 等现有枚举一致（数字），不引入新转换器。
+/// </summary>
+public enum MotionPreference
+{
+    /// <summary>跟随系统：按 Windows 设置 → 辅助功能 → 视觉效果 → “动画效果”决定。</summary>
+    FollowSystem = 0,
+    /// <summary>强制开启：忽略系统减弱动态设置。</summary>
+    ForceOn = 1,
+    /// <summary>强制关闭：忽略系统设置，一律无动效。</summary>
+    ForceOff = 2,
+}
+
+/// <summary>
 /// 界面外观：窗口材质（Win11 Mica/Acrylic）与切页动效。
 /// 两项都是纯观感开关，不支持的系统/关闭时行为与旧版完全一致。
 /// </summary>
@@ -620,6 +634,41 @@ public sealed class AppearanceConfig
 
     /// <summary>切页动效：180 ms 淡入 + 4 px 上浮。关闭后页面瞬时切换。</summary>
     public bool PageTransition { get; set; } = true;
+
+    /// <summary>
+    /// 页面动效偏好（H9）：跟随系统（默认）/ 强制开启 / 强制关闭。
+    /// 旧版只有二态 <see cref="PageTransition"/>；旧配置首次加载时由 TryLoadFrom 一次性迁移
+    ///（PageTransition=false → ForceOff，其余 → FollowSystem），之后以本字段为准。
+    /// </summary>
+    public MotionPreference MotionMode { get; set; } = MotionPreference.FollowSystem;
+
+    /// <summary>
+    /// 系统是否要求减弱动态（Windows 设置 → 辅助功能 → 视觉效果 → “动画效果”关闭时为 true，
+    /// 底层 SPI_GETCLIENTAREAANIMATION 的 WPF 映射即 SystemParameters.ClientAreaAnimation=false）。
+    /// 全局只读标志位：启动时由 <see cref="RefreshMotionReduced"/> 算一次并缓存，不落盘；
+    /// 动画入口不要重复读系统值。Worker/无界面进程不初始化，恒为 false。
+    /// </summary>
+    [JsonIgnore]
+    public static bool MotionReduced { get; private set; }
+
+    /// <summary>
+    /// 本次启动的动效总开关（H1–H8 全部 Storyboard 与切页动效共用此门控）：
+    /// ForceOff 一律关；ForceOn 一律开；跟随系统时取系统值（MotionReduced 时关）。
+    /// </summary>
+    [JsonIgnore]
+    public bool AnimationsEnabled => MotionMode switch
+    {
+        MotionPreference.ForceOn => true,
+        MotionPreference.ForceOff => false,
+        _ => !MotionReduced,
+    };
+
+    /// <summary>
+    /// 启动时调用一次：把读到的 SystemParameters.ClientAreaAnimation 换算后缓存到
+    /// <see cref="MotionReduced"/>。参数由调用方（MainWindow 静态初始化 / App 启动入口）
+    /// 在 WPF 线程上读一次传入；本类不直接引用 WPF，保持 Core 配置层无界面依赖。
+    /// </summary>
+    public static void RefreshMotionReduced(bool clientAreaAnimation) => MotionReduced = !clientAreaAnimation;
 
     /// <summary>右栏记忆宽度（像素，0 表示使用默认比例 0.55*）。</summary>
     public double RightPanelWidth { get; set; } = 0;
@@ -857,13 +906,18 @@ public sealed class AppConfig
                     if (cfg.OcrEngine == OcrEngineKind.RapidV6) cfg.OcrEngine = OcrEngineKind.SimdPaddle;
                     cfg.OcrEngineMigrated = true;
                 }
+                // H9 动效三态迁移：旧配置只有二态 PageTransition，无 MotionMode 字段时一次性映射
+                //（false → ForceOff；true → FollowSystem，默认），之后以 MotionMode 为准，不再回看。
+                bool motionMigrated = !text.Contains("\"MotionMode\"", StringComparison.Ordinal);
+                if (motionMigrated && !cfg.Appearance.PageTransition)
+                    cfg.Appearance.MotionMode = MotionPreference.ForceOff;
                 cfg.Migrate();
                 // 旧默认 1~10s 收紧只在老 schema 升级时做（审查修复②）：
                 // 无条件调用会把用户经 UI 合法设置的 1~10s 也悄悄重置成 1~4s。
                 if (upgraded) cfg.Timing.MigrateIdleTapDefaults();
                 if (upgraded) cfg.HidHide.MigrateDefaults();
                 cfg.Pad.MigrateDefaults();
-                if ((upgraded || previewMigrated || ocrEngineMigrated) && saveOnUpgrade)
+                if ((upgraded || previewMigrated || ocrEngineMigrated || motionMigrated) && saveOnUpgrade)
                 {
                     // 升级结果立即回写到本次加载的路径（审查修复③）：
                     // 此前无条件 cfg.Save() 固定写默认路径，自定义路径永远重复迁移且覆盖主配置。

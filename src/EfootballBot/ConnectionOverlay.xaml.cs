@@ -1,11 +1,14 @@
 using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 using EfootballBot.Core.System;
+using EfootballBot.Core.UI;
 
 namespace EfootballBot;
 
@@ -344,11 +347,15 @@ public partial class ConnectionOverlay : Window
         TxtState.Text = s.State;
         Dot.Fill = s.DelayMs < 0 ? Idle : s.DelayMs < 60 ? Ok : s.DelayMs < 150 ? Warn : Bad;
         int shownMs = s.DelayMs;
-        TxtDelay.Text = shownMs < 0 ? "—" : shownMs + " ms";
-        TxtDelay.Foreground = shownMs < 0 ? Idle : shownMs < 60 ? Ok : shownMs < 110 ? Warn : Bad;
+        CrossFadeNumber(TxtDelay, _delayFade,
+            shownMs < 0 ? "—" : shownMs + " ms",
+            shownMs < 0 ? Idle : shownMs < 60 ? Ok : shownMs < 110 ? Warn : Bad,
+            DelayTier(shownMs));
         bool lossKnown = s.LossPct >= 0;
-        TxtLoss.Text = !lossKnown ? "—" : s.LossPct <= 0.05 ? "0%" : $"{s.LossPct:0.#}%";
-        TxtLoss.Foreground = !lossKnown ? Idle : s.LossPct < 1 ? (Brush)Ok : s.LossPct < 5 ? Warn : Bad;
+        CrossFadeNumber(TxtLoss, _lossFade,
+            !lossKnown ? "—" : s.LossPct <= 0.05 ? "0%" : $"{s.LossPct:0.#}%",
+            !lossKnown ? Idle : s.LossPct < 1 ? (Brush)Ok : s.LossPct < 5 ? Warn : Bad,
+            LossTier(s.LossPct));
         TxtRegion.Text = s.Region;
         string tail = s.DelaySource.Length > 0 ? s.DelaySource : (s.DelayMs < 0 && s.PingStatus.Length > 0 ? s.PingStatus : "");
         tail += $"   最小/平均/最大 {Fmt(s.MinMs)}/{Fmt(s.AvgMs)}/{Fmt(s.MaxMs)}";
@@ -359,6 +366,104 @@ public partial class ConnectionOverlay : Window
     }
 
     private static string Fmt(int v) => v < 0 ? "—" : v.ToString();
+
+    // ---------------- 关键数字 / 折线淡入（H6 / O5） ----------------
+    // 只动 Opacity；不做数字滚动（count-up），不碰 Width/Height/Margin，不新增 BlurEffect，
+    // 只用 CubicEase EaseOut（与 AnimatePageIn 同款缓动，无弹性/弹跳）。
+    // Update 约每秒一次（InGameConnectionMonitor 每秒发一次快照），动画 200ms/150ms 远在下一拍前播完。
+
+    /// <summary>档位以各 TextBlock 自身前景色的分界为准（实测代码值）：
+    /// 延迟：&lt;0 灰 / &lt;60 绿 / &lt;110 黄 / 否则红——注意与状态点 Dot 的 &lt;150 黄档不同，见 Update()；
+    /// 丢包：&lt;0（不可测）灰 / &lt;1% 绿 / &lt;5% 黄 / 否则红。</summary>
+    private static int DelayTier(int ms) => ms < 0 ? -1 : ms < 60 ? 0 : ms < 110 ? 1 : 2;
+    private static int LossTier(double pct) => pct < 0 ? -1 : pct < 1 ? 0 : pct < 5 ? 1 : 2;
+
+    private sealed class NumberFade
+    {
+        public int? Tier;                  // 当前已显示文本的档位；null = 尚未首次显示
+        public bool Animating;             // 正在播 80ms 淡出 + 120ms 淡入
+        public string? PendingText;        // 动画期间到达的最新请求，播完后以它为准（不排队）
+        public Brush? PendingForeground;
+        public int? PendingTier;
+    }
+
+    private readonly NumberFade _delayFade = new();
+    private readonly NumberFade _lossFade = new();
+
+    /// <summary>
+    /// H6：只在档位变化时播一次 80ms 淡出（旧值）+ 120ms 淡入（新值）的交叉淡化。
+    /// 档位不变时直接换文本、不播动画（高频抖动值不闪）；首次显示直接落定，不播动画。
+    /// </summary>
+    private void CrossFadeNumber(TextBlock tb, NumberFade st, string text, Brush fg, int tier)
+    {
+        if (!MotionGate.AnimationsEnabled)
+        {
+            // H9：减弱动态时直接换文本、不播动画。
+            tb.Text = text;
+            tb.Foreground = fg;
+            tb.Opacity = 1;
+            st.Tier = tier;
+            st.Animating = false;
+            st.PendingText = null;
+            st.PendingForeground = null;
+            st.PendingTier = null;
+            return;
+        }
+        if (st.Tier is null)
+        {
+            tb.Text = text;
+            tb.Foreground = fg;
+            tb.Opacity = 1;
+            st.Tier = tier;
+            return;
+        }
+        if (st.Tier == tier)
+        {
+            if (st.Animating) { st.PendingText = text; st.PendingForeground = fg; st.PendingTier = tier; return; }
+            tb.Text = text;
+            tb.Foreground = fg;
+            return;
+        }
+        st.PendingText = text;
+        st.PendingForeground = fg;
+        st.PendingTier = tier;
+        if (!st.Animating) StartNumberFade(tb, st);
+    }
+
+    private void StartNumberFade(TextBlock tb, NumberFade st)
+    {
+        st.Animating = true;
+        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var fadeOut = new DoubleAnimation(tb.Opacity, 0, TimeSpan.FromMilliseconds(80)) { EasingFunction = ease };
+        fadeOut.Completed += (_, _) =>
+        {
+            if (st.PendingText is not null) tb.Text = st.PendingText;
+            if (st.PendingForeground is not null) tb.Foreground = st.PendingForeground;
+            st.Tier = st.PendingTier;
+            st.PendingText = null;
+            st.PendingForeground = null;
+            st.PendingTier = null;
+            var fadeIn = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(120)) { EasingFunction = ease };
+            fadeIn.Completed += (_, _) =>
+            {
+                tb.BeginAnimation(OpacityProperty, null);
+                tb.Opacity = 1;
+                st.Animating = false;
+                if (st.PendingText is null) return;
+                if (st.PendingTier != st.Tier) StartNumberFade(tb, st);
+                else
+                {
+                    tb.Text = st.PendingText;
+                    if (st.PendingForeground is not null) tb.Foreground = st.PendingForeground;
+                    st.PendingText = null;
+                    st.PendingForeground = null;
+                    st.PendingTier = null;
+                }
+            };
+            tb.BeginAnimation(OpacityProperty, fadeIn);
+        };
+        tb.BeginAnimation(OpacityProperty, fadeOut);
+    }
 
     private void DrawSpark(IReadOnlyList<int> samples)
     {
@@ -432,6 +537,21 @@ public partial class ConnectionOverlay : Window
 
         CvSpark.Children.Add(new Path { Data = fillGeo, Fill = fillBrush });
         CvSpark.Children.Add(new Path { Data = lineGeo, Stroke = lineBrush, StrokeThickness = 1.5 });
+
+        // O5：整条线重绘时 150ms 透明度淡入（CubicEase EaseOut）；只做淡入，不做逐点生长。
+        // 只有真正画出线才到这里（样本 <2 或画布尺寸无效时上面已 return），空画布不播动画。
+        // H9：减弱动态时直接落到终态、不播淡入。
+        if (MotionGate.AnimationsEnabled)
+        {
+            CvSpark.BeginAnimation(OpacityProperty,
+                new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(150))
+                { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
+        }
+        else
+        {
+            CvSpark.BeginAnimation(OpacityProperty, null);
+            CvSpark.Opacity = 1;
+        }
     }
 
     // ---------------- Win32 ----------------

@@ -1,6 +1,11 @@
+using System;
+using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Data;
 using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
 
 namespace EfootballBot.Views;
 
@@ -23,6 +28,131 @@ public partial class NetworkPage : UserControl
     public event TextChangedEventHandler? Ev_TxtServerFilter_TextChanged;
 
     public NetworkPage() => InitializeComponent();
+
+    // ---------------- O3：延迟档位变化交叉淡化 ----------------
+    // 档位与 MainWindow.Network.cs 的 ServerRowVm.Ms setter 完全一致（<60 / <150 分界，
+    // 未测“—”与失败“×”共用无响应档）：只在档位变化时播一次 120ms 交叉淡化，
+    // 同档内数值抖动（如 32ms → 45ms）不播，避免高频闪烁。
+    // 行容器会被虚拟化复用：上一次的档位 / 旧值存在新值 TextBlock.Tag 里，DataContext 一换
+    // （复用到另一行）就丢弃旧状态并把两层透明度复位，不把动画状态带到新行。
+    // 新值 TextBlock 的 DelayText 绑定先于 DotBrush 更新（Ms setter 里 DelayText 在前），
+    // 因此新档位的圆点画笔不读绑定值，而是按档位从主题资源里取，与 Ms setter 的取色一致。
+
+    /// <summary>延迟档位：0 未测，1 无响应，2 正常（&lt;60ms），3 偏高（&lt;150ms），4 超时。</summary>
+    private static int DelayTier(string text)
+    {
+        if (text == "—") return 0;
+        if (text == "×") return 1;
+        string num = text.EndsWith(" ms", StringComparison.Ordinal) ? text[..^3] : text;
+        if (!int.TryParse(num, NumberStyles.Integer, CultureInfo.InvariantCulture, out int ms)) return 1;
+        return ms < 60 ? 2 : ms < 150 ? 3 : 4;
+    }
+
+    private static Brush DelayTierBrush(int tier) => tier switch
+    {
+        2 => (Brush)Application.Current.Resources["AccentGlow"],
+        3 => (Brush)Application.Current.Resources["Warning"],
+        4 => (Brush)Application.Current.Resources["Danger"],
+        _ => (Brush)Application.Current.Resources["EnvDotIdle"],
+    };
+
+    /// <summary>挂在新值 TextBlock.Tag 上的上一次状态（旧值 + 档位 + 所属行）。</summary>
+    private sealed class DelayFadeState
+    {
+        public object? Item;
+        public string Text = "—";
+        public int Tier;
+    }
+
+    private static readonly Duration DelayFadeDuration = new(TimeSpan.FromMilliseconds(120));
+
+    private static DoubleAnimation FadeTo(double to) => new(to, DelayFadeDuration)
+    {
+        EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+    };
+
+    private static T? FindDelayLayer<T>(DependencyObject root, string name) where T : DependencyObject
+    {
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is T t && (child as FrameworkElement)?.Name == name) return t;
+            var found = FindDelayLayer<T>(child, name);
+            if (found is not null) return found;
+        }
+        return null;
+    }
+
+    private static void ResetDelayLayers(Grid grid)
+    {
+        if (FindDelayLayer<StackPanel>(grid, "DelayOld") is { } old)
+        {
+            old.BeginAnimation(UIElement.OpacityProperty, null);
+            old.Opacity = 0;
+        }
+        if (FindDelayLayer<StackPanel>(grid, "DelayNew") is { } cur)
+        {
+            cur.BeginAnimation(UIElement.OpacityProperty, null);
+            cur.Opacity = 1;
+        }
+    }
+
+    private void On_DelayText_TargetUpdated(object sender, DataTransferEventArgs e)
+    {
+        if (sender is not TextBlock tb) return;
+        if (VisualTreeHelper.GetParent(tb) is not StackPanel newLayer) return;
+        if (VisualTreeHelper.GetParent(newLayer) is not Grid grid) return;
+        var oldLayer = FindDelayLayer<StackPanel>(grid, "DelayOld");
+        var oldDot = FindDelayLayer<Ellipse>(grid, "DotOld");
+        var oldText = FindDelayLayer<TextBlock>(grid, "TxtDelayOld");
+        if (oldLayer is null || oldDot is null || oldText is null) return;
+
+        string text = tb.Text;
+        int tier = DelayTier(text);
+
+        // 首次绑定，或行容器复用到另一行：只记录状态、不播动画，并复位两层透明度。
+        if (tb.Tag is not DelayFadeState state || !ReferenceEquals(state.Item, tb.DataContext))
+        {
+            tb.Tag = new DelayFadeState { Item = tb.DataContext, Text = text, Tier = tier };
+            ResetDelayLayers(grid);
+            return;
+        }
+
+        // 同档内数值变化不播动画（节流）。
+        if (tier == state.Tier)
+        {
+            state.Text = text;
+            return;
+        }
+
+        // 档位变化：旧层填入旧值后淡出，新层从 0 淡入，120ms 交叉淡化。
+        // BeginAnimation 会替换同属性上正在跑的动画，不排队。
+        oldText.Text = state.Text;
+        oldDot.Fill = DelayTierBrush(state.Tier);
+        oldLayer.BeginAnimation(UIElement.OpacityProperty, null);
+        oldLayer.Opacity = 1;
+        oldLayer.BeginAnimation(UIElement.OpacityProperty, FadeTo(0));
+
+        newLayer.BeginAnimation(UIElement.OpacityProperty, null);
+        newLayer.Opacity = 0;
+        newLayer.BeginAnimation(UIElement.OpacityProperty, FadeTo(1));
+
+        state.Text = text;
+        state.Tier = tier;
+    }
+
+    private void On_DelayCell_DataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (sender is not TextBlock tb) return;
+        // 丢弃旧行状态：下一次 TargetUpdated 按新行重新初始化，不播动画。
+        tb.Tag = null;
+        if (VisualTreeHelper.GetParent(tb) is StackPanel newLayer
+            && VisualTreeHelper.GetParent(newLayer) is Grid grid)
+        {
+            ResetDelayLayers(grid);
+        }
+    }
 
     private void On_BtnAddTarget_Click(object sender, RoutedEventArgs e) => Ev_BtnAddTarget_Click?.Invoke(sender, e);
     private void On_BtnFixFullscreen_Click(object sender, RoutedEventArgs e) => Ev_BtnFixFullscreen_Click?.Invoke(sender, e);

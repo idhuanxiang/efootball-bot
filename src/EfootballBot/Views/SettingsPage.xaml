@@ -436,9 +436,13 @@
                                 </ComboBox>
                             </views:SettingRow>
                             <views:SettingRow Label="页面动效" Margin="0,12,0,0">
-                                <CheckBox x:Name="ChkPageTransition" x:FieldModifier="internal" VerticalAlignment="Center"
-                                          AutomationProperties.Name="启用页面切换与高亮动效"
-                                          Content="启用页面切换与高亮动效（关闭可减少低配/远程桌面开销）"/>
+                                <ComboBox x:Name="CmbMotionMode" x:FieldModifier="internal" Width="240" SelectedIndex="0"
+                                          AutomationProperties.Name="页面动效：跟随系统、强制开启或强制关闭"
+                                          ToolTip="跟随系统：按 Windows 设置 → 辅助功能 → 视觉效果 → 动画效果决定；强制开启/关闭：忽略系统设置。关闭可减少低配/远程桌面开销。">
+                                    <ComboBoxItem Content="跟随系统（默认）"/>
+                                    <ComboBoxItem Content="强制开启"/>
+                                    <ComboBoxItem Content="强制关闭"/>
+                                </ComboBox>
                             </views:SettingRow>
                         </StackPanel>
                     </Border>

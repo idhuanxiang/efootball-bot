@@ -4,6 +4,7 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Shapes;
 using EfootballBot.Core;
 using EfootballBot.Core.Bot;
 using EfootballBot.Core.Bot.Modules;
@@ -77,6 +78,7 @@ public partial class MainWindow
         TxtTodayTimeLabel.Text = "运行时间";
 
         HomeWeekBars.Children.Clear();
+        CvWeekLine.Children.Clear();
         int max = Math.Max(1, week.Max(w => w.Matches));
         int weekMatches = week.Sum(w => w.Matches);
         double weekSeconds = week.Sum(w => w.Seconds);
@@ -85,6 +87,19 @@ public partial class MainWindow
         var numFont = TryFindResource("NumberFont") as FontFamily;
         var glowColor = (TryFindResource("AccentGlow") as SolidColorBrush)?.Color ?? Color.FromRgb(0xC0, 0x84, 0xFC);
         var accentColor = (TryFindResource("Accent") as SolidColorBrush)?.Color ?? Color.FromRgb(0x8B, 0x5C, 0xF6);
+
+        // 折线点位：x 取列中心，y 按场次映射到 plotTop..plotBottom。
+        // plotTop = 26：给顶部场次数字留位；plotBottom = 高 - 26：底部 22 留给星期行。
+        double cw = CvWeekLine.ActualWidth;
+        double ch = CvWeekLine.ActualHeight;
+        var pts = new Point[week.Length];
+        if (cw >= 10 && ch >= 10)
+        {
+            double plotTop = 26, plotBottom = ch - 26;
+            for (int i = 0; i < week.Length; i++)
+                pts[i] = new Point((i + 0.5) * cw / week.Length,
+                                   plotBottom - (plotBottom - plotTop) * week[i].Matches / max);
+        }
 
         for (int i = 0; i < week.Length; i++)
         {
@@ -131,31 +146,7 @@ public partial class MainWindow
             countTb.SetResourceReference(TextBlock.ForegroundProperty, isToday || isSelected ? "AccentGlow" : "TextSecondary");
             Grid.SetRow(countTb, 0);
 
-            var bar = new Border
-            {
-                HorizontalAlignment = HorizontalAlignment.Stretch,
-                Margin = new Thickness(3, 0, 3, 0),
-                VerticalAlignment = VerticalAlignment.Bottom,
-            };
-            if (w.Matches > 0)
-            {
-                bool bright = isToday || isSelected;
-                bar.CornerRadius = new CornerRadius(6, 6, 2, 2);
-                bar.Height = Math.Max(10, 50.0 * w.Matches / max);
-                bar.Background = new LinearGradientBrush(
-                    bright ? glowColor : Color.FromArgb(0xD8, accentColor.R, accentColor.G, accentColor.B),
-                    bright ? Color.FromArgb(0x8C, accentColor.R, accentColor.G, accentColor.B) : Color.FromArgb(0x59, accentColor.R, accentColor.G, accentColor.B),
-                    new Point(0, 0), new Point(0, 1));
-            }
-            else
-            {
-                bar.CornerRadius = new CornerRadius(2, 2, 0, 0);
-                bar.Height = 3;
-                bar.Background = new SolidColorBrush(isToday
-                    ? Color.FromArgb(0xA6, glowColor.R, glowColor.G, glowColor.B)
-                    : Color.FromArgb(0x2E, 0xFF, 0xFF, 0xFF));
-            }
-            Grid.SetRow(bar, 1);
+            // 柱子已删（改曲线图）：中间那行空着，只起占位作用，线画在 CvWeekLine 上。
 
             var dayTb = new TextBlock
             {
@@ -170,7 +161,6 @@ public partial class MainWindow
             Grid.SetRow(dayTb, 2);
 
             cell.Children.Add(countTb);
-            cell.Children.Add(bar);
             cell.Children.Add(dayTb);
             colWrap.Child = cell;
             colWrap.MouseLeftButtonUp += (_, _) =>
@@ -181,6 +171,10 @@ public partial class MainWindow
             };
             HomeWeekBars.Children.Add(colWrap);
         }
+
+        // 画线（循环结束后，汇总行之前）
+        if (pts.Length >= 2 && cw >= 10 && ch >= 10)
+            DrawWeekLine(pts, ch - 26, accentColor, glowColor, week);
 
         if (TxtHomeWeekSummary is not null)
         {
@@ -202,6 +196,79 @@ public partial class MainWindow
         TxtHomeLast.Text = name is null ? "上次：暂无记录，先选一个模块开始" : $"上次：{name}";
         RefreshHomeQuickStartButtons();
         RefreshStatusBar(); // 状态栏的「今日已挂机」随汇总刷新
+    }
+
+    /// <summary>近 7 天曲线：Catmull-Rom 转三次贝塞尔的平滑折线 + 面积填充 + 圆点。
+    /// 画法照搬 ConnectionOverlay.DrawSpark（StreamGeometry + Freeze）。</summary>
+    private void DrawWeekLine(Point[] pts, double baselineY, Color accent, Color glow, DayStat[] week)
+    {
+        var lineGeo = new StreamGeometry();
+        var fillGeo = new StreamGeometry();
+        using (var lctx = lineGeo.Open())
+        using (var fctx = fillGeo.Open())
+        {
+            lctx.BeginFigure(pts[0], false, false);
+            fctx.BeginFigure(new Point(pts[0].X, baselineY), true, true);
+            fctx.LineTo(pts[0], false, false);
+            for (int i = 0; i < pts.Length - 1; i++)
+            {
+                Point p0 = pts[Math.Max(0, i - 1)];
+                Point p1 = pts[i];
+                Point p2 = pts[i + 1];
+                Point p3 = pts[Math.Min(pts.Length - 1, i + 2)];
+                Point c1 = new Point(p1.X + (p2.X - p0.X) / 6, p1.Y + (p2.Y - p0.Y) / 6);
+                Point c2 = new Point(p2.X - (p3.X - p1.X) / 6, p2.Y - (p3.Y - p1.Y) / 6);
+                lctx.BezierTo(c1, c2, p2, true, false);
+                fctx.BezierTo(c1, c2, p2, false, false);
+            }
+            fctx.LineTo(new Point(pts[^1].X, baselineY), false, false);
+        }
+        lineGeo.Freeze();
+        fillGeo.Freeze();
+
+        var fillBrush = new LinearGradientBrush(
+            Color.FromArgb(0x48, accent.R, accent.G, accent.B),
+            Color.FromArgb(0x04, accent.R, accent.G, accent.B),
+            new Point(0, 0), new Point(0, 1));
+        fillBrush.Freeze();
+        var lineBrush = new SolidColorBrush(accent);
+        lineBrush.Freeze();
+
+        CvWeekLine.Children.Add(new Path { Data = fillGeo, Fill = fillBrush });
+        CvWeekLine.Children.Add(new Path
+        {
+            Data = lineGeo, Stroke = lineBrush, StrokeThickness = 2,
+            StrokeLineJoin = PenLineJoin.Round,
+            StrokeStartLineCap = PenLineCap.Round,
+            StrokeEndLineCap = PenLineCap.Round,
+        });
+
+        // 圆点：今日/选中更大更亮，0 场那天用淡色点，线不断
+        for (int i = 0; i < pts.Length; i++)
+        {
+            bool hot = i == week.Length - 1 || i == _selectedWeekIndex;
+            bool empty = week[i].Matches == 0;
+            double r = hot ? 5.5 : 4;
+            var dot = new Ellipse
+            {
+                Width = r * 2,
+                Height = r * 2,
+                Fill = new SolidColorBrush(empty ? Color.FromArgb(0x59, 0xFF, 0xFF, 0xFF)
+                                                 : hot ? glow : accent),
+                Stroke = hot ? new SolidColorBrush(Color.FromArgb(0xD9, 0xFF, 0xFF, 0xFF)) : null,
+                StrokeThickness = hot ? 1.5 : 0,
+            };
+            Canvas.SetLeft(dot, pts[i].X - r);
+            Canvas.SetTop(dot, pts[i].Y - r);
+            CvWeekLine.Children.Add(dot);
+        }
+    }
+
+    /// <summary>窗口缩放时重画曲线：只清去重 key 就走正常刷新，不动数据。</summary>
+    private void CvWeekLine_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        _homeStatsKey = string.Empty;
+        RefreshHomeStats();
     }
 
     private static string WeekDayCn(DayOfWeek d) => d switch

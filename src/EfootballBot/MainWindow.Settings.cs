@@ -7,6 +7,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using EfootballBot.Core;
@@ -231,7 +232,7 @@ public partial class MainWindow
 
         // 画面捕获方式（0=WGC 默认 / 1=DXGI 桌面复制）
         CmbCaptureMode.SelectedIndex = _cfg.CaptureMode == EfootballBot.Core.Config.CaptureMode.Dxgi ? 1 : 0;
-        ChkPageTransition.IsChecked = _cfg.Appearance.PageTransition;
+        CmbMotionMode.SelectedIndex = (int)_cfg.Appearance.MotionMode;
 
         // OCR 引擎（下拉项：0=SimdPaddle 默认 / 1=RapidV6 / 2=Unlimited-OCR 外部服务 / 3=Rust sidecar；
         // 旧配置 Windows 值已删引擎，一并落 SimdPaddle）
@@ -464,7 +465,14 @@ public partial class MainWindow
         _cfg.CaptureMode = CmbCaptureMode.SelectedIndex == 1
             ? EfootballBot.Core.Config.CaptureMode.Dxgi
             : EfootballBot.Core.Config.CaptureMode.Wgc;
-        _cfg.Appearance.PageTransition = ChkPageTransition.IsChecked == true;
+        _cfg.Appearance.MotionMode = CmbMotionMode.SelectedIndex switch
+        {
+            1 => MotionPreference.ForceOn,
+            2 => MotionPreference.ForceOff,
+            _ => MotionPreference.FollowSystem,
+        };
+        // 旧版二态字段随新三态同步，降级到旧版时仍读得到等效值。
+        _cfg.Appearance.PageTransition = _cfg.Appearance.AnimationsEnabled;
 
         // 下拉项 → 引擎（0=SimdPaddle 默认 / 1=RapidV6-small / 2=Unlimited-OCR 外部服务 / 3=Rust sidecar）
         _cfg.OcrEngine = CmbOcrEngine.SelectedIndex switch
@@ -1286,6 +1294,70 @@ public partial class MainWindow
         BtnApplyUpdate_Click(sender, e);
     }
 
+    // O4：更新进度条平滑（复用同一个 DoubleAnimation，回调只改 To，不排队）。
+    private DoubleAnimation? _pbUpdateAnim;
+    private double _pbUpdateAnimTarget;
+    private DateTime _pbUpdateLastReportAt = DateTime.MinValue;
+    private bool _pbUpdateAnimating;
+
+    /// <summary>
+    /// O4：进度条平滑。180ms CubicEase EaseOut（DurationNormal）。
+    /// 只在 |Δ| &gt; Maximum 的 2% 或距上次回调 ≥200ms 时播；高频小步进直接跟上。
+    /// 播着时新回调到达只改动画目标（To），不新建 Storyboard、不排队。
+    /// 门控关时直接赋值。播完把 Value 落到最新目标值。
+    /// </summary>
+    private void SetUpdateProgressSmooth(long bytes, long total)
+    {
+        double max = Math.Max(1, total > 0 ? total : PbUpdate.Maximum);
+        if (total > 0) PbUpdate.Maximum = total;
+        double target = Math.Clamp(bytes, 0, max);
+        if (!_cfg.Appearance.AnimationsEnabled)
+        {
+            if (_pbUpdateAnimating)
+            {
+                PbUpdate.BeginAnimation(ProgressBar.ValueProperty, null);
+                _pbUpdateAnimating = false;
+            }
+            PbUpdate.Value = target;
+            return;
+        }
+        _pbUpdateAnimTarget = target;
+        var now = DateTime.Now;
+        double delta = Math.Abs(target - PbUpdate.Value);
+        bool bigJump = delta > max * 0.02;
+        bool quietGap = (now - _pbUpdateLastReportAt).TotalMilliseconds >= 200;
+        _pbUpdateLastReportAt = now;
+        if (_pbUpdateAnimating)
+        {
+            // 已在播：只改目标，不新建动画/不排队
+            if (_pbUpdateAnim is not null) _pbUpdateAnim.To = target;
+            return;
+        }
+        if (!bigJump && !quietGap)
+        {
+            PbUpdate.Value = target; // 高频小步进：直接跟上，不起动画
+            return;
+        }
+        if (_pbUpdateAnim is null)
+        {
+            _pbUpdateAnim = new DoubleAnimation
+            {
+                Duration = MotionGate.NormalDuration,
+                EasingFunction = MotionGate.EaseOut(),
+            };
+            _pbUpdateAnim.Completed += (_, _) =>
+            {
+                _pbUpdateAnimating = false;
+                PbUpdate.BeginAnimation(ProgressBar.ValueProperty, null);
+                PbUpdate.Value = _pbUpdateAnimTarget;
+            };
+        }
+        _pbUpdateAnim.From = null; // 从当前显示值起
+        _pbUpdateAnim.To = target;
+        _pbUpdateAnimating = true;
+        PbUpdate.BeginAnimation(ProgressBar.ValueProperty, _pbUpdateAnim);
+    }
+
     private async void BtnApplyUpdate_Click(object sender, RoutedEventArgs e)
     {
         // 守卫：正在下载/应用时再次点击（横幅或面板任一入口）直接忽略，
@@ -1301,13 +1373,14 @@ public partial class MainWindow
         // 先按整包大小定好量程：连接/等首字节阶段进度条也是「有刻度」的，
         // 而不是停在默认的 100 空槽上看着像坏了。差量补丁会按补丁实际大小重置。
         PbUpdate.Maximum = Math.Max(1, _pendingUpdate.TotalBytes);
+        PbUpdate.BeginAnimation(ProgressBar.ValueProperty, null);
+        _pbUpdateAnimating = false;
         PbUpdate.Value = 0;
         TxtUpdateStatus.Text = $"下载 v{_pendingUpdate.Version}…";
 
         var progress = new Progress<(long Bytes, long Total)>(p =>
         {
-            if (p.Total > 0) PbUpdate.Maximum = p.Total;
-            PbUpdate.Value = p.Bytes;
+            SetUpdateProgressSmooth(p.Bytes, p.Total);
             // 差量流程会先下补丁再本地应用：下满后到进程重启之间还有一段校验/打补丁，
             // 不能一直显示“下载中 100%”。
             TxtUpdateStatus.Text = p.Total > 0 && p.Bytes >= p.Total

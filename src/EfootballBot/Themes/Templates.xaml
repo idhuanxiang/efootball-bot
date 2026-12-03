@@ -120,33 +120,76 @@
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="RadioButton">
-                    <Border x:Name="bd" CornerRadius="18" Background="Transparent"
-                            BorderBrush="Transparent" BorderThickness="1" Margin="2,0" Padding="18,0"
-                            RenderTransformOrigin="0.5,0.5">
-                        <Border.RenderTransform>
+                    <Grid x:Name="root" RenderTransformOrigin="0.5,0.5">
+                        <Grid.RenderTransform>
                             <ScaleTransform ScaleX="1" ScaleY="1"/>
-                        </Border.RenderTransform>
-                        <Grid>
+                        </Grid.RenderTransform>
+                        <Border x:Name="bd" CornerRadius="18" Background="Transparent"
+                                BorderBrush="Transparent" BorderThickness="1" Margin="2,0"/>
+                        <!-- 选中层：与 bd 同形叠加，只做透明度交叉淡化（不改刷子颜色，避开模板内联冻结画笔问题） -->
+                        <Border x:Name="selBg" CornerRadius="18" Background="{DynamicResource NavPillFill}"
+                                BorderBrush="{DynamicResource LiquidGlassStroke}" BorderThickness="1" Margin="2,0"
+                                Opacity="0" IsHitTestVisible="False"/>
+                        <Grid Margin="20,1">
                             <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                             <Border x:Name="ind" Width="26" Height="2.5" CornerRadius="1.25"
                                     Background="{DynamicResource SelectBar}"
                                     HorizontalAlignment="Center" VerticalAlignment="Bottom"
                                     Margin="0,0,0,6" Opacity="0"/>
                         </Grid>
-                    </Border>
+                    </Grid>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsMouseOver" Value="True">
                             <Setter TargetName="bd" Property="Background" Value="{DynamicResource HoverOverlay}"/>
                             <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
                         </Trigger>
                         <Trigger Property="IsChecked" Value="True">
-                            <Setter TargetName="bd" Property="Background" Value="{DynamicResource NavPillFill}"/>
-                            <Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource LiquidGlassStroke}"/>
-                            <Setter TargetName="ind" Property="Opacity" Value="1"/>
                             <Setter Property="Foreground" Value="{DynamicResource SelectFg}"/>
+                            <Trigger.EnterActions>
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="selBg"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         To="1" Duration="{StaticResource DurationFast}"
+                                                         EasingFunction="{StaticResource EasingStandard}"/>
+                                        <DoubleAnimation Storyboard.TargetName="ind"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         To="1" Duration="{StaticResource DurationFast}"
+                                                         EasingFunction="{StaticResource EasingStandard}"/>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </Trigger.EnterActions>
+                            <Trigger.ExitActions>
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="selBg"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         To="0" Duration="{StaticResource DurationFast}"
+                                                         EasingFunction="{StaticResource EasingStandard}"/>
+                                        <DoubleAnimation Storyboard.TargetName="ind"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         To="0" Duration="{StaticResource DurationFast}"
+                                                         EasingFunction="{StaticResource EasingStandard}"/>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </Trigger.ExitActions>
                         </Trigger>
                         <Trigger Property="IsPressed" Value="True">
-                            <Setter TargetName="bd" Property="RenderTransform"><Setter.Value><ScaleTransform ScaleX="0.97" ScaleY="0.97"/></Setter.Value></Setter>
+                            <Setter TargetName="root" Property="RenderTransform"><Setter.Value><ScaleTransform ScaleX="0.97" ScaleY="0.97"/></Setter.Value></Setter>
+                            <Trigger.ExitActions>
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="root"
+                                                         Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)"
+                                                         From="0.97" To="1" Duration="{StaticResource DurationFast}"
+                                                         EasingFunction="{StaticResource EasingStandard}"/>
+                                        <DoubleAnimation Storyboard.TargetName="root"
+                                                         Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)"
+                                                         From="0.97" To="1" Duration="{StaticResource DurationFast}"
+                                                         EasingFunction="{StaticResource EasingStandard}"/>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </Trigger.ExitActions>
                         </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>

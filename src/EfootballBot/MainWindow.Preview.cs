@@ -7,6 +7,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using EfootballBot.Core;
@@ -372,6 +373,212 @@ public partial class MainWindow
             _dwmPreview = null;
         }
         _dwmUnhealthyTicks = 0;
+    }
+
+    // ---------------- 主题浮层 / 右栏动效（H1/H8/O6 + H9 门控接线） ----------------
+    // 注意：ShowThemeOverlay / HideThemeOverlay / SetRightPanelCollapsed 在
+    // MainWindow.Navigation.cs（另一代理范围），这里只挂 XAML 事件钩子
+    // （ThemeOverlay / RightPanel 的 IsVisibleChanged），不动导航逻辑。
+
+    /// <summary>H9 门控接线：Loaded 时把静态 helper 的门控接到 _cfg（MotionMode 三态 × 系统值），
+    /// 并把 O1 的淡入目标接到中栏内容 Grid。未接线前 helper 回落为跟随系统。</summary>
+    private void MainWindow_MotionGateLoaded(object sender, RoutedEventArgs e)
+    {
+        MotionGate.AnimationsEnabledProvider = () => _cfg.Appearance.AnimationsEnabled;
+        ThemeManager.ThemeFadeTargetProvider = () => CenterContentGrid;
+        // O1：延迟重写落定后，用实际落定的值重跑卡片高亮（HighlightThemeCard /
+        // HighlightWorldCard 在 ApplyTheme 返回后同步读资源，延迟重写时读到旧 Token）
+        ThemeManager.DeferredApplyCompleted = (theme, world) =>
+        {
+            HighlightThemeCard(theme);
+            HighlightWorldCard(world);
+        };
+    }
+
+    // ----- H1 主题浮层 -----
+    private bool _themeOverlayExiting;
+    private bool _themeOverlaySuppressEnter;
+
+    private void ThemeOverlay_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (ThemeOverlay is null || ThemeDialogCard is null) return;
+        if (e.NewValue is true)
+        {
+            if (_themeOverlaySuppressEnter)
+            {
+                // 退场重显（见下方 false 分支）：只为播淡出而短暂 Visible，不播入场
+                _themeOverlaySuppressEnter = false;
+                return;
+            }
+            // 浮层可点（退场期间曾禁点，见 false 分支）
+            ThemeOverlay.IsHitTestVisible = true;
+            if (_themeOverlayExiting)
+            {
+                // 退场动画进行中用户又打开了浮层：取消待定的隐藏，重新播入场
+                _themeOverlayExiting = false;
+            }
+            if (SldGlassTint is not null && !_glassTintSettleHooked)
+                HookGlassTintSettle();
+            OverlayTransition.PlayEnter(ThemeOverlay, ThemeDialogCard);
+        }
+        else
+        {
+            if (_themeOverlayExiting)
+            {
+                // 退场动画播完后的最终隐藏（或退场中又被关一次）：只清标志，不再播
+                _themeOverlayExiting = false;
+                return;
+            }
+            if (!IsLoaded || !MotionGate.AnimationsEnabled) return; // 门控关：瞬时隐藏，不动
+            // HideThemeOverlay 已把 Visibility 置为 Collapsed；为播 100ms 淡出，
+            // 先短暂重显（不播入场、禁点 100ms），淡出播完再真正隐藏。
+            ThemeOverlay.IsHitTestVisible = false;
+            _themeOverlaySuppressEnter = true;
+            _themeOverlayExiting = true;
+            ThemeOverlay.Visibility = Visibility.Visible;
+            OverlayTransition.PlayExit(ThemeOverlay, () =>
+            {
+                if (!_themeOverlayExiting) return; // 期间又打开了：不隐藏
+                ThemeOverlay.Visibility = Visibility.Collapsed; // 触发 false 分支清标志
+            });
+        }
+    }
+
+    // ----- H8 玻璃浓度滑杆：松手收尾 -----
+    private bool _glassTintSettleHooked;
+
+    /// <summary>
+    /// H8：只挂抬起/按键。拖动中 ValueChanged 只重建画笔（即时跟手，不加动画）；
+    /// 松手（鼠标抬起）或键盘调完（方向键/翻页/Home/End）后，对预览区做一次
+    /// 150ms 透明度淡入收尾。绝不对每次 ApplyGlassTint 调用加动画。
+    /// </summary>
+    private void HookGlassTintSettle()
+    {
+        if (SldGlassTint is null || _glassTintSettleHooked) return;
+        _glassTintSettleHooked = true;
+        SldGlassTint.PreviewMouseLeftButtonUp += (_, _) => OverlayTransition.PlayGlassSettle(GlassPreviewBox);
+        SldGlassTint.PreviewKeyUp += (_, e) =>
+        {
+            if (e.Key is Key.Left or Key.Right or Key.Up or Key.Down
+                or Key.PageUp or Key.PageDown or Key.Home or Key.End)
+                OverlayTransition.PlayGlassSettle(GlassPreviewBox);
+        };
+    }
+
+    // ----- O6 右栏收起/展开 -----
+    private int _rightPanelAnimGen;
+    private bool _rightPanelSuppressNext;
+
+    private void RightPanel_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (_rightPanelSuppressNext)
+        {
+            // 本动画为收尾而做的短暂重显/隐藏，不是用户切换：不重复起播
+            _rightPanelSuppressNext = false;
+            return;
+        }
+        if (!IsLoaded || RightPanel is null || RightCol is null) return;
+        if (!MotionGate.AnimationsEnabled) return; // 门控关：瞬时切换，不动列宽
+        int gen = ++_rightPanelAnimGen;
+        // SetRightPanelCollapsed 正在同步执行中（Visibility 先改、列宽后改），布局还没跑：
+        // 用 Normal 优先级排到它后面、布局前面，再读最终列宽并起播。
+        Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() =>
+        {
+            if (gen != _rightPanelAnimGen) return;
+            if (e.NewValue is true) PlayRightPanelExpand(gen);
+            else PlayRightPanelCollapse(gen);
+        }));
+    }
+
+    private void PlayRightPanelExpand(int gen)
+    {
+        // SetRightPanelCollapsed 已定好最终列宽（像素保存值或 0.55*）与 Min/MaxWidth 320/540；
+        // 先记下来，动画结束时原样恢复，避免像素目标与星号布局的微小偏差造成跳变。
+        var finalWidth = RightCol.Width;
+        double targetPx = finalWidth.IsStar ? ComputeRightStarWidth() : Math.Clamp(finalWidth.Value, 320, 540);
+        if (targetPx <= 0) return;
+        RightCol.MinWidth = 0;
+        RightCol.MaxWidth = 540;
+        RightCol.Width = new GridLength(0, GridUnitType.Pixel);
+        StartRightPanelSlide(gen, fromX: 24, toX: 0, fromOpacity: 0, toOpacity: 1,
+            fromWidth: 0, toWidth: targetPx,
+            onDone: () =>
+            {
+                RightCol.Width = finalWidth;
+                RightCol.MinWidth = 320;
+                RightCol.MaxWidth = 540;
+            });
+    }
+
+    private void PlayRightPanelCollapse(int gen)
+    {
+        // SetRightPanelCollapsed 已把列宽/Min/MaxWidth 置 0；布局还没跑，
+        // ActualWidth 仍是收起前的宽度——用它做动画起点。
+        double startWidth = RightCol.ActualWidth;
+        if (startWidth <= 0) return;
+        _rightPanelSuppressNext = true;
+        RightPanel.Visibility = Visibility.Visible;
+        RightCol.MinWidth = 0;
+        RightCol.MaxWidth = 540;
+        RightCol.Width = new GridLength(startWidth, GridUnitType.Pixel);
+        StartRightPanelSlide(gen, fromX: 0, toX: 24, fromOpacity: 1, toOpacity: 0,
+            fromWidth: startWidth, toWidth: 0,
+            onDone: () =>
+            {
+                _rightPanelSuppressNext = true;
+                RightPanel.Visibility = Visibility.Collapsed;
+                RightCol.Width = new GridLength(0);
+                RightCol.MinWidth = 0;
+                RightCol.MaxWidth = 0;
+            });
+    }
+
+    /// <summary>0.55* 列的目标像素：按中栏 Grid 的星号分配算（中 1.45* / 右 0.55*，左栏 196 固定），再按 320–540 夹紧；中栏 MinWidth 460 不足时右栏让位。</summary>
+    private double ComputeRightStarWidth()
+    {
+        if (VisualTreeHelper.GetParent(RightPanel) is not Grid host || host.ActualWidth <= 0)
+            return 320;
+        double available = Math.Max(0, host.ActualWidth - LeftCol.ActualWidth);
+        double target = Math.Clamp(available * 0.55 / 2.0, 320, 540);
+        if (available - target < 460) target = Math.Max(0, available - 460);
+        return target;
+    }
+
+    /// <summary>O6：180ms 平移（RenderTransform）+ 透明度 + 列宽代理动画，三者并行；只在收起/展开切换时跑一次。</summary>
+    private void StartRightPanelSlide(int gen, double fromX, double toX, double fromOpacity, double toOpacity,
+        double fromWidth, double toWidth, Action onDone)
+    {
+        var ease = MotionGate.EaseOut();
+        var duration = MotionGate.NormalDuration;
+        var slide = RightPanel.RenderTransform as TranslateTransform;
+        if (slide is null)
+        {
+            slide = new TranslateTransform();
+            RightPanel.RenderTransform = slide;
+        }
+        RightPanel.BeginAnimation(UIElement.OpacityProperty, null);
+        RightPanel.Opacity = fromOpacity;
+        slide.BeginAnimation(TranslateTransform.XProperty, null);
+        slide.X = fromX;
+
+        var widthAnim = new DoubleAnimation(fromWidth, toWidth, duration) { EasingFunction = ease };
+        widthAnim.Completed += (_, _) =>
+        {
+            if (gen != _rightPanelAnimGen) return;
+            // 宽度代理动画不清掉：清掉会让代理属性回到初值并回调写回旧宽度；
+            // HoldEnd 留着即最终值，下次切换起播新动画时会替换。
+            RightPanel.BeginAnimation(UIElement.OpacityProperty, null);
+            RightPanel.Opacity = 1;
+            slide.BeginAnimation(TranslateTransform.XProperty, null);
+            slide.X = 0;
+            onDone();
+        };
+        RightPanel.BeginAnimation(UIElement.OpacityProperty,
+            new DoubleAnimation(toOpacity, duration) { EasingFunction = ease });
+        slide.BeginAnimation(TranslateTransform.XProperty,
+            new DoubleAnimation(toX, duration) { EasingFunction = ease });
+        OverlayTransition.SetAnimatedRightWidth(RightPanel, fromWidth);
+        RightPanel.BeginAnimation(OverlayTransition.AnimatedRightWidthProperty, widthAnim);
     }
 }
 

@@ -201,13 +201,45 @@ public partial class MainWindow
     private static readonly Duration PageFade = new(TimeSpan.FromMilliseconds(180));
 
     /// <summary>
+    /// H9：系统“动画效果”开关（Windows 设置 → 辅助功能 → 视觉效果 → “动画效果”，
+    /// 底层 SPI_GETCLIENTAREAANIMATION；WPF 映射即 SystemParameters.ClientAreaAnimation）。
+    /// MainWindow 类型首次加载（即启动建窗）时由静态构造读一次并缓存到
+    /// AppearanceConfig.MotionReduced，之后所有动画入口只读该标志，不重复读系统值。
+    /// 读失败（如无桌面环境的测试进程）默认 false（动效开），绝不让类型初始化失败。
+    /// 更理想的调用点是 App.StartGui() 建窗前调 AppearanceConfig.RefreshMotionReduced
+    ///（App.xaml.cs 不在本任务范围内，见汇报）；此处静态初始化是兜底，保证不调也生效。
+    /// 静态构造只跑一次，结果已缓存进 AppearanceConfig.MotionReduced，不另存字段。
+    /// </summary>
+    static MainWindow()
+    {
+        _ = ReadSystemMotionReduced();
+    }
+
+    private static bool ReadSystemMotionReduced()
+    {
+        try
+        {
+            bool clientAreaAnimation = SystemParameters.ClientAreaAnimation;
+            AppearanceConfig.RefreshMotionReduced(clientAreaAnimation);
+            return !clientAreaAnimation;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
     /// 切页动效：淡入 + 4 px 上浮，EaseOut。页面已有的 RenderTransform 不动它（只做淡入）；
     /// 配置关闭或窗口未加载时直接落到稳定态，避免出现半透明页面。
     /// </summary>
     private void AnimatePageIn(FrameworkElement? el)
     {
         if (el is null) return;
-        if (_cfg.Appearance.PageTransition != true || !IsLoaded)
+        // H9：总门控改为 AnimationsEnabled（MotionMode 三态 × 系统 MotionReduced）：
+        // 跟随系统且系统关动画 → 关；强制关闭 → 关；强制开启 → 开。
+        // 旧二态 PageTransition 已由配置迁移折进 MotionMode，此处不再单读它。
+        if (!_cfg.Appearance.AnimationsEnabled || !IsLoaded)
         {
             el.BeginAnimation(OpacityProperty, null);
             el.Opacity = 1;

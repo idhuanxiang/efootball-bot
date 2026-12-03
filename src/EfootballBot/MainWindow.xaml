@@ -4,6 +4,7 @@
         xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
         xmlns:views="clr-namespace:EfootballBot.Views"
         xmlns:shell="clr-namespace:EfootballBot.Views.Shell"
+        xmlns:fx="clr-namespace:EfootballBot.Core.UI"
         ExtendsContentIntoTitleBar="True"
         WindowBackdropType="Acrylic"
         Title="eFootball 挂机助手（手柄后台版）" Height="780" Width="1260"
@@ -13,7 +14,7 @@
         FontFamily="{StaticResource UiFont}"
         UseLayoutRounding="True" SnapsToDevicePixels="True"
         TextOptions.TextFormattingMode="Ideal" TextOptions.TextRenderingMode="ClearType"
-        SizeChanged="MainWindow_SizeChanged">
+        SizeChanged="MainWindow_SizeChanged" Loaded="MainWindow_MotionGateLoaded">
 
     <!-- 根容器保持完全透明：黑色毛玻璃的「透」来自窗口底那一层半透明黑 + 系统 Acrylic。
          这里若再铺一层 WindowBg，两层叠加会把透明度吃掉（约 95% 不透明），壁纸模糊就透不进来。
@@ -340,7 +341,7 @@
                 </Grid>
             </Border>
 
-            <Grid Grid.Row="1" Margin="20,18,20,18">
+            <Grid x:Name="CenterContentGrid" Grid.Row="1" Margin="20,18,20,18">
 
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto"/>
@@ -449,6 +450,7 @@
                                             <Border VerticalAlignment="Bottom" Margin="4,0,4,52" Height="1" Background="#10FFFFFF" IsHitTestVisible="False"/>
                                             <Border VerticalAlignment="Bottom" Margin="4,0,4,26" Height="1" Background="{DynamicResource Divider}" IsHitTestVisible="False"/>
                                             <UniformGrid x:Name="HomeWeekBars" Rows="1" Columns="7"/>
+                                            <Canvas x:Name="CvWeekLine" IsHitTestVisible="False" SizeChanged="CvWeekLine_SizeChanged"/>
                                         </Grid>
                                     </StackPanel>
 
@@ -833,7 +835,7 @@
             </GridSplitter.Template>
         </GridSplitter>
         <Border x:Name="RightPanel" Grid.Column="2" Margin="4,8,8,8" CornerRadius="16"
-                Background="{DynamicResource SideRightBg}"
+                Background="{DynamicResource SideRightBg}" IsVisibleChanged="RightPanel_IsVisibleChanged"
                 BorderBrush="{DynamicResource LiquidGlassStroke}" BorderThickness="1">
             <Grid Margin="14,14,14,12">
                 <Grid.RowDefinitions>
@@ -876,9 +878,9 @@
                 <Border x:Name="PreviewFrame" Grid.Row="2" Background="{DynamicResource PreviewBg}" BorderBrush="{DynamicResource CardBorder}"
                         BorderThickness="1" CornerRadius="10" Height="176" ClipToBounds="True">
                     <Grid>
-                        <Image x:Name="Preview" Stretch="Uniform"/>
+                        <Image x:Name="Preview" Stretch="Uniform" fx:PreviewTransition.FadeOnSourceChange="True"/>
                         <!-- 无信号占位（Preview.Source 为空时自动出现） -->
-                        <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center"
+                        <StackPanel x:Name="PreviewPlaceholder" HorizontalAlignment="Center" VerticalAlignment="Center"
                                     IsHitTestVisible="False">
                             <StackPanel.Style>
                                 <Style TargetType="StackPanel">
@@ -905,7 +907,8 @@
                         <Border HorizontalAlignment="Left" VerticalAlignment="Bottom" MaxWidth="260"
                                 Margin="8,0,8,8" Background="{DynamicResource ScrimSoft}" CornerRadius="6" Padding="8,3.5">
                             <TextBlock x:Name="TxtScreen" Text="当前画面：—" Foreground="{DynamicResource TextPrimary}"
-                                       FontSize="{StaticResource FontSize10_5}" TextTrimming="CharacterEllipsis"/>
+                                       FontSize="{StaticResource FontSize10_5}" TextTrimming="CharacterEllipsis"
+                                       fx:TextFade.FadeOnTextChange="True" fx:TextFade.FadeDurationMs="120" fx:TextFade.FadeFrom="0"/>
                         </Border>
                     </Grid>
                 </Border>
@@ -930,7 +933,7 @@
                                 <TextBlock Text="完成场次" Style="{StaticResource MetricLabel}" VerticalAlignment="Center" Margin="0,0,6,0"/>
                                 <Viewbox Grid.Column="1" Stretch="Uniform" StretchDirection="DownOnly"
                                          HorizontalAlignment="Right" VerticalAlignment="Center">
-                                    <TextBlock x:Name="StMatches" Text="0" Style="{StaticResource MetricValue}"/>
+                                    <TextBlock x:Name="StMatches" Text="0" Style="{StaticResource MetricValue}" fx:TextFade.FadeOnTextChange="True" fx:TextFade.IntThreshold="1"/>
                                 </Viewbox>
                             </Grid>
                         </Border>
@@ -943,7 +946,7 @@
                                 <TextBlock Text="关键比赛" Style="{StaticResource MetricLabel}" VerticalAlignment="Center" Margin="0,0,6,0"/>
                                 <Viewbox Grid.Column="1" Stretch="Uniform" StretchDirection="DownOnly"
                                          HorizontalAlignment="Right" VerticalAlignment="Center">
-                                    <TextBlock x:Name="StKey" Text="0" Style="{StaticResource MetricValue}"/>
+                                    <TextBlock x:Name="StKey" Text="0" Style="{StaticResource MetricValue}" fx:TextFade.FadeOnTextChange="True" fx:TextFade.IntThreshold="1"/>
                                 </Viewbox>
                             </Grid>
                         </Border>
@@ -956,7 +959,7 @@
                                 <TextBlock Text="球员满级" Style="{StaticResource MetricLabel}" VerticalAlignment="Center" Margin="0,0,6,0"/>
                                 <Viewbox Grid.Column="1" Stretch="Uniform" StretchDirection="DownOnly"
                                          HorizontalAlignment="Right" VerticalAlignment="Center">
-                                    <TextBlock x:Name="StMaxed" Text="0" Style="{StaticResource MetricValue}"/>
+                                    <TextBlock x:Name="StMaxed" Text="0" Style="{StaticResource MetricValue}" fx:TextFade.FadeOnTextChange="True" fx:TextFade.IntThreshold="1"/>
                                 </Viewbox>
                             </Grid>
                         </Border>
@@ -984,7 +987,7 @@
                                 <TextBlock Text="当前组别" Style="{StaticResource MetricLabel}" VerticalAlignment="Center" Margin="0,0,6,0"/>
                                 <Viewbox Grid.Column="1" Stretch="Uniform" StretchDirection="DownOnly"
                                          HorizontalAlignment="Right" VerticalAlignment="Center">
-                                    <TextBlock x:Name="StDivision" Text="—" Style="{StaticResource MetricValue}"/>
+                                    <TextBlock x:Name="StDivision" Text="—" Style="{StaticResource MetricValue}" fx:TextFade.FadeOnTextChange="True" fx:TextFade.IntThreshold="1"/>
                                 </Viewbox>
                             </Grid>
                         </Border>
@@ -999,7 +1002,7 @@
                                 <TextBlock x:Name="RatingLabel" Text="实力评分" Style="{StaticResource MetricLabel}" VerticalAlignment="Center" Margin="0,0,6,0"/>
                                 <Viewbox Grid.Column="1" Stretch="Uniform" StretchDirection="DownOnly"
                                          HorizontalAlignment="Right" VerticalAlignment="Center">
-                                    <TextBlock x:Name="StRating" Text="—" Style="{StaticResource MetricValue}"/>
+                                    <TextBlock x:Name="StRating" Text="—" Style="{StaticResource MetricValue}" fx:TextFade.FadeOnTextChange="True" fx:TextFade.IntThreshold="1"/>
                                 </Viewbox>
                             </Grid>
                         </Border>
@@ -1066,6 +1069,7 @@
                     <Border Grid.Row="2" Style="{StaticResource Inset}" Margin="0,8,0,0" Padding="4,4">
                         <Grid>
                             <ListBox x:Name="LogList" Background="Transparent" BorderThickness="0"
+                                     fx:ScrollViewerHelper.EnableSmoothLogFollow="True"
                                      Margin="2" FontFamily="{StaticResource NumberFont}" FontSize="{StaticResource FontSize11_5}"
                                      VirtualizingPanel.ScrollUnit="Pixel"
                                      IsVisibleChanged="LogList_IsVisibleChanged"
@@ -1152,7 +1156,8 @@
 
         <!-- ===== 主题选择覆盖层（首次启动 / 手动触发） ===== -->
         <Border x:Name="ThemeOverlay" Grid.ColumnSpan="4" Background="{DynamicResource Scrim}"
-                Visibility="Collapsed" Panel.ZIndex="999" MouseLeftButtonDown="ThemeOverlay_BackdropClick">
+                Visibility="Collapsed" Panel.ZIndex="999" MouseLeftButtonDown="ThemeOverlay_BackdropClick"
+                IsVisibleChanged="ThemeOverlay_IsVisibleChanged">
             <Grid HorizontalAlignment="Center" VerticalAlignment="Center">
                 <Border Background="{DynamicResource DialogBg}" CornerRadius="16"
                         Effect="{StaticResource FloatShadow}" IsHitTestVisible="False"/>
@@ -1366,7 +1371,7 @@
                                    Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center" Margin="8,0,0,0"/>
                     </StackPanel>
                     <!-- 实时预览：分层液态玻璃（柔和光斑背景 + 独立投影层 + 高光描边 + 内高光） -->
-                    <Border Width="420" Height="84" CornerRadius="14" ClipToBounds="True"
+                    <Border x:Name="GlassPreviewBox" Width="420" Height="84" CornerRadius="14" ClipToBounds="True"
                             HorizontalAlignment="Center" Margin="0,0,0,12"
                             BorderBrush="{DynamicResource CardBorder}" BorderThickness="1"
                             Background="{DynamicResource LiquidGlassPreview}">

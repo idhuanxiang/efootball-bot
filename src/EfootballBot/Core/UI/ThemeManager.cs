@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using Wpf.Ui.Appearance;
@@ -80,8 +81,135 @@ public static class ThemeManager
 
     public static string NormalizeWorld(string? world) => IsGlassWorld(world) ? WorldGlass : WorldFluent;
 
-    /// <summary>把指定暗黑主题 + 外观世界的所有 Token 颜色写入 Application.Current.Resources。</summary>
+    /// <summary>由 MainWindow 接线：O1 淡入的目标（中栏内容 Grid）。未接线时按名查找，找不到则同步重写。</summary>
+    internal static Func<FrameworkElement?>? ThemeFadeTargetProvider { get; set; }
+
+    /// <summary>
+    /// O1 延迟重写完成后的回调（主题, 世界）：MainWindow 接线后用它重跑
+    /// HighlightThemeCard/HighlightWorldCard——那两个方法在 ApplyTheme 返回后
+    /// 同步读资源，延迟重写时读到的是旧 Token，卡片高亮会落后一次点击，
+    /// 必须在重写落定后再跑一次。用实际落定的值回调，不读 Navigation 的待定字段。
+    /// </summary>
+    internal static Action<string, string>? DeferredApplyCompleted { get; set; }
+
+    // O1 主题切换过渡的状态机：0 空闲，1 淡出中（重写待定），2 淡入中。
+    private static int _themeTransitionState;
+    private static string? _pendingTransitionTheme;
+    private static string? _pendingTransitionWorld;
+
+    /// <summary>O1：重写前淡出 100ms（任务明示）。</summary>
+    private static readonly Duration ThemeFadeOutDuration = new(TimeSpan.FromMilliseconds(100));
+
+    /// <summary>O1：重写后淡入 150ms（任务明示）。</summary>
+    private static readonly Duration ThemeFadeInDuration = new(TimeSpan.FromMilliseconds(150));
+
+    /// <summary>
+    /// 主题切换过渡（O1）：点主题卡/世界卡时是“重写前淡出 100ms → 重写 → 淡入 150ms”，
+    /// 只对中栏内容 Grid 做透明度动画，绝不动窗口本身的透明度。
+    /// 切换是低频操作；同值重申（确认按钮）与启动时（窗口未加载）直接同步重写，不播动画。
+    /// 门控关时一律同步重写。淡出/淡入进行中又有新请求：只记最新目标，当前段播完再走一轮。
+    /// </summary>
     public static void ApplyTheme(string? themeName, string? world = null)
+    {
+        var normalized = NormalizeTheme(themeName);
+        var worldNorm = NormalizeWorld(world);
+        bool sameAsActive = string.Equals(normalized, _activeTheme, StringComparison.Ordinal)
+            && string.Equals(worldNorm, _activeWorld, StringComparison.Ordinal);
+        if (!MotionGate.AnimationsEnabled || (sameAsActive && _themeTransitionState == 0))
+        {
+            ApplyThemeCore(normalized, worldNorm);
+            return;
+        }
+        var target = ResolveThemeFadeTarget();
+        if (target is null)
+        {
+            ApplyThemeCore(normalized, worldNorm);
+            return;
+        }
+        if (_themeTransitionState is 1 or 2)
+        {
+            // 正在淡出/淡入：只记最新目标，当前段播完再走一轮（最新请求胜出）
+            _pendingTransitionTheme = normalized;
+            _pendingTransitionWorld = worldNorm;
+            return;
+        }
+        _pendingTransitionTheme = normalized;
+        _pendingTransitionWorld = worldNorm;
+        _themeTransitionState = 1;
+        var fadeOut = new DoubleAnimation(0.0, ThemeFadeOutDuration) { EasingFunction = MotionGate.EaseOut() };
+        fadeOut.Completed += (_, _) =>
+        {
+            if (_themeTransitionState != 1) return;
+            var t = _pendingTransitionTheme ?? normalized;
+            var w = _pendingTransitionWorld ?? worldNorm;
+            _pendingTransitionTheme = null;
+            _pendingTransitionWorld = null;
+            ApplyThemeCore(t, w);
+            RefreshWindowBackground();
+            _themeTransitionState = 2;
+            var fadeIn = new DoubleAnimation(1.0, ThemeFadeInDuration) { EasingFunction = MotionGate.EaseOut() };
+            fadeIn.Completed += (_, _) =>
+            {
+                if (_themeTransitionState != 2) return;
+                _themeTransitionState = 0;
+                target.BeginAnimation(UIElement.OpacityProperty, null);
+                target.Opacity = 1;
+                if (_pendingTransitionTheme is not null)
+                {
+                    var pt = _pendingTransitionTheme;
+                    var pw = _pendingTransitionWorld;
+                    _pendingTransitionTheme = null;
+                    _pendingTransitionWorld = null;
+                    ApplyTheme(pt, pw);
+                }
+            };
+            target.BeginAnimation(UIElement.OpacityProperty, fadeIn);
+            try { DeferredApplyCompleted?.Invoke(t, w); } catch { /* 高亮重跑失败不影响淡入 */ }
+        };
+        target.BeginAnimation(UIElement.OpacityProperty, fadeOut);
+    }
+
+    private static FrameworkElement? ResolveThemeFadeTarget()
+    {
+        try
+        {
+            if (ThemeFadeTargetProvider?.Invoke() is { } provided) return provided;
+            if (Application.Current?.MainWindow is FrameworkElement window && window.IsLoaded)
+                return window.FindName("CenterContentGrid") as FrameworkElement;
+        }
+        catch { /* 找不到目标：同步重写 */ }
+        return null;
+    }
+
+    /// <summary>
+    /// 延迟重写后补刷窗口底色：ApplyTheme 会把 Resources["WindowBg"] 复原成纯色，
+    /// 调用方的 ApplyWindowAppearance 已在旧 Token 下跑过（只贴了旧底色）；
+    /// 这里按新主题重新算玻璃不透明度并写回资源与窗口 Background。
+    /// 只在 O1 的延迟重写路径调用；同步路径不需要（调用方随后即调 ApplyWindowAppearance）。
+    /// </summary>
+    private static void RefreshWindowBackground()
+    {
+        var window = Application.Current?.MainWindow;
+        var app = Application.Current?.Resources;
+        if (window is null || app is null) return;
+        if (app["WindowBg"] is not SolidColorBrush cur) return;
+        byte alpha = ShellAlpha(_activeWorld);
+        var glass = new SolidColorBrush(Color.FromArgb(alpha, cur.Color.R, cur.Color.G, cur.Color.B));
+        glass.Freeze();
+        app["WindowBg"] = glass;
+        window.Background = glass;
+    }
+
+    /// <summary>窗口底色玻璃不透明度（与 ApplyWindowBackdrop 同一套算式，抽出来共用）。</summary>
+    private static byte ShellAlpha(string? world)
+    {
+        int a = IsGlassWorld(world) ? (_activeTheme == Obsidian ? 0x84 : 0x92) : 0xF2;
+        if (IsGlassWorld(world)) a = Math.Clamp(a + (_glassTint - 50) * 2 / 5, 0x60, 0xE6);
+        return (byte)a;
+    }
+
+    /// <summary>把指定暗黑主题 + 外观世界的所有 Token 颜色写入 Application.Current.Resources。</summary>
+    private static void ApplyThemeCore(string? themeName, string? world = null)
     {
         bool glass = IsGlassWorld(world);
         _activeWorld = NormalizeWorld(world);
@@ -342,12 +470,7 @@ public static class ThemeManager
         else if (!IsGlassWorld(world) && want == WindowBackdropType.Acrylic)
             want = WindowBackdropType.Mica;
 
-        int baseShellAlpha = IsGlassWorld(world)
-            ? (_activeTheme == Obsidian ? 0x84 : 0x92)
-            : 0xF2;
-        if (IsGlassWorld(world))
-            baseShellAlpha = Math.Clamp(baseShellAlpha + (_glassTint - 50) * 2 / 5, 0x60, 0xE6);
-        byte shellAlpha = (byte)baseShellAlpha;
+        byte shellAlpha = ShellAlpha(world);
 
         try
         {
