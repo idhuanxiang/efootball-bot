@@ -187,7 +187,9 @@ public partial class MainWindow
         if (idx < 0 || idx >= content.Children.Count) return;
         for (var k = 0; k < content.Children.Count; k++)
             content.Children[k].Visibility = k == idx ? Visibility.Visible : Visibility.Collapsed;
-        AnimatePageIn(content.Children[idx] as FrameworkElement);
+        // 导航期间 OnEnter 正在跑（_suppressSectionFade）：外层切页淡入已覆盖整个面板，内层再淡入一次是重复动画，还会与交错抢 UI 线程、加重顿挫。页内切段（用户点三级页签）时照常播。
+        if (!_suppressSectionFade)
+            AnimatePageIn(content.Children[idx] as FrameworkElement);
 
         // 服务器测速页：关掉外层纵向滚动，内容才能拿到视口高度，
         // 表格的 Star 行才会真正向下撑满（否则 ScrollViewer 用无限高度测量，* 等于 Auto）。
@@ -198,8 +200,14 @@ public partial class MainWindow
         sv.ScrollToTop();
     }
 
-    /// <summary>切页动效时长：180 ms（短到不拖节奏，长到能看清方向）。</summary>
-    private static readonly Duration PageFade = new(TimeSpan.FromMilliseconds(180));
+    /// <summary>切页动效时长：280 ms（v1.1.5.7 柔和化：180 → 280，起手不再一下蹦过去）。</summary>
+    private static readonly Duration PageFade = new(TimeSpan.FromMilliseconds(280));
+
+    /// <summary>切页上浮距离：8 px（v1.1.5.7 柔和化：4 → 8）。</summary>
+    private const double PageSlideDistance = 8;
+
+    /// <summary>切页交错级差：页面内卡片组逐个晚 40 ms 起播。</summary>
+    private static readonly TimeSpan StaggerStep = TimeSpan.FromMilliseconds(40);
 
     /// <summary>
     /// H9：系统“动画效果”开关（Windows 设置 → 辅助功能 → 视觉效果 → “动画效果”，
@@ -231,7 +239,9 @@ public partial class MainWindow
     }
 
     /// <summary>
-    /// 切页动效：淡入 + 4 px 上浮，EaseOut。页面已有的 RenderTransform 不动它（只做淡入）；
+    /// 切页动效：淡入 + 8 px 上浮，缓动走 MotionGate.EaseOut（= Tokens.xaml 的 EasingStandard，
+    /// v1.1.5.7 已是 QuinticEase EaseOut）。页面已有的 RenderTransform 不动它（只做淡入）；
+    /// 页面内可枚举的卡片组再逐个晚 40 ms 淡入 + 上浮（见 StaggerChildrenIn）。
     /// 配置关闭或窗口未加载时直接落到稳定态，避免出现半透明页面。
     /// </summary>
     private void AnimatePageIn(FrameworkElement? el)
@@ -247,7 +257,7 @@ public partial class MainWindow
             return;
         }
 
-        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var ease = MotionGate.EaseOut();
         el.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, 1.0, PageFade) { EasingFunction = ease });
 
         if (el.RenderTransform is null or MatrixTransform)
@@ -255,8 +265,75 @@ public partial class MainWindow
             var slide = new TranslateTransform();
             el.RenderTransform = slide;
             slide.BeginAnimation(TranslateTransform.YProperty,
-                new DoubleAnimation(4, 0, PageFade) { EasingFunction = ease });
+                new DoubleAnimation(PageSlideDistance, 0, PageFade) { EasingFunction = ease });
         }
+
+        StaggerChildrenIn(el);
+    }
+
+    /// <summary>
+    /// 切页交错：页面内容面板的直接可见子元素（卡片组）逐个晚 40 ms 淡入 + 上浮，
+    /// 只错开起播时间，不改时长 / 位移 / 缓动。
+    /// 只取一层直接子元素：单卡片 / 单容器页面自然只有 0–1 个起播项，不硬凑。
+    /// 子元素沿用页面同一规则：已有 RenderTransform 的只淡入、不上浮。
+    /// 延迟起播前先把子元素基值 Opacity 置 0（否则延迟期内会以满透明闪现），
+    /// 播完按 FadeHelper 的收尾语义清动画并把基值扶回 1。
+    /// </summary>
+    private static void StaggerChildrenIn(FrameworkElement el)
+    {
+        Panel? panel = FindContentPanel(el);
+        if (panel is null) return;
+        int index = 0;
+        foreach (UIElement child in panel.Children)
+        {
+            if (child is not FrameworkElement card || card.Visibility != Visibility.Visible) continue;
+            var delay = TimeSpan.FromMilliseconds(StaggerStep.TotalMilliseconds * index++);
+            var ease = MotionGate.EaseOut();
+            // FadeHelper.FadeFromTo 的同一写法：先清旧动画并落到起点，避免与上一轮残留动画叠加跳变。
+            card.BeginAnimation(OpacityProperty, null);
+            card.Opacity = 0;
+            var fade = new DoubleAnimation(0.0, 1.0, PageFade) { EasingFunction = ease, BeginTime = delay };
+            fade.Completed += (_, _) =>
+            {
+                card.BeginAnimation(OpacityProperty, null);
+                card.Opacity = 1;
+            };
+            card.BeginAnimation(OpacityProperty, fade);
+            if (card.RenderTransform is null or MatrixTransform)
+            {
+                var slide = new TranslateTransform();
+                card.RenderTransform = slide;
+                slide.BeginAnimation(TranslateTransform.YProperty,
+                    new DoubleAnimation(PageSlideDistance, 0, PageFade) { EasingFunction = ease, BeginTime = delay });
+            }
+        }
+    }
+
+    /// <summary>
+    /// 找页面内可枚举卡片组的容器：el 本身是面板就取它；否则沿 Content / Child 单链解开
+    /// （ScrollViewer → 内容面板；UserControl → ScrollViewer → 内容面板 / Border → 内容面板；
+    /// Border 卡片 → 内层 StackPanel / Grid）。只解单链、不按名找元素，找不到返回 null。
+    /// </summary>
+    private static Panel? FindContentPanel(FrameworkElement el)
+    {
+        DependencyObject current = el;
+        for (int depth = 0; depth < 3; depth++)
+        {
+            switch (current)
+            {
+                case Panel panel:
+                    return panel;
+                case ContentControl content when content.Content is DependencyObject inner:
+                    current = inner;
+                    break;
+                case Decorator decorator when decorator.Child is not null:
+                    current = decorator.Child;
+                    break;
+                default:
+                    return null;
+            }
+        }
+        return current as Panel;
     }
 
     private void ShowByTag(string tag)

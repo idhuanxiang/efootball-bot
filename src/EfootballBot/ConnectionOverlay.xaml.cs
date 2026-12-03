@@ -369,7 +369,7 @@ public partial class ConnectionOverlay : Window
 
     // ---------------- 关键数字 / 折线淡入（H6 / O5） ----------------
     // 只动 Opacity；不做数字滚动（count-up），不碰 Width/Height/Margin，不新增 BlurEffect，
-    // 只用 CubicEase EaseOut（与 AnimatePageIn 同款缓动，无弹性/弹跳）。
+    // 只用 QuinticEase EaseOut（与 AnimatePageIn 同款缓动，无弹性/弹跳）。
     // Update 约每秒一次（InGameConnectionMonitor 每秒发一次快照），动画 200ms/150ms 远在下一拍前播完。
 
     /// <summary>档位以各 TextBlock 自身前景色的分界为准（实测代码值）：
@@ -433,7 +433,7 @@ public partial class ConnectionOverlay : Window
     private void StartNumberFade(TextBlock tb, NumberFade st)
     {
         st.Animating = true;
-        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var ease = MotionGate.EaseOut();
         var fadeOut = new DoubleAnimation(tb.Opacity, 0, TimeSpan.FromMilliseconds(80)) { EasingFunction = ease };
         fadeOut.Completed += (_, _) =>
         {
@@ -552,7 +552,7 @@ public partial class ConnectionOverlay : Window
         CvSpark.Children.Add(new Path { Data = fillGeo, Fill = fillBrush });
         CvSpark.Children.Add(new Path { Data = lineGeo, Stroke = lineBrush, StrokeThickness = 1.5 });
 
-        // O5：整条线重绘时 150ms 透明度淡入（CubicEase EaseOut）；只做淡入，不做逐点生长。
+        // O5：整条线重绘时 150ms 透明度淡入（QuinticEase EaseOut）；只做淡入，不做逐点生长。
         // 只有真正画出线才到这里（样本 <2 或画布尺寸无效时上面已 return），空画布不播动画。
         // 只在首次画出时淡入，之后每秒重绘直接落定（否则整条线每秒黑一下再淡回来）。
         // H9：减弱动态时直接落到终态、不播淡入。
@@ -560,7 +560,7 @@ public partial class ConnectionOverlay : Window
         {
             CvSpark.BeginAnimation(OpacityProperty,
                 new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(150))
-                { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
+                { EasingFunction = MotionGate.EaseOut() });
         }
         else
         {

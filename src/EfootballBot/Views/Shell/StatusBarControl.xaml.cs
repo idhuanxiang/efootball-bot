@@ -77,7 +77,7 @@ public partial class StatusBarControl : UserControl
                     back.Opacity = 0;
                     return;
                 }
-                var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+                var ease = MotionGate.EaseOut();
                 front.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, DotFade) { EasingFunction = ease });
                 back.BeginAnimation(OpacityProperty, new DoubleAnimation(1, 0, DotFade) { EasingFunction = ease });
                 if (IsWarnOrBad(next)) PulseOnce(host);

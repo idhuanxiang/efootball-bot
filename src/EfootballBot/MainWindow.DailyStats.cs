@@ -28,10 +28,11 @@ public partial class MainWindow
     private DailyStatsStore? _daily;
     private string _homeStatsKey = "";
     private int _selectedWeekIndex = -1;
-    // 曲线开场动画：只播一次；进行中的 Storyboard（重建 / 切页时停掉，不残留）。
-    private bool _weekLineIntroPlayed;
+    // 曲线开场动画：每次进入首页播一次（本字段只守本次进首页，进首页时重置，见 EnterHomeStats）；
+    // 进行中的 Storyboard（重建 / 切页时停掉，不残留）。
+    private bool _weekLineIntroPlayedThisVisit;
     private Storyboard? _weekLineIntro;
-    // 开场动画的进度驱动：一个 0→1 的 DoubleAnimation（带 CubicEase）作用在这个 DP 上，
+    // 开场动画的进度驱动：一个 0→1 的 DoubleAnimation（带 EaseOut 缓动）作用在这个 DP 上，
     // 回调里统一更新线 dashoffset、行走圆点位置、气泡文字——圆点全程贴在线的笔尖上。
     // （DoubleAnimationUsingPath 没有 EasingFunction，线与圆点各走各的缓动会错位，所以改走单进度驱动。）
     private static readonly DependencyProperty WeekLineIntroProgressProperty =
@@ -91,6 +92,15 @@ public partial class MainWindow
     {
         int m = (int)(seconds / 60);
         return m < 60 ? $"{m}分" : $"{m / 60}h{m % 60:00}m";
+    }
+
+    /// <summary>进入首页：本次进首页重播一次曲线开场动画。数据没变也强制重画，
+    /// 否则 RefreshHomeStats 的去重 key 会直接返回，动画永远等不到第二次播放。</summary>
+    private void EnterHomeStats()
+    {
+        _weekLineIntroPlayedThisVisit = false;
+        _homeStatsKey = string.Empty;
+        RefreshHomeStats();
     }
 
     /// <summary>刷新首页四格今日数字 + 近 7 天柱图 + 「上次模块」；内容没变不重建。</summary>
@@ -389,12 +399,12 @@ public partial class MainWindow
         return (left, top);
     }
 
-    /// <summary>近 7 天曲线：水平切线三次贝塞尔平滑折线 + 面积填充 + 圆点 + 首次描绘展开。
+    /// <summary>近 7 天曲线：水平切线三次贝塞尔平滑折线 + 面积填充 + 圆点 + 描绘展开。
     /// 平滑算法：控制点只水平拉（c1=(x_i+0.35dx, y_i)，c2=(x_{i+1}-0.35dx, y_{i+1})），
     /// 曲线过全部数据点、y 不超出数据范围，不会像 Catmull-Rom 那样在 0 场日附近越界。
-    /// 开场动画（只播一次、只在首次显示时）：线与光晕 750ms 从左往右描出，行走圆点带着
+    /// 开场动画（每次进入首页播一次）：线与光晕 1000ms 从左往右描出，行走圆点带着
     /// 数值气泡沿同一几何走，面积从 35% 处淡入，7 个圆点依次弹出，数字标签末尾淡入。
-    /// 减弱动态开时全部跳过、一次画到终态；重建（数据刷新/尺寸变化）不再重播。
+    /// 减弱动态开时全部跳过、一次画到终态；中途重建（数据刷新/尺寸变化）不再重播。
     /// 画法照搬 ConnectionOverlay.DrawSpark（StreamGeometry + Freeze）。</summary>
     private void DrawWeekLine(Point[] pts, double plotTop, double baselineY, Color accent, Color glow,
                               DayStat[] week, IReadOnlyList<TextBlock> countLabels)
@@ -438,7 +448,7 @@ public partial class MainWindow
         haloBrush.Freeze();
         var haloPath = new System.Windows.Shapes.Path
         {
-            Data = lineGeo, Stroke = haloBrush, StrokeThickness = 5, Opacity = 0.3,
+            Data = lineGeo, Stroke = haloBrush, StrokeThickness = 6, Opacity = 0.35,
             StrokeLineJoin = PenLineJoin.Round,
             StrokeStartLineCap = PenLineCap.Round,
             StrokeEndLineCap = PenLineCap.Round,
@@ -449,7 +459,7 @@ public partial class MainWindow
         lineBrush.Freeze();
         var linePath = new System.Windows.Shapes.Path
         {
-            Data = lineGeo, Stroke = lineBrush, StrokeThickness = 2,
+            Data = lineGeo, Stroke = lineBrush, StrokeThickness = 2.5,
             StrokeLineJoin = PenLineJoin.Round,
             StrokeStartLineCap = PenLineCap.Round,
             StrokeEndLineCap = PenLineCap.Round,
@@ -481,22 +491,24 @@ public partial class MainWindow
             dots.Add(dot);
         }
 
-        // 开场动画：只在首次显示时播一次。数据刷新/尺寸变化重建不再重播；
-        // 减弱动态开时直接显示终态；画布不可见时不消耗这一次。
+        // 开场动画：每次进入首页播一次（进首页时重置标志，见 EnterHomeStats）。
+        // 数据刷新/尺寸变化重建不再重播；减弱动态开时直接显示终态；画布不可见时不消耗这一次。
         PathGeometry flatGeo = lineGeo.GetFlattenedPathGeometry();
         (double totalLen, double[] pointFracs) = MeasureWeekLine(flatGeo, pts);
-        // 只在真正开播的分支里消耗这一次：减弱动态开、画布不可见时不置标志，
-        // 否则唯一一次开场会被白白消耗掉（上面注释与旧代码自相矛盾）。
-        bool playIntro = !_weekLineIntroPlayed && MotionGate.AnimationsEnabled
+        // 只在真正开播的分支里置标志：减弱动态开、画布不可见、画布还没量出尺寸时不置标志，
+        // 否则本次进首页的开场会被白白消耗掉（之后 SizeChanged 重画时还能播）。
+        bool playIntro = !_weekLineIntroPlayedThisVisit && MotionGate.AnimationsEnabled
                          && CvWeekLine.IsVisible && totalLen >= 1;
         if (!playIntro) return;
-        _weekLineIntroPlayed = true;
+        _weekLineIntroPlayedThisVisit = true;
 
+        // 柔和缓动：直接复用 MotionGate.EaseOut()——另一路已把它换成 QuinticEase EaseOut
+        //（本次新定的柔和缓动，方法名未改）；不另造缓动，MotionGate 没就位时它回落为旧值也不影响编译。
         var ease = MotionGate.EaseOut();
         var sb = new Storyboard();
-        const double introMs = 750;
+        const double introMs = 1000;
 
-        // 1. 线与光晕描绘展开：dashoffset 由下面的进度动画统一驱动（totalLen → 0，750ms），
+        // 1. 线与光晕描绘展开：dashoffset 由下面的进度动画统一驱动（totalLen → 0，1000ms），
         //    不再各建 DoubleAnimation——线与圆点必须共用同一个缓动后的进度，否则会错位。
         linePath.StrokeDashArray = new DoubleCollection { totalLen };
         linePath.StrokeDashOffset = totalLen;
@@ -514,28 +526,28 @@ public partial class MainWindow
         Storyboard.SetTargetProperty(areaFade, new PropertyPath(UIElement.OpacityProperty));
         sb.Children.Add(areaFade);
 
-        // 3. 行走圆点 + 数值气泡：沿同一几何走 750ms，与描绘同步
+        // 3. 行走圆点 + 数值气泡：沿同一几何走 1000ms，与描绘同步
         var travelTransform = new TranslateTransform(pts[0].X, pts[0].Y);
         var traveler = new Canvas { IsHitTestVisible = false, RenderTransform = travelTransform };
         var travelerHalo = new System.Windows.Shapes.Ellipse
         {
-            Width = 16, Height = 16,
+            Width = 20, Height = 20,
             Fill = new SolidColorBrush(Color.FromArgb(0x40, accent.R, accent.G, accent.B)),
         };
-        Canvas.SetLeft(travelerHalo, -8);
-        Canvas.SetTop(travelerHalo, -8);
+        Canvas.SetLeft(travelerHalo, -10);
+        Canvas.SetTop(travelerHalo, -10);
         var travelerDot = new System.Windows.Shapes.Ellipse
         {
-            Width = 9, Height = 9, Fill = Brushes.White,
-            Stroke = new SolidColorBrush(glow), StrokeThickness = 2,
+            Width = 11, Height = 11, Fill = Brushes.White,
+            Stroke = new SolidColorBrush(glow), StrokeThickness = 2.5,
         };
-        Canvas.SetLeft(travelerDot, -4.5);
-        Canvas.SetTop(travelerDot, -4.5);
+        Canvas.SetLeft(travelerDot, -5.5);
+        Canvas.SetTop(travelerDot, -5.5);
         var bubble = new Border
         {
             Width = 44, Height = 20, CornerRadius = new CornerRadius(10),
-            Background = new SolidColorBrush(Color.FromArgb(0xEB, 0x12, 0x12, 0x1A)),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(0x2E, 0xFF, 0xFF, 0xFF)),
+            Background = new SolidColorBrush(Color.FromArgb(0xF2, 0x12, 0x12, 0x1A)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(0x4D, 0xFF, 0xFF, 0xFF)),
             BorderThickness = new Thickness(1),
         };
         var bubbleText = new TextBlock
@@ -555,7 +567,7 @@ public partial class MainWindow
         traveler.Children.Add(bubble);
         CvWeekLine.Children.Add(traveler);
 
-        // 3b. 进度驱动：一个 0→1 的 DoubleAnimation（带 CubicEase）作用在进度 DP 上，
+        // 3b. 进度驱动：一个 0→1 的 DoubleAnimation（带 EaseOut 缓动）作用在进度 DP 上，
         //     回调里统一更新线 dashoffset、行走圆点位置、气泡文字，圆点全程贴在线的笔尖上。
         _weekIntroFlatGeo = flatGeo;
         _weekIntroTotalLen = totalLen;
@@ -602,8 +614,8 @@ public partial class MainWindow
             }
         }
 
-        // 6. 数字标签：开场完成后再淡入，150ms——行走气泡在 750ms 瞬间隐藏（见 6b），
-        //    不再盖住正在淡入的峰值日数字（旧的 0.8×750ms 开始会与气泡重叠约 150ms）。
+        // 6. 数字标签：开场完成后再淡入，150ms——行走气泡在 1000ms 瞬间隐藏（见 6b），
+        //    不再盖住正在淡入的峰值日数字（旧设计 0.8×750ms 开始会与气泡重叠约 150ms）。
         foreach (var label in countLabels)
         {
             label.Opacity = 0;
@@ -617,9 +629,10 @@ public partial class MainWindow
             sb.Children.Add(labFade);
         }
 
-        // 6b. 行走圆点在开场完成瞬间（750ms）隐藏：数字标签同在 750ms 开始淡入，
-        //     气泡已不在，不会盖住峰值日的数字。Storyboard 因此跑到 900ms 才 Completed，
-        //     Completed 里再收一次尾（已隐藏则无操作）；中途 Stop 时 FinishWeekLineIntro 同样收尾。
+        // 6b. 行走圆点在开场完成瞬间（1000ms）隐藏：数字标签同在 1000ms 开始淡入，
+        //     气泡已不在，不会盖住峰值日的数字。Storyboard 因此跑到 1150ms 才 Completed，
+        //     Completed 里再收一次尾（已隐藏则无操作）；
+        //     中途 Stop 时 FinishWeekLineIntro 同样收尾。
         var hideTraveler = new ObjectAnimationUsingKeyFrames
         {
             BeginTime = TimeSpan.FromMilliseconds(introMs),
@@ -636,11 +649,20 @@ public partial class MainWindow
             ClearWeekIntroState();
         };
         _weekLineIntro = sb;
-        sb.Begin();
+        // 首帧上屏后再起：Loaded / 切页时若立即 Begin，时钟会在窗口首帧还没上屏、
+        // 页面 280ms 淡入还没走完时就开始走，动画前半截用户根本看不到。
+        // ApplicationIdle 在渲染通道之后跑，首帧已上屏才起；中途切走 / 重建时
+        // StopWeekLineIntro 已把 _weekLineIntro 置空，回调里的守卫会拦住，不会误播。
+        Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(() =>
+        {
+            if (!ReferenceEquals(_weekLineIntro, sb) || IsWindowClosing || !IsLoaded) return;
+            if (_weekIntroLine is null || CvWeekLine is null || !CvWeekLine.IsVisible) return;
+            sb.Begin();
+        }));
     }
 
     // 尺寸防抖定时器：拖动改窗口尺寸时 SizeChanged 连续触发，只在尺寸稳定 150ms 后重画一次。
-    // 定时器每次重起，不丢最后一次尺寸；首次描绘开场仍由 _weekLineIntroPlayed 守门，不会重播。
+    // 定时器每次重起，不丢最后一次尺寸；尺寸变化重建不重播（开场只在进入首页时播一次）。
     private DispatcherTimer? _weekLineResizeDebounce;
 
     /// <summary>窗口缩放时重画曲线：防抖后只清去重 key 就走正常刷新，不动数据。</summary>

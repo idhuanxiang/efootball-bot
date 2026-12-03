@@ -71,7 +71,7 @@ public partial class RunBarControl : UserControl
                     back.Opacity = 0;
                     return;
                 }
-                var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+                var ease = MotionGate.EaseOut();
                 front.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, DotFade) { EasingFunction = ease });
                 back.BeginAnimation(OpacityProperty, new DoubleAnimation(1, 0, DotFade) { EasingFunction = ease });
                 if (IsWarnOrBad(next)) PulseOnce(host);
@@ -126,7 +126,7 @@ public partial class RunBarControl : UserControl
             _suppressVisibility = true;
             Visibility = Visibility.Visible;
             _suppressVisibility = false;
-            var fade = new DoubleAnimation(0, HideFade);
+            var fade = new DoubleAnimation(0, HideFade) { EasingFunction = MotionGate.EaseOut() };
             fade.Completed += (_, _) =>
             {
                 if (gen != _hideGen || !_hiding) return;
@@ -154,7 +154,7 @@ public partial class RunBarControl : UserControl
             RunBarSlide.Y = 0;
             return;
         }
-        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var ease = MotionGate.EaseOut();
         BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, ShowFade) { EasingFunction = ease });
         RunBarSlide.BeginAnimation(TranslateTransform.YProperty,
             new DoubleAnimation(4, 0, ShowFade) { EasingFunction = ease });

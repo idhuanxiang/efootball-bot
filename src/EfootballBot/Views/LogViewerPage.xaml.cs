@@ -105,13 +105,17 @@ public partial class LogViewerPage : UserControl
         _applyingConfig = false;
     }
 
+    /// <summary>上次建好的文件列表快照（文件名|长度|最后写时间）：目录没变时不重建。</summary>
+    private string? _lastLogFileListKey;
+
     public void RefreshLogFileList()
     {
         try
         {
-            CmbLogFiles.Items.Clear();
             if (!Directory.Exists(FileLogger.LogDir))
             {
+                _lastLogFileListKey = null;
+                CmbLogFiles.Items.Clear();
                 LogFileStatus.Text = "日志目录不存在（尚未产生日志）";
                 LogFileContent.ItemsSource = null;
                 return;
@@ -123,8 +127,17 @@ public partial class LogViewerPage : UserControl
                 .OrderByDescending(f => f.CreationTime)
                 .ToList();
 
+            // 未变不重建：每次进日志页 OnEnter 都会调一次（切页淡入窗口内）。
+            // 旧实现先 Items.Clear 再重建，必触发 SelectionChanged → LoadLogFile
+            // 全量重读当前日志尾部并重置 ItemsSource，白耗一次淡入窗口；
+            // 目录快照没变时列表与选中项都还有效，直接返回，内容原样保留。
+            string key = string.Join("\n", files.Select(f => $"{f.Name}|{f.Length}|{f.LastWriteTimeUtc.Ticks}"));
+            if (key == _lastLogFileListKey && CmbLogFiles.Items.Count > 0) return;
+
+            CmbLogFiles.Items.Clear();
             if (files.Count == 0)
             {
+                _lastLogFileListKey = key;
                 LogFileStatus.Text = "暂无日志文件";
                 LogFileContent.ItemsSource = null;
                 return;
@@ -137,6 +150,7 @@ public partial class LogViewerPage : UserControl
                     : $"{Math.Max(1, f.Length / 1024)} KB";
                 CmbLogFiles.Items.Add(new ComboBoxItem { Content = $"{f.Name}（{sizeText}）", Tag = f.FullName });
             }
+            _lastLogFileListKey = key;
 
             // 默认选中当前活跃日志
             string current = FileLogger.Instance.CurrentLogPath;

@@ -8,7 +8,7 @@ namespace EfootballBot.Core.UI;
 
 /// <summary>
 /// H1 弹窗入场 / 退场过渡（AppDialog、StartConfirmDialog 共用）。
-/// 与切页过渡（MainWindow.Navigation.AnimatePageIn）同一种缓动：CubicEase EaseOut。
+/// 与切页过渡（MainWindow.Navigation.AnimatePageIn）同一种缓动：QuinticEase EaseOut。
 ///
 /// 只对内容 Border（Shell）做 Opacity + RenderTransform 动画，绝不对窗口本身的
 /// Opacity 做动画（会影响 DWM 阴影）。不碰 Width/Height/Margin，不新增 BlurEffect，
@@ -20,8 +20,8 @@ namespace EfootballBot.Core.UI;
 /// </summary>
 public static class DialogTransition
 {
-    /// <summary>入场：FastDuration（120ms，审计 H1 要求 120–150ms）。</summary>
-    private static Duration EnterDuration => MotionGate.FastDuration;
+    /// <summary>入场：MediumDuration（160ms，v1.1.5.7 柔和化：120 → 160）。</summary>
+    private static Duration EnterDuration => MotionGate.MediumDuration;
 
     /// <summary>退场：FastDuration（120ms）淡出。</summary>
     private static Duration ExitDuration => MotionGate.FastDuration;

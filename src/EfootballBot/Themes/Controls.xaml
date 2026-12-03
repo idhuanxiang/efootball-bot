@@ -234,10 +234,10 @@
                                     <Storyboard>
                                         <DoubleAnimation Storyboard.TargetName="root"
                                                          Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)"
-                                                         To="0.985" Duration="0"/>
+                                                         To="0.985" Duration="0:0:0.08" EasingFunction="{StaticResource EasingStandard}"/>
                                         <DoubleAnimation Storyboard.TargetName="root"
                                                          Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)"
-                                                         To="0.985" Duration="0"/>
+                                                         To="0.985" Duration="0:0:0.08" EasingFunction="{StaticResource EasingStandard}"/>
                                     </Storyboard>
                                 </VisualState>
                                 <VisualState x:Name="Disabled"/>
@@ -353,10 +353,10 @@
                                     <Storyboard>
                                         <DoubleAnimation Storyboard.TargetName="bd"
                                                          Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)"
-                                                         To="0.975" Duration="0"/>
+                                                         To="0.975" Duration="0:0:0.08" EasingFunction="{StaticResource EasingStandard}"/>
                                         <DoubleAnimation Storyboard.TargetName="bd"
                                                          Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)"
-                                                         To="0.975" Duration="0"/>
+                                                         To="0.975" Duration="0:0:0.08" EasingFunction="{StaticResource EasingStandard}"/>
                                     </Storyboard>
                                 </VisualState>
                                 <VisualState x:Name="Disabled"/>
@@ -776,7 +776,7 @@
                                         <Storyboard>
                                             <DoubleAnimation Storyboard.TargetName="selBg"
                                                              Storyboard.TargetProperty="Opacity"
-                                                             To="1" Duration="{StaticResource DurationFast}"
+                                                             To="1" Duration="{StaticResource DurationMedium}"
                                                              EasingFunction="{StaticResource EasingStandard}"/>
                                         </Storyboard>
                                     </VisualTransition>
@@ -878,11 +878,11 @@
                                         <Storyboard>
                                             <DoubleAnimation Storyboard.TargetName="selBg"
                                                              Storyboard.TargetProperty="Opacity"
-                                                             To="1" Duration="{StaticResource DurationFast}"
+                                                             To="1" Duration="{StaticResource DurationMedium}"
                                                              EasingFunction="{StaticResource EasingStandard}"/>
                                             <DoubleAnimation Storyboard.TargetName="ind"
                                                              Storyboard.TargetProperty="Opacity"
-                                                             To="1" Duration="{StaticResource DurationFast}"
+                                                             To="1" Duration="{StaticResource DurationMedium}"
                                                              EasingFunction="{StaticResource EasingStandard}"/>
                                         </Storyboard>
                                     </VisualTransition>
@@ -995,11 +995,11 @@
                                         <Storyboard>
                                             <DoubleAnimation Storyboard.TargetName="selBg"
                                                              Storyboard.TargetProperty="Opacity"
-                                                             To="1" Duration="{StaticResource DurationFast}"
+                                                             To="1" Duration="{StaticResource DurationMedium}"
                                                              EasingFunction="{StaticResource EasingStandard}"/>
                                             <DoubleAnimation Storyboard.TargetName="bar"
                                                              Storyboard.TargetProperty="Opacity"
-                                                             To="1" Duration="{StaticResource DurationFast}"
+                                                             To="1" Duration="{StaticResource DurationMedium}"
                                                              EasingFunction="{StaticResource EasingStandard}"/>
                                         </Storyboard>
                                     </VisualTransition>
@@ -1104,7 +1104,7 @@
                                         <Storyboard>
                                             <DoubleAnimation Storyboard.TargetName="selBg"
                                                              Storyboard.TargetProperty="Opacity"
-                                                             To="1" Duration="{StaticResource DurationFast}"
+                                                             To="1" Duration="{StaticResource DurationMedium}"
                                                              EasingFunction="{StaticResource EasingStandard}"/>
                                         </Storyboard>
                                     </VisualTransition>

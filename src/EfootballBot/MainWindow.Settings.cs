@@ -1345,7 +1345,7 @@ public partial class MainWindow
     private bool _pbUpdateAnimating;
 
     /// <summary>
-    /// O4：进度条平滑。180ms CubicEase EaseOut（DurationNormal）。
+    /// O4：进度条平滑。180ms QuinticEase EaseOut（DurationNormal）。
     /// 只在 |Δ| &gt; Maximum 的 2% 或距上次回调 ≥200ms 时播；高频小步进直接跟上。
     /// 播着时新回调到达只改动画目标（To），不新建 Storyboard、不排队。
     /// 门控关时直接赋值。播完把 Value 落到最新目标值。

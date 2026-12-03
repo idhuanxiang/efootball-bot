@@ -79,7 +79,7 @@ public partial class NetworkPage : UserControl
 
     // 时长 / 缓动不另造：MotionGate.FastDuration 读 Tokens.xaml 的 DurationFast
     // （120ms，读不到回落 120ms），MotionGate.EaseOut() 与 EasingStandard 同款
-    // （CubicEase EaseOut）。延迟交叉淡化与行悬停 / 选中（#9）共用这一支。
+    // （QuinticEase EaseOut）。延迟交叉淡化与行悬停 / 选中（#9）共用这一支。
     private static DoubleAnimation FadeTo(double to) => new(to, MotionGate.FastDuration)
     {
         EasingFunction = MotionGate.EaseOut(),
