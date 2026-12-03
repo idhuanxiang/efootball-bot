@@ -25,6 +25,7 @@ pub struct Detect {
 /// YOLO26n 目标检测（end-to-end NMS-free 与常规预测头两种输出都吃）。
 pub struct YoloEngine {
     session: Session,
+    #[allow(dead_code)]
     pub classes: Vec<String>,
     input_w: u32,
     input_h: u32,
@@ -91,54 +92,71 @@ impl YoloEngine {
         self.last_dims = dims.clone();
         self.last_max_score = data.iter().copied().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
         // 两种布局：[1, N, 4+nc] / [1, 4+nc, N] / 端到端 [1, N, 6]
-        let mut dets = Vec::new();
-        if dims.len() == 3 {
-            let (d1, d2) = (dims[1], dims[2]);
-            if d2 == 6 {
-                for i in 0..d1 {
-                    let base = i * 6;
-                    let s = data[base + 4];
-                    if !(s >= score_thresh) {
-                        continue;
-                    }
-                    dets.push(map_box_xyxy(data[base], data[base + 1], data[base + 2], data[base + 3], s, data[base + 5] as i32, scale, ox, oy, iw, ih, img));
-                }
-            } else if d1 == 6 {
-                for i in 0..d2 {
-                    let s = data[4 * d2 + i];
-                    if !(s >= score_thresh) {
-                        continue;
-                    }
-                    dets.push(map_box_xyxy(data[i], data[d2 + i], data[2 * d2 + i], data[3 * d2 + i], s, data[5 * d2 + i] as i32, scale, ox, oy, iw, ih, img));
-                }
-            } else {
-                // 常规预测头：默认 [1, 4+nc, N]；若 d2 <= 512 && d1 > d2 则是转置 [1, N, 4+nc]
-                let (rows, cols, transposed) = if d2 <= 512 && d1 > d2 { (d2, d1, true) } else { (d1, d2, false) };
-                let at = |r: usize, c: usize| -> f32 {
-                    if transposed { data[c * rows + r] } else { data[r * cols + c] }
-                };
-                let nc = rows.saturating_sub(4);
-                for c in 0..cols {
-                    let mut best = 0usize;
-                    let mut best_s = 0f32;
-                    for k in 0..nc {
-                        let s = at(4 + k, c);
-                        if s > best_s { best_s = s; best = k; }
-                    }
-                    if !(best_s >= score_thresh) {
-                        continue;
-                    }
-                    dets.push(map_box(at(0, c), at(1, c), at(2, c), at(3, c), best_s, best as i32, scale, ox, oy, iw, ih, img));
-                }
-                let _ = (nw, nh);
-            }
-        }
+        let dets = decode_yolo_head(&dims, data, score_thresh, iou_thresh, scale, ox, oy, iw, ih, img);
+        let _ = (nw, nh);
         self.rgb = rgb;
         self.chw = chw;
         self.last_post_ms = t_post.elapsed().as_secs_f64() * 1000.0;
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        Ok(nms(dets, iou_thresh))
+        Ok(dets)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_yolo_head(
+    dims: &[usize],
+    data: &[f32],
+    score_thresh: f32,
+    iou_thresh: f32,
+    scale: f32,
+    ox: u32,
+    oy: u32,
+    iw: u32,
+    ih: u32,
+    img: &Bgra<'_>,
+) -> Vec<Detect> {
+    let mut dets = Vec::new();
+    if dims.len() == 3 {
+        let (d1, d2) = (dims[1], dims[2]);
+        if d2 == 6 {
+            for i in 0..d1 {
+                let base = i * 6;
+                let s = data[base + 4];
+                if !(s >= score_thresh) {
+                    continue;
+                }
+                dets.push(map_box_xyxy(data[base], data[base + 1], data[base + 2], data[base + 3], s, data[base + 5] as i32, scale, ox, oy, iw, ih, img));
+            }
+        } else if d1 == 6 {
+            for i in 0..d2 {
+                let s = data[4 * d2 + i];
+                if !(s >= score_thresh) {
+                    continue;
+                }
+                dets.push(map_box_xyxy(data[i], data[d2 + i], data[2 * d2 + i], data[3 * d2 + i], s, data[5 * d2 + i] as i32, scale, ox, oy, iw, ih, img));
+            }
+        } else {
+            // 常规预测头：默认 [1, 4+nc, N]；若 d2 <= 512 && d1 > d2 则是转置 [1, N, 4+nc]
+            let (rows, cols, transposed) = if d2 <= 512 && d1 > d2 { (d2, d1, true) } else { (d1, d2, false) };
+            let at = |r: usize, c: usize| -> f32 {
+                if transposed { data[c * rows + r] } else { data[r * cols + c] }
+            };
+            let nc = rows.saturating_sub(4);
+            for c in 0..cols {
+                let mut best = 0usize;
+                let mut best_s = 0f32;
+                for k in 0..nc {
+                    let s = at(4 + k, c);
+                    if s > best_s { best_s = s; best = k; }
+                }
+                if !(best_s >= score_thresh) {
+                    continue;
+                }
+                dets.push(map_box(at(0, c), at(1, c), at(2, c), at(3, c), best_s, best as i32, scale, ox, oy, iw, ih, img));
+            }
+        }
+    }
+    nms(dets, iou_thresh)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -266,6 +284,7 @@ impl Ep {
             _ => Ep::Cpu,
         }
     }
+    #[allow(dead_code)]
     pub fn name(&self) -> &'static str {
         match self {
             Ep::Cpu => "cpu",
@@ -511,7 +530,8 @@ impl OcrEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::rec_layout;
+    use super::{decode_yolo_head, rec_layout};
+    use crate::preproc::Bgra;
 
     #[test]
     fn rec_layout_accepts_both_class_counts() {
@@ -527,5 +547,44 @@ mod tests {
     #[test]
     fn rec_layout_falls_back_to_t_major_on_unknown_shape() {
         assert_eq!(rec_layout(7, 9, 6623), (7, 9, true));
+    }
+
+    #[test]
+    fn yolo_head_decodes_9_classes_and_applies_nms() {
+        // [1, 13, 8400]：4 坐标 + 9 类别（与 20261203 yolo26n.onnx 一致）
+        let rows = 13usize;
+        let cols = 8400usize;
+        let mut data = vec![0.0f32; rows * cols];
+        // anchor 0: class 4 (main_menu, 0.92)
+        data[0 * cols + 0] = 320.0;
+        data[1 * cols + 0] = 180.0;
+        data[2 * cols + 0] = 128.0;
+        data[3 * cols + 0] = 72.0;
+        data[(4 + 4) * cols + 0] = 0.92;
+        // anchor 1: class 8 (sort_arrow_down, 0.78)
+        data[0 * cols + 1] = 160.0;
+        data[1 * cols + 1] = 270.0;
+        data[2 * cols + 1] = 64.0;
+        data[3 * cols + 1] = 36.0;
+        data[(4 + 8) * cols + 1] = 0.78;
+        // anchor 2: class 8 重叠框 (0.60)，应被 NMS 抑制
+        data[0 * cols + 2] = 162.0;
+        data[1 * cols + 2] = 271.0;
+        data[2 * cols + 2] = 64.0;
+        data[3 * cols + 2] = 36.0;
+        data[(4 + 8) * cols + 2] = 0.60;
+
+        let dummy = vec![0u8; 1280 * 720 * 4];
+        let img = Bgra { data: &dummy, w: 1280, h: 720, stride: 1280 * 4 };
+        let dets = decode_yolo_head(&[1, rows, cols], &data, 0.25, 0.45, 0.5, 0, 140, 640, 640, &img);
+        assert_eq!(dets.len(), 2);
+        assert_eq!(dets[0].c, 4);
+        assert!((dets[0].s - 0.92).abs() < 1e-5);
+        assert_eq!(dets[1].c, 8);
+        assert!((dets[1].s - 0.78).abs() < 1e-5);
+        for d in &dets {
+            assert!((0.0..=1.0).contains(&d.x) && (0.0..=1.0).contains(&d.y));
+            assert!(d.w > 0.0 && d.w <= 1.0 && d.h > 0.0 && d.h <= 1.0);
+        }
     }
 }

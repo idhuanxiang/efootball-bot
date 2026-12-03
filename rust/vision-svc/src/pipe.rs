@@ -34,7 +34,7 @@ impl PipeConn {
         let path = format!(r"\\.\pipe\{name}");
         let w = wide(&path);
         let deadline = Instant::now() + timeout;
-        let mut last = String::new();
+        let mut last;
         loop {
             let handle = unsafe {
                 CreateFileW(

@@ -241,6 +241,7 @@ impl DxgiCapturer {
         }
     }
 
+    #[allow(dead_code)]
     pub fn set_crop_from_window(&mut self, hwnd: isize) -> io::Result<()> {
         self.hwnd = hwnd;
         self.crop = if hwnd != 0 {
@@ -504,6 +505,7 @@ fn half_to_f32(h: u16) -> f32 {
 }
 
 /// DXGI_ERROR_WAIT_TIMEOUT 的 HRESULT 值（供上层判断用）。
+#[allow(dead_code)]
 pub const HRESULT_WAIT_TIMEOUT: i32 = DXGI_ERROR_WAIT_TIMEOUT.0;
 
 /// 采样判断是否基本全黑（每 64 个像素取 1，阈值与 C# BotEngine.IsMostlyBlack 同口径）。
@@ -572,6 +574,7 @@ impl Capturer {
         }
     }
 
+    #[allow(dead_code)]
     pub fn set_crop_from_window(&mut self, hwnd: isize) -> io::Result<()> {
         match self {
             Capturer::Dxgi(c) => c.set_crop_from_window(hwnd),

@@ -138,6 +138,7 @@ impl WgcCapturer {
         }
     }
 
+    #[allow(dead_code)]
     pub fn backend_name(&self) -> &'static str {
         "wgc"
     }
@@ -152,7 +153,7 @@ impl WgcCapturer {
     pub fn next_frame(&mut self, timeout_ms: u32) -> io::Result<Option<GrabResult>> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
         loop {
-            match unsafe { self.pool.TryGetNextFrame() } {
+            match self.pool.TryGetNextFrame() {
                 Ok(frame) => {
                     self.last_frame_time = frame.SystemRelativeTime().unwrap_or_default();
                     let result = unsafe { self.copy_frame(&frame) };
@@ -312,10 +313,8 @@ impl WgcCapturer {
 
 impl Drop for WgcCapturer {
     fn drop(&mut self) {
-        unsafe {
-            let _ = self.session.Close();
-            let _ = self.pool.Close();
-        }
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
         let _: RECT = RECT::default();
     }
 }

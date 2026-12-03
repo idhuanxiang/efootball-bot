@@ -67,6 +67,7 @@ pub struct FrameRing {
     base: *mut u8,
     slots: u32,
     slot_bytes: usize,
+    #[allow(dead_code)]
     total: usize,
     seq: u64,
     captures: u64,
@@ -124,6 +125,7 @@ impl FrameRing {
         Ok(ring)
     }
 
+    #[allow(dead_code)]
     pub fn name_bytes(&self) -> usize {
         self.total
     }
