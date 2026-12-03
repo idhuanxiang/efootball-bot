@@ -230,7 +230,16 @@
                                 </VisualStateGroup.Transitions>
                                 <VisualState x:Name="Normal"/>
                                 <VisualState x:Name="MouseOver"/>
-                                <VisualState x:Name="Pressed"/>
+                                <VisualState x:Name="Pressed">
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="root"
+                                                         Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)"
+                                                         To="0.985" Duration="0"/>
+                                        <DoubleAnimation Storyboard.TargetName="root"
+                                                         Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)"
+                                                         To="0.985" Duration="0"/>
+                                    </Storyboard>
+                                </VisualState>
                                 <VisualState x:Name="Disabled"/>
                             </VisualStateGroup>
                         </VisualStateManager.VisualStateGroups>
@@ -264,7 +273,6 @@
                             <Setter TargetName="flash" Property="Opacity" Value="0.14"/>
                         </Trigger>
                         <Trigger Property="IsPressed" Value="True">
-                            <Setter TargetName="root" Property="RenderTransform"><Setter.Value><ScaleTransform ScaleX="0.985" ScaleY="0.985"/></Setter.Value></Setter>
                             <Setter TargetName="flash" Property="Opacity" Value="0.22"/>
                             <!-- 松开回弹已改走 VSM CommonStates 过渡 Pressed→Normal / Pressed→MouseOver -->
                         </Trigger>
@@ -341,7 +349,16 @@
                                 </VisualStateGroup.Transitions>
                                 <VisualState x:Name="Normal"/>
                                 <VisualState x:Name="MouseOver"/>
-                                <VisualState x:Name="Pressed"/>
+                                <VisualState x:Name="Pressed">
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="bd"
+                                                         Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)"
+                                                         To="0.975" Duration="0"/>
+                                        <DoubleAnimation Storyboard.TargetName="bd"
+                                                         Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)"
+                                                         To="0.975" Duration="0"/>
+                                    </Storyboard>
+                                </VisualState>
                                 <VisualState x:Name="Disabled"/>
                             </VisualStateGroup>
                         </VisualStateManager.VisualStateGroups>
@@ -352,10 +369,6 @@
                             <Setter TargetName="bd" Property="Background" Value="{DynamicResource DangerSoft}"/>
                             <Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource Danger}"/>
                             <Setter Property="Foreground" Value="{DynamicResource Danger}"/>
-                        </Trigger>
-                        <Trigger Property="IsPressed" Value="True">
-                            <Setter TargetName="bd" Property="RenderTransform"><Setter.Value><ScaleTransform ScaleX="0.975" ScaleY="0.975"/></Setter.Value></Setter>
-                            <!-- 松开回弹已改走 VSM CommonStates 过渡 Pressed→Normal / Pressed→MouseOver -->
                         </Trigger>
                         <Trigger Property="IsEnabled" Value="False">
                             <Setter Property="Opacity" Value="0.32"/>

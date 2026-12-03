@@ -220,7 +220,16 @@
                                 </VisualStateGroup.Transitions>
                                 <VisualState x:Name="Normal"/>
                                 <VisualState x:Name="MouseOver"/>
-                                <VisualState x:Name="Pressed"/>
+                                <VisualState x:Name="Pressed">
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="root"
+                                                         Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)"
+                                                         To="0.97" Duration="0"/>
+                                        <DoubleAnimation Storyboard.TargetName="root"
+                                                         Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)"
+                                                         To="0.97" Duration="0"/>
+                                    </Storyboard>
+                                </VisualState>
                                 <VisualState x:Name="Disabled"/>
                             </VisualStateGroup>
                         </VisualStateManager.VisualStateGroups>
@@ -249,10 +258,6 @@
                         <Trigger Property="IsChecked" Value="True">
                             <Setter Property="Foreground" Value="{DynamicResource SelectFg}"/>
                             <!-- 选中淡入已改走 VSM CheckStates（模板根部的 VisualStateGroups），减弱动态时门控跳过过渡 -->
-                        </Trigger>
-                        <Trigger Property="IsPressed" Value="True">
-                            <Setter TargetName="root" Property="RenderTransform"><Setter.Value><ScaleTransform ScaleX="0.97" ScaleY="0.97"/></Setter.Value></Setter>
-                            <!-- 松开回弹已改走 VSM CommonStates 过渡 Pressed→Normal / Pressed→MouseOver -->
                         </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
