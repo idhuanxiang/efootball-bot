@@ -23,8 +23,8 @@
 - **Glass**：Liquid Glass 黑玻璃 —— 近纯黑毛玻璃 + 中性浅灰选中（不靠色相）+ 玻璃渐变卡片 + 抖色噪点。
 
 版式、字体阶梯、圆角、间距、响应式布局、页签体系两个世界**共用**（v7.4 的统一优化）；
-只有颜色 / 材质 / 投影 / 噪点 / 窗口不透明度随世界变。亮度仍三套：暗色（默认）/ 亮色 / 深蓝，
-所以 token 表是 **2 世界 × 3 亮度 = 6 张**。
+只有颜色 / 材质 / 投影 / 噪点 / 窗口不透明度随世界变。主题共 5 套（Obsidian / Silver / Violet / Emerald / Crimson，全部为暗黑），
+所以 token 表是 **5 主题 × 2 世界 = 10 组**。
 入口：左栏底部「主题与外观」→ 主题卡 + 外观风格卡；落盘为 `config.json` 的 `Theme` 与 `Appearance.World`。
 
 ---
@@ -41,7 +41,7 @@
 | `MainWindow.xaml` | 外壳：顶栏 / 左栏导航 / 右栏实时辅助 / 中栏容器（已精简至 ~1.28k 行，业务页已全部拆出） | 改外壳布局 |
 | `Views/*.xaml` / `Views/Shell/*.xaml` | 独立页面与外壳组件（UserControl）及复用控件（`StopConditionEditor` / `CommandPaletteOverlay`） | **加/改一个页面或组件** |
 | `MainWindow.Shell.cs` | **路由表**：一个页面在壳里的全部接线，一行数据 | **加一个页面 / 改导航** |
-| `Core/UI/ThemePalette.cs` | 6 张 token 表（2 世界 × 3 亮度）+ 世界维度派生（`ApplyWorldTokens`） | **改配色 / 加 token** |
+| `Core/UI/ThemePalette.cs` | 10 组 token 表（5 主题 × 2 世界）+ 世界维度派生（`For()` 的 Fluent 分支） | **改配色 / 加 token** |
 | `Core/UI/ThemeManager.cs` | 应用 (主题, 世界)：写 token、重建渐变/投影/噪点、窗口材质与不透明度、完整性自检 | 加一个世界才动 |
 
 **一条硬规则**：`BasedOn="{StaticResource X}"` 只认同一个 ResourceDictionary 或上游字典里的 `X`。
@@ -55,7 +55,7 @@
 
 ```
 DWM 亚克力/云母          ← 系统层，窗外内容被模糊（WindowBackdropType="Acrylic"）
-  WindowBg               ← 根容器：Fluent 0xF2 不透明（云母薄透）/ Glass 0x8C（黑玻璃明显透出）
+  WindowBg               ← 根容器：Fluent 0xF2 不透明（云母薄透）/ Glass：Obsidian 0x84、其余主题 0x92（黑玻璃明显透出；见 §3.4）
     根 Grid = Transparent ← 不再叠第二层窗口底色，否则两层叠加会把透明度吃掉
       DitherNoiseBrush   ← 抖色噪点（仅 Glass）：打散 8bit 深色渐变的色带，不参与命中测试
     ContentBg            ← 内容层（保留 token；Win11 的做法是"外框玻璃 + 内容近实色"）
@@ -93,8 +93,9 @@ Glass 世界强制 Acrylic（Mica 只有"纸感"，做不出透过去的黑玻�
 
 1. `Themes/Tokens.xaml` 加默认（Glass 暗色）值：
    `<SolidColorBrush x:Key="Xxx" Color="#FFxxxxxx"/>`
-2. `Core/UI/ThemePalette.cs` 里 **Fluent 与 Glass 各自三张表**（共 6 张）各加一行。
-3. 如果它只跟世界走（不需要每个亮度单独调色），别写 6 遍 —— 加进 `ApplyWorldTokens`，
+2. `Core/UI/ThemePalette.cs` 里 **5 套主题的基础表**各加一行（共 5 行；Fluent 世界不另建表，
+   由 `ThemePalette.For()` 的 Fluent 分支在取表时派生覆盖，所以 5 主题 × 2 世界 = 10 组）。
+3. 如果它只跟世界走（不需要每个主题单独调色），别写 5 遍 —— 加进 `For()` 的 Fluent 分支，
    Fluent 侧由既有 token 派生、Glass 侧给常数，各写一次就够。
 
 漏第 2 步不会崩，但那个主题下这块区域会退回默认值 —— 所以启动时会自检并写日志：
@@ -118,7 +119,8 @@ Glass 世界强制 Acrylic（Mica 只有"纸感"，做不出透过去的黑玻�
 3. 玻璃噪点图 `Assets/dither-noise.png` 本身（不是颜色，是资源）。
 
 主按钮的顶高光描边、悬停压暗层、卡片投影这些**以前是字面量的**，v7.4 已全部 token 化
-（`PrimaryBtnStroke` / `BtnFlash` / `CardShadowEffect`），换世界时不会有一块"还是白玻璃"。
+（`PrimaryBtnStroke` / `BtnFlash` / `CardShadowEffect`），2026-12-03 顶高光渐变也收口为
+`BtnGlossEdgeColor` / `BtnGlossMidColor`，换世界时不会有一块"还是白玻璃"。
 
 ### 3.4 视觉世界（World）
 
@@ -132,12 +134,15 @@ Glass 世界强制 Acrylic（Mica 只有"纸感"，做不出透过去的黑玻�
 - `ThemeManager.ApplyTheme(theme, world)` 负责一次下发全部：颜色 Brush+Color、`GlassFill` 与
   `PrimaryBtnFill`（运行时按三停重建）、`CardShadowEffect`（Fluent 换成零强度投影）、
   `DitherNoiseBrush`（Fluent 换成透明）。
-- 窗口不透明度在 `ApplyWindowBackdrop(window, backdrop, world)` 里：Fluent 0xF2 / Glass 0x8C。
+- 窗口不透明度在 `ShellAlpha`（`ThemeManager.cs:221`，`ApplyWindowBackdrop` 与 `RefreshWindowBackground` 共用）里：
+  Fluent 0xF2；Glass 世界 Obsidian 0x84、其余 4 套主题 0x92（基值，另受玻璃浓度滑块 `_glassTint` 微调，
+  夹在 0x60~0xE6）。`ThemeManager.cs:473` 注释里写的 0x8C 是旧值，不要照抄。
 - 想知道"当前是什么世界"：`ThemeManager.IsGlassWorld(world)`，别自己比字符串。
 
 
-除此之外，页面/字典里出现 `#RRGGBB` 就是 bug。当前基线：`MainWindow.xaml` 24 处（全部在预览卡内），
-`Surfaces/Controls/Templates/Views` 共 4 处（上面 2、3 两条）。
+除此之外，页面/字典里出现 `#RRGGBB` 就是 bug。当前基线（2026-12-03）：`MainWindow.xaml` 24 处（全部在预览卡内），
+`Surfaces/Controls/Templates/Views` 共 3 处，且全部是上面第 2 条（`BannerBtn` 的白底绿字按钮）；其余 7 处
+（`Controls.xaml` 的主按钮顶高光、开关滑块、滑杆旋钮）已收口为 token。
 
 ---
 
@@ -145,18 +150,18 @@ Glass 世界强制 Acrylic（Mica 只有"纸感"，做不出透过去的黑玻�
 
 | 样式 | 字号 / 字重 | 用途 |
 |---|---|---|
-| `PageTitle` | 19.5 / SemiBold | 页面主标题 |
-| `PageSub` | 12.5 / Normal，TextMuted，LineHeight 19，MaxWidth 560 | 标题下一句用途说明 |
+| `PageTitle` | 20 / SemiBold | 页面主标题 |
+| `PageSub` | 13 / Normal，TextMuted，LineHeight 21 | 标题下一句用途说明 |
 | `H2` | 14.5 / SemiBold | 段标题（配 `CardTitleBar` 竖条） |
 | `CardTitle` | 13.5 / SemiBold | 小卡片标题 |
-| `CardSub` | 11.5 / Normal，TextMuted | 卡片补充说明 |
-| `GroupLabel` | 13 / SemiBold | 段标题（首页目录 / 运行设置…） |
+| `CardSub` | 12 / Normal，TextMuted | 卡片补充说明 |
+| `GroupLabel` | 12.5 / SemiBold | 段标题（首页目录 / 运行设置…） |
 | `SubHead` | 12.5 / SemiBold | 卡内小节 |
-| `BodyText` | 12.5 / Normal，LineHeight 21 | 说明段落 |
-| `SmallText` | 12 / Normal，LineHeight 19.5 | 表单说明、要点 |
-| `BulletText` | 12 / Normal，LineHeight 19 | 要点行 |
+| `BodyText` | 13 / Normal，LineHeight 22 | 说明段落 |
+| `SmallText` | 12.5 / Normal，LineHeight 20 | 表单说明、要点 |
+| `BulletText` | 12 / Normal，LineHeight 20 | 要点行 |
 | `MonoText` | 12 / Cascadia Mono, Consolas | 日志、路径 |
-| `MetricValue` / `MetricLabel` | 20 SemiBold（等宽数字）/ 11.5 Muted | 统计格数字与标签 |
+| `MetricValue` / `MetricLabel` | 15 SemiBold（等宽数字）/ 11.5 Muted | 统计格数字与标签 |
 | `SectionLabel` | 11 / SemiBold，NavLabelFg | 左栏分组标题 |
 
 > 2026-11-18 全线上调一档：1280×800 下 11~11.5px 的中文在 ClearType 里发糊，
@@ -165,6 +170,11 @@ Glass 世界强制 Acrylic（Mica 只有"纸感"，做不出透过去的黑玻�
 > 2026-12-01 字号 token 化：页面 / Views / 弹窗里的 `FontSize` 一律引用 `Themes/Tokens.xaml`
 > 的 `FontSize*` 资源（如 `FontSize="{StaticResource FontSize12_5}"`），代码构建的窗口用
 > `Core/UI/Typography.cs` 的同名常量。两处是同一批数字，改阶梯时一起改；页面里不再出现字号字面量。
+>
+> 2026-12-03 对齐：上表已按 `Surfaces.xaml` 的实际值修正（`PageTitle` 20、`MetricValue` 15 等，
+> 旧表 19.5/20 是 2026-11-18 的值，已过期）；`Themes/` 三个字典里 38 处 `FontSize` 字面量全部
+> 收口为 `FontSize*` 资源，`Tokens.xaml` 补了 14.5/19.5/20 三档。`Typography.cs` 暂缺
+> `Size14_5`/`Size19_5`/`Size20` 三个常量，代码侧用到这三档时再补。
 
 ---
 
@@ -193,11 +203,11 @@ Glass 世界强制 Acrylic（Mica 只有"纸感"，做不出透过去的黑玻�
 
 ### 6.1 改一个颜色
 1. `Themes/Tokens.xaml`（默认值）→ 2. `ThemePalette.cs` 同名列（Fluent / Glass 各三张）。
-只跟世界走的颜色 → 只改 `ApplyWorldTokens`。页面不用动（都是 `DynamicResource`）。
+只跟世界走的颜色 → 只改 `ThemePalette.For()` 的 Fluent 分支。页面不用动（都是 `DynamicResource`）。
 
 ### 6.1.1 加一个视觉世界
 1. `ThemeManager` 加 `WorldXxx` 常量与 `Worlds` 数组；`IsGlassWorld` 改为按世界查表；
-2. `ThemePalette` 加这个世界的三张表 + `ApplyWorldTokens` 里的分支（渐变/投影/噪点/主按钮）；
+2. `ThemePalette` 加这个世界的基础表 + `For()` 里新世界的分支（渐变/投影/噪点/主按钮）；
 3. `ApplyWindowBackdrop` 里给它一个外壳不透明度与材质选型；
 4. `MainWindow.xaml` 主题覆盖层加一张世界卡（`CardWorldXxx` + `HighlightWorldCard`）。
 样式层**不用动** —— 前提是样式里没有颜色字面量。
@@ -269,7 +279,7 @@ pwsh -File tools\ui-crop.ps1 -In "_reference\shots\check\page-settings.png" `
 `network:2`、`github:1`、`update:1`、`feedback:1`、`game:cn`。
 
 检查清单（每次改 UI 都过一遍）：
-- [ ] 暗色 / 亮色 / 深蓝三个主题各看一遍（改 `data\config.json` 的 `Theme` 后重启）
+- [ ] 5 套主题各看一遍（改 `data\config.json` 的 `Theme` 后重启）
 - [ ] 文字没有被栏宽裁掉（左栏 212px、卡片最窄 ~380px）
 - [ ] 一排页签里"当前在哪一页"一眼可辨
 - [ ] 悬停/按下/禁用都有反馈，禁用态看得懂

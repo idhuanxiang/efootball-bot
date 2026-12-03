@@ -32,12 +32,19 @@ public partial class MainWindow
     private bool _suppressTopNav;
     private bool _suppressSubTab;
 
-    private void BtnHomeStart_Click(object sender, RoutedEventArgs e) => NavigateTo(NavMode.Game);
-
     /// <summary>首页功能磁贴：直接跳到对应模块（模块胶囊 + 三级页签一起切好）。</summary>
     private void BtnHomeTile_Click(object sender, MouseButtonEventArgs e)
     {
         if (sender is not FrameworkElement { Tag: string tag }) return;
+        OpenHomeTarget(tag);
+    }
+
+    /// <summary>首页功能磁贴的键盘操作路径：回车/空格与鼠标点击同一入口。</summary>
+    private void BtnHomeTile_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key is not (Key.Enter or Key.Space)) return;
+        if (sender is not FrameworkElement { Tag: string tag }) return;
+        e.Handled = true;
         OpenHomeTarget(tag);
     }
 
@@ -122,12 +129,6 @@ public partial class MainWindow
         }
         src.IsChecked = true;
     }
-
-    /// <summary>
-    /// 工具页分段：Tag 形如 "UpdatePanel:1" —— 把该 ScrollViewer 的内容按顺序只显示第 N 段。
-    /// 不改动页面本身的结构，因此不会影响任何控件与绑定。
-    /// </summary>
-    private void SecTabByIndex_Checked(object sender, RoutedEventArgs e) { }
 
     /// <summary>设置页子分段：只显示 Tag 指定的那块（防检测 / 赛后活动 / 挂机节奏）。</summary>
     private void SecTab_Checked(object sender, RoutedEventArgs e)
@@ -443,6 +444,16 @@ public partial class MainWindow
         }
     }
 
+    /// <summary>主题卡片的键盘操作路径：回车/空格与鼠标点击同一入口。</summary>
+    private void ThemeCard_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key is not (Key.Enter or Key.Space)) return;
+        if (sender is not Border { Tag: string tag }) return;
+        e.Handled = true;
+        _pendingTheme = tag;
+        ApplyThemePreview();
+    }
+
     private void WorldCard_Click(object sender, System.Windows.Input.MouseButtonEventArgs e)
     {
         if (sender is Border { Tag: string tag })
@@ -450,6 +461,16 @@ public partial class MainWindow
             _pendingWorld = ThemeManager.NormalizeWorld(tag);
             ApplyThemePreview();
         }
+    }
+
+    /// <summary>外观风格卡片的键盘操作路径：回车/空格与鼠标点击同一入口。</summary>
+    private void WorldCard_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key is not (Key.Enter or Key.Space)) return;
+        if (sender is not Border { Tag: string tag }) return;
+        e.Handled = true;
+        _pendingWorld = ThemeManager.NormalizeWorld(tag);
+        ApplyThemePreview();
     }
 
     private void BtnThemeCancel_Click(object sender, RoutedEventArgs e) => CancelThemeOverlay();
@@ -705,17 +726,37 @@ public partial class MainWindow
 
     private void MainWindow_SizeChanged(object sender, SizeChangedEventArgs e)
     {
+        // 窄窗（< 1120）下收起 RunBar 的文本，只留状态点与三个圆形按钮，顶栏不再溢出压住导航胶囊。
+        // 放在 Home 提前返回之前：顶栏常驻，与当前页无关。
+        ApplyRunBarCompact(e.NewSize.Width < 1120);
         if (!IsLoaded || _currentNav == NavMode.Home) return;
         if (e.NewSize.Width < 1120 && !_rightUserCollapsed && !_userPinnedRightPanel && RightRail.Visibility != Visibility.Visible)
         {
             _autoCollapsedRightPanel = true;
             SetRightPanelCollapsed(true);
         }
-        else if (e.NewSize.Width >= 1120 && _autoCollapsedRightPanel)
+        else if (e.NewSize.Width >= 1120 && _autoCollapsedRightPanel && _currentNav == NavMode.Game)
         {
+            // 自动恢复只在挂机页执行：工具页/关于页的右栏默认收起，不应被拉宽动作展开。
+            // 离开挂机页时 NavigateTo 已清掉该标志，这里是第二道 guard。
             _autoCollapsedRightPanel = false;
             if (!_rightUserCollapsed) SetRightPanelCollapsed(false);
         }
+    }
+
+    /// <summary>
+    /// RunBar 窄窗紧凑模式：收起状态/模式/场次/时长四段文本与两条 1px 分隔线，只留状态点与三个圆形按钮。
+    /// </summary>
+    private void ApplyRunBarCompact(bool compact)
+    {
+        if (RunBar is null) return;
+        var visibility = compact ? Visibility.Collapsed : Visibility.Visible;
+        RunBar.TxtRunBarState.Visibility = visibility;
+        RunBar.TxtRunBarMode.Visibility = visibility;
+        RunBar.TxtRunBarMatches.Visibility = visibility;
+        RunBar.TxtRunBarElapsed.Visibility = visibility;
+        RunBar.RunBarSepState.Visibility = visibility;
+        RunBar.RunBarSepButtons.Visibility = visibility;
     }
 
 

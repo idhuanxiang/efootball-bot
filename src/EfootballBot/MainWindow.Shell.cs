@@ -155,6 +155,8 @@ public partial class MainWindow
         if (!routes.TryGetValue(mode, out var route)) return;
 
         _currentNav = mode;
+        // 离开挂机页即忘掉「窄窗自动收起」：否则拉宽后的自动恢复会在工具页/关于页也展开右栏。
+        if (mode != NavMode.Game) _autoCollapsedRightPanel = false;
         if (route.Section == TopSection.Tools) _lastToolNav = mode;
         if (mode != NavMode.Settings) _devMode = false;
 
@@ -179,7 +181,13 @@ public partial class MainWindow
 
         foreach (var slot in route.Panels)
             if (slot.IsActive?.Invoke() ?? true)
+            {
                 slot.Panel.Visibility = Visibility.Visible;
+                // 顶层切页 180ms 淡入 + 4px 上浮（与页内分段同一动效；
+                // AnimatePageIn 在 MainWindow.Navigation.cs，内部已有 AnimationsEnabled 门控，
+                // 未加载/动效关闭时直接落到不透明稳定态）。
+                AnimatePageIn(slot.Panel);
+            }
 
         // ---------- 左栏三级页签（有任何一项可见才显示页签条） ----------
         foreach (var r in routes.Values)

@@ -1,16 +1,15 @@
 using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Media.Animation;
 
 namespace EfootballBot.Core.UI;
 
 /// <summary>
 /// H7 预览区（PreviewFrame）：画面与占位的状态切换淡入。
 ///
-///   · Image 获得新 Source（由空变非空）时 200ms 透明度淡入；
-///   · 无信号占位层（PreviewPlaceholder）同步 150ms 淡出；反向（Source 变空）时
-///     占位层 150ms 淡入；
+///   · Image 获得新 Source（由空变非空）时 180ms 透明度淡入；
+///   · 无信号占位层（PreviewPlaceholder）同步 180ms 淡出；反向（Source 变空）时
+///     占位层 180ms 淡入；
 ///   · 分辨率变化（非空→非空重设 Source）只淡入画面，不碰占位层——占位本就
 ///     不可见，碰它会闪现；
 ///   · 绝对不对每帧画面做淡入：WriteableBitmap 原位刷新（MainWindow.xaml.cs
@@ -79,19 +78,8 @@ public static class PreviewTransition
 
         if (!isNull)
         {
-            // 画面 200ms 淡入（占位→画面与分辨率变化都播；只在首帧/分辨率变化时触发，不进热路径）
-            image.BeginAnimation(UIElement.OpacityProperty, null);
-            image.Opacity = 0;
-            var fadeIn = new DoubleAnimation(1.0, new Duration(TimeSpan.FromMilliseconds(200)))
-            {
-                EasingFunction = MotionGate.EaseOut(),
-            };
-            fadeIn.Completed += (_, _) =>
-            {
-                image.BeginAnimation(UIElement.OpacityProperty, null);
-                image.Opacity = 1;
-            };
-            image.BeginAnimation(UIElement.OpacityProperty, fadeIn);
+            // 画面 180ms 淡入（占位→画面与分辨率变化都播；只在首帧/分辨率变化时触发，不进热路径）
+            FadeHelper.FadeFromTo(image, 0.0, 1.0, MotionGate.NormalDuration);
 
             // 只有“占位→画面”才淡出占位；分辨率变化时占位本就不可见，不碰
             if (wasNull && placeholder is not null)
@@ -100,38 +88,21 @@ public static class PreviewTransition
                 placeholder.BeginAnimation(UIElement.OpacityProperty, null);
                 placeholder.Visibility = Visibility.Visible;
                 placeholder.Opacity = 1;
-                var fadeOut = new DoubleAnimation(0.0, new Duration(TimeSpan.FromMilliseconds(150)))
+                FadeHelper.FadeTo(placeholder, 0.0, MotionGate.NormalDuration, () =>
                 {
-                    EasingFunction = MotionGate.EaseOut(),
-                };
-                fadeOut.Completed += (_, _) =>
-                {
-                    placeholder.BeginAnimation(UIElement.OpacityProperty, null);
                     placeholder.ClearValue(UIElement.VisibilityProperty);
                     placeholder.Opacity = 1;
-                };
-                placeholder.BeginAnimation(UIElement.OpacityProperty, fadeOut);
+                });
             }
         }
         else if (!wasNull)
         {
-            // 画面 → 占位：占位 150ms 淡入（触发器已置 Visible）
+            // 画面 → 占位：占位 180ms 淡入（触发器已置 Visible）
             image.BeginAnimation(UIElement.OpacityProperty, null);
             image.Opacity = 1;
             if (placeholder is not null)
             {
-                placeholder.BeginAnimation(UIElement.OpacityProperty, null);
-                placeholder.Opacity = 0;
-                var fadeIn = new DoubleAnimation(1.0, new Duration(TimeSpan.FromMilliseconds(150)))
-                {
-                    EasingFunction = MotionGate.EaseOut(),
-                };
-                fadeIn.Completed += (_, _) =>
-                {
-                    placeholder.BeginAnimation(UIElement.OpacityProperty, null);
-                    placeholder.Opacity = 1;
-                };
-                placeholder.BeginAnimation(UIElement.OpacityProperty, fadeIn);
+                FadeHelper.FadeFromTo(placeholder, 0.0, 1.0, MotionGate.NormalDuration);
             }
         }
     }

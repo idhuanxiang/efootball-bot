@@ -472,7 +472,9 @@ public partial class MainWindow
             _ => MotionPreference.FollowSystem,
         };
         // 旧版二态字段随新三态同步，降级到旧版时仍读得到等效值。
+#pragma warning disable CS0618 // 旧配置兼容镜像：有意写旧二态字段，供降级旧版读取
         _cfg.Appearance.PageTransition = _cfg.Appearance.AnimationsEnabled;
+#pragma warning restore CS0618
 
         // 下拉项 → 引擎（0=SimdPaddle 默认 / 1=RapidV6-small / 2=Unlimited-OCR 外部服务 / 3=Rust sidecar）
         _cfg.OcrEngine = CmbOcrEngine.SelectedIndex switch
@@ -566,8 +568,24 @@ public partial class MainWindow
         // 无条件 Initialize 会新建会话文件，把"应用启动/主界面就绪"留在上一个文件里
         // （用户回传的"日志只有一行"半数由此而来，v1.1.19 修复）
         bool newFileLogEnabled = ChkFileLog.IsChecked == true;
-        int newMaxLogFiles = int.TryParse(TxtMaxLogFiles.Text, out int mf) && mf >= 1 && mf <= 50 ? mf : _cfg.MaxLogFiles;
-        int newRetention = int.TryParse(TxtLogRetentionDays.Text, out int rd) && rd >= 1 && rd <= 365 ? rd : _cfg.LogRetentionDays;
+        int newMaxLogFiles;
+        if (int.TryParse(TxtMaxLogFiles.Text.Trim(), out int mf) && mf >= 1 && mf <= 50)
+            newMaxLogFiles = mf;
+        else
+        {
+            AppendLog($"[设置] 日志保留数量无效（需 1–50），已保留原值 {_cfg.MaxLogFiles}。", LogLevel.Warn);
+            TxtMaxLogFiles.Text = _cfg.MaxLogFiles.ToString(); // 回写生效值，避免输入框显示的值与实际配置不一致
+            newMaxLogFiles = _cfg.MaxLogFiles;
+        }
+        int newRetention;
+        if (int.TryParse(TxtLogRetentionDays.Text.Trim(), out int rd) && rd >= 1 && rd <= 365)
+            newRetention = rd;
+        else
+        {
+            AppendLog($"[设置] 日志保留天数无效（需 1–365），已保留原值 {_cfg.LogRetentionDays}。", LogLevel.Warn);
+            TxtLogRetentionDays.Text = _cfg.LogRetentionDays.ToString(); // 回写生效值，避免输入框显示的值与实际配置不一致
+            newRetention = _cfg.LogRetentionDays;
+        }
         string newFileLogLevel = CmbFileLogLevel.SelectedItem is ComboBoxItem li ? (string)li.Content : _cfg.FileLogLevel;
         bool logCfgChanged = newFileLogEnabled != _cfg.FileLogEnabled
             || newMaxLogFiles != _cfg.MaxLogFiles

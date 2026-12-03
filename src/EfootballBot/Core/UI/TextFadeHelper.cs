@@ -2,7 +2,6 @@ using System.ComponentModel;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Media.Animation;
 
 namespace EfootballBot.Core.UI;
 
@@ -38,11 +37,11 @@ public static class TextFade
     public static void SetFadeOnTextChange(DependencyObject d, bool value)
         => d.SetValue(FadeOnTextChangeProperty, value);
 
-    /// <summary>淡入时长（毫秒），默认 180（DurationNormal）。TxtScreen 用 120。</summary>
+    /// <summary>淡入时长（毫秒），默认 NormalDuration（180ms）。TxtScreen 用 120。</summary>
     public static readonly DependencyProperty FadeDurationMsProperty =
         DependencyProperty.RegisterAttached(
             "FadeDurationMs", typeof(double), typeof(TextFade),
-            new PropertyMetadata(180.0));
+            new PropertyMetadata(MotionGate.NormalDuration.TimeSpan.TotalMilliseconds));
 
     public static double GetFadeDurationMs(DependencyObject d)
         => (double)d.GetValue(FadeDurationMsProperty);
@@ -113,20 +112,10 @@ public static class TextFade
         if (!MotionGate.AnimationsEnabled) return;
 
         double from = Math.Clamp(GetFadeFrom(tb), 0, 1);
-        var anim = new DoubleAnimation(from, 1.0,
-            new Duration(TimeSpan.FromMilliseconds(Math.Clamp(GetFadeDurationMs(tb), 1, 1000))))
-        {
-            EasingFunction = MotionGate.EaseOut(),
-        };
-        anim.Completed += (_, _) =>
-        {
-            tb.BeginAnimation(UIElement.OpacityProperty, null);
-            tb.Opacity = 1;
-        };
-        // 从起点起播：先取消旧动画并落到起点，避免与上一轮残留动画叠加跳变。
-        tb.BeginAnimation(UIElement.OpacityProperty, null);
-        tb.Opacity = from;
-        tb.BeginAnimation(UIElement.OpacityProperty, anim);
+        // 从起点起播：FadeFromTo 先取消旧动画并落到起点，避免与上一轮残留动画叠加跳变；
+        // 播完清动画置 1 的收尾也在里面。
+        FadeHelper.FadeFromTo(tb, from, 1.0,
+            new Duration(TimeSpan.FromMilliseconds(Math.Clamp(GetFadeDurationMs(tb), 1, 1000))));
     }
 
     private static bool ShouldAnimate(TextBlock tb, string oldText, string newText)

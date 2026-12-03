@@ -5,6 +5,7 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using System.Windows.Threading;
 using EfootballBot.Core;
 using EfootballBot.Core.Bot;
 using EfootballBot.Core.Bot.Modules;
@@ -601,19 +602,32 @@ public partial class MainWindow
             }
         }
 
-        // 6. 数字标签：末尾淡入，150ms
+        // 6. 数字标签：开场完成后再淡入，150ms——行走气泡在 750ms 瞬间隐藏（见 6b），
+        //    不再盖住正在淡入的峰值日数字（旧的 0.8×750ms 开始会与气泡重叠约 150ms）。
         foreach (var label in countLabels)
         {
             label.Opacity = 0;
             var labFade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(150))
             {
-                BeginTime = TimeSpan.FromMilliseconds(introMs * 0.8),
+                BeginTime = TimeSpan.FromMilliseconds(introMs),
                 EasingFunction = ease,
             };
             Storyboard.SetTarget(labFade, label);
             Storyboard.SetTargetProperty(labFade, new PropertyPath(UIElement.OpacityProperty));
             sb.Children.Add(labFade);
         }
+
+        // 6b. 行走圆点在开场完成瞬间（750ms）隐藏：数字标签同在 750ms 开始淡入，
+        //     气泡已不在，不会盖住峰值日的数字。Storyboard 因此跑到 900ms 才 Completed，
+        //     Completed 里再收一次尾（已隐藏则无操作）；中途 Stop 时 FinishWeekLineIntro 同样收尾。
+        var hideTraveler = new ObjectAnimationUsingKeyFrames
+        {
+            BeginTime = TimeSpan.FromMilliseconds(introMs),
+        };
+        hideTraveler.KeyFrames.Add(new DiscreteObjectKeyFrame(Visibility.Collapsed, KeyTime.FromTimeSpan(TimeSpan.Zero)));
+        Storyboard.SetTarget(hideTraveler, traveler);
+        Storyboard.SetTargetProperty(hideTraveler, new PropertyPath(UIElement.VisibilityProperty));
+        sb.Children.Add(hideTraveler);
 
         sb.Completed += (_, _) =>
         {
@@ -625,11 +639,26 @@ public partial class MainWindow
         sb.Begin();
     }
 
-    /// <summary>窗口缩放时重画曲线：只清去重 key 就走正常刷新，不动数据。</summary>
+    // 尺寸防抖定时器：拖动改窗口尺寸时 SizeChanged 连续触发，只在尺寸稳定 150ms 后重画一次。
+    // 定时器每次重起，不丢最后一次尺寸；首次描绘开场仍由 _weekLineIntroPlayed 守门，不会重播。
+    private DispatcherTimer? _weekLineResizeDebounce;
+
+    /// <summary>窗口缩放时重画曲线：防抖后只清去重 key 就走正常刷新，不动数据。</summary>
     private void CvWeekLine_SizeChanged(object sender, SizeChangedEventArgs e)
     {
-        _homeStatsKey = string.Empty;
-        RefreshHomeStats();
+        if (_weekLineResizeDebounce is null)
+        {
+            _weekLineResizeDebounce = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
+            _weekLineResizeDebounce.Tick += (_, _) =>
+            {
+                _weekLineResizeDebounce.Stop();
+                if (IsWindowClosing || !IsLoaded) return;
+                _homeStatsKey = string.Empty;
+                RefreshHomeStats();
+            };
+        }
+        _weekLineResizeDebounce.Stop();
+        _weekLineResizeDebounce.Start();
     }
 
     private static string WeekDayCn(DayOfWeek d) => d switch

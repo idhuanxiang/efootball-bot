@@ -65,9 +65,12 @@
     <SolidColorBrush x:Key="InputBorder" Color="#33FFFFFF"/>
     <SolidColorBrush x:Key="HoverOverlay" Color="#1AFFFFFF"/>
     <SolidColorBrush x:Key="ScrollThumb" Color="#66FFFFFF"/>
+    <SolidColorBrush x:Key="SliderKnobFill" Color="#FFFFFFFF"/>
+    <SolidColorBrush x:Key="SliderKnobBorder" Color="#40000000"/>
     <SolidColorBrush x:Key="ToggleOff" Color="#38FFFFFF"/>
     <SolidColorBrush x:Key="ToggleOn" Color="#FF30D158"/>
     <SolidColorBrush x:Key="ToggleThumbOn" Color="#FFFFFFFF"/>
+    <SolidColorBrush x:Key="ToggleThumbBorder" Color="#33000000"/>
     <SolidColorBrush x:Key="ModuleDot" Color="#FF8E8E93"/>
     <SolidColorBrush x:Key="EnvDotIdle" Color="#FF8E8E93"/>
 
@@ -113,8 +116,11 @@
     <sys:Double x:Key="FontSize13">13</sys:Double>
     <sys:Double x:Key="FontSize13_5">13.5</sys:Double>
     <sys:Double x:Key="FontSize14">14</sys:Double>
+    <sys:Double x:Key="FontSize14_5">14.5</sys:Double>
     <sys:Double x:Key="FontSize15">15</sys:Double>
     <sys:Double x:Key="FontSize16">16</sys:Double>
+    <sys:Double x:Key="FontSize19_5">19.5</sys:Double>
+    <sys:Double x:Key="FontSize20">20</sys:Double>
     <sys:Double x:Key="FontSize21">21</sys:Double>
     <sys:Double x:Key="FontSize22">22</sys:Double>
     <sys:Double x:Key="FontSize27">27</sys:Double>
@@ -126,6 +132,22 @@
                       ShadowDepth="0" Opacity="0.24"/>
     <DropShadowEffect x:Key="CardShadowEffect" Color="#FF000000" BlurRadius="16"
                       ShadowDepth="4" Opacity="0.36"/>
+
+    <!-- ===== 调色板 key 的默认值（ThemePalette.cs 各表同名；此处为 Obsidian 值，与下方的
+         GlassFill / PrimaryBtnFill 渐变停点一致；运行时 ApplyTheme 按所选主题覆盖） ===== -->
+    <SolidColorBrush x:Key="GlassFillTop" Color="#14FFFFFF"/>
+    <SolidColorBrush x:Key="GlassFillMid" Color="#0DFFFFFF"/>
+    <SolidColorBrush x:Key="GlassFillBottom" Color="#09FFFFFF"/>
+    <SolidColorBrush x:Key="LiquidGlassTop" Color="#3AFFFFFF"/>
+    <SolidColorBrush x:Key="LiquidGlassMid" Color="#1EFFFFFF"/>
+    <SolidColorBrush x:Key="LiquidGlassLow" Color="#0AFFFFFF"/>
+    <SolidColorBrush x:Key="LiquidGlassEdge" Color="#B4FFFFFF"/>
+    <SolidColorBrush x:Key="LiquidGlassEdgeFade" Color="#0AFFFFFF"/>
+    <SolidColorBrush x:Key="LiquidGlassEdgeLow" Color="#3AFFFFFF"/>
+    <SolidColorBrush x:Key="LiquidGlassEdgeHover" Color="#D9FFFFFF"/>
+    <SolidColorBrush x:Key="PrimaryBtnFrom" Color="#4AFFFFFF"/>
+    <SolidColorBrush x:Key="PrimaryBtnMid" Color="#36FFFFFF"/>
+    <SolidColorBrush x:Key="PrimaryBtnTo" Color="#28FFFFFF"/>
 
     <!-- ===== 玻璃质感渐变 ===== -->
     <LinearGradientBrush x:Key="GlassFill" StartPoint="0,0" EndPoint="0,1">
@@ -209,6 +231,9 @@
     <Color x:Key="HeroTitleToColor">#FFA1A1AA</Color>
     <Color x:Key="BannerFromColor">#FF2C2C34</Color>
     <Color x:Key="BannerToColor">#FF18181E</Color>
+    <!-- 主按钮顶高光渐变（#23：原 Controls.xaml:203-205 字面量收口；各主题恒为白色，与主题无关） -->
+    <Color x:Key="BtnGlossEdgeColor">#00FFFFFF</Color>
+    <Color x:Key="BtnGlossMidColor">#59FFFFFF</Color>
 
     <ImageBrush x:Key="DitherNoiseBrush"
                 ImageSource="pack://application:,,,/Assets/dither-noise.png"

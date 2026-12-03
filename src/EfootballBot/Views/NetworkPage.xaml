@@ -152,14 +152,14 @@
                                         Padding="14,7" Margin="10,0,0,0" Click="On_BtnMeasureCancel_Click" IsEnabled="False"/>
                                 <TextBlock FontSize="{StaticResource FontSize11_5}" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center"
                                            Margin="16,0,6,0" Text="只看 ≤"/>
-                                <TextBox x:Name="TxtFilterMs" x:FieldModifier="internal" Width="52" Padding="4,3" FontSize="{StaticResource FontSize11_5}" Text="150"
+                                <TextBox x:Name="TxtFilterMs" x:FieldModifier="internal" AutomationProperties.Name="延迟筛选上限（毫秒）" Width="52" Padding="4,3" FontSize="{StaticResource FontSize11_5}" Text="150"
                                          Background="{DynamicResource Surface2}" BorderBrush="{DynamicResource HairlineStrong}"
                                          TextChanged="On_TxtFilterMs_TextChanged"/>
                                 <TextBlock FontSize="{StaticResource FontSize11_5}" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center"
                                            Margin="4,0,12,0" Text="ms"/>
                                 <TextBlock FontSize="{StaticResource FontSize11_5}" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center"
                                            Margin="0,0,6,0" Text="筛选"/>
-                                <TextBox x:Name="TxtServerFilter" x:FieldModifier="internal" Width="150" Padding="4,3" FontSize="{StaticResource FontSize11_5}"
+                                <TextBox x:Name="TxtServerFilter" x:FieldModifier="internal" AutomationProperties.Name="按服务器名称筛选" Width="150" Padding="4,3" FontSize="{StaticResource FontSize11_5}"
                                          Background="{DynamicResource Surface2}" BorderBrush="{DynamicResource HairlineStrong}"
                                          TextChanged="On_TxtServerFilter_TextChanged"/>
                             </WrapPanel>
@@ -237,7 +237,7 @@
                                 </DataGrid>
                             <StackPanel Grid.Row="2">
                             <WrapPanel Margin="0,8,0,0">
-                                <TextBox x:Name="TxtAddTarget" x:FieldModifier="internal" Width="200" Padding="4,3" FontSize="{StaticResource FontSize11_5}"
+                                <TextBox x:Name="TxtAddTarget" x:FieldModifier="internal" AutomationProperties.Name="添加服务器 IP 或域名" Width="200" Padding="4,3" FontSize="{StaticResource FontSize11_5}"
                                          Background="{DynamicResource Surface2}" BorderBrush="{DynamicResource HairlineStrong}"
                                          KeyDown="On_TxtAddTarget_KeyDown"/>
                                 <Button x:Name="BtnAddTarget" x:FieldModifier="internal" Content="添加 IP / 域名" Style="{StaticResource GhostBtn}"

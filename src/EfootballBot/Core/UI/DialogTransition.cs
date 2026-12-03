@@ -20,16 +20,16 @@ namespace EfootballBot.Core.UI;
 /// </summary>
 public static class DialogTransition
 {
-    /// <summary>入场：140ms（审计 H1 要求 120–150ms）。</summary>
-    private static readonly Duration EnterDuration = new(TimeSpan.FromMilliseconds(140));
+    /// <summary>入场：FastDuration（120ms，审计 H1 要求 120–150ms）。</summary>
+    private static Duration EnterDuration => MotionGate.FastDuration;
 
-    /// <summary>退场：100ms 淡出。</summary>
-    private static readonly Duration ExitDuration = new(TimeSpan.FromMilliseconds(100));
+    /// <summary>退场：FastDuration（120ms）淡出。</summary>
+    private static Duration ExitDuration => MotionGate.FastDuration;
 
     /// <summary>入场缩放起点（审计 H1：从 0.97 到 1）。</summary>
     private const double EnterScaleFrom = 0.97;
 
-    // 正在播退场动画的窗口：100ms 内重复点确定 / 取消 / Esc 只播一次，
+    // 正在播退场动画的窗口：120ms 内重复点确定 / 取消 / Esc 只播一次，
     // 避免 Completed 回调重复触发 DialogResult。
     private static readonly HashSet<Window> _exiting = new();
 
@@ -49,14 +49,13 @@ public static class DialogTransition
             shell.Opacity = 1.0;
             return;
         }
-        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var ease = MotionGate.EaseOut();
 
         shell.RenderTransformOrigin = new Point(0.5, 0.5);
         var scale = new ScaleTransform(EnterScaleFrom, EnterScaleFrom);
         shell.RenderTransform = scale;
 
-        shell.BeginAnimation(UIElement.OpacityProperty,
-            new DoubleAnimation(0.0, 1.0, EnterDuration) { EasingFunction = ease });
+        FadeHelper.FadeFromTo(shell, 0.0, 1.0, EnterDuration);
         scale.BeginAnimation(ScaleTransform.ScaleXProperty,
             new DoubleAnimation(EnterScaleFrom, 1.0, EnterDuration) { EasingFunction = ease });
         scale.BeginAnimation(ScaleTransform.ScaleYProperty,
@@ -64,7 +63,7 @@ public static class DialogTransition
     }
 
     /// <summary>
-    /// 退场：Shell 100ms 淡出（当前透明度→0），播完回调 <paramref name="onCompleted"/>，
+    /// 退场：Shell 120ms 淡出（当前透明度→0），播完回调 <paramref name="onCompleted"/>，
     /// 调用方在回调里设 DialogResult（设即关闭）或 Close()。
     /// 已在退场时返回 false 且不重复起动画；窗口中途被关掉（如 Alt+F4）时
     /// Completed 不触发，Closed 清理 _exiting，避免残留。
@@ -83,16 +82,14 @@ public static class DialogTransition
         void OnClosed(object? sender, EventArgs e) => _exiting.Remove(window);
         window.Closed += OnClosed;
 
-        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
         // 不写 From：从当前实际透明度起淡（入场动画未播完就点关闭时不跳变）。
-        var fadeOut = new DoubleAnimation(0.0, ExitDuration) { EasingFunction = ease };
-        fadeOut.Completed += (_, _) =>
+        // 收尾（清动画 + 置 0）由 FadeHelper 做，再调原回调。
+        FadeHelper.FadeOut(shell, ExitDuration, () =>
         {
             window.Closed -= OnClosed;
             _exiting.Remove(window);
             onCompleted();
-        };
-        shell.BeginAnimation(UIElement.OpacityProperty, fadeOut);
+        });
         return true;
     }
 }

@@ -12,7 +12,7 @@
         <Setter Property="Foreground" Value="#FF141418"/>
         <Setter Property="BorderThickness" Value="0"/>
         <Setter Property="Padding" Value="17,7"/>
-        <Setter Property="FontSize" Value="12.5"/>
+        <Setter Property="FontSize" Value="{StaticResource FontSize12_5}"/>
         <Setter Property="FontWeight" Value="Bold"/>
         <Setter Property="Cursor" Value="Hand"/>
         <Setter Property="Template">
@@ -88,7 +88,7 @@
     <Style x:Key="NetHeaderStyle" TargetType="GridViewColumnHeader">
         <Setter Property="Background" Value="{DynamicResource Surface2}"/>
         <Setter Property="Foreground" Value="{DynamicResource TextMuted}"/>
-        <Setter Property="FontSize" Value="11.5"/>
+        <Setter Property="FontSize" Value="{StaticResource FontSize11_5}"/>
         <Setter Property="FontWeight" Value="Normal"/>
         <Setter Property="BorderThickness" Value="0,0,0,1"/>
         <Setter Property="BorderBrush" Value="{DynamicResource Divider}"/>
@@ -110,7 +110,7 @@
     <!-- 上栏一级菜单：选中 = 液态玻璃胶囊（上亮下暗 + 镜面描边） + 底部主题色微光指示条 -->
     <Style x:Key="TopNavTab" TargetType="RadioButton">
         <Setter Property="Foreground" Value="{DynamicResource TextSecondary}"/>
-        <Setter Property="FontSize" Value="13.5"/>
+        <Setter Property="FontSize" Value="{StaticResource FontSize13_5}"/>
         <Setter Property="FontWeight" Value="SemiBold"/>
         <Setter Property="Cursor" Value="Hand"/>
         <Setter Property="Height" Value="40"/>
@@ -201,7 +201,7 @@
     <Style x:Key="NetDataHeader" TargetType="DataGridColumnHeader">
         <Setter Property="Background" Value="{DynamicResource Surface2}"/>
         <Setter Property="Foreground" Value="{DynamicResource TextMuted}"/>
-        <Setter Property="FontSize" Value="11.5"/>
+        <Setter Property="FontSize" Value="{StaticResource FontSize11_5}"/>
         <Setter Property="FontWeight" Value="Normal"/>
         <Setter Property="Padding" Value="8,6"/>
         <Setter Property="HorizontalContentAlignment" Value="Left"/>
@@ -282,14 +282,14 @@
     <!-- 首页看板：大号数字与标签。字号收在样式里，页面不再手写 FontSize。 -->
     <Style x:Key="DashValue" TargetType="TextBlock">
         <Setter Property="FontFamily" Value="{StaticResource DisplayFont}"/>
-        <Setter Property="FontSize" Value="27"/>
+        <Setter Property="FontSize" Value="{StaticResource FontSize27}"/>
         <Setter Property="FontWeight" Value="SemiBold"/>
         <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
         <Setter Property="LineHeight" Value="32"/>
         <Setter Property="Typography.NumeralAlignment" Value="Tabular"/>
     </Style>
     <Style x:Key="DashLabel" TargetType="TextBlock">
-        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="FontSize" Value="{StaticResource FontSize12}"/>
         <Setter Property="Foreground" Value="{DynamicResource TextMuted}"/>
     </Style>
 

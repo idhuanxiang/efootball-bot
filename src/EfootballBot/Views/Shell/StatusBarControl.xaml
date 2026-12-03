@@ -34,10 +34,10 @@
                             <Ellipse x:Name="DotStatusScheduleBack" Width="5.5" Height="5.5" Opacity="0" Fill="{DynamicResource ModuleDot}"/>
                             <Ellipse x:Name="DotStatusSchedule" x:FieldModifier="internal" Width="5.5" Height="5.5" Fill="{DynamicResource ModuleDot}" VerticalAlignment="Center"/>
                         </Grid>
-                        <TextBlock Text="作息调度" FontSize="10.5" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center"/>
+                        <TextBlock Text="作息调度" FontSize="{StaticResource FontSize10_5}" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center"/>
                         <Border Width="1" Height="9" Margin="6,0,5,0" Background="{DynamicResource Divider}" VerticalAlignment="Center"/>
                         <TextBlock x:Name="TxtStatusSchedule" x:FieldModifier="internal" Text="未启用"
-                                   FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center"/>
+                                   FontSize="{StaticResource FontSize10_5}" FontWeight="SemiBold" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center"/>
                     </StackPanel>
                 </Border>
                 <Border Style="{StaticResource StatusPill}" VerticalAlignment="Center"
@@ -46,13 +46,13 @@
                         MouseLeftButtonUp="OnVersionClick">
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                         <TextBlock x:Name="TxtVersionChip" x:FieldModifier="internal" Text="V1.1.0"
-                                   FontFamily="{StaticResource NumberFont}" FontSize="10.5" FontWeight="SemiBold"
+                                   FontFamily="{StaticResource NumberFont}" FontSize="{StaticResource FontSize10_5}" FontWeight="SemiBold"
                                    VerticalAlignment="Center" Foreground="{DynamicResource TextPrimary}"/>
                         <Border x:Name="VersionBetaSep" x:FieldModifier="internal" Width="1" Height="9"
                                 Margin="6,0,5,0" Background="{DynamicResource Divider}" VerticalAlignment="Center"
                                 Visibility="Collapsed"/>
                         <TextBlock x:Name="TxtVersionBeta" x:FieldModifier="internal" Text="Beta"
-                                   FontSize="10" FontWeight="SemiBold" VerticalAlignment="Center"
+                                   FontSize="{StaticResource FontSize10}" FontWeight="SemiBold" VerticalAlignment="Center"
                                    Foreground="{DynamicResource AccentGlow}" Visibility="Collapsed"/>
                     </StackPanel>
                 </Border>

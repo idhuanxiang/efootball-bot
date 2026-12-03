@@ -74,8 +74,10 @@ public partial class MainWindow
     {
         _logScrollViewer ??= FindVisualChild<ScrollViewer>(LogList);
         if (_logScrollViewer is null) return true;
+        // 跟随判定阈值与 ScrollViewerHelper.NearBottomThreshold 同源（40px）：
+        // 原 24px 与 helper 的 40px 打架，上翻 24–40px 区间新行会把人拽回底部。
         return _logScrollViewer.ScrollableHeight <= 1
-            || _logScrollViewer.VerticalOffset >= _logScrollViewer.ScrollableHeight - 24;
+            || _logScrollViewer.VerticalOffset >= _logScrollViewer.ScrollableHeight - ScrollViewerHelper.NearBottomThreshold;
     }
 
     private void ScrollLogsToBottom()

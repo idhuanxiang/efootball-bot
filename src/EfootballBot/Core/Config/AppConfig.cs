@@ -632,7 +632,13 @@ public sealed class AppearanceConfig
     /// <summary>液态玻璃浓度 0~100：0 最通透，100 色调最重；50 为默认观感。只影响玻璃渐变与窗口不透明度。</summary>
     public int GlassTint { get; set; } = 50;
 
-    /// <summary>切页动效：180 ms 淡入 + 4 px 上浮。关闭后页面瞬时切换。</summary>
+    /// <summary>
+    /// 切页动效旧二态开关（180 ms 淡入 + 4 px 上浮；关闭后页面瞬时切换）。
+    /// 仅作旧配置兼容镜像：新代码以 <see cref="MotionMode"/> 为准，不读本字段；
+    /// 旧配置首次加载时由 TryLoadFrom 读本字段一次性迁移（false → ForceOff），
+    /// 保存时由 MainWindow.Settings 回写 AnimationsEnabled 的等效值，供降级旧版读取。
+    /// </summary>
+    [Obsolete("仅作旧配置兼容镜像：新代码请读 Appearance.MotionMode / AnimationsEnabled，不要读写本字段。")]
     public bool PageTransition { get; set; } = true;
 
     /// <summary>
@@ -909,8 +915,10 @@ public sealed class AppConfig
                 // H9 动效三态迁移：旧配置只有二态 PageTransition，无 MotionMode 字段时一次性映射
                 //（false → ForceOff；true → FollowSystem，默认），之后以 MotionMode 为准，不再回看。
                 bool motionMigrated = !text.Contains("\"MotionMode\"", StringComparison.Ordinal);
+#pragma warning disable CS0618 // 旧配置迁移：有意读旧二态字段，一次性映射后不再回看
                 if (motionMigrated && !cfg.Appearance.PageTransition)
                     cfg.Appearance.MotionMode = MotionPreference.ForceOff;
+#pragma warning restore CS0618
                 cfg.Migrate();
                 // 旧默认 1~10s 收紧只在老 schema 升级时做（审查修复②）：
                 // 无条件调用会把用户经 UI 合法设置的 1~10s 也悄悄重置成 1~4s。

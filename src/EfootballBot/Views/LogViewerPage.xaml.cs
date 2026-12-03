@@ -4,6 +4,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Input;
+using System.Windows.Media;
 using EfootballBot.Core;
 using EfootballBot.Core.Logging;
 using EfootballBot.Core.UI;
@@ -38,6 +39,58 @@ public partial class LogViewerPage : UserControl
     public LogViewerPage()
     {
         InitializeComponent();
+        // 行控件由虚拟化按需生成：ItemsSource 只给数据（LogLine），TextBlock 在容器实现时才由模板建出，
+        // 不再一次性 new 出 5000 个 TextBlock。
+        LogFileContent.ItemTemplate = BuildLogRowTemplate();
+    }
+
+    /// <summary>日志行模板：一个自动换行的 TextBlock，Inlines 在 DataContext 落定时按行数据重建。</summary>
+    private static DataTemplate BuildLogRowTemplate()
+    {
+        var tbFactory = new FrameworkElementFactory(typeof(TextBlock));
+        tbFactory.SetValue(TextBlock.TextWrappingProperty, TextWrapping.Wrap);
+        tbFactory.SetValue(TextBlock.LineHeightProperty, 18.0);
+        // Recycling 复用时容器不重建，只换 DataContext，所以两个事件都接：初次实现走 Loaded，复用走 DataContextChanged。
+        tbFactory.AddHandler(FrameworkElement.LoadedEvent, new RoutedEventHandler(OnLogRowLoaded));
+        tbFactory.AddHandler(FrameworkElement.DataContextChangedEvent,
+            new DependencyPropertyChangedEventHandler(OnLogRowDataContextChanged));
+        return new DataTemplate(typeof(LogLine)) { VisualTree = tbFactory };
+    }
+
+    private static void OnLogRowLoaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is TextBlock tb) RenderLogRow(tb);
+    }
+
+    private static void OnLogRowDataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (sender is TextBlock tb) RenderLogRow(tb);
+    }
+
+    /// <summary>
+    /// 按当前行数据重建 Inlines。分段与配色与 <see cref="LogFormat.BuildLine"/> 逐字一致
+    /// （[时间] / [模块前缀] / 正文三段分色；Plain 行整行按级别着色），只是创建时机从
+    /// “加载时全量”改成“虚拟化实现该行时”。
+    /// </summary>
+    private static void RenderLogRow(TextBlock tb)
+    {
+        tb.Inlines.Clear();
+        if (tb.DataContext is not LogLine line) return;
+        if (line.Plain)
+        {
+            tb.Inlines.Add(new Run(line.Body) { Foreground = LogFormat.LevelBrush(line.Level) });
+            return;
+        }
+        tb.Inlines.Add(new Run($"[{line.Time}] ")
+        {
+            Foreground = Application.Current?.TryFindResource("LogTime") as Brush ?? LogFormat.LevelBrush(line.Level)
+        });
+        if (!string.IsNullOrEmpty(line.Tag))
+            tb.Inlines.Add(new Run($"{line.Tag} ")
+            {
+                Foreground = Application.Current?.TryFindResource("TextMuted") as Brush ?? LogFormat.LevelBrush(line.Level)
+            });
+        tb.Inlines.Add(new Run(line.Body) { Foreground = LogFormat.BodyBrush(line.Level, line.Tag, line.Body) });
     }
 
     /// <summary>把配置里的过滤档灌进下拉，不触发回写。</summary>
@@ -57,7 +110,7 @@ public partial class LogViewerPage : UserControl
             if (!Directory.Exists(FileLogger.LogDir))
             {
                 LogFileStatus.Text = "日志目录不存在（尚未产生日志）";
-                LogFileContent.Items.Clear();
+                LogFileContent.ItemsSource = null;
                 return;
             }
             var files = new[] { "*.yml", "*.log", "*.txt" }
@@ -70,7 +123,7 @@ public partial class LogViewerPage : UserControl
             if (files.Count == 0)
             {
                 LogFileStatus.Text = "暂无日志文件";
-                LogFileContent.Items.Clear();
+                LogFileContent.ItemsSource = null;
                 return;
             }
 
@@ -151,7 +204,7 @@ public partial class LogViewerPage : UserControl
 
     private async void LoadLogFile(string path)
     {
-        LogFileContent.Items.Clear();
+        LogFileContent.ItemsSource = null;
         int gen = _vm.BeginLoad();   // 连续切换文件/筛选档时，只让最后一次加载落地
         try
         {
@@ -168,20 +221,8 @@ public partial class LogViewerPage : UserControl
             if (!_vm.IsCurrent(gen)) return;   // 期间用户已切到别的文件
             long skip = Math.Max(0, parsed.TotalLines - LogViewerViewModel.MaxLoadedLines);
 
-            foreach (var it in parsed.Items)
-            {
-                TextBlock tb;
-                if (!it.Plain)
-                {
-                    tb = LogFormat.BuildLine(it.Time!, it.Tag, it.Body, it.Level);
-                }
-                else
-                {
-                    tb = new TextBlock { TextWrapping = TextWrapping.Wrap, LineHeight = 18 };
-                    tb.Inlines.Add(new Run(it.Body) { Foreground = LogFormat.LevelBrush(it.Level) });
-                }
-                LogFileContent.Items.Add(tb);
-            }
+            // 只交数据：行控件由 ItemTemplate 在虚拟化实现可见行时按需生成。
+            LogFileContent.ItemsSource = parsed.Items;
 
             int totalCount = parsed.Total;
             int shown = parsed.Items.Count;

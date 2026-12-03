@@ -1,0 +1,27 @@
+<UserControl x:Class="EfootballBot.Views.ModuleStartRow"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <WrapPanel Orientation="Horizontal" Margin="0,16,0,0" VerticalAlignment="Center">
+        <Button x:Name="BtnStart" Content="开始"
+                Style="{StaticResource PrimaryBtn}" MinWidth="104" Height="34" Margin="0,0,8,8"
+                Click="On_Start_Click"/>
+        <Button x:Name="BtnPause" Content="暂停"
+                Style="{StaticResource GhostBtn}" MinWidth="96" Height="34" Margin="0,0,8,8"
+                IsEnabled="False" Click="On_Pause_Click"/>
+        <Button x:Name="BtnManual" Content="发现问题手动停止"
+                Style="{StaticResource DangerOutlineBtn}" Height="34" Margin="0,0,12,8"
+                IsEnabled="False" Click="On_Manual_Click"/>
+        <CheckBox x:Name="ChkMute" Content="挂机时静音游戏" Margin="0,0,12,8"
+                  VerticalAlignment="Center"
+                  Checked="On_Mute_Toggled" Unchecked="On_Mute_Toggled"/>
+        <Border x:Name="HotkeyChip" Style="{StaticResource Chip}" Margin="0,0,0,8">
+            <StackPanel Orientation="Horizontal">
+                <TextBlock Text="暂停/终止热键" FontSize="{StaticResource FontSize11}"
+                           Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center"/>
+                <TextBlock x:Name="TxtHotkey" Text="—" Foreground="{DynamicResource TextPrimary}"
+                           FontSize="{StaticResource FontSize11}" FontWeight="SemiBold" Margin="7,0,0,0"
+                           VerticalAlignment="Center"/>
+            </StackPanel>
+        </Border>
+    </WrapPanel>
+</UserControl>

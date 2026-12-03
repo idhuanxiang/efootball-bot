@@ -447,7 +447,7 @@
                                         </DockPanel>
                                         <Grid Height="96">
                                             <!-- 50% 淡参考线 + 底部基线（对齐柱体底部） -->
-                                            <Border VerticalAlignment="Bottom" Margin="4,0,4,52" Height="1" Background="#10FFFFFF" IsHitTestVisible="False"/>
+                                            <Border VerticalAlignment="Bottom" Margin="4,0,4,52" Height="1" Background="{DynamicResource Divider}" IsHitTestVisible="False"/>
                                             <Border VerticalAlignment="Bottom" Margin="4,0,4,26" Height="1" Background="{DynamicResource Divider}" IsHitTestVisible="False"/>
                                             <UniformGrid x:Name="HomeWeekBars" Rows="1" Columns="7"/>
                                             <Canvas x:Name="CvWeekLine" IsHitTestVisible="False" SizeChanged="CvWeekLine_SizeChanged"/>
@@ -527,7 +527,9 @@
 
                                 <StackPanel>
 
-                                    <Border Style="{StaticResource HomeRow}" Tag="League" MouseLeftButtonUp="BtnHomeTile_Click">
+                                    <Border Style="{StaticResource HomeRow}" Tag="League" MouseLeftButtonUp="BtnHomeTile_Click"
+                                        Focusable="True" FocusVisualStyle="{StaticResource AppFocusVisual}"
+                                        KeyDown="BtnHomeTile_KeyDown" AutomationProperties.Name="我的联赛">
 
                                         <Grid>
 
@@ -573,7 +575,9 @@
 
 
 
-                                    <Border Style="{StaticResource HomeRow}" Tag="Weekly" MouseLeftButtonUp="BtnHomeTile_Click">
+                                    <Border Style="{StaticResource HomeRow}" Tag="Weekly" MouseLeftButtonUp="BtnHomeTile_Click"
+                                        Focusable="True" FocusVisualStyle="{StaticResource AppFocusVisual}"
+                                        KeyDown="BtnHomeTile_KeyDown" AutomationProperties.Name="周活动">
 
                                         <Grid>
 
@@ -619,7 +623,9 @@
 
 
 
-                                    <Border Style="{StaticResource HomeRow}" Tag="AiLadder" MouseLeftButtonUp="BtnHomeTile_Click">
+                                    <Border Style="{StaticResource HomeRow}" Tag="AiLadder" MouseLeftButtonUp="BtnHomeTile_Click"
+                                        Focusable="True" FocusVisualStyle="{StaticResource AppFocusVisual}"
+                                        KeyDown="BtnHomeTile_KeyDown" AutomationProperties.Name="AI 天梯联赛">
 
                                         <Grid>
 
@@ -665,7 +671,9 @@
 
 
 
-                                    <Border Style="{StaticResource HomeRow}" Tag="Stud" MouseLeftButtonUp="BtnHomeTile_Click">
+                                    <Border Style="{StaticResource HomeRow}" Tag="Stud" MouseLeftButtonUp="BtnHomeTile_Click"
+                                        Focusable="True" FocusVisualStyle="{StaticResource AppFocusVisual}"
+                                        KeyDown="BtnHomeTile_KeyDown" AutomationProperties.Name="种马培训">
 
                                         <Grid>
 
@@ -772,7 +780,8 @@
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                         <Border Width="30" Height="30" CornerRadius="15" Background="{DynamicResource HairlineStrong}"
                                 VerticalAlignment="Center" Margin="0,0,11,0">
-                            <TextBlock Text="🎉" FontSize="{StaticResource FontSize15}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            <Path Style="{StaticResource IconPath}" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                  Stroke="White" Data="M12 3.5v10 M7.8 9.6L12 13.8l4.2-4.2 M4.5 18.5h15"/>
                         </Border>
                         <StackPanel>
                             <TextBlock x:Name="TxtUpdateBannerTitle" Text="发现新版本" FontWeight="Bold" Foreground="White" FontSize="{StaticResource FontSize13}"/>
@@ -1185,7 +1194,9 @@
                         <Border x:Name="CardObsidian" Style="{StaticResource ThemePickCard}" CornerRadius="12"
                                 Padding="4" Margin="6" Background="{DynamicResource AccentLight}"
                                 BorderBrush="{DynamicResource Accent}" BorderThickness="2"
-                                MouseLeftButtonUp="ThemeCard_Click" Tag="Obsidian">
+                                MouseLeftButtonUp="ThemeCard_Click" Tag="Obsidian"
+                                Focusable="True" FocusVisualStyle="{StaticResource AppFocusVisual}"
+                                KeyDown="ThemeCard_KeyDown" AutomationProperties.Name="黑曜极夜">
                             <StackPanel>
                                 <Border CornerRadius="10" Width="178" Height="96" Background="#FF08080A"
                                         BorderBrush="#2EFFFFFF" BorderThickness="1" Padding="8">
@@ -1215,7 +1226,9 @@
                         <Border x:Name="CardSilver" Style="{StaticResource ThemePickCard}" CornerRadius="12"
                                 Padding="4" Margin="6" Background="Transparent"
                                 BorderBrush="{DynamicResource CardBorder}" BorderThickness="2"
-                                MouseLeftButtonUp="ThemeCard_Click" Tag="Silver">
+                                MouseLeftButtonUp="ThemeCard_Click" Tag="Silver"
+                                Focusable="True" FocusVisualStyle="{StaticResource AppFocusVisual}"
+                                KeyDown="ThemeCard_KeyDown" AutomationProperties.Name="霜银流光">
                             <StackPanel>
                                 <Border CornerRadius="10" Width="178" Height="96" Background="#FF2A2C32"
                                         BorderBrush="#44FFFFFF" BorderThickness="1" Padding="8">
@@ -1245,7 +1258,9 @@
                         <Border x:Name="CardViolet" Style="{StaticResource ThemePickCard}" CornerRadius="12"
                                 Padding="4" Margin="6" Background="Transparent"
                                 BorderBrush="{DynamicResource CardBorder}" BorderThickness="2"
-                                MouseLeftButtonUp="ThemeCard_Click" Tag="Violet">
+                                MouseLeftButtonUp="ThemeCard_Click" Tag="Violet"
+                                Focusable="True" FocusVisualStyle="{StaticResource AppFocusVisual}"
+                                KeyDown="ThemeCard_KeyDown" AutomationProperties.Name="玄夜幻紫">
                             <StackPanel>
                                 <Border CornerRadius="10" Width="178" Height="96" Background="#FF1D112C"
                                         BorderBrush="#48C084FC" BorderThickness="1" Padding="8">
@@ -1277,7 +1292,9 @@
                         <Border x:Name="CardEmerald" Style="{StaticResource ThemePickCard}" CornerRadius="12"
                                 Padding="4" Margin="6" Background="Transparent"
                                 BorderBrush="{DynamicResource CardBorder}" BorderThickness="2"
-                                MouseLeftButtonUp="ThemeCard_Click" Tag="Emerald">
+                                MouseLeftButtonUp="ThemeCard_Click" Tag="Emerald"
+                                Focusable="True" FocusVisualStyle="{StaticResource AppFocusVisual}"
+                                KeyDown="ThemeCard_KeyDown" AutomationProperties.Name="翡翠绿茵">
                             <StackPanel>
                                 <Border CornerRadius="10" Width="178" Height="96" Background="#FF0D261D"
                                         BorderBrush="#4434D399" BorderThickness="1" Padding="8">
@@ -1307,7 +1324,9 @@
                         <Border x:Name="CardCrimson" Style="{StaticResource ThemePickCard}" CornerRadius="12"
                                 Padding="4" Margin="6" Background="Transparent"
                                 BorderBrush="{DynamicResource CardBorder}" BorderThickness="2"
-                                MouseLeftButtonUp="ThemeCard_Click" Tag="Crimson">
+                                MouseLeftButtonUp="ThemeCard_Click" Tag="Crimson"
+                                Focusable="True" FocusVisualStyle="{StaticResource AppFocusVisual}"
+                                KeyDown="ThemeCard_KeyDown" AutomationProperties.Name="绯焰流火">
                             <StackPanel>
                                 <Border CornerRadius="10" Width="178" Height="96" Background="#FF2B0F18"
                                         BorderBrush="#5CF43F5E" BorderThickness="1" Padding="8">
@@ -1342,7 +1361,9 @@
                         <Border x:Name="CardWorldGlass" Style="{StaticResource ThemePickCard}" CornerRadius="10"
                                 Padding="14,11" Margin="6" Width="264" Background="Transparent"
                                 BorderBrush="{DynamicResource CardBorder}" BorderThickness="2"
-                                MouseLeftButtonUp="WorldCard_Click" Tag="Glass">
+                                MouseLeftButtonUp="WorldCard_Click" Tag="Glass"
+                                Focusable="True" FocusVisualStyle="{StaticResource AppFocusVisual}"
+                                KeyDown="WorldCard_KeyDown" AutomationProperties.Name="Liquid Glass">
                             <StackPanel>
                                 <TextBlock Text="Liquid Glass" FontSize="{StaticResource FontSize13_5}" FontWeight="SemiBold"/>
                                 <TextBlock Text="深邃通透磨砂 + 渐变质感卡片" FontSize="{StaticResource FontSize11_5}"
@@ -1353,7 +1374,9 @@
                         <Border x:Name="CardWorldFluent" Style="{StaticResource ThemePickCard}" CornerRadius="10"
                                 Padding="14,11" Margin="6" Width="264" Background="Transparent"
                                 BorderBrush="{DynamicResource CardBorder}" BorderThickness="2"
-                                MouseLeftButtonUp="WorldCard_Click" Tag="Fluent">
+                                MouseLeftButtonUp="WorldCard_Click" Tag="Fluent"
+                                Focusable="True" FocusVisualStyle="{StaticResource AppFocusVisual}"
+                                KeyDown="WorldCard_KeyDown" AutomationProperties.Name="Windows 11（云母）">
                             <StackPanel>
                                 <TextBlock Text="Windows 11（云母）" FontSize="{StaticResource FontSize13_5}" FontWeight="SemiBold"/>
                                 <TextBlock Text="系统云母/亚克力 + 现代扁平卡片" FontSize="{StaticResource FontSize11_5}"

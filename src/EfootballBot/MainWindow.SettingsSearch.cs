@@ -4,6 +4,7 @@ using System.Windows.Controls;
 using System.Windows.Media.Animation;
 using EfootballBot.Core;
 using EfootballBot.Core.Config;
+using EfootballBot.Core.UI;
 
 // ===========================================================================
 // 设置搜索与「仅看已修改」（MainWindow.SettingsSearch.cs）：
@@ -21,11 +22,34 @@ public partial class MainWindow
     private void TxtSettingsSearch_TextChanged(object sender, TextChangedEventArgs e)
     {
         if (!IsLoaded || SettingsSearchResults is null) return;
-        RefreshSettingsSearchPanel();
+        StartSettingsSearchDebounce();
     }
 
     private void ChkSettingsModifiedOnly_Changed(object sender, RoutedEventArgs e)
     {
+        if (!IsLoaded || SettingsSearchResults is null) return;
+        StartSettingsSearchDebounce();
+    }
+
+    // 设置搜索防抖：每键只重启 150ms 计时器，停稳后才全量 CollectText 刷新；
+    // 与 LogViewerPage 的搜索防抖同款写法。
+    private System.Windows.Threading.DispatcherTimer? _settingsSearchDebounce;
+
+    private void StartSettingsSearchDebounce()
+    {
+        _settingsSearchDebounce ??= new System.Windows.Threading.DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(150),
+        };
+        _settingsSearchDebounce.Stop();
+        _settingsSearchDebounce.Tick -= OnSettingsSearchDebounceTick;
+        _settingsSearchDebounce.Tick += OnSettingsSearchDebounceTick;
+        _settingsSearchDebounce.Start();
+    }
+
+    private void OnSettingsSearchDebounceTick(object? sender, EventArgs e)
+    {
+        _settingsSearchDebounce?.Stop();
         if (!IsLoaded || SettingsSearchResults is null) return;
         RefreshSettingsSearchPanel();
     }
@@ -39,7 +63,8 @@ public partial class MainWindow
 
         if (modOnly)
         {
-            SaveUiToConfig();
+            // 搜索刷新只读 _cfg，不触发保存：每键一次 SaveUiToConfig() 会做两次全量 JSON 序列化；
+            // 尚未落盘的文本框改动在下次导航/开始保存后才会进入本列表。
             var diffs = GetModifiedSettings().ToList();
             SettingsSearchResults.Visibility = Visibility.Visible;
             if (diffs.Count == 0)
@@ -186,7 +211,7 @@ public partial class MainWindow
                 if (text.Length == 0) continue;
                 if (!terms.All(t => text.Contains(t, StringComparison.OrdinalIgnoreCase))) continue;
                 string tag = fixedTag ?? (card.Tag as string ?? "Imp1");
-                string sec = tag switch { "Imp1" => "防检测", "Imp2" => "赛后活动任务", "Imp3" => "挂机节奏", _ => name };
+                string sec = tag switch { "Imp1" => "防检测", "Imp2" => "赛后活动任务", "Imp3" => "挂机节奏", "Imp4" => "全局热键", _ => name };
                 yield return new SettingsHit(CardTitle(card), sec, tag, card);
             }
         }
@@ -239,6 +264,7 @@ public partial class MainWindow
             "Imp1" => SubRbImp1,
             "Imp2" => SubRbImp2,
             "Imp3" => SubRbImp3,
+            "Imp4" => SubRbImp1, // 全局热键与防检测共用 Imp1 镜像页签，段内再按 Tag 切（无独立页签，不新增 SubRbImp4）
             "RbSetDisplay" => SubRbSetDisplay,
             "RbSetInput" => SubRbSetInput,
             "RbSetDaily" => SubRbSetDaily,
@@ -247,13 +273,15 @@ public partial class MainWindow
         if (target is null) return;
         if (target.IsChecked == true) ApplySettingsSection(hit.Tag);
         else target.IsChecked = true;
+        // Imp4 与 Imp1 共用同一镜像页签：IsChecked=true 触发的 SecTab_Checked 只会切到 Imp1，须再显式切到 Imp4。
+        if (hit.Tag == "Imp4") ApplySettingsSection("Imp4");
 
         Dispatcher.BeginInvoke(() =>
         {
             hit.Card.BringIntoView();
             if (_cfg.Appearance.AnimationsEnabled)
                 hit.Card.BeginAnimation(OpacityProperty,
-                    new DoubleAnimation(0.35, 1.0, new Duration(TimeSpan.FromMilliseconds(700))));
+                    new DoubleAnimation(0.35, 1.0, MotionGate.NormalDuration) { EasingFunction = MotionGate.EaseOut() });
         }, System.Windows.Threading.DispatcherPriority.Loaded);
     }
 }

@@ -14,12 +14,15 @@ namespace EfootballBot.Core.UI;
 ///
 /// 规则（审计 H5 + 监控页 monitor.js 照搬）：
 ///   · 新行 120ms 透明度淡入，只在用户停留在底部时播；上翻看旧日志时不播、不打扰；
-///   · 近底部阈值 40px（monitor.js:109 同款；注意 MainWindow.Logs.cs 的
-///     IsScrollAtBottom 用的是 24px，那是跟随开关的判定，这里按任务要求用 40px）；
+///   · 近底部阈值 40px（monitor.js:109 同款；MainWindow.Logs.cs 的
+///     IsScrollAtBottom 也用同一常量 NearBottomThreshold，不再打架）；
 ///   · 同一帧多行到达只播一次淡入（只对最后一行做动画），不要每行都起 Storyboard；
-///   · 滚动到底部用 150ms 平滑滚动；ScrollViewer.VerticalOffset 是只读 DP，
+///   · 滚动到底部用 180ms 平滑滚动（NormalDuration）；ScrollViewer.VerticalOffset 是只读 DP，
 ///     不能直接动画，动画本文件的 SmoothOffset 附加属性，回调里调 ScrollToVerticalOffset；
 ///   · 虚拟化下的容器用 ItemContainerGenerator.ContainerFromItem 获取，拿不到就跳过淡入。
+///
+///   · 起播前复核跟随：排队期间用户上翻即不再淡入/滚动（跟随标志已关）；滚动中
+///     用户上翻立即取消未播完的平滑滚动，不把人拽回底部。
 ///
 /// 与既有逻辑的关系：跟随路径（新行到达）由本行为负责平滑滚动——
 /// MainWindow.Logs.cs 在动效开时不做瞬时 ScrollToEnd（AppendLogItem 与 ScrollChanged
@@ -32,8 +35,6 @@ public static class ScrollViewerHelper
     /// <summary>近底部阈值 40px：照搬 Assets/web/monitor.js:109。</summary>
     public const double NearBottomThreshold = 40;
 
-    /// <summary>平滑滚动时长 150ms（审计 H5 明示）。</summary>
-    private static readonly Duration ScrollDuration = new(TimeSpan.FromMilliseconds(150));
 
     public static readonly DependencyProperty EnableSmoothLogFollowProperty =
         DependencyProperty.RegisterAttached(
@@ -65,6 +66,7 @@ public static class ScrollViewerHelper
         public object? LastAdded;
         public NotifyCollectionChangedEventHandler? ItemsHandler;
         public RoutedEventHandler? LoadedHandler;
+        public ScrollChangedEventHandler? ScrollHandler;
     }
 
     private static readonly ConditionalWeakTable<ListBox, LogFollowState> _states = new();
@@ -131,33 +133,54 @@ public static class ScrollViewerHelper
         if (!MotionGate.AnimationsEnabled) return;
         var sv = state.ScrollViewer ??= FindScrollViewer(listBox);
         if (sv is null || !listBox.IsVisible) return;
+        // 起播前复核跟随：Background 排队期间用户可能已上翻（MainWindow 侧已把
+        // _logFollowTail 置 false），此刻若不在近底部就不再淡入/滚动。
+        // helper 读不到 MainWindow 的私有跟随标志，这里用同一条近底部判定复核。
+        bool nearBottom = sv.VerticalOffset + sv.ViewportHeight >= sv.ScrollableHeight - NearBottomThreshold;
+        if (!nearBottom)
+        {
+            state.LastAdded = null;
+            return;
+        }
 
         if (state.LastAdded is not null)
         {
             var container = listBox.ItemContainerGenerator.ContainerFromItem(state.LastAdded) as FrameworkElement;
             state.LastAdded = null;
             if (container is not null)
-            {
-                container.Opacity = 0;
-                var fade = new DoubleAnimation(1.0, MotionGate.FastDuration)
-                {
-                    EasingFunction = MotionGate.EaseOut(),
-                };
-                fade.Completed += (_, _) =>
-                {
-                    container.BeginAnimation(UIElement.OpacityProperty, null);
-                    container.Opacity = 1;
-                };
-                container.BeginAnimation(UIElement.OpacityProperty, fade);
-            }
+                FadeHelper.FadeFromTo(container, 0.0, 1.0, MotionGate.FastDuration);
         }
 
         double target = sv.ScrollableHeight;
         double from = sv.VerticalOffset;
         if (target - from < 1) return;
-        var scroll = new DoubleAnimation(from, target, ScrollDuration)
+        // 滚动中用户上翻（VerticalChange < 0）立即取消未播完的平滑滚动：
+        // 平滑滚动自身的 ScrollChanged 都是向下（> 0），不会误触。
+        if (state.ScrollHandler is not null)
+            sv.ScrollChanged -= state.ScrollHandler;
+        ScrollChangedEventHandler handler = (_, e) =>
+        {
+            if (e.VerticalChange < 0)
+            {
+                // 不能 BeginAnimation(null)：代理属性回落到 0 会回调
+                // ScrollToVerticalOffset(0)，等于瞬间滚回顶部。用零时长动画
+                // 钉在当前偏移，原地停住。
+                sv.BeginAnimation(SmoothOffsetProperty,
+                    new DoubleAnimation(sv.VerticalOffset, new Duration(TimeSpan.Zero)));
+                sv.ScrollChanged -= handler;
+                if (state.ScrollHandler == handler) state.ScrollHandler = null;
+            }
+        };
+        state.ScrollHandler = handler;
+        sv.ScrollChanged += handler;
+        var scroll = new DoubleAnimation(from, target, MotionGate.NormalDuration)
         {
             EasingFunction = MotionGate.EaseOut(),
+        };
+        scroll.Completed += (_, _) =>
+        {
+            sv.ScrollChanged -= handler;
+            if (state.ScrollHandler == handler) state.ScrollHandler = null;
         };
         // 注意：播完不清除 SmoothOffset 动画——清掉会让代理属性回到 0 并回调
         // ScrollToVerticalOffset(0)，等于瞬间滚回顶部。HoldEnd 留着即最终值，无害。

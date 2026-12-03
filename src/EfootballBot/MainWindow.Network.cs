@@ -971,7 +971,7 @@ public partial class MainWindow
         };
         TxtIgDelay.Text = shownMs < 0 ? "—" : shownMs + " ms";
         TxtIgDelay.Foreground = shownMs < 0 ? BrushIdle : shownMs < 60 ? BrushOk
-            : shownMs < 110 ? (Brush)Application.Current.Resources["Warning"]
+            : shownMs < 150 ? (Brush)Application.Current.Resources["Warning"]
             : (Brush)Application.Current.Resources["Danger"];
 
         // LossPct < 0 = 不可测（对端从不回 ICMP / 还没探测）：显示「—」而不是 0%，更不是 100%
@@ -1007,13 +1007,25 @@ public partial class MainWindow
         if (_overlay is { IsVisible: true }) _overlay.Update(s);
     }
 
+    // 网络页延迟折线上次画出的样本与画布尺寸：相同则跳过全量重建（快照每秒来一次，样本常无变化）。
+    // 只在真正重建时更新快照；面板隐藏时不记快照（画布可能还是空的，显示后仍需画一次）。
+    private int[]? _igSparkLastSamples;
+    private double _igSparkLastW;
+    private double _igSparkLastH;
+
     private void DrawIgSpark(IReadOnlyList<int> samples)
     {
         if (NetworkPanel.Visibility != Visibility.Visible) return;
-        CvIgSpark.Children.Clear();
-        if (samples.Count < 2) return;
         double w = CvIgSpark.ActualWidth;
         double h = CvIgSpark.ActualHeight;
+        if (_igSparkLastSamples is not null && w == _igSparkLastW && h == _igSparkLastH
+            && _igSparkLastSamples.Length == samples.Count && samples.SequenceEqual(_igSparkLastSamples))
+            return;
+        _igSparkLastSamples = samples.ToArray();
+        _igSparkLastW = w;
+        _igSparkLastH = h;
+        CvIgSpark.Children.Clear();
+        if (samples.Count < 2) return;
         if (w < 10 || h < 5) return;
         int peak = Math.Max(200, samples.Where(v => v > 0).DefaultIfEmpty(200).Max());
         var geo = new StreamGeometry();

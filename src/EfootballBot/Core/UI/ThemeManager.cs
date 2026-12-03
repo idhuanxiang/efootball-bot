@@ -32,9 +32,7 @@ public static class ThemeManager
     public const string WorldFluent = "Fluent";
     public static readonly string[] Worlds = [WorldGlass, WorldFluent];
 
-#if DEBUG
     private static bool _validated;
-#endif
     private static bool _wpfUiDarkApplied;
     private static string _activeTheme = Obsidian;
     public static string ActiveTheme => _activeTheme;
@@ -97,14 +95,14 @@ public static class ThemeManager
     private static string? _pendingTransitionTheme;
     private static string? _pendingTransitionWorld;
 
-    /// <summary>O1：重写前淡出 100ms（任务明示）。</summary>
-    private static readonly Duration ThemeFadeOutDuration = new(TimeSpan.FromMilliseconds(100));
+    /// <summary>O1：重写前淡出（FastDuration，120ms）。</summary>
+    private static Duration ThemeFadeOutDuration => MotionGate.FastDuration;
 
-    /// <summary>O1：重写后淡入 150ms（任务明示）。</summary>
-    private static readonly Duration ThemeFadeInDuration = new(TimeSpan.FromMilliseconds(150));
+    /// <summary>O1：重写后淡入（NormalDuration，180ms）。</summary>
+    private static Duration ThemeFadeInDuration => MotionGate.NormalDuration;
 
     /// <summary>
-    /// 主题切换过渡（O1）：点主题卡/世界卡时是“重写前淡出 100ms → 重写 → 淡入 150ms”，
+    /// 主题切换过渡（O1）：点主题卡/世界卡时是“重写前淡出 120ms → 重写 → 淡入 180ms”，
     /// 只对中栏内容 Grid 做透明度动画，绝不动窗口本身的透明度。
     /// 切换是低频操作；同值重申（确认按钮）与启动时（窗口未加载）直接同步重写，不播动画。
     /// 门控关时一律同步重写。淡出/淡入进行中又有新请求：只记最新目标，当前段播完再走一轮。
@@ -117,12 +115,14 @@ public static class ThemeManager
             && string.Equals(worldNorm, _activeWorld, StringComparison.Ordinal);
         if (!MotionGate.AnimationsEnabled || (sameAsActive && _themeTransitionState == 0))
         {
+            ResetThemeTransition();
             ApplyThemeCore(normalized, worldNorm);
             return;
         }
         var target = ResolveThemeFadeTarget();
         if (target is null)
         {
+            ResetThemeTransition();
             ApplyThemeCore(normalized, worldNorm);
             return;
         }
@@ -167,6 +167,23 @@ public static class ThemeManager
             try { DeferredApplyCompleted?.Invoke(t, w); } catch { /* 高亮重跑失败不影响淡入 */ }
         };
         target.BeginAnimation(UIElement.OpacityProperty, fadeOut);
+    }
+
+    /// <summary>
+    /// 同步重写前复位 O1 状态机：门控中途关闭会让本次走同步分支，若不复位，
+    /// 在途淡出/淡入的 Completed 会把旧待定主题盖到新主题上。复位时一并清掉
+    /// 目标上在途的透明度动画并落到 Opacity=1（动画 HoldEnd 否则会把中栏
+    /// 钉在淡出终值 0）；清不掉目标时至少保证 Completed 因状态不符而直接返回。
+    /// </summary>
+    private static void ResetThemeTransition()
+    {
+        _themeTransitionState = 0;
+        _pendingTransitionTheme = null;
+        _pendingTransitionWorld = null;
+        var target = ResolveThemeFadeTarget();
+        if (target is null) return;
+        target.BeginAnimation(UIElement.OpacityProperty, null);
+        target.Opacity = 1;
     }
 
     private static FrameworkElement? ResolveThemeFadeTarget()
@@ -218,24 +235,28 @@ public static class ThemeManager
         var source = ThemePalette.For(normalized, world);
 
         // 对齐同层轨道 token，避免滚动条/页签轨道与栏底出现色差接缝。
+        // NavSectionBg 不再强制写成 TrackBg：palette（#33FFFFFF）与 Tokens.xaml 的值
+        // 原来被这行静默覆盖、永远不生效；删掉覆盖后以 palette 为准（全文搜过，
+        // 目前没有任何 XAML 引用 NavSectionBg，Tokens.xaml 侧无需改动）。
         var colors = new Dictionary<string, string>(source, StringComparer.Ordinal);
-        foreach (var key in new[] { "NavSectionBg", "TrackBg", "TabTrackBg" })
+        foreach (var key in new[] { "TrackBg", "TabTrackBg" })
             colors[key] = colors["TrackBg"];
 
-#if DEBUG
-        if (!_validated && ThemePalette.Validate() is { Length: > 0 } problems)
+        if (!_validated)
         {
             _validated = true;
-            var msg = "主题 Token 不完整：" + string.Join("；", problems);
-            global::System.Diagnostics.Debug.WriteLine(msg);
-            try
+            if (ThemePalette.Validate() is { Length: > 0 } problems)
             {
-                global::EfootballBot.Core.Logging.FileLogger.Instance
-                    .Write(msg, global::EfootballBot.Core.LogLevel.Warn);
+                var msg = "主题 Token 不完整：" + string.Join("；", problems);
+                global::System.Diagnostics.Debug.WriteLine(msg);
+                try
+                {
+                    global::EfootballBot.Core.Logging.FileLogger.Instance
+                        .Write(msg, global::EfootballBot.Core.LogLevel.Warn);
+                }
+                catch { /* 日志未初始化：忽略 */ }
             }
-            catch { /* 日志未初始化：忽略 */ }
         }
-#endif
 
         var app = Application.Current.Resources;
         foreach (var (key, hex) in colors)

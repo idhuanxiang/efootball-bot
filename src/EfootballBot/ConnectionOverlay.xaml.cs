@@ -349,7 +349,7 @@ public partial class ConnectionOverlay : Window
         int shownMs = s.DelayMs;
         CrossFadeNumber(TxtDelay, _delayFade,
             shownMs < 0 ? "—" : shownMs + " ms",
-            shownMs < 0 ? Idle : shownMs < 60 ? Ok : shownMs < 110 ? Warn : Bad,
+            shownMs < 0 ? Idle : shownMs < 60 ? Ok : shownMs < 150 ? Warn : Bad,
             DelayTier(shownMs));
         bool lossKnown = s.LossPct >= 0;
         CrossFadeNumber(TxtLoss, _lossFade,
@@ -373,9 +373,9 @@ public partial class ConnectionOverlay : Window
     // Update 约每秒一次（InGameConnectionMonitor 每秒发一次快照），动画 200ms/150ms 远在下一拍前播完。
 
     /// <summary>档位以各 TextBlock 自身前景色的分界为准（实测代码值）：
-    /// 延迟：&lt;0 灰 / &lt;60 绿 / &lt;110 黄 / 否则红——注意与状态点 Dot 的 &lt;150 黄档不同，见 Update()；
+    /// 延迟：&lt;0 灰 / &lt;60 绿 / &lt;150 黄 / 否则红——与状态点 Dot、迷你折线同一分界；
     /// 丢包：&lt;0（不可测）灰 / &lt;1% 绿 / &lt;5% 黄 / 否则红。</summary>
-    private static int DelayTier(int ms) => ms < 0 ? -1 : ms < 60 ? 0 : ms < 110 ? 1 : 2;
+    private static int DelayTier(int ms) => ms < 0 ? -1 : ms < 60 ? 0 : ms < 150 ? 1 : 2;
     private static int LossTier(double pct) => pct < 0 ? -1 : pct < 1 ? 0 : pct < 5 ? 1 : 2;
 
     private sealed class NumberFade
@@ -465,14 +465,26 @@ public partial class ConnectionOverlay : Window
         tb.BeginAnimation(OpacityProperty, fadeOut);
     }
 
+    // 迷你折线上次画出的样本与画布尺寸：相同则跳过全量重建（快照每秒来一次，样本常无变化）。
+    // 只在真正重建时更新快照；样本 <2 或尺寸无效时也记一笔，重复的空画布不再反复 Clear。
+    private int[]? _sparkLastSamples;
+    private double _sparkLastW;
+    private double _sparkLastH;
+
     private void DrawSpark(IReadOnlyList<int> samples)
     {
+        double w = CvSpark.ActualWidth;
+        double h = CvSpark.ActualHeight;
+        if (_sparkLastSamples is not null && w == _sparkLastW && h == _sparkLastH
+            && _sparkLastSamples.Length == samples.Count && samples.SequenceEqual(_sparkLastSamples))
+            return;
+        _sparkLastSamples = samples.ToArray();
+        _sparkLastW = w;
+        _sparkLastH = h;
         // O5：只在首次画出（此前无子元素）时淡入；之后每秒重绘直接落定，不再每秒闪一次。
         bool firstDraw = CvSpark.Children.Count == 0;
         CvSpark.Children.Clear();
         if (samples.Count < 2) return;
-        double w = CvSpark.ActualWidth;
-        double h = CvSpark.ActualHeight;
         if (w < 10 || h < 5) return;
         int peak = Math.Max(200, samples.Where(v => v > 0).DefaultIfEmpty(200).Max());
 
@@ -481,7 +493,7 @@ public partial class ConnectionOverlay : Window
         {
             if (samples[i] >= 0) { lastValid = samples[i]; break; }
         }
-        var lineBrush = lastValid < 0 ? Idle : lastValid < 60 ? Ok : lastValid < 110 ? Warn : Bad;
+        var lineBrush = lastValid < 0 ? Idle : lastValid < 60 ? Ok : lastValid < 150 ? Warn : Bad;
         var strokeColor = lineBrush is SolidColorBrush sc ? sc.Color : Color.FromRgb(0x3D, 0xDC, 0x84);
 
         var lineGeo = new StreamGeometry();
