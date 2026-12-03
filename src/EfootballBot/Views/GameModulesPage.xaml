@@ -456,7 +456,7 @@
                                                            Foreground="{DynamicResource TextMuted}"/>
                                             </StackPanel>
                                         </views:SettingRow>
-                                        <views:SettingRow Label="非门将数量（默认）" Margin="0,0,0,8">
+                                        <views:SettingRow Label="非门将数量（默认）" LabelWidth="116" Margin="0,0,0,8">
                                             <StackPanel Orientation="Horizontal">
                                                 <ComboBox x:Name="CmbStudOutfieldCount" x:FieldModifier="internal" Width="104" Height="30" SelectedIndex="1"
                                                           SelectionChanged="On_CmbStudCount_SelectionChanged">
@@ -510,7 +510,7 @@
                                     <TextBlock Style="{StaticResource SmallText}" Margin="0,6,0,0"
                                                Foreground="{DynamicResource Warning}"
                                                Text="注意：开启「培训门将种马」后，筛选会保留全部位置（不再排除 GK）；游戏内无法单独设定只培训几个门将种马，请谨慎开启。"/>
-                                    <views:SettingRow Label="技能卡培训（消耗）个数" LabelWidth="128" Margin="0,12,0,0">
+                                    <views:SettingRow Label="技能卡培训（消耗）个数" LabelWidth="140" Margin="0,12,0,0">
                                         <StackPanel Orientation="Horizontal">
                                             <ComboBox x:Name="CmbStudSkillCount" x:FieldModifier="internal" Width="116" Height="30" SelectedIndex="0"
                                                       SelectionChanged="On_CmbStudCount_SelectionChanged">

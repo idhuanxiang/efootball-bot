@@ -3,18 +3,31 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:views="clr-namespace:EfootballBot.Views">
     <UserControl.Resources>
-        <!-- O3：服务器行悬停 / 选中 120ms 透明度淡入。
+        <!-- O3 / #9：服务器行悬停 / 选中 120ms 透明度淡入。
              基样式 NetDataRow（Themes/Templates.xaml）用 Trigger Setter 瞬时换 Background，
              且 Background 是共享主题画笔，不能做 ColorAnimation。
              这里派生样式：行模板外层背景写死透明，悬停 / 选中各放一层覆盖层，
-             只对覆盖层的 Opacity 做动画（CubicEase EaseOut，与切页过渡同款缓动）。
+             只对覆盖层的 Opacity 做动画。
              模板故意不 TemplateBinding Background：基样式的瞬时 Background Setter
-             再也盖不住淡入层。行容器会被虚拟化复用：触发器退出时 ExitActions
-             把覆盖层淡回 0，不把动画状态残留在复用容器上。
+             再也盖不住淡入层。行容器会被虚拟化复用：Loaded 与 DataGrid.LoadingRow
+             把两层覆盖层瞬时同步到当前行的悬停 / 选中状态，不把动画状态残留在复用容器上。
              本表无行细节模板、无行头（HeadersVisibility="Column"），模板只保留
-             CellsPresenter + DetailsPresenter；若以后加行细节 / 行头，需恢复完整模板。 -->
+             CellsPresenter + DetailsPresenter；若以后加行细节 / 行头，需恢复完整模板。
+             #9：淡入不走 XAML Trigger 里的 Storyboard，改走代码侧（本页 .xaml.cs 的
+             On_NetRow_*）：DataGridRow 没有框架驱动的悬停 / 选中状态，ReducedMotionVSM
+             盖不到它，Trigger Storyboard 也读不到门控，减弱动态开时照常播。代码侧先读
+             MotionGate.AnimationsEnabled，关时直接把覆盖层置为终值 Opacity；开时才起
+             120ms 淡入，时长 / 缓动走 MotionGate.FastDuration / EaseOut()（= Tokens.xaml
+             的 DurationFast / EasingStandard）。绝不在 Storyboard 里用 DynamicResource
+             Duration：模板密封时要冻结 Storyboard 树，DynamicResource 会让冻结抛
+             InvalidOperationException（#6 返工的教训）。 -->
         <Style x:Key="NetDataRowAnimated" TargetType="DataGridRow" BasedOn="{StaticResource NetDataRow}">
             <Setter Property="Background" Value="Transparent"/>
+            <EventSetter Event="MouseEnter" Handler="On_NetRow_MouseEnter"/>
+            <EventSetter Event="MouseLeave" Handler="On_NetRow_MouseLeave"/>
+            <EventSetter Event="Selected" Handler="On_NetRow_Selected"/>
+            <EventSetter Event="Unselected" Handler="On_NetRow_Unselected"/>
+            <EventSetter Event="Loaded" Handler="On_NetRow_Loaded"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="DataGridRow">
@@ -30,56 +43,6 @@
                                 <DataGridDetailsPresenter Grid.Row="1" Visibility="{TemplateBinding DetailsVisibility}"/>
                             </Grid>
                         </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Trigger.EnterActions>
-                                    <BeginStoryboard>
-                                        <Storyboard>
-                                            <DoubleAnimation Storyboard.TargetName="HoverOverlay" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.12">
-                                                <DoubleAnimation.EasingFunction>
-                                                    <CubicEase EasingMode="EaseOut"/>
-                                                </DoubleAnimation.EasingFunction>
-                                            </DoubleAnimation>
-                                        </Storyboard>
-                                    </BeginStoryboard>
-                                </Trigger.EnterActions>
-                                <Trigger.ExitActions>
-                                    <BeginStoryboard>
-                                        <Storyboard>
-                                            <DoubleAnimation Storyboard.TargetName="HoverOverlay" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.12">
-                                                <DoubleAnimation.EasingFunction>
-                                                    <CubicEase EasingMode="EaseOut"/>
-                                                </DoubleAnimation.EasingFunction>
-                                            </DoubleAnimation>
-                                        </Storyboard>
-                                    </BeginStoryboard>
-                                </Trigger.ExitActions>
-                            </Trigger>
-                            <Trigger Property="IsSelected" Value="True">
-                                <Trigger.EnterActions>
-                                    <BeginStoryboard>
-                                        <Storyboard>
-                                            <DoubleAnimation Storyboard.TargetName="SelectedOverlay" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.12">
-                                                <DoubleAnimation.EasingFunction>
-                                                    <CubicEase EasingMode="EaseOut"/>
-                                                </DoubleAnimation.EasingFunction>
-                                            </DoubleAnimation>
-                                        </Storyboard>
-                                    </BeginStoryboard>
-                                </Trigger.EnterActions>
-                                <Trigger.ExitActions>
-                                    <BeginStoryboard>
-                                        <Storyboard>
-                                            <DoubleAnimation Storyboard.TargetName="SelectedOverlay" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.12">
-                                                <DoubleAnimation.EasingFunction>
-                                                    <CubicEase EasingMode="EaseOut"/>
-                                                </DoubleAnimation.EasingFunction>
-                                            </DoubleAnimation>
-                                        </Storyboard>
-                                    </BeginStoryboard>
-                                </Trigger.ExitActions>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
@@ -187,7 +150,8 @@
                                       ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                                       ColumnHeaderStyle="{StaticResource NetDataHeader}"
                                       CellStyle="{StaticResource NetDataCellAnimated}"
-                                      RowStyle="{StaticResource NetDataRowAnimated}">
+                                      RowStyle="{StaticResource NetDataRowAnimated}"
+                                      LoadingRow="On_LvServers_LoadingRow">
                                     <DataGrid.Columns>
                                         <DataGridTemplateColumn Header="名称" Width="1.4*">
                                             <DataGridTemplateColumn.CellTemplate>

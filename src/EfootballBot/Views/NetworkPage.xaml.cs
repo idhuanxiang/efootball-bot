@@ -71,11 +71,12 @@ public partial class NetworkPage : UserControl
         public int Tier;
     }
 
-    private static readonly Duration DelayFadeDuration = new(TimeSpan.FromMilliseconds(120));
-
-    private static DoubleAnimation FadeTo(double to) => new(to, DelayFadeDuration)
+    // 时长 / 缓动不另造：MotionGate.FastDuration 读 Tokens.xaml 的 DurationFast
+    // （120ms，读不到回落 120ms），MotionGate.EaseOut() 与 EasingStandard 同款
+    // （CubicEase EaseOut）。延迟交叉淡化与行悬停 / 选中（#9）共用这一支。
+    private static DoubleAnimation FadeTo(double to) => new(to, MotionGate.FastDuration)
     {
-        EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+        EasingFunction = MotionGate.EaseOut(),
     };
 
     private static T? FindDelayLayer<T>(DependencyObject root, string name) where T : DependencyObject
@@ -168,6 +169,77 @@ public partial class NetworkPage : UserControl
             ResetDelayLayers(grid);
         }
     }
+
+    // ---------------- #9：行悬停 / 选中改走代码侧（减弱动态门控） ----------------
+    // DataGridRow 没有框架驱动的悬停 / 选中状态，ReducedMotionVSM 盖不到它（见
+    // ReducedMotionVisualStateManager 的覆盖范围注释）；XAML Trigger 里的 Storyboard
+    // 又读不到 MotionGate，减弱动态开时照常播 120ms，所以悬停 / 选中改由行事件驱动。
+    // 门控关时直接把覆盖层置为终值 Opacity（先清掉正在跑的动画，否则动画会钉住属性，
+    // 本地值写了也看不见）；门控开时才起 MotionGate.FastDuration 淡入。
+    // 行容器会被虚拟化复用：Loaded 与 LoadingRow 把两层覆盖层瞬时同步到当前行的
+    // 悬停 / 选中状态（不播动画），接替原来 Trigger ExitActions 的复位作用。
+
+    /// <summary>行模板里的覆盖层（HoverOverlay / SelectedOverlay）。</summary>
+    private static Border? RowOverlay(DataGridRow row, string name)
+    {
+        row.ApplyTemplate();
+        return row.Template.FindName(name, row) as Border;
+    }
+
+    /// <summary>清掉覆盖层上正在跑的动画并一次放到终值 Opacity。</summary>
+    private static void SetRowOverlay(DataGridRow row, string name, double opacity)
+    {
+        if (RowOverlay(row, name) is not Border overlay) return;
+        overlay.BeginAnimation(UIElement.OpacityProperty, null);
+        overlay.Opacity = opacity;
+    }
+
+    /// <summary>把两层覆盖层一次同步到行当前状态的终态（复用复位与初始态用，不播动画）。</summary>
+    private static void SyncRowOverlays(DataGridRow row)
+    {
+        SetRowOverlay(row, "HoverOverlay", row.IsMouseOver ? 1 : 0);
+        SetRowOverlay(row, "SelectedOverlay", row.IsSelected ? 1 : 0);
+    }
+
+    /// <summary>单层覆盖层淡到目标值；门控关时直接置终值。</summary>
+    private static void AnimateRowOverlay(DataGridRow row, string name, double to)
+    {
+        if (!MotionGate.AnimationsEnabled)
+        {
+            SetRowOverlay(row, name, to);
+            return;
+        }
+        if (RowOverlay(row, name) is not Border overlay) return;
+        overlay.BeginAnimation(UIElement.OpacityProperty, FadeTo(to));
+    }
+
+    private void On_NetRow_MouseEnter(object sender, MouseEventArgs e)
+    {
+        if (sender is DataGridRow row) AnimateRowOverlay(row, "HoverOverlay", 1);
+    }
+
+    private void On_NetRow_MouseLeave(object sender, MouseEventArgs e)
+    {
+        if (sender is DataGridRow row) AnimateRowOverlay(row, "HoverOverlay", 0);
+    }
+
+    private void On_NetRow_Selected(object sender, RoutedEventArgs e)
+    {
+        if (sender is DataGridRow row) AnimateRowOverlay(row, "SelectedOverlay", 1);
+    }
+
+    private void On_NetRow_Unselected(object sender, RoutedEventArgs e)
+    {
+        if (sender is DataGridRow row) AnimateRowOverlay(row, "SelectedOverlay", 0);
+    }
+
+    private void On_NetRow_Loaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is DataGridRow row) SyncRowOverlays(row);
+    }
+
+    private void On_LvServers_LoadingRow(object sender, DataGridRowEventArgs e)
+        => SyncRowOverlays(e.Row);
 
     private void On_BtnAddTarget_Click(object sender, RoutedEventArgs e) => Ev_BtnAddTarget_Click?.Invoke(sender, e);
     private void On_BtnFixFullscreen_Click(object sender, RoutedEventArgs e) => Ev_BtnFixFullscreen_Click?.Invoke(sender, e);

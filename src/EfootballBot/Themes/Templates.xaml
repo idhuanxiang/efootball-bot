@@ -369,7 +369,7 @@
                             <ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
                         <TextBlock Grid.Column="0" Text="{TemplateBinding Label}"
-                                   Width="{TemplateBinding LabelWidth}"
+                                   Width="{TemplateBinding LabelWidth}" TextTrimming="CharacterEllipsis"
                                    Style="{StaticResource FieldLabel}" VerticalAlignment="Center"/>
                         <ContentPresenter Grid.Column="1" Margin="10,0,0,0"
                                           HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"

@@ -251,7 +251,10 @@ public partial class MainWindow
 
     private string _logMergeKey = "";
     private int _logMergeCount;
-    private DateTime _logMergeAt = DateTime.MinValue;
+    // 上一合并行自带的时间戳（从行前缀 [HH:mm:ss] 解析，当日日期；无前缀/解析失败为 null）。
+    // 合并窗口按它算，不按 DateTime.Now：切过滤档/搜索重放缓存时，旧行若按 Now 算会把
+    // 跨时间相同行误并成一行。
+    private DateTime? _logMergeTime;
     private TextBlock? _logMergeBlock;
     private Run? _logMergeTimeRun;
     private Run? _logMergeCountRun;
@@ -264,6 +267,7 @@ public partial class MainWindow
         _logMergeBlock = null;
         _logMergeKey = "";
         _logMergeCount = 0;
+        _logMergeTime = null;
     }
 
     private void TrimLogItems(int limit)
@@ -335,14 +339,19 @@ public partial class MainWindow
         string time = m.Success ? m.Groups["t"].Value : DateTime.Now.ToString("HH:mm:ss");
         string tag = m.Success ? m.Groups["tag"].Value : "";
         string body = m.Success ? m.Groups["rest"].Value : msg;
+        // 行自带的时间戳（前缀 [HH:mm:ss]，当日日期）；无前缀或解析失败时为 null，不参与合并。
+        DateTime? rowTime = m.Success && TimeSpan.TryParse(m.Groups["t"].Value, out var ts)
+            ? DateTime.Today.Add(ts)
+            : null;
 
         // 与上一条同级别、同文案、且在合并窗口内 → 只累加计数，不新增行
         if (_logMergeBlock is not null
             && _logMergeKey == $"{lv}|{tag}|{body}"
-            && (DateTime.Now - _logMergeAt).TotalSeconds <= LogMergeWindowSeconds
+            && rowTime.HasValue && _logMergeTime.HasValue
+            && (rowTime.Value - _logMergeTime.Value).TotalSeconds is >= 0 and <= LogMergeWindowSeconds
             && LogList.Items.Contains(_logMergeBlock))
         {
-            _logMergeAt = DateTime.Now;
+            _logMergeTime = rowTime.Value;
             _logMergeCount++;
             if (_logMergeTimeRun is not null) _logMergeTimeRun.Text = $"{time} ";
             if (_logMergeCountRun is not null) _logMergeCountRun.Text = $"  ×{_logMergeCount}";
@@ -395,7 +404,7 @@ public partial class MainWindow
 
         _logMergeKey = $"{lv}|{tag}|{body}";
         _logMergeCount = 1;
-        _logMergeAt = DateTime.Now;
+        _logMergeTime = rowTime;
         _logMergeBlock = tb;
         _logMergeTimeRun = timeRun;
         _logMergeCountRun = countRun;
@@ -442,6 +451,29 @@ public partial class MainWindow
         if (!IsLoaded) return;
         _liveLogSearch = TxtLiveLogSearch.Text.Trim();
         TxtLiveLogSearchHint.Visibility = TxtLiveLogSearch.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        StartLiveLogSearchDebounce();
+    }
+
+    // 实时日志搜索防抖：每键只重启 150ms 计时器，停稳后才全量 RebuildLiveLogList；
+    // 与 SettingsSearch 的搜索防抖同款写法。
+    private System.Windows.Threading.DispatcherTimer? _liveLogSearchDebounce;
+
+    private void StartLiveLogSearchDebounce()
+    {
+        _liveLogSearchDebounce ??= new System.Windows.Threading.DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(150),
+        };
+        _liveLogSearchDebounce.Stop();
+        _liveLogSearchDebounce.Tick -= OnLiveLogSearchDebounceTick;
+        _liveLogSearchDebounce.Tick += OnLiveLogSearchDebounceTick;
+        _liveLogSearchDebounce.Start();
+    }
+
+    private void OnLiveLogSearchDebounceTick(object? sender, EventArgs e)
+    {
+        _liveLogSearchDebounce?.Stop();
+        if (!IsLoaded) return;
         RebuildLiveLogList();
     }
 

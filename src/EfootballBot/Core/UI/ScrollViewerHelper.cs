@@ -64,6 +64,8 @@ public static class ScrollViewerHelper
         public ScrollViewer? ScrollViewer;
         public bool Pending;
         public object? LastAdded;
+        /// <summary>排队时的 VerticalOffset：复核时据此区分“用户上翻”（偏移变小）与“extent 长大”（偏移没动）。</summary>
+        public double QueuedOffset;
         public NotifyCollectionChangedEventHandler? ItemsHandler;
         public RoutedEventHandler? LoadedHandler;
         public ScrollChangedEventHandler? ScrollHandler;
@@ -107,6 +109,7 @@ public static class ScrollViewerHelper
         state.LastAdded = e.NewItems[e.NewItems.Count - 1];
         if (state.Pending) return; // 同一帧多行到达：合并成一次，只播最后一行
         state.Pending = true;
+        state.QueuedOffset = sv.VerticalOffset;
         // Background 优先级：等布局跑完（ScrollableHeight 已更新）再播；
         // 动效开时跟随路径不再瞬时 ScrollToEnd，起播时起点仍是旧底，动画能正常跑。
         listBox.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => PlayFollowBatch(listBox, state)));
@@ -124,6 +127,8 @@ public static class ScrollViewerHelper
         if (!_states.TryGetValue(listBox, out var state)) return;
         if (state.Pending) return; // 同帧已有新增行在排队：那一批本来就会跟到新的 extent
         state.Pending = true;
+        var followSv = state.ScrollViewer ??= FindScrollViewer(listBox);
+        if (followSv is not null) state.QueuedOffset = followSv.VerticalOffset;
         listBox.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => PlayFollowBatch(listBox, state)));
     }
 
@@ -139,8 +144,14 @@ public static class ScrollViewerHelper
         bool nearBottom = sv.VerticalOffset + sv.ViewportHeight >= sv.ScrollableHeight - NearBottomThreshold;
         if (!nearBottom)
         {
-            state.LastAdded = null;
-            return;
+            // 复核失败分两种：用户真上翻（偏移比排队时变小）与 extent 长大（突发多行撑高 ScrollableHeight，偏移没动但底部被顶远）。
+            // 只有偏移确实变小了才认定用户上翻而返回；
+            // extent 长大时直接落到下面，以新的 ScrollableHeight 为目标再起一次动画。
+            if (sv.VerticalOffset < state.QueuedOffset)
+            {
+                state.LastAdded = null;
+                return;
+            }
         }
 
         if (state.LastAdded is not null)
@@ -156,12 +167,15 @@ public static class ScrollViewerHelper
         if (target - from < 1) return;
         // 滚动中用户上翻（VerticalChange < 0）立即取消未播完的平滑滚动：
         // 平滑滚动自身的 ScrollChanged 都是向下（> 0），不会误触。
+        // 另加 ExtentHeightChange >= 0 守卫：顶部裁行致 extent 缩小时偏移回落不是用户上翻，
+        // 不取消；与 MainWindow.Logs.cs:303 的守卫同款（那里是 == 0；这里放宽到 >= 0，
+        // 突发加行时 extent 同样在长，也不取消）。
         if (state.ScrollHandler is not null)
             sv.ScrollChanged -= state.ScrollHandler;
         ScrollChangedEventHandler? handler = null;
         handler = (_, e) =>
         {
-            if (e.VerticalChange < 0)
+            if (e.VerticalChange < 0 && e.ExtentHeightChange >= 0)
             {
                 // 不能 BeginAnimation(null)：代理属性回落到 0 会回调
                 // ScrollToVerticalOffset(0)，等于瞬间滚回顶部。用零时长动画

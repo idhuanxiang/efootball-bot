@@ -207,13 +207,15 @@ public partial class LogViewerPage : UserControl
 
     private async void LoadLogFile(string path)
     {
-        LogFileContent.ItemsSource = null;
+        // 旧内容留到新数据就绪才撤：await 之前先置空，切过滤档/搜索时会闪空。
+        // 只让最后一次加载落地：期间用户切走时 IsCurrent(gen) 为假，旧内容原样保留。
         int gen = _vm.BeginLoad();   // 连续切换文件/筛选档时，只让最后一次加载落地
         try
         {
             if (!File.Exists(path))
             {
                 LogFileStatus.Text = "文件不存在";
+                LogFileContent.ItemsSource = null;
                 return;
             }
 
@@ -222,6 +224,7 @@ public partial class LogViewerPage : UserControl
             LogFileStatus.Text = $"{path} | 正在读取…";
             var parsed = await LogViewerViewModel.ReadAsync(path, _vm.Filter, _vm.Search);
             if (!_vm.IsCurrent(gen)) return;   // 期间用户已切到别的文件
+            LogFileContent.ItemsSource = null;
             long skip = Math.Max(0, parsed.TotalLines - LogViewerViewModel.MaxLoadedLines);
 
             // 只交数据：行控件由 ItemTemplate 在虚拟化实现可见行时按需生成。
@@ -236,6 +239,7 @@ public partial class LogViewerPage : UserControl
         catch (Exception ex)
         {
             LogFileStatus.Text = $"读取失败：{ex.Message}";
+            LogFileContent.ItemsSource = null;
         }
     }
 
