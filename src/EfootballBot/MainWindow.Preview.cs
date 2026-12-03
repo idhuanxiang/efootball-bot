@@ -427,6 +427,26 @@ public partial class MainWindow
     /// “整段跳过不处理”，复用会把淡入也吞掉，还会干扰收起流程。
     /// </summary>
     private bool _suppressRightPanelAnim;
+    private bool _rightPanelCollapsing;
+
+    private void CancelRightPanelCollapseIfRunning()
+    {
+        if (!_rightPanelCollapsing) return;
+        _rightPanelCollapsing = false;
+        _rightPanelSuppressNext = false;
+        _rightPanelAnimGen++;
+        if (RightPanel is not null)
+        {
+            RightPanel.BeginAnimation(OverlayTransition.AnimatedRightWidthProperty, null);
+            RightPanel.BeginAnimation(OpacityProperty, null);
+            RightPanel.Opacity = 1;
+            if (RightPanel.RenderTransform is TranslateTransform tt)
+            {
+                tt.BeginAnimation(TranslateTransform.XProperty, null);
+                tt.X = 0;
+            }
+        }
+    }
 
     private void RightPanel_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
     {
@@ -589,6 +609,7 @@ public partial class MainWindow
         // ActualWidth 仍是收起前的宽度——用它做动画起点。
         double startWidth = RightCol.ActualWidth;
         if (startWidth <= 0) return;
+        _rightPanelCollapsing = true;
         _rightPanelSuppressNext = true;
         RightPanel.Visibility = Visibility.Visible;
         RightCol.MinWidth = 0;
@@ -598,6 +619,7 @@ public partial class MainWindow
             fromWidth: startWidth, toWidth: 0,
             onDone: () =>
             {
+                _rightPanelCollapsing = false;
                 _rightPanelSuppressNext = true;
                 RightPanel.Visibility = Visibility.Collapsed;
                 RightCol.Width = new GridLength(0);

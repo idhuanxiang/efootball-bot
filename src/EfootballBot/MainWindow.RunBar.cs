@@ -33,7 +33,7 @@ public partial class MainWindow
         _runState.UpdateLifecycle(running, _paused, _starting, _stopping, _activeMode);
         _runState.UpdateStats(_workerHost?.LastStats, DateTime.Now);
 
-        RunBar.Visibility = _runState.IsVisible ? Visibility.Visible : Visibility.Collapsed;
+        RunBar.SetRunBarVisible(_runState.IsVisible);
         if (HomePanel?.Visibility == Visibility.Visible)
             RefreshHomeStatusCards();
         if (!_runState.IsVisible) return;

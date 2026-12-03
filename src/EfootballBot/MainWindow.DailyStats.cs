@@ -125,10 +125,27 @@ public partial class MainWindow
         RefreshHomeStats();
     }
 
+    private bool _weekLineThemeHooked;
+
+    private void EnsureWeekLineThemeHooked()
+    {
+        if (_weekLineThemeHooked) return;
+        _weekLineThemeHooked = true;
+        ThemeManager.ThemeApplied += OnThemeAppliedRefreshWeekLine;
+    }
+
+    private void OnThemeAppliedRefreshWeekLine()
+    {
+        if (CvWeekLine is null || !IsLoaded) return;
+        _homeStatsKey = string.Empty;
+        RefreshHomeStats();
+    }
+
     /// <summary>刷新首页四格今日数字 + 近 7 天曲线 + 「上次模块」；内容没变不重建。</summary>
     private void RefreshHomeStats()
     {
         if (TxtTodayMatches is null) return;
+        EnsureWeekLineThemeHooked();
         var today = DateTime.Now.Date;
         var d = Daily.GetDay(today);
         var week = Daily.GetRecent(today, 7);
@@ -169,7 +186,7 @@ public partial class MainWindow
         double cw = CvWeekLine.ActualWidth;
         double ch = CvWeekLine.ActualHeight;
         var pts = new Point[week.Length];
-        if (cw >= 10 && ch >= 10)
+        if (cw >= WeekPlotPadX * 2 + 4 && ch >= WeekPlotTop + WeekPlotBottom + 4)
         {
             double plotTop = WeekPlotTop, plotBottom = ch - WeekPlotBottom;
             double spanW = Math.Max(1, cw - WeekPlotPadX * 2);

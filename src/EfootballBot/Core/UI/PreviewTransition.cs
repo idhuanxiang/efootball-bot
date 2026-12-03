@@ -66,15 +66,21 @@ public static class PreviewTransition
         bool isNull = image.Source is null;
         image.SetValue(LastSourceProperty, image.Source);
 
+        var placeholder = image.FindName("PreviewPlaceholder") as FrameworkElement;
+
         if (!MotionGate.AnimationsEnabled)
         {
-            // 门控关：复位到稳定态，避免残留半透明
+            // 门控关：复位到稳定态，避免残留半透明或本地 Visible
             image.BeginAnimation(UIElement.OpacityProperty, null);
             image.Opacity = 1;
+            if (placeholder is not null)
+            {
+                placeholder.BeginAnimation(UIElement.OpacityProperty, null);
+                placeholder.ClearValue(UIElement.VisibilityProperty);
+                placeholder.Opacity = 1;
+            }
             return;
         }
-
-        var placeholder = image.FindName("PreviewPlaceholder") as FrameworkElement;
 
         if (!isNull)
         {
@@ -102,6 +108,7 @@ public static class PreviewTransition
             image.Opacity = 1;
             if (placeholder is not null)
             {
+                placeholder.ClearValue(UIElement.VisibilityProperty);
                 FadeHelper.FadeFromTo(placeholder, 0.0, 1.0, MotionGate.NormalDuration);
             }
         }

@@ -96,6 +96,26 @@ public partial class RunBarControl : UserControl
         host.BeginAnimation(OpacityProperty, pulse);
     }
 
+    public void SetRunBarVisible(bool visible)
+    {
+        if (visible)
+        {
+            if (_hiding)
+            {
+                _hideGen++;
+                _hiding = false;
+                BeginAnimation(OpacityProperty, null);
+                PlayShow();
+                return;
+            }
+            Visibility = Visibility.Visible;
+        }
+        else
+        {
+            Visibility = Visibility.Collapsed;
+        }
+    }
+
     private void OnVisibilityChanged()
     {
         if (_suppressVisibility) return;

@@ -25,6 +25,12 @@ public sealed partial class WeeklyEventScenario : IScenario
     {
         if (wk == WkScreen.EventSettings && WeeklyBrain.IsEventSettingsDropdown(obs.Ocr))
         {
+            if (++_levelAttempts > 3)
+            {
+                _log("[周活动] 赛事等级下拉多次确认仍未收起，B 退出", LogLevel.Warn);
+                await _engine.Pad.Back();
+                return 1800;
+            }
             SetPhase(WkPhase.LevelDropdown);
             return await HandleSettingsDropdownAsync(obs.Frame, obs.Ocr);
         }

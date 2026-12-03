@@ -269,6 +269,25 @@ public partial class MainWindow
         {
             el.BeginAnimation(OpacityProperty, null);
             el.Opacity = 1;
+            if (el.RenderTransform is TranslateTransform elSlide)
+            {
+                elSlide.BeginAnimation(TranslateTransform.YProperty, null);
+                elSlide.Y = 0;
+            }
+            if (FindContentPanel(el) is { } panel)
+            {
+                foreach (UIElement child in panel.Children)
+                {
+                    if (child is not FrameworkElement card) continue;
+                    card.BeginAnimation(OpacityProperty, null);
+                    card.Opacity = 1;
+                    if (card.RenderTransform is TranslateTransform cardSlide)
+                    {
+                        cardSlide.BeginAnimation(TranslateTransform.YProperty, null);
+                        cardSlide.Y = 0;
+                    }
+                }
+            }
             return;
         }
 
@@ -277,7 +296,12 @@ public partial class MainWindow
         var ease = MotionGate.EaseOut();
         el.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, 1.0, PageFade) { EasingFunction = ease });
 
-        if (el.RenderTransform is null or MatrixTransform)
+        if (el.RenderTransform is TranslateTransform existingSlide)
+        {
+            existingSlide.BeginAnimation(TranslateTransform.YProperty,
+                new DoubleAnimation(PageSlideDistance, 0, PageFade) { EasingFunction = ease });
+        }
+        else if (el.RenderTransform is null or MatrixTransform)
         {
             var slide = new TranslateTransform();
             el.RenderTransform = slide;
@@ -320,7 +344,12 @@ public partial class MainWindow
                 card.Opacity = 1;
             };
             card.BeginAnimation(OpacityProperty, fade);
-            if (card.RenderTransform is null or MatrixTransform)
+            if (card.RenderTransform is TranslateTransform existingCardSlide)
+            {
+                existingCardSlide.BeginAnimation(TranslateTransform.YProperty,
+                    new DoubleAnimation(PageSlideDistance, 0, PageFade) { EasingFunction = ease, BeginTime = delay });
+            }
+            else if (card.RenderTransform is null or MatrixTransform)
             {
                 var slide = new TranslateTransform();
                 card.RenderTransform = slide;
@@ -740,6 +769,7 @@ public partial class MainWindow
     /// <summary>收起/展开右栏：收起时右栏列宽归零、中栏自动铺满，右侧留一条展开窄条。</summary>
     private void SetRightPanelCollapsed(bool collapsed)
     {
+        if (!collapsed) CancelRightPanelCollapseIfRunning();
         RightPanel.Visibility = collapsed ? Visibility.Collapsed : Visibility.Visible;
         RightSplitter.Visibility = collapsed ? Visibility.Collapsed : Visibility.Visible;
         RightRail.Visibility = collapsed ? Visibility.Visible : Visibility.Collapsed;

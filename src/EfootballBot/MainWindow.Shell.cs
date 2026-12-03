@@ -309,8 +309,14 @@ public partial class MainWindow
     private void ScheduleDeferredEnter(NavRoute route)
     {
         _deferredEnterTimer?.Stop();
+        _deferredEnterTimer = null;
         if (route.OnEnterDeferred is null) return;
         var mode = route.Mode;
+        if (!_cfg.Appearance.AnimationsEnabled || !IsLoaded)
+        {
+            if (_currentNav == mode && IsLoaded) route.OnEnterDeferred();
+            return;
+        }
         var timer = new DispatcherTimer { Interval = PageFade.TimeSpan };
         timer.Tick += (_, _) =>
         {

@@ -69,7 +69,7 @@ public class MyLeagueScenario : IScenario, IModuleLifecycle
     /// <summary>待购道具（按设置生成；每次挂机运行满足一次即不再购买）。</summary>
     private List<MyLeagueBrain.MlItemTarget> _configuredItems = new();
 
-    private bool _itemsInitialized;
+    private string _itemsConfigKey = "";
     /// <summary>本次运行已确认满足（主页面板核验通过或购买完成后重验通过）。</summary>
     private bool _purchaseSatisfied;
     /// <summary>购买期间弹出了「积分不足」弹窗：本场关弹窗回主页后跳过核验直接开赛，不再反复进店空转。</summary>
@@ -1399,12 +1399,13 @@ public class MyLeagueScenario : IScenario, IModuleLifecycle
         return 1200; // 下一轮走盲归位序列（前往比赛→下×2→右→上×2→A，全确定边）
     }
 
-    /// <summary>按设置生成目标清单（只生成一次；按物品页行序升序排序——增量下移购买）。</summary>
+    /// <summary>按设置生成目标清单（配置键变化时自动重建，支持运行中热更新；按物品页行序升序排序——增量下移购买）。</summary>
     private void EnsureConfiguredItems()
     {
-        if (_itemsInitialized) return;
-        _itemsInitialized = true;
         var c = LeagueConfig;
+        string key = $"{c.BuyExpBoost}|{c.ExpBoostLevel}|{c.BuyCoachBoost}|{c.BuyConditionBoost}|{c.ConditionLevel}";
+        if (key == _itemsConfigKey) return;
+        _itemsConfigKey = key;
         var targets = new List<MyLeagueBrain.MlItemTarget>();
         if (c.BuyExpBoost)
             targets.Add(new MyLeagueBrain.MlItemTarget(MyLeagueBrain.MlItemKind.ExpBoost, c.ExpBoostLevel));

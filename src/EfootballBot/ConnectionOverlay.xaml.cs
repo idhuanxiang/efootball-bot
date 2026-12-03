@@ -84,8 +84,15 @@ public partial class ConnectionOverlay : Window
             ApplyClickThrough();
             if (_followGame && ResolveGameWindow() is var h && h != nint.Zero) SnapToGame(h);
         };
-        Closed += (_, _) => _followTimer.Stop();
+        ThemeManager.ThemeApplied += OnOverlayThemeApplied;
+        Closed += (_, _) =>
+        {
+            _followTimer.Stop();
+            ThemeManager.ThemeApplied -= OnOverlayThemeApplied;
+        };
     }
+
+    private void OnOverlayThemeApplied() => _sparkLastSamples = null;
 
     /// <summary>停止监控时强制关闭悬浮窗并停止跟随定时器（即使窗口已因最小化隐藏，也不再自动重弹）。</summary>
     public void ForceHide()
@@ -382,6 +389,7 @@ public partial class ConnectionOverlay : Window
     {
         public int? Tier;                  // 当前已显示文本的档位；null = 尚未首次显示
         public bool Animating;             // 正在播 80ms 淡出 + 120ms 淡入
+        public int Gen;                    // 动画代号：减弱动态中途关闭时递增，作废回调
         public string? PendingText;        // 动画期间到达的最新请求，播完后以它为准（不排队）
         public Brush? PendingForeground;
         public int? PendingTier;
@@ -398,7 +406,9 @@ public partial class ConnectionOverlay : Window
     {
         if (!MotionGate.AnimationsEnabled)
         {
-            // H9：减弱动态时直接换文本、不播动画。
+            // H9：减弱动态时直接换文本、停掉在播淡化。
+            st.Gen++;
+            tb.BeginAnimation(OpacityProperty, null);
             tb.Text = text;
             tb.Foreground = fg;
             tb.Opacity = 1;
@@ -433,10 +443,12 @@ public partial class ConnectionOverlay : Window
     private void StartNumberFade(TextBlock tb, NumberFade st)
     {
         st.Animating = true;
+        int gen = ++st.Gen;
         var ease = MotionGate.EaseOut();
         var fadeOut = new DoubleAnimation(tb.Opacity, 0, TimeSpan.FromMilliseconds(80)) { EasingFunction = ease };
         fadeOut.Completed += (_, _) =>
         {
+            if (gen != st.Gen) return;
             if (st.PendingText is not null) tb.Text = st.PendingText;
             if (st.PendingForeground is not null) tb.Foreground = st.PendingForeground;
             st.Tier = st.PendingTier;
@@ -446,6 +458,7 @@ public partial class ConnectionOverlay : Window
             var fadeIn = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(120)) { EasingFunction = ease };
             fadeIn.Completed += (_, _) =>
             {
+                if (gen != st.Gen) return;
                 tb.BeginAnimation(OpacityProperty, null);
                 tb.Opacity = 1;
                 st.Animating = false;

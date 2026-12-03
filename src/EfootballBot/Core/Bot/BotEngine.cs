@@ -1469,9 +1469,10 @@ public sealed class BotEngine : IDisposable
         }
         catch (Exception ex)
         {
-            // 捕获恢复失败 = 后面全瞎，交回主循环退避（下一轮观察会自己重建捕获）
-            LogInternal($"[跳过普通比赛] 新窗口捕获启动失败：{ex.Message}", LogLevel.Warn);
-            return false;
+            // 旧进程已杀且新窗口已重绑，返回 true 让场景重置本场状态，避免强退的普通场次被误计为已完成；
+            // 捕获由主循环自动重建。
+            LogInternal($"[跳过普通比赛] 新窗口捕获启动失败：{ex.Message}，主循环将自动重建捕获", LogLevel.Warn);
+            return true;
         }
         // 重新停靠到本次会话的同一目标（虚拟屏矩形不变；屏外停靠按新窗口原位重算）。
         // 停靠失败不影响挂机（窗口留在屏幕上），但要让用户知道，否则他会看到游戏突然出现在桌面。
