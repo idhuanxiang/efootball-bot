@@ -9,7 +9,7 @@ namespace EfootballBot.Core.UI;
 /// H1 主题浮层（ThemeOverlay）入场/退场 + H8 玻璃浓度滑杆松手收尾 + O6 右栏宽度动画代理。
 ///
 /// H1：打开 120ms 淡入（审计要求 120–150ms）+ 0.97→1 缩放
-/// （RenderTransform，QuinticEase EaseOut，与切页同款缓动）；遮罩 Scrim 与浮层
+/// （RenderTransform，CubicEase EaseInOut，与切页同款缓动）；遮罩 Scrim 与浮层
 /// 是同一层（ThemeOverlay 的 Background 就是 Scrim），浮层整体透明度动画
 /// 即遮罩同步 180ms 过渡；关闭 120ms 淡出再隐藏（隐藏由调用方在回调里做）。
 /// 只动 Opacity 与 RenderTransform，不碰 Width/Height/Margin，不新增 BlurEffect。

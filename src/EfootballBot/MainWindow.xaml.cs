@@ -180,7 +180,13 @@ public partial class MainWindow
             {
                 if (e.NewValue is false) StopWeekLineIntro();
             };
-            RefreshHomeStats();    // 首页「今日」看板首次填充
+            // 启动只走 NavigateTo 的推迟路径一次重建：_currentNav 是 Home 时，
+            // 上面 NavigateTo 已在 280ms 后经 EnterHomeStats 刷一次；这里再同步
+            // 刷一次会先起播开场 #1，再被 EnterHomeStats 的 StopWeekLineIntro
+            // 停掉重播 #2，两次开场都在呈现滞后里跑完。
+            // 深链到别的页时 NavigateTo 不经过首页，仍需这里先填一次首页数据
+            //（此时首页不可见，DrawWeekLine 的画布守卫会拦住开场，不会误播）。
+            if (_currentNav != NavMode.Home) RefreshHomeStats();
             StartReadinessWatch(); // 每 5 秒刷新「游戏窗口」状态（游戏后开/中途关闭时提示不再过期）
 
             // 绑定全局热键（低级钩子：键盘任意键/鼠标键；单热键：第一次暂停，第二次终止）

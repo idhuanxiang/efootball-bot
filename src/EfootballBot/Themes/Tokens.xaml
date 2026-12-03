@@ -251,11 +251,11 @@
     <CornerRadius x:Key="RadiusLG">14</CornerRadius>
     <CornerRadius x:Key="RadiusPill">17</CornerRadius>
 
-    <!-- ===== 动效令牌（与 MainWindow.Navigation.cs:AnimatePageIn 同款：280ms + QuinticEase EaseOut）=====
+    <!-- ===== 动效令牌（与 MainWindow.Navigation.cs:AnimatePageIn 同款：280ms + CubicEase EaseInOut）=====
          本次新增的所有动画只用这三个时长、一种缓动，不自造时长，不引入弹性 / 弹跳缓动。
          ThemeManager.ApplyTheme 只按 key 逐个覆盖颜色令牌，不清空字典，本组 key 不会被主题切换抹掉。 -->
     <Duration x:Key="DurationFast">0:0:0.12</Duration>
     <Duration x:Key="DurationMedium">0:0:0.16</Duration>
     <Duration x:Key="DurationNormal">0:0:0.18</Duration>
-    <QuinticEase x:Key="EasingStandard" EasingMode="EaseOut"/>
+    <CubicEase x:Key="EasingStandard" EasingMode="EaseInOut"/>
 </ResourceDictionary>

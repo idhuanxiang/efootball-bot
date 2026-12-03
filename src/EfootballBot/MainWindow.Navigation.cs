@@ -203,6 +203,15 @@ public partial class MainWindow
     /// <summary>切页动效时长：280 ms（v1.1.5.7 柔和化：180 → 280，起手不再一下蹦过去）。</summary>
     private static readonly Duration PageFade = new(TimeSpan.FromMilliseconds(280));
 
+    /// <summary>
+    /// 最近一次切页淡入起播的时刻（AnimatePageIn 记录）。右栏展开动画用它判断本次展开
+    /// 是否与导航进页重叠：NavigateTo 里先改右栏 Visibility、末尾才播切页淡入，而右栏
+    /// 展开动画是经 Dispatcher.BeginInvoke(Normal) 推迟执行的——回调跑到时淡入刚起播，
+    /// 时间戳一定新鲜；手动点展开条时没有切页淡入，时间戳早已过期，不会误判。
+    /// 只记时刻、不置标志位，所以没有“泄漏到后续操作”的问题。
+    /// </summary>
+    private DateTime _lastPageFadeAt = DateTime.MinValue;
+
     /// <summary>切页上浮距离：8 px（v1.1.5.7 柔和化：4 → 8）。</summary>
     private const double PageSlideDistance = 8;
 
@@ -240,7 +249,7 @@ public partial class MainWindow
 
     /// <summary>
     /// 切页动效：淡入 + 8 px 上浮，缓动走 MotionGate.EaseOut（= Tokens.xaml 的 EasingStandard，
-    /// v1.1.5.7 已是 QuinticEase EaseOut）。页面已有的 RenderTransform 不动它（只做淡入）；
+    /// v1.1.5.8 改为 CubicEase EaseInOut）。页面已有的 RenderTransform 不动它（只做淡入）；
     /// 页面内可枚举的卡片组再逐个晚 40 ms 淡入 + 上浮（见 StaggerChildrenIn）。
     /// 配置关闭或窗口未加载时直接落到稳定态，避免出现半透明页面。
     /// </summary>
@@ -257,6 +266,7 @@ public partial class MainWindow
             return;
         }
 
+        _lastPageFadeAt = DateTime.UtcNow;
         var ease = MotionGate.EaseOut();
         el.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, 1.0, PageFade) { EasingFunction = ease });
 
@@ -827,7 +837,14 @@ public partial class MainWindow
             // 自动恢复只在挂机页执行：工具页/关于页的右栏默认收起，不应被拉宽动作展开。
             // 离开挂机页时 NavigateTo 已清掉该标志，这里是第二道 guard。
             _autoCollapsedRightPanel = false;
-            if (!_rightUserCollapsed) SetRightPanelCollapsed(false);
+            if (!_rightUserCollapsed)
+            {
+                // 与导航进页同一待遇：只淡入、不做列宽动画——拉宽瞬间列宽动画会与窗口
+                // 缩放抢布局，同样造成横向挤压抖动。仅当右栏确实处于收起态才置位，
+                // 否则 IsVisibleChanged 不触发、标志会泄漏到下一次手动展开。
+                if (RightPanel.Visibility != Visibility.Visible) _suppressRightPanelAnim = true;
+                SetRightPanelCollapsed(false);
+            }
         }
     }
 

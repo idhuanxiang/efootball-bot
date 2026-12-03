@@ -14,7 +14,7 @@ namespace EfootballBot.Core.UI;
 /// 为 false 时直接瞬时切换，不起任何 Storyboard。
 ///
 /// 时长/缓动：只用 Themes/Tokens.xaml 已有的 DurationFast（120ms）、
-/// DurationMedium（160ms）、DurationNormal（180ms）与 EasingStandard（QuinticEase EaseOut）；读不到时
+/// DurationMedium（160ms）、DurationNormal（180ms）与 EasingStandard（CubicEase EaseInOut）；读不到时
 /// （资源尚未就绪）回落同值字面量，不另造令牌。
 /// </summary>
 public static class MotionGate
@@ -33,9 +33,9 @@ public static class MotionGate
     /// <summary>标准时长：Tokens.xaml 的 DurationNormal（180ms），读不到回落 180ms。</summary>
     public static Duration NormalDuration => ReadDuration("DurationNormal", 180);
 
-    /// <summary>标准缓动：与 Tokens.xaml 的 EasingStandard 等价（QuinticEase EaseOut）。每次新建实例。
-    /// 方法名仍叫 EaseOut（历史名字，调用点未改名），返回类型已改为 QuinticEase。</summary>
-    public static QuinticEase EaseOut() => new() { EasingMode = EasingMode.EaseOut };
+    /// <summary>标准缓动：与 Tokens.xaml 的 EasingStandard 等价（CubicEase EaseInOut）。每次新建实例。
+    /// 方法名仍叫 EaseOut（历史名字，调用点未改名），返回类型已改为 CubicEase。</summary>
+    public static CubicEase EaseOut() => new() { EasingMode = EasingMode.EaseInOut };
 
     private static Duration ReadDuration(string key, double fallbackMs)
     {

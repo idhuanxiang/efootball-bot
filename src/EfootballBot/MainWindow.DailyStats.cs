@@ -32,7 +32,7 @@ public partial class MainWindow
     // 进行中的 Storyboard（重建 / 切页时停掉，不残留）。
     private bool _weekLineIntroPlayedThisVisit;
     private Storyboard? _weekLineIntro;
-    // 开场动画的进度驱动：一个 0→1 的 DoubleAnimation（带 EaseOut 缓动）作用在这个 DP 上，
+    // 开场动画的进度驱动：一个 0→1 的 DoubleAnimation（带 EaseInOut 缓动）作用在这个 DP 上，
     // 回调里统一更新线 dashoffset、行走圆点位置、气泡文字——圆点全程贴在线的笔尖上。
     // （DoubleAnimationUsingPath 没有 EasingFunction，线与圆点各走各的缓动会错位，所以改走单进度驱动。）
     private static readonly DependencyProperty WeekLineIntroProgressProperty =
@@ -502,8 +502,8 @@ public partial class MainWindow
         if (!playIntro) return;
         _weekLineIntroPlayedThisVisit = true;
 
-        // 柔和缓动：直接复用 MotionGate.EaseOut()——另一路已把它换成 QuinticEase EaseOut
-        //（本次新定的柔和缓动，方法名未改）；不另造缓动，MotionGate 没就位时它回落为旧值也不影响编译。
+        // 柔和缓动：直接复用 MotionGate.EaseOut()（CubicEase EaseInOut，方法名未改）；
+        // 不另造缓动，MotionGate 没就位时它回落为旧值也不影响编译。
         var ease = MotionGate.EaseOut();
         var sb = new Storyboard();
         const double introMs = 1000;
@@ -567,7 +567,7 @@ public partial class MainWindow
         traveler.Children.Add(bubble);
         CvWeekLine.Children.Add(traveler);
 
-        // 3b. 进度驱动：一个 0→1 的 DoubleAnimation（带 EaseOut 缓动）作用在进度 DP 上，
+        // 3b. 进度驱动：一个 0→1 的 DoubleAnimation（带 EaseInOut 缓动）作用在进度 DP 上，
         //     回调里统一更新线 dashoffset、行走圆点位置、气泡文字，圆点全程贴在线的笔尖上。
         _weekIntroFlatGeo = flatGeo;
         _weekIntroTotalLen = totalLen;
@@ -649,16 +649,59 @@ public partial class MainWindow
             ClearWeekIntroState();
         };
         _weekLineIntro = sb;
-        // 首帧上屏后再起：Loaded / 切页时若立即 Begin，时钟会在窗口首帧还没上屏、
-        // 页面 280ms 淡入还没走完时就开始走，动画前半截用户根本看不到。
-        // ApplicationIdle 在渲染通道之后跑，首帧已上屏才起；中途切走 / 重建时
-        // StopWeekLineIntro 已把 _weekLineIntro 置空，回调里的守卫会拦住，不会误播。
-        Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(() =>
+        BeginWeekLineIntroWhenPresented(sb);
+    }
+
+    // 交错尾巴：开场在切页淡入结束（280ms，ScheduleDeferredEnter）时才重建，
+    // 而曲线所在卡片是首页 StackPanel 第 5 个直接子元素、交错延迟 160ms、
+    // 淡入 160→440ms；从重建时刻算交错还剩 160ms，留 40ms 余量再起，
+    // 开场不再与卡片淡入重叠。
+    private const int WeekLineIntroStaggerTailMs = 200;
+
+    // 首帧已呈现后再起：数渲染帧，不数队列空闲。
+    // ApplicationIdle 只是“消息队列排空”，渲染合成与 DWM 呈现是异步的，
+    // Win11 窗口出现动画约 200–400ms，队列空闲时首帧未必已上屏。
+    // 这里等交错尾巴走完后，在 CompositionTarget.Rendering 上数到 2 帧
+    // 已渲染才 Begin——每帧都是一次真实渲染通道。
+    // 窗口静止不再自然出帧时，定时器到点主动失效一次画布逼出一帧，
+    // 回调里再续一帧，保证能数到 2 帧，不会无限等下去。
+    // 中途切走 / 重建时 StopWeekLineIntro 已把 _weekLineIntro 置空，
+    // 守卫会拦住并退订，不会误播。
+    private const int WeekLineIntroPresentedFrames = 2;
+
+    private void BeginWeekLineIntroWhenPresented(Storyboard sb)
+    {
+        int frames = 0;
+        EventHandler? onRendering = null;
+        DispatcherTimer? timer = null;
+        void Cleanup()
         {
-            if (!ReferenceEquals(_weekLineIntro, sb) || IsWindowClosing || !IsLoaded) return;
+            timer?.Stop();
+            if (onRendering is not null) CompositionTarget.Rendering -= onRendering;
+            onRendering = null;
+        }
+        onRendering = (_, _) =>
+        {
+            if (!ReferenceEquals(_weekLineIntro, sb) || IsWindowClosing || !IsLoaded) { Cleanup(); return; }
+            if (timer?.IsEnabled == true) return; // 尾巴未走完：只等，不计数
+            if (++frames < WeekLineIntroPresentedFrames)
+            {
+                CvWeekLine?.InvalidateVisual(); // 续一帧，保证能数到第 2 帧
+                return;
+            }
+            Cleanup();
             if (_weekIntroLine is null || CvWeekLine is null || !CvWeekLine.IsVisible) return;
             sb.Begin();
-        }));
+        };
+        timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(WeekLineIntroStaggerTailMs) };
+        timer.Tick += (_, _) =>
+        {
+            timer.Stop();
+            if (!ReferenceEquals(_weekLineIntro, sb) || IsWindowClosing || !IsLoaded) { Cleanup(); return; }
+            CvWeekLine?.InvalidateVisual(); // 尾巴走完：主动逼出一帧已呈现的渲染
+        };
+        CompositionTarget.Rendering += onRendering;
+        timer.Start();
     }
 
     // 尺寸防抖定时器：拖动改窗口尺寸时 SizeChanged 连续触发，只在尺寸稳定 150ms 后重画一次。
