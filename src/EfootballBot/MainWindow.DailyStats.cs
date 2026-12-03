@@ -4,7 +4,6 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
-using System.Windows.Shapes;
 using EfootballBot.Core;
 using EfootballBot.Core.Bot;
 using EfootballBot.Core.Bot.Modules;
@@ -234,8 +233,8 @@ public partial class MainWindow
         var lineBrush = new SolidColorBrush(accent);
         lineBrush.Freeze();
 
-        CvWeekLine.Children.Add(new Path { Data = fillGeo, Fill = fillBrush });
-        CvWeekLine.Children.Add(new Path
+        CvWeekLine.Children.Add(new System.Windows.Shapes.Path { Data = fillGeo, Fill = fillBrush });
+        CvWeekLine.Children.Add(new System.Windows.Shapes.Path
         {
             Data = lineGeo, Stroke = lineBrush, StrokeThickness = 2,
             StrokeLineJoin = PenLineJoin.Round,
@@ -249,7 +248,7 @@ public partial class MainWindow
             bool hot = i == week.Length - 1 || i == _selectedWeekIndex;
             bool empty = week[i].Matches == 0;
             double r = hot ? 5.5 : 4;
-            var dot = new Ellipse
+            var dot = new System.Windows.Shapes.Ellipse
             {
                 Width = r * 2,
                 Height = r * 2,
