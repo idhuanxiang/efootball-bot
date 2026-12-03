@@ -1,0 +1,9 @@
+[package]
+name = "xinput-proxy"
+version = "0.1.0"
+edition = "2021"
+description = "Rust in-process XInput proxy DLL (xinput1_3 / xinput1_4) matching pad_shared.h ABI v1"
+
+[lib]
+name = "xinput_proxy"
+crate-type = ["cdylib", "rlib"]

@@ -5,6 +5,7 @@ on:
   push:
     paths:
       - 'tools/xinput-proxy/**'
+      - 'rust/xinput-proxy/**'
       - '.github/workflows/xinput-proxy.yml'
 
 jobs:
@@ -42,3 +43,38 @@ jobs:
             tools/xinput-proxy/xinput1_3.dll
             tools/xinput-proxy/xinput1_4.dll
             tools/xinput-proxy/xinput_proxy.ini.example
+
+  build-rust:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Test rust xinput-proxy
+        run: cargo test --release --manifest-path rust/Cargo.toml -p xinput-proxy
+
+      - name: Build Rust xinput1_3.dll and xinput1_4.dll
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force rust-proxy-out | Out-Null
+          $env:XINPUT_PROXY_VARIANT = '1_3'
+          cargo build --release --manifest-path rust/Cargo.toml -p xinput-proxy
+          Copy-Item rust\target\release\xinput_proxy.dll rust-proxy-out\xinput1_3.dll -Force
+          $env:XINPUT_PROXY_VARIANT = '1_4'
+          cargo build --release --manifest-path rust/Cargo.toml -p xinput-proxy
+          Copy-Item rust\target\release\xinput_proxy.dll rust-proxy-out\xinput1_4.dll -Force
+
+      - name: Verify Rust export ordinals
+        shell: pwsh
+        run: |
+          ./tools/xinput-proxy/verify-dll.ps1 -Path ./rust-proxy-out/xinput1_3.dll
+          ./tools/xinput-proxy/verify-dll.ps1 -Path ./rust-proxy-out/xinput1_4.dll
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xinput-proxy-rust-x64
+          path: |
+            rust-proxy-out/xinput1_3.dll
+            rust-proxy-out/xinput1_4.dll

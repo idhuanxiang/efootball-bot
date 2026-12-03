@@ -1,0 +1,9 @@
+[package]
+name = "net-probe"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-allocation UDP/STUN packet parser & network metric helpers for EfootballBot"
+
+[lib]
+name = "efootball_net"
+crate-type = ["cdylib", "rlib"]

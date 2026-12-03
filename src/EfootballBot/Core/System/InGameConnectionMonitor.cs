@@ -135,7 +135,7 @@ public sealed class InGameConnectionMonitor : IDisposable
     private string _peerKey = "";
 
     /// <summary>STUN 事务表：事务 ID → 发出时刻，用来算「游戏自己这条路径」的往返时延。</summary>
-    private readonly ConcurrentDictionary<string, long> _stunPending = new();
+    private readonly ConcurrentDictionary<(ulong Hi, uint Lo), long> _stunPending = new();
     private readonly Queue<int> _stunRtts = new();
     private long _stunLastCleanup;
 
@@ -384,21 +384,14 @@ public sealed class InGameConnectionMonitor : IDisposable
         {
             var raw = e.GetPacket();
             var span = raw.Data.AsSpan();
-            int off = LinkHeaderOffset(span);
-            if (off < 0 || span.Length < off + 28) return;
-            if ((span[off] >> 4) != 4) return;                 // 只认 IPv4
-            int ihl = (span[off] & 0x0F) * 4;
-            if (ihl < 20 || span.Length < off + ihl + 8) return;
-            if (span[off + 9] != 17) return;                   // UDP
-            var src = new IPAddress(span.Slice(off + 12, 4).ToArray()).ToString();
-            var dst = new IPAddress(span.Slice(off + 16, 4).ToArray()).ToString();
-            int u = off + ihl;
-            ushort sp = (ushort)((span[u] << 8) | span[u + 1]);
-            ushort dp = (ushort)((span[u + 2] << 8) | span[u + 3]);
-            int payload = ((span[off + 2] << 8) | span[off + 3]) - ihl - 8;   // IP 总长 - IP头 - UDP头
-            if (payload <= 0) payload = 8;                     // 某些驱动不给总长，按最小算
-            int bytes = payload + 8 + 20;                      // 估算线上字节数（IP+UDP+载荷）
-            TryStun(span.Slice(u + 8), payload);               // STUN 事务（3478）→ 游戏自己路径上的 RTT
+            if (!NativeNetProbe.TryParseUdp(span, out var pkt)) return;
+            var src = NativeNetProbe.FormatIpv4(pkt.SrcIp);
+            var dst = NativeNetProbe.FormatIpv4(pkt.DstIp);
+            ushort sp = pkt.SrcPort;
+            ushort dp = pkt.DstPort;
+            int bytes = pkt.WireBytes;
+            if (pkt.StunKind != 0)
+                RecordStun(pkt.StunKind, pkt.StunTxIdHi, pkt.StunTxIdLo);
 
             Interlocked.Increment(ref _seenUdp);
             bool srcLocal = _localIps.Contains(src);
@@ -537,15 +530,31 @@ public sealed class InGameConnectionMonitor : IDisposable
                   }));
     }
 
-    private static int LinkHeaderOffset(ReadOnlySpan<byte> s)
+    private void RecordStun(byte kind, ulong hi, uint lo)
     {
-        if (s.Length >= 18 && (s[12] << 8 | s[13]) is 0x8100)                     // VLAN 标签
-            return (s.Length >= 18 && (s[16] << 8 | s[17]) is 0x0800) ? 18 : -1;
-        if (s.Length >= 14 && (s[12] << 8 | s[13]) is 0x0800) return 14;          // Ethernet IPv4
-        if (s.Length >= 4 && s[0] == 2) return 4;                                 // Null/Loopback
-        if (s.Length >= 24 && (s[21] << 8 | s[22]) == 0x0800) return 24;          // Linux cooked
-        if (s.Length >= 1 && (s[0] >> 4) == 4) return 0;                          // 裸 IP
-        return -1;
+        var tx = (hi, lo);
+        long now = Environment.TickCount64;
+        if (kind == 1) // Binding Request
+        {
+            _stunPending[tx] = now;
+            if (now - _stunLastCleanup > 5000)
+            {
+                _stunLastCleanup = now;
+                foreach (var kv in _stunPending)
+                    if (now - kv.Value > 3000) _stunPending.TryRemove(kv.Key, out _);
+            }
+            return;
+        }
+        if (kind == 2 && _stunPending.TryRemove(tx, out long sent)) // Binding Success Response
+        {
+            int rtt = (int)Math.Min(3000, now - sent);
+            if (rtt < 0) return;
+            lock (_stunRtts)
+            {
+                _stunRtts.Enqueue(rtt);
+                while (_stunRtts.Count > 8) _stunRtts.Dequeue();
+            }
+        }
     }
 
     /// <summary>刷新「游戏进程的 UDP 端口白名单」。游戏没开时集合为空 → 退回不做进程过滤，但界面标注。</summary>
@@ -566,43 +575,6 @@ public sealed class InGameConnectionMonitor : IDisposable
                     : "";
         }
         catch { }
-    }
-
-    // ---------------- STUN 事务往返（游戏自己路径上的实测 RTT） ----------------
-
-    /// <summary>
-    /// eFootball 的联机握手走 STUN（UDP 3478 一类端口）：Binding Request 的 12 字节事务 ID 会原样出现在
-    /// Binding Success Response 里。抓包把两边对上，就得到**游戏自己这条路径**（含加速器隧道）的往返时延——
-    /// 这才是最接近客户端内部那个 ping 数字的量，和 ICMP 完全无关。拿不到就是 -1，界面不显示。
-    /// </summary>
-    private void TryStun(ReadOnlySpan<byte> p, int len)
-    {
-        if (len < 20 || p.Length < 20) return;
-        if (p[4] != 0x21 || p[5] != 0x12 || p[6] != 0xA4 || p[7] != 0x42) return;   // magic cookie
-        ushort type = (ushort)((p[0] << 8) | p[1]);
-        string tx = Convert.ToHexString(p.Slice(8, 12));
-        long now = Environment.TickCount64;
-        if (type is 0x0001 or 0x0003)                                             // Binding Request / Indication
-        {
-            _stunPending[tx] = now;
-            if (now - _stunLastCleanup > 5000)
-            {
-                _stunLastCleanup = now;
-                foreach (var kv in _stunPending)
-                    if (now - kv.Value > 3000) _stunPending.TryRemove(kv.Key, out _);
-            }
-            return;
-        }
-        if (type is 0x0101 && _stunPending.TryRemove(tx, out long sent))          // Binding Success Response
-        {
-            int rtt = (int)Math.Min(3000, now - sent);
-            if (rtt < 0) return;
-            lock (_stunRtts)
-            {
-                _stunRtts.Enqueue(rtt);
-                while (_stunRtts.Count > 8) _stunRtts.Dequeue();
-            }
-        }
     }
 
     private int StunRttOf()

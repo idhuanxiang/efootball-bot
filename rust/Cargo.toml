@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["vision-svc"]
+members = ["vision-svc", "net-probe", "xinput-proxy"]
 
 [profile.release]
 opt-level = 3
