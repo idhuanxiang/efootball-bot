@@ -9,10 +9,12 @@
     <!-- 减弱动态门控（#6 返工）：VSM 过渡已接管默认 CheckBox 的 CheckStates（滑块滑动）、
          SegTab / PillSegTab / LeftGameNavRadio / SubTab 的 CheckStates（选中淡入）与
          PrimaryBtn / DangerOutlineBtn 的 CommonStates（松开回弹）；各样式用
-         CustomVisualStateManager 指向此共享实例。仍走 Trigger Enter/ExitActions、
+         CustomVisualStateManager 指向此共享实例。PageScroll 滚动条已改走代码侧
+         （Core/UI/PageScrollFade.cs：MouseEnter/Leave + Loaded/IsVisibleChanged
+         同步，减弱动态时直接置终值 Opacity）。仍走 Trigger Enter/ExitActions、
          减弱动态时照常播放的只剩 ModuleRadio（IsChecked ∧ Tag=Active 双条件）、
-         NavToolBtn（Tag=Active）、PageScroll 滚动条（ScrollViewer 没有 VSM 状态）——
-         框架没有对应的状态可驱动，见 Core/UI/ReducedMotionVisualStateManager.cs。 -->
+         NavToolBtn（Tag=Active）——框架没有对应的状态可驱动，
+         见 Core/UI/ReducedMotionVisualStateManager.cs。 -->
     <ui:ReducedMotionVisualStateManager x:Key="ReducedMotionVSM"/>
 
     <!-- ============ 左栏模块选择（WorkBuddy 风格：规整小圆角矩形 + 左侧细指示条） ============ -->
@@ -1396,6 +1398,8 @@
     <Style x:Key="PageScroll" TargetType="ScrollViewer">
         <Setter Property="VerticalScrollBarVisibility" Value="Auto"/>
         <Setter Property="HorizontalScrollBarVisibility" Value="Disabled"/>
+        <!-- 悬浮条淡入/淡出由附加行为接管（Core/UI/PageScrollFade.cs），见模板内注释 -->
+        <Setter Property="ui:PageScrollFade.EnableFade" Value="True"/>
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="ScrollViewer">
@@ -1418,28 +1422,11 @@
                                    ViewportSize="{TemplateBinding ViewportHeight}"
                                    Visibility="{TemplateBinding ComputedVerticalScrollBarVisibility}"/>
                     </Grid>
-                    <ControlTemplate.Triggers>
-                        <Trigger Property="IsMouseOver" Value="True">
-                            <Trigger.EnterActions>
-                                <BeginStoryboard>
-                                    <Storyboard>
-                                        <DoubleAnimation Storyboard.TargetName="PART_VerticalScrollBar"
-                                                         Storyboard.TargetProperty="Opacity"
-                                                         To="1" Duration="{StaticResource DurationFast}"/>
-                                    </Storyboard>
-                                </BeginStoryboard>
-                            </Trigger.EnterActions>
-                            <Trigger.ExitActions>
-                                <BeginStoryboard>
-                                    <Storyboard>
-                                        <DoubleAnimation Storyboard.TargetName="PART_VerticalScrollBar"
-                                                         Storyboard.TargetProperty="Opacity"
-                                                         To="0" Duration="{StaticResource DurationNormal}"/>
-                                    </Storyboard>
-                                </BeginStoryboard>
-                            </Trigger.ExitActions>
-                        </Trigger>
-                    </ControlTemplate.Triggers>
+                    <!-- 悬浮条淡入/淡出改走代码侧 PageScrollFade（Core/UI/PageScrollFade.cs）：
+                         模板 Trigger 的 Storyboard 读不到 MotionGate，减弱动态开时照常播；
+                         代码侧在 MouseEnter/Leave 时按门控分流（关时直接置终值 Opacity，
+                         开时 120ms 淡入 / 180ms 淡出），Loaded 与 IsVisibleChanged 时同步
+                         一次（切页回来鼠标已在上面时收不到 MouseEnter）。 -->
                 </ControlTemplate>
             </Setter.Value>
         </Setter>

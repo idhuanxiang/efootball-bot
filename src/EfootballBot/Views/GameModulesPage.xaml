@@ -263,12 +263,9 @@
                                         <views:StopConditionEditor x:Name="StopWeeklyMatches" x:FieldModifier="internal"/>
                                     </views:SettingRow>
                                     <views:SettingRow Label="全部完成后" Margin="0,0,0,8">
-                                        <ComboBox x:Name="CmbWeeklyAfter" x:FieldModifier="internal" Width="136" Height="30" HorizontalAlignment="Left" SelectedIndex="0"
-                                                  ToolTip="周活动全部刷完后自动接力：切到所选模块继续挂机（同一会话，场次从 0 重新计数）；选「不跳转」则停止挂机">
-                                            <ComboBoxItem Content="不跳转（停止）"/>
-                                            <ComboBoxItem Content="我的联赛"/>
-                                            <ComboBoxItem Content="AI天梯联赛"/>
-                                        </ComboBox>
+                                        <!-- 下拉项不写死：由 MainWindow.Settings.cs 按 BotModuleCatalog.HandoffCandidates 动态生成，显示名查注册表 -->
+                                        <ComboBox x:Name="CmbWeeklyAfter" x:FieldModifier="internal" Width="136" Height="30" HorizontalAlignment="Left"
+                                                  ToolTip="周活动全部刷完后自动接力：切到所选模块继续挂机（同一会话，场次从 0 重新计数）；选「不跳转」则停止挂机"/>
                                     </views:SettingRow>
                                 </WrapPanel>
                                 <Grid Margin="0,6,0,0">

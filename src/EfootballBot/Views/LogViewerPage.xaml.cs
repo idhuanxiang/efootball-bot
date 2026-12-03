@@ -233,7 +233,7 @@ public partial class LogViewerPage : UserControl
             int totalCount = parsed.Total;
             int shown = parsed.Items.Count;
             LogFileStatus.Text = skip > 0
-                ? $"{path} | 末尾 {totalCount}/{parsed.TotalLines} 条日志（大文件仅载入末尾 {LogViewerViewModel.MaxLoadedLines} 行）"
+                ? $"{path} | 末尾 {shown}/{totalCount} 条日志（过滤后），文件共 {parsed.TotalLines} 行"
                 : $"{path} | {shown}/{totalCount} 条日志";
         }
         catch (Exception ex)

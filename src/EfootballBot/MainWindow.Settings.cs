@@ -48,6 +48,30 @@ public partial class MainWindow
         new[] { "" }.Concat(BotModuleCatalog
             .HandoffCandidates(ModuleIds.IntlWeekly).Select(d => d.Id)).ToArray();
 
+    /// <summary>
+    /// 周活动「全部完成后」下拉由注册表动态生成（首项空串 = 不跳转）。
+    /// 显示名查 <see cref="BotModuleCatalog"/>：以前 XAML 里写死三项，注册表新增
+    /// 可接力模块时下拉跟不上，Load 按索引映射还会越界丢配置。
+    /// </summary>
+    private void RefreshWeeklyAfterItems()
+    {
+        CmbWeeklyAfter.Items.Clear();
+        CmbWeeklyAfter.Items.Add(new ComboBoxItem { Content = "不跳转（停止）", Tag = "" });
+        foreach (string id in WeeklyAfterModules.Skip(1))
+        {
+            string name = BotModuleCatalog.Find(id)?.DisplayName ?? id;
+            CmbWeeklyAfter.Items.Add(new ComboBoxItem { Content = name, Tag = id });
+        }
+    }
+
+    /// <summary>按 id 找接力下拉索引；未知/已下线 id 回落 0（不跳转），不按索引越界。</summary>
+    private static int WeeklyAfterIndex(string? id)
+    {
+        if (string.IsNullOrEmpty(id)) return 0;
+        int idx = Array.IndexOf(WeeklyAfterModules, id);
+        return idx >= 0 ? idx : 0;
+    }
+
     /// <summary>满级自动换人间隔档位（索引=下拉序）；非档位值载入时就近收敛，缺省每 5 场。</summary>
     private static readonly int[] AutoSwapEveryPresets = { 1, 2, 3, 5, 10 };
 
@@ -307,8 +331,8 @@ public partial class MainWindow
         int weeklyLevelIdx = Array.IndexOf(MyLeagueDifficulties, _cfg.Weekly.EventLevel);
         CmbWeeklyLevel.SelectedIndex = weeklyLevelIdx >= 0 ? weeklyLevelIdx : 6;
         StopWeeklyMatches.Value = _cfg.Weekly.StopAfterMatches;
-        int weeklyAfterIdx = Array.IndexOf(WeeklyAfterModules, _cfg.Weekly.AfterCompleteModule);
-        CmbWeeklyAfter.SelectedIndex = weeklyAfterIdx >= 0 ? weeklyAfterIdx : 0;
+        RefreshWeeklyAfterItems();
+        CmbWeeklyAfter.SelectedIndex = WeeklyAfterIndex(_cfg.Weekly.AfterCompleteModule);
 
         // AI天梯联赛（国际服）：达到组别停止（索引 0=不启用，1~10 对应 组别10~组别1）+ 场次停止
         int aiDiv = _cfg.AiLadder.StopAtDivision;
@@ -540,9 +564,11 @@ public partial class MainWindow
         if (CmbWeeklyLevel.SelectedIndex >= 0)
             _cfg.Weekly.EventLevel = MyLeagueDifficulties[CmbWeeklyLevel.SelectedIndex];
         _cfg.Weekly.StopAfterMatches = StopWeeklyMatches.Value;
-        _cfg.Weekly.AfterCompleteModule = WeeklyAfterModules[
-            CmbWeeklyAfter.SelectedIndex >= 0 && CmbWeeklyAfter.SelectedIndex < WeeklyAfterModules.Length
-                ? CmbWeeklyAfter.SelectedIndex : 0];
+        // 按选中项的 Tag（模块 id）保存，不按索引：下拉项由注册表动态生成，索引会变；
+        // 非法 id（如下线模块残留）回落为空串 = 不跳转，引擎侧 HandoffTo 同样会拒绝。
+        string afterId = CmbWeeklyAfter.SelectedItem is ComboBoxItem { Tag: string tag } ? tag : "";
+        _cfg.Weekly.AfterCompleteModule = afterId.Length == 0 || BotModuleCatalog.IsHandoffTarget(afterId)
+            ? afterId : "";
 
         // AI天梯联赛（国际服）：索引 1~10 对应 组别10~组别1（10 最低、1 最高）
         _cfg.AiLadder.StopAtDivision = CmbAiStopAtDivision.SelectedIndex is >= 1 and <= 10

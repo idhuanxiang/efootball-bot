@@ -408,6 +408,7 @@ public partial class MainWindow
             (SetTabDisplay, "画面与性能", "RbSetDisplay"),
             (SetTabInput, "手柄与输入", "RbSetInput"),
             (SetTabDaily, "挂机与日志", "RbSetDaily"),
+            (SetTabDev, "开发者选项", "RbSetDev"),
         };
         foreach (var (tab, name, fixedTag) in sections)
         {
@@ -481,10 +482,26 @@ public partial class MainWindow
             "RbSetDisplay" => SubRbSetDisplay,
             "RbSetInput" => SubRbSetInput,
             "RbSetDaily" => SubRbSetDaily,
+            "RbSetDev" => RbSetDev,
             _ => null,
         };
         if (target is null) return;
-        if (target.IsChecked == true) ApplySettingsSection(hit.Tag);
+        if (hit.Tag == "RbSetDev")
+        {
+            // 开发者页没有镜像页签（SubRbSetDev 不存在），也不走 ApplySettingsSection
+            //（它会把 SetTabDev 强制收起）：直接点真实页签 RbSetDev，
+            // SettingsTab_Checked 负责切显隐；已选中时 Checked 不再触发，手动显隐一次。
+            if (RbSetDev.IsChecked == true)
+            {
+                SetTabImportant.Visibility = Visibility.Collapsed;
+                SetTabDisplay.Visibility = Visibility.Collapsed;
+                SetTabInput.Visibility = Visibility.Collapsed;
+                SetTabDaily.Visibility = Visibility.Collapsed;
+                SetTabDev.Visibility = Visibility.Visible;
+            }
+            else RbSetDev.IsChecked = true;
+        }
+        else if (target.IsChecked == true) ApplySettingsSection(hit.Tag);
         else target.IsChecked = true;
         // Imp4 与 Imp1 共用同一镜像页签：IsChecked=true 触发的 SecTab_Checked 只会切到 Imp1，须再显式切到 Imp4。
         if (hit.Tag == "Imp4") ApplySettingsSection("Imp4");

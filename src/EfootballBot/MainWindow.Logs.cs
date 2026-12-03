@@ -41,6 +41,15 @@ public partial class MainWindow
     private static Brush BrushLogTag => ResourceBrush("TextMuted", Brushes.Gray);
 
     private ScrollViewer? _logScrollViewer;
+
+    // 模板重建会换掉 LogList 里面的 ScrollViewer，??= 永不刷新会让旧实例残值一直用下去
+    // （IsScrollAtBottom 读旧偏移、ScrollToEnd 滚旧实例），每次用之前复核 IsLoaded，失效就重新查找。
+    private ScrollViewer? GetLogScrollViewer()
+    {
+        if (_logScrollViewer is not { IsLoaded: true })
+            _logScrollViewer = FindVisualChild<ScrollViewer>(LogList);
+        return _logScrollViewer;
+    }
     private int _copyLogBadgeSeq;
 
     // 日志行排版与过滤的实现在 Core/UI/LogFormat（历史日志页拆出去后两处共用）。
@@ -76,7 +85,7 @@ public partial class MainWindow
 
     private bool IsScrollAtBottom()
     {
-        _logScrollViewer ??= FindVisualChild<ScrollViewer>(LogList);
+        _logScrollViewer = GetLogScrollViewer();
         if (_logScrollViewer is null) return true;
         // 跟随判定阈值与 ScrollViewerHelper.NearBottomThreshold 同源（40px）：
         // 原 24px 与 helper 的 40px 打架，上翻 24–40px 区间新行会把人拽回底部。
@@ -86,12 +95,12 @@ public partial class MainWindow
 
     private void ScrollLogsToBottom()
     {
-        _logScrollViewer ??= FindVisualChild<ScrollViewer>(LogList);
+        _logScrollViewer = GetLogScrollViewer();
         _logScrollViewer?.ScrollToEnd();
         Dispatcher.BeginInvoke(global::System.Windows.Threading.DispatcherPriority.Background, new Action(() =>
         {
             if (!_logFollowTail || LogList is null || !LogList.IsVisible) return;
-            _logScrollViewer ??= FindVisualChild<ScrollViewer>(LogList);
+            _logScrollViewer = GetLogScrollViewer();
             _logScrollViewer?.ScrollToEnd();
         }));
     }
@@ -300,7 +309,7 @@ public partial class MainWindow
             // 否则平滑滚动起播时起点已等于终点、直接 return，等于没生效。
             if (!MotionGate.AnimationsEnabled)
             {
-                _logScrollViewer ??= FindVisualChild<ScrollViewer>(LogList);
+                _logScrollViewer = GetLogScrollViewer();
                 _logScrollViewer?.ScrollToEnd();
             }
         }

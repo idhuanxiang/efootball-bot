@@ -73,6 +73,22 @@ public static class ScrollViewerHelper
 
     private static readonly ConditionalWeakTable<ListBox, LogFollowState> _states = new();
 
+    /// <summary>
+    /// 取当前在用的 ScrollViewer：缓存只在实例仍在视觉树上时有效。
+    /// ListBox 模板重建会换掉里面的 ScrollViewer，旧实例脱离视觉树（IsLoaded=false）；
+    /// ??= 永不刷新会让跟随静默失效（之后读到的偏移/可滚高度全是旧实例的残值），
+    /// 所以每次用之前都复核，失效就重新查找并回填缓存。
+    /// 四处读缓存的地方（LoadedHandler、OnLogItemsChanged、RequestLogFollow、PlayFollowBatch）
+    /// 都走这里：只在 PlayFollowBatch 里复核不够——OnLogItemsChanged 的近底部门控
+    /// 也读缓存，重建时用户若正好上翻过，门控会一直用旧值拦住跟随，PlayFollowBatch 永远等不到执行。
+    /// </summary>
+    private static ScrollViewer? GetScrollViewer(ListBox listBox, LogFollowState state)
+    {
+        if (state.ScrollViewer is { IsLoaded: true } live) return live;
+        state.ScrollViewer = FindScrollViewer(listBox);
+        return state.ScrollViewer;
+    }
+
     private static void OnEnableSmoothLogFollowChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
         if (d is not ListBox listBox) return;
@@ -82,7 +98,7 @@ public static class ScrollViewerHelper
             if (state.ItemsHandler is not null) return; // 已挂过，不重复挂
             state.ItemsHandler = (_, args) => OnLogItemsChanged(listBox, state, args);
             ((INotifyCollectionChanged)listBox.Items).CollectionChanged += state.ItemsHandler;
-            state.LoadedHandler = (_, _) => state.ScrollViewer ??= FindScrollViewer(listBox);
+            state.LoadedHandler = (_, _) => { GetScrollViewer(listBox, state); };
             listBox.Loaded += state.LoadedHandler;
             state.ScrollViewer = FindScrollViewer(listBox);
         }
@@ -100,7 +116,7 @@ public static class ScrollViewerHelper
     {
         if (e.Action != NotifyCollectionChangedAction.Add || e.NewItems is null || e.NewItems.Count == 0) return;
         if (!MotionGate.AnimationsEnabled) return;
-        var sv = state.ScrollViewer ??= FindScrollViewer(listBox);
+        var sv = GetScrollViewer(listBox, state);
         if (sv is null || !listBox.IsVisible) return;
         // 只在用户停留在底部（40px）时播；上翻阅读旧日志时不播、不打扰。
         // 此刻布局还没跑，ScrollableHeight 还是加行前的值——正好用它判断“加行前是否在底部”。
@@ -127,7 +143,7 @@ public static class ScrollViewerHelper
         if (!_states.TryGetValue(listBox, out var state)) return;
         if (state.Pending) return; // 同帧已有新增行在排队：那一批本来就会跟到新的 extent
         state.Pending = true;
-        var followSv = state.ScrollViewer ??= FindScrollViewer(listBox);
+        var followSv = GetScrollViewer(listBox, state);
         if (followSv is not null) state.QueuedOffset = followSv.VerticalOffset;
         listBox.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => PlayFollowBatch(listBox, state)));
     }
@@ -136,7 +152,7 @@ public static class ScrollViewerHelper
     {
         state.Pending = false;
         if (!MotionGate.AnimationsEnabled) return;
-        var sv = state.ScrollViewer ??= FindScrollViewer(listBox);
+        var sv = GetScrollViewer(listBox, state);
         if (sv is null || !listBox.IsVisible) return;
         // 起播前复核跟随：Background 排队期间用户可能已上翻（MainWindow 侧已把
         // _logFollowTail 置 false），此刻若不在近底部就不再淡入/滚动。

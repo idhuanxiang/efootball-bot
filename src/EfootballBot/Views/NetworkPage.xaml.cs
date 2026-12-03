@@ -55,9 +55,15 @@ public partial class NetworkPage : UserControl
     private static Brush ResourceBrush(string key, Brush fallback)
         => Application.Current?.TryFindResource(key) as Brush ?? fallback;
 
+    // AccentGlow 的 fallback：只在 Application 资源未建好 / token 缺失时用，
+    // 取值 = 默认主题（黑曜极夜 / Glass）的 token 真实值 #FFD4D4DC（浅灰），
+    // 与 MainWindow.Network.cs 的 AccentGlowFallback 同值；旧 fallback MediumSeaGreen
+    // 是饱和绿，与 5 套主题的 AccentGlow（浅灰/淡紫/薄荷/浅红）全都不符。
+    private static readonly Brush AccentGlowFallback = new SolidColorBrush(Color.FromRgb(0xD4, 0xD4, 0xDC));
+
     private static Brush DelayTierBrush(int tier) => tier switch
     {
-        2 => ResourceBrush("AccentGlow", Brushes.MediumSeaGreen),
+        2 => ResourceBrush("AccentGlow", AccentGlowFallback),
         3 => ResourceBrush("Warning", Brushes.Orange),
         4 => ResourceBrush("Danger", Brushes.Red),
         _ => ResourceBrush("EnvDotIdle", Brushes.Gray),
