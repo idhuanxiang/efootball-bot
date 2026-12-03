@@ -1,0 +1,145 @@
+@import "tailwindcss";
+
+/*
+ * efootball-bot v2 M0 — 6 套主题，CSS 变量驱动。
+ * 色值对应 C# 版 ThemePalette（AARRGGBB 去掉前导 FF 即 RGB；
+ * card / side-left 带 alpha 的转 rgba）。
+ * 文本色与描边 6 套主题统一。
+ * 切换 = 改 <html> 的 data-theme，CSS 即时生效，无闪烁。
+ */
+
+:root {
+  --text-primary: #f4f4f5;
+  --text-secondary: #a1a1aa;
+  --text-muted: #71717a;
+  --border: rgba(255, 255, 255, 0.08);
+}
+
+html[data-theme="obsidian"] {
+  --bg: #08080a;
+  --accent: #f2f2f7;
+  --accent-hover: #ffffff;
+  --accent-glow: #d4d4dc;
+  --on-accent: #111113;
+  --toggle: #30d158;
+  --card: rgba(255, 255, 255, 0.07);
+  --side-left: rgba(0, 0, 0, 0.35);
+  --brand-from: #3a3a42;
+  --brand-to: #1c1c22;
+}
+
+html[data-theme="silver"] {
+  --bg: #2a2c32;
+  --accent: #e4e4e7;
+  --accent-hover: #ffffff;
+  --accent-glow: #f4f4f5;
+  --on-accent: #111113;
+  --toggle: #e4e4e7;
+  --card: rgba(255, 255, 255, 0.12);
+  --side-left: rgba(58, 61, 70, 0.4);
+  --brand-from: #f4f4f5;
+  --brand-to: #a1a1aa;
+}
+
+html[data-theme="violet"] {
+  --bg: #1d112c;
+  --accent: #a855f7;
+  --accent-hover: #c084fc;
+  --accent-glow: #d8b4fe;
+  --on-accent: #ffffff;
+  --toggle: #a855f7;
+  --card: rgba(168, 85, 247, 0.11);
+  --side-left: rgba(42, 24, 64, 0.4);
+  --brand-from: #c084fc;
+  --brand-to: #7e22ce;
+}
+
+html[data-theme="emerald"] {
+  --bg: #0d261d;
+  --accent: #10b981;
+  --accent-hover: #34d399;
+  --accent-glow: #6ee7b7;
+  --on-accent: #ffffff;
+  --toggle: #10b981;
+  --card: rgba(16, 185, 129, 0.11);
+  --side-left: rgba(16, 54, 40, 0.4);
+  --brand-from: #34d399;
+  --brand-to: #059669;
+}
+
+html[data-theme="crimson"] {
+  --bg: #2b0f18;
+  --accent: #e11d48;
+  --accent-hover: #f43f5e;
+  --accent-glow: #fb7185;
+  --on-accent: #ffffff;
+  --toggle: #e11d48;
+  --card: rgba(225, 29, 72, 0.11);
+  --side-left: rgba(61, 20, 34, 0.4);
+  --brand-from: #f43f5e;
+  --brand-to: #be123c;
+}
+
+html[data-theme="sky"] {
+  --bg: #0a1a2a;
+  --accent: #38bdf8;
+  --accent-hover: #7dd3fc;
+  --accent-glow: #bae6fd;
+  --on-accent: #111113;
+  --toggle: #38bdf8;
+  --card: rgba(56, 189, 248, 0.11);
+  --side-left: rgba(14, 34, 51, 0.4);
+  --brand-from: #7dd3fc;
+  --brand-to: #0284c7;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text-primary);
+  font-family:
+    ui-sans-serif,
+    system-ui,
+    -apple-system,
+    "Segoe UI",
+    "PingFang SC",
+    "Microsoft YaHei",
+    sans-serif;
+  transition: background 0.2s ease;
+}
+
+/*
+ * 减弱动态门控：<html data-motion="reduced"> 时强制关闭一切
+ * CSS 动画与过渡；Framer Motion 侧由 MotionConfig reducedMotion
+ * 接管（见 motion.tsx），JS 驱动的位移动画同样停下。
+ */
+html[data-motion="reduced"] *,
+html[data-motion="reduced"] *::before,
+html[data-motion="reduced"] *::after {
+  animation: none !important;
+  transition: none !important;
+  scroll-behavior: auto !important;
+}
+
+/* 演示用 CSS 动画：呼吸圆点（门控开时静止） */
+@keyframes demo-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(0.65);
+  }
+}
+
+.demo-pulse-dot {
+  animation: demo-pulse 1.6s ease-in-out infinite;
+}
