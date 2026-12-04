@@ -5,7 +5,11 @@ import { MotionProvider, useMotion } from "./motion";
 import { ThemeProvider } from "./theme";
 import { BotEventProvider } from "./events";
 import { BotStatusProvider } from "./botStatus";
-import { EventToastBridge, ToastProvider } from "./components/toast";
+import {
+  EventToastBridge,
+  ToastProvider,
+  useToast,
+} from "./components/toast";
 import { friendlyInvokeError, rescueGameWindow } from "./api";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { RunBar } from "./components/RunBar";
@@ -69,7 +73,7 @@ function TitleBar({
   onOpenTheme: () => void;
 }) {
   const [maximized, setMaximized] = useState(false);
-  const [rescueMsg, setRescueMsg] = useState<string | null>(null);
+  const { pushToast } = useToast();
   const [rescueBusy, setRescueBusy] = useState(false);
 
   const act = (fn: (w: ReturnType<typeof getCurrentWindow>) => Promise<void>) => {
@@ -89,17 +93,25 @@ function TitleBar({
     });
   };
 
+  // P2（复验 3）：救援结果不再写进顶栏流内——长文案曾把左侧撑宽、
+    // 居中导航右推、logo 挤成“eF…”，且 4 秒后布局不自动复位。
+    // 改走右下角 toast 浮层（fixed，不占布局），顶栏宽度恒定。
   const onRescue = async () => {
     setRescueBusy(true);
-    setRescueMsg(null);
     try {
       const r = await rescueGameWindow();
-      setRescueMsg(r.message || "已找回游戏窗口");
+      pushToast({
+        title: r.message || "已找回游戏窗口",
+        level: "info",
+      });
     } catch (err) {
-      setRescueMsg(friendlyInvokeError(err));
+      pushToast({
+        title: "救援窗口失败",
+        body: friendlyInvokeError(err),
+        level: "error",
+      });
     } finally {
       setRescueBusy(false);
-      window.setTimeout(() => setRescueMsg(null), 4000);
     }
   };
 
@@ -133,14 +145,6 @@ function TitleBar({
             自动化控制站
           </span>
         </span>
-        {rescueMsg ? (
-          <span
-            className="truncate text-xs"
-            style={{ color: "var(--text-secondary)" }}
-          >
-            {rescueMsg}
-          </span>
-        ) : null}
       </div>
 
       {/* 顶部居中胶囊页签（原版） */}

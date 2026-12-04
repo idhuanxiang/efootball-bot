@@ -102,7 +102,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     return (
       <div>
         <div
-          className="flex min-h-40 items-center justify-center overflow-hidden rounded-xl"
+          className="relative flex min-h-40 items-center justify-center overflow-hidden rounded-xl"
           style={{ background: "var(--side-left)", border: "1px solid var(--border)" }}
         >
           {frame ? (
@@ -116,6 +116,14 @@ export const PreviewPanel = memo(function PreviewPanel({
               {error ?? "暂无预览帧（挂机未启动或尚未收到第一帧）"}
             </p>
           )}
+          {frame ? (
+            <span
+              className="absolute bottom-2 left-2 rounded-full px-2 py-0.5 text-xs"
+              style={{ background: "rgba(0, 0, 0, 0.55)", color: "#fff" }}
+            >
+              当前画面：{frame.screen ?? "—"}
+            </span>
+          ) : null}
         </div>
         {frame?.black ? (
           <p className="mt-2 text-sm" style={{ color: "var(--warn)" }}>

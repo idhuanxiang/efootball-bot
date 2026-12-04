@@ -190,6 +190,8 @@ pub struct BotEngine {
     key_matches: u32,
     /// 引擎记账：跳过（重启游戏放弃）的普通比赛场次。
     skipped_matches: u32,
+    /// 最近一次分类出的游戏画面（H5：预览“当前画面：xxx”芯片的来源）。
+    last_page: PageKind,
     /// 上次 OCR 的时间（按 `ocr_interval_ms` 节流）。
     last_ocr_at: Option<Instant>,
     /// 上次 OCR 的词块（间隔内复用，避免同帧双跑 OCR）。
@@ -289,6 +291,7 @@ impl BotEngine {
             matches_done: 0,
             key_matches: 0,
             skipped_matches: 0,
+            last_page: PageKind::Unknown,
             last_ocr_at: None,
             last_words: Vec::new(),
             stop_flag: None,
@@ -565,6 +568,11 @@ impl BotEngine {
 
     /// 已完成场次。
     #[must_use]
+    /// 最近一次分类出的游戏画面的中文名（H5 预览芯片用）。
+    pub fn last_page_label(&self) -> &'static str {
+        self.last_page.describe()
+    }
+
     pub const fn matches_done(&self) -> u32 {
         self.matches_done
     }
@@ -939,6 +947,7 @@ impl BotEngine {
         // 比赛会话跟踪：开赛/终场/超时判定 + 场次记账（B3），与派发无关。
         // G01：分类走带探针的入口。
         let page = self.match_brain.classify_with_probes(obs, &obs.probes);
+        self.last_page = page;
         self.observe_match_session(page, obs);
 
         // G15①：比赛中满级提示（OCR 含“满级”+ 60s 节流 → maxed_count）。

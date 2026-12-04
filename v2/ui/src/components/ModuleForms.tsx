@@ -263,7 +263,33 @@ export function MyLeagueRunSettings({
           }
         />
       </SettingRow>
-      <SettingRow title="只打关键比赛" desc="开赛后确认不是关键比赛就重启游戏，只刷关键场。">
+      {/* 原版顺序：停止条件紧跟难度，在“只打关键比赛”之前。 */}
+      <SettingRow title="打满场次后停止" desc="本次挂机累计场次，0 = 无限跑。">
+        <StopChips
+          value={ml.StopAfterMatches ?? 0}
+          label="打满场次后停止"
+          onChange={(v) =>
+            patch((c) => {
+              c.MyLeague = { ...(c.MyLeague ?? {}), StopAfterMatches: v };
+            })
+          }
+        />
+      </SettingRow>
+      <SettingRow title="打满关键场后停止" desc="本次挂机累计关键场次，0 = 无限跑。">
+        <StopChips
+          value={ml.StopAfterKeyMatches ?? 0}
+          label="打满关键场后停止"
+          onChange={(v) =>
+            patch((c) => {
+              c.MyLeague = {
+                ...(c.MyLeague ?? {}),
+                StopAfterKeyMatches: v,
+              };
+            })
+          }
+        />
+      </SettingRow>
+      <SettingRow title="只打关键比赛" desc="每跳过一场需重启游戏（约 1~2 分钟），连续 3 次失败自动停用。">
         <Toggle
           label="只打关键比赛"
           checked={ml.OnlyKeyMatches ?? false}
@@ -293,6 +319,12 @@ export function MyLeagueRunSettings({
           />
         </SettingRow>
       ) : null}
+      <div
+        className="mt-4 text-sm font-semibold"
+        style={{ color: "var(--text-primary)" }}
+      >
+        物品页自动购买
+      </div>
       <SettingRow title="购买经验加成" desc="开赛前自动购买经验加成道具。">
         <span className="flex items-center gap-2">
           <Toggle
@@ -356,31 +388,6 @@ export function MyLeagueRunSettings({
           />
         </span>
       </SettingRow>
-      <SettingRow title="打满场次后停止" desc="本次挂机累计场次，0 = 无限跑。">
-        <StopChips
-          value={ml.StopAfterMatches ?? 0}
-          label="打满场次后停止"
-          onChange={(v) =>
-            patch((c) => {
-              c.MyLeague = { ...(c.MyLeague ?? {}), StopAfterMatches: v };
-            })
-          }
-        />
-      </SettingRow>
-      <SettingRow title="打满关键场后停止" desc="本次挂机累计关键场次，0 = 无限跑。">
-        <StopChips
-          value={ml.StopAfterKeyMatches ?? 0}
-          label="打满关键场后停止"
-          onChange={(v) =>
-            patch((c) => {
-              c.MyLeague = {
-                ...(c.MyLeague ?? {}),
-                StopAfterKeyMatches: v,
-              };
-            })
-          }
-        />
-      </SettingRow>
     </div>
   );
 }
@@ -395,7 +402,8 @@ export function MyLeagueSwapSection({
 }) {
   const ml = draft.MyLeague ?? {};
   const every = ml.AutoSwapEveryMatches ?? 5;
-  const everyOptions = [...new Set([1, 3, 5, 10, 20, every])]
+  // 原版档位：每1/2/3/5/10场（无每20场）。
+  const everyOptions = [...new Set([1, 2, 3, 5, 10, every])]
     .sort((a, b) => a - b)
     .map((v) => ({ value: String(v), label: `每${v}场` }));
   return (
@@ -611,7 +619,11 @@ export function StudTrainSettings({
   const s = draft.StudTraining ?? {};
   return (
     <div>
-      <SettingRow title="培训门将种马" desc="培训时是否也培训门将种马。">
+      <SettingRow
+        title="培训门将种马"
+        desc="培训时是否也培训门将种马。"
+        warn="注意：开启「培训门将种马」后，筛选会保留全部位置（不再排除 GK）；游戏内无法单独设定只培训几个门将种马，请谨慎开启。"
+      >
         <Toggle
           label="培训门将种马"
           checked={s.TrainGoalkeepers ?? false}
@@ -625,28 +637,70 @@ export function StudTrainSettings({
           }
         />
       </SettingRow>
-      <SettingRow title="技能卡消耗" desc="每次训练消耗的技能卡张数；选「全部」则用完为止。">
-        <StringSelect
-          value={s.SkillCardAll ? "all" : String(s.SkillCardCount ?? 0)}
-          ariaLabel="技能卡消耗"
-          options={[
-            { value: "0", label: "0 张" },
-            { value: "1", label: "1 张" },
-            { value: "5", label: "5 张" },
-            { value: "10", label: "10 张" },
-            { value: "all", label: "全部" },
-          ]}
-          onChange={(v) =>
-            patch((c) => {
-              const all = v === "all";
-              c.StudTraining = {
-                ...(c.StudTraining ?? {}),
-                SkillCardAll: all,
-                SkillCardCount: all ? 0 : Number(v),
-              };
-            })
-          }
-        />
+      <SettingRow
+        title="技能卡消耗"
+        desc="每名球员执行一次随机技巧训练（消耗 1 张随机技巧卡）；0 = 只筛选不训练，「全部」= 训练筛选后的所有球员。"
+      >
+        <span className="flex items-center gap-2">
+          <StringSelect
+            value={
+              s.SkillCardAll
+                ? "all"
+                : ["0", "1", "5", "10"].includes(String(s.SkillCardCount ?? 0))
+                  ? String(s.SkillCardCount ?? 0)
+                  : "custom"
+            }
+            ariaLabel="技能卡消耗"
+            options={[
+              { value: "0", label: "0 张" },
+              { value: "1", label: "1 张" },
+              { value: "5", label: "5 张" },
+              { value: "10", label: "10 张" },
+              { value: "custom", label: "自定义" },
+              { value: "all", label: "全部" },
+            ]}
+            onChange={(v) => {
+              if (v === "custom") {
+                // 自定义：张数由旁边的数字框定，先落到 1 张。
+                patch((c) => {
+                  c.StudTraining = {
+                    ...(c.StudTraining ?? {}),
+                    SkillCardAll: false,
+                    SkillCardCount: 1,
+                  };
+                });
+                return;
+              }
+              patch((c) => {
+                const all = v === "all";
+                c.StudTraining = {
+                  ...(c.StudTraining ?? {}),
+                  SkillCardAll: all,
+                  SkillCardCount: all ? 0 : Number(v),
+                };
+              });
+            }}
+          />
+          {!s.SkillCardAll &&
+          !["0", "1", "5", "10"].includes(String(s.SkillCardCount ?? 0)) ? (
+            <NumberField
+              value={s.SkillCardCount ?? 1}
+              ariaLabel="技能卡自定义张数"
+              min={0}
+              max={99}
+              suffix="张"
+              onChange={(v) =>
+                patch((c) => {
+                  c.StudTraining = {
+                    ...(c.StudTraining ?? {}),
+                    SkillCardAll: false,
+                    SkillCardCount: v,
+                  };
+                })
+              }
+            />
+          ) : null}
+        </span>
       </SettingRow>
     </div>
   );
@@ -723,12 +777,10 @@ export const ModuleForm = memo(function ModuleForm({
  * 首次确定键 5 秒倒计时禁用，之后直接确认；“首次已读”放前端本地状态。
  */
 export function StartConfirmDialog({
-  moduleName,
   firstTime,
   onConfirm,
   onClose,
 }: {
-  moduleName: string;
   firstTime: boolean;
   onConfirm: () => void;
   onClose: () => void;
@@ -752,12 +804,13 @@ export function StartConfirmDialog({
       onClose={onClose}
     >
       <div className="flex flex-col gap-2">
+        <p className="font-semibold">开始前请确认两件事：</p>
         <p>
-          即将开始「{moduleName}」。开始后虚拟手柄将接管游戏输入，真实手柄会被暂时让路。
+          ① 挂机期间物理手柄将被接管——默认开启物理手柄接管：挂机启动后会自动禁用真实手柄直至停止挂机，避免双柄冲突；如需随时使用真实手柄，可在「设置 → 手柄与输入」关闭接管。
         </p>
         <p>
-          请确认游戏为窗口化 1280×720（720p）运行，并已关闭系统
-          HDR，否则识别可能偏移或变慢。
+          ② 游戏最好以 720p 窗口模式运行——无边框窗口 1280×720
+          最稳定；独占全屏下挂机无法窗口化且定位易失效。
         </p>
         {firstTime ? (
           <p style={{ color: "var(--text-muted)" }}>

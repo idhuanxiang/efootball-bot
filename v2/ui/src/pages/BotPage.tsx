@@ -82,12 +82,22 @@ const FALLBACK_MODULES: BotModule[] = [
   },
 ];
 
+/** 运行时长 hh:mm:ss（与 RunBar 同款口径）。 */
+function formatElapsedMs(ms: number): string {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  const h = String(Math.floor(sec / 3600)).padStart(2, "0");
+  const m = String(Math.floor((sec % 3600) / 60)).padStart(2, "0");
+  const ss = String(sec % 60).padStart(2, "0");
+  return `${h}:${m}:${ss}`;
+}
+
 /** C3：后端目前恒填 0 的字段按未知显示为 —，不要显示成真实 0。 */
 function unknownNum(v: number | undefined): string {
   return typeof v === "number" && v > 0 ? String(v) : "—";
 }
 
 const START_CONFIRMED_KEY = "efootball-bot.start-confirmed";
+const RAIL_WIDTH_KEY = "efootball-bot.rail-width";
 
 type LeftId = "prematch" | "intl" | "intlweekly" | "intlladder" | "stud";
 
@@ -130,15 +140,16 @@ const MODULE_META: Record<
     desc: "批量签下 0GP 种马（按价格升序取前两张，第 1 张留给门将）",
     bullets: [
       "购买：按价格升序取前两张，第 1 张留给门将",
-      "培训：筛选门将、未完成培育、评价不是最低的球员",
+      "培训：筛掉门将、未完成培育、评价不是最低的球员",
       "开始前请先回到游戏主菜单，全程自动模拟手柄操作",
     ],
   },
   intlstudtrain: {
     title: "种马球员培训（培训）",
-    desc: "对筛选出的种马做技巧训练，练满自动换下一名",
+    desc: "筛选待培训球员并自动消耗随机技巧训练道具",
     bullets: [
-      "培训：筛选门将、未完成培育、评价不是最低的球员",
+      "购买：按价格升序取前两张，第 1 张留给门将",
+      "培训：筛掉门将、未完成培育、评价不是最低的球员",
       "开始前请先回到游戏主菜单，全程自动模拟手柄操作",
     ],
   },
@@ -172,6 +183,12 @@ function BotRailLog({ tall }: { tall?: boolean }) {
   const [copyMsg, setCopyMsg] = useState<string | null>(null);
   const fpRef = useRef<string | null>(null);
   const clearedKeysRef = useRef<Set<string>>(new Set());
+  // 回到最新：用户往上翻后不再自动跟随，新日志到时记未读数并浮出按钮。
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const atBottomRef = useRef(true);
+  const prevVisibleRef = useRef(0);
+  const [atBottom, setAtBottom] = useState(true);
+  const [unread, setUnread] = useState(0);
 
   const load = useCallback(async () => {
     try {
@@ -206,6 +223,35 @@ function BotRailLog({ tall }: { tall?: boolean }) {
       return true;
     });
   }, [logs, filter, query, onlyAbnormal]);
+
+  const scrollToLatest = useCallback(() => {
+    const el = listRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight });
+    atBottomRef.current = true;
+    setAtBottom(true);
+    setUnread(0);
+  }, []);
+
+  const onScroll = useCallback(() => {
+    const el = listRef.current;
+    if (!el) return;
+    const bottom = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+    atBottomRef.current = bottom;
+    setAtBottom(bottom);
+    if (bottom) setUnread(0);
+  }, []);
+
+  // 新日志到时：在底部就跟随滚动；已上翻则只记未读数。
+  useEffect(() => {
+    if (atBottomRef.current) {
+      setUnread(0);
+      listRef.current?.scrollTo({ top: listRef.current.scrollHeight });
+    } else {
+      setUnread((u) => u + Math.max(0, visible.length - prevVisibleRef.current));
+    }
+    prevVisibleRef.current = visible.length;
+  }, [visible.length]);
 
   const onCopy = () => {
     const text = visible
@@ -277,27 +323,55 @@ function BotRailLog({ tall }: { tall?: boolean }) {
           只看异常
         </label>
       </div>
-      <div
-        className={`mt-2 overflow-y-auto rounded-xl p-3 font-mono text-[13px] leading-6 ${tall ? "max-h-[62vh]" : "max-h-[38vh]"}`}
-        style={{
-          background: "var(--side-left)",
-          border: "1px solid var(--border)",
-        }}
-      >
-        {visible.length === 0 ? (
-          <p style={{ color: "var(--text-muted)" }}>暂无日志</p>
-        ) : (
-          visible.map((e, i) => (
-            <div
-              key={`${e.ts}|${e.level}|${e.message}#${i}`}
-              className="whitespace-pre-wrap break-words"
-            >
-              <span style={{ color: "var(--text-muted)" }}>{e.ts}</span>{" "}
-              <span style={{ color: levelColor(e.level) }}>[{e.level}]</span>{" "}
-              <span>{e.message}</span>
-            </div>
-          ))
-        )}
+      <div className="relative mt-2">
+        <div
+          ref={listRef}
+          onScroll={onScroll}
+          className={`overflow-y-auto rounded-xl p-3 font-mono text-[13px] leading-6 ${tall ? "max-h-[62vh]" : "max-h-[38vh]"}`}
+          style={{
+            background: "var(--side-left)",
+            border: "1px solid var(--border)",
+          }}
+        >
+          {visible.length === 0 ? (
+            <p style={{ color: "var(--text-muted)" }}>暂无日志</p>
+          ) : (
+            visible.map((e, i) => (
+              <div
+                key={`${e.ts}|${e.level}|${e.message}#${i}`}
+                className="whitespace-pre-wrap break-words"
+                title="双击复制这一行"
+                onDoubleClick={() => {
+                  const text = `${e.ts} [${e.level}] ${e.message}`;
+                  void navigator.clipboard
+                    .writeText(text)
+                    .then(() => setCopyMsg("已复制该行日志"))
+                    .catch(() =>
+                      setCopyMsg("复制失败：浏览器未授予剪贴板权限"),
+                    );
+                }}
+              >
+                <span style={{ color: "var(--text-muted)" }}>{e.ts}</span>{" "}
+                <span style={{ color: levelColor(e.level) }}>[{e.level}]</span>{" "}
+                <span>{e.message}</span>
+              </div>
+            ))
+          )}
+        </div>
+        {!atBottom ? (
+          <button
+            type="button"
+            onClick={scrollToLatest}
+            className="absolute bottom-2 right-2 rounded-full px-3 py-1 text-xs font-medium"
+            style={{
+              background: "var(--accent)",
+              color: "var(--on-accent)",
+              border: "1px solid var(--border)",
+            }}
+          >
+            ↓ 回到最新{unread > 0 ? `（${unread} 条新日志）` : ""}
+          </button>
+        ) : null}
       </div>
       {copyMsg ? (
         <p className="mt-2 text-xs" style={{ color: "var(--text-secondary)" }}>
@@ -549,6 +623,48 @@ export default function BotPage({
 
   const running = status?.running === true;
   const paused = status?.paused === true;
+  // 运行时长本地 1s 滴答（started_at_ms 不变时共享态不触发重渲染，时长会冻住）。
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!status?.running) return;
+    const t = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, [status?.running]);
+  // 右栏宽（拖动调宽，落本地记忆）与折叠态。
+  const [railWidth, setRailWidth] = useState(() => {
+    try {
+      const v = Number(localStorage.getItem(RAIL_WIDTH_KEY));
+      return Number.isFinite(v) && v >= 280 && v <= 520 ? v : 340;
+    } catch {
+      return 340;
+    }
+  });
+  const railWidthRef = useRef(railWidth);
+  const [railCollapsed, setRailCollapsed] = useState(false);
+  const onRailDragStart = useCallback(
+    (e: React.PointerEvent) => {
+      e.preventDefault();
+      const startX = e.clientX;
+      const startW = railWidthRef.current;
+      const onMove = (ev: PointerEvent) => {
+        const w = Math.min(520, Math.max(280, startW + (startX - ev.clientX)));
+        railWidthRef.current = w;
+        setRailWidth(w);
+      };
+      const onUp = () => {
+        document.removeEventListener("pointermove", onMove);
+        document.removeEventListener("pointerup", onUp);
+        try {
+          localStorage.setItem(RAIL_WIDTH_KEY, String(railWidthRef.current));
+        } catch {
+          /* 记忆写失败不影响本次宽度 */
+        }
+      };
+      document.addEventListener("pointermove", onMove);
+      document.addEventListener("pointerup", onUp);
+    },
+    [],
+  );
   const hotkeySpec = config?.Hotkey
     ? hotkeySpecDisplay(
         config.Hotkey.VirtualKey ?? 0x54,
@@ -611,68 +727,79 @@ export default function BotPage({
     </div>
   );
 
-  const statsBlock = status ? (
-    <div>
-      <div className="grid grid-cols-3 gap-3 text-center">
-        <div>
-          <div className="text-xl font-bold">{status.matches_done}</div>
-          <div className="text-xs" style={{ color: "var(--text-secondary)" }}>场次</div>
+  // H6：统计按当前模块分档（原版右栏统计 2×2）：
+  // 联赛/种马 = 完成场次/关键比赛/球员满级/运行时长；
+  // 周活动 = 完成场次/运行时长；
+  // 天梯 = 完成场次/运行时长/当前组别/实力评分（组别/评分读不到时整格隐藏）。
+  // 未开始过（未运行且 0 场）整块不显示；“已跳过”不常驻。
+  const statsBlock = (() => {
+    if (!status) return <Muted>{error ?? statusError ?? "读取中…"}</Muted>;
+    const started =
+      status.running || status.paused || status.matches_done > 0;
+    if (!started) return <Muted>尚未开始挂机，统计会在开始后出现。</Muted>;
+    const elapsedText =
+      status.running && status.started_at_ms
+        ? formatElapsedMs(now - status.started_at_ms)
+        : "—";
+    const cells: { label: string; value: string }[] = [
+      { label: "完成场次", value: String(status.matches_done) },
+    ];
+    if (selected === "intl" || selected === "stud") {
+      cells.push({ label: "关键比赛", value: String(status.key_matches) });
+      cells.push({ label: "球员满级", value: unknownNum(status.maxed_count) });
+    }
+    cells.push({ label: "运行时长", value: elapsedText });
+    if (selected === "intlladder") {
+      if (status.division && status.division > 0)
+        cells.push({ label: "当前组别", value: String(status.division) });
+      if (status.rating && status.rating > 0)
+        cells.push({ label: "实力评分", value: String(status.rating) });
+    }
+    return (
+      <div>
+        <div className="grid grid-cols-2 gap-3 text-center">
+          {cells.map((c) => (
+            <div key={c.label}>
+              <div className="text-xl font-bold tabular-nums">{c.value}</div>
+              <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                {c.label}
+              </div>
+            </div>
+          ))}
         </div>
-        <div>
-          <div className="text-xl font-bold">{status.key_matches}</div>
-          <div className="text-xs" style={{ color: "var(--text-secondary)" }}>关键场</div>
-        </div>
-        <div>
-          <div className="text-xl font-bold">{status.skipped_matches}</div>
-          <div className="text-xs" style={{ color: "var(--text-secondary)" }}>已跳过</div>
-        </div>
-        <div>
-          <div className="text-xl font-bold">{unknownNum(status.maxed_count)}</div>
-          <div className="text-xs" style={{ color: "var(--text-secondary)" }}>满级球员</div>
-        </div>
-        <div>
-          <div className="text-xl font-bold">{unknownNum(status.division)}</div>
-          <div className="text-xs" style={{ color: "var(--text-secondary)" }}>天梯组别</div>
-        </div>
-        <div>
-          <div className="text-xl font-bold">{unknownNum(status.rating)}</div>
-          <div className="text-xs" style={{ color: "var(--text-secondary)" }}>实力评分</div>
+        <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
+          状态：
+          {status.paused ? "已暂停" : status.running ? "运行中" : "已停止"}
+          {status.active_scenario ? ` · 当前场景 ${status.active_scenario}` : ""}
+        </p>
+        {status.last_action && (
+          <p className="mt-1 text-sm" style={{ color: "var(--text-secondary)" }}>
+            最近动作：{formatLastAction(status.last_action)}
+          </p>
+        )}
+        {status.last_error && (
+          <p className="mt-1 text-sm" style={{ color: "var(--danger)" }}>
+            最近错误：{status.last_error}
+          </p>
+        )}
+        {status.warnings && status.warnings.length > 0 ? (
+          <p className="mt-1 text-sm" style={{ color: "var(--warn)" }}>
+            {status.warnings.join("；")}
+          </p>
+        ) : null}
+        {/* 热键只在会话启动时注册，初始态与停机时后端 hotkey_available
+            恒为 false——停止态显示此提示属于误报。只在运行中才提示。 */}
+        {status.running && status.hotkey_available === false && (
+          <p className="mt-1 text-sm" style={{ color: "var(--warn)" }}>
+            全局热键不可用（Ctrl+T），请用界面按钮控制
+          </p>
+        )}
+        <div className="mt-3 flex flex-wrap gap-2">
+          <HotkeyChip config={config} />
         </div>
       </div>
-      <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
-        状态：
-        {status.paused ? "已暂停" : status.running ? "运行中" : "已停止"}
-        {status.active_scenario ? ` · 当前场景 ${status.active_scenario}` : ""}
-      </p>
-      {status.last_action && (
-        <p className="mt-1 text-sm" style={{ color: "var(--text-secondary)" }}>
-          最近动作：{formatLastAction(status.last_action)}
-        </p>
-      )}
-      {status.last_error && (
-        <p className="mt-1 text-sm" style={{ color: "var(--danger)" }}>
-          最近错误：{status.last_error}
-        </p>
-      )}
-      {status.warnings && status.warnings.length > 0 ? (
-        <p className="mt-1 text-sm" style={{ color: "var(--warn)" }}>
-          {status.warnings.join("；")}
-        </p>
-      ) : null}
-      {/* 热键只在会话启动时注册，初始态与停机时后端 hotkey_available
-          恒为 false——停止态显示此提示属于误报。只在运行中才提示。 */}
-      {status.running && status.hotkey_available === false && (
-        <p className="mt-1 text-sm" style={{ color: "var(--warn)" }}>
-          全局热键不可用（Ctrl+T），请用界面按钮控制
-        </p>
-      )}
-      <div className="mt-3 flex flex-wrap gap-2">
-        <HotkeyChip config={config} />
-      </div>
-    </div>
-  ) : (
-    <Muted>{error ?? statusError ?? "读取中…"}</Muted>
-  );
+    );
+  })();
 
   return (
     <PageContainer>
@@ -795,9 +922,9 @@ export default function BotPage({
                   {paused ? (
                     <GhostButton
                       disabled={busy !== null}
-                      onClick={() => void run("resume", botResume, "恢复")}
+                      onClick={() => void run("resume", botResume, "继续")}
                     >
-                      恢复（{hotkeySpec}）
+                      继续（{hotkeySpec}）
                     </GhostButton>
                   ) : (
                     <GhostButton
@@ -927,7 +1054,9 @@ export default function BotPage({
               <Card>
                 <SectionTitle>
                   {selected === "stud"
-                    ? "买入设置"
+                    ? studTab === "buy"
+                      ? "买入设置"
+                      : "培训设置"
                     : "运行设置"}
                 </SectionTitle>
                 {configError ? (
@@ -970,14 +1099,24 @@ export default function BotPage({
                         <span>· 达到设定场次（本次挂机累计）自动停止并还原窗口；0 = 一直挂机，自定义请输入正整数</span>
                       </div>
                     ) : null}
+                    {selected === "stud" && studTab === "train" ? (
+                      <div
+                        className="mt-3 flex flex-col gap-1 text-sm"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        <span>· 最佳位置：除 GK 外 12 类全选（开启培训门将时跳过这一步）</span>
+                        <span>· 培育 = 未完成培育；球员评价 = 最后一档（一颗星，OCR 读不出时走固定 ↓×4）</span>
+                        <span>· 筛选完成后逐名进入技巧训练：随机道具 → 执行训练课 → 记录技巧名，结束输出消耗与收获汇总</span>
+                      </div>
+                    ) : null}
                     {selected === "stud" && studTab === "buy" ? (
                       <div
                         className="mt-3 flex flex-col gap-1 text-sm"
                         style={{ color: "var(--text-secondary)" }}
                       >
-                        <span>两类可分别设置、可同时购买（0 = 不买）。每买 1 个都会重新归页并按「价格升序」选人；门将取第 1 张，非门将取第 2 张。</span>
+                        <span>两类可分别设置、可同时购买（0 = 不买）。每买 1 个都会重新归顶并按「价格升序」选人；门将取第 1 张，非门将取第 2 张。</span>
                         <span>· 购买预算按 0GP 设计：付款弹窗会自动上移焦点再确认，不会碰到取消</span>
-                        <span>· 列表没有可买球员时会停在普通球员页并写日志，满页时自动停止</span>
+                        <span>· 列表没有可买球员时会停在普通球员页并写日志，请及时手动停止</span>
                       </div>
                     ) : null}
                   </div>
@@ -1038,9 +1177,33 @@ export default function BotPage({
           )}
         </div>
 
-        {/* 右栏：全部 / 画面 / 统计 / 日志 */}
-        <aside className="w-full shrink-0 lg:w-[340px]">
+        {/* 右栏：全部 / 画面 / 统计 / 日志——左侧边缘拖动调宽（280~520px，
+            落本地记忆），右上角收起按钮可折叠成窄条再展开。 */}
+        <aside
+          className="relative w-full shrink-0"
+          style={{ width: railCollapsed ? 44 : railWidth }}
+        >
+          {railCollapsed ? (
+            <Card className="flex flex-col items-center p-2">
+              <button
+                type="button"
+                onClick={() => setRailCollapsed(false)}
+                aria-label="展开右栏"
+                title="展开右栏"
+                className="rounded-lg px-2 py-2 text-sm outline-none"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                ‹
+              </button>
+            </Card>
+          ) : (
           <Card className="p-4">
+            <div
+              className="absolute -left-1 top-0 hidden h-full w-2 cursor-ew-resize lg:block"
+              onPointerDown={onRailDragStart}
+              title="拖动调整右栏宽度"
+            />
+            <div className="flex items-center justify-between gap-2">
             <div
               className="flex gap-1 rounded-full p-1"
               style={{
@@ -1073,28 +1236,39 @@ export default function BotPage({
                 );
               })}
             </div>
+            <button
+              type="button"
+              onClick={() => setRailCollapsed(true)}
+              aria-label="收起右栏"
+              title="收起右栏"
+              className="shrink-0 rounded-lg px-2 py-1.5 text-sm outline-none"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              ›
+            </button>
+            </div>
             <div className="mt-3 flex flex-col gap-4">
               {(railTab === "all" || railTab === "preview") && previewBlock}
+              {railTab === "all" || railTab === "stats" ? (
+                <div>
+                  <div className="mb-2 text-sm font-semibold">统计</div>
+                  {statsBlock}
+                </div>
+              ) : null}
               {railTab === "all" || railTab === "log" ? (
                 <div>
                   <div className="mb-2 text-sm font-semibold">运行日志</div>
                   <BotRailLog tall={railTab === "log"} />
                 </div>
               ) : null}
-              {railTab === "stats" ? (
-                <div>
-                  <div className="mb-2 text-sm font-semibold">统计</div>
-                  {statsBlock}
-                </div>
-              ) : null}
             </div>
           </Card>
+          )}
         </aside>
       </div>
 
       {showConfirm && selectedModule ? (
         <StartConfirmDialog
-          moduleName={selectedModule.display_name}
           firstTime={firstTime}
           onConfirm={confirmStart}
           onClose={() => setShowConfirm(false)}

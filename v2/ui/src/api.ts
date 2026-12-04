@@ -88,6 +88,8 @@ export interface PreviewFrameDto {
   height: number;
   black: boolean;
   at: string;
+  /** 引擎最近一次分类出的游戏画面中文名（H5 预览芯片；未分类过为 null）。 */
+  screen?: string | null;
 }
 
 /** G29 LAN 监控服务状态。 */

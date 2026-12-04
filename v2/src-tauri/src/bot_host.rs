@@ -369,6 +369,8 @@ pub struct PreviewFrameDto {
     pub black: bool,
     /// 帧时间戳（RFC3339）。
     pub at: String,
+    /// 引擎最近一次分类出的游戏画面中文名（H5 预览芯片；未分类过为 None）。
+    pub screen: Option<String>,
 }
 
 /// G29：`lan_status` 的返回值。
@@ -859,6 +861,8 @@ pub(crate) struct HostState {
     key_matches: u32,
     skipped_matches: u32,
     active_scenario: Option<String>,
+    /// H5：引擎最近一次分类出的游戏画面中文名（worker 每拍写回）。
+    last_screen: Option<String>,
     paused: bool,
     engine_stopped: bool,
     /// G15/G23：满级检出数、AI 天梯组别与评分的缓存（worker 每拍写回，
@@ -906,6 +910,7 @@ impl Default for HostState {
             key_matches: 0,
             skipped_matches: 0,
             active_scenario: None,
+            last_screen: None,
             paused: false,
             engine_stopped: false,
             maxed_count: 0,
@@ -1839,6 +1844,7 @@ impl BotHost {
     /// G30：预览帧（帧环里的最新 1 帧 PNG，base64）。无帧时返回 Err，
     /// 不返回旧帧/空白图。
     pub fn preview_frame(&self) -> Result<PreviewFrameDto, String> {
+        let screen = lock(&self.state).last_screen.clone();
         let frame = self.frame_ring.lock().ok().and_then(|g| g.clone());
         match frame {
             Some(f) => Ok(PreviewFrameDto {
@@ -1847,6 +1853,7 @@ impl BotHost {
                 height: f.height,
                 black: f.black,
                 at: chrono::DateTime::<chrono::Utc>::from(f.at).to_rfc3339(),
+                screen,
             }),
             None => Err("暂无预览帧（挂机未启动或尚未收到第一帧）".to_string()),
         }
@@ -2810,6 +2817,7 @@ fn worker_loop_degraded(deps: LoopDeps, reason: String) {
                     // `BotStatus.division` 恒为 0。
                     e.division_number(),
                     e.rating(),
+                    e.last_page_label().to_string(),
                 );
                 let dump = e.take_failure_dump_request();
                 (outcome, stopped, counters, dump)
@@ -2826,6 +2834,7 @@ fn worker_loop_degraded(deps: LoopDeps, reason: String) {
                 st.active_scenario = counters.5.clone();
                 st.division = counters.6 as i32; // O1: counters.6 已是数值版组别
                 st.rating = counters.7 as i32;
+                st.last_screen = Some(counters.8.clone());
                 st.engine_stopped = stopped;
             }
             apply_side_channel(&mut lock(&state), &outcome);
