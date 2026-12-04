@@ -35,6 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use v2_bot::match_brain::PageKind;
 use v2_vision::{Detect, Word, YOLO_CLASSES};
 
@@ -543,6 +544,263 @@ pub fn save_latest_frame(
     Some(path)
 }
 
+// ---------------------------------------------------------------------------
+// 样本列表（B6 `list_samples`）：扫描磁盘样本目录，返回元数据
+// ---------------------------------------------------------------------------
+
+/// 一条磁盘样本的元数据（只读元数据，不读图片字节）。
+#[derive(Debug, Clone, Serialize)]
+pub struct SampleItem {
+    /// 绝对路径（前端“定位文件”用）。
+    pub path: String,
+    /// 相对 data 目录的路径（如 `captures/20261205/120000.png`）。
+    pub rel_path: String,
+    /// 文件名。
+    pub name: String,
+    /// 来源目录：`manual`（captures/）或 `suspicious`。
+    pub source: String,
+    /// 采样 kind（meta.kind；无 meta 时从文件名推断）。
+    pub kind: String,
+    /// 采样时间 `YYYY-MM-DD HH:MM:SS`（meta.at；无 meta 时从文件名/修改时间推断）。
+    pub at: String,
+    pub width: u32,
+    pub height: u32,
+    pub black: bool,
+    pub detail: String,
+    /// YOLO 标注结论（meta.labels.verdict：clean/review/none/dropped；无标注为 `None`）。
+    pub labels_verdict: Option<String>,
+    pub labels_clean: u32,
+    pub labels_review: u32,
+    /// 同 stem 的 YOLO `.txt` 是否存在（clean 集）。
+    pub has_txt: bool,
+}
+
+/// `list_samples` 的返回：最新在前的本页 + 命中总数（分页/截断时用）。
+#[derive(Debug, Clone, Serialize)]
+pub struct SampleList {
+    pub items: Vec<SampleItem>,
+    pub total: usize,
+}
+
+/// `list_samples` 的过滤参数（空串 = 不过滤）。
+#[derive(Debug, Clone, Default)]
+pub struct SampleFilter {
+    /// 来源：`manual` / `suspicious` / 空 = 全部。
+    pub source: String,
+    /// kind：如 `stale` / `manual` / 空 = 全部。
+    pub kind: String,
+    /// 日期 `yyyyMMdd` / 空 = 全部（可疑帧按 meta.at 或修改时间归属）。
+    pub date: String,
+    /// 返回上限（1..=1000，默认 100）。
+    pub limit: usize,
+}
+
+fn meta_string(meta: &serde_json::Value, key: &str) -> String {
+    meta.get(key)
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn meta_u32(meta: &serde_json::Value, key: &str) -> u32 {
+    meta.get(key).and_then(|v| v.as_u64()).unwrap_or(0) as u32
+}
+
+fn meta_bool(meta: &serde_json::Value, key: &str) -> bool {
+    meta.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+fn mtime_string(path: &Path) -> String {
+    let mtime = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    chrono::DateTime::<chrono::Local>::from(mtime)
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string()
+}
+
+/// 由一条 PNG 路径拼一条 `SampleItem`；meta 损坏/缺失时按无 meta 处理，
+/// 不丢整条记录。`date_dir` 为手动采样所在的日期目录名（`yyyyMMdd`），
+/// 可疑帧传空串。
+fn sample_item_from_path(data_dir: &Path, path: &Path, source: &str, date_dir: &str) -> SampleItem {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stem = path
+        .file_stem()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let rel_path = path
+        .strip_prefix(data_dir)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| name.clone());
+    let meta_path = path.with_extension("meta.json");
+    let meta: Option<serde_json::Value> = std::fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok());
+
+    // kind：meta 优先；无 meta 时手动采样即 `manual`，可疑帧从
+    // `HHMMSS-<kind>.png` 的横杠后半段取。
+    let kind = match &meta {
+        Some(m) => {
+            let k = meta_string(m, "kind");
+            if !k.is_empty() {
+                k
+            } else if source == "manual" {
+                "manual".to_string()
+            } else {
+                stem.split_once('-')
+                    .map(|(_, k)| k.to_string())
+                    .unwrap_or_default()
+            }
+        }
+        None => {
+            if source == "manual" {
+                "manual".to_string()
+            } else {
+                stem.split_once('-')
+                    .map(|(_, k)| k.to_string())
+                    .unwrap_or_default()
+            }
+        }
+    };
+    // at：meta 优先；无 meta 时手动采样由日期目录 + 文件名拼出，
+    // 可疑帧用文件修改时间。
+    let at = match &meta {
+        Some(m) => {
+            let a = meta_string(m, "at");
+            if !a.is_empty() {
+                a
+            } else {
+                mtime_string(path)
+            }
+        }
+        None => {
+            if source == "manual"
+                && date_dir.len() == 8
+                && stem.len() >= 6
+                && stem[..6].chars().all(|c| c.is_ascii_digit())
+            {
+                format!(
+                    "{}-{}-{} {}:{}:{}",
+                    &date_dir[..4],
+                    &date_dir[4..6],
+                    &date_dir[6..8],
+                    &stem[..2],
+                    &stem[2..4],
+                    &stem[4..6],
+                )
+            } else {
+                mtime_string(path)
+            }
+        }
+    };
+    let (labels_verdict, labels_clean, labels_review) = match &meta {
+        Some(m) => match m.get("labels") {
+            Some(l) => (
+                l.get("verdict")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                meta_u32(l, "clean"),
+                meta_u32(l, "review"),
+            ),
+            None => (None, 0, 0),
+        },
+        None => (None, 0, 0),
+    };
+    SampleItem {
+        path: path.to_string_lossy().into_owned(),
+        rel_path,
+        name,
+        source: source.to_string(),
+        kind,
+        at,
+        width: meta.as_ref().map(|m| meta_u32(m, "width")).unwrap_or(0),
+        height: meta.as_ref().map(|m| meta_u32(m, "height")).unwrap_or(0),
+        black: meta
+            .as_ref()
+            .map(|m| meta_bool(m, "black"))
+            .unwrap_or(false),
+        detail: meta
+            .as_ref()
+            .map(|m| meta_string(m, "detail"))
+            .unwrap_or_default(),
+        labels_verdict,
+        labels_clean,
+        labels_review,
+        has_txt: path.with_extension("txt").exists(),
+    }
+}
+
+fn is_png(path: &Path) -> bool {
+    path.extension()
+        .map(|e| e.eq_ignore_ascii_case("png"))
+        .unwrap_or(false)
+}
+
+/// 扫描 `data/captures/<日期>/` 与 `data/suspicious/`，返回元数据列表
+///（最新在前；只读目录与 `.meta.json`，不读图片字节；单个文件损坏
+/// 不影响整表——坏 meta 按无 meta 处理，坏目录直接跳过）。
+pub fn list_samples(data_dir: &Path, filter: &SampleFilter) -> Vec<SampleItem> {
+    let mut out: Vec<SampleItem> = Vec::new();
+    let want_source = |s: &str| filter.source.is_empty() || filter.source == s;
+    let want_kind = |k: &str| filter.kind.is_empty() || filter.kind == k;
+    let want_date = |at: &str| {
+        filter.date.is_empty()
+            || at.get(..10).map(|d| d.replace('-', "")).as_deref() == Some(filter.date.as_str())
+    };
+
+    // 手动采样：captures/<yyyyMMdd>/*.png（日期目录不符直接跳过整目录）。
+    if want_source("manual") {
+        let caps = data_dir.join("captures");
+        if let Ok(rd) = std::fs::read_dir(&caps) {
+            for entry in rd.flatten() {
+                let dir = entry.path();
+                if !dir.is_dir() {
+                    continue;
+                }
+                let date_dir = entry.file_name().to_string_lossy().into_owned();
+                if !filter.date.is_empty() && date_dir != filter.date {
+                    continue;
+                }
+                if let Ok(files) = std::fs::read_dir(&dir) {
+                    for f in files.flatten() {
+                        let p = f.path();
+                        if !is_png(&p) {
+                            continue;
+                        }
+                        let item = sample_item_from_path(data_dir, &p, "manual", &date_dir);
+                        if want_kind(&item.kind) && want_date(&item.at) {
+                            out.push(item);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 可疑帧：suspicious/*.png（日期过滤按 at 归属）。
+    if want_source("suspicious") {
+        let sus = data_dir.join("suspicious");
+        if let Ok(rd) = std::fs::read_dir(&sus) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if !is_png(&p) {
+                    continue;
+                }
+                let item = sample_item_from_path(data_dir, &p, "suspicious", "");
+                if want_kind(&item.kind) && want_date(&item.at) {
+                    out.push(item);
+                }
+            }
+        }
+    }
+    // 最新在前（at 是 `YYYY-MM-DD HH:MM:SS`，字典序即时间序）；
+    // 同一秒内按路径倒序（后写的文件名通常更大）。
+    out.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| b.path.cmp(&a.path)));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,6 +857,110 @@ mod tests {
                 chrono::Local::now().format("%Y%m%d")
             ))
             .exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn list_samples_scans_both_dirs_and_filters() {
+        let dir = std::env::temp_dir().join(format!("v2-sample-list-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let caps = dir.join("captures").join("20261205");
+        let caps_old = dir.join("captures").join("20261204");
+        let sus = dir.join("suspicious");
+        for d in [&caps, &caps_old, &sus] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let png = b"\x89PNG\r\n\x1a\n";
+        let write_meta = |p: &Path, meta: &str| {
+            std::fs::write(p, png).unwrap();
+            std::fs::write(p.with_extension("meta.json"), meta).unwrap();
+        };
+        // 手动：12-05 两条（一条带标注结论 + .txt，一条无 meta），12-04 一条。
+        write_meta(
+            &caps.join("120000.png"),
+            r#"{"at":"2026-12-05 12:00:00","kind":"manual","width":1280,"height":720,"black":false,"detail":"手动采样","labels":{"verdict":"clean","clean":3,"review":1,"rejected":0,"needs_review":false,"ocr_hard":[]}}"#,
+        );
+        std::fs::write(caps.join("120000.txt"), "0 0.5 0.5 0.1 0.1\n").unwrap();
+        std::fs::write(caps.join("120100.png"), png).unwrap();
+        write_meta(
+            &caps_old.join("235959.png"),
+            r#"{"at":"2026-12-04 23:59:59","kind":"manual","width":1280,"height":720,"black":false,"detail":"手动采样"}"#,
+        );
+        // 可疑：stale 一条（带 meta），error 一条（无 meta，kind 从文件名取）。
+        write_meta(
+            &sus.join("120200-stale.png"),
+            r#"{"at":"2026-12-05 12:02:00","kind":"stale","width":1280,"height":720,"black":false,"detail":"陈旧帧"}"#,
+        );
+        std::fs::write(sus.join("120300-error.png"), png).unwrap();
+        // 非 png 文件不应进表。
+        std::fs::write(sus.join("20261205-prompt.md"), "- x\n").unwrap();
+
+        let all = list_samples(&dir, &SampleFilter::default());
+        assert_eq!(all.len(), 5, "3 条手动 + 2 条可疑");
+        // 最新在前（at 字典序即时间序）。
+        assert!(
+            all.windows(2).all(|w| w[0].at >= w[1].at),
+            "应按 at 倒序：{:?}",
+            all.iter().map(|i| &i.at).collect::<Vec<_>>()
+        );
+        let by_name = |n: &str| all.iter().find(|i| i.name == n).unwrap();
+        let m = by_name("120000.png");
+        assert_eq!(m.source, "manual");
+        assert_eq!(m.kind, "manual");
+        assert_eq!(m.at, "2026-12-05 12:00:00");
+        assert_eq!(m.width, 1280);
+        assert_eq!(m.labels_verdict.as_deref(), Some("clean"));
+        assert_eq!(m.labels_clean, 3);
+        assert_eq!(m.labels_review, 1);
+        assert!(m.has_txt);
+        assert_eq!(m.rel_path, "captures/20261205/120000.png");
+        // 无 meta 的手动帧：at 由日期目录 + 文件名拼出。
+        assert_eq!(by_name("120100.png").at, "2026-12-05 12:01:00");
+        assert_eq!(by_name("120100.png").labels_verdict, None);
+        assert!(!by_name("120100.png").has_txt);
+        // 无 meta 的可疑帧：kind 从文件名取。
+        assert_eq!(by_name("120300-error.png").kind, "error");
+        assert_eq!(by_name("120300-error.png").source, "suspicious");
+
+        // 过滤：来源 / kind / 日期。
+        let manual = list_samples(
+            &dir,
+            &SampleFilter {
+                source: "manual".to_string(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(manual.len(), 3);
+        let stale = list_samples(
+            &dir,
+            &SampleFilter {
+                kind: "stale".to_string(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(stale.len(), 1);
+        let day5 = list_samples(
+            &dir,
+            &SampleFilter {
+                date: "20261205".to_string(),
+                ..Default::default()
+            },
+        );
+        // 12-05：手动 2 条 + 可疑 stale 1 条；无 meta 的 error 帧按本地
+        // 修改时间归属（时区不同结果不同），不断言它，只断言不含 12-04 的。
+        for n in ["120000.png", "120100.png", "120200-stale.png"] {
+            assert!(day5.iter().any(|i| i.name == n), "12-05 应含 {n}");
+        }
+        assert!(day5.iter().all(|i| i.name != "235959.png"));
+        let day4 = list_samples(
+            &dir,
+            &SampleFilter {
+                date: "20261204".to_string(),
+                ..Default::default()
+            },
+        );
+        assert!(day4.iter().any(|i| i.name == "235959.png"));
+        assert!(day4.iter().all(|i| i.name != "120000.png"));
         std::fs::remove_dir_all(&dir).ok();
     }
 

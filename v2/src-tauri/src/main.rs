@@ -363,7 +363,8 @@ fn main() {
             tools::delete_log_file,
             tools::fix_fullscreen,
             tools::manual_sample_start,
-            tools::manual_sample_stop
+            tools::manual_sample_stop,
+            tools::list_samples,
         ])
         .run(tauri::generate_context!());
     if let Err(e) = result {

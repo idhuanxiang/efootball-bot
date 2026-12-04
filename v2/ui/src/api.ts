@@ -991,3 +991,46 @@ export async function manualSampleStart(): Promise<OkMessage> {
 export async function manualSampleStop(): Promise<OkMessage> {
   return call<OkMessage>("manual_sample_stop");
 }
+
+/** B6：一条磁盘样本的元数据（`list_samples` 返回；不含图片字节）。 */
+export interface SampleItem {
+  path: string;
+  rel_path: string;
+  name: string;
+  source: string;
+  kind: string;
+  at: string;
+  width: number;
+  height: number;
+  black: boolean;
+  detail: string;
+  labels_verdict: string | null;
+  labels_clean: number;
+  labels_review: number;
+  has_txt: boolean;
+}
+
+export interface SampleList {
+  items: SampleItem[];
+  total: number;
+}
+
+/**
+ * B6：采样文件列表——扫描 `data/captures/<日期>/` 与 `data/suspicious/`，
+ * 按来源/kind/日期过滤，最新在前（默认 100 条）。
+ */
+export async function listSamples(
+  opts: {
+    source?: string;
+    kind?: string;
+    date?: string;
+    limit?: number;
+  } = {},
+): Promise<SampleList> {
+  return call<SampleList>("list_samples", {
+    source: opts.source ?? null,
+    kind: opts.kind ?? null,
+    date: opts.date ?? null,
+    limit: opts.limit ?? null,
+  });
+}

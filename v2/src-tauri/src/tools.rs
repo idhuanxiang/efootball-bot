@@ -3091,6 +3091,36 @@ pub fn manual_sample_stop(host: State<'_, BotHost>) -> Result<OkMessage, String>
         .map(|message| OkMessage { ok: true, message })
 }
 
+/// 采样文件列表（`list_samples`，B6）：扫描 `data/captures/<日期>/` 与
+/// `data/suspicious/`，按来源/kind/日期过滤，返回元数据（最新在前，
+/// 默认 100 条、上限 1000）。只读目录与 `.meta.json`，不读图片字节；
+/// 磁盘扫描放阻塞线程池，不占 UI 线程。
+#[tauri::command(rename_all = "snake_case")]
+pub async fn list_samples(
+    app: AppHandle,
+    source: Option<String>,
+    kind: Option<String>,
+    date: Option<String>,
+    limit: Option<u32>,
+) -> Result<crate::sampling::SampleList, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let host = app.state::<BotHost>();
+        let filter = crate::sampling::SampleFilter {
+            source: source.unwrap_or_default(),
+            kind: kind.unwrap_or_default(),
+            date: date.unwrap_or_default(),
+            limit: limit.unwrap_or(100) as usize,
+        };
+        let mut items = crate::sampling::list_samples(host.data_dir(), &filter);
+        let total = items.len();
+        let limit = filter.limit.clamp(1, 1000);
+        items.truncate(limit);
+        crate::sampling::SampleList { items, total }
+    })
+    .await
+    .map_err(|e| format!("采样列表任务异常终止：{e}"))
+}
+
 /// 最小 base64 解码（`preview_frame` 的 PNG base64 还原成字节；非法字符忽略）。
 fn base64_decode(s: &str) -> Vec<u8> {
     fn val(c: u8) -> Option<u8> {

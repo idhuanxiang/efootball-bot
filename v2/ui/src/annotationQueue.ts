@@ -4,11 +4,10 @@ import type { PreviewFrameDto } from "./api";
 /**
  * B6 应用内标注队列：会话内队列（内存态，不落盘）。
  *
- * 为什么是会话内：后端 G25 只做了 `sampling::save_latest_frame`
- *（手动/可疑采样落盘到 data/captures/<日期>/ 与 suspicious/），
- *没有“列出已存样本”的命令，前端读不到磁盘上的样本文件。
- *所以队列 = 本会话里从预览面板“抓帧入队”的帧；确认后的标注可导出
- *为 JSON 文件。待后端补 `list_samples` 命令后，队列可改为直接读盘。
+ * 为什么是会话内：队列 = 本会话里从预览面板“抓帧入队”的帧；确认后
+ * 的标注可导出为 JSON 文件。磁盘上的已存样本不走本队列——后端
+ * `list_samples` 已落地，`AnnotationQueue` 下方的“磁盘样本”区直接
+ * 读盘展示（元数据 + 定位文件），与本会话队列互不干扰。
  */
 
 export type PageType =
