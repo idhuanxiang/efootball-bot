@@ -1,45 +1,53 @@
+import { useState } from "react";
 import { THEMES, useTheme } from "../theme";
 import { useMotion } from "../motion";
+import { friendlyInvokeError, openUrl } from "../api";
 import { Card, Muted, PageContainer, SectionTitle } from "../components/ui";
-import { PingCard } from "../components/ThemeControls";
 
 /**
- * 诊断 / 关于页：只写可验证的事实（应用版本、当前主题、门控状态、
- * 后端 ping 实测结果）；各阶段说明按 M0–M3 的实际交付写，
- * Windows 真机才能验证的项明确标注“待 Windows 验证”，不写无法验证的断言。
+ * K1 关于页：按 C# AboutPage.xaml 改写——适配范围 / 画面与运行建议 /
+ * 免责 / 来源与致谢 + 外链（走 open_url）。顶部保留可验证的事实行
+ * （应用版本、当前主题、减弱动态、运行环境），M0–M4 诊断阶段说明已移除。
  */
-const STAGES: { id: string; title: string; desc: string; state: string }[] = [
-  {
-    id: "m0",
-    title: "M0 · 骨架",
-    desc: "Tauri 2 + React 19 + Vite，6 套主题、减弱动态三态门控、IPC ping；Windows 上 Mica/Acrylic 底纹（Linux 上不可见）。",
-    state: "已完成（本机验证：tsc 0 错误、npm run build 通过）",
-  },
-  {
-    id: "m1",
-    title: "M1 · 核心与视觉",
-    desc: "v2-core（AppConfig 1:1 + 迁移 + 每日统计）、v2-vision（YOLO26n 9 类 + PP-OCR v6）、v2-input（PadSharedV1、手柄、Ctrl+T 热键）。",
-    state: "已完成（Rust 侧验证，见 M1 汇报）",
-  },
-  {
-    id: "m2",
-    title: "M2 · 引擎",
-    desc: "v2-bot：MatchBrain、PopupBrain、BotEngine（200ms tick）、5 个场景（我的联赛 / 周活动 / AI 天梯 / 种马购买 / 种马培训）。",
-    state: "已完成（Rust 侧验证，见 M2 汇报）",
-  },
-  {
-    id: "m3",
-    title: "M3 · 前端页面",
-    desc: "本页所在的前端：左侧导航 + 路由壳、首页 7 天曲线、挂机页、设置页（搜索）、日志页、网络页、诊断页；Mica 透明背景修复。",
-    state: "本次交付；tauri dev 真机运行与 Mica 视觉待 Windows 验证",
-  },
-  {
-    id: "m4",
-    title: "M4 · 联网",
-    desc: "v2-net 接入：net_status 真实数据、游戏内覆盖层。",
-    state: "已完成（前端接线：网络页 1 秒轮询 + 目标表 + 最近对局 + 强制 P2P + 覆盖层窗口；覆盖层真机置顶与独占全屏行为待 Windows 验证）",
-  },
-];
+function LinkButton({ url, label }: { url: string; label: string }) {
+  const [msg, setMsg] = useState<string | null>(null);
+  return (
+    <span>
+      <button
+        type="button"
+        onClick={() => {
+          setMsg(null);
+          void openUrl(url).catch((err: unknown) =>
+            setMsg(friendlyInvokeError(err)),
+          );
+        }}
+        className="text-sm font-medium underline underline-offset-2"
+        style={{ color: "var(--accent-glow)" }}
+      >
+        {label}
+      </button>
+      {msg ? (
+        <span className="ml-2 text-xs" style={{ color: "var(--danger)" }}>
+          {msg}
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
+function Bullet({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="flex gap-2.5">
+      <span
+        className="mt-2 block h-1.5 w-1.5 shrink-0 rounded-full"
+        style={{ background: "var(--accent-glow)" }}
+      />
+      <p className="text-sm leading-6" style={{ color: "var(--text-secondary)" }}>
+        {children}
+      </p>
+    </div>
+  );
+}
 
 export default function AboutPage() {
   const { theme } = useTheme();
@@ -50,20 +58,23 @@ export default function AboutPage() {
     <PageContainer>
       <Card>
         <SectionTitle>关于</SectionTitle>
+        <Muted>
+          面向 Steam 国际服的桌面挂机控制台：适配说明、运行建议、免责声明与开源致谢。
+        </Muted>
         <div className="mt-3 flex flex-col gap-2 text-sm">
           <div className="flex justify-between gap-4">
             <span style={{ color: "var(--text-secondary)" }}>应用版本</span>
-            <span className="font-medium">2.0.0</span>
+            <span className="text-right font-medium">2.0.0</span>
           </div>
           <div className="flex justify-between gap-4">
             <span style={{ color: "var(--text-secondary)" }}>当前主题</span>
-            <span className="font-medium">
+            <span className="text-right font-medium">
               {currentTheme.name} · {currentTheme.en}
             </span>
           </div>
           <div className="flex justify-between gap-4">
             <span style={{ color: "var(--text-secondary)" }}>减弱动态</span>
-            <span className="font-medium">
+            <span className="text-right font-medium">
               {mode === "system"
                 ? "跟随系统"
                 : mode === "reduced"
@@ -74,7 +85,7 @@ export default function AboutPage() {
           </div>
           <div className="flex justify-between gap-4">
             <span style={{ color: "var(--text-secondary)" }}>运行环境</span>
-            <span className="font-medium">
+            <span className="text-right font-medium">
               {"__TAURI_INTERNALS__" in window
                 ? "Tauri 内"
                 : "纯浏览器（后端命令不可用）"}
@@ -83,33 +94,100 @@ export default function AboutPage() {
         </div>
       </Card>
 
-      <PingCard />
+      <Card>
+        <SectionTitle>适配与建议</SectionTitle>
+        <div className="mt-3 flex flex-col gap-3">
+          <div>
+            <div className="text-sm font-semibold">适用范围</div>
+            <p className="mt-1 text-sm leading-6" style={{ color: "var(--text-secondary)" }}>
+              eFootball™ 国际服 PC 版（Steam）。仅适配 Steam
+              国际服桌面端（进程 eFootball），支持 Windows 10 / 11
+              x64；游戏界面语言需设为简体中文。
+            </p>
+          </div>
+          <div>
+            <div className="text-sm font-semibold">画面与运行建议</div>
+            <div className="mt-2 flex flex-col gap-2">
+              <Bullet>
+                理论支持全分辨率，强烈建议游戏以「窗口化
+                1280×720（720p）」并关闭系统 HDR
+                运行：高分辨率与 HDR 会拖慢后台捕获、导致 OCR/色块识别偏移。
+              </Bullet>
+              <Bullet>
+                如使用进程内手柄代理，投放后需重启一次游戏生效；挂机期间随时拿起真实手柄会自动暂停让路。
+              </Bullet>
+            </div>
+          </div>
+        </div>
+      </Card>
 
       <Card>
-        <SectionTitle>各阶段说明</SectionTitle>
-        <Muted>只写已交付或已验证的内容；未验证的项如实标注。</Muted>
+        <SectionTitle>免责与版权声明</SectionTitle>
         <div className="mt-3 flex flex-col gap-3">
-          {STAGES.map((s) => (
-            <div
-              key={s.id}
-              className="rounded-xl p-3"
-              style={{
-                background: "var(--side-left)",
-                border: "1px solid var(--border)",
-              }}
-            >
-              <div className="text-sm font-semibold">{s.title}</div>
-              <p
-                className="mt-1 text-sm"
-                style={{ color: "var(--text-secondary)" }}
-              >
-                {s.desc}
-              </p>
-              <p className="mt-1 text-xs" style={{ color: "var(--text-muted)" }}>
-                {s.state}
-              </p>
-            </div>
-          ))}
+          <div>
+            <div className="text-sm font-semibold">风险提示</div>
+            <p className="mt-1 text-sm leading-6" style={{ color: "var(--text-secondary)" }}>
+              本项目为非官方个人学习项目，与 KONAMI 及 eFootball
+              官方无任何关联；使用自动化工具
+              <span style={{ color: "var(--warn)" }} className="font-semibold">
+                存在账号受限或封禁的风险
+              </span>
+              ，一切后果由使用者自行承担。
+            </p>
+          </div>
+          <div>
+            <div className="text-sm font-semibold">免费与分发</div>
+            <p className="mt-1 text-sm leading-6" style={{ color: "var(--text-secondary)" }}>
+              本软件完全免费开源，
+              <span style={{ color: "var(--warn)" }} className="font-semibold">
+                严禁任何形式的倒卖、付费分发
+              </span>
+              ，或篡改/移除作者信息后二次发布。
+            </p>
+          </div>
+        </div>
+      </Card>
+
+      <Card>
+        <SectionTitle>来源与致谢</SectionTitle>
+        <div className="mt-3 flex flex-col gap-3">
+          <div>
+            <div className="text-sm font-semibold">原始项目</div>
+            <p className="mt-1 text-sm leading-6" style={{ color: "var(--text-secondary)" }}>
+              本项目源于 Dabao#1392 的开源作品；本仓库在移除国服相关功能后，独立面向
+              Steam 国际服持续维护与迭代。
+            </p>
+            <p className="mt-2 text-sm">
+              原项目仓库：
+              <LinkButton
+                url="https://github.com/abababaaaa/efootball-bot"
+                label="github.com/abababaaaa/efootball-bot"
+              />
+            </p>
+          </div>
+          <div>
+            <div className="text-sm font-semibold">当前维护</div>
+            <p className="mt-1 text-sm leading-6" style={{ color: "var(--text-secondary)" }}>
+              维护者：Henry
+            </p>
+            <p className="mt-2 text-sm">
+              项目主页：
+              <LinkButton
+                url="https://github.com/idhuanxiang/efootball-bot"
+                label="github.com/idhuanxiang/efootball-bot"
+              />
+            </p>
+            <p className="mt-2 text-sm">
+              问题反馈与建议：
+              <LinkButton
+                url="https://github.com/idhuanxiang/efootball-bot/issues"
+                label="github.com/idhuanxiang/efootball-bot/issues"
+              />
+              <span style={{ color: "var(--text-secondary)" }}>
+                （正式版亦在 Releases 区同步发布）
+              </span>
+            </p>
+          </div>
         </div>
       </Card>
     </PageContainer>

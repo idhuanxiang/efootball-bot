@@ -19,6 +19,11 @@ pub enum InputError {
     /// 跟随 C# `SmartHotkey`，不用 `RegisterHotKey`：后者做不到鼠标键，
     /// 且后台时读不到修饰键状态）。
     HotkeyNotReady,
+    /// 需要管理员权限的操作（如禁用/恢复真实手柄设备节点），当前进程未提权。
+    /// 调用方不得静默当作成功：应明确告诉用户，或走提权计划任务/提权子进程。
+    NeedsElevation(&'static str),
+    /// XInput 玩家 1（slot 0）仍被真实手柄/其他设备占用，虚拟手柄落不到玩家 1。
+    SlotZeroOccupied(String),
     /// 共享内存映射无效（如长度不是 104 字节、魔数不符）。
     InvalidMapping(&'static str),
 }
@@ -37,6 +42,12 @@ impl fmt::Display for InputError {
             ),
             Self::HotkeyNotReady => {
                 write!(f, "全局热键 hook 尚未实现（M2），热键当前不可用")
+            }
+            Self::NeedsElevation(what) => {
+                write!(f, "需要管理员权限：{what}")
+            }
+            Self::SlotZeroOccupied(msg) => {
+                write!(f, "玩家 1（slot 0）仍被占用：{msg}")
             }
             Self::InvalidMapping(msg) => write!(f, "共享内存映射无效: {msg}"),
         }

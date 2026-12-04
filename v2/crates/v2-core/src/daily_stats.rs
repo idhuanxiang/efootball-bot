@@ -58,8 +58,9 @@ pub struct DailyStatsData {
 
 impl DailyStatsData {
     /// 从 JSON 文本解析（损坏返回 `Err`，调用方按“从零开始”处理）。
+    /// 行首 UTF-8 BOM 先去掉（Windows 记事本默认带 BOM 保存，否则整份历史静默丢失）。
     pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(text)
+        serde_json::from_str(text.strip_prefix('\u{FEFF}').unwrap_or(text))
     }
 
     /// 序列化为紧凑 JSON（与 C# 写盘格式一致）。
@@ -210,8 +211,11 @@ impl DailyStatsStore {
     }
 
     fn load(&mut self) {
-        match fs::read_to_string(&self.path) {
-            Ok(text) => {
+        match fs::read(&self.path) {
+            Ok(bytes) => {
+                // UTF-8 / UTF-16 BOM 先处理（见 decode_json_bytes），否则带 BOM 的
+                // 文件解析失败、全部历史静默丢失。
+                let text = crate::decode_json_bytes(&bytes);
                 if let Ok(d) = DailyStatsData::from_json(&text) {
                     self.data = d;
                 }
@@ -325,17 +329,21 @@ impl DailyStatsStore {
             Ok(t) => t,
             Err(_) => return,
         };
+        // 临时文件名必须进程唯一（pid+纳秒+计数器，与 config 的 tmp_path_for 同款）：
+        // 固定 `{path}.tmp` 会在双进程同刷时互相撕裂。
+        let tmp = crate::config::tmp_path_for(&self.path);
         let ok = (|| {
             if let Some(parent) = self.path.parent() {
                 if !parent.as_os_str().is_empty() {
                     fs::create_dir_all(parent)?;
                 }
             }
-            let tmp = PathBuf::from(format!("{}.tmp", self.path.display()));
             fs::write(&tmp, text.as_bytes())?;
             fs::rename(&tmp, &self.path)?;
             Ok::<(), std::io::Error>(())
         })();
+        // 失败时删残留临时文件，不留垃圾。
+        let _ = fs::remove_file(&tmp);
         if ok.is_ok() {
             self.dirty = false;
             self.last_flush = Some(now);
@@ -534,6 +542,40 @@ mod tests {
         assert!(!reloaded.data.days.contains_key(&today.add_days(-61).key()));
         assert!(reloaded.data.days.contains_key(&today.add_days(-60).key()));
         assert!(reloaded.data.days.contains_key(&today.add_days(-59).key()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bom_file_loads_instead_of_dropping_history() {
+        let dir = temp_dir("bom");
+        let path = dir.join("daily-stats.json");
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(
+            br#"{"Days":{"2026-12-03":{"Matches":5,"KeyMatches":2,"PlayersMaxed":1,"Seconds":3600.5}},"LastMode":"intl"}"#,
+        );
+        fs::write(&path, &bytes).unwrap();
+        let store = DailyStatsStore::new(&path);
+        assert_eq!(store.last_mode(), "intl");
+        assert_eq!(
+            store
+                .get_day(CalDate {
+                    year: 2026,
+                    month: 12,
+                    day: 3
+                })
+                .matches,
+            5
+        );
+
+        // UTF-16 LE BOM 同样要读出来。
+        let text = r#"{"Days":{},"LastMode":"weekly"}"#;
+        let mut bytes16 = vec![0xFF, 0xFE];
+        for u in text.encode_utf16() {
+            bytes16.extend_from_slice(&u.to_le_bytes());
+        }
+        fs::write(&path, &bytes16).unwrap();
+        let store = DailyStatsStore::new(&path);
+        assert_eq!(store.last_mode(), "weekly");
         let _ = fs::remove_dir_all(&dir);
     }
 

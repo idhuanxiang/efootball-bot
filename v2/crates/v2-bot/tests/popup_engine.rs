@@ -5,10 +5,12 @@
 //!   单枚非推进键不盲按、替换弹窗、无按钮返回 None；
 //! - `GpRewardPopupRealFrameTests`（1 个）、`PostMatchPopupRealFrameTests`（1 个）。
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
 use v2_bot::engine::{BotEngine, EngineError};
-use v2_bot::popup_brain::{
-    PopupBrain, ReconnectVerdict, ReconnectWatch, CONFIRM_ESCAPE_STREAK, MULTI_BUTTON_WAIT_MS,
-};
+use v2_bot::popup_brain::{PopupBrain, ReconnectVerdict, ReconnectWatch, MULTI_BUTTON_WAIT_MS};
+use v2_bot::scenarios::MyLeagueScenario;
 use v2_bot::{BotAction, Observation, Scenario, Word};
 use v2_core::AppConfig;
 use v2_input::pad::buttons;
@@ -132,7 +134,7 @@ impl Scenario for StubScenario {
 
     fn step(&mut self, _obs: &Observation, _cfg: &AppConfig) -> BotAction {
         self.steps += 1;
-        self.action
+        self.action.clone()
     }
 }
 
@@ -149,7 +151,10 @@ fn single_confirm_popup_confirms() {
     let buttons = PopupBrain::find_buttons(&single_ok_obs());
     assert_eq!(buttons.len(), 1);
     assert!(buttons[0].is_confirm);
-    assert_eq!(brain.decide(&single_ok_obs()), BotAction::Confirm);
+    assert_eq!(
+        brain.decide(&single_ok_obs()),
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000)
+    );
 }
 
 #[test]
@@ -164,22 +169,48 @@ fn single_cancel_only_never_confirms() {
 
 #[test]
 fn multi_button_cancel_popup_never_confirms_and_escapes_on_streak() {
-    // 多按钮含取消类词：绝不盲快跳，走 ConfirmEscapeStreak 节奏——
-    // 前 29 轮 Wait(2000)，第 30 轮 B 逃生，之后每 5 轮一次 B。
+    // 多按钮含取消类词：绝不盲快跳。先等 3 轮，第 4 轮试一次上移，
+    // 同弹窗仍在则第 5 轮按 A（B7：此前要等满 30 轮才 B，60 秒+ 才有动作）；
+    // 无效则继续等，到 streak 30（第 31 轮）B 逃生，之后每 5 轮一次 B。
     let mut brain = PopupBrain::new();
     let o = two_button_obs();
-    for round in 1..CONFIRM_ESCAPE_STREAK {
+    for round in 1..=3 {
         assert_eq!(
             brain.decide(&o),
             BotAction::Wait(MULTI_BUTTON_WAIT_MS),
             "第 {round} 轮应等待，不按键"
         );
     }
-    assert_eq!(brain.decide(&o), BotAction::Back, "第 30 轮应 B 逃生");
+    assert_eq!(
+        brain.decide(&o),
+        BotAction::WaitAfter(Box::new(BotAction::DpadUp), 250),
+        "第 4 轮应试一次上移"
+    );
+    assert_eq!(
+        brain.decide(&o),
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000),
+        "第 5 轮同弹窗仍在，按 A"
+    );
+    for round in 6..=30 {
+        assert_eq!(
+            brain.decide(&o),
+            BotAction::Wait(MULTI_BUTTON_WAIT_MS),
+            "第 {round} 轮应等待，不按键"
+        );
+    }
+    assert_eq!(
+        brain.decide(&o),
+        BotAction::WaitAfter(Box::new(BotAction::Back), 2400),
+        "第 31 轮应 B 逃生"
+    );
     for _ in 0..4 {
         assert_eq!(brain.decide(&o), BotAction::Wait(MULTI_BUTTON_WAIT_MS));
     }
-    assert_eq!(brain.decide(&o), BotAction::Back, "第 35 轮应再次 B 逃生");
+    assert_eq!(
+        brain.decide(&o),
+        BotAction::WaitAfter(Box::new(BotAction::Back), 2400),
+        "第 36 轮应再次 B 逃生"
+    );
     assert_eq!(brain.multi_streak(), 35);
 }
 
@@ -202,7 +233,10 @@ fn all_confirm_buttons_confirm_directly() {
     // 多按钮但全是推进键（无取消类词）：没有按错的风险，直接 A。
     let mut brain = PopupBrain::new();
     let o = obs(vec![word("下一步", 0.50, 0.54), word("继续", 0.50, 0.72)]);
-    assert_eq!(brain.decide(&o), BotAction::Confirm);
+    assert_eq!(
+        brain.decide(&o),
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000)
+    );
 }
 
 #[test]
@@ -279,7 +313,10 @@ fn dispatch_popup_beats_scenario() {
     // 弹窗（单确认 OK）优先于场景：场景想按 DpadDown，引擎仍返回 Confirm。
     let mut e = engine();
     e.register(Box::new(StubScenario::new("stub", BotAction::DpadDown)));
-    assert_eq!(e.tick(&single_ok_obs()), BotAction::Confirm);
+    assert_eq!(
+        e.tick(&single_ok_obs()),
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000)
+    );
 }
 
 #[test]
@@ -298,7 +335,10 @@ fn dispatch_match_brain_falls_through_to_idle_tap_in_match() {
     e.register(Box::new(StubScenario::new("stub", BotAction::Nothing)));
     assert_eq!(e.tick(&in_match_obs()), BotAction::IdleTap);
     // 非比赛内：单个「我的联赛」词判 MatchHub 且焦点词命中 → MatchBrain 按 A。
-    assert_eq!(e.tick(&plain_obs()), BotAction::Confirm);
+    assert_eq!(
+        e.tick(&plain_obs()),
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2500)
+    );
 }
 
 #[test]
@@ -306,7 +346,10 @@ fn dispatch_no_scenario_no_popup_in_match_is_idle_tap() {
     let mut e = engine();
     assert_eq!(e.tick(&in_match_obs()), BotAction::IdleTap);
     // 单个「我的联赛」词判 MatchHub 且焦点词命中 → MatchBrain 按 A。
-    assert_eq!(e.tick(&plain_obs()), BotAction::Confirm);
+    assert_eq!(
+        e.tick(&plain_obs()),
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2500)
+    );
 }
 
 #[test]
@@ -329,6 +372,160 @@ fn dispatch_reconnect_beats_everything() {
     assert_eq!(e.tick(&reconnect_obs()), BotAction::Confirm);
 }
 
+/// 关键比赛弹窗：标题 + OK 按钮（B6：PopupBrain 的单枚 OK 直接 Confirm
+/// 会抢掉 MatchBrain 的 Up+Confirm，引擎应排除弹窗前置拦截）。
+fn key_match_dialog_obs() -> Observation {
+    obs(vec![
+        body_word("关键比赛", 0.50, 0.40),
+        word("OK", 0.50, 0.79),
+    ])
+}
+
+/// 购买确认弹窗：标题 + 取消（焦点默认在取消）。
+fn purchase_dialog_obs() -> Observation {
+    obs(vec![
+        body_word("使用物品", 0.50, 0.40),
+        word("取消", 0.50, 0.72),
+    ])
+}
+
+/// 比赛暂停菜单：跳过比赛 + 比赛回放（无「确认跳过」/「对局获胜」→ Back）。
+fn match_pause_obs() -> Observation {
+    obs(vec![
+        body_word("跳过比赛", 0.50, 0.30),
+        body_word("比赛回放", 0.50, 0.50),
+    ])
+}
+
+/// 记录 `note_match_pause_back` 是否被引擎调过的桩场景。
+struct PauseBackStub {
+    noted: Arc<Mutex<bool>>,
+}
+
+impl Scenario for PauseBackStub {
+    fn id(&self) -> &'static str {
+        "pause-stub"
+    }
+
+    fn reset(&mut self) {}
+
+    fn step(&mut self, _obs: &Observation, _cfg: &AppConfig) -> BotAction {
+        BotAction::Nothing
+    }
+
+    fn note_match_pause_back(&mut self) {
+        *self.noted.lock().unwrap() = true;
+    }
+}
+
+#[test]
+fn dispatch_key_match_dialog_goes_to_match_brain_not_popup() {
+    // B6：关键比赛弹窗不再被 PopupBrain 直接 Confirm——MatchBrain 的 Up+A
+    // 是唯一关法，引擎首拍应回 DpadUp。
+    let mut e = engine();
+    e.register(Box::new(StubScenario::new("stub", BotAction::Nothing)));
+    assert_eq!(
+        e.tick(&key_match_dialog_obs()),
+        BotAction::WaitAfter(Box::new(BotAction::DpadUp), 250)
+    );
+}
+
+#[test]
+fn dispatch_purchase_dialog_goes_to_match_brain_not_popup() {
+    // B6：购买确认弹窗同款——焦点默认在取消，MatchBrain 先上移再 A。
+    let mut e = engine();
+    e.register(Box::new(StubScenario::new("stub", BotAction::Nothing)));
+    assert_eq!(
+        e.tick(&purchase_dialog_obs()),
+        BotAction::WaitAfter(Box::new(BotAction::DpadUp), 250)
+    );
+}
+
+#[test]
+fn dispatch_match_pause_back_marks_skip_blocked() {
+    // B4：MyLeague 在暂停菜单回 Nothing，MatchBrain 回 Back，
+    // 引擎把本场跳过封锁记到场景上（桩场景验证 trait 钩子确实被调）。
+    let mut e = engine();
+    e.register(Box::new(MyLeagueScenario::new()));
+    assert_eq!(
+        e.tick(&match_pause_obs()),
+        BotAction::WaitAfter(Box::new(BotAction::Back), 2600)
+    );
+    let noted = Arc::new(Mutex::new(false));
+    let mut e2 = engine();
+    e2.register(Box::new(PauseBackStub {
+        noted: Arc::clone(&noted),
+    }));
+    assert_eq!(
+        e2.tick(&match_pause_obs()),
+        BotAction::WaitAfter(Box::new(BotAction::Back), 2600)
+    );
+    assert!(*noted.lock().unwrap());
+}
+
+#[test]
+fn execute_idle_tap_presses_a_once_then_throttles() {
+    // B1：首次 IdleTap 真按一次 A（hold 130ms + gap 220ms ≈ 350ms）；
+    // 紧接着再调，未到随机间隔（默认 1000~4000ms）立即返回不按键。
+    // G18 抖动会让 hold/gap 在 130/220 上下浮动（对数正态 σ=0.32），
+    // 时序断言须关掉拟人节奏才确定；抖动本身由 `human_pacer` 单测覆盖。
+    let mut buf = [0u8; 104];
+    let mut pad = PadWriter::new(&mut buf).expect("104 字节缓冲");
+    pad.init(1);
+    let mut c = AppConfig::default();
+    c.timing.human_pacing_enabled = false;
+    let mut e = engine();
+    e.apply_hot_config(&c);
+    let start = std::time::Instant::now();
+    e.execute(BotAction::IdleTap, &mut pad);
+    assert!(
+        start.elapsed().as_millis() >= 350,
+        "首次 IdleTap 应按一次 A（hold+gap）"
+    );
+    let start = std::time::Instant::now();
+    e.execute(BotAction::IdleTap, &mut pad);
+    assert!(
+        start.elapsed().as_millis() < 100,
+        "节流期内 IdleTap 应立即返回"
+    );
+    let reader = PadReader::new(&buf).expect("读侧接管");
+    assert_eq!(reader.read_snapshot().unwrap().state().buttons, 0);
+}
+
+#[test]
+fn execute_wait_is_interrupted_by_stop_flag() {
+    // 跨 agent 接口：stop_flag 置位时，长等待（Wait 5000）应立即中断返回，
+    // 且先发中性状态、不留半按。
+    let flag = Arc::new(AtomicBool::new(false));
+    let mut buf = [0u8; 104];
+    let mut pad = PadWriter::new(&mut buf).expect("104 字节缓冲");
+    pad.init(1);
+    let mut e = engine();
+    e.set_stop_flag(Arc::clone(&flag));
+    flag.store(true, Ordering::SeqCst);
+    let start = std::time::Instant::now();
+    e.execute(BotAction::Wait(5000), &mut pad);
+    assert!(
+        start.elapsed().as_millis() < 500,
+        "stop_flag 置位应立即中断等待"
+    );
+    let reader = PadReader::new(&buf).expect("读侧接管");
+    assert_eq!(reader.read_snapshot().unwrap().state().buttons, 0);
+}
+
+#[test]
+fn reset_session_clears_match_brain_streak() {
+    // B10：reset_session 复位 MatchBrain（同页 streak 清零）。
+    let mut e = engine();
+    e.register(Box::new(StubScenario::new("stub", BotAction::Nothing)));
+    for _ in 0..5 {
+        let _ = e.tick(&plain_obs());
+    }
+    assert_eq!(e.match_brain_screen_streak(), 4);
+    e.reset_session();
+    assert_eq!(e.match_brain_screen_streak(), 0);
+}
+
 // ---- 黑帧门控 ----
 
 #[test]
@@ -341,7 +538,10 @@ fn black_frames_never_decide() {
     assert_eq!(e.tick(&o), BotAction::Wait(1000));
     assert_eq!(e.black_frame_streak(), 3);
     // 恢复正常帧：streak 清零，决策恢复。
-    assert_eq!(e.tick(&single_ok_obs()), BotAction::Confirm);
+    assert_eq!(
+        e.tick(&single_ok_obs()),
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000)
+    );
     assert_eq!(e.black_frame_streak(), 0);
 }
 
@@ -361,7 +561,10 @@ fn hotkey_pause_resume_stop_state_machine() {
     // 恢复热键 → 恢复运行。
     assert!(e.on_resume_hotkey());
     assert!(!e.is_paused());
-    assert_eq!(e.tick(&single_ok_obs()), BotAction::Confirm);
+    assert_eq!(
+        e.tick(&single_ok_obs()),
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000)
+    );
 
     // 运行中按恢复热键无动作。
     assert!(!e.on_resume_hotkey());
@@ -376,7 +579,10 @@ fn hotkey_pause_resume_stop_state_machine() {
     e.reset_session();
     assert!(!e.is_stopped());
     assert!(!e.is_paused());
-    assert_eq!(e.tick(&single_ok_obs()), BotAction::Confirm);
+    assert_eq!(
+        e.tick(&single_ok_obs()),
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000)
+    );
 }
 
 #[test]
@@ -385,13 +591,19 @@ fn paused_step_once_runs_one_tick_then_pauses_again() {
     e.set_paused(true);
     assert_eq!(e.tick(&single_ok_obs()), BotAction::Nothing);
     e.request_step();
-    assert_eq!(e.tick(&single_ok_obs()), BotAction::Confirm);
+    assert_eq!(
+        e.tick(&single_ok_obs()),
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000)
+    );
     assert!(e.is_paused(), "单步后应回到暂停");
     assert_eq!(e.tick(&single_ok_obs()), BotAction::Nothing);
     // 未暂停时 request_step 无效。
     e.set_paused(false);
     e.request_step();
-    assert_eq!(e.tick(&single_ok_obs()), BotAction::Confirm);
+    assert_eq!(
+        e.tick(&single_ok_obs()),
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000)
+    );
 }
 
 // ---- 执行：动作 → 手柄状态 ----
@@ -442,11 +654,15 @@ fn action_to_pad_state_mapping() {
 fn execute_publishes_press_then_releases() {
     // 执行 Confirm 后共享内存里应回到中性状态（按完即松，无残留半按），
     // 且按压耗时 ≥ tap_hold_ms（默认 130ms）。
+    // G18 抖动会让 hold 在 130ms 上下浮动，时序断言须关掉拟人节奏才确定。
     let mut buf = [0u8; 104];
     let elapsed_ms = {
         let mut pad = PadWriter::new(&mut buf).expect("104 字节缓冲");
         pad.init(1);
+        let mut c = AppConfig::default();
+        c.timing.human_pacing_enabled = false;
         let mut e = engine();
+        e.apply_hot_config(&c);
         let start = std::time::Instant::now();
         e.execute(BotAction::Confirm, &mut pad);
         start.elapsed().as_millis()
@@ -456,6 +672,26 @@ fn execute_publishes_press_then_releases() {
     let snap = reader.read_snapshot().expect("应有快照");
     assert_eq!(snap.state().buttons, 0, "执行完应回到中性状态");
     assert!(snap.header_valid());
+}
+
+#[test]
+fn execute_with_human_pacing_jitters_but_still_presses() {
+    // G18：拟人节奏开启时，单次 Confirm 的 hold+gap 在 350ms 中值上下浮动
+    // （对数正态 σ=0.32，下限 40+40=80ms），按完仍回中性状态、无残留半按。
+    let mut buf = [0u8; 104];
+    let elapsed_ms = {
+        let mut pad = PadWriter::new(&mut buf).expect("104 字节缓冲");
+        pad.init(1);
+        let mut e = engine();
+        let start = std::time::Instant::now();
+        e.execute(BotAction::Confirm, &mut pad);
+        start.elapsed().as_millis()
+    };
+    assert!(elapsed_ms >= 80, "抖动下限 40+40=80ms，实测 {elapsed_ms}ms");
+    assert!(elapsed_ms < 2000, "抖动+犹豫上限，实测 {elapsed_ms}ms");
+    let reader = PadReader::new(&buf).expect("读侧接管");
+    let snap = reader.read_snapshot().expect("应有快照");
+    assert_eq!(snap.state().buttons, 0, "执行完应回到中性状态");
 }
 
 #[test]
@@ -482,7 +718,10 @@ fn match_bookkeeping_lives_only_in_engine() {
     e.register(Box::new(StubScenario::new("stub", BotAction::Confirm)));
     // 场景跑了几轮，计数纹丝不动（场景没有改计数的接口）。
     for _ in 0..3 {
-        assert_eq!(e.tick(&single_ok_obs()), BotAction::Confirm);
+        assert_eq!(
+            e.tick(&single_ok_obs()),
+            BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000)
+        );
     }
     assert_eq!(e.matches_done(), 0);
     assert_eq!(e.key_matches(), 0);
@@ -527,13 +766,19 @@ fn open_capturer_on_linux_reports_capture_unavailable() {
 }
 
 #[test]
-fn load_vision_with_missing_models_dir_degrades_without_engines() {
-    // 与 C#「YOLO 缺失不阻塞启动」一致：模型目录缺失时装配成功，
-    // 只是 yolo/ocr 均为 None（只跑 OCR 的场景 / 纯离线决策仍可用）。
-    let vision = BotEngine::load_vision(std::path::Path::new("/tmp/no-such-models-dir"), "cpu")
-        .expect("缺模型目录应成功降级，而非报错");
-    assert!(vision.yolo.is_none());
-    assert!(vision.ocr.is_none());
+fn load_vision_with_missing_models_dir_reports_vision_missing() {
+    // 并行任务改了 `Vision::from_models_dir` 的降级口径（C8：YOLO 与 OCR
+    // 皆无时返回 `Err`，不再装出一个双空 Vision）；缺模型目录现为
+    // `VisionMissing`，由宿主在启动时处理。
+    match BotEngine::load_vision(std::path::Path::new("/tmp/no-such-models-dir"), "cpu") {
+        Err(EngineError::VisionMissing(_)) => {}
+        Ok(v) => panic!(
+            "缺模型目录应报错，实际装配成功：yolo={:?} ocr={:?}",
+            v.yolo.is_some(),
+            v.ocr.is_some()
+        ),
+        Err(other) => panic!("缺模型目录应返回 VisionMissing，实际：{other}"),
+    }
 }
 
 #[test]
@@ -573,7 +818,12 @@ fn offline_real_frame_smoke() {
         bgra,
         dbg: String::new(),
     };
-    let mut vision = Vision::from_models_dir(&models, v2_vision::Ep::Cpu).expect("装配 Vision");
+    let mut vision = Vision::from_models_dir(
+        &models,
+        v2_vision::Ep::Cpu,
+        v2_vision::VisionOptions::default(),
+    )
+    .expect("装配 Vision");
     let mut e = engine();
     let obs = e.observe(&frame, &mut vision).expect("observe");
     assert!(!obs.words.is_empty(), "OCR 应读出词块");

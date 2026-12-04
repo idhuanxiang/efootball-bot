@@ -1,0 +1,423 @@
+//! LAN 监控服务（G29，C# `MonitorServer` 的轻量移植）。
+//!
+//! - std `TcpListener` 手写最小 HTTP（不引重型框架，与任务要求一致）；
+//! - 默认 18321 端口（C# `MonitorServer.DefaultPort`），Token 鉴权；
+//! - 绑定规则与 C# 相同：配了 Token → 绑 `0.0.0.0`（局域网可看）；
+//!   未配 Token → 只绑 `127.0.0.1`（本机）；
+//! - 读权限：本机直连可读；非本机读需 Token（C# `AllowRead` 同款）；
+//!   操作（暂停/继续/停止/单步）一律需 Token（未配 Token 时只允许查看，C# 同款）；
+//! - 路由：`GET /`（状态页）、`GET /api/status`、`GET /api/log?limit=N`、
+//!   `POST /api/command {"action":"pause|resume|stop|step"}`；
+//! - 服务随应用启停（`BotHost` 持有；`bot_start` 时若 `monitor.enabled` 自动起，
+//!   `lan_stop` 可手动停）；端口占用返回明确错误。
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use crate::bot_host::{
+    ctl_logs, ctl_pause, ctl_resume, ctl_status, ctl_step, ctl_stop, LanControl,
+};
+
+/// 默认端口（C# `MonitorServer.DefaultPort = 18321`）。
+pub const DEFAULT_PORT: u16 = 18321;
+
+/// LAN 服务句柄（`stop` 后线程退出；`Drop` 时也停）。
+#[derive(Debug)]
+pub struct LanServer {
+    handle: Option<JoinHandle<()>>,
+    stop: Arc<AtomicBool>,
+    port: u16,
+    url: String,
+}
+
+impl LanServer {
+    /// 启动服务。`token` 为空 → 只绑本机；非空 → 绑 0.0.0.0 并要求鉴权。
+    /// `ctrl` 是宿主的控制句柄（与 GUI 命令共用同一套自由函数）。
+    pub fn start(ctrl: LanControl, port: u16, token: String) -> Result<Self, String> {
+        let bind_addr = if token.trim().is_empty() {
+            format!("127.0.0.1:{port}")
+        } else {
+            format!("0.0.0.0:{port}")
+        };
+        let listener = TcpListener::bind(&bind_addr).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AddrInUse {
+                format!("LAN 监控端口 {port} 已被占用（换个端口或关掉占用的程序）")
+            } else {
+                format!("LAN 监控启动失败（{bind_addr}）：{e}")
+            }
+        })?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("LAN 监控启动失败：{e}"))?;
+        let local = listener.local_addr().map_err(|e| e.to_string())?;
+        let actual_port = local.port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = Arc::clone(&stop);
+        let token2 = token.clone();
+        let ctrl = Arc::new(ctrl);
+        let handle = thread::spawn(move || {
+            accept_loop(listener, ctrl, token2, stop2);
+        });
+        let url = if token.trim().is_empty() {
+            format!("http://127.0.0.1:{actual_port}/")
+        } else {
+            format!("http://127.0.0.1:{actual_port}/?t=***")
+        };
+        Ok(Self {
+            handle: Some(handle),
+            stop,
+            port: actual_port,
+            url,
+        })
+    }
+
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    #[must_use]
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for LanServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn accept_loop(listener: TcpListener, ctrl: Arc<LanControl>, token: String, stop: Arc<AtomicBool>) {
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let ctrl = Arc::clone(&ctrl);
+                let token = token.clone();
+                thread::spawn(move || {
+                    handle_connection(stream, &ctrl, &token);
+                });
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => {
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+/// 最小 HTTP 请求解析（只读到 `\r\n\r\n` + 按 Content-Length 读 body；上限 64KB）。
+struct Request {
+    method: String,
+    path: String,
+    query: String,
+    headers: Vec<(String, String)>,
+    body: String,
+    peer_loopback: bool,
+}
+
+fn read_request(stream: &mut TcpStream) -> Option<Request> {
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > 65536 {
+                    return None;
+                }
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let (head, body) = match text.split_once("\r\n\r\n") {
+        Some((h, b)) => (h, b.to_string()),
+        None => (text.as_str(), String::new()),
+    };
+    let mut lines = head.lines();
+    let first = lines.next()?;
+    let mut parts = first.split_whitespace();
+    let method = parts.next()?.to_string();
+    let target = parts.next().unwrap_or("/").to_string();
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (target, String::new()),
+    };
+    let mut headers = Vec::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+        }
+    }
+    let peer_loopback = stream
+        .peer_addr()
+        .map(|a| a.ip().is_loopback())
+        .unwrap_or(false);
+    Some(Request {
+        method,
+        path,
+        query,
+        headers,
+        body,
+        peer_loopback,
+    })
+}
+
+fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &str) {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        _ => "OK",
+    };
+    let resp = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn token_of(req: &Request) -> String {
+    // 查询串 ?t=xxx 或 X-Token 头。
+    for part in req.query.split('&') {
+        if let Some(v) = part.strip_prefix("t=") {
+            return v.to_string();
+        }
+    }
+    for (k, v) in &req.headers {
+        if k == "x-token" {
+            return v.clone();
+        }
+    }
+    String::new()
+}
+
+/// 鉴权：读操作本机直连可读、非本机需 Token；写操作一律需 Token
+///（未配 Token 时只允许查看）。返回 `None` 表示通过，否则为错误码+说明。
+fn authorize(req: &Request, token: &str, write: bool) -> Option<(u16, String)> {
+    if token.is_empty() {
+        if write {
+            return Some((
+                403,
+                "未配置监控 Token，只允许查看（在设置里配置 Token 后可操作）".to_string(),
+            ));
+        }
+        if !req.peer_loopback {
+            return Some((403, "未配置 Token，局域网不可访问".to_string()));
+        }
+        return None;
+    }
+    if token_of(req) == token {
+        return None;
+    }
+    if !write && req.peer_loopback {
+        // C# 规则：本机读不需要 Token（即使配了 Token）。
+        return None;
+    }
+    Some((401, "Token 不正确".to_string()))
+}
+
+fn handle_connection(mut stream: TcpStream, ctrl: &Arc<LanControl>, token: &str) {
+    let Some(req) = read_request(&mut stream) else {
+        return;
+    };
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") => {
+            if let Some((code, msg)) = authorize(&req, token, false) {
+                respond(&mut stream, code, "text/plain", &msg);
+                return;
+            }
+            respond(&mut stream, 200, "text/html", &status_page(ctrl));
+        }
+        ("GET", "/api/status") => {
+            if let Some((code, msg)) = authorize(&req, token, false) {
+                respond(&mut stream, code, "application/json", &json_err(&msg));
+                return;
+            }
+            let body =
+                serde_json::to_string(&ctl_status(ctrl)).unwrap_or_else(|_| "{}".to_string());
+            respond(&mut stream, 200, "application/json", &body);
+        }
+        ("GET", "/api/log") => {
+            if let Some((code, msg)) = authorize(&req, token, false) {
+                respond(&mut stream, code, "application/json", &json_err(&msg));
+                return;
+            }
+            let limit = req
+                .query
+                .split('&')
+                .find_map(|p| p.strip_prefix("limit="))
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(50)
+                .min(500);
+            let logs = ctl_logs(ctrl, limit);
+            let body = serde_json::to_string(&logs).unwrap_or_else(|_| "[]".to_string());
+            respond(&mut stream, 200, "application/json", &body);
+        }
+        ("POST", "/api/command") => {
+            if let Some((code, msg)) = authorize(&req, token, true) {
+                respond(&mut stream, code, "application/json", &json_err(&msg));
+                return;
+            }
+            let action = serde_json::from_str::<serde_json::Value>(&req.body)
+                .ok()
+                .and_then(|v| v.get("action").and_then(|a| a.as_str()).map(str::to_string))
+                .unwrap_or_default();
+            let status = match action.as_str() {
+                "pause" => ctl_pause(ctrl),
+                "resume" => ctl_resume(ctrl),
+                "stop" => ctl_stop(ctrl),
+                "step" => ctl_step(ctrl),
+                _ => {
+                    respond(
+                        &mut stream,
+                        400,
+                        "application/json",
+                        &json_err("action 只能是 pause/resume/stop/step"),
+                    );
+                    return;
+                }
+            };
+            let body = serde_json::to_string(&status).unwrap_or_else(|_| "{}".to_string());
+            respond(&mut stream, 200, "application/json", &body);
+        }
+        _ => respond(&mut stream, 404, "text/plain", "Not Found"),
+    }
+}
+
+fn json_err(msg: &str) -> String {
+    serde_json::json!({ "error": msg }).to_string()
+}
+
+fn status_page(ctrl: &Arc<LanControl>) -> String {
+    let s = ctl_status(ctrl);
+    format!(
+        r#"<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8"><title>eFootball Bot v2 · LAN 监控</title></head>
+<body><h1>eFootball Bot v2</h1>
+<p>状态：{} · 模式：{} · 场次：{}（关键 {}）· 满级：{} · 段位：{}</p>
+<p>{}</p>
+<p><button onclick="cmd('pause')">暂停</button> <button onclick="cmd('resume')">继续</button> <button onclick="cmd('stop')">停止</button> <button onclick="cmd('step')">单步</button></p>
+<pre id="log"></pre>
+<script>
+const q = new URLSearchParams(location.search); const t = q.get('t') || '';
+async function cmd(a) {{ const r = await fetch('/api/command?t=' + t, {{method:'POST', headers:{{'Content-Type':'application/json'}}, body: JSON.stringify({{action:a}})}}); document.getElementById('log').textContent = await r.text(); }}
+async function refresh() {{ const r = await fetch('/api/status?t=' + t); document.getElementById('log').textContent = await r.text(); }}
+setInterval(refresh, 2000); refresh();
+</script></body></html>"#,
+        if s.running { "运行中" } else { "未运行" },
+        s.active_scenario.as_deref().unwrap_or("—"),
+        s.matches_done,
+        s.key_matches,
+        s.maxed_count,
+        s.division,
+        s.last_error.as_deref().unwrap_or("无错误"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bot_host::BotHost;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    fn get(port: u16, path: &str, token: Option<&str>) -> (u16, String) {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let target = match token {
+            Some(t) => format!("{path}?t={t}"),
+            None => path.to_string(),
+        };
+        let req = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        let code: u16 = out
+            .split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        let body = out.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+        (code, body)
+    }
+
+    fn post(port: u16, action: &str, token: Option<&str>) -> (u16, String) {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let body = format!("{{\"action\":\"{action}\"}}");
+        let target = match token {
+            Some(t) => format!("/api/command?t={t}"),
+            None => "/api/command".to_string(),
+        };
+        let req = format!(
+            "POST {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        let code: u16 = out
+            .split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        let body = out.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+        (code, body)
+    }
+
+    #[test]
+    fn lan_status_readable_locally_and_command_needs_token() {
+        let host = BotHost::new();
+        let mut srv = LanServer::start(host.lan_control(), 0, "secret".to_string())
+            .expect("应能起 LAN 服务（端口 0 自动分配）");
+        let port = srv.port();
+        // 本机读不需要 Token。
+        let (code, body) = get(port, "/api/status", None);
+        assert_eq!(code, 200, "本机读应放行：{body}");
+        assert!(body.contains("running"), "状态 JSON 应含 running：{body}");
+        // 操作无 Token → 401。
+        let (code, _) = post(port, "pause", None);
+        assert_eq!(code, 401);
+        // 操作带错 Token → 401；带对 Token → 200（未运行也返回当前状态）。
+        let (code, _) = post(port, "pause", Some("wrong"));
+        assert_eq!(code, 401);
+        let (code, body) = post(port, "pause", Some("secret"));
+        assert_eq!(code, 200, "{body}");
+        srv.stop();
+    }
+
+    #[test]
+    fn lan_port_conflict_errors_honestly() {
+        let host = BotHost::new();
+        let mut srv1 =
+            LanServer::start(host.lan_control(), 0, String::new()).expect("第一个应能起");
+        let port = srv1.port();
+        let err = LanServer::start(host.lan_control(), port, String::new()).unwrap_err();
+        assert!(err.contains("已被占用"), "端口占用应明说：{err}");
+        srv1.stop();
+    }
+}

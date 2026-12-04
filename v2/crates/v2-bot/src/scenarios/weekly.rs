@@ -27,10 +27,11 @@
 //!   停止场次由引擎调 [`WeeklyScenario::check_match_stop`] 判定。
 
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
 
 use v2_core::AppConfig;
 
+use crate::home_guide::ReturnToHomeGuide;
+use crate::post_match::PostMatchActivityController;
 use crate::scenarios::{
     classify_menu, count_detect, cx, cy, detect_difficulty_options, find_tile_offset,
     has_ocr_ok_button, has_ok_button, norm, word_contains, MenuScreen, Seq, DIFFICULTIES,
@@ -516,11 +517,19 @@ pub struct WeeklyScenario {
     options_tries: i32,
     handoff_target: Option<String>,
     handoff_done: bool,
+    /// 接力退出受阻（非中性页连 Back 8 次以上仍回不去）：照 C# 做法照样交班，
+    /// 不在未知落点盲按 A（见 `handle_handoff`）。
+    handoff_force: bool,
     stop_requested: bool,
     last_screen: MenuScreen,
     last_wk: WkScreen,
     streak: i32,
-    title_since: Option<Instant>,
+    /// 赛后活动任务页状态机（G06：step 开头优先拦截）。
+    pm: PostMatchActivityController,
+    /// 启动引导（G07：停在别的模块页时 B 收敛回主菜单/比赛页）。
+    guide: ReturnToHomeGuide,
+    /// 待发动作队列创建时的界面（B8 守卫：排空期间分类变了就清队列交回决策）。
+    seq_screen: Option<(WkScreen, MenuScreen)>,
 }
 
 impl WeeklyScenario {
@@ -551,15 +560,19 @@ impl WeeklyScenario {
             options_tries: 0,
             handoff_target: None,
             handoff_done: false,
+            handoff_force: false,
             stop_requested: false,
             last_screen: MenuScreen::Unknown,
             last_wk: WkScreen::None,
             streak: 0,
-            title_since: None,
+            pm: PostMatchActivityController::new(),
+            guide: ReturnToHomeGuide::new(),
+            seq_screen: None,
         }
     }
 
-    /// 是否应停止挂机（全部刷完且无接力，或接力已交出）。
+    /// 是否应停止挂机（全部刷完且无接力配置时）。
+    /// 有接力配置时不由本场景停机——接力目标由引擎切换场景（B2）。
     #[must_use]
     pub fn should_stop(&self) -> bool {
         self.stop_requested
@@ -631,7 +644,7 @@ impl WeeklyScenario {
         }
         self.seq.push(BotAction::Confirm);
         self.set_phase(WkPhase::IntroPopups);
-        self.seq.next().unwrap_or(BotAction::Confirm)
+        self.seq.next().unwrap_or(BotAction::Nothing)
     }
 
     /// 通用弹窗推进（C# `HandlePopupAsync` 的键序部分）：
@@ -643,7 +656,7 @@ impl WeeklyScenario {
         } else {
             self.seq.push(BotAction::Confirm);
         }
-        self.seq.next().unwrap_or(BotAction::Confirm)
+        self.seq.next().unwrap_or(BotAction::Nothing)
     }
 
     /// 介绍页按「进入」（C# `PressIntroEnterAsync`）：
@@ -660,7 +673,7 @@ impl WeeklyScenario {
         } else {
             self.seq.push(BotAction::Confirm);
         }
-        self.seq.next().unwrap_or(BotAction::Confirm)
+        self.seq.next().unwrap_or(BotAction::Nothing)
     }
 
     /// 活动已完成 → 拉黑槽位并返回列表换下一个（C# `RetireCompletedEventAsync`）。
@@ -753,7 +766,7 @@ impl WeeklyScenario {
                 self.seq.push_n(BotAction::DpadDown, 4);
                 self.seq.push(BotAction::Confirm);
                 self.plan_step = PlanStep::Options;
-                self.seq.next().unwrap_or(BotAction::Confirm)
+                self.seq.next().unwrap_or(BotAction::Nothing)
             }
             PlanStep::Options => {
                 if wk != WkScreen::AutoConfigOptions {
@@ -774,7 +787,7 @@ impl WeeklyScenario {
                     self.seq.push(BotAction::Confirm);
                 }
                 self.plan_step = PlanStep::Exiting;
-                self.seq.next().unwrap_or(BotAction::Confirm)
+                self.seq.next().unwrap_or(BotAction::Nothing)
             }
             PlanStep::Exiting => {
                 if wk == WkScreen::TeamEffortHome {
@@ -849,7 +862,7 @@ impl WeeklyScenario {
                 self.seq.push_n(BotAction::DpadDown, 2);
                 self.seq.push_n(BotAction::DpadLeft, 6);
                 self.seq.push(BotAction::Confirm);
-                Some(self.seq.next().unwrap_or(BotAction::Confirm))
+                Some(self.seq.next().unwrap_or(BotAction::Nothing))
             }
             MenuScreen::MatchHub => {
                 if self.hub_step > 3 {
@@ -960,7 +973,7 @@ impl WeeklyScenario {
                 // 默认焦点在「取消」：先上×1 再 A。
                 self.seq.push(BotAction::DpadUp);
                 self.seq.push(BotAction::Confirm);
-                Some(self.seq.next().unwrap_or(BotAction::Confirm))
+                Some(self.seq.next().unwrap_or(BotAction::Nothing))
             }
             _ => None,
         };
@@ -1253,6 +1266,9 @@ impl WeeklyScenario {
     }
 
     /// Handoff 阶段：到中性页（主菜单/比赛页）后交出接力目标。
+    /// C# `HandleHandoffAsync` 同款：确认框先 B 尝试取消，3 次后按 A（视为
+    /// 确认退出）；其它页只管 B 退，8 次仍回不去也照样交班（目标模块自带 B 逃生）。
+    /// 绝不在未知落点盲按 A——旧实现 3 次 Back 无果后直接 Confirm，落点页未知。
     fn handle_handoff(&mut self, ml: MenuScreen, obs: &Observation) -> Option<BotAction> {
         if self.handoff_done {
             return Some(BotAction::Nothing);
@@ -1261,12 +1277,23 @@ impl WeeklyScenario {
             // 活动列表的词会干扰目标模块的界面判定，绝不在列表上直接交班。
             return None;
         }
-        if ml == MenuScreen::HasConfirm || has_ok_button(obs) {
+        if ml == MenuScreen::HasConfirm {
+            // 返回途中的确认框：先 B 尝试取消，3 次后按 A（视为确认退出）。
+            self.attempts += 1;
+            if self.attempts <= 3 {
+                return Some(BotAction::Back);
+            }
+            return Some(BotAction::Confirm);
+        }
+        if has_ok_button(obs) {
+            // 盖在已知页上的单键弹窗：按弹窗规则推进（有取消先上移再 A）。
             return Some(self.handle_popup(obs));
         }
         self.attempts += 1;
-        if self.attempts > 3 {
-            return Some(BotAction::Confirm);
+        if self.attempts > 8 {
+            // 退出受阻也照样交班：目标模块自带 B 逃生，绝不停在原地。
+            self.handoff_force = true;
+            return Some(BotAction::Nothing);
         }
         Some(BotAction::Back)
     }
@@ -1306,15 +1333,60 @@ impl Scenario for WeeklyScenario {
     }
 
     fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
-        if let Some(a) = self.seq.next() {
-            return a;
-        }
         let wk = classify_weekly(obs);
         let ml = if wk == WkScreen::None {
             classify_menu(obs)
         } else {
             MenuScreen::Unknown
         };
+        // G06：赛后活动任务页优先拦截（与 C# `RunOnce` 开头同位置）。
+        if let Some(a) = self
+            .pm
+            .step(obs, cfg.post_match_activity.auto_advance_weekly_tasks)
+        {
+            return a;
+        }
+        // G07：启动引导——停在别的模块页时 B 收敛回主菜单/比赛页；
+        // 共用比赛流程界面立即放行。
+        // 注意：`LeagueSquadPage` 不在共用比赛流程里——它是联赛模块的站位页，
+        // 对本场景是“其他模块残留页”，必须进引导（C# `IsSharedMatchFlow` 含它
+        // 是因为联赛模块的换人巡逻用它；联赛模块那边它是本模块页，本就跳过）。
+        let shared_flow = matches!(
+            ml,
+            MenuScreen::MatchStartPage
+                | MenuScreen::InMatch
+                | MenuScreen::FullTime
+                | MenuScreen::DifficultyPage
+                | MenuScreen::HasConfirm
+                | MenuScreen::KeyMatchDialog
+        );
+        if let Some(a) = self.guide.step(
+            ml == MenuScreen::MainMenu,
+            wk != WkScreen::None,
+            // 其他模块残留页的词证据（联赛站位/物品页、天梯、种马专有词）。
+            ml == MenuScreen::LeagueSquadPage
+                || obs.contains_joined("整体实力")
+                || obs.contains_joined("我的联赛物品")
+                || obs.contains_joined("种马")
+                || obs.contains_joined("天梯"),
+            ml == MenuScreen::MatchHub,
+            shared_flow,
+        ) {
+            return a;
+        }
+        // 待发动作队列先排空，但每拍核对分类（B8）：排队期间界面变了
+        // （如已按 A 离开当前页），剩下的键不再属于当前界面，清掉交回决策。
+        if !self.seq.is_empty() {
+            if let Some(prev) = self.seq_screen {
+                if prev != (wk, ml) {
+                    self.seq.clear();
+                }
+            }
+            if let Some(a) = self.seq.next() {
+                return a;
+            }
+        }
+        self.seq_screen = Some((wk, ml));
         if wk == self.last_wk && ml == self.last_screen {
             self.streak += 1;
         } else {
@@ -1328,17 +1400,15 @@ impl Scenario for WeeklyScenario {
             self.focus_miss_at_advice = false;
             self.intro_enter_tries = 0;
         }
-        // Handoff：到中性页即交出目标。
+        // Handoff：到中性页（或退出受阻 8 次以上）即交出目标。
+        // B2：交接力时不置 `stop_requested`——停机信号会盖掉接力，引擎停机；
+        // 无接力配置时才停机。
         if self.phase == WkPhase::Handoff {
-            if matches!(ml, MenuScreen::MainMenu | MenuScreen::MatchHub)
-                || (wk == WkScreen::None
-                    && matches!(ml, MenuScreen::MainMenu | MenuScreen::MatchHub))
-            {
+            if matches!(ml, MenuScreen::MainMenu | MenuScreen::MatchHub) || self.handoff_force {
                 let target = cfg.weekly.after_complete_module.trim().to_string();
                 if !target.is_empty() {
                     self.handoff_target = Some(target);
                     self.handoff_done = true;
-                    self.stop_requested = true;
                     return BotAction::Nothing;
                 }
                 self.stop_requested = true;
@@ -1381,28 +1451,22 @@ impl Scenario for WeeklyScenario {
         }
         // 通用流程（比赛中/终场/弹窗/起始页/标题画面）。
         match ml {
-            MenuScreen::InMatch => BotAction::IdleTap,
-            MenuScreen::FullTime
-            | MenuScreen::HasConfirm
-            | MenuScreen::KeyMatchDialog
-            | MenuScreen::PurchaseDialog => BotAction::Confirm,
+            // B1：比赛中不回 IdleTap，交给 MatchBrain（见 MyLeague 同款注释）。
+            MenuScreen::InMatch => BotAction::Nothing,
+            MenuScreen::FullTime | MenuScreen::HasConfirm => BotAction::Confirm,
+            // B6：关键比赛弹窗与购买确认弹窗交给 MatchBrain 的专属处理
+            //（Up+Confirm），本场景盲按 A 会落在取消上。
+            MenuScreen::KeyMatchDialog | MenuScreen::PurchaseDialog => BotAction::Nothing,
             MenuScreen::MatchStartPage => BotAction::Confirm,
-            MenuScreen::MatchPause => BotAction::Back,
+            // G04：暂停菜单不无条件按 B——交还 MatchBrain（见 MyLeague B4）。
+            MenuScreen::MatchPause => BotAction::Nothing,
             MenuScreen::MainMenu => {
                 self.set_phase(WkPhase::Flow);
                 BotAction::Wait(800)
             }
-            MenuScreen::TitleScreen => match self.title_since {
-                None => {
-                    self.title_since = Some(Instant::now());
-                    BotAction::Wait(2000)
-                }
-                Some(since) if since.elapsed() > Duration::from_secs(30) => {
-                    self.title_since = None;
-                    BotAction::PressX
-                }
-                Some(_) => BotAction::Wait(2000),
-            },
+            // G16：标题画面宽限改走引擎/共享层统一逻辑（`TitleGrace`）；
+            // 本场景只交还 Nothing。
+            MenuScreen::TitleScreen => BotAction::Nothing,
             _ => BotAction::Wait(1500),
         }
     }

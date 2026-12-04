@@ -54,6 +54,47 @@ impl fmt::Display for CorruptConfig {
 
 impl Error for CorruptConfig {}
 
+/// `update_on_disk` 的错误：区分“文件损坏”与“写盘 IO 失败”。
+/// 旧签名把磁盘满/权限失败/锁超时也包成 `CorruptConfig`，调用方看到“配置损坏”
+/// 无法区分；现在 IO 侧走 `Io` 变体，保留源错误。
+#[derive(Debug)]
+pub enum ConfigError {
+    /// JSON 解析失败（文件已被改名 `.bad` 留档）。
+    Corrupt(CorruptConfig),
+    /// 写盘失败（磁盘满、权限、跨进程锁超时等），文件本身未损坏。
+    Io(io::Error),
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Corrupt(e) => write!(f, "{e}"),
+            Self::Io(e) => write!(f, "配置写盘失败: {e}"),
+        }
+    }
+}
+
+impl Error for ConfigError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Corrupt(e) => Some(e),
+            Self::Io(e) => Some(e),
+        }
+    }
+}
+
+impl From<CorruptConfig> for ConfigError {
+    fn from(e: CorruptConfig) -> Self {
+        Self::Corrupt(e)
+    }
+}
+
+impl From<io::Error> for ConfigError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
 /// 定义一个按 i32 序列化的枚举（与 C# 枚举的默认 JSON 形状一致）。
 ///
 /// 未知数值不报错，而是进 `Unknown(i32)`，序列化时原样写回，
@@ -138,10 +179,12 @@ int_enum!(
 impl OcrEngineKind {
     /// 已删除的 `Windows` 引擎读取后一律按 `SimdPaddle` 处理
     ///（C# `OcrRecognizer.cs` 的读取处约定，不在配置加载里改写原值）。
+    /// 未知值一律按 `RapidV6` 处理（C# `OcrRecognizer.cs:667` 的 `default:` 分支）。
     #[must_use]
     pub fn effective(self) -> Self {
         match self {
             Self::Windows => Self::SimdPaddle,
+            Self::Unknown(_) => Self::RapidV6,
             other => other,
         }
     }
@@ -234,8 +277,9 @@ impl TimingConfig {
     /// 舍入用 C# `Math.Round` 默认的 round-half-to-even（Rust `f64::round` 是
     /// half-away-from-zero，故这里手写）。
     pub fn try_parse_seconds(min_text: &str, max_text: &str) -> Result<(i32, i32), &'static str> {
-        let min_sec: f64 = min_text.parse().map_err(|_| "请输入有效数字")?;
-        let max_sec: f64 = max_text.parse().map_err(|_| "请输入有效数字")?;
+        // C# double.TryParse 默认接受首尾空白；Rust f64::parse 不接受，先 trim。
+        let min_sec: f64 = min_text.trim().parse().map_err(|_| "请输入有效数字")?;
+        let max_sec: f64 = max_text.trim().parse().map_err(|_| "请输入有效数字")?;
         // C# `(int)double` 是向零截断，且 NaN/越界时得 i32::MIN（x86 CVTTSD2SI 语义）。
         let min_raw = cs_double_to_int(round_half_even(min_sec * 1000.0));
         let max_raw = cs_double_to_int(round_half_even(max_sec * 1000.0));
@@ -1315,6 +1359,14 @@ impl AppConfig {
     /// 注意：C# 用原始文本子串判断字段"是否存在"，这里同样用子串判断，
     /// 行为与 C# 一致（包括极端情况下字段名出现在字符串值里的误判）。
     pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
+        // UTF-8 BOM：Windows 记事本默认带 BOM 保存；不去掉 serde_json 会报
+        // "expected value"，整份配置被当成损坏。UTF-16 BOM 在 load_from 的
+        // 字节层已转码，这里只处理已解码文本行首残留的 U+FEFF。
+        let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+        // 顶层 null：C# `Deserialize<AppConfig> ?? new AppConfig()` 返回默认配置。
+        if text.trim() == "null" {
+            return Ok(Self::default());
+        }
         let mut cfg: Self = serde_json::from_str(text)?;
         if !text.contains("\"SchemaVersion\"") {
             cfg.schema_version = 1;
@@ -1389,17 +1441,21 @@ impl AppConfig {
         for attempt in 0..3 {
             match fs::read(path) {
                 Ok(bytes) => {
-                    // C# File.ReadAllText：非法 UTF-8 字节按替换字符处理，不抛错。
-                    let text = String::from_utf8_lossy(&bytes);
+                    // C# File.ReadAllText：非法 UTF-8 字节按替换字符处理，不抛错；
+                    // 另处理 Windows 记事本写出的 UTF-8 / UTF-16 BOM（见 decode_json_bytes）。
+                    let text = crate::decode_json_bytes(&bytes);
                     return match Self::from_json(&text) {
                         Ok(cfg) => {
-                            // 是否发生过迁移：按 C# 的四个条件重算（from_json 已应用迁移，
+                            // 是否发生过迁移：按 C# 的条件重算（from_json 已应用迁移，
                             // 这里用“文本缺失迁移标记”判断是否需要回写）。
+                            // 另补 C# `AppConfig.cs:928` 的 `upgraded` 分支：SchemaVersion:2
+                            // 但四个标记齐全的文件，C# 也会回写升到 3，只看标记会漏掉。
                             let needs_save = save_on_upgrade
                                 && (!text.contains("\"SchemaVersion\"")
                                     || !text.contains("\"PreviewIntervalMigrated\"")
                                     || !text.contains("\"OcrEngineMigrated\"")
-                                    || !text.contains("\"MotionMode\""));
+                                    || !text.contains("\"MotionMode\"")
+                                    || raw_schema_version(&text) < CURRENT_SCHEMA_VERSION);
                             if needs_save {
                                 let _ = cfg.save_to(path);
                             }
@@ -1436,18 +1492,23 @@ impl AppConfig {
     /// 保存配置，对应 C# `Save(path)`。
     ///
     /// - `load_failed` 的实例拒绝写回（返回 `Ok`，不碰文件）；
+    /// - Windows 上先拿与 C# `WithConfigMutex` 同名的命名 Mutex（3s 超时，拿不到
+    ///   返回 `Err(TimedOut)`，本次不写盘），再原子替换；Linux 上没有等价的
+    ///   命名互斥体，不做跨进程加锁——同一路径的并发 Save 依赖原子 rename
+    ///   不损坏文件，但后写者可能覆盖先写者的字段（调用方应避免多进程同时写）；
     /// - 原子替换：写进程唯一的临时文件后 rename 覆盖，失败重试 3 次，
     ///   临时文件残留会被清理；
     /// - 父目录不存在时自动创建。
-    ///
-    /// 已知差异：C# 用 Windows 命名 Mutex 做跨进程串行（`WithConfigMutex`），
-    /// Linux 上没有等价的命名互斥体，这里不做跨进程加锁；同一路径的并发
-    /// Save 依赖原子 rename 不损坏文件，但后写者可能覆盖先写者的字段
-    ///（与 C# 加锁前的 TOCTOU 风险相同量级，调用方应避免多进程同时写）。
     pub fn save_to(&self, path: &Path) -> io::Result<()> {
         if self.load_failed {
             return Ok(());
         }
+        with_config_mutex(path, || self.save_to_locked(path))
+    }
+
+    /// `save_to` 的锁内实现（`update_on_disk` / `save_preserving_*` 已持锁时
+    /// 直接调这里，避免重复拿锁）。
+    fn save_to_locked(&self, path: &Path) -> io::Result<()> {
         let text = serde_json::to_string_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         if let Some(parent) = path.parent() {
@@ -1474,41 +1535,157 @@ impl AppConfig {
     }
 
     /// 「只改一小块配置」的安全写法，对应 C# `UpdateOnDisk`：
-    /// 重新读磁盘上的最新配置 → 改 → 写回，避免用旧快照整份覆盖另一个进程
-    /// 刚写进去的字段。`load_failed` 时跳过。返回 `Ok(false)` 表示跳过。
+    /// 跨进程锁内重新读磁盘上的最新配置 → 改 → 写回，避免用旧快照整份覆盖
+    /// 另一个进程刚写进去的字段。`load_failed` 或拿不到跨进程锁时跳过，
+    /// 返回 `Ok(false)`。IO 错误与损坏用 [`ConfigError`] 区分。
     pub fn update_on_disk(
         path: &Path,
         mutate: impl FnOnce(&mut Self),
-    ) -> Result<bool, CorruptConfig> {
+    ) -> Result<bool, ConfigError> {
+        // 锁包住“重读→改→写回”全程（与 C# UpdateOnDisk 一致）；Windows 上
+        // 同一线程重复拿同一命名 Mutex 是可重入的，内层的 save_to 不会死锁。
+        #[cfg(windows)]
+        let _lock = match ConfigMutexGuard::acquire(path) {
+            Some(g) => g,
+            None => return Ok(false),
+        };
         let mut fresh = Self::load_from(path, false)?;
         if fresh.load_failed {
             return Ok(false);
         }
         mutate(&mut fresh);
-        fresh.save_to(path).map_err(|e| CorruptConfig {
-            path: path.to_path_buf(),
-            reason: e.to_string(),
-        })?;
+        fresh.save_to(path)?;
         Ok(true)
     }
 
     /// 在写回前从磁盘重读跨进程共享字段（`HidHide.DisabledPadDevs` /
     /// `GamePaths`），对应 C# `SavePreservingCrossProcessFields`。
+    /// 重读与写回在同一把跨进程锁内完成，消除锁外重读的 TOCTOU 竞态。
     pub fn save_preserving_cross_process_fields(&mut self, path: &Path) -> io::Result<()> {
         if self.load_failed {
             return Ok(());
         }
-        if let Ok(fresh) = Self::load_from(path, false) {
-            if !fresh.load_failed {
-                self.hid_hide.disabled_pad_devs = fresh.hid_hide.disabled_pad_devs;
-                self.game_paths = fresh.game_paths;
+        with_config_mutex(path, || {
+            if let Ok(fresh) = Self::load_from(path, false) {
+                if !fresh.load_failed {
+                    self.hid_hide.disabled_pad_devs = fresh.hid_hide.disabled_pad_devs;
+                    self.game_paths = fresh.game_paths;
+                }
             }
-        }
-        self.save_to(path)
+            self.save_to_locked(path)
+        })
     }
 }
 
-fn tmp_path_for(target: &Path) -> PathBuf {
+/// 文件里原始的 `SchemaVersion`（缺失/非数字时按 1 计，与 `from_json` 的
+/// 隐式老版本一致）。只在 `load_from` 的回写判断里用：`from_json` 已把版本
+/// 升到当前值，从解析结果里已看不出原文版本。
+fn raw_schema_version(text: &str) -> i32 {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|v| v.get("SchemaVersion")?.as_i64())
+        .map(|v| v.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
+        .unwrap_or(1)
+}
+
+// ---------------------------------------------------------------------------
+// 跨进程配置写锁（Windows 命名 Mutex，C6）
+// ---------------------------------------------------------------------------
+
+/// 与 C# `AppConfig.WithConfigMutex` 同名的互斥体名。
+/// `Local\EfootballBot-Intl-Config-Save`（`AppIdentity.ConfigSaveMutex`），多开时
+/// 再拼 `-{profile}`；自定义路径按 C# `PathLockSuffix` 的思路用路径哈希派生后缀
+///（哈希算法与 C# 不同：C# 用 SHA-256 前 4 字节，这里用 std 哈希——同一路径的
+/// Rust 进程之间互斥；默认路径与 C# 同名，可与 C# 进程互斥）。
+/// 父目录恰好叫 `data` 时按默认路径处理（标准布局 `data/config.json`）；
+/// 其他父目录名（自定义路径）走哈希后缀。
+#[cfg(windows)]
+fn config_mutex_name(path: &Path) -> String {
+    const BASE: &str = r"Local\EfootballBot-Intl-Config-Save";
+    if let Some(parent) = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+    {
+        if let Some(profile) = parent.strip_prefix("profile-") {
+            if !profile.is_empty() {
+                return format!("{BASE}-{profile}");
+            }
+        }
+        if parent != "data" {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+            let mut h = DefaultHasher::new();
+            path.as_os_str().hash(&mut h);
+            return format!("{BASE}-{:08X}", h.finish() as u32);
+        }
+    }
+    BASE.to_string()
+}
+
+/// 持有的命名 Mutex 句柄；`Drop` 时释放并关闭（与 C# 的 `using var mutex` 一致）。
+#[cfg(windows)]
+struct ConfigMutexGuard {
+    handle: windows::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl ConfigMutexGuard {
+    /// 3s 超时拿锁（与 C# `WithConfigMutex` 默认 3000ms 一致）；拿不到返回 `None`。
+    /// 上个持有者崩溃（`WAIT_ABANDONED`）时锁已归我们，与 C# 的
+    /// `AbandonedMutexException → owned` 一致。
+    fn acquire(path: &Path) -> Option<Self> {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+        let name = config_mutex_name(path);
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let handle = unsafe { CreateMutexW(None, false, PCWSTR::from_raw(wide.as_ptr())) }.ok()?;
+        let waited = unsafe { WaitForSingleObject(handle, 3000) };
+        if waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED {
+            Some(Self { handle })
+        } else {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ConfigMutexGuard {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::ReleaseMutex;
+        unsafe {
+            let _ = ReleaseMutex(self.handle);
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+/// 在跨进程配置锁内执行写盘操作（Windows；Linux 上直接执行）。
+/// 拿不到锁时返回 `Err(TimedOut)`，调用方按“本次未写盘”处理（与 C# 的
+/// `LogMutexTimeout` 后跳过一致，只是 Rust 把跳过显式报给调用方）。
+#[cfg(windows)]
+fn with_config_mutex<T>(path: &Path, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    let _guard = ConfigMutexGuard::acquire(path).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "等待跨进程配置锁超时（3s），本次未写盘",
+        )
+    })?;
+    f()
+}
+
+#[cfg(not(windows))]
+fn with_config_mutex<T>(_path: &Path, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    f()
+}
+
+/// 进程唯一的临时文件名（pid+纳秒+计数器），供 config 与 daily-stats 共用。
+pub(crate) fn tmp_path_for(target: &Path) -> PathBuf {
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1889,6 +2066,110 @@ mod tests {
         let cfg = AppConfig::from_json(r#"{"SchemaVersion": 3, "OcrEngine": 1}"#).unwrap();
         assert_eq!(cfg.ocr_engine, OcrEngineKind::Windows);
         assert_eq!(cfg.ocr_engine.effective(), OcrEngineKind::SimdPaddle);
+    }
+
+    #[test]
+    fn ocr_engine_unknown_effective_is_rapid_v6() {
+        // C# OcrRecognizer.cs:667 default: → RapidV6；未知值不许原样漏出去。
+        assert_eq!(
+            OcrEngineKind::Unknown(99).effective(),
+            OcrEngineKind::RapidV6
+        );
+        assert_eq!(
+            OcrEngineKind::Unknown(-1).effective(),
+            OcrEngineKind::RapidV6
+        );
+        assert_eq!(
+            OcrEngineKind::SimdPaddle.effective(),
+            OcrEngineKind::SimdPaddle
+        );
+    }
+
+    #[test]
+    fn duplicate_keys_currently_error_unlike_csharp_last_wins() {
+        // 已知差异（C19，未修）：C# System.Text.Json 对重复键取最后一个值；
+        // serde derive 遇到重复已知字段直接报错，文件会被改名 .bad。
+        // 要 last-wins 需给全部 24 个配置段手写 Deserialize，改动过大，暂不修。
+        let err = AppConfig::from_json(r#"{"Theme": "Sky", "Theme": "Violet"}"#).unwrap_err();
+        assert!(err.to_string().contains("duplicate field"));
+    }
+
+    #[test]
+    fn top_level_null_is_default_config() {
+        // C# Deserialize<AppConfig> ?? new AppConfig()。
+        let cfg = AppConfig::from_json("null").unwrap();
+        assert_eq!(cfg, AppConfig::default());
+        let cfg = AppConfig::from_json("  null  \n").unwrap();
+        assert_eq!(cfg, AppConfig::default());
+    }
+
+    #[test]
+    fn try_parse_seconds_accepts_surrounding_whitespace() {
+        // C# double.TryParse 默认接受首尾空白。
+        assert_eq!(
+            TimingConfig::try_parse_seconds(" 1 ", "\t4\n"),
+            Ok((1000, 4000))
+        );
+    }
+
+    #[test]
+    fn bom_config_loads_instead_of_going_bad() {
+        let dir = temp_dir("bom");
+        let path = dir.join("config.json");
+        // UTF-8 BOM（Windows 记事本默认）：不得改名 .bad 跑默认。
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(br#"{"SchemaVersion": 3, "Theme": "Sky"}"#);
+        fs::write(&path, &bytes).unwrap();
+        let cfg = AppConfig::load_from(&path, false).unwrap();
+        assert_eq!(cfg.theme, "Sky");
+        assert!(path.exists());
+        assert!(!PathBuf::from(format!("{}.bad", path.display())).exists());
+
+        // UTF-16 LE BOM：转码后解析。
+        let text = r#"{"SchemaVersion": 3, "Theme": "Violet"}"#;
+        let mut bytes16 = vec![0xFF, 0xFE];
+        for u in text.encode_utf16() {
+            bytes16.extend_from_slice(&u.to_le_bytes());
+        }
+        fs::write(&path, &bytes16).unwrap();
+        let cfg = AppConfig::load_from(&path, false).unwrap();
+        assert_eq!(cfg.theme, "Violet");
+        assert!(!PathBuf::from(format!("{}.bad", path.display())).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_v2_with_all_markers_still_writes_back_v3() {
+        // C# AppConfig.cs:928：upgraded 分支——SchemaVersion:2 但四个标记齐全，
+        // 也要回写升到 3；只看标记会漏掉，磁盘版本号永久滞后。
+        let dir = temp_dir("schemav2");
+        let path = dir.join("config.json");
+        fs::write(
+            &path,
+            r#"{"SchemaVersion": 2, "PreviewIntervalMigrated": true,
+                "OcrEngineMigrated": true, "Appearance": {"MotionMode": 0}}"#,
+        )
+        .unwrap();
+        let cfg = AppConfig::load_from(&path, true).unwrap();
+        assert_eq!(cfg.schema_version, 3);
+        let on_disk = AppConfig::load_from(&path, false).unwrap();
+        assert_eq!(on_disk.schema_version, 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_on_disk_io_error_is_not_corrupt() {
+        // /proc 不可写：load 读不到文件 → 默认配置；save 建目录失败 → IO 错误，
+        // 必须报 Io 而不是 CorruptConfig。
+        let path = PathBuf::from(format!(
+            "/proc/v2-core-io-err-{}/config.json",
+            std::process::id()
+        ));
+        let err = AppConfig::update_on_disk(&path, |c| c.theme = "Sky".to_string()).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::Io(_)),
+            "应为 IO 错误，实际: {err:?}"
+        );
     }
 
     #[test]

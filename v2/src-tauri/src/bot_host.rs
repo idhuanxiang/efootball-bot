@@ -30,10 +30,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime};
 
+#[cfg(target_os = "windows")]
+use std::time::Instant;
+
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
-use v2_bot::engine::{BotEngine, SideChannelOutcome};
+use v2_bot::engine::{BotEngine, HotApplyReport, SideChannelOutcome};
 use v2_bot::scenarios::{all_scenarios, find_module, MODULES};
 use v2_core::config::{config_path, daily_stats_path, data_dir};
 use v2_core::{AppConfig, CalDate, DailyStatsStore};
@@ -41,6 +44,21 @@ use v2_net::{measure, resolve_domain};
 use v2_net::{
     MatchSummary, NetMonitor, ProbeMethod, ProbeTarget, TargetKind, TargetStore, STORE_VERSION,
 };
+
+use crate::audio;
+use crate::file_log;
+use crate::frame_ring::{self, FrameRing};
+use crate::gpu;
+use crate::lan_server::{self, LanServer};
+use crate::notifier::Feed;
+use crate::sampling::{self, SharedSampling};
+
+#[cfg(target_os = "windows")]
+use crate::frame_ring::StaleTracker;
+#[cfg(target_os = "windows")]
+use crate::parker;
+#[cfg(target_os = "windows")]
+use crate::restart;
 
 #[cfg(target_os = "windows")]
 use v2_input::PadSharedMapping;
@@ -187,6 +205,44 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// 线程 join 失败时 panic 负载的可读文本（`&str` / `String` 常见两种）。
+fn panic_payload(err: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = err.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = err.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "未知 panic".to_string()
+    }
+}
+
+/// 最小 base64 编码（标准字母表；`preview_frame` 用，不引新依赖）。
+pub(crate) fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // 对前端的 DTO（字段名 snake_case，与前端 api.ts 的约定一字不差）
 // ---------------------------------------------------------------------------
@@ -203,6 +259,237 @@ pub struct BotStatus {
     pub skipped_matches: u32,
     pub last_action: Option<String>,
     pub last_error: Option<String>,
+    /// 全局热键（默认 Ctrl+T）是否已注册。钩子未落地（M1）时为 false，
+    /// 前端据此显示“热键不可用，请用界面按钮暂停/停止”提示芯片。
+    pub hotkey_available: bool,
+    /// 满级球员检出数（引擎暂无该计数，填 0，不编造）。
+    pub maxed_count: u32,
+    /// AI 天梯当前组别（引擎暂无该计数，填 0，不编造）。
+    pub division: i32,
+    /// AI 天梯当前实力评分（引擎暂无该计数，填 0，不编造）。
+    pub rating: i32,
+    /// 警告列表（如 HDR 开启）。HDR 检测需 DXGI，本批未接线，保持空数组。
+    pub warnings: Vec<String>,
+}
+
+/// G20：`set_config` 的回执（契约 1 `apply_hot_config` 的结果）。
+/// 前端暂不展示，先记日志 + 返回数据（第四波改 `api.ts` 的 `call<void>` 类型）。
+#[derive(Debug, Clone, Serialize)]
+pub struct SetConfigResult {
+    /// 已热更新的配置段（引擎在跑时才有）。
+    pub applied: Vec<String>,
+    /// 改了但需重启挂机才生效的配置段。
+    pub needs_restart: Vec<String>,
+    pub message: String,
+}
+
+/// G30：`preview_frame` 的返回值（PNG base64 + 元信息）。
+#[derive(Debug, Clone, Serialize)]
+pub struct PreviewFrameDto {
+    /// PNG 字节的 base64（≤640 宽）。
+    pub png_base64: String,
+    pub width: u32,
+    pub height: u32,
+    pub black: bool,
+    /// 帧时间戳（RFC3339）。
+    pub at: String,
+}
+
+/// G29：`lan_status` 的返回值。
+#[derive(Debug, Clone, Serialize)]
+pub struct LanStatus {
+    pub running: bool,
+    pub url: String,
+    pub port: u16,
+}
+
+/// G29：LAN 服务的控制句柄（只带 Arc；与 GUI 命令共用同一套自由函数）。
+pub(crate) struct LanControl {
+    pub engine: Arc<Mutex<Option<BotEngine>>>,
+    pub state: Arc<Mutex<HostState>>,
+    pub notify: Arc<Feed>,
+}
+
+/// 状态快照的自由函数版（GUI 命令与 LAN 服务共用；见 `BotHost::status`）。
+fn status_snapshot(
+    engine: &Arc<Mutex<Option<BotEngine>>>,
+    state: &Arc<Mutex<HostState>>,
+) -> BotStatus {
+    let (has_engine, paused, active, matches, key, skipped, maxed, division, rating) = {
+        let guard = lock(engine);
+        match guard.as_ref() {
+            Some(e) => (
+                true,
+                e.is_paused(),
+                e.active_scenario_id().map(str::to_string),
+                e.matches_done(),
+                e.key_matches_done(),
+                e.skipped_matches(),
+                // G35：契约 6 的引擎 getter 回填（有就填，没有填 0，不编造）。
+                // `division()` 是 String（如 "钻石3"）；前端要 number，
+                // 能整段解析就解析，解析不出填 0（前端 0 显示为 —）。
+                e.maxed_count(),
+                e.division().parse::<i32>().unwrap_or(0),
+                e.rating() as i32,
+            ),
+            None => (false, false, None, 0, 0, 0, 0, 0, 0),
+        }
+    };
+    let st = lock(state);
+    BotStatus {
+        running: st.running,
+        paused,
+        stopped: has_engine && !st.running,
+        active_scenario: active,
+        matches_done: matches,
+        key_matches: key,
+        skipped_matches: skipped,
+        last_action: st.last_action.clone(),
+        last_error: st.last_error.clone(),
+        hotkey_available: st.hotkey_available,
+        maxed_count: maxed,
+        division,
+        rating,
+        warnings: st.warnings.clone(),
+    }
+}
+
+/// 暂停的自由函数版（GUI 命令与 LAN 服务共用）。
+fn pause_inner(engine: &Arc<Mutex<Option<BotEngine>>>, state: &Arc<Mutex<HostState>>) -> BotStatus {
+    let running = lock(state).running;
+    if running {
+        if let Some(e) = lock(engine).as_mut() {
+            e.set_paused(true);
+        }
+        // 合入修正：`bot_status` 只读缓存（见 `HostState` 字段注释），
+        // 这里必须同步置 `st.paused`，否则前端轮询的状态永远显示未暂停。
+        let mut st = lock(state);
+        st.paused = true;
+        st.push_log("info", "已暂停");
+    }
+    status_snapshot(engine, state)
+}
+
+/// 恢复的自由函数版（GUI 命令与 LAN 服务共用）。
+fn resume_inner(
+    engine: &Arc<Mutex<Option<BotEngine>>>,
+    state: &Arc<Mutex<HostState>>,
+) -> BotStatus {
+    let running = lock(state).running;
+    if running {
+        if let Some(e) = lock(engine).as_mut() {
+            e.set_paused(false);
+        }
+        // 合入修正：同 `pause_inner`，缓存 `paused` 必须同步回落。
+        let mut st = lock(state);
+        st.paused = false;
+        st.push_log("info", "已恢复");
+    }
+    status_snapshot(engine, state)
+}
+
+/// 单步的自由函数版（GUI 命令与 LAN 服务共用）。
+fn step_inner(engine: &Arc<Mutex<Option<BotEngine>>>, state: &Arc<Mutex<HostState>>) -> BotStatus {
+    let running = lock(state).running;
+    if running {
+        let paused = lock(engine).as_ref().is_some_and(BotEngine::is_paused);
+        if paused {
+            if let Some(e) = lock(engine).as_mut() {
+                e.request_step();
+            }
+            lock(state).push_log("info", "单步执行");
+        }
+    }
+    status_snapshot(engine, state)
+}
+
+/// 停止的自由函数版（GUI 命令与 LAN 服务共用；含通知会话结束 + 取消静音）。
+/// 文件日志由 `push_log` 的调用方（`BotHost::log`）负责，这里只写内存环——
+/// LAN 路径的日志同样进内存环，前端 `get_logs` 可见。
+fn stop_inner(
+    engine: &Arc<Mutex<Option<BotEngine>>>,
+    state: &Arc<Mutex<HostState>>,
+    notify: &Arc<Feed>,
+) -> BotStatus {
+    let running = lock(state).running;
+    if !running {
+        return status_snapshot(engine, state);
+    }
+    let handle = {
+        let mut st = lock(state);
+        st.stop.store(true, Ordering::Relaxed);
+        st.worker.take()
+    };
+    if let Some(handle) = handle {
+        let deadline = std::time::Instant::now() + STOP_JOIN_TIMEOUT;
+        while !handle.is_finished() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        if handle.is_finished() {
+            if let Err(e) = handle.join() {
+                lock(state).push_log(
+                    "error",
+                    format!("后台线程以 panic 结束：{}", panic_payload(&e)),
+                );
+            }
+        } else {
+            let mut st = lock(state);
+            st.worker = Some(handle);
+            st.push_log("warn", "后台线程 2 秒内未退出，已标记停止，线程将自行退出");
+        }
+    }
+    {
+        let mut st = lock(state);
+        st.running = false;
+        st.push_log("info", "已停止");
+    }
+    let summary = {
+        let (matches, key, maxed) = {
+            let guard = lock(engine);
+            match guard.as_ref() {
+                Some(e) => (e.matches_done(), e.key_matches_done(), e.maxed_count()),
+                None => (0, 0, 0),
+            }
+        };
+        format!("场次 {matches}（关键 {key}）· 满级 {maxed}")
+    };
+    notify.stopped(&summary);
+    notify.session_stop();
+    let (ok, msg) = audio::set_game_muted(false);
+    if !ok {
+        lock(state).push_log("info", msg);
+    }
+    status_snapshot(engine, state)
+}
+
+/// 日志的自由函数版（GUI 命令与 LAN 服务共用）。
+fn logs_inner(state: &Arc<Mutex<HostState>>, limit: usize) -> Vec<LogEntry> {
+    lock(state).logs.iter().rev().take(limit).cloned().collect()
+}
+
+/// LAN 服务调用的控制操作（与 GUI 命令同口径；`lan_server.rs` 用）。
+pub(crate) fn ctl_pause(ctrl: &LanControl) -> BotStatus {
+    pause_inner(&ctrl.engine, &ctrl.state)
+}
+
+pub(crate) fn ctl_resume(ctrl: &LanControl) -> BotStatus {
+    resume_inner(&ctrl.engine, &ctrl.state)
+}
+
+pub(crate) fn ctl_stop(ctrl: &LanControl) -> BotStatus {
+    stop_inner(&ctrl.engine, &ctrl.state, &ctrl.notify)
+}
+
+pub(crate) fn ctl_step(ctrl: &LanControl) -> BotStatus {
+    step_inner(&ctrl.engine, &ctrl.state)
+}
+
+pub(crate) fn ctl_status(ctrl: &LanControl) -> BotStatus {
+    status_snapshot(&ctrl.engine, &ctrl.state)
+}
+
+pub(crate) fn ctl_logs(ctrl: &LanControl, limit: usize) -> Vec<LogEntry> {
+    logs_inner(&ctrl.state, limit)
 }
 
 /// 模块清单条目（直接取 `v2_bot::scenarios::MODULES`）。
@@ -269,6 +556,12 @@ pub struct NetStatus {
     pub note: String,
     pub curve: Vec<i32>,
     pub recent_matches: Vec<MatchSummaryDto>,
+    /// 游戏服通道状态（监控统计推导）：`ok` / `down` / `unknown`。
+    pub game_channel: String,
+    /// GitHub 通道状态（`github.com` 等验证域的监控统计推导）：同上。
+    pub github_channel: String,
+    /// 更新服通道状态（update 类目标的监控统计推导）：同上。
+    pub update_source_channel: String,
 }
 
 impl Default for NetStatus {
@@ -304,6 +597,9 @@ impl Default for NetStatus {
             note: String::new(),
             curve: Vec::new(),
             recent_matches: Vec::new(),
+            game_channel: "unknown".to_string(),
+            github_channel: "unknown".to_string(),
+            update_source_channel: "unknown".to_string(),
         }
     }
 }
@@ -404,7 +700,8 @@ pub struct LogEntry {
 }
 
 /// 后台线程之外的宿主状态（`state` 锁内）。
-struct HostState {
+/// `pub(crate)`：`LanControl` 的 `state` 字段需要它（LAN 线程共用同一套自由函数）。
+pub(crate) struct HostState {
     worker: Option<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
     logs: VecDeque<LogEntry>,
@@ -422,6 +719,19 @@ struct HostState {
     active_scenario: Option<String>,
     paused: bool,
     engine_stopped: bool,
+    /// G15/G23：满级检出数、AI 天梯组别与评分的缓存（worker 每拍写回，
+    /// 与上面计数同口径；`division`/`rating` 是前端要的 number 形态）。
+    maxed_count: u32,
+    division: i32,
+    rating: i32,
+    /// N2：正在启动中（check→spawn 未完成）。`start` 在同一把锁内
+    /// 置起它，第二次并发 `start` 看到它就直接返回当前状态，不会起
+    /// 第二个 worker 线程。
+    starting: bool,
+    /// N17：全局热键是否已注册成功（`GlobalHotkey::register` 的结果）。
+    hotkey_available: bool,
+    /// G35：启动时缓存的警告（HDR/独显检测，Windows DXGI；检测不到为空）。
+    warnings: Vec<String>,
 }
 
 impl Default for HostState {
@@ -439,6 +749,12 @@ impl Default for HostState {
             active_scenario: None,
             paused: false,
             engine_stopped: false,
+            maxed_count: 0,
+            division: 0,
+            rating: 0,
+            starting: false,
+            hotkey_available: false,
+            warnings: Vec::new(),
         }
     }
 }
@@ -481,6 +797,20 @@ pub struct BotHost {
     /// 存档格式（v1 读到未知字段虽会忽略，但没有必要改它的文件）。
     /// 监控跑起来时目标表改用监控的实时值，这份只在监控停着时兜底显示。
     net_last_ms: Arc<Mutex<HashMap<u32, i32>>>,
+    /// M4：最近一次批量测速已测的目标数（监控轮次的已测数在 `net_status` 里
+    /// 另从监控统计里现算，两者取大者）。
+    net_tested: Arc<Mutex<u32>>,
+    /// 批量测速的取消标志（`net_measure_cancel` 置位；`measure_all` 每批
+    /// 开始前检查，置位即提前返回已测部分）。
+    measure_cancel: Arc<AtomicBool>,
+    /// G30：预览帧环（最新 1 帧 PNG，worker 线程写、命令侧读）。
+    frame_ring: FrameRing,
+    /// G23：通知推送层（合并节流 + 每日配额 + 运行摘要 + 生命周期）。
+    notify: Arc<Feed>,
+    /// G25：采样状态（手动采样开关/间隔/当日计数 + 可疑帧节流）。
+    sampling: SharedSampling,
+    /// G29：LAN 监控服务（随应用启停；`bot_stop` 不停它）。
+    lan: Arc<Mutex<Option<LanServer>>>,
 }
 
 /// 网络目标表（内存态）：`TargetStore` 没有「按完整字段新增」API
@@ -494,6 +824,8 @@ struct NetTargets {
 }
 
 /// 目标表写盘（格式与 v2-net `StoreFile` 一致：version 3）。
+/// N6：tmp + rename 原子写；N9：写盘前先跑 `migrate_targets`（只动缺失
+/// 字段与种子行，不动用户已有的行），与 `TargetStore::open` 的迁移口径一致。
 fn save_net_targets(data_dir: &Path, targets: &NetTargets) -> Result<(), String> {
     #[derive(Serialize)]
     struct StoreFile<'a> {
@@ -505,13 +837,24 @@ fn save_net_targets(data_dir: &Path, targets: &NetTargets) -> Result<(), String>
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建网络数据目录失败：{e}"))?;
     }
+    let mut rows: Vec<ProbeTarget> = targets.targets.clone();
+    let _ = v2_net::migrate_targets(&mut rows);
     let doc = StoreFile {
-        targets: &targets.targets,
+        targets: &rows,
         next_id: targets.next_id,
         version: STORE_VERSION,
     };
     let text = serde_json::to_string_pretty(&doc).map_err(|e| format!("目标表序列化失败：{e}"))?;
-    fs::write(&path, text).map_err(|e| format!("目标表写盘失败：{e}"))?;
+    // tmp 名带进程号 + 单调计数，避免并发写盘时互相抢同一个 tmp 文件。
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = TMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let tmp = path.with_extension(format!("json.tmp.{}-{n}", std::process::id()));
+    fs::write(&tmp, &text).map_err(|e| format!("目标表写盘失败：{e}"))?;
+    fs::rename(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("目标表写盘失败：{e}")
+    })?;
     Ok(())
 }
 
@@ -523,21 +866,73 @@ impl Default for BotHost {
 
 impl BotHost {
     /// 新建宿主（只解析数据目录，不读配置、不启动线程、不碰目标表文件）。
+    /// 另初始化进程级文件日志（G31：`data/logs/`，配置缺失时用默认值）。
     #[must_use]
     pub fn new() -> Self {
         let data_dir = resolve_data_dir();
+        // 文件日志进程内只初始化一次（重复 `BotHost::new` 时以第一次为准）。
+        if let Ok(cfg) = AppConfig::load_from(&config_path(&data_dir), false) {
+            file_log::init_once(
+                &data_dir.join("logs"),
+                cfg.file_log_enabled,
+                &cfg.file_log_level,
+                cfg.max_log_files,
+                cfg.log_retention_days,
+            );
+        }
         Self {
             engine: Arc::new(Mutex::new(None)),
             state: Arc::new(Mutex::new(HostState::default())),
             net: Arc::new(Mutex::new(NetMonitor::new(data_dir.clone()))),
             net_targets: Arc::new(Mutex::new(None)),
             net_last_ms: Arc::new(Mutex::new(HashMap::new())),
+            net_tested: Arc::new(Mutex::new(0)),
+            measure_cancel: Arc::new(AtomicBool::new(false)),
+            frame_ring: frame_ring::new_frame_ring(),
+            notify: Arc::new(Feed::new()),
+            sampling: sampling::new_sampling(),
+            lan: Arc::new(Mutex::new(None)),
             data_dir,
         }
     }
 
+    /// 数据目录（供 `tools.rs` 的新命令用：日志/诊断包/游戏路径定位）。
+    pub(crate) fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// 日志目录：`data/logs/`（v2 尚无文件日志写盘器，目录可能不存在；
+    /// 调用方按“不存在 = 无日志文件”处理，不报错）。
+    pub(crate) fn logs_dir(&self) -> PathBuf {
+        self.data_dir.join("logs")
+    }
+
+    /// 读配置（损坏时用默认配置；失败记一条 warn 日志，不抛错）。
+    /// 供 `tools.rs` 的就绪检查 / 游戏路径定位等命令用。
+    pub(crate) fn load_config(&self) -> AppConfig {
+        let path = config_path(&self.data_dir);
+        match AppConfig::load_from(&path, false) {
+            Ok(cfg) => {
+                if cfg.load_failed {
+                    self.log("warn", "config.json 读取失败（可能被锁），本次用默认配置");
+                }
+                cfg
+            }
+            Err(e) => {
+                self.log(
+                    "warn",
+                    format!("config.json 损坏，已改名 .bad 留档，本次用默认配置：{e}"),
+                );
+                AppConfig::default()
+            }
+        }
+    }
+
     fn log(&self, level: &str, message: impl Into<String>) {
-        lock(&self.state).push_log(level, message);
+        let message = message.into();
+        lock(&self.state).push_log(level, message.clone());
+        // G31：内存环与文件日志并行写（文件写盘失败静默，不影响挂机）。
+        file_log::write(level, &message);
     }
 
     /// 当前状态快照。`stopped` 的口径：引擎自停，或已有会话但 `running`
@@ -556,6 +951,69 @@ impl BotHost {
             skipped_matches: st.skipped_matches,
             last_action: st.last_action.clone(),
             last_error: st.last_error.clone(),
+            hotkey_available: st.hotkey_available,
+            maxed_count: st.maxed_count,
+            division: st.division,
+            rating: st.rating,
+            warnings: st.warnings.clone(),
+        }
+    }
+
+    /// LAN 服务用的控制句柄（`LanControl` 只带 Arc，不带 `&BotHost`；
+    /// LAN 线程据此调同一套自由函数，与 GUI 命令同口径）。
+    pub(crate) fn lan_control(&self) -> LanControl {
+        LanControl {
+            engine: Arc::clone(&self.engine),
+            state: Arc::clone(&self.state),
+            notify: Arc::clone(&self.notify),
+        }
+    }
+
+    /// 启动 LAN 监控服务（`bot_start` 时若 `monitor.enabled` 自动调；
+    /// 已在跑时返回当前地址，不重复启动）。
+    pub fn ensure_lan_server(&self) -> Result<String, String> {
+        if let Some(s) = lock(&self.lan).as_ref() {
+            return Ok(s.url().to_string());
+        }
+        let cfg = self.load_config();
+        if !cfg.monitor.enabled {
+            return Err("LAN 监控未启用（Monitor.Enabled）".to_string());
+        }
+        let port = if cfg.monitor.port > 0 {
+            cfg.monitor.port as u16
+        } else {
+            lan_server::DEFAULT_PORT
+        };
+        let server = LanServer::start(self.lan_control(), port, cfg.monitor.token.clone())?;
+        let url = server.url().to_string();
+        *lock(&self.lan) = Some(server);
+        self.log("info", format!("LAN 监控已启动：{url}"));
+        Ok(url)
+    }
+
+    /// 停止 LAN 监控服务（应用退出时由 `Drop` 兜底；`bot_stop` 不停它）。
+    pub fn stop_lan_server(&self) -> Result<(), String> {
+        if let Some(mut s) = lock(&self.lan).take() {
+            s.stop();
+            self.log("info", "LAN 监控已停止");
+        }
+        Ok(())
+    }
+
+    /// LAN 服务状态（未启动时 `running=false`）。
+    #[must_use]
+    pub fn lan_status(&self) -> LanStatus {
+        match lock(&self.lan).as_ref() {
+            Some(s) => LanStatus {
+                running: true,
+                url: s.url().to_string(),
+                port: s.port(),
+            },
+            None => LanStatus {
+                running: false,
+                url: String::new(),
+                port: 0,
+            },
         }
     }
 
@@ -563,42 +1021,63 @@ impl BotHost {
     /// 本次用默认配置继续跑，不把启动挡死）→ 注册全部场景 →
     /// `set_active(scenario_id)` → `reset_session` → 起后台线程。
     /// 已在跑时返回当前状态，不重启。
+    ///
+    /// N2：check→spawn 在同一把 `state` 锁内用 `starting` 标志原子化——
+    /// 两次并发 `start` 只有第一次能置起 `starting` 并继续，第二
+    /// 次直接返回当前状态，不会起两个 worker 线程跑同一个 engine。
     pub fn start(&self, scenario_id: &str) -> Result<BotStatus, String> {
         if find_module(scenario_id).is_none() {
             return Err(format!("未注册的场景 id：{scenario_id}"));
         }
-        let already_running = lock(&self.state).running;
-        if already_running {
-            return Ok(self.status());
-        }
         {
             let mut st = lock(&self.state);
+            if st.running || st.starting {
+                // 注意：先放锁再调 `status()`（它也要拿 `state` 锁）。
+                drop(st);
+                return Ok(self.status());
+            }
             // 回收上一轮残留的已结束 worker；还在退出的直接报错，不并行起两个线程。
             if let Some(handle) = st.worker.take() {
                 if handle.is_finished() {
-                    let _ = handle.join();
+                    // N3：不要静默丢弃 join 错误——线程 panic 过就记一条日志。
+                    if let Err(e) = handle.join() {
+                        let msg = format!("上一后台线程以 panic 结束：{}", panic_payload(&e));
+                        st.push_log("error", msg);
+                    }
                 } else {
                     st.worker = Some(handle);
                     return Err("上一后台线程仍在退出，请稍后再试".to_string());
                 }
             }
+            st.starting = true;
         }
-        let cfg_path = config_path(&self.data_dir);
-        let cfg = match AppConfig::load_from(&cfg_path, false) {
-            Ok(c) => c,
-            Err(e) => {
-                self.log(
-                    "warn",
-                    format!("config.json 损坏，已改名 .bad 留档，本次用默认配置启动：{e}"),
-                );
-                AppConfig::default()
-            }
-        };
-        if cfg.load_failed {
+        // 下面任何提前返回都要先落 `starting`，否则下次 start 永远被挡。
+        let outcome = self.start_inner(scenario_id);
+        if outcome.is_err() {
+            lock(&self.state).starting = false;
+        }
+        outcome
+    }
+
+    /// `start` 的后半段（`starting` 已置起）：建引擎 → 注册热键 →
+    /// 起 worker 线程。成功时在 `state` 锁内落 `running=true` 并清
+    /// `starting`；失败时由调用方清 `starting`。
+    fn start_inner(&self, scenario_id: &str) -> Result<BotStatus, String> {
+        let cfg = self.load_config();
+        // G35：虚拟显示器停靠本波未实现（需虚拟显示器驱动，C# 侧亦为测试版）：
+        // 开了也不报错，只记一条 warn 并回退到屏外停靠。
+        if cfg.virtual_display_park.enabled {
             self.log(
                 "warn",
-                "config.json 读取失败（可能被锁），本次用默认配置启动",
+                "虚拟显示器停靠未实现（需虚拟显示器驱动），已回退到屏外停靠",
             );
+        }
+        // G35：AutoLaunchGame——启动时自动拉起游戏（失败只记 warn，不挡启动）。
+        if cfg.auto_launch_game {
+            match crate::tools::try_launch_game(&cfg) {
+                Ok(msg) => self.log("info", format!("自动拉起游戏：{msg}")),
+                Err(e) => self.log("warn", format!("自动拉起游戏失败（挂机继续）：{e}")),
+            }
         }
         let mut engine = BotEngine::new(cfg);
         for scenario in all_scenarios() {
@@ -608,8 +1087,43 @@ impl BotHost {
             return Err(format!("场景 {scenario_id} 已注册但切换失败"));
         }
         engine.reset_session();
-        *lock(&self.engine) = Some(engine);
+        // G12：每日统计交给引擎（与 `daily_stats()` 同款路径 + 本机时区偏移）；
+        // 停止时由引擎内部 `end_session` 落盘，宿主只保证 setter 被调用。
+        let stats_path = daily_stats_path(&self.data_dir);
+        let stats_store =
+            DailyStatsStore::new(&stats_path).with_utc_offset(local_utc_offset_secs());
+        engine.set_daily_stats_store(stats_store);
+        // N17：热键注册。Windows 上调 `GlobalHotkey::register`；
+        // M1 只落了 API 形态，钩子未装，合法配置也会返回 `HotkeyNotReady`——
+        // 记一条 Warn 日志明示“Ctrl+T 不可用，请用界面按钮暂停/停止”，
+        // 不要静默运行；`hotkey_available` 保持 false 供前端显示提示芯片。
+        // Linux 上没有全局热键钩子，同样 false。
+        let hotkey_available = self.register_hotkey(&engine);
+        // G35：HDR/独显检测（Windows DXGI，一次；检测不到保持空数组并注明）。
+        // G35：GameAudioMute（挂机静音游戏；失败只记 warn，不挡启动）。
+        let (warnings, gpu_note) = {
+            let exe = std::env::current_exe()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            gpu::detect_warnings(&exe)
+        };
+        if !gpu_note.is_empty() {
+            self.log("info", gpu_note);
+        }
+        for w in &warnings {
+            self.log("warn", w.clone());
+        }
+        if engine.config().audio.mute_game {
+            let (ok, msg) = audio::set_game_muted(true);
+            self.log(if ok { "info" } else { "warn" }, msg);
+        }
+        // N5：与 v2-bot 约定的接口已落地——把 `execute` 里的长 Wait
+        // 切成 ≤50ms 小片检查同一份 stop flag：`bot_stop` 置位后，
+        // 当前动作最晚 50ms 内中断并先发中性状态，线程不再被最长 4s
+        // 的 Wait 拖住；worker 循环的退出条件也用同一份 flag。
         let stop = Arc::new(AtomicBool::new(false));
+        engine.set_stop_flag(Arc::clone(&stop));
+        *lock(&self.engine) = Some(engine);
         {
             let mut st = lock(&self.state);
             st.stop = Arc::clone(&stop);
@@ -620,94 +1134,137 @@ impl BotHost {
             st.matches_done = 0;
             st.key_matches = 0;
             st.skipped_matches = 0;
+            st.maxed_count = 0;
+            st.division = 0;
+            st.rating = 0;
+            st.hotkey_available = hotkey_available;
             st.last_action = None;
             st.last_error = None;
+            st.starting = false;
+            st.warnings = warnings;
             st.push_log("info", format!("启动场景 {scenario_id}"));
         }
+        // G23：通知会话开始（摘要正文由宿主拼：当前状态快照）。
+        let cfg_for_notify = self.load_config();
+        let engine_for_summary = Arc::clone(&self.engine);
+        let state_for_summary = Arc::clone(&self.state);
+        self.notify.session_start(
+            cfg_for_notify,
+            Arc::new(move || {
+                let (matches, key, maxed) = {
+                    let guard = lock(&engine_for_summary);
+                    match guard.as_ref() {
+                        Some(e) => (e.matches_done(), e.key_matches_done(), e.maxed_count()),
+                        None => (0, 0, 0),
+                    }
+                };
+                let running = lock(&state_for_summary).running;
+                format!(
+                    "状态：{} · 场次 {}（关键 {}）· 满级 {}",
+                    if running { "运行中" } else { "已停" },
+                    matches,
+                    key,
+                    maxed
+                )
+            }),
+            Arc::new(|level, msg| {
+                // 推送层的 warn 回落到运行日志（不递归进 Feed）。
+                file_log::write(level, msg);
+            }),
+        );
+        self.notify
+            .session_started(&format!("场景 {scenario_id} 已启动"));
         let engine = Arc::clone(&self.engine);
         let state = Arc::clone(&self.state);
         let data_dir = self.data_dir.clone();
-        let handle = thread::spawn(move || worker_loop(engine, state, stop, data_dir));
+        let ring = Arc::clone(&self.frame_ring);
+        let notify = Arc::clone(&self.notify);
+        let sampling = Arc::clone(&self.sampling);
+        let handle = thread::spawn(move || {
+            worker_loop(engine, state, stop, data_dir, ring, notify, sampling)
+        });
         lock(&self.state).worker = Some(handle);
         Ok(self.status())
     }
 
-    /// 停止：置停止标志 → 最多等 2 秒 join 线程（超时则放弃 join 但标记已停，
-    /// 线程靠停止标志自行退出）。未在跑时直接返回当前状态。
-    pub fn stop(&self) -> BotStatus {
-        let running = lock(&self.state).running;
-        if !running {
-            return self.status();
-        }
-        let handle = {
-            let mut st = lock(&self.state);
-            st.stop.store(true, Ordering::Relaxed);
-            st.worker.take()
-        };
-        if let Some(handle) = handle {
-            let deadline = std::time::Instant::now() + STOP_JOIN_TIMEOUT;
-            while !handle.is_finished() && std::time::Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(50));
-            }
-            if handle.is_finished() {
-                let _ = handle.join();
-            } else {
-                let mut st = lock(&self.state);
-                st.worker = Some(handle);
-                st.push_log("warn", "后台线程 2 秒内未退出，已标记停止，线程将自行退出");
-            }
-        }
+    /// 注册全局热键（N17）：成功返回 true；失败记 Warn 日志并返回 false。
+    /// Linux 上恒 false（无钩子实现）。
+    fn register_hotkey(&self, engine: &BotEngine) -> bool {
+        #[cfg(target_os = "windows")]
         {
-            let mut st = lock(&self.state);
-            st.running = false;
-            st.push_log("info", "已停止");
+            use v2_input::hotkey::GlobalHotkey;
+            // 注意：`engine.config().hotkey` 是 v2-core 的 `HotkeyConfig`
+            //（i32 字段），与 v2-input 的 `HotkeyConfig`（u16/u8 字段）
+            // 是两个同名不同类型，需逐字段转换后才能注册。
+            let cfg = engine.config().hotkey.clone();
+            let input_cfg = v2_input::HotkeyConfig {
+                virtual_key: cfg.virtual_key.clamp(0, u16::MAX as i32) as u16,
+                is_mouse: cfg.is_mouse,
+                modifiers: cfg.modifiers.clamp(0, u8::MAX as i32) as u8,
+                enabled: cfg.enabled,
+                resume_virtual_key: cfg.resume_virtual_key.clamp(0, u16::MAX as i32) as u16,
+                resume_is_mouse: cfg.resume_is_mouse,
+                resume_modifiers: cfg.resume_modifiers.clamp(0, u8::MAX as i32) as u8,
+            };
+            match GlobalHotkey::register(input_cfg) {
+                Ok(_) => true,
+                Err(e) => {
+                    self.log(
+                        "warn",
+                        format!("全局热键未注册（{e}），Ctrl+T 不可用，请用界面按钮暂停/停止"),
+                    );
+                    false
+                }
+            }
         }
-        self.status()
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = engine;
+            self.log(
+                "warn",
+                "全局热键未注册（当前平台不支持），Ctrl+T 不可用，请用界面按钮暂停/停止",
+            );
+            false
+        }
+    }
+
+    /// 停止：置停止标志 → 最多等 2 秒 join 线程（超时则放弃 join 但标记已停，
+    /// 线程靠停止标志自行退出——N5：`set_stop_flag` 已接线，`execute` 里的
+    /// 长 Wait 切成 ≤50ms 小片检查同一份 flag，置位后最晚 50ms 内中断；
+    /// 2s 仍未退出的线程靠 flag 自行退出，句柄留待下次 `bot_start` 时回收）。
+    /// 未在跑时直接返回当前状态。另推停机通知 + 结束通知会话 + 取消游戏静音。
+    pub fn stop(&self) -> BotStatus {
+        let status = stop_inner(&self.engine, &self.state, &self.notify);
+        // `stop_inner` 只写内存环；这里把“已停止”补一份进文件日志。
+        file_log::write("info", "已停止");
+        status
     }
 
     /// 暂停（仅运行中有效；未在跑时直接返回当前状态）。
+    ///
+    /// 待接线（N17）：v2-input 侧的外部同步入口已落地——
+    /// `HotkeyState::sync_paused(&mut self, paused: bool)`
+    ///（`crates/v2-input/src/hotkey.rs:218`，只改状态不触发动作），
+    /// 但 `BotEngine.hotkey` 是私有字段，`BotEngine::set_paused`
+    ///（v2-bot `engine.rs:376`）只置 `engine.paused`，不碰 `HotkeyState`；
+    /// bot_host 侧够不到它。需 v2-bot 侧在 `set_paused` 内加一行
+    /// `self.hotkey.sync_paused(on)`，或暴露一个同步方法；在此之前
+    /// GUI 恢复后下一次 Ctrl+T 会直接 Stop 而非 Pause。
     pub fn pause(&self) -> BotStatus {
-        let running = lock(&self.state).running;
-        if running {
-            if let Some(e) = lock(&self.engine).as_mut() {
-                e.set_paused(true);
-            }
-            lock(&self.state).paused = true;
-            self.log("info", "已暂停");
-        }
-        self.status()
+        pause_inner(&self.engine, &self.state)
     }
 
     /// 恢复（仅运行中有效；未在跑时直接返回当前状态）。
+    /// 热键状态机同步见 `pause()` 上的 TODO。
     pub fn resume(&self) -> BotStatus {
-        let running = lock(&self.state).running;
-        if running {
-            if let Some(e) = lock(&self.engine).as_mut() {
-                e.set_paused(false);
-            }
-            lock(&self.state).paused = false;
-            self.log("info", "已恢复");
-        }
-        self.status()
+        resume_inner(&self.engine, &self.state)
     }
 
     /// 单步：仅暂停中有效，下一轮 `tick` 跑一次决策后自动回到暂停
     ///（`BotEngine::request_step` 的语义；Linux 降级循环里无真帧可跑，
     /// 请求会被记下但无实际动作，不假装执行过）。
     pub fn step_once(&self) -> BotStatus {
-        let running = lock(&self.state).running;
-        if running {
-            let paused = lock(&self.engine)
-                .as_ref()
-                .is_some_and(BotEngine::is_paused);
-            if paused {
-                if let Some(e) = lock(&self.engine).as_mut() {
-                    e.request_step();
-                }
-                self.log("info", "单步执行");
-            }
-        }
-        self.status()
+        step_inner(&self.engine, &self.state)
     }
 
     /// 切场景（运行中或已停机但引擎还在时均可；未启动过则报错）。
@@ -801,8 +1358,10 @@ impl BotHost {
     /// 写回配置：`AppConfig::from_json` 校验（含迁移）后写盘。
     /// 入参须是 `get_config` 返回的那种 PascalCase `AppConfig` JSON；
     /// 写坏旧文件前先备份为 `config.json.bak`。
-    /// 注意：运行中的会话继续用启动时的旧配置，改配置后需重启挂机才生效。
-    pub fn save_config(&self, config: serde_json::Value) -> Result<(), String> {
+    /// G20：写盘后若引擎在跑，调契约 1 `apply_hot_config` 并返回回执
+    ///（`applied` 已热更新的段 / `needs_restart` 需重启才生效的段）；
+    /// 未在跑时回执为空并说明下次启动生效。
+    pub fn save_config(&self, config: serde_json::Value) -> Result<SetConfigResult, String> {
         let text = serde_json::to_string(&config).map_err(|e| format!("配置序列化失败：{e}"))?;
         let cfg = AppConfig::from_json(&text).map_err(|e| format!("配置校验失败：{e}"))?;
         let path = config_path(&self.data_dir);
@@ -813,19 +1372,87 @@ impl BotHost {
         cfg.save_to(&path)
             .map_err(|e| format!("写回配置失败：{e}"))?;
         self.log("info", "配置已保存");
-        Ok(())
+        let report = match lock(&self.engine).as_mut() {
+            Some(e) if lock(&self.state).running => Some(e.apply_hot_config(&cfg)),
+            _ => None,
+        };
+        Ok(match report {
+            Some(HotApplyReport {
+                applied,
+                needs_restart,
+            }) => {
+                if !applied.is_empty() {
+                    self.log("info", format!("热更新已应用：{}", applied.join("、")));
+                }
+                if !needs_restart.is_empty() {
+                    self.log(
+                        "info",
+                        format!("以下配置需重启挂机才生效：{}", needs_restart.join("、")),
+                    );
+                }
+                SetConfigResult {
+                    applied,
+                    needs_restart,
+                    message: "配置已保存".to_string(),
+                }
+            }
+            None => SetConfigResult {
+                applied: Vec::new(),
+                needs_restart: Vec::new(),
+                message: "配置已保存，下次启动挂机时生效".to_string(),
+            },
+        })
     }
 
     /// 运行日志：环形缓冲倒序取 `limit` 条（最新在前）。
     #[must_use]
     pub fn logs(&self, limit: usize) -> Vec<LogEntry> {
-        lock(&self.state)
-            .logs
-            .iter()
-            .rev()
-            .take(limit)
-            .cloned()
-            .collect()
+        logs_inner(&self.state, limit)
+    }
+
+    /// G30：预览帧（帧环里的最新 1 帧 PNG，base64）。无帧时返回 Err，
+    /// 不返回旧帧/空白图。
+    pub fn preview_frame(&self) -> Result<PreviewFrameDto, String> {
+        let frame = self.frame_ring.lock().ok().and_then(|g| g.clone());
+        match frame {
+            Some(f) => Ok(PreviewFrameDto {
+                png_base64: base64_encode(&f.png),
+                width: f.width,
+                height: f.height,
+                black: f.black,
+                at: chrono::DateTime::<chrono::Utc>::from(f.at).to_rfc3339(),
+            }),
+            None => Err("暂无预览帧（挂机未启动或尚未收到第一帧）".to_string()),
+        }
+    }
+
+    /// G25：开始手动采样（按 `FrameDump.IntervalMs` 落盘到 `captures/<日期>/`）。
+    /// Linux 上无帧可采，返回明确错误。
+    pub fn manual_sample_start(&self) -> Result<String, String> {
+        #[cfg(not(target_os = "windows"))]
+        {
+            Err("手动采样仅支持 Windows（Linux 上没有游戏画面可采）".to_string())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let cfg = self.load_config();
+            let mut s = self.sampling.lock().unwrap_or_else(|e| e.into_inner());
+            s.active = true;
+            s.interval_ms = cfg.frame_dump.interval_ms.max(2000) as i64;
+            s.last_saved = None;
+            Ok(format!(
+                "手动采样已开始（每 {}ms 存一帧 → data/captures/<日期>/）",
+                s.interval_ms
+            ))
+        }
+    }
+
+    /// G25：停止手动采样，返回本次已存帧数。
+    pub fn manual_sample_stop(&self) -> Result<String, String> {
+        let mut s = self.sampling.lock().unwrap_or_else(|e| e.into_inner());
+        let n = s.saved_today;
+        s.active = false;
+        Ok(format!("手动采样已停止（今日已存 {n} 帧）"))
     }
 
     // -- M4 网络 -----------------------------------------------------------
@@ -838,7 +1465,8 @@ impl BotHost {
         Ok(guard.as_ref().expect("刚填入的目标表").targets.clone())
     }
 
-    /// 改目标表：先保证已加载，改完写盘，返回改动后的快照。
+    /// 改目标表：先保证已加载，在副本上改，写盘成功后再提交进内存
+    ///（N6：写盘失败时内存保持原样，UI 不会显示“已改、重启后丢失”的列表）。
     fn update_net_targets<F>(&self, f: F) -> Result<Vec<ProbeTarget>, String>
     where
         F: FnOnce(&mut NetTargets) -> Result<(), String>,
@@ -846,18 +1474,29 @@ impl BotHost {
         let mut guard = lock(&self.net_targets);
         load_net_targets_if_needed(&self.data_dir, &mut guard)?;
         let current = guard.as_mut().expect("刚填入的目标表");
-        f(current)?;
-        save_net_targets(&self.data_dir, current)?;
+        let mut next = NetTargets {
+            targets: current.targets.clone(),
+            next_id: current.next_id,
+        };
+        f(&mut next)?;
+        save_net_targets(&self.data_dir, &next)?;
+        *current = next;
         Ok(current.targets.clone())
     }
 
     /// 批量测速：目标表全部目标分批并行（每批 16 个，超时 1500ms，
     /// 与 `NetMonitor` 的单目标口径一致），失败记 -1，不抛错。
+    /// 每批开始前检查 `net_measure_cancel` 的取消标志，置位即提前返回
+    /// 已测部分（`net_measure_cancel` 命令置位）。
     pub fn measure_all(&self) -> Result<Vec<TargetResult>, String> {
         let targets = self.ensure_net_targets()?;
-        let results: Vec<TargetResult> = thread::scope(|s| {
-            let mut out = Vec::with_capacity(targets.len());
+        self.measure_cancel.store(false, Ordering::Relaxed);
+        let mut results: Vec<TargetResult> = Vec::with_capacity(targets.len());
+        thread::scope(|s| {
             for chunk in targets.chunks(16) {
+                if self.measure_cancel.load(Ordering::Relaxed) {
+                    break;
+                }
                 let handles: Vec<_> = chunk
                     .iter()
                     .map(|t| {
@@ -869,10 +1508,9 @@ impl BotHost {
                     .collect();
                 for (i, h) in handles.into_iter().enumerate() {
                     let id = chunk[i].id;
-                    out.push(h.join().unwrap_or(TargetResult { id, ms: -1 }));
+                    results.push(h.join().unwrap_or(TargetResult { id, ms: -1 }));
                 }
             }
-            out
         });
         // 结果留着给目标表显示：v1 的「最近延迟」列是一次测速后就地改行内存值，
         // 这里照样放内存，监控跑起来时由监控的实时值覆盖。
@@ -886,24 +1524,21 @@ impl BotHost {
         Ok(results)
     }
 
+    /// 取消正在进行的批量测速（无测速在跑时也是 Ok，幂等）。
+    pub fn cancel_measure(&self) {
+        self.measure_cancel.store(true, Ordering::Relaxed);
+    }
+
     /// 目标表清单；`last_ms` 优先取监控实时值，监控停着时用最近一次批量测速
     /// 的结果，从没测过才是 -1。
-    #[must_use]
-    pub fn net_target_list(&self) -> Vec<TargetDto> {
-        let targets = match self.ensure_net_targets() {
-            Ok(t) => t,
-            Err(e) => {
-                // 目标表读不出来时不能装作「没有目标」：记一条日志，
-                // 前端至少能在日志页看到原因。
-                self.log("warn", format!("目标表读取失败：{e}"));
-                return Vec::new();
-            }
-        };
-        self.log("info", format!("目标表 {} 条", targets.len()));
+    /// N7：加载失败时返回 Err（不再吞掉错误返回空数组——“确实没有目标”
+    /// 与“加载失败”必须能区分，前端据此显示错误态）。
+    pub fn net_target_list(&self) -> Result<Vec<TargetDto>, String> {
+        let targets = self.ensure_net_targets()?;
         let measured = lock(&self.net_last_ms).clone();
         let net = lock(&self.net);
         let monitoring = net.monitoring();
-        targets
+        Ok(targets
             .iter()
             .map(|t| {
                 let last_ms = if monitoring {
@@ -913,7 +1548,7 @@ impl BotHost {
                 };
                 target_dto(t, last_ms)
             })
-            .collect()
+            .collect())
     }
 
     /// 新增目标并写盘。`label` 为空时用 `ip:port` 补；`kind` 非法时报错；
@@ -1011,13 +1646,29 @@ impl BotHost {
 
     /// 启动实时监控（用目标表中 monitor=true 的目标；`NetMonitor::start`
     /// 内部再按 monitor 标志过滤一次）。已在运行时只记一条日志，不报错。
+    /// N8：一个监控目标都没勾选时报错（不再报 `monitoring=true` 空转）；
+    /// CSV 打不开时把 `NetMonitor::start` 的错误原样返回。
     pub fn start_net_monitor(&self, csv: bool) -> Result<(), String> {
         if lock(&self.net).monitoring() {
             self.log("info", "网络监控已在运行");
             return Ok(());
         }
         let targets = self.ensure_net_targets()?;
-        lock(&self.net).start(targets, csv);
+        if !targets.iter().any(|t| t.monitor) {
+            return Err("没有勾选监控的目标：请先在目标表里勾选需要监控的目标".to_string());
+        }
+        lock(&self.net)
+            .start(targets, csv)
+            .map_err(|e| e.to_string())?;
+        // G22：监控启动后顺手接抓包（Windows Npcap；失败只记 warn，
+        // 监控仍以 TCP/ICMP 探测跑，不挡启动）。
+        match lock(&self.net).start_capture() {
+            Ok(()) => self.log("info", "网络抓包已接线（Npcap）"),
+            Err(e) => self.log(
+                "warn",
+                format!("网络抓包未接上（{e}），监控以 TCP/ICMP 探测跑"),
+            ),
+        }
         self.log("info", "网络监控已启动");
         Ok(())
     }
@@ -1029,11 +1680,15 @@ impl BotHost {
         Ok(())
     }
 
-    /// 对局小结：`NetMonitor` 目前没有对局小结存储（小结需抓包驱动的
-    /// 会话跟踪，Windows-only），返回空数组，不编造。
+    /// 对局小结（G22）：`NetMonitor` 的会话跟踪结算后进 recent（新的在前，
+    /// 最多 20 条）；未监控 / 未结算时为空数组，不编造。
     #[must_use]
     pub fn recent_matches(&self) -> Vec<MatchSummaryDto> {
-        Vec::new()
+        lock(&self.net)
+            .recent_matches()
+            .iter()
+            .map(MatchSummaryDto::from)
+            .collect()
     }
 
     /// 强制 P2P 状态（实读规则，不读配置）。
@@ -1162,6 +1817,54 @@ fn net_status_inner(host: &BotHost) -> NetStatus {
     };
     let tested = tested.max(measured_servers);
     let connected = monitoring && (snap.delay_ms >= 0 || snap.server_rtt_ms >= 0);
+    // 三个通道状态：从监控统计里推导（有成功样本 → ok；只有失败样本 → down；
+    // 无样本/未监控 → unknown，不编造）。
+    let net = lock(&host.net);
+    let channel = |pred: &dyn Fn(&ProbeTarget) -> bool| -> String {
+        let mut any = false;
+        let mut any_ok = false;
+        for t in targets.iter().filter(|t| pred(t)) {
+            let s = net.stats_for(t.id);
+            if s.ok + s.fail > 0 {
+                any = true;
+                if s.ok > 0 {
+                    any_ok = true;
+                }
+            }
+        }
+        if any_ok {
+            "ok".to_string()
+        } else if any {
+            "down".to_string()
+        } else {
+            "unknown".to_string()
+        }
+    };
+    let game_channel = channel(&|t| t.kind == TargetKind::Game);
+    let update_source_channel = channel(&|t| t.kind == TargetKind::Update);
+    let github_channel = channel(&|t| {
+        t.domain.as_deref().is_some_and(|d| {
+            d == "github.com" || d == "api.github.com" || d == "raw.githubusercontent.com"
+        })
+    });
+    drop(net);
+    // G22：抓包/STUN/内存读已接线时（`capture_attached`），快照 note 里
+    // 已写“抓包已接线”，不再追加未接线标注；未接线时才如实标注
+    //（监控仍以 TCP/ICMP 探测跑，延迟非游戏内实测）。
+    let mut note = snap.note.clone();
+    let capture_attached = {
+        let net = lock(&host.net);
+        net.capture_attached()
+    };
+    if monitoring && !capture_attached && !note.contains("未接线") {
+        if !note.is_empty() {
+            note.push('；');
+        }
+        note.push_str(
+            "抓包/STUN/内存读未接线：延迟为 TCP/ICMP 探测值，非游戏内实测；\
+             对局流量、STUN、游戏内 ping 暂无数据",
+        );
+    }
     let reason = if connected {
         let remote = if snap.remote.is_empty() || snap.remote == "—" {
             snap.server_label.clone()
@@ -1217,9 +1920,12 @@ fn net_status_inner(host: &BotHost) -> NetStatus {
         tcping_ms: snap.tcping_ms,
         direction: snap.direction.clone(),
         speed_tests: snap.speed_tests.clone(),
-        note: snap.note.clone(),
+        note,
         curve: snap.curve.clone(),
-        recent_matches: Vec::new(),
+        recent_matches: host.recent_matches(),
+        game_channel,
+        github_channel,
+        update_source_channel,
     }
 }
 
@@ -1241,13 +1947,106 @@ fn apply_side_channel(st: &mut HostState, outcome: &SideChannelOutcome) {
         st.note_error(format!("接力目标 {id} 未注册，已忽略"));
     }
     if outcome.restart_requested {
-        // 真重启是 Windows 进程操作，v2 尚未接入：引擎已按失败回调场景，
-        // 这里只如实记错误，不假装重启成功。
-        #[cfg(target_os = "windows")]
-        st.note_error("重启游戏尚未接入（v2 未实现进程重启），已按失败回调场景".to_string());
-        #[cfg(not(target_os = "windows"))]
-        st.note_error("重启游戏仅支持 Windows".to_string());
+        // 真重启由 Windows worker 循环内的 `do_restart_game` 执行；
+        // 这里只记一条日志（降级循环里由调用方另记“无法执行”的错误）。
+        st.push_log("info", "场景请求重启游戏");
     }
+}
+
+/// G23：通知事件观测器（宿主可观测的状态变迁 → Feed 事件）。
+/// 每拍读契约 6 的 getter：场次/关键场次/满级上涨、停机、last_error 变化。
+/// 只记“上次看到的值”，不存引擎内部状态；观测本身 <1ms，不占节拍预算。
+struct NotifyWatcher {
+    prev_matches: u32,
+    prev_key: u32,
+    prev_maxed: u32,
+    prev_error: Option<String>,
+    stopped_sent: bool,
+}
+
+impl NotifyWatcher {
+    fn new() -> Self {
+        Self {
+            prev_matches: 0,
+            prev_key: 0,
+            prev_maxed: 0,
+            prev_error: None,
+            stopped_sent: false,
+        }
+    }
+
+    /// 观测一拍。`stopped` 为引擎自停标志；`error` 为本拍的 last_error。
+    fn observe(
+        &mut self,
+        feed: &Feed,
+        matches: u32,
+        key: u32,
+        maxed: u32,
+        stopped: bool,
+        error: Option<&str>,
+    ) {
+        if matches > self.prev_matches || key > self.prev_key {
+            let key_match = key > self.prev_key;
+            feed.match_done("", key_match, matches, key);
+        }
+        if maxed > self.prev_maxed {
+            feed.max_level("检出满级球员", maxed);
+        }
+        self.prev_matches = matches;
+        self.prev_key = key;
+        self.prev_maxed = maxed;
+        if let Some(e) = error {
+            if self.prev_error.as_deref() != Some(e) {
+                self.prev_error = Some(e.to_string());
+                feed.error(e);
+            }
+        }
+        if stopped && !self.stopped_sent {
+            self.stopped_sent = true;
+            feed.stopped(&format!("场次 {matches}（关键 {key}）· 满级 {maxed}"));
+        }
+    }
+}
+
+/// G39：异常升级转储（契约 5 触发时）：最新帧 + 状态快照 + 最近日志打包落盘
+/// `data/dumps/<yyyyMMdd-HHmmss>/`（frame.png / status.json / logs.txt）。
+/// 帧环里没帧时只落 status + logs，不报错。
+fn save_failure_dump(data_dir: &Path, ring: &FrameRing, state: &Arc<Mutex<HostState>>) -> String {
+    let now = Local::now();
+    let dir = data_dir
+        .join("dumps")
+        .join(now.format("%Y%m%d-%H%M%S").to_string());
+    if fs::create_dir_all(&dir).is_err() {
+        return "转储失败：创建目录失败".to_string();
+    }
+    let mut saved = Vec::new();
+    if let Some(frame) = ring.lock().ok().and_then(|g| g.clone()) {
+        if fs::write(dir.join("frame.png"), &frame.png).is_ok() {
+            saved.push("frame.png");
+        }
+    }
+    let (logs, last_error) = {
+        let st = lock(state);
+        (
+            st.logs
+                .iter()
+                .map(|l| format!("[{}] [{}] {}", l.ts, l.level, l.message))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            st.last_error.clone(),
+        )
+    };
+    let status = serde_json::json!({
+        "at": now.format("%Y-%m-%d %H:%M:%S").to_string(),
+        "last_error": last_error,
+    });
+    if fs::write(dir.join("status.json"), status.to_string()).is_ok() {
+        saved.push("status.json");
+    }
+    if fs::write(dir.join("logs.txt"), logs).is_ok() {
+        saved.push("logs.txt");
+    }
+    format!("异常转储已保存：{}（{}）", dir.display(), saved.join("、"))
 }
 
 /// 后台线程退出时的收尾：只有当前代的线程才能落 `running=false`
@@ -1259,6 +2058,18 @@ fn finish_worker(state: &Arc<Mutex<HostState>>, stop: &Arc<AtomicBool>) {
     }
 }
 
+/// worker 循环的共享依赖（打包成结构，避免参数过多；Windows 真机循环
+/// 与降级循环共用同一份）。
+struct LoopDeps {
+    engine: Arc<Mutex<Option<BotEngine>>>,
+    state: Arc<Mutex<HostState>>,
+    stop: Arc<AtomicBool>,
+    data_dir: PathBuf,
+    ring: FrameRing,
+    notify: Arc<Feed>,
+    sampling: SharedSampling,
+}
+
 /// 后台线程入口：Windows 走真机循环，Linux 走降级循环。
 /// 降级循环本身不分平台（Windows 上外设装配失败时也退到它），
 /// 只是失败原因不同：Linux 是捕获不可用，Windows 是装配中某步失败。
@@ -1267,17 +2078,28 @@ fn worker_loop(
     state: Arc<Mutex<HostState>>,
     stop: Arc<AtomicBool>,
     data_dir: PathBuf,
+    ring: FrameRing,
+    notify: Arc<Feed>,
+    sampling: SharedSampling,
 ) {
-    // Linux 降级循环不需要模型目录（Windows 真机循环才用它找 models）。
-    #[cfg(not(target_os = "windows"))]
-    drop(data_dir);
+    let deps = LoopDeps {
+        engine,
+        state,
+        stop,
+        data_dir,
+        ring,
+        notify,
+        sampling,
+    };
+    // Linux 降级循环不需要模型目录（Windows 真机循环才用它找 models），
+    // 但转储（G39）仍需真 data_dir，所以不丢弃，直接传下去。
     #[cfg(target_os = "windows")]
-    return worker_loop_windows(engine, state, stop, data_dir);
+    return worker_loop_windows(deps);
     #[cfg(not(target_os = "windows"))]
     {
         // 先调一次 `open_capturer(0)` 拿到 Linux 上真实的失败原因。
         let reason = {
-            let guard = lock(&engine);
+            let guard = lock(&deps.engine);
             match guard.as_ref() {
                 Some(e) => match e.open_capturer(0) {
                     Ok(_) => "捕获器意外可用，但本机无手柄/视觉管线，降级为空转".to_string(),
@@ -1286,7 +2108,7 @@ fn worker_loop(
                 None => return,
             }
         };
-        worker_loop_degraded(engine, state, stop, reason);
+        worker_loop_degraded(deps, reason);
     }
 }
 
@@ -1295,148 +2117,685 @@ fn worker_loop(
 /// `reason` 已记进 `last_error`；之后每 200ms 只轮询边信道
 ///（无观测时场景不会置位），`bot_status` 如实报 `running=true` 但
 /// `last_error` 非空。
-fn worker_loop_degraded(
-    engine: Arc<Mutex<Option<BotEngine>>>,
-    state: Arc<Mutex<HostState>>,
-    stop: Arc<AtomicBool>,
-    reason: String,
-) {
+///
+/// N3：每拍包 `catch_unwind`——`poll_side_channels` 一旦 panic，线程不再
+/// 静默死亡：记 error 日志、调 `finish_worker` 清理状态后退出，
+/// UI 不会一直显示“运行中但 bot 已死”，且可以重新启动。
+fn worker_loop_degraded(deps: LoopDeps, reason: String) {
+    let LoopDeps {
+        engine,
+        state,
+        stop,
+        data_dir,
+        ring,
+        notify,
+        sampling: _sampling,
+    } = deps;
     lock(&state).note_error(reason);
+    let mut watcher = NotifyWatcher::new();
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let (outcome, stopped, paused) = {
-            let mut guard = lock(&engine);
-            let Some(e) = guard.as_mut() else {
-                break;
+        // 每拍的 panic 边界：闭包只借 engine/state 的 Arc，不跨 panic 持锁。
+        let tick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (outcome, stopped, counters, dump) = {
+                let mut guard = lock(&engine);
+                let e = guard.as_mut()?;
+                let outcome = e.poll_side_channels();
+                let stopped = e.is_stopped();
+                let counters = (
+                    e.matches_done(),
+                    e.key_matches_done(),
+                    e.skipped_matches(),
+                    e.maxed_count(),
+                    e.is_paused(),
+                    e.active_scenario_id().map(str::to_string),
+                    e.division(),
+                    e.rating(),
+                );
+                let dump = e.take_failure_dump_request();
+                (outcome, stopped, counters, dump)
             };
-            let outcome = e.poll_side_channels();
-            (outcome, e.is_stopped(), e.is_paused())
-        };
-        {
-            let mut st = lock(&state);
-            st.paused = paused;
-            st.engine_stopped = stopped;
-            apply_side_channel(&mut st, &outcome);
-        }
-        if stopped {
-            break;
+            // 缓存写回（合入 HEAD 的 `bot_status` 缓存读）：`bot_status` 不抢
+            // 引擎锁，只读这里；worker 每拍把计数/暂停/停机写回。
+            {
+                let mut st = lock(&state);
+                st.matches_done = counters.0;
+                st.key_matches = counters.1;
+                st.skipped_matches = counters.2;
+                st.maxed_count = counters.3;
+                st.paused = counters.4;
+                st.active_scenario = counters.5.clone();
+                st.division = counters.6.parse::<i32>().unwrap_or(0);
+                st.rating = counters.7 as i32;
+                st.engine_stopped = stopped;
+            }
+            apply_side_channel(&mut lock(&state), &outcome);
+            // 降级循环（Linux / 装配失败）执行不了真重启：如实记错误，
+            // 引擎侧已按失败回调场景、熔断 3 次后停用。
+            if outcome.restart_requested {
+                lock(&state)
+                    .note_error("重启游戏仅支持 Windows（降级循环无法执行重启）".to_string());
+            }
+            watcher.observe(
+                &notify,
+                counters.0,
+                counters.1,
+                counters.3,
+                stopped,
+                lock(&state).last_error.as_deref(),
+            );
+            if dump {
+                let msg = save_failure_dump(&data_dir, &ring, &state);
+                lock(&state).push_log("warn", msg);
+            }
+            Some(stopped)
+        }));
+        match tick {
+            Ok(Some(true)) | Ok(None) => break,
+            Ok(Some(false)) => {}
+            Err(e) => {
+                lock(&state).note_error(format!(
+                    "后台线程 panic（已捕获，挂机停止）：{}",
+                    panic_payload(&e)
+                ));
+                break;
+            }
         }
         thread::sleep(TICK_INTERVAL);
     }
     finish_worker(&state, &stop);
 }
 
+/// Windows 真机循环的每拍状态（G09/G11/G24/G25/G30 共用的可变状态）。
+#[cfg(target_os = "windows")]
+struct WindowsTickState {
+    capturer: frame_ring::TappingCapturer,
+    stale: Arc<Mutex<StaleTracker>>,
+    /// 上次尝试重建捕获器的时刻（节流：失败后 5s 内不重复尝试，避免每拍重建）。
+    last_rebuild_attempt: Option<Instant>,
+    parker: Option<parker::Parker>,
+    blind: parker::ParkedBlindWatch,
+    last_blind: Instant,
+    /// 盲视触发过还原后，本会话不再重新停靠（避免“停靠→黑帧→还原→停靠”死循环）。
+    blind_unparked: bool,
+    watcher: NotifyWatcher,
+    ring: FrameRing,
+    notify: Arc<Feed>,
+    sampling: SharedSampling,
+    data_dir: PathBuf,
+    hwnd: isize,
+    /// 捕获后端是否为进程内 WGC（停靠后仍能取到屏外窗口画面；DXGI 整屏不行）。
+    backend_wgc: bool,
+}
+
 /// Windows 真机循环：装配捕获器 + 视觉管线 + 手柄共享内存后，
 /// 每轮调 `run_step`（200ms 节拍）再调 `poll_side_channels`。
 /// 任一步装配失败 → 记错误后退到降级循环（与 Linux 同款空转，不崩）。
 #[cfg(target_os = "windows")]
-fn worker_loop_windows(
-    engine: Arc<Mutex<Option<BotEngine>>>,
-    state: Arc<Mutex<HostState>>,
-    stop: Arc<AtomicBool>,
-    data_dir: PathBuf,
-) {
-    use v2_vision::{Capturer, Vision};
+fn worker_loop_windows(deps: LoopDeps) {
+    use v2_vision::{Capturer, Vision, VisionOptions};
+
+    let LoopDeps {
+        engine,
+        state,
+        stop,
+        data_dir,
+        ring,
+        notify,
+        sampling,
+    } = deps;
+    // 降级回退时重建依赖（Arc/PathBuf 都是廉价克隆）。
+    let deps_for_degraded = || LoopDeps {
+        engine: Arc::clone(&engine),
+        state: Arc::clone(&state),
+        stop: Arc::clone(&stop),
+        data_dir: data_dir.clone(),
+        ring: Arc::clone(&ring),
+        notify: Arc::clone(&notify),
+        sampling: Arc::clone(&sampling),
+    };
 
     // onnxruntime.dll 必须在第一次建 ort 会话前定好路径（load-dynamic）。
     let _ = setup_ort_dylib();
 
     // 模型目录：配置里 `VisionSidecar.ModelsDir` 优先，否则按安装/开发布局找。
-    let (models_dir, ep) = {
+    // 视觉选项一并从 `AppConfig.ocr_perf` 取（C12 接线）。
+    let (models_dir, ep, vision_options, backend_wgc) = {
         let guard = lock(&engine);
         let Some(e) = guard.as_ref() else {
             return;
         };
         let cfg = e.config();
         let models = resolve_models_dir(&cfg.vision_sidecar.models_dir, &data_dir);
-        (models, cfg.vision_sidecar.ep.clone())
+        let options = VisionOptions {
+            det_limit: cfg.ocr_perf.det_limit_side_length.max(0) as u32,
+            line_reread: cfg.ocr_perf.line_reread,
+            max_lines: 12,
+            // C# `RapidV6OcrBackend(preferInt8 = true)` 同款：优先 int8 量化模型，
+            // 缺失自动回退 fp32（`VisionOptions::default()` 也是 true）。
+            prefer_int8: true,
+        };
+        let wgc = cfg.capture_mode.as_i32() == 1;
+        (models, cfg.vision_sidecar.ep.clone(), options, wgc)
     };
-    let mut capturer: Box<dyn Capturer> = {
+    // G09-①：把真实游戏窗口句柄传给 open_capturer（原先传 0）；
+    // 找不到时记日志并继续用 0（不挡启动）。
+    let hwnd = match crate::tools::find_game_window() {
+        Some(h) => {
+            let v = h.0 as isize;
+            lock(&state).push_log("info", format!("定位到游戏窗口 hwnd={v}"));
+            v
+        }
+        None => {
+            lock(&state).push_log(
+                "warn",
+                "未定位到游戏窗口（游戏可能未启动），捕获器用 hwnd=0 启动",
+            );
+            0
+        }
+    };
+    let capturer: Box<dyn Capturer> = {
         let guard = lock(&engine);
         let Some(e) = guard.as_ref() else {
             return;
         };
-        match e.open_capturer(0) {
+        match e.open_capturer(hwnd) {
             Ok(c) => c,
             Err(err) => {
                 let reason = err.to_string();
                 drop(guard);
-                return worker_loop_degraded(engine, state, stop, reason);
+                return worker_loop_degraded(deps_for_degraded(), reason);
             }
         }
     };
-    let mut vision: Vision = match BotEngine::load_vision(&models_dir, &ep) {
-        Ok(v) => v,
-        Err(err) => {
-            return worker_loop_degraded(engine, state, stop, err.to_string());
-        }
-    };
+    let mut vision: Vision =
+        match BotEngine::load_vision_with_options(&models_dir, &ep, vision_options) {
+            Ok(v) => v,
+            Err(err) => {
+                return worker_loop_degraded(deps_for_degraded(), err.to_string());
+            }
+        };
     let mut mapping = match PadSharedMapping::create_or_open_default() {
         Ok(m) => m,
         Err(err) => {
             return worker_loop_degraded(
-                engine,
-                state,
-                stop,
+                deps_for_degraded(),
                 format!("手柄共享内存打开失败：{err}"),
             );
         }
     };
     let mut pad = mapping.writer();
+    // G30：包一层 TappingCapturer（帧环 + 陈旧跟踪），决策路径不受影响。
+    let tapping = frame_ring::TappingCapturer::new(capturer, Arc::clone(&ring));
+    let stale = tapping.stale();
+    // G24：停靠（只在 WGC 捕获下启用——DXGI 整屏拿不到屏外窗口画面，
+    // 盲视会误触发还原；配置开了但后端是 DXGI 时记 warn 并跳过停靠）。
+    let mut parker = None;
+    {
+        let cfg_enabled = lock(&engine)
+            .as_ref()
+            .map(|e| e.config().background_parking.enabled)
+            .unwrap_or(false);
+        if cfg_enabled && hwnd != 0 {
+            if backend_wgc {
+                match parker::Parker::start(hwnd, &data_dir) {
+                    Ok(p) => {
+                        lock(&state).push_log("info", "游戏窗口已停靠到屏幕外");
+                        parker = Some(p);
+                    }
+                    Err(e) => {
+                        lock(&state).push_log("warn", format!("停靠失败（继续前台挂机）：{e}"))
+                    }
+                }
+            } else {
+                lock(&state).push_log(
+                    "warn",
+                    "后台停靠已跳过：当前捕获后端是 DXGI 整屏，拿不到屏外窗口画面（请切 WGC 捕获再启用停靠）",
+                );
+            }
+        }
+    }
+    let mut tick_state = WindowsTickState {
+        capturer: tapping,
+        stale,
+        last_rebuild_attempt: None,
+        parker,
+        blind: parker::ParkedBlindWatch::new(),
+        last_blind: Instant::now(),
+        blind_unparked: false,
+        watcher: NotifyWatcher::new(),
+        ring: Arc::clone(&ring),
+        notify: Arc::clone(&notify),
+        sampling: Arc::clone(&sampling),
+        data_dir: data_dir.clone(),
+        hwnd,
+        backend_wgc,
+    };
+    // N15：pad writer 的所有权在工作循环内——无论正常停机、panic 捕获后
+    // 还是 stop 超时后线程自行退出，循环结束时都调 `panic_release()`
+    //（拉 PANIC 总闸 + 发布一次中性状态），不让手柄停在半按状态。
+    // N3：每拍包 `catch_unwind`，panic 后记日志并退出循环（不再静默死亡）。
+    let engine_stopped = worker_loop_windows_tick(
+        &engine,
+        &state,
+        &stop,
+        &mut tick_state,
+        &mut vision,
+        &mut pad,
+    );
+    pad.panic_release();
+    // 停靠器在 tick_state 里：先显式 drop（还原窗口），再判断自动关闭——
+    // 否则 process::exit 会跳过 drop，窗口留在屏外。
+    drop(tick_state);
+    // G35：AutoCloseWhenDone——引擎自停（非用户点停止）且配置开启时，
+    // 停靠已还原（Parker::drop），通知已推，退出应用。
+    if engine_stopped && !stop.load(Ordering::Relaxed) {
+        let auto_close = lock(&engine)
+            .as_ref()
+            .map(|e| e.config().auto_close_when_done)
+            .unwrap_or(false);
+        if auto_close {
+            lock(&state).push_log("info", "打完场次，自动关闭应用（AutoCloseWhenDone）");
+            std::process::exit(0);
+        }
+    }
+}
+
+/// G11：重启游戏编排（C# `BotEngine.RestartGameAsync` 分步口径）。
+/// 顺序：停停靠看门狗（不还原）→ 杀整棵进程树等 15s → 拉起（Steam→等 8s→exe）
+/// → 等窗口 120s（客户区>100×100）→ 重绑捕获/停靠 → 契约 3 回调。
+/// 返回 `(成功, 新 hwnd)`；失败时已调 `note_restart_result(false)`，
+/// 调用方按 C# 口径决定是否停机（拉起/等窗失败 → 停机；杀不干净 → 不停机，继续跑）。
+#[cfg(target_os = "windows")]
+fn do_restart_game(
+    engine: &Arc<Mutex<Option<BotEngine>>>,
+    state: &Arc<Mutex<HostState>>,
+    tick: &mut WindowsTickState,
+) -> (bool, isize) {
+    let log = |state: &Arc<Mutex<HostState>>, level: &str, msg: String| {
+        lock(state).push_log(level, msg);
+    };
+    // ① 停停靠看门狗（不还原；C# `StopWatchdogOnly`）。
+    if let Some(p) = tick.parker.as_mut() {
+        p.stop_watchdog_only();
+    }
+    // ② 杀整棵进程树，等 15s。
+    let (killed, kill_msg) = restart::kill_game_tree();
+    log(state, "info", format!("重启游戏：{kill_msg}"));
+    if !killed {
+        // 未退干净：放弃重启，恢复停靠（C# 同款），场景保持请求标记，
+        // 熔断在引擎侧（契约 3 传 false 即烧一次额度）。
+        if !restart::is_elevated() {
+            log(
+                state,
+                "warn",
+                "重启失败：游戏进程 15s 内未退干净，且本程序未提权（可能被 UIPI 挡住），请以管理员身份运行后重试"
+                    .to_string(),
+            );
+        }
+        if let Some(p) = tick.parker.take() {
+            drop(p); // 还原窗口（Parker::drop → stop）。
+        }
+        // 旧窗口还在：重新停靠（尽力而为）。
+        if tick.hwnd != 0 && tick.backend_wgc {
+            match parker::Parker::start(tick.hwnd, &tick.data_dir) {
+                Ok(p) => tick.parker = Some(p),
+                Err(e) => log(state, "warn", format!("重启放弃后重新停靠失败：{e}")),
+            }
+        }
+        note_restart(engine, false);
+        return (false, tick.hwnd);
+    }
+    // ③ 拉起：Steam 链路优先，等 8s 见进程才报成功，否则回退 exe 直启。
+    let launch_cfg = AppConfig::load_from(&config_path(&tick.data_dir), false).unwrap_or_default();
+    match crate::tools::try_launch_game(&launch_cfg) {
+        Ok(msg) => log(state, "info", format!("重启游戏：{msg}")),
+        Err(e) => {
+            log(state, "error", format!("重启游戏拉起失败：{e}"));
+            note_restart(engine, false);
+            return (false, tick.hwnd);
+        }
+    }
+    // ④ 等窗口 120s（客户区>100×100）。
+    let found = restart::wait_for_game_window(
+        &|| crate::tools::find_game_window().map(|h| (h.0 as isize, String::new())),
+        &|hwnd| client_size_of(hwnd),
+        restart::WINDOW_WAIT,
+    );
+    let Some((new_hwnd, _)) = found else {
+        log(
+            state,
+            "error",
+            "重启游戏：120s 内未等到游戏窗口，停机".to_string(),
+        );
+        note_restart(engine, false);
+        return (false, tick.hwnd);
+    };
+    // ⑤ 重绑捕获/停靠。
+    let rebuilt = {
+        let guard = lock(engine);
+        match guard.as_ref() {
+            Some(e) => e.open_capturer(new_hwnd),
+            None => {
+                note_restart(engine, false);
+                return (false, tick.hwnd);
+            }
+        }
+    };
+    match rebuilt {
+        Ok(c) => {
+            tick.capturer = frame_ring::TappingCapturer::new(c, Arc::clone(&tick.ring));
+            tick.stale = tick.capturer.stale();
+            tick.last_rebuild_attempt = None;
+            tick.hwnd = new_hwnd;
+        }
+        Err(e) => {
+            // C# 口径：捕获重绑失败仍返回 true（主循环自动重建）。
+            log(
+                state,
+                "warn",
+                format!("重启后捕获重绑失败（主循环将自动重建）：{e}"),
+            );
+        }
+    }
+    if tick.backend_wgc && !tick.blind_unparked {
+        match parker::Parker::start(new_hwnd, &tick.data_dir) {
+            Ok(p) => tick.parker = Some(p),
+            Err(e) => log(state, "warn", format!("重启后重新停靠失败：{e}")),
+        }
+    }
+    note_restart(engine, true);
+    log(state, "info", "重启游戏成功，继续挂机".to_string());
+    (true, new_hwnd)
+}
+
+/// 契约 3 回调（引擎侧消费：失败时场景保持请求标记、熔断 3 次停用）。
+#[cfg(target_os = "windows")]
+fn note_restart(engine: &Arc<Mutex<Option<BotEngine>>>, restarted: bool) {
+    if let Some(e) = lock(engine).as_mut() {
+        e.note_restart_result(restarted);
+    }
+}
+
+/// 取窗口客户区尺寸（等窗口 120s 时用；失败返回 None）。
+#[cfg(target_os = "windows")]
+fn client_size_of(hwnd: isize) -> Option<(i32, i32)> {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+    let h = HWND(hwnd as *mut core::ffi::c_void);
+    let mut rect = RECT::default();
+    unsafe { GetClientRect(h, &mut rect) }.ok()?;
+    Some((rect.right - rect.left, rect.bottom - rect.top))
+}
+
+/// Windows 真机循环的每拍部分（`worker_loop_windows` 的循环体抽出，
+/// 以便调用方在循环结束后统一做 `panic_release`）。
+/// 返回 `true` 表示引擎自停（`is_stopped`），调用方据此判断 AutoCloseWhenDone。
+#[cfg(target_os = "windows")]
+fn worker_loop_windows_tick(
+    engine: &Arc<Mutex<Option<BotEngine>>>,
+    state: &Arc<Mutex<HostState>>,
+    stop: &Arc<AtomicBool>,
+    tick: &mut WindowsTickState,
+    vision: &mut v2_vision::Vision,
+    pad: &mut v2_input::PadWriter<'_>,
+) -> bool {
+    let mut engine_stopped = false;
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let (action_desc, error_desc, outcome, stopped, counters) = {
-            let mut guard = lock(&engine);
-            let Some(e) = guard.as_mut() else {
-                break;
-            };
-            let (action_desc, error_desc) = match e.run_step(&mut *capturer, &mut vision, &mut pad)
-            {
-                Ok(action) => (Some(format!("{action:?}")), None),
-                Err(err) => (None, Some(err.to_string())),
-            };
-            let outcome = e.poll_side_channels();
-            // 计数在持锁时取一份，出了锁立刻写回 state，状态查询就不用再抢锁。
-            let counters = (
-                e.matches_done(),
-                e.key_matches(),
-                e.skipped_matches(),
-                e.is_paused(),
-                e.is_stopped(),
-            );
-            (action_desc, error_desc, outcome, e.is_stopped(), counters)
-        };
-        let had_error = error_desc.is_some();
+        let now = Instant::now();
+        // G09-①：陈旧帧检测——超 10s 无新帧即重建捕获器（5s 节流），
+        // 重建 3 次失败 / 3 分钟内重建 3 次 → 熔断停机。
+        if tick.stale.lock().map(|s| s.is_stale(now)).unwrap_or(false)
+            && tick
+                .last_rebuild_attempt
+                .map(|t| now.duration_since(t) >= Duration::from_secs(5))
+                .unwrap_or(true)
         {
-            let mut st = lock(&state);
-            if let Some(action) = action_desc {
-                st.last_action = Some(action);
-                st.last_error = None;
+            tick.last_rebuild_attempt = Some(now);
+            let rebuilt = {
+                let guard = lock(engine);
+                match guard.as_ref() {
+                    Some(e) => e.open_capturer(tick.hwnd),
+                    None => break,
+                }
+            };
+            let rebuilt = match rebuilt {
+                Ok(c) => Ok(c),
+                Err(_) => {
+                    // 回退链：GDI 后端（v2-vision agent 实现；失败时原样返回 Err）。
+                    v2_vision::open_capturer("gdi", tick.hwnd)
+                }
+            };
+            let outcome = match rebuilt {
+                Ok(c) => {
+                    tick.capturer = frame_ring::TappingCapturer::new(c, Arc::clone(&tick.ring));
+                    tick.stale = tick.capturer.stale();
+                    tick.stale
+                        .lock()
+                        .map(|mut s| s.note_rebuild(true, now))
+                        .unwrap_or(frame_ring::RebuildOutcome::Ok)
+                }
+                Err(e) => {
+                    lock(state).push_log("warn", format!("捕获重建失败：{e}"));
+                    tick.stale
+                        .lock()
+                        .map(|mut s| s.note_rebuild(false, now))
+                        .unwrap_or(frame_ring::RebuildOutcome::Ok)
+                }
+            };
+            if let frame_ring::RebuildOutcome::Fuse(reason) = outcome {
+                lock(state).note_error(reason.to_string());
+                break;
             }
-            if let Some(err) = error_desc {
-                st.note_error(err);
+        }
+        let tick_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (action_desc, error_desc, outcome, stopped, counters, park_restore, dump) = {
+                let mut guard = lock(engine);
+                let e = guard.as_mut()?;
+                let (action_desc, error_desc) = match e.run_step(&mut tick.capturer, vision, pad) {
+                    Ok(action) => (Some(format!("{action:?}")), None),
+                    Err(err) => (None, Some(err.to_string())),
+                };
+                let outcome = e.poll_side_channels();
+                let stopped = e.is_stopped();
+                let counters = (
+                    e.matches_done(),
+                    e.key_matches_done(),
+                    e.skipped_matches(),
+                    e.maxed_count(),
+                    e.is_paused(),
+                    e.active_scenario_id().map(str::to_string),
+                    e.division(),
+                    e.rating(),
+                );
+                let park_restore = e.take_park_restore_request();
+                let dump = e.take_failure_dump_request();
+                (
+                    action_desc,
+                    error_desc,
+                    outcome,
+                    stopped,
+                    counters,
+                    park_restore,
+                    dump,
+                )
+            };
+            let had_error = error_desc.is_some();
+            {
+                let mut st = lock(state);
+                if let Some(action) = action_desc {
+                    st.last_action = Some(action);
+                    st.last_error = None;
+                }
+                if let Some(err) = error_desc.clone() {
+                    st.note_error(err);
+                }
+                // 缓存写回（合入 HEAD 的 `bot_status` 缓存读）：与降级循环同口径。
+                st.matches_done = counters.0;
+                st.key_matches = counters.1;
+                st.skipped_matches = counters.2;
+                st.maxed_count = counters.3;
+                st.paused = counters.4;
+                st.active_scenario = counters.5.clone();
+                st.division = counters.6.parse::<i32>().unwrap_or(0);
+                st.rating = counters.7 as i32;
+                st.engine_stopped = stopped;
+                apply_side_channel(&mut st, &outcome);
             }
-            st.matches_done = counters.0;
-            st.key_matches = counters.1;
-            st.skipped_matches = counters.2;
-            st.paused = counters.3;
-            st.engine_stopped = counters.4;
-            apply_side_channel(&mut st, &outcome);
-        }
-        if stopped {
-            break;
-        }
-        // 成功时 `run_step` 自带 200ms 取帧超时做节拍，不再补睡；
-        // 报错时退避一拍再继续。
-        if had_error {
-            thread::sleep(TICK_INTERVAL);
+            // G23：观测状态变迁（场次/满级/停机/错误）。
+            tick.watcher.observe(
+                &tick.notify,
+                counters.0,
+                counters.1,
+                counters.3,
+                stopped,
+                error_desc.as_deref(),
+            );
+            // G24：契约 4 触发 → 还原停靠（盲视/黑帧），本会话不再重停靠。
+            if park_restore {
+                if let Some(p) = tick.parker.take() {
+                    drop(p);
+                    tick.blind_unparked = true;
+                    lock(state).push_log("info", "停靠盲视：已还原游戏窗口（本会话不再停靠）");
+                }
+            }
+            // G39：异常升级转储。
+            if dump {
+                let msg = save_failure_dump(&tick.data_dir, &tick.ring, state);
+                lock(state).push_log("warn", msg);
+            }
+            // G25-②：可疑帧自动收集（出错时按 kind 节流落盘）。
+            if had_error {
+                let cfg = lock(engine).as_ref().map(|e| e.config().learning.clone());
+                if let Some(lc) = cfg {
+                    if lc.collect_suspicious {
+                        let due = {
+                            let mut s = tick.sampling.lock().unwrap_or_else(|e| e.into_inner());
+                            s.suspicious_due(
+                                "error",
+                                Instant::now(),
+                                lc.throttle_seconds.max(1) as u64,
+                                lc.max_frames_per_day.max(1) as u32,
+                            )
+                        };
+                        if due {
+                            if let Some(p) = sampling::save_latest_frame(
+                                &tick.data_dir,
+                                &tick.ring,
+                                "error",
+                                &error_desc.clone().unwrap_or_default(),
+                            ) {
+                                lock(state)
+                                    .push_log("info", format!("可疑帧已保存：{}", p.display()));
+                                tick.sampling
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .note_saved(Instant::now());
+                            }
+                        }
+                    }
+                }
+            }
+            // G25-①：手动采样（按间隔落盘）。`active` 只由
+            // `manual_sample_start/stop` 命令改；这里只读配置里的间隔
+            //（改配置后下一拍即生效，不用等重启）。
+            {
+                let cfg = lock(engine).as_ref().map(|e| {
+                    (
+                        e.config().frame_dump.interval_ms,
+                        e.config().learning.max_frames_per_day,
+                    )
+                });
+                if let Some((interval_ms, max_per_day)) = cfg {
+                    let due = {
+                        let mut s = tick.sampling.lock().unwrap_or_else(|e| e.into_inner());
+                        s.interval_ms = interval_ms as i64;
+                        s.manual_due(Instant::now(), max_per_day.max(1) as u32)
+                    };
+                    if due {
+                        if sampling::save_latest_frame(
+                            &tick.data_dir,
+                            &tick.ring,
+                            "manual",
+                            "手动采样",
+                        )
+                        .is_some()
+                        {
+                            tick.sampling
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .note_saved(Instant::now());
+                        }
+                    }
+                }
+            }
+            Some((stopped, had_error, outcome.restart_requested))
+        }));
+        match tick_result {
+            Ok(None) => break,
+            Ok(Some((stopped, had_error, restart_requested))) => {
+                if stopped {
+                    engine_stopped = true;
+                    break;
+                }
+                // G11：场景请求重启 → 在 worker 循环内执行重启编排。
+                if restart_requested {
+                    let (ok, _) = do_restart_game(engine, state, tick);
+                    if !ok {
+                        // 杀不干净时继续跑（C# 口径：不因重启失败停机，
+                        // 场景保持请求标记、熔断 3 次后停用）；
+                        // 拉起/等窗失败时 do_restart 已记 error，引擎侧熔断后
+                        // 会自停，这里只记一条日志并继续循环。
+                        lock(state).push_log("info", "重启游戏未成功（原因见上条日志），继续挂机");
+                    }
+                    // 重启后（无论成败）不补睡，直接进下一拍。
+                    continue;
+                }
+                // G24：停靠盲视看门狗（每拍检查，间隔 ≥1s 才计一次）。
+                if tick.parker.is_some() && !tick.backend_wgc && !tick.blind_unparked {
+                    let black = tick
+                        .ring
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|f| f.black))
+                        .unwrap_or(false);
+                    if black && now.duration_since(tick.last_blind) >= parker::BLIND_MIN_INTERVAL {
+                        tick.last_blind = now;
+                        if tick.blind.observe(true, false, true, now) {
+                            if let Some(p) = tick.parker.take() {
+                                drop(p);
+                                tick.blind_unparked = true;
+                                lock(state).push_log(
+                                    "info",
+                                    "停靠盲视：连续 3 帧全黑，已还原游戏窗口（本会话不再停靠）",
+                                );
+                            }
+                        }
+                    }
+                }
+                // 成功时 `run_step` 自带 200ms 取帧超时做节拍，不再补睡；
+                // 报错时退避一拍再继续。
+                if had_error {
+                    thread::sleep(TICK_INTERVAL);
+                }
+            }
+            Err(e) => {
+                lock(state).note_error(format!(
+                    "后台线程 panic（已捕获，挂机停止）：{}",
+                    panic_payload(&e)
+                ));
+                break;
+            }
+
         }
     }
-    finish_worker(&state, &stop);
+    finish_worker(state, stop);
+    engine_stopped
 }
 
 // ---------------------------------------------------------------------------
@@ -1463,9 +2822,23 @@ pub fn list_modules() -> Vec<ModuleDto> {
 /// 而 `start/stop/pause/resume/step_once/switch_scenario` 都要等引擎锁
 ///（`run_step` 持锁一整拍，常 1 秒以上，`stop` 还会 join 最多 2 秒），
 /// 真机实测挂机一开窗口就「未响应」。丢到阻塞线程池后消息循环不再被挡。
+/// G29：启动成功且 `monitor.enabled` 时自动起 LAN 监控服务（失败只记日志，不挡启动）。
 #[tauri::command(rename_all = "snake_case")]
 pub async fn bot_start(app: AppHandle, scenario_id: String) -> Result<BotStatus, String> {
-    run_blocking(app, move |host| host.start(&scenario_id)).await
+    run_blocking(app, move |host| {
+        let status = host.start(&scenario_id)?;
+        if status.running {
+            if let Err(e) = host.ensure_lan_server() {
+                // 未启用 LAN 时 `ensure_lan_server` 返回 Err 是正常情况，不记日志。
+                if !e.contains("未启用") {
+                    file_log::write("warn", &format!("LAN 监控自动启动失败：{e}"));
+                }
+            }
+        }
+        Ok(status)
+    })
+    .await
+}
 }
 
 /// 停止挂机。
@@ -1534,9 +2907,43 @@ pub fn get_config(host: State<'_, BotHost>) -> serde_json::Value {
 }
 
 /// 写回配置（先校验、备份旧文件为 `config.json.bak` 再写盘）。
-#[tauri::command(rename_all = "snake_case")]
-pub fn set_config(host: State<'_, BotHost>, config: serde_json::Value) -> Result<(), String> {
+/// G20：返回热更新回执（`applied` / `needs_restart` / `message`）。
+#[tauri::command]
+pub fn set_config(
+    host: State<'_, BotHost>,
+    config: serde_json::Value,
+) -> Result<SetConfigResult, String> {
     host.save_config(config)
+}
+
+/// G30：预览帧（帧环里的最新 1 帧 PNG，base64；无帧返回 Err）。
+#[tauri::command]
+pub fn preview_frame(host: State<'_, BotHost>) -> Result<PreviewFrameDto, String> {
+    host.preview_frame()
+}
+
+/// G36：满级换人一次性测试（启动 `intlswaptest` 模块；未注册返回 Err）。
+#[tauri::command]
+pub fn test_swap(host: State<'_, BotHost>) -> Result<BotStatus, String> {
+    host.start("intlswaptest")
+}
+
+/// G29：启动 LAN 监控服务（已在跑时返回当前地址）。
+#[tauri::command]
+pub fn lan_start(host: State<'_, BotHost>) -> Result<String, String> {
+    host.ensure_lan_server()
+}
+
+/// G29：停止 LAN 监控服务。
+#[tauri::command]
+pub fn lan_stop(host: State<'_, BotHost>) -> Result<(), String> {
+    host.stop_lan_server()
+}
+
+/// G29：LAN 监控服务状态。
+#[tauri::command]
+pub fn lan_status(host: State<'_, BotHost>) -> LanStatus {
+    host.lan_status()
 }
 
 /// 运行日志（环形缓冲倒序取 `limit` 条，最新在前）。
@@ -1558,9 +2965,18 @@ pub async fn net_measure_all(app: AppHandle) -> Result<Vec<TargetResult>, String
     run_blocking(app, BotHost::measure_all).await
 }
 
-/// 目标表清单（`last_ms` 只在监控运行时取实时统计，否则为 -1）。
-#[tauri::command(rename_all = "snake_case")]
-pub fn net_targets(host: State<'_, BotHost>) -> Vec<TargetDto> {
+/// 取消正在进行的批量测速（无测速在跑时也是 Ok，幂等）。
+#[tauri::command]
+pub fn net_measure_cancel(host: State<'_, BotHost>) -> Result<(), String> {
+    host.cancel_measure();
+    Ok(())
+}
+
+/// 目标表清单；`last_ms` 优先取监控实时值，监控停着时用最近一次批量测速
+/// 的结果，从没测过才是 -1。
+/// 加载失败返回 Err（N7），不再吞掉错误返回空数组。
+#[tauri::command]
+pub fn net_targets(host: State<'_, BotHost>) -> Result<Vec<TargetDto>, String> {
     host.net_target_list()
 }
 
@@ -1644,7 +3060,23 @@ mod tests {
     #[test]
     fn list_modules_matches_registry() {
         let modules = list_modules();
-        assert_eq!(modules.len(), 5);
+        // W3-A 注册了 intlswaptest / intlmanualsample 后总数为 7：
+        // 5 个核心 id 在位 + 总数 ≥5（不要锁死总数，注册表是唯一来源）。
+        assert!(modules.len() >= 5, "模块总数应 ≥5，实际 {}", modules.len());
+        let ids: Vec<&str> = modules.iter().map(|m| m.id).collect();
+        for core in [
+            "intl",
+            "intlweekly",
+            "intlladder",
+            "intlstudbuy",
+            "intlstudtrain",
+        ] {
+            assert!(ids.contains(&core), "核心模块 {core} 应在注册表");
+        }
+        assert!(
+            ids.contains(&"intlswaptest"),
+            "intlswaptest 应已注册（G36）"
+        );
         assert_eq!(modules[0].id, "intl");
         assert_eq!(modules[1].id, "intlweekly");
         assert_eq!(modules[2].id, "intlladder");
@@ -1656,6 +3088,26 @@ mod tests {
         let json = serde_json::to_value(modules[0]).unwrap();
         assert_eq!(json["display_name"], "我的联赛");
         assert_eq!(json["handoff_eligible"], true);
+    }
+
+    #[test]
+    fn set_config_returns_hot_apply_receipt() {
+        // 未在跑时：写盘成功，回执 applied/needs_restart 为空，并说明下次启动生效。
+        let host = BotHost::new();
+        let cfg = host.config_json();
+        let result = host.save_config(cfg).expect("写盘应成功");
+        assert!(result.applied.is_empty());
+        assert!(result.needs_restart.is_empty());
+        assert!(result.message.contains("下次启动"));
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(json["applied"], serde_json::Value::Array(vec![]));
+        assert_eq!(json["needs_restart"], serde_json::Value::Array(vec![]));
+    }
+
+    #[test]
+    fn preview_frame_errors_without_frame() {
+        let host = BotHost::new();
+        assert!(host.preview_frame().is_err());
     }
 
     #[test]
@@ -1690,6 +3142,12 @@ mod tests {
         assert_eq!(json["active_scenario"], serde_json::Value::Null);
         assert_eq!(json["matches_done"], 0);
         assert_eq!(json["last_error"], serde_json::Value::Null);
+        // N17 / BotStatus 扩展：新字段 snake_case、无数据时填 false/0/空数组。
+        assert_eq!(json["hotkey_available"], false);
+        assert_eq!(json["maxed_count"], 0);
+        assert_eq!(json["division"], 0);
+        assert_eq!(json["rating"], 0);
+        assert_eq!(json["warnings"], serde_json::Value::Array(vec![]));
     }
 
     #[test]
@@ -1826,6 +3284,37 @@ mod tests {
         assert_eq!(json["delay_ms"], -1);
         assert_eq!(json["servers_tested"], 0);
         assert_eq!(json["monitoring"], false);
+        // 通道状态：未监控时一律 unknown，不编造。
+        assert_eq!(json["game_channel"], "unknown");
+        assert_eq!(json["github_channel"], "unknown");
+        assert_eq!(json["update_source_channel"], "unknown");
+    }
+
+    #[test]
+    fn net_target_list_returns_result() {
+        // N7：加载成功时 Ok；目标表播种后应有 160 行。
+        let host = BotHost::new();
+        let targets = host.net_target_list().expect("目标表应能加载");
+        assert_eq!(targets.len(), 160);
+    }
+
+    #[test]
+    fn start_net_monitor_with_monitored_target_reports_monitoring() {
+        let host = BotHost::new();
+        let targets = host.net_target_list().unwrap();
+        let first = targets[0].id;
+        host.set_net_monitor_flag(first, true).unwrap();
+        host.start_net_monitor(false).expect("应能启动监控");
+        assert!(net_status_inner(&host).monitoring);
+        // note 里如实标注未接线的抓包/STUN/内存读（N4）。
+        assert!(
+            net_status_inner(&host).note.contains("未接线"),
+            "监控中 note 应标注未接线字段"
+        );
+        host.stop_net_monitor().unwrap();
+        assert!(!net_status_inner(&host).monitoring);
+        // 清理：把 monitor 标志复位，不影响其他单测（共享 data 目录）。
+        host.set_net_monitor_flag(first, false).unwrap();
     }
 
     #[test]

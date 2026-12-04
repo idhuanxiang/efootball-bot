@@ -60,17 +60,33 @@ pub fn measure_detailed(ip: IpAddr, method: ProbeMethod, timeout: Duration) -> (
 }
 
 /// 域名实时解析（只取 IPv4，最多 6 个）；失败返回空。
+///
+/// N1：`ToSocketAddrs` 没有超时，DNS 挂起时会卡住监控线程（进而拖住
+/// `NetMonitor::stop` 的 join 与 `net_measure_all`）。这里把解析放到
+/// 专用线程里跑，主调方只等 `DNS_TIMEOUT`（见 [`resolve_domain_timeout`]）；
+/// 超时返回空（调用方按“解析失败”处理），残留线程随解析返回自行消亡。
 #[must_use]
 pub fn resolve_domain(domain: &str) -> Vec<IpAddr> {
-    let mut out = Vec::new();
-    if let Ok(addrs) = (domain, 0u16).to_socket_addrs() {
-        for addr in addrs {
-            if addr.is_ipv4() && out.len() < 6 {
-                out.push(addr.ip());
+    resolve_domain_timeout(domain, Duration::from_millis(1500))
+}
+
+/// 带显式超时的域名解析（`resolve_domain` 的可测形态）。
+#[must_use]
+pub fn resolve_domain_timeout(domain: &str, timeout: Duration) -> Vec<IpAddr> {
+    let domain = domain.to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        if let Ok(addrs) = (domain.as_str(), 0u16).to_socket_addrs() {
+            for addr in addrs {
+                if addr.is_ipv4() && out.len() < 6 {
+                    out.push(addr.ip());
+                }
             }
         }
-    }
-    out
+        let _ = tx.send(out);
+    });
+    rx.recv_timeout(timeout).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -113,6 +129,30 @@ mod tests {
             "localhost 应解析出 127.0.0.1，得到 {ips:?}"
         );
         assert!(ips.len() <= 6);
+    }
+
+    #[test]
+    fn resolve_domain_timeout_bounds_a_dead_name() {
+        // 不存在的域名：调用必须在超时内返回，不挂起调用方。
+        // 注意：不 assert 结果为空——个别环境（通配 DNS/出口代理）会给
+        // 任意域名返回地址，空与否不是本测试的性质。
+        let start = std::time::Instant::now();
+        let ips = resolve_domain_timeout("nonexistent.invalid", Duration::from_millis(1500));
+        assert!(ips.len() <= 6);
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "解析应在超时内返回，实际 {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn resolve_domain_timeout_zero_returns_empty_fast() {
+        // 超时为 0 时立即返回空（不等待解析线程）。
+        let start = std::time::Instant::now();
+        let ips = resolve_domain_timeout("localhost", Duration::ZERO);
+        assert!(ips.is_empty());
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

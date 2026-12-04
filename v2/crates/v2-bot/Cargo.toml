@@ -7,3 +7,5 @@ edition = "2021"
 v2-core = { path = "../v2-core" }
 v2-vision = { path = "../v2-vision" }
 v2-input = { path = "../v2-input" }
+# 作息调度用本机时区（与 src-tauri 同款 chrono 0.4）。
+chrono = "0.4"

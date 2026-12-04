@@ -22,6 +22,22 @@ v2-vision = { path = "../crates/v2-vision" }
 v2-input = { path = "../crates/v2-input" }
 # M4: 网络层（目标表 / 监控 / 测速 / P2P / 抓包解析）。
 v2-net = { path = "../crates/v2-net" }
+# W3-C：预览帧/采样/诊断截图的 PNG 编码（frame_ring.rs）。
+png = "0.17"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 window-vibrancy = "0.5"
+# C 组：窗口操作命令（rescue_game_window / fix_fullscreen）用的 Win32 API。
+# W3-C 追加：ToolHelp（进程快照/杀进程树）、Security + Threading（提权检测）、
+# Dxgi（HDR/独显检测）、Media_Audio + Com（游戏静音）。
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_Security",
+  "Win32_System_Threading",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Media_Audio",
+  "Win32_System_Com",
+] }

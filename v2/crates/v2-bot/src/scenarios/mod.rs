@@ -54,9 +54,10 @@ pub struct ModuleInfo {
 }
 
 /// 注册表（顺序 = C# `BotModuleCatalog.Registry` 里 GUI 的模块顺序）。
-/// 本文件只含本次 M2 任务的五个场景；C# 注册表里其余条目
-/// （满级换人测试 `intlswaptest`、手动采样 `intlmanualsample`、
-/// 赛前设置工具 `intlprematch`）不在本次移植范围，不在此列。
+/// G36：`intlswaptest`（满级换人测试，`MyLeagueScenario::swap_test()`）与
+/// `intlmanualsample`（手动采样）已注册进元数据；`intlmanualsample` 没有
+/// `Scenario` 实现（C# 侧它是工具页、不是挂机场景），仅元数据注册，
+/// `all_scenarios()` 里没有它——不要在场景循环里按 id 找它。
 pub const MODULES: &[ModuleInfo] = &[
     ModuleInfo {
         id: "intl",
@@ -88,11 +89,25 @@ pub const MODULES: &[ModuleInfo] = &[
         summary: "种马培训：筛选 + 技巧训练",
         handoff_eligible: false,
     },
+    ModuleInfo {
+        id: "intlswaptest",
+        display_name: "满级换人测试",
+        summary: "满级换人测试：站位页逐人读数（巡逻控制器待真机帧验证）",
+        handoff_eligible: false,
+    },
+    ModuleInfo {
+        id: "intlmanualsample",
+        display_name: "手动采样",
+        summary: "手动采样：工具页，无 Scenario 实现，仅元数据注册",
+        handoff_eligible: false,
+    },
 ];
 
 /// 全部挂机场景（不含工具页），按注册表顺序。
 /// 对应 C# `BotModuleCatalog.Scenarios`；场景只许在这里 `new`
 ///（`ARCH-SCENARIO-CREATE` 同款约束）。
+/// G36：`intlswaptest`（`MyLeagueScenario::swap_test()`）已接线；
+/// `intlmanualsample` 是工具页，无 `Scenario` 实现，不在此列。
 #[must_use]
 pub fn all_scenarios() -> Vec<Box<dyn Scenario>> {
     vec![
@@ -101,6 +116,7 @@ pub fn all_scenarios() -> Vec<Box<dyn Scenario>> {
         Box::new(AiLadderScenario::new()),
         Box::new(StudScenario::buy()),
         Box::new(StudScenario::train()),
+        Box::new(MyLeagueScenario::swap_test()),
     ]
 }
 
@@ -352,14 +368,20 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
     {
         return MenuScreen::MatchStartPage;
     }
-    // 暖身/替补名单形态的起始页：替补/首发名单 + 前往比赛。
+    // 暖身/替补名单形态的起始页：替补/首发名单 + 前往比赛，或比赛计划 +
+    // 底栏前往比赛（与 MatchBrain::classify 的暖身形态同款）。
     if !obs.contains_joined("整体实力")
         && !obs.contains_joined("赛程表")
         && !obs.contains_joined("活动设置")
-        && ((obs.contains_joined("替补球员")
+        && (((obs.contains_joined("替补球员")
             || obs.contains_joined("首发球员")
             || obs.contains_joined("首发阵容"))
             && obs.contains_joined("前往比赛"))
+            || (obs.contains_joined("比赛计划")
+                && obs
+                    .words
+                    .iter()
+                    .any(|w| cy(w) > 0.80 && word_contains(w, "前往比赛"))))
     {
         return MenuScreen::MatchStartPage;
     }
@@ -421,12 +443,17 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
     {
         return MenuScreen::HasConfirm;
     }
-    // 标题画面：品牌词 + 词数少（加载/品牌过场）。
-    if obs.word_count() <= 8
+    // 标题画面：与 MatchBrain::classify 同款门槛（纯 ASCII、1~5 词、含 footbal）。
+    // 旧门槛（≤8 词 + 含 efootball）太松：水印页（eFootball + 实况足球）
+    // 也被判标题页，而 MatchBrain 判水印页，两边对同一帧决策打架（B1 修完后
+    // 场景回 Nothing、MatchBrain 接管，门槛不一会让同一帧在两边走不同分支）。
+    if obs.word_count() > 0
+        && obs.word_count() <= 5
         && obs
             .words
             .iter()
-            .any(|w| norm(&w.text).to_ascii_lowercase().contains("efootball"))
+            .all(|w| !w.text.chars().any(|ch| ch >= '\u{2E80}'))
+        && obs.joined_text().to_lowercase().contains("footbal")
     {
         return MenuScreen::TitleScreen;
     }
@@ -490,12 +517,22 @@ impl Seq {
     /// 同一个动作连发 `n` 次（对应 C# `DpadRepeat`）。
     pub(crate) fn push_n(&mut self, a: BotAction, n: usize) {
         for _ in 0..n {
-            self.q.push_back(a);
+            self.q.push_back(a.clone());
         }
     }
 
     /// 下一个待发动作；队空返回 `None`。
     pub(crate) fn next(&mut self) -> Option<BotAction> {
         self.q.pop_front()
+    }
+
+    /// 队列是否为空。
+    pub(crate) fn is_empty(&self) -> bool {
+        self.q.is_empty()
+    }
+
+    /// 清空队列（页面变了：排队的键不再属于当前界面，交回决策）。
+    pub(crate) fn clear(&mut self) {
+        self.q.clear();
     }
 }

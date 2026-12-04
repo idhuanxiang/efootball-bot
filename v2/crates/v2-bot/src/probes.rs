@@ -1,0 +1,1168 @@
+//! 像素探针：C# `ScreenProbe` / `RegionProbe` / `PopupBrain` 像素部分 /
+//! `HubTileLocator` 像素部分的 Rust 移植（纯函数，可离线单测）。
+//!
+//! 对照基线：`src/EfootballBot/Core/Bot/Match/ScreenProbe.cs`、
+//! `src/EfootballBot/Core/Vision/RegionProbe.cs`、
+//! `src/EfootballBot/Core/Bot/Match/PopupBrain.cs`（`BandLuma` /
+//! `AccentShare` / `IsDialogPanelOnBlack`）、
+//! `src/EfootballBot/Core/Bot/Match/HubTileLocator.cs`、
+//! `src/EfootballBot/Core/Bot/Match/MatchBrain.Decide.cs:552`
+//!（`SkipBannerHasCheck`）。
+//!
+//! # 口径
+//!
+//! - 全部探针在 `engine.observe()` 里对每帧 BGRA 全量跑一次（I6：
+//!   不照搬 C# 逐像素 CPU 扫描的 3/4px 步进，统一 2px 步进——
+//!   1280×720 帧每探针约 1~11 万次采样，全量约 40 万次像素访问，
+//!   Rust 下单帧 < 5ms，可忽略；不用 rayon，不新增依赖）；
+//! - 区域计数全部换算到 1280×720 基准（`RegionProbe.AreaFactor` /
+//!   `ToReference`），阈值与 C# 标定值一致，720p 下换算系数恰为 1.0；
+//! - `ScreenProbes.has_pixels == false` = 无像素输入（纯函数单测 /
+//!   无帧降级），各大脑退回词路行为，与 C# `frame == null` 分支一致。
+
+use v2_vision::{Frame, Word};
+
+/// 1280×720 基准分辨率（C# `RegionProbe.RefWidth/RefHeight`）。
+pub const REF_WIDTH: f64 = 1280.0;
+pub const REF_HEIGHT: f64 = 720.0;
+
+/// `classify` / `decide` 的像素探针输入。
+///
+/// 由引擎在有帧像素时填；`has_pixels == false` 时全部字段为默认值，
+/// 各大脑退回词路行为。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ScreenProbes {
+    /// 是否有真实像素输入（false = 纯函数单测 / 无帧降级）。
+    pub has_pixels: bool,
+    /// 右上角（AI 徽标区）有画面内容（`CornerHasContent`，≥10% 非黑）。
+    pub top_right_has_content: bool,
+    /// 画面还是球场（`LooksLikePitch`，草地绿 ≥30% 或暗场兜底）。
+    pub pitch_like: bool,
+    /// 中央区域大面积亮色（`IsMostlyLightPage`，亮色 ≥60%）。
+    pub mostly_light_page: bool,
+    /// 右下蓝推进键（`HasBlueAdvanceButton`，蓝像素 ≥12%）。
+    pub blue_advance_button: bool,
+    /// 「跳过比赛」横幅绿勾核验通过（`SkipBannerHasCheck`）。
+    pub skip_banner_green: bool,
+    /// 黑底居中浅色面板（掉线重连版式兜底 `IsDialogPanelOnBlack`）。
+    pub dialog_panel_on_black: bool,
+    /// 右上角非黑占比（0..1）。
+    pub corner_content_share: f32,
+    /// 中央亮色占比（0..1）。
+    pub light_share: f32,
+    /// 草地绿占比（0..1）。
+    pub pitch_share: f32,
+    /// 暗场下半屏偏绿占比（0..1）。
+    pub dark_pitch_share: f32,
+    /// 右下蓝像素占比（0..1）。
+    pub blue_share: f32,
+}
+
+/// 弹窗按钮的像素探针（`PopupBrain.PopupButton` 的 luma/accent 部分）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ButtonProbe {
+    /// 规范化后的标签（词芯）。
+    pub label: String,
+    /// 是否推进键。
+    pub is_confirm: bool,
+    /// 中心 x（归一化）。
+    pub center_x: f32,
+    /// 中心 y（归一化）。
+    pub center_y: f32,
+    /// 字高（归一化）。
+    pub h: f32,
+    /// 按钮底色中位亮度（`BandLuma`）。
+    pub luma: i32,
+    /// 青蓝填充占比（`AccentShare`）。
+    pub accent: f32,
+}
+
+// ---------------------------------------------------------------------------
+// 帧访问
+// ---------------------------------------------------------------------------
+
+struct BgraView<'a> {
+    data: &'a [u8],
+    w: usize,
+    h: usize,
+    stride: usize,
+}
+
+impl<'a> BgraView<'a> {
+    fn from_frame(frame: &'a Frame) -> Option<Self> {
+        let w = frame.w as usize;
+        let h = frame.h as usize;
+        let stride = if frame.stride > 0 {
+            frame.stride as usize
+        } else {
+            w * 4
+        };
+        if w < 100 || h < 100 || stride < w * 4 {
+            return None;
+        }
+        if frame.bgra.len() < (h - 1) * stride + w * 4 {
+            return None;
+        }
+        Some(Self {
+            data: &frame.bgra,
+            w,
+            h,
+            stride,
+        })
+    }
+
+    #[inline]
+    fn px(&self, x: usize, y: usize) -> (u8, u8, u8) {
+        let i = y * self.stride + x * 4;
+        (self.data[i], self.data[i + 1], self.data[i + 2]) // B, G, R
+    }
+
+    /// 归一化区域 → 像素范围（钳制到帧内）。
+    fn rect(&self, x0: f64, x1: f64, y0: f64, y1: f64) -> (usize, usize, usize, usize) {
+        let xa = ((self.w as f64 * x0).max(0.0) as usize).min(self.w);
+        let xb = ((self.w as f64 * x1).max(0.0) as usize).min(self.w);
+        let ya = ((self.h as f64 * y0).max(0.0) as usize).min(self.h);
+        let yb = ((self.h as f64 * y1).max(0.0) as usize).min(self.h);
+        (xa, xb, ya, yb)
+    }
+}
+
+/// 当前帧相对基准分辨率的面积比（`RegionProbe.AreaFactor`）。
+#[must_use]
+pub fn area_factor(w: u32, h: u32) -> f64 {
+    if w == 0 || h == 0 {
+        return 1.0;
+    }
+    REF_WIDTH * REF_HEIGHT / (f64::from(w) * f64::from(h))
+}
+
+/// 把采样计数换算到 1280×720 基准（`RegionProbe.ToReference`）。
+#[must_use]
+pub fn to_reference(count: usize, w: u32, h: u32) -> i32 {
+    if count == 0 {
+        return 0;
+    }
+    (count as f64 * area_factor(w, h)).round() as i32
+}
+
+// ---------------------------------------------------------------------------
+// 区域计数（`RegionProbe`，2px 步进）
+// ---------------------------------------------------------------------------
+
+/// 区域内灰色像素计数：R≈G≈B（通道差 <30）且亮度 90~220。
+#[must_use]
+pub fn count_gray(frame: &Frame, x0: f64, x1: f64, y0: f64, y1: f64) -> usize {
+    let Some(v) = BgraView::from_frame(frame) else {
+        return 0;
+    };
+    let (xa, xb, ya, yb) = v.rect(x0, x1, y0, y1);
+    let mut count = 0usize;
+    let mut y = ya;
+    while y < yb {
+        let mut x = xa;
+        while x < xb {
+            let (b, g, r) = v.px(x, y);
+            let (b, g, r) = (i32::from(b), i32::from(g), i32::from(r));
+            let lum = (r + g + b) / 3;
+            let mx = r.max(g).max(b);
+            let mn = r.min(g).min(b);
+            if mx - mn < 30 && (90..=220).contains(&lum) {
+                count += 1;
+            }
+            x += 2;
+        }
+        y += 2;
+    }
+    count
+}
+
+/// 区域内绿色像素计数：G>100 且比 R、B 均高出 40 以上。
+#[must_use]
+pub fn count_green(frame: &Frame, x0: f64, x1: f64, y0: f64, y1: f64) -> usize {
+    let Some(v) = BgraView::from_frame(frame) else {
+        return 0;
+    };
+    let (xa, xb, ya, yb) = v.rect(x0, x1, y0, y1);
+    let mut count = 0usize;
+    let mut y = ya;
+    while y < yb {
+        let mut x = xa;
+        while x < xb {
+            let (b, g, r) = v.px(x, y);
+            if g > 100 && i32::from(g) > i32::from(r) + 40 && i32::from(g) > i32::from(b) + 40 {
+                count += 1;
+            }
+            x += 2;
+        }
+        y += 2;
+    }
+    count
+}
+
+/// 区域内红色像素计数：R≥80 且比 G、B 均高出 45 以上。
+#[must_use]
+pub fn count_red(frame: &Frame, x0: f64, x1: f64, y0: f64, y1: f64) -> usize {
+    let Some(v) = BgraView::from_frame(frame) else {
+        return 0;
+    };
+    let (xa, xb, ya, yb) = v.rect(x0, x1, y0, y1);
+    let mut count = 0usize;
+    let mut y = ya;
+    while y < yb {
+        let mut x = xa;
+        while x < xb {
+            let (b, g, r) = v.px(x, y);
+            if r >= 80 && i32::from(r) > i32::from(g) + 45 && i32::from(r) > i32::from(b) + 45 {
+                count += 1;
+            }
+            x += 2;
+        }
+        y += 2;
+    }
+    count
+}
+
+/// 区域内蓝色像素计数：B>110 且比 R、G 均高出 55 以上。
+#[must_use]
+pub fn count_blue(frame: &Frame, x0: f64, x1: f64, y0: f64, y1: f64) -> usize {
+    let Some(v) = BgraView::from_frame(frame) else {
+        return 0;
+    };
+    let (xa, xb, ya, yb) = v.rect(x0, x1, y0, y1);
+    let mut count = 0usize;
+    let mut y = ya;
+    while y < yb {
+        let mut x = xa;
+        while x < xb {
+            let (b, g, r) = v.px(x, y);
+            if b > 110 && i32::from(b) > i32::from(r) + 55 && i32::from(b) > i32::from(g) + 55 {
+                count += 1;
+            }
+            x += 2;
+        }
+        y += 2;
+    }
+    count
+}
+
+/// 区域内亮度中位数（3px 步进采样，`RegionProbe.MedianLuma`）。
+#[must_use]
+pub fn median_luma(frame: &Frame, x0: f64, x1: f64, y0: f64, y1: f64) -> i32 {
+    let Some(v) = BgraView::from_frame(frame) else {
+        return 0;
+    };
+    let (xa, xb, ya, yb) = v.rect(x0, x1, y0, y1);
+    let mut lumas: Vec<i32> = Vec::new();
+    let mut y = ya;
+    while y < yb {
+        let mut x = xa;
+        while x < xb {
+            let (b, g, r) = v.px(x, y);
+            lumas.push((i32::from(b) + i32::from(g) + i32::from(r)) / 3);
+            x += 3;
+        }
+        y += 3;
+    }
+    if lumas.is_empty() {
+        return 0;
+    }
+    lumas.sort_unstable();
+    lumas[lumas.len() / 2]
+}
+
+// ---------------------------------------------------------------------------
+// 整帧探针（`ScreenProbe`，2px 步进）
+// ---------------------------------------------------------------------------
+
+/// 右上角内容占比：x0.80~1.00 / y0.06~0.18，任一通道 >40 即非黑。
+fn corner_share(v: &BgraView) -> f32 {
+    let (xa, xb, ya, yb) = v.rect(0.80, 1.0, 0.06, 0.18);
+    let mut samples = 0u32;
+    let mut lit = 0u32;
+    let mut y = ya;
+    while y < yb {
+        let mut x = xa;
+        while x < xb {
+            let (b, g, r) = v.px(x, y);
+            samples += 1;
+            if b > 40 || g > 40 || r > 40 {
+                lit += 1;
+            }
+            x += 2;
+        }
+        y += 2;
+    }
+    if samples == 0 {
+        0.0
+    } else {
+        lit as f32 / samples as f32
+    }
+}
+
+/// 中央亮色占比：x/y 均 15%~85%，RGB 均 >180。
+fn light_share(v: &BgraView) -> f32 {
+    let (xa, xb, ya, yb) = v.rect(0.15, 0.85, 0.15, 0.85);
+    let mut samples = 0u32;
+    let mut lit = 0u32;
+    let mut y = ya;
+    while y < yb {
+        let mut x = xa;
+        while x < xb {
+            let (b, g, r) = v.px(x, y);
+            samples += 1;
+            if b > 180 && g > 180 && r > 180 {
+                lit += 1;
+            }
+            x += 2;
+        }
+        y += 2;
+    }
+    if samples == 0 {
+        0.0
+    } else {
+        lit as f32 / samples as f32
+    }
+}
+
+/// 草地绿占比：中央区 G>60 且 G > R×1.25、G > B×1.25。
+fn pitch_share(v: &BgraView) -> f32 {
+    let (xa, xb, ya, yb) = v.rect(0.15, 0.85, 0.15, 0.85);
+    let mut samples = 0u32;
+    let mut green = 0u32;
+    let mut y = ya;
+    while y < yb {
+        let mut x = xa;
+        while x < xb {
+            let (b, g, r) = v.px(x, y);
+            samples += 1;
+            let (bf, gf, rf) = (f32::from(b), f32::from(g), f32::from(r));
+            if gf > 60.0 && gf > rf * 1.25 && gf > bf * 1.25 {
+                green += 1;
+            }
+            x += 2;
+        }
+        y += 2;
+    }
+    if samples == 0 {
+        0.0
+    } else {
+        green as f32 / samples as f32
+    }
+}
+
+/// 暗场兜底：下半屏（y 60%~95%，x 10%~90%）G≥R 且 G-B≥5 的占比。
+fn dark_pitch_share(v: &BgraView) -> f32 {
+    let (xa, xb, ya, yb) = v.rect(0.10, 0.90, 0.60, 0.95);
+    let mut samples = 0u32;
+    let mut greenish = 0u32;
+    let mut y = ya;
+    while y < yb {
+        let mut x = xa;
+        while x < xb {
+            let (b, g, r) = v.px(x, y);
+            samples += 1;
+            if g >= r && i32::from(g) - i32::from(b) >= 5 {
+                greenish += 1;
+            }
+            x += 2;
+        }
+        y += 2;
+    }
+    if samples == 0 {
+        0.0
+    } else {
+        greenish as f32 / samples as f32
+    }
+}
+
+/// 右下蓝推进键占比：x0.72~1.00 / y0.85~0.965，B>120 且 B>R×1.6、>G×1.4。
+fn blue_share(v: &BgraView) -> f32 {
+    let (xa, xb, ya, yb) = v.rect(0.72, 1.0, 0.85, 0.965);
+    let mut samples = 0u32;
+    let mut blue = 0u32;
+    let mut y = ya;
+    while y < yb {
+        let mut x = xa;
+        while x < xb {
+            let (b, g, r) = v.px(x, y);
+            samples += 1;
+            let (bf, gf, rf) = (f32::from(b), f32::from(g), f32::from(r));
+            if bf > 120.0 && bf > rf * 1.6 && bf > gf * 1.4 {
+                blue += 1;
+            }
+            x += 2;
+        }
+        y += 2;
+    }
+    if samples == 0 {
+        0.0
+    } else {
+        blue as f32 / samples as f32
+    }
+}
+
+/// 「跳过比赛」横幅绿勾核验（C# `SkipBannerHasCheck`）：
+/// 固定窗（x0.930~0.990 / y0.015~0.095）基准换算绿计数 ≥30，或
+/// 「跳过比赛」词框右端自适应窗 ≥15。无像素输入时调用方不调本函数。
+#[must_use]
+pub fn skip_banner_has_check(frame: &Frame, words: &[Word]) -> bool {
+    if to_reference(
+        count_green(frame, 0.930, 0.990, 0.015, 0.095),
+        frame.w,
+        frame.h,
+    ) >= 30
+    {
+        return true;
+    }
+    for w in words {
+        let t: String = w.text.chars().filter(|c| !c.is_whitespace()).collect();
+        if !t.contains("跳过比赛") {
+            continue;
+        }
+        let x0 = (w.x + w.w).clamp(0.0, 1.0);
+        let x1 = (w.x + w.w + 0.16).clamp(0.0, 1.0);
+        let y0 = (w.y - 0.04).clamp(0.0, 1.0);
+        let y1 = (w.y + w.h + 0.06).clamp(0.0, 1.0);
+        if x1 - x0 < 0.03 || y1 - y0 < 0.03 {
+            continue;
+        }
+        if to_reference(
+            count_green(
+                frame,
+                f64::from(x0),
+                f64::from(x1),
+                f64::from(y0),
+                f64::from(y1),
+            ),
+            frame.w,
+            frame.h,
+        ) >= 15
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 对一帧算出全部探针（引擎 `observe()` 每帧调用）。
+#[must_use]
+pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
+    let Some(v) = BgraView::from_frame(frame) else {
+        return ScreenProbes::default();
+    };
+    let corner = corner_share(&v);
+    let light = light_share(&v);
+    let pitch = pitch_share(&v);
+    let dark = dark_pitch_share(&v);
+    let blue = blue_share(&v);
+    ScreenProbes {
+        has_pixels: true,
+        top_right_has_content: corner >= 0.10,
+        pitch_like: pitch >= 0.30 || dark >= 0.60,
+        mostly_light_page: light >= 0.60,
+        blue_advance_button: blue >= 0.12,
+        skip_banner_green: skip_banner_has_check(frame, words),
+        dialog_panel_on_black: is_dialog_panel_on_black(frame),
+        corner_content_share: corner,
+        light_share: light,
+        pitch_share: pitch,
+        dark_pitch_share: dark,
+        blue_share: blue,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 弹窗按钮像素（`PopupBrain.BandLuma` / `AccentShare`）
+// ---------------------------------------------------------------------------
+
+/// 按钮底色中位亮度：文字左右各 5% 宽、上下各半个字高的亮带取中位数。
+#[must_use]
+pub fn band_luma(frame: &Frame, word: &Word) -> i32 {
+    let pad_x = 0.05f64;
+    let pad_y = f64::from(word.h) * 0.5;
+    let x0 = f64::from(word.x) - pad_x;
+    let x1 = f64::from(word.x) + f64::from(word.w) + pad_x;
+    let y0 = f64::from(word.y) - pad_y;
+    let y1 = f64::from(word.y) + f64::from(word.h) + pad_y;
+    median_luma(
+        frame,
+        x0.clamp(0.0, 1.0),
+        x1.clamp(0.0, 1.0),
+        y0.clamp(0.0, 1.0),
+        y1.clamp(0.0, 1.0),
+    )
+}
+
+/// 按钮周围的青蓝填充占比：B≥150 且 B-R≥70、B-G≥40 的像素占比。
+/// 焦点键青蓝填充（RGB 33,150,243），未聚焦纯白（255）。
+#[must_use]
+pub fn accent_share(frame: &Frame, word: &Word) -> f32 {
+    let Some(v) = BgraView::from_frame(frame) else {
+        return 0.0;
+    };
+    let pad_x = 0.06f64;
+    let pad_y = f64::from(word.h) * 0.6;
+    let (xa, xb, ya, yb) = v.rect(
+        (f64::from(word.x) - pad_x).clamp(0.0, 1.0),
+        (f64::from(word.x) + f64::from(word.w) + pad_x).clamp(0.0, 1.0),
+        (f64::from(word.y) - pad_y).clamp(0.0, 1.0),
+        (f64::from(word.y) + f64::from(word.h) + pad_y).clamp(0.0, 1.0),
+    );
+    let mut hit = 0u32;
+    let mut total = 0u32;
+    let mut y = ya;
+    while y < yb {
+        let mut x = xa;
+        while x < xb {
+            let (b, g, r) = v.px(x, y);
+            total += 1;
+            if b >= 150 && i32::from(b) - i32::from(r) >= 70 && i32::from(b) - i32::from(g) >= 40 {
+                hit += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    if total == 0 {
+        0.0
+    } else {
+        hit as f32 / total as f32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 黑底居中面板（`PopupBrain.IsDialogPanelOnBlack`，掉线重连版式兜底）
+// ---------------------------------------------------------------------------
+
+/// 面板亮度阈值（实机弹窗面板 200~232 浅灰，聚焦键青蓝亮度 131）。
+const PANEL_LUMA: i32 = 110;
+/// 面板外「暗像素」的亮度上限。
+const OUTSIDE_DARK_PIXEL: i32 = 12;
+/// 面板外整屏暗像素最低占比（重连帧 0.999，活动页浮面板 0.614）。
+const OUTSIDE_DARK_SHARE: f64 = 0.90;
+
+/// 黑底 + 居中浅色面板：四边近黑 + 9×9 线收敛同一矩形 + 环外仍黑 +
+/// 面板外整屏几乎全黑 + 面板内浅灰低饱和。五道闸缺一不可。
+#[must_use]
+pub fn is_dialog_panel_on_black(frame: &Frame) -> bool {
+    if frame.w < 320 || frame.h < 240 {
+        return false;
+    }
+    // 顶带从 0.055 起（避开 Windows 标题栏）；其余三边同 C#。
+    if median_luma(frame, 0.05, 0.95, 0.055, 0.13) > 30 {
+        return false;
+    }
+    if median_luma(frame, 0.05, 0.95, 0.90, 0.98) > 30 {
+        return false;
+    }
+    if median_luma(frame, 0.02, 0.10, 0.30, 0.70) > 30 {
+        return false;
+    }
+    if median_luma(frame, 0.90, 0.98, 0.30, 0.70) > 30 {
+        return false;
+    }
+    let Some((px0, px1, py0, py1)) = panel_rect(frame) else {
+        return false;
+    };
+    let pw = px1 - px0;
+    let ph = py1 - py0;
+    if pw < 0.25 || pw > 0.92 || ph < 0.15 || ph > 0.88 {
+        return false;
+    }
+    if ((px0 + px1) / 2.0 - 0.5).abs() > 0.12 {
+        return false;
+    }
+    let cy = (py0 + py1) / 2.0;
+    if cy < 0.28 || cy > 0.72 {
+        return false;
+    }
+    if ring_luma(frame, px0, px1, py0, py1) > 45 {
+        return false;
+    }
+    if outside_dark_share(frame, px0, px1, py0, py1) < OUTSIDE_DARK_SHARE {
+        return false;
+    }
+    let ix0 = px0 + 0.06;
+    let ix1 = px1 - 0.06;
+    let iy0 = py0 + 0.06;
+    let iy1 = py1 - 0.06;
+    if ix1 - ix0 < 0.05 || iy1 - iy0 < 0.03 {
+        return false;
+    }
+    if median_luma(frame, ix0, ix1, iy0, iy1) < 150 {
+        return false;
+    }
+    median_chroma(frame, ix0, ix1, iy0, iy1) <= 32
+}
+
+/// 某一扫描线上的亮段范围（亮度 ≥110 的最早/最末采样点，且该线 ≥35% 是亮的）。
+fn bright_extent(frame: &Frame, horizontal: bool, at: f64) -> Option<(f64, f64)> {
+    let v = BgraView::from_frame(frame)?;
+    let n = if horizontal { v.w } else { v.h };
+    let fixed_max = if horizontal { v.h } else { v.w };
+    if fixed_max == 0 {
+        return None;
+    }
+    let fixed_idx = ((if horizontal { v.h } else { v.w } as f64 * at) as usize).min(fixed_max - 1);
+    let mut first: Option<usize> = None;
+    let mut last = 0usize;
+    let mut hits = 0usize;
+    let mut samples = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        samples += 1;
+        let (b, g, r) = if horizontal {
+            v.px(i, fixed_idx)
+        } else {
+            v.px(fixed_idx, i)
+        };
+        let luma = (i32::from(b) + i32::from(g) + i32::from(r)) / 3;
+        if luma >= PANEL_LUMA {
+            hits += 1;
+            if first.is_none() {
+                first = Some(i);
+            }
+            last = i;
+        }
+        i += 2;
+    }
+    let first = first?;
+    if hits * 100 < samples * 35 {
+        return None;
+    }
+    Some((first as f64 / n as f64, (last + 1) as f64 / n as f64))
+}
+
+fn median_f64(mut values: Vec<f64>) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    values[values.len() / 2]
+}
+
+/// 面板矩形（归一化）：9 横线 + 9 竖线的亮段中位数收敛，≥60% 的线对得上。
+fn panel_rect(frame: &Frame) -> Option<(f64, f64, f64, f64)> {
+    let mut h_starts = Vec::new();
+    let mut h_ends = Vec::new();
+    let mut y = 0.30f64;
+    while y <= 0.7001 {
+        if let Some((a, b)) = bright_extent(frame, true, y) {
+            h_starts.push(a);
+            h_ends.push(b);
+        }
+        y += 0.05;
+    }
+    let mut v_starts = Vec::new();
+    let mut v_ends = Vec::new();
+    let mut x = 0.30f64;
+    while x <= 0.7001 {
+        if let Some((a, b)) = bright_extent(frame, false, x) {
+            v_starts.push(a);
+            v_ends.push(b);
+        }
+        x += 0.05;
+    }
+    if h_starts.len() < 5 || v_starts.len() < 5 {
+        return None;
+    }
+    let hx0 = median_f64(h_starts.clone());
+    let hx1 = median_f64(h_ends.clone());
+    let vy0 = median_f64(v_starts.clone());
+    let vy1 = median_f64(v_ends.clone());
+    if hx1 - hx0 < 0.20 || vy1 - vy0 < 0.12 {
+        return None;
+    }
+    let h_agree = h_starts
+        .iter()
+        .zip(h_ends.iter())
+        .filter(|(s, e)| (*s - hx0).abs() <= 0.06 && (*e - hx1).abs() <= 0.06)
+        .count();
+    let v_agree = v_starts
+        .iter()
+        .zip(v_ends.iter())
+        .filter(|(s, e)| (*s - vy0).abs() <= 0.06 && (*e - vy1).abs() <= 0.06)
+        .count();
+    if h_agree * 10 < h_starts.len() * 6 || v_agree * 10 < v_starts.len() * 6 {
+        return None;
+    }
+    Some((hx0, hx1, vy0, vy1))
+}
+
+/// 面板外面那圈（左右上各 0.012~0.05 宽）中位亮度的最大值。
+fn ring_luma(frame: &Frame, px0: f64, px1: f64, py0: f64, py1: f64) -> i32 {
+    let mut worst = -1i32;
+    let mut bands = 0u32;
+    let band = |x0: f64, x1: f64, y0: f64, y1: f64, worst: &mut i32, bands: &mut u32| {
+        if x1 - x0 < 0.008 || y1 - y0 < 0.008 {
+            return;
+        }
+        if x0 < 0.0 || y0 < 0.0 || x1 > 1.0 || y1 > 1.0 {
+            return;
+        }
+        *bands += 1;
+        *worst = (*worst).max(median_luma(frame, x0, x1, y0, y1));
+    };
+    band(
+        px0 - 0.05,
+        px0 - 0.012,
+        py0 + 0.04,
+        py1 - 0.04,
+        &mut worst,
+        &mut bands,
+    );
+    band(
+        px1 + 0.012,
+        px1 + 0.05,
+        py0 + 0.04,
+        py1 - 0.04,
+        &mut worst,
+        &mut bands,
+    );
+    band(
+        px0 + 0.04,
+        px1 - 0.04,
+        py0 - 0.05,
+        py0 - 0.012,
+        &mut worst,
+        &mut bands,
+    );
+    band(
+        px0 + 0.04,
+        px1 - 0.04,
+        py1 + 0.012,
+        py1 + 0.05,
+        &mut worst,
+        &mut bands,
+    );
+    if bands < 2 {
+        999
+    } else {
+        worst
+    }
+}
+
+/// 面板矩形之外整屏的暗像素占比（4px 网格取样，跳过面板内部）。
+fn outside_dark_share(frame: &Frame, px0: f64, px1: f64, py0: f64, py1: f64) -> f64 {
+    let Some(v) = BgraView::from_frame(frame) else {
+        return 0.0;
+    };
+    let ix0 = (px0 * v.w as f64) as usize;
+    let ix1 = (px1 * v.w as f64) as usize;
+    let iy0 = (py0 * v.h as f64) as usize;
+    let iy1 = (py1 * v.h as f64) as usize;
+    let mut dark = 0u32;
+    let mut total = 0u32;
+    let mut y = 0usize;
+    while y < v.h {
+        let mut x = 0usize;
+        while x < v.w {
+            if !(x >= ix0 && x < ix1 && y >= iy0 && y < iy1) {
+                let (b, g, r) = v.px(x, y);
+                total += 1;
+                if (i32::from(b) + i32::from(g) + i32::from(r)) / 3 <= OUTSIDE_DARK_PIXEL {
+                    dark += 1;
+                }
+            }
+            x += 4;
+        }
+        y += 4;
+    }
+    if total == 0 {
+        0.0
+    } else {
+        dark as f64 / total as f64
+    }
+}
+
+/// 区域色度中位数（每像素 max-min 通道差）：浅灰弹窗 ≈0，金色徽章/彩色海报 ≫30。
+fn median_chroma(frame: &Frame, x0: f64, x1: f64, y0: f64, y1: f64) -> i32 {
+    let Some(v) = BgraView::from_frame(frame) else {
+        return 0;
+    };
+    let (xa, xb, ya, yb) = v.rect(x0, x1, y0, y1);
+    let mut vals: Vec<i32> = Vec::new();
+    let mut y = ya;
+    while y < yb {
+        let mut x = xa;
+        while x < xb {
+            let (b, g, r) = v.px(x, y);
+            let (b, g, r) = (i32::from(b), i32::from(g), i32::from(r));
+            vals.push(b.max(g).max(r) - b.min(g).min(r));
+            x += 3;
+        }
+        y += 3;
+    }
+    if vals.is_empty() {
+        return 0;
+    }
+    vals.sort_unstable();
+    vals[vals.len() / 2]
+}
+
+// ---------------------------------------------------------------------------
+// 比赛页磁贴焦点（`HubTileLocator` 像素部分）
+// ---------------------------------------------------------------------------
+
+/// 磁贴行三格的横向区间（归一化）。
+pub const HUB_SLOTS: [(f64, f64); 3] = [(0.050, 0.340), (0.355, 0.645), (0.650, 0.950)];
+
+/// 矩形内“非近黑”像素占比（%）：亮度（29B+150G+77R）>>8 > 60。
+/// 2px 步进（C# 逐像素；2px 下阈值同口径，速度约 4 倍）。
+#[must_use]
+pub fn bright_percent(frame: &Frame, x0: f64, x1: f64, y0: f64, y1: f64) -> i32 {
+    let Some(v) = BgraView::from_frame(frame) else {
+        return 0;
+    };
+    let (xa, xb, ya, yb) = v.rect(x0, x1, y0, y1);
+    let mut n = 0u32;
+    let mut total = 0u32;
+    let mut y = ya;
+    while y < yb {
+        let mut x = xa;
+        while x < xb {
+            let (b, g, r) = v.px(x, y);
+            let lum = (i32::from(b) * 29 + i32::from(g) * 150 + i32::from(r) * 77) >> 8;
+            total += 1;
+            if lum > 60 {
+                n += 1;
+            }
+            x += 2;
+        }
+        y += 2;
+    }
+    if total == 0 {
+        0
+    } else {
+        (100.0 * n as f64 / total as f64) as i32
+    }
+}
+
+/// 卡片矩形边框环上的近白像素数（r/g/b 都高且彼此接近 = 白色亮边）。
+#[must_use]
+pub fn count_white_ring(frame: &Frame, x0: f64, x1: f64, y0: f64, y1: f64, ring: f64) -> i32 {
+    let Some(v) = BgraView::from_frame(frame) else {
+        return 0;
+    };
+    let (xa, xb, ya, yb) = v.rect(x0, x1, y0, y1);
+    if xb <= xa || yb <= ya {
+        return 0;
+    }
+    let rx = ((v.w as f64 * ring) as usize).max(1);
+    let ry = ((v.h as f64 * ring) as usize).max(1);
+    let count_strip = |xs: usize, xe: usize, ys: usize, ye: usize, v: &BgraView| -> i32 {
+        let mut c = 0i32;
+        let mut y = ys;
+        while y < ye {
+            let mut x = xs;
+            while x < xe {
+                let (b, g, r) = v.px(x, y);
+                let (b, g, r) = (i32::from(b), i32::from(g), i32::from(r));
+                let mx = r.max(g).max(b);
+                let mn = r.min(g).min(b);
+                if mx >= 215 && mx - mn <= 35 {
+                    c += 1;
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+        c
+    };
+    let top_end = (ya + ry).min(yb);
+    let bot_start = (yb.saturating_sub(ry)).max(top_end);
+    let mut count = 0i32;
+    count += count_strip(xa, xb, ya, top_end, &v);
+    count += count_strip(xa, xb, bot_start, yb, &v);
+    if bot_start > top_end {
+        let left_end = (xa + rx).min(xb);
+        let right_start = (xb.saturating_sub(rx)).max(left_end);
+        count += count_strip(xa, left_end, top_end, bot_start, &v);
+        count += count_strip(right_start, xb, top_end, bot_start, &v);
+    }
+    count
+}
+
+/// 客户端纵向边界估计（WGC 整窗帧含 12~56px 标题栏时补偿）。
+fn client_vertical_bounds(frame: &Frame) -> (f64, f64) {
+    let expected_h = frame.w as f64 * 9.0 / 16.0;
+    let extra = frame.h as f64 - expected_h;
+    if (12.0..=56.0).contains(&extra) {
+        (extra, expected_h)
+    } else {
+        (0.0, frame.h as f64)
+    }
+}
+
+/// 聚焦卡“更高”判据：磁贴行上方横带（y 0.14~0.19）亮占比。
+/// 标定：聚焦格 12%~37%，其余格 0%；最佳 ≥8% 且比次佳高 ≥10pt 才认。
+fn focus_slot_by_protrusion(frame: &Frame) -> (Option<usize>, String) {
+    let (top_off, client_h) = client_vertical_bounds(frame);
+    let y0 = (top_off + 0.14 * client_h) / frame.h as f64;
+    let y1 = (top_off + 0.19 * client_h) / frame.h as f64;
+    let mut bands = [0i32; 3];
+    for (i, (x0, x1)) in HUB_SLOTS.iter().enumerate() {
+        bands[i] = bright_percent(frame, *x0, *x1, y0, y1);
+    }
+    let mut best = 0usize;
+    for i in 1..3 {
+        if bands[i] > bands[best] {
+            best = i;
+        }
+    }
+    let second = bands
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != best)
+        .map(|(_, b)| *b)
+        .max()
+        .unwrap_or(0);
+    let diag = format!("protrusion[{},{},{}]", bands[0], bands[1], bands[2]);
+    if bands[best] >= 8 && bands[best] - second >= 10 {
+        (Some(best), diag)
+    } else {
+        (None, diag)
+    }
+}
+
+/// 焦点白框判据：`FocusRingMin=100`，最佳分 ≥ 其余最大分 2 倍才认。
+fn focus_slot_by_ring(frame: &Frame) -> (Option<usize>, String) {
+    let (top_off, client_h) = client_vertical_bounds(frame);
+    let y0 = (top_off + 0.22 * client_h) / frame.h as f64;
+    let y1 = (top_off + 0.78 * client_h) / frame.h as f64;
+    let mut scores = [0i32; 3];
+    for (i, (x0, x1)) in HUB_SLOTS.iter().enumerate() {
+        scores[i] = count_white_ring(frame, *x0, *x1, y0, y1, 0.005);
+    }
+    let mut best = 0usize;
+    for i in 1..3 {
+        if scores[i] > scores[best] {
+            best = i;
+        }
+    }
+    let rest_max = scores
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != best)
+        .map(|(_, s)| *s)
+        .max()
+        .unwrap_or(0);
+    let diag = format!("ring[{},{},{}]", scores[0], scores[1], scores[2]);
+    if scores[best] >= 100 && scores[best] >= rest_max * 2 {
+        (Some(best), diag)
+    } else {
+        (None, diag)
+    }
+}
+
+/// 当前焦点在第几格（0 起）；判不出返回 `None`。几何判据优先，白框兜底。
+#[must_use]
+pub fn find_focused_slot(frame: &Frame) -> Option<usize> {
+    find_focused_slot_with_diag(frame).0
+}
+
+/// 同上，附诊断串（`protrusion[…]` / `ring[…]`）。
+#[must_use]
+pub fn find_focused_slot_with_diag(frame: &Frame) -> (Option<usize>, String) {
+    if frame.w < 100 || frame.h < 100 {
+        return (None, "invalid".to_string());
+    }
+    if frame.bgra.len() < frame.w as usize * frame.h as usize * 4 {
+        return (None, "short-buf".to_string());
+    }
+    let (by_shape, shape_diag) = focus_slot_by_protrusion(frame);
+    if by_shape.is_some() {
+        return (by_shape, shape_diag);
+    }
+    focus_slot_by_ring(frame)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn solid_frame(w: u32, h: u32, b: u8, g: u8, r: u8) -> Frame {
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for px in bgra.as_chunks_mut::<4>().0 {
+            px[0] = b;
+            px[1] = g;
+            px[2] = r;
+            px[3] = 255;
+        }
+        Frame {
+            w,
+            h,
+            stride: w * 4,
+            bgra,
+            dbg: String::new(),
+        }
+    }
+
+    // 单测辅助：8 参数是图元涂色最直接的写法，允许。
+    #[allow(clippy::too_many_arguments)]
+    fn paint_rect(frame: &mut Frame, x0: f64, x1: f64, y0: f64, y1: f64, b: u8, g: u8, r: u8) {
+        let w = frame.w as usize;
+        let h = frame.h as usize;
+        let xa = (w as f64 * x0) as usize;
+        let xb = (w as f64 * x1) as usize;
+        let ya = (h as f64 * y0) as usize;
+        let yb = (h as f64 * y1) as usize;
+        for y in ya..yb.min(h) {
+            for x in xa..xb.min(w) {
+                let i = (y * w + x) * 4;
+                frame.bgra[i] = b;
+                frame.bgra[i + 1] = g;
+                frame.bgra[i + 2] = r;
+            }
+        }
+    }
+
+    #[test]
+    fn green_pitch_frame_is_pitch_like_and_dark_field_fallback() {
+        // 亮草地：G 120, R 40, B 40。
+        let f = solid_frame(640, 360, 40, 120, 40);
+        let p = compute_screen_probes(&f, &[]);
+        assert!(p.pitch_like);
+        assert!(p.pitch_share > 0.9);
+        assert!(!p.mostly_light_page);
+        // 暗场：RGB(18,21,11)——亮草判据全灭，暗场兜底认得出。
+        let dark = solid_frame(640, 360, 11, 21, 18);
+        let p2 = compute_screen_probes(&dark, &[]);
+        assert!(p2.pitch_like);
+        assert!(p2.dark_pitch_share > 0.9);
+        // 深色菜单底：不认草地。
+        let menu = solid_frame(640, 360, 20, 25, 30);
+        let p3 = compute_screen_probes(&menu, &[]);
+        assert!(!p3.pitch_like);
+    }
+
+    #[test]
+    fn light_page_and_corner_and_blue_button() {
+        let mut f = solid_frame(640, 360, 0, 0, 0);
+        // 中央白底。
+        paint_rect(&mut f, 0.2, 0.8, 0.2, 0.8, 240, 240, 240);
+        // 右上角内容。
+        paint_rect(&mut f, 0.85, 0.95, 0.08, 0.15, 100, 100, 100);
+        // 右下蓝按钮 (B 200, G 100, R 30)。
+        paint_rect(&mut f, 0.8, 0.95, 0.88, 0.95, 200, 100, 30);
+        let p = compute_screen_probes(&f, &[]);
+        assert!(p.mostly_light_page, "light={}", p.light_share);
+        assert!(p.top_right_has_content, "corner={}", p.corner_content_share);
+        assert!(p.blue_advance_button, "blue={}", p.blue_share);
+        // 全黑帧：三项全否。
+        let black = solid_frame(640, 360, 0, 0, 0);
+        let pb = compute_screen_probes(&black, &[]);
+        assert!(!pb.top_right_has_content);
+        assert!(!pb.mostly_light_page);
+        assert!(!pb.blue_advance_button);
+        assert!(!pb.dialog_panel_on_black);
+    }
+
+    #[test]
+    fn dialog_panel_on_black_matches_synthetic_panel() {
+        // 黑底 + 居中浅灰面板（x 0.25~0.75, y 0.25~0.75，亮度 220）。
+        let mut f = solid_frame(640, 360, 0, 0, 0);
+        paint_rect(&mut f, 0.25, 0.75, 0.25, 0.75, 220, 220, 220);
+        assert!(is_dialog_panel_on_black(&f));
+        // 全亮页不是弹窗版式。
+        let bright = solid_frame(640, 360, 220, 220, 220);
+        assert!(!is_dialog_panel_on_black(&bright));
+    }
+
+    #[test]
+    fn skip_banner_green_fixed_and_adaptive_windows() {
+        // 固定窗绿勾：G 180, R 40, B 40。
+        let mut f = solid_frame(640, 360, 40, 40, 40);
+        paint_rect(&mut f, 0.94, 0.98, 0.03, 0.08, 40, 180, 40);
+        assert!(skip_banner_has_check(&f, &[]));
+        // 无绿：不通过。
+        let plain = solid_frame(640, 360, 40, 120, 40);
+        // 注意：整帧草绿时固定窗也绿——与 C# 一致（固定窗只看绿像素，
+        // 词前提由调用方 skip_ready 保证）。
+        assert!(skip_banner_has_check(&plain, &[]));
+        let dark = solid_frame(640, 360, 10, 10, 10);
+        assert!(!skip_banner_has_check(&dark, &[]));
+    }
+
+    #[test]
+    fn region_counts_and_area_factor() {
+        let mut f = solid_frame(640, 360, 40, 180, 40);
+        // 640×360 相对 1280×720 面积比 4.0。
+        assert!((area_factor(640, 360) - 4.0).abs() < 1e-9);
+        assert_eq!(to_reference(10, 1280, 720), 10);
+        assert_eq!(to_reference(10, 640, 360), 40);
+        let g = count_green(&f, 0.0, 1.0, 0.0, 1.0);
+        assert!(g > 0);
+        assert_eq!(count_red(&f, 0.0, 1.0, 0.0, 1.0), 0);
+        assert_eq!(median_luma(&f, 0.0, 1.0, 0.0, 1.0), 86);
+        paint_rect(&mut f, 0.4, 0.6, 0.4, 0.6, 200, 30, 30);
+        assert!(count_blue(&f, 0.4, 0.6, 0.4, 0.6) > 0);
+    }
+
+    #[test]
+    fn band_luma_and_accent_share() {
+        // 白底按钮词 vs 青蓝填充按钮词。
+        let mut f = solid_frame(640, 360, 20, 20, 20);
+        paint_rect(&mut f, 0.4, 0.6, 0.45, 0.55, 245, 245, 245);
+        let w = Word {
+            text: "确定".to_string(),
+            x: 0.45,
+            y: 0.47,
+            w: 0.1,
+            h: 0.03,
+            score: 0.9,
+        };
+        assert!(band_luma(&f, &w) > 200);
+        assert!(accent_share(&f, &w) < 0.05);
+        paint_rect(&mut f, 0.4, 0.6, 0.45, 0.55, 243, 150, 33);
+        assert!(accent_share(&f, &w) > 0.5);
+    }
+
+    #[test]
+    fn focused_slot_protrusion() {
+        // 第 2 格上方横带亮（聚焦卡凸出），其余格黑。
+        let mut f = solid_frame(640, 360, 0, 0, 0);
+        paint_rect(&mut f, 0.40, 0.60, 0.15, 0.18, 200, 200, 200);
+        assert_eq!(find_focused_slot(&f), Some(1));
+        // 全黑：判不出。
+        let black = solid_frame(640, 360, 0, 0, 0);
+        assert_eq!(find_focused_slot(&black), None);
+    }
+
+    /// 200ms 心跳预算：全量探针（`compute_screen_probes` + 焦点格 + 弹窗
+    /// 亮度/青蓝）在 1280×720 帧上的耗时上界。2px 步进全量约 40 万次
+    /// 像素访问，release 下实测约 0.6ms；断言 50ms 上界，留 80 倍以上余量，
+    /// 探针加入后 tick 仍保持约 200ms 节拍、动作不被饿死。
+    #[test]
+    fn probe_cost_stays_within_heartbeat_budget() {
+        use std::time::Instant;
+        let mut f = solid_frame(1280, 720, 30, 120, 40);
+        paint_rect(&mut f, 0.80, 1.00, 0.06, 0.18, 200, 200, 200);
+        paint_rect(&mut f, 0.72, 1.00, 0.85, 0.965, 60, 120, 220);
+        let words = vec![Word {
+            text: "下一步".to_string(),
+            x: 0.80,
+            y: 0.85,
+            w: 0.1,
+            h: 0.03,
+            score: 0.9,
+        }];
+        // 预热一次（分配/缓存热身），再计时 5 次取最慢值。
+        let _ = compute_screen_probes(&f, &words);
+        let mut worst = std::time::Duration::ZERO;
+        for _ in 0..5 {
+            let t = Instant::now();
+            let p = compute_screen_probes(&f, &words);
+            let _ = find_focused_slot(&f);
+            let _ = band_luma(&f, &words[0]);
+            let _ = accent_share(&f, &words[0]);
+            assert!(p.pitch_like);
+            worst = worst.max(t.elapsed());
+        }
+        eprintln!("probe worst of 5 runs: {worst:?} (budget 50ms)");
+        assert!(
+            worst < std::time::Duration::from_millis(50),
+            "探针单帧耗时 {worst:?} 超过 50ms 预算"
+        );
+    }
+}

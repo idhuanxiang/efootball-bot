@@ -490,7 +490,7 @@ fn model_info(dir: &str) -> Result<(), Box<dyn std::error::Error>> {
     // 打印 det/rec 的输入输出名与形状，确认输出布局（[1,C,T] 还是 [1,T,C]）
     ensure_ort_dylib();
     {
-        let env = infer::env();
+        let env = infer::env()?;
         for (tag, path) in [("det", &infer::ModelPaths::from_dir(dir).det), ("rec", &infer::ModelPaths::from_dir(dir).rec)] {
             match ort::session::Session::builder(env)?.commit_from_file(path) {
                 Ok(s) => {

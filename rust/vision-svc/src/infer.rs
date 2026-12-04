@@ -48,11 +48,12 @@ impl YoloEngine {
             Some(t) => t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect(),
             None => Vec::new(),
         };
+        let (input_w, input_h) = resolve_input_size(&session);
         Ok(YoloEngine {
             session,
             classes,
-            input_w: 640,
-            input_h: 640,
+            input_w,
+            input_h,
             rgb: Vec::new(),
             chw: Vec::new(),
             last_ms: 0.0,
@@ -62,6 +63,13 @@ impl YoloEngine {
             last_dims: Vec::new(),
             last_max_score: 0.0,
         })
+    }
+
+    /// 输入尺寸：优先从模型元数据读（NCHW，`dims[2]=H dims[3]=W`），动态维或
+    /// 读不到时回退 640（与 C# `YoloDetector.ResolveInputSize` 同款）。
+    #[must_use]
+    pub fn input_size(&self) -> (u32, u32) {
+        (self.input_w, self.input_h)
     }
 
     pub fn detect(&mut self, img: &Bgra<'_>, score_thresh: f32, iou_thresh: f32) -> Result<Vec<Detect>, Box<dyn std::error::Error>> {
@@ -84,6 +92,9 @@ impl YoloEngine {
             ([1usize, 3, ih as usize, iw as usize], &chw[..]),
         )?;
         let outputs = self.session.run(ort::inputs![input])?;
+        if outputs.len() == 0 {
+            return Err("YOLO 会话未返回任何输出".into());
+        }
         let (shape, data) = outputs[0].try_extract_tensor::<f32>()?;
         let dims: Vec<usize> = shape.iter().map(|d| *d as usize).collect();
         self.last_infer_ms = t_infer.elapsed().as_secs_f64() * 1000.0;
@@ -92,7 +103,19 @@ impl YoloEngine {
         self.last_dims = dims.clone();
         self.last_max_score = data.iter().copied().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
         // 两种布局：[1, N, 4+nc] / [1, 4+nc, N] / 端到端 [1, N, 6]
-        let dets = decode_yolo_head(&dims, data, score_thresh, iou_thresh, scale, ox, oy, iw, ih, img);
+        let dets = decode_yolo_head(
+            &dims,
+            data,
+            score_thresh,
+            iou_thresh,
+            scale,
+            ox,
+            oy,
+            iw,
+            ih,
+            img,
+            self.classes.len(),
+        );
         let _ = (nw, nh);
         self.rgb = rgb;
         self.chw = chw;
@@ -102,6 +125,13 @@ impl YoloEngine {
     }
 }
 
+/// 与 C# `YoloDetector.ParseOutput` 逐条对齐：
+/// - batch 维必须恰为 1（`d0 != 1` 零检出），维度不是 3 也零检出；
+/// - 端到端 `[1, N, 6]` / `[1, 6, N]`：`rows_first = d1 == 6 && d2 >= d1`
+///  （`[1, 6, 6]` 按此规则走 `[1, 6, N]`，不是 `[1, N, 6]`）；
+/// - 常规预测头：类别数按 `classes.txt` 长度钳制（`min(num_classes, attrs - 4)`），
+///   `num_classes == 0`（缺失 `classes.txt`）时零检出；
+/// - 数据不足一行时直接零检出，不越界读。
 #[allow(clippy::too_many_arguments)]
 fn decode_yolo_head(
     dims: &[usize],
@@ -114,49 +144,84 @@ fn decode_yolo_head(
     iw: u32,
     ih: u32,
     img: &Bgra<'_>,
+    num_classes: usize,
 ) -> Vec<Detect> {
     let mut dets = Vec::new();
-    if dims.len() == 3 && dims[0] > 0 && !data.is_empty() {
-        let (d1, d2) = (dims[1], dims[2]);
-        if d2 == 6 {
-            for i in 0..d1 {
+    if dims.len() != 3 || dims[0] != 1 || data.is_empty() {
+        return dets;
+    }
+    let (d1, d2) = (dims[1], dims[2]);
+    if d1 == 6 || d2 == 6 {
+        let rows_first = d1 == 6 && d2 >= d1;
+        let n = if rows_first { d2 } else { d1 };
+        if data.len() < n * 6 {
+            return dets;
+        }
+        for i in 0..n {
+            let (x0, y0, x1, y1, s, cls) = if rows_first {
+                (
+                    data[i],
+                    data[d2 + i],
+                    data[2 * d2 + i],
+                    data[3 * d2 + i],
+                    data[4 * d2 + i],
+                    data[5 * d2 + i] as i32,
+                )
+            } else {
                 let base = i * 6;
-                let s = data[base + 4];
-                if !(s >= score_thresh) {
-                    continue;
-                }
-                dets.push(map_box_xyxy(data[base], data[base + 1], data[base + 2], data[base + 3], s, data[base + 5] as i32, scale, ox, oy, iw, ih, img));
-            }
-        } else if d1 == 6 {
-            for i in 0..d2 {
-                let s = data[4 * d2 + i];
-                if !(s >= score_thresh) {
-                    continue;
-                }
-                dets.push(map_box_xyxy(data[i], data[d2 + i], data[2 * d2 + i], data[3 * d2 + i], s, data[5 * d2 + i] as i32, scale, ox, oy, iw, ih, img));
-            }
-        } else {
-            // 常规预测头：默认 [1, 4+nc, N]；若 d2 <= 512 && d1 > d2 则是转置 [1, N, 4+nc]
-            let (rows, cols, transposed) = if d2 <= 512 && d1 > d2 { (d2, d1, true) } else { (d1, d2, false) };
-            let at = |r: usize, c: usize| -> f32 {
-                if transposed { data[c * rows + r] } else { data[r * cols + c] }
+                (
+                    data[base],
+                    data[base + 1],
+                    data[base + 2],
+                    data[base + 3],
+                    data[base + 4],
+                    data[base + 5] as i32,
+                )
             };
-            let nc = rows.saturating_sub(4);
-            for c in 0..cols {
-                let mut best = 0usize;
-                let mut best_s = 0f32;
-                for k in 0..nc {
-                    let s = at(4 + k, c);
-                    if s > best_s { best_s = s; best = k; }
-                }
-                if !(best_s >= score_thresh) {
-                    continue;
-                }
-                dets.push(map_box(at(0, c), at(1, c), at(2, c), at(3, c), best_s, best as i32, scale, ox, oy, iw, ih, img));
+            if !(s >= score_thresh) {
+                continue;
             }
+            dets.push(map_box_xyxy(
+                x0, y0, x1, y1, s, cls, scale, ox, oy, iw, ih, img,
+            ));
+        }
+    } else {
+        // 常规预测头：默认 [1, 4+nc, N]；若 d2 <= 512 && d1 > d2 则是转置 [1, N, 4+nc]
+        let (rows, cols, transposed) = if d2 <= 512 && d1 > d2 { (d2, d1, true) } else { (d1, d2, false) };
+        if data.len() < rows * cols {
+            return dets;
+        }
+        let at = |r: usize, c: usize| -> f32 {
+            if transposed { data[c * rows + r] } else { data[r * cols + c] }
+        };
+        let nc = rows.saturating_sub(4).min(num_classes);
+        for c in 0..cols {
+            let mut best = 0usize;
+            let mut best_s = 0f32;
+            for k in 0..nc {
+                let s = at(4 + k, c);
+                if s > best_s { best_s = s; best = k; }
+            }
+            if !(best_s >= score_thresh) {
+                continue;
+            }
+            dets.push(map_box(at(0, c), at(1, c), at(2, c), at(3, c), best_s, best as i32, scale, ox, oy, iw, ih, img));
         }
     }
     nms(dets, iou_thresh)
+}
+
+/// 从已建好的会话读输入张量形状（NCHW：`dims[2]=H dims[3]=W`），动态维或
+/// 读不到时回退 640（与 C# `YoloDetector.ResolveInputSize` 同款）。
+fn resolve_input_size(session: &Session) -> (u32, u32) {
+    if let Some(input) = session.inputs().first() {
+        if let ort::value::ValueType::Tensor { shape, .. } = input.dtype() {
+            if shape.len() >= 4 && shape[2] > 0 && shape[3] > 0 {
+                return (shape[3] as u32, shape[2] as u32);
+            }
+        }
+    }
+    (640, 640)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -189,10 +254,9 @@ fn nms(mut dets: Vec<Detect>, iou_thresh: f32) -> Vec<Detect> {
     let mut out: Vec<Detect> = Vec::new();
     for d in dets {
         let mut keep = true;
+        // 与 C# `YoloDetector.NonMaxSuppression` 一致：IoU 超阈值即压，不分
+        // 类别——重叠的不同类框只留分数高的一个。
         for k in &out {
-            if k.c != d.c {
-                continue;
-            }
             let ix0 = k.x.max(d.x);
             let iy0 = k.y.max(d.y);
             let ix1 = (k.x + k.w).min(d.x + d.w);
@@ -257,23 +321,34 @@ impl ModelPaths {
     }
 }
 
-static ENV: std::sync::OnceLock<ort::environment::Environment> = std::sync::OnceLock::new();
+static ENV: std::sync::OnceLock<Result<ort::environment::Environment, String>> =
+    std::sync::OnceLock::new();
 
 /// ort 全进程只允许一个 Environment：OCR 与 YOLO 共用。
-pub fn env() -> &'static ort::environment::Environment {
-    ENV.get_or_init(|| {
+///
+/// 初始化失败（如缺 `libonnxruntime.so` / `onnxruntime.dll`）返回 `Err`，不 panic：
+/// 调用方（`YoloEngine::new` / `OcrEngine::new` / `build_reread_session`）按
+/// “引擎不可用”降级或向上传错，宿主进程不因此崩溃。初始化结果只尝试一次
+///（`OnceLock`：失败后每次调用都返回同一份错误，不重复加载动态库）。
+pub fn env() -> Result<&'static ort::environment::Environment, Box<dyn std::error::Error>> {
+    match ENV.get_or_init(|| {
         ort::init()
             .with_name("vision-svc")
             .build()
-            .expect("初始化 ONNX Runtime 环境失败")
-    })
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(env) => Ok(env),
+        Err(e) => Err(format!("初始化 ONNX Runtime 环境失败: {e}").into()),
+    }
 }
 
 /// 推理后端：cpu / dml（DirectML，需带 DML 的 onnxruntime.dll）
+/// / cuda（CUDA EP，需带 CUDA 的 onnxruntime + NVIDIA 驱动；不可用时回落 CPU）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Ep {
     Cpu,
     Dml,
+    Cuda,
 }
 
 impl Ep {
@@ -281,6 +356,8 @@ impl Ep {
         match s {
             // auto/gpu：先试 DirectML，初始化失败由 commit_session 回落 CPU
             "dml" | "directml" | "auto" | "gpu" => Ep::Dml,
+            // 显式 cuda：有 CUDA EP 时用，无则由 commit_session 回落 CPU 并记日志（不静默）。
+            "cuda" => Ep::Cuda,
             _ => Ep::Cpu,
         }
     }
@@ -289,19 +366,21 @@ impl Ep {
         match self {
             Ep::Cpu => "cpu",
             Ep::Dml => "dml",
+            Ep::Cuda => "cuda",
         }
     }
 }
 
 fn builder(ep: Ep, threads: usize) -> Result<ort::session::builder::SessionBuilder, Box<dyn std::error::Error>> {
-    let b = Session::builder(env())?.with_intra_threads(threads.max(1))?;
+    let b = Session::builder(env()?)?.with_intra_threads(threads.max(1))?;
     match ep {
         Ep::Cpu => Ok(b),
         Ep::Dml => Ok(b.with_execution_providers([ort::ep::DirectML::default().build()])?),
+        Ep::Cuda => Ok(b.with_execution_providers([ort::ep::CUDA::default().build()])?),
     }
 }
 
-/// 建会话：DML 不可用（缺 DirectML.dll / 驱动不支持）时回落 CPU。
+/// 建会话：DML/CUDA 不可用（缺对应 EP 动态库 / 驱动不支持）时回落 CPU。
 /// 注册 EP 与建会话两个失败点都要兜住，否则 GUI 一旦传 `--ep dml` 整个推理就不可用。
 fn commit_session(ep: Ep, threads: usize, path: &str) -> Result<Session, Box<dyn std::error::Error>> {
     let first = match builder(ep, threads) {
@@ -314,6 +393,10 @@ fn commit_session(ep: Ep, threads: usize, path: &str) -> Result<Session, Box<dyn
         Ok(s) => Ok(s),
         Err(e) if ep == Ep::Dml => {
             eprintln!("[vision] DirectML 初始化失败（{e}），回落 CPU: {path}");
+            Ok(builder(Ep::Cpu, threads)?.commit_from_file(path)?)
+        }
+        Err(e) if ep == Ep::Cuda => {
+            eprintln!("[vision] CUDA EP 初始化失败（{e}），回落 CPU: {path}");
             Ok(builder(Ep::Cpu, threads)?.commit_from_file(path)?)
         }
         Err(e) => Err(e),
@@ -376,14 +459,24 @@ impl OcrEngine {
         let t_infer = Instant::now();
         let input = Tensor::<f32>::from_array(([1usize, 3, ih as usize, iw as usize], chw))?;
         let outputs = self.det.run(ort::inputs![input])?;
+        if outputs.len() == 0 {
+            return Err("det 会话未返回任何输出".into());
+        }
         let (shape, prob) = outputs[0].try_extract_tensor::<f32>()?;
         let dims: Vec<usize> = shape.iter().map(|d| *d as usize).collect();
         infer_s += t_infer.elapsed().as_secs_f64();
-        let (ph, pw) = if dims.len() >= 4 {
-            (dims[dims.len() - 2], dims[dims.len() - 1])
-        } else {
-            (ih as usize, iw as usize)
-        };
+        // det 输出不是 4 维张量时概率图尺寸未知：直接返回空结果，不用输入
+        // 尺寸猜（猜错会在 db_postprocess 里越界）。
+        if dims.len() < 4 {
+            self.last_det_ms = t_det.elapsed().as_secs_f64() * 1000.0;
+            self.last_boxes = 0;
+            self.last_rec_ms = 0.0;
+            self.last_prep_ms = prep_s * 1000.0;
+            self.last_infer_ms = infer_s * 1000.0;
+            self.last_post_ms = post_s * 1000.0;
+            return Ok(Vec::new());
+        }
+        let (ph, pw) = (dims[dims.len() - 2], dims[dims.len() - 1]);
 
         // 坐标还原按实际缩放后的有效内容区 (rw, rh) 计算，不把右侧/底部 32 对齐补零区算进去
         let scale_x = (img.w as f32 / rw.max(1) as f32) * (iw.max(1) as f32 / pw.max(1) as f32);
@@ -457,7 +550,17 @@ impl OcrEngine {
                         continue;
                     }
                 };
-                let (shape, logits) = outputs[0].try_extract_tensor::<f32>()?;
+                if outputs.len() == 0 {
+                    s += n;
+                    continue;
+                }
+                let (shape, logits) = match outputs[0].try_extract_tensor::<f32>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        s += n;
+                        continue;
+                    }
+                };
                 let dims: Vec<usize> = shape.iter().map(|d| *d as usize).collect();
                 infer_s += t_run.elapsed().as_secs_f64();
                 if dims.len() < 3 {
@@ -550,6 +653,122 @@ mod tests {
     }
 
     #[test]
+    fn yolo_nms_suppresses_overlapping_different_classes() {
+        // C# NonMaxSuppression 不分：重叠的不同类框只留分数高的一个。
+        let dummy = vec![0u8; 1280 * 720 * 4];
+        let img = Bgra {
+            data: &dummy,
+            w: 1280,
+            h: 720,
+            stride: 1280 * 4,
+        };
+        let rows = 13usize;
+        // 列数须大于属性数（C# chFirst 要求 d2 > d1），只填前两列，其余为 0 分。
+        let cols = 20usize;
+        let mut data = vec![0.0f32; rows * cols];
+        for (col, cls, score) in [(0, 4, 0.92f32), (1, 8, 0.78f32)] {
+            data[0 * cols + col] = 320.0;
+            data[1 * cols + col] = 180.0;
+            data[2 * cols + col] = 128.0;
+            data[3 * cols + col] = 72.0;
+            data[(4 + cls) * cols + col] = score;
+        }
+        let dets = decode_yolo_head(
+            &[1, rows, cols],
+            &data,
+            0.25,
+            0.45,
+            0.5,
+            0,
+            140,
+            640,
+            640,
+            &img,
+            9,
+        );
+        assert_eq!(dets.len(), 1);
+        assert_eq!(dets[0].c, 4);
+    }
+
+    #[test]
+    fn yolo_head_batch_must_be_one_and_166_is_rows_first() {
+        let dummy = vec![0u8; 1280 * 720 * 4];
+        let img = Bgra {
+            data: &dummy,
+            w: 1280,
+            h: 720,
+            stride: 1280 * 4,
+        };
+        // batch=2：C# 零检出。
+        let data = vec![0.9f32; 2 * 13 * 2];
+        let dets = decode_yolo_head(
+            &[2, 13, 2],
+            &data,
+            0.25,
+            0.45,
+            0.5,
+            0,
+            140,
+            640,
+            640,
+            &img,
+            9,
+        );
+        assert!(dets.is_empty());
+        // [1,6,6] 按 C# rowsFirst 规则走 [1,6,N]：row4 是 score，row5 是 class。
+        // 6 行 × 6 列：每列一个框，列 0 的框 score 0.9 class 3，其余列 score 0。
+        let mut data = vec![0.0f32; 36];
+        data[0] = 100.0; // x1
+        data[6] = 100.0; // y1
+        data[12] = 200.0; // x2
+        data[18] = 200.0; // y2
+        data[24] = 0.9; // score
+        data[30] = 3.0; // class
+        let dets = decode_yolo_head(&[1, 6, 6], &data, 0.25, 0.45, 1.0, 0, 0, 640, 640, &img, 9);
+        assert_eq!(dets.len(), 1);
+        assert_eq!(dets[0].c, 3);
+        assert!((dets[0].s - 0.9).abs() < 1e-5);
+        // 类别数钳制：classes.txt 只有 4 类时第 5~9 类不出框。
+        let rows = 13usize;
+        let cols = 1usize;
+        let mut data = vec![0.0f32; rows * cols];
+        data[0] = 320.0;
+        data[1] = 180.0;
+        data[2] = 128.0;
+        data[3] = 72.0;
+        data[(4 + 8) * cols] = 0.92; // 只有 class 8 有分
+        let dets = decode_yolo_head(
+            &[1, rows, cols],
+            &data,
+            0.25,
+            0.45,
+            0.5,
+            0,
+            140,
+            640,
+            640,
+            &img,
+            4,
+        );
+        assert!(dets.is_empty(), "类别数被钳到 4，class 8 不应出框");
+        // 缺失 classes.txt（num_classes=0）：常规头零检出。
+        let dets = decode_yolo_head(
+            &[1, rows, cols],
+            &data,
+            0.25,
+            0.45,
+            0.5,
+            0,
+            140,
+            640,
+            640,
+            &img,
+            0,
+        );
+        assert!(dets.is_empty());
+    }
+
+    #[test]
     fn yolo_head_decodes_9_classes_and_applies_nms() {
         // [1, 13, 8400]：4 坐标 + 9 类别（与 20261203 yolo26n.onnx 一致）
         let rows = 13usize;
@@ -575,8 +794,15 @@ mod tests {
         data[(4 + 8) * cols + 2] = 0.60;
 
         let dummy = vec![0u8; 1280 * 720 * 4];
-        let img = Bgra { data: &dummy, w: 1280, h: 720, stride: 1280 * 4 };
-        let dets = decode_yolo_head(&[1, rows, cols], &data, 0.25, 0.45, 0.5, 0, 140, 640, 640, &img);
+        let img = Bgra {
+            data: &dummy,
+            w: 1280,
+            h: 720,
+            stride: 1280 * 4,
+        };
+        let dets = decode_yolo_head(
+            &[1, rows, cols], &data, 0.25, 0.45, 0.5, 0, 140, 640, 640, &img, 9,
+        );
         assert_eq!(dets.len(), 2);
         assert_eq!(dets[0].c, 4);
         assert!((dets[0].s - 0.92).abs() < 1e-5);

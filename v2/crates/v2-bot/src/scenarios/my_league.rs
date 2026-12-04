@@ -27,6 +27,9 @@ use std::time::{Duration, Instant};
 
 use v2_core::AppConfig;
 
+use crate::home_guide::ReturnToHomeGuide;
+use crate::max_level::read_player_status;
+use crate::post_match::PostMatchActivityController;
 use crate::scenarios::{
     classify_menu, cy, detect_difficulty_options, find_tile_offset, has_ok_button, word_contains,
     MenuScreen, Seq, DIFFICULTIES,
@@ -239,6 +242,8 @@ enum PurchasePhase {
 
 /// 我的联赛场景。
 pub struct MyLeagueScenario {
+    /// 场景 id（`"intl"`；`swap_test()` 造的是 `"intlswaptest"`，G36）。
+    mode_id: &'static str,
     seq: Seq,
     phase: PurchasePhase,
     nav_attempts: i32,
@@ -265,6 +270,16 @@ pub struct MyLeagueScenario {
     difficulty_switch_attempts: i32,
     difficulty_blind_applied: Option<String>,
     swap_queued: bool,
+    /// 赛后活动任务页状态机（G06：三场景 step 开头优先拦截）。
+    pm: PostMatchActivityController,
+    /// 启动引导（G07：停在别的模块页时 B 收敛回主菜单/比赛页）。
+    guide: ReturnToHomeGuide,
+    /// 道具面板已按 RsFlick(Left) 收回过一次（G17：EvaluatePanel 收回步骤）。
+    panel_flick_done: bool,
+    /// 挑战面板已按 RsFlick(Right) 切换的次数（G17：两次后失败收回）。
+    panel_switch_attempts: u32,
+    /// 站位页读到过满级证据（G15②：读到也只记录，仍安全退出）。
+    swap_maxed_seen: bool,
     matches_since_swap: i32,
     swap_active: bool,
     swap_test_only: bool,
@@ -279,10 +294,11 @@ pub struct MyLeagueScenario {
     skip_countdown_logged: bool,
     restart_requested: bool,
     in_match_since: Option<Instant>,
-    title_since: Option<Instant>,
     last_screen: MenuScreen,
     streak: i32,
     stop_requested: bool,
+    /// 待发动作队列创建时的界面（B8 守卫：排空期间分类变了就清队列交回决策）。
+    seq_screen: Option<MenuScreen>,
     /// 测试钩子：覆盖跳过倒计时（C# 下限 60s，单测用 0 立即触发）。
     skip_delay_override_secs: Option<u64>,
 }
@@ -301,6 +317,7 @@ impl MyLeagueScenario {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            mode_id: "intl",
             seq: Seq::new(),
             phase: PurchasePhase::Idle,
             nav_attempts: 0,
@@ -325,6 +342,11 @@ impl MyLeagueScenario {
             difficulty_switch_attempts: 0,
             difficulty_blind_applied: None,
             swap_queued: false,
+            pm: PostMatchActivityController::new(),
+            guide: ReturnToHomeGuide::new(),
+            panel_flick_done: false,
+            panel_switch_attempts: 0,
+            swap_maxed_seen: false,
             matches_since_swap: 0,
             swap_active: false,
             swap_test_only: false,
@@ -338,10 +360,10 @@ impl MyLeagueScenario {
             skip_countdown_logged: false,
             restart_requested: false,
             in_match_since: None,
-            title_since: None,
             last_screen: MenuScreen::Unknown,
             streak: 0,
             stop_requested: false,
+            seq_screen: None,
             skip_delay_override_secs: None,
         }
     }
@@ -351,6 +373,7 @@ impl MyLeagueScenario {
     #[must_use]
     pub fn swap_test() -> Self {
         let mut s = Self::new();
+        s.mode_id = "intlswaptest";
         s.swap_test_only = true;
         s.swap_queued = true;
         s
@@ -393,6 +416,12 @@ impl MyLeagueScenario {
         self.swap_skipped_no_probe
     }
 
+    /// 站位页读到过满级证据（G15②：只记录，不改变安全退出行为）。
+    #[must_use]
+    pub fn swap_maxed_seen(&self) -> bool {
+        self.swap_maxed_seen
+    }
+
     /// 测试钩子：把跳过倒计时写死为指定秒数（`Some(0)` 立即触发）。
     pub fn set_skip_delay_override_secs(&mut self, secs: Option<u64>) {
         self.skip_delay_override_secs = secs;
@@ -401,6 +430,21 @@ impl MyLeagueScenario {
     /// 测试钩子：把「进入比赛」时刻拨到 `secs_ago` 秒前。
     pub fn force_in_match_since_secs_ago(&mut self, secs_ago: u64) {
         self.in_match_since = Some(Instant::now() - Duration::from_secs(secs_ago));
+    }
+
+    /// 暂停菜单是否已确认本场无法跳过（引擎按此值同步 MatchBrain 的
+    /// `allow_match_skip`，见 `Scenario::match_skip_blocked`）。
+    #[must_use]
+    pub fn skip_blocked_this_match(&self) -> bool {
+        self.skip_blocked_this_match
+    }
+
+    /// 引擎回调：比赛刚开赛（会话跟踪器确认后调一次）。
+    /// C# `MatchPlay.Tick.Started` 同款：清本场跳过封锁；跳过倒计时起点
+    /// 改由引擎会话的开赛时刻定（疑似项 3：单帧 OCR 抖动不再启动倒计时）。
+    pub fn on_match_started(&mut self) {
+        self.skip_blocked_this_match = false;
+        self.in_match_since = Some(Instant::now());
     }
 
     /// 引擎钩子：每场比赛结束时调一次（场次记账在引擎，本方法只推进
@@ -417,6 +461,8 @@ impl MyLeagueScenario {
         self.next_match_is_key = false;
         self.pending_target = None;
         self.item_row = 0;
+        self.skip_blocked_this_match = false;
+        self.in_match_since = None;
         if cfg.my_league.auto_swap_max_level {
             self.matches_since_swap += 1;
             if self.matches_since_swap >= cfg.my_league.auto_swap_every_matches.max(1) {
@@ -467,7 +513,6 @@ impl MyLeagueScenario {
         self.entry_verify_rounds = 0;
         self.entry_loading_rounds = 0;
         self.entry_dialog_advances = 0;
-        self.title_since = None;
         self.go_match_attempts = 0;
         self.next_match_is_key = false;
         self.key_match_announced = false;
@@ -571,7 +616,8 @@ impl MyLeagueScenario {
         Some(BotAction::Wait(1500))
     }
 
-    /// 主页面板核验（C# `EvaluatePanelAsync` 的 RsFlick 两步除外，见模块文档）：
+    /// 主页面板核验（C# `EvaluatePanelAsync`；G17：调用前先由
+    /// `handle_purchase` 做 `RsFlick(Left)` 收回面板）：
     /// 全部已拥有 → 满足，正常开赛；缺项 → 进 `GoingPoints`；
     /// 重验超 2 次仍缺 → 本场放弃核验（下场自动重试）。
     /// 返回 `Some(action)` = 本轮已处理。
@@ -581,6 +627,8 @@ impl MyLeagueScenario {
             self.purchase_satisfied = true;
             self.phase = PurchasePhase::Idle;
             self.nav_attempts = 0;
+            self.panel_flick_done = false;
+            self.panel_switch_attempts = 0;
             return Some(BotAction::Wait(300));
         }
         if self.verify_retries >= 2 {
@@ -619,10 +667,25 @@ impl MyLeagueScenario {
                     return None;
                 }
                 if obs.contains_joined("使用的物品") {
+                    // G17：C# `EvaluatePanelAsync` 先 `RsFlick(Left)` 收回面板再读数。
+                    if !self.panel_flick_done {
+                        self.panel_flick_done = true;
+                        return Some(BotAction::RsFlickLeft);
+                    }
                     return self.evaluate_panel(obs, &targets);
                 }
-                // 面板是「挑战」或读不出：无 RsFlick 可切换面板，不介入，
-                // 正常开赛（下场回主页再试）。
+                self.panel_flick_done = false;
+                // G17：面板是「挑战」时 `RsFlick(Right)` 切换面板（C# 两次）；
+                // 两次都切不过去则 `RsFlick(Left)` 收回，下场回主页再试。
+                if obs.contains_joined("挑战") {
+                    if self.panel_switch_attempts < 2 {
+                        self.panel_switch_attempts += 1;
+                        return Some(BotAction::RsFlickRight);
+                    }
+                    self.panel_switch_attempts = 0;
+                    return Some(BotAction::RsFlickLeft);
+                }
+                // 面板读不出：不介入，正常开赛（下场回主页再试）。
                 None
             }
             PurchasePhase::GoingPoints => {
@@ -812,7 +875,7 @@ impl MyLeagueScenario {
                 self.seq.push_n(BotAction::DpadDown, downs);
                 self.seq.push_n(BotAction::DpadRight, rights);
                 self.seq.push(BotAction::Confirm);
-                self.seq.next().unwrap_or(BotAction::Confirm)
+                self.seq.next().unwrap_or(BotAction::Nothing)
             }
         }
     }
@@ -849,6 +912,16 @@ impl MyLeagueScenario {
                 return None;
             }
             if screen == MenuScreen::LeagueSquadPage {
+                // G15②：先用 `max_level` 读数试一次（详情页数据栏才有
+                // 「等级」「能力点」表头；站位页本身不印等级，读不出是常态）。
+                // 读到满级证据只记录，仍安全退出——完整 11 人巡逻控制器
+                // 须在站位页/详情页/弹窗之间多步跳转，无 Windows 真机帧
+                // 验证就盲发导航风险高（按错 = 换错人），本批不落地。
+                if let Some(status) = read_player_status(obs) {
+                    if status.is_maxed() {
+                        self.swap_maxed_seen = true;
+                    }
+                }
                 // 已进首发站位页：逐人满级探针需要像素，无法继续；
                 // 安全退出（B 回主页），绝不在阵容页乱按。
                 self.swap_active = false;
@@ -1038,16 +1111,20 @@ impl MyLeagueScenario {
     }
 
     /// 联赛主页「前往比赛」：盲归位（左×4+上×6）后按 A（C# `HandleHomeGoMatchAsync`）。
-    /// 第 3 次先收面板（RsFlick，无动作等价，跳过）；第 6/9/… 次 B 退出重进自愈。
+    /// 第 3 次先收面板（G17：C# `RsFlick(Left)`，右摇杆向左拨动收回面板）；
+    /// 第 6/9/… 次 B 退出重进自愈。
     fn go_match(&mut self) -> BotAction {
         self.go_match_attempts += 1;
+        if self.go_match_attempts == 3 {
+            return BotAction::RsFlickLeft;
+        }
         if self.go_match_attempts >= 6 && (self.go_match_attempts - 6) % 3 == 0 {
             return BotAction::Back;
         }
         self.seq.push_n(BotAction::DpadLeft, 4);
         self.seq.push_n(BotAction::DpadUp, 6);
         self.seq.push(BotAction::Confirm);
-        self.seq.next().unwrap_or(BotAction::Confirm)
+        self.seq.next().unwrap_or(BotAction::Nothing)
     }
 }
 
@@ -1084,12 +1161,14 @@ fn looks_like_full_table(options: &[String], obs: &Observation) -> bool {
 
 impl Scenario for MyLeagueScenario {
     fn id(&self) -> &'static str {
-        "intl"
+        self.mode_id
     }
 
     fn reset(&mut self) {
         let swap_test_only = self.swap_test_only;
+        let mode_id = self.mode_id;
         *self = Self::new();
+        self.mode_id = mode_id;
         self.swap_test_only = swap_test_only;
         if swap_test_only {
             self.swap_queued = true;
@@ -1118,36 +1197,92 @@ impl Scenario for MyLeagueScenario {
         Self::check_match_stop(self, matches_done, key_matches_done, cfg)
     }
 
+    fn on_match_started(&mut self) {
+        Self::on_match_started(self);
+    }
+
+    fn on_match_ended(&mut self, cfg: &AppConfig) {
+        Self::on_match_ended(self, cfg);
+    }
+
+    fn note_match_pause_back(&mut self) {
+        self.skip_blocked_this_match = true;
+    }
+
+    fn match_skip_blocked(&self) -> bool {
+        self.skip_blocked_this_match
+    }
+
     fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
-        // 待发动作队列先排空（多键序列一拍发一个）。
-        if let Some(a) = self.seq.next() {
+        let screen = classify_menu(obs);
+        // G06：赛后活动任务页优先拦截（与 C# `RunOnce` 开头同位置）。
+        if let Some(a) = self
+            .pm
+            .step(obs, cfg.post_match_activity.auto_advance_weekly_tasks)
+        {
             return a;
         }
-        let screen = classify_menu(obs);
+        // G07：启动引导——停在别的模块页时 B 收敛回主菜单/比赛页；
+        // 共用比赛流程界面（开赛/难度/关键弹窗/比赛中/终场/站位）立即放行。
+        let shared_flow = matches!(
+            screen,
+            MenuScreen::MatchStartPage
+                | MenuScreen::InMatch
+                | MenuScreen::FullTime
+                | MenuScreen::DifficultyPage
+                | MenuScreen::HasConfirm
+                | MenuScreen::KeyMatchDialog
+                | MenuScreen::LeagueSquadPage
+        );
+        if let Some(a) = self.guide.step(
+            screen == MenuScreen::MainMenu,
+            matches!(
+                screen,
+                MenuScreen::LeaguePage
+                    | MenuScreen::LeagueSquadPage
+                    | MenuScreen::LeagueInfoPage
+                    | MenuScreen::ItemList
+                    | MenuScreen::PointsPage
+                    | MenuScreen::DifficultyPage
+            ),
+            // 其他模块残留页的词证据（周活动/天梯/种马专有词）。
+            obs.contains_joined("活动列表")
+                || obs.contains_joined("挑战清单")
+                || obs.contains_joined("对阵AI")
+                || obs.contains_joined("对阵玩家")
+                || obs.contains_joined("种马")
+                || obs.contains_joined("天梯")
+                || obs.contains_joined("巡回活动")
+                || obs.contains_joined("阵容挑战"),
+            screen == MenuScreen::MatchHub,
+            shared_flow,
+        ) {
+            return a;
+        }
+        // 待发动作队列先排空，但每拍核对分类（B8）：排队期间界面变了
+        // （如已按 A 离开当前页），剩下的键不再属于当前界面，清掉交回决策。
+        if !self.seq.is_empty() {
+            if let Some(prev) = self.seq_screen {
+                if prev != screen {
+                    self.seq.clear();
+                }
+            }
+            if let Some(a) = self.seq.next() {
+                return a;
+            }
+        }
+        self.seq_screen = Some(screen);
         if screen == self.last_screen {
             self.streak += 1;
         } else {
             self.streak = 0;
             self.last_screen = screen;
         }
-        // 比赛上下文计时（OnlyKeyMatches 跳过倒计时用）。
-        match screen {
-            MenuScreen::InMatch => {
-                if self.in_match_since.is_none() {
-                    self.in_match_since = Some(Instant::now());
-                }
-            }
-            MenuScreen::LeaguePage
-            | MenuScreen::MainMenu
-            | MenuScreen::MatchHub
-            | MenuScreen::DifficultyPage
-            | MenuScreen::MatchStartPage
-            | MenuScreen::FullTime
-            | MenuScreen::TitleScreen => {
-                self.in_match_since = None;
-            }
-            _ => {}
-        }
+        // 比赛上下文计时（OnlyKeyMatches 跳过倒计时起点）不再由本函数按首帧
+        // InMatch 分类置位：单帧 OCR 抖动即启动 60 秒倒计时是误判源。
+        // 起点改由引擎会话跟踪的开赛回调 `on_match_started` 定
+        //（C# `MatchSessionTracker.StartedAt` 同款，须先见菜单 + 90s 冷却门控）；
+        // 终场由 `on_match_ended` 清。单测用 `force_in_match_since_secs_ago` 拨表。
         // 关键比赛预告：弹窗置位；主页出现「关键比赛」字样置位（离开复位）。
         if screen == MenuScreen::KeyMatchDialog {
             self.next_match_is_key = true;
@@ -1210,7 +1345,7 @@ impl Scenario for MyLeagueScenario {
                 self.seq.push_n(BotAction::DpadDown, 2);
                 self.seq.push_n(BotAction::DpadLeft, 6);
                 self.seq.push(BotAction::Confirm);
-                self.seq.next().unwrap_or(BotAction::Confirm)
+                self.seq.next().unwrap_or(BotAction::Nothing)
             }
             MenuScreen::LeaguePage => {
                 if obs.contains_joined("前往比赛") || obs.contains_joined("下个赛季") {
@@ -1219,33 +1354,28 @@ impl Scenario for MyLeagueScenario {
                     BotAction::Wait(800)
                 }
             }
-            MenuScreen::KeyMatchDialog | MenuScreen::HasConfirm | MenuScreen::PurchaseDialog => {
-                BotAction::Confirm
+            MenuScreen::KeyMatchDialog | MenuScreen::PurchaseDialog => {
+                // 关键比赛弹窗（Up+A 是唯一关法）与购买确认弹窗（焦点默认在取消，
+                // 须 Up+A）都交给 MatchBrain 的专属处理；本场景盲按 A 会落在取消上。
+                BotAction::Nothing
             }
+            MenuScreen::HasConfirm => BotAction::Confirm,
             MenuScreen::MatchStartPage => BotAction::Confirm,
             MenuScreen::FullTime => BotAction::Confirm,
-            MenuScreen::InMatch => BotAction::IdleTap,
-            MenuScreen::MatchPause => {
-                self.skip_blocked_this_match = true;
-                BotAction::Back
-            }
+            // B1：比赛中不回 IdleTap——IdleTap 是死动作（只发中性状态），
+            // 且会抢占 MatchBrain 的跳过/回放快按/无 HUD 快按/推进键决策。
+            // 回 Nothing 把决策权交给 MatchBrain；它真在踢时自会回 IdleTap。
+            MenuScreen::InMatch => BotAction::Nothing,
+            // B4：暂停菜单不无条件按 B——MatchBrain 对 MatchPause 的决策本身
+            // 就是 Back 时，引擎才置位 `skip_blocked_this_match`（见 trait
+            // `note_match_pause_back`）；可跳时 MatchBrain 回 Confirm（对局获胜）
+            // 或 Up+Confirm（确认跳过）。
+            MenuScreen::MatchPause => BotAction::Nothing,
             MenuScreen::LeagueInfoPage | MenuScreen::LeagueSquadPage => BotAction::Back,
             MenuScreen::ItemList | MenuScreen::PointsPage => BotAction::Back,
-            MenuScreen::TitleScreen => {
-                // 标题画面宽限 30s：比赛上下文中的品牌过场不按 X，
-                // 真标题画面停留超宽限才按 X 重进。
-                match self.title_since {
-                    None => {
-                        self.title_since = Some(Instant::now());
-                        BotAction::Wait(2000)
-                    }
-                    Some(since) if since.elapsed() > Duration::from_secs(30) => {
-                        self.title_since = None;
-                        BotAction::PressX
-                    }
-                    Some(_) => BotAction::Wait(2000),
-                }
-            }
+            // G16：标题画面宽限改走引擎/共享层统一逻辑（`TitleGrace`，
+            // 3 分钟流程记忆 + 30s/90s 两档）；本场景只交还 Nothing。
+            MenuScreen::TitleScreen => BotAction::Nothing,
             MenuScreen::PaymentConfirm => BotAction::Confirm,
             // DifficultyPage 在上面已提前返回，这里不可达。
             MenuScreen::DifficultyPage => BotAction::Wait(1500),

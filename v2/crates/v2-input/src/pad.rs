@@ -26,7 +26,7 @@
 //! ```
 //!
 //! 写协议（与 C# `SharedPadWriter.Publish`、`xinput1_3.c` 的 `ReadSnapshot` 配对）：
-//! 写侧 `seq +1`（变奇数）→ 全 fence → 写 16 字节载荷（off 40..56）→ 全 fence →
+//! 写侧 `seq +1`（变奇数）→ 全 fence → 写 12 字节载荷（off 40..52）→ 全 fence →
 //! `seq +1`（变偶数）。读侧最多重试 8 次：读 `s1`，奇数则跳过；拷贝整块后复核 `seq == s1`
 //! 才算一次无撕裂快照；另由调用方校验 `magic` / `version` / `ACTIVE` / 心跳新鲜度
 //! （1500 ms 超时，见 [`HEARTBEAT_TIMEOUT_MS`]）。
@@ -106,8 +106,10 @@ pub mod off {
     pub const THUMB_LY: usize = 46;
     pub const THUMB_RX: usize = 48;
     pub const THUMB_RY: usize = 50;
-    /// 16 字节 seqlock 保护载荷的起止：`[40, 56)`。
-    pub const PAYLOAD: std::ops::Range<usize> = 40..56;
+    /// 12 字节手柄状态载荷的起止：`[40, 52)`。注意 52..60 是代理回写的
+    /// `proxy_seen_ms`，不属于载荷——将来按 `PAYLOAD` 整块拷贝的代码
+    /// 绝不能越过 52，否则会覆盖 `proxy_seen_ms` 的低 4 字节。
+    pub const PAYLOAD: std::ops::Range<usize> = 40..52;
     pub const PROXY_SEEN_MS: usize = 52;
     pub const PROXY_PID: usize = 60;
     pub const PROXY_CALLS: usize = 64;
@@ -188,7 +190,7 @@ impl PadSharedV1 {
     }
 }
 
-/// seqlock 保护的 16 字节手柄状态快照（off 40..56）。
+/// seqlock 保护的 12 字节手柄状态快照（off 40..52）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PadState {
     pub buttons: u16,
@@ -269,7 +271,9 @@ impl<'a> PadWriter<'a> {
         let seq = if existing % 2 == 0 {
             existing
         } else {
-            existing + 1
+            // wrapping_add：共享内存被破坏成 i64::MAX 时 +1 在 debug 构建会 panic、
+            // release 会回绕；这里钳到偶数即可，扶正后 publish 仍可继续。
+            existing.wrapping_add(1)
         };
         if existing % 2 != 0 {
             unsafe { write_i64(buf.as_mut_ptr(), off::SEQ, seq) };
@@ -299,7 +303,7 @@ impl<'a> PadWriter<'a> {
             self.seq = if existing % 2 == 0 {
                 existing
             } else {
-                existing + 1
+                existing.wrapping_add(1)
             };
             if existing % 2 != 0 {
                 write_i64(base, off::SEQ, self.seq);
@@ -313,12 +317,13 @@ impl<'a> PadWriter<'a> {
         self.seq
     }
 
-    /// 一次完整状态发布：`seq` 奇数 → fence → 写 16 字节载荷 → fence → `seq` 偶数。
+    /// 一次完整状态发布：`seq` 奇数 → fence → 写 12 字节载荷 → fence → `seq` 偶数。
     /// 返回发布后的偶数序列号。
     pub fn publish(&mut self, state: &PadState) -> i64 {
         let base = self.buf.as_mut_ptr();
         unsafe {
-            self.seq += 1; // 奇数：正在写
+            // wrapping_add：seq 被破坏成 i64::MAX 时 +1 在 debug 构建会 panic。
+            self.seq = self.seq.wrapping_add(1); // 奇数：正在写
             write_i64(base, off::SEQ, self.seq);
             fence(Ordering::SeqCst);
             let payload = self.buf.as_mut_ptr().add(off::PAYLOAD.start);
@@ -330,7 +335,7 @@ impl<'a> PadWriter<'a> {
             std::ptr::write_unaligned(payload.add(8).cast::<i16>(), state.thumb_rx);
             std::ptr::write_unaligned(payload.add(10).cast::<i16>(), state.thumb_ry);
             fence(Ordering::SeqCst);
-            self.seq += 1; // 偶数：稳定
+            self.seq = self.seq.wrapping_add(1); // 偶数：稳定
             write_i64(base, off::SEQ, self.seq);
             self.seq
         }
@@ -488,7 +493,7 @@ impl PadSharedV1 {
         hb > 0 && (now_ms as i64).saturating_sub(hb) <= timeout_ms as i64
     }
 
-    /// 快照里的 16 字节手柄状态。
+    /// 快照里的 12 字节手柄状态。
     #[must_use]
     pub fn state(&self) -> PadState {
         unsafe {
@@ -686,6 +691,27 @@ mod tests {
         assert_ne!(flags & FLAG_PANIC, 0);
         let r = PadReader::new(&buf).unwrap();
         assert_eq!(r.read_snapshot().unwrap().state(), PadState::neutral());
+    }
+
+    #[test]
+    fn payload_range_is_12_bytes_not_16() {
+        // 载荷只有 12 字节（40..52）；52..60 是代理回写的 proxy_seen_ms，
+        // 按 PAYLOAD 整块拷贝绝不能越过 52。
+        assert_eq!(off::PAYLOAD, 40..52);
+        assert_eq!(off::PAYLOAD.len(), 12);
+        assert_eq!(off::PROXY_SEEN_MS, off::PAYLOAD.end);
+    }
+
+    #[test]
+    fn seq_wrapping_at_i64_max_does_not_panic() {
+        let mut buf = fresh_buffer();
+        buf[12..20].copy_from_slice(&i64::MAX.to_le_bytes());
+        let mut w = PadWriter::resume(&mut buf).unwrap();
+        // i64::MAX 是奇数，扶正为 wrapping_add 后得 i64::MIN（偶数），不 panic。
+        assert_eq!(w.seq(), i64::MIN);
+        // publish 两次 wrapping_add 也不 panic。
+        w.publish(&PadState::neutral());
+        assert_eq!(w.seq(), i64::MIN.wrapping_add(2));
     }
 
     #[test]

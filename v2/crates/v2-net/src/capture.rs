@@ -18,6 +18,7 @@ use std::net::{IpAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use windows::core::{PCSTR, PCWSTR};
 use windows::Win32::Foundation::HMODULE;
@@ -281,9 +282,16 @@ impl PcapCapture {
                 bf_insns: std::ptr::null_mut(),
             };
             // SAFETY：handle 来自 open_live；prog 为栈上可写结构。
+            // N11：过滤器编译失败时不再静默沿用无过滤器句柄——关闭句柄并跳过
+            // 该网卡（全是噪音的句柄比没有更糟）；setfilter 失败同理。
             let rc = unsafe { (lib.compile)(handle, &mut prog, filter.as_ptr(), 1, 0) };
-            if rc == 0 {
-                let _ = unsafe { (lib.setfilter)(handle, &mut prog) };
+            if rc != 0 {
+                unsafe { (lib.close)(handle) };
+                continue;
+            }
+            if unsafe { (lib.setfilter)(handle, &mut prog) } != 0 {
+                unsafe { (lib.close)(handle) };
+                continue;
             }
             handles.push(PcapHandle(handle));
             names.push(dev.name.clone());
@@ -322,6 +330,10 @@ impl PcapCapture {
         let handles = self.handles.clone();
         let stop_flag = Arc::clone(&self.stop_flag);
         self.thread = Some(thread::spawn(move || {
+            // N11：连续读错计数——`pcap_next_ex` 返回 -1（驱动/句柄出错）
+            // 时不再紧循环烧 CPU，每错一次睡 10ms；连续 500 次仍错则退出
+            // 线程（句柄已坏，再读无意义），避免静默空转。
+            let mut consecutive_errors: u32 = 0;
             while !stop_flag.load(Ordering::SeqCst) {
                 for &h in &handles {
                     let handle = h.0;
@@ -332,6 +344,15 @@ impl PcapCapture {
                     let mut data: *const u8 = std::ptr::null();
                     // SAFETY：handle 来自 open_live；header/data 由 pcap_next_ex 回填。
                     let rc = unsafe { (lib.next_ex)(handle, &mut header, &mut data) };
+                    if rc < 0 {
+                        consecutive_errors += 1;
+                        thread::sleep(Duration::from_millis(10));
+                        if consecutive_errors >= 500 {
+                            return;
+                        }
+                        continue;
+                    }
+                    consecutive_errors = 0;
                     if rc != 1 || header.is_null() || data.is_null() {
                         continue;
                     }
@@ -342,7 +363,10 @@ impl PcapCapture {
                     // SAFETY：caplen 字节由 pcap 保证可读。
                     let frame = unsafe { std::slice::from_raw_parts(data, caplen) };
                     if parse_udp_packet(frame).is_some() {
-                        on_packet(frame);
+                        // N11：回调 panic 不再静默杀死捕获线程——捕获后丢弃该帧继续读。
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            on_packet(frame);
+                        }));
                     }
                 }
             }

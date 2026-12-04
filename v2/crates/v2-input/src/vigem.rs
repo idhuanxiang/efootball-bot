@@ -1,22 +1,24 @@
-//! ViGEmBus 兜底后端（Windows-only，M1 只落 API 形态）。
+//! ViGEmBus 兜底后端（Windows-only）。
 //!
 //! 背景（与 C# `VigemPad` 的定案一致，v3.3.0 回退定案）：ViGEm 虚拟 Xbox 360 手柄是
 //! 唯一后端——系统按 XInput 轮询，游戏窗口失焦/后台时输入持续生效；eFootball 对
 //! Xbox 形态全通道消费。代价是虚拟手柄占用 XInput 玩家 1（slot0）：eFootball 只认
 //! slot0，真实手柄须在挂机期间让位。
 //!
-//! M1 落地范围：
-//! - [`VigemPad::is_driver_installed`]：真检查——读注册表
-//!   `HKLM\SYSTEM\CurrentControlSet\Services\ViGEmBus`，与 C# 做法相同；
-//! - [`VigemPad::connect`] / [`VigemPad::submit`]：签名与行为约定已定，
-//!   但原生 ViGEmClient 绑定（`vigem_client.dll` 的 CreateTarget / Submit /
-//!   Disconnect）是 M2 的事，M1 的 `connect` 在驱动存在时仍返回
-//!   [`InputError::VigemClientNotBound`]，绝不谎报"已连接"；
-//! - slot0 / 身份微码常量与 C# 侧一致（见 [`SLOT_ZERO_GRACE_MS`]、
-//!   [`IDENTITY_CODE`]、[`slot_zero_occupied_message`]）。
+//! 实现方式：`vigem_client.dll` 动态加载（不硬链接——驱动未装的机器上
+//! 静态链接会直接起不来），解析 `vigem_alloc/connect/target_x360_alloc/
+//! target_add/target_x360_update/target_get_user_index/target_remove/
+//! target_free/vigem_disconnect/vigem_free` 后走 C# 同款连接流程：
+//! slot0 占用宽限（5s）→ 连接前快照已占用槽位 → 建虚拟手柄 → 轮询找新设备定真实 slot。
+//! 驱动未装时返回 [`InputError::VigemDriverMissing`]；DLL 缺失/符号缺失/
+//! 分配失败时返回 [`InputError::VigemClientNotBound`]，绝不谎报“已连接”。
 //!
 //! 调用方选择后端的约定：优先走共享内存代理（xinput-proxy）；代理不可用
-//! （如游戏进程未加载代理 DLL）且驱动已安装时，才由 M2 的 ViGEm 实现接管。
+//! （如游戏进程未加载代理 DLL）且驱动已安装时，才由 ViGEm 实现接管。
+//! 回退链（代理 → ViGEm → 报错停机）由宿主侧接线：见 `VigemPad::connect`，
+//! 宿主在 worker 循环里 pad 后端选择处调用（见报告“合入接线点”）。
+
+use std::ffi::c_void;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::ERROR_SUCCESS;
@@ -26,6 +28,7 @@ use windows::Win32::System::Registry::{
 
 use crate::error::InputError;
 use crate::pad::PadState;
+use crate::pad_probe;
 
 /// ViGEmBus 驱动服务注册表路径（与 C# `VigemPad.IsDriverInstalled` 一致）。
 pub const DRIVER_SERVICE_KEY: &str = r"SYSTEM\CurrentControlSet\Services\ViGEmBus";
@@ -53,10 +56,135 @@ pub fn slot_zero_occupied_message(slot0_connected: bool) -> Option<&'static str>
     }
 }
 
+/// `XUSB_REPORT`（12 字节，与 ViGEm 的 `vigem_target_x360_update` 入参同布局）。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct XusbReport {
+    buttons: u16,
+    left_trigger: u8,
+    right_trigger: u8,
+    thumb_lx: i16,
+    thumb_ly: i16,
+    thumb_rx: i16,
+    thumb_ry: i16,
+}
+
+impl From<&PadState> for XusbReport {
+    fn from(s: &PadState) -> Self {
+        Self {
+            buttons: s.buttons,
+            left_trigger: s.left_trigger,
+            right_trigger: s.right_trigger,
+            thumb_lx: s.thumb_lx,
+            thumb_ly: s.thumb_ly,
+            thumb_rx: s.thumb_rx,
+            thumb_ry: s.thumb_ry,
+        }
+    }
+}
+
+type VigemClient = *mut c_void;
+type VigemTarget = *mut c_void;
+type VigemError = u32;
+
+const VIGEM_ERROR_NONE: VigemError = 0;
+
+type PfnAlloc = unsafe extern "C" fn() -> VigemClient;
+type PfnFree = unsafe extern "C" fn(VigemClient);
+type PfnConnect = unsafe extern "C" fn(VigemClient) -> VigemError;
+type PfnDisconnect = unsafe extern "C" fn(VigemClient);
+type PfnTargetAlloc = unsafe extern "C" fn() -> VigemTarget;
+type PfnTargetFree = unsafe extern "C" fn(VigemTarget);
+type PfnTargetAdd = unsafe extern "C" fn(VigemClient, VigemTarget) -> VigemError;
+type PfnTargetRemove = unsafe extern "C" fn(VigemClient, VigemTarget) -> VigemError;
+type PfnTargetUpdate = unsafe extern "C" fn(VigemClient, VigemTarget, XusbReport) -> VigemError;
+type PfnTargetUserIndex = unsafe extern "C" fn(VigemClient, VigemTarget, *mut u32) -> VigemError;
+
+/// 从 `vigem_client.dll` 解析出的函数表（动态加载，不硬链接）。
+struct VigemFuncs {
+    alloc: PfnAlloc,
+    free: PfnFree,
+    connect: PfnConnect,
+    disconnect: PfnDisconnect,
+    target_alloc: PfnTargetAlloc,
+    target_free: PfnTargetFree,
+    target_add: PfnTargetAdd,
+    target_remove: PfnTargetRemove,
+    target_update: PfnTargetUpdate,
+    target_user_index: PfnTargetUserIndex,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryW(lp_lib_file_name: *const u16) -> isize;
+    fn GetProcAddress(h_module: isize, lp_proc_name: *const u8) -> *mut c_void;
+    fn FreeLibrary(h_lib_module: isize) -> i32;
+}
+
+fn load_vigem_funcs() -> Option<(isize, VigemFuncs)> {
+    let name: Vec<u16> = "vigem_client.dll"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let dll = unsafe { LoadLibraryW(name.as_ptr()) };
+    if dll == 0 {
+        return None;
+    }
+    macro_rules! proc {
+        ($name:literal) => {{
+            // 在调用点的 `unsafe` 块内展开，故这里不再套 `unsafe`。
+            let p = GetProcAddress(dll, concat!($name, "\0").as_ptr());
+            if p.is_null() {
+                FreeLibrary(dll);
+                return None;
+            }
+            p
+        }};
+    }
+    // 函数指针转写：x86-64 Windows 上只有一种调用约定，transmute 安全。
+    let funcs = unsafe {
+        VigemFuncs {
+            alloc: std::mem::transmute::<*mut c_void, PfnAlloc>(proc!("vigem_alloc")),
+            free: std::mem::transmute::<*mut c_void, PfnFree>(proc!("vigem_free")),
+            connect: std::mem::transmute::<*mut c_void, PfnConnect>(proc!("vigem_connect")),
+            disconnect: std::mem::transmute::<*mut c_void, PfnDisconnect>(proc!(
+                "vigem_disconnect"
+            )),
+            target_alloc: std::mem::transmute::<*mut c_void, PfnTargetAlloc>(proc!(
+                "vigem_target_x360_alloc"
+            )),
+            target_free: std::mem::transmute::<*mut c_void, PfnTargetFree>(proc!(
+                "vigem_target_free"
+            )),
+            target_add: std::mem::transmute::<*mut c_void, PfnTargetAdd>(proc!("vigem_target_add")),
+            target_remove: std::mem::transmute::<*mut c_void, PfnTargetRemove>(proc!(
+                "vigem_target_remove"
+            )),
+            target_update: std::mem::transmute::<*mut c_void, PfnTargetUpdate>(proc!(
+                "vigem_target_x360_update"
+            )),
+            target_user_index: std::mem::transmute::<*mut c_void, PfnTargetUserIndex>(proc!(
+                "vigem_target_get_user_index"
+            )),
+        }
+    };
+    Some((dll, funcs))
+}
+
 /// ViGEm 虚拟 Xbox 360 手柄（兜底后端）。
 pub struct VigemPad {
     connected: bool,
+    client: VigemClient,
+    target: VigemTarget,
+    funcs: Option<VigemFuncs>,
+    dll: isize,
+    /// 手柄在系统中的序号（0–3），-1 表示尚未取得（与 C# `UserIndex` 一致）。
+    user_index: i32,
 }
+
+// 原始指针只在拥有它的线程上经 `&mut self` 访问（提交串行化由 `&mut` 保证）；
+// 宿主把 `VigemPad` 交给工作线程独占使用，故可 `Send`，不可 `Sync`。
+unsafe impl Send for VigemPad {}
 
 impl VigemPad {
     /// ViGEmBus 是内核驱动服务，检查服务注册项即可（与 C# 做法相同）。
@@ -82,22 +210,82 @@ impl VigemPad {
         true
     }
 
-    /// 连接虚拟手柄。
+    /// 连接虚拟手柄（slot0 被占用时阻断，与 C# `Connect()` 一致）。
     ///
     /// # Errors
-    /// - 驱动未安装 → [`InputError::VigemDriverMissing`]（调用方应走驱动安装流程，
-    ///   见 C# `DriverInstaller`，首次约 10–30 秒，需管理员授权）；
-    /// - 驱动已安装 → [`InputError::VigemClientNotBound`]：M1 尚未绑定
-    ///   `vigem_client.dll`，M2 落地 CreateTarget / Submit / Disconnect 后
-    ///   此分支改为成功连接。
+    /// - 驱动未安装 → [`InputError::VigemDriverMissing`]；
+    /// - slot0 在 5s 宽限后仍被占用 → [`InputError::SlotZeroOccupied`]；
+    /// - DLL/符号缺失、分配或连接失败 → [`InputError::VigemClientNotBound`]。
     pub fn connect() -> Result<Self, InputError> {
+        Self::connect_with_options(false)
+    }
+
+    /// 连接虚拟手柄。
+    /// `allow_slot0_occupied = true` 时跳过连接前的 slot0 阻断，由调用方在连接后
+    /// 用 [`crate::pad_probe`] 判定归属并自行纠正（与 C# `Connect(bool)` 一致）。
+    ///
+    /// # Errors
+    /// 同 [`VigemPad::connect`]。
+    pub fn connect_with_options(allow_slot0_occupied: bool) -> Result<Self, InputError> {
         if !Self::is_driver_installed() {
             return Err(InputError::VigemDriverMissing);
         }
-        // M2：在此 LoadLibrary("ViGEmClient.dll") 并 CreateTarget(Xbox360)，
-        // 连接前做 slot0 占用检查（宽限 SLOT_ZERO_GRACE_MS），连接后用 XInput
-        // 轮询确认虚拟手柄落到的真实 slot，并打 IDENTITY_CODE 做槽位见证。
-        Err(InputError::VigemClientNotBound)
+        if !allow_slot0_occupied {
+            pad_probe::wait_slot0_free(SLOT_ZERO_GRACE_MS).map_err(|e| match e {
+                InputError::SlotZeroOccupied(msg) => {
+                    let prefix = slot_zero_occupied_message(true).unwrap_or("");
+                    InputError::SlotZeroOccupied(format!("{prefix}\n（{msg}）"))
+                }
+                other => other,
+            })?;
+        }
+        // 连接前快照已占用槽位，连接后用 XInput 轮询找到新设备，即虚拟手柄真实 slot。
+        let mut before = [false; 4];
+        for (slot, occupied) in before.iter_mut().enumerate() {
+            *occupied = pad_probe::is_slot_occupied(slot as u32);
+        }
+        let Some((dll, funcs)) = load_vigem_funcs() else {
+            eprintln!("[v2-input] vigem_client.dll 加载失败（驱动已装但客户端库缺失）");
+            return Err(InputError::VigemClientNotBound);
+        };
+        let mut pad = Self {
+            connected: false,
+            client: std::ptr::null_mut(),
+            target: std::ptr::null_mut(),
+            funcs: None,
+            dll,
+            user_index: -1,
+        };
+        let client = unsafe { (funcs.alloc)() };
+        if client.is_null() {
+            unsafe { FreeLibrary(dll) };
+            return Err(InputError::VigemClientNotBound);
+        }
+        pad.client = client;
+        pad.funcs = Some(funcs);
+        let funcs = pad.funcs.as_ref().unwrap();
+        let rc = unsafe { (funcs.connect)(client) };
+        if rc != VIGEM_ERROR_NONE {
+            eprintln!("[v2-input] vigem_connect 失败（0x{rc:08X}）");
+            pad.teardown();
+            return Err(InputError::VigemClientNotBound);
+        }
+        let target = unsafe { (funcs.target_alloc)() };
+        if target.is_null() {
+            pad.teardown();
+            return Err(InputError::VigemClientNotBound);
+        }
+        pad.target = target;
+        let rc = unsafe { (funcs.target_add)(client, target) };
+        if rc != VIGEM_ERROR_NONE {
+            eprintln!("[v2-input] vigem_target_add 失败（0x{rc:08X}）");
+            pad.teardown();
+            return Err(InputError::VigemClientNotBound);
+        }
+        pad.connected = true;
+        // 库本身常回报 -1，主动探测真实 slot（最多等约 2.5 秒系统注册设备）。
+        pad.user_index = pad.detect_user_index(&before);
+        Ok(pad)
     }
 
     /// 是否已连接。
@@ -106,21 +294,113 @@ impl VigemPad {
         self.connected
     }
 
+    /// 手柄在系统中的序号（0–3），-1 表示尚未取得（与 C# `UserIndex` 一致）。
+    #[must_use]
+    pub const fn user_index(&self) -> i32 {
+        self.user_index
+    }
+
+    /// 把身份微码打到左摇杆上（之后须用 [`VigemPad::clear_identity_code`] 打回中位）。
+    /// 与 C# `StampIdentityCode` 一致，供 [`crate::pad_probe::witness_with_pad`] 用。
+    pub fn stamp_identity_code(&mut self) -> Result<(), InputError> {
+        let mut s = PadState::neutral();
+        s.thumb_lx = IDENTITY_CODE;
+        s.thumb_ly = IDENTITY_CODE;
+        self.submit(&s)
+    }
+
+    /// 撤回身份微码（左摇杆回中）。与 C# `ClearIdentityCode` 一致。
+    pub fn clear_identity_code(&mut self) -> Result<(), InputError> {
+        self.submit(&PadState::neutral())
+    }
+
     /// 提交一次手柄状态。
     ///
     /// # Errors
-    /// 未连接时返回 [`InputError::VigemClientNotBound`]。M2 实现后，未连接返回
-    /// `VigemClientNotBound` 的约定不变，提交失败返回 `Io` 错误。
-    pub fn submit(&mut self, _state: &PadState) -> Result<(), InputError> {
+    /// 未连接时返回 [`InputError::VigemClientNotBound`]；提交失败返回 `Io` 错误。
+    pub fn submit(&mut self, state: &PadState) -> Result<(), InputError> {
         if !self.connected {
             return Err(InputError::VigemClientNotBound);
+        }
+        let Some(funcs) = self.funcs.as_ref() else {
+            return Err(InputError::VigemClientNotBound);
+        };
+        let report = XusbReport::from(state);
+        let rc = unsafe { (funcs.target_update)(self.client, self.target, report) };
+        if rc != VIGEM_ERROR_NONE {
+            return Err(InputError::Io(std::io::Error::other(format!(
+                "ViGEm 提交失败（0x{rc:08X}）"
+            ))));
         }
         Ok(())
     }
 
-    /// 断开虚拟手柄并释放控制器（M2 实现后在此 Disconnect + 释放 client）。
+    /// 断开虚拟手柄并释放控制器（幂等；`Drop` 也调它）。
     pub fn disconnect(&mut self) {
+        self.teardown();
+    }
+
+    /// 探测虚拟手柄落到的真实 slot：连接前未占用、连接后新占用的槽位。
+    /// 最多等约 2.5 秒（12 次 × 100/200ms，与 C# 循环一致）；找不到返回 -1。
+    fn detect_user_index(&self, before: &[bool; 4]) -> i32 {
+        let Some(funcs) = self.funcs.as_ref() else {
+            return -1;
+        };
+        // 先问库本身（常回报 -1，不可全信）。
+        let mut idx: u32 = 0;
+        if unsafe { (funcs.target_user_index)(self.client, self.target, &mut idx) }
+            == VIGEM_ERROR_NONE
+            && idx < 4
+            && !before[idx as usize]
+        {
+            return idx as i32;
+        }
+        for attempt in 0..12 {
+            std::thread::sleep(std::time::Duration::from_millis(if attempt == 0 {
+                100
+            } else {
+                200
+            }));
+            for (slot, was_occupied) in before.iter().enumerate() {
+                if !was_occupied && pad_probe::is_slot_occupied(slot as u32) {
+                    return slot as i32;
+                }
+            }
+        }
+        -1
+    }
+
+    /// 释放全部原生资源（target_remove → target_free → disconnect → free → FreeLibrary）。
+    /// 任何一步失败都不报错（析构路径不抛错）；重复调用安全。
+    fn teardown(&mut self) {
+        if let Some(funcs) = self.funcs.take() {
+            if !self.target.is_null() {
+                unsafe {
+                    let _ = (funcs.target_remove)(self.client, self.target);
+                    (funcs.target_free)(self.target);
+                }
+                self.target = std::ptr::null_mut();
+            }
+            if !self.client.is_null() {
+                unsafe {
+                    (funcs.disconnect)(self.client);
+                    (funcs.free)(self.client);
+                }
+                self.client = std::ptr::null_mut();
+            }
+        }
+        if self.dll != 0 {
+            unsafe { FreeLibrary(self.dll) };
+            self.dll = 0;
+        }
         self.connected = false;
+        self.user_index = -1;
+    }
+}
+
+impl Drop for VigemPad {
+    fn drop(&mut self) {
+        self.teardown();
     }
 }
 

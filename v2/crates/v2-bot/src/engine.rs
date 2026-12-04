@@ -10,20 +10,30 @@
 //! 2. 黑帧门控：`mostly_black` 的帧不决策（C#「黑帧下不识别不按键」）；
 //! 3. 掉线重连弹窗优先（[`ReconnectWatch`] 文字证据一票通过，版式证据
 //!    需连成两轮——无像素帧时版式路径不启用）；
-//! 4. 弹窗优先（[`PopupBrain`]）：有动作就直接返回；
+//! 4. 弹窗优先（[`PopupBrain`]，但 KeyMatchDialog / MatchPause /
+//!    PurchaseDialog 三类专属页除外——它们由场景/MatchBrain 的专属处理接管，
+//!    PopupBrain 的单枚 OK 直接 Confirm 会抢掉 MatchBrain 的 Up+Confirm）；
 //! 5. 当前场景（[`Scenario::step`]）：有动作就直接返回；
-//! 6. [`MatchBrain`]：有动作就直接返回；
+//! 6. [`MatchBrain`]：有动作就直接返回（暂停菜单回 Back 时引擎记到场景上，
+//!    封锁本场跳过）；
 //! 7. 比赛内无事 → [`BotAction::IdleTap`]，其它 → [`BotAction::Nothing`]。
 //!
 //! 场次记账只在引擎里做（[`BotEngine::note_match_done`] /
 //! [`BotEngine::note_match_skipped`]，计数器只归引擎所有）；场景里不记。
+//! 比赛会话跟踪（开赛/终场/超时判定）也在引擎里：`tick` 每轮先按
+//! [`MatchBrain::classify`] 观察一轮（C# `MatchSessionTracker` 最小移植），
+//! 与派发无关——FullTime/回菜单一到就记账并调当前场景的 `on_match_ended`。
 //!
 //! # 执行（`execute`）
 //!
 //! 把 [`BotAction`] 翻译成 [`PadState`] 发布到 `PadSharedV1`：
 //! Confirm→A、Back→B、方向键/X/Y/Start 对应位；
-//! Wait/IdleTap/Nothing 不按键（只发一次中性状态防残留半按）。
-//! 按压时长用 `AppConfig.timing` 的 `tap_hold_ms` / `tap_gap_ms`。
+//! `IdleTap` 按挂机节奏节流按 A（未到随机间隔只发中性状态）；
+//! Wait/Nothing 只发一次中性状态防残留半按。
+//! 按压时长用 `AppConfig.timing` 的 `tap_hold_ms` / `tap_gap_ms`，
+//! IdleTap 间隔用 `idle_tap_min_ms` ~ `idle_tap_max_ms`（每次按完重抽）。
+//! 长等待（`Wait` / 按住 / 间隔）切成 ≤50ms 的小片，每片检查外部停机信号
+//! [`BotEngine::set_stop_flag`]，置位即中断并先发中性状态。
 //!
 //! # 运行外壳（`run_step` / `observe`）
 //!
@@ -38,18 +48,27 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::io;
 use std::path::Path;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use v2_core::AppConfig;
+use v2_core::{AppConfig, DailyStatsStore};
 use v2_input::pad::buttons;
 use v2_input::{HotkeyState, MainPressOutcome, PadState, PadWriter};
 use v2_vision::{
-    open_capturer, resolve_ep, Capturer, Ep, Frame, Vision, YOLO_DEFAULT_IOU_THRESH,
+    open_capturer, resolve_ep, Capturer, Ep, Frame, Vision, VisionOptions, YOLO_DEFAULT_IOU_THRESH,
     YOLO_DEFAULT_SCORE_THRESH,
 };
 
+use crate::human_pacer::HumanPacer;
 use crate::match_brain::{MatchBrain, PageKind};
+use crate::own_window_guard::looks_like_own_gui;
 use crate::popup_brain::{PopupBrain, ReconnectVerdict, ReconnectWatch};
+use crate::probes::{compute_screen_probes, find_focused_slot};
+use crate::scheduler::SessionScheduler;
+use crate::title_grace::TitleGrace;
 use crate::{BotAction, Observation, Scenario, Word};
 
 /// 引擎错误：调用方按种类处理，绝不 panic。
@@ -112,6 +131,17 @@ const RECONNECT_PENDING_WAIT_MS: u64 = 1200;
 /// 主循环一轮的默认延时（C# 主循环场景返回后的 `300ms` 档）。
 pub const DEFAULT_TICK_DELAY_MS: u64 = 300;
 
+/// 关场后重开冷却 90s（C# `MatchSessionTracker.RestartCooldown`：
+/// 结算链里的比赛帧一两秒就“又开一场”，一场被反复计数）。
+const MATCH_RESTART_COOLDOWN: Duration = Duration::from_secs(90);
+/// 「须见菜单」门的最长等待 5 分钟（C# `MenuGateMaxWait`：结算链一般 1~3 分钟）。
+const MATCH_MENU_GATE_MAX_WAIT: Duration = Duration::from_secs(300);
+/// 「回到菜单」关场的最小本场时长 60s（C# `MenuCloseMinDuration`：
+/// 真比赛不可能 60 秒打完，进球庆祝 CG 骗出的菜单判定一律拦下）。
+const MATCH_MENU_CLOSE_MIN_DURATION: Duration = Duration::from_secs(60);
+/// 连续 5 分钟无比赛特征即超时收尾（C# `MatchSessionTracker`：不计场次）。
+const MATCH_NO_FEATURE_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// `poll_side_channels` 的结果：宿主按它记日志/更新状态。
 /// 引擎本身只做状态变迁（停机/切场景/重启回调），日志归宿主，
 /// 这样引擎保持纯决策、可离线单测。
@@ -123,10 +153,22 @@ pub struct SideChannelOutcome {
     pub handoff_switched: Option<String>,
     /// 接力目标不在注册表里（引擎未切换，宿主记错误）。
     pub handoff_unknown: Option<String>,
-    /// 当前场景请求重启游戏（引擎已按“失败”回调 `on_restarted(false)`；
-    /// 真重启是 Windows 进程操作，v2 尚未接入，宿主据此记 `last_error`）。
+    /// 当前场景请求重启游戏（引擎已消费该请求；真重启是 Windows 进程操作，
+    /// v2 尚未接入，**不发** `on_restarted(false)` 假失败回调——假失败会烧掉
+    /// OnlyKeyMatches 的熔断额度。宿主据此记 `last_error` / 接线真重启）。
     pub restart_requested: bool,
 }
+/// `apply_hot_config` 的结果：`applied` = 已热更新的段；`needs_restart` =
+/// 改了但要下次重启才生效的段（手柄后端 / 捕获后端 / OCR 引擎 / 热键 /
+/// DryRun 变更）。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct HotApplyReport {
+    /// 已热更新的配置段。
+    pub applied: Vec<String>,
+    /// 需要重启才生效的配置段。
+    pub needs_restart: Vec<String>,
+}
+
 pub struct BotEngine {
     cfg: AppConfig,
     popup: PopupBrain,
@@ -152,16 +194,90 @@ pub struct BotEngine {
     last_ocr_at: Option<Instant>,
     /// 上次 OCR 的词块（间隔内复用，避免同帧双跑 OCR）。
     last_words: Vec<Word>,
+    /// 外部停机信号（bot_host 侧，见 [`BotEngine::set_stop_flag`]）：置位后
+    /// `execute` 里的长等待立即中断。`None` = 无外部信号，保持原有行为。
+    stop_flag: Option<Arc<AtomicBool>>,
+    /// 上次 IdleTap 按 A 的时刻（`None` = 还没按过，下次到间隔即按）。
+    last_idle_tap_at: Option<Instant>,
+    /// 下一次 IdleTap 按 A 的间隔（毫秒）：每次按完在配置区间内重抽。
+    idle_tap_next_interval_ms: u64,
+    /// IdleTap 随机间隔的种子（无 rand 依赖的小 xorshift）。
+    idle_tap_seed: u64,
+    /// 比赛会话跟踪（B3，C# `MatchSessionTracker` 最小移植）：是否在比赛中。
+    match_active: bool,
+    /// 本场开始时间（首次判到 InMatch 的时刻）。
+    match_started_at: Option<Instant>,
+    /// 最后一次见到比赛画面的时间（5 分钟无比赛特征即超时收尾）。
+    match_last_in_match_at: Option<Instant>,
+    /// 本场是否见过关键比赛证据（弹窗/文案）。
+    match_saw_key: bool,
+    /// 关场后是否须先见菜单才能开下一场。
+    match_need_menu: bool,
+    /// 「须见菜单」门的起始时间（超 5 分钟自动放行）。
+    match_need_menu_since: Option<Instant>,
+    /// 上次关场时间（90s 重开冷却用）。
+    match_last_end_at: Option<Instant>,
+    /// 拟人节奏抖动器（G18：对数正态抖动 + 小概率犹豫停顿）。
+    pacer: HumanPacer,
+    /// 作息调度器（G13：`ScheduleConfig` 的纯逻辑执行点；默认未启用）。
+    scheduler: SessionScheduler,
+    /// 标题画面宽限（G16：3 分钟流程记忆 + 30s/90s 两档 + 非 X 动作清计时）。
+    title_grace: TitleGrace,
+    /// 每日统计存储（G12：`None` = 未接线，行为与原来一致）。
+    daily_stats: Option<DailyStatsStore>,
+    /// 每日统计会话起点（首次 tick 时定下，供 `DailyStatsStore::observe` 判新会话）。
+    stats_session_start: Option<SystemTime>,
+    /// 上次每日统计刷盘时间（30s 一刷，由 `observe` 内部兜底也刷）。
+    stats_last_flush_at: Option<Instant>,
+    /// 比赛中满级提示累计（G15①：OCR 含“满级”+ 60s 节流）。
+    maxed_count: u32,
+    /// 上次满级提示计数的时刻（60s 节流用）。
+    last_maxed_at: Option<Instant>,
+    /// 输入活性探针（G10①）：上一轮归一化文字指纹。
+    liveness_text: String,
+    /// 同一指纹已持续的起始时刻。
+    liveness_since: Option<Instant>,
+    /// 同一画面期间已按过的键数（≥3 且 45s 一字不差 → 停机）。
+    liveness_actions: u32,
+    /// 输入活性探针是否已触发停机（G10①）。
+    input_not_responding: bool,
+    /// 连续异常次数（G32：指数退避 1s→8s；10 次升级触发 failure-dump 信号）。
+    consecutive_errors: u32,
+    /// 连续 10 次异常升级时置位（契约 5，宿主消费后写盘）。
+    failure_dump_requested: bool,
+    /// ParkedBlindWatch（契约 4）：连续全黑帧计数（每次观察间隔 ≥1s 才算）。
+    park_blind_count: u32,
+    /// 上次黑帧观察时刻。
+    park_last_seen_at: Option<Instant>,
+    /// ParkedBlindWatch 触发时置位（契约 4，宿主消费后恢复）。
+    park_restore_requested: bool,
+    /// 接力后场次计数基线（G05：`set_active` 时记当前累计，`check_match_stop` 用差值）。
+    matches_baseline: u32,
+    /// 接力后关键场次计数基线（G05）。
+    key_matches_baseline: u32,
+    /// 最近一次重启请求是否待回调（`note_restart_result` 消费）。
+    restart_request_pending: bool,
+    /// 上次 PerfTrace 日志时间（G32：每 60s 一条分段耗时）。
+    perf_last_log_at: Option<Instant>,
+    /// 上次见到 FullTime 的时刻（TitleGrace 赛后链 90s 档用）。
+    last_fulltime_at: Option<Instant>,
+    /// 上次见到 LeaguePage 的时刻（TitleGrace 3 分钟流程记忆用）。
+    last_league_at: Option<Instant>,
 }
 
 impl BotEngine {
     /// 新建引擎（只做装配，不启动捕获/手柄/热键钩子）。
     #[must_use]
     pub fn new(cfg: AppConfig) -> Self {
+        let classify_score = cfg.yolo.classify_score;
+        let scheduler = SessionScheduler::new(cfg.schedule.clone());
+        let mut match_brain = MatchBrain::new();
+        // G38：引擎分类处读 `config.yolo.classify_score` 替代硬编码 MIN_SCORE。
+        match_brain.set_min_score(classify_score as f32);
         Self {
             cfg,
+            match_brain,
             popup: PopupBrain::new(),
-            match_brain: MatchBrain::new(),
             reconnect_watch: ReconnectWatch::new(),
             scenarios: Vec::new(),
             active: None,
@@ -175,6 +291,40 @@ impl BotEngine {
             skipped_matches: 0,
             last_ocr_at: None,
             last_words: Vec::new(),
+            stop_flag: None,
+            last_idle_tap_at: None,
+            idle_tap_next_interval_ms: 0,
+            idle_tap_seed: 0,
+            match_active: false,
+            match_started_at: None,
+            match_last_in_match_at: None,
+            match_saw_key: false,
+            match_need_menu: false,
+            match_need_menu_since: None,
+            match_last_end_at: None,
+            pacer: HumanPacer::with_system_seed(),
+            scheduler,
+            title_grace: TitleGrace::new(),
+            daily_stats: None,
+            stats_session_start: None,
+            stats_last_flush_at: None,
+            maxed_count: 0,
+            last_maxed_at: None,
+            liveness_text: String::new(),
+            liveness_since: None,
+            liveness_actions: 0,
+            input_not_responding: false,
+            consecutive_errors: 0,
+            failure_dump_requested: false,
+            park_blind_count: 0,
+            park_last_seen_at: None,
+            park_restore_requested: false,
+            matches_baseline: 0,
+            key_matches_baseline: 0,
+            restart_request_pending: false,
+            perf_last_log_at: None,
+            last_fulltime_at: None,
+            last_league_at: None,
         }
     }
 
@@ -206,15 +356,86 @@ impl BotEngine {
     }
 
     /// 切换当前场景（接力用）：按 id 找，找到就复位该场景并切过去。
+    /// 切场景 = 新一局：大脑的流程记忆/连续轮数/动作队列与比赛会话
+    /// 一并复位，别让上一局的证据串场（B10）。
     pub fn set_active(&mut self, id: &str) -> bool {
         match self.scenarios.iter().position(|s| s.id() == id) {
             Some(i) => {
                 self.active = Some(i);
                 self.scenarios[i].reset();
+                self.popup.reset();
+                self.match_brain.reset();
+                self.black_streak = 0;
+                self.reset_match_session();
+                // G05：接力时把当前累计记为新场景基线，场次停止判定用差值。
+                self.matches_baseline = self.matches_done;
+                self.key_matches_baseline = self.key_matches;
                 true
             }
             None => false,
         }
+    }
+
+    /// 设置外部停机信号（bot_host 侧接线）：`execute` 里的长等待
+    /// （`Wait` / 按住 / IdleTap 间隔等待）切成 ≤50ms 的小片，每片检查
+    /// 该 flag，置位则立即停止等待并先发中性状态后返回。
+    /// flag 为 `None`（默认）时保持原有行为。
+    pub fn set_stop_flag(&mut self, flag: Arc<AtomicBool>) {
+        self.stop_flag = Some(flag);
+    }
+
+    /// 外部停机信号是否已置位（无 flag 时恒为 false）。
+    fn stop_flag_set(&self) -> bool {
+        self.stop_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::SeqCst))
+    }
+
+    /// 可中断的睡眠：切成 ≤50ms 的小片，每片检查 stop_flag；
+    /// 返回 `true` = 等待被外部停机信号中断（或结束时信号已置位）。
+    fn sleep_interruptible(&self, ms: u64) -> bool {
+        let mut left = ms;
+        while left > 0 {
+            if self.stop_flag_set() {
+                return true;
+            }
+            let chunk = left.min(50);
+            std::thread::sleep(Duration::from_millis(chunk));
+            left -= chunk;
+        }
+        self.stop_flag_set()
+    }
+
+    /// 在配置区间内抽下一个 IdleTap 间隔（xorshift64，种子取纳秒时间戳；
+    /// 区间非法时钳制，间隔下限 200ms 防同拍连按）。
+    fn next_idle_tap_interval_ms(&mut self) -> u64 {
+        let min = self.cfg.timing.idle_tap_min_ms.max(0) as u64;
+        let max = self.cfg.timing.idle_tap_max_ms.max(0) as u64;
+        let (mut lo, mut hi) = if min == 0 && max == 0 {
+            (1000, 4000)
+        } else if min <= max {
+            (min, max)
+        } else {
+            (max, min)
+        };
+        lo = lo.max(200);
+        hi = hi.max(lo);
+        if lo == hi {
+            return lo;
+        }
+        let mut x = self.idle_tap_seed;
+        if x == 0 {
+            x = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x9E37_79B9_7F4A_7C15)
+                | 1;
+        }
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.idle_tap_seed = x;
+        lo + (x >> 11) % (hi - lo + 1)
     }
 
     // ---- 热键 / 暂停（Ctrl+T 语义走 v2_input::HotkeyState）----
@@ -247,6 +468,8 @@ impl BotEngine {
     /// 直接置暂停/恢复（GUI 按钮等非热键入口用）。
     pub fn set_paused(&mut self, on: bool) {
         self.paused = on;
+        // N17/C20：同步热键状态机，否则 GUI 恢复后下一次 Ctrl+T 会直接 Stop 而非 Pause。
+        self.hotkey.sync_paused(on);
         if on {
             self.step_once = false;
         }
@@ -272,7 +495,9 @@ impl BotEngine {
     }
 
     /// 复位运行状态（停止后重新开始用）：清停止/暂停/单步/黑帧 streak 与
-    /// 各大脑内部状态；场次计数不清零（会话统计由调用方在新建引擎时起算）。
+    /// 各大脑内部状态（B10：同时复位 MatchBrain 与 PopupBrain）及比赛会话
+    /// 与 IdleTap 节流状态；场次计数不清零（会话统计由调用方在新建引擎时起算）。
+    /// 外部停机信号（`set_stop_flag`）不清除——那是宿主的句柄，不是会话状态。
     pub fn reset_session(&mut self) {
         self.hotkey = HotkeyState::new();
         self.paused = false;
@@ -280,7 +505,29 @@ impl BotEngine {
         self.step_once = false;
         self.black_streak = 0;
         self.popup.reset();
+        self.match_brain.reset();
         self.reconnect_watch.reset();
+        self.reset_match_session();
+        self.last_idle_tap_at = None;
+        self.idle_tap_next_interval_ms = 0;
+        self.title_grace.reset();
+        self.liveness_text.clear();
+        self.liveness_since = None;
+        self.liveness_actions = 0;
+        self.input_not_responding = false;
+        self.consecutive_errors = 0;
+        self.failure_dump_requested = false;
+        self.park_blind_count = 0;
+        self.park_last_seen_at = None;
+        self.park_restore_requested = false;
+        self.restart_request_pending = false;
+        self.maxed_count = 0;
+        self.last_maxed_at = None;
+        self.stats_session_start = None;
+        self.stats_last_flush_at = None;
+        // G05：新会话的场次基线 = 当前累计（`reset_session` 不清场次计数）。
+        self.matches_baseline = self.matches_done;
+        self.key_matches_baseline = self.key_matches;
     }
 
     /// 连续全黑帧计数（测试与诊断用）。
@@ -301,7 +548,9 @@ impl BotEngine {
             self.key_matches += 1;
         }
         if let Some(i) = self.active {
-            let (m, k) = (self.matches_done as i32, self.key_matches as i32);
+            // G05：接力后用差值比较（基线在 `set_active` / `reset_session` 记）。
+            let m = self.matches_done.saturating_sub(self.matches_baseline) as i32;
+            let k = self.key_matches.saturating_sub(self.key_matches_baseline) as i32;
             let cfg = self.cfg.clone();
             if self.scenarios[i].check_match_stop(m, k, &cfg) {
                 self.stopped = true;
@@ -326,6 +575,121 @@ impl BotEngine {
         self.key_matches
     }
 
+    /// 其中关键比赛场次（契约 6，与 `key_matches` 同值）。
+    #[must_use]
+    pub const fn key_matches_done(&self) -> u32 {
+        self.key_matches
+    }
+
+    /// 比赛中满级提示累计（G15①，契约 6）。
+    #[must_use]
+    pub const fn maxed_count(&self) -> u32 {
+        self.maxed_count
+    }
+
+    /// 当前组别（G23：从当前场景回填；无则空串，不编造）。
+    #[must_use]
+    pub fn division(&self) -> String {
+        self.active
+            .map(|i| self.scenarios[i].division())
+            .unwrap_or_default()
+    }
+
+    /// 当前评分（G23：从当前场景回填；无则 0，不编造）。
+    #[must_use]
+    pub fn rating(&self) -> u32 {
+        self.active.map(|i| self.scenarios[i].rating()).unwrap_or(0)
+    }
+
+    /// 输入活性探针是否已触发（G10①：同屏文字 45s 一字不差且期间 ≥3 次按键）。
+    #[must_use]
+    pub const fn input_not_responding(&self) -> bool {
+        self.input_not_responding
+    }
+
+    /// 接入每日统计存储（G12，契约 2）。接线后每拍 `observe`、
+    /// 30s `flush`（`observe` 内部到期也刷）、停止时 `end_session`。
+    pub fn set_daily_stats_store(&mut self, store: DailyStatsStore) {
+        self.daily_stats = Some(store);
+    }
+
+    /// 重启游戏执行完后的回调（契约 3）：路由给当前场景的
+    /// `on_restarted(restarted)`，并清重启请求标记。
+    pub fn note_restart_result(&mut self, restarted: bool) {
+        self.restart_request_pending = false;
+        if let Some(i) = self.active {
+            self.scenarios[i].on_restarted(restarted);
+        }
+    }
+
+    /// 取走 ParkedBlindWatch 恢复请求（契约 4）：连续 3 帧全黑且每次观察
+    /// 间隔 ≥1s 时返回 `true` 并消费一次。
+    pub fn take_park_restore_request(&mut self) -> bool {
+        std::mem::replace(&mut self.park_restore_requested, false)
+    }
+
+    /// 取走 failure-dump 请求（契约 5）：连续 10 次异常升级时返回 `true` 并消费一次。
+    pub fn take_failure_dump_request(&mut self) -> bool {
+        std::mem::replace(&mut self.failure_dump_requested, false)
+    }
+
+    /// 每日统计会话收尾（G12）：停止时调 `end_session` 落盘。
+    fn end_daily_session(&mut self) {
+        if let Some(store) = self.daily_stats.as_mut() {
+            store.end_session(SystemTime::now());
+        }
+    }
+
+    /// 热更新配置（契约 1，C# `BotEngine.ApplyHotConfig` 白名单逐段换）。
+    ///
+    /// 热更新：Timing 全段、Schedule（原地换，不 new——否则当日累计/
+    /// 休息日/短暂离开排程清零）、Notify、PostMatchActivity、
+    /// MyLeague/AiLadder/Weekly、Learning.CollectSuspicious/ThrottleSeconds、
+    /// YOLO `classify_score`（G38）。
+    /// 下次重启生效（进 `needs_restart`）：DryRun 变更、手柄后端、
+    /// 捕获后端、OCR 引擎、热键。
+    pub fn apply_hot_config(&mut self, cfg: &AppConfig) -> HotApplyReport {
+        let mut report = HotApplyReport::default();
+        self.cfg.timing = cfg.timing.clone();
+        report.applied.push("timing".to_string());
+        if self.cfg.dry_run != cfg.dry_run {
+            report.needs_restart.push("dry_run".to_string());
+        }
+        self.cfg.dry_run = cfg.dry_run;
+        report.applied.push("dry_run".to_string());
+        self.scheduler.apply_config(cfg.schedule.clone());
+        self.cfg.schedule = cfg.schedule.clone();
+        report.applied.push("schedule".to_string());
+        self.cfg.notify = cfg.notify.clone();
+        report.applied.push("notify".to_string());
+        self.cfg.post_match_activity = cfg.post_match_activity.clone();
+        report.applied.push("post_match_activity".to_string());
+        self.cfg.my_league = cfg.my_league.clone();
+        report.applied.push("my_league".to_string());
+        self.cfg.ai_ladder = cfg.ai_ladder.clone();
+        report.applied.push("ai_ladder".to_string());
+        self.cfg.weekly = cfg.weekly.clone();
+        report.applied.push("weekly".to_string());
+        self.cfg.learning.collect_suspicious = cfg.learning.collect_suspicious;
+        self.cfg.learning.throttle_seconds = cfg.learning.throttle_seconds;
+        report.applied.push("learning".to_string());
+        self.match_brain
+            .set_min_score(cfg.yolo.classify_score as f32);
+        self.cfg.yolo = cfg.yolo.clone();
+        report.applied.push("yolo.classify_score".to_string());
+        // 不热更新的段：值保持旧的，标 needs_restart。
+        if self.cfg.capture_mode != cfg.capture_mode {
+            report.needs_restart.push("capture_mode".to_string());
+        }
+        if self.cfg.ocr_engine != cfg.ocr_engine {
+            report.needs_restart.push("ocr_engine".to_string());
+        }
+        if self.cfg.hotkey != cfg.hotkey {
+            report.needs_restart.push("hotkey".to_string());
+        }
+        report
+    }
+
     /// 跳过的普通比赛场次。
     #[must_use]
     pub const fn skipped_matches(&self) -> u32 {
@@ -336,12 +700,13 @@ impl BotEngine {
 
     /// 每轮 `run_step` 后由宿主调一次：读当前场景的边信道钩子并应用。
     ///
-    /// 顺序：停机优先（`should_stop` 为真 → `stopped = true`，不再切场景
-    /// 或处理重启）；接力（`take_handoff` 有值 → `set_active` 切场景，
-    /// 找不到 id 则只报 `handoff_unknown`，不崩）；重启请求
-    /// （`take_restart_request` 为真 → 直接回调 `on_restarted(false)`，
-    /// 因为真重启是 Windows 进程操作、v2 尚未接入，绝不假装重启成功；
-    /// 回调作用在发出请求的原场景上，即使本轮同时发生了接力切换）。
+    /// 顺序：接力优先（B2：`take_handoff` 有值且目标存在 → `set_active` 切场景，
+    /// 本轮不触发停机——周活动刷完同时置接力与停机时，接力必须先生效；
+    /// 找不到 id 则只报 `handoff_unknown`，不崩，再落到停机处理）；
+    /// 停机（`should_stop` 为真 → `stopped = true`）；重启请求只消费，
+    /// **不回调** `on_restarted(false)`（B5：真重启尚未接入，假失败回调会烧掉
+    /// OnlyKeyMatches 的熔断额度；回调只在真实重启尝试失败时才应发生，
+    /// 由接线真重启的宿主发）。
     /// 不改 `tick` / `run_step` 的既有派发顺序。
     #[must_use]
     pub fn poll_side_channels(&mut self) -> SideChannelOutcome {
@@ -353,31 +718,169 @@ impl BotEngine {
         let stop = self.scenarios[i].should_stop();
         let handoff = self.scenarios[i].take_handoff();
         let restart = self.scenarios[i].take_restart_request();
-        if stop {
-            self.stopped = true;
-            out.stop_requested = true;
-            return out;
-        }
         if let Some(target) = handoff {
             if self.set_active(&target) {
                 out.handoff_switched = Some(target);
-            } else {
-                out.handoff_unknown = Some(target);
+                // 接力成功：停机信号属于旧场景，本轮丢弃；重启请求照常消费。
+                if restart {
+                    out.restart_requested = true;
+                }
+                return out;
             }
+            out.handoff_unknown = Some(target);
+        }
+        if stop {
+            self.stopped = true;
+            out.stop_requested = true;
+            if restart {
+                out.restart_requested = true;
+            }
+            return out;
         }
         if restart {
+            self.restart_request_pending = true;
             out.restart_requested = true;
-            self.scenarios[i].on_restarted(false);
         }
         out
     }
 
+    // ---- 比赛会话跟踪（B3，C# `MatchSessionTracker` 最小移植）----
+
+    /// 当前是否在比赛中（会话跟踪器口径，测试与诊断用）。
+    #[must_use]
+    pub fn match_active(&self) -> bool {
+        self.match_active
+    }
+
+    /// MatchBrain 当前连续同界面帧数（测试与诊断用）。
+    #[must_use]
+    pub fn match_brain_screen_streak(&self) -> u32 {
+        self.match_brain.screen_streak()
+    }
+
+    /// 测试/诊断钩子：把当前比赛会话的开始与最后见比赛画面的时刻拨到
+    /// `secs_ago` 秒前（模拟一场已打了一段时间的比赛；无会话时新建一个）。
+    pub fn force_match_started_secs_ago(&mut self, secs_ago: u64) {
+        let at = Instant::now()
+            .checked_sub(Duration::from_secs(secs_ago))
+            .unwrap_or_else(Instant::now);
+        self.match_active = true;
+        self.match_started_at = Some(at);
+        self.match_last_in_match_at = Some(at);
+    }
+
+    /// 清掉比赛会话的全部状态（复位/切场景时调）。
+    fn reset_match_session(&mut self) {
+        self.match_active = false;
+        self.match_started_at = None;
+        self.match_last_in_match_at = None;
+        self.match_saw_key = false;
+        self.match_need_menu = false;
+        self.match_need_menu_since = None;
+        self.match_last_end_at = None;
+    }
+
+    /// 每轮观察一次当前界面，维护比赛会话（C# `MatchSessionTracker.Observe`
+    /// 的语义，见各分支注释）：首次 InMatch = 开赛，但受「须先见菜单」门
+    /// （关场后 5 分钟内没回菜单不开新场）与 90s 重开冷却约束——结算链里的
+    /// 比赛帧不会反复计数；FullTime（权威）/ 回到菜单（可信，需本场已打
+    /// ≥60s 防进球 CG 误判）= 一场结束：记账 + 调当前场景的
+    /// `on_match_ended`；连续 5 分钟无比赛特征 = 超时收尾：只关会话，
+    /// **不计场次**、不调 `on_match_ended`（C# `EndedTrusted=false` 同款）。
+    ///
+    /// 剩余缺口（见汇报）：未移植 `MatchPlay` 的开赛日志/微信动态推送与
+    /// `MarkAtMenu` 的场景主页回调（天梯组别主页按 `is_home` 计入菜单关场，
+    /// C# 里它传 `isHome:false`）；超时收尾不区分“卡住”与“画面判定丢了”。
+    fn observe_match_session(&mut self, page: PageKind, obs: &Observation) {
+        let now = Instant::now();
+        // G16：TitleGrace 的流程记忆时刻（FullTime → 90s 档；LeaguePage → 3 分钟记忆）。
+        if page == PageKind::FullTime {
+            self.last_fulltime_at = Some(now);
+        }
+        if page == PageKind::LeaguePage {
+            self.last_league_at = Some(now);
+        }
+        if page == PageKind::KeyMatchDialog
+            || obs.contains_joined("关键比赛")
+            || obs.contains_joined("重要比赛")
+        {
+            self.match_saw_key = true;
+        }
+        // 真主页才算“回到菜单”：开场过渡帧的 LeaguePage（无前往比赛）不关场。
+        let is_home = page == PageKind::LeaguePage
+            && (obs.contains_joined("前往比赛") || obs.contains_joined("下个赛季"));
+        let at_menu = matches!(page, PageKind::MatchHub | PageKind::MainMenu) || is_home;
+        if at_menu {
+            self.match_need_menu = false;
+        }
+        if page == PageKind::InMatch {
+            if !self.match_active {
+                if self.match_need_menu {
+                    if let Some(since) = self.match_need_menu_since {
+                        if now.duration_since(since) < MATCH_MENU_GATE_MAX_WAIT {
+                            return;
+                        }
+                    }
+                }
+                if let Some(last_end) = self.match_last_end_at {
+                    if now.duration_since(last_end) < MATCH_RESTART_COOLDOWN {
+                        return;
+                    }
+                }
+                self.match_active = true;
+                self.match_started_at = Some(now);
+                if let Some(i) = self.active {
+                    self.scenarios[i].on_match_started();
+                }
+            }
+            self.match_last_in_match_at = Some(now);
+            return;
+        }
+        if !self.match_active {
+            return;
+        }
+        let match_over = page == PageKind::FullTime;
+        let mut back_to_menus = at_menu;
+        let timed_out = self
+            .match_last_in_match_at
+            .is_some_and(|t| now.duration_since(t) >= MATCH_NO_FEATURE_TIMEOUT);
+        if back_to_menus && !timed_out {
+            if let Some(started) = self.match_started_at {
+                if now.duration_since(started) < MATCH_MENU_CLOSE_MIN_DURATION {
+                    back_to_menus = false;
+                }
+            }
+        }
+        if !(match_over || back_to_menus || timed_out) {
+            return;
+        }
+        let trusted = match_over || back_to_menus;
+        let was_key = self.match_saw_key;
+        self.match_active = false;
+        self.match_need_menu = true;
+        self.match_need_menu_since = Some(now);
+        self.match_last_end_at = Some(now);
+        self.match_started_at = None;
+        self.match_saw_key = false;
+        if !trusted {
+            return;
+        }
+        self.note_match_done(was_key);
+        if let Some(i) = self.active {
+            let cfg = self.cfg.clone();
+            self.scenarios[i].on_match_ended(&cfg);
+        }
+    }
+
     // ---- 纯决策：派发 ----
 
-    /// 一轮决策：按「弹窗 > 场景 > MatchBrain > IdleTap」派发。
+    /// 一轮决策：按「弹窗（专属页除外）> 场景 > MatchBrain > IdleTap」派发。
     /// 纯函数（不碰手柄、不做 I/O），便于离线单测。
+    /// 每轮先做比赛会话观察（B3）：终场记账不依赖派发走到哪一支。
     pub fn tick(&mut self, obs: &Observation) -> BotAction {
         if self.stopped {
+            // G12：停止时每日统计 end_session 落盘（幂等：无会话时只刷盘）。
+            self.end_daily_session();
             return BotAction::Nothing;
         }
         if self.paused {
@@ -391,6 +894,23 @@ impl BotEngine {
         // 黑帧门控：捕获全黑时不识别不按键（单帧黑只是过场闪黑）。
         if obs.mostly_black {
             self.black_streak += 1;
+            // 契约 4 ParkedBlindWatch：连续 3 帧全黑且每次观察间隔 ≥1s
+            // → 置恢复请求（宿主消费后恢复游戏窗口）；200ms 常态节拍下
+            // 间隔 <1s，计数恒为 1，不会误触发。
+            let now = Instant::now();
+            let gap_ok = self
+                .park_last_seen_at
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1));
+            self.park_last_seen_at = Some(now);
+            if gap_ok {
+                self.park_blind_count += 1;
+            } else {
+                self.park_blind_count = 1;
+            }
+            if self.park_blind_count >= 3 {
+                self.park_restore_requested = true;
+                self.park_blind_count = 0;
+            }
             return if self.black_streak >= BLACK_STREAK_SUSTAINED {
                 BotAction::Wait(1000)
             } else {
@@ -398,37 +918,157 @@ impl BotEngine {
             };
         }
         self.black_streak = 0;
+        self.park_blind_count = 0;
+        self.park_last_seen_at = None;
+
+        // G08：自家窗口遮挡游戏画面时整帧丢弃，本拍什么都不做。
+        if looks_like_own_gui(obs) {
+            return BotAction::Nothing;
+        }
+
+        // 比赛会话跟踪：开赛/终场/超时判定 + 场次记账（B3），与派发无关。
+        // G01：分类走带探针的入口。
+        let page = self.match_brain.classify_with_probes(obs, &obs.probes);
+        self.observe_match_session(page, obs);
+
+        // G15①：比赛中满级提示（OCR 含“满级”+ 60s 节流 → maxed_count）。
+        if page == PageKind::InMatch && obs.contains_joined("满级") {
+            let now = Instant::now();
+            if self
+                .last_maxed_at
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(60))
+            {
+                self.maxed_count += 1;
+                self.last_maxed_at = Some(now);
+            }
+        }
+
+        // G10① 输入活性探针：同一屏文字 45s 一字不差且期间按过 ≥3 次键 →
+        // 停机（`InputNotResponding`）。水印页/球场页（InMatch，时钟一直在变）
+        // 与 DryRun 跳过；指纹短于 12 字不判（C# `MinSignatureChars`）。
+        if !self.cfg.dry_run && page != PageKind::InMatch {
+            let fp = crate::ocr_norm::normalize_text(&obs.joined_text());
+            if fp.chars().count() >= 12 {
+                if fp == self.liveness_text {
+                    if let Some(since) = self.liveness_since {
+                        if since.elapsed() >= Duration::from_secs(45) && self.liveness_actions >= 3
+                        {
+                            self.input_not_responding = true;
+                            self.stopped = true;
+                            return BotAction::Nothing;
+                        }
+                    }
+                } else {
+                    self.liveness_text = fp;
+                    self.liveness_since = Some(Instant::now());
+                    self.liveness_actions = 0;
+                }
+            }
+        }
+
+        // G12：每日统计每拍 observe（5s gap 去重、会话基线与 C# 同口径；
+        // 30s 刷盘由 `DailyStatsStore::observe` 内部到期触发）。
+        if self.daily_stats.is_some() {
+            let now = SystemTime::now();
+            let session_start = *self.stats_session_start.get_or_insert(now);
+            let mode = self
+                .active
+                .map(|i| self.scenarios[i].id())
+                .unwrap_or("")
+                .to_string();
+            if let Some(store) = self.daily_stats.as_mut() {
+                store.observe(
+                    now,
+                    Some(session_start),
+                    self.matches_done as i32,
+                    self.key_matches as i32,
+                    self.maxed_count as i32,
+                    &mode,
+                );
+                if self
+                    .stats_last_flush_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+                {
+                    store.flush(now);
+                    self.stats_last_flush_at = Some(Instant::now());
+                }
+            }
+        }
+
+        // G16：标题画面宽限（引擎/共享层统一逻辑）：3 分钟内见过比赛流程
+        // 才等（30s 档；赛后链 FullTime 2 分钟内 90s 档），无近期流程立即按 X。
+        if page == PageKind::TitleScreen {
+            let recent_flow = self.match_brain.in_match_recently()
+                || self
+                    .last_league_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(180));
+            let post_match = self
+                .last_fulltime_at
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(120));
+            if self.title_grace.should_wait(recent_flow, post_match) {
+                return BotAction::Wait(2000);
+            }
+        }
 
         // 掉线重连弹窗（系统级，盖在任何界面上）：引擎层统一拦截。
-        let (verdict, _text_evidence) = self.reconnect_watch.observe(obs);
+        // G14：版式兜底（`dialog_panel_on_black`）连成 2 轮才 Act。
+        let (verdict, _text_evidence) = self.reconnect_watch.observe_with_probes(obs, &obs.probes);
         match verdict {
             ReconnectVerdict::Act => return self.popup.decide_reconnect(obs),
             ReconnectVerdict::Pending => return BotAction::Wait(RECONNECT_PENDING_WAIT_MS),
             ReconnectVerdict::None => {}
         }
 
-        // ① 弹窗优先。
-        let popup_action = self.popup.decide(obs);
-        if popup_action != BotAction::Nothing {
-            return popup_action;
+        // ① 弹窗优先，但三类专属页除外（B6）：关键比赛弹窗 / 暂停菜单 /
+        // 购买确认由场景/MatchBrain 的专属处理接管——PopupBrain 的单枚 OK
+        // 直接 Confirm 会抢掉 MatchBrain 的 Up+Confirm（关键比赛唯一关法）。
+        let popup_excluded = matches!(
+            page,
+            PageKind::KeyMatchDialog | PageKind::MatchPause | PageKind::PurchaseDialog
+        );
+        if !popup_excluded {
+            let popup_action = self.popup.decide(obs);
+            if popup_action != BotAction::Nothing {
+                return popup_action;
+            }
         }
 
         // ② 当前场景。
         if let Some(i) = self.active {
             let action = self.scenarios[i].step(obs, &self.cfg);
             if action != BotAction::Nothing {
+                // G16：非 X 动作清标题宽限计时。
+                if !matches!(action.inner(), BotAction::PressX) {
+                    self.title_grace.clear();
+                }
                 return action;
             }
         }
 
-        // ③ 共享决策大脑。
-        let match_action = self.match_brain.decide(obs);
+        // ③ 共享决策大脑：先按场景的跳过封锁同步 allow_match_skip（B4：
+        // C# 每轮传 `allowMatchSkip: !_skipBlockedThisMatch`）。
+        if let Some(i) = self.active {
+            let blocked = self.scenarios[i].match_skip_blocked();
+            self.match_brain.set_allow_match_skip(!blocked);
+        }
+        let match_action = self.match_brain.decide_with_probes(obs, &obs.probes);
         if match_action != BotAction::Nothing {
+            // MatchBrain 在暂停菜单回了 Back = 本场确认无法跳过，记到场景上（B4）。
+            // G03：Back 可能包在 `WaitAfter` 里，用 `is_back()` 递归判。
+            if page == PageKind::MatchPause && match_action.is_back() {
+                if let Some(i) = self.active {
+                    self.scenarios[i].note_match_pause_back();
+                }
+            }
+            // G16：非 X 动作清标题宽限计时。
+            if !matches!(match_action.inner(), BotAction::PressX) {
+                self.title_grace.clear();
+            }
             return match_action;
         }
 
         // ④ 比赛内无事 → 空闲轻点；其它 → 什么都不做。
-        if self.match_brain.classify(obs) == PageKind::InMatch {
+        if page == PageKind::InMatch {
             BotAction::IdleTap
         } else {
             BotAction::Nothing
@@ -437,45 +1077,153 @@ impl BotEngine {
 
     // ---- 执行：BotAction → PadState ----
 
-    /// 纯映射：动作 → 手柄状态（测试用；`Wait` / `IdleTap` / `Nothing`
-    /// 不按键，返回中性状态）。
+    /// 纯映射：动作 → 手柄状态（测试用；`Wait` / `Nothing` 不按键，
+    /// 返回中性状态；`IdleTap` 在 [`BotEngine::execute`] 里按节流另行处理，
+    /// 这里同样映射为中性——映射本身不决定按不按 A）。
     #[must_use]
     pub fn action_to_pad_state(action: BotAction) -> PadState {
-        let button = match action {
-            BotAction::Confirm => buttons::A,
-            BotAction::Back => buttons::B,
-            BotAction::DpadUp => buttons::DPAD_UP,
-            BotAction::DpadDown => buttons::DPAD_DOWN,
-            BotAction::DpadLeft => buttons::DPAD_LEFT,
-            BotAction::DpadRight => buttons::DPAD_RIGHT,
-            BotAction::PressX => buttons::X,
-            BotAction::PressY => buttons::Y,
-            BotAction::Start => buttons::START,
-            BotAction::Wait(_) | BotAction::IdleTap | BotAction::Nothing => 0,
+        // G03：`WaitAfter` 映射内层按键；G17：RsFlick 是右摇杆拨动（无按键）。
+        match action {
+            BotAction::WaitAfter(inner, _) => Self::action_to_pad_state(*inner),
+            BotAction::RsFlickLeft => PadState {
+                thumb_rx: i16::MIN,
+                ..PadState::neutral()
+            },
+            BotAction::RsFlickRight => PadState {
+                thumb_rx: i16::MAX,
+                ..PadState::neutral()
+            },
+            _ => {
+                let button = match action {
+                    BotAction::Confirm => buttons::A,
+                    BotAction::Back => buttons::B,
+                    BotAction::DpadUp => buttons::DPAD_UP,
+                    BotAction::DpadDown => buttons::DPAD_DOWN,
+                    BotAction::DpadLeft => buttons::DPAD_LEFT,
+                    BotAction::DpadRight => buttons::DPAD_RIGHT,
+                    BotAction::PressX => buttons::X,
+                    BotAction::PressY => buttons::Y,
+                    BotAction::Start => buttons::START,
+                    BotAction::Wait(_) | BotAction::IdleTap | BotAction::Nothing => 0,
+                    BotAction::WaitAfter(_, _)
+                    | BotAction::RsFlickLeft
+                    | BotAction::RsFlickRight => {
+                        unreachable!("已在上方分支处理")
+                    }
+                };
+                PadState::neutral().with_button(button)
+            }
+        }
+    }
+
+    /// 本动作的按住时长（G03 + G18）：方向键走 `dpad_hold_ms`（默认 140ms，
+    /// C# `DpadRepeat` 口径），其余按键走 `tap_hold_ms`；拟人节奏开启时
+    /// 叠加对数正态抖动（上限 `human_jitter_ms`，默认 200ms）。
+    fn press_hold_ms(&mut self, action: &BotAction) -> u64 {
+        let base = match action.inner() {
+            BotAction::DpadUp
+            | BotAction::DpadDown
+            | BotAction::DpadLeft
+            | BotAction::DpadRight => self.cfg.timing.dpad_hold_ms.max(0) as u64,
+            BotAction::RsFlickLeft | BotAction::RsFlickRight => 160,
+            _ => self.cfg.timing.tap_hold_ms.max(0) as u64,
         };
-        PadState::neutral().with_button(button)
+        self.jitter_ms(base)
+    }
+
+    /// 按键间隔（G18）：拟人节奏开启时叠加抖动，关闭时固定间隔。
+    /// RsFlick 的间隔固定 200ms（C# `FlickRightStickAsync` 口径）。
+    fn press_gap_ms(&mut self, action: &BotAction) -> u64 {
+        let base = match action.inner() {
+            BotAction::RsFlickLeft | BotAction::RsFlickRight => 200,
+            _ => self.cfg.timing.tap_gap_ms.max(0) as u64,
+        };
+        self.jitter_ms(base)
+    }
+
+    /// G18：一次抖动采样。`human_pacing_enabled=false` 时返回原值（固定间隔）；
+    /// 开启时按 `HumanPacer` 对数正态采样（上限 `human_jitter_ms`）。
+    fn jitter_ms(&mut self, base: u64) -> u64 {
+        if !self.cfg.timing.human_pacing_enabled {
+            return base;
+        }
+        let cap = self.cfg.timing.human_jitter_ms.max(0) as u64;
+        self.pacer.sample(base as i64, 40, cap.max(base) as i64)
     }
 
     /// 执行一个动作：按键类先发布按压态（并刷一次心跳），按
-    /// `tap_hold_ms` 后松手，再等 `tap_gap_ms`；`Wait(ms)` 只等不等按；
-    /// `IdleTap` / `Nothing` 只发一次中性状态防残留半按。
+    /// `tap_hold_ms` 后松手，再等 `tap_gap_ms`；`Wait(ms)` 先发一次中性状态
+    /// 并刷一次心跳再等；`IdleTap` 按挂机节奏节流按 A（B1：未到随机间隔
+    /// `idle_tap_min_ms`~`idle_tap_max_ms` 只发中性状态 + 心跳，不按键，
+    /// 保持 200ms 循环响应性与快速停机）；`Nothing` 只发一次中性状态
+    /// 防残留半按（B12：停机路径 `tick` 返 `Nothing` 时同样走这里）。
+    /// 长等待都可被 [`BotEngine::set_stop_flag`] 的信号中断，中断时先发
+    /// 中性状态再返回，不留半按。
     pub fn execute(&mut self, action: BotAction, pad: &mut PadWriter) {
+        // G19：DryRun 拦截全部手柄输出并记日志，同时跳过活性探针计数。
+        if self.cfg.dry_run {
+            eprintln!("[DryRun] 本应按 {action:?}");
+            pad.publish(&PadState::neutral());
+            pad.heartbeat(now_ms());
+            return;
+        }
+        // G10①：按键计入活性探针（同屏文字不变期间的按键数；
+        // `WaitAfter` 由内层按键计一次，不重复计）。
         match action {
             BotAction::Wait(ms) => {
-                std::thread::sleep(Duration::from_millis(ms));
-            }
-            BotAction::IdleTap | BotAction::Nothing => {
                 pad.publish(&PadState::neutral());
                 pad.heartbeat(now_ms());
+                self.sleep_interruptible(ms);
+            }
+            BotAction::IdleTap => {
+                let due = match self.last_idle_tap_at {
+                    None => true,
+                    Some(t) => t.elapsed().as_millis() as u64 >= self.idle_tap_next_interval_ms,
+                };
+                if !due {
+                    pad.publish(&PadState::neutral());
+                    pad.heartbeat(now_ms());
+                    return;
+                }
+                self.liveness_actions += 1;
+                pad.publish(&Self::action_to_pad_state(BotAction::Confirm));
+                pad.heartbeat(now_ms());
+                let hold = self.jitter_ms(self.cfg.timing.tap_hold_ms.max(0) as u64);
+                let interrupted = self.sleep_interruptible(hold);
+                pad.publish(&PadState::neutral());
+                if interrupted {
+                    pad.heartbeat(now_ms());
+                    return;
+                }
+                let gap = self.jitter_ms(self.cfg.timing.tap_gap_ms.max(0) as u64);
+                self.sleep_interruptible(gap);
+                pad.heartbeat(now_ms());
+                self.last_idle_tap_at = Some(Instant::now());
+                self.idle_tap_next_interval_ms = self.next_idle_tap_interval_ms();
+            }
+            BotAction::Nothing => {
+                pad.publish(&PadState::neutral());
+                pad.heartbeat(now_ms());
+            }
+            // G03：按键 + 等待（等待可被 stop_flag 中断，切 ≤50ms 片）。
+            BotAction::WaitAfter(inner, wait_ms) => {
+                let inner_action = (*inner).clone();
+                self.execute(inner_action, pad);
+                self.sleep_interruptible(wait_ms);
             }
             _ => {
-                pad.publish(&Self::action_to_pad_state(action));
+                self.liveness_actions += 1;
+                pad.publish(&Self::action_to_pad_state(action.clone()));
                 pad.heartbeat(now_ms());
-                let hold = self.cfg.timing.tap_hold_ms.max(0) as u64;
-                std::thread::sleep(Duration::from_millis(hold));
+                let hold = self.press_hold_ms(&action);
+                let interrupted = self.sleep_interruptible(hold);
                 pad.publish(&PadState::neutral());
-                let gap = self.cfg.timing.tap_gap_ms.max(0) as u64;
-                std::thread::sleep(Duration::from_millis(gap));
+                if interrupted {
+                    pad.heartbeat(now_ms());
+                    return;
+                }
+                let gap = self.press_gap_ms(&action);
+                self.sleep_interruptible(gap);
             }
         }
     }
@@ -511,21 +1259,42 @@ impl BotEngine {
         })
     }
 
-    /// 从模型目录装配视觉管线（YOLO + PP-OCR）。
+    /// 从模型目录装配视觉管线（YOLO + PP-OCR），用默认视觉选项
+    ///（det_limit 0→960、行重读关闭，与 C# 默认一致）。
     ///
     /// # Errors
     /// - 模型目录缺文件或 ONNX 会话建不出时返回 `VisionMissing`。
     pub fn load_vision(models_dir: &Path, ep_name: &str) -> Result<Vision, EngineError> {
+        Self::load_vision_with_options(models_dir, ep_name, VisionOptions::default())
+    }
+
+    /// 从模型目录装配视觉管线（YOLO + PP-OCR），视觉选项由调用方
+    /// 从 `AppConfig.ocr_perf` 传入（C12 接线：det_limit / line_reread）。
+    ///
+    /// # Errors
+    /// - 模型目录缺文件或 ONNX 会话建不出时返回 `VisionMissing`。
+    pub fn load_vision_with_options(
+        models_dir: &Path,
+        ep_name: &str,
+        options: VisionOptions,
+    ) -> Result<Vision, EngineError> {
         let ep: Ep = resolve_ep(ep_name);
-        Vision::from_models_dir(models_dir, ep).map_err(|e| {
+        Vision::from_models_dir(models_dir, ep, options).map_err(|e| {
             EngineError::VisionMissing(format!("模型目录 {} 装配失败：{e}", models_dir.display()))
         })
     }
 
     /// 对一帧做感知：OCR（按 `ocr_interval_ms` 节流，间隔内复用上次词块）
-    /// + YOLO 检测，拼成 [`Observation`]。
+    /// + YOLO 检测 + 像素探针，拼成 [`Observation`]。
     ///
     /// YOLO 模型缺失时只跑 OCR（检测为空），与 C#「YOLO 缺失不阻塞启动」一致。
+    /// G02：OCR 词块先走词典纠错（`Word.score` 在 [0,1] 区间内才按 0.85
+    /// 阈值纠错——v2-vision 的 score 是原始 logit 均值，不在区间内时
+    /// 不纠，只归一化匹配用文本；纠错只改匹配用文本，不改原始词显示/日志——
+    /// 这里纠错直接写回 `words` 文本，因为 `Observation` 的词文本本身就是
+    /// 匹配用文本，日志层另有原始帧可查）；
+    /// G01：每帧从 BGRA 算像素探针（2px 步进，1280×720 全量约 40 万次
+    /// 像素访问，Rust 下单帧 <5ms）+ 磁贴焦点格 + 弹窗按钮亮度/青蓝。
     ///
     /// # Errors
     /// - OCR 引擎缺失且无可复用的上次结果时返回 `Inference`；
@@ -544,6 +1313,7 @@ impl BotEngine {
             match vision.recognize(&frame.as_bgra()) {
                 Ok(words) => {
                     self.last_ocr_at = Some(Instant::now());
+                    let words = Self::correct_words(words);
                     self.last_words = words.clone();
                     words
                 }
@@ -572,17 +1342,45 @@ impl BotEngine {
                 }
             }
         };
-        Ok(Observation {
+        // G01：像素探针（2px 步进）+ 磁贴焦点格 + 弹窗按钮探针。
+        let probes = compute_screen_probes(frame, &words);
+        let focused_hub_slot = find_focused_slot(frame);
+        let mut obs = Observation {
             words,
             detects,
             mostly_black: frame.mostly_black(),
             width: frame.w,
             height: frame.h,
-        })
+            probes,
+            focused_hub_slot,
+            popup_buttons: Vec::new(),
+        };
+        obs.popup_buttons = PopupBrain::find_buttons_with_frame(&obs, frame);
+        Ok(obs)
     }
 
-    /// 跑一轮完整节拍：取帧（200ms 超时）→ 感知 → 决策 → 执行。
+    /// G02：OCR 词块的词典纠错（`OcrLexiconCorrector`）。
+    /// `Word.score` 只有落在 [0,1] 区间内才按 0.85 阈值纠错（v2-vision
+    /// 的 score 是原始 logit 均值，区间外不纠）；归一（繁→简）只用于
+    /// 匹配，不在这里改词文本——纠错只改确实误读的词。
+    fn correct_words(words: Vec<Word>) -> Vec<Word> {
+        words
+            .into_iter()
+            .map(|mut w| {
+                let s = f64::from(w.score);
+                if (0.0..=1.0).contains(&s) {
+                    w.text = crate::ocr_norm::correct_raw(&w.text, s);
+                }
+                w
+            })
+            .collect()
+    }
+
+    /// 跑一轮完整节拍：作息门控 → 取帧（200ms 超时）→ 感知 → 决策 → 执行。
     /// 无新帧时返回 [`BotAction::Nothing`]（只刷心跳，不按键）。
+    /// G13：非活跃时段只发中性状态 + 慢轮询 2500ms，不捕获、不决策。
+    /// G32：异常计数 + 指数退避（1s→8s，10 次升级触发 failure-dump 信号）；
+    /// PerfTrace 每 60s 打一条分段耗时日志（`eprintln!`，引擎无 logger）。
     ///
     /// # Errors
     /// - 捕获 I/O 错误或推理失败时返回 `EngineError`，调用方按退避处理。
@@ -592,14 +1390,78 @@ impl BotEngine {
         vision: &mut Vision,
         pad: &mut PadWriter,
     ) -> Result<BotAction, EngineError> {
+        // G13：作息调度门控（非活跃时中性状态 + 慢轮询 2500ms）。
+        if !self.scheduler.should_run_now() {
+            pad.publish(&PadState::neutral());
+            pad.heartbeat(now_ms());
+            self.sleep_interruptible(2500);
+            return Ok(BotAction::Nothing);
+        }
+        let t0 = Instant::now();
+        let result = self.run_step_inner(capturer, vision, pad);
+        let total = t0.elapsed();
+        match &result {
+            Ok(_) => {
+                self.consecutive_errors = 0;
+            }
+            Err(_) => {
+                // G32：异常计数 + 指数退避 1s→8s；10 次升级触发 failure-dump。
+                self.consecutive_errors += 1;
+                if self.consecutive_errors >= 10 {
+                    self.failure_dump_requested = true;
+                }
+                let backoff_ms = 1000u64 << (self.consecutive_errors - 1).min(3);
+                self.sleep_interruptible(backoff_ms);
+            }
+        }
+        // G32：PerfTrace 每 60s 一条（总耗时；分段耗时见 `run_step_inner` 内计时）。
+        if self
+            .perf_last_log_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+        {
+            self.perf_last_log_at = Some(Instant::now());
+            eprintln!(
+                "[PerfTrace] run_step 总耗时 {}ms（连续异常 {} 次）",
+                total.as_millis(),
+                self.consecutive_errors
+            );
+        }
+        result
+    }
+
+    /// `run_step` 的内层（取帧 → 感知 → 决策 → 执行），带分段计时。
+    fn run_step_inner(
+        &mut self,
+        capturer: &mut dyn Capturer,
+        vision: &mut Vision,
+        pad: &mut PadWriter,
+    ) -> Result<BotAction, EngineError> {
+        let t_cap = Instant::now();
         let frame = capturer.next_frame(CAPTURE_TIMEOUT_MS)?;
+        let cap_ms = t_cap.elapsed().as_millis();
         let Some(frame) = frame else {
+            // 无新帧：只发中性状态 + 心跳，不按键（B12：无残留半按）。
+            pad.publish(&PadState::neutral());
             pad.heartbeat(now_ms());
             return Ok(BotAction::Nothing);
         };
+        let t_obs = Instant::now();
         let obs = self.observe(&frame, vision)?;
+        let obs_ms = t_obs.elapsed().as_millis();
+        let t_tick = Instant::now();
         let action = self.tick(&obs);
-        self.execute(action, pad);
+        let tick_ms = t_tick.elapsed().as_millis();
+        let t_exec = Instant::now();
+        self.execute(action.clone(), pad);
+        let exec_ms = t_exec.elapsed().as_millis();
+        if self
+            .perf_last_log_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+        {
+            eprintln!(
+                "[PerfTrace] 捕获 {cap_ms}ms / 感知 {obs_ms}ms / 决策 {tick_ms}ms / 执行 {exec_ms}ms"
+            );
+        }
         Ok(action)
     }
 }

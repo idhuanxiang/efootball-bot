@@ -24,10 +24,10 @@
 //!   （无特征 `LeaguePage`），仍按主页流程盲归位开赛；
 //! - 比赛内挂机节奏与场次记账只走引擎：比赛中只返回 `IdleTap`。
 
-use std::time::{Duration, Instant};
-
 use v2_core::AppConfig;
 
+use crate::home_guide::ReturnToHomeGuide;
+use crate::post_match::PostMatchActivityController;
 use crate::scenarios::{
     classify_menu, cx, cy, has_ok_button, norm, word_contains, MenuScreen, Seq,
 };
@@ -170,7 +170,12 @@ pub struct AiLadderScenario {
     last_screen: MenuScreen,
     last_al: AlScreen,
     streak: i32,
-    title_since: Option<Instant>,
+    /// 赛后活动任务页状态机（G06：step 开头优先拦截）。
+    pm: PostMatchActivityController,
+    /// 启动引导（G07：停在别的模块页时 B 收敛回主菜单/比赛页）。
+    guide: ReturnToHomeGuide,
+    /// 待发动作队列创建时的界面（B8 守卫：排空期间分类变了就清队列交回决策）。
+    seq_screen: Option<(AlScreen, MenuScreen)>,
 }
 
 impl AiLadderScenario {
@@ -193,7 +198,9 @@ impl AiLadderScenario {
             last_screen: MenuScreen::Unknown,
             last_al: AlScreen::None,
             streak: 0,
-            title_since: None,
+            pm: PostMatchActivityController::new(),
+            guide: ReturnToHomeGuide::new(),
+            seq_screen: None,
         }
     }
 
@@ -247,7 +254,7 @@ impl AiLadderScenario {
         self.hub_round = 0;
         self.hub_next_slot = None;
         self.set_phase(AlPhase::Home);
-        self.seq.next().unwrap_or(BotAction::Confirm)
+        self.seq.next().unwrap_or(BotAction::Nothing)
     }
 
     /// Flow 阶段（C# `HandleAlAsync` 的 `AlPhase.Flow` 分支）。
@@ -302,7 +309,7 @@ impl AiLadderScenario {
                 self.seq.push_n(BotAction::DpadDown, 2);
                 self.seq.push_n(BotAction::DpadLeft, 6);
                 self.seq.push(BotAction::Confirm);
-                Some(self.seq.next().unwrap_or(BotAction::Confirm))
+                Some(self.seq.next().unwrap_or(BotAction::Nothing))
             }
             MenuScreen::MatchHub => {
                 if self.streak >= 20 && (self.streak - 20) % 5 == 0 {
@@ -469,10 +476,19 @@ impl Scenario for AiLadderScenario {
         Self::check_match_stop(self, matches_done, cfg)
     }
 
+    // G23：Notifier 事件源——组别/评分从本场景状态回填，有就填，
+    // 没有填空串/0，不编造。
+    fn division(&self) -> String {
+        self.last_division
+            .map(|d| format!("Division {d}"))
+            .unwrap_or_default()
+    }
+
+    fn rating(&self) -> u32 {
+        self.last_rating.map(|r| r.max(0) as u32).unwrap_or(0)
+    }
+
     fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
-        if let Some(a) = self.seq.next() {
-            return a;
-        }
         let al = classify_ai_ladder(obs);
         // 周活动残留页特征（Flow 扫格误入时 B 退回用）。
         let wk_home_words = (obs.contains_joined("对阵AI") || obs.contains_joined("对阵玩家"))
@@ -486,6 +502,53 @@ impl Scenario for AiLadderScenario {
         } else {
             MenuScreen::Unknown
         };
+        // G06：赛后活动任务页优先拦截（与 C# `RunOnce` 开头同位置）。
+        if let Some(a) = self
+            .pm
+            .step(obs, cfg.post_match_activity.auto_advance_weekly_tasks)
+        {
+            return a;
+        }
+        // G07：启动引导——停在别的模块页时 B 收敛回主菜单/比赛页；
+        // 共用比赛流程界面立即放行（`wk_home_words` 是已算好的周活动残留证据）。
+        // 注意：`LeagueSquadPage` 不在共用比赛流程里——它是联赛模块的站位页，
+        // 对本场景是“其他模块残留页”，必须进引导（C# `IsSharedMatchFlow` 含它
+        // 是因为联赛模块的换人巡逻用它；联赛模块那边它是本模块页，本就跳过）。
+        let shared_flow = matches!(
+            ml,
+            MenuScreen::MatchStartPage
+                | MenuScreen::InMatch
+                | MenuScreen::FullTime
+                | MenuScreen::DifficultyPage
+                | MenuScreen::HasConfirm
+                | MenuScreen::KeyMatchDialog
+        );
+        if let Some(a) = self.guide.step(
+            ml == MenuScreen::MainMenu,
+            al != AlScreen::None,
+            wk_home_words
+                || ml == MenuScreen::LeagueSquadPage
+                || obs.contains_joined("整体实力")
+                || obs.contains_joined("我的联赛物品")
+                || obs.contains_joined("种马"),
+            ml == MenuScreen::MatchHub,
+            shared_flow,
+        ) {
+            return a;
+        }
+        // 待发动作队列先排空，但每拍核对分类（B8）：排队期间界面变了
+        // （如已按 A 离开当前页），剩下的键不再属于当前界面，清掉交回决策。
+        if !self.seq.is_empty() {
+            if let Some(prev) = self.seq_screen {
+                if prev != (al, ml) {
+                    self.seq.clear();
+                }
+            }
+            if let Some(a) = self.seq.next() {
+                return a;
+            }
+        }
+        self.seq_screen = Some((al, ml));
         let screen_name = (al, ml);
         if screen_name == (self.last_al, self.last_screen) {
             self.streak += 1;
@@ -504,24 +567,18 @@ impl Scenario for AiLadderScenario {
         }
         // 通用流程（比赛中/终场/弹窗/起始页/标题画面）。
         match ml {
-            MenuScreen::InMatch => BotAction::IdleTap,
-            MenuScreen::FullTime
-            | MenuScreen::HasConfirm
-            | MenuScreen::KeyMatchDialog
-            | MenuScreen::PurchaseDialog => BotAction::Confirm,
+            // B1：比赛中不回 IdleTap，交给 MatchBrain（见 MyLeague 同款注释）。
+            MenuScreen::InMatch => BotAction::Nothing,
+            MenuScreen::FullTime | MenuScreen::HasConfirm => BotAction::Confirm,
+            // B6：关键比赛弹窗与购买确认弹窗交给 MatchBrain 的专属处理
+            //（Up+Confirm），本场景盲按 A 会落在取消上。
+            MenuScreen::KeyMatchDialog | MenuScreen::PurchaseDialog => BotAction::Nothing,
             MenuScreen::MatchStartPage => BotAction::Confirm,
-            MenuScreen::MatchPause => BotAction::Back,
-            MenuScreen::TitleScreen => match self.title_since {
-                None => {
-                    self.title_since = Some(Instant::now());
-                    BotAction::Wait(2000)
-                }
-                Some(since) if since.elapsed() > Duration::from_secs(30) => {
-                    self.title_since = None;
-                    BotAction::PressX
-                }
-                Some(_) => BotAction::Wait(2000),
-            },
+            // G04：暂停菜单不无条件按 B——交还 MatchBrain（见 MyLeague B4）。
+            MenuScreen::MatchPause => BotAction::Nothing,
+            // G16：标题画面宽限改走引擎/共享层统一逻辑（`TitleGrace`）；
+            // 本场景只交还 Nothing。
+            MenuScreen::TitleScreen => BotAction::Nothing,
             _ => BotAction::Wait(1500),
         }
     }

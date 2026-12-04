@@ -1,11 +1,20 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { friendlyInvokeError, getLogs, isTauri } from "../api";
 import type { LogEntry } from "../api";
-import { Card, Muted, PageContainer, SectionTitle } from "../components/ui";
+import {
+  Card,
+  GhostButton,
+  Muted,
+  PageContainer,
+  SectionTitle,
+} from "../components/ui";
 
 /**
  * 日志页：get_logs 轮询（2s），级别过滤 All / Key / Warn（与 C# RuntimeLogFilter
- * 同款三档：Key = 非 Debug，Warn = 警告及以上），自动滚动到底，
+ * 同款三档：Key = 非 Debug，Warn = 警告及以上）。
+ * C4：关键词筛选（150ms 防抖）+ 复制（双击单行复制 / 复制可见日志按钮）
+ * + 清空（仅清界面缓冲，不动文件）+ 上翻暂停跟随 + 回到最新（未读计数）。
+ * “只看异常”与 Warn 档重叠，保留 Warn 档（已定取舍）。
  * 未在 Tauri 内运行时给友好提示，不白屏。
  */
 type LogFilter = "All" | "Key" | "Warn";
@@ -29,18 +38,31 @@ function levelRank(level: string): number {
 
 function levelColor(level: string): string {
   const r = levelRank(level);
-  if (r >= 4) return "#f87171";
-  if (r === 3) return "#fbbf24";
+  if (r >= 4) return "var(--danger)";
+  if (r === 3) return "var(--warn)";
   if (r <= 1) return "var(--text-muted)";
   return "var(--text-primary)";
+}
+
+function entryKey(e: LogEntry, i: number): string {
+  return `${e.ts}|${e.level}|${e.message}|${i}`;
 }
 
 export default function LogsPage() {
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<LogFilter>("All");
-  const [autoScroll, setAutoScroll] = useState(true);
+  const [query, setQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [copyMsg, setCopyMsg] = useState<string | null>(null);
+  // 跟随：默认跟随到底；用户上翻即暂停跟随并累计未读，点“回到最新”恢复。
+  const [follow, setFollow] = useState(true);
+  const [unread, setUnread] = useState(0);
   const listRef = useRef<HTMLDivElement>(null);
+  const lastSeenCountRef = useRef(0);
+  // 清空仅清界面缓冲：记下清空瞬间已有的行 key，之后轮询回来的同一批
+  // 仍隐藏，新到的行正常显示；文件本身不动。
+  const clearedKeysRef = useRef<Set<string>>(new Set());
 
   const load = useCallback(async () => {
     try {
@@ -58,17 +80,88 @@ export default function LogsPage() {
     return () => window.clearInterval(t);
   }, [load]);
 
+  // 关键词筛选 150ms 防抖（与设置搜索同款口径）。
   useEffect(() => {
-    if (autoScroll && listRef.current) {
-      listRef.current.scrollTop = listRef.current.scrollHeight;
-    }
-  }, [logs, autoScroll]);
+    const t = window.setTimeout(() => setDebouncedQuery(query.trim()), 150);
+    return () => window.clearTimeout(t);
+  }, [query]);
 
-  const visible = logs.filter((e) => {
-    if (filter === "All") return true;
-    if (filter === "Key") return levelRank(e.level) >= 2;
-    return levelRank(e.level) >= 3;
-  });
+  const visible = useMemo(() => {
+    const q = debouncedQuery.toLowerCase();
+    return logs
+      .map((e, i) => ({ e, key: entryKey(e, i) }))
+      .filter(({ e, key }) => {
+        if (clearedKeysRef.current.has(key)) return false;
+        if (filter === "Key" && levelRank(e.level) < 2) return false;
+        if (filter === "Warn" && levelRank(e.level) < 3) return false;
+        if (
+          q &&
+          !`${e.ts} ${e.level} ${e.message}`.toLowerCase().includes(q)
+        )
+          return false;
+        return true;
+      });
+  }, [logs, filter, debouncedQuery]);
+
+  // 跟随到底；暂停跟随时累计未读（以可见行数增长计）。
+  useEffect(() => {
+    if (follow) {
+      if (listRef.current) {
+        listRef.current.scrollTop = listRef.current.scrollHeight;
+      }
+      lastSeenCountRef.current = visible.length;
+      setUnread(0);
+    } else {
+      setUnread(Math.max(0, visible.length - lastSeenCountRef.current));
+    }
+  }, [visible, follow]);
+
+  const onScroll = () => {
+    const el = listRef.current;
+    if (!el) return;
+    const nearBottom =
+      el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+    if (nearBottom) {
+      setFollow(true);
+    } else if (follow) {
+      lastSeenCountRef.current = visible.length;
+      setFollow(false);
+    }
+  };
+
+  const goLatest = () => {
+    setFollow(true);
+  };
+
+  const onClear = () => {
+    clearedKeysRef.current = new Set(
+      logs.map((e, i) => entryKey(e, i)),
+    );
+    setCopyMsg("已清空界面缓冲（文件未动）");
+    // 触发一次重算：清空集合本身不是 state，靠 logs 下次轮询刷新；
+    // 立即用一次空跑让 visible 当场变空。
+    setLogs((prev) => [...prev]);
+  };
+
+  const copyText = async (text: string, okMsg: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopyMsg(okMsg);
+    } catch {
+      setCopyMsg("复制失败：浏览器未授予剪贴板权限");
+    }
+  };
+
+  const onCopyVisible = () => {
+    const text = visible
+      .map(({ e }) => `${e.ts} [${e.level}] ${e.message}`)
+      .join("\n");
+    if (!text) {
+      setCopyMsg("暂无可见日志可复制");
+      return;
+    }
+    void copyText(text, `已复制 ${visible.length} 行可见日志`);
+  };
 
   return (
     <PageContainer>
@@ -92,7 +185,7 @@ export default function LogsPage() {
                   type="button"
                   onClick={() => setFilter(f.id)}
                   aria-pressed={active}
-                  className="rounded-lg px-3 py-1.5 text-sm font-medium"
+                  className="rounded-lg px-3 py-2 text-sm font-medium"
                   style={{
                     background: active ? "var(--accent)" : "var(--side-left)",
                     color: active
@@ -105,19 +198,30 @@ export default function LogsPage() {
                 </button>
               );
             })}
-            <label className="flex cursor-pointer items-center gap-1.5 text-sm">
-              <input
-                type="checkbox"
-                checked={autoScroll}
-                onChange={(e) => setAutoScroll(e.target.checked)}
-              />
-              自动滚动到底
-            </label>
+            <GhostButton onClick={onCopyVisible}>复制可见日志</GhostButton>
+            <GhostButton onClick={onClear}>清空</GhostButton>
           </div>
         </div>
 
+        <input
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") setQuery("");
+          }}
+          placeholder="关键词筛选（Esc 清空）"
+          aria-label="关键词筛选"
+          className="mt-3 w-full rounded-lg px-3 py-2 text-sm outline-none"
+          style={{
+            background: "var(--side-left)",
+            color: "var(--text-primary)",
+            border: "1px solid var(--border)",
+          }}
+        />
+
         <div
           ref={listRef}
+          onScroll={onScroll}
           className="mt-4 max-h-[52vh] overflow-y-auto rounded-xl p-3 font-mono text-[13px] leading-6"
           style={{
             background: "var(--side-left)",
@@ -129,8 +233,18 @@ export default function LogsPage() {
               {error ?? "暂无日志"}
             </p>
           ) : (
-            visible.map((e, i) => (
-              <div key={`${e.ts}-${i}`} className="whitespace-pre-wrap break-words">
+            visible.map(({ e, key }) => (
+              <div
+                key={key}
+                className="whitespace-pre-wrap break-words"
+                title="双击复制该行"
+                onDoubleClick={() =>
+                  void copyText(
+                    `${e.ts} [${e.level}] ${e.message}`,
+                    "已复制该行",
+                  )
+                }
+              >
                 <span style={{ color: "var(--text-muted)" }}>{e.ts}</span>{" "}
                 <span style={{ color: levelColor(e.level) }}>
                   [{e.level}]
@@ -139,6 +253,22 @@ export default function LogsPage() {
               </div>
             ))
           )}
+        </div>
+        <div className="mt-3 flex flex-wrap items-center gap-3">
+          {!follow ? (
+            <GhostButton onClick={goLatest}>
+              回到最新{unread > 0 ? `（${unread} 条未读）` : ""}
+            </GhostButton>
+          ) : (
+            <span className="text-sm" style={{ color: "var(--text-muted)" }}>
+              跟随最新
+            </span>
+          )}
+          {copyMsg ? (
+            <span className="text-sm" style={{ color: "var(--text-secondary)" }}>
+              {copyMsg}
+            </span>
+          ) : null}
         </div>
       </Card>
     </PageContainer>

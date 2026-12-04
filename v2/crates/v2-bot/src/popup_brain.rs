@@ -22,22 +22,24 @@
 //! - 多按钮含取消类词 → **绝不盲快跳**：走 [`CONFIRM_ESCAPE_STREAK`]
 //!   节奏（见 [`PopupBrain::decide`]）。
 //!
-//! # 有意的偏离（无像素帧）
+//! # 像素路径（G14，依赖 G01）
 //!
-//! [`Observation`] 只有 OCR 词块 + YOLO 检测，没有像素帧，所以 C# 里靠像素
-//! 的三件套无法移植：按钮底色亮度（`BandLuma`）、青蓝填充占比
-//! （`AccentShare`）、黑底居中面板（`IsDialogPanelOnBlack`）。
-//! 后果与补偿：
-//! - 多按钮弹窗认不出「白底高亮」焦点：C# 在高光读不出时退回直接 A；
-//!   本移植不跟这条——按任务规则，含取消类词的多按钮弹窗一律先
-//!   [`BotAction::Wait`]（2000ms）等画面变化，连续
-//!   [`CONFIRM_ESCAPE_STREAK`]（30）轮仍无进展才每 5 轮按一次 B 逃生
-//!   （C# `MatchBrain.Decide` 的 `PeriodicBackAction` 同款节奏）。
-//!   偏保守，但绝不会把 A 落在「取消/关闭」上；像素帧接入
-//!   [`Observation`] 后应恢复「高光在推进键 → 直接 A / 否则挪一格再 A」。
-//! - 掉线弹窗的版式兜底（`ReconnectVerdict::Pending`）同样需要像素帧，
-//!   目前文字证据是唯一通过路径；[`ReconnectWatch::observe`] 在无文字
-//!   证据时返回 `None`（不等两轮，因为没有版式信号可累计）。
+//! [`Observation::popup_buttons`] 由引擎每帧从 BGRA 帧算出
+//! （[`PopupBrain::find_buttons_with_frame`]：按钮带亮度中位数
+//! `BandLuma` + 青蓝填充占比 `AccentShare`）；无像素输入时
+//! `popup_buttons` 为空，`decide` 走词路保守路径（多按钮含取消类词
+//! 先 [`BotAction::Wait`]（2000ms），3 轮后试一次上移+A，
+//! 30 轮后每 5 轮 B 逃生——绝不把 A 落在「取消/关闭」上）。
+//!
+//! 有像素时走 C# `PopupBrain.Focused` 同款：
+//! - 聚焦推进键（白底亮度 ≥120 且比次高亮 ≥40）→ 直接 A；
+//! - 聚焦取消键 → 向推进键挪一格再 A；
+//! - 浅色弹窗聚焦青蓝（`AccentShare` ≥0.35、其余 <0.175）→ 直接 A；
+//! - 高光读不出 → 直接 A（C# 同款回退）。
+//!
+//! 掉线弹窗版式兜底（`IsDialogPanelOnBlack`）也已接入：
+//! 只有版式证据时连续 [`STRUCTURAL_CONFIRM_ROUNDS`]（2）轮成立才动手
+//! （[`ReconnectWatch::observe_with_probes`]）。
 
 use crate::{BotAction, Observation};
 
@@ -48,9 +50,26 @@ pub const CONFIRM_ESCAPE_STREAK: u32 = 30;
 /// 多按钮取消类弹窗每轮的等待时长（C# HasConfirm 分支常速 2000ms）。
 pub const MULTI_BUTTON_WAIT_MS: u64 = 2000;
 
+/// 多按钮取消类弹窗连等这么多轮仍无进展，先试一次上移+A
+///（C# 旧规则：取消类字眼一律先上移再 A；无像素帧认不出焦点，
+/// 3 轮 Wait 后试一次是折中——盲按 A 之前先挪格，A 落在取消上的概率更低）。
+pub const MULTI_BUTTON_TRY_UP_AFTER: u32 = 3;
+
 /// 只有版式证据时要连续几轮都成立才动手（C# `StructuralConfirmRounds`）。
-/// 目前无像素帧，版式路径未启用；保留常量供像素接入后使用。
 pub const STRUCTURAL_CONFIRM_ROUNDS: u32 = 2;
+
+/// 聚焦按钮的亮度阈值（C# `FocusedButtonLuma` = 120：聚焦白底 230~255，
+/// 未聚焦深色 <120）。
+pub const FOCUSED_BUTTON_LUMA: i32 = 120;
+
+/// 聚焦按钮与次高亮按钮的最小亮度差（C# `FocusedButtonGap` = 40）。
+pub const FOCUSED_GAP: i32 = 40;
+
+/// 浅色弹窗聚焦青蓝的填充占比阈值（C# `FocusedAccentShare` = 0.35）。
+pub const FOCUSED_ACCENT_SHARE: f32 = 0.35;
+
+/// 浅色弹窗其余按钮的青蓝占比上限（C# `OtherAccentShareMax` = 0.175）。
+pub const OTHER_ACCENT_SHARE_MAX: f32 = 0.175;
 
 /// 掉线弹窗版式兜底的 OCR 词数上限（C# `StructuralMaxOcrWords`）。
 pub const STRUCTURAL_MAX_OCR_WORDS: usize = 6;
@@ -133,7 +152,7 @@ const FOREIGN_DIALOG_TITLES: &[&str] = &[
     "请稍候",
 ];
 
-/// 弹窗里识别到的一枚按钮（C# `PopupButton` 的无像素版：没有亮度/青蓝填充）。
+/// 弹窗里识别到的一枚按钮（C# `PopupButton`）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct PopupButton {
     /// 规范化后的标签（词芯）。
@@ -146,6 +165,12 @@ pub struct PopupButton {
     pub center_y: f32,
     /// 字高（归一化）。
     pub h: f32,
+    /// 按钮带亮度中位数（C# `BandLuma`，聚焦白底 230~255、未聚焦深色 <120；
+    /// -1 = 无像素输入，未读出）。
+    pub luma: i32,
+    /// 青蓝填充占比（C# `AccentShare`，浅色弹窗聚焦青蓝 ≥0.35；
+    /// 0.0 = 无像素输入，未读出）。
+    pub accent: f32,
 }
 
 /// 词块的规范化词芯：去空白、去尾部数字残留（OCR 常把图标读进词尾，如「OK7」「确定2」）。
@@ -181,6 +206,8 @@ pub struct PopupBrain {
     multi_sig: String,
     /// 同一多按钮弹窗连续出现的轮数。
     multi_streak: u32,
+    /// 当前多按钮弹窗是否已试过一次上移+A（每枚弹窗只试一次）。
+    multi_tried_up: bool,
 }
 
 /// 待确认的种类：下一轮同一弹窗仍在就按 A，否则丢弃。
@@ -190,6 +217,10 @@ enum Pending {
     Replace,
     /// 掉线重连弹窗：按重连标题 + 「重试」是否仍在核对。
     Reconnect,
+    /// 多按钮取消类弹窗：上移后等本轮按 A，按弹窗签名核对。
+    MultiUp,
+    /// 多按钮取消类弹窗：下移后等本轮按 A（高光在上方取消键时）。
+    MultiDown,
 }
 
 impl PopupBrain {
@@ -204,6 +235,7 @@ impl PopupBrain {
         self.pending = None;
         self.multi_sig.clear();
         self.multi_streak = 0;
+        self.multi_tried_up = false;
     }
 
     /// 当前多按钮取消类弹窗已连续出现的轮数（测试与日志用）。
@@ -243,6 +275,8 @@ impl PopupBrain {
                 center_x: cx,
                 center_y: cy,
                 h: w.h,
+                luma: -1,
+                accent: 0.0,
             };
             match map.iter_mut().find(|b| b.label == hit.label) {
                 Some(exist) => {
@@ -259,6 +293,88 @@ impl PopupBrain {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         map
+    }
+
+    /// 找弹窗上的按钮并用像素帧补亮度/青蓝探针（G14，引擎 `observe()` 调用）。
+    /// 无像素输入时等价于 [`PopupBrain::find_buttons`]（`luma` = -1）。
+    #[must_use]
+    pub fn find_buttons_with_frame(
+        obs: &Observation,
+        frame: &v2_vision::Frame,
+    ) -> Vec<PopupButton> {
+        let mut buttons = Self::find_buttons(obs);
+        for b in &mut buttons {
+            // 按钮词的原始包围盒未存进 PopupButton：按中心 + 字高重建
+            // 近似词框（宽取 0.10）供亮带/青蓝探针用；亮带左右各留 5% 余量，
+            // 近似误差不影响 120/40 的聚焦阈值判定。
+            let word = crate::Word {
+                text: b.label.clone(),
+                x: b.center_x - 0.05,
+                y: b.center_y - b.h / 2.0,
+                w: 0.10,
+                h: b.h,
+                score: 0.0,
+            };
+            b.luma = crate::probes::band_luma(frame, &word);
+            b.accent = crate::probes::accent_share(frame, &word);
+        }
+        buttons
+    }
+
+    /// 高光聚焦的那枚按钮（C# `PopupBrain.Focused`）：
+    /// 亮度最高的那枚 ≥ [`FOCUSED_BUTTON_LUMA`]（120）且比次高亮
+    /// 高 ≥ [`FOCUSED_GAP`]（40）；否则 `None`（高光读不出）。
+    #[must_use]
+    pub fn focused_button(buttons: &[PopupButton]) -> Option<&PopupButton> {
+        let mut best: Option<&PopupButton> = None;
+        let mut second = -1i32;
+        for b in buttons {
+            if b.luma < 0 {
+                continue;
+            }
+            match best {
+                None => best = Some(b),
+                Some(cur) => {
+                    if b.luma > cur.luma {
+                        second = cur.luma;
+                        best = Some(b);
+                    } else if b.luma > second {
+                        second = b.luma;
+                    }
+                }
+            }
+        }
+        let best = best?;
+        if best.luma >= FOCUSED_BUTTON_LUMA && best.luma - second >= FOCUSED_GAP {
+            Some(best)
+        } else {
+            None
+        }
+    }
+
+    /// 浅色弹窗的青蓝聚焦按钮（C# `FocusedAccent`）：某枚推进键
+    /// `accent` ≥ 0.35 且其余按钮均 < 0.175。
+    #[must_use]
+    pub fn accent_focused_button(buttons: &[PopupButton]) -> Option<&PopupButton> {
+        let mut best: Option<&PopupButton> = None;
+        for b in buttons {
+            if !b.is_confirm || b.accent < FOCUSED_ACCENT_SHARE {
+                continue;
+            }
+            if best.is_none_or(|cur: &PopupButton| b.accent > cur.accent) {
+                best = Some(b);
+            }
+        }
+        let best = best?;
+        let others_ok = buttons
+            .iter()
+            .filter(|b| !std::ptr::eq(*b, best))
+            .all(|b| b.accent < OTHER_ACCENT_SHARE_MAX);
+        if others_ok {
+            Some(best)
+        } else {
+            None
+        }
     }
 
     /// 按钮列表的可读摘要（日志用，与 C# `Describe` 同格式）。
@@ -327,10 +443,16 @@ impl PopupBrain {
         false
     }
 
-    /// 弹窗决策：单按钮 → A；多按钮含取消类词 → Wait 节奏（见模块文档）；
+    /// 弹窗决策：单按钮 → A；多按钮含取消类词 → 有像素时走高光判据
+    /// （G14），无像素时走 Wait 节奏（见模块文档）；
     /// 认不出按钮 → [`BotAction::Nothing`]（调用方按原逻辑处理）。
     pub fn decide(&mut self, obs: &Observation) -> BotAction {
-        let buttons = Self::find_buttons(obs);
+        // 引擎已算好像素按钮时用它（带 luma/accent）；否则现算词路版。
+        let buttons = if obs.popup_buttons.is_empty() {
+            Self::find_buttons(obs)
+        } else {
+            obs.popup_buttons.clone()
+        };
         let sig = buttons
             .iter()
             .map(|b| b.label.as_str())
@@ -339,6 +461,7 @@ impl PopupBrain {
 
         // 上一轮刚挪过格：同一弹窗仍在 → 按 A；画面变了 → 丢弃，重新判定。
         // 掉线重连的待确认归 decide_reconnect 管，这里只在它已消失时清掉。
+        // 多按钮弹窗的上移待确认按按钮签名核对（签名变了 = 弹窗变了，丢弃）。
         if let Some(pending) = self.pending.take() {
             match pending {
                 Pending::Replace if Self::is_replace_dialog(obs) => {
@@ -346,6 +469,11 @@ impl PopupBrain {
                 }
                 Pending::Reconnect if Self::is_reconnect_dialog(obs) => {
                     self.pending = Some(Pending::Reconnect);
+                }
+                Pending::MultiUp | Pending::MultiDown
+                    if sig == self.multi_sig && !self.multi_sig.is_empty() =>
+                {
+                    return BotAction::Confirm.with_wait(2000);
                 }
                 _ => {}
             }
@@ -366,7 +494,7 @@ impl PopupBrain {
         if buttons.len() == 1 {
             self.reset_multi();
             if buttons[0].is_confirm {
-                return BotAction::Confirm;
+                return BotAction::Confirm.with_wait(2000);
             }
             // 仅识别到非推进键（疑似双按钮漏读推进词），绝不盲按 A。
             return BotAction::Nothing;
@@ -377,23 +505,70 @@ impl PopupBrain {
         if !has_cancel {
             // 全是推进键：没有按错的风险，直接 A。
             self.reset_multi();
-            return BotAction::Confirm;
+            return BotAction::Confirm.with_wait(2000);
         }
         if !has_confirm {
             // 有取消类词、没有推进键：同样走等待节奏，不盲按。
         }
+        // G14 高光判据（有像素时）：聚焦推进键 → 直接 A；聚焦取消键 →
+        // 向推进键挪一格再 A；浅色弹窗青蓝聚焦 → 直接 A；高光读不出 →
+        // 直接 A（C# `Focused` 回退）。无像素（luma 全 -1）时跳过本段，
+        // 走下面的保守 Wait 节奏。
+        let has_pixels = buttons.iter().any(|b| b.luma >= 0);
+        if has_pixels && has_confirm && has_cancel {
+            if let Some(focused) = Self::focused_button(&buttons) {
+                if focused.is_confirm {
+                    self.reset_multi();
+                    return BotAction::Confirm.with_wait(2000);
+                }
+                // 聚焦在取消键上：向推进键挪一格再 A（按 y 相对位置定方向）。
+                if let Some(target) = buttons.iter().find(|b| b.is_confirm) {
+                    let dir_up = target.center_y < focused.center_y;
+                    self.multi_sig = sig.clone();
+                    self.multi_streak = 1;
+                    self.multi_tried_up = true;
+                    self.pending = Some(if dir_up {
+                        Pending::MultiUp
+                    } else {
+                        Pending::MultiDown
+                    });
+                    return if dir_up {
+                        BotAction::DpadUp.with_wait(250)
+                    } else {
+                        BotAction::DpadDown.with_wait(250)
+                    };
+                }
+            } else if let Some(accent) = Self::accent_focused_button(&buttons) {
+                let _ = accent;
+                self.reset_multi();
+                return BotAction::Confirm.with_wait(2000);
+            } else {
+                // 高光读不出：C# 回退直接 A。
+                self.reset_multi();
+                return BotAction::Confirm.with_wait(2000);
+            }
+        }
         // 多按钮含取消类词：无像素帧认不出焦点，绝不盲快跳。
-        // 同一弹窗连轮计数，到 CONFIRM_ESCAPE_STREAK 仍无进展 → 每 5 轮 B 逃生。
+        // 同一弹窗连轮计数：先等 `MULTI_BUTTON_TRY_UP_AFTER` 轮，再试一次
+        // 上移+A（B7：此前要等满 30 轮才 B，60 秒+ 才有动作）；无效则继续等，
+        // 到 CONFIRM_ESCAPE_STREAK 仍无进展 → 每 5 轮 B 逃生。
         if sig == self.multi_sig {
             self.multi_streak += 1;
         } else {
             self.multi_sig = sig;
             self.multi_streak = 1;
+            self.multi_tried_up = false;
+        }
+        if !self.multi_tried_up && self.multi_streak > MULTI_BUTTON_TRY_UP_AFTER {
+            self.multi_tried_up = true;
+            self.pending = Some(Pending::MultiUp);
+            return BotAction::DpadUp.with_wait(250);
         }
         if self.multi_streak >= CONFIRM_ESCAPE_STREAK
             && (self.multi_streak - CONFIRM_ESCAPE_STREAK).is_multiple_of(5)
         {
-            return BotAction::Back;
+            // C# `PeriodicBackAction`：B 逃生后等 2400ms。
+            return BotAction::Back.with_wait(2400);
         }
         BotAction::Wait(MULTI_BUTTON_WAIT_MS)
     }
@@ -429,6 +604,7 @@ impl PopupBrain {
     fn reset_multi(&mut self) {
         self.multi_sig.clear();
         self.multi_streak = 0;
+        self.multi_tried_up = false;
     }
 }
 
@@ -543,11 +719,33 @@ impl ReconnectWatch {
     }
 
     /// 看一轮。返回 `(裁决, 文字证据)`：`text_evidence` 为 true 说明本轮
-    /// 是靠画面文字认出来的，false 说明是靠版式兜底（目前恒为 false）。
+    /// 是靠画面文字认出来的，false 说明是靠版式兜底。
     pub fn observe(&mut self, obs: &Observation) -> (ReconnectVerdict, bool) {
+        self.observe_with_probes(obs, &crate::probes::ScreenProbes::default())
+    }
+
+    /// 看一轮（带像素探针，G14）：文字证据一票通过；只有版式证据
+    /// （`dialog_panel_on_black` + 词数 ≤ 6 + 无别的弹窗字）时连续
+    /// [`STRUCTURAL_CONFIRM_ROUNDS`]（2）轮成立才动手。
+    pub fn observe_with_probes(
+        &mut self,
+        obs: &Observation,
+        probes: &crate::probes::ScreenProbes,
+    ) -> (ReconnectVerdict, bool) {
         if PopupBrain::is_reconnect_dialog(obs) {
             self.structural_hits = 0;
             return (ReconnectVerdict::Act, true);
+        }
+        let structural = probes.has_pixels
+            && probes.dialog_panel_on_black
+            && obs.word_count() <= STRUCTURAL_MAX_OCR_WORDS
+            && !looks_like_other_dialog(obs);
+        if structural {
+            self.structural_hits += 1;
+            if self.structural_hits >= STRUCTURAL_CONFIRM_ROUNDS {
+                return (ReconnectVerdict::Act, false);
+            }
+            return (ReconnectVerdict::Pending, false);
         }
         self.structural_hits = 0;
         (ReconnectVerdict::None, false)

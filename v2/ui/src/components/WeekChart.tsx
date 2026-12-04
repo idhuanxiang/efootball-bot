@@ -100,12 +100,21 @@ export function WeekChart({
   const { reduced } = useMotion();
   const containerRef = useRef<HTMLDivElement>(null);
   const capsuleRef = useRef<HTMLDivElement>(null);
+  const linePathRef = useRef<SVGPathElement>(null);
+  const introBubbleRef = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
   const [capsuleW, setCapsuleW] = useState(0);
   // 开场只播一次（窗口缩放重画不重播，与 C# 一致）。
   const [introDone, setIntroDone] = useState(false);
   const animateIntro = !reduced && !introDone;
+  /**
+   * 曲线入场 walking dot：入场描绘 1000ms 内，一个圆点沿样条从左走到右，
+   * 数值气泡跟随显示当前点的场次/时长；走完即消失，之后只留 hover 准星。
+   * 减弱动态开时 animateIntro 为 false，不播入场动画、直接显示静态曲线。
+   */
+  const [introPos, setIntroPos] = useState<{ x: number; y: number; day: number } | null>(null);
+  const [introBubbleW, setIntroBubbleW] = useState(0);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -117,20 +126,36 @@ export function WeekChart({
   }, []);
 
   const baselineY = CHART_H - PLOT_BOTTOM_PAD;
-  const max = Math.max(1, ...days.map((d) => d.matches));
+  // F1 防御：matches 非有限数（NaN/undefined）先归零，否则 max 会是 NaN，
+  // y 坐标全 NaN，整条 SVG 消失。
+  const safeDays = useMemo(
+    () =>
+      days.map((d) => ({
+        ...d,
+        matches:
+          typeof d.matches === "number" && Number.isFinite(d.matches)
+            ? Math.max(0, d.matches)
+            : 0,
+      })),
+    [days],
+  );
+  const max = Math.max(1, ...safeDays.map((d) => d.matches));
+  // F16：7 天全零时曲线与基线重合几乎看不见——全零时把线抬到绘图区
+  // 15% 高处并画成虚线（仍是曲线-only，不加柱状图）。
+  const allZero = safeDays.length > 0 && safeDays.every((d) => d.matches === 0);
 
   const pts: Pt[] = useMemo(() => {
-    if (width <= 0 || days.length === 0) return [];
+    if (width <= 0 || safeDays.length === 0) return [];
     const spanW = Math.max(1, width - PLOT_PAD_X * 2);
-    const denom = Math.max(1, days.length - 1);
-    return days.map((d, i) => ({
+    const denom = Math.max(1, safeDays.length - 1);
+    return safeDays.map((d, i) => ({
       x: PLOT_PAD_X + (i * spanW) / denom,
       y:
         baselineY -
-        ((baselineY - PLOT_TOP) * d.matches) / max,
+        ((baselineY - PLOT_TOP) * (allZero ? 0.15 : d.matches / max)),
     }));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [width, days, max, baselineY]);
+  }, [width, safeDays, max, baselineY, allZero]);
 
   const lineD = useMemo(
     () => (pts.length >= 2 ? buildSplinePath(pts, PLOT_TOP, baselineY) : ""),
@@ -141,12 +166,79 @@ export function WeekChart({
     return `${lineD} L ${pts[pts.length - 1].x.toFixed(2)} ${baselineY.toFixed(2)} L ${pts[0].x.toFixed(2)} ${baselineY.toFixed(2)} Z`;
   }, [lineD, pts, baselineY]);
 
+  // 入场 walking dot：与主线 1000ms 描绘同速、同缓动（CubicEase），
+  // 用 SVG 路径实测长度取点，保证圆点始终贴在曲线上。
+  useEffect(() => {
+    if (!animateIntro || pts.length < 2) return;
+    const path = linePathRef.current;
+    if (!path) return;
+    let raf = 0;
+    let start = -1;
+    const total = path.getTotalLength();
+    const tick = (t: number) => {
+      if (start < 0) start = t;
+      const p = Math.min(1, (t - start) / 1000);
+      // 与 framer-motion 描绘同缓动：ease [0.65, 0, 0.35, 1] 近似为
+      // cubic-bezier 的 easeInOut 段；这里用 smoothstep 近似，保证
+      // 起止慢、中间快的手感一致（不追求逐帧像素对齐）。
+      const eased = p < 0.5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2;
+      const pt = path.getPointAtLength(eased * total);
+      let best = 0;
+      let bestD = Number.MAX_VALUE;
+      for (let i = 0; i < pts.length; i++) {
+        const d = Math.abs(pts[i].x - pt.x);
+        if (d < bestD) {
+          bestD = d;
+          best = i;
+        }
+      }
+      setIntroPos({ x: pt.x, y: pt.y, day: best });
+      if (p < 1) raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => {
+      cancelAnimationFrame(raf);
+      setIntroPos(null);
+    };
+  }, [animateIntro, lineD, pts]);
+
+  // 入场气泡量宽后按准星胶囊同款规则定位（峰值顶边避让到点左/右侧）。
+  useLayoutEffect(() => {
+    if (introPos !== null && introBubbleRef.current) {
+      setIntroBubbleW(introBubbleRef.current.offsetWidth);
+    }
+  }, [introPos, width]);
+
+  const introBubble = useMemo(() => {
+    if (introPos === null || pts.length === 0) return null;
+    const w = introBubbleW || 150;
+    let left: number;
+    let top: number;
+    if (introPos.y >= 32) {
+      left = Math.min(Math.max(introPos.x - w / 2, 0), Math.max(0, width - w));
+      top = introPos.y - 30;
+    } else {
+      top = Math.max(0, introPos.y - 11);
+      left =
+        introPos.x - w - 12 >= 0
+          ? introPos.x - w - 12
+          : Math.min(Math.max(0, width - w), introPos.x + 12);
+    }
+    const day = safeDays[introPos.day];
+    if (!day) return null;
+    return {
+      left,
+      top,
+      text: `${mmdd(day.date)} ${weekdayCn(day.date)} · ${day.matches} 场 · ${formatDur(day.minutes)}`,
+    };
+  }, [introPos, introBubbleW, width, pts.length, safeDays]);
+
   // 胶囊量宽后按 C# PositionWeekCrosshairCapsule 定位。
   useLayoutEffect(() => {
     if (hoverIndex !== null && capsuleRef.current) {
       setCapsuleW(capsuleRef.current.offsetWidth);
     }
-  }, [hoverIndex, width, days]);
+  }, [hoverIndex, width, safeDays]);
 
   const crosshair = useMemo(() => {
     if (hoverIndex === null || pts.length === 0 || hoverIndex >= pts.length)
@@ -165,14 +257,14 @@ export function WeekChart({
           ? pt.x - w - 12
           : Math.min(Math.max(0, width - w), pt.x + 12);
     }
-    const day = days[hoverIndex];
+    const day = safeDays[hoverIndex];
     return {
       pt,
       left,
       top,
       text: `${mmdd(day.date)} ${weekdayCn(day.date)} · ${day.matches} 场 · ${formatDur(day.minutes)}`,
     };
-  }, [hoverIndex, pts, capsuleW, width, days]);
+  }, [hoverIndex, pts, capsuleW, width, safeDays]);
 
   const onMove = (e: React.MouseEvent<HTMLDivElement>) => {
     if (pts.length === 0 || !containerRef.current) return;
@@ -244,7 +336,8 @@ export function WeekChart({
               opacity={0.75}
             />
 
-            {/* 面积填充（开场 35% 处起淡入 300ms） */}
+            {/* 面积填充（开场 35% 处起淡入 300ms）；全零时不画填充 */}
+            {!allZero && (
             <motion.path
               d={fillD}
               fill="url(#week-fill)"
@@ -256,6 +349,7 @@ export function WeekChart({
                   : { duration: 0 }
               }
             />
+            )}
             {/* 光晕 + 主线：描绘展开 1000ms */}
             <motion.path
               d={lineD}
@@ -274,12 +368,14 @@ export function WeekChart({
               }
             />
             <motion.path
+              ref={linePathRef}
               d={lineD}
               fill="none"
               stroke="url(#week-line)"
               strokeWidth={2}
               strokeLinecap="round"
               strokeLinejoin="round"
+              strokeDasharray={allZero ? "6 4" : undefined}
               initial={{ pathLength: animateIntro ? 0 : 1 }}
               animate={{ pathLength: 1 }}
               transition={
@@ -292,10 +388,10 @@ export function WeekChart({
 
             {/* 数据点：0 场历史天不画，今日配柔光外环 */}
             {pts.map((pt, i) => {
-              const hot = i === days.length - 1;
-              const empty = days[i].matches === 0;
+              const hot = i === safeDays.length - 1;
+              const empty = safeDays[i].matches === 0;
               if (!hot && empty) return null;
-              const frac = days.length > 1 ? i / (days.length - 1) : 0;
+              const frac = safeDays.length > 1 ? i / (safeDays.length - 1) : 0;
               return (
                 <g key={i}>
                   {hot && (
@@ -342,8 +438,8 @@ export function WeekChart({
 
             {/* 星期轴标签（今天高亮） */}
             {pts.map((pt, i) => {
-              const isToday = i === days.length - 1;
-              const text = isToday ? "今天" : weekdayCn(days[i].date);
+              const isToday = i === safeDays.length - 1;
+              const text = isToday ? "今天" : weekdayCn(safeDays[i].date);
               return (
                 <text
                   key={i}
@@ -389,7 +485,45 @@ export function WeekChart({
                 />
               </g>
             )}
+
+            {/* 入场 walking dot：沿曲线行走的圆点（开场进行中才出现） */}
+            {animateIntro && introPos && (
+              <g>
+                <circle
+                  cx={introPos.x}
+                  cy={introPos.y}
+                  r={8}
+                  style={{ fill: "var(--accent)", opacity: 0.19 }}
+                />
+                <circle
+                  cx={introPos.x}
+                  cy={introPos.y}
+                  r={4.5}
+                  fill="#fff"
+                  stroke="var(--accent-glow)"
+                  strokeWidth={1.8}
+                />
+              </g>
+            )}
           </svg>
+        )}
+
+        {/* 入场数值气泡：跟随 walking dot，显示当前点的场次/时长 */}
+        {animateIntro && introBubble && (
+          <div
+            ref={introBubbleRef}
+            className="pointer-events-none absolute z-10 flex h-[22px] items-center whitespace-nowrap rounded-full px-2.5 text-[11px] font-semibold"
+            style={{
+              left: introBubble.left,
+              top: introBubble.top,
+              background: "rgba(18,18,26,0.95)",
+              border: "1px solid rgba(255,255,255,0.22)",
+              color: "#fff",
+              fontVariantNumeric: "tabular-nums",
+            }}
+          >
+            {introBubble.text}
+          </div>
         )}
 
         {/* 准星胶囊：深色底 + 白字，等宽数字感（开场进行中不出现） */}

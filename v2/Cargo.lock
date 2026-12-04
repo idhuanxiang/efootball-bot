@@ -737,6 +737,7 @@ name = "efootball-bot"
 version = "2.0.0"
 dependencies = [
  "chrono",
+ "png 0.17.16",
  "serde",
  "serde_json",
  "tauri",
@@ -747,6 +748,7 @@ dependencies = [
  "v2-net",
  "v2-vision",
  "window-vibrancy 0.5.3",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -4068,6 +4070,7 @@ dependencies = [
 name = "v2-bot"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "v2-core",
  "v2-input",
  "v2-vision",
@@ -4079,6 +4082,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "windows 0.62.2",
 ]
 
 [[package]]

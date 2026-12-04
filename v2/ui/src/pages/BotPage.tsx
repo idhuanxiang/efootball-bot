@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   botPause,
   botResume,
@@ -8,9 +8,12 @@ import {
   botStop,
   botSwitchScenario,
   friendlyInvokeError,
+  getConfig,
   listModules,
+  manualStopReport,
+  setConfig,
 } from "../api";
-import type { BotModule, BotStatus } from "../api";
+import type { AppConfig, BotModule, BotStatus } from "../api";
 import {
   AccentButton,
   Card,
@@ -19,12 +22,20 @@ import {
   PageContainer,
   SectionTitle,
 } from "../components/ui";
+import { TextInputModal } from "../components/Modal";
+import { PreMatch } from "../components/PreMatch";
+import {
+  HotkeyChip,
+  ModuleForm,
+  StartConfirmDialog,
+} from "../components/ModuleForms";
 
 /**
  * 挂机页。模块清单来自后端 list_modules；后端未接入时显示约定清单
- * （id / 名称 / 简介与 C# BotModuleCatalog.Registry 的 5 个场景一致，
- * 见 src/EfootballBot/Core/Bot/Modules/BotModuleCatalog.cs），并明确标注
- * 未接入，启动等操作会如实报错——不编造运行状态。
+ * （id / 名称 / 简介与 C# BotModuleCatalog.Registry 的 5 个场景一致），
+ * 并明确标注未接入，启动等操作会如实报错——不编造运行状态。
+ * 顶部赛前快捷设置（D1）+ 选中模块配置表单（D2–D5）+ 手动停止（D8）
+ * + 开始前确认（D9）+ 热键芯片（D11）。
  */
 const FALLBACK_MODULES: BotModule[] = [
   {
@@ -59,13 +70,61 @@ const FALLBACK_MODULES: BotModule[] = [
   },
 ];
 
-export default function BotPage() {
+/** C3：后端目前恒填 0 的字段按未知显示为 —，不要显示成真实 0。 */
+function unknownNum(v: number | undefined): string {
+  return typeof v === "number" && v > 0 ? String(v) : "—";
+}
+
+const START_CONFIRMED_KEY = "efootball-bot.start-confirmed";
+
+export default function BotPage({
+  initialModule,
+}: {
+  initialModule?: string | null;
+}) {
   const [modules, setModules] = useState<BotModule[]>([]);
   const [modulesFromBackend, setModulesFromBackend] = useState(false);
+  const [modulesLoading, setModulesLoading] = useState(true);
   const [selected, setSelected] = useState<string>("intl");
   const [status, setStatus] = useState<BotStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [switching, setSwitching] = useState(false);
+
+  // 模块配置草稿（D2–D5，直写 set_config 对应段；保存才回写后端）。
+  const [config, setConfigDraft] = useState<AppConfig | null>(null);
+  const [configError, setConfigError] = useState<string | null>(null);
+  const [configMsg, setConfigMsg] = useState<string | null>(null);
+  const [configSaving, setConfigSaving] = useState(false);
+
+  // D9：首次确认状态放前端本地（localStorage），不污染配置。
+  const [firstTime, setFirstTime] = useState(() => {
+    try {
+      return localStorage.getItem(START_CONFIRMED_KEY) !== "1";
+    } catch {
+      return true;
+    }
+  });
+  const [showConfirm, setShowConfirm] = useState(false);
+  const [showManualStop, setShowManualStop] = useState(false);
+  const [manualStopMsg, setManualStopMsg] = useState<string | null>(null);
+
+  // F2：1s 轮询不再每秒覆盖用户选择。只有在后端 active_scenario
+  // 真的变化（或 running 状态变化）时才同步；且用户刚点过 5s 内
+  // 一律不覆盖，给“切换场景”按钮留出操作窗口。
+  const lastUserPickRef = useRef(0);
+  const prevScenarioRef = useRef<string | null | undefined>(undefined);
+  const prevRunningRef = useRef<boolean | undefined>(undefined);
+
+  const pickModule = useCallback((id: string) => {
+    lastUserPickRef.current = Date.now();
+    setSelected(id);
+  }, []);
+
+  // 首页快捷卡 / 上次模块切换跳过来时选中对应模块。
+  useEffect(() => {
+    if (initialModule) pickModule(initialModule);
+  }, [initialModule, pickModule]);
 
   const loadModules = useCallback(async () => {
     try {
@@ -75,6 +134,8 @@ export default function BotPage() {
     } catch {
       setModules(FALLBACK_MODULES);
       setModulesFromBackend(false);
+    } finally {
+      setModulesLoading(false);
     }
   }, []);
 
@@ -82,15 +143,36 @@ export default function BotPage() {
     try {
       const s = await botStatus();
       setStatus(s);
-      if (s.active_scenario) setSelected(s.active_scenario);
+      const scenarioChanged = s.active_scenario !== prevScenarioRef.current;
+      const runningChanged = s.running !== prevRunningRef.current;
+      prevScenarioRef.current = s.active_scenario;
+      prevRunningRef.current = s.running;
+      const pickedRecently = Date.now() - lastUserPickRef.current < 5000;
+      if (
+        s.active_scenario &&
+        !pickedRecently &&
+        (scenarioChanged || runningChanged)
+      ) {
+        setSelected(s.active_scenario);
+      }
     } catch (err) {
       setError(friendlyInvokeError(err));
     }
   }, []);
 
+  const loadConfig = useCallback(async () => {
+    try {
+      setConfigDraft(await getConfig());
+      setConfigError(null);
+    } catch (err) {
+      setConfigError(friendlyInvokeError(err));
+    }
+  }, []);
+
   useEffect(() => {
     void loadModules();
-  }, [loadModules]);
+    void loadConfig();
+  }, [loadModules, loadConfig]);
 
   useEffect(() => {
     void loadStatus();
@@ -98,8 +180,35 @@ export default function BotPage() {
     return () => window.clearInterval(t);
   }, [loadStatus]);
 
-  const run = async (fn: () => Promise<BotStatus>, label: string) => {
-    setBusy(true);
+  const patch = useCallback((fn: (d: AppConfig) => void) => {
+    setConfigDraft((prev) => {
+      if (!prev) return prev;
+      const next = structuredClone(prev);
+      fn(next);
+      return next;
+    });
+  }, []);
+
+  const saveConfig = useCallback(async () => {
+    if (!config) return;
+    setConfigSaving(true);
+    setConfigMsg(null);
+    try {
+      await setConfig(config);
+      setConfigMsg("模块设置已保存");
+    } catch (err) {
+      setConfigMsg(`保存失败：${friendlyInvokeError(err)}`);
+    } finally {
+      setConfigSaving(false);
+    }
+  }, [config]);
+
+  const run = async (
+    key: string,
+    fn: () => Promise<BotStatus>,
+    label: string,
+  ) => {
+    setBusy(key);
     setError(null);
     try {
       const s = await fn();
@@ -107,7 +216,61 @@ export default function BotPage() {
     } catch (err) {
       setError(`${label}失败：${friendlyInvokeError(err)}`);
     } finally {
-      setBusy(false);
+      setBusy(null);
+    }
+  };
+
+  // D9：首次启动先弹确认（5 秒倒计时），确认后记“首次已读”，之后直接启动。
+  const requestStart = () => {
+    if (!selectedModule) return;
+    if (firstTime) setShowConfirm(true);
+    else void run("start", () => botStart(selectedModule.id), "启动");
+  };
+
+  const confirmStart = () => {
+    setShowConfirm(false);
+    setFirstTime(false);
+    try {
+      localStorage.setItem(START_CONFIRMED_KEY, "1");
+    } catch {
+      /* 本地记忆写失败不影响本次启动 */
+    }
+    if (selectedModule) {
+      void run("start", () => botStart(selectedModule.id), "启动");
+    }
+  };
+
+  const onSwitch = async () => {
+    if (!selectedModule) return;
+    setSwitching(true);
+    setError(null);
+    try {
+      const s = await botSwitchScenario(selected);
+      setStatus(s);
+    } catch (err) {
+      setError(`切换场景失败：${friendlyInvokeError(err)}`);
+    } finally {
+      setSwitching(false);
+    }
+  };
+
+  // D8：发现问题手动停止——先由后端停止并生成反馈包，再补说明。
+  const onManualStop = async (note: string) => {
+    setShowManualStop(false);
+    setBusy("manual-stop");
+    setManualStopMsg(null);
+    try {
+      const r = await manualStopReport(note);
+      setStatus(await botStatus());
+      setManualStopMsg(
+        r.shot_path
+          ? `已停止并生成反馈包：${r.zip_path}（截图：${r.shot_path}）`
+          : `已停止并生成反馈包：${r.zip_path}（无可用画面帧，未附截图）`,
+      );
+    } catch (err) {
+      setManualStopMsg(friendlyInvokeError(err));
+    } finally {
+      setBusy(null);
     }
   };
 
@@ -119,20 +282,30 @@ export default function BotPage() {
   return (
     <PageContainer>
       <Card>
+        <SectionTitle>赛前快捷设置</SectionTitle>
+        <div className="mt-3">
+          <PreMatch />
+        </div>
+      </Card>
+
+      <Card>
         <SectionTitle>挂机场景</SectionTitle>
         <Muted>
           {modulesFromBackend
             ? "模块清单来自后端 list_modules"
             : "后端 list_modules 未接入：显示与 C# 注册表一致的约定清单，操作将如实报错"}
         </Muted>
-        <div className="mt-4 flex flex-col gap-2">
+        <div className="mt-3 flex flex-col gap-2">
+          {modulesLoading && modules.length === 0 ? (
+            <Muted>模块加载中…</Muted>
+          ) : null}
           {modules.map((m) => {
             const active = m.id === selected;
             return (
               <button
                 key={m.id}
                 type="button"
-                onClick={() => setSelected(m.id)}
+                onClick={() => pickModule(m.id)}
                 aria-pressed={active}
                 className="rounded-xl p-3 text-left outline-none"
                 style={{
@@ -179,39 +352,37 @@ export default function BotPage() {
         <div className="mt-4 flex flex-wrap gap-2">
           {!running ? (
             <AccentButton
-              disabled={busy || !selectedModule}
-              onClick={() =>
-                selectedModule && void run(() => botStart(selectedModule.id), "启动")
-              }
+              disabled={busy !== null || !selectedModule}
+              onClick={requestStart}
             >
-              {busy ? "执行中…" : "▶ 启动"}
+              {busy === "start" ? "启动中…" : "▶ 启动"}
             </AccentButton>
           ) : (
             <>
               <AccentButton
-                disabled={busy}
-                onClick={() => void run(botStop, "停止")}
+                disabled={busy !== null}
+                onClick={() => void run("stop", botStop, "停止")}
               >
-                ⏹ 停止
+                {busy === "stop" ? "停止中…" : "⏹ 一键结束"}
               </AccentButton>
               {paused ? (
                 <AccentButton
-                  disabled={busy}
-                  onClick={() => void run(botResume, "恢复")}
+                  disabled={busy !== null}
+                  onClick={() => void run("resume", botResume, "恢复")}
                 >
                   ▶ 恢复
                 </AccentButton>
               ) : (
                 <AccentButton
-                  disabled={busy}
-                  onClick={() => void run(botPause, "暂停")}
+                  disabled={busy !== null}
+                  onClick={() => void run("pause", botPause, "暂停")}
                 >
                   ⏸ 暂停
                 </AccentButton>
               )}
               <GhostButton
-                disabled={busy}
-                onClick={() => void run(botStepOnce, "单步")}
+                disabled={busy !== null}
+                onClick={() => void run("step", botStepOnce, "单步")}
               >
                 单步
               </GhostButton>
@@ -219,30 +390,103 @@ export default function BotPage() {
           )}
           {running && selectedModule && status?.active_scenario !== selected && (
             <GhostButton
-              disabled={busy}
-              onClick={() =>
-                void run(
-                  () => botSwitchScenario(selected),
-                  "切换场景",
-                )
-              }
+              disabled={busy !== null || switching}
+              onClick={() => void onSwitch()}
               title={`切换到「${selectedModule.display_name}」`}
             >
-              切换到「{selectedModule.display_name}」
+              {switching
+                ? "切换中…"
+                : `切换到「${selectedModule.display_name}」`}
             </GhostButton>
           )}
         </div>
         {error && (
-          <p className="mt-3 text-sm" style={{ color: "#f87171" }}>
+          <p className="mt-3 text-sm" style={{ color: "var(--danger)" }}>
             {error}
           </p>
         )}
+        {running ? (
+          <div className="mt-3">
+            <button
+              type="button"
+              onClick={() => setShowManualStop(true)}
+              disabled={busy !== null}
+              className="rounded-lg px-4 py-2 text-sm font-medium disabled:opacity-50"
+              style={{
+                background: "var(--danger)",
+                color: "#fff",
+              }}
+            >
+              {busy === "manual-stop" ? "处理中…" : "发现问题，手动停止"}
+            </button>
+            <p className="mt-2 text-xs" style={{ color: "var(--text-muted)" }}>
+              发现画面异常、卡死或误操作时点此：立即停止挂机并生成反馈包（可附补充说明）。
+            </p>
+            {manualStopMsg ? (
+              <p
+                className="mt-2 break-all text-sm"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                {manualStopMsg}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
       </Card>
+
+      {/* D2–D5 模块配置表单 */}
+      {selectedModule ? (
+        <Card>
+          <SectionTitle>
+            {selectedModule.display_name}设置
+          </SectionTitle>
+          <Muted>
+            改动后点「保存模块设置」写入后端 set_config；
+            {selectedModule.id === "intlstudbuy" ||
+            selectedModule.id === "intlstudtrain"
+              ? "种马购买与培训共用同一配置段，子页签对应两个启动入口。"
+              : ""}
+            满级换人测试按钮待第四波（test_swap 后端尚未落地）。
+          </Muted>
+          {configError ? (
+            <p className="mt-3 text-sm" style={{ color: "var(--danger)" }}>
+              配置读取失败：{configError}
+            </p>
+          ) : config ? (
+            <div>
+              <ModuleForm
+                moduleId={selectedModule.id}
+                draft={config}
+                patch={patch}
+                modules={modules}
+              />
+              <div className="mt-4 flex flex-wrap items-center gap-3">
+                <AccentButton
+                  onClick={() => void saveConfig()}
+                  disabled={configSaving}
+                >
+                  {configSaving ? "保存中…" : "保存模块设置"}
+                </AccentButton>
+                {configMsg ? (
+                  <span
+                    className="text-sm"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    {configMsg}
+                  </span>
+                ) : null}
+              </div>
+            </div>
+          ) : (
+            <Muted>正在读取配置…</Muted>
+          )}
+        </Card>
+      ) : null}
 
       <Card>
         <SectionTitle>状态面板</SectionTitle>
         {status ? (
-          <div className="mt-3">
+          <div className="mt-4">
             <div className="grid grid-cols-3 gap-3 text-center">
               <div>
                 <div className="text-xl font-bold">{status.matches_done}</div>
@@ -271,6 +515,39 @@ export default function BotPage() {
                   已跳过
                 </div>
               </div>
+              <div>
+                <div className="text-xl font-bold">
+                  {unknownNum(status.maxed_count)}
+                </div>
+                <div
+                  className="text-xs"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  满级球员
+                </div>
+              </div>
+              <div>
+                <div className="text-xl font-bold">
+                  {unknownNum(status.division)}
+                </div>
+                <div
+                  className="text-xs"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  天梯组别
+                </div>
+              </div>
+              <div>
+                <div className="text-xl font-bold">
+                  {unknownNum(status.rating)}
+                </div>
+                <div
+                  className="text-xs"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  实力评分
+                </div>
+              </div>
             </div>
             <p
               className="mt-3 text-sm"
@@ -295,15 +572,47 @@ export default function BotPage() {
               </p>
             )}
             {status.last_error && (
-              <p className="mt-1 text-sm" style={{ color: "#f87171" }}>
+              <p className="mt-1 text-sm" style={{ color: "var(--danger)" }}>
                 最近错误：{status.last_error}
               </p>
             )}
+            {status.warnings && status.warnings.length > 0 ? (
+              <p className="mt-1 text-sm" style={{ color: "var(--warn)" }}>
+                {status.warnings.join("；")}
+              </p>
+            ) : null}
+            {status.hotkey_available === false && (
+              <p className="mt-1 text-sm" style={{ color: "var(--warn)" }}>
+                全局热键不可用（Ctrl+T），请用界面按钮控制
+              </p>
+            )}
+            <div className="mt-3 flex flex-wrap gap-2">
+              <HotkeyChip config={config} />
+            </div>
           </div>
         ) : (
           <Muted>{error ?? "读取中…"}</Muted>
         )}
       </Card>
+
+      {showConfirm && selectedModule ? (
+        <StartConfirmDialog
+          moduleName={selectedModule.display_name}
+          firstTime={firstTime}
+          onConfirm={confirmStart}
+          onClose={() => setShowConfirm(false)}
+        />
+      ) : null}
+      {showManualStop ? (
+        <TextInputModal
+          title="发现问题，手动停止"
+          intro="将立即停止挂机并生成反馈包（日志 + 环境信息）。可补充一句当时看到的现象，方便定位。"
+          placeholder="例如：画面卡在选队界面不动…"
+          confirmLabel="停止并生成反馈包"
+          onConfirm={(note) => void onManualStop(note)}
+          onClose={() => setShowManualStop(false)}
+        />
+      ) : null}
     </PageContainer>
   );
 }

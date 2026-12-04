@@ -50,7 +50,7 @@ pub use p2p::{
     UDP_RULE_NAME,
 };
 pub use parse::{compute_jitter, compute_p95, parse_udp_packet, ParsedUdpPacket};
-pub use probe::{measure, measure_detailed, resolve_domain, tcp_latency};
+pub use probe::{measure, measure_detailed, resolve_domain, resolve_domain_timeout, tcp_latency};
 pub use servers::{
     infer_method, load_seed_servers, localize_label, ProbeMethod, SeedServer, ServerKind,
     SEED_DOMAINS,
@@ -60,7 +60,7 @@ pub use socket_map::{
     accelerator_ports, game_pids, game_ports, local_ipv4, process_name_of_pid,
     running_accelerators, ACCELERATOR_PROCESS_NAMES, GAME_PROCESS_NAMES,
 };
-pub use store::{ProbeTarget, TargetKind, TargetStore, STORE_VERSION};
+pub use store::{migrate_targets, ProbeTarget, TargetKind, TargetStore, STORE_VERSION};
 
 /// crate 版本（与 `Cargo.toml` 一致）。
 #[must_use]

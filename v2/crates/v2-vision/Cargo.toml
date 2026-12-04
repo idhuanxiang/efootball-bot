@@ -8,7 +8,7 @@ description = "efootball-bot v2 视觉层：复用 rust/vision-svc 的 YOLO26n /
 # 复用方式（a）：vision-svc 以 [lib] 目标导出（rust/vision-svc/src/lib.rs），
 # 本 crate 用 path 依赖直接用它的 infer / ocr / preproc / imgio；不复制文件。
 vision-svc = { path = "../../../rust/vision-svc" }
-# 与 vision-svc 同款 ort（load-dynamic + directml），只用于长行重读的
+# 与 vision-svc 同款 ort（load-dynamic + directml + cuda），只用于长行重读的
 # rec 会话；主推理仍走 vision-svc 的引擎。
-ort = { version = "2.0.0-rc.15", features = ["load-dynamic", "directml"] }
+ort = { version = "2.0.0-rc.15", features = ["load-dynamic", "directml", "cuda"] }
 jpeg-decoder = "0.3"

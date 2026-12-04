@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
 import {
+  fixFullscreen,
   friendlyInvokeError,
   netAddTarget,
   netMeasureAll,
+  netMeasureCancel,
   netOverlaySetVisible,
   netP2pDisable,
   netP2pEnable,
@@ -20,12 +22,14 @@ import type { NetStatus } from "../api";
 import {
   AccentButton,
   Card,
+  Checkbox,
   GhostButton,
   Muted,
   PageContainer,
   SectionTitle,
   Toggle,
 } from "../components/ui";
+import { Modal } from "../components/Modal";
 
 /**
  * 网络页（M4）：net_status 真实数据，1 秒轮询；目标表 CRUD、监控启停、
@@ -33,14 +37,25 @@ import {
  * 一律显示 "—"，不编造数据；后端命令未接入时友好降级。
  */
 
-/** 延迟类字段：-1 表示未知。 */
+/** 延迟类字段：-1 或非有限数表示未知。 */
 function ms(v: number): string {
-  return v < 0 ? "—" : `${v} ms`;
+  return typeof v !== "number" || !Number.isFinite(v) || v < 0
+    ? "—"
+    : `${v} ms`;
 }
 
-/** 丢包：-1 表示未知，不显示 0%/100%。 */
+/** 丢包：-1 表示未知，不显示 0%/100%。F10：一位小数。 */
 function loss(v: number): string {
-  return v < 0 ? "—" : `${v}%`;
+  return typeof v !== "number" || !Number.isFinite(v) || v < 0
+    ? "—"
+    : `${v.toFixed(1)}%`;
+}
+
+/** F5：信号格数，<0 或非有限数显示 —，不再是“-1.0 格”。 */
+function bars(v: number): string {
+  return typeof v !== "number" || !Number.isFinite(v) || v < 0
+    ? "—"
+    : v.toFixed(1);
 }
 
 function text(v: string): string {
@@ -62,9 +77,11 @@ function DelayCurve({ curve }: { curve: number[] }) {
   const W = 120;
   const H = 40;
   const max = Math.max(...pts);
+  // F17：全 0 点位时 max=0 会让 v/max 得 NaN，分母保底 1。
+  const safeMax = max > 0 ? max : 1;
   const step = pts.length > 1 ? W / (pts.length - 1) : W;
   const points = pts
-    .map((v, i) => `${(i * step).toFixed(1)},${(H - 2 - (v / max) * (H - 4)).toFixed(1)}`)
+    .map((v, i) => `${(i * step).toFixed(1)},${(H - 2 - (v / safeMax) * (H - 4)).toFixed(1)}`)
     .join(" ");
   return (
     <svg
@@ -89,8 +106,8 @@ function DelayCurve({ curve }: { curve: number[] }) {
 
 function Stat({ label, value }: { label: string; value: string }) {
   return (
-    <div>
-      <div className="text-xl font-bold">{value}</div>
+    <div className="min-w-0">
+      <div className="break-words text-xl font-bold">{value}</div>
       <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
         {label}
       </div>
@@ -111,6 +128,14 @@ export default function NetworkPage() {
   const [busy, setBusy] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [overlayMsg, setOverlayMsg] = useState<string | null>(null);
+  // F4：测速结果反馈；F8：待删除目标（Modal 确认用）
+  const [measureMsg, setMeasureMsg] = useState<string | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<TargetDto | null>(null);
+  // J3：延迟筛选（只看 ≤ N ms）+ 服务器文本筛选（纯前端）。
+  const [maxMs, setMaxMs] = useState("");
+  const [targetQuery, setTargetQuery] = useState("");
+  // J4：全屏兼容结果反馈。
+  const [fullscreenMsg, setFullscreenMsg] = useState<string | null>(null);
 
   // 新增目标表单
   const [newIp, setNewIp] = useState("");
@@ -192,10 +217,24 @@ export default function NetworkPage() {
   const connected = status?.connected === true;
   const monitoring = status?.monitoring === true;
 
+  // F4：测速结果不再丢弃——把返回的 {id, ms}[] 合并进 targets 显示出来。
   const onMeasureAll = () =>
     runAction("measure", async () => {
-      await netMeasureAll();
-    }, loadTargets);
+      const results = await netMeasureAll();
+      const hit = new Map(results.map((r) => [r.id, r.ms]));
+      setTargets((prev) =>
+        prev.map((t) => {
+          const r = hit.get(t.id);
+          return r !== undefined && r >= 0 ? { ...t, last_ms: r } : t;
+        }),
+      );
+      const shown = results.filter((r) => r.ms >= 0).length;
+      setMeasureMsg(
+        results.length === 0
+          ? "测速完成，未返回任何结果"
+          : `测速完成，已更新 ${shown} 个目标的延迟`,
+      );
+    });
 
   const onToggleMonitor = () =>
     runAction(
@@ -209,6 +248,44 @@ export default function NetworkPage() {
         await loadMatches();
       },
     );
+
+  // J2：测速取消（net_measure_cancel 置位，后端提前返回已测部分）。
+  const onMeasureCancel = async () => {
+    try {
+      await netMeasureCancel();
+      setMeasureMsg("已取消测速（保留已测出的结果）");
+    } catch (err) {
+      setMeasureMsg(friendlyInvokeError(err));
+    }
+  };
+
+  // J4：全屏兼容（把游戏窗口切无边框窗口化，Windows-only）。
+  const onFixFullscreen = async () => {
+    setFullscreenMsg(null);
+    setBusy("fullscreen");
+    try {
+      const r = await fixFullscreen();
+      setFullscreenMsg(r.message || "已切换");
+    } catch (err) {
+      setFullscreenMsg(friendlyInvokeError(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  // J3：纯前端过滤后的目标列表。
+  const maxMsNum = maxMs.trim() === "" ? null : Number(maxMs);
+  const q = targetQuery.trim().toLowerCase();
+  const shownTargets = targets.filter((t) => {
+    if (maxMsNum !== null && Number.isFinite(maxMsNum)) {
+      if (t.last_ms < 0 || t.last_ms > maxMsNum) return false;
+    }
+    if (q) {
+      const hay = `${t.label} ${t.ip} ${t.kind} ${t.country} ${t.region}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
 
   const onAddTarget = () => {
     const ip = newIp.trim();
@@ -242,8 +319,15 @@ export default function NetworkPage() {
     );
   };
 
+  // F8：删除确认改用应用内 Modal，不再用 window.confirm。
   const onRemoveTarget = (t: TargetDto) => {
-    if (!window.confirm(`确定删除目标「${t.label || t.ip}」吗？`)) return;
+    setPendingDelete(t);
+  };
+
+  const confirmRemoveTarget = () => {
+    const t = pendingDelete;
+    if (!t) return;
+    setPendingDelete(null);
     void runAction("remove", async () => {
       await netRemoveTarget(t.id);
     }, loadTargets);
@@ -302,6 +386,38 @@ export default function NetworkPage() {
     <PageContainer>
       <Card>
         <SectionTitle>网络状态</SectionTitle>
+        {/* J1 顶部总览行：游戏服 / GitHub / 更新源三通道状态 + 刷新总览。
+            GitHub 加速快捷入口不加（加速页不存在，见报告）。 */}
+        {status ? (
+          <div className="mt-3 flex flex-wrap items-center gap-3 text-sm">
+            {(
+              [
+                ["游戏服", status.game_channel],
+                ["GitHub", status.github_channel],
+                ["更新源", status.update_source_channel],
+              ] as const
+            ).map(([label, ch]) => (
+              <span key={label} className="flex items-center gap-1.5">
+                <span
+                  className="block h-2 w-2 rounded-full"
+                  style={{
+                    background:
+                      ch === "ok"
+                        ? "var(--toggle)"
+                        : ch === "down"
+                          ? "var(--danger)"
+                          : "var(--text-muted)",
+                  }}
+                />
+                {label}：
+                {ch === "ok" ? "正常" : ch === "down" ? "异常" : "未知"}
+              </span>
+            ))}
+            <GhostButton onClick={() => void loadStatus()}>
+              刷新总览
+            </GhostButton>
+          </div>
+        ) : null}
         <div className="mt-4 flex flex-wrap items-center gap-3">
           <span
             className="flex items-center gap-2 rounded-full px-3 py-1.5 text-sm font-semibold"
@@ -332,6 +448,11 @@ export default function NetworkPage() {
           <GhostButton onClick={onMeasureAll} disabled={busy !== null}>
             {busy === "measure" ? "测速中…" : "测速全部"}
           </GhostButton>
+          {busy === "measure" ? (
+            <GhostButton onClick={() => void onMeasureCancel()}>
+              取消测速
+            </GhostButton>
+          ) : null}
         </div>
         {status ? (
           <>
@@ -350,7 +471,7 @@ export default function NetworkPage() {
                 label={`服务器 RTT（${text(status.server_label)}）`}
                 value={ms(status.server_rtt_ms)}
               />
-              <Stat label="信号格数" value={status.bars.toFixed(1)} />
+              <Stat label="信号格数" value={bars(status.bars)} />
             </div>
             <div
               className="mt-4 grid grid-cols-2 gap-3 text-sm"
@@ -403,6 +524,11 @@ export default function NetworkPage() {
             轮询失败：{error}
           </p>
         ) : null}
+        {measureMsg ? (
+          <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
+            {measureMsg}
+          </p>
+        ) : null}
         {actionError ? (
           <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
             {actionError}
@@ -413,17 +539,57 @@ export default function NetworkPage() {
       <Card>
         <SectionTitle>目标</SectionTitle>
         <Muted>测速目标：标签 / IP / 端口 / 类型 / 国家·城市 / 最近延迟。</Muted>
+        {/* J3：延迟筛选 + 服务器文本筛选（纯前端）。 */}
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <label className="flex items-center gap-1.5 text-sm" style={{ color: "var(--text-secondary)" }}>
+            只看 ≤
+            <input
+              value={maxMs}
+              onChange={(e) => setMaxMs(e.target.value)}
+              placeholder="不限"
+              inputMode="numeric"
+              aria-label="只看延迟不超过多少毫秒"
+              className="w-20 rounded-lg px-2 py-1.5 text-sm outline-none"
+              style={inputStyle}
+            />
+            ms
+          </label>
+          <input
+            value={targetQuery}
+            onChange={(e) => setTargetQuery(e.target.value)}
+            placeholder="筛选服务器：标签 / IP / 地区…"
+            aria-label="筛选服务器"
+            className="w-56 rounded-lg px-2 py-1.5 text-sm outline-none"
+            style={inputStyle}
+          />
+          {targets.length > 0 ? (
+            <span className="text-xs" style={{ color: "var(--text-muted)" }}>
+              显示 {shownTargets.length} / {targets.length}
+            </span>
+          ) : null}
+        </div>
         {targetsError ? (
-          <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
-            {targetsError}
-          </p>
+          <div className="mt-3">
+            <p className="text-sm" style={{ color: "var(--danger)" }}>
+              目标列表加载失败：{targetsError}
+            </p>
+            <div className="mt-2">
+              <GhostButton onClick={() => void loadTargets()}>
+                重试
+              </GhostButton>
+            </div>
+          </div>
         ) : targets.length === 0 ? (
           <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
             暂无目标
           </p>
+        ) : shownTargets.length === 0 ? (
+          <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
+            没有符合筛选条件的目标
+          </p>
         ) : (
           <div className="mt-3 flex flex-col gap-2">
-            {targets.map((t) => (
+            {shownTargets.map((t) => (
               <div
                 key={t.id}
                 className="flex flex-wrap items-center gap-3 rounded-xl px-3 py-2.5 text-sm"
@@ -442,7 +608,7 @@ export default function NetworkPage() {
                     {t.use_icmp ? " · ICMP" : ""}
                   </div>
                 </div>
-                <span className="font-semibold">{ms(t.last_ms)}</span>
+                <span className="w-16 shrink-0 text-right font-semibold" style={{ fontVariantNumeric: "tabular-nums" }}>{ms(t.last_ms)}</span>
                 <span className="flex items-center gap-2 text-xs" style={{ color: "var(--text-secondary)" }}>
                   监控
                   <Toggle
@@ -548,7 +714,7 @@ export default function NetworkPage() {
                   平均 {ms(m.avg_ms)} · 最小 {ms(m.min_ms)} · 最大 {ms(m.max_ms)} ·
                   P95 {ms(m.p95_ms)} · 抖动 {ms(m.jitter_ms)} · 丢包 {loss(m.loss_pct)} ·
                   采样 {m.samples} · 时长 {m.duration_sec}s · 评级 {m.grade || "—"} ·
-                  信号 {m.bars.toFixed(1)} 格
+                  信号 {bars(m.bars)} 格
                   {m.tcping_ms >= 0 ? ` · TCPing ${m.tcping_ms} ms` : ""}
                 </div>
               </div>
@@ -568,11 +734,11 @@ export default function NetworkPage() {
           <div className="mt-3 flex flex-col gap-2 text-sm">
             <div className="flex justify-between gap-4">
               <span style={{ color: "var(--text-secondary)" }}>P2P</span>
-              <span className="font-medium">{p2p.enabled ? "已开启" : "未开启"}</span>
+              <span className="text-right font-medium">{p2p.enabled ? "已开启" : "未开启"}</span>
             </div>
             <div className="flex justify-between gap-4">
               <span style={{ color: "var(--text-secondary)" }}>TCP</span>
-              <span className="font-medium">{p2p.tcp_enabled ? "已开启" : "未开启"}</span>
+              <span className="text-right font-medium">{p2p.tcp_enabled ? "已开启" : "未开启"}</span>
             </div>
             {p2p.diagnose ? (
               <p style={{ color: "var(--text-secondary)" }}>{p2p.diagnose}</p>
@@ -595,10 +761,10 @@ export default function NetworkPage() {
         </label>
         <div className="mt-3 flex flex-wrap items-center gap-3">
           <label className="flex items-center gap-2 text-sm">
-            <input
-              type="checkbox"
+            <Checkbox
               checked={tcpToo}
-              onChange={(e) => setTcpToo(e.target.checked)}
+              onChange={setTcpToo}
+              label="同时开启 TCP"
             />
             同时开启 TCP
           </label>
@@ -621,20 +787,40 @@ export default function NetworkPage() {
         <Muted>
           覆盖层为置顶透明小窗；独占全屏下会被游戏盖住，请用无边框/窗口化运行游戏。
         </Muted>
-        <div className="mt-4 flex flex-wrap gap-3">
+        <div className="mt-3 flex flex-wrap gap-3">
           <AccentButton onClick={() => onOverlay(true)} disabled={busy !== null}>
             {busy === "overlay" ? "处理中…" : "显示覆盖层"}
           </AccentButton>
           <GhostButton onClick={() => onOverlay(false)} disabled={busy !== null}>
             隐藏覆盖层
           </GhostButton>
+          {/* J4：全屏兼容（切无边框窗口化）。 */}
+          <GhostButton onClick={() => void onFixFullscreen()} disabled={busy !== null}>
+            {busy === "fullscreen" ? "处理中…" : "全屏兼容（切无边框）"}
+          </GhostButton>
         </div>
+        {fullscreenMsg ? (
+          <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
+            {fullscreenMsg}
+          </p>
+        ) : null}
         {overlayMsg ? (
           <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
             {overlayMsg}
           </p>
         ) : null}
       </Card>
+
+      {pendingDelete ? (
+        <Modal
+          title="删除目标"
+          confirmLabel="删除"
+          onConfirm={confirmRemoveTarget}
+          onClose={() => setPendingDelete(null)}
+        >
+          确定删除目标「{pendingDelete.label || pendingDelete.ip}」吗？
+        </Modal>
+      ) : null}
     </PageContainer>
   );
 }

@@ -13,7 +13,7 @@ name = "vision_svc"
 path = "src/lib.rs"
 
 [dependencies]
-ort = { version = "2.0.0-rc.15", features = ["load-dynamic", "directml"] }
+ort = { version = "2.0.0-rc.15", features = ["load-dynamic", "directml", "cuda"] }
 serde = { version = "1", features = ["derive"] }
 png = "0.17"
 serde_json = "1"

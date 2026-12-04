@@ -10,6 +10,8 @@
 //! - C# 有帧像素输入（绿勾 / 蓝按钮探针）；Rust 的 `Observation` 没有像素，
 //!   对应分支按 C# `frame == null` 的降级路径走，见各用例注释。
 
+use std::time::Duration;
+
 use v2_bot::match_brain::{
     has_live_match_hud, is_in_match_advance, is_replay_cutscene, is_skip_overlay,
     is_watermark_page, MatchBrain, PageKind, ScreenProbes,
@@ -186,7 +188,10 @@ fn decide_unknown_in_match_replay_many_words_taps_fast() {
         w("射门", 0.62, 0.78),
     ]);
     let actions = drive_all(&mut brain, &o, 13);
-    assert_eq!(actions[12], BotAction::Confirm);
+    assert_eq!(
+        actions[12],
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), 300)
+    );
     assert!(!actions.contains(&BotAction::Wait(4000)));
 }
 
@@ -215,13 +220,19 @@ fn decide_unknown_in_match_many_words_no_hint_still_taps() {
     assert_eq!(actions[0], BotAction::Wait(4000));
     assert_eq!(actions[1], BotAction::Wait(4000));
     assert_eq!(actions[2], BotAction::Wait(4000));
-    assert!(actions[3..].iter().all(|a| *a == BotAction::Confirm));
-    assert_eq!(actions[12], BotAction::Confirm);
+    assert!(actions[3..]
+        .iter()
+        .all(|a| *a == BotAction::WaitAfter(Box::new(BotAction::Confirm), 600)));
+    assert_eq!(
+        actions[12],
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), 600)
+    );
 }
 
 #[test]
 fn decide_unknown_in_match_many_words_no_hint_escapes_at_30() {
-    // 同上形态推到逃生阈值（streak 30）：不再快按，改走周期 B 逃生。
+    // 同上形态推到逃生阈值（streak 30 + 同页墙钟 120s 双重门，B9）：
+    // 墙钟未到时继续快按，墙钟一到改走 B 逃生。
     let mut brain = brain_in_match();
     let o = obs(vec![
         w("控球率", 0.30, 0.30),
@@ -238,12 +249,15 @@ fn decide_unknown_in_match_many_words_no_hint_escapes_at_30() {
         w("Griezmann", 0.55, 0.80),
         w("教练", 0.30, 0.88),
     ]);
-    let actions = drive_all(&mut brain, &o, 31);
-    assert_eq!(actions[30], BotAction::Back);
+    // 先推 1 拍建立同页 streak，再把墙钟拨过 120s，然后推满 30 轮。
+    let mut actions = drive_all(&mut brain, &o, 1);
+    brain.advance_streak_clock(Duration::from_secs(130));
+    actions.extend(drive_all(&mut brain, &o, 30));
     assert_eq!(
-        actions.iter().filter(|a| **a == BotAction::Confirm).count(),
-        27
+        actions[30],
+        BotAction::WaitAfter(Box::new(BotAction::Back), 2400)
     );
+    assert_eq!(actions.iter().filter(|a| a.is_confirm()).count(), 27);
 }
 
 #[test]
@@ -259,10 +273,10 @@ fn decide_unknown_no_context_replay_frame_waits_then_probes() {
             BotAction::Wait(4000),
             BotAction::Wait(4000),
             BotAction::Wait(4000),
-            BotAction::Confirm,
-            BotAction::Confirm,
-            BotAction::Confirm,
-            BotAction::Back,
+            BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000),
+            BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000),
+            BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000),
+            BotAction::WaitAfter(Box::new(BotAction::Back), 2400),
         ]
     );
 }
@@ -271,10 +285,21 @@ fn decide_unknown_no_context_replay_frame_waits_then_probes() {
 
 #[test]
 fn decide_in_match_replay_title_word_taps_fast() {
-    for word in ["今天的进球", "精彩回放", "集锦", "全场最佳"] {
+    // “今天的进球”走 HasConfirm 过场分支（600ms），“精彩回放/集锦”走 InMatch
+    // 回放分支（350ms），“全场最佳”落 HasConfirm 弹窗阶梯（2000ms）。
+    for (word, wait) in [
+        ("今天的进球", 600),
+        ("精彩回放", 350),
+        ("集锦", 350),
+        ("全场最佳", 2000),
+    ] {
         let mut brain = brain_in_match();
         let o = obs(vec![w(word, 0.50, 0.12), w("Kylian Mbappe", 0.55, 0.62)]);
-        assert_eq!(brain.decide(&o), BotAction::Confirm, "{word}");
+        assert_eq!(
+            brain.decide(&o),
+            BotAction::WaitAfter(Box::new(BotAction::Confirm), wait),
+            "{word}"
+        );
     }
 }
 
@@ -289,14 +314,20 @@ fn decide_has_confirm_replay_popup_many_words_keeps_tapping() {
         w("评分 8.9", 0.50, 0.40),
         w("下一步", 0.86, 0.92),
     ]);
-    assert_eq!(drive(&mut brain, &o, 4), BotAction::Confirm);
+    assert_eq!(
+        drive(&mut brain, &o, 4),
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000)
+    );
 }
 
 #[test]
 fn decide_unknown_in_match_skip_overlay_taps_fast() {
     let mut brain = brain_in_match();
     let o = obs(vec![w("跳过", 0.50, 0.50)]);
-    assert_eq!(brain.decide(&o), BotAction::Confirm);
+    assert_eq!(
+        brain.decide(&o),
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), 350)
+    );
 }
 
 // ---------------- ④ 安全边界 ----------------
@@ -372,9 +403,15 @@ fn decide_has_confirm_cancel_word_moves_up_first() {
         vec![det(2, 0.9, 0.58, 0.72)],
     );
     assert_eq!(brain.classify(&o), PageKind::HasConfirm);
-    assert_eq!(brain.decide(&o), BotAction::DpadUp);
+    assert_eq!(
+        brain.decide(&o),
+        BotAction::WaitAfter(Box::new(BotAction::DpadUp), 250)
+    );
     // 下一拍打出队列里的 Confirm（上移+A 序列）。
-    assert_eq!(brain.decide(&o), BotAction::Confirm);
+    assert_eq!(
+        brain.decide(&o),
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000)
+    );
 }
 
 #[test]
@@ -384,7 +421,10 @@ fn decide_in_match_skip_banner_presses_pause() {
     let mut brain = brain_in_match();
     let o = obs(vec![w("0:57", 0.20, 0.06), w("跳过比赛", 0.86, 0.055)]);
     assert_eq!(brain.classify(&o), PageKind::InMatch);
-    assert_eq!(brain.decide(&o), BotAction::Start);
+    assert_eq!(
+        brain.decide(&o),
+        BotAction::WaitAfter(Box::new(BotAction::Start), 3000)
+    );
 }
 
 #[test]
@@ -410,7 +450,10 @@ fn decide_in_match_grass_does_not_block_quick_advance() {
         w("FRA", 0.06, 0.055),
         w("38:28", 0.27, 0.055),
     ]);
-    assert_eq!(brain.decide(&o), BotAction::Confirm);
+    assert_eq!(
+        brain.decide(&o),
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), 200)
+    );
 }
 
 #[test]
@@ -444,7 +487,10 @@ fn decide_in_match_no_clock_no_overlay_taps_fast() {
         w("REAL MADRID", 0.30, 0.40),
         w("BARCELONA", 0.60, 0.40),
     ]);
-    assert_eq!(decide_pitch(&mut brain, &o), BotAction::Confirm);
+    assert_eq!(
+        decide_pitch(&mut brain, &o),
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), 600)
+    );
 }
 
 #[test]
@@ -458,7 +504,10 @@ fn decide_in_match_clock_lost_taps_fast() {
         w("20", 0.10, 0.86),
         w("14", 0.80, 0.885),
     ]);
-    assert_eq!(decide_pitch(&mut brain, &o), BotAction::Confirm);
+    assert_eq!(
+        decide_pitch(&mut brain, &o),
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), 600)
+    );
 }
 
 #[test]
@@ -471,7 +520,10 @@ fn decide_in_match_no_clock_no_hud_few_words_taps_fast() {
         w("Al Nassr", 0.50, 0.54),
         w("Wembley", 0.50, 0.86),
     ]);
-    assert_eq!(decide_pitch(&mut brain, &o), BotAction::Confirm);
+    assert_eq!(
+        decide_pitch(&mut brain, &o),
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), 600)
+    );
 }
 
 #[test]
@@ -517,13 +569,24 @@ fn decide_in_match_stats_page_many_words_does_not_take_no_clock_fast_tap() {
 
 #[test]
 fn decide_in_match_timeout_escapes() {
-    // 远超一场比赛时长仍停在比赛画面才 B 逃生（streak 300）。
-    // brain_in_match 已先吃掉 streak 0，所以第 300 次 drive 调用即 streak 300。
+    // 远超一场比赛时长仍停在比赛画面才 B 逃生（墙钟 30 分钟，B9：
+    // 旧轮数口径在 Rust 拍速下 1~2 分钟就 B）；B 逃生后按 10 秒节奏节流，
+    // 不每拍都 B（B 在比赛中是铲球）。
     let mut brain = brain_in_match();
-    let actions = drive_all(&mut brain, &clock_obs(), 301);
-    assert!(actions[..299].iter().all(|a| *a == BotAction::IdleTap));
-    assert_eq!(actions[299], BotAction::Back);
-    assert_eq!(actions[300], BotAction::Back);
+    let o = clock_obs();
+    assert_eq!(brain.decide(&o), BotAction::IdleTap);
+    brain.advance_streak_clock(Duration::from_secs(31 * 60));
+    assert_eq!(
+        brain.decide(&o),
+        BotAction::WaitAfter(Box::new(BotAction::Back), 2400)
+    );
+    // 紧接着下一拍仍在节流内：不 B，回到 IdleTap。
+    assert_eq!(brain.decide(&o), BotAction::IdleTap);
+    brain.advance_streak_clock(Duration::from_secs(11));
+    assert_eq!(
+        brain.decide(&o),
+        BotAction::WaitAfter(Box::new(BotAction::Back), 2400)
+    );
 }
 
 // ---------------- 其它分支（分类 + 决策对照） ----------------
@@ -550,7 +613,10 @@ fn decide_match_hub_focus_moves_right_or_confirms() {
     let mut brain = MatchBrain::new();
     let hub = obs(vec![w("比赛", 0.20, 0.10), w("锦标赛", 0.40, 0.40)]);
     assert_eq!(brain.classify(&hub), PageKind::MatchHub);
-    assert_eq!(brain.decide(&hub), BotAction::DpadRight);
+    assert_eq!(
+        brain.decide(&hub),
+        BotAction::WaitAfter(Box::new(BotAction::DpadRight), 1500)
+    );
     // 焦点在目标卡（读到“我的联赛”）才按 A，绝不盲按试进当前卡。
     let mut brain2 = MatchBrain::new();
     let focused = obs(vec![
@@ -558,7 +624,10 @@ fn decide_match_hub_focus_moves_right_or_confirms() {
         w("锦标赛", 0.40, 0.40),
         w("我的联赛", 0.50, 0.50),
     ]);
-    assert_eq!(brain2.decide(&focused), BotAction::Confirm);
+    assert_eq!(
+        brain2.decide(&focused),
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2500)
+    );
 }
 
 #[test]
@@ -566,13 +635,22 @@ fn decide_key_match_and_purchase_dialogs_move_up_first() {
     let mut brain = MatchBrain::new();
     let key = obs(vec![w("关键比赛", 0.50, 0.30), w("OK", 0.50, 0.70)]);
     assert_eq!(brain.classify(&key), PageKind::KeyMatchDialog);
-    assert_eq!(brain.decide(&key), BotAction::DpadUp);
-    assert_eq!(brain.decide(&key), BotAction::Confirm);
+    assert_eq!(
+        brain.decide(&key),
+        BotAction::WaitAfter(Box::new(BotAction::DpadUp), 250)
+    );
+    assert_eq!(
+        brain.decide(&key),
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2500)
+    );
 
     let mut brain2 = MatchBrain::new();
     let buy = obs(vec![w("使用物品", 0.50, 0.30), w("取消", 0.50, 0.70)]);
     assert_eq!(brain2.classify(&buy), PageKind::PurchaseDialog);
-    assert_eq!(brain2.decide(&buy), BotAction::DpadUp);
+    assert_eq!(
+        brain2.decide(&buy),
+        BotAction::WaitAfter(Box::new(BotAction::DpadUp), 250)
+    );
 }
 
 #[test]
@@ -584,11 +662,17 @@ fn decide_match_pause_win_or_back() {
         w("对局获胜", 0.30, 0.20),
     ]);
     assert_eq!(brain.classify(&winnable), PageKind::MatchPause);
-    assert_eq!(brain.decide(&winnable), BotAction::Confirm);
+    assert_eq!(
+        brain.decide(&winnable),
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2600)
+    );
 
     let mut brain2 = MatchBrain::new();
     let no_win = obs(vec![w("跳过比赛", 0.14, 0.13), w("比赛回放", 0.14, 0.35)]);
-    assert_eq!(brain2.decide(&no_win), BotAction::Back);
+    assert_eq!(
+        brain2.decide(&no_win),
+        BotAction::WaitAfter(Box::new(BotAction::Back), 2600)
+    );
 }
 
 #[test]
@@ -597,17 +681,26 @@ fn decide_menu_pages() {
     let mut brain = MatchBrain::new();
     let league = obs(vec![w("前往比赛", 0.50, 0.50)]);
     assert_eq!(brain.classify(&league), PageKind::LeaguePage);
-    assert_eq!(brain.decide(&league), BotAction::Confirm);
+    assert_eq!(
+        brain.decide(&league),
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2500)
+    );
 
     let mut brain2 = MatchBrain::new();
     let gacha = obs(vec![w("有限次数抽取", 0.50, 0.30)]);
     assert_eq!(brain2.classify(&gacha), PageKind::GachaPage);
-    assert_eq!(brain2.decide(&gacha), BotAction::Back);
+    assert_eq!(
+        brain2.decide(&gacha),
+        BotAction::WaitAfter(Box::new(BotAction::Back), 2600)
+    );
 
     let mut brain3 = MatchBrain::new();
     let pay = obs(vec![w("付款确认", 0.50, 0.30), w("取消", 0.50, 0.70)]);
     assert_eq!(brain3.classify(&pay), PageKind::PaymentConfirmDialog);
-    assert_eq!(brain3.decide(&pay), BotAction::Confirm);
+    assert_eq!(
+        brain3.decide(&pay),
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2600)
+    );
 }
 
 #[test]
@@ -631,7 +724,7 @@ fn decide_boot_splash_and_not_logged_in_login_nav() {
         vec![
             BotAction::DpadDown,
             BotAction::DpadRight,
-            BotAction::Confirm,
+            BotAction::WaitAfter(Box::new(BotAction::Confirm), 7500),
         ]
     );
 
@@ -646,12 +739,18 @@ fn decide_start_fulltime_campaign_and_squad_pages() {
     let mut brain = MatchBrain::new();
     let start = obs(vec![w("球场", 0.50, 0.50), w("下一步", 0.50, 0.90)]);
     assert_eq!(brain.classify(&start), PageKind::MatchStartPage);
-    assert_eq!(brain.decide(&start), BotAction::Confirm);
+    assert_eq!(
+        brain.decide(&start),
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), 3000)
+    );
 
     let mut brain2 = MatchBrain::new();
     let full = obs(vec![w("全场", 0.62, 0.074), w("下一步", 0.86, 0.92)]);
     assert_eq!(brain2.classify(&full), PageKind::FullTime);
-    assert_eq!(brain2.decide(&full), BotAction::Confirm);
+    assert_eq!(
+        brain2.decide(&full),
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000)
+    );
 
     let mut brain3 = MatchBrain::new();
     let campaign = obs(vec![
@@ -659,12 +758,18 @@ fn decide_start_fulltime_campaign_and_squad_pages() {
         w("继续", 0.50, 0.90),
     ]);
     assert_eq!(brain3.classify(&campaign), PageKind::CampaignGridPage);
-    assert_eq!(brain3.decide(&campaign), BotAction::Confirm);
+    assert_eq!(
+        brain3.decide(&campaign),
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2200)
+    );
 
     let mut brain4 = MatchBrain::new();
     let squad = obs(vec![w("替补球员", 0.20, 0.30), w("整体实力", 0.80, 0.30)]);
     assert_eq!(brain4.classify(&squad), PageKind::LeagueSquadPage);
-    assert_eq!(brain4.decide(&squad), BotAction::Back);
+    assert_eq!(
+        brain4.decide(&squad),
+        BotAction::WaitAfter(Box::new(BotAction::Back), 2500)
+    );
 }
 
 #[test]
@@ -674,7 +779,10 @@ fn decide_history_and_info_pages_wait_once_then_back() {
     let history = obs(vec![w("比赛历史", 0.50, 0.10), w("返回", 0.50, 0.90)]);
     assert_eq!(brain.classify(&history), PageKind::MatchHistory);
     assert_eq!(brain.decide(&history), BotAction::Wait(1200));
-    assert_eq!(brain.decide(&history), BotAction::Back);
+    assert_eq!(
+        brain.decide(&history),
+        BotAction::WaitAfter(Box::new(BotAction::Back), 2500)
+    );
 
     let mut brain2 = MatchBrain::new();
     let info = obs(vec![
@@ -696,5 +804,8 @@ fn decide_history_and_info_pages_wait_once_then_back() {
         brain2.decide_with_probes(&info, &probes),
         BotAction::Wait(1200)
     );
-    assert_eq!(brain2.decide_with_probes(&info, &probes), BotAction::Back);
+    assert_eq!(
+        brain2.decide_with_probes(&info, &probes),
+        BotAction::WaitAfter(Box::new(BotAction::Back), 2500)
+    );
 }

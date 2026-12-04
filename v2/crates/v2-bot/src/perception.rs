@@ -8,6 +8,9 @@
 
 pub use v2_vision::{Detect, Word};
 
+use crate::popup_brain::PopupButton;
+use crate::probes::ScreenProbes;
+
 /// 一帧的感知结果。
 #[derive(Debug, Clone, Default)]
 pub struct Observation {
@@ -21,6 +24,14 @@ pub struct Observation {
     pub width: u32,
     /// 帧高（像素）。
     pub height: u32,
+    /// 像素探针结果（G01：引擎 `observe()` 每帧从 BGRA 算出；
+    /// `has_pixels == false` = 无像素输入，退回词路行为）。
+    pub probes: ScreenProbes,
+    /// 比赛页磁贴焦点格（G37：`probes::find_focused_slot`，`None` = 判不出）。
+    pub focused_hub_slot: Option<usize>,
+    /// 弹窗按钮（含像素亮度/青蓝探针，G14：引擎 `observe()` 算出；
+    /// 为空 = 无像素输入，`PopupBrain` 走词路保守路径）。
+    pub popup_buttons: Vec<PopupButton>,
 }
 
 impl Observation {
@@ -43,16 +54,24 @@ impl Observation {
     }
 
     /// 整串文本是否包含 `needle`（子串匹配，与 C# `ContainsJoined` 同语义）。
+    ///
+    /// G02：匹配底本与 needle 都走繁简归一（`ocr_norm::normalize_text`），
+    /// 「關鍵比賽」等繁体误读帧也能命中；原始词文本与日志不受影响。
     #[must_use]
     pub fn contains_joined(&self, needle: &str) -> bool {
-        self.joined_text().contains(needle)
+        let hay = crate::ocr_norm::normalize_text(&self.joined_text());
+        let n = crate::ocr_norm::normalize_text(needle);
+        if n.chars().any(|c| c.is_ascii_alphabetic()) {
+            hay.to_lowercase().contains(&n.to_lowercase())
+        } else {
+            hay.contains(&n)
+        }
     }
 
-    /// 是否包含任意一个候选词（与 C# `ContainsAny` 同语义）。
+    /// 是否包含任意一个候选词（与 C# `ContainsAny` 同语义，归一后匹配）。
     #[must_use]
     pub fn contains_any(&self, needles: &[&str]) -> bool {
-        let joined = self.joined_text();
-        needles.iter().any(|n| joined.contains(n))
+        needles.iter().any(|n| self.contains_joined(n))
     }
 
     /// OCR 词数。

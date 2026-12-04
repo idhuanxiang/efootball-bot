@@ -19,8 +19,10 @@
 //! 与 C# SimdPaddle 的一处已知差异由本层补齐（见 [`Vision::recognize`]）：
 //! vision-svc 的 `OcrEngine` 把每行 rec 输入宽压到 320，宽高比大的长行
 //!（如介绍页正文）会被压扁 3 倍，细笔画（`AI` 的 `I`）在 rec 下采样里
-//! 消失；C# 侧能读出 `对阵AI`。本层对这类长行做保守重读：只用更大的
-//! rec 宽度（1024）重认，且只在读出**更多字**时替换原文。
+//! 消失；C# 侧能读出 `对阵AI`。本层按 C# `OcrTuning.LineReread` 的规则对
+//! 碎词行做保守重读：整行包围盒裁切、宽 1024 重认，只在规范化文本变长时
+//! 替换原文；默认关闭（与 C# `OcrPerf.LineReread = false` 一致），
+//! 由 [`VisionOptions`] 开启。
 
 use std::error::Error;
 use std::io;
@@ -34,10 +36,14 @@ pub use vision_svc::infer::{Detect, Ep, ModelPaths, OcrEngine, YoloEngine};
 pub use vision_svc::ocr::Word;
 pub use vision_svc::preproc::Bgra;
 
+/// 捕获后端偏好记录（`capture-backend.json`，C# `CaptureBackendMemory` 的 v2 版）。
+/// 纯文件 IO，与平台无关，故不在 `#[cfg(windows)]` 之内。
+pub mod backend_memory;
+pub use backend_memory::{BackendMemoryEntry, CaptureBackendKind};
 #[cfg(windows)]
 pub mod capture;
 #[cfg(windows)]
-pub use capture::{DxgiCapturer, WgcCapturer};
+pub use capture::{DxgiCapturer, GdiCapturer, WgcCapturer};
 
 /// YOLO26n 的 9 个类别，与 `models/yolo/classes.txt` 与
 /// `training/dataset/data.yaml` 的顺序一致。
@@ -53,7 +59,8 @@ pub const YOLO_CLASSES: [&str; 9] = [
     "sort_arrow_down",
 ];
 
-/// YOLO 输入尺寸（与 C# `YoloDetector`、vision-svc 一致）。
+/// YOLO 输入尺寸：模型元数据读不到/动态维时的回退值（与 C# `YoloDetector`
+/// `ResolveInputSize` 的 640 回退一致；vision-svc 优先从会话元数据读）。
 pub const YOLO_INPUT_SIZE: u32 = 640;
 /// YOLO 默认置信度阈值（与 C# `YoloDetector` 默认参数一致）。
 pub const YOLO_DEFAULT_SCORE_THRESH: f32 = 0.25;
@@ -61,11 +68,10 @@ pub const YOLO_DEFAULT_SCORE_THRESH: f32 = 0.25;
 pub const YOLO_DEFAULT_IOU_THRESH: f32 = 0.45;
 /// OCR det 长边上限（与 vision-svc `--det-limit` 默认值一致）。
 pub const OCR_DEFAULT_DET_LIMIT: u32 = 960;
-/// 长行重读的触发线：行按高 48 缩放后的 rec 宽度超过该值，说明 base rec
-/// 已把它压扁（vision-svc 的 rec 宽上限就是 320）。
-pub const REREAD_TRIGGER_W: f32 = 320.0;
 /// 长行重读的 rec 宽度上限（实测 508px 宽、25px 高的行需 975）。
 pub const REREAD_MAX_W: u32 = 1024;
+/// 长行重读的单帧行数上限默认值（与 C# `OcrTuning.LineRereadMaxLines` 一致）。
+pub const REREAD_DEFAULT_MAX_LINES: usize = 12;
 
 /// 默认推理后端：CPU（所有平台）。
 #[must_use]
@@ -76,9 +82,13 @@ pub fn default_ep() -> Ep {
 /// 按名字解析推理后端。`dml` / `directml` / `auto` / `gpu` 只在 Windows
 /// 上启用 DirectML；其它平台上一律回落 CPU（DirectML 需要 Windows 的
 /// `onnxruntime.dll`，Linux 上不存在）。
+/// `cuda` 在所有平台都认（CUDA 是跨平台 EP）：有 CUDA EP 时用，
+/// 无则由会话装配回落 CPU 并记日志（见 vision-svc `commit_session`），
+/// 不再像以前那样静默落到 CPU。
 #[must_use]
 pub fn resolve_ep(name: &str) -> Ep {
     match name {
+        "cuda" => Ep::Cuda,
         "dml" | "directml" | "auto" | "gpu" => {
             #[cfg(windows)]
             {
@@ -238,11 +248,14 @@ pub trait Capturer {
     fn recycle(&mut self, buf: Vec<u8>);
 }
 
-/// 打开捕获器。`backend`: `"dxgi"` | `"wgc"` | 其它（= auto：有窗口时
-/// 优先 WGC，失败回退 DXGI；整屏走 DXGI），与 vision-svc 的
-/// `Capturer::new` 同语义；`hwnd = 0` 表示整块主屏（仅 DXGI）。
+/// 打开捕获器。`backend`: `"dxgi"` | `"wgc"` | `"gdi"` | 其它（= auto：
+/// 先读偏好文件，未过期的 GDI 判定直连 GDI，否则 WGC → DXGI → GDI
+/// 依次尝试），与 vision-svc 的 `Capturer::new` 同语义；`hwnd = 0`
+/// 表示整块主屏（仅 DXGI；GDI 需要窗口句柄）。
+/// 偏好文件位置用默认数据目录（exe 旁 `data\`，`EFOOTBALL_BOT_DATA_DIR`
+/// 可覆盖）；宿主侧应调 [`open_capturer_with_data_dir`] 传真实数据目录。
 ///
-/// Linux 上返回 `Unsupported` 错误：DXGI/WGC 是 Windows API，测试与
+/// Linux 上返回 `Unsupported` 错误：DXGI/WGC/GDI 是 Windows API，测试与
 /// 离线推理走图片文件（[`load_image_bgra`]）不走捕获。
 pub fn open_capturer(backend: &str, hwnd: isize) -> io::Result<Box<dyn Capturer>> {
     #[cfg(windows)]
@@ -254,9 +267,86 @@ pub fn open_capturer(backend: &str, hwnd: isize) -> io::Result<Box<dyn Capturer>
         let _ = (backend, hwnd);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "屏幕捕获（DXGI/WGC）仅支持 Windows；Linux 上请用图片文件离线推理",
+            "屏幕捕获（DXGI/WGC/GDI）仅支持 Windows；Linux 上请用图片文件离线推理",
         ))
     }
+}
+
+/// 同 [`open_capturer`]，偏好文件（`capture-backend.json`）读写落在这个
+/// `data_dir` 下（宿主侧传 `BotHost::data_dir()`；见 G09-③）。
+/// Linux 上同样返回 `Unsupported` 错误。
+pub fn open_capturer_with_data_dir(
+    backend: &str,
+    hwnd: isize,
+    data_dir: PathBuf,
+) -> io::Result<Box<dyn Capturer>> {
+    #[cfg(windows)]
+    {
+        capture::create_capturer_with_data_dir(backend, hwnd, data_dir)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (backend, hwnd, data_dir);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "屏幕捕获（DXGI/WGC/GDI）仅支持 Windows；Linux 上请用图片文件离线推理",
+        ))
+    }
+}
+
+/// `Vision::from_models_dir` 的选项（与 C# `OcrPerfConfig` / `OcrTuning` 对应）。
+/// 调用方（`BotEngine::load_vision`）应从 `AppConfig.ocr_perf` 传入：
+/// - `det_limit`：`config.ocr_perf.det_limit_side_length`（i32 转 u32），
+///   0 = 默认 960（`OcrPerf.DetLimitSideLength` 为 0 时 Sdcb 默认 960）；
+/// - `line_reread`：`config.ocr_perf.line_reread`，默认 false
+///   （`OcrPerf.LineReread` 默认关闭）；
+/// - `max_lines`：单帧最多重读行数，C# `OcrTuning.LineRereadMaxLines` 默认 12，
+///   `OcrPerfConfig` 里没有对应字段，调用方传 12 即可。
+/// - `prefer_int8`：优先加载 `models/v6/int8/` 下的 int8 量化模型
+///   （C# `RapidV6OcrBackend(preferInt8 = true)` 同款；CPU 约 2–4x，
+///   缺失/损坏自动回退 fp32，绝不因量化模型问题启动失败）。
+#[derive(Clone, Copy, Debug)]
+pub struct VisionOptions {
+    /// OCR 检测长边上限（像素）；0 = 960。
+    pub det_limit: u32,
+    /// 是否开启碎词行重读。
+    pub line_reread: bool,
+    /// 单帧最多重读行数。
+    pub max_lines: usize,
+    /// 是否优先加载 int8 量化 OCR 模型。
+    pub prefer_int8: bool,
+}
+
+impl Default for VisionOptions {
+    fn default() -> Self {
+        Self {
+            det_limit: 0,
+            line_reread: false,
+            max_lines: REREAD_DEFAULT_MAX_LINES,
+            prefer_int8: true,
+        }
+    }
+}
+
+/// int8 模型选型（纯函数，可单测）：`prefer_int8` 为真且
+/// `models/v6/int8/PP-OCRv6_{det,rec}_small_int8.onnx` 存在时返回 int8 路径，
+/// 否则返回 fp32 路径。返回 `(det, rec, det_int8, rec_int8)`。
+/// 与 C# `RapidV6OcrBackend` 的文件布局一致（只认 `v6/int8/` 下两个文件）。
+#[must_use]
+pub fn select_ocr_model_paths(dir: &Path, prefer_int8: bool) -> (PathBuf, PathBuf, bool, bool) {
+    let fp32_det = dir.join("v6").join("PP-OCRv6_det_small.onnx");
+    let fp32_rec = dir.join("v6").join("PP-OCRv6_rec_small.onnx");
+    let int8_dir = dir.join("v6").join("int8");
+    let int8_det = int8_dir.join("PP-OCRv6_det_small_int8.onnx");
+    let int8_rec = int8_dir.join("PP-OCRv6_rec_small_int8.onnx");
+    let use_det = prefer_int8 && int8_det.exists();
+    let use_rec = prefer_int8 && int8_rec.exists();
+    (
+        if use_det { int8_det } else { fp32_det },
+        if use_rec { int8_rec } else { fp32_rec },
+        use_det,
+        use_rec,
+    )
 }
 
 /// 装配好的视觉管线：YOLO26n + PP-OCR，共享一个 ort 环境
@@ -266,8 +356,15 @@ pub struct Vision {
     pub yolo: Option<YoloEngine>,
     /// OCR 引擎；模型文件缺失时为 `None`。
     pub ocr: Option<OcrEngine>,
+    /// OCR 是否实际跑在 int8 量化模型上（det/rec 任一为 int8 即为真；
+    /// 诊断与状态展示用，与 C# `RapidV6OcrBackend.Label` 的 int8 标注同义）。
+    pub ocr_int8: bool,
     /// 长行重读的 rec 会话；建不出时为 `None`（重读关闭，只出 base 结果）。
     reread: Option<RereadRec>,
+    /// 是否开启碎词行重读（见 [`VisionOptions::line_reread`]）。
+    line_reread: bool,
+    /// 单帧最多重读行数（见 [`VisionOptions::max_lines`]）。
+    max_lines: usize,
     /// YOLO 类别名（读自 `classes.txt`；读不到时用 [`YOLO_CLASSES`]）。
     pub classes: Vec<String>,
     /// 模型目录（`src/EfootballBot/models`）。
@@ -305,6 +402,9 @@ impl RereadRec {
         }
         let input = Tensor::<f32>::from_array(([1usize, 3usize, 48usize, bw as usize], data))?;
         let outputs = self.session.run(ort::inputs![input])?;
+        if outputs.len() == 0 {
+            return Err("rec 会话未返回任何输出".into());
+        }
         let (shape, logits) = outputs[0].try_extract_tensor::<f32>()?;
         let dims: Vec<usize> = shape.iter().map(|d| *d as usize).collect();
         if dims.len() < 3 {
@@ -333,26 +433,119 @@ fn rec_layout(d1: usize, d2: usize, dict_n: usize) -> (usize, usize, bool) {
 /// DML 建不出时回落 CPU）。任一步失败返回 `Err`，调用方降级为无重读。
 fn build_reread_session(ep: Ep, threads: usize, path: &str) -> Result<Session, Box<dyn Error>> {
     let attempt = |ep: Ep| -> Result<Session, Box<dyn Error>> {
-        let mut b = Session::builder(vision_svc::infer::env())?.with_intra_threads(threads)?;
+        let mut b = Session::builder(vision_svc::infer::env()?)?.with_intra_threads(threads)?;
         if ep == Ep::Dml {
             b = b.with_execution_providers([ort::ep::DirectML::default().build()])?;
+        }
+        if ep == Ep::Cuda {
+            b = b.with_execution_providers([ort::ep::CUDA::default().build()])?;
         }
         Ok(b.commit_from_file(path)?)
     };
     match attempt(ep) {
         Ok(s) => Ok(s),
-        Err(e) if ep == Ep::Dml => {
-            eprintln!("[v2-vision] DirectML 重读会话初始化失败（{e}），回落 CPU");
+        Err(e) if ep == Ep::Dml || ep == Ep::Cuda => {
+            let name = if ep == Ep::Dml { "DirectML" } else { "CUDA" };
+            eprintln!("[v2-vision] {name} 重读会话初始化失败（{e}），回落 CPU");
             attempt(Ep::Cpu)
         }
         Err(e) => Err(e),
     }
 }
 
+/// OCR 模型加载（int8 优先降级阶梯，与 C# `RapidV6OcrBackend` 同款）：
+/// `(int8 det, int8 rec)` → `(fp32 det, int8 rec)` → `(fp32 det, fp32 rec)`，
+/// 逐级尝试，全败才降级为无 OCR。C# 注：rec int8 是动态量化、精度无损，
+/// 优先启用；det int8 是静态量化、对 DBNet 概率图敏感（实测大面积漏检），
+/// 只在文件存在时试一级，失败即下一级。
+/// 返回 `(引擎, 是否用了 int8)`；fp32 文件缺失时直接返回 `(None, false)`。
+fn load_ocr_with_int8_ladder(
+    paths: &ModelPaths,
+    dir: &Path,
+    det_limit: u32,
+    ep: Ep,
+    prefer_int8: bool,
+) -> (Option<OcrEngine>, bool) {
+    if !Path::new(&paths.det).exists() || !Path::new(&paths.rec).exists() {
+        return (None, false);
+    }
+    let (int8_det, int8_rec, det_int8, rec_int8) = select_ocr_model_paths(dir, prefer_int8);
+    let fp32_det = paths.det.clone();
+    let fp32_rec = paths.rec.clone();
+    let mut attempts: Vec<(String, String, bool, &'static str)> = vec![
+        (
+            int8_det.to_string_lossy().into_owned(),
+            int8_rec.to_string_lossy().into_owned(),
+            det_int8 || rec_int8,
+            if det_int8 && rec_int8 {
+                "det+rec"
+            } else if det_int8 {
+                "det"
+            } else {
+                "rec"
+            },
+        ),
+        (
+            fp32_det.clone(),
+            int8_rec.to_string_lossy().into_owned(),
+            rec_int8,
+            "rec",
+        ),
+        (fp32_det, fp32_rec, false, ""),
+    ];
+    attempts.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+    let mut last_err = String::new();
+    for (det, rec, int8, grade) in attempts {
+        let p = ModelPaths {
+            det: det.clone(),
+            rec: rec.clone(),
+            dict: paths.dict.clone(),
+            yolo: None,
+            classes: None,
+        };
+        match OcrEngine::new(&p, det_limit, 8, ep) {
+            Ok(engine) => {
+                if int8 {
+                    eprintln!("[v2-vision] OCR 已加载（{grade} int8 量化模型）");
+                }
+                return (Some(engine), int8);
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                eprintln!(
+                    "[v2-vision] OCR 模型加载失败（det={} rec={}），降级重试：{last_err}",
+                    Path::new(&det)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    Path::new(&rec)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                );
+            }
+        }
+    }
+    eprintln!("[v2-vision] OCR 全部模型组合均加载失败（{last_err}），OCR 降级为不可用");
+    (None, false)
+}
+
 impl Vision {
     /// 从模型目录装配。`ep` 见 [`resolve_ep`]；线程数沿用 vision-svc
     /// 主程序的口径（OCR 8 线程，YOLO 按物理核数/2 夹到 2~8）。
-    pub fn from_models_dir(dir: impl AsRef<Path>, ep: Ep) -> Result<Self, Box<dyn Error>> {
+    /// `options` 见 [`VisionOptions`]（调用方从 `AppConfig.ocr_perf` 传入）。
+    ///
+    /// 降级规则（C8）：单个模型文件缺失 → 对应引擎为 `None`；文件存在但
+    /// ONNX 损坏/不兼容 → 该引擎记错、降级为 `None` 并打日志，好的引擎
+    /// 不受影响；仅当 YOLO 与 OCR 皆无时才返回 `Err`（ORT 本身不可用时
+    /// 两个引擎都建不出，同样走这条路返回 `Err`）。
+    /// OCR 另走 int8 优先阶梯（见 [`load_ocr_with_int8_ladder`]）：
+    /// `models/v6/int8/` 下有量化模型时优先加载，失败逐级回退 fp32。
+    pub fn from_models_dir(
+        dir: impl AsRef<Path>,
+        ep: Ep,
+        options: VisionOptions,
+    ) -> Result<Self, Box<dyn Error>> {
         let dir = dir.as_ref().to_path_buf();
         let paths = ModelPaths::from_dir(dir.to_str().ok_or("模型目录路径不是合法 UTF-8")?);
         let classes = paths
@@ -361,40 +554,64 @@ impl Vision {
             .and_then(|p| load_class_names(Path::new(p)).ok())
             .filter(|c| c.len() == YOLO_CLASSES.len())
             .unwrap_or_else(|| YOLO_CLASSES.iter().map(|s| (*s).to_string()).collect());
+        let det_limit = if options.det_limit == 0 {
+            OCR_DEFAULT_DET_LIMIT
+        } else {
+            options.det_limit
+        };
         let yolo = match &paths.yolo {
-            Some(model) => Some(YoloEngine::new(
-                model,
-                paths.classes.as_deref(),
-                yolo_threads(),
-                ep,
-            )?),
+            Some(model) => {
+                match YoloEngine::new(model, paths.classes.as_deref(), yolo_threads(), ep) {
+                    Ok(engine) => Some(engine),
+                    Err(e) => {
+                        eprintln!("[v2-vision] YOLO 模型加载失败（{e}），YOLO 降级为不可用");
+                        None
+                    }
+                }
+            }
             None => None,
         };
-        let ocr = if Path::new(&paths.det).exists() && Path::new(&paths.rec).exists() {
-            Some(OcrEngine::new(&paths, OCR_DEFAULT_DET_LIMIT, 8, ep)?)
+        let (ocr, ocr_int8) =
+            load_ocr_with_int8_ladder(&paths, &dir, det_limit, ep, options.prefer_int8);
+        // 重读会话只在开关打开时建（默认关闭，与 C# OcrPerf.LineReread 一致）。
+        let reread = if options.line_reread {
+            match load_dict(&paths.dict) {
+                Ok(dict) => match build_reread_session(ep, 2, &paths.rec) {
+                    Ok(session) => Some(RereadRec { session, dict }),
+                    Err(e) => {
+                        eprintln!("[v2-vision] 长行重读会话建不出（{e}），重读关闭");
+                        None
+                    }
+                },
+                Err(e) => {
+                    eprintln!("[v2-vision] 词典读不到（{e}），长行重读关闭");
+                    None
+                }
+            }
         } else {
             None
         };
-        let reread = match load_dict(&paths.dict) {
-            Ok(dict) => match build_reread_session(ep, 2, &paths.rec) {
-                Ok(session) => Some(RereadRec { session, dict }),
-                Err(e) => {
-                    eprintln!("[v2-vision] 长行重读会话建不出（{e}），重读关闭");
-                    None
-                }
-            },
-            Err(e) => {
-                eprintln!("[v2-vision] 词典读不到（{e}），长行重读关闭");
-                None
-            }
-        };
+        if yolo.is_none() && ocr.is_none() {
+            return Err(
+                "YOLO 与 OCR 模型均未加载（模型文件缺失或损坏，或 ONNX Runtime 不可用）".into(),
+            );
+        }
         Ok(Self {
             yolo,
             ocr,
+            ocr_int8,
             reread,
+            line_reread: options.line_reread,
+            max_lines: options.max_lines,
             classes,
             models_dir: dir,
         })
+    }
+
+    /// 是否开启了碎词行重读。
+    #[must_use]
+    pub fn line_reread_enabled(&self) -> bool {
+        self.line_reread
     }
 
     /// YOLO 类别 id 对应的名字；越界返回 `"<unk>"`。
@@ -422,11 +639,12 @@ impl Vision {
 
     /// 全帧 OCR，返回归一化坐标的词块（与 C# `OcrWord` 同语义）。
     ///
-    /// 另含长行重读：base 引擎把每行 rec 宽压到 320，宽高比大的行会被压扁
-    /// 丢细笔画（实测 `对阵AI` 读成 `对阵A`，`max_w` 放到 960 即恢复）。
-    /// 对这类行（按高 48 缩放后宽 > 320）用宽 1024 重认一遍，只在读出
-    /// **更多字**时替换原文（与 C# `LineReread` 同一条保守规则：只做加法），
-    /// 坐标与原词框不变；重读会话不可用时直接返回 base 结果。
+    /// 另含碎词行重读（与 C# `OcrTuning.LineReread` 同规则，默认关闭）：
+    /// base 引擎把每行 rec 输入宽压到 320，宽高比大的行会被压扁丢细笔画
+    ///（实测 `对阵AI` 读成 `对阵A`，宽 1024 重认即恢复）。只对碎词行
+    ///（行内平均规范化词长 ≤ 1 且词数 ≥ 2）整行裁切重认，单帧最多
+    /// `max_lines` 行；只在规范化文本变长时替换原文（只做加法），
+    /// 重读会话不可用时直接返回 base 结果。
     pub fn recognize(&mut self, img: &Bgra<'_>) -> Result<Vec<Word>, Box<dyn Error>> {
         let Some(ocr) = self.ocr.as_mut() else {
             return Err("OCR 模型未加载（models/v6/*.onnx 缺失）".into());
@@ -436,31 +654,129 @@ impl Vision {
         Ok(words)
     }
 
-    fn reread_long_lines(&mut self, img: &Bgra<'_>, words: &mut [Word]) {
+    fn reread_long_lines(&mut self, img: &Bgra<'_>, words: &mut Vec<Word>) {
+        if !self.line_reread {
+            return;
+        }
         let Some(rr) = self.reread.as_mut() else {
             return;
         };
-        for w in words.iter_mut() {
-            let wp = w.w * img.w as f32;
-            let hp = w.h * img.h as f32;
-            if hp < 8.0 || wp <= 0.0 || wp * 48.0 / hp <= REREAD_TRIGGER_W {
+        // 从后往前替换：splice 会改变后续下标，倒序处理使已算好的行区间保持有效。
+        for range in fragment_lines(words, self.max_lines).into_iter().rev() {
+            let line = &words[range.clone()];
+            let old_len: usize = line.iter().map(|w| norm_text_len(&w.text)).sum();
+            // 整行包围盒，按行高外扩 0.35（C# LineRereadPadRatio），防描边笔画被切掉。
+            let x0 = line.iter().map(|w| w.x).fold(f32::INFINITY, f32::min);
+            let y0 = line.iter().map(|w| w.y).fold(f32::INFINITY, f32::min);
+            let x1 = line
+                .iter()
+                .map(|w| w.x + w.w)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let y1 = line
+                .iter()
+                .map(|w| w.y + w.h)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let h = (y1 - y0).max(0.0);
+            let pad = h * 0.35;
+            let b = DetBox {
+                x0: (x0 - pad).max(0.0) * img.w as f32,
+                y0: (y0 - pad).max(0.0) * img.h as f32,
+                x1: (x1 + pad).min(1.0) * img.w as f32,
+                y1: (y1 + pad).min(1.0) * img.h as f32,
+            };
+            // 单行重读失败绝不能影响整帧结果：保留原碎片继续。
+            let Ok((text, score)) = rr.recognize_line(img, &b) else {
+                continue;
+            };
+            // 只接受「读出了更多字」的重读：规范化文本变长才是碎词合并的证据。
+            if text.trim().is_empty() || norm_text_len(&text) <= old_len {
                 continue;
             }
-            let b = DetBox {
-                x0: w.x * img.w as f32,
-                y0: w.y * img.h as f32,
-                x1: (w.x + w.w) * img.w as f32,
-                y1: (w.y + w.h) * img.h as f32,
+            let merged = Word {
+                text,
+                x: b.x0 / img.w as f32,
+                y: b.y0 / img.h as f32,
+                w: (b.x1 - b.x0) / img.w as f32,
+                h: (b.y1 - b.y0) / img.h as f32,
+                score,
             };
-            match rr.recognize_line(img, &b) {
-                Ok((text, score)) if text.chars().count() > w.text.chars().count() => {
-                    w.text = text;
-                    w.score = score;
-                }
-                _ => {}
-            }
+            words.splice(range, [merged]);
         }
     }
+}
+
+/// C# `OcrText.Norm` 长度的轻量近似：去空白、去标点/符号后剩余字符数。
+/// 长度比较不受繁简映射与词组替换影响（它们不改变字符数），故这里不做映射。
+fn norm_text_len(s: &str) -> usize {
+    s.chars()
+        .filter(|c| !c.is_whitespace() && !is_ignorable_punct(*c))
+        .count()
+}
+
+fn is_ignorable_punct(c: char) -> bool {
+    c.is_ascii_punctuation()
+        || matches!(
+            c,
+            '。' | '、'
+                | '，'
+                | '：'
+                | '；'
+                | '！'
+                | '？'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '《'
+                | '》'
+                | '〈'
+                | '〉'
+                | '…'
+                | '—'
+                | '·'
+                | '～'
+        )
+}
+
+/// 从已按行排好序的词里挑出“碎词行”（C# `LineReread.ApplyAsync` 的挑行规则）：
+/// 词数 ≥ 2（`LineRereadMinWords`）、行内平均规范化词长 ≤ 1
+///（`LineRereadRequireFragments`）；最多取 `max_lines` 行。
+/// 行聚类复用 `OcrEngine::recognize` 的分档规则（中心 y 容差 0.6 倍行高）。
+/// 返回行在 `words` 里的下标区间（按出现顺序）。
+fn fragment_lines(words: &[Word], max_lines: usize) -> Vec<std::ops::Range<usize>> {
+    let mut lines: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut start = 0usize;
+    while start < words.len() {
+        let anchor_y = words[start].y + words[start].h * 0.5;
+        let mut band_h = words[start].h;
+        let mut end = start + 1;
+        while end < words.len() {
+            let cy = words[end].y + words[end].h * 0.5;
+            let tol = band_h.max(words[end].h) * 0.6;
+            if (cy - anchor_y).abs() > tol {
+                break;
+            }
+            band_h = band_h.max(words[end].h);
+            end += 1;
+        }
+        let line = &words[start..end];
+        if line.len() >= 2 {
+            let avg = line.iter().map(|w| norm_text_len(&w.text)).sum::<usize>() as f64
+                / line.len() as f64;
+            if avg <= 1.0 {
+                if lines.len() >= max_lines {
+                    break;
+                }
+                lines.push(start..end);
+            }
+        }
+        start = end;
+    }
+    lines
 }
 
 fn yolo_threads() -> usize {
@@ -494,12 +810,46 @@ mod tests {
         assert_eq!(default_ep(), Ep::Cpu);
         assert_eq!(resolve_ep("cpu"), Ep::Cpu);
         assert_eq!(resolve_ep("bogus"), Ep::Cpu);
+        // cuda 在所有平台都认（有 CUDA EP 时用，无则回落 CPU 并记日志，不静默）。
+        assert_eq!(resolve_ep("cuda"), Ep::Cuda);
+        assert_eq!(Ep::from_name("cuda"), Ep::Cuda);
         #[cfg(not(windows))]
         assert_eq!(resolve_ep("dml"), Ep::Cpu);
         #[cfg(not(windows))]
         assert_eq!(resolve_ep("auto"), Ep::Cpu);
         #[cfg(windows)]
         assert_eq!(resolve_ep("dml"), Ep::Dml);
+    }
+
+    #[test]
+    fn select_ocr_model_paths_prefers_int8_when_present() {
+        let dir = std::env::temp_dir().join(format!(
+            "v2-vision-int8-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let v6 = dir.join("v6");
+        let int8 = v6.join("int8");
+        std::fs::create_dir_all(&int8).unwrap();
+        std::fs::write(v6.join("PP-OCRv6_det_small.onnx"), b"fp32").unwrap();
+        std::fs::write(v6.join("PP-OCRv6_rec_small.onnx"), b"fp32").unwrap();
+        // 只有 rec 有 int8：det 走 fp32，rec 走 int8。
+        std::fs::write(int8.join("PP-OCRv6_rec_small_int8.onnx"), b"int8").unwrap();
+        let (det, rec, det_int8, rec_int8) = select_ocr_model_paths(&dir, true);
+        assert!(!det_int8 && rec_int8);
+        assert!(det.ends_with("PP-OCRv6_det_small.onnx"));
+        assert!(rec.ends_with("PP-OCRv6_rec_small_int8.onnx"));
+        // prefer_int8=false 时全部走 fp32。
+        let (_, _, det_int8, rec_int8) = select_ocr_model_paths(&dir, false);
+        assert!(!det_int8 && !rec_int8);
+        // int8 文件缺失时回退 fp32。
+        std::fs::remove_file(int8.join("PP-OCRv6_rec_small_int8.onnx")).unwrap();
+        let (_, _, det_int8, rec_int8) = select_ocr_model_paths(&dir, true);
+        assert!(!det_int8 && !rec_int8);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -517,5 +867,92 @@ mod tests {
     fn load_image_rejects_unknown_extension() {
         let err = load_image_bgra(Path::new("x.bmp")).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    }
+
+    fn word(text: &str, x: f32, y: f32, w: f32, h: f32) -> Word {
+        Word {
+            text: text.to_string(),
+            x,
+            y,
+            w,
+            h,
+            score: 0.9,
+        }
+    }
+
+    #[test]
+    fn norm_text_len_strips_spaces_and_punctuation() {
+        assert_eq!(norm_text_len("对阵 AI"), 4);
+        assert_eq!(norm_text_len("比 赛："), 2);
+        assert_eq!(norm_text_len("，、。"), 0);
+    }
+
+    #[test]
+    fn fragment_lines_only_picks_fragment_rows() {
+        // 第 1 行：3 个单字词 → 碎词行；第 2 行：2 个双字词 → 平均词长 2，不治；
+        // 第 3 行：只有 1 个词 → 不治。
+        let words = vec![
+            word("前", 0.1, 0.10, 0.05, 0.05),
+            word("往", 0.16, 0.10, 0.05, 0.05),
+            word("比", 0.22, 0.10, 0.05, 0.05),
+            word("对阵", 0.1, 0.20, 0.10, 0.05),
+            word("AI", 0.21, 0.20, 0.08, 0.05),
+            word("设置", 0.1, 0.30, 0.10, 0.05),
+        ];
+        let lines = fragment_lines(&words, 12);
+        assert_eq!(lines, vec![0..3]);
+    }
+
+    #[test]
+    fn fragment_lines_respects_max_lines() {
+        let mut words = Vec::new();
+        for row in 0..3 {
+            let y = 0.1 + row as f32 * 0.1;
+            words.push(word("前", 0.1, y, 0.05, 0.05));
+            words.push(word("往", 0.16, y, 0.05, 0.05));
+        }
+        assert_eq!(fragment_lines(&words, 2).len(), 2);
+        assert_eq!(fragment_lines(&words, 0).len(), 0);
+    }
+
+    #[test]
+    fn from_models_dir_errors_when_both_engines_missing() {
+        // 模型目录为空：YOLO 与 OCR 皆无 → Err（旧行为是 Ok 空 Vision）。
+        let dir = std::env::temp_dir().join(format!(
+            "v2-vision-empty-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = Vision::from_models_dir(&dir, default_ep(), VisionOptions::default())
+            .err()
+            .expect("空模型目录应返回 Err");
+        assert!(err.to_string().contains("均未加载"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn from_models_dir_degrades_corrupt_yolo_but_keeps_ocr_missing() {
+        // 损坏的 YOLO 文件 + 缺失 OCR：YOLO 降级为 None，OCR 也无 → 仍返回 Err，
+        // 但不能 panic（损坏文件不得拖垮装配流程本身）。
+        let dir = std::env::temp_dir().join(format!(
+            "v2-vision-corrupt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("yolo")).unwrap();
+        std::fs::write(dir.join("yolo/yolo26n.onnx"), b"not an onnx model").unwrap();
+        let res = Vision::from_models_dir(&dir, default_ep(), VisionOptions::default());
+        assert!(
+            res.is_err(),
+            "YOLO 损坏且 OCR 缺失时应返回 Err（不是 panic）"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

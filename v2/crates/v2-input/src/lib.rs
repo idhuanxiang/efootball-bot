@@ -5,23 +5,43 @@
 //!   的 ABI 逐字节对齐，104 字节）+ 读侧快照；平台无关，可在 Linux 上单测；
 //! - [`shm`]（Windows-only）：命名共享内存 `Local\EfootballBot-Intl.Pad.v1`
 //!   的创建/打开与映射，复用 `rust/vision-svc/src/shm.rs` 的 `FrameRing` 模式；
-//! - [`vigem`]（Windows-only）：ViGEmBus 兜底后端的 API 形态与行为约定，
-//!   原生客户端绑定是 M2 的事；
-//! - [`hotkey`]：全局热键配置（默认 Ctrl+T）与暂停/停止/恢复纯状态机；
-//!   真正的 WH_KEYBOARD_LL 钩子安装是 M2 的事。
+//! - [`vigem`]（Windows-only）：ViGEmBus 兜底后端，`vigem_client.dll`
+//!   动态加载 + 连接/提交（`VigemPad::connect` / `submit`），
+//!   驱动未装时返回 `VigemDriverMissing`；
+//! - [`hotkey`]：全局热键配置（默认 Ctrl+T）与暂停/停止/恢复纯状态机，
+//!   Windows 上是 WH_KEYBOARD_LL / WH_MOUSE_LL 钩子 + 消息泵线程
+//!   （`GlobalHotkey::register` / `poll_outcome`），鼠标键随钩子一并支持；
+//! - [`pad_probe`]：XInput 槽位探测与槽位归属判定（微码见证，`witness`）；
+//! - [`physical_pad`]：真实手柄禁用/恢复（设备节点级，需管理员，
+//!   未提权返回明确错误；禁用清单落 `{data_dir}/disabled-pads.txt`）。
 
 pub mod error;
 pub mod hotkey;
 pub mod pad;
+pub mod pad_probe;
+pub mod physical_pad;
 #[cfg(target_os = "windows")]
 pub mod shm;
 #[cfg(target_os = "windows")]
 pub mod vigem;
 
 pub use error::InputError;
-pub use hotkey::{HotkeyAction, HotkeyConfig, HotkeyState, MainPressOutcome};
+pub use hotkey::{
+    match_hotkey, mouse_msg_to_button, should_accept_key_down, should_accept_mouse_down,
+    HotkeyAction, HotkeyConfig, HotkeyOutcome, HotkeyState, MainPressOutcome,
+};
 pub use pad::buttons;
 pub use pad::{PadReader, PadSharedV1, PadState, PadWriter};
+pub use pad_probe::{
+    describe_slot, describe_witness, is_slot_occupied, is_virtual_pad_in_slot0,
+    should_exit_hide_wait, should_retry_empty_slot0, try_read_slot, wait_slot0_free, witness,
+    WitnessResult, XInputState, WITNESS_MAX_WAIT_MS, WITNESS_POLL_INTERVAL_MS,
+};
+pub use physical_pad::{
+    find_physical_gamepad_dev_nodes, has_disabled_gamepad, has_pending_restore, hide_physical_pads,
+    is_elevated, is_physical_gamepad_instance, is_virtual_bus_child, read_disabled_record,
+    restore_physical_pads, HidInstance, HideResult, RestoreResult,
+};
 #[cfg(target_os = "windows")]
 pub use shm::PadSharedMapping;
 #[cfg(target_os = "windows")]

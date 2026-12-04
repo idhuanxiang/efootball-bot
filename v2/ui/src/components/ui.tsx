@@ -1,6 +1,28 @@
+import { useEffect, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import { motion } from "framer-motion";
 import { useMotion } from "../motion";
+
+/**
+ * L 组统一排版规范（全页执行；对照 C# Views 版式：区块下间距 8/10/12、
+ * 卡片内边距 14,12、导航宽 208px）：
+ * - 页面：内容区 p-6（24px），卡片最大宽 max-w-3xl（768px）居中（App.tsx）
+ * - 卡片：p-5（20px），圆角 16px；卡片之间 gap-4（16px）
+ * - 标题 → 正文：mt-3（12px）；标题 → 副标题 Muted：mt-1（4px）；
+ *   副标题 → 内容：mt-3（12px）；标题 → 统计栅格：mt-4（16px）
+ * - 段落堆叠：组内 mt-1（4px），组间 mt-3（12px）
+ * - 统计栅格：grid-cols-3 gap-3（12px），数值 text-xl font-bold，标签 text-xs
+ * - 键值行：flex justify-between gap-4，值右对齐 text-right
+ * - 按钮行：flex flex-wrap gap-2（8px）；主/幽灵按钮 px-4 py-2；
+ *   小芯片 px-3 py-1.5；行内输入框 px-2 py-1.5（高约 32px）
+ * - 设置行：py-3（12px 上下）+ 底部分隔线，末行无分隔；
+ *   行标题 text-sm font-medium，说明 text-xs mt-0.5
+ * - 标题层级：卡片标题 text-base font-semibold（16px）；
+ *   卡片内小组标题 text-sm font-semibold（14px）；
+ *   行标题 text-sm font-medium
+ * - 导航：宽 w-52（208px），内边距 p-4，按钮 px-3 py-2.5，组间距 mt-3
+ * - 顶栏 / RunBar / 底栏：px-4 py-2；标题栏高 h-9（36px）
+ */
 
 /** 共享卡片样式：背景用 --card-glass（半透明，Mica 可透出），见 index.css。 */
 export function cardStyle(): CSSProperties {
@@ -103,7 +125,7 @@ export function AccentButton({
       onClick={onClick}
       disabled={disabled}
       title={title}
-      className="rounded-lg px-4 py-2 text-sm font-medium disabled:opacity-50"
+      className="btn-accent rounded-lg px-4 py-2 text-sm font-medium disabled:opacity-50"
       style={{ background: "var(--accent)", color: "var(--on-accent)" }}
     >
       {children}
@@ -128,7 +150,7 @@ export function GhostButton({
       onClick={onClick}
       disabled={disabled}
       title={title}
-      className="rounded-lg px-4 py-2 text-sm font-medium disabled:opacity-50"
+      className="btn-ghost rounded-lg px-4 py-2 text-sm font-medium disabled:opacity-50"
       style={{
         background: "var(--side-left)",
         color: "var(--text-primary)",
@@ -174,7 +196,12 @@ export function Toggle({
   );
 }
 
-/** 带提示的数值输入（毫秒/场次等整数）。 */
+/** 带提示的数值输入（毫秒/场次等整数）。
+ *
+ * F3：输入时只存原始文本、不 clamp，逐位输入 130/100/220 不会被
+ * 每敲一键就截断；失焦（或回车）时才按 min/max clamp 并回写。
+ * 空串 / "-" / 尾随小数点等中间态只改本地文本，不回写父级。
+ */
 export function NumberField({
   value,
   onChange,
@@ -190,17 +217,51 @@ export function NumberField({
   suffix?: string;
   ariaLabel: string;
 }) {
+  const [text, setText] = useState(String(value));
+
+  // 外部值变化（加载/保存/重置）时同步回显；输入中父级回写的值与
+  // 本地文本一致时不干扰正在输入的中间态。
+  useEffect(() => {
+    setText((prev) => {
+      const n = Number(prev);
+      return prev !== "" && Number.isFinite(n) && Math.round(n) === value
+        ? prev
+        : String(value);
+    });
+  }, [value]);
+
+  const commit = (raw: string) => {
+    const n = Number(raw);
+    if (raw.trim() === "" || !Number.isFinite(n)) {
+      setText(String(value));
+      return;
+    }
+    const lo = min ?? -Infinity;
+    const hi = max ?? Infinity;
+    const clamped = Math.min(hi, Math.max(lo, Math.round(n)));
+    onChange(clamped);
+    setText(String(clamped));
+  };
+
   return (
     <span className="inline-flex items-center gap-1">
       <input
         type="number"
-        value={value}
+        value={text}
         min={min}
         max={max}
         aria-label={ariaLabel}
         onChange={(e) => {
-          const n = Number(e.target.value);
+          const raw = e.target.value;
+          setText(raw);
+          // 中间态（空串、"-"、尾随小数点）不回写；有效数字即时回写但不 clamp。
+          if (raw.trim() === "" || raw === "-" || raw.endsWith(".")) return;
+          const n = Number(raw);
           if (Number.isFinite(n)) onChange(Math.round(n));
+        }}
+        onBlur={(e) => commit(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") commit((e.target as HTMLInputElement).value);
         }}
         className="w-20 rounded-lg px-2 py-1.5 text-sm outline-none"
         style={{
@@ -215,6 +276,40 @@ export function NumberField({
         </span>
       ) : null}
     </span>
+  );
+}
+
+/** 统一样式的复选框（F14）：主题色方框 + 勾选态用 --accent/--on-accent，
+ * 替代三处原生 <input type="checkbox">（Logs / Network / Settings）。 */
+export function Checkbox({
+  checked,
+  onChange,
+  label,
+}: {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  label: string;
+}) {
+  return (
+    <button
+      type="button"
+      role="checkbox"
+      aria-checked={checked}
+      aria-label={label}
+      onClick={() => onChange(!checked)}
+      className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md outline-none"
+      style={{
+        background: checked ? "var(--accent)" : "var(--side-left)",
+        border: "1px solid var(--border)",
+        color: "var(--on-accent)",
+      }}
+    >
+      {checked ? (
+        <span aria-hidden="true" className="text-xs font-bold leading-none">
+          ✓
+        </span>
+      ) : null}
+    </button>
   );
 }
 

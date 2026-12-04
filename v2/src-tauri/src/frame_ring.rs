@@ -1,0 +1,338 @@
+//! 预览帧环形缓冲（G30）与陈旧帧检测（G09-①）。
+//!
+//! - worker 线程持有的捕获器外面包一层 [`TappingCapturer`]（Windows-only）：
+//!   每拍把最新帧（降采样到 ≤640 宽后 PNG 编码）写进共享环形缓冲（最新 1 帧），
+//!   宿主侧 `preview_frame` / 诊断包 / 采样都从这里取图，与 bot 决策解耦——
+//!   取帧失败、编码失败都不影响挂机。
+//! - 编码节流 500ms：200ms 节拍里最多 2fps 编码，避免 PNG 编码吃掉节拍预算
+//!   （1280×720 下采样到 640×360 的 PNG 编码实测见单测上界断言）。
+//! - [`StaleTracker`] 是纯逻辑（跨平台可单测）：`LastFrameAt` 超 10s 无新帧即
+//!   判定陈旧（与 C# `ObservationService.StaleFrameMs=10000` 同口径）；
+//!   熔断（C# `CaptureHost` 同款）：3 分钟内重建 ≥3 次，或连续 3 次重建失败 → 停机。
+//!
+//! 注意：本模块的公开面只在 Windows 运行时（+ 单测）可达，Linux 构建不走
+//! 这些路径——`dead_code` 是预期内的，`allow` 在此是有意的。
+#![allow(dead_code)]
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+/// 陈旧判定阈值：10s 无新帧（C# `StaleFrameMs`）。
+pub const STALE_AFTER: Duration = Duration::from_secs(10);
+/// 熔断窗口：3 分钟内重建达到该次数即停机（C# 熔断口径）。
+pub const FUSE_WINDOW: Duration = Duration::from_secs(180);
+/// 熔断：窗口内重建次数上限。
+pub const FUSE_MAX_REBUILDS: usize = 3;
+/// 熔断：连续重建失败次数上限。
+pub const FUSE_MAX_FAILURES: u32 = 3;
+/// 预览帧最长边（宽）上限：640（预览/诊断/采样共用，省编码与磁盘）。
+pub const PREVIEW_MAX_WIDTH: u32 = 640;
+/// 两次 PNG 编码的最短间隔（节流，见模块文档）。
+pub const ENCODE_MIN_INTERVAL: Duration = Duration::from_millis(500);
+
+/// 最新一帧（PNG 编码后）。
+#[derive(Clone, Debug)]
+pub struct LatestFrame {
+    /// PNG 字节（RGB 8-bit，≤640 宽）。
+    pub png: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    /// 是否基本全黑（`Frame::mostly_black` 同口径，供停靠盲视判断用）。
+    pub black: bool,
+    pub at: SystemTime,
+}
+
+/// 共享帧环（最新 1 帧；`None` = 尚未收到任何帧）。
+pub type FrameRing = Arc<Mutex<Option<LatestFrame>>>;
+
+/// 新建空帧环。
+#[must_use]
+pub fn new_frame_ring() -> FrameRing {
+    Arc::new(Mutex::new(None))
+}
+
+/// 把一帧 BGRA 下采样到 `max_width` 宽并编码为 PNG（RGB 8-bit）。
+/// 最近邻下采样：预览/诊断够用，且比双线性快一个量级。
+/// 返回 `(png 字节, 宽, 高)`；编码失败返回空（调用方不得因此停机）。
+pub fn encode_frame_png(
+    bgra: &[u8],
+    w: u32,
+    h: u32,
+    stride: u32,
+    max_width: u32,
+) -> Option<(Vec<u8>, u32, u32)> {
+    if w == 0 || h == 0 || bgra.is_empty() {
+        return None;
+    }
+    let scale = if w > max_width {
+        f64::from(max_width) / f64::from(w)
+    } else {
+        1.0
+    };
+    let out_w = ((f64::from(w) * scale).round() as u32).max(1);
+    let out_h = ((f64::from(h) * scale).round() as u32).max(1);
+    let mut rgb = Vec::with_capacity((out_w * out_h * 3) as usize);
+    let stride = stride as usize;
+    for y in 0..out_h {
+        let src_y = ((f64::from(y) / scale) as usize).min((h - 1) as usize);
+        let row = src_y * stride;
+        for x in 0..out_w {
+            let src_x = ((f64::from(x) / scale) as usize).min((w - 1) as usize);
+            let i = row + src_x * 4;
+            if i + 2 >= bgra.len() {
+                return None;
+            }
+            rgb.push(bgra[i + 2]);
+            rgb.push(bgra[i + 1]);
+            rgb.push(bgra[i]);
+        }
+    }
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, out_w, out_h);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().ok()?;
+        writer.write_image_data(&rgb).ok()?;
+    }
+    Some((out, out_w, out_h))
+}
+
+/// 陈旧帧跟踪器（纯逻辑）：记 `LastFrameAt`，判陈旧、记重建、判熔断。
+/// 时间全部由调用方传入 `Instant`，便于单测推时间。
+#[derive(Debug)]
+pub struct StaleTracker {
+    last_frame_at: Option<Instant>,
+    rebuilds: Vec<Instant>,
+    failures: u32,
+}
+
+/// 重建一次后的裁决。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebuildOutcome {
+    /// 可继续跑。
+    Ok,
+    /// 熔断：停机（附原因）。
+    Fuse(&'static str),
+}
+
+impl StaleTracker {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            last_frame_at: None,
+            rebuilds: Vec::new(),
+            failures: 0,
+        }
+    }
+
+    /// 收到一帧（成功取帧即记，不论黑白）。
+    pub fn note_frame(&mut self, now: Instant) {
+        self.last_frame_at = Some(now);
+    }
+
+    /// 上次收到帧的时刻（诊断用）。
+    #[must_use]
+    pub fn last_frame_at(&self) -> Option<Instant> {
+        self.last_frame_at
+    }
+
+    /// 是否陈旧：超过 10s 无新帧（从未收到帧时按“刚启动”不判陈旧，
+    /// 调用方应在首次取帧成功后再开始计时——这里用 `None → false`）。
+    #[must_use]
+    pub fn is_stale(&self, now: Instant) -> bool {
+        match self.last_frame_at {
+            Some(t) => now.duration_since(t) >= STALE_AFTER,
+            None => false,
+        }
+    }
+
+    /// 记一次重建结果，返回是否熔断。
+    /// - 成功：失败计数清零；3 分钟窗口内重建 ≥3 次 → 熔断；
+    /// - 失败：连续失败 ≥3 次 → 熔断。
+    pub fn note_rebuild(&mut self, ok: bool, now: Instant) -> RebuildOutcome {
+        if ok {
+            self.failures = 0;
+            self.last_frame_at = Some(now);
+            self.rebuilds
+                .retain(|t| now.duration_since(*t) < FUSE_WINDOW);
+            self.rebuilds.push(now);
+            if self.rebuilds.len() >= FUSE_MAX_REBUILDS {
+                return RebuildOutcome::Fuse("捕获 3 分钟内重建已达 3 次，熔断停机");
+            }
+            RebuildOutcome::Ok
+        } else {
+            self.failures += 1;
+            if self.failures >= FUSE_MAX_FAILURES {
+                return RebuildOutcome::Fuse("捕获重建连续失败 3 次，熔断停机");
+            }
+            RebuildOutcome::Ok
+        }
+    }
+}
+
+impl Default for StaleTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 捕获器包装（Windows-only）：把每帧抄一份进帧环，并更新陈旧跟踪器。
+/// 决策路径（`run_step`）不受影响：取帧/编码失败都只记不抛。
+#[cfg(target_os = "windows")]
+pub struct TappingCapturer {
+    inner: Box<dyn v2_vision::Capturer>,
+    ring: FrameRing,
+    stale: Arc<Mutex<StaleTracker>>,
+    last_encode: Instant,
+}
+
+#[cfg(target_os = "windows")]
+impl TappingCapturer {
+    #[must_use]
+    pub fn new(inner: Box<dyn v2_vision::Capturer>, ring: FrameRing) -> Self {
+        Self {
+            inner,
+            ring,
+            stale: Arc::new(Mutex::new(StaleTracker::new())),
+            last_encode: Instant::now() - ENCODE_MIN_INTERVAL,
+        }
+    }
+
+    /// 陈旧跟踪器（worker 循环每拍读它判陈旧/记重建）。
+    #[must_use]
+    pub fn stale(&self) -> Arc<Mutex<StaleTracker>> {
+        Arc::clone(&self.stale)
+    }
+
+    /// 后端名（诊断用）。
+    #[must_use]
+    pub fn backend_name(&self) -> &'static str {
+        self.inner.backend_name()
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl v2_vision::Capturer for TappingCapturer {
+    fn next_frame(&mut self, timeout_ms: u32) -> std::io::Result<Option<v2_vision::Frame>> {
+        let frame = self.inner.next_frame(timeout_ms)?;
+        let now = Instant::now();
+        if let Some(f) = frame.as_ref() {
+            if let Ok(mut stale) = self.stale.lock() {
+                stale.note_frame(now);
+            }
+            // 编码节流 500ms：只在间隔到时才编码写环。
+            if now.duration_since(self.last_encode) >= ENCODE_MIN_INTERVAL {
+                self.last_encode = now;
+                let black = f.mostly_black();
+                if let Some((png, w, h)) =
+                    encode_frame_png(&f.bgra, f.w, f.h, f.stride, PREVIEW_MAX_WIDTH)
+                {
+                    if let Ok(mut ring) = self.ring.lock() {
+                        *ring = Some(LatestFrame {
+                            png,
+                            width: w,
+                            height: h,
+                            black,
+                            at: SystemTime::now(),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(frame)
+    }
+
+    fn backend_name(&self) -> &'static str {
+        self.inner.backend_name()
+    }
+
+    fn recycle(&mut self, buf: Vec<u8>) {
+        self.inner.recycle(buf);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gradient_frame(w: u32, h: u32) -> (Vec<u8>, u32) {
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                bgra.push((x % 256) as u8);
+                bgra.push((y % 256) as u8);
+                bgra.push(128);
+                bgra.push(255);
+            }
+        }
+        (bgra, w * 4)
+    }
+
+    #[test]
+    fn encode_png_downsamples_and_stays_fast() {
+        let (bgra, stride) = gradient_frame(1280, 720);
+        let start = Instant::now();
+        let (png, w, h) =
+            encode_frame_png(&bgra, 1280, 720, stride, PREVIEW_MAX_WIDTH).expect("应能编码");
+        let elapsed = start.elapsed();
+        assert_eq!((w, h), (640, 360));
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "应为合法 PNG");
+        assert!(
+            (png.len() as u64) < 1280 * 720 * 4,
+            "PNG 应比原始 BGRA 小得多，实际 {} 字节",
+            png.len()
+        );
+        // 关键路径耗时上界：200ms 节拍里编码一帧不得超过 100ms（留一半预算给决策）。
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "1280×720 下采样编码耗时 {elapsed:?}，超过 100ms 上界"
+        );
+        eprintln!(
+            "PNG 编码 1280×720→640×360：{} 字节，耗时 {elapsed:?}",
+            png.len()
+        );
+    }
+
+    #[test]
+    fn encode_rejects_empty_frame() {
+        assert!(encode_frame_png(&[], 0, 0, 0, PREVIEW_MAX_WIDTH).is_none());
+    }
+
+    #[test]
+    fn stale_tracker_fires_after_10s_and_fuses() {
+        let mut t = StaleTracker::new();
+        let t0 = Instant::now();
+        assert!(!t.is_stale(t0), "从未收到帧时不判陈旧");
+        t.note_frame(t0);
+        assert!(!t.is_stale(t0 + Duration::from_secs(9)));
+        assert!(t.is_stale(t0 + Duration::from_secs(10)));
+        // 3 分钟内重建 3 次 → 熔断。
+        assert_eq!(t.note_rebuild(true, t0), RebuildOutcome::Ok);
+        assert_eq!(
+            t.note_rebuild(true, t0 + Duration::from_secs(60)),
+            RebuildOutcome::Ok
+        );
+        assert_eq!(
+            t.note_rebuild(true, t0 + Duration::from_secs(120)),
+            RebuildOutcome::Fuse("捕获 3 分钟内重建已达 3 次，熔断停机")
+        );
+        // 连续失败 3 次 → 熔断。
+        let mut t2 = StaleTracker::new();
+        assert_eq!(t2.note_rebuild(false, t0), RebuildOutcome::Ok);
+        assert_eq!(t2.note_rebuild(false, t0), RebuildOutcome::Ok);
+        assert_eq!(
+            t2.note_rebuild(false, t0),
+            RebuildOutcome::Fuse("捕获重建连续失败 3 次，熔断停机")
+        );
+        // 成功一次清零失败计数；窗口外的旧重建不计入。
+        let mut t3 = StaleTracker::new();
+        assert_eq!(t3.note_rebuild(false, t0), RebuildOutcome::Ok);
+        assert_eq!(t3.note_rebuild(true, t0), RebuildOutcome::Ok);
+        assert_eq!(
+            t3.note_rebuild(true, t0 + Duration::from_secs(200)),
+            RebuildOutcome::Ok,
+            "200s 后的重建应已出 3 分钟窗口"
+        );
+    }
+}

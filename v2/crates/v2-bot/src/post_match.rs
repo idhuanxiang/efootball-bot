@@ -1,0 +1,525 @@
+//! 赛后活动任务页：C# `PostMatchActivity` 的 Rust 移植。
+//!
+//! 对照基线：`src/EfootballBot/Core/Bot/Scenarios/PostMatchActivity.cs`
+//!（371 行）。三场景（MyLeague/Weekly/AiLadder）+ Stud 的 `step` 开头
+//! 优先拦截（与 C# `RunOnce` 开头同位置）。
+//!
+//! # 口径
+//!
+//! - `Classify` + `ReadAdvanceCount` 先做词路版：读数失败时保守直接退出
+//!   （C# 的 8 倍裁切重 OCR 依赖像素帧坐标，像素版随 G01 补——
+//!   引擎目前不向场景传帧，`ReadAdvanceCount` 只读整帧 OCR；
+//!   读不到则跳过本轮推进，与 C# “读不到时保守退出”一致）；
+//! - 状态机 Idle→Advance→AwaitPopup→Exit→Done（C# `PostMatchActivityController`
+//!   同款）：首次 Y 回当前位置仅一次；每轮 ↑→下一步→弹窗 ↑→下一步；
+//!   3 帧消失复位；退出 6 轮无效重试、最多留档 2 次（留档是宿主行为，
+//!   这里只计数，见 `exit_dumps`）；
+//! - C# 一步里连发多键（↑+A）在 Rust 里拆成单拍子状态（`AdvanceUp` /
+//!   `AdvanceConfirm` 等），一拍一键，键间等待用 `BotAction::WaitAfter`
+//!   的 wait 字段表达（Up 后 250ms，Confirm 后 2200ms，与 C# 同值）。
+
+use crate::{BotAction, Observation};
+
+/// 赛后活动任务页界面类型（`PmScreen`，None = 非该模块界面）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PmScreen {
+    /// 不是赛后活动任务页。
+    None,
+    /// 活动地图主界面（右上「奖励」、右下「下一步」、底部「X 详情 / Y 当前位置」）。
+    Map,
+    /// 「获取机会交易 ×1?」确认弹窗（覆盖在地图上）。
+    Popup,
+}
+
+/// 活动列表 / 活动主页特征（卡片奖励栏印着「机会交易」）：弹窗只覆盖在
+/// 活动地图上，这些页面出现候选词一律不是弹窗（C# `IsListOrHomePage`）。
+fn is_list_or_home_page(obs: &Observation) -> bool {
+    obs.contains_joined("结束倒数")
+        || obs.contains_joined("结束到数")
+        || obs.contains_joined("对阵AI")
+        || obs.contains_joined("对阵玩家")
+        || obs.contains_joined("活动设置")
+        || obs.contains_joined("比赛计划")
+        || obs.contains_joined("前往比赛")
+}
+
+/// 「机会交易」弹窗判定（C# `IsPopup`）：
+/// 「前进步数」单独命中即可；「机会交易」须叠加「获取/消耗/取消」。
+#[must_use]
+pub fn is_popup(obs: &Observation) -> bool {
+    let progress = obs.contains_joined("前进步数");
+    let trade = obs.contains_joined("机会交易");
+    if !progress && !trade {
+        return false;
+    }
+    if is_list_or_home_page(obs) {
+        return false;
+    }
+    if progress {
+        return true;
+    }
+    obs.contains_joined("获取") || obs.contains_joined("消耗") || obs.contains_joined("取消")
+}
+
+/// 活动地图主界面（C# `IsMap`）：「当前位置」为全游戏唯一词（底部 Y 键说明），
+/// 再叠加「下一步」或右上「奖励」任一固定元素。弹窗先行判定。
+#[must_use]
+pub fn is_map(obs: &Observation) -> bool {
+    obs.contains_joined("当前位置")
+        && (obs.contains_joined("下一步") || obs.contains_joined("奖励"))
+}
+
+/// 界面分类（C# `Classify`）：弹窗先于地图。
+#[must_use]
+pub fn classify(obs: &Observation) -> PmScreen {
+    if is_popup(obs) {
+        return PmScreen::Popup;
+    }
+    if is_map(obs) {
+        return PmScreen::Map;
+    }
+    PmScreen::None
+}
+
+/// 读取左侧小图标旁的数字 = 本次可推进次数 x（C# `ReadAdvanceCount` 词路版）。
+///
+/// 先定位「总积分」行的纵坐标，取其上方 0.02~0.16 那一行的纯数字词
+///（图标计数行）；找不到标签时退回固定区域（左上 x<0.35、y 0.17~0.34）。
+/// O/0 归一，只接受 1~99；读不到返回 `None`（调用方保守直接退出）。
+/// 词中心坐标：`Word.x/y` 是左上角，中心 = 左上 + 宽/高/2。
+#[must_use]
+pub fn read_advance_count(obs: &Observation) -> Option<u32> {
+    let total_y = obs.words.iter().find_map(|w| {
+        let t: String = w.text.chars().filter(|c| !c.is_whitespace()).collect();
+        if t.contains("总积分") {
+            Some(w.y + w.h / 2.0)
+        } else {
+            None
+        }
+    });
+    let mut best: Option<u32> = None;
+    let mut best_h = 0.0f32;
+    for w in &obs.words {
+        let cx = w.x + w.w / 2.0;
+        if cx >= 0.35 {
+            continue;
+        }
+        let cy = w.y + w.h / 2.0;
+        if let Some(ty) = total_y {
+            if cy <= ty - 0.16 || cy >= ty - 0.02 {
+                continue;
+            }
+        } else if cy < 0.17 || cy > 0.34 {
+            continue;
+        }
+        if let Some(v) = try_parse_count(&w.text) {
+            if w.h > best_h {
+                best_h = w.h;
+                best = Some(v);
+            }
+        }
+    }
+    best
+}
+
+/// 从词文本提取 1~2 位纯数字（O/0 归一，忽略图标字符）。
+fn try_parse_count(text: &str) -> Option<u32> {
+    let t: String = text
+        .to_uppercase()
+        .replace('O', "0")
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .collect();
+    if t.is_empty() || t.len() > 2 {
+        return None;
+    }
+    let v: u32 = t.parse().ok()?;
+    if (1..=99).contains(&v) {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+/// 赛后活动任务状态机（跨帧，C# `PostMatchActivityController` 同款）。
+#[derive(Debug, Default)]
+pub struct PostMatchActivityController {
+    phase: Phase,
+    initial_count: u32,
+    remaining: u32,
+    steps: u32,
+    popup_miss: u32,
+    missing: u32,
+    exit_retries: u32,
+    exit_dumps: u32,
+    y_pressed: bool,
+    /// Advance 子状态：本轮 ↑ 已按出，下一拍按 A。
+    advance_up_done: bool,
+    /// AwaitPopup 子状态：弹窗 ↑ 已按出，下一拍按 A。
+    popup_up_done: bool,
+    /// Exit 子状态：→ 已按出，下一拍按 A。
+    exit_up_done: bool,
+    /// 是否正在处理该界面（供调用方日志/统计用）。
+    active: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Phase {
+    #[default]
+    Idle,
+    /// 地图上等待执行下一次推进（首次先按一次 Y；子状态见 `advance_up`）。
+    Advance,
+    /// 已按 ↑+下一步，等待「机会交易」弹窗出现。
+    AwaitPopup,
+    /// 退出序列（→ 然后 下一步）尚待执行。
+    Exit,
+    /// 本轮退出动作已发出，等待离屏。
+    Done,
+}
+
+impl PostMatchActivityController {
+    /// 新建。
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 复位。
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// 是否正在处理该界面。
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// 退出无效已留档次数（宿主据此决定是否写可疑帧；上限 2 次）。
+    #[must_use]
+    pub fn exit_dumps(&self) -> u32 {
+        self.exit_dumps
+    }
+
+    /// 剩余推进次数（测试用）。
+    #[must_use]
+    pub fn remaining(&self) -> u32 {
+        self.remaining
+    }
+
+    /// 每轮调用：命中活动地图/弹窗时执行一步并返回动作；
+    /// 未命中时返回 `None`（屏幕消失 3 帧后自动复位）。
+    /// 推进次数 x 只在首次进入地图时读一次。
+    pub fn step(&mut self, obs: &Observation, auto_advance: bool) -> Option<BotAction> {
+        let screen = classify(obs);
+        if screen == PmScreen::None {
+            if self.phase != Phase::Idle {
+                self.missing += 1;
+                if self.missing >= 3 {
+                    self.reset();
+                }
+            }
+            return None;
+        }
+        self.missing = 0;
+        self.active = true;
+
+        // ---- 新一轮：首次进入地图/弹窗 ----
+        if self.phase == Phase::Idle {
+            if screen == PmScreen::Popup {
+                // 半途接管恰好落在弹窗上：当作需要清掉的弹窗处理，清完走退出。
+                self.phase = Phase::AwaitPopup;
+                // 子状态：本拍已按 ↑，下拍按 A（见 AwaitPopup 分支）。
+                self.popup_up_done = true;
+                return Some(BotAction::WaitAfter(Box::new(BotAction::DpadUp), 250));
+            }
+            if !auto_advance {
+                self.phase = Phase::Exit;
+                self.exit_up_done = false;
+            } else {
+                match read_advance_count(obs) {
+                    Some(x) if x > 0 => {
+                        self.initial_count = x;
+                        self.remaining = x;
+                        self.steps = 0;
+                        self.popup_miss = 0;
+                        self.exit_retries = 0;
+                        self.y_pressed = false;
+                        self.phase = Phase::Advance;
+                        self.advance_up_done = false;
+                    }
+                    _ => {
+                        // 读数失败（易误判项）：保守直接退出，绝不盲猜次数。
+                        self.phase = Phase::Exit;
+                        self.exit_up_done = false;
+                    }
+                }
+            }
+        }
+
+        match self.phase {
+            Phase::Advance => {
+                if self.remaining > 0 && self.steps < self.initial_count + 2 {
+                    self.popup_miss = 0;
+                    if !self.y_pressed {
+                        self.y_pressed = true;
+                        return Some(BotAction::WaitAfter(Box::new(BotAction::PressY), 1500));
+                    }
+                    if !self.advance_up_done {
+                        self.advance_up_done = true;
+                        return Some(BotAction::WaitAfter(Box::new(BotAction::DpadUp), 250));
+                    }
+                    self.advance_up_done = false;
+                    self.steps += 1;
+                    self.phase = Phase::AwaitPopup;
+                    self.popup_up_done = false;
+                    return Some(BotAction::WaitAfter(Box::new(BotAction::Confirm), 2200));
+                }
+                self.phase = Phase::Exit;
+                self.exit_up_done = false;
+                self.exit_step()
+            }
+            Phase::AwaitPopup => {
+                if screen == PmScreen::Popup {
+                    if !self.popup_up_done {
+                        self.popup_up_done = true;
+                        return Some(BotAction::WaitAfter(Box::new(BotAction::DpadUp), 250));
+                    }
+                    self.popup_up_done = false;
+                    self.remaining = self.remaining.saturating_sub(1);
+                    self.phase = Phase::Advance;
+                    self.advance_up_done = false;
+                    return Some(BotAction::WaitAfter(Box::new(BotAction::Confirm), 2200));
+                }
+                // 按了下一步却没等到弹窗（次数读多/该格无交易）：短暂重试后视为本步已消费。
+                self.popup_miss += 1;
+                if self.popup_miss <= 1 {
+                    return Some(BotAction::Wait(1200));
+                }
+                self.remaining = self.remaining.saturating_sub(1);
+                self.phase = Phase::Advance;
+                self.advance_up_done = false;
+                Some(BotAction::Wait(1000))
+            }
+            Phase::Exit => self.exit_step(),
+            Phase::Done => {
+                // 退出动作已发出：等待画面切走。长时间仍在地图重试退出。
+                self.exit_retries += 1;
+                if self.exit_retries > 6 {
+                    self.exit_retries = 0;
+                    if self.exit_dumps < 2 {
+                        self.exit_dumps += 1;
+                    }
+                    self.phase = Phase::Exit;
+                    self.exit_up_done = false;
+                    return self.exit_step();
+                }
+                Some(BotAction::Wait(1500))
+            }
+            Phase::Idle => None,
+        }
+    }
+
+    /// 退出序列：→ 然后 下一步（拆成两拍：右移 → 确认）。
+    fn exit_step(&mut self) -> Option<BotAction> {
+        if !self.exit_up_done {
+            self.exit_up_done = true;
+            return Some(BotAction::WaitAfter(Box::new(BotAction::DpadRight), 250));
+        }
+        self.exit_up_done = false;
+        self.phase = Phase::Done;
+        Some(BotAction::WaitAfter(Box::new(BotAction::Confirm), 2200))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 单测
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Word;
+
+    fn w(text: &str, x: f32, y: f32) -> Word {
+        Word {
+            text: text.to_string(),
+            x,
+            y,
+            w: 0.1,
+            h: 0.03,
+            score: 0.9,
+        }
+    }
+
+    fn obs(words: Vec<Word>) -> Observation {
+        Observation {
+            words,
+            ..Default::default()
+        }
+    }
+
+    fn map_obs() -> Observation {
+        obs(vec![
+            w("当前位置", 0.5, 0.9),
+            w("下一步", 0.85, 0.9),
+            w("奖励", 0.85, 0.1),
+        ])
+    }
+
+    fn popup_obs() -> Observation {
+        obs(vec![
+            w("前进步数", 0.5, 0.4),
+            w("获取", 0.5, 0.6),
+            w("取消", 0.6, 0.6),
+        ])
+    }
+
+    #[test]
+    fn classify_map_popup_and_list_veto() {
+        assert_eq!(classify(&map_obs()), PmScreen::Map);
+        assert_eq!(classify(&popup_obs()), PmScreen::Popup);
+        // 活动列表页印着「机会交易」也不是弹窗。
+        let list = obs(vec![
+            w("机会交易", 0.5, 0.5),
+            w("获取", 0.5, 0.6),
+            w("对阵AI", 0.3, 0.3),
+        ]);
+        assert_eq!(classify(&list), PmScreen::None);
+        // 只有「当前位置」没有下一步/奖励：不是地图。
+        let bare = obs(vec![w("当前位置", 0.5, 0.9)]);
+        assert_eq!(classify(&bare), PmScreen::None);
+    }
+
+    #[test]
+    fn read_advance_count_from_total_row() {
+        // 「总积分」行 y≈0.40，计数行在其上方 0.02~0.16（y≈0.30）。
+        let o = obs(vec![
+            w("总积分", 0.1, 0.40),
+            w("3", 0.10, 0.30),
+            w("其他", 0.5, 0.30),
+        ]);
+        assert_eq!(read_advance_count(&o), Some(3));
+        // 无总积分行：退回固定区域 x<0.35、y 0.17~0.34。
+        let o2 = obs(vec![w("5", 0.10, 0.25)]);
+        assert_eq!(read_advance_count(&o2), Some(5));
+        // 0 / 超范围不接受。
+        let o3 = obs(vec![w("0", 0.10, 0.25)]);
+        assert_eq!(read_advance_count(&o3), None);
+        let o4 = obs(vec![w("123", 0.10, 0.25)]);
+        assert_eq!(read_advance_count(&o4), None);
+    }
+
+    #[test]
+    fn controller_auto_advance_full_cycle() {
+        let mut c = PostMatchActivityController::new();
+        // 地图 + 计数 2：首次 Y，↑，A → 等弹窗。
+        let mut map = map_obs();
+        map.words.push(w("2", 0.10, 0.25));
+        map.words.push(w("总积分", 0.10, 0.40));
+        assert_eq!(
+            c.step(&map, true),
+            Some(BotAction::WaitAfter(Box::new(BotAction::PressY), 1500))
+        );
+        assert_eq!(
+            c.step(&map, true),
+            Some(BotAction::WaitAfter(Box::new(BotAction::DpadUp), 250))
+        );
+        assert_eq!(
+            c.step(&map, true),
+            Some(BotAction::WaitAfter(Box::new(BotAction::Confirm), 2200))
+        );
+        // 弹窗：↑，A → 剩余 1。
+        assert_eq!(
+            c.step(&popup_obs(), true),
+            Some(BotAction::WaitAfter(Box::new(BotAction::DpadUp), 250))
+        );
+        assert_eq!(
+            c.step(&popup_obs(), true),
+            Some(BotAction::WaitAfter(Box::new(BotAction::Confirm), 2200))
+        );
+        assert_eq!(c.remaining(), 1);
+        // 第二轮：Y 不再按（仅一次），↑，A → 等弹窗；两次无弹窗 → 本步消费。
+        assert_eq!(
+            c.step(&map, true),
+            Some(BotAction::WaitAfter(Box::new(BotAction::DpadUp), 250))
+        );
+        assert_eq!(
+            c.step(&map, true),
+            Some(BotAction::WaitAfter(Box::new(BotAction::Confirm), 2200))
+        );
+        assert_eq!(c.step(&map, true), Some(BotAction::Wait(1200)));
+        assert_eq!(c.step(&map, true), Some(BotAction::Wait(1000)));
+        assert_eq!(c.remaining(), 0);
+        // 剩余 0 → 退出：→，A。
+        assert_eq!(
+            c.step(&map, true),
+            Some(BotAction::WaitAfter(Box::new(BotAction::DpadRight), 250))
+        );
+        assert_eq!(
+            c.step(&map, true),
+            Some(BotAction::WaitAfter(Box::new(BotAction::Confirm), 2200))
+        );
+        // Done：等画面切走。
+        assert_eq!(c.step(&map, true), Some(BotAction::Wait(1500)));
+    }
+
+    #[test]
+    fn controller_no_auto_advance_exits_directly() {
+        let mut c = PostMatchActivityController::new();
+        let map = map_obs();
+        assert_eq!(
+            c.step(&map, false),
+            Some(BotAction::WaitAfter(Box::new(BotAction::DpadRight), 250))
+        );
+        assert_eq!(
+            c.step(&map, false),
+            Some(BotAction::WaitAfter(Box::new(BotAction::Confirm), 2200))
+        );
+    }
+
+    #[test]
+    fn controller_unreadable_count_exits_directly() {
+        let mut c = PostMatchActivityController::new();
+        let map = map_obs(); // 无计数词。
+        assert_eq!(
+            c.step(&map, true),
+            Some(BotAction::WaitAfter(Box::new(BotAction::DpadRight), 250))
+        );
+    }
+
+    #[test]
+    fn controller_missing_three_frames_resets() {
+        let mut c = PostMatchActivityController::new();
+        let map = map_obs();
+        assert!(c.step(&map, false).is_some());
+        let empty = obs(vec![]);
+        assert_eq!(c.step(&empty, false), None);
+        assert_eq!(c.step(&empty, false), None);
+        assert_eq!(c.step(&empty, false), None);
+        assert!(!c.is_active());
+        // 复位后重新进入地图：重新走退出序列。
+        assert_eq!(
+            c.step(&map, false),
+            Some(BotAction::WaitAfter(Box::new(BotAction::DpadRight), 250))
+        );
+    }
+
+    #[test]
+    fn controller_popup_midway_clears_then_exits() {
+        let mut c = PostMatchActivityController::new();
+        assert_eq!(
+            c.step(&popup_obs(), true),
+            Some(BotAction::WaitAfter(Box::new(BotAction::DpadUp), 250))
+        );
+        assert_eq!(
+            c.step(&popup_obs(), true),
+            Some(BotAction::WaitAfter(Box::new(BotAction::Confirm), 2200))
+        );
+        // 清完弹窗 → 退出。
+        assert_eq!(
+            c.step(&map_obs(), true),
+            Some(BotAction::WaitAfter(Box::new(BotAction::DpadRight), 250))
+        );
+    }
+}

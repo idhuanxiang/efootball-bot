@@ -63,4 +63,34 @@ pub trait Scenario: Send {
     ) -> bool {
         false
     }
+
+    /// 一场比赛刚开赛时由引擎回调（会话跟踪器确认开赛后调一次）。
+    /// 场景用它复位“本场一次性”状态（如暂停菜单的跳过封锁、跳过倒计时起点）。
+    fn on_match_started(&mut self) {}
+
+    /// 一场可信的比赛结束时由引擎回调（终场页 / 回到菜单；5 分钟超时
+    /// 收尾不可信，不调）。场景用它复位每场状态（购买核验、换人间隔计数等）。
+    fn on_match_ended(&mut self, _cfg: &AppConfig) {}
+
+    /// 暂停菜单里 MatchBrain 回了 Back（本场确认无法跳过）时由引擎回调。
+    /// 只有我的联赛用它置位 `skip_blocked_this_match`。
+    fn note_match_pause_back(&mut self) {}
+
+    /// 暂停菜单是否已确认本场无法跳过（MatchBrain 的 `allow_match_skip`
+    /// 开关由引擎按此值同步）。
+    fn match_skip_blocked(&self) -> bool {
+        false
+    }
+
+    // ---- G23：Notifier 事件源（默认空串/0，不编造）----
+    //
+    /// 当前组别（如 AI 天梯的 "Division 3"）。无该信息时返回空串。
+    fn division(&self) -> String {
+        String::new()
+    }
+
+    /// 当前评分（AI 天梯主页读数）。无该信息时返回 0。
+    fn rating(&self) -> u32 {
+        0
+    }
 }

@@ -1,6 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audio;
 mod bot_host;
+mod fastgithub;
+mod file_log;
+mod frame_ring;
+mod gpu;
+mod lan_server;
+mod notifier;
+mod parker;
+mod restart;
+mod sampling;
+mod tools;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -33,7 +44,11 @@ fn apply_windows_vibrancy(window: &tauri::WebviewWindow) {
 }
 
 fn main() {
-    tauri::Builder::default()
+    // N14：原来末尾是 `.expect("error while running tauri application")`——
+    // 标准 Tauri 样板，只在应用构建/运行失败时触发（窗口创建失败等）。
+    // 改成温和处理：打印错误后以非零码退出，不再 panic（行为等价，只是
+    // 不走 panic 路径；启动失败本身无法“继续运行”，退出码不变）。
+    let result = tauri::Builder::default()
         .manage(BotHost::new())
         .setup(|app| {
             #[cfg(target_os = "windows")]
@@ -43,6 +58,8 @@ fn main() {
             // M4：游戏内网络覆盖层（第二窗口，默认隐藏；与主窗口同 URL，
             // 前端按窗口 label 识别后渲染覆盖层页，不靠 URL 区分）。
             // 鼠标穿透；独占全屏下会被游戏盖掉是已知限制。
+            // 覆盖层窗口本来就是 decorations=false，C 组决定保持不变
+            //（主窗口去装饰后，覆盖层仍无装饰、无任务栏图标）。
             let overlay = tauri::WebviewWindowBuilder::new(
                 app,
                 "net-overlay",
@@ -73,6 +90,15 @@ fn main() {
             bot_host::get_config,
             bot_host::set_config,
             bot_host::get_logs,
+            bot_host::preview_frame,
+            bot_host::test_swap,
+            bot_host::lan_start,
+            bot_host::lan_stop,
+            bot_host::lan_status,
+            fastgithub::fastgithub_apply,
+            fastgithub::fastgithub_verify,
+            fastgithub::fastgithub_restore,
+            fastgithub::fastgithub_status,
             bot_host::net_status,
             bot_host::net_measure_all,
             bot_host::net_targets,
@@ -85,8 +111,37 @@ fn main() {
             bot_host::net_p2p_status,
             bot_host::net_p2p_enable,
             bot_host::net_p2p_disable,
-            bot_host::net_overlay_set_visible
+            bot_host::net_measure_cancel,
+            bot_host::net_overlay_set_visible,
+            tools::get_readiness,
+            tools::launch_game,
+            tools::open_game_settings,
+            tools::open_game_dir,
+            tools::detect_game_path,
+            tools::open_path,
+            tools::open_url,
+            tools::rescue_game_window,
+            tools::check_update,
+            tools::ensure_model_pack,
+            tools::prematch,
+            tools::get_changelog,
+            tools::pad_backend_status,
+            tools::proxy_install,
+            tools::proxy_remove,
+            tools::pick_dir,
+            tools::notify_test,
+            tools::manual_stop_report,
+            tools::generate_diag_report,
+            tools::list_log_files,
+            tools::read_log_file,
+            tools::delete_log_file,
+            tools::fix_fullscreen,
+            tools::manual_sample_start,
+            tools::manual_sample_stop
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .run(tauri::generate_context!());
+    if let Err(e) = result {
+        eprintln!("Tauri 应用运行失败：{e}");
+        std::process::exit(1);
+    }
 }

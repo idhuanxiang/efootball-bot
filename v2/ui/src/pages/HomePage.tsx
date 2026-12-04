@@ -1,11 +1,31 @@
 import { useCallback, useEffect, useState } from "react";
 import {
+  botStart,
   botStatus,
+  checkUpdate,
   friendlyInvokeError,
   getDailyStats,
+  getLogs,
+  getReadiness,
+  launchGame,
+  listModules,
 } from "../api";
-import type { BotStatus, DailyStats } from "../api";
-import { Card, Muted, PageContainer, SectionTitle } from "../components/ui";
+import type {
+  BotStatus,
+  DailyStats,
+  LogEntry,
+  Readiness,
+  UpdateInfo,
+} from "../api";
+import type { BotModule } from "../api";
+import {
+  AccentButton,
+  Card,
+  GhostButton,
+  Muted,
+  PageContainer,
+  SectionTitle,
+} from "../components/ui";
 import { WeekChart, formatDur } from "../components/WeekChart";
 
 function statusText(s: BotStatus): string {
@@ -20,16 +40,75 @@ function statusColor(s: BotStatus): string {
   return "var(--text-muted)";
 }
 
-export default function HomePage() {
+function finiteNum(v: unknown): number {
+  return typeof v === "number" && Number.isFinite(v) ? v : 0;
+}
+
+/** F1 防御：后端 days 缺失/数值 NaN 时不让 WeekChart/今日卡片拿到 NaN。 */
+function sanitizeStats(d: DailyStats): DailyStats {
+  return {
+    ...d,
+    days: Array.isArray(d.days)
+      ? d.days.map((day) => ({
+          ...day,
+          matches: Math.max(0, finiteNum(day.matches)),
+          key_matches: Math.max(0, finiteNum(day.key_matches)),
+          minutes: Math.max(0, finiteNum(day.minutes)),
+        }))
+      : [],
+    week_total_matches: Math.max(0, finiteNum(d.week_total_matches)),
+    week_total_minutes: Math.max(0, finiteNum(d.week_total_minutes)),
+  };
+}
+
+/** C3：后端目前恒填 0 的字段按未知显示为 —，不要显示成真实 0。 */
+function unknownNum(v: number | undefined): string {
+  return typeof v === "number" && v > 0 ? String(v) : "—";
+}
+
+function levelRank(level: string): number {
+  switch (level.toLowerCase()) {
+    case "trace": return 0;
+    case "debug": return 1;
+    case "info": return 2;
+    case "warn": case "warning": return 3;
+    case "error": case "fatal": return 4;
+    default: return 2;
+  }
+}
+
+/** B6 IsNotable 口径（前端过滤）：警告及以上，或提到完成/开始/停止/满级/关键。 */
+function isNotable(e: LogEntry): boolean {
+  if (levelRank(e.level) >= 3) return true;
+  return /完成|开始|停止|满级|关键/.test(e.message);
+}
+
+const SHORTCUT_IDS = ["intl", "intlweekly", "intlladder", "intlstudbuy"];
+
+export default function HomePage({
+  onGoBot,
+  onGoUpdate,
+}: {
+  onGoBot: (moduleId?: string) => void;
+  onGoUpdate: () => void;
+}) {
   const [stats, setStats] = useState<DailyStats | null>(null);
   const [statsError, setStatsError] = useState<string | null>(null);
   const [bot, setBot] = useState<BotStatus | null>(null);
   const [botError, setBotError] = useState<string | null>(null);
+  const [ready, setReady] = useState<Readiness | null>(null);
+  const [readyError, setReadyError] = useState<string | null>(null);
+  const [update, setUpdate] = useState<UpdateInfo | null>(null);
+  const [modules, setModules] = useState<BotModule[]>([]);
+  const [switchModule, setSwitchModule] = useState("");
+  const [events, setEvents] = useState<LogEntry[]>([]);
+  const [actionMsg, setActionMsg] = useState<string | null>(null);
+  const [actionBusy, setActionBusy] = useState(false);
 
   const loadStats = useCallback(async () => {
     try {
       const d = await getDailyStats();
-      setStats(d);
+      setStats(sanitizeStats(d));
       setStatsError(null);
     } catch (err) {
       setStatsError(friendlyInvokeError(err));
@@ -46,6 +125,24 @@ export default function HomePage() {
     }
   }, []);
 
+  const loadReady = useCallback(async () => {
+    try {
+      setReady(await getReadiness());
+      setReadyError(null);
+    } catch (err) {
+      setReadyError(friendlyInvokeError(err));
+    }
+  }, []);
+
+  const loadEvents = useCallback(async () => {
+    try {
+      const entries = await getLogs(50);
+      setEvents(entries.filter(isNotable).slice(-8));
+    } catch {
+      /* 最近事件读不到时静默留空，不刷屏 */
+    }
+  }, []);
+
   useEffect(() => {
     void loadStats();
     const t = window.setInterval(loadStats, 5000);
@@ -58,12 +155,160 @@ export default function HomePage() {
     return () => window.clearInterval(t);
   }, [loadBot]);
 
+  useEffect(() => {
+    void loadReady();
+    void loadEvents();
+    void listModules()
+      .then(setModules)
+      .catch(() => {
+        /* 快捷卡失败时只留“继续上次”，不阻塞首页 */
+      });
+    const t = window.setInterval(loadEvents, 5000);
+    return () => window.clearInterval(t);
+  }, [loadReady, loadEvents]);
+
+  // A8：新版本横幅只在检查到可用更新时出现；检查失败静默不展示。
+  useEffect(() => {
+    void checkUpdate()
+      .then((r) => {
+        if (r.available) setUpdate(r);
+      })
+      .catch(() => {
+        /* 检查失败不展示横幅 */
+      });
+  }, []);
+
   const today =
     stats && stats.days.length > 0 ? stats.days[stats.days.length - 1] : null;
 
+  const readyDots = ready
+    ? [
+        { label: "手柄驱动", ok: ready.pad_ok },
+        { label: "后台捕获", ok: ready.capture_ok },
+        { label: "OCR", ok: ready.ocr_ok },
+        { label: "游戏窗口", ok: ready.game_found },
+      ]
+    : [];
+  const readyOk = readyDots.filter((d) => d.ok).length;
+  const readyAllOk = ready !== null && readyOk === 4;
+
+  const lastModeName =
+    modules.find((m) => m.id === stats?.last_mode)?.display_name ??
+    stats?.last_mode ??
+    "";
+
+  const shortcuts = SHORTCUT_IDS.map((id) =>
+    modules.find((m) => m.id === id),
+  ).filter((m): m is BotModule => m !== undefined);
+
+  const onContinue = async () => {
+    if (!stats?.last_mode) return;
+    setActionBusy(true);
+    setActionMsg(null);
+    try {
+      const s = await botStart(stats.last_mode);
+      setBot(s);
+      setActionMsg(`已继续「${lastModeName}」`);
+    } catch (err) {
+      setActionMsg(friendlyInvokeError(err));
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const onQuickLaunch = async () => {
+    setActionBusy(true);
+    setActionMsg(null);
+    try {
+      const r = await launchGame();
+      setActionMsg(r.message || "已启动游戏");
+      await loadReady();
+    } catch (err) {
+      setActionMsg(friendlyInvokeError(err));
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
   return (
     <PageContainer>
-      {/* 引擎状态小卡片 */}
+      {/* A8 新版本横幅 */}
+      {update ? (
+        <Card>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <SectionTitle>发现新版本 {update.latest_version}</SectionTitle>
+              <Muted>
+                当前 {update.current_version} · 去更新页查看本次更新内容。
+              </Muted>
+            </div>
+            <div className="flex gap-2">
+              <AccentButton onClick={onGoUpdate}>查看更新</AccentButton>
+              <GhostButton
+                onClick={() =>
+                  setActionMsg(
+                    "更新安装待后续版本：自动下载 + 校验 + 安装 + 重启（apply_update）尚未落地，本波只做检查与更新日志浏览。",
+                  )
+                }
+              >
+                立即更新
+              </GhostButton>
+            </div>
+          </div>
+        </Card>
+      ) : null}
+
+      {/* B4 就绪检查横幅 */}
+      <Card>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <SectionTitle>就绪检查</SectionTitle>
+            <Muted>
+              {readyError ??
+                (ready
+                  ? readyAllOk
+                    ? "四项全部就绪，可以开始挂机。"
+                    : `就绪 ${readyOk}/4${ready.game_found ? "" : "：未找到游戏窗口"}。`
+                  : "正在检测环境…")}
+            </Muted>
+          </div>
+          {ready && !ready.game_found ? (
+            <AccentButton onClick={() => void onQuickLaunch()} disabled={actionBusy}>
+              {actionBusy ? "启动中…" : "快速打开游戏"}
+            </AccentButton>
+          ) : null}
+        </div>
+        {ready ? (
+          <div className="mt-3 flex flex-wrap gap-3">
+            {readyDots.map((d) => (
+              <span key={d.label} className="flex items-center gap-1.5 text-sm">
+                <span
+                  className="block h-2 w-2 rounded-full"
+                  style={{
+                    background: d.ok ? "var(--toggle)" : "var(--danger)",
+                  }}
+                />
+                {d.label}
+              </span>
+            ))}
+            {ready.schedule_summary ? (
+              <span
+                className="text-sm"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                作息：{ready.schedule_summary}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+        {ready?.note ? (
+          <p className="mt-2 text-xs" style={{ color: "var(--text-muted)" }}>
+            {ready.note}
+          </p>
+        ) : null}
+      </Card>
+
+      {/* 引擎状态小卡片（B1 环境计数 + C3 满级/组别/实力评分） */}
       <Card>
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -114,18 +359,93 @@ export default function HomePage() {
                 已跳过
               </div>
             </div>
+            <div>
+              <div className="text-xl font-bold">{unknownNum(bot.maxed_count)}</div>
+              <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                满级球员
+              </div>
+            </div>
+            <div>
+              <div className="text-xl font-bold">{unknownNum(bot.division)}</div>
+              <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                天梯组别
+              </div>
+            </div>
+            <div>
+              <div className="text-xl font-bold">{unknownNum(bot.rating)}</div>
+              <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                实力评分
+              </div>
+            </div>
           </div>
         )}
-        {bot?.last_action && (
+        {ready ? (
+          <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
+            环境就绪 {readyOk}/4
+            {ready.note ? ` · ${ready.note}` : ""}
+          </p>
+        ) : null}
+        {bot?.warnings && bot.warnings.length > 0 ? (
+          <p className="mt-1 text-sm" style={{ color: "var(--warn)" }}>
+            {bot.warnings.join("；")}
+          </p>
+        ) : null}
+        {bot && bot.last_action && (
           <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
             最近动作：{bot.last_action}
           </p>
         )}
         {bot?.last_error && (
-          <p className="mt-1 text-sm" style={{ color: "#f87171" }}>
+          <p className="mt-1 text-sm" style={{ color: "var(--danger)" }}>
             最近错误：{bot.last_error}
           </p>
         )}
+      </Card>
+
+      {/* B2 上次模块卡 */}
+      <Card>
+        <SectionTitle>上次模块</SectionTitle>
+        <Muted>
+          {stats?.last_mode
+            ? `上次：${lastModeName}`
+            : "暂无记录，先选一个模块开始"}
+        </Muted>
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <AccentButton
+            disabled={actionBusy || !stats?.last_mode}
+            onClick={() => void onContinue()}
+          >
+            {actionBusy ? "执行中…" : "继续上次配置"}
+          </AccentButton>
+          <select
+            value={switchModule}
+            aria-label="切换模块"
+            onChange={(e) => {
+              const id = e.target.value;
+              setSwitchModule(id);
+              if (id) onGoBot(id);
+            }}
+            className="rounded-lg px-2 py-2 text-sm outline-none"
+            style={{
+              background: "var(--side-left)",
+              color: "var(--text-primary)",
+              border: "1px solid var(--border)",
+            }}
+          >
+            <option value="">切换模块…</option>
+            {modules.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.display_name}
+              </option>
+            ))}
+          </select>
+          <GhostButton onClick={() => onGoBot()}>赛前设置</GhostButton>
+        </div>
+        {actionMsg ? (
+          <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
+            {actionMsg}
+          </p>
+        ) : null}
       </Card>
 
       {/* 今日统计 */}
@@ -157,14 +477,6 @@ export default function HomePage() {
         ) : (
           <Muted>今日暂无数据</Muted>
         )}
-        {stats && (
-          <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
-            上次：
-            {stats.last_mode
-              ? stats.last_mode
-              : "暂无记录，先选一个模块开始"}
-          </p>
-        )}
       </Card>
 
       {/* 近 7 天曲线 */}
@@ -173,7 +485,7 @@ export default function HomePage() {
         {statsError && !stats ? (
           <Muted>{statsError}</Muted>
         ) : stats ? (
-          <div className="mt-2">
+          <div className="mt-3">
             <WeekChart
               days={stats.days}
               weekTotalMatches={stats.week_total_matches}
@@ -182,6 +494,62 @@ export default function HomePage() {
           </div>
         ) : (
           <Muted>读取中…</Muted>
+        )}
+      </Card>
+
+      {/* B5 模块快捷卡 */}
+      {shortcuts.length > 0 ? (
+        <Card>
+          <SectionTitle>模块快捷入口</SectionTitle>
+          <div className="mt-3 flex flex-col gap-2">
+            {shortcuts.map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => onGoBot(m.id)}
+                className="rounded-xl p-3 text-left outline-none"
+                style={{
+                  background: "var(--side-left)",
+                  border: "1px solid var(--border)",
+                  color: "var(--text-primary)",
+                }}
+              >
+                <span className="text-sm font-semibold">{m.display_name}</span>
+                <span
+                  className="mt-1 block text-xs"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  {m.summary}
+                </span>
+              </button>
+            ))}
+          </div>
+        </Card>
+      ) : null}
+
+      {/* B6 最近事件 */}
+      <Card>
+        <SectionTitle>最近事件</SectionTitle>
+        {events.length === 0 ? (
+          <Muted>暂无关键事件</Muted>
+        ) : (
+          <div className="mt-3 flex flex-col gap-1.5">
+            {events.map((e, i) => (
+              <div
+                key={`${e.ts}-${i}`}
+                className="flex gap-2 text-sm"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                <span
+                  className="shrink-0"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  {e.ts}
+                </span>
+                <span className="min-w-0 break-words">{e.message}</span>
+              </div>
+            ))}
+          </div>
         )}
       </Card>
     </PageContainer>

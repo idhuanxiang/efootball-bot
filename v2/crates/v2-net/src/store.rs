@@ -161,8 +161,8 @@ impl TargetStore {
         &self.targets
     }
 
-    /// 写盘（失败静默吞掉，与 C# `Save` 的 try/catch 一致：返回 Err 供调用方知晓，
-    /// 但 [`TargetStore::open`] 之外的调用点可忽略）。
+    /// 写盘（N6：tmp + rename 原子写，写一半崩溃不至于丢整张表）。
+    /// 失败返回 Err 供调用方知晓。
     pub fn save(&self) -> Result<(), NetError> {
         let path = self.store_path();
         if let Some(parent) = path.parent() {
@@ -174,7 +174,7 @@ impl TargetStore {
             version: STORE_VERSION,
         };
         let text = serde_json::to_string_pretty(&doc)?;
-        fs::write(&path, text)?;
+        write_atomically(&path, text.as_bytes())?;
         Ok(())
     }
 
@@ -286,32 +286,9 @@ impl TargetStore {
     }
 
     /// 旧格式迁移：Port 缺省补 443（game 补 5735）、Kind 缺省按有无域名推断、
-    /// 非 443/80 端口且无域名时补 ICMP 标记。
-    ///
-    /// 注：缺失的 `kind` 在反序列化时落为默认 `Manual`，无法与用户手填的
-    /// manual 区分；这里只把「有域名却标 manual」的行纠为 `Domain`
-    /// （C# 侧 `Kind` 为空时按有无域名推断的等价实现）。
+    /// 非 443/80 端口且无域名时补 ICMP 标记（见 [`migrate_targets`]）。
     fn migrate(&mut self) {
-        let mut touched = false;
-        for t in &mut self.targets {
-            if t.port == 0 {
-                t.port = if t.kind == TargetKind::Game {
-                    5735
-                } else {
-                    443
-                };
-                touched = true;
-            }
-            if t.kind == TargetKind::Manual && t.domain.is_some() {
-                t.kind = TargetKind::Domain;
-                touched = true;
-            }
-            if !t.use_icmp && t.port != 443 && t.port != 80 && t.domain.is_none() {
-                t.use_icmp = true;
-                touched = true;
-            }
-        }
-        if touched {
+        if migrate_targets(&mut self.targets) {
             let _ = self.save();
         }
     }
@@ -384,6 +361,73 @@ impl TargetStore {
         }
         let _ = self.save();
     }
+}
+
+/// 原子写文件：先写同目录 tmp 文件再 rename 覆盖（N6）。
+/// 写一半崩溃时旧文件仍完整；rename 本身是原子操作。
+/// tmp 名带进程号 + 单调计数，避免多进程/多线程并发写盘时互相抢同一个 tmp。
+fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), NetError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = TMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let tmp = path.with_extension(format!("json.tmp.{}-{n}", std::process::id()));
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        NetError::from(e)
+    })?;
+    Ok(())
+}
+
+/// 种子行键集合（`ip|port`），用于区分“种子行”与“用户自加行”。
+fn seed_keys() -> HashSet<(String, u16)> {
+    let Ok(seeds) = load_seed_servers() else {
+        return HashSet::new();
+    };
+    seeds
+        .iter()
+        .filter(|r| !r.ip.trim().is_empty())
+        .map(|r| (r.ip.clone(), if r.port == 0 { 443 } else { r.port }))
+        .collect()
+}
+
+/// 对一批目标行做旧格式迁移（N9：只动缺失字段与种子行，不动用户已有的行）。
+///
+/// - `port == 0`：缺字段，全行补 443（game 补 5735）；
+/// - `kind == Manual` 但有域名：缺字段，纠为 `Domain`；
+/// - `use_icmp` 推断（非 443/80 端口且无域名时补 ICMP）：**只对种子行**
+///   生效。用户自加目标的 probe 方法是用户自己的选择，重启时静默翻转
+///   会导致“界面上是 TCP、实际按 ICMP 测”的错乱（旧 bug）。
+///   种子行按 `ip|port` 精确匹配种子表；种子表读不到时不推断。
+///
+/// 返回是否改动过任何行（调用方据此决定是否写盘）。
+#[must_use]
+pub fn migrate_targets(targets: &mut [ProbeTarget]) -> bool {
+    let mut touched = false;
+    // 只有存在需要推断的行时才读种子表（加载失败 = 不推断，不报错）。
+    let mut keys: Option<HashSet<(String, u16)>> = None;
+    for t in targets.iter_mut() {
+        if t.port == 0 {
+            t.port = if t.kind == TargetKind::Game {
+                5735
+            } else {
+                443
+            };
+            touched = true;
+        }
+        if t.kind == TargetKind::Manual && t.domain.is_some() {
+            t.kind = TargetKind::Domain;
+            touched = true;
+        }
+        if !t.use_icmp && t.port != 443 && t.port != 80 && t.domain.is_none() {
+            let keys = keys.get_or_insert_with(seed_keys);
+            if keys.contains(&(t.ip.clone(), t.port)) {
+                t.use_icmp = true;
+                touched = true;
+            }
+        }
+    }
+    touched
 }
 
 #[cfg(test)]
@@ -472,6 +516,67 @@ mod tests {
         let reloaded = TargetStore::open(&dir).expect("重载应成功");
         assert!(reloaded.targets().iter().any(|x| x.id == ip.id));
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn migrate_does_not_flip_user_added_targets() {
+        // N9：用户自加行（非种子 ip|port）的 use_icmp 在迁移后保持原样；
+        // 种子行的 use_icmp 推断照常；缺失字段（port==0 / 有域名却标 manual）全行都补。
+        let seeds = load_seed_servers().expect("应能读种子表");
+        let seed_row = seeds
+            .iter()
+            .find(|r| {
+                let p = if r.port == 0 { 443 } else { r.port };
+                p != 443 && p != 80
+            })
+            .expect("应有非标端口种子行");
+        let mut rows = vec![
+            ProbeTarget {
+                id: 1,
+                label: "用户自加".to_string(),
+                kind: TargetKind::Manual,
+                ip: "203.0.113.9".to_string(),
+                port: 5735,
+                use_icmp: false,
+                ..ProbeTarget::default()
+            },
+            ProbeTarget {
+                id: 2,
+                label: "种子行".to_string(),
+                kind: TargetKind::Game,
+                ip: seed_row.ip.clone(),
+                port: if seed_row.port == 0 {
+                    443
+                } else {
+                    seed_row.port
+                },
+                use_icmp: false,
+                ..ProbeTarget::default()
+            },
+            ProbeTarget {
+                id: 3,
+                label: "缺端口".to_string(),
+                kind: TargetKind::Manual,
+                ip: "203.0.113.10".to_string(),
+                port: 0,
+                use_icmp: false,
+                ..ProbeTarget::default()
+            },
+            ProbeTarget {
+                id: 4,
+                label: "域名标 manual".to_string(),
+                kind: TargetKind::Manual,
+                domain: Some("example.com".to_string()),
+                ..ProbeTarget::default()
+            },
+        ];
+        assert!(migrate_targets(&mut rows));
+        assert!(!rows[0].use_icmp, "用户自加行不应被翻转 use_icmp");
+        assert!(rows[1].use_icmp, "种子行应补 use_icmp");
+        assert_eq!(rows[2].port, 443);
+        assert_eq!(rows[3].kind, TargetKind::Domain);
+        // 再次迁移是幂等的（不再改动）。
+        assert!(!migrate_targets(&mut rows));
     }
 
     #[test]

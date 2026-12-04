@@ -6,7 +6,7 @@
 //! 可选 TCP 规则：出站 TCP 30000-35000,5736，压掉 TCP 对战模式，进一步逼向 P2P。
 //! P2P 匹配等待会明显变长，务必可一键关闭。
 //!
-//! Windows 上经 `std::process::Command` 直接调 `netsh`（无 shell、4 秒超时）；
+//! Windows 上经 `std::process::Command` 直接调 `netsh`（无 shell、3 秒超时）；
 //! Linux 上提供同名空实现（`enable`/`disable` 返回 `NotSupported`）。
 
 use crate::error::NetError;
@@ -50,6 +50,11 @@ fn rule_exists(name: &str) -> bool {
 ///
 /// 前置检查：管理员 + 加速器未运行（加速器在跑时屏蔽会把加速通道一起断掉，
 /// 游戏会卡在「检查连接状态」转圈）。
+///
+/// N12：多次串行 `netsh` 调用最坏可阻塞调用线程约 20s（每调用 4s 超时）。
+/// 这里把单次超时收紧到 3s，并把 `enable` 里的“删旧规则”走不校验版本
+/// （`delete_rules`），省掉两次 `show rule` 校验调用；`disable` 公共入口
+/// 仍保留删除后校验。调用方（Tauri 命令线程）本身不阻塞 UI 线程。
 #[cfg(windows)]
 pub fn enable(exe_path: &str, tcp_too: bool) -> Result<String, NetError> {
     if !is_administrator() {
@@ -70,8 +75,8 @@ pub fn enable(exe_path: &str, tcp_too: bool) -> Result<String, NetError> {
             accel.join("/")
         )));
     }
-    // 先删旧规则（避免重复叠加），失败不影响后续 add。
-    let _ = disable();
+    // 先删旧规则（避免重复叠加），失败不影响后续 add；不做删除后校验。
+    delete_rules();
     let (c1, o1) = run_netsh(&[
         "advfirewall",
         "firewall",
@@ -123,6 +128,19 @@ pub fn disable() -> Result<String, NetError> {
             "需要管理员权限：请以管理员身份运行本程序。".to_string(),
         ));
     }
+    delete_rules();
+    if is_enabled() || tcp_enabled() {
+        Err(NetError::Unavailable(
+            "规则删除后仍检测到残留，请到防火墙高级设置手工删除。".to_string(),
+        ))
+    } else {
+        Ok("已还原（规则已删除）。".to_string())
+    }
+}
+
+/// 只删规则，不校验（`enable` 的前置清理用，省两次 `show rule` 调用）。
+#[cfg(windows)]
+fn delete_rules() {
     run_netsh(&[
         "advfirewall",
         "firewall",
@@ -137,13 +155,6 @@ pub fn disable() -> Result<String, NetError> {
         "rule",
         &format!("name={TCP_RULE_NAME}"),
     ]);
-    if is_enabled() || tcp_enabled() {
-        Err(NetError::Unavailable(
-            "规则删除后仍检测到残留，请到防火墙高级设置手工删除。".to_string(),
-        ))
-    } else {
-        Ok("已还原（规则已删除）。".to_string())
-    }
 }
 
 /// 现场自检：规则是否生效、加速器在不在跑、游戏现在开没开 UDP 端口。
@@ -224,7 +235,8 @@ pub fn is_administrator() -> bool {
     }
 }
 
-/// 调 `netsh`（无 shell），4 秒超时；返回 `(退出码, 合并输出)`。
+/// 调 `netsh`（无 shell），3 秒超时（N12：原来 4 秒，串行多次调用最坏
+/// 约 20s；3 秒对本地防火墙规则操作已足够）；返回 `(退出码, 合并输出)`。
 /// 超时返回 `(-1, "netsh 超时")`；启动失败返回 `(-1, 错误信息)`。
 #[cfg(windows)]
 fn run_netsh(args: &[&str]) -> (i32, String) {
@@ -240,7 +252,7 @@ fn run_netsh(args: &[&str]) -> (i32, String) {
         Ok(c) => c,
         Err(e) => return (-1, e.to_string()),
     };
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {

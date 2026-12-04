@@ -1,0 +1,494 @@
+//! FastGithub hosts 优化核心（G28，C# `FastGithubKernel` 的核心逻辑移植）。
+//!
+//! 已知缺口（诚实说明）：C# 侧 21 个域名的完整列表在 FastGithub.exe 内核里，
+//! 不在仓库源码中；v2 未捆绑该内核。这里只用源码中可取证的 4 个关键域名
+//!（github.com、api.github.com、codeload.github.com、raw.githubusercontent.com）
+//! 做测速 + 写 hosts + 校验修复——这 4 个正是 C# `FastGithubKernel` 校验修复
+//!（`HostCheck` / `RepairFailedHostsAsync`）覆盖的域名，也是拉代码/下模型必走的。
+//! 测速候选 = DNS 解析结果 + C# 修复池（`RepairIpCandidates`）；
+//! 只有真的替换/删除才写 hosts（C# `SaveCache` 同款：无变化不写盘）。
+//!
+//! - 测速：TCP 建连 :443，1500ms 超时，并行；
+//! - 校验：`curl --resolve <host>:443:<ip> https://<host><path>`，
+//!   只算 2xx/3xx 为可用（C# `HostCheck.Ok` 同款，404 黑节点要换 IP 或摘掉）；
+//! - 写 hosts：标记段 `# ==== FastGithub BEGIN (auto generated) ====` …
+//!   `# ==== FastGithub END ====`
+//!   （`#FG# ` 前缀，旧版 GitHub optimize 段一并清理）；
+//! - 权限：写 hosts 需管理员/root，无权限返回明确错误；
+//! - 测速部分跨平台可做，写 hosts 在 Linux 上需 root（`/etc/hosts`）。
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+/// hosts 标记段（与 C# `MarkBegin/MarkEnd` 一字不差）。
+pub const MARK_BEGIN: &str = "# ==== FastGithub BEGIN (auto generated) ====";
+pub const MARK_END: &str = "# ==== FastGithub END ====";
+/// 旧版 GitHub optimize 段的标记（清理用，C# `LegacyBegin/LegacyEnd`）。
+pub const LEGACY_BEGIN: &str = "# ==== GitHub optimize BEGIN ====";
+pub const LEGACY_END: &str = "# ==== GitHub optimize END ====";
+
+/// 关键域名 + 校验路径（C# `CriticalHosts`）。
+pub const CRITICAL_HOSTS: &[(&str, &str)] = &[
+    ("github.com", "/"),
+    ("api.github.com", "/"),
+    ("codeload.github.com", "/"),
+    (
+        "raw.githubusercontent.com",
+        "/dotnet/runtime/main/README.md",
+    ),
+];
+
+/// C# 修复池 `RepairIpCandidates`（域名 → 候选 IP）。
+pub const REPAIR_POOL: &[(&str, &[&str])] = &[
+    (
+        "github.com",
+        &["20.205.243.166", "20.26.156.215", "20.27.177.113"],
+    ),
+    (
+        "api.github.com",
+        &["20.205.243.166", "20.26.156.215", "20.27.177.113"],
+    ),
+    (
+        "codeload.github.com",
+        &["20.205.243.166", "20.26.156.215", "20.27.177.113"],
+    ),
+    (
+        "raw.githubusercontent.com",
+        &[
+            "185.199.108.133",
+            "185.199.109.133",
+            "185.199.110.133",
+            "185.199.111.133",
+        ],
+    ),
+];
+
+/// 测速超时（C# `ProbeTimeout` 口径）。
+pub const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+/// 校验超时（C# `CurlTimeoutSeconds=10`）。
+pub const VERIFY_TIMEOUT_SECS: u64 = 10;
+
+/// hosts 文件路径（Windows：`%SystemRoot%\System32\drivers\etc\hosts`；Linux：`/etc/hosts`）。
+#[must_use]
+pub fn hosts_path() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        PathBuf::from(sysroot)
+            .join("System32")
+            .join("drivers")
+            .join("etc")
+            .join("hosts")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        PathBuf::from("/etc/hosts")
+    }
+}
+
+/// 从 hosts 文本里读出标记段内的域名→IP（无段返回空 map）。
+#[must_use]
+pub fn parse_block(text: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let mut inside = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t == MARK_BEGIN {
+            inside = true;
+            continue;
+        }
+        if t == MARK_END {
+            break;
+        }
+        if !inside || t.starts_with('#') || t.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = t.split_whitespace().collect();
+        if parts.len() >= 2 {
+            map.insert(parts[1].to_string(), parts[0].to_string());
+        }
+    }
+    map
+}
+
+/// 剥掉标记段与旧版段（保留其余所有内容；行尾换行归一化为 LF）。
+#[must_use]
+pub fn strip_block(text: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut inside = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t == MARK_BEGIN || t == LEGACY_BEGIN {
+            inside = true;
+            continue;
+        }
+        if t == MARK_END || t == LEGACY_END {
+            inside = false;
+            continue;
+        }
+        if inside {
+            continue;
+        }
+        // 旧版段里的 #FG# 行在段外也清掉（C# `StripLegacyGithubSection` 同款）。
+        if t.starts_with("#FG#") {
+            continue;
+        }
+        out.push(line);
+    }
+    let mut text = out.join("\n");
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text
+}
+
+/// 生成标记段文本（域名按字母序，稳定可 diff）。
+#[must_use]
+pub fn build_block(map: &HashMap<String, String>) -> String {
+    let mut lines = vec![MARK_BEGIN.to_string()];
+    let mut hosts: Vec<_> = map.iter().collect();
+    hosts.sort();
+    for (host, ip) in hosts {
+        lines.push(format!("{ip} {host} #FG#"));
+    }
+    lines.push(MARK_END.to_string());
+    lines.join("\n") + "\n"
+}
+
+/// 修复池候选里挑一个可用的：按 (可用, 延迟) 排序，取最快可用；全不可用返回 None。
+#[must_use]
+pub fn pick_repair_candidate(checks: &[(&str, Option<u64>)]) -> Option<String> {
+    let mut ok: Vec<(&str, u64)> = checks
+        .iter()
+        .filter_map(|(ip, ms)| ms.map(|m| (*ip, m)))
+        .collect();
+    ok.sort_by_key(|(_, ms)| *ms);
+    ok.first().map(|(ip, _)| ip.to_string())
+}
+
+/// TCP 测速一个候选 IP（:443，超时 `PROBE_TIMEOUT`）。返回 `Some(毫秒)` 或 `None`。
+fn probe_ip(ip: &str, port: u16) -> Option<u64> {
+    use std::net::{SocketAddr, TcpStream};
+    let addr: SocketAddr = format!("{ip}:{port}").parse().ok()?;
+    let start = Instant::now();
+    TcpStream::connect_timeout(&addr, PROBE_TIMEOUT).ok()?;
+    Some(start.elapsed().as_millis() as u64)
+}
+
+/// 对一个域名测速：DNS 解析候选 + 修复池候选并行测，取最快可用 IP。
+/// 返回 `(最快 IP, 延迟 ms)`；全不可用返回 `None`。
+pub fn measure_host(host: &str) -> Option<(String, u64)> {
+    let mut candidates: Vec<String> = Vec::new();
+    // DNS 解析（v2-net：8s 上限，失败即空）。
+    for ip in v2_net::resolve_domain_timeout(host, Duration::from_secs(8)) {
+        candidates.push(ip.to_string());
+    }
+    if let Some((_, pool)) = REPAIR_POOL.iter().find(|(h, _)| *h == host) {
+        for ip in *pool {
+            candidates.push(ip.to_string());
+        }
+    }
+    candidates.sort();
+    candidates.dedup();
+    if candidates.is_empty() {
+        return None;
+    }
+    let results: Vec<(String, Option<u64>)> = std::thread::scope(|s| {
+        candidates
+            .iter()
+            .map(|ip| {
+                let ip = ip.clone();
+                s.spawn(move || (ip.clone(), probe_ip(&ip, 443)))
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| ("".to_string(), None)))
+            .collect()
+    });
+    let mut ok: Vec<(String, u64)> = results
+        .into_iter()
+        .filter_map(|(ip, ms)| ms.map(|m| (ip, m)))
+        .collect();
+    ok.sort_by_key(|(_, ms)| *ms);
+    ok.into_iter().next()
+}
+
+/// 真实 HTTPS 验收（C# `HostCheck`）：`curl --resolve host:443:ip`，
+/// 只算 2xx/3xx 为可用。返回 `(可用, http 状态码或错误)`。
+pub fn check_host(host: &str, ip: &str, path: &str) -> (bool, String) {
+    let out = Command::new("curl")
+        .args([
+            "-sS",
+            "--max-time",
+            &VERIFY_TIMEOUT_SECS.to_string(),
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{http_code}",
+            "--resolve",
+            &format!("{host}:443:{ip}"),
+            &format!("https://{host}{path}"),
+        ])
+        .output();
+    match out {
+        Ok(o) => {
+            let code = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let ok = code.starts_with('2') || code.starts_with('3');
+            (ok, code)
+        }
+        Err(e) => (false, format!("curl 不可用：{e}")),
+    }
+}
+
+/// 写 hosts：读 → 剥旧段 → 追加新段 → 原子替换（同目录 tmp + rename）。
+/// 无变化时不写盘。无权限时返回明确错误（Windows 需管理员，Linux 需 root）。
+pub fn write_block(map: &HashMap<String, String>) -> Result<String, String> {
+    let path = hosts_path();
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let old_map = parse_block(&old);
+    if &old_map == map {
+        return Ok("hosts 已是最新，无需写入".to_string());
+    }
+    let mut text = strip_block(&old);
+    text.push_str(&build_block(map));
+    // 同目录 tmp + rename：写一半崩了也不留损坏的 hosts。
+    let tmp = path.with_extension("tmp-fg");
+    std::fs::write(&tmp, &text).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            "写 hosts 被拒绝：请以管理员身份运行本程序（Windows）或用 root（Linux）".to_string()
+        } else {
+            format!("写 hosts 临时文件失败（{}）：{e}", tmp.display())
+        }
+    })?;
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            "写 hosts 被拒绝：请以管理员身份运行本程序（Windows）或用 root（Linux）".to_string()
+        } else {
+            format!("替换 hosts 失败（{}）：{e}", path.display())
+        }
+    })?;
+    flush_dns();
+    Ok(format!(
+        "已写入 {} 条 hosts 映射（{}）",
+        map.len(),
+        path.display()
+    ))
+}
+
+/// 刷新 DNS 缓存（Windows：`ipconfig /flushdns`；Linux：尽力而为，失败忽略）。
+fn flush_dns() {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("ipconfig").args(["/flushdns"]).output();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = Command::new("resolvectl").args(["flush-caches"]).output();
+    }
+}
+
+/// 测速 + 写 hosts（设置页“应用优化”）。
+/// 返回 `(写入条数, 每域名耗时说明)`；全部测不到时返回 Err。
+pub fn apply() -> Result<(usize, Vec<String>), String> {
+    let mut map: HashMap<String, String> = HashMap::new();
+    let mut notes: Vec<String> = Vec::new();
+    for (host, _) in CRITICAL_HOSTS {
+        match measure_host(host) {
+            Some((ip, ms)) => {
+                notes.push(format!("{host} → {ip}（{ms}ms）"));
+                map.insert(host.to_string(), ip);
+            }
+            None => notes.push(format!("{host} → 测速失败（跳过）")),
+        }
+    }
+    if map.is_empty() {
+        return Err("4 个关键域名全部测速失败（网络不通或 DNS 失败），未写 hosts".to_string());
+    }
+    let msg = write_block(&map)?;
+    notes.push(msg);
+    Ok((map.len(), notes))
+}
+
+/// 校验修复（设置页“验证/修复”）：逐个关键域名用 `curl --resolve` 真实验收；
+/// 失败的换修复池候选（最快 <1200ms 优先），候选全不行就摘掉该域名；
+/// 只有真的替换/删除才写 hosts（C# `RepairFailedHostsAsync` 同款）。
+pub fn verify_and_repair() -> Result<(usize, Vec<String>), String> {
+    let path = hosts_path();
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut map = parse_block(&old);
+    if map.is_empty() {
+        return Err("hosts 里没有 FastGithub 标记段，先点“应用优化”".to_string());
+    }
+    let mut notes: Vec<String> = Vec::new();
+    let mut changed = false;
+    for (host, check_path) in CRITICAL_HOSTS {
+        let Some(ip) = map.get(*host).cloned() else {
+            continue;
+        };
+        let (ok, code) = check_host(host, &ip, check_path);
+        if ok {
+            notes.push(format!("{host} {ip} 正常（HTTP {code}）"));
+            continue;
+        }
+        // 换修复池候选：先测速，取最快可用的。
+        let pool = REPAIR_POOL
+            .iter()
+            .find(|(h, _)| *h == *host)
+            .map(|(_, p)| *p)
+            .unwrap_or(&[]);
+        let checks: Vec<(&str, Option<u64>)> =
+            pool.iter().map(|ip| (*ip, probe_ip(ip, 443))).collect();
+        match pick_repair_candidate(&checks) {
+            Some(new_ip) => {
+                let (ok2, code2) = check_host(host, &new_ip, check_path);
+                if ok2 {
+                    map.insert(host.to_string(), new_ip.clone());
+                    changed = true;
+                    notes.push(format!(
+                        "{host} {ip} 失效（HTTP {code}）→ 已换 {new_ip}（HTTP {code2}）"
+                    ));
+                } else {
+                    map.remove(*host);
+                    changed = true;
+                    notes.push(format!(
+                        "{host} {ip} 失效且候选 {new_ip} 也不可用（HTTP {code2}），已摘掉"
+                    ));
+                }
+            }
+            None => {
+                map.remove(*host);
+                changed = true;
+                notes.push(format!(
+                    "{host} {ip} 失效（HTTP {code}），修复池全部不可用，已摘掉"
+                ));
+            }
+        }
+    }
+    if !changed {
+        return Ok((map.len(), notes));
+    }
+    let msg = write_block(&map)?;
+    notes.push(msg);
+    Ok((map.len(), notes))
+}
+
+/// 还原：剥掉标记段（+ 旧版段），刷新 DNS。
+pub fn restore() -> Result<String, String> {
+    let path = hosts_path();
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    if parse_block(&old).is_empty() && !old.contains(LEGACY_BEGIN) {
+        return Ok("hosts 里没有 FastGithub 标记段，无需还原".to_string());
+    }
+    let text = strip_block(&old);
+    let tmp = path.with_extension("tmp-fg");
+    std::fs::write(&tmp, &text).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            "还原 hosts 被拒绝：请以管理员身份运行本程序（Windows）或用 root（Linux）".to_string()
+        } else {
+            format!("写 hosts 临时文件失败：{e}")
+        }
+    })?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("替换 hosts 失败：{e}"))?;
+    flush_dns();
+    Ok("已清除 FastGithub hosts 标记段并刷新 DNS".to_string())
+}
+
+/// 当前标记段状态（设置页展示用）。
+#[must_use]
+pub fn status() -> HashMap<String, String> {
+    let text = std::fs::read_to_string(hosts_path()).unwrap_or_default();
+    parse_block(&text)
+}
+
+// ---------------------------------------------------------------------------
+// Tauri 命令（设置页调用；测速可能耗时数秒，属设置页一次性操作）
+// ---------------------------------------------------------------------------
+
+/// FastGithub 测速结果（设置页展示用）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct FastGithubResult {
+    pub ok: bool,
+    pub count: usize,
+    pub notes: Vec<String>,
+}
+
+/// 测速 + 写 hosts（`fastgithub_apply`）。
+#[tauri::command]
+pub fn fastgithub_apply() -> Result<FastGithubResult, String> {
+    let (count, notes) = apply()?;
+    Ok(FastGithubResult {
+        ok: true,
+        count,
+        notes,
+    })
+}
+
+/// 校验修复（`fastgithub_verify`）：逐个关键域名真实验收，失效的换 IP 或摘掉。
+#[tauri::command]
+pub fn fastgithub_verify() -> Result<FastGithubResult, String> {
+    let (count, notes) = verify_and_repair()?;
+    Ok(FastGithubResult {
+        ok: true,
+        count,
+        notes,
+    })
+}
+
+/// 还原 hosts（`fastgithub_restore`）：清除标记段并刷新 DNS。
+#[tauri::command]
+pub fn fastgithub_restore() -> Result<String, String> {
+    restore()
+}
+
+/// 当前标记段（`fastgithub_status`）：域名→IP 的 map。
+#[tauri::command]
+pub fn fastgithub_status() -> HashMap<String, String> {
+    status()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_roundtrip_keeps_other_lines() {
+        let mut map = HashMap::new();
+        map.insert("github.com".to_string(), "20.205.243.166".to_string());
+        map.insert("api.github.com".to_string(), "20.26.156.215".to_string());
+        let text = "127.0.0.1 localhost\n".to_string() + &build_block(&map);
+        assert_eq!(parse_block(&text), map);
+        let stripped = strip_block(&text);
+        assert_eq!(stripped, "127.0.0.1 localhost\n");
+        assert!(
+            strip_block("127.0.0.1 localhost\n#FG# 1.2.3.4 github.com\n").contains("127.0.0.1")
+        );
+        assert!(!strip_block("127.0.0.1 localhost\n#FG# 1.2.3.4 github.com\n").contains("#FG#"));
+    }
+
+    #[test]
+    fn pick_repair_candidate_prefers_fastest_ok() {
+        let checks = [
+            ("20.205.243.166", Some(800)),
+            ("20.26.156.215", Some(120)),
+            ("20.27.177.113", None),
+        ];
+        assert_eq!(
+            pick_repair_candidate(&checks).as_deref(),
+            Some("20.26.156.215")
+        );
+        assert!(pick_repair_candidate(&[("1.1.1.1", None)]).is_none());
+    }
+
+    #[test]
+    fn repair_pool_matches_csharp_critical_hosts() {
+        for (host, _) in CRITICAL_HOSTS {
+            assert!(
+                REPAIR_POOL.iter().any(|(h, _)| h == host),
+                "{host} 应有修复池"
+            );
+        }
+    }
+}

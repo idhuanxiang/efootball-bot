@@ -24,12 +24,16 @@
 //!   亮度探针）未移植：本移植归顶后逐行下移，帧里出现「未完成培育」
 //!   即按 A（固定步数假设，需实机验证，见 `TrainTrainingSelect` 注释）；
 //! - 主菜单/合约/我的球队的磁贴槽位用 OCR 定位，读不出回退 C# 默认槽位；
-//! - 流程轮数（1500）、同屏停滞（45）、无进展（45）三档熔断按 C# 原样保留。
+//! - 流程总时长（1500s）、同屏停滞（90s）、无进展（90s）三档熔断按 C# 轮数
+//!   折墙钟保留（B11：旧 tick 口径排空拍不计、比 C# 松 2~5 倍）。
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use v2_core::AppConfig;
 
+use crate::home_guide::ReturnToHomeGuide;
+use crate::post_match::PostMatchActivityController;
 use crate::scenarios::{cx, cy, find_tile_offset, norm, word_contains, Seq};
 use crate::{BotAction, Observation, Scenario};
 
@@ -352,13 +356,14 @@ enum Phase {
     TrainStopped,
 }
 
-/// 流程轮数上限（C# `MaxRounds = 1500` 轮；C# 每轮约 1s，引擎每 200ms
-/// 调一次 `step`，故按 5 倍换算成 tick 数，墙钟口径与 C# 接近）。
-pub const MAX_ROUNDS: i32 = 1500 * 5;
-/// 同屏停滞上限（C# `MaxStall = 45` 轮，同上按 5 倍换算）。
-pub const MAX_STALL: i32 = 45 * 5;
-/// 无实质进展上限（C# `MaxNoProgressRounds = 45` 轮，同上按 5 倍换算）。
-pub const MAX_NO_PROGRESS_ROUNDS: i32 = 45 * 5;
+/// 流程总时长上限（C# `MaxRounds = 1500` 轮 × 每轮约 1s ≈ 25 分钟；B11：
+/// 旧实现按 `1500*5` tick 计，且排空拍不计、单拍墙钟远超 200ms，
+/// 熔断比 C# 松 2~5 倍，现按墙钟计）。
+pub const MAX_ROUNDS_DURATION: Duration = Duration::from_secs(1500);
+/// 同屏停滞上限（C# `MaxStall = 45` 轮，每轮约 1~2s，取 90s 墙钟）。
+pub const MAX_STALL_DURATION: Duration = Duration::from_secs(90);
+/// 无实质进展上限（C# `MaxNoProgressRounds = 45` 轮，同上取 90s 墙钟）。
+pub const MAX_NO_PROGRESS_DURATION: Duration = Duration::from_secs(90);
 /// 列表人数未识别时连续跳过无空槽球员上限
 ///（C# `MaxConsecutiveSkipsWhenCountUnknown = 12`）。
 pub const MAX_CONSECUTIVE_SKIPS_WHEN_COUNT_UNKNOWN: i32 = 12;
@@ -366,6 +371,10 @@ pub const MAX_CONSECUTIVE_SKIPS_WHEN_COUNT_UNKNOWN: i32 = 12;
 /// 种马场景（购买 `training=false` / 培训 `training=true` 共用一个状态机）。
 pub struct StudScenario {
     training: bool,
+    /// 赛后活动任务页状态机（G06：step 开头优先拦截）。
+    pm: PostMatchActivityController,
+    /// 启动引导（G07：停在别的模块页时 B 收敛回主菜单）。
+    guide: ReturnToHomeGuide,
     seq: Seq,
     phase: Phase,
     gk_left: i32,
@@ -393,14 +402,19 @@ pub struct StudScenario {
     skill_slot_empty: bool,
     slot_probe_tries: i32,
     skill_results: HashMap<String, i32>,
-    rounds: i32,
-    stall: i32,
-    no_progress_rounds: i32,
+    /// 流程开始时刻（总时长熔断用，B11：按墙钟计）。
+    started_at: Option<Instant>,
+    /// 当前界面持续开始的时刻（同屏停滞熔断用）。
+    screen_since: Option<Instant>,
+    /// 上次有实质进展的时刻（无进展熔断用）。
+    last_progress_at: Option<Instant>,
     last_progress_key: (i32, i32, i32, i32, i32, i32),
     last_screen: StudScreen,
     stop_requested: bool,
     aborted: Option<String>,
     cfg_snapshot: Option<(i32, i32, bool, i32, bool)>,
+    /// 待发动作队列创建时的界面（B8 守卫：排空期间分类变了就清队列交回决策）。
+    seq_screen: Option<StudScreen>,
 }
 
 impl StudScenario {
@@ -419,6 +433,8 @@ impl StudScenario {
     fn new(training: bool) -> Self {
         Self {
             training,
+            pm: PostMatchActivityController::new(),
+            guide: ReturnToHomeGuide::new(),
             seq: Seq::new(),
             phase: if training {
                 Phase::TrainGoMyTeam
@@ -450,14 +466,15 @@ impl StudScenario {
             skill_slot_empty: false,
             slot_probe_tries: 0,
             skill_results: HashMap::new(),
-            rounds: 0,
-            stall: 0,
-            no_progress_rounds: 0,
+            started_at: None,
+            screen_since: None,
+            last_progress_at: None,
             last_progress_key: (0, 0, 0, 0, 0, 0),
             last_screen: StudScreen::Unknown,
             stop_requested: false,
             aborted: None,
             cfg_snapshot: None,
+            seq_screen: None,
         }
     }
 
@@ -522,6 +539,20 @@ impl StudScenario {
         };
     }
 
+    /// 测试/诊断钩子：把熔断计时（流程起点/同屏起点/上次进展）往前拨
+    /// `duration`（模拟墙钟流逝；真实运行不调）。
+    pub fn fast_forward_clock(&mut self, duration: Duration) {
+        if let Some(t) = self.started_at {
+            self.started_at = Some(t.checked_sub(duration).unwrap_or(t));
+        }
+        if let Some(t) = self.screen_since {
+            self.screen_since = Some(t.checked_sub(duration).unwrap_or(t));
+        }
+        if let Some(t) = self.last_progress_at {
+            self.last_progress_at = Some(t.checked_sub(duration).unwrap_or(t));
+        }
+    }
+
     /// 熔断中止（C# `Abort`）：停止挂机并记录原因。
     fn abort(&mut self, reason: &str) -> BotAction {
         self.aborted = Some(reason.to_string());
@@ -578,19 +609,16 @@ impl StudScenario {
     fn buy_go_contract(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
         match screen {
             StudScreen::ContractHome => {
-                self.stall = 0;
                 self.phase = Phase::BuyGoNormal;
                 BotAction::Wait(300)
             }
             StudScreen::ContractPlayerList => {
-                self.stall = 0;
                 self.phase = Phase::BuySortOpen;
                 BotAction::Wait(300)
             }
             StudScreen::MainMenu => {
-                self.stall = 0;
                 self.enter_main_menu_tile(obs, "合约", 2);
-                self.seq.next().unwrap_or(BotAction::Confirm)
+                self.seq.next().unwrap_or(BotAction::Nothing)
             }
             _ => self.wait(),
         }
@@ -599,12 +627,10 @@ impl StudScenario {
     fn buy_go_normal(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
         match screen {
             StudScreen::ContractPlayerList => {
-                self.stall = 0;
                 self.phase = Phase::BuySortOpen;
                 BotAction::Wait(300)
             }
             StudScreen::ContractHome => {
-                self.stall = 0;
                 let tiles = ["普通球员", "特殊球员名单", "组合包", "可自定义物品"];
                 let offset = find_tile_offset(obs, "普通球员", &tiles).unwrap_or(3);
                 self.seq.push_n(BotAction::DpadLeft, 9);
@@ -612,7 +638,7 @@ impl StudScenario {
                     self.seq.push_n(BotAction::DpadRight, offset);
                 }
                 self.seq.push(BotAction::Confirm);
-                self.seq.next().unwrap_or(BotAction::Confirm)
+                self.seq.next().unwrap_or(BotAction::Nothing)
             }
             StudScreen::MainMenu => {
                 self.phase = Phase::BuyGoContract;
@@ -625,12 +651,10 @@ impl StudScenario {
     fn buy_sort_open(&mut self, screen: StudScreen) -> BotAction {
         match screen {
             StudScreen::SortPopup => {
-                self.stall = 0;
                 self.phase = Phase::BuySortNavigate;
                 BotAction::Wait(300)
             }
             StudScreen::ContractPlayerList => {
-                self.stall = 0;
                 self.phase = Phase::BuySortNavigate;
                 BotAction::PressX
             }
@@ -645,12 +669,11 @@ impl StudScenario {
                 BotAction::Wait(700)
             }
             StudScreen::SortPopup => {
-                self.stall = 0;
                 self.sort_flips = 0;
                 self.seq.push_n(BotAction::DpadUp, 9);
                 self.seq.push_n(BotAction::DpadDown, 3);
                 self.phase = Phase::BuySortConfirm;
-                self.seq.next().unwrap_or(BotAction::Confirm)
+                self.seq.next().unwrap_or(BotAction::Nothing)
             }
             _ => self.wait(),
         }
@@ -662,19 +685,16 @@ impl StudScenario {
                 self.phase = Phase::BuyPick;
                 BotAction::Wait(300)
             }
-            StudScreen::SortPopup => {
-                self.stall = 0;
-                match sort_arrow_up(obs) {
-                    Some(false) if self.sort_flips < 2 => {
-                        self.sort_flips += 1;
-                        BotAction::PressY
-                    }
-                    _ => {
-                        self.phase = Phase::BuySortClose;
-                        BotAction::Confirm
-                    }
+            StudScreen::SortPopup => match sort_arrow_up(obs) {
+                Some(false) if self.sort_flips < 2 => {
+                    self.sort_flips += 1;
+                    BotAction::PressY
                 }
-            }
+                _ => {
+                    self.phase = Phase::BuySortClose;
+                    BotAction::Confirm
+                }
+            },
             _ => self.wait(),
         }
     }
@@ -682,12 +702,10 @@ impl StudScenario {
     fn buy_sort_close(&mut self, screen: StudScreen) -> BotAction {
         match screen {
             StudScreen::ContractPlayerList => {
-                self.stall = 0;
                 self.phase = Phase::BuyPick;
                 BotAction::Wait(400)
             }
             StudScreen::SortPopup => {
-                self.stall = 0;
                 self.phase = Phase::BuyPick;
                 BotAction::Back
             }
@@ -706,7 +724,6 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::ContractPlayerList => {
-                self.stall = 0;
                 if !self.prepare_next_purchase() {
                     return self.buy_finish();
                 }
@@ -718,7 +735,7 @@ impl StudScenario {
                 self.seq.push(BotAction::Confirm);
                 self.acquired_counted = false;
                 self.phase = Phase::BuyDetail;
-                self.seq.next().unwrap_or(BotAction::Confirm)
+                self.seq.next().unwrap_or(BotAction::Nothing)
             }
             _ => self.wait(),
         }
@@ -727,7 +744,6 @@ impl StudScenario {
     fn buy_detail(&mut self, screen: StudScreen) -> BotAction {
         match screen {
             StudScreen::ContractDetail => {
-                self.stall = 0;
                 self.phase = Phase::BuyPayment;
                 BotAction::Confirm
             }
@@ -758,12 +774,11 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::PaymentConfirm => {
-                self.stall = 0;
                 // 付款确认：上移焦点（取消 → 0GP 确认）→ A。
                 self.seq.push(BotAction::DpadUp);
                 self.seq.push(BotAction::Confirm);
                 self.phase = Phase::BuyAcquired;
-                self.seq.next().unwrap_or(BotAction::Confirm)
+                self.seq.next().unwrap_or(BotAction::Nothing)
             }
             _ => self.wait(),
         }
@@ -780,7 +795,6 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::AcquiredPopup => {
-                self.stall = 0;
                 if !self.acquired_counted {
                     self.acquired_counted = true;
                     if self.buying_gk {
@@ -799,7 +813,6 @@ impl StudScenario {
     fn buy_post_acquire(&mut self, screen: StudScreen) -> BotAction {
         match screen {
             StudScreen::ContractPlayerList => {
-                self.stall = 0;
                 self.phase = Phase::BuyAfterList;
                 BotAction::Wait(300)
             }
@@ -808,7 +821,6 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::PostAcquireDetail => {
-                self.stall = 0;
                 self.phase = Phase::BuyAfterList;
                 BotAction::Confirm
             }
@@ -823,7 +835,6 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::ContractPlayerList => {
-                self.stall = 0;
                 if !self.prepare_next_purchase() {
                     return self.buy_finish();
                 }
@@ -863,9 +874,8 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::MainMenu => {
-                self.stall = 0;
                 self.enter_main_menu_tile(obs, "我的球队", 1);
-                self.seq.next().unwrap_or(BotAction::Confirm)
+                self.seq.next().unwrap_or(BotAction::Nothing)
             }
             _ => self.wait(),
         }
@@ -886,7 +896,6 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::MyTeamHome => {
-                self.stall = 0;
                 let tiles = ["球员", "比赛计划", "球衣", "自定义球场"];
                 let offset = find_tile_offset(obs, "球员", &tiles).unwrap_or(1);
                 self.seq.push_n(BotAction::DpadLeft, 9);
@@ -894,7 +903,7 @@ impl StudScenario {
                     self.seq.push_n(BotAction::DpadRight, offset);
                 }
                 self.seq.push(BotAction::Confirm);
-                self.seq.next().unwrap_or(BotAction::Confirm)
+                self.seq.next().unwrap_or(BotAction::Nothing)
             }
             _ => self.wait(),
         }
@@ -911,7 +920,6 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::SquadList => {
-                self.stall = 0;
                 self.phase = Phase::TrainOpenFilter;
                 BotAction::PressX
             }
@@ -926,12 +934,11 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::ActionMenu => {
-                self.stall = 0;
                 // 动作：下×2（筛选）→ A。
                 self.seq.push_n(BotAction::DpadDown, 2);
                 self.seq.push(BotAction::Confirm);
                 self.phase = Phase::TrainFilterReset;
-                self.seq.next().unwrap_or(BotAction::Confirm)
+                self.seq.next().unwrap_or(BotAction::Nothing)
             }
             _ => self.wait(),
         }
@@ -952,7 +959,6 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::Filter => {
-                self.stall = 0;
                 if !self.filter_reset {
                     self.filter_reset = true;
                     return BotAction::PressY;
@@ -975,13 +981,12 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::Filter => {
-                self.stall = 0;
                 // 筛选：上×9 归位 → 下×3（最佳位置）→ A。
                 self.seq.push_n(BotAction::DpadUp, 9);
                 self.seq.push_n(BotAction::DpadDown, 3);
                 self.seq.push(BotAction::Confirm);
                 self.phase = Phase::TrainPositionSelect;
-                self.seq.next().unwrap_or(BotAction::Confirm)
+                self.seq.next().unwrap_or(BotAction::Nothing)
             }
             _ => self.wait(),
         }
@@ -995,19 +1000,18 @@ impl StudScenario {
                 BotAction::Wait(500)
             }
             StudScreen::PositionFilter => {
-                self.stall = 0;
                 if !self.position_started {
                     self.position_started = true;
                     self.position_index = 0;
                     // 归顶到 GK（不选 GK），随后逐项选择其余 12 类。
                     self.seq.push_n(BotAction::DpadUp, 9);
-                    return self.seq.next().unwrap_or(BotAction::Confirm);
+                    return self.seq.next().unwrap_or(BotAction::Nothing);
                 }
                 if self.position_index < 12 {
                     self.seq.push(BotAction::DpadDown);
                     self.seq.push(BotAction::Confirm);
                     self.position_index += 1;
-                    return self.seq.next().unwrap_or(BotAction::Confirm);
+                    return self.seq.next().unwrap_or(BotAction::Nothing);
                 }
                 self.seq.push(BotAction::Back);
                 self.position_started = false;
@@ -1025,13 +1029,12 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::Filter => {
-                self.stall = 0;
                 // 筛选：上×9 归位 → 下×9（培育）→ A。
                 self.seq.push_n(BotAction::DpadUp, 9);
                 self.seq.push_n(BotAction::DpadDown, 9);
                 self.seq.push(BotAction::Confirm);
                 self.phase = Phase::TrainTrainingSelect;
-                self.seq.next().unwrap_or(BotAction::Confirm)
+                self.seq.next().unwrap_or(BotAction::Nothing)
             }
             _ => self.wait(),
         }
@@ -1045,12 +1048,11 @@ impl StudScenario {
                 BotAction::Wait(500)
             }
             StudScreen::TrainingFilter => {
-                self.stall = 0;
                 if !self.training_seek_started {
                     self.training_seek_started = true;
                     self.training_seek_steps = 0;
                     self.seq.push_n(BotAction::DpadUp, 9);
-                    return self.seq.next().unwrap_or(BotAction::Confirm);
+                    return self.seq.next().unwrap_or(BotAction::Nothing);
                 }
                 // 选中行读取需白底亮度探针（未移植）：归顶后逐行下移，
                 // 帧里出现「未完成培育」即按 A（固定步数假设，需实机验证）。
@@ -1078,7 +1080,6 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::TrainingFilter => {
-                self.stall = 0;
                 self.training_seek_started = false;
                 self.phase = Phase::TrainFilterRating;
                 BotAction::Back
@@ -1094,13 +1095,12 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::Filter => {
-                self.stall = 0;
                 // 筛选：上×9 归位 → 下×10（球员评价）→ A。
                 self.seq.push_n(BotAction::DpadUp, 9);
                 self.seq.push_n(BotAction::DpadDown, 10);
                 self.seq.push(BotAction::Confirm);
                 self.phase = Phase::TrainRatingSelect;
-                self.seq.next().unwrap_or(BotAction::Confirm)
+                self.seq.next().unwrap_or(BotAction::Nothing)
             }
             _ => self.wait(),
         }
@@ -1114,24 +1114,23 @@ impl StudScenario {
                 BotAction::Wait(500)
             }
             StudScreen::RatingFilter => {
-                self.stall = 0;
                 if !self.rating_started {
                     self.rating_started = true;
                     self.rating_moved = false;
                     self.rating_selected = false;
                     // 归顶 → 下×4（最后一档，一颗星）。
                     self.seq.push_n(BotAction::DpadUp, 9);
-                    return self.seq.next().unwrap_or(BotAction::Confirm);
+                    return self.seq.next().unwrap_or(BotAction::Nothing);
                 }
                 if !self.rating_moved {
                     self.rating_moved = true;
                     self.seq.push_n(BotAction::DpadDown, 4);
-                    return self.seq.next().unwrap_or(BotAction::Confirm);
+                    return self.seq.next().unwrap_or(BotAction::Nothing);
                 }
                 if !self.rating_selected {
                     self.rating_selected = true;
                     self.seq.push(BotAction::Confirm);
-                    return self.seq.next().unwrap_or(BotAction::Confirm);
+                    return self.seq.next().unwrap_or(BotAction::Nothing);
                 }
                 self.seq.push(BotAction::Back);
                 self.rating_started = false;
@@ -1149,12 +1148,11 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::Filter => {
-                self.stall = 0;
                 // 筛选完成：下移光标至「完成」→ A 应用。
                 self.seq.push_n(BotAction::DpadDown, 20);
                 self.seq.push(BotAction::Confirm);
                 self.phase = Phase::TrainApplied;
-                self.seq.next().unwrap_or(BotAction::Confirm)
+                self.seq.next().unwrap_or(BotAction::Nothing)
             }
             _ => self.wait(),
         }
@@ -1164,10 +1162,9 @@ impl StudScenario {
         match screen {
             StudScreen::Filter => {
                 // A 没点到「完成」：再下移饱和后按一次。
-                self.stall = 0;
                 self.seq.push_n(BotAction::DpadDown, 8);
                 self.seq.push(BotAction::Confirm);
-                self.seq.next().unwrap_or(BotAction::Confirm)
+                self.seq.next().unwrap_or(BotAction::Nothing)
             }
             StudScreen::SquadList => {
                 if self.train_remaining == 0 && !self.train_all {
@@ -1211,7 +1208,6 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::SquadList => {
-                self.stall = 0;
                 self.skill_result_recorded = false;
                 self.skill_slot_empty = false;
                 self.skill_completed = false;
@@ -1224,7 +1220,7 @@ impl StudScenario {
                 }
                 self.seq.push(BotAction::Confirm);
                 self.phase = Phase::TrainPlayerDetail;
-                self.seq.next().unwrap_or(BotAction::Confirm)
+                self.seq.next().unwrap_or(BotAction::Nothing)
             }
             _ => self.wait(),
         }
@@ -1242,7 +1238,6 @@ impl StudScenario {
                 BotAction::Wait(500)
             }
             StudScreen::TrainingPlayerDetail => {
-                self.stall = 0;
                 self.phase = Phase::TrainPlayerActions;
                 BotAction::PressX
             }
@@ -1261,13 +1256,12 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::PlayerActions => {
-                self.stall = 0;
                 // 球员动作：上×9 归位 → 下×2（技巧训练）→ A。
                 self.seq.push_n(BotAction::DpadUp, 9);
                 self.seq.push_n(BotAction::DpadDown, 2);
                 self.seq.push(BotAction::Confirm);
                 self.phase = Phase::TrainSkillPage;
-                self.seq.next().unwrap_or(BotAction::Confirm)
+                self.seq.next().unwrap_or(BotAction::Nothing)
             }
             _ => self.wait(),
         }
@@ -1284,7 +1278,6 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::SkillTraining => {
-                self.stall = 0;
                 if !self.skill_slot_empty {
                     self.skill_slot_empty = has_empty_skill_slot(obs);
                     if !self.skill_slot_empty {
@@ -1316,13 +1309,12 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::SkillItemSelect => {
-                self.stall = 0;
                 // 选择物品：上 → 右（随机）→ A。
                 self.seq.push(BotAction::DpadUp);
                 self.seq.push(BotAction::DpadRight);
                 self.seq.push(BotAction::Confirm);
                 self.phase = Phase::TrainSkillConfirm;
-                self.seq.next().unwrap_or(BotAction::Confirm)
+                self.seq.next().unwrap_or(BotAction::Nothing)
             }
             _ => self.wait(),
         }
@@ -1339,12 +1331,11 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::SkillConfirm => {
-                self.stall = 0;
                 // 执行训练课：上移焦点 → A 确认。
                 self.seq.push(BotAction::DpadUp);
                 self.seq.push(BotAction::Confirm);
                 self.phase = Phase::TrainSkillResult;
-                self.seq.next().unwrap_or(BotAction::Confirm)
+                self.seq.next().unwrap_or(BotAction::Nothing)
             }
             _ => self.wait(),
         }
@@ -1418,7 +1409,6 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::SquadList => {
-                self.stall = 0;
                 self.player_index += 1;
                 if self.skill_completed {
                     self.trained_runs += 1;
@@ -1475,17 +1465,46 @@ impl Scenario for StudScenario {
     }
 
     fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
-        if let Some(a) = self.seq.next() {
+        self.ensure_cfg(cfg);
+        let screen = classify_stud(obs);
+        // G06：赛后活动任务页优先拦截（与 C# `RunOnce` 开头同位置）。
+        if let Some(a) = self
+            .pm
+            .step(obs, cfg.post_match_activity.auto_advance_weekly_tasks)
+        {
             return a;
         }
-        if self.stop_requested {
-            return BotAction::Nothing;
+        // G07：启动引导——停在别的模块页时 B 收敛回主菜单；本模块流程页
+        // （合约/球员列表/筛选/培训页）命中即跳过，半途续接。
+        // Stud 没有共享比赛页磁贴行，`is_match_hub` 恒 false（只收到主菜单）。
+        if let Some(a) = self.guide.step(
+            screen == StudScreen::MainMenu,
+            screen != StudScreen::Unknown,
+            // 其他模块残留页的词证据（联赛站位/物品页、周活动、天梯专有词）。
+            obs.contains_joined("整体实力")
+                || obs.contains_joined("我的联赛物品")
+                || obs.contains_joined("活动列表")
+                || obs.contains_joined("挑战清单")
+                || obs.contains_joined("对阵AI")
+                || obs.contains_joined("对阵玩家")
+                || obs.contains_joined("天梯"),
+            false,
+            false,
+        ) {
+            return a;
         }
-        self.ensure_cfg(cfg);
-        // 熔断：流程轮数 / 同屏停滞 / 无进展。
-        self.rounds += 1;
-        if self.rounds > MAX_ROUNDS {
-            return self.abort("流程轮数超限");
+        // 熔断（B11）：按墙钟计——流程总时长 / 同屏停滞 / 无实质进展。
+        // 旧实现按 tick 计，且排空拍不计、单拍墙钟远超 200ms，熔断比 C# 松 2~5 倍。
+        let now = Instant::now();
+        if self.started_at.is_none() {
+            self.started_at = Some(now);
+            self.screen_since = Some(now);
+            self.last_progress_at = Some(now);
+        }
+        if let Some(started) = self.started_at {
+            if now.duration_since(started) > MAX_ROUNDS_DURATION {
+                return self.abort("流程轮数超限");
+            }
         }
         let progress_key = (
             self.gk_left,
@@ -1497,22 +1516,35 @@ impl Scenario for StudScenario {
         );
         if progress_key != self.last_progress_key {
             self.last_progress_key = progress_key;
-            self.no_progress_rounds = 0;
-        } else {
-            self.no_progress_rounds += 1;
-            if self.no_progress_rounds > MAX_NO_PROGRESS_ROUNDS {
+            self.last_progress_at = Some(now);
+        } else if let Some(last) = self.last_progress_at {
+            if now.duration_since(last) > MAX_NO_PROGRESS_DURATION {
                 return self.abort("流程长时间无进展");
             }
         }
-        let screen = classify_stud(obs);
         if screen != self.last_screen {
             self.last_screen = screen;
-            self.stall = 0;
-        } else {
-            self.stall += 1;
-            if self.stall > MAX_STALL {
+            self.screen_since = Some(now);
+        } else if let Some(since) = self.screen_since {
+            if now.duration_since(since) > MAX_STALL_DURATION {
                 return self.abort("在同一界面停留过久");
             }
+        }
+        // 待发动作队列先排空，但每拍核对分类（B8）：排队期间界面变了
+        // （如已按 A 离开当前页），剩下的键不再属于当前界面，清掉交回决策。
+        if !self.seq.is_empty() {
+            if let Some(prev) = self.seq_screen {
+                if prev != screen {
+                    self.seq.clear();
+                }
+            }
+            if let Some(a) = self.seq.next() {
+                return a;
+            }
+        }
+        self.seq_screen = Some(screen);
+        if self.stop_requested {
+            return BotAction::Nothing;
         }
         match self.phase {
             Phase::BuyGoContract => self.buy_go_contract(screen, obs),

@@ -39,7 +39,10 @@ impl DetBox {
 /// 返回 (CHW f32 数据, 补零后输入宽 in_w, 补零后输入高 in_h, 缩放后有效宽 rw, 缩放后有效高 rh)。
 pub fn det_preprocess(src: &Bgra<'_>, limit: u32) -> (Vec<f32>, u32, u32, u32, u32) {
     let (sw, sh) = (src.w.max(1), src.h.max(1));
-    let ratio = (limit as f32 / sw as f32).min(limit as f32 / sh as f32);
+    // 只缩小不放大：小图不被放大到长边 limit 再检测（PaddleOCR LimitSideLength 的常规语义）。
+    let ratio = (limit as f32 / sw as f32)
+        .min(limit as f32 / sh as f32)
+        .min(1.0);
     let mut rw = (sw as f32 * ratio).round() as u32;
     let mut rh = (sh as f32 * ratio).round() as u32;
     rw = rw.clamp(32, limit);
@@ -74,6 +77,10 @@ pub fn db_postprocess(
     min_area: usize,
     unclip: f32,
 ) -> Vec<DetBox> {
+    // 概率图比声称的尺寸小（det 输出形状异常）时直接返回空，不越界读 prob。
+    if prob.len() < pw.saturating_mul(ph) {
+        return Vec::new();
+    }
     let mut visited = vec![false; pw * ph];
     let mut boxes = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
@@ -204,7 +211,17 @@ pub fn rec_preprocess(src: &Bgra<'_>, b: &DetBox, dst_h: u32, max_w: u32) -> (Ve
 /// `t_major` = true 表示输出布局是 [1, T, C]（index = t*C + c）；
 /// false 表示 [1, C, T]（index = c*T + t）。PP-OCRv6 的 rec 实测是后者。
 /// 类别 0 = blank，1..=dict.len() 对应词典，最后一个类别是空格。
-pub fn ctc_decode(logits: &[f32], steps: usize, classes: usize, dict: &[String], t_major: bool) -> (String, f32) {
+///
+/// 返回的 `score` 是每步 softmax 后最大类别概率的均值（0~1，与 C# 的
+/// 词块置信度同口径）；旧实现直接取原始 logit 均值，典型值 3~15、可为负，
+/// 与 C# 不可比。
+pub fn ctc_decode(
+    logits: &[f32],
+    steps: usize,
+    classes: usize,
+    dict: &[String],
+    t_major: bool,
+) -> (String, f32) {
     let at = |t: usize, c: usize| -> f32 {
         let i = if t_major { t * classes + c } else { c * steps + t };
         logits.get(i).copied().unwrap_or(f32::NEG_INFINITY)
@@ -229,13 +246,58 @@ pub fn ctc_decode(logits: &[f32], steps: usize, classes: usize, dict: &[String],
             } else {
                 out.push(' ');
             }
-            conf_sum += best_v;
-            conf_n += 1;
+            // best_v 已是本步最大 logit：softmax 概率 = 1 / Σexp(v - best_v)。
+            if best_v.is_finite() {
+                let mut sum = 0f32;
+                for c in 0..classes {
+                    sum += (at(t, c) - best_v).exp();
+                }
+                if sum > 0.0 {
+                    conf_sum += 1.0 / sum;
+                    conf_n += 1;
+                }
+            }
         }
         prev = best;
     }
     let conf = if conf_n == 0 { 0.0 } else { conf_sum / conf_n as f32 };
     (out, conf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ctc_decode;
+
+    #[test]
+    fn ctc_decode_score_is_softmax_probability_in_0_1() {
+        // 3 步、4 类（blank + a/b/c）：每步最大 logit 都是 2.0，其余 0.0。
+        // softmax 概率 = e^2 / (e^2 + 3) ≈ 0.711。
+        let dict = ["a".to_string(), "b".to_string(), "c".to_string()];
+        let mut logits = vec![0.0f32; 3 * 4];
+        // t-major [T, C]：t0 -> 'a'(1)，t1 -> 'b'(2)，t2 -> 'a'(1)
+        logits[0 * 4 + 1] = 2.0;
+        logits[1 * 4 + 2] = 2.0;
+        logits[2 * 4 + 1] = 2.0;
+        let (text, score) = ctc_decode(&logits, 3, 4, &dict, true);
+        assert_eq!(text, "aba");
+        let expected = std::f32::consts::E.powi(2) / (std::f32::consts::E.powi(2) + 3.0);
+        assert!(
+            (score - expected).abs() < 1e-5,
+            "score={score} expected={expected}"
+        );
+        assert!((0.0..=1.0).contains(&score));
+        // 全是强负 logit 也不应跑出 0~1：最大 logit 仍对应一个合法概率。
+        let logits = vec![-100.0f32; 1 * 4];
+        let (_, score) = ctc_decode(&logits, 1, 4, &dict, true);
+        assert!((0.0..=1.0).contains(&score));
+    }
+
+    #[test]
+    fn db_postprocess_short_prob_map_returns_empty() {
+        // 概率图比声称尺寸小：不得越界读。
+        let boxes = super::db_postprocess(&[0.9; 10], 8, 8, 1.0, 1.0, 0.3, 3, 1.7);
+        assert!(boxes.is_empty());
+    }
 }
 
 /// 读取 PaddleOCR 词典（每行一个字符/词，保持顺序）。
@@ -249,6 +311,7 @@ pub fn load_dict(path: &str) -> io::Result<Vec<String>> {
 }
 
 /// 词块（坐标归一化到 0..1），与 C# OcrWord 语义一致。
+/// `score` 是 CTC 解码的 softmax 概率均值（0~1，与 C# 置信度同口径）。
 #[derive(Debug, Clone)]
 pub struct Word {
     pub text: String,

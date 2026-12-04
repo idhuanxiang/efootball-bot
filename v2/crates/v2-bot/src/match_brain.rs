@@ -63,7 +63,17 @@ pub const UNKNOWN_ESCAPE_STREAK_IN_MATCH: u32 = 30;
 /// （C# `UnknownCutsceneMaxWords`，668de24 由 5 放宽到 12）。
 pub const UNKNOWN_CUTSCENE_MAX_WORDS: usize = 12;
 /// 比赛中超时逃生轮数（C# `InMatchEscapeStreak`，约 30 分钟）。
+/// 轮数口径已由墙钟取代（见 `IN_MATCH_ESCAPE_DURATION`），仅作对照保留。
 pub const IN_MATCH_ESCAPE_STREAK: u32 = 300;
+/// 导航逃生按墙钟：C# `NavEscapeStreak` = 20 轮 × 每轮约 3~5s ≈ 60~100s，取中值。
+pub const NAV_ESCAPE_DURATION: Duration = Duration::from_secs(75);
+/// 比赛上下文无特征逃生按墙钟：C# `UnknownEscapeStreakInMatch` = 30 轮 ≈ 2 分钟。
+pub const UNKNOWN_ESCAPE_IN_MATCH_DURATION: Duration = Duration::from_secs(120);
+/// 比赛中超时逃生按墙钟：C# `InMatchEscapeStreak` = 300 轮 ≈ 30 分钟。
+pub const IN_MATCH_ESCAPE_DURATION: Duration = Duration::from_secs(1800);
+/// 两次 B 逃生之间的最小间隔（C# 每 5 轮一 B ≈ 15~25s；Rust 一拍约 0.4~0.7s，
+/// 不节流会在阈值后每拍都按 B——比赛中 B 是铲球键）。
+pub const ESCAPE_BACK_MIN_INTERVAL: Duration = Duration::from_secs(10);
 /// 比赛上下文窗口：最近 90s 见过比赛画面或起始页（C# `MatchShared::MatchContext`）。
 pub const MATCH_CONTEXT_WINDOW: Duration = Duration::from_secs(90);
 /// 掉线重登窗口：最近 100s 见过标题页或未登录页（C# `MatchShared::LoginRecovery`）。
@@ -234,21 +244,9 @@ impl PageKind {
     }
 }
 
-/// `classify` / `decide` 的像素探针输入（`Observation` 里没有像素时全为 false）。
-///
-/// 由引擎在有帧像素时填：`top_right_has_content` = 右上角 AI 徽标区有内容
-/// （`ScreenProbe::CornerHasContent`），`pitch_like` = 画面还是球场
-/// （`ScreenProbe::LooksLikePitch`），`mostly_light_page` = 中央大面积亮色
-/// （`ScreenProbe::IsMostlyLightPage`，说明页特征）。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ScreenProbes {
-    /// 右上角（AI 徽标区）有画面内容。
-    pub top_right_has_content: bool,
-    /// 画面还是球场（草地）。
-    pub pitch_like: bool,
-    /// 中央区域大面积亮色（白底说明页）。
-    pub mostly_light_page: bool,
-}
+/// `classify` / `decide` 的像素探针输入（定义见 [`crate::probes::ScreenProbes`]，
+/// 这里重导出以保持既有调用点不变）。
+pub use crate::probes::ScreenProbes;
 
 /// 共享决策大脑（C# `MatchBrain` 的 Rust 版，有状态：流程记忆 + 连续轮数 + 动作队列）。
 #[derive(Debug)]
@@ -271,6 +269,15 @@ pub struct MatchBrain {
     queue: VecDeque<BotAction>,
     /// 队列所属的界面；页面变了就丢弃队列。
     queue_ctx: Option<PageKind>,
+    /// 当前同页 streak 的起始时刻（墙钟逃生用：B9）。
+    streak_since: Option<Instant>,
+    /// 上次 B 逃生的时刻（墙钟节流用：B9）。
+    escape_back_at: Option<Instant>,
+    /// 当前同页已按过几次 B 逃生（换招升级计数，页面变了清零）。
+    escape_back_count: u32,
+    /// 界面判定最低检测置信度（G38：`config.yolo.classify_score`，
+    /// 默认 `MIN_SCORE` = 0.45；引擎在 `new` 与热更新时注入）。
+    min_score: f32,
 }
 
 impl Default for MatchBrain {
@@ -293,12 +300,40 @@ impl MatchBrain {
             allow_match_skip: true,
             queue: VecDeque::new(),
             queue_ctx: None,
+            streak_since: None,
+            escape_back_at: None,
+            escape_back_count: 0,
+            min_score: MIN_SCORE,
         }
     }
 
     /// 复位全部内部状态（流程记忆、连续轮数、动作队列）。
+    /// `min_score`（G38 注入的配置值）保留，不随复位丢掉。
     pub fn reset(&mut self) {
+        let min_score = self.min_score;
         *self = Self::new();
+        self.min_score = min_score;
+    }
+
+    /// 注入界面判定最低置信度（G38：引擎读 `config.yolo.classify_score`）。
+    pub fn set_min_score(&mut self, score: f32) {
+        if score.is_finite() && score > 0.0 && score <= 1.0 {
+            self.min_score = score;
+        }
+    }
+
+    /// 当前界面判定最低置信度。
+    #[must_use]
+    pub fn min_score(&self) -> f32 {
+        self.min_score
+    }
+
+    /// 某 YOLO 类别的检出数（`score >= self.min_score`，G38）。
+    fn count_scored(&self, obs: &Observation, class: i32) -> usize {
+        obs.detects
+            .iter()
+            .filter(|d| d.c == class && d.s >= self.min_score)
+            .count()
     }
 
     /// 开关“跳过比赛”全链路（C# `allowMatchSkip` 的安全阀，默认开）。
@@ -345,6 +380,52 @@ impl MatchBrain {
     pub fn last_page(&self) -> Option<PageKind> {
         self.last_page
     }
+
+    /// 测试/诊断钩子：把当前同页 streak 的起始时刻与上次 B 逃生时刻往前拨
+    /// `duration`（模拟墙钟流逝；真实运行不调）。streak 未建立时无动作。
+    pub fn advance_streak_clock(&mut self, duration: Duration) {
+        if let Some(since) = self.streak_since {
+            self.streak_since = Some(since.checked_sub(duration).unwrap_or(since));
+        }
+        if let Some(last) = self.escape_back_at {
+            self.escape_back_at = Some(last.checked_sub(duration).unwrap_or(last));
+        }
+    }
+
+    /// 墙钟 B 逃生（B9）：当前同页已持续 `threshold` 且距上次 B 逃生
+    /// ≥ `ESCAPE_BACK_MIN_INTERVAL` 时按一次 B；连续 B 逃生达到换招次数后
+    /// 升级为“上 → A → B”（与 [`Self::periodic_back`] 同款升级规则）。
+    /// 未到阈值 / 在节流内返回 `None`（调用方继续原有逻辑，不盲等）。
+    fn timed_escape(&mut self, ctx: PageKind, threshold: Duration) -> Option<BotAction> {
+        let since = self.streak_since?;
+        if since.elapsed() < threshold {
+            return None;
+        }
+        if let Some(last) = self.escape_back_at {
+            if last.elapsed() < ESCAPE_BACK_MIN_INTERVAL {
+                return None;
+            }
+        }
+        self.escape_back_at = Some(Instant::now());
+        let k = self.escape_back_count;
+        self.escape_back_count += 1;
+        let escalate = k >= BACK_FAIL_ESCALATIONS - 1
+            && (k - (BACK_FAIL_ESCALATIONS - 1)).is_multiple_of(BACK_FAIL_ESCALATIONS);
+        if escalate {
+            // C# `GamepadBackAfterConfirm, 3000`（Up 250ms 间隔同 `PadUpConfirm` 口径）。
+            Some(self.start_sequence(
+                ctx,
+                &[
+                    BotAction::DpadUp.with_wait(250),
+                    BotAction::Confirm,
+                    BotAction::Back.with_wait(3000),
+                ],
+            ))
+        } else {
+            // C# `GamepadBack, 2400`。
+            Some(BotAction::Back.with_wait(2400))
+        }
+    }
 }
 
 impl MatchBrain {
@@ -362,7 +443,7 @@ impl MatchBrain {
     #[must_use]
     pub fn classify_with_probes(&self, obs: &Observation, probes: &ScreenProbes) -> PageKind {
         let lines = text_lines(obs);
-        let count = |class: i32| count_class(obs, class);
+        let count = |class: i32| self.count_scored(obs, class);
 
         // 难度选择页标题置顶：覆盖在联赛主页上，不先判会被 LeaguePage 抢走。
         if lines
@@ -530,7 +611,7 @@ impl MatchBrain {
         // 确认按钮优先于比赛判定（剔除“跳过比赛✅”横幅右端的绿勾误检）。
         let mut confirm_btns = count(CLASS_BTN_CONFIRM);
         if contains(obs, "跳过比赛") {
-            confirm_btns = confirm_btns.saturating_sub(banner_corner_confirms(obs));
+            confirm_btns = confirm_btns.saturating_sub(banner_corner_confirms(obs, self.min_score));
         }
         if confirm_btns >= 1 {
             let popup_words = contains(obs, "取消")
@@ -627,7 +708,7 @@ impl MatchBrain {
         obs: &Observation,
     ) -> Option<(&'static str, &'static str)> {
         let nav_bar = has_main_menu_nav_bar(obs);
-        let has_confirm = count_class(obs, CLASS_BTN_CONFIRM) >= 1;
+        let has_confirm = count_class_scored(obs, CLASS_BTN_CONFIRM, self.min_score) >= 1;
 
         // ① 弹窗盖住真主菜单：导航条可见 + 确认按钮 / 弹窗标题词同屏。
         let popup_word = contains(obs, "覆盖目前的物品")
@@ -704,6 +785,10 @@ impl MatchBrain {
         } else {
             self.screen_streak = 0;
             self.last_page = Some(page);
+            // 新一页：墙钟逃生的计时与 B 计数从头算。
+            self.streak_since = Some(now);
+            self.escape_back_at = None;
+            self.escape_back_count = 0;
         }
         let streak = self.screen_streak;
 
@@ -729,13 +814,17 @@ impl MatchBrain {
         // “确定/确认/OK”只在不是弹窗时才当快通道，否则交回 HasConfirm 分支走弹窗阶梯。
         {
             let next_step_word = contains(obs, "下一步") || contains(obs, "继续");
-            let popup_buttons = popup_button_count(obs);
+            let popup_buttons = popup_button_count(obs, self.min_score);
             let popup_has_cancel = has_cancel_words(obs) || popup_buttons >= 2;
             let dialog_buttons = popup_buttons > 0;
             let settings_like = is_difficulty_choice(obs) || is_game_settings_dialog(obs);
-            // 蓝推进键像素探针无帧输入，恒为 false，快通道只剩词路。
-            let quick_advance = next_step_word;
-            let skip_ready = self.skip_ready(obs, page);
+            // 蓝推进键像素探针（G01）：OCR 漏读 12px 蓝底白字按钮时靠像素补刀。
+            let quick_advance = next_step_word
+                || (probes.blue_advance_button
+                    && !dialog_buttons
+                    && !settings_like
+                    && !popup_has_cancel);
+            let skip_ready = self.skip_ready(obs, page, probes);
             let screen_allows_quick = !skip_ready
                 && (page == PageKind::InMatch
                     || (page == PageKind::HasConfirm
@@ -747,7 +836,8 @@ impl MatchBrain {
                 && streak < CONFIRM_ESCAPE_STREAK
                 && screen_allows_quick
             {
-                return BotAction::Confirm;
+                // C# `PadConfirm, 200`（右下角下一步快通道）。
+                return BotAction::Confirm.with_wait(200);
             }
         }
 
@@ -757,31 +847,41 @@ impl MatchBrain {
             PageKind::ItemList => self.decide_item_list(streak),
             PageKind::HasConfirm => self.decide_has_confirm(obs, streak),
             PageKind::LeaguePage => self.decide_league_page(obs, streak),
-            PageKind::LeagueSquadPage => BotAction::Back,
-            PageKind::FullTime => BotAction::Confirm,
+            PageKind::LeagueSquadPage => BotAction::Back.with_wait(2500),
+            PageKind::FullTime => {
+                BotAction::Confirm.with_wait(if streak >= STUCK_STREAK { 5000 } else { 2000 })
+            }
             PageKind::KeyMatchDialog => self.start_sequence(
                 PageKind::KeyMatchDialog,
-                &[BotAction::DpadUp, BotAction::Confirm],
+                &[
+                    BotAction::DpadUp.with_wait(250),
+                    BotAction::Confirm.with_wait(if streak >= STUCK_STREAK { 5000 } else { 2500 }),
+                ],
             ),
-            PageKind::MatchStartPage => BotAction::Confirm,
-            PageKind::TitleScreen => BotAction::PressX,
+            PageKind::MatchStartPage => {
+                BotAction::Confirm.with_wait(if streak >= STUCK_STREAK { 5000 } else { 3000 })
+            }
+            // TitleScreen：引擎层先过 TitleGrace 宽限（G16），宽限过了才到这里按 X。
+            PageKind::TitleScreen => {
+                BotAction::PressX.with_wait(if streak >= STUCK_STREAK { 5000 } else { 3000 })
+            }
             PageKind::LeagueInfoPage => {
                 if streak < 1 {
                     BotAction::Wait(1200)
                 } else {
-                    BotAction::Back
+                    BotAction::Back.with_wait(2500)
                 }
             }
             PageKind::MatchHistory => {
                 if streak < 1 {
                     BotAction::Wait(1200)
                 } else {
-                    BotAction::Back
+                    BotAction::Back.with_wait(2500)
                 }
             }
             PageKind::PurchaseDialog => self.decide_purchase_dialog(streak),
             PageKind::PointsPage => self.decide_points_page(streak),
-            PageKind::InMatch => self.decide_in_match(obs, streak),
+            PageKind::InMatch => self.decide_in_match(obs, probes, streak),
             PageKind::MatchPause => self.decide_match_pause(obs),
             PageKind::BootSplash => {
                 if streak < BOOT_LOGIN_NAV_ROUNDS {
@@ -790,29 +890,33 @@ impl MatchBrain {
                         &[
                             BotAction::DpadDown,
                             BotAction::DpadRight,
-                            BotAction::Confirm,
+                            BotAction::Confirm.with_wait(if streak == 0 { 7500 } else { 4000 }),
                         ],
                     )
                 } else {
-                    BotAction::Confirm
+                    BotAction::Confirm.with_wait(4500)
                 }
             }
-            PageKind::GachaPage => BotAction::Back,
-            PageKind::PaymentConfirmDialog => BotAction::Confirm,
+            PageKind::GachaPage => {
+                BotAction::Back.with_wait(if streak >= STUCK_STREAK { 5000 } else { 2600 })
+            }
+            PageKind::PaymentConfirmDialog => BotAction::Confirm.with_wait(2600),
             PageKind::CampaignGridPage => self.decide_campaign_grid_page(streak),
             PageKind::NotLoggedIn => self.start_sequence(
                 PageKind::NotLoggedIn,
                 &[
                     BotAction::DpadDown,
                     BotAction::DpadRight,
-                    BotAction::Confirm,
+                    BotAction::Confirm.with_wait(if streak >= STUCK_STREAK { 5000 } else { 3500 }),
                 ],
             ),
-            PageKind::AnnouncementPage => BotAction::Back,
+            PageKind::AnnouncementPage => {
+                BotAction::Back.with_wait(if streak >= STUCK_STREAK { 5000 } else { 2600 })
+            }
             // C# Decide 没有 DifficultyPage 专支，落 default（Unknown 逻辑）；
             // 难度页本身由场景层先行拦截，这里只保留兜底。
             PageKind::Unknown | PageKind::DifficultyPage | PageKind::Watermark => {
-                self.decide_unknown(obs, page, streak)
+                self.decide_unknown(obs, probes, page, streak)
             }
             // 0 词界面一律 Wait（不盲按 B）：黑屏 / 捕获退化时按键只会雪上加霜。
             PageKind::Black => BotAction::Wait(4000),
@@ -821,9 +925,11 @@ impl MatchBrain {
 
     /// 主菜单：复合导航（下×2 → 左×6 → A）；导航失效时周期 B 清盖层。
     fn decide_main_menu(&mut self, streak: u32) -> BotAction {
-        if streak >= NAV_ESCAPE_STREAK && (streak - NAV_ESCAPE_STREAK).is_multiple_of(5) {
-            return self.periodic_back(PageKind::MainMenu, streak, NAV_ESCAPE_STREAK, 5);
+        if let Some(action) = self.timed_escape(PageKind::MainMenu, NAV_ESCAPE_DURATION) {
+            return action;
         }
+        // C# `PadEnterMatch`：整段导航（下×2→左×6→A）做完后等 3000ms
+        //（退避档 5000ms）；等待只挂在序列末尾的 A 上，中间方向键不挂等待。
         self.start_sequence(
             PageKind::MainMenu,
             &[
@@ -835,31 +941,43 @@ impl MatchBrain {
                 BotAction::DpadLeft,
                 BotAction::DpadLeft,
                 BotAction::DpadLeft,
-                BotAction::Confirm,
+                BotAction::Confirm.with_wait(if streak >= STUCK_STREAK { 5000 } else { 3000 }),
             ],
         )
     }
 
     /// 比赛页：焦点在目标卡才按 A，否则右移；不盲按 A 试进当前卡。
+    /// G37：有像素焦点格时以焦点视觉为准（`HubTileLocator::IsFocusedOnTarget`）；
+    /// 焦点明确在别卡 → 右移；判不出才退回标题词判据（C# frame == null 降级路径）。
     fn decide_match_hub(&mut self, obs: &Observation, streak: u32) -> BotAction {
-        if streak >= NAV_ESCAPE_STREAK && (streak - NAV_ESCAPE_STREAK).is_multiple_of(5) {
-            return self.periodic_back(PageKind::MatchHub, streak, NAV_ESCAPE_STREAK, 5);
+        if let Some(action) = self.timed_escape(PageKind::MatchHub, NAV_ESCAPE_DURATION) {
+            return action;
         }
-        // 无帧输入时退回标题词判据（C# frame == null 的降级路径）。
+        let confirm_wait = if streak >= STUCK_STREAK { 5000 } else { 2500 };
+        let right_wait = if streak >= STUCK_STREAK { 5000 } else { 1500 };
+        if let Some(focused) =
+            crate::hub_tiles::is_focused_on_target(obs, obs.focused_hub_slot, "我的联赛")
+        {
+            return if focused {
+                BotAction::Confirm.with_wait(confirm_wait)
+            } else {
+                BotAction::DpadRight.with_wait(right_wait)
+            };
+        }
         let focused = text_lines(obs).iter().any(|l| l.text.contains("我的联赛"));
         if focused {
-            BotAction::Confirm
+            BotAction::Confirm.with_wait(confirm_wait)
         } else {
-            BotAction::DpadRight
+            BotAction::DpadRight.with_wait(right_wait)
         }
     }
 
     /// 物品列表：A 选中当前焦点行；多轮无效 B 退出由购买状态机重导航。
     fn decide_item_list(&mut self, streak: u32) -> BotAction {
-        if streak >= NAV_ESCAPE_STREAK && (streak - NAV_ESCAPE_STREAK).is_multiple_of(5) {
-            return self.periodic_back(PageKind::ItemList, streak, NAV_ESCAPE_STREAK, 5);
+        if let Some(action) = self.timed_escape(PageKind::ItemList, NAV_ESCAPE_DURATION) {
+            return action;
         }
-        BotAction::Confirm
+        BotAction::Confirm.with_wait(if streak >= STUCK_STREAK { 5000 } else { 2500 })
     }
 
     /// HasConfirm 分支（C# 同名分支同顺序）。
@@ -875,14 +993,14 @@ impl MatchBrain {
             && !is_difficulty_choice(obs)
             && !is_game_settings_dialog(obs)
         {
-            return BotAction::Confirm;
+            return BotAction::Confirm.with_wait(600);
         }
         // 比赛内没有推进词、但左上时钟还在：被 btn_confirm 误判成弹窗的比赛画面。
         if in_match && has_live_match_hud(obs) {
             return BotAction::IdleTap;
         }
         // 多按钮弹窗不盲快跳：交给 PopupBrain。
-        if popup_button_count(obs) >= 2 {
+        if popup_button_count(obs, self.min_score) >= 2 {
             return BotAction::Nothing;
         }
         // 过场 / 回放动画：连点 A 跳过（668de24：判据并入 IsReplayCutscene）。
@@ -894,7 +1012,7 @@ impl MatchBrain {
                 || is_replay_cutscene(obs)
                 || is_skip_overlay(obs))
         {
-            return BotAction::Confirm;
+            return BotAction::Confirm.with_wait(600);
         }
         // 弹窗久按无效，B 逃生。
         if streak >= CONFIRM_ESCAPE_STREAK && (streak - CONFIRM_ESCAPE_STREAK).is_multiple_of(5) {
@@ -902,19 +1020,26 @@ impl MatchBrain {
         }
         // 弹窗按键规则（PopupBrain 未落地前的近似：取消类字眼一律先上移再 A；
         // 挪格多轮画面未变改直接 A。难度选择页 / 启动设定窗不挪格。）
+        // C# 弹窗阶梯：慢档（streak ≥ StuckStreak）5000ms，常速 2000ms；
+        // Up+Confirm 之间留 250ms 给游戏刷新焦点。
+        let slow = streak >= STUCK_STREAK;
+        let popup_wait = if slow { 5000 } else { 2000 };
         if !is_difficulty_choice(obs) && !is_game_settings_dialog(obs) {
             if has_cancel_words(obs) {
                 if streak >= CONFIRM_REPOSITION_ROUNDS {
-                    return BotAction::Confirm;
+                    return BotAction::Confirm.with_wait(popup_wait);
                 }
                 return self.start_sequence(
                     PageKind::HasConfirm,
-                    &[BotAction::DpadUp, BotAction::Confirm],
+                    &[
+                        BotAction::DpadUp.with_wait(250),
+                        BotAction::Confirm.with_wait(popup_wait),
+                    ],
                 );
             }
-            return BotAction::Confirm;
+            return BotAction::Confirm.with_wait(popup_wait);
         }
-        BotAction::Confirm
+        BotAction::Confirm.with_wait(popup_wait)
     }
 
     /// 联赛主页：有其它模块证据且无联赛上下文时不盲按 A。
@@ -937,7 +1062,7 @@ impl MatchBrain {
             || contains(obs, "进入比赛");
         if !league_context && has_other_module_evidence(obs) {
             return if streak >= STUCK_STREAK {
-                BotAction::Back
+                BotAction::Back.with_wait(3000)
             } else {
                 BotAction::Wait(2500)
             };
@@ -961,13 +1086,13 @@ impl MatchBrain {
         )
         .is_some()
         {
-            return BotAction::Confirm;
+            return BotAction::Confirm.with_wait(2500);
         }
         if find_bottom_push_word(obs, 0.80).is_some() {
-            return BotAction::Confirm;
+            return BotAction::Confirm.with_wait(2500);
         }
         if streak >= STUCK_STREAK {
-            BotAction::Back
+            BotAction::Back.with_wait(3000)
         } else {
             BotAction::Wait(2500)
         }
@@ -980,16 +1105,19 @@ impl MatchBrain {
         }
         self.start_sequence(
             PageKind::PurchaseDialog,
-            &[BotAction::DpadUp, BotAction::Confirm],
+            &[
+                BotAction::DpadUp.with_wait(250),
+                BotAction::Confirm.with_wait(if streak >= STUCK_STREAK { 5000 } else { 2500 }),
+            ],
         )
     }
 
     /// 积分页：进入「我的联赛物品」；导航失效时 B 回退重导航。
     fn decide_points_page(&mut self, streak: u32) -> BotAction {
-        if streak >= NAV_ESCAPE_STREAK && (streak - NAV_ESCAPE_STREAK).is_multiple_of(5) {
-            return self.periodic_back(PageKind::PointsPage, streak, NAV_ESCAPE_STREAK, 5);
+        if let Some(action) = self.timed_escape(PageKind::PointsPage, NAV_ESCAPE_DURATION) {
+            return action;
         }
-        BotAction::Confirm
+        BotAction::Confirm.with_wait(if streak >= STUCK_STREAK { 5000 } else { 2500 })
     }
 
     /// 比赛中分支（C# 同名分支同顺序，668de24 补了标题词快跳，6ff2f69 补了无 HUD 快跳）。
@@ -997,30 +1125,40 @@ impl MatchBrain {
     /// 只发 A 不发 B（B = 场内铲球）。无任何弹窗 / 跳过提示、但整块比赛 HUD
     /// 也没有（进球庆祝 / 中场过渡 / 开球前全景）= 过场，按 A 快跳；有 HUD
     /// 才是真在踢，回 `IdleTap` 保持挂机节奏，不乱按 A。
-    fn decide_in_match(&mut self, obs: &Observation, streak: u32) -> BotAction {
-        // 比赛中超时兜底：远超一场比赛时长仍停留才 B 逃生。
-        if streak >= IN_MATCH_ESCAPE_STREAK {
-            return BotAction::Back;
+    fn decide_in_match(
+        &mut self,
+        obs: &Observation,
+        probes: &ScreenProbes,
+        _streak: u32,
+    ) -> BotAction {
+        // 比赛中超时兜底：远超一场比赛时长仍停留才 B 逃生（墙钟 30 分钟，
+        // 且两次 B 之间至少隔 10s——旧轮数口径在 Rust 拍速下 1~2 分钟就 B，
+        // 之后每拍都 B，B 在比赛中是铲球键）。
+        if let Some(action) = self.timed_escape(PageKind::InMatch, IN_MATCH_ESCAPE_DURATION) {
+            return action;
         }
         // 右上角「跳过比赛✅」横幅：按暂停键打开暂停菜单（对局获胜二次把关在 MatchPause）。
-        if self.skip_ready(obs, PageKind::InMatch) {
-            return BotAction::Start;
+        if self.skip_ready(obs, PageKind::InMatch, probes) {
+            return BotAction::Start.with_wait(3000);
         }
         // 过场动画（进球回放 / 庆祝 / 入场）：出现「跳过」提示就快节奏连按 A。
         if is_skip_overlay(obs) {
-            return BotAction::Confirm;
+            return BotAction::Confirm.with_wait(300);
         }
         // 回放 / 过场「标题词」兜底（668de24 新增）：跳过提示被 OCR 漏读时靠标题字认。
         if is_replay_cutscene(obs) {
-            return BotAction::Confirm;
+            return BotAction::Confirm.with_wait(350);
         }
-        // 右下推进键像素探针无帧输入，跳过。
+        // 右下蓝推进键（G01）：OCR 没读到推进词时，像素蓝键是下一页的唯一证据。
+        if probes.blue_advance_button {
+            return BotAction::Confirm.with_wait(350);
+        }
         // 比赛中覆盖层上的推进键：快一拍连点 A。
         if is_in_match_advance(obs) {
-            return BotAction::Confirm;
+            return BotAction::Confirm.with_wait(400);
         }
         if find_bottom_push_word(obs, 0.78).is_some() {
-            return BotAction::Confirm;
+            return BotAction::Confirm.with_wait(400);
         }
         // 「无时钟时刻」快跳（v1.2.4 6ff2f69，2026-12 用户回报）：进球庆祝、中场过渡、
         // 开球前的球场全景——满屏草地、左上比分框整块消失，也没有任何跳过提示或推进键
@@ -1033,10 +1171,9 @@ impl MatchBrain {
         // ★三道护栏：① 0 词（黑屏 / 捕获退化）只等待，绝不按键；② 词数 ≤ 8 才认过场——
         //   中场数据页 / 赛后统计动辄二十词以上，仍走前面的标题词与本条之外的路径；
         //   ③ 只发 A，不碰 B（比赛中 B 是铲球键）。
-        // C# 这条是 PadConfirm 600ms；Rust 的 BotAction 没有等待字段，200ms 节拍近似
-        // （与既有快跳分支同口径，见 M2 已知缺口）。
+        // C# 这条是 PadConfirm 600ms（G03：`WaitAfter` 落地后按 C# 毫秒填）。
         if !has_live_match_hud(obs) && obs.word_count() > 0 && obs.word_count() <= 8 {
-            return BotAction::Confirm;
+            return BotAction::Confirm.with_wait(600);
         }
         // 没有任何弹窗 / 跳过提示、且比赛 HUD 还在 = 真在踢：按挂机节奏随机点。
         BotAction::IdleTap
@@ -1048,16 +1185,19 @@ impl MatchBrain {
             return if self.allow_match_skip {
                 self.start_sequence(
                     PageKind::MatchPause,
-                    &[BotAction::DpadUp, BotAction::Confirm],
+                    &[
+                        BotAction::DpadUp.with_wait(250),
+                        BotAction::Confirm.with_wait(2600),
+                    ],
                 )
             } else {
-                BotAction::Back
+                BotAction::Back.with_wait(2600)
             };
         }
         if self.allow_match_skip && contains(obs, "对局获胜") {
-            return BotAction::Confirm;
+            return BotAction::Confirm.with_wait(2600);
         }
-        BotAction::Back
+        BotAction::Back.with_wait(2600)
     }
 
     /// 活动奖励网格页：底部「继续」即默认焦点，直接 A 推进。
@@ -1070,22 +1210,28 @@ impl MatchBrain {
                 5,
             );
         }
-        BotAction::Confirm
+        BotAction::Confirm.with_wait(if streak >= STUCK_STREAK { 5000 } else { 2200 })
     }
 
     /// 无特征界面分支（C# `Decide` 的 `default:`，668de24 重排后的四级 + 兜底）。
     ///
     /// 安全边界：0 词只等待（不盲按 B）；认出比赛中 HUD 时不算过场；
     /// 先连看 3 拍（`UNKNOWN_PROBE_A_STREAK`）再动手。
-    fn decide_unknown(&mut self, obs: &Observation, page: PageKind, streak: u32) -> BotAction {
+    fn decide_unknown(
+        &mut self,
+        obs: &Observation,
+        probes: &ScreenProbes,
+        page: PageKind,
+        streak: u32,
+    ) -> BotAction {
         let in_match = self.in_match_recently();
         // 比赛上下文中的弹窗：直接按 A 推进。
         if in_match && is_in_match_advance(obs) {
-            return BotAction::Confirm;
+            return BotAction::Confirm.with_wait(500);
         }
         // 词表没命中但底栏确实印着推进键：同样连点，别等到 4s 逃生节奏。
         if in_match && find_bottom_push_word(obs, 0.78).is_some() {
-            return BotAction::Confirm;
+            return BotAction::Confirm.with_wait(500);
         }
         // 水印页宽限：只等固定轮数就交回常规逃生（不能无限干等）。
         if page == PageKind::Watermark && streak <= WATERMARK_WAIT_GRACE_STREAK {
@@ -1102,20 +1248,23 @@ impl MatchBrain {
         };
         // 过场回放（带「跳过」提示的加载 / 回放帧）：快按 A 跳过。
         if in_match && is_skip_overlay(obs) {
-            return BotAction::Confirm;
+            return BotAction::Confirm.with_wait(350);
         }
         // 回放 / 过场「标题词」证据：跳过提示被 OCR 漏读时靠标题字认，同样快按 A。
         if in_match && is_replay_cutscene(obs) {
-            return BotAction::Confirm;
+            return BotAction::Confirm.with_wait(350);
         }
-        // 右下推进键像素探针无帧输入，跳过（多按钮弹窗仍交 PopupBrain）。
+        // 右下蓝推进键（G01）：OCR 没读到推进词时，像素蓝键是下一页的唯一证据。
+        if in_match && probes.blue_advance_button {
+            return BotAction::Confirm.with_wait(350);
+        }
         // 开赛过渡期：比赛上下文下画面认不出且词少（≤12 词，窗口到逃生阈值为止）。
         if in_match
             && streak < escape_at
             && obs.word_count() > 0
             && obs.word_count() <= UNKNOWN_CUTSCENE_MAX_WORDS
         {
-            return BotAction::Confirm;
+            return BotAction::Confirm.with_wait(400);
         }
         // 认不出的普通界面（非比赛上下文）：等 3 轮还认不出，就按一次 A 试探。
         if !in_match
@@ -1123,10 +1272,17 @@ impl MatchBrain {
             && streak < escape_at
             && obs.word_count() > 0
         {
-            return BotAction::Confirm;
+            return BotAction::Confirm.with_wait(2000);
         }
-        // 逃生：每 5 轮才真正按一次 B，其余轮次只等。
-        if streak >= escape_at && obs.word_count() > 0 {
+        // 逃生：非比赛上下文仍按轮数（6 轮，C# `UnknownEscapeStreak`，
+        // 每 5 轮才真正按一次 B，其余轮次只等）；比赛上下文按墙钟
+        //（30 轮 + 120s 双重门，B9：旧轮数口径在 Rust 拍速下 10~20 秒就 B）。
+        // 墙钟未到时不 Wait，直接落到下面的过场快按兜底。
+        if in_match && streak >= escape_at && obs.word_count() > 0 {
+            if let Some(action) = self.timed_escape(page, UNKNOWN_ESCAPE_IN_MATCH_DURATION) {
+                return action;
+            }
+        } else if streak >= escape_at && obs.word_count() > 0 {
             if !(streak - escape_at).is_multiple_of(5) {
                 return BotAction::Wait(1200);
             }
@@ -1139,7 +1295,7 @@ impl MatchBrain {
             && obs.word_count() > 0
             && !has_live_match_hud(obs)
         {
-            return BotAction::Confirm;
+            return BotAction::Confirm.with_wait(600);
         }
         // 0 词界面一律 Wait（不盲按 B）。
         BotAction::Wait(4000)
@@ -1150,18 +1306,25 @@ impl MatchBrain {
     /// 必须同时满足：`InMatch` + 允许跳过 + 读到「跳过比赛」+ 非挑战目标 toast。
     /// 绿草皮像素 alone 绝不能触发：像素绿勾核验需要帧输入，`Observation`
     /// 里没有像素，这里只按词证据，与 C# `frame == null` 分支一致。
-    fn skip_ready(&self, obs: &Observation, page: PageKind) -> bool {
+    fn skip_ready(&self, obs: &Observation, page: PageKind, probes: &ScreenProbes) -> bool {
         page == PageKind::InMatch
             && self.allow_match_skip
             && contains(obs, "跳过比赛")
             && !is_challenge_goal_toast(obs)
+            // G01：有像素输入时叠加绿勾核验（C# `SkipBannerHasCheck`）；
+            // 无像素时词证据已足够（C# `frame == null` 分支）。
+            && (!probes.has_pixels || probes.skip_banner_green)
     }
 
     /// 开始一个多步动作序列，返回第一拍，其余排进队列。
+    /// 空序列是调用方 bug：正式守卫直接返回 `Nothing`（release 下
+    /// `seq[1..]` 会 panic，`debug_assert!` 拦不住）。
     fn start_sequence(&mut self, ctx: PageKind, seq: &[BotAction]) -> BotAction {
-        debug_assert!(!seq.is_empty(), "动作序列不能为空");
-        let first = seq[0];
-        self.queue = seq[1..].iter().copied().collect();
+        if seq.is_empty() {
+            return BotAction::Nothing;
+        }
+        let first = seq[0].clone();
+        self.queue = seq[1..].iter().cloned().collect();
         self.queue_ctx = if self.queue.is_empty() {
             None
         } else {
@@ -1183,12 +1346,18 @@ impl MatchBrain {
         let escalate = k >= BACK_FAIL_ESCALATIONS - 1
             && (k - (BACK_FAIL_ESCALATIONS - 1)).is_multiple_of(BACK_FAIL_ESCALATIONS);
         if escalate {
+            // C# `GamepadBackAfterConfirm, 3000`（Up 250ms 间隔同 `PadUpConfirm` 口径）。
             self.start_sequence(
                 ctx,
-                &[BotAction::DpadUp, BotAction::Confirm, BotAction::Back],
+                &[
+                    BotAction::DpadUp.with_wait(250),
+                    BotAction::Confirm,
+                    BotAction::Back.with_wait(3000),
+                ],
             )
         } else {
-            BotAction::Back
+            // C# `GamepadBack, 2400`。
+            BotAction::Back.with_wait(2400)
         }
     }
 }
@@ -1311,11 +1480,11 @@ fn contains(obs: &Observation, needle: &str) -> bool {
     }
 }
 
-/// 某 YOLO 类别的检出数（`score >= MIN_SCORE`）。
-fn count_class(obs: &Observation, class: i32) -> usize {
+/// 某 YOLO 类别的检出数（置信度阈值可配；G38 引擎注入 `classify_score`）。
+fn count_class_scored(obs: &Observation, class: i32, min_score: f32) -> usize {
     obs.detects
         .iter()
-        .filter(|d| d.c == class && d.s >= MIN_SCORE)
+        .filter(|d| d.c == class && d.s >= min_score)
         .count()
 }
 
@@ -1323,21 +1492,21 @@ fn count_class(obs: &Observation, class: i32) -> usize {
 ///
 /// 「跳过比赛✅」横幅右端的绿勾会被 YOLO 当成确认按钮，真正的确认按钮永远在
 /// 画面中部/底部——按位置剔除，避免它把整帧从 InMatch 抢成 HasConfirm。
-fn banner_corner_confirms(obs: &Observation) -> usize {
+fn banner_corner_confirms(obs: &Observation, min_score: f32) -> usize {
     obs.detects
         .iter()
         .filter(|d| {
-            d.c == CLASS_BTN_CONFIRM && d.s >= MIN_SCORE && det_cx(d) > 0.85 && det_cy(d) < 0.15
+            d.c == CLASS_BTN_CONFIRM && d.s >= min_score && det_cx(d) > 0.85 && det_cy(d) < 0.15
         })
         .count()
 }
 
 /// 弹窗按钮候选数（C# `PopupBrain::FindButtons` 的 YOLO 侧近似：btn_confirm
 /// 检出数，减去“跳过比赛”横幅角落的绿勾误检；PopupBrain 落地后由它接管）。
-fn popup_button_count(obs: &Observation) -> usize {
-    let mut n = count_class(obs, CLASS_BTN_CONFIRM);
+fn popup_button_count(obs: &Observation, min_score: f32) -> usize {
+    let mut n = count_class_scored(obs, CLASS_BTN_CONFIRM, min_score);
     if contains(obs, "跳过比赛") {
-        n = n.saturating_sub(banner_corner_confirms(obs));
+        n = n.saturating_sub(banner_corner_confirms(obs, min_score));
     }
     n
 }
@@ -1957,6 +2126,10 @@ mod tests {
         };
         assert_eq!(brain.decide(&black), BotAction::Wait(4000));
         let title = obs(vec![w("eFootball", 0.50, 0.50), w("X", 0.50, 0.60)]);
-        assert_eq!(brain.decide(&title), BotAction::PressX);
+        // G03：标题页按 X 后等 3000ms（C# `PadXPress, 3000`）。
+        assert_eq!(
+            brain.decide(&title),
+            BotAction::WaitAfter(Box::new(BotAction::PressX), 3000)
+        );
     }
 }

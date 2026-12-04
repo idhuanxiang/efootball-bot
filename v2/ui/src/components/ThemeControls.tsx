@@ -6,17 +6,18 @@ import type { ThemeId } from "../theme";
 import { ping, friendlyInvokeError } from "../api";
 import { Card, Muted, SectionTitle, AccentButton } from "./ui";
 
-/** M0 主题选择器（原样迁移自 App.tsx，供设置页复用）。 */
+/** M0 主题选择器（原样迁移自 App.tsx，供设置页复用）。
+ * 行内标题用 h3 text-sm：卡片标题已是 h2 text-base，行标题低一级。 */
 export function ThemePicker() {
   const { theme, setTheme } = useTheme();
   const current = THEMES.find((t) => t.id === theme) ?? THEMES[0];
   return (
     <div>
-      <SectionTitle>主题</SectionTitle>
+      <h3 className="text-sm font-semibold">主题</h3>
       <Muted>
         当前：{current.name} · {current.en}
       </Muted>
-      <div className="mt-4 flex flex-wrap gap-3">
+      <div className="mt-3 flex flex-wrap gap-3">
         {THEMES.map((t) => {
           const active = t.id === theme;
           return (
@@ -54,17 +55,18 @@ export function ThemePicker() {
   );
 }
 
-/** M0 减弱动态三态门控（原样迁移自 App.tsx，供设置页复用）。 */
+/** M0 减弱动态三态门控（原样迁移自 App.tsx，供设置页复用）。
+ * 行内标题用 h3 text-sm：卡片标题已是 h2 text-base，行标题低一级。 */
 export function MotionGate() {
   const { mode, reduced, setMode } = useMotion();
   return (
     <div>
-      <SectionTitle>减弱动态</SectionTitle>
+      <h3 className="text-sm font-semibold">减弱动态</h3>
       <Muted>
         当前状态：
         {reduced ? "已减弱（动画静止）" : "完整动态（动画播放中）"}
       </Muted>
-      <div className="mt-4 flex flex-wrap gap-2">
+      <div className="mt-3 flex flex-wrap gap-2">
         {MOTION_MODES.map((m) => {
           const active = m.id === mode;
           return (
@@ -87,7 +89,7 @@ export function MotionGate() {
         })}
       </div>
       {/* 演示元素：Framer Motion 循环浮动卡片 + CSS 呼吸圆点 */}
-      <div className="mt-5 flex items-center gap-6">
+      <div className="mt-4 flex items-center gap-6">
         <motion.div
           animate={reduced ? { y: 0 } : { y: [0, -12, 0] }}
           transition={

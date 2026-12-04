@@ -7,6 +7,7 @@ import {
   useState,
 } from "react";
 import type { ReactNode } from "react";
+import { getConfig, setConfig } from "./api";
 
 export type ThemeId =
   | "obsidian"
@@ -37,6 +38,16 @@ export const THEMES: readonly ThemeDef[] = [
 
 const STORAGE_KEY = "efootball-bot.theme";
 const DEFAULT_THEME: ThemeId = "obsidian";
+
+/** 主题 id → 后端配置 Theme 的 PascalCase 名（SettingsPage 复用）。 */
+export const THEME_ID_TO_NAME: Record<ThemeId, string> = {
+  obsidian: "Obsidian",
+  silver: "Silver",
+  violet: "Violet",
+  emerald: "Emerald",
+  crimson: "Crimson",
+  sky: "Sky",
+};
 
 function readStoredTheme(): ThemeId {
   try {
@@ -69,6 +80,19 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     } catch {
       /* 持久化失败不影响当前会话 */
     }
+    // F6：主题切换立即写回后端配置（不经过“保存设置”按钮），下次启动
+    // 不再静默回到配置里的旧主题。直达切换本身无动画，与之不冲突。
+    // 后端未接入/纯浏览器时静默失败，本地主题照常用。
+    void (async () => {
+      try {
+        const cfg = await getConfig();
+        const name = THEME_ID_TO_NAME[id];
+        if (!cfg || cfg.Theme === name) return;
+        await setConfig({ ...cfg, Theme: name });
+      } catch {
+        /* 忽略：配置写回失败不影响当前主题 */
+      }
+    })();
   }, []);
 
   useEffect(() => {

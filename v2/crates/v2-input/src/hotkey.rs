@@ -9,8 +9,10 @@
 //! - 防连发：同一主键未松开前不重复触发（C# 侧 `_heldMainVk` 去抖），
 //!   否则"按一次暂停"会变成"暂停 + 立即停止"。
 //!
-//! 平台无关的部分（配置、显示、状态机）在这里实现并可单测；
-//! 真正的钩子安装（WH_KEYBOARD_LL + 消息泵线程）是 M2 的事，见 [`GlobalHotkey`]。
+//! 平台无关的部分（配置、显示、状态机、按键匹配与去抖）在
+//! 这里实现并可单测；Windows 钩子安装（WH_KEYBOARD_LL + 消息泵线程）
+//! 在 [`GlobalHotkey`] 里实现（`#[cfg(windows)]`），Linux 上无钩子，
+//! 调用方应按 `HotkeyNotReady` 向前端明示热键不可用。
 
 #[cfg(target_os = "windows")]
 use crate::error::InputError;
@@ -71,10 +73,39 @@ impl HotkeyConfig {
     }
 
     /// 把一组键规格格式化为可读字符串，如 `Ctrl+T`、`Ctrl+Shift+R`、`鼠标左键`。
-    /// 与 C# `HotkeyConfig.SpecDisplay` 的键盘分支一致。
+    /// 与 C# `HotkeyConfig.SpecDisplay` 逐字一致：修饰键顺序 Win/Ctrl/Shift/Alt，
+    /// 键名 `空格` / `0x..`（不是 `Space` / `VK_0x..`）；鼠标分支同样先写修饰键。
     #[must_use]
     pub fn display(&self) -> String {
         Self::spec_display(self.virtual_key, self.modifiers, self.is_mouse)
+    }
+
+    /// 从配置层（v2-core `HotkeyConfig` 的 i32 字段）转换。
+    /// 任一值超出目标类型范围（虚拟键码超出 u16、修饰键超出 u8）时返回 `None`，
+    /// 不静默回绕（`i32 as u16` 会截断高位，把非法键码变成另一个合法键）。
+    /// 调用方应在转换失败时回退到 `HotkeyConfig::default()` 并记日志。
+    /// 两份 `HotkeyConfig` 未合并为一份的原因：v2-core（i32，serde 序列化用）
+    /// 与 v2-input（u16/u8，钩子层用）各有用途，合并要动序列化形状与钩子签名，
+    /// 改动更大；这里用显式范围校验的转换函数兜底。
+    #[must_use]
+    pub fn from_config_values(
+        virtual_key: i32,
+        is_mouse: bool,
+        modifiers: i32,
+        enabled: bool,
+        resume_virtual_key: i32,
+        resume_is_mouse: bool,
+        resume_modifiers: i32,
+    ) -> Option<Self> {
+        Some(Self {
+            virtual_key: u16::try_from(virtual_key).ok()?,
+            is_mouse,
+            modifiers: u8::try_from(modifiers).ok()?,
+            enabled,
+            resume_virtual_key: u16::try_from(resume_virtual_key).ok()?,
+            resume_is_mouse,
+            resume_modifiers: u8::try_from(resume_modifiers).ok()?,
+        })
     }
 
     /// 恢复热键的可读字符串；未启用时返回 `None`。
@@ -90,18 +121,8 @@ impl HotkeyConfig {
         ))
     }
 
+    /// 与 C# `HotkeyConfig.SpecDisplay` / `KeyName` 逐字一致。
     fn spec_display(code: u16, mods: u8, is_mouse: bool) -> String {
-        if is_mouse {
-            let name = match code {
-                1 => "鼠标左键",
-                2 => "鼠标右键",
-                4 => "鼠标中键",
-                5 => "鼠标侧键1",
-                6 => "鼠标侧键2",
-                other => return format!("鼠标键{other}"),
-            };
-            return name.to_string();
-        }
         let mut s = String::new();
         if mods & modifiers::WIN != 0 {
             s.push_str("Win+");
@@ -109,24 +130,44 @@ impl HotkeyConfig {
         if mods & modifiers::CTRL != 0 {
             s.push_str("Ctrl+");
         }
-        if mods & modifiers::ALT != 0 {
-            s.push_str("Alt+");
-        }
         if mods & modifiers::SHIFT != 0 {
             s.push_str("Shift+");
         }
-        // 常见虚拟键码的可读名；未知键码直接写十六进制。
-        let key = match code {
-            0x54 => "T",
-            0x52 => "R",
-            0x51 => "Q",
-            0x50 => "P",
-            0x20 => "Space",
-            0x1B => "Esc",
-            other => return format!("{s}VK_{other:#04X}"),
-        };
-        s.push_str(key);
+        if mods & modifiers::ALT != 0 {
+            s.push_str("Alt+");
+        }
+        if is_mouse {
+            let name = match code {
+                1 => "鼠标左键",
+                2 => "鼠标右键",
+                4 => "鼠标中键",
+                5 => "鼠标侧键1",
+                6 => "鼠标侧键2",
+                other => return format!("{s}鼠标键{other}"),
+            };
+            s.push_str(name);
+        } else {
+            s.push_str(&Self::key_name(code));
+        }
         s
+    }
+
+    fn key_name(vk: u16) -> String {
+        match vk {
+            0x41..=0x5A | 0x30..=0x39 => (vk as u8 as char).to_string(),
+            0x70..=0x87 => format!("F{}", vk - 0x6F),
+            0x0D => "Enter".to_string(),
+            0x1B => "Esc".to_string(),
+            0x09 => "Tab".to_string(),
+            0x20 => "空格".to_string(),
+            0x21 => "PageUp".to_string(),
+            0x22 => "PageDown".to_string(),
+            0x23 => "End".to_string(),
+            0x24 => "Home".to_string(),
+            0x2D => "Insert".to_string(),
+            0x2E => "Delete".to_string(),
+            other => format!("0x{other:02X}"),
+        }
     }
 }
 
@@ -171,6 +212,15 @@ impl HotkeyState {
         self.paused
     }
 
+    /// 外部同步入口（C20）：GUI 按钮暂停/恢复时调用，让热键状态机与引擎的
+    /// 暂停状态保持一致。现状：`BotEngine::set_paused` 不动 `HotkeyState`，
+    /// GUI 恢复后下一次 Ctrl+T 会直接 Stop 而非 Pause；bot_host 侧应在
+    /// GUI 暂停/恢复时调这里同步（`sync_paused(engine.is_paused())`）。
+    /// 只改状态，不触发任何动作。
+    pub fn sync_paused(&mut self, paused: bool) {
+        self.paused = paused;
+    }
+
     /// 主热键按下（调用方须先做"同一主键未松开不重复触发"的去抖）。
     pub fn on_main_press(&mut self) -> MainPressOutcome {
         if self.paused {
@@ -192,44 +242,540 @@ impl HotkeyState {
     }
 }
 
-/// 全局热键的 Windows 侧句柄（M1 只落 API 形态，不装钩子）。
+/// Windows 消息常量（钩子回调与单测共用）。
+pub const WM_KEYDOWN: u32 = 0x0100;
+pub const WM_KEYUP: u32 = 0x0101;
+pub const WM_SYSKEYDOWN: u32 = 0x0104;
+pub const WM_SYSKEYUP: u32 = 0x0105;
+pub const WM_LBUTTONDOWN: u32 = 0x0201;
+pub const WM_LBUTTONUP: u32 = 0x0202;
+pub const WM_RBUTTONDOWN: u32 = 0x0204;
+pub const WM_RBUTTONUP: u32 = 0x0205;
+pub const WM_MBUTTONDOWN: u32 = 0x0207;
+pub const WM_MBUTTONUP: u32 = 0x0208;
+pub const WM_XBUTTONDOWN: u32 = 0x020B;
+pub const WM_XBUTTONUP: u32 = 0x020C;
+
+/// 修饰键虚拟键码（`GetAsyncKeyState` 用）。
+pub const VK_CONTROL: u16 = 0x11;
+pub const VK_SHIFT: u16 = 0x10;
+pub const VK_MENU: u16 = 0x12;
+pub const VK_LWIN: u16 = 0x5B;
+pub const VK_RWIN: u16 = 0x5C;
+
+/// 按键匹配（C# `SmartHotkey.MatchHotkey` 的移植，纯函数可单测）：
+/// 主热键（键盘/鼠标须与配置的 `is_mouse` 一致、键码与修饰键全等）→
+/// [`HotkeyAction::PauseStop`]；恢复热键 → [`HotkeyAction::Resume`]；否则 `None`。
+#[must_use]
+pub fn match_hotkey(
+    cfg: &HotkeyConfig,
+    code: u16,
+    mods: u8,
+    is_mouse: bool,
+) -> Option<HotkeyAction> {
+    if !cfg.enabled {
+        return None;
+    }
+    if cfg.virtual_key != 0
+        && cfg.is_mouse == is_mouse
+        && code == cfg.virtual_key
+        && mods == cfg.modifiers
+    {
+        return Some(HotkeyAction::PauseStop);
+    }
+    if cfg.resume_virtual_key != 0
+        && cfg.resume_is_mouse == is_mouse
+        && code == cfg.resume_virtual_key
+        && mods == cfg.resume_modifiers
+    {
+        return Some(HotkeyAction::Resume);
+    }
+    None
+}
+
+/// 是否修饰键本身（按下修饰键不触发热键，C# `IsModifierVk` 同款）。
+#[must_use]
+pub const fn is_modifier_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        VK_CONTROL
+            | VK_SHIFT
+            | VK_MENU
+            | VK_LWIN
+            | VK_RWIN
+            | 0xA0
+            | 0xA1
+            | 0xA2
+            | 0xA3
+            | 0xA4
+            | 0xA5
+    )
+}
+
+/// 键盘按下是否应触发（C# `ShouldAcceptKeyDown` 的移植，纯函数可单测）：
+/// 修饰键本身不触发；同一主键未松开前不重复触发（防自动连发导致
+/// “按一次暂停变暂停+停止”）；丢过 WM_KEYUP 时按物理状态自愈清零。
+pub fn should_accept_key_down(
+    vk: u16,
+    held_main_vk: &mut u16,
+    is_key_physically_down: impl Fn(u16) -> bool,
+) -> bool {
+    if is_modifier_vk(vk) {
+        return false;
+    }
+    if *held_main_vk != 0 && !is_key_physically_down(*held_main_vk) {
+        *held_main_vk = 0;
+    }
+    if vk == *held_main_vk {
+        return false;
+    }
+    *held_main_vk = vk;
+    true
+}
+
+/// 鼠标按下是否应触发（C# `ShouldAcceptMouseDown` 的移植，纯函数可单测）：
+/// 同一键未抬起前不重复触发；丢过 UP 消息时按物理状态自愈清零。
+pub fn should_accept_mouse_down(
+    button: u16,
+    held_button: &mut u16,
+    is_button_physically_down: impl Fn(u16) -> bool,
+) -> bool {
+    if button == 0 {
+        return false;
+    }
+    if *held_button != 0 && !is_button_physically_down(*held_button) {
+        *held_button = 0;
+    }
+    if button == *held_button {
+        return false;
+    }
+    *held_button = button;
+    true
+}
+
+/// 鼠标消息 → 按钮码（1=左 2=右 4=中 5=X1 6=X2，与 `HotkeyConfig` 的鼠标键码一致；
+/// `WM_XBUTTONDOWN/UP` 时 `mouse_data` 高字 1→X1、2→X2；其他消息返回 0）。
+/// C# `MouseProc` 的同款映射，纯函数可单测。
+#[must_use]
+pub fn mouse_msg_to_button(msg: u32, mouse_data: u32) -> u16 {
+    match msg {
+        WM_LBUTTONDOWN | WM_LBUTTONUP => 1,
+        WM_RBUTTONDOWN | WM_RBUTTONUP => 2,
+        WM_MBUTTONDOWN | WM_MBUTTONUP => 4,
+        WM_XBUTTONDOWN | WM_XBUTTONUP => {
+            if (mouse_data >> 16) == 1 {
+                5
+            } else if (mouse_data >> 16) == 2 {
+                6
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// 热键触发后调用方应做的事（[`GlobalHotkey::poll_outcome`] 的返回值，
+/// 已按 [`HotkeyState`] 折算过暂停/停止/恢复语义）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotkeyOutcome {
+    /// 运行中 → 暂停挂机。
+    Pause,
+    /// 已暂停 → 彻底停止。
+    Stop,
+    /// 暂停中 → 恢复运行。
+    Resume,
+}
+
+/// 全局热键的 Windows 侧句柄（WH_KEYBOARD_LL / WH_MOUSE_LL 低级钩子 +
+/// 专用消息泵线程，与 C# `SmartHotkey` 同款）。
 ///
-/// 行为约定（M2 实现时遵守）：
-/// - 用 WH_KEYBOARD_LL + WH_MOUSE_LL 低级钩子（跟随 C# `SmartHotkey`），
-///   不用 `RegisterHotKey`：后者做不到鼠标键，且游戏在前台、助手在后台时
+/// 行为约定：
+/// - 不用 `RegisterHotKey`：后者做不到鼠标键，且游戏在前台、助手在后台时
 ///   `GetKeyState` 读到的修饰键恒为 0，必须用 `GetAsyncKeyState` 读全局物理按键状态；
-/// - 钩子须在带消息循环的线程上安装（M2 起一个专用消息泵线程）；
-/// - 钩子回调在系统线程上执行，只做"识别按键 + 发事件"，UI 操作须封送回主线程；
-/// - 同一主键未松开前不重复触发（防键盘自动连发导致"暂停变暂停+停止"）；
-/// - 任一钩子安装失败时自动回滚已装的钩子，不泄漏；`Drop` 时反注册。
-/// - M1 的 [`GlobalHotkey::register`] 只做配置校验，随后返回
-///   [`InputError::HotkeyNotReady`]，明确表示钩子尚未落地。
+/// - 钩子在专用消息泵线程上安装（`PeekMessageW` 循环）；钩子回调只做
+///   “识别按键 + 发事件”，不做 UI 操作；
+/// - 同一主键未松开前不重复触发（防键盘自动连发导致“暂停变暂停+停止”）；
+/// - 任一钩子安装失败时自动回滚已装的钩子，不泄漏；`Drop` 时反注册并停泵线程；
+/// - 钩子只装需要的：主热键是键盘（或恢复热键是键盘）才装键盘钩子，
+///   主热键是鼠标（或恢复热键是鼠标）才装鼠标钩子（与 C# `Register` 同款）。
+///
+/// 调用方用法：`register(cfg)` 后每拍调 [`GlobalHotkey::poll_outcome`]，
+/// 返回 `Some(Pause/Stop/Resume)` 时执行对应动作；GUI 按钮暂停/恢复时调
+/// [`GlobalHotkey::sync_paused`] 同步状态机（否则下一次主热键语义会错）。
+/// 注意：钩子是全局的——热键按下时游戏也会收到该按键（与 C# 同款限制，
+/// 需 Windows 真机验证是否与游戏抢键，见报告）。
 #[cfg(target_os = "windows")]
 pub struct GlobalHotkey {
     config: HotkeyConfig,
+    receiver: std::sync::mpsc::Receiver<HotkeyAction>,
+    state: HotkeyState,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pump: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "windows")]
+mod win {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::Sender;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    pub const WH_KEYBOARD_LL: i32 = 13;
+    pub const WH_MOUSE_LL: i32 = 14;
+    pub const WM_QUIT: u32 = 0x0012;
+    pub const PM_REMOVE: u32 = 1;
+
+    pub type HookProc = unsafe extern "system" fn(i32, usize, isize) -> isize;
+
+    #[link(name = "user32")]
+    extern "system" {
+        pub fn SetWindowsHookExW(
+            id_hook: i32,
+            lpfn: HookProc,
+            h_mod: isize,
+            dw_thread_id: u32,
+        ) -> isize;
+        pub fn UnhookWindowsHookEx(hhk: isize) -> i32;
+        pub fn CallNextHookEx(hhk: isize, n_code: i32, w_param: usize, l_param: isize) -> isize;
+        pub fn GetAsyncKeyState(v_key: i32) -> i16;
+        pub fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
+        pub fn PeekMessageW(
+            lp_msg: *mut Msg,
+            hwnd: isize,
+            w_msg_filter_min: u32,
+            w_msg_filter_max: u32,
+            w_remove_msg: u32,
+        ) -> i32;
+        pub fn TranslateMessage(lp_msg: *const Msg) -> i32;
+        pub fn DispatchMessageW(lp_msg: *const Msg) -> isize;
+    }
+
+    /// `MSG`（`HWND + UINT + WPARAM + LPARAM + DWORD + POINT`，x64 共 48 字节）。
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct Msg {
+        pub hwnd: isize,
+        pub message: u32,
+        pub _pad: u32,
+        pub w_param: usize,
+        pub l_param: isize,
+        pub time: u32,
+        pub pt_x: i32,
+        pub pt_y: i32,
+    }
+
+    /// `KBDLLHOOKSTRUCT`（`vkCode` 在偏移 0 处）。
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Kbdllhookstruct {
+        pub vk_code: u32,
+        pub scan_code: u32,
+        pub flags: u32,
+        pub time: u32,
+        pub dw_extra_info: usize,
+    }
+
+    /// `MSLLHOOKSTRUCT`（`mouseData` 在偏移 8 处）。
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Msllhookstruct {
+        pub pt_x: i32,
+        pub pt_y: i32,
+        pub mouse_data: u32,
+        pub flags: u32,
+        pub time: u32,
+        pub dw_extra_info: usize,
+    }
+
+    pub struct HookShared {
+        pub config: HotkeyConfig,
+        pub sender: Sender<HotkeyAction>,
+        pub kb_hook: isize,
+        pub ms_hook: isize,
+        pub held_main_vk: u16,
+        pub held_mouse_btn: u16,
+    }
+
+    pub fn hook_shared() -> &'static Mutex<Option<HookShared>> {
+        static SHARED: OnceLock<Mutex<Option<HookShared>>> = OnceLock::new();
+        SHARED.get_or_init(|| Mutex::new(None))
+    }
+
+    /// 物理按键是否正按下（`GetAsyncKeyState` 高位）。
+    pub fn key_down(vk: u16) -> bool {
+        (unsafe { GetAsyncKeyState(vk as i32) } & i16::MIN) != 0
+    }
+
+    /// 鼠标按钮是否正按下（按钮码 → 虚拟键码，C# `MouseButtonToVk` 同款）。
+    pub fn mouse_button_down(button: u16) -> bool {
+        let vk = match button {
+            1 => 0x01,
+            2 => 0x02,
+            4 => 0x04,
+            5 => 0x05,
+            6 => 0x06,
+            _ => return false,
+        };
+        key_down(vk)
+    }
+
+    /// 当前修饰键掩码（`GetAsyncKeyState` 读全局物理状态，与 C# `CurrentMods` 同款）。
+    pub fn current_mods() -> u8 {
+        let mut m = 0u8;
+        if key_down(VK_CONTROL) {
+            m |= modifiers::CTRL;
+        }
+        if key_down(VK_SHIFT) {
+            m |= modifiers::SHIFT;
+        }
+        if key_down(VK_MENU) {
+            m |= modifiers::ALT;
+        }
+        if key_down(VK_LWIN) || key_down(VK_RWIN) {
+            m |= modifiers::WIN;
+        }
+        m
+    }
+
+    unsafe extern "system" fn keyboard_proc(n_code: i32, w_param: usize, l_param: isize) -> isize {
+        let mut next_hook = 0isize;
+        if n_code >= 0 {
+            let msg = w_param as u32;
+            let vk = unsafe { *(l_param as *const Kbdllhookstruct) }.vk_code as u16;
+            let mut guard = hook_shared().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(shared) = guard.as_mut() {
+                next_hook = shared.kb_hook;
+                if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                    if should_accept_key_down(vk, &mut shared.held_main_vk, key_down) {
+                        if let Some(action) =
+                            match_hotkey(&shared.config, vk, current_mods(), false)
+                        {
+                            let _ = shared.sender.send(action);
+                        }
+                    }
+                } else if (msg == WM_KEYUP || msg == WM_SYSKEYUP) && vk == shared.held_main_vk {
+                    shared.held_main_vk = 0;
+                }
+            }
+        }
+        unsafe { CallNextHookEx(next_hook, n_code, w_param, l_param) }
+    }
+
+    unsafe extern "system" fn mouse_proc(n_code: i32, w_param: usize, l_param: isize) -> isize {
+        let mut next_hook = 0isize;
+        if n_code >= 0 {
+            let msg = w_param as u32;
+            let mouse_data = unsafe { *(l_param as *const Msllhookstruct) }.mouse_data;
+            let btn = mouse_msg_to_button(msg, mouse_data);
+            let mut guard = hook_shared().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(shared) = guard.as_mut() {
+                next_hook = shared.ms_hook;
+                match msg {
+                    WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+                        if btn != 0
+                            && should_accept_mouse_down(
+                                btn,
+                                &mut shared.held_mouse_btn,
+                                mouse_button_down,
+                            )
+                        {
+                            if let Some(action) =
+                                match_hotkey(&shared.config, btn, current_mods(), true)
+                            {
+                                let _ = shared.sender.send(action);
+                            }
+                        }
+                    }
+                    WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP
+                        if btn != 0 && btn == shared.held_mouse_btn =>
+                    {
+                        shared.held_mouse_btn = 0;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        unsafe { CallNextHookEx(next_hook, n_code, w_param, l_param) }
+    }
+
+    /// 消息泵线程：装钩子 → 发就绪信号 → `PeekMessageW` 循环 → 退出时反注册。
+    /// 钩子必须在带消息循环的线程上安装，低级钩子回调跑在该线程上。
+    pub fn pump_loop(
+        config: HotkeyConfig,
+        sender: Sender<HotkeyAction>,
+        ready: Sender<bool>,
+        stop: Arc<AtomicBool>,
+    ) {
+        let need_kb =
+            !config.is_mouse || (!config.resume_is_mouse && config.resume_virtual_key != 0);
+        let need_ms = config.is_mouse || (config.resume_is_mouse && config.resume_virtual_key != 0);
+        let module = unsafe { GetModuleHandleW(std::ptr::null()) };
+        let mut kb_hook = 0isize;
+        let mut ms_hook = 0isize;
+        if need_kb {
+            kb_hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, keyboard_proc, module, 0) };
+            if kb_hook == 0 {
+                let _ = ready.send(false);
+                return;
+            }
+        }
+        if need_ms {
+            ms_hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, mouse_proc, module, 0) };
+            if ms_hook == 0 {
+                if kb_hook != 0 {
+                    unsafe { UnhookWindowsHookEx(kb_hook) };
+                }
+                let _ = ready.send(false);
+                return;
+            }
+        }
+        {
+            let mut guard = hook_shared().lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(HookShared {
+                config,
+                sender,
+                kb_hook,
+                ms_hook,
+                held_main_vk: 0,
+                held_mouse_btn: 0,
+            });
+        }
+        let _ = ready.send(true);
+        let mut msg = Msg::default();
+        while !stop.load(Ordering::Acquire) {
+            let has = unsafe { PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) };
+            if has != 0 {
+                if msg.message == WM_QUIT {
+                    break;
+                }
+                unsafe {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        // 退出时反注册（任一失败不报错；`Drop` 里还有一道兜底）。
+        let mut guard = hook_shared().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(shared) = guard.take() {
+            if shared.kb_hook != 0 {
+                unsafe { UnhookWindowsHookEx(shared.kb_hook) };
+            }
+            if shared.ms_hook != 0 {
+                unsafe { UnhookWindowsHookEx(shared.ms_hook) };
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
 impl GlobalHotkey {
-    /// 注册全局热键。
+    /// 注册全局热键（装 WH_KEYBOARD_LL / WH_MOUSE_LL 钩子并起消息泵线程）。
     ///
     /// # Errors
-    /// - 配置未启用（`enabled == false`）时返回 `HotkeyNotReady`；
-    /// - M1 尚未安装钩子：配置合法时同样返回 [`InputError::HotkeyNotReady`]，
-    ///   调用方据此得知热键当前不可用，不得静默认为"已注册"。
+    /// - 配置未启用（`enabled == false`）时返回 [`InputError::HotkeyNotReady`]；
+    /// - 已有一个热键实例在跑时返回 [`InputError::HotkeyNotReady`]
+    ///   （低级钩子是进程全局的，不支持两个实例同时注册）；
+    /// - 任一钩子安装失败时返回 [`InputError::HotkeyNotReady`]，已装的钩子已回滚。
     pub fn register(config: HotkeyConfig) -> Result<Self, InputError> {
         if !config.enabled {
             return Err(InputError::HotkeyNotReady);
         }
-        // M2：在此安装 WH_KEYBOARD_LL / WH_MOUSE_LL 钩子并起消息泵线程。
-        let _ = config;
-        Err(InputError::HotkeyNotReady)
+        {
+            let guard = win::hook_shared().lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_some() {
+                return Err(InputError::HotkeyNotReady);
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<HotkeyAction>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<bool>();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_clone = stop.clone();
+        let pump = std::thread::Builder::new()
+            .name("v2-hotkey-pump".to_string())
+            .spawn(move || win::pump_loop(config, tx, ready_tx, stop_clone))
+            .map_err(|_| InputError::HotkeyNotReady)?;
+        let installed = ready_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap_or(false);
+        if !installed {
+            stop.store(true, std::sync::atomic::Ordering::Release);
+            let _ = pump.join();
+            return Err(InputError::HotkeyNotReady);
+        }
+        Ok(Self {
+            config,
+            receiver: rx,
+            state: HotkeyState::new(),
+            stop,
+            pump: Some(pump),
+        })
     }
 
     /// 当前注册的配置。
     #[must_use]
     pub const fn config(&self) -> HotkeyConfig {
         self.config
+    }
+
+    /// 是否处于暂停状态（热键状态机侧）。
+    #[must_use]
+    pub const fn is_paused(&self) -> bool {
+        self.state.is_paused()
+    }
+
+    /// 外部同步入口：GUI 按钮暂停/恢复时调用，让热键状态机与引擎的
+    /// 暂停状态保持一致（与 [`HotkeyState::sync_paused`] 同语义）。
+    pub fn sync_paused(&mut self, paused: bool) {
+        self.state.sync_paused(paused);
+    }
+
+    /// 非阻塞取一个原始热键动作（调用方自己按 [`HotkeyState`] 折算语义）。
+    /// 没有待处理动作时返回 `None`。
+    pub fn try_recv_action(&mut self) -> Option<HotkeyAction> {
+        self.receiver.try_recv().ok()
+    }
+
+    /// 取下一个已折算的热键结果：主热键按当前状态折算为暂停/停止，
+    /// 恢复热键仅暂停中有效（运行中按下无动作，返回 `None`）。
+    /// 宿主每拍调一次，有结果即执行对应动作。
+    pub fn poll_outcome(&mut self) -> Option<HotkeyOutcome> {
+        let action = self.try_recv_action()?;
+        match action {
+            HotkeyAction::PauseStop => Some(match self.state.on_main_press() {
+                MainPressOutcome::Pause => HotkeyOutcome::Pause,
+                MainPressOutcome::Stop => HotkeyOutcome::Stop,
+            }),
+            HotkeyAction::Resume => {
+                if self.state.on_resume_press() {
+                    Some(HotkeyOutcome::Resume)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for GlobalHotkey {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(pump) = self.pump.take() {
+            let _ = pump.join();
+        }
+        // 兜底：泵线程已反注册并清空全局；若泵线程异常退出未清理，这里补拆。
+        let mut guard = win::hook_shared().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(shared) = guard.take() {
+            if shared.kb_hook != 0 {
+                unsafe { win::UnhookWindowsHookEx(shared.kb_hook) };
+            }
+            if shared.ms_hook != 0 {
+                unsafe { win::UnhookWindowsHookEx(shared.ms_hook) };
+            }
+        }
     }
 }
 
@@ -275,6 +821,52 @@ mod tests {
     }
 
     #[test]
+    fn spec_display_matches_csharp_order_and_names() {
+        // 修饰键顺序 Win/Ctrl/Shift/Alt（旧实现是 Win/Ctrl/Alt/Shift）。
+        assert_eq!(
+            HotkeyConfig::spec_display(0x54, 8 | 2 | 4 | 1, false),
+            "Win+Ctrl+Shift+Alt+T"
+        );
+        assert_eq!(HotkeyConfig::spec_display(0x20, 8, false), "Win+空格");
+        assert_eq!(HotkeyConfig::spec_display(0xAB, 0, false), "0xAB");
+        assert_eq!(HotkeyConfig::spec_display(0x70, 0, false), "F1");
+        // 鼠标分支同样先写修饰键（旧实现直接返回键名，丢了修饰键）。
+        assert_eq!(HotkeyConfig::spec_display(1, 2, true), "Ctrl+鼠标左键");
+        assert_eq!(HotkeyConfig::spec_display(0x41, 0, false), "A");
+        assert_eq!(HotkeyConfig::spec_display(0x30, 0, false), "0");
+    }
+
+    #[test]
+    fn from_config_values_rejects_out_of_range_instead_of_wrapping() {
+        // i32→u16 直接 as 会把 0x10054 截成 0x54（T）；这里必须拒绝。
+        assert!(HotkeyConfig::from_config_values(0x10054, false, 2, true, 0, false, 6).is_none());
+        assert!(HotkeyConfig::from_config_values(-1, false, 2, true, 0, false, 6).is_none());
+        assert!(HotkeyConfig::from_config_values(0x54, false, 256, true, 0, false, 6).is_none());
+        let cfg = HotkeyConfig::from_config_values(0x54, false, 2, true, 0x52, false, 6).unwrap();
+        assert_eq!(
+            cfg,
+            HotkeyConfig {
+                resume_virtual_key: 0x52,
+                ..HotkeyConfig::default()
+            }
+        );
+        assert_eq!(cfg.resume_display().as_deref(), Some("Ctrl+Shift+R"));
+    }
+
+    #[test]
+    fn sync_paused_keeps_hotkey_state_consistent_with_gui() {
+        // GUI 按钮暂停后同步：下一次主热键应为 Stop（已暂停），而不是 Pause。
+        let mut st = HotkeyState::new();
+        st.sync_paused(true);
+        assert!(st.is_paused());
+        assert_eq!(st.on_main_press(), MainPressOutcome::Stop);
+        // GUI 按钮恢复后同步：下一次主热键应为 Pause，而不是 Stop。
+        st.sync_paused(false);
+        assert!(!st.is_paused());
+        assert_eq!(st.on_main_press(), MainPressOutcome::Pause);
+    }
+
+    #[test]
     fn state_machine_resume_only_when_paused() {
         let mut st = HotkeyState::new();
         assert!(!st.on_resume_press(), "运行中按恢复热键无动作");
@@ -282,5 +874,78 @@ mod tests {
         assert!(st.on_resume_press());
         assert!(!st.is_paused());
         assert!(!st.on_resume_press(), "恢复后再次按恢复热键无动作");
+    }
+
+    #[test]
+    fn match_hotkey_main_resume_and_mouse() {
+        let cfg = HotkeyConfig::default();
+        // 主热键 Ctrl+T：键码/修饰键/键盘三者全等才命中。
+        assert_eq!(
+            match_hotkey(&cfg, 0x54, modifiers::CTRL, false),
+            Some(HotkeyAction::PauseStop)
+        );
+        assert_eq!(match_hotkey(&cfg, 0x54, 0, false), None);
+        assert_eq!(match_hotkey(&cfg, 0x52, modifiers::CTRL, false), None);
+        // 恢复热键默认未启用。
+        assert_eq!(
+            match_hotkey(&cfg, 0x52, modifiers::CTRL | modifiers::SHIFT, false),
+            None
+        );
+        let cfg = HotkeyConfig {
+            resume_virtual_key: 0x52,
+            ..HotkeyConfig::default()
+        };
+        assert_eq!(
+            match_hotkey(&cfg, 0x52, modifiers::CTRL | modifiers::SHIFT, false),
+            Some(HotkeyAction::Resume)
+        );
+        // 恢复热键在运行中由状态机过滤，这里 match 本身仍命中。
+        // 鼠标主热键：is_mouse 必须一致。
+        let mouse = HotkeyConfig {
+            virtual_key: 1,
+            is_mouse: true,
+            modifiers: 0,
+            ..HotkeyConfig::default()
+        };
+        assert_eq!(
+            match_hotkey(&mouse, 1, 0, true),
+            Some(HotkeyAction::PauseStop)
+        );
+        assert_eq!(match_hotkey(&mouse, 1, 0, false), None);
+        // 未启用时一律不命中。
+        let off = HotkeyConfig {
+            enabled: false,
+            ..HotkeyConfig::default()
+        };
+        assert_eq!(match_hotkey(&off, 0x54, modifiers::CTRL, false), None);
+    }
+
+    #[test]
+    fn key_down_debounce_and_self_heal() {
+        let mut held = 0u16;
+        // 首次按下接受。
+        assert!(should_accept_key_down(0x54, &mut held, |_| true));
+        // 按住不放的自动连发拒绝。
+        assert!(!should_accept_key_down(0x54, &mut held, |_| true));
+        // 丢过 KEYUP：物理已松开则自愈，下一按重新接受。
+        assert!(should_accept_key_down(0x54, &mut held, |_| false));
+        // 修饰键本身永不触发。
+        assert!(!should_accept_key_down(VK_CONTROL, &mut held, |_| true));
+    }
+
+    #[test]
+    fn mouse_down_debounce_and_xbutton_mapping() {
+        let mut held = 0u16;
+        assert!(should_accept_mouse_down(1, &mut held, |_| true));
+        assert!(!should_accept_mouse_down(1, &mut held, |_| true));
+        assert!(should_accept_mouse_down(1, &mut held, |_| false));
+        assert!(!should_accept_mouse_down(0, &mut held, |_| true));
+        assert_eq!(mouse_msg_to_button(WM_LBUTTONDOWN, 0), 1);
+        assert_eq!(mouse_msg_to_button(WM_RBUTTONDOWN, 0), 2);
+        assert_eq!(mouse_msg_to_button(WM_MBUTTONDOWN, 0), 4);
+        assert_eq!(mouse_msg_to_button(WM_XBUTTONDOWN, 1 << 16), 5);
+        assert_eq!(mouse_msg_to_button(WM_XBUTTONDOWN, 2 << 16), 6);
+        assert_eq!(mouse_msg_to_button(WM_XBUTTONDOWN, 0), 0);
+        assert_eq!(mouse_msg_to_button(WM_KEYDOWN, 0), 0);
     }
 }

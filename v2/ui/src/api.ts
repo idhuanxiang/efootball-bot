@@ -32,6 +32,16 @@ export interface BotStatus {
   skipped_matches: number;
   last_action: string | null;
   last_error: string | null;
+  /** 全局热键是否可用（后端新增字段；未落地时为 undefined，不展示提示）。 */
+  hotkey_available?: boolean;
+  /**
+   * 后端已扩展但目前恒为 0 / 空数组（引擎无满级/组别/评分计数，HDR 未接线）：
+   * 界面上 0 按未知显示为 —，不要显示成真实 0。
+   */
+  maxed_count?: number;
+  division?: number;
+  rating?: number;
+  warnings?: string[];
 }
 
 export interface DayStatPoint {
@@ -89,6 +99,10 @@ export interface NetStatus {
   note: string;
   curve: number[];
   recent_matches: MatchSummaryDto[];
+  /** 三通道状态：ok / down / unknown（C 组扩展；老后端缺失时为 undefined）。 */
+  game_channel?: string;
+  github_channel?: string;
+  update_source_channel?: string;
 }
 
 export interface MatchSummaryDto {
@@ -145,7 +159,12 @@ export interface AddTargetInput {
 export interface TimingConfig {
   TapHoldMs?: number;
   TapGapMs?: number;
+  DpadHoldMs?: number;
   OcrIntervalMs?: number;
+  HumanJitterMs?: number;
+  IdleTapMinMs?: number;
+  IdleTapMaxMs?: number;
+  HumanPacingEnabled?: boolean;
   [key: string]: unknown;
 }
 
@@ -161,6 +180,8 @@ export interface HotkeyConfig {
 }
 
 export interface UpdateConfig {
+  Repository?: string;
+  PrimaryBaseUrl?: string;
   CheckOnStartup?: boolean;
   IncludePrerelease?: boolean;
   AutoDownloadInstall?: boolean;
@@ -169,7 +190,145 @@ export interface UpdateConfig {
 
 export interface AppearanceConfig {
   MotionMode?: number;
+  World?: string;
+  Backdrop?: string;
+  GlassTint?: number;
   [key: string]: unknown;
+}
+
+export interface MyLeagueConfig {
+  BuyExpBoost?: boolean;
+  ExpBoostLevel?: string;
+  BuyCoachBoost?: boolean;
+  BuyConditionBoost?: boolean;
+  ConditionLevel?: string;
+  Difficulty?: string;
+  AutoSwapMaxLevel?: boolean;
+  AutoSwapEveryMatches?: number;
+  StopAfterMatches?: number;
+  StopAfterKeyMatches?: number;
+  OnlyKeyMatches?: boolean;
+  SkipNormalMatchDelaySeconds?: number;
+  [key: string]: unknown;
+}
+
+export interface WeeklyConfig {
+  EventLevel?: string;
+  StopAfterMatches?: number;
+  AfterCompleteModule?: string;
+  [key: string]: unknown;
+}
+
+export interface AiLadderConfig {
+  StopAtDivision?: number;
+  StopAfterMatches?: number;
+  StopAtRating?: number;
+  [key: string]: unknown;
+}
+
+export interface StudTrainingConfig {
+  BuyGoalkeeperCount?: number;
+  BuyOutfieldCount?: number;
+  TrainGoalkeepers?: boolean;
+  SkillCardCount?: number;
+  SkillCardAll?: boolean;
+  [key: string]: unknown;
+}
+
+export interface AudioConfig {
+  MuteGame?: boolean;
+  [key: string]: unknown;
+}
+
+export interface BackgroundParkingConfig {
+  Enabled?: boolean;
+  WatchdogIntervalMs?: number;
+  [key: string]: unknown;
+}
+
+export interface VirtualDisplayParkConfig {
+  Enabled?: boolean;
+  DesktopWidth?: number;
+  DesktopHeight?: number;
+  [key: string]: unknown;
+}
+
+export interface ScheduleConfig {
+  Enabled?: boolean;
+  StartTime?: string;
+  EndTime?: string;
+  DailyCapHours?: number;
+  DriftMinutes?: number;
+  RestDayChancePercent?: number;
+  [key: string]: unknown;
+}
+
+export interface PostMatchActivityConfig {
+  AutoAdvanceWeeklyTasks?: boolean;
+  [key: string]: unknown;
+}
+
+export interface NotifyConfig {
+  WebhookUrl?: string;
+  InstanceName?: string;
+  OnStop?: boolean;
+  OnError?: boolean;
+  OnMatchDone?: boolean;
+  OnMaxLevel?: boolean;
+  OnWarnLog?: boolean;
+  OnRunningSummary?: boolean;
+  SummaryIntervalMinutes?: number;
+  DailySendLimit?: number;
+  MergeMinutes?: number;
+  [key: string]: unknown;
+}
+
+export interface FrameDumpConfig {
+  Enabled?: boolean;
+  IntervalMs?: number;
+  [key: string]: unknown;
+}
+
+export interface LearningConfig {
+  CollectSuspicious?: boolean;
+  ThrottleSeconds?: number;
+  MaxFramesPerDay?: number;
+  TeachingEnabled?: boolean;
+  TeachingMode?: string;
+  TeachingTraceName?: string;
+  [key: string]: unknown;
+}
+
+export interface VisionSidecarConfig {
+  Enabled?: boolean;
+  [key: string]: unknown;
+}
+
+export interface UnlimitedOcrConfig {
+  Endpoint?: string;
+  [key: string]: unknown;
+}
+
+export interface OcrPerfConfig {
+  DetLimitSideLength?: number;
+  LineReread?: boolean;
+  [key: string]: unknown;
+}
+
+export interface PadConfig {
+  Backend?: number;
+  [key: string]: unknown;
+}
+
+export interface PadTakeoverConfig {
+  HidePhysicalGamepad?: boolean;
+  [key: string]: unknown;
+}
+
+export interface LogConfigFields {
+  MaxLogFiles?: number;
+  LogRetentionDays?: number;
+  FileLogLevel?: string;
 }
 
 export interface AppConfig {
@@ -180,13 +339,94 @@ export interface AppConfig {
   AutoLaunchGame?: boolean;
   AutoCloseWhenDone?: boolean;
   FileLogEnabled?: boolean;
+  MaxLogFiles?: number;
+  LogRetentionDays?: number;
+  FileLogLevel?: string;
   PreviewIntervalMs?: number;
   ShowRuntimeLog?: boolean;
+  DryRun?: boolean;
   Timing?: TimingConfig;
   Hotkey?: HotkeyConfig;
   Update?: UpdateConfig;
   Appearance?: AppearanceConfig;
+  MyLeague?: MyLeagueConfig;
+  Weekly?: WeeklyConfig;
+  AiLadder?: AiLadderConfig;
+  StudTraining?: StudTrainingConfig;
+  Audio?: AudioConfig;
+  BackgroundParking?: BackgroundParkingConfig;
+  VirtualDisplayPark?: VirtualDisplayParkConfig;
+  Schedule?: ScheduleConfig;
+  PostMatchActivity?: PostMatchActivityConfig;
+  Notify?: NotifyConfig;
+  FrameDump?: FrameDumpConfig;
+  Learning?: LearningConfig;
+  VisionSidecar?: VisionSidecarConfig;
+  UnlimitedOcr?: UnlimitedOcrConfig;
+  OcrPerf?: OcrPerfConfig;
+  Pad?: PadConfig;
+  HidHide?: PadTakeoverConfig;
+  GamePaths?: { IntlSettingsTool?: string; [key: string]: unknown };
   [key: string]: unknown;
+}
+
+/** C 组工具命令的 DTO（snake_case，与 v2/src-tauri/src/tools.rs 1:1）。 */
+export interface OkMessage {
+  ok: boolean;
+  message: string;
+}
+
+export interface Readiness {
+  pad_ok: boolean;
+  capture_ok: boolean;
+  ocr_ok: boolean;
+  game_found: boolean;
+  schedule_summary: string;
+  note: string;
+}
+
+export interface GamePathResult {
+  found: boolean;
+  path: string | null;
+  message: string;
+}
+
+export interface UpdateInfo {
+  available: boolean;
+  current_version: string;
+  latest_version: string;
+  notes: string;
+  is_prerelease: boolean;
+}
+
+export interface Changelog {
+  versions: string[];
+  body: string;
+}
+
+export interface PadBackendStatus {
+  backend: string;
+  proxy_installed: boolean;
+  proxy_path: string | null;
+  message: string;
+}
+
+export interface ManualStopReport {
+  shot_path: string;
+  zip_path: string;
+  message: string;
+}
+
+export interface DiagReport {
+  zip_path: string;
+  file_count: number;
+}
+
+export interface LogFileEntry {
+  name: string;
+  path: string;
+  size: number;
+  created_at: string;
 }
 
 /** 把 invoke 失败翻译成一句人话；调用方直接展示。 */
@@ -244,8 +484,16 @@ export async function getDailyStats(): Promise<DailyStats> {
   return call<DailyStats>("get_daily_stats");
 }
 
+/**
+ * F20：后端返回 null/非对象时不再让调用方拿到 null 去读 cfg.Theme
+ * （旧报错会被误读为别的错），直接抛一句明确的错。
+ */
 export async function getConfig(): Promise<AppConfig> {
-  return call<AppConfig>("get_config");
+  const cfg = await call<AppConfig | null>("get_config");
+  if (cfg === null || cfg === undefined || typeof cfg !== "object") {
+    throw new Error("后端 get_config 未返回有效配置（返回为空）");
+  }
+  return cfg;
 }
 
 export async function setConfig(config: AppConfig): Promise<void> {
@@ -309,4 +557,106 @@ export async function netP2pDisable(): Promise<string> {
 
 export async function netOverlaySetVisible(visible: boolean): Promise<void> {
   return call<void>("net_overlay_set_visible", { visible });
+}
+
+export async function netMeasureCancel(): Promise<void> {
+  return call<void>("net_measure_cancel");
+}
+
+// --- C 组工具命令（E 波 UI 迁移接线） ---------------------------------------
+
+export async function getReadiness(): Promise<Readiness> {
+  return call<Readiness>("get_readiness");
+}
+
+export async function launchGame(): Promise<OkMessage> {
+  return call<OkMessage>("launch_game");
+}
+
+export async function openGameSettings(): Promise<OkMessage> {
+  return call<OkMessage>("open_game_settings");
+}
+
+export async function openGameDir(): Promise<OkMessage> {
+  return call<OkMessage>("open_game_dir");
+}
+
+export async function detectGamePath(): Promise<GamePathResult> {
+  return call<GamePathResult>("detect_game_path");
+}
+
+export async function openPath(path: string, reveal: boolean): Promise<OkMessage> {
+  return call<OkMessage>("open_path", { path, reveal });
+}
+
+export async function openUrl(url: string): Promise<OkMessage> {
+  return call<OkMessage>("open_url", { url });
+}
+
+export async function rescueGameWindow(): Promise<OkMessage> {
+  return call<OkMessage>("rescue_game_window");
+}
+
+export async function fixFullscreen(): Promise<OkMessage> {
+  return call<OkMessage>("fix_fullscreen");
+}
+
+export async function checkUpdate(): Promise<UpdateInfo> {
+  return call<UpdateInfo>("check_update");
+}
+
+export async function getChangelog(version?: string): Promise<Changelog> {
+  return call<Changelog>("get_changelog", { version: version ?? null });
+}
+
+export async function padBackendStatus(): Promise<PadBackendStatus> {
+  return call<PadBackendStatus>("pad_backend_status");
+}
+
+export async function proxyInstall(gameDir?: string): Promise<OkMessage> {
+  return call<OkMessage>("proxy_install", {
+    game_dir: gameDir && gameDir.trim() ? gameDir.trim() : null,
+  });
+}
+
+export async function proxyRemove(): Promise<OkMessage> {
+  return call<OkMessage>("proxy_remove");
+}
+
+export async function notifyTest(
+  webhookUrl: string,
+  instanceName: string,
+): Promise<OkMessage> {
+  return call<OkMessage>("notify_test", {
+    webhook_url: webhookUrl,
+    instance_name: instanceName,
+  });
+}
+
+export async function manualStopReport(note?: string): Promise<ManualStopReport> {
+  return call<ManualStopReport>("manual_stop_report", {
+    note: note && note.trim() ? note.trim() : null,
+  });
+}
+
+export async function generateDiagReport(note?: string): Promise<DiagReport> {
+  return call<DiagReport>("generate_diag_report", {
+    note: note && note.trim() ? note.trim() : null,
+  });
+}
+
+export async function listLogFiles(): Promise<LogFileEntry[]> {
+  return call<LogFileEntry[]>("list_log_files");
+}
+
+export async function readLogFile(path: string, limit?: number): Promise<string[]> {
+  const r = await call<{ lines: string[] }>("read_log_file", {
+    path,
+    limit: limit ?? null,
+  });
+  return r.lines;
+}
+
+export async function deleteLogFile(path: string): Promise<OkMessage> {
+  return call<OkMessage>("delete_log_file", { path });
 }

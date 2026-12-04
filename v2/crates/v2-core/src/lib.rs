@@ -17,6 +17,39 @@ pub fn placeholder() -> &'static str {
     "v2-core placeholder"
 }
 
+/// 解码一份 JSON 文本字节：处理 Windows 记事本默认写出的 BOM（C5）。
+/// - UTF-8 BOM（EF BB BF）：去掉；
+/// - UTF-16 LE/BE BOM（FF FE / FE FF）：转码为 UTF-8 后解析；
+/// - 无 BOM：按 C# `File.ReadAllText` 的行为，非法 UTF-8 字节按替换字符处理。
+///
+/// 不做 BOM 处理时，`serde_json` 遇行首 U+FEFF 报 "expected value"，整个文件
+/// 会被当成损坏（config 改名 `.bad` 跑默认、daily-stats 静默丢全部历史）。
+pub(crate) fn decode_json_bytes(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(rest);
+    }
+    if bytes.len() >= 2 {
+        let le = bytes[0] == 0xFF && bytes[1] == 0xFE;
+        let be = bytes[0] == 0xFE && bytes[1] == 0xFF;
+        if le || be {
+            let units: Vec<u16> = bytes[2..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| {
+                    if le {
+                        u16::from_le_bytes([c[0], c[1]])
+                    } else {
+                        u16::from_be_bytes([c[0], c[1]])
+                    }
+                })
+                .collect();
+            return std::borrow::Cow::Owned(String::from_utf16_lossy(&units));
+        }
+    }
+    String::from_utf8_lossy(bytes)
+}
+
 /// serde 辅助：显式 JSON `null` 按类型的默认值处理。
 ///
 /// 对应 C# `EnsureSectionsNonNull`：配置段为 `null` 时按全新默认段处理，

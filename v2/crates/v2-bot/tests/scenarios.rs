@@ -9,6 +9,7 @@
 //! 实机帧测试需要 ORT 动态库：`ORT_DYLIB_PATH=$HOME/.cache/ort-1.31.0-linux-x64/lib/libonnxruntime.so`。
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use v2_bot::scenarios::ai_ladder::{classify_ai_ladder, parse_division, parse_home_rating};
 use v2_bot::scenarios::stud::{
@@ -19,9 +20,10 @@ use v2_bot::scenarios::weekly::{
     classify_weekly, has_challenge_list_card_numbers, is_activity_completed,
     parse_activity_settings, scan_challenge_cards,
 };
+use v2_bot::scenarios::MenuScreen;
 use v2_bot::scenarios::{
-    all_scenarios, find_module, is_scenario_mode, AiLadderScenario, MyLeagueScenario, StudScenario,
-    WeeklyScenario,
+    all_scenarios, classify_menu, find_module, is_scenario_mode, AiLadderScenario,
+    MyLeagueScenario, StudScenario, WeeklyScenario,
 };
 use v2_bot::{BotAction, Detect, Observation, Scenario, Word};
 use v2_core::AppConfig;
@@ -57,6 +59,7 @@ fn obs(words: Vec<Word>) -> Observation {
         mostly_black: false,
         width: 1280,
         height: 720,
+        ..Default::default()
     }
 }
 
@@ -67,6 +70,7 @@ fn obs_d(words: Vec<Word>, detects: Vec<Detect>) -> Observation {
         mostly_black: false,
         width: 1280,
         height: 720,
+        ..Default::default()
     }
 }
 
@@ -98,6 +102,9 @@ fn pump<S: Scenario>(s: &mut S, o: &Observation, c: &AppConfig, n: usize) -> Bot
 
 #[test]
 fn registry_lists_five_scenarios_in_catalog_order() {
+    // G36：`intlswaptest`（`MyLeagueScenario::swap_test()`）已注册进
+    // `all_scenarios()`；`intlmanualsample` 是工具页，无 Scenario 实现，
+    // 仅在 MODULES 元数据里。
     let ids: Vec<&str> = all_scenarios().iter().map(|s| s.id()).collect();
     assert_eq!(
         ids,
@@ -106,12 +113,15 @@ fn registry_lists_five_scenarios_in_catalog_order() {
             "intlweekly",
             "intlladder",
             "intlstudbuy",
-            "intlstudtrain"
+            "intlstudtrain",
+            "intlswaptest"
         ]
     );
     assert!(is_scenario_mode("intl"));
     assert!(is_scenario_mode("intlstudbuy"));
-    assert!(!is_scenario_mode("intlswaptest"));
+    assert!(is_scenario_mode("intlswaptest"));
+    assert!(find_module("intlmanualsample").is_some());
+    assert!(find_module("intlswaptest").is_some());
     let intl = find_module("intl").expect("intl 应在注册表");
     assert!(intl.handoff_eligible);
     let ladder = find_module("intlladder").expect("intlladder 应在注册表");
@@ -212,8 +222,166 @@ fn my_league_league_home_goes_to_match_after_item_check() {
     let mut c = cfg();
     c.my_league.buy_exp_boost = true;
     c.my_league.exp_boost_level = "4x".to_string();
-    // 面板显示 4x 已满足：先 Wait(300) 复核，再进前往比赛盲归位（左×4 首键）。
+    // G17：面板显示 4x 已满足——首拍 `RsFlick(Left)` 收回面板（C# `EvaluatePanelAsync`），
+    // 次拍 Wait(300) 复核，再进前往比赛盲归位（左×4 首键）。
+    assert_eq!(s.step(&ml_league_home(), &c), BotAction::RsFlickLeft);
     assert_eq!(s.step(&ml_league_home(), &c), BotAction::Wait(300));
+    assert_eq!(s.step(&ml_league_home(), &c), BotAction::DpadLeft);
+}
+
+#[test]
+fn my_league_match_pause_defers_to_match_brain() {
+    // B4：暂停菜单不无条件按 B——回 Nothing 交 MatchBrain；
+    // 只有 MatchBrain 本身回 Back 的那一拍，引擎才置位 `skip_blocked_this_match`。
+    let mut s = MyLeagueScenario::new();
+    let c = cfg();
+    let pause = obs(vec![w("跳过比赛", 0.50, 0.30), w("比赛回放", 0.50, 0.50)]);
+    assert_eq!(s.step(&pause, &c), BotAction::Nothing);
+    assert!(!s.skip_blocked_this_match());
+}
+
+// ---------- G04/G06/G07/G15②/G16（W3-A） ----------
+
+/// 暂停菜单三种子态的词夹具（分类层都判 MatchPause；子态拆分在 MatchBrain）：
+/// 跳过（跳过比赛+比赛回放）、重开（跳过比赛+重新开始）、放弃（跳过比赛+放弃）。
+fn pause_obs(second: &str) -> Observation {
+    obs(vec![w("跳过比赛", 0.50, 0.30), w(second, 0.50, 0.50)])
+}
+
+#[test]
+fn weekly_match_pause_defers_to_match_brain() {
+    // G04：Weekly 的 MatchPause 改回 Nothing（与 MyLeague B4 同款），
+    // 跳过/重开/放弃三子态均走到 MatchBrain 分支。
+    for second in ["比赛回放", "重新开始", "放弃"] {
+        let mut s = WeeklyScenario::new();
+        let c = cfg();
+        let o = pause_obs(second);
+        assert_eq!(classify_menu(&o), MenuScreen::MatchPause);
+        assert_eq!(s.step(&o, &c), BotAction::Nothing, "子态 {second}");
+    }
+}
+
+#[test]
+fn ai_ladder_match_pause_defers_to_match_brain() {
+    // G04：AiLadder 同款。
+    for second in ["比赛回放", "重新开始", "放弃"] {
+        let mut s = AiLadderScenario::new();
+        let c = cfg();
+        let o = pause_obs(second);
+        assert_eq!(classify_menu(&o), MenuScreen::MatchPause);
+        assert_eq!(s.step(&o, &c), BotAction::Nothing, "子态 {second}");
+    }
+}
+
+/// 赛后活动任务页地图夹具：「当前位置」+「下一步」+「总积分」行，
+/// 其上方 0.10 行有一枚纯数字词「3」（剩余可前进 3 步）。
+fn post_match_map_obs() -> Observation {
+    obs(vec![
+        w("当前位置", 0.50, 0.50),
+        w("下一步", 0.50, 0.80),
+        w("总积分", 0.50, 0.40),
+        w("3", 0.20, 0.30),
+    ])
+}
+
+#[test]
+fn weekly_post_match_map_intercepts_before_flow() {
+    // G06：step 开头优先拦截赛后活动任务页——首拍按 Y 回当前位置（1500ms），
+    // 而不是走周活动正常流程。
+    let mut s = WeeklyScenario::new();
+    let mut c = cfg();
+    c.post_match_activity.auto_advance_weekly_tasks = true;
+    assert_eq!(
+        s.step(&post_match_map_obs(), &c),
+        BotAction::WaitAfter(Box::new(BotAction::PressY), 1500)
+    );
+}
+
+#[test]
+fn my_league_post_match_map_intercepts_before_flow() {
+    // G06：MyLeague 同款拦截。
+    let mut s = MyLeagueScenario::new();
+    let mut c = cfg();
+    c.post_match_activity.auto_advance_weekly_tasks = true;
+    assert_eq!(
+        s.step(&post_match_map_obs(), &c),
+        BotAction::WaitAfter(Box::new(BotAction::PressY), 1500)
+    );
+}
+
+#[test]
+fn my_league_home_guide_backs_out_of_other_module_page() {
+    // G07：启动时停在别的模块页（活动列表/挑战清单）→ B 收敛（2400ms），
+    // 不把该页当成「前往比赛」直接开赛。
+    let mut s = MyLeagueScenario::new();
+    let c = cfg();
+    let o = obs(vec![w("活动列表", 0.50, 0.30), w("挑战清单", 0.50, 0.50)]);
+    assert_eq!(
+        s.step(&o, &c),
+        BotAction::WaitAfter(Box::new(BotAction::Back), 2400)
+    );
+    // 共用比赛流程界面（比赛中）立即放行，不 B 踢回主页。
+    let m = obs(vec![w("上半场", 0.20, 0.10), w("进球", 0.50, 0.50)]);
+    assert_eq!(s.step(&m, &c), BotAction::Nothing);
+}
+
+#[test]
+fn weekly_home_guide_backs_out_of_league_page() {
+    // G07：Weekly 启动时停在联赛站位页 → B 收敛。
+    let mut s = WeeklyScenario::new();
+    let c = cfg();
+    let o = obs(vec![w("替补球员", 0.10, 0.50), w("整体实力", 0.85, 0.20)]);
+    assert_eq!(classify_menu(&o), MenuScreen::LeagueSquadPage);
+    assert_eq!(
+        s.step(&o, &c),
+        BotAction::WaitAfter(Box::new(BotAction::Back), 2400)
+    );
+}
+
+#[test]
+fn title_screen_defers_to_engine_grace() {
+    // G16：三场景的 TitleScreen 臂都改回 Nothing，宽限走引擎/共享层
+    // 统一逻辑（`TitleGrace`：3 分钟流程记忆 + 30s/90s 两档）。
+    let title = obs(vec![w("eFootball", 0.50, 0.50), w("PRESS", 0.50, 0.60)]);
+    assert_eq!(classify_menu(&title), MenuScreen::TitleScreen);
+    let c = cfg();
+    assert_eq!(MyLeagueScenario::new().step(&title, &c), BotAction::Nothing);
+    assert_eq!(WeeklyScenario::new().step(&title, &c), BotAction::Nothing);
+    assert_eq!(AiLadderScenario::new().step(&title, &c), BotAction::Nothing);
+}
+
+/// 站位页夹具：满级证据（等级 26/26、能力点 5 未用完）。
+fn squad_maxed_obs() -> Observation {
+    obs(vec![
+        w("替补球员", 0.10, 0.50),
+        w("整体实力", 0.85, 0.20),
+        w("等级", 0.30, 0.35),
+        w("26/26", 0.30, 0.42),
+        w("能力点", 0.70, 0.35),
+        w("5", 0.70, 0.42),
+    ])
+}
+
+#[test]
+fn my_league_swap_test_reads_max_level_then_exits_safely() {
+    // G15②：站位页读到满级证据只记录（`swap_maxed_seen`），仍安全退出（B），
+    // 绝不在阵容页盲导航——完整 11 人巡逻控制器须 Windows 真机帧验证。
+    let mut s = MyLeagueScenario::swap_test();
+    let c = cfg();
+    let o = squad_maxed_obs();
+    assert_eq!(classify_menu(&o), MenuScreen::LeagueSquadPage);
+    assert_eq!(s.step(&o, &c), BotAction::Wait(900));
+    assert_eq!(s.step(&o, &c), BotAction::Back);
+    assert!(s.swap_maxed_seen());
+}
+
+#[test]
+fn my_league_seq_guard_clears_queue_when_screen_changes() {
+    // B8：主菜单导航序列（下×2 左×6 A）只发了首键就切到联赛主页：
+    // 队列清空交回决策，下一拍是前往比赛的左×4 首键，不是残留的下键。
+    let mut s = MyLeagueScenario::new();
+    let c = cfg();
+    assert_eq!(s.step(&ml_main_menu(), &c), BotAction::DpadDown);
     assert_eq!(s.step(&ml_league_home(), &c), BotAction::DpadLeft);
 }
 
@@ -223,7 +391,12 @@ fn my_league_missing_boost_goes_to_points_shop() {
     let mut c = cfg();
     c.my_league.buy_exp_boost = true;
     c.my_league.exp_boost_level = "4x".to_string();
-    // 面板只有 2x：核验不通过 → 先 Wait(1200)，再去兑换积分（导航首键 DpadDown）。
+    // G17：面板只有 2x：核验不通过——首拍 `RsFlick(Left)` 收回面板，
+    // 次拍 Wait(1200)，再去兑换积分（导航首键 DpadDown）。
+    assert_eq!(
+        s.step(&ml_league_home_missing_boost(), &c),
+        BotAction::RsFlickLeft
+    );
     assert_eq!(
         s.step(&ml_league_home_missing_boost(), &c),
         BotAction::Wait(1200)
@@ -235,10 +408,12 @@ fn my_league_missing_boost_goes_to_points_shop() {
 }
 
 #[test]
-fn my_league_key_match_dialog_marks_key_and_confirms() {
+fn my_league_key_match_dialog_marks_key_and_defers_to_match_brain() {
+    // B6：关键比赛弹窗回 Nothing 交 MatchBrain（Up+A 是唯一关法），
+    // 本场景只置位 `next_match_is_key`，不盲按 A。
     let mut s = MyLeagueScenario::new();
     let c = cfg();
-    assert_eq!(s.step(&ml_keymatch_dialog(), &c), BotAction::Confirm);
+    assert_eq!(s.step(&ml_keymatch_dialog(), &c), BotAction::Nothing);
     assert!(s.next_match_is_key());
 }
 
@@ -260,7 +435,7 @@ fn my_league_difficulty_first_visit_blind_selects_then_confirms() {
 fn my_league_difficulty_key_match_respects_game_difficulty() {
     let mut s = MyLeagueScenario::new();
     let c = cfg();
-    assert_eq!(s.step(&ml_keymatch_dialog(), &c), BotAction::Confirm);
+    assert_eq!(s.step(&ml_keymatch_dialog(), &c), BotAction::Nothing);
     assert!(s.next_match_is_key());
     // 关键比赛：尊重游戏内难度，首访不盲改选，直接确认腿第 1 轮纯 A；
     // 第 2 轮仍走改选腿（上×9 首键）。
@@ -300,31 +475,31 @@ fn only_key_matches_normal_match_requests_restart_once() {
     assert!(s.restart_requested());
     assert!(s.take_restart_request());
     assert!(!s.take_restart_request());
-    // 同场再调：已请求，不再重复。
+    // 同场再调：已请求，不再重复；比赛中回 Nothing 交 MatchBrain（B1）。
     assert!(!s.restart_requested());
-    assert_eq!(s.step(&ml_inmatch(), &c), BotAction::IdleTap);
+    assert_eq!(s.step(&ml_inmatch(), &c), BotAction::Nothing);
 }
 
-/// 关键比赛证据（画面含「关键比赛」）否决跳过。
+/// 关键比赛证据（画面含「关键比赛」）否决跳过；比赛中回 Nothing 交 MatchBrain。
 #[test]
 fn only_key_matches_key_evidence_vetoes_skip() {
     let mut s = MyLeagueScenario::new();
     s.set_skip_delay_override_secs(Some(0));
     s.force_in_match_since_secs_ago(70);
     let c = skip_cfg();
-    assert_eq!(s.step(&ml_inmatch_key_evidence(), &c), BotAction::IdleTap);
+    assert_eq!(s.step(&ml_inmatch_key_evidence(), &c), BotAction::Nothing);
     assert!(!s.restart_requested());
 }
 
-/// 上一场已在关键比赛弹窗确认过：本场不跳过。
+/// 上一场已在关键比赛弹窗确认过：本场不跳过；弹窗只置位，不盲按 A。
 #[test]
 fn only_key_matches_known_key_match_never_skips() {
     let mut s = MyLeagueScenario::new();
     let c = skip_cfg();
-    assert_eq!(s.step(&ml_keymatch_dialog(), &c), BotAction::Confirm);
+    assert_eq!(s.step(&ml_keymatch_dialog(), &c), BotAction::Nothing);
     s.set_skip_delay_override_secs(Some(0));
     s.force_in_match_since_secs_ago(70);
-    assert_eq!(s.step(&ml_inmatch(), &c), BotAction::IdleTap);
+    assert_eq!(s.step(&ml_inmatch(), &c), BotAction::Nothing);
     assert!(!s.restart_requested());
 }
 
@@ -333,10 +508,10 @@ fn only_key_matches_known_key_match_never_skips() {
 fn only_key_matches_countdown_not_elapsed_no_restart() {
     let mut s = MyLeagueScenario::new();
     let c = skip_cfg();
-    // 倒计时 60s、只走了 10s：不请求，比赛中 IdleTap。
+    // 倒计时 60s、只走了 10s：不请求，比赛中回 Nothing 交 MatchBrain。
     s.set_skip_delay_override_secs(Some(60));
     s.force_in_match_since_secs_ago(10);
-    assert_eq!(s.step(&ml_inmatch(), &c), BotAction::IdleTap);
+    assert_eq!(s.step(&ml_inmatch(), &c), BotAction::Nothing);
     assert!(!s.restart_requested());
 }
 
@@ -373,9 +548,9 @@ fn only_key_matches_three_failed_restarts_disable_skip() {
         // 起始页只回 Confirm，不排导航键，不污染下一轮。
         assert_eq!(s.step(&ml_match_start(), &c), BotAction::Confirm);
     }
-    // 第 4 场：即使倒计时满也不再请求。
+    // 第 4 场：即使倒计时满也不再请求，比赛中回 Nothing 交 MatchBrain。
     s.force_in_match_since_secs_ago(70);
-    assert_eq!(s.step(&ml_inmatch(), &c), BotAction::IdleTap);
+    assert_eq!(s.step(&ml_inmatch(), &c), BotAction::Nothing);
     assert!(!s.restart_requested());
 }
 
@@ -393,7 +568,7 @@ fn only_key_matches_skip_cap_thirty() {
     }
     assert_eq!(s.skip_count(), 30);
     s.force_in_match_since_secs_ago(70);
-    assert_eq!(s.step(&ml_inmatch(), &c), BotAction::IdleTap);
+    assert_eq!(s.step(&ml_inmatch(), &c), BotAction::Nothing);
     assert!(!s.restart_requested());
 }
 
@@ -578,10 +753,37 @@ fn weekly_handoff_after_all_four_slots_done() {
     }
     // 4 槽全刷完：再进列表触发完成 → Handoff（先 B）。
     assert_eq!(s.step(&wk_events_list(), &c), BotAction::Back);
-    // 到主菜单后交出接力目标 intl 并停机。
+    // 到主菜单后交出接力目标 intl；B2：交接力时不置停机（停机信号会盖掉接力）。
     assert_eq!(s.step(&wk_main_menu(), &c), BotAction::Nothing);
     assert_eq!(s.take_handoff().as_deref(), Some("intl"));
-    assert!(s.should_stop());
+    assert!(!s.should_stop());
+}
+
+#[test]
+fn weekly_handoff_blocked_exits_anyway_after_eight_backs() {
+    // 退出受阻也照样交班（C# `HandleHandoffAsync` 同款）：Handoff 阶段
+    // 在非中性页连 Back 8 次仍回不去，第 9 拍置强制交班，下一拍交出目标；
+    // 全程不在未知落点盲按 A。
+    let mut s = WeeklyScenario::new();
+    let mut c = cfg();
+    c.weekly.after_complete_module = "intl".to_string();
+    for slot in 0..4 {
+        let n = 8 + slot as usize;
+        assert_eq!(pump(&mut s, &wk_events_list(), &c, n), BotAction::Confirm);
+        assert_eq!(s.step(&wk_intro(), &c), BotAction::Confirm);
+        assert_eq!(s.step(&wk_team_effort_home(true), &c), BotAction::Wait(600));
+        assert_eq!(s.step(&wk_team_effort_home(true), &c), BotAction::Back);
+        assert_eq!(s.step(&wk_events_list(), &c), BotAction::Wait(800));
+    }
+    assert_eq!(s.step(&wk_events_list(), &c), BotAction::Back);
+    let unknown = obs(vec![w("加载中", 0.50, 0.50), w("请稍候", 0.50, 0.60)]);
+    for _ in 0..8 {
+        assert_eq!(s.step(&unknown, &c), BotAction::Back);
+    }
+    assert_eq!(s.step(&unknown, &c), BotAction::Nothing);
+    assert_eq!(s.step(&unknown, &c), BotAction::Nothing);
+    assert_eq!(s.take_handoff().as_deref(), Some("intl"));
+    assert!(!s.should_stop());
 }
 
 #[test]
@@ -957,6 +1159,43 @@ fn stud_read_skill_result_name() {
     );
 }
 
+/// 熔断按墙钟计（B11）：90 秒无实质进展即中止（旧 tick 口径要 225 轮、
+/// 且排空拍不计，比 C# 松 2~5 倍）。
+#[test]
+fn stud_fuse_no_progress_after_90s_aborts() {
+    let mut s = StudScenario::buy();
+    let c = cfg();
+    assert_eq!(s.step(&st_main_menu(), &c), BotAction::DpadDown);
+    s.fast_forward_clock(Duration::from_secs(91));
+    assert_eq!(s.step(&st_main_menu(), &c), BotAction::Nothing);
+    assert_eq!(s.aborted_reason(), Some("流程长时间无进展"));
+    assert!(s.should_stop());
+}
+
+/// 熔断按墙钟计（B11）：流程总时长 1500 秒即中止，优先于无进展熔断。
+#[test]
+fn stud_fuse_total_duration_after_1500s_aborts() {
+    let mut s = StudScenario::buy();
+    let c = cfg();
+    assert_eq!(s.step(&st_main_menu(), &c), BotAction::DpadDown);
+    s.fast_forward_clock(Duration::from_secs(1501));
+    assert_eq!(s.step(&st_main_menu(), &c), BotAction::Nothing);
+    assert_eq!(s.aborted_reason(), Some("流程轮数超限"));
+    assert!(s.should_stop());
+}
+
+#[test]
+fn classify_menu_title_screen_matches_match_brain_on_watermark_frame() {
+    // 疑似项 1：水印页（eFootball + 实况足球）旧 classify_menu 判标题页，
+    // MatchBrain 判水印页——场景会按 X，MatchBrain 会等，两边打架。
+    // 门槛对齐（纯 ASCII、1~5 词、含 footbal）后场景侧不再判标题页
+    //（MenuScreen 无水印变体，场景侧为 Unknown，两边均不再按键）。
+    use v2_bot::match_brain::{MatchBrain, PageKind};
+    let frame = obs(vec![w("eFootball", 0.50, 0.50), w("实况足球", 0.50, 0.60)]);
+    assert_ne!(classify_menu(&frame), MenuScreen::TitleScreen);
+    assert_eq!(MatchBrain::new().classify(&frame), PageKind::Watermark);
+}
+
 /// 购买全链（默认配置：门将 0、非门将 1）：
 ///
 /// 主菜单（合约槽位 2：下×4 左×6 右×2 A）→ 合约主页（普通球员槽位 1：
@@ -1169,8 +1408,12 @@ fn ensure_ort_dylib() {
 fn frame_observation(root: &Path, rel: &str) -> Observation {
     ensure_ort_dylib();
     let models = root.join("src/EfootballBot/models");
-    let mut vision =
-        v2_vision::Vision::from_models_dir(&models, v2_vision::default_ep()).expect("模型加载失败");
+    let mut vision = v2_vision::Vision::from_models_dir(
+        &models,
+        v2_vision::default_ep(),
+        v2_vision::VisionOptions::default(),
+    )
+    .expect("模型加载失败");
     let path = root.join("tests/EfootballBot.Tests/TestData").join(rel);
     let (bgra, w, h) = v2_vision::load_image_bgra(&path).expect("图片读取失败");
     let img = v2_vision::Bgra {
@@ -1187,19 +1430,21 @@ fn frame_observation(root: &Path, rel: &str) -> Observation {
         mostly_black: false,
         width: w,
         height: h,
+        ..Default::default()
     }
 }
 
 #[test]
-fn real_frame_keymatch_dialog_confirms_and_marks_key() {
+fn real_frame_keymatch_dialog_marks_key_and_defers_to_match_brain() {
     // keymatch_dialog.png 的 v2 OCR 把「关键比赛」读成繁体「关键比賽」，
     // 简体谓词命中不了（见下方 teameffort 的同类问题）；keymatch_p2.png
     // 的 OCR 读简体正常，C# 的关键比赛弹窗断言用它对照。
+    // B6：弹窗只置位 `next_match_is_key`，回 Nothing 交 MatchBrain（Up+A）。
     let root = repo_root();
     let frame = frame_observation(&root, "keymatch_p2.png");
     let mut s = MyLeagueScenario::new();
     let c = cfg();
-    assert_eq!(s.step(&frame, &c), BotAction::Confirm);
+    assert_eq!(s.step(&frame, &c), BotAction::Nothing);
     assert!(s.next_match_is_key());
 }
 
@@ -1220,8 +1465,8 @@ fn real_frame_inmatch_user_idle() {
     let frame = frame_observation(&root, "inmatch_user_1.png");
     let mut s = MyLeagueScenario::new();
     let c = cfg();
-    // 未开 OnlyKeyMatches：比赛中只做 IdleTap。
-    assert_eq!(s.step(&frame, &c), BotAction::IdleTap);
+    // 未开 OnlyKeyMatches：比赛中回 Nothing 交 MatchBrain（B1；它真在踢时自会 IdleTap）。
+    assert_eq!(s.step(&frame, &c), BotAction::Nothing);
 }
 
 #[test]
@@ -1299,19 +1544,18 @@ fn real_frame_weekly_match_history_and_advice_panel_classify() {
 
 #[test]
 fn real_frame_weekly_team_effort_home_ocr_traditional_gap() {
-    // 已知缺口（见汇报）：v2 OCR 把该帧的「前往比赛」读成繁体「前往比賽」，
-    // 且主页标题是英文 Team Effort，简体谓词命中不了 → classify 为 None，
-    // Flow 按比赛页扫格处理（首拍等 500ms）。C# 用 RapidOCR 读简体正常。
-    // 修复方向：感知层做繁简归一，或 OCR 换简体字典；不在本移植里改。
+    // G02 已修复：v2 OCR 把该帧的「前往比赛」读成繁体「前往比賽」，
+    // 繁简归一后 classify 认出 TeamEffortHome（此前为 None，首拍等 500ms）。
     let root = repo_root();
     let frame = frame_observation(&root, "weekly/weekly_teameffort_home.png");
     assert_eq!(
         classify_weekly(&frame),
-        v2_bot::scenarios::weekly::WkScreen::None
+        v2_bot::scenarios::weekly::WkScreen::TeamEffortHome
     );
     let mut s = WeeklyScenario::new();
     let c = cfg();
-    assert_eq!(s.step(&frame, &c), BotAction::Wait(500));
+    let a = s.step(&frame, &c);
+    assert_ne!(a, BotAction::Wait(500));
 }
 
 #[test]
