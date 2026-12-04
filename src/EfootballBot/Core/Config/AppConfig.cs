@@ -744,6 +744,9 @@ public sealed class AppConfig
     /// 旧值 Windows(1)=已删除的 Windows 内置 OCR，读取后按 SimdPaddle 处理。下次启动挂机生效。</summary>
     public OcrEngineKind OcrEngine { get; set; } = OcrEngineKind.SimdPaddle;
 
+    /// <summary>PP-OCRv6 模型档位：Tiny（默认，快）/ Small（精度保险）。下次开始挂机生效。</summary>
+    public OcrModelTier OcrTier { get; set; } = OcrModelTier.Tiny;
+
     /// <summary>Unlimited-OCR 外部服务配置（仅 OcrEngine=UnlimitedOcr 时使用）。</summary>
     public UnlimitedOcrConfig UnlimitedOcr { get; set; } = new();
     public bool AutoLaunchGame { get; set; }

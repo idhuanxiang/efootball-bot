@@ -270,6 +270,9 @@ public partial class MainWindow
         TxtUnlimitedOcrEndpoint.Text = _cfg.UnlimitedOcr.Endpoint;
         PnlUnlimitedOcr.Visibility = CmbOcrEngine.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
 
+        // OCR 模型档位（0=tiny 默认 / 1=small 精度保险）
+        CmbOcrTier.SelectedIndex = _cfg.OcrTier == OcrModelTier.Small ? 1 : 0;
+
         // 手柄后端（进程内代理 / ViGEmBus）：由外层 LoadConfigToUi 的 _loadingConfig 统一屏蔽
         LoadPadBackendUi();
         if (_currentNav == EfootballBot.Shell.NavMode.Game)
@@ -510,6 +513,9 @@ public partial class MainWindow
         };
         string endpoint = TxtUnlimitedOcrEndpoint.Text.Trim();
         if (endpoint.Length > 0) _cfg.UnlimitedOcr.Endpoint = endpoint;
+
+        // OCR 模型档位（tiny=0 默认 / small=1 精度保险；下次开始挂机生效）
+        _cfg.OcrTier = CmbOcrTier.SelectedIndex == 1 ? OcrModelTier.Small : OcrModelTier.Tiny;
 
         // 全权接管（下次开始挂机生效；停止挂机自动恢复真实手柄）
         _cfg.HidHide.HidePhysicalGamepad = ChkPadTakeover.IsChecked == true;

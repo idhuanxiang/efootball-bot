@@ -115,10 +115,10 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- PP-OCRv6-small 多语言识别模型（简繁英日，约 35MB）。
+    <!-- PP-OCRv6 tiny + small 多语言识别模型（简繁英日）：tiny ≈6MB（默认档），small ≈31MB（精度保险）。
          默认：单文件发布时随 IncludeAllContentForSelfExtract 内嵌进 exe（一个文件拷走就能用）。
          瘦身发布可选：dotnet publish ... -p:ExternalModels=true → models 不再进 exe，
-         首次开始挂机时从 R2 下载模型包（约 30MB，GitHub Release 资产兜底，见 ModelPack）。
+         首次开始挂机时从 R2 下载模型包（GitHub Release 资产兜底，见 ModelPack）。
          默认/当前 CI 发版不传该开关，模型内嵌（离线可用）；离线用户仍可从历史 Release
          下载 ppocr-v6.zip 解压到 exe 旁。 -->
     <Content Include="models\**\*.*">

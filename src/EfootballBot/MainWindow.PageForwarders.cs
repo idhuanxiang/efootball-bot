@@ -121,6 +121,7 @@ public partial class MainWindow
     private CheckBox ChkVisionSidecar => SettingsPanel.ChkVisionSidecar;
     private TextBlock TxtVisionSidecarState => SettingsPanel.TxtVisionSidecarState;
     private ComboBox CmbOcrEngine => SettingsPanel.CmbOcrEngine;
+    private ComboBox CmbOcrTier => SettingsPanel.CmbOcrTier;
     private FrameworkElement PnlUnlimitedOcr => SettingsPanel.PnlUnlimitedOcr;
     private TextBox TxtUnlimitedOcrEndpoint => SettingsPanel.TxtUnlimitedOcrEndpoint;
     private ComboBox CmbOcrInterval => SettingsPanel.CmbOcrInterval;

@@ -556,12 +556,12 @@ public static class OcrText
 /// <summary>OCR 识别后端。</summary>
 public enum OcrEngineKind
 {
-    /// <summary>RapidOCR PP-OCRv6-small（ONNX Runtime CPU）：本地离线深度学习，单模型通吃简繁英日。</summary>
+    /// <summary>RapidOCR PP-OCRv6（tiny/small，ONNX Runtime CPU）：本地离线深度学习，单模型通吃简繁英日。</summary>
     RapidV6,
     /// <summary>【已删除引擎，仅为旧配置编号兼容保留】3.3.0.1 起 Windows 内置 OCR 已移除，
     /// 读取到该值一律按 <see cref="SimdPaddle"/> 处理（其碎词/误识质量不达挂机判定线）。</summary>
     Windows = 1,
-    /// <summary>SimdPaddleOCR（纯托管推理，Apache-2.0，默认引擎）：与 RapidV6 共用 models/v6 模型文件，
+    /// <summary>SimdPaddleOCR（纯托管推理，Apache-2.0，默认引擎）：与 RapidV6 共用 models/v6 与 v6_tiny 模型文件，
     /// 零原生依赖。加载失败自动回退 RapidV6。</summary>
     SimdPaddle = 2,
     /// <summary>Unlimited-OCR（百度 2026 文档解析 VLM，MIT）：官方仅提供 torch/vLLM/SGLang 部署，
@@ -572,6 +572,44 @@ public enum OcrEngineKind
     /// <summary>Rust sidecar（vision-svc）内的 ONNX Runtime 推理：帧经共享内存送过去，
     /// 与 SimdPaddle 共用同一套 models/v6 权重。不可用时自动回退 SimdPaddle。</summary>
     Sidecar = 4,
+}
+
+/// <summary>PP-OCRv6 模型档位：Tiny 更快、Small 更稳；输出契约与判定逻辑完全一致。</summary>
+public enum OcrModelTier
+{
+    /// <summary>PP-OCRv6-tiny（默认）：det ≈1.8MB + rec ≈4.5MB，字典 6904 字。</summary>
+    Tiny = 0,
+    /// <summary>PP-OCRv6-small：det ≈9.9MB + rec ≈21.2MB，字典 18708 字。</summary>
+    Small = 1,
+}
+
+/// <summary>PP-OCRv6 模型文件定位：Tiny 缺失时回退 Small，保证升级后仍能启动。</summary>
+internal static class OcrModelPaths
+{
+    public static bool TinyAvailable =>
+        Find("v6_tiny", "PP-OCRv6_det_tiny.onnx") is not null &&
+        Find("v6_tiny", "PP-OCRv6_rec_tiny.onnx") is not null &&
+        Find("v6_tiny", "ppocrv6_tiny_dict.txt") is not null;
+
+    public static (string Det, string Rec, string Keys) Resolve(OcrModelTier tier)
+    {
+        if (tier == OcrModelTier.Tiny && TinyAvailable)
+            return (Find("v6_tiny", "PP-OCRv6_det_tiny.onnx")!,
+                    Find("v6_tiny", "PP-OCRv6_rec_tiny.onnx")!,
+                    Find("v6_tiny", "ppocrv6_tiny_dict.txt")!);
+
+        return (Find("v6", "PP-OCRv6_det_small.onnx") ?? throw Missing("models/v6/PP-OCRv6_det_small.onnx"),
+                Find("v6", "PP-OCRv6_rec_small.onnx") ?? throw Missing("models/v6/PP-OCRv6_rec_small.onnx"),
+                Find("v6", "ppocrv6_small_dict.txt") ?? throw Missing("models/v6/ppocrv6_small_dict.txt"));
+    }
+
+    public static string DisplayName(OcrModelTier tier) => tier == OcrModelTier.Tiny ? "tiny" : "small";
+
+    private static string? Find(string dir, string file)
+        => EfootballBot.Core.System.AppPaths.FindBundledFile("models", dir, file);
+
+    private static InvalidOperationException Missing(string rel) => new(
+        "PP-OCRv6 模型文件缺失：" + rel + "。请重新下载完整版程序（models 目录需与 exe 同级）。");
 }
 
 /// <summary>OCR 后端统一契约：输入一帧 BGRA，输出归一化坐标词块。</summary>
@@ -609,15 +647,24 @@ public sealed class OcrRecognizer : IDisposable
     /// 词块坐标按归一化输出，降采样不影响 0~1 坐标契约。</param>
     /// <param name="preferInt8">true = small 识别模型优先加载 int8 量化版（缺失自动回退 fp32）。</param>
     /// <param name="tuning">难读文本调优（美术字/碎词化）。null = <see cref="OcrTuning.Off"/>，历史行为不变。</param>
+    /// <param name="sidecar">Rust vision-svc 配置（仅 OcrEngine=Sidecar 时使用）。</param>
+    /// <param name="tier">PP-OCRv6 模型档位：Tiny（默认，快）/ Small（精度保险）。</param>
     public OcrRecognizer(OcrEngineKind engine, string? preferredTag = null,
         int downscaleLongSide = DefaultDownscaleLongSide, bool preferInt8 = true,
         EfootballBot.Core.Config.UnlimitedOcrConfig? unlimitedOcr = null, OcrTuning? tuning = null,
-        EfootballBot.Core.Config.VisionSidecarConfig? sidecar = null)
+        EfootballBot.Core.Config.VisionSidecarConfig? sidecar = null,
+        OcrModelTier tier = OcrModelTier.Small)
     {
         EngineKind = engine;
         _downscaleLongSide = downscaleLongSide;
         _preferInt8 = preferInt8;
         _tuning = tuning ?? OcrTuning.Off;
+        _tier = tier;
+        if (tier == OcrModelTier.Tiny && !OcrModelPaths.TinyAvailable)
+        {
+            _tier = OcrModelTier.Small;
+            FallbackNote = "Tiny 模型缺失，已回退 Small";
+        }
         _wantsSidecar = engine == OcrEngineKind.Sidecar;
         _sidecarCfg = sidecar;
         switch (engine)
@@ -630,15 +677,15 @@ public sealed class OcrRecognizer : IDisposable
                 catch (Exception ex)
                 {
                     // 外部服务随时可能没起：绝不因试验引擎断了挂机
-                    FallbackNote = $"Unlimited-OCR 加载失败已回退 SimdPaddle：{ex.Message}";
+                    NoteFallback($"Unlimited-OCR 加载失败已回退 SimdPaddle：{ex.Message}");
                     try
                     {
-                        _backend = new SimdPaddleOcrBackend(_tuning);
+                        _backend = new SimdPaddleOcrBackend(_tuning, _tier);
                     }
                     catch (Exception ex2)
                     {
                         FallbackNote += $"；SimdPaddle 亦失败，回退 RapidV6：{ex2.Message}";
-                        _backend = new RapidV6OcrBackend(preferInt8);
+                        _backend = new RapidV6OcrBackend(preferInt8, _tier);
                     }
                 }
                 break;
@@ -650,16 +697,16 @@ public sealed class OcrRecognizer : IDisposable
                 catch (Exception ex)
                 {
                     // sidecar 没构建/没启动：绝不因为试验引擎断了挂机
-                    FallbackNote = $"vision-svc 后端加载失败已回退 SimdPaddle：{ex.Message}";
+                    NoteFallback($"vision-svc 后端加载失败已回退 SimdPaddle：{ex.Message}");
                     _sidecarRetryAt = DateTime.UtcNow.AddMinutes(5);
                     try
                     {
-                        _backend = new SimdPaddleOcrBackend(_tuning);
+                        _backend = new SimdPaddleOcrBackend(_tuning, _tier);
                     }
                     catch (Exception ex2)
                     {
                         FallbackNote += $"；SimdPaddle 亦失败，回退 RapidV6：{ex2.Message}";
-                        _backend = new RapidV6OcrBackend(preferInt8);
+                        _backend = new RapidV6OcrBackend(preferInt8, _tier);
                     }
                 }
                 break;
@@ -667,20 +714,38 @@ public sealed class OcrRecognizer : IDisposable
             case OcrEngineKind.Windows: // 旧配置迁移：Windows 引擎已删除，一律落 SimdPaddle
                 try
                 {
-                    _backend = new SimdPaddleOcrBackend(_tuning);
+                    _backend = new SimdPaddleOcrBackend(_tuning, _tier);
                 }
                 catch (Exception ex)
                 {
-                    // 纯托管引擎也可能因模型图形态不兼容失败：绝不因试验引擎断了挂机
-                    FallbackNote = $"SimdPaddle 加载失败已回退 RapidV6：{ex.Message}";
-                    _backend = new RapidV6OcrBackend(preferInt8);
+                    // 纯托管引擎也可能因模型图形态不兼容失败：先降档，再退备用引擎，绝不中断挂机
+                    NoteFallback($"SimdPaddle 加载失败：{ex.Message}");
+                    if (_tier == OcrModelTier.Tiny)
+                    {
+                        _tier = OcrModelTier.Small;
+                        try
+                        {
+                            _backend = new SimdPaddleOcrBackend(_tuning, _tier);
+                            NoteFallback("已降档 Small 重试成功");
+                            break;
+                        }
+                        catch (Exception ex2)
+                        {
+                            NoteFallback($"Small 亦失败：{ex2.Message}");
+                        }
+                    }
+                    _backend = new RapidV6OcrBackend(preferInt8, _tier);
+                    NoteFallback("已回退 RapidV6");
                 }
                 break;
             default:
-                _backend = new RapidV6OcrBackend(preferInt8);
+                _backend = new RapidV6OcrBackend(preferInt8, _tier);
                 break;
         }
     }
+
+    private void NoteFallback(string msg)
+        => FallbackNote = string.IsNullOrEmpty(FallbackNote) ? msg : FallbackNote + "；" + msg;
 
     /// <summary>降采样上限默认值（1080p 长边）。</summary>
     public const int DefaultDownscaleLongSide = 1920;
@@ -688,6 +753,7 @@ public sealed class OcrRecognizer : IDisposable
     private readonly int _downscaleLongSide;
     private readonly bool _preferInt8;
     private readonly OcrTuning _tuning;
+    private OcrModelTier _tier;
     private readonly bool _wantsSidecar;
     private readonly EfootballBot.Core.Config.VisionSidecarConfig? _sidecarCfg;
     private DateTime _sidecarRetryAt;
@@ -759,14 +825,14 @@ public sealed class OcrRecognizer : IDisposable
         try { _backend.Dispose(); } catch { }
         try
         {
-            _backend = new SimdPaddleOcrBackend(_tuning);
+            _backend = new SimdPaddleOcrBackend(_tuning, _tier);
             EngineKind = OcrEngineKind.SimdPaddle;
             FallbackNote = $"vision-svc 运行时异常已回退 SimdPaddle：{ex.Message}";
             _sidecarRetryAt = DateTime.UtcNow.AddMinutes(5);
         }
         catch (Exception ex2)
         {
-            _backend = new RapidV6OcrBackend(_preferInt8);
+            _backend = new RapidV6OcrBackend(_preferInt8, _tier);
             EngineKind = OcrEngineKind.RapidV6;
             FallbackNote = $"vision-svc 运行时异常且 SimdPaddle 失败，已回退 RapidV6：{ex.Message}；{ex2.Message}";
         }
@@ -854,7 +920,7 @@ public sealed class OcrRecognizer : IDisposable
 /// </summary>
 internal sealed class RapidV6OcrBackend : IOcrBackend
 {
-    public const string LabelText = "PP-OCRv6-small";
+    public const string LabelText = "PP-OCRv6";
 
     private readonly RapidOcrNet.RapidOcr _ocr;
     private readonly RapidOcrOptions _options;
@@ -863,23 +929,20 @@ internal sealed class RapidV6OcrBackend : IOcrBackend
 
     /// <param name="preferInt8">true = 优先加载 models/v6/int8 下的 int8 量化模型（CPU 推理约 2-4x）；
     /// int8 文件缺失或加载失败（损坏/ORT 不兼容）时自动回退 fp32，绝不因量化模型问题而启动失败。</param>
-    public RapidV6OcrBackend(bool preferInt8 = true)
+    /// <param name="tier">模型档位：Tiny 更快；Small 更稳。int8 量化仅对 Small 生效。</param>
+    public RapidV6OcrBackend(bool preferInt8 = true, OcrModelTier tier = OcrModelTier.Small)
     {
         // 单文件发布时模型在临时解压目录；普通发布在 exe 同级 models，FindBundledFile 两种都兼容
-        var fp32Det = EfootballBot.Core.System.AppPaths.FindBundledFile("models", "v6", "PP-OCRv6_det_small.onnx")
-            ?? throw ModelMissing("models/v6/PP-OCRv6_det_small.onnx");
+        var (fp32Det, fp32Rec, keysPath) = OcrModelPaths.Resolve(tier);
         var clsPath = EfootballBot.Core.System.AppPaths.FindBundledFile("models", "v5", "ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx")
             ?? throw ModelMissing("models/v5/ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx");
 
         // int8 降级阶梯：识别模型动态量化精度无损（实测文本逐字一致）优先启用；
         // 检测模型静态量化对 DBNet 概率图敏感（MinMax 校准实测大面积漏检），
         // det int8 只有在通过全量 RealFrame 回归后才随包发布。逐级尝试，全败落 fp32。
-        var fp32Rec = EfootballBot.Core.System.AppPaths.FindBundledFile("models", "v6", "PP-OCRv6_rec_small.onnx")
-            ?? throw ModelMissing("models/v6/PP-OCRv6_rec_small.onnx");
-        var keysPath = EfootballBot.Core.System.AppPaths.FindBundledFile("models", "v6", "ppocrv6_small_dict.txt")
-            ?? throw ModelMissing("models/v6/ppocrv6_small_dict.txt");
-        var recInt8 = preferInt8 ? EfootballBot.Core.System.AppPaths.FindBundledFile("models", "v6", "int8", "PP-OCRv6_rec_small_int8.onnx") : null;
-        var detInt8 = preferInt8 ? EfootballBot.Core.System.AppPaths.FindBundledFile("models", "v6", "int8", "PP-OCRv6_det_small_int8.onnx") : null;
+        bool useInt8 = preferInt8 && tier == OcrModelTier.Small;
+        var recInt8 = useInt8 ? EfootballBot.Core.System.AppPaths.FindBundledFile("models", "v6", "int8", "PP-OCRv6_rec_small_int8.onnx") : null;
+        var detInt8 = useInt8 ? EfootballBot.Core.System.AppPaths.FindBundledFile("models", "v6", "int8", "PP-OCRv6_det_small_int8.onnx") : null;
         static string Grade(string? d, string? r) =>
             d is null && r is null ? "" : $"（{(d is not null ? "det" : "")}{(d is not null && r is not null ? "+" : "")}{(r is not null ? "rec" : "")} int8）";
 
@@ -919,7 +982,7 @@ internal sealed class RapidV6OcrBackend : IOcrBackend
                 $"最后一次失败：{_lastCreateError}");
         }
         _ocr = loaded;
-        Label = LabelText + int8Grade;
+        Label = $"{LabelText}-{OcrModelPaths.DisplayName(tier)}" + int8Grade;
 
         // PPOCRv6 预处理（短边自适应 736、不加白边）；游戏界面文字不会倒置，跳过 180° 分类
         _options = RapidOcrOptions.PPOCRv6 with { DoAngle = false };
@@ -1002,14 +1065,9 @@ internal sealed class SimdPaddleOcrBackend : IOcrBackend
 
     public string Label { get; }
 
-    public SimdPaddleOcrBackend(OcrTuning? tuning = null)
+    public SimdPaddleOcrBackend(OcrTuning? tuning = null, OcrModelTier tier = OcrModelTier.Small)
     {
-        string det = EfootballBot.Core.System.AppPaths.FindBundledFile("models", "v6", "PP-OCRv6_det_small.onnx")
-            ?? throw ModelFileMissing("models/v6/PP-OCRv6_det_small.onnx");
-        string rec = EfootballBot.Core.System.AppPaths.FindBundledFile("models", "v6", "PP-OCRv6_rec_small.onnx")
-            ?? throw ModelFileMissing("models/v6/PP-OCRv6_rec_small.onnx");
-        string keys = EfootballBot.Core.System.AppPaths.FindBundledFile("models", "v6", "ppocrv6_small_dict.txt")
-            ?? throw ModelFileMissing("models/v6/ppocrv6_small_dict.txt");
+        var (det, rec, keys) = OcrModelPaths.Resolve(tier);
         string cls = EfootballBot.Core.System.AppPaths.FindBundledFile("models", "v5", "ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx")
             ?? throw ModelFileMissing("models/v5/ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx");
 
@@ -1034,7 +1092,7 @@ internal sealed class SimdPaddleOcrBackend : IOcrBackend
             Classifier = new() { Backend = Sdcb.SimdPaddleOCR.OcrBackend.Cpu },
             Recognizer = new() { Backend = Sdcb.SimdPaddleOCR.OcrBackend.Cpu },
         });
-        Label = "PP-OCRv6-small（SimdPaddle）";
+        Label = $"PP-OCRv6-{OcrModelPaths.DisplayName(tier)}（SimdPaddle）";
     }
 
     private static InvalidOperationException ModelFileMissing(string rel) => new(

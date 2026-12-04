@@ -8,6 +8,7 @@ using EfootballBot.Core.Config;
 using EfootballBot.Core.Input;
 using EfootballBot.Core.Logging;
 using EfootballBot.Core.UI;
+using EfootballBot.Core.Vision;
 using EfootballBot.Views;
 
 // ===========================================================================
@@ -218,6 +219,9 @@ public partial class MainWindow
             yield return new("Rust 侧车捕获", OnOff(_cfg.VisionSidecar.Enabled), OnOff(def.VisionSidecar.Enabled), () => _cfg.VisionSidecar.Enabled = def.VisionSidecar.Enabled);
         if (_cfg.OcrEngine != def.OcrEngine)
             yield return new("OCR 识别引擎", _cfg.OcrEngine.ToString(), def.OcrEngine.ToString(), () => _cfg.OcrEngine = def.OcrEngine);
+        if (_cfg.OcrTier != def.OcrTier)
+            yield return new("OCR 识别档", _cfg.OcrTier == OcrModelTier.Small ? "small" : "tiny",
+                def.OcrTier == OcrModelTier.Small ? "small" : "tiny", () => _cfg.OcrTier = def.OcrTier);
         if (_cfg.Appearance.MotionMode != def.Appearance.MotionMode)
             yield return new("页面切换动效", MotionModeName(_cfg.Appearance.MotionMode), MotionModeName(def.Appearance.MotionMode), () => _cfg.Appearance.MotionMode = def.Appearance.MotionMode);
         if (_cfg.Hotkey.Enabled != def.Hotkey.Enabled)

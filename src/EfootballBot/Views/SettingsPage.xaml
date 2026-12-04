@@ -353,7 +353,7 @@
                                 <ComboBox x:Name="CmbOcrEngine" x:FieldModifier="internal" HorizontalAlignment="Left" Width="280" SelectedIndex="0"
                                           SelectionChanged="On_CmbOcrEngine_SelectionChanged">
                                     <ComboBoxItem Content="SimdPaddle（推荐，默认）"/>
-                                    <ComboBoxItem Content="RapidOCR Small（备用）"/>
+                                    <ComboBoxItem Content="RapidOCR（备用）"/>
                                     <ComboBoxItem Content="Unlimited-OCR（外部服务，慢）"/>
                                     <ComboBoxItem Content="Rust sidecar（vision-svc，实验：更快但弱字）"/>
                                 </ComboBox>
@@ -373,11 +373,31 @@
                                     <RowDefinition Height="Auto"/>
                                 </Grid.RowDefinitions>
                                 <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
-                                <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="前两项共用随程序自带的"/><Run Text="离线 PP-OCRv6 Small 模型"/><Run Text="，不联网、不装第三方软件"/></TextBlock>
+                                <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="前两项共用随程序自带的"/><Run Text="离线 PP-OCRv6 模型（档位见下方）"/><Run Text="，不联网、不装第三方软件"/></TextBlock>
                                 <Ellipse Grid.Row="1" Style="{StaticResource BulletDot}"/>
                                 <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="SimdPaddle"/><Run Text=" 更快更稳（真机 1085ms/帧 vs 1764ms），异常时自动回落 RapidOCR"/></TextBlock>
                                 <Ellipse Grid.Row="2" Style="{StaticResource BulletDot}"/>
                                 <TextBlock Grid.Row="2" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="Unlimited-OCR 是外部"/><Run Text=" VLM 服务"/><Run Text="（需自行部署 vLLM/SGLang），秒级~数十秒/帧，仅作精度参照；服务不可达自动回落 SimdPaddle"/></TextBlock>
+                            </Grid>
+                            <views:SettingRow Label="OCR 识别档" Margin="0,8,0,0">
+                                <ComboBox x:Name="CmbOcrTier" x:FieldModifier="internal" HorizontalAlignment="Left" Width="280" SelectedIndex="0">
+                                    <ComboBoxItem Content="tiny（默认，快 2.5 倍）"/>
+                                    <ComboBoxItem Content="small（精度保险档）"/>
+                                </ComboBox>
+                            </views:SettingRow>
+                            <Grid Margin="0,6,0,4" MaxWidth="680" HorizontalAlignment="Left">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                                <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
+                                <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="tiny 与 small 都是 PP-OCRv6，只是模型尺寸不同；tiny 单帧约 96ms、small 约 241ms，判定逻辑完全不变"/></TextBlock>
+                                <Ellipse Grid.Row="1" Style="{StaticResource BulletDot}"/>
+                                <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="侧栏会显示每轮分段耗时（取帧/OCR/YOLO/动作），改完可直接对比"/></TextBlock>
                             </Grid>
                             <views:SettingRow Label="OCR 识别频率" Margin="0,8,0,0">
                                 <ComboBox x:Name="CmbOcrInterval" x:FieldModifier="internal" Width="116" SelectedIndex="1">
