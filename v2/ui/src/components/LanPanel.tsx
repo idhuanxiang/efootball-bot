@@ -25,9 +25,15 @@ import { GhostButton, Muted, NumberField, Toggle } from "./ui";
 export function LanPanel({
   monitor,
   onPatch,
+  onSaveBeforeStart,
 }: {
   monitor?: MonitorConfig;
   onPatch: (fn: (m: MonitorConfig) => MonitorConfig) => void;
+  /**
+   * T2：启动前先保存草稿（由 SettingsPage 传入；未改动时直接放行）。
+   * 返回 false（保存失败）时不启动。
+   */
+  onSaveBeforeStart?: () => Promise<boolean>;
 }) {
   const [status, setStatus] = useState<LanStatus | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
@@ -63,6 +69,15 @@ export function LanPanel({
     setBusy(true);
     setMsg(null);
     try {
+      // T2：草稿 dirty 先保存再启动——后端 lanStart 读的是落盘配置，
+      // 刚拨开的 LAN 开关不保存会被“LAN 监控未启用”打回。
+      if (onSaveBeforeStart) {
+        const saved = await onSaveBeforeStart();
+        if (!saved) {
+          setMsg("保存设置失败，未启动 LAN 监控");
+          return;
+        }
+      }
       const url = await lanStart();
       setMsg(`LAN 监控已启动：${url}`);
       await load();

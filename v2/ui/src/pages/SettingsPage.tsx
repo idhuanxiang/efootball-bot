@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
   friendlyInvokeError,
@@ -601,8 +601,8 @@ export default function SettingsPage({
     });
   }, []);
 
-  const save = useCallback(async () => {
-    if (!draft) return;
+  const save = useCallback(async (): Promise<boolean> => {
+    if (!draft) return false;
     setSaving(true);
     setSaveMsg(null);
     // 主题与减弱动态是本地状态，保存时同步写入配置（与 C# 回写 PageTransition 镜像同理）。
@@ -617,12 +617,27 @@ export default function SettingsPage({
       setDraft(toSave);
       setSnapshot(structuredClone(toSave));
       setSaveMsg("已保存");
+      return true;
     } catch (err) {
       setSaveMsg(`保存失败：${friendlyInvokeError(err)}`);
+      return false;
     } finally {
       setSaving(false);
     }
   }, [draft, theme, motionMode]);
+
+  // T2：LAN 启动前若草稿 dirty，先保存再启动（否则后端读落盘旧值，
+  // 刚拨开的开关会被“LAN 监控未启用”打回）。未改动时直接放行。
+  const saveIfDirty = useCallback(async (): Promise<boolean> => {
+    if (!draft || !snapshot) return false;
+    if (JSON.stringify(draft) === JSON.stringify(snapshot)) return true;
+    return save();
+  }, [draft, snapshot, save]);
+
+  // rows 用 useMemo([]) 只建一次，闭包里不能直接抓 saveIfDirty（会是
+  // 首渲染的旧版本，draft/snapshot 还是 null）——用 ref 始终指最新版。
+  const saveIfDirtyRef = useRef(saveIfDirty);
+  saveIfDirtyRef.current = saveIfDirty;
 
   const isDirty = useCallback(
     (row: RowDef): boolean => {
@@ -1593,6 +1608,7 @@ export default function SettingsPage({
                 c.Monitor = fn({ ...(c.Monitor ?? {}) });
               })
             }
+            onSaveBeforeStart={() => saveIfDirtyRef.current()}
           />
         ),
       },

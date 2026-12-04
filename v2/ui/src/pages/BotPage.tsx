@@ -29,6 +29,7 @@ import { formatLastAction } from "../actionLabels";
 import { ModuleIcon } from "../components/ModuleIcon";
 import { PreMatch } from "../components/PreMatch";
 import { PreviewPanel } from "../components/PreviewPanel";
+import { AnnotationQueue } from "../components/AnnotationQueue";
 import {
   HotkeyChip,
   LadderRunSettings,
@@ -595,13 +596,28 @@ export default function BotPage({
   const meta = effectiveModuleId ? MODULE_META[effectiveModuleId] : null;
 
   // D9：首次启动先弹确认（5 秒倒计时），确认后记“首次已读”，之后直接启动。
+  // T1：开始前草稿 dirty（草稿 ≠ 最近一次落盘快照），先自动 set_config
+  // 再 bot_start——否则后台读的是落盘旧配置，刚拨的开关（如“只打关键比赛”）
+  // 会被静默丢掉；保存失败则不启动（saveConfigNow 已显示错误并重读磁盘）。
+  const doStart = async () => {
+    if (!selectedModule) return;
+    if (
+      config &&
+      savedRef.current !== null &&
+      JSON.stringify(config) !== savedRef.current
+    ) {
+      const ok = await saveConfigNow(config);
+      if (!ok) return;
+      setConfigMsg("设置有未保存的改动，已自动保存，开始挂机");
+    }
+    markTransition("starting");
+    void run("start", () => botStart(selectedModule.id), "启动");
+  };
+
   const requestStart = () => {
     if (!selectedModule) return;
     if (firstTime) setShowConfirm(true);
-    else {
-      markTransition("starting");
-      void run("start", () => botStart(selectedModule.id), "启动");
-    }
+    else void doStart();
   };
 
   const confirmStart = () => {
@@ -612,10 +628,7 @@ export default function BotPage({
     } catch {
       /* 本地记忆写失败不影响本次启动 */
     }
-    if (selectedModule) {
-      markTransition("starting");
-      void run("start", () => botStart(selectedModule.id), "启动");
-    }
+    void doStart();
   };
 
   const onSwitch = async () => {
@@ -1286,6 +1299,11 @@ export default function BotPage({
             </div>
             <div className="mt-3 flex flex-col gap-4">
               {(railTab === "all" || railTab === "preview") && previewBlock}
+              {/* B3：标注队列挂在预览正下方（与原版同页流程一致），抓帧提示
+                  “去下方标注队列确认”至此字面为真。 */}
+              {(railTab === "all" || railTab === "preview") && (
+                <AnnotationQueue />
+              )}
               {railTab === "all" || railTab === "stats" ? (
                 <div>
                   <div className="mb-2 text-sm font-semibold">统计</div>

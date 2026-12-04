@@ -83,7 +83,13 @@ export const PreviewPanel = memo(function PreviewPanel({
   const onGrab = () => {
     if (!frame) return;
     enqueueFrame(frame, "预览面板手动抓帧");
-    setGrabMsg("已抓帧入队，去下方标注队列确认");
+    // B3：主窗口的标注队列就挂在预览下方，提示字面为真；独立预览窗口
+    // 是另一个 webview、没有队列，帧只留在本窗口的内存队列里，诚实说明。
+    setGrabMsg(
+      standalone
+        ? "已抓帧入队（独立预览窗口无标注队列，帧只保留在本窗口）"
+        : "已抓帧入队，去下方标注队列确认",
+    );
     window.setTimeout(() => setGrabMsg(null), 4000);
   };
 
