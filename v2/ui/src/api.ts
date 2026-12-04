@@ -22,6 +22,14 @@ export interface BotModule {
   handoff_eligible: boolean;
 }
 
+export interface MatchRecord {
+  match_id: string;
+  scenario: string;
+  started_at: string;
+  duration_secs: number;
+  key_match: boolean;
+}
+
 export interface BotStatus {
   running: boolean;
   paused: boolean;
@@ -32,6 +40,10 @@ export interface BotStatus {
   skipped_matches: number;
   last_action: string | null;
   last_error: string | null;
+  /** 当前对局 id（对局进行中才有；`null` = 不在比赛中）。 */
+  match_id?: string | null;
+  /** 最近对局（上限 20，新的在前）。 */
+  recent_matches?: MatchRecord[];
   /** 全局热键是否可用（后端新增字段；未落地时为 undefined，不展示提示）。 */
   hotkey_available?: boolean;
   /**

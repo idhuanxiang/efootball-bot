@@ -456,6 +456,17 @@ pub(crate) fn base64_encode(bytes: &[u8]) -> String {
 // 对前端的 DTO（字段名 snake_case，与前端 api.ts 的约定一字不差）
 // ---------------------------------------------------------------------------
 
+/// 一场已结束的对局（G-match_id：`bot_status.recent_matches` 与
+/// `data/matches.jsonl` 共用同一结构；`started_at` 为 RFC3339）。
+#[derive(Debug, Clone, Serialize)]
+pub struct MatchRecord {
+    pub match_id: String,
+    pub scenario: String,
+    pub started_at: String,
+    pub duration_secs: u64,
+    pub key_match: bool,
+}
+
 /// 挂机状态（`bot_status` / `bot_start` / `bot_stop` 等的返回值）。
 #[derive(Debug, Clone, Serialize)]
 pub struct BotStatus {
@@ -468,6 +479,10 @@ pub struct BotStatus {
     pub skipped_matches: u32,
     pub last_action: Option<String>,
     pub last_error: Option<String>,
+    /// 当前对局 id（对局进行中才有；`None` = 不在比赛中）。
+    pub match_id: Option<String>,
+    /// 最近对局（上限 20，新的在前；G-match_id）。
+    pub recent_matches: Vec<MatchRecord>,
     /// 全局热键（默认 Ctrl+T）是否已注册；注册失败时为 false，
     /// 前端据此显示“热键不可用，请用界面按钮暂停/停止”提示芯片。
     pub hotkey_available: bool,
@@ -565,6 +580,8 @@ fn status_snapshot(state: &Arc<Mutex<HostState>>) -> BotStatus {
         skipped_matches: st.skipped_matches,
         last_action: st.last_action.clone(),
         last_error: st.last_error.clone(),
+        match_id: st.current_match_id.clone(),
+        recent_matches: st.recent_matches.iter().cloned().collect(),
         hotkey_available: st.hotkey_available,
         maxed_count: st.maxed_count,
         division: st.division,
@@ -1000,7 +1017,8 @@ pub struct LogEntry {
     /// 本次挂机会话（场景 id，如 `my_league`；生命周期事件用它关联）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
-    /// 关联的场次 id（引擎侧暂无场次 id，目前恒为 `None`，留给后续接线）。
+    /// 关联的场次 id（G-match_id：对局期间日志默认带当前 `match_id`；
+    /// 调用方显式传了则以调用方为准）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub match_id: Option<String>,
     pub message: String,
@@ -1033,6 +1051,10 @@ pub(crate) struct HostState {
     maxed_count: u32,
     division: i32,
     rating: i32,
+    /// G-match_id：当前对局 id（worker 每拍从引擎写回；无对局为 `None`）。
+    current_match_id: Option<String>,
+    /// G-match_id：最近对局（上限 20，新的在前；关场时追加）。
+    recent_matches: VecDeque<MatchRecord>,
     /// N2：正在启动中（check→spawn 未完成）。`start` 在同一把锁内
     /// 置起它，第二次并发 `start` 看到它就直接返回当前状态，不会起
     /// 第二个 worker 线程。
@@ -1079,6 +1101,8 @@ impl Default for HostState {
             maxed_count: 0,
             division: 0,
             rating: 0,
+            current_match_id: None,
+            recent_matches: VecDeque::new(),
             starting: false,
             hotkey_available: false,
             #[cfg(target_os = "windows")]
@@ -1117,6 +1141,9 @@ impl HostState {
     /// 未填的 `Option` 字段不出现在 JSON 里，旧前端按原来三个字段消费即可。
     fn push_log_full(&mut self, level: &str, fields: LogFields<'_>, message: impl Into<String>) {
         let message = message.into();
+        // G-match_id：调用方没填 match_id 时，默认取当前对局 id——
+        // 对局期间的日志全带 match_id；对局外为 None。
+        let match_id = fields.match_id.or_else(|| self.current_match_id.clone());
         self.logs.push_back(LogEntry {
             ts: Local::now().to_rfc3339(),
             level: level.to_string(),
@@ -1124,7 +1151,7 @@ impl HostState {
             kind: fields.kind.map(str::to_string),
             action: fields.action.map(str::to_string),
             session_id: fields.session_id,
-            match_id: fields.match_id,
+            match_id,
             message: message.clone(),
         });
         while self.logs.len() > LOG_CAP {
@@ -4059,6 +4086,75 @@ fn is_game_foreground(hwnd: isize) -> bool {
     fg.0 as isize == hwnd
 }
 
+/// G-match_id：排出引擎刚可信关场的对局记录 → 最近对局（上限 20，
+/// 新的在前）+ `data/matches.jsonl` 归档 + 对局结束日志行（带 match_id）。
+/// 无记录时什么都不做；归档失败只记 warn，不中断循环。
+#[cfg(target_os = "windows")]
+fn apply_finished_match(
+    engine: &Arc<Mutex<Option<BotEngine>>>,
+    state: &Arc<Mutex<HostState>>,
+    data_dir: &Path,
+) {
+    let Some(finished) = lock(engine).as_mut().and_then(|e| e.take_finished_match()) else {
+        return;
+    };
+    let record = MatchRecord {
+        match_id: finished.match_id.clone(),
+        scenario: finished.scenario.clone(),
+        started_at: chrono::DateTime::<Local>::from(finished.started_at).to_rfc3339(),
+        duration_secs: finished.duration_secs,
+        key_match: finished.key_match,
+    };
+    if let Ok(line) = serde_json::to_string(&record) {
+        use std::io::Write as _;
+        let path = data_dir.join("matches.jsonl");
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                let _ = writeln!(f, "{line}");
+            }
+            Err(e) => {
+                lock(state).push_log("warn", format!("对局归档失败（{}）：{e}", path.display()));
+            }
+        }
+    }
+    let scenario = if record.scenario.is_empty() {
+        "未知场景"
+    } else {
+        record.scenario.as_str()
+    };
+    let kind = if record.key_match {
+        "关键场"
+    } else {
+        "普通场"
+    };
+    // 先拼好日志行再移交 record（`scenario` 借了 `record.scenario`）。
+    let message = format!(
+        "对局结束：{}（{}，{}分{:02}秒，{}）",
+        finished.match_id,
+        scenario,
+        finished.duration_secs / 60,
+        finished.duration_secs % 60,
+        kind
+    );
+    let mut st = lock(state);
+    st.recent_matches.push_front(record);
+    while st.recent_matches.len() > 20 {
+        st.recent_matches.pop_back();
+    }
+    st.push_log_full(
+        "info",
+        LogFields {
+            match_id: Some(finished.match_id.clone()),
+            ..Default::default()
+        },
+        message,
+    );
+}
+
 /// G32：每拍的手柄提交失败处理（C# 提交失败分支 `:929` 的宿主侧）。
 ///
 /// 信号源：ViGEm 每拍取走的提交失败计数（已折叠成一拍一次事件）；
@@ -4299,6 +4395,8 @@ fn worker_loop_windows_tick(
                     // O1：数值版组别（见降级循环同处注释）。
                     e.division_number(),
                     e.rating(),
+                    // G-match_id：当前对局 id（无对局为 `None`）。
+                    e.current_match_id().map(str::to_string),
                 );
                 let park_restore = e.take_park_restore_request();
                 let dump = e.take_failure_dump_request();
@@ -4331,6 +4429,7 @@ fn worker_loop_windows_tick(
                 st.active_scenario = counters.5.clone();
                 st.division = counters.6 as i32; // O1: counters.6 已是数值版组别
                 st.rating = counters.7 as i32;
+                st.current_match_id = counters.8;
                 st.engine_stopped = stopped;
                 apply_side_channel(&mut st, &outcome);
             }
@@ -4434,6 +4533,8 @@ fn worker_loop_windows_tick(
                 if handle_pad_rebuild(engine, state, pad, tick, now) {
                     break StopReason::EngineStop;
                 }
+                // G-match_id：排出刚关场的对局记录（最近对局 + 归档 + 结束日志）。
+                apply_finished_match(engine, state, &tick.data_dir);
                 // G11：场景请求重启 → 在 worker 循环内执行重启编排。
                 if restart_requested {
                     let (ok, _) = do_restart_game(engine, state, tick, stop);

@@ -163,6 +163,33 @@ pub struct SideChannelOutcome {
     /// 场景子流程攒下的日志行（G15② 巡逻逐人日志等，宿主按 `info` 记环）。
     pub logs: Vec<String>,
 }
+/// 一场已结束的对局记录（G-match_id：可信关场时排出，宿主归档 +
+/// 最近对局；超时关场不产生记录）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedMatch {
+    /// 对局 id（`M{YYYYMMDD}-{HHMMSS}-{seq:03}`，开赛时生成）。
+    pub match_id: String,
+    /// 关场时的活跃场景 id（无场景为空串）。
+    pub scenario: String,
+    /// 开赛时刻（墙钟）。
+    pub started_at: SystemTime,
+    /// 关场时刻（墙钟）。
+    pub ended_at: SystemTime,
+    /// 对局时长（秒，单调时钟算）。
+    pub duration_secs: u64,
+    /// 是否关键场（关场前见过关键比赛信号）。
+    pub key_match: bool,
+}
+
+/// 对局 id 生成（纯函数，可单测）：`M{YYYYMMDD}-{HHMMSS}-{seq:03}`，
+/// `seq` 为本进程第几场（单调递增，不随 `reset_session` 回绕，
+/// 防同秒重开撞 id）。
+#[must_use]
+pub fn format_match_id(now: SystemTime, seq: u32) -> String {
+    let dt: chrono::DateTime<chrono::Local> = now.into();
+    format!("M{}-{:03}", dt.format("%Y%m%d-%H%M%S"), seq)
+}
+
 /// `apply_hot_config` 的结果：`applied` = 已热更新的段；`needs_restart` =
 /// 改了但要下次重启才生效的段（手柄后端 / 捕获后端 / OCR 引擎 / 热键 /
 /// DryRun 变更）。
@@ -229,6 +256,14 @@ pub struct BotEngine {
     match_need_menu_since: Option<Instant>,
     /// 上次关场时间（90s 重开冷却用）。
     match_last_end_at: Option<Instant>,
+    /// G-match_id：当前对局 id（开赛时生成，关场时清掉；无对局为 `None`）。
+    current_match_id: Option<String>,
+    /// G-match_id：当前对局开赛时刻（墙钟，归档用）。
+    match_started_at_wall: Option<SystemTime>,
+    /// G-match_id：刚可信关场的对局记录（宿主 `take_finished_match` 取走）。
+    finished_match: Option<FinishedMatch>,
+    /// G-match_id：本进程开赛序号（单调递增，不随 `reset_session` 回绕）。
+    match_seq: u32,
     /// 拟人节奏抖动器（G18：对数正态抖动 + 小概率犹豫停顿）。
     pacer: HumanPacer,
     /// 作息调度器（G13：`ScheduleConfig` 的纯逻辑执行点；默认未启用）。
@@ -326,6 +361,10 @@ impl BotEngine {
             match_need_menu: false,
             match_need_menu_since: None,
             match_last_end_at: None,
+            current_match_id: None,
+            match_started_at_wall: None,
+            finished_match: None,
+            match_seq: 0,
             pacer: HumanPacer::with_system_seed(),
             scheduler,
             title_grace: TitleGrace::new(),
@@ -873,6 +912,9 @@ impl BotEngine {
     }
 
     /// 清掉比赛会话的全部状态（复位/切场景时调）。
+    /// G-match_id：进行中的对局 id 随会话丢弃（未关场，无记录）；
+    /// 已关场待取走的 `finished_match` 不清（宿主每拍取走，窗口 <1 拍，
+    /// 切场景同拍关场也不丢）。
     fn reset_match_session(&mut self) {
         self.match_active = false;
         self.match_started_at = None;
@@ -881,6 +923,19 @@ impl BotEngine {
         self.match_need_menu = false;
         self.match_need_menu_since = None;
         self.match_last_end_at = None;
+        self.current_match_id = None;
+        self.match_started_at_wall = None;
+    }
+
+    /// 当前对局 id（无对局为 `None`；宿主每拍写回 `BotStatus` 与日志默认）。
+    #[must_use]
+    pub fn current_match_id(&self) -> Option<&str> {
+        self.current_match_id.as_deref()
+    }
+
+    /// 取走刚可信关场的对局记录（宿主归档 + 最近对局；无记录为 `None`）。
+    pub fn take_finished_match(&mut self) -> Option<FinishedMatch> {
+        self.finished_match.take()
     }
 
     /// 每轮观察一次当前界面，维护比赛会话（C# `MatchSessionTracker.Observe`
@@ -932,6 +987,11 @@ impl BotEngine {
                 }
                 self.match_active = true;
                 self.match_started_at = Some(now);
+                // G-match_id：确认开赛即生成对局 id（贯穿本场日志/统计/
+                // 最近对局，关场归档）。
+                self.match_seq += 1;
+                self.current_match_id = Some(format_match_id(SystemTime::now(), self.match_seq));
+                self.match_started_at_wall = Some(SystemTime::now());
                 if let Some(i) = self.active {
                     self.scenarios[i].on_match_started();
                 }
@@ -959,14 +1019,35 @@ impl BotEngine {
         }
         let trusted = match_over || back_to_menus;
         let was_key = self.match_saw_key;
+        // G-match_id：关场前先快照开赛信息（超时关场也清 id，但不产生记录）。
+        let closing_id = self.current_match_id.clone();
+        let closing_started_wall = self.match_started_at_wall;
+        let closing_started = self.match_started_at;
         self.match_active = false;
         self.match_need_menu = true;
         self.match_need_menu_since = Some(now);
         self.match_last_end_at = Some(now);
         self.match_started_at = None;
         self.match_saw_key = false;
+        self.current_match_id = None;
+        self.match_started_at_wall = None;
         if !trusted {
             return;
+        }
+        if let (Some(id), Some(started_wall), Some(started)) =
+            (closing_id, closing_started_wall, closing_started)
+        {
+            self.finished_match = Some(FinishedMatch {
+                match_id: id,
+                scenario: self
+                    .active
+                    .map(|i| self.scenarios[i].id().to_string())
+                    .unwrap_or_default(),
+                started_at: started_wall,
+                ended_at: SystemTime::now(),
+                duration_secs: now.duration_since(started).as_secs(),
+                key_match: was_key,
+            });
         }
         self.note_match_done(was_key);
         if let Some(i) = self.active {
@@ -1813,6 +1894,80 @@ mod tests {
         assert!(!engine.perf_trace_due(), "60s 内第二条应拦下");
         engine.perf_last_log_at = Some(Instant::now() - Duration::from_secs(61));
         assert!(engine.perf_trace_due(), "60s 后应再次放行");
+    }
+
+    /// G-match_id：id 格式 `M{YYYYMMDD}-{HHMMSS}-{seq:03}`。
+    #[test]
+    fn format_match_id_shape() {
+        let id = format_match_id(
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_765_000_000),
+            7,
+        );
+        assert!(id.starts_with('M'), "id 应以 M 开头：{id}");
+        assert!(id.ends_with("-007"), "seq 应为 3 位：{id}");
+        assert_eq!(
+            id.len(),
+            "M20261205-123045-007".len(),
+            "id 长度应固定：{id}"
+        );
+    }
+
+    fn empty_obs() -> Observation {
+        Observation {
+            ..Default::default()
+        }
+    }
+
+    /// G-match_id：开赛生成 id → FullTime 可信关场排出记录（含 id/时长/关键场），
+    /// 取走后不再重复排出。
+    #[test]
+    fn match_id_spans_a_trusted_match() {
+        let mut engine = test_engine();
+        let obs = empty_obs();
+        engine.observe_match_session(PageKind::InMatch, &obs);
+        let id = engine
+            .current_match_id()
+            .expect("开赛应生成 match_id")
+            .to_string();
+        assert!(id.starts_with('M'));
+        // 关键场证据：本场见过关键比赛文案。
+        engine.observe_match_session(PageKind::KeyMatchDialog, &obs);
+        engine.force_match_started_secs_ago(300);
+        engine.observe_match_session(PageKind::FullTime, &obs);
+        assert_eq!(engine.current_match_id(), None, "关场应清掉当前 id");
+        let done = engine
+            .take_finished_match()
+            .expect("可信关场应排出 FinishedMatch");
+        assert_eq!(done.match_id, id);
+        assert!(done.key_match, "见过关键比赛证据应记关键场");
+        assert!(
+            done.duration_secs >= 300,
+            "时长应按开赛时刻算：{}",
+            done.duration_secs
+        );
+        assert_eq!(engine.take_finished_match(), None, "取走后不应重复排出");
+        // 下一场 seq 递增，id 不同（先复位清掉 90s 重开冷却与须见菜单门，
+        // 否则同一拍内重开会被门挡住——门本身是既有行为）。
+        engine.reset_match_session();
+        engine.observe_match_session(PageKind::InMatch, &obs);
+        let id2 = engine.current_match_id().expect("第二场应有新 id");
+        assert_ne!(id2, id, "两场 id 不应相同");
+        assert!(id2.ends_with("-002"), "第二场 seq 应为 002：{id2}");
+    }
+
+    /// G-match_id：超时关场（5 分钟无比赛特征）不清场次也不产生记录，但 id 清掉。
+    #[test]
+    fn match_id_timeout_closes_without_record() {
+        let mut engine = test_engine();
+        let obs = empty_obs();
+        engine.observe_match_session(PageKind::InMatch, &obs);
+        assert!(engine.current_match_id().is_some());
+        engine.force_match_started_secs_ago(600);
+        // 5 分钟无比赛特征：任意非比赛页即超时收尾。
+        engine.observe_match_session(PageKind::Unknown, &obs);
+        assert_eq!(engine.current_match_id(), None);
+        assert_eq!(engine.take_finished_match(), None, "超时关场不应产生记录");
+        assert_eq!(engine.matches_done(), 0, "超时关场不计场次");
     }
 
     /// 分段行格式：复验 3 的三条采样应原样落进同一行。
