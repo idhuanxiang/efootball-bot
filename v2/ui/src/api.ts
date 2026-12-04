@@ -527,6 +527,10 @@ export interface UpdateInfo {
   download_url: string;
   size: number | null;
   expected_sha256: string | null;
+  /** B7：FastGithub 加速是否已应用（hosts 标记段非空即 true）。 */
+  accelerated: boolean;
+  /** B7：已加速的域名数（未加速时为 0）。 */
+  accelerated_domains: number;
 }
 
 export interface UpdateProgress {

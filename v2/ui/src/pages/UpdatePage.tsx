@@ -179,7 +179,9 @@ export default function UpdatePage({
           当前版本 {info?.current_version ?? "2.0.0"} · 仓库 {repo}
         </Muted>
         <p className="mt-2 text-sm" style={{ color: "var(--text-secondary)" }}>
-          更新从 GitHub Releases 下载；下载通道：主源 → 加速镜像 → GitHub，自动选路 + SHA256 完整性校验。检查失败时会显示失败原因，不会谎报“已是最新”。
+          更新检查：R2 主源 → GitHub 兜底，SHA256 完整性校验。GitHub
+          请求走系统 hosts 解析，应用访问加速后即走加速 IP；未应用时直连，下方如实标注。
+          检查失败时会显示失败原因，不会谎报“已是最新”。
         </p>
         {upd ? (
           <div className="mt-4 flex flex-col gap-2">
@@ -246,6 +248,12 @@ export default function UpdatePage({
                   {info.notes}
                 </span>
               ) : null}
+              {/* B7：加速状态以 fastgithub_status（hosts 标记段）为准，不假装加速。 */}
+              <span className="mt-2 block text-xs" style={{ color: "var(--text-muted)" }}>
+                {info.accelerated
+                  ? `GitHub 加速：已加速（${info.accelerated_domains} 个域名，hosts 已写加速 IP；GitHub 请求走加速通道）`
+                  : "GitHub 加速：未加速（直连；去「工具 > 访问加速」应用后，GitHub 请求走加速 IP）"}
+              </span>
             </span>
           ) : (
             <span style={{ color: "var(--text-muted)" }}>正在检查更新…</span>

@@ -88,6 +88,13 @@ pub struct UpdateInfo {
     pub size: Option<u64>,
     /// 清单里的 SHA256（R2 清单才有；缺失时 `apply_update` 拒绝安装）。
     pub expected_sha256: Option<String>,
+    /// FastGithub 加速是否已应用（B7）：hosts 标记段非空即 true——
+    /// GitHub API/下载请求走 OS 解析 = 加速后 IP；为空则直连。
+    /// 只是“hosts 已写加速 IP”的事实标注，不是测速保证；
+    /// 加速只影响 github 相关域名，R2 主源不受影响。
+    pub accelerated: bool,
+    /// 已加速的域名数（`accelerated` 为 true 时为标记段域名数，否则 0）。
+    pub accelerated_domains: usize,
 }
 
 /// 更新日志（`get_changelog`）。
@@ -1405,11 +1412,22 @@ pub async fn check_update(app: AppHandle) -> Result<UpdateInfo, String> {
     .map_err(|e| format!("更新检查任务异常终止：{e}"))?
 }
 
+/// FastGithub 加速状态（B7）：读 hosts 标记段——非空即已应用加速，
+/// GitHub API/下载请求走 OS 解析 = 加速后 IP；为空则直连。
+/// 只标注事实，不测速、不保证加速效果；R2 主源不受 hosts 影响。
+fn fastgithub_accelerated() -> (bool, usize) {
+    let st = crate::fastgithub::status();
+    (!st.is_empty(), st.len())
+}
+
 fn check_update_inner(host: &BotHost) -> Result<UpdateInfo, String> {
     let cfg = host.load_config();
     let current = current_version();
     let base = update_base(&cfg);
     let repo = update_repo(&cfg);
+    // B7：加速状态以 `fastgithub_status`（hosts 标记段）为准，检查开始时
+    // 取一次快照，随本次检查结果一起返回（三个返回点共用）。
+    let (accelerated, accelerated_domains) = fastgithub_accelerated();
     // ① R2 主源：v2 清单（pre-release 勾选时读 latest-pre.json）。
     let manifest_name = if cfg.update.include_prerelease {
         "latest-pre.json"
@@ -1436,6 +1454,8 @@ fn check_update_inner(host: &BotHost) -> Result<UpdateInfo, String> {
                 },
                 size,
                 expected_sha256: sha256,
+                accelerated,
+                accelerated_domains,
             });
         }
     }
@@ -1461,6 +1481,8 @@ fn check_update_inner(host: &BotHost) -> Result<UpdateInfo, String> {
                 download_url: url,
                 size: None,
                 expected_sha256: None,
+                accelerated,
+                accelerated_domains,
             })
         }
         None => Ok(UpdateInfo {
@@ -1475,6 +1497,8 @@ fn check_update_inner(host: &BotHost) -> Result<UpdateInfo, String> {
             download_url: String::new(),
             size: None,
             expected_sha256: None,
+            accelerated,
+            accelerated_domains,
         }),
     }
 }
