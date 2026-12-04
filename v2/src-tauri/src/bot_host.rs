@@ -816,6 +816,8 @@ pub struct P2pStatus {
     pub enabled: bool,
     pub tcp_enabled: bool,
     pub diagnose: String,
+    /// 定位到的 eFootball.exe 完整路径（未定位到为 `None`；W6 游戏本体行用）。
+    pub exe_path: Option<String>,
 }
 
 /// 运行日志的一条（环形缓冲倒序取 `limit` 条）。
@@ -2145,6 +2147,20 @@ impl BotHost {
             enabled: v2_net::p2p_enabled(),
             tcp_enabled: v2_net::p2p_tcp_enabled(),
             diagnose: v2_net::p2p_diagnose(),
+            exe_path: {
+                #[cfg(target_os = "windows")]
+                {
+                    crate::tools::locate_game_bin_dir(self).map(|d| {
+                        d.join(crate::tools::GAME_EXE)
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    None
+                }
+            },
         }
     }
 

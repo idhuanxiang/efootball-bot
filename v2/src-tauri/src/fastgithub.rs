@@ -20,6 +20,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// hosts 标记段（与 C# `MarkBegin/MarkEnd` 一字不差）。
@@ -462,6 +463,86 @@ pub fn fastgithub_restore() -> Result<String, String> {
 #[tauri::command(rename_all = "snake_case")]
 pub fn fastgithub_status() -> HashMap<String, String> {
     status()
+}
+
+/// 域名测速结果行（域名测速页展示用）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct GithubHostResult {
+    pub domain: String,
+    pub ip: Option<String>,
+    pub latency_ms: Option<u64>,
+    pub status: String,
+}
+
+/// 测速取消标志（`measure_github_hosts_cancel` 置起；测速循环每域名间检查，
+/// 与 `BotHost.measure_cancel` 同款 `AtomicBool` 模式）。
+static MEASURE_CANCEL: AtomicBool = AtomicBool::new(false);
+
+/// 取消域名测速（`measure_github_hosts_cancel`）。
+#[tauri::command(rename_all = "snake_case")]
+pub fn measure_github_hosts_cancel() {
+    MEASURE_CANCEL.store(true, Ordering::SeqCst);
+}
+
+/// 域名测速（D5）：入参域名列表（域名测速页固定传 5 个），逐个 DNS + TCP 443
+/// 测速（`measure_host`）；`probe` 为真时追加 HTTPS 复验（`check_host`，
+/// FastGithub `--selftest` 的等价做法：TCP 初筛 + HTTPS 复验），只测速不改 hosts。
+/// async + `spawn_blocking`：单域名最坏 DNS 8s + 多 IP 串行测速，5 个域名
+/// 最长数十秒；同步命令会把 UI 线程堵死。
+#[tauri::command(rename_all = "snake_case")]
+pub async fn measure_github_hosts(
+    domains: Vec<String>,
+    probe: bool,
+) -> Result<Vec<GithubHostResult>, String> {
+    MEASURE_CANCEL.store(false, Ordering::SeqCst);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut out: Vec<GithubHostResult> = Vec::new();
+        for domain in domains {
+            if MEASURE_CANCEL.load(Ordering::SeqCst) {
+                out.push(GithubHostResult {
+                    domain,
+                    ip: None,
+                    latency_ms: None,
+                    status: "已取消".to_string(),
+                });
+                continue;
+            }
+            match measure_host(&domain) {
+                Some((ip, ms)) => {
+                    let status = if probe {
+                        let path = CRITICAL_HOSTS
+                            .iter()
+                            .find(|(h, _)| *h == domain)
+                            .map(|(_, p)| *p)
+                            .unwrap_or("/");
+                        let (ok, code) = check_host(&domain, &ip, path);
+                        if ok {
+                            "正常".to_string()
+                        } else {
+                            format!("复验失败（{code}）")
+                        }
+                    } else {
+                        "正常".to_string()
+                    };
+                    out.push(GithubHostResult {
+                        domain,
+                        ip: Some(ip),
+                        latency_ms: Some(ms),
+                        status,
+                    });
+                }
+                None => out.push(GithubHostResult {
+                    domain,
+                    ip: None,
+                    latency_ms: None,
+                    status: "无响应".to_string(),
+                }),
+            }
+        }
+        out
+    })
+    .await
+    .map_err(|e| format!("测速任务失败：{e}"))
 }
 
 #[cfg(test)]

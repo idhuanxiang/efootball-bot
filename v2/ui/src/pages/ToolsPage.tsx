@@ -1,11 +1,12 @@
 import { useState } from "react";
 import type { ReactNode } from "react";
-import { botStepOnce, friendlyInvokeError } from "../api";
+import { botStepOnce, fastgithubApply, fastgithubRestore, fastgithubStatus, fastgithubVerify, friendlyInvokeError } from "../api";
 import type { BotStatus } from "../api";
 import { useBotStatus } from "../botStatus";
 import {
   AccentButton,
   Card,
+  GhostButton,
   Muted,
   PageContainer,
   SectionTitle,
@@ -13,6 +14,7 @@ import {
 import SettingsPage from "./SettingsPage";
 import UpdatePage from "./UpdatePage";
 import GitHubPage from "./GitHubPage";
+import GithubSpeedPage from "./GithubSpeedPage";
 import NetworkPage from "./NetworkPage";
 import LogViewerPage from "./LogViewerPage";
 import FeedbackPage from "./FeedbackPage";
@@ -362,6 +364,37 @@ export default function ToolsPage({
   const settingsTabDef =
     SETTINGS_TABS.find((t) => t.id === settingsTab) ?? SETTINGS_TABS[0];
 
+  // B2：访问加速四按钮（一键加速 / 校验修复 / 还原 hosts / 当前状态）。
+  const [fgBusy, setFgBusy] = useState<string | null>(null);
+  const [fgMsg, setFgMsg] = useState<string | null>(null);
+  const runFg = async (kind: "apply" | "verify" | "restore" | "status") => {
+    setFgBusy(kind);
+    setFgMsg(null);
+    try {
+      if (kind === "apply") {
+        const r = await fastgithubApply();
+        setFgMsg(`已应用 ${r.count} 条：${r.notes.join("；")}`);
+      } else if (kind === "verify") {
+        const r = await fastgithubVerify();
+        setFgMsg(`校验完成 ${r.count} 条：${r.notes.join("；")}`);
+      } else if (kind === "restore") {
+        setFgMsg(await fastgithubRestore());
+      } else {
+        const map = await fastgithubStatus();
+        const keys = Object.keys(map);
+        setFgMsg(
+          keys.length === 0
+            ? "未应用（hosts 里没有 FastGithub 标记段）"
+            : `已应用 ${keys.length} 条：${keys.map((k) => `${k} → ${map[k]}`).join("；")}`,
+        );
+      }
+    } catch (err) {
+      setFgMsg(friendlyInvokeError(err));
+    } finally {
+      setFgBusy(null);
+    }
+  };
+
   return (
     <PageContainer>
       <div className="flex flex-col items-stretch gap-4 lg:flex-row">
@@ -495,15 +528,41 @@ export default function ToolsPage({
                         直连兜底，任一通道失败自动换下一个
                       </p>
                     </div>
+                    <div className="mt-3 flex flex-wrap items-center gap-2">
+                      <GhostButton
+                        disabled={fgBusy !== null}
+                        onClick={() => void runFg("apply")}
+                      >
+                        {fgBusy === "apply" ? "加速中…" : "一键加速"}
+                      </GhostButton>
+                      <GhostButton
+                        disabled={fgBusy !== null}
+                        onClick={() => void runFg("verify")}
+                      >
+                        {fgBusy === "verify" ? "校验中…" : "校验修复"}
+                      </GhostButton>
+                      <GhostButton
+                        disabled={fgBusy !== null}
+                        onClick={() => void runFg("restore")}
+                      >
+                        {fgBusy === "restore" ? "还原中…" : "还原 hosts"}
+                      </GhostButton>
+                      <GhostButton
+                        disabled={fgBusy !== null}
+                        onClick={() => void runFg("status")}
+                      >
+                        {fgBusy === "status" ? "读取中…" : "当前状态"}
+                      </GhostButton>
+                    </div>
+                    {fgMsg ? (
+                      <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
+                        {fgMsg}
+                      </p>
+                    ) : null}
                   </Card>
                 </>
               ) : (
-                <Card>
-                  <SectionTitle>域名测速</SectionTitle>
-                  <Muted>
-                    21 个域名 TCP 初筛 + HTTPS 复验证速：后端尚未接入，暂无可测数据；待后端落地后本页签即生效。
-                  </Muted>
-                </Card>
+                <GithubSpeedPage />
               )}
             </>
           ) : null}

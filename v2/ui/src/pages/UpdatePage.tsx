@@ -82,13 +82,24 @@ export default function UpdatePage({
     try {
       const c = await getChangelog(v);
       setChangelog(c);
-      if (!v && c.versions.length > 0) setVersion(c.versions[0]);
+      if (v) setVersion(v);
     } catch (err) {
       setChangelogError(friendlyInvokeError(err));
     } finally {
       setLoadingLog(false);
     }
   }, []);
+
+  // U1：默认选中当前版本对应的节（有才选，没有回落最新节）；用户手动选过后不再抢。
+  useEffect(() => {
+    if (!changelog || changelog.versions.length === 0 || version) return;
+    const current = info?.current_version ?? "2.0.0";
+    const target = changelog.versions.includes(current)
+      ? current
+      : changelog.versions[0];
+    setVersion(target);
+    void loadChangelog(target);
+  }, [changelog, info, version, loadChangelog]);
 
   useEffect(() => {
     void doCheck();
@@ -216,7 +227,9 @@ export default function UpdatePage({
             >
               {changelog.versions.map((v) => (
                 <option key={v} value={v}>
-                  {v}
+                  {v === (info?.current_version ?? "2.0.0")
+                    ? `${v}（当前版本）`
+                    : v}
                 </option>
               ))}
             </select>

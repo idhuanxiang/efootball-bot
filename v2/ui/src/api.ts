@@ -226,6 +226,8 @@ export interface P2pStatus {
   enabled: boolean;
   tcp_enabled: boolean;
   diagnose: string;
+  /** 定位到的 eFootball.exe 完整路径（未定位到为 null；W6 游戏本体行用）。 */
+  exe_path: string | null;
 }
 
 /** 新增目标的输入（label 可空，后端补默认名）。 */
@@ -747,6 +749,54 @@ export async function getChangelog(version?: string): Promise<Changelog> {
 
 export async function padBackendStatus(): Promise<PadBackendStatus> {
   return call<PadBackendStatus>("pad_backend_status");
+}
+
+/** FastGithub 应用/校验结果（`fastgithub_apply` / `fastgithub_verify`）。 */
+export interface FastGithubResult {
+  ok: boolean;
+  count: number;
+  notes: string[];
+}
+
+/** 一键加速：测速 4 个关键域名并写入 hosts 标记段。 */
+export async function fastgithubApply(): Promise<FastGithubResult> {
+  return call<FastGithubResult>("fastgithub_apply");
+}
+
+/** 校验修复：逐个关键域名真实验收，失效的换 IP 或摘掉。 */
+export async function fastgithubVerify(): Promise<FastGithubResult> {
+  return call<FastGithubResult>("fastgithub_verify");
+}
+
+/** 还原 hosts：清除 FastGithub 标记段并刷新 DNS。 */
+export async function fastgithubRestore(): Promise<string> {
+  return call<string>("fastgithub_restore");
+}
+
+/** 当前标记段：域名→IP 的 map（空 = 未应用）。 */
+export async function fastgithubStatus(): Promise<Record<string, string>> {
+  return call<Record<string, string>>("fastgithub_status");
+}
+
+/** 域名测速结果行（D5）。 */
+export interface GithubHostResult {
+  domain: string;
+  ip: string | null;
+  latency_ms: number | null;
+  status: string;
+}
+
+/** 域名测速：DNS + TCP 443；`probe` 为真时追加 HTTPS 复验（只测速不改 hosts）。 */
+export async function measureGithubHosts(
+  domains: string[],
+  probe: boolean,
+): Promise<GithubHostResult[]> {
+  return call<GithubHostResult[]>("measure_github_hosts", { domains, probe });
+}
+
+/** 取消正在进行的域名测速。 */
+export async function measureGithubHostsCancel(): Promise<void> {
+  return call<void>("measure_github_hosts_cancel");
 }
 
 export async function proxyInstall(gameDir?: string): Promise<OkMessage> {

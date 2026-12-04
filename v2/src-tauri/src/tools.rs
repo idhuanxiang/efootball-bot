@@ -157,7 +157,7 @@ pub struct LogLines {
 const STEAM_APP_ID: &str = "1665460";
 /// 游戏本体 exe 名。
 #[cfg(target_os = "windows")]
-const GAME_EXE: &str = "eFootball.exe";
+pub(crate) const GAME_EXE: &str = "eFootball.exe";
 /// 设置工具 exe 名。
 #[cfg(target_os = "windows")]
 const SETTINGS_EXE: &str = "Settings.exe";

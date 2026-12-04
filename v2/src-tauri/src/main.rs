@@ -270,6 +270,8 @@ fn main() {
             fastgithub::fastgithub_verify,
             fastgithub::fastgithub_restore,
             fastgithub::fastgithub_status,
+            fastgithub::measure_github_hosts,
+            fastgithub::measure_github_hosts_cancel,
             bot_host::net_status,
             bot_host::net_measure_all,
             bot_host::net_targets,

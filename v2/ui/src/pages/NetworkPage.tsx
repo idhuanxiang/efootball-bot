@@ -1,5 +1,8 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
+  fastgithubApply,
+  fastgithubRestore,
+  fastgithubStatus,
   fixFullscreen,
   friendlyInvokeError,
   netAddTarget,
@@ -218,6 +221,17 @@ export default function NetworkPage({
   // 强制 P2P：exe 路径 + 是否同时开 TCP
   const [exePath, setExePath] = useState("");
   const [tcpToo, setTcpToo] = useState(false);
+  // W6：更新服加速状态（fastgithub_status 标记段是否非空）。
+  const [fgApplied, setFgApplied] = useState<boolean | null>(null);
+
+  const loadFgApplied = useCallback(async () => {
+    try {
+      const map = await fastgithubStatus();
+      setFgApplied(Object.keys(map).length > 0);
+    } catch {
+      setFgApplied(null);
+    }
+  }, []);
 
   const loadStatus = useCallback(async () => {
     try {
@@ -273,6 +287,7 @@ export default function NetworkPage({
     void loadTargets();
     void loadMatches();
     void loadP2p();
+    void loadFgApplied();
     const statusTimer = window.setInterval(() => void loadStatus(), 1000);
     const matchesTimer = window.setInterval(() => void loadMatches(), 10000);
     const targetsTimer = window.setInterval(() => {
@@ -283,7 +298,7 @@ export default function NetworkPage({
       window.clearInterval(matchesTimer);
       window.clearInterval(targetsTimer);
     };
-  }, [loadStatus, loadTargets, loadMatches, loadP2p]);
+  }, [loadStatus, loadTargets, loadMatches, loadP2p, loadFgApplied]);
 
   /** 通用动作包装：忙态 + 友好错误，成功后可刷新指定数据。 */
   const runAction = useCallback(
@@ -474,6 +489,31 @@ export default function NetworkPage({
       .then((msg) => {
         setP2pMsg(msg || "已关闭");
         return loadP2p();
+      })
+      .catch((err: unknown) => setP2pMsg(friendlyInvokeError(err)))
+      .finally(() => setBusy(null));
+  };
+
+  // W4：更新服测速加速 / 还原 hosts（接 fastgithub_apply / restore，结果进 p2pMsg）。
+  const onFgApply = () => {
+    setP2pMsg(null);
+    setBusy("fg-apply");
+    fastgithubApply()
+      .then((r) => {
+        setP2pMsg(`更新服加速已应用 ${r.count} 条：${r.notes.join("；")}`);
+        return loadFgApplied();
+      })
+      .catch((err: unknown) => setP2pMsg(friendlyInvokeError(err)))
+      .finally(() => setBusy(null));
+  };
+
+  const onFgRestore = () => {
+    setP2pMsg(null);
+    setBusy("fg-restore");
+    fastgithubRestore()
+      .then((msg) => {
+        setP2pMsg(msg);
+        return loadFgApplied();
       })
       .catch((err: unknown) => setP2pMsg(friendlyInvokeError(err)))
       .finally(() => setBusy(null));
@@ -849,6 +889,22 @@ export default function NetworkPage({
       <Card>
         <SectionTitle>强制 P2P</SectionTitle>
         <Muted>直连失败时强制走 P2P；仅 Windows 可用。</Muted>
+        {/* W2：对战线路三条 bullet（原版全文）。 */}
+        <div
+          className="mt-1 space-y-1 text-xs leading-5"
+          style={{ color: "var(--text-secondary)" }}
+        >
+          <p>
+            • 强制 P2P：屏蔽测速服 UDP 端口（5521/10000/30000/50000），规则绑定
+            eFootball.exe 写入防火墙；随时可关闭还原
+          </p>
+          <p>
+            • 注意事项：匹配等待时间会变长；开启 UU/迅游等加速器期间请勿启用，避免屏蔽加速通道（需管理员运行）
+          </p>
+          <p>
+            • 更新服加速：自动优选科乐美更新 CDN 最快边缘 IP 写入 hosts（可一键还原）
+          </p>
+        </div>
         {p2pError ? (
           <>
             <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
@@ -869,7 +925,18 @@ export default function NetworkPage({
               <span className="text-right font-medium">{p2p.tcp_enabled ? "已开启" : "未开启"}</span>
             </div>
             {p2p.diagnose ? (
-              <p style={{ color: "var(--text-secondary)" }}>{p2p.diagnose}</p>
+              <div className="flex flex-col gap-0.5" style={{ color: "var(--text-secondary)" }}>
+                {p2p.diagnose.split("\n").map((line, i) => (
+                  <span key={i}>
+                    {line.startsWith("游戏本体：")
+                      ? `游戏本体：${exePath.trim() || p2p.exe_path || "没定位到 eFootball.exe"}${line.includes("正在运行") ? "（正在运行）" : ""}`
+                      : line}
+                  </span>
+                ))}
+                {fgApplied !== null ? (
+                  <span>更新服加速：{fgApplied ? "已应用。" : "未应用。"}</span>
+                ) : null}
+              </div>
             ) : null}
           </div>
         ) : (
@@ -901,6 +968,12 @@ export default function NetworkPage({
           </AccentButton>
           <GhostButton onClick={onP2pDisable} disabled={busy !== null}>
             {busy === "p2p-disable" ? "关闭中…" : "关闭 P2P"}
+          </GhostButton>
+          <GhostButton onClick={onFgApply} disabled={busy !== null}>
+            {busy === "fg-apply" ? "加速中…" : "更新服测速加速"}
+          </GhostButton>
+          <GhostButton onClick={onFgRestore} disabled={busy !== null}>
+            {busy === "fg-restore" ? "还原中…" : "还原 hosts"}
           </GhostButton>
         </div>
         {p2pMsg ? (
