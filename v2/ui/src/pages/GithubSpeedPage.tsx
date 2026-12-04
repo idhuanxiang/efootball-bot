@@ -20,8 +20,9 @@ import {
  * api.github.com、raw.githubusercontent.com）。测量接后端 DNS 解析 +
  * TCP 443 测速；「内核测速」追加 HTTPS 复验（FastGithub `--selftest`
  * 的等价做法：TCP 初筛 + HTTPS 复验），只测速不改 hosts。
- * v2 没有 FastGithub 内核二进制，21 个域名的完整加速列表也不在仓库里——
- * 这里只测这 5 个域名，不谎报 21 个。
+ * 测速表固定 5 行；21 个域名是内核一键加速的域名数（后端
+ * `fastgithub.rs` 的 `KERNEL_DOMAINS`，与上游内核一致），
+ * 访问加速与校验修复按 21 个走。
  */
 const SPEED_DOMAINS = [
   "konami.net",

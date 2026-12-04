@@ -815,7 +815,7 @@ export interface FastGithubResult {
   notes: string[];
 }
 
-/** 一键加速：测速 4 个关键域名并写入 hosts 标记段。 */
+/** 一键加速：测速内核 21 个域名并写入 hosts 标记段。 */
 export async function fastgithubApply(): Promise<FastGithubResult> {
   return call<FastGithubResult>("fastgithub_apply");
 }

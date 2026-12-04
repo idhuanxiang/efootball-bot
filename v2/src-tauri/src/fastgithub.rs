@@ -1,12 +1,13 @@
 //! FastGithub hosts 优化核心（G28，C# `FastGithubKernel` 的核心逻辑移植）。
 //!
-//! 已知缺口（诚实说明）：C# 侧 21 个域名的完整列表在 FastGithub.exe 内核里，
-//! 不在仓库源码中；v2 未捆绑该内核。这里只用源码中可取证的 4 个关键域名
-//!（github.com、api.github.com、codeload.github.com、raw.githubusercontent.com）
-//! 做测速 + 写 hosts + 校验修复——这 4 个正是 C# `FastGithubKernel` 校验修复
-//!（`HostCheck` / `RepairFailedHostsAsync`）覆盖的域名，也是拉代码/下模型必走的。
-//! 测速候选 = DNS 解析结果 + C# 修复池（`RepairIpCandidates`）；
-//! 只有真的替换/删除才写 hosts（C# `SaveCache` 同款：无变化不写盘）。
+//! 21 个域名完整列表（以内核为准）：上游 Yoolk233/FastGithub v1.2.0
+//! `Core/Config.cs` 的 `Domains`（与 v1.2.2 同一份列表，已逐项核对）；
+//! 内核包 SHA256 与 C# `FastGithubKernel.AssetSha256` 一致（`6c87cb9d…`），
+//! 解包后 exe SHA256 与 `ExeSha256`（`c29a97f9…`）一致。候选 IP 池同为
+//! 该文件的 `Pool()`，按域名查表、未列出的域名落默认池
+//!（`185.199.108/109/110/111.133`，githubusercontent 系）。
+//! 测速候选 = DNS 解析结果 + 修复池；只有真的替换/删除才写 hosts
+//!（C# `SaveCache` 同款：无变化不写盘）。
 //!
 //! - 测速：TCP 建连 :443，1500ms 超时，并行；
 //! - 校验：`curl --resolve <host>:443:<ip> https://<host><path>`，
@@ -16,6 +17,11 @@
 //!   （`#FG# ` 前缀，旧版 GitHub optimize 段一并清理）；
 //! - 权限：写 hosts 需管理员/root，无权限返回明确错误；
 //! - 测速部分跨平台可做，写 hosts 在 Linux 上需 root（`/etc/hosts`）。
+//!
+//! 测速表仍按原版只显示 5 行（D1 定论）：`NetworkToolkit.MeasureHosts`
+//! 的 5 个域名（konami.net、efootball.konami.net、github.com、
+//! api.github.com、raw.githubusercontent.com）；21 个是内核一键加速的
+//! 域名数，不要把 21 行全摊到表上。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -30,41 +36,107 @@ pub const MARK_END: &str = "# ==== FastGithub END ====";
 pub const LEGACY_BEGIN: &str = "# ==== GitHub optimize BEGIN ====";
 pub const LEGACY_END: &str = "# ==== GitHub optimize END ====";
 
-/// 关键域名 + 校验路径（C# `CriticalHosts`）。
-pub const CRITICAL_HOSTS: &[(&str, &str)] = &[
+/// 内核接管的 21 个域名 + 校验路径（上游 Yoolk233/FastGithub v1.2.0
+/// `Core/Config.cs` 的 `Domains`，顺序与内核一致）。
+/// 校验路径：C# `CriticalHosts` 口径——raw.githubusercontent.com 用
+/// `/dotnet/runtime/main/README.md`（根路径常年 404，会把好节点误判
+/// 为黑节点），其余域名用 `/`。
+pub const KERNEL_DOMAINS: &[(&str, &str)] = &[
     ("github.com", "/"),
     ("api.github.com", "/"),
-    ("codeload.github.com", "/"),
     (
         "raw.githubusercontent.com",
         "/dotnet/runtime/main/README.md",
     ),
+    ("gist.github.com", "/"),
+    ("gist.githubusercontent.com", "/"),
+    ("codeload.github.com", "/"),
+    ("objects.githubusercontent.com", "/"),
+    ("avatars.githubusercontent.com", "/"),
+    ("avatars0.githubusercontent.com", "/"),
+    ("avatars1.githubusercontent.com", "/"),
+    ("camo.githubusercontent.com", "/"),
+    ("user-images.githubusercontent.com", "/"),
+    ("private-user-images.githubusercontent.com", "/"),
+    ("cloud.githubusercontent.com", "/"),
+    ("media.githubusercontent.com", "/"),
+    ("raw.github.com", "/"),
+    ("github.githubassets.com", "/"),
+    ("github.io", "/"),
+    ("pages.github.com", "/"),
+    ("education.github.com", "/"),
+    ("uploads.github.com", "/"),
 ];
 
-/// C# 修复池 `RepairIpCandidates`（域名 → 候选 IP）。
-pub const REPAIR_POOL: &[(&str, &[&str])] = &[
-    (
-        "github.com",
-        &["20.205.243.166", "20.26.156.215", "20.27.177.113"],
-    ),
-    (
-        "api.github.com",
-        &["20.205.243.166", "20.26.156.215", "20.27.177.113"],
-    ),
-    (
-        "codeload.github.com",
-        &["20.205.243.166", "20.26.156.215", "20.27.177.113"],
-    ),
-    (
-        "raw.githubusercontent.com",
-        &[
+/// 测速表固定 5 行（D1 定论，C# `NetworkToolkit.MeasureHosts`）：
+/// 21 个是内核一键加速的域名数，测速表只列这 5 个；5 个域名都在
+/// `KERNEL_DOMAINS` 里（见单测），前端 `GithubSpeedPage.tsx` 的
+/// `SPEED_DOMAINS` 与此同款。
+///
+/// 内核候选 IP 池（上游 Yoolk233/FastGithub v1.2.0 `Core/Config.cs` 的
+/// `Pool()` 原样移植；未列出的域名落默认池）。
+#[must_use]
+pub fn repair_pool(host: &str) -> &'static [&'static str] {
+    match host {
+        "github.com" => &[
+            "20.27.177.113",
+            "20.27.177.115",
+            "20.27.177.116",
+            "20.233.83.145",
+            "140.82.112.3",
+            "140.82.113.3",
+            "140.82.114.3",
+            "4.237.22.38",
+            "20.200.245.247",
+            "20.207.73.82",
+            "20.26.156.215",
+        ],
+        "api.github.com" => &[
+            "20.205.243.168",
+            "20.27.177.116",
+            "140.82.112.6",
+            "140.82.113.6",
+            "140.82.114.6",
+            "140.82.116.6",
+        ],
+        "codeload.github.com" => &[
+            "20.205.243.165",
+            "20.27.177.115",
+            "140.82.112.9",
+            "140.82.113.9",
+            "140.82.114.9",
+        ],
+        "gist.github.com" => &[
+            "20.205.243.166",
+            "20.205.243.167",
+            "20.27.177.113",
+            "140.82.112.3",
+            "140.82.113.3",
+            "140.82.114.3",
+            "20.200.245.247",
+        ],
+        "education.github.com" => &["140.82.114.22", "140.82.113.21"],
+        "uploads.github.com" => &["20.205.243.161"],
+        "github.githubassets.com" => &[
+            "185.199.108.215",
+            "185.199.109.215",
+            "185.199.110.215",
+            "185.199.111.215",
+        ],
+        "github.io" | "pages.github.com" => &[
+            "185.199.108.153",
+            "185.199.109.153",
+            "185.199.110.153",
+            "185.199.111.153",
+        ],
+        _ => &[
             "185.199.108.133",
             "185.199.109.133",
             "185.199.110.133",
             "185.199.111.133",
         ],
-    ),
-];
+    }
+}
 
 /// 测速超时（C# `ProbeTimeout` 口径）。
 pub const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -186,10 +258,8 @@ pub fn measure_host(host: &str) -> Option<(String, u64)> {
     for ip in v2_net::resolve_domain_timeout(host, Duration::from_secs(8)) {
         candidates.push(ip.to_string());
     }
-    if let Some((_, pool)) = REPAIR_POOL.iter().find(|(h, _)| *h == host) {
-        for ip in *pool {
-            candidates.push(ip.to_string());
-        }
+    for ip in repair_pool(host) {
+        candidates.push(ip.to_string());
     }
     candidates.sort();
     candidates.dedup();
@@ -301,10 +371,12 @@ fn flush_dns() {
 
 /// 测速 + 写 hosts（设置页“应用优化”）。
 /// 返回 `(写入条数, 每域名耗时说明)`；全部测不到时返回 Err。
+/// 按内核 21 个域名全量测速（单域名最坏 DNS 8s + 多 IP 并行测速，
+/// 21 个域名最长数分钟，与 C# 内核 `--apply` 4 分钟超时同量级）。
 pub fn apply() -> Result<(usize, Vec<String>), String> {
     let mut map: HashMap<String, String> = HashMap::new();
     let mut notes: Vec<String> = Vec::new();
-    for (host, _) in CRITICAL_HOSTS {
+    for (host, _) in KERNEL_DOMAINS {
         match measure_host(host) {
             Some((ip, ms)) => {
                 notes.push(format!("{host} → {ip}（{ms}ms）"));
@@ -314,16 +386,18 @@ pub fn apply() -> Result<(usize, Vec<String>), String> {
         }
     }
     if map.is_empty() {
-        return Err("4 个关键域名全部测速失败（网络不通或 DNS 失败），未写 hosts".to_string());
+        return Err("21 个域名全部测速失败（网络不通或 DNS 失败），未写 hosts".to_string());
     }
     let msg = write_block(&map)?;
     notes.push(msg);
     Ok((map.len(), notes))
 }
 
-/// 校验修复（设置页“验证/修复”）：逐个关键域名用 `curl --resolve` 真实验收；
-/// 失败的换修复池候选（最快 <1200ms 优先），候选全不行就摘掉该域名；
-/// 只有真的替换/删除才写 hosts（C# `RepairFailedHostsAsync` 同款）。
+/// 校验修复（设置页“验证/修复”）：逐个 hosts 标记段里的域名用
+/// `curl --resolve` 真实验收；失败的换修复池候选（最快 <1200ms 优先），
+/// 候选全不行就摘掉该域名；只有真的替换/删除才写 hosts
+///（C# `RepairFailedHostsAsync` 同款）。按标记段里实际有的域名走，
+/// 不只限 4 个关键域名——21 个域名加速后段里有 21 条，都要验。
 pub fn verify_and_repair() -> Result<(usize, Vec<String>), String> {
     let path = hosts_path();
     let old = std::fs::read_to_string(&path).unwrap_or_default();
@@ -333,21 +407,25 @@ pub fn verify_and_repair() -> Result<(usize, Vec<String>), String> {
     }
     let mut notes: Vec<String> = Vec::new();
     let mut changed = false;
-    for (host, check_path) in CRITICAL_HOSTS {
-        let Some(ip) = map.get(*host).cloned() else {
+    // 标记段里的域名逐个验（排序后稳定）；校验路径按内核表查，未列出的用 `/`。
+    let mut hosts: Vec<String> = map.keys().cloned().collect();
+    hosts.sort();
+    for host in &hosts {
+        let Some(ip) = map.get(host).cloned() else {
             continue;
         };
+        let check_path = KERNEL_DOMAINS
+            .iter()
+            .find(|(h, _)| *h == host.as_str())
+            .map(|(_, p)| *p)
+            .unwrap_or("/");
         let (ok, code) = check_host(host, &ip, check_path);
         if ok {
             notes.push(format!("{host} {ip} 正常（HTTP {code}）"));
             continue;
         }
         // 换修复池候选：先测速，取最快可用的。
-        let pool = REPAIR_POOL
-            .iter()
-            .find(|(h, _)| *h == *host)
-            .map(|(_, p)| *p)
-            .unwrap_or(&[]);
+        let pool = repair_pool(host);
         let checks: Vec<(&str, Option<u64>)> =
             pool.iter().map(|ip| (*ip, probe_ip(ip, 443))).collect();
         match pick_repair_candidate(&checks) {
@@ -360,7 +438,7 @@ pub fn verify_and_repair() -> Result<(usize, Vec<String>), String> {
                         "{host} {ip} 失效（HTTP {code}）→ 已换 {new_ip}（HTTP {code2}）"
                     ));
                 } else {
-                    map.remove(*host);
+                    map.remove(host);
                     changed = true;
                     notes.push(format!(
                         "{host} {ip} 失效且候选 {new_ip} 也不可用（HTTP {code2}），已摘掉"
@@ -368,7 +446,7 @@ pub fn verify_and_repair() -> Result<(usize, Vec<String>), String> {
                 }
             }
             None => {
-                map.remove(*host);
+                map.remove(host);
                 changed = true;
                 notes.push(format!(
                     "{host} {ip} 失效（HTTP {code}），修复池全部不可用，已摘掉"
@@ -425,7 +503,7 @@ pub struct FastGithubResult {
 }
 
 /// 测速 + 写 hosts（`fastgithub_apply`）。
-/// async + `spawn_blocking`：4 个域名 × 多 IP 串行 TCP 测速 + curl 验收，
+/// async + `spawn_blocking`：21 个域名 × 多 IP 并行 TCP 测速，
 /// 最长数十秒；同步命令会把 UI 线程堵死（与 `check_update` 同类问题）。
 #[tauri::command(rename_all = "snake_case")]
 pub async fn fastgithub_apply() -> Result<FastGithubResult, String> {
@@ -510,7 +588,7 @@ pub async fn measure_github_hosts(
             match measure_host(&domain) {
                 Some((ip, ms)) => {
                     let status = if probe {
-                        let path = CRITICAL_HOSTS
+                        let path = KERNEL_DOMAINS
                             .iter()
                             .find(|(h, _)| *h == domain)
                             .map(|(_, p)| *p)
@@ -579,11 +657,22 @@ mod tests {
     }
 
     #[test]
-    fn repair_pool_matches_csharp_critical_hosts() {
-        for (host, _) in CRITICAL_HOSTS {
+    fn kernel_domains_are_21_and_match_upstream() {
+        // 上游 Yoolk233/FastGithub v1.2.0 `Core/Config.cs` 的 `Domains`：
+        // 21 个，顺序与内核一致；每个域名都有修复池（未列出的落默认池）。
+        assert_eq!(KERNEL_DOMAINS.len(), 21);
+        assert_eq!(KERNEL_DOMAINS[0].0, "github.com");
+        assert_eq!(KERNEL_DOMAINS[20].0, "uploads.github.com");
+        for (host, _) in KERNEL_DOMAINS {
+            assert!(!repair_pool(host).is_empty(), "{host} 应有修复池");
+        }
+        // 测速表仍是 5 行（D1 定论），不随 21 个域名膨胀；5 个域名
+        // 都在内核 21 个域名里（konami 系两个域名不在内核表里，
+        // 只走测速不走加速）。
+        for host in ["github.com", "api.github.com", "raw.githubusercontent.com"] {
             assert!(
-                REPAIR_POOL.iter().any(|(h, _)| h == host),
-                "{host} 应有修复池"
+                KERNEL_DOMAINS.iter().any(|(h, _)| *h == host),
+                "{host} 应在内核 21 个域名里"
             );
         }
     }
