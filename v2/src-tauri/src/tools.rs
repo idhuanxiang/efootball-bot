@@ -53,6 +53,9 @@ pub struct Readiness {
     pub pad_ok: bool,
     pub capture_ok: bool,
     pub ocr_ok: bool,
+    /// 运行中的游戏窗口是否已定位（Windows 上是 `find_game_window()` 的
+    /// 结果；Linux 上恒为 false）。不是“磁盘上有没有 eFootball.exe”——
+    /// 前端按“游戏窗口”显示这一位。
     pub game_found: bool,
     pub schedule_summary: String,
     /// 平台限制 / 检测失败原因（空 = 全部可检测且无额外说明）。
@@ -434,26 +437,13 @@ fn find_settings_near(start: &Path) -> Option<PathBuf> {
 
 /// Steam 库目录：注册表 `HKCU\Software\Valve\Steam\SteamPath` + 解析
 /// `libraryfolders.vdf`（Windows-only；Linux 返回空）。
+/// 注册表直读（`RegOpenKeyExW` / `RegQueryValueExW`，范式见
+/// `v2-input` 的 `vigem.rs`）：旧实现调 `reg.exe` 查询，启动期会被安全
+/// 策略拦截，且要解析命令行文本输出；直读行为不变（只认 `REG_SZ`）。
 #[cfg(target_os = "windows")]
 fn steam_libraries() -> Vec<PathBuf> {
     let mut libs: Vec<PathBuf> = Vec::new();
-    let steam_dir = (|| -> Option<PathBuf> {
-        let out = Command::new("reg")
-            .args(["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"])
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            if let Some(idx) = line.find("REG_SZ") {
-                let value = line[idx + "REG_SZ".len()..].trim().replace('/', "\\");
-                if !value.is_empty() {
-                    return Some(PathBuf::from(value));
-                }
-            }
-        }
-        None
-    })();
-    let Some(steam_dir) = steam_dir else {
+    let Some(steam_dir) = read_steam_path() else {
         return libs;
     };
     libs.push(steam_dir.clone());
@@ -469,6 +459,90 @@ fn steam_libraries() -> Vec<PathBuf> {
         }
     }
     libs
+}
+
+/// 读 Steam 安装目录（`HKCU\Software\Valve\Steam\SteamPath`，`REG_SZ`）。
+/// 键/值不存在、类型不是 `REG_SZ`、值为空时返回 `None`（调用方按“无 Steam
+/// 库”处理，与旧 `reg query` 文本解析找不到 `REG_SZ` 行的口径一致）。
+/// Steam 写的是正斜杠路径，这里与旧实现一样转成反斜杠。
+#[cfg(target_os = "windows")]
+fn read_steam_path() -> Option<PathBuf> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_SZ,
+    };
+    let subkey = wide(r"Software\Valve\Steam");
+    let value_name = wide("SteamPath");
+    let mut hkey = HKEY::default();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let mut buf = [0u16; 1024];
+    let mut size_bytes = (buf.len() * 2) as u32;
+    let mut value_type = REG_SZ;
+    let status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(value_name.as_ptr()),
+            None,
+            Some(&mut value_type),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut size_bytes),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if status != ERROR_SUCCESS || value_type != REG_SZ {
+        return None;
+    }
+    let n = ((size_bytes as usize) / 2).min(buf.len());
+    decode_reg_sz(&buf[..n]).map(|v| PathBuf::from(v.replace('/', "\\")))
+}
+
+/// `&str` → NUL 结尾的 UTF-16（注册表 API 入参用；与 `vigem.rs` 的 `wide` 同款）。
+#[cfg(target_os = "windows")]
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 解码 `REG_SZ` 的 UTF-16 单元：首个 NUL 处截断、去首尾空白；空值返回 `None`。
+/// 纯函数（Linux 单测可覆盖；Windows 上供 `read_steam_path` 用）。
+#[cfg(any(test, target_os = "windows"))]
+fn decode_reg_sz(units: &[u16]) -> Option<String> {
+    let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+    let text = String::from_utf16_lossy(&units[..end]);
+    let text = text.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
+}
+
+/// 游戏窗口未找到时的 note 文案（纯函数，可单测；`game_found` 改成“运行窗口”
+/// 口径后，exe 在磁盘上但窗口没起来时不能再报“未定位到游戏本体”）：
+/// - 窗口最小化 → 提示先还原；
+/// - exe 已定位但窗口未运行 → 说明游戏可能未启动；
+/// - exe 也没定位到 → 沿用旧文案“未定位到游戏本体”。
+fn game_not_found_note(game_exe_found: bool, minimized: bool) -> &'static str {
+    if minimized {
+        "游戏窗口已最小化，请先还原窗口"
+    } else if game_exe_found {
+        "游戏已安装（eFootball.exe 已定位）但未找到运行中的游戏窗口（游戏可能未启动）"
+    } else {
+        "未定位到游戏本体（eFootball.exe）"
+    }
 }
 
 /// 解析 `libraryfolders.vdf` 里 `"path" "D:\\SteamLibrary"` 的行（C# 同款）。
@@ -605,9 +679,22 @@ pub fn get_readiness(host: State<'_, BotHost>) -> Readiness {
 }
 
 /// `get_readiness` 的核心逻辑（无 State，可单测）。
+///
+/// `game_found` 的口径是**运行中的游戏窗口**（Windows 上
+/// `find_game_window()` 是否找得到），不是磁盘上有没有 `eFootball.exe`：
+/// 前端把这一位显示为“游戏窗口”（`StatusBar` / `HomePage` 的“未找到游戏
+/// 窗口”文案也是这个语义）。磁盘 exe 只用于手柄代理 DLL 定位与
+/// “游戏装没装”的区分（见 `game_not_found_note`）。
 fn readiness_inner(host: &BotHost) -> Readiness {
     let cfg = host.load_config();
     let game_exe = locate_game_exe(host);
+    // Windows：运行窗口为准；Linux：`find_game_window` 不存在，沿用 exe
+    // 定位（恒为 `None` → `false`，与旧行为一致）。
+    #[cfg(target_os = "windows")]
+    let game_hwnd = find_game_window().map(|h| h.0 as isize);
+    #[cfg(target_os = "windows")]
+    let game_found = game_hwnd.is_some();
+    #[cfg(not(target_os = "windows"))]
     let game_found = game_exe.is_some();
     let mut notes: Vec<String> = Vec::new();
 
@@ -633,7 +720,12 @@ fn readiness_inner(host: &BotHost) -> Readiness {
         false
     };
 
-    // 捕获：与工作线程同款 `open_capturer(0)` 实测（Windows-only）。
+    // 捕获：与工作线程同款真实 hwnd 实测（Windows-only）。
+    // 旧实现传 `hwnd=0`：WGC 要求非零窗口句柄（`WgcCapturer::new` 明确
+    // “hwnd = 0 会报错”），GDI 同样要求 hwnd，`hwnd=0` 下只有 DXGI 能测
+    // （整屏）；WGC 配置的用户因此永远拿到“捕获后端检测失败（hwnd=0）”，
+    // 与工作线程“`wgc（hwnd=1838356）` 正常跑”自相矛盾。
+    // 无窗口时不测后端、不报“检测失败”，只记“未定位到游戏窗口”。
     // Linux 上 `open_capturer` 恒返回 CaptureUnavailable。
     #[cfg(target_os = "windows")]
     let capture_ok = {
@@ -642,12 +734,18 @@ fn readiness_inner(host: &BotHost) -> Readiness {
         } else {
             "dxgi"
         };
-        match v2_vision::open_capturer(backend, 0) {
-            Ok(_) => true,
-            Err(e) => {
-                notes.push(format!("捕获后端检测失败：{e}"));
+        match game_hwnd {
+            None => {
+                notes.push("未定位到游戏窗口，未检测捕获后端".to_string());
                 false
             }
+            Some(hwnd) => match v2_vision::open_capturer(backend, hwnd) {
+                Ok(_) => true,
+                Err(e) => {
+                    notes.push(format!("捕获后端检测失败：{e}"));
+                    false
+                }
+            },
         }
     };
     #[cfg(not(target_os = "windows"))]
@@ -675,7 +773,11 @@ fn readiness_inner(host: &BotHost) -> Readiness {
         "作息调度未启用".to_string()
     };
     if !game_found {
-        notes.push("未定位到游戏本体（eFootball.exe）".to_string());
+        #[cfg(target_os = "windows")]
+        let note = game_not_found_note(game_exe.is_some(), game_window_minimized());
+        #[cfg(not(target_os = "windows"))]
+        let note = game_not_found_note(game_exe.is_some(), false);
+        notes.push(note.to_string());
     }
 
     Readiness {
@@ -880,19 +982,28 @@ const GAME_PROCESS_NAMES: [&str; 3] = ["eFootball.exe", "eFootball2024.exe", "ef
 /// 1. 只认可见（`IsWindowVisible`）且未最小化（`IsIconic`）的窗口——最小化
 ///    窗口 WGC 抓不到，返回它只会让捕获器走陈旧重建 → 熔断停机；
 /// 2. 标题含 `eFootball`（与 C# 侧一致，C# 同样无类名匹配，窗口类名不可靠，
-///    不凭空编一个）；
+///    不凭空编一个），且**不是自家窗口**：本程序主窗口标题就是 `eFootball Bot`
+///    （含 `eFootball`，见 `tauri.conf.json`），自家进程名也不在
+///    `GAME_PROCESS_NAMES` 里（`verified=false`）；游戏最小化时若不排除，
+///    枚举里只剩自家窗口，回退规则会把它当游戏窗口返回，停靠逻辑还会把它
+///    移出屏幕。按窗口所属进程 PID 与 `GetCurrentProcessId()` 对照排除，
+///    不靠标题/进程名黑名单；
 /// 3. 优先所属进程名在 `GAME_PROCESS_NAMES` 里的窗口（`parker` 的
 ///    `process_name_of_hwnd`，ToolHelp 快照），同类里取最大客户区
 ///    （`GetClientRect`，物理像素，与 PerMonitorV2 清单联动）；
-/// 4. 无进程验证通过者时，标题匹配者里取最大客户区（回退，不静默失败）。
-///    只有最小化窗口时返回 `None`，调用方可用 `game_window_minimized()` 区分
+/// 4. 无进程验证通过者时，标题匹配者（已排除自家窗口）里取最大客户区
+///    （回退，不静默失败）。
+///    游戏窗口全部最小化（或未启动）时返回 `None`——自家窗口不再计入候选，
+///    该结论在修完 P0 后重新成立；调用方可用 `game_window_minimized()` 区分
 ///    “游戏未启动”与“窗口已最小化”。
 #[cfg(target_os = "windows")]
 pub(crate) fn find_game_window() -> Option<windows::Win32::Foundation::HWND> {
     use windows::core::BOOL;
     use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows::Win32::System::Threading::GetCurrentProcessId;
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClientRect, GetWindowTextW, IsIconic, IsWindowVisible,
+        EnumWindows, GetClientRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible,
     };
     struct Candidate {
         hwnd: HWND,
@@ -901,6 +1012,7 @@ pub(crate) fn find_game_window() -> Option<windows::Win32::Foundation::HWND> {
     }
     struct Found {
         candidates: Vec<Candidate>,
+        own_pid: u32,
     }
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let found = unsafe { &mut *(lparam.0 as *mut Found) };
@@ -914,6 +1026,13 @@ pub(crate) fn find_game_window() -> Option<windows::Win32::Foundation::HWND> {
         }
         let title = String::from_utf16_lossy(&buf[..len as usize]);
         if !title.contains("eFootball") {
+            return BOOL::from(true);
+        }
+        // P0：自家窗口（标题 "eFootball Bot" 也含 eFootball）直接跳过，
+        // 否则游戏最小化时枚举里只剩自己，回退规则会选中自己。
+        let mut pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid != 0 && pid == found.own_pid {
             return BOOL::from(true);
         }
         let exe = crate::parker::process_name_of_hwnd(hwnd);
@@ -935,6 +1054,7 @@ pub(crate) fn find_game_window() -> Option<windows::Win32::Foundation::HWND> {
     }
     let mut found = Found {
         candidates: Vec::new(),
+        own_pid: unsafe { GetCurrentProcessId() },
     };
     let _ = unsafe { EnumWindows(Some(enum_proc), LPARAM(&mut found as *mut Found as isize)) };
     found
@@ -947,29 +1067,45 @@ pub(crate) fn find_game_window() -> Option<windows::Win32::Foundation::HWND> {
 /// 是否只剩最小化的游戏窗口（`find_game_window` 返回 `None` 时的区分用：
 /// 真时是“窗口已最小化”，假时是“游戏未启动或标题不匹配”）。
 /// 最小化窗口 WGC 无法捕获，worker 应记明确 warn 而不是含糊的“未找到窗口”。
+/// 自家窗口同样排除在外（与 `find_game_window` 的 P0 修法一致）：否则本程序
+/// 主窗口（标题 "eFootball Bot"）最小化时会被误判为“游戏已最小化”。
 #[cfg(target_os = "windows")]
 pub(crate) fn game_window_minimized() -> bool {
     use windows::core::BOOL;
     use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::System::Threading::GetCurrentProcessId;
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowTextW, IsIconic, IsWindowVisible,
+        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     };
+    struct Found {
+        minimized: bool,
+        own_pid: u32,
+    }
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let found = unsafe { &mut *(lparam.0 as *mut bool) };
+        let found = unsafe { &mut *(lparam.0 as *mut Found) };
         if !unsafe { IsWindowVisible(hwnd) }.as_bool() || !unsafe { IsIconic(hwnd) }.as_bool() {
             return BOOL::from(true);
         }
         let mut buf = [0u16; 256];
         let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
         if len > 0 && String::from_utf16_lossy(&buf[..len as usize]).contains("eFootball") {
-            *found = true;
+            // 自家窗口最小化不是“游戏已最小化”，跳过。
+            let mut pid: u32 = 0;
+            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            if pid != 0 && pid == found.own_pid {
+                return BOOL::from(true);
+            }
+            found.minimized = true;
             return BOOL::from(false);
         }
         BOOL::from(true)
     }
-    let mut found = false;
-    let _ = unsafe { EnumWindows(Some(enum_proc), LPARAM(&mut found as *mut bool as isize)) };
-    found
+    let mut found = Found {
+        minimized: false,
+        own_pid: unsafe { GetCurrentProcessId() },
+    };
+    let _ = unsafe { EnumWindows(Some(enum_proc), LPARAM(&mut found as *mut Found as isize)) };
+    found.minimized
 }
 
 /// 找回被停靠移出屏幕的游戏窗口（`rescue_game_window`，Windows-only）：
@@ -2542,6 +2678,44 @@ mod tests {
     #[test]
     fn open_path_missing_errors() {
         assert!(open_path("/definitely/not/here-12345".to_string(), false).is_err());
+    }
+
+    #[test]
+    fn decode_reg_sz_truncates_at_nul_and_rejects_empty() {
+        // "C:\Steam" + NUL + 垃圾尾巴 → 截断到 NUL，取到路径。
+        let units: Vec<u16> = "C:\\Steam"
+            .encode_utf16()
+            .chain([0, 'x' as u16, 'y' as u16])
+            .collect();
+        assert_eq!(decode_reg_sz(&units).as_deref(), Some("C:\\Steam"));
+        // 无 NUL 也能解；全空 / 只有空白 → None。
+        let plain: Vec<u16> = "D:\\Lib".encode_utf16().collect();
+        assert_eq!(decode_reg_sz(&plain).as_deref(), Some("D:\\Lib"));
+        assert_eq!(decode_reg_sz(&[0u16; 4]), None);
+        assert_eq!(decode_reg_sz(&[]), None);
+        let blank: Vec<u16> = "  ".encode_utf16().collect();
+        assert_eq!(decode_reg_sz(&blank), None);
+    }
+
+    #[test]
+    fn game_not_found_note_distinguishes_installed_from_missing() {
+        assert_eq!(
+            game_not_found_note(false, false),
+            "未定位到游戏本体（eFootball.exe）"
+        );
+        assert_eq!(
+            game_not_found_note(true, false),
+            "游戏已安装（eFootball.exe 已定位）但未找到运行中的游戏窗口（游戏可能未启动）"
+        );
+        // 最小化优先于“已安装”：窗口在，只是缩起来了。
+        assert_eq!(
+            game_not_found_note(true, true),
+            "游戏窗口已最小化，请先还原窗口"
+        );
+        assert_eq!(
+            game_not_found_note(false, true),
+            "游戏窗口已最小化，请先还原窗口"
+        );
     }
 
     #[test]

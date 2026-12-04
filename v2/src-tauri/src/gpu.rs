@@ -89,43 +89,150 @@ pub fn detect_warnings(exe_path: &str) -> (Vec<String>, String) {
     (warnings, notes.join("；"))
 }
 
-/// 写独显偏好（`reg add`，HKCU，无需管理员）。已设置过则返回 `Ok(false)`。
+/// 独显偏好注册表键（`HKCU\Software\Microsoft\DirectX\UserGpuPreferences`）。
+#[cfg(target_os = "windows")]
+const GPU_PREF_KEY: &str = r"Software\Microsoft\DirectX\UserGpuPreferences";
+
+/// 写独显偏好（注册表 API 直写，HKCU，无需管理员）。已设置过则返回 `Ok(false)`。
+/// 旧实现调 `reg.exe` 查询 + 写入（两处 shell-out），启动期会被安全策略拦截；
+/// 改直读/直写后行为不变：已是 `GpuPreference=2;` 就不动，否则写入并返回 `Ok(true)`。
 #[cfg(target_os = "windows")]
 fn ensure_high_performance_pref(exe_path: &str) -> Result<bool, String> {
-    use std::process::Command;
-    let key = r"HKCU\Software\Microsoft\DirectX\UserGpuPreferences";
-    // 先读：已是 GpuPreference=2; 就不动。
-    let query = Command::new("reg")
-        .args(["query", key, "/v", exe_path])
-        .output();
-    if let Ok(out) = query {
-        let text = String::from_utf8_lossy(&out.stdout);
-        if text.contains("GpuPreference=2;") {
-            return Ok(false);
-        }
+    if read_gpu_pref(exe_path).is_some_and(|v| gpu_pref_is_high_performance(&v)) {
+        return Ok(false);
     }
-    let out = Command::new("reg")
-        .args([
-            "add",
-            key,
-            "/v",
-            exe_path,
-            "/t",
-            "REG_SZ",
-            "/d",
-            "GpuPreference=2;",
-            "/f",
-        ])
-        .output()
-        .map_err(|e| format!("reg 命令不可用：{e}"))?;
-    if out.status.success() {
-        Ok(true)
+    write_gpu_pref(exe_path, "GpuPreference=2;")?;
+    Ok(true)
+}
+
+/// 读独显偏好值（`HKCU\...\UserGpuPreferences` 下以 exe 路径为名的 `REG_SZ`）。
+/// 键/值不存在、类型不是 `REG_SZ`、值为空时返回 `None`（调用方按“未设置”处理）。
+#[cfg(target_os = "windows")]
+fn read_gpu_pref(exe_path: &str) -> Option<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_SZ,
+    };
+    let subkey = wide(GPU_PREF_KEY);
+    let value_name = wide(exe_path);
+    let mut hkey = HKEY::default();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let mut buf = [0u16; 1024];
+    let mut size_bytes = (buf.len() * 2) as u32;
+    let mut value_type = REG_SZ;
+    let status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(value_name.as_ptr()),
+            None,
+            Some(&mut value_type),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut size_bytes),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if status != ERROR_SUCCESS || value_type != REG_SZ {
+        return None;
+    }
+    let n = ((size_bytes as usize) / 2).min(buf.len());
+    let end = buf[..n].iter().position(|&c| c == 0).unwrap_or(n);
+    let text = String::from_utf16_lossy(&buf[..end]);
+    let text = text.trim();
+    if text.is_empty() {
+        None
     } else {
-        Err(format!(
-            "reg add 失败：{}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))
+        Some(text.to_string())
     }
+}
+
+/// 写独显偏好值（`REG_SZ`）。键不存在时建键（`RegCreateKeyExW`，与旧
+/// `reg add` 自动建键的口径一致）；失败返回 `Err`（调用方只记 note，不挡
+/// 启动；与旧 `reg add` 失败的口径一致）。
+#[cfg(target_os = "windows")]
+fn write_gpu_pref(exe_path: &str, value: &str) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
+        REG_OPTION_NON_VOLATILE, REG_SZ,
+    };
+    let subkey = wide(GPU_PREF_KEY);
+    let value_name = wide(exe_path);
+    let data = utf16le_bytes(value);
+    let mut hkey = HKEY::default();
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(format!(
+            "打开独显偏好注册表项失败（Win32 错误码 {}）",
+            status.0
+        ));
+    }
+    let status = unsafe {
+        RegSetValueExW(
+            hkey,
+            PCWSTR(value_name.as_ptr()),
+            Some(0),
+            REG_SZ,
+            Some(data.as_slice()),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if status == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(format!("写入独显偏好失败（Win32 错误码 {}）", status.0))
+    }
+}
+
+/// `&str` → NUL 结尾的 UTF-16（注册表 API 入参用；与 `vigem.rs` 的 `wide` 同款）。
+#[cfg(target_os = "windows")]
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 已设独显偏好（`GpuPreference=2;`）即不动（纯函数，可单测；与旧
+/// `reg query` 输出里找 `GpuPreference=2;` 的判断同口径）。
+#[cfg(any(test, target_os = "windows"))]
+fn gpu_pref_is_high_performance(value: &str) -> bool {
+    value.contains("GpuPreference=2;")
+}
+
+/// `REG_SZ` 写盘字节：UTF-16LE + 末尾 NUL（纯函数，可单测）。
+#[cfg(any(test, target_os = "windows"))]
+fn utf16le_bytes(value: &str) -> Vec<u8> {
+    value
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .flat_map(|u| u.to_le_bytes())
+        .collect()
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -149,5 +256,31 @@ mod tests {
             assert!(w.is_empty());
             assert!(note.contains("仅支持 Windows"));
         }
+    }
+
+    #[test]
+    #[cfg(not(target_os = "windows"))]
+    fn gpu_pref_value_check() {
+        assert!(gpu_pref_is_high_performance("GpuPreference=2;"));
+        assert!(!gpu_pref_is_high_performance("GpuPreference=1;"));
+        assert!(!gpu_pref_is_high_performance(""));
+        assert!(!gpu_pref_is_high_performance("GpuPreference=2"));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "windows"))]
+    fn reg_sz_bytes_are_utf16le_with_nul_terminator() {
+        let bytes = utf16le_bytes("GpuPreference=2;");
+        // 16 个字符 + 1 个 NUL，UTF-16LE 每个单元 2 字节。
+        assert_eq!(bytes.len(), 17 * 2);
+        assert_eq!(&bytes[bytes.len() - 2..], &[0, 0]);
+        // 按 REG_SZ 口径解回原文（首个 NUL 截断，与 tools.rs 的
+        // decode_reg_sz 同口径）。
+        let (pairs, rest) = bytes.as_chunks::<2>();
+        assert!(rest.is_empty());
+        let units: Vec<u16> = pairs.iter().map(|c| u16::from_le_bytes(*c)).collect();
+        let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+        assert_eq!(String::from_utf16_lossy(&units[..end]), "GpuPreference=2;");
+        assert_eq!(utf16le_bytes(""), vec![0, 0]);
     }
 }
