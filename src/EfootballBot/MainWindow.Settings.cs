@@ -195,7 +195,7 @@ public partial class MainWindow
     private void CmbOcrEngine_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (PnlUnlimitedOcr is null) return; // XAML 初始化早期可能尚未建好
-        PnlUnlimitedOcr.Visibility = CmbOcrEngine.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
+        PnlUnlimitedOcr.Visibility = Visibility.Collapsed; // 普通界面只保留 Tiny/Small 两个离线档
     }
 
     /// <summary>按当前勾选状态刷新侧车提示（勾选/启用后不再一直显示“已关闭”）。</summary>
@@ -258,17 +258,11 @@ public partial class MainWindow
         CmbCaptureMode.SelectedIndex = _cfg.CaptureMode == EfootballBot.Core.Config.CaptureMode.Dxgi ? 1 : 0;
         CmbMotionMode.SelectedIndex = (int)_cfg.Appearance.MotionMode;
 
-        // OCR 引擎（下拉项：0=SimdPaddle 默认 / 1=RapidV6 / 2=Unlimited-OCR 外部服务 / 3=Rust sidecar；
-        // 旧配置 Windows 值已删引擎，一并落 SimdPaddle）
-        CmbOcrEngine.SelectedIndex = _cfg.OcrEngine switch
-        {
-            OcrEngineKind.RapidV6 => 1,
-            OcrEngineKind.UnlimitedOcr => 2,
-            OcrEngineKind.Sidecar => 3,
-            _ => 0,
-        };
+        // OCR 引擎：下拉只提供两个离线档位（0=Tiny 默认 / 1=Small 精度保险）；
+        // 旧配置里的 RapidV6/Unlimited/Sidecar 在保存时统一归位到 SimdPaddle + 所选档位。
+        CmbOcrEngine.SelectedIndex = _cfg.OcrTier == OcrModelTier.Small ? 1 : 0;
         TxtUnlimitedOcrEndpoint.Text = _cfg.UnlimitedOcr.Endpoint;
-        PnlUnlimitedOcr.Visibility = CmbOcrEngine.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
+        PnlUnlimitedOcr.Visibility = Visibility.Collapsed;
 
         // 手柄后端（进程内代理 / ViGEmBus）：由外层 LoadConfigToUi 的 _loadingConfig 统一屏蔽
         LoadPadBackendUi();
@@ -500,14 +494,9 @@ public partial class MainWindow
         _cfg.Appearance.PageTransition = _cfg.Appearance.AnimationsEnabled;
 #pragma warning restore CS0618
 
-        // 下拉项 → 引擎（0=SimdPaddle 默认 / 1=RapidV6-small / 2=Unlimited-OCR 外部服务 / 3=Rust sidecar）
-        _cfg.OcrEngine = CmbOcrEngine.SelectedIndex switch
-        {
-            1 => OcrEngineKind.RapidV6,
-            2 => OcrEngineKind.UnlimitedOcr,
-            3 => OcrEngineKind.Sidecar,
-            _ => OcrEngineKind.SimdPaddle,
-        };
+        // 下拉项 → 离线引擎档位（0=Tiny 默认 / 1=Small 精度保险）
+        _cfg.OcrEngine = OcrEngineKind.SimdPaddle;
+        _cfg.OcrTier = CmbOcrEngine.SelectedIndex == 1 ? OcrModelTier.Small : OcrModelTier.Tiny;
         string endpoint = TxtUnlimitedOcrEndpoint.Text.Trim();
         if (endpoint.Length > 0) _cfg.UnlimitedOcr.Endpoint = endpoint;
 

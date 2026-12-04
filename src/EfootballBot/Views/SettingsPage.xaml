@@ -352,10 +352,8 @@
                             <views:SettingRow Label="OCR 识别引擎">
                                 <ComboBox x:Name="CmbOcrEngine" x:FieldModifier="internal" HorizontalAlignment="Left" Width="280" SelectedIndex="0"
                                           SelectionChanged="On_CmbOcrEngine_SelectionChanged">
-                                    <ComboBoxItem Content="SimdPaddle（推荐，默认）"/>
-                                    <ComboBoxItem Content="RapidOCR Small（备用）"/>
-                                    <ComboBoxItem Content="Unlimited-OCR（外部服务，慢）"/>
-                                    <ComboBoxItem Content="Rust sidecar（vision-svc，实验：更快但弱字）"/>
+                                    <ComboBoxItem Content="PP-OCRv6 Tiny（默认，快 2.5 倍）"/>
+                                    <ComboBoxItem Content="PP-OCRv6 Small（精度保险）"/>
                                 </ComboBox>
                             </views:SettingRow>
                             <views:SettingRow x:Name="PnlUnlimitedOcr" x:FieldModifier="internal" Label="服务地址" Margin="0,10,0,0" HorizontalContentAlignment="Stretch" Visibility="Collapsed">
@@ -373,11 +371,11 @@
                                     <RowDefinition Height="Auto"/>
                                 </Grid.RowDefinitions>
                                 <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
-                                <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="前两项共用随程序自带的"/><Run Text="离线 PP-OCRv6 Small 模型"/><Run Text="，不联网、不装第三方软件"/></TextBlock>
+                                <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="两项都是随程序自带的"/><Run Text="离线 PP-OCRv6 模型"/><Run Text="，只是模型尺寸不同，不联网、不装第三方软件"/></TextBlock>
                                 <Ellipse Grid.Row="1" Style="{StaticResource BulletDot}"/>
-                                <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="SimdPaddle"/><Run Text=" 更快更稳（真机 1085ms/帧 vs 1764ms），异常时自动回落 RapidOCR"/></TextBlock>
+                                <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="tiny 单帧约 96ms、small 约 241ms，判定逻辑完全不变"/></TextBlock>
                                 <Ellipse Grid.Row="2" Style="{StaticResource BulletDot}"/>
-                                <TextBlock Grid.Row="2" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="Unlimited-OCR 是外部"/><Run Text=" VLM 服务"/><Run Text="（需自行部署 vLLM/SGLang），秒级~数十秒/帧，仅作精度参照；服务不可达自动回落 SimdPaddle"/></TextBlock>
+                                <TextBlock Grid.Row="2" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="侧栏会显示每轮分段耗时（取帧/OCR/YOLO/动作）；切换档位后下次开始挂机生效"/></TextBlock>
                             </Grid>
                             <views:SettingRow Label="OCR 识别频率" Margin="0,8,0,0">
                                 <ComboBox x:Name="CmbOcrInterval" x:FieldModifier="internal" Width="116" SelectedIndex="1">

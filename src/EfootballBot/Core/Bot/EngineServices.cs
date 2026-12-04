@@ -61,7 +61,7 @@ public static class EngineServices
                 return _ocr;
             }
 
-            var created = new OcrRecognizer(cfg.OcrEngine, unlimitedOcr: cfg.UnlimitedOcr, tuning: BuildTuning(cfg), sidecar: cfg.VisionSidecar);
+            var created = new OcrRecognizer(cfg.OcrEngine, unlimitedOcr: cfg.UnlimitedOcr, tuning: BuildTuning(cfg), sidecar: cfg.VisionSidecar, tier: cfg.OcrTier);
             var old = _ocr;
             _ocr = created;
             _ocrKey = key;
@@ -125,7 +125,7 @@ public static class EngineServices
     }
 
     private static string OcrKey(AppConfig cfg)
-        => $"{cfg.OcrEngine}|{cfg.OcrPerf.DetLimitSideLength}|{cfg.OcrPerf.LineReread}|" +
+        => $"{cfg.OcrEngine}|{cfg.OcrTier}|{cfg.OcrPerf.DetLimitSideLength}|{cfg.OcrPerf.LineReread}|" +
            $"{cfg.UnlimitedOcr.Endpoint}|{cfg.UnlimitedOcr.Model}|{cfg.UnlimitedOcr.Prompt}|{cfg.UnlimitedOcr.TimeoutSeconds}|" +
            $"{cfg.VisionSidecar.ExePath}|{cfg.VisionSidecar.ModelsDir}|{cfg.VisionSidecar.Verbose}|" +
            $"{cfg.VisionSidecar.Enabled}";

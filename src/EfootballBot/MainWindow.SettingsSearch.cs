@@ -8,6 +8,7 @@ using EfootballBot.Core.Config;
 using EfootballBot.Core.Input;
 using EfootballBot.Core.Logging;
 using EfootballBot.Core.UI;
+using EfootballBot.Core.Vision;
 using EfootballBot.Views;
 
 // ===========================================================================
@@ -216,8 +217,10 @@ public partial class MainWindow
             yield return new("画面捕获方式", _cfg.CaptureMode.ToString(), def.CaptureMode.ToString(), () => _cfg.CaptureMode = def.CaptureMode);
         if (_cfg.VisionSidecar.Enabled != def.VisionSidecar.Enabled)
             yield return new("Rust 侧车捕获", OnOff(_cfg.VisionSidecar.Enabled), OnOff(def.VisionSidecar.Enabled), () => _cfg.VisionSidecar.Enabled = def.VisionSidecar.Enabled);
-        if (_cfg.OcrEngine != def.OcrEngine)
-            yield return new("OCR 识别引擎", _cfg.OcrEngine.ToString(), def.OcrEngine.ToString(), () => _cfg.OcrEngine = def.OcrEngine);
+        if (_cfg.OcrTier != def.OcrTier || _cfg.OcrEngine != def.OcrEngine)
+            yield return new("OCR 识别档", _cfg.OcrTier == OcrModelTier.Tiny ? "tiny" : "small",
+                def.OcrTier == OcrModelTier.Tiny ? "tiny" : "small",
+                () => { _cfg.OcrEngine = def.OcrEngine; _cfg.OcrTier = def.OcrTier; });
         if (_cfg.Appearance.MotionMode != def.Appearance.MotionMode)
             yield return new("页面切换动效", MotionModeName(_cfg.Appearance.MotionMode), MotionModeName(def.Appearance.MotionMode), () => _cfg.Appearance.MotionMode = def.Appearance.MotionMode);
         if (_cfg.Hotkey.Enabled != def.Hotkey.Enabled)
