@@ -2,7 +2,7 @@
 
 > 读者：接手继续重构 / 完善 Rust 版的 AI。
 > 代码：`D:/x/efootball-bot-v2`（git worktree，分支 `v2-tauri`）。
-> 基线：远程 HEAD `7fe18ed`，**下列已修项均未 commit**，你从远程拉不到。
+> 基线：修复已提交为 `f2829e2` 并推送到 `origin/v2-tauri`，直接 pull 即可。
 > 姊妹文档：`v2-status-summary.md`（一页汇总）、`v2-fixes-applied.md`（改法详解）、
 > `v2-evidence-report.md` + `docs/evidence/`（日志原文）。本文是三者的合并版。
 
@@ -131,7 +131,7 @@ let backend = match (self.cfg.capture_mode.as_i32() == 1, hwnd) {
 
 ---
 
-## 二、未修 7 项（你要继续做）
+## 二、未修 6 项（你要继续做）
 
 ### B1. 五大业务场景一轮都没跑过 ⚠️ 最高优先级
 
@@ -146,31 +146,25 @@ let backend = match (self.cfg.capture_mode.as_i32() == 1, hwnd) {
 - 要做：按进程名/标题找游戏 HWND（参考 v1 的 `GameWindow`），带 HWND 复用校验（IsWindow + 属主进程存活）。
 - 做完：`engine.rs` 的 `(true, 0) => "auto"` 改回传真实 hwnd。
 
-### B3. 代码未提交
+### B3. CI `v2-tauri.yml` 未推送
 
-- 11 条修复全在工作区，`git status`：6 改 + `v2/vendor/`（17MB）+ 2 examples。
-- 影响：换机即丢、CI 验不了、别人复现不了。
-- 要做：一次 commit（建议按「修复 + 文档」拆两个 commit）后 push。
-
-### B4. CI `v2-tauri.yml` 未推送
-
-- 现状：本机 gh 令牌缺 `workflow` scope，push 被拒。
+- 现状：本机 gh 令牌缺 `workflow` scope，工作流文件推不上去（代码本身已推送）。
 - 要做：换有 workflow 权限的令牌，或走网页端上传。
 
-### B5. `daily-stats.json` 兼容未验
+### B4. `daily-stats.json` 兼容未验
 
 - 现状：只验了 `config.json` 能读能跑。
 - 未验：统计文件读、写回、跨天切分、字段完整性。
 - 要做：实机跑满一天，或用造好的跨天数据喂 `DailyStatsStore`。
 
-### B6. 运行日志不落盘 ⚠️ 新发现
+### B5. 运行日志不落盘 ⚠️ 新发现
 
 - 代码证据：`fn log` 只 `push_log` 进内存环形缓冲，`logs()` 也只读内存，**全仓库无写文件路径**。
 - 后果：用户报「挂着挂着停了」，事后零证据。
 - 要做：加 `data\logs\v2-YYYYMMDD.log` 追加写 + 大小上限轮转；`last_error` 同时落一条。
 - 我认为优先级高于包体瘦身。
 
-### B7. 包体与 DPI 两项次要
+### B6. 包体与 DPI 两项次要
 
 - 包体：实测 msi 43.70 MiB / nsis 38.84 MiB / 装后 77MB。**不是 115MB**（那是早期侧车方案的 zip）。此前「未瘦身」严重性下调。
 - DPI：MinGW ld 报 `.rsrc merge failure: multiple non-default manifests`，manifest 决定 DPI 感知；多屏/非 100% 缩放未验。建议改 msvc 工具链打包后重验。
@@ -219,8 +213,7 @@ cargo tauri build                                          # msi + nsis
 
 ## 六、建议顺序
 
-1. 提交推送（B3、B4）
-2. 跑五大场景（B1）
-3. 窗口定位（B2），随后把 A6 降级改回真实 hwnd
-4. 日志落盘（B6）
-5. daily-stats 兼容（B5）→ 包体/DPI（B7）
+1. 跑五大场景（B1）
+2. 窗口定位（B2），随后把 A6 降级改回真实 hwnd
+3. 日志落盘（B5）
+4. daily-stats 兼容（B4）→ 包体/DPI（B6）

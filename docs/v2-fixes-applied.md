@@ -1,7 +1,7 @@
 # eFootball Bot v2 · 我实际改了什么（逐条修复清单）
 
-> 给重构 AI：以下 11 条修复**只存在于本地工作区 `D:/x/efootball-bot-v2`，尚未 commit**。
-> 远程 `v2-tauri` HEAD 是 `7fe18ed`，**不含这些改动**。你手上没有这些代码，需要照单重做。
+> 给重构 AI：以下 11 条修复已提交为 `f2829e2` 并推送到 `origin/v2-tauri`，pull 即可拿到代码。
+> 本文保留逐条改法，便于对照检查实现细节、或在你重写时逐条核对。
 > 每条给出：现象 → 真因 → 具体改法 → 文件位置。改法按实际 diff 写，不是猜测。
 
 ---
@@ -181,4 +181,4 @@ cargo tauri build                                          # 产出 msi + nsis
 ## 改动规模
 
 `git status`：6 个文件修改（bot_host.rs +396/-95 为主），新增 `v2/vendor/`（17MB）与两个 examples。
-未提交，未打 tag，未发 Release。
+已提交 `f2829e2` 并推送；未打 tag，未发 Release。

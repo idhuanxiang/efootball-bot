@@ -1,7 +1,7 @@
 # 采集环境
 采集时间: 2026-12-04 09:50 (GMT+8)
 主机: Windows (x64)
-项目: D:/x/efootball-bot-v2  (git worktree, 分支 v2-tauri, 远程 HEAD 7fe18ed)
+项目: D:/x/efootball-bot-v2  (git worktree, 分支 v2-tauri, 采集时基线 7fe18ed；修复后为 f2829e2)
 Rust: cargo 1.100.x / rustc (release profile, target x86_64-pc-windows-msvc? 链接器为 MinGW ld)
 前端: Vite 6.4.6 + tsc --noEmit
 Tauri: 2.x, tauri CLI 打包 msi(wix) + nsis(makensis)
