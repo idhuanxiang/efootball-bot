@@ -3,11 +3,14 @@
 //! 与 C# `NetworkProbe.TcpLatency` / `Measure` / `ResolveDomain` 同口径：
 //! 失败或超时一律返回 -1，永不抛错。
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::icmp::icmp_ping;
 use crate::servers::ProbeMethod;
+use crate::store::ProbeTarget;
 
 /// TCP 建连延迟（毫秒）；失败/超时返回 -1，永不抛错。
 #[must_use]
@@ -56,6 +59,109 @@ pub fn measure_detailed(ip: IpAddr, method: ProbeMethod, timeout: Duration) -> (
                 },
             )
         }
+    }
+}
+
+/// 目标的测速方式：ICMP 目标走回显、其余走 TCP 建连。
+#[must_use]
+pub fn target_method(t: &ProbeTarget) -> ProbeMethod {
+    if t.use_icmp {
+        ProbeMethod::Icmp
+    } else {
+        ProbeMethod::Tcp(t.port)
+    }
+}
+
+/// 目标的候选 IP：域名先解析（失败为空）、IP 直接解析。
+///
+/// O1：原来 `monitor.rs` 与 `bot_host.rs` 各写一份 `measure_target`，
+/// 解析 + 逐 IP 测的逻辑一字不差——本函数是唯一实现。
+#[must_use]
+pub fn target_ips(t: &ProbeTarget) -> Vec<IpAddr> {
+    match &t.domain {
+        Some(d) => resolve_domain(d),
+        None => {
+            t.ip.parse::<IpAddr>()
+                .map_or_else(|_| Vec::new(), |ip| vec![ip])
+        }
+    }
+}
+
+/// 带 DNS 缓存的 [`target_ips`]（监控 1Hz 轮次用；见 [`DnsCache`]）。
+#[must_use]
+pub fn target_ips_cached(t: &ProbeTarget, dns: &DnsCache) -> Vec<IpAddr> {
+    match &t.domain {
+        Some(d) => dns.ips_for(d, resolve_domain),
+        None => {
+            t.ip.parse::<IpAddr>()
+                .map_or_else(|_| Vec::new(), |ip| vec![ip])
+        }
+    }
+}
+
+/// 逐 IP 测、取首个成功值；返回 `(毫秒, 用到的 IP)`，全失败时 `(-1, None)`。
+#[must_use]
+pub fn measure_first_success(
+    ips: &[IpAddr],
+    method: ProbeMethod,
+    timeout: Duration,
+) -> (i32, Option<IpAddr>) {
+    for ip in ips {
+        let ms = measure(*ip, method, timeout);
+        if ms >= 0 {
+            return (ms, Some(*ip));
+        }
+    }
+    (-1, None)
+}
+
+/// 单目标测速（域名解析 + 逐 IP 取首个成功）：`monitor.rs` 与
+/// `bot_host.rs::measure_all` 共用，替代两处重复的 `measure_target`。
+#[must_use]
+pub fn measure_target_ms(t: &ProbeTarget, timeout: Duration) -> i32 {
+    measure_first_success(&target_ips(t), target_method(t), timeout).0
+}
+
+/// DNS 解析缓存（O1）：监控每轮 1Hz 都对域名目标调 `resolve_domain`
+///（种子表含 5 个域名目标，每轮 5 次解析、每次另起线程 + 最长等 1.5s；
+/// 解析结果几乎不变）。按域名缓存结果，默认 TTL 300s——5 个域名目标
+/// 的解析从每秒 5 次降到每 300 秒 5 次；空结果也缓存
+///（死域名不值得每秒重查）。`Mutex` 保护，监控的并行测速线程共用一把。
+pub struct DnsCache {
+    ttl: Duration,
+    map: Mutex<HashMap<String, (Vec<IpAddr>, Instant)>>,
+}
+
+impl DnsCache {
+    /// 默认 TTL 300s。
+    #[must_use]
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            map: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// 取缓存的解析结果；未命中/过期时调 `resolve` 解析并缓存后返回。
+    pub fn ips_for(&self, domain: &str, resolve: impl FnOnce(&str) -> Vec<IpAddr>) -> Vec<IpAddr> {
+        if let Ok(map) = self.map.lock() {
+            if let Some((ips, at)) = map.get(domain) {
+                if at.elapsed() < self.ttl {
+                    return ips.clone();
+                }
+            }
+        }
+        let ips = resolve(domain);
+        if let Ok(mut map) = self.map.lock() {
+            map.insert(domain.to_string(), (ips.clone(), Instant::now()));
+        }
+        ips
+    }
+}
+
+impl Default for DnsCache {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(300))
     }
 }
 
@@ -168,5 +274,47 @@ mod tests {
             reason.contains("仅 Windows"),
             "原因应写明平台限制，得到 {reason}"
         );
+    }
+
+    #[test]
+    fn dns_cache_hits_within_ttl_and_misses_after_expiry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let cache = DnsCache::new(Duration::from_secs(300));
+        let resolve = |_d: &str| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            vec![IpAddr::from([127, 0, 0, 1])]
+        };
+        let first = cache.ips_for("example.com", resolve);
+        let second = cache.ips_for("example.com", resolve);
+        assert_eq!(first, second);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "TTL 内第二次应命中缓存，不再解析"
+        );
+        // TTL=0 时每次都过期：每次调用都重新解析。
+        let nocache = DnsCache::new(Duration::ZERO);
+        let _ = nocache.ips_for("example.com", resolve);
+        let _ = nocache.ips_for("example.com", resolve);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn measure_first_success_picks_first_reachable_ip() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("应能绑定回环端口");
+        let port = listener.local_addr().expect("应有本地地址").port();
+        let dead = IpAddr::from([127, 0, 0, 2]);
+        let live = IpAddr::from([127, 0, 0, 1]);
+        let (ms, used) = measure_first_success(
+            &[dead, live],
+            ProbeMethod::Tcp(port),
+            Duration::from_millis(1200),
+        );
+        assert!(ms >= 0, "第二个 IP 可达，应测出延迟");
+        assert_eq!(used, Some(live));
+        let (ms, used) =
+            measure_first_success(&[dead], ProbeMethod::Tcp(port), Duration::from_millis(500));
+        assert_eq!((ms, used), (-1, None));
     }
 }

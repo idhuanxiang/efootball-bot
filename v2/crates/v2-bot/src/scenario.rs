@@ -89,6 +89,13 @@ pub trait Scenario: Send {
         String::new()
     }
 
+    /// 当前组别数字（O1：`division()` 是展示串 `"Division 8"`，宿主侧
+    /// `parse::<i32>()` 永远失败，`BotStatus.division` 恒为 0、前端恒显 —；
+    /// 数值版由有组别信息的场景直接返回数字，默认 0 = 未知）。
+    fn division_number(&self) -> u32 {
+        0
+    }
+
     /// 当前评分（AI 天梯主页读数）。无该信息时返回 0。
     fn rating(&self) -> u32 {
         0

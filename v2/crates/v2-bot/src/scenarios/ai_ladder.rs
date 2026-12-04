@@ -484,6 +484,11 @@ impl Scenario for AiLadderScenario {
             .unwrap_or_default()
     }
 
+    // O1：数值版组别（与 `division()` 同源，宿主不再解析展示串）。
+    fn division_number(&self) -> u32 {
+        self.last_division.map(|d| d.max(0) as u32).unwrap_or(0)
+    }
+
     fn rating(&self) -> u32 {
         self.last_rating.map(|r| r.max(0) as u32).unwrap_or(0)
     }

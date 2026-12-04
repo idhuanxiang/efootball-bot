@@ -75,6 +75,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             probes,
             focused_hub_slot,
             popup_buttons: Vec::new(),
+            ..Default::default()
         };
         obs.popup_buttons = v2_bot::popup_brain::PopupBrain::find_buttons_with_frame(&obs, &frame);
         let page = brain.classify(&obs);

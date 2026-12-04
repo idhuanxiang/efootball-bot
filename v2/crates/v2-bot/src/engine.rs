@@ -595,6 +595,16 @@ impl BotEngine {
             .unwrap_or_default()
     }
 
+    /// 当前组别数字（O1：与 `division()` 同源的数值版；宿主侧直接用它，
+    /// 不再解析 `"Division 8"` 展示串——旧写法 `parse::<i32>()` 恒失败，
+    /// `BotStatus.division` 恒为 0，前端组别恒显 —）。
+    #[must_use]
+    pub fn division_number(&self) -> u32 {
+        self.active
+            .map(|i| self.scenarios[i].division_number())
+            .unwrap_or(0)
+    }
+
     /// 当前评分（G23：从当前场景回填；无则 0，不编造）。
     #[must_use]
     pub fn rating(&self) -> u32 {
@@ -947,7 +957,8 @@ impl BotEngine {
         // 停机（`InputNotResponding`）。水印页/球场页（InMatch，时钟一直在变）
         // 与 DryRun 跳过；指纹短于 12 字不判（C# `MinSignatureChars`）。
         if !self.cfg.dry_run && page != PageKind::InMatch {
-            let fp = crate::ocr_norm::normalize_text(&obs.joined_text());
+            // O1：归一串走 Observation 的每帧缓存，不再每拍重拼重归一。
+            let fp = obs.normalized_joined();
             if fp.chars().count() >= 12 {
                 if fp == self.liveness_text {
                     if let Some(since) = self.liveness_since {
@@ -959,7 +970,7 @@ impl BotEngine {
                         }
                     }
                 } else {
-                    self.liveness_text = fp;
+                    self.liveness_text = fp.to_string();
                     self.liveness_since = Some(Instant::now());
                     self.liveness_actions = 0;
                 }
@@ -971,11 +982,8 @@ impl BotEngine {
         if self.daily_stats.is_some() {
             let now = SystemTime::now();
             let session_start = *self.stats_session_start.get_or_insert(now);
-            let mode = self
-                .active
-                .map(|i| self.scenarios[i].id())
-                .unwrap_or("")
-                .to_string();
+            // O1：`id()` 本就是 `&'static str`，直接传，不再每拍 `to_string()`。
+            let mode = self.active.map(|i| self.scenarios[i].id()).unwrap_or("");
             if let Some(store) = self.daily_stats.as_mut() {
                 store.observe(
                     now,
@@ -983,7 +991,7 @@ impl BotEngine {
                     self.matches_done as i32,
                     self.key_matches as i32,
                     self.maxed_count as i32,
-                    &mode,
+                    mode,
                 );
                 if self
                     .stats_last_flush_at
@@ -1385,6 +1393,7 @@ impl BotEngine {
             probes,
             focused_hub_slot,
             popup_buttons: Vec::new(),
+            ..Default::default()
         };
         obs.popup_buttons = PopupBrain::find_buttons_with_frame(&obs, frame);
         Ok(obs)

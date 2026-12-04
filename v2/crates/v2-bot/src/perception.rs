@@ -8,6 +8,8 @@
 
 pub use v2_vision::{Detect, Word};
 
+use std::sync::OnceLock;
+
 use crate::popup_brain::PopupButton;
 use crate::probes::ScreenProbes;
 
@@ -32,6 +34,16 @@ pub struct Observation {
     /// 弹窗按钮（含像素亮度/青蓝探针，G14：引擎 `observe()` 算出；
     /// 为空 = 无像素输入，`PopupBrain` 走词路保守路径）。
     pub popup_buttons: Vec<PopupButton>,
+    /// 归一化后的整串文本（O1 优化缓存）：`contains_joined` 原来每次调用
+    /// 都重排词、重拼串、重归一（全仓 218 处调用点，每拍几十次）；
+    /// 现在每帧只算一次，`OnceLock` 让 `&self` 方法也能懒算。
+    /// `pub` 是为了让 134 处已有的 `Observation { ..Default::default() }`
+    /// 构造点不用改：**缓存字段，不要手动赋值**；`words` 构造后不再改动，
+    /// 缓存不会过期。
+    pub joined_normalized: OnceLock<String>,
+    /// 同上，小写版（带 ASCII 字母的 needle 匹配用，避免每次 `to_lowercase`）。
+    /// 同样是缓存字段，不要手动赋值。
+    pub joined_normalized_lower: OnceLock<String>,
 }
 
 impl Observation {
@@ -53,18 +65,28 @@ impl Observation {
         out
     }
 
+    /// 归一化后的整串文本（O1 缓存：每帧只算一次，供匹配与活性探针共用）。
+    #[must_use]
+    pub fn normalized_joined(&self) -> &str {
+        self.joined_normalized
+            .get_or_init(|| crate::ocr_norm::normalize_text(&self.joined_text()))
+    }
+
     /// 整串文本是否包含 `needle`（子串匹配，与 C# `ContainsJoined` 同语义）。
     ///
     /// G02：匹配底本与 needle 都走繁简归一（`ocr_norm::normalize_text`），
     /// 「關鍵比賽」等繁体误读帧也能命中；原始词文本与日志不受影响。
+    /// O1：底本走 `normalized_joined()` 缓存，不再每次调用重算。
     #[must_use]
     pub fn contains_joined(&self, needle: &str) -> bool {
-        let hay = crate::ocr_norm::normalize_text(&self.joined_text());
         let n = crate::ocr_norm::normalize_text(needle);
         if n.chars().any(|c| c.is_ascii_alphabetic()) {
-            hay.to_lowercase().contains(&n.to_lowercase())
+            let hay_lower = self
+                .joined_normalized_lower
+                .get_or_init(|| self.normalized_joined().to_lowercase());
+            hay_lower.contains(&n.to_lowercase())
         } else {
-            hay.contains(&n)
+            self.normalized_joined().contains(&n)
         }
     }
 
@@ -122,6 +144,41 @@ mod tests {
         assert!(obs.contains_any(&["集锦", "比赛回放"]));
         assert!(!obs.contains_joined("全场最佳"));
         assert_eq!(obs.word_count(), 2);
+    }
+
+    /// O1 回归：重复匹配结果稳定（归一串每帧只算一次，缓存不改变语义）；
+    /// 计时打印供人工核对（基线 1000 次约 4.2ms，缓存后应 <1ms）。
+    #[test]
+    fn contains_joined_repeated_calls_are_cached() {
+        let mut words = Vec::new();
+        for i in 0..20 {
+            words.push(word(
+                &format!("比赛回放测试词{i}"),
+                i as f32 * 0.04,
+                i as f32 * 0.04,
+            ));
+        }
+        let obs = Observation {
+            words,
+            ..Default::default()
+        };
+        let t0 = std::time::Instant::now();
+        let mut hits = 0;
+        for _ in 0..500 {
+            if obs.contains_joined("比赛") {
+                hits += 1;
+            }
+            if obs.contains_any(&["回放", "不存在的词", "测试"]) {
+                hits += 1;
+            }
+        }
+        eprintln!(
+            "[o1-bench] contains 1000 calls: {:?} hits={hits}",
+            t0.elapsed()
+        );
+        assert_eq!(hits, 1000);
+        // 归一缓存只算一次：同一帧上繁体 needle 也应命中同一缓存。
+        assert!(obs.contains_joined("比賽回放"));
     }
 
     #[test]

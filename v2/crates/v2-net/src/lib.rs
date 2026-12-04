@@ -50,7 +50,10 @@ pub use p2p::{
     UDP_RULE_NAME,
 };
 pub use parse::{compute_jitter, compute_p95, parse_udp_packet, ParsedUdpPacket};
-pub use probe::{measure, measure_detailed, resolve_domain, resolve_domain_timeout, tcp_latency};
+pub use probe::{
+    measure, measure_detailed, measure_first_success, measure_target_ms, resolve_domain,
+    resolve_domain_timeout, target_ips, target_ips_cached, target_method, tcp_latency, DnsCache,
+};
 pub use servers::{
     infer_method, load_seed_servers, localize_label, ProbeMethod, SeedServer, ServerKind,
     SEED_DOMAINS,

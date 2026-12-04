@@ -24,7 +24,7 @@ use crate::error::NetError;
 use crate::flows::{mode_for, now_ms, FlowTable, SESSION_IDLE_MS};
 use crate::game_ping::{sample as game_ping_sample, GamePingConfig};
 use crate::parse::compute_p95;
-use crate::probe::{measure, resolve_domain};
+use crate::probe::{measure, measure_first_success, target_ips_cached, target_method, DnsCache};
 use crate::servers::{localize_label, ProbeMethod};
 use crate::snapshot::{bars_from_ms, grade_of, ConnSnapshot, MatchSummary};
 use crate::store::ProbeTarget;
@@ -478,6 +478,9 @@ impl NetMonitor {
         let generation = Arc::clone(&self.generation);
         let shared = Arc::clone(&self.shared);
         let stop_flag = Arc::clone(&self.stop_flag);
+        // O1：域名解析缓存（默认 TTL 300s）：种子表含 5 个域名目标，
+        // 无缓存时每轮（1Hz）解析 5 次、有缓存时每 300 秒才解析 5 次。
+        let dns_cache = Arc::new(DnsCache::default());
         // G22：直连基准用的 game 类目标（id/ip/国家/地区），1Hz 轮次里取最快一条。
         let game_targets: Vec<(u32, String, String, String)> = monitored
             .iter()
@@ -497,7 +500,7 @@ impl NetMonitor {
                 let results: Vec<(u32, String, String, i32)> = thread::scope(|s| {
                     let mut handles = Vec::with_capacity(round.len());
                     for t in &round {
-                        handles.push(s.spawn(|| measure_target(t)));
+                        handles.push(s.spawn(|| measure_target(t, &dns_cache)));
                     }
                     handles
                         .into_iter()
@@ -699,32 +702,14 @@ impl Drop for NetMonitor {
 
 /// 测一个目标：域名先解析，逐 IP 测，取首个成功值；全部失败返回 -1。
 /// 返回 `(id, label, 实际 IP, ms)`。
-fn measure_target(t: &ProbeTarget) -> (u32, String, String, i32) {
-    let method = if t.use_icmp {
-        ProbeMethod::Icmp
-    } else {
-        ProbeMethod::Tcp(t.port)
-    };
+/// 单目标测速（与 `bot_host.rs::measure_all` 同口径，见 `probe::measure_target_ms`；
+/// O1：解析 + 逐 IP 测的逻辑已收进 `probe`，这里只剩“域名走缓存 + 组装返回值”。
+/// 域名解析走 `dns` 缓存（TTL 300s），IP 目标直接解析。
+fn measure_target(t: &ProbeTarget, dns: &DnsCache) -> (u32, String, String, i32) {
     let timeout = Duration::from_millis(1500);
-    let ips: Vec<IpAddr> = match &t.domain {
-        Some(d) => resolve_domain(d),
-        None => {
-            t.ip.parse::<IpAddr>()
-                .map_or_else(|_| Vec::new(), |ip| vec![ip])
-        }
-    };
-    let mut ms = -1;
-    let mut used_ip = t.ip.clone();
-    for ip in &ips {
-        ms = measure(*ip, method, timeout);
-        if ms >= 0 {
-            used_ip = ip.to_string();
-            break;
-        }
-    }
-    if ips.is_empty() {
-        used_ip = t.ip.clone();
-    }
+    let ips = target_ips_cached(t, dns);
+    let (ms, used) = measure_first_success(&ips, target_method(t), timeout);
+    let used_ip = used.map_or_else(|| t.ip.clone(), |ip| ip.to_string());
     (t.id, t.label.clone(), used_ip, ms)
 }
 
@@ -1059,6 +1044,25 @@ mod tests {
         assert!(m.start(vec![t], false).is_err());
         assert!(!m.monitoring());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn measure_target_uses_dns_cache_for_domain_targets() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("应能绑定回环端口");
+        let port = listener.local_addr().expect("应有本地地址").port();
+        let mut t = monitored_target();
+        t.domain = Some("localhost".to_string());
+        t.ip = "localhost".to_string();
+        t.port = port;
+        let dns = DnsCache::default();
+        let (id, _label, used_ip, ms) = measure_target(&t, &dns);
+        assert_eq!(id, 1);
+        assert!(ms >= 0, "localhost 应解析并测通回环，得到 {ms}");
+        assert_eq!(used_ip, "127.0.0.1");
+        // 第二次走缓存：结果一致（解析次数由 probe 的 DnsCache 单测覆盖）。
+        let (_, _, used_ip2, ms2) = measure_target(&t, &dns);
+        assert_eq!((used_ip2, ms2 >= 0), (used_ip, true));
     }
 
     #[test]

@@ -39,10 +39,7 @@ use v2_bot::scenarios::{all_scenarios, find_module, MODULES};
 use v2_core::config::PadBackendKind;
 use v2_core::config::{config_path, daily_stats_path, data_dir};
 use v2_core::{AppConfig, CalDate, DailyStatsStore};
-use v2_net::{measure, resolve_domain};
-use v2_net::{
-    MatchSummary, NetMonitor, ProbeMethod, ProbeTarget, TargetKind, TargetStore, STORE_VERSION,
-};
+use v2_net::{MatchSummary, NetMonitor, ProbeTarget, TargetKind, TargetStore, STORE_VERSION};
 
 use crate::audio;
 use crate::file_log;
@@ -1769,7 +1766,9 @@ impl BotHost {
                     .map(|t| {
                         s.spawn(|| TargetResult {
                             id: t.id,
-                            ms: measure_target(t),
+                            // O1：单目标测速走 v2-net 共用实现（与监控轮次同口径；
+                            // 原来这里有一份与 monitor.rs 一字不差的 `measure_target`）。
+                            ms: v2_net::measure_target_ms(t, Duration::from_millis(1500)),
                         })
                     })
                     .collect();
@@ -1998,31 +1997,6 @@ fn load_net_targets_if_needed(
         });
     }
     Ok(())
-}
-
-/// 测一个目标（与 `NetMonitor` 的单目标口径一致：域名先解析逐 IP 测，
-/// 取首个成功值；ICMP 目标走回显、其余走 TCP 建连；超时 1500ms；失败 -1）。
-fn measure_target(t: &ProbeTarget) -> i32 {
-    let method = if t.use_icmp {
-        ProbeMethod::Icmp
-    } else {
-        ProbeMethod::Tcp(t.port)
-    };
-    let timeout = Duration::from_millis(1500);
-    let ips: Vec<IpAddr> = match &t.domain {
-        Some(d) => resolve_domain(d),
-        None => {
-            t.ip.parse::<IpAddr>()
-                .map_or_else(|_| Vec::new(), |ip| vec![ip])
-        }
-    };
-    for ip in &ips {
-        let ms = measure(*ip, method, timeout);
-        if ms >= 0 {
-            return ms;
-        }
-    }
-    -1
 }
 
 /// `ProbeTarget` → `TargetDto`（`kind` 转成前端约定的字符串）。
@@ -2537,7 +2511,10 @@ fn worker_loop_degraded(deps: LoopDeps, reason: String) {
                     e.maxed_count(),
                     e.is_paused(),
                     e.active_scenario_id().map(str::to_string),
-                    e.division(),
+                    // O1：直接取数值版组别；旧写法 `e.division()` 是
+                    // `"Division 8"` 展示串，`parse::<i32>()` 恒失败，
+                    // `BotStatus.division` 恒为 0。
+                    e.division_number(),
                     e.rating(),
                 );
                 let dump = e.take_failure_dump_request();
@@ -2553,7 +2530,7 @@ fn worker_loop_degraded(deps: LoopDeps, reason: String) {
                 st.maxed_count = counters.3;
                 st.paused = counters.4;
                 st.active_scenario = counters.5.clone();
-                st.division = counters.6.parse::<i32>().unwrap_or(0);
+                st.division = counters.6 as i32; // O1: counters.6 已是数值版组别
                 st.rating = counters.7 as i32;
                 st.engine_stopped = stopped;
             }
@@ -3230,7 +3207,8 @@ fn worker_loop_windows_tick(
                     e.maxed_count(),
                     e.is_paused(),
                     e.active_scenario_id().map(str::to_string),
-                    e.division(),
+                    // O1：数值版组别（见降级循环同处注释）。
+                    e.division_number(),
                     e.rating(),
                 );
                 let park_restore = e.take_park_restore_request();
@@ -3262,7 +3240,7 @@ fn worker_loop_windows_tick(
                 st.maxed_count = counters.3;
                 st.paused = counters.4;
                 st.active_scenario = counters.5.clone();
-                st.division = counters.6.parse::<i32>().unwrap_or(0);
+                st.division = counters.6 as i32; // O1: counters.6 已是数值版组别
                 st.rating = counters.7 as i32;
                 st.engine_stopped = stopped;
                 apply_side_channel(&mut st, &outcome);

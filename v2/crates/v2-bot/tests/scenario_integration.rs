@@ -444,6 +444,7 @@ fn ai_ladder_full_match_two_rounds_then_stop_after_matches() {
     assert_eq!(s.step(&al_division_home("组别8"), &c), BotAction::Confirm);
     assert_eq!(s.last_division(), Some(8));
     assert_eq!(s.division(), "Division 8");
+    assert_eq!(s.division_number(), 8);
     assert_eq!(s.step(&ml_match_start(), &c), BotAction::Confirm);
     assert_eq!(s.step(&ml_inmatch(), &c), BotAction::Nothing);
     assert_eq!(s.step(&ml_fulltime(), &c), BotAction::Confirm);
@@ -475,6 +476,37 @@ fn ai_ladder_reaches_division_target_after_match_then_stops() {
     assert!(s.should_stop());
     assert_eq!(s.last_division(), Some(3));
     assert_eq!(s.division(), "Division 3");
+    assert_eq!(s.division_number(), 3);
+}
+
+/// O1：引擎的数值版组别与场景一致；旧链路宿主解析 `"Division 8"`
+/// 展示串恒失败，`BotStatus.division` 恒为 0。
+#[test]
+fn engine_division_number_matches_scenario() {
+    let mut engine = BotEngine::new(cfg());
+    for s in all_scenarios() {
+        engine.register(s);
+    }
+    assert_eq!(engine.division_number(), 0);
+    assert!(engine.set_active("intlladder"));
+    assert_eq!(engine.division_number(), 0);
+    // 组别主页连泵：首拍 Flow 等待（`handle_flow`），随后 Home 侧解析组别；
+    // 中间动作经引擎派发（PopupBrain/MatchBrain 可能介入）不硬钉，
+    // 只断言有限拍内读出组别 8（旧链路这里恒为 0）。
+    assert_eq!(
+        engine.tick(&al_division_home("组别8")),
+        BotAction::Wait(700)
+    );
+    let mut read = false;
+    for _ in 0..5 {
+        let _ = engine.tick(&al_division_home("组别8"));
+        if engine.division_number() == 8 {
+            read = true;
+            break;
+        }
+    }
+    assert!(read, "5 拍内应读出组别 8");
+    assert_eq!(engine.division(), "Division 8");
 }
 
 // ---------- Stud：完整购买 / 培训 ----------
