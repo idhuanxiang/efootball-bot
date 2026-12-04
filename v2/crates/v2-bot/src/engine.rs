@@ -169,6 +169,11 @@ pub struct HotApplyReport {
     pub needs_restart: Vec<String>,
 }
 
+/// PerfTrace 行的宿主接收端（任务 7）：宿主接线后，分段耗时经宿主日志通道
+/// 进内存环 + 文件日志。`Box<dyn FnMut>` 直接放字段会触发
+/// `clippy::type_complexity`，故抽成别名。
+type PerfTraceSink = Box<dyn FnMut(&str) + Send>;
+
 pub struct BotEngine {
     cfg: AppConfig,
     popup: PopupBrain,
@@ -261,6 +266,9 @@ pub struct BotEngine {
     restart_request_pending: bool,
     /// 上次 PerfTrace 日志时间（G32：每 60s 一条分段耗时）。
     perf_last_log_at: Option<Instant>,
+    /// PerfTrace 日志宿（任务 7）：宿主接线后，分段耗时经宿主日志通道
+    /// 进内存环 + 文件日志；`None` 时仍走 `eprintln!`（单测 / 无宿主不断流）。
+    perf_trace_sink: Option<PerfTraceSink>,
     /// 上次见到 FullTime 的时刻（TitleGrace 赛后链 90s 档用）。
     last_fulltime_at: Option<Instant>,
     /// 上次见到 LeaguePage 的时刻（TitleGrace 3 分钟流程记忆用）。
@@ -326,6 +334,7 @@ impl BotEngine {
             key_matches_baseline: 0,
             restart_request_pending: false,
             perf_last_log_at: None,
+            perf_trace_sink: None,
             last_fulltime_at: None,
             last_league_at: None,
         }
@@ -1425,11 +1434,53 @@ impl BotEngine {
             .collect()
     }
 
+    /// 接入 PerfTrace 日志宿（任务 7）：宿主把引擎每 60s 的分段耗时经
+    /// `push_log` 写进内存环 + 文件日志；未接线时仍走 `eprintln!`。
+    pub fn set_perf_trace_sink(&mut self, sink: PerfTraceSink) {
+        self.perf_trace_sink = Some(sink);
+    }
+
+    /// PerfTrace 节流门：首条放行，之后每 60s 放行一条（总耗时与分段共用）。
+    fn perf_trace_due(&self) -> bool {
+        self.perf_last_log_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+    }
+
+    /// 发一条 PerfTrace 行：有宿走宿主日志通道（任务 7），无宿走 `eprintln!`。
+    fn emit_perf_trace(&mut self, line: &str) {
+        if let Some(sink) = self.perf_trace_sink.as_mut() {
+            sink(line);
+        } else {
+            eprintln!("{line}");
+        }
+    }
+
+    /// PerfTrace 总耗时行（纯格式，可单测）。
+    fn perf_trace_total_line(total_ms: u128, consecutive_errors: u32) -> String {
+        format!("[PerfTrace] run_step 总耗时 {total_ms}ms（连续异常 {consecutive_errors} 次）")
+    }
+
+    /// PerfTrace 分段行（纯格式，可单测）：末尾带本次动作——执行段 1516ms
+    /// 之谜（任务 5）就是 `Wait(1500)` 的合法等待，下次只看日志就能定性，
+    /// 不用再翻代码算。
+    fn perf_trace_segments_line(
+        cap_ms: u128,
+        obs_ms: u128,
+        tick_ms: u128,
+        exec_ms: u128,
+        action: &BotAction,
+    ) -> String {
+        format!(
+            "[PerfTrace] 捕获 {cap_ms}ms / 感知 {obs_ms}ms / 决策 {tick_ms}ms / 执行 {exec_ms}ms / 动作 {action:?}"
+        )
+    }
+
     /// 跑一轮完整节拍：作息门控 → 取帧（200ms 超时）→ 感知 → 决策 → 执行。
     /// 无新帧时返回 [`BotAction::Nothing`]（只刷心跳，不按键）。
     /// G13：非活跃时段只发中性状态 + 慢轮询 2500ms，不捕获、不决策。
     /// G32：异常计数 + 指数退避（1s→8s，10 次升级触发 failure-dump 信号）；
-    /// PerfTrace 每 60s 打一条分段耗时日志（`eprintln!`，引擎无 logger）。
+    /// PerfTrace 每 60s 打一条分段耗时日志（有宿走宿主日志通道进环 + 写文件，
+    /// 见 [`BotEngine::set_perf_trace_sink`]；无宿走 `eprintln!`）。
     ///
     /// # Errors
     /// - 捕获 I/O 错误或推理失败时返回 `EngineError`，调用方按退避处理。
@@ -1464,16 +1515,11 @@ impl BotEngine {
             }
         }
         // G32：PerfTrace 每 60s 一条（总耗时；分段耗时见 `run_step_inner` 内计时）。
-        if self
-            .perf_last_log_at
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
-        {
+        if self.perf_trace_due() {
             self.perf_last_log_at = Some(Instant::now());
-            eprintln!(
-                "[PerfTrace] run_step 总耗时 {}ms（连续异常 {} 次）",
-                total.as_millis(),
-                self.consecutive_errors
-            );
+            let total_ms = total.as_millis();
+            let errors = self.consecutive_errors;
+            self.emit_perf_trace(&Self::perf_trace_total_line(total_ms, errors));
         }
         result
     }
@@ -1515,14 +1561,145 @@ impl BotEngine {
         let t_exec = Instant::now();
         self.execute(action.clone(), pad);
         let exec_ms = t_exec.elapsed().as_millis();
-        if self
-            .perf_last_log_at
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
-        {
-            eprintln!(
-                "[PerfTrace] 捕获 {cap_ms}ms / 感知 {obs_ms}ms / 决策 {tick_ms}ms / 执行 {exec_ms}ms"
-            );
+        // 任务 5 的定性就靠这行末尾的动作：执行段 1516ms = `Wait(1500)` 的
+        // 合法等待（赛后 `Phase::Done` 等画面切走），不是代理确认超时。
+        if self.perf_trace_due() {
+            let line = Self::perf_trace_segments_line(cap_ms, obs_ms, tick_ms, exec_ms, &action);
+            self.emit_perf_trace(&line);
         }
         Ok(action)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    /// 只记调用次数与累计时长的 `PadSink`：证明执行段耗时来自动作
+    /// 自身的等待，而不是某次 `publish`/`heartbeat` 被拖住。
+    struct RecordingPad {
+        publish_calls: u32,
+        publish_total: Duration,
+        heartbeat_calls: u32,
+    }
+
+    impl RecordingPad {
+        fn new() -> Self {
+            Self {
+                publish_calls: 0,
+                publish_total: Duration::ZERO,
+                heartbeat_calls: 0,
+            }
+        }
+    }
+
+    impl PadSink for RecordingPad {
+        fn publish(&mut self, _state: &PadState) {
+            let t0 = Instant::now();
+            self.publish_calls += 1;
+            self.publish_total += t0.elapsed();
+        }
+
+        fn heartbeat(&mut self, _now_ms: u64) {
+            self.heartbeat_calls += 1;
+        }
+
+        fn panic_release(&mut self) {}
+    }
+
+    fn test_engine() -> BotEngine {
+        BotEngine::new(AppConfig::default())
+    }
+
+    /// 任务 5 的算术证据：`Wait(1500)` 执行耗时 ≈1500ms（复验 3 采到的
+    /// 执行段 1516ms 就是它 + 约 16ms 线程调度超调），而 `publish`
+    /// 本身几乎不耗时——执行段不是代理确认超时。
+    #[test]
+    fn wait_1500_costs_about_1500ms_and_pad_publish_is_free() {
+        let mut engine = test_engine();
+        let mut pad = RecordingPad::new();
+        let t0 = Instant::now();
+        engine.execute(BotAction::Wait(1500), &mut pad);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(1400),
+            "Wait(1500) 至少等满 1500ms，实测 {}ms",
+            elapsed.as_millis()
+        );
+        assert!(
+            elapsed < Duration::from_millis(3000),
+            "Wait(1500) 不应远超 1500ms，实测 {}ms",
+            elapsed.as_millis()
+        );
+        assert!(
+            pad.publish_total < Duration::from_millis(100),
+            "publish 累计耗时应可忽略，实测 {}ms",
+            pad.publish_total.as_millis()
+        );
+        assert_eq!(pad.publish_calls, 1, "Wait 只发一次中性状态");
+    }
+
+    /// 对照：一次普通按键（hold ≤130ms + gap ≤220ms，抖动有上限）远不到
+    /// 1516ms，所以复验 3 的执行段不可能是“按键本身慢”。
+    #[test]
+    fn plain_press_costs_far_less_than_1500ms() {
+        let mut engine = test_engine();
+        let mut pad = RecordingPad::new();
+        let t0 = Instant::now();
+        engine.execute(BotAction::Confirm, &mut pad);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1000),
+            "单次按键应 <1000ms，实测 {}ms",
+            elapsed.as_millis()
+        );
+    }
+
+    /// 任务 7：接了 sink 后 PerfTrace 行走 sink，不再只打 `eprintln!`；
+    /// 节流门首条放行、60s 内拦下、60s 后再次放行。
+    #[test]
+    fn perf_trace_sink_receives_line_and_gate_throttles() {
+        let mut engine = test_engine();
+        let lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let lines2 = Arc::clone(&lines);
+        engine.set_perf_trace_sink(Box::new(move |line: &str| {
+            lines2.lock().unwrap().push(line.to_string());
+        }));
+        assert!(engine.perf_trace_due(), "首条应放行");
+        engine.emit_perf_trace(&BotEngine::perf_trace_segments_line(
+            7,
+            360,
+            16,
+            1516,
+            &BotAction::Wait(1500),
+        ));
+        {
+            let got = lines.lock().unwrap();
+            assert_eq!(got.len(), 1);
+            assert!(got[0].contains("执行 1516ms"), "行里应有执行段：{}", got[0]);
+            assert!(
+                got[0].contains("动作 Wait(1500)"),
+                "行里应标明动作：{}",
+                got[0]
+            );
+        }
+        engine.perf_last_log_at = Some(Instant::now());
+        assert!(!engine.perf_trace_due(), "60s 内第二条应拦下");
+        engine.perf_last_log_at = Some(Instant::now() - Duration::from_secs(61));
+        assert!(engine.perf_trace_due(), "60s 后应再次放行");
+    }
+
+    /// 分段行格式：复验 3 的三条采样应原样落进同一行。
+    #[test]
+    fn perf_trace_lines_format() {
+        let total = BotEngine::perf_trace_total_line(1751, 0);
+        assert_eq!(total, "[PerfTrace] run_step 总耗时 1751ms（连续异常 0 次）");
+        let seg = BotEngine::perf_trace_segments_line(3, 229, 1, 1516, &BotAction::Wait(1500));
+        assert_eq!(
+            seg,
+            "[PerfTrace] 捕获 3ms / 感知 229ms / 决策 1ms / 执行 1516ms / 动作 Wait(1500)"
+        );
     }
 }

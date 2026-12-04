@@ -20,6 +20,8 @@
 //! 循环：每 200ms 只轮询 `poll_side_channels`（无观测时场景不会置位），
 //! `last_error` 保持为装配失败的原因，`bot_status` 如实报 `running=true`
 //! 但 `last_error` 非空。同一条错误只进一次环形缓冲，不每节拍刷屏。
+//! 例外：Windows 上 ViGEm 绑定硬失败不退降级循环，直接结束会话
+//!（`StopReason::PadBindFailed`）——降级空转会谎称“运行中”。
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -59,7 +61,9 @@ use crate::restart;
 #[cfg(target_os = "windows")]
 use v2_input::pad_probe::{describe_slot, witness_with_pad};
 #[cfg(target_os = "windows")]
-use v2_input::physical_pad::{has_pending_restore, hide_physical_pads, restore_physical_pads};
+use v2_input::physical_pad::{
+    has_pending_restore, hide_physical_pads, is_elevated, restore_physical_pads,
+};
 #[cfg(target_os = "windows")]
 use v2_input::vigem::{VigemPad, IDENTITY_CODE};
 #[cfg(target_os = "windows")]
@@ -1469,6 +1473,14 @@ impl BotHost {
         // 的 Wait 拖住；worker 循环的退出条件也用同一份 flag。
         let stop = Arc::new(AtomicBool::new(false));
         engine.set_stop_flag(Arc::clone(&stop));
+        // 任务 7：PerfTrace 接线——引擎每 60s 的分段耗时经宿主日志通道
+        // 进内存环（UI 日志页可见）+ 文件日志。锁序与现有代码一致
+        //（引擎 → state，`apply_hot_config` 处同序嵌套）；`push_log` 内
+        // 只做入环 + 事件发射 + 写盘入队，不阻塞 worker 线程。
+        let perf_state = Arc::clone(&self.state);
+        engine.set_perf_trace_sink(Box::new(move |line: &str| {
+            lock(&perf_state).push_log("info", line);
+        }));
         *lock(&self.engine) = Some(engine);
         {
             let mut st = lock(&self.state);
@@ -2476,6 +2488,13 @@ enum StopReason {
     WorkerPanic,
     /// 装配失败降级后退出（降级循环因 stop 标志退出，但 `last_error` 非空）。
     DegradedExit,
+    /// 手柄绑定硬失败（ViGEm 连接失败）：不再退降级循环空转，
+    /// 直接结束会话（复验 3 任务 3：`running=true` 空转到用户手动停，
+    /// 状态栏与日志都不一致）。
+    /// 只在 Windows 上构造（`worker_loop_windows`）；Linux 上无调用方，
+    /// `#[allow(dead_code)]` 压住跨平台死代码警告。
+    #[allow(dead_code)]
+    PadBindFailed,
     /// 应用退出（`BotHost::drop`，挂机仍在跑时）。
     AppExit,
 }
@@ -2487,6 +2506,7 @@ impl StopReason {
             Self::EngineStop => "引擎自停",
             Self::WorkerPanic => "后台线程 panic（已捕获）",
             Self::DegradedExit => "降级退出",
+            Self::PadBindFailed => "手柄绑定失败",
             Self::AppExit => "应用退出",
         }
     }
@@ -2494,7 +2514,7 @@ impl StopReason {
     /// 终态行级别：熔断自停为 warn（`last_error` 含“熔断”时），其余按原因。
     fn level(self, st: &HostState) -> &'static str {
         match self {
-            Self::WorkerPanic => "error",
+            Self::WorkerPanic | Self::PadBindFailed => "error",
             Self::DegradedExit => "warn",
             Self::EngineStop if st.last_error.as_deref().is_some_and(|e| e.contains("熔断")) => {
                 "warn"
@@ -2517,7 +2537,7 @@ fn format_duration(secs: u64) -> String {
 
 /// 会话终态行（固定格式，便于 grep 取证）：
 /// `=== 会话结束：原因=用户停止 · 场次 12（关键 3）· 满级 1 · 运行时长 3h42m ===`
-/// panic / 降级退出时附最后一条错误。
+/// panic / 降级退出 / 手柄绑定失败时附最后一条错误。
 fn session_terminal_line(st: &HostState, reason: StopReason) -> (&'static str, String) {
     let runtime = st
         .session_start
@@ -2539,7 +2559,10 @@ fn session_terminal_line(st: &HostState, reason: StopReason) -> (&'static str, S
         st.maxed_count,
         runtime
     );
-    if matches!(reason, StopReason::WorkerPanic | StopReason::DegradedExit) {
+    if matches!(
+        reason,
+        StopReason::WorkerPanic | StopReason::DegradedExit | StopReason::PadBindFailed
+    ) {
         if let Some(e) = &st.last_error {
             msg.push_str(&format!(" · 最后错误：{e}"));
         }
@@ -2603,10 +2626,13 @@ fn finish_worker(state: &Arc<Mutex<HostState>>, stop: &Arc<AtomicBool>, reason: 
 ///   与代理源码不符，真正的原因是游戏目录里没有代理 DLL——用户 2026-12-04
 ///   为修实体手柄故障把游戏目录的代理 DLL 撤掉了（恢复 .bak），此后 bot
 ///   写共享内存无人读，游戏收不到任何输入，只能靠“场次一直是 0”发现。
-/// - ViGEm 只校验驱动是否已装（`is_driver_installed`，读注册表服务项）：
-///   连接失败（M2 桩尚未实现原生绑定）仍由工作循环的降级路径大声结束会话
-///   （已记 `last_error` + 终态原因），不在门禁里重复连一次——将来原生绑定
-///   落地后门禁里连一次、worker 里再连一次会造成虚拟手柄闪断重建。
+/// - ViGEm 校验两项（复验 3 任务 3）：驱动是否已装（`is_driver_installed`，
+///   读注册表服务项）+ 当前进程是否已提权。`\\.\ViGEmBus` 只有管理员才能
+///   打开，asInvoker 下 `vigem_connect` 必然因拒绝访问失败（实机观测
+///   0x20000000），驱动本身可能是好的——未提权必须在启动前直接拦下并明说
+///   “以管理员身份运行”，不得放行后让工作循环去撞 0x20000000 再降级空转。
+///   门禁里不重复连一次（将来 worker 里再连一次会造成虚拟手柄闪断重建；
+///   真正的连接失败由工作循环直接结束会话，不再退降级循环，见下）。
 /// - 游戏目录定位不到时不硬拦：游戏可能装在自定义位置，门禁无法核实；
 ///   此时只警告，启动后另有工作循环里的 `proxy_seen` 看门狗兜底。
 #[cfg(target_os = "windows")]
@@ -2616,12 +2642,18 @@ fn check_pad_backend_gate(
 ) -> Result<Option<String>, String> {
     match backend {
         PadBackendKind::Vigem => {
-            if VigemPad::is_driver_installed() {
-                Ok(None)
-            } else {
-                Err("手柄后端 ViGEm 不可用：未检测到 ViGEmBus 驱动，请安装 ViGEmBus，或把手柄后端切回 XInputProxy"
-                    .to_string())
+            if !VigemPad::is_driver_installed() {
+                return Err("手柄后端 ViGEm 不可用：未检测到 ViGEmBus 驱动，请安装 ViGEmBus，或把手柄后端切回 XInputProxy"
+                    .to_string());
             }
+            // ViGEmBus 设备只有管理员才能打开：asInvoker 下连接必然失败，
+            // 驱动装没装与此无关（实机上表现为 vigem_connect 返回 0x20000000）。
+            // 启动前直接拦下，别放行后空转。
+            if !is_elevated() {
+                return Err("手柄后端 ViGEm 需要管理员权限：ViGEmBus 设备（\\\\.\\ViGEmBus）只有管理员才能打开，当前以普通权限运行，连接会失败（0x20000000）——这不是驱动没装。请以管理员身份运行本程序，或把手柄后端切回 XInputProxy"
+                    .to_string());
+            }
+            Ok(None)
         }
         PadBackendKind::XInputProxy | PadBackendKind::Unknown(_) => {
             match crate::tools::locate_game_bin_dir(host) {
@@ -2974,7 +3006,9 @@ fn restore_pads_logged(state: &Arc<Mutex<HostState>>, data_dir: &Path) {
 
 /// Windows 真机循环：装配捕获器 + 视觉管线 + 手柄共享内存后，
 /// 每轮调 `run_step`（200ms 节拍）再调 `poll_side_channels`。
-/// 任一步装配失败 → 记错误后退到降级循环（与 Linux 同款空转，不崩）。
+/// 任一步装配失败 → 记错误后退到降级循环（与 Linux 同款空转，不崩）；
+/// 唯一例外是 ViGEm 绑定硬失败：直接结束会话（`PadBindFailed`），
+/// 不降级空转（见该分支注释）。
 #[cfg(target_os = "windows")]
 fn worker_loop_windows(deps: LoopDeps) {
     use v2_vision::{Capturer, Vision, VisionOptions};
@@ -3128,10 +3162,10 @@ fn worker_loop_windows(deps: LoopDeps) {
     // G10-②③：启动前禁用真实手柄（配置 `HidHide.HidePhysicalGamepad` 开启时），
     // 把 XInput 玩家 1 让给虚拟手柄。放在视觉装配成功之后、手柄连接之前：
     // 视觉失败就走降级循环（无输入），没必要先把用户的手柄禁掉。
-    // 提权只在首次启用时要一次：提权运行会注册提权计划任务，之后非提权
-    // 启动走任务静默执行（`HideResult.delegated`），不再进 `warnings`；
-    // 只有任务未注册的首次启用才报 `NeedsElevation`。无手柄可禁时
-    // `hide_physical_pads` 直接成功，不查提权、不报任何提示。
+    // 提权只在首次启用时要一次：首次启用弹一次 UAC（提权助手重起注册
+    // 提权计划任务），之后非提权启动走任务静默执行（`HideResult.delegated`），
+    // 不再进 `warnings`；只有 UAC 被拒 / 注册失败才报 `NeedsElevation`。
+    // 无手柄可禁时 `hide_physical_pads` 直接成功，不查提权、不报任何提示。
     let session = lock(&state).active_scenario.clone();
     if hide_physical {
         match hide_physical_pads(&data_dir) {
@@ -3156,10 +3190,11 @@ fn worker_loop_windows(deps: LoopDeps) {
             }
             Err(e) => {
                 let msg = if matches!(e, v2_input::InputError::NeedsElevation(_)) {
-                    // 首次启用才到这里：任务未注册，管理员授权一次即可注册，
-                    // 之后启动走任务静默执行，不再提示。
-                    "首次启用手柄接管需要管理员授权一次：请右键 eFootball Bot → 以管理员身份运行一次（将注册提权计划任务，之后不再提示）；或在设置里关闭「挂机时禁用真实手柄」"
-                        .to_string()
+                    // 首次启用才到这里：提权助手重起注册已被拒绝或失败，
+                    // v2-input 的原因里已带具体失败（UAC 被拒 / Win32 错误 /
+                    // 超时）与处置，原样展示，不再用“右键以管理员身份运行”
+                    // 的旧文案覆盖（助手已经试过弹 UAC 了）。
+                    e.to_string()
                 } else {
                     format!("禁用真实手柄失败（{e}）：虚拟手柄可能抢不到玩家 1")
                 };
@@ -3232,13 +3267,18 @@ fn worker_loop_windows(deps: LoopDeps) {
                 WorkerPad::Vigem(vigem_pad)
             }
             Err(err) => {
+                // 复验 3 任务 3：ViGEm 绑定硬失败不再退降级循环空转——
+                // 降级循环要等用户手动停才退出，期间状态栏显示“运行中”，
+                // 与“手柄根本没连上”的事实不符。先把刚禁的手柄恢复了，
+                // 再记错误、直接结束会话（`finish_worker` 落 `running=false`
+                // + 终态行“原因=手柄绑定失败 · 最后错误：…”）。
                 restore_pads_logged(&state, &data_dir);
-                return worker_loop_degraded(
-                    deps_for_degraded(),
-                    format!(
-                        "虚拟手柄（ViGEm）连接失败：{err}；请按上述原因处理，或把手柄后端切回 XInputProxy"
-                    ),
+                let msg = format!(
+                    "虚拟手柄（ViGEm）连接失败：{err}；请按上述原因处理，或把手柄后端切回 XInputProxy"
                 );
+                lock(&state).note_error(msg);
+                finish_worker(&state, &stop, StopReason::PadBindFailed);
+                return;
             }
         },
         PadBackendKind::XInputProxy | PadBackendKind::Unknown(_) => {

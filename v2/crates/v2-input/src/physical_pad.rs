@@ -6,10 +6,14 @@
 //! 禁用设备节点对 XInput/DInput/RawInput 全部生效，是唯一可靠的释放手段。
 //!
 //! 禁用/启用需管理员权限，提权路径是计划任务（与 C# `PhysicalPadControl` /
-//! `PadConfigJob` 同款）：首次提权运行时注册两个 `/RL HIGHEST` 任务
-//! （`EfootballBotV2PadHide` / `EfootballBotV2PadRestore`，`/SC ONLOGON`），
+//! `PadConfigJob` 同款）：首次启用手柄接管时提权助手重起一次（`runas` 弹 UAC，
+//! `--pad-config tasks`）注册两个 `/RL HIGHEST` 任务
+//!（`EfootballBotV2PadHide` / `EfootballBotV2PadRestore`，`/SC ONLOGON`），
 //! 之后非提权启动只触发任务、不再提示——任务注册本身就是持久化的
 //! “已授权一次”状态，不写 config、不动 v1 的 `data/config.json`。
+//! 23711236 的旧实现只在“用户手动以管理员身份运行 GUI”时才注册，
+//! asInvoker 下从未走通过（且失败被 `let _ =` 静默吞了），复验 3 证实
+//! 系统里至今没有这两个任务；本轮改走首次启用时主动弹 UAC 的助手重起。
 //! 任务名带 `V2` 后缀：与 C# 的 `EfootballBotIntlPadHide` 区分开，
 //! 避免两版 exe 互相覆盖对方的任务（C# 注释里记过同名任务互踩的坑）。
 //! 禁用清单持久化到 `{data_dir}/disabled-pads.txt`（一行一个实例路径，
@@ -296,6 +300,162 @@ pub fn ensure_pad_tasks_registered() -> bool {
     hide_ok && restore_ok
 }
 
+/// 提权助手（`--pad-config tasks`）的启动参数（纯函数，可单测）：
+/// 提权助手只注册任务、不碰手柄，注册完就退出（见 `main.rs` 的任务模式）。
+#[must_use]
+pub fn build_register_tasks_args() -> Vec<String> {
+    vec!["--pad-config".to_string(), "tasks".to_string()]
+}
+
+/// 等提权助手退出的上限（UAC 弹窗等人点；超时不杀助手——用户稍后点“是”
+/// 仍可完成注册，下次启动核对时会发现任务已注册）。
+pub const ELEVATED_REGISTRATION_WAIT_MS: u32 = 120_000;
+
+/// 提权助手（`runas` 重起一次）注册提权计划任务的结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ElevatedRegistration {
+    /// 助手已提权运行，两个提权任务均已注册。
+    Registered,
+    /// 用户在 UAC 弹窗点了“否”（或关闭了弹窗），助手未启动。
+    Cancelled,
+    /// 助手启动失败 / 超时 / 注册失败。`String` 是具体原因，
+    /// 详情另见 `{data_dir}/pad-control.log`（助手侧已写一行）。
+    Failed(String),
+}
+
+impl ElevatedRegistration {
+    /// 注册未成的用户侧文案：明说失败原因，不许静默当成功。
+    /// 调用方再按场景补处置（首次启用 / 恢复手柄的下一步不同）。
+    #[must_use]
+    pub fn failure_message(&self) -> String {
+        match self {
+            Self::Registered => "提权计划任务已注册".to_string(),
+            Self::Cancelled => {
+                "管理员授权已被取消（UAC 弹窗点了“否”），提权计划任务未注册".to_string()
+            }
+            Self::Failed(reason) => {
+                format!("提权助手注册计划任务失败（{reason}），详见 pad-control.log")
+            }
+        }
+    }
+}
+
+/// 提权助手重起一次注册提权计划任务（Windows-only，`runas` 弹 UAC）。
+///
+/// 背景（复验 3 任务 4 的根因）：v2 以 asInvoker 运行，`schtasks /Create`
+///（`/RL HIGHEST`）必须提权，非提权进程里直接注册必然失败——23711236 的
+/// “首次提权注册”只在用户手动以管理员身份运行 GUI 时才走得通，而用户
+/// 从未这样运行过（系统里至今没有 `EfootballBotV2PadHide/Restore` 任务），
+/// 且 `hide_physical_pads` 提权分支里 `let _ = ensure_pad_tasks_registered()`
+/// 把失败静默吞了。首次启用手柄接管时改为这里主动弹一次 UAC：
+/// 以管理员身份重起自身 `--pad-config tasks`（`main.rs` 的任务模式：
+/// 注册两个任务、写 `pad-control.log` 后退出），等助手退出再核对任务
+/// 是否真的注册上。UAC 本身就是用户授权点；拒绝/失败一律返回明确结果，
+/// 调用方不得静默当成功。成功/失败都写进 `pad-control.log`
+///（助手侧也写一行；UAC 被拒时助手根本没跑，只有这里的记录）。
+/// 与 C# 原版“首次一次提权、之后静默触发”的设计一致，只是触发提权的
+/// 动作从“用户手动右键以管理员身份运行”变成了“首次启用时弹一次 UAC”。
+#[cfg(target_os = "windows")]
+pub fn launch_elevated_task_registration(data_dir: &Path) -> ElevatedRegistration {
+    use std::os::windows::ffi::OsStrExt;
+    use win::*;
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            let outcome = ElevatedRegistration::Failed(format!("无法取得当前 exe 路径（{e}）"));
+            append_pad_control_log(data_dir, "tasks", false, &outcome.failure_message());
+            return outcome;
+        }
+    };
+    let file: Vec<u16> = exe
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let verb: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0)).collect();
+    let params: Vec<u16> = "--pad-config tasks"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut info = ShellExecuteInfoW {
+        cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+        f_mask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NO_CONSOLE,
+        hwnd: 0,
+        lp_verb: verb.as_ptr(),
+        lp_file: file.as_ptr(),
+        lp_parameters: params.as_ptr(),
+        lp_directory: std::ptr::null(),
+        n_show: SW_SHOWNORMAL,
+        h_inst_app: 0,
+        lp_id_list: std::ptr::null_mut(),
+        lp_class: std::ptr::null(),
+        hkey_class: 0,
+        dw_hot_key: 0,
+        h_icon: 0,
+        h_process: 0,
+    };
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        let code = unsafe { GetLastError() };
+        let outcome = if code == ERROR_CANCELLED {
+            ElevatedRegistration::Cancelled
+        } else {
+            ElevatedRegistration::Failed(format!("提权助手启动失败（Win32 错误 {code}）"))
+        };
+        append_pad_control_log(data_dir, "tasks", false, &outcome.failure_message());
+        return outcome;
+    }
+    let outcome = if info.h_process == 0 {
+        // 未拿到进程句柄：无法等助手退出，改查任务是否已注册。
+        if pad_takeover_tasks_registered() {
+            ElevatedRegistration::Registered
+        } else {
+            ElevatedRegistration::Failed(
+                "提权助手已启动但未返回进程句柄，无法确认注册结果".to_string(),
+            )
+        }
+    } else {
+        let h_process = info.h_process;
+        let waited = unsafe { WaitForSingleObject(h_process, ELEVATED_REGISTRATION_WAIT_MS) };
+        let mut exit_code = 0u32;
+        let got_code = unsafe { GetExitCodeProcess(h_process, &mut exit_code) } != 0;
+        unsafe { CloseHandle(h_process) };
+        if waited == WAIT_OBJECT_0 && got_code && exit_code == 0 {
+            if pad_takeover_tasks_registered() {
+                ElevatedRegistration::Registered
+            } else {
+                ElevatedRegistration::Failed("提权助手退出码为 0，但任务查询仍未注册".to_string())
+            }
+        } else if waited == WAIT_TIMEOUT {
+            ElevatedRegistration::Failed(
+                "等待提权助手超时（120 秒内未退出；UAC 弹窗可能仍开着，稍后点“是”仍可完成注册）"
+                    .to_string(),
+            )
+        } else {
+            ElevatedRegistration::Failed(format!(
+                "提权助手异常退出（退出码 {}）",
+                if got_code {
+                    exit_code.to_string()
+                } else {
+                    "未知".to_string()
+                }
+            ))
+        }
+    };
+    append_pad_control_log(
+        data_dir,
+        "tasks",
+        matches!(outcome, ElevatedRegistration::Registered),
+        &match &outcome {
+            ElevatedRegistration::Registered => {
+                "提权助手注册成功：EfootballBotV2PadHide / EfootballBotV2PadRestore 已注册"
+                    .to_string()
+            }
+            other => other.failure_message(),
+        },
+    );
+    outcome
+}
+
 /// pad-hide 一次性请求凭证完整路径（`{data_dir}/tmp/padhide.req`）。
 #[must_use]
 pub fn hide_request_path(data_dir: &Path) -> PathBuf {
@@ -542,6 +702,50 @@ mod win {
     extern "system" {
         pub fn GetCurrentProcess() -> isize;
         pub fn CloseHandle(h_object: isize) -> i32;
+        pub fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+        pub fn GetExitCodeProcess(h_process: isize, lp_exit_code: *mut u32) -> i32;
+        pub fn GetLastError() -> u32;
+    }
+
+    /// `SHELLEXECUTEINFOW`（64 位布局 112 字节；`runas` 提权重起用）。
+    /// 字段顺序按 MSDN 定义：`cbSize, fMask, hwnd, lpVerb, lpFile,
+    /// lpParameters, lpDirectory, nShow, hInstApp, lpIDList, lpClass,
+    /// hkeyClass, dwHotKey, hIcon/hMonitor（联合）, hProcess`。
+    #[repr(C)]
+    pub struct ShellExecuteInfoW {
+        pub cb_size: u32,
+        pub f_mask: u32,
+        pub hwnd: isize,
+        pub lp_verb: *const u16,
+        pub lp_file: *const u16,
+        pub lp_parameters: *const u16,
+        pub lp_directory: *const u16,
+        pub n_show: i32,
+        pub h_inst_app: isize,
+        pub lp_id_list: *mut c_void,
+        pub lp_class: *const u16,
+        pub hkey_class: isize,
+        pub dw_hot_key: u32,
+        pub h_icon: isize,
+        pub h_process: isize,
+    }
+
+    /// `ShellExecuteExW` 的 `fMask`：返回进程句柄（等助手退出用）。
+    pub const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+    /// `ShellExecuteExW` 的 `fMask`：助手进程不闪控制台窗口。
+    pub const SEE_MASK_NO_CONSOLE: u32 = 0x0000_8000;
+    /// `nShow`：正常显示（UAC 弹窗要能出现，不能用 `SW_HIDE`）。
+    pub const SW_SHOWNORMAL: i32 = 1;
+    /// `WaitForSingleObject` 返回：对象已受信（进程已退出）。
+    pub const WAIT_OBJECT_0: u32 = 0x0000_0000;
+    /// `WaitForSingleObject` 返回：等待超时。
+    pub const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    /// `GetLastError`：用户在 UAC 弹窗点了“否”（或关闭弹窗）。
+    pub const ERROR_CANCELLED: u32 = 1223;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        pub fn ShellExecuteExW(p_exec_info: *mut ShellExecuteInfoW) -> i32;
     }
 
     pub fn device_id(dev_inst: u32) -> Option<String> {
@@ -903,15 +1107,44 @@ fn disable_nodes_in_process(
     })
 }
 
+/// 已注册的提权任务静默执行禁用：写一次性请求凭证 + `schtasks /Run` +
+/// 等 slot0 释放（8s，与进程内禁用同宽限）。
+/// `None` = 触发失败（`schtasks /Run` 未成功：任务损坏/被删），调用方改走
+/// 提权助手重注册；`Some` 里 `success` 以 slot0 是否释放为准，
+/// 任务异步执行、8s 内未释放就报失败，不谎报成功。
+/// Windows-only；Linux 上无调用方。
+#[cfg(target_os = "windows")]
+fn try_delegated_hide(data_dir: &Path) -> Option<HideResult> {
+    if !request_pad_hide(data_dir) {
+        return None;
+    }
+    let freed = pad_probe::wait_slot0_free(8000).is_ok();
+    let message = if freed {
+        "已通过提权计划任务禁用真实手柄，玩家 1 已释放".to_string()
+    } else {
+        "已触发提权计划任务禁用真实手柄，但玩家 1 仍被占用（可能被非物理设备占据）".to_string()
+    };
+    Some(HideResult {
+        success: freed,
+        disabled: vec![],
+        delegated: true,
+        message,
+    })
+}
+
 /// 禁用当前全部物理手柄设备节点以释放 XInput 玩家 1（与 C# `DisableAll` 同流程）。
 ///
 /// 顺序是关键（复验 minor 的根因：之前先查提权再枚举，哪怕手柄已禁用/
 /// 未连接，非提权启动也必报一次 `NeedsElevation`）：
 /// 1. 先枚举：没东西可禁 → 直接成功，无需提权；
 /// 2. 已提权 → 顺带注册提权计划任务（首次授权），进程内禁用；
+///    注册失败写 `pad-control.log` 并在结论后附一句，不静默当成功；
 /// 3. 未提权但任务已注册（授权过）→ 触发任务静默执行，等 slot0 释放（8s），
 ///    返回 `delegated: true`，宿主不再当警告推给用户；
-/// 4. 未提权且任务未注册 → 才是真正的“首次启用”，返回 [`InputError::NeedsElevation`]。
+/// 4. 未提权且任务未注册（或触发失败）→ 首次启用：提权助手重起一次
+///    （`runas` 弹 UAC，`--pad-config tasks`）完成注册后退出，再走任务
+///    静默执行；用户拒绝 / 注册失败才返回 [`InputError::NeedsElevation`]，
+///    原因里带具体失败，不再只让用户“右键以管理员身份运行一次”。
 ///
 /// # Errors
 /// - 未提权且任务未注册（首次启用）→ [`InputError::NeedsElevation`]；
@@ -938,30 +1171,48 @@ pub fn hide_physical_pads(data_dir: &Path) -> Result<HideResult, InputError> {
         if is_elevated() {
             // 首次提权运行顺带注册提权计划任务（授权一次）：之后非提权启动
             // 走任务静默执行，不再提示。已注册时跳过，不拖慢启动。
-            let _ = ensure_pad_tasks_registered();
-            return disable_nodes_in_process(data_dir, &leaves);
+            // 注册失败不再 `let _ =` 静默吞：写 pad-control.log，并在本次
+            // 结论后附一句（进程内禁用本身不受影响；下次非提权启动会改走
+            // 提权助手重起注册，不会一直卡在这里）。
+            let registered = ensure_pad_tasks_registered();
+            if !registered {
+                append_pad_control_log(
+                    data_dir,
+                    "tasks",
+                    false,
+                    "提权计划任务注册失败（schtasks /Create 未成功），下次非提权启动会弹 UAC 重试注册",
+                );
+            }
+            let mut result = disable_nodes_in_process(data_dir, &leaves)?;
+            if !registered {
+                result.message.push_str(
+                    "；提权计划任务注册失败（下次启动会弹 UAC 重试，详见 pad-control.log）",
+                );
+            }
+            return Ok(result);
         }
-        if task_registered(PAD_HIDE_TASK_NAME) && request_pad_hide(data_dir) {
-            // 任务异步执行：等 slot0 释放（最长 8s，与进程内禁用同宽限）。
-            let freed = pad_probe::wait_slot0_free(8000).is_ok();
-            let message = if freed {
-                "已通过提权计划任务禁用真实手柄，玩家 1 已释放".to_string()
-            } else {
-                "已触发提权计划任务禁用真实手柄，但玩家 1 仍被占用（可能被非物理设备占据）"
-                    .to_string()
-            };
-            return Ok(HideResult {
-                success: freed,
-                disabled: vec![],
-                delegated: true,
-                message,
-            });
+        if task_registered(PAD_HIDE_TASK_NAME) {
+            if let Some(result) = try_delegated_hide(data_dir) {
+                return Ok(result);
+            }
+            // schtasks /Run 失败（任务损坏/被删）：继续走首次启用流程，
+            // 提权助手重注册（/F 覆盖）后重试，不直接报错。
         }
-        // schtasks /Run 失败（任务损坏/被删）：回落到提权提示，
-        // 下次提权运行会补注册。
-        Err(InputError::NeedsElevation(
-            "首次启用手柄接管需要管理员授权一次：请右键 eFootball Bot → 以管理员身份运行一次（注册提权计划任务，之后不再提示）",
-        ))
+        match launch_elevated_task_registration(data_dir) {
+            ElevatedRegistration::Registered => {
+                if let Some(result) = try_delegated_hide(data_dir) {
+                    return Ok(result);
+                }
+                Err(InputError::NeedsElevation(
+                    "提权计划任务已注册，但触发任务失败（schtasks /Run 未成功）：请以管理员身份运行一次 eFootball Bot 后重试，或在设置里关闭「挂机时禁用真实手柄」"
+                        .to_string(),
+                ))
+            }
+            other => Err(InputError::NeedsElevation(format!(
+                "首次启用手柄接管需要管理员授权一次：{}；请重新启用并在 UAC 弹窗点“是”，或在设置里关闭「挂机时禁用真实手柄」",
+                other.failure_message()
+            ))),
+        }
     }
 }
 
@@ -970,10 +1221,12 @@ pub fn hide_physical_pads(data_dir: &Path) -> Result<HideResult, InputError> {
 /// 再兜底扫描所有处于“已禁用”状态的 XInput 手柄节点
 ///（记录被陈旧配置覆盖时仍能恢复）。幂等——启用已启用的设备是无害空操作。
 /// 未提权时：提权任务已注册（首次授权过）则触发任务静默恢复；
-/// 任务未注册才返回 [`InputError::NeedsElevation`]。
+/// 任务未注册则走提权助手重起一次（`runas` 弹 UAC）注册后触发，
+/// 拒绝/失败才返回 [`InputError::NeedsElevation`]，不假装已恢复
+///（任务不存在时绝不返回 `success: true`：恢复记录保留待下次重试）。
 ///
 /// # Errors
-/// - 未提权 → [`InputError::NeedsElevation`]；
+/// - 未提权且提权助手注册失败 → [`InputError::NeedsElevation`]；
 /// - 设备枚举失败 → `Io`。
 pub fn restore_physical_pads(data_dir: &Path) -> Result<RestoreResult, InputError> {
     #[cfg(not(target_os = "windows"))]
@@ -989,7 +1242,7 @@ pub fn restore_physical_pads(data_dir: &Path) -> Result<RestoreResult, InputErro
         if !is_elevated() {
             // 未提权但提权任务已注册（首次授权过）：走任务静默恢复，不再提示。
             // 任务异步执行，调用方只确认“已触发”；失败项仍留在记录里，
-            // 下次启动/停止时重试。
+            // 下次启动/停止时重试（记录不清 = 恢复未完成，绝不谎报成功）。
             if task_registered(PAD_RESTORE_TASK_NAME) && request_pad_restore() {
                 return Ok(RestoreResult {
                     success: true,
@@ -998,9 +1251,30 @@ pub fn restore_physical_pads(data_dir: &Path) -> Result<RestoreResult, InputErro
                     message: "已触发提权计划任务恢复真实手柄（后台执行）".to_string(),
                 });
             }
-            return Err(InputError::NeedsElevation(
-                "恢复真实手柄设备节点需要管理员权限：请以管理员身份运行一次（注册提权计划任务，之后不再提示）",
-            ));
+            // 任务未注册（或触发失败）：提权助手重起一次（runas 弹 UAC）
+            // 注册，成功后走任务恢复；拒绝/失败则明说，不假装已恢复。
+            return match launch_elevated_task_registration(data_dir) {
+                ElevatedRegistration::Registered => {
+                    if request_pad_restore() {
+                        Ok(RestoreResult {
+                            success: true,
+                            restored: 0,
+                            failed: vec![],
+                            message: "已通过新注册的提权计划任务恢复真实手柄（后台执行）"
+                                .to_string(),
+                        })
+                    } else {
+                        Err(InputError::NeedsElevation(
+                            "提权计划任务已注册，但触发恢复任务失败（schtasks /Run 未成功）：请以管理员身份运行一次 eFootball Bot 后重试"
+                                .to_string(),
+                        ))
+                    }
+                }
+                other => Err(InputError::NeedsElevation(format!(
+                    "恢复真实手柄需要管理员权限：{}；请以管理员身份运行一次 eFootball Bot 后重试",
+                    other.failure_message()
+                ))),
+            };
         }
         let record = read_disabled_record(data_dir);
         let mut restored = 0usize;
@@ -1180,6 +1454,40 @@ mod tests {
             args[4],
             "\"\\\"D:\\x\\efootball-bot.exe\\\" --pad-config pad-restore\""
         );
+    }
+
+    #[test]
+    fn register_tasks_args_are_pad_config_tasks() {
+        // 提权助手入口与 main.rs 的 `--pad-config tasks` 模式必须同名，
+        // 否则 runas 重起的助手进程会因模式未知直接退出（exit 2）。
+        assert_eq!(
+            build_register_tasks_args(),
+            vec!["--pad-config".to_string(), "tasks".to_string()]
+        );
+    }
+
+    #[test]
+    fn elevated_registration_failure_messages_name_the_cause() {
+        let cancelled = ElevatedRegistration::Cancelled.failure_message();
+        assert!(cancelled.contains("UAC"), "{cancelled}");
+        assert!(cancelled.contains("未注册"), "{cancelled}");
+        let failed = ElevatedRegistration::Failed("提权助手启动失败（Win32 错误 5）".to_string())
+            .failure_message();
+        assert!(failed.contains("Win32 错误 5"), "{failed}");
+        assert!(failed.contains("pad-control.log"), "{failed}");
+        assert_eq!(
+            ElevatedRegistration::Registered.failure_message(),
+            "提权计划任务已注册"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn shell_execute_info_layout_matches_win32() {
+        // 64 位 SHELLEXECUTEINFOW 是 112 字节，hProcess 在偏移 104；
+        // 布局错一位，runas 调用的 hProcess 就读错位置，助手退出等不到。
+        assert_eq!(std::mem::size_of::<win::ShellExecuteInfoW>(), 112);
+        assert_eq!(std::mem::offset_of!(win::ShellExecuteInfoW, h_process), 104);
     }
 
     #[test]

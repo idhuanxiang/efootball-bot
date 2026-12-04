@@ -13,8 +13,9 @@
 //!   （`GlobalHotkey::register` / `poll_outcome`），鼠标键随钩子一并支持；
 //! - [`pad_probe`]：XInput 槽位探测与槽位归属判定（微码见证，`witness`）；
 //! - [`physical_pad`]：真实手柄禁用/恢复（设备节点级，需管理员；
-//!   首次提权运行注册提权计划任务，之后未提权走任务静默执行，
-//!   仅首次未授权时返回明确错误；禁用清单落 `{data_dir}/disabled-pads.txt`）。
+//!   首次启用时提权助手重起一次（`runas` 弹 UAC）注册提权计划任务，
+//!   之后未提权走任务静默执行，仅首次未授权时返回明确错误；
+//!   禁用清单落 `{data_dir}/disabled-pads.txt`）。
 
 pub mod error;
 pub mod hotkey;
@@ -40,15 +41,18 @@ pub use pad_probe::{
     should_exit_hide_wait, should_retry_empty_slot0, try_read_slot, wait_slot0_free, witness,
     WitnessResult, XInputState, WITNESS_MAX_WAIT_MS, WITNESS_POLL_INTERVAL_MS,
 };
+#[cfg(target_os = "windows")]
+pub use physical_pad::launch_elevated_task_registration;
 pub use physical_pad::{
-    append_pad_control_log, build_query_task_args, build_register_task_args, build_run_task_args,
-    consume_hide_request, ensure_pad_tasks_registered, find_physical_gamepad_dev_nodes,
-    has_disabled_gamepad, has_pending_restore, hide_physical_pads, hide_request_path, is_elevated,
+    append_pad_control_log, build_query_task_args, build_register_task_args,
+    build_register_tasks_args, build_run_task_args, consume_hide_request,
+    ensure_pad_tasks_registered, find_physical_gamepad_dev_nodes, has_disabled_gamepad,
+    has_pending_restore, hide_physical_pads, hide_request_path, is_elevated,
     is_physical_gamepad_instance, is_virtual_bus_child, pad_control_log_path,
     pad_takeover_tasks_registered, read_disabled_record, request_pad_hide, request_pad_restore,
-    restore_physical_pads, task_registered, write_hide_request, HidInstance, HideResult,
-    RestoreResult, HIDE_REQUEST_FILE_NAME, PAD_CONTROL_LOG_FILE, PAD_HIDE_TASK_NAME,
-    PAD_RESTORE_TASK_NAME,
+    restore_physical_pads, task_registered, write_hide_request, ElevatedRegistration, HidInstance,
+    HideResult, RestoreResult, ELEVATED_REGISTRATION_WAIT_MS, HIDE_REQUEST_FILE_NAME,
+    PAD_CONTROL_LOG_FILE, PAD_HIDE_TASK_NAME, PAD_RESTORE_TASK_NAME,
 };
 #[cfg(target_os = "windows")]
 pub use shm::PadSharedMapping;

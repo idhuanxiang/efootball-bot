@@ -280,9 +280,12 @@ impl VigemPad {
         if rc != VIGEM_ERROR_NONE {
             eprintln!("[v2-input] vigem_connect 失败（0x{rc:08X}）");
             pad.teardown();
-            return Err(InputError::VigemClientNotBound(format!(
-                "vigem_connect 失败（0x{rc:08X}：总线驱动未运行或已被占用）"
-            )));
+            // 失败原因按是否提权区分（见 `InputError::vigem_connect_failed`）：
+            // 未提权时真实原因是打不开 \\.\ViGEmBus（权限），不是驱动没装。
+            return Err(InputError::vigem_connect_failed(
+                rc,
+                crate::physical_pad::is_elevated(),
+            ));
         }
         let target = unsafe { (funcs.target_alloc)() };
         if target.is_null() {
