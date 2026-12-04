@@ -206,7 +206,6 @@ const SETTINGS_TABS: {
       "capture",
       "vision-sidecar",
       "ocr-engine",
-      "unlimited-ocr-endpoint",
       "ocr-interval",
       "ocr-perf",
       "preview-interval",

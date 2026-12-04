@@ -248,7 +248,6 @@ const ROW_TAB: Record<string, SettingsTabId> = {
   "idle-tap": "pace",
   capture: "capture",
   "ocr-engine": "capture",
-  "unlimited-ocr-endpoint": "capture",
   "vision-sidecar": "capture",
   "ocr-interval": "capture",
   "ocr-perf": "capture",
@@ -294,7 +293,7 @@ interface RowDef {
   keywords: string;
   /** 参与 dirty 比较与恢复默认的配置路径（点分，如 Timing.HumanPacingEnabled）。 */
   paths?: string[];
-  /** 条件行：不满足时整行隐藏（如 UnlimitedOcr 地址框只在选 UnlimitedOcr 时展开）。 */
+  /** 条件行：不满足时整行隐藏（v1.2.6 跟进后暂无条件行，字段保留备用）。 */
   show?: (d: AppConfig) => boolean;
   render: (draft: AppConfig, patch: (fn: (d: AppConfig) => void) => void) => ReactNode;
 }
@@ -1023,45 +1022,25 @@ export default function SettingsPage({
         id: "ocr-engine",
         section: "捕获与识别",
         title: "OCR 识别引擎",
-        desc: "前两项共用随程序自带的离线 PP-OCRv6 Small 模型，不联网、不装第三方软件。SimdPaddle 更快更稳（真机 1085ms/帧 vs 1764ms），异常时自动回落 RapidOCR；Unlimited-OCR 是外部 VLM 服务（需自行部署 vLLM/SGLang），秒级–数十秒/帧，仅作精度参照，服务不可达自动回落 SimdPaddle。",
-        keywords: "ocr 识别 引擎 rapid simdpaddle unlimited sidecar",
+        // v1.2.6 跟进：v2 只带随程序自带的离线 PP-OCRv6 Small（SimdPaddle），
+        // 后端从不读 OcrEngine（`v2-vision` 恒加载 Small，int8 优先）；
+        // RapidOCR / Unlimited-OCR / Rust sidecar 已移出普通设置（与原版
+        // v1.2.6 同款）；Tiny 档 v2 不带——实测 Tiny 会漏读密集短词页面
+        // （球员列表、评分、排序），v2 保持 Small@960 不变。
+        desc: "PP-OCRv6 Small（SimdPaddle，离线，随程序自带），不联网、不装第三方软件。真机 1085ms/帧，RapidOCR 同机 1764ms/帧。原版 v1.2.6 的 Tiny 档这里不带：实测 Tiny 会漏读一屏几十个短词的页面（球员列表、评分、排序），v2 保持 Small 不变。",
+        keywords: "ocr 识别 引擎 simdpaddle",
         paths: ["OcrEngine"],
-        render: (d, p) => (
-          <Select
-            value={d.OcrEngine ?? 2}
-            ariaLabel="OCR 识别引擎"
-            options={[
-              { value: 2, label: "SimdPaddle（推荐，默认）" },
-              { value: 0, label: "RapidOCR Small（备用）" },
-              { value: 3, label: "Unlimited-OCR（外部服务，慢）" },
-              { value: 4, label: "Rust sidecar（vision-svc，实验：更快但弱字）" },
-            ]}
-            onChange={(v) =>
-              p((c) => {
-                c.OcrEngine = Number(v);
-              })
-            }
-          />
-        ),
-      },
-      {
-        id: "unlimited-ocr-endpoint",
-        section: "捕获与识别",
-        title: "Unlimited-OCR 服务地址",
-        desc: "OpenAI 兼容 chat/completions 地址；仅当 OCR 引擎为 UnlimitedOcr 时展开。",
-        keywords: "unlimited ocr 服务 地址 endpoint vllm",
-        paths: ["UnlimitedOcr.Endpoint"],
-        show: (d) => d.OcrEngine === 3,
-        render: (d, p) => (
-          <TextInput
-            value={d.UnlimitedOcr?.Endpoint ?? "http://127.0.0.1:10000/v1/chat/completions"}
-            ariaLabel="Unlimited-OCR 服务地址"
-            onChange={(v) =>
-              p((c) => {
-                c.UnlimitedOcr = { ...(c.UnlimitedOcr ?? {}), Endpoint: v };
-              })
-            }
-          />
+        render: (d) => (
+          <span className="flex flex-wrap items-center gap-2">
+            <span className="text-sm font-medium">
+              PP-OCRv6 Small（SimdPaddle，离线，随程序自带）
+            </span>
+            {(d.OcrEngine ?? 2) !== 2 ? (
+              <span className="text-xs" style={{ color: "var(--warn)" }}>
+                旧配置存的是已移除的档位，实际仍按 Small 运行（配置里的旧值不影响运行）
+              </span>
+            ) : null}
+          </span>
         ),
       },
       {
