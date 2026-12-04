@@ -135,6 +135,58 @@ export interface NetStatus {
   update_source_channel?: string;
 }
 
+/** net_status 1s 轮询：不变时复用旧引用，不拖着网络页（155 行目标表）
+ * 全量重渲染。曲线只比长度 + 最后一个点（监控每秒追加一点）；最近
+ * 对局只比条数 + 首条标识（10s 才刷一次，本就是同一份快照）。 */
+export function sameNetStatus(a: NetStatus | null, b: NetStatus): boolean {
+  if (!a) return false;
+  const curveSame =
+    a.curve.length === b.curve.length &&
+    (a.curve.length === 0 ||
+      a.curve[a.curve.length - 1] === b.curve[b.curve.length - 1]);
+  const matchesSame =
+    a.recent_matches.length === b.recent_matches.length &&
+    a.recent_matches.every(
+      (m, i) =>
+        m.started_at === b.recent_matches[i].started_at &&
+        m.avg_ms === b.recent_matches[i].avg_ms,
+    );
+  return (
+    a.connected === b.connected &&
+    a.reason === b.reason &&
+    a.servers_total === b.servers_total &&
+    a.servers_tested === b.servers_tested &&
+    a.monitoring === b.monitoring &&
+    a.delay_ms === b.delay_ms &&
+    a.delay_source === b.delay_source &&
+    a.loss_pct === b.loss_pct &&
+    a.remote === b.remote &&
+    a.region === b.region &&
+    a.mode === b.mode &&
+    a.jitter_ms === b.jitter_ms &&
+    a.up_pps === b.up_pps &&
+    a.down_pps === b.down_pps &&
+    a.up_kbps === b.up_kbps &&
+    a.down_kbps === b.down_kbps &&
+    a.peers === b.peers &&
+    a.stun_rtt_ms === b.stun_rtt_ms &&
+    a.via_relay === b.via_relay &&
+    a.server_rtt_ms === b.server_rtt_ms &&
+    a.server_label === b.server_label &&
+    a.bars === b.bars &&
+    a.ping_status === b.ping_status &&
+    a.tcping_ms === b.tcping_ms &&
+    a.direction === b.direction &&
+    a.speed_tests === b.speed_tests &&
+    a.note === b.note &&
+    a.game_channel === b.game_channel &&
+    a.github_channel === b.github_channel &&
+    a.update_source_channel === b.update_source_channel &&
+    curveSame &&
+    matchesSame
+  );
+}
+
 export interface MatchSummaryDto {
   started_at: string;
   mode: string;
@@ -480,6 +532,35 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
   return invoke<T>(cmd, args);
 }
 
+/**
+ * 带超时的调用：后端个别命令可能一直不返回（更新检查走网络，目标表
+ * 懒加载播种、P2P 检测都可能 hang 住），前端此前会无限停在
+ * “检查中… / 读取中… / 目标加载中…”。
+ * 超时只结束“等待”，不等到的后端调用本身不取消；调用方按失败处理，
+ * 显示原因 + 重试按钮。轮询类（bot_status / net_status / get_logs /
+ * preview_frame）不走这里：它们失败静默、下一轮重试，超时反而刷屏。
+ */
+async function callTimed<T>(
+  cmd: string,
+  ms: number,
+  args?: Record<string, unknown>,
+): Promise<T> {
+  let timer: number | undefined;
+  try {
+    return await Promise.race([
+      invoke<T>(cmd, args),
+      new Promise<never>((_, reject) => {
+        timer = window.setTimeout(
+          () => reject(new Error(`请求超时（${Math.round(ms / 1000)} 秒无响应），请检查网络后重试`)),
+          ms,
+        );
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) window.clearTimeout(timer);
+  }
+}
+
 export async function ping(): Promise<string> {
   return call<string>("ping");
 }
@@ -551,7 +632,7 @@ export async function netMeasureAll(): Promise<{ id: number; ms: number }[]> {
 }
 
 export async function netTargets(): Promise<TargetDto[]> {
-  return call<TargetDto[]>("net_targets");
+  return callTimed<TargetDto[]>("net_targets", 15000);
 }
 
 export async function netAddTarget(input: AddTargetInput): Promise<TargetDto> {
@@ -579,7 +660,7 @@ export async function netRecentMatches(): Promise<MatchSummaryDto[]> {
 }
 
 export async function netP2pStatus(): Promise<P2pStatus> {
-  return call<P2pStatus>("net_p2p_status");
+  return callTimed<P2pStatus>("net_p2p_status", 15000);
 }
 
 export async function netP2pEnable(
@@ -640,11 +721,14 @@ export async function fixFullscreen(): Promise<OkMessage> {
 }
 
 export async function checkUpdate(): Promise<UpdateInfo> {
-  return call<UpdateInfo>("check_update");
+  // 走网络（GitHub Releases API）：20 秒无响应即按失败处理，不无限“检查中…”。
+  return callTimed<UpdateInfo>("check_update", 20000);
 }
 
 export async function getChangelog(version?: string): Promise<Changelog> {
-  return call<Changelog>("get_changelog", { version: version ?? null });
+  return callTimed<Changelog>("get_changelog", 20000, {
+    version: version ?? null,
+  });
 }
 
 export async function padBackendStatus(): Promise<PadBackendStatus> {
@@ -684,11 +768,11 @@ export async function generateDiagReport(note?: string): Promise<DiagReport> {
 }
 
 export async function listLogFiles(): Promise<LogFileEntry[]> {
-  return call<LogFileEntry[]>("list_log_files");
+  return callTimed<LogFileEntry[]>("list_log_files", 15000);
 }
 
 export async function readLogFile(path: string, limit?: number): Promise<string[]> {
-  const r = await call<{ lines: string[] }>("read_log_file", {
+  const r = await callTimed<{ lines: string[] }>("read_log_file", 15000, {
     path,
     limit: limit ?? null,
   });

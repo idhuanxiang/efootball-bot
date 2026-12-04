@@ -91,7 +91,7 @@ export default function GitHubPage({
     <PageContainer>
       <Card>
         <SectionTitle>GitHub</SectionTitle>
-        <Muted>仓库 {repo} · 国际服专线（Steam 国际服 only）</Muted>
+        <Muted>仓库 {repo} · 国际服专线（仅支持 Steam 国际服）</Muted>
         <div className="mt-4 flex flex-wrap gap-2">
           <AccentButton onClick={() => openLink("")}>打开仓库</AccentButton>
           <GhostButton onClick={() => openLink("/releases")}>
@@ -172,9 +172,16 @@ export default function GitHubPage({
           </div>
         ) : null}
         {changelogError ? (
-          <p className="mt-3 text-sm" style={{ color: "var(--danger)" }}>
-            {changelogError}
-          </p>
+          <>
+            <p className="mt-3 text-sm" style={{ color: "var(--danger)" }}>
+              {changelogError}
+            </p>
+            <div className="mt-2">
+              <GhostButton onClick={() => void loadChangelog(version || undefined)}>
+                重试
+              </GhostButton>
+            </div>
+          </>
         ) : changelog ? (
           <pre
             className="mt-3 max-h-[52vh] overflow-y-auto whitespace-pre-wrap break-words rounded-xl p-3 text-[13px] leading-6"

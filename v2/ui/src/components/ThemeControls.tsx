@@ -112,7 +112,7 @@ export function MotionGate() {
             style={{ background: "var(--toggle)" }}
           />
           <span style={{ color: "var(--text-secondary)" }}>
-            CSS 呼吸圆点（门控开时静止）
+            呼吸圆点（减弱动态开启时静止）
           </span>
         </span>
       </div>

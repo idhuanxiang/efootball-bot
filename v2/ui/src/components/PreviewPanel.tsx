@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
   friendlyInvokeError,
   previewFrame,
@@ -27,7 +27,7 @@ import {
  */
 const POLL_FLOOR_MS = 500;
 
-export function PreviewPanel({
+export const PreviewPanel = memo(function PreviewPanel({
   intervalMs,
   standalone = false,
 }: {
@@ -48,14 +48,21 @@ export function PreviewPanel({
   const [fetchedAt, setFetchedAt] = useState<string | null>(null);
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
+  // 上一帧的 at：帧环 500ms 才编码一帧，轮询多半取到同一帧。
+  const lastAtRef = useRef<string | null>(null);
 
   const fetchFrame = useCallback(async () => {
     if (pausedRef.current) return;
     try {
       const f = await previewFrame();
+      // at 不变说明是同一帧，不换 state——否则每 500ms 一个新 base64
+      //（640×360 PNG，约 100–300KB）进 IPC + React 重渲染 + img
+      // 重新解码上屏；只有新帧才 setFrame / 更新取帧时间。
+      if (lastAtRef.current === f.at) return;
+      lastAtRef.current = f.at;
       setFrame(f);
-      setError(null);
       setFetchedAt(new Date().toLocaleTimeString());
+      setError(null);
     } catch (err) {
       setError(friendlyInvokeError(err));
     }
@@ -159,4 +166,4 @@ export function PreviewPanel({
       ) : null}
     </Card>
   );
-}
+});

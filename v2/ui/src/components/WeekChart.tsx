@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import { useMotion } from "../motion";
 import type { DayStatPoint } from "../api";
@@ -153,7 +153,7 @@ const MODE_OPTIONS: { id: ModeId; label: string }[] = [
   { id: "intlstudbuy", label: "种马" },
 ];
 
-export function WeekChart({
+export const WeekChart = memo(function WeekChart({
   days,
   weekTotalMatches,
   weekTotalMinutes,
@@ -462,9 +462,26 @@ export function WeekChart({
     );
   };
 
+  // 准星跟随：mousemove 高频触发，setHoverIndex 每帧最多一次
+  //（否则每移一像素就全图重渲染一次，还附带量一次胶囊宽）。
+  const hoverRafRef = useRef(0);
+  const hoverXRef = useRef(0);
+
+  useEffect(
+    () => () => {
+      if (hoverRafRef.current) cancelAnimationFrame(hoverRafRef.current);
+    },
+    [],
+  );
+
   const onMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    const idx = pickFromClientX(e.clientX);
-    if (idx !== null) setHoverIndex(idx);
+    hoverXRef.current = e.clientX;
+    if (hoverRafRef.current) return;
+    hoverRafRef.current = requestAnimationFrame(() => {
+      hoverRafRef.current = 0;
+      const idx = pickFromClientX(hoverXRef.current);
+      if (idx !== null) setHoverIndex(idx);
+    });
   };
 
   const onTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
@@ -940,4 +957,4 @@ export function WeekChart({
       </div>
     </div>
   );
-}
+});

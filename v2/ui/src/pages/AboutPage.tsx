@@ -83,14 +83,6 @@ export default function AboutPage() {
               {reduced ? "（当前已减弱）" : "（当前完整动态）"}
             </span>
           </div>
-          <div className="flex justify-between gap-4">
-            <span style={{ color: "var(--text-secondary)" }}>运行环境</span>
-            <span className="text-right font-medium">
-              {"__TAURI_INTERNALS__" in window
-                ? "Tauri 内"
-                : "纯浏览器（后端命令不可用）"}
-            </span>
-          </div>
         </div>
       </Card>
 

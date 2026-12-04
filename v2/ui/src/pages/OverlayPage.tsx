@@ -4,6 +4,7 @@ import {
   friendlyInvokeError,
   netOverlaySetVisible,
   netStatus,
+  sameNetStatus,
 } from "../api";
 import type { NetStatus } from "../api";
 
@@ -31,7 +32,8 @@ export default function OverlayPage() {
       try {
         const s = await netStatus();
         if (alive) {
-          setStatus(s);
+          // 覆盖层叠在游戏画面上：快照不变时不换引用、不重绘。
+          setStatus((prev) => (sameNetStatus(prev, s) ? prev : s));
           setError(null);
         }
       } catch (err) {

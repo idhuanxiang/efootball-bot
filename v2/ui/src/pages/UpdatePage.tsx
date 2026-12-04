@@ -84,8 +84,7 @@ export default function UpdatePage() {
           当前版本 {info?.current_version ?? "2.0.0"} · 仓库 {repo}
         </Muted>
         <p className="mt-2 text-sm" style={{ color: "var(--text-secondary)" }}>
-          下载通道：GitHub Releases 为主源；检查更新走 GitHub Releases
-          API，失败时如实报错，不谎报“已是最新”。
+          更新从 GitHub Releases 下载；检查失败时会显示失败原因，不会谎报“已是最新”。
         </p>
         <div className="mt-4 flex flex-wrap items-center gap-2">
           <AccentButton onClick={() => void doCheck()} disabled={checking}>
@@ -94,7 +93,7 @@ export default function UpdatePage() {
           <GhostButton
             onClick={() =>
               setApplyMsg(
-                "更新安装待后续版本：自动下载 + 校验 + 安装 + 重启（apply_update）尚未落地，本波只做检查与更新日志浏览。",
+                "自动下载安装还没做好，目前只能先检查更新、看看更新日志。",
               )
             }
           >
@@ -128,10 +127,6 @@ export default function UpdatePage() {
             {applyMsg}
           </p>
         ) : null}
-        <p className="mt-3 text-xs" style={{ color: "var(--text-muted)" }}>
-          说明：v2 声明版本为 2.0.0，而 1.x 正式版线最新为 1.2.x——按版本号比较，2.0.0
-          不低于最新正式版时会报“无更新”，这是版本号口径的诚实结果，不是漏检。
-        </p>
       </Card>
 
       <Card>
@@ -167,9 +162,16 @@ export default function UpdatePage() {
           </div>
         ) : null}
         {changelogError ? (
-          <p className="mt-3 text-sm" style={{ color: "var(--danger)" }}>
-            {changelogError}
-          </p>
+          <>
+            <p className="mt-3 text-sm" style={{ color: "var(--danger)" }}>
+              {changelogError}
+            </p>
+            <div className="mt-2">
+              <GhostButton onClick={() => void loadChangelog(version || undefined)}>
+                重试
+              </GhostButton>
+            </div>
+          </>
         ) : changelog ? (
           <pre
             className="mt-3 max-h-[52vh] overflow-y-auto whitespace-pre-wrap break-words rounded-xl p-3 text-[13px] leading-6"

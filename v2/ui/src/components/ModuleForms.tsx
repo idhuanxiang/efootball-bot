@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { friendlyInvokeError, testSwap } from "../api";
 import type { AppConfig, BotModule } from "../api";
 import {
@@ -236,7 +236,12 @@ function SwapTestButton() {
   );
 }
 
-export function ModuleForm({
+/**
+ * 模块配置表单（memo）：父级 BotPage 每秒状态刷新时，只要 draft /
+ * patch / modules 引用没变就不重渲染——表单里几十个受控输入，
+ * 每秒全量重渲染是挂机页卡顿的大头之一。
+ */
+export const ModuleForm = memo(function ModuleForm({
   moduleId,
   draft,
   patch,
@@ -617,7 +622,7 @@ export function ModuleForm({
   }
 
   return <Muted>该模块暂无可配置项。</Muted>;
-}
+});
 
 /**
  * D9 StartConfirmDialog：开始前确认（手柄接管 + 720p 提醒）。

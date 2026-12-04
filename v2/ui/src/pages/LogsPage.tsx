@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { friendlyInvokeError, getLogs, isTauri } from "../api";
 import type { BotEvent, LogEntry } from "../api";
 import { useBotEvents } from "../events";
@@ -50,9 +50,42 @@ function levelColor(level: string): string {
   return "var(--text-primary)";
 }
 
-function entryKey(e: LogEntry, i: number): string {
-  return `${e.ts}|${e.level}|${e.message}|${i}`;
+function entryKey(e: LogEntry): string {
+  return `${e.ts}|${e.level}|${e.message}`;
 }
+
+/**
+ * 单行日志（memo）：2s 轮询全量取回 200 条时，只有新增/变化的行才
+ * 重渲染；key 用内容 + 同内容出现次数（不用下标——新行在前会让
+ * 全部下标移位、memo 全失效）。
+ */
+const LogRow = memo(function LogRow({
+  e,
+  onCopyLine,
+}: {
+  e: BotEvent;
+  onCopyLine: (text: string) => void;
+}) {
+  return (
+    <div
+      className="whitespace-pre-wrap break-words"
+      title="双击复制该行"
+      onDoubleClick={() =>
+        onCopyLine(`${e.ts} [${e.level}] ${e.message}`)
+      }
+    >
+      <span style={{ color: "var(--text-muted)" }}>{e.ts}</span>{" "}
+      <span style={{ color: levelColor(e.level) }}>[{e.level}]</span>{" "}
+      {e.kind ? (
+        <span style={{ color: "var(--text-muted)" }}>[{e.kind}]</span>
+      ) : null}{" "}
+      {e.module ? (
+        <span style={{ color: "var(--text-muted)" }}>[{e.module}]</span>
+      ) : null}{" "}
+      <span>{e.message}</span>
+    </div>
+  );
+});
 
 export default function LogsPage() {
   const [logs, setLogs] = useState<LogEntry[]>([]);
@@ -86,6 +119,7 @@ export default function LogsPage() {
     }
     return out.slice(0, 200);
   }, [logs, liveEvents, eventsConnected]);
+  const fpRef = useRef<string | null>(null);
   // 清空仅清界面缓冲：记下清空瞬间已有的行 key，之后轮询回来的同一批
   // 仍隐藏，新到的行正常显示；文件本身不动。
   const clearedKeysRef = useRef<Set<string>>(new Set());
@@ -93,6 +127,11 @@ export default function LogsPage() {
   const load = useCallback(async () => {
     try {
       const entries = await getLogs(200);
+      // 2s 轮询全量取回：内容不变（无新日志）时不换引用，200 行
+      // 列表 + 合并 + 过滤整条链都不重算、不重渲染。
+      const fp = entries.map(entryKey).join("\n");
+      if (fpRef.current === fp) return;
+      fpRef.current = fp;
       setLogs(entries);
       setError(null);
     } catch (err) {
@@ -114,10 +153,23 @@ export default function LogsPage() {
 
   const visible = useMemo(() => {
     const q = debouncedQuery.toLowerCase();
+    // 同内容行可能重复出现（同一秒同一文案）：key 补一个出现次数，
+    // 保证 key 稳定且唯一；新行插在前面时旧行 key 不变，memo 才生效。
+    const seenCount = new Map<string, number>();
     return mergedLogs
-      .map((e, i) => ({ e, key: entryKey(e, i) }))
+      .map((e) => {
+        const base = entryKey(e);
+        const n = (seenCount.get(base) ?? 0) + 1;
+        seenCount.set(base, n);
+        return { e, key: n > 1 ? `${base}#${n}` : base };
+      })
       .filter(({ e, key }) => {
-        if (clearedKeysRef.current.has(key)) return false;
+        // 清空记的是内容 key；重复行 key 带 #n 后缀，也按内容 key 判。
+        if (
+          clearedKeysRef.current.has(key) ||
+          clearedKeysRef.current.has(entryKey(e))
+        )
+          return false;
         if (filter === "Key" && levelRank(e.level) < 2) return false;
         if (filter === "Warn" && levelRank(e.level) < 3) return false;
         if (
@@ -161,7 +213,7 @@ export default function LogsPage() {
 
   const onClear = () => {
     clearedKeysRef.current = new Set(
-      mergedLogs.map((e, i) => entryKey(e, i)),
+      mergedLogs.map((e) => entryKey(e)),
     );
     setCopyMsg("已清空界面缓冲（文件未动）");
     // 触发一次重算：清空集合本身不是 state，靠 logs 下次轮询刷新；
@@ -180,14 +232,20 @@ export default function LogsPage() {
     }
   };
 
-  const copyText = async (text: string, okMsg: string) => {
+  const copyText = useCallback(async (text: string, okMsg: string) => {
     try {
       await navigator.clipboard.writeText(text);
       setCopyMsg(okMsg);
     } catch {
       setCopyMsg("复制失败：浏览器未授予剪贴板权限");
     }
-  };
+  }, []);
+
+  // 单行双击复制（稳定引用，LogRow memo 才不失效）。
+  const onCopyLine = useCallback(
+    (text: string) => void copyText(text, "已复制该行"),
+    [copyText],
+  );
 
   const onCopyVisible = () => {
     const text = visible
@@ -209,10 +267,8 @@ export default function LogsPage() {
             <Muted>
               {error ??
                 (isTauri()
-                  ? eventsConnected
-                    ? "事件流已连接（实时）+ get_logs 每 2 秒轮询回放"
-                    : "get_logs 每 2 秒轮询，最多 200 条（事件流未连接）"
-                  : "未在 Tauri 内运行")}
+                  ? "实时更新，最多保留 200 条"
+                  : "请在应用内打开查看日志")}
             </Muted>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -281,33 +337,7 @@ export default function LogsPage() {
             </p>
           ) : (
             visible.map(({ e, key }) => (
-              <div
-                key={key}
-                className="whitespace-pre-wrap break-words"
-                title="双击复制该行"
-                onDoubleClick={() =>
-                  void copyText(
-                    `${e.ts} [${e.level}] ${e.message}`,
-                    "已复制该行",
-                  )
-                }
-              >
-                <span style={{ color: "var(--text-muted)" }}>{e.ts}</span>{" "}
-                <span style={{ color: levelColor(e.level) }}>
-                  [{e.level}]
-                </span>{" "}
-                {e.kind ? (
-                  <span style={{ color: "var(--text-muted)" }}>
-                    [{e.kind}]
-                  </span>
-                ) : null}{" "}
-                {e.module ? (
-                  <span style={{ color: "var(--text-muted)" }}>
-                    [{e.module}]
-                  </span>
-                ) : null}{" "}
-                <span>{e.message}</span>
-              </div>
+              <LogRow key={key} e={e} onCopyLine={onCopyLine} />
             ))
           )}
         </div>

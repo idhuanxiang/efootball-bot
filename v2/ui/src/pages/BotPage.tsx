@@ -14,6 +14,7 @@ import {
   setConfig,
 } from "../api";
 import type { AppConfig, BotModule, BotStatus } from "../api";
+import { useBotStatus } from "../botStatus";
 import {
   AccentButton,
   Card,
@@ -89,7 +90,9 @@ export default function BotPage({
   const [modulesFromBackend, setModulesFromBackend] = useState(false);
   const [modulesLoading, setModulesLoading] = useState(true);
   const [selected, setSelected] = useState<string>("intl");
-  const [status, setStatus] = useState<BotStatus | null>(null);
+  // 状态来自共享 BotStatusProvider（全应用唯一的 1s 轮询），本页
+  // 不再自己轮询 bot_status；动作返回的状态经 updateStatus 并入共享态。
+  const { status, error: statusError, updateStatus } = useBotStatus();
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [switching, setSwitching] = useState(false);
@@ -142,26 +145,24 @@ export default function BotPage({
     }
   }, []);
 
-  const loadStatus = useCallback(async () => {
-    try {
-      const s = await botStatus();
-      setStatus(s);
-      const scenarioChanged = s.active_scenario !== prevScenarioRef.current;
-      const runningChanged = s.running !== prevRunningRef.current;
-      prevScenarioRef.current = s.active_scenario;
-      prevRunningRef.current = s.running;
-      const pickedRecently = Date.now() - lastUserPickRef.current < 5000;
-      if (
-        s.active_scenario &&
-        !pickedRecently &&
-        (scenarioChanged || runningChanged)
-      ) {
-        setSelected(s.active_scenario);
-      }
-    } catch (err) {
-      setError(friendlyInvokeError(err));
+  // F2：共享状态变化时才同步用户选择。只有在后端 active_scenario
+  // 真的变化（或 running 状态变化）时才同步；且用户刚点过 5s 内
+  // 一律不覆盖，给“切换场景”按钮留出操作窗口。
+  useEffect(() => {
+    if (!status) return;
+    const scenarioChanged = status.active_scenario !== prevScenarioRef.current;
+    const runningChanged = status.running !== prevRunningRef.current;
+    prevScenarioRef.current = status.active_scenario;
+    prevRunningRef.current = status.running;
+    const pickedRecently = Date.now() - lastUserPickRef.current < 5000;
+    if (
+      status.active_scenario &&
+      !pickedRecently &&
+      (scenarioChanged || runningChanged)
+    ) {
+      setSelected(status.active_scenario);
     }
-  }, []);
+  }, [status]);
 
   const loadConfig = useCallback(async () => {
     try {
@@ -176,12 +177,6 @@ export default function BotPage({
     void loadModules();
     void loadConfig();
   }, [loadModules, loadConfig]);
-
-  useEffect(() => {
-    void loadStatus();
-    const t = window.setInterval(loadStatus, 1000);
-    return () => window.clearInterval(t);
-  }, [loadStatus]);
 
   const patch = useCallback((fn: (d: AppConfig) => void) => {
     setConfigDraft((prev) => {
@@ -215,7 +210,7 @@ export default function BotPage({
     setError(null);
     try {
       const s = await fn();
-      setStatus(s);
+      updateStatus(s);
     } catch (err) {
       setError(`${label}失败：${friendlyInvokeError(err)}`);
     } finally {
@@ -249,7 +244,7 @@ export default function BotPage({
     setError(null);
     try {
       const s = await botSwitchScenario(selected);
-      setStatus(s);
+      updateStatus(s);
     } catch (err) {
       setError(`切换场景失败：${friendlyInvokeError(err)}`);
     } finally {
@@ -264,7 +259,7 @@ export default function BotPage({
     setManualStopMsg(null);
     try {
       const r = await manualStopReport(note);
-      setStatus(await botStatus());
+      updateStatus(await botStatus());
       setManualStopMsg(
         r.shot_path
           ? `已停止并生成反馈包：${r.zip_path}（截图：${r.shot_path}）`
@@ -295,8 +290,8 @@ export default function BotPage({
         <SectionTitle>挂机场景</SectionTitle>
         <Muted>
           {modulesFromBackend
-            ? "模块清单来自后端 list_modules"
-            : "后端 list_modules 未接入：显示与 C# 注册表一致的约定清单，操作将如实报错"}
+            ? `共 ${modules.length} 个场景，选一个开始挂机`
+            : "场景清单暂时读不到，启动时会提示原因"}
         </Muted>
         <div className="mt-3 flex flex-col gap-2">
           {modulesLoading && modules.length === 0 ? (
@@ -444,12 +439,12 @@ export default function BotPage({
             {selectedModule.display_name}设置
           </SectionTitle>
           <Muted>
-            改动后点「保存模块设置」写入后端 set_config；
+            改动后点「保存模块设置」保存；
             {selectedModule.id === "intlstudbuy" ||
             selectedModule.id === "intlstudtrain"
               ? "种马购买与培训共用同一配置段，子页签对应两个启动入口。"
               : ""}
-            我的联赛表单里有“测试满级换人”按钮（接后端 test_swap，一次性巡检）。
+            我的联赛表单里有“测试满级换人”按钮（一次性巡检）。
           </Muted>
           {configError ? (
             <p className="mt-3 text-sm" style={{ color: "var(--danger)" }}>
@@ -601,7 +596,7 @@ export default function BotPage({
             </div>
           </div>
         ) : (
-          <Muted>{error ?? "读取中…"}</Muted>
+          <Muted>{error ?? statusError ?? "读取中…"}</Muted>
         )}
       </Card>
 

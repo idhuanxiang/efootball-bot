@@ -1052,7 +1052,7 @@ export default function SettingsPage({
         keywords: "手柄 后端 代理 vigem xinput pad",
         paths: ["Pad.Backend"],
         render: (d, p) => (
-          <span className="flex flex-col items-end gap-2">
+          <span className="flex min-w-0 max-w-full flex-col items-end gap-2">
             <Select
               value={d.Pad?.Backend ?? 1}
               ariaLabel="手柄后端"
@@ -1066,10 +1066,11 @@ export default function SettingsPage({
                 })
               }
             />
-            <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
-              {padStatus
-                ? `${padStatus.message}${padStatus.proxy_installed ? ` · 代理已投放：${padStatus.proxy_path ?? ""}` : " · 代理未投放"}`
-                : "正在读取手柄后端状态…"}
+            <span
+              className="max-w-full break-all text-right text-xs"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              {padStatus ? padStatus.message : "正在读取手柄后端状态…"}
             </span>
             <span className="flex flex-wrap items-center gap-2">
               <TextInput
@@ -1102,7 +1103,10 @@ export default function SettingsPage({
               </GhostButton>
             </span>
             {padMsg ? (
-              <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
+              <span
+                className="max-w-full break-all text-right text-xs"
+                style={{ color: "var(--text-secondary)" }}
+              >
                 {padMsg}
               </span>
             ) : null}
@@ -1496,7 +1500,7 @@ export default function SettingsPage({
         keywords: "采样 素材 帧 收集 frame dump 开发者",
         paths: ["FrameDump.Enabled", "FrameDump.IntervalMs", "Learning.CollectSuspicious", "Learning.ThrottleSeconds"],
         render: (d, p) => (
-          <span className="flex flex-col items-end gap-2">
+          <span className="flex min-w-0 max-w-full flex-col items-end gap-2">
             <span className="flex flex-wrap items-center gap-2">
               <label className="flex cursor-pointer items-center gap-1.5 text-sm">
                 <Checkbox
@@ -1638,7 +1642,7 @@ export default function SettingsPage({
         id: "appearance-backdrop",
         section: "外观",
         title: "窗口材质",
-        desc: "窗口底纹材质：Acrylic（默认）/ Mica / Tabbed / Auto / None，由后端按值应用。",
+        desc: "窗口底纹材质：Acrylic（默认）/ Mica / Tabbed / Auto / None。",
         keywords: "外观 材质 acrylic mica 背景",
         paths: ["Appearance.Backdrop"],
         render: (d, p) => (
@@ -1770,7 +1774,7 @@ export default function SettingsPage({
         id: "motion",
         section: "外观",
         title: "减弱动态",
-        desc: "三态门控；保存时同步写入配置 Appearance.MotionMode。",
+        desc: "三档可选：跟随系统 / 强制关闭 / 强制开启。",
         keywords: "减弱动态 动画 动效 motion 动画开关",
         render: () => <MotionGate />,
       },
@@ -1827,8 +1831,7 @@ export default function SettingsPage({
       <Card>
         <SectionTitle>设置</SectionTitle>
         <Muted>
-          关键字搜索（空格分隔多词全命中）；改动后点「保存设置」写入后端
-          set_config。
+          关键字搜索（空格分隔可搜多个词）；改动后点「保存设置」保存。
         </Muted>
         <input
           value={query}

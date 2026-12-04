@@ -4,6 +4,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { MotionProvider, useMotion } from "./motion";
 import { ThemeProvider } from "./theme";
 import { BotEventProvider } from "./events";
+import { BotStatusProvider } from "./botStatus";
 import { EventToastBridge, ToastProvider } from "./components/toast";
 import { friendlyInvokeError, isTauri, rescueGameWindow } from "./api";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -278,17 +279,11 @@ function Shell() {
           关于
         </div>
         {NAV_ABOUT.map((item) => navButton(item, "about"))}
-        <div
-          className="mt-auto px-2 pt-4 text-xs"
-          style={{ color: "var(--text-muted)" }}
-        >
-          M3 前端 · Tauri 2 + React 19
-        </div>
       </nav>
 
-      {/* 内容区：切页淡入 + 8px 上浮 */}
+      {/* 内容区：满宽（与 C# 原版一致，不再限 768px 居中）；切页淡入 + 8px 上浮 */}
       <main className="min-w-0 flex-1 overflow-y-auto">
-        <div className="mx-auto max-w-3xl p-6">
+        <div className="p-6">
           <AnimatePresence mode="wait">
             <motion.div
               key={page}
@@ -400,7 +395,9 @@ export default function App() {
                 </div>
               </ToastProvider>
             ) : (
-              <Shell />
+              <BotStatusProvider>
+                <Shell />
+              </BotStatusProvider>
             )}
           </BotEventProvider>
         </MotionProvider>

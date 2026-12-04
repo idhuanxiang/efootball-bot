@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
   fixFullscreen,
   friendlyInvokeError,
@@ -16,6 +16,7 @@ import {
   netStatus,
   netStopMonitor,
   netTargets,
+  sameNetStatus,
 } from "../api";
 import type { MatchSummaryDto, P2pStatus, TargetDto } from "../api";
 import type { NetStatus } from "../api";
@@ -122,6 +123,58 @@ function Stat({ label, value }: { label: string; value: string }) {
   );
 }
 
+/**
+ * 目标行（memo）：net_status 每秒轮询引起父级重渲染时，只要 targets
+ * 数组里的对象引用没变（测速/增删才换），155 行都不重渲染。
+ */
+const TargetRow = memo(function TargetRow({
+  t,
+  disabled,
+  onSetMonitor,
+  onRemoveTarget,
+}: {
+  t: TargetDto;
+  disabled: boolean;
+  onSetMonitor: (t: TargetDto, on: boolean) => void;
+  onRemoveTarget: (t: TargetDto) => void;
+}) {
+  return (
+    <div
+      className="flex flex-wrap items-center gap-3 rounded-xl px-3 py-2.5 text-sm"
+      style={{
+        background: "var(--side-left)",
+        border: "1px solid var(--border)",
+      }}
+    >
+      <div className="min-w-0 flex-1">
+        <div className="font-medium">{t.label || t.ip}</div>
+        <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
+          {t.ip}:{t.port} · {t.kind}
+          {t.country || t.region
+            ? ` · ${[t.country, t.region].filter(Boolean).join(" ")}`
+            : ""}
+          {t.use_icmp ? " · ICMP" : ""}
+        </div>
+      </div>
+      <span className="w-16 shrink-0 text-right font-semibold" style={{ fontVariantNumeric: "tabular-nums" }}>{ms(t.last_ms)}</span>
+      <span className="flex items-center gap-2 text-xs" style={{ color: "var(--text-secondary)" }}>
+        监控
+        <Toggle
+          checked={t.monitor}
+          label={`监控目标 ${t.label || t.ip}`}
+          onChange={(next) => void onSetMonitor(t, next)}
+        />
+      </span>
+      <GhostButton
+        onClick={() => onRemoveTarget(t)}
+        disabled={disabled}
+      >
+        删除
+      </GhostButton>
+    </div>
+  );
+});
+
 export default function NetworkPage() {
   const [status, setStatus] = useState<NetStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -164,7 +217,8 @@ export default function NetworkPage() {
   const loadStatus = useCallback(async () => {
     try {
       const s = await netStatus();
-      setStatus(s);
+      // 1s 轮询：监控没跑时快照几乎不变，不换引用、不重渲染 155 行目标表。
+      setStatus((prev) => (sameNetStatus(prev, s) ? prev : s));
       setError(null);
     } catch (err) {
       setError(friendlyInvokeError(err));
@@ -370,9 +424,9 @@ export default function NetworkPage() {
   };
 
   // F8：删除确认改用应用内 Modal，不再用 window.confirm。
-  const onRemoveTarget = (t: TargetDto) => {
+  const onRemoveTarget = useCallback((t: TargetDto) => {
     setPendingDelete(t);
-  };
+  }, []);
 
   const confirmRemoveTarget = () => {
     const t = pendingDelete;
@@ -383,10 +437,13 @@ export default function NetworkPage() {
     }, loadTargets);
   };
 
-  const onSetMonitor = (t: TargetDto, on: boolean) =>
-    runAction(`monitor-${t.id}`, async () => {
-      await netSetMonitor(t.id, on);
-    }, loadTargets);
+  const onSetMonitor = useCallback(
+    (t: TargetDto, on: boolean) =>
+      runAction(`monitor-${t.id}`, async () => {
+        await netSetMonitor(t.id, on);
+      }, loadTargets),
+    [runAction, loadTargets],
+  );
 
   const onP2pEnable = () => {
     const path = exePath.trim();
@@ -644,40 +701,13 @@ export default function NetworkPage() {
         ) : (
           <div className="mt-3 flex flex-col gap-2">
             {shownTargets.map((t) => (
-              <div
+              <TargetRow
                 key={t.id}
-                className="flex flex-wrap items-center gap-3 rounded-xl px-3 py-2.5 text-sm"
-                style={{
-                  background: "var(--side-left)",
-                  border: "1px solid var(--border)",
-                }}
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="font-medium">{t.label || t.ip}</div>
-                  <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                    {t.ip}:{t.port} · {t.kind}
-                    {t.country || t.region
-                      ? ` · ${[t.country, t.region].filter(Boolean).join(" ")}`
-                      : ""}
-                    {t.use_icmp ? " · ICMP" : ""}
-                  </div>
-                </div>
-                <span className="w-16 shrink-0 text-right font-semibold" style={{ fontVariantNumeric: "tabular-nums" }}>{ms(t.last_ms)}</span>
-                <span className="flex items-center gap-2 text-xs" style={{ color: "var(--text-secondary)" }}>
-                  监控
-                  <Toggle
-                    checked={t.monitor}
-                    label={`监控目标 ${t.label || t.ip}`}
-                    onChange={(next) => void onSetMonitor(t, next)}
-                  />
-                </span>
-                <GhostButton
-                  onClick={() => onRemoveTarget(t)}
-                  disabled={busy !== null}
-                >
-                  删除
-                </GhostButton>
-              </div>
+                t={t}
+                disabled={busy !== null}
+                onSetMonitor={onSetMonitor}
+                onRemoveTarget={onRemoveTarget}
+              />
             ))}
           </div>
         )}
@@ -786,9 +816,14 @@ export default function NetworkPage() {
         <SectionTitle>强制 P2P</SectionTitle>
         <Muted>直连失败时强制走 P2P；仅 Windows 可用。</Muted>
         {p2pError ? (
-          <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
-            {p2pError}
-          </p>
+          <>
+            <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
+              {p2pError}
+            </p>
+            <div className="mt-2">
+              <GhostButton onClick={() => void loadP2p()}>重试</GhostButton>
+            </div>
+          </>
         ) : p2p ? (
           <div className="mt-3 flex flex-col gap-2 text-sm">
             <div className="flex justify-between gap-4">

@@ -1,14 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   botPause,
   botResume,
-  botStatus,
   botStop,
   botSwitchScenario,
   friendlyInvokeError,
   listModules,
 } from "../api";
 import type { BotModule, BotStatus } from "../api";
+import { useBotStatus } from "../botStatus";
 import { formatLastAction } from "../actionLabels";
 import { syncOverlayWithBot } from "../overlayAuto";
 import { AccentButton, GhostButton } from "./ui";
@@ -16,10 +16,11 @@ import { AccentButton, GhostButton } from "./ui";
 /**
  * A4 全局 RunBar：运行中常驻、任何页面可见可控。
  * 状态点 / 模式名 / 场次 / 暂停·恢复 / 停止 / 切换下拉菜单。
- * 未运行时不占位（返回 null）；1 秒轮询 bot_status。
+ * 未运行时不占位（返回 null）；状态来自共享 BotStatusProvider
+ *（全应用唯一的 1s bot_status 轮询），本组件不再自己轮询。
  */
 export function RunBar() {
-  const [status, setStatus] = useState<BotStatus | null>(null);
+  const { status, updateStatus } = useBotStatus();
   const [modules, setModules] = useState<BotModule[]>([]);
   const [menuOpen, setMenuOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -29,30 +30,22 @@ export function RunBar() {
   //（启动→显示，停止→隐藏；暂停/恢复不触发；首轮只记不触发）。
   const prevActiveRef = useRef<boolean | null>(null);
 
-  const load = useCallback(async () => {
-    try {
-      const s = await botStatus();
-      setStatus(s);
-      const active = s.running || s.paused;
-      if (prevActiveRef.current !== null && prevActiveRef.current !== active) {
-        syncOverlayWithBot(active);
-      }
-      prevActiveRef.current = active;
-    } catch {
-      /* 轮询失败不刷屏，RunBar 保持上次状态 */
+  useEffect(() => {
+    if (!status) return;
+    const active = status.running || status.paused;
+    if (prevActiveRef.current !== null && prevActiveRef.current !== active) {
+      syncOverlayWithBot(active);
     }
-  }, []);
+    prevActiveRef.current = active;
+  }, [status]);
 
   useEffect(() => {
-    void load();
     void listModules()
       .then(setModules)
       .catch(() => {
         /* 模块清单失败时切换菜单为空，RunBar 其余功能照常 */
       });
-    const t = window.setInterval(load, 1000);
-    return () => window.clearInterval(t);
-  }, [load]);
+  }, []);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -76,7 +69,7 @@ export function RunBar() {
     setBusy(true);
     setError(null);
     try {
-      setStatus(await fn());
+      updateStatus(await fn());
     } catch (err) {
       setError(`${label}失败：${friendlyInvokeError(err)}`);
     } finally {

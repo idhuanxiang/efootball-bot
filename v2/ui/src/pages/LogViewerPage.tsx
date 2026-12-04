@@ -57,6 +57,15 @@ function fmtSize(size: number): string {
   return `${size} B`;
 }
 
+/** 后端给的是带纳秒的 RFC3339（2026-12-04T19:13:15.296682400+08:00），
+ * 界面只显示到秒：2026-12-04 19:13:15；解析失败时原样显示。 */
+function fmtTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
 export default function LogViewerPage() {
   const [files, setFiles] = useState<LogFileEntry[]>([]);
   const [filesError, setFilesError] = useState<string | null>(null);
@@ -227,7 +236,7 @@ export default function LogViewerPage() {
                           : "var(--text-secondary)",
                       }}
                     >
-                      {fmtSize(f.size)} · {f.created_at}
+                      {fmtSize(f.size)} · {fmtTime(f.created_at)}
                     </span>
                   </span>
                 </button>

@@ -192,6 +192,12 @@ export function EventToastBridge({
   const { events } = useBotEvents();
   const { pushToast } = useToast();
   const seenRef = useRef<Set<string>>(new Set());
+  // §四-3 双 toast 去重：后端一次启动拒绝会写两遍同一条 error 日志
+  //（refuse_start 里 note_error + log 各发一次 bot-event，ts 不同，
+  // 事件层按 ts 去重拦不住），桥接这里按“内容”再拦一道：同一
+  // level+kind+文案 5 秒内只弹一次。5 秒窗口外的真重复仍正常弹，
+  // 不吞掉用户该看到的后续报错。
+  const lastPushedRef = useRef<Map<string, number>>(new Map());
 
   useEffect(() => {
     for (const e of events) {
@@ -201,6 +207,21 @@ export function EventToastBridge({
       if (seenRef.current.size > 500) seenRef.current = new Set([key]);
       const level = e.level.toLowerCase();
       const notableKind = e.kind !== undefined && NOTABLE_KINDS.has(e.kind);
+      if (level !== "error" && level !== "fatal" && level !== "warn" && level !== "warning" && !notableKind) {
+        continue;
+      }
+      const dedupeKey = `${level}|${e.kind ?? ""}|${e.message}`;
+      const now = Date.now();
+      const last = lastPushedRef.current.get(dedupeKey);
+      if (last !== undefined && now - last < 5000) continue;
+      lastPushedRef.current.set(dedupeKey, now);
+      if (lastPushedRef.current.size > 200) {
+        // 只留最近 200 条的去重时间戳，防无限增长。
+        const cutoff = now - 5000;
+        for (const [k, t] of lastPushedRef.current) {
+          if (t < cutoff) lastPushedRef.current.delete(k);
+        }
+      }
       if (level === "error" || level === "fatal") {
         pushToast({
           title: e.kind === "error" ? "运行出错" : "错误",

@@ -6,7 +6,7 @@ import { useMotion } from "../motion";
 /**
  * L 组统一排版规范（全页执行；对照 C# Views 版式：区块下间距 8/10/12、
  * 卡片内边距 14,12、导航宽 208px）：
- * - 页面：内容区 p-6（24px），卡片最大宽 max-w-3xl（768px）居中（App.tsx）
+ * - 页面：内容区 p-6（24px），满宽（与 C# 原版一致，不再限 max-w-3xl 居中）
  * - 卡片：p-5（20px），圆角 16px；卡片之间 gap-4（16px）
  * - 标题 → 正文：mt-3（12px）；标题 → 副标题 Muted：mt-1（4px）；
  *   副标题 → 内容：mt-3（12px）；标题 → 统计栅格：mt-4（16px）
@@ -335,7 +335,7 @@ export function SettingRow({
           </div>
         ) : null}
       </div>
-      <div className="flex shrink-0 items-center gap-2">{children}</div>
+      <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">{children}</div>
     </div>
   );
 }

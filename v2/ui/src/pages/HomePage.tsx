@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   botStart,
-  botStatus,
   checkUpdate,
   friendlyInvokeError,
   getDailyStats,
@@ -10,6 +9,7 @@ import {
   launchGame,
   listModules,
 } from "../api";
+import { useBotStatus } from "../botStatus";
 import type {
   BotEvent,
   BotStatus,
@@ -62,6 +62,24 @@ function sanitizeStats(d: DailyStats): DailyStats {
     week_total_matches: Math.max(0, finiteNum(d.week_total_matches)),
     week_total_minutes: Math.max(0, finiteNum(d.week_total_minutes)),
   };
+}
+
+/** 5s 统计轮询：数据不变时复用旧引用，不拖着首页 + 曲线重渲染。 */
+function sameDailyStats(a: DailyStats | null, b: DailyStats): boolean {
+  if (!a) return false;
+  return (
+    a.week_total_matches === b.week_total_matches &&
+    a.week_total_minutes === b.week_total_minutes &&
+    a.last_mode === b.last_mode &&
+    a.days.length === b.days.length &&
+    a.days.every(
+      (d, i) =>
+        d.date === b.days[i].date &&
+        d.matches === b.days[i].matches &&
+        d.key_matches === b.days[i].key_matches &&
+        d.minutes === b.days[i].minutes,
+    )
+  );
 }
 
 /** C3：后端目前恒填 0 的字段按未知显示为 —，不要显示成真实 0。 */
@@ -148,8 +166,10 @@ export default function HomePage({
 }) {
   const [stats, setStats] = useState<DailyStats | null>(null);
   const [statsError, setStatsError] = useState<string | null>(null);
-  const [bot, setBot] = useState<BotStatus | null>(null);
-  const [botError, setBotError] = useState<string | null>(null);
+  // 状态来自共享 BotStatusProvider（全应用唯一的 1s 轮询），本页
+  // 不再自己轮询 bot_status；“继续上次”的启动结果经 updateStatus
+  // 并入共享态。
+  const { status: bot, error: botError, updateStatus } = useBotStatus();
   const [ready, setReady] = useState<Readiness | null>(null);
   const [readyError, setReadyError] = useState<string | null>(null);
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
@@ -170,21 +190,32 @@ export default function HomePage({
 
   const loadStats = useCallback(async () => {
     try {
-      const d = await getDailyStats();
-      setStats(sanitizeStats(d));
+      const d = sanitizeStats(await getDailyStats());
+      setStats((prev) => (sameDailyStats(prev, d) ? prev : d));
       setStatsError(null);
     } catch (err) {
       setStatsError(friendlyInvokeError(err));
     }
   }, []);
 
-  const loadBot = useCallback(async () => {
+  const loadEvents = useCallback(async () => {
     try {
-      const s = await botStatus();
-      setBot(s);
-      setBotError(null);
-    } catch (err) {
-      setBotError(friendlyInvokeError(err));
+      const entries = await getLogs(50);
+      const next = entries.filter(isNotable).slice(-8);
+      // 回退轮询：内容不变时不换引用，最近事件区不重渲染。
+      setEvents((prev) =>
+        prev.length === next.length &&
+        prev.every(
+          (e, i) =>
+            e.ts === next[i].ts &&
+            e.level === next[i].level &&
+            e.message === next[i].message,
+        )
+          ? prev
+          : next,
+      );
+    } catch {
+      /* 最近事件读不到时静默留空，不刷屏 */
     }
   }, []);
 
@@ -197,26 +228,11 @@ export default function HomePage({
     }
   }, []);
 
-  const loadEvents = useCallback(async () => {
-    try {
-      const entries = await getLogs(50);
-      setEvents(entries.filter(isNotable).slice(-8));
-    } catch {
-      /* 最近事件读不到时静默留空，不刷屏 */
-    }
-  }, []);
-
   useEffect(() => {
     void loadStats();
     const t = window.setInterval(loadStats, 5000);
     return () => window.clearInterval(t);
   }, [loadStats]);
-
-  useEffect(() => {
-    void loadBot();
-    const t = window.setInterval(loadBot, 1000);
-    return () => window.clearInterval(t);
-  }, [loadBot]);
 
   useEffect(() => {
     void loadReady();
@@ -275,7 +291,7 @@ export default function HomePage({
     setActionMsg(null);
     try {
       const s = await botStart(stats.last_mode);
-      setBot(s);
+      updateStatus(s);
       setActionMsg(`已继续「${lastModeName}」`);
     } catch (err) {
       setActionMsg(friendlyInvokeError(err));
@@ -381,9 +397,7 @@ export default function HomePage({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <SectionTitle>引擎状态</SectionTitle>
-            <Muted>
-              {botError ?? "bot_status 每秒轮询"}
-            </Muted>
+            {botError ? <Muted>{botError}</Muted> : null}
           </div>
           {bot ? (
             <span

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import {
   detectGamePath,
   friendlyInvokeError,
@@ -13,7 +13,7 @@ import { AccentButton, GhostButton, Muted } from "./ui";
  * BotPage 顶部用（独立 PreMatch 分区）；首页“赛前设置”跳到挂机页即见此区。
  * 每次操作给明确的进行中与结果反馈；失败时展示后端原话，不编造成功。
  */
-export function PreMatch() {
+export const PreMatch = memo(function PreMatch() {
   const [busy, setBusy] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [foundPath, setFoundPath] = useState<string | null>(null);
@@ -85,4 +85,4 @@ export function PreMatch() {
       )}
     </div>
   );
-}
+});

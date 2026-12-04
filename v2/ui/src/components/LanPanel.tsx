@@ -37,7 +37,16 @@ export function LanPanel({
 
   const load = useCallback(async () => {
     try {
-      setStatus(await lanStatus());
+      const r = await lanStatus();
+      // 2s 轮询：地址/端口/运行态不变时复用旧引用，不重渲染。
+      setStatus((prev) =>
+        prev &&
+        prev.running === r.running &&
+        prev.url === r.url &&
+        prev.port === r.port
+          ? prev
+          : r,
+      );
       setStatusError(null);
     } catch (err) {
       setStatusError(friendlyInvokeError(err));

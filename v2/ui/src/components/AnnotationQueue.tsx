@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import {
   friendlyInvokeError,
   manualSampleStart,
@@ -34,7 +34,7 @@ import {
  * - 手动采样启停调后端 manual_sample_start/stop：采样中的帧按
  *   FrameDump.IntervalMs 落盘到 data/captures/<日期>/，与本队列无关。
  */
-export function AnnotationQueue() {
+export const AnnotationQueue = memo(function AnnotationQueue() {
   const items = useAnnotationQueue();
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [sampleMsg, setSampleMsg] = useState<string | null>(null);
@@ -166,7 +166,7 @@ export function AnnotationQueue() {
       )}
     </Card>
   );
-}
+});
 
 function QueueDetail({ item }: { item: AnnotationItem }) {
   return (
