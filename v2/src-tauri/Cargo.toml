@@ -61,4 +61,6 @@ windows = { version = "0.62", features = [
   "Win32_Media_Audio",
   "Win32_System_Com",
   "Win32_System_Registry",
+  # G-虚拟显示器：SetupDi 找 usbmmidd 适配器实例 ID（停用虚拟显示器用）。
+  "Win32_Devices_DeviceAndDriverInstallation",
 ] }

@@ -1,7 +1,8 @@
 //! 后台停靠（G24，与 C# `BackgroundParker` + `ParkedBlindWatch` 同口径）。
 //!
 //! - 停靠点：虚拟屏幕右边界外 64px（C# `ParkedLeft = VirtualScreen.Right + 64`），
-//!   只移不缩（除非游戏自己缩窗，见下）；
+//!   只移不缩（除非游戏自己缩窗，见下）；虚拟显示器停靠（G-虚拟显示器）时
+//!   目标为虚拟屏左上角（`ParkTarget::Virtual`，保持原尺寸）；
 //! - 看门狗 2500ms 一拍（C# `WATCHDOG_MS`）：窗外漂移 → 移回去；
 //!   游戏被移出后会自行缩窗到 70×39（原宽 ≥800 且当前宽 < 原宽一半即判缩窗）→ 原地恢复尺寸；
 //! - 停靠记录落盘 `data/parked-window.json`（原矩形 + 进程名 + hwnd），崩溃后可还原；
@@ -39,6 +40,32 @@ pub fn park_x(virtual_screen_right: i32) -> i32 {
 #[must_use]
 pub fn is_shrunk(orig_w: i32, cur_w: i32) -> bool {
     orig_w >= SHRINK_ORIG_MIN_W && cur_w * 2 < orig_w
+}
+
+/// 停靠目标（G-虚拟显示器）：屏外停靠，或虚拟显示器左上角（保持原尺寸）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParkTarget {
+    /// 屏外停靠：虚拟屏幕右边界外 64px，Y 保持原位（C# 同款）。
+    Offscreen,
+    /// 虚拟显示器停靠：窗口左上角落虚拟屏左上角，保持原尺寸。
+    Virtual {
+        /// 虚拟屏左上角 x。
+        x: i32,
+        /// 虚拟屏左上角 y。
+        y: i32,
+    },
+}
+
+impl ParkTarget {
+    /// 停靠点（左上角）：屏外 =（虚拟屏幕右边界 + 64，原 top）；
+    /// 虚拟屏 =（虚拟屏左上角）。
+    #[must_use]
+    pub fn point(self, virtual_screen_right: i32, orig_top: i32) -> (i32, i32) {
+        match self {
+            Self::Offscreen => (park_x(virtual_screen_right), orig_top),
+            Self::Virtual { x, y } => (x, y),
+        }
+    }
 }
 
 /// 停靠记录（落盘 `data/parked-window.json`，崩溃后可还原）。
@@ -144,6 +171,16 @@ impl Parker {
     /// 停靠游戏窗口：移出屏幕外 + 起看门狗 + 落盘记录。
     /// 失败返回明确原因（窗口不存在 / 已最小化 / UIPI 拒绝等）。
     pub fn start(hwnd: isize, data_dir: &Path) -> Result<Self, String> {
+        Self::start_with_target(hwnd, data_dir, ParkTarget::Offscreen)
+    }
+
+    /// 停靠游戏窗口到指定目标（屏外，或虚拟显示器左上角；保持原尺寸）。
+    /// 失败返回明确原因（窗口不存在 / 已最小化 / UIPI 拒绝等）。
+    pub fn start_with_target(
+        hwnd: isize,
+        data_dir: &Path,
+        target: ParkTarget,
+    ) -> Result<Self, String> {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
             GetSystemMetrics, GetWindowRect, IsIconic, IsWindow, SetWindowPos, HWND_TOP,
@@ -165,16 +202,17 @@ impl Parker {
         if orig_w <= 0 || orig_h <= 0 {
             return Err("停靠失败：窗口尺寸异常".to_string());
         }
-        // 停靠点：虚拟屏幕右边界外 64px，Y 保持原位（C# 同款）。
+        // 停靠点：屏外 = 虚拟屏幕右边界外 64px，Y 保持原位（C# 同款）；
+        // 虚拟屏 = 虚拟屏左上角。
         let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
         let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
-        let target_x = park_x(vx + vw);
+        let (target_x, target_y) = target.point(vx + vw, orig_top);
         let ok = unsafe {
             SetWindowPos(
                 h,
                 Some(HWND_TOP),
                 target_x,
-                orig_top,
+                target_y,
                 orig_w,
                 orig_h,
                 SWP_NOACTIVATE | SWP_NOZORDER,
@@ -213,7 +251,7 @@ impl Parker {
                 if flag2.load(std::sync::atomic::Ordering::SeqCst) {
                     break;
                 }
-                watchdog_tick(h, orig_w, orig_h, orig_left, orig_top, target_x, &data_dir2);
+                watchdog_tick(h, orig_w, orig_h, orig_left, target_y, target_x, &data_dir2);
                 std::thread::sleep(WATCHDOG_INTERVAL);
             }
         });
@@ -285,13 +323,15 @@ impl Drop for Parker {
 }
 
 /// 看门狗一拍（Windows）：漂移 → 移回去；缩窗 → 原地恢复尺寸。
+/// `target_x` / `target_y` 为停靠点（屏外：右边界外 64px + 原 top；
+/// 虚拟屏：虚拟屏左上角）。
 #[cfg(target_os = "windows")]
 fn watchdog_tick(
     h: windows::Win32::Foundation::HWND,
     orig_w: i32,
     orig_h: i32,
     _orig_left: i32,
-    orig_top: i32,
+    target_y: i32,
     target_x: i32,
     _data_dir: &Path,
 ) {
@@ -307,13 +347,13 @@ fn watchdog_tick(
     }
     let (cur_w, cur_h) = (rect.right - rect.left, rect.bottom - rect.top);
     if is_shrunk(orig_w, cur_w) {
-        // 游戏自行缩窗到 70×39：原地恢复到原尺寸（仍停在屏外 X）。
+        // 游戏自行缩窗到 70×39：原地恢复到原尺寸（仍停在停靠点）。
         let _ = unsafe {
             SetWindowPos(
                 h,
                 Some(HWND_TOP),
                 target_x,
-                orig_top,
+                target_y,
                 orig_w,
                 orig_h,
                 SWP_NOACTIVATE | SWP_NOZORDER,
@@ -321,14 +361,14 @@ fn watchdog_tick(
         };
         return;
     }
-    if rect.left != target_x || rect.top != orig_top {
+    if rect.left != target_x || rect.top != target_y {
         // 被外力移回来了（用户拖动/游戏自己）：移回去。
         let _ = unsafe {
             SetWindowPos(
                 h,
                 Some(HWND_TOP),
                 target_x,
-                orig_top,
+                target_y,
                 cur_w,
                 cur_h,
                 SWP_NOACTIVATE | SWP_NOZORDER,
@@ -390,6 +430,14 @@ impl Parker {
         Err("后台停靠仅支持 Windows（需移动游戏窗口）".to_string())
     }
 
+    pub fn start_with_target(
+        _hwnd: isize,
+        _data_dir: &Path,
+        _target: ParkTarget,
+    ) -> Result<Self, String> {
+        Err("后台停靠仅支持 Windows（需移动游戏窗口）".to_string())
+    }
+
     #[must_use]
     pub fn is_parked(&self) -> bool {
         false
@@ -408,6 +456,20 @@ impl Parker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn park_target_points() {
+        assert_eq!(
+            ParkTarget::Offscreen.point(3840, 100),
+            (3904, 100),
+            "屏外停靠：右边界 +64，Y 保持原位"
+        );
+        assert_eq!(
+            ParkTarget::Virtual { x: 3840, y: 0 }.point(3840, 100),
+            (3840, 0),
+            "虚拟屏停靠：虚拟屏左上角"
+        );
+    }
 
     #[test]
     fn park_x_and_shrink_rules_match_csharp() {

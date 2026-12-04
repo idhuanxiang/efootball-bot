@@ -59,6 +59,8 @@ use crate::frame_ring::StaleTracker;
 use crate::parker;
 #[cfg(target_os = "windows")]
 use crate::restart;
+#[cfg(target_os = "windows")]
+use crate::virtual_display;
 
 #[cfg(target_os = "windows")]
 use v2_input::pad_probe::{describe_slot, witness_with_pad};
@@ -1602,14 +1604,9 @@ impl BotHost {
             Ok(warn) => warn,
             Err(msg) => return Err(self.refuse_start(&msg)),
         };
-        // G35：虚拟显示器停靠本波未实现（需虚拟显示器驱动，C# 侧亦为测试版）：
-        // 开了也不报错，只记一条 warn 并回退到屏外停靠。
-        if cfg.virtual_display_park.enabled {
-            self.log(
-                "warn",
-                "虚拟显示器停靠未实现（需虚拟显示器驱动），已回退到屏外停靠",
-            );
-        }
+        // G-虚拟显示器：确保显示器在工作循环（后台线程）里做，不在
+        // start_inner（UI 线程）里做——安装/激活最长等 35s+，不能卡界面。
+        // 工作循环的 G24 停靠块里按配置决定虚拟屏还是屏外停靠。
         // G35：AutoLaunchGame——启动时自动拉起游戏（失败只记 warn，不挡启动）。
         if cfg.auto_launch_game {
             match crate::tools::try_launch_game(&cfg) {
@@ -3261,6 +3258,10 @@ struct WindowsTickState {
     /// 上次尝试重建捕获器的时刻（节流：失败后 5s 内不重复尝试，避免每拍重建）。
     last_rebuild_attempt: Option<Instant>,
     parker: Option<parker::Parker>,
+    /// G-虚拟显示器：本次会话的停靠目标（重停靠时沿用；默认屏外）。
+    park_target: parker::ParkTarget,
+    /// G-虚拟显示器：本次会话是否用了虚拟屏停靠（结束时 `try_disable` 用）。
+    virtual_parked: bool,
     blind: parker::ParkedBlindWatch,
     last_blind: Instant,
     /// 盲视触发过还原后，本会话不再重新停靠（避免“停靠→黑帧→还原→停靠”死循环）。
@@ -3696,17 +3697,58 @@ fn worker_loop_windows(deps: LoopDeps) {
     let stale = tapping.stale();
     // G24：停靠（只在 WGC 捕获下启用——DXGI 整屏拿不到屏外窗口画面，
     // 盲视会误触发还原；配置开了但后端是 DXGI 时记 warn 并跳过停靠）。
+    // G-虚拟显示器：配置开启时先确保虚拟显示器（安装/激活最长等 35s+，
+    // 在后台线程做），成功则停到虚拟屏左上角，失败记 warn 回退屏外停靠。
     let mut parker = None;
+    let mut park_target = parker::ParkTarget::Offscreen;
+    let mut virtual_parked = false;
     {
-        let cfg_enabled = lock(&engine)
+        let (cfg_enabled, vpark) = lock(&engine)
             .as_ref()
-            .map(|e| e.config().background_parking.enabled)
-            .unwrap_or(false);
+            .map(|e| {
+                (
+                    e.config().background_parking.enabled,
+                    e.config().virtual_display_park.clone(),
+                )
+            })
+            .unwrap_or((false, Default::default()));
         if cfg_enabled && hwnd != 0 {
             if backend_wgc {
-                match parker::Parker::start(hwnd, &data_dir) {
+                if vpark.enabled {
+                    // 分辨率非法（≤0）时用 1920×1080 兜底并记 warn。
+                    let (w, h) = if vpark.desktop_width > 0 && vpark.desktop_height > 0 {
+                        (vpark.desktop_width, vpark.desktop_height)
+                    } else {
+                        lock(&state).push_log(
+                            "warn",
+                            format!(
+                                "虚拟显示器分辨率非法（{}×{}），用 1920×1080",
+                                vpark.desktop_width, vpark.desktop_height
+                            ),
+                        );
+                        (1920, 1080)
+                    };
+                    let state_ref = &state;
+                    let mut log = |level: &str, msg: &str| {
+                        lock(state_ref).push_log(level, msg.to_string());
+                    };
+                    if let Some(screen) = virtual_display::ensure_enabled(w, h, &mut log) {
+                        park_target = parker::ParkTarget::Virtual {
+                            x: screen.x,
+                            y: screen.y,
+                        };
+                    } else {
+                        lock(&state).push_log("warn", "虚拟显示器不可用，已回退到屏外停靠");
+                    }
+                }
+                match parker::Parker::start_with_target(hwnd, &data_dir, park_target) {
                     Ok(p) => {
-                        lock(&state).push_log("info", "游戏窗口已停靠到屏幕外");
+                        if matches!(park_target, parker::ParkTarget::Virtual { .. }) {
+                            lock(&state).push_log("info", "游戏窗口已停靠到虚拟显示器");
+                            virtual_parked = true;
+                        } else {
+                            lock(&state).push_log("info", "游戏窗口已停靠到屏幕外");
+                        }
                         parker = Some(p);
                     }
                     Err(e) => {
@@ -3726,6 +3768,8 @@ fn worker_loop_windows(deps: LoopDeps) {
         stale,
         last_rebuild_attempt: None,
         parker,
+        park_target,
+        virtual_parked,
         blind: parker::ParkedBlindWatch::new(),
         last_blind: Instant::now(),
         blind_unparked: false,
@@ -3777,7 +3821,17 @@ fn worker_loop_windows(deps: LoopDeps) {
     restore_pads_logged(&state, &data_dir, "Worker 断开时");
     // 停靠器在 tick_state 里：先显式 drop（还原窗口），再判断自动关闭——
     // 否则 process::exit 会跳过 drop，窗口留在屏外。
+    // G-虚拟显示器：窗口已还原回原位后，再停用本次会话用的虚拟显示器
+    //（C# 挂机结束时 TryDisable 同款；下次挂机自动重新激活）。
+    let virtual_parked = tick_state.virtual_parked;
     drop(tick_state);
+    if virtual_parked {
+        let state_ref = &state;
+        let mut log = |level: &str, msg: &str| {
+            lock(state_ref).push_log(level, msg.to_string());
+        };
+        virtual_display::try_disable(&mut log);
+    }
     // G35：AutoCloseWhenDone——引擎自停（非用户点停止）且配置开启时，
     // 停靠已还原（Parker::drop），通知已推，退出应用。
     if engine_stopped && !stop.load(Ordering::Relaxed) {
@@ -3912,9 +3966,9 @@ fn do_restart_game(
         if let Some(p) = tick.parker.take() {
             drop(p); // 还原窗口（Parker::drop → stop）。
         }
-        // 旧窗口还在：重新停靠（尽力而为）。
+        // 旧窗口还在：重新停靠（尽力而为；沿用本次会话的停靠目标）。
         if tick.hwnd != 0 && tick.backend_wgc {
-            match parker::Parker::start(tick.hwnd, &tick.data_dir) {
+            match parker::Parker::start_with_target(tick.hwnd, &tick.data_dir, tick.park_target) {
                 Ok(p) => tick.parker = Some(p),
                 Err(e) => log(state, "warn", format!("重启放弃后重新停靠失败：{e}")),
             }
@@ -3990,7 +4044,7 @@ fn do_restart_game(
         }
     }
     if tick.backend_wgc && !tick.blind_unparked {
-        match parker::Parker::start(new_hwnd, &tick.data_dir) {
+        match parker::Parker::start_with_target(new_hwnd, &tick.data_dir, tick.park_target) {
             Ok(p) => tick.parker = Some(p),
             Err(e) => log(state, "warn", format!("重启后重新停靠失败：{e}")),
         }

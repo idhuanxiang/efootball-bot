@@ -17,6 +17,7 @@ mod tools;
 /// 降级循环，引擎不会自停到这里）。
 #[cfg(target_os = "windows")]
 mod tray;
+mod virtual_display;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
