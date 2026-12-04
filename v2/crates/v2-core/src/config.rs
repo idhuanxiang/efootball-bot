@@ -1145,7 +1145,7 @@ pub struct VisionSidecarConfig {
     pub use_for_yolo: bool,
     /// 把 sidecar 的 stdout/stderr 也打进日志（排障用）。
     pub verbose: bool,
-    /// 推理执行后端："cpu"（默认）/ "auto" / "dml"。
+    /// 推理执行后端："auto"（默认，Windows 上优先 DirectML，不可用时回落 CPU）/ "cpu" / "dml"。
     pub ep: String,
     /// 未知字段，往返保留。
     #[serde(flatten)]
@@ -1163,7 +1163,7 @@ impl Default for VisionSidecarConfig {
             use_for_capture: true,
             use_for_yolo: false,
             verbose: false,
-            ep: "cpu".to_string(),
+            ep: "auto".to_string(),
             extra: Map::new(),
         }
     }
@@ -1811,7 +1811,7 @@ mod tests {
     "UseForCapture": true,
     "UseForYolo": false,
     "Verbose": false,
-    "Ep": "cpu"
+    "Ep": "auto"
   },
   "Yolo": {
     "Enabled": true,

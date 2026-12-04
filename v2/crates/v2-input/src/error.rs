@@ -41,7 +41,7 @@ impl fmt::Display for InputError {
                 "ViGEmClient 原生绑定尚未实现（M2），ViGEm 兜底当前不可用"
             ),
             Self::HotkeyNotReady => {
-                write!(f, "全局热键 hook 尚未实现（M2），热键当前不可用")
+                write!(f, "全局热键未就绪（未启用、已被占用或钩子安装失败）")
             }
             Self::NeedsElevation(what) => {
                 write!(f, "需要管理员权限：{what}")
