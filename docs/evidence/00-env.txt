@@ -1,0 +1,26 @@
+# 采集环境
+采集时间: 2026-12-04 09:50 (GMT+8)
+主机: Windows (x64)
+项目: D:/x/efootball-bot-v2  (git worktree, 分支 v2-tauri, 远程 HEAD 7fe18ed)
+Rust: cargo 1.100.x / rustc (release profile, target x86_64-pc-windows-msvc? 链接器为 MinGW ld)
+前端: Vite 6.4.6 + tsc --noEmit
+Tauri: 2.x, tauri CLI 打包 msi(wix) + nsis(makensis)
+
+## onnxruntime.dll 版本对照（关键证据）
+
+C:/Windows/System32/onnxruntime.dll
+  FileVersion : 1.17.260914-0959.1.os-germanium.2f9444f
+  Company     : Microsoft Corporation
+  Size        : 10,675,504 bytes
+  -> 系统目录自带，DLL 搜索会优先命中它
+
+D:/x/efootball-bot-v2/v2/vendor/onnxruntime.dll
+  FileVersion : 1.31.0.20261008.6.402979a
+  Size        : 17,253,176 bytes
+  -> 项目自带，ort 2.0.0-rc.15 要求 >= 1.31.x
+
+## 打包产物体积（实测）
+
+msi  : 45,821,952 bytes (43.70 MiB)
+nsis : 40,721,845 bytes (38.84 MiB)
+安装后目录 D:/bot/eFootball Bot: 77 MB

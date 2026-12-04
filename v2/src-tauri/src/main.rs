@@ -46,7 +46,7 @@ fn main() {
             let overlay = tauri::WebviewWindowBuilder::new(
                 app,
                 "net-overlay",
-                tauri::WebviewUrl::App("/".into()),
+                tauri::WebviewUrl::App("index.html".into()),
             )
             .decorations(false)
             .transparent(true)

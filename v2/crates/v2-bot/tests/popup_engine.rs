@@ -511,7 +511,9 @@ fn scenario_switch_resets_and_selects_by_id() {
 }
 
 // ---- Linux 捕获不可用：明确报错 ----
-
+// 这是 Linux 专属断言：Windows 上 `open_capturer(0)` 会真的打开整屏 DXGI，
+// 不加这个门在 Windows 跑全量必红（真机验证时踩到）。
+#[cfg(not(target_os = "windows"))]
 #[test]
 fn open_capturer_on_linux_reports_capture_unavailable() {
     let e = engine();

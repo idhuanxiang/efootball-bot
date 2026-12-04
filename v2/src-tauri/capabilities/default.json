@@ -1,1 +1,1 @@
-{"$schema":"https://schema.tauri.app/config/2/capability","description":"M0 default capability: core defaults for the main window.","identifier":"default","permissions":["core:default"],"windows":["main"]}
+{"$schema":"https://schema.tauri.app/config/2/capability","description":"M0 default capability: core defaults for the main window and the in-game net overlay (both windows load the same frontend and call net_status).","identifier":"default","permissions":["core:default"],"windows":["main","net-overlay"]}

@@ -21,7 +21,7 @@
 //! `last_error` 保持为装配失败的原因，`bot_status` 如实报 `running=true`
 //! 但 `last_error` 非空。同一条错误只进一次环形缓冲，不每节拍刷屏。
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -69,13 +69,110 @@ fn resolve_data_dir() -> PathBuf {
         .ok()
         .and_then(|p| p.parent().map(|d| data_dir(d, "")));
     let cwd_data = std::env::current_dir().ok().map(|d| d.join("data"));
-    match (&exe_data, &cwd_data) {
+    let chosen = match (&exe_data, &cwd_data) {
         (Some(e), _) if e.exists() => e.clone(),
         (_, Some(c)) if c.exists() => c.clone(),
         (Some(e), _) => e.clone(),
         (_, Some(c)) => c.clone(),
         _ => PathBuf::from("data"),
+    };
+    // MSI 默认装进 Program Files（per-machine）：exe 旁不可写时退到
+    // `%APPDATA%\eFootballBot\data`，否则配置/统计/目标表全都写不进去。
+    ensure_writable_dir(chosen.clone())
+        .or_else(appdata_data_dir)
+        .unwrap_or(chosen)
+}
+
+/// 目录可写就返回它（不存在时先建），不可写返回 `None`。
+fn ensure_writable_dir(dir: PathBuf) -> Option<PathBuf> {
+    if fs::create_dir_all(&dir).is_err() {
+        return None;
     }
+    let probe = dir.join(".write-probe");
+    match fs::write(&probe, b"") {
+        Ok(()) => {
+            let _ = fs::remove_file(&probe);
+            Some(dir)
+        }
+        Err(_) => None,
+    }
+}
+
+/// `%APPDATA%\eFootballBot\data`（取不到 APPDATA 时为 `None`）。
+fn appdata_data_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .map(|p| PathBuf::from(p).join("eFootballBot").join("data"))
+        .filter(|d| fs::create_dir_all(d).is_ok())
+}
+
+/// 模型目录解析：配置里有值就用配置值；否则按安装/开发两种布局依次找
+/// `models/yolo/yolo26n.onnx` 存在的那一个。
+///
+/// - 安装包：`<安装目录>\models`（`bundle.resources` 映射到 `models`）；
+///   资源若被放到 `resources\models` 也照样认；
+/// - 开发：`cargo run` 的 exe 在 `v2\target\release`，模型在仓库根
+///   `src\EfootballBot\models`（往上三级）；
+/// - 兜底：数据目录同级 / 当前目录。
+///
+/// 一个都找不到时返回「exe 旁 models」——让装配阶段报出带完整路径的缺失错误，
+/// 而不是悄悄用错目录。
+fn resolve_models_dir(configured: &str, data_dir: &Path) -> PathBuf {
+    if !configured.trim().is_empty() {
+        return PathBuf::from(configured);
+    }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(d) = &exe_dir {
+        candidates.push(d.join("models"));
+        candidates.push(d.join("resources").join("models"));
+        candidates.push(d.join("..").join("..").join("..").join("src").join("EfootballBot").join("models"));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("models"));
+        candidates.push(cwd.join("src").join("EfootballBot").join("models"));
+        candidates.push(cwd.join("..").join("src").join("EfootballBot").join("models"));
+    }
+    if let Some(parent) = data_dir.parent() {
+        candidates.push(parent.join("models"));
+    }
+    candidates.push(data_dir.join("models"));
+    for c in &candidates {
+        if c.join("yolo").join("yolo26n.onnx").exists() {
+            return c.clone();
+        }
+    }
+    exe_dir
+        .map(|d| d.join("models"))
+        .unwrap_or_else(|| data_dir.join("models"))
+}
+
+/// 给 `ort`（load-dynamic）指定 `onnxruntime.dll`：环境变量已设置就尊重现状，
+/// 否则在 exe 旁 / 资源目录 / 当前目录里找第一个存在的，写进 `ORT_DYLIB_PATH`。
+///
+/// 安装包里 dll 与 exe 同级时 DLL 搜索本来就能命中，但资源被放到
+/// `resources\` 子目录时只有显式指定路径才找得到。
+#[cfg(target_os = "windows")]
+fn setup_ort_dylib() -> Option<PathBuf> {
+    if std::env::var_os("ORT_DYLIB_PATH").is_some() {
+        return None;
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    {
+        candidates.push(dir.join("onnxruntime.dll"));
+        candidates.push(dir.join("resources").join("onnxruntime.dll"));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("onnxruntime.dll"));
+        candidates.push(cwd.join("vendor").join("onnxruntime.dll"));
+    }
+    let found = candidates.into_iter().find(|p| p.exists())?;
+    std::env::set_var("ORT_DYLIB_PATH", &found);
+    Some(found)
 }
 
 /// 本地时区相对 UTC 的秒数（如东八区 28800），供每日统计的日期键换算。
@@ -314,6 +411,17 @@ struct HostState {
     last_action: Option<String>,
     last_error: Option<String>,
     running: bool,
+    // ---- 引擎状态的缓存 ----
+    // `bot_status` 只读这里，不去抢引擎锁：worker 在 `run_step` 期间会持锁
+    // 整整一拍（取帧 + YOLO + OCR 加按键节奏，实测常 1 秒以上）。同步命令
+    // 在窗口消息线程上执行，等这把锁就会让整个窗口「未响应」（真机实测：
+    // 挂机一启动，标题栏就变灰，日志页点不动）。计数由 worker 每拍写回。
+    matches_done: u32,
+    key_matches: u32,
+    skipped_matches: u32,
+    active_scenario: Option<String>,
+    paused: bool,
+    engine_stopped: bool,
 }
 
 impl Default for HostState {
@@ -325,6 +433,12 @@ impl Default for HostState {
             last_action: None,
             last_error: None,
             running: false,
+            matches_done: 0,
+            key_matches: 0,
+            skipped_matches: 0,
+            active_scenario: None,
+            paused: false,
+            engine_stopped: false,
         }
     }
 }
@@ -362,9 +476,11 @@ pub struct BotHost {
     net: Arc<Mutex<NetMonitor>>,
     /// M4：目标表（懒加载：首次使用时 `TargetStore::open` 加载/播种并写盘）。
     net_targets: Arc<Mutex<Option<NetTargets>>>,
-    /// M4：最近一次批量测速已测的目标数（监控轮次的已测数在 `net_status` 里
-    /// 另从监控统计里现算，两者取大者）。
-    net_tested: Arc<Mutex<u32>>,
+    /// M4：最近一次批量测速的逐目标结果（目标 id → 毫秒，失败记 -1）。
+    /// 只放内存不写盘：v1 的 `servers.json` 里没有延迟字段，写进去会污染
+    /// 存档格式（v1 读到未知字段虽会忽略，但没有必要改它的文件）。
+    /// 监控跑起来时目标表改用监控的实时值，这份只在监控停着时兜底显示。
+    net_last_ms: Arc<Mutex<HashMap<u32, i32>>>,
 }
 
 /// 网络目标表（内存态）：`TargetStore` 没有「按完整字段新增」API
@@ -415,7 +531,7 @@ impl BotHost {
             state: Arc::new(Mutex::new(HostState::default())),
             net: Arc::new(Mutex::new(NetMonitor::new(data_dir.clone()))),
             net_targets: Arc::new(Mutex::new(None)),
-            net_tested: Arc::new(Mutex::new(0)),
+            net_last_ms: Arc::new(Mutex::new(HashMap::new())),
             data_dir,
         }
     }
@@ -428,30 +544,16 @@ impl BotHost {
     /// 已落（用户点了停止 / 边信道停机）；从未启动过则为 `false`。
     #[must_use]
     pub fn status(&self) -> BotStatus {
-        let (has_engine, paused, engine_stopped, active, matches, key, skipped) = {
-            let guard = lock(&self.engine);
-            match guard.as_ref() {
-                Some(e) => (
-                    true,
-                    e.is_paused(),
-                    e.is_stopped(),
-                    e.active_scenario_id().map(str::to_string),
-                    e.matches_done(),
-                    e.key_matches(),
-                    e.skipped_matches(),
-                ),
-                None => (false, false, false, None, 0, 0, 0),
-            }
-        };
+        // 只读缓存，不碰引擎锁（原因见 `HostState` 的字段注释）。
         let st = lock(&self.state);
         BotStatus {
             running: st.running,
-            paused,
-            stopped: engine_stopped || (has_engine && !st.running),
-            active_scenario: active,
-            matches_done: matches,
-            key_matches: key,
-            skipped_matches: skipped,
+            paused: st.paused,
+            stopped: st.engine_stopped || (st.active_scenario.is_some() && !st.running),
+            active_scenario: st.active_scenario.clone(),
+            matches_done: st.matches_done,
+            key_matches: st.key_matches,
+            skipped_matches: st.skipped_matches,
             last_action: st.last_action.clone(),
             last_error: st.last_error.clone(),
         }
@@ -512,6 +614,12 @@ impl BotHost {
             let mut st = lock(&self.state);
             st.stop = Arc::clone(&stop);
             st.running = true;
+            st.paused = false;
+            st.engine_stopped = false;
+            st.active_scenario = Some(scenario_id.to_string());
+            st.matches_done = 0;
+            st.key_matches = 0;
+            st.skipped_matches = 0;
             st.last_action = None;
             st.last_error = None;
             st.push_log("info", format!("启动场景 {scenario_id}"));
@@ -564,6 +672,7 @@ impl BotHost {
             if let Some(e) = lock(&self.engine).as_mut() {
                 e.set_paused(true);
             }
+            lock(&self.state).paused = true;
             self.log("info", "已暂停");
         }
         self.status()
@@ -576,6 +685,7 @@ impl BotHost {
             if let Some(e) = lock(&self.engine).as_mut() {
                 e.set_paused(false);
             }
+            lock(&self.state).paused = false;
             self.log("info", "已恢复");
         }
         self.status()
@@ -616,6 +726,14 @@ impl BotHost {
             }
             from
         };
+        {
+            // 切场景会重置会话计数，缓存跟着清，别让首页继续显示旧数字。
+            let mut st = lock(&self.state);
+            st.active_scenario = Some(scenario_id.to_string());
+            st.matches_done = 0;
+            st.key_matches = 0;
+            st.skipped_matches = 0;
+        }
         self.log(
             "info",
             format!(
@@ -756,16 +874,33 @@ impl BotHost {
             }
             out
         });
-        *lock(&self.net_tested) = results.len() as u32;
+        // 结果留着给目标表显示：v1 的「最近延迟」列是一次测速后就地改行内存值，
+        // 这里照样放内存，监控跑起来时由监控的实时值覆盖。
+        {
+            let mut map = lock(&self.net_last_ms);
+            map.clear();
+            for r in &results {
+                map.insert(r.id, r.ms);
+            }
+        }
         Ok(results)
     }
 
-    /// 目标表清单；`last_ms` 只在监控运行时取实时统计，否则为 -1。
+    /// 目标表清单；`last_ms` 优先取监控实时值，监控停着时用最近一次批量测速
+    /// 的结果，从没测过才是 -1。
     #[must_use]
     pub fn net_target_list(&self) -> Vec<TargetDto> {
-        let Ok(targets) = self.ensure_net_targets() else {
-            return Vec::new();
+        let targets = match self.ensure_net_targets() {
+            Ok(t) => t,
+            Err(e) => {
+                // 目标表读不出来时不能装作「没有目标」：记一条日志，
+                // 前端至少能在日志页看到原因。
+                self.log("warn", format!("目标表读取失败：{e}"));
+                return Vec::new();
+            }
         };
+        self.log("info", format!("目标表 {} 条", targets.len()));
+        let measured = lock(&self.net_last_ms).clone();
         let net = lock(&self.net);
         let monitoring = net.monitoring();
         targets
@@ -774,7 +909,7 @@ impl BotHost {
                 let last_ms = if monitoring {
                     net.stats_for(t.id).current
                 } else {
-                    -1
+                    measured.get(&t.id).copied().unwrap_or(-1)
                 };
                 target_dto(t, last_ms)
             })
@@ -1016,7 +1151,16 @@ fn net_status_inner(host: &BotHost) -> NetStatus {
             .count() as u32;
         (monitoring, snap, hit)
     };
-    let tested = tested.max(*lock(&host.net_tested));
+    // 已测数只数服务器行：批量测速会把 5 个 GitHub 验证域一起测掉，
+    // 若照结果条数报会出现「已测 160 / 共 155」这种自相矛盾的数。
+    let measured_servers = {
+        let map = lock(&host.net_last_ms);
+        targets
+            .iter()
+            .filter(|t| t.kind != TargetKind::Domain && map.contains_key(&t.id))
+            .count() as u32
+    };
+    let tested = tested.max(measured_servers);
     let connected = monitoring && (snap.delay_ms >= 0 || snap.server_rtt_ms >= 0);
     let reason = if connected {
         let remote = if snap.remote.is_empty() || snap.remote == "—" {
@@ -1162,15 +1306,20 @@ fn worker_loop_degraded(
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let (outcome, stopped) = {
+        let (outcome, stopped, paused) = {
             let mut guard = lock(&engine);
             let Some(e) = guard.as_mut() else {
                 break;
             };
             let outcome = e.poll_side_channels();
-            (outcome, e.is_stopped())
+            (outcome, e.is_stopped(), e.is_paused())
         };
-        apply_side_channel(&mut lock(&state), &outcome);
+        {
+            let mut st = lock(&state);
+            st.paused = paused;
+            st.engine_stopped = stopped;
+            apply_side_channel(&mut st, &outcome);
+        }
         if stopped {
             break;
         }
@@ -1191,21 +1340,17 @@ fn worker_loop_windows(
 ) {
     use v2_vision::{Capturer, Vision};
 
-    // 模型目录：配置里 `VisionSidecar.ModelsDir` 优先，否则 exe 旁 models。
+    // onnxruntime.dll 必须在第一次建 ort 会话前定好路径（load-dynamic）。
+    let _ = setup_ort_dylib();
+
+    // 模型目录：配置里 `VisionSidecar.ModelsDir` 优先，否则按安装/开发布局找。
     let (models_dir, ep) = {
         let guard = lock(&engine);
         let Some(e) = guard.as_ref() else {
             return;
         };
         let cfg = e.config();
-        let models = if cfg.vision_sidecar.models_dir.trim().is_empty() {
-            data_dir
-                .parent()
-                .map(|p| p.join("models"))
-                .unwrap_or_else(|| data_dir.join("models"))
-        } else {
-            PathBuf::from(&cfg.vision_sidecar.models_dir)
-        };
+        let models = resolve_models_dir(&cfg.vision_sidecar.models_dir, &data_dir);
         (models, cfg.vision_sidecar.ep.clone())
     };
     let mut capturer: Box<dyn Capturer> = {
@@ -1244,7 +1389,7 @@ fn worker_loop_windows(
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let (action_desc, error_desc, outcome, stopped) = {
+        let (action_desc, error_desc, outcome, stopped, counters) = {
             let mut guard = lock(&engine);
             let Some(e) = guard.as_mut() else {
                 break;
@@ -1255,7 +1400,15 @@ fn worker_loop_windows(
                 Err(err) => (None, Some(err.to_string())),
             };
             let outcome = e.poll_side_channels();
-            (action_desc, error_desc, outcome, e.is_stopped())
+            // 计数在持锁时取一份，出了锁立刻写回 state，状态查询就不用再抢锁。
+            let counters = (
+                e.matches_done(),
+                e.key_matches(),
+                e.skipped_matches(),
+                e.is_paused(),
+                e.is_stopped(),
+            );
+            (action_desc, error_desc, outcome, e.is_stopped(), counters)
         };
         let had_error = error_desc.is_some();
         {
@@ -1267,6 +1420,11 @@ fn worker_loop_windows(
             if let Some(err) = error_desc {
                 st.note_error(err);
             }
+            st.matches_done = counters.0;
+            st.key_matches = counters.1;
+            st.skipped_matches = counters.2;
+            st.paused = counters.3;
+            st.engine_stopped = counters.4;
             apply_side_channel(&mut st, &outcome);
         }
         if stopped {
@@ -1286,7 +1444,7 @@ fn worker_loop_windows(
 // ---------------------------------------------------------------------------
 
 /// 模块清单（`id / display_name / summary / handoff_eligible`）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn list_modules() -> Vec<ModuleDto> {
     MODULES
         .iter()
@@ -1300,136 +1458,156 @@ pub fn list_modules() -> Vec<ModuleDto> {
 }
 
 /// 启动指定场景；id 不在注册表返回 `Err`；已在跑返回当前状态。
-#[tauri::command]
-pub fn bot_start(host: State<'_, BotHost>, scenario_id: String) -> Result<BotStatus, String> {
-    host.start(&scenario_id)
+///
+/// 这几个命令改成 async + `spawn_blocking`：同步命令跑在窗口消息线程上，
+/// 而 `start/stop/pause/resume/step_once/switch_scenario` 都要等引擎锁
+///（`run_step` 持锁一整拍，常 1 秒以上，`stop` 还会 join 最多 2 秒），
+/// 真机实测挂机一开窗口就「未响应」。丢到阻塞线程池后消息循环不再被挡。
+#[tauri::command(rename_all = "snake_case")]
+pub async fn bot_start(app: AppHandle, scenario_id: String) -> Result<BotStatus, String> {
+    run_blocking(app, move |host| host.start(&scenario_id)).await
 }
 
 /// 停止挂机。
-#[tauri::command]
-pub fn bot_stop(host: State<'_, BotHost>) -> BotStatus {
-    host.stop()
+#[tauri::command(rename_all = "snake_case")]
+pub async fn bot_stop(app: AppHandle) -> BotStatus {
+    run_blocking(app, BotHost::stop).await
 }
 
 /// 暂停挂机。
-#[tauri::command]
-pub fn bot_pause(host: State<'_, BotHost>) -> BotStatus {
-    host.pause()
+#[tauri::command(rename_all = "snake_case")]
+pub async fn bot_pause(app: AppHandle) -> BotStatus {
+    run_blocking(app, BotHost::pause).await
 }
 
 /// 从暂停恢复。
-#[tauri::command]
-pub fn bot_resume(host: State<'_, BotHost>) -> BotStatus {
-    host.resume()
+#[tauri::command(rename_all = "snake_case")]
+pub async fn bot_resume(app: AppHandle) -> BotStatus {
+    run_blocking(app, BotHost::resume).await
 }
 
 /// 暂停中单步执行一拍。
-#[tauri::command]
-pub fn bot_step_once(host: State<'_, BotHost>) -> BotStatus {
-    host.step_once()
+#[tauri::command(rename_all = "snake_case")]
+pub async fn bot_step_once(app: AppHandle) -> BotStatus {
+    run_blocking(app, BotHost::step_once).await
 }
 
 /// 切换当前场景；id 不在注册表或尚未启动返回 `Err`。
-#[tauri::command]
-pub fn bot_switch_scenario(
-    host: State<'_, BotHost>,
+#[tauri::command(rename_all = "snake_case")]
+pub async fn bot_switch_scenario(
+    app: AppHandle,
     scenario_id: String,
 ) -> Result<BotStatus, String> {
-    host.switch_scenario(&scenario_id)
+    run_blocking(app, move |host| host.switch_scenario(&scenario_id)).await
+}
+
+/// 在阻塞线程池里跑一段要等锁/等线程的宿主操作，避免挡住 webview 的消息循环。
+async fn run_blocking<T, F>(app: AppHandle, f: F) -> T
+where
+    T: Send + 'static,
+    F: FnOnce(&BotHost) -> T + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(move || {
+        let host = app.state::<BotHost>();
+        f(host.inner())
+    })
+    .await
+    .expect("阻塞任务 panic")
 }
 
 /// 当前挂机状态。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn bot_status(host: State<'_, BotHost>) -> BotStatus {
     host.status()
 }
 
 /// 每日统计（最近 7 天；文件缺失或损坏返回全零 7 天，不报错）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn get_daily_stats(host: State<'_, BotHost>) -> DailyStatsDto {
     host.daily_stats()
 }
 
 /// 配置原样 JSON（`AppConfig` PascalCase）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn get_config(host: State<'_, BotHost>) -> serde_json::Value {
     host.config_json()
 }
 
 /// 写回配置（先校验、备份旧文件为 `config.json.bak` 再写盘）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn set_config(host: State<'_, BotHost>, config: serde_json::Value) -> Result<(), String> {
     host.save_config(config)
 }
 
 /// 运行日志（环形缓冲倒序取 `limit` 条，最新在前）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn get_logs(host: State<'_, BotHost>, limit: usize) -> Vec<LogEntry> {
     host.logs(limit)
 }
 
 /// 联网状态（M4：`NetMonitor` 真实快照，未知一律 -1/空串/false）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn net_status(host: State<'_, BotHost>) -> NetStatus {
     net_status_inner(&host)
 }
 
 /// 批量测速：目标表全部目标分批并行测一次，失败记 -1；测完更新已测计数。
-#[tauri::command]
-pub fn net_measure_all(host: State<'_, BotHost>) -> Result<Vec<TargetResult>, String> {
-    host.measure_all()
+/// async：160 个目标要跑十几秒，同步执行会把窗口卡死。
+#[tauri::command(rename_all = "snake_case")]
+pub async fn net_measure_all(app: AppHandle) -> Result<Vec<TargetResult>, String> {
+    run_blocking(app, BotHost::measure_all).await
 }
 
 /// 目标表清单（`last_ms` 只在监控运行时取实时统计，否则为 -1）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn net_targets(host: State<'_, BotHost>) -> Vec<TargetDto> {
     host.net_target_list()
 }
 
 /// 新增目标并写盘（`label` 为空时用 `ip:port` 补；`kind` 非法时返回中文错误）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn net_add_target(host: State<'_, BotHost>, input: NewTarget) -> Result<TargetDto, String> {
     host.add_net_target(input)
 }
 
 /// 按 id 删除目标并写盘；不存在时返回中文错误。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn net_remove_target(host: State<'_, BotHost>, id: u32) -> Result<(), String> {
     host.remove_net_target(id)
 }
 
 /// 改目标的 monitor 标志并写盘；不存在时返回中文错误。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn net_set_monitor(host: State<'_, BotHost>, id: u32, on: bool) -> Result<(), String> {
     host.set_net_monitor_flag(id, on)
 }
 
 /// 启动实时监控（用目标表中 monitor=true 的目标；已在运行时只记日志，不报错）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn net_start_monitor(host: State<'_, BotHost>, csv: bool) -> Result<(), String> {
     host.start_net_monitor(csv)
 }
 
 /// 停止实时监控（未在跑时也是 Ok，幂等）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn net_stop_monitor(host: State<'_, BotHost>) -> Result<(), String> {
     host.stop_net_monitor()
 }
 
 /// 对局小结：`NetMonitor` 目前没有对局小结存储，返回空数组（不编造）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn net_recent_matches(host: State<'_, BotHost>) -> Vec<MatchSummaryDto> {
     host.recent_matches()
 }
 
 /// 强制 P2P 状态（实读规则，不读配置）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn net_p2p_status(host: State<'_, BotHost>) -> P2pStatus {
     host.p2p_status()
 }
 
 /// 启用强制 P2P（Linux 上返回中文「仅 Windows」错误）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn net_p2p_enable(
     host: State<'_, BotHost>,
     exe_path: String,
@@ -1439,13 +1617,13 @@ pub fn net_p2p_enable(
 }
 
 /// 关闭强制 P2P（Linux 上返回中文「仅 Windows」错误）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn net_p2p_disable(host: State<'_, BotHost>) -> Result<String, String> {
     host.p2p_disable()
 }
 
 /// 游戏内覆盖层窗口（label `net-overlay`）的显示/隐藏；显示时鼠标穿透。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn net_overlay_set_visible(app: AppHandle, visible: bool) -> Result<(), String> {
     let Some(window) = app.get_webview_window("net-overlay") else {
         return Err("覆盖层窗口不存在（net-overlay 未创建）".to_string());
@@ -1583,6 +1761,50 @@ mod tests {
         // 日期连续 7 天、label 为星期简称。
         assert!(stats.days.iter().all(|d| d.label.starts_with('周')));
         assert!(stats.days.iter().all(|d| d.matches == 0));
+    }
+
+    /// 批量测速的结果要落到目标表上（真机踩到：测完「已测 160/155」但每行还显示 —），
+    /// 且「已测节点」只数服务器行，5 个 GitHub 验证域不计入。
+    #[test]
+    fn measured_latency_shows_on_target_list_and_counts_servers_only() {
+        let host = BotHost::new();
+        let targets = host.ensure_net_targets().expect("目标表应能加载");
+        let servers: Vec<ProbeTarget> = targets
+            .iter()
+            .filter(|t| t.kind != TargetKind::Domain)
+            .take(2)
+            .cloned()
+            .collect();
+        let domain = targets.iter().find(|t| t.kind == TargetKind::Domain).cloned();
+        assert_eq!(servers.len(), 2, "播种后应有服务器行");
+        {
+            let mut map = lock(&host.net_last_ms);
+            map.clear();
+            map.insert(servers[0].id, 42);
+            map.insert(servers[1].id, -1);
+            if let Some(d) = &domain {
+                map.insert(d.id, 300);
+            }
+        }
+        let listed = host.net_target_list();
+        assert_eq!(
+            listed
+                .iter()
+                .find(|r| r.id == servers[0].id)
+                .map(|r| r.last_ms),
+            Some(42)
+        );
+        assert_eq!(
+            listed
+                .iter()
+                .find(|r| r.id == servers[1].id)
+                .map(|r| r.last_ms),
+            Some(-1),
+            "失败目标要如实回 -1，不能显示成 0"
+        );
+        let net = net_status_inner(&host);
+        assert_eq!(net.servers_tested, 2, "验证域不计入已测服务器数");
+        assert_eq!(net.servers_total, 155);
     }
 
     #[test]

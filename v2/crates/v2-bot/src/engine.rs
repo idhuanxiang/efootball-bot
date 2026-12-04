@@ -495,10 +495,14 @@ impl BotEngine {
     /// # Errors
     /// - 捕获后端不受支持（Linux 上恒错）时返回 `CaptureUnavailable`。
     pub fn open_capturer(&self, hwnd: isize) -> Result<Box<dyn Capturer>, EngineError> {
-        let backend = if self.cfg.capture_mode.as_i32() == 1 {
-            "wgc"
-        } else {
-            "dxgi"
+        // 配置默认是 WGC（与 C# 同默认），但 v2 还没有窗口定位，调用方传的是
+        // `hwnd = 0`（整屏）。WGC 必须要窗口句柄，`hwnd = 0` 必然报错——
+        // 这里把「WGC + 无窗口」降级成 auto（无句柄时 auto 即 DXGI 整屏），
+        // 否则默认配置一启动就掉进降级循环，挂机根本跑不起来。
+        let backend = match (self.cfg.capture_mode.as_i32() == 1, hwnd) {
+            (true, 0) => "auto",
+            (true, _) => "wgc",
+            (false, _) => "dxgi",
         };
         open_capturer(backend, hwnd).map_err(|e| {
             EngineError::CaptureUnavailable(format!(

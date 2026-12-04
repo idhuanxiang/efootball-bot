@@ -1,1 +1,44 @@
-{"$schema":"https://schema.tauri.app/config/2","app":{"windows":[{"decorations":true,"height":800,"title":"eFootball Bot","transparent":true,"width":1280}]},"build":{"beforeBuildCommand":"cd ui && npm run build","beforeDevCommand":"cd ui && npm run dev","devUrl":"http://localhost:1420","frontendDist":"../ui/dist"},"bundle":{"active":true,"icon":["icons/32x32.png","icons/128x128.png","icons/128x128@2x.png","icons/icon.png","icons/icon.ico","icons/icon.icns"],"targets":"all"},"identifier":"com.idhuanxiang.efootball-bot","productName":"eFootball Bot","version":"2.0.0"}
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "app": {
+    "windows": [
+      {
+        "decorations": true,
+        "height": 800,
+        "title": "eFootball Bot",
+        "transparent": true,
+        "width": 1280
+      }
+    ]
+  },
+  "build": {
+    "beforeBuildCommand": "cd ui && npm run build",
+    "beforeDevCommand": "cd ui && npm run dev",
+    "devUrl": "http://localhost:1420",
+    "frontendDist": "../ui/dist"
+  },
+  "bundle": {
+    "active": true,
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png",
+      "icons/icon.ico",
+      "icons/icon.icns"
+    ],
+    "targets": "all",
+    "resources": {
+      "../../src/EfootballBot/models/": "models/",
+      "../vendor/onnxruntime.dll": "onnxruntime.dll"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    }
+  },
+  "identifier": "com.idhuanxiang.efootball-bot",
+  "productName": "eFootball Bot",
+  "version": "2.0.0"
+}
