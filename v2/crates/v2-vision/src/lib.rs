@@ -28,12 +28,13 @@ use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use ort::ep::ExecutionProvider as _;
 use ort::session::Session;
 use ort::value::Tensor;
 use vision_svc::ocr::{ctc_decode, load_dict, rec_preprocess, DetBox};
 
-pub use vision_svc::infer::{Detect, Ep, ModelPaths, OcrEngine, YoloEngine};
+pub use vision_svc::infer::{
+    ep_registration_available, Detect, Ep, ModelPaths, OcrEngine, YoloEngine,
+};
 pub use vision_svc::ocr::Word;
 pub use vision_svc::preproc::Bgra;
 
@@ -350,6 +351,34 @@ pub fn select_ocr_model_paths(dir: &Path, prefer_int8: bool) -> (PathBuf, PathBu
     )
 }
 
+/// 推理后端诊断行的纯格式化（可单测；[`Vision::ep_diagnostic`] 的单源头）。
+/// `yolo_ep` / `ocr_ep` 是各引擎建会话实际生效的后端（引擎缺失时 `None`，
+/// 显示为 `无`）；`DirectML/CUDA 可用` 是 [`ep_registration_available`]
+/// 的缓存注册探针结果，不是 `ort::ep::DirectML::is_available()`（后者只
+/// 查编译名单，真机上曾误报 false，见 [`ep_registration_available`] 的文档）。
+#[must_use]
+pub fn ep_diagnostic_line(
+    requested: Ep,
+    yolo_ep: Option<Ep>,
+    ocr_ep: Option<Ep>,
+    det_limit: u32,
+    threads: usize,
+    int8: bool,
+) -> String {
+    let show = |e: Option<Ep>| e.map(|e| e.name()).unwrap_or("无");
+    format!(
+        "[v2-vision] 推理后端：请求 {}，实际生效 YOLO={} OCR={}，DirectML 可用={}（建会话实测），CUDA 可用={}（建会话实测），OCR det_limit={} 线程={} int8={}",
+        requested.name(),
+        show(yolo_ep),
+        show(ocr_ep),
+        ep_registration_available(Ep::Dml),
+        ep_registration_available(Ep::Cuda),
+        det_limit,
+        threads,
+        int8
+    )
+}
+
 /// 装配好的视觉管线：YOLO26n + PP-OCR，共享一个 ort 环境
 ///（vision-svc 的 `infer::env` 全进程单例）。
 pub struct Vision {
@@ -360,6 +389,17 @@ pub struct Vision {
     /// OCR 是否实际跑在 int8 量化模型上（det/rec 任一为 int8 即为真；
     /// 诊断与状态展示用，与 C# `RapidV6OcrBackend.Label` 的 int8 标注同义）。
     pub ocr_int8: bool,
+    /// 请求的推理后端（[`from_models_dir`] 的 `ep` 参数原值）。
+    pub requested_ep: Ep,
+    /// 建会话实际生效的后端（引擎缺失时为 `None`；请求 DML/CUDA 但注册
+    /// 失败回落时为 `Some(Ep::Cpu)`，见 vision-svc `commit_session`）。
+    pub yolo_ep: Option<Ep>,
+    /// 同 [`Vision::yolo_ep`]，对应 OCR 引擎。
+    pub ocr_ep: Option<Ep>,
+    /// 实际生效的 OCR det 长边上限（`options.det_limit == 0` 时为 960）。
+    pub det_limit: u32,
+    /// 实际生效的推理线程数（见 [`from_models_dir`] 的 `inference_threads`）。
+    pub threads: usize,
     /// 长行重读的 rec 会话；建不出时为 `None`（重读关闭，只出 base 结果）。
     reread: Option<RereadRec>,
     /// 是否开启碎词行重读（见 [`VisionOptions::line_reread`]）。
@@ -435,11 +475,16 @@ fn rec_layout(d1: usize, d2: usize, dict_n: usize) -> (usize, usize, bool) {
 fn build_reread_session(ep: Ep, threads: usize, path: &str) -> Result<Session, Box<dyn Error>> {
     let attempt = |ep: Ep| -> Result<Session, Box<dyn Error>> {
         let mut b = Session::builder(vision_svc::infer::env()?)?.with_intra_threads(threads)?;
+        // 与 vision-svc `builder` 同口径加 `error_on_failure()`：ort 默认
+        // 静默吞掉 EP 注册失败，不加它时下面的回落分支是死代码。
         if ep == Ep::Dml {
-            b = b.with_execution_providers([ort::ep::DirectML::default().build()])?;
+            b = b.with_execution_providers([ort::ep::DirectML::default()
+                .build()
+                .error_on_failure()])?;
         }
         if ep == Ep::Cuda {
-            b = b.with_execution_providers([ort::ep::CUDA::default().build()])?;
+            b =
+                b.with_execution_providers([ort::ep::CUDA::default().build().error_on_failure()])?;
         }
         Ok(b.commit_from_file(path)?)
     };
@@ -602,32 +647,52 @@ impl Vision {
                 "YOLO 与 OCR 模型均未加载（模型文件缺失或损坏，或 ONNX Runtime 不可用）".into(),
             );
         }
-        // 启动时一次诊断（只打一行，供真机核对实际生效的后端）：
-        // `commit_session` 的 DML/CUDA 回落分支只在注册返回 Err 时才打得出，
-        // 而 ort 2.x 的 `with_execution_providers` 在 EP 不可用时默认静默
-        // （只走 ort 自身 tracing，不落 stderr），所以“请求 dml 但实际跑 CPU”
-        // 在旧日志里是看不出来的。这里直接问 ORT 各 EP 是否可用，再结合
-        // 计时判断：DML 真生效时 OCR 应比 CPU 快数倍，否则就是静默 CPU。
-        // 注意 `is_available` 只表示 ORT 编译进了该 EP，不保证本会话能用。
-        eprintln!(
-            "[v2-vision] 推理后端：请求 {}，DirectML 可用={}，CUDA 可用={}，OCR det_limit={} 线程={} int8={}",
-            ep.name(),
-            ort::ep::DirectML::is_available().unwrap_or(false),
-            ort::ep::CUDA::is_available().unwrap_or(false),
-            det_limit,
-            threads,
-            ocr_int8
-        );
+        // 启动时一次诊断（只打一行，供真机核对实际生效的后端），见
+        // [`Vision::ep_diagnostic`]：实际生效的后端取自各引擎建会话的
+        // 真实结果（`commit_session` 回落即记 Cpu），DML/CUDA“可用”取自
+        // 注册探针（`ep_registration_available`，缓存一次），不再用
+        // `ort::ep::DirectML::is_available()`——它只查 ORT 编译进来的 EP
+        // 名单（`GetAvailableProviders`），真机上曾报 `DirectML 可用=false`
+        // 而同一份 dll 建出的 DML 会话实测更快（复验报告 §4）。同一份
+        // 字符串由 bot_host 经 `push_log` 再写进文件日志与 UI 日志页。
+        let yolo_ep = yolo.as_ref().map(|e| e.effective_ep);
+        let ocr_ep = ocr.as_ref().map(|e| e.effective_ep);
+        let diagnostic = ep_diagnostic_line(ep, yolo_ep, ocr_ep, det_limit, threads, ocr_int8);
+        eprintln!("{diagnostic}");
         Ok(Self {
             yolo,
             ocr,
             ocr_int8,
+            requested_ep: ep,
+            yolo_ep,
+            ocr_ep,
+            det_limit,
+            threads,
             reread,
             line_reread: options.line_reread,
             max_lines: options.max_lines,
             classes,
             models_dir: dir,
         })
+    }
+
+    /// 启动推理后端诊断行（与 [`Vision::from_models_dir`] 里打到 stdout
+    /// 的是同一份字符串，单源头，不会两边口径漂移）。
+    ///
+    /// 内容：请求的后端、YOLO/OCR 各自建会话实际生效的后端、DML/CUDA
+    /// 注册探针结果（缓存一次，不每帧建会话）、det_limit/线程数/int8。
+    /// bot_host 在 Vision 装配成功后调它并 `push_log`，使这一行同时进
+    /// 文件日志与 UI 日志页（旧版只进 stdout，真机不挂调试器看不到）。
+    #[must_use]
+    pub fn ep_diagnostic(&self) -> String {
+        ep_diagnostic_line(
+            self.requested_ep,
+            self.yolo_ep,
+            self.ocr_ep,
+            self.det_limit,
+            self.threads,
+            self.ocr_int8,
+        )
     }
 
     /// 是否开启了碎词行重读。
@@ -811,6 +876,21 @@ fn inference_threads() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ep_diagnostic_line_reports_effective_eps_and_missing_engines() {
+        let line = ep_diagnostic_line(Ep::Dml, Some(Ep::Cpu), Some(Ep::Dml), 960, 8, false);
+        assert!(line.contains("请求 dml"), "{line}");
+        assert!(line.contains("实际生效 YOLO=cpu OCR=dml"), "{line}");
+        assert!(
+            line.contains("OCR det_limit=960 线程=8 int8=false"),
+            "{line}"
+        );
+        // 引擎缺失时显示“无”，不把请求值冒充成实际生效值。
+        let line = ep_diagnostic_line(Ep::Cpu, None, None, 960, 2, true);
+        assert!(line.contains("实际生效 YOLO=无 OCR=无"), "{line}");
+        assert!(line.contains("请求 cpu"), "{line}");
+    }
 
     #[test]
     fn yolo_classes_match_classes_txt_order() {

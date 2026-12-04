@@ -25,6 +25,9 @@ pub struct Detect {
 /// YOLO26n 目标检测（end-to-end NMS-free 与常规预测头两种输出都吃）。
 pub struct YoloEngine {
     session: Session,
+    /// 建会话实际生效的后端（请求 DML/CUDA 但注册失败回落时为 `Ep::Cpu`，
+    /// 见 [`commit_session`]；诊断行用它，不用 `is_available()` 猜）。
+    pub effective_ep: Ep,
     #[allow(dead_code)]
     pub classes: Vec<String>,
     input_w: u32,
@@ -43,7 +46,7 @@ pub struct YoloEngine {
 
 impl YoloEngine {
     pub fn new(model: &str, classes_txt: Option<&str>, threads: usize, ep: Ep) -> Result<YoloEngine, Box<dyn std::error::Error>> {
-        let session = commit_session(ep, threads, model)?;
+        let (session, effective_ep) = commit_session(ep, threads, model)?;
         let classes = match classes_txt.and_then(|p| std::fs::read_to_string(p).ok()) {
             Some(t) => t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect(),
             None => Vec::new(),
@@ -51,6 +54,7 @@ impl YoloEngine {
         let (input_w, input_h) = resolve_input_size(&session);
         Ok(YoloEngine {
             session,
+            effective_ep,
             classes,
             input_w,
             input_h,
@@ -375,14 +379,78 @@ fn builder(ep: Ep, threads: usize) -> Result<ort::session::builder::SessionBuild
     let b = Session::builder(env()?)?.with_intra_threads(threads.max(1))?;
     match ep {
         Ep::Cpu => Ok(b),
-        Ep::Dml => Ok(b.with_execution_providers([ort::ep::DirectML::default().build()])?),
-        Ep::Cuda => Ok(b.with_execution_providers([ort::ep::CUDA::default().build()])?),
+        // `error_on_failure()` 是关键：ort 默认把 EP 注册失败静默吞掉
+        //（`apply_execution_providers` 里 `error_on_failure=false` 时只走
+        // ort 自身 tracing，不返回 Err），会话照常建出、实际跑 CPU，
+        // 调用方完全看不出来。显式要求注册失败返回 Err，`commit_session`
+        // 的回落分支才能真的触发并打日志；不加它时那个分支对“EP 注册
+        // 失败”这一种失败是死代码（只对 `commit_from_file` 失败有效）。
+        Ep::Dml => {
+            Ok(b.with_execution_providers([ort::ep::DirectML::default()
+                .build()
+                .error_on_failure()])?)
+        }
+        Ep::Cuda => {
+            Ok(b.with_execution_providers([ort::ep::CUDA::default().build().error_on_failure()])?)
+        }
     }
+}
+
+/// EP 注册可用性探针：对一个不建模的空 `SessionBuilder` 做一次真实的
+/// EP 注册（`error_on_failure`，与 [`builder`] 同口径），注册成功才算
+/// 可用。结果进程内缓存一次（`OnceLock`），不每帧建会话。
+///
+/// 为什么不用 `ort::ep::DirectML::is_available()`：它只调 ORT C API
+/// `GetAvailableProviders` 查编译进来的 EP 名单（ort 2.0.0-rc.15
+/// `src/ep/mod.rs::is_ep_available`，按名比对 `"DmlExecutionProvider"`），
+/// 其文档原话是“只表示编译进了该 EP，不保证本会话能用”
+///（“does not always mean the execution provider is *usable* for a
+/// specific session”，并建议手动注册、按返回的错误判断）。实测反例见
+/// 复验报告 §4：真机上它报 `DirectML 可用=false`，同一份
+/// `onnxruntime.dll` 却能建出 DML 会话且 YOLO 98→42ms、OCR 548→423ms。
+/// 本探针问的是注册本身，与真实建会话走同一条路。
+pub fn ep_registration_available(ep: Ep) -> bool {
+    match ep {
+        Ep::Cpu => true,
+        Ep::Dml => ep_probe().0,
+        Ep::Cuda => ep_probe().1,
+    }
+}
+
+static EP_PROBE: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+
+fn ep_probe() -> (bool, bool) {
+    *EP_PROBE.get_or_init(|| {
+        let probe = |ep: Ep| -> bool {
+            let Ok(env) = env() else {
+                return false;
+            };
+            let Ok(b) = Session::builder(env) else {
+                return false;
+            };
+            let Ok(b) = b.with_intra_threads(1) else {
+                return false;
+            };
+            let dispatch = match ep {
+                Ep::Dml => ort::ep::DirectML::default().build().error_on_failure(),
+                Ep::Cuda => ort::ep::CUDA::default().build().error_on_failure(),
+                Ep::Cpu => return true,
+            };
+            b.with_execution_providers([dispatch]).is_ok()
+        };
+        (probe(Ep::Dml), probe(Ep::Cuda))
+    })
 }
 
 /// 建会话：DML/CUDA 不可用（缺对应 EP 动态库 / 驱动不支持）时回落 CPU。
 /// 注册 EP 与建会话两个失败点都要兜住，否则 GUI 一旦传 `--ep dml` 整个推理就不可用。
-fn commit_session(ep: Ep, threads: usize, path: &str) -> Result<Session, Box<dyn std::error::Error>> {
+/// 返回 `(会话, 实际生效的后端)`：回落时第二项为 `Ep::Cpu`，调用方据此
+/// 写诊断行，不再用 `is_available()` 猜。
+fn commit_session(
+    ep: Ep,
+    threads: usize,
+    path: &str,
+) -> Result<(Session, Ep), Box<dyn std::error::Error>> {
     let first = match builder(ep, threads) {
         Ok(mut b) => b
             .commit_from_file(path)
@@ -390,14 +458,14 @@ fn commit_session(ep: Ep, threads: usize, path: &str) -> Result<Session, Box<dyn
         Err(e) => Err(e),
     };
     match first {
-        Ok(s) => Ok(s),
+        Ok(s) => Ok((s, ep)),
         Err(e) if ep == Ep::Dml => {
             eprintln!("[vision] DirectML 初始化失败（{e}），回落 CPU: {path}");
-            Ok(builder(Ep::Cpu, threads)?.commit_from_file(path)?)
+            Ok((builder(Ep::Cpu, threads)?.commit_from_file(path)?, Ep::Cpu))
         }
         Err(e) if ep == Ep::Cuda => {
             eprintln!("[vision] CUDA EP 初始化失败（{e}），回落 CPU: {path}");
-            Ok(builder(Ep::Cpu, threads)?.commit_from_file(path)?)
+            Ok((builder(Ep::Cpu, threads)?.commit_from_file(path)?, Ep::Cpu))
         }
         Err(e) => Err(e),
     }
@@ -406,6 +474,9 @@ fn commit_session(ep: Ep, threads: usize, path: &str) -> Result<Session, Box<dyn
 pub struct OcrEngine {
     det: Session,
     rec: Session,
+    /// 建会话实际生效的后端（det/rec 任一回落即记 `Ep::Cpu`，保守口径；
+    /// rec 是热点，诊断行以它为准的近似就是整条 OCR 的实际后端）。
+    pub effective_ep: Ep,
     dict: Vec<String>,
     det_limit: u32,
     pub last_det_ms: f64,
@@ -421,12 +492,14 @@ pub struct OcrEngine {
 
 impl OcrEngine {
     pub fn new(paths: &ModelPaths, det_limit: u32, threads: usize, ep: Ep) -> Result<OcrEngine, Box<dyn std::error::Error>> {
-        let det = commit_session(ep, threads, &paths.det)?;
-        let rec = commit_session(ep, threads, &paths.rec)?;
+        let (det, det_ep) = commit_session(ep, threads, &paths.det)?;
+        let (rec, rec_ep) = commit_session(ep, threads, &paths.rec)?;
+        let effective_ep = if det_ep == rec_ep { det_ep } else { Ep::Cpu };
         let dict = load_dict(&paths.dict)?;
         Ok(OcrEngine {
             det,
             rec,
+            effective_ep,
             dict,
             det_limit: det_limit.max(320),
             last_det_ms: 0.0,
@@ -633,8 +706,25 @@ impl OcrEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_yolo_head, rec_layout};
+    use super::{decode_yolo_head, ep_registration_available, rec_layout, Ep};
     use crate::preproc::Bgra;
+
+    #[test]
+    fn ep_registration_probe_is_stable_and_cpu_is_always_available() {
+        // CPU 恒为真；探针只问一次（OnceLock 缓存），两次调用结果一致。
+        assert!(ep_registration_available(Ep::Cpu));
+        let dml = ep_registration_available(Ep::Dml);
+        let cuda = ep_registration_available(Ep::Cuda);
+        assert_eq!(dml, ep_registration_available(Ep::Dml));
+        assert_eq!(cuda, ep_registration_available(Ep::Cuda));
+        // Linux 上没有 DirectML/CUDA：探针必须报 false（与 is_available
+        // 在此平台上的答案一致；探针的价值在 Windows 上——注册成功才报真）。
+        #[cfg(not(windows))]
+        {
+            assert!(!dml, "Linux 上 DirectML 注册应失败");
+            assert!(!cuda, "Linux 无 GPU 时 CUDA 注册应失败");
+        }
+    }
 
     #[test]
     fn rec_layout_accepts_both_class_counts() {
