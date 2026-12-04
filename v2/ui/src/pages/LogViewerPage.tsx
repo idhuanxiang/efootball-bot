@@ -57,15 +57,6 @@ function fmtSize(size: number): string {
   return `${size} B`;
 }
 
-/** 后端给的是带纳秒的 RFC3339（2026-12-04T19:13:15.296682400+08:00），
- * 界面只显示到秒：2026-12-04 19:13:15；解析失败时原样显示。 */
-function fmtTime(iso: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  const p = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
-}
-
 export default function LogViewerPage() {
   const [files, setFiles] = useState<LogFileEntry[]>([]);
   const [filesError, setFilesError] = useState<string | null>(null);
@@ -176,9 +167,9 @@ export default function LogViewerPage() {
   return (
     <PageContainer>
       <Card>
-        <SectionTitle>日志查看器</SectionTitle>
+        <SectionTitle>日志历史</SectionTitle>
         <Muted>
-          历史日志文件（按创建时间倒序）；当前正在写入的日志文件不可删。
+          选一个日志文件，直接看内容（YAML / UTF-8，记事本可直接打开）；当前正在写入的日志文件不可删。
         </Muted>
         <div className="mt-4 flex flex-wrap items-center gap-2">
           <AccentButton onClick={() => void loadFiles()} disabled={loadingFiles}>
@@ -203,98 +194,68 @@ export default function LogViewerPage() {
           <p className="mt-3 text-sm" style={{ color: "var(--danger)" }}>
             {filesError}
           </p>
-        ) : files.length === 0 ? (
-          <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
-            {loadingFiles ? "读取中…" : "暂无日志文件"}
-          </p>
-        ) : (
-          <div className="mt-3 flex flex-col gap-2">
-            {files.map((f) => {
-              const active = selected?.path === f.path;
-              return (
-                <button
-                  key={f.path}
-                  type="button"
-                  onClick={() => setSelected(f)}
-                  aria-pressed={active}
-                  className="rounded-xl px-3 py-2.5 text-left text-sm outline-none"
-                  style={{
-                    background: active ? "var(--accent)" : "var(--side-left)",
-                    color: active
-                      ? "var(--on-accent)"
-                      : "var(--text-primary)",
-                    border: "1px solid var(--border)",
-                  }}
-                >
-                  <span className="flex flex-wrap justify-between gap-2">
-                    <span className="font-medium">{f.name}</span>
-                    <span
-                      className="text-xs"
-                      style={{
-                        color: active
-                          ? "var(--on-accent)"
-                          : "var(--text-secondary)",
-                      }}
-                    >
-                      {fmtSize(f.size)} · {fmtTime(f.created_at)}
-                    </span>
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        )}
-      </Card>
-
-      <Card>
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <SectionTitle>文件内容</SectionTitle>
-            <Muted>
-              {selected
-                ? `${selected.name}（最多 500 行）`
-                : "请先在上方选择一个日志文件"}
-            </Muted>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {FILTERS.map((f) => {
-              const active = f.id === filter;
-              return (
-                <button
-                  key={f.id}
-                  type="button"
-                  onClick={() => setFilter(f.id)}
-                  aria-pressed={active}
-                  className="rounded-lg px-3 py-1.5 text-sm font-medium"
-                  style={{
-                    background: active ? "var(--accent)" : "var(--side-left)",
-                    color: active
-                      ? "var(--on-accent)"
-                      : "var(--text-primary)",
-                    border: "1px solid var(--border)",
-                  }}
-                >
-                  {f.name}
-                </button>
-              );
-            })}
-          </div>
+        ) : null}
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <select
+            value={selected?.path ?? ""}
+            aria-label="选择日志文件"
+            disabled={files.length === 0}
+            onChange={(e) => {
+              const f = files.find((x) => x.path === e.target.value) ?? null;
+              setSelected(f);
+            }}
+            className="min-w-0 flex-1 rounded-lg px-2 py-2 text-sm outline-none disabled:opacity-50"
+            style={{
+              background: "var(--side-left)",
+              color: "var(--text-primary)",
+              border: "1px solid var(--border)",
+            }}
+          >
+            {files.length === 0 ? (
+              <option value="">
+                {loadingFiles ? "读取中…" : "暂无日志文件"}
+              </option>
+            ) : (
+              files.map((f) => (
+                <option key={f.path} value={f.path}>
+                  {f.name} ({fmtSize(f.size)})
+                </option>
+              ))
+            )}
+          </select>
+          <input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") setQuery("");
+            }}
+            placeholder="关键词过滤（Esc 清空）"
+            aria-label="关键词过滤"
+            className="w-56 rounded-lg px-3 py-2 text-sm outline-none"
+            style={{
+              background: "var(--side-left)",
+              color: "var(--text-primary)",
+              border: "1px solid var(--border)",
+            }}
+          />
+          <select
+            value={filter}
+            aria-label="日志级别过滤"
+            onChange={(e) => setFilter(e.target.value as HistoryFilter)}
+            className="rounded-lg px-2 py-2 text-sm outline-none"
+            style={{
+              background: "var(--side-left)",
+              color: "var(--text-primary)",
+              border: "1px solid var(--border)",
+            }}
+          >
+            {FILTERS.map((f) => (
+              <option key={f.id} value={f.id}>
+                {f.name}
+              </option>
+            ))}
+          </select>
         </div>
-        <input
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Escape") setQuery("");
-          }}
-          placeholder="关键词过滤（Esc 清空）"
-          aria-label="关键词过滤"
-          className="mt-3 w-full rounded-lg px-3 py-2 text-sm outline-none"
-          style={{
-            background: "var(--side-left)",
-            color: "var(--text-primary)",
-            border: "1px solid var(--border)",
-          }}
-        />
         <div
           className="mt-4 max-h-[52vh] overflow-y-auto rounded-xl p-3 font-mono text-[13px] leading-6"
           style={{
@@ -322,6 +283,14 @@ export default function LogViewerPage() {
             ))
           )}
         </div>
+        <p
+          className="mt-3 break-all text-xs"
+          style={{ color: "var(--text-muted)" }}
+        >
+          {selected
+            ? `${selected.path} | ${visibleLines.length}/${lines.length} 条日志`
+            : "暂无日志文件"}
+        </p>
       </Card>
 
       {pendingDelete ? (

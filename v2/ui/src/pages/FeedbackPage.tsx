@@ -20,7 +20,16 @@ const ISSUES_URL = "https://github.com/idhuanxiang/efootball-bot/issues";
  * I1/I2 反馈页：生成诊断报告（日志 + 环境 + 崩溃记录 zip）/
  * 打开报告目录 / 补充说明 + 提交 Issue 按钮（open_url 打开 Issues 链接）。
  */
-export default function FeedbackPage() {
+/**
+ * 工具页 > 反馈分两个子页签（原版）：诊断报告 / 反馈交流。
+ * view="diag" 只渲染诊断报告卡，view="issues" 只渲染问题反馈卡，
+ * 默认 "all" 两张都渲染。
+ */
+export default function FeedbackPage({
+  view = "all",
+}: {
+  view?: "diag" | "issues" | "all";
+}) {
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
@@ -67,11 +76,12 @@ export default function FeedbackPage() {
 
   return (
     <PageContainer>
+      {view !== "issues" ? (
       <Card>
         <SectionTitle>诊断报告</SectionTitle>
         <Muted>
-          生成反馈包（运行日志 + 环境信息 + 崩溃记录，打包为 zip；
-          Webhook 地址等敏感值已打码）。只在你手动点生成时才打包，不自动上传。
+          遇到卡死、识别异常或闪退时点这里：一键收集运行日志、环境信息与崩溃记录，打包后随
+          Issue 提交即可快速定位。全程只读采集，不修改任何系统设置，也不含游戏账号密码，通常 1 分钟内生成。
         </Muted>
         <textarea
           value={note}
@@ -88,13 +98,14 @@ export default function FeedbackPage() {
         />
         <div className="mt-3 flex flex-wrap gap-2">
           <AccentButton onClick={() => void onGenerate()} disabled={busy}>
-            {busy ? "生成中…" : "生成诊断报告"}
+            {busy ? "生成中…" : "生成反馈包"}
           </AccentButton>
-          {zipPath ? (
-            <GhostButton onClick={() => void onOpenReport()} disabled={busy}>
-              打开报告所在目录
-            </GhostButton>
-          ) : null}
+          <GhostButton
+            onClick={() => void onOpenReport()}
+            disabled={busy || !zipPath}
+          >
+            打开报告目录
+          </GhostButton>
         </div>
         {msg ? (
           <p
@@ -105,11 +116,13 @@ export default function FeedbackPage() {
           </p>
         ) : null}
       </Card>
+      ) : null}
 
+      {view !== "diag" ? (
       <Card>
         <SectionTitle>问题反馈</SectionTitle>
         <Muted>
-          在 GitHub Issues 提交问题或建议；附上上面生成的诊断报告会更快定位。
+          遇到 Bug、流程卡住或有新功能想法，欢迎前往 GitHub Issue 反馈，顺手附上方生成的反馈包（zip）排查更快。简单说明「卡在哪个界面、当时在跑什么模块、大概什么时候发生的」，比单独发压缩包更容易一次定位。
         </Muted>
         <div className="mt-3 flex flex-wrap items-center gap-3">
           <AccentButton onClick={() => void onOpenIssues()}>
@@ -125,6 +138,7 @@ export default function FeedbackPage() {
           </p>
         ) : null}
       </Card>
+      ) : null}
     </PageContainer>
   );
 }

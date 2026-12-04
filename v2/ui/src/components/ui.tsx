@@ -20,8 +20,9 @@ import { useMotion } from "../motion";
  * - 标题层级：卡片标题 text-base font-semibold（16px）；
  *   卡片内小组标题 text-sm font-semibold（14px）；
  *   行标题 text-sm font-medium
- * - 导航：宽 w-52（208px），内边距 p-4，按钮 px-3 py-2.5，组间距 mt-3
- * - 顶栏 / RunBar / 底栏：px-4 py-2；标题栏高 h-9（36px）
+ * - 导航：顶部居中胶囊页签（首页/挂机/工具/关于，App.tsx TitleBar）；
+ *   工具页内左栏宽 w-56（224px），内边距 p-4，按钮 px-3 py-2.5，组间距 mt-3
+ * - 顶栏 / RunBar / 底栏：px-4 py-2；标题栏高 h-14（56px，含 logo + 胶囊页签）
  */
 
 /** 共享卡片样式：背景用 --card-glass（半透明，Mica 可透出），见 index.css。 */
@@ -313,14 +314,19 @@ export function Checkbox({
   );
 }
 
-/** 一行设置：左标题+说明，右控件。 */
+/** 一行设置：左标题+说明，右控件。badge 为原版「建议保持/建议开启」类
+ * 小徽标，warn 为原版黄色警告行（如“全屏模式无法移出”）。 */
 export function SettingRow({
   title,
   desc,
+  badge,
+  warn,
   children,
 }: {
   title: string;
   desc?: string;
+  badge?: string;
+  warn?: string;
   children: ReactNode;
 }) {
   return (
@@ -328,10 +334,29 @@ export function SettingRow({
       style={{ borderColor: "var(--border)" }}
     >
       <div className="min-w-0">
-        <div className="text-sm font-medium">{title}</div>
+        <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
+          <span>{title}</span>
+          {badge ? (
+            <span
+              className="rounded-full px-2 py-0.5 text-xs font-medium"
+              style={{
+                background: "var(--side-left)",
+                border: "1px solid var(--border)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              {badge}
+            </span>
+          ) : null}
+        </div>
         {desc ? (
           <div className="mt-0.5 text-xs" style={{ color: "var(--text-secondary)" }}>
             {desc}
+          </div>
+        ) : null}
+        {warn ? (
+          <div className="mt-0.5 text-xs" style={{ color: "var(--warn)" }}>
+            {warn}
           </div>
         ) : null}
       </div>

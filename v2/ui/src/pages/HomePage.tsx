@@ -12,7 +12,6 @@ import {
 import { useBotStatus } from "../botStatus";
 import type {
   BotEvent,
-  BotStatus,
   DailyStats,
   LogEntry,
   Readiness,
@@ -30,18 +29,6 @@ import {
 } from "../components/ui";
 import { WeekChart, formatDur } from "../components/WeekChart";
 import { formatLastAction } from "../actionLabels";
-
-function statusText(s: BotStatus): string {
-  if (s.paused) return "已暂停";
-  if (s.running) return "运行中";
-  return "已停止";
-}
-
-function statusColor(s: BotStatus): string {
-  if (s.paused) return "var(--accent-glow)";
-  if (s.running) return "var(--toggle)";
-  return "var(--text-muted)";
-}
 
 function finiteNum(v: unknown): number {
   return typeof v === "number" && Number.isFinite(v) ? v : 0;
@@ -80,11 +67,6 @@ function sameDailyStats(a: DailyStats | null, b: DailyStats): boolean {
         d.minutes === b.days[i].minutes,
     )
   );
-}
-
-/** C3：后端目前恒填 0 的字段按未知显示为 —，不要显示成真实 0。 */
-function unknownNum(v: number | undefined): string {
-  return typeof v === "number" && v > 0 ? String(v) : "—";
 }
 
 function levelRank(level: string): number {
@@ -155,8 +137,12 @@ function levelDotColor(level: string): string {
   return "var(--toggle)";
 }
 
-const SHORTCUT_IDS = ["intl", "intlweekly", "intlladder", "intlstudbuy"];
-
+/**
+ * 首页（原版 v1.2.0 版式 1:1）：眉题 + 大标题 + 一行 4 张统计卡 +
+ * 左列（快速开始 + 曲线 / 我的联赛·周活动入口）+ 右列（就绪检查 /
+ * 最近事件）。数据全部接现有数据源（共享 bot_status / 每日统计 /
+ * 就绪检查 / 事件流），不写死；满宽布局，不限窄列。
+ */
 export default function HomePage({
   onGoBot,
   onGoUpdate,
@@ -172,6 +158,7 @@ export default function HomePage({
   const { status: bot, error: botError, updateStatus } = useBotStatus();
   const [ready, setReady] = useState<Readiness | null>(null);
   const [readyError, setReadyError] = useState<string | null>(null);
+  const [readyBusy, setReadyBusy] = useState(false);
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
   const [modules, setModules] = useState<BotModule[]>([]);
   const [switchModule, setSwitchModule] = useState("");
@@ -281,10 +268,6 @@ export default function HomePage({
     stats?.last_mode ??
     "";
 
-  const shortcuts = SHORTCUT_IDS.map((id) =>
-    modules.find((m) => m.id === id),
-  ).filter((m): m is BotModule => m !== undefined);
-
   const onContinue = async () => {
     if (!stats?.last_mode) return;
     setActionBusy(true);
@@ -314,9 +297,34 @@ export default function HomePage({
     }
   };
 
+  const onRecheck = async () => {
+    setReadyBusy(true);
+    try {
+      await loadReady();
+    } finally {
+      setReadyBusy(false);
+    }
+  };
+
+  const botLabel = bot
+    ? bot.paused
+      ? "已暂停"
+      : bot.running
+        ? "运行中"
+        : "就绪"
+    : "就绪";
+  const botSub = bot
+    ? `挂机状态：${bot.paused ? "已暂停" : bot.running ? "运行中" : "待机中"}`
+    : "挂机状态：待机中";
+
+  const moduleRows: { id: string; name: string; desc: string }[] = [
+    { id: "intl", name: "我的联赛", desc: "核对难度 → 开赛 → 满级自动换人" },
+    { id: "intlweekly", name: "周活动", desc: "按活动地图推进，刷满自动换活动" },
+  ];
+
   return (
     <PageContainer>
-      {/* A8 新版本横幅 */}
+      {/* A8 新版本横幅（仅有可用更新时出现） */}
       {update ? (
         <Card>
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -342,323 +350,291 @@ export default function HomePage({
         </Card>
       ) : null}
 
-      {/* B4 就绪检查横幅 */}
-      <Card>
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <SectionTitle>就绪检查</SectionTitle>
-            <Muted>
-              {readyError ??
-                (ready
-                  ? readyAllOk
-                    ? "四项全部就绪，可以开始挂机。"
-                    : `就绪 ${readyOk}/4${ready.game_found ? "" : "：未找到游戏窗口"}。`
-                  : "正在检测环境…")}
-            </Muted>
-          </div>
-          {ready && !ready.game_found ? (
-            <AccentButton onClick={() => void onQuickLaunch()} disabled={actionBusy}>
-              {actionBusy ? "启动中…" : "快速打开游戏"}
-            </AccentButton>
-          ) : null}
-        </div>
-        {ready ? (
-          <div className="mt-3 flex flex-wrap gap-3">
-            {readyDots.map((d) => (
-              <span key={d.label} className="flex items-center gap-1.5 text-sm">
-                <span
-                  className="block h-2 w-2 rounded-full"
-                  style={{
-                    background: d.ok ? "var(--toggle)" : "var(--danger)",
-                  }}
-                />
-                {d.label}
-              </span>
-            ))}
-            {ready.schedule_summary ? (
-              <span
-                className="text-sm"
-                style={{ color: "var(--text-secondary)" }}
-              >
-                作息：{ready.schedule_summary}
-              </span>
-            ) : null}
-          </div>
-        ) : null}
-        {ready?.note ? (
-          <p className="mt-2 text-xs" style={{ color: "var(--text-muted)" }}>
-            {ready.note}
-          </p>
-        ) : null}
-      </Card>
+      {/* 眉题 + 大标题 */}
+      <div>
+        <p className="flex items-center gap-2 text-sm font-medium">
+          <span
+            className="block h-2 w-2 rounded-full"
+            style={{ background: "var(--text-primary)" }}
+          />
+          eFootball · PC · 国际服
+        </p>
+        <h1 className="mt-3 text-3xl font-bold leading-tight">
+          把比赛跑完，剩下的交给它
+        </h1>
+        <p
+          className="mt-2 text-sm leading-6"
+          style={{ color: "var(--text-secondary)" }}
+        >
+          手柄模拟 + 后台挂机：我的联赛、周活动、AI 天梯、种马培训自动跑完，游戏窗口不用置顶。
+        </p>
+      </div>
 
-      {/* 引擎状态小卡片（B1 环境计数 + C3 满级/组别/实力评分） */}
-      <Card>
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <SectionTitle>引擎状态</SectionTitle>
-            {botError ? <Muted>{botError}</Muted> : null}
-          </div>
-          {bot ? (
-            <span
-              className="flex items-center gap-2 rounded-full px-3 py-1.5 text-sm font-semibold"
-              style={{
-                background: "var(--side-left)",
-                color: statusColor(bot),
-                border: "1px solid var(--border)",
-              }}
-            >
-              <span
-                className="block h-2 w-2 rounded-full"
-                style={{ background: statusColor(bot) }}
-              />
-              {statusText(bot)}
-              {bot.active_scenario ? ` · ${bot.active_scenario}` : ""}
-            </span>
-          ) : (
-            <span className="text-sm" style={{ color: "var(--text-muted)" }}>
-              {botError ?? "读取中…"}
-            </span>
-          )}
-        </div>
-        {bot && (
-          <div className="mt-4 grid grid-cols-3 gap-3 text-center">
-            <div>
-              <div className="text-xl font-bold">{bot.matches_done}</div>
-              <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                已完成场次
-              </div>
-            </div>
-            <div>
-              <div className="text-xl font-bold">{bot.key_matches}</div>
-              <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                关键场
-              </div>
-            </div>
-            <div>
-              <div className="text-xl font-bold">{bot.skipped_matches}</div>
-              <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                已跳过
-              </div>
-            </div>
-            <div>
-              <div className="text-xl font-bold">{unknownNum(bot.maxed_count)}</div>
-              <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                满级球员
-              </div>
-            </div>
-            <div>
-              <div className="text-xl font-bold">{unknownNum(bot.division)}</div>
-              <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                天梯组别
-              </div>
-            </div>
-            <div>
-              <div className="text-xl font-bold">{unknownNum(bot.rating)}</div>
-              <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                实力评分
-              </div>
-            </div>
-          </div>
-        )}
-        {ready ? (
-          <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
-            环境就绪 {readyOk}/4
-            {ready.note ? ` · ${ready.note}` : ""}
-          </p>
-        ) : null}
-        {bot?.warnings && bot.warnings.length > 0 ? (
-          <p className="mt-1 text-sm" style={{ color: "var(--warn)" }}>
-            {bot.warnings.join("；")}
-          </p>
-        ) : null}
-        {bot && bot.last_action && (
-          <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
-            最近动作：{formatLastAction(bot.last_action)}
-          </p>
-        )}
-        {bot?.last_error && (
-          <p className="mt-1 text-sm" style={{ color: "var(--danger)" }}>
-            最近错误：{bot.last_error}
-          </p>
-        )}
-      </Card>
-
-      {/* B2 上次模块卡 */}
-      <Card>
-        <SectionTitle>上次模块</SectionTitle>
-        <Muted>
-          {stats?.last_mode
-            ? `上次：${lastModeName}`
-            : "暂无记录，先选一个模块开始"}
-        </Muted>
-        <div className="mt-3 flex flex-wrap items-center gap-2">
-          <AccentButton
-            disabled={actionBusy || !stats?.last_mode}
-            onClick={() => void onContinue()}
-          >
-            {actionBusy ? "执行中…" : "继续上次配置"}
-          </AccentButton>
-          <select
-            value={switchModule}
-            aria-label="切换模块"
-            onChange={(e) => {
-              const id = e.target.value;
-              setSwitchModule(id);
-              if (id) onGoBot(id);
-            }}
-            className="rounded-lg px-2 py-2 text-sm outline-none"
-            style={{
-              background: "var(--side-left)",
-              color: "var(--text-primary)",
-              border: "1px solid var(--border)",
-            }}
-          >
-            <option value="">切换模块…</option>
-            {modules.map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.display_name}
-              </option>
-            ))}
-          </select>
-          <GhostButton onClick={() => onGoBot()}>赛前设置</GhostButton>
-        </div>
-        {actionMsg ? (
-          <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
-            {actionMsg}
-          </p>
-        ) : null}
-      </Card>
-
-      {/* 今日统计 */}
-      <Card>
-        <SectionTitle>今日</SectionTitle>
-        {statsError && !stats ? (
-          <Muted>{statsError}</Muted>
-        ) : today ? (
-          <div className="mt-4 grid grid-cols-3 gap-3 text-center">
-            <div>
-              <div className="text-xl font-bold">{today.matches}</div>
-              <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                场次
-              </div>
-            </div>
-            <div>
-              <div className="text-xl font-bold">{today.key_matches}</div>
-              <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                关键场
-              </div>
-            </div>
-            <div>
-              <div className="text-xl font-bold">{formatDur(today.minutes)}</div>
-              <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                运行时间
-              </div>
-            </div>
-          </div>
-        ) : (
-          <Muted>今日暂无数据</Muted>
-        )}
-      </Card>
-
-      {/* 挂机曲线（B1：周期切换 / 模式分段 / 缩放） */}
-      <Card>
-        <SectionTitle>挂机曲线</SectionTitle>
-        {statsError && !stats ? (
-          <Muted>{statsError}</Muted>
-        ) : stats ? (
-          <div className="mt-3">
-            <WeekChart
-              days={stats.days}
-              weekTotalMatches={stats.week_total_matches}
-              weekTotalMinutes={stats.week_total_minutes}
-            />
-          </div>
-        ) : (
-          <Muted>读取中…</Muted>
-        )}
-      </Card>
-
-      {/* B5 模块快捷卡 */}
-      {shortcuts.length > 0 ? (
+      {/* 一行 4 张统计卡 */}
+      <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
         <Card>
-          <SectionTitle>模块快捷入口</SectionTitle>
-          <div className="mt-3 flex flex-col gap-2">
-            {shortcuts.map((m) => (
-              <button
-                key={m.id}
-                type="button"
-                onClick={() => onGoBot(m.id)}
-                className="rounded-xl p-3 text-left outline-none"
-                style={{
-                  background: "var(--side-left)",
-                  border: "1px solid var(--border)",
-                  color: "var(--text-primary)",
-                }}
-              >
-                <span className="text-sm font-semibold">{m.display_name}</span>
-                <span
-                  className="mt-1 block text-xs"
-                  style={{ color: "var(--text-secondary)" }}
-                >
-                  {m.summary}
-                </span>
-              </button>
-            ))}
+          <div className="text-2xl font-bold">{botLabel}</div>
+          <div className="mt-1 text-sm" style={{ color: "var(--text-secondary)" }}>
+            {botSub}
           </div>
         </Card>
+        <Card>
+          <div
+            className="text-2xl font-bold"
+            style={{ color: readyAllOk ? "var(--toggle)" : "var(--text-primary)" }}
+          >
+            {ready ? `${readyOk}/4` : "—/4"}
+          </div>
+          <div className="mt-1 text-sm" style={{ color: "var(--text-secondary)" }}>
+            {ready
+              ? `环境状态：${readyAllOk ? "全部就绪" : `就绪 ${readyOk}/4`}`
+              : "环境状态：检测中…"}
+          </div>
+        </Card>
+        <Card>
+          <div className="text-2xl font-bold">{today ? today.matches : "—"}</div>
+          <div className="mt-1 text-sm" style={{ color: "var(--text-secondary)" }}>
+            今日完成场次
+          </div>
+        </Card>
+        <Card>
+          <div className="text-2xl font-bold">
+            {today ? formatDur(today.minutes) : "—"}
+          </div>
+          <div className="mt-1 text-sm" style={{ color: "var(--text-secondary)" }}>
+            运行时间
+          </div>
+        </Card>
+      </div>
+      {statsError && !stats ? (
+        <p className="text-sm" style={{ color: "var(--danger)" }}>{statsError}</p>
+      ) : null}
+      {botError ? (
+        <p className="text-sm" style={{ color: "var(--danger)" }}>{botError}</p>
+      ) : null}
+      {bot?.warnings && bot.warnings.length > 0 ? (
+        <p className="text-sm" style={{ color: "var(--warn)" }}>
+          {bot.warnings.join("；")}
+        </p>
+      ) : null}
+      {bot?.last_error ? (
+        <p className="text-sm" style={{ color: "var(--danger)" }}>
+          最近错误：{bot.last_error}
+        </p>
+      ) : null}
+      {bot?.last_action ? (
+        <p className="text-sm" style={{ color: "var(--text-secondary)" }}>
+          最近动作：{formatLastAction(bot.last_action)}
+        </p>
       ) : null}
 
-      {/* B6 最近事件 */}
-      <Card>
-        <SectionTitle>最近事件</SectionTitle>
-        <Muted>
-          {eventsConnected
-            ? "结构化事件流（bot-event，去重后最多 8 行）"
-            : "事件流未连接：暂用日志文本过滤（后端 bot-event 落地后自动切换）"}
-        </Muted>
-        {recentRows.length === 0 ? (
-          <Muted>暂无关键事件</Muted>
-        ) : (
-          <div className="mt-3 flex flex-col gap-1.5">
-            {recentRows.map((e) => (
-              <div
-                key={e.key}
-                className="flex items-start gap-2 text-sm"
-                style={{ color: "var(--text-secondary)" }}
+      {/* 左右两列 */}
+      <div className="grid items-start gap-4 lg:grid-cols-2">
+        <div className="flex min-w-0 flex-col gap-4">
+          {/* 快速开始 */}
+          <Card>
+            <SectionTitle>快速开始</SectionTitle>
+            <Muted>
+              {stats?.last_mode ? `上次：${lastModeName}` : "暂无记录，先选一个模块开始"}
+            </Muted>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <AccentButton
+                disabled={actionBusy || !stats?.last_mode}
+                onClick={() => void onContinue()}
               >
-                <span
-                  className="mt-1.5 block h-2 w-2 shrink-0 rounded-full"
-                  style={{ background: levelDotColor(e.level) }}
+                {actionBusy
+                  ? "执行中…"
+                  : stats?.last_mode
+                    ? `▶ 开始：${lastModeName}`
+                    : "▶ 开始"}
+              </AccentButton>
+              <select
+                value={switchModule}
+                aria-label="切换模块"
+                onChange={(e) => {
+                  const id = e.target.value;
+                  setSwitchModule(id);
+                  if (id) onGoBot(id);
+                }}
+                className="rounded-lg px-2 py-2 text-sm outline-none"
+                style={{
+                  background: "var(--side-left)",
+                  color: "var(--text-primary)",
+                  border: "1px solid var(--border)",
+                }}
+              >
+                <option value="">切换模块…</option>
+                {modules.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.display_name}
+                  </option>
+                ))}
+              </select>
+              <GhostButton onClick={() => onGoBot("prematch")}>赛前设置</GhostButton>
+            </div>
+            {actionMsg ? (
+              <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
+                {actionMsg}
+              </p>
+            ) : null}
+            <div
+              className="mt-4 flex items-baseline justify-between gap-2 text-sm"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              <span className="font-medium" style={{ color: "var(--text-primary)" }}>
+                近 7 天场次
+              </span>
+              <span>
+                {stats
+                  ? stats.week_total_matches === 0
+                    ? "暂无记录"
+                    : `共 ${stats.week_total_matches} 场 · ${formatDur(stats.week_total_minutes)}`
+                  : "读取中…"}
+              </span>
+            </div>
+            <div className="mt-2">
+              {stats ? (
+                <WeekChart
+                  days={stats.days}
+                  weekTotalMatches={stats.week_total_matches}
+                  weekTotalMinutes={stats.week_total_minutes}
+                  chrome={false}
                 />
-                <span
-                  className="shrink-0"
-                  style={{ color: "var(--text-muted)" }}
+              ) : (
+                <Muted>读取中…</Muted>
+              )}
+            </div>
+          </Card>
+
+          {/* 我的联赛 / 周活动入口 */}
+          <Card>
+            <div className="flex flex-col">
+              {moduleRows.map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => onGoBot(m.id)}
+                  className="flex items-center gap-3 border-b py-3 text-left outline-none last:border-b-0"
+                  style={{ borderColor: "var(--border)" }}
                 >
-                  {e.ts}
-                </span>
-                {e.kind ? (
                   <span
-                    className="shrink-0 rounded-full px-2 py-0.5 text-xs"
+                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-sm font-bold"
                     style={{
                       background: "var(--side-left)",
                       border: "1px solid var(--border)",
-                      color: "var(--text-secondary)",
                     }}
                   >
-                    {e.kind}
+                    {m.id === "intl" ? "冠" : "历"}
                   </span>
-                ) : null}
-                <span className="min-w-0 break-words">
-                  {e.module ? `[${e.module}] ` : ""}
-                  {e.message}
-                  {e.count > 1 ? ` ×${e.count}` : ""}
-                </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-sm font-semibold">{m.name}</span>
+                    <span
+                      className="mt-0.5 block text-xs"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      {m.desc}
+                    </span>
+                  </span>
+                  <span style={{ color: "var(--text-muted)" }}>›</span>
+                </button>
+              ))}
+            </div>
+          </Card>
+        </div>
+
+        <div className="flex min-w-0 flex-col gap-4">
+          {/* 就绪检查 */}
+          <Card>
+            <SectionTitle>就绪检查</SectionTitle>
+            {ready ? (
+              <div className="mt-3 flex flex-wrap gap-3">
+                {readyDots.map((d) => (
+                  <span key={d.label} className="flex items-center gap-1.5 text-sm">
+                    <span
+                      className="block h-2 w-2 rounded-full"
+                      style={{
+                        background: d.ok ? "var(--toggle)" : "var(--danger)",
+                      }}
+                    />
+                    {d.label}
+                  </span>
+                ))}
               </div>
-            ))}
-          </div>
-        )}
-      </Card>
+            ) : (
+              <Muted>正在检测环境…</Muted>
+            )}
+            <div
+              className="mt-3 rounded-xl px-3 py-2.5 text-sm"
+              style={{
+                background: readyAllOk
+                  ? "color-mix(in srgb, var(--toggle) 14%, transparent)"
+                  : "var(--side-left)",
+                border: `1px solid ${readyAllOk ? "var(--toggle)" : "var(--border)"}`,
+                color: "var(--text-primary)",
+              }}
+            >
+              {readyError ??
+                (ready
+                  ? readyAllOk
+                    ? "环境就绪，可以开始挂机。"
+                    : `就绪 ${readyOk}/4${ready.game_found ? "" : "：未找到游戏窗口"}。`
+                  : "正在检测环境…")}
+            </div>
+            {ready?.note ? (
+              <p className="mt-2 text-xs" style={{ color: "var(--text-muted)" }}>
+                {ready.note}
+              </p>
+            ) : null}
+            <div className="mt-3 flex flex-wrap gap-2">
+              <GhostButton onClick={() => void onRecheck()} disabled={readyBusy}>
+                {readyBusy ? "检测中…" : "重新检测"}
+              </GhostButton>
+              {ready && !ready.game_found ? (
+                <AccentButton
+                  onClick={() => void onQuickLaunch()}
+                  disabled={actionBusy}
+                >
+                  {actionBusy ? "启动中…" : "快速打开游戏"}
+                </AccentButton>
+              ) : null}
+            </div>
+          </Card>
+
+          {/* 最近事件 */}
+          <Card>
+            <SectionTitle>最近事件</SectionTitle>
+            {recentRows.length === 0 ? (
+              <Muted>暂无事件</Muted>
+            ) : (
+              <div className="mt-3 flex flex-col gap-1.5">
+                {recentRows.map((e) => (
+                  <div
+                    key={e.key}
+                    className="flex items-start gap-2 text-sm"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    <span
+                      className="mt-1.5 block h-2 w-2 shrink-0 rounded-full"
+                      style={{ background: levelDotColor(e.level) }}
+                    />
+                    <span
+                      className="shrink-0"
+                      style={{ color: "var(--text-muted)" }}
+                    >
+                      {e.ts}
+                    </span>
+                    <span className="min-w-0 break-words">
+                      {e.module ? `[${e.module}] ` : ""}
+                      {e.message}
+                      {e.count > 1 ? ` ×${e.count}` : ""}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </Card>
+        </div>
+      </div>
     </PageContainer>
   );
 }

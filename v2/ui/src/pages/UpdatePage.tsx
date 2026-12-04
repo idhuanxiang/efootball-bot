@@ -21,7 +21,16 @@ import {
  * 立即更新：apply_update 后端尚未落地，按钮只展示状态并注明
  * “更新安装待后续版本”，不调不存在的命令（A8）。
  */
-export default function UpdatePage() {
+/**
+ * 工具页 > 更新分两个子页签（原版）：自动更新 / 更新日志。
+ * view="auto" 只渲染自动更新卡，view="log" 只渲染更新日志卡，
+ * 默认 "all" 两张都渲染（独立更新页行为不变）。
+ */
+export default function UpdatePage({
+  view = "all",
+}: {
+  view?: "auto" | "log" | "all";
+}) {
   const [info, setInfo] = useState<UpdateInfo | null>(null);
   const [infoError, setInfoError] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
@@ -78,13 +87,14 @@ export default function UpdatePage() {
 
   return (
     <PageContainer>
+      {view !== "log" ? (
       <Card>
-        <SectionTitle>更新</SectionTitle>
+        <SectionTitle>自动更新</SectionTitle>
         <Muted>
           当前版本 {info?.current_version ?? "2.0.0"} · 仓库 {repo}
         </Muted>
         <p className="mt-2 text-sm" style={{ color: "var(--text-secondary)" }}>
-          更新从 GitHub Releases 下载；检查失败时会显示失败原因，不会谎报“已是最新”。
+          更新从 GitHub Releases 下载；下载通道：主源 → 加速镜像 → GitHub，自动选路 + SHA256 完整性校验。检查失败时会显示失败原因，不会谎报“已是最新”。
         </p>
         <div className="mt-4 flex flex-wrap items-center gap-2">
           <AccentButton onClick={() => void doCheck()} disabled={checking}>
@@ -128,7 +138,9 @@ export default function UpdatePage() {
           </p>
         ) : null}
       </Card>
+      ) : null}
 
+      {view !== "auto" ? (
       <Card>
         <SectionTitle>更新日志</SectionTitle>
         <Muted>离线浏览 CHANGELOG.md，不联网也可翻看各版本内容。</Muted>
@@ -186,6 +198,7 @@ export default function UpdatePage() {
           <Muted>读取中…</Muted>
         )}
       </Card>
+      ) : null}
     </PageContainer>
   );
 }

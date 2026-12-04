@@ -4,6 +4,8 @@ import {
   friendlyInvokeError,
   getConfig,
   listLogFiles,
+  manualSampleStart,
+  manualSampleStop,
   notifyTest,
   openPath,
   padBackendStatus,
@@ -231,6 +233,10 @@ interface RowDef {
   section: string;
   title: string;
   desc: string;
+  /** 原版「建议保持/建议开启/仅测试版」类小徽标。 */
+  badge?: string;
+  /** 原版黄色警告行（如“全屏模式无法移出”）。 */
+  warn?: string;
   keywords: string;
   /** 参与 dirty 比较与恢复默认的配置路径（点分，如 Timing.HumanPacingEnabled）。 */
   paths?: string[];
@@ -371,9 +377,20 @@ function DecimalField({
 
 export default function SettingsPage({
   focusSection,
+  onlySections,
+  onlyRowIds,
+  excludeRowIds,
 }: {
   /** 外部导航带入的分组（如底部状态栏作息胶囊 → “重要设定”）；只作初始过滤，可手动清除。 */
   focusSection?: string | null;
+  /**
+   * 工具页子页签过滤（与 focusSection 的单分组互补）：只显示这些分组；
+   * onlyRowIds 只留这些行，excludeRowIds 剔掉这些行（如防检测页签剔掉
+   * “赛后活动任务”行，它独占一个子页签）。三者都为空时不过滤。
+   */
+  onlySections?: string[] | null;
+  onlyRowIds?: string[] | null;
+  excludeRowIds?: string[] | null;
 }) {
   const { theme, setTheme } = useTheme();
   const { mode: motionMode } = useMotion();
@@ -402,6 +419,7 @@ export default function SettingsPage({
   // F17 打开采样目录
   const [samplingMsg, setSamplingMsg] = useState<string | null>(null);
   const [samplingBusy, setSamplingBusy] = useState(false);
+  const [manualSampleBusy, setManualSampleBusy] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -641,7 +659,9 @@ export default function SettingsPage({
         id: "background-parking",
         section: "重要设定",
         title: "后台停靠",
-        desc: "挂机开始时把游戏窗口移出屏幕停靠，停止时还原原位置。",
+        desc: "挂机开始时把游戏窗口移出屏幕停靠，停止时自动还原（异常退出下次启动也会还原）。封号风险来自服务器端行为检测（7×24 在线、恒定节奏），与窗口摆放无关；三项保护建议开启。",
+        badge: "建议保持",
+        warn: "全屏模式无法移出，请用无边框窗口",
         keywords: "后台 停靠 移出屏幕 background parking",
         paths: ["BackgroundParking.Enabled"],
         render: (d, p) => (
@@ -660,7 +680,8 @@ export default function SettingsPage({
         id: "human-pacing",
         section: "重要设定",
         title: "拟人节奏",
-        desc: "按键时长/间隔改用随机化分布，并按小概率插入「犹豫」停顿；抖动幅度（毫秒）越大越像人。",
+        desc: "按键时长/间隔按真人节奏随机化，并随机插入「犹豫」停顿，消除恒定节奏这一机器签名。",
+        badge: "建议保持",
         keywords: "拟人 节奏 抖动 human pacing jitter",
         paths: ["Timing.HumanPacingEnabled", "Timing.HumanJitterMs"],
         render: (d, p) => (
@@ -693,7 +714,8 @@ export default function SettingsPage({
         id: "schedule",
         section: "重要设定",
         title: "作息调度",
-        desc: "只在每日活跃时段内挂机；到每日上限或时段外自动停；启停时间每天随机漂移。",
+        desc: "只在活跃时段挂机，每日累计到上限自动休息；启停时间每日随机漂移，运行中会随机短暂离开。支持跨午夜时段（如 22:00–02:00）；到点自动暂停/恢复，无需人工干预。",
+        badge: "建议开启",
         keywords: "作息 调度 时间 上限 漂移 schedule 休息",
         paths: ["Schedule.Enabled", "Schedule.StartTime", "Schedule.EndTime", "Schedule.DailyCapHours", "Schedule.DriftMinutes"],
         render: (d, p) => (
@@ -761,7 +783,8 @@ export default function SettingsPage({
         id: "virtual-display-park",
         section: "重要设定",
         title: "虚拟显示器后台",
-        desc: "启用虚拟显示器停靠（替代「移出屏幕」式后台停靠）。仅测试版生效。",
+        desc: "游戏跑在控制端看不见的屏幕（非远程登录，游戏不拒绝），渲染/捕获/手柄全部正常，物理屏幕完全看不到。仅测试版构建生效，正式版忽略该项；首次使用需安装 WHQL 签名的虚拟显示器驱动（自动静默安装）。",
+        badge: "仅测试版",
         keywords: "虚拟显示器 后台 virtual display",
         paths: ["VirtualDisplayPark.Enabled"],
         render: (d, p) => (
@@ -780,7 +803,7 @@ export default function SettingsPage({
         id: "post-match-activity",
         section: "重要设定",
         title: "赛后活动任务",
-        desc: "赛后自动完成（推进）周任务；关闭时只执行退出。",
+        desc: "开启后在活动地图上按 Y 回初始位置 → ↑ → 下一步，循环左侧小图标旁的数字次数并领取奖励后退出；关闭（默认）时只执行退出（→ 下一步），不推进任何任务。",
         keywords: "赛后 活动 任务 周任务 post match activity",
         paths: ["PostMatchActivity.AutoAdvanceWeeklyTasks"],
         render: (d, p) => (
@@ -800,7 +823,7 @@ export default function SettingsPage({
         id: "idle-tap",
         section: "挂机节奏",
         title: "比赛中点按间隔",
-        desc: "比赛中挂机按 A 的间隔区间（秒），0.2s–30s。",
+        desc: "越小点得越勤，越大越像真人；必须立即响应的按钮不受影响。",
         keywords: "点按 间隔 比赛 idle tap",
         paths: ["Timing.IdleTapMinMs", "Timing.IdleTapMaxMs"],
         render: (d, p) => (
@@ -837,7 +860,7 @@ export default function SettingsPage({
         id: "capture",
         section: "捕获与识别",
         title: "画面捕获后端",
-        desc: "WGC 为默认；DXGI 为旧后端。",
+        desc: "WGC：Windows 官方后台捕获（Discord/OBS 同款），游戏被遮挡、操作其他软件时照常挂机；DXGI：速度略快，但窗口必须可见，会被遮挡。游戏建议无边框窗口；更改在下次开始挂机时生效。",
         keywords: "捕获 后端 dxgi wgc 画面 截图 capture",
         paths: ["CaptureMode"],
         render: (d, p) => (
@@ -860,7 +883,7 @@ export default function SettingsPage({
         id: "ocr-engine",
         section: "捕获与识别",
         title: "OCR 识别引擎",
-        desc: "SimdPaddle 为默认；Windows 引擎已删除。",
+        desc: "前端项目共用随程序自带的离线 PP-OCRv6 Small 模型，不联网、不装第三方软件。SimdPaddle 更快更稳（真机 1085ms/帧 vs 1764ms），异常时自动回落 RapidOCR；Unlimited-OCR 是外部 VLM 服务（需自行部署 vLLM/SGLang），秒级–数十秒/帧，仅作精度参照，服务不可达自动回落 SimdPaddle。",
         keywords: "ocr 识别 引擎 rapid simdpaddle unlimited sidecar",
         paths: ["OcrEngine"],
         render: (d, p) => (
@@ -924,7 +947,7 @@ export default function SettingsPage({
         id: "ocr-perf",
         section: "捕获与识别",
         title: "OCR 性能档",
-        desc: "默认 = 历史行为；提速 640 = 检测长边上限 640px，更快但可能略损精度。",
+        desc: "提速档只改检测阶段分辨率，识别模型与判定逻辑完全不变；遇到漏读可一键切回默认。侧栏会显示每轮分段耗时（取帧/OCR/YOLO/动作），完成可直接对比。",
         keywords: "ocr 性能 提速 640 检测",
         paths: ["OcrPerf.DetLimitSideLength"],
         render: (d, p) => (
@@ -1048,7 +1071,7 @@ export default function SettingsPage({
         id: "pad-backend",
         section: "手柄",
         title: "手柄后端",
-        desc: "进程内代理（默认，投放 xinput 代理 DLL）或 ViGEmBus 驱动后端。",
+        desc: "进程内代理：不创建设备、不占 XInput 槽位，按键只出现在目标游戏进程里，前台其他应用收不到；需要把 xinput1_3.dll 放到游戏 Binaries\\Win64（下方按钮可直接投放）。ViGEmBus 托管：传统方式，会占用玩家 1，真实手柄需要让位。切换后下次开始挂机生效。",
         keywords: "手柄 后端 代理 vigem xinput pad",
         paths: ["Pad.Backend"],
         render: (d, p) => (
@@ -1117,7 +1140,8 @@ export default function SettingsPage({
         id: "pad-takeover",
         section: "手柄",
         title: "手柄接管",
-        desc: "挂机时禁止真实手柄输入，把 XInput 玩家 1 完全交给虚拟手柄。",
+        desc: "虚拟手柄为 Xbox 360 形态，必须占用玩家 1：开始挂机时自动禁用真实手柄，停止挂机自动恢复；中途崩溃下次启动也会恢复。挂机运行中请勿同时玩其他手柄游戏——玩之前请先停止挂机，真实手柄立即恢复可用。",
+        warn: "首次启用需要管理员授权一次",
         keywords: "手柄 接管 真实手柄 禁用 hide pad takeover",
         paths: ["HidHide.HidePhysicalGamepad"],
         render: (d, p) => (
@@ -1496,7 +1520,7 @@ export default function SettingsPage({
         id: "frame-dump",
         section: "开发者",
         title: "智能素材与路径采样",
-        desc: "自动收集可疑帧用于训练素材；同一类问题按节流间隔转储，避免刷屏。手动采样启停命令尚未落地，本波只保留启用 / 节流 / 打开目录。",
+        desc: "统一保存为分辨率自适应的无损 PNG 与标准 YOLO/OCR 标注（data\\samples\\日期），自动剔除黑屏过渡、静止重复帧以及过右下角「跳过」反标 btn_back 样本，未知页自动聚类并生成提示词与路径导航图。手动采样：不接管手柄、不自动点击；随左侧当前服务区监听手柄/键盘操作，采样目标界面与跳转路径。",
         keywords: "采样 素材 帧 收集 frame dump 开发者",
         paths: ["FrameDump.Enabled", "FrameDump.IntervalMs", "Learning.CollectSuspicious", "Learning.ThrottleSeconds"],
         render: (d, p) => (
@@ -1557,6 +1581,30 @@ export default function SettingsPage({
                 onClick={() => void onOpenSamplingDir()}
               >
                 {samplingBusy ? "打开中…" : "打开采样目录"}
+              </GhostButton>
+              <GhostButton
+                disabled={manualSampleBusy}
+                onClick={() => {
+                  setManualSampleBusy(true);
+                  void manualSampleStart()
+                    .then((r) => setSamplingMsg(r.message || "手动采样已开始"))
+                    .catch((err) => setSamplingMsg(friendlyInvokeError(err)))
+                    .finally(() => setManualSampleBusy(false));
+                }}
+              >
+                {manualSampleBusy ? "开始中…" : "开始手动采样"}
+              </GhostButton>
+              <GhostButton
+                disabled={manualSampleBusy}
+                onClick={() => {
+                  setManualSampleBusy(true);
+                  void manualSampleStop()
+                    .then((r) => setSamplingMsg(r.message || "手动采样已停止"))
+                    .catch((err) => setSamplingMsg(friendlyInvokeError(err)))
+                    .finally(() => setManualSampleBusy(false));
+                }}
+              >
+                停止手动采样
               </GhostButton>
               {samplingMsg ? (
                 <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
@@ -1755,7 +1803,7 @@ export default function SettingsPage({
     [
       hotkeyText, hotkeyInvalid, capturing, captureMsg,
       padStatus, padMsg, padBusy, gameDir,
-      notifyMsg, notifyBusy, samplingMsg, samplingBusy,
+      notifyMsg, notifyBusy, samplingMsg, samplingBusy, manualSampleBusy,
     ],
   );
 
@@ -1803,6 +1851,12 @@ export default function SettingsPage({
 
   const visibleRows = useMemo(() => {
     let list = allRows;
+    if (onlySections && onlySections.length > 0)
+      list = list.filter((r) => onlySections.includes(r.section));
+    if (onlyRowIds && onlyRowIds.length > 0)
+      list = list.filter((r) => onlyRowIds.includes(r.id));
+    if (excludeRowIds && excludeRowIds.length > 0)
+      list = list.filter((r) => !excludeRowIds.includes(r.id));
     if (sectionOnly) list = list.filter((r) => r.section === sectionOnly);
     if (draft) list = list.filter((r) => !r.show || r.show(draft));
     if (showDirtyOnly) list = list.filter((r) => isDirty(r));
@@ -1811,7 +1865,7 @@ export default function SettingsPage({
       const hay = `${r.section} ${r.title} ${r.desc} ${r.keywords}`.toLowerCase();
       return tokens.every((t) => hay.includes(t));
     });
-  }, [allRows, tokens, showDirtyOnly, sectionOnly, draft, isDirty]);
+  }, [allRows, tokens, showDirtyOnly, sectionOnly, draft, isDirty, onlySections, onlyRowIds, excludeRowIds]);
 
   const sections = useMemo(() => {
     const order: string[] = [];
@@ -1917,7 +1971,7 @@ export default function SettingsPage({
                       {r.render(draft, patch)}
                     </div>
                   ) : (
-                    <SettingRow key={r.id} title={r.title} desc={r.desc}>
+                    <SettingRow key={r.id} title={r.title} desc={r.desc} badge={r.badge} warn={r.warn}>
                       {r.render(draft, patch)}
                       {isDirty(r) ? (
                         <GhostButton

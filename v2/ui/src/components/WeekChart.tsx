@@ -159,11 +159,17 @@ export const WeekChart = memo(function WeekChart({
   weekTotalMinutes,
   /** B1：分模式日序列（后端提供后传入；目前后端无此数据，为 undefined）。 */
   modeSeries,
+  /**
+   * chrome=false：首页原版形态——只要曲线 + 星期轴，不画周期/模式/缩放
+   * 工具条与底部汇总行（汇总由首页自己画在曲线上方）。
+   */
+  chrome = true,
 }: {
   days: DayStatPoint[];
   weekTotalMatches: number;
   weekTotalMinutes: number;
   modeSeries?: Partial<Record<string, DayStatPoint[]>> | null;
+  chrome?: boolean;
 }) {
   const { reduced } = useMotion();
   const containerRef = useRef<HTMLDivElement>(null);
@@ -552,7 +558,8 @@ export const WeekChart = memo(function WeekChart({
 
   return (
     <div>
-      {/* B1 工具条：周期切换 / 模式分段 / 缩放 */}
+      {/* B1 工具条：周期切换 / 模式分段 / 缩放（首页精简形态下隐藏） */}
+      {chrome ? (
       <div className="mb-2 flex flex-wrap items-center gap-2 text-sm">
         <div
           className="flex overflow-hidden rounded-lg"
@@ -666,13 +673,14 @@ export const WeekChart = memo(function WeekChart({
           </button>
         </span>
       </div>
-      {period === 30 ? (
+      ) : null}
+      {chrome && period === 30 ? (
         <p className="mb-2 text-xs" style={{ color: "var(--warn)" }}>
           30 天数据后端尚未提供（get_daily_stats 目前只返回 7 天），当前展示已有的
           7 天；需后端扩展窗口参数后本切换即生效。
         </p>
       ) : null}
-      {modeNoData ? (
+      {chrome && modeNoData ? (
         <p className="mb-2 text-xs" style={{ color: "var(--warn)" }}>
           该模式的分日数据后端尚未提供（每日统计无按模式分桶），当前展示全部模式合计；
           后端补充分模式序列后本下拉即生效。
@@ -948,13 +956,15 @@ export const WeekChart = memo(function WeekChart({
         )}
       </div>
 
-      {/* 汇总行：按当前周期/模式现算 */}
-      <div
-        className="mt-2 text-center text-sm"
-        style={{ color: "var(--text-muted)" }}
-      >
-        {periodLabel} · {summary}
-      </div>
+      {/* 汇总行：按当前周期/模式现算（首页精简形态下隐藏） */}
+      {chrome ? (
+        <div
+          className="mt-2 text-center text-sm"
+          style={{ color: "var(--text-muted)" }}
+        >
+          {periodLabel} · {summary}
+        </div>
+      ) : null}
     </div>
   );
 });

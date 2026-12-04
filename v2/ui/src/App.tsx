@@ -6,81 +6,67 @@ import { ThemeProvider } from "./theme";
 import { BotEventProvider } from "./events";
 import { BotStatusProvider } from "./botStatus";
 import { EventToastBridge, ToastProvider } from "./components/toast";
-import { friendlyInvokeError, isTauri, rescueGameWindow } from "./api";
+import { friendlyInvokeError, rescueGameWindow } from "./api";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { RunBar } from "./components/RunBar";
 import { StatusBar } from "./components/StatusBar";
 import { PreviewPanel } from "./components/PreviewPanel";
+import { ThemeDialog } from "./components/ThemeDialog";
 import HomePage from "./pages/HomePage";
 import BotPage from "./pages/BotPage";
-import SettingsPage from "./pages/SettingsPage";
 import LogsPage from "./pages/LogsPage";
-import NetworkPage from "./pages/NetworkPage";
 import AboutPage from "./pages/AboutPage";
 import OverlayPage from "./pages/OverlayPage";
-import UpdatePage from "./pages/UpdatePage";
-import LogViewerPage from "./pages/LogViewerPage";
-import FeedbackPage from "./pages/FeedbackPage";
 import LegalPage from "./pages/LegalPage";
-import GitHubPage from "./pages/GitHubPage";
+import ToolsPage from "./pages/ToolsPage";
+import type {
+  FeedbackTab,
+  GithubTab,
+  SettingsTab,
+  ToolItem,
+  UpdateTab,
+} from "./pages/ToolsPage";
+import { Card } from "./components/ui";
 
 /**
- * M3 路由壳：左侧导航 + 多页（首页 / 挂机 / 设置 / 日志 / 网络 / 诊断·关于
- * / 更新 / 日志查看器 / 反馈 / 法律）。切页动效按 DESIGN.md：280ms 淡入 +
- * 8px 上浮，页内卡片组 40ms 级差交错，只动 Opacity 与 RenderTransform，
- * 缓动 CubicEase EaseInOut。Framer Motion 的 MotionConfig（motion.tsx）
- * 全程尊重减弱动态门控，门控开时切页无动画（PageShell 直接渲染终态）。
+ * M3 路由壳（原版 v1.2.0 版式）：顶部通栏——左 logo、中间居中胶囊页签
+ * 首页 / 挂机 / 工具 / 关于、右窗口操作区；工具页内左栏（设置 / 开发者 /
+ * 更新 / GitHub / 网络监测 / 日志历史 / 反馈），关于页内左栏（关于 /
+ * 法律与隐私）。切页动效按 DESIGN.md：280ms 淡入 + 8px 上浮，页内卡片组
+ * 40ms 级差交错，只动 Opacity 与 RenderTransform，缓动 CubicEase
+ * EaseInOut。Framer Motion 的 MotionConfig（motion.tsx）全程尊重减弱
+ * 动态门控，门控开时切页无动画（PageShell 直接渲染终态）。
  *
- * E 波新增：顶栏全局 RunBar（A4）+ 窗口救援按钮（A5）+ 主题快捷入口（A6，
- * 进设置页外观分组）+ 底部 StatusBar（A7）；左栏工具组（A2）与关于组（A3）。
- * 第四波新增：GitHub 页（更新检查/发布说明入口）+ B2 事件流 provider
- * + B5 应用内 toast（含事件桥接）+ B7 独立日志/预览窗口分流。
+ * E 波新增：顶栏全局 RunBar（A4）+ 窗口救援按钮（A5）+ 主题弹窗（A6，
+ * 选择主题与外观风格）+ 底部 StatusBar（A7）。
+ * 第四波新增：B2 事件流 provider + B5 应用内 toast（含事件桥接）+
+ * B7 独立日志/预览窗口分流。
  */
 
-type PageId =
-  | "home"
-  | "bot"
-  | "settings"
-  | "logs"
-  | "network"
-  | "about"
-  | "update"
-  | "logviewer"
-  | "feedback"
-  | "legal"
-  | "github";
+type PageId = "home" | "bot" | "tools" | "about";
 
-const NAV_MAIN: { id: PageId; name: string }[] = [
+const TOP_TABS: { id: PageId; name: string }[] = [
   { id: "home", name: "首页" },
   { id: "bot", name: "挂机" },
-  { id: "settings", name: "设置" },
-  { id: "logs", name: "日志" },
-  { id: "network", name: "网络" },
-];
-
-const NAV_TOOLS: { id: PageId; name: string }[] = [
-  { id: "update", name: "更新" },
-  { id: "github", name: "GitHub" },
-  { id: "logviewer", name: "日志查看器" },
-  { id: "feedback", name: "反馈" },
-];
-
-const NAV_ABOUT: { id: PageId; name: string }[] = [
+  { id: "tools", name: "工具" },
   { id: "about", name: "关于" },
-  { id: "legal", name: "法律与隐私" },
 ];
 
 /**
  * F9：最小自定义标题栏（decorations 由 C 组改为 false 后生效）。
- * 拖拽区 data-tauri-drag-region；三个按钮在拖拽区之外，保证可点。
+ * 拖拽区 data-tauri-drag-region；胶囊页签与按钮在拖拽区之外，保证可点。
  * 样式跟随主题（--side-left / --border / --danger），不要白底。
  * 纯浏览器预览时不渲染（浏览器自有窗口 chrome）。
- * A5：救援按钮（找回被停靠移出屏幕的游戏窗口）；A6：主题按钮（进设置页外观分组）。
+ * A5：救援按钮（找回被停靠移出屏幕的游戏窗口）；A6：主题按钮（打开主题弹窗）。
  */
 function TitleBar({
-  onGoSettings,
+  page,
+  onGoPage,
+  onOpenTheme,
 }: {
-  onGoSettings: (section: string) => void;
+  page: PageId;
+  onGoPage: (page: PageId) => void;
+  onOpenTheme: () => void;
 }) {
   const [maximized, setMaximized] = useState(false);
   const [rescueMsg, setRescueMsg] = useState<string | null>(null);
@@ -119,7 +105,7 @@ function TitleBar({
 
   return (
     <header
-      className="flex h-9 shrink-0 select-none items-stretch"
+      className="flex h-14 shrink-0 select-none items-center gap-3 px-4"
       style={{
         background: "var(--side-left)",
         borderBottom: "1px solid var(--border)",
@@ -127,13 +113,28 @@ function TitleBar({
     >
       <div
         data-tauri-drag-region
-        className="flex min-w-0 flex-1 items-center gap-2 px-3"
+        className="flex min-w-0 flex-1 items-center gap-2"
       >
         <span
-          className="truncate text-xs font-semibold"
-          style={{ color: "var(--text-secondary)" }}
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-base font-bold"
+          style={{
+            background:
+              "linear-gradient(135deg, var(--brand-from), var(--brand-to))",
+            color: "#fff",
+          }}
         >
-          eFootball Bot
+          M
+        </span>
+        <span className="min-w-0 leading-tight">
+          <span className="block truncate text-sm font-bold">
+            eFootball 挂机助手
+          </span>
+          <span
+            className="block truncate text-xs"
+            style={{ color: "var(--text-secondary)" }}
+          >
+            自动化控制站
+          </span>
         </span>
         {rescueMsg ? (
           <span
@@ -144,7 +145,37 @@ function TitleBar({
           </span>
         ) : null}
       </div>
-      <div className="flex shrink-0 items-stretch">
+
+      {/* 顶部居中胶囊页签（原版） */}
+      <nav
+        className="flex shrink-0 items-center gap-1 rounded-full p-1"
+        style={{
+          background: "var(--side-left)",
+          border: "1px solid var(--border)",
+        }}
+        aria-label="主导航"
+      >
+        {TOP_TABS.map((t) => {
+          const active = t.id === page;
+          return (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => onGoPage(t.id)}
+              aria-current={active ? "page" : undefined}
+              className="rounded-full px-5 py-1.5 text-sm font-medium outline-none"
+              style={{
+                background: active ? "var(--accent)" : "transparent",
+                color: active ? "var(--on-accent)" : "var(--text-primary)",
+              }}
+            >
+              {t.name}
+            </button>
+          );
+        })}
+      </nav>
+
+      <div className="flex min-w-0 flex-1 items-center justify-end">
         <button
           type="button"
           className="titlebar-btn"
@@ -161,8 +192,8 @@ function TitleBar({
           className="titlebar-btn"
           style={{ width: "auto", padding: "0 10px" }}
           aria-label="主题设置"
-          title="主题设置（进入设置页外观分组）"
-          onClick={() => onGoSettings("外观")}
+          title="主题设置（选择主题与外观风格）"
+          onClick={onOpenTheme}
         >
           主题
         </button>
@@ -201,86 +232,85 @@ function TitleBar({
 function Shell() {
   const [page, setPage] = useState<PageId>("home");
   const [botModule, setBotModule] = useState<string | null>(null);
-  const [settingsSection, setSettingsSection] = useState<string | null>(null);
+  const [aboutTab, setAboutTab] = useState<"about" | "legal">("about");
+  const [toolItem, setToolItem] = useState<ToolItem>("settings");
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("anti");
+  const [updateTab, setUpdateTab] = useState<UpdateTab>("auto");
+  const [githubTab, setGithubTab] = useState<GithubTab>("accel");
+  const [feedbackTab, setFeedbackTab] = useState<FeedbackTab>("diag");
+  const [themeOpen, setThemeOpen] = useState(false);
   const { reduced } = useMotion();
 
   const goBot = (moduleId?: string) => {
     if (moduleId) setBotModule(moduleId);
     setPage("bot");
   };
+  const goTools = (
+    item: ToolItem,
+    opts?: {
+      settingsTab?: SettingsTab;
+      updateTab?: UpdateTab;
+      githubTab?: GithubTab;
+      feedbackTab?: FeedbackTab;
+    },
+  ) => {
+    setToolItem(item);
+    if (opts?.settingsTab) setSettingsTab(opts.settingsTab);
+    if (opts?.updateTab) setUpdateTab(opts.updateTab);
+    if (opts?.githubTab) setGithubTab(opts.githubTab);
+    if (opts?.feedbackTab) setFeedbackTab(opts.feedbackTab);
+    setPage("tools");
+  };
+  /** 旧设置分组名 → 工具页位置（底部状态栏作息胶囊、旧深链共用）。 */
   const goSettings = (section?: string) => {
-    if (section) setSettingsSection(section);
-    setPage("settings");
+    switch (section) {
+      case "开发者":
+      case "影子模式":
+        goTools("developer");
+        break;
+      case "更新":
+        goTools("update", { updateTab: "auto" });
+        break;
+      case "挂机节奏":
+        goTools("settings", { settingsTab: "pace" });
+        break;
+      case "手柄":
+      case "热键":
+        goTools("settings", { settingsTab: "pad" });
+        break;
+      case "日志与预览":
+      case "通知与远程监控":
+      case "启动与结束":
+        goTools("settings", { settingsTab: "log" });
+        break;
+      case "捕获与识别":
+      case "按键时序":
+      case "外观":
+        goTools("settings", { settingsTab: "capture" });
+        break;
+      default:
+        goTools("settings", { settingsTab: "anti" });
+        break;
+    }
   };
-  const goUpdate = () => setPage("update");
-
-  const navButton = (item: { id: PageId; name: string }, keyPrefix: string) => {
-    const active = item.id === page;
-    return (
-      <button
-        key={`${keyPrefix}-${item.id}`}
-        type="button"
-        onClick={() => setPage(item.id)}
-        aria-current={active ? "page" : undefined}
-        className="rounded-xl px-3 py-2.5 text-left text-sm font-medium outline-none"
-        style={{
-          background: active ? "var(--accent)" : "transparent",
-          color: active ? "var(--on-accent)" : "var(--text-primary)",
-        }}
-      >
-        {item.name}
-      </button>
-    );
-  };
+  const goUpdate = () => goTools("update", { updateTab: "auto" });
 
   return (
     <ToastProvider>
-      <EventToastBridge onGoLogs={() => setPage("logs")} />
+      <EventToastBridge onGoLogs={() => goTools("logs")} />
       <div className="flex h-full flex-col">
-      {isTauri() ? <TitleBar onGoSettings={goSettings} /> : null}
+      {/*
+        * 顶栏（含胶囊导航）始终渲染：旧侧栏导航在纯浏览器预览下也有，
+        * 只在 Tauri 下渲染会让浏览器预览失去导航。窗口按钮在浏览器下
+        * 静默无操作（act 内 try/catch），救援/主题按钮照常可用。
+        */}
+      <TitleBar
+        page={page}
+        onGoPage={setPage}
+        onOpenTheme={() => setThemeOpen(true)}
+      />
       {/* A4：全局 RunBar（运行中才出现，任何页面可见可控） */}
       <RunBar />
-      <div className="flex min-h-0 flex-1">
-      {/* 左侧导航 */}
-      <nav
-        className="flex w-52 shrink-0 flex-col gap-1 overflow-y-auto p-4"
-        style={{ background: "var(--side-left)" }}
-        aria-label="主导航"
-      >
-        <div className="mb-3 px-2 pt-1">
-          <div className="text-base font-bold">eFootball Bot</div>
-          <div
-            className="mt-0.5 text-xs"
-            style={{ color: "var(--text-secondary)" }}
-          >
-            v2.0.0 · 国际服
-          </div>
-        </div>
-        {NAV_MAIN.map((item) => navButton(item, "main"))}
-        <div
-          className="mt-3 px-2 text-xs font-semibold"
-          style={{ color: "var(--text-muted)" }}
-        >
-          工具
-        </div>
-        {NAV_TOOLS.map((item) => navButton(item, "tools"))}
-        <button
-          type="button"
-          onClick={() => goSettings("开发者")}
-          className="rounded-xl px-3 py-2.5 text-left text-sm font-medium outline-none"
-          style={{ color: "var(--text-primary)" }}
-        >
-          开发者
-        </button>
-        <div
-          className="mt-3 px-2 text-xs font-semibold"
-          style={{ color: "var(--text-muted)" }}
-        >
-          关于
-        </div>
-        {NAV_ABOUT.map((item) => navButton(item, "about"))}
-      </nav>
-
       {/* 内容区：满宽（与 C# 原版一致，不再限 768px 居中）；切页淡入 + 8px 上浮 */}
       <main className="min-w-0 flex-1 overflow-y-auto">
         <div className="p-6">
@@ -306,58 +336,79 @@ function Shell() {
                   <BotPage initialModule={botModule} />
                 </ErrorBoundary>
               )}
-              {page === "settings" && (
+              {page === "tools" && (
                 <ErrorBoundary resetKey={page} onGoHome={() => setPage("home")}>
-                  <SettingsPage focusSection={settingsSection} />
-                </ErrorBoundary>
-              )}
-              {page === "logs" && (
-                <ErrorBoundary resetKey={page} onGoHome={() => setPage("home")}>
-                  <LogsPage />
-                </ErrorBoundary>
-              )}
-              {page === "network" && (
-                <ErrorBoundary resetKey={page} onGoHome={() => setPage("home")}>
-                  <NetworkPage />
+                  <ToolsPage
+                    item={toolItem}
+                    onItemChange={setToolItem}
+                    settingsTab={settingsTab}
+                    onSettingsTabChange={setSettingsTab}
+                    updateTab={updateTab}
+                    onUpdateTabChange={setUpdateTab}
+                    githubTab={githubTab}
+                    onGithubTabChange={setGithubTab}
+                    feedbackTab={feedbackTab}
+                    onFeedbackTabChange={setFeedbackTab}
+                    onGoUpdate={goUpdate}
+                  />
                 </ErrorBoundary>
               )}
               {page === "about" && (
                 <ErrorBoundary resetKey={page} onGoHome={() => setPage("home")}>
-                  <AboutPage />
-                </ErrorBoundary>
-              )}
-              {page === "update" && (
-                <ErrorBoundary resetKey={page} onGoHome={() => setPage("home")}>
-                  <UpdatePage />
-                </ErrorBoundary>
-              )}
-              {page === "logviewer" && (
-                <ErrorBoundary resetKey={page} onGoHome={() => setPage("home")}>
-                  <LogViewerPage />
-                </ErrorBoundary>
-              )}
-              {page === "feedback" && (
-                <ErrorBoundary resetKey={page} onGoHome={() => setPage("home")}>
-                  <FeedbackPage />
-                </ErrorBoundary>
-              )}
-              {page === "legal" && (
-                <ErrorBoundary resetKey={page} onGoHome={() => setPage("home")}>
-                  <LegalPage />
-                </ErrorBoundary>
-              )}
-              {page === "github" && (
-                <ErrorBoundary resetKey={page} onGoHome={() => setPage("home")}>
-                  <GitHubPage onGoUpdate={goUpdate} />
+                  <div className="flex flex-col items-start gap-4 lg:flex-row">
+                    <aside className="w-full shrink-0 lg:w-56">
+                      <Card className="p-4">
+                        <div
+                          className="px-1 pb-2 text-xs font-semibold"
+                          style={{ color: "var(--text-muted)" }}
+                        >
+                          关于
+                        </div>
+                        <div className="flex flex-col gap-1">
+                          {(
+                            [
+                              { id: "about", name: "关于" },
+                              { id: "legal", name: "法律与隐私" },
+                            ] as const
+                          ).map((t) => {
+                            const active = aboutTab === t.id;
+                            return (
+                              <button
+                                key={t.id}
+                                type="button"
+                                onClick={() => setAboutTab(t.id)}
+                                aria-pressed={active}
+                                className="rounded-xl px-3 py-2.5 text-left text-sm font-medium outline-none"
+                                style={{
+                                  background: active
+                                    ? "var(--accent)"
+                                    : "transparent",
+                                  color: active
+                                    ? "var(--on-accent)"
+                                    : "var(--text-primary)",
+                                  border: "1px solid transparent",
+                                }}
+                              >
+                                {t.name}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </Card>
+                    </aside>
+                    <div className="min-w-0 flex-1 self-stretch">
+                      {aboutTab === "about" ? <AboutPage /> : <LegalPage />}
+                    </div>
+                  </div>
                 </ErrorBoundary>
               )}
             </motion.div>
           </AnimatePresence>
         </div>
       </main>
-      </div>
       {/* A7：底部状态栏 */}
       <StatusBar onGoSettings={goSettings} onGoUpdate={goUpdate} />
+      {themeOpen ? <ThemeDialog onClose={() => setThemeOpen(false)} /> : null}
     </div>
     </ToastProvider>
   );

@@ -30,11 +30,17 @@ const POLL_FLOOR_MS = 500;
 export const PreviewPanel = memo(function PreviewPanel({
   intervalMs,
   standalone = false,
+  bare = false,
 }: {
   /** 设置里的 PreviewIntervalMs（默认 50ms）；前端轮询下限 500ms。 */
   intervalMs?: number;
   /** 独立预览窗口内渲染时隐藏“独立窗口”按钮。 */
   standalone?: boolean;
+  /**
+   * bare：挂机页右栏内嵌时只渲染画面框本身（不套 Card、不带标题与按钮），
+   * 外层卡片与“开启预览”开关由右栏自己管。
+   */
+  bare?: boolean;
 }) {
   const effectiveInterval = Math.max(
     POLL_FLOOR_MS,
@@ -91,6 +97,34 @@ export const PreviewPanel = memo(function PreviewPanel({
       );
     }
   };
+
+  if (bare) {
+    return (
+      <div>
+        <div
+          className="flex min-h-40 items-center justify-center overflow-hidden rounded-xl"
+          style={{ background: "var(--side-left)", border: "1px solid var(--border)" }}
+        >
+          {frame ? (
+            <img
+              src={`data:image/png;base64,${frame.png_base64}`}
+              alt={`游戏预览帧 ${frame.at}`}
+              className="block max-h-[46vh] w-full object-contain"
+            />
+          ) : (
+            <p className="p-6 text-center text-sm" style={{ color: "var(--text-muted)" }}>
+              {error ?? "暂无预览帧（挂机未启动或尚未收到第一帧）"}
+            </p>
+          )}
+        </div>
+        {frame?.black ? (
+          <p className="mt-2 text-sm" style={{ color: "var(--warn)" }}>
+            当前帧为黑帧（游戏最小化 / 停靠移出屏幕 / 画面未出都可能出黑帧）。
+          </p>
+        ) : null}
+      </div>
+    );
+  }
 
   return (
     <Card>

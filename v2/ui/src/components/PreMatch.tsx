@@ -52,7 +52,7 @@ export const PreMatch = memo(function PreMatch() {
           disabled={busy !== null}
           onClick={() => void run("launch", launchGame)}
         >
-          {busy === "launch" ? "启动中…" : "启动游戏"}
+          {busy === "launch" ? "启动中…" : "快捷打开游戏"}
         </AccentButton>
         <GhostButton
           disabled={busy !== null}
@@ -70,14 +70,23 @@ export const PreMatch = memo(function PreMatch() {
           {busy === "detect" ? "定位中…" : "定位游戏路径"}
         </GhostButton>
       </div>
-      {foundPath ? (
-        <p
-          className="mt-3 break-all text-sm"
-          style={{ color: "var(--text-secondary)" }}
-        >
-          游戏路径：{foundPath}
-        </p>
-      ) : null}
+      <p
+        className="mt-3 break-all rounded-lg px-3 py-2 text-sm"
+        style={{
+          background: "var(--side-left)",
+          border: "1px solid var(--border)",
+          color: "var(--text-secondary)",
+        }}
+      >
+        定位路径　{foundPath ?? "尚未定位（点击上方按钮后显示结果）"}
+      </p>
+      <div
+        className="mt-3 flex flex-col gap-1 text-sm"
+        style={{ color: "var(--text-secondary)" }}
+      >
+        <span>· 一键启动游戏本体，或直接打开游戏自带的设置工具</span>
+        <span>· 支持自动定位安装目录；若未找到请先启动一次游戏再试</span>
+      </div>
       {msg ? (
         <Muted>{msg}</Muted>
       ) : (
