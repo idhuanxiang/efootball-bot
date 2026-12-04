@@ -243,6 +243,34 @@ unsafe fn write_u32(base: *mut u8, off: usize, v: u32) {
     std::ptr::write_unaligned(base.add(off).cast::<u32>(), v);
 }
 
+/// 手柄输出的统一写口（W3-B(b)）：引擎只认这个 trait，不认具体后端。
+/// 代理后端（`PadWriter`）写共享内存，游戏目录里的 xinput 代理 DLL 消费；
+/// ViGEm 后端（`VigemPad`）直连虚拟手柄驱动。
+/// 两个后端语义相同：`publish` 发一次完整状态，`heartbeat` 保活，
+/// `panic_release` 全松手（停机/异常收尾时调用一次）。
+/// `publish` 不返回错误：代理写内存不会失败；ViGEm 提交失败时由实现方
+/// 记一次去重日志，引擎侧不因单次提交失败丢整拍（与代理侧同口径）。
+pub trait PadSink {
+    /// 发布一次完整手柄状态。
+    fn publish(&mut self, state: &PadState);
+    /// 写心跳（代理后端用；ViGEm 无心跳概念，实现为空操作）。
+    fn heartbeat(&mut self, now_ms: u64);
+    /// 紧急全松手：发布一次中性状态（ViGEm 不断开，只松手）。
+    fn panic_release(&mut self);
+}
+
+impl PadSink for PadWriter<'_> {
+    fn publish(&mut self, state: &PadState) {
+        let _ = self.publish(state);
+    }
+    fn heartbeat(&mut self, now_ms: u64) {
+        self.heartbeat(now_ms);
+    }
+    fn panic_release(&mut self) {
+        self.panic_release();
+    }
+}
+
 /// 写侧：独占一块 104 字节共享内存，按 seqlock 协议发布手柄状态。
 ///
 /// 单写者假设（与 C# `SharedPadWriter` 相同）：同一时刻只有一个写者调用

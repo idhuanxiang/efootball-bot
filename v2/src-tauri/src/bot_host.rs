@@ -35,9 +35,11 @@ use std::time::Instant;
 
 use chrono::Local;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use v2_bot::engine::{BotEngine, HotApplyReport, SideChannelOutcome};
 use v2_bot::scenarios::{all_scenarios, find_module, MODULES};
+#[cfg(target_os = "windows")]
+use v2_core::config::PadBackendKind;
 use v2_core::config::{config_path, daily_stats_path, data_dir};
 use v2_core::{AppConfig, CalDate, DailyStatsStore};
 use v2_net::{measure, resolve_domain};
@@ -61,7 +63,15 @@ use crate::parker;
 use crate::restart;
 
 #[cfg(target_os = "windows")]
+use v2_input::pad_probe::{describe_slot, witness_with_pad};
+#[cfg(target_os = "windows")]
+use v2_input::physical_pad::{has_pending_restore, hide_physical_pads, restore_physical_pads};
+#[cfg(target_os = "windows")]
+use v2_input::vigem::{VigemPad, IDENTITY_CODE};
+#[cfg(target_os = "windows")]
 use v2_input::PadSharedMapping;
+#[cfg(target_os = "windows")]
+use v2_input::PadSink;
 
 /// 日志环形缓冲上限（条）。只记生命周期事件，不记每节拍。
 const LOG_CAP: usize = 500;
@@ -116,11 +126,13 @@ fn ensure_writable_dir(dir: PathBuf) -> Option<PathBuf> {
     }
 }
 
-/// `%APPDATA%\eFootballBot\data`（取不到 APPDATA 时为 `None`）。
+/// `%APPDATA%\eFootballBot\data`（取不到 APPDATA 或建目录/写探测失败时为 `None`）。
+/// 只建目录不够：`create_dir_all` 在只读挂载上也可能“成功”返回，必须像主路径
+/// 一样过一遍写探测，否则兜底目录本身不可写时配置照样写不进去。
 fn appdata_data_dir() -> Option<PathBuf> {
-    std::env::var_os("APPDATA")
-        .map(|p| PathBuf::from(p).join("eFootballBot").join("data"))
-        .filter(|d| fs::create_dir_all(d).is_ok())
+    let dir =
+        std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("eFootballBot").join("data"))?;
+    ensure_writable_dir(dir)
 }
 
 /// 模型目录解析：配置里有值就用配置值；否则按安装/开发两种布局依次找
@@ -134,10 +146,14 @@ fn appdata_data_dir() -> Option<PathBuf> {
 ///
 /// 一个都找不到时返回「exe 旁 models」——让装配阶段报出带完整路径的缺失错误，
 /// 而不是悄悄用错目录。
-/// 仅 Windows：唯一调用方是 `worker_loop_windows`（`#[cfg(windows)]`），
-/// 与下面的 `setup_ort_dylib` 同口径；Linux 下不编译，避免死代码警告。
+/// 仅 Windows：唯一调用方是 `worker_loop_windows`（`#[cfg(windows)]`）与
+/// `tools.rs` 的 `ensure_model_pack`（Windows 分支），与下面的
+/// `setup_ort_dylib` 同口径；Linux 下不编译，避免死代码警告。
+/// `pub(crate)`：`tools.rs` 的模型包检查复用同一套候选顺序，不再各写一份
+///（旧版它只认 `data_dir` 同级 `models`，数据目录兜底到 `%APPDATA%` 后
+/// 会指到一个根本不存在的模型目录）。
 #[cfg(target_os = "windows")]
-fn resolve_models_dir(configured: &str, data_dir: &Path) -> PathBuf {
+pub(crate) fn resolve_models_dir(configured: &str, data_dir: &Path) -> PathBuf {
     if !configured.trim().is_empty() {
         return PathBuf::from(configured);
     }
@@ -171,8 +187,15 @@ fn resolve_models_dir(configured: &str, data_dir: &Path) -> PathBuf {
         candidates.push(parent.join("models"));
     }
     candidates.push(data_dir.join("models"));
+    // 接受条件：YOLO 齐全，或 OCR 三件套（det/rec/字典）齐全——
+    // 视觉管线允许 YOLO 缺失只跑 OCR（`Vision` 里 YOLO 是 `Option`），
+    // 旧版只认 YOLO 会把一个 OCR 完好的目录判成“没有模型”而继续往下找，
+    // 最后落到 exe 旁 models 报缺 YOLO，误导排查方向。
     for c in &candidates {
-        if c.join("yolo").join("yolo26n.onnx").exists() {
+        let yolo_ok = c.join("yolo").join("yolo26n.onnx").exists();
+        let ocr_ok = c.join("v6").join("PP-OCRv6_det_small.onnx").exists()
+            && c.join("v6").join("PP-OCRv6_rec_small.onnx").exists();
+        if yolo_ok || ocr_ok {
             return c.clone();
         }
     }
@@ -181,15 +204,23 @@ fn resolve_models_dir(configured: &str, data_dir: &Path) -> PathBuf {
         .unwrap_or_else(|| data_dir.join("models"))
 }
 
-/// 给 `ort`（load-dynamic）指定 `onnxruntime.dll`：环境变量已设置就尊重现状，
-/// 否则在 exe 旁 / 资源目录 / 当前目录里找第一个存在的，写进 `ORT_DYLIB_PATH`。
+/// 给 `ort`（load-dynamic）指定 `onnxruntime.dll`：环境变量已设置且指向
+/// 真实存在的文件就尊重现状，否则在 exe 旁 / 资源目录 / 当前目录里找第一个
+/// 存在的，写进 `ORT_DYLIB_PATH`。
 ///
 /// 安装包里 dll 与 exe 同级时 DLL 搜索本来就能命中，但资源被放到
 /// `resources\` 子目录时只有显式指定路径才找得到。
+/// `pub(crate)`：`main.rs` 的 `setup` 里先调一次（建任何 ort 会话之前），
+/// 工作循环开头再调一次兜底——两次调用都幂等（环境变量已设即返回）。
+/// 环境变量指向不存在的文件时不当作“已设置”：直接沿用会让 ort 报
+/// “找不到 DLL”而启动失败，正确做法是当作未设置、继续往下找。
 #[cfg(target_os = "windows")]
-fn setup_ort_dylib() -> Option<PathBuf> {
-    if std::env::var_os("ORT_DYLIB_PATH").is_some() {
-        return None;
+pub(crate) fn setup_ort_dylib() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("ORT_DYLIB_PATH") {
+        if Path::new(&p).exists() {
+            return None;
+        }
+        std::env::remove_var("ORT_DYLIB_PATH");
     }
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(dir) = std::env::current_exe()
@@ -361,7 +392,18 @@ fn pause_inner(engine: &Arc<Mutex<Option<BotEngine>>>, state: &Arc<Mutex<HostSta
         // 这里必须同步置 `st.paused`，否则前端轮询的状态永远显示未暂停。
         let mut st = lock(state);
         st.paused = true;
-        st.push_log("info", "已暂停");
+        let session = st.active_scenario.clone();
+        st.push_log_full(
+            "info",
+            LogFields {
+                module: Some("bot_host"),
+                kind: Some("lifecycle"),
+                action: Some("pause"),
+                session_id: session,
+                ..Default::default()
+            },
+            "已暂停",
+        );
     }
     status_snapshot(state)
 }
@@ -379,7 +421,18 @@ fn resume_inner(
         // 合入修正：同 `pause_inner`，缓存 `paused` 必须同步回落。
         let mut st = lock(state);
         st.paused = false;
-        st.push_log("info", "已恢复");
+        let session = st.active_scenario.clone();
+        st.push_log_full(
+            "info",
+            LogFields {
+                module: Some("bot_host"),
+                kind: Some("lifecycle"),
+                action: Some("resume"),
+                session_id: session,
+                ..Default::default()
+            },
+            "已恢复",
+        );
     }
     status_snapshot(state)
 }
@@ -437,7 +490,18 @@ fn stop_inner(
     {
         let mut st = lock(state);
         st.running = false;
-        st.push_log("info", "已停止");
+        let session = st.active_scenario.clone();
+        st.push_log_full(
+            "info",
+            LogFields {
+                module: Some("bot_host"),
+                kind: Some("lifecycle"),
+                action: Some("stop"),
+                session_id: session,
+                ..Default::default()
+            },
+            "已停止",
+        );
     }
     let summary = {
         let (matches, key, maxed) = {
@@ -686,12 +750,31 @@ pub struct P2pStatus {
 }
 
 /// 运行日志的一条（环形缓冲倒序取 `limit` 条）。
+/// B2 事件流：每条日志同时以 `bot-event` 事件发给前端（`HostState::emitter`），
+/// 载荷就是本结构体的 JSON；`get_logs` 仍是同一份环形缓冲的拉取口，两边同源。
+/// 新增字段全是 `Option` 且序列化时跳过 `None`——旧前端只读
+/// `ts / level / message`，收到的 JSON 与原来一字不差，保持兼容。
 #[derive(Debug, Clone, Serialize)]
 pub struct LogEntry {
     /// ISO 8601（如 `2026-12-04T03:55:18+08:00`）。
     pub ts: String,
     /// `info` / `warn` / `error`。
     pub level: String,
+    /// 产生日志的模块（如 `bot_host` / `pad` / `capture`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<String>,
+    /// 事件类别（如 `lifecycle` / `takeover` / `witness` / `capture`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// 动作（如 `start` / `stop` / `pause` / `hide` / `restore`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    /// 本次挂机会话（场景 id，如 `my_league`；生命周期事件用它关联）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// 关联的场次 id（引擎侧暂无场次 id，目前恒为 `None`，留给后续接线）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_id: Option<String>,
     pub message: String,
 }
 
@@ -728,6 +811,12 @@ pub(crate) struct HostState {
     hotkey_available: bool,
     /// G35：启动时缓存的警告（HDR/独显检测，Windows DXGI；检测不到为空）。
     warnings: Vec<String>,
+    /// B2 事件流的发射端（`main.rs` 的 `setup` 里由 `BotHost::set_app_handle`
+    /// 置入；未置入时（单测 / 无窗口）只写环形缓冲，不发事件）。
+    /// 放在 `state` 锁内是刻意的：`push_log` 的全部调用方（工作线程、
+    /// LAN 线程、命令）都只拿得到 `state`，放这里才能保证“进环必发事件”，
+    /// 不会出现某条路只写环不发事件。`emit` 本身不阻塞、不重入本锁。
+    emitter: Option<AppHandle>,
 }
 
 impl Default for HostState {
@@ -751,21 +840,49 @@ impl Default for HostState {
             starting: false,
             hotkey_available: false,
             warnings: Vec::new(),
+            emitter: None,
         }
     }
+}
+
+/// B2 结构化日志字段（`push_log_full` 的入参包；直接传 7 个参数会触发
+/// clippy `too_many_arguments`）。未填的字段序列化时跳过。
+#[derive(Default)]
+struct LogFields<'a> {
+    module: Option<&'a str>,
+    kind: Option<&'a str>,
+    action: Option<&'a str>,
+    session_id: Option<String>,
+    match_id: Option<String>,
 }
 
 impl HostState {
     /// 记一条生命周期日志（启动/停止/暂停/恢复/切场景/错误/边信道动作）。
     /// 每节拍的动作不记，只在 `last_action` 里滚动更新。
     fn push_log(&mut self, level: &str, message: impl Into<String>) {
+        self.push_log_full(level, LogFields::default(), message);
+    }
+
+    /// 带结构化字段的日志：进环形缓冲的同时以 `bot-event` 事件发给前端
+    ///（`emitter` 已置入时；事件发不出去静默丢弃——`get_logs` 仍是兜底口）。
+    /// 前端契约：事件名 `bot-event`，载荷 = `LogEntry` 的 JSON；
+    /// 未填的 `Option` 字段不出现在 JSON 里，旧前端按原来三个字段消费即可。
+    fn push_log_full(&mut self, level: &str, fields: LogFields<'_>, message: impl Into<String>) {
         self.logs.push_back(LogEntry {
             ts: Local::now().to_rfc3339(),
             level: level.to_string(),
+            module: fields.module.map(str::to_string),
+            kind: fields.kind.map(str::to_string),
+            action: fields.action.map(str::to_string),
+            session_id: fields.session_id,
+            match_id: fields.match_id,
             message: message.into(),
         });
         while self.logs.len() > LOG_CAP {
             self.logs.pop_front();
+        }
+        if let (Some(app), Some(entry)) = (&self.emitter, self.logs.back()) {
+            let _ = app.emit("bot-event", entry);
         }
     }
 
@@ -928,28 +1045,57 @@ impl BotHost {
         file_log::write(level, &message);
     }
 
+    /// 带结构化字段的日志（B2 事件流：进环 + 发 `bot-event` + 写文件日志）。
+    fn log_full(
+        &self,
+        level: &str,
+        module: &str,
+        kind: &str,
+        action: &str,
+        session_id: Option<String>,
+        message: impl Into<String>,
+    ) {
+        let message = message.into();
+        lock(&self.state).push_log_full(
+            level,
+            LogFields {
+                module: Some(module),
+                kind: Some(kind),
+                action: Some(action),
+                session_id,
+                ..Default::default()
+            },
+            message.clone(),
+        );
+        file_log::write(level, &message);
+    }
+
+    /// 置入 B2 事件流的发射端（`main.rs` 的 `setup` 里调一次；重复调则覆盖）。
+    pub(crate) fn set_app_handle(&self, app: AppHandle) {
+        lock(&self.state).emitter = Some(app);
+    }
+
+    /// 恢复上次崩溃/未正常退出时留下的真实手柄禁用记录（G10-③）。
+    /// 调用点：应用启动（`main.rs` 的 `setup`）、挂机停止后、工作循环结束时。
+    /// 无记录时直接返回，不做任何事；未提权时恢复会失败，记录保留、记一条
+    /// warn 给出提权方案，下次以管理员身份运行时再恢复——绝不静默丢弃记录。
+    pub(crate) fn restore_pending_pads(&self) {
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = self;
+        }
+        #[cfg(target_os = "windows")]
+        restore_pads_logged(&self.state, &self.data_dir);
+    }
+
     /// 当前状态快照。`stopped` 的口径：引擎自停，或已有会话但 `running`
     /// 已落（用户点了停止 / 边信道停机）；从未启动过则为 `false`。
     #[must_use]
     pub fn status(&self) -> BotStatus {
         // 只读缓存，不碰引擎锁（原因见 `HostState` 的字段注释）。
-        let st = lock(&self.state);
-        BotStatus {
-            running: st.running,
-            paused: st.paused,
-            stopped: st.engine_stopped || (st.active_scenario.is_some() && !st.running),
-            active_scenario: st.active_scenario.clone(),
-            matches_done: st.matches_done,
-            key_matches: st.key_matches,
-            skipped_matches: st.skipped_matches,
-            last_action: st.last_action.clone(),
-            last_error: st.last_error.clone(),
-            hotkey_available: st.hotkey_available,
-            maxed_count: st.maxed_count,
-            division: st.division,
-            rating: st.rating,
-            warnings: st.warnings.clone(),
-        }
+        // 与 `status_snapshot` 同一份实现，不再各写一份快照逻辑
+        //（两份实现曾经 diverge 过一次：合入修正才把 `status()` 改回缓存读）。
+        status_snapshot(&self.state)
     }
 
     /// LAN 服务用的控制句柄（`LanControl` 只带 Arc，不带 `&BotHost`；
@@ -1135,7 +1281,17 @@ impl BotHost {
             st.last_error = None;
             st.starting = false;
             st.warnings = warnings;
-            st.push_log("info", format!("启动场景 {scenario_id}"));
+            st.push_log_full(
+                "info",
+                LogFields {
+                    module: Some("bot_host"),
+                    kind: Some("lifecycle"),
+                    action: Some("start"),
+                    session_id: Some(scenario_id.to_string()),
+                    ..Default::default()
+                },
+                format!("启动场景 {scenario_id}"),
+            );
         }
         // G23：通知会话开始（摘要正文由宿主拼：当前状态快照）。
         let cfg_for_notify = self.load_config();
@@ -1230,6 +1386,9 @@ impl BotHost {
         let status = stop_inner(&self.engine, &self.state, &self.notify);
         // `stop_inner` 只写内存环；这里把“已停止”补一份进文件日志。
         file_log::write("info", "已停止");
+        // G10-③：工作循环结束时也会恢复一次（引擎自停路径）；这里再调一次
+        // 是幂等的（无记录直接返回），覆盖降级循环 / 循环已提前退出的路径。
+        self.restore_pending_pads();
         status
     }
 
@@ -1284,8 +1443,12 @@ impl BotHost {
             st.key_matches = 0;
             st.skipped_matches = 0;
         }
-        self.log(
+        self.log_full(
             "info",
+            "bot_host",
+            "lifecycle",
+            "switch_scenario",
+            Some(scenario_id.to_string()),
             format!(
                 "切换场景：{} → {scenario_id}",
                 from.as_deref().unwrap_or("无")
@@ -2223,6 +2386,59 @@ struct WindowsTickState {
     backend_wgc: bool,
 }
 
+/// 工作循环里的手柄输出（W3-B(b)）：按 `AppConfig.Pad.Backend` 二选一，
+/// 引擎只认 `PadSink`，不知道具体后端。
+#[cfg(target_os = "windows")]
+enum WorkerPad<'m> {
+    /// XInputProxy：写共享内存，游戏目录里的代理 DLL 消费。
+    Proxy(v2_input::PadWriter<'m>),
+    /// ViGEmBus：直连虚拟手柄驱动。
+    Vigem(VigemPad),
+}
+
+#[cfg(target_os = "windows")]
+impl PadSink for WorkerPad<'_> {
+    fn publish(&mut self, state: &v2_input::PadState) {
+        match self {
+            Self::Proxy(w) => {
+                let _ = w.publish(state);
+            }
+            Self::Vigem(v) => v.publish(state),
+        }
+    }
+    fn heartbeat(&mut self, now_ms: u64) {
+        match self {
+            Self::Proxy(w) => w.heartbeat(now_ms),
+            Self::Vigem(v) => v.heartbeat(now_ms),
+        }
+    }
+    fn panic_release(&mut self) {
+        match self {
+            Self::Proxy(w) => w.panic_release(),
+            Self::Vigem(v) => v.panic_release(),
+        }
+    }
+}
+
+/// 恢复真实手柄禁用记录并记日志（G10-③；`BotHost::restore_pending_pads`
+/// 与工作循环共用同一份实现）。无记录直接返回；恢复失败时记录保留、
+/// 记 warn 给出提权方案，绝不静默丢弃。
+#[cfg(target_os = "windows")]
+fn restore_pads_logged(state: &Arc<Mutex<HostState>>, data_dir: &Path) {
+    if !has_pending_restore(data_dir) {
+        return;
+    }
+    match restore_physical_pads(data_dir) {
+        Ok(r) => lock(state).push_log(if r.success { "info" } else { "warn" }, r.message),
+        Err(e) => lock(state).push_log(
+            "warn",
+            format!(
+                "恢复真实手柄失败（{e}）：禁用记录已保留，请以管理员身份运行一次 eFootball Bot 后重试"
+            ),
+        ),
+    }
+}
+
 /// Windows 真机循环：装配捕获器 + 视觉管线 + 手柄共享内存后，
 /// 每轮调 `run_step`（200ms 节拍）再调 `poll_side_channels`。
 /// 任一步装配失败 → 记错误后退到降级循环（与 Linux 同款空转，不崩）。
@@ -2251,11 +2467,28 @@ fn worker_loop_windows(deps: LoopDeps) {
     };
 
     // onnxruntime.dll 必须在第一次建 ort 会话前定好路径（load-dynamic）。
-    let _ = setup_ort_dylib();
+    // `main.rs` 的 `setup` 里已调过一次，这里再调一次兜底（幂等）；
+    // 找不到时明说（不找 dll 就会回退到 System32 的 1.17.1，而 ort 2.0
+    // 要求 ≥1.31.x，视觉装配会在下一步报缺失错误）。
+    match setup_ort_dylib() {
+        Some(p) => lock(&state).push_log(
+            "info",
+            format!("onnxruntime.dll 已定位：{}", p.display()),
+        ),
+        None if std::env::var_os("ORT_DYLIB_PATH").is_some() => lock(&state).push_log(
+            "info",
+            "ORT_DYLIB_PATH 已设置，沿用现值",
+        ),
+        None => lock(&state).push_log(
+            "warn",
+            "未找到 onnxruntime.dll（exe 旁 / resources / 当前目录均无）：将回退系统 DLL，可能因版本过低导致视觉装配失败",
+        ),
+    }
 
     // 模型目录：配置里 `VisionSidecar.ModelsDir` 优先，否则按安装/开发布局找。
-    // 视觉选项一并从 `AppConfig.ocr_perf` 取（C12 接线）。
-    let (models_dir, ep, vision_options, backend_wgc) = {
+    // 视觉选项一并从 `AppConfig.ocr_perf` 取（C12 接线）；手柄后端与接管开关
+    // 也在这里一次读出（W3-B(b)(c)(d)）。
+    let (models_dir, ep, vision_options, backend_wgc, pad_backend, hide_physical) = {
         let guard = lock(&engine);
         let Some(e) = guard.as_ref() else {
             return;
@@ -2266,12 +2499,20 @@ fn worker_loop_windows(deps: LoopDeps) {
             det_limit: cfg.ocr_perf.det_limit_side_length.max(0) as u32,
             line_reread: cfg.ocr_perf.line_reread,
             max_lines: 12,
-            // C# `RapidV6OcrBackend(preferInt8 = true)` 同款：优先 int8 量化模型，
-            // 缺失自动回退 fp32（`VisionOptions::default()` 也是 true）。
-            prefer_int8: true,
+            // W3-B(d)：不再硬编码 true，从 `AppConfig.OcrPerf.PreferInt8`
+            // 取（默认 true，与 C# `RapidV6OcrBackend(preferInt8 = true)` 一致；
+            // 缺失自动回退 fp32，`VisionOptions::default()` 也是 true）。
+            prefer_int8: cfg.ocr_perf.prefer_int8,
         };
-        let wgc = cfg.capture_mode.as_i32() == 1;
-        (models, cfg.vision_sidecar.ep.clone(), options, wgc)
+        let wgc = cfg.capture_mode == v2_core::config::CaptureMode::Wgc;
+        (
+            models,
+            cfg.vision_sidecar.ep.clone(),
+            options,
+            wgc,
+            cfg.pad.backend,
+            cfg.hid_hide.hide_physical_gamepad,
+        )
     };
     // G09-①：把真实游戏窗口句柄传给 open_capturer（原先传 0）；
     // 找不到时记日志并继续用 0（不挡启动）。
@@ -2289,20 +2530,49 @@ fn worker_loop_windows(deps: LoopDeps) {
             0
         }
     };
+    // W3-B(a)：按配置 + 真实 hwnd 开捕获器（`open_capturer_with_data_dir`，
+    // 偏好文件落真实数据目录）；首选后端打不开时走一次 `"auto"` 完整探测链
+    //（WGC → DXGI → GDI，与 C# 熔断降级链同顺序），再失败才退降级循环——
+    // 旧版首选失败就直接降级，WGC 偶发失败（如窗口最小化）会让整轮挂机空转。
+    // 注意：引擎锁与状态锁不嵌套（见文件头注释），先放引擎锁再记日志。
+    let mut via_auto = false;
     let capturer: Box<dyn Capturer> = {
         let guard = lock(&engine);
         let Some(e) = guard.as_ref() else {
             return;
         };
-        match e.open_capturer(hwnd) {
+        match e.open_capturer_with_data_dir(hwnd, &data_dir) {
             Ok(c) => c,
-            Err(err) => {
-                let reason = err.to_string();
+            Err(first_err) => {
+                let first_err = first_err.to_string();
                 drop(guard);
-                return worker_loop_degraded(deps_for_degraded(), reason);
+                lock(&state).push_log(
+                    "warn",
+                    format!("首选捕获后端打开失败（{first_err}），走 auto 探测链重试"),
+                );
+                match v2_vision::open_capturer_with_data_dir("auto", hwnd, data_dir.clone()) {
+                    Ok(c) => {
+                        via_auto = true;
+                        c
+                    }
+                    Err(auto_err) => {
+                        return worker_loop_degraded(
+                            deps_for_degraded(),
+                            format!("捕获器打开失败（首选：{first_err}；auto：{auto_err}）"),
+                        );
+                    }
+                }
             }
         }
     };
+    lock(&state).push_log(
+        "info",
+        format!(
+            "捕获后端{}：{}（hwnd={hwnd}）",
+            if via_auto { "（auto 兜底）" } else { "" },
+            capturer.backend_name()
+        ),
+    );
     let mut vision: Vision =
         match BotEngine::load_vision_with_options(&models_dir, &ep, vision_options) {
             Ok(v) => v,
@@ -2310,16 +2580,119 @@ fn worker_loop_windows(deps: LoopDeps) {
                 return worker_loop_degraded(deps_for_degraded(), err.to_string());
             }
         };
-    let mut mapping = match PadSharedMapping::create_or_open_default() {
-        Ok(m) => m,
-        Err(err) => {
-            return worker_loop_degraded(
-                deps_for_degraded(),
-                format!("手柄共享内存打开失败：{err}"),
-            );
+    // G10-②③：启动前禁用真实手柄（配置 `HidHide.HidePhysicalGamepad` 开启时），
+    // 把 XInput 玩家 1 让给虚拟手柄。放在视觉装配成功之后、手柄连接之前：
+    // 视觉失败就走降级循环（无输入），没必要先把用户的手柄禁掉。
+    // 未提权时不静默跳过：记 error 日志 + 进 `warnings`（前端状态里可见），
+    // 告诉用户提权方案；ViGEm 连接随后会因 slot0 被占而明确失败，不会无声空转。
+    let session = lock(&state).active_scenario.clone();
+    if hide_physical {
+        match hide_physical_pads(&data_dir) {
+            Ok(r) => {
+                let level = if r.success { "info" } else { "warn" };
+                if !r.success {
+                    lock(&state).warnings.push(r.message.clone());
+                }
+                lock(&state).push_log_full(
+                    level,
+                    LogFields {
+                        module: Some("pad"),
+                        kind: Some("takeover"),
+                        action: Some("hide"),
+                        session_id: session.clone(),
+                        ..Default::default()
+                    },
+                    r.message,
+                );
+            }
+            Err(e) => {
+                let msg = if matches!(e, v2_input::InputError::NeedsElevation(_)) {
+                    format!(
+                        "禁用真实手柄需要管理员权限（{e}）：请右键 eFootball Bot → 以管理员身份运行；或在设置里关闭「挂机时禁用真实手柄」"
+                    )
+                } else {
+                    format!("禁用真实手柄失败（{e}）：虚拟手柄可能抢不到玩家 1")
+                };
+                let mut st = lock(&state);
+                st.warnings.push(msg.clone());
+                st.push_log_full(
+                    "error",
+                    LogFields {
+                        module: Some("pad"),
+                        kind: Some("takeover"),
+                        action: Some("hide"),
+                        session_id: session.clone(),
+                        ..Default::default()
+                    },
+                    msg,
+                );
+            }
+        }
+    }
+    // W3-B(b)：按 `AppConfig.Pad.Backend` 选手柄后端（旧版无视配置、永远走代理
+    // 共享内存，配了 ViGEm 也白配）。装配失败时先把刚禁的手柄恢复了再降级，
+    // 否则用户连手动玩都玩不了。
+    // 代理后端先建映射（ViGEm 不走共享内存）：映射必须比 writer 活得久，
+    // 所以它单独一个绑定，不能塞进下面那个返回 `WorkerPad` 的 match 里。
+    let mut mapping = match pad_backend {
+        PadBackendKind::XInputProxy | PadBackendKind::Unknown(_) => {
+            match PadSharedMapping::create_or_open_default() {
+                Ok(m) => Some(m),
+                Err(err) => {
+                    restore_pads_logged(&state, &data_dir);
+                    return worker_loop_degraded(
+                        deps_for_degraded(),
+                        format!("手柄共享内存打开失败：{err}"),
+                    );
+                }
+            }
+        }
+        PadBackendKind::Vigem => None,
+    };
+    let mut pad: WorkerPad = match pad_backend {
+        PadBackendKind::Vigem => match VigemPad::connect() {
+            Ok(mut vigem_pad) => {
+                // G10-②：连接后立刻做微码见证：虚拟手柄落在 slot0，游戏才会响应。
+                let witness = witness_with_pad(&mut vigem_pad, IDENTITY_CODE);
+                let desc = describe_slot(
+                    witness.slot0_occupied,
+                    witness.virtual_in_slot0,
+                    vigem_pad.is_connected(),
+                );
+                lock(&state).push_log_full(
+                    "info",
+                    LogFields {
+                        module: Some("pad"),
+                        kind: Some("witness"),
+                        action: Some("witness"),
+                        session_id: session.clone(),
+                        ..Default::default()
+                    },
+                    format!(
+                        "手柄归属探测：{desc}（{}）",
+                        v2_input::describe_witness(&witness, IDENTITY_CODE)
+                    ),
+                );
+                if !witness.virtual_in_slot0 {
+                    lock(&state)
+                        .note_error(format!("虚拟手柄未落在玩家 1：{desc}，游戏不响应 bot 输入"));
+                }
+                WorkerPad::Vigem(vigem_pad)
+            }
+            Err(err) => {
+                restore_pads_logged(&state, &data_dir);
+                return worker_loop_degraded(
+                    deps_for_degraded(),
+                    format!(
+                        "虚拟手柄（ViGEm）连接失败：{err}；驱动未装请装 ViGEmBus，或把手柄后端切回 XInputProxy"
+                    ),
+                );
+            }
+        },
+        PadBackendKind::XInputProxy | PadBackendKind::Unknown(_) => {
+            WorkerPad::Proxy(mapping.as_mut().expect("代理后端已建好映射").writer())
         }
     };
-    let mut pad = mapping.writer();
     // G30：包一层 TappingCapturer（帧环 + 陈旧跟踪），决策路径不受影响。
     let tapping = frame_ring::TappingCapturer::new(capturer, Arc::clone(&ring));
     let stale = tapping.stale();
@@ -2366,9 +2739,10 @@ fn worker_loop_windows(deps: LoopDeps) {
         hwnd,
         backend_wgc,
     };
-    // N15：pad writer 的所有权在工作循环内——无论正常停机、panic 捕获后
+    // N15：pad 的所有权在工作循环内——无论正常停机、panic 捕获后
     // 还是 stop 超时后线程自行退出，循环结束时都调 `panic_release()`
-    //（拉 PANIC 总闸 + 发布一次中性状态），不让手柄停在半按状态。
+    //（代理：拉 PANIC 总闸 + 发布一次中性状态；ViGEm：发一次中性状态），
+    // 不让手柄停在半按状态。
     // N3：每拍包 `catch_unwind`，panic 后记日志并退出循环（不再静默死亡）。
     let engine_stopped = worker_loop_windows_tick(
         &engine,
@@ -2379,6 +2753,9 @@ fn worker_loop_windows(deps: LoopDeps) {
         &mut pad,
     );
     pad.panic_release();
+    // G10-③：循环结束就恢复真实手柄（`WorkerPad::Vigem` 的 `Drop` 随后断开
+    // 虚拟手柄；`BotHost::stop` 里还会再调一次恢复，是幂等的）。
+    restore_pads_logged(&state, &data_dir);
     // 停靠器在 tick_state 里：先显式 drop（还原窗口），再判断自动关闭——
     // 否则 process::exit 会跳过 drop，窗口留在屏外。
     drop(tick_state);
@@ -2466,11 +2843,11 @@ fn do_restart_game(
         note_restart(engine, false);
         return (false, tick.hwnd);
     };
-    // ⑤ 重绑捕获/停靠。
+    // ⑤ 重绑捕获/停靠（偏好文件落真实数据目录，与首选打开同口径）。
     let rebuilt = {
         let guard = lock(engine);
         match guard.as_ref() {
-            Some(e) => e.open_capturer(new_hwnd),
+            Some(e) => e.open_capturer_with_data_dir(new_hwnd, &tick.data_dir),
             None => {
                 note_restart(engine, false);
                 return (false, tick.hwnd);
@@ -2533,7 +2910,7 @@ fn worker_loop_windows_tick(
     stop: &Arc<AtomicBool>,
     tick: &mut WindowsTickState,
     vision: &mut v2_vision::Vision,
-    pad: &mut v2_input::PadWriter<'_>,
+    pad: &mut dyn PadSink,
 ) -> bool {
     let mut engine_stopped = false;
     loop {
@@ -2550,10 +2927,14 @@ fn worker_loop_windows_tick(
                 .unwrap_or(true)
         {
             tick.last_rebuild_attempt = Some(now);
+            // W3-B(a)：重建也走真实数据目录的偏好文件（与首选打开同口径），
+            // GDI 兜底同样如此——旧版两处都调默认目录版，AppData 兜底后
+            // 偏好文件会在两处目录各写一份、互相看不见。
+            let data_dir = tick.data_dir.clone();
             let rebuilt = {
                 let guard = lock(engine);
                 match guard.as_ref() {
-                    Some(e) => e.open_capturer(tick.hwnd),
+                    Some(e) => e.open_capturer_with_data_dir(tick.hwnd, &data_dir),
                     None => break,
                 }
             };
@@ -2561,7 +2942,7 @@ fn worker_loop_windows_tick(
                 Ok(c) => Ok(c),
                 Err(_) => {
                     // 回退链：GDI 后端（v2-vision agent 实现；失败时原样返回 Err）。
-                    v2_vision::open_capturer("gdi", tick.hwnd)
+                    v2_vision::open_capturer_with_data_dir("gdi", tick.hwnd, data_dir)
                 }
             };
             let outcome = match rebuilt {
@@ -2895,7 +3276,7 @@ pub fn get_config(host: State<'_, BotHost>) -> serde_json::Value {
 
 /// 写回配置（先校验、备份旧文件为 `config.json.bak` 再写盘）。
 /// G20：返回热更新回执（`applied` / `needs_restart` / `message`）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn set_config(
     host: State<'_, BotHost>,
     config: serde_json::Value,
@@ -2904,31 +3285,31 @@ pub fn set_config(
 }
 
 /// G30：预览帧（帧环里的最新 1 帧 PNG，base64；无帧返回 Err）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn preview_frame(host: State<'_, BotHost>) -> Result<PreviewFrameDto, String> {
     host.preview_frame()
 }
 
 /// G36：满级换人一次性测试（启动 `intlswaptest` 模块；未注册返回 Err）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn test_swap(host: State<'_, BotHost>) -> Result<BotStatus, String> {
     host.start("intlswaptest")
 }
 
 /// G29：启动 LAN 监控服务（已在跑时返回当前地址）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn lan_start(host: State<'_, BotHost>) -> Result<String, String> {
     host.ensure_lan_server()
 }
 
 /// G29：停止 LAN 监控服务。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn lan_stop(host: State<'_, BotHost>) -> Result<(), String> {
     host.stop_lan_server()
 }
 
 /// G29：LAN 监控服务状态。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn lan_status(host: State<'_, BotHost>) -> LanStatus {
     host.lan_status()
 }
@@ -2953,7 +3334,7 @@ pub async fn net_measure_all(app: AppHandle) -> Result<Vec<TargetResult>, String
 }
 
 /// 取消正在进行的批量测速（无测速在跑时也是 Ok，幂等）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn net_measure_cancel(host: State<'_, BotHost>) -> Result<(), String> {
     host.cancel_measure();
     Ok(())
@@ -2962,7 +3343,7 @@ pub fn net_measure_cancel(host: State<'_, BotHost>) -> Result<(), String> {
 /// 目标表清单；`last_ms` 优先取监控实时值，监控停着时用最近一次批量测速
 /// 的结果，从没测过才是 -1。
 /// 加载失败返回 Err（N7），不再吞掉错误返回空数组。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn net_targets(host: State<'_, BotHost>) -> Result<Vec<TargetDto>, String> {
     host.net_target_list()
 }
@@ -3116,6 +3497,41 @@ mod tests {
             }),
             "周四"
         );
+    }
+
+    #[test]
+    fn log_entry_json_keeps_old_shape_and_carries_structured_fields() {
+        // B2：未填结构化字段时 JSON 与原来一字不差（旧前端只读 ts/level/message）。
+        let host = BotHost::new();
+        host.log("info", "hello");
+        let logs = host.logs(10);
+        assert_eq!(logs.len(), 1);
+        let json = serde_json::to_value(&logs[0]).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "ts": logs[0].ts,
+                "level": "info",
+                "message": "hello",
+            })
+        );
+        // 填了结构化字段时同样进环，`get_logs` 与 `bot-event` 同源。
+        host.log_full(
+            "info",
+            "bot_host",
+            "lifecycle",
+            "start",
+            Some("intl".to_string()),
+            "启动场景 intl",
+        );
+        let logs = host.logs(10);
+        assert_eq!(logs.len(), 2);
+        let json = serde_json::to_value(&logs[0]).unwrap();
+        assert_eq!(json["module"], "bot_host");
+        assert_eq!(json["kind"], "lifecycle");
+        assert_eq!(json["action"], "start");
+        assert_eq!(json["session_id"], "intl");
+        assert_eq!(json["message"], "启动场景 intl");
     }
 
     #[test]

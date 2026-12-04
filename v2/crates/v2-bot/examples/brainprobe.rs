@@ -24,7 +24,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let hwnd: isize = args[1].parse()?;
     let frames: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(6);
 
-    let mut cap = open_capturer("wgc", hwnd)?;
+    // 与引擎同口径（`BotEngine::open_capturer`）：无窗口句柄时 WGC 必失败，
+    // 走 auto（DXGI 整屏兜底），而不是硬编码 "wgc" 直接报错。
+    let backend = if hwnd == 0 { "auto" } else { "wgc" };
+    let mut cap = open_capturer(backend, hwnd)?;
     println!("捕获后端 = {}", cap.backend_name());
     let mut vision = Vision::from_models_dir(&args[2], Ep::Cpu, VisionOptions::default())?;
     let mut brain = MatchBrain::new();

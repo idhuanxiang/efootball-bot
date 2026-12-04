@@ -758,7 +758,13 @@ fn open_capturer_on_linux_reports_capture_unavailable() {
     let e = engine();
     match e.open_capturer(0) {
         Err(EngineError::CaptureUnavailable(msg)) => {
-            assert!(msg.contains("wgc") || msg.contains("dxgi"));
+            // 默认配置是 WGC，但 hwnd=0 时引擎走 "auto"（无句柄即 DXGI 整屏兜底），
+            // 所以报错里出现的是 auto——f2829e2 合入后这里曾只认 wgc/dxgi，
+            // 一直是红的（HEAD 上复现过）。后端名只要三者其一即算报明了。
+            assert!(
+                msg.contains("auto") || msg.contains("wgc") || msg.contains("dxgi"),
+                "错误信息应报明后端名，实际：{msg}"
+            );
         }
         Err(other) => panic!("Linux 上应返回 CaptureUnavailable，实际：{other}"),
         Ok(_) => panic!("Linux 上应返回 CaptureUnavailable，实际却打开了捕获器"),

@@ -23,7 +23,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let models = &args[2];
     let out = &args[3];
 
-    let mut cap = open_capturer("wgc", hwnd)?;
+    // 与引擎同口径（`BotEngine::open_capturer`）：无窗口句柄时 WGC 必失败，
+    // 走 auto（DXGI 整屏兜底），而不是硬编码 "wgc" 直接报错。
+    let backend = if hwnd == 0 { "auto" } else { "wgc" };
+    let mut cap = open_capturer(backend, hwnd)?;
     println!("[1] 捕获后端 = {}", cap.backend_name());
 
     let mut frame = None;

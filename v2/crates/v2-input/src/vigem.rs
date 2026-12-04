@@ -180,6 +180,8 @@ pub struct VigemPad {
     dll: isize,
     /// 手柄在系统中的序号（0–3），-1 表示尚未取得（与 C# `UserIndex` 一致）。
     user_index: i32,
+    /// 最近一次提交失败的文本（去重日志用：同一错误只打一次，见 `PadSink`）。
+    last_submit_error: Option<String>,
 }
 
 // 原始指针只在拥有它的线程上经 `&mut self` 访问（提交串行化由 `&mut` 保证）；
@@ -255,6 +257,7 @@ impl VigemPad {
             funcs: None,
             dll,
             user_index: -1,
+            last_submit_error: None,
         };
         let client = unsafe { (funcs.alloc)() };
         if client.is_null() {
@@ -401,6 +404,28 @@ impl VigemPad {
 impl Drop for VigemPad {
     fn drop(&mut self) {
         self.teardown();
+    }
+}
+
+impl crate::pad::PadSink for VigemPad {
+    /// 直连提交：失败不返回（引擎侧不因单次提交失败丢整拍，与代理侧同口径），
+    /// 但同一错误文本只打一次 `eprintln`，避免每 200ms 一拍刷屏。
+    fn publish(&mut self, state: &PadState) {
+        if let Err(e) = self.submit(state) {
+            let text = e.to_string();
+            if self.last_submit_error.as_deref() != Some(text.as_str()) {
+                self.last_submit_error = Some(text.clone());
+                eprintln!("[v2-input] ViGEm 提交失败（{text}），本次按键未送达");
+            }
+        }
+    }
+
+    /// ViGEm 没有心跳概念：连接由驱动维持，不需要周期性写动作。
+    fn heartbeat(&mut self, _now_ms: u64) {}
+
+    /// 全松手：发一次中性状态，不用断开（断开由宿主在循环结束时调 `disconnect`）。
+    fn panic_release(&mut self) {
+        let _ = self.submit(&PadState::neutral());
     }
 }
 

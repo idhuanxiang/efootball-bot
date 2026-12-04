@@ -16,12 +16,10 @@ mod tools;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bot_host::BotHost;
-
-#[cfg(target_os = "windows")]
 use tauri::Manager;
 
 /// M0 IPC smoke test: returns `pong` plus the server-side unix timestamp.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn ping() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -51,6 +49,16 @@ fn main() {
     let result = tauri::Builder::default()
         .manage(BotHost::new())
         .setup(|app| {
+            // B2 事件流：把 AppHandle 交给宿主，日志进环的同时发 `bot-event`。
+            // G10-③：启动时恢复上次崩溃留下的真实手柄禁用记录。
+            let host = app.state::<BotHost>();
+            host.set_app_handle(app.handle().clone());
+            host.restore_pending_pads();
+            // (3)：onnxruntime.dll 路径在第一次建 ort 会话之前定好；
+            // 工作循环开头还会再调一次（幂等），这里先定是给将来其它
+            // 可能建 Vision 的命令留的（目前只有工作循环建 Vision）。
+            #[cfg(target_os = "windows")]
+            let _ = bot_host::setup_ort_dylib();
             #[cfg(target_os = "windows")]
             if let Some(window) = app.get_webview_window("main") {
                 apply_windows_vibrancy(&window);

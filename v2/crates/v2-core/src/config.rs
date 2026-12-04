@@ -408,6 +408,9 @@ impl Default for YoloConfig {
 }
 
 /// OCR 性能档（P0-9），对应 C# `OcrPerfConfig`。默认值 = 全关 = 历史行为。
+/// `prefer_int8` 是 v2-only 字段（C# 没有对应配置项；C# 的
+/// `RapidV6OcrBackend(preferInt8 = true)` 默认就是 true）：优先加载
+/// `models/v6/int8/` 下的 int8 量化模型（CPU 约 2–4x），缺失自动回退 fp32。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct OcrPerfConfig {
@@ -415,6 +418,8 @@ pub struct OcrPerfConfig {
     pub det_limit_side_length: i32,
     /// 难读文本行级重读（碎词行裁切放大重识别）：更准但更慢，默认关。
     pub line_reread: bool,
+    /// 优先加载 int8 量化 OCR 模型（默认 true，与 C# 默认一致）。
+    pub prefer_int8: bool,
     /// 未知字段，往返保留。
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -425,6 +430,7 @@ impl Default for OcrPerfConfig {
         Self {
             det_limit_side_length: 0,
             line_reread: false,
+            prefer_int8: true,
             extra: Map::new(),
         }
     }
@@ -432,10 +438,11 @@ impl Default for OcrPerfConfig {
 
 impl OcrPerfConfig {
     /// 是否有任何非默认项（UI 回显用；不落盘）。
-    /// 对应 C# `[JsonIgnore] AnyEnabled`。
+    /// 对应 C# `[JsonIgnore] AnyEnabled`（C# 侧无 `PreferInt8` 字段，
+    /// 这里把它关掉也算一项非默认，便于设置页标出“已修改”）。
     #[must_use]
     pub fn any_enabled(&self) -> bool {
-        self.det_limit_side_length > 0 || self.line_reread
+        self.det_limit_side_length > 0 || self.line_reread || !self.prefer_int8
     }
 }
 
@@ -2234,11 +2241,24 @@ mod tests {
     #[test]
     fn ocr_perf_any_enabled() {
         assert!(!OcrPerfConfig::default().any_enabled());
+        assert!(OcrPerfConfig::default().prefer_int8);
         let p = OcrPerfConfig {
             line_reread: true,
             ..OcrPerfConfig::default()
         };
         assert!(p.any_enabled());
+        // int8 关掉也算一项非默认（设置页“仅显示已修改”要能看到它）。
+        let p = OcrPerfConfig {
+            prefer_int8: false,
+            ..OcrPerfConfig::default()
+        };
+        assert!(p.any_enabled());
+        // 旧配置文件里没有 PreferInt8 时按默认 true 补（与 C# 默认一致），
+        // 显式 false 写盘再读回不变。
+        let cfg = AppConfig::from_json(r#"{"OcrPerf": {"DetLimitSideLength": 0}}"#).unwrap();
+        assert!(cfg.ocr_perf.prefer_int8);
+        let cfg = AppConfig::from_json(r#"{"OcrPerf": {"PreferInt8": false}}"#).unwrap();
+        assert!(!cfg.ocr_perf.prefer_int8);
     }
 
     #[test]

@@ -416,7 +416,7 @@ pub struct FastGithubResult {
 }
 
 /// 测速 + 写 hosts（`fastgithub_apply`）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn fastgithub_apply() -> Result<FastGithubResult, String> {
     let (count, notes) = apply()?;
     Ok(FastGithubResult {
@@ -427,7 +427,7 @@ pub fn fastgithub_apply() -> Result<FastGithubResult, String> {
 }
 
 /// 校验修复（`fastgithub_verify`）：逐个关键域名真实验收，失效的换 IP 或摘掉。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn fastgithub_verify() -> Result<FastGithubResult, String> {
     let (count, notes) = verify_and_repair()?;
     Ok(FastGithubResult {
@@ -438,13 +438,13 @@ pub fn fastgithub_verify() -> Result<FastGithubResult, String> {
 }
 
 /// 还原 hosts（`fastgithub_restore`）：清除标记段并刷新 DNS。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn fastgithub_restore() -> Result<String, String> {
     restore()
 }
 
 /// 当前标记段（`fastgithub_status`）：域名→IP 的 map。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn fastgithub_status() -> HashMap<String, String> {
     status()
 }

@@ -56,10 +56,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use v2_core::{AppConfig, DailyStatsStore};
 use v2_input::pad::buttons;
-use v2_input::{HotkeyState, MainPressOutcome, PadState, PadWriter};
+use v2_input::{HotkeyState, MainPressOutcome, PadSink, PadState};
 use v2_vision::{
-    open_capturer, resolve_ep, Capturer, Ep, Frame, Vision, VisionOptions, YOLO_DEFAULT_IOU_THRESH,
-    YOLO_DEFAULT_SCORE_THRESH,
+    open_capturer, open_capturer_with_data_dir, resolve_ep, Capturer, Ep, Frame, Vision,
+    VisionOptions, YOLO_DEFAULT_IOU_THRESH, YOLO_DEFAULT_SCORE_THRESH,
 };
 
 use crate::human_pacer::HumanPacer;
@@ -1159,7 +1159,7 @@ impl BotEngine {
     /// 防残留半按（B12：停机路径 `tick` 返 `Nothing` 时同样走这里）。
     /// 长等待都可被 [`BotEngine::set_stop_flag`] 的信号中断，中断时先发
     /// 中性状态再返回，不留半按。
-    pub fn execute(&mut self, action: BotAction, pad: &mut PadWriter) {
+    pub fn execute(&mut self, action: BotAction, pad: &mut dyn PadSink) {
         // G19：DryRun 拦截全部手柄输出并记日志，同时跳过活性探针计数。
         if self.cfg.dry_run {
             eprintln!("[DryRun] 本应按 {action:?}");
@@ -1230,7 +1230,7 @@ impl BotEngine {
 
     /// 200ms 节拍心跳：刷新共享内存里的心跳时间戳（调用方每轮都应调，
     /// 即使本轮无按键——代理侧按心跳判写者存活）。
-    pub fn heartbeat(&mut self, pad: &mut PadWriter) {
+    pub fn heartbeat(&mut self, pad: &mut dyn PadSink) {
         let _ = self;
         pad.heartbeat(now_ms());
     }
@@ -1240,23 +1240,54 @@ impl BotEngine {
     /// 按配置的捕获后端打开捕获器。Linux 上返回
     /// [`EngineError::CaptureUnavailable`]（DXGI/WGC 是 Windows API）。
     ///
+    /// 后端映射（W3-B(a)：f2829e2 的降级逻辑已收窄，不再“WGC + hwnd=0 以外
+    /// 一律 DXGI”）：
+    /// - `Wgc` + 真实窗口句柄 → `"wgc"`（窗口级捕获，宿主现已传真实 hwnd）；
+    /// - `Wgc` + `hwnd = 0`（游戏未启动、无窗口可定位）→ `"auto"`，
+    ///   auto 链在无句柄时即 DXGI 整屏兜底；
+    /// - `Dxgi` → `"dxgi"`；未知数值 → `"auto"`（探测链兜底，不硬编码某后端）。
+    ///
     /// # Errors
     /// - 捕获后端不受支持（Linux 上恒错）时返回 `CaptureUnavailable`。
     pub fn open_capturer(&self, hwnd: isize) -> Result<Box<dyn Capturer>, EngineError> {
-        // 配置默认是 WGC（与 C# 同默认），但 v2 还没有窗口定位，调用方传的是
-        // `hwnd = 0`（整屏）。WGC 必须要窗口句柄，`hwnd = 0` 必然报错——
-        // 这里把「WGC + 无窗口」降级成 auto（无句柄时 auto 即 DXGI 整屏），
-        // 否则默认配置一启动就掉进降级循环，挂机根本跑不起来。
-        let backend = match (self.cfg.capture_mode.as_i32() == 1, hwnd) {
-            (true, 0) => "auto",
-            (true, _) => "wgc",
-            (false, _) => "dxgi",
-        };
+        let backend = self.capture_backend_name(hwnd);
         open_capturer(backend, hwnd).map_err(|e| {
             EngineError::CaptureUnavailable(format!(
                 "捕获后端 {backend} 打开失败（{e}）；DXGI/WGC 仅支持 Windows"
             ))
         })
+    }
+
+    /// 同 [`BotEngine::open_capturer`]，但 auto 链的偏好文件
+    ///（`capture-backend.json`）读写落在这个 `data_dir` 下（宿主侧传
+    /// `BotHost::data_dir()`；G09-③）。不用它时偏好文件走 exe 旁默认
+    /// `data\\`，与宿主解析出的数据目录（可能已兜底到 `%APPDATA%`）不一致，
+    /// GDI 偏好判定会在两处目录各写一份、互相看不见。
+    ///
+    /// # Errors
+    /// - 同 [`BotEngine::open_capturer`]。
+    pub fn open_capturer_with_data_dir(
+        &self,
+        hwnd: isize,
+        data_dir: &std::path::Path,
+    ) -> Result<Box<dyn Capturer>, EngineError> {
+        let backend = self.capture_backend_name(hwnd);
+        open_capturer_with_data_dir(backend, hwnd, data_dir.to_path_buf()).map_err(|e| {
+            EngineError::CaptureUnavailable(format!(
+                "捕获后端 {backend} 打开失败（{e}）；DXGI/WGC 仅支持 Windows"
+            ))
+        })
+    }
+
+    /// 配置 + 窗口句柄 → `v2-vision` 的后端名（见 [`BotEngine::open_capturer`]）。
+    fn capture_backend_name(&self, hwnd: isize) -> &'static str {
+        use v2_core::config::CaptureMode;
+        match self.cfg.capture_mode {
+            CaptureMode::Wgc if hwnd != 0 => "wgc",
+            CaptureMode::Wgc => "auto",
+            CaptureMode::Dxgi => "dxgi",
+            CaptureMode::Unknown(_) => "auto",
+        }
     }
 
     /// 从模型目录装配视觉管线（YOLO + PP-OCR），用默认视觉选项
@@ -1388,7 +1419,7 @@ impl BotEngine {
         &mut self,
         capturer: &mut dyn Capturer,
         vision: &mut Vision,
-        pad: &mut PadWriter,
+        pad: &mut dyn PadSink,
     ) -> Result<BotAction, EngineError> {
         // G13：作息调度门控（非活跃时中性状态 + 慢轮询 2500ms）。
         if !self.scheduler.should_run_now() {
@@ -1434,7 +1465,7 @@ impl BotEngine {
         &mut self,
         capturer: &mut dyn Capturer,
         vision: &mut Vision,
-        pad: &mut PadWriter,
+        pad: &mut dyn PadSink,
     ) -> Result<BotAction, EngineError> {
         let t_cap = Instant::now();
         let frame = capturer.next_frame(CAPTURE_TIMEOUT_MS)?;

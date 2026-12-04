@@ -599,7 +599,7 @@ fn is_own_proxy_dll(path: &Path) -> bool {
 /// 就绪检查（`get_readiness`）。
 /// Windows 上做真实检测；Linux 上做不到的项返回 false，并在 note 中注明
 /// “当前平台不支持检测”，不返回编造的 true。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn get_readiness(host: State<'_, BotHost>) -> Readiness {
     readiness_inner(&host)
 }
@@ -731,7 +731,7 @@ pub(crate) fn try_launch_game(cfg: &AppConfig) -> Result<String, String> {
 /// 启动游戏（`launch_game`）：优先 Steam 正规链路
 /// `steam://rungameid/1665460`（不依赖安装位置），Steam 不在时回退 exe 直启；
 /// 两条路都走不通时返回 Err。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn launch_game(host: State<'_, BotHost>) -> Result<OkMessage, String> {
     let cfg = host.load_config();
     match try_launch_game(&cfg) {
@@ -742,7 +742,7 @@ pub fn launch_game(host: State<'_, BotHost>) -> Result<OkMessage, String> {
 
 /// 打开游戏设置工具（`open_game_settings`）：配置里记的 Settings.exe
 /// 优先，否则在游戏目录附近找；找不到返回 Err。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn open_game_settings(host: State<'_, BotHost>) -> Result<OkMessage, String> {
     #[cfg(not(target_os = "windows"))]
     {
@@ -768,7 +768,7 @@ pub fn open_game_settings(host: State<'_, BotHost>) -> Result<OkMessage, String>
 }
 
 /// 打开游戏目录（`open_game_dir`）：定位不到游戏时返回 Err。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn open_game_dir(host: State<'_, BotHost>) -> Result<OkMessage, String> {
     let Some(exe) = locate_game_exe(&host) else {
         return Err("未定位到游戏本体（eFootball.exe），打不开游戏目录".to_string());
@@ -783,7 +783,7 @@ pub fn open_game_dir(host: State<'_, BotHost>) -> Result<OkMessage, String> {
 
 /// G36：赛前设置流程（C# `PreMatchTool.ExecuteAsync` 同款三动作）：
 /// `launch_game`（拉起游戏）/ `open_settings`（打开设置工具）/ `open_game_dir`（打开游戏目录）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn prematch(host: State<'_, BotHost>, action: String) -> Result<OkMessage, String> {
     match action.as_str() {
         "launch_game" => launch_game(host),
@@ -796,7 +796,7 @@ pub fn prematch(host: State<'_, BotHost>, action: String) -> Result<OkMessage, S
 }
 /// 定位游戏路径（`detect_game_path`）：注册表/Steam 库/默认路径扫描
 ///（Windows）；Linux 返回 `found=false`。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn detect_game_path(host: State<'_, BotHost>) -> GamePath {
     match locate_game_exe(&host) {
         Some(exe) => GamePath {
@@ -818,7 +818,7 @@ pub fn detect_game_path(host: State<'_, BotHost>) -> GamePath {
 
 /// 通用打开文件/文件夹（`open_path`）：`reveal=true` 时在文件管理器中
 /// 定位文件（Windows 用 `explorer /select,`；Linux 退到打开父目录）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn open_path(path: String, reveal: bool) -> Result<OkMessage, String> {
     let p = PathBuf::from(&path);
     if !p.exists() {
@@ -851,7 +851,7 @@ pub fn open_path(path: String, reveal: bool) -> Result<OkMessage, String> {
 }
 
 /// 通用打开链接（`open_url`）：只接受 http(s)，其他 scheme 一律拒绝。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn open_url(url: String) -> Result<OkMessage, String> {
     let lower = url.trim().to_lowercase();
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {
@@ -900,7 +900,7 @@ pub(crate) fn find_game_window() -> Option<windows::Win32::Foundation::HWND> {
 /// 找回被停靠移出屏幕的游戏窗口（`rescue_game_window`，Windows-only）：
 /// 窗口矩形完全落在虚拟屏幕外时，把它移回 (100, 100)；已在屏幕内时不做
 /// 任何事；找不到窗口返回 Err。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn rescue_game_window() -> Result<OkMessage, String> {
     #[cfg(not(target_os = "windows"))]
     {
@@ -953,7 +953,7 @@ pub fn rescue_game_window() -> Result<OkMessage, String> {
 /// 把游戏窗口切无边框窗口化（`fix_fullscreen`，Windows-only）：
 /// 去掉标题栏/边框样式并把窗口铺到主显示器工作区（留任务栏）。
 /// 找不到窗口返回 Err。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn fix_fullscreen() -> Result<OkMessage, String> {
     #[cfg(not(target_os = "windows"))]
     {
@@ -1096,7 +1096,7 @@ fn pick_v2_release(
 /// v2 线尚无发布时返回 `available=false` + `latest_version=""` + notes 明说
 /// “v2 线暂无发布”，而不是冒充“已是最新”。
 /// 网络/解析失败时返回 Err，不返回 `available=false` 冒充“已是最新”。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn check_update(host: State<'_, BotHost>) -> Result<UpdateInfo, String> {
     let cfg = host.load_config();
     let current = current_version();
@@ -1170,9 +1170,17 @@ pub fn check_update(host: State<'_, BotHost>) -> Result<UpdateInfo, String> {
 /// OCR 文件缺失 → R2 `{base}/models/ppocr-v6.zip` → GitHub 同版本 Release 资产；
 /// 先解到临时目录校验再覆盖写入 models 目录。
 /// YOLO 模型是训练产物、不走更新通道：缺失时只报说明（从仓库 `models/` 复制）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn ensure_model_pack(host: State<'_, BotHost>) -> Result<OkMessage, String> {
     let cfg = host.load_config();
+    // 与工作循环同一套解析（exe 旁 / resources / 开发布局依次找）；
+    // 旧版只认 `data_dir` 同级 `models`，数据目录兜底到 `%APPDATA%` 后
+    // 会指到一个根本不存在的模型目录，误报缺模型。
+    // Linux 上没有 `resolve_models_dir`（Windows-only），保留旧口径。
+    #[cfg(target_os = "windows")]
+    let models_dir =
+        crate::bot_host::resolve_models_dir(&cfg.vision_sidecar.models_dir, host.data_dir());
+    #[cfg(not(target_os = "windows"))]
     let models_dir = if cfg.vision_sidecar.models_dir.trim().is_empty() {
         host.data_dir()
             .parent()
@@ -1348,7 +1356,7 @@ fn extract_zip(zip: &Path, dir: &Path) -> Result<(), String> {
 /// 形式打包（`tauri.conf.json` 的 `bundle.resources`，相对 src-tauri 为
 /// `../../CHANGELOG.md`），运行时从 `resource_dir` 读；读不到时返回 Err。
 /// `version` 为空时取最新一节；`versions` 为全部解析到的版本号。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn get_changelog(app: AppHandle, version: Option<String>) -> Result<Changelog, String> {
     let candidates: Vec<PathBuf> = {
         let mut v = Vec::new();
@@ -1405,7 +1413,7 @@ pub fn get_changelog(app: AppHandle, version: Option<String>) -> Result<Changelo
 // ---------------------------------------------------------------------------
 
 /// 手柄后端状态（`pad_backend_status`）：当前后端、代理 DLL 是否已投放、路径。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn pad_backend_status(host: State<'_, BotHost>) -> PadBackendStatus {
     let cfg = host.load_config();
     use v2_core::config::PadBackendKind;
@@ -1444,7 +1452,7 @@ pub fn pad_backend_status(host: State<'_, BotHost>) -> PadBackendStatus {
 /// 目标目录：`game_dir`（须含 eFootball.exe 的 Binaries\Win64，或游戏根
 /// 目录，自动向下找）或自动定位；原有非代理 DLL 先备份为 `.bak`，
 /// 并写 `xinput_proxy.ini`（与 C# `DeployProxyTo` 同款）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn proxy_install(
     host: State<'_, BotHost>,
     game_dir: Option<String>,
@@ -1531,7 +1539,7 @@ dir = dir.display()
 /// 撤回 xinput 代理 DLL（`proxy_remove`）：删代理 DLL + ini + 日志；
 /// 只有非本程序代理的原始 `.bak` 才还原（与 C# `BtnProxyRemove_Click` 同款）。
 /// 目录里本来就没有代理时返回 ok=false 说明，不报错。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn proxy_remove(host: State<'_, BotHost>) -> Result<OkMessage, String> {
     #[cfg(not(target_os = "windows"))]
     {
@@ -1577,7 +1585,7 @@ pub fn proxy_remove(host: State<'_, BotHost>) -> Result<OkMessage, String> {
 
 /// 选目录（`pick_dir`）：未接入 Tauri dialog 插件，后端命令无法弹出
 /// 系统选目录框——返回 Err，UI 改用手动输入路径（见报告）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn pick_dir() -> Result<PickDir, String> {
     Err("未接入 dialog 插件，无法弹出系统选目录框：请手动输入路径".to_string())
 }
@@ -1585,7 +1593,7 @@ pub fn pick_dir() -> Result<PickDir, String> {
 /// 向 Webhook URL 发一条测试通知（`notify_test`）：带草稿值测，不脏写配置；
 /// 走 `notifier::send_now` 与正式通知同一发送路径（C# 口径：URL 占位符 GET /
 /// 企微特殊格式 / 其余 POST JSON），超时 8s；失败返回 Err。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn notify_test(webhook_url: String, instance_name: String) -> Result<OkMessage, String> {
     let url = webhook_url.trim().to_string();
     if url.is_empty() {
@@ -1683,7 +1691,7 @@ fn env_info() -> String {
 
 /// 手动停止并生成反馈包（`manual_stop_report`）：截图 + 停止 + 生成包合一。
 /// G30：截图从帧环取最新帧（挂机未启动 / 尚未收到帧时 `shot_path` 为空并注明）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn manual_stop_report(
     host: State<'_, BotHost>,
     note: Option<String>,
@@ -1735,7 +1743,7 @@ pub fn manual_stop_report(
 /// 生成诊断包（`generate_diag_report`）：日志 + 环境 + 崩溃记录 zip。
 /// 配置里的 Webhook URL 会打码（不把带 token 的 URL 写进诊断包）。
 /// G30：有最新帧时附 `screenshot.png`。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn generate_diag_report(
     host: State<'_, BotHost>,
     note: Option<String>,
@@ -1815,7 +1823,7 @@ pub fn generate_diag_report(
 }
 
 /// 日志目录里的文件清单（`list_log_files`）：目录不存在返回空数组，不报错。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn list_log_files(host: State<'_, BotHost>) -> Vec<LogFileEntry> {
     let logs_dir = host.logs_dir();
     let Ok(entries) = fs::read_dir(&logs_dir) else {
@@ -1870,7 +1878,7 @@ fn resolve_log_path(host: &BotHost, path: &str) -> Result<PathBuf, String> {
 }
 
 /// 读日志文件（`read_log_file`）：只读最后 `limit` 行（默认 200，上限 1000）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn read_log_file(
     host: State<'_, BotHost>,
     path: String,
@@ -1889,7 +1897,7 @@ pub fn read_log_file(
 
 /// 删除日志文件（`delete_log_file`）：目录穿越拒绝；当前正在写入的日志
 /// 文件（G31 文件日志的当前段，`file_log::current_path()`）不可删。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn delete_log_file(host: State<'_, BotHost>, path: String) -> Result<OkMessage, String> {
     let canon = resolve_log_path(&host, &path)?;
     if let Some(current) = crate::file_log::current_path() {
@@ -1917,14 +1925,14 @@ pub fn delete_log_file(host: State<'_, BotHost>, path: String) -> Result<OkMessa
 
 /// 手动采样开始（`manual_sample_start`）：按 `FrameDump.IntervalMs` 把帧环
 /// 里的最新帧存到 `data/captures/<日期>/`。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn manual_sample_start(host: State<'_, BotHost>) -> Result<OkMessage, String> {
     host.manual_sample_start()
         .map(|message| OkMessage { ok: true, message })
 }
 
 /// 手动采样停止（`manual_sample_stop`）：返回今日已存帧数。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn manual_sample_stop(host: State<'_, BotHost>) -> Result<OkMessage, String> {
     host.manual_sample_stop()
         .map(|message| OkMessage { ok: true, message })

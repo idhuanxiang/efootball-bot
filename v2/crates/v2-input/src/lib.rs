@@ -31,7 +31,9 @@ pub use hotkey::{
     HotkeyAction, HotkeyConfig, HotkeyOutcome, HotkeyState, MainPressOutcome,
 };
 pub use pad::buttons;
-pub use pad::{PadReader, PadSharedV1, PadState, PadWriter};
+pub use pad::{PadReader, PadSharedV1, PadSink, PadState, PadWriter};
+#[cfg(target_os = "windows")]
+pub use pad_probe::witness_with_pad;
 pub use pad_probe::{
     describe_slot, describe_witness, is_slot_occupied, is_virtual_pad_in_slot0,
     should_exit_hide_wait, should_retry_empty_slot0, try_read_slot, wait_slot0_free, witness,
