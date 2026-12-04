@@ -22,6 +22,7 @@ pub mod probes;
 pub mod scenario;
 pub mod scheduler;
 pub mod swap_controller;
+pub mod teaching;
 pub mod title_grace;
 
 pub use action::BotAction;

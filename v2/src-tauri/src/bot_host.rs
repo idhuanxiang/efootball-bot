@@ -3723,6 +3723,10 @@ fn worker_loop_windows(deps: LoopDeps) {
         proxy_rebuild_pending_verdict: false,
         hide_physical,
     };
+    // G-教学：轨迹落 `data/traces/`（C# `data\traces\` 同款）。
+    if let Some(e) = lock(&engine).as_mut() {
+        e.set_teaching_data_dir(&data_dir.join("traces"));
+    }
     // N15：pad 的所有权在工作循环内——无论正常停机、panic 捕获后
     // 还是 stop 超时后线程自行退出，循环结束时都调 `panic_release()`
     //（代理：拉 PANIC 总闸 + 发布一次中性状态；ViGEm：发一次中性状态），
@@ -3736,6 +3740,10 @@ fn worker_loop_windows(deps: LoopDeps) {
         &mut vision,
         &mut pad,
     );
+    // G-教学：循环结束落盘脏轨迹（C# BotEngine 停机时 Flush 同款）。
+    if let Some(e) = lock(&engine).as_mut() {
+        e.flush_teaching();
+    }
     pad.panic_release();
     // G10-③：循环结束就恢复真实手柄（`WorkerPad::Vigem` 的 `Drop` 随后断开
     // 虚拟手柄；`BotHost::stop` 里还会再调一次恢复，是幂等的）。
@@ -4039,6 +4047,18 @@ fn rebuild_pad(pad: &mut WorkerPad, hide_physical: bool, data_dir: &Path) -> Pad
     }
 }
 
+/// G-教学：游戏窗口是否前台（教学录制门：C# 只在游戏窗口前台时录制；
+/// `hwnd == 0` = 未定位到游戏窗口，算非前台）。
+#[cfg(target_os = "windows")]
+fn is_game_foreground(hwnd: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    if hwnd == 0 {
+        return false;
+    }
+    let fg = unsafe { GetForegroundWindow() };
+    fg.0 as isize == hwnd
+}
+
 /// G32：每拍的手柄提交失败处理（C# 提交失败分支 `:929` 的宿主侧）。
 ///
 /// 信号源：ViGEm 每拍取走的提交失败计数（已折叠成一拍一次事件）；
@@ -4261,6 +4281,8 @@ fn worker_loop_windows_tick(
             let (action_desc, error_desc, outcome, stopped, counters, park_restore, dump) = {
                 let mut guard = lock(engine);
                 let e = guard.as_mut()?;
+                // G-教学：每拍同步游戏窗口是否前台（录制门）。
+                e.set_teaching_foreground(is_game_foreground(tick.hwnd));
                 let (action_desc, error_desc) = match e.run_step(&mut tick.capturer, vision, pad) {
                     Ok(action) => (Some(format!("{action:?}")), None),
                     Err(err) => (None, Some(err.to_string())),

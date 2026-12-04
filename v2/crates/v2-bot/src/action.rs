@@ -32,6 +32,12 @@ pub enum BotAction {
     PressY,
     /// 按 Start。
     Start,
+    /// 按左肩键 LB（教学复现用；C# `PadButton.LB`）。
+    PressLb,
+    /// 按右肩键 RB（教学复现用）。
+    PressRb,
+    /// 扣右扳机 RT（教学复现用；`PadState.right_trigger = 255`）。
+    PressRt,
     /// 空等指定毫秒（不按键）。对应 C# 的 `Wait(ms)`。
     Wait(u64),
     /// 比赛内空闲轻点（保持 `MatchIdleTap` 节奏，不乱按 A）。

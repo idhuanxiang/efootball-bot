@@ -70,6 +70,7 @@ use crate::pad_rebuild::{PadRebuildAction, PadRebuildTracker};
 use crate::popup_brain::{PopupBrain, ReconnectVerdict, ReconnectWatch};
 use crate::probes::{compute_screen_probes, find_focused_slot};
 use crate::scheduler::SessionScheduler;
+use crate::teaching::TeachingController;
 use crate::title_grace::TitleGrace;
 use crate::{BotAction, Observation, Scenario, Word};
 
@@ -279,6 +280,8 @@ pub struct BotEngine {
     last_fulltime_at: Option<Instant>,
     /// 上次见到 LeaguePage 的时刻（TitleGrace 3 分钟流程记忆用）。
     last_league_at: Option<Instant>,
+    /// 教学控制器（G-教学：录制/复现；默认 Off，见 `teaching.rs`）。
+    teaching: TeachingController,
 }
 
 impl BotEngine {
@@ -290,6 +293,10 @@ impl BotEngine {
         let mut match_brain = MatchBrain::new();
         // G38：引擎分类处读 `config.yolo.classify_score` 替代硬编码 MIN_SCORE。
         match_brain.set_min_score(classify_score as f32);
+        // G-教学：控制器随引擎构造，配置在 `apply_config` 里同步一次
+        //（默认 Off，不读盘、不轮询）。
+        let mut teaching = TeachingController::new(classify_score as f32);
+        teaching.apply_config(&cfg.learning);
         Self {
             cfg,
             match_brain,
@@ -344,6 +351,7 @@ impl BotEngine {
             perf_trace_sink: None,
             last_fulltime_at: None,
             last_league_at: None,
+            teaching,
         }
     }
 
@@ -634,6 +642,22 @@ impl BotEngine {
         self.pad_rebuild.fail_streak()
     }
 
+    /// G-教学：设置轨迹目录（宿主传 `data_dir/traces`；未设置时
+    /// 录制/复现不可用，控制器记日志并回 Off）。
+    pub fn set_teaching_data_dir(&mut self, dir: &Path) {
+        self.teaching.set_data_dir(dir);
+    }
+
+    /// G-教学：脏轨迹落盘（宿主在工作循环结束时调；C# 停机时 `Flush` 同款）。
+    pub fn flush_teaching(&mut self) {
+        self.teaching.flush();
+    }
+
+    /// G-教学：设置游戏窗口是否前台（宿主每拍同步；非前台时不录新键）。
+    pub fn set_teaching_foreground(&mut self, foreground: bool) {
+        self.teaching.set_game_foreground(foreground);
+    }
+
     /// 当前组别（G23：从当前场景回填；无则空串，不编造）。
     #[must_use]
     pub fn division(&self) -> String {
@@ -701,8 +725,9 @@ impl BotEngine {
     ///
     /// 热更新：Timing 全段、Schedule（原地换，不 new——否则当日累计/
     /// 休息日/短暂离开排程清零）、Notify、PostMatchActivity、
-    /// MyLeague/AiLadder/Weekly、Learning.CollectSuspicious/ThrottleSeconds、
-    /// YOLO `classify_score`（G38）。
+    /// MyLeague/AiLadder/Weekly、Learning.CollectSuspicious/ThrottleSeconds/
+    /// Teaching*（G-教学：模式/阈值/轨迹名即时生效，Replay 读盘）、
+    /// YOLO `classify_score`（G38，教学签名阈值随之同步）。
     /// 下次重启生效（进 `needs_restart`）：DryRun 变更、手柄后端、
     /// 捕获后端、OCR 引擎、热键。
     pub fn apply_hot_config(&mut self, cfg: &AppConfig) -> HotApplyReport {
@@ -733,9 +758,18 @@ impl BotEngine {
         report.applied.push("weekly".to_string());
         self.cfg.learning.collect_suspicious = cfg.learning.collect_suspicious;
         self.cfg.learning.throttle_seconds = cfg.learning.throttle_seconds;
+        // G-教学：教学配置热更新（模式切换时读盘/开新轨迹，见
+        // `TeachingController::apply_config`）。
+        self.teaching.apply_config(&cfg.learning);
+        self.cfg.learning.teaching_enabled = cfg.learning.teaching_enabled;
+        self.cfg.learning.teaching_mode = cfg.learning.teaching_mode.clone();
+        self.cfg.learning.teaching_trace_name = cfg.learning.teaching_trace_name.clone();
+        self.cfg.learning.teaching_similarity = cfg.learning.teaching_similarity;
+        self.cfg.learning.teaching_max_misses = cfg.learning.teaching_max_misses;
         report.applied.push("learning".to_string());
         self.match_brain
             .set_min_score(cfg.yolo.classify_score as f32);
+        self.teaching.set_min_score(cfg.yolo.classify_score as f32);
         self.cfg.yolo = cfg.yolo.clone();
         report.applied.push("yolo.classify_score".to_string());
         // 不热更新的段：值保持旧的，标 needs_restart。
@@ -771,13 +805,17 @@ impl BotEngine {
     /// 不改 `tick` / `run_step` 的既有派发顺序。
     #[must_use]
     pub fn poll_side_channels(&mut self) -> SideChannelOutcome {
-        let mut out = SideChannelOutcome::default();
+        // G-教学：教学日志先读（无活跃场景时也排出，不随 early return 丢）。
+        let mut out = SideChannelOutcome {
+            logs: self.teaching.take_pending_logs(),
+            ..Default::default()
+        };
         let Some(i) = self.active else {
             return out;
         };
         // 信号一次性读出来（take_* 会消费），再应用，避免借用冲突。
         // 日志与满级增量先读：接力/停机分支会提前 return，晚读就丢了。
-        out.logs = self.scenarios[i].take_pending_logs();
+        out.logs.extend(self.scenarios[i].take_pending_logs());
         let maxed_delta = self.scenarios[i].take_maxed_delta();
         self.maxed_count = self.maxed_count.saturating_add(maxed_delta);
         let stop = self.scenarios[i].should_stop();
@@ -1083,6 +1121,18 @@ impl BotEngine {
             ReconnectVerdict::None => {}
         }
 
+        // 教学控制器（G-教学，C# `BotEngine.cs:823`）：黑帧与掉线重连等
+        // 引擎级门控之后、场景决策之前；接管返回 `Some` 即跳过场景与
+        // MatchBrain。Record 只在此时轮询物理手柄（slot 0；Linux 恒 `None`）。
+        let pad = if self.teaching.needs_pad_poll() {
+            v2_input::pad_probe::try_read_slot(0)
+        } else {
+            None
+        };
+        if let Some(action) = self.teaching.tick(obs, pad) {
+            return action;
+        }
+
         // ① 弹窗优先，但三类专属页除外（B6）：关键比赛弹窗 / 暂停菜单 /
         // 购买确认由场景/MatchBrain 的专属处理接管——PopupBrain 的单枚 OK
         // 直接 Confirm 会抢掉 MatchBrain 的 Up+Confirm（关键比赛唯一关法）。
@@ -1162,6 +1212,11 @@ impl BotEngine {
                 thumb_rx: i16::MAX,
                 ..PadState::neutral()
             },
+            // 教学复现：RT 是扳机不是按键，单独映射（与 RsFlick 同款外层分支）。
+            BotAction::PressRt => PadState {
+                right_trigger: u8::MAX,
+                ..PadState::neutral()
+            },
             _ => {
                 let button = match action {
                     BotAction::Confirm => buttons::A,
@@ -1173,6 +1228,11 @@ impl BotEngine {
                     BotAction::PressX => buttons::X,
                     BotAction::PressY => buttons::Y,
                     BotAction::Start => buttons::START,
+                    BotAction::PressLb => buttons::LEFT_SHOULDER,
+                    BotAction::PressRb => buttons::RIGHT_SHOULDER,
+                    BotAction::PressRt => {
+                        unreachable!("已在上方分支处理")
+                    }
                     BotAction::Wait(_) | BotAction::IdleTap | BotAction::Nothing => 0,
                     BotAction::WaitAfter(_, _)
                     | BotAction::RsFlickLeft
