@@ -1,5 +1,6 @@
 //! 像素探针：C# `ScreenProbe` / `RegionProbe` / `PopupBrain` 像素部分 /
-//! `HubTileLocator` 像素部分的 Rust 移植（纯函数，可离线单测）。
+//! `HubTileLocator` 像素部分 / `MaxLevelSwapBrain` 像素部分（G15②）的
+//! Rust 移植（纯函数，可离线单测）。
 //!
 //! 对照基线：`src/EfootballBot/Core/Bot/Match/ScreenProbe.cs`、
 //! `src/EfootballBot/Core/Vision/RegionProbe.cs`、
@@ -7,7 +8,10 @@
 //! `AccentShare` / `IsDialogPanelOnBlack`）、
 //! `src/EfootballBot/Core/Bot/Match/HubTileLocator.cs`、
 //! `src/EfootballBot/Core/Bot/Match/MatchBrain.Decide.cs:552`
-//!（`SkipBannerHasCheck`）。
+//!（`SkipBannerHasCheck`）、
+//! `src/EfootballBot/Core/Bot/Scenarios/MyLeague/MaxLevelSwapBrain.cs`
+//!（`SwapProbes`：能力点橙圈 / 亮卡 / 蓝勾 / 排序箭头；阈值照搬 C#
+//! 实机标定值，**未在真机帧上标定**）。
 //!
 //! # 口径
 //!
@@ -25,6 +29,54 @@ use v2_vision::{Frame, Word};
 /// 1280×720 基准分辨率（C# `RegionProbe.RefWidth/RefHeight`）。
 pub const REF_WIDTH: f64 = 1280.0;
 pub const REF_HEIGHT: f64 = 720.0;
+
+/// 满级换人巡逻的像素探针（G15②，C# `MaxLevelSwapBrain` 像素部分）。
+///
+/// 对照基线：`src/EfootballBot/Core/Bot/Scenarios/MyLeague/MaxLevelSwapBrain.cs`
+///（`HasAbilityPointBadge` / `FirstBrightCardIndex` / `CardHighlightPixels` /
+/// `BenchColumnCenters` / `IsOverallRatingChecked` / `IsSortArrowUp` /
+/// `DiagSortArrow` / `FrameMeanLuma`）。
+///
+/// # 标定状态
+///
+/// 全部阈值照搬 C# 实机标定值（2026-10-24/25 用户截图），**未在真机帧上
+/// 标定**：C# 逐像素全扫，本模块为省单帧耗时——能力点徽标/蓝勾/箭头三窗
+/// 小（合计约 2 万像素）仍全扫；后备卡格 20 格用 2px 步进、按占比判
+/// （0.021，与 C# 同口径）；整帧均值亮度用 8px 步进粗采样（均值稳定，
+/// 与 C# 每 4 像素采样等价判断 <8 黑帧线）。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SwapProbes {
+    /// 详情页能力点橙圈徽标（`HasAbilityPointBadge`，≥150 橙像素，
+    /// 换算到 1280×720 基准）。
+    pub has_ability_point_badge: bool,
+    /// 能力点橙像素数（换算到 1280×720 基准，诊断用）。
+    pub ability_badge_pixels: i32,
+    /// 第一张未压暗后备卡下标（行优先，0 起；-1 = 网格有效但全暗，
+    /// 等一帧重探；0 = 帧整体太黑，探针不可用）。
+    pub first_bright_card: i32,
+    /// 排序弹窗「整体评价」行已有蓝勾（`IsOverallRatingChecked`）。
+    pub overall_rating_checked: bool,
+    /// 排序箭头方向（`IsSortArrowUp`）：`Some(true)` = 升序↑、
+    /// `Some(false)` = 降序↓、`None` = 读不出（调用方按升序继续并告警）。
+    pub sort_arrow_up: Option<bool>,
+    /// 箭头探针明细（`DiagSortArrow`）：包围盒上半/下半/总亮像素数。
+    pub sort_arrow_diag: (u32, u32, u32),
+}
+
+impl SwapProbes {
+    /// 无像素输入时的默认值（`has_pixels == false` 时整组为此值）。
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            has_ability_point_badge: false,
+            ability_badge_pixels: 0,
+            first_bright_card: 0,
+            overall_rating_checked: false,
+            sort_arrow_up: None,
+            sort_arrow_diag: (0, 0, 0),
+        }
+    }
+}
 
 /// `classify` / `decide` 的像素探针输入。
 ///
@@ -56,6 +108,8 @@ pub struct ScreenProbes {
     pub dark_pitch_share: f32,
     /// 右下蓝像素占比（0..1）。
     pub blue_share: f32,
+    /// 满级换人巡逻探针（G15②；无像素输入时为 `SwapProbes::empty()`）。
+    pub swap: SwapProbes,
 }
 
 /// 弹窗按钮的像素探针（`PopupBrain.PopupButton` 的 luma/accent 部分）。
@@ -468,6 +522,316 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         pitch_share: pitch,
         dark_pitch_share: dark,
         blue_share: blue,
+        swap: compute_swap_probes(frame, words),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 满级换人巡逻探针（G15②，C# `MaxLevelSwapBrain` 像素部分）
+// ---------------------------------------------------------------------------
+
+/// 能力点橙圈徽标阈值（C# `HasAbilityPointBadge`：橙圈 1103 像素、0 点
+/// 0 像素，阈值 150；**未在真机帧上标定**）。
+pub const ABILITY_BADGE_MIN_PIXELS: i32 = 150;
+/// 亮卡高亮占比阈值（C# `FirstBrightCardIndex`：暗卡实测 1.5%、亮卡
+/// 最低 2.7%，阈值 0.021；**未在真机帧上标定**）。
+pub const BRIGHT_CARD_MIN_SHARE: f32 = 0.021;
+/// 排序蓝勾阈值（C# `IsOverallRatingChecked`：亮蓝 ≥15 像素；
+/// **未在真机帧上标定**）。
+pub const OVERALL_RATING_MIN_PIXELS: i32 = 15;
+/// 排序箭头最少亮像素（C# `IsSortArrowUp`：总亮像素 <40 读不出；
+/// **未在真机帧上标定**）。
+pub const SORT_ARROW_MIN_TOTAL: u32 = 40;
+/// 后备卡列心（兜底，C# `BenchColumnsFixed`：实机 2026-10-25 截图
+/// 1280×720 归一化）。
+pub const BENCH_COLUMNS_FIXED: [f64; 5] = [0.174, 0.290, 0.405, 0.520, 0.635];
+/// 后备卡行顶（C# `BenchRowTops`：名字行中心上移 0.085，两帧实测一致）。
+pub const BENCH_ROW_TOPS: [f64; 4] = [0.228, 0.389, 0.550, 0.710];
+
+/// BT.601 亮度（C# `CardHighlightPixels` / `Binarize` 同款权重）。
+#[inline]
+fn luma601(b: u8, g: u8, r: u8) -> i32 {
+    (i32::from(b) * 114 + i32::from(g) * 587 + i32::from(r) * 299) / 1000
+}
+
+/// 能力点橙像素数（详情页数据栏能力点值区，x 0.55–0.66、y 0.395–0.475；
+/// 橙色 r>180 / g 90~200 / b<100 / r−b>120；全扫，换算到基准分辨率）。
+fn ability_badge_pixels(v: &BgraView) -> i32 {
+    let (xa, xb, ya, yb) = v.rect(0.55, 0.66, 0.395, 0.475);
+    let mut n = 0usize;
+    let mut y = ya;
+    while y < yb {
+        let mut x = xa;
+        while x < xb {
+            let (b, g, r) = v.px(x, y);
+            if r > 180 && (90..200).contains(&g) && b < 100 && i32::from(r) - i32::from(b) > 120 {
+                n += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    to_reference(n, v.w as u32, v.h as u32)
+}
+
+/// 卡格列心：第一行球员名字 OCR 词按 x 间隙聚类推导（C#
+/// `BenchColumnCenters`：名字行 y 0.28–0.345、x 0.08–0.68，单字符
+/// 碎片不算，同名多词间隙 <0.030 归一组；不足 3 组返回空，由调用方
+/// 退回固定列）。
+#[must_use]
+pub fn bench_column_centers(words: &[Word]) -> Vec<f64> {
+    let mut xs: Vec<f64> = words
+        .iter()
+        .filter(|w| {
+            let cx = f64::from(w.x + w.w / 2.0);
+            let cy = f64::from(w.y + w.h / 2.0);
+            cy > 0.28
+                && cy < 0.345
+                && cx > 0.08
+                && cx < 0.68
+                && w.text.chars().filter(|c| !c.is_whitespace()).count() >= 2
+        })
+        .map(|w| f64::from(w.x + w.w / 2.0))
+        .collect();
+    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut groups: Vec<(f64, f64)> = Vec::new();
+    for x in xs {
+        if let Some(last) = groups.last_mut() {
+            if x - last.1 < 0.030 {
+                last.1 = x;
+                continue;
+            }
+        }
+        groups.push((x, x));
+    }
+    if groups.len() < 3 {
+        return Vec::new();
+    }
+    groups.iter().map(|g| (g.0 + g.1) / 2.0).collect()
+}
+
+/// 一格卡的高亮像素占比（C# `CardHighlightPixels`：采样窗 x=cx±half、
+/// y=卡顶+0.012 起 0.115 高，亮度 lum≥180；2px 步进、按占比判）。
+fn card_highlight_share(v: &BgraView, row: usize, col: usize, columns: &[f64]) -> f32 {
+    if row >= BENCH_ROW_TOPS.len() || col >= columns.len() {
+        return 0.0;
+    }
+    let mut half = 0.045;
+    if columns.len() >= 2 {
+        let spacing = columns[1] - columns[0];
+        if spacing > 0.0 {
+            half = 0.045f64.min(spacing * 0.42);
+        }
+    }
+    let (xa, xb, ya, yb) = v.rect(
+        columns[col] - half,
+        columns[col] + half,
+        BENCH_ROW_TOPS[row] + 0.012,
+        BENCH_ROW_TOPS[row] + 0.012 + 0.115,
+    );
+    let mut hi = 0u32;
+    let mut samples = 0u32;
+    let mut y = ya;
+    while y < yb {
+        let mut x = xa;
+        while x < xb {
+            let (b, g, r) = v.px(x, y);
+            samples += 1;
+            if luma601(b, g, r) >= 180 {
+                hi += 1;
+            }
+            x += 2;
+        }
+        y += 2;
+    }
+    if samples == 0 {
+        0.0
+    } else {
+        hi as f32 / samples as f32
+    }
+}
+
+/// 整帧平均亮度（C# `FrameMeanLuma`：每 4 像素采样；此处 8px 步进粗采样，
+/// 均值稳定，<8 黑帧线判断不变）。
+fn frame_mean_luma(v: &BgraView) -> f64 {
+    let mut sum: i64 = 0;
+    let mut n: i64 = 0;
+    let mut y = 0;
+    while y < v.h {
+        let mut x = 0;
+        while x < v.w {
+            let (b, g, r) = v.px(x, y);
+            sum += i64::from(luma601(b, g, r));
+            n += 1;
+            x += 8;
+        }
+        y += 8;
+    }
+    if n == 0 {
+        0.0
+    } else {
+        sum as f64 / n as f64
+    }
+}
+
+/// 第一张未压暗卡下标（C# `FirstBrightCardIndex`：行优先；-1 = 网格有效
+/// 但全暗，等一帧重探；0 = 帧整体太黑）。
+#[must_use]
+pub fn first_bright_card(frame: &Frame, words: &[Word]) -> i32 {
+    let Some(v) = BgraView::from_frame(frame) else {
+        return 0;
+    };
+    let cols = bench_column_centers(words);
+    let cols: &[f64] = if cols.len() == 5 {
+        &cols
+    } else {
+        &BENCH_COLUMNS_FIXED
+    };
+    for row in 0..BENCH_ROW_TOPS.len() {
+        for col in 0..cols.len() {
+            if card_highlight_share(&v, row, col, cols) >= BRIGHT_CARD_MIN_SHARE {
+                return (row * cols.len() + col) as i32;
+            }
+        }
+    }
+    if frame_mean_luma(&v) < 8.0 {
+        0
+    } else {
+        -1
+    }
+}
+
+/// 排序弹窗「整体评价」行是否已有蓝勾（C# `IsOverallRatingChecked`：
+/// 行右端 x 0.93–0.985、行中心 ±0.028H，亮蓝 RGB(33,155,243)
+/// b>170 / r<120 / g 90–215，≥15 像素；标签词拆读时退回含「整体」的词，
+/// 限弹窗列 x<0.8）。
+#[must_use]
+pub fn overall_rating_checked(frame: &Frame, words: &[Word]) -> bool {
+    let Some(v) = BgraView::from_frame(frame) else {
+        return false;
+    };
+    let head = words
+        .iter()
+        .find(|w| crate::ocr_norm::normalize_text(&w.text).contains("整体评价"))
+        .or_else(|| {
+            words.iter().find(|w| {
+                crate::ocr_norm::normalize_text(&w.text).contains("整体")
+                    && f64::from(w.x + w.w / 2.0) < 0.8
+            })
+        });
+    let Some(head) = head else {
+        return false;
+    };
+    let yc = f64::from(head.y + head.h / 2.0);
+    let (xa, xb, ya, yb) = v.rect(0.93, 0.985, (yc - 0.028).max(0.0), (yc + 0.028).min(1.0));
+    let mut blue = 0usize;
+    let mut y = ya;
+    while y < yb {
+        let mut x = xa;
+        while x < xb {
+            let (b, g, r) = v.px(x, y);
+            if b > 170 && r < 120 && g > 90 && g < 215 {
+                blue += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    to_reference(blue, v.w as u32, v.h as u32) >= OVERALL_RATING_MIN_PIXELS
+}
+
+/// 排序箭头探针明细（C# `DiagSortArrow`：箭头区 x 0.92–0.98、y 0.04–0.20；
+/// 亮像素 = 任一通道 ≥120；按行统计，行亮像素 ≥2 才计入包围盒；包围盒
+/// 高 <12 行不算方向；返回包围盒上半/下半/总亮像素数）。
+#[must_use]
+pub fn diag_sort_arrow(frame: &Frame) -> (u32, u32, u32) {
+    let Some(v) = BgraView::from_frame(frame) else {
+        return (0, 0, 0);
+    };
+    let (xa, xb, ya, yb) = v.rect(0.92, 0.98, 0.04, 0.20);
+    let rows = yb.saturating_sub(ya);
+    let mut row_lit = vec![0u32; rows];
+    let mut first_row: Option<usize> = None;
+    let mut last_row: Option<usize> = None;
+    for y in ya..yb {
+        let mut lit = 0u32;
+        let mut x = xa;
+        while x < xb {
+            let (b, g, r) = v.px(x, y);
+            if b >= 120 || g >= 120 || r >= 120 {
+                lit += 1;
+            }
+            x += 1;
+        }
+        row_lit[y - ya] = lit;
+        if lit >= 2 {
+            if first_row.is_none() {
+                first_row = Some(y);
+            }
+            last_row = Some(y);
+        }
+    }
+    let total: u32 = row_lit.iter().sum();
+    let (Some(first), Some(last)) = (first_row, last_row) else {
+        return (0, 0, total);
+    };
+    if last - first < 12 {
+        return (0, 0, total);
+    }
+    let mid = (first + last) / 2;
+    let mut top = 0u32;
+    let mut bottom = 0u32;
+    for y in first..=last {
+        if y <= mid {
+            top += row_lit[y - ya];
+        } else {
+            bottom += row_lit[y - ya];
+        }
+    }
+    (top, bottom, top + bottom)
+}
+
+/// 排序箭头方向（C# `IsSortArrowUp`：总亮像素 <40 读不出；上半 ≥ 下半×1.5+3
+/// 为 ↑，下半 ≥ 上半×1.5+3 为 ↓，其余读不出）。总亮像素按基准分辨率
+/// 换算后再比阈值（C# 阈值在 1280×720 下标定）。
+#[must_use]
+pub fn sort_arrow_up(frame: &Frame) -> Option<bool> {
+    let (top, bottom, total) = diag_sort_arrow(frame);
+    arrow_up_from_diag(top, bottom, total, frame.w, frame.h)
+}
+
+/// 由箭头探针明细判方向（`sort_arrow_up` 与 `compute_swap_probes` 共用，
+/// 避免同一帧算两次包围盒）。
+fn arrow_up_from_diag(top: u32, bottom: u32, total: u32, w: u32, h: u32) -> Option<bool> {
+    if to_reference(total as usize, w, h) < SORT_ARROW_MIN_TOTAL as i32 {
+        return None;
+    }
+    if top >= bottom * 3 / 2 + 3 {
+        Some(true)
+    } else if bottom >= top * 3 / 2 + 3 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// 满级换人巡逻探针整组（每帧由 `compute_screen_probes` 算出；无像素
+/// 输入时返回 `SwapProbes::empty()`）。
+#[must_use]
+pub fn compute_swap_probes(frame: &Frame, words: &[Word]) -> SwapProbes {
+    let Some(v) = BgraView::from_frame(frame) else {
+        return SwapProbes::empty();
+    };
+    let badge = ability_badge_pixels(&v);
+    let (top, bottom, total) = diag_sort_arrow(frame);
+    let arrow_up = arrow_up_from_diag(top, bottom, total, frame.w, frame.h);
+    SwapProbes {
+        has_ability_point_badge: badge >= ABILITY_BADGE_MIN_PIXELS,
+        ability_badge_pixels: badge,
+        first_bright_card: first_bright_card(frame, words),
+        overall_rating_checked: overall_rating_checked(frame, words),
+        sort_arrow_up: arrow_up,
+        sort_arrow_diag: (top, bottom, total),
     }
 }
 
@@ -1127,6 +1491,117 @@ mod tests {
         // 全黑：判不出。
         let black = solid_frame(640, 360, 0, 0, 0);
         assert_eq!(find_focused_slot(&black), None);
+    }
+
+    #[test]
+    fn swap_ability_badge_orange_ring() {
+        // 橙圈 (B 30, G 150, R 230) 铺满徽标窗 → 有徽标。
+        let mut f = solid_frame(1280, 720, 20, 20, 20);
+        paint_rect(&mut f, 0.55, 0.66, 0.395, 0.475, 30, 150, 230);
+        let p = compute_screen_probes(&f, &[]);
+        assert!(p.swap.has_ability_point_badge);
+        assert!(p.swap.ability_badge_pixels >= ABILITY_BADGE_MIN_PIXELS);
+        // 只有 13×7 像素小橙块（91 < 150）→ 无徽标。
+        let mut small = solid_frame(1280, 720, 20, 20, 20);
+        paint_rect(&mut small, 0.58, 0.59, 0.42, 0.43, 30, 150, 230);
+        let p2 = compute_screen_probes(&small, &[]);
+        assert!(!p2.swap.has_ability_point_badge);
+        // 白字 0（无橙圈）→ 无徽标。
+        let plain = solid_frame(1280, 720, 20, 20, 20);
+        assert!(
+            !compute_screen_probes(&plain, &[])
+                .swap
+                .has_ability_point_badge
+        );
+    }
+
+    #[test]
+    fn swap_first_bright_card_index() {
+        // 暗灰底（均值亮度 40 ≥ 8）：第 1 行第 2 张亮卡 → 下标 1。
+        let mut f = solid_frame(1280, 720, 40, 40, 40);
+        paint_rect(&mut f, 0.26, 0.32, 0.25, 0.34, 220, 220, 220);
+        assert_eq!(first_bright_card(&f, &[]), 1);
+        // 只亮第 3 行第 1 张 → 下标 10。
+        let mut g = solid_frame(1280, 720, 40, 40, 40);
+        paint_rect(&mut g, 0.14, 0.20, 0.57, 0.65, 220, 220, 220);
+        assert_eq!(first_bright_card(&g, &[]), 10);
+        // 全暗但帧不黑 → -1（等一帧重探）。
+        let dark = solid_frame(1280, 720, 40, 40, 40);
+        assert_eq!(first_bright_card(&dark, &[]), -1);
+        // 全黑帧 → 0（探针不可用）。
+        let black = solid_frame(1280, 720, 0, 0, 0);
+        assert_eq!(first_bright_card(&black, &[]), 0);
+    }
+
+    #[test]
+    fn swap_bench_columns_from_name_row() {
+        // 名字行 5 个词 → 动态列心；第 3 列亮卡 → 下标 2。
+        let names = ["Alpha", "Bravo", "Charlie", "Delta", "Echo"];
+        let centers = [0.15, 0.27, 0.39, 0.51, 0.63];
+        let words: Vec<Word> = names
+            .iter()
+            .zip(centers)
+            .map(|(t, cx)| Word {
+                text: (*t).to_string(),
+                x: (cx - 0.03) as f32,
+                y: 0.295,
+                w: 0.06,
+                h: 0.03,
+                score: 0.9,
+            })
+            .collect();
+        let got = bench_column_centers(&words);
+        assert_eq!(got.len(), 5);
+        for (a, b) in got.iter().zip(centers) {
+            assert!((a - b).abs() < 1e-6);
+        }
+        let mut f = solid_frame(1280, 720, 40, 40, 40);
+        paint_rect(&mut f, 0.36, 0.42, 0.25, 0.34, 220, 220, 220);
+        assert_eq!(first_bright_card(&f, &words), 2);
+        // 名字词不足 3 组 → 空，调用方退回固定列。
+        assert!(bench_column_centers(&words[..2]).is_empty());
+    }
+
+    #[test]
+    fn swap_overall_rating_blue_check() {
+        let head = Word {
+            text: "整体评价".to_string(),
+            x: 0.5,
+            y: 0.30,
+            w: 0.1,
+            h: 0.03,
+            score: 0.9,
+        };
+        let words = vec![head];
+        // 行右端亮蓝 (B 243, G 155, R 33) → 已勾。
+        let mut f = solid_frame(1280, 720, 20, 20, 20);
+        paint_rect(&mut f, 0.93, 0.985, 0.30, 0.33, 243, 155, 33);
+        assert!(overall_rating_checked(&f, &words));
+        // 无蓝勾 → 未勾。
+        let plain = solid_frame(1280, 720, 20, 20, 20);
+        assert!(!overall_rating_checked(&plain, &words));
+        // 无标签词 → 读不出。
+        assert!(!overall_rating_checked(&f, &[]));
+    }
+
+    #[test]
+    fn swap_sort_arrow_direction() {
+        // 上半宽亮带 + 下半窄亮带 → ↑。
+        let mut up = solid_frame(1280, 720, 0, 0, 0);
+        paint_rect(&mut up, 0.93, 0.97, 0.05, 0.10, 200, 200, 200);
+        paint_rect(&mut up, 0.945, 0.955, 0.15, 0.18, 200, 200, 200);
+        assert_eq!(sort_arrow_up(&up), Some(true));
+        // 反过来 → ↓。
+        let mut down = solid_frame(1280, 720, 0, 0, 0);
+        paint_rect(&mut down, 0.945, 0.955, 0.05, 0.08, 200, 200, 200);
+        paint_rect(&mut down, 0.93, 0.97, 0.14, 0.19, 200, 200, 200);
+        assert_eq!(sort_arrow_up(&down), Some(false));
+        // 空帧 → 读不出。
+        let black = solid_frame(1280, 720, 0, 0, 0);
+        assert_eq!(sort_arrow_up(&black), None);
+        let p = compute_screen_probes(&up, &[]);
+        assert_eq!(p.swap.sort_arrow_up, Some(true));
+        assert!(p.swap.sort_arrow_diag.2 >= SORT_ARROW_MIN_TOTAL);
     }
 
     /// 200ms 心跳预算：全量探针（`compute_screen_probes` + 焦点格 + 弹窗
