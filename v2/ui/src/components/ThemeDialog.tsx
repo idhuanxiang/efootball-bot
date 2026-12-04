@@ -58,8 +58,9 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
   }, []);
 
   const onCancel = () => {
-    setTheme(origRef.current.theme);
-    // Glass：取消连外观世界/浓度一起恢复（只改 <html> 属性，不写配置）。
+    // T13：取消只恢复内存（本地主题 + 外观世界/浓度），不写配置——
+    // 原版 CancelThemeOverlay 同款；保存才由 onSave 写回。
+    setTheme(origRef.current.theme, { persist: false });
     applyAppearance(origRef.current.world, origRef.current.tint);
     onClose();
   };
@@ -130,7 +131,9 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
               <button
                 key={t.id}
                 type="button"
-                onClick={() => setTheme(t.id as ThemeId)}
+                // T13：点卡只改草稿预览（persist: false），保存时才写配置——
+                // 原版 BtnThemeConfirm_Click 只在保存时写（已核对原版）。
+                onClick={() => setTheme(t.id as ThemeId, { persist: false })}
                 aria-pressed={active}
                 className="rounded-2xl p-2 text-left outline-none"
                 style={{
