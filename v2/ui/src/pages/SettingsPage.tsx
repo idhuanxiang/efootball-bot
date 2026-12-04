@@ -9,6 +9,7 @@ import {
   notifyTest,
   openPath,
   padBackendStatus,
+  pickDir,
   proxyInstall,
   proxyRemove,
   setConfig,
@@ -1241,6 +1242,22 @@ export default function SettingsPage({
                 placeholder="游戏目录（留空自动定位，如 …\Binaries\Win64）"
                 widthClass="w-72"
               />
+              <GhostButton
+                disabled={padBusy !== null}
+                onClick={() => {
+                  setPadBusy("browse");
+                  setPadMsg(null);
+                  void pickDir()
+                    .then((r) => {
+                      setGameDir(r.path);
+                      setPadMsg(`已选目录：${r.path}`);
+                    })
+                    .catch((err) => setPadMsg(friendlyInvokeError(err)))
+                    .finally(() => setPadBusy(null));
+                }}
+              >
+                {padBusy === "browse" ? "选择中…" : "浏览…"}
+              </GhostButton>
               <GhostButton
                 disabled={padBusy !== null}
                 onClick={() => void onProxyInstall()}

@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
+  applyUpdate,
   botStart,
   checkUpdate,
   friendlyInvokeError,
@@ -16,6 +18,7 @@ import type {
   LogEntry,
   Readiness,
   UpdateInfo,
+  UpdateProgress,
 } from "../api";
 import { useBotEvents } from "../events";
 import type { BotModule } from "../api";
@@ -167,6 +170,10 @@ export default function HomePage({
   const [events, setEvents] = useState<LogEntry[]>([]);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
+  const [applying, setApplying] = useState(false);
+  const [applyProgress, setApplyProgress] = useState<UpdateProgress | null>(
+    null,
+  );
   // B8：事件流连上后用 bot-event（结构化），未连上时回退 get_logs 轮询。
   const { events: liveEvents, connected: eventsConnected } = useBotEvents();
   const recentRows = useMemo(
@@ -250,6 +257,40 @@ export default function HomePage({
         /* 检查失败不展示横幅 */
       });
   }, []);
+
+  // B1：监听更新进度事件（首页横幅的“立即更新”同款）。
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    void listen<UpdateProgress>("update-progress", (ev) =>
+      setApplyProgress(ev.payload),
+    )
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {
+        /* 非 Tauri 环境下 listen 不可用，无进度事件也照常用 */
+      });
+    return () => {
+      unlisten?.();
+    };
+  }, []);
+
+  // B1：首页横幅“立即更新”——下载→SHA256 校验→安装→重启；成功时进程
+  // 退出并拉起新实例，await 不会 resolve；失败时原因进 actionMsg。
+  const onApplyUpdate = useCallback(async () => {
+    if (!update?.available) return;
+    setApplying(true);
+    setActionMsg(null);
+    setApplyProgress(null);
+    try {
+      await applyUpdate();
+      setActionMsg("更新已开始安装，应用即将重启。");
+    } catch (err) {
+      setActionMsg(friendlyInvokeError(err));
+    } finally {
+      setApplying(false);
+    }
+  }, [update]);
 
   const today =
     stats && stats.days.length > 0 ? stats.days[stats.days.length - 1] : null;
@@ -396,17 +437,21 @@ export default function HomePage({
             </div>
             <div className="flex gap-2">
               <AccentButton onClick={onGoUpdate}>查看更新</AccentButton>
-              <GhostButton
-                onClick={() =>
-                  setActionMsg(
-                    "更新安装待后续版本：自动下载 + 校验 + 安装 + 重启（apply_update）尚未落地，本波只做检查与更新日志浏览。",
-                  )
-                }
-              >
-                立即更新
+              <GhostButton onClick={() => void onApplyUpdate()} disabled={applying}>
+                {applying ? "更新中…" : "立即更新"}
               </GhostButton>
             </div>
           </div>
+          {applyProgress ? (
+            <p className="mt-2 text-sm" style={{ color: "var(--text-secondary)" }}>
+              {applyProgress.phase}
+              {applyProgress.total
+                ? ` ${(applyProgress.downloaded / 1024 / 1024).toFixed(1)} / ${(applyProgress.total / 1024 / 1024).toFixed(1)} MB`
+                : applyProgress.downloaded > 0
+                  ? ` ${(applyProgress.downloaded / 1024 / 1024).toFixed(1)} MB`
+                  : ""}
+            </p>
+          ) : null}
         </Card>
       ) : null}
 

@@ -3387,6 +3387,41 @@ fn worker_loop_windows(deps: LoopDeps) {
             lock(&state).push_log("info", "打完场次，自动关闭应用（AutoCloseWhenDone）");
             std::process::exit(0);
         }
+        // H3：MinimizeToTrayOnDone——自动关闭未开启时，引擎自停且配置开启，
+        // 藏进托盘而不是关闭（点托盘图标恢复）；托盘创建失败时记日志，
+        // 窗口保持显示，不静默丢状态。
+        // 只在 Windows 编译（钩子在 Windows 真机循环里；Linux 是降级循环，
+        // 引擎不会自停到这里）。
+        #[cfg(target_os = "windows")]
+        {
+            let minimize_to_tray = lock(&engine)
+                .as_ref()
+                .map(|e| e.config().minimize_to_tray_on_done)
+                .unwrap_or(false);
+            if minimize_to_tray {
+                // 先把 AppHandle 克隆出来再 match（match  scrutinee 里的临时
+                // 锁守卫会活到整个 match 结束，臂内再 lock(&state) 会死锁）。
+                let app_handle = lock(&state).emitter.clone();
+                match app_handle {
+                    Some(app) => match crate::tray::minimize_to_tray(&app) {
+                        Ok(()) => {
+                            lock(&state)
+                                .push_log("info", "打完场次，已最小化到托盘（点托盘图标恢复）");
+                        }
+                        Err(e) => {
+                            lock(&state)
+                                .push_log("warn", format!("最小化到托盘失败（窗口保持显示）：{e}"));
+                        }
+                    },
+                    None => {
+                        lock(&state).push_log(
+                            "warn",
+                            "最小化到托盘失败：宿主未拿到 AppHandle（窗口保持显示）",
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 

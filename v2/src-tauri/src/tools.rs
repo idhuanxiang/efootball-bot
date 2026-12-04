@@ -84,6 +84,10 @@ pub struct UpdateInfo {
     pub source: String,
     /// 下载地址（无发布时为空）。
     pub download_url: String,
+    /// 清单里的文件大小（字节；R2 清单才有，GitHub 兜底为空）。
+    pub size: Option<u64>,
+    /// 清单里的 SHA256（R2 清单才有；缺失时 `apply_update` 拒绝安装）。
+    pub expected_sha256: Option<String>,
 }
 
 /// 更新日志（`get_changelog`）。
@@ -1264,7 +1268,7 @@ fn update_repo(cfg: &AppConfig) -> String {
 }
 
 /// R2 清单解析（`latest.json` / `latest-pre.json`：`version` / `file` / `size` / `sha256`）。
-fn parse_r2_manifest(body: &str) -> Option<(String, String)> {
+fn parse_r2_manifest(body: &str) -> Option<(String, String, Option<u64>, Option<String>)> {
     let v: serde_json::Value = serde_json::from_str(body).ok()?;
     let version = v["version"]
         .as_str()?
@@ -1275,7 +1279,12 @@ fn parse_r2_manifest(body: &str) -> Option<(String, String)> {
     if version.is_empty() {
         return None;
     }
-    Some((version, file))
+    let size = v["size"].as_u64();
+    let sha256 = v["sha256"]
+        .as_str()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    Some((version, file, size, sha256))
 }
 
 /// GitHub Releases 列表里挑 v2 线的最新一条（`tag_name` 以 `v2.` 开头；
@@ -1340,7 +1349,7 @@ fn check_update_inner(host: &BotHost) -> Result<UpdateInfo, String> {
     if let Ok(body) =
         crate::http_client::http_get(&format!("{base}/v2/{manifest_name}"), HTTP_TIMEOUT_SECS)
     {
-        if let Some((latest, file)) = parse_r2_manifest(&body) {
+        if let Some((latest, file, size, sha256)) = parse_r2_manifest(&body) {
             let available = compare_versions(&latest, &current) > 0;
             return Ok(UpdateInfo {
                 available,
@@ -1355,6 +1364,8 @@ fn check_update_inner(host: &BotHost) -> Result<UpdateInfo, String> {
                 } else {
                     format!("{base}/{file}")
                 },
+                size,
+                expected_sha256: sha256,
             });
         }
     }
@@ -1378,6 +1389,8 @@ fn check_update_inner(host: &BotHost) -> Result<UpdateInfo, String> {
                 channel: "v2".to_string(),
                 source: "GitHub（v2 tag）".to_string(),
                 download_url: url,
+                size: None,
+                expected_sha256: None,
             })
         }
         None => Ok(UpdateInfo {
@@ -1390,8 +1403,245 @@ fn check_update_inner(host: &BotHost) -> Result<UpdateInfo, String> {
             channel: "v2".to_string(),
             source: String::new(),
             download_url: String::new(),
+            size: None,
+            expected_sha256: None,
         }),
     }
+}
+
+/// 更新进度事件（`update-progress`，前端监听展示阶段 + 字节数）。
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateProgress {
+    pub phase: String,
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    pub version: String,
+}
+
+/// 应用更新（`apply_update`，B1，与 C# `UpdateApplier.cs` 同口径）。
+/// 流程：重查更新 → 只认 R2 清单通道（GitHub 兜底只有发布页链接，没有
+/// 可下载的文件包，拒绝）→ 清单缺 SHA256 时拒绝（宁可拒绝更新，不可装
+/// 来源不明的包）→ 流式下载到 `data/tmp/update/<guid>/`（300s 超时，
+/// 进度发 `update-progress`）→ 大小 + SHA256 校验 → `.exe` 直接换、
+/// `.zip` 解包后取根目录或下一级目录里的 exe（C# `FindExtractedExe`
+/// 同款）→ 原子换 exe（运行中 exe 只改名不删除，换入失败回滚）
+/// → 新实例带 `--updated` 启动 → 当前进程退出。
+/// async + `spawn_blocking`：下载最长 300s，同步命令会堵死 UI 线程。
+/// 注意：R2 清单的 `file` 必须指向便携 exe 或含 exe 的 zip，不能指向
+/// NSIS 安装器（安装器无法这样换 exe，换上去应用会坏）。
+#[tauri::command(rename_all = "snake_case")]
+pub async fn apply_update(app: AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let host = app.state::<BotHost>();
+        apply_update_inner(host.inner(), &app)
+    })
+    .await
+    .map_err(|e| format!("更新任务异常终止：{e}"))?
+}
+
+fn append_update_log(data_dir: &Path, line: &str) {
+    use std::io::Write as _;
+    let ts = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(data_dir.join("update.log"))
+    {
+        let _ = writeln!(f, "[{ts}] {line}");
+    }
+}
+
+/// zip 里找 exe：根目录优先，其次下一级目录（C# `FindExtractedExe` 同款）。
+fn find_extracted_exe(dir: &Path) -> Option<PathBuf> {
+    let root = fs::read_dir(dir).ok()?;
+    let mut subdirs = Vec::new();
+    for entry in root.flatten() {
+        let p = entry.path();
+        if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+            return Some(p);
+        }
+        if p.is_dir() {
+            subdirs.push(p);
+        }
+    }
+    for sub in subdirs {
+        if let Ok(entries) = fs::read_dir(&sub) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 解 zip 到目标目录（拒绝绝对路径与 `..` 穿越；只解 deflate/store）。
+fn extract_update_zip(zip_path: &Path, dest: &Path) -> Result<PathBuf, String> {
+    let file = fs::File::open(zip_path).map_err(|e| format!("打开更新包失败：{e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("更新包不是有效的 zip：{e}"))?;
+    fs::create_dir_all(dest).map_err(|e| format!("创建解包目录失败：{e}"))?;
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("读更新包条目失败：{e}"))?;
+        // `enclosed_name` 已过滤绝对路径与 `..` 穿越，None 的条目跳过。
+        let Some(name) = entry.enclosed_name() else {
+            continue;
+        };
+        let out = dest.join(&name);
+        if entry.is_dir() {
+            fs::create_dir_all(&out).map_err(|e| format!("创建解包目录失败：{e}"))?;
+        } else {
+            if let Some(parent) = out.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("创建解包目录失败：{e}"))?;
+            }
+            let mut f = fs::File::create(&out).map_err(|e| format!("解包写文件失败：{e}"))?;
+            std::io::copy(&mut entry, &mut f).map_err(|e| format!("解包写文件失败：{e}"))?;
+        }
+    }
+    find_extracted_exe(dest)
+        .ok_or_else(|| "更新包里找不到 exe（根目录或下一级目录里应有 .exe）".to_string())
+}
+
+/// 原子换 exe：当前 exe 改名 `.old`（运行中 exe 只改名不删除），新 exe
+/// 移入原位；移入失败把 `.old` 改回来。返回 `.old` 备份路径。
+fn swap_exe(new_exe: &Path) -> Result<PathBuf, String> {
+    let current = std::env::current_exe().map_err(|e| format!("取当前程序路径失败：{e}"))?;
+    let old = current.with_extension("old");
+    // 上次更新的 .old 还在（上次 --updated 清理失败），先删掉，避免改名冲突。
+    let _ = fs::remove_file(&old);
+    fs::rename(&current, &old).map_err(|e| format!("重命名当前程序失败：{e}"))?;
+    match fs::rename(new_exe, &current) {
+        Ok(()) => Ok(old),
+        Err(e) => {
+            let _ = fs::rename(&old, &current);
+            Err(format!("替换程序失败，已回滚：{e}"))
+        }
+    }
+}
+
+fn apply_update_inner(host: &BotHost, app: &AppHandle) -> Result<String, String> {
+    let info = check_update_inner(host)?;
+    if !info.available {
+        return Err("当前已是最新版本，无需更新".to_string());
+    }
+    if info.source.starts_with("GitHub") {
+        return Err(
+            "GitHub 兜底通道只提供发布页链接，没有可下载的文件包；更新需要 R2 清单提供文件 + SHA256"
+                .to_string(),
+        );
+    }
+    if info.download_url.is_empty() {
+        return Err("更新清单里没有下载地址".to_string());
+    }
+    let Some(expected_sha256) = info.expected_sha256.clone().filter(|s| !s.is_empty()) else {
+        return Err("清单缺 SHA256：宁可拒绝更新，不可装来源不明的包".to_string());
+    };
+    let version = info.latest_version.clone();
+    let data_dir = host.data_dir().to_path_buf();
+    let guid = format!(
+        "{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let tmp_dir = data_dir.join("tmp").join("update").join(&guid);
+    fs::create_dir_all(&tmp_dir).map_err(|e| format!("创建更新临时目录失败：{e}"))?;
+    append_update_log(&data_dir, &format!("开始更新到 {version}（{guid}）"));
+    let file_name = info
+        .download_url
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("update.bin")
+        .to_string();
+    let tmp_file = tmp_dir.join(&file_name);
+    let emit = |phase: &str, downloaded: u64, total: Option<u64>| {
+        let _ = app.emit(
+            "update-progress",
+            UpdateProgress {
+                phase: phase.to_string(),
+                downloaded,
+                total,
+                version: version.clone(),
+            },
+        );
+    };
+    emit("下载中", 0, info.size);
+    let download_result = crate::http_client::http_download(
+        &info.download_url,
+        &tmp_file,
+        300,
+        |downloaded, total| emit("下载中", downloaded, total.or(info.size)),
+    );
+    if let Err(e) = download_result {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        append_update_log(&data_dir, &format!("下载失败：{e}"));
+        return Err(e);
+    }
+    // 大小校验（清单给了 size 才验）。
+    if let Some(expected_size) = info.size {
+        let actual = fs::metadata(&tmp_file).map(|m| m.len()).unwrap_or(u64::MAX);
+        if actual != expected_size {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            let msg = format!("下载文件大小不符（期望 {expected_size} 字节，实际 {actual} 字节）");
+            append_update_log(&data_dir, &msg);
+            return Err(msg);
+        }
+    }
+    emit("校验中", 0, info.size);
+    let actual_sha256 = sha256_file(&tmp_file)?;
+    if actual_sha256 != expected_sha256 {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let msg = "SHA256 校验失败：下载文件与清单不一致，拒绝安装".to_string();
+        append_update_log(&data_dir, &msg);
+        return Err(msg);
+    }
+    append_update_log(&data_dir, "下载 + SHA256 校验通过");
+    // .exe 直接换；.zip 解包后取 exe；其它后缀拒绝。
+    let lower = file_name.to_lowercase();
+    let new_exe = if lower.ends_with(".zip") {
+        emit("安装中", 0, info.size);
+        let dest = tmp_dir.join("extracted");
+        extract_update_zip(&tmp_file, &dest)?
+    } else if lower.ends_with(".exe") {
+        tmp_file.clone()
+    } else {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(format!(
+            "不支持的更新文件格式：{file_name}（只支持 .exe 与 .zip）"
+        ));
+    };
+    emit("安装中", 0, info.size);
+    let old = swap_exe(&new_exe)?;
+    append_update_log(
+        &data_dir,
+        &format!("已换 exe（旧版备份 {}），启动新实例", old.display()),
+    );
+    let _ = fs::remove_dir_all(&tmp_dir);
+    // 新实例带 --updated 启动（10 秒后删 .old 备份，见 main.rs）；
+    // 当前进程退出。子进程不继承控制台窗口。
+    let current = std::env::current_exe().map_err(|e| format!("取当前程序路径失败：{e}"))?;
+    let mut cmd = Command::new(&current);
+    cmd.arg("--updated");
+    v2_core::hide_console_window(&mut cmd);
+    cmd.spawn().map_err(|e| {
+        format!(
+            "启动新版本失败（旧版备份在 {}，可手动恢复）：{e}",
+            old.display()
+        )
+    })?;
+    emit("重启中", 0, info.size);
+    append_update_log(&data_dir, "新实例已启动，当前进程退出");
+    std::process::exit(0)
 }
 
 /// 模型包第二阶段：下载文件的 SHA-256 钉死值（仓库实测，2026-12-04）。
@@ -2225,11 +2475,23 @@ pub fn proxy_remove(host: State<'_, BotHost>) -> Result<OkMessage, String> {
     }
 }
 
-/// 选目录（`pick_dir`）：未接入 Tauri dialog 插件，后端命令无法弹出
-/// 系统选目录框——返回 Err，UI 改用手动输入路径（见报告）。
+/// 选目录（`pick_dir`）：系统选目录框（Tauri dialog 插件）。
+/// async + `spawn_blocking`：`blocking_pick_folder` 会阻塞调用线程，
+/// 不能跑在窗口消息线程上；用户取消返回 Err（前端不填路径）。
 #[tauri::command(rename_all = "snake_case")]
-pub fn pick_dir() -> Result<PickDir, String> {
-    Err("未接入 dialog 插件，无法弹出系统选目录框：请手动输入路径".to_string())
+pub async fn pick_dir(app: AppHandle) -> Result<PickDir, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri_plugin_dialog::DialogExt;
+        let folder = app.dialog().file().blocking_pick_folder();
+        match folder {
+            Some(p) => Ok(PickDir {
+                path: p.to_string(),
+            }),
+            None => Err("未选择目录".to_string()),
+        }
+    })
+    .await
+    .map_err(|e| format!("选目录任务异常终止：{e}"))?
 }
 
 /// 向 Webhook URL 发一条测试通知（`notify_test`）：带草稿值测，不脏写配置；
@@ -2667,13 +2929,19 @@ mod tests {
 
     #[test]
     fn r2_manifest_and_v2_release_filter() {
-        // R2 清单解析。
-        let (v, f) = parse_r2_manifest(
+        // R2 清单解析（含 size / sha256；缺失时为 None）。
+        let (v, f, size, sha256) = parse_r2_manifest(
             r#"{"file":"EfootballBot-2.0.1.exe","version":"2.0.1","size":123,"sha256":"abc"}"#,
         )
         .unwrap();
         assert_eq!(v, "2.0.1");
         assert_eq!(f, "EfootballBot-2.0.1.exe");
+        assert_eq!(size, Some(123));
+        assert_eq!(sha256.as_deref(), Some("abc"));
+        let (_, _, size2, sha2) =
+            parse_r2_manifest(r#"{"file":"x.exe","version":"2.0.2"}"#).unwrap();
+        assert_eq!(size2, None);
+        assert_eq!(sha2, None);
         assert!(parse_r2_manifest(r#"{"version":""}"#).is_none());
         assert!(parse_r2_manifest("not json").is_none());
         // GitHub 列表：1.x tag 跳过，v2.* 取最新（列表按发布时间倒序）。
@@ -2693,6 +2961,37 @@ mod tests {
             {"tag_name": "v1.2.5", "prerelease": false, "body": "old", "html_url": "u1"}
         ]);
         assert!(pick_v2_release(&only1x, false).is_none());
+    }
+
+    #[test]
+    fn update_zip_extract_finds_exe() {
+        use std::io::Write;
+        // B1：zip 解包 + 找 exe（离线；根目录优先，下一级兜底；`..` 穿越被拒）。
+        let base = std::env::temp_dir().join(format!(
+            "efootball-bot-update-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let zip_path = base.join("update.zip");
+        {
+            let f = fs::File::create(&zip_path).unwrap();
+            let mut w = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("nested/efootball-bot.exe", opts).unwrap();
+            w.write_all(b"MZ-fake").unwrap();
+            w.start_file("../escape.txt", opts).unwrap();
+            w.write_all(b"nope").unwrap();
+            w.finish().unwrap();
+        }
+        let dest = base.join("extracted");
+        let found = extract_update_zip(&zip_path, &dest).unwrap();
+        assert_eq!(found.file_name().unwrap(), "efootball-bot.exe");
+        assert!(!dest.join("escape.txt").exists());
+        assert!(!base.join("escape.txt").exists());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

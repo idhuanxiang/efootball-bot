@@ -13,6 +13,10 @@ mod parker;
 mod restart;
 mod sampling;
 mod tools;
+/// 托盘最小化只在 Windows 编译（钩子在 Windows 真机循环里；Linux 是
+/// 降级循环，引擎不会自停到这里）。
+#[cfg(target_os = "windows")]
+mod tray;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -155,6 +159,19 @@ fn main() {
     if let Some(code) = run_pad_config_mode() {
         std::process::exit(code);
     }
+    // `--updated`：更新后的新实例启动参数（C# `FinalizeAfterUpdate` 的
+    // DeleteOld 分支同款）：新实例稳定 10 秒后删掉旧 exe 的 `.old` 备份。
+    // 后台线程做，不阻塞启动、不建窗口。
+    if std::env::args().any(|a| a == "--updated") {
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            if let Ok(exe) = std::env::current_exe() {
+                if exe.exists() {
+                    let _ = std::fs::remove_file(exe.with_extension("old"));
+                }
+            }
+        });
+    }
     // G31 panic hook（主线程的最后一道网）：panic 时把 panic 文本 + 发生位置
     // 写进文件日志。先走默认钩子（stderr 仍有记录），再写文件；hook 内只调
     // `file_log::write`（它内部有锁、有降级，不会二次 panic），绝不碰
@@ -183,6 +200,7 @@ fn main() {
         "启动阶段：宿主已建（配置/文件日志就绪），开始建 Tauri 应用",
     );
     let result = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(host)
         .on_page_load(|webview, payload| {
             // 前端加载开始/完成各一行：白屏时若只有 Started 没有
@@ -295,6 +313,7 @@ fn main() {
             tools::open_url,
             tools::rescue_game_window,
             tools::check_update,
+            tools::apply_update,
             tools::ensure_model_pack,
             tools::prematch,
             tools::get_changelog,

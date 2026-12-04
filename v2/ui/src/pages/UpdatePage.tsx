@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
+  applyUpdate,
   checkUpdate,
   friendlyInvokeError,
   getChangelog,
   getConfig,
   setConfig,
 } from "../api";
-import type { Changelog, UpdateInfo } from "../api";
+import type { Changelog, UpdateInfo, UpdateProgress } from "../api";
 import {
   AccentButton,
   Card,
@@ -20,14 +22,18 @@ import {
 /**
  * G 更新页：当前版本 / 仓库 / 下载通道说明 / 检查更新 / 状态文本 /
  * 本次更新内容（get_changelog）+ 版本下拉 + 离线 changelog 浏览。
- * 立即更新：apply_update 后端尚未落地，按钮只展示状态并注明
- * “更新安装待后续版本”，不调不存在的命令（A8）。
+ * 立即更新：调 `apply_update`（下载→SHA256 校验→安装→重启），进度走
+ * `update-progress` 事件；成功时进程退出并拉起新实例。
  */
 /**
  * 工具页 > 更新分两个子页签（原版）：自动更新 / 更新日志。
  * view="auto" 只渲染自动更新卡，view="log" 只渲染更新日志卡，
  * 默认 "all" 两张都渲染（独立更新页行为不变）。
  */
+function formatBytes(n: number): string {
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
 export default function UpdatePage({
   view = "all",
 }: {
@@ -42,6 +48,10 @@ export default function UpdatePage({
   const [version, setVersion] = useState("");
   const [loadingLog, setLoadingLog] = useState(false);
   const [applyMsg, setApplyMsg] = useState<string | null>(null);
+  const [applying, setApplying] = useState(false);
+  const [applyProgress, setApplyProgress] = useState<UpdateProgress | null>(
+    null,
+  );
   // J3：更新开关直接放在自动更新卡内（原版同款），切换立即写配置。
   const [upd, setUpd] = useState<{
     CheckOnStartup: boolean;
@@ -75,6 +85,43 @@ export default function UpdatePage({
       setChecking(false);
     }
   }, []);
+
+  // B1：监听更新进度事件（下载中/校验中/安装中/重启中 + 字节数）。
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    void listen<UpdateProgress>("update-progress", (ev) =>
+      setApplyProgress(ev.payload),
+    )
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {
+        /* 非 Tauri 环境下 listen 不可用，无进度事件也照常用 */
+      });
+    return () => {
+      unlisten?.();
+    };
+  }, []);
+
+  // B1：立即更新——下载→SHA256 校验→安装→重启。成功时进程退出并拉起
+  // 新实例，await 不会 resolve；失败时 reject，原因直接展示。
+  const onApply = useCallback(async () => {
+    if (!info?.available) {
+      setApplyMsg("当前已是最新版本，无需更新。");
+      return;
+    }
+    setApplying(true);
+    setApplyMsg(null);
+    setApplyProgress(null);
+    try {
+      await applyUpdate();
+      setApplyMsg("更新已开始安装，应用即将重启。");
+    } catch (err) {
+      setApplyMsg(friendlyInvokeError(err));
+    } finally {
+      setApplying(false);
+    }
+  }, [info]);
 
   const loadChangelog = useCallback(async (v?: string) => {
     setLoadingLog(true);
@@ -162,19 +209,26 @@ export default function UpdatePage({
           </div>
         ) : null}
         <div className="mt-4 flex flex-wrap items-center gap-2">
-          <AccentButton onClick={() => void doCheck()} disabled={checking}>
+          <AccentButton onClick={() => void doCheck()} disabled={checking || applying}>
             {checking ? "检查中…" : "检查更新"}
           </AccentButton>
           <GhostButton
-            onClick={() =>
-              setApplyMsg(
-                "自动下载安装还没做好，目前只能先检查更新、看看更新日志。",
-              )
-            }
+            onClick={() => void onApply()}
+            disabled={!info?.available || applying || checking}
           >
-            立即更新
+            {applying ? "更新中…" : "立即更新"}
           </GhostButton>
         </div>
+        {applyProgress ? (
+          <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
+            {applyProgress.phase}
+            {applyProgress.total
+              ? ` ${formatBytes(applyProgress.downloaded)} / ${formatBytes(applyProgress.total)}`
+              : applyProgress.downloaded > 0
+                ? ` ${formatBytes(applyProgress.downloaded)}`
+                : ""}
+          </p>
+        ) : null}
         <div className="mt-3 text-sm">
           {infoError ? (
             <span style={{ color: "var(--danger)" }}>

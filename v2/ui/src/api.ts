@@ -494,6 +494,18 @@ export interface UpdateInfo {
   latest_version: string;
   notes: string;
   is_prerelease: boolean;
+  channel: string;
+  source: string;
+  download_url: string;
+  size: number | null;
+  expected_sha256: string | null;
+}
+
+export interface UpdateProgress {
+  phase: string;
+  downloaded: number;
+  total: number | null;
+  version: string;
 }
 
 export interface Changelog {
@@ -741,6 +753,16 @@ export async function checkUpdate(): Promise<UpdateInfo> {
   return callTimed<UpdateInfo>("check_update", 35000);
 }
 
+/**
+ * 应用更新：后端下载→SHA256 校验→安装→重启。成功时进程退出并拉起新
+ * 实例，invoke 本身不会 resolve（webview 随进程一起没了）；失败时
+ * reject，原因即后端返回的拒绝/失败文案。下载最长 300 秒，前端给
+ * 330 秒超时；进度走 `update-progress` 事件（见 UpdatePage/HomePage）。
+ */
+export async function applyUpdate(): Promise<string> {
+  return callTimed<string>("apply_update", 330000);
+}
+
 export async function getChangelog(version?: string): Promise<Changelog> {
   return callTimed<Changelog>("get_changelog", 20000, {
     version: version ?? null,
@@ -749,6 +771,15 @@ export async function getChangelog(version?: string): Promise<Changelog> {
 
 export async function padBackendStatus(): Promise<PadBackendStatus> {
   return call<PadBackendStatus>("pad_backend_status");
+}
+
+/** 选目录（系统选目录框；用户取消返回错误）。 */
+export interface PickDir {
+  path: string;
+}
+
+export async function pickDir(): Promise<PickDir> {
+  return call<PickDir>("pick_dir");
 }
 
 /** FastGithub 应用/校验结果（`fastgithub_apply` / `fastgithub_verify`）。 */
