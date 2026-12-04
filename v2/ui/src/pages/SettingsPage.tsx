@@ -15,8 +15,7 @@ import {
 } from "../api";
 import type { AppConfig, PadBackendStatus } from "../api";
 import { useTheme } from "../theme";
-import { THEME_ID_TO_NAME } from "../theme";
-import type { ThemeId } from "../theme";
+import { THEME_ID_TO_NAME, THEME_NAME_TO_ID } from "../theme";
 import { useMotion } from "../motion";
 import type { MotionMode } from "../motion";
 import { LanPanel } from "../components/LanPanel";
@@ -47,14 +46,10 @@ import { MotionGate, ThemePicker } from "../components/ThemeControls";
  * 开关过滤只显示 dirty 行；每行恢复按钮把该项恢复为 schema 默认值。
  */
 
-const THEME_NAME_TO_ID: Record<string, ThemeId> = {
-  Obsidian: "obsidian",
-  Silver: "silver",
-  Violet: "violet",
-  Emerald: "emerald",
-  Crimson: "crimson",
-  Sky: "sky",
-};
+/**
+ * 主题名 → id 的读入映射已收进 `../theme` 的 THEME_NAME_TO_ID（英文规范名 +
+ * 中文旧名兼容），本页不再另起一份，避免两处映射 drift。
+ */
 
 const MOTION_ID_TO_MODE: Record<MotionMode, number> = {
   system: 0,

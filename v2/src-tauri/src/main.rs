@@ -58,17 +58,38 @@ fn run_pad_config_mode() -> Option<i32> {
         "pad-hide" => run_pad_hide_job(&data_dir),
         "pad-restore" => run_pad_restore_job(&data_dir),
         "tasks" => {
+            // 成功/失败都写进 pad-control.log，且点名是哪个任务没注册上
+            //（只写“注册失败”排障时还得再查一遍 schtasks；复验 3 任务 4
+            // 要求注册失败明说，不许静默当成功）。
             let ok = v2_input::ensure_pad_tasks_registered();
-            v2_input::append_pad_control_log(
-                &data_dir,
-                "tasks",
-                ok,
-                if ok {
-                    "提权计划任务注册成功"
+            let detail = if ok {
+                "提权计划任务注册成功（EfootballBotV2PadHide / EfootballBotV2PadRestore）"
+                    .to_string()
+            } else if !v2_input::is_elevated() {
+                "提权计划任务注册失败：当前进程未提权（--pad-config tasks 必须以管理员身份运行）"
+                    .to_string()
+            } else {
+                let missing: Vec<&str> = [
+                    (
+                        v2_input::PAD_HIDE_TASK_NAME,
+                        v2_input::task_registered(v2_input::PAD_HIDE_TASK_NAME),
+                    ),
+                    (
+                        v2_input::PAD_RESTORE_TASK_NAME,
+                        v2_input::task_registered(v2_input::PAD_RESTORE_TASK_NAME),
+                    ),
+                ]
+                .iter()
+                .filter(|(_, registered)| !registered)
+                .map(|(name, _)| *name)
+                .collect();
+                if missing.is_empty() {
+                    "提权计划任务注册失败（注册调用返回失败，但两个任务查询均已注册）".to_string()
                 } else {
-                    "提权计划任务注册失败"
-                },
-            );
+                    format!("提权计划任务注册失败：未注册：{}", missing.join("、"))
+                }
+            };
+            v2_input::append_pad_control_log(&data_dir, "tasks", ok, &detail);
             i32::from(!ok)
         }
         _ => {
@@ -150,9 +171,41 @@ fn main() {
     // 标准 Tauri 样板，只在应用构建/运行失败时触发（窗口创建失败等）。
     // 改成温和处理：打印错误后以非零码退出，不再 panic（行为等价，只是
     // 不走 panic 路径；启动失败本身无法“继续运行”，退出码不变）。
+    // 任务 6：分阶段启动日志（写文件日志，不只 eprintln）。
+    // 白屏复验 3 的现场只有“应用启动”一行，定位不到卡在哪一步：
+    // 宿主已建（BotHost::new 内写“应用启动”）→ 建 Tauri 应用 →
+    // setup（主窗口已建）→ 前端加载开始/完成，各落一行；白屏时看
+    // 最后停在哪一行，就知道是窗口没建出来、setup 挂了、还是页面
+    // 没加载完。file_log 由 BotHost::new 内 init_once，new 之后可用。
+    let host = BotHost::new();
+    file_log::write(
+        "info",
+        "启动阶段：宿主已建（配置/文件日志就绪），开始建 Tauri 应用",
+    );
     let result = tauri::Builder::default()
-        .manage(BotHost::new())
+        .manage(host)
+        .on_page_load(|webview, payload| {
+            // 前端加载开始/完成各一行：白屏时若只有 Started 没有
+            // Finished，就是页面没加载完（资源/JS/渲染问题）；若连
+            // Started 都没有，就是 WebView2 根本没开始导航。
+            // 注意：Tauri 只报 Started/Finished，不报加载失败——
+            // Finished 不等于渲染成功，React 挂载失败仍是白屏，
+            // 那一步要看前端控制台（复验指令里有抓法）。
+            let stage = match payload.event() {
+                tauri::webview::PageLoadEvent::Started => "前端加载开始",
+                tauri::webview::PageLoadEvent::Finished => "前端加载完成",
+            };
+            file_log::write(
+                "info",
+                &format!(
+                    "启动阶段：{stage}（窗口 {} · {})",
+                    webview.label(),
+                    payload.url()
+                ),
+            );
+        })
         .setup(|app| {
+            file_log::write("info", "启动阶段：setup 开始（主窗口已建）");
             // B2 事件流：把 AppHandle 交给宿主，日志进环的同时发 `bot-event`。
             // G10-③：启动时恢复上次崩溃留下的真实手柄禁用记录。
             let host = app.state::<BotHost>();
@@ -166,6 +219,11 @@ fn main() {
             #[cfg(target_os = "windows")]
             if let Some(window) = app.get_webview_window("main") {
                 apply_windows_vibrancy(&window);
+                file_log::write("info", "启动阶段：主窗口已取到，Mica/Acrylic 已尝试应用");
+            }
+            #[cfg(target_os = "windows")]
+            if app.get_webview_window("main").is_none() {
+                file_log::write("warn", "启动阶段：setup 里取不到 main 窗口");
             }
             // M4：游戏内网络覆盖层（第二窗口，默认隐藏；与主窗口同 URL，
             // 前端按窗口 label 识别后渲染覆盖层页，不靠 URL 区分）。
@@ -185,6 +243,7 @@ fn main() {
             .inner_size(320.0, 140.0)
             .build()?;
             let _ = overlay.set_ignore_cursor_events(true);
+            file_log::write("info", "启动阶段：setup 完成（覆盖层窗口已建），等前端加载");
             // Linux/macOS: nothing to do — plain window, no error.
             Ok(())
         })
@@ -253,7 +312,13 @@ fn main() {
         ])
         .run(tauri::generate_context!());
     if let Err(e) = result {
+        // 任务 6：启动失败也写文件日志（之前只 eprintln；release 下
+        // windows_subsystem = "windows"，stderr 无处可看，白屏现场
+        // 什么都留不下）。file_log 已由 BotHost::new 初始化；若 new
+        // 本身就失败，写日志是空操作，仍保留 eprintln。
+        file_log::write_sync("error", &format!("启动阶段：Tauri 应用运行失败：{e}"));
         eprintln!("Tauri 应用运行失败：{e}");
         std::process::exit(1);
     }
+    file_log::write("info", "启动阶段：Tauri 应用正常退出");
 }

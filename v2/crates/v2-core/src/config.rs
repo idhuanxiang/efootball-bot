@@ -1185,7 +1185,10 @@ impl Default for VisionSidecarConfig {
 pub struct AppConfig {
     /// 配置结构版本。
     pub schema_version: i32,
-    /// 主题：Obsidian / Silver / Violet / Emerald / Crimson / Sky。
+    /// 主题：Obsidian / Silver / Violet / Emerald / Crimson / Sky（规范写法，
+    /// 英文 PascalCase，与 C# 默认一致）。旧版本主题弹窗保存时写的是中文名
+    ///（黑曜极夜 / 翡翠绿茵等），`from_json` 读入时按 [`canonical_theme_name`]
+    /// 归一化回英文名；未知取值原样保留，不丢用户数据。
     pub theme: String,
     /// OCR 识别引擎。
     pub ocr_engine: OcrEngineKind,
@@ -1351,6 +1354,23 @@ impl Default for AppConfig {
 // 解析 / 迁移（纯函数，不碰文件系统）
 // ---------------------------------------------------------------------------
 
+/// 主题名 → 规范英文名（任务 8：写配置只许用英文 PascalCase）。
+///
+/// 读入时兼容两种写法：英文规范名原样通过；旧版本主题弹窗保存时写下的
+/// 中文名（黑曜极夜 / 翡翠绿茵等）映射回对应英文名；未知取值原样返回，
+/// 不丢用户数据（前端读不到未知名时回落默认主题，与之前行为一致）。
+fn canonical_theme_name(name: &str) -> &str {
+    match name {
+        "Obsidian" | "黑曜极夜" => "Obsidian",
+        "Silver" | "霜银流光" => "Silver",
+        "Violet" | "玄夜幻紫" => "Violet",
+        "Emerald" | "翡翠绿茵" => "Emerald",
+        "Crimson" | "绯焰流火" => "Crimson",
+        "Sky" | "天蓝晴空" => "Sky",
+        other => other,
+    }
+}
+
 impl AppConfig {
     /// 从 JSON 文本解析并执行全部迁移（对应 C# `TryLoadFrom` 的内存部分）。
     ///
@@ -1365,6 +1385,8 @@ impl AppConfig {
     /// 6. 老版本升级时：`Timing` 旧默认 1~10s 收紧为 1~4s，
     ///    `HidHide.HidePhysicalGamepad` 一律翻回 true；
     /// 7. `Pad` 后端归一化（无条件执行，未知值 → `Vigem`）。
+    /// 8. 主题名归一化（无条件执行，见 [`canonical_theme_name`]）：中文旧名
+    ///    → 规范英文名；未知取值原样保留。
     ///
     /// 注意：C# 用原始文本子串判断字段"是否存在"，这里同样用子串判断，
     /// 行为与 C# 一致（包括极端情况下字段名出现在字符串值里的误判）。
@@ -1378,6 +1400,8 @@ impl AppConfig {
             return Ok(Self::default());
         }
         let mut cfg: Self = serde_json::from_str(text)?;
+        // 任务 8：主题名归一化（无条件执行，写盘只许用规范英文名）。
+        cfg.theme = canonical_theme_name(&cfg.theme).to_string();
         if !text.contains("\"SchemaVersion\"") {
             cfg.schema_version = 1;
         }
@@ -1978,6 +2002,41 @@ mod tests {
         assert!(cfg.hid_hide.disabled_pad_devs.is_empty());
         assert_eq!(cfg.capture_mode, CaptureMode::Wgc);
         assert_eq!(cfg.schema_version, CURRENT_SCHEMA_VERSION);
+    }
+
+    /// 任务 8：主题两种写法往返——中文旧名读入归一化为规范英文名，写出后
+    /// 再读一致；英文规范名与未知取值原样往返，不丢数据。
+    #[test]
+    fn theme_names_normalize_and_round_trip() {
+        // 六个中文旧名 → 规范英文名。
+        for (zh, en) in [
+            ("黑曜极夜", "Obsidian"),
+            ("霜银流光", "Silver"),
+            ("玄夜幻紫", "Violet"),
+            ("翡翠绿茵", "Emerald"),
+            ("绯焰流火", "Crimson"),
+            ("天蓝晴空", "Sky"),
+        ] {
+            let cfg = AppConfig::from_json(&format!(r#"{{"Theme": "{zh}"}}"#)).unwrap();
+            assert_eq!(cfg.theme, en, "中文旧名 {zh} 应归一化为 {en}");
+            // 写出是规范英文名，再读一致。
+            let json = cfg.to_json_pretty().unwrap();
+            assert!(json.contains(&format!("\"Theme\": \"{en}\"")));
+            let back = AppConfig::from_json(&json).unwrap();
+            assert_eq!(back.theme, en);
+        }
+        // 英文规范名原样往返。
+        for en in ["Obsidian", "Silver", "Violet", "Emerald", "Crimson", "Sky"] {
+            let cfg = AppConfig::from_json(&format!(r#"{{"Theme": "{en}"}}"#)).unwrap();
+            assert_eq!(cfg.theme, en);
+            let back = AppConfig::from_json(&cfg.to_json_pretty().unwrap()).unwrap();
+            assert_eq!(back.theme, en);
+        }
+        // 未知取值原样保留，不丢数据。
+        let cfg = AppConfig::from_json(r#"{"Theme": "MyCustomTheme"}"#).unwrap();
+        assert_eq!(cfg.theme, "MyCustomTheme");
+        let back = AppConfig::from_json(&cfg.to_json_pretty().unwrap()).unwrap();
+        assert_eq!(back.theme, "MyCustomTheme");
     }
 
     #[test]

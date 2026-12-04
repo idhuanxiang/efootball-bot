@@ -39,7 +39,10 @@ export const THEMES: readonly ThemeDef[] = [
 const STORAGE_KEY = "efootball-bot.theme";
 const DEFAULT_THEME: ThemeId = "obsidian";
 
-/** 主题 id → 后端配置 Theme 的 PascalCase 名（SettingsPage 复用）。 */
+/** 主题 id → 后端配置 Theme 的规范英文名（SettingsPage / ThemeDialog 复用）。
+ * 规范写法就是这份英文 PascalCase（Obsidian / Silver / Violet / Emerald /
+ * Crimson / Sky，与 C# 默认配置一致；后端 `AppConfig::from_json` 读入时也
+ * 按此归一化）。写配置只许用这张表，不许直接写中文名。 */
 export const THEME_ID_TO_NAME: Record<ThemeId, string> = {
   obsidian: "Obsidian",
   silver: "Silver",
@@ -47,6 +50,24 @@ export const THEME_ID_TO_NAME: Record<ThemeId, string> = {
   emerald: "Emerald",
   crimson: "Crimson",
   sky: "Sky",
+};
+
+/** 配置 Theme 名 → 主题 id（读入用，兼容两种写法）。
+ * 旧版本主题弹窗保存时写的是中文名（翡翠绿茵等），已写入的旧配置文件
+ * 仍能读回来；规范写法是上面的英文名，新写入只走英文。 */
+export const THEME_NAME_TO_ID: Record<string, ThemeId> = {
+  Obsidian: "obsidian",
+  Silver: "silver",
+  Violet: "violet",
+  Emerald: "emerald",
+  Crimson: "crimson",
+  Sky: "sky",
+  黑曜极夜: "obsidian",
+  霜银流光: "silver",
+  玄夜幻紫: "violet",
+  翡翠绿茵: "emerald",
+  绯焰流火: "crimson",
+  天蓝晴空: "sky",
 };
 
 function readStoredTheme(): ThemeId {

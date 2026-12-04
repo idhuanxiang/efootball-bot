@@ -27,5 +27,21 @@
   <body>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
+    <script>
+      // 启动看门狗：8 秒后 #root 仍为空，说明前端没挂载（白屏），就地显示错误而不是一片空白。
+      setTimeout(function () {
+        var root = document.getElementById("root");
+        if (root && root.childElementCount === 0) {
+          var d = document.createElement("div");
+          d.setAttribute(
+            "style",
+            "position:fixed;inset:0;background:#0a0a0c;color:#e8e8ea;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;font-family:sans-serif;text-align:center;padding:24px;z-index:9999",
+          );
+          d.innerHTML =
+            "<div style='font-size:17px;font-weight:600'>界面没有加载出来</div><div style='font-size:13px;color:#9a9aa0;line-height:1.7'>前端资源加载失败或 WebView2 初始化异常。<br>可以先重启应用；仍不行请在工具 → 反馈里附上本次日志。</div><button onclick='location.reload()' style='margin-top:4px;padding:8px 22px;border-radius:8px;border:1px solid #3a3a40;background:#1c1c20;color:#e8e8ea;cursor:pointer'>重新加载</button>";
+          document.body.appendChild(d);
+        }
+      }, 8000);
+    </script>
   </body>
 </html>
