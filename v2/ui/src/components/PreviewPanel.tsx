@@ -2,8 +2,11 @@ import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
   friendlyInvokeError,
   previewFrame,
+  previewStart,
+  previewStatus,
+  previewStop,
 } from "../api";
-import type { PreviewFrameDto } from "../api";
+import type { PreviewFrameDto, PreviewStatusDto } from "../api";
 import { enqueueFrame } from "../annotationQueue";
 import { openStandaloneWindow } from "../openWindow";
 import {
@@ -21,7 +24,9 @@ import {
  * - C# 的 DWM 预览是 GPU 零拷贝、刷新率帧率、CPU ≈ 0；WebView 里没有
  *   等价物，v2 只能做节流帧流：前端按间隔轮询取帧（下限 500ms，
  *   设置里的 PreviewIntervalMs 低于 500ms 时按 500ms 取，不骗帧率）。
- * - 无帧时命令返回 Err，面板如实显示“暂无预览帧”，不返回旧帧/空白图。
+ * - 无帧时命令返回 Err，面板不再只有一行“暂无预览帧”：按 `preview_status`
+ *   分态显示——未开启 / 等待第一帧 / 捕获失败（附后端最近错误）/ 黑帧 /
+ *   陈旧帧各有各的文案。
  * - 独占全屏下预览与悬浮窗都会被游戏盖住，C# 与 v2 同样受限；
  *   缓解办法是切无边框窗口化（网络页“全屏兼容”按钮）。
  */
@@ -52,6 +57,12 @@ export const PreviewPanel = memo(function PreviewPanel({
   const [grabMsg, setGrabMsg] = useState<string | null>(null);
   const [windowMsg, setWindowMsg] = useState<string | null>(null);
   const [fetchedAt, setFetchedAt] = useState<string | null>(null);
+  // 独立预览状态（分态文案的依据）；只在字段变化时才 setState，
+  // 避免每 500ms 一个新对象逼面板重渲染。
+  const [status, setStatus] = useState<PreviewStatusDto | null>(null);
+  const statusRef = useRef<PreviewStatusDto | null>(null);
+  // standalone 窗口自动开启失败时记下原因（面板如实显示）。
+  const [autoStartError, setAutoStartError] = useState<string | null>(null);
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
   // 上一帧的 at：帧环 500ms 才编码一帧，轮询多半取到同一帧。
@@ -59,6 +70,23 @@ export const PreviewPanel = memo(function PreviewPanel({
 
   const fetchFrame = useCallback(async () => {
     if (pausedRef.current) return;
+    try {
+      const s = await previewStatus();
+      const prev = statusRef.current;
+      if (
+        !prev ||
+        prev.running !== s.running ||
+        prev.error !== s.error ||
+        prev.has_frame !== s.has_frame ||
+        prev.black !== s.black ||
+        prev.stale !== s.stale
+      ) {
+        statusRef.current = s;
+        setStatus(s);
+      }
+    } catch {
+      /* 状态读失败不挡取帧；面板沿用旧状态，取帧失败仍走 error 文案 */
+    }
     try {
       const f = await previewFrame();
       // at 不变说明是同一帧，不换 state——否则每 500ms 一个新 base64
@@ -79,6 +107,47 @@ export const PreviewPanel = memo(function PreviewPanel({
     const t = window.setInterval(() => void fetchFrame(), effectiveInterval);
     return () => window.clearInterval(t);
   }, [fetchFrame, effectiveInterval]);
+
+  // standalone 窗口：打开即自动开独立预览（否则窗口里永远是“未开启”）；
+  // 本窗口启动的预览随窗口关闭而停（挂机页开关已开的则不动——那是主窗口的）。
+  useEffect(() => {
+    if (!standalone) return;
+    let owned = false;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const s = await previewStatus();
+        if (cancelled) return;
+        if (!s.running) {
+          await previewStart();
+          owned = true;
+        }
+      } catch (err) {
+        if (!cancelled) setAutoStartError(friendlyInvokeError(err));
+      }
+    })();
+    return () => {
+      cancelled = true;
+      if (owned) void previewStop();
+    };
+  }, [standalone]);
+
+  // 无帧时的分态文案（不要只有一行“暂无预览帧”）：捕获失败附后端最近
+  // 错误；未开启告诉用户去哪开；取帧中说明在等第一帧。
+  const emptyText = !frame
+    ? status?.error
+      ? `预览捕获失败：${status.error}`
+      : !status
+        ? error ?? "暂无预览帧（挂机未启动或尚未收到第一帧）"
+        : !status.running
+          ? standalone
+            ? autoStartError
+              ? `独立预览开启失败：${autoStartError}`
+              : "正在开启预览…"
+            : "预览未开启：点「开启预览」，或开始挂机后自动取帧"
+          : "正在取帧，请稍候（已定位到游戏窗口，等待第一帧）"
+    : null;
+  const emptyDanger = Boolean(status?.error) || Boolean(autoStartError);
 
   const onGrab = () => {
     if (!frame) return;
@@ -118,8 +187,13 @@ export const PreviewPanel = memo(function PreviewPanel({
               className="block max-h-[46vh] w-full object-contain"
             />
           ) : (
-            <p className="p-6 text-center text-sm" style={{ color: "var(--text-muted)" }}>
-              {error ?? "暂无预览帧（挂机未启动或尚未收到第一帧）"}
+            <p
+              className="p-6 text-center text-sm"
+              style={{
+                color: emptyDanger ? "var(--danger)" : "var(--text-muted)",
+              }}
+            >
+              {emptyText}
             </p>
           )}
           {frame ? (
@@ -134,6 +208,11 @@ export const PreviewPanel = memo(function PreviewPanel({
         {frame?.black ? (
           <p className="mt-2 text-sm" style={{ color: "var(--warn)" }}>
             当前帧为黑帧（游戏最小化 / 停靠移出屏幕 / 画面未出都可能出黑帧）。
+          </p>
+        ) : null}
+        {status?.stale && frame ? (
+          <p className="mt-2 text-sm" style={{ color: "var(--warn)" }}>
+            预览帧已陈旧（超过 10 秒无新帧，捕获可能已断开）。
           </p>
         ) : null}
       </div>
@@ -177,8 +256,13 @@ export const PreviewPanel = memo(function PreviewPanel({
             className="block max-h-[46vh] w-full object-contain"
           />
         ) : (
-          <p className="p-6 text-center text-sm" style={{ color: "var(--text-muted)" }}>
-            {error ?? "暂无预览帧（挂机未启动或尚未收到第一帧）"}
+          <p
+            className="p-6 text-center text-sm"
+            style={{
+              color: emptyDanger ? "var(--danger)" : "var(--text-muted)",
+            }}
+          >
+            {emptyText}
           </p>
         )}
       </div>
@@ -186,6 +270,11 @@ export const PreviewPanel = memo(function PreviewPanel({
       {frame?.black ? (
         <p className="mt-2 text-sm" style={{ color: "var(--warn)" }}>
           当前帧为黑帧（游戏最小化 / 停靠移出屏幕 / 画面未出都可能出黑帧）。
+        </p>
+      ) : null}
+      {status?.stale && frame ? (
+        <p className="mt-2 text-sm" style={{ color: "var(--warn)" }}>
+          预览帧已陈旧（超过 10 秒无新帧，捕获可能已断开）。
         </p>
       ) : null}
       {grabMsg ? (

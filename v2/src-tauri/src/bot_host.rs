@@ -312,6 +312,106 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// 配置 + 窗口句柄 → `v2-vision` 的后端名（与 `BotEngine::capture_backend_name`
+/// 同款映射：WGC 有真实窗口走 `wgc`，无窗口走 `auto` 探测链）。
+#[cfg(target_os = "windows")]
+fn capture_backend_name(mode: v2_core::config::CaptureMode, hwnd: isize) -> &'static str {
+    use v2_core::config::CaptureMode;
+    match mode {
+        CaptureMode::Wgc if hwnd != 0 => "wgc",
+        CaptureMode::Wgc => "auto",
+        CaptureMode::Dxgi => "dxgi",
+        CaptureMode::Unknown(_) => "auto",
+    }
+}
+
+/// 独立预览线程（表五“预览（用户已报）”）：不依赖挂机会话，按游戏窗口
+/// 开捕获器取帧进同一帧环（`TappingCapturer` 包一层，与 worker 同款）。
+///
+/// - 找不到窗口：记“未找到游戏窗口，请先启动游戏”，每 2s 重试
+///   （窗口可能稍后才启动）；
+/// - 首选后端打不开：走一次 `auto` 探测链（与 worker 同款），再失败
+///   记错、2s 后重开；
+/// - 取帧连续 5 次出错：丢掉捕获器重开（窗口可能换了/最小化了）；
+/// - 停止标志每拍都查：`next_frame(500)` 超时 + 2s 等待都是切片睡，
+///   正常 1s 内退出。
+#[cfg(target_os = "windows")]
+fn standalone_preview_loop(
+    stop: Arc<AtomicBool>,
+    last_error: Arc<Mutex<Option<String>>>,
+    ring: FrameRing,
+    data_dir: PathBuf,
+    mode: v2_core::config::CaptureMode,
+) {
+    // `TappingCapturer::next_frame` 是 trait 方法（与 worker 循环同款就地引）。
+    use v2_vision::Capturer;
+    while !stop.load(Ordering::Relaxed) {
+        let Some(hwnd) = crate::tools::find_game_window() else {
+            set_preview_error(&last_error, "未找到游戏窗口，请先启动游戏".to_string());
+            sleep_or_stop(&stop, Duration::from_secs(2));
+            continue;
+        };
+        let hwnd_isize = hwnd.0 as isize;
+        let backend = capture_backend_name(mode, hwnd_isize);
+        let capturer =
+            match v2_vision::open_capturer_with_data_dir(backend, hwnd_isize, data_dir.clone()) {
+                Ok(c) => c,
+                Err(first_err) => {
+                    match v2_vision::open_capturer_with_data_dir(
+                        "auto",
+                        hwnd_isize,
+                        data_dir.clone(),
+                    ) {
+                        Ok(c) => c,
+                        Err(auto_err) => {
+                            set_preview_error(
+                                &last_error,
+                                format!(
+                                "捕获器打开失败（首选 {backend}：{first_err}；auto：{auto_err}）"
+                            ),
+                            );
+                            sleep_or_stop(&stop, Duration::from_secs(2));
+                            continue;
+                        }
+                    }
+                }
+            };
+        *lock(&last_error) = None;
+        let mut tapping = frame_ring::TappingCapturer::new(capturer, Arc::clone(&ring));
+        let mut consecutive_errors = 0u32;
+        while !stop.load(Ordering::Relaxed) {
+            match tapping.next_frame(500) {
+                Ok(_) => consecutive_errors = 0,
+                Err(e) => {
+                    consecutive_errors += 1;
+                    set_preview_error(&last_error, format!("取帧失败（{e}）"));
+                    if consecutive_errors >= 5 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 独立预览线程记最近一次捕获错误（状态命令读它；成功开捕获器后清掉）。
+#[cfg(target_os = "windows")]
+fn set_preview_error(last_error: &Arc<Mutex<Option<String>>>, msg: String) {
+    *lock(last_error) = Some(msg);
+}
+
+/// 可中断的睡眠：每 100ms 查一次停止标志（独立预览线程的 2s 等待用）。
+#[cfg(target_os = "windows")]
+fn sleep_or_stop(stop: &AtomicBool, dur: Duration) {
+    let start = Instant::now();
+    while start.elapsed() < dur {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// 线程 join 失败时 panic 负载的可读文本（`&str` / `String` 常见两种）。
 fn panic_payload(err: &Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = err.downcast_ref::<&str>() {
@@ -391,6 +491,31 @@ pub struct SetConfigResult {
     /// 改了但需重启挂机才生效的配置段。
     pub needs_restart: Vec<String>,
     pub message: String,
+}
+
+/// 独立预览线程的状态（表五“预览（用户已报）”）：点“开启预览”即按游戏
+/// 窗口开 WGC/DXGI 取帧进同一帧环，不依赖挂机会话；会话启动后 `start`
+/// 先停掉它，worker 复用同一帧环，不双开捕获器。
+struct StandalonePreview {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+    last_error: Arc<Mutex<Option<String>>>,
+}
+
+/// `preview_status` 的返回值：面板按无帧原因分态显示，不要只有一行
+/// “暂无预览帧”。
+#[derive(Debug, Clone, Serialize)]
+pub struct PreviewStatusDto {
+    /// 独立预览线程在跑，或挂机会话在跑（会话帧环同样喂预览）。
+    pub running: bool,
+    /// 独立预览最近一次捕获错误（会话运行时为空——会话的错误走 bot_status）。
+    pub error: Option<String>,
+    /// 帧环里是否有帧。
+    pub has_frame: bool,
+    /// 最新帧是否基本全黑。
+    pub black: bool,
+    /// 最新帧是否陈旧（>10s 无新帧，`STALE_AFTER` 同口径）。
+    pub stale: bool,
 }
 
 /// G30：`preview_frame` 的返回值（PNG base64 + 元信息）。
@@ -1043,6 +1168,9 @@ pub struct BotHost {
     measure_cancel: Arc<AtomicBool>,
     /// G30：预览帧环（最新 1 帧 PNG，worker 线程写、命令侧读）。
     frame_ring: FrameRing,
+    /// 独立预览（表五“预览（用户已报）”）：不依赖挂机会话的取帧线程；
+    /// 会话启动后 `start` 先停掉它，worker 复用同一帧环，不双开捕获器。
+    preview: Arc<Mutex<Option<StandalonePreview>>>,
     /// G23：通知推送层（合并节流 + 每日配额 + 运行摘要 + 生命周期）。
     notify: Arc<Feed>,
     /// G25：采样状态（手动采样开关/间隔/当日计数 + 可疑帧节流）。
@@ -1200,6 +1328,7 @@ impl BotHost {
             net_last_ms: Arc::new(Mutex::new(HashMap::new())),
             measure_cancel: Arc::new(AtomicBool::new(false)),
             frame_ring: frame_ring::new_frame_ring(),
+            preview: Arc::new(Mutex::new(None)),
             notify: Arc::new(Feed::new()),
             sampling: sampling::new_sampling(),
             lan: Arc::new(Mutex::new(None)),
@@ -1394,6 +1523,10 @@ impl BotHost {
         let outcome = self.start_inner(scenario_id);
         if outcome.is_err() {
             lock(&self.state).starting = false;
+        } else {
+            // 会话起来了：独立预览让位，worker 独占捕获器（同帧环不断流）；
+            // 启动失败时不动它，预览继续跑。
+            self.stop_standalone_preview();
         }
         outcome
     }
@@ -1928,6 +2061,113 @@ impl BotHost {
                 screen,
             }),
             None => Err("暂无预览帧（挂机未启动或尚未收到第一帧）".to_string()),
+        }
+    }
+
+    /// 独立预览：开启（表五“预览（用户已报）”）。
+    ///
+    /// 会话在跑时不另开线程，复用会话帧环，只回提示；已在跑时直接回提示，
+    /// 不重复起线程；线程意外退出过（panic）时先回收再重起。成功返回一句
+    /// 提示（前端当 transient 消息显示）；Linux 上捕获本身不支持，返回 Err。
+    pub fn preview_start(&self) -> Result<String, String> {
+        #[cfg(not(target_os = "windows"))]
+        {
+            Err("独立预览仅支持 Windows（屏幕捕获 DXGI/WGC 是 Windows API）".to_string())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if lock(&self.state).running {
+                return Ok("会话运行中，预览复用会话帧环".to_string());
+            }
+            // 线程意外退出过：回收句柄（join 掉 panic）再重起，否则
+            // entry 永远占着 Some，preview_start 会一直谎称“已在运行”。
+            let dead = lock(&self.preview)
+                .as_ref()
+                .map(|e| {
+                    e.handle
+                        .as_ref()
+                        .map(JoinHandle::is_finished)
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if dead {
+                if let Some(mut entry) = lock(&self.preview).take() {
+                    if let Some(handle) = entry.handle.take() {
+                        let _ = handle.join();
+                    }
+                }
+            } else if lock(&self.preview).is_some() {
+                return Ok("预览已在运行".to_string());
+            }
+            let mode = self.load_config().capture_mode;
+            let stop = Arc::new(AtomicBool::new(false));
+            let last_error = Arc::new(Mutex::new(None));
+            let ring = Arc::clone(&self.frame_ring);
+            let data_dir = self.data_dir.clone();
+            let handle = thread::Builder::new()
+                .name("standalone-preview".to_string())
+                .spawn({
+                    let stop = Arc::clone(&stop);
+                    let last_error = Arc::clone(&last_error);
+                    move || {
+                        standalone_preview_loop(stop, last_error, ring, data_dir, mode);
+                    }
+                })
+                .map_err(|e| format!("独立预览线程启动失败：{e}"))?;
+            *lock(&self.preview) = Some(StandalonePreview {
+                stop,
+                handle: Some(handle),
+                last_error,
+            });
+            self.log("info", "独立预览已开启（未启动挂机，按游戏窗口取帧）");
+            Ok("独立预览已开启".to_string())
+        }
+    }
+
+    /// 独立预览：停止（置停止标志并 join 线程；`next_frame` 超时 500ms，
+    /// 正常情况下 1s 内退出）。
+    pub fn preview_stop(&self) {
+        self.stop_standalone_preview();
+    }
+
+    /// 停掉独立预览线程（无线程时为空操作）。`start` 成功后也调它，
+    /// 让会话 worker 独占捕获器。
+    fn stop_standalone_preview(&self) {
+        let entry = lock(&self.preview).take();
+        if let Some(mut entry) = entry {
+            entry.stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = entry.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// 独立预览：状态（面板按无帧原因分态显示的依据）。
+    #[must_use]
+    pub fn preview_status(&self) -> PreviewStatusDto {
+        let error_handle = lock(&self.preview)
+            .as_ref()
+            .map(|e| Arc::clone(&e.last_error));
+        let standalone_running = lock(&self.preview)
+            .as_ref()
+            .map(|e| e.handle.as_ref().map(|h| !h.is_finished()).unwrap_or(false))
+            .unwrap_or(false);
+        let (has_frame, black, stale) = match self.frame_ring.lock().ok().and_then(|g| g.clone()) {
+            Some(f) => (
+                true,
+                f.black,
+                f.at.elapsed()
+                    .map(|d| d >= frame_ring::STALE_AFTER)
+                    .unwrap_or(false),
+            ),
+            None => (false, false, false),
+        };
+        PreviewStatusDto {
+            running: standalone_running || lock(&self.state).running,
+            error: error_handle.and_then(|e| lock(&e).clone()),
+            has_frame,
+            black,
+            stale,
         }
     }
 
@@ -4119,6 +4359,24 @@ pub fn preview_frame(host: State<'_, BotHost>) -> Result<PreviewFrameDto, String
     host.preview_frame()
 }
 
+/// 独立预览：开启（不依赖挂机会话；会话在跑时复用会话帧环，只回提示）。
+#[tauri::command(rename_all = "snake_case")]
+pub fn preview_start(host: State<'_, BotHost>) -> Result<String, String> {
+    host.preview_start()
+}
+
+/// 独立预览：停止。
+#[tauri::command(rename_all = "snake_case")]
+pub fn preview_stop(host: State<'_, BotHost>) {
+    host.preview_stop()
+}
+
+/// 独立预览：状态（在跑/最近错误/有无帧/黑帧/陈旧；面板分态显示的依据）。
+#[tauri::command(rename_all = "snake_case")]
+pub fn preview_status(host: State<'_, BotHost>) -> PreviewStatusDto {
+    host.preview_status()
+}
+
 /// G36：满级换人一次性测试（启动 `intlswaptest` 模块；未注册返回 Err）。
 /// async：`start` 要等引擎锁（与 `bot_start` 同理），不能跑在 UI 线程上。
 #[tauri::command(rename_all = "snake_case")]
@@ -4332,6 +4590,36 @@ mod tests {
     fn preview_frame_errors_without_frame() {
         let host = BotHost::new();
         assert!(host.preview_frame().is_err());
+    }
+
+    /// 独立预览：闲置时状态如实报未运行、无帧、无错误。
+    #[test]
+    fn preview_status_idle_reports_not_running() {
+        let host = BotHost::new();
+        let s = host.preview_status();
+        assert!(!s.running);
+        assert!(!s.has_frame);
+        assert!(!s.black);
+        assert!(!s.stale);
+        assert!(s.error.is_none());
+    }
+
+    /// 独立预览：Linux 上捕获本身不支持，开启即明确拒绝（不是静默无帧）。
+    #[test]
+    #[cfg(not(target_os = "windows"))]
+    fn preview_start_rejected_on_linux() {
+        let host = BotHost::new();
+        let err = host.preview_start().expect_err("Linux 上应拒绝开启独立预览");
+        assert!(err.contains("仅支持 Windows"), "实际：{err}");
+    }
+
+    /// 独立预览：停止是幂等的（没开过也安全）。
+    #[test]
+    fn preview_stop_is_idempotent() {
+        let host = BotHost::new();
+        host.preview_stop();
+        host.preview_stop();
+        assert!(!host.preview_status().running);
     }
 
     #[test]

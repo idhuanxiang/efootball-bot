@@ -92,6 +92,20 @@ export interface PreviewFrameDto {
   screen?: string | null;
 }
 
+/** 独立预览状态（`preview_status`）：面板按无帧原因分态显示的依据。 */
+export interface PreviewStatusDto {
+  /** 独立预览线程在跑，或挂机会话在跑（会话帧环同样喂预览）。 */
+  running: boolean;
+  /** 独立预览最近一次捕获错误（会话运行时为 null）。 */
+  error: string | null;
+  /** 帧环里是否有帧。 */
+  has_frame: boolean;
+  /** 最新帧是否基本全黑。 */
+  black: boolean;
+  /** 最新帧是否陈旧（>10s 无新帧）。 */
+  stale: boolean;
+}
+
 /** G29 LAN 监控服务状态。 */
 export interface LanStatus {
   running: boolean;
@@ -883,6 +897,24 @@ export async function deleteLogFile(path: string): Promise<OkMessage> {
 /** G30：帧环最新 1 帧（PNG base64）；无帧时抛错，调用方按“暂无预览帧”展示。 */
 export async function previewFrame(): Promise<PreviewFrameDto> {
   return call<PreviewFrameDto>("preview_frame");
+}
+
+/**
+ * 独立预览：开启（不依赖挂机会话，按游戏窗口取帧进同一帧环）。
+ * 会话在跑时只回提示“会话运行中，预览复用会话帧环”，不另开线程。
+ */
+export async function previewStart(): Promise<string> {
+  return call<string>("preview_start");
+}
+
+/** 独立预览：停止。 */
+export async function previewStop(): Promise<void> {
+  return call<void>("preview_stop");
+}
+
+/** 独立预览：状态（在跑/最近错误/有无帧/黑帧/陈旧）。 */
+export async function previewStatus(): Promise<PreviewStatusDto> {
+  return call<PreviewStatusDto>("preview_status");
 }
 
 /**

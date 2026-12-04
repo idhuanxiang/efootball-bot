@@ -11,6 +11,8 @@ import {
   getLogs,
   listModules,
   manualStopReport,
+  previewStart,
+  previewStop,
   setConfig,
 } from "../api";
 import type { AppConfig, BotModule, BotStatus, LogEntry } from "../api";
@@ -397,9 +399,47 @@ export default function BotPage({
   // 右栏页签：全部 = 画面 + 日志；统计接现有 bot_status，不造数据。
   const [railTab, setRailTab] = useState<"all" | "preview" | "stats" | "log">("all");
   const [previewOn, setPreviewOn] = useState(false);
+  const [previewMsg, setPreviewMsg] = useState<string | null>(null);
   // 状态来自共享 BotStatusProvider（全应用唯一的 1s 轮询），本页
   // 不再自己轮询 bot_status；动作返回的状态经 updateStatus 并入共享态。
   const { status, error: statusError, updateStatus, markTransition } = useBotStatus();
+
+  // 独立预览：开关拨动即调后端 preview_start / preview_stop（不只是
+  // 本地 state——旧版开关只改本地态，点“开启预览”实际什么都没做）。
+  // 会话在跑时 preview_start 只回提示、不另开线程（后端已处理）。
+  const togglePreview = useCallback(async () => {
+    const next = !previewOn;
+    setPreviewOn(next);
+    if (next) {
+      try {
+        setPreviewMsg(await previewStart());
+      } catch (err) {
+        setPreviewMsg(friendlyInvokeError(err));
+        setPreviewOn(false);
+      }
+    } else {
+      await previewStop();
+      setPreviewMsg(null);
+    }
+  }, [previewOn]);
+
+  // 独立预览：会话结束（running true→false）时开关还开着，重新拉起
+  // 独立预览线程——`start` 成功时后端已先停掉它，会话一停画面就断，
+  // 必须接回来；会话在跑期间帧环由 worker 喂，不用管。
+  const prevRunningForPreviewRef = useRef<boolean | undefined>(undefined);
+  useEffect(() => {
+    const was = prevRunningForPreviewRef.current;
+    prevRunningForPreviewRef.current = status?.running;
+    if (was === true && status?.running === false && previewOn) {
+      void (async () => {
+        try {
+          setPreviewMsg(await previewStart());
+        } catch (err) {
+          setPreviewMsg(friendlyInvokeError(err));
+        }
+      })();
+    }
+  }, [status?.running, previewOn]);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [switching, setSwitching] = useState(false);
@@ -728,10 +768,15 @@ export default function BotPage({
     <div>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-sm font-semibold">实时画面</span>
-        <GhostButton onClick={() => setPreviewOn((v) => !v)}>
+        <GhostButton onClick={() => void togglePreview()}>
           {previewOn ? "关闭预览" : "开启预览"}
         </GhostButton>
       </div>
+      {previewMsg ? (
+        <p className="mt-2 text-xs" style={{ color: "var(--text-secondary)" }}>
+          {previewMsg}
+        </p>
+      ) : null}
       <div className="mt-2">
         {previewOn ? (
           <PreviewPanel bare intervalMs={config?.PreviewIntervalMs} />
