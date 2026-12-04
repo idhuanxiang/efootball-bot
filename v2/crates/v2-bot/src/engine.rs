@@ -157,6 +157,8 @@ pub struct SideChannelOutcome {
     /// v2 尚未接入，**不发** `on_restarted(false)` 假失败回调——假失败会烧掉
     /// OnlyKeyMatches 的熔断额度。宿主据此记 `last_error` / 接线真重启）。
     pub restart_requested: bool,
+    /// 场景子流程攒下的日志行（G15② 巡逻逐人日志等，宿主按 `info` 记环）。
+    pub logs: Vec<String>,
 }
 /// `apply_hot_config` 的结果：`applied` = 已热更新的段；`needs_restart` =
 /// 改了但要下次重启才生效的段（手柄后端 / 捕获后端 / OCR 引擎 / 热键 /
@@ -745,7 +747,11 @@ impl BotEngine {
         let Some(i) = self.active else {
             return out;
         };
-        // 三个信号一次性读出来（take_* 会消费），再应用，避免借用冲突。
+        // 信号一次性读出来（take_* 会消费），再应用，避免借用冲突。
+        // 日志与满级增量先读：接力/停机分支会提前 return，晚读就丢了。
+        out.logs = self.scenarios[i].take_pending_logs();
+        let maxed_delta = self.scenarios[i].take_maxed_delta();
+        self.maxed_count = self.maxed_count.saturating_add(maxed_delta);
         let stop = self.scenarios[i].should_stop();
         let handoff = self.scenarios[i].take_handoff();
         let restart = self.scenarios[i].take_restart_request();
@@ -1052,10 +1058,15 @@ impl BotEngine {
         // ① 弹窗优先，但三类专属页除外（B6）：关键比赛弹窗 / 暂停菜单 /
         // 购买确认由场景/MatchBrain 的专属处理接管——PopupBrain 的单枚 OK
         // 直接 Confirm 会抢掉 MatchBrain 的 Up+Confirm（关键比赛唯一关法）。
+        // G15②：场景正在多步操作专属页（满级换人巡逻）时同样让路——
+        // 球员动作/排序/筛选弹窗与普通弹窗同屏有「取消」等词，PopupBrain
+        // 先跑会抢按，巡逻控制器自己认屏。
         let popup_excluded = matches!(
             page,
             PageKind::KeyMatchDialog | PageKind::MatchPause | PageKind::PurchaseDialog
-        );
+        ) || self
+            .active
+            .is_some_and(|i| self.scenarios[i].suppress_popup_brain());
         if !popup_excluded {
             let popup_action = self.popup.decide(obs);
             if popup_action != BotAction::Nothing {

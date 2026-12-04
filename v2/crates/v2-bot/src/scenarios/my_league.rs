@@ -19,8 +19,13 @@
 //! - 比赛内挂机节奏与场次记账只走引擎：本场景在比赛中只返回
 //!   `IdleTap`，停止场次由引擎调 [`MyLeagueScenario::check_match_stop`]
 //!   判定；
-//! - 满级换人巡检本体（`MaxLevelSwapBrain/Controller`，逐人像素探针）
-//!   未移植：只保留排队/进入/撞开赛链中止，见 `swap_active` 相关说明。
+//! - 满级换人巡检本体（G15②）：`crate::swap_controller::SwapController`
+//!   逐拍移植 C# `MaxLevelSwapController`（11 人巡检、能力点分配、后备换入、
+//!   排序/筛选只做一次、卡住逃生、700 轮保险丝）；像素探针与界面判定见
+//!   `crate::probes::SwapProbes` / `crate::max_level::classify_swap_screen`。
+//!   巡检激活期间引擎级弹窗大脑让路（`suppress_popup_brain`），逐人日志
+//!   经 `Scenario::take_pending_logs` 交给宿主；满级计数经
+//!   `take_maxed_delta` 交给引擎 `maxed_count`。
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -28,12 +33,12 @@ use std::time::{Duration, Instant};
 use v2_core::AppConfig;
 
 use crate::home_guide::ReturnToHomeGuide;
-use crate::max_level::read_player_status;
 use crate::post_match::PostMatchActivityController;
 use crate::scenarios::{
     classify_menu, cy, detect_difficulty_options, find_tile_offset, has_ok_button, word_contains,
     MenuScreen, Seq, DIFFICULTIES,
 };
+use crate::swap_controller::SwapController;
 use crate::{BotAction, Observation, Scenario};
 
 /// 道具类别（与游戏内「我的联赛物品」页一一对应）。
@@ -278,14 +283,14 @@ pub struct MyLeagueScenario {
     panel_flick_done: bool,
     /// 挑战面板已按 RsFlick(Right) 切换的次数（G17：两次后失败收回）。
     panel_switch_attempts: u32,
-    /// 站位页读到过满级证据（G15②：读到也只记录，仍安全退出）。
+    /// 本轮巡检检出过满级球员（控制器 `maxed_count() > 0` 时置位）。
     swap_maxed_seen: bool,
     matches_since_swap: i32,
     swap_active: bool,
     swap_test_only: bool,
     swap_seen: bool,
-    /// 满级换人巡检因无像素探针而安全中止过一次（见模块文档）。
-    swap_skipped_no_probe: bool,
+    /// 满级换人 11 人巡逻控制器（G15②；`swap_active` 为真时独占流程）。
+    swap_controller: SwapController,
     skip_count: i32,
     skip_fail_streak: i32,
     skip_requested_for_this_match: bool,
@@ -351,7 +356,7 @@ impl MyLeagueScenario {
             swap_active: false,
             swap_test_only: false,
             swap_seen: false,
-            swap_skipped_no_probe: false,
+            swap_controller: SwapController::new(),
             skip_count: 0,
             skip_fail_streak: 0,
             skip_requested_for_this_match: false,
@@ -410,13 +415,7 @@ impl MyLeagueScenario {
         self.next_match_is_key
     }
 
-    /// 满级换人巡检是否因无像素探针而安全中止过。
-    #[must_use]
-    pub fn swap_skipped_no_probe(&self) -> bool {
-        self.swap_skipped_no_probe
-    }
-
-    /// 站位页读到过满级证据（G15②：只记录，不改变安全退出行为）。
+    /// 本轮巡检是否检出过满级球员。
     #[must_use]
     pub fn swap_maxed_seen(&self) -> bool {
         self.swap_maxed_seen
@@ -880,9 +879,8 @@ impl MyLeagueScenario {
         }
     }
 
-    /// 满级换人巡检入口（C# `HandleMaxLevelSwapAsync` 的排队/进入/中止部分；
-    /// 巡检本体未移植，见模块文档）。
-    /// 返回 `Some(action)` = 已接管本轮。
+    /// 满级换人巡检入口（G15②，C# `HandleMaxLevelSwapAsync` 的排队/进入/
+    /// 中止部分 + `SwapController` 驱动）。返回 `Some(action)` = 已接管本轮。
     fn handle_max_level_swap(
         &mut self,
         screen: MenuScreen,
@@ -909,28 +907,19 @@ impl MyLeagueScenario {
                 )
             {
                 self.swap_active = false;
+                self.swap_controller.reset();
                 return None;
             }
-            if screen == MenuScreen::LeagueSquadPage {
-                // G15②：先用 `max_level` 读数试一次（详情页数据栏才有
-                // 「等级」「能力点」表头；站位页本身不印等级，读不出是常态）。
-                // 读到满级证据只记录，仍安全退出——完整 11 人巡逻控制器
-                // 须在站位页/详情页/弹窗之间多步跳转，无 Windows 真机帧
-                // 验证就盲发导航风险高（按错 = 换错人），本批不落地。
-                if let Some(status) = read_player_status(obs) {
-                    if status.is_maxed() {
-                        self.swap_maxed_seen = true;
-                    }
-                }
-                // 已进首发站位页：逐人满级探针需要像素，无法继续；
-                // 安全退出（B 回主页），绝不在阵容页乱按。
+            // 巡逻控制器独占本轮；返回 None = 巡检结束，交还正常流程。
+            let action = self.swap_controller.step(obs);
+            if self.swap_controller.maxed_count() > 0 {
+                self.swap_maxed_seen = true;
+            }
+            if action.is_none() {
                 self.swap_active = false;
                 self.swap_seen = true;
-                self.swap_skipped_no_probe = true;
-                return Some(BotAction::Back);
             }
-            // 等待站位页出现。
-            return Some(BotAction::Wait(900));
+            return action;
         }
         if !cfg.my_league.auto_swap_max_level && !self.swap_queued && !self.swap_test_only {
             return None;
@@ -944,6 +933,7 @@ impl MyLeagueScenario {
             self.matches_since_swap = 0;
             self.swap_seen = true;
             self.swap_active = true;
+            self.swap_controller.start_on_plan();
             return Some(BotAction::Wait(900));
         }
         if screen != MenuScreen::LeaguePage || !obs.contains_joined("前往比赛") {
@@ -953,6 +943,7 @@ impl MyLeagueScenario {
         self.matches_since_swap = 0;
         self.swap_seen = true;
         self.swap_active = true;
+        self.swap_controller.start_from_home();
         // 主页底栏 Y 打开比赛计划（首发站位页）。
         Some(BotAction::PressY)
     }
@@ -1211,6 +1202,22 @@ impl Scenario for MyLeagueScenario {
 
     fn match_skip_blocked(&self) -> bool {
         self.skip_blocked_this_match
+    }
+
+    // G15②：巡逻控制器攒下的逐人日志行（消费一次，引擎读走交宿主）。
+    fn take_pending_logs(&mut self) -> Vec<String> {
+        self.swap_controller.take_pending_logs()
+    }
+
+    // G15②：巡逻检出的新增满级球员数（消费一次，引擎加到 maxed_count）。
+    fn take_maxed_delta(&mut self) -> u32 {
+        self.swap_controller.take_maxed_delta()
+    }
+
+    // G15②：巡检激活期间多步操作专属页（球员动作/排序/筛选弹窗），
+    // 引擎级弹窗大脑让路，否则 PopupBrain 会在同屏抢按。
+    fn suppress_popup_brain(&self) -> bool {
+        self.swap_active
     }
 
     fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {

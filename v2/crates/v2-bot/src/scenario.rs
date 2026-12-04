@@ -40,6 +40,25 @@ pub trait Scenario: Send {
         false
     }
 
+    /// 场景子流程攒下的日志行（消费一次）。引擎每轮 `run_step` 后调
+    /// `BotEngine::poll_side_channels` 读走，宿主记环；默认无日志。
+    fn take_pending_logs(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// 本轮新增的满级球员数（消费一次）。引擎加到 `maxed_count`
+    ///（G23 通知/每日统计共用该计数）；默认 0。
+    fn take_maxed_delta(&mut self) -> u32 {
+        0
+    }
+
+    /// 当前场景是否正在多步操作专属页（满级换人巡逻等），引擎级弹窗
+    /// 大脑（`PopupBrain`）应让路——专属弹窗与普通弹窗同屏有「取消」
+    /// 等词，`PopupBrain` 先跑会抢按；默认不让路。
+    fn suppress_popup_brain(&self) -> bool {
+        false
+    }
+
     /// 取走接力目标（周活动刷完后的 `AfterCompleteModule`），消费一次。
     fn take_handoff(&mut self) -> Option<String> {
         None

@@ -363,16 +363,41 @@ fn squad_maxed_obs() -> Observation {
 }
 
 #[test]
-fn my_league_swap_test_reads_max_level_then_exits_safely() {
-    // G15②：站位页读到满级证据只记录（`swap_maxed_seen`），仍安全退出（B），
-    // 绝不在阵容页盲导航——完整 11 人巡逻控制器须 Windows 真机帧验证。
+fn my_league_swap_test_patrol_starts_and_detects_maxed() {
+    // G15②：11 人巡逻控制器已落地，站位页不再安全退出——门将位进详情、
+    // X 开球员动作、弹窗「等级训练完成」判满级（能力点 0 直接换人），
+    // 满级计数经 `take_maxed_delta` 交给引擎。
     let mut s = MyLeagueScenario::swap_test();
     let c = cfg();
     let o = squad_maxed_obs();
     assert_eq!(classify_menu(&o), MenuScreen::LeagueSquadPage);
     assert_eq!(s.step(&o, &c), BotAction::Wait(900));
-    assert_eq!(s.step(&o, &c), BotAction::Back);
+    // Inspect：站位页 Y 进详情（门将位）。
+    assert_eq!(s.step(&o, &c), BotAction::PressY.with_wait(1300));
+    // DetailRead：详情页 X 开球员动作（「整体实力」是详情页右侧实有词，
+    // 保证 classify_menu 仍认站位页、启动引导不抢 B）。
+    let detail = obs(vec![
+        w("球员动作", 0.50, 0.90),
+        w("整体实力", 0.85, 0.20),
+        w("等级", 0.30, 0.35),
+        w("26/26", 0.30, 0.42),
+        w("能力点", 0.70, 0.35),
+        w("12", 0.70, 0.42),
+    ]);
+    assert_eq!(s.step(&detail, &c), BotAction::PressX.with_wait(1100));
+    // ActionPopup：满级 + 无橙圈徽标 → B 关弹窗直接换人。
+    let popup = obs(vec![
+        w("球员动作", 0.50, 0.30),
+        w("等级训练完成", 0.50, 0.40),
+        w("整体实力", 0.85, 0.20),
+        w("取消", 0.50, 0.80),
+    ]);
+    assert_eq!(s.step(&popup, &c), BotAction::Back.with_wait(1100));
     assert!(s.swap_maxed_seen());
+    assert_eq!(s.take_maxed_delta(), 1);
+    assert_eq!(s.take_maxed_delta(), 0);
+    // LineupSelect：回站位页 A 选中该球员。
+    assert_eq!(s.step(&o, &c), BotAction::Confirm.with_wait(1300));
 }
 
 #[test]

@@ -2677,6 +2677,10 @@ fn weekday_label(date: CalDate) -> &'static str {
 
 /// 把一次 `poll_side_channels` 的结果落到宿主状态（记日志 / 更新 `last_error`）。
 fn apply_side_channel(st: &mut HostState, outcome: &SideChannelOutcome) {
+    // G15②：场景子流程攒下的日志行（满级换人巡逻逐人日志等）。
+    for line in &outcome.logs {
+        st.push_log("info", line.clone());
+    }
     if outcome.stop_requested {
         st.push_log("info", "场景请求停止");
     }

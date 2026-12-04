@@ -20,6 +20,7 @@ pub mod post_match;
 pub mod probes;
 pub mod scenario;
 pub mod scheduler;
+pub mod swap_controller;
 pub mod title_grace;
 
 pub use action::BotAction;

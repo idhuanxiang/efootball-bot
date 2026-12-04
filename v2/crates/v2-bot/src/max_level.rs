@@ -451,7 +451,7 @@ pub fn level_candidates_from_words(words: &[&crate::Word]) -> Vec<(Option<u32>, 
             out.push((Some(1), None));
             continue;
         }
-        let sep = t.find(|c| c == '/' || c == ':');
+        let sep = t.find(['/', ':']);
         match sep {
             Some(i) => {
                 let before = digits_at_most(&t[..i], 2);
@@ -572,11 +572,9 @@ fn parse_level_pair_strict(text: &str) -> Option<(u32, u32)> {
 /// 纯数字 = 当前）。
 #[must_use]
 pub fn parse_level_pair_loose(sources: &[Option<String>]) -> Option<(u32, Option<u32>)> {
-    for s in sources {
-        if let Some(text) = s {
-            if let Some(p) = parse_level_pair_strict(text) {
-                return Some((p.0, Some(p.1)));
-            }
+    for text in sources.iter().flatten() {
+        if let Some(p) = parse_level_pair_strict(text) {
+            return Some((p.0, Some(p.1)));
         }
     }
     let mut cur: Option<u32> = None;
@@ -634,9 +632,7 @@ pub fn read_level_loose(obs: &Observation) -> Option<PlayerStatus> {
     let voted = vote_level(&candidates);
     let cur = direct.map(|p| p.0).or_else(|| voted.map(|p| p.0));
     let max = direct.and_then(|p| p.1).or_else(|| voted.and_then(|p| p.1));
-    let Some(cur) = cur else {
-        return None;
-    };
+    let cur = cur?;
     if max.is_none() && cur > 23 {
         return None;
     }
@@ -829,7 +825,7 @@ mod tests {
     #[test]
     fn level_candidates_and_vote() {
         // L/J/I 归一为 1；':' 当 '/'；纯数字 = 当前。
-        let words = vec![
+        let words = [
             w("L", 0.30, 0.40),
             w("26", 0.30, 0.40),
             w("1:26", 0.30, 0.40),
