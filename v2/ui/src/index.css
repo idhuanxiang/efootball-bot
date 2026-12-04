@@ -217,3 +217,40 @@ html[data-motion="reduced"] *::after {
   background: var(--danger);
   color: #fff;
 }
+
+/* RunBar 圆形图标按钮（对齐原版 RunBarControl 的 RunBarCircleBtn：26px 圆；停止钮用 RunBarStopBtn 的危险底色）。 */
+.runbar-circle-btn {
+  display: flex;
+  height: 26px;
+  width: 26px;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9999px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.runbar-circle-btn:hover {
+  background: var(--card);
+  color: var(--text-primary);
+}
+
+.runbar-circle-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.runbar-circle-btn-stop {
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent);
+  color: var(--danger);
+}
+
+.runbar-circle-btn-stop:hover {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+}

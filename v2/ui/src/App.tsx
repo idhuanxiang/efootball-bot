@@ -115,16 +115,13 @@ function TitleBar({
         data-tauri-drag-region
         className="flex min-w-0 flex-1 items-center gap-2"
       >
-        <span
-          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-base font-bold"
-          style={{
-            background:
-              "linear-gradient(135deg, var(--brand-from), var(--brand-to))",
-            color: "#fff",
-          }}
-        >
-          M
-        </span>
+        <img
+          src="/brandmark.png"
+          alt=""
+          width={28}
+          height={28}
+          className="h-7 w-7 shrink-0 rounded-lg"
+        />
         <span className="min-w-0 leading-tight">
           <span className="block truncate text-sm font-bold">
             eFootball 挂机助手
@@ -179,23 +176,71 @@ function TitleBar({
         <button
           type="button"
           className="titlebar-btn"
-          style={{ width: "auto", padding: "0 10px" }}
-          aria-label="找回游戏窗口"
-          title="找回被停靠移出屏幕的游戏窗口"
+          style={{ width: 32, height: 32, padding: 0, borderRadius: 8 }}
+          aria-label="窗口防卡死"
+          title="窗口防卡死：游戏窗口不在屏幕上、找不到或被停靠后回不来时，点此一键拉回"
           disabled={rescueBusy}
           onClick={() => void onRescue()}
         >
-          {rescueBusy ? "救援中…" : "救援窗口"}
+          {rescueBusy ? (
+            <svg
+              className="h-4 w-4 motion-safe:animate-spin"
+              viewBox="0 0 24 24"
+              fill="none"
+              aria-hidden="true"
+            >
+              <circle
+                cx="12"
+                cy="12"
+                r="9"
+                stroke="currentColor"
+                strokeOpacity="0.25"
+                strokeWidth="2"
+              />
+              <path
+                d="M21 12a9 9 0 0 0-9-9"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+              />
+            </svg>
+          ) : (
+            <svg
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.6"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M4 9V5.5A1.5 1.5 0 0 1 5.5 4H9 M15 4h3.5A1.5 1.5 0 0 1 20 5.5V9 M20 15v3.5a1.5 1.5 0 0 1-1.5 1.5H15 M9 20H5.5A1.5 1.5 0 0 1 4 18.5V15 M9.5 12h5 M12 9.5v5" />
+            </svg>
+          )}
         </button>
         <button
           type="button"
           className="titlebar-btn"
-          style={{ width: "auto", padding: "0 10px" }}
-          aria-label="主题设置"
-          title="主题设置（选择主题与外观风格）"
+          style={{ width: 32, height: 32, padding: 0, borderRadius: 8 }}
+          aria-label="主题与外观"
+          title="切换 6 套主题与外观风格（黑曜极夜 / 霜银流光 / 玄夜幻紫 / 翡翠绿茵 / 绯焰流火 / 天蓝晴空）"
           onClick={onOpenTheme}
         >
-          主题
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.6"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M12 3a9 9 0 1 0 0 18c.9 0 1.5-.8 1.3-1.6-.2-1 .6-1.9 1.6-1.9h1.5A3.6 3.6 0 0 0 21 13c0-5.2-4-8.8-9-8.8Z" />
+          </svg>
         </button>
         <button
           type="button"

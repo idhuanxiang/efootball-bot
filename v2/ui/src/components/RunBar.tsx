@@ -11,7 +11,6 @@ import type { BotModule, BotStatus } from "../api";
 import { useBotStatus } from "../botStatus";
 import { formatLastAction } from "../actionLabels";
 import { syncOverlayWithBot } from "../overlayAuto";
-import { AccentButton, GhostButton } from "./ui";
 
 /**
  * A4 全局 RunBar：运行中常驻、任何页面可见可控。
@@ -116,23 +115,31 @@ export function RunBar() {
           {error}
         </span>
       ) : null}
-      {status.paused ? (
-        <AccentButton disabled={busy} onClick={() => void run(botResume, "恢复")}>
-          {busy ? "执行中…" : "恢复"}
-        </AccentButton>
-      ) : (
-        <AccentButton disabled={busy} onClick={() => void run(botPause, "暂停")}>
-          {busy ? "执行中…" : "暂停"}
-        </AccentButton>
-      )}
-      <AccentButton disabled={busy} onClick={() => void run(botStop, "停止")}>
-        {busy ? "执行中…" : "停止"}
-      </AccentButton>
-      <div className="relative" ref={menuRef}>
-        <GhostButton disabled={busy} onClick={() => setMenuOpen((o) => !o)}>
-          切换模块 ▾
-        </GhostButton>
-        {menuOpen ? (
+      <div className="flex shrink-0 items-center gap-1">
+        <div className="relative" ref={menuRef}>
+          <button
+            type="button"
+            className="runbar-circle-btn"
+            aria-label="切换挂机模式"
+            title="切换模式：直接切到另一个挂机模式（先停当前再启动目标，不二次确认）"
+            disabled={busy}
+            onClick={() => setMenuOpen((o) => !o)}
+          >
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 14 14"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.35"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M2.5,4.8 H11.5 M9,2.3 L11.5,4.8 L9,7.3 M11.5,9.2 H2.5 M5,6.7 L2.5,9.2 L5,11.7" />
+            </svg>
+          </button>
+          {menuOpen ? (
           <div
             className="absolute right-0 z-40 mt-1 w-48 overflow-hidden rounded-xl py-1"
             style={{
@@ -170,6 +177,57 @@ export function RunBar() {
             )}
           </div>
         ) : null}
+        </div>
+        <button
+          type="button"
+          className="runbar-circle-btn"
+          aria-label={status.paused ? "继续挂机" : "暂停挂机"}
+          title={status.paused ? "继续挂机" : "暂停挂机"}
+          disabled={busy}
+          onClick={() =>
+            void run(
+              status.paused ? botResume : botPause,
+              status.paused ? "恢复" : "暂停",
+            )
+          }
+        >
+          {status.paused ? (
+            <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+              <path
+                d="M3.2,2.2 L10.2,6 L3.2,9.8 Z"
+                fill="currentColor"
+                stroke="currentColor"
+                strokeWidth="1"
+                strokeLinejoin="round"
+              />
+            </svg>
+          ) : (
+            <svg
+              width="12"
+              height="12"
+              viewBox="0 0 12 12"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              aria-hidden="true"
+            >
+              <path d="M3,2 V10 M9,2 V10" />
+            </svg>
+          )}
+        </button>
+        <button
+          type="button"
+          className="runbar-circle-btn runbar-circle-btn-stop"
+          aria-label="停止挂机"
+          title="停止挂机"
+          disabled={busy}
+          onClick={() => void run(botStop, "停止")}
+        >
+          <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+            <rect x="2" y="2" width="8" height="8" rx="1.5" fill="currentColor" />
+          </svg>
+        </button>
       </div>
     </div>
   );
