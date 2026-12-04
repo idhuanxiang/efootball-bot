@@ -29,6 +29,7 @@ import {
   SectionTitle,
 } from "../components/ui";
 import { WeekChart, formatDur } from "../components/WeekChart";
+import { formatLastAction } from "../actionLabels";
 
 function statusText(s: BotStatus): string {
   if (s.paused) return "已暂停";
@@ -459,7 +460,7 @@ export default function HomePage({
         ) : null}
         {bot && bot.last_action && (
           <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
-            最近动作：{bot.last_action}
+            最近动作：{formatLastAction(bot.last_action)}
           </p>
         )}
         {bot?.last_error && (

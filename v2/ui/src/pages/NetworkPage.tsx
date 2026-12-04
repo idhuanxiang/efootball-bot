@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   fixFullscreen,
   friendlyInvokeError,
@@ -20,6 +20,10 @@ import {
 import type { MatchSummaryDto, P2pStatus, TargetDto } from "../api";
 import type { NetStatus } from "../api";
 import {
+  isOverlayAutoEnabled,
+  setOverlayAutoEnabled,
+} from "../overlayAuto";
+import {
   AccentButton,
   Card,
   Checkbox,
@@ -37,11 +41,13 @@ import { Modal } from "../components/Modal";
  * 一律显示 "—"，不编造数据；后端命令未接入时友好降级。
  */
 
-/** 延迟类字段：-1 或非有限数表示未知。 */
+/** 延迟类字段：-1 或非有限数表示未知。P1-4：0 不显示成 “0 ms”——
+ * 本机 ping 全是 <1ms（ICMP 被本地/代理应答），0 是取整后的亚毫秒值，
+ * 显示 “<1ms” 才诚实；全部为 0 时另有“延迟不可信”提示（见目标表下方）。 */
 function ms(v: number): string {
-  return typeof v !== "number" || !Number.isFinite(v) || v < 0
-    ? "—"
-    : `${v} ms`;
+  if (typeof v !== "number" || !Number.isFinite(v) || v < 0) return "—";
+  if (v === 0) return "<1ms";
+  return `${v} ms`;
 }
 
 /** 丢包：-1 表示未知，不显示 0%/100%。F10：一位小数。 */
@@ -119,6 +125,11 @@ export default function NetworkPage() {
   const [status, setStatus] = useState<NetStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [targets, setTargets] = useState<TargetDto[]>([]);
+  // P1-3：目标表三态——加载中 / 空且有错 / 已加载。此前没有加载态，
+  // 首个 net_targets 请求还在飞时 targets 仍是初始 []，直接渲染
+  // “暂无目标”，与“真的没有目标”无法区分（上机实测启动 16 秒内
+  // 进网络页即见此问题）。targetsLoading 只在首次请求落定前为真。
+  const [targetsLoading, setTargetsLoading] = useState(true);
   const [targetsError, setTargetsError] = useState<string | null>(null);
   const [matches, setMatches] = useState<MatchSummaryDto[]>([]);
   const [matchesError, setMatchesError] = useState<string | null>(null);
@@ -128,6 +139,9 @@ export default function NetworkPage() {
   const [busy, setBusy] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [overlayMsg, setOverlayMsg] = useState<string | null>(null);
+  // 浮层自动显隐偏好（默认开）：挂机启动显示、停止隐藏；手动按钮仍可
+  // 一次性覆盖。见 overlayAuto.ts。
+  const [overlayAuto, setOverlayAuto] = useState(isOverlayAutoEnabled);
   // F4：测速结果反馈；F8：待删除目标（Modal 确认用）
   const [measureMsg, setMeasureMsg] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<TargetDto | null>(null);
@@ -162,6 +176,8 @@ export default function NetworkPage() {
       setTargetsError(null);
     } catch (err) {
       setTargetsError(friendlyInvokeError(err));
+    } finally {
+      setTargetsLoading(false);
     }
   }, []);
 
@@ -183,6 +199,14 @@ export default function NetworkPage() {
     }
   }, []);
 
+  // P1-3：目标表此前只在挂载时拉一次——首次返回空（后端目标表
+  // 懒加载播种中）后页面永远停在“暂无目标”，直到切页重进才刷出
+  // 160 条。列表为空时每 5 秒补拉一次，刷出即停；非空后不再轮询。
+  const targetsCountRef = useRef(0);
+  useEffect(() => {
+    targetsCountRef.current = targets.length;
+  }, [targets]);
+
   // 1 秒轮询 net_status；最近对局每 10 秒刷新一次；卸载时清理。
   useEffect(() => {
     void loadStatus();
@@ -191,9 +215,13 @@ export default function NetworkPage() {
     void loadP2p();
     const statusTimer = window.setInterval(() => void loadStatus(), 1000);
     const matchesTimer = window.setInterval(() => void loadMatches(), 10000);
+    const targetsTimer = window.setInterval(() => {
+      if (targetsCountRef.current === 0) void loadTargets();
+    }, 5000);
     return () => {
       window.clearInterval(statusTimer);
       window.clearInterval(matchesTimer);
+      window.clearInterval(targetsTimer);
     };
   }, [loadStatus, loadTargets, loadMatches, loadP2p]);
 
@@ -276,6 +304,12 @@ export default function NetworkPage() {
   // J3：纯前端过滤后的目标列表。
   const maxMsNum = maxMs.trim() === "" ? null : Number(maxMs);
   const q = targetQuery.trim().toLowerCase();
+  // P1-4：已测目标延迟全为 0 → 提示“延迟不可信”（本机 ping 亚毫秒，
+  // ICMP 被本地/代理应答所致；-1 是未测，不计入）。
+  const measuredTargets = targets.filter((t) => t.last_ms >= 0);
+  const allZeroLatency =
+    measuredTargets.length > 0 &&
+    measuredTargets.every((t) => t.last_ms === 0);
   const shownTargets = targets.filter((t) => {
     if (maxMsNum !== null && Number.isFinite(maxMsNum)) {
       if (t.last_ms < 0 || t.last_ms > maxMsNum) return false;
@@ -484,7 +518,7 @@ export default function NetworkPage() {
               <div>
                 <span style={{ color: "var(--text-muted)" }}>Ping：</span>
                 {text(status.ping_status)}
-                {status.tcping_ms >= 0 ? ` · TCPing ${status.tcping_ms} ms` : ""}
+                {status.tcping_ms >= 0 ? ` · TCPing ${ms(status.tcping_ms)}` : ""}
               </div>
               <div>
                 <span style={{ color: "var(--text-muted)" }}>方向：</span>
@@ -568,7 +602,11 @@ export default function NetworkPage() {
             </span>
           ) : null}
         </div>
-        {targetsError ? (
+        {targetsLoading ? (
+          <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
+            目标加载中…
+          </p>
+        ) : targetsError ? (
           <div className="mt-3">
             <p className="text-sm" style={{ color: "var(--danger)" }}>
               目标列表加载失败：{targetsError}
@@ -627,6 +665,11 @@ export default function NetworkPage() {
             ))}
           </div>
         )}
+        {allZeroLatency ? (
+          <p className="mt-3 text-sm" style={{ color: "var(--warn)" }}>
+            全部已测目标延迟均为 0ms：本机 ping 均小于 1ms（ICMP 被本地/代理应答），延迟不可信，仅供参考。
+          </p>
+        ) : null}
         <div className="mt-4 flex flex-wrap items-end gap-2">
           <label className="flex flex-col gap-1 text-xs" style={{ color: "var(--text-secondary)" }}>
             IP / 域名
@@ -715,7 +758,7 @@ export default function NetworkPage() {
                   P95 {ms(m.p95_ms)} · 抖动 {ms(m.jitter_ms)} · 丢包 {loss(m.loss_pct)} ·
                   采样 {m.samples} · 时长 {m.duration_sec}s · 评级 {m.grade || "—"} ·
                   信号 {bars(m.bars)} 格
-                  {m.tcping_ms >= 0 ? ` · TCPing ${m.tcping_ms} ms` : ""}
+                  {m.tcping_ms >= 0 ? ` · TCPing ${ms(m.tcping_ms)}` : ""}
                 </div>
               </div>
             ))}
@@ -786,7 +829,19 @@ export default function NetworkPage() {
         <SectionTitle>游戏内覆盖层</SectionTitle>
         <Muted>
           覆盖层为置顶透明小窗；独占全屏下会被游戏盖住，请用无边框/窗口化运行游戏。
+          勾选自动时，挂机启动显示覆盖层、停止隐藏。
         </Muted>
+        <label className="mt-3 flex items-center gap-2 text-sm">
+          <Checkbox
+            checked={overlayAuto}
+            onChange={(next) => {
+              setOverlayAuto(next);
+              setOverlayAutoEnabled(next);
+            }}
+            label="挂机时自动显示覆盖层"
+          />
+          挂机时自动显示覆盖层
+        </label>
         <div className="mt-3 flex flex-wrap gap-3">
           <AccentButton onClick={() => onOverlay(true)} disabled={busy !== null}>
             {busy === "overlay" ? "处理中…" : "显示覆盖层"}

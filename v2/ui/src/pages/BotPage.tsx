@@ -23,6 +23,7 @@ import {
   SectionTitle,
 } from "../components/ui";
 import { TextInputModal } from "../components/Modal";
+import { formatLastAction } from "../actionLabels";
 import { PreMatch } from "../components/PreMatch";
 import { PreviewPanel } from "../components/PreviewPanel";
 import { AnnotationQueue } from "../components/AnnotationQueue";
@@ -574,7 +575,7 @@ export default function BotPage({
                 className="mt-1 text-sm"
                 style={{ color: "var(--text-secondary)" }}
               >
-                最近动作：{status.last_action}
+                最近动作：{formatLastAction(status.last_action)}
               </p>
             )}
             {status.last_error && (

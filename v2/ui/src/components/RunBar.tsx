@@ -9,6 +9,8 @@ import {
   listModules,
 } from "../api";
 import type { BotModule, BotStatus } from "../api";
+import { formatLastAction } from "../actionLabels";
+import { syncOverlayWithBot } from "../overlayAuto";
 import { AccentButton, GhostButton } from "./ui";
 
 /**
@@ -23,10 +25,19 @@ export function RunBar() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  // 浮层接线：记上一次“会话是否活动”，只在启停边沿同步一次覆盖层显隐
+  //（启动→显示，停止→隐藏；暂停/恢复不触发；首轮只记不触发）。
+  const prevActiveRef = useRef<boolean | null>(null);
 
   const load = useCallback(async () => {
     try {
-      setStatus(await botStatus());
+      const s = await botStatus();
+      setStatus(s);
+      const active = s.running || s.paused;
+      if (prevActiveRef.current !== null && prevActiveRef.current !== active) {
+        syncOverlayWithBot(active);
+      }
+      prevActiveRef.current = active;
     } catch {
       /* 轮询失败不刷屏，RunBar 保持上次状态 */
     }
@@ -102,7 +113,7 @@ export function RunBar() {
           className="min-w-0 flex-1 truncate text-xs"
           style={{ color: "var(--text-muted)" }}
         >
-          {status.last_action}
+          {formatLastAction(status.last_action)}
         </span>
       ) : (
         <span className="min-w-0 flex-1" />
