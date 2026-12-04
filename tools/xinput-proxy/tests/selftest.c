@@ -46,6 +46,21 @@ static void Publish(WORD buttons, short lx, short ly)
     g_shm->heartbeatMs = (LONG64)GetTickCount64();
 }
 
+/* 全空闲快照：bot 没按任何东西（2026-12 空闲透传修法的测试输入） */
+static void PublishIdle(void)
+{
+    g_shm->seq++;
+    MemoryBarrier();
+    g_shm->buttons = 0;
+    g_shm->leftTrigger = 0;
+    g_shm->rightTrigger = 0;
+    g_shm->thumbLX = 0; g_shm->thumbLY = 0;
+    g_shm->thumbRX = 0; g_shm->thumbRY = 0;
+    MemoryBarrier();
+    g_shm->seq++;
+    g_shm->heartbeatMs = (LONG64)GetTickCount64();
+}
+
 int main(int argc, char** argv)
 {
     /* ABI 自描述：与 C# SharedPadWriter 的常量逐个比对（跨语言唯一真凭据是偏移，不是名字） */
@@ -175,6 +190,25 @@ int main(int argc, char** argv)
     r = GetState(0, &st);
     Check(r == 0 && st.Gamepad.wButtons == 0 && st.Gamepad.sThumbLX == 0,
           "PANIC: 全零状态（无卡键）", r, 0);
+
+    /* 空闲透传（2026-12 实体手柄修法）：bot 接管中但快照全空闲 → slot0 交还给真实手柄，
+     * 不回填全零。断言不依赖本机有没有实体手柄：透传不计 proxyCalls（没喂合成状态），
+     * 但仍更新 proxySeenMs（Worker 的 WaitForProxy 靠它判活）。 */
+    g_shm->flags = PAD_FLAG_ACTIVE | PAD_FLAG_READY;
+    PublishIdle();
+    Sleep(60);
+    LONG callsBefore = g_shm->proxyCalls;
+    LONG64 seenBefore = g_shm->proxySeenMs;
+    memset(&st, 0, sizeof(st));
+    r = GetState(0, &st);
+    Check(g_shm->proxyCalls == callsBefore, "空闲透传: GetState 不计 proxyCalls（没喂合成状态）", g_shm->proxyCalls, callsBefore);
+    Check(g_shm->proxySeenMs > seenBefore, "空闲透传: proxySeenMs 仍更新（判活不断）", g_shm->proxySeenMs, seenBefore);
+
+    /* 空闲透传：震动也交给真实手柄，同样不计 proxyCalls */
+    XI_VIBRATION vib; vib.wLeftMotorSpeed = 0xFFFF; vib.wRightMotorSpeed = 0xFFFF;
+    callsBefore = g_shm->proxyCalls;
+    r = SetState(0, &vib);
+    Check(g_shm->proxyCalls == callsBefore, "空闲透传: SetState 不计 proxyCalls（震动交给真实手柄）", g_shm->proxyCalls, callsBefore);
 
     Check(g_shm->proxyCalls > 0, "代理已回写 proxyCalls", g_shm->proxyCalls, 1);
     Check(g_shm->proxyPid == GetCurrentProcessId(), "代理回写 proxyPid = 本进程", g_shm->proxyPid, GetCurrentProcessId());

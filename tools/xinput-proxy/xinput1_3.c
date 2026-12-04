@@ -4,7 +4,9 @@
  * 原理：游戏目录下的 xinput1_3.dll 先于 System32 被加载（xinput1_3 不是 KnownDLL，
  *       eFootball.exe 静态按序号导入 #2/#3）；本 DLL 转发所有调用到 System32 真身，
  *       仅当「共享内存 ACTIVE + 心跳新鲜 + 进程名在名单 + 目标位匹配」时，把 slot0
- *       替换成 Worker 写入的状态。
+ *       替换成 Worker 写入的状态；但 Worker 没按任何东西（快照全空闲）时把 slot0
+ *       交还给真实手柄（PassthroughWhenIdle，默认开），否则 bot 一接管、哪怕发呆写全零，
+ *       实体手柄在游戏里也永远没反应（2026-12 用户实机回报）。
  *
  * 零泄漏：不创建任何设备、不注入任何进程、不碰系统 XInput 状态；其他应用调用的是
  *         System32\xinput1_3.dll 本体，看不到这里发生的一切。
@@ -84,6 +86,7 @@ static BOOL         g_whitelisted;
 static BOOL         g_proxyEnabled = TRUE;
 static BOOL         g_logEnabled = TRUE;
 static BOOL         g_counterHook;
+static BOOL         g_passthroughWhenIdle = TRUE;
 static ULONGLONG    g_heartbeatTimeout = PAD_HEARTBEAT_TIMEOUT_MS;
 static volatile LONG g_initState;          /* 0=未初始化 1=初始化中 2=完成 */
 static volatile LONG g_packet;
@@ -256,6 +259,9 @@ static void LoadIni(void)
         LogW(L"xinput_proxy.ini 的 TargetId=%u 已废弃（本仓库只支持国际服），已按 TargetId=1（PAD_TARGET_GLOBAL）处理", id);
     g_proxyEnabled = GetPrivateProfileIntW(L"proxy", L"Enable", 1, g_iniPath) != 0;
     g_counterHook = GetPrivateProfileIntW(L"proxy", L"CounterHook", 1, g_iniPath) != 0;
+    /* 空闲透传开关（2026-12 实体手柄修法）：1 = bot 快照全空闲时把 slot0 交还给真实手柄；
+     * 0 = 恢复旧行为（接管中一律喂合成状态，哪怕全零）。 */
+    g_passthroughWhenIdle = GetPrivateProfileIntW(L"proxy", L"PassthroughWhenIdle", 1, g_iniPath) != 0;
     g_callerScope = GetPrivateProfileIntW(L"proxy", L"CallerScope", 1, g_iniPath) != 0;
     g_heartbeatTimeout = (ULONGLONG)GetPrivateProfileIntW(L"proxy", L"HeartbeatTimeoutMs",
                                                          PAD_HEARTBEAT_TIMEOUT_MS, g_iniPath);
@@ -444,22 +450,47 @@ static void NoteProxyUse(void)
     }
 }
 
+/* 合成快照是否全空闲（bot 没按任何键/扳机/摇杆）：全空闲时把 slot0 交还给真实手柄，
+ * 否则 bot 一接管、哪怕在发呆写全零，实体手柄在游戏里也永远没反应。 */
+static BOOL SnapshotIsIdle(const PadSharedV1* snap)
+{
+    return snap->buttons == 0 && snap->leftTrigger == 0 && snap->rightTrigger == 0 &&
+           snap->thumbLX == 0 && snap->thumbLY == 0 && snap->thumbRX == 0 && snap->thumbRY == 0;
+}
+
+/* 空闲透传时仍更新存活时间戳（Worker 的 WaitForProxy 靠 proxySeenMs 判活），
+ * 但不计入 proxyCalls、不置 proxyFlags：这次没喂合成状态。 */
+static void NoteProxyAlive(void)
+{
+    if (g_shm) {
+        g_shm->proxySeenMs = (LONG64)GetTickCount64();
+        g_shm->proxyPid = GetCurrentProcessId();
+    }
+}
+
 static DWORD WINAPI FilterGetStateCore(DWORD idx, XINPUT_STATE* st, BOOL isEx)
 {
     PadSharedV1 snap;
     if (st && BotOwns(idx, &snap)) {
-        memset(st, 0, sizeof(*st));
-        st->dwPacketNumber = (DWORD)InterlockedIncrement(&g_packet);
-        if (snap.flags & PAD_FLAG_PANIC) { NoteProxyUse(); return ERROR_SUCCESS; }
-        st->Gamepad.wButtons       = snap.buttons;
-        st->Gamepad.bLeftTrigger   = snap.leftTrigger;
-        st->Gamepad.bRightTrigger  = snap.rightTrigger;
-        st->Gamepad.sThumbLX       = snap.thumbLX;
-        st->Gamepad.sThumbLY       = snap.thumbLY;
-        st->Gamepad.sThumbRX       = snap.thumbRX;
-        st->Gamepad.sThumbRY       = snap.thumbRY;
-        NoteProxyUse();
-        return ERROR_SUCCESS;
+        /* 空闲透传（2026-12 实体手柄修法）：bot 接管中但快照全空闲 → 不回填全零，
+         * 落到下面的真身调用，把 slot0 交还给真实手柄。PANIC 仍按旧行为回全零
+         * （紧急松手，不可透传）；bot 正在按东西时仍喂合成状态，挂机不受干扰。 */
+        if (!(snap.flags & PAD_FLAG_PANIC) && g_passthroughWhenIdle && SnapshotIsIdle(&snap)) {
+            NoteProxyAlive();
+        } else {
+            memset(st, 0, sizeof(*st));
+            st->dwPacketNumber = (DWORD)InterlockedIncrement(&g_packet);
+            if (snap.flags & PAD_FLAG_PANIC) { NoteProxyUse(); return ERROR_SUCCESS; }
+            st->Gamepad.wButtons       = snap.buttons;
+            st->Gamepad.bLeftTrigger   = snap.leftTrigger;
+            st->Gamepad.bRightTrigger  = snap.rightTrigger;
+            st->Gamepad.sThumbLX       = snap.thumbLX;
+            st->Gamepad.sThumbLY       = snap.thumbLY;
+            st->Gamepad.sThumbRX       = snap.thumbRX;
+            st->Gamepad.sThumbRY       = snap.thumbRY;
+            NoteProxyUse();
+            return ERROR_SUCCESS;
+        }
     }
     if (isEx && g_real.GetStateEx) return g_real.GetStateEx(idx, st);
     if (!g_real.GetState) return XI_ERROR_DEVICE_NOT_CONNECTED;
@@ -488,7 +519,15 @@ DWORD WINAPI XInputSetState(DWORD idx, XINPUT_VIBRATION* vib)
 {
     InitOnce();
     PadSharedV1 snap;
-    if (BotOwns(idx, &snap)) { NoteProxyUse(); return ERROR_SUCCESS; } /* 震动不落到真实手柄 */
+    if (BotOwns(idx, &snap)) {
+        /* 空闲透传：bot 没按东西时震动也交给真实手柄，否则手动玩时没有震动 */
+        if (!(snap.flags & PAD_FLAG_PANIC) && g_passthroughWhenIdle && SnapshotIsIdle(&snap)) {
+            NoteProxyAlive();
+        } else {
+            NoteProxyUse();
+            return ERROR_SUCCESS; /* 震动不落到真实手柄 */
+        }
+    }
     return g_real.SetState ? g_real.SetState(idx, vib) : ERROR_DEVICE_NOT_CONNECTED;
 }
 
