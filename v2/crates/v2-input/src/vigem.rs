@@ -188,6 +188,10 @@ pub struct VigemPad {
     user_index: i32,
     /// 最近一次提交失败的文本（去重日志用：同一错误只打一次，见 `PadSink`）。
     last_submit_error: Option<String>,
+    /// 自上次取走以来 `submit` 失败的次数（G32：宿主每拍取走一次，
+    /// 折叠成一拍一次失败事件喂给 `PadRebuildTracker`；`publish` 本身
+    /// 仍不返回错误，不丢整拍）。
+    submit_failures: u32,
 }
 
 // 原始指针只在拥有它的线程上经 `&mut self` 访问（提交串行化由 `&mut` 保证）；
@@ -264,6 +268,7 @@ impl VigemPad {
             dll,
             user_index: -1,
             last_submit_error: None,
+            submit_failures: 0,
         };
         let client = unsafe { (funcs.alloc)() };
         if client.is_null() {
@@ -366,6 +371,19 @@ impl VigemPad {
         self.teardown();
     }
 
+    /// 取走自上次取走以来 `submit` 失败的次数（G32，消费一次）。
+    #[must_use]
+    pub fn take_submit_failures(&mut self) -> u32 {
+        std::mem::take(&mut self.submit_failures)
+    }
+
+    /// 最近一次提交失败的文本（宿主日志行「连续第 N 次：…」用；
+    /// `None` = 尚未失败过）。
+    #[must_use]
+    pub fn last_submit_error_text(&self) -> Option<String> {
+        self.last_submit_error.clone()
+    }
+
     /// 探测虚拟手柄落到的真实 slot：连接前未占用、连接后新占用的槽位。
     /// 最多等约 2.5 秒（12 次 × 100/200ms，与 C# 循环一致）；找不到返回 -1。
     fn detect_user_index(&self, before: &[bool; 4]) -> i32 {
@@ -435,6 +453,7 @@ impl crate::pad::PadSink for VigemPad {
     /// 但同一错误文本只打一次 `eprintln`，避免每 200ms 一拍刷屏。
     fn publish(&mut self, state: &PadState) {
         if let Err(e) = self.submit(state) {
+            self.submit_failures += 1;
             let text = e.to_string();
             if self.last_submit_error.as_deref() != Some(text.as_str()) {
                 self.last_submit_error = Some(text.clone());

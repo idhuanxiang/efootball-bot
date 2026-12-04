@@ -36,6 +36,8 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use v2_bot::engine::{BotEngine, HotApplyReport, SideChannelOutcome};
+#[cfg(target_os = "windows")]
+use v2_bot::pad_rebuild::PadRebuildAction;
 use v2_bot::scenarios::{all_scenarios, find_module, MODULES};
 #[cfg(target_os = "windows")]
 use v2_core::config::PadBackendKind;
@@ -3249,6 +3251,17 @@ struct WindowsTickState {
     proxy_seen_deadline: Option<Instant>,
     /// 看门狗已查过（只报一次，不每拍刷屏）。
     proxy_seen_checked: bool,
+    /// G32：上次尝试重建手柄的时刻（重建失败后 2s 内不重复重建；
+    /// C# 重建失败后等 2000ms 才下一轮，v2 节拍约 200ms，不节流会每拍重建）。
+    pad_last_rebuild_attempt: Option<Instant>,
+    /// G32：代理 `proxy_seen` 下次周期检查时刻（首次检查后每 30s 查一次；
+    /// `None` = 非代理后端，不查）。
+    proxy_seen_next_check: Option<Instant>,
+    /// G32：代理重建已发出、待下次 `proxy_seen` 检查裁决（`reclaim` 无返回值，
+    /// verdict 必须延迟到下次检查：fresh → 重建成，stale → 重建失败）。
+    proxy_rebuild_pending_verdict: bool,
+    /// G32：会话是否配了隐藏物理手柄（ViGEm 重建时按 C# 口径重藏一次）。
+    hide_physical: bool,
 }
 
 /// R1-① XInputProxy 看门狗：会话开始后多久查一次 `proxy_seen`，以及“新鲜”的判定窗口。
@@ -3275,6 +3288,24 @@ impl WorkerPad<'_> {
         match self {
             Self::Proxy(w) => w.proxy_seen(now_ms, within_ms),
             Self::Vigem(_) => true,
+        }
+    }
+
+    /// G32：取走本拍 ViGEm 提交失败次数（宿主按拍折叠成一次失败事件
+    /// 喂给 `PadRebuildTracker`）；代理提交永不失败，恒 0。
+    fn take_pad_submit_failures(&mut self) -> u32 {
+        match self {
+            Self::Proxy(_) => 0,
+            Self::Vigem(v) => v.take_submit_failures(),
+        }
+    }
+
+    /// G32：最近一次提交失败的原文（日志行「连续第 N 次：…」用；
+    /// 代理恒 `None`，日志改用 `proxy_seen` 陈旧说明）。
+    fn last_pad_submit_error(&self) -> Option<String> {
+        match self {
+            Self::Proxy(_) => None,
+            Self::Vigem(v) => v.last_submit_error_text(),
         }
     }
 }
@@ -3666,6 +3697,10 @@ fn worker_loop_windows(deps: LoopDeps) {
             None
         },
         proxy_seen_checked: false,
+        pad_last_rebuild_attempt: None,
+        proxy_seen_next_check: None,
+        proxy_rebuild_pending_verdict: false,
+        hide_physical,
     };
     // N15：pad 的所有权在工作循环内——无论正常停机、panic 捕获后
     // 还是 stop 超时后线程自行退出，循环结束时都调 `panic_release()`
@@ -3928,6 +3963,171 @@ fn client_size_of(hwnd: isize) -> Option<(i32, i32)> {
     Some((rect.right - rect.left, rect.bottom - rect.top))
 }
 
+/// G32：一次重建尝试的结果。ViGEm 当场可判（`IsConnected`）；代理
+/// `reclaim` 无返回值，裁决延迟到下次 `proxy_seen` 周期检查。
+#[cfg(target_os = "windows")]
+enum PadRebuildOutcome {
+    /// ViGEm 重建已出结果（`true` = 已重连且 `IsConnected`）。
+    Rebuilt(bool),
+    /// 代理夺回已发出，待下次 `proxy_seen` 检查裁决。
+    VerdictPending,
+}
+
+/// G32：按 C# `BotEngine.ReconnectPadAsync`（`:1592`）重建手柄。
+///
+/// - ViGEm：`Disconnect` → 配了隐藏物理手柄则重藏一次（+300ms）
+///   → 等 500ms → `Connect`，`IsConnected` 真即成功；
+///   （C# 只判 `IsConnected`，不重做 slot0 见证——与原版同口径；
+///   阻塞约 500–800ms，节拍顺延一拍，C# 异步等待同理。）
+/// - 代理：`PadWriter::reclaim` 夺回映射（写头 + 发布中性状态），
+///   返回 [`PadRebuildOutcome::VerdictPending`]。
+#[cfg(target_os = "windows")]
+fn rebuild_pad(pad: &mut WorkerPad, hide_physical: bool, data_dir: &Path) -> PadRebuildOutcome {
+    match pad {
+        WorkerPad::Vigem(_) => {
+            if let WorkerPad::Vigem(old) = pad {
+                old.disconnect();
+            }
+            if hide_physical {
+                if let Err(e) = hide_physical_pads(data_dir) {
+                    eprintln!("[v2-input] ViGEm 重建时重藏物理手柄失败：{e}");
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            match VigemPad::connect() {
+                Ok(new_pad) => {
+                    let ok = new_pad.is_connected();
+                    *pad = WorkerPad::Vigem(new_pad);
+                    PadRebuildOutcome::Rebuilt(ok)
+                }
+                Err(e) => {
+                    eprintln!("[v2-input] ViGEm 重建连接失败：{e}");
+                    PadRebuildOutcome::Rebuilt(false)
+                }
+            }
+        }
+        WorkerPad::Proxy(w) => {
+            w.reclaim(
+                std::process::id(),
+                v2_input::pad::TARGET_GLOBAL,
+                &v2_input::PadState::neutral(),
+            );
+            PadRebuildOutcome::VerdictPending
+        }
+    }
+}
+
+/// G32：每拍的手柄提交失败处理（C# 提交失败分支 `:929` 的宿主侧）。
+///
+/// 信号源：ViGEm 每拍取走的提交失败计数（已折叠成一拍一次事件）；
+/// 代理每 30s 的 `proxy_seen` 周期检查（陈旧 = 一次失败事件，
+/// fresh = 成功复位；待裁决的重建由本次检查判胜负）。
+/// 返回 `true` = 重建连续失败 2 次，调用方应记错并停机。
+#[cfg(target_os = "windows")]
+fn handle_pad_rebuild(
+    engine: &Arc<Mutex<Option<BotEngine>>>,
+    state: &Arc<Mutex<HostState>>,
+    pad: &mut WorkerPad,
+    tick: &mut WindowsTickState,
+    now: Instant,
+) -> bool {
+    let give_up = |action: PadRebuildAction, state: &Arc<Mutex<HostState>>| -> bool {
+        if action == PadRebuildAction::GiveUp {
+            lock(state).note_error("虚拟手柄重建失败，请检查 ViGEmBus 驱动后重试".to_string());
+            true
+        } else {
+            false
+        }
+    };
+
+    let mut failures = pad.take_pad_submit_failures();
+    // 代理周期性检查（每 30s）：待裁决的重建由本次检查判胜负；
+    // 无待裁决时 fresh 复位、stale 计一次失败事件。
+    if let Some(next) = tick.proxy_seen_next_check {
+        if now >= next {
+            tick.proxy_seen_next_check = Some(now + PROXY_SEEN_CHECK_DELAY);
+            let fresh = pad.proxy_seen(v2_input::shm::tick_ms(), PROXY_SEEN_FRESH_MS);
+            if tick.proxy_rebuild_pending_verdict {
+                tick.proxy_rebuild_pending_verdict = false;
+                let action = lock(engine)
+                    .as_mut()
+                    .map(|e| e.note_pad_rebuilt(fresh))
+                    .unwrap_or(PadRebuildAction::None);
+                if fresh {
+                    lock(state).push_log("info", "虚拟手柄已重建，挂机继续。");
+                }
+                if give_up(action, state) {
+                    return true;
+                }
+            } else if fresh {
+                if let Some(e) = lock(engine).as_mut() {
+                    e.note_pad_submit_ok();
+                }
+            } else {
+                failures += 1;
+            }
+        }
+    }
+    if failures == 0 {
+        if let Some(e) = lock(engine).as_mut() {
+            e.note_pad_submit_ok();
+        }
+        return false;
+    }
+    let action = lock(engine)
+        .as_mut()
+        .map(|e| e.note_pad_submit_failure())
+        .unwrap_or(PadRebuildAction::None);
+    let streak = lock(engine)
+        .as_ref()
+        .map(|e| e.pad_fail_streak())
+        .unwrap_or(0);
+    let detail = pad
+        .last_pad_submit_error()
+        .unwrap_or_else(|| "代理 DLL 未被游戏加载（proxy_seen 陈旧）".to_string());
+    lock(state).push_log(
+        "warn",
+        format!("虚拟手柄提交失败（连续第 {streak} 次）：{detail}"),
+    );
+    match action {
+        PadRebuildAction::None => false,
+        PadRebuildAction::Rebuild => {
+            // 待裁决期间不再重建；2s 节流（C# 重建失败后等 2000ms）。
+            if tick.proxy_rebuild_pending_verdict {
+                return false;
+            }
+            if let Some(last) = tick.pad_last_rebuild_attempt {
+                if now.duration_since(last) < Duration::from_secs(2) {
+                    return false;
+                }
+            }
+            tick.pad_last_rebuild_attempt = Some(now);
+            lock(state).push_log(
+                "warn",
+                "虚拟手柄提交连续失败或玩家 1 归属漂移，正在重建控制器自愈…",
+            );
+            match rebuild_pad(pad, tick.hide_physical, &tick.data_dir) {
+                PadRebuildOutcome::Rebuilt(ok) => {
+                    let action = lock(engine)
+                        .as_mut()
+                        .map(|e| e.note_pad_rebuilt(ok))
+                        .unwrap_or(PadRebuildAction::None);
+                    if ok {
+                        lock(state).push_log("info", "虚拟手柄已重建，挂机继续。");
+                    }
+                    give_up(action, state)
+                }
+                PadRebuildOutcome::VerdictPending => {
+                    tick.proxy_rebuild_pending_verdict = true;
+                    false
+                }
+            }
+        }
+        PadRebuildAction::GiveUp => give_up(action, state),
+    }
+}
+
 /// Windows 真机循环的每拍部分（`worker_loop_windows` 的循环体抽出，
 /// 以便调用方在循环结束后统一做 `panic_release`）。
 /// 返回 `true` 表示引擎自停（`is_stopped`），调用方据此判断 AutoCloseWhenDone。
@@ -3967,6 +4167,9 @@ fn worker_loop_windows_tick(
                 if Instant::now() >= deadline {
                     tick.proxy_seen_checked = true;
                     tick.proxy_seen_deadline = None;
+                    // G32：首次检查后每 30s 复查一次 `proxy_seen`（周期性信号：
+                    // 游戏中途关闭 / 代理 DLL 掉线时，陈旧即一次失败事件）。
+                    tick.proxy_seen_next_check = Some(Instant::now() + PROXY_SEEN_CHECK_DELAY);
                     if crate::tools::find_game_window().is_some()
                         && !pad.proxy_seen(v2_input::shm::tick_ms(), PROXY_SEEN_FRESH_MS)
                     {
@@ -4181,6 +4384,11 @@ fn worker_loop_windows_tick(
             Ok(Some((stopped, had_error, restart_requested))) => {
                 if stopped {
                     engine_stopped = true;
+                    break StopReason::EngineStop;
+                }
+                // G32：虚拟手柄提交失败计数与重建（3 次失败重建，
+                // 2 次重建失败记错停机；返回 true = 已放弃）。
+                if handle_pad_rebuild(engine, state, pad, tick, now) {
                     break StopReason::EngineStop;
                 }
                 // G11：场景请求重启 → 在 worker 循环内执行重启编排。

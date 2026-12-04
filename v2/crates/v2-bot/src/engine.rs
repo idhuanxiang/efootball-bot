@@ -65,6 +65,7 @@ use v2_vision::{
 use crate::human_pacer::HumanPacer;
 use crate::match_brain::{MatchBrain, PageKind};
 use crate::own_window_guard::looks_like_own_gui;
+use crate::pad_rebuild::{PadRebuildAction, PadRebuildTracker};
 use crate::popup_brain::{PopupBrain, ReconnectVerdict, ReconnectWatch};
 use crate::probes::{compute_screen_probes, find_focused_slot};
 use crate::scheduler::SessionScheduler;
@@ -252,6 +253,8 @@ pub struct BotEngine {
     input_not_responding: bool,
     /// 连续异常次数（G32：指数退避 1s→8s；10 次升级触发 failure-dump 信号）。
     consecutive_errors: u32,
+    /// 虚拟手柄提交失败计数与重建决策（G32：3 次失败重建，2 次重建失败放弃）。
+    pad_rebuild: PadRebuildTracker,
     /// 连续 10 次异常升级时置位（契约 5，宿主消费后写盘）。
     failure_dump_requested: bool,
     /// ParkedBlindWatch（契约 4）：连续全黑帧计数（每次观察间隔 ≥1s 才算）。
@@ -328,6 +331,7 @@ impl BotEngine {
             liveness_actions: 0,
             input_not_responding: false,
             consecutive_errors: 0,
+            pad_rebuild: PadRebuildTracker::new(),
             failure_dump_requested: false,
             park_blind_count: 0,
             park_last_seen_at: None,
@@ -604,6 +608,29 @@ impl BotEngine {
     #[must_use]
     pub const fn maxed_count(&self) -> u32 {
         self.maxed_count
+    }
+
+    /// G32：宿主每拍汇报一次手柄提交情况——本拍有提交失败（已按拍
+    /// 折叠成一次事件）记一次，满 3 次返回 [`PadRebuildAction::Rebuild`]。
+    pub fn note_pad_submit_failure(&mut self) -> PadRebuildAction {
+        self.pad_rebuild.note_pad_submit_failure()
+    }
+
+    /// G32：本拍提交全部成功，清零连续失败计数。
+    pub fn note_pad_submit_ok(&mut self) {
+        self.pad_rebuild.note_pad_submit_ok();
+    }
+
+    /// G32：宿主重建手柄后的结果回填（成功清零两计数；失败满 2 次
+    /// 返回 [`PadRebuildAction::GiveUp`]，宿主应停机）。
+    pub fn note_pad_rebuilt(&mut self, ok: bool) -> PadRebuildAction {
+        self.pad_rebuild.note_pad_rebuilt(ok)
+    }
+
+    /// G32：连续提交失败次数（宿主日志行「连续第 N 次」用）。
+    #[must_use]
+    pub const fn pad_fail_streak(&self) -> u32 {
+        self.pad_rebuild.fail_streak()
     }
 
     /// 当前组别（G23：从当前场景回填；无则空串，不编造）。

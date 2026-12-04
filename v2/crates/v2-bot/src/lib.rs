@@ -15,6 +15,7 @@ pub mod human_pacer;
 pub mod max_level;
 pub mod ocr_norm;
 pub mod own_window_guard;
+pub mod pad_rebuild;
 pub mod perception;
 pub mod post_match;
 pub mod probes;
