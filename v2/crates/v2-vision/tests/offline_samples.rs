@@ -263,10 +263,23 @@ fn offline_samples_contrast() {
             line_reread: true,
             max_lines: 12,
             prefer_int8: true,
+            // G34：默认请求 SimdPaddle（与 AppConfig 默认一致）→ Rust 侧
+            // 无原生运行时，诚实回退 RapidV6 + note，识别仍走 ORT Small。
+            ..v2_vision::VisionOptions::default()
         },
     )
     .expect("模型加载失败");
     assert_eq!(vision.classes, YOLO_CLASSES);
+    assert_eq!(
+        vision.ocr_engine(),
+        v2_core::config::OcrEngineKind::RapidV6,
+        "默认 SimdPaddle 应回退 RapidV6：{}",
+        vision.ocr_engine_line()
+    );
+    assert!(
+        vision.ocr_fallback_note().is_some(),
+        "SimdPaddle 回退应有说明"
+    );
     println!("引擎加载: {:.1}s", t_load.elapsed().as_secs_f64());
 
     let testdata = root.join("tests/EfootballBot.Tests/TestData");

@@ -30,13 +30,19 @@ use std::path::{Path, PathBuf};
 
 use ort::session::Session;
 use ort::value::Tensor;
+use v2_core::config::{OcrEngineKind, UnlimitedOcrConfig};
 use vision_svc::ocr::{ctc_decode, load_dict, rec_preprocess, DetBox};
+
+use crate::unlimited_ocr::UnlimitedOcrClient;
 
 pub use vision_svc::infer::{
     ep_registration_available, Detect, Ep, ModelPaths, OcrEngine, YoloEngine,
 };
 pub use vision_svc::ocr::Word;
 pub use vision_svc::preproc::Bgra;
+
+/// Unlimited-OCR 外部 VLM 客户端（G34-③，C# `UnlimitedOcrBackend.cs`）。
+pub mod unlimited_ocr;
 
 /// 捕获后端偏好记录（`capture-backend.json`，C# `CaptureBackendMemory` 的 v2 版）。
 /// 纯文件 IO，与平台无关，故不在 `#[cfg(windows)]` 之内。
@@ -307,7 +313,11 @@ pub fn open_capturer_with_data_dir(
 /// - `prefer_int8`：优先加载 `models/v6/int8/` 下的 int8 量化模型
 ///   （C# `RapidV6OcrBackend(preferInt8 = true)` 同款；CPU 约 2–4x，
 ///   缺失/损坏自动回退 fp32，绝不因量化模型问题启动失败）。
-#[derive(Clone, Copy, Debug)]
+/// - `ocr_engine` / `unlimited_ocr`（G34-②③）：请求的 OCR 引擎与
+///   Unlimited-OCR 服务配置；选择规则见 [`resolve_static_ocr_backend`]，
+///   UnlimitedOcr 另需构造期探活（见 [`Vision::from_models_dir`]）。
+///   `UnlimitedOcrConfig` 不是 `Copy`，故本 struct 只 `Clone` 不 `Copy`。
+#[derive(Clone, Debug)]
 pub struct VisionOptions {
     /// OCR 检测长边上限（像素）；0 = 960。
     pub det_limit: u32,
@@ -317,6 +327,10 @@ pub struct VisionOptions {
     pub max_lines: usize,
     /// 是否优先加载 int8 量化 OCR 模型。
     pub prefer_int8: bool,
+    /// 请求的 OCR 引擎（默认 SimdPaddle，与 `AppConfig.ocr_engine` 一致）。
+    pub ocr_engine: OcrEngineKind,
+    /// Unlimited-OCR 服务配置（仅 `ocr_engine == UnlimitedOcr` 时使用）。
+    pub unlimited_ocr: UnlimitedOcrConfig,
 }
 
 impl Default for VisionOptions {
@@ -326,7 +340,56 @@ impl Default for VisionOptions {
             line_reread: false,
             max_lines: REREAD_DEFAULT_MAX_LINES,
             prefer_int8: true,
+            ocr_engine: OcrEngineKind::SimdPaddle,
+            unlimited_ocr: UnlimitedOcrConfig::default(),
         }
+    }
+}
+
+/// G34：OCR 引擎静态选择（纯函数，可单测；对应 C# `OcrRecognizer.cs`
+/// 的回退链，不含动态探活）。
+///
+/// - `RapidV6` → 直跑 ORT PP-OCRv6；
+/// - `SimdPaddle` → Rust 侧无原生 Paddle 推理运行时，诚实回退 RapidV6
+///   + `FallbackNote`（与 C# 加载失败回退同口径，不是真的跑了 SimdPaddle）；
+/// - `Sidecar` → v2 的 vision-svc 是库内调用、没有独立 OCR sidecar 进程，
+///   回退 RapidV6 + note；
+/// - `UnlimitedOcr` → 返回 `(UnlimitedOcr, None)`，调用方另做构造期探活：
+///   探活成功即用，失败回退 RapidV6 + note（见 `from_models_dir`）。
+///
+/// `Windows`（已删除）与未知值先经 [`OcrEngineKind::effective`] 归一
+///（Windows→SimdPaddle，Unknown→RapidV6，与 C# 读取处约定一致）。
+#[must_use]
+pub fn resolve_static_ocr_backend(
+    requested: OcrEngineKind,
+) -> (OcrEngineKind, Option<&'static str>) {
+    match requested.effective() {
+        OcrEngineKind::RapidV6 => (OcrEngineKind::RapidV6, None),
+        OcrEngineKind::SimdPaddle => (
+            OcrEngineKind::RapidV6,
+            Some("SimdPaddle 无原生 Rust 推理运行时，回退 PP-OCRv6 Small（RapidV6）"),
+        ),
+        OcrEngineKind::Sidecar => (
+            OcrEngineKind::RapidV6,
+            Some("vision-svc sidecar 未作为独立 OCR 引擎接入，回退 PP-OCRv6 Small（RapidV6）"),
+        ),
+        OcrEngineKind::UnlimitedOcr => (OcrEngineKind::UnlimitedOcr, None),
+        OcrEngineKind::Windows | OcrEngineKind::Unknown(_) => {
+            unreachable!("effective() 已归一 Windows/Unknown")
+        }
+    }
+}
+
+/// `OcrEngineKind` 的中文显示名（诊断行用；`Unknown(v)` 显示数值）。
+#[must_use]
+pub fn ocr_engine_name(kind: OcrEngineKind) -> String {
+    match kind {
+        OcrEngineKind::RapidV6 => "RapidV6".to_string(),
+        OcrEngineKind::Windows => "Windows（已删除）".to_string(),
+        OcrEngineKind::SimdPaddle => "SimdPaddle".to_string(),
+        OcrEngineKind::UnlimitedOcr => "UnlimitedOcr".to_string(),
+        OcrEngineKind::Sidecar => "Sidecar".to_string(),
+        OcrEngineKind::Unknown(v) => format!("未知({v})"),
     }
 }
 
@@ -410,6 +473,16 @@ pub struct Vision {
     pub classes: Vec<String>,
     /// 模型目录（`src/EfootballBot/models`）。
     pub models_dir: PathBuf,
+    /// G34：请求生效后的 OCR 引擎（`OcrEngineKind::effective` 归一后，
+    /// 如配置写了已删除的 `Windows`，这里是 `SimdPaddle`）。
+    pub requested_ocr_engine: OcrEngineKind,
+    /// G34：实际跑 OCR 的引擎（回退后与请求可能不同，如 SimdPaddle→RapidV6）。
+    pub ocr_engine: OcrEngineKind,
+    /// G34：回退说明（`None` = 无回退，按请求引擎跑；供启动诊断行播报）。
+    pub ocr_fallback_note: Option<String>,
+    /// G34-③：Unlimited-OCR 客户端（仅探活成功时为 `Some`；每帧失败
+    /// 时 `recognize` 回退 ORT 本帧，不永久丢弃客户端）。
+    unlimited: Option<UnlimitedOcrClient>,
 }
 
 /// 长行重读：同一 rec 模型、同一 EP 的独立会话，只给被 base rec 压扁的
@@ -655,11 +728,30 @@ impl Vision {
         // 名单（`GetAvailableProviders`），真机上曾报 `DirectML 可用=false`
         // 而同一份 dll 建出的 DML 会话实测更快（复验报告 §4）。同一份
         // 字符串由 bot_host 经 `push_log` 再写进文件日志与 UI 日志页。
+        // G34：OCR 引擎选择——ORT PP-OCRv6 会话永远先建好（回退底座；
+        // UnlimitedOcr 每帧失败也要有它接手）。静态选择见
+        // `resolve_static_ocr_backend`；UnlimitedOcr 再做构造期探活。
+        let requested_ocr_engine = options.ocr_engine.effective();
+        let (mut running_engine, static_note) = resolve_static_ocr_backend(options.ocr_engine);
+        let mut fallback_note: Option<String> = static_note.map(str::to_string);
+        let mut unlimited = None;
+        if running_engine == OcrEngineKind::UnlimitedOcr {
+            let client = UnlimitedOcrClient::from_config(&options.unlimited_ocr);
+            match client.probe() {
+                Ok(()) => unlimited = Some(client),
+                Err(e) => {
+                    running_engine = OcrEngineKind::RapidV6;
+                    fallback_note = Some(format!(
+                        "Unlimited-OCR 服务不可达（{e}），回退 PP-OCRv6 Small（RapidV6）"
+                    ));
+                }
+            }
+        }
         let yolo_ep = yolo.as_ref().map(|e| e.effective_ep);
         let ocr_ep = ocr.as_ref().map(|e| e.effective_ep);
         let diagnostic = ep_diagnostic_line(ep, yolo_ep, ocr_ep, det_limit, threads, ocr_int8);
         eprintln!("{diagnostic}");
-        Ok(Self {
+        let vision = Self {
             yolo,
             ocr,
             ocr_int8,
@@ -673,7 +765,13 @@ impl Vision {
             max_lines: options.max_lines,
             classes,
             models_dir: dir,
-        })
+            requested_ocr_engine,
+            ocr_engine: running_engine,
+            ocr_fallback_note: fallback_note,
+            unlimited,
+        };
+        eprintln!("{}", vision.ocr_engine_line());
+        Ok(vision)
     }
 
     /// 启动推理后端诊断行（与 [`Vision::from_models_dir`] 里打到 stdout
@@ -693,6 +791,31 @@ impl Vision {
             self.threads,
             self.ocr_int8,
         )
+    }
+
+    /// G34：OCR 引擎诊断行（与 [`Vision::from_models_dir`] 里打到 stdout
+    /// 的是同一份字符串，单源头；bot_host 在装配成功后调它并 `push_log`，
+    /// 与 `ep_diagnostic` 同款进文件日志与 UI 日志页）。
+    #[must_use]
+    pub fn ocr_engine_line(&self) -> String {
+        format!(
+            "[v2-vision] OCR 引擎：请求 {}，实际 {}，回退：{}",
+            ocr_engine_name(self.requested_ocr_engine),
+            ocr_engine_name(self.ocr_engine),
+            self.ocr_fallback_note.as_deref().unwrap_or("无")
+        )
+    }
+
+    /// G34：实际跑 OCR 的引擎（回退后与请求可能不同）。
+    #[must_use]
+    pub const fn ocr_engine(&self) -> OcrEngineKind {
+        self.ocr_engine
+    }
+
+    /// G34：回退说明（`None` = 无回退）。
+    #[must_use]
+    pub fn ocr_fallback_note(&self) -> Option<&str> {
+        self.ocr_fallback_note.as_deref()
     }
 
     /// 是否开启了碎词行重读。
@@ -733,6 +856,19 @@ impl Vision {
     /// `max_lines` 行；只在规范化文本变长时替换原文（只做加法），
     /// 重读会话不可用时直接返回 base 结果。
     pub fn recognize(&mut self, img: &Bgra<'_>) -> Result<Vec<Word>, Box<dyn Error>> {
+        // G34-③：UnlimitedOcr 探活成功时先走 VLM；本帧失败（服务抖动、
+        // 超时）只回退本帧到 ORT，不永久丢弃客户端（下帧再试）。
+        if let Some(client) = self.unlimited.as_ref() {
+            match client.recognize(img) {
+                Ok(mut words) => {
+                    self.reread_long_lines(img, &mut words);
+                    return Ok(words);
+                }
+                Err(e) => {
+                    eprintln!("[v2-vision] Unlimited-OCR 本帧识别失败（{e}），回退 PP-OCRv6 Small");
+                }
+            }
+        }
         let Some(ocr) = self.ocr.as_mut() else {
             return Err("OCR 模型未加载（models/v6/*.onnx 缺失）".into());
         };
@@ -1016,6 +1152,30 @@ mod tests {
         }
         assert_eq!(fragment_lines(&words, 2).len(), 2);
         assert_eq!(fragment_lines(&words, 0).len(), 0);
+    }
+
+    #[test]
+    fn resolve_static_ocr_backend_falls_back_without_native_runtime() {
+        // RapidV6 直跑；SimdPaddle/Sidecar 诚实回退 + note；UnlimitedOcr
+        // 待探活（本函数不管动态结果）；Windows/未知值先归一。
+        assert_eq!(
+            resolve_static_ocr_backend(OcrEngineKind::RapidV6),
+            (OcrEngineKind::RapidV6, None)
+        );
+        let (engine, note) = resolve_static_ocr_backend(OcrEngineKind::SimdPaddle);
+        assert_eq!(engine, OcrEngineKind::RapidV6);
+        assert!(note.expect("SimdPaddle 应有回退说明").contains("回退"));
+        let (engine, note) = resolve_static_ocr_backend(OcrEngineKind::Sidecar);
+        assert_eq!(engine, OcrEngineKind::RapidV6);
+        assert!(note.expect("Sidecar 应有回退说明").contains("回退"));
+        assert_eq!(
+            resolve_static_ocr_backend(OcrEngineKind::UnlimitedOcr),
+            (OcrEngineKind::UnlimitedOcr, None)
+        );
+        let (engine, _) = resolve_static_ocr_backend(OcrEngineKind::Windows);
+        assert_eq!(engine, OcrEngineKind::RapidV6);
+        let (engine, _) = resolve_static_ocr_backend(OcrEngineKind::Unknown(99));
+        assert_eq!(engine, OcrEngineKind::RapidV6);
     }
 
     #[test]

@@ -4244,8 +4244,13 @@ dependencies = [
 name = "v2-vision"
 version = "0.1.0"
 dependencies = [
+ "base64 0.21.7",
  "jpeg-decoder",
  "ort",
+ "png 0.17.16",
+ "serde_json",
+ "ureq",
+ "v2-core",
  "vision-svc",
 ]
 

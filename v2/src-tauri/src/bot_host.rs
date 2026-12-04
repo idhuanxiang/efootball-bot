@@ -3413,7 +3413,16 @@ fn worker_loop_windows(deps: LoopDeps) {
     // 模型目录：配置里 `VisionSidecar.ModelsDir` 优先，否则按安装/开发布局找。
     // 视觉选项一并从 `AppConfig.ocr_perf` 取（C12 接线）；手柄后端与接管开关
     // 也在这里一次读出（W3-B(b)(c)(d)）。
-    let (models_dir, ep, vision_options, backend_wgc, pad_backend, hide_physical) = {
+    let (
+        models_dir,
+        ep,
+        vision_options,
+        backend_wgc,
+        pad_backend,
+        hide_physical,
+        ocr_engine,
+        unlimited_ocr,
+    ) = {
         let guard = lock(&engine);
         let Some(e) = guard.as_ref() else {
             return;
@@ -3428,6 +3437,9 @@ fn worker_loop_windows(deps: LoopDeps) {
             // 取（默认 true，与 C# `RapidV6OcrBackend(preferInt8 = true)` 一致；
             // 缺失自动回退 fp32，`VisionOptions::default()` 也是 true）。
             prefer_int8: cfg.ocr_perf.prefer_int8,
+            // G34：OCR 引擎字段由 `load_vision_with_engine` 从下面
+            // 的 `ocr_engine` / `unlimited_ocr` 写进 options。
+            ..VisionOptions::default()
         };
         let wgc = cfg.capture_mode == v2_core::config::CaptureMode::Wgc;
         (
@@ -3437,6 +3449,8 @@ fn worker_loop_windows(deps: LoopDeps) {
             wgc,
             cfg.pad.backend,
             cfg.hid_hide.hide_physical_gamepad,
+            cfg.ocr_engine,
+            cfg.unlimited_ocr.clone(),
         )
     };
     // G09-①：把真实游戏窗口句柄传给 open_capturer（原先传 0）；
@@ -3507,16 +3521,23 @@ fn worker_loop_windows(deps: LoopDeps) {
             capturer.backend_name()
         ),
     );
-    let mut vision: Vision =
-        match BotEngine::load_vision_with_options(&models_dir, &ep, vision_options) {
-            Ok(v) => v,
-            Err(err) => {
-                return worker_loop_degraded(deps_for_degraded(), err.to_string());
-            }
-        };
+    let mut vision: Vision = match BotEngine::load_vision_with_engine(
+        &models_dir,
+        &ep,
+        vision_options,
+        ocr_engine,
+        &unlimited_ocr,
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            return worker_loop_degraded(deps_for_degraded(), err.to_string());
+        }
+    };
     // R2：推理后端诊断行同时进文件日志与 UI 日志页（`push_log` 单入口双写，
     // 与 stdout 行同一份字符串，见 `Vision::ep_diagnostic`；旧版只进 stdout）。
     lock(&state).push_log("info", vision.ep_diagnostic());
+    // G34：OCR 引擎诊断行同款进日志（请求/实际/回退说明）。
+    lock(&state).push_log("info", vision.ocr_engine_line());
     // G10-②③：启动前禁用真实手柄（配置 `HidHide.HidePhysicalGamepad` 开启时），
     // 把 XInput 玩家 1 让给虚拟手柄。放在视觉装配成功之后、手柄连接之前：
     // 视觉失败就走降级循环（无输入），没必要先把用户的手柄禁掉。

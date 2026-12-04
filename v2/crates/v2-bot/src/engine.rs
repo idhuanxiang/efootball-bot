@@ -54,6 +54,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use v2_core::config::{OcrEngineKind, UnlimitedOcrConfig};
 use v2_core::{AppConfig, DailyStatsStore};
 use v2_input::pad::buttons;
 use v2_input::{HotkeyState, MainPressOutcome, PadSink, PadState};
@@ -1381,6 +1382,27 @@ impl BotEngine {
         Vision::from_models_dir(models_dir, ep, options).map_err(|e| {
             EngineError::VisionMissing(format!("模型目录 {} 装配失败：{e}", models_dir.display()))
         })
+    }
+
+    /// G34：从模型目录装配视觉管线，OCR 引擎由调用方从 `AppConfig` 传入
+    ///（`ocr_engine` + `unlimited_ocr`；选择规则见
+    /// `v2_vision::resolve_static_ocr_backend`，UnlimitedOcr 探活失败
+    /// 回退 Small）。OCR 引擎变更属“下次重启生效”（`apply_hot_config`
+    /// 里已置 `needs_restart`）。
+    ///
+    /// # Errors
+    /// - 模型目录缺文件或 ONNX 会话建不出时返回 `VisionMissing`。
+    pub fn load_vision_with_engine(
+        models_dir: &Path,
+        ep_name: &str,
+        options: VisionOptions,
+        ocr_engine: OcrEngineKind,
+        unlimited: &UnlimitedOcrConfig,
+    ) -> Result<Vision, EngineError> {
+        let mut options = options;
+        options.ocr_engine = ocr_engine;
+        options.unlimited_ocr = unlimited.clone();
+        Self::load_vision_with_options(models_dir, ep_name, options)
     }
 
     /// 对一帧做感知：OCR（按 `ocr_interval_ms` 节流，间隔内复用上次词块）

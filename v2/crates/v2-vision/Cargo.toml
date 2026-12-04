@@ -12,3 +12,11 @@ vision-svc = { path = "../../../rust/vision-svc" }
 # rec 会话；主推理仍走 vision-svc 的引擎。
 ort = { version = "2.0.0-rc.15", features = ["load-dynamic", "directml", "cuda"] }
 jpeg-decoder = "0.3"
+# G34：OCR 引擎选择（`OcrEngineKind` / `UnlimitedOcrConfig` 来自 v2-core）。
+v2-core = { path = "../v2-core" }
+# G34-③：Unlimited-OCR 外部 VLM（OpenAI 兼容 chat/completions），与
+# src-tauri `http_client.rs` 同款 ureq 3 + native-tls（不拉 rustls）。
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+base64 = "0.21"
+png = "0.17"
+serde_json = "1"
