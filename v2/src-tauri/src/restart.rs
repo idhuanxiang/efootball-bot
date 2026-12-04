@@ -40,8 +40,10 @@ pub fn is_game_running() -> bool {
         Ok(s) => s,
         Err(_) => return false,
     };
-    let mut entry = PROCESSENTRY32::default();
-    entry.dwSize = std::mem::size_of::<PROCESSENTRY32>() as u32;
+    let mut entry = PROCESSENTRY32 {
+        dwSize: std::mem::size_of::<PROCESSENTRY32>() as u32,
+        ..Default::default()
+    };
     if unsafe { Process32First(snap, &mut entry) }.is_err() {
         return false;
     }
@@ -103,7 +105,7 @@ pub fn kill_game_tree() -> (bool, String) {
     }
     (
         false,
-        format!("15s 内游戏进程未退干净（可能卡在写存档/子进程），放弃重启"),
+        "15s 内游戏进程未退干净（可能卡在写存档/子进程），放弃重启".to_string(),
     )
 }
 

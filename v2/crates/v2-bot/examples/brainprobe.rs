@@ -12,7 +12,7 @@ use std::time::Instant;
 use v2_bot::match_brain::MatchBrain;
 use v2_bot::{BotAction, Observation};
 use v2_vision::{
-    open_capturer, Ep, Vision, YOLO_DEFAULT_IOU_THRESH, YOLO_DEFAULT_SCORE_THRESH,
+    open_capturer, Ep, Vision, VisionOptions, YOLO_DEFAULT_IOU_THRESH, YOLO_DEFAULT_SCORE_THRESH,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -26,7 +26,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut cap = open_capturer("wgc", hwnd)?;
     println!("捕获后端 = {}", cap.backend_name());
-    let mut vision = Vision::from_models_dir(&args[2], Ep::Cpu)?;
+    let mut vision = Vision::from_models_dir(&args[2], Ep::Cpu, VisionOptions::default())?;
     let mut brain = MatchBrain::new();
 
     for i in 0..frames {
@@ -48,7 +48,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let fw = frame.w as f32;
         let fh = frame.h as f32;
-        let obs = Observation {
+        // 合入修正：G01 像素探针 / 磁贴焦点格 / 弹窗按钮探针是 `Observation` 的
+        // 必填字段——探针的意义就是在真帧上核对大脑决策，必须算真实值
+        //（与引擎 `observe` 同口径），不能填 Default 蒙混。
+        let probes = v2_bot::probes::compute_screen_probes(&frame, &words);
+        let focused_hub_slot = v2_bot::probes::find_focused_slot(&frame);
+        let mut obs = Observation {
             words,
             detects: dets
                 .iter()
@@ -64,7 +69,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             mostly_black: false,
             width: frame.w,
             height: frame.h,
+            probes,
+            focused_hub_slot,
+            popup_buttons: Vec::new(),
         };
+        obs.popup_buttons = v2_bot::popup_brain::PopupBrain::find_buttons_with_frame(&obs, &frame);
         let page = brain.classify(&obs);
         let action = brain.decide(&obs);
         let mut text = obs.joined_text();
@@ -100,6 +109,9 @@ fn describe(a: &BotAction) -> String {
         BotAction::PressY => "Y".into(),
         BotAction::Start => "Start".into(),
         BotAction::Wait(ms) => format!("等{ms}ms"),
+        BotAction::WaitAfter(inner, ms) => format!("等{ms}ms后{}", describe(inner)),
+        BotAction::RsFlickLeft => "右摇杆左拨".into(),
+        BotAction::RsFlickRight => "右摇杆右拨".into(),
         BotAction::IdleTap => "空闲轻点".into(),
         BotAction::Nothing => "不动".into(),
     }

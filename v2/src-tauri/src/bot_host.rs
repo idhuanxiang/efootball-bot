@@ -134,6 +134,9 @@ fn appdata_data_dir() -> Option<PathBuf> {
 ///
 /// 一个都找不到时返回「exe 旁 models」——让装配阶段报出带完整路径的缺失错误，
 /// 而不是悄悄用错目录。
+/// 仅 Windows：唯一调用方是 `worker_loop_windows`（`#[cfg(windows)]`），
+/// 与下面的 `setup_ort_dylib` 同口径；Linux 下不编译，避免死代码警告。
+#[cfg(target_os = "windows")]
 fn resolve_models_dir(configured: &str, data_dir: &Path) -> PathBuf {
     if !configured.trim().is_empty() {
         return PathBuf::from(configured);
@@ -145,12 +148,24 @@ fn resolve_models_dir(configured: &str, data_dir: &Path) -> PathBuf {
     if let Some(d) = &exe_dir {
         candidates.push(d.join("models"));
         candidates.push(d.join("resources").join("models"));
-        candidates.push(d.join("..").join("..").join("..").join("src").join("EfootballBot").join("models"));
+        candidates.push(
+            d.join("..")
+                .join("..")
+                .join("..")
+                .join("src")
+                .join("EfootballBot")
+                .join("models"),
+        );
     }
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("models"));
         candidates.push(cwd.join("src").join("EfootballBot").join("models"));
-        candidates.push(cwd.join("..").join("src").join("EfootballBot").join("models"));
+        candidates.push(
+            cwd.join("..")
+                .join("src")
+                .join("EfootballBot")
+                .join("models"),
+        );
     }
     if let Some(parent) = data_dir.parent() {
         candidates.push(parent.join("models"));
@@ -259,16 +274,17 @@ pub struct BotStatus {
     pub skipped_matches: u32,
     pub last_action: Option<String>,
     pub last_error: Option<String>,
-    /// 全局热键（默认 Ctrl+T）是否已注册。钩子未落地（M1）时为 false，
+    /// 全局热键（默认 Ctrl+T）是否已注册；注册失败时为 false，
     /// 前端据此显示“热键不可用，请用界面按钮暂停/停止”提示芯片。
     pub hotkey_available: bool,
-    /// 满级球员检出数（引擎暂无该计数，填 0，不编造）。
+    /// 满级球员检出数（worker 每拍从引擎写回缓存）。
     pub maxed_count: u32,
-    /// AI 天梯当前组别（引擎暂无该计数，填 0，不编造）。
+    /// AI 天梯当前组别（worker 每拍从引擎写回；引擎给 String，前端要
+    /// number，解析不出填 0，前端 0 显示为 —）。
     pub division: i32,
-    /// AI 天梯当前实力评分（引擎暂无该计数，填 0，不编造）。
+    /// AI 天梯当前实力评分（worker 每拍从引擎写回缓存）。
     pub rating: i32,
-    /// 警告列表（如 HDR 开启）。HDR 检测需 DXGI，本批未接线，保持空数组。
+    /// 警告列表（如 HDR 开启/独显检测，启动时由 DXGI 检测写回）。
     pub warnings: Vec<String>,
 }
 
@@ -311,45 +327,25 @@ pub(crate) struct LanControl {
 }
 
 /// 状态快照的自由函数版（GUI 命令与 LAN 服务共用；见 `BotHost::status`）。
-fn status_snapshot(
-    engine: &Arc<Mutex<Option<BotEngine>>>,
-    state: &Arc<Mutex<HostState>>,
-) -> BotStatus {
-    let (has_engine, paused, active, matches, key, skipped, maxed, division, rating) = {
-        let guard = lock(engine);
-        match guard.as_ref() {
-            Some(e) => (
-                true,
-                e.is_paused(),
-                e.active_scenario_id().map(str::to_string),
-                e.matches_done(),
-                e.key_matches_done(),
-                e.skipped_matches(),
-                // G35：契约 6 的引擎 getter 回填（有就填，没有填 0，不编造）。
-                // `division()` 是 String（如 "钻石3"）；前端要 number，
-                // 能整段解析就解析，解析不出填 0（前端 0 显示为 —）。
-                e.maxed_count(),
-                e.division().parse::<i32>().unwrap_or(0),
-                e.rating() as i32,
-            ),
-            None => (false, false, None, 0, 0, 0, 0, 0, 0),
-        }
-    };
+/// 只读缓存，不碰引擎锁——worker 每拍把计数/暂停/停机写回 `HostState`；
+/// 合入修正：旧版这里读引擎锁，与 `bot_status` 缓存读的目标相悖
+///（暂停/恢复/停止命令也会在 `run_step` 持锁期间被挡住）。
+fn status_snapshot(state: &Arc<Mutex<HostState>>) -> BotStatus {
     let st = lock(state);
     BotStatus {
         running: st.running,
-        paused,
-        stopped: has_engine && !st.running,
-        active_scenario: active,
-        matches_done: matches,
-        key_matches: key,
-        skipped_matches: skipped,
+        paused: st.paused,
+        stopped: st.engine_stopped || (st.active_scenario.is_some() && !st.running),
+        active_scenario: st.active_scenario.clone(),
+        matches_done: st.matches_done,
+        key_matches: st.key_matches,
+        skipped_matches: st.skipped_matches,
         last_action: st.last_action.clone(),
         last_error: st.last_error.clone(),
         hotkey_available: st.hotkey_available,
-        maxed_count: maxed,
-        division,
-        rating,
+        maxed_count: st.maxed_count,
+        division: st.division,
+        rating: st.rating,
         warnings: st.warnings.clone(),
     }
 }
@@ -367,7 +363,7 @@ fn pause_inner(engine: &Arc<Mutex<Option<BotEngine>>>, state: &Arc<Mutex<HostSta
         st.paused = true;
         st.push_log("info", "已暂停");
     }
-    status_snapshot(engine, state)
+    status_snapshot(state)
 }
 
 /// 恢复的自由函数版（GUI 命令与 LAN 服务共用）。
@@ -385,7 +381,7 @@ fn resume_inner(
         st.paused = false;
         st.push_log("info", "已恢复");
     }
-    status_snapshot(engine, state)
+    status_snapshot(state)
 }
 
 /// 单步的自由函数版（GUI 命令与 LAN 服务共用）。
@@ -400,7 +396,7 @@ fn step_inner(engine: &Arc<Mutex<Option<BotEngine>>>, state: &Arc<Mutex<HostStat
             lock(state).push_log("info", "单步执行");
         }
     }
-    status_snapshot(engine, state)
+    status_snapshot(state)
 }
 
 /// 停止的自由函数版（GUI 命令与 LAN 服务共用；含通知会话结束 + 取消静音）。
@@ -413,7 +409,7 @@ fn stop_inner(
 ) -> BotStatus {
     let running = lock(state).running;
     if !running {
-        return status_snapshot(engine, state);
+        return status_snapshot(state);
     }
     let handle = {
         let mut st = lock(state);
@@ -459,7 +455,7 @@ fn stop_inner(
     if !ok {
         lock(state).push_log("info", msg);
     }
-    status_snapshot(engine, state)
+    status_snapshot(state)
 }
 
 /// 日志的自由函数版（GUI 命令与 LAN 服务共用）。
@@ -485,7 +481,7 @@ pub(crate) fn ctl_step(ctrl: &LanControl) -> BotStatus {
 }
 
 pub(crate) fn ctl_status(ctrl: &LanControl) -> BotStatus {
-    status_snapshot(&ctrl.engine, &ctrl.state)
+    status_snapshot(&ctrl.state)
 }
 
 pub(crate) fn ctl_logs(ctrl: &LanControl, limit: usize) -> Vec<LogEntry> {
@@ -795,11 +791,9 @@ pub struct BotHost {
     /// M4：最近一次批量测速的逐目标结果（目标 id → 毫秒，失败记 -1）。
     /// 只放内存不写盘：v1 的 `servers.json` 里没有延迟字段，写进去会污染
     /// 存档格式（v1 读到未知字段虽会忽略，但没有必要改它的文件）。
-    /// 监控跑起来时目标表改用监控的实时值，这份只在监控停着时兜底显示。
+    /// 监控跑起来时目标表改用监控的实时值，这份只在监控停着时兜底显示；
+    /// `net_status_inner` 也用它现算“已测服务器数”（与监控统计取大者）。
     net_last_ms: Arc<Mutex<HashMap<u32, i32>>>,
-    /// M4：最近一次批量测速已测的目标数（监控轮次的已测数在 `net_status` 里
-    /// 另从监控统计里现算，两者取大者）。
-    net_tested: Arc<Mutex<u32>>,
     /// 批量测速的取消标志（`net_measure_cancel` 置位；`measure_all` 每批
     /// 开始前检查，置位即提前返回已测部分）。
     measure_cancel: Arc<AtomicBool>,
@@ -886,7 +880,6 @@ impl BotHost {
             net: Arc::new(Mutex::new(NetMonitor::new(data_dir.clone()))),
             net_targets: Arc::new(Mutex::new(None)),
             net_last_ms: Arc::new(Mutex::new(HashMap::new())),
-            net_tested: Arc::new(Mutex::new(0)),
             measure_cancel: Arc::new(AtomicBool::new(false)),
             frame_ring: frame_ring::new_frame_ring(),
             notify: Arc::new(Feed::new()),
@@ -2717,20 +2710,19 @@ fn worker_loop_windows_tick(
                         s.interval_ms = interval_ms as i64;
                         s.manual_due(Instant::now(), max_per_day.max(1) as u32)
                     };
-                    if due {
-                        if sampling::save_latest_frame(
+                    if due
+                        && sampling::save_latest_frame(
                             &tick.data_dir,
                             &tick.ring,
                             "manual",
                             "手动采样",
                         )
                         .is_some()
-                        {
-                            tick.sampling
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .note_saved(Instant::now());
-                        }
+                    {
+                        tick.sampling
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .note_saved(Instant::now());
                     }
                 }
             }
@@ -2791,7 +2783,6 @@ fn worker_loop_windows_tick(
                 ));
                 break;
             }
-
         }
     }
     finish_worker(state, stop);
@@ -2839,7 +2830,6 @@ pub async fn bot_start(app: AppHandle, scenario_id: String) -> Result<BotStatus,
     })
     .await
 }
-}
 
 /// 停止挂机。
 #[tauri::command(rename_all = "snake_case")]
@@ -2867,10 +2857,7 @@ pub async fn bot_step_once(app: AppHandle) -> BotStatus {
 
 /// 切换当前场景；id 不在注册表或尚未启动返回 `Err`。
 #[tauri::command(rename_all = "snake_case")]
-pub async fn bot_switch_scenario(
-    app: AppHandle,
-    scenario_id: String,
-) -> Result<BotStatus, String> {
+pub async fn bot_switch_scenario(app: AppHandle, scenario_id: String) -> Result<BotStatus, String> {
     run_blocking(app, move |host| host.switch_scenario(&scenario_id)).await
 }
 
@@ -3233,7 +3220,10 @@ mod tests {
             .take(2)
             .cloned()
             .collect();
-        let domain = targets.iter().find(|t| t.kind == TargetKind::Domain).cloned();
+        let domain = targets
+            .iter()
+            .find(|t| t.kind == TargetKind::Domain)
+            .cloned();
         assert_eq!(servers.len(), 2, "播种后应有服务器行");
         {
             let mut map = lock(&host.net_last_ms);
@@ -3244,7 +3234,7 @@ mod tests {
                 map.insert(d.id, 300);
             }
         }
-        let listed = host.net_target_list();
+        let listed = host.net_target_list().expect("目标表应能加载");
         assert_eq!(
             listed
                 .iter()

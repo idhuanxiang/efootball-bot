@@ -138,6 +138,7 @@ pub fn detect_warnings(_exe_path: &str) -> (Vec<String>, String) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_os = "windows"))]
     use super::*;
 
     #[test]

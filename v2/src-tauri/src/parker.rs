@@ -353,8 +353,10 @@ fn process_name_of_hwnd(h: windows::Win32::Foundation::HWND) -> String {
         Ok(s) => s,
         Err(_) => return String::new(),
     };
-    let mut entry = PROCESSENTRY32::default();
-    entry.dwSize = std::mem::size_of::<PROCESSENTRY32>() as u32;
+    let mut entry = PROCESSENTRY32 {
+        dwSize: std::mem::size_of::<PROCESSENTRY32>() as u32,
+        ..Default::default()
+    };
     let mut name = String::new();
     if unsafe { Process32First(snap, &mut entry) }.is_ok() {
         loop {

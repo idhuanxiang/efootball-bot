@@ -614,7 +614,10 @@ mod tests {
         cfg
     }
 
-    fn feed_with_hook() -> (Feed, Arc<Mutex<Vec<(NotifyKind, String, String)>>>) {
+    /// 测试钩子收到的发送记录（`kind / 标题 / 正文`）。
+    type HookLog = Arc<Mutex<Vec<(NotifyKind, String, String)>>>;
+
+    fn feed_with_hook() -> (Feed, HookLog) {
         let feed = Feed::new();
         let sent = Arc::new(Mutex::new(Vec::new()));
         let sent2 = Arc::clone(&sent);

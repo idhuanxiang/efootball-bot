@@ -9,7 +9,9 @@
 use std::env;
 use std::fs;
 
-use v2_vision::{open_capturer, Ep, Vision, YOLO_DEFAULT_IOU_THRESH, YOLO_DEFAULT_SCORE_THRESH};
+use v2_vision::{
+    open_capturer, Ep, Vision, VisionOptions, YOLO_DEFAULT_IOU_THRESH, YOLO_DEFAULT_SCORE_THRESH,
+};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
@@ -57,7 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("[3] 原始帧写到 {raw}");
 
     let t0 = std::time::Instant::now();
-    let mut vision = Vision::from_models_dir(models, Ep::Cpu)?;
+    let mut vision = Vision::from_models_dir(models, Ep::Cpu, VisionOptions::default())?;
     println!("[4] 模型装载 {} ms", t0.elapsed().as_millis());
 
     let t1 = std::time::Instant::now();

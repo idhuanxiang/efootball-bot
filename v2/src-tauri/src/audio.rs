@@ -26,8 +26,10 @@ pub fn set_game_muted(mute: bool) -> (bool, String) {
         Err(e) => return (false, format!("静音失败：进程快照打不开：{e}")),
     };
     let mut pids: Vec<u32> = Vec::new();
-    let mut entry = PROCESSENTRY32::default();
-    entry.dwSize = std::mem::size_of::<PROCESSENTRY32>() as u32;
+    let mut entry = PROCESSENTRY32 {
+        dwSize: std::mem::size_of::<PROCESSENTRY32>() as u32,
+        ..Default::default()
+    };
     if unsafe { Process32First(snap, &mut entry) }.is_ok() {
         loop {
             let end = entry
@@ -139,6 +141,7 @@ pub fn set_game_muted(_mute: bool) -> (bool, String) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_os = "windows"))]
     use super::*;
 
     #[test]
