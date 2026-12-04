@@ -588,7 +588,10 @@ export default function BotPage({
                 {status.warnings.join("；")}
               </p>
             ) : null}
-            {status.hotkey_available === false && (
+            {/* 热键只在会话启动时注册（bot_host.rs register_hotkey），
+                初始态与停机时后端 hotkey_available 恒为 false——停止态
+                显示此提示属于误报。只在运行中（注册失败）才提示。 */}
+            {status.running && status.hotkey_available === false && (
               <p className="mt-1 text-sm" style={{ color: "var(--warn)" }}>
                 全局热键不可用（Ctrl+T），请用界面按钮控制
               </p>

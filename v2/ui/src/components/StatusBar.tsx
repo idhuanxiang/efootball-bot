@@ -5,7 +5,11 @@ import type { Readiness } from "../api";
 /**
  * A7 底部状态栏：环境四点（手柄驱动 / 后台捕获 / OCR / 游戏窗口）
  * + 作息调度胶囊（点进设置）+ 版本芯片（点进更新页）。
- * 环境区点击 = 重新检测；数据走 get_readiness，10 秒轮询。
+ * 环境区点击 = 重新检测；数据走 get_readiness，3 秒轮询 +
+ * 切回窗口时立即补刷（还原游戏窗口后不等下一轮 tick）。
+ * 未改成 1 秒：后端每次检测都要枚举窗口并实测建捕获器
+ *（tools.rs readiness_inner → open_capturer），高频轮询烧 IPC；
+ * 结果不变时不换引用，避免无意义重渲染。
  */
 export function StatusBar({
   onGoSettings,
@@ -21,7 +25,18 @@ export function StatusBar({
   const load = useCallback(async () => {
     try {
       const r = await getReadiness();
-      setReady(r);
+      // 结果不变时复用旧引用，不触发重渲染。
+      setReady((prev) =>
+        prev &&
+        prev.pad_ok === r.pad_ok &&
+        prev.capture_ok === r.capture_ok &&
+        prev.ocr_ok === r.ocr_ok &&
+        prev.game_found === r.game_found &&
+        prev.note === r.note &&
+        prev.schedule_summary === r.schedule_summary
+          ? prev
+          : r,
+      );
       setError(null);
     } catch (err) {
       setError(friendlyInvokeError(err));
@@ -30,8 +45,20 @@ export function StatusBar({
 
   useEffect(() => {
     void load();
-    const t = window.setInterval(load, 10000);
-    return () => window.clearInterval(t);
+    const t = window.setInterval(load, 3000);
+    // 切回本窗口时立即补刷：用户还原游戏窗口后点回应用，
+    // 状态栏当即重测，不必等下一轮 tick。
+    const onFocus = () => void load();
+    const onVisible = () => {
+      if (!document.hidden) void load();
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.clearInterval(t);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [load]);
 
   const dots: { label: string; ok: boolean }[] = ready

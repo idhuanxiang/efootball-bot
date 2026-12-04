@@ -43,7 +43,8 @@ import { Modal } from "../components/Modal";
 
 /** 延迟类字段：-1 或非有限数表示未知。P1-4：0 不显示成 “0 ms”——
  * 本机 ping 全是 <1ms（ICMP 被本地/代理应答），0 是取整后的亚毫秒值，
- * 显示 “<1ms” 才诚实；全部为 0 时另有“延迟不可信”提示（见目标表下方）。 */
+ * 显示 “<1ms” 才诚实；游戏服目标全部为 0 时另有“延迟不可信”提示
+ *（见目标表下方）。 */
 function ms(v: number): string {
   if (typeof v !== "number" || !Number.isFinite(v) || v < 0) return "—";
   if (v === 0) return "<1ms";
@@ -256,7 +257,18 @@ export default function NetworkPage() {
           return r !== undefined && r >= 0 ? { ...t, last_ms: r } : t;
         }),
       );
-      const shown = results.filter((r) => r.ms >= 0).length;
+      // 口径：toast 只计服务端行，与页面「已测节点 x / servers_total」
+      // 一致。后端测速会把 5 个 GitHub 验证域（kind=domain）一起测掉，
+      // 照结果条数报会说 160，而 servers_total 只计 155 条服务器行
+      //（bot_host.rs net_status_inner；验证域不是服务器）。
+      const serverIds = new Set(
+        targets.filter((t) => t.kind !== "domain").map((t) => t.id),
+      );
+      // 目标表尚未加载完时无法区分验证域，退回全量计数（只影响
+      // 进页头几秒就点测速的极端情况；列表一到即按服务端行计）。
+      const shown = results.filter(
+        (r) => r.ms >= 0 && (serverIds.size === 0 || serverIds.has(r.id)),
+      ).length;
       setMeasureMsg(
         results.length === 0
           ? "测速完成，未返回任何结果"
@@ -304,12 +316,16 @@ export default function NetworkPage() {
   // J3：纯前端过滤后的目标列表。
   const maxMsNum = maxMs.trim() === "" ? null : Number(maxMs);
   const q = targetQuery.trim().toLowerCase();
-  // P1-4：已测目标延迟全为 0 → 提示“延迟不可信”（本机 ping 亚毫秒，
-  // ICMP 被本地/代理应答所致；-1 是未测，不计入）。
-  const measuredTargets = targets.filter((t) => t.last_ms >= 0);
-  const allZeroLatency =
-    measuredTargets.length > 0 &&
-    measuredTargets.every((t) => t.last_ms === 0);
+  // P1-4：游戏服目标延迟全为 0（显示 <1ms）→ 提示“延迟不可信”。
+  // 旧条件是“全部已测目标均为 0”，但更新源目标总有 2~5ms 非零值，
+  // 条件永不成立；而真正该提示的是游戏服——它们全是 <1ms（ICMP 被
+  // 本地/代理应答所致；-1 是未测，不计入）。
+  const measuredGameTargets = targets.filter(
+    (t) => t.kind === "game" && t.last_ms >= 0,
+  );
+  const allGameLatencyZero =
+    measuredGameTargets.length > 0 &&
+    measuredGameTargets.every((t) => t.last_ms === 0);
   const shownTargets = targets.filter((t) => {
     if (maxMsNum !== null && Number.isFinite(maxMsNum)) {
       if (t.last_ms < 0 || t.last_ms > maxMsNum) return false;
@@ -665,9 +681,9 @@ export default function NetworkPage() {
             ))}
           </div>
         )}
-        {allZeroLatency ? (
+        {allGameLatencyZero ? (
           <p className="mt-3 text-sm" style={{ color: "var(--warn)" }}>
-            全部已测目标延迟均为 0ms：本机 ping 均小于 1ms（ICMP 被本地/代理应答），延迟不可信，仅供参考。
+            游戏服目标延迟全部小于 1ms：本机 ping 均小于 1ms（ICMP 被本地/代理应答），延迟不可信，仅供参考。
           </p>
         ) : null}
         <div className="mt-4 flex flex-wrap items-end gap-2">
