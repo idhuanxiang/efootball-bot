@@ -160,24 +160,31 @@ export function StopChips({
   );
 }
 
-/** D6：每模块“挂机时静音游戏”开关，四处同步写同一 Audio.MuteGame 字段。 */
+/** D6：每模块“挂机时静音游戏”开关，四处同步写同一 Audio.MuteGame 字段。
+ * N3：与挂机页头部开关同款——拨动即写配置（`saveNow` 有值时立即落盘，
+ * 不等“保存模块设置”）；落盘日志行由后端 `save_config` 记。 */
 export function MuteRow({
   draft,
   patch,
+  saveNow,
 }: {
   draft: AppConfig;
   patch: (fn: (d: AppConfig) => void) => void;
+  saveNow?: (next: AppConfig) => void;
 }) {
   return (
     <SettingRow title="挂机时静音游戏" desc="开始挂机后把游戏声音静音，停止后恢复。">
       <Toggle
         label="挂机时静音游戏"
         checked={draft.Audio?.MuteGame ?? true}
-        onChange={(v) =>
+        onChange={(v) => {
+          const next = structuredClone(draft);
+          next.Audio = { ...(next.Audio ?? {}), MuteGame: v };
           patch((c) => {
             c.Audio = { ...(c.Audio ?? {}), MuteGame: v };
-          })
-        }
+          });
+          saveNow?.(next);
+        }}
       />
     </SettingRow>
   );
@@ -716,18 +723,21 @@ export const ModuleForm = memo(function ModuleForm({
   draft,
   patch,
   modules,
+  saveNow,
 }: {
   moduleId: string;
   draft: AppConfig;
   patch: Patch;
   modules: BotModule[];
+  /** N3：静音开关拨动即落盘（见 MuteRow）；不传则只改草稿。 */
+  saveNow?: (next: AppConfig) => void;
 }) {
   if (moduleId === "intl") {
     return (
       <div>
         <MyLeagueRunSettings draft={draft} patch={patch} />
         <MyLeagueSwapSection draft={draft} patch={patch} />
-        <MuteRow draft={draft} patch={patch} />
+        <MuteRow draft={draft} patch={patch} saveNow={saveNow} />
       </div>
     );
   }
@@ -736,7 +746,7 @@ export const ModuleForm = memo(function ModuleForm({
     return (
       <div>
         <WeeklyRunSettings draft={draft} patch={patch} modules={modules} />
-        <MuteRow draft={draft} patch={patch} />
+        <MuteRow draft={draft} patch={patch} saveNow={saveNow} />
       </div>
     );
   }
@@ -745,7 +755,7 @@ export const ModuleForm = memo(function ModuleForm({
     return (
       <div>
         <LadderRunSettings draft={draft} patch={patch} />
-        <MuteRow draft={draft} patch={patch} />
+        <MuteRow draft={draft} patch={patch} saveNow={saveNow} />
       </div>
     );
   }
@@ -764,7 +774,7 @@ export const ModuleForm = memo(function ModuleForm({
         ) : (
           <StudTrainSettings draft={draft} patch={patch} />
         )}
-        <MuteRow draft={draft} patch={patch} />
+        <MuteRow draft={draft} patch={patch} saveNow={saveNow} />
       </div>
     );
   }

@@ -62,7 +62,8 @@ use crate::restart;
 use v2_input::pad_probe::{describe_slot, witness_with_pad};
 #[cfg(target_os = "windows")]
 use v2_input::physical_pad::{
-    has_pending_restore, hide_physical_pads, is_elevated, restore_physical_pads,
+    has_disabled_gamepad, has_pending_restore, hide_physical_pads, is_elevated,
+    restore_physical_pads,
 };
 #[cfg(target_os = "windows")]
 use v2_input::vigem::{VigemPad, IDENTITY_CODE};
@@ -97,6 +98,35 @@ const WEEKDAY_LABELS: [&str; 7] = ["周日", "周一", "周二", "周三", "周�
 ///
 /// `--pad-config` 任务模式复用同一份解析（`main.rs`），保证提权子进程
 /// 与主进程读写同一份禁用记录/凭证/控制日志。
+/// 系统版本自述（N14 启动行用；与 C# `Environment.OSVersion.VersionString`
+/// 同口径）。Windows 上用 `RtlGetVersion` 拿真实版本号（`GetVersionEx` 会被
+/// 兼容性垫片谎报为 6.2；`.NET` 的 `OSVersion` 内部同样走 `RtlGetVersion`）；
+/// 拿不到时退到 `os arch`，绝不在此 panic。
+#[cfg(target_os = "windows")]
+fn os_version_string() -> String {
+    use windows::Wdk::System::SystemServices::RtlGetVersion;
+    use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+    unsafe {
+        let mut info = OSVERSIONINFOW {
+            dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
+            ..Default::default()
+        };
+        if RtlGetVersion(&mut info).is_ok() {
+            return format!(
+                "Microsoft Windows NT {}.{}.{}.0",
+                info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber
+            );
+        }
+    }
+    format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// 系统版本自述（N14 启动行用；非 Windows 构建取 `os arch`）。
+#[cfg(not(target_os = "windows"))]
+fn os_version_string() -> String {
+    format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
 pub(crate) fn resolve_data_dir() -> PathBuf {
     let exe_data = std::env::current_exe()
         .ok()
@@ -1135,12 +1165,15 @@ impl BotHost {
         // 零条目，无法证明日志系统在工作。应用启动时写一行，不刷屏；
         // 随后 fsync（会话锚点不能丢）。行文刻意不含 `SESSION_START_MARKER`
         //（`=== 会话开始` 是挂机会话的标记），不干扰“上次会话未正常结束”检测。
+        // N14：行文与原版启动行同款（`MainWindow.xaml.cs:122`）——版本 +
+        // 系统 + 日志目录；“主界面就绪”并入此行，不另起一行。
         state.push_log(
             "info",
             format!(
-                "应用启动：版本 {} · pid {}",
+                "[启动] 应用已就绪：V{}（{}）· 日志目录：{}",
                 env!("CARGO_PKG_VERSION"),
-                std::process::id()
+                os_version_string(),
+                data_dir.join("logs").display()
             ),
         );
         file_log::sync();
@@ -1241,16 +1274,18 @@ impl BotHost {
     }
 
     /// 恢复上次崩溃/未正常退出时留下的真实手柄禁用记录（G10-③）。
-    /// 调用点：应用启动（`main.rs` 的 `setup`）、挂机停止后、工作循环结束时。
-    /// 无记录时直接返回，不做任何事；未提权时恢复会失败，记录保留、记一条
+    /// 调用点：应用启动（`main.rs` 的 `setup`，触发点“启动时”）、挂机停止后
+    /// （`BotHost::stop`，触发点“停止后”）、工作循环结束时。触发点文案与
+    /// 原版 `RestoreDisabledPadsIfNeeded(trigger)` 一致。
+    /// 无记录且无已禁用节点时直接返回，不做任何事；未提权时恢复会失败，记录保留、记一条
     /// warn 给出提权方案，下次以管理员身份运行时再恢复——绝不静默丢弃记录。
-    pub(crate) fn restore_pending_pads(&self) {
+    pub(crate) fn restore_pending_pads(&self, trigger: &str) {
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = self;
+            let _ = (self, trigger);
         }
         #[cfg(target_os = "windows")]
-        restore_pads_logged(&self.state, &self.data_dir);
+        restore_pads_logged(&self.state, &self.data_dir, trigger);
     }
 
     /// 当前状态快照。`stopped` 的口径：引擎自停，或已有会话但 `running`
@@ -1677,7 +1712,7 @@ impl BotHost {
         // 终态行由 `finish_worker` 按原因写，这里不再事后补孤零零的“已停止”。
         // G10-③：工作循环结束时也会恢复一次（引擎自停路径）；这里再调一次
         // 是幂等的（无记录直接返回），覆盖降级循环 / 循环已提前退出的路径。
-        self.restore_pending_pads();
+        self.restore_pending_pads("停止后");
         status
     }
 
@@ -1810,6 +1845,12 @@ impl BotHost {
         let text = serde_json::to_string(&config).map_err(|e| format!("配置序列化失败：{e}"))?;
         let cfg = AppConfig::from_json(&text).map_err(|e| format!("配置校验失败：{e}"))?;
         let path = config_path(&self.data_dir);
+        // N3：静音开关拨动即生效（原版 `MainWindow.Audio.cs` `ChkMuteGame_Toggled`）——
+        // 拨动时前端已直接调 `set_config` 落盘；这里对比旧值，翻转才有动作。
+        // 旧配置读不到时按默认配置比对（不因此报错）。
+        let old_mute = AppConfig::load_from(&path, false)
+            .map(|c| c.audio.mute_game)
+            .unwrap_or_else(|_| AppConfig::default().audio.mute_game);
         if path.exists() {
             let bak = PathBuf::from(format!("{}.bak", path.display()));
             fs::copy(&path, &bak).map_err(|e| format!("备份旧配置失败：{e}"))?;
@@ -1817,6 +1858,23 @@ impl BotHost {
         cfg.save_to(&path)
             .map_err(|e| format!("写回配置失败：{e}"))?;
         self.log("info", "配置已保存");
+        if old_mute != cfg.audio.mute_game {
+            if lock(&self.state).running {
+                // 运行中拨动：立即静音/恢复（`apply_hot_config` 不同步 audio，
+                // 这里直接调才有即时效果；Linux 无 Core Audio 时跳过，不刷 warn）。
+                #[cfg(target_os = "windows")]
+                {
+                    let (ok, msg) = audio::set_game_muted(cfg.audio.mute_game);
+                    self.log(if ok { "info" } else { "warn" }, msg);
+                }
+            } else if cfg.audio.mute_game {
+                // 未运行时拨开：只记原版日志行，开始挂机后自动生效。
+                self.log(
+                    "info",
+                    "[设置] 挂机时静音游戏：已开启（开始挂机后自动生效）",
+                );
+            }
+        }
         let report = match lock(&self.engine).as_mut() {
             Some(e) if lock(&self.state).running => Some(e.apply_hot_config(&cfg)),
             _ => None,
@@ -3002,13 +3060,22 @@ impl PadSink for WorkerPad<'_> {
 }
 
 /// 恢复真实手柄禁用记录并记日志（G10-③；`BotHost::restore_pending_pads`
-/// 与工作循环共用同一份实现）。无记录直接返回；恢复失败时记录保留、
+/// 与工作循环共用同一份实现）。触发条件与原版一致（`MainWindow.Navigation.cs`
+/// `EnsurePadEnvironmentAsync` / `MainWindow.xaml.cs:566`
+/// `RestoreDisabledPadsIfNeeded`）：禁用记录 **或** 实机扫描到已禁用手柄
+/// 任一成立即恢复——记录丢失时扫描兜底（`has_disabled_gamepad`）。
+/// 恢复前先推原版检测行（触发点文案与原版一致：启动时 / 停止后 /
+/// Worker 断开时）。无记录且无已禁用节点时直接返回；恢复失败时记录保留、
 /// 记 warn 给出提权方案，绝不静默丢弃。
 #[cfg(target_os = "windows")]
-fn restore_pads_logged(state: &Arc<Mutex<HostState>>, data_dir: &Path) {
-    if !has_pending_restore(data_dir) {
+fn restore_pads_logged(state: &Arc<Mutex<HostState>>, data_dir: &Path, trigger: &str) {
+    if !has_pending_restore(data_dir) && !has_disabled_gamepad().unwrap_or(false) {
         return;
     }
+    lock(state).push_log(
+        "info",
+        format!("检测到仍被禁用的真实手柄，正在恢复（{trigger}）…"),
+    );
     match restore_physical_pads(data_dir) {
         Ok(r) => lock(state).push_log(if r.success { "info" } else { "warn" }, r.message),
         Err(e) => lock(state).push_log(
@@ -3242,7 +3309,7 @@ fn worker_loop_windows(deps: LoopDeps) {
             match PadSharedMapping::create_or_open_default() {
                 Ok(m) => Some(m),
                 Err(err) => {
-                    restore_pads_logged(&state, &data_dir);
+                    restore_pads_logged(&state, &data_dir, "Worker 断开时");
                     return worker_loop_degraded(
                         deps_for_degraded(),
                         format!("手柄共享内存打开失败：{err}"),
@@ -3288,7 +3355,7 @@ fn worker_loop_windows(deps: LoopDeps) {
                 // 与“手柄根本没连上”的事实不符。先把刚禁的手柄恢复了，
                 // 再记错误、直接结束会话（`finish_worker` 落 `running=false`
                 // + 终态行“原因=手柄绑定失败 · 最后错误：…”）。
-                restore_pads_logged(&state, &data_dir);
+                restore_pads_logged(&state, &data_dir, "Worker 断开时");
                 let msg = format!(
                     "虚拟手柄（ViGEm）连接失败：{err}；请按上述原因处理，或把手柄后端切回 XInputProxy"
                 );
@@ -3372,7 +3439,7 @@ fn worker_loop_windows(deps: LoopDeps) {
     pad.panic_release();
     // G10-③：循环结束就恢复真实手柄（`WorkerPad::Vigem` 的 `Drop` 随后断开
     // 虚拟手柄；`BotHost::stop` 里还会再调一次恢复，是幂等的）。
-    restore_pads_logged(&state, &data_dir);
+    restore_pads_logged(&state, &data_dir, "Worker 断开时");
     // 停靠器在 tick_state 里：先显式 drop（还原窗口），再判断自动关闭——
     // 否则 process::exit 会跳过 drop，窗口留在屏外。
     drop(tick_state);
@@ -4464,11 +4531,17 @@ mod tests {
         let text = fs::read_to_string(&path).expect("日志文件应可读");
         let line = text
             .lines()
-            .find(|l| l.contains("应用启动：版本"))
+            .find(|l| l.contains("应用已就绪"))
             .expect("文件应有应用启动行");
         assert!(
             !line.contains(file_log::SESSION_START_MARKER),
             "应用启动行不应含挂机会话开始标记，实际：{line}"
+        );
+        // N14：启动行与原版同款——版本 + 系统 + 日志目录三要素齐全。
+        assert!(
+            line.contains(&format!("V{}", env!("CARGO_PKG_VERSION")))
+                && line.contains("日志目录："),
+            "启动行应含版本与日志目录，实际：{line}"
         );
     }
 

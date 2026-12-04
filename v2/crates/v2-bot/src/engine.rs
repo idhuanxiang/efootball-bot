@@ -684,6 +684,10 @@ impl BotEngine {
         }
         self.cfg.dry_run = cfg.dry_run;
         report.applied.push("dry_run".to_string());
+        // N3：静音开关拨动即生效——`save_config` 已直接调 `set_game_muted`
+        // 立即生效；这里同步内存里的值，不让引擎配置与落盘值脱节。
+        self.cfg.audio = cfg.audio.clone();
+        report.applied.push("audio".to_string());
         self.scheduler.apply_config(cfg.schedule.clone());
         self.cfg.schedule = cfg.schedule.clone();
         report.applied.push("schedule".to_string());

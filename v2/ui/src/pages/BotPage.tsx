@@ -408,6 +408,8 @@ export default function BotPage({
   const [configError, setConfigError] = useState<string | null>(null);
   const [configMsg, setConfigMsg] = useState<string | null>(null);
   const [configSaving, setConfigSaving] = useState(false);
+  /** 最近一次落盘成功的配置快照（T1 dirty 判断口径：草稿 ≠ 快照即有未保存改动）。 */
+  const savedRef = useRef<string | null>(null);
 
   // D9：首次确认状态放前端本地（localStorage），不污染配置。
   const [firstTime, setFirstTime] = useState(() => {
@@ -496,7 +498,9 @@ export default function BotPage({
 
   const loadConfig = useCallback(async () => {
     try {
-      setConfigDraft(await getConfig());
+      const cfg = await getConfig();
+      setConfigDraft(cfg);
+      savedRef.current = JSON.stringify(cfg);
       setConfigError(null);
     } catch (err) {
       setConfigError(friendlyInvokeError(err));
@@ -523,6 +527,7 @@ export default function BotPage({
     setConfigMsg(null);
     try {
       await setConfig(config);
+      savedRef.current = JSON.stringify(config);
       setConfigMsg("模块设置已保存");
     } catch (err) {
       setConfigMsg(`保存失败：${friendlyInvokeError(err)}`);
@@ -530,6 +535,32 @@ export default function BotPage({
       setConfigSaving(false);
     }
   }, [config]);
+
+  /**
+   * N3：拨动即保存的开关（如“挂机时静音游戏”）用的立即落盘——原版
+   * `ChkMuteGame_Toggled` 拨动即写配置，不等“保存模块设置”。
+   * 成功时同步已保存快照（T1 的 dirty 判断口径）；失败时从磁盘重读，
+   * 草稿不与落盘值脱节。
+   */
+  const saveConfigNow = useCallback(
+    async (next: AppConfig): Promise<boolean> => {
+      setConfigSaving(true);
+      setConfigMsg(null);
+      try {
+        await setConfig(next);
+        savedRef.current = JSON.stringify(next);
+        setConfigMsg("模块设置已保存");
+        return true;
+      } catch (err) {
+        setConfigMsg(`保存失败：${friendlyInvokeError(err)}`);
+        void loadConfig();
+        return false;
+      } finally {
+        setConfigSaving(false);
+      }
+    },
+    [loadConfig],
+  );
 
   const run = async (
     key: string,
@@ -951,11 +982,17 @@ export default function BotPage({
                     <Toggle
                       label="挂机时静音游戏"
                       checked={config?.Audio?.MuteGame ?? true}
-                      onChange={(v) =>
+                      onChange={(v) => {
+                        // N3：拨动即写配置 + 立即生效（原版 ChkMuteGame_Toggled），
+                        // 不等“保存模块设置”；落盘日志行由后端 save_config 记。
+                        if (!config) return;
+                        const next = structuredClone(config);
+                        next.Audio = { ...(next.Audio ?? {}), MuteGame: v };
                         patch((c) => {
                           c.Audio = { ...(c.Audio ?? {}), MuteGame: v };
-                        })
-                      }
+                        });
+                        void saveConfigNow(next);
+                      }}
                     />
                     挂机时静音游戏
                   </span>
