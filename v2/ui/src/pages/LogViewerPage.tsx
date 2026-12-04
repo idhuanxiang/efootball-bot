@@ -1,4 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   deleteLogFile,
   friendlyInvokeError,
@@ -54,6 +60,119 @@ function fmtSize(size: number): string {
   if (size >= 1024 * 1024) return `${(size / 1024 / 1024).toFixed(1)} MB`;
   if (size >= 1024) return `${(size / 1024).toFixed(1)} KB`;
   return `${size} B`;
+}
+
+/**
+ * 日志行虚拟化（500 行上限）：只渲染可视窗口 ± OVERSCAN 行，滚动不卡。
+ *
+ * 实现：上下两个 spacer div 撑总高度，中间是正常文档流的行（不用绝对定位，
+ * 换行行高不会重叠）；行高用 ref 回调实测（默认估计 24px = 13px 字 + leading-6
+ * 单行高），量到真实值后重算窗口。行数少时全量渲染，无额外开销。
+ */
+const EST_ROW_H = 24;
+const OVERSCAN = 8;
+
+function VirtualLogList({ lines }: { lines: string[] }) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const heightsRef = useRef<Map<number, number>>(new Map());
+  const [heightsVersion, setHeightsVersion] = useState(0);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportH, setViewportH] = useState(0);
+
+  // 换文件/过滤条件变了：行内容全换，旧实测高度作废，回到顶部。
+  useEffect(() => {
+    heightsRef.current.clear();
+    setHeightsVersion((v) => v + 1);
+    setScrollTop(0);
+    containerRef.current?.scrollTo(0, 0);
+  }, [lines]);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (el) setViewportH(el.clientHeight);
+  }, []);
+
+  const { offsets, totalH } = useMemo(() => {
+    const offsets = new Array<number>(lines.length + 1);
+    let acc = 0;
+    for (let i = 0; i < lines.length; i++) {
+      offsets[i] = acc;
+      acc += heightsRef.current.get(i) ?? EST_ROW_H;
+    }
+    offsets[lines.length] = acc;
+    return { offsets, totalH: acc };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lines, heightsVersion]);
+
+  const measureRef = useCallback(
+    (index: number) => (el: HTMLDivElement | null) => {
+      if (!el) return;
+      const h = el.getBoundingClientRect().height;
+      if (heightsRef.current.get(index) !== h) {
+        heightsRef.current.set(index, h);
+        setHeightsVersion((v) => v + 1);
+      }
+    },
+    [],
+  );
+
+  // 二分找可视窗口 [start, end)，再向两端各扩 OVERSCAN 行做缓冲。
+  const start = useMemo(() => {
+    let lo = 0;
+    let hi = lines.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (offsets[mid + 1] <= scrollTop) lo = mid + 1;
+      else hi = mid;
+    }
+    return Math.max(0, lo - OVERSCAN);
+  }, [offsets, scrollTop, lines.length]);
+  const end = useMemo(() => {
+    const bottom = scrollTop + (viewportH || 600);
+    let lo = 0;
+    let hi = lines.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (offsets[mid] < bottom) lo = mid + 1;
+      else hi = mid;
+    }
+    return Math.min(lines.length, lo + OVERSCAN);
+  }, [offsets, scrollTop, viewportH, lines.length]);
+
+  return (
+    <div
+      ref={containerRef}
+      onScroll={(e) => {
+        const el = e.currentTarget;
+        setScrollTop(el.scrollTop);
+        setViewportH(el.clientHeight);
+      }}
+      className="mt-4 max-h-[52vh] overflow-y-auto rounded-xl p-3 font-mono text-[13px] leading-6"
+      style={{
+        background: "var(--side-left)",
+        border: "1px solid var(--border)",
+      }}
+    >
+      <div style={{ height: offsets[start] }} aria-hidden="true" />
+      {lines.slice(start, end).map((line, k) => {
+        const i = start + k;
+        return (
+          <div
+            key={i}
+            ref={measureRef(i)}
+            className="whitespace-pre-wrap break-words"
+            style={{ color: lineColor(line) }}
+          >
+            {line}
+          </div>
+        );
+      })}
+      <div
+        style={{ height: totalH - offsets[end] }}
+        aria-hidden="true"
+      />
+    </div>
+  );
 }
 
 export default function LogViewerPage() {
@@ -259,33 +378,42 @@ export default function LogViewerPage() {
             ))}
           </select>
         </div>
-        <div
-          className="mt-4 max-h-[52vh] overflow-y-auto rounded-xl p-3 font-mono text-[13px] leading-6"
-          style={{
-            background: "var(--side-left)",
-            border: "1px solid var(--border)",
-          }}
-        >
-          {linesError ? (
-            <p style={{ color: "var(--danger)" }}>{linesError}</p>
-          ) : loadingLines ? (
-            <p style={{ color: "var(--text-muted)" }}>读取中…</p>
-          ) : visibleLines.length === 0 ? (
-            <p style={{ color: "var(--text-muted)" }}>
-              {selected ? "没有匹配的行" : "暂无内容"}
-            </p>
-          ) : (
-            visibleLines.map((line, i) => (
-              <div
-                key={i}
-                className="whitespace-pre-wrap break-words"
-                style={{ color: lineColor(line) }}
-              >
-                {line}
-              </div>
-            ))
-          )}
-        </div>
+        {linesError ? (
+          <p
+            className="mt-4 rounded-xl p-3 font-mono text-[13px] leading-6"
+            style={{
+              background: "var(--side-left)",
+              border: "1px solid var(--border)",
+              color: "var(--danger)",
+            }}
+          >
+            {linesError}
+          </p>
+        ) : loadingLines ? (
+          <p
+            className="mt-4 rounded-xl p-3 font-mono text-[13px] leading-6"
+            style={{
+              background: "var(--side-left)",
+              border: "1px solid var(--border)",
+              color: "var(--text-muted)",
+            }}
+          >
+            读取中…
+          </p>
+        ) : visibleLines.length === 0 ? (
+          <p
+            className="mt-4 rounded-xl p-3 font-mono text-[13px] leading-6"
+            style={{
+              background: "var(--side-left)",
+              border: "1px solid var(--border)",
+              color: "var(--text-muted)",
+            }}
+          >
+            {selected ? "没有匹配的行" : "暂无内容"}
+          </p>
+        ) : (
+          <VirtualLogList lines={visibleLines} />
+        )}
         <p
           className="mt-3 break-all text-xs"
           style={{ color: "var(--text-muted)" }}

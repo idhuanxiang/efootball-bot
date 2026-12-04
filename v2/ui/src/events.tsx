@@ -1,5 +1,6 @@
 import {
   createContext,
+  useCallback,
   useContext,
   useEffect,
   useMemo,
@@ -14,10 +15,10 @@ import type { BotEvent } from "./api";
  * B2 结构化事件流：订阅后端 `bot-event`（LogEntry 扩展
  * {ts, level, module, kind, action, session/match_id, message}）。
  *
- * 现状（2026-12-04）：Rust 侧的 emit 由并行代理在做，全仓目前尚无
- * `emit("bot-event")` 调用——监听已按契约写好，emit 落地后自动联调，
- * 在此之前 connected 为 false，各消费方（首页事件、日志页、toast）
- * 全部回退到现有的 get_logs 轮询，不报错、不空白。
+ * 后端在 `HostState::push_log_full`（`bot_host.rs`）每条日志都 emit，
+ * 不是“尚无 emit 调用”（旧注释已过期）。突发节流：事件先攒进 buffer，
+ * 每 500ms 最多 flush 一次到 state，攒满 25 条立即 flush——突发不再
+ * 每条都逼全树重渲染。
  * 非 Tauri 环境（纯浏览器预览）下 listen 不可用，同样回退轮询。
  */
 
@@ -62,6 +63,39 @@ export function BotEventProvider({ children }: { children: ReactNode }) {
   const [events, setEvents] = useState<BotEvent[]>([]);
   const [connected, setConnected] = useState(false);
   const seenRef = useRef<Set<string>>(new Set());
+  // 突发节流：先攒进 buffer，不直接 setState；flush 时把攒的（旧→新）
+  // 倒序拼到 state 前面，截断到 MAX_EVENTS。
+  const bufferRef = useRef<BotEvent[]>([]);
+  const flushTimerRef = useRef<number | null>(null);
+  const eventsRef = useRef<BotEvent[]>([]);
+  eventsRef.current = events;
+
+  const flush = useCallback(() => {
+    flushTimerRef.current = null;
+    const pending = bufferRef.current;
+    if (pending.length === 0) return;
+    bufferRef.current = [];
+    const merged = [...pending]
+      .reverse()
+      .concat(eventsRef.current)
+      .slice(0, MAX_EVENTS);
+    eventsRef.current = merged;
+    setEvents(merged);
+  }, []);
+
+  const scheduleFlush = useCallback(() => {
+    if (bufferRef.current.length >= 25) {
+      if (flushTimerRef.current !== null) {
+        window.clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
+      flush();
+      return;
+    }
+    if (flushTimerRef.current === null) {
+      flushTimerRef.current = window.setTimeout(flush, 500);
+    }
+  }, [flush]);
 
   useEffect(() => {
     let unlisten: (() => void) | null = null;
@@ -76,7 +110,8 @@ export function BotEventProvider({ children }: { children: ReactNode }) {
         // 集合只作去重用，定期清空防无限增长；重复事件最多再出现一次。
         seenRef.current = new Set([key]);
       }
-      setEvents((prev) => [e, ...prev].slice(0, MAX_EVENTS));
+      bufferRef.current.push(e);
+      scheduleFlush();
     })
       .then((fn) => {
         if (cancelled) {
@@ -93,8 +128,14 @@ export function BotEventProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
       if (unlisten) unlisten();
+      if (flushTimerRef.current !== null) {
+        window.clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
+      // 卸载时丢弃未 flush 的残留事件，不再 setState。
+      bufferRef.current = [];
     };
-  }, []);
+  }, [scheduleFlush]);
 
   const value = useMemo(
     () => ({ connected, events }),
