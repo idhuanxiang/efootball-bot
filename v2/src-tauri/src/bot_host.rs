@@ -1339,11 +1339,46 @@ impl BotHost {
         outcome
     }
 
+    /// R1 启动门禁拒绝：原因同时写进日志与 `last_error`（前端挂机页/首页
+    /// 以“最近错误”展示），再随 `Err` 返回给前端（启动按钮处显示“启动失败：…”）。
+    /// 只在 `start_inner` 开头、引擎/工作线程建出来之前调——拒绝后无半启动状态。
+    /// Windows-only（门禁本身只在 Windows 编译），Linux 上无调用方。
+    #[cfg(target_os = "windows")]
+    fn refuse_start(&self, msg: &str) -> String {
+        lock(&self.state).note_error(msg.to_string());
+        self.log("error", msg);
+        msg.to_string()
+    }
+
     /// `start` 的后半段（`starting` 已置起）：建引擎 → 注册热键 →
     /// 起 worker 线程。成功时在 `state` 锁内落 `running=true` 并清
     /// `starting`；失败时由调用方清 `starting`。
+    ///
+    /// R1 启动门禁（Windows）：最小化拒绝 + 手柄后端可用性校验都落在这里、
+    /// 引擎与工作线程建出来之前——拒绝后无半启动状态，`running` 仍为 false。
     fn start_inner(&self, scenario_id: &str) -> Result<BotStatus, String> {
         let cfg = self.load_config();
+        // R1 启动门禁（Windows）：最小化拒绝 + 手柄后端可用性校验。
+        #[cfg(target_os = "windows")]
+        {
+            // ① 游戏窗口已最小化：WGC 抓不到最小化窗口，带 hwnd=0 启动
+            // 只会 20s 一次重建失败、运行条却显示“运行中”空转（复验报告 §二附注）。
+            // 游戏根本没启动时不拦（hwnd=0 + auto 探测链是既有容忍行为，
+            // 用户可先启动挂机再拉起游戏）；只拦“已判定最小化”这一态。
+            if crate::tools::game_window_minimized() {
+                return Err(self.refuse_start(
+                    "游戏窗口已最小化（WGC 无法捕获最小化窗口），请先还原窗口再启动挂机",
+                ));
+            }
+        }
+        // ② 手柄后端可用性（见 `check_pad_backend_gate` 的核实注释）：
+        // `Err` = 不可用，直接拦启动；`Ok(Some(warn))` = 无法核实（如定位不到
+        // 游戏目录），放行但把警告顶到状态栏（下面与 GPU 警告合并进 `st.warnings`）。
+        #[cfg(target_os = "windows")]
+        let pad_gate_warning = match check_pad_backend_gate(self, cfg.pad.backend) {
+            Ok(warn) => warn,
+            Err(msg) => return Err(self.refuse_start(&msg)),
+        };
         // G35：虚拟显示器停靠本波未实现（需虚拟显示器驱动，C# 侧亦为测试版）：
         // 开了也不报错，只记一条 warn 并回退到屏外停靠。
         if cfg.virtual_display_park.enabled {
@@ -1390,6 +1425,17 @@ impl BotHost {
         if !gpu_note.is_empty() {
             self.log("info", gpu_note);
         }
+        // R1-①：门禁无法核实游戏目录时的警告也顶到状态栏（与 GPU 警告同口径；
+        // `mut` 只在 Windows 用得上，写成 cfg 块内 shadowing，避免 Linux 下 unused-mut）。
+        #[cfg(target_os = "windows")]
+        let warnings = match pad_gate_warning {
+            Some(w) => {
+                let mut warnings = warnings;
+                warnings.push(w);
+                warnings
+            }
+            None => warnings,
+        };
         for w in &warnings {
             self.log("warn", w.clone());
         }
@@ -1592,6 +1638,8 @@ impl BotHost {
     /// 未在跑时直接返回当前状态。另推停机通知 + 结束通知会话 + 取消游戏静音。
     pub fn stop(&self) -> BotStatus {
         let status = stop_inner(&self.engine, &self.state, &self.notify);
+        // R1-②：停机即藏覆盖层（不只靠前端轮询边沿）。
+        hide_net_overlay(&self.state);
         // 终态行由 `finish_worker` 按原因写，这里不再事后补孤零零的“已停止”。
         // G10-③：工作循环结束时也会恢复一次（引擎自停路径）；这里再调一次
         // 是幂等的（无记录直接返回），覆盖降级循环 / 循环已提前退出的路径。
@@ -1601,20 +1649,20 @@ impl BotHost {
 
     /// 暂停（仅运行中有效；未在跑时直接返回当前状态）。
     ///
-    /// 待接线（N17）：v2-input 侧的外部同步入口已落地——
-    /// `HotkeyState::sync_paused(&mut self, paused: bool)`
-    ///（`crates/v2-input/src/hotkey.rs:218`，只改状态不触发动作），
-    /// 但 `BotEngine.hotkey` 是私有字段，`BotEngine::set_paused`
-    ///（v2-bot `engine.rs:376`）只置 `engine.paused`，不碰 `HotkeyState`；
-    /// bot_host 侧够不到它。需 v2-bot 侧在 `set_paused` 内加一行
-    /// `self.hotkey.sync_paused(on)`，或暴露一个同步方法；在此之前
-    /// GUI 恢复后下一次 Ctrl+T 会直接 Stop 而非 Pause。
+    /// 热键状态机同步（N17/C20，已落地，无待办）：引擎侧 `BotEngine::set_paused`
+    /// 已调 `self.hotkey.sync_paused(on)`（v2-bot `engine.rs:472`），宿主侧
+    /// `pause_inner` / `resume_inner` 也同步了 `GlobalHotkey` 自身的状态机；
+    /// 旧 TODO 称“引擎侧未同步”已过时。2026-12-04 复验 P1-6（注入 Ctrl+T 无反应）
+    /// 已按链路逐项核实——注册实例留存、泵线程 + 低级钩子、每拍 `poll_hotkey`
+    /// 消费、`apply_hotkey_outcome` 执行、两侧 `sync_paused` 均无错；注入不生效
+    /// 最可能是注入方式本身（如直接 PostMessage 发 WM_KEYDOWN 根本不进低级钩子），
+    /// 留待用户人工按一次定性，不要为此改没问题的代码。
     pub fn pause(&self) -> BotStatus {
         pause_inner(&self.engine, &self.state)
     }
 
     /// 恢复（仅运行中有效；未在跑时直接返回当前状态）。
-    /// 热键状态机同步见 `pause()` 上的 TODO。
+    /// 热键状态机同步见 `pause()` 上的说明。
     pub fn resume(&self) -> BotStatus {
         resume_inner(&self.engine, &self.state)
     }
@@ -2509,6 +2557,81 @@ fn finish_worker(state: &Arc<Mutex<HostState>>, stop: &Arc<AtomicBool>, reason: 
         // 会话结束时轻量清理：只删超期文件（不数文件数）。
         file_log::cleanup_expired();
     }
+    drop(st);
+    // R1-②：会话结束（引擎自停 / 降级退出 / panic）也藏覆盖层——
+    // 这条路不走 `BotHost::stop`，前端轮询边沿是唯一的另一条路。
+    hide_net_overlay(state);
+}
+
+/// R1-① 手柄后端启动门禁（Windows）：`Err` = 不可用，直接拦启动；
+/// `Ok(Some(warn))` = 无法核实，放行但把警告顶到状态栏。
+///
+/// 核实（先对源码核实再改，不要盲目跟单）：
+/// - 校验的是“代理 DLL 已投放”，不是“有几台实体手柄”：XInputProxy 的唯一
+///   读者是游戏目录里的代理 DLL，它喂合成状态并不需要实体手柄——
+///   `rust/xinput-proxy` 的 `bot_owns` 只校验共享内存快照（magic / ACTIVE /
+///   心跳新鲜），快照非空闲时直接回填合成状态并返回成功，全程不调真实
+///   XInput；空闲时才透传真实手柄（无实体手柄时真实侧返回未连接，但空闲
+///   本来就是“无输入”，行为正确）。所以实体手柄数为 0 是合法的纯 AFK 配置，
+///   拿设备数拦启动会误伤；复验报告 §五“XInputProxy 需要真实手柄”的推断
+///   与代理源码不符，真正的原因是游戏目录里没有代理 DLL——用户 2026-12-04
+///   为修实体手柄故障把游戏目录的代理 DLL 撤掉了（恢复 .bak），此后 bot
+///   写共享内存无人读，游戏收不到任何输入，只能靠“场次一直是 0”发现。
+/// - ViGEm 只校验驱动是否已装（`is_driver_installed`，读注册表服务项）：
+///   连接失败（M2 桩尚未实现原生绑定）仍由工作循环的降级路径大声结束会话
+///   （已记 `last_error` + 终态原因），不在门禁里重复连一次——将来原生绑定
+///   落地后门禁里连一次、worker 里再连一次会造成虚拟手柄闪断重建。
+/// - 游戏目录定位不到时不硬拦：游戏可能装在自定义位置，门禁无法核实；
+///   此时只警告，启动后另有工作循环里的 `proxy_seen` 看门狗兜底。
+#[cfg(target_os = "windows")]
+fn check_pad_backend_gate(
+    host: &BotHost,
+    backend: PadBackendKind,
+) -> Result<Option<String>, String> {
+    match backend {
+        PadBackendKind::Vigem => {
+            if VigemPad::is_driver_installed() {
+                Ok(None)
+            } else {
+                Err("手柄后端 ViGEm 不可用：未检测到 ViGEmBus 驱动，请安装 ViGEmBus，或把手柄后端切回 XInputProxy"
+                    .to_string())
+            }
+        }
+        PadBackendKind::XInputProxy | PadBackendKind::Unknown(_) => {
+            match crate::tools::locate_game_bin_dir(host) {
+                None => Ok(Some(
+                    "未定位到游戏目录，无法确认代理 DLL 是否已投放（手柄输入可能无效）：请确认游戏已安装，或在设置里指定游戏路径"
+                        .to_string(),
+                )),
+                Some(bin) => {
+                    let dll = bin.join(crate::tools::PROXY_DLLS[0]);
+                    if dll.is_file() {
+                        Ok(None)
+                    } else {
+                        Err(format!(
+                            "手柄后端 XInputProxy 不可用：游戏目录里没有代理 DLL（{} 缺失），游戏收不到 bot 的手柄输入；请先用「工具 → 投放代理 DLL」投放并完全重启游戏，或把手柄后端切到 ViGEm",
+                            dll.display()
+                        ))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// R1-② 停机时藏起覆盖层（尽力而为，失败静默）：覆盖层窗口随应用创建、
+/// 生命周期与会话无关，只靠前端轮询边沿同步显隐会漏掉引擎自停 / LAN 停机
+/// 等路径；宿主侧在 `stop()` 与 `finish_worker()` 里各藏一次兜底。
+/// 进程内只有一个 net-overlay（main.rs setup 里建一次），不存在“每次启动
+/// 又建一个”的泄漏；复验见到的多余隐藏窗口是跨进程残留（旧进程未退出），
+/// 进程内关不掉别人的窗口，不跨进程清理。
+fn hide_net_overlay(state: &Arc<Mutex<HostState>>) {
+    let app = lock(state).emitter.clone();
+    if let Some(app) = app {
+        if let Some(window) = app.get_webview_window("net-overlay") {
+            let _ = window.hide();
+        }
+    }
 }
 
 /// 每拍轮询一次全局热键（仅 Windows；Linux 上无钩子）。
@@ -2743,7 +2866,18 @@ struct WindowsTickState {
     hwnd: isize,
     /// 捕获后端是否为进程内 WGC（停靠后仍能取到屏外窗口画面；DXGI 整屏不行）。
     backend_wgc: bool,
+    /// R1-① XInputProxy 看门狗：会话开始 30s 后查一次 `proxy_seen`（游戏进程
+    /// 是否真的在读共享内存）；`None` = 非代理后端，不查。查过一次后置 `None`。
+    proxy_seen_deadline: Option<Instant>,
+    /// 看门狗已查过（只报一次，不每拍刷屏）。
+    proxy_seen_checked: bool,
 }
+
+/// R1-① XInputProxy 看门狗：会话开始后多久查一次 `proxy_seen`，以及“新鲜”的判定窗口。
+#[cfg(target_os = "windows")]
+const PROXY_SEEN_CHECK_DELAY: Duration = Duration::from_secs(30);
+#[cfg(target_os = "windows")]
+const PROXY_SEEN_FRESH_MS: u64 = 5_000;
 
 /// 工作循环里的手柄输出（W3-B(b)）：按 `AppConfig.Pad.Backend` 二选一，
 /// 引擎只认 `PadSink`，不知道具体后端。
@@ -2753,6 +2887,18 @@ enum WorkerPad<'m> {
     Proxy(v2_input::PadWriter<'m>),
     /// ViGEmBus：直连虚拟手柄驱动。
     Vigem(VigemPad),
+}
+
+#[cfg(target_os = "windows")]
+impl WorkerPad<'_> {
+    /// R1-①：XInputProxy 下游戏进程是否真的在读共享内存
+    ///（`proxy_seen_ms` 新鲜，代理每次消费/透传都会回写）；ViGEm 不走共享内存，恒 true。
+    fn proxy_seen(&self, now_ms: u64, within_ms: u64) -> bool {
+        match self {
+            Self::Proxy(w) => w.proxy_seen(now_ms, within_ms),
+            Self::Vigem(_) => true,
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -2948,6 +3094,9 @@ fn worker_loop_windows(deps: LoopDeps) {
                 return worker_loop_degraded(deps_for_degraded(), err.to_string());
             }
         };
+    // R2：推理后端诊断行同时进文件日志与 UI 日志页（`push_log` 单入口双写，
+    // 与 stdout 行同一份字符串，见 `Vision::ep_diagnostic`；旧版只进 stdout）。
+    lock(&state).push_log("info", vision.ep_diagnostic());
     // G10-②③：启动前禁用真实手柄（配置 `HidHide.HidePhysicalGamepad` 开启时），
     // 把 XInput 玩家 1 让给虚拟手柄。放在视觉装配成功之后、手柄连接之前：
     // 视觉失败就走降级循环（无输入），没必要先把用户的手柄禁掉。
@@ -3052,7 +3201,7 @@ fn worker_loop_windows(deps: LoopDeps) {
                 return worker_loop_degraded(
                     deps_for_degraded(),
                     format!(
-                        "虚拟手柄（ViGEm）连接失败：{err}；驱动未装请装 ViGEmBus，或把手柄后端切回 XInputProxy"
+                        "虚拟手柄（ViGEm）连接失败：{err}；请按上述原因处理，或把手柄后端切回 XInputProxy"
                     ),
                 );
             }
@@ -3106,6 +3255,15 @@ fn worker_loop_windows(deps: LoopDeps) {
         data_dir: data_dir.clone(),
         hwnd,
         backend_wgc,
+        proxy_seen_deadline: if matches!(
+            pad_backend,
+            PadBackendKind::XInputProxy | PadBackendKind::Unknown(_)
+        ) {
+            Some(Instant::now() + PROXY_SEEN_CHECK_DELAY)
+        } else {
+            None
+        },
+        proxy_seen_checked: false,
     };
     // N15：pad 的所有权在工作循环内——无论正常停机、panic 捕获后
     // 还是 stop 超时后线程自行退出，循环结束时都调 `panic_release()`
@@ -3343,7 +3501,10 @@ fn worker_loop_windows_tick(
     stop: &Arc<AtomicBool>,
     tick: &mut WindowsTickState,
     vision: &mut v2_vision::Vision,
-    pad: &mut dyn PadSink,
+    // R1-①：取具体类型 `WorkerPad` 而不是 `dyn PadSink`——看门狗要调
+    // `WorkerPad::proxy_seen`（`PadSink` trait 里没有这个方法，pad.rs 不在本组可改范围）。
+    // 传给引擎 `run_step` 时仍按 `&mut dyn PadSink` 走（自动强转）。
+    pad: &mut WorkerPad,
 ) -> bool {
     let mut engine_stopped = false;
     // G31 心跳：每 30 分钟写一行（只写文件，不进内存环），定位死亡时间。
@@ -3357,6 +3518,27 @@ fn worker_loop_windows_tick(
         if let Some(outcome) = poll_hotkey(state) {
             if apply_hotkey_outcome(engine, state, stop, outcome) {
                 continue;
+            }
+        }
+        // R1-① XInputProxy 看门狗（只查一次）：启动门禁只拦得住“DLL 不在盘上”，
+        // 拦不住“DLL 在盘上、但游戏在投放前就已启动”（运行中的游戏不会重载 DLL，
+        // 共享内存照写无人读）。会话开始 30s 后查一次 `proxy_seen`：游戏在跑
+        // 但从未读过 → 记 error + `last_error`（运行条/状态栏“最近错误”可见），
+        // 不停机（完全退出游戏重开即恢复）；游戏根本没起来时不报（捕获侧自会处理）。
+        if !tick.proxy_seen_checked {
+            if let Some(deadline) = tick.proxy_seen_deadline {
+                if Instant::now() >= deadline {
+                    tick.proxy_seen_checked = true;
+                    tick.proxy_seen_deadline = None;
+                    if crate::tools::find_game_window().is_some()
+                        && !pad.proxy_seen(v2_input::shm::tick_ms(), PROXY_SEEN_FRESH_MS)
+                    {
+                        lock(state).note_error(
+                            "代理 DLL 未被游戏加载：游戏进程没有读手柄共享内存（可能在投放代理 DLL 之前就已启动游戏）；请完全退出游戏后重新启动，挂机本身继续运行"
+                                .to_string(),
+                        );
+                    }
+                }
             }
         }
         let now = Instant::now();
@@ -3854,6 +4036,11 @@ pub fn net_p2p_disable(host: State<'_, BotHost>) -> Result<String, String> {
     host.p2p_disable()
 }
 
+/// R1-② 覆盖层贴游戏窗口的内边距（物理像素）：贴在游戏客户区左上角，
+/// 留一点边，不压住游戏画面边缘。
+#[cfg(target_os = "windows")]
+const OVERLAY_INSET_PX: i32 = 16;
+
 /// 游戏内覆盖层窗口（label `net-overlay`）的显示/隐藏；显示时鼠标穿透。
 #[tauri::command(rename_all = "snake_case")]
 pub fn net_overlay_set_visible(app: AppHandle, visible: bool) -> Result<(), String> {
@@ -3861,6 +4048,17 @@ pub fn net_overlay_set_visible(app: AppHandle, visible: bool) -> Result<(), Stri
         return Err("覆盖层窗口不存在（net-overlay 未创建）".to_string());
     };
     if visible {
+        // R1-② 显示时按游戏窗口客户区定位（物理像素，先定位再显示，避免
+        // 在旧位置闪一下）：之前固定在默认位置（复验实测 288~320），压在自家
+        // 主窗口左上角而非游戏画面里。找不到游戏窗口（未启动/最小化）时
+        // 不动位置，只显示。游戏窗口移动后不自动跟随——下次显示时重新对齐。
+        #[cfg(target_os = "windows")]
+        if let Some((left, top, _right, _bottom)) = crate::tools::game_window_client_rect() {
+            let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition {
+                x: left + OVERLAY_INSET_PX,
+                y: top + OVERLAY_INSET_PX,
+            }));
+        }
         window.show().map_err(|e| format!("显示覆盖层失败：{e}"))?;
         let _ = window.set_ignore_cursor_events(true);
     } else {

@@ -154,7 +154,7 @@ const GAME_EXE: &str = "eFootball.exe";
 #[cfg(target_os = "windows")]
 const SETTINGS_EXE: &str = "Settings.exe";
 /// 代理 DLL（与 C# `PadProxyAssets` 一致）。
-const PROXY_DLLS: [&str; 2] = ["xinput1_3.dll", "xinput1_4.dll"];
+pub(crate) const PROXY_DLLS: [&str; 2] = ["xinput1_3.dll", "xinput1_4.dll"];
 /// 代理配置文件名（与 C# `PadProxyAssets.IniName` 一致）。
 #[cfg(target_os = "windows")]
 const PROXY_INI: &str = "xinput_proxy.ini";
@@ -640,7 +640,8 @@ fn locate_settings_exe(host: &BotHost) -> Option<PathBuf> {
 }
 
 /// 游戏真正加载 DLL 的目录（exe 所在目录，即 `...\Binaries\Win64`）。
-fn locate_game_bin_dir(host: &BotHost) -> Option<PathBuf> {
+/// R1-①：启动门禁（bot_host `check_pad_backend_gate`）要读它，改为 `pub(crate)`。
+pub(crate) fn locate_game_bin_dir(host: &BotHost) -> Option<PathBuf> {
     locate_game_exe(host)?.parent().map(|p| p.to_path_buf())
 }
 
@@ -706,9 +707,21 @@ fn readiness_inner(host: &BotHost) -> Readiness {
         match cfg.pad.backend {
             PadBackendKind::Vigem => v2_input::VigemPad::is_driver_installed(),
             PadBackendKind::XInputProxy => {
+                // R1-①：只认“代理 DLL 已在游戏目录里”——程序目录旁边的源文件
+                // 游戏加载不到，之前把它也算 OK 是复验 §六-1 里“手柄驱动绿点
+                // 但无输入”的误报来源；未投放时在 note 里明说原因。
                 let bin = game_exe.as_ref().and_then(|e| e.parent());
                 let installed = bin.is_some_and(|d| d.join(PROXY_DLLS[0]).is_file());
-                installed || proxy_source(PROXY_DLLS[0]).is_some()
+                if !installed {
+                    if bin.is_none() {
+                        notes.push("未定位到游戏目录，无法确认代理 DLL 是否已投放".to_string());
+                    } else if proxy_source(PROXY_DLLS[0]).is_some() {
+                        notes.push("代理 DLL 未投放（程序目录有源文件，可一键投放）".to_string());
+                    } else {
+                        notes.push("代理 DLL 未投放：游戏目录里没有 xinput1_3.dll".to_string());
+                    }
+                }
+                installed
             }
             _ => false,
         }
@@ -1106,6 +1119,31 @@ pub(crate) fn game_window_minimized() -> bool {
     };
     let _ = unsafe { EnumWindows(Some(enum_proc), LPARAM(&mut found as *mut Found as isize)) };
     found.minimized
+}
+
+/// 游戏窗口客户区在屏幕上的矩形（物理像素，`GetClientRect` + `ClientToScreen`），
+/// 覆盖层对齐用（R1-②）：`GetWindowRect` 的外框含标题栏，浮层贴外框左上角会压到
+/// 标题栏上；客户区左上角才是游戏画面内。找不到窗口返回 `None`。
+#[cfg(target_os = "windows")]
+pub(crate) fn game_window_client_rect() -> Option<(i32, i32, i32, i32)> {
+    use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+    let hwnd = find_game_window()?;
+    let mut rect = RECT::default();
+    unsafe { GetClientRect(hwnd, &mut rect) }.ok()?;
+    let mut origin = POINT {
+        x: rect.left,
+        y: rect.top,
+    };
+    // 注意：`ClientToScreen` 返回 `BOOL` 不是 `Result`（与 `GetClientRect` 不同），
+    // 用 `.as_bool()` 判断（同文件 `find_game_window` 里的 `IsWindowVisible` 写法）。
+    if !unsafe { ClientToScreen(hwnd, &mut origin) }.as_bool() {
+        return None;
+    }
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    Some((origin.x, origin.y, origin.x + w, origin.y + h))
 }
 
 /// 找回被停靠移出屏幕的游戏窗口（`rescue_game_window`，Windows-only）：

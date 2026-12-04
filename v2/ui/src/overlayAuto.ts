@@ -12,6 +12,10 @@ import { netOverlaySetVisible } from "./api";
  * （启动→显示，停止→隐藏；暂停/恢复不触发）。手动按钮仍是一次性覆盖，
  * 不改偏好；偏好默认开启（用户把“浮层不显示”作为 Bug 报上来），
  * 可在网络页覆盖层卡片里关掉。
+ *
+ * R1-②：显示时的定位由 Rust 侧 `net_overlay_set_visible` 接管——每次显示
+ * 都按游戏窗口客户区左上角重新对齐（物理像素），前端不用传坐标；停机时
+ * Rust 侧 `BotHost::stop` / `finish_worker` 也会藏一次兜底，不只靠这里的边沿同步。
  */
 
 const STORAGE_KEY = "efootball-bot.overlay-auto";
