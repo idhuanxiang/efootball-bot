@@ -1421,11 +1421,12 @@ pub struct UpdateProgress {
 /// 应用更新（`apply_update`，B1，与 C# `UpdateApplier.cs` 同口径）。
 /// 流程：重查更新 → 只认 R2 清单通道（GitHub 兜底只有发布页链接，没有
 /// 可下载的文件包，拒绝）→ 清单缺 SHA256 时拒绝（宁可拒绝更新，不可装
-/// 来源不明的包）→ 流式下载到 `data/tmp/update/<guid>/`（300s 超时，
-/// 进度发 `update-progress`）→ 大小 + SHA256 校验 → `.exe` 直接换、
-/// `.zip` 解包后取根目录或下一级目录里的 exe（C# `FindExtractedExe`
-/// 同款）→ 原子换 exe（运行中 exe 只改名不删除，换入失败回滚）
-/// → 新实例带 `--updated` 启动 → 当前进程退出。
+/// 来源不明的包）→ 差量优先：有 `patch-<当前>-to-<新版>.bin` 时先打补丁
+///（产物 SHA256 必须与整包一致，否则回落整包）→ 整包流式下载到
+/// `data/tmp/update/<guid>/`（300s 超时，进度发 `update-progress`）
+/// → 大小 + SHA256 校验 → `.exe` 直接换、`.zip` 解包后取根目录或下一级
+/// 目录里的 exe（C# `FindExtractedExe` 同款）→ 原子换 exe（运行中 exe
+/// 只改名不删除，换入失败回滚）→ 新实例带 `--updated` 启动 → 当前进程退出。
 /// async + `spawn_blocking`：下载最长 300s，同步命令会堵死 UI 线程。
 /// 注意：R2 清单的 `file` 必须指向便携 exe 或含 exe 的 zip，不能指向
 /// NSIS 安装器（安装器无法这样换 exe，换上去应用会坏）。
@@ -1526,6 +1527,140 @@ fn swap_exe(new_exe: &Path) -> Result<PathBuf, String> {
     }
 }
 
+/// 差量更新（C# `UpdateApplier.TryDeltaAsync` 同款，最小可用版：只支持
+/// 「上一版 → 新版」一跳）。
+///
+/// 从同一发布源取 `patch-<当前版本>-to-<新版本>.bin`（两种发布约定都试：
+/// ① 与 exe 同目录的独立资产 `<dir>/patch-xxx.bin`；
+/// ② R2 桶目录 `<dir>/patches/patch-xxx.bin`），对当前 exe 应用补丁，
+/// 产出的文件必须与整包 SHA256 完全一致才返回。
+///
+/// 返回 `None` 表示「没有差量可用」——没配 SHA256、下载地址不是 exe、
+/// 没有补丁、补丁下载/应用/校验任一失败。调用方在这种情况直接走整包，
+/// 用户无感。差量只加速，不承担正确性。
+/// 主源 R2 明确返回 404 时直接回落整包，不再遍历其余候选白耗时间。
+fn try_delta(
+    info: &UpdateInfo,
+    data_dir: &Path,
+    tmp_dir: &Path,
+    emit: &impl Fn(&str, u64, Option<u64>),
+) -> Option<PathBuf> {
+    let expected_sha256 = info.expected_sha256.clone().filter(|s| !s.is_empty())?;
+    let from = current_version();
+    let to = info.latest_version.trim_start_matches('v').trim();
+    if from.is_empty() || to.is_empty() || from == to {
+        return None;
+    }
+    if !info.download_url.to_lowercase().ends_with(".exe") {
+        return None;
+    }
+    let slash = info.download_url.rfind('/')?;
+    let dir = &info.download_url[..=slash];
+    let patch_name = format!("patch-{from}-to-{to}.bin");
+    let urls = [
+        format!("{dir}{patch_name}"),
+        format!("{dir}patches/{patch_name}"),
+    ];
+    let patch_path = tmp_dir.join(&patch_name);
+    let mut downloaded = false;
+    for url in &urls {
+        emit("差量下载中", 0, info.size);
+        match crate::http_client::http_download(url, &patch_path, 60, |d, total| {
+            emit("差量下载中", d, total.or(info.size));
+        }) {
+            Ok(()) => {
+                downloaded = true;
+                break;
+            }
+            Err(e) => {
+                // 主源 R2 明确 404 = 本次跨版本跳升未生成差量包，直接回落整包。
+                if url.contains(".r2.dev") && e.contains("HTTP 404") {
+                    append_update_log(
+                        data_dir,
+                        &format!("主源无此版本差量补丁（{patch_name} 404），直接走整包下载"),
+                    );
+                    let _ = fs::remove_file(&patch_path);
+                    return None;
+                }
+                append_update_log(data_dir, &format!("差量候选 {url} 取不到：{e}"));
+            }
+        }
+    }
+    if !downloaded {
+        append_update_log(
+            data_dir,
+            &format!("未取到差量补丁（{patch_name}），改走整包下载"),
+        );
+        let _ = fs::remove_file(&patch_path);
+        return None;
+    }
+    let patch_size = fs::metadata(&patch_path).map(|m| m.len()).unwrap_or(0);
+    if patch_size == 0 {
+        append_update_log(data_dir, "差量补丁为空，改走整包下载");
+        let _ = fs::remove_file(&patch_path);
+        return None;
+    }
+    let exe_path = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            append_update_log(data_dir, &format!("取当前程序路径失败，差量不可用：{e}"));
+            return None;
+        }
+    };
+    let out_exe = tmp_dir.join("delta_new.exe");
+    emit("打补丁中", 0, info.size);
+    let started = std::time::Instant::now();
+    if let Err(e) = crate::delta_patch::apply(&exe_path, &patch_path, &out_exe) {
+        append_update_log(data_dir, &format!("差量补丁应用失败，回退整包：{e}"));
+        let _ = fs::remove_file(&out_exe);
+        let _ = fs::remove_file(&patch_path);
+        return None;
+    }
+    let new_size = fs::metadata(&out_exe).map(|m| m.len()).unwrap_or(0);
+    match sha256_file(&out_exe) {
+        Ok(actual) if actual.eq_ignore_ascii_case(&expected_sha256) => {}
+        Ok(actual) => {
+            append_update_log(
+                data_dir,
+                &format!(
+                    "差量产物校验不符（{}…），回退整包",
+                    &actual[..12.min(actual.len())]
+                ),
+            );
+            let _ = fs::remove_file(&out_exe);
+            let _ = fs::remove_file(&patch_path);
+            return None;
+        }
+        Err(e) => {
+            append_update_log(data_dir, &format!("差量产物校验失败，回退整包：{e}"));
+            let _ = fs::remove_file(&out_exe);
+            let _ = fs::remove_file(&patch_path);
+            return None;
+        }
+    }
+    if let Some(expected_size) = info.size {
+        if new_size != expected_size {
+            append_update_log(
+                data_dir,
+                &format!("差量产物大小不符（{new_size} != {expected_size}），回退整包"),
+            );
+            let _ = fs::remove_file(&out_exe);
+            let _ = fs::remove_file(&patch_path);
+            return None;
+        }
+    }
+    append_update_log(
+        data_dir,
+        &format!(
+            "差量补丁生效：{}，应用耗时 {}ms",
+            crate::delta_patch::describe(patch_size, new_size),
+            started.elapsed().as_millis()
+        ),
+    );
+    let _ = fs::remove_file(&patch_path);
+    Some(out_exe)
+}
+
 fn apply_update_inner(host: &BotHost, app: &AppHandle) -> Result<String, String> {
     let info = check_update_inner(host)?;
     if !info.available {
@@ -1576,49 +1711,63 @@ fn apply_update_inner(host: &BotHost, app: &AppHandle) -> Result<String, String>
         );
     };
     emit("下载中", 0, info.size);
-    let download_result = crate::http_client::http_download(
-        &info.download_url,
-        &tmp_file,
-        300,
-        |downloaded, total| emit("下载中", downloaded, total.or(info.size)),
-    );
-    if let Err(e) = download_result {
-        let _ = fs::remove_dir_all(&tmp_dir);
-        append_update_log(&data_dir, &format!("下载失败：{e}"));
-        return Err(e);
-    }
-    // 大小校验（清单给了 size 才验）。
-    if let Some(expected_size) = info.size {
-        let actual = fs::metadata(&tmp_file).map(|m| m.len()).unwrap_or(u64::MAX);
-        if actual != expected_size {
-            let _ = fs::remove_dir_all(&tmp_dir);
-            let msg = format!("下载文件大小不符（期望 {expected_size} 字节，实际 {actual} 字节）");
-            append_update_log(&data_dir, &msg);
-            return Err(msg);
+    // ①' 差量优先（C# `UpdateApplier.TryDeltaAsync` 同款）：从同一发布源取
+    // `patch-<当前版本>-to-<新版本>.bin`，打到当前 exe 上；产物必须与整包
+    // SHA256 完全一致才算数，任何失败都静默回落整包下载（用户无感）。
+    // 差量只加速，不承担正确性。
+    let new_exe = match try_delta(&info, &data_dir, &tmp_dir, &emit) {
+        Some(delta_exe) => {
+            append_update_log(&data_dir, "已用差量补丁生成新版本（本次未下载整包）");
+            delta_exe
         }
-    }
-    emit("校验中", 0, info.size);
-    let actual_sha256 = sha256_file(&tmp_file)?;
-    if actual_sha256 != expected_sha256 {
-        let _ = fs::remove_dir_all(&tmp_dir);
-        let msg = "SHA256 校验失败：下载文件与清单不一致，拒绝安装".to_string();
-        append_update_log(&data_dir, &msg);
-        return Err(msg);
-    }
-    append_update_log(&data_dir, "下载 + SHA256 校验通过");
-    // .exe 直接换；.zip 解包后取 exe；其它后缀拒绝。
-    let lower = file_name.to_lowercase();
-    let new_exe = if lower.ends_with(".zip") {
-        emit("安装中", 0, info.size);
-        let dest = tmp_dir.join("extracted");
-        extract_update_zip(&tmp_file, &dest)?
-    } else if lower.ends_with(".exe") {
-        tmp_file.clone()
-    } else {
-        let _ = fs::remove_dir_all(&tmp_dir);
-        return Err(format!(
-            "不支持的更新文件格式：{file_name}（只支持 .exe 与 .zip）"
-        ));
+        None => {
+            let download_result = crate::http_client::http_download(
+                &info.download_url,
+                &tmp_file,
+                300,
+                |downloaded, total| emit("下载中", downloaded, total.or(info.size)),
+            );
+            if let Err(e) = download_result {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                append_update_log(&data_dir, &format!("下载失败：{e}"));
+                return Err(e);
+            }
+            // 大小校验（清单给了 size 才验）。
+            if let Some(expected_size) = info.size {
+                let actual = fs::metadata(&tmp_file).map(|m| m.len()).unwrap_or(u64::MAX);
+                if actual != expected_size {
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    let msg = format!(
+                        "下载文件大小不符（期望 {expected_size} 字节，实际 {actual} 字节）"
+                    );
+                    append_update_log(&data_dir, &msg);
+                    return Err(msg);
+                }
+            }
+            emit("校验中", 0, info.size);
+            let actual_sha256 = sha256_file(&tmp_file)?;
+            if actual_sha256 != expected_sha256 {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                let msg = "SHA256 校验失败：下载文件与清单不一致，拒绝安装".to_string();
+                append_update_log(&data_dir, &msg);
+                return Err(msg);
+            }
+            append_update_log(&data_dir, "下载 + SHA256 校验通过");
+            // .exe 直接换；.zip 解包后取 exe；其它后缀拒绝。
+            let lower = file_name.to_lowercase();
+            if lower.ends_with(".zip") {
+                emit("安装中", 0, info.size);
+                let dest = tmp_dir.join("extracted");
+                extract_update_zip(&tmp_file, &dest)?
+            } else if lower.ends_with(".exe") {
+                tmp_file.clone()
+            } else {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                return Err(format!(
+                    "不支持的更新文件格式：{file_name}（只支持 .exe 与 .zip）"
+                ));
+            }
+        }
     };
     emit("安装中", 0, info.size);
     let old = swap_exe(&new_exe)?;

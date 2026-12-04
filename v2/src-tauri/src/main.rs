@@ -2,6 +2,7 @@
 
 mod audio;
 mod bot_host;
+mod delta_patch;
 mod fastgithub;
 mod file_log;
 mod frame_ring;
