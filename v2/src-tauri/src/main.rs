@@ -33,25 +33,12 @@ fn ping() -> String {
     format!("pong {secs}")
 }
 
-/// Windows 11 only: Mica first, fall back to Acrylic when Mica fails
-/// (e.g. pre-Win11 or Mica unavailable). Failures are swallowed: the
-/// window simply stays a plain window, never a startup error.
-#[cfg(target_os = "windows")]
-fn apply_windows_vibrancy(window: &tauri::WebviewWindow) {
-    // window-vibrancy 0.5: apply_mica(window: impl HasWindowHandle, dark: Option<bool>).
-    // tauri::WebviewWindow implements HasWindowHandle.
-    if window_vibrancy::apply_mica(window, Some(true)).is_err() {
-        // apply_acrylic(window: impl HasWindowHandle, color: Option<Color>);
-        // None keeps the default acrylic tint.
-        let _ = window_vibrancy::apply_acrylic(window, None);
-    }
-}
-
-/// set_config 后 `Appearance.World` 变了时切窗口材质（Glass 世界 → Acrylic，
-/// Fluent 世界 → Mica；与原版 `MainWindow.Appearance` 的材质映射同款）。
-/// `Backdrop` 只作变化触发条件（set_config 命令里比对），不参与选材——
-/// 与启动时 `apply_windows_vibrancy` 只按世界兜底的口径一致；要按 Backdrop
-/// 选材是后续项，见遗留问题。失败静默：窗口保持旧材质，不挡保存。
+/// 按 `Appearance.World` 选窗口材质（Glass 世界 → Acrylic，
+/// Fluent 世界 → Mica；与原版 `MainWindow.Appearance` 的材质映射同款），
+/// 启动时与 set_config 后共用同一入口。
+/// `Backdrop` 只作变化触发条件（set_config 命令里比对），不参与选材；
+/// 要按 Backdrop 选材是后续项，见遗留问题。失败静默：窗口保持旧材质，
+/// 不挡保存/启动。
 #[cfg(target_os = "windows")]
 pub(crate) fn apply_appearance_vibrancy(window: &tauri::WebviewWindow, world: &str) {
     if world.eq_ignore_ascii_case("Glass") {
@@ -254,8 +241,16 @@ fn main() {
             let _ = bot_host::setup_ort_dylib();
             #[cfg(target_os = "windows")]
             if let Some(window) = app.get_webview_window("main") {
-                apply_windows_vibrancy(&window);
-                file_log::write("info", "启动阶段：主窗口已取到，Mica/Acrylic 已尝试应用");
+                // Gap-C1：启动时按配置的 `Appearance.World` 选材质
+                //（Glass→Acrylic，Fluent→Mica，与 set_config 后同款），
+                // 不要再永远 Mica 优先——Glass 用户启动后不应等到第一次
+                // set_config 才见到玻璃效果。
+                let world = host.load_config().appearance.world.clone();
+                apply_appearance_vibrancy(&window, &world);
+                file_log::write(
+                    "info",
+                    &format!("启动阶段：主窗口已取到，窗口材质已按 {world} 应用"),
+                );
             }
             #[cfg(target_os = "windows")]
             if app.get_webview_window("main").is_none() {

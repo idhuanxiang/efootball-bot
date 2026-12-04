@@ -671,8 +671,19 @@ export default function BotPage({
     void doStart();
   };
 
+  // 与 T1 同款：切场景前草稿 dirty，先自动 set_config 再切——
+  // 否则后台用的还是旧配置；保存失败则不切换。
   const onSwitch = async () => {
     if (!selectedModule) return;
+    if (
+      config &&
+      savedRef.current !== null &&
+      JSON.stringify(config) !== savedRef.current
+    ) {
+      const ok = await saveConfigNow(config);
+      if (!ok) return;
+      setConfigMsg("设置有未保存的改动，已自动保存");
+    }
     setSwitching(true);
     setError(null);
     try {

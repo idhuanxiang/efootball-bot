@@ -1,13 +1,7 @@
-import { memo, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { friendlyInvokeError, testSwap } from "../api";
 import type { AppConfig, BotModule } from "../api";
-import {
-  GhostButton,
-  Muted,
-  NumberField,
-  SettingRow,
-  Toggle,
-} from "./ui";
+import { GhostButton, NumberField, SettingRow, Toggle } from "./ui";
 import { Modal } from "./Modal";
 
 /** C# HotkeyConfig.SpecDisplay（与 SettingsPage 同款，修饰键顺序 Win/Ctrl/Shift/Alt）。 */
@@ -160,36 +154,6 @@ export function StopChips({
   );
 }
 
-/** D6：每模块“挂机时静音游戏”开关，四处同步写同一 Audio.MuteGame 字段。
- * N3：与挂机页头部开关同款——拨动即写配置（`saveNow` 有值时立即落盘，
- * 不等“保存模块设置”）；落盘日志行由后端 `save_config` 记。 */
-export function MuteRow({
-  draft,
-  patch,
-  saveNow,
-}: {
-  draft: AppConfig;
-  patch: (fn: (d: AppConfig) => void) => void;
-  saveNow?: (next: AppConfig) => void;
-}) {
-  return (
-    <SettingRow title="挂机时静音游戏" desc="开始挂机后把游戏声音静音，停止后恢复。">
-      <Toggle
-        label="挂机时静音游戏"
-        checked={draft.Audio?.MuteGame ?? true}
-        onChange={(v) => {
-          const next = structuredClone(draft);
-          next.Audio = { ...(next.Audio ?? {}), MuteGame: v };
-          patch((c) => {
-            c.Audio = { ...(c.Audio ?? {}), MuteGame: v };
-          });
-          saveNow?.(next);
-        }}
-      />
-    </SettingRow>
-  );
-}
-
 const DIFFICULTIES = [
   "新手",
   "业余",
@@ -245,8 +209,9 @@ function SwapTestButton() {
 
 /**
  * 以下分段表单（原版挂机页中栏卡片结构）：每段只写自己模块的字段，
- * 直写 set_config 对应段；BotPage 按卡片（运行设置 / 满级换人）拼装，
- * ModuleForm（下方）同样组合它们——同一份行定义，不做两份。
+ * 直写 set_config 对应段；BotPage 按卡片（运行设置 / 满级换人）拼装——
+ * 同一份行定义，不做两份（ModuleForm 已删：BotPage 中栏与它不等价，
+ * 接回会丢每模块提示 bullets 与满级换人独立卡片，见 Gap-C1 报告）。
  */
 export function MyLeagueRunSettings({
   draft,
@@ -712,75 +677,6 @@ export function StudTrainSettings({
     </div>
   );
 }
-
-/**
- * 模块配置表单（memo）：父级 BotPage 每秒状态刷新时，只要 draft /
- * patch / modules 引用没变就不重渲染——表单里几十个受控输入，
- * 每秒全量重渲染是挂机页卡顿的大头之一。
- */
-export const ModuleForm = memo(function ModuleForm({
-  moduleId,
-  draft,
-  patch,
-  modules,
-  saveNow,
-}: {
-  moduleId: string;
-  draft: AppConfig;
-  patch: Patch;
-  modules: BotModule[];
-  /** N3：静音开关拨动即落盘（见 MuteRow）；不传则只改草稿。 */
-  saveNow?: (next: AppConfig) => void;
-}) {
-  if (moduleId === "intl") {
-    return (
-      <div>
-        <MyLeagueRunSettings draft={draft} patch={patch} />
-        <MyLeagueSwapSection draft={draft} patch={patch} />
-        <MuteRow draft={draft} patch={patch} saveNow={saveNow} />
-      </div>
-    );
-  }
-
-  if (moduleId === "intlweekly") {
-    return (
-      <div>
-        <WeeklyRunSettings draft={draft} patch={patch} modules={modules} />
-        <MuteRow draft={draft} patch={patch} saveNow={saveNow} />
-      </div>
-    );
-  }
-
-  if (moduleId === "intlladder") {
-    return (
-      <div>
-        <LadderRunSettings draft={draft} patch={patch} />
-        <MuteRow draft={draft} patch={patch} saveNow={saveNow} />
-      </div>
-    );
-  }
-
-  if (moduleId === "intlstudbuy" || moduleId === "intlstudtrain") {
-    const isBuy = moduleId === "intlstudbuy";
-    return (
-      <div>
-        <Muted>
-          {isBuy
-            ? "种马购买：按筛选买入指定数量的种马，买完即停。"
-            : "种马培训：对筛选出的种马做技巧训练，可选是否培训门将。"}
-        </Muted>
-        {isBuy ? (
-          <StudBuySettings draft={draft} patch={patch} />
-        ) : (
-          <StudTrainSettings draft={draft} patch={patch} />
-        )}
-        <MuteRow draft={draft} patch={patch} saveNow={saveNow} />
-      </div>
-    );
-  }
-
-  return <Muted>该模块暂无可配置项。</Muted>;
-});
 
 /**
  * D9 StartConfirmDialog：开始前确认（手柄接管 + 720p 提醒）。
