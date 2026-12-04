@@ -121,14 +121,20 @@ extern "system" {
     fn FreeLibrary(h_lib_module: isize) -> i32;
 }
 
-fn load_vigem_funcs() -> Option<(isize, VigemFuncs)> {
+/// 从 `vigem_client.dll` 解析函数表。失败时返回具体原因（DLL 缺失还是
+/// 哪个导出符号缺失），调用方原样放进 [`InputError::VigemClientNotBound`]，
+/// 不得再笼统报“尚未实现”。
+fn load_vigem_funcs() -> Result<(isize, VigemFuncs), String> {
     let name: Vec<u16> = "vigem_client.dll"
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
     let dll = unsafe { LoadLibraryW(name.as_ptr()) };
     if dll == 0 {
-        return None;
+        return Err(
+            "vigem_client.dll 加载失败（LoadLibraryW 返回 0：库文件缺失或不在搜索路径）"
+                .to_string(),
+        );
     }
     macro_rules! proc {
         ($name:literal) => {{
@@ -136,7 +142,7 @@ fn load_vigem_funcs() -> Option<(isize, VigemFuncs)> {
             let p = GetProcAddress(dll, concat!($name, "\0").as_ptr());
             if p.is_null() {
                 FreeLibrary(dll);
-                return None;
+                return Err(format!("vigem_client.dll 缺少导出符号 {}", $name));
             }
             p
         }};
@@ -168,7 +174,7 @@ fn load_vigem_funcs() -> Option<(isize, VigemFuncs)> {
             )),
         }
     };
-    Some((dll, funcs))
+    Ok((dll, funcs))
 }
 
 /// ViGEm 虚拟 Xbox 360 手柄（兜底后端）。
@@ -246,10 +252,10 @@ impl VigemPad {
         for (slot, occupied) in before.iter_mut().enumerate() {
             *occupied = pad_probe::is_slot_occupied(slot as u32);
         }
-        let Some((dll, funcs)) = load_vigem_funcs() else {
-            eprintln!("[v2-input] vigem_client.dll 加载失败（驱动已装但客户端库缺失）");
-            return Err(InputError::VigemClientNotBound);
-        };
+        let (dll, funcs) = load_vigem_funcs().map_err(|reason| {
+            eprintln!("[v2-input] {reason}");
+            InputError::VigemClientNotBound(reason)
+        })?;
         let mut pad = Self {
             connected: false,
             client: std::ptr::null_mut(),
@@ -261,8 +267,11 @@ impl VigemPad {
         };
         let client = unsafe { (funcs.alloc)() };
         if client.is_null() {
+            eprintln!("[v2-input] vigem_alloc 返回空指针");
             unsafe { FreeLibrary(dll) };
-            return Err(InputError::VigemClientNotBound);
+            return Err(InputError::VigemClientNotBound(
+                "vigem_alloc 返回空指针".to_string(),
+            ));
         }
         pad.client = client;
         pad.funcs = Some(funcs);
@@ -271,19 +280,26 @@ impl VigemPad {
         if rc != VIGEM_ERROR_NONE {
             eprintln!("[v2-input] vigem_connect 失败（0x{rc:08X}）");
             pad.teardown();
-            return Err(InputError::VigemClientNotBound);
+            return Err(InputError::VigemClientNotBound(format!(
+                "vigem_connect 失败（0x{rc:08X}：总线驱动未运行或已被占用）"
+            )));
         }
         let target = unsafe { (funcs.target_alloc)() };
         if target.is_null() {
+            eprintln!("[v2-input] vigem_target_x360_alloc 返回空指针");
             pad.teardown();
-            return Err(InputError::VigemClientNotBound);
+            return Err(InputError::VigemClientNotBound(
+                "vigem_target_x360_alloc 返回空指针".to_string(),
+            ));
         }
         pad.target = target;
         let rc = unsafe { (funcs.target_add)(client, target) };
         if rc != VIGEM_ERROR_NONE {
             eprintln!("[v2-input] vigem_target_add 失败（0x{rc:08X}）");
             pad.teardown();
-            return Err(InputError::VigemClientNotBound);
+            return Err(InputError::VigemClientNotBound(format!(
+                "vigem_target_add 失败（0x{rc:08X}）"
+            )));
         }
         pad.connected = true;
         // 库本身常回报 -1，主动探测真实 slot（最多等约 2.5 秒系统注册设备）。
@@ -323,10 +339,14 @@ impl VigemPad {
     /// 未连接时返回 [`InputError::VigemClientNotBound`]；提交失败返回 `Io` 错误。
     pub fn submit(&mut self, state: &PadState) -> Result<(), InputError> {
         if !self.connected {
-            return Err(InputError::VigemClientNotBound);
+            return Err(InputError::VigemClientNotBound(
+                "虚拟手柄未连接（submit 前未调用 connect 或已断开）".to_string(),
+            ));
         }
         let Some(funcs) = self.funcs.as_ref() else {
-            return Err(InputError::VigemClientNotBound);
+            return Err(InputError::VigemClientNotBound(
+                "虚拟手柄未连接（函数表为空）".to_string(),
+            ));
         };
         let report = XusbReport::from(state);
         let rc = unsafe { (funcs.target_update)(self.client, self.target, report) };
