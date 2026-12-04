@@ -8,9 +8,23 @@
 //! - 单日上限：`LearningConfig.MaxFramesPerDay`（默认 4000，C# 同款），超限停存并记日志；
 //! - 注意：任务要求存 JPG，但 `jpeg-encoder` 不在本地 registry、离线拉不到，
 //!   这里用 PNG（无损，C# `DatasetSampleWriter` 也是 PNG + YOLO `.txt` +
-//!   `.meta.json`；本波只落图 + meta，不写 YOLO 标注——标注需引擎的
-//!   `FrameQualityFilter`/`AutoLabelGuard`，属引擎侧，见报告）；
+//!   `.meta.json`）；YOLO 标注见本文件 `audit_labels` /
+//!   `save_latest_frame_with_labels`（G-YOLO.txt，引擎 `last_detects()` 供框）；
 //! - TeachingController（录制/复现）本波不做：需引擎决策拦截，属引擎侧。
+//!
+//! YOLO 自动标注（G-YOLO.txt，C# `AutoLabelGuard.cs` + `DatasetSampleWriter.cs`
+//! 的落盘口径）：
+//!
+//! - `audit_labels`：阈值 0.65/0.25（≥0.65 进 clean，0.25–0.65 隔离到 review
+//!   目录，<0.25 丢弃）；坐标夹 0..1，w/h >0.002 才保留；
+//! - 反标拦截：右下角（cx≥0.70，cy≥0.78）被误检为 `btn_back` 的框一律剔除
+//!   （过场/赛中/加载页的「跳过」按钮；C# 注：真返回只在左下/左上角，
+//!   右下角的 btn_back 必为误检）；拦截到跳过反标且无 clean 框、无菜单
+//!   返回词、画面为 InMatch/Unknown 时整帧丢弃（不写 PNG 也不写 .txt）；
+//! - `save_latest_frame_with_labels`：同 stem 写 `.txt`（clean 框每行
+//!   `class cx cy w h`，6 位小数，与 `training/` 标注格式一致）+ `classes.txt`
+//!   （目录首次写一份）；无 clean 框时不写 `.txt`；review 框写
+//!   `review/<stem>.txt`，不混入 clean 集；写盘失败静默不中断主循环。
 //!
 //! 注意：本模块的公开面只在 Windows 运行时（+ 单测）可达，Linux 构建不走
 //! 这些路径——`dead_code` 是预期内的，`allow` 在此是有意的。
@@ -21,7 +35,318 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use v2_bot::match_brain::PageKind;
+use v2_vision::{Detect, Word, YOLO_CLASSES};
+
 use crate::frame_ring::FrameRing;
+
+/// 自动标注接受阈值（C# `AutoLabelGuard.AcceptThreshold` = 0.65）。
+pub const LABEL_ACCEPT_THRESHOLD: f32 = 0.65;
+/// 自动标注复核阈值（C# `AutoLabelGuard.ReviewThreshold` = 0.25）。
+pub const LABEL_REVIEW_THRESHOLD: f32 = 0.25;
+
+/// 一条清洗后的 YOLO 标注（C# `CleanYoloBox`）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CleanYoloBox {
+    /// 类别 id（`YOLO_CLASSES` 下标）。
+    pub class_id: usize,
+    /// 检测置信度。
+    pub score: f32,
+    /// 中心 x（归一化，已夹 0..1）。
+    pub cx: f64,
+    /// 中心 y（归一化，已夹 0..1）。
+    pub cy: f64,
+    /// 宽（归一化，已夹 0..1，>0.002）。
+    pub w: f64,
+    /// 高（归一化，已夹 0..1，>0.002）。
+    pub h: f64,
+}
+
+impl CleanYoloBox {
+    /// YOLO 标注行（C# `ToYoloLine`）：`"{ClassId} {Cx:F6} {Cy:F6} {W:F6} {H:F6}"`。
+    #[must_use]
+    pub fn to_yolo_line(&self) -> String {
+        to_yolo_line(self.class_id, self.cx, self.cy, self.w, self.h)
+    }
+}
+
+/// YOLO 标注行（6 位小数，与 `training/` 的标注格式一致）。
+#[must_use]
+pub fn to_yolo_line(class_id: usize, cx: f64, cy: f64, w: f64, h: f64) -> String {
+    format!("{class_id} {cx:.6} {cy:.6} {w:.6} {h:.6}")
+}
+
+/// 被质量/反标门控拦截的伪标签记录（C# `RejectedBoxRecord`）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RejectedBox {
+    /// 类别 id。
+    pub class_id: usize,
+    /// 检测置信度。
+    pub score: f32,
+    /// 中心 x / 中心 y / 宽 / 高（归一化，已夹 0..1）。
+    pub cx: f64,
+    pub cy: f64,
+    pub w: f64,
+    pub h: f64,
+    /// 拦截原因（目前只有 `mislabel_skip_as_btn_back`）。
+    pub reason: &'static str,
+}
+
+/// 单帧自动标注校验结果（C# `LabelAuditResult`；`Detect` 未实现
+/// `PartialEq`，故本 struct 也不派生它）。
+#[derive(Debug, Clone, Default)]
+pub struct LabelAudit {
+    /// 可进 clean 集的框。
+    pub clean: Vec<CleanYoloBox>,
+    /// 待复核的框（0.25–0.65，写 `review/` 目录，不进 clean 集）。
+    pub review: Vec<Detect>,
+    /// 被拦截的伪标签。
+    pub rejected: Vec<RejectedBox>,
+    /// 整帧丢弃（跳过反标 + 无 clean 框 + 无菜单返回词 + InMatch/Unknown）。
+    pub drop_frame: bool,
+    /// 整帧丢弃原因（`drop_frame` 为真时为 `Some("mislabel_skip_as_btn_back")`）。
+    pub drop_reason: Option<&'static str>,
+    /// 是否需复核（未丢弃且 review 非空或拦截到跳过反标）。
+    pub needs_review: bool,
+    /// OCR 难例原因（`inspect_ocr_hard_case`，见该函数注释）。
+    pub ocr_hard_reasons: Vec<String>,
+}
+
+/// 「跳过」词（C# `AutoLabelGuard.SkipTokens`）。
+const SKIP_TOKENS: &[&str] = &[
+    "跳过",
+    "skip",
+    "快进",
+    "按住跳过",
+    "长按跳过",
+    "長押し",
+    "スキップ",
+];
+
+/// 菜单返回词（C# `AutoLabelGuard.MenuGuardTokens`）。
+const MENU_GUARD_TOKENS: &[&str] = &[
+    "返回",
+    "取消",
+    "上一步",
+    "后退",
+    "back",
+    "cancel",
+    "关闭",
+    "close",
+];
+
+/// 审核一帧的 YOLO 检测框与 OCR 结果（C# `AutoLabelGuard.Audit`）。
+///
+/// `screen` 只用于整帧丢弃判定（InMatch/Unknown 才丢；菜单页不丢——
+/// 菜单页的右下角 btn_back 误检只剔框，不丢帧）。
+#[must_use]
+pub fn audit_labels(detects: &[Detect], words: &[Word], screen: PageKind) -> LabelAudit {
+    let mut audit = LabelAudit::default();
+    let has_skip_word = has_skip_word_in_bottom_right(words);
+    let has_menu_back_word = has_menu_back_word(words);
+
+    for d in detects {
+        if d.s < LABEL_REVIEW_THRESHOLD {
+            continue;
+        }
+        if !(0..YOLO_CLASSES.len() as i32).contains(&d.c) {
+            continue;
+        }
+        let class_id = d.c as usize;
+        // v2 Detect 是左上 + 宽高；C# 用中心点：换算后夹 0..1。
+        let w = f64::from(d.w).clamp(0.0, 1.0);
+        let h = f64::from(d.h).clamp(0.0, 1.0);
+        let cx = (f64::from(d.x) + f64::from(d.w) / 2.0).clamp(0.0, 1.0);
+        let cy = (f64::from(d.y) + f64::from(d.h) / 2.0).clamp(0.0, 1.0);
+        if w <= 0.002 || h <= 0.002 {
+            continue;
+        }
+        // 反标拦截：右下角 btn_back 必为「跳过」误检（C# `IsCutsceneSkipMislabel`：
+        // 几何判定，screen/词路参数原样忽略——即使同页左下角有真「返回」，
+        // 右下角的 btn_back 也必为误检）。
+        if YOLO_CLASSES[class_id] == "btn_back" && cx >= 0.70 && cy >= 0.78 {
+            audit.rejected.push(RejectedBox {
+                class_id,
+                score: d.s,
+                cx,
+                cy,
+                w,
+                h,
+                reason: "mislabel_skip_as_btn_back",
+            });
+            continue;
+        }
+        if d.s >= LABEL_ACCEPT_THRESHOLD {
+            audit.clean.push(CleanYoloBox {
+                class_id,
+                score: d.s,
+                cx,
+                cy,
+                w,
+                h,
+            });
+        } else {
+            audit.review.push(d.clone());
+        }
+    }
+
+    // 若拦截到了右下角「跳过」反标，且当前帧没有其他可靠菜单 UI（纯过场动画），整帧丢弃。
+    let has_skip_mislabel = audit
+        .rejected
+        .iter()
+        .any(|r| r.reason == "mislabel_skip_as_btn_back");
+    audit.drop_frame = has_skip_mislabel
+        && audit.clean.is_empty()
+        && !has_menu_back_word
+        && matches!(screen, PageKind::InMatch | PageKind::Unknown);
+    audit.drop_reason = if audit.drop_frame {
+        Some("mislabel_skip_as_btn_back")
+    } else {
+        None
+    };
+    audit.ocr_hard_reasons = inspect_ocr_hard_case(words);
+    audit.needs_review = !audit.drop_frame && (!audit.review.is_empty() || has_skip_mislabel);
+    let _ = has_skip_word;
+    audit
+}
+
+/// 右下角（中心 x≥0.65，y≥0.72）有「跳过」词（C# `HasSkipWordInBottomRight`；
+/// `audit_labels` 里按 C# 原样算出后忽略——拦截本身是几何判定，见 `audit_labels`）。
+#[must_use]
+pub fn has_skip_word_in_bottom_right(words: &[Word]) -> bool {
+    words.iter().any(|w| {
+        f64::from(w.x) + f64::from(w.w) / 2.0 >= 0.65
+            && f64::from(w.y) + f64::from(w.h) / 2.0 >= 0.72
+            && SKIP_TOKENS
+                .iter()
+                .any(|t| v2_bot::ocr_norm::normalize_text(&w.text).contains(t))
+    })
+}
+
+/// 任意 OCR 词含菜单返回词（C# `HasMenuBackWord`）。
+#[must_use]
+pub fn has_menu_back_word(words: &[Word]) -> bool {
+    words.iter().any(|w| {
+        let norm = v2_bot::ocr_norm::normalize_text(&w.text);
+        MENU_GUARD_TOKENS.iter().any(|t| norm.contains(t))
+    })
+}
+
+/// 检测是否包含 OCR 难例特征（C# `AutoLabelGuard.InspectOcrHardCase`）：
+/// 低置信度词（0 < score < 0.78 且 ≥2 字）、比分冒号/斜杠 + 数字、
+/// 过长合行（≥24 字）；原因形如 `low_conf:N` / `hard_digits_low_conf` /
+/// `long_line_low_conf`。
+///
+/// 注意：按 vision-svc 文档 `Word.score` 是 softmax 概率均值（0~1，
+/// 与 C# 置信度同口径）；但引擎 `observe` 的 G02 注释称实测有原始
+/// logit 均值不在区间内的情况，故 0.78 门的计数只是近似——
+/// `ocr_hard` 只作采样参考，不单独分桶。
+#[must_use]
+pub fn inspect_ocr_hard_case(words: &[Word]) -> Vec<String> {
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let mut reasons = Vec::new();
+    let mut low_conf_count = 0;
+    let mut has_ratio_or_score = false;
+    let mut has_long_line = false;
+    for w in words {
+        if w.score > 0.0 && w.score < 0.78 && w.text.trim().chars().count() >= 2 {
+            low_conf_count += 1;
+        }
+        if !has_ratio_or_score
+            && (w.text.contains('/') || w.text.contains(':'))
+            && w.text.chars().any(|c| c.is_ascii_digit())
+        {
+            has_ratio_or_score = true;
+        }
+        if !has_long_line && w.text.chars().count() >= 24 {
+            has_long_line = true;
+        }
+    }
+    if low_conf_count > 0 {
+        reasons.push(format!("low_conf:{low_conf_count}"));
+    }
+    if has_ratio_or_score && low_conf_count > 0 {
+        reasons.push("hard_digits_low_conf".to_string());
+    }
+    if has_long_line && low_conf_count > 0 {
+        reasons.push("long_line_low_conf".to_string());
+    }
+    reasons
+}
+
+/// 标注写盘结果（`write_labels`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LabelWrite {
+    /// 写了 clean `.txt`（review 框如有也写了 `review/`）。
+    Clean,
+    /// 无 clean 框，只写了 `review/<stem>.txt`。
+    ReviewOnly,
+    /// 无框可写（clean/review 皆空），什么都没写。
+    None,
+    /// 整帧丢弃（调用方不应调本函数；防御性返回）。
+    Dropped,
+}
+
+/// 按审核结果写标注（C# `DatasetSampleWriter` 的 YOLO 部分）：
+/// clean 框写 `<dir>/<stem>.txt`，review 框写 `<dir>/review/<stem>.txt`，
+/// `classes.txt` 每目录写一份（已存在不重写）；无 clean 框时不写 `.txt`
+///（与 C# `yoloTxt is not null` 才写一致）。写盘失败静默返回，不中断主循环。
+#[must_use]
+pub fn write_labels(dir: &Path, stem: &str, audit: &LabelAudit) -> LabelWrite {
+    if audit.drop_frame {
+        return LabelWrite::Dropped;
+    }
+    if audit.clean.is_empty() && audit.review.is_empty() {
+        return LabelWrite::None;
+    }
+    if !audit.clean.is_empty() {
+        let lines: Vec<String> = audit.clean.iter().map(CleanYoloBox::to_yolo_line).collect();
+        let _ = std::fs::write(dir.join(format!("{stem}.txt")), lines.join("\n") + "\n");
+        write_classes_txt(dir);
+        if !audit.review.is_empty() {
+            write_review_txt(dir, stem, &audit.review);
+        }
+        LabelWrite::Clean
+    } else {
+        write_review_txt(dir, stem, &audit.review);
+        LabelWrite::ReviewOnly
+    }
+}
+
+/// review 框写 `<dir>/review/<stem>.txt`（同 clean 格式；`classes.txt` 同写一份）。
+fn write_review_txt(dir: &Path, stem: &str, review: &[Detect]) {
+    let review_dir = dir.join("review");
+    if std::fs::create_dir_all(&review_dir).is_err() {
+        return;
+    }
+    let lines: Vec<String> = review
+        .iter()
+        .filter(|d| (0..YOLO_CLASSES.len() as i32).contains(&d.c))
+        .map(|d| {
+            let w = f64::from(d.w).clamp(0.0, 1.0);
+            let h = f64::from(d.h).clamp(0.0, 1.0);
+            let cx = (f64::from(d.x) + f64::from(d.w) / 2.0).clamp(0.0, 1.0);
+            let cy = (f64::from(d.y) + f64::from(d.h) / 2.0).clamp(0.0, 1.0);
+            to_yolo_line(d.c as usize, cx, cy, w, h)
+        })
+        .collect();
+    let _ = std::fs::write(
+        review_dir.join(format!("{stem}.txt")),
+        lines.join("\n") + "\n",
+    );
+    write_classes_txt(&review_dir);
+}
+
+/// `classes.txt`（`YOLO_CLASSES` 顺序，每目录一份；已存在不重写）。
+fn write_classes_txt(dir: &Path) {
+    let path = dir.join("classes.txt");
+    if path.exists() {
+        return;
+    }
+    let _ = std::fs::write(&path, YOLO_CLASSES.join("\n") + "\n");
+}
 
 /// 手动采样状态（宿主持有；worker 每拍读它）。
 #[derive(Debug)]
@@ -103,6 +428,58 @@ pub type SharedSampling = Arc<Mutex<SamplingState>>;
 #[must_use]
 pub fn new_sampling() -> SharedSampling {
     Arc::new(Mutex::new(SamplingState::new()))
+}
+
+/// 从帧环取最新帧落盘并写 YOLO 标注（G-YOLO.txt）：先审核，
+/// 整帧丢弃（跳过反标 + 无 clean 框 + 无菜单返回词 + InMatch/Unknown）
+/// 时整帧不写（返回 `None`，调用方按“未保存”处理，与 C# 整帧丢弃一致）；
+/// 否则先写 PNG + meta（`save_latest_frame`），再同 stem 写 `.txt`
+///（+ `classes.txt`），并把标注结果（verdict/clean/review/rejected/
+///// ocr_hard）补进 `.meta.json` 的 `labels` 字段。
+/// `detects` / `words` 取引擎 `last_detects()` / `last_words()`，
+/// `screen` 取引擎 `last_page_kind()`。
+pub fn save_latest_frame_with_labels(
+    data_dir: &Path,
+    ring: &FrameRing,
+    kind: &str,
+    detail: &str,
+    detects: &[Detect],
+    words: &[Word],
+    screen: PageKind,
+) -> Option<PathBuf> {
+    let audit = audit_labels(detects, words, screen);
+    if audit.drop_frame {
+        return None;
+    }
+    let path = save_latest_frame(data_dir, ring, kind, detail)?;
+    let dir = path.parent().unwrap_or(data_dir).to_path_buf();
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let written = write_labels(&dir, &stem, &audit);
+    // 标注结果进 meta（读不到/解析失败静默跳过，不影响主流程）。
+    let meta_path = path.with_extension("meta.json");
+    if let Ok(text) = std::fs::read_to_string(&meta_path) {
+        if let Ok(mut meta) = serde_json::from_str::<serde_json::Value>(&text) {
+            let verdict = match written {
+                LabelWrite::Clean => "clean",
+                LabelWrite::ReviewOnly => "review",
+                LabelWrite::None => "none",
+                LabelWrite::Dropped => "dropped",
+            };
+            meta["labels"] = serde_json::json!({
+                "verdict": verdict,
+                "clean": audit.clean.len(),
+                "review": audit.review.len(),
+                "rejected": audit.rejected.len(),
+                "needs_review": audit.needs_review,
+                "ocr_hard": audit.ocr_hard_reasons,
+            });
+            let _ = std::fs::write(&meta_path, meta.to_string());
+        }
+    }
+    Some(path)
 }
 
 /// 从帧环取最新帧落盘。返回落盘路径；无帧返回 `None`（调用方不报错）。
@@ -222,6 +599,203 @@ mod tests {
                 chrono::Local::now().format("%Y%m%d")
             ))
             .exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn detect(c: i32, s: f32, x: f32, y: f32, w: f32, h: f32) -> Detect {
+        Detect { c, s, x, y, w, h }
+    }
+
+    fn word(text: &str, x: f32, y: f32, w: f32, h: f32, score: f32) -> Word {
+        Word {
+            text: text.to_string(),
+            x,
+            y,
+            w,
+            h,
+            score,
+        }
+    }
+
+    #[test]
+    fn yolo_line_is_six_decimals() {
+        assert_eq!(
+            to_yolo_line(4, 0.5, 0.116, 0.571, 0.06),
+            "4 0.500000 0.116000 0.571000 0.060000"
+        );
+    }
+
+    #[test]
+    fn audit_splits_clean_review_and_drops_low() {
+        // 类别 4（item_row）0.9 → clean；类别 2（btn_confirm）0.5 → review；
+        // 0.2 → 丢弃；类别 9 越界 → 丢弃；w 0.001 → 丢弃。
+        let audit = audit_labels(
+            &[
+                detect(4, 0.9, 0.4, 0.1, 0.2, 0.1),
+                detect(2, 0.5, 0.4, 0.3, 0.2, 0.1),
+                detect(2, 0.2, 0.4, 0.5, 0.2, 0.1),
+                detect(9, 0.9, 0.4, 0.5, 0.2, 0.1),
+                detect(4, 0.9, 0.4, 0.5, 0.001, 0.1),
+            ],
+            &[],
+            PageKind::MainMenu,
+        );
+        assert_eq!(audit.clean.len(), 1);
+        assert_eq!(audit.clean[0].class_id, 4);
+        assert_eq!(
+            audit.clean[0].to_yolo_line(),
+            "4 0.500000 0.150000 0.200000 0.100000"
+        );
+        assert_eq!(audit.review.len(), 1);
+        assert!(!audit.drop_frame);
+        assert!(audit.needs_review, "有 review 框应需复核");
+    }
+
+    #[test]
+    fn audit_intercepts_bottom_right_btn_back_and_drops_cutscene() {
+        // btn_back（类别 1）中心 (0.85, 0.85) → 右下角误检，剔除；
+        // 无 clean 框、无菜单返回词、InMatch → 整帧丢弃。
+        let audit = audit_labels(
+            &[detect(1, 0.9, 0.8, 0.8, 0.1, 0.1)],
+            &[word("跳过", 0.8, 0.85, 0.1, 0.05, 1.0)],
+            PageKind::InMatch,
+        );
+        assert_eq!(audit.clean.len(), 0);
+        assert_eq!(audit.rejected.len(), 1);
+        assert_eq!(audit.rejected[0].reason, "mislabel_skip_as_btn_back");
+        assert!(audit.drop_frame);
+        assert_eq!(audit.drop_reason, Some("mislabel_skip_as_btn_back"));
+        assert!(!audit.needs_review, "丢弃的帧不需复核");
+        // 同页有真「返回」词 → 不丢帧（只剔框）。
+        let audit2 = audit_labels(
+            &[detect(1, 0.9, 0.8, 0.8, 0.1, 0.1)],
+            &[word("返回", 0.1, 0.1, 0.1, 0.05, 1.0)],
+            PageKind::InMatch,
+        );
+        assert!(!audit2.drop_frame);
+        // 菜单页 → 不丢帧。
+        let audit3 = audit_labels(
+            &[detect(1, 0.9, 0.8, 0.8, 0.1, 0.1)],
+            &[],
+            PageKind::MainMenu,
+        );
+        assert!(!audit3.drop_frame);
+        // 左下角 btn_back 不是误检（cx < 0.70）→ 进 clean。
+        let audit4 = audit_labels(
+            &[detect(1, 0.9, 0.05, 0.8, 0.1, 0.1)],
+            &[],
+            PageKind::InMatch,
+        );
+        assert_eq!(audit4.clean.len(), 1);
+        assert!(!audit4.drop_frame);
+    }
+
+    #[test]
+    fn inspect_ocr_hard_case_reasons() {
+        // 低置信度词 + 含数字的比分冒号 → low_conf + hard_digits_low_conf；
+        // 24 字长行 + 低置信度 → long_line_low_conf。
+        let reasons = inspect_ocr_hard_case(&[
+            word("1:0", 0.1, 0.1, 0.1, 0.05, 0.5),
+            word(
+                "这是一行很长很长很长很长很长很长的正文内容啊啊啊",
+                0.1,
+                0.2,
+                0.5,
+                0.05,
+                0.5,
+            ),
+        ]);
+        assert!(
+            reasons.iter().any(|r| r == "low_conf:2"),
+            "原因：{reasons:?}"
+        );
+        assert!(reasons.contains(&"hard_digits_low_conf".to_string()));
+        assert!(reasons.contains(&"long_line_low_conf".to_string()));
+        assert!(inspect_ocr_hard_case(&[]).is_empty());
+    }
+
+    #[test]
+    fn write_labels_writes_txt_and_classes_once() {
+        let dir = std::env::temp_dir().join(format!("v2-labels-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let audit = audit_labels(
+            &[
+                detect(4, 0.9, 0.4, 0.1, 0.2, 0.1),
+                detect(2, 0.5, 0.4, 0.3, 0.2, 0.1),
+            ],
+            &[],
+            PageKind::MainMenu,
+        );
+        assert_eq!(write_labels(&dir, "120000", &audit), LabelWrite::Clean);
+        let txt = std::fs::read_to_string(dir.join("120000.txt")).unwrap();
+        assert_eq!(txt, "4 0.500000 0.150000 0.200000 0.100000\n");
+        let classes = std::fs::read_to_string(dir.join("classes.txt")).unwrap();
+        assert_eq!(classes.lines().count(), 9);
+        assert!(classes.starts_with("player_card\nbtn_back\n"));
+        // review 框进了 review/ 子目录。
+        let review_txt = std::fs::read_to_string(dir.join("review").join("120000.txt")).unwrap();
+        assert!(review_txt.starts_with("2 "));
+        // 无 clean 框时不写 .txt。
+        let audit2 = audit_labels(
+            &[detect(2, 0.5, 0.4, 0.3, 0.2, 0.1)],
+            &[],
+            PageKind::MainMenu,
+        );
+        assert_eq!(
+            write_labels(&dir, "120001", &audit2),
+            LabelWrite::ReviewOnly
+        );
+        assert!(!dir.join("120001.txt").exists());
+        assert!(dir.join("review").join("120001.txt").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn save_with_labels_drops_cutscene_and_writes_clean() {
+        let ring = new_frame_ring();
+        let dir = std::env::temp_dir().join(format!("v2-labels-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        *ring.lock().unwrap() = Some(LatestFrame {
+            png: b"\x89PNG\r\n\x1a\n".to_vec(),
+            width: 640,
+            height: 360,
+            black: false,
+            at: std::time::SystemTime::now(),
+        });
+        // 过场跳过反标帧 → 整帧丢弃，什么都不写。
+        let dropped = save_latest_frame_with_labels(
+            &dir,
+            &ring,
+            "manual",
+            "手动采样",
+            &[detect(1, 0.9, 0.8, 0.8, 0.1, 0.1)],
+            &[word("跳过", 0.8, 0.85, 0.1, 0.05, 1.0)],
+            PageKind::InMatch,
+        );
+        assert!(dropped.is_none());
+        assert!(
+            std::fs::read_dir(dir.join("captures"))
+                .map(|mut d| d.next().is_none())
+                .unwrap_or(true),
+            "丢弃帧不应落盘"
+        );
+        // 正常帧 → PNG + .txt + meta.labels。
+        let path = save_latest_frame_with_labels(
+            &dir,
+            &ring,
+            "manual",
+            "手动采样",
+            &[detect(4, 0.9, 0.4, 0.1, 0.2, 0.1)],
+            &[],
+            PageKind::MainMenu,
+        )
+        .expect("正常帧应落盘");
+        assert!(path.with_extension("txt").exists());
+        let meta = std::fs::read_to_string(path.with_extension("meta.json")).expect("meta 应存在");
+        assert!(
+            meta.contains("\"verdict\":\"clean\""),
+            "meta 应记 verdict：{meta}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

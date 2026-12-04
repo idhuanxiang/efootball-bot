@@ -72,7 +72,7 @@ use crate::probes::{compute_screen_probes, find_focused_slot};
 use crate::scheduler::SessionScheduler;
 use crate::teaching::TeachingController;
 use crate::title_grace::TitleGrace;
-use crate::{BotAction, Observation, Scenario, Word};
+use crate::{BotAction, Detect, Observation, Scenario, Word};
 
 /// 引擎错误：调用方按种类处理，绝不 panic。
 #[derive(Debug)]
@@ -233,6 +233,8 @@ pub struct BotEngine {
     last_ocr_at: Option<Instant>,
     /// 上次 OCR 的词块（间隔内复用，避免同帧双跑 OCR）。
     last_words: Vec<Word>,
+    /// 上次 YOLO 检测（每帧新鲜，供采样标注用；G-YOLO.txt）。
+    last_detects: Vec<Detect>,
     /// 外部停机信号（bot_host 侧，见 [`BotEngine::set_stop_flag`]）：置位后
     /// `execute` 里的长等待立即中断。`None` = 无外部信号，保持原有行为。
     stop_flag: Option<Arc<AtomicBool>>,
@@ -350,6 +352,7 @@ impl BotEngine {
             last_page: PageKind::Unknown,
             last_ocr_at: None,
             last_words: Vec::new(),
+            last_detects: Vec::new(),
             stop_flag: None,
             last_idle_tap_at: None,
             idle_tap_next_interval_ms: 0,
@@ -634,6 +637,24 @@ impl BotEngine {
     /// 最近一次分类出的游戏画面的中文名（H5 预览芯片用）。
     pub fn last_page_label(&self) -> &'static str {
         self.last_page.describe()
+    }
+
+    /// 最近一次分类出的游戏画面（采样标注的反标整帧丢弃判定用）。
+    #[must_use]
+    pub const fn last_page_kind(&self) -> PageKind {
+        self.last_page
+    }
+
+    /// 上次 OCR 的词块（采样标注的跳过/菜单词判定用；节流内复用上次结果）。
+    #[must_use]
+    pub fn last_words(&self) -> &[Word] {
+        &self.last_words
+    }
+
+    /// 上次 YOLO 检测（采样标注用；每帧新鲜）。
+    #[must_use]
+    pub fn last_detects(&self) -> &[Detect] {
+        &self.last_detects
     }
 
     pub const fn matches_done(&self) -> u32 {
@@ -1604,6 +1625,9 @@ impl BotEngine {
                 }
             }
         };
+        // G-YOLO.txt：本帧检测留一份（采样标注用；OCR 词块按节流复用，
+        // 检测每帧新鲜——标注框必须配当前帧）。
+        self.last_detects = detects.clone();
         // G01：像素探针（2px 步进）+ 磁贴焦点格 + 弹窗按钮探针。
         let probes = compute_screen_probes(frame, &words);
         let focused_hub_slot = find_focused_slot(frame);

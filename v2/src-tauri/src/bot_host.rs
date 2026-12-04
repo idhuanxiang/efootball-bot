@@ -4470,11 +4470,32 @@ fn worker_loop_windows_tick(
                             )
                         };
                         if due {
-                            if let Some(p) = sampling::save_latest_frame(
+                            // G-YOLO.txt：可疑帧同写 YOLO 标注（整帧丢弃时返回
+                            // `None`，不记保存、不记日志）。
+                            let (detects, words, screen) = lock(engine)
+                                .as_ref()
+                                .map(|e| {
+                                    (
+                                        e.last_detects().to_vec(),
+                                        e.last_words().to_vec(),
+                                        e.last_page_kind(),
+                                    )
+                                })
+                                .unwrap_or_else(|| {
+                                    (
+                                        Vec::new(),
+                                        Vec::new(),
+                                        v2_bot::match_brain::PageKind::Unknown,
+                                    )
+                                });
+                            if let Some(p) = sampling::save_latest_frame_with_labels(
                                 &tick.data_dir,
                                 &tick.ring,
                                 "error",
                                 &error_desc.clone().unwrap_or_default(),
+                                &detects,
+                                &words,
+                                screen,
                             ) {
                                 lock(state)
                                     .push_log("info", format!("可疑帧已保存：{}", p.display()));
@@ -4503,19 +4524,40 @@ fn worker_loop_windows_tick(
                         s.interval_ms = interval_ms as i64;
                         s.manual_due(Instant::now(), max_per_day.max(1) as u32)
                     };
-                    if due
-                        && sampling::save_latest_frame(
+                    if due {
+                        // G-YOLO.txt：手动采样同写 YOLO 标注。
+                        let (detects, words, screen) = lock(engine)
+                            .as_ref()
+                            .map(|e| {
+                                (
+                                    e.last_detects().to_vec(),
+                                    e.last_words().to_vec(),
+                                    e.last_page_kind(),
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                (
+                                    Vec::new(),
+                                    Vec::new(),
+                                    v2_bot::match_brain::PageKind::Unknown,
+                                )
+                            });
+                        if sampling::save_latest_frame_with_labels(
                             &tick.data_dir,
                             &tick.ring,
                             "manual",
                             "手动采样",
+                            &detects,
+                            &words,
+                            screen,
                         )
                         .is_some()
-                    {
-                        tick.sampling
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .note_saved(Instant::now());
+                        {
+                            tick.sampling
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .note_saved(Instant::now());
+                        }
                     }
                 }
             }
