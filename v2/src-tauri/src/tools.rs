@@ -1311,6 +1311,76 @@ fn pick_v2_release(
     None
 }
 
+/// 启动时更新检查的结果（`startup_update_check`，C# `AutoCheckUpdateOnStartupAsync`
+/// 同款：启动时自动检查，发现新版且 `AutoDownloadInstall` 开时由调用方立即
+/// 安装——不是“下次启动生效”，本次启动即执行）。
+#[derive(Debug, Clone, Serialize)]
+pub struct StartupUpdateCheck {
+    /// 是否执行了检查（`CheckOnStartup` 关时为 false，不检查也不报错）。
+    pub checked: bool,
+    pub available: bool,
+    pub latest_version: String,
+    /// `AutoDownloadInstall` 开关当前值（调用方据此决定是否立即安装）。
+    pub auto_download_install: bool,
+    pub message: String,
+}
+
+/// 启动时自动检查更新（`startup_update_check`，C# `AutoCheckUpdateOnStartupAsync`
+/// 同款）。
+/// - `CheckOnStartup` 关：不检查，返回 `checked=false`；
+/// - 检查失败：不抛错（C# 同款：启动时自动检查失败不打扰用户），返回
+///   `checked=false` + 失败原因写进 `update.log`；
+/// - 发现新版：返回 `available=true` + `auto_download_install` 开关值，
+///   安装本身由调用方（前端 Shell 挂载时）调 `apply_update` 执行，
+///   这样“正在自动安装”的 toast 与失败提示都能正常展示。
+/// async + `spawn_blocking`：与 `check_update` 同理，不能占 UI 线程。
+#[tauri::command(rename_all = "snake_case")]
+pub async fn startup_update_check(app: AppHandle) -> Result<StartupUpdateCheck, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let host = app.state::<BotHost>();
+        startup_update_check_inner(host.inner())
+    })
+    .await
+    .map_err(|e| format!("启动更新检查任务异常终止：{e}"))?
+}
+
+fn startup_update_check_inner(host: &BotHost) -> Result<StartupUpdateCheck, String> {
+    let cfg = host.load_config();
+    let data_dir = host.data_dir().to_path_buf();
+    if !cfg.update.check_on_startup {
+        return Ok(StartupUpdateCheck {
+            checked: false,
+            available: false,
+            latest_version: String::new(),
+            auto_download_install: cfg.update.auto_download_install,
+            message: "启动时自动检查更新未开启".to_string(),
+        });
+    }
+    match check_update_inner(host) {
+        Ok(info) => Ok(StartupUpdateCheck {
+            checked: true,
+            available: info.available,
+            latest_version: info.latest_version.clone(),
+            auto_download_install: cfg.update.auto_download_install,
+            message: if info.available {
+                format!("发现新版本 {}", info.latest_version)
+            } else {
+                "已是最新版本".to_string()
+            },
+        }),
+        Err(e) => {
+            append_update_log(&data_dir, &format!("启动时自动检查更新失败（不打扰）：{e}"));
+            Ok(StartupUpdateCheck {
+                checked: false,
+                available: false,
+                latest_version: String::new(),
+                auto_download_install: cfg.update.auto_download_install,
+                message: format!("启动检查失败：{e}"),
+            })
+        }
+    }
+}
+
 /// 检查更新（`check_update`，G21）。
 /// 版本口径是 v2 线（R2 的 `v2/latest.json` 主源 → GitHub 的 `v2.*` tag 兜底）：
 /// v2 声明 2.0.0，绝不拿 1.x 线的 1.2.x 比较（旧实现永远报“无更新”就是这个 bug）。

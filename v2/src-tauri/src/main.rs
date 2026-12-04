@@ -330,6 +330,7 @@ fn main() {
             tools::open_url,
             tools::rescue_game_window,
             tools::check_update,
+            tools::startup_update_check,
             tools::apply_update,
             tools::ensure_model_pack,
             tools::prematch,

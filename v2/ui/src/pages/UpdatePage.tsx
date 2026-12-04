@@ -199,7 +199,7 @@ export default function UpdatePage({
               onChange={(v) => onUpdToggle("AutoDownloadInstall", v)}
             />
             <p className="text-xs" style={{ color: "var(--text-muted)" }}>
-              注：启动检查/自动安装为下次启动生效；「包含测试版」点检查更新时立即生效
+              注：启动时自动检查在本次启动即执行（原版同款）；发现新版且「发现更新后自动下载安装」开启时，立即下载安装并重启——不是“下次启动生效”。「包含测试版」点检查更新时立即生效
             </p>
             {updMsg ? (
               <p className="text-xs" style={{ color: "var(--danger)" }}>

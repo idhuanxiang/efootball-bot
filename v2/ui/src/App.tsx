@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { MotionProvider, useMotion } from "./motion";
@@ -10,7 +10,12 @@ import {
   ToastProvider,
   useToast,
 } from "./components/toast";
-import { friendlyInvokeError, rescueGameWindow } from "./api";
+import {
+  applyUpdate,
+  friendlyInvokeError,
+  rescueGameWindow,
+  startupUpdateCheck,
+} from "./api";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { RunBar } from "./components/RunBar";
 import { StatusBar } from "./components/StatusBar";
@@ -313,6 +318,54 @@ function TitleBar({
   );
 }
 
+/**
+ * 启动时自动检查更新（C# `AutoCheckUpdateOnStartupAsync` 同款）：
+ * Shell 挂载时调一次 `startup_update_check`；检查失败静默（不打扰，
+ * 后端已记 update.log）；发现新版且「发现更新后自动下载安装」开 →
+ * toast 后立即调 `applyUpdate` 安装重启（本次启动即执行，不是
+ * “下次启动生效”）；发现新版但开关关 → toast 提示，可点跳转到更新页。
+ * 必须放在 ToastProvider 内才能用 toast；只跑一次（StrictMode 双挂载
+ * 也由 doneRef 挡住）。
+ */
+function StartupUpdateWatcher({ onGoUpdate }: { onGoUpdate: () => void }) {
+  const { pushToast } = useToast();
+  const doneRef = useRef(false);
+  useEffect(() => {
+    if (doneRef.current) return;
+    doneRef.current = true;
+    void startupUpdateCheck()
+      .then((r) => {
+        if (!r.checked || !r.available) return;
+        if (r.auto_download_install) {
+          pushToast({
+            title: `发现新版本 ${r.latest_version}，正在自动下载安装，应用即将重启…`,
+            level: "info",
+          });
+          void applyUpdate().catch((err) => {
+            pushToast({
+              title: `自动安装失败：${friendlyInvokeError(err)}`,
+              level: "error",
+              actionLabel: "去更新页",
+              onAction: onGoUpdate,
+            });
+          });
+        } else {
+          pushToast({
+            title: `发现新版本 ${r.latest_version}`,
+            body: "可到「工具 > 更新」安装。",
+            level: "info",
+            actionLabel: "去更新页",
+            onAction: onGoUpdate,
+          });
+        }
+      })
+      .catch(() => {
+        /* 启动检查失败不打扰用户（后端已记 update.log） */
+      });
+  }, [pushToast, onGoUpdate]);
+  return null;
+}
+
 function Shell() {
   const [page, setPage] = useState<PageId>("home");
   const [botModule, setBotModule] = useState<string | null>(null);
@@ -392,6 +445,7 @@ function Shell() {
   return (
     <ToastProvider>
       <EventToastBridge onGoLogs={() => goTools("logs")} />
+      <StartupUpdateWatcher onGoUpdate={goUpdate} />
       <div className="flex h-full flex-col">
       {/*
         * 顶栏（含胶囊导航）始终渲染：旧侧栏导航在纯浏览器预览下也有，

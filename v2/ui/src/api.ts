@@ -779,6 +779,25 @@ export async function checkUpdate(): Promise<UpdateInfo> {
   return callTimed<UpdateInfo>("check_update", 35000);
 }
 
+/** 启动时自动检查更新的结果（`startup_update_check`）。 */
+export interface StartupUpdateCheck {
+  checked: boolean;
+  available: boolean;
+  latest_version: string;
+  auto_download_install: boolean;
+  message: string;
+}
+
+/**
+ * 启动时自动检查更新：C# `AutoCheckUpdateOnStartupAsync` 同款——
+ * `CheckOnStartup` 开时本次启动即检查；检查失败不抛错（静默，仅记日志）。
+ * 发现新版且 `auto_download_install` 开时，调用方应立即调 `applyUpdate`
+ * 安装并重启（本次启动即执行，不是“下次启动生效”）。
+ */
+export async function startupUpdateCheck(): Promise<StartupUpdateCheck> {
+  return callTimed<StartupUpdateCheck>("startup_update_check", 35000);
+}
+
 /**
  * 应用更新：后端下载→SHA256 校验→安装→重启。成功时进程退出并拉起新
  * 实例，invoke 本身不会 resolve（webview 随进程一起没了）；失败时
