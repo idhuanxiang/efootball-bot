@@ -27,7 +27,7 @@ import type { DayStatPoint } from "../api";
 const PLOT_TOP = 14;
 const PLOT_BOTTOM_PAD = 24;
 const PLOT_PAD_X = 12;
-const CHART_H = 190;
+const CHART_H = 110; // 原版 WeekLineGrid Height=110
 /** B1：缩放窗口最小跨度（天数索引），小于 1 天无法定位。 */
 const MIN_SPAN = 1;
 

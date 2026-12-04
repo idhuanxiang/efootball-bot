@@ -42,6 +42,8 @@ export interface BotStatus {
   division?: number;
   rating?: number;
   warnings?: string[];
+  /** 本次会话启动时刻（Unix 毫秒，仅运行中才有；前端据此算运行时长）。 */
+  started_at_ms?: number | null;
 }
 
 export interface DayStatPoint {

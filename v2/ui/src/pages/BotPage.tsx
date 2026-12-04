@@ -26,6 +26,7 @@ import {
 } from "../components/ui";
 import { TextInputModal } from "../components/Modal";
 import { formatLastAction } from "../actionLabels";
+import { ModuleIcon } from "../components/ModuleIcon";
 import { PreMatch } from "../components/PreMatch";
 import { PreviewPanel } from "../components/PreviewPanel";
 import {
@@ -97,65 +98,6 @@ const LEFT_ITEMS: { id: LeftId; name: string; icon: string }[] = [
   { id: "intlladder", name: "AI 天梯联赛", icon: "trend" },
   { id: "stud", name: "种马培训", icon: "user" },
 ];
-
-/** 左栏小图标（描边线稿，与原版图标一一对应）。 */
-function ModuleIcon({ icon }: { icon: string }) {
-  const common = {
-    width: 18,
-    height: 18,
-    viewBox: "0 0 24 24",
-    fill: "none",
-    stroke: "currentColor",
-    strokeWidth: 1.8,
-    strokeLinecap: "round" as const,
-    strokeLinejoin: "round" as const,
-    "aria-hidden": true,
-  };
-  switch (icon) {
-    case "sliders":
-      return (
-        <svg {...common}>
-          <line x1="4" y1="6" x2="20" y2="6" />
-          <circle cx="9" cy="6" r="2.2" />
-          <line x1="4" y1="12" x2="20" y2="12" />
-          <circle cx="15" cy="12" r="2.2" />
-          <line x1="4" y1="18" x2="20" y2="18" />
-          <circle cx="7" cy="18" r="2.2" />
-        </svg>
-      );
-    case "trophy":
-      return (
-        <svg {...common}>
-          <path d="M8 4h8v5a4 4 0 0 1-8 0V4z" />
-          <path d="M8 5H5a3 3 0 0 0 3 4M16 5h3a3 3 0 0 1-3 4" />
-          <path d="M12 13v4M8 20h8M10 17h4" />
-        </svg>
-      );
-    case "calendar":
-      return (
-        <svg {...common}>
-          <rect x="3" y="5" width="18" height="16" rx="2" />
-          <line x1="3" y1="10" x2="21" y2="10" />
-          <line x1="8" y1="3" x2="8" y2="7" />
-          <line x1="16" y1="3" x2="16" y2="7" />
-        </svg>
-      );
-    case "trend":
-      return (
-        <svg {...common}>
-          <polyline points="3 17 9 11 13 15 21 7" />
-          <polyline points="15 7 21 7 21 13" />
-        </svg>
-      );
-    default:
-      return (
-        <svg {...common}>
-          <circle cx="12" cy="8" r="3.5" />
-          <path d="M5 20a7 7 0 0 1 14 0" />
-        </svg>
-      );
-  }
-}
 
 const MODULE_META: Record<
   string,
@@ -382,7 +324,7 @@ export default function BotPage({
   const [previewOn, setPreviewOn] = useState(false);
   // 状态来自共享 BotStatusProvider（全应用唯一的 1s 轮询），本页
   // 不再自己轮询 bot_status；动作返回的状态经 updateStatus 并入共享态。
-  const { status, error: statusError, updateStatus } = useBotStatus();
+  const { status, error: statusError, updateStatus, markTransition } = useBotStatus();
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [switching, setSwitching] = useState(false);
@@ -551,7 +493,10 @@ export default function BotPage({
   const requestStart = () => {
     if (!selectedModule) return;
     if (firstTime) setShowConfirm(true);
-    else void run("start", () => botStart(selectedModule.id), "启动");
+    else {
+      markTransition("starting");
+      void run("start", () => botStart(selectedModule.id), "启动");
+    }
   };
 
   const confirmStart = () => {
@@ -563,6 +508,7 @@ export default function BotPage({
       /* 本地记忆写失败不影响本次启动 */
     }
     if (selectedModule) {
+      markTransition("starting");
       void run("start", () => botStart(selectedModule.id), "启动");
     }
   };

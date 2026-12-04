@@ -309,6 +309,10 @@ function Shell() {
   /** 旧设置分组名 → 工具页位置（底部状态栏作息胶囊、旧深链共用）。 */
   const goSettings = (section?: string) => {
     switch (section) {
+      case "防检测":
+      case "重要设定":
+        goTools("settings", { settingsTab: "anti" });
+        break;
       case "开发者":
       case "影子模式":
         goTools("developer");

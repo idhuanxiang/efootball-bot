@@ -19,7 +19,7 @@ import { syncOverlayWithBot } from "../overlayAuto";
  *（全应用唯一的 1s bot_status 轮询），本组件不再自己轮询。
  */
 export function RunBar() {
-  const { status, updateStatus } = useBotStatus();
+  const { status, updateStatus, transition, markTransition } = useBotStatus();
   const [modules, setModules] = useState<BotModule[]>([]);
   const [menuOpen, setMenuOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -37,6 +37,14 @@ export function RunBar() {
     }
     prevActiveRef.current = active;
   }, [status]);
+
+  // 运行时长本地 1s 滴答（后端 started_at_ms 变化时共享态已比对，不多轮询）。
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!status?.running) return;
+    const t = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, [status?.running]);
 
   useEffect(() => {
     void listModules()
@@ -57,7 +65,40 @@ export function RunBar() {
     return () => document.removeEventListener("mousedown", onDoc);
   }, [menuOpen]);
 
-  if (!status || (!status.running && !status.paused)) return null;
+  // D3：启动/停止过渡期也不消失（原版 RunBar 在启动中/停止中仍可见，
+  // 状态点琥珀 + “启动中…/停止中…”）；过渡态来自共享 provider。
+  if (
+    !status ||
+    (!status.running && !status.paused && !transition)
+  )
+    return null;
+
+  // 原版 RunStateViewModel.StateText / DotKey：启动中/停止中/已暂停琥珀，
+  // 运行中绿；模式名最宽 112px 截断；运行时长 hh:mm:ss 等宽数字。
+  const stateLabel =
+    transition === "starting"
+      ? "启动中…"
+      : transition === "stopping"
+        ? "停止中…"
+        : status.paused
+          ? "已暂停"
+          : "运行中";
+  const stateColor =
+    transition || status.paused ? "var(--warn)" : "var(--toggle)";
+  const elapsedMs =
+    status.running && status.started_at_ms
+      ? Math.max(0, now - status.started_at_ms)
+      : null;
+  const elapsedText =
+    elapsedMs === null
+      ? null
+      : (() => {
+          const sec = Math.floor(elapsedMs / 1000);
+          const h = String(Math.floor(sec / 3600)).padStart(2, "0");
+          const m = String(Math.floor((sec % 3600) / 60)).padStart(2, "0");
+          const ss = String(sec % 60).padStart(2, "0");
+          return `${h}:${m}:${ss}`;
+        })();
 
   const activeName =
     modules.find((m) => m.id === status.active_scenario)?.display_name ??
@@ -86,20 +127,42 @@ export function RunBar() {
       aria-label="全局运行条"
     >
       <span
-        className="flex items-center gap-2 text-sm font-semibold"
-        style={{ color: status.paused ? "var(--accent-glow)" : "var(--toggle)" }}
+        className="flex shrink-0 items-center gap-2 text-sm font-semibold"
+        style={{ color: stateColor }}
       >
         <span
           className="block h-2 w-2 rounded-full"
-          style={{
-            background: status.paused ? "var(--accent-glow)" : "var(--toggle)",
-          }}
+          style={{ background: stateColor }}
         />
-        {status.paused ? "已暂停" : "运行中"} · {activeName}
+        {stateLabel}
       </span>
-      <span className="text-sm" style={{ color: "var(--text-secondary)" }}>
+      <span
+        className="block h-3 w-px shrink-0"
+        style={{ background: "var(--border)" }}
+        aria-hidden="true"
+      />
+      <span
+        className="max-w-[112px] shrink-0 truncate text-sm"
+        style={{ color: "var(--text-secondary)" }}
+        title={activeName}
+      >
+        {activeName}
+      </span>
+      <span
+        className="shrink-0 text-sm tabular-nums"
+        style={{ color: "var(--text-muted)" }}
+      >
         {status.matches_done} 场 · 关键 {status.key_matches} 场
       </span>
+      {elapsedText ? (
+        <span
+          className="shrink-0 text-sm tabular-nums"
+          style={{ color: "var(--text-muted)" }}
+          title="本次运行时长"
+        >
+          {elapsedText}
+        </span>
+      ) : null}
       {status.last_action ? (
         <span
           className="min-w-0 flex-1 truncate text-xs"
@@ -222,7 +285,10 @@ export function RunBar() {
           aria-label="停止挂机"
           title="停止挂机"
           disabled={busy}
-          onClick={() => void run(botStop, "停止")}
+          onClick={() => {
+            markTransition("stopping");
+            void run(botStop, "停止");
+          }}
         >
           <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
             <rect x="2" y="2" width="8" height="8" rx="1.5" fill="currentColor" />

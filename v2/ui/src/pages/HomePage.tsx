@@ -29,6 +29,7 @@ import {
 } from "../components/ui";
 import { WeekChart, formatDur } from "../components/WeekChart";
 import { formatLastAction } from "../actionLabels";
+import { ModuleIcon } from "../components/ModuleIcon";
 
 function finiteNum(v: unknown): number {
   return typeof v === "number" && Number.isFinite(v) ? v : 0;
@@ -155,7 +156,8 @@ export default function HomePage({
   // 状态来自共享 BotStatusProvider（全应用唯一的 1s 轮询），本页
   // 不再自己轮询 bot_status；“继续上次”的启动结果经 updateStatus
   // 并入共享态。
-  const { status: bot, error: botError, updateStatus } = useBotStatus();
+  const { status: bot, error: botError, updateStatus, transition, markTransition } =
+    useBotStatus();
   const [ready, setReady] = useState<Readiness | null>(null);
   const [readyError, setReadyError] = useState<string | null>(null);
   const [readyBusy, setReadyBusy] = useState(false);
@@ -269,13 +271,17 @@ export default function HomePage({
     "";
 
   const onContinue = async () => {
-    if (!stats?.last_mode) return;
+    // 原版 BtnHomeContinue_Click：无上次记录时默认我的联赛，且按钮始终可用。
+    const target = stats?.last_mode ?? "intl";
+    const targetName =
+      modules.find((m) => m.id === target)?.display_name ?? "我的联赛";
     setActionBusy(true);
     setActionMsg(null);
     try {
-      const s = await botStart(stats.last_mode);
+      markTransition("starting");
+      const s = await botStart(target);
       updateStatus(s);
-      setActionMsg(`已继续「${lastModeName}」`);
+      setActionMsg(`已继续「${targetName}」`);
     } catch (err) {
       setActionMsg(friendlyInvokeError(err));
     } finally {
@@ -306,20 +312,74 @@ export default function HomePage({
     }
   };
 
-  const botLabel = bot
-    ? bot.paused
-      ? "已暂停"
-      : bot.running
-        ? "运行中"
-        : "就绪"
-    : "就绪";
-  const botSub = bot
-    ? `挂机状态：${bot.paused ? "已暂停" : bot.running ? "运行中" : "待机中"}`
-    : "挂机状态：待机中";
+  // 原版 RunStateViewModel.StateText：停止中…/启动中…/已暂停/运行中/就绪；
+  // 暂停·启动中·停止中琥珀，运行中绿，其余默认色；副标题带当前模式名。
+  const botLabel =
+    transition === "starting"
+      ? "启动中…"
+      : transition === "stopping"
+        ? "停止中…"
+        : bot?.paused
+          ? "已暂停"
+          : bot?.running
+            ? "运行中"
+            : "就绪";
+  const botColor =
+    transition || bot?.paused
+      ? "var(--warn)"
+      : bot?.running
+        ? "var(--toggle)"
+        : "var(--text-primary)";
+  const activeModeName =
+    modules.find((m) => m.id === bot?.active_scenario)?.display_name ??
+    bot?.active_scenario ??
+    "";
+  const botVisible = Boolean(bot?.running || bot?.paused || transition);
+  const botSub = botVisible
+    ? `挂机状态 · ${activeModeName || "—"}`
+    : "挂机状态 · 待机中";
 
-  const moduleRows: { id: string; name: string; desc: string }[] = [
-    { id: "intl", name: "我的联赛", desc: "核对难度 → 开赛 → 满级自动换人" },
-    { id: "intlweekly", name: "周活动", desc: "按活动地图推进，刷满自动换活动" },
+  // 原版卡 2：全部就绪绿；捕获/OCR 缺失（硬故障）红；其余缺失琥珀；
+  // 副标题按优先级点名第一项缺失：捕获不可用 > OCR 不可用 > 缺手柄驱动 > 未找到游戏。
+  const envHard = ready ? !ready.capture_ok || !ready.ocr_ok : false;
+  const envColor = !ready
+    ? "var(--text-primary)"
+    : readyAllOk
+      ? "var(--toggle)"
+      : envHard
+        ? "var(--danger)"
+        : "var(--warn)";
+  const envSub = !ready
+    ? "环境状态 · 检测中…"
+    : readyAllOk
+      ? "环境状态 · 全部就绪"
+      : !ready.capture_ok
+        ? "环境状态 · 捕获不可用"
+        : !ready.ocr_ok
+          ? "环境状态 · OCR 不可用"
+          : !ready.pad_ok
+            ? "环境状态 · 缺手柄驱动"
+            : "环境状态 · 未找到游戏";
+  // 就绪横幅文案（原版 HomeViewModel.Readiness() 口径）：缺项逐条列出。
+  const readyProblems = ready
+    ? [
+        !ready.capture_ok ? "后台捕获不可用" : "",
+        !ready.ocr_ok ? "OCR 不可用" : "",
+        !ready.pad_ok ? "缺手柄驱动" : "",
+        !ready.game_found ? "未找到 eFootball 窗口，请先启动游戏" : "",
+      ].filter(Boolean)
+    : [];
+  const readyMessage = !ready
+    ? "正在检测环境…"
+    : readyAllOk
+      ? "环境就绪，可以开始挂机。"
+      : readyProblems.join(" · ");
+
+  const moduleRows: { id: string; name: string; desc: string; icon: string }[] = [
+    { id: "intl", name: "我的联赛", desc: "核对难度 → 开赛 → 满级自动换人", icon: "trophy" },
+    { id: "intlweekly", name: "周活动", desc: "按活动地图推进，刷满自动换活动", icon: "calendar" },
+    { id: "intlladder", name: "AI 天梯联赛", desc: "组别循环冲级，可设达到组别停止", icon: "trend" },
+    { id: "stud", name: "种马培训", desc: "批量买入 0GP 种马或筛人练技巧", icon: "user" },
   ];
 
   return (
@@ -370,38 +430,58 @@ export default function HomePage({
         </p>
       </div>
 
-      {/* 一行 4 张统计卡 */}
-      <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-        <Card>
-          <div className="text-2xl font-bold">{botLabel}</div>
-          <div className="mt-1 text-sm" style={{ color: "var(--text-secondary)" }}>
+      {/* 一行 4 张统计卡：同一行 grid 等高（items-stretch）；数值固定行高、
+          副标题单行截断——副标题再长也不撑高单张（原版 DashLabel 同款截断）。 */}
+      <div className="grid grid-cols-2 items-stretch gap-4 lg:grid-cols-4">
+        <Card className="min-w-0">
+          <div
+            className="truncate text-2xl font-bold leading-8"
+            style={{ color: botColor }}
+          >
+            {botLabel}
+          </div>
+          <div
+            className="mt-1 truncate text-sm leading-5"
+            style={{ color: "var(--text-secondary)" }}
+            title={botSub}
+          >
             {botSub}
           </div>
         </Card>
-        <Card>
+        <Card className="min-w-0">
           <div
-            className="text-2xl font-bold"
-            style={{ color: readyAllOk ? "var(--toggle)" : "var(--text-primary)" }}
+            className="truncate text-2xl font-bold leading-8"
+            style={{ color: envColor }}
           >
             {ready ? `${readyOk}/4` : "—/4"}
           </div>
-          <div className="mt-1 text-sm" style={{ color: "var(--text-secondary)" }}>
-            {ready
-              ? `环境状态：${readyAllOk ? "全部就绪" : `就绪 ${readyOk}/4`}`
-              : "环境状态：检测中…"}
+          <div
+            className="mt-1 truncate text-sm leading-5"
+            style={{ color: "var(--text-secondary)" }}
+            title={envSub}
+          >
+            {envSub}
           </div>
         </Card>
-        <Card>
-          <div className="text-2xl font-bold">{today ? today.matches : "—"}</div>
-          <div className="mt-1 text-sm" style={{ color: "var(--text-secondary)" }}>
+        <Card className="min-w-0">
+          <div className="truncate text-2xl font-bold leading-8">
+            {today ? today.matches : "—"}
+          </div>
+          <div
+            className="mt-1 truncate text-sm leading-5"
+            style={{ color: "var(--text-secondary)" }}
+          >
             今日完成场次
           </div>
         </Card>
-        <Card>
-          <div className="text-2xl font-bold">
+        <Card className="min-w-0">
+          <div className="truncate text-2xl font-bold leading-8">
             {today ? formatDur(today.minutes) : "—"}
           </div>
-          <div className="mt-1 text-sm" style={{ color: "var(--text-secondary)" }}>
+          <div
+            className="mt-1 truncate text-sm leading-5"
+            style={{ color: "var(--text-secondary)" }}
+          >
             运行时间
           </div>
         </Card>
@@ -428,25 +508,28 @@ export default function HomePage({
         </p>
       ) : null}
 
-      {/* 左右两列 */}
-      <div className="grid items-start gap-4 lg:grid-cols-2">
-        <div className="flex min-w-0 flex-col gap-4">
+      {/* 2×2 统一网格：4 张卡直接做 grid 子项，同行等高、底边对齐
+          （原版 MainWindow.xaml 同款：行高共享，左右上下严丝合缝齐平；
+          最近事件卡 max-height 与模块卡绑定，超出的事件行内滚动）。 */}
+      <div className="grid items-stretch gap-4 lg:grid-cols-2">
           {/* 快速开始 */}
-          <Card>
+          <Card className="min-w-0 lg:col-start-1 lg:row-start-1">
             <SectionTitle>快速开始</SectionTitle>
             <Muted>
-              {stats?.last_mode ? `上次：${lastModeName}` : "暂无记录，先选一个模块开始"}
+              {stats?.last_mode
+                ? `上次：${lastModeName}`
+                : "暂无记录，默认从我的联赛开始"}
             </Muted>
             <div className="mt-3 flex flex-wrap items-center gap-2">
               <AccentButton
-                disabled={actionBusy || !stats?.last_mode}
+                disabled={actionBusy}
                 onClick={() => void onContinue()}
               >
                 {actionBusy
                   ? "执行中…"
                   : stats?.last_mode
                     ? `▶ 开始：${lastModeName}`
-                    : "▶ 开始"}
+                    : "▶ 开始：我的联赛"}
               </AccentButton>
               <select
                 value={switchModule}
@@ -506,8 +589,8 @@ export default function HomePage({
             </div>
           </Card>
 
-          {/* 我的联赛 / 周活动入口 */}
-          <Card>
+          {/* 模块入口：我的联赛 / 周活动 / AI 天梯联赛 / 种马培训 */}
+          <Card className="min-w-0 lg:col-start-1 lg:row-start-2">
             <div className="flex flex-col">
               {moduleRows.map((m) => (
                 <button
@@ -518,13 +601,14 @@ export default function HomePage({
                   style={{ borderColor: "var(--border)" }}
                 >
                   <span
-                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-sm font-bold"
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
                     style={{
-                      background: "var(--side-left)",
+                      background: "var(--card)",
                       border: "1px solid var(--border)",
+                      color: "var(--accent-glow)",
                     }}
                   >
-                    {m.id === "intl" ? "冠" : "历"}
+                    <ModuleIcon icon={m.icon} size={16} />
                   </span>
                   <span className="min-w-0 flex-1">
                     <span className="block text-sm font-semibold">{m.name}</span>
@@ -535,16 +619,26 @@ export default function HomePage({
                       {m.desc}
                     </span>
                   </span>
-                  <span style={{ color: "var(--text-muted)" }}>›</span>
+                  <svg
+                    width="12"
+                    height="12"
+                    viewBox="0 0 12 12"
+                    fill="none"
+                    stroke="var(--text-muted)"
+                    strokeWidth="1.6"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M4.5 2.5 L8.5 6 L4.5 9.5" />
+                  </svg>
                 </button>
               ))}
             </div>
           </Card>
-        </div>
 
-        <div className="flex min-w-0 flex-col gap-4">
           {/* 就绪检查 */}
-          <Card>
+          <Card className="min-w-0 lg:col-start-2 lg:row-start-1">
             <SectionTitle>就绪检查</SectionTitle>
             {ready ? (
               <div className="mt-3 flex flex-wrap gap-3">
@@ -553,7 +647,12 @@ export default function HomePage({
                     <span
                       className="block h-2 w-2 rounded-full"
                       style={{
-                        background: d.ok ? "var(--toggle)" : "var(--danger)",
+                        // 原版 RefreshHomeReadiness：游戏未找到灰点，其余缺失红点。
+                        background: d.ok
+                          ? "var(--toggle)"
+                          : d.label === "游戏窗口"
+                            ? "var(--text-muted)"
+                            : "var(--danger)",
                       }}
                     />
                     {d.label}
@@ -569,16 +668,12 @@ export default function HomePage({
                 background: readyAllOk
                   ? "color-mix(in srgb, var(--toggle) 14%, transparent)"
                   : "var(--side-left)",
-                border: `1px solid ${readyAllOk ? "var(--toggle)" : "var(--border)"}`,
+                // 原版横幅边框：全部就绪绿、硬故障（捕获/OCR）红、其余琥珀。
+                border: `1px solid ${readyAllOk ? "var(--toggle)" : envHard ? "var(--danger)" : "var(--warn)"}`,
                 color: "var(--text-primary)",
               }}
             >
-              {readyError ??
-                (ready
-                  ? readyAllOk
-                    ? "环境就绪，可以开始挂机。"
-                    : `就绪 ${readyOk}/4${ready.game_found ? "" : "：未找到游戏窗口"}。`
-                  : "正在检测环境…")}
+              {readyError ?? readyMessage}
             </div>
             {ready?.note ? (
               <p className="mt-2 text-xs" style={{ color: "var(--text-muted)" }}>
@@ -601,12 +696,12 @@ export default function HomePage({
           </Card>
 
           {/* 最近事件 */}
-          <Card>
+          <Card className="min-w-0 lg:col-start-2 lg:row-start-2">
             <SectionTitle>最近事件</SectionTitle>
             {recentRows.length === 0 ? (
               <Muted>暂无事件</Muted>
             ) : (
-              <div className="mt-3 flex flex-col gap-1.5">
+              <div className="mt-3 flex max-h-[208px] flex-col gap-1.5 overflow-y-auto pr-1">
                 {recentRows.map((e) => (
                   <div
                     key={e.key}
@@ -633,7 +728,6 @@ export default function HomePage({
               </div>
             )}
           </Card>
-        </div>
       </div>
     </PageContainer>
   );

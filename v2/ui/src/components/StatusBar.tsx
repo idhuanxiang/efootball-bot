@@ -3,8 +3,13 @@ import { friendlyInvokeError, getReadiness } from "../api";
 import type { Readiness } from "../api";
 
 /**
- * A7 底部状态栏：环境四点（手柄驱动 / 后台捕获 / OCR / 游戏窗口）
- * + 作息调度胶囊（点进设置）+ 版本芯片（点进更新页）。
+ * 底部状态栏（按 C# 原版 StatusBarControl.xaml 布置）：
+ * 通栏 28px 细条、单行不换行、左右 16px 内边距；
+ * 左侧 4 个状态点（手柄驱动 / 后台捕获 / OCR / 游戏窗口），点色按原版：
+ * 手柄缺失 = 琥珀（开始挂机时自动安装，黄灯而非红灯），
+ * 捕获/OCR 缺失 = 红，游戏未找到 = 灰，标签随之改为“游戏窗口（未找到）”；
+ * 右侧作息调度胶囊（5.5px 点 + “作息调度” + 分隔线 + 未启用/已开启）
+ * 与版本胶囊；运行态不进底栏，延迟/最小化提示也不占底栏。
  * 环境区点击 = 重新检测；数据走 get_readiness，3 秒轮询 +
  * 切回窗口时立即补刷（还原游戏窗口后不等下一轮 tick）。
  * 未改成 1 秒：后端每次检测都要枚举窗口并实测建捕获器
@@ -61,20 +66,42 @@ export function StatusBar({
     };
   }, [load]);
 
-  const dots: { label: string; ok: boolean }[] = ready
+  // 原版点色：手柄缺失琥珀、捕获/OCR 缺失红、游戏未找到灰。
+  const dots: { label: string; color: string }[] = ready
     ? [
-        { label: "手柄驱动", ok: ready.pad_ok },
-        { label: "后台捕获", ok: ready.capture_ok },
-        { label: "OCR", ok: ready.ocr_ok },
-        { label: "游戏窗口", ok: ready.game_found },
+        {
+          label: "手柄驱动",
+          color: ready.pad_ok ? "var(--toggle)" : "var(--warn)",
+        },
+        {
+          label: "后台捕获",
+          color: ready.capture_ok ? "var(--toggle)" : "var(--danger)",
+        },
+        {
+          label: "OCR",
+          color: ready.ocr_ok ? "var(--toggle)" : "var(--danger)",
+        },
+        {
+          label: ready.game_found ? "游戏窗口" : "游戏窗口（未找到）",
+          color: ready.game_found ? "var(--toggle)" : "var(--text-muted)",
+        },
       ]
     : [];
 
-  const okCount = dots.filter((d) => d.ok).length;
+  // schedule_summary 后端口径：启用时“作息调度已启用：09:00–23:30，每日上限 6 小时”，
+  // 未启用时“作息调度未启用”。胶囊只显示 未启用/已开启，窗口写进 Tooltip。
+  const scheduleOn = ready
+    ? !ready.schedule_summary.startsWith("作息调度未启用")
+    : false;
+  const scheduleTip = ready
+    ? scheduleOn
+      ? `${ready.schedule_summary}（点击进入设置）`
+      : "作息调度未启用，点击进入设置"
+    : "作息调度，点击进入设置";
 
   return (
     <footer
-      className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 px-4 py-2 text-xs"
+      className="flex h-7 shrink-0 flex-nowrap items-center overflow-hidden px-4 text-[11px]"
       style={{
         background: "var(--side-left)",
         borderTop: "1px solid var(--border)",
@@ -88,7 +115,7 @@ export function StatusBar({
           void load().finally(() => setRefreshing(false));
         }}
         title="点击重新检测环境"
-        className="flex items-center gap-2 rounded-lg px-1 py-0.5 outline-none"
+        className="flex min-w-0 items-center whitespace-nowrap rounded-lg px-1 py-0.5 outline-none"
       >
         {error ? (
           <span style={{ color: "var(--danger)" }}>
@@ -96,54 +123,64 @@ export function StatusBar({
           </span>
         ) : ready ? (
           <>
-            <span style={{ color: "var(--text-muted)" }}>
-              环境 {okCount}/4
-            </span>
-            {dots.map((d) => (
-              <span key={d.label} className="flex items-center gap-1">
+            {dots.map((d, i) => (
+              <span
+                key={d.label}
+                className="flex items-center gap-[5px]"
+                style={{ marginRight: i < dots.length - 1 ? 14 : 0 }}
+              >
                 <span
-                  className="block h-2 w-2 rounded-full"
-                  style={{
-                    background: d.ok ? "var(--toggle)" : "var(--danger)",
-                  }}
+                  className="block h-1.5 w-1.5 shrink-0 rounded-full"
+                  style={{ background: d.color }}
                 />
-                {d.label}
+                <span style={{ color: "var(--text-muted)" }}>{d.label}</span>
               </span>
             ))}
-            {refreshing ? <span>检测中…</span> : null}
+            {refreshing ? <span className="ml-2">检测中…</span> : null}
           </>
         ) : (
           <span>环境检测中…</span>
         )}
       </button>
+      <span className="min-w-0 flex-1" />
       <button
         type="button"
-        onClick={() => onGoSettings("重要设定")}
-        title="点击进入设置 · 作息调度"
-        className="rounded-full px-2.5 py-1 outline-none"
+        onClick={() => onGoSettings("防检测")}
+        title={scheduleTip}
+        className="mr-2 flex h-5 shrink-0 items-center whitespace-nowrap rounded-full px-2 outline-none"
         style={{
           background: "var(--card)",
           border: "1px solid var(--border)",
         }}
       >
-        {ready?.schedule_summary ? `作息：${ready.schedule_summary}` : "作息调度"}
+        <span
+          className="block h-[5.5px] w-[5.5px] shrink-0 rounded-full"
+          style={{
+            background: scheduleOn ? "var(--toggle)" : "var(--text-muted)",
+            marginRight: 5,
+          }}
+        />
+        <span style={{ color: "var(--text-secondary)" }}>作息调度</span>
+        <span
+          className="block h-[9px] w-px shrink-0"
+          style={{ background: "var(--border)", margin: "0 6px 0 5px" }}
+        />
+        <span className="font-semibold" style={{ color: "var(--text-muted)" }}>
+          {scheduleOn ? "已开启" : "未启用"}
+        </span>
       </button>
-      <span className="min-w-0 flex-1" />
-      {ready?.note ? (
-        <span style={{ color: "var(--text-muted)" }}>{ready.note}</span>
-      ) : null}
       <button
         type="button"
         onClick={onGoUpdate}
-        title="点击进入更新页"
-        className="rounded-full px-2.5 py-1 font-medium outline-none"
+        title="点击进入版本更新页面"
+        className="flex h-5 shrink-0 items-center whitespace-nowrap rounded-full px-2 font-semibold outline-none"
         style={{
           background: "var(--card)",
           border: "1px solid var(--border)",
           color: "var(--text-primary)",
         }}
       >
-        v2.0.0
+        V2.0.0
       </button>
     </footer>
   );

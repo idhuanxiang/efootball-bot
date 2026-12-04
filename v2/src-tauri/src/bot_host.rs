@@ -344,6 +344,8 @@ pub struct BotStatus {
     pub rating: i32,
     /// 警告列表（如 HDR 开启/独显检测，启动时由 DXGI 检测写回）。
     pub warnings: Vec<String>,
+    /// 本次会话启动时刻（Unix 毫秒，仅运行中才有；前端据此算运行时长 hh:mm:ss）。
+    pub started_at_ms: Option<i64>,
 }
 
 /// G20：`set_config` 的回执（契约 1 `apply_hot_config` 的结果）。
@@ -405,6 +407,13 @@ fn status_snapshot(state: &Arc<Mutex<HostState>>) -> BotStatus {
         division: st.division,
         rating: st.rating,
         warnings: st.warnings.clone(),
+        started_at_ms: if st.running {
+            st.session_start
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+        } else {
+            None
+        },
     }
 }
 
