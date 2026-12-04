@@ -75,7 +75,11 @@ const TICK_INTERVAL: Duration = Duration::from_millis(200);
 
 /// `bot_stop` 等后台线程退出的最长等待；超时则放弃 join，但停机标记已落，
 /// 线程靠停止标志自行退出，句柄留待下次 `bot_start` 时回收。
-const STOP_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// 5s 的依据（P1-5 实测）：一拍合法耗时 = 取帧 ≤200ms + OCR 约 771ms
+///（真机实测）+ YOLO 检测 + 按键保持 ≈ 1.3–2s，2s 余量为零，CPU 争抢下
+/// 一拍就能越线；重启编排已改为可打断（见 `do_restart_game`），join 不用
+/// 再为它兜底，5s 盖住一拍最坏情况即可。
+const STOP_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 星期简称（`CalDate` 的 unix 天数 0 = 1970-01-01 周四）。
 const WEEKDAY_LABELS: [&str; 7] = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
@@ -412,6 +416,14 @@ fn pause_inner(engine: &Arc<Mutex<Option<BotEngine>>>, state: &Arc<Mutex<HostSta
         // 这里必须同步置 `st.paused`，否则前端轮询的状态永远显示未暂停。
         let mut st = lock(state);
         st.paused = true;
+        // N17/C20：GUI/LAN 暂停也要同步热键状态机，否则下一次 Ctrl+T
+        // 会按“运行中”折算成 Pause 而不是 Stop（与引擎侧 `set_paused`
+        // 内的同步同理；热键路径本身由 `poll_outcome` 推进，这里重复
+        // 同步是幂等的）。
+        #[cfg(target_os = "windows")]
+        if let Some(hk) = st.hotkey.as_mut() {
+            hk.sync_paused(true);
+        }
         let session = st.active_scenario.clone();
         st.push_log_full(
             "info",
@@ -441,6 +453,12 @@ fn resume_inner(
         // 合入修正：同 `pause_inner`，缓存 `paused` 必须同步回落。
         let mut st = lock(state);
         st.paused = false;
+        // N17/C20：同 `pause_inner`，恢复时把热键状态机同步回运行中，
+        // 否则下一次 Ctrl+T 会直接 Stop 而非 Pause。
+        #[cfg(target_os = "windows")]
+        if let Some(hk) = st.hotkey.as_mut() {
+            hk.sync_paused(false);
+        }
         let session = st.active_scenario.clone();
         st.push_log_full(
             "info",
@@ -487,6 +505,13 @@ fn stop_inner(
     let handle = {
         let mut st = lock(state);
         st.stop.store(true, Ordering::Relaxed);
+        // 热键随停机注销：实例 drop 即反注册并停泵线程（见 `register_hotkey`）；
+        // `hotkey_available` 同步回落，否则面板会谎称热键可用。
+        #[cfg(target_os = "windows")]
+        {
+            st.hotkey.take();
+            st.hotkey_available = false;
+        }
         st.worker.take()
     };
     if let Some(handle) = handle {
@@ -504,7 +529,13 @@ fn stop_inner(
         } else {
             let mut st = lock(state);
             st.worker = Some(handle);
-            st.push_log("warn", "后台线程 2 秒内未退出，已标记停止，线程将自行退出");
+            st.push_log(
+                "warn",
+                format!(
+                    "后台线程 {} 秒内未退出，已标记停止，线程将自行退出",
+                    STOP_JOIN_TIMEOUT.as_secs()
+                ),
+            );
         }
     }
     {
@@ -829,6 +860,12 @@ pub(crate) struct HostState {
     starting: bool,
     /// N17：全局热键是否已注册成功（`GlobalHotkey::register` 的结果）。
     hotkey_available: bool,
+    /// N17：全局热键实例（仅 Windows）。钩子随实例存活——注册完就丢弃
+    /// 实例会立刻反注册（P1-6 根因），所以必须留在这里随会话存活，
+    /// 由 worker 循环每拍 `poll_hotkey` 消费；停机/会话结束时取走即注销。
+    /// Linux 上无钩子实现，字段不存在。
+    #[cfg(target_os = "windows")]
+    hotkey: Option<v2_input::hotkey::GlobalHotkey>,
     /// G31：本次挂机会话的开始时刻（`start_inner` 置起；终态行算运行时长用）。
     session_start: Option<SystemTime>,
     /// G31：本次会话的终态行是否已写（`finish_worker` / `Drop` 二者只写一次；
@@ -864,6 +901,8 @@ impl Default for HostState {
             rating: 0,
             starting: false,
             hotkey_available: false,
+            #[cfg(target_os = "windows")]
+            hotkey: None,
             session_start: None,
             session_terminal_written: false,
             warnings: Vec::new(),
@@ -1067,6 +1106,20 @@ impl BotHost {
             log_retention,
         );
         let mut state = HostState::default();
+        // 应用会话起始行（启动零日志的缺口）：G31 的“会话开始”行只在用户
+        // 点“启动挂机”时写；只打开应用、不启动挂机时文件里原来只有会话头、
+        // 零条目，无法证明日志系统在工作。应用启动时写一行，不刷屏；
+        // 随后 fsync（会话锚点不能丢）。行文刻意不含 `SESSION_START_MARKER`
+        //（`=== 会话开始` 是挂机会话的标记），不干扰“上次会话未正常结束”检测。
+        state.push_log(
+            "info",
+            format!(
+                "应用启动：版本 {} · pid {}",
+                env!("CARGO_PKG_VERSION"),
+                std::process::id()
+            ),
+        );
+        file_log::sync();
         // 上次会话未正常结束（进程被杀/崩溃/断电）：写一行 warn，同时进内存环
         //（前端启动后第一眼就能看到）与文件（本次新段首行），不要只躺在文件里。
         if let Some(ab) = file_log::detect_abnormal_exit(
@@ -1320,10 +1373,10 @@ impl BotHost {
         let stats_store =
             DailyStatsStore::new(&stats_path).with_utc_offset(local_utc_offset_secs());
         engine.set_daily_stats_store(stats_store);
-        // N17：热键注册。Windows 上调 `GlobalHotkey::register`；
-        // M1 只落了 API 形态，钩子未装，合法配置也会返回 `HotkeyNotReady`——
-        // 记一条 Warn 日志明示“Ctrl+T 不可用，请用界面按钮暂停/停止”，
-        // 不要静默运行；`hotkey_available` 保持 false 供前端显示提示芯片。
+        // N17：热键注册。Windows 上调 `GlobalHotkey::register`
+        //（WH_KEYBOARD_LL + 消息泵线程）；实例留在 `state.hotkey` 里随
+        // 会话存活，worker 循环每拍 `poll_hotkey` 消费；失败记 Warn 日志
+        // 并 `hotkey_available=false` 供前端显示提示芯片。
         // Linux 上没有全局热键钩子，同样 false。
         let hotkey_available = self.register_hotkey(&engine);
         // G35：HDR/独显检测（Windows DXGI，一次；检测不到保持空数组并注明）。
@@ -1445,31 +1498,74 @@ impl BotHost {
         Ok(self.status())
     }
 
-    /// 注册全局热键（N17）：成功返回 true；失败记 Warn 日志并返回 false。
-    /// Linux 上恒 false（无钩子实现）。
+    /// 注册全局热键（N17）：成功返回 true 并把实例留在 `state.hotkey` 里
+    /// 随会话存活，每拍由 worker 循环 `poll_hotkey` 消费；失败记 Warn
+    /// 日志并返回 false。Linux 上恒 false（无钩子实现）。
+    ///
+    /// P1-6 根因：旧实现 `match GlobalHotkey::register(..) { Ok(_) => true }`
+    /// 把实例当场丢弃——`Drop` 立即反注册并停泵线程，钩子只活了注册调用
+    /// 这一瞬间，`hotkey_available` 纵使为 true，Ctrl+T 也永远触发不了；
+    /// 且全仓没有任何一处调 `poll_outcome`，即便实例留住了按键也没人消费。
     fn register_hotkey(&self, engine: &BotEngine) -> bool {
         #[cfg(target_os = "windows")]
         {
-            use v2_input::hotkey::GlobalHotkey;
+            use v2_input::hotkey::{GlobalHotkey, HotkeyConfig as InputHotkeyConfig};
+            // 旧实例先注销（上次会话结束时 `stop_inner` / `finish_worker`
+            // 已取走，这里再取一次兜底——否则 `hook_shared` 仍被占着，
+            // 注册必报“已有实例”。
+            lock(&self.state).hotkey.take();
             // 注意：`engine.config().hotkey` 是 v2-core 的 `HotkeyConfig`
             //（i32 字段），与 v2-input 的 `HotkeyConfig`（u16/u8 字段）
-            // 是两个同名不同类型，需逐字段转换后才能注册。
+            // 是两个同名不同类型，需转换后才能注册。
             let cfg = engine.config().hotkey.clone();
-            let input_cfg = v2_input::HotkeyConfig {
-                virtual_key: cfg.virtual_key.clamp(0, u16::MAX as i32) as u16,
-                is_mouse: cfg.is_mouse,
-                modifiers: cfg.modifiers.clamp(0, u8::MAX as i32) as u8,
-                enabled: cfg.enabled,
-                resume_virtual_key: cfg.resume_virtual_key.clamp(0, u16::MAX as i32) as u16,
-                resume_is_mouse: cfg.resume_is_mouse,
-                resume_modifiers: cfg.resume_modifiers.clamp(0, u8::MAX as i32) as u8,
-            };
-            match GlobalHotkey::register(input_cfg) {
-                Ok(_) => true,
-                Err(e) => {
+            // 越界值拒绝并回退默认（`from_config_values` 的契约），不用
+            // clamp+as：clamp 会把 0x10054 静默截成 0xFFFF——一个永远
+            // 匹配不到的键码，热键无声失效且无日志。
+            let input_cfg = match InputHotkeyConfig::from_config_values(
+                cfg.virtual_key,
+                cfg.is_mouse,
+                cfg.modifiers,
+                cfg.enabled,
+                cfg.resume_virtual_key,
+                cfg.resume_is_mouse,
+                cfg.resume_modifiers,
+            ) {
+                Some(c) => c,
+                None => {
                     self.log(
                         "warn",
-                        format!("全局热键未注册（{e}），Ctrl+T 不可用，请用界面按钮暂停/停止"),
+                        format!(
+                            "全局热键配置越界（VirtualKey={} Modifiers={}），已回退默认 Ctrl+T",
+                            cfg.virtual_key, cfg.modifiers
+                        ),
+                    );
+                    InputHotkeyConfig::default()
+                }
+            };
+            if !input_cfg.enabled {
+                self.log(
+                    "warn",
+                    "全局热键已关闭（配置 Hotkey.Enabled=false），Ctrl+T 不可用，请用界面按钮暂停/停止",
+                );
+                return false;
+            }
+            match GlobalHotkey::register(input_cfg) {
+                Ok(hk) => {
+                    lock(&self.state).hotkey = Some(hk);
+                    self.log(
+                        "info",
+                        format!("全局热键已注册：{}（暂停/再按停止）", input_cfg.display()),
+                    );
+                    true
+                }
+                Err(_) => {
+                    // `InputError::HotkeyNotReady` 的文案还是 M1 时代的
+                    // “尚未实现”，这里不原样引用；走到这里只剩两种可能：
+                    // 钩子安装失败，或 5s 内泵线程未就绪（已有实例已在
+                    // 上面取走，不会是它）。
+                    self.log(
+                        "warn",
+                        "全局热键注册失败（钩子安装失败或泵线程未就绪），Ctrl+T 不可用，请用界面按钮暂停/停止",
                     );
                     false
                 }
@@ -1486,10 +1582,13 @@ impl BotHost {
         }
     }
 
-    /// 停止：置停止标志 → 最多等 2 秒 join 线程（超时则放弃 join 但标记已停，
-    /// 线程靠停止标志自行退出——N5：`set_stop_flag` 已接线，`execute` 里的
-    /// 长 Wait 切成 ≤50ms 小片检查同一份 flag，置位后最晚 50ms 内中断；
-    /// 2s 仍未退出的线程靠 flag 自行退出，句柄留待下次 `bot_start` 时回收）。
+    /// 停止：置停止标志 → 最多等 `STOP_JOIN_TIMEOUT` join 线程（超时则放弃
+    /// join 但标记已停，线程靠停止标志自行退出——N5：`set_stop_flag` 已接线，
+    /// `execute` 里的长 Wait 切成 ≤50ms 小片检查同一份 flag，置位后最晚
+    /// 50ms 内中断；`run_step` 的感知段（OCR+YOLO）在取帧后/执行前各有
+    /// 一次停标志检查，不会刚置位又花一拍才退出；`do_restart_game` 的
+    /// 等窗 120s 也已改为可打断，join 不用再为重启兜底；超时仍未退出的
+    /// 线程靠 flag 自行退出，句柄留待下次 `bot_start` 时回收）。
     /// 未在跑时直接返回当前状态。另推停机通知 + 结束通知会话 + 取消游戏静音。
     pub fn stop(&self) -> BotStatus {
         let status = stop_inner(&self.engine, &self.state, &self.notify);
@@ -2394,6 +2493,13 @@ fn finish_worker(state: &Arc<Mutex<HostState>>, stop: &Arc<AtomicBool>, reason: 
         return;
     }
     st.running = false;
+    // 热键随会话结束注销（引擎自停/panic 路径不走 `stop_inner`，旧实例
+    // 留在这里会占着 `hook_shared`，挡下一次 `register_hotkey`）。
+    #[cfg(target_os = "windows")]
+    {
+        st.hotkey.take();
+        st.hotkey_available = false;
+    }
     if st.session_start.is_some() && !st.session_terminal_written {
         st.session_terminal_written = true;
         let (level, msg) = session_terminal_line(&st, reason);
@@ -2402,6 +2508,45 @@ fn finish_worker(state: &Arc<Mutex<HostState>>, stop: &Arc<AtomicBool>, reason: 
         file_log::sync();
         // 会话结束时轻量清理：只删超期文件（不数文件数）。
         file_log::cleanup_expired();
+    }
+}
+
+/// 每拍轮询一次全局热键（仅 Windows；Linux 上无钩子）。
+/// 钩子回调只把动作发进 channel，这里消费并按 `HotkeyState` 折算语义；
+/// 未注册 / 无待处理动作时返回 `None`。每拍最多消费一个动作（连按
+/// 两下暂停+停止会分两拍执行，天然防抖）。
+#[cfg(target_os = "windows")]
+fn poll_hotkey(state: &Arc<Mutex<HostState>>) -> Option<v2_input::hotkey::HotkeyOutcome> {
+    lock(state).hotkey.as_mut()?.poll_outcome()
+}
+
+/// 执行一次热键动作（worker 循环顶调用）。`Pause` / `Resume` 走与 GUI
+/// 按钮同口径的 `pause_inner` / `resume_inner`（含引擎 `HotkeyState`
+/// 同步）；`Stop` 只置 worker 的 stop 标志，循环顶随即以 `UserStop`
+/// 退出——终态原因保持“用户停止”，不走引擎自停。
+/// 返回 `true` 表示调用方应立即 `continue`（Stop 已置位，直接回循环顶退出）。
+#[cfg(target_os = "windows")]
+fn apply_hotkey_outcome(
+    engine: &Arc<Mutex<Option<BotEngine>>>,
+    state: &Arc<Mutex<HostState>>,
+    stop: &Arc<AtomicBool>,
+    outcome: v2_input::hotkey::HotkeyOutcome,
+) -> bool {
+    use v2_input::hotkey::HotkeyOutcome;
+    match outcome {
+        HotkeyOutcome::Pause => {
+            pause_inner(engine, state);
+            false
+        }
+        HotkeyOutcome::Resume => {
+            resume_inner(engine, state);
+            false
+        }
+        HotkeyOutcome::Stop => {
+            stop.store(true, Ordering::Relaxed);
+            lock(state).push_log("info", "热键 Ctrl+T：已停止");
+            true
+        }
     }
 }
 
@@ -2491,6 +2636,13 @@ fn worker_loop_degraded(deps: LoopDeps, reason: String) {
             } else {
                 StopReason::UserStop
             };
+        }
+        // N17：热键每拍轮询一次（仅 Windows；Linux 上无钩子，整段编译掉）。
+        #[cfg(target_os = "windows")]
+        if let Some(outcome) = poll_hotkey(&state) {
+            if apply_hotkey_outcome(&engine, &state, &stop, outcome) {
+                continue;
+            }
         }
         if last_heartbeat.elapsed() >= Duration::from_secs(30 * 60) {
             last_heartbeat = Instant::now();
@@ -2989,20 +3141,65 @@ fn worker_loop_windows(deps: LoopDeps) {
     }
 }
 
+/// 等游戏窗口出现且客户区 >100×100（`restart::wait_for_game_window` 的
+/// 可打断版）。P1-5：原版在重启编排里等满 120s，期间不看 stop 标志——
+/// 用户在重启中点停止，worker 最长被拖 120s+，必报“2 秒内未退出”。
+/// 这里每 500ms（`restart::WINDOW_POLL` 同拍）检查一次 `stop`，置位
+/// 立即放弃。`restart.rs` 不在本组可改范围，停标志检查只能落在这里。
+/// 返回 `Some((hwnd, 标题))`；超时与被 `stop` 打断都返回 `None`，
+/// 调用方以 `stop` 是否置位区分两种 `None`。
+#[cfg(target_os = "windows")]
+fn wait_for_game_window_stop_aware(
+    find: &dyn Fn() -> Option<(isize, String)>,
+    client_size_of: &dyn Fn(isize) -> Option<(i32, i32)>,
+    stop: &Arc<AtomicBool>,
+    timeout: Duration,
+) -> Option<(isize, String)> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        if let Some((hwnd, title)) = find() {
+            if let Some((w, h)) = client_size_of(hwnd) {
+                if w > restart::MIN_CLIENT_SIZE && h > restart::MIN_CLIENT_SIZE {
+                    return Some((hwnd, title));
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(restart::WINDOW_POLL);
+    }
+}
+
 /// G11：重启游戏编排（C# `BotEngine.RestartGameAsync` 分步口径）。
 /// 顺序：停停靠看门狗（不还原）→ 杀整棵进程树等 15s → 拉起（Steam→等 8s→exe）
 /// → 等窗口 120s（客户区>100×100）→ 重绑捕获/停靠 → 契约 3 回调。
 /// 返回 `(成功, 新 hwnd)`；失败时已调 `note_restart_result(false)`，
 /// 调用方按 C# 口径决定是否停机（拉起/等窗失败 → 停机；杀不干净 → 不停机，继续跑）。
+/// P1-5：编排全程可打断——每步之间查 `stop`，等窗 120s 走
+/// `wait_for_game_window_stop_aware`；用户点停止时立即放弃重启回循环顶
+/// 退出，不再把 worker 拖到 120s+。唯一残留：`kill_game_tree` 内部的
+/// 15s 等待在 `restart.rs` 里（不在本组可改范围），停机信号若恰好落在
+/// 这 15s 内，需等它自然返回（游戏通常 1–2s 即退出，很少等满）。
 #[cfg(target_os = "windows")]
 fn do_restart_game(
     engine: &Arc<Mutex<Option<BotEngine>>>,
     state: &Arc<Mutex<HostState>>,
     tick: &mut WindowsTickState,
+    stop: &Arc<AtomicBool>,
 ) -> (bool, isize) {
     let log = |state: &Arc<Mutex<HostState>>, level: &str, msg: String| {
         lock(state).push_log(level, msg);
     };
+    // 停机信号已置位：直接放弃重启（调用方 `continue` 回循环顶即退出）。
+    if stop.load(Ordering::Relaxed) {
+        log(state, "info", "重启游戏已取消（用户停止）".to_string());
+        note_restart(engine, false);
+        return (false, tick.hwnd);
+    }
     // ① 停停靠看门狗（不还原；C# `StopWatchdogOnly`）。
     if let Some(p) = tick.parker.as_mut() {
         p.stop_watchdog_only();
@@ -3010,6 +3207,11 @@ fn do_restart_game(
     // ② 杀整棵进程树，等 15s。
     let (killed, kill_msg) = restart::kill_game_tree();
     log(state, "info", format!("重启游戏：{kill_msg}"));
+    if stop.load(Ordering::Relaxed) {
+        log(state, "info", "重启游戏已取消（用户停止）".to_string());
+        note_restart(engine, false);
+        return (false, tick.hwnd);
+    }
     if !killed {
         // 未退干净：放弃重启，恢复停靠（C# 同款），场景保持请求标记，
         // 熔断在引擎侧（契约 3 传 false 即烧一次额度）。
@@ -3044,21 +3246,36 @@ fn do_restart_game(
             return (false, tick.hwnd);
         }
     }
-    // ④ 等窗口 120s（客户区>100×100）。
-    let found = restart::wait_for_game_window(
+    if stop.load(Ordering::Relaxed) {
+        log(state, "info", "重启游戏已取消（用户停止）".to_string());
+        note_restart(engine, false);
+        return (false, tick.hwnd);
+    }
+    // ④ 等窗口 120s（客户区>100×100），可打断版（见上）。
+    let found = wait_for_game_window_stop_aware(
         &|| crate::tools::find_game_window().map(|h| (h.0 as isize, String::new())),
         &|hwnd| client_size_of(hwnd),
+        stop,
         restart::WINDOW_WAIT,
     );
     let Some((new_hwnd, _)) = found else {
-        log(
-            state,
-            "error",
-            "重启游戏：120s 内未等到游戏窗口，停机".to_string(),
-        );
+        if stop.load(Ordering::Relaxed) {
+            log(state, "info", "重启游戏已取消（用户停止）".to_string());
+        } else {
+            log(
+                state,
+                "error",
+                "重启游戏：120s 内未等到游戏窗口，停机".to_string(),
+            );
+        }
         note_restart(engine, false);
         return (false, tick.hwnd);
     };
+    if stop.load(Ordering::Relaxed) {
+        log(state, "info", "重启游戏已取消（用户停止）".to_string());
+        note_restart(engine, false);
+        return (false, tick.hwnd);
+    }
     // ⑤ 重绑捕获/停靠（偏好文件落真实数据目录，与首选打开同口径）。
     let rebuilt = {
         let guard = lock(engine);
@@ -3134,6 +3351,13 @@ fn worker_loop_windows_tick(
     let reason = loop {
         if stop.load(Ordering::Relaxed) {
             break StopReason::UserStop;
+        }
+        // N17：热键每拍轮询一次（见 `poll_hotkey`）。
+        #[cfg(target_os = "windows")]
+        if let Some(outcome) = poll_hotkey(state) {
+            if apply_hotkey_outcome(engine, state, stop, outcome) {
+                continue;
+            }
         }
         let now = Instant::now();
         if last_heartbeat.elapsed() >= Duration::from_secs(30 * 60) {
@@ -3342,7 +3566,7 @@ fn worker_loop_windows_tick(
                 }
                 // G11：场景请求重启 → 在 worker 循环内执行重启编排。
                 if restart_requested {
-                    let (ok, _) = do_restart_game(engine, state, tick);
+                    let (ok, _) = do_restart_game(engine, state, tick, stop);
                     if !ok {
                         // 杀不干净时继续跑（C# 口径：不因重启失败停机，
                         // 场景保持请求标记、熔断 3 次后停用）；
@@ -3416,7 +3640,7 @@ pub fn list_modules() -> Vec<ModuleDto> {
 ///
 /// 这几个命令改成 async + `spawn_blocking`：同步命令跑在窗口消息线程上，
 /// 而 `start/stop/pause/resume/step_once/switch_scenario` 都要等引擎锁
-///（`run_step` 持锁一整拍，常 1 秒以上，`stop` 还会 join 最多 2 秒），
+///（`run_step` 持锁一整拍，常 1 秒以上，`stop` 还会 join 最多 5 秒），
 /// 真机实测挂机一开窗口就「未响应」。丢到阻塞线程池后消息循环不再被挡。
 /// G29：启动成功且 `monitor.enabled` 时自动起 LAN 监控服务（失败只记日志，不挡启动）。
 #[tauri::command(rename_all = "snake_case")]
@@ -3726,15 +3950,20 @@ mod tests {
     #[test]
     fn log_entry_json_keeps_old_shape_and_carries_structured_fields() {
         // B2：未填结构化字段时 JSON 与原来一字不差（旧前端只读 ts/level/message）。
+        // 注意：`BotHost::new` 会先写一行“应用启动”进环，这里按 message
+        // 找条目，不锁死环内总数。
         let host = BotHost::new();
         host.log("info", "hello");
         let logs = host.logs(10);
-        assert_eq!(logs.len(), 1);
-        let json = serde_json::to_value(&logs[0]).unwrap();
+        let hello = logs
+            .iter()
+            .find(|l| l.message == "hello")
+            .expect("hello 应进环");
+        let json = serde_json::to_value(hello).unwrap();
         assert_eq!(
             json,
             serde_json::json!({
-                "ts": logs[0].ts,
+                "ts": hello.ts,
                 "level": "info",
                 "message": "hello",
             })
@@ -3749,8 +3978,11 @@ mod tests {
             "启动场景 intl",
         );
         let logs = host.logs(10);
-        assert_eq!(logs.len(), 2);
-        let json = serde_json::to_value(&logs[0]).unwrap();
+        let started = logs
+            .iter()
+            .find(|l| l.message == "启动场景 intl")
+            .expect("启动场景 intl 应进环");
+        let json = serde_json::to_value(started).unwrap();
         assert_eq!(json["module"], "bot_host");
         assert_eq!(json["kind"], "lifecycle");
         assert_eq!(json["action"], "start");
@@ -3880,6 +4112,25 @@ mod tests {
         assert!(text.contains("os: \""), "会话头应有系统");
     }
 
+    /// 启动零日志：`BotHost::new`（应用启动）即写一行应用会话起始行；
+    /// 只打开应用、不启动挂机时文件里也不再只有会话头。
+    /// 行文刻意不含“=== 会话开始”（那是挂机会话的标记），不干扰
+    /// “上次会话未正常结束”检测。
+    #[test]
+    fn app_start_writes_session_start_line() {
+        let _host = BotHost::new();
+        let path = file_log::current_path().expect("文件日志应已初始化");
+        let text = fs::read_to_string(&path).expect("日志文件应可读");
+        let line = text
+            .lines()
+            .find(|l| l.contains("应用启动：版本"))
+            .expect("文件应有应用启动行");
+        assert!(
+            !line.contains(file_log::SESSION_START_MARKER),
+            "应用启动行不应含挂机会话开始标记，实际：{line}"
+        );
+    }
+
     /// G31：`finish_worker` 按传入原因写终态行，每个会话只写一次。
     #[test]
     fn finish_worker_writes_terminal_line_once() {
@@ -3912,6 +4163,39 @@ mod tests {
         let other_stop = Arc::new(AtomicBool::new(false));
         finish_worker(&state, &other_stop, StopReason::EngineStop);
         assert_eq!(logs_inner(&state, 10).len(), 1);
+    }
+
+    /// P1-5：重启等窗 120s 可打断——stop 置位时立即放弃，不等满超时；
+    /// 未置位时窗口立即可见即返回；无窗口时等满短超时才返回 None。
+    /// Windows-only（`wait_for_game_window_stop_aware` 只在 Windows 编译）。
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn restart_window_wait_aborts_on_stop() {
+        // stop 已置位：即使窗口立即可见也立即放弃。
+        let stop = Arc::new(AtomicBool::new(true));
+        let found = wait_for_game_window_stop_aware(
+            &|| Some((123, "eFootball".to_string())),
+            &|_| Some((1280, 720)),
+            &stop,
+            Duration::from_secs(120),
+        );
+        assert!(found.is_none(), "stop 已置位时应立即放弃等窗口");
+        // 未置位：窗口立即可见 → 立即返回。
+        let stop = Arc::new(AtomicBool::new(false));
+        let found = wait_for_game_window_stop_aware(
+            &|| Some((123, "eFootball".to_string())),
+            &|_| Some((1280, 720)),
+            &stop,
+            Duration::from_secs(120),
+        );
+        assert_eq!(found, Some((123, "eFootball".to_string())));
+        // 无窗口：等满短超时才返回 None（不等 120s）。
+        let stop = Arc::new(AtomicBool::new(false));
+        let start = Instant::now();
+        let found =
+            wait_for_game_window_stop_aware(&|| None, &|_| None, &stop, Duration::from_millis(600));
+        assert!(found.is_none());
+        assert!(start.elapsed() < Duration::from_secs(5), "短超时应快速返回");
     }
 
     #[test]

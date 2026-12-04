@@ -1485,12 +1485,24 @@ impl BotEngine {
             pad.heartbeat(now_ms());
             return Ok(BotAction::Nothing);
         };
+        // P1-5：停机信号已置位时跳过本拍的感知与执行——OCR 约 771ms
+        //（真机实测）不可打断，刚置位就又花一拍做 OCR 才退出，是 2s
+        // join 超时吃紧的原因之一；上一拍结束时手柄已是中性状态，
+        // 直接返回是安全的。
+        if self.stop_flag_set() {
+            return Ok(BotAction::Nothing);
+        }
         let t_obs = Instant::now();
         let obs = self.observe(&frame, vision)?;
         let obs_ms = t_obs.elapsed().as_millis();
         let t_tick = Instant::now();
         let action = self.tick(&obs);
         let tick_ms = t_tick.elapsed().as_millis();
+        // P1-5：执行前再检查一次——感知（OCR+YOLO）耗时近 1s，期间置位的
+        // 停机信号不应再花按键保持时间才退出。
+        if self.stop_flag_set() {
+            return Ok(BotAction::Nothing);
+        }
         let t_exec = Instant::now();
         self.execute(action.clone(), pad);
         let exec_ms = t_exec.elapsed().as_millis();
