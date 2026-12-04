@@ -78,11 +78,14 @@ function TitleBar({
 
   const act = (fn: (w: ReturnType<typeof getCurrentWindow>) => Promise<void>) => {
     try {
-      void fn(getCurrentWindow()).catch(() => {
-        /* 窗口操作失败时静默忽略 */
+      // 异步失败必须记下来：窗口 IPC 被 capability 拦住时会 reject，
+      // 之前这里静默吞掉，就是“最小化/最大化/关闭点了没反应、也不报错”
+      // 的根因（缺 core:window:allow-* 权限）。
+      void fn(getCurrentWindow()).catch((err) => {
+        console.error("窗口操作失败：", err);
       });
     } catch {
-      /* 非 Tauri 环境下 getCurrentWindow 不可用 */
+      /* 非 Tauri 环境下 getCurrentWindow 不可用（浏览器预览），静默忽略 */
     }
   };
 
