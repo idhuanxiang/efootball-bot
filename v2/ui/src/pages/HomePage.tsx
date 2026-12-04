@@ -30,7 +30,8 @@ import {
   PageContainer,
   SectionTitle,
 } from "../components/ui";
-import { WeekChart, formatDur } from "../components/WeekChart";
+import { MODE_OPTIONS, WeekChart, formatDur } from "../components/WeekChart";
+import type { ModeId } from "../components/WeekChart";
 import { formatLastAction } from "../actionLabels";
 import { ModuleIcon } from "../components/ModuleIcon";
 
@@ -156,6 +157,10 @@ export default function HomePage({
 }) {
   const [stats, setStats] = useState<DailyStats | null>(null);
   const [statsError, setStatsError] = useState<string | null>(null);
+  // B1：曲线区间与模式筛选（默认 7 天全模式，与旧行为一致；切换后
+  // loadStats 按新参数取数，5s 轮询也跟着新参数走）。
+  const [statsDays, setStatsDays] = useState<7 | 30>(7);
+  const [statsMode, setStatsMode] = useState<ModeId>("all");
   // 状态来自共享 BotStatusProvider（全应用唯一的 1s 轮询），本页
   // 不再自己轮询 bot_status；“继续上次”的启动结果经 updateStatus
   // 并入共享态。
@@ -186,13 +191,13 @@ export default function HomePage({
 
   const loadStats = useCallback(async () => {
     try {
-      const d = sanitizeStats(await getDailyStats());
+      const d = sanitizeStats(await getDailyStats(statsDays, statsMode));
       setStats((prev) => (sameDailyStats(prev, d) ? prev : d));
       setStatsError(null);
     } catch (err) {
       setStatsError(friendlyInvokeError(err));
     }
-  }, []);
+  }, [statsDays, statsMode]);
 
   const loadEvents = useCallback(async () => {
     try {
@@ -610,7 +615,10 @@ export default function HomePage({
               style={{ color: "var(--text-secondary)" }}
             >
               <span className="font-medium" style={{ color: "var(--text-primary)" }}>
-                近 7 天场次
+                近 {statsDays} 天场次
+                {statsMode !== "all"
+                  ? ` · ${MODE_OPTIONS.find((o) => o.id === statsMode)?.label ?? statsMode}`
+                  : ""}
               </span>
               <span>
                 {stats
@@ -620,12 +628,69 @@ export default function HomePage({
                   : "读取中…"}
               </span>
             </div>
+            {/* B1：区间切换（7/30 天）与模式筛选；默认 7 天全模式。 */}
+            <div className="mt-2 flex flex-wrap items-center gap-2 text-sm">
+              <div
+                className="flex overflow-hidden rounded-lg"
+                style={{ border: "1px solid var(--border)" }}
+                role="group"
+                aria-label="曲线区间切换"
+              >
+                {([7, 30] as const).map((d) => {
+                  const active = statsDays === d;
+                  return (
+                    <button
+                      key={d}
+                      type="button"
+                      onClick={() => setStatsDays(d)}
+                      aria-pressed={active}
+                      className="px-2.5 py-1 outline-none"
+                      style={{
+                        background: active ? "var(--accent)" : "transparent",
+                        color: active
+                          ? "var(--on-accent)"
+                          : "var(--text-primary)",
+                      }}
+                    >
+                      {d}天
+                    </button>
+                  );
+                })}
+              </div>
+              <select
+                value={statsMode}
+                aria-label="按模式分段"
+                onChange={(e) => setStatsMode(e.target.value as ModeId)}
+                className="rounded-lg px-2 py-1 text-sm outline-none"
+                style={{
+                  background: "var(--side-left)",
+                  color: "var(--text-primary)",
+                  border: "1px solid var(--border)",
+                }}
+              >
+                {MODE_OPTIONS.map((o) => (
+                  <option key={o.id} value={o.id}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
+              {statsMode !== "all" ? (
+                <span
+                  className="text-xs"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  模式数据自本次更新后开始累积，旧记录无分桶
+                </span>
+              ) : null}
+            </div>
             <div className="mt-2">
               {stats ? (
                 <WeekChart
                   days={stats.days}
                   weekTotalMatches={stats.week_total_matches}
                   weekTotalMinutes={stats.week_total_minutes}
+                  period={statsDays}
+                  mode={statsMode}
                   chrome={false}
                 />
               ) : (

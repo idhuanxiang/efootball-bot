@@ -2,8 +2,12 @@
 //!（`src/EfootballBot/Core/System/DailyStatsStore.cs`）1:1。
 //!
 //! 对齐要点：
-//! - 落盘结构：`{"Days": {"yyyy-MM-dd": {"Matches","KeyMatches","PlayersMaxed","Seconds"}},
+//! - 落盘结构：`{"Days": {"yyyy-MM-dd": {"Matches","KeyMatches","PlayersMaxed","Seconds"[,"Modes"]}},
 //!   "LastMode": "..."}`；写盘用紧凑 JSON（C# `JsonSerializer.Serialize` 默认不缩进）；
+//!   `Modes` 是 B1 的 v2 扩展（模式 id → 当天该模式的场次/时长）：空时不写盘，
+//!   旧文件没有该字段时按空处理；C# 读到未知字段会丢弃、写回时不写出——
+//!   所以模式分桶只在跑 v2 期间累积，中间跑一次 v1 写盘会丢掉 Modes
+//!   （四项合计不受影响，仍由两侧共同维护）；
 //! - 文件损坏时忽略并重建，绝不影响挂机（C# `Load` 的 catch-all；注意与 config.json
 //!   不同：损坏的 daily-stats.json **不**改名 `.bad`，直接丢弃）；
 //! - 只保留最近 60 天；每秒的统计快照经 `observe` 折算成增量累加，
@@ -32,6 +36,15 @@ pub const FLUSH_INTERVAL: Duration = Duration::from_secs(30);
 /// 两次观测间隔超过它视为休眠/卡顿，不计入运行时长（C# `MaxGap = 5s`）。
 const MAX_GAP: Duration = Duration::from_secs(5);
 
+/// 某一天里某一个模式的累计（B1：按模式分桶；只记场次与时长——
+/// 关键场次/满级人数不按模式拆，过滤视图里这两项为 0）。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct ModeStat {
+    pub matches: i32,
+    pub seconds: f64,
+}
+
 /// 某一天的累计挂机数据，对应 C# `DayStat`。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
@@ -40,6 +53,10 @@ pub struct DayStat {
     pub key_matches: i32,
     pub players_maxed: i32,
     pub seconds: f64,
+    /// 按模式分桶（B1，v2 扩展，见模块文档）：模式 id → 当天该模式的
+    /// 场次/时长。空时不写盘（旧文件 / C# 写盘的文件读回即空）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub modes: BTreeMap<String, ModeStat>,
 }
 
 /// 落盘结构：按 yyyy-MM-dd 分天 + 最近一次运行的模块 id，对应 C# `DailyStatsData`。
@@ -254,6 +271,32 @@ impl DailyStatsStore {
             .collect()
     }
 
+    /// 最近 n 天（含今天）按模式过滤后的每日统计（B1），按时间从旧到新。
+    /// `mode` 为空或 `"all"` 时返回全模式合计（与 `get_recent` 相同）；
+    /// 否则只返回该模式分桶的场次/时长（该模式当天无分桶时为 0；
+    /// 关键场次/满级人数不按模式拆，过滤视图里这两项恒为 0）。
+    #[must_use]
+    pub fn get_recent_filtered(&self, today: CalDate, n: usize, mode: &str) -> Vec<DayStat> {
+        if mode.is_empty() || mode == "all" {
+            return self.get_recent(today, n);
+        }
+        (0..n)
+            .map(|i| {
+                let day = self.get_day(today.add_days(i as i64 - (n as i64 - 1)));
+                match day.modes.get(mode) {
+                    Some(m) => DayStat {
+                        matches: m.matches,
+                        key_matches: 0,
+                        players_maxed: 0,
+                        seconds: m.seconds,
+                        modes: BTreeMap::new(),
+                    },
+                    None => DayStat::default(),
+                }
+            })
+            .collect()
+    }
+
     /// 喂入当前会话的统计快照（Worker 回报的累计值）。对应 C# `Observe`。
     ///
     /// `session_start` 变化 = 新会话：基线清零，避免把整段累计再算一遍。
@@ -308,6 +351,12 @@ impl DailyStatsStore {
         day.seconds += sec;
         if !mode.is_empty() {
             self.data.last_mode = mode.to_string();
+            // B1：有实际增量时才进分桶——只换模式不跑场时不建空桶。
+            if dm > 0 || sec > 0.0 {
+                let m = day.modes.entry(mode.to_string()).or_default();
+                m.matches += dm;
+                m.seconds += sec;
+            }
         }
         self.dirty = true;
 
@@ -603,6 +652,54 @@ mod tests {
         // 与 config.json 不同：不改名 .bad。
         assert!(path.exists());
         assert!(!PathBuf::from(format!("{}.bad", path.display())).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn observe_buckets_by_mode_and_filtered_query() {
+        let dir = temp_dir("modes");
+        let path = dir.join("daily-stats.json");
+        let mut store = DailyStatsStore::new(&path);
+        // intl 累计 5 场（3+2，+3s），切 intlladder 新会话累计 4 场（2+2，+2s）。
+        let t0 = sys(1_796_342_400); // 2026-12-04 00:00:00 UTC
+        let s1 = Some(t0);
+        store.observe(t0, s1, 3, 1, 0, "intl");
+        store.observe(t0 + Duration::from_secs(3), s1, 5, 1, 0, "intl");
+        let s2 = Some(t0 + Duration::from_secs(100));
+        store.observe(t0 + Duration::from_secs(100), s2, 2, 0, 0, "intlladder");
+        store.observe(t0 + Duration::from_secs(102), s2, 4, 0, 0, "intlladder");
+        store.end_session(t0 + Duration::from_secs(103));
+
+        let today = CalDate::from_system_time(t0, 0);
+        // 合计：9 场（5+4）。
+        let day = store.get_day(today);
+        assert_eq!(day.matches, 9);
+        assert_eq!(day.modes["intl"].matches, 5);
+        assert_eq!(day.modes["intlladder"].matches, 4);
+        assert!((day.modes["intl"].seconds - 3.0).abs() < f64::EPSILON);
+        assert!((day.modes["intlladder"].seconds - 2.0).abs() < f64::EPSILON);
+
+        // 过滤查询：只看 intl → 当天 5 场；只看 intlweekly（没跑过）→ 0 场。
+        let filtered = store.get_recent_filtered(today, 1, "intl");
+        assert_eq!(filtered[0].matches, 5);
+        assert!((filtered[0].seconds - 3.0).abs() < f64::EPSILON);
+        assert_eq!(filtered[0].key_matches, 0, "关键场次不按模式拆");
+        let none = store.get_recent_filtered(today, 1, "intlweekly");
+        assert_eq!(none[0].matches, 0);
+        assert_eq!(none[0].seconds, 0.0);
+        // "all" 与空与 get_recent 相同。
+        assert_eq!(store.get_recent_filtered(today, 1, "all")[0].matches, 9);
+        assert_eq!(store.get_recent_filtered(today, 1, "")[0].matches, 9);
+
+        // 落盘往返：Modes 写进去了，重读还在；旧文件（无 Modes）读回为空桶。
+        let store2 = DailyStatsStore::new(&path);
+        assert_eq!(store2.get_day(today).modes["intl"].matches, 5);
+        let old = DailyStatsData::from_json(
+            r#"{"Days":{"2026-12-04":{"Matches":3,"KeyMatches":0,"PlayersMaxed":0,"Seconds":900.0}},"LastMode":"intl"}"#,
+        )
+        .unwrap();
+        assert!(old.days["2026-12-04"].modes.is_empty());
+        assert!(!old.to_json().unwrap().contains("Modes"), "空桶不写盘");
         let _ = fs::remove_dir_all(&dir);
     }
 

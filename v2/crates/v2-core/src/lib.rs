@@ -9,7 +9,7 @@ pub mod config;
 pub mod daily_stats;
 
 pub use config::AppConfig;
-pub use daily_stats::{CalDate, DailyStatsData, DailyStatsStore, DayStat};
+pub use daily_stats::{CalDate, DailyStatsData, DailyStatsStore, DayStat, ModeStat};
 
 /// M0 placeholder — real core logic lands in M1+.
 /// 子进程统一用它起：Windows 上不带 `CREATE_NO_WINDOW` 的控制台程序

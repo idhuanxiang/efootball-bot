@@ -14,9 +14,10 @@ import type { DayStatPoint } from "../api";
  *   减弱动态开时直接显示终态；准星是交互不是动画，门控开时照常可用
  *
  * B1（第四波）：滚轮缩放 / 拖动平移 / 双击重置 + 周期切换（3 天 / 7 天）
- *   + 按模式分段（下拉）。数据边界见下文注释：后端 get_daily_stats
- *   目前固定返回 7 天汇总、DailyStatsStore 无按模式分桶，所以 30 天
- *   与分模式目前只能展示已有数据并明示缺口，不编造数据。
+ *   + 按模式分段（下拉）。后端 get_daily_stats 已接 days/mode 参数
+ *  （DailyStatsStore 按模式分桶）：调用方（首页）按当前选择取数后把
+ *   已过滤的日序列传进来；chrome 工具条的切换经 onSelectionChange
+ *   回调给调用方取数，组件内不再自己按模式切数据。
  * B3（第四波）：入场 walking dot 与主线共用同一条 cubic-bezier
  *   [0.65,0,0.35,1]（此前圆点用 smoothstep 近似，与主线错位）；
  *   逐帧更新改 ref 直写 DOM（此前每帧 setState 重渲染整图）；
@@ -142,23 +143,37 @@ function cubicBezierEasing(x1: number, y1: number, x2: number, y2: number) {
 
 const EASE_INTRO = cubicBezierEasing(0.65, 0, 0.35, 1);
 
-type Period = 3 | 7 | 30;
-type ModeId = "all" | "intl" | "intlweekly" | "intlladder" | "intlstudbuy";
+export type Period = 3 | 7 | 30;
+export type ModeId =
+  | "all"
+  | "intl"
+  | "intlweekly"
+  | "intlladder"
+  | "intlstudbuy"
+  | "intlstudtrain";
 
-const MODE_OPTIONS: { id: ModeId; label: string }[] = [
+export const MODE_OPTIONS: { id: ModeId; label: string }[] = [
   { id: "all", label: "全部模式" },
   { id: "intl", label: "我的联赛" },
   { id: "intlweekly", label: "周活动" },
   { id: "intlladder", label: "AI天梯" },
-  { id: "intlstudbuy", label: "种马" },
+  { id: "intlstudbuy", label: "种马购买" },
+  { id: "intlstudtrain", label: "种马培训" },
 ];
 
 export const WeekChart = memo(function WeekChart({
   days,
   weekTotalMatches,
   weekTotalMinutes,
-  /** B1：分模式日序列（后端提供后传入；目前后端无此数据，为 undefined）。 */
-  modeSeries,
+  /**
+   * B1：受控的周期 / 模式（首页传入，与取数参数一致；不传时用组件内
+   * 部状态，chrome 工具条自行切换）。`days` 是调用方按当前选择取回
+   * 的已过滤日序列——组件不再按模式切数据。
+   */
+  period: periodProp,
+  mode: modeProp,
+  /** chrome 工具条切换时通知调用方取数（不传时只改内部状态）。 */
+  onSelectionChange,
   /**
    * chrome=false：首页原版形态——只要曲线 + 星期轴，不画周期/模式/缩放
    * 工具条与底部汇总行（汇总由首页自己画在曲线上方）。
@@ -168,7 +183,9 @@ export const WeekChart = memo(function WeekChart({
   days: DayStatPoint[];
   weekTotalMatches: number;
   weekTotalMinutes: number;
-  modeSeries?: Partial<Record<string, DayStatPoint[]>> | null;
+  period?: Period;
+  mode?: ModeId;
+  onSelectionChange?: (period: Period, mode: ModeId) => void;
   chrome?: boolean;
 }) {
   const { reduced } = useMotion();
@@ -189,8 +206,19 @@ export const WeekChart = memo(function WeekChart({
   const [introDone, setIntroDone] = useState(false);
   const animateIntro = !reduced && !introDone;
   // B1：周期 / 模式 / 缩放窗口（[start, end] 为天数索引浮点；null = 全量）。
-  const [period, setPeriod] = useState<Period>(7);
-  const [mode, setMode] = useState<ModeId>("all");
+  // 受控时以 props 为准（首页取数参数），内部状态只作 chrome 工具条的回退。
+  const [periodInner, setPeriodInner] = useState<Period>(7);
+  const [modeInner, setModeInner] = useState<ModeId>("all");
+  const period = periodProp ?? periodInner;
+  const mode = modeProp ?? modeInner;
+  const selectPeriod = (p: Period) => {
+    setPeriodInner(p);
+    onSelectionChange?.(p, mode);
+  };
+  const selectMode = (m: ModeId) => {
+    setModeInner(m);
+    onSelectionChange?.(period, m);
+  };
   const [view, setView] = useState<{ start: number; end: number } | null>(null);
   const dragRef = useRef<{
     x: number;
@@ -224,21 +252,15 @@ export const WeekChart = memo(function WeekChart({
   );
 
   /**
-   * B1 数据边界（诚实口径）：
-   * - 周期 30 天：后端 get_daily_stats 目前固定返回 7 天（bot_host.rs
-   *   写死 get_recent(today, 7)），前端拿不到 30 天数据；选 30 天时
-   *   展示已有的 7 天并明示缺口，不补零、不外推。
-   * - 按模式分段：DailyStatsStore 只有按日合计 + last_mode，没有按
-   *   场景分桶的日序列；选某模式且 modeSeries 未提供时展示全部合计
-   *   曲线并明示缺口。modeSeries  prop 是给后端扩展后预留的接线点。
+   * B1 数据口径：`days` 是调用方按当前周期/模式取回的已过滤日序列
+   * （首页调 get_daily_stats(days, mode)），组件只负责画；周期 3 天
+   * 时截后 3 天（chrome 工具条的 3 天档），其余周期直接画全量。
+   * 模式分桶只在跑 v2 期间累积——旧文件/跑 v1 后 Modes 为空，某模式
+   * 选后全零是真实无数据，不是取数失败，不编造。
    */
-  const modeBase =
-    mode === "all" ? safeDaysAll : (modeSeries?.[mode] ?? null);
-  const modeNoData = mode !== "all" && modeBase === null;
-  const periodBase = modeBase ?? safeDaysAll;
   const safeDays = useMemo(
-    () => (period === 3 ? periodBase.slice(-3) : periodBase),
-    [period, periodBase],
+    () => (period === 3 ? safeDaysAll.slice(-3) : safeDaysAll),
+    [period, safeDaysAll],
   );
   const max = Math.max(1, ...safeDays.map((d) => d.matches));
   // F16：7 天全零时曲线与基线重合几乎看不见——全零时把线抬到绘图区
@@ -573,7 +595,7 @@ export const WeekChart = memo(function WeekChart({
               <button
                 key={p}
                 type="button"
-                onClick={() => setPeriod(p)}
+                onClick={() => selectPeriod(p)}
                 aria-pressed={active}
                 className="px-2.5 py-1 outline-none"
                 style={{
@@ -591,7 +613,7 @@ export const WeekChart = memo(function WeekChart({
         <select
           value={mode}
           aria-label="按模式分段"
-          onChange={(e) => setMode(e.target.value as ModeId)}
+          onChange={(e) => selectMode(e.target.value as ModeId)}
           className="rounded-lg px-2 py-1 text-sm outline-none"
           style={{
             background: "var(--side-left)",
@@ -673,18 +695,6 @@ export const WeekChart = memo(function WeekChart({
           </button>
         </span>
       </div>
-      ) : null}
-      {chrome && period === 30 ? (
-        <p className="mb-2 text-xs" style={{ color: "var(--warn)" }}>
-          30 天数据后端尚未提供（get_daily_stats 目前只返回 7 天），当前展示已有的
-          7 天；需后端扩展窗口参数后本切换即生效。
-        </p>
-      ) : null}
-      {chrome && modeNoData ? (
-        <p className="mb-2 text-xs" style={{ color: "var(--warn)" }}>
-          该模式的分日数据后端尚未提供（每日统计无按模式分桶），当前展示全部模式合计；
-          后端补充分模式序列后本下拉即生效。
-        </p>
       ) : null}
 
       <div

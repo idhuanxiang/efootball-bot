@@ -434,11 +434,21 @@ fn v1_fixture_reads_and_v2_output_matches_v1_shape() {
         assert_eq!(key.len(), 10, "日期键为 yyyy-MM-dd");
         assert!(key.as_bytes()[4] == b'-' && key.as_bytes()[7] == b'-');
         let fields = day.as_object().unwrap();
-        assert_eq!(fields.len(), 4, "DayStat 只有 4 个字段");
+        // B1：核心仍是 C# 的 4 个字段；Modes 是 v2 扩展（空时不写盘）——
+        // v1 夹具读入的旧天没有分桶数据，保持 4 字段；新观测的 12-04
+        // 跑过 intl，应多一个 Modes（{"intl": {"Matches", "Seconds"}}）。
         assert!(fields.contains_key("Matches"));
         assert!(fields.contains_key("KeyMatches"));
         assert!(fields.contains_key("PlayersMaxed"));
         assert!(fields.contains_key("Seconds"));
+        if key == "2026-12-04" {
+            assert_eq!(fields.len(), 5, "4 个核心字段 + Modes");
+            let modes = fields["Modes"].as_object().unwrap();
+            assert_eq!(modes.len(), 1, "只跑过 intl 一个模式");
+            assert_eq!(modes["intl"]["Matches"], day["Matches"]);
+        } else {
+            assert_eq!(fields.len(), 4, "旧天无分桶数据，不写 Modes");
+        }
     }
 
     // 写出的文件能被 `DailyStatsData::from_json` 原样读回。

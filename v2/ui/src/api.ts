@@ -654,8 +654,12 @@ export async function botSwitchScenario(
   return call<BotStatus>("bot_switch_scenario", { scenario_id: scenarioId });
 }
 
-export async function getDailyStats(): Promise<DailyStats> {
-  return call<DailyStats>("get_daily_stats");
+/** B1：`days` 区间天数（默认 7）、`mode` 模式 id（默认 "all" 全模式）。 */
+export async function getDailyStats(
+  days = 7,
+  mode = "all",
+): Promise<DailyStats> {
+  return call<DailyStats>("get_daily_stats", { days, mode });
 }
 
 /**

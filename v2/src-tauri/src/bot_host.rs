@@ -1966,15 +1966,21 @@ impl BotHost {
     }
 
     /// 每日统计：读 `data/daily-stats.json`，文件缺失或损坏时
-    /// `DailyStatsStore` 从零开始，返回全零 7 天，不报错。
+    /// `DailyStatsStore` 从零开始，返回全零区间，不报错。
     /// 日期键按本机时区取（见 `local_utc_offset_secs`）。
+    /// B1：`days` 为区间天数（1..=60，超界钳制；默认 7），`mode` 为模式
+    /// id（空或 `"all"` = 全模式；否则只取该模式分桶的场次/时长，
+    /// 关键场次/满级人数不按模式拆，过滤视图里为 0）。
+    /// `week_total_*` 是区间合计（默认 7 天时即周合计；days=30 时为
+    /// 30 天合计——字段名沿用旧契约，避免前端与 LAN 侧改名）。
     #[must_use]
-    pub fn daily_stats(&self) -> DailyStatsDto {
+    pub fn daily_stats(&self, n_days: usize, mode: &str) -> DailyStatsDto {
+        let n_days = n_days.clamp(1, 60);
         let path = daily_stats_path(&self.data_dir);
         let offset = local_utc_offset_secs();
         let store = DailyStatsStore::new(&path).with_utc_offset(offset);
         let today = CalDate::from_system_time(SystemTime::now(), offset);
-        let recent = store.get_recent(today, 7);
+        let recent = store.get_recent_filtered(today, n_days, mode);
         let mut week_total_matches = 0;
         let mut week_total_seconds = 0.0;
         let days = recent
@@ -1983,7 +1989,7 @@ impl BotHost {
             .map(|(i, d)| {
                 week_total_matches += d.matches;
                 week_total_seconds += d.seconds;
-                let date = today.add_days(i as i64 - 6);
+                let date = today.add_days(i as i64 - (n_days as i64 - 1));
                 DayDto {
                     date: date.key(),
                     label: weekday_label(date).to_string(),
@@ -4802,12 +4808,19 @@ pub fn bot_status(host: State<'_, BotHost>) -> BotStatus {
     host.status()
 }
 
-/// 每日统计（最近 7 天；文件缺失或损坏返回全零 7 天，不报错）。
+/// 每日统计（B1：`days` 区间天数省略时默认 7，`mode` 模式 id 省略时
+/// 默认全模式；文件缺失或损坏返回全零区间，不报错）。
 /// async：每次调用都读盘 + 解析 `daily-stats.json`，放阻塞线程池，
 /// 不占 UI 线程（前端首页每 5s 轮询一次）。
 #[tauri::command(rename_all = "snake_case")]
-pub async fn get_daily_stats(app: AppHandle) -> DailyStatsDto {
-    run_blocking(app, BotHost::daily_stats).await
+pub async fn get_daily_stats(
+    app: AppHandle,
+    days: Option<u32>,
+    mode: Option<String>,
+) -> DailyStatsDto {
+    let days = days.unwrap_or(7) as usize;
+    let mode = mode.unwrap_or_default();
+    run_blocking(app, move |host| host.daily_stats(days, &mode)).await
 }
 
 /// 配置原样 JSON（`AppConfig` PascalCase）。
@@ -5398,7 +5411,7 @@ mod tests {
     #[test]
     fn daily_stats_missing_file_is_all_zero_week() {
         let host = BotHost::new();
-        let stats = host.daily_stats();
+        let stats = host.daily_stats(7, "all");
         assert_eq!(stats.days.len(), 7);
         assert_eq!(stats.week_total_matches, 0);
         assert_eq!(stats.week_total_minutes, 0.0);
@@ -5406,6 +5419,10 @@ mod tests {
         // 日期连续 7 天、label 为星期简称。
         assert!(stats.days.iter().all(|d| d.label.starts_with('周')));
         assert!(stats.days.iter().all(|d| d.matches == 0));
+        // 区间参数：30 天返回 30 条；超界钳制到 60 天。
+        assert_eq!(host.daily_stats(30, "all").days.len(), 30);
+        assert_eq!(host.daily_stats(0, "all").days.len(), 1);
+        assert_eq!(host.daily_stats(999, "all").days.len(), 60);
     }
 
     /// 批量测速的结果要落到目标表上（真机踩到：测完「已测 160/155」但每行还显示 —），
