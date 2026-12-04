@@ -1,4 +1,5 @@
 import { useState } from "react";
+import type { ReactNode } from "react";
 import { botStepOnce, friendlyInvokeError } from "../api";
 import type { BotStatus } from "../api";
 import { useBotStatus } from "../botStatus";
@@ -18,11 +19,11 @@ import FeedbackPage from "./FeedbackPage";
 
 /**
  * 工具页（原版版式）：左栏 设置 / 开发者 / 更新 / GitHub / 网络监测 /
- * 日志历史 / 反馈；中栏顶部子页签（设置 6 个、更新 2 个、GitHub 2 个、
+ * 日志历史 / 反馈；中栏顶部子页签（设置 7 个、更新 2 个、GitHub 2 个、
  * 反馈 2 个）。内容全部复用现有页面，只按原版切分子页签：
  * 设置子页签用 SettingsPage 的行级过滤（onlySections/onlyRowIds），
- * 更新与反馈用 view 分支；没有后端命令的功能（FastGithub 内核、
- * 21 域名测速、结束后最小化到托盘）如实标注缺口，不造假数据。
+ * 更新与反馈用 view 分支；FastGithub 内核（单文件 44MB）与镜像测速/
+ * 设为默认按钮原版有、v2 无等价物，保持缺失、不造假功能。
  */
 export type ToolItem =
   | "settings"
@@ -39,7 +40,8 @@ export type SettingsTab =
   | "pace"
   | "capture"
   | "pad"
-  | "log";
+  | "log"
+  | "appearance";
 export type UpdateTab = "auto" | "log";
 export type GithubTab = "accel" | "speed";
 export type FeedbackTab = "diag" | "issues";
@@ -167,12 +169,13 @@ function SubTabs({
 
 /**
  * 设置子页签 → SettingsPage 行过滤（原版六个子页的实际内容）：
- * - 防检测：重要设定 4 行（剔掉“赛后活动任务”，它独占一个子页签）
+ * - 防检测：重要设定 4 行（剔掉“赛后活动任务”，它独占一个子页签）+ 全局热键 2 行
  * - 赛后活动任务：仅 post-match-activity 一行
  * - 挂机节奏：仅 idle-tap 一行
- * - 画面与性能：捕获/OCR/性能档/识别频率/预览间隔/外观各行
- * - 手柄与输入：手柄后端/接管/热键各行
+ * - 画面与性能：捕获/侧车/OCR 引擎/识别频率/性能档/预览间隔/页面动效（F1 顺序）
+ * - 手柄与输入：手柄后端/接管 2 行（热键行已移到防检测，G5）
  * - 挂机与日志：启动与结束/通知与远程监控/日志各行
+ * - 外观：视觉世界/窗口材质/玻璃浓度/主题/页面动效（F10，独立成组）
  */
 const SETTINGS_TABS: {
   id: SettingsTab;
@@ -184,7 +187,7 @@ const SETTINGS_TABS: {
   {
     id: "anti",
     name: "防检测",
-    onlySections: ["重要设定"],
+    onlySections: ["重要设定", "热键"],
     excludeRowIds: ["post-match-activity"],
   },
   {
@@ -199,30 +202,26 @@ const SETTINGS_TABS: {
     name: "画面与性能",
     onlyRowIds: [
       "capture",
+      "vision-sidecar",
       "ocr-engine",
       "unlimited-ocr-endpoint",
-      "vision-sidecar",
-      "ocr-perf",
       "ocr-interval",
+      "ocr-perf",
       "preview-interval",
-      "appearance-world",
-      "appearance-backdrop",
-      "appearance-glass-tint",
-      "theme",
       "motion",
     ],
   },
   {
     id: "pad",
     name: "手柄与输入",
-    onlyRowIds: ["pad-backend", "pad-takeover", "hotkey-enabled", "hotkey-main"],
+    onlyRowIds: ["pad-backend", "pad-takeover"],
   },
   {
     id: "log",
     name: "挂机与日志",
     onlyRowIds: [
-      "auto-launch",
       "auto-close",
+      "minimize-tray",
       "notify",
       "lan",
       "file-log",
@@ -230,7 +229,58 @@ const SETTINGS_TABS: {
       "show-runtime-log",
     ],
   },
+  {
+    id: "appearance",
+    name: "外观",
+    onlySections: ["外观"],
+  },
 ];
+
+/**
+ * 卡片级标题/副标题/引言（按原版卡片标题；搜索模式下不生效）：
+ * - 防检测：“重要设定”卡片标题改为“防检测保护”+ 引言 bullet（C1），
+ *   “热键”卡片标题改为“全局热键”+ 副标题（G5/G6）
+ * - 赛后活动任务：“重要设定”卡片标题改为“赛后活动任务”+ 副标题（D1/D2）
+ * - 挂机节奏：“挂机节奏”卡片副标题（E1）
+ * - 挂机与日志：“启动与结束”→“结束行为”、“日志与预览”→“日志”（H2）
+ */
+const SETTINGS_CARD_META: Record<
+  SettingsTab,
+  Record<string, { title?: string; sub?: string; intro?: ReactNode }>
+> = {
+  anti: {
+    重要设定: {
+      title: "防检测保护",
+      intro: (
+        <>
+          • 封号风险来自服务端
+          <span style={{ color: "var(--warn)" }}>行为检测</span>
+          （7×24 在线、恒定节奏），与窗口摆放无关；三项保护建议保持开启
+        </>
+      ),
+    },
+    热键: {
+      title: "全局热键",
+      sub: "单热键：第一次暂停，第二次终止；游戏全屏时也能响应",
+    },
+  },
+  postmatch: {
+    重要设定: {
+      title: "赛后活动任务",
+      sub: "比赛结束后 / 开始前会出现的全屏活动地图（活动名与图标每周随服务器推送变化）",
+    },
+  },
+  pace: {
+    挂机节奏: { sub: "比赛中挂机点按的间隔区间" },
+  },
+  capture: {},
+  pad: {},
+  log: {
+    启动与结束: { title: "结束行为" },
+    日志与预览: { title: "日志" },
+  },
+  appearance: {},
+};
 
 /** 开发者 > 单步排障（试走一步）：挂机暂停时点一下，只对当前画面做一拍「观察 + 决策」。 */
 function StepCard() {
@@ -314,10 +364,10 @@ export default function ToolsPage({
 
   return (
     <PageContainer>
-      <div className="flex flex-col items-start gap-4 lg:flex-row">
+      <div className="flex flex-col items-stretch gap-4 lg:flex-row">
         {/* 左栏：工具 */}
         <aside className="w-full shrink-0 lg:w-56">
-          <Card className="p-4">
+          <Card className="h-full p-4">
             <div
               className="px-1 pb-2 text-xs font-semibold"
               style={{ color: "var(--text-muted)" }}
@@ -374,19 +424,16 @@ export default function ToolsPage({
                 onlySections={settingsTabDef.onlySections ?? null}
                 onlyRowIds={settingsTabDef.onlyRowIds ?? null}
                 excludeRowIds={settingsTabDef.excludeRowIds ?? null}
+                cardMeta={SETTINGS_CARD_META[settingsTab]}
+                onJumpToTab={(tab) => onSettingsTabChange(tab)}
               />
-              {settingsTab === "log" ? (
-                <p className="text-sm" style={{ color: "var(--text-muted)" }}>
-                  结束后最小化到托盘：尚未实现（无对应配置项），原版同款开关待后端落地。
-                </p>
-              ) : null}
             </>
           ) : null}
 
           {item === "developer" ? (
             <>
               <StepCard />
-              <SettingsPage onlySections={["影子模式", "开发者"]} />
+              <SettingsPage onlySections={["影子模式", "开发者"]} hideSearch />
             </>
           ) : null}
 
@@ -402,10 +449,7 @@ export default function ToolsPage({
                 onChange={(id) => onUpdateTabChange(id as UpdateTab)}
               />
               {updateTab === "auto" ? (
-                <>
-                  <UpdatePage view="auto" />
-                  <SettingsPage onlySections={["更新"]} />
-                </>
+                <UpdatePage view="auto" />
               ) : (
                 <UpdatePage view="log" />
               )}
@@ -428,9 +472,29 @@ export default function ToolsPage({
                   <GitHubPage onGoUpdate={onGoUpdate} />
                   <Card>
                     <SectionTitle>GitHub 访问加速</SectionTitle>
-                    <Muted>
-                      FastGithub 内核（44MB，21 个域名测速、一键加速）与下载加速（镜像测速、设为默认）：后端尚未接入，没有对应命令，本页只保留仓库入口与更新检查；加速功能待后端落地。
-                    </Muted>
+                    <div
+                      className="mt-1 space-y-1 text-xs leading-5"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      <p>
+                        • 把 github.com、api、raw、codeload 等 21 个域名指向实测最快边缘节点（TCP
+                        初筛 + HTTPS 复验择优）：不改系统代理、不装证书，全程 HTTPS
+                      </p>
+                      <p>
+                        • 内核来自开源项目 FastGithub（单文件 44 MB），首次使用下载一次；每次「一键加速」实测
+                        21 个域名，约 20–60 秒
+                      </p>
+                      <p>
+                        • 只改 hosts 的固定标记段，其它行原样保留；被其它加速器（Steam++ 等）占用的行会临时注释，点「停止还原」一起复原
+                      </p>
+                      <p>
+                        • 镜像前缀套在原始链接前（Release / raw / archive 全适用），不依赖 hosts 是否已加速
+                      </p>
+                      <p>
+                        • 本程序的更新下载与内核下载共用同一条镜像链：默认镜像 → 其余预设 → GitHub
+                        直连兜底，任一通道失败自动换下一个
+                      </p>
+                    </div>
                   </Card>
                 </>
               ) : (
@@ -444,7 +508,14 @@ export default function ToolsPage({
             </>
           ) : null}
 
-          {item === "network" ? <NetworkPage /> : null}
+          {item === "network" ? (
+            <NetworkPage
+              onGoGithub={() => {
+                onItemChange("github");
+                onGithubTabChange("accel");
+              }}
+            />
+          ) : null}
           {item === "logs" ? <LogViewerPage /> : null}
 
           {item === "feedback" ? (

@@ -83,13 +83,20 @@ export default function FeedbackPage({
           遇到卡死、识别异常或闪退时点这里：一键收集运行日志、环境信息与崩溃记录，打包后随
           Issue 提交即可快速定位。全程只读采集，不修改任何系统设置，也不含游戏账号密码，通常 1 分钟内生成。
         </Muted>
+        <label
+          className="mt-3 block text-sm"
+          style={{ color: "var(--text-secondary)" }}
+        >
+          补充说明（可选）：描述遇到的现象，比如卡在哪一步、点了什么没反应、什么时候开始的——会写进反馈包，帮我们更快定位。
+        </label>
         <textarea
           value={note}
           onChange={(e) => setNote(e.target.value)}
           placeholder="补充说明（可选）：当时在做什么、看到什么现象…"
           rows={3}
+          maxLength={500}
           aria-label="补充说明"
-          className="mt-3 w-full rounded-lg px-3 py-2 text-sm outline-none"
+          className="mt-2 w-full rounded-lg px-3 py-2 text-sm outline-none"
           style={{
             background: "var(--side-left)",
             color: "var(--text-primary)",

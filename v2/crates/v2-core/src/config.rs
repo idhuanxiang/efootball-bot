@@ -1216,6 +1216,8 @@ pub struct AppConfig {
     pub learning: LearningConfig,
     /// 设置面板：结束行为。
     pub auto_close_when_done: bool,
+    /// 设置面板：结束行为——结束后最小化到托盘（H3/C 组托盘项；默认关）。
+    pub minimize_to_tray_on_done: bool,
     /// 右侧实时画面的刷新间隔（毫秒）。50ms ≈ 20fps。
     pub preview_interval_ms: i32,
     /// 预览间隔默认值迁移标记（见 [`AppConfig::from_json`]）。
@@ -1310,6 +1312,7 @@ impl Default for AppConfig {
             frame_dump: FrameDumpConfig::default(),
             learning: LearningConfig::default(),
             auto_close_when_done: false,
+            minimize_to_tray_on_done: false,
             preview_interval_ms: 50,
             preview_interval_migrated: false,
             ocr_engine_migrated: true,
@@ -1832,6 +1835,7 @@ mod tests {
     "TeachingMaxMisses": 3
   },
   "AutoCloseWhenDone": false,
+  "MinimizeToTrayOnDone": false,
   "PreviewIntervalMs": 50,
   "PreviewIntervalMigrated": true,
   "OcrEngineMigrated": true,

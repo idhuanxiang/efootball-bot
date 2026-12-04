@@ -100,6 +100,14 @@ pub struct PadBackendStatus {
     pub proxy_installed: bool,
     pub proxy_path: Option<String>,
     pub message: String,
+    /// 下拉展示名（与 C# `PadBackendInfo.DisplayName` 同款）。
+    pub backend_display: String,
+    /// 程序目录代理 DLL 状态文案（G1 第 2 行）。
+    pub program_proxy: String,
+    /// 游戏进程是否正在运行（`v2_net::socket_map::game_pids`，G1 第 3 行）。
+    pub game_running: bool,
+    /// 定位到的游戏 Binaries\Win64 目录（未定位到为 `None`，G1 第 4 行）。
+    pub game_dir: Option<String>,
 }
 
 /// 选目录（`pick_dir`）。
@@ -2039,14 +2047,38 @@ pub fn pad_backend_status(host: State<'_, BotHost>) -> PadBackendStatus {
     } else {
         format!(
             "游戏目录里没有代理 DLL（{} 缺失）",
-            bin.unwrap().join(PROXY_DLLS[0]).display()
+            bin.as_ref().unwrap().join(PROXY_DLLS[0]).display()
         )
     };
+    // G1：4 行状态块（与 C# `MainWindow.Settings.cs` 的 `RefreshPadBackendState`
+    // 同款文案；`backend_display` 用 `PadBackendInfo.DisplayName` 的原版展示名）。
+    let backend_display = match cfg.pad.backend {
+        PadBackendKind::XInputProxy => "进程内代理（不占设备）".to_string(),
+        _ => "ViGEmBus 接管".to_string(),
+    };
+    let program_proxy = {
+        #[cfg(target_os = "windows")]
+        {
+            match proxy_source(PROXY_DLLS[0]) {
+                Some(_) => "已就绪（exe 同级 dll）".to_string(),
+                None => "未找到（程序目录无 xinput1_3.dll，v2 未内嵌代理 DLL）".to_string(),
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            "仅 Windows 可用".to_string()
+        }
+    };
+    let game_running = !v2_net::socket_map::game_pids().is_empty();
     PadBackendStatus {
         backend,
         proxy_installed,
         proxy_path: proxy_path.map(|p| p.to_string_lossy().into_owned()),
         message,
+        backend_display,
+        program_proxy,
+        game_running,
+        game_dir: bin.map(|d| d.to_string_lossy().into_owned()),
     }
 }
 

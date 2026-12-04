@@ -8,7 +8,6 @@ import {
 } from "../api";
 import type { LogFileEntry } from "../api";
 import {
-  AccentButton,
   Card,
   GhostButton,
   Muted,
@@ -167,24 +166,28 @@ export default function LogViewerPage() {
   return (
     <PageContainer>
       <Card>
-        <SectionTitle>日志历史</SectionTitle>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <SectionTitle>日志历史</SectionTitle>
+          <span className="flex flex-wrap items-center gap-2">
+            <GhostButton small onClick={() => void loadFiles()} disabled={loadingFiles}>
+              {loadingFiles ? "刷新中…" : "刷新"}
+            </GhostButton>
+            <GhostButton small onClick={() => void onOpenFolder()} disabled={actionBusy || !selected}>
+              打开文件夹
+            </GhostButton>
+            <GhostButton
+              small
+              danger
+              onClick={() => selected && setPendingDelete(selected)}
+              disabled={actionBusy || !selected}
+            >
+              删除选中
+            </GhostButton>
+          </span>
+        </div>
         <Muted>
           选一个日志文件，直接看内容（YAML / UTF-8，记事本可直接打开）；当前正在写入的日志文件不可删。
         </Muted>
-        <div className="mt-4 flex flex-wrap items-center gap-2">
-          <AccentButton onClick={() => void loadFiles()} disabled={loadingFiles}>
-            {loadingFiles ? "刷新中…" : "刷新"}
-          </AccentButton>
-          <GhostButton onClick={() => void onOpenFolder()} disabled={actionBusy || !selected}>
-            打开文件夹
-          </GhostButton>
-          <GhostButton
-            onClick={() => selected && setPendingDelete(selected)}
-            disabled={actionBusy || !selected}
-          >
-            删除选中
-          </GhostButton>
-        </div>
         {actionMsg ? (
           <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
             {actionMsg}

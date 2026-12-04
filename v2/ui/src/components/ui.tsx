@@ -139,11 +139,17 @@ export function GhostButton({
   onClick,
   disabled,
   title,
+  small,
+  danger,
 }: {
   children: ReactNode;
   onClick: () => void;
   disabled?: boolean;
   title?: string;
+  /** M2：标题行右侧小按钮（高 26px）。 */
+  small?: boolean;
+  /** M2：红色危险描边（如“删除选中”）。 */
+  danger?: boolean;
 }) {
   return (
     <button
@@ -151,11 +157,15 @@ export function GhostButton({
       onClick={onClick}
       disabled={disabled}
       title={title}
-      className="btn-ghost rounded-lg px-4 py-2 text-sm font-medium disabled:opacity-50"
+      className={`btn-ghost rounded-lg font-medium disabled:opacity-50 ${
+        small ? "px-3 py-1 text-xs" : "px-4 py-2 text-sm"
+      }`}
       style={{
         background: "var(--side-left)",
-        color: "var(--text-primary)",
-        border: "1px solid var(--border)",
+        color: danger ? "var(--danger)" : "var(--text-primary)",
+        border: danger
+          ? "1px solid var(--danger)"
+          : "1px solid var(--border)",
       }}
     >
       {children}
@@ -324,7 +334,8 @@ export function SettingRow({
   children,
 }: {
   title: string;
-  desc?: string;
+  /** 行说明：字符串或富文本（如高亮词、bullet 列表）。 */
+  desc?: ReactNode;
   badge?: string;
   warn?: string;
   children: ReactNode;

@@ -26,8 +26,8 @@ export const MOTION_MODES: readonly {
   desc: string;
 }[] = [
   { id: "system", name: "跟随系统", desc: "按系统减弱动态设置" },
-  { id: "reduced", name: "强制关闭", desc: "所有动画静止" },
   { id: "full", name: "强制开启", desc: "全部动画正常播放" },
+  { id: "reduced", name: "强制关闭", desc: "所有动画静止" },
 ];
 
 const STORAGE_KEY = "efootball-bot.motion";

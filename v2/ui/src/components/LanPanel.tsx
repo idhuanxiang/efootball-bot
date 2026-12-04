@@ -121,20 +121,30 @@ export function LanPanel({
           onChange={(v) => onPatch((m) => ({ ...m, Port: v }))}
         />
       </span>
-      <input
-        value={token}
-        aria-label="局域网监控 Token"
-        placeholder="Token（留空 = 只允许查看、禁止操作）"
-        onChange={(e) =>
-          onPatch((m) => ({ ...m, Token: e.target.value }))
-        }
-        className="w-72 rounded-lg px-3 py-2 text-sm outline-none"
-        style={{
-          background: "var(--side-left)",
-          color: "var(--text-primary)",
-          border: "1px solid var(--border)",
-        }}
-      />
+      <Muted>
+        同一 WiFi 下手机访问 http://本机IP:{port}/?t=token
+        可看实时日志、对局动态并远程暂停/继续/单步（仅监听局域网，不上传任何数据）。
+      </Muted>
+      <label
+        className="flex flex-col items-end gap-1 text-xs"
+        style={{ color: "var(--text-muted)" }}
+      >
+        Token
+        <input
+          value={token}
+          aria-label="局域网监控 Token"
+          placeholder="Token（留空 = 只允许查看、禁止操作）"
+          onChange={(e) =>
+            onPatch((m) => ({ ...m, Token: e.target.value }))
+          }
+          className="w-72 rounded-lg px-3 py-2 text-sm outline-none"
+          style={{
+            background: "var(--side-left)",
+            color: "var(--text-primary)",
+            border: "1px solid var(--border)",
+          }}
+        />
+      </label>
       <span className="flex flex-wrap items-center justify-end gap-2">
         {status?.running ? (
           <GhostButton onClick={() => void onStop()} disabled={busy}>

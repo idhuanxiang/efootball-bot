@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useState } from "react";
-import { motion } from "framer-motion";
 import { MOTION_MODES, useMotion } from "../motion";
 import { THEMES, useTheme } from "../theme";
 import type { ThemeId } from "../theme";
@@ -61,7 +60,7 @@ export function MotionGate() {
   const { mode, reduced, setMode } = useMotion();
   return (
     <div>
-      <h3 className="text-sm font-semibold">减弱动态</h3>
+      <h3 className="text-sm font-semibold">页面动效</h3>
       <Muted>
         当前状态：
         {reduced ? "已减弱（动画静止）" : "完整动态（动画播放中）"}
@@ -87,34 +86,6 @@ export function MotionGate() {
             </button>
           );
         })}
-      </div>
-      {/* 演示元素：Framer Motion 循环浮动卡片 + CSS 呼吸圆点 */}
-      <div className="mt-4 flex items-center gap-6">
-        <motion.div
-          animate={reduced ? { y: 0 } : { y: [0, -12, 0] }}
-          transition={
-            reduced
-              ? { duration: 0 }
-              : { duration: 1.8, repeat: Infinity, ease: "easeInOut" }
-          }
-          className="flex h-20 w-36 items-center justify-center rounded-xl text-sm font-medium"
-          style={{
-            background:
-              "linear-gradient(135deg, var(--brand-from), var(--brand-to))",
-            border: "1px solid var(--border)",
-          }}
-        >
-          浮动演示卡片
-        </motion.div>
-        <span className="flex items-center gap-2 text-sm">
-          <span
-            className="demo-pulse-dot block h-3 w-3 rounded-full"
-            style={{ background: "var(--toggle)" }}
-          />
-          <span style={{ color: "var(--text-secondary)" }}>
-            呼吸圆点（减弱动态开启时静止）
-          </span>
-        </span>
       </div>
     </div>
   );

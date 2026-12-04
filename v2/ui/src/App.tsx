@@ -331,8 +331,11 @@ function Shell() {
         goTools("settings", { settingsTab: "pace" });
         break;
       case "手柄":
-      case "热键":
         goTools("settings", { settingsTab: "pad" });
+        break;
+      // G5：热键行已移到防检测页签（原版 Imp4 位置），深链跟过去。
+      case "热键":
+        goTools("settings", { settingsTab: "anti" });
         break;
       case "日志与预览":
       case "通知与远程监控":
@@ -341,8 +344,11 @@ function Shell() {
         break;
       case "捕获与识别":
       case "按键时序":
-      case "外观":
         goTools("settings", { settingsTab: "capture" });
+        break;
+      // F10：外观行已独立成“外观”组，不再归属画面与性能。
+      case "外观":
+        goTools("settings", { settingsTab: "appearance" });
         break;
       default:
         goTools("settings", { settingsTab: "anti" });

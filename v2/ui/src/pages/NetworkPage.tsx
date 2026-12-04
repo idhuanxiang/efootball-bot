@@ -175,7 +175,12 @@ const TargetRow = memo(function TargetRow({
   );
 });
 
-export default function NetworkPage() {
+export default function NetworkPage({
+  onGoGithub,
+}: {
+  /** L1：跳到工具 > GitHub > 访问加速。 */
+  onGoGithub?: () => void;
+}) {
   const [status, setStatus] = useState<NetStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [targets, setTargets] = useState<TargetDto[]>([]);
@@ -200,7 +205,7 @@ export default function NetworkPage() {
   const [measureMsg, setMeasureMsg] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<TargetDto | null>(null);
   // J3：延迟筛选（只看 ≤ N ms）+ 服务器文本筛选（纯前端）。
-  const [maxMs, setMaxMs] = useState("");
+  const [maxMs, setMaxMs] = useState("150");
   const [targetQuery, setTargetQuery] = useState("");
   // J4：全屏兼容结果反馈。
   const [fullscreenMsg, setFullscreenMsg] = useState<string | null>(null);
@@ -491,10 +496,17 @@ export default function NetworkPage() {
 
   return (
     <PageContainer>
+      {/* L8：原版页标题 + 说明。 */}
+      <div>
+        <h1 className="text-base font-semibold">国际服网络监测</h1>
+        <Muted>
+          内置 eFootball 服务器清单（游戏服走 ICMP、更新服/候选服走 TCP，与 ETK
+          工具同源）：测哪个服务器离你最近、当前能不能连。也可手动添加 IP。
+        </Muted>
+      </div>
       <Card>
         <SectionTitle>网络状态</SectionTitle>
-        {/* J1 顶部总览行：游戏服 / GitHub / 更新源三通道状态 + 刷新总览。
-            GitHub 加速快捷入口不加（加速页不存在，见报告）。 */}
+        {/* J1 顶部总览行：游戏服 / GitHub / 更新源三通道状态 + 刷新总览 + GitHub 加速入口（L1）。 */}
         {status ? (
           <div className="mt-3 flex flex-wrap items-center gap-3 text-sm">
             {(
@@ -523,6 +535,9 @@ export default function NetworkPage() {
             <GhostButton onClick={() => void loadStatus()}>
               刷新总览
             </GhostButton>
+            {onGoGithub ? (
+              <GhostButton onClick={onGoGithub}>GitHub 加速</GhostButton>
+            ) : null}
           </div>
         ) : null}
         <div className="mt-4 flex flex-wrap items-center gap-3">
@@ -674,6 +689,25 @@ export default function NetworkPage() {
               显示 {shownTargets.length} / {targets.length}
             </span>
           ) : null}
+        </div>
+        {/* L3：延迟图例（原版同款阈值）。 */}
+        <div className="mt-2 flex flex-wrap items-center gap-3 text-xs" style={{ color: "var(--text-secondary)" }}>
+          {(
+            [
+              ["<60", "var(--toggle)"],
+              ["<150", "var(--warn)"],
+              ["高", "var(--danger)"],
+              ["无响应", "var(--text-muted)"],
+            ] as const
+          ).map(([label, color]) => (
+            <span key={label} className="flex items-center gap-1.5">
+              <span
+                className="block h-2 w-2 rounded-full"
+                style={{ background: color }}
+              />
+              {label}
+            </span>
+          ))}
         </div>
         {targetsLoading ? (
           <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>

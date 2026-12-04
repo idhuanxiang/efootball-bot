@@ -431,6 +431,7 @@ export interface AppConfig {
   OcrEngine?: number;
   AutoLaunchGame?: boolean;
   AutoCloseWhenDone?: boolean;
+  MinimizeToTrayOnDone?: boolean;
   FileLogEnabled?: boolean;
   MaxLogFiles?: number;
   LogRetentionDays?: number;
@@ -503,6 +504,14 @@ export interface PadBackendStatus {
   proxy_installed: boolean;
   proxy_path: string | null;
   message: string;
+  /** 与 C# `PadBackendInfo.DisplayName` 同款的下拉展示名（G1）。 */
+  backend_display: string;
+  /** 程序目录代理 DLL 状态文案（G1 第 2 行）。 */
+  program_proxy: string;
+  /** 游戏进程是否正在运行（G1 第 3 行）。 */
+  game_running: boolean;
+  /** 定位到的游戏 Binaries\Win64 目录（未定位到为 null，G1 第 4 行）。 */
+  game_dir: string | null;
 }
 
 export interface ManualStopReport {

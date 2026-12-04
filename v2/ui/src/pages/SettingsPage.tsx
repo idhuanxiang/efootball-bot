@@ -163,6 +163,7 @@ const SCHEMA_DEFAULTS: AppConfig = {
   OcrEngine: 2,
   AutoLaunchGame: false,
   AutoCloseWhenDone: false,
+  MinimizeToTrayOnDone: false,
   FileLogEnabled: true,
   MaxLogFiles: 10,
   LogRetentionDays: 7,
@@ -228,11 +229,67 @@ function setByPath(obj: AppConfig, path: string, value: unknown): void {
   cur[parts[parts.length - 1]] = value;
 }
 
+/** 设置子页签 id（与 ToolsPage 的 SettingsTab 同构；跳转用）。 */
+export type SettingsTabId =
+  | "anti"
+  | "postmatch"
+  | "pace"
+  | "capture"
+  | "pad"
+  | "log"
+  | "appearance";
+
+/** 行 → 所属子页签（B2 全局搜索命中后“前往「X」”用；无页签的行不跳转）。 */
+const ROW_TAB: Record<string, SettingsTabId> = {
+  "background-parking": "anti",
+  "human-pacing": "anti",
+  schedule: "anti",
+  "virtual-display-park": "anti",
+  "hotkey-enabled": "anti",
+  "hotkey-main": "anti",
+  "post-match-activity": "postmatch",
+  "idle-tap": "pace",
+  capture: "capture",
+  "ocr-engine": "capture",
+  "unlimited-ocr-endpoint": "capture",
+  "vision-sidecar": "capture",
+  "ocr-interval": "capture",
+  "ocr-perf": "capture",
+  "preview-interval": "capture",
+  motion: "capture",
+  "appearance-world": "appearance",
+  "appearance-backdrop": "appearance",
+  "appearance-glass-tint": "appearance",
+  theme: "appearance",
+  "pad-backend": "pad",
+  "pad-takeover": "pad",
+  "auto-close": "log",
+  "minimize-tray": "log",
+  notify: "log",
+  lan: "log",
+  "file-log": "log",
+  "log-retention": "log",
+  "show-runtime-log": "log",
+};
+
+const TAB_NAMES: Record<SettingsTabId, string> = {
+  anti: "防检测",
+  postmatch: "赛后活动任务",
+  pace: "挂机节奏",
+  capture: "画面与性能",
+  pad: "手柄与输入",
+  log: "挂机与日志",
+  appearance: "外观",
+};
+
 interface RowDef {
   id: string;
   section: string;
   title: string;
-  desc: string;
+  /** 行说明：字符串或富文本（如高亮词、bullet 列表）。 */
+  desc: ReactNode;
+  /** desc 为富文本时供搜索用的纯文本（默认用 desc 的字符串形态）。 */
+  descText?: string;
   /** 原版「建议保持/建议开启/仅测试版」类小徽标。 */
   badge?: string;
   /** 原版黄色警告行（如“全屏模式无法移出”）。 */
@@ -380,6 +437,9 @@ export default function SettingsPage({
   onlySections,
   onlyRowIds,
   excludeRowIds,
+  cardMeta,
+  hideSearch,
+  onJumpToTab,
 }: {
   /** 外部导航带入的分组（如底部状态栏作息胶囊 → “重要设定”）；只作初始过滤，可手动清除。 */
   focusSection?: string | null;
@@ -387,10 +447,20 @@ export default function SettingsPage({
    * 工具页子页签过滤（与 focusSection 的单分组互补）：只显示这些分组；
    * onlyRowIds 只留这些行，excludeRowIds 剔掉这些行（如防检测页签剔掉
    * “赛后活动任务”行，它独占一个子页签）。三者都为空时不过滤。
+   * 注意：全局搜索命中时三者全部失效（B2），搜全量行。
    */
   onlySections?: string[] | null;
   onlyRowIds?: string[] | null;
   excludeRowIds?: string[] | null;
+  /**
+   * 卡片级标题/副标题/引言覆盖（按原版卡片标题，如防检测页签的
+   * “重要设定”卡片标题改为“防检测保护”；搜索模式下不生效）。
+   */
+  cardMeta?: Record<string, { title?: string; sub?: string; intro?: ReactNode }> | null;
+  /** J4：开发者/更新页不显示搜索行（保存行保留，页内编辑仍可保存）。 */
+  hideSearch?: boolean;
+  /** B2：全局搜索命中行的“前往「X」页签”跳转（由 ToolsPage 切页签并清空搜索）。 */
+  onJumpToTab?: (tab: SettingsTabId) => void;
 }) {
   const { theme, setTheme } = useTheme();
   const { mode: motionMode } = useMotion();
@@ -420,6 +490,9 @@ export default function SettingsPage({
   const [samplingMsg, setSamplingMsg] = useState<string | null>(null);
   const [samplingBusy, setSamplingBusy] = useState(false);
   const [manualSampleBusy, setManualSampleBusy] = useState(false);
+  // H9 打开日志文件夹
+  const [logFolderMsg, setLogFolderMsg] = useState<string | null>(null);
+  const [logFolderBusy, setLogFolderBusy] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -652,6 +725,24 @@ export default function SettingsPage({
     }
   };
 
+  const onOpenLogFolder = async () => {
+    setLogFolderBusy(true);
+    setLogFolderMsg(null);
+    try {
+      const files = await listLogFiles();
+      const first = files[0]?.path ?? "";
+      const i = Math.max(first.lastIndexOf("/"), first.lastIndexOf("\\"));
+      const dir = i > 0 ? first.slice(0, i) : "";
+      if (!dir) throw new Error("暂无日志文件，无法定位日志目录");
+      const r = await openPath(dir, false);
+      setLogFolderMsg(r.message || "已打开日志文件夹");
+    } catch (err) {
+      setLogFolderMsg(friendlyInvokeError(err));
+    } finally {
+      setLogFolderBusy(false);
+    }
+  };
+
   const rows: RowDef[] = useMemo(
     () => [
       // ---- 重要设定 F1–F5 ----
@@ -659,7 +750,7 @@ export default function SettingsPage({
         id: "background-parking",
         section: "重要设定",
         title: "后台停靠",
-        desc: "挂机开始时把游戏窗口移出屏幕停靠，停止时自动还原（异常退出下次启动也会还原）。封号风险来自服务器端行为检测（7×24 在线、恒定节奏），与窗口摆放无关；三项保护建议开启。",
+        desc: "挂机时窗口整体移出屏幕，停止时自动还原（异常退出下次启动也会还原）。",
         badge: "建议保持",
         warn: "全屏模式无法移出，请用无边框窗口",
         keywords: "后台 停靠 移出屏幕 background parking",
@@ -679,35 +770,21 @@ export default function SettingsPage({
       {
         id: "human-pacing",
         section: "重要设定",
-        title: "拟人节奏",
+        title: "拟人节奏：按键时长/间隔对数正态随机化",
         desc: "按键时长/间隔按真人节奏随机化，并随机插入「犹豫」停顿，消除恒定节奏这一机器签名。",
         badge: "建议保持",
-        keywords: "拟人 节奏 抖动 human pacing jitter",
-        paths: ["Timing.HumanPacingEnabled", "Timing.HumanJitterMs"],
+        keywords: "拟人 节奏 抖动 human pacing",
+        paths: ["Timing.HumanPacingEnabled"],
         render: (d, p) => (
-          <span className="flex items-center gap-2">
-            <Toggle
-              label="拟人节奏"
-              checked={d.Timing?.HumanPacingEnabled ?? true}
-              onChange={(v) =>
-                p((c) => {
-                  c.Timing = { ...(c.Timing ?? {}), HumanPacingEnabled: v };
-                })
-              }
-            />
-            <NumberField
-              value={d.Timing?.HumanJitterMs ?? 90}
-              ariaLabel="拟人抖动毫秒"
-              min={0}
-              max={1000}
-              suffix="ms"
-              onChange={(v) =>
-                p((c) => {
-                  c.Timing = { ...(c.Timing ?? {}), HumanJitterMs: v };
-                })
-              }
-            />
-          </span>
+          <Toggle
+            label="拟人节奏"
+            checked={d.Timing?.HumanPacingEnabled ?? true}
+            onChange={(v) =>
+              p((c) => {
+                c.Timing = { ...(c.Timing ?? {}), HumanPacingEnabled: v };
+              })
+            }
+          />
         ),
       },
       {
@@ -719,7 +796,7 @@ export default function SettingsPage({
         keywords: "作息 调度 时间 上限 漂移 schedule 休息",
         paths: ["Schedule.Enabled", "Schedule.StartTime", "Schedule.EndTime", "Schedule.DailyCapHours", "Schedule.DriftMinutes"],
         render: (d, p) => (
-          <span className="flex flex-wrap items-center gap-2">
+          <span className="flex min-w-0 max-w-full flex-col items-end gap-2">
             <Toggle
               label="作息调度"
               checked={d.Schedule?.Enabled ?? false}
@@ -729,53 +806,64 @@ export default function SettingsPage({
                 })
               }
             />
-            <TextInput
-              value={d.Schedule?.StartTime ?? "09:00"}
-              ariaLabel="作息开始时间"
-              placeholder="09:00"
-              widthClass="w-20"
-              onChange={(v) =>
-                p((c) => {
-                  c.Schedule = { ...(c.Schedule ?? {}), StartTime: v };
-                })
-              }
-            />
-            <span style={{ color: "var(--text-muted)" }}>–</span>
-            <TextInput
-              value={d.Schedule?.EndTime ?? "23:30"}
-              ariaLabel="作息结束时间"
-              placeholder="23:30"
-              widthClass="w-20"
-              onChange={(v) =>
-                p((c) => {
-                  c.Schedule = { ...(c.Schedule ?? {}), EndTime: v };
-                })
-              }
-            />
-            <DecimalField
-              value={d.Schedule?.DailyCapHours ?? 6}
-              ariaLabel="每日挂机上限小时"
-              min={0}
-              max={24}
-              suffix="h/天"
-              onChange={(v) =>
-                p((c) => {
-                  c.Schedule = { ...(c.Schedule ?? {}), DailyCapHours: v };
-                })
-              }
-            />
-            <NumberField
-              value={d.Schedule?.DriftMinutes ?? 20}
-              ariaLabel="漂移分钟"
-              min={0}
-              max={120}
-              suffix="分钟漂移"
-              onChange={(v) =>
-                p((c) => {
-                  c.Schedule = { ...(c.Schedule ?? {}), DriftMinutes: v };
-                })
-              }
-            />
+            <span className="flex flex-wrap items-center gap-x-3 gap-y-2 text-sm">
+              <span className="flex items-center gap-1">
+                <span style={{ color: "var(--text-muted)" }}>活跃时段</span>
+                <TextInput
+                  value={d.Schedule?.StartTime ?? "09:00"}
+                  ariaLabel="作息开始时间"
+                  placeholder="09:00"
+                  widthClass="w-20"
+                  onChange={(v) =>
+                    p((c) => {
+                      c.Schedule = { ...(c.Schedule ?? {}), StartTime: v };
+                    })
+                  }
+                />
+                <span style={{ color: "var(--text-muted)" }}>至</span>
+                <TextInput
+                  value={d.Schedule?.EndTime ?? "23:30"}
+                  ariaLabel="作息结束时间"
+                  placeholder="23:30"
+                  widthClass="w-20"
+                  onChange={(v) =>
+                    p((c) => {
+                      c.Schedule = { ...(c.Schedule ?? {}), EndTime: v };
+                    })
+                  }
+                />
+              </span>
+              <span className="flex items-center gap-1">
+                <span style={{ color: "var(--text-muted)" }}>每日上限</span>
+                <DecimalField
+                  value={d.Schedule?.DailyCapHours ?? 6}
+                  ariaLabel="每日挂机上限小时"
+                  min={0}
+                  max={24}
+                  suffix="小时"
+                  onChange={(v) =>
+                    p((c) => {
+                      c.Schedule = { ...(c.Schedule ?? {}), DailyCapHours: v };
+                    })
+                  }
+                />
+              </span>
+              <span className="flex items-center gap-1">
+                <span style={{ color: "var(--text-muted)" }}>启停漂移</span>
+                <NumberField
+                  value={d.Schedule?.DriftMinutes ?? 20}
+                  ariaLabel="漂移分钟"
+                  min={0}
+                  max={120}
+                  suffix="分钟"
+                  onChange={(v) =>
+                    p((c) => {
+                      c.Schedule = { ...(c.Schedule ?? {}), DriftMinutes: v };
+                    })
+                  }
+                />
+              </span>
+            </span>
           </span>
         ),
       },
@@ -783,7 +871,16 @@ export default function SettingsPage({
         id: "virtual-display-park",
         section: "重要设定",
         title: "虚拟显示器后台",
-        desc: "游戏跑在控制端看不见的屏幕（非远程登录，游戏不拒绝），渲染/捕获/手柄全部正常，物理屏幕完全看不到。仅测试版构建生效，正式版忽略该项；首次使用需安装 WHQL 签名的虚拟显示器驱动（自动静默安装）。",
+        desc: (
+          <>
+            游戏跑在
+            <span style={{ color: "var(--warn)" }}>控制台会话</span>
+            （非远程登录，游戏不拒绝），渲染/捕获/手柄全部正常，物理屏幕完全看不到。
+            仅测试版构建生效，正式版忽略该项；首次使用需安装 WHQL 签名的虚拟显示器驱动（自动静默安装）。
+          </>
+        ),
+        descText:
+          "游戏跑在控制台会话（非远程登录，游戏不拒绝），渲染/捕获/手柄全部正常，物理屏幕完全看不到。仅测试版构建生效，正式版忽略该项；首次使用需安装 WHQL 签名的虚拟显示器驱动（自动静默安装）。",
         badge: "仅测试版",
         keywords: "虚拟显示器 后台 virtual display",
         paths: ["VirtualDisplayPark.Enabled"],
@@ -802,13 +899,13 @@ export default function SettingsPage({
       {
         id: "post-match-activity",
         section: "重要设定",
-        title: "赛后活动任务",
+        title: "自动完成（推进）周任务",
         desc: "开启后在活动地图上按 Y 回初始位置 → ↑ → 下一步，循环左侧小图标旁的数字次数并领取奖励后退出；关闭（默认）时只执行退出（→ 下一步），不推进任何任务。",
         keywords: "赛后 活动 任务 周任务 post match activity",
         paths: ["PostMatchActivity.AutoAdvanceWeeklyTasks"],
         render: (d, p) => (
           <Toggle
-            label="赛后自动完成周任务"
+            label="自动完成（推进）周任务"
             checked={d.PostMatchActivity?.AutoAdvanceWeeklyTasks ?? false}
             onChange={(v) =>
               p((c) => {
@@ -827,25 +924,27 @@ export default function SettingsPage({
         keywords: "点按 间隔 比赛 idle tap",
         paths: ["Timing.IdleTapMinMs", "Timing.IdleTapMaxMs"],
         render: (d, p) => (
-          <span className="flex items-center gap-2">
+          <span className="flex items-center gap-2 text-sm">
+            <span style={{ color: "var(--text-muted)" }}>最小</span>
             <NumberField
               value={Math.round((d.Timing?.IdleTapMinMs ?? 1000) / 1000)}
               ariaLabel="比赛中点按间隔下限秒"
               min={0}
               max={30}
-              suffix="s –"
+              suffix="秒"
               onChange={(v) =>
                 p((c) => {
                   c.Timing = { ...(c.Timing ?? {}), IdleTapMinMs: v * 1000 };
                 })
               }
             />
+            <span style={{ color: "var(--text-muted)" }}>最大</span>
             <NumberField
               value={Math.round((d.Timing?.IdleTapMaxMs ?? 4000) / 1000)}
               ariaLabel="比赛中点按间隔上限秒"
               min={0}
               max={30}
-              suffix="s"
+              suffix="秒"
               onChange={(v) =>
                 p((c) => {
                   c.Timing = { ...(c.Timing ?? {}), IdleTapMaxMs: v * 1000 };
@@ -880,10 +979,34 @@ export default function SettingsPage({
         ),
       },
       {
+        id: "vision-sidecar",
+        section: "捕获与识别",
+        title: "Rust 侧车捕获",
+        desc: "把画面捕获/推理交给 vision-svc 进程（sidecar）；关闭则走进程内推理。",
+        keywords: "vision sidecar 视觉 进程",
+        paths: ["VisionSidecar.Enabled"],
+        render: (d, p) => (
+          <span className="flex items-center gap-2">
+            <Toggle
+              label="交给 vision-svc"
+              checked={d.VisionSidecar?.Enabled ?? false}
+              onChange={(v) =>
+                p((c) => {
+                  c.VisionSidecar = { ...(c.VisionSidecar ?? {}), Enabled: v };
+                })
+              }
+            />
+            <span className="text-xs" style={{ color: "var(--text-muted)" }}>
+              已就绪（开始挂机时自检）
+            </span>
+          </span>
+        ),
+      },
+      {
         id: "ocr-engine",
         section: "捕获与识别",
         title: "OCR 识别引擎",
-        desc: "前端项目共用随程序自带的离线 PP-OCRv6 Small 模型，不联网、不装第三方软件。SimdPaddle 更快更稳（真机 1085ms/帧 vs 1764ms），异常时自动回落 RapidOCR；Unlimited-OCR 是外部 VLM 服务（需自行部署 vLLM/SGLang），秒级–数十秒/帧，仅作精度参照，服务不可达自动回落 SimdPaddle。",
+        desc: "前两项共用随程序自带的离线 PP-OCRv6 Small 模型，不联网、不装第三方软件。SimdPaddle 更快更稳（真机 1085ms/帧 vs 1764ms），异常时自动回落 RapidOCR；Unlimited-OCR 是外部 VLM 服务（需自行部署 vLLM/SGLang），秒级–数十秒/帧，仅作精度参照，服务不可达自动回落 SimdPaddle。",
         keywords: "ocr 识别 引擎 rapid simdpaddle unlimited sidecar",
         paths: ["OcrEngine"],
         render: (d, p) => (
@@ -891,10 +1014,10 @@ export default function SettingsPage({
             value={d.OcrEngine ?? 2}
             ariaLabel="OCR 识别引擎"
             options={[
-              { value: 2, label: "SimdPaddle（默认）" },
-              { value: 0, label: "RapidV6" },
-              { value: 3, label: "UnlimitedOcr" },
-              { value: 4, label: "Sidecar" },
+              { value: 2, label: "SimdPaddle（推荐，默认）" },
+              { value: 0, label: "RapidOCR Small（备用）" },
+              { value: 3, label: "Unlimited-OCR（外部服务，慢）" },
+              { value: 4, label: "Rust sidecar（vision-svc，实验：更快但弱字）" },
             ]}
             onChange={(v) =>
               p((c) => {
@@ -925,19 +1048,33 @@ export default function SettingsPage({
         ),
       },
       {
-        id: "vision-sidecar",
+        id: "ocr-interval",
         section: "捕获与识别",
-        title: "交给 vision-svc",
-        desc: "把画面捕获/推理交给 vision-svc 进程（sidecar）；关闭则走进程内推理。",
-        keywords: "vision sidecar 视觉 进程",
-        paths: ["VisionSidecar.Enabled"],
+        title: "OCR 识别频率",
+        desc: (
+          <>
+            <span className="block">
+              • 识别频率为最短间隔，实际节奏 = 设定值与引擎单帧耗时取大者（具体耗时见右栏「性能」行，随机器差异很大），换引擎自动跟随
+            </span>
+            <span className="block">
+              • 比赛画面文字为零时自动放宽 3 倍（封顶 5s），弹窗一出现立即恢复
+            </span>
+          </>
+        ),
+        descText:
+          "识别频率为最短间隔，实际节奏 = 设定值与引擎单帧耗时取大者（具体耗时见右栏「性能」行，随机器差异很大），换引擎自动跟随；比赛画面文字为零时自动放宽 3 倍（封顶 5s），弹窗一出现立即恢复",
+        keywords: "识别 间隔 ocr 屏幕 帧率",
+        paths: ["Timing.OcrIntervalMs"],
         render: (d, p) => (
-          <Toggle
-            label="交给 vision-svc"
-            checked={d.VisionSidecar?.Enabled ?? false}
+          <NumberField
+            value={d.Timing?.OcrIntervalMs ?? 900}
+            ariaLabel="屏幕识别间隔（毫秒）"
+            min={100}
+            max={10000}
+            suffix="ms"
             onChange={(v) =>
               p((c) => {
-                c.VisionSidecar = { ...(c.VisionSidecar ?? {}), Enabled: v };
+                c.Timing = { ...(c.Timing ?? {}), OcrIntervalMs: v };
               })
             }
           />
@@ -947,7 +1084,7 @@ export default function SettingsPage({
         id: "ocr-perf",
         section: "捕获与识别",
         title: "OCR 性能档",
-        desc: "提速档只改检测阶段分辨率，识别模型与判定逻辑完全不变；遇到漏读可一键切回默认。侧栏会显示每轮分段耗时（取帧/OCR/YOLO/动作），完成可直接对比。",
+        desc: "提速档只改检测阶段分辨率，识别模型与判定逻辑完全不变；遇到漏读可一键切回默认。侧栏会显示每轮分段耗时（取帧/OCR/YOLO/动作），改完可直接对比。",
         keywords: "ocr 性能 提速 640 检测",
         paths: ["OcrPerf.DetLimitSideLength"],
         render: (d, p) => (
@@ -955,8 +1092,8 @@ export default function SettingsPage({
             value={d.OcrPerf?.DetLimitSideLength ?? 0}
             ariaLabel="OCR 性能档"
             options={[
-              { value: 0, label: "默认" },
-              { value: 640, label: "提速 640" },
+              { value: 0, label: "默认（精度优先）" },
+              { value: 640, label: "提速（检测 640，快约 1/3）" },
             ]}
             onChange={(v) =>
               p((c) => {
@@ -1013,44 +1150,7 @@ export default function SettingsPage({
           />
         ),
       },
-      {
-        id: "ocr-interval",
-        section: "按键时序",
-        title: "屏幕识别间隔",
-        desc: "每隔多久识别一次画面。",
-        keywords: "识别 间隔 ocr 屏幕 帧率",
-        paths: ["Timing.OcrIntervalMs"],
-        render: (d, p) => (
-          <NumberField
-            value={d.Timing?.OcrIntervalMs ?? 900}
-            ariaLabel="屏幕识别间隔（毫秒）"
-            min={100}
-            max={10000}
-            suffix="ms"
-            onChange={(v) =>
-              p((c) => {
-                c.Timing = { ...(c.Timing ?? {}), OcrIntervalMs: v };
-              })
-            }
-          />
-        ),
-      },
       // ---- 启动与结束（已有） ----
-      {
-        id: "auto-launch",
-        section: "启动与结束",
-        title: "自动启动游戏",
-        desc: "挂机开始时自动启动游戏本体。",
-        keywords: "启动 游戏 自动 launch game",
-        paths: ["AutoLaunchGame"],
-        render: (d, p) => (
-          <Toggle
-            label="自动启动游戏"
-            checked={d.AutoLaunchGame ?? false}
-            onChange={(v) => p((c) => { c.AutoLaunchGame = v; })}
-          />
-        ),
-      },
       {
         id: "auto-close",
         section: "启动与结束",
@@ -1063,6 +1163,21 @@ export default function SettingsPage({
             label="完成后自动关闭"
             checked={d.AutoCloseWhenDone ?? false}
             onChange={(v) => p((c) => { c.AutoCloseWhenDone = v; })}
+          />
+        ),
+      },
+      {
+        id: "minimize-tray",
+        section: "启动与结束",
+        title: "结束后最小化到托盘",
+        desc: "挂机全部完成后最小化到系统托盘（点托盘图标恢复），而不是关闭程序；与「完成后自动关闭」同时开启时以后者为准。",
+        keywords: "托盘 最小化 结束 tray minimize",
+        paths: ["MinimizeToTrayOnDone"],
+        render: (d, p) => (
+          <Toggle
+            label="结束后最小化到托盘"
+            checked={d.MinimizeToTrayOnDone ?? false}
+            onChange={(v) => p((c) => { c.MinimizeToTrayOnDone = v; })}
           />
         ),
       },
@@ -1080,8 +1195,8 @@ export default function SettingsPage({
               value={d.Pad?.Backend ?? 1}
               ariaLabel="手柄后端"
               options={[
-                { value: 1, label: "进程内代理（默认）" },
-                { value: 0, label: "ViGEmBus" },
+                { value: 1, label: "进程内代理（不占设备）" },
+                { value: 0, label: "ViGEmBus 接管" },
               ]}
               onChange={(v) =>
                 p((c) => {
@@ -1089,12 +1204,40 @@ export default function SettingsPage({
                 })
               }
             />
-            <span
-              className="max-w-full break-all text-right text-xs"
-              style={{ color: "var(--text-secondary)" }}
-            >
-              {padStatus ? padStatus.message : "正在读取手柄后端状态…"}
-            </span>
+            {padStatus ? (
+              <span
+                className="max-w-full rounded-lg px-3 py-2 text-left text-xs leading-5"
+                style={{
+                  background: "var(--side-left)",
+                  color: "var(--text-secondary)",
+                }}
+              >
+                <span className="block">
+                  当前后端：{padStatus.backend_display}（切换后下次开始挂机生效）
+                </span>
+                <span className="block">程序目录代理：{padStatus.program_proxy}</span>
+                {padStatus.game_running ? (
+                  <span className="block">
+                    游戏正在运行：投放/替换代理后需要重启游戏才会加载新的 xinput1_3.dll
+                  </span>
+                ) : null}
+                <span className="block">
+                  游戏：
+                  {padStatus.game_dir
+                    ? padStatus.proxy_installed
+                      ? `已投放 — ${padStatus.game_dir}`
+                      : `未投放 — ${padStatus.game_dir}`
+                    : "未定位到游戏目录"}
+                </span>
+              </span>
+            ) : (
+              <span
+                className="max-w-full break-all text-right text-xs"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                正在读取手柄后端状态…
+              </span>
+            )}
             <span className="flex flex-wrap items-center gap-2">
               <TextInput
                 value={gameDir}
@@ -1180,7 +1323,7 @@ export default function SettingsPage({
         id: "hotkey-main",
         section: "热键",
         title: "主热键",
-        desc: "输入键名（如 T、F5、Enter），勾选修饰键；或点「点击记录」后按一次键/鼠标键直接录制。",
+        desc: "输入键名（如 T、F5、Enter），勾选修饰键；或点「点击记录」后按一次键/鼠标键直接录制。运行中第一次按 = 暂停，第二次按 = 终止；恢复挂机请点界面「继续」。支持键盘任意键与鼠标键，全屏也能响应。",
         keywords: "热键 主热键 按键 ctrl shift alt win 录制 鼠标",
         paths: ["Hotkey.VirtualKey", "Hotkey.IsMouse", "Hotkey.Modifiers"],
         render: (d, p) => {
@@ -1271,7 +1414,23 @@ export default function SettingsPage({
         id: "notify",
         section: "通知与远程监控",
         title: "Webhook 通知",
-        desc: "挂机停止 / 异常 / 每场完成 / 满级检出 / 警告日志 / 运行摘要的推送开关与合并规则。",
+        desc: (
+          <>
+            挂机事件（完赛 / 满级 / 异常 / 警告 / 摘要）可实时推送到微信或群机器人；留空不发送，改动下次开始挂机生效。
+            <span className="block">
+              • 支持 GET 占位（如 {"{msg}"} 或 {"{title}"}/{"{body}"}/{"{instance}"}
+              ，适配 Server酱/PushPlus），无占位符时默认 POST JSON（飞书/钉钉）
+            </span>
+            <span className="block">
+              • 填写企微机器人地址（qyapi.weixin.qq.com）自动转为企微格式；微信免安装可在个人微信绑企微消息
+            </span>
+            <span className="block">
+              • 免费通道有条数上限（如 Server酱免费版 5 条/天），可通过下方「合并分钟」与「每日上限」控量
+            </span>
+          </>
+        ),
+        descText:
+          "挂机事件（完赛 / 满级 / 异常 / 警告 / 摘要）可实时推送到微信或群机器人；留空不发送，改动下次开始挂机生效。支持 GET 占位（如 {msg} 或 {title}/{body}/{instance}，适配 Server酱/PushPlus），无占位符时默认 POST JSON（飞书/钉钉）；填写企微机器人地址（qyapi.weixin.qq.com）自动转为企微格式；微信免安装可在个人微信绑企微消息；免费通道有条数上限（如 Server酱免费版 5 条/天），可通过下方「合并分钟」与「每日上限」控量",
         keywords: "通知 webhook 推送 远程 监控 notify",
         paths: [
           "Notify.WebhookUrl", "Notify.InstanceName", "Notify.OnStop", "Notify.OnError",
@@ -1300,28 +1459,42 @@ export default function SettingsPage({
           );
           return (
             <span className="flex max-w-md flex-col items-end gap-2">
-              <TextInput
-                value={n.WebhookUrl ?? ""}
-                ariaLabel="Webhook URL"
-                placeholder="Webhook URL（留空不发送）"
-                widthClass="w-72"
-                onChange={(v) =>
-                  p((c) => {
-                    c.Notify = { ...(c.Notify ?? {}), WebhookUrl: v };
-                  })
-                }
-              />
-              <TextInput
-                value={n.InstanceName ?? ""}
-                ariaLabel="实例名"
-                placeholder="实例名（多开时区分是哪个号）"
-                widthClass="w-72"
-                onChange={(v) =>
-                  p((c) => {
-                    c.Notify = { ...(c.Notify ?? {}), InstanceName: v };
-                  })
-                }
-              />
+              <span className="flex flex-wrap items-end gap-2">
+                <label
+                  className="flex flex-col gap-1 text-xs"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  Webhook URL
+                  <TextInput
+                    value={n.WebhookUrl ?? ""}
+                    ariaLabel="Webhook URL"
+                    placeholder="Webhook URL（留空不发送）"
+                    widthClass="w-72"
+                    onChange={(v) =>
+                      p((c) => {
+                        c.Notify = { ...(c.Notify ?? {}), WebhookUrl: v };
+                      })
+                    }
+                  />
+                </label>
+                <label
+                  className="flex flex-col gap-1 text-xs"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  实例名
+                  <TextInput
+                    value={n.InstanceName ?? ""}
+                    ariaLabel="实例名"
+                    placeholder="实例名（多开时区分是哪个号）"
+                    widthClass="w-36"
+                    onChange={(v) =>
+                      p((c) => {
+                        c.Notify = { ...(c.Notify ?? {}), InstanceName: v };
+                      })
+                    }
+                  />
+                </label>
+              </span>
               <span className="flex flex-wrap justify-end gap-x-3 gap-y-2">
                 {sw("OnStop", "停止时推送")}
                 {sw("OnError", "异常时推送")}
@@ -1461,6 +1634,17 @@ export default function SettingsPage({
               }))}
               onChange={(v) => p((c) => { c.FileLogLevel = v; })}
             />
+            <GhostButton
+              disabled={logFolderBusy}
+              onClick={() => void onOpenLogFolder()}
+            >
+              {logFolderBusy ? "打开中…" : "打开日志文件夹"}
+            </GhostButton>
+            {logFolderMsg ? (
+              <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                {logFolderMsg}
+              </span>
+            ) : null}
           </span>
         ),
       },
@@ -1503,8 +1687,8 @@ export default function SettingsPage({
       {
         id: "dry-run",
         section: "影子模式",
-        title: "影子模式 DryRun",
-        desc: "只识别、不按键：跑一遍流程看决策是否正确，用于排障。",
+        title: "影子模式（干跑验证）",
+        desc: "启用：不实际按键，只记录「本来会按什么」。感知与判定照常运行，仅拦截虚拟手柄输出并记录日志，用于版本更新后零风险验证决策（下次开始挂机生效）。",
         keywords: "影子 dry run 干跑 测试",
         paths: ["DryRun"],
         render: (d, p) => (
@@ -1520,7 +1704,7 @@ export default function SettingsPage({
         id: "frame-dump",
         section: "开发者",
         title: "智能素材与路径采样",
-        desc: "统一保存为分辨率自适应的无损 PNG 与标准 YOLO/OCR 标注（data\\samples\\日期），自动剔除黑屏过渡、静止重复帧以及过右下角「跳过」反标 btn_back 样本，未知页自动聚类并生成提示词与路径导航图。手动采样：不接管手柄、不自动点击；随左侧当前服务区监听手柄/键盘操作，采样目标界面与跳转路径。",
+        desc: "统一保存为分辨率自适应的无损 PNG 与标准 YOLO/OCR 标注（data\\samples\\日期），自动剔除黑屏过渡、静止重复帧以及过场右下角「跳过」反标 btn_back 样本，未知页自动聚类并生成提示词与路径导航图。手动采样：不接管手柄、不自动点击；随左侧当前服区监听手柄/键盘操作，采样目标界面与跳转路径。",
         keywords: "采样 素材 帧 收集 frame dump 开发者",
         paths: ["FrameDump.Enabled", "FrameDump.IntervalMs", "Learning.CollectSuspicious", "Learning.ThrottleSeconds"],
         render: (d, p) => (
@@ -1558,22 +1742,25 @@ export default function SettingsPage({
                       c.Learning = { ...(c.Learning ?? {}), CollectSuspicious: v };
                     })
                   }
-                  label="收集可疑帧"
+                  label="收集可疑帧（可随时热生效）"
                 />
-                收集可疑帧
+                收集可疑帧（可随时热生效）
               </label>
-              <NumberField
-                value={d.Learning?.ThrottleSeconds ?? 60}
-                ariaLabel="转储节流秒数"
-                min={0}
-                max={3600}
-                suffix="秒节流"
-                onChange={(v) =>
-                  p((c) => {
-                    c.Learning = { ...(c.Learning ?? {}), ThrottleSeconds: v };
-                  })
-                }
-              />
+              <span className="flex items-center gap-1 text-sm">
+                <span style={{ color: "var(--text-muted)" }}>同类节流</span>
+                <NumberField
+                  value={d.Learning?.ThrottleSeconds ?? 60}
+                  ariaLabel="转储节流秒数"
+                  min={0}
+                  max={3600}
+                  suffix="秒节流"
+                  onChange={(v) =>
+                    p((c) => {
+                      c.Learning = { ...(c.Learning ?? {}), ThrottleSeconds: v };
+                    })
+                  }
+                />
+              </span>
             </span>
             <span className="flex items-center gap-2">
               <GhostButton
@@ -1619,7 +1806,7 @@ export default function SettingsPage({
         id: "teaching",
         section: "开发者",
         title: "自学习",
-        desc: "录制操作轨迹并按模式复现；模式：关闭 / 录制 / 顺序复现 / 规则库复现。",
+        desc: "录制只监听物理手柄白名单按键与 RT，仅游戏窗口前台生效；轨迹只存 OCR 词 + 检测计数 + 按键到 data\\traces\\，不存截图、不联网。复现时画面不匹配就停手，连续 3 次不匹配自动交回正常挂机。",
         keywords: "自学习 轨迹 录制 复现 teaching 开发者",
         paths: ["Learning.TeachingEnabled", "Learning.TeachingMode", "Learning.TeachingTraceName"],
         render: (d, p) => (
@@ -1638,9 +1825,9 @@ export default function SettingsPage({
               ariaLabel="自学习模式"
               options={[
                 { value: "Off", label: "关闭" },
-                { value: "Record", label: "录制" },
-                { value: "ReplaySequential", label: "顺序复现" },
-                { value: "ReplayRuleBook", label: "规则库复现" },
+                { value: "Record", label: "录制（Record）" },
+                { value: "ReplaySequential", label: "顺序复现（Sequential）" },
+                { value: "ReplayRuleBook", label: "规则库复现（RuleBook）" },
               ]}
               onChange={(v) =>
                 p((c) => {
@@ -1648,17 +1835,20 @@ export default function SettingsPage({
                 })
               }
             />
-            <TextInput
-              value={d.Learning?.TeachingTraceName ?? "demo"}
-              ariaLabel="轨迹名"
-              placeholder="轨迹名"
-              widthClass="w-32"
-              onChange={(v) =>
-                p((c) => {
-                  c.Learning = { ...(c.Learning ?? {}), TeachingTraceName: v };
-                })
-              }
-            />
+            <span className="flex items-center gap-1 text-sm">
+              <span style={{ color: "var(--text-muted)" }}>轨迹名</span>
+              <TextInput
+                value={d.Learning?.TeachingTraceName ?? "demo"}
+                ariaLabel="轨迹名"
+                placeholder="轨迹名"
+                widthClass="w-32"
+                onChange={(v) =>
+                  p((c) => {
+                    c.Learning = { ...(c.Learning ?? {}), TeachingTraceName: v };
+                  })
+                }
+              />
+            </span>
           </span>
         ),
       },
@@ -1744,13 +1934,13 @@ export default function SettingsPage({
       {
         id: "update-startup",
         section: "更新",
-        title: "启动时检查更新",
+        title: "启动时自动检查更新",
         desc: "启动时自动检查新版本。",
         keywords: "更新 检查 启动 update",
         paths: ["Update.CheckOnStartup"],
         render: (d, p) => (
           <Toggle
-            label="启动时检查更新"
+            label="启动时自动检查更新"
             checked={d.Update?.CheckOnStartup ?? true}
             onChange={(v) =>
               p((c) => {
@@ -1763,13 +1953,13 @@ export default function SettingsPage({
       {
         id: "update-prerelease",
         section: "更新",
-        title: "包含预发布版本",
+        title: "包含测试版（pre-release）",
         desc: "检查更新时使用 pre-release tag。",
         keywords: "更新 预发布 prerelease beta",
         paths: ["Update.IncludePrerelease"],
         render: (d, p) => (
           <Toggle
-            label="包含预发布版本"
+            label="包含测试版（pre-release）"
             checked={d.Update?.IncludePrerelease ?? false}
             onChange={(v) =>
               p((c) => {
@@ -1782,13 +1972,13 @@ export default function SettingsPage({
       {
         id: "update-auto",
         section: "更新",
-        title: "自动下载并安装",
+        title: "发现更新后自动下载安装",
         desc: "发现新版本后自动下载并安装，无需手动点更新。",
         keywords: "更新 自动 下载 安装 auto",
         paths: ["Update.AutoDownloadInstall"],
         render: (d, p) => (
           <Toggle
-            label="自动下载并安装"
+            label="发现更新后自动下载安装"
             checked={d.Update?.AutoDownloadInstall ?? false}
             onChange={(v) =>
               p((c) => {
@@ -1804,6 +1994,7 @@ export default function SettingsPage({
       hotkeyText, hotkeyInvalid, capturing, captureMsg,
       padStatus, padMsg, padBusy, gameDir,
       notifyMsg, notifyBusy, samplingMsg, samplingBusy, manualSampleBusy,
+      logFolderMsg, logFolderBusy,
     ],
   );
 
@@ -1821,8 +2012,8 @@ export default function SettingsPage({
       {
         id: "motion",
         section: "外观",
-        title: "减弱动态",
-        desc: "三档可选：跟随系统 / 强制关闭 / 强制开启。",
+        title: "页面动效",
+        desc: "三档可选：跟随系统 / 强制开启 / 强制关闭。",
         keywords: "减弱动态 动画 动效 motion 动画开关",
         render: () => <MotionGate />,
       },
@@ -1830,8 +2021,10 @@ export default function SettingsPage({
     [],
   );
 
+  // F1：外观行排在最后——画面与性能页签的顺序是
+  // 捕获 → 侧车 → OCR 引擎 → 识别频率 → 性能档 → 预览间隔 → 页面动效。
   const allRows = useMemo(
-    () => [...appearanceRows, ...rows],
+    () => [...rows, ...appearanceRows],
     [appearanceRows, rows],
   );
 
@@ -1849,23 +2042,31 @@ export default function SettingsPage({
     [allRows, draft, snapshot, isDirty],
   );
 
+  const searching = tokens.length > 0;
+
   const visibleRows = useMemo(() => {
     let list = allRows;
-    if (onlySections && onlySections.length > 0)
-      list = list.filter((r) => onlySections.includes(r.section));
-    if (onlyRowIds && onlyRowIds.length > 0)
-      list = list.filter((r) => onlyRowIds.includes(r.id));
-    if (excludeRowIds && excludeRowIds.length > 0)
-      list = list.filter((r) => !excludeRowIds.includes(r.id));
-    if (sectionOnly) list = list.filter((r) => r.section === sectionOnly);
+    // B2：搜索命中时忽略页签过滤（onlySections / onlyRowIds /
+    // excludeRowIds / sectionOnly），搜全量行；否则按页签过滤。
+    if (!searching) {
+      if (onlySections && onlySections.length > 0)
+        list = list.filter((r) => onlySections.includes(r.section));
+      if (onlyRowIds && onlyRowIds.length > 0)
+        list = list.filter((r) => onlyRowIds.includes(r.id));
+      if (excludeRowIds && excludeRowIds.length > 0)
+        list = list.filter((r) => !excludeRowIds.includes(r.id));
+      if (sectionOnly) list = list.filter((r) => r.section === sectionOnly);
+    }
     if (draft) list = list.filter((r) => !r.show || r.show(draft));
     if (showDirtyOnly) list = list.filter((r) => isDirty(r));
-    if (tokens.length === 0) return list;
+    if (!searching) return list;
     return list.filter((r) => {
-      const hay = `${r.section} ${r.title} ${r.desc} ${r.keywords}`.toLowerCase();
+      const descText =
+        r.descText ?? (typeof r.desc === "string" ? r.desc : "");
+      const hay = `${r.section} ${r.title} ${descText} ${r.keywords}`.toLowerCase();
       return tokens.every((t) => hay.includes(t));
     });
-  }, [allRows, tokens, showDirtyOnly, sectionOnly, draft, isDirty, onlySections, onlyRowIds, excludeRowIds]);
+  }, [allRows, tokens, searching, showDirtyOnly, sectionOnly, draft, isDirty, onlySections, onlyRowIds, excludeRowIds]);
 
   const sections = useMemo(() => {
     const order: string[] = [];
@@ -1882,70 +2083,69 @@ export default function SettingsPage({
 
   return (
     <PageContainer>
-      <Card>
-        <SectionTitle>设置</SectionTitle>
-        <Muted>
-          关键字搜索（空格分隔可搜多个词）；改动后点「保存设置」保存。
-        </Muted>
-        <input
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder="搜索设置，例如：热键 OCR 更新…"
-          aria-label="搜索设置"
-          className="mt-3 w-full rounded-lg px-3 py-2 text-sm outline-none"
-          style={{
-            background: "var(--side-left)",
-            color: "var(--text-primary)",
-            border: "1px solid var(--border)",
-          }}
-        />
-        <div className="mt-4 flex flex-wrap items-center gap-3">
-          <AccentButton onClick={() => void save()} disabled={saving || !draft}>
-            {saving ? "保存中…" : "保存设置"}
-          </AccentButton>
-          <label className="flex cursor-pointer items-center gap-2 text-sm">
+      {/* B1：原版是子页签下的通栏搜索行，无“设置”卡片头、无说明文字；
+          搜索框通栏 + “仅看已修改”同行右；保存按钮保留在下方行
+          （自动保存是 Gap-B 的 T1/T2，不在本任务范围）。 */}
+      {!hideSearch && (
+        <div className="flex items-center gap-3">
+          <input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="搜索设置，例如：热键 OCR 更新…"
+            aria-label="搜索设置"
+            className="min-w-0 flex-1 rounded-lg px-3 py-2 text-sm outline-none"
+            style={{
+              background: "var(--side-left)",
+              color: "var(--text-primary)",
+              border: "1px solid var(--border)",
+            }}
+          />
+          <label className="flex shrink-0 cursor-pointer items-center gap-2 text-sm">
             <Toggle
               label="仅显示改动"
               checked={showDirtyOnly}
               onChange={setShowDirtyOnly}
             />
-            仅显示改动
+            仅看已修改
             {dirtyCount > 0 ? (
               <span style={{ color: "var(--text-secondary)" }}>
                 （{dirtyCount} 项）
               </span>
             ) : null}
           </label>
-          {sectionOnly ? (
-            <span className="flex items-center gap-2 text-sm">
-              <span style={{ color: "var(--text-secondary)" }}>
-                仅看「{sectionOnly}」分组
-              </span>
-              <GhostButton onClick={() => setSectionOnly(null)}>
-                显示全部
-              </GhostButton>
-            </span>
-          ) : null}
-          {saveMsg && (
-            <span className="text-sm" style={{ color: "var(--text-secondary)" }}>
-              {saveMsg}
-            </span>
-          )}
         </div>
-        {loadError && (
-          <>
-            <p className="mt-3 text-sm" style={{ color: "var(--danger)" }}>
-              {loadError}
-            </p>
-            <div className="mt-2">
-              <GhostButton onClick={() => void load()}>重试</GhostButton>
-            </div>
-          </>
+      )}
+      <div className="flex flex-wrap items-center gap-3">
+        <AccentButton onClick={() => void save()} disabled={saving || !draft}>
+          {saving ? "保存中…" : "保存设置"}
+        </AccentButton>
+        {sectionOnly ? (
+          <span className="flex items-center gap-2 text-sm">
+            <span style={{ color: "var(--text-secondary)" }}>
+              仅看「{sectionOnly}」分组
+            </span>
+            <GhostButton onClick={() => setSectionOnly(null)}>
+              显示全部
+            </GhostButton>
+          </span>
+        ) : null}
+        {saveMsg && (
+          <span className="text-sm" style={{ color: "var(--text-secondary)" }}>
+            {saveMsg}
+          </span>
         )}
-        {!draft && !loadError && (
-          <Muted>正在读取配置…</Muted>
-        )}
-      </Card>
+      </div>
+      {loadError && (
+        <>
+          <p className="text-sm" style={{ color: "var(--danger)" }}>
+            {loadError}
+          </p>
+          <div>
+            <GhostButton onClick={() => void load()}>重试</GhostButton>
+          </div>
+        </>
+      )}
+      {!draft && !loadError && <Muted>正在读取配置…</Muted>}
 
       {draft &&
         (visibleRows.length === 0 ? (
@@ -1957,36 +2157,80 @@ export default function SettingsPage({
             </Muted>
           </Card>
         ) : (
-          sections.map((sec) => (
-            <Card key={sec.name}>
-              <SectionTitle>{sec.name}</SectionTitle>
-              <div>
-                {sec.rows.map((r) =>
-                  r.id === "theme" || r.id === "motion" ? (
-                    <div
-                      key={r.id}
-                      className="border-b py-3 last:border-b-0"
-                      style={{ borderColor: "var(--border)" }}
-                    >
-                      {r.render(draft, patch)}
-                    </div>
-                  ) : (
-                    <SettingRow key={r.id} title={r.title} desc={r.desc} badge={r.badge} warn={r.warn}>
-                      {r.render(draft, patch)}
-                      {isDirty(r) ? (
-                        <GhostButton
-                          onClick={() => resetRow(r)}
-                          title="恢复为默认值"
-                        >
-                          恢复默认
-                        </GhostButton>
-                      ) : null}
-                    </SettingRow>
+          sections.map((sec) => {
+            // 搜索模式下不用 cardMeta（卡片来自多个页签，标题用原分组名）。
+            const meta = searching ? undefined : cardMeta?.[sec.name];
+            const title = meta?.title ?? sec.name;
+            // B2：搜索命中行的所属页签（去重），卡片头给“前往「X」”跳转。
+            const jumpTabs = searching
+              ? Array.from(
+                  new Set(
+                    sec.rows
+                      .map((r) => ROW_TAB[r.id])
+                      .filter((t): t is SettingsTabId => t !== undefined),
                   ),
-                )}
-              </div>
-            </Card>
-          ))
+                )
+              : [];
+            return (
+              <Card key={sec.name}>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <SectionTitle>{title}</SectionTitle>
+                  {jumpTabs.length > 0 && onJumpToTab ? (
+                    <span className="flex flex-wrap items-center gap-2">
+                      {jumpTabs.map((t) => (
+                        <GhostButton
+                          key={t}
+                          small
+                          onClick={() => {
+                            onJumpToTab(t);
+                            setQuery("");
+                          }}
+                        >
+                          前往「{TAB_NAMES[t]}」
+                        </GhostButton>
+                      ))}
+                    </span>
+                  ) : null}
+                </div>
+                {meta?.sub ? (
+                  <Muted>{meta.sub}</Muted>
+                ) : null}
+                {meta?.intro ? (
+                  <div
+                    className="mt-1 text-xs leading-5"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    {meta.intro}
+                  </div>
+                ) : null}
+                <div>
+                  {sec.rows.map((r) =>
+                    r.id === "theme" || r.id === "motion" ? (
+                      <div
+                        key={r.id}
+                        className="border-b py-3 last:border-b-0"
+                        style={{ borderColor: "var(--border)" }}
+                      >
+                        {r.render(draft, patch)}
+                      </div>
+                    ) : (
+                      <SettingRow key={r.id} title={r.title} desc={r.desc} badge={r.badge} warn={r.warn}>
+                        {r.render(draft, patch)}
+                        {isDirty(r) ? (
+                          <GhostButton
+                            onClick={() => resetRow(r)}
+                            title="恢复为默认值"
+                          >
+                            恢复默认
+                          </GhostButton>
+                        ) : null}
+                      </SettingRow>
+                    ),
+                  )}
+                </div>
+              </Card>
+            );
+          })
         ))}
 
       {/* 后端未接入时仍可调主题与减弱动态（M0 本地组件，不依赖后端）。 */}

@@ -4,6 +4,7 @@ import {
   friendlyInvokeError,
   getChangelog,
   getConfig,
+  setConfig,
 } from "../api";
 import type { Changelog, UpdateInfo } from "../api";
 import {
@@ -13,6 +14,7 @@ import {
   Muted,
   PageContainer,
   SectionTitle,
+  Toggle,
 } from "../components/ui";
 
 /**
@@ -40,6 +42,26 @@ export default function UpdatePage({
   const [version, setVersion] = useState("");
   const [loadingLog, setLoadingLog] = useState(false);
   const [applyMsg, setApplyMsg] = useState<string | null>(null);
+  // J3：更新开关直接放在自动更新卡内（原版同款），切换立即写配置。
+  const [upd, setUpd] = useState<{
+    CheckOnStartup: boolean;
+    IncludePrerelease: boolean;
+    AutoDownloadInstall: boolean;
+  } | null>(null);
+  const [updMsg, setUpdMsg] = useState<string | null>(null);
+
+  const onUpdToggle = (
+    key: "CheckOnStartup" | "IncludePrerelease" | "AutoDownloadInstall",
+    value: boolean,
+  ) => {
+    setUpd((prev) => (prev ? { ...prev, [key]: value } : prev));
+    setUpdMsg(null);
+    void getConfig()
+      .then((cfg) =>
+        setConfig({ ...cfg, Update: { ...(cfg.Update ?? {}), [key]: value } }),
+      )
+      .catch((err) => setUpdMsg(`保存失败：${friendlyInvokeError(err)}`));
+  };
 
   const doCheck = useCallback(async () => {
     setChecking(true);
@@ -74,6 +96,11 @@ export default function UpdatePage({
     void getConfig()
       .then((cfg) => {
         if (cfg.Update?.Repository) setRepo(cfg.Update.Repository);
+        setUpd({
+          CheckOnStartup: cfg.Update?.CheckOnStartup ?? true,
+          IncludePrerelease: cfg.Update?.IncludePrerelease ?? false,
+          AutoDownloadInstall: cfg.Update?.AutoDownloadInstall ?? false,
+        });
       })
       .catch(() => {
         /* 仓库名读不到时用默认，不阻塞更新页 */
@@ -96,6 +123,33 @@ export default function UpdatePage({
         <p className="mt-2 text-sm" style={{ color: "var(--text-secondary)" }}>
           更新从 GitHub Releases 下载；下载通道：主源 → 加速镜像 → GitHub，自动选路 + SHA256 完整性校验。检查失败时会显示失败原因，不会谎报“已是最新”。
         </p>
+        {upd ? (
+          <div className="mt-4 flex flex-col gap-2">
+            <Toggle
+              label="启动时自动检查更新"
+              checked={upd.CheckOnStartup}
+              onChange={(v) => onUpdToggle("CheckOnStartup", v)}
+            />
+            <Toggle
+              label="包含测试版（pre-release）"
+              checked={upd.IncludePrerelease}
+              onChange={(v) => onUpdToggle("IncludePrerelease", v)}
+            />
+            <Toggle
+              label="发现更新后自动下载安装"
+              checked={upd.AutoDownloadInstall}
+              onChange={(v) => onUpdToggle("AutoDownloadInstall", v)}
+            />
+            <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+              注：启动检查/自动安装为下次启动生效；「包含测试版」点检查更新时立即生效
+            </p>
+            {updMsg ? (
+              <p className="text-xs" style={{ color: "var(--danger)" }}>
+                {updMsg}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
         <div className="mt-4 flex flex-wrap items-center gap-2">
           <AccentButton onClick={() => void doCheck()} disabled={checking}>
             {checking ? "检查中…" : "检查更新"}
