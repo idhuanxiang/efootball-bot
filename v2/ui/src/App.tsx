@@ -63,6 +63,38 @@ const TOP_TABS: { id: PageId; name: string }[] = [
  * 纯浏览器预览时不渲染（浏览器自有窗口 chrome）。
  * A5：救援按钮（找回被停靠移出屏幕的游戏窗口）；A6：主题按钮（打开主题弹窗）。
  */
+/**
+ * 关于左栏图标（A1：与原版 `NavToolBtn` 一一对应，24 viewBox 描边线稿，
+ * 与全站 `ToolIcon` / `ModuleIcon` 同款笔触）：
+ * - 关于 = 圆圈 + "i"；
+ * - 法律与隐私 = 盾牌 + 对勾。
+ */
+function AboutIcon({ icon }: { icon: "about" | "legal" }) {
+  const common = {
+    width: 18,
+    height: 18,
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: 1.8,
+    strokeLinecap: "round" as const,
+    strokeLinejoin: "round" as const,
+    "aria-hidden": true,
+  };
+  if (icon === "legal") {
+    return (
+      <svg {...common}>
+        <path d="M12 3l7 3v5.2c0 4.3-2.9 7.4-7 8.8-4.1-1.4-7-4.5-7-8.8V6l7-3Z M9.3 12.1l1.9 1.9 3.6-3.7" />
+      </svg>
+    );
+  }
+  return (
+    <svg {...common}>
+      <path d="M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z M12 11.2v5 M12 7.4v.4" />
+    </svg>
+  );
+}
+
 function TitleBar({
   page,
   onGoPage,
@@ -440,7 +472,7 @@ function Shell() {
                                 type="button"
                                 onClick={() => setAboutTab(t.id)}
                                 aria-pressed={active}
-                                className="rounded-xl px-3 py-2.5 text-left text-sm font-medium outline-none"
+                                className="flex items-center gap-2 rounded-xl px-3 py-2.5 text-left text-sm font-medium outline-none"
                                 style={{
                                   background: active
                                     ? "var(--accent)"
@@ -451,6 +483,7 @@ function Shell() {
                                   border: "1px solid transparent",
                                 }}
                               >
+                                <AboutIcon icon={t.id} />
                                 {t.name}
                               </button>
                             );

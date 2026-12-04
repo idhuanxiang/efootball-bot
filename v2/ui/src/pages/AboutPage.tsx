@@ -55,7 +55,7 @@ export default function AboutPage() {
   const currentTheme = THEMES.find((t) => t.id === theme) ?? THEMES[0];
 
   return (
-    <PageContainer>
+    <PageContainer maxWidth={760}>
       <Card>
         <SectionTitle>关于</SectionTitle>
         <Muted>
@@ -118,24 +118,28 @@ export default function AboutPage() {
         <div className="mt-3 flex flex-col gap-3">
           <div>
             <div className="text-sm font-semibold">风险提示</div>
-            <p className="mt-1 text-sm leading-6" style={{ color: "var(--text-secondary)" }}>
-              本项目为非官方个人学习项目，与 KONAMI 及 eFootball
-              官方无任何关联；使用自动化工具
-              <span style={{ color: "var(--warn)" }} className="font-semibold">
-                存在账号受限或封禁的风险
-              </span>
-              ，一切后果由使用者自行承担。
-            </p>
+            <div className="mt-2">
+              <Bullet>
+                本项目为非官方个人学习项目，与 KONAMI 及 eFootball
+                官方无任何关联；使用自动化工具
+                <span style={{ color: "var(--warn)" }} className="font-semibold">
+                  存在账号受限或封禁的风险
+                </span>
+                ，一切后果由使用者自行承担。
+              </Bullet>
+            </div>
           </div>
           <div>
             <div className="text-sm font-semibold">免费与分发</div>
-            <p className="mt-1 text-sm leading-6" style={{ color: "var(--text-secondary)" }}>
-              本软件完全免费开源，
-              <span style={{ color: "var(--warn)" }} className="font-semibold">
-                严禁任何形式的倒卖、付费分发
-              </span>
-              ，或篡改/移除作者信息后二次发布。
-            </p>
+            <div className="mt-2">
+              <Bullet>
+                本软件完全免费开源，
+                <span style={{ color: "var(--warn)" }} className="font-semibold">
+                  严禁任何形式的倒卖、付费分发
+                </span>
+                ，或篡改/移除作者信息后二次发布。
+              </Bullet>
+            </div>
           </div>
         </div>
       </Card>

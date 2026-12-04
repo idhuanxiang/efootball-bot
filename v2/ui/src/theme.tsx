@@ -25,15 +25,17 @@ export interface ThemeDef {
   en: string;
   /** 色块按钮用的主色 */
   swatch: string;
+  /** T4：主题卡预览底色 = 各主题实际背景色（原版预览色），不得再用 accent 色当底。 */
+  preview: string;
 }
 
 export const THEMES: readonly ThemeDef[] = [
-  { id: "obsidian", name: "黑曜极夜", en: "Obsidian", swatch: "#f2f2f7" },
-  { id: "silver", name: "霜银流光", en: "Silver", swatch: "#e4e4e7" },
-  { id: "violet", name: "玄夜幻紫", en: "Violet", swatch: "#a855f7" },
-  { id: "emerald", name: "翡翠绿茵", en: "Emerald", swatch: "#10b981" },
-  { id: "crimson", name: "绯焰流火", en: "Crimson", swatch: "#e11d48" },
-  { id: "sky", name: "天蓝晴空", en: "Sky", swatch: "#38bdf8" },
+  { id: "obsidian", name: "黑曜极夜", en: "Obsidian", swatch: "#f2f2f7", preview: "#08080A" },
+  { id: "silver", name: "霜银流光", en: "Silver", swatch: "#e4e4e7", preview: "#2A2C32" },
+  { id: "violet", name: "玄夜幻紫", en: "Violet", swatch: "#a855f7", preview: "#1D112C" },
+  { id: "emerald", name: "翡翠绿茵", en: "Emerald", swatch: "#10b981", preview: "#0D261D" },
+  { id: "crimson", name: "绯焰流火", en: "Crimson", swatch: "#e11d48", preview: "#2B0F18" },
+  { id: "sky", name: "天蓝晴空", en: "Sky", swatch: "#38bdf8", preview: "#0A1A2A" },
 ];
 
 const STORAGE_KEY = "efootball-bot.theme";

@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { Card, Muted, PageContainer, SectionTitle } from "../components/ui";
 
 /**
@@ -5,7 +6,9 @@ import { Card, Muted, PageContainer, SectionTitle } from "../components/ui";
  * 与仓库根目录 DISCLAIMER.md 同源）。不联网、不读取用户数据。
  * 最后更新：2026-12-04。
  */
-function Block({ title, children }: { title: string; children: string }) {
+/** L3/L4：`Block` 支持富文本/高亮片段（children 为 ReactNode），
+ * 关键句用 `var(--warn)` 加粗——原版全页唯一的强调句。 */
+function Block({ title, children }: { title: string; children: ReactNode }) {
   return (
     <div
       className="rounded-xl p-4"
@@ -21,7 +24,7 @@ function Block({ title, children }: { title: string; children: string }) {
 
 export default function LegalPage() {
   return (
-    <PageContainer>
+    <PageContainer maxWidth={760}>
       <Card>
         <SectionTitle>法律与隐私</SectionTitle>
         <Muted>使用条款、数据说明与第三方许可。最后更新：2026-12-04。</Muted>
@@ -34,7 +37,11 @@ export default function LegalPage() {
             本项目由个人开发者 Henry 独立维护，与 KONAMI、eFootball 官方及任何地区的游戏代理运营方没有隶属、合作、授权或背书关系；相关名称与标识的商标、著作权归各自权利人所有。
           </Block>
           <Block title="封号风险（请务必读完）">
-            本项目通过屏幕识别与模拟输入自动操作游戏客户端，这类行为可能违反游戏的用户协议。使用本项目存在账号被警告、封禁、数据被清除的风险，后果由使用者自行承担，作者不提供申诉协助或补偿。请勿在主账号、付费账号或你无法承受损失的账号上使用。
+            本项目通过屏幕识别与模拟输入自动操作游戏客户端，这类行为可能违反游戏的用户协议。使用本项目存在账号被警告、封禁、数据被清除的风险，
+            <span style={{ color: "var(--warn)" }} className="font-semibold">
+              后果由使用者自行承担，作者不提供申诉协助或补偿
+            </span>
+            。请勿在主账号、付费账号或你无法承受损失的账号上使用。
           </Block>
           <Block title="免费与禁止转售">
             本项目无偿免费，不含付费功能、激活码或会员制。禁止二次售卖、付费分发、以本项目招揽付费代练或代打、未经授权用于商业用途，或打包进收费产品；也禁止篡改或移除作者信息后重新发布。
@@ -49,7 +56,9 @@ export default function LegalPage() {
         <SectionTitle>数据与隐私</SectionTitle>
         <div className="mt-3 flex flex-col gap-3">
           <Block title="本地保存">
-            配置、日志、截图与训练帧保存在程序目录的 data\ 下，不上传到作者服务器。
+            配置、日志、截图与训练帧保存在程序目录的{" "}
+            <span className="font-semibold">data\</span>{" "}
+            下，不上传到作者服务器。
           </Block>
           <Block title="无遥测">
             程序不含统计或遥测上报；作者不收集、不经手任何使用者数据。

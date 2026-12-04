@@ -109,7 +109,7 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
           className="mt-1 text-center text-sm"
           style={{ color: "var(--text-secondary)" }}
         >
-          背景色调随主题切换，点击卡片即刻预览
+          背景色调随主题切换，点击卡片即时预览
         </p>
 
         <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3">
@@ -131,12 +131,15 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
               >
                 <span
                   className="block h-20 rounded-xl p-2"
-                  style={{ background: t.swatch, opacity: 0.9 }}
+                  style={{ background: t.preview }}
                 >
-                  <span className="block h-2 w-8 rounded-full bg-black/25" />
-                  <span className="mt-2 block h-2 w-3/4 rounded-full bg-black/20" />
-                  <span className="mt-1.5 block h-2 w-1/2 rounded-full bg-black/20" />
-                  <span className="mt-2 block h-3 w-10 rounded-md bg-white/70" />
+                  <span className="block h-2 w-8 rounded-full bg-white/25" />
+                  <span className="mt-2 block h-2 w-3/4 rounded-full bg-white/20" />
+                  <span className="mt-1.5 block h-2 w-1/2 rounded-full bg-white/20" />
+                  <span
+                    className="mt-2 block h-3 w-10 rounded-md"
+                    style={{ background: t.swatch }}
+                  />
                 </span>
                 <span className="mt-2 flex items-center gap-1.5 text-sm font-semibold">
                   <span
@@ -239,7 +242,7 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
             value={tint}
             aria-label="液态玻璃浓度"
             onChange={(e) => setTint(Number(e.target.value))}
-            className="flex-1"
+            className="glass-tint-slider flex-1"
           />
           <span style={{ color: "var(--text-secondary)" }}>色调</span>
         </div>

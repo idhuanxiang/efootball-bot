@@ -13,6 +13,8 @@
   --text-secondary: #a1a1aa;
   --text-muted: #71717a;
   --border: rgba(255, 255, 255, 0.08);
+  /* 开关拇指：默认白色；霜银主题用深色（见 silver 块，K7）。 */
+  --toggle-thumb: #fff;
   /*
    * M3 Mica 修复：卡片用半透明 --card-glass（由各主题 --card 混 58% 透明），
    * 配合透明 body 让 Windows 的 Mica/Acrylic 底纹透出来；backdrop-filter
@@ -42,7 +44,10 @@ html[data-theme="silver"] {
   --accent-hover: #ffffff;
   --accent-glow: #f4f4f5;
   --on-accent: #111113;
-  --toggle: #30d158;
+  /* K7：霜银主题开关是浅灰轨道 + 深色拇指（原版 `toggleOn #FFE4E4E7` /
+   * `toggleThumbOn #FF111113`），不用绿色。 */
+  --toggle: #e4e4e7;
+  --toggle-thumb: #111113;
   --danger: #f87171;
   --warn: #fbbf24;
   --card: rgba(255, 255, 255, 0.12);
@@ -199,6 +204,52 @@ html[data-motion="reduced"] *::after {
 .titlebar-btn-close:hover {
   background: var(--danger);
   color: #fff;
+}
+
+/* T9：液态玻璃浓度滑杆（原版 `LiquidGlassSlider`，`Controls.xaml:1502`）：
+ * 5px 轨道、18px 白色旋钮 + 8px accent 圆心；不再用原生浏览器 range 外观。 */
+.glass-tint-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 5px;
+  border-radius: 9999px;
+  background: var(--border);
+  outline: none;
+  cursor: pointer;
+}
+
+.glass-tint-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: none;
+  background: radial-gradient(
+    circle,
+    var(--accent) 0 4px,
+    #ffffff 4px 9px
+  );
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+}
+
+.glass-tint-slider::-moz-range-track {
+  height: 5px;
+  border-radius: 9999px;
+  background: var(--border);
+}
+
+.glass-tint-slider::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: none;
+  background: radial-gradient(
+    circle,
+    var(--accent) 0 4px,
+    #ffffff 4px 9px
+  );
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
 }
 
 /* RunBar 圆形图标按钮（对齐原版 RunBarControl 的 RunBarCircleBtn：26px 圆；停止钮用 RunBarStopBtn 的危险底色）。 */

@@ -42,14 +42,30 @@ export function cardStyle(): CSSProperties {
  * PageContainer（本文件）用 staggerChildren: 0.04 驱动直接子级 Card；
  * 减弱动态开时直接渲染终态，不播动画。
  */
-export function PageContainer({ children }: { children: ReactNode }) {
+export function PageContainer({
+  children,
+  maxWidth,
+}: {
+  children: ReactNode;
+  /**
+   * 内容列限宽（左对齐，右侧留白）：只用于原版就是窄列的页
+   * （关于/法律 `MaxWidth="760"`，`AboutPage.xaml:14` / `LegalPage.xaml:14`）；
+   * 不传则满宽，别处不动。
+   */
+  maxWidth?: number;
+}) {
   const { reduced } = useMotion();
   if (reduced) {
-    return <div className="flex flex-col gap-4">{children}</div>;
+    return (
+      <div className="flex flex-col gap-4" style={{ maxWidth }}>
+        {children}
+      </div>
+    );
   }
   return (
     <motion.div
       className="flex flex-col gap-4"
+      style={{ maxWidth }}
       variants={{
         hidden: {},
         visible: { transition: { staggerChildren: 0.04 } },
@@ -97,8 +113,19 @@ export function Card({
   );
 }
 
+/** 卡片标题：原版每张卡标题前都有 3×12 Accent 竖条（`Surfaces.xaml:57`
+ * `CardTitleBar`），全站统一恢复。 */
 export function SectionTitle({ children }: { children: ReactNode }) {
-  return <h2 className="text-base font-semibold">{children}</h2>;
+  return (
+    <h2 className="flex items-center gap-2 text-base font-semibold">
+      <span
+        aria-hidden="true"
+        className="block h-3 w-[3px] shrink-0 rounded-full"
+        style={{ background: "var(--accent)" }}
+      />
+      {children}
+    </h2>
+  );
 }
 
 export function Muted({ children }: { children: ReactNode }) {
@@ -200,7 +227,9 @@ export function Toggle({
         className="absolute top-1/2 h-4 w-4 -translate-y-1/2 rounded-full transition-all"
         style={{
           left: checked ? "calc(100% - 1.25rem)" : "0.25rem",
-          background: "#fff",
+          // K7：拇指颜色按主题走——霜银主题用深色拇指（原版 `toggleThumbOn
+          // #FF111113`），其余主题白色。
+          background: checked ? "var(--toggle-thumb)" : "#fff",
         }}
       />
     </button>
