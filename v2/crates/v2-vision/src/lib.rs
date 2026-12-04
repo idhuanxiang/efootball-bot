@@ -28,6 +28,7 @@ use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use ort::ep::ExecutionProvider as _;
 use ort::session::Session;
 use ort::value::Tensor;
 use vision_svc::ocr::{ctc_decode, load_dict, rec_preprocess, DetBox};
@@ -463,6 +464,7 @@ fn load_ocr_with_int8_ladder(
     paths: &ModelPaths,
     dir: &Path,
     det_limit: u32,
+    threads: usize,
     ep: Ep,
     prefer_int8: bool,
 ) -> (Option<OcrEngine>, bool) {
@@ -503,7 +505,7 @@ fn load_ocr_with_int8_ladder(
             yolo: None,
             classes: None,
         };
-        match OcrEngine::new(&p, det_limit, 8, ep) {
+        match OcrEngine::new(&p, det_limit, threads, ep) {
             Ok(engine) => {
                 if int8 {
                     eprintln!("[v2-vision] OCR 已加载（{grade} int8 量化模型）");
@@ -531,8 +533,8 @@ fn load_ocr_with_int8_ladder(
 }
 
 impl Vision {
-    /// 从模型目录装配。`ep` 见 [`resolve_ep`]；线程数沿用 vision-svc
-    /// 主程序的口径（OCR 8 线程，YOLO 按物理核数/2 夹到 2~8）。
+    /// 从模型目录装配。`ep` 见 [`resolve_ep`]；线程数 YOLO 与 OCR 共用
+    /// [`inference_threads`]（物理核数/2 夹到 2~8，核少的机器不超配）。
     /// `options` 见 [`VisionOptions`]（调用方从 `AppConfig.ocr_perf` 传入）。
     ///
     /// 降级规则（C8）：单个模型文件缺失 → 对应引擎为 `None`；文件存在但
@@ -559,20 +561,24 @@ impl Vision {
         } else {
             options.det_limit
         };
+        // YOLO 与 OCR 共用同一线程数（核数/2 夹 2~8）：旧版 OCR 硬编码 8，
+        // 核少的机器上超配反拖慢（4 核共享 VM 实测：8 线程 OCR 中位 7.0s，
+        // 2 线程 2.5s；见 examples/ocr_timing.rs）。注意微软预编译 ORT
+        // 用 OpenMP 时 `with_intra_threads` 可能不起作用（见 ort 文档），
+        // 线程数只是尽力而为，Windows 上的主杠杆仍是 EP（DML）。
+        let threads = inference_threads();
         let yolo = match &paths.yolo {
-            Some(model) => {
-                match YoloEngine::new(model, paths.classes.as_deref(), yolo_threads(), ep) {
-                    Ok(engine) => Some(engine),
-                    Err(e) => {
-                        eprintln!("[v2-vision] YOLO 模型加载失败（{e}），YOLO 降级为不可用");
-                        None
-                    }
+            Some(model) => match YoloEngine::new(model, paths.classes.as_deref(), threads, ep) {
+                Ok(engine) => Some(engine),
+                Err(e) => {
+                    eprintln!("[v2-vision] YOLO 模型加载失败（{e}），YOLO 降级为不可用");
+                    None
                 }
-            }
+            },
             None => None,
         };
         let (ocr, ocr_int8) =
-            load_ocr_with_int8_ladder(&paths, &dir, det_limit, ep, options.prefer_int8);
+            load_ocr_with_int8_ladder(&paths, &dir, det_limit, threads, ep, options.prefer_int8);
         // 重读会话只在开关打开时建（默认关闭，与 C# OcrPerf.LineReread 一致）。
         let reread = if options.line_reread {
             match load_dict(&paths.dict) {
@@ -596,6 +602,22 @@ impl Vision {
                 "YOLO 与 OCR 模型均未加载（模型文件缺失或损坏，或 ONNX Runtime 不可用）".into(),
             );
         }
+        // 启动时一次诊断（只打一行，供真机核对实际生效的后端）：
+        // `commit_session` 的 DML/CUDA 回落分支只在注册返回 Err 时才打得出，
+        // 而 ort 2.x 的 `with_execution_providers` 在 EP 不可用时默认静默
+        // （只走 ort 自身 tracing，不落 stderr），所以“请求 dml 但实际跑 CPU”
+        // 在旧日志里是看不出来的。这里直接问 ORT 各 EP 是否可用，再结合
+        // 计时判断：DML 真生效时 OCR 应比 CPU 快数倍，否则就是静默 CPU。
+        // 注意 `is_available` 只表示 ORT 编译进了该 EP，不保证本会话能用。
+        eprintln!(
+            "[v2-vision] 推理后端：请求 {}，DirectML 可用={}，CUDA 可用={}，OCR det_limit={} 线程={} int8={}",
+            ep.name(),
+            ort::ep::DirectML::is_available().unwrap_or(false),
+            ort::ep::CUDA::is_available().unwrap_or(false),
+            det_limit,
+            threads,
+            ocr_int8
+        );
         Ok(Self {
             yolo,
             ocr,
@@ -779,7 +801,8 @@ fn fragment_lines(words: &[Word], max_lines: usize) -> Vec<std::ops::Range<usize
     lines
 }
 
-fn yolo_threads() -> usize {
+/// YOLO 与 OCR 共用的推理线程数：物理核数/2，夹到 2~8（核少的机器不超配）。
+fn inference_threads() -> usize {
     std::thread::available_parallelism()
         .map(|n| (n.get() / 2).clamp(2, 8))
         .unwrap_or(4)
