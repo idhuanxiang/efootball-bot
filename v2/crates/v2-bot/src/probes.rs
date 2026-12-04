@@ -23,6 +23,16 @@
 //!   `ToReference`），阈值与 C# 标定值一致，720p 下换算系数恰为 1.0；
 //! - `ScreenProbes.has_pixels == false` = 无像素输入（纯函数单测 /
 //!   无帧降级），各大脑退回词路行为，与 C# `frame == null` 分支一致。
+//!
+//! # 标定状态
+//!
+//! 本文件全部阈值照搬 C# 原版值，不许编数字，**未在真机帧上标定**，
+//! 等真机复验：右上角内容角 ≥10%、中央亮色 ≥60%、草地绿 ≥30%、
+//! 暗场兜底 ≥60%、右下蓝推进键 ≥12%（`compute_screen_probes`）；
+//! 跳过横幅绿勾 ≥30 / ≥15（`skip_banner_has_check`）；
+//! 黑底面板 `PANEL_LUMA` 110 / 暗像素 ≤12 / 屏外暗占比 ≥0.90
+//!（`is_dialog_panel_on_black`）；磁贴三格区间 `HUB_SLOTS`；
+//! 换人探针阈值见 `SwapProbes` 常量处的同款标注。
 
 use v2_vision::{Frame, Word};
 
@@ -457,7 +467,8 @@ fn blue_share(v: &BgraView) -> f32 {
 
 /// 「跳过比赛」横幅绿勾核验（C# `SkipBannerHasCheck`）：
 /// 固定窗（x0.930~0.990 / y0.015~0.095）基准换算绿计数 ≥30，或
-/// 「跳过比赛」词框右端自适应窗 ≥15。无像素输入时调用方不调本函数。
+/// 「跳过比赛」词框右端自适应窗 ≥15。计数阈值照搬 C#，
+/// **未在真机帧上标定**。无像素输入时调用方不调本函数。
 #[must_use]
 pub fn skip_banner_has_check(frame: &Frame, words: &[Word]) -> bool {
     if to_reference(
@@ -499,6 +510,9 @@ pub fn skip_banner_has_check(frame: &Frame, words: &[Word]) -> bool {
 }
 
 /// 对一帧算出全部探针（引擎 `observe()` 每帧调用）。
+///
+/// 判定阈值（内容角 0.10、草地绿 0.30、暗场兜底 0.60、亮色页 0.60、
+/// 蓝推进键 0.12）照搬 C# `ScreenProbe.cs`，**未在真机帧上标定**。
 #[must_use]
 pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
     let Some(v) = BgraView::from_frame(frame) else {
@@ -898,11 +912,13 @@ pub fn accent_share(frame: &Frame, word: &Word) -> f32 {
 // 黑底居中面板（`PopupBrain.IsDialogPanelOnBlack`，掉线重连版式兜底）
 // ---------------------------------------------------------------------------
 
-/// 面板亮度阈值（实机弹窗面板 200~232 浅灰，聚焦键青蓝亮度 131）。
+/// 面板亮度阈值（实机弹窗面板 200~232 浅灰，聚焦键青蓝亮度 131；
+/// C# 值，**未在真机帧上标定**）。
 const PANEL_LUMA: i32 = 110;
-/// 面板外「暗像素」的亮度上限。
+/// 面板外「暗像素」的亮度上限（C# 值，**未在真机帧上标定**）。
 const OUTSIDE_DARK_PIXEL: i32 = 12;
-/// 面板外整屏暗像素最低占比（重连帧 0.999，活动页浮面板 0.614）。
+/// 面板外整屏暗像素最低占比（重连帧 0.999，活动页浮面板 0.614；
+/// C# 值，**未在真机帧上标定**）。
 const OUTSIDE_DARK_SHARE: f64 = 0.90;
 
 /// 黑底 + 居中浅色面板：四边近黑 + 9×9 线收敛同一矩形 + 环外仍黑 +
@@ -1168,7 +1184,8 @@ fn median_chroma(frame: &Frame, x0: f64, x1: f64, y0: f64, y1: f64) -> i32 {
 // 比赛页磁贴焦点（`HubTileLocator` 像素部分）
 // ---------------------------------------------------------------------------
 
-/// 磁贴行三格的横向区间（归一化）。
+/// 磁贴行三格的横向区间（归一化；C# `HubTileLocator` 值，
+/// **未在真机帧上标定**）。
 pub const HUB_SLOTS: [(f64, f64); 3] = [(0.050, 0.340), (0.355, 0.645), (0.650, 0.950)];
 
 /// 矩形内“非近黑”像素占比（%）：亮度（29B+150G+77R）>>8 > 60。

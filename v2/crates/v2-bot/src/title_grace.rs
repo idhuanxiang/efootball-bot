@@ -14,16 +14,23 @@
 //! 宽限用 90s 仍比三场景旧的“固定 30s、无流程记忆”严格得多；
 //! 要把窗口放宽到 3 分钟需另改 `MATCH_CONTEXT_WINDOW` 的共用语义，
 //! 不在此批改动内（见最终报告）。
+//!
+//! # 标定状态
+//!
+//! 宽限档位（赛后 90s / 普通 30s）与记忆窗口（流程 180s / 赛后 120s）
+//! 照搬 C# `MatchShared.cs`，**未在真机帧上标定**（宽限是时间逻辑
+//! 而非像素阈值，但赛后链的等待是否足够仍需真机复验）。
 
 use std::time::{Duration, Instant};
 
-/// 赛后链宽限（FullTime 2 分钟内见过）。
+/// 赛后链宽限（FullTime 2 分钟内见过；C# 值，**未在真机帧上标定**）。
 pub const POST_MATCH_GRACE: Duration = Duration::from_secs(90);
-/// 普通宽限。
+/// 普通宽限（C# 值，**未在真机帧上标定**）。
 pub const NORMAL_GRACE: Duration = Duration::from_secs(30);
-/// 流程记忆窗口：InMatch / MatchStartPage / LeaguePage。
+/// 流程记忆窗口：InMatch / MatchStartPage / LeaguePage
+///（C# 值，**未在真机帧上标定**）。
 pub const FLOW_MEMORY: Duration = Duration::from_secs(180);
-/// 赛后链记忆窗口：FullTime。
+/// 赛后链记忆窗口：FullTime（C# 值，**未在真机帧上标定**）。
 pub const POST_MATCH_MEMORY: Duration = Duration::from_secs(120);
 
 /// 标题画面宽限状态机（引擎持有，三场景 + Stud 共用）。

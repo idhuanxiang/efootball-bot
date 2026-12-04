@@ -59,16 +59,19 @@ pub const MULTI_BUTTON_TRY_UP_AFTER: u32 = 3;
 pub const STRUCTURAL_CONFIRM_ROUNDS: u32 = 2;
 
 /// 聚焦按钮的亮度阈值（C# `FocusedButtonLuma` = 120：聚焦白底 230~255，
-/// 未聚焦深色 <120）。
+/// 未聚焦深色 <120；**未在真机帧上标定**）。
 pub const FOCUSED_BUTTON_LUMA: i32 = 120;
 
-/// 聚焦按钮与次高亮按钮的最小亮度差（C# `FocusedButtonGap` = 40）。
+/// 聚焦按钮与次高亮按钮的最小亮度差（C# `FocusedButtonGap` = 40；
+/// **未在真机帧上标定**）。
 pub const FOCUSED_GAP: i32 = 40;
 
-/// 浅色弹窗聚焦青蓝的填充占比阈值（C# `FocusedAccentShare` = 0.35）。
+/// 浅色弹窗聚焦青蓝的填充占比阈值（C# `FocusedAccentShare` = 0.35；
+/// **未在真机帧上标定**）。
 pub const FOCUSED_ACCENT_SHARE: f32 = 0.35;
 
-/// 浅色弹窗其余按钮的青蓝占比上限（C# `OtherAccentShareMax` = 0.175）。
+/// 浅色弹窗其余按钮的青蓝占比上限（C# `OtherAccentShareMax` = 0.175；
+/// **未在真机帧上标定**）。
 pub const OTHER_ACCENT_SHARE_MAX: f32 = 0.175;
 
 /// 掉线弹窗版式兜底的 OCR 词数上限（C# `StructuralMaxOcrWords`）。
