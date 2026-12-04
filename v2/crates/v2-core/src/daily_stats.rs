@@ -23,8 +23,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::null_as_default;
-
 /// 只保留最近这么多天，对应 `DailyStatsStore.KeepDays = 60`。
 pub const KEEP_DAYS: i64 = 60;
 
@@ -51,9 +49,24 @@ pub struct DayStat {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct DailyStatsData {
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "days_null_tolerant")]
     pub days: BTreeMap<String, DayStat>,
     pub last_mode: String,
+}
+
+/// `Days` 反序列化：整个 `Days` 为 null → 空；某天的值为 null → 只跳过那一天、
+/// 其它天保留（与 C# 的“只坏那一天”同口径；旧行为是整份文件判损坏、全部历史丢失）。
+/// 其它类型错误（如某天是数字）仍判损坏、整份从零开始（与 C# catch-all 同口径）。
+fn days_null_tolerant<'de, D>(deserializer: D) -> Result<BTreeMap<String, DayStat>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let map =
+        Option::<BTreeMap<String, Option<DayStat>>>::deserialize(deserializer)?.unwrap_or_default();
+    Ok(map
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|day| (k, day)))
+        .collect())
 }
 
 impl DailyStatsData {

@@ -42,6 +42,18 @@ fn apply_windows_vibrancy(window: &tauri::WebviewWindow) {
 }
 
 fn main() {
+    // G31 panic hook（主线程的最后一道网）：panic 时把 panic 文本 + 发生位置
+    // 写进文件日志。先走默认钩子（stderr 仍有记录），再写文件；hook 内只调
+    // `file_log::write`（它内部有锁、有降级，不会二次 panic），绝不碰
+    // `BotHost` / `state` 锁（panic 时锁可能已毒化或正被持有）。
+    // 注意：hook 只覆盖 Rust panic；worker 线程的 panic 由每拍 `catch_unwind`
+    // 捕获后走终态行；Windows 原生崩溃（访问违规、栈溢出）仍然抓不到，
+    // 那是下一阶段（崩溃转储 / SetUnhandledExceptionFilter）的事。
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default_hook(info);
+        file_log::write("error", &format!("主线程 panic（未捕获）：{info}"));
+    }));
     // N14：原来末尾是 `.expect("error while running tauri application")`——
     // 标准 Tauri 样板，只在应用构建/运行失败时触发（窗口创建失败等）。
     // 改成温和处理：打印错误后以非零码退出，不再 panic（行为等价，只是

@@ -28,10 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime};
-
-#[cfg(target_os = "windows")]
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -105,10 +102,36 @@ fn resolve_data_dir() -> PathBuf {
         _ => PathBuf::from("data"),
     };
     // MSI 默认装进 Program Files（per-machine）：exe 旁不可写时退到
-    // `%APPDATA%\eFootballBot\data`，否则配置/统计/目标表全都写不进去。
+    // `%LOCALAPPDATA%\efootball-bot\data`（不漫游，避免漫游同步大文件；
+    // 设计要求，见 v2-log-to-disk-design.md §2.2）。若老版本已在
+    // `%APPDATA%\eFootballBot\data` 落过数据（config/统计），沿用它，
+    // 不让已有机用户一夜之间丢配置；LOCALAPPDATA 也不可用时再退 APPDATA。
     ensure_writable_dir(chosen.clone())
+        .or_else(legacy_appdata_data_dir)
+        .or_else(localappdata_data_dir)
         .or_else(appdata_data_dir)
         .unwrap_or(chosen)
+}
+
+/// `%LOCALAPPDATA%\efootball-bot\data`（取不到 LOCALAPPDATA 或建目录/写探测失败时为 `None`）。
+fn localappdata_data_dir() -> Option<PathBuf> {
+    let dir = std::env::var_os("LOCALAPPDATA")
+        .map(|p| PathBuf::from(p).join("efootball-bot").join("data"))?;
+    ensure_writable_dir(dir)
+}
+
+/// 老版本回退目录里已有数据时才沿用（config 或统计文件存在即算）：
+/// 否则新回退一律走 LOCALAPPDATA，不在漫游目录里另起一套数据。
+fn legacy_appdata_data_dir() -> Option<PathBuf> {
+    let dir =
+        std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("eFootballBot").join("data"))?;
+    let has_data = dir.join("config.json").exists()
+        || dir.join("daily-stats.json").exists()
+        || dir.join("logs").exists();
+    if !has_data {
+        return None;
+    }
+    ensure_writable_dir(dir)
 }
 
 /// 目录可写就返回它（不存在时先建），不可写返回 `None`。
@@ -453,8 +476,8 @@ fn step_inner(engine: &Arc<Mutex<Option<BotEngine>>>, state: &Arc<Mutex<HostStat
 }
 
 /// 停止的自由函数版（GUI 命令与 LAN 服务共用；含通知会话结束 + 取消静音）。
-/// 文件日志由 `push_log` 的调用方（`BotHost::log`）负责，这里只写内存环——
-/// LAN 路径的日志同样进内存环，前端 `get_logs` 可见。
+/// 日志由 `push_log` 单入口负责（内存环 + 文件双写），这里只写内存环的说法
+/// 已过期：现在 `push_log` 内已同时写文件，LAN 路径同样进文件。
 fn stop_inner(
     engine: &Arc<Mutex<Option<BotEngine>>>,
     state: &Arc<Mutex<HostState>>,
@@ -809,6 +832,11 @@ pub(crate) struct HostState {
     starting: bool,
     /// N17：全局热键是否已注册成功（`GlobalHotkey::register` 的结果）。
     hotkey_available: bool,
+    /// G31：本次挂机会话的开始时刻（`start_inner` 置起；终态行算运行时长用）。
+    session_start: Option<SystemTime>,
+    /// G31：本次会话的终态行是否已写（`finish_worker` / `Drop` 二者只写一次；
+    /// `start_inner` 每次启动时复位）。
+    session_terminal_written: bool,
     /// G35：启动时缓存的警告（HDR/独显检测，Windows DXGI；检测不到为空）。
     warnings: Vec<String>,
     /// B2 事件流的发射端（`main.rs` 的 `setup` 里由 `BotHost::set_app_handle`
@@ -839,6 +867,8 @@ impl Default for HostState {
             rating: 0,
             starting: false,
             hotkey_available: false,
+            session_start: None,
+            session_terminal_written: false,
             warnings: Vec::new(),
             emitter: None,
         }
@@ -864,10 +894,13 @@ impl HostState {
     }
 
     /// 带结构化字段的日志：进环形缓冲的同时以 `bot-event` 事件发给前端
-    ///（`emitter` 已置入时；事件发不出去静默丢弃——`get_logs` 仍是兜底口）。
+    ///（`emitter` 已置入时；事件发不出去静默丢弃——`get_logs` 仍是兜底口），
+    /// 并写一份进文件日志（G31 单入口原则：`push_log` / `note_error` 的
+    /// 全部调用点自动双写，不再需要调用方各自补 `file_log::write`）。
     /// 前端契约：事件名 `bot-event`，载荷 = `LogEntry` 的 JSON；
     /// 未填的 `Option` 字段不出现在 JSON 里，旧前端按原来三个字段消费即可。
     fn push_log_full(&mut self, level: &str, fields: LogFields<'_>, message: impl Into<String>) {
+        let message = message.into();
         self.logs.push_back(LogEntry {
             ts: Local::now().to_rfc3339(),
             level: level.to_string(),
@@ -876,7 +909,7 @@ impl HostState {
             action: fields.action.map(str::to_string),
             session_id: fields.session_id,
             match_id: fields.match_id,
-            message: message.into(),
+            message: message.clone(),
         });
         while self.logs.len() > LOG_CAP {
             self.logs.pop_front();
@@ -884,6 +917,10 @@ impl HostState {
         if let (Some(app), Some(entry)) = (&self.emitter, self.logs.back()) {
             let _ = app.emit("bot-event", entry);
         }
+        // 文件与内存环在此分叉。死锁检查：`file_log::write` 拿的是另一把
+        // 独立锁（单例 `Mutex<FileLoggerCore>`），两把锁从不同时反向嵌套
+        //（`file_log` 从不回调 `state`），无死锁环；锁毒化时静默跳过。
+        file_log::write(level, &message);
     }
 
     /// 记一次错误：更新 `last_error`；只有错误文本变化时才进环形缓冲，
@@ -975,25 +1012,82 @@ impl Default for BotHost {
     }
 }
 
+impl Drop for BotHost {
+    /// 应用退出：若挂机仍在跑，写一条应用退出终态行（原因=应用退出）。
+    /// 只写文件，不碰 worker 线程与 `state` 之外的任何锁；终态行已由
+    /// `finish_worker` 写过时这里跳过（`session_terminal_written`）。
+    /// 注意：`std::process::exit` 会跳过 `Drop`（AutoCloseWhenDone 路径
+    /// 已由 `finish_worker` 写过终态行，不依赖这里）。
+    fn drop(&mut self) {
+        let (should_write, msg) = {
+            let st = lock(&self.state);
+            if st.running && st.session_start.is_some() && !st.session_terminal_written {
+                let (_, msg) = session_terminal_line(&st, StopReason::AppExit);
+                (true, msg)
+            } else {
+                (false, String::new())
+            }
+        };
+        if should_write {
+            file_log::write_sync("info", &msg);
+        }
+    }
+}
+
 impl BotHost {
     /// 新建宿主（只解析数据目录，不读配置、不启动线程、不碰目标表文件）。
-    /// 另初始化进程级文件日志（G31：`data/logs/`，配置缺失时用默认值）。
+    /// 另初始化进程级文件日志（G31：`data/logs/`；配置损坏时仍用默认值
+    /// 初始化，不让“配置坏了 = 没有日志”）。
     #[must_use]
     pub fn new() -> Self {
         let data_dir = resolve_data_dir();
         // 文件日志进程内只初始化一次（重复 `BotHost::new` 时以第一次为准）。
-        if let Ok(cfg) = AppConfig::load_from(&config_path(&data_dir), false) {
-            file_log::init_once(
-                &data_dir.join("logs"),
-                cfg.file_log_enabled,
-                &cfg.file_log_level,
-                cfg.max_log_files,
-                cfg.log_retention_days,
+        // 配置读出来就用配置值，读不出来（损坏/被锁）就用默认值先初始化——
+        // `init_once` 必须在 `if let Ok(cfg)` 之外，否则配置损坏时全程无文件日志。
+        let (log_enabled, log_level, log_max_files, log_retention) =
+            match AppConfig::load_from(&config_path(&data_dir), false) {
+                Ok(cfg) => (
+                    cfg.file_log_enabled,
+                    cfg.file_log_level,
+                    cfg.max_log_files,
+                    cfg.log_retention_days,
+                ),
+                Err(_) => {
+                    let d = AppConfig::default();
+                    (
+                        d.file_log_enabled,
+                        d.file_log_level,
+                        d.max_log_files,
+                        d.log_retention_days,
+                    )
+                }
+            };
+        file_log::init_once(
+            &data_dir.join("logs"),
+            log_enabled,
+            &log_level,
+            log_max_files,
+            log_retention,
+        );
+        let mut state = HostState::default();
+        // 上次会话未正常结束（进程被杀/崩溃/断电）：写一行 warn，同时进内存环
+        //（前端启动后第一眼就能看到）与文件（本次新段首行），不要只躺在文件里。
+        if let Some(ab) = file_log::detect_abnormal_exit(
+            &data_dir.join("logs"),
+            file_log::current_path().as_deref(),
+        ) {
+            state.push_log(
+                "warn",
+                format!(
+                    "上次会话未正常结束（开始于 {}，最后记录：{}，原因未知，疑似进程被杀/崩溃/断电）",
+                    ab.started_at,
+                    ab.last_record
+                ),
             );
         }
         Self {
             engine: Arc::new(Mutex::new(None)),
-            state: Arc::new(Mutex::new(HostState::default())),
+            state: Arc::new(Mutex::new(state)),
             net: Arc::new(Mutex::new(NetMonitor::new(data_dir.clone()))),
             net_targets: Arc::new(Mutex::new(None)),
             net_last_ms: Arc::new(Mutex::new(HashMap::new())),
@@ -1011,8 +1105,8 @@ impl BotHost {
         &self.data_dir
     }
 
-    /// 日志目录：`data/logs/`（v2 尚无文件日志写盘器，目录可能不存在；
-    /// 调用方按“不存在 = 无日志文件”处理，不报错）。
+    /// 日志目录：`data/logs/`（文件日志写盘器已接线，见 `file_log.rs`；
+    /// 目录不存在 = 尚未写过日志，调用方按“无日志文件”处理，不报错）。
     pub(crate) fn logs_dir(&self) -> PathBuf {
         self.data_dir.join("logs")
     }
@@ -1039,13 +1133,12 @@ impl BotHost {
     }
 
     fn log(&self, level: &str, message: impl Into<String>) {
-        let message = message.into();
-        lock(&self.state).push_log(level, message.clone());
-        // G31：内存环与文件日志并行写（文件写盘失败静默，不影响挂机）。
-        file_log::write(level, &message);
+        // G31 单入口：`push_log` 内已同时写文件，这里不再另写（避免双写）。
+        lock(&self.state).push_log(level, message);
     }
 
-    /// 带结构化字段的日志（B2 事件流：进环 + 发 `bot-event` + 写文件日志）。
+    /// 带结构化字段的日志（B2 事件流：进环 + 发 `bot-event` + 写文件日志，
+    /// 文件写盘由 `push_log_full` 内部完成）。
     fn log_full(
         &self,
         level: &str,
@@ -1055,7 +1148,6 @@ impl BotHost {
         session_id: Option<String>,
         message: impl Into<String>,
     ) {
-        let message = message.into();
         lock(&self.state).push_log_full(
             level,
             LogFields {
@@ -1065,9 +1157,8 @@ impl BotHost {
                 session_id,
                 ..Default::default()
             },
-            message.clone(),
+            message,
         );
-        file_log::write(level, &message);
     }
 
     /// 置入 B2 事件流的发射端（`main.rs` 的 `setup` 里调一次；重复调则覆盖）。
@@ -1281,6 +1372,8 @@ impl BotHost {
             st.last_error = None;
             st.starting = false;
             st.warnings = warnings;
+            st.session_start = Some(SystemTime::now());
+            st.session_terminal_written = false;
             st.push_log_full(
                 "info",
                 LogFields {
@@ -1292,6 +1385,25 @@ impl BotHost {
                 },
                 format!("启动场景 {scenario_id}"),
             );
+            // G31 会话开始行（与终态行配对，检测非正常退出用）：
+            // 进环 + 发事件 + 写文件，随后 fsync（终态锚点不能丢）。
+            st.push_log_full(
+                "info",
+                LogFields {
+                    module: Some("bot_host"),
+                    kind: Some("lifecycle"),
+                    action: Some("start"),
+                    session_id: Some(scenario_id.to_string()),
+                    ..Default::default()
+                },
+                format!(
+                    "{}：场景 {scenario_id} · 版本 {} · pid {} ===",
+                    file_log::SESSION_START_MARKER,
+                    env!("CARGO_PKG_VERSION"),
+                    std::process::id()
+                ),
+            );
+            file_log::sync();
         }
         // G23：通知会话开始（摘要正文由宿主拼：当前状态快照）。
         let cfg_for_notify = self.load_config();
@@ -1384,8 +1496,7 @@ impl BotHost {
     /// 未在跑时直接返回当前状态。另推停机通知 + 结束通知会话 + 取消游戏静音。
     pub fn stop(&self) -> BotStatus {
         let status = stop_inner(&self.engine, &self.state, &self.notify);
-        // `stop_inner` 只写内存环；这里把“已停止”补一份进文件日志。
-        file_log::write("info", "已停止");
+        // 终态行由 `finish_worker` 按原因写，这里不再事后补孤零零的“已停止”。
         // G10-③：工作循环结束时也会恢复一次（引擎自停路径）；这里再调一次
         // 是幂等的（无记录直接返回），覆盖降级循环 / 循环已提前退出的路径。
         self.restore_pending_pads();
@@ -2205,12 +2316,118 @@ fn save_failure_dump(data_dir: &Path, ring: &FrameRing, state: &Arc<Mutex<HostSt
     format!("异常转储已保存：{}（{}）", dir.display(), saved.join("、"))
 }
 
+/// 会话终态原因（G31：停机原因是一等公民，禁止用自由文本）。
+/// 原因必须在退出路径上产生，不能靠事后推断——各循环在 `break` 处定原因，
+/// `finish_worker` 只负责把它写出来。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopReason {
+    /// 用户点停止（GUI / LAN / 热键）。
+    UserStop,
+    /// 引擎自停（`is_stopped`，含熔断、场景完成）。
+    EngineStop,
+    /// worker 线程 panic（已被 `catch_unwind` 捕获）。
+    WorkerPanic,
+    /// 装配失败降级后退出（降级循环因 stop 标志退出，但 `last_error` 非空）。
+    DegradedExit,
+    /// 应用退出（`BotHost::drop`，挂机仍在跑时）。
+    AppExit,
+}
+
+impl StopReason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::UserStop => "用户停止",
+            Self::EngineStop => "引擎自停",
+            Self::WorkerPanic => "后台线程 panic（已捕获）",
+            Self::DegradedExit => "降级退出",
+            Self::AppExit => "应用退出",
+        }
+    }
+
+    /// 终态行级别：熔断自停为 warn（`last_error` 含“熔断”时），其余按原因。
+    fn level(self, st: &HostState) -> &'static str {
+        match self {
+            Self::WorkerPanic => "error",
+            Self::DegradedExit => "warn",
+            Self::EngineStop if st.last_error.as_deref().is_some_and(|e| e.contains("熔断")) => {
+                "warn"
+            }
+            _ => "info",
+        }
+    }
+}
+
+/// 运行时长：≥1h 记 `3h42m`，≥1m 记 `42m07s`，否则记 `15s`。
+fn format_duration(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// 会话终态行（固定格式，便于 grep 取证）：
+/// `=== 会话结束：原因=用户停止 · 场次 12（关键 3）· 满级 1 · 运行时长 3h42m ===`
+/// panic / 降级退出时附最后一条错误。
+fn session_terminal_line(st: &HostState, reason: StopReason) -> (&'static str, String) {
+    let runtime = st
+        .session_start
+        .map(|t| {
+            format_duration(
+                SystemTime::now()
+                    .duration_since(t)
+                    .unwrap_or_default()
+                    .as_secs(),
+            )
+        })
+        .unwrap_or_else(|| "-".to_string());
+    let mut msg = format!(
+        "{}：原因={} · 场次 {}（关键 {}）· 满级 {} · 运行时长 {} ===",
+        file_log::SESSION_END_MARKER,
+        reason.label(),
+        st.matches_done,
+        st.key_matches,
+        st.maxed_count,
+        runtime
+    );
+    if matches!(reason, StopReason::WorkerPanic | StopReason::DegradedExit) {
+        if let Some(e) = &st.last_error {
+            msg.push_str(&format!(" · 最后错误：{e}"));
+        }
+    }
+    (reason.level(st), msg)
+}
+
+/// 心跳行（只写文件，不进内存环，避免刷屏）：定位死亡时间的 30 分钟窗口。
+fn heartbeat_line(st: &HostState) -> String {
+    format!(
+        "心跳：仍在运行 · 场次 {} · 场景 {} · 最后动作：{}",
+        st.matches_done,
+        st.active_scenario.as_deref().unwrap_or("-"),
+        st.last_action.as_deref().unwrap_or("无")
+    )
+}
+
 /// 后台线程退出时的收尾：只有当前代的线程才能落 `running=false`
 ///（`stop` 的 Arc 身份区分新旧会话，防止已超时的旧线程把新会话的状态抹掉）。
-fn finish_worker(state: &Arc<Mutex<HostState>>, stop: &Arc<AtomicBool>) {
+/// 同时写会话终态行（原因由调用方在退出路径上定）；终态行每个会话只写一次
+///（`session_terminal_written`），`stop_inner` 先置 `running=false` 也不影响。
+fn finish_worker(state: &Arc<Mutex<HostState>>, stop: &Arc<AtomicBool>, reason: StopReason) {
     let mut st = lock(state);
-    if Arc::ptr_eq(&st.stop, stop) {
-        st.running = false;
+    if !Arc::ptr_eq(&st.stop, stop) {
+        return;
+    }
+    st.running = false;
+    if st.session_start.is_some() && !st.session_terminal_written {
+        st.session_terminal_written = true;
+        let (level, msg) = session_terminal_line(&st, reason);
+        // 进环 + 发事件 + 写文件，随后 fsync（终态行是取证锚点）。
+        st.push_log(level, msg);
+        file_log::sync();
+        // 会话结束时轻量清理：只删超期文件（不数文件数）。
+        file_log::cleanup_expired();
     }
 }
 
@@ -2289,9 +2506,22 @@ fn worker_loop_degraded(deps: LoopDeps, reason: String) {
     } = deps;
     lock(&state).note_error(reason);
     let mut watcher = NotifyWatcher::new();
-    loop {
+    // G31 心跳：每 30 分钟写一行（只写文件，不进内存环），定位死亡时间。
+    let mut last_heartbeat = Instant::now();
+    let stop_reason = loop {
         if stop.load(Ordering::Relaxed) {
-            break;
+            // 降级循环因 stop 标志退出：`last_error` 非空（装配失败的原因）
+            // 即降级退出，否则是用户停止。
+            break if lock(&state).last_error.is_some() {
+                StopReason::DegradedExit
+            } else {
+                StopReason::UserStop
+            };
+        }
+        if last_heartbeat.elapsed() >= Duration::from_secs(30 * 60) {
+            last_heartbeat = Instant::now();
+            let line = heartbeat_line(&lock(&state));
+            file_log::write("info", &line);
         }
         // 每拍的 panic 边界：闭包只借 engine/state 的 Arc，不跨 panic 持锁。
         let tick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2349,19 +2579,19 @@ fn worker_loop_degraded(deps: LoopDeps, reason: String) {
             Some(stopped)
         }));
         match tick {
-            Ok(Some(true)) | Ok(None) => break,
+            Ok(Some(true)) | Ok(None) => break StopReason::EngineStop,
             Ok(Some(false)) => {}
             Err(e) => {
                 lock(&state).note_error(format!(
                     "后台线程 panic（已捕获，挂机停止）：{}",
                     panic_payload(&e)
                 ));
-                break;
+                break StopReason::WorkerPanic;
             }
         }
         thread::sleep(TICK_INTERVAL);
-    }
-    finish_worker(&state, &stop);
+    };
+    finish_worker(&state, &stop, stop_reason);
 }
 
 /// Windows 真机循环的每拍状态（G09/G11/G24/G25/G30 共用的可变状态）。
@@ -2523,10 +2753,19 @@ fn worker_loop_windows(deps: LoopDeps) {
             v
         }
         None => {
-            lock(&state).push_log(
-                "warn",
-                "未定位到游戏窗口（游戏可能未启动），捕获器用 hwnd=0 启动",
-            );
+            // 最小化窗口 WGC 抓不到：明确告诉用户先还原窗口，而不是含糊的
+            // “未找到窗口”（`find_game_window` 已跳过最小化窗口）。
+            if crate::tools::game_window_minimized() {
+                lock(&state).push_log(
+                    "warn",
+                    "游戏窗口已最小化（WGC 无法捕获最小化窗口），请先还原窗口；捕获器用 hwnd=0 启动",
+                );
+            } else {
+                lock(&state).push_log(
+                    "warn",
+                    "未定位到游戏窗口（游戏可能未启动），捕获器用 hwnd=0 启动",
+                );
+            }
             0
         }
     };
@@ -2913,11 +3152,18 @@ fn worker_loop_windows_tick(
     pad: &mut dyn PadSink,
 ) -> bool {
     let mut engine_stopped = false;
-    loop {
+    // G31 心跳：每 30 分钟写一行（只写文件，不进内存环），定位死亡时间。
+    let mut last_heartbeat = Instant::now();
+    let reason = loop {
         if stop.load(Ordering::Relaxed) {
-            break;
+            break StopReason::UserStop;
         }
         let now = Instant::now();
+        if last_heartbeat.elapsed() >= Duration::from_secs(30 * 60) {
+            last_heartbeat = Instant::now();
+            let line = heartbeat_line(&lock(state));
+            file_log::write("info", &line);
+        }
         // G09-①：陈旧帧检测——超 10s 无新帧即重建捕获器（5s 节流），
         // 重建 3 次失败 / 3 分钟内重建 3 次 → 熔断停机。
         if tick.stale.lock().map(|s| s.is_stale(now)).unwrap_or(false)
@@ -2935,7 +3181,7 @@ fn worker_loop_windows_tick(
                 let guard = lock(engine);
                 match guard.as_ref() {
                     Some(e) => e.open_capturer_with_data_dir(tick.hwnd, &data_dir),
-                    None => break,
+                    None => break StopReason::EngineStop,
                 }
             };
             let rebuilt = match rebuilt {
@@ -2964,7 +3210,7 @@ fn worker_loop_windows_tick(
             };
             if let frame_ring::RebuildOutcome::Fuse(reason) = outcome {
                 lock(state).note_error(reason.to_string());
-                break;
+                break StopReason::EngineStop;
             }
         }
         let tick_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3110,11 +3356,11 @@ fn worker_loop_windows_tick(
             Some((stopped, had_error, outcome.restart_requested))
         }));
         match tick_result {
-            Ok(None) => break,
+            Ok(None) => break StopReason::EngineStop,
             Ok(Some((stopped, had_error, restart_requested))) => {
                 if stopped {
                     engine_stopped = true;
-                    break;
+                    break StopReason::EngineStop;
                 }
                 // G11：场景请求重启 → 在 worker 循环内执行重启编排。
                 if restart_requested {
@@ -3162,11 +3408,11 @@ fn worker_loop_windows_tick(
                     "后台线程 panic（已捕获，挂机停止）：{}",
                     panic_payload(&e)
                 ));
-                break;
+                break StopReason::WorkerPanic;
             }
         }
-    }
-    finish_worker(state, stop);
+    };
+    finish_worker(state, stop, reason);
     engine_stopped
 }
 
@@ -3609,6 +3855,85 @@ mod tests {
             "生命周期日志不应刷屏，实际 {} 条",
             logs.len()
         );
+    }
+
+    /// G31：一次启停在文件里留下配对的会话开始/终态行（Linux 走降级循环，
+    /// 终态原因=降级退出）；会话头带版本/系统/exe。
+    #[test]
+    fn file_log_session_lines_on_start_stop() {
+        let host = BotHost::new();
+        let started = host.start("intl").expect("启动应成功");
+        assert!(started.running);
+        // 等降级循环记下 last_error（装配失败的原因），再停。
+        let mut status = host.status();
+        for _ in 0..40 {
+            if status.last_error.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+            status = host.status();
+        }
+        assert!(status.last_error.is_some());
+        let stopped = host.stop();
+        assert!(!stopped.running);
+        // 终态行由 worker 线程的 finish_worker 写：最多等 2 秒让它落环。
+        let mut terminal = None;
+        for _ in 0..40 {
+            let logs = host.logs(500);
+            if let Some(l) = logs.iter().find(|l| l.message.contains("=== 会话结束")) {
+                terminal = Some(l.message.clone());
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let terminal = terminal.expect("终态行应进内存环");
+        assert!(
+            terminal.contains("原因=降级退出"),
+            "Linux 降级循环停机原因应为降级退出，实际：{terminal}"
+        );
+        assert!(terminal.contains("场次 0"), "终态行应含场次汇总");
+        assert!(terminal.contains("运行时长"), "终态行应含运行时长");
+        // 文件里有配对的会话开始/终态行（当前段；同一进程内各测试共用一段）。
+        let path = file_log::current_path().expect("文件日志应已初始化");
+        let text = fs::read_to_string(&path).expect("日志文件应可读");
+        assert!(text.contains("=== 会话开始"), "文件应有会话开始行");
+        assert!(text.contains("=== 会话结束"), "文件应有会话结束行");
+        assert!(text.contains("version: \"2.0.0\""), "会话头应有版本");
+        assert!(text.contains("os: \""), "会话头应有系统");
+    }
+
+    /// G31：`finish_worker` 按传入原因写终态行，每个会话只写一次。
+    #[test]
+    fn finish_worker_writes_terminal_line_once() {
+        let state = Arc::new(Mutex::new(HostState::default()));
+        let stop = lock(&state).stop.clone();
+        {
+            let mut st = lock(&state);
+            st.session_start = Some(SystemTime::now());
+            st.matches_done = 12;
+            st.key_matches = 3;
+            st.maxed_count = 1;
+            st.running = true;
+        }
+        finish_worker(&state, &stop, StopReason::UserStop);
+        assert!(!lock(&state).running);
+        let logs = logs_inner(&state, 10);
+        assert_eq!(logs.len(), 1);
+        assert!(
+            logs[0].message.contains("=== 会话结束：原因=用户停止"),
+            "终态行原因应为用户停止，实际：{}",
+            logs[0].message
+        );
+        assert!(logs[0].message.contains("场次 12（关键 3）"));
+        assert!(logs[0].message.contains("满级 1"));
+        assert!(logs[0].message.contains("运行时长"));
+        // 再调一次不重复写。
+        finish_worker(&state, &stop, StopReason::UserStop);
+        assert_eq!(logs_inner(&state, 10).len(), 1);
+        // 旧代线程的 finish_worker 不动新会话的状态。
+        let other_stop = Arc::new(AtomicBool::new(false));
+        finish_worker(&state, &other_stop, StopReason::EngineStop);
+        assert_eq!(logs_inner(&state, 10).len(), 1);
     }
 
     #[test]

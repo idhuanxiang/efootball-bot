@@ -263,11 +263,10 @@ fn days_null_is_empty_but_last_mode_kept() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// 偏离：某一天的值为 `null` 时，v2 整份文件判损坏、全部历史丢失；
-/// C# 会把 `null` 塞进 `Dictionary`（`GetDay` 返回 `null`，调用方再读字段会
-/// 空引用），其它天保留。本用例只锁定 v2 当前行为，不改实现。
+/// 偏离已闭合（2026-12-04）：某一天的值为 `null` 时只跳过那一天、其它天保留，
+/// 与 C# 的“只坏那一天”同口径；旧行为是整份文件判损坏、全部历史丢失。
 #[test]
-fn null_day_value_drops_whole_file() {
+fn null_day_value_keeps_other_days() {
     let dir = temp_dir("null-day");
     let path = dir.join("daily-stats.json");
     fs::write(
@@ -276,8 +275,81 @@ fn null_day_value_drops_whole_file() {
     )
     .unwrap();
     let store = DailyStatsStore::new(&path).with_utc_offset(CST);
-    assert!(store.data().days.is_empty());
-    assert_eq!(store.last_mode(), "");
+    assert_eq!(store.get_day(date(2026, 12, 3)).matches, 5);
+    assert_eq!(store.get_day(date(2026, 12, 4)).matches, 0);
+    assert!(!store.data().days.contains_key("2026-12-04"));
+    assert_eq!(store.last_mode(), "intl");
+    // 下次落盘后 null 天不再出现（写回是干净的）。
+    let t = cst(0, 10, 0, 0);
+    let mut store = store;
+    store.observe(t, Some(t), 1, 0, 0, "intl");
+    store.end_session(t + Duration::from_secs(1));
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("null"), "写回不应再有 null 天");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// “跑满一天”等效验证：同一会话以 4s 步进连续观测整整 24 小时
+///（00:00 CST → 次日 00:00 CST，21601 次 observe），跨午夜不断档：
+/// 旧天数据完整、新天从零起步、两天场次之和等于全天总数、秒数之和等于 86400。
+#[test]
+fn full_day_dense_simulation_crosses_midnight_without_gap() {
+    let dir = temp_dir("full-day-dense");
+    let path = dir.join("daily-stats.json");
+    let mut store = DailyStatsStore::new(&path).with_utc_offset(CST);
+    let start = cst(0, 0, 0, 0); // 2026-12-04 00:00:00 CST
+    let session = Some(start);
+    let dec4 = date(2026, 12, 4);
+    let dec5 = date(2026, 12, 5);
+
+    // 每 4s 一拍（≤5s gap，秒数全计）；每 2 小时 +1 场，全天 12 场。
+    let mut matches = 0;
+    for i in 0..=21_600 {
+        if i > 0 && i % 1800 == 0 {
+            matches += 1;
+        }
+        store.observe(
+            start + Duration::from_secs(i * 4),
+            session,
+            matches,
+            0,
+            0,
+            "intl",
+        );
+    }
+    store.end_session(start + Duration::from_secs(21_600 * 4 + 1));
+
+    // 内存态：旧天 11 场、新天 1 场，秒数 86396 + 4 = 86400。
+    let old = store.get_day(dec4);
+    let new = store.get_day(dec5);
+    assert_eq!(old.matches, 11, "午夜前 11 场应全在 12-04");
+    assert_eq!(new.matches, 1, "午夜整点 1 场应记到 12-05");
+    assert_eq!(old.matches + new.matches, 12, "两天之和 = 全天总数");
+    assert!(
+        (old.seconds - 86_396.0).abs() < f64::EPSILON,
+        "旧天秒数 = {}",
+        old.seconds
+    );
+    assert!(
+        (new.seconds - 4.0).abs() < f64::EPSILON,
+        "新天秒数 = {}",
+        new.seconds
+    );
+    assert!(
+        ((old.seconds + new.seconds) - 86_400.0).abs() < f64::EPSILON,
+        "两天秒数之和 = 86400"
+    );
+
+    // 落盘读回：两天都在，7 天曲线不断档。
+    let reloaded = DailyStatsStore::new(&path).with_utc_offset(CST);
+    assert_eq!(reloaded.get_day(dec4).matches, 11);
+    assert_eq!(reloaded.get_day(dec5).matches, 1);
+    let recent = reloaded.get_recent(dec5, 7);
+    assert_eq!(
+        recent.iter().map(|d| d.matches).collect::<Vec<_>>(),
+        vec![0, 0, 0, 0, 0, 11, 1]
+    );
+    assert_eq!(reloaded.last_mode(), "intl");
     let _ = fs::remove_dir_all(&dir);
 }
 

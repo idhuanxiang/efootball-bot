@@ -16,6 +16,9 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["custom-protocol"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# 模型包第二阶段：下载文件的 SHA-256 校验（ensure_model_pack）。
+# 已在 Cargo.lock 里（传递依赖），0.11.3，可离线解析。
+sha2 = "0.11"
 # M3: 宿主接线用。chrono 只为本地时区日期（每日统计的日期键与日志时间戳）；
 # v2-bot / v2-core 为引擎、场景注册表与配置/每日统计。
 chrono = "0.4"

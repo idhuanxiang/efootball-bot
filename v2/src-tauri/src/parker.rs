@@ -338,8 +338,9 @@ fn watchdog_tick(
 }
 
 /// 取窗口所属进程名（停靠记录用；失败返回空串，不阻塞停靠）。
+/// `tools::find_game_window` 复用它做进程名验证（与 C# 三别名对照）。
 #[cfg(target_os = "windows")]
-fn process_name_of_hwnd(h: windows::Win32::Foundation::HWND) -> String {
+pub(crate) fn process_name_of_hwnd(h: windows::Win32::Foundation::HWND) -> String {
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32First, Process32Next, PROCESSENTRY32, TH32CS_SNAPPROCESS,
     };
