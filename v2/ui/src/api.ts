@@ -734,8 +734,9 @@ export async function fixFullscreen(): Promise<OkMessage> {
 }
 
 export async function checkUpdate(): Promise<UpdateInfo> {
-  // 走网络（GitHub Releases API）：20 秒无响应即按失败处理，不无限“检查中…”。
-  return callTimed<UpdateInfo>("check_update", 20000);
+  // 走网络（GitHub Releases API）：后端最坏 30 秒（R2 15s + GitHub 15s 串行），
+  // 前端给 35 秒，20 秒会先超时、后端其实还在跑。
+  return callTimed<UpdateInfo>("check_update", 35000);
 }
 
 export async function getChangelog(version?: string): Promise<Changelog> {

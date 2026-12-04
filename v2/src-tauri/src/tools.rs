@@ -1314,12 +1314,16 @@ fn pick_v2_release(
 ///（现在请求走进程内 ureq、执行走阻塞线程池，两项都已消除）。
 #[tauri::command(rename_all = "snake_case")]
 pub async fn check_update(app: AppHandle) -> Result<UpdateInfo, String> {
+    // spawn_blocking 任务若 panic，JoinError 转 Err 传回前端：原来这里
+    // `.expect("更新检查任务 panic")` 会把 JoinError 再 panic 一次，日志
+    // 里成对出现两条"主线程 panic"（P0 次生问题）；命令 panic 时前端
+    // invoke 既不 resolve 也不 reject，更新页/GitHub 页的"检查中…"永不复位。
     tauri::async_runtime::spawn_blocking(move || {
         let host = app.state::<BotHost>();
         check_update_inner(host.inner())
     })
     .await
-    .expect("更新检查任务 panic")
+    .map_err(|e| format!("更新检查任务异常终止：{e}"))?
 }
 
 fn check_update_inner(host: &BotHost) -> Result<UpdateInfo, String> {
@@ -1441,12 +1445,14 @@ const ORT_NUPKG_SHA256: &str = "7e35fdb4f5adb62f01e60798e2e5ed05108f5fbbe1cca03f
 /// UI 线程（与 `check_update` 同理；原来是同步命令 + curl 子进程）。
 #[tauri::command(rename_all = "snake_case")]
 pub async fn ensure_model_pack(app: AppHandle) -> Result<OkMessage, String> {
+    // 同 check_update：JoinError 转 Err 传回前端，不二次 panic（否则模型包
+    // 下载任务 panic 时前端 invoke 永不结算）。
     tauri::async_runtime::spawn_blocking(move || {
         let host = app.state::<BotHost>();
         ensure_model_pack_inner(app.clone(), host.inner())
     })
     .await
-    .expect("模型包检查任务 panic")
+    .map_err(|e| format!("模型包检查任务异常终止：{e}"))?
 }
 
 fn ensure_model_pack_inner(app: AppHandle, host: &BotHost) -> Result<OkMessage, String> {

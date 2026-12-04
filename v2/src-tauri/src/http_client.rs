@@ -16,12 +16,31 @@ use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+
 /// 带全局超时的 agent（整个操作含重定向与读响应体，口径与原来
 /// `curl --max-time N` 一致）。
 fn agent(timeout_secs: u64) -> ureq::Agent {
     ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(timeout_secs)))
+            // Cargo.toml 只开 `native-tls`（不拉 rustls、不改锁文件）；
+            // 但 ureq 3 默认的 TLS provider 仍是 Rustls，不显式指定时
+            // 每个 HTTPS 请求都在建传输层时 panic（`uri scheme is https,
+            // provider is Rustls but feature is not enabled: rustls`，
+            // ureq-3.5.2 `unversioned/transport/mod.rs:517`，P0）。
+            // 显式走 NativeTls：Windows 用 SChannel、Linux 用 OpenSSL。
+            // root_certs 也必须显式指定 PlatformVerifier：TlsConfig 默认
+            // 是 WebPki（只认 Mozilla 根证书、禁用系统根），公司代理
+            // MITM 证书、用户自签 CA 都会校验失败；PlatformVerifier 走
+            // 系统证书库（Windows 证书存储 / OpenSSL 默认路径 +
+            // SSL_CERT_FILE），证书验证口径与原来 curl 一致。
+            .tls_config(
+                TlsConfig::builder()
+                    .provider(TlsProvider::NativeTls)
+                    .root_certs(RootCerts::PlatformVerifier)
+                    .build(),
+            )
             .build(),
     )
 }
@@ -246,6 +265,49 @@ mod tests {
             "超时应在 1s 左右返回，实际 {:?}",
             start.elapsed()
         );
+        h.join().unwrap();
+    }
+
+    /// 只接受一次连接就立刻关闭的本地监听（TCP 能通、TLS 握手必然失败）。
+    /// 用来复现 P0：修前 `agent()` 默认 Rustls provider，HTTPS 在建传输层
+    /// 时 panic（`uri scheme is https, provider is Rustls but feature is
+    /// not enabled: rustls`，ureq-3.5.2 `unversioned/transport/mod.rs:517`）；
+    /// 修后应返回 Err 而不是 panic。注意不能用 `https://127.0.0.1:1/` 这类
+    /// 连不上的地址：TCP 先拒连，`?` 在走到 TLS 检查前就返回 Err，测不到 panic。
+    fn serve_accept_then_close() -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("本地监听应成功");
+        let addr = listener.local_addr().expect("应有地址");
+        let handle = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                drop(stream);
+            }
+        });
+        (format!("https://{addr}/"), handle)
+    }
+
+    #[test]
+    fn https_returns_err_not_panic() {
+        // GET / POST / 下载三条入口共用同一个 agent，逐条断言都不 panic。
+        let (url, h) = serve_accept_then_close();
+        assert!(
+            http_get(&url, 5).is_err(),
+            "TCP 通但 TLS 握手失败时 GET 应返回 Err"
+        );
+        h.join().unwrap();
+        let (url, h) = serve_accept_then_close();
+        assert!(
+            http_post_json(&url, "{}", 5).is_err(),
+            "TCP 通但 TLS 握手失败时 POST 应返回 Err"
+        );
+        h.join().unwrap();
+        let (url, h) = serve_accept_then_close();
+        let dst = std::env::temp_dir().join(format!("v2-https-test-{}-dl.bin", std::process::id()));
+        let r = http_download(&url, &dst, 5, |_, _| {});
+        assert!(
+            r.is_err(),
+            "TCP 通但 TLS 握手失败时下载应返回 Err，实际 {r:?}"
+        );
+        std::fs::remove_file(&dst).ok();
         h.join().unwrap();
     }
 }
