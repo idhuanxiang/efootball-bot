@@ -5,9 +5,13 @@
 //! 真实手柄已在黑名单且 Active=1，xinput1_4 slot0 仍报告连接。
 //! 禁用设备节点对 XInput/DInput/RawInput 全部生效，是唯一可靠的释放手段。
 //!
-//! 禁用/启用需管理员权限：未提权时函数返回 [`InputError::NeedsElevation`]，
-//! 绝不静默成功；宿主侧可走提权计划任务/提权子进程（与 C# 的
-//! `RequestPadHide` / `RunTaskSilently` 同款，见报告“合入接线点”）。
+//! 禁用/启用需管理员权限，提权路径是计划任务（与 C# `PhysicalPadControl` /
+//! `PadConfigJob` 同款）：首次提权运行时注册两个 `/RL HIGHEST` 任务
+//! （`EfootballBotV2PadHide` / `EfootballBotV2PadRestore`，`/SC ONLOGON`），
+//! 之后非提权启动只触发任务、不再提示——任务注册本身就是持久化的
+//! “已授权一次”状态，不写 config、不动 v1 的 `data/config.json`。
+//! 任务名带 `V2` 后缀：与 C# 的 `EfootballBotIntlPadHide` 区分开，
+//! 避免两版 exe 互相覆盖对方的任务（C# 注释里记过同名任务互踩的坑）。
 //! 禁用清单持久化到 `{data_dir}/disabled-pads.txt`（一行一个实例路径，
 //! 先记录后禁用，中途崩溃也能在下次启动时恢复；与 C# 的
 //! `PadTakeoverConfig.DisabledPadDevs` 同义，文件形态不同而已）。
@@ -17,6 +21,7 @@
 //! Linux 上返回 [`InputError::UnsupportedPlatform`]。
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::error::InputError;
 #[cfg(target_os = "windows")]
@@ -41,6 +46,10 @@ pub struct HideResult {
     pub success: bool,
     /// 本次禁用的设备实例路径（含升级禁用的父设备）。
     pub disabled: Vec<String>,
+    /// 本次禁用是否交给了提权计划任务执行（首次授权后）：宿主据此静默，
+    /// 不把“已触发提权任务”当警告反复推给用户；任务异步执行，
+    /// `success` 以触发后 8s 内 slot0 是否释放为准。
+    pub delegated: bool,
     /// 给用户的结论。
     pub message: String,
 }
@@ -169,6 +178,238 @@ fn append_to_record(data_dir: &Path, paths: &[String]) {
 #[must_use]
 pub fn has_pending_restore(data_dir: &Path) -> bool {
     !read_disabled_record(data_dir).is_empty()
+}
+
+// ---------------- 提权计划任务（首次授权一次，之后静默触发） ----------------
+
+/// 禁用真实手柄的提权计划任务名（与 C# `PadHideTaskName` 同款作用，
+/// 名字带 V2 后缀，不与 v1 的 `EfootballBotIntlPadHide` 互踩）。
+pub const PAD_HIDE_TASK_NAME: &str = "EfootballBotV2PadHide";
+/// 恢复真实手柄的提权计划任务名（与 C# `PadRestoreTaskName` 同款作用）。
+pub const PAD_RESTORE_TASK_NAME: &str = "EfootballBotV2PadRestore";
+/// pad-hide 一次性请求凭证文件名（与 C# `HideRequestFileName` 同名，
+/// 落 `{data_dir}/tmp/`，防 ONLOGON 触发器登录时误禁用）。
+pub const HIDE_REQUEST_FILE_NAME: &str = "padhide.req";
+/// 提权子进程写结论的日志文件名（与 C# `pad-control.log` 同名）。
+pub const PAD_CONTROL_LOG_FILE: &str = "pad-control.log";
+
+/// `schtasks /Create` 参数（纯函数，可单测；与 C# `RegisterTask` 同款）：
+/// `/TR` 值整体加引号、内部路径引号用 `\"` 转义；`/RL HIGHEST` 提权，
+/// `/SC ONLOGON` 让任务在登录时也能被触发（无凭证时跳过，见任务侧），
+/// `/F` 覆盖已注册的旧任务（exe 搬家后重注册即修复指向）。
+#[must_use]
+pub fn build_register_task_args(task_name: &str, exe_path: &Path, mode: &str) -> Vec<String> {
+    let action = format!("\"{}\" --pad-config {mode}", exe_path.display());
+    let tr = format!("\"{}\"", action.replace('"', "\\\""));
+    vec![
+        "/Create".to_string(),
+        "/TN".to_string(),
+        task_name.to_string(),
+        "/TR".to_string(),
+        tr,
+        "/SC".to_string(),
+        "ONLOGON".to_string(),
+        "/RL".to_string(),
+        "HIGHEST".to_string(),
+        "/F".to_string(),
+    ]
+}
+
+/// `schtasks /Query` 参数（纯函数）：退出码 0 = 任务已注册。
+#[must_use]
+pub fn build_query_task_args(task_name: &str) -> Vec<String> {
+    vec![
+        "/Query".to_string(),
+        "/TN".to_string(),
+        task_name.to_string(),
+    ]
+}
+
+/// `schtasks /Run` 参数（纯函数）：静默触发已注册的提权任务，无 UAC。
+#[must_use]
+pub fn build_run_task_args(task_name: &str) -> Vec<String> {
+    vec!["/Run".to_string(), "/TN".to_string(), task_name.to_string()]
+}
+
+/// 跑一次 `schtasks`（Windows 上不闪控制台窗口；超时返回 false）。
+/// `schtasks` 是本地系统工具，正常 <1s 返回；超时兜底杀进程，
+/// 不拖住挂机启动（与 C# `WaitForExit(10000/15000)` 同款宽限）。
+fn run_schtasks(args: &[String], timeout: Duration) -> bool {
+    let mut cmd = std::process::Command::new("schtasks");
+    cmd.args(args);
+    v2_core::hide_console_window(&mut cmd);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return false, // 非 Windows 或 schtasks 不可用
+    };
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+/// 指定提权任务是否已注册。非 Windows 上恒为 false（无 schtasks）。
+#[must_use]
+pub fn task_registered(task_name: &str) -> bool {
+    run_schtasks(&build_query_task_args(task_name), Duration::from_secs(10))
+}
+
+/// 两个提权任务是否都已注册（任一缺失都按“未授权”处理，
+/// 下次提权运行会补注册）。
+#[must_use]
+pub fn pad_takeover_tasks_registered() -> bool {
+    task_registered(PAD_HIDE_TASK_NAME) && task_registered(PAD_RESTORE_TASK_NAME)
+}
+
+/// 注册提权计划任务（首次授权）。必须在提权进程里调，未提权直接返回 false；
+/// 已注册时跳过，不重复调 `schtasks /Create`。
+/// 失败返回 false（调用方不阻塞挂机，下次提权运行再试）。
+pub fn ensure_pad_tasks_registered() -> bool {
+    if !is_elevated() {
+        return false;
+    }
+    if pad_takeover_tasks_registered() {
+        return true;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let hide_ok = run_schtasks(
+        &build_register_task_args(PAD_HIDE_TASK_NAME, &exe, "pad-hide"),
+        Duration::from_secs(15),
+    );
+    let restore_ok = run_schtasks(
+        &build_register_task_args(PAD_RESTORE_TASK_NAME, &exe, "pad-restore"),
+        Duration::from_secs(15),
+    );
+    hide_ok && restore_ok
+}
+
+/// pad-hide 一次性请求凭证完整路径（`{data_dir}/tmp/padhide.req`）。
+#[must_use]
+pub fn hide_request_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("tmp").join(HIDE_REQUEST_FILE_NAME)
+}
+
+/// 提权子进程结论日志完整路径（`{data_dir}/pad-control.log`）。
+#[must_use]
+pub fn pad_control_log_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(PAD_CONTROL_LOG_FILE)
+}
+
+/// 写一次性 pad-hide 请求凭证（与 C# `WriteHideRequest` 同款；写盘失败
+/// 返回 false，调用方仍可继续触发任务，任务侧无凭证会跳过）。
+/// 内容是不透明时间戳，凭证的有效性只看文件存在与否。
+pub fn write_hide_request(data_dir: &Path) -> bool {
+    let path = hide_request_path(data_dir);
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+    }
+    std::fs::write(
+        &path,
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+            .to_string(),
+    )
+    .is_ok()
+}
+
+/// 消费请求凭证：存在则删除并返回 true；不存在＝登录触发等误调用，跳过
+///（与 C# `ConsumeHideRequest` 同款）。
+pub fn consume_hide_request(data_dir: &Path) -> bool {
+    let path = hide_request_path(data_dir);
+    if !path.exists() {
+        return false;
+    }
+    std::fs::remove_file(&path).is_ok()
+}
+
+/// 往 `{data_dir}/pad-control.log` 追加一行手柄控制结论（提权子进程写、
+/// 宿主侧排障时读；与 C# `AppendControlLog` 同款）。失败静默。
+pub fn append_pad_control_log(data_dir: &Path, op: &str, ok: bool, msg: &str) {
+    use std::io::Write as _;
+    let line = format!(
+        "[{op} {}] {}：{msg}\n",
+        format_utc_timestamp(SystemTime::now()),
+        if ok { "成功" } else { "失败" },
+    );
+    let path = pad_control_log_path(data_dir);
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+/// `SystemTime` → `YYYY-MM-DD HH:MM:SS`（UTC；std 没有本地时区格式化，
+/// C# 的 `pad-control.log` 用本地时间，此处与 UTC 差 8h 只影响可读性，
+/// 不影响结论判定）。
+fn format_utc_timestamp(now: SystemTime) -> String {
+    let secs = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let days = (secs / 86_400) as i64;
+    let tod = secs % 86_400;
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
+        tod / 3600,
+        (tod % 3600) / 60,
+        tod % 60
+    )
+}
+
+/// 天数（unix epoch 起）→ 年月日（Howard Hinnant 的 civil-from-days 算法）。
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// 挂机启动前请求禁用真实手柄：写一次性请求凭证 + 静默触发提权任务
+///（无 UAC；与 C# `RequestPadHide` 同款）。
+pub fn request_pad_hide(data_dir: &Path) -> bool {
+    let _ = write_hide_request(data_dir);
+    run_schtasks(
+        &build_run_task_args(PAD_HIDE_TASK_NAME),
+        Duration::from_secs(10),
+    )
+}
+
+/// 停止挂机时请求恢复真实手柄：静默触发提权任务（与 C# `RestoreAsyncFireAndForget`
+/// 的未提权分支同款；只等 `schtasks /Run` 返回，不等任务执行完，
+/// 不拖慢停止流程）。
+pub fn request_pad_restore() -> bool {
+    run_schtasks(
+        &build_run_task_args(PAD_RESTORE_TASK_NAME),
+        Duration::from_secs(10),
+    )
 }
 
 // ---------------- Windows-only：设备枚举与 CM_* 调用 ----------------
@@ -566,14 +807,114 @@ pub fn has_disabled_gamepad() -> Result<bool, InputError> {
     }
 }
 
-/// 禁用当前全部物理手柄设备节点以释放 XInput 玩家 1（与 C# `DisableAll` 同流程）：
-/// 只禁“真的连着”的手柄 → 先记录后禁用 → 轮询 slot0（8s）→ 仍被占用则升级
-/// 禁用各集合的父设备（手柄自身的 USB 设备节点，永远不会是集线器）→ 再轮询 8s。
+/// 选出本次要禁用的叶子节点（与 C# `DisableAll` 开头的筛选同款）：
+/// 只禁“真的连着”的手柄；无已连接节点但 slot0 确实被占时兜底禁全部已启用节点。
+/// 空 = 没东西可禁，调用方无需提权、直接成功返回。
+/// Windows-only；Linux 上无调用方。
+#[cfg(target_os = "windows")]
+fn select_leaves_to_disable() -> Result<Vec<HidInstance>, InputError> {
+    let all_enabled = find_physical_gamepad_dev_nodes()?;
+    let mut leaves: Vec<HidInstance> = all_enabled
+        .iter()
+        .filter(|n| win::is_connected(n.dev_inst))
+        .cloned()
+        .collect();
+    if leaves.is_empty() && !all_enabled.is_empty() && pad_probe::is_slot_occupied(0) {
+        leaves = all_enabled;
+    }
+    Ok(leaves)
+}
+
+/// 进程内禁用一批叶子节点（提权上下文专用）：先记录后禁用 → 轮询 slot0（8s）
+/// → 仍被占用则升级禁用各集合的父设备（手柄自身的 USB 设备节点，
+/// 永远不会是集线器）→ 再轮询 8s。
 /// 节点已禁用但玩家 1 仍被占用时返回 `success: false`（XInput 形虚拟手柄软件
 /// 常驻槽位，本程序虚拟手柄也是 Xbox 360 形态，必须有 slot0 才能被游戏消费）。
+/// Windows-only；调用前必须已确认提权。
+#[cfg(target_os = "windows")]
+fn disable_nodes_in_process(
+    data_dir: &Path,
+    leaves: &[HidInstance],
+) -> Result<HideResult, InputError> {
+    // 先记录后禁用：进程中途崩溃时恢复逻辑仍能按清单启用。
+    let leaf_paths: Vec<String> = leaves.iter().map(|l| l.instance_path.clone()).collect();
+    append_to_record(data_dir, &leaf_paths);
+    let mut disabled = leaf_paths.clone();
+    for leaf in leaves {
+        unsafe { win::CM_Disable_DevNode(leaf.dev_inst, 0) };
+    }
+    if pad_probe::wait_slot0_free(8000).is_ok() {
+        let message = format!("已禁用 {} 个手柄节点：{}", leaves.len(), disabled.join(";"));
+        return Ok(HideResult {
+            success: true,
+            disabled,
+            delegated: false,
+            message,
+        });
+    }
+    // 升级：禁用父设备（真实 360 手柄的 XInput 接口可能挂在父节点而非 HID 集合上）。
+    let mut parents: Vec<HidInstance> = Vec::new();
+    for leaf in leaves {
+        let Some(parent) = get_parent(leaf.dev_inst) else {
+            continue;
+        };
+        if parent
+            .instance_path
+            .to_ascii_uppercase()
+            .starts_with("USB\\ROOT_HUB")
+        {
+            continue;
+        }
+        if parents.iter().any(|p| p.dev_inst == parent.dev_inst) {
+            continue;
+        }
+        parents.push(parent);
+    }
+    if !parents.is_empty() {
+        let parent_paths: Vec<String> = parents.iter().map(|p| p.instance_path.clone()).collect();
+        append_to_record(data_dir, &parent_paths);
+        disabled.extend(parent_paths);
+        for p in &parents {
+            unsafe { win::CM_Disable_DevNode(p.dev_inst, 0) };
+        }
+        if pad_probe::wait_slot0_free(8000).is_ok() {
+            let message = format!(
+                "已禁用手柄节点及父设备（{} 个父节点）：{}",
+                parents.len(),
+                disabled.join(";")
+            );
+            return Ok(HideResult {
+                success: true,
+                disabled,
+                delegated: false,
+                message,
+            });
+        }
+    }
+    let message = format!(
+        "已禁用 {} 个节点但玩家 1 仍被占用（可能被非物理设备占据）",
+        disabled.len()
+    );
+    Ok(HideResult {
+        success: false,
+        disabled,
+        delegated: false,
+        message,
+    })
+}
+
+/// 禁用当前全部物理手柄设备节点以释放 XInput 玩家 1（与 C# `DisableAll` 同流程）。
+///
+/// 顺序是关键（复验 minor 的根因：之前先查提权再枚举，哪怕手柄已禁用/
+/// 未连接，非提权启动也必报一次 `NeedsElevation`）：
+/// 1. 先枚举：没东西可禁 → 直接成功，无需提权；
+/// 2. 已提权 → 顺带注册提权计划任务（首次授权），进程内禁用；
+/// 3. 未提权但任务已注册（授权过）→ 触发任务静默执行，等 slot0 释放（8s），
+///    返回 `delegated: true`，宿主不再当警告推给用户；
+/// 4. 未提权且任务未注册 → 才是真正的“首次启用”，返回 [`InputError::NeedsElevation`]。
 ///
 /// # Errors
-/// - 未提权 → [`InputError::NeedsElevation`]（绝不静默成功）；
+/// - 未提权且任务未注册（首次启用）→ [`InputError::NeedsElevation`]；
 /// - 设备枚举失败 → `Io`。
 pub fn hide_physical_pads(data_dir: &Path) -> Result<HideResult, InputError> {
     #[cfg(not(target_os = "windows"))]
@@ -585,91 +926,42 @@ pub fn hide_physical_pads(data_dir: &Path) -> Result<HideResult, InputError> {
     }
     #[cfg(target_os = "windows")]
     {
-        use win::*;
-        if !is_elevated() {
-            return Err(InputError::NeedsElevation(
-                "禁用真实手柄设备节点需要管理员权限：请以管理员身份运行，或由宿主走提权计划任务",
-            ));
-        }
-        let all_enabled = find_physical_gamepad_dev_nodes()?;
-        let mut leaves: Vec<HidInstance> = all_enabled
-            .iter()
-            .filter(|n| is_connected(n.dev_inst))
-            .cloned()
-            .collect();
-        if leaves.is_empty() && !all_enabled.is_empty() && pad_probe::is_slot_occupied(0) {
-            leaves = all_enabled.clone();
-        }
+        let leaves = select_leaves_to_disable()?;
         if leaves.is_empty() {
             return Ok(HideResult {
                 success: true,
                 disabled: vec![],
+                delegated: false,
                 message: "未发现已启用的物理手柄（可能已禁用或未连接）".to_string(),
             });
         }
-        // 先记录后禁用：进程中途崩溃时恢复逻辑仍能按清单启用。
-        let leaf_paths: Vec<String> = leaves.iter().map(|l| l.instance_path.clone()).collect();
-        append_to_record(data_dir, &leaf_paths);
-        let mut disabled = leaf_paths.clone();
-        for leaf in &leaves {
-            unsafe { CM_Disable_DevNode(leaf.dev_inst, 0) };
+        if is_elevated() {
+            // 首次提权运行顺带注册提权计划任务（授权一次）：之后非提权启动
+            // 走任务静默执行，不再提示。已注册时跳过，不拖慢启动。
+            let _ = ensure_pad_tasks_registered();
+            return disable_nodes_in_process(data_dir, &leaves);
         }
-        if pad_probe::wait_slot0_free(8000).is_ok() {
-            let message = format!("已禁用 {} 个手柄节点：{}", leaves.len(), disabled.join(";"));
+        if task_registered(PAD_HIDE_TASK_NAME) && request_pad_hide(data_dir) {
+            // 任务异步执行：等 slot0 释放（最长 8s，与进程内禁用同宽限）。
+            let freed = pad_probe::wait_slot0_free(8000).is_ok();
+            let message = if freed {
+                "已通过提权计划任务禁用真实手柄，玩家 1 已释放".to_string()
+            } else {
+                "已触发提权计划任务禁用真实手柄，但玩家 1 仍被占用（可能被非物理设备占据）"
+                    .to_string()
+            };
             return Ok(HideResult {
-                success: true,
-                disabled,
+                success: freed,
+                disabled: vec![],
+                delegated: true,
                 message,
             });
         }
-        // 升级：禁用父设备（真实 360 手柄的 XInput 接口可能挂在父节点而非 HID 集合上）。
-        let mut parents: Vec<HidInstance> = Vec::new();
-        for leaf in &leaves {
-            let Some(parent) = get_parent(leaf.dev_inst) else {
-                continue;
-            };
-            if parent
-                .instance_path
-                .to_ascii_uppercase()
-                .starts_with("USB\\ROOT_HUB")
-            {
-                continue;
-            }
-            if parents.iter().any(|p| p.dev_inst == parent.dev_inst) {
-                continue;
-            }
-            parents.push(parent);
-        }
-        if !parents.is_empty() {
-            let parent_paths: Vec<String> =
-                parents.iter().map(|p| p.instance_path.clone()).collect();
-            append_to_record(data_dir, &parent_paths);
-            disabled.extend(parent_paths);
-            for p in &parents {
-                unsafe { CM_Disable_DevNode(p.dev_inst, 0) };
-            }
-            if pad_probe::wait_slot0_free(8000).is_ok() {
-                let message = format!(
-                    "已禁用手柄节点及父设备（{} 个父节点）：{}",
-                    parents.len(),
-                    disabled.join(";")
-                );
-                return Ok(HideResult {
-                    success: true,
-                    disabled,
-                    message,
-                });
-            }
-        }
-        let message = format!(
-            "已禁用 {} 个节点但玩家 1 仍被占用（可能被非物理设备占据）",
-            disabled.len()
-        );
-        Ok(HideResult {
-            success: false,
-            disabled,
-            message,
-        })
+        // schtasks /Run 失败（任务损坏/被删）：回落到提权提示，
+        // 下次提权运行会补注册。
+        Err(InputError::NeedsElevation(
+            "首次启用手柄接管需要管理员授权一次：请右键 eFootball Bot → 以管理员身份运行一次（注册提权计划任务，之后不再提示）",
+        ))
     }
 }
 
@@ -677,6 +969,8 @@ pub fn hide_physical_pads(data_dir: &Path) -> Result<HideResult, InputError> {
 /// 按记录逆序启用（父设备先于叶子）并只清除真正恢复成功的记录；
 /// 再兜底扫描所有处于“已禁用”状态的 XInput 手柄节点
 ///（记录被陈旧配置覆盖时仍能恢复）。幂等——启用已启用的设备是无害空操作。
+/// 未提权时：提权任务已注册（首次授权过）则触发任务静默恢复；
+/// 任务未注册才返回 [`InputError::NeedsElevation`]。
 ///
 /// # Errors
 /// - 未提权 → [`InputError::NeedsElevation`]；
@@ -693,8 +987,19 @@ pub fn restore_physical_pads(data_dir: &Path) -> Result<RestoreResult, InputErro
     {
         use win::*;
         if !is_elevated() {
+            // 未提权但提权任务已注册（首次授权过）：走任务静默恢复，不再提示。
+            // 任务异步执行，调用方只确认“已触发”；失败项仍留在记录里，
+            // 下次启动/停止时重试。
+            if task_registered(PAD_RESTORE_TASK_NAME) && request_pad_restore() {
+                return Ok(RestoreResult {
+                    success: true,
+                    restored: 0,
+                    failed: vec![],
+                    message: "已触发提权计划任务恢复真实手柄（后台执行）".to_string(),
+                });
+            }
             return Err(InputError::NeedsElevation(
-                "恢复真实手柄设备节点需要管理员权限：请以管理员身份运行，或由宿主走提权计划任务",
+                "恢复真实手柄设备节点需要管理员权限：请以管理员身份运行一次（注册提权计划任务，之后不再提示）",
             ));
         }
         let record = read_disabled_record(data_dir);
@@ -820,5 +1125,123 @@ mod tests {
         write_disabled_record(&dir, &[]);
         assert!(!has_pending_restore(&dir));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "v2-input-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn pad_task_names_do_not_clobber_v1_tasks() {
+        // v1 任务名是 EfootballBotIntlPadHide / EfootballBotIntlPadRestore：
+        // v2 用不同名字，否则两版 exe 互相覆盖对方的任务（C# 注释记过同名互踩）。
+        assert_ne!(PAD_HIDE_TASK_NAME, "EfootballBotIntlPadHide");
+        assert_ne!(PAD_RESTORE_TASK_NAME, "EfootballBotIntlPadRestore");
+        assert_ne!(PAD_HIDE_TASK_NAME, PAD_RESTORE_TASK_NAME);
+    }
+
+    #[test]
+    fn register_task_args_match_csharp_quoting() {
+        let args = build_register_task_args(
+            PAD_HIDE_TASK_NAME,
+            Path::new("C:\\Program Files\\eFootball Bot\\efootball-bot.exe"),
+            "pad-hide",
+        );
+        assert_eq!(
+            args,
+            vec![
+                "/Create",
+                "/TN",
+                "EfootballBotV2PadHide",
+                "/TR",
+                // /TR 值整体加引号、内部路径引号用 \" 转义（与 C# RegisterTask 同款）。
+                "\"\\\"C:\\Program Files\\eFootball Bot\\efootball-bot.exe\\\" --pad-config pad-hide\"",
+                "/SC",
+                "ONLOGON",
+                "/RL",
+                "HIGHEST",
+                "/F",
+            ]
+        );
+        let args = build_register_task_args(
+            PAD_RESTORE_TASK_NAME,
+            Path::new("D:\\x\\efootball-bot.exe"),
+            "pad-restore",
+        );
+        assert_eq!(args[3], "/TR");
+        assert_eq!(
+            args[4],
+            "\"\\\"D:\\x\\efootball-bot.exe\\\" --pad-config pad-restore\""
+        );
+    }
+
+    #[test]
+    fn query_and_run_task_args_are_plain() {
+        assert_eq!(
+            build_query_task_args(PAD_HIDE_TASK_NAME),
+            vec!["/Query", "/TN", "EfootballBotV2PadHide"]
+        );
+        assert_eq!(
+            build_run_task_args(PAD_RESTORE_TASK_NAME),
+            vec!["/Run", "/TN", "EfootballBotV2PadRestore"]
+        );
+    }
+
+    #[test]
+    fn hide_request_credential_roundtrip() {
+        let dir = temp_test_dir("padhide");
+        assert!(!consume_hide_request(&dir), "无凭证时消费返回 false");
+        assert!(write_hide_request(&dir));
+        assert!(hide_request_path(&dir).exists());
+        assert!(consume_hide_request(&dir), "首次消费返回 true");
+        assert!(!hide_request_path(&dir).exists(), "消费后凭证文件删除");
+        assert!(!consume_hide_request(&dir), "重复消费返回 false");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pad_control_log_appends_lines() {
+        let dir = temp_test_dir("padlog");
+        append_pad_control_log(&dir, "pad-hide", true, "已禁用 1 个手柄节点：X");
+        append_pad_control_log(&dir, "pad-restore", false, "失败示例");
+        let text = std::fs::read_to_string(pad_control_log_path(&dir)).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("[pad-hide "));
+        assert!(lines[0].contains("成功：已禁用 1 个手柄节点：X"));
+        assert!(lines[1].starts_with("[pad-restore "));
+        assert!(lines[1].contains("失败：失败示例"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn utc_timestamp_formats_known_epochs() {
+        assert_eq!(format_utc_timestamp(UNIX_EPOCH), "1970-01-01 00:00:00");
+        assert_eq!(
+            format_utc_timestamp(UNIX_EPOCH + Duration::from_secs(1_764_880_000)),
+            "2025-12-04 20:26:40"
+        );
+        assert_eq!(
+            format_utc_timestamp(UNIX_EPOCH + Duration::from_secs(1_735_689_600)),
+            "2025-01-01 00:00:00"
+        );
+    }
+
+    #[test]
+    #[cfg(not(target_os = "windows"))]
+    fn pad_tasks_report_unregistered_off_windows() {
+        // Linux 上无 schtasks：注册查询恒为 false，注册直接拒绝（不调外部命令）。
+        assert!(!task_registered(PAD_HIDE_TASK_NAME));
+        assert!(!pad_takeover_tasks_registered());
+        assert!(!ensure_pad_tasks_registered());
+        assert!(!request_pad_hide(&temp_test_dir("padhide-linux")));
+        assert!(!request_pad_restore());
     }
 }

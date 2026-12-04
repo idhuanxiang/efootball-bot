@@ -90,7 +90,10 @@ const WEEKDAY_LABELS: [&str; 7] = ["周日", "周一", "周二", "周三", "周�
 ///   exe 路径也取不到时才用 cwd/`data`；
 /// - 开发期 `cargo run` 的 exe 在 `target/debug` 下，若 `data` 放在仓库根，
 ///   则走 cwd 候选。
-fn resolve_data_dir() -> PathBuf {
+///
+/// `--pad-config` 任务模式复用同一份解析（`main.rs`），保证提权子进程
+/// 与主进程读写同一份禁用记录/凭证/控制日志。
+pub(crate) fn resolve_data_dir() -> PathBuf {
     let exe_data = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| data_dir(d, "")));
@@ -3107,14 +3110,18 @@ fn worker_loop_windows(deps: LoopDeps) {
     // G10-②③：启动前禁用真实手柄（配置 `HidHide.HidePhysicalGamepad` 开启时），
     // 把 XInput 玩家 1 让给虚拟手柄。放在视觉装配成功之后、手柄连接之前：
     // 视觉失败就走降级循环（无输入），没必要先把用户的手柄禁掉。
-    // 未提权时不静默跳过：记 warn 日志 + 进 `warnings`（前端状态里可见），
-    // 告诉用户提权方案；ViGEm 连接随后会因 slot0 被占而明确失败，不会无声空转。
+    // 提权只在首次启用时要一次：提权运行会注册提权计划任务，之后非提权
+    // 启动走任务静默执行（`HideResult.delegated`），不再进 `warnings`；
+    // 只有任务未注册的首次启用才报 `NeedsElevation`。无手柄可禁时
+    // `hide_physical_pads` 直接成功，不查提权、不报任何提示。
     let session = lock(&state).active_scenario.clone();
     if hide_physical {
         match hide_physical_pads(&data_dir) {
             Ok(r) => {
                 let level = if r.success { "info" } else { "warn" };
-                if !r.success {
+                // 任务代办（首次授权后）不是故障：只记日志，不进 warnings；
+                // 只有进程内禁用失败才进 warnings（slot0 真被占了）。
+                if !r.success && !r.delegated {
                     lock(&state).warnings.push(r.message.clone());
                 }
                 lock(&state).push_log_full(
@@ -3131,9 +3138,10 @@ fn worker_loop_windows(deps: LoopDeps) {
             }
             Err(e) => {
                 let msg = if matches!(e, v2_input::InputError::NeedsElevation(_)) {
-                    format!(
-                        "禁用真实手柄需要管理员权限（{e}）：请右键 eFootball Bot → 以管理员身份运行；或在设置里关闭「挂机时禁用真实手柄」"
-                    )
+                    // 首次启用才到这里：任务未注册，管理员授权一次即可注册，
+                    // 之后启动走任务静默执行，不再提示。
+                    "首次启用手柄接管需要管理员授权一次：请右键 eFootball Bot → 以管理员身份运行一次（将注册提权计划任务，之后不再提示）；或在设置里关闭「挂机时禁用真实手柄」"
+                        .to_string()
                 } else {
                     format!("禁用真实手柄失败（{e}）：虚拟手柄可能抢不到玩家 1")
                 };

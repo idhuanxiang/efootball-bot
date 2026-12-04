@@ -6,6 +6,7 @@ description = "efootball-bot v2 virtual-pad input: PadSharedV1 seqlock writer (x
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+v2-core = { path = "../v2-core" }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

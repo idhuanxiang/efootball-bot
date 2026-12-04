@@ -42,7 +42,98 @@ fn apply_windows_vibrancy(window: &tauri::WebviewWindow) {
     }
 }
 
+/// `--pad-config <pad-hide|pad-restore|tasks>`：提权计划任务的执行入口
+///（与 C# `PadConfigJob` 同款；任务以 `/RL HIGHEST` 运行本 exe）。
+/// 在建 Tauri 应用之前拦截：不建窗口、不跑前端，做完就退出。
+/// 返回 `Some(exit_code)` 表示已处理，`None` 表示正常启动应用。
+#[cfg(target_os = "windows")]
+fn run_pad_config_mode() -> Option<i32> {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() != Some("--pad-config") {
+        return None;
+    }
+    let mode = args.next().unwrap_or_default();
+    let data_dir = bot_host::resolve_data_dir();
+    let code = match mode.as_str() {
+        "pad-hide" => run_pad_hide_job(&data_dir),
+        "pad-restore" => run_pad_restore_job(&data_dir),
+        "tasks" => {
+            let ok = v2_input::ensure_pad_tasks_registered();
+            v2_input::append_pad_control_log(
+                &data_dir,
+                "tasks",
+                ok,
+                if ok {
+                    "提权计划任务注册成功"
+                } else {
+                    "提权计划任务注册失败"
+                },
+            );
+            i32::from(!ok)
+        }
+        _ => {
+            eprintln!("未知的 --pad-config 模式：{mode}");
+            2
+        }
+    };
+    Some(code)
+}
+
+/// 任务侧 pad-hide：无凭证＝ONLOGON 触发的误调用，跳过（与 C# `RunPadHide` 同款）；
+/// 未提权也跳过——任务本应以 /RL HIGHEST 运行，掉提权说明任务损坏，
+/// 宿主侧下次提权运行会补注册，不在这里自触发（会无限递归触发任务）。
+#[cfg(target_os = "windows")]
+fn run_pad_hide_job(data_dir: &std::path::Path) -> i32 {
+    if !v2_input::is_elevated() {
+        v2_input::append_pad_control_log(data_dir, "pad-hide", false, "提权任务未提权运行，跳过");
+        return 1;
+    }
+    if !v2_input::consume_hide_request(data_dir) {
+        v2_input::append_pad_control_log(data_dir, "pad-hide", true, "无请求凭证，跳过");
+        return 0;
+    }
+    match v2_input::hide_physical_pads(data_dir) {
+        Ok(r) => {
+            v2_input::append_pad_control_log(data_dir, "pad-hide", r.success, &r.message);
+            i32::from(!r.success)
+        }
+        Err(e) => {
+            v2_input::append_pad_control_log(data_dir, "pad-hide", false, &e.to_string());
+            1
+        }
+    }
+}
+
+/// 任务侧 pad-restore：未提权跳过（同 pad-hide，不自触发）。
+#[cfg(target_os = "windows")]
+fn run_pad_restore_job(data_dir: &std::path::Path) -> i32 {
+    if !v2_input::is_elevated() {
+        v2_input::append_pad_control_log(
+            data_dir,
+            "pad-restore",
+            false,
+            "提权任务未提权运行，跳过",
+        );
+        return 1;
+    }
+    match v2_input::restore_physical_pads(data_dir) {
+        Ok(r) => {
+            v2_input::append_pad_control_log(data_dir, "pad-restore", r.success, &r.message);
+            i32::from(!r.success)
+        }
+        Err(e) => {
+            v2_input::append_pad_control_log(data_dir, "pad-restore", false, &e.to_string());
+            1
+        }
+    }
+}
+
 fn main() {
+    // `--pad-config` 任务模式先拦截：提权子进程不建窗口、不跑前端。
+    #[cfg(target_os = "windows")]
+    if let Some(code) = run_pad_config_mode() {
+        std::process::exit(code);
+    }
     // G31 panic hook（主线程的最后一道网）：panic 时把 panic 文本 + 发生位置
     // 写进文件日志。先走默认钩子（stderr 仍有记录），再写文件；hook 内只调
     // `file_log::write`（它内部有锁、有降级，不会二次 panic），绝不碰
