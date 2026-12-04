@@ -29,6 +29,12 @@ v2-vision = { path = "../crates/v2-vision" }
 v2-input = { path = "../crates/v2-input" }
 # M4: 网络层（目标表 / 监控 / 测速 / P2P / 抓包解析）。
 v2-net = { path = "../crates/v2-net" }
+# 进程内 HTTP（ureq 3，阻塞式）：替代 curl 子进程（更新检查/通知推送/
+# 模型包下载），不再弹控制台窗口；ort 已依赖同一版本，零新增传递依赖。
+# default-features = false + native-tls 与 ort 的 feature 集一致（ort 用
+# native-tls），不新增任何 crate；Windows 上走系统 SChannel，证书验证
+# 与 curl 一致（默认开 rustls 会多拉 ring 等 crate 且改锁文件）。
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
 # W3-C：预览帧/采样/诊断截图的 PNG 编码（frame_ring.rs）。
 png = "0.17"
 

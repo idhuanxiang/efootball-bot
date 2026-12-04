@@ -77,10 +77,11 @@ pub fn is_game_running() -> bool {
 #[cfg(target_os = "windows")]
 pub fn kill_game_tree() -> (bool, String) {
     use std::process::Command;
-    // taskkill /F /T：强制杀整棵树（C# `ProcessKiller.KillTree` 同款参数）。
-    let out = Command::new("taskkill")
-        .args(["/F", "/T", "/IM", GAME_EXE])
-        .output();
+    // taskkill 是控制台程序：不加 CREATE_NO_WINDOW 会闪一个黑窗口。
+    // 游戏重启（G11）是挂机中途的常规操作，用户不应看到命令行闪现。
+    let mut cmd = Command::new("taskkill");
+    v2_core::hide_console_window(&mut cmd);
+    let out = cmd.args(["/F", "/T", "/IM", GAME_EXE]).output();
     match out {
         Ok(o) if !o.status.success() => {
             // 128 = 找不到进程：本来就没在跑，算已退干净。

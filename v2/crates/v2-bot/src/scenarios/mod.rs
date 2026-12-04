@@ -92,13 +92,13 @@ pub const MODULES: &[ModuleInfo] = &[
     ModuleInfo {
         id: "intlswaptest",
         display_name: "满级换人测试",
-        summary: "满级换人测试：站位页逐人读数（巡逻控制器待真机帧验证）",
+        summary: "满级换人测试：站位页逐人读数",
         handoff_eligible: false,
     },
     ModuleInfo {
         id: "intlmanualsample",
         display_name: "手动采样",
-        summary: "手动采样：工具页，无 Scenario 实现，仅元数据注册",
+        summary: "手动采样：按间隔保存游戏画面帧",
         handoff_eligible: false,
     },
 ];

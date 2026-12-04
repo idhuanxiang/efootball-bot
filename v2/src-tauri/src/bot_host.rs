@@ -953,9 +953,10 @@ impl HostState {
         if let (Some(app), Some(entry)) = (&self.emitter, self.logs.back()) {
             let _ = app.emit("bot-event", entry);
         }
-        // 文件与内存环在此分叉。死锁检查：`file_log::write` 拿的是另一把
-        // 独立锁（单例 `Mutex<FileLoggerCore>`），两把锁从不同时反向嵌套
-        //（`file_log` 从不回调 `state`），无死锁环；锁毒化时静默跳过。
+        // 文件与内存环在此分叉。写盘是异步的：`file_log::write` 只入队，
+        // 不做 IO、不拿锁（之前同步写 + warn/error 行 fsync，`state` 锁内
+        // 的一次 fsync 会把 1s 轮询的 `bot_status` 一并卡住）；`emit` 仍在
+        // 锁内——Tauri `emit` 只是小结构序列化 + 通道发送，约微秒级。
         file_log::write(level, &message);
     }
 
@@ -1341,12 +1342,14 @@ impl BotHost {
 
     /// R1 启动门禁拒绝：原因同时写进日志与 `last_error`（前端挂机页/首页
     /// 以“最近错误”展示），再随 `Err` 返回给前端（启动按钮处显示“启动失败：…”）。
-    /// 只在 `start_inner` 开头、引擎/工作线程建出来之前调——拒绝后无半启动状态。
+    /// 只写一次：`note_error` 本身已进环（并写文件、发事件），再补一句
+    /// `self.log("error", …)` 会让同一句话在日志里出现两行、前端弹两个
+    /// 一样的 toast（复验 §四-3）。只在 `start_inner` 开头、引擎/工作线程
+    /// 建出来之前调——拒绝后无半启动状态。
     /// Windows-only（门禁本身只在 Windows 编译），Linux 上无调用方。
     #[cfg(target_os = "windows")]
     fn refuse_start(&self, msg: &str) -> String {
         lock(&self.state).note_error(msg.to_string());
-        self.log("error", msg);
         msg.to_string()
     }
 
@@ -2164,16 +2167,20 @@ fn target_dto(t: &ProbeTarget, last_ms: i32) -> TargetDto {
 
 /// `net_status` 的核心逻辑（无 State，可单测）：目标表 + 监控快照 +
 /// 已测计数拼成 `NetStatus`。诚实红线：未知一律 -1/空串/false，不造假。
+/// 不克隆 160 条目标表：锁内直接对目标表切片算计数（网络页与覆盖层
+/// 每秒各调一次，之前每次全量克隆 160 个 `ProbeTarget` 再逐个查统计）。
+/// 锁顺序：net_targets → net_last_ms → net，与 `net_target_list` 的
+/// 相对顺序一致；没有代码在持 net / net_last_ms 时再拿 net_targets，
+/// 不引入新的嵌套环。
 fn net_status_inner(host: &BotHost) -> NetStatus {
-    let targets = match host.ensure_net_targets() {
-        Ok(t) => t,
-        Err(e) => {
-            return NetStatus {
-                reason: e,
-                ..NetStatus::default()
-            };
-        }
-    };
+    let mut guard = lock(&host.net_targets);
+    if let Err(e) = load_net_targets_if_needed(&host.data_dir, &mut guard) {
+        return NetStatus {
+            reason: format!("目标表加载失败：{e}"),
+            ..NetStatus::default()
+        };
+    }
+    let targets = guard.as_ref().expect("刚填入的目标表").targets.as_slice();
     // 目标表总数只计服务器行：播种为 155 条服务器 + 5 个 GitHub 验证域
     //（`TargetStore::open` 的口径，见 v2-net `store.rs`），验证域不是服务器。
     let servers_total = targets
@@ -3100,7 +3107,7 @@ fn worker_loop_windows(deps: LoopDeps) {
     // G10-②③：启动前禁用真实手柄（配置 `HidHide.HidePhysicalGamepad` 开启时），
     // 把 XInput 玩家 1 让给虚拟手柄。放在视觉装配成功之后、手柄连接之前：
     // 视觉失败就走降级循环（无输入），没必要先把用户的手柄禁掉。
-    // 未提权时不静默跳过：记 error 日志 + 进 `warnings`（前端状态里可见），
+    // 未提权时不静默跳过：记 warn 日志 + 进 `warnings`（前端状态里可见），
     // 告诉用户提权方案；ViGEm 连接随后会因 slot0 被占而明确失败，不会无声空转。
     let session = lock(&state).active_scenario.clone();
     if hide_physical {
@@ -3130,10 +3137,12 @@ fn worker_loop_windows(deps: LoopDeps) {
                 } else {
                     format!("禁用真实手柄失败（{e}）：虚拟手柄可能抢不到玩家 1")
                 };
+                // 非管理员时这是必然结果，不是故障：warn 级别（之前是 error，
+                // 每次启动必报一条 error，容易被当成故障；复验 §四-4）。
                 let mut st = lock(&state);
                 st.warnings.push(msg.clone());
                 st.push_log_full(
-                    "error",
+                    "warn",
                     LogFields {
                         module: Some("pad"),
                         kind: Some("takeover"),
@@ -3893,25 +3902,31 @@ pub fn bot_status(host: State<'_, BotHost>) -> BotStatus {
 }
 
 /// 每日统计（最近 7 天；文件缺失或损坏返回全零 7 天，不报错）。
+/// async：每次调用都读盘 + 解析 `daily-stats.json`，放阻塞线程池，
+/// 不占 UI 线程（前端首页每 5s 轮询一次）。
 #[tauri::command(rename_all = "snake_case")]
-pub fn get_daily_stats(host: State<'_, BotHost>) -> DailyStatsDto {
-    host.daily_stats()
+pub async fn get_daily_stats(app: AppHandle) -> DailyStatsDto {
+    run_blocking(app, BotHost::daily_stats).await
 }
 
 /// 配置原样 JSON（`AppConfig` PascalCase）。
+/// async：每次调用都读盘 + 解析 `config.json`，放阻塞线程池。
 #[tauri::command(rename_all = "snake_case")]
-pub fn get_config(host: State<'_, BotHost>) -> serde_json::Value {
-    host.config_json()
+pub async fn get_config(app: AppHandle) -> serde_json::Value {
+    run_blocking(app, BotHost::config_json).await
 }
 
 /// 写回配置（先校验、备份旧文件为 `config.json.bak` 再写盘）。
 /// G20：返回热更新回执（`applied` / `needs_restart` / `message`）。
+/// async + `spawn_blocking`：原来是同步命令，`apply_hot_config` 要等
+/// 引擎锁（`run_step` 持锁整整一拍，常 785ms 以上），外加备份 + 全量
+/// 写盘都跑在 UI 线程上，保存配置时会把窗口卡住约 1s。
 #[tauri::command(rename_all = "snake_case")]
-pub fn set_config(
-    host: State<'_, BotHost>,
+pub async fn set_config(
+    app: AppHandle,
     config: serde_json::Value,
 ) -> Result<SetConfigResult, String> {
-    host.save_config(config)
+    run_blocking(app, move |host| host.save_config(config)).await
 }
 
 /// G30：预览帧（帧环里的最新 1 帧 PNG，base64；无帧返回 Err）。
@@ -3921,9 +3936,10 @@ pub fn preview_frame(host: State<'_, BotHost>) -> Result<PreviewFrameDto, String
 }
 
 /// G36：满级换人一次性测试（启动 `intlswaptest` 模块；未注册返回 Err）。
+/// async：`start` 要等引擎锁（与 `bot_start` 同理），不能跑在 UI 线程上。
 #[tauri::command(rename_all = "snake_case")]
-pub fn test_swap(host: State<'_, BotHost>) -> Result<BotStatus, String> {
-    host.start("intlswaptest")
+pub async fn test_swap(app: AppHandle) -> Result<BotStatus, String> {
+    run_blocking(app, move |host| host.start("intlswaptest")).await
 }
 
 /// G29：启动 LAN 监控服务（已在跑时返回当前地址）。
@@ -3951,9 +3967,11 @@ pub fn get_logs(host: State<'_, BotHost>, limit: usize) -> Vec<LogEntry> {
 }
 
 /// 联网状态（M4：`NetMonitor` 真实快照，未知一律 -1/空串/false）。
+/// async：每次调用都克隆 160 条目标表 + 逐目标查监控统计，网络页与覆盖层
+/// 每秒各调一次，放阻塞线程池（`net_status_inner` 本身也已改成不克隆整表）。
 #[tauri::command(rename_all = "snake_case")]
-pub fn net_status(host: State<'_, BotHost>) -> NetStatus {
-    net_status_inner(&host)
+pub async fn net_status(app: AppHandle) -> NetStatus {
+    run_blocking(app, net_status_inner).await
 }
 
 /// 批量测速：目标表全部目标分批并行测一次，失败记 -1；测完更新已测计数。
@@ -3973,33 +3991,37 @@ pub fn net_measure_cancel(host: State<'_, BotHost>) -> Result<(), String> {
 /// 目标表清单；`last_ms` 优先取监控实时值，监控停着时用最近一次批量测速
 /// 的结果，从没测过才是 -1。
 /// 加载失败返回 Err（N7），不再吞掉错误返回空数组。
+/// async + `spawn_blocking`：返回 160 行 DTO 的全量序列化 + 首次调用时
+/// `TargetStore::open` 的读盘/播种/写盘都跑在 UI 线程上；目标表写操作
+///（增/删/改 monitor 标志）还要全量克隆 + 全量写盘，同样移出 UI 线程。
 #[tauri::command(rename_all = "snake_case")]
-pub fn net_targets(host: State<'_, BotHost>) -> Result<Vec<TargetDto>, String> {
-    host.net_target_list()
+pub async fn net_targets(app: AppHandle) -> Result<Vec<TargetDto>, String> {
+    run_blocking(app, BotHost::net_target_list).await
 }
 
 /// 新增目标并写盘（`label` 为空时用 `ip:port` 补；`kind` 非法时返回中文错误）。
 #[tauri::command(rename_all = "snake_case")]
-pub fn net_add_target(host: State<'_, BotHost>, input: NewTarget) -> Result<TargetDto, String> {
-    host.add_net_target(input)
+pub async fn net_add_target(app: AppHandle, input: NewTarget) -> Result<TargetDto, String> {
+    run_blocking(app, move |host| host.add_net_target(input)).await
 }
 
 /// 按 id 删除目标并写盘；不存在时返回中文错误。
 #[tauri::command(rename_all = "snake_case")]
-pub fn net_remove_target(host: State<'_, BotHost>, id: u32) -> Result<(), String> {
-    host.remove_net_target(id)
+pub async fn net_remove_target(app: AppHandle, id: u32) -> Result<(), String> {
+    run_blocking(app, move |host| host.remove_net_target(id)).await
 }
 
 /// 改目标的 monitor 标志并写盘；不存在时返回中文错误。
 #[tauri::command(rename_all = "snake_case")]
-pub fn net_set_monitor(host: State<'_, BotHost>, id: u32, on: bool) -> Result<(), String> {
-    host.set_net_monitor_flag(id, on)
+pub async fn net_set_monitor(app: AppHandle, id: u32, on: bool) -> Result<(), String> {
+    run_blocking(app, move |host| host.set_net_monitor_flag(id, on)).await
 }
 
 /// 启动实时监控（用目标表中 monitor=true 的目标；已在运行时只记日志，不报错）。
+/// async：首次调用要读目标表文件，`NetMonitor::start` 还要起监控线程 + 抓包。
 #[tauri::command(rename_all = "snake_case")]
-pub fn net_start_monitor(host: State<'_, BotHost>, csv: bool) -> Result<(), String> {
-    host.start_net_monitor(csv)
+pub async fn net_start_monitor(app: AppHandle, csv: bool) -> Result<(), String> {
+    run_blocking(app, move |host| host.start_net_monitor(csv)).await
 }
 
 /// 停止实时监控（未在跑时也是 Ok，幂等）。
@@ -4015,25 +4037,29 @@ pub fn net_recent_matches(host: State<'_, BotHost>) -> Vec<MatchSummaryDto> {
 }
 
 /// 强制 P2P 状态（实读规则，不读配置）。
+/// async：`show rule` 是 2 次 netsh 子进程调用（每次最长 3s），
+/// 不能跑在 UI 线程上。
 #[tauri::command(rename_all = "snake_case")]
-pub fn net_p2p_status(host: State<'_, BotHost>) -> P2pStatus {
-    host.p2p_status()
+pub async fn net_p2p_status(app: AppHandle) -> P2pStatus {
+    run_blocking(app, BotHost::p2p_status).await
 }
 
 /// 启用强制 P2P（Linux 上返回中文「仅 Windows」错误）。
+/// async：删旧规则 + 加规则 + 校验是多次 netsh 串行调用，最坏约 20s。
 #[tauri::command(rename_all = "snake_case")]
-pub fn net_p2p_enable(
-    host: State<'_, BotHost>,
+pub async fn net_p2p_enable(
+    app: AppHandle,
     exe_path: String,
     tcp_too: bool,
 ) -> Result<String, String> {
-    host.p2p_enable(&exe_path, tcp_too)
+    run_blocking(app, move |host| host.p2p_enable(&exe_path, tcp_too)).await
 }
 
 /// 关闭强制 P2P（Linux 上返回中文「仅 Windows」错误）。
+/// async：同上，多次 netsh 串行调用。
 #[tauri::command(rename_all = "snake_case")]
-pub fn net_p2p_disable(host: State<'_, BotHost>) -> Result<String, String> {
-    host.p2p_disable()
+pub async fn net_p2p_disable(app: AppHandle) -> Result<String, String> {
+    run_blocking(app, BotHost::p2p_disable).await
 }
 
 /// R1-② 覆盖层贴游戏窗口的内边距（物理像素）：贴在游戏客户区左上角，

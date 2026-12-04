@@ -217,8 +217,13 @@ pub fn measure_host(host: &str) -> Option<(String, u64)> {
 
 /// 真实 HTTPS 验收（C# `HostCheck`）：`curl --resolve host:443:ip`，
 /// 只算 2xx/3xx 为可用。返回 `(可用, http 状态码或错误)`。
+/// curl 在这里保留：`--resolve` 钉 IP 直连 + SNI/证书校验，ureq 没有
+/// 等价接口；但必须加 `CREATE_NO_WINDOW`，否则每次验收都闪一个
+/// 空白 curl.exe 控制台窗口。
 pub fn check_host(host: &str, ip: &str, path: &str) -> (bool, String) {
-    let out = Command::new("curl")
+    let mut cmd = Command::new("curl");
+    v2_core::hide_console_window(&mut cmd);
+    let out = cmd
         .args([
             "-sS",
             "--max-time",
@@ -279,10 +284,13 @@ pub fn write_block(map: &HashMap<String, String>) -> Result<String, String> {
 }
 
 /// 刷新 DNS 缓存（Windows：`ipconfig /flushdns`；Linux：尽力而为，失败忽略）。
+/// ipconfig 是控制台程序：不加 `CREATE_NO_WINDOW` 会闪一个黑窗口。
 fn flush_dns() {
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("ipconfig").args(["/flushdns"]).output();
+        let mut cmd = Command::new("ipconfig");
+        v2_core::hide_console_window(&mut cmd);
+        let _ = cmd.args(["/flushdns"]).output();
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -416,25 +424,32 @@ pub struct FastGithubResult {
 }
 
 /// 测速 + 写 hosts（`fastgithub_apply`）。
+/// async + `spawn_blocking`：4 个域名 × 多 IP 串行 TCP 测速 + curl 验收，
+/// 最长数十秒；同步命令会把 UI 线程堵死（与 `check_update` 同类问题）。
 #[tauri::command(rename_all = "snake_case")]
-pub fn fastgithub_apply() -> Result<FastGithubResult, String> {
-    let (count, notes) = apply()?;
-    Ok(FastGithubResult {
-        ok: true,
-        count,
-        notes,
-    })
+pub async fn fastgithub_apply() -> Result<FastGithubResult, String> {
+    tauri::async_runtime::spawn_blocking(apply)
+        .await
+        .expect("FastGithub 应用任务 panic")
+        .map(|(count, notes)| FastGithubResult {
+            ok: true,
+            count,
+            notes,
+        })
 }
 
 /// 校验修复（`fastgithub_verify`）：逐个关键域名真实验收，失效的换 IP 或摘掉。
+/// async + `spawn_blocking`：同上，逐域名 curl 验收最长数十秒。
 #[tauri::command(rename_all = "snake_case")]
-pub fn fastgithub_verify() -> Result<FastGithubResult, String> {
-    let (count, notes) = verify_and_repair()?;
-    Ok(FastGithubResult {
-        ok: true,
-        count,
-        notes,
-    })
+pub async fn fastgithub_verify() -> Result<FastGithubResult, String> {
+    tauri::async_runtime::spawn_blocking(verify_and_repair)
+        .await
+        .expect("FastGithub 校验任务 panic")
+        .map(|(count, notes)| FastGithubResult {
+            ok: true,
+            count,
+            notes,
+        })
 }
 
 /// 还原 hosts（`fastgithub_restore`）：清除标记段并刷新 DNS。

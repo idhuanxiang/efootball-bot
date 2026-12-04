@@ -11,18 +11,23 @@
 //! - 刷盘分级：warn/error 行与会话开始/结束行 fsync，普通行只 flush
 //!   （进程崩溃不丢，断电可能丢最后几秒——与 C# 的 2s 定时刷盘不同，
 //!   v2 日志量小两个数量级，逐行 flush 更简单且崩溃丢得更少）；
+//! - 异步落盘：`write()` 只入队不做 IO，由 `v2-filelog` 写盘线程串行写盘
+//!   （之前同步写，`push_log_full` 在 `state` 锁内调它，warn/error 行的
+//!   fsync 会把 1s 轮询的 `bot_status` 一并卡住）；会话开始/结束行走
+//!   `write_sync()`，等写盘线程回执后才返回，取证锚点不会丢。
 //! - 会话锚点：会话开始/结束行（`SESSION_START_MARKER` / `SESSION_END_MARKER`）
 //!   是“挂着挂着自己停了”的取证锚点；`detect_abnormal_exit` 在启动时
 //!   扫描上一个会话是否缺终态行。
-//! - 与 C# 的一点差异：C# 用 2s 定时刷盘，Warn/Error 立即刷盘；这里每行都落盘——
-//!   宿主日志是低频生命周期事件（启动/停止/错误），逐行刷盘的 IO 成本可忽略，
-//!   且崩溃前最后一条一定在盘上。
+//! - 与 C# 的一点差异：C# 用 2s 定时刷盘，Warn/Error 立即刷盘；这里写盘线程
+//!   逐行刷盘——宿主日志是低频生命周期事件（启动/停止/错误），逐行刷盘的
+//!   IO 成本可忽略，且崩溃前最后一条一定在盘上。
 
 use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 /// 单段上限 32MB（C# `RotateAtBytes`）。
@@ -490,67 +495,160 @@ pub fn detect_abnormal_exit(dir: &Path, current: Option<&Path>) -> Option<Abnorm
 }
 
 // ---------------------------------------------------------------------------
-// 进程级单例（与 C# `FileLogger.Instance` 同款）：`BotHost::log` 调它.
+// 进程级写盘线程（与 C# `FileLogger.Instance` 同款单例语义，异步落盘）。
 // ---------------------------------------------------------------------------
+//
+// 之前 `file_log::write` 是同步写（`write_all` + `flush`，warn/error 行
+// 还 `fsync`），而 `HostState::push_log_full` 在 `state` 锁内调它：
+// worker 每拍记日志时 UI 线程的 `bot_status`（1s 轮询）要等这把锁，
+// 机械盘/杀毒软件过滤驱动下一次 fsync 就能把 UI 卡几十毫秒；
+// 同步 Tauri 命令（如 `set_config`）同样在锁外等。
+// 现在 `write()` 只把行推进无界 channel（不阻塞、不做 IO、不拿锁），
+// 由写盘线程串行写文件；`write_sync()` / `sync()` 发带回执的消息并等
+// 确认（会话开始/结束行是取证锚点，必须落盘后才返回）。
+// 进程退出前一刻的普通行可能丢（窗口 <1ms），与原来"断电可能丢最后几秒"
+// 的容忍口径一致；会话终态行走 `write_sync`，不会丢。
 
-static SINGLETON: OnceLock<Mutex<FileLoggerCore>> = OnceLock::new();
+/// 写盘线程的消息（`Line` 普通行；`LineSync` 会话行，写完 fsync 后回执；
+/// `Flush` 刷盘后回执；`CleanupExpired` 会话结束时的轻量清理）。
+enum WriterMsg {
+    Line {
+        level: String,
+        message: String,
+    },
+    LineSync {
+        level: String,
+        message: String,
+        done: Sender<()>,
+    },
+    Flush {
+        done: Sender<()>,
+    },
+    CleanupExpired,
+}
+
+/// 写盘线程句柄（`init_once` 置入一次；重复 `BotHost::new` 时以第一次为准）。
+struct WriterHandle {
+    tx: Sender<WriterMsg>,
+    /// 当前段路径（写盘线程在建段/轮转后更新；`current_path()` 读它）。
+    current_path: Arc<Mutex<Option<PathBuf>>>,
+}
+
+static WRITER: OnceLock<WriterHandle> = OnceLock::new();
 
 /// 进程内初始化一次（`BotHost::new` 时调；重复调用忽略，以第一次为准）。
 pub fn init_once(dir: &Path, enabled: bool, min_level: &str, max_files: i32, retention_days: i32) {
-    let _ = SINGLETON.set(Mutex::new(FileLoggerCore::new(
+    if WRITER.get().is_some() {
+        return;
+    }
+    let (tx, rx) = mpsc::channel::<WriterMsg>();
+    let current_path = Arc::new(Mutex::new(None));
+    let mut core = FileLoggerCore::new(
         dir,
         enabled,
         min_level,
         max_files,
         retention_days,
         ROTATE_AT_BYTES,
-    )));
+    );
+    if let Some(p) = core.current_path() {
+        *current_path.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+    }
+    let current_path2 = Arc::clone(&current_path);
+    let spawned = std::thread::Builder::new()
+        .name("v2-filelog".to_string())
+        .spawn(move || {
+            for msg in rx {
+                match msg {
+                    WriterMsg::Line { level, message } => {
+                        core.write(&level, &message);
+                        refresh_current_path(&core, &current_path2);
+                    }
+                    WriterMsg::LineSync {
+                        level,
+                        message,
+                        done,
+                    } => {
+                        core.write_sync(&level, &message);
+                        refresh_current_path(&core, &current_path2);
+                        let _ = done.send(());
+                    }
+                    WriterMsg::Flush { done } => {
+                        core.sync();
+                        let _ = done.send(());
+                    }
+                    WriterMsg::CleanupExpired => core.cleanup_expired(),
+                }
+            }
+        });
+    if spawned.is_err() {
+        // 线程起不来 → 不置入句柄，写日志静默跳过（与未初始化一致），
+        // 绝不让日志问题炸掉进程。
+        return;
+    }
+    let _ = WRITER.set(WriterHandle { tx, current_path });
 }
 
-/// 写一行文件日志（未初始化 / 未启用时静默跳过）。
-/// warn/error 行 fsync，普通行只 flush（见 `FileLoggerCore::write`）。
+/// 写盘线程内：建段/轮转后把当前段路径同步到共享槽（只在变化时写锁）。
+fn refresh_current_path(core: &FileLoggerCore, slot: &Arc<Mutex<Option<PathBuf>>>) {
+    let p = core.current_path();
+    if let Ok(mut guard) = slot.lock() {
+        if *guard != p {
+            *guard = p;
+        }
+    }
+}
+
+/// 写一行文件日志（未初始化时静默跳过；只入队，不做 IO、不阻塞调用方）。
+/// warn/error 行仍由写盘线程 fsync（见 `FileLoggerCore::write`）。
 pub fn write(level: &str, message: &str) {
-    if let Some(m) = SINGLETON.get() {
-        if let Ok(mut core) = m.lock() {
-            core.write(level, message);
-        }
+    if let Some(w) = WRITER.get() {
+        let _ = w.tx.send(WriterMsg::Line {
+            level: level.to_string(),
+            message: message.to_string(),
+        });
     }
 }
 
-/// 写一行并 fsync（会话开始/结束行用）。
+/// 写一行并 fsync，等写盘线程确认后才返回（会话开始/结束行用）。
 pub fn write_sync(level: &str, message: &str) {
-    if let Some(m) = SINGLETON.get() {
-        if let Ok(mut core) = m.lock() {
-            core.write_sync(level, message);
+    if let Some(w) = WRITER.get() {
+        let (done_tx, done_rx) = mpsc::channel();
+        let sent = w.tx.send(WriterMsg::LineSync {
+            level: level.to_string(),
+            message: message.to_string(),
+            done: done_tx,
+        });
+        if sent.is_ok() {
+            let _ = done_rx.recv();
         }
     }
 }
 
-/// 把当前段刷到磁盘（会话行经 `push_log` 写完后补调一次）。
+/// 把已入队的行刷到磁盘（会话行经 `push_log` 写完后补调一次）。
 pub fn sync() {
-    if let Some(m) = SINGLETON.get() {
-        if let Ok(mut core) = m.lock() {
-            core.sync();
+    if let Some(w) = WRITER.get() {
+        let (done_tx, done_rx) = mpsc::channel();
+        if w.tx.send(WriterMsg::Flush { done: done_tx }).is_ok() {
+            let _ = done_rx.recv();
         }
     }
 }
 
 /// 会话结束时的轻量清理（只删超期文件；未初始化时什么都不做）。
 pub fn cleanup_expired() {
-    if let Some(m) = SINGLETON.get() {
-        if let Ok(core) = m.lock() {
-            core.cleanup_expired();
-        }
+    if let Some(w) = WRITER.get() {
+        let _ = w.tx.send(WriterMsg::CleanupExpired);
     }
 }
 
 /// 当前正在写的日志文件（`delete_log_file` 用它做删除保护）。
 #[must_use]
 pub fn current_path() -> Option<PathBuf> {
-    SINGLETON
+    WRITER
         .get()
-        .and_then(|m| m.lock().ok())
-        .and_then(|core| core.current_path())
+        .and_then(|w| w.current_path.lock().ok())
+        .and_then(|guard| guard.clone())
 }
 
 #[cfg(test)]

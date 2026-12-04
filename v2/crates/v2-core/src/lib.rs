@@ -12,6 +12,24 @@ pub use config::AppConfig;
 pub use daily_stats::{CalDate, DailyStatsData, DailyStatsStore, DayStat};
 
 /// M0 placeholder — real core logic lands in M1+.
+/// 子进程统一用它起：Windows 上不带 `CREATE_NO_WINDOW` 的控制台程序
+///（curl / powershell / taskkill / netsh / ipconfig 等）会闪出一个
+///空白控制台窗口（复验截图：`C:\Windows\system32\curl.exe` 黑窗口
+///常驻）。GUI 程序（explorer / 游戏本体）不受影响，加了也无害。
+/// 非 Windows 上是空操作。
+pub fn hide_console_window(cmd: &mut std::process::Command) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW = 0x08000000：不给子进程建控制台窗口。
+        cmd.creation_flags(0x0800_0000);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = cmd;
+    }
+}
+
 #[must_use]
 pub fn placeholder() -> &'static str {
     "v2-core placeholder"

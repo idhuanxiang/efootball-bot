@@ -743,6 +743,7 @@ dependencies = [
  "sha2",
  "tauri",
  "tauri-build",
+ "ureq",
  "v2-bot",
  "v2-core",
  "v2-input",

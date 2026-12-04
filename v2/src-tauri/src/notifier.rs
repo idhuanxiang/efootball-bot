@@ -8,13 +8,12 @@
 //!   每日配额（`DailySendLimit`，按日期滚动，超限只记日志）、
 //!   运行摘要（`OnRunningSummary` + `SummaryIntervalMinutes`，20s 一拍检查）、
 //!   SessionStart/SessionStop 生命周期。
-//! - 发送失败只记日志，绝不影响挂机；发送走 `curl` 子进程（与 `tools.rs` 同款做法，
-//!   无 shell、不引入 HTTP 客户端依赖）。
+//! - 发送失败只记日志，绝不影响挂机；发送走进程内 ureq（`crate::http_client`）。
+//!   原来调 `curl` 子进程，Windows 上每次推送都弹一个空白控制台窗口。
 //! - 单测：`send_hook` 可注入拦截实际发送（与 C# `WeChatFeed.SendHook` 同款），
 //!   时间由调用方传入，便于确定性断言合并/配额行为。
 
 use std::collections::HashMap;
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime};
@@ -150,52 +149,15 @@ fn truncate_resp(s: &str) -> String {
     }
 }
 
+/// 进程内 GET（原来调 curl 子进程，Windows 上弹空白控制台窗口；
+/// 见 `crate::http_client`）。
 fn curl_get(url: &str, timeout_secs: u64) -> Result<String, String> {
-    let out = Command::new("curl")
-        .args([
-            "-sS",
-            "--max-time",
-            &timeout_secs.to_string(),
-            "-H",
-            "User-Agent: efootball-bot-v2",
-            url,
-        ])
-        .output()
-        .map_err(|e| format!("curl 不可用：{e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "HTTP {}：{}",
-            out.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    String::from_utf8(out.stdout).map_err(|e| format!("响应不是合法 UTF-8：{e}"))
+    crate::http_client::http_get(url, timeout_secs)
 }
 
+/// 进程内 POST JSON（同上）。
 fn curl_post(url: &str, body: &str, timeout_secs: u64) -> Result<String, String> {
-    let out = Command::new("curl")
-        .args([
-            "-sS",
-            "--max-time",
-            &timeout_secs.to_string(),
-            "-X",
-            "POST",
-            "-H",
-            "Content-Type: application/json",
-            "-d",
-            body,
-            url,
-        ])
-        .output()
-        .map_err(|e| format!("curl 不可用：{e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "HTTP {}：{}",
-            out.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    String::from_utf8(out.stdout).map_err(|e| format!("响应不是合法 UTF-8：{e}"))
+    crate::http_client::http_post_json(url, body, timeout_secs)
 }
 
 // ---------------------------------------------------------------------------
@@ -217,7 +179,7 @@ struct FeedState {
     sent_today: u32,
     quota_warned: bool,
     last_summary_at: Option<SystemTime>,
-    /// 拦截实际发送的测试钩子（`Some` 时不走 curl）。
+    /// 拦截实际发送的测试钩子（`Some` 时不走 HTTP 发送）。
     send_hook: Option<SendHook>,
     /// 摘要正文提供方（宿主在 SessionStart 时注入：读当前状态拼摘要）。
     summary_body: Option<SummaryFn>,
@@ -449,7 +411,7 @@ fn try_consume_quota(
     true
 }
 
-/// 实际发送一次（配额 + 状态更新 + hook/curl 二选一）。
+/// 实际发送一次（配额 + 状态更新 + hook/HTTP 二选一）。
 fn do_send(
     st: &mut FeedState,
     cfg: &AppConfig,
@@ -472,7 +434,7 @@ fn do_send(
         hook(kind, title.to_string(), body.to_string());
         return;
     }
-    // curl 是阻塞调用：定时器线程/事件线程里跑，不占 worker 节拍。
+    // ureq 是阻塞调用：定时器线程/事件线程里跑，不占 worker 节拍。
     let (ok, msg) = send_now(cfg, kind, title, body);
     if !ok {
         if let Some(log) = &log {

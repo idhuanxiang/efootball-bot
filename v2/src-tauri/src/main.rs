@@ -6,6 +6,7 @@ mod fastgithub;
 mod file_log;
 mod frame_ring;
 mod gpu;
+mod http_client;
 mod lan_server;
 mod notifier;
 mod parker;

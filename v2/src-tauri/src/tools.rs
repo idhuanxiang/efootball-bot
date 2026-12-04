@@ -164,8 +164,9 @@ const PAD_SHARED_NAME: &str = r"Local\EfootballBot-Intl.Pad.v1";
 /// 当前（正在写入的）运行日志文件名——v2 文件日志写盘器尚未接线，
 /// 该名预留给它；`delete_log_file` 拒绝删除此文件。
 const CURRENT_LOG_NAME: &str = "efootball-bot.log";
-/// `check_update` / 模型包下载的 curl 超时（秒）。
-const CURL_TIMEOUT_SECS: u64 = 15;
+/// `check_update` 的 HTTP 超时（秒；进程内 ureq 的全局超时，口径与原来
+/// `curl --max-time` 一致）。
+const HTTP_TIMEOUT_SECS: u64 = 15;
 
 /// 当前包版本（`src-tauri/Cargo.toml`，与 `check_update` 的口径一致）。
 fn current_version() -> String {
@@ -196,62 +197,11 @@ fn open_with_system(target: &str) -> Result<(), String> {
     }
 }
 
-/// 调 `curl -sS --max-time N` 取 URL 的响应体（无 shell；curl 不存在或
-/// 超时/非 2xx 时返回 Err，调用方不得把失败当成“无更新/发送成功”）。
-fn curl_get(url: &str, timeout_secs: u64) -> Result<String, String> {
-    let out = Command::new("curl")
-        .args([
-            "-sS",
-            "--max-time",
-            &timeout_secs.to_string(),
-            "-H",
-            "Accept: application/vnd.github+json",
-            "-H",
-            "User-Agent: efootball-bot-v2",
-            url,
-        ])
-        .output()
-        .map_err(|e| format!("curl 不可用：{e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!(
-            "请求失败（HTTP {}）：{}",
-            out.status.code().unwrap_or(-1),
-            err.trim()
-        ));
-    }
-    String::from_utf8(out.stdout).map_err(|e| format!("响应不是合法 UTF-8：{e}"))
-}
-
-/// 调 `curl -sS -X POST` 发 JSON（无 shell）。
-/// 当前命令已改走 `notifier::send_now`，本函数保留给后续命令复用。
-#[allow(dead_code)]
-fn curl_post_json(url: &str, body: &str, timeout_secs: u64) -> Result<(), String> {
-    let out = Command::new("curl")
-        .args([
-            "-sS",
-            "--max-time",
-            &timeout_secs.to_string(),
-            "-X",
-            "POST",
-            "-H",
-            "Content-Type: application/json",
-            "-d",
-            body,
-            url,
-        ])
-        .output()
-        .map_err(|e| format!("curl 不可用：{e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!(
-            "Webhook 请求失败（HTTP {}）：{}",
-            out.status.code().unwrap_or(-1),
-            err.trim()
-        ));
-    }
-    Ok(())
-}
+// HTTP 请求走进程内 ureq（`crate::http_client`）：原来这里调 `curl` 子进程，
+// Windows 上没加 `CREATE_NO_WINDOW`，每次请求都闪一个空白 `curl.exe`
+// 控制台窗口（真机截图实锤）。`curl_get` / `curl_post_json` / 下载
+// 已分别由 `http_client::http_get` / `http_post_json` / `http_download`
+// 接替；本文件只留 `download_with_progress` 的进度事件包装。
 
 /// `a.b.c` 形式的版本号比较（缺段按 0；非数字段按 0）：-1/0/1。
 fn compare_versions(a: &str, b: &str) -> i32 {
@@ -749,7 +699,12 @@ fn readiness_inner(host: &BotHost) -> Readiness {
         };
         match game_hwnd {
             None => {
-                notes.push("未定位到游戏窗口，未检测捕获后端".to_string());
+                // 最小化时不推这句通用的：下面 `game_not_found_note` 已会推
+                // "游戏窗口已最小化，请先还原窗口"，两句拼在一起是同一件事说两遍
+                //（状态栏曾显示"未定位到游戏窗口，未检测捕获后端；游戏窗口已最小化，请先还原窗口"）。
+                if !game_window_minimized() {
+                    notes.push("未定位到游戏窗口，未检测捕获后端".to_string());
+                }
                 false
             }
             Some(hwnd) => match v2_vision::open_capturer(backend, hwnd) {
@@ -1345,8 +1300,21 @@ fn pick_v2_release(
 /// v2 线尚无发布时返回 `available=false` + `latest_version=""` + notes 明说
 /// “v2 线暂无发布”，而不是冒充“已是最新”。
 /// 网络/解析失败时返回 Err，不返回 `available=false` 冒充“已是最新”。
+/// async + `spawn_blocking`：原来是同步命令，R2 与 GitHub 两次请求最长
+/// 30s 全堵在 UI 线程上，更新页/GitHub 页的"检查中…"转个不停，连带
+/// `get_changelog` 的"读取中…"也被堵住；还每次弹一个空白 curl.exe 窗口
+///（现在请求走进程内 ureq、执行走阻塞线程池，两项都已消除）。
 #[tauri::command(rename_all = "snake_case")]
-pub fn check_update(host: State<'_, BotHost>) -> Result<UpdateInfo, String> {
+pub async fn check_update(app: AppHandle) -> Result<UpdateInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let host = app.state::<BotHost>();
+        check_update_inner(host.inner())
+    })
+    .await
+    .expect("更新检查任务 panic")
+}
+
+fn check_update_inner(host: &BotHost) -> Result<UpdateInfo, String> {
     let cfg = host.load_config();
     let current = current_version();
     let base = update_base(&cfg);
@@ -1357,7 +1325,9 @@ pub fn check_update(host: State<'_, BotHost>) -> Result<UpdateInfo, String> {
     } else {
         "latest.json"
     };
-    if let Ok(body) = curl_get(&format!("{base}/v2/{manifest_name}"), CURL_TIMEOUT_SECS) {
+    if let Ok(body) =
+        crate::http_client::http_get(&format!("{base}/v2/{manifest_name}"), HTTP_TIMEOUT_SECS)
+    {
         if let Some((latest, file)) = parse_r2_manifest(&body) {
             let available = compare_versions(&latest, &current) > 0;
             return Ok(UpdateInfo {
@@ -1377,9 +1347,9 @@ pub fn check_update(host: State<'_, BotHost>) -> Result<UpdateInfo, String> {
         }
     }
     // ② GitHub 兜底：Releases 列表里找 v2.* tag。
-    let list_body = curl_get(
+    let list_body = crate::http_client::http_get(
         &format!("https://api.github.com/repos/{repo}/releases?per_page=20"),
-        CURL_TIMEOUT_SECS,
+        HTTP_TIMEOUT_SECS,
     )
     .map_err(|e| format!("更新检查失败（R2 与 GitHub 均不可达）：{e}"))?;
     let releases: serde_json::Value = serde_json::from_str(&list_body)
@@ -1459,8 +1429,19 @@ const ORT_NUPKG_SHA256: &str = "7e35fdb4f5adb62f01e60798e2e5ed05108f5fbbe1cca03f
 /// 全部下载先落临时文件、SHA-256 校验通过才写入目标位置，校验失败丢弃并报错。
 /// 进度经 `model-pack-progress` 事件推送（`ModelPackProgress`，snake_case；
 /// v2/ui 暂未接监听，事件契约先行，前端接上即可显示进度条）。
+/// async + `spawn_blocking`：单文件下载最长 300s、多源回退，全程不能占
+/// UI 线程（与 `check_update` 同理；原来是同步命令 + curl 子进程）。
 #[tauri::command(rename_all = "snake_case")]
-pub fn ensure_model_pack(app: AppHandle, host: State<'_, BotHost>) -> Result<OkMessage, String> {
+pub async fn ensure_model_pack(app: AppHandle) -> Result<OkMessage, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let host = app.state::<BotHost>();
+        ensure_model_pack_inner(app.clone(), host.inner())
+    })
+    .await
+    .expect("模型包检查任务 panic")
+}
+
+fn ensure_model_pack_inner(app: AppHandle, host: &BotHost) -> Result<OkMessage, String> {
     let cfg = host.load_config();
     // 与工作循环同一套解析（exe 旁 / resources / 开发布局依次找）；
     // 旧版只认 `data_dir` 同级 `models`，数据目录兜底到 `%APPDATA%` 后
@@ -1688,7 +1669,10 @@ fn extract_zip(zip: &Path, dir: &Path) -> Result<(), String> {
             zip.to_string_lossy().replace('\'', "''"),
             dir.to_string_lossy().replace('\'', "''")
         );
-        let status = Command::new("powershell")
+        let mut cmd = Command::new("powershell");
+        // powershell.exe 是控制台程序：不加 CREATE_NO_WINDOW 会闪一个黑窗口。
+        v2_core::hide_console_window(&mut cmd);
+        let status = cmd
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .status()
             .map_err(|e| format!("PowerShell 不可用：{e}"))?;
@@ -1730,66 +1714,33 @@ fn emit_progress(app: &AppHandle, p: ModelPackProgress) {
     let _ = app.emit("model-pack-progress", p);
 }
 
-/// 取 URL 的 Content-Length（curl HEAD；拿不到时返回 None，不阻塞下载）。
-fn content_length(url: &str) -> Option<u64> {
-    let out = Command::new("curl")
-        .args(["-sI", "--max-time", "30", "-L", url])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.lines().rev().find_map(|l| {
-        let l = l.trim();
-        if l.to_ascii_lowercase().starts_with("content-length:") {
-            l.split(':').nth(1)?.trim().parse().ok()
-        } else {
-            None
-        }
-    })
-}
-
-/// 带进度下载（curl 后台线程 + 每 250ms 按目标文件大小发
-/// `model-pack-progress`；总大小未知时 `total=None`）。
-/// 失败时删掉临时文件，不留半截文件冒充下载成功。
-fn curl_download_with_progress(
+/// 带进度下载（进程内 ureq 流式读 + 每 250ms 发 `model-pack-progress`；
+/// 总大小未知时 `total=None`）。失败时删掉临时文件，不留半截文件冒充成功。
+/// 旧实现是 curl 子进程（`curl -L --max-time 300`）+ 轮询文件大小：
+/// Windows 上弹空白控制台窗口且下载期间常驻；总大小还要另发一次
+/// `curl -sI` HEAD 请求。现在总大小直接取 GET 响应的 Content-Length，
+/// 少一次请求。超时口径不变（整个下载 300s）。
+fn download_with_progress(
     url: &str,
     dst: &Path,
     app: &AppHandle,
     file_label: &str,
 ) -> Result<(), String> {
-    let total = content_length(url);
     emit_progress(
         app,
         ModelPackProgress {
             file: file_label.to_string(),
             downloaded: 0,
-            total,
+            total: None,
             done: false,
             message: format!("开始下载 {file_label}"),
         },
     );
-    let url = url.to_string();
-    let dst_buf = dst.to_path_buf();
-    let handle = std::thread::spawn(move || {
-        Command::new("curl")
-            .args([
-                "-sS",
-                "-L",
-                "--max-time",
-                "300",
-                "-o",
-                &dst_buf.to_string_lossy(),
-                &url,
-            ])
-            .output()
-    });
-    loop {
-        if handle.is_finished() {
-            break;
+    let total_seen = std::cell::Cell::new(None);
+    let result = crate::http_client::http_download(url, dst, 300, |downloaded, total| {
+        if total.is_some() {
+            total_seen.set(total);
         }
-        let downloaded = fs::metadata(dst).map(|m| m.len()).unwrap_or(0);
         emit_progress(
             app,
             ModelPackProgress {
@@ -1800,39 +1751,34 @@ fn curl_download_with_progress(
                 message: format!("正在下载 {file_label}"),
             },
         );
-        std::thread::sleep(std::time::Duration::from_millis(250));
+    });
+    match result {
+        Ok(()) => {
+            let downloaded = fs::metadata(dst).map(|m| m.len()).unwrap_or(0);
+            emit_progress(
+                app,
+                ModelPackProgress {
+                    file: file_label.to_string(),
+                    downloaded,
+                    total: total_seen.get(),
+                    done: true,
+                    message: format!("{file_label} 下载完成"),
+                },
+            );
+            Ok(())
+        }
+        Err(e) => {
+            let _ = fs::remove_file(dst);
+            Err(e)
+        }
     }
-    let out = handle
-        .join()
-        .map_err(|_| "下载线程异常".to_string())?
-        .map_err(|e| format!("curl 不可用：{e}"))?;
-    if !out.status.success() {
-        let _ = fs::remove_file(dst);
-        return Err(format!(
-            "下载失败（HTTP {}）：{}",
-            out.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    let downloaded = fs::metadata(dst).map(|m| m.len()).unwrap_or(0);
-    emit_progress(
-        app,
-        ModelPackProgress {
-            file: file_label.to_string(),
-            downloaded,
-            total,
-            done: true,
-            message: format!("{file_label} 下载完成"),
-        },
-    );
-    Ok(())
 }
 
 /// 依次试多个 URL 下载同一个文件（R2 → GitHub），返回最后一次错误。
 fn download_zip(urls: &[String], tmp: &Path, app: &AppHandle, label: &str) -> Result<(), String> {
     let mut last_err = String::new();
     for url in urls {
-        match curl_download_with_progress(url, tmp, app, label) {
+        match download_with_progress(url, tmp, app, label) {
             Ok(()) => return Ok(()),
             Err(e) => last_err = e,
         }
@@ -1889,7 +1835,10 @@ fn extract_zip_member(zip: &Path, member: &str, dst: &Path) -> Result<(), String
             member.replace('\'', "''"),
             dst.to_string_lossy().replace('\'', "''"),
         );
-        let status = Command::new("powershell")
+        let mut cmd = Command::new("powershell");
+        // powershell.exe 是控制台程序：不加 CREATE_NO_WINDOW 会闪一个黑窗口。
+        v2_core::hide_console_window(&mut cmd);
+        let status = cmd
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .status()
             .map_err(|e| format!("PowerShell 不可用：{e}"))?;
@@ -1942,7 +1891,7 @@ fn ensure_ort_dll(app: &AppHandle) -> Result<String, String> {
     // ① PyPI wheel（小）：验 wheel → 解 dll → 验 dll。
     let wheel = dl_dir.join("onnxruntime-1.31.0-cp312-cp312-win_amd64.whl");
     let wheel_url = "https://files.pythonhosted.org/packages/be/ed/b12cea136ccd7b03d924f46b8393faf7ceac21115c0c50e729faa248cf23/onnxruntime-1.31.0-cp312-cp312-win_amd64.whl";
-    let wheel_ok = curl_download_with_progress(
+    let wheel_ok = download_with_progress(
         wheel_url,
         &wheel,
         app,
@@ -1971,7 +1920,7 @@ fn ensure_ort_dll(app: &AppHandle) -> Result<String, String> {
             // ② NuGet nupkg（大，官方源兜底）：验 nupkg → 解 dll → 验 dll。
             let nupkg = dl_dir.join("microsoft.ml.onnxruntime.1.31.0.nupkg");
             let nupkg_url = "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.31.0/microsoft.ml.onnxruntime.1.31.0.nupkg";
-            let nupkg_ok = curl_download_with_progress(
+            let nupkg_ok = download_with_progress(
                 nupkg_url,
                 &nupkg,
                 app,
@@ -2306,7 +2255,10 @@ fn zip_files(files: &[PathBuf], out: &Path) -> Result<usize, String> {
             "Compress-Archive -Path {list} -DestinationPath '{}' -Force",
             out.to_string_lossy().replace('\'', "''")
         );
-        let status = Command::new("powershell")
+        let mut cmd = Command::new("powershell");
+        // powershell.exe 是控制台程序：不加 CREATE_NO_WINDOW 会闪一个黑窗口。
+        v2_core::hide_console_window(&mut cmd);
+        let status = cmd
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .status()
             .map_err(|e| format!("PowerShell 不可用：{e}"))?;

@@ -244,6 +244,9 @@ fn run_netsh(args: &[&str]) -> (i32, String) {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
     let mut cmd = Command::new("netsh");
+    // netsh 是控制台程序：不加 CREATE_NO_WINDOW，每次 P2P 规则操作
+    //（启用/禁用/状态查询）都会闪一个黑窗口。
+    v2_core::hide_console_window(&mut cmd);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
