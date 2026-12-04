@@ -13,6 +13,7 @@ import {
   proxyInstall,
   proxyRemove,
   setConfig,
+  systemNotifyTest,
 } from "../api";
 import type { AppConfig, PadBackendStatus } from "../api";
 import { useTheme } from "../theme";
@@ -201,6 +202,7 @@ const SCHEMA_DEFAULTS: AppConfig = {
     SummaryIntervalMinutes: 60,
     DailySendLimit: 50,
     MergeMinutes: 5,
+    SystemNotifications: true,
   },
   FrameDump: { Enabled: false, IntervalMs: 10000 },
   Learning: { CollectSuspicious: false, ThrottleSeconds: 60, TeachingEnabled: false, TeachingMode: "Off", TeachingTraceName: "demo" },
@@ -708,6 +710,25 @@ export default function SettingsPage({
     try {
       const r = await notifyTest(url, d.Notify?.InstanceName ?? "");
       setNotifyMsg(r.message || "测试通知已发送");
+    } catch (err) {
+      setNotifyMsg(friendlyInvokeError(err));
+    } finally {
+      setNotifyBusy(false);
+    }
+  };
+
+  // B5：系统通知测试——按已保存的配置发送（改动先点保存），开关未开启
+  // 时后端直接拒绝；Linux 无通知后端时后端如实报失败，不谎报已发。
+  const onSystemNotifyTest = async (d: AppConfig) => {
+    if (!(d.Notify?.SystemNotifications ?? true)) {
+      setNotifyMsg("系统通知开关未开启（先开启并保存）");
+      return;
+    }
+    setNotifyBusy(true);
+    setNotifyMsg(null);
+    try {
+      const r = await systemNotifyTest();
+      setNotifyMsg(r.message || "系统通知已发送");
     } catch (err) {
       setNotifyMsg(friendlyInvokeError(err));
     } finally {
@@ -1430,6 +1451,9 @@ export default function SettingsPage({
           <>
             挂机事件（完赛 / 满级 / 异常 / 警告 / 摘要）可实时推送到微信或群机器人；留空不发送，改动下次开始挂机生效。
             <span className="block">
+              • 系统通知开关开时同时弹 OS 级通知（Windows 通知中心 / Linux D-Bus），不配 Webhook 也能提醒；开始事件每会话只弹一次
+            </span>
+            <span className="block">
               • 支持 GET 占位（如 {"{msg}"} 或 {"{title}"}/{"{body}"}/{"{instance}"}
               ，适配 Server酱/PushPlus），无占位符时默认 POST JSON（飞书/钉钉）
             </span>
@@ -1442,13 +1466,13 @@ export default function SettingsPage({
           </>
         ),
         descText:
-          "挂机事件（完赛 / 满级 / 异常 / 警告 / 摘要）可实时推送到微信或群机器人；留空不发送，改动下次开始挂机生效。支持 GET 占位（如 {msg} 或 {title}/{body}/{instance}，适配 Server酱/PushPlus），无占位符时默认 POST JSON（飞书/钉钉）；填写企微机器人地址（qyapi.weixin.qq.com）自动转为企微格式；微信免安装可在个人微信绑企微消息；免费通道有条数上限（如 Server酱免费版 5 条/天），可通过下方「合并分钟」与「每日上限」控量",
+          "挂机事件（完赛 / 满级 / 异常 / 警告 / 摘要）可实时推送到微信或群机器人；留空不发送，改动下次开始挂机生效。系统通知开关开时同时弹 OS 级通知（Windows 通知中心 / Linux D-Bus），不配 Webhook 也能提醒；开始事件每会话只弹一次。支持 GET 占位（如 {msg} 或 {title}/{body}/{instance}，适配 Server酱/PushPlus），无占位符时默认 POST JSON（飞书/钉钉）；填写企微机器人地址（qyapi.weixin.qq.com）自动转为企微格式；微信免安装可在个人微信绑企微消息；免费通道有条数上限（如 Server酱免费版 5 条/天），可通过下方「合并分钟」与「每日上限」控量",
         keywords: "通知 webhook 推送 远程 监控 notify",
         paths: [
           "Notify.WebhookUrl", "Notify.InstanceName", "Notify.OnStop", "Notify.OnError",
           "Notify.OnMatchDone", "Notify.OnMaxLevel", "Notify.OnWarnLog",
           "Notify.OnRunningSummary", "Notify.SummaryIntervalMinutes",
-          "Notify.DailySendLimit", "Notify.MergeMinutes",
+          "Notify.DailySendLimit", "Notify.MergeMinutes", "Notify.SystemNotifications",
         ],
         render: (d, p) => {
           const n = d.Notify ?? {};
@@ -1514,6 +1538,18 @@ export default function SettingsPage({
                 {sw("OnMaxLevel", "满级检出推送")}
                 {sw("OnWarnLog", "警告日志推送")}
                 {sw("OnRunningSummary", "运行摘要推送")}
+                <label className="flex cursor-pointer items-center gap-1.5 text-sm">
+                  <Checkbox
+                    checked={n.SystemNotifications ?? true}
+                    onChange={(v) =>
+                      p((c) => {
+                        c.Notify = { ...(c.Notify ?? {}), SystemNotifications: v };
+                      })
+                    }
+                    label="系统通知"
+                  />
+                  系统通知（开始/停止/异常/场次/满级弹 OS 通知，不配 Webhook 也能提醒）
+                </label>
               </span>
               <span className="flex flex-wrap items-center gap-2 text-sm" style={{ color: "var(--text-secondary)" }}>
                 合并
@@ -1563,13 +1599,19 @@ export default function SettingsPage({
                 >
                   {notifyBusy ? "发送中…" : "测试发送"}
                 </GhostButton>
+                <GhostButton
+                  disabled={notifyBusy}
+                  onClick={() => void onSystemNotifyTest(d)}
+                >
+                  {notifyBusy ? "发送中…" : "测试系统通知"}
+                </GhostButton>
                 {notifyMsg ? (
                   <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
                     {notifyMsg}
                   </span>
                 ) : (
                   <span className="text-xs" style={{ color: "var(--text-muted)" }}>
-                    用当前输入的草稿值测试，不脏写配置
+                    用当前输入的草稿值测试，不脏写配置；系统通知按已保存的配置发送
                   </span>
                 )}
               </span>

@@ -22,6 +22,9 @@ use v2_core::AppConfig;
 
 /// 发送钩子（单测注入，拦截实际发送）。
 type SendHook = Arc<dyn Fn(NotifyKind, String, String) + Send + Sync>;
+/// 系统通知钩子（B5：宿主注入，调 Tauri notification 插件发 OS 级通知；
+/// 与 Webhook 共用合并窗口与每日配额，开关见 `NotifyConfig.SystemNotifications`）。
+type SystemHook = Arc<dyn Fn(NotifyKind, String, String) + Send + Sync>;
 /// 日志回调（推送层的 warn 回落到运行日志）。
 type LogHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
 /// 运行摘要正文提供方（宿主注入：读当前状态拼摘要）。
@@ -181,6 +184,8 @@ struct FeedState {
     last_summary_at: Option<SystemTime>,
     /// 拦截实际发送的测试钩子（`Some` 时不走 HTTP 发送）。
     send_hook: Option<SendHook>,
+    /// 系统通知钩子（`Some` 时 `do_send` 在 Webhook 之外再发一条 OS 通知）。
+    system_hook: Option<SystemHook>,
     /// 摘要正文提供方（宿主在 SessionStart 时注入：读当前状态拼摘要）。
     summary_body: Option<SummaryFn>,
     /// 日志回调（宿主注入：把推送层的 warn 记进运行日志）。
@@ -210,6 +215,7 @@ impl Feed {
                 quota_warned: false,
                 last_summary_at: None,
                 send_hook: None,
+                system_hook: None,
                 summary_body: None,
                 log: None,
             })),
@@ -224,6 +230,14 @@ impl Feed {
     pub fn set_send_hook(&self, hook: SendHook) {
         if let Ok(mut st) = self.state.lock() {
             st.send_hook = Some(hook);
+        }
+    }
+
+    /// 注入系统通知钩子（B5：宿主在 `main.rs` 的 `setup` 里调一次，
+    /// 闭包里调 Tauri notification 插件；未注入时系统通知通道静默无动作）。
+    pub fn set_system_hook(&self, hook: SystemHook) {
+        if let Ok(mut st) = self.state.lock() {
+            st.system_hook = Some(hook);
         }
     }
 
@@ -411,7 +425,11 @@ fn try_consume_quota(
     true
 }
 
-/// 实际发送一次（配额 + 状态更新 + hook/HTTP 二选一）。
+/// 实际发送一次（配额 + 状态更新 + hook/HTTP 二选一 + 系统通知）。
+/// 系统通知与 Webhook 共用合并窗口与每日配额（同一 `do_send` 调用）：
+/// 每日配额是“通知总条数”口径，两通道共用同一计数，避免系统通知绕过
+/// 用户设的每日上限刷屏；各类 `On*` 开关与 `SystemNotifications` 总开关
+/// 在 `enqueue_at` / `send_now_at` 的门控里先行判断。
 fn do_send(
     st: &mut FeedState,
     cfg: &AppConfig,
@@ -434,11 +452,21 @@ fn do_send(
         hook(kind, title.to_string(), body.to_string());
         return;
     }
-    // ureq 是阻塞调用：定时器线程/事件线程里跑，不占 worker 节拍。
-    let (ok, msg) = send_now(cfg, kind, title, body);
-    if !ok {
-        if let Some(log) = &log {
-            log("warn", &msg);
+    // Webhook 通道：没配 URL 时跳过（不记“未配置”warn——系统通知单通道
+    // 时那条 warn 每事件刷一次，是噪音）。
+    if !cfg.notify.webhook_url.trim().is_empty() {
+        // ureq 是阻塞调用：定时器线程/事件线程里跑，不占 worker 节拍。
+        let (ok, msg) = send_now(cfg, kind, title, body);
+        if !ok {
+            if let Some(log) = &log {
+                log("warn", &msg);
+            }
+        }
+    }
+    // 系统通知通道：总开关开且宿主已注入钩子时发；失败由钩子内记日志。
+    if cfg.notify.system_notifications {
+        if let Some(sys) = st.system_hook.clone() {
+            sys(kind, title.to_string(), body.to_string());
         }
     }
 }
@@ -454,7 +482,12 @@ fn enqueue_at(
     let Some(cfg) = st.cfg.clone() else {
         return;
     };
-    if cfg.notify.webhook_url.trim().is_empty() || !kind_enabled(&cfg, kind) {
+    // B5：两通道任一可用即放行——Webhook 未配但系统通知开时，事件仍要
+    // 走合并/配额进 `do_send` 发系统通知；两通道都关时直接丢弃。
+    if !kind_enabled(&cfg, kind) {
+        return;
+    }
+    if cfg.notify.webhook_url.trim().is_empty() && !cfg.notify.system_notifications {
         return;
     }
     let entry = st.states.entry(kind).or_default();
@@ -488,7 +521,11 @@ fn send_now_at(
     let Some(cfg) = st.cfg.clone() else {
         return;
     };
-    if cfg.notify.webhook_url.trim().is_empty() || !kind_enabled(&cfg, kind) {
+    // B5：与 `enqueue_at` 同款双通道门控。
+    if !kind_enabled(&cfg, kind) {
+        return;
+    }
+    if cfg.notify.webhook_url.trim().is_empty() && !cfg.notify.system_notifications {
         return;
     }
     // 错误即时推送不改写 Warn 的 LastSent，避免吞掉待合并的警告计数。
@@ -524,10 +561,14 @@ fn flush_due(state: &Arc<Mutex<FeedState>>, now: SystemTime) {
     for (kind, title, body) in due {
         do_send(&mut st, &cfg, kind, &title, &body, now, true);
     }
-    // 运行摘要。
+    // 运行摘要。B5：Webhook 未配但系统通知开时，摘要到期也要走 `do_send`
+    //（系统通道）；两通道都关时不尝试。
     let interval = cfg.notify.summary_interval_minutes;
     let summary_body = st.summary_body.clone();
-    if cfg.notify.on_running_summary && interval > 0 && !cfg.notify.webhook_url.trim().is_empty() {
+    if cfg.notify.on_running_summary
+        && interval > 0
+        && (!cfg.notify.webhook_url.trim().is_empty() || cfg.notify.system_notifications)
+    {
         if let Some(summary_body) = summary_body {
             let due_summary = match st.last_summary_at {
                 None => true,
@@ -654,13 +695,57 @@ mod tests {
         assert!(sent.lock().unwrap().is_empty());
         feed.session_stop();
 
+        // B5：空 URL + 系统通知关 = 两通道都关，什么都不发。
         let (feed2, sent2) = feed_with_hook();
         let mut cfg2 = AppConfig::default(); // URL 为空。
         cfg2.notify.merge_minutes = 5;
+        cfg2.notify.system_notifications = false;
         start_session(&feed2, cfg2);
         feed2.match_done("我的联赛", false, 1, 0);
         assert!(sent2.lock().unwrap().is_empty());
         feed2.session_stop();
+    }
+
+    /// B5：系统通知通道——Webhook 未配时事件仍放行（走系统钩子），
+    /// 总开关关时不发，各类开关关时不发。
+    fn feed_with_system_hook() -> (Feed, HookLog) {
+        let feed = Feed::new();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let sent2 = Arc::clone(&sent);
+        feed.set_system_hook(Arc::new(move |k, t, b| {
+            sent2.lock().unwrap().push((k, t, b));
+        }));
+        (feed, sent)
+    }
+
+    #[test]
+    fn system_hook_fires_without_webhook_url() {
+        // 默认配置：URL 为空、系统通知开、OnMatchDone 开。
+        let (feed, sys) = feed_with_system_hook();
+        start_session(&feed, AppConfig::default());
+        feed.match_done("我的联赛", false, 1, 0);
+        assert_eq!(sys.lock().unwrap().len(), 1);
+        assert_eq!(sys.lock().unwrap()[0].0, NotifyKind::MatchDone);
+        assert!(sys.lock().unwrap()[0].2.contains("第 1 场"));
+        feed.session_stop();
+
+        // 总开关关：系统钩子不触发。
+        let (feed2, sys2) = feed_with_system_hook();
+        let mut cfg = AppConfig::default();
+        cfg.notify.system_notifications = false;
+        start_session(&feed2, cfg);
+        feed2.match_done("我的联赛", false, 1, 0);
+        assert!(sys2.lock().unwrap().is_empty());
+        feed2.session_stop();
+
+        // 各类开关关：系统钩子不触发（与 Webhook 同款联动）。
+        let (feed3, sys3) = feed_with_system_hook();
+        let mut cfg3 = AppConfig::default();
+        cfg3.notify.on_match_done = false;
+        start_session(&feed3, cfg3);
+        feed3.match_done("我的联赛", false, 1, 0);
+        assert!(sys3.lock().unwrap().is_empty());
+        feed3.session_stop();
     }
 
     #[test]

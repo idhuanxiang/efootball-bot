@@ -1017,6 +1017,11 @@ pub struct NotifyConfig {
     pub merge_minutes: i32,
     /// 通知内容里带的实例名（多开时区分是哪个号）。
     pub instance_name: String,
+    /// 系统通知总开关（B5：OS 级通知，Windows 通知中心 / Linux D-Bus）。
+    /// 关 = 不发任何系统通知；开时各类事件仍受各自 `On*` 开关管辖
+    ///（开始事件除外：它是用户主动操作、每会话一次，只受本开关管辖）。
+    /// 默认 true：不配 Webhook 也能在后台收到关键事件提醒。
+    pub system_notifications: bool,
     /// 未知字段，往返保留。
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -1036,6 +1041,7 @@ impl Default for NotifyConfig {
             daily_send_limit: 50,
             merge_minutes: 5,
             instance_name: String::new(),
+            system_notifications: true,
             extra: Map::new(),
         }
     }
@@ -1943,7 +1949,8 @@ mod tests {
     "SummaryIntervalMinutes": 60,
     "DailySendLimit": 50,
     "MergeMinutes": 5,
-    "InstanceName": ""
+    "InstanceName": "",
+    "SystemNotifications": true
   },
   "Monitor": { "Enabled": false, "Port": 18321, "Token": "" },
   "Audio": { "MuteGame": true }

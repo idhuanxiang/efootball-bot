@@ -394,6 +394,8 @@ export interface NotifyConfig {
   SummaryIntervalMinutes?: number;
   DailySendLimit?: number;
   MergeMinutes?: number;
+  /** 系统通知总开关（B5）：关 = 不发任何 OS 级通知。 */
+  SystemNotifications?: boolean;
   [key: string]: unknown;
 }
 
@@ -893,6 +895,11 @@ export async function notifyTest(
     webhook_url: webhookUrl,
     instance_name: instanceName,
   });
+}
+
+/** 系统通知测试（B5）：按已保存的配置发送；开关未开启时后端直接拒绝。 */
+export async function systemNotifyTest(): Promise<OkMessage> {
+  return call<OkMessage>("system_notify_test");
 }
 
 export async function manualStopReport(note?: string): Promise<ManualStopReport> {

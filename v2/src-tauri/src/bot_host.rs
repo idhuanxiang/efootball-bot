@@ -1433,6 +1433,28 @@ impl BotHost {
         lock(&self.state).emitter = Some(app);
     }
 
+    /// B5：注入系统通知钩子（`main.rs` 的 `setup` 里调一次；委托给
+    /// `Feed::set_system_hook`，闭包里调 Tauri notification 插件）。
+    pub(crate) fn set_system_hook(
+        &self,
+        hook: std::sync::Arc<dyn Fn(crate::notifier::NotifyKind, String, String) + Send + Sync>,
+    ) {
+        self.notify.set_system_hook(hook);
+    }
+
+    /// B5：直发一条系统通知（“开始”事件用：用户主动操作、每会话一次，
+    /// 不走 Feed 的合并/配额；只受 `NotifyConfig.SystemNotifications`
+    /// 总开关管辖）。无 emitter（单测/无窗口）或开关关时静默跳过；
+    /// 发送失败只记日志，不谎报已发。
+    pub(crate) fn notify_system(&self, title: &str, body: &str) {
+        if !self.load_config().notify.system_notifications {
+            return;
+        }
+        if let Some(app) = lock(&self.state).emitter.clone() {
+            crate::notification::show_system_notification_logged(&app, title, body);
+        }
+    }
+
     /// 恢复上次崩溃/未正常退出时留下的真实手柄禁用记录（G10-③）。
     /// 调用点：应用启动（`main.rs` 的 `setup`，触发点“启动时”）、挂机停止后
     /// （`BotHost::stop`，触发点“停止后”）、工作循环结束时。触发点文案与
@@ -1759,6 +1781,9 @@ impl BotHost {
         );
         self.notify
             .session_started(&format!("场景 {scenario_id} 已启动"));
+        // B5：开始事件直发一条系统通知（用户主动操作、每会话一次，
+        // 不走 Feed 的合并/配额；只受 SystemNotifications 总开关管辖）。
+        self.notify_system("▶ 挂机已启动", &format!("场景 {scenario_id} 已启动"));
         let engine = Arc::clone(&self.engine);
         let state = Arc::clone(&self.state);
         let data_dir = self.data_dir.clone();

@@ -2745,6 +2745,33 @@ pub fn notify_test(webhook_url: String, instance_name: String) -> Result<OkMessa
     }
 }
 
+/// 系统通知测试（`system_notify_test`，B5）：总开关关时拒绝（与设置页
+/// 通知配置联动，不绕过开关发）；开时发一条测试通知，成功/失败如实返回
+///（Linux 无通知后端时 `show()` 返回 Err，不谎报已发）。
+/// async + `spawn_blocking`：与 `notify_test` 同理，D-Bus 调用可能阻塞。
+#[tauri::command(rename_all = "snake_case")]
+pub async fn system_notify_test(app: AppHandle) -> Result<OkMessage, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let host = app.state::<BotHost>();
+        if !host.load_config().notify.system_notifications {
+            return Err("系统通知开关未开启（设置 → 通知与远程监控 → 系统通知）".to_string());
+        }
+        match crate::notification::show_system_notification(
+            &app,
+            "eFootball Bot 测试通知",
+            "系统通知通道正常：挂机关键事件会以这种方式提醒。",
+        ) {
+            Ok(()) => Ok(OkMessage {
+                ok: true,
+                message: "系统通知已发送（系统已接受显示）".to_string(),
+            }),
+            Err(e) => Err(e),
+        }
+    })
+    .await
+    .map_err(|e| format!("系统通知测试任务异常终止：{e}"))?
+}
+
 // ---------------------------------------------------------------------------
 // 反馈包 / 诊断包 / 日志文件
 // ---------------------------------------------------------------------------

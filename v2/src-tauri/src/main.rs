@@ -9,6 +9,7 @@ mod frame_ring;
 mod gpu;
 mod http_client;
 mod lan_server;
+mod notification;
 mod notifier;
 mod parker;
 mod restart;
@@ -207,6 +208,7 @@ fn main() {
     );
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .manage(host)
         .on_page_load(|webview, payload| {
             // 前端加载开始/完成各一行：白屏时若只有 Started 没有
@@ -234,6 +236,19 @@ fn main() {
             // G10-③：启动时恢复上次崩溃留下的真实手柄禁用记录。
             let host = app.state::<BotHost>();
             host.set_app_handle(app.handle().clone());
+            // B5：系统通知钩子——Feed 的事件（停止/出错/场次/满级/摘要）经
+            // 合并窗口与每日配额后，除 Webhook 外再发一条 OS 级通知；
+            // 失败只记日志（notification.rs 内处理），不谎报已发。
+            {
+                let app_handle = app.handle().clone();
+                host.set_system_hook(std::sync::Arc::new(move |_kind, title, body| {
+                    crate::notification::show_system_notification_logged(
+                        &app_handle,
+                        &title,
+                        &body,
+                    );
+                }));
+            }
             host.restore_pending_pads("启动时");
             // (3)：onnxruntime.dll 路径在第一次建 ort 会话之前定好；
             // 工作循环开头还会再调一次（幂等），这里先定是给将来其它
@@ -332,6 +347,7 @@ fn main() {
             tools::check_update,
             tools::startup_update_check,
             tools::apply_update,
+            tools::system_notify_test,
             tools::ensure_model_pack,
             tools::prematch,
             tools::get_changelog,
