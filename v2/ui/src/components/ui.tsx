@@ -90,7 +90,10 @@ export function Card({
   const { reduced } = useMotion();
   if (reduced) {
     return (
-      <section style={{ ...cardStyle(), ...style }} className={`p-5 ${className}`}>
+      <section
+        style={{ ...cardStyle(), ...style }}
+        className={`card p-5 ${className}`}
+      >
         {children}
       </section>
     );
@@ -98,7 +101,7 @@ export function Card({
   return (
     <motion.section
       style={{ ...cardStyle(), ...style }}
-      className={`p-5 ${className}`}
+      className={`card p-5 ${className}`}
       variants={{
         hidden: { opacity: 0, y: 8 },
         visible: {

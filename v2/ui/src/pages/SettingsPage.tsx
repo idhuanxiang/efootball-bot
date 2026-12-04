@@ -17,6 +17,7 @@ import {
 import type { AppConfig, PadBackendStatus } from "../api";
 import { useTheme } from "../theme";
 import { THEME_ID_TO_NAME, THEME_NAME_TO_ID } from "../theme";
+import { applyAppearance } from "../appearance";
 import { useMotion } from "../motion";
 import type { MotionMode } from "../motion";
 import { LanPanel } from "../components/LanPanel";
@@ -617,6 +618,11 @@ export default function SettingsPage({
       setDraft(toSave);
       setSnapshot(structuredClone(toSave));
       setSaveMsg("已保存");
+      // Glass：保存后按新外观应用（set_config 成功后后端也切窗口材质）。
+      applyAppearance(
+        toSave.Appearance?.World ?? "Glass",
+        toSave.Appearance?.GlassTint ?? 50,
+      );
       return true;
     } catch (err) {
       setSaveMsg(`保存失败：${friendlyInvokeError(err)}`);

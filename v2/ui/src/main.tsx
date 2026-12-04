@@ -2,6 +2,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import "./index.css";
 import App from "./App";
+import { applyAppearanceFromConfig } from "./appearance";
 
 /**
  * Mica 底纹开关：只有在 Tauri 内运行时才给 <html> 加 in-tauri，
@@ -11,6 +12,9 @@ import App from "./App";
 if ("__TAURI_INTERNALS__" in window) {
   document.documentElement.classList.add("in-tauri");
 }
+
+// Glass：启动时按配置定卡片世界（glass/fluent）与浓度（见 appearance.ts）。
+void applyAppearanceFromConfig();
 
 const root = document.getElementById("root");
 if (root === null) {

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { friendlyInvokeError, getConfig, setConfig } from "../api";
+import { applyAppearance } from "../appearance";
 import { THEMES, THEME_ID_TO_NAME, useTheme } from "../theme";
 import type { ThemeId } from "../theme";
 import { AccentButton, GhostButton, cardStyle } from "./ui";
@@ -58,8 +59,16 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
 
   const onCancel = () => {
     setTheme(origRef.current.theme);
+    // Glass：取消连外观世界/浓度一起恢复（只改 <html> 属性，不写配置）。
+    applyAppearance(origRef.current.world, origRef.current.tint);
     onClose();
   };
+
+  // Glass：外观风格/浓度改动即实时预览（只改 <html> 属性与 --glass-tint，
+  // 不写配置；保存才落盘，取消恢复原值）。
+  useEffect(() => {
+    applyAppearance(world, tint);
+  }, [world, tint]);
 
   const onSave = async () => {
     setSaving(true);
@@ -78,6 +87,8 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
         GlassTint: tint,
       };
       await setConfig(next);
+      // Glass：保存后按新外观应用（set_config 成功后后端也切窗口材质）。
+      applyAppearance(world, tint);
       onClose();
     } catch (err) {
       setMsg(friendlyInvokeError(err));

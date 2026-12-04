@@ -4350,7 +4350,23 @@ pub async fn set_config(
     app: AppHandle,
     config: serde_json::Value,
 ) -> Result<SetConfigResult, String> {
-    run_blocking(app, move |host| host.save_config(config)).await
+    // Glass：World/Backdrop 变了要切窗口材质（Glass→Acrylic，Fluent→Mica），
+    // 否则卡片换了世界、窗口底纹还停在旧材质。先读旧外观，保存成功后再比对。
+    #[cfg(target_os = "windows")]
+    let old_appearance = app.state::<BotHost>().load_config().appearance;
+    let result = run_blocking(app.clone(), move |host| host.save_config(config)).await;
+    #[cfg(target_os = "windows")]
+    if result.is_ok() {
+        let new_appearance = app.state::<BotHost>().load_config().appearance;
+        if old_appearance.world != new_appearance.world
+            || old_appearance.backdrop != new_appearance.backdrop
+        {
+            if let Some(window) = app.get_webview_window("main") {
+                crate::apply_appearance_vibrancy(&window, &new_appearance.world);
+            }
+        }
+    }
+    result
 }
 
 /// G30：预览帧（帧环里的最新 1 帧 PNG，base64；无帧返回 Err）。
@@ -4609,7 +4625,9 @@ mod tests {
     #[cfg(not(target_os = "windows"))]
     fn preview_start_rejected_on_linux() {
         let host = BotHost::new();
-        let err = host.preview_start().expect_err("Linux 上应拒绝开启独立预览");
+        let err = host
+            .preview_start()
+            .expect_err("Linux 上应拒绝开启独立预览");
         assert!(err.contains("仅支持 Windows"), "实际：{err}");
     }
 

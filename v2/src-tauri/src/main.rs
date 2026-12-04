@@ -46,6 +46,23 @@ fn apply_windows_vibrancy(window: &tauri::WebviewWindow) {
     }
 }
 
+/// set_config 后 `Appearance.World` 变了时切窗口材质（Glass 世界 → Acrylic，
+/// Fluent 世界 → Mica；与原版 `MainWindow.Appearance` 的材质映射同款）。
+/// `Backdrop` 只作变化触发条件（set_config 命令里比对），不参与选材——
+/// 与启动时 `apply_windows_vibrancy` 只按世界兜底的口径一致；要按 Backdrop
+/// 选材是后续项，见遗留问题。失败静默：窗口保持旧材质，不挡保存。
+#[cfg(target_os = "windows")]
+pub(crate) fn apply_appearance_vibrancy(window: &tauri::WebviewWindow, world: &str) {
+    if world.eq_ignore_ascii_case("Glass") {
+        let _ = window_vibrancy::apply_acrylic(window, None);
+    } else {
+        // Fluent（含未知值）：Mica 优先，不可用时回落 Acrylic。
+        if window_vibrancy::apply_mica(window, Some(true)).is_err() {
+            let _ = window_vibrancy::apply_acrylic(window, None);
+        }
+    }
+}
+
 /// `--pad-config <pad-hide|pad-restore|tasks>`：提权计划任务的执行入口
 ///（与 C# `PadConfigJob` 同款；任务以 `/RL HIGHEST` 运行本 exe）。
 /// 在建 Tauri 应用之前拦截：不建窗口、不跑前端，做完就退出。
