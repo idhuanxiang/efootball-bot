@@ -3,10 +3,13 @@ import { AnimatePresence, motion } from "framer-motion";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { MotionProvider, useMotion } from "./motion";
 import { ThemeProvider } from "./theme";
+import { BotEventProvider } from "./events";
+import { EventToastBridge, ToastProvider } from "./components/toast";
 import { friendlyInvokeError, isTauri, rescueGameWindow } from "./api";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { RunBar } from "./components/RunBar";
 import { StatusBar } from "./components/StatusBar";
+import { PreviewPanel } from "./components/PreviewPanel";
 import HomePage from "./pages/HomePage";
 import BotPage from "./pages/BotPage";
 import SettingsPage from "./pages/SettingsPage";
@@ -18,6 +21,7 @@ import UpdatePage from "./pages/UpdatePage";
 import LogViewerPage from "./pages/LogViewerPage";
 import FeedbackPage from "./pages/FeedbackPage";
 import LegalPage from "./pages/LegalPage";
+import GitHubPage from "./pages/GitHubPage";
 
 /**
  * M3 路由壳：左侧导航 + 多页（首页 / 挂机 / 设置 / 日志 / 网络 / 诊断·关于
@@ -28,6 +32,8 @@ import LegalPage from "./pages/LegalPage";
  *
  * E 波新增：顶栏全局 RunBar（A4）+ 窗口救援按钮（A5）+ 主题快捷入口（A6，
  * 进设置页外观分组）+ 底部 StatusBar（A7）；左栏工具组（A2）与关于组（A3）。
+ * 第四波新增：GitHub 页（更新检查/发布说明入口）+ B2 事件流 provider
+ * + B5 应用内 toast（含事件桥接）+ B7 独立日志/预览窗口分流。
  */
 
 type PageId =
@@ -40,7 +46,8 @@ type PageId =
   | "update"
   | "logviewer"
   | "feedback"
-  | "legal";
+  | "legal"
+  | "github";
 
 const NAV_MAIN: { id: PageId; name: string }[] = [
   { id: "home", name: "首页" },
@@ -52,6 +59,7 @@ const NAV_MAIN: { id: PageId; name: string }[] = [
 
 const NAV_TOOLS: { id: PageId; name: string }[] = [
   { id: "update", name: "更新" },
+  { id: "github", name: "GitHub" },
   { id: "logviewer", name: "日志查看器" },
   { id: "feedback", name: "反馈" },
 ];
@@ -225,7 +233,9 @@ function Shell() {
   };
 
   return (
-    <div className="flex h-full flex-col">
+    <ToastProvider>
+      <EventToastBridge onGoLogs={() => setPage("logs")} />
+      <div className="flex h-full flex-col">
       {isTauri() ? <TitleBar onGoSettings={goSettings} /> : null}
       {/* A4：全局 RunBar（运行中才出现，任何页面可见可控） */}
       <RunBar />
@@ -341,6 +351,11 @@ function Shell() {
                   <LegalPage />
                 </ErrorBoundary>
               )}
+              {page === "github" && (
+                <ErrorBoundary resetKey={page} onGoHome={() => setPage("home")}>
+                  <GitHubPage onGoUpdate={goUpdate} />
+                </ErrorBoundary>
+              )}
             </motion.div>
           </AnimatePresence>
         </div>
@@ -349,6 +364,7 @@ function Shell() {
       {/* A7：底部状态栏 */}
       <StatusBar onGoSettings={goSettings} onGoUpdate={goUpdate} />
     </div>
+    </ToastProvider>
   );
 }
 
@@ -356,20 +372,37 @@ export default function App() {
   // 覆盖层窗口（label "net-overlay"）只渲染 OverlayPage。
   // 同步取 label（getCurrentWindow().label 是同步属性），不拖慢主窗口首屏；
   // 取不到 label 时（纯浏览器预览）一律渲染正常主界面。
-  const [isOverlay] = useState(() => {
+  const [label] = useState(() => {
     try {
-      return getCurrentWindow().label === "net-overlay";
+      return getCurrentWindow().label;
     } catch {
-      return false;
+      return "main";
     }
   });
+  const [isOverlay] = useState(() => label === "net-overlay");
   if (isOverlay) return <OverlayPage />;
 
   return (
     <ErrorBoundary variant="app">
       <ThemeProvider>
         <MotionProvider>
-          <Shell />
+          <BotEventProvider>
+            {label === "log-window" ? (
+              <ToastProvider>
+                <div className="h-full overflow-y-auto p-4">
+                  <LogsPage />
+                </div>
+              </ToastProvider>
+            ) : label === "preview-window" ? (
+              <ToastProvider>
+                <div className="h-full overflow-y-auto p-4">
+                  <PreviewPanel standalone />
+                </div>
+              </ToastProvider>
+            ) : (
+              <Shell />
+            )}
+          </BotEventProvider>
         </MotionProvider>
       </ThemeProvider>
     </ErrorBoundary>

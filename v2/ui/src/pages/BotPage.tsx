@@ -24,6 +24,8 @@ import {
 } from "../components/ui";
 import { TextInputModal } from "../components/Modal";
 import { PreMatch } from "../components/PreMatch";
+import { PreviewPanel } from "../components/PreviewPanel";
+import { AnnotationQueue } from "../components/AnnotationQueue";
 import {
   HotkeyChip,
   ModuleForm,
@@ -446,7 +448,7 @@ export default function BotPage({
             selectedModule.id === "intlstudtrain"
               ? "种马购买与培训共用同一配置段，子页签对应两个启动入口。"
               : ""}
-            满级换人测试按钮待第四波（test_swap 后端尚未落地）。
+            我的联赛表单里有“测试满级换人”按钮（接后端 test_swap，一次性巡检）。
           </Muted>
           {configError ? (
             <p className="mt-3 text-sm" style={{ color: "var(--danger)" }}>
@@ -482,6 +484,10 @@ export default function BotPage({
           )}
         </Card>
       ) : null}
+
+      {/* 实时预览（G30）+ 标注队列（B6） */}
+      <PreviewPanel intervalMs={config?.PreviewIntervalMs} />
+      <AnnotationQueue />
 
       <Card>
         <SectionTitle>状态面板</SectionTitle>

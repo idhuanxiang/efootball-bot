@@ -17,6 +17,7 @@ import { THEME_ID_TO_NAME } from "../theme";
 import type { ThemeId } from "../theme";
 import { useMotion } from "../motion";
 import type { MotionMode } from "../motion";
+import { LanPanel } from "../components/LanPanel";
 import {
   AccentButton,
   Card,
@@ -38,8 +39,8 @@ import { MotionGate, ThemePicker } from "../components/ThemeControls";
  * 不确定的字段不放进本页；保存时回传整份 get_config 的对象，
  * 未知字段原样保留。
  *
- * F 组已按缺口表补齐（F1–F13、F15–F19；F14 局域网监控服务不存在，
- * 整组不做，见报告）。“仅显示改动 / 单项恢复默认”：
+ * F 组已按缺口表补齐（F1–F13、F15–F19；F14 局域网监控 UI 在第四波接
+ * lan_start/lan_stop/lan_status，服务本身由后端 lan_server.rs 提供）。
  * 以加载时的配置为快照，dirty = 当前值与快照不同；“仅显示改动”
  * 开关过滤只显示 dirty 行；每行恢复按钮把该项恢复为 schema 默认值。
  */
@@ -1362,6 +1363,25 @@ export default function SettingsPage({
             </span>
           );
         },
+      },
+      // ---- 局域网监控 F14（第四波；服务由后端 lan_server.rs 提供） ----
+      {
+        id: "lan",
+        section: "通知与远程监控",
+        title: "局域网监控",
+        desc: "手机同 WiFi 打开地址查看运行状态与日志、远程暂停/继续；Token 为空时只允许查看、禁止操作。服务随挂机启动自动开启（需先保存开启）。",
+        keywords: "局域网 LAN 监控 手机 远程 monitor",
+        paths: ["Monitor.Enabled", "Monitor.Port", "Monitor.Token"],
+        render: (d, p) => (
+          <LanPanel
+            monitor={d.Monitor}
+            onPatch={(fn) =>
+              p((c) => {
+                c.Monitor = fn({ ...(c.Monitor ?? {}) });
+              })
+            }
+          />
+        ),
       },
       // ---- 日志与预览 F15 ----
       {

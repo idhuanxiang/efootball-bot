@@ -4,21 +4,32 @@ import { useMotion } from "../motion";
 import type { DayStatPoint } from "../api";
 
 /**
- * 首页 7 天曲线 —— 按 v1.1.5.11 / v1.2.0 定稿的纯曲线形态（只要曲线，
+ * 首页曲线 —— 按 v1.1.5.11 / v1.2.0 定稿的纯曲线形态（只要曲线，
  * 不要柱状图残留），移植自 src/EfootballBot/MainWindow.DailyStats.cs：
  * - Fritsch–Carlson 单调三次样条（ComputeMonotoneTangents 原样移植）
  * - 绘图区边距：顶部 14（留准星胶囊/峰值呼吸空间）、底部 24（星期轴）、左右 12
  * - 面积三段渐变 + 光晕 + 2px 主线；0 场历史天不画圆点，今日配柔光外环
- * - 星期轴标签（今天高亮）；汇总行固定为周总计
- * - 智能准星胶囊：吸附最近数据点，峰值顶边自动避让到点左/右侧（PositionWeekCrosshairCapsule）
+ * - 星期轴标签（今天高亮）；智能准星胶囊：吸附最近数据点，峰值顶边自动避让
  * - 开场描绘 1000ms + 面积淡入（35% 处起，300ms），与 DESIGN.md 的 CubicEase EaseInOut 同缓动；
  *   减弱动态开时直接显示终态；准星是交互不是动画，门控开时照常可用
+ *
+ * B1（第四波）：滚轮缩放 / 拖动平移 / 双击重置 + 周期切换（3 天 / 7 天）
+ *   + 按模式分段（下拉）。数据边界见下文注释：后端 get_daily_stats
+ *   目前固定返回 7 天汇总、DailyStatsStore 无按模式分桶，所以 30 天
+ *   与分模式目前只能展示已有数据并明示缺口，不编造数据。
+ * B3（第四波）：入场 walking dot 与主线共用同一条 cubic-bezier
+ *   [0.65,0,0.35,1]（此前圆点用 smoothstep 近似，与主线错位）；
+ *   逐帧更新改 ref 直写 DOM（此前每帧 setState 重渲染整图）；
+ *   收尾当帧即隐藏圆点与气泡（此前等 onAnimationComplete 才消失，
+ *   留一帧残影）。
  */
 
 const PLOT_TOP = 14;
 const PLOT_BOTTOM_PAD = 24;
 const PLOT_PAD_X = 12;
 const CHART_H = 190;
+/** B1：缩放窗口最小跨度（天数索引），小于 1 天无法定位。 */
+const MIN_SPAN = 1;
 
 export function formatDur(totalMinutes: number): string {
   const m = Math.max(0, Math.floor(totalMinutes));
@@ -88,33 +99,99 @@ function buildSplinePath(pts: Pt[], plotTop: number, baselineY: number): string 
   return d;
 }
 
+/**
+ * B3：与 CSS / Framer Motion 同款 cubic-bezier 求值（与主线
+ * `ease: [0.65, 0, 0.35, 1]` 逐帧同一缓动，不再用 smoothstep 近似）。
+ * 标准实现：牛顿迭代求 x 对应的 t，再算 y；牛顿不收敛时二分兜底。
+ */
+function cubicBezierEasing(x1: number, y1: number, x2: number, y2: number) {
+  const cx = 3 * x1;
+  const bx = 3 * (x2 - x1) - cx;
+  const ax = 1 - cx - bx;
+  const cy = 3 * y1;
+  const by = 3 * (y2 - y1) - cy;
+  const ay = 1 - cy - by;
+  const sampleX = (t: number) => ((ax * t + bx) * t + cx) * t;
+  const sampleY = (t: number) => ((ay * t + by) * t + cy) * t;
+  const sampleDX = (t: number) => (3 * ax * t + 2 * bx) * t + cx;
+  return (x: number): number => {
+    if (x <= 0) return 0;
+    if (x >= 1) return 1;
+    let t = x;
+    for (let i = 0; i < 8; i++) {
+      const err = sampleX(t) - x;
+      if (Math.abs(err) < 1e-6) return sampleY(t);
+      const d = sampleDX(t);
+      if (Math.abs(d) < 1e-6) break;
+      t -= err / d;
+    }
+    let lo = 0;
+    let hi = 1;
+    t = x;
+    while (lo < hi) {
+      const err = sampleX(t) - x;
+      if (Math.abs(err) < 1e-6) return sampleY(t);
+      if (err > 0) hi = t;
+      else lo = t;
+      t = (lo + hi) / 2;
+      if (hi - lo < 1e-6) break;
+    }
+    return sampleY(t);
+  };
+}
+
+const EASE_INTRO = cubicBezierEasing(0.65, 0, 0.35, 1);
+
+type Period = 3 | 7 | 30;
+type ModeId = "all" | "intl" | "intlweekly" | "intlladder" | "intlstudbuy";
+
+const MODE_OPTIONS: { id: ModeId; label: string }[] = [
+  { id: "all", label: "全部模式" },
+  { id: "intl", label: "我的联赛" },
+  { id: "intlweekly", label: "周活动" },
+  { id: "intlladder", label: "AI天梯" },
+  { id: "intlstudbuy", label: "种马" },
+];
+
 export function WeekChart({
   days,
   weekTotalMatches,
   weekTotalMinutes,
+  /** B1：分模式日序列（后端提供后传入；目前后端无此数据，为 undefined）。 */
+  modeSeries,
 }: {
   days: DayStatPoint[];
   weekTotalMatches: number;
   weekTotalMinutes: number;
+  modeSeries?: Partial<Record<string, DayStatPoint[]>> | null;
 }) {
   const { reduced } = useMotion();
   const containerRef = useRef<HTMLDivElement>(null);
   const capsuleRef = useRef<HTMLDivElement>(null);
   const linePathRef = useRef<SVGPathElement>(null);
+  // B3：入场圆点与气泡全部经 ref 直写 DOM，不走 React state。
+  const introDotRef = useRef<SVGGElement>(null);
+  const introHaloRef = useRef<SVGCircleElement>(null);
+  const introCoreRef = useRef<SVGCircleElement>(null);
   const introBubbleRef = useRef<HTMLDivElement>(null);
+  const introBubbleTextRef = useRef<HTMLSpanElement>(null);
+  const introBubbleWRef = useRef(150);
   const [width, setWidth] = useState(0);
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
   const [capsuleW, setCapsuleW] = useState(0);
   // 开场只播一次（窗口缩放重画不重播，与 C# 一致）。
   const [introDone, setIntroDone] = useState(false);
   const animateIntro = !reduced && !introDone;
-  /**
-   * 曲线入场 walking dot：入场描绘 1000ms 内，一个圆点沿样条从左走到右，
-   * 数值气泡跟随显示当前点的场次/时长；走完即消失，之后只留 hover 准星。
-   * 减弱动态开时 animateIntro 为 false，不播入场动画、直接显示静态曲线。
-   */
-  const [introPos, setIntroPos] = useState<{ x: number; y: number; day: number } | null>(null);
-  const [introBubbleW, setIntroBubbleW] = useState(0);
+  // B1：周期 / 模式 / 缩放窗口（[start, end] 为天数索引浮点；null = 全量）。
+  const [period, setPeriod] = useState<Period>(7);
+  const [mode, setMode] = useState<ModeId>("all");
+  const [view, setView] = useState<{ start: number; end: number } | null>(null);
+  const dragRef = useRef<{
+    x: number;
+    start: number;
+    span: number;
+    moved: boolean;
+  } | null>(null);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -128,7 +205,7 @@ export function WeekChart({
   const baselineY = CHART_H - PLOT_BOTTOM_PAD;
   // F1 防御：matches 非有限数（NaN/undefined）先归零，否则 max 会是 NaN，
   // y 坐标全 NaN，整条 SVG 消失。
-  const safeDays = useMemo(
+  const safeDaysAll = useMemo(
     () =>
       days.map((d) => ({
         ...d,
@@ -139,23 +216,52 @@ export function WeekChart({
       })),
     [days],
   );
+
+  /**
+   * B1 数据边界（诚实口径）：
+   * - 周期 30 天：后端 get_daily_stats 目前固定返回 7 天（bot_host.rs
+   *   写死 get_recent(today, 7)），前端拿不到 30 天数据；选 30 天时
+   *   展示已有的 7 天并明示缺口，不补零、不外推。
+   * - 按模式分段：DailyStatsStore 只有按日合计 + last_mode，没有按
+   *   场景分桶的日序列；选某模式且 modeSeries 未提供时展示全部合计
+   *   曲线并明示缺口。modeSeries  prop 是给后端扩展后预留的接线点。
+   */
+  const modeBase =
+    mode === "all" ? safeDaysAll : (modeSeries?.[mode] ?? null);
+  const modeNoData = mode !== "all" && modeBase === null;
+  const periodBase = modeBase ?? safeDaysAll;
+  const safeDays = useMemo(
+    () => (period === 3 ? periodBase.slice(-3) : periodBase),
+    [period, periodBase],
+  );
   const max = Math.max(1, ...safeDays.map((d) => d.matches));
   // F16：7 天全零时曲线与基线重合几乎看不见——全零时把线抬到绘图区
   // 15% 高处并画成虚线（仍是曲线-only，不加柱状图）。
   const allZero = safeDays.length > 0 && safeDays.every((d) => d.matches === 0);
 
+  const count = safeDays.length;
+  const viewStart = view?.start ?? 0;
+  const viewEnd = view?.end ?? Math.max(0, count - 1);
+  const zoomed = view !== null && viewEnd - viewStart < count - 1 - 1e-6;
+
+  // 周期 / 模式 / 天数变化时缩放窗口失效，回到全量。
+  useEffect(() => {
+    setView(null);
+    setHoverIndex(null);
+  }, [period, mode, count]);
+
   const pts: Pt[] = useMemo(() => {
     if (width <= 0 || safeDays.length === 0) return [];
     const spanW = Math.max(1, width - PLOT_PAD_X * 2);
-    const denom = Math.max(1, safeDays.length - 1);
+    const span = Math.max(1e-6, viewEnd - viewStart);
     return safeDays.map((d, i) => ({
-      x: PLOT_PAD_X + (i * spanW) / denom,
+      x: PLOT_PAD_X + ((i - viewStart) * spanW) / span,
       y:
         baselineY -
         ((baselineY - PLOT_TOP) * (allZero ? 0.15 : d.matches / max)),
     }));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [width, safeDays, max, baselineY, allZero]);
+  }, [width, safeDays, max, baselineY, allZero, viewStart, viewEnd]);
 
   const lineD = useMemo(
     () => (pts.length >= 2 ? buildSplinePath(pts, PLOT_TOP, baselineY) : ""),
@@ -166,22 +272,93 @@ export function WeekChart({
     return `${lineD} L ${pts[pts.length - 1].x.toFixed(2)} ${baselineY.toFixed(2)} L ${pts[0].x.toFixed(2)} ${baselineY.toFixed(2)} Z`;
   }, [lineD, pts, baselineY]);
 
-  // 入场 walking dot：与主线 1000ms 描绘同速、同缓动（CubicEase），
-  // 用 SVG 路径实测长度取点，保证圆点始终贴在曲线上。
+  // B1：滚轮缩放（以光标为中心）+ 拖动平移。滚轮用原生监听
+  // { passive: false } 才能 preventDefault，避免缩放时页面跟着滚动。
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || count < 2) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const rect = el.getBoundingClientRect();
+      const frac = Math.min(
+        1,
+        Math.max(0, (e.clientX - rect.left) / Math.max(1, rect.width)),
+      );
+      const factor = e.deltaY < 0 ? 0.8 : 1.25;
+      setView((v) => {
+        const s = v?.start ?? 0;
+        const en = v?.end ?? count - 1;
+        const span = Math.min(
+          count - 1,
+          Math.max(MIN_SPAN, (en - s) * factor),
+        );
+        const center = s + frac * (en - s);
+        const ns = Math.min(
+          Math.max(0, center - frac * span),
+          Math.max(0, count - 1 - span),
+        );
+        // 已到全量且还要缩小：回到全量视图。
+        if (span >= count - 1 - 1e-6 && factor > 1) return null;
+        return { start: ns, end: ns + span };
+      });
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [count]);
+
+  const resetView = () => setView(null);
+
+  const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    dragRef.current = {
+      x: e.clientX,
+      start: viewStart,
+      span: viewEnd - viewStart,
+      moved: false,
+    };
+    containerRef.current?.setPointerCapture(e.pointerId);
+  };
+
+  const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || !containerRef.current) return;
+    const rect = containerRef.current.getBoundingClientRect();
+    const dxIndex =
+      ((e.clientX - drag.x) / Math.max(1, rect.width)) * (count - 1);
+    if (Math.abs(e.clientX - drag.x) > 2) drag.moved = true;
+    if (!drag.moved) return;
+    const maxStart = Math.max(0, count - 1 - drag.span);
+    const ns = Math.min(Math.max(0, drag.start - dxIndex), maxStart);
+    setView({ start: ns, end: ns + drag.span });
+  };
+
+  const onPointerUp = () => {
+    dragRef.current = null;
+  };
+
+  /**
+   * B3 入场 walking dot：与主线 1000ms 描绘同速、同一条 cubic-bezier
+   * [0.65,0,0.35,1] 求 eased 进度，用 SVG 路径实测长度取点。
+   * 逐帧只写 DOM（圆点 cx/cy、气泡 left/top/textContent），不经过
+   * React state；p>=1 当帧即隐藏圆点与气泡并置 introDone，不留残影。
+   */
   useEffect(() => {
     if (!animateIntro || pts.length < 2) return;
     const path = linePathRef.current;
     if (!path) return;
     let raf = 0;
     let start = -1;
+    let lastDay = -1;
     const total = path.getTotalLength();
+    const hideIntro = () => {
+      if (introDotRef.current)
+        introDotRef.current.style.display = "none";
+      if (introBubbleRef.current)
+        introBubbleRef.current.style.display = "none";
+    };
     const tick = (t: number) => {
       if (start < 0) start = t;
       const p = Math.min(1, (t - start) / 1000);
-      // 与 framer-motion 描绘同缓动：ease [0.65, 0, 0.35, 1] 近似为
-      // cubic-bezier 的 easeInOut 段；这里用 smoothstep 近似，保证
-      // 起止慢、中间快的手感一致（不追求逐帧像素对齐）。
-      const eased = p < 0.5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2;
+      const eased = EASE_INTRO(p);
       const pt = path.getPointAtLength(eased * total);
       let best = 0;
       let bestD = Number.MAX_VALUE;
@@ -192,46 +369,52 @@ export function WeekChart({
           best = i;
         }
       }
-      setIntroPos({ x: pt.x, y: pt.y, day: best });
-      if (p < 1) raf = requestAnimationFrame(tick);
+      if (introDotRef.current)
+        introDotRef.current.style.display = "";
+      introHaloRef.current?.setAttribute("cx", String(pt.x));
+      introHaloRef.current?.setAttribute("cy", String(pt.y));
+      introCoreRef.current?.setAttribute("cx", String(pt.x));
+      introCoreRef.current?.setAttribute("cy", String(pt.y));
+      const day = safeDays[best];
+      if (day && introBubbleRef.current && introBubbleTextRef.current) {
+        // 先显示再量宽：display:none 时 offsetWidth 恒为 0。
+        introBubbleRef.current.style.display = "flex";
+        if (best !== lastDay) {
+          lastDay = best;
+          introBubbleTextRef.current.textContent = `${mmdd(day.date)} ${weekdayCn(day.date)} · ${day.matches} 场 · ${formatDur(day.minutes)}`;
+          introBubbleWRef.current =
+            introBubbleRef.current.offsetWidth || 150;
+        }
+        const w = introBubbleWRef.current;
+        let left: number;
+        let top: number;
+        if (pt.y >= 32) {
+          left = Math.min(Math.max(pt.x - w / 2, 0), Math.max(0, width - w));
+          top = pt.y - 30;
+        } else {
+          top = Math.max(0, pt.y - 11);
+          left =
+            pt.x - w - 12 >= 0
+              ? pt.x - w - 12
+              : Math.min(Math.max(0, width - w), pt.x + 12);
+        }
+        introBubbleRef.current.style.left = `${left}px`;
+        introBubbleRef.current.style.top = `${top}px`;
+      }
+      if (p < 1) {
+        raf = requestAnimationFrame(tick);
+      } else {
+        // 收尾当帧即隐藏，不等 onAnimationComplete，不留一帧残影。
+        hideIntro();
+        setIntroDone(true);
+      }
     };
     raf = requestAnimationFrame(tick);
     return () => {
       cancelAnimationFrame(raf);
-      setIntroPos(null);
+      hideIntro();
     };
-  }, [animateIntro, lineD, pts]);
-
-  // 入场气泡量宽后按准星胶囊同款规则定位（峰值顶边避让到点左/右侧）。
-  useLayoutEffect(() => {
-    if (introPos !== null && introBubbleRef.current) {
-      setIntroBubbleW(introBubbleRef.current.offsetWidth);
-    }
-  }, [introPos, width]);
-
-  const introBubble = useMemo(() => {
-    if (introPos === null || pts.length === 0) return null;
-    const w = introBubbleW || 150;
-    let left: number;
-    let top: number;
-    if (introPos.y >= 32) {
-      left = Math.min(Math.max(introPos.x - w / 2, 0), Math.max(0, width - w));
-      top = introPos.y - 30;
-    } else {
-      top = Math.max(0, introPos.y - 11);
-      left =
-        introPos.x - w - 12 >= 0
-          ? introPos.x - w - 12
-          : Math.min(Math.max(0, width - w), introPos.x + 12);
-    }
-    const day = safeDays[introPos.day];
-    if (!day) return null;
-    return {
-      left,
-      top,
-      text: `${mmdd(day.date)} ${weekdayCn(day.date)} · ${day.matches} 场 · ${formatDur(day.minutes)}`,
-    };
-  }, [introPos, introBubbleW, width, pts.length, safeDays]);
+  }, [animateIntro, lineD, pts, safeDays, width]);
 
   // 胶囊量宽后按 C# PositionWeekCrosshairCapsule 定位。
   useLayoutEffect(() => {
@@ -266,42 +449,243 @@ export function WeekChart({
     };
   }, [hoverIndex, pts, capsuleW, width, safeDays]);
 
-  const onMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (pts.length === 0 || !containerRef.current) return;
+  const pickFromClientX = (clientX: number): number | null => {
+    if (pts.length === 0 || !containerRef.current) return null;
     const rect = containerRef.current.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    let best = 0;
-    let bestD = Number.MAX_VALUE;
-    for (let i = 0; i < pts.length; i++) {
-      const d = Math.abs(pts[i].x - x);
-      if (d < bestD) {
-        bestD = d;
-        best = i;
-      }
-    }
-    setHoverIndex(best);
+    const x = clientX - rect.left;
+    const spanW = Math.max(1, rect.width - PLOT_PAD_X * 2);
+    const fracIndex =
+      viewStart + ((x - PLOT_PAD_X) / spanW) * (viewEnd - viewStart);
+    return Math.min(
+      pts.length - 1,
+      Math.max(0, Math.round(fracIndex)),
+    );
   };
 
+  const onMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    const idx = pickFromClientX(e.clientX);
+    if (idx !== null) setHoverIndex(idx);
+  };
+
+  const onTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    const t = e.touches[0];
+    if (!t) return;
+    const idx = pickFromClientX(t.clientX);
+    if (idx !== null) setHoverIndex(idx);
+  };
+
+  const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      e.preventDefault();
+      setHoverIndex((prev) => {
+        const cur = prev ?? pts.length - 1;
+        const next =
+          e.key === "ArrowLeft"
+            ? Math.max(0, cur - 1)
+            : Math.min(pts.length - 1, cur + 1);
+        return next;
+      });
+    } else if (e.key === "+" || e.key === "=") {
+      e.preventDefault();
+      setView((v) => {
+        const s = v?.start ?? 0;
+        const en = v?.end ?? count - 1;
+        const span = Math.max(MIN_SPAN, (en - s) * 0.8);
+        const center = (s + en) / 2;
+        const ns = Math.min(
+          Math.max(0, center - span / 2),
+          Math.max(0, count - 1 - span),
+        );
+        return { start: ns, end: ns + span };
+      });
+    } else if (e.key === "-") {
+      e.preventDefault();
+      setView((v) => {
+        const s = v?.start ?? 0;
+        const en = v?.end ?? count - 1;
+        const span = Math.min(count - 1, (en - s) * 1.25);
+        if (span >= count - 1 - 1e-6) return null;
+        const center = (s + en) / 2;
+        const ns = Math.min(
+          Math.max(0, center - span / 2),
+          Math.max(0, count - 1 - span),
+        );
+        return { start: ns, end: ns + span };
+      });
+    } else if (e.key === "0") {
+      e.preventDefault();
+      resetView();
+    }
+  };
+
+  // 汇总行：7 天全量时用后端周总计（与此前一致）；3 天 / 30 天 / 分模式
+  // 时按当前展示的天数现算，不拿周总计冒充。
+  const shownMatches = safeDays.reduce((a, d) => a + d.matches, 0);
+  const shownMinutes = safeDays.reduce((a, d) => a + d.minutes, 0);
   const summary =
-    weekTotalMatches === 0
-      ? "暂无记录"
-      : `共 ${weekTotalMatches} 场 · ${formatDur(weekTotalMinutes)}`;
+    period === 7 && mode === "all"
+      ? weekTotalMatches === 0
+        ? "暂无记录"
+        : `共 ${weekTotalMatches} 场 · ${formatDur(weekTotalMinutes)}`
+      : shownMatches === 0
+        ? "暂无记录"
+        : `共 ${shownMatches} 场 · ${formatDur(shownMinutes)}`;
+
+  const periodLabel = period === 3 ? "近 3 天" : period === 30 ? "近 30 天" : "近 7 天";
 
   return (
     <div>
+      {/* B1 工具条：周期切换 / 模式分段 / 缩放 */}
+      <div className="mb-2 flex flex-wrap items-center gap-2 text-sm">
+        <div
+          className="flex overflow-hidden rounded-lg"
+          style={{ border: "1px solid var(--border)" }}
+          role="group"
+          aria-label="周期切换"
+        >
+          {([3, 7, 30] as Period[]).map((p) => {
+            const active = period === p;
+            return (
+              <button
+                key={p}
+                type="button"
+                onClick={() => setPeriod(p)}
+                aria-pressed={active}
+                className="px-2.5 py-1 outline-none"
+                style={{
+                  background: active ? "var(--accent)" : "transparent",
+                  color: active
+                    ? "var(--on-accent)"
+                    : "var(--text-primary)",
+                }}
+              >
+                {p}天
+              </button>
+            );
+          })}
+        </div>
+        <select
+          value={mode}
+          aria-label="按模式分段"
+          onChange={(e) => setMode(e.target.value as ModeId)}
+          className="rounded-lg px-2 py-1 text-sm outline-none"
+          style={{
+            background: "var(--side-left)",
+            color: "var(--text-primary)",
+            border: "1px solid var(--border)",
+          }}
+        >
+          {MODE_OPTIONS.map((o) => (
+            <option key={o.id} value={o.id}>
+              {o.label}
+            </option>
+          ))}
+        </select>
+        <span className="ml-auto flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() =>
+              setView((v) => {
+                const s = v?.start ?? 0;
+                const en = v?.end ?? count - 1;
+                const span = Math.max(MIN_SPAN, (en - s) * 0.8);
+                const center = (s + en) / 2;
+                const ns = Math.min(
+                  Math.max(0, center - span / 2),
+                  Math.max(0, count - 1 - span),
+                );
+                return { start: ns, end: ns + span };
+              })
+            }
+            aria-label="放大"
+            title="放大（滚轮上滑也可）"
+            className="rounded-lg px-2 py-1 outline-none"
+            style={{
+              background: "var(--side-left)",
+              border: "1px solid var(--border)",
+            }}
+          >
+            ＋
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setView((v) => {
+                const s = v?.start ?? 0;
+                const en = v?.end ?? count - 1;
+                const span = Math.min(count - 1, (en - s) * 1.25);
+                if (span >= count - 1 - 1e-6) return null;
+                const center = (s + en) / 2;
+                const ns = Math.min(
+                  Math.max(0, center - span / 2),
+                  Math.max(0, count - 1 - span),
+                );
+                return { start: ns, end: ns + span };
+              });
+            }}
+            aria-label="缩小"
+            title="缩小（滚轮下滑也可）"
+            className="rounded-lg px-2 py-1 outline-none"
+            style={{
+              background: "var(--side-left)",
+              border: "1px solid var(--border)",
+            }}
+          >
+            －
+          </button>
+          <button
+            type="button"
+            onClick={resetView}
+            disabled={!zoomed}
+            aria-label="重置缩放"
+            title="重置缩放（双击图表也可）"
+            className="rounded-lg px-2 py-1 outline-none disabled:opacity-50"
+            style={{
+              background: "var(--side-left)",
+              border: "1px solid var(--border)",
+            }}
+          >
+            重置
+          </button>
+        </span>
+      </div>
+      {period === 30 ? (
+        <p className="mb-2 text-xs" style={{ color: "var(--warn)" }}>
+          30 天数据后端尚未提供（get_daily_stats 目前只返回 7 天），当前展示已有的
+          7 天；需后端扩展窗口参数后本切换即生效。
+        </p>
+      ) : null}
+      {modeNoData ? (
+        <p className="mb-2 text-xs" style={{ color: "var(--warn)" }}>
+          该模式的分日数据后端尚未提供（每日统计无按模式分桶），当前展示全部模式合计；
+          后端补充分模式序列后本下拉即生效。
+        </p>
+      ) : null}
+
       <div
         ref={containerRef}
         className="relative w-full"
-        style={{ height: CHART_H }}
+        style={{ height: CHART_H, touchAction: "pan-y", cursor: zoomed ? "grab" : "default" }}
         onMouseMove={onMove}
         onMouseLeave={() => setHoverIndex(null)}
+        onTouchMove={onTouchMove}
+        onTouchEnd={() => setHoverIndex(null)}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerUp}
+        onDoubleClick={resetView}
+        tabIndex={0}
+        role="img"
+        aria-label={`${periodLabel}挂机曲线：左右键移动准星，加减号缩放，0 重置，滚轮缩放，拖动平移`}
+        onKeyDown={onKeyDown}
       >
         {width > 0 && pts.length >= 2 && (
           <svg
             width={width}
             height={CHART_H}
             role="img"
-            aria-label="近 7 天挂机曲线"
+            aria-label={`${periodLabel}挂机曲线`}
+            style={{ overflow: "hidden", display: "block" }}
           >
             <defs>
               <linearGradient id="week-fill" x1="0" y1="0" x2="0" y2="1">
@@ -436,8 +820,9 @@ export function WeekChart({
               );
             })}
 
-            {/* 星期轴标签（今天高亮） */}
+            {/* 星期轴标签（今天高亮；缩放后只画视野内的） */}
             {pts.map((pt, i) => {
+              if (pt.x < -4 || pt.x > width + 4) return null;
               const isToday = i === safeDays.length - 1;
               const text = isToday ? "今天" : weekdayCn(safeDays[i].date);
               return (
@@ -486,18 +871,20 @@ export function WeekChart({
               </g>
             )}
 
-            {/* 入场 walking dot：沿曲线行走的圆点（开场进行中才出现） */}
-            {animateIntro && introPos && (
-              <g>
+            {/* B3 入场 walking dot：位置经 ref 直写，不走 React state */}
+            {animateIntro && (
+              <g ref={introDotRef} style={{ display: "none" }}>
                 <circle
-                  cx={introPos.x}
-                  cy={introPos.y}
+                  ref={introHaloRef}
+                  cx={0}
+                  cy={0}
                   r={8}
                   style={{ fill: "var(--accent)", opacity: 0.19 }}
                 />
                 <circle
-                  cx={introPos.x}
-                  cy={introPos.y}
+                  ref={introCoreRef}
+                  cx={0}
+                  cy={0}
                   r={4.5}
                   fill="#fff"
                   stroke="var(--accent-glow)"
@@ -508,21 +895,20 @@ export function WeekChart({
           </svg>
         )}
 
-        {/* 入场数值气泡：跟随 walking dot，显示当前点的场次/时长 */}
-        {animateIntro && introBubble && (
+        {/* B3 入场数值气泡：跟随 walking dot，内容与位置经 ref 直写 */}
+        {animateIntro && (
           <div
             ref={introBubbleRef}
-            className="pointer-events-none absolute z-10 flex h-[22px] items-center whitespace-nowrap rounded-full px-2.5 text-[11px] font-semibold"
+            className="pointer-events-none absolute z-10 h-[22px] items-center whitespace-nowrap rounded-full px-2.5 text-[11px] font-semibold"
             style={{
-              left: introBubble.left,
-              top: introBubble.top,
+              display: "none",
               background: "rgba(18,18,26,0.95)",
               border: "1px solid rgba(255,255,255,0.22)",
               color: "#fff",
               fontVariantNumeric: "tabular-nums",
             }}
           >
-            {introBubble.text}
+            <span ref={introBubbleTextRef} />
           </div>
         )}
 
@@ -545,12 +931,12 @@ export function WeekChart({
         )}
       </div>
 
-      {/* 汇总行固定为周总计 */}
+      {/* 汇总行：按当前周期/模式现算 */}
       <div
         className="mt-2 text-center text-sm"
         style={{ color: "var(--text-muted)" }}
       >
-        {summary}
+        {periodLabel} · {summary}
       </div>
     </div>
   );

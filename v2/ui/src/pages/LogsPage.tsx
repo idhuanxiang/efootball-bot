@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { friendlyInvokeError, getLogs, isTauri } from "../api";
-import type { LogEntry } from "../api";
+import type { BotEvent, LogEntry } from "../api";
+import { useBotEvents } from "../events";
+import { openStandaloneWindow } from "../openWindow";
 import {
   Card,
   GhostButton,
@@ -16,6 +18,10 @@ import {
  * + 清空（仅清界面缓冲，不动文件）+ 上翻暂停跟随 + 回到最新（未读计数）。
  * “只看异常”与 Warn 档重叠，保留 Warn 档（已定取舍）。
  * 未在 Tauri 内运行时给友好提示，不白屏。
+ *
+ * B2：后端 bot-event 连上后，事件实时前置合并进列表（与轮询回来的
+ * 500 条内存环按 ts+level+message 去重）；未连上时纯轮询，行为不变。
+ * B7：右上角“独立窗口”在新窗口打开本页（log-window）。
  */
 type LogFilter = "All" | "Key" | "Warn";
 
@@ -60,6 +66,26 @@ export default function LogsPage() {
   const [unread, setUnread] = useState(0);
   const listRef = useRef<HTMLDivElement>(null);
   const lastSeenCountRef = useRef(0);
+  // B2：事件流（连上后）与轮询合并；B7：独立窗口按钮状态。
+  const { events: liveEvents, connected: eventsConnected } = useBotEvents();
+  const [windowMsg, setWindowMsg] = useState<string | null>(null);
+
+  /**
+   * B2 合并：事件流在前、轮询在后，按 ts+level+message 去重；
+   * 事件体自带 module/kind 等结构化字段时，行尾以 [module] 形式展示。
+   */
+  const mergedLogs: BotEvent[] = useMemo(() => {
+    if (!eventsConnected && liveEvents.length === 0) return logs;
+    const seen = new Set<string>();
+    const out: BotEvent[] = [];
+    for (const e of [...liveEvents, ...logs]) {
+      const k = `${e.ts}|${e.level}|${e.message}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push(e);
+    }
+    return out.slice(0, 200);
+  }, [logs, liveEvents, eventsConnected]);
   // 清空仅清界面缓冲：记下清空瞬间已有的行 key，之后轮询回来的同一批
   // 仍隐藏，新到的行正常显示；文件本身不动。
   const clearedKeysRef = useRef<Set<string>>(new Set());
@@ -88,7 +114,7 @@ export default function LogsPage() {
 
   const visible = useMemo(() => {
     const q = debouncedQuery.toLowerCase();
-    return logs
+    return mergedLogs
       .map((e, i) => ({ e, key: entryKey(e, i) }))
       .filter(({ e, key }) => {
         if (clearedKeysRef.current.has(key)) return false;
@@ -101,7 +127,7 @@ export default function LogsPage() {
           return false;
         return true;
       });
-  }, [logs, filter, debouncedQuery]);
+  }, [mergedLogs, filter, debouncedQuery]);
 
   // 跟随到底；暂停跟随时累计未读（以可见行数增长计）。
   useEffect(() => {
@@ -135,12 +161,23 @@ export default function LogsPage() {
 
   const onClear = () => {
     clearedKeysRef.current = new Set(
-      logs.map((e, i) => entryKey(e, i)),
+      mergedLogs.map((e, i) => entryKey(e, i)),
     );
     setCopyMsg("已清空界面缓冲（文件未动）");
     // 触发一次重算：清空集合本身不是 state，靠 logs 下次轮询刷新；
     // 立即用一次空跑让 visible 当场变空。
     setLogs((prev) => [...prev]);
+  };
+
+  const onOpenWindow = async () => {
+    setWindowMsg(null);
+    try {
+      await openStandaloneWindow("log-window", "日志", 760, 560);
+    } catch (err) {
+      setWindowMsg(
+        err instanceof Error ? err.message : "打开独立窗口失败",
+      );
+    }
   };
 
   const copyText = async (text: string, okMsg: string) => {
@@ -172,7 +209,9 @@ export default function LogsPage() {
             <Muted>
               {error ??
                 (isTauri()
-                  ? "get_logs 每 2 秒轮询，最多 200 条"
+                  ? eventsConnected
+                    ? "事件流已连接（实时）+ get_logs 每 2 秒轮询回放"
+                    : "get_logs 每 2 秒轮询，最多 200 条（事件流未连接）"
                   : "未在 Tauri 内运行")}
             </Muted>
           </div>
@@ -200,8 +239,16 @@ export default function LogsPage() {
             })}
             <GhostButton onClick={onCopyVisible}>复制可见日志</GhostButton>
             <GhostButton onClick={onClear}>清空</GhostButton>
+            <GhostButton onClick={() => void onOpenWindow()}>
+              独立窗口
+            </GhostButton>
           </div>
         </div>
+        {windowMsg ? (
+          <p className="mt-2 text-sm" style={{ color: "var(--danger)" }}>
+            {windowMsg}
+          </p>
+        ) : null}
 
         <input
           value={query}
@@ -249,6 +296,16 @@ export default function LogsPage() {
                 <span style={{ color: levelColor(e.level) }}>
                   [{e.level}]
                 </span>{" "}
+                {e.kind ? (
+                  <span style={{ color: "var(--text-muted)" }}>
+                    [{e.kind}]
+                  </span>
+                ) : null}{" "}
+                {e.module ? (
+                  <span style={{ color: "var(--text-muted)" }}>
+                    [{e.module}]
+                  </span>
+                ) : null}{" "}
                 <span>{e.message}</span>
               </div>
             ))

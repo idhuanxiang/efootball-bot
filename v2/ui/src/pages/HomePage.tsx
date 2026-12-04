@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   botStart,
   botStatus,
@@ -11,12 +11,14 @@ import {
   listModules,
 } from "../api";
 import type {
+  BotEvent,
   BotStatus,
   DailyStats,
   LogEntry,
   Readiness,
   UpdateInfo,
 } from "../api";
+import { useBotEvents } from "../events";
 import type { BotModule } from "../api";
 import {
   AccentButton,
@@ -83,6 +85,57 @@ function isNotable(e: LogEntry): boolean {
   return /完成|开始|停止|满级|关键/.test(e.message);
 }
 
+/** B8：结构化事件同样口径 + 有 kind 的非日志事件一律算关键事件。 */
+function isNotableEvent(e: BotEvent): boolean {
+  if (e.kind !== undefined && e.kind !== "log") return true;
+  return isNotable(e);
+}
+
+interface RecentEventRow {
+  key: string;
+  ts: string;
+  level: string;
+  message: string;
+  kind?: string;
+  module?: string;
+  count: number;
+}
+
+/**
+ * B8：最近事件去重 + 最多 8 行（C# HomeEvents.cs 同款口径）——
+ * 同 kind + 同文案合并计数（×N），最新在前；error 级不单独置顶，
+ * 用红色状态点区分（C# 去重口径如此，置顶是日志页 Warn 档的事）。
+ */
+function toRecentRows(list: BotEvent[]): RecentEventRow[] {
+  const map = new Map<string, RecentEventRow>();
+  for (const e of list) {
+    if (!isNotableEvent(e)) continue;
+    const k = `${e.kind ?? ""}|${e.message}`;
+    const ex = map.get(k);
+    if (ex) {
+      ex.count += 1;
+    } else {
+      map.set(k, {
+        key: k,
+        ts: e.ts,
+        level: e.level,
+        message: e.message,
+        kind: e.kind,
+        module: e.module,
+        count: 1,
+      });
+    }
+  }
+  return [...map.values()].slice(0, 8);
+}
+
+function levelDotColor(level: string): string {
+  const r = levelRank(level);
+  if (r >= 4) return "var(--danger)";
+  if (r === 3) return "var(--warn)";
+  return "var(--toggle)";
+}
+
 const SHORTCUT_IDS = ["intl", "intlweekly", "intlladder", "intlstudbuy"];
 
 export default function HomePage({
@@ -104,6 +157,15 @@ export default function HomePage({
   const [events, setEvents] = useState<LogEntry[]>([]);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
+  // B8：事件流连上后用 bot-event（结构化），未连上时回退 get_logs 轮询。
+  const { events: liveEvents, connected: eventsConnected } = useBotEvents();
+  const recentRows = useMemo(
+    () =>
+      eventsConnected
+        ? toRecentRows(liveEvents)
+        : toRecentRows(events),
+    [eventsConnected, liveEvents, events],
+  );
 
   const loadStats = useCallback(async () => {
     try {
@@ -157,15 +219,20 @@ export default function HomePage({
 
   useEffect(() => {
     void loadReady();
-    void loadEvents();
     void listModules()
       .then(setModules)
       .catch(() => {
         /* 快捷卡失败时只留“继续上次”，不阻塞首页 */
       });
+  }, [loadReady]);
+
+  // B8：事件流未连上时才轮询 get_logs 做回退；连上后停轮询，走 bot-event。
+  useEffect(() => {
+    if (eventsConnected) return;
+    void loadEvents();
     const t = window.setInterval(loadEvents, 5000);
     return () => window.clearInterval(t);
-  }, [loadReady, loadEvents]);
+  }, [loadEvents, eventsConnected]);
 
   // A8：新版本横幅只在检查到可用更新时出现；检查失败静默不展示。
   useEffect(() => {
@@ -479,9 +546,9 @@ export default function HomePage({
         )}
       </Card>
 
-      {/* 近 7 天曲线 */}
+      {/* 挂机曲线（B1：周期切换 / 模式分段 / 缩放） */}
       <Card>
-        <SectionTitle>近 7 天</SectionTitle>
+        <SectionTitle>挂机曲线</SectionTitle>
         {statsError && !stats ? (
           <Muted>{statsError}</Muted>
         ) : stats ? (
@@ -530,23 +597,48 @@ export default function HomePage({
       {/* B6 最近事件 */}
       <Card>
         <SectionTitle>最近事件</SectionTitle>
-        {events.length === 0 ? (
+        <Muted>
+          {eventsConnected
+            ? "结构化事件流（bot-event，去重后最多 8 行）"
+            : "事件流未连接：暂用日志文本过滤（后端 bot-event 落地后自动切换）"}
+        </Muted>
+        {recentRows.length === 0 ? (
           <Muted>暂无关键事件</Muted>
         ) : (
           <div className="mt-3 flex flex-col gap-1.5">
-            {events.map((e, i) => (
+            {recentRows.map((e) => (
               <div
-                key={`${e.ts}-${i}`}
-                className="flex gap-2 text-sm"
+                key={e.key}
+                className="flex items-start gap-2 text-sm"
                 style={{ color: "var(--text-secondary)" }}
               >
+                <span
+                  className="mt-1.5 block h-2 w-2 shrink-0 rounded-full"
+                  style={{ background: levelDotColor(e.level) }}
+                />
                 <span
                   className="shrink-0"
                   style={{ color: "var(--text-muted)" }}
                 >
                   {e.ts}
                 </span>
-                <span className="min-w-0 break-words">{e.message}</span>
+                {e.kind ? (
+                  <span
+                    className="shrink-0 rounded-full px-2 py-0.5 text-xs"
+                    style={{
+                      background: "var(--side-left)",
+                      border: "1px solid var(--border)",
+                      color: "var(--text-secondary)",
+                    }}
+                  >
+                    {e.kind}
+                  </span>
+                ) : null}
+                <span className="min-w-0 break-words">
+                  {e.module ? `[${e.module}] ` : ""}
+                  {e.message}
+                  {e.count > 1 ? ` ×${e.count}` : ""}
+                </span>
               </div>
             ))}
           </div>

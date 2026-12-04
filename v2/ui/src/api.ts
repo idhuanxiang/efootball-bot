@@ -66,6 +66,36 @@ export interface LogEntry {
 }
 
 /**
+ * B2 结构化事件（契约）：后端 `bot-event` 推送的 LogEntry 扩展。
+ * 后端 Rust 代理并行在做 emit；目前全仓尚无 emit 调用，事件未到之前
+ * 前端按此契约写好监听，get_logs 的 3 字段条目仍可当作事件用
+ * （扩展字段缺失时为 undefined，不展示）。
+ */
+export interface BotEvent extends LogEntry {
+  module?: string;
+  kind?: string;
+  action?: string;
+  session?: string;
+  match_id?: string;
+}
+
+/** G30 预览帧：帧环最新 1 帧 PNG base64（≤640 宽）；无帧时命令返回 Err。 */
+export interface PreviewFrameDto {
+  png_base64: string;
+  width: number;
+  height: number;
+  black: boolean;
+  at: string;
+}
+
+/** G29 LAN 监控服务状态。 */
+export interface LanStatus {
+  running: boolean;
+  url: string;
+  port: number;
+}
+
+/**
  * NetStatus：与后端 v2-net 的 net_status 1:1（snake_case JSON 键）。
  * 延迟类字段 -1 表示未知；loss_pct 为 -1 时表示未知。
  */
@@ -325,6 +355,13 @@ export interface PadTakeoverConfig {
   [key: string]: unknown;
 }
 
+export interface MonitorConfig {
+  Enabled?: boolean;
+  Port?: number;
+  Token?: string;
+  [key: string]: unknown;
+}
+
 export interface LogConfigFields {
   MaxLogFiles?: number;
   LogRetentionDays?: number;
@@ -359,6 +396,7 @@ export interface AppConfig {
   Schedule?: ScheduleConfig;
   PostMatchActivity?: PostMatchActivityConfig;
   Notify?: NotifyConfig;
+  Monitor?: MonitorConfig;
   FrameDump?: FrameDumpConfig;
   Learning?: LearningConfig;
   VisionSidecar?: VisionSidecarConfig;
@@ -659,4 +697,44 @@ export async function readLogFile(path: string, limit?: number): Promise<string[
 
 export async function deleteLogFile(path: string): Promise<OkMessage> {
   return call<OkMessage>("delete_log_file", { path });
+}
+
+// --- 第四波前端补齐：预览 / 换人测试 / LAN / 手动采样 -----------------------
+
+/** G30：帧环最新 1 帧（PNG base64）；无帧时抛错，调用方按“暂无预览帧”展示。 */
+export async function previewFrame(): Promise<PreviewFrameDto> {
+  return call<PreviewFrameDto>("preview_frame");
+}
+
+/**
+ * G36：满级换人一次性测试——后端启动 `intlswaptest` 场景做一次巡检，
+ * 返回切换后的 BotStatus；会切换当前运行场景，调用前应在 UI 里说明。
+ */
+export async function testSwap(): Promise<BotStatus> {
+  return call<BotStatus>("test_swap");
+}
+
+/** G29：启动 LAN 监控服务；已在跑时返回当前地址。需 Monitor.Enabled 已保存开启。 */
+export async function lanStart(): Promise<string> {
+  return call<string>("lan_start");
+}
+
+/** G29：停止 LAN 监控服务。 */
+export async function lanStop(): Promise<void> {
+  return call<void>("lan_stop");
+}
+
+/** G29：LAN 监控服务状态（未启动时 running=false、url/port 为空/0）。 */
+export async function lanStatus(): Promise<LanStatus> {
+  return call<LanStatus>("lan_status");
+}
+
+/** G25：开始手动采样（按 FrameDump.IntervalMs 把帧环最新帧存到 data/captures/<日期>/）。 */
+export async function manualSampleStart(): Promise<OkMessage> {
+  return call<OkMessage>("manual_sample_start");
+}
+
+/** G25：停止手动采样，返回本次已存帧数。 */
+export async function manualSampleStop(): Promise<OkMessage> {
+  return call<OkMessage>("manual_sample_stop");
 }

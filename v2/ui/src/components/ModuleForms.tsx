@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
+import { friendlyInvokeError, testSwap } from "../api";
 import type { AppConfig, BotModule } from "../api";
 import {
+  GhostButton,
   Muted,
   NumberField,
   SettingRow,
@@ -197,6 +199,43 @@ type Patch = (fn: (d: AppConfig) => void) => void;
  * D2–D5：选中模块的配置表单。字段直写 set_config 对应段；
  * BotPage 的草稿 +「保存模块设置」统一回写，表单本身不直接调后端。
  */
+/** G36：满级换人一次性测试按钮（接后端 test_swap，启动 intlswaptest 场景）。 */
+function SwapTestButton() {
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+
+  const onTest = async () => {
+    setBusy(true);
+    setMsg(null);
+    try {
+      const s = await testSwap();
+      setMsg(
+        `换人测试已启动（场景 ${s.active_scenario ?? "intlswaptest"}，${s.running ? "运行中" : "已停止"}）`,
+      );
+    } catch (err) {
+      setMsg(friendlyInvokeError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <span className="flex flex-col items-end gap-1">
+      <GhostButton onClick={() => void onTest()} disabled={busy}>
+        {busy ? "启动中…" : "测试换人（一次性）"}
+      </GhostButton>
+      {msg ? (
+        <span
+          className="max-w-64 text-right text-xs"
+          style={{ color: "var(--text-secondary)" }}
+        >
+          {msg}
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
 export function ModuleForm({
   moduleId,
   draft,
@@ -351,6 +390,12 @@ export function ModuleForm({
               }
             />
           </span>
+        </SettingRow>
+        <SettingRow
+          title="测试满级换人"
+          desc="一次性测试：启动换人测试场景做一次满级换人巡检（不改配置）。会切换当前运行场景，挂机运行时请先停止。"
+        >
+          <SwapTestButton />
         </SettingRow>
         <SettingRow title="打满场次后停止" desc="本次挂机累计场次，0 = 无限跑。">
           <StopChips
