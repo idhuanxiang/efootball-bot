@@ -42,12 +42,27 @@ fn word_cy(w: &crate::Word) -> f32 {
 }
 
 /// 磁贴标题归一：「eFootball™联赛」被拆写时也归为「eFootball联赛」。
+///
+/// 容错：OCR 常把标题读残一个字（「我的联赛」→「我的联寨」/「我的联葶」，
+/// 「锦标赛」→「锦标褰」），逐字精确比对会让整页磁贴都认不出来，进而
+/// 一直停在“找不到入口”。这里按标题级关键词归并，但先用长度把描述句
+/// 挡在外面——标题都很短，长句里出现「我的…联」不算。
 fn normalize_title(norm: &str) -> Option<String> {
     if HUB_TITLES.contains(&norm) {
         return Some(norm.to_string());
     }
-    if norm.to_lowercase().contains("efootball") && norm.contains("联赛") {
+    let lower = norm.to_lowercase();
+    if lower.contains("efootball") && norm.contains("联赛") {
         return Some("eFootball联赛".to_string());
+    }
+    if norm.chars().count() > 8 {
+        return None;
+    }
+    if norm.contains("我的") && (norm.contains('联') || norm.contains('赛')) {
+        return Some("我的联赛".to_string());
+    }
+    if norm.contains("锦标") || norm.contains("标赛") {
+        return Some("锦标赛".to_string());
     }
     None
 }
@@ -109,10 +124,10 @@ pub fn visible_title_count(obs: &Observation) -> usize {
 pub fn is_real_match_hub(obs: &Observation, is_match_hub_screen: bool) -> bool {
     is_match_hub_screen
         && (visible_title_count(obs) >= 2
-            || obs
-                .words
-                .iter()
-                .any(|w| w.text.replace(' ', "").contains("我的联赛")))
+            || obs.words.iter().any(|w| {
+                let norm: String = w.text.chars().filter(|c| !c.is_whitespace()).collect();
+                normalize_title(&norm).as_deref() == Some("我的联赛")
+            }))
 }
 
 /// 一次到位磁贴移动规划：同帧结合可见磁贴格位与焦点所在格，算出相对偏移量。
@@ -195,6 +210,27 @@ mod tests {
             w("活动", 0.50, 0.60),
             w("我的联赛", 0.80, 0.60),
         ])
+    }
+
+    #[test]
+    fn title_tolerates_one_ocr_slip() {
+        // 实机 OCR 会把「我的联赛」读成「我的联寨」「我的联葶」这类，
+        // 精确比对会整页认不出磁贴，容错后仍归到同一标题。
+        let o = obs(vec![
+            w("锦标褰", 0.20, 0.60),
+            w("活动", 0.50, 0.60),
+            w("我的联寨", 0.80, 0.60),
+        ]);
+        assert_eq!(visible_title_count(&o), 3);
+        assert_eq!(title_at_slot(&o, 0).as_deref(), Some("锦标赛"));
+        assert_eq!(title_at_slot(&o, 2).as_deref(), Some("我的联赛"));
+        // 长描述句里出现「我的…联」不当作磁贴标题。
+        let desc = obs(vec![w(
+            "完成我的联赛每周任务可领取奖励",
+            0.80,
+            0.60,
+        )]);
+        assert_eq!(visible_title_count(&desc), 0);
     }
 
     #[test]
