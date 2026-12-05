@@ -1451,14 +1451,21 @@ fn text_lines(obs: &Observation) -> Vec<TextLine> {
                 .map(|w| w.y + w.h)
                 .fold(f32::NEG_INFINITY, f32::max);
             TextLine {
-                text: ws.iter().map(|w| w.text.as_str()).collect(),
+                // C# `OcrResult::NormText` 对每个词都做 OcrText.Norm：繁→简、
+                // 去标点、常见错词替换。原来这里拼的是原始词，繁体画面
+                // 「關鍵比賽」永远匹配不上规则里的「关键比赛」。
+                text: ws
+                    .iter()
+                    .map(|w| crate::ocr_norm::normalize_text(&w.text))
+                    .collect::<Vec<_>>()
+                    .join(""),
                 center_y: (y0 + y1) / 2.0,
             }
         })
         .collect()
 }
 
-/// 阅读顺序拼接（先 y 后 x）并只保留字母数字，近似 C# `OcrText::Norm`
+/// 阅读顺序拼接（先 y 后 x），每个词走与 C# `OcrText::Norm` 同款归一化
 ///（FormKC + 去空白/标点/符号）：`ContainsJoined` 的匹配底本。
 fn compact_joined(obs: &Observation) -> String {
     let mut words: Vec<&Word> = obs.words.iter().collect();
@@ -1469,11 +1476,9 @@ fn compact_joined(obs: &Observation) -> String {
     });
     let mut out = String::new();
     for w in words {
-        for ch in w.text.chars() {
-            if ch.is_alphanumeric() {
-                out.push(ch);
-            }
-        }
+        // 与 C# `BuildJoinedText`（拼 `w.NormText`）同口径。只做字母数字
+        // 过滤会让繁体字与「北赛/设量」这类高频 OCR 误识直接漏匹配。
+        out.push_str(&crate::ocr_norm::normalize_text(&w.text));
     }
     out
 }
@@ -1938,6 +1943,22 @@ mod tests {
             words,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn matching_uses_csharp_style_normalized_text() {
+        // 繁体与 C# Norm 里的常见误识词都必须能命中简体规则；
+        // 这条回归锁住 compact_joined/text_lines 不再退回原始 OCR 文本。
+        let brain = MatchBrain::new();
+        let traditional = obs(vec![w("關鍵比賽", 0.5, 0.2), w("OK", 0.5, 0.8)]);
+        assert_eq!(brain.classify(&traditional), PageKind::KeyMatchDialog);
+
+        let misread = obs(vec![w("北赛", 0.5, 0.2), w("OK", 0.5, 0.8)]);
+        assert!(contains(&misread, "比赛"));
+
+        // 行匹配同样走归一（难度页标题置顶那条）。
+        let line = obs(vec![w("選擇賽事等級", 0.5, 0.05)]);
+        assert_eq!(brain.classify(&line), PageKind::DifficultyPage);
     }
 
     #[test]

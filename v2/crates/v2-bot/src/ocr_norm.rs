@@ -77,6 +77,17 @@ pub fn normalize_char(ch: char) -> char {
         '強' => '强',
         '搶' => '抢',
         '斷' => '断',
+        '擇' => '择',
+        '務' => '务',
+        '應' => '应',
+        '導' => '导',
+        '聲' => '声',
+        '體' => '体',
+        '處' => '处',
+        '顧' => '顾',
+        '夢' => '梦',
+        '賬' => '账',
+        '護' => '护',
         _ => ch,
     }
 }
@@ -256,6 +267,9 @@ mod tests {
         assert_eq!(normalize_text("賽事等級"), "赛事等级");
         assert_eq!(normalize_text("橫幅設置"), "横幅设置");
         assert_eq!(normalize_text("強力搶斷"), "强力抢断");
+        // 选择赛事等级页的繁体标题，C# 原表缺「擇」会漏匹配。
+        assert_eq!(normalize_text("選擇賽事等級"), "选择赛事等级");
+        assert_eq!(normalize_text("導出護照"), "导出护照");
         // 全角 + 空白 + 标点去掉。
         assert_eq!(normalize_text("比 賽！"), "比赛");
         assert_eq!(normalize_text("ＮＥＸＴ"), "NEXT");
