@@ -1198,18 +1198,19 @@ export default function SettingsPage({
         id: "ocr-engine",
         section: "捕获与识别",
         title: "OCR 识别引擎",
-        // v1.2.6 跟进：v2 只带随程序自带的离线 PP-OCRv6 Small（SimdPaddle），
-        // 后端从不读 OcrEngine（`v2-vision` 恒加载 Small，int8 优先）；
-        // RapidOCR / Unlimited-OCR / Rust sidecar 已移出普通设置（与原版
-        // v1.2.6 同款）；Tiny 档 v2 不带——实测 Tiny 会漏读密集短词页面
-        // （球员列表、评分、排序），v2 保持 Small@960 不变。
-        desc: "PP-OCRv6 Small（SimdPaddle，离线，随程序自带），不联网、不装第三方软件。真机 1085ms/帧，RapidOCR 同机 1764ms/帧。原版 v1.2.6 的 Tiny 档这里不带：实测 Tiny 会漏读一屏几十个短词的页面（球员列表、评分、排序），v2 保持 Small 不变。",
-        keywords: "ocr 识别 引擎 simdpaddle",
+        // v2 只带随程序自带的离线条 PP-OCRv6 Small，用内置 ORT 推理；
+        // 后端不读 OcrEngine（`v2-vision` 恒加载 Small，int8 优先）。C# 版的
+        // SimdPaddle 是原生 Paddle 运行时，Rust 侧没有对应实现，所以这里不能
+        // 写成 SimdPaddle——日志里实际生效的一直是 RapidV6（同一份 PP-OCRv6
+        // Small 权重，不同推理实现）。Tiny 档不带：实测会漏读一屏几十个短词
+        // 的页面（球员列表、评分、排序）。
+        desc: "PP-OCRv6 Small（离线，随程序自带，内置推理），不联网、不装第三方软件。原版 v1.2.6 的 Tiny 档这里不带：实测 Tiny 会漏读一屏几十个短词的页面（球员列表、评分、排序），v2 保持 Small 不变。",
+        keywords: "ocr 识别 引擎 离线",
         paths: ["OcrEngine"],
         render: (d) => (
           <span className="flex flex-wrap items-center gap-2">
             <span className="text-sm font-medium">
-              PP-OCRv6 Small（SimdPaddle，离线，随程序自带）
+              PP-OCRv6 Small（离线，随程序自带）
             </span>
             {(d.OcrEngine ?? 2) !== 2 ? (
               <span className="text-xs" style={{ color: "var(--warn)" }}>
