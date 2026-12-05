@@ -338,22 +338,7 @@ impl FlowTable {
         self.speed.set_known_server_ips(ips);
     }
 
-    /// 主连接是否已超过 [`REMOTE_STALE_MS`] 没有包。
-    #[must_use]
-    pub fn is_remote_stale(&self, now: u64) -> bool {
-        match self.primary() {
-            Some(f) => now.saturating_sub(f.last_seen_ms()) > REMOTE_STALE_MS,
-            None => false,
-        }
-    }
-
-    /// 清空远端（主连接 5 秒无包 / 停止监控时调用）。
-    pub fn reset_remote(&mut self) {
-        self.primary_key.clear();
-        self.primary_role = FlowRole::Game;
-    }
-
-    /// 抓包回调：喂一帧已解析的 UDP 包。
+/// 抓包回调：喂一帧已解析的 UDP 包。
     ///
     /// 方向判定与 C# `OnPacket` 一致：先看哪一端是本机 IP，网卡地址不在
     /// 本机表里（加速器 TAP / NAT）时用「哪一端是游戏端口」判方向；

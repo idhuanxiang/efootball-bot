@@ -218,7 +218,7 @@ static WATCHDOG_THREAD: AtomicIsize = AtomicIsize::new(0);
 static SHM_HANDLE: AtomicIsize = AtomicIsize::new(0);
 static SHM_PTR: AtomicPtr<PadSharedV1> = AtomicPtr::new(null_mut());
 
-static mut SELF_MODULE: *mut c_void = null_mut();
+static SELF_MODULE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static mut CAPTURE_FN: Option<PfnRtlCapture> = None;
 static mut DLL_DIR: [u16; MAX_PATH] = [0; MAX_PATH];
 static mut DLL_DIR_LEN: usize = 0;
@@ -503,7 +503,7 @@ unsafe fn init_once() {
         init_once as *const c_void,
         &mut self_mod,
     );
-    SELF_MODULE = self_mod;
+    SELF_MODULE.store(self_mod, Ordering::Release);
 
     let ntdll = wide_lit::<16>(b"ntdll.dll");
     let h_nt = GetModuleHandleW(ntdll.as_ptr());
@@ -671,7 +671,7 @@ unsafe fn caller_is_game_module() -> bool {
         {
             continue;
         }
-        if m == SELF_MODULE {
+        if m == SELF_MODULE.load(Ordering::Acquire) {
             continue;
         }
         let mut path = [0u16; MAX_PATH];

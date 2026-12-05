@@ -264,26 +264,14 @@ impl GdiCapturer {
         self.frame_count
     }
 
-    /// 最近一次抓帧失败的原因（`None` = 成功；与 C# `LastError` 同名）。
-    #[must_use]
-    pub fn last_error(&self) -> Option<&str> {
-        self.last_error.as_deref()
-    }
-
-    /// 连续多少帧与上一帧像素完全一致（与 C# `StaleFrameStreak` 同名；
+/// 连续多少帧与上一帧像素完全一致（与 C# `StaleFrameStreak` 同名；
     /// PrintWindow 在部分全屏 D3D 场景会反复返回同一张旧画面）。
     #[must_use]
     pub const fn stale_streak(&self) -> u32 {
         self.same_sig_streak
     }
 
-    /// 重置陈旧帧计数（引擎在切后端/重建捕获后调用，与 C# 同名）。
-    pub fn reset_stale_tracking(&mut self) {
-        self.frame_sig = 0;
-        self.same_sig_streak = 0;
-    }
-
-    fn capture_once(&mut self) -> Result<Frame, String> {
+fn capture_once(&mut self) -> Result<Frame, String> {
         // 节流：按最小帧间隔产出（与 C# 循环里的节流一致）。
         if let Some(last) = self.last_produce {
             let elapsed = last.elapsed();

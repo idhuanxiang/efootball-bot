@@ -69,14 +69,7 @@ impl YoloEngine {
         })
     }
 
-    /// 输入尺寸：优先从模型元数据读（NCHW，`dims[2]=H dims[3]=W`），动态维或
-    /// 读不到时回退 640（与 C# `YoloDetector.ResolveInputSize` 同款）。
-    #[must_use]
-    pub fn input_size(&self) -> (u32, u32) {
-        (self.input_w, self.input_h)
-    }
-
-    pub fn detect(&mut self, img: &Bgra<'_>, score_thresh: f32, iou_thresh: f32) -> Result<Vec<Detect>, Box<dyn std::error::Error>> {
+pub fn detect(&mut self, img: &Bgra<'_>, score_thresh: f32, iou_thresh: f32) -> Result<Vec<Detect>, Box<dyn std::error::Error>> {
         let t0 = Instant::now();
         let (iw, ih) = (self.input_w, self.input_h);
         let t_prep = Instant::now();

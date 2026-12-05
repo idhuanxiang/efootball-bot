@@ -125,12 +125,7 @@ impl FrameRing {
         Ok(ring)
     }
 
-    #[allow(dead_code)]
-    pub fn name_bytes(&self) -> usize {
-        self.total
-    }
-
-    pub fn slots(&self) -> u32 {
+pub fn slots(&self) -> u32 {
         self.slots
     }
 

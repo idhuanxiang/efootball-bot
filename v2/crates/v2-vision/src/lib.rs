@@ -27,13 +27,14 @@
 use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{atomic::AtomicBool, Arc};
 
 use ort::session::Session;
 use ort::value::Tensor;
-use v2_core::config::{OcrEngineKind, UnlimitedOcrConfig};
+use v2_core::config::{OcrEngineKind, OcrModelTier, UnlimitedOcrConfig};
 use vision_svc::ocr::{ctc_decode, load_dict, rec_preprocess, DetBox};
 
-use crate::unlimited_ocr::UnlimitedOcrClient;
+use crate::unlimited_ocr::{UnlimitedOcrClient, UnlimitedOcrError};
 
 pub use vision_svc::infer::{
     ep_registration_available, Detect, Ep, ModelPaths, OcrEngine, YoloEngine,
@@ -317,6 +318,10 @@ pub fn open_capturer_with_data_dir(
 ///   Unlimited-OCR 服务配置；选择规则见 [`resolve_static_ocr_backend`]，
 ///   UnlimitedOcr 另需构造期探活（见 [`Vision::from_models_dir`]）。
 ///   `UnlimitedOcrConfig` 不是 `Copy`，故本 struct 只 `Clone` 不 `Copy`。
+/// - `tier`（P2-3）：PP-OCRv6 模型档位，`Small`（默认）走 `models/v6/`，
+///   `Tiny` 走 `models/v6_tiny/`（三件套缺失时回退 Small，见
+///   [`Vision::from_models_dir`]）；int8 阶梯只对 Small 生效
+///   （C# 的 tiny 没有 int8 量化版）。
 #[derive(Clone, Debug)]
 pub struct VisionOptions {
     /// OCR 检测长边上限（像素）；0 = 960。
@@ -331,6 +336,8 @@ pub struct VisionOptions {
     pub ocr_engine: OcrEngineKind,
     /// Unlimited-OCR 服务配置（仅 `ocr_engine == UnlimitedOcr` 时使用）。
     pub unlimited_ocr: UnlimitedOcrConfig,
+    /// PP-OCRv6 模型档位（默认 Small，与 `AppConfig.ocr_tier` 一致）。
+    pub tier: OcrModelTier,
 }
 
 impl Default for VisionOptions {
@@ -342,6 +349,7 @@ impl Default for VisionOptions {
             prefer_int8: true,
             ocr_engine: OcrEngineKind::SimdPaddle,
             unlimited_ocr: UnlimitedOcrConfig::default(),
+            tier: OcrModelTier::Small,
         }
     }
 }
@@ -397,8 +405,23 @@ pub fn ocr_engine_name(kind: OcrEngineKind) -> String {
 /// `models/v6/int8/PP-OCRv6_{det,rec}_small_int8.onnx` 存在时返回 int8 路径，
 /// 否则返回 fp32 路径。返回 `(det, rec, det_int8, rec_int8)`。
 /// 与 C# `RapidV6OcrBackend` 的文件布局一致（只认 `v6/int8/` 下两个文件）。
+/// `tier` 为 `Tiny` 时走 `models/v6_tiny/` 的 tiny 模型（C# `OcrModelPaths.Resolve`
+/// 同款；tiny 没有 int8 量化版，`prefer_int8` 对 Tiny 无效，两个 int8 标志恒 false）。
 #[must_use]
-pub fn select_ocr_model_paths(dir: &Path, prefer_int8: bool) -> (PathBuf, PathBuf, bool, bool) {
+pub fn select_ocr_model_paths(
+    dir: &Path,
+    tier: OcrModelTier,
+    prefer_int8: bool,
+) -> (PathBuf, PathBuf, bool, bool) {
+    if tier == OcrModelTier::Tiny {
+        let tiny_dir = dir.join("v6_tiny");
+        return (
+            tiny_dir.join("PP-OCRv6_det_tiny.onnx"),
+            tiny_dir.join("PP-OCRv6_rec_tiny.onnx"),
+            false,
+            false,
+        );
+    }
     let fp32_det = dir.join("v6").join("PP-OCRv6_det_small.onnx");
     let fp32_rec = dir.join("v6").join("PP-OCRv6_rec_small.onnx");
     let int8_dir = dir.join("v6").join("int8");
@@ -483,6 +506,10 @@ pub struct Vision {
     /// G34-③：Unlimited-OCR 客户端（仅探活成功时为 `Some`；每帧失败
     /// 时 `recognize` 回退 ORT 本帧，不永久丢弃客户端）。
     unlimited: Option<UnlimitedOcrClient>,
+    /// P1-6：外部停机信号（与 `BotEngine::set_stop_flag` 同款句柄）：
+    /// 置位后 `recognize` 里的 Unlimited-OCR 调用走可中断路径，
+    /// 停机到达即放弃本帧，不等 VLM 超时；未设置时走原同步调用。
+    stop_flag: Option<Arc<AtomicBool>>,
 }
 
 /// 长行重读：同一 rec 模型、同一 EP 的独立会话，只给被 base rec 压扁的
@@ -585,11 +612,13 @@ fn load_ocr_with_int8_ladder(
     threads: usize,
     ep: Ep,
     prefer_int8: bool,
+    tier: OcrModelTier,
 ) -> (Option<OcrEngine>, bool) {
     if !Path::new(&paths.det).exists() || !Path::new(&paths.rec).exists() {
         return (None, false);
     }
-    let (int8_det, int8_rec, det_int8, rec_int8) = select_ocr_model_paths(dir, prefer_int8);
+    let (int8_det, int8_rec, det_int8, rec_int8) =
+        select_ocr_model_paths(dir, tier, prefer_int8);
     let fp32_det = paths.det.clone();
     let fp32_rec = paths.rec.clone();
     let mut attempts: Vec<(String, String, bool, &'static str)> = vec![
@@ -667,7 +696,24 @@ impl Vision {
         options: VisionOptions,
     ) -> Result<Self, Box<dyn Error>> {
         let dir = dir.as_ref().to_path_buf();
-        let paths = ModelPaths::from_dir(dir.to_str().ok_or("模型目录路径不是合法 UTF-8")?);
+        let mut paths = ModelPaths::from_dir(dir.to_str().ok_or("模型目录路径不是合法 UTF-8")?);
+        // P2-3：档位 Tiny 且 `v6_tiny/` 三件套齐全时用 tiny 模型，否则回退 Small
+        //（与 C# `OcrModelPaths.Resolve` 同款：`TinyAvailable` 才走 tiny；
+        // 缺失只打日志，不启动失败；int8 阶梯只对 Small 生效）。
+        let mut ocr_tier = options.tier;
+        if ocr_tier == OcrModelTier::Tiny {
+            let det = dir.join("v6_tiny").join("PP-OCRv6_det_tiny.onnx");
+            let rec = dir.join("v6_tiny").join("PP-OCRv6_rec_tiny.onnx");
+            let dict = dir.join("v6_tiny").join("ppocrv6_tiny_dict.txt");
+            if det.exists() && rec.exists() && dict.exists() {
+                paths.det = det.to_string_lossy().into_owned();
+                paths.rec = rec.to_string_lossy().into_owned();
+                paths.dict = dict.to_string_lossy().into_owned();
+            } else {
+                eprintln!("[v2-vision] Tiny 模型不完整，回退 PP-OCRv6 Small");
+                ocr_tier = OcrModelTier::Small;
+            }
+        }
         let classes = paths
             .classes
             .as_deref()
@@ -695,8 +741,15 @@ impl Vision {
             },
             None => None,
         };
-        let (ocr, ocr_int8) =
-            load_ocr_with_int8_ladder(&paths, &dir, det_limit, threads, ep, options.prefer_int8);
+        let (ocr, ocr_int8) = load_ocr_with_int8_ladder(
+            &paths,
+            &dir,
+            det_limit,
+            threads,
+            ep,
+            options.prefer_int8,
+            ocr_tier,
+        );
         // 重读会话只在开关打开时建（默认关闭，与 C# OcrPerf.LineReread 一致）。
         let reread = if options.line_reread {
             match load_dict(&paths.dict) {
@@ -769,6 +822,7 @@ impl Vision {
             ocr_engine: running_engine,
             ocr_fallback_note: fallback_note,
             unlimited,
+            stop_flag: None,
         };
         eprintln!("{}", vision.ocr_engine_line());
         Ok(vision)
@@ -812,19 +866,21 @@ impl Vision {
         self.ocr_engine
     }
 
+    /// P1-6：装入外部停机信号（与 `BotEngine::set_stop_flag` 同款句柄，
+    /// 调用方应在 `from_models_dir` 之后、挂机开始之前调一次，把宿主的
+    /// 同一个 `Arc<AtomicBool>` 传进来）。置位后 `recognize` 里的
+    /// Unlimited-OCR 调用走可中断路径，停机到达即放弃本帧。
+    pub fn set_stop_flag(&mut self, flag: Arc<AtomicBool>) {
+        self.stop_flag = Some(flag);
+    }
+
     /// G34：回退说明（`None` = 无回退）。
     #[must_use]
     pub fn ocr_fallback_note(&self) -> Option<&str> {
         self.ocr_fallback_note.as_deref()
     }
 
-    /// 是否开启了碎词行重读。
-    #[must_use]
-    pub fn line_reread_enabled(&self) -> bool {
-        self.line_reread
-    }
-
-    /// YOLO 类别 id 对应的名字；越界返回 `"<unk>"`。
+/// YOLO 类别 id 对应的名字；越界返回 `"<unk>"`。
     #[must_use]
     pub fn class_name(&self, id: i32) -> &str {
         self.classes
@@ -855,14 +911,25 @@ impl Vision {
     ///（行内平均规范化词长 ≤ 1 且词数 ≥ 2）整行裁切重认，单帧最多
     /// `max_lines` 行；只在规范化文本变长时替换原文（只做加法），
     /// 重读会话不可用时直接返回 base 结果。
+    ///
+    /// P1-6：Unlimited-OCR 单帧可能阻塞到超时；装了停机信号（见
+    /// [`Self::set_stop_flag`]）时走可中断调用，停机到达即放弃本帧并
+    /// 直接返回 `Err`（不回退 ORT——停机优先）；未装信号时走原同步调用。
     pub fn recognize(&mut self, img: &Bgra<'_>) -> Result<Vec<Word>, Box<dyn Error>> {
         // G34-③：UnlimitedOcr 探活成功时先走 VLM；本帧失败（服务抖动、
         // 超时）只回退本帧到 ORT，不永久丢弃客户端（下帧再试）。
         if let Some(client) = self.unlimited.as_ref() {
-            match client.recognize(img) {
+            let result = match self.stop_flag.as_ref() {
+                Some(flag) => client.recognize_stop_aware(img, flag),
+                None => client.recognize(img),
+            };
+            match result {
                 Ok(mut words) => {
                     self.reread_long_lines(img, &mut words);
                     return Ok(words);
+                }
+                Err(UnlimitedOcrError::Stopped) => {
+                    return Err("Unlimited-OCR 识别被停机信号中断".into());
                 }
                 Err(e) => {
                     eprintln!("[v2-vision] Unlimited-OCR 本帧识别失败（{e}），回退 PP-OCRv6 Small");
@@ -1077,18 +1144,43 @@ mod tests {
         std::fs::write(v6.join("PP-OCRv6_rec_small.onnx"), b"fp32").unwrap();
         // 只有 rec 有 int8：det 走 fp32，rec 走 int8。
         std::fs::write(int8.join("PP-OCRv6_rec_small_int8.onnx"), b"int8").unwrap();
-        let (det, rec, det_int8, rec_int8) = select_ocr_model_paths(&dir, true);
+        let (det, rec, det_int8, rec_int8) =
+            select_ocr_model_paths(&dir, OcrModelTier::Small, true);
         assert!(!det_int8 && rec_int8);
         assert!(det.ends_with("PP-OCRv6_det_small.onnx"));
         assert!(rec.ends_with("PP-OCRv6_rec_small_int8.onnx"));
         // prefer_int8=false 时全部走 fp32。
-        let (_, _, det_int8, rec_int8) = select_ocr_model_paths(&dir, false);
+        let (_, _, det_int8, rec_int8) = select_ocr_model_paths(&dir, OcrModelTier::Small, false);
         assert!(!det_int8 && !rec_int8);
         // int8 文件缺失时回退 fp32。
         std::fs::remove_file(int8.join("PP-OCRv6_rec_small_int8.onnx")).unwrap();
-        let (_, _, det_int8, rec_int8) = select_ocr_model_paths(&dir, true);
+        let (_, _, det_int8, rec_int8) = select_ocr_model_paths(&dir, OcrModelTier::Small, true);
         assert!(!det_int8 && !rec_int8);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn select_ocr_model_paths_tier_tiny_uses_v6_tiny_and_small_uses_v6() {
+        // P2-3：档位决定模型目录——Tiny 走 v6_tiny/，Small 走 v6/。
+        let dir = PathBuf::from("/tmp/v2-vision-tier-test");
+        let (det, rec, det_int8, rec_int8) =
+            select_ocr_model_paths(&dir, OcrModelTier::Tiny, true);
+        assert_eq!(det, dir.join("v6_tiny").join("PP-OCRv6_det_tiny.onnx"));
+        assert_eq!(rec, dir.join("v6_tiny").join("PP-OCRv6_rec_tiny.onnx"));
+        // tiny 没有 int8 量化版：prefer_int8=true 也恒为 false。
+        assert!(!det_int8 && !rec_int8);
+        let (det, rec, _, _) = select_ocr_model_paths(&dir, OcrModelTier::Tiny, false);
+        assert_eq!(det, dir.join("v6_tiny").join("PP-OCRv6_det_tiny.onnx"));
+        assert_eq!(rec, dir.join("v6_tiny").join("PP-OCRv6_rec_tiny.onnx"));
+        let (det, rec, _, _) = select_ocr_model_paths(&dir, OcrModelTier::Small, true);
+        assert_eq!(det, dir.join("v6").join("PP-OCRv6_det_small.onnx"));
+        assert_eq!(rec, dir.join("v6").join("PP-OCRv6_rec_small.onnx"));
+    }
+
+    #[test]
+    fn vision_options_default_tier_is_small() {
+        // P2-3：默认档位 Small（与 C# v1.2.9 默认一致），不改默认引擎。
+        assert_eq!(VisionOptions::default().tier, OcrModelTier::Small);
     }
 
     #[test]

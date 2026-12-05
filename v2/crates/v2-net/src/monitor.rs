@@ -123,6 +123,11 @@ struct Shared {
     ping_cfg: GamePingConfig,
     /// 目标表里的 IP → 中文地区（`start` 时从监控目标建表，供会话地区查询）。
     regions: HashMap<String, String>,
+    /// monitor.csv 行写失败时的粘性记录（路径 + 最近一次错误）；
+    /// 写成功后清除。快照 note 对外报出，`net_status` 不再谎报“监控中”。
+    csv_write_error: Option<String>,
+    /// matchlog.csv 追加失败时的粘性记录；口径同上。
+    matchlog_write_error: Option<String>,
 }
 
 /// 一场对局的进行中统计（与 C# `InGameConnectionMonitor.MatchSession` 同口径）。
@@ -274,10 +279,11 @@ pub const MATCHLOG_HEADER: &str =
     "start_time,mode,remote,region,min_ms,avg_ms,max_ms,loss_pct,duration_s,p95_ms,jitter_ms,samples,grade,bars,tcping_ms";
 
 /// 追加一场对局记录到 `data/network/matchlog.csv`（与 C# `MatchLog.Append` 同口径：
-/// 只在新建/空文件时写表头；旧版 9 列表头整份改名留档 `matchlog-v1-*.csv`；
-/// 写失败静默——监控不能因为日志挂掉）。
+/// 只在新建/空文件时写表头；旧版 9 列表头整份改名留档）。
 /// `started_full` 为 `yyyy-MM-dd HH:mm:ss`。
-fn append_matchlog(data_dir: &Path, started_full: &str, m: &MatchSummary) {
+/// 返回 `None` = 写成功；`Some(错误)` = 写失败（路径 + 原因），调用方须记下、
+/// 不得静默吞掉（P1-12：监控不能在 CSV 已死时还假装在记录）。
+fn append_matchlog(data_dir: &Path, started_full: &str, m: &MatchSummary) -> Option<String> {
     let path = data_dir.join("network").join("matchlog.csv");
     let write = || -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
@@ -360,7 +366,10 @@ fn append_matchlog(data_dir: &Path, started_full: &str, m: &MatchSummary) {
         f.write_all(out.as_bytes())?;
         Ok(())
     };
-    let _ = write();
+    match write() {
+        Ok(()) => None,
+        Err(e) => Some(format!("matchlog.csv 写入失败（{}）：{e}", path.display())),
+    }
 }
 
 /// `stop()` 最多等工作线程退出的时间（N1：无限 join 会拖住全部 net 命令，
@@ -403,6 +412,8 @@ impl NetMonitor {
                 capture_attached: false,
                 ping_cfg: GamePingConfig::default(),
                 regions: HashMap::new(),
+                csv_write_error: None,
+                matchlog_write_error: None,
             })),
             stop_flag: Arc::new(AtomicBool::new(false)),
             handle: None,
@@ -455,6 +466,7 @@ impl NetMonitor {
         }
         // N13：CSV 在起线程前打开（打不开直接报错）；表头只在新建文件时写一次。
         let csv_path = self.data_dir.join("network").join("monitor.csv");
+        let csv_path_display = csv_path.display().to_string();
         let mut csv_file: Option<File> = None;
         if csv {
             if let Some(parent) = csv_path.parent() {
@@ -538,7 +550,21 @@ impl NetMonitor {
                         let stats = shared.stats.entry(*id).or_default();
                         stats.record(*ms);
                         if let Some(f) = csv_file.as_mut() {
-                            let _ = writeln!(f, "{date},{time},{label},{ip},{ms}");
+                            // P1-12：行写失败不再 `let _ =` 吞掉——记进粘性记录
+                            //（路径 + 原因），快照 note 对外报出；写成功后清除。
+                            // 磁盘恢复后下一轮即恢复记录，不用重启监控。
+                            match writeln!(f, "{date},{time},{label},{ip},{ms}") {
+                                Ok(()) => shared.csv_write_error = None,
+                                Err(e) => {
+                                    let msg =
+                                        format!("monitor.csv 写入失败（{csv_path_display}）：{e}");
+                                    // 首次失败才打一行日志（之后每轮只更新粘性记录，不刷屏）。
+                                    if shared.csv_write_error.is_none() {
+                                        eprintln!("[v2-net] {msg}");
+                                    }
+                                    shared.csv_write_error = Some(msg);
+                                }
+                            }
                         }
                     }
                     shared.latest = aggregate_snapshot(&shared.stats, true);
@@ -558,6 +584,8 @@ impl NetMonitor {
                         &ping_status,
                         accel,
                     );
+                    // P1-12：本轮如有写失败，记进快照 note（`net_status` 原样带出）。
+                    refresh_write_error_note(&mut shared);
                 }
                 // N13：每轮固定 1Hz——本轮已耗时 `elapsed`，只补剩余的 sleep；
                 // 本轮超过 1 秒时不再补睡（下一轮立刻开始，不再越拖越久）。
@@ -590,6 +618,8 @@ impl NetMonitor {
         let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         // 停止即结算：不管空闲够不够 10s（本场已结束，够格才落盘）。
         finish_session(&mut shared, now_ms());
+        // 停止时结算也可能写 matchlog 失败：同样记进快照 note。
+        refresh_write_error_note(&mut shared);
         if shared.latest.state == "监控中" {
             shared.latest.state = "未启动".to_string();
         }
@@ -720,12 +750,36 @@ fn finish_session(shared: &mut Shared, now_ms: u64) {
         return;
     };
     if let Some(summary) = summarize_session(&s, now_ms) {
-        append_matchlog(&shared.data_dir, &s.started_full, &summary);
+        // 写失败记进粘性记录（成功则清除）：对局记录丢了事后无法对账，
+        // 不能静默当作已落盘（P1-12）。
+        let data_dir = shared.data_dir.clone();
+        shared.matchlog_write_error = append_matchlog(&data_dir, &s.started_full, &summary);
         shared.recent.push_front(summary);
         while shared.recent.len() > 20 {
             shared.recent.pop_back();
         }
     }
+}
+
+/// 把粘性的 CSV/matchlog 写失败记进快照 note（P1-12：`net_status`
+/// 原样带出该 note，监控不再谎报“监控中”）。
+/// 每轮重建一次（`latest` 每轮由 `aggregate_snapshot` 重建），不叠加；
+/// 无失败时不碰 note。
+fn refresh_write_error_note(shared: &mut Shared) {
+    let mut parts = Vec::new();
+    if let Some(e) = &shared.csv_write_error {
+        parts.push(e.as_str());
+    }
+    if let Some(e) = &shared.matchlog_write_error {
+        parts.push(e.as_str());
+    }
+    if parts.is_empty() {
+        return;
+    }
+    if !shared.latest.note.is_empty() {
+        shared.latest.note.push('；');
+    }
+    shared.latest.note.push_str(&parts.join("；"));
 }
 
 /// 1Hz 轮次里的流表采样（G22）：流速率/STUN/模式/游戏内 ping/对局会话。
@@ -1168,14 +1222,89 @@ mod tests {
     fn append_matchlog_writes_csharp_header_and_row() {
         let dir = temp_data_dir();
         let m = summarize_session(&test_session(), 1_000_000 + 15_000).unwrap();
-        append_matchlog(&dir, "2026-12-04 12:00:00", &m);
-        append_matchlog(&dir, "2026-12-04 12:20:00", &m);
+        assert!(append_matchlog(&dir, "2026-12-04 12:00:00", &m).is_none());
+        assert!(append_matchlog(&dir, "2026-12-04 12:20:00", &m).is_none());
         let text = std::fs::read_to_string(dir.join("network").join("matchlog.csv"))
             .expect("应有 matchlog");
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 3, "表头只写一次 + 两行记录：{text}");
         assert_eq!(lines[0], MATCHLOG_HEADER);
         assert!(lines[1].starts_with("2026-12-04 12:00:00,服务器,203.0.113.10:5735,日本 · 东京,30,45,60,7.7,15,60,5,13,较差（有丢包）,"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn append_matchlog_failure_returns_error_instead_of_silence() {
+        // P1-12：`network` 是文件不是目录时，建目录失败必须返回错误文本，
+        // 不得静默吞掉（旧实现 `let _ = write()` 直接丢弃）。
+        let dir = temp_data_dir();
+        std::fs::write(dir.join("network"), b"not a dir").expect("应能写占位文件");
+        let m = summarize_session(&test_session(), 1_000_000 + 15_000).unwrap();
+        let err = append_matchlog(&dir, "2026-12-04 12:00:00", &m).expect("写失败应返回错误");
+        assert!(err.contains("matchlog.csv"), "错误应点名文件，得到 {err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn test_shared(dir: &Path) -> Shared {
+        Shared {
+            stats: HashMap::new(),
+            latest: ConnSnapshot::default(),
+            data_dir: dir.to_path_buf(),
+            flows: FlowTable::new(),
+            session: None,
+            recent: VecDeque::new(),
+            capture_attached: false,
+            ping_cfg: GamePingConfig::default(),
+            regions: HashMap::new(),
+            csv_write_error: None,
+            matchlog_write_error: None,
+        }
+    }
+
+    #[test]
+    fn finish_session_records_matchlog_error_and_note_surfaces_it() {
+        // P1-12：结算写 matchlog 失败时，粘性记录进 `Shared`，快照 note
+        // 带出路径与原因（`net_status` 原样带出该 note）。
+        let dir = temp_data_dir();
+        std::fs::write(dir.join("network"), b"not a dir").expect("应能写占位文件");
+        let mut shared = test_shared(&dir);
+        let mut s = test_session();
+        s.started_ms = s.started_ms.saturating_sub(15_000);
+        shared.session = Some(s);
+        finish_session(&mut shared, now_ms());
+        assert_eq!(shared.recent.len(), 1, "对局小结仍进 recent，只丢落盘");
+        let err = shared
+            .matchlog_write_error
+            .as_deref()
+            .expect("matchlog 写失败应记进粘性记录");
+        assert!(err.contains("matchlog.csv"), "错误应点名文件，得到 {err}");
+        refresh_write_error_note(&mut shared);
+        assert!(
+            shared.latest.note.contains("matchlog.csv"),
+            "快照 note 应带出写失败，得到 {}",
+            shared.latest.note
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn write_error_note_surfaces_csv_error_and_clears_on_recovery() {
+        // P1-12：CSV 粘性错误同样进快照 note；写成功清除后不再出现。
+        let dir = temp_data_dir();
+        let mut shared = test_shared(&dir);
+        shared.csv_write_error =
+            Some("monitor.csv 写入失败（/tmp/x/network/monitor.csv）：磁盘满".to_string());
+        refresh_write_error_note(&mut shared);
+        assert!(
+            shared.latest.note.contains("monitor.csv 写入失败"),
+            "快照 note 应带出 CSV 写失败，得到 {}",
+            shared.latest.note
+        );
+        // 恢复：清除粘性记录、重建快照 note 后不再出现。
+        shared.csv_write_error = None;
+        shared.latest.note.clear();
+        refresh_write_error_note(&mut shared);
+        assert!(shared.latest.note.is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 

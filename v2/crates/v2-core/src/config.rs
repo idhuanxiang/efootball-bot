@@ -128,11 +128,6 @@ macro_rules! int_enum {
                 }
             }
 
-            /// 是否为 C# 枚举里定义的已知值。
-            #[must_use]
-            pub fn is_known(self) -> bool {
-                !matches!(self, Self::Unknown(_))
-            }
         }
 
         impl Default for $name {
@@ -189,6 +184,15 @@ impl OcrEngineKind {
         }
     }
 }
+
+int_enum!(
+    /// PP-OCRv6 模型档位，对应 C# `OcrModelTier`：
+    /// `Tiny = 0`（更快），`Small = 1`（默认，精度优先）。
+    OcrModelTier,
+    Small,
+    Tiny = 0,
+    Small = 1,
+);
 
 int_enum!(
     /// 虚拟手柄后端，对应 C# `PadBackendKind`：`Vigem = 0`，`XInputProxy = 1`。
@@ -1003,6 +1007,8 @@ pub struct NotifyConfig {
     pub on_error: bool,
     /// 每完成一场比赛推送一条。
     pub on_match_done: bool,
+    /// 每开始一场比赛推送一条（P2-9：与完场推送同款，默认开）。
+    pub on_match_started: bool,
     /// 检出满级球员时推送。
     pub on_max_level: bool,
     /// 转发警告/错误级日志（错误立即推，警告走合并窗口）。
@@ -1034,6 +1040,7 @@ impl Default for NotifyConfig {
             on_stop: true,
             on_error: true,
             on_match_done: true,
+            on_match_started: true,
             on_max_level: true,
             on_warn_log: true,
             on_running_summary: false,
@@ -1198,6 +1205,9 @@ pub struct AppConfig {
     pub theme: String,
     /// OCR 识别引擎。
     pub ocr_engine: OcrEngineKind,
+    /// PP-OCRv6 模型档位：Small（默认，精度优先）/ Tiny（更快）。
+    /// 下次开始挂机生效；Tiny 模型缺失时回退 Small（见 `Vision::from_models_dir`）。
+    pub ocr_tier: OcrModelTier,
     /// Unlimited-OCR 外部服务配置（仅 OcrEngine=UnlimitedOcr 时使用）。
     #[serde(default, deserialize_with = "null_as_default")]
     pub unlimited_ocr: UnlimitedOcrConfig,
@@ -1233,6 +1243,9 @@ pub struct AppConfig {
     pub preview_interval_migrated: bool,
     /// 一次性迁移标记：老配置里历史默认 OcrEngine=0（RapidV6）已自动升级为 SimdPaddle。
     pub ocr_engine_migrated: bool,
+    /// 一次性迁移标记：历史默认模型档位 Tiny 已切到 Small（精度优先）；
+    /// 之后用户显式选择不再改动（见 [`AppConfig::from_json`]）。
+    pub ocr_tier_migrated: bool,
     /// 设置面板：日志。
     pub file_log_enabled: bool,
     pub max_log_files: i32,
@@ -1310,6 +1323,7 @@ impl Default for AppConfig {
             schema_version: CURRENT_SCHEMA_VERSION,
             theme: "Obsidian".to_string(),
             ocr_engine: OcrEngineKind::SimdPaddle,
+            ocr_tier: OcrModelTier::Small,
             unlimited_ocr: UnlimitedOcrConfig::default(),
             auto_launch_game: false,
             capture_mode: CaptureMode::Wgc,
@@ -1325,6 +1339,7 @@ impl Default for AppConfig {
             preview_interval_ms: 50,
             preview_interval_migrated: false,
             ocr_engine_migrated: true,
+            ocr_tier_migrated: false,
             file_log_enabled: true,
             max_log_files: 10,
             log_retention_days: 7,
@@ -1424,6 +1439,12 @@ impl AppConfig {
                 cfg.ocr_engine = OcrEngineKind::SimdPaddle;
             }
             cfg.ocr_engine_migrated = true;
+        }
+        if !text.contains("\"OcrTierMigrated\"") {
+            if cfg.ocr_tier == OcrModelTier::Tiny {
+                cfg.ocr_tier = OcrModelTier::Small;
+            }
+            cfg.ocr_tier_migrated = true;
         }
         if !text.contains("\"MotionMode\"") && !cfg.appearance.page_transition {
             cfg.appearance.motion_mode = MotionPreference::ForceOff;
@@ -1974,10 +1995,11 @@ mod tests {
     fn empty_json_is_default() {
         let cfg = AppConfig::from_json("{}").unwrap();
         // "{}" 里没有 SchemaVersion，C# 会先判为 v1 再升到当前版本；
-        // 且缺少 PreviewIntervalMigrated 标记会触发一次性迁移，故该标记为 true，
-        // 其余全部等于默认。
+        // 且缺少 PreviewIntervalMigrated / OcrTierMigrated 标记会触发一次性迁移，
+        // 故两个标记为 true，其余全部等于默认。
         let expected = AppConfig {
             preview_interval_migrated: true,
+            ocr_tier_migrated: true,
             ..AppConfig::default()
         };
         assert_eq!(cfg, expected);
@@ -1987,9 +2009,11 @@ mod tests {
     fn realistic_sample_parses_to_default() {
         let cfg = AppConfig::from_json(SAMPLE_DEFAULT_JSON).unwrap();
         // 样本里 PreviewIntervalMigrated 已为 true（真实写盘文件总含该字段），
+        // OcrTierMigrated 缺失则触发一次性迁移（档位已是 Small，只置标记），
         // 其余字段全部等于 C# 默认值。
         let expected = AppConfig {
             preview_interval_migrated: true,
+            ocr_tier_migrated: true,
             ..AppConfig::default()
         };
         assert_eq!(cfg, expected);
@@ -2296,6 +2320,33 @@ mod tests {
         assert_eq!(HotkeyConfig::spec_display(0x20, 8, false), "Win+空格");
         assert_eq!(HotkeyConfig::spec_display(0xAB, 0, false), "0xAB");
         assert_eq!(HotkeyConfig::default().display_string(), "Ctrl+T");
+    }
+
+    #[test]
+    fn ocr_tier_default_small_and_one_time_migration() {
+        // 默认 Small（与 C# v1.2.9 一致）；缺字段的旧配置同样补 Small。
+        assert_eq!(AppConfig::default().ocr_tier, OcrModelTier::Small);
+        assert!(!AppConfig::default().ocr_tier_migrated);
+        let cfg = AppConfig::from_json(r#"{"OcrTier": 1}"#).unwrap();
+        assert_eq!(cfg.ocr_tier, OcrModelTier::Small);
+
+        // 老 C# 配置：无 OcrTierMigrated 标记且仍是历史默认 Tiny(0) → 切到 Small，
+        // 并把标记置 true；之后用户显式再切回 Tiny 不再覆盖。
+        let cfg = AppConfig::from_json(r#"{"OcrTier": 0}"#).unwrap();
+        assert_eq!(cfg.ocr_tier, OcrModelTier::Small);
+        assert!(cfg.ocr_tier_migrated);
+        let cfg = AppConfig::from_json(r#"{"OcrTier": 0, "OcrTierMigrated": true}"#).unwrap();
+        assert_eq!(cfg.ocr_tier, OcrModelTier::Tiny);
+        assert!(cfg.ocr_tier_migrated);
+
+        // 显式 Tiny 写盘再读回不变（JSON 形状与 C# 一致：数值 0）。
+        let mut cfg = AppConfig::default();
+        cfg.ocr_tier = OcrModelTier::Tiny;
+        cfg.ocr_tier_migrated = true;
+        let json = cfg.to_json_pretty().unwrap();
+        assert!(json.contains("\"OcrTier\": 0"));
+        let back = AppConfig::from_json(&json).unwrap();
+        assert_eq!(back.ocr_tier, OcrModelTier::Tiny);
     }
 
     #[test]

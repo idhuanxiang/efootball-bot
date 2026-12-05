@@ -415,7 +415,7 @@ impl<'a> PadWriter<'a> {
     }
 
     /// 夺回被别的进程改写的映射：恢复 writer_pid / `ACTIVE | READY` / 目标位，清 `PANIC`，
-    /// 再发布一次当前状态。只在总闸世代未变时调用（见 [`PadWriter::control_epoch`]）。
+    /// 再发布一次当前状态。只在总闸世代未变时调用。
     pub fn reclaim(&mut self, writer_pid: u32, target_mask: u32, state: &PadState) {
         let base = self.buf.as_mut_ptr();
         unsafe {
@@ -427,14 +427,7 @@ impl<'a> PadWriter<'a> {
         self.publish(state);
     }
 
-    /// 手动总闸的世代号（`reserved[0]`；`PadPanicGate.Panic` 每次拉闸 +1）。
-    /// Worker 只在世代不变的前提下才允许夺回接管权。
-    #[must_use]
-    pub fn control_epoch(&self) -> u32 {
-        unsafe { read_u32(self.buf.as_ptr(), off::CONTROL_EPOCH) }
-    }
-
-    /// 这块映射是否仍由本进程持有且处于接管状态。
+/// 这块映射是否仍由本进程持有且处于接管状态。
     #[must_use]
     pub fn is_owned(&self, pid: u32) -> bool {
         unsafe {

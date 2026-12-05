@@ -10,10 +10,13 @@
 //!
 //! 定位说明（C# 备注原话）：逐帧 1~3s/帧（A100），与挂机 2s OCR 节流不在
 //! 同一量级——定位为离线/校准可选的精度参照，不作为默认引擎。
-//! 另注意：单帧请求超时取配置 `timeout_seconds`（默认 120s）；服务端
-//! 挂起时会阻塞工作循环直至超时，见 `UnlimitedOcrClient::recognize`。
+//! 另注意：单帧请求超时取配置 `timeout_seconds`，但有效值夹到 ≤30s
+//!（P1-6：120s 默认会让工作循环卡满两分钟）；服务端挂起时同步调用仍会
+//! 阻塞到超时，停机信号要走 [`UnlimitedOcrClient::recognize_stop_aware`]，
+//! 它在独立线程里跑请求、主调线程 50ms 一拍查停机信号，置位即放弃本帧。
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -36,6 +39,8 @@ pub enum UnlimitedOcrError {
     BadResponse(String),
     /// 帧编码失败（BGRA 越界等）。
     Encode(String),
+    /// 停机信号到达，识别被主动放弃（调用方不应再回退 ORT——停机优先）。
+    Stopped,
 }
 
 impl fmt::Display for UnlimitedOcrError {
@@ -44,6 +49,7 @@ impl fmt::Display for UnlimitedOcrError {
             Self::Http(e) => write!(f, "HTTP 请求失败：{e}"),
             Self::BadResponse(e) => write!(f, "响应解析失败：{e}"),
             Self::Encode(e) => write!(f, "帧编码失败：{e}"),
+            Self::Stopped => write!(f, "识别被停机信号中断"),
         }
     }
 }
@@ -51,6 +57,8 @@ impl fmt::Display for UnlimitedOcrError {
 impl std::error::Error for UnlimitedOcrError {}
 
 /// Unlimited-OCR（外部 VLM）客户端：构造期只存配置，`probe` 验活。
+/// `Clone` 供 [`Self::recognize_stop_aware`] 把请求搬进独立线程。
+#[derive(Clone)]
 pub struct UnlimitedOcrClient {
     /// chat/completions 地址。
     endpoint: String,
@@ -60,7 +68,9 @@ pub struct UnlimitedOcrClient {
     model: String,
     /// 解析提示词。
     prompt: String,
-    /// 单帧请求超时（配置 `timeout_seconds`，下限 1s）。
+    /// 单帧请求超时（配置 `timeout_seconds`，下限 1s、上限 30s——
+    /// P1-6：120s 默认会让工作循环卡满两分钟；VLM 逐帧 1~3s，
+    /// 30s 已是 10 倍余量，超了就是服务端 hang 住）。
     timeout: Duration,
 }
 
@@ -73,7 +83,7 @@ impl UnlimitedOcrClient {
             endpoint: cfg.endpoint.clone(),
             model: cfg.model.clone(),
             prompt: cfg.prompt.clone(),
-            timeout: Duration::from_secs(cfg.timeout_seconds.max(1) as u64),
+            timeout: Duration::from_secs(cfg.timeout_seconds.clamp(1, 30) as u64),
         }
     }
 
@@ -135,6 +145,53 @@ impl UnlimitedOcrClient {
             .map_err(|e| UnlimitedOcrError::Http(format!("响应读取失败：{e}")))?;
         let content = chat_content(&text)?;
         Ok(parse_unlimited_markup(&content))
+    }
+
+    /// 可中断的一帧识别（P1-6）：阻塞调用跑在独立线程里，主调线程
+    /// 每 50ms 查一次 `should_stop`（与引擎 stop_flag 切片同口径）；
+    /// 置位即放弃本帧并返回 [`UnlimitedOcrError::Stopped`]，调用方
+    /// 不应再回退 ORT（停机优先）。被放弃的后台请求继续跑到自身
+    /// 超时（≤30s）后自行结束，不阻塞调用方、不泄漏线程句柄
+    ///（`JoinHandle` 丢弃即 detach）。
+    ///
+    /// # Errors
+    /// - `should_stop` 置位时返回 [`UnlimitedOcrError::Stopped`]；
+    /// - 其余失败与 [`Self::recognize`] 相同。
+    pub fn recognize_stop_aware(
+        &self,
+        img: &Bgra<'_>,
+        should_stop: &AtomicBool,
+    ) -> Result<Vec<Word>, UnlimitedOcrError> {
+        // `recognize` 借帧数据；线程要 `'static`，整帧拷一份再进去
+        //（1280x720 BGRA 约 3.7MB，UnlimitedOcr 每帧最多 2s 一次，可接受）。
+        let owned: Vec<u8> = img.data.to_vec();
+        let (w, h, stride) = (img.w, img.h, img.stride);
+        let client = self.clone();
+        let handle = std::thread::spawn(move || {
+            let frame = Bgra {
+                data: &owned,
+                w,
+                h,
+                stride,
+            };
+            client.recognize(&frame)
+        });
+        loop {
+            if should_stop.load(Ordering::Relaxed) {
+                eprintln!(
+                    "[v2-vision] Unlimited-OCR 识别被停机信号中断（后台请求继续跑到超时后自行结束）"
+                );
+                return Err(UnlimitedOcrError::Stopped);
+            }
+            if handle.is_finished() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        match handle.join() {
+            Ok(result) => result,
+            Err(_) => Err(UnlimitedOcrError::Http("识别线程 panic".to_string())),
+        }
     }
 }
 
@@ -566,5 +623,128 @@ mod tests {
         // 未监听端口：探活须失败（不 panic），调用方据此回退 Small。
         let client = client_on(1);
         assert!(client.probe().is_err());
+    }
+
+    /// 只接受连接、读完请求后挂起 `hang` 再关闭（模拟 VLM 服务 hang 住）。
+    fn serve_hanging(hang: Duration) -> u16 {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("绑定回环端口");
+        let port = listener.local_addr().expect("取端口").port();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= pos + 4 + len {
+                        break;
+                    }
+                }
+            }
+            // 读完请求后挂起不回包。
+            std::thread::sleep(hang);
+            let _ = stream.write_all(b"");
+        });
+        port
+    }
+
+    #[test]
+    fn from_config_clamps_timeout_to_30s_max_and_1s_min() {
+        // P1-6：配置写 120 也不再生效 120s；写 0 不会变成 0 超时。
+        let mk = |secs: i32| {
+            UnlimitedOcrClient::from_config(&UnlimitedOcrConfig {
+                timeout_seconds: secs,
+                ..UnlimitedOcrConfig::default()
+            })
+        };
+        assert_eq!(mk(120).timeout, Duration::from_secs(30));
+        assert_eq!(mk(300).timeout, Duration::from_secs(30));
+        assert_eq!(mk(5).timeout, Duration::from_secs(5));
+        assert_eq!(mk(0).timeout, Duration::from_secs(1));
+        assert_eq!(mk(-3).timeout, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn recognize_returns_within_timeout_when_server_hangs() {
+        // P1-6：服务端 hang 住时同步调用必须在超时内返回，不无限阻塞。
+        let port = serve_hanging(Duration::from_secs(20));
+        let client = UnlimitedOcrClient::from_config(&UnlimitedOcrConfig {
+            endpoint: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+            model: "Unlimited-OCR".to_string(),
+            prompt: "document parsing.".to_string(),
+            timeout_seconds: 2,
+            extra: Default::default(),
+        });
+        let data = [0u8, 0, 0, 255];
+        let img = Bgra {
+            data: &data,
+            w: 1,
+            h: 1,
+            stride: 4,
+        };
+        let start = std::time::Instant::now();
+        let err = client.recognize(&img).unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(15),
+            "服务端 hang 住时识别应在超时内返回，实际 {elapsed:?}，错误：{err}"
+        );
+        assert!(matches!(err, UnlimitedOcrError::Http(_)), "应为 HTTP 超时错误：{err}");
+    }
+
+    #[test]
+    fn recognize_stop_aware_abandons_hanging_request() {
+        // P1-6：停机信号到达即放弃本帧，不等 10s 客户端超时。
+        let port = serve_hanging(Duration::from_secs(20));
+        let client = UnlimitedOcrClient::from_config(&UnlimitedOcrConfig {
+            endpoint: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+            model: "Unlimited-OCR".to_string(),
+            prompt: "document parsing.".to_string(),
+            timeout_seconds: 10,
+            extra: Default::default(),
+        });
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let setter = flag.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            setter.store(true, Ordering::Relaxed);
+        });
+        let data = [0u8, 0, 0, 255];
+        let img = Bgra {
+            data: &data,
+            w: 1,
+            h: 1,
+            stride: 4,
+        };
+        let start = std::time::Instant::now();
+        let err = client
+            .recognize_stop_aware(&img, &flag)
+            .unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(err, UnlimitedOcrError::Stopped),
+            "停机信号应返回 Stopped，实际：{err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(8),
+            "停机后应在远小于 10s 超时内返回，实际 {elapsed:?}"
+        );
     }
 }

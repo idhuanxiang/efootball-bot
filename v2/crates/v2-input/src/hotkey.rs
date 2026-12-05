@@ -122,52 +122,13 @@ impl HotkeyConfig {
     }
 
     /// 与 C# `HotkeyConfig.SpecDisplay` / `KeyName` 逐字一致。
+    /// 单一实现在 v2-core（[`v2_core::config::HotkeyConfig::spec_display`]），
+    /// 这里只做 `u16`/`u8` → `i32` 的无损加宽转发，避免两份键名表漂移
+    ///（P2-18）。结构体本身仍分两份：v2-core 的 `i32` 版走 serde，
+    /// 这里的 `u16`/`u8` 版走 Windows 钩子，边界转换见
+    /// [`Self::from_config_values`]。
     fn spec_display(code: u16, mods: u8, is_mouse: bool) -> String {
-        let mut s = String::new();
-        if mods & modifiers::WIN != 0 {
-            s.push_str("Win+");
-        }
-        if mods & modifiers::CTRL != 0 {
-            s.push_str("Ctrl+");
-        }
-        if mods & modifiers::SHIFT != 0 {
-            s.push_str("Shift+");
-        }
-        if mods & modifiers::ALT != 0 {
-            s.push_str("Alt+");
-        }
-        if is_mouse {
-            let name = match code {
-                1 => "鼠标左键",
-                2 => "鼠标右键",
-                4 => "鼠标中键",
-                5 => "鼠标侧键1",
-                6 => "鼠标侧键2",
-                other => return format!("{s}鼠标键{other}"),
-            };
-            s.push_str(name);
-        } else {
-            s.push_str(&Self::key_name(code));
-        }
-        s
-    }
-
-    fn key_name(vk: u16) -> String {
-        match vk {
-            0x41..=0x5A | 0x30..=0x39 => (vk as u8 as char).to_string(),
-            0x70..=0x87 => format!("F{}", vk - 0x6F),
-            0x0D => "Enter".to_string(),
-            0x1B => "Esc".to_string(),
-            0x09 => "Tab".to_string(),
-            0x20 => "空格".to_string(),
-            0x21 => "PageUp".to_string(),
-            0x22 => "PageDown".to_string(),
-            0x23 => "End".to_string(),
-            0x24 => "Home".to_string(),
-            0x2D => "Insert".to_string(),
-            0x2E => "Delete".to_string(),
-            other => format!("0x{other:02X}"),
-        }
+        v2_core::config::HotkeyConfig::spec_display(code as i32, mods as i32, is_mouse)
     }
 }
 

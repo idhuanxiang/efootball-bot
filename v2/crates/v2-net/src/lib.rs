@@ -65,8 +65,3 @@ pub use socket_map::{
 };
 pub use store::{migrate_targets, ProbeTarget, TargetKind, TargetStore, STORE_VERSION};
 
-/// crate 版本（与 `Cargo.toml` 一致）。
-#[must_use]
-pub fn version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
-}

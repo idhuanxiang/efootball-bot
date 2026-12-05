@@ -62,18 +62,7 @@ impl PadSharedMapping {
         Self::from_handle(handle, name)
     }
 
-    /// 只打开已存在的映射（代理侧 / 诊断工具用；不存在时报错，不新建）。
-    ///
-    /// # Errors
-    /// 映射不存在或视图映射失败时返回 Win32 错误。
-    pub fn open_existing(name: &str) -> io::Result<Self> {
-        let n = wide(name);
-        let handle = unsafe { OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(n.as_ptr())) }
-            .map_err(|e| io::Error::other(format!("OpenFileMappingW({name}) 失败: {e}")))?;
-        Self::from_handle(handle, name)
-    }
-
-    fn from_handle(handle: HANDLE, name: &str) -> io::Result<Self> {
+fn from_handle(handle: HANDLE, name: &str) -> io::Result<Self> {
         let view = unsafe { MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, STRUCT_SIZE) };
         if view.Value.is_null() {
             unsafe {
@@ -103,11 +92,6 @@ impl PadSharedMapping {
         PadWriter::new(buf).expect("PadSharedMapping 视图长度恒为 104")
     }
 
-    /// 读侧视图：读无撕裂快照（诊断 / 自检用）。
-    pub fn reader(&self) -> PadReader<'_> {
-        let buf = unsafe { std::slice::from_raw_parts(self.base, STRUCT_SIZE) };
-        PadReader::new(buf).expect("PadSharedMapping 视图长度恒为 104")
-    }
 }
 
 impl Drop for PadSharedMapping {

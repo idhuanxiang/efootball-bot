@@ -30,11 +30,6 @@ pub fn hide_console_window(cmd: &mut std::process::Command) {
     }
 }
 
-#[must_use]
-pub fn placeholder() -> &'static str {
-    "v2-core placeholder"
-}
-
 /// 解码一份 JSON 文本字节：处理 Windows 记事本默认写出的 BOM（C5）。
 /// - UTF-8 BOM（EF BB BF）：去掉；
 /// - UTF-16 LE/BE BOM（FF FE / FE FF）：转码为 UTF-8 后解析；
