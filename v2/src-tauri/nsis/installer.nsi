@@ -40,8 +40,7 @@ ${StrLoc}
 ; rather than with the other defines below because the installer hooks are
 ; included on the next line and a hook can only use what is already defined,
 ; and pointing at a file kept next to the config is what a hook needs it for:
-;   !define MUI_UNICON "${TAURIDIR}
-sis\uninstall.ico"
+;   !define MUI_UNICON "${TAURIDIR}\nsis\uninstall.ico"
 {{#if tauri_dir}}
 !define TAURIDIR "{{tauri_dir}}"
 {{/if}}
