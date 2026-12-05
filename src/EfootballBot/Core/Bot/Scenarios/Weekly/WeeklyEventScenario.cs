@@ -5,6 +5,7 @@ using EfootballBot.Core.Input;
 using EfootballBot.Core.Vision;
 using EfootballBot.Core.Bot.Match;
 using EfootballBot.Core.Bot.Scenarios.AiLadder;
+using System.Text;
 
 // ===========================================================================
 // 架构锁 · 模块层 Core/Bot/Scenarios（v7.2）
@@ -243,8 +244,11 @@ public sealed partial class WeeklyEventScenario : IScenario
             _engine.ReportMaxLevel("比赛中满级提示");
         }
         string screenName = wk != WkScreen.None ? $"周活动.{wk}" : MatchScreenNames.Describe(ml);
-        if (screenName == _lastScreenName) _streak++;
-        else { _streak = 0; _lastScreenName = screenName; }
+        // 同名界面但内容变了（结算多页链/活动卡片翻页）也要重置：旧实现只比界面名，
+        // 多页结算全叫「确认/下一步页」，streak 会一直累加到 B 逃生阈值，把进度按回去。
+        string visual = VisualSignature(obs.Ocr);
+        if (screenName == _lastScreenName && visual == _lastStreakVisual) _streak++;
+        else { _streak = 0; _lastScreenName = screenName; _lastStreakVisual = visual; }
         // 同一界面连续两轮才记（与我的联赛同规则）：比赛中 InMatch/HasConfirm 一秒一翻时
         // 逐次记录只会把日志刷成两行循环。
         if (_streak >= 1 && _lastLoggedScreenName != screenName)
@@ -256,8 +260,10 @@ public sealed partial class WeeklyEventScenario : IScenario
         int? weeklyWait = await HandleWeeklyAsync(wk, ml, obs, ct);
         if (weeklyWait is not null) return weeklyWait.Value;
         // wk==None 且阶段已交回共享流程：走共用决策（比赛中/终场/弹窗/逃生）
-        var action = MatchBrain.Decide(ml, obs.Ocr, _streak, matchContext, obs.Frame);
+        var action = MatchBrain.Decide(ml, obs.Ocr, _streak, matchContext, obs.Frame,
+            postMatchChain: _matchSession.NeedsMenuBeforeRestart);
         MatchShared.DecisionSnapshot(_log, "周活动", ml, _streak, action, obs.Ocr);
+        NoteSettlementStuck(ml, action, obs.Ocr, now);
         // 标题画面宽限（共享实现，含赛后弹窗链 90s 档）：比赛上下文中的「eFootball™+X」帧
         // 多为加载画面；赛后品牌过场会连续 30s+（实机 2026-10-12：全场结束后 33s 处按 X
         // 打断了弹窗链）。真实标题画面停留超宽限期后照常按 X。
@@ -270,6 +276,57 @@ public sealed partial class WeeklyEventScenario : IScenario
             return 2000;
         }
         return await MatchActionExecutor.ExecuteAsync(_engine, _matchPlay, action, obs, _log, "周活动", ct);
+    }
+
+    /// <summary>OCR 内容签名（词 + 归一化坐标）：判断「这一屏到底变没变」。
+    /// 不扫像素——4K 帧的像素哈希每轮要扫 3.7MB，而 OCR 词只有几十个，足够区分结算各页/卡片翻页。</summary>
+    private static string VisualSignature(OcrResult ocr)
+    {
+        if (ocr.Words.Count == 0) return "";
+        var sb = new StringBuilder(ocr.Words.Count * 12);
+        foreach (var w in ocr.Words)
+        {
+            sb.Append(w.NormText).Append('@')
+              .Append((int)Math.Round(w.CenterX * 1000)).Append(',')
+              .Append((int)Math.Round(w.CenterY * 1000)).Append(';');
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// 结算页「按了 A 但画面不动」的看门狗：同一屏 OCR 内容连续 30 秒不变、且本轮仍在按 A
+    /// 推进时，明确报一次错。此前这种情况日志只有一串「手柄 A：右下角下一步」，用户只看到
+    /// 卡住，分不清是游戏卡死还是助手没动作（2026-12-05 用户反馈包）。
+    /// 过场动画/可跳过横幅不参与（时间条要等它走完，空按是正常行为）；只报警不换招——
+    /// 结算页上 B 只会退回上一页，换招反而死循环。
+    /// </summary>
+    private void NoteSettlementStuck(MatchScreen ml, MatchAction action, OcrResult ocr, DateTime now)
+    {
+        string sig = VisualSignature(ocr);
+        bool confirmPage = ml is MatchScreen.FullTime or MatchScreen.HasConfirm;
+        if (!confirmPage || action.Kind != MatchActionKind.PadConfirm || sig.Length == 0 ||
+            MatchBrain.IsReplayCutscene(ocr) || MatchBrain.IsSkipOverlay(ocr))
+        {
+            _stuckVisual = sig;
+            _stuckSince = DateTime.MinValue;
+            _stuckWarned = false;
+            return;
+        }
+        if (sig != _stuckVisual)
+        {
+            _stuckVisual = sig;
+            _stuckSince = now;
+            _stuckWarned = false;
+            return;
+        }
+        if (_stuckSince == DateTime.MinValue) { _stuckSince = now; return; }
+        if (_stuckWarned || (now - _stuckSince).TotalSeconds < 30) return;
+        _stuckWarned = true;
+        string msg = $"结算页 {(now - _stuckSince).TotalSeconds:F0} 秒没有推进（OCR 内容未变化，仍在按 A）：" +
+                     "可能游戏画面已卡死，或按键没有进入游戏";
+        _log($"[周活动] {msg}", LogLevel.Warn);
+        _engine.Stats.LastError = msg;
+        _engine.EmitStatsNow();
     }
 
     // ---------------- 菜单侧状态机 ----------------
