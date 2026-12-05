@@ -408,9 +408,9 @@ function Shell() {
       case "按键时序":
         goTools("settings", { settingsTab: "capture" });
         break;
-      // F10：外观行已独立成“外观”组，不再归属画面与性能。
+      // F10：外观行已归到「画面与性能」（主题走顶栏齿轮面板，不再单独占子页签）
       case "外观":
-        goTools("settings", { settingsTab: "appearance" });
+        goTools("settings", { settingsTab: "capture" });
         break;
       default:
         goTools("settings", { settingsTab: "anti" });
@@ -449,7 +449,9 @@ function Shell() {
             setPage("about");
           }}
         />
-        <main className="min-w-0 flex-1 overflow-y-auto">
+        {/* overflow-x-hidden：content 区只纵向滚。`overflow-y-auto` 会把另一轴的
+            visible 算成 auto，任何一处超宽都会长出整页横向滚动条（设置页长路径踩过）。 */}
+        <main className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto">
         <div style={{ padding: "18px 20px" }}>
           <AnimatePresence mode="wait">
             <motion.div

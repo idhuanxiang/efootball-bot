@@ -168,6 +168,99 @@ pub fn is_elevated() -> bool {
     false
 }
 
+/// 指定进程是否已提权。`None` = 拿不到（pid 为 0、进程已退出，
+/// 或被权限挡住打不开句柄）——调用方必须把它当“未知”，不能当 false。
+///
+/// 用途：判断游戏是不是以管理员启动。游戏提权 + 本程序未提权时，
+/// UIPI 不允许本程序 `SetWindowPos` 移动游戏窗口（停靠必然失败）、
+/// 也不允许结束它的进程（重启游戏必然失败），要在开跑前就提示，
+/// 而不是等会话启动后在日志里报一句。
+#[cfg(target_os = "windows")]
+#[must_use]
+pub fn is_process_elevated(pid: u32) -> Option<bool> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if pid == 0 {
+        return None;
+    }
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut token = HANDLE::default();
+    let opened = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.is_ok();
+    let _ = unsafe { CloseHandle(process) };
+    if !opened {
+        return None;
+    }
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut size: u32 = 0;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut core::ffi::c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut size,
+        )
+    };
+    let _ = unsafe { CloseHandle(token) };
+    ok.ok().map(|_| elevation.TokenIsElevated != 0)
+}
+
+#[cfg(not(target_os = "windows"))]
+#[must_use]
+pub fn is_process_elevated(_pid: u32) -> Option<bool> {
+    None
+}
+
+/// 以管理员身份重启自身（`runas` verb，弹一次 UAC）。
+///
+/// 只负责把新实例拉起来，**不负责退出当前进程**——命令层会延时退出，
+/// 让前端先收到返回值（否则前端等一个永远不会结算的 Promise）。
+/// 不带额外参数：新实例是完整 GUI，不继承 `--pad-config` 之类的任务模式。
+///
+/// 用户点“否”返回明确 Err（UAC 取消不是成功）。
+#[cfg(target_os = "windows")]
+pub fn relaunch_elevated() -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let exe = std::env::current_exe().map_err(|e| format!("取当前程序路径失败：{e}"))?;
+    let file: Vec<u16> = exe
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let verb: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        nShow: SW_SHOWNORMAL.0 as i32,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut info) }.map_err(|e| {
+        // ERROR_CANCELLED (1229) 经 HRESULT_FROM_WIN32 包成 0x800704C7。
+        let code = e.code().0;
+        if code == -2147023673 {
+            "已取消提权（UAC 被拒绝）".to_string()
+        } else {
+            format!("提权重启失败（0x{:08X}）", code as u32)
+        }
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn relaunch_elevated() -> Result<(), String> {
+    Err("提权重启仅支持 Windows".to_string())
+}
+
 /// 等游戏窗口出现且客户区 >100×100（C# `WaitForGameWindowAsync` 同款）。
 /// `find` 由调用方传入（宿主侧的 `find_game_window`），便于单测注入假窗口。
 /// 返回 `(hwnd, 标题)`；超时返回 `None`。

@@ -3288,6 +3288,8 @@ struct WindowsTickState {
     stale: Arc<Mutex<StaleTracker>>,
     /// 上次尝试重建捕获器的时刻（节流：失败后 5s 内不重复尝试，避免每拍重建）。
     last_rebuild_attempt: Option<Instant>,
+    /// 上次提示「重建时找不到游戏窗口」的时刻（每 60s 一条，不刷屏）。
+    last_hwnd_gone: Option<Instant>,
     parker: Option<parker::Parker>,
     /// G-虚拟显示器：本次会话的停靠目标（重停靠时沿用；默认屏外）。
     park_target: parker::ParkTarget,
@@ -3810,6 +3812,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         capturer: tapping,
         stale,
         last_rebuild_attempt: None,
+        last_hwnd_gone: None,
         parker,
         park_target,
         virtual_parked,
@@ -4075,6 +4078,7 @@ fn do_restart_game(
             tick.capturer = frame_ring::TappingCapturer::new(c, Arc::clone(&tick.ring));
             tick.stale = tick.capturer.stale();
             tick.last_rebuild_attempt = None;
+            tick.last_hwnd_gone = None;
             tick.hwnd = new_hwnd;
         }
         Err(e) => {
@@ -4434,22 +4438,56 @@ fn worker_loop_windows_tick(
             // GDI 兜底同样如此——旧版两处都调默认目录版，AppData 兜底后
             // 偏好文件会在两处目录各写一份、互相看不见。
             let data_dir = tick.data_dir.clone();
-            let rebuilt = {
-                let guard = lock(engine);
-                match guard.as_ref() {
-                    Some(e) => e.open_capturer_with_data_dir(tick.hwnd, &data_dir),
-                    None => break StopReason::EngineStop,
+            // 先按进程重新定位窗口：游戏重启/重开后缓存的 `tick.hwnd` 已失效，
+            // 拿旧句柄重建只会连失败 3 次直接熔断停机（旧版即如此，15s 后停手，
+            // 日志表现为 `GetWindowRect 失败（窗口句柄可能已失效）`×3）。
+            // 找不到窗口时**不算失败**（不烧熔断额度、不刷屏）：游戏可能正在重启，
+            // 本拍照常走引擎逻辑（游戏退出/重启由引擎侧处理），5s 后再试。
+            let rebuilt = match crate::tools::find_game_window() {
+                Some(h) => {
+                    let hwnd = h.0 as isize;
+                    if hwnd != tick.hwnd {
+                        tick.hwnd = hwnd;
+                        tick.last_hwnd_gone = None;
+                        lock(state).push_log(
+                            "info",
+                            "捕获重建：游戏窗口已更换句柄，按新窗口重建捕获器".to_string(),
+                        );
+                    }
+                    let opened = {
+                        let guard = lock(engine);
+                        match guard.as_ref() {
+                            Some(e) => e.open_capturer_with_data_dir(hwnd, &data_dir),
+                            None => break StopReason::EngineStop,
+                        }
+                    };
+                    Some(match opened {
+                        Ok(c) => Ok(c),
+                        // 回退链：GDI 后端（v2-vision agent 实现；失败时原样返回 Err）。
+                        Err(_) => v2_vision::open_capturer_with_data_dir("gdi", hwnd, data_dir),
+                    })
                 }
-            };
-            let rebuilt = match rebuilt {
-                Ok(c) => Ok(c),
-                Err(_) => {
-                    // 回退链：GDI 后端（v2-vision agent 实现；失败时原样返回 Err）。
-                    v2_vision::open_capturer_with_data_dir("gdi", tick.hwnd, data_dir)
+                None => {
+                    // 60s 一次提示（每 5s 一条会刷屏），继续等窗口回来。
+                    if tick
+                        .last_hwnd_gone
+                        .map(|t| now.duration_since(t) >= Duration::from_secs(60))
+                        .unwrap_or(true)
+                    {
+                        tick.last_hwnd_gone = Some(now);
+                        lock(state).push_log(
+                            "warn",
+                            "捕获重建：未找到游戏窗口（游戏可能正在重启），本次不重建，继续等待窗口"
+                                .to_string(),
+                        );
+                    }
+                    // 不重建也不判失败：本拍照常走引擎逻辑，游戏真的退出时由引擎
+                    // 侧的错误处理接管（请求重启/熔断），不会把这里等成死循环。
+                    None
                 }
             };
             let outcome = match rebuilt {
-                Ok(c) => {
+                Some(Ok(c)) => {
                     tick.capturer = frame_ring::TappingCapturer::new(c, Arc::clone(&tick.ring));
                     tick.stale = tick.capturer.stale();
                     tick.stale
@@ -4457,13 +4495,14 @@ fn worker_loop_windows_tick(
                         .map(|mut s| s.note_rebuild(true, now))
                         .unwrap_or(frame_ring::RebuildOutcome::Ok)
                 }
-                Err(e) => {
+                Some(Err(e)) => {
                     lock(state).push_log("warn", format!("捕获重建失败：{e}"));
                     tick.stale
                         .lock()
                         .map(|mut s| s.note_rebuild(false, now))
                         .unwrap_or(frame_ring::RebuildOutcome::Ok)
                 }
+                None => frame_ring::RebuildOutcome::Ok,
             };
             if let frame_ring::RebuildOutcome::Fuse(reason) = outcome {
                 lock(state).note_error(reason.to_string());

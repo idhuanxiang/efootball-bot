@@ -3,6 +3,7 @@
 mod audio;
 mod bot_host;
 mod delta_patch;
+mod elevation;
 mod fastgithub;
 mod file_log;
 mod frame_ring;
@@ -365,6 +366,9 @@ fn main() {
             tools::manual_sample_start,
             tools::manual_sample_stop,
             tools::list_samples,
+            elevation::get_elevation,
+            elevation::park_preflight,
+            elevation::relaunch_elevated,
         ])
         .run(tauri::generate_context!());
     if let Err(e) = result {

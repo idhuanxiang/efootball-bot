@@ -1038,3 +1038,38 @@ export async function listSamples(
     limit: opts.limit ?? null,
   });
 }
+
+// ---- 权限自检与提权重启（后台停靠 / ViGEm 需要管理员） ----
+
+/** 本程序与游戏进程的提权状态。 */
+export interface ElevationInfo {
+  /** 本程序是否以管理员运行。 */
+  elevated: boolean;
+  /** 是否找到游戏窗口（找不到时 game_elevated 恒为 null）。 */
+  game_running: boolean;
+  /** 游戏是否提权：null = 未知（进程已退出或句柄打不开）。 */
+  game_elevated: boolean | null;
+}
+
+export async function getElevation(): Promise<ElevationInfo> {
+  return call<ElevationInfo>("get_elevation");
+}
+
+/** 开始挂机前的停靠预检（blocked = 开了停靠但移不动窗口）。 */
+export interface ParkPreflight {
+  park_enabled: boolean;
+  elevated: boolean;
+  game_running: boolean;
+  game_elevated: boolean | null;
+  blocked: boolean;
+  reason: string;
+}
+
+export async function parkPreflight(): Promise<ParkPreflight> {
+  return call<ParkPreflight>("park_preflight");
+}
+
+/** 以管理员身份重启本程序（弹一次 UAC；成功后本进程约 1.2 秒后退出）。 */
+export async function relaunchElevated(): Promise<void> {
+  await call<null>("relaunch_elevated");
+}

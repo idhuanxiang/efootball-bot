@@ -34,6 +34,7 @@ import { MODE_OPTIONS, WeekChart, formatDur } from "../components/WeekChart";
 import type { ModeId } from "../components/WeekChart";
 import { formatLastAction } from "../actionLabels";
 import { ModuleIcon } from "../components/ModuleIcon";
+import { useParkGate } from "../components/ParkGate";
 
 function finiteNum(v: unknown): number {
   return typeof v === "number" && Number.isFinite(v) ? v : 0;
@@ -166,6 +167,9 @@ export default function HomePage({
   // 并入共享态。
   const { status: bot, error: botError, updateStatus, transition, markTransition } =
     useBotStatus();
+  // 开跑前的停靠预检（与挂机页同款）：开了后台停靠但移不动高权限游戏
+  // 窗口时先弹对话框，不等到日志里报「停靠失败（继续前台挂机）」。
+  const parkGate = useParkGate();
   const [ready, setReady] = useState<Readiness | null>(null);
   const [readyError, setReadyError] = useState<string | null>(null);
   const [readyBusy, setReadyBusy] = useState(false);
@@ -318,6 +322,7 @@ export default function HomePage({
 
   const onContinue = async () => {
     // 原版 BtnHomeContinue_Click：无上次记录时默认我的联赛，且按钮始终可用。
+    if (!(await parkGate.guard())) return;
     const target = stats?.last_mode ?? "intl";
     const targetName =
       modules.find((m) => m.id === target)?.display_name ?? "我的联赛";
@@ -839,6 +844,7 @@ export default function HomePage({
             )}
           </Card>
       </div>
+      {parkGate.dialog}
     </PageContainer>
   );
 }

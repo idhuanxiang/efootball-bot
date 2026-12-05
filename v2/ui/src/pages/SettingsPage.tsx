@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import {
   friendlyInvokeError,
   getConfig,
+  getElevation,
   listLogFiles,
   manualSampleStart,
   manualSampleStop,
@@ -23,7 +24,6 @@ import { useMotion } from "../motion";
 import type { MotionMode } from "../motion";
 import { LanPanel } from "../components/LanPanel";
 import {
-  AccentButton,
   Card,
   Checkbox,
   GhostButton,
@@ -34,7 +34,8 @@ import {
   SettingRow,
   Toggle,
 } from "../components/ui";
-import { MotionGate, ThemePicker } from "../components/ThemeControls";
+import { MotionGate } from "../components/ThemeControls";
+import { ElevationHint } from "../components/ParkGate";
 
 /**
  * 设置页。搜索行为参考 C# MainWindow.SettingsSearch.cs：
@@ -235,8 +236,7 @@ export type SettingsTabId =
   | "pace"
   | "capture"
   | "pad"
-  | "log"
-  | "appearance";
+  | "log";
 
 /** 行 → 所属子页签（B2 全局搜索命中后“前往「X」”用；无页签的行不跳转）。 */
 const ROW_TAB: Record<string, SettingsTabId> = {
@@ -255,10 +255,6 @@ const ROW_TAB: Record<string, SettingsTabId> = {
   "ocr-perf": "capture",
   "preview-interval": "capture",
   motion: "capture",
-  "appearance-world": "appearance",
-  "appearance-backdrop": "appearance",
-  "appearance-glass-tint": "appearance",
-  theme: "appearance",
   "pad-backend": "pad",
   "pad-takeover": "pad",
   "auto-close": "log",
@@ -277,7 +273,6 @@ const TAB_NAMES: Record<SettingsTabId, string> = {
   capture: "画面与性能",
   pad: "手柄与输入",
   log: "挂机与日志",
-  appearance: "外观",
 };
 
 interface RowDef {
@@ -502,10 +497,12 @@ export default function SettingsPage({
   const { theme, setTheme } = useTheme();
   const { mode: motionMode } = useMotion();
   const [draft, setDraft] = useState<AppConfig | null>(null);
+  // 权限自检：未提权时「后台停靠」「ViGEm 手柄」两处要显示提权入口。
+  // 只在挂载时取一次——运行中权限不会变（点了提权重启程序会重启）。
+  const [elevated, setElevated] = useState<boolean | null>(null);
   const [snapshot, setSnapshot] = useState<AppConfig | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saveMsg, setSaveMsg] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
   const [query, setQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [hotkeyText, setHotkeyText] = useState("T");
@@ -571,6 +568,22 @@ export default function SettingsPage({
   useEffect(() => {
     void load();
   }, [load]);
+
+  // 权限自检只取一次：决定「后台停靠 / ViGEm」两处是否显示提权入口。
+  // 取不到（后端报错）就当未知，不显示入口也不吓人。
+  useEffect(() => {
+    let alive = true;
+    void getElevation()
+      .then((e) => {
+        if (alive) setElevated(e.elevated);
+      })
+      .catch(() => {
+        if (alive) setElevated(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (focusSection) setSectionOnly(focusSection);
@@ -651,46 +664,121 @@ export default function SettingsPage({
     return () => window.clearTimeout(t);
   }, [query]);
 
-  const patch = useCallback((fn: (d: AppConfig) => void) => {
-    setDraft((prev) => {
-      if (!prev) return prev;
-      const next = structuredClone(prev);
-      fn(next);
-      return next;
-    });
-  }, []);
+  // 自动保存（对齐 C# 1.2.6）：设置项改完 500ms 即写盘，页面上不再有“保存”
+  // 按钮——原版就是即时保存，多一个按钮反而会让人以为不改按钮就不生效。
+  // 用 ref 拿最新 draft/snapshot，避开防抖窗口里的闭包旧值；保存期间又有改动
+  // 时置 pending、写完补一次，且**不回写 draft**（旧实现保存成功会
+  // `setDraft(toSave)`，会把防抖窗口内的新改动覆盖掉）。
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
+  const themeRef = useRef(theme);
+  themeRef.current = theme;
+  const motionRef = useRef(motionMode);
+  motionRef.current = motionMode;
+  const savingRef = useRef(false);
+  const savePendingRef = useRef(false);
+  const saveTimerRef = useRef<number | null>(null);
 
   const save = useCallback(async (): Promise<boolean> => {
-    if (!draft) return false;
-    setSaving(true);
-    setSaveMsg(null);
+    const current = draftRef.current;
+    if (!current) return false;
+    if (savingRef.current) {
+      savePendingRef.current = true;
+      return true;
+    }
     // 主题与减弱动态是本地状态，保存时同步写入配置（与 C# 回写 PageTransition 镜像同理）。
-    const toSave: AppConfig = structuredClone(draft);
-    toSave.Theme = THEME_ID_TO_NAME[theme];
-    toSave.Appearance = {
-      ...(toSave.Appearance ?? {}),
-      MotionMode: MOTION_ID_TO_MODE[motionMode],
+    const payload: AppConfig = structuredClone(current);
+    payload.Theme = THEME_ID_TO_NAME[themeRef.current];
+    payload.Appearance = {
+      ...(payload.Appearance ?? {}),
+      MotionMode: MOTION_ID_TO_MODE[motionRef.current],
     };
+    if (
+      snapshotRef.current &&
+      JSON.stringify(payload) === JSON.stringify(snapshotRef.current)
+    ) {
+      return true;
+    }
+    savingRef.current = true;
     try {
-      await setConfig(toSave);
-      setDraft(toSave);
-      setSnapshot(structuredClone(toSave));
+      await setConfig(payload);
+      setSnapshot(structuredClone(payload));
+      // 只同步这两个非行内字段（主题/动效来自本地状态），其余字段保持
+      // 用户此刻的编辑，避免保存返回时把刚敲的值冲掉。
+      setDraft((prev) =>
+        prev
+          ? {
+              ...prev,
+              Theme: payload.Theme,
+              Appearance: {
+                ...(prev.Appearance ?? {}),
+                MotionMode: payload.Appearance?.MotionMode,
+              },
+            }
+          : prev,
+      );
       cachedDraft = null;
       cachedSnapshot = null;
-      setSaveMsg("已保存");
+      setSaveMsg(null);
       // Glass：保存后按新外观应用（set_config 成功后后端也切窗口材质）。
       applyAppearance(
-        toSave.Appearance?.World ?? "Glass",
-        toSave.Appearance?.GlassTint ?? 50,
+        payload.Appearance?.World ?? "Glass",
+        payload.Appearance?.GlassTint ?? 50,
       );
       return true;
     } catch (err) {
       setSaveMsg(`保存失败：${friendlyInvokeError(err)}`);
       return false;
     } finally {
-      setSaving(false);
+      savingRef.current = false;
+      if (savePendingRef.current) {
+        savePendingRef.current = false;
+        void save();
+      }
     }
-  }, [draft, theme, motionMode]);
+  }, []);
+
+  const scheduleSave = useCallback(() => {
+    if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = null;
+      void save();
+    }, 500);
+  }, [save]);
+
+  /** 改一项：更新草稿并排一次自动保存。 */
+  const patch = useCallback(
+    (fn: (d: AppConfig) => void) => {
+      setDraft((prev) => {
+        if (!prev) return prev;
+        const next = structuredClone(prev);
+        fn(next);
+        return next;
+      });
+      scheduleSave();
+    },
+    [scheduleSave],
+  );
+
+  // 主题/动效不走 patch，单独监听后再走同一套保存。
+  useEffect(() => {
+    scheduleSave();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [theme, motionMode]);
+
+  // 卸载时把还没落盘的改动立即写掉（防抖 500ms 内切页不丢）。
+  useEffect(() => {
+    return () => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+        void save();
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // T2：LAN 启动前若草稿 dirty，先保存再启动（否则后端读落盘旧值，
   // 刚拨开的开关会被“LAN 监控未启用”打回）。未改动时直接放行。
@@ -852,15 +940,23 @@ export default function SettingsPage({
         keywords: "后台 停靠 移出屏幕 background parking",
         paths: ["BackgroundParking.Enabled"],
         render: (d, p) => (
-          <Toggle
-            label="后台停靠"
-            checked={d.BackgroundParking?.Enabled ?? true}
-            onChange={(v) =>
-              p((c) => {
-                c.BackgroundParking = { ...(c.BackgroundParking ?? {}), Enabled: v };
-              })
-            }
-          />
+          <span className="flex min-w-0 max-w-full flex-col items-end gap-2">
+            <Toggle
+              label="后台停靠"
+              checked={d.BackgroundParking?.Enabled ?? true}
+              onChange={(v) =>
+                p((c) => {
+                  c.BackgroundParking = { ...(c.BackgroundParking ?? {}), Enabled: v };
+                })
+              }
+            />
+            {d.BackgroundParking?.Enabled ?? true ? (
+              <ElevationHint
+                elevated={elevated}
+                text="游戏以管理员身份运行，本程序不是管理员时停靠必然失败，只能前台挂机。"
+              />
+            ) : null}
+          </span>
         ),
       },
       {
@@ -1280,9 +1376,15 @@ export default function SettingsPage({
                 })
               }
             />
+            {(d.Pad?.Backend ?? 1) === 0 ? (
+              <ElevationHint
+                elevated={elevated}
+                text="ViGEmBus 需要管理员权限：普通权限下打开 \\.\ViGEmBus 会被拒绝（0x20000000），虚拟手柄提交不出去。"
+              />
+            ) : null}
             {padStatus ? (
               <span
-                className="max-w-full rounded-lg px-3 py-2 text-left text-xs leading-5"
+                className="max-w-full break-words rounded-lg px-3 py-2 text-left text-xs leading-5"
                 style={{
                   background: "var(--side-left)",
                   color: "var(--text-secondary)",
@@ -1553,7 +1655,7 @@ export default function SettingsPage({
             </label>
           );
           return (
-            <span className="flex max-w-md flex-col items-end gap-2">
+            <span className="flex min-w-0 max-w-full flex-col items-end gap-2">
               <span className="flex flex-wrap items-end gap-2">
                 <label
                   className="flex flex-col gap-1 text-xs"
@@ -1665,11 +1767,11 @@ export default function SettingsPage({
                   {notifyBusy ? "发送中…" : "测试系统通知"}
                 </GhostButton>
                 {notifyMsg ? (
-                  <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                  <span className="min-w-0 max-w-full break-words text-xs" style={{ color: "var(--text-secondary)" }}>
                     {notifyMsg}
                   </span>
                 ) : (
-                  <span className="text-xs" style={{ color: "var(--text-muted)" }}>
+                  <span className="min-w-0 max-w-full break-words text-xs" style={{ color: "var(--text-muted)" }}>
                     用当前输入的草稿值测试，不脏写配置；系统通知按已保存的配置发送
                   </span>
                 )}
@@ -1755,7 +1857,7 @@ export default function SettingsPage({
               {logFolderBusy ? "打开中…" : "打开日志文件夹"}
             </GhostButton>
             {logFolderMsg ? (
-              <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
+              <span className="min-w-0 max-w-full break-words text-xs" style={{ color: "var(--text-secondary)" }}>
                 {logFolderMsg}
               </span>
             ) : null}
@@ -1908,7 +2010,7 @@ export default function SettingsPage({
                 停止手动采样
               </GhostButton>
               {samplingMsg ? (
-                <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                <span className="min-w-0 max-w-full break-words text-xs" style={{ color: "var(--text-secondary)" }}>
                   {samplingMsg}
                 </span>
               ) : null}
@@ -1962,84 +2064,6 @@ export default function SettingsPage({
                   })
                 }
               />
-            </span>
-          </span>
-        ),
-      },
-      // ---- 外观 F19 / A6 ----
-      {
-        id: "appearance-world",
-        section: "外观",
-        title: "视觉世界",
-        desc: "Glass（毛玻璃）或 Fluent（流畅设计）两套视觉世界。",
-        keywords: "外观 世界 glass fluent 视觉",
-        paths: ["Appearance.World"],
-        render: (d, p) => (
-          <Select
-            value={d.Appearance?.World ?? "Glass"}
-            ariaLabel="视觉世界"
-            options={[
-              { value: "Glass", label: "Glass（毛玻璃）" },
-              { value: "Fluent", label: "Fluent" },
-            ]}
-            onChange={(v) =>
-              p((c) => {
-                c.Appearance = { ...(c.Appearance ?? {}), World: v };
-              })
-            }
-          />
-        ),
-      },
-      {
-        id: "appearance-backdrop",
-        section: "外观",
-        title: "窗口材质",
-        desc: "窗口底纹材质：Acrylic（默认）/ Mica / Tabbed / Auto / None。",
-        keywords: "外观 材质 acrylic mica 背景",
-        paths: ["Appearance.Backdrop"],
-        render: (d, p) => (
-          <Select
-            value={d.Appearance?.Backdrop ?? "Acrylic"}
-            ariaLabel="窗口材质"
-            options={["Acrylic", "Mica", "Tabbed", "Auto", "None"].map((v) => ({
-              value: v,
-              label: v,
-            }))}
-            onChange={(v) =>
-              p((c) => {
-                c.Appearance = { ...(c.Appearance ?? {}), Backdrop: v };
-              })
-            }
-          />
-        ),
-      },
-      {
-        id: "appearance-glass-tint",
-        section: "外观",
-        title: "玻璃浓度",
-        desc: "液态玻璃浓度 0–100，越大越不透明。",
-        keywords: "外观 玻璃 浓度 glass tint 透明",
-        paths: ["Appearance.GlassTint"],
-        render: (d, p) => (
-          <span className="flex items-center gap-2">
-            <input
-              type="range"
-              min={0}
-              max={100}
-              value={d.Appearance?.GlassTint ?? 50}
-              aria-label="玻璃浓度"
-              onChange={(e) =>
-                p((c) => {
-                  c.Appearance = {
-                    ...(c.Appearance ?? {}),
-                    GlassTint: Number(e.target.value),
-                  };
-                })
-              }
-              className="w-32"
-            />
-            <span className="text-sm" style={{ color: "var(--text-secondary)" }}>
-              {d.Appearance?.GlassTint ?? 50}
             </span>
           </span>
         ),
@@ -2108,24 +2132,16 @@ export default function SettingsPage({
       hotkeyText, hotkeyInvalid, capturing, captureMsg,
       padStatus, padMsg, padBusy, gameDir,
       notifyMsg, notifyBusy, samplingMsg, samplingBusy, manualSampleBusy,
-      logFolderMsg, logFolderBusy,
+      logFolderMsg, logFolderBusy, elevated,
     ],
   );
 
-  // 外观两行（主题 / 减弱动态）是 M0 本地组件，同样参与搜索过滤。
+  // 页面动效（无障碍项）：主题已由顶栏齿轮面板独占，这里不再重复一份主题选择器。
   const appearanceRows: RowDef[] = useMemo(
     () => [
       {
-        id: "theme",
-        section: "外观",
-        title: "主题",
-        desc: "6 套主题，切换即时生效并立即写入配置 Theme（无需点保存）。",
-        keywords: "主题 颜色 外观 theme 黑曜 霜银 玄夜 翡翠 绯焰 天蓝",
-        render: () => <ThemePicker />,
-      },
-      {
         id: "motion",
-        section: "外观",
+        section: "画面与性能",
         title: "页面动效",
         desc: "三档可选：跟随系统 / 强制开启 / 强制关闭。",
         keywords: "减弱动态 动画 动效 motion 动画开关",
@@ -2229,26 +2245,27 @@ export default function SettingsPage({
           </label>
         </div>
       )}
-      <div className="flex flex-wrap items-center gap-3">
-        <AccentButton onClick={() => void save()} disabled={saving || !draft}>
-          {saving ? "保存中…" : "保存设置"}
-        </AccentButton>
-        {sectionOnly ? (
-          <span className="flex items-center gap-2 text-sm">
-            <span style={{ color: "var(--text-secondary)" }}>
-              仅看「{sectionOnly}」分组
+      {/* 原版没有「保存设置」按钮（即时保存）：这里只留失败提示与
+          「仅看某分组」的返回入口，不再占一整行。 */}
+      {saveMsg || sectionOnly ? (
+        <div className="flex flex-wrap items-center gap-3">
+          {saveMsg ? (
+            <span className="text-sm" style={{ color: "var(--danger)" }}>
+              {saveMsg}
             </span>
-            <GhostButton onClick={() => setSectionOnly(null)}>
-              显示全部
-            </GhostButton>
-          </span>
-        ) : null}
-        {saveMsg && (
-          <span className="text-sm" style={{ color: "var(--text-secondary)" }}>
-            {saveMsg}
-          </span>
-        )}
-      </div>
+          ) : null}
+          {sectionOnly ? (
+            <span className="flex items-center gap-2 text-sm">
+              <span style={{ color: "var(--text-secondary)" }}>
+                仅看「{sectionOnly}」分组
+              </span>
+              <GhostButton onClick={() => setSectionOnly(null)}>
+                显示全部
+              </GhostButton>
+            </span>
+          ) : null}
+        </div>
+      ) : null}
       {loadError && (
         <>
           <p className="text-sm" style={{ color: "var(--danger)" }}>
@@ -2319,7 +2336,7 @@ export default function SettingsPage({
                 ) : null}
                 <div>
                   {sec.rows.map((r) =>
-                    r.id === "theme" || r.id === "motion" ? (
+                    r.id === "motion" ? (
                       <div
                         key={r.id}
                         className="border-b py-3 last:border-b-0"
@@ -2347,23 +2364,6 @@ export default function SettingsPage({
           })
         ))}
 
-      {/* 后端未接入时仍可调主题与减弱动态（M0 本地组件，不依赖后端）。 */}
-      {!draft && loadError && (
-        <Card>
-          <SectionTitle>外观</SectionTitle>
-          <div>
-            <div
-              className="border-b py-3"
-              style={{ borderColor: "var(--border)" }}
-            >
-              <ThemePicker />
-            </div>
-            <div className="py-3">
-              <MotionGate />
-            </div>
-          </div>
-        </Card>
-      )}
     </PageContainer>
   );
 }

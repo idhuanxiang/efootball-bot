@@ -57,14 +57,14 @@ export function PageContainer({
   const { reduced } = useMotion();
   if (reduced) {
     return (
-      <div className="flex flex-col gap-4" style={{ maxWidth }}>
+      <div className="flex min-w-0 flex-col gap-4" style={{ maxWidth }}>
         {children}
       </div>
     );
   }
   return (
     <motion.div
-      className="flex flex-col gap-4"
+      className="flex min-w-0 flex-col gap-4"
       style={{ maxWidth }}
       variants={{
         hidden: {},
@@ -92,7 +92,7 @@ export function Card({
     return (
       <section
         style={{ ...cardStyle(), ...style }}
-        className={`card p-5 ${className}`}
+        className={`card min-w-0 p-5 ${className}`}
       >
         {children}
       </section>
@@ -101,7 +101,7 @@ export function Card({
   return (
     <motion.section
       style={{ ...cardStyle(), ...style }}
-      className={`card p-5 ${className}`}
+      className={`card min-w-0 p-5 ${className}`}
       variants={{
         hidden: { opacity: 0, y: 8 },
         visible: {
@@ -372,11 +372,15 @@ export function SettingRow({
   warn?: string;
   children: ReactNode;
 }) {
+  // items-start：右列出现多行状态框时，垂直居中会让控件"飘"在标题下方
+  // 看起来错位（单行 Toggle 与标题差 2px，肉眼不可见）。
   return (
-    <div className="flex items-center justify-between gap-4 border-b py-3 last:border-b-0"
+    <div className="flex items-start justify-between gap-4 border-b py-3 last:border-b-0"
       style={{ borderColor: "var(--border)" }}
     >
-      <div className="min-w-0">
+      {/* 左列吃剩余空间（flex-1 + min-w-0）：右侧出现多行状态框/长路径时，
+          旧版没有 flex-1，长内容会把左列标题挤成竖排单字、整行撑出卡片。 */}
+      <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
           <span>{title}</span>
           {badge ? (
@@ -393,17 +397,21 @@ export function SettingRow({
           ) : null}
         </div>
         {desc ? (
-          <div className="mt-0.5 text-xs" style={{ color: "var(--text-secondary)" }}>
+          <div className="mt-0.5 break-words text-xs" style={{ color: "var(--text-secondary)" }}>
             {desc}
           </div>
         ) : null}
         {warn ? (
-          <div className="mt-0.5 text-xs" style={{ color: "var(--warn)" }}>
+          <div className="mt-0.5 break-words text-xs" style={{ color: "var(--warn)" }}>
             {warn}
           </div>
         ) : null}
       </div>
-      <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">{children}</div>
+      {/* 右列可收缩（min-w-0）+ 换行（flex-wrap）+ 不超出行宽（max-w-full）：
+          长路径/长状态在框内折行，而不是把卡片顶宽、出现横向滚动条。 */}
+      <div className="flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2">
+        {children}
+      </div>
     </div>
   );
 }

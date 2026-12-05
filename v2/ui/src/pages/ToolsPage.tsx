@@ -42,8 +42,7 @@ export type SettingsTab =
   | "pace"
   | "capture"
   | "pad"
-  | "log"
-  | "appearance";
+  | "log";
 export type UpdateTab = "auto" | "log";
 export type GithubTab = "accel" | "speed";
 export type FeedbackTab = "diag" | "issues";
@@ -230,11 +229,6 @@ const SETTINGS_TABS: {
       "show-runtime-log",
     ],
   },
-  {
-    id: "appearance",
-    name: "外观",
-    onlySections: ["外观"],
-  },
 ];
 
 /**
@@ -280,7 +274,6 @@ const SETTINGS_CARD_META: Record<
     启动与结束: { title: "结束行为" },
     日志与预览: { title: "日志" },
   },
-  appearance: {},
 };
 
 /** 开发者 > 单步排障（试走一步）：挂机暂停时点一下，只对当前画面做一拍「观察 + 决策」。 */

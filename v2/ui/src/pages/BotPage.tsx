@@ -27,6 +27,7 @@ import {
   Toggle,
 } from "../components/ui";
 import { TextInputModal } from "../components/Modal";
+import { useParkGate } from "../components/ParkGate";
 import { formatLastAction } from "../actionLabels";
 import { ModuleIcon } from "../components/ModuleIcon";
 import { PreMatch } from "../components/PreMatch";
@@ -409,6 +410,9 @@ export default function BotPage({
   // 状态来自共享 BotStatusProvider（全应用唯一的 1s 轮询），本页
   // 不再自己轮询 bot_status；动作返回的状态经 updateStatus 并入共享态。
   const { status, error: statusError, updateStatus, markTransition } = useBotStatus();
+  // 开跑前的停靠预检：开了后台停靠但移不动高权限游戏窗口时，先弹对话框
+  // 让用户选（提权重启 / 关掉停靠 / 就前台挂着），不再等日志里报一句。
+  const parkGate = useParkGate();
 
   // 独立预览：开关拨动即调后端 preview_start / preview_stop（不只是
   // 本地 state——旧版开关只改本地态，点“开启预览”实际什么都没做）。
@@ -651,6 +655,7 @@ export default function BotPage({
   // 会被静默丢掉；保存失败则不启动（saveConfigNow 已显示错误并重读磁盘）。
   const doStart = async () => {
     if (!selectedModule) return;
+    if (!(await parkGate.guard())) return;
     if (
       config &&
       savedRef.current !== null &&
@@ -1405,6 +1410,7 @@ export default function BotPage({
           onClose={() => setShowManualStop(false)}
         />
       ) : null}
+      {parkGate.dialog}
     </PageContainer>
   );
 }
