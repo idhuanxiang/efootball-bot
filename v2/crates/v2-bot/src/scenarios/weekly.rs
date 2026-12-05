@@ -31,6 +31,7 @@ use std::collections::HashSet;
 use v2_core::AppConfig;
 
 use crate::home_guide::ReturnToHomeGuide;
+use crate::scenarios::my_league::looks_like_league_home;
 use crate::post_match::PostMatchActivityController;
 use crate::scenarios::{
     classify_menu, count_detect, cx, cy, detect_difficulty_options, find_tile_offset,
@@ -1360,11 +1361,18 @@ impl Scenario for WeeklyScenario {
                 | MenuScreen::HasConfirm
                 | MenuScreen::KeyMatchDialog
         );
+        // 我的联赛残留页：只有真读到联赛主页专有词才算（C# `LooksLikeLeagueHome`
+        // 同款）。LeaguePage 分类本身不可信——点「前往比赛」后的过渡页也会被
+        // 共享分类兜底成 LeaguePage，按分类判会把过渡页误踢回主页。
+        let my_league_residual = ml == MenuScreen::PointsPage
+            || ml == MenuScreen::ItemList
+            || (ml == MenuScreen::LeaguePage && looks_like_league_home(obs));
         if let Some(a) = self.guide.step(
             ml == MenuScreen::MainMenu,
             wk != WkScreen::None,
-            // 其他模块残留页的词证据（联赛站位/物品页、天梯、种马专有词）。
-            ml == MenuScreen::LeagueSquadPage
+            // 其他模块残留页的证据（联赛主页/站位/物品页、天梯、种马专有词）。
+            my_league_residual
+                || ml == MenuScreen::LeagueSquadPage
                 || obs.contains_joined("整体实力")
                 || obs.contains_joined("我的联赛物品")
                 || obs.contains_joined("种马")

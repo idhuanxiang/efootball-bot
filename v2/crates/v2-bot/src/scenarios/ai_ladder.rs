@@ -27,6 +27,7 @@
 use v2_core::AppConfig;
 
 use crate::home_guide::ReturnToHomeGuide;
+use crate::scenarios::my_league::looks_like_league_home;
 use crate::post_match::PostMatchActivityController;
 use crate::scenarios::{
     classify_menu, cx, cy, has_ok_button, norm, word_contains, MenuScreen, Seq,
@@ -532,6 +533,11 @@ impl Scenario for AiLadderScenario {
             ml == MenuScreen::MainMenu,
             al != AlScreen::None,
             wk_home_words
+                // 我的联赛残留页：LeaguePage 必须带联赛主页专有词（天梯的
+                // 「对阵AI类别」页也含「前往比赛」，按分类认会当成自家页面）。
+                || (ml == MenuScreen::LeaguePage && looks_like_league_home(obs))
+                || ml == MenuScreen::PointsPage
+                || ml == MenuScreen::ItemList
                 || ml == MenuScreen::LeagueSquadPage
                 || obs.contains_joined("整体实力")
                 || obs.contains_joined("我的联赛物品")

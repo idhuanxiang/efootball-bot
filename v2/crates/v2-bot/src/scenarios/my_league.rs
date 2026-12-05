@@ -203,6 +203,28 @@ pub fn looks_like_league_home(obs: &Observation) -> bool {
 /// 远比多打一场普通比赛严重，所以任何一项关键比赛证据都否决跳过：
 /// ① 上一场关键比赛弹窗/主页预告置位的 `next_match_is_key`；
 /// ② 当前帧 OCR 出现「关键比赛」/「重要比赛」。
+/// 当前画面是不是周活动（活动板块）的页面——只用于识别「别家残留页」。
+///
+/// 两个判据取并集：周活动自己的分类认得出，或出现只有活动页才有的两组词
+/// （顶部「对阵AI/对阵玩家」页签 + 活动卡名）。真正的主菜单与我的联赛主页
+/// 都不会同时出现这两组词，所以不会把自家页面错踢回主页。
+///
+/// 为什么必须单独判：共享分类里「前往比赛」既属于我的联赛主页，也属于周活动
+/// 主页与天梯类别页。用户实机在周活动页切到我的联赛时，画面被判成
+/// `LeaguePage`——引导把它当「本模块页」直接放行，于是永远不去 B 退回。
+#[must_use]
+pub fn is_weekly_residual(obs: &Observation) -> bool {
+    if crate::scenarios::weekly::classify_weekly(obs) != crate::scenarios::weekly::WkScreen::None {
+        return true;
+    }
+    (obs.contains_joined("对阵AI") || obs.contains_joined("对阵玩家"))
+        && (obs.contains_joined("Team Effort")
+            || obs.contains_joined("阵容挑战")
+            || obs.contains_joined("巡回活动")
+            || obs.contains_joined("结束倒数")
+            || obs.contains_joined("挑战清单"))
+}
+
 #[must_use]
 pub fn is_normal_match_for_skip(next_match_is_key: bool, obs: &Observation) -> bool {
     !next_match_is_key && !obs.contains_joined("关键比赛") && !obs.contains_joined("重要比赛")
@@ -1285,7 +1307,19 @@ impl Scenario for MyLeagueScenario {
     }
 
     fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
-        let screen = classify_menu(obs);
+        let mut screen = classify_menu(obs);
+        // 界面纠正：周活动主页会被 YOLO 误检成 main_menu，与我的联赛主页同归
+        // LeaguePage（两页都带「前往比赛」）。按 MainMenu 放行，主菜单导航会
+        // 朝活动页跑偏；按 LeaguePage 当「本模块页」，启动引导就不 B 退回——
+        // 用户实机「站在周活动页切到我的联赛」永远进不去，就是这条。纠正为
+        // Unknown，交给下面的引导按 B 收敛回主页再走正常导航（C# 同款处理）。
+        let weekly_here = is_weekly_residual(obs);
+        if screen == MenuScreen::MainMenu && weekly_here {
+            self.logs.push(
+                "[我的联赛] 界面纠正：周活动页被误判成主菜单 → 按未知页 B 退回".to_string(),
+            );
+            screen = MenuScreen::Unknown;
+        }
         self.track_unknown(screen, obs);
         // G06：赛后活动任务页优先拦截（与 C# `RunOnce` 开头同位置）。
         if let Some(a) = self
@@ -1306,26 +1340,32 @@ impl Scenario for MyLeagueScenario {
                 | MenuScreen::KeyMatchDialog
                 | MenuScreen::LeagueSquadPage
         );
+        // 本模块页：LeaguePage 必须读到联赛主页专有词才算数——周活动主页、
+        // 天梯「对阵AI类别」页同样含「前往比赛」，只按分类认会把它们当自家
+        // 页面而跳过引导（C# `MyLeagueScenario` 的 leagueHomeWords 同款）。
+        // 半途启动落在真正的联赛主页仍能直接续接（有「比赛记录/赛程表」等）。
+        let league_home_words = obs.contains_joined("比赛记录")
+            || obs.contains_joined("最近5场比赛")
+            || (obs.contains_joined("排名") && obs.contains_joined("赛程表"));
+        let own_page = match screen {
+            MenuScreen::LeaguePage => league_home_words,
+            MenuScreen::LeagueSquadPage
+            | MenuScreen::LeagueInfoPage
+            | MenuScreen::ItemList
+            | MenuScreen::PointsPage
+            | MenuScreen::DifficultyPage => true,
+            _ => false,
+        };
+        // 其他模块残留页的证据：周活动分类/专有词 + 天梯/种马专有词。
+        let other_module = weekly_here
+            || obs.contains_joined("活动列表")
+            || obs.contains_joined("挑战清单")
+            || obs.contains_joined("种马")
+            || obs.contains_joined("天梯");
         if let Some(a) = self.guide.step(
             screen == MenuScreen::MainMenu,
-            matches!(
-                screen,
-                MenuScreen::LeaguePage
-                    | MenuScreen::LeagueSquadPage
-                    | MenuScreen::LeagueInfoPage
-                    | MenuScreen::ItemList
-                    | MenuScreen::PointsPage
-                    | MenuScreen::DifficultyPage
-            ),
-            // 其他模块残留页的词证据（周活动/天梯/种马专有词）。
-            obs.contains_joined("活动列表")
-                || obs.contains_joined("挑战清单")
-                || obs.contains_joined("对阵AI")
-                || obs.contains_joined("对阵玩家")
-                || obs.contains_joined("种马")
-                || obs.contains_joined("天梯")
-                || obs.contains_joined("巡回活动")
-                || obs.contains_joined("阵容挑战"),
+            own_page,
+            other_module,
             screen == MenuScreen::MatchHub,
             shared_flow,
         ) {
@@ -1459,5 +1499,57 @@ impl Scenario for MyLeagueScenario {
             // MatchHub 正常由 `handle_match_hub` 接管，这里只是兜底（保持原节奏）。
             MenuScreen::MatchHub => BotAction::Wait(1500),
         }
+    }
+}
+
+#[cfg(test)]
+mod weekly_residual_tests {
+    use super::is_weekly_residual;
+    use crate::{Observation, Word};
+
+    fn w(text: &str) -> Word {
+        Word {
+            text: text.to_string(),
+            x: 0.1,
+            y: 0.1,
+            w: 0.2,
+            h: 0.05,
+            score: 0.9,
+        }
+    }
+
+    fn obs(texts: &[&str]) -> Observation {
+        Observation {
+            words: texts.iter().map(|t| w(t)).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn weekly_home_is_residual() {
+        // 用户实机：周活动主页（顶部两个页签 + 活动卡名）被判成联赛页，
+        // 必须认成别家残留页才会 B 退。
+        assert!(is_weekly_residual(&obs(&[
+            "对阵AI",
+            "对阵玩家",
+            "Team Effort",
+            "阵容挑战",
+        ])));
+        assert!(is_weekly_residual(&obs(&["对阵AI", "巡回活动"])));
+    }
+
+    #[test]
+    fn league_home_is_not_residual() {
+        // 我的联赛主页：有「前往比赛/排名/赛程表/比赛记录」，绝不能被踢回主页。
+        assert!(!is_weekly_residual(&obs(&[
+            "前往比赛",
+            "排名",
+            "赛程表",
+            "比赛记录",
+            "最近5场比赛"
+        ])));
+        // 只有「前往比赛」的过渡页同理。
+        assert!(!is_weekly_residual(&obs(&["前往比赛"])));
+        assert!(!is_weekly_residual(&obs(&[])));
     }
 }
