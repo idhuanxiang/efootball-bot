@@ -272,7 +272,9 @@ Page custom PageReinstall PageLeaveReinstall
 ; No start menu page anymore (the custom welcome page sets the folder), but
 ; the install/uninstall sections still use MUI_STARTMENU_WRITE_BEGIN/END
 ; and MUI_STARTMENU_GETFOLDER, which need the per-ID defines the page
-; macro used to set. Define them directly (no REGISTRY defines, as before).
+; macro used to set, plus the interface Vars (mui.StartMenuPage.Temp is
+; used by WRITE_BEGIN). Define them directly (no REGISTRY defines, as before).
+!insertmacro MUI_STARTMENUPAGE_INTERFACE
 !define MUI_STARTMENUPAGE_Application_VARIABLE $AppStartMenuFolder
 !if "${STARTMENUFOLDER}" != ""
   !define MUI_STARTMENUPAGE_Application_DEFAULTFOLDER "${STARTMENUFOLDER}"
