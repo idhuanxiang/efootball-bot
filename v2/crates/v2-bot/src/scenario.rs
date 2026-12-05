@@ -103,6 +103,24 @@ pub trait Scenario: Send {
         false
     }
 
+    /// 当前帧是否是本场景的菜单/主页（P1-4：C# `MarkAtMenu` 的 v2 形态）。
+    ///
+    /// 引擎在 `observe_match_session` 里每帧问一次：只有当前场景认领
+    /// “这是我的菜单/主页”，引擎才把 LeaguePage 帧当作“回到菜单”
+    /// （清「须先见菜单」门、可信关场）。默认 `false` = 不认领——不认领
+    /// 时 LeaguePage 帧不清门、不关场（安全默认；MatchHub/MainMenu 是
+    /// 无歧义的菜单页，仍由引擎直接认，不走这个钩子）。
+    ///
+    /// C# 里场景层在自己的主页上调 `MatchPlay.MarkAtMenu()`（AI 天梯：
+    /// 组别主页 `DivisionHome` 与分类选择页 `CategorySelect`）；v2 里
+    /// 天梯场景用自己的 `classify_menu` 认主页，在这里返回 true 即可，
+    /// 不用改引擎的页面分类。注意对方阵容页同样印着“前往比赛”，只凭
+    /// 词路分不清主页与阵容页，所以引擎不再用“含前往比赛/下个赛季”
+    /// 的词路认 LeaguePage 主页。
+    fn is_at_menu(&self, _obs: &Observation) -> bool {
+        false
+    }
+
     /// 一场比赛刚开赛时由引擎回调（会话跟踪器确认开赛后调一次）。
     /// 场景用它复位“本场一次性”状态（如暂停菜单的跳过封锁、跳过倒计时起点）。
     fn on_match_started(&mut self) {}

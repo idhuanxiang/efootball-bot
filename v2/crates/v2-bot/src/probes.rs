@@ -213,33 +213,6 @@ pub fn to_reference(count: usize, w: u32, h: u32) -> i32 {
 // 区域计数（`RegionProbe`，2px 步进）
 // ---------------------------------------------------------------------------
 
-/// 区域内灰色像素计数：R≈G≈B（通道差 <30）且亮度 90~220。
-#[must_use]
-pub fn count_gray(frame: &Frame, x0: f64, x1: f64, y0: f64, y1: f64) -> usize {
-    let Some(v) = BgraView::from_frame(frame) else {
-        return 0;
-    };
-    let (xa, xb, ya, yb) = v.rect(x0, x1, y0, y1);
-    let mut count = 0usize;
-    let mut y = ya;
-    while y < yb {
-        let mut x = xa;
-        while x < xb {
-            let (b, g, r) = v.px(x, y);
-            let (b, g, r) = (i32::from(b), i32::from(g), i32::from(r));
-            let lum = (r + g + b) / 3;
-            let mx = r.max(g).max(b);
-            let mn = r.min(g).min(b);
-            if mx - mn < 30 && (90..=220).contains(&lum) {
-                count += 1;
-            }
-            x += 2;
-        }
-        y += 2;
-    }
-    count
-}
-
 /// 区域内绿色像素计数：G>100 且比 R、B 均高出 40 以上。
 #[must_use]
 pub fn count_green(frame: &Frame, x0: f64, x1: f64, y0: f64, y1: f64) -> usize {

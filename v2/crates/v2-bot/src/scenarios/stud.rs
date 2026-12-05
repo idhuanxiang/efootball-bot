@@ -1467,6 +1467,11 @@ impl Scenario for StudScenario {
         }
     }
 
+    /// 种马打的是我的联赛比赛，回到菜单即我的联赛主页（C# `isHome` 同款词路）。
+    fn is_at_menu(&self, obs: &Observation) -> bool {
+        obs.contains_joined("前往比赛") || obs.contains_joined("下个赛季")
+    }
+
     fn reset(&mut self) {
         let training = self.training;
         *self = Self::new(training);
@@ -1605,5 +1610,38 @@ impl Scenario for StudScenario {
             Phase::TrainSkillBackList => self.train_skill_back_list(screen),
             Phase::TrainStopped => BotAction::Nothing,
         }
+    }
+}
+
+#[cfg(test)]
+mod is_at_menu_tests {
+    use super::StudScenario;
+    use crate::Scenario;
+    use crate::{Observation, Word};
+
+    fn w(text: &str) -> Word {
+        Word {
+            text: text.to_string(),
+            x: 0.1,
+            y: 0.1,
+            w: 0.2,
+            h: 0.05,
+            score: 0.9,
+        }
+    }
+
+    fn obs(texts: &[&str]) -> Observation {
+        Observation {
+            words: texts.iter().map(|t| w(t)).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn is_at_menu_on_league_home_words() {
+        // P1-4：种马打的是我的联赛比赛，菜单即我的联赛主页（C# `isHome` 同款词路）。
+        let s = StudScenario::new(true);
+        assert!(s.is_at_menu(&obs(&["前往比赛"])));
+        assert!(!s.is_at_menu(&obs(&["球员列表", "培训"])));
     }
 }

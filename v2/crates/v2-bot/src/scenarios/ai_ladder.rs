@@ -219,6 +219,24 @@ impl AiLadderScenario {
         }
     }
 
+    /// 是否正停在天梯菜单（组别主页）——P1-4 钩子的天梯侧实现（P1-19 一并落地）。
+    ///
+    /// 只有 [`classify_ai_ladder`] 判出 [`AlScreen::DivisionHome`] 才算菜单；
+    /// 类别选择页、对方阵容页等其它 `LeaguePage` 都不算，引擎不得因此清
+    /// 「须见菜单」门（C# 只在 `DivisionHome` 调 `MarkAtMenu`）。
+    /// 固有方法本体；`impl Scenario` 里同名 trait 方法用
+    /// `Self::is_at_menu(self, obs)` 委托到这里，与其它边信道同款写法。
+    #[must_use]
+    /// 是否在天梯自己的菜单页（C# `MarkAtMenu` 同款：组别主页 **或** 类别选择页
+    /// 都算菜单；只认本模块的正判，不认 `LeaguePage` 兜底——对方阵容页同样
+    /// 印着“前往比赛”，词路分不清主页与阵容页，见 P1-4/P1-19）。
+    pub fn is_at_menu(&self, obs: &Observation) -> bool {
+        matches!(
+            classify_ai_ladder(obs),
+            AlScreen::DivisionHome | AlScreen::CategorySelect
+        )
+    }
+
     /// 是否应停止挂机（达到设定组别/评分，或场次达标）。
     #[must_use]
     pub fn should_stop(&self) -> bool {
@@ -519,6 +537,11 @@ impl Scenario for AiLadderScenario {
         Self::should_stop(self)
     }
 
+    // P1-4/P1-19：天梯菜单认领（只有组别主页算菜单）。
+    fn is_at_menu(&self, obs: &Observation) -> bool {
+        Self::is_at_menu(self, obs)
+    }
+
     fn stop_reason(&self) -> Option<String> {
         Self::stop_reason(self)
     }
@@ -694,5 +717,65 @@ impl Scenario for AiLadderScenario {
             // 场景既不推进也不退出，挂机就卡在这一屏。
             _ => BotAction::Nothing,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 单测（P1-19：is_at_menu 钩子）
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Detect, Word};
+
+    fn w(text: &str, x: f32, y: f32) -> Word {
+        Word {
+            text: text.to_string(),
+            x,
+            y,
+            w: 0.1,
+            h: 0.03,
+            score: 0.9,
+        }
+    }
+
+    fn obs(words: Vec<Word>, detects: Vec<Detect>) -> Observation {
+        Observation {
+            words,
+            detects,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn is_at_menu_on_division_home_and_category_select() {
+        let s = AiLadderScenario::new();
+        // 组别主页：前往比赛 + 组别特征词 → 菜单。
+        let home = obs(
+            vec![
+                w("前往比赛", 0.45, 0.88),
+                w("组别分布", 0.2, 0.20),
+                w("当前积分", 0.2, 0.30),
+            ],
+            vec![],
+        );
+        assert!(s.is_at_menu(&home));
+        // 对方阵容页：前往比赛 + btn_confirm，无组别特征词 → 不是菜单。
+        let lineup = obs(
+            vec![w("前往比赛", 0.45, 0.88), w("对方阵容", 0.4, 0.10)],
+            vec![Detect {
+                c: 2,
+                s: 0.9,
+                x: 0.45,
+                y: 0.88,
+                w: 0.12,
+                h: 0.05,
+            }],
+        );
+        assert!(!s.is_at_menu(&lineup));
+        // 类别选择页 → 也是菜单（C# `MarkAtMenu` 对组别主页与类别页都调）。
+        let category = obs(vec![w("对阵AI类别", 0.3, 0.4)], vec![]);
+        assert!(s.is_at_menu(&category));
     }
 }

@@ -148,12 +148,6 @@ pub fn cy(w: &Word) -> f32 {
     w.y + w.h / 2.0
 }
 
-/// 检测框中心 x（归一化；`Detect` 的 x/y 是左上角）。
-#[must_use]
-pub fn dcx(d: &Detect) -> f32 {
-    d.x + d.w / 2.0
-}
-
 /// 检测框中心 y（归一化；`Detect` 的 x/y 是左上角）。
 #[must_use]
 pub fn dcy(d: &Detect) -> f32 {
@@ -427,7 +421,14 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
     if count_detect(obs, 5) >= 2 && count_detect(obs, 1) >= 1 {
         return MenuScreen::ItemList;
     }
-    // 通用确认弹窗：确认按钮 + 推进词，或回放类词。
+    // 通用确认弹窗：确认按钮即判（与共享层 `MatchBrain::classify`
+    //（`match_brain.rs:612-632`）同款，不再要求弹窗词），或回放类词。
+    // P1-19：对方阵容页的蓝色推进键（前往比赛/开始比赛/开球）是 YOLO
+    // `btn_confirm`，但文案不是弹窗词，旧判据（按钮 + 弹窗词）漏判成
+    // LeaguePage，天梯 Home 门再把它当组别主页盲归位、原地死循环。
+    // 唯一例外与共享层同款：无弹窗词 + 草地球场 + 比分板 → 赛中画面，
+    // 不判 HasConfirm，照旧往下走（难度选择/游戏设置子判据从略：场景
+    // 在 HasConfirm 上交 MatchBrain，共享层会补全套规则）。
     let popup_words = obs.contains_any(&[
         "取消",
         "关闭",
@@ -437,10 +438,15 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
         "今天的进球",
         "比赛回放",
     ]);
-    if (count_detect(obs, 2) >= 1 && popup_words)
-        || obs.contains_joined("今天的进球")
-        || obs.contains_joined("比赛回放")
-    {
+    if count_detect(obs, 2) >= 1 {
+        let pitch_scoreboard = !popup_words
+            && obs.probes.pitch_like
+            && crate::match_brain::has_scoreboard(obs);
+        if !pitch_scoreboard {
+            return MenuScreen::HasConfirm;
+        }
+    }
+    if obs.contains_joined("今天的进球") || obs.contains_joined("比赛回放") {
         return MenuScreen::HasConfirm;
     }
     // 标题画面：与 MatchBrain::classify 同款门槛（纯 ASCII、1~5 词、含 footbal）。
@@ -541,5 +547,85 @@ impl Seq {
     /// 清空队列（页面变了：排队的键不再属于当前界面，交回决策）。
     pub(crate) fn clear(&mut self) {
         self.q.clear();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 单测（P1-19）
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::probes::ScreenProbes;
+
+    fn w(text: &str, x: f32, y: f32) -> Word {
+        Word {
+            text: text.to_string(),
+            x,
+            y,
+            w: 0.1,
+            h: 0.03,
+            score: 0.9,
+        }
+    }
+
+    fn btn_confirm(x: f32, y: f32) -> Detect {
+        Detect {
+            c: 2,
+            s: 0.9,
+            x,
+            y,
+            w: 0.12,
+            h: 0.05,
+        }
+    }
+
+    fn obs(words: Vec<Word>, detects: Vec<Detect>) -> Observation {
+        Observation {
+            words,
+            detects,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn lineup_like_frame_is_has_confirm_not_league_page() {
+        // P1-19：对方阵容页——一个 btn_confirm + 开赛词（前往比赛），无弹窗词，
+        // 无替补/首发/首发阵容/球场词 → HasConfirm，不再漏判成 LeaguePage。
+        let o = obs(
+            vec![w("前往比赛", 0.45, 0.88), w("对方阵容", 0.4, 0.10)],
+            vec![btn_confirm(0.45, 0.88)],
+        );
+        assert_eq!(classify_menu(&o), MenuScreen::HasConfirm);
+    }
+
+    #[test]
+    fn division_home_like_frame_stays_league_page() {
+        // 组别主页形态：前往比赛词，无 btn_confirm → 仍是 LeaguePage。
+        let o = obs(
+            vec![
+                w("前往比赛", 0.45, 0.88),
+                w("组别分布", 0.2, 0.20),
+                w("当前积分", 0.2, 0.30),
+            ],
+            vec![],
+        );
+        assert_eq!(classify_menu(&o), MenuScreen::LeaguePage);
+    }
+
+    #[test]
+    fn pitch_plus_scoreboard_is_not_has_confirm() {
+        // 共享层同款例外：无弹窗词 + 草地球场 + 左上比分板时钟 → 不判 HasConfirm。
+        let mut o = obs(
+            vec![w("38:28", 0.05, 0.05), w("皇家马德里", 0.10, 0.12)],
+            vec![btn_confirm(0.45, 0.88)],
+        );
+        o.probes = ScreenProbes {
+            pitch_like: true,
+            ..Default::default()
+        };
+        assert_ne!(classify_menu(&o), MenuScreen::HasConfirm);
+        assert_eq!(classify_menu(&o), MenuScreen::InMatch);
     }
 }

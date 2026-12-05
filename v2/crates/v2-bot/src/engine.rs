@@ -38,7 +38,8 @@
 //! # 运行外壳（`run_step` / `observe`）
 //!
 //! 薄壳：捕获一帧（200ms 节拍）→ OCR（按 `ocr_interval_ms` 节流复用
-//! 上次结果）+ YOLO → [`BotEngine::tick`] → [`BotEngine::execute`]。
+//! 上次结果）+ YOLO（P1-14：与 OCR 共用同一节流）→ [`BotEngine::tick`] →
+//! [`BotEngine::execute`]。
 //! Linux 上 [`open_capturer`] 直接报 `Unsupported`，这里把它翻成明确的
 //! [`EngineError::CaptureUnavailable`]，不 panic、不假装工作。
 //! 真机才有的东西（DXGI/WGC 捕获、DML、共享内存跨进程、ViGEmBus 真连接、
@@ -154,6 +155,34 @@ const MATCH_MENU_GATE_MAX_WAIT: Duration = Duration::from_secs(300);
 const MATCH_MENU_CLOSE_MIN_DURATION: Duration = Duration::from_secs(60);
 /// 连续 5 分钟无比赛特征即超时收尾（C# `MatchSessionTracker`：不计场次）。
 const MATCH_NO_FEATURE_TIMEOUT: Duration = Duration::from_secs(300);
+/// OCR 失败时复用上次词块的上限（P1-9）：连续失败 ≤3 次沿用旧词块继续
+/// 决策，第 4 次起返回推理错误，让 G32 的连续错误计数/退避/failure-dump
+/// 接管。3 次 ≈ 2.7s（`ocr_interval_ms` 900ms 档），旧画面不会无限续命。
+const OCR_STALE_MAX_REUSE: u32 = 3;
+
+/// 比赛会话超时收尾的原因（P2-8）：5 分钟无比赛特征时，两种成因的
+/// 事后定位完全不同，必须分开记。判据是本场“见过比赛画面的跨度”
+/// （`match_started_at` → `match_last_in_match_at`）：真比赛不可能
+/// 短于 60s（与 `MATCH_MENU_CLOSE_MIN_DURATION` 同口径）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatchTimeoutCause {
+    /// 开赛后整个窗口再没见过比赛画面（特征跨度 < 60s）：疑似单帧误判
+    /// 开场，或卡在某页不动。
+    Stuck,
+    /// 曾持续见到比赛画面，之后 5 分钟全无：检测丢了（断线/切屏/分类失效）。
+    DetectionLost,
+}
+
+impl MatchTimeoutCause {
+    /// 日志/诊断用的一句话原因。
+    #[must_use]
+    pub const fn describe(&self) -> &'static str {
+        match self {
+            Self::Stuck => "疑似未开赛/卡住",
+            Self::DetectionLost => "检测丢失",
+        }
+    }
+}
 
 /// `poll_side_channels` 的结果：宿主按它记日志/更新状态。
 /// 引擎本身只做状态变迁（停机/切场景/重启回调），日志归宿主，
@@ -243,8 +272,14 @@ pub struct BotEngine {
     last_ocr_at: Option<Instant>,
     /// 上次 OCR 的词块（间隔内复用，避免同帧双跑 OCR）。
     last_words: Vec<Word>,
-    /// 上次 YOLO 检测（每帧新鲜，供采样标注用；G-YOLO.txt）。
+    /// 上次 YOLO 检测（供采样标注用；G-YOLO.txt。P1-14 后检测按
+    /// `ocr_interval_ms` 节流复用，节流拍里是缓存值，不再保证“每帧新鲜”）。
     last_detects: Vec<Detect>,
+    /// 上次 YOLO 检测的时刻（P1-14：与 OCR 共用 `ocr_interval_ms` 节流）。
+    last_detect_at: Option<Instant>,
+    /// 连续 OCR 失败且复用了上次词块的次数（P1-9：到上限即返回错误，
+    /// 不再无限续命；OCR 成功一次即清零）。
+    ocr_stale_failures: u32,
     /// 外部停机信号（bot_host 侧，见 [`BotEngine::set_stop_flag`]）：置位后
     /// `execute` 里的长等待立即中断。`None` = 无外部信号，保持原有行为。
     stop_flag: Option<Arc<AtomicBool>>,
@@ -276,6 +311,11 @@ pub struct BotEngine {
     finished_match: Option<FinishedMatch>,
     /// G-match_id：本进程开赛序号（单调递增，不随 `reset_session` 回绕）。
     match_seq: u32,
+    /// P2-9：本进程累计开赛次数（每次会话跟踪确认开赛恰好 +1；
+    /// `reset_session` 不清零，与 `matches_done` 同口径）。
+    matches_started: i32,
+    /// P2-8：上次比赛会话超时收尾的原因（`None` = 尚未超时收尾过）。
+    match_last_timeout_cause: Option<MatchTimeoutCause>,
     /// 拟人节奏抖动器（G18：对数正态抖动 + 小概率犹豫停顿）。
     pacer: HumanPacer,
     /// 作息调度器（G13：`ScheduleConfig` 的纯逻辑执行点；默认未启用）。
@@ -370,6 +410,8 @@ impl BotEngine {
             last_ocr_at: None,
             last_words: Vec::new(),
             last_detects: Vec::new(),
+            last_detect_at: None,
+            ocr_stale_failures: 0,
             stop_flag: None,
             last_idle_tap_at: None,
             idle_tap_next_interval_ms: 0,
@@ -385,6 +427,8 @@ impl BotEngine {
             match_started_at_wall: None,
             finished_match: None,
             match_seq: 0,
+            matches_started: 0,
+            match_last_timeout_cause: None,
             pacer: HumanPacer::with_system_seed(),
             scheduler,
             title_grace: TitleGrace::new(),
@@ -604,6 +648,7 @@ impl BotEngine {
         self.input_not_responding = false;
         self.stop_note = None;
         self.consecutive_errors = 0;
+        self.ocr_stale_failures = 0;
         self.failure_dump_requested = false;
         self.park_blind_count = 0;
         self.park_last_seen_at = None;
@@ -685,6 +730,19 @@ impl BotEngine {
 
     pub const fn matches_done(&self) -> u32 {
         self.matches_done
+    }
+
+    /// 本进程累计开赛次数（P2-9：每次会话跟踪确认开赛恰好 +1；通知侧
+    /// 据此认“开赛事件”。`reset_session` 不清零，与 `matches_done` 同口径）。
+    #[must_use]
+    pub const fn matches_started(&self) -> i32 {
+        self.matches_started
+    }
+
+    /// 上次比赛会话超时收尾的原因（P2-8；`None` = 尚未超时收尾过）。
+    #[must_use]
+    pub const fn last_match_timeout_cause(&self) -> Option<MatchTimeoutCause> {
+        self.match_last_timeout_cause
     }
 
     /// 其中关键比赛场次。
@@ -984,6 +1042,7 @@ impl BotEngine {
         self.match_last_end_at = None;
         self.current_match_id = None;
         self.match_started_at_wall = None;
+        self.match_last_timeout_cause = None;
     }
 
     /// 当前对局 id（无对局为 `None`；宿主每拍写回 `BotStatus` 与日志默认）。
@@ -1000,14 +1059,19 @@ impl BotEngine {
     /// 每轮观察一次当前界面，维护比赛会话（C# `MatchSessionTracker.Observe`
     /// 的语义，见各分支注释）：首次 InMatch = 开赛，但受「须先见菜单」门
     /// （关场后 5 分钟内没回菜单不开新场）与 90s 重开冷却约束——结算链里的
-    /// 比赛帧不会反复计数；FullTime（权威）/ 回到菜单（可信，需本场已打
-    /// ≥60s 防进球 CG 误判）= 一场结束：记账 + 调当前场景的
-    /// `on_match_ended`；连续 5 分钟无比赛特征 = 超时收尾：只关会话，
-    /// **不计场次**、不调 `on_match_ended`（C# `EndedTrusted=false` 同款）。
+    /// 比赛帧不会反复计数；开赛时记 `matches_started` + 一行开赛日志
+    /// （P2-9，C# `MatchPlay` 的 `[{module}] 比赛开始` 同款；微信动态推送
+    /// 本身仍未移植，由通知侧按 `matches_started` 接线）；FullTime（权威）/
+    /// 回到菜单（可信，需本场已打 ≥60s 防进球 CG 误判）= 一场结束：记账 +
+    /// 调当前场景的 `on_match_ended`；连续 5 分钟无比赛特征 = 超时收尾：
+    /// 只关会话、**不计场次**、不调 `on_match_ended`（C# `EndedTrusted=false`
+    /// 同款），但记下收尾原因 `MatchTimeoutCause`（P2-8：卡住/未开赛 vs
+    /// 检测丢失）。
     ///
-    /// 剩余缺口（见汇报）：未移植 `MatchPlay` 的开赛日志/微信动态推送与
-    /// `MarkAtMenu` 的场景主页回调（天梯组别主页按 `is_home` 计入菜单关场，
-    /// C# 里它传 `isHome:false`）；超时收尾不区分“卡住”与“画面判定丢了”。
+    /// “回到菜单”的 LeaguePage 分支只认当前场景 `is_at_menu` 的认领
+    /// （P1-4，C# `MarkAtMenu` 同款：AI 天梯只在组别主页/分类选择页调）；
+    /// 场景不认领时 LeaguePage 帧不清门、不关场。MatchHub/MainMenu 是
+    /// 无歧义的菜单页，仍由引擎直接认。
     fn observe_match_session(&mut self, page: PageKind, obs: &Observation) {
         let now = Instant::now();
         // G16：TitleGrace 的流程记忆时刻（FullTime → 90s 档；LeaguePage → 3 分钟记忆）。
@@ -1023,10 +1087,14 @@ impl BotEngine {
         {
             self.match_saw_key = true;
         }
-        // 真主页才算“回到菜单”：开场过渡帧的 LeaguePage（无前往比赛）不关场。
-        let is_home = page == PageKind::LeaguePage
-            && (obs.contains_joined("前往比赛") || obs.contains_joined("下个赛季"));
-        let at_menu = matches!(page, PageKind::MatchHub | PageKind::MainMenu) || is_home;
+        // P1-4：LeaguePage 是否算“回到菜单”，只由当前场景的 `is_at_menu`
+        // 认领（C# `MarkAtMenu` 同款）。旧的“含前往比赛/下个赛季即主页”
+        // 词路已撤掉：对方阵容页同样印着“前往比赛”，词路分不清主页与阵容页。
+        let scenario_at_menu = self
+            .active
+            .is_some_and(|i| self.scenarios[i].is_at_menu(obs));
+        let at_menu = matches!(page, PageKind::MatchHub | PageKind::MainMenu)
+            || (page == PageKind::LeaguePage && scenario_at_menu);
         if at_menu {
             self.match_need_menu = false;
         }
@@ -1051,6 +1119,17 @@ impl BotEngine {
                 self.match_seq += 1;
                 self.current_match_id = Some(format_match_id(SystemTime::now(), self.match_seq));
                 self.match_started_at_wall = Some(SystemTime::now());
+                // P2-9：开赛事件——计数恰好 +1（通知侧按它认开赛），并记一行
+                // 开赛日志（C# `MatchPlay` 的 `[{module}] 比赛开始` 同款）。
+                self.matches_started += 1;
+                eprintln!(
+                    "{}",
+                    Self::match_started_line(
+                        self.current_match_id.as_deref().unwrap_or(""),
+                        self.matches_started,
+                        self.active.map(|i| self.scenarios[i].id()).unwrap_or(""),
+                    )
+                );
                 if let Some(i) = self.active {
                     self.scenarios[i].on_match_started();
                 }
@@ -1091,6 +1170,31 @@ impl BotEngine {
         self.current_match_id = None;
         self.match_started_at_wall = None;
         if !trusted {
+            // P2-8：超时收尾分原因——本场“见过比赛画面的跨度”≥60s 且之后
+            // 5 分钟全无 = 检测丢失；跨度 <60s = 开赛后整个窗口再没见过
+            // 比赛画面，疑似单帧误判开场/卡住。只记原因与日志，不计场次
+            // （C# `EndedTrusted=false` 同款）。
+            let seen_span_secs = match (closing_started, self.match_last_in_match_at) {
+                (Some(started), Some(last)) => last
+                    .checked_duration_since(started)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+                _ => 0,
+            };
+            let cause = if seen_span_secs >= MATCH_MENU_CLOSE_MIN_DURATION.as_secs() {
+                MatchTimeoutCause::DetectionLost
+            } else {
+                MatchTimeoutCause::Stuck
+            };
+            self.match_last_timeout_cause = Some(cause);
+            eprintln!(
+                "{}",
+                Self::match_timeout_line(
+                    cause,
+                    closing_id.as_deref().unwrap_or(""),
+                    seen_span_secs,
+                )
+            );
             return;
         }
         if let (Some(id), Some(started_wall), Some(started)) =
@@ -1607,7 +1711,8 @@ impl BotEngine {
     }
 
     /// 对一帧做感知：OCR（按 `ocr_interval_ms` 节流，间隔内复用上次词块）
-    /// + YOLO 检测 + 像素探针，拼成 [`Observation`]。
+    /// + YOLO 检测（P1-14：与 OCR 共用 `ocr_interval_ms` 节流，间隔内复用
+    /// 上次检测）+ 像素探针，拼成 [`Observation`]。
     ///
     /// YOLO 模型缺失时只跑 OCR（检测为空），与 C#「YOLO 缺失不阻塞启动」一致。
     /// G02：OCR 词块先走词典纠错（`Word.score` 在 [0,1] 区间内才按 0.85
@@ -1620,6 +1725,7 @@ impl BotEngine {
     ///
     /// # Errors
     /// - OCR 引擎缺失且无可复用的上次结果时返回 `Inference`；
+    /// - OCR 连续失败超过复用上限（`OCR_STALE_MAX_REUSE` 次）时返回 `Inference`；
     /// - YOLO 已加载但本轮推理失败时返回 `Inference`。
     pub fn observe(
         &mut self,
@@ -1635,6 +1741,8 @@ impl BotEngine {
             match vision.recognize(&frame.as_bgra()) {
                 Ok(words) => {
                     self.last_ocr_at = Some(Instant::now());
+                    // P1-9：OCR 一旦成功，清掉连续失败计数。
+                    self.ocr_stale_failures = 0;
                     // C# `OcrRecognizer.RecognizeAsync` 的 `FilterWindowTitlebar`：
                     // 先剔窗口标题栏装饰词，再剔 RTSS/Afterburner 性能浮层词。
                     // 两步都只过滤 OCR 词块，不裁切图像，YOLO/像素探针坐标不变。
@@ -1648,6 +1756,16 @@ impl BotEngine {
                     if self.last_words.is_empty() {
                         return Err(EngineError::Inference(format!("OCR 推理失败：{e}")));
                     }
+                    // P1-9：陈旧词块只续命有限次——连续失败超过上限即返回
+                    // 错误，让 run_step 的连续错误计数/退避/failure-dump
+                    // 接管，不再拿几分钟前的画面词块继续决策按键。
+                    if self.ocr_stale_failures >= OCR_STALE_MAX_REUSE {
+                        return Err(EngineError::Inference(format!(
+                            "OCR 推理失败（连续 {n} 次失败，复用上限 {OCR_STALE_MAX_REUSE} 次已耗尽）：{e}",
+                            n = self.ocr_stale_failures
+                        )));
+                    }
+                    self.ocr_stale_failures += 1;
                     // OCR 单轮失败不丢整帧：沿用上次词块继续决策。
                     self.last_words.clone()
                 }
@@ -1655,23 +1773,41 @@ impl BotEngine {
         } else {
             self.last_words.clone()
         };
-        let detects = match vision.detect(
-            &frame.as_bgra(),
-            YOLO_DEFAULT_SCORE_THRESH,
-            YOLO_DEFAULT_IOU_THRESH,
-        ) {
-            Ok(detects) => detects,
-            Err(e) => {
-                if vision.yolo.is_none() {
-                    Vec::new()
-                } else {
-                    return Err(EngineError::Inference(format!("YOLO 推理失败：{e}")));
+        // P1-14：YOLO 与 OCR 共用 `ocr_interval_ms` 节流（默认 900ms）：
+        // 间隔内复用上次检测，不再每拍跑一次 ~195ms 的 detect。
+        let detect_interval = self.cfg.timing.ocr_interval_ms.max(0) as u128;
+        let detect_due = match self.last_detect_at {
+            None => true,
+            Some(t) => t.elapsed().as_millis() >= detect_interval,
+        };
+        let detects = if detect_due {
+            match vision.detect(
+                &frame.as_bgra(),
+                YOLO_DEFAULT_SCORE_THRESH,
+                YOLO_DEFAULT_IOU_THRESH,
+            ) {
+                Ok(detects) => {
+                    self.last_detect_at = Some(Instant::now());
+                    detects
+                }
+                Err(e) => {
+                    if vision.yolo.is_none() {
+                        Vec::new()
+                    } else {
+                        return Err(EngineError::Inference(format!("YOLO 推理失败：{e}")));
+                    }
                 }
             }
+        } else {
+            // 节流拍：复用上次检测（`last_detects` 已是这份值，不重写缓存）。
+            self.last_detects.clone()
         };
         // G-YOLO.txt：本帧检测留一份（采样标注用；OCR 词块按节流复用，
-        // 检测每帧新鲜——标注框必须配当前帧）。
-        self.last_detects = detects.clone();
+        // P1-14 后检测同样按 `ocr_interval_ms` 节流复用，节流拍里是缓存值，
+        // 不再保证“每帧新鲜”——标注框与当前帧可能差一拍）。
+        if detect_due {
+            self.last_detects = detects.clone();
+        }
         // G01：像素探针（2px 步进）+ 磁贴焦点格 + 弹窗按钮探针。
         let probes = compute_screen_probes(frame, &words);
         let focused_hub_slot = find_focused_slot(frame);
@@ -1761,6 +1897,26 @@ impl BotEngine {
     /// PerfTrace 总耗时行（纯格式，可单测）。
     fn perf_trace_total_line(total_ms: u128, consecutive_errors: u32) -> String {
         format!("[PerfTrace] run_step 总耗时 {total_ms}ms（连续异常 {consecutive_errors} 次）")
+    }
+
+    /// 开赛日志行（纯格式，可单测）：C# `MatchPlay` 的 `[{module}] 比赛开始` 同款。
+    fn match_started_line(match_id: &str, started_count: i32, scenario: &str) -> String {
+        format!(
+            "[MatchSession] 比赛开始：{match_id}（本进程第 {started_count} 场，场景 {scenario}）"
+        )
+    }
+
+    /// 超时收尾日志行（纯格式，可单测）：原因 + 本场见过比赛画面的跨度，
+    /// 不计场次（C# `EndedTrusted=false` 同款）。
+    fn match_timeout_line(cause: MatchTimeoutCause, match_id: &str, seen_span_secs: u64) -> String {
+        match cause {
+            MatchTimeoutCause::DetectionLost => format!(
+                "[MatchSession] 超时收尾（5分钟无比赛特征）：{match_id} 原因=检测丢失，曾持续见比赛画面约 {seen_span_secs}s 后丢失；不计场次"
+            ),
+            MatchTimeoutCause::Stuck => format!(
+                "[MatchSession] 超时收尾（5分钟无比赛特征）：{match_id} 原因=疑似未开赛/卡住，见比赛画面仅约 {seen_span_secs}s；不计场次"
+            ),
+        }
     }
 
     /// PerfTrace 分段行（纯格式，可单测）：末尾带本次动作——执行段 1516ms
@@ -1879,6 +2035,8 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
+
+    use v2_vision::{Frame, Vision};
 
     /// 只记调用次数与累计时长的 `PadSink`：证明执行段耗时来自动作
     /// 自身的等待，而不是某次 `publish`/`heartbeat` 被拖住。
@@ -2077,6 +2235,320 @@ mod tests {
         assert_eq!(
             seg,
             "[PerfTrace] 捕获 3ms / 感知 229ms / 决策 1ms / 执行 1516ms / 动作 Wait(1500)"
+        );
+    }
+
+    // ---- P1-4：LeaguePage 菜单认领走场景 `is_at_menu` ----
+
+    /// P1-4 测试桩：认领“含前往比赛的帧”为菜单（组别主页形态），其余帧不认领。
+    struct ClaimMenuScenario;
+
+    impl Scenario for ClaimMenuScenario {
+        fn id(&self) -> &'static str {
+            "stub-menu"
+        }
+
+        fn reset(&mut self) {}
+
+        fn step(&mut self, _obs: &Observation, _cfg: &AppConfig) -> BotAction {
+            BotAction::Nothing
+        }
+
+        fn is_at_menu(&self, obs: &Observation) -> bool {
+            obs.contains_joined("前往比赛")
+        }
+    }
+
+    /// P1-4 测试桩：不重写 `is_at_menu`（默认 false，永不认领）。
+    struct PlainScenario;
+
+    impl Scenario for PlainScenario {
+        fn id(&self) -> &'static str {
+            "stub-plain"
+        }
+
+        fn reset(&mut self) {}
+
+        fn step(&mut self, _obs: &Observation, _cfg: &AppConfig) -> BotAction {
+            BotAction::Nothing
+        }
+    }
+
+    /// 含给定词块的观测（P1-4：LeaguePage + 前往比赛 = 组别主页形态）。
+    fn words_obs(texts: &[&str]) -> Observation {
+        let words = texts
+            .iter()
+            .enumerate()
+            .map(|(i, t)| Word {
+                text: (*t).to_string(),
+                x: 0.1 + i as f32 * 0.1,
+                y: 0.1,
+                w: 0.1,
+                h: 0.05,
+                score: 0.9,
+            })
+            .collect();
+        Observation {
+            words,
+            ..Default::default()
+        }
+    }
+
+    /// P1-4：场景认领的 LeaguePage 主页帧清掉「须见菜单」门；不含主页词的
+    /// LeaguePage 帧（钩子不认领）不清门。
+    #[test]
+    fn league_page_clears_menu_gate_only_when_scenario_claims_menu() {
+        let mut engine = test_engine();
+        engine.register(Box::new(ClaimMenuScenario));
+        engine.observe_match_session(PageKind::InMatch, &empty_obs());
+        assert_eq!(engine.matches_started(), 1, "开赛应计一次");
+        engine.observe_match_session(PageKind::FullTime, &empty_obs());
+        assert_eq!(engine.matches_done(), 1);
+        assert!(engine.match_need_menu, "关场后应立起须见菜单门");
+        // 无主页词的 LeaguePage：钩子不认领，门不清。
+        engine.observe_match_session(PageKind::LeaguePage, &empty_obs());
+        assert!(engine.match_need_menu, "无认领的 LeaguePage 不应清门");
+        // 组别主页帧（LeaguePage + 前往比赛）：场景认领，门清掉。
+        engine.observe_match_session(PageKind::LeaguePage, &words_obs(&["前往比赛"]));
+        assert!(!engine.match_need_menu, "场景认领的菜单帧应清掉须见菜单门");
+    }
+
+    /// P1-4：场景不重写 `is_at_menu`（默认 false）时，LeaguePage 帧
+    /// （哪怕印着前往比赛）不清门、不关场，下一场也被门挡住；
+    /// MatchHub 仍是无歧义菜单页，不走钩子也能清门。
+    #[test]
+    fn league_page_without_menu_claim_keeps_menu_gate() {
+        let mut engine = test_engine();
+        engine.register(Box::new(PlainScenario));
+        engine.observe_match_session(PageKind::InMatch, &empty_obs());
+        engine.observe_match_session(PageKind::FullTime, &empty_obs());
+        assert!(engine.match_need_menu);
+        engine.observe_match_session(PageKind::LeaguePage, &words_obs(&["前往比赛"]));
+        assert!(engine.match_need_menu, "无场景认领时 LeaguePage 不应清门");
+        // 90s 重开冷却已过、门仍在：InMatch 不开新场。
+        engine.match_last_end_at = Some(Instant::now() - Duration::from_secs(120));
+        engine.match_need_menu_since = Some(Instant::now());
+        engine.observe_match_session(PageKind::InMatch, &empty_obs());
+        assert_eq!(engine.matches_started(), 1, "门未清时不应开新场");
+        assert!(!engine.match_active());
+        // MatchHub 不走钩子，直接清门。
+        engine.observe_match_session(PageKind::MatchHub, &empty_obs());
+        assert!(!engine.match_need_menu, "MatchHub 应直接清门");
+    }
+
+    // ---- P1-9 / P1-14：observe 的 OCR 复用上限与 YOLO 节流 ----
+
+    /// 只装 YOLO 的 Vision（OCR 引擎为 None，`recognize` 恒失败；用仓库
+    /// 真实 yolo26n.onnx，需 ORT dylib——与 popup_engine 测试同款前置）。
+    /// 每个调用方用独立临时目录，避免并行测试同时复制模型文件互相干扰。
+    fn yolo_only_vision() -> Vision {
+        static DIR_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = DIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let home = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_default();
+        let dylib = home.join(".cache/ort-1.31.0-linux-x64/lib/libonnxruntime.so");
+        assert!(
+            dylib.exists(),
+            "找不到 ORT 动态库：请设置 ORT_DYLIB_PATH 或放到 {dylib:?}"
+        );
+        std::env::set_var("ORT_DYLIB_PATH", &dylib);
+        let dir = std::env::temp_dir().join(format!("v2-bot-yolo-only-models-{n}"));
+        let yolo_dir = dir.join("yolo");
+        std::fs::create_dir_all(&yolo_dir).expect("建临时模型目录");
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let model = repo.join("src/EfootballBot/models/yolo/yolo26n.onnx");
+        assert!(model.exists(), "仓库 YOLO 模型缺失：{model:?}");
+        std::fs::copy(&model, yolo_dir.join("yolo26n.onnx")).expect("复制 YOLO 模型");
+        Vision::from_models_dir(
+            &dir,
+            v2_vision::Ep::Cpu,
+            v2_vision::VisionOptions::default(),
+        )
+        .expect("YOLO-only Vision 应装配成功")
+    }
+
+    /// 64×64 中灰帧：`mostly_black=false`，探针/焦点格计算便宜。
+    fn gray_frame() -> Frame {
+        Frame {
+            w: 64,
+            h: 64,
+            stride: 64 * 4,
+            bgra: vec![128u8; 64 * 64 * 4],
+            dbg: String::new(),
+        }
+    }
+
+    /// 一份“上次词块”（模拟首次 OCR 成功后的状态）。
+    fn seeded_words() -> Vec<Word> {
+        vec![Word {
+            text: "前往比赛".to_string(),
+            x: 0.4,
+            y: 0.8,
+            w: 0.2,
+            h: 0.05,
+            score: 0.9,
+        }]
+    }
+
+    /// P1-9：OCR 连续失败时，陈旧词块只复用 3 次，第 4 次起 `observe`
+    /// 返回错误（让 run_step 的连续错误计数/退避/failure-dump 接管）；
+    /// 耗尽后继续失败仍返回错误，不再悄悄复用。
+    #[test]
+    fn ocr_failures_reuse_stale_words_only_up_to_cap_then_error() {
+        let mut engine = test_engine();
+        let mut vision = yolo_only_vision();
+        let frame = gray_frame();
+        engine.last_words = seeded_words();
+        for i in 1..=3 {
+            let obs = engine
+                .observe(&frame, &mut vision)
+                .expect("3 次内应复用旧词块");
+            assert_eq!(obs.words.len(), 1);
+            assert_eq!(obs.words[0].text, "前往比赛");
+            assert_eq!(engine.ocr_stale_failures, i, "第 {i} 次失败应计 1 次");
+        }
+        let err = engine
+            .observe(&frame, &mut vision)
+            .expect_err("第 4 次连续失败应返回错误");
+        assert!(
+            matches!(err, EngineError::Inference(_)),
+            "应为 Inference 错误：{err}"
+        );
+        assert!(
+            engine.observe(&frame, &mut vision).is_err(),
+            "耗尽后仍应报错"
+        );
+    }
+
+    /// P1-9：单次偶发 OCR 失败仍复用上次词块一次，不丢整帧。
+    #[test]
+    fn single_ocr_failure_still_reuses_last_words_once() {
+        let mut engine = test_engine();
+        let mut vision = yolo_only_vision();
+        let frame = gray_frame();
+        engine.last_words = seeded_words();
+        let obs = engine
+            .observe(&frame, &mut vision)
+            .expect("单次 OCR 失败应复用上次词块");
+        assert_eq!(obs.words.len(), 1);
+        assert_eq!(obs.words[0].text, "前往比赛");
+        assert_eq!(engine.ocr_stale_failures, 1);
+    }
+
+    /// P1-14：YOLO 与 OCR 共用 `ocr_interval_ms` 节流——首拍跑新鲜检测，
+    /// 间隔内的拍复用缓存（`last_detect_at` 不变），拨过间隔后重跑检测。
+    #[test]
+    fn detect_is_throttled_and_cache_reused_between_detect_ticks() {
+        let mut engine = test_engine();
+        let mut vision = yolo_only_vision();
+        let frame = gray_frame();
+        // OCR 恒失败会干扰节流观察：把 OCR 钉在节流内（复用上次词块，
+        // 不调 recognize、不计失败）。
+        engine.last_words = seeded_words();
+        engine.last_ocr_at = Some(Instant::now());
+        // 第 1 拍：detect 到期，跑新鲜检测。
+        let obs1 = engine.observe(&frame, &mut vision).expect("首拍 observe");
+        let first_detect_at = engine.last_detect_at.expect("首拍应跑 detect");
+        // 第 2 拍（立即）：节流内，复用缓存，不跑 detect。
+        let obs2 = engine.observe(&frame, &mut vision).expect("节流拍 observe");
+        assert_eq!(
+            engine.last_detect_at,
+            Some(first_detect_at),
+            "节流拍不应重跑 detect"
+        );
+        assert_eq!(
+            format!("{:?}", obs2.detects),
+            format!("{:?}", obs1.detects),
+            "节流拍应复用缓存检测"
+        );
+        // 拨过间隔：第 3 拍重新跑 detect。
+        engine.last_detect_at = Some(Instant::now() - Duration::from_millis(950));
+        let obs3 = engine.observe(&frame, &mut vision).expect("到期拍 observe");
+        let third_detect_at = engine.last_detect_at.expect("到期拍应跑 detect");
+        assert!(third_detect_at > first_detect_at, "到期拍应重跑 detect");
+        assert_eq!(
+            format!("{:?}", obs3.detects),
+            format!("{:?}", obs1.detects),
+            "同帧检测结果应一致"
+        );
+    }
+
+    // ---- P2-8：超时收尾分原因 ----
+
+    /// P2-8：超时收尾分原因——开赛后整个窗口再无比赛画面 = 卡住/未开赛；
+    /// 曾持续见比赛画面后丢失 = 检测丢失；两种都不计场次。
+    #[test]
+    fn match_timeout_cause_distinguishes_stuck_from_detection_lost() {
+        // 卡住/未开赛：开赛帧之后 600s 再无比赛画面（特征跨度 0s）。
+        let mut engine = test_engine();
+        engine.observe_match_session(PageKind::InMatch, &empty_obs());
+        engine.force_match_started_secs_ago(600);
+        engine.observe_match_session(PageKind::Unknown, &empty_obs());
+        assert_eq!(
+            engine.last_match_timeout_cause(),
+            Some(MatchTimeoutCause::Stuck)
+        );
+        assert_eq!(engine.matches_done(), 0, "超时收尾不计场次");
+        // 检测丢失：曾持续见比赛画面 300s，之后 400s 全无。
+        let mut engine = test_engine();
+        engine.observe_match_session(PageKind::InMatch, &empty_obs());
+        let now = Instant::now();
+        engine.match_started_at = Some(now - Duration::from_secs(700));
+        engine.match_last_in_match_at = Some(now - Duration::from_secs(400));
+        engine.observe_match_session(PageKind::Unknown, &empty_obs());
+        assert_eq!(
+            engine.last_match_timeout_cause(),
+            Some(MatchTimeoutCause::DetectionLost)
+        );
+        assert_eq!(engine.matches_done(), 0, "超时收尾不计场次");
+    }
+
+    /// P2-8：超时收尾日志行格式（原因 + 特征跨度 + 不计场次）。
+    #[test]
+    fn match_timeout_lines_format() {
+        let lost = BotEngine::match_timeout_line(
+            MatchTimeoutCause::DetectionLost,
+            "M20261206-120000-001",
+            642,
+        );
+        assert_eq!(
+            lost,
+            "[MatchSession] 超时收尾（5分钟无比赛特征）：M20261206-120000-001 原因=检测丢失，曾持续见比赛画面约 642s 后丢失；不计场次"
+        );
+        let stuck =
+            BotEngine::match_timeout_line(MatchTimeoutCause::Stuck, "M20261206-120000-001", 0);
+        assert_eq!(
+            stuck,
+            "[MatchSession] 超时收尾（5分钟无比赛特征）：M20261206-120000-001 原因=疑似未开赛/卡住，见比赛画面仅约 0s；不计场次"
+        );
+    }
+
+    // ---- P2-9：开赛计数与日志 ----
+
+    /// P2-9：开赛计数恰好每场 +1——同一场内反复 InMatch 不重复计，
+    /// 关场再开一场才 +1。
+    #[test]
+    fn matches_started_counts_exactly_one_per_match_start() {
+        let mut engine = test_engine();
+        assert_eq!(engine.matches_started(), 0);
+        engine.observe_match_session(PageKind::InMatch, &empty_obs());
+        assert_eq!(engine.matches_started(), 1);
+        engine.observe_match_session(PageKind::InMatch, &empty_obs());
+        assert_eq!(engine.matches_started(), 1, "同一场内不应重复计");
+        engine.observe_match_session(PageKind::FullTime, &empty_obs());
+        engine.reset_match_session();
+        engine.observe_match_session(PageKind::InMatch, &empty_obs());
+        assert_eq!(engine.matches_started(), 2);
+    }
+
+    /// P2-9：开赛日志行格式（对局 id + 累计场次 + 场景）。
+    #[test]
+    fn match_started_line_format() {
+        let line = BotEngine::match_started_line("M20261206-120000-001", 3, "myleague");
+        assert_eq!(
+            line,
+            "[MatchSession] 比赛开始：M20261206-120000-001（本进程第 3 场，场景 myleague）"
         );
     }
 }

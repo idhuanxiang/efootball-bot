@@ -117,19 +117,7 @@ impl SessionScheduler {
         self.acc_secs
     }
 
-    /// 本次调用是否刚从运行转入休息。
-    #[must_use]
-    pub fn pause_just_began(&self) -> bool {
-        self.pause_just_began
-    }
-
-    /// 当前状态摘要。
-    #[must_use]
-    pub fn note(&self) -> &str {
-        &self.note
-    }
-
-    fn next_u64(&mut self) -> u64 {
+fn next_u64(&mut self) -> u64 {
         let mut x = self.rng_state;
         x ^= x >> 12;
         x ^= x << 25;

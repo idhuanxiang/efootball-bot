@@ -56,17 +56,7 @@ impl HumanPacer {
         }
     }
 
-    /// 自定义参数（σ / 犹豫概率 / 惯性均钳制到 C# 同款范围）。
-    #[must_use]
-    pub fn with_params(sigma: f64, hesitation_p: f64, momentum: f64, seed: u64) -> Self {
-        let mut p = Self::with_seed(seed);
-        p.sigma = sigma.clamp(0.05, 1.0);
-        p.hesitation_p = hesitation_p.clamp(0.0, 1.0);
-        p.momentum = momentum.clamp(0.0, 0.95);
-        p
-    }
-
-    fn next_u64(&mut self) -> u64 {
+fn next_u64(&mut self) -> u64 {
         // xorshift64*。
         let mut x = self.state;
         x ^= x >> 12;

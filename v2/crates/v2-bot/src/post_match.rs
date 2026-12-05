@@ -6,10 +6,11 @@
 //!
 //! # 口径
 //!
-//! - `Classify` + `ReadAdvanceCount` 先做词路版：读数失败时保守直接退出
-//!   （C# 的 8 倍裁切重 OCR 依赖像素帧坐标，像素版随 G01 补——
-//!   引擎目前不向场景传帧，`ReadAdvanceCount` 只读整帧 OCR；
-//!   读不到则跳过本轮推进，与 C# “读不到时保守退出”一致）；
+//! - `Classify` + `ReadAdvanceCount` 先做词路版：整帧 OCR 读不到时放宽位置窗
+//!   再重扫一遍（P2-5 的最小可行重试）；C# 的 8 倍裁切重 OCR 依赖像素帧，
+//!   `Observation` 里没有帧、引擎也不向场景传帧，裁切版需等帧管线落地——
+//!   数字整个并进图标、词里完全丢失时仍读不到，读不到则跳过本轮推进，
+//!   与 C# “读不到时保守退出”一致；
 //! - 状态机 Idle→Advance→AwaitPopup→Exit→Done（C# `PostMatchActivityController`
 //!   同款）：首次 Y 回当前位置仅一次；每轮 ↑→下一步→弹窗 ↑→下一步；
 //!   3 帧消失复位；退出 6 轮无效重试、最多留档 2 次（留档是宿主行为，
@@ -87,6 +88,13 @@ pub fn classify(obs: &Observation) -> PmScreen {
 ///（图标计数行）；找不到标签时退回固定区域（左上 x<0.35、y 0.17~0.34）。
 /// O/0 归一，只接受 1~99；读不到返回 `None`（调用方保守直接退出）。
 /// 词中心坐标：`Word.x/y` 是左上角，中心 = 左上 + 宽/高/2。
+///
+/// P2-5 第二遍：第一遍读不到时放宽位置窗重扫（锚点相对窗 0.20/0.00、固定窗
+/// y 0.12~0.38、x<0.45）——数字词在但落在严格窗外时（总积分锚点抖动 /
+/// 计数行偏高偏低 / 图标偏右）仍能读到。词路到此为止：数字整个并进图标、
+/// 词里完全丢失时，只有 C# 那种裁切左上区（x 0.03..0.20、y 0.22..0.33）
+/// 放大 8 倍重 OCR 才救得回来，那需要像素帧，`Observation` 里没有、
+/// 引擎也不向场景传帧（`post_match::step` 只拿到 `&Observation`）。
 #[must_use]
 pub fn read_advance_count(obs: &Observation) -> Option<u32> {
     let total_y = obs.words.iter().find_map(|w| {
@@ -97,19 +105,39 @@ pub fn read_advance_count(obs: &Observation) -> Option<u32> {
             None
         }
     });
+    // 第一遍：严格窗（与 C# `ReadAdvanceCount` 同款）。
+    if let Some(v) = scan_count_row(obs, total_y, 0.35, -0.16, -0.02, 0.17, 0.34) {
+        return Some(v);
+    }
+    // 第二遍：放宽位置窗重扫。
+    scan_count_row(obs, total_y, 0.45, -0.20, 0.0, 0.12, 0.38)
+}
+
+/// 在计数行区域里找纯数字词（取字高最大的一个；O/0 归一，只接受 1~99）。
+/// 有「总积分」锚点时只看 `ty+anchor_lo .. ty+anchor_hi`，否则只看固定窗
+/// `fixed_lo..=fixed_hi`；`x_max` 限左列。
+fn scan_count_row(
+    obs: &Observation,
+    total_y: Option<f32>,
+    x_max: f32,
+    anchor_lo: f32,
+    anchor_hi: f32,
+    fixed_lo: f32,
+    fixed_hi: f32,
+) -> Option<u32> {
     let mut best: Option<u32> = None;
     let mut best_h = 0.0f32;
     for w in &obs.words {
         let cx = w.x + w.w / 2.0;
-        if cx >= 0.35 {
+        if cx >= x_max {
             continue;
         }
         let cy = w.y + w.h / 2.0;
         if let Some(ty) = total_y {
-            if cy <= ty - 0.16 || cy >= ty - 0.02 {
+            if cy <= ty + anchor_lo || cy >= ty + anchor_hi {
                 continue;
             }
-        } else if cy < 0.17 || cy > 0.34 {
+        } else if cy < fixed_lo || cy > fixed_hi {
             continue;
         }
         if let Some(v) = try_parse_count(&w.text) {
@@ -195,13 +223,7 @@ impl PostMatchActivityController {
         self.active
     }
 
-    /// 退出无效已留档次数（宿主据此决定是否写可疑帧；上限 2 次）。
-    #[must_use]
-    pub fn exit_dumps(&self) -> u32 {
-        self.exit_dumps
-    }
-
-    /// 剩余推进次数（测试用）。
+/// 剩余推进次数（测试用）。
     #[must_use]
     pub fn remaining(&self) -> u32 {
         self.remaining
@@ -408,6 +430,35 @@ mod tests {
         assert_eq!(read_advance_count(&o3), None);
         let o4 = obs(vec![w("123", 0.10, 0.25)]);
         assert_eq!(read_advance_count(&o4), None);
+    }
+
+    #[test]
+    fn read_advance_count_loose_window_retry() {
+        // P2-5 第二遍：无总积分锚点、计数词在严格窗外（y=0.15）→ 放宽窗读到。
+        let o = obs(vec![w("4", 0.10, 0.15)]);
+        assert_eq!(read_advance_count(&o), Some(4));
+        // 图标偏右（cx=0.40）：严格窗 x<0.35 漏掉，放宽窗 x<0.45 读到。
+        let o2 = obs(vec![w("6", 0.35, 0.25)]);
+        assert_eq!(read_advance_count(&o2), Some(6));
+        // 有锚点：计数行贴在总积分行正上方（ty-0.02 以内）也读到。
+        let o3 = obs(vec![w("总积分", 0.1, 0.40), w("2", 0.10, 0.385)]);
+        assert_eq!(read_advance_count(&o3), Some(2));
+        // 放宽窗外仍读不到。
+        let o4 = obs(vec![w("7", 0.10, 0.05)]);
+        assert_eq!(read_advance_count(&o4), None);
+    }
+
+    #[test]
+    fn controller_loose_count_advances() {
+        // P2-5：计数词只在放宽窗里（y=0.15）也能推进，不再直接退出。
+        let mut c = PostMatchActivityController::new();
+        let mut map = map_obs();
+        map.words.push(w("2", 0.10, 0.15));
+        assert_eq!(
+            c.step(&map, true),
+            Some(BotAction::WaitAfter(Box::new(BotAction::PressY), 1500))
+        );
+        assert_eq!(c.remaining(), 2);
     }
 
     #[test]

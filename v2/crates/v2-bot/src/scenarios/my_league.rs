@@ -1291,6 +1291,12 @@ impl Scenario for MyLeagueScenario {
         self.mode_id
     }
 
+    /// 是否在我的联赛主页（C# `isHome` 同款：`LeaguePage` 且含
+    /// “前往比赛”/“下个赛季”；引擎已先认 `LeaguePage`，这里只补词证据）。
+    fn is_at_menu(&self, obs: &Observation) -> bool {
+        obs.contains_joined("前往比赛") || obs.contains_joined("下个赛季")
+    }
+
     fn reset(&mut self) {
         let swap_test_only = self.swap_test_only;
         let mode_id = self.mode_id;
@@ -1617,6 +1623,8 @@ impl Scenario for MyLeagueScenario {
 #[cfg(test)]
 mod weekly_residual_tests {
     use super::is_weekly_residual;
+    use super::MyLeagueScenario;
+    use crate::Scenario;
     use crate::{Observation, Word};
 
     fn w(text: &str) -> Word {
@@ -1663,5 +1671,14 @@ mod weekly_residual_tests {
         // 只有「前往比赛」的过渡页同理。
         assert!(!is_weekly_residual(&obs(&["前往比赛"])));
         assert!(!is_weekly_residual(&obs(&[])));
+    }
+
+    #[test]
+    fn is_at_menu_on_league_home_words() {
+        // P1-4：C# `isHome` = LeaguePage 且含“前往比赛”/“下个赛季”。
+        let s = MyLeagueScenario::new();
+        assert!(s.is_at_menu(&obs(&["前往比赛"])));
+        assert!(s.is_at_menu(&obs(&["下个赛季"])));
+        assert!(!s.is_at_menu(&obs(&["排名", "赛程表"])));
     }
 }

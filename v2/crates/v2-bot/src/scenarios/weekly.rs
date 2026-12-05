@@ -27,10 +27,12 @@
 //!   停止场次由引擎调 [`WeeklyScenario::check_match_stop`] 判定。
 
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use v2_core::AppConfig;
 
 use crate::home_guide::ReturnToHomeGuide;
+use crate::match_brain::VisualSignature;
 use crate::scenarios::ai_ladder::{classify_ai_ladder, AlScreen};
 use crate::scenarios::my_league::looks_like_league_home;
 use crate::post_match::PostMatchActivityController;
@@ -551,6 +553,16 @@ pub struct WeeklyScenario {
     last_screen: MenuScreen,
     last_wk: WkScreen,
     streak: i32,
+    /// 上次 streak 计数的界面内容签名（`crate::match_brain::visual_signature`）。
+    last_streak_visual: Option<VisualSignature>,
+    /// 结算看门狗（P2-7）：当前结算页的内容签名。
+    stuck_visual: Option<VisualSignature>,
+    /// 结算看门狗：当前内容首次见到的时间（`None` = 尚未开始计时）。
+    stuck_since: Option<Instant>,
+    /// 结算看门狗：当前内容是否已报过一次错。
+    stuck_warned: bool,
+    /// 场景自定义日志行（经 `Scenario::take_pending_logs` 交给宿主入环）。
+    logs: Vec<String>,
     /// 赛后活动任务页状态机（G06：step 开头优先拦截）。
     pm: PostMatchActivityController,
     /// 启动引导（G07：停在别的模块页时 B 收敛回主菜单/比赛页）。
@@ -593,10 +605,63 @@ impl WeeklyScenario {
             last_screen: MenuScreen::Unknown,
             last_wk: WkScreen::None,
             streak: 0,
+            last_streak_visual: None,
+            stuck_visual: None,
+            stuck_since: None,
+            stuck_warned: false,
+            logs: Vec::new(),
             pm: PostMatchActivityController::new(),
             guide: ReturnToHomeGuide::new(),
             seq_screen: None,
         }
+    }
+
+    /// 结算页「按了 A 但画面不动」看门狗（P2-7；C# `NoteSettlementStuck` 同款）。
+    ///
+    /// 结算页（FullTime/HasConfirm）上按 A 且 OCR 内容连续 30 秒不变 → 记一次
+    /// 错误日志。只报警不换招：结算页上按 B 只会退回上一页、下一轮 A 又按回来
+    /// 死循环（P1-1）。过场动画/可跳过横幅不参与（空按是正常行为）。
+    /// `now` 由调用方传 `Instant::now()`，测试可直接传合成时间。
+    fn note_settlement_stuck(
+        &mut self,
+        ml: MenuScreen,
+        action: &BotAction,
+        obs: &Observation,
+        now: Instant,
+    ) {
+        let pressing_a = action.is_confirm();
+        let confirm_page = matches!(ml, MenuScreen::FullTime | MenuScreen::HasConfirm);
+        let sig = crate::match_brain::visual_signature(obs);
+        if !confirm_page
+            || !pressing_a
+            || obs.word_count() == 0
+            || crate::match_brain::is_replay_cutscene(obs)
+            || crate::match_brain::is_skip_overlay(obs)
+        {
+            self.stuck_visual = Some(sig);
+            self.stuck_since = None;
+            self.stuck_warned = false;
+            return;
+        }
+        if self.stuck_visual.as_ref() != Some(&sig) {
+            self.stuck_visual = Some(sig);
+            self.stuck_since = Some(now);
+            self.stuck_warned = false;
+            return;
+        }
+        let Some(since) = self.stuck_since else {
+            self.stuck_since = Some(now);
+            return;
+        };
+        let elapsed = now.checked_duration_since(since).unwrap_or(Duration::ZERO);
+        if self.stuck_warned || elapsed < Duration::from_secs(30) {
+            return;
+        }
+        self.stuck_warned = true;
+        self.logs.push(format!(
+            "[周活动] 结算页 {} 秒没有推进（OCR 内容未变化，仍在按 A）：可能游戏画面已卡死，或按键没有进入游戏",
+            elapsed.as_secs()
+        ));
     }
 
     /// 是否应停止挂机（全部刷完且无接力配置时）。
@@ -1351,6 +1416,18 @@ impl Scenario for WeeklyScenario {
         "intlweekly"
     }
 
+    /// 是否在周活动自己的菜单页（C# `MarkAtMenu` 同款：`isModuleHome` =
+    /// 活动列表 / 活动主页 / 阵容挑战主页 / 挑战清单时调）。
+    fn is_at_menu(&self, obs: &Observation) -> bool {
+        matches!(
+            classify_weekly(obs),
+            WkScreen::EventsList
+                | WkScreen::EventHome
+                | WkScreen::TeamEffortHome
+                | WkScreen::ChallengeList
+        )
+    }
+
     fn reset(&mut self) {
         *self = Self::new();
     }
@@ -1366,6 +1443,10 @@ impl Scenario for WeeklyScenario {
 
     fn take_handoff(&mut self) -> Option<String> {
         Self::take_handoff(self)
+    }
+
+    fn take_pending_logs(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.logs)
     }
 
     fn check_match_stop(
@@ -1443,12 +1524,22 @@ impl Scenario for WeeklyScenario {
             }
         }
         self.seq_screen = Some((wk, ml));
-        if wk == self.last_wk && ml == self.last_screen {
+        // P1-2：同名界面但内容变了（结算多页链/活动卡片翻页）也要重置——
+        // 旧实现只比界面名，多页结算全叫「确认/下一步页」，streak 会一直累加
+        // 到 B 逃生阈值，把进度按回去（与 P1-1 叠加成死循环）。
+        // 内容签名走共享层 `crate::match_brain::visual_signature`（排序词 +
+        // 量化中心坐标），不要在本文件里另写一份签名 helper。
+        let visual = crate::match_brain::visual_signature(obs);
+        if wk == self.last_wk
+            && ml == self.last_screen
+            && self.last_streak_visual.as_ref() == Some(&visual)
+        {
             self.streak += 1;
         } else {
             self.streak = 0;
             self.last_wk = wk;
             self.last_screen = ml;
+            self.last_streak_visual = Some(visual);
         }
         // 开赛成功清零（赛后回主页焦点通常已回前往比赛）。
         if matches!(ml, MenuScreen::MatchStartPage | MenuScreen::InMatch) {
@@ -1503,10 +1594,11 @@ impl Scenario for WeeklyScenario {
             WkPhase::Handoff => None,
         };
         if let Some(a) = handled {
+            self.note_settlement_stuck(ml, &a, obs, Instant::now());
             return a;
         }
         // 通用流程（比赛中/终场/弹窗/起始页/标题画面）。
-        match ml {
+        let action = match ml {
             // B1：比赛中不回 IdleTap，交给 MatchBrain（见 MyLeague 同款注释）。
             MenuScreen::InMatch => BotAction::Nothing,
             MenuScreen::FullTime | MenuScreen::HasConfirm => BotAction::Confirm,
@@ -1524,6 +1616,122 @@ impl Scenario for WeeklyScenario {
             // 本场景只交还 Nothing。
             MenuScreen::TitleScreen => BotAction::Nothing,
             _ => BotAction::Wait(1500),
+        };
+        // P2-7 结算看门狗：只报警，不换招（结算页按 B 会死循环，见 P1-1）。
+        self.note_settlement_stuck(ml, &action, obs, Instant::now());
+        action
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 单测（P1-2 streak 内容键、P2-7 结算看门狗）
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Word;
+
+    fn w(text: &str, x: f32, y: f32) -> Word {
+        Word {
+            text: text.to_string(),
+            x,
+            y,
+            w: 0.1,
+            h: 0.03,
+            score: 0.9,
         }
+    }
+
+    fn obs(words: Vec<Word>) -> Observation {
+        Observation {
+            words,
+            ..Default::default()
+        }
+    }
+
+    /// 全场结算页：比分 a-b（内容键随比分变）。
+    fn fulltime_obs(a: &str, b: &str) -> Observation {
+        obs(vec![
+            w("全场", 0.45, 0.10),
+            w(a, 0.30, 0.50),
+            w("-", 0.48, 0.50),
+            w(b, 0.60, 0.50),
+        ])
+    }
+
+    #[test]
+    fn streak_resets_when_same_screen_content_changes() {
+        // P1-2：同名界面（FullTime）、内容变了（比分 2-1 → 3-1）→ streak 重置。
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let a = fulltime_obs("2", "1");
+        let b = fulltime_obs("3", "1");
+        assert_eq!(s.step(&a, &cfg), BotAction::Confirm);
+        assert_eq!(s.streak, 0);
+        assert_eq!(s.step(&a, &cfg), BotAction::Confirm);
+        assert_eq!(s.streak, 1);
+        // 内容变了：重置，不再累加。
+        assert_eq!(s.step(&b, &cfg), BotAction::Confirm);
+        assert_eq!(s.streak, 0);
+        // 内容变回去：键又不同，仍重置。
+        assert_eq!(s.step(&a, &cfg), BotAction::Confirm);
+        assert_eq!(s.streak, 0);
+        // 再来一帧相同内容：重新累加。
+        assert_eq!(s.step(&a, &cfg), BotAction::Confirm);
+        assert_eq!(s.streak, 1);
+    }
+
+    #[test]
+    fn settlement_watchdog_warns_once_after_30s() {
+        // P2-7：同一结算页内容 30 秒不变且仍在按 A → 只报一次错。
+        let mut s = WeeklyScenario::new();
+        let t0 = Instant::now();
+        let a = fulltime_obs("2", "1");
+        let b = fulltime_obs("3", "1");
+        let confirm = BotAction::Confirm;
+        // 首帧：记下内容与起点，不报警。
+        s.note_settlement_stuck(MenuScreen::FullTime, &confirm, &a, t0);
+        assert!(s.take_pending_logs().is_empty());
+        // 29 秒后仍不动：不报警。
+        s.note_settlement_stuck(MenuScreen::FullTime, &confirm, &a, t0 + Duration::from_secs(29));
+        assert!(s.take_pending_logs().is_empty());
+        // 31 秒：报一次。
+        s.note_settlement_stuck(MenuScreen::FullTime, &confirm, &a, t0 + Duration::from_secs(31));
+        let logs = s.take_pending_logs();
+        assert_eq!(logs.len(), 1);
+        assert!(logs[0].contains("结算页"));
+        // 再过 30 秒：不再重复报。
+        s.note_settlement_stuck(MenuScreen::FullTime, &confirm, &a, t0 + Duration::from_secs(61));
+        assert!(s.take_pending_logs().is_empty());
+        // 内容变了：重新计时，29 秒内不报警，31 秒再报一次。
+        s.note_settlement_stuck(MenuScreen::FullTime, &confirm, &b, t0 + Duration::from_secs(62));
+        s.note_settlement_stuck(MenuScreen::FullTime, &confirm, &b, t0 + Duration::from_secs(91));
+        assert!(s.take_pending_logs().is_empty());
+        s.note_settlement_stuck(MenuScreen::FullTime, &confirm, &b, t0 + Duration::from_secs(93));
+        assert_eq!(s.take_pending_logs().len(), 1);
+        // 非 A 动作：复位，下一帧重新计时，不报警。
+        s.note_settlement_stuck(
+            MenuScreen::FullTime,
+            &BotAction::Wait(500),
+            &b,
+            t0 + Duration::from_secs(94),
+        );
+        s.note_settlement_stuck(MenuScreen::FullTime, &confirm, &b, t0 + Duration::from_secs(95));
+        assert!(s.take_pending_logs().is_empty());
+        // 非结算页：同样复位。
+        s.note_settlement_stuck(MenuScreen::FullTime, &confirm, &b, t0 + Duration::from_secs(126));
+        assert_eq!(s.take_pending_logs().len(), 1);
+        s.note_settlement_stuck(MenuScreen::MatchHub, &confirm, &b, t0 + Duration::from_secs(127));
+        s.note_settlement_stuck(MenuScreen::FullTime, &confirm, &b, t0 + Duration::from_secs(128));
+        assert!(s.take_pending_logs().is_empty());
+    }
+
+    #[test]
+    fn is_at_menu_on_module_home_pages() {
+        // P1-4：C# `isModuleHome` = 活动列表 / 活动主页 / 阵容挑战主页 / 挑战清单。
+        let s = WeeklyScenario::new();
+        assert!(s.is_at_menu(&obs(vec![w("挑战清单", 0.3, 0.3)])));
+        assert!(!s.is_at_menu(&obs(vec![w("无关词", 0.3, 0.3)])));
     }
 }

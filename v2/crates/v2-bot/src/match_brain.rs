@@ -275,6 +275,11 @@ pub struct MatchBrain {
     escape_back_at: Option<Instant>,
     /// 当前同页已按过几次 B 逃生（换招升级计数，页面变了清零）。
     escape_back_count: u32,
+    /// 上一拍 OCR 内容签名（P1-2：同名界面但内容变了也要重置 streak）。
+    last_visual_signature: Option<VisualSignature>,
+    /// 是否正处在赛后结算链（P1-1：见过 FullTime 或结算证据页、尚未回到菜单）。
+    /// 链上禁用 HasConfirm 的周期性 B 逃生（B 只退回上一页，A 又点回来 = 死循环）。
+    in_settlement_chain: bool,
     /// 界面判定最低检测置信度（G38：`config.yolo.classify_score`，
     /// 默认 `MIN_SCORE` = 0.45；引擎在 `new` 与热更新时注入）。
     min_score: f32,
@@ -303,6 +308,8 @@ impl MatchBrain {
             streak_since: None,
             escape_back_at: None,
             escape_back_count: 0,
+            last_visual_signature: None,
+            in_settlement_chain: false,
             min_score: MIN_SCORE,
         }
     }
@@ -322,13 +329,7 @@ impl MatchBrain {
         }
     }
 
-    /// 当前界面判定最低置信度。
-    #[must_use]
-    pub fn min_score(&self) -> f32 {
-        self.min_score
-    }
-
-    /// 某 YOLO 类别的检出数（`score >= self.min_score`，G38）。
+/// 某 YOLO 类别的检出数（`score >= self.min_score`，G38）。
     fn count_scored(&self, obs: &Observation, class: i32) -> usize {
         obs.detects
             .iter()
@@ -341,13 +342,7 @@ impl MatchBrain {
         self.allow_match_skip = allow;
     }
 
-    /// 当前是否允许“跳过比赛”全链路。
-    #[must_use]
-    pub fn allow_match_skip(&self) -> bool {
-        self.allow_match_skip
-    }
-
-    /// 最近 90s 内是否见过比赛画面或起始页（C# `MatchShared::MatchContext`）。
+/// 最近 90s 内是否见过比赛画面或起始页（C# `MatchShared::MatchContext`）。
     #[must_use]
     pub fn in_match_recently(&self) -> bool {
         let now = Instant::now();
@@ -375,13 +370,13 @@ impl MatchBrain {
         self.screen_streak
     }
 
-    /// 上一拍的界面（还没有为 `None`）。
+    /// 是否正处在赛后结算链（P1-1：见过 FullTime 或结算证据页、尚未回到菜单）。
     #[must_use]
-    pub fn last_page(&self) -> Option<PageKind> {
-        self.last_page
+    pub fn in_settlement_chain(&self) -> bool {
+        self.in_settlement_chain
     }
 
-    /// 测试/诊断钩子：把当前同页 streak 的起始时刻与上次 B 逃生时刻往前拨
+/// 测试/诊断钩子：把当前同页 streak 的起始时刻与上次 B 逃生时刻往前拨
     /// `duration`（模拟墙钟流逝；真实运行不调）。streak 未建立时无动作。
     pub fn advance_streak_clock(&mut self, duration: Duration) {
         if let Some(since) = self.streak_since {
@@ -780,11 +775,33 @@ impl MatchBrain {
             PageKind::NotLoggedIn => self.last_not_logged_in_at = Some(now),
             _ => {}
         }
-        if self.last_page == Some(page) {
+        // P1-1 赛后结算链（C# `Decide` 的 `postMatchChain` 入参的 MatchBrain 内置版）：
+        // 见过 FullTime 或结算证据页即进链；回到菜单/主界面即出链。
+        // 链上 HasConfirm 禁周期性 B 逃生（见 decide_has_confirm），
+        // 链上也不走过场快跳（见下面的 cutsceneWaiting）。
+        if page == PageKind::FullTime || is_settlement_evidence(obs) {
+            self.in_settlement_chain = true;
+        } else if matches!(
+            page,
+            PageKind::MainMenu
+                | PageKind::MatchHub
+                | PageKind::LeaguePage
+                | PageKind::TitleScreen
+                | PageKind::BootSplash
+        ) {
+            self.in_settlement_chain = false;
+        }
+        // P1-2：同名界面但 OCR 内容变了（结算多页链 / 卡片翻页）也要重置 streak：
+        // 只比 PageKind 会把整条结算链误算成同一页停留，一路累加到 B 逃生阈值。
+        let signature = visual_signature(obs);
+        if self.last_page == Some(page)
+            && self.last_visual_signature.as_ref() == Some(&signature)
+        {
             self.screen_streak += 1;
         } else {
             self.screen_streak = 0;
             self.last_page = Some(page);
+            self.last_visual_signature = Some(signature);
             // 新一页：墙钟逃生的计时与 B 计数从头算。
             self.streak_since = Some(now);
             self.escape_back_at = None;
@@ -809,6 +826,35 @@ impl MatchBrain {
         }
 
         let in_match = self.in_match_recently();
+        // ★比赛中过场快跳（C# `Decide` 开头的 `cutsceneWaiting`，2026-12-05 新规则）：
+        // 比赛上下文里、无推进词、非结算页、非水印页、（无草地绿 或 无比赛 HUD）
+        // 的帧——进球庆祝 / 回放 / 中场过渡，哪怕 OCR 词数很多（比分板 + 球员姓名条
+        // 动辄 20+ 词）也直接 600ms 按 A 跳过；旧的词数门（InMatch ≤8、Unknown ≤12）
+        // 与 streak 门会让这类帧落到 IdleTap / Wait(4000) 干等，整段播完。
+        // 安全护栏：0 词绝不按键；结算链上不走（结算页自有 A 推进节奏）；
+        // 「跳过比赛」横幅在场时不抢跳过链路（交回 InMatch 分支按暂停）。
+        // 像素输入是前提（`has_pixels`，C# 的 `frame is not null` 同义）：
+        // 无像素时 `pitch_like` 恒 false，判据会退化成「无 HUD 就按」，太宽。
+        if in_match
+            && !self.in_settlement_chain
+            && probes.has_pixels
+            && matches!(
+                page,
+                PageKind::InMatch | PageKind::HasConfirm | PageKind::Unknown
+            )
+            && obs.word_count() > 0
+            && !is_settlement_evidence(obs)
+            && !is_watermark_page(obs)
+            && !contains(obs, "下一步")
+            && !contains(obs, "继续")
+            && !contains(obs, "确定")
+            && !contains(obs, "确认")
+            && !contains(obs, "跳过比赛")
+            && (!probes.pitch_like || !has_live_match_hud(obs))
+        {
+            return BotAction::Confirm.with_wait(600);
+        }
+
         // ★右下角「下一步」快通道（C# Decide 开头的 quickAdvance 块，2026-11-25 收紧版）：
         // 优先级：弹窗 > 设置/难度面板 > 右下角下一步。
         // “确定/确认/OK”只在不是弹窗时才当快通道，否则交回 HasConfirm 分支走弹窗阶梯。
@@ -1028,8 +1074,13 @@ impl MatchBrain {
         {
             return BotAction::Confirm.with_wait(600);
         }
-        // 弹窗久按无效，B 逃生。
-        if streak >= CONFIRM_ESCAPE_STREAK && (streak - CONFIRM_ESCAPE_STREAK).is_multiple_of(5) {
+        // 弹窗久按无效，B 逃生。P1-1：赛后结算链上禁用——B 只退回上一页，
+        // 下一轮 A 又点回结算页，无限循环（C# `settlementChain` 同款；
+        // 真卡死由场景层的画面静止看门狗报警，只报警不换招）。
+        if !self.in_settlement_chain
+            && streak >= CONFIRM_ESCAPE_STREAK
+            && (streak - CONFIRM_ESCAPE_STREAK).is_multiple_of(5)
+        {
             return self.periodic_back(PageKind::HasConfirm, streak, CONFIRM_ESCAPE_STREAK, 5);
         }
         // 弹窗按键规则（PopupBrain 未落地前的近似：取消类字眼一律先上移再 A；
@@ -1783,6 +1834,56 @@ pub fn has_live_match_hud(obs: &Observation) -> bool {
     has_scoreboard_inner(obs, true) || has_split_hud_row(obs)
 }
 
+/// 赛后结算页证据（C# `MatchBrain.IsSettlementEvidence`：全场比分 / 球员评分 /
+/// 本场最佳 / 比赛数据）。只用于结算链上禁用 B 逃生与过场快跳。
+#[must_use]
+pub fn is_settlement_evidence(obs: &Observation) -> bool {
+    contains(obs, "全场")
+        || contains(obs, "球员评分")
+        || contains(obs, "本场最佳")
+        || contains(obs, "比赛数据")
+}
+
+/// 一帧 OCR 的内容签名：排序后的归一化词 + 量化中心坐标（P1-2）。
+///
+/// 对照 C# `WeeklyEventScenario.VisualSignature`（词 + 归一化坐标）：Rust 版多排
+/// 一次序，OCR 词序抖动不改变签名。0 词帧签名为空串——与 C# 一致（`""`），
+/// 空帧之间不算内容变化。场景层复用同一份签名判断「这一屏到底变没变」
+///（结算多页链 / 卡片翻页：界面名不变但内容变了，streak 必须重置）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct VisualSignature(String);
+
+/// 计算一帧 OCR 的内容签名（见 [`VisualSignature`]）。
+///
+/// 每个词取归一化文本（`ocr_norm::normalize_text`，C# `NormText` 同款）与
+/// 中心坐标 ×1000 四舍五入后的整数，按（文本，x，y）排序后拼成
+/// `文本@x,y;…`。
+#[must_use]
+pub fn visual_signature(obs: &Observation) -> VisualSignature {
+    let mut parts: Vec<(String, i32, i32)> = obs
+        .words
+        .iter()
+        .map(|w| {
+            (
+                crate::ocr_norm::normalize_text(&w.text),
+                (word_cx(w) * 1000.0).round() as i32,
+                (word_cy(w) * 1000.0).round() as i32,
+            )
+        })
+        .collect();
+    parts.sort();
+    let mut s = String::new();
+    for (text, cx, cy) in parts {
+        s.push_str(&text);
+        s.push('@');
+        s.push_str(&cx.to_string());
+        s.push(',');
+        s.push_str(&cy.to_string());
+        s.push(';');
+    }
+    VisualSignature(s)
+}
+
 /// 比赛中覆盖层/小弹窗上的推进键（下一步/继续/确认/OK）。
 /// OK 走整词 O/0 归一——球员名 Koke / Opoku 不会误命中。
 #[must_use]
@@ -2139,5 +2240,232 @@ mod tests {
             brain.decide(&title),
             BotAction::WaitAfter(Box::new(BotAction::PressX), 3000)
         );
+    }
+
+    // ---------------- P1-1 / P1-2 / P1-3 ----------------
+
+    fn det(class: i32, score: f32, cx: f32, cy: f32) -> crate::Detect {
+        crate::Detect {
+            c: class,
+            s: score,
+            x: cx - 0.03,
+            y: cy - 0.03,
+            w: 0.06,
+            h: 0.06,
+        }
+    }
+
+    fn obs_d(words: Vec<Word>, detects: Vec<crate::Detect>) -> Observation {
+        Observation {
+            words,
+            detects,
+            ..Default::default()
+        }
+    }
+
+    /// 真在踢的比赛帧（左上比分框时钟），用来建立比赛上下文。
+    fn clock_obs() -> Observation {
+        obs(vec![
+            w("12:34", 0.15, 0.08),
+            w("RMA", 0.08, 0.08),
+            w("BAR", 0.30, 0.08),
+        ])
+    }
+
+    fn brain_in_match() -> MatchBrain {
+        let mut brain = MatchBrain::new();
+        let _ = brain.decide(&clock_obs());
+        assert!(brain.in_match_recently());
+        brain
+    }
+
+    /// 有真实像素输入的探针（`has_pixels`，C# 的 `frame is not null` 同义；
+    /// `pitch_like` 为 false = 画面不是球场）。
+    fn pixels() -> ScreenProbes {
+        ScreenProbes {
+            has_pixels: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn settlement_chain_disables_periodic_back_in_has_confirm() {
+        // P1-1：结算页（球员评分 + 下一步 + 确认键）连推 31 拍到 streak 30：
+        // 旧逻辑在 streak 30 按 B 退回上一页，下一轮 A 又点回来，无限循环；
+        // 链上只允许 A 推进（Confirm 5000），绝不按 B。
+        let frame = obs_d(
+            vec![w("球员评分", 0.50, 0.20), w("下一步", 0.86, 0.92)],
+            vec![det(2, 0.9, 0.50, 0.80)],
+        );
+        let mut brain = MatchBrain::new();
+        assert_eq!(brain.classify(&frame), PageKind::HasConfirm);
+        let mut last = BotAction::Nothing;
+        for _ in 0..31 {
+            last = brain.decide(&frame);
+        }
+        assert_eq!(brain.screen_streak(), 30);
+        assert!(brain.in_settlement_chain());
+        assert!(!last.is_back(), "结算链上不该按 B：{last:?}");
+        assert_eq!(last, BotAction::Confirm.with_wait(5000));
+    }
+
+    #[test]
+    fn non_settlement_has_confirm_still_escapes_with_back() {
+        // P1-1 对照：非结算 HasConfirm 弹窗连推 31 拍到 streak 30，周期性 B 逃生照常。
+        let frame = obs_d(vec![w("确定", 0.50, 0.90)], vec![det(2, 0.9, 0.50, 0.80)]);
+        let mut brain = MatchBrain::new();
+        assert_eq!(brain.classify(&frame), PageKind::HasConfirm);
+        let mut last = BotAction::Nothing;
+        for _ in 0..31 {
+            last = brain.decide(&frame);
+        }
+        assert_eq!(brain.screen_streak(), 30);
+        assert!(!brain.in_settlement_chain());
+        assert_eq!(last, BotAction::Back.with_wait(2400));
+    }
+
+    #[test]
+    fn settlement_chain_clears_on_menu_page() {
+        // P1-1：回到主菜单即出链，之后非结算弹窗的 B 逃生不受影响。
+        let mut brain = MatchBrain::new();
+        let full = obs(vec![w("全场", 0.62, 0.074), w("下一步", 0.86, 0.92)]);
+        assert_eq!(brain.classify(&full), PageKind::FullTime);
+        let _ = brain.decide(&full);
+        assert!(brain.in_settlement_chain());
+        let menu = obs_d(vec![], vec![det(4, 0.9, 0.50, 0.50)]);
+        assert_eq!(brain.classify(&menu), PageKind::MainMenu);
+        let _ = brain.decide(&menu);
+        assert!(!brain.in_settlement_chain());
+    }
+
+    #[test]
+    fn visual_signature_changes_with_words_and_coords() {
+        // P1-2：签名只认（归一化词，量化中心坐标）；词序抖动不改变签名。
+        let a = obs(vec![w("前往比赛", 0.5, 0.5)]);
+        let same = obs(vec![w("前往比赛", 0.5, 0.5)]);
+        let other_word = obs(vec![w("下个赛季", 0.5, 0.5)]);
+        let other_coord = obs(vec![w("前往比赛", 0.6, 0.5)]);
+        let reordered = obs(vec![w("下个赛季", 0.3, 0.3), w("前往比赛", 0.5, 0.5)]);
+        let reordered2 = obs(vec![w("前往比赛", 0.5, 0.5), w("下个赛季", 0.3, 0.3)]);
+        assert_eq!(visual_signature(&a), visual_signature(&same));
+        assert_ne!(visual_signature(&a), visual_signature(&other_word));
+        assert_ne!(visual_signature(&a), visual_signature(&other_coord));
+        assert_eq!(visual_signature(&reordered), visual_signature(&reordered2));
+        // 0 词帧签名为空且相等。
+        assert_eq!(
+            visual_signature(&obs(vec![])),
+            visual_signature(&obs(vec![]))
+        );
+    }
+
+    #[test]
+    fn screen_streak_resets_when_content_changes_but_page_stays() {
+        // P1-2：同一 LeaguePage，内容变了（多了一个词 / 词坐标挪了）streak 归零；
+        // 完全相同的帧 streak 继续累加。
+        let mut brain = MatchBrain::new();
+        let a = obs(vec![w("前往比赛", 0.5, 0.5)]);
+        let b = obs(vec![w("前往比赛", 0.5, 0.5), w("下个赛季", 0.3, 0.3)]);
+        assert_eq!(brain.classify(&a), PageKind::LeaguePage);
+        assert_eq!(brain.classify(&b), PageKind::LeaguePage);
+        brain.decide(&a);
+        assert_eq!(brain.screen_streak(), 0);
+        brain.decide(&a);
+        assert_eq!(brain.screen_streak(), 1);
+        brain.decide(&b);
+        assert_eq!(brain.screen_streak(), 0);
+        let c = obs(vec![w("前往比赛", 0.6, 0.5), w("下个赛季", 0.3, 0.3)]);
+        brain.decide(&c);
+        assert_eq!(brain.screen_streak(), 0);
+        brain.decide(&c);
+        assert_eq!(brain.screen_streak(), 1);
+        brain.decide(&c);
+        assert_eq!(brain.screen_streak(), 2);
+    }
+
+    #[test]
+    fn cutscene_many_words_no_hud_taps_fast() {
+        // P1-3：比分板 + 球员姓名条，22 词、无 HUD、无草地——旧规则（InMatch ≤8 词、
+        // Unknown ≤12 词）会落到 IdleTap / Wait(4000)；C# cutsceneWaiting 无词数门，
+        // 首拍即 600ms 按 A。
+        let mut brain = brain_in_match();
+        let o = obs(vec![
+            w("REAL MADRID", 0.30, 0.40),
+            w("BARCELONA", 0.60, 0.40),
+            w("MBAPPE", 0.30, 0.50),
+            w("BELLINGHAM", 0.60, 0.50),
+            w("VINICIUS", 0.30, 0.55),
+            w("PEDRI", 0.60, 0.55),
+            w("YAMAL", 0.30, 0.60),
+            w("LEWANDOWSKI", 0.60, 0.60),
+            w("COURTOIS", 0.30, 0.65),
+            w("TER STEGEN", 0.60, 0.65),
+            w("RODRIGO", 0.30, 0.70),
+            w("GAVI", 0.60, 0.70),
+            w("KOUND", 0.30, 0.75),
+            w("BALDE", 0.60, 0.75),
+            w("10", 0.30, 0.80),
+            w("9", 0.60, 0.80),
+            w("7", 0.30, 0.85),
+            w("8", 0.60, 0.85),
+            w("5", 0.30, 0.90),
+            w("4", 0.60, 0.90),
+            w("11", 0.30, 0.95),
+            w("2", 0.60, 0.95),
+        ]);
+        assert_eq!(o.word_count(), 22);
+        assert_eq!(brain.classify(&o), PageKind::Unknown);
+        assert!(!has_live_match_hud(&o));
+        assert_eq!(
+            brain.decide_with_probes(&o, &pixels()),
+            BotAction::Confirm.with_wait(600)
+        );
+    }
+
+    #[test]
+    fn cutscene_zero_words_never_presses() {
+        // P1-3 护栏：0 词帧（黑屏 / 捕获退化）绝不按键，只等。
+        let mut brain = brain_in_match();
+        assert_eq!(
+            brain.decide_with_probes(&obs(vec![]), &pixels()),
+            BotAction::Wait(4000)
+        );
+    }
+
+    #[test]
+    fn cutscene_settlement_frame_does_not_fast_press() {
+        // P1-3 护栏：结算证据页（球员评分 / 本场最佳）+ 22 词、无 HUD——
+        // cutsceneWaiting 明确排除结算页；首拍只等，不快按 A。
+        let mut brain = brain_in_match();
+        let o = obs(vec![
+            w("球员评分", 0.50, 0.15),
+            w("本场最佳", 0.50, 0.25),
+            w("MBAPPE", 0.30, 0.50),
+            w("BELLINGHAM", 0.60, 0.50),
+            w("VINICIUS", 0.30, 0.55),
+            w("PEDRI", 0.60, 0.55),
+            w("YAMAL", 0.30, 0.60),
+            w("LEWANDOWSKI", 0.60, 0.60),
+            w("COURTOIS", 0.30, 0.65),
+            w("TER STEGEN", 0.60, 0.65),
+            w("RODRIGO", 0.30, 0.70),
+            w("GAVI", 0.60, 0.70),
+            w("KOUND", 0.30, 0.75),
+            w("BALDE", 0.60, 0.75),
+            w("10", 0.30, 0.80),
+            w("9", 0.60, 0.80),
+            w("7", 0.30, 0.85),
+            w("8", 0.60, 0.85),
+            w("5", 0.30, 0.90),
+            w("4", 0.60, 0.90),
+            w("11", 0.30, 0.95),
+            w("2", 0.60, 0.95),
+        ]);
+        assert_eq!(o.word_count(), 22);
+        assert!(is_settlement_evidence(&o));
+        assert_eq!(
+            brain.decide_with_probes(&o, &pixels()),
+            BotAction::Wait(4000)
+        );
+        assert!(brain.in_settlement_chain());
     }
 }

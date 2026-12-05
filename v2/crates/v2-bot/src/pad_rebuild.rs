@@ -98,6 +98,49 @@ impl PadRebuildTracker {
     }
 }
 
+/// 代理 `proxy_seen` 陈旧时的裁决（P1-5 纯逻辑，可离线单测）。
+///
+/// 背景：`proxy_seen_ms` 陈旧 ≠ 代理没接管——游戏启动慢 / 长时间停标题画面时，
+/// 代理 DLL 往往已加载，只是游戏尚未调用 `XInputGetState`；旧口径把陈旧
+/// 直接计一次提交失败，约 2.5 分钟就烧掉重建熔断额度停机。反过来，游戏启动
+/// 早于代理投放时，运行中的进程永远不会加载新 DLL，白等 30s 再进重建循环
+/// 毫无意义，应立即失败并明说“完全退出游戏重开”（C# `IsProxyModuleLoaded` +
+/// `ProxyDeployedAfterGameStart` 同款区分）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxySeenVerdict {
+    /// 共享内存在被读：正常。
+    Ok,
+    /// DLL 已加载、游戏尚未轮询：等，不烧熔断额度、不计失败。
+    WaitLoadedNotPolling,
+    /// DLL 未加载且投放晚于游戏启动：立即失败，提示完全退出游戏重开。
+    FailDeployedAfterStart,
+    /// DLL 未加载（且非投放晚于启动，或加载状态无法确定）：按旧口径计一次失败。
+    Failure,
+}
+
+/// `proxy_seen` 陈旧时按加载状态裁决（P1-5）。
+///
+/// - `seen_fresh`：共享内存 `proxy_seen_ms` 新鲜；
+/// - `loaded`：代理 DLL 是否已在游戏进程模块里（`None` = 模块枚举失败，
+///   无法确定——按 [`ProxySeenVerdict::Failure`] 计失败，不掩盖真故障）；
+/// - `deployed_after_start`：代理 DLL 写盘时间晚于游戏进程启动
+///   （C# `ProxyDeployedAfterGameStart`，1s 余量由调用方算）。
+#[must_use]
+pub const fn classify_proxy_seen(
+    seen_fresh: bool,
+    loaded: Option<bool>,
+    deployed_after_start: bool,
+) -> ProxySeenVerdict {
+    if seen_fresh {
+        return ProxySeenVerdict::Ok;
+    }
+    match loaded {
+        Some(true) => ProxySeenVerdict::WaitLoadedNotPolling,
+        Some(false) if deployed_after_start => ProxySeenVerdict::FailDeployedAfterStart,
+        _ => ProxySeenVerdict::Failure,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,5 +193,32 @@ mod tests {
             let _ = t.note_pad_submit_failure();
         }
         assert_eq!(t.fail_streak(), 10);
+    }
+
+    #[test]
+    fn classify_proxy_seen_truth_table() {
+        use ProxySeenVerdict::*;
+        // 在读即正常，与加载状态无关。
+        assert_eq!(classify_proxy_seen(true, Some(false), true), Ok);
+        assert_eq!(classify_proxy_seen(true, None, false), Ok);
+        // 陈旧 + 已加载：等，不烧熔断额度。
+        assert_eq!(
+            classify_proxy_seen(false, Some(true), false),
+            WaitLoadedNotPolling
+        );
+        assert_eq!(
+            classify_proxy_seen(false, Some(true), true),
+            WaitLoadedNotPolling
+        );
+        // 陈旧 + 未加载 + 投放晚于游戏启动：立即失败（重开游戏）。
+        assert_eq!(
+            classify_proxy_seen(false, Some(false), true),
+            FailDeployedAfterStart
+        );
+        // 陈旧 + 未加载 + 投放不晚于启动：旧口径计一次失败。
+        assert_eq!(classify_proxy_seen(false, Some(false), false), Failure);
+        // 陈旧 + 加载状态无法确定：不掩盖真故障，仍计失败。
+        assert_eq!(classify_proxy_seen(false, None, true), Failure);
+        assert_eq!(classify_proxy_seen(false, None, false), Failure);
     }
 }
