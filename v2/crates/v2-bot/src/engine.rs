@@ -125,6 +125,16 @@ fn now_ms() -> u64 {
 /// `Wait` 表达同一节奏，告警日志归调用方）。
 const BLACK_STREAK_SUSTAINED: u32 = 3;
 
+/// 输入链路已死时的停机原因（C# `InputLivenessProbe.DeadMessage` 同款文案）。
+///
+/// 只说人话与处理办法，不带堆栈：这不是程序 bug，是系统输入转发层卡死。
+/// 2026-12-05 之前这里什么都没有，用户只看到「已停止」以为程序坏了。
+pub const INPUT_DEAD_NOTE: &str = "游戏没有收到任何手柄输入：同一页面文字卡住超过 45 秒，\
+期间按方向键 / A / B 都没有反应。挂机已停止，避免继续盲按。\
+常见原因：掌机/笔记本睡眠唤醒后 Steam Input 转发层卡死。\
+处理办法：完全退出 Steam（托盘右键→退出）后重新打开游戏再试，必要时重启电脑；\
+也可在 Steam 库右键 eFootball → 属性 → 控制器，停用 Steam Input。";
+
 /// 引擎主循环的节拍：捕获取帧超时（毫秒）。心跳 200ms 的节拍锚点。
 const CAPTURE_TIMEOUT_MS: u32 = 200;
 
@@ -290,6 +300,13 @@ pub struct BotEngine {
     liveness_actions: u32,
     /// 输入活性探针是否已触发停机（G10①）。
     input_not_responding: bool,
+    /// 本次停机的**原因**（人话，宿主消费一次后写进日志与「停止原因」）。
+    ///
+    /// 2026-12-05：探针触发时只置 `stopped`，日志与前端都没有一个字，
+    /// 用户只看到「已停止」——面板上像是自己挂了。C# 那边是
+    /// `InputNotRespondingException` + `Stats.LastError`，这里补回来：
+    /// 三条停机路径（输入链路死 / 场次达标 / 场景判定完成）都留一句原因。
+    stop_note: Option<String>,
     /// 连续异常次数（G32：指数退避 1s→8s；10 次升级触发 failure-dump 信号）。
     consecutive_errors: u32,
     /// 虚拟手柄提交失败计数与重建决策（G32：3 次失败重建，2 次重建失败放弃）。
@@ -380,6 +397,7 @@ impl BotEngine {
             liveness_since: None,
             liveness_actions: 0,
             input_not_responding: false,
+            stop_note: None,
             consecutive_errors: 0,
             pad_rebuild: PadRebuildTracker::new(),
             failure_dump_requested: false,
@@ -584,6 +602,7 @@ impl BotEngine {
         self.liveness_since = None;
         self.liveness_actions = 0;
         self.input_not_responding = false;
+        self.stop_note = None;
         self.consecutive_errors = 0;
         self.failure_dump_requested = false;
         self.park_blind_count = 0;
@@ -623,6 +642,13 @@ impl BotEngine {
             let cfg = self.cfg.clone();
             if self.scenarios[i].check_match_stop(m, k, &cfg) {
                 self.stopped = true;
+                // 场次达标：优先用场景给的详细原因（几场 / 哪一项达标），
+                // 场景没给就报一句带数字的通用原因，不再静默停机。
+                self.stop_note = Some(
+                    self.scenarios[i]
+                        .stop_reason()
+                        .unwrap_or_else(|| format!("已完成 {m} 场（关键 {k} 场），达到设定的场次上限，自动停止挂机")),
+                );
             }
         }
     }
@@ -774,6 +800,13 @@ impl BotEngine {
         std::mem::replace(&mut self.failure_dump_requested, false)
     }
 
+    /// 取走本次停机的原因（消费一次）。宿主在观察到 `is_stopped()` 变真时
+    /// 读一次，写进运行日志与前端「停止原因」。`None` = 用户自己按了停止，
+    /// 或没有任何需要解释的原因。
+    pub fn take_stop_note(&mut self) -> Option<String> {
+        self.stop_note.take()
+    }
+
     /// 每日统计会话收尾（G12）：停止时调 `end_session` 落盘。
     fn end_daily_session(&mut self) {
         if let Some(store) = self.daily_stats.as_mut() {
@@ -895,6 +928,11 @@ impl BotEngine {
         if stop {
             self.stopped = true;
             out.stop_requested = true;
+            self.stop_note = Some(
+                self.scenarios[i]
+                    .stop_reason()
+                    .unwrap_or_else(|| "场景判定任务已完成，自动停止挂机".to_string()),
+            );
             if restart {
                 out.restart_requested = true;
             }
@@ -1162,6 +1200,7 @@ impl BotEngine {
                         {
                             self.input_not_responding = true;
                             self.stopped = true;
+                            self.stop_note = Some(INPUT_DEAD_NOTE.to_string());
                             return BotAction::Nothing;
                         }
                     }

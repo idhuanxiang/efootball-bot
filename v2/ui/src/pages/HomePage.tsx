@@ -557,6 +557,11 @@ export default function HomePage({
           最近错误：{bot.last_error}
         </p>
       ) : null}
+      {!bot?.running && bot?.stop_reason ? (
+        <p className="whitespace-pre-wrap text-sm" style={{ color: "var(--text-secondary)" }}>
+          停止原因：{bot.stop_reason}
+        </p>
+      ) : null}
       {bot?.last_action ? (
         <p className="text-sm" style={{ color: "var(--text-secondary)" }}>
           最近动作：{formatLastAction(bot.last_action)}

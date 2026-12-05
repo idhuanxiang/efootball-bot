@@ -40,6 +40,16 @@ pub trait Scenario: Send {
         false
     }
 
+    /// 停机原因（一句人话，如「已达到设定组别 3」）。
+    ///
+    /// 引擎在停机那一刻读一次，宿主写进运行日志与前端「停止原因」。
+    /// 默认 `None` = 由引擎按场次计数兜底出一句通用原因。
+    /// 2026-12-05 之前这里没有出口：明明是按设定完成的任务，界面上却和
+    /// 崩溃一样只显示「已停止」。
+    fn stop_reason(&self) -> Option<String> {
+        None
+    }
+
     /// 场景子流程攒下的日志行（消费一次）。引擎每轮 `run_step` 后调
     /// `BotEngine::poll_side_channels` 读走，宿主记环；默认无日志。
     fn take_pending_logs(&mut self) -> Vec<String> {

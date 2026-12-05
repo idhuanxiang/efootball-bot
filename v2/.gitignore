@@ -10,3 +10,6 @@ ui/dist
 # Env / logs
 .env
 *.log
+
+# 打包资源暂存目录（build.rs 从 C# 工程/ vendor 复制，不进版本库）
+src-tauri/resources

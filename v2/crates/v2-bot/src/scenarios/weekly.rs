@@ -546,6 +546,8 @@ pub struct WeeklyScenario {
     /// 不在未知落点盲按 A（见 `handle_handoff`）。
     handoff_force: bool,
     stop_requested: bool,
+    /// 请求停机的原因（人话，引擎停机瞬间取走写日志/前端）。
+    stop_reason: Option<String>,
     last_screen: MenuScreen,
     last_wk: WkScreen,
     streak: i32,
@@ -587,6 +589,7 @@ impl WeeklyScenario {
             handoff_done: false,
             handoff_force: false,
             stop_requested: false,
+            stop_reason: None,
             last_screen: MenuScreen::Unknown,
             last_wk: WkScreen::None,
             streak: 0,
@@ -625,8 +628,18 @@ impl WeeklyScenario {
     pub fn check_match_stop(&mut self, matches_done: i32, cfg: &AppConfig) -> bool {
         if cfg.weekly.stop_after_matches > 0 && matches_done >= cfg.weekly.stop_after_matches {
             self.stop_requested = true;
+            self.stop_reason = Some(format!(
+                "已完成 {matches_done} 场，达到设定的 {} 场上限，自动停止挂机",
+                cfg.weekly.stop_after_matches
+            ));
         }
         self.stop_requested
+    }
+
+    /// 停机原因（人话）。`None` = 没有需要解释的原因。
+    #[must_use]
+    pub fn stop_reason(&self) -> Option<String> {
+        self.stop_reason.clone()
     }
 
     fn set_phase(&mut self, phase: WkPhase) {
@@ -642,6 +655,7 @@ impl WeeklyScenario {
             return BotAction::Back;
         }
         self.stop_requested = true;
+        self.stop_reason = Some("周活动已全部刷完，自动停止挂机".to_string());
         BotAction::Nothing
     }
 
@@ -988,6 +1002,8 @@ impl WeeklyScenario {
                 self.pick_escapes += 1;
                 if self.pick_escapes > 3 {
                     self.stop_requested = true;
+                    self.stop_reason =
+                        Some("周活动选项目录连续 4 次没能选中，已停止挂机".to_string());
                     return Some(BotAction::Nothing);
                 }
                 self.pick_random_pressed = false;
@@ -1342,6 +1358,10 @@ impl Scenario for WeeklyScenario {
     // M2 遗留边信道：委托给固有方法（`Self::…` 调固有方法，避免递归）。
     fn should_stop(&self) -> bool {
         Self::should_stop(self)
+    }
+
+    fn stop_reason(&self) -> Option<String> {
+        Self::stop_reason(self)
     }
 
     fn take_handoff(&mut self) -> Option<String> {

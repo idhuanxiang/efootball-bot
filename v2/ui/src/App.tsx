@@ -26,6 +26,7 @@ import { ThemeDialog } from "./components/ThemeDialog";
 import HomePage from "./pages/HomePage";
 import BotPage from "./pages/BotPage";
 import LogsPage from "./pages/LogsPage";
+import OverlayPage from "./pages/OverlayPage";
 import AboutPage from "./pages/AboutPage";
 import LegalPage from "./pages/LegalPage";
 import ToolsPage from "./pages/ToolsPage";
@@ -621,7 +622,9 @@ export default function App() {
       <ThemeProvider>
         <MotionProvider>
           <BotEventProvider>
-            {label === "log-window" ? (
+            {label === "overlay" ? (
+              <OverlayPage />
+            ) : label === "log-window" ? (
               <ToastProvider>
                 <div className="h-full overflow-y-auto p-4">
                   <LogsPage />

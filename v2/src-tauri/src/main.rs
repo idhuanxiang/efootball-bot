@@ -13,9 +13,11 @@ mod http_client;
 mod lan_server;
 mod notification;
 mod notifier;
+mod overlay;
 mod parker;
 mod restart;
 mod sampling;
+mod single_instance;
 mod tools;
 /// 托盘最小化只在 Windows 编译（钩子在 Windows 真机循环里；Linux 是
 /// 降级循环，引擎不会自停到这里）。
@@ -59,21 +61,43 @@ fn ping() -> String {
     format!("pong {secs}")
 }
 
-/// 按 `Appearance.World` 选窗口材质（Glass 世界 → Acrylic，
-/// Fluent 世界 → Mica；与原版 `MainWindow.Appearance` 的材质映射同款），
-/// 启动时与 set_config 后共用同一入口。
-/// `Backdrop` 只作变化触发条件（set_config 命令里比对），不参与选材；
-/// 要按 Backdrop 选材是后续项，见遗留问题。失败静默：窗口保持旧材质，
-/// 不挡保存/启动。
+/// 按 `Appearance.World` + `Appearance.Backdrop` 选窗口材质。
+///
+/// 对应 C# `ThemeManager.ApplyWindowBackdrop(preference, world)`：
+/// 偏好决定想要 Acrylic 还是 Mica（`none` = 明确不要材质），世界再兜一层——
+/// Glass 世界下 Mica 会被换成 Acrylic（Mica 是壁纸采样，跟“玻璃”观感冲突），
+/// Fluent 世界下 Acrylic 换成 Mica。两者都没有时按世界给默认。
+///
+/// 2026-12-05 之前只读 `world`：主题对话框里切 Acrylic/Mica 存进配置
+/// 却完全没效果（`Backdrop` 只在 set_config 里当变化触发条件）。
+/// 失败静默：窗口保持旧材质，不挡保存/启动。
 #[cfg(target_os = "windows")]
-pub(crate) fn apply_appearance_vibrancy(window: &tauri::WebviewWindow, world: &str) {
-    if world.eq_ignore_ascii_case("Glass") {
-        let _ = window_vibrancy::apply_acrylic(window, None);
-    } else {
-        // Fluent（含未知值）：Mica 优先，不可用时回落 Acrylic。
+pub(crate) fn apply_appearance_vibrancy(
+    window: &tauri::WebviewWindow,
+    world: &str,
+    backdrop: &str,
+) {
+    let glass = world.eq_ignore_ascii_case("Glass");
+    let want = backdrop.trim().to_ascii_lowercase();
+    // `none`：用户明确要“不要底纹”，两种都清掉（C# `RemoveBackdrop` 同款）。
+    if want == "none" {
+        let _ = window_vibrancy::clear_acrylic(window);
+        let _ = window_vibrancy::clear_mica(window);
+        return;
+    }
+    // 世界优先：Glass ↔ Acrylic、Fluent ↔ Mica；未指定（空/auto）时按世界取默认。
+    let use_mica = match want.as_str() {
+        "mica" | "tabbed" => !glass,
+        "acrylic" => false,
+        // 空 / auto / 未知值：跟世界走。
+        _ => !glass,
+    };
+    if use_mica {
         if window_vibrancy::apply_mica(window, Some(true)).is_err() {
             let _ = window_vibrancy::apply_acrylic(window, None);
         }
+    } else {
+        let _ = window_vibrancy::apply_acrylic(window, None);
     }
 }
 
@@ -190,6 +214,21 @@ fn main() {
     if let Some(code) = run_pad_config_mode() {
         std::process::exit(code);
     }
+    // 单实例：已有实例在跑就把它的窗口叫到前台，本进程安静退出。
+    // 两个实例抢同一游戏窗口/虚拟手柄会把动作翻倍（见 single_instance.rs）。
+    // `--updated` 是自动更新拉起的那个新实例：旧进程可能还没退完，
+    // 此时要给旧进程留时间释放锁，不能一看到占用就退出（否则更新完程序没了）。
+    let is_updated_launch = std::env::args().any(|a| a == "--updated");
+    let got_lock = if is_updated_launch {
+        single_instance::acquire_waiting(15_000)
+    } else {
+        single_instance::acquire()
+    };
+    if !got_lock {
+        single_instance::activate_existing();
+        file_log::write("info", "已有一个实例在运行，本次启动已退出并把原窗口叫到前台");
+        std::process::exit(0);
+    }
     // `--updated`：更新后的新实例启动参数（C# `FinalizeAfterUpdate` 的
     // DeleteOld 分支同款）：新实例稳定 10 秒后删掉旧 exe 的 `.old` 备份。
     // 后台线程做，不阻塞启动、不建窗口。
@@ -299,8 +338,10 @@ fn main() {
                 //（Glass→Acrylic，Fluent→Mica，与 set_config 后同款），
                 // 不要再永远 Mica 优先——Glass 用户启动后不应等到第一次
                 // set_config 才见到玻璃效果。
-                let world = host.load_config().appearance.world.clone();
-                apply_appearance_vibrancy(&window, &world);
+                let cfg_now = host.load_config();
+                let world = cfg_now.appearance.world.clone();
+                let backdrop = cfg_now.appearance.backdrop.clone();
+                apply_appearance_vibrancy(&window, &world, &backdrop);
                 file_log::write(
                     "info",
                     &format!("启动阶段：主窗口已取到，窗口材质已按 {world} 应用"),
@@ -345,19 +386,22 @@ fn main() {
             fastgithub::fastgithub_status,
             fastgithub::measure_github_hosts,
             fastgithub::measure_github_hosts_cancel,
-            bot_host::net_status,
-            bot_host::net_measure_all,
-            bot_host::net_targets,
-            bot_host::net_add_target,
-            bot_host::net_remove_target,
-            bot_host::net_set_monitor,
-            bot_host::net_start_monitor,
-            bot_host::net_stop_monitor,
-            bot_host::net_recent_matches,
-            bot_host::net_p2p_status,
-            bot_host::net_p2p_enable,
-            bot_host::net_p2p_disable,
-            bot_host::net_measure_cancel,
+            bot_host::net_cmds::net_status,
+            bot_host::net_cmds::net_measure_all,
+            bot_host::net_cmds::net_targets,
+            bot_host::net_cmds::net_add_target,
+            bot_host::net_cmds::net_remove_target,
+            bot_host::net_cmds::net_set_monitor,
+            bot_host::net_cmds::net_start_monitor,
+            bot_host::net_cmds::net_stop_monitor,
+            bot_host::net_cmds::net_recent_matches,
+            bot_host::net_cmds::net_p2p_status,
+            bot_host::net_cmds::net_p2p_enable,
+            bot_host::net_cmds::net_p2p_disable,
+            bot_host::net_cmds::net_measure_cancel,
+            overlay::overlay_open,
+            overlay::overlay_close,
+            overlay::overlay_status,
             tools::get_readiness,
             tools::launch_game,
             tools::open_game_settings,
@@ -366,9 +410,9 @@ fn main() {
             tools::open_path,
             tools::open_url,
             tools::rescue_game_window,
-            tools::check_update,
-            tools::startup_update_check,
-            tools::apply_update,
+            tools::updates::check_update,
+            tools::updates::startup_update_check,
+            tools::updates::apply_update,
             tools::system_notify_test,
             tools::ensure_model_pack,
             tools::prematch,

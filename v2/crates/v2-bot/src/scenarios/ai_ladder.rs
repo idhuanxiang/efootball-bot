@@ -170,6 +170,8 @@ pub struct AiLadderScenario {
     last_division: Option<i32>,
     last_rating: Option<i32>,
     stop_requested: bool,
+    /// 请求停机的原因（人话，引擎停机瞬间取走写日志/前端）。
+    stop_reason: Option<String>,
     last_screen: MenuScreen,
     last_al: AlScreen,
     streak: i32,
@@ -204,6 +206,7 @@ impl AiLadderScenario {
             last_division: None,
             last_rating: None,
             stop_requested: false,
+            stop_reason: None,
             last_screen: MenuScreen::Unknown,
             last_al: AlScreen::None,
             streak: 0,
@@ -239,8 +242,18 @@ impl AiLadderScenario {
         if cfg.ai_ladder.stop_after_matches > 0 && matches_done >= cfg.ai_ladder.stop_after_matches
         {
             self.stop_requested = true;
+            self.stop_reason = Some(format!(
+                "已完成 {matches_done} 场，达到设定的 {} 场上限，自动停止挂机",
+                cfg.ai_ladder.stop_after_matches
+            ));
         }
         self.stop_requested
+    }
+
+    /// 停机原因（人话）。`None` = 没有需要解释的原因。
+    #[must_use]
+    pub fn stop_reason(&self) -> Option<String> {
+        self.stop_reason.clone()
     }
 
     fn set_phase(&mut self, phase: AlPhase) {
@@ -415,6 +428,8 @@ impl AiLadderScenario {
             let stop_rating = cfg.ai_ladder.stop_at_rating;
             if stop_rating > 0 && rating >= stop_rating {
                 self.stop_requested = true;
+                self.stop_reason =
+                    Some(format!("当前实力评分 {rating}，已达到设定的 {stop_rating}，自动停止挂机"));
                 return Some(BotAction::Nothing);
             }
         }
@@ -431,6 +446,8 @@ impl AiLadderScenario {
             let stop_at = cfg.ai_ladder.stop_at_division;
             if (1..=10).contains(&stop_at) && div <= stop_at {
                 self.stop_requested = true;
+                self.stop_reason =
+                    Some(format!("当前已到组别 {div}，达到设定的组别 {stop_at}，自动停止挂机"));
                 return Some(BotAction::Nothing);
             }
         }
@@ -500,6 +517,10 @@ impl Scenario for AiLadderScenario {
     // M2 遗留边信道：委托给固有方法（`Self::…` 调固有方法，避免递归）。
     fn should_stop(&self) -> bool {
         Self::should_stop(self)
+    }
+
+    fn stop_reason(&self) -> Option<String> {
+        Self::stop_reason(self)
     }
 
     fn check_match_stop(

@@ -2046,7 +2046,13 @@ export default function SettingsPage({
         title: "自学习",
         desc: "录制只监听物理手柄白名单按键与 RT，仅游戏窗口前台生效；轨迹只存 OCR 词 + 检测计数 + 按键到 data\\traces\\，不存截图、不联网。复现时画面不匹配就停手，连续 3 次不匹配自动交回正常挂机。",
         keywords: "自学习 轨迹 录制 复现 teaching 开发者",
-        paths: ["Learning.TeachingEnabled", "Learning.TeachingMode", "Learning.TeachingTraceName"],
+        paths: [
+          "Learning.TeachingEnabled",
+          "Learning.TeachingMode",
+          "Learning.TeachingTraceName",
+          "Learning.TeachingSimilarity",
+          "Learning.TeachingMaxMisses",
+        ],
         render: (d, p) => (
           <span className="flex flex-wrap items-center gap-2">
             <Toggle
@@ -2083,6 +2089,38 @@ export default function SettingsPage({
                 onChange={(v) =>
                   p((c) => {
                     c.Learning = { ...(c.Learning ?? {}), TeachingTraceName: v };
+                  })
+                }
+              />
+            </span>
+            {/* 复现时的两道门：画面相似度低于阈值就停手；连续不匹配
+                `TeachingMaxMisses` 次自动交回正常挂机。默认 0.82 / 3 与
+                C# 一致，之前这两项只能改配置文件。 */}
+            <span className="flex items-center gap-1 text-sm">
+              <span style={{ color: "var(--text-muted)" }}>相似度</span>
+              <DecimalField
+                value={d.Learning?.TeachingSimilarity ?? 0.82}
+                ariaLabel="画面相似度阈值"
+                min={0.5}
+                max={1}
+                onChange={(v) =>
+                  p((c) => {
+                    c.Learning = { ...(c.Learning ?? {}), TeachingSimilarity: v };
+                  })
+                }
+              />
+            </span>
+            <span className="flex items-center gap-1 text-sm">
+              <span style={{ color: "var(--text-muted)" }}>连续失配</span>
+              <NumberField
+                value={d.Learning?.TeachingMaxMisses ?? 3}
+                ariaLabel="连续失配次数上限"
+                min={1}
+                max={20}
+                suffix="次后交回"
+                onChange={(v) =>
+                  p((c) => {
+                    c.Learning = { ...(c.Learning ?? {}), TeachingMaxMisses: v };
                   })
                 }
               />

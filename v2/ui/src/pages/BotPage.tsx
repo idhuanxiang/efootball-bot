@@ -829,7 +829,9 @@ export default function BotPage({
     const t = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(t);
   }, [status?.running]);
-  // 右栏宽（拖动调宽，落本地记忆）与折叠态。
+  // 右栏宽（拖动调宽，落本地记忆 + 写回配置）与折叠态。
+  // 本地记忆负责“立刻可用”（不用等配置读完），配置里的
+  // `Appearance.RightPanelWidth` 才是跨机器/清缓存后仍生效的那份。
   const [railWidth, setRailWidth] = useState(() => {
     try {
       const v = Number(localStorage.getItem(RAIL_WIDTH_KEY));
@@ -840,6 +842,39 @@ export default function BotPage({
   });
   const railWidthRef = useRef(railWidth);
   const [railCollapsed, setRailCollapsed] = useState(false);
+  // 配置到手且本地没有记忆时，用配置里的宽度（换机器/清缓存后还原）。
+  useEffect(() => {
+    if (!config) return;
+    let hasLocal = false;
+    try {
+      hasLocal = localStorage.getItem(RAIL_WIDTH_KEY) !== null;
+    } catch {
+      /* 读不到 localStorage 就当没有记忆 */
+    }
+    if (hasLocal) return;
+    const v = Number(config.Appearance?.RightPanelWidth ?? 0);
+    if (Number.isFinite(v) && v >= 280 && v <= 520) {
+      railWidthRef.current = v;
+      setRailWidth(v);
+    }
+  }, [config]);
+  // 拖动结束：先落本地，再回写配置（失败只影响跨机器记忆，不影响本次宽度）。
+  const persistRailWidth = useCallback(async (w: number) => {
+    try {
+      localStorage.setItem(RAIL_WIDTH_KEY, String(w));
+    } catch {
+      /* 本地写失败不影响本次宽度 */
+    }
+    try {
+      const cfg = await getConfig();
+      await setConfig({
+        ...cfg,
+        Appearance: { ...(cfg.Appearance ?? {}), RightPanelWidth: w },
+      });
+    } catch {
+      /* 配置回写失败不打扰用户：下次拖动会再试 */
+    }
+  }, []);
   const onRailDragStart = useCallback(
     (e: React.PointerEvent) => {
       e.preventDefault();
@@ -853,16 +888,12 @@ export default function BotPage({
       const onUp = () => {
         document.removeEventListener("pointermove", onMove);
         document.removeEventListener("pointerup", onUp);
-        try {
-          localStorage.setItem(RAIL_WIDTH_KEY, String(railWidthRef.current));
-        } catch {
-          /* 记忆写失败不影响本次宽度 */
-        }
+        void persistRailWidth(railWidthRef.current);
       };
       document.addEventListener("pointermove", onMove);
       document.addEventListener("pointerup", onUp);
     },
-    [],
+    [persistRailWidth],
   );
   const hotkeySpec = config?.Hotkey
     ? hotkeySpecDisplay(
@@ -1002,6 +1033,11 @@ export default function BotPage({
             最近错误：{status.last_error}
           </p>
         )}
+        {!status.running && status.stop_reason ? (
+          <p className="mt-1 whitespace-pre-wrap text-sm" style={{ color: "var(--text-secondary)" }}>
+            停止原因：{status.stop_reason}
+          </p>
+        ) : null}
         {status.warnings && status.warnings.length > 0 ? (
           <p className="mt-1 text-sm" style={{ color: "var(--warn)" }}>
             {status.warnings.join("；")}

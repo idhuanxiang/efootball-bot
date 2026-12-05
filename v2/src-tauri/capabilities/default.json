@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2/capability",
-  "description": "M0 default capability: core defaults for the main window, the in-game net overlay, and the standalone log/preview windows (all load the same frontend; overlay calls net_status, log-window calls get_logs + listens bot-event, preview-window calls preview_frame). B7: the two standalone labels must be listed here or the new windows get zero permissions (invoke + listen denied). core:webview:allow-create-webview-window is NOT in the webview default set, so creating the windows from JS needs it explicitly; core:window:allow-set-focus is likewise not in the window default set (openWindow.ts focuses an existing window). Window controls: core:window:default only carries getters + allow-internal-toggle-maximize, so the custom titlebar (minimize / toggle-maximize / close, top-bar drag region, overlay double-click center) needs allow-minimize / allow-toggle-maximize / allow-maximize / allow-close / allow-center / allow-start-dragging explicitly — without them the IPC calls reject and the buttons silently do nothing.",
+  "description": "M0 default capability: core defaults for the main window, the in-game net overlay, and the standalone log/preview windows and the in-game latency overlay (all load the same frontend; overlay calls net_status, log-window calls get_logs + listens bot-event, preview-window calls preview_frame). B7: the two standalone labels must be listed here or the new windows get zero permissions (invoke + listen denied). core:webview:allow-create-webview-window is NOT in the webview default set, so creating the windows from JS needs it explicitly; core:window:allow-set-focus is likewise not in the window default set (openWindow.ts focuses an existing window). Window controls: core:window:default only carries getters + allow-internal-toggle-maximize, so the custom titlebar (minimize / toggle-maximize / close, top-bar drag region, overlay double-click center) needs allow-minimize / allow-toggle-maximize / allow-maximize / allow-close / allow-center / allow-start-dragging explicitly — without them the IPC calls reject and the buttons silently do nothing.",
   "identifier": "default",
   "permissions": [
     "core:default",
@@ -16,6 +16,7 @@
   "windows": [
     "main",
     "log-window",
-    "preview-window"
+    "preview-window",
+    "overlay"
   ]
 }

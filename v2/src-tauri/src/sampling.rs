@@ -304,7 +304,14 @@ pub fn write_labels(dir: &Path, stem: &str, audit: &LabelAudit) -> LabelWrite {
     }
     if !audit.clean.is_empty() {
         let lines: Vec<String> = audit.clean.iter().map(CleanYoloBox::to_yolo_line).collect();
-        let _ = std::fs::write(dir.join(format!("{stem}.txt")), lines.join("\n") + "\n");
+        // 标签写失败要留痕：PNG 写成功、txt 没写成的样本，后面会被当成
+        // “无目标的负样本”喂回去（`CleanBoxes.Count==0` 那条老坑）。
+        if let Err(e) = std::fs::write(dir.join(format!("{stem}.txt")), lines.join("\n") + "\n") {
+            crate::file_log::write(
+                "warn",
+                &format!("采样标签写入失败（该帧会被当成负样本）：{stem}.txt：{e}"),
+            );
+        }
         write_classes_txt(dir);
         if !audit.review.is_empty() {
             write_review_txt(dir, stem, &audit.review);
@@ -631,9 +638,12 @@ fn sample_item_from_path(data_dir: &Path, path: &Path, source: &str, date_dir: &
         .file_stem()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    // 相对路径统一用正斜杠：Windows 上 `to_string_lossy` 会给出
+    // `captures\20261205\120000.png`，前端拿它做展示/拼接会与
+    // Linux 表现不一致（单测也一直因此在本机失败）。
     let rel_path = path
         .strip_prefix(data_dir)
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_else(|_| name.clone());
     let meta_path = path.with_extension("meta.json");
     let meta: Option<serde_json::Value> = std::fs::read_to_string(&meta_path)

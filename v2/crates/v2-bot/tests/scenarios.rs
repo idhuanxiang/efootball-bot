@@ -481,6 +481,26 @@ fn my_league_check_match_stop_thresholds() {
     assert!(s2.check_match_stop(0, 1, &c));
 }
 
+#[test]
+fn my_league_stop_reason_is_human_readable() {
+    // 2026-12-05：按设定场次停机时界面只显示「已停止」，与崩溃无法区分。
+    // 现在场景要给出原因，引擎原样带到日志与「停止原因」。
+    let mut s = MyLeagueScenario::new();
+    let mut c = cfg();
+    c.my_league.stop_after_matches = 2;
+    assert!(s.stop_reason().is_none());
+    assert!(s.check_match_stop(2, 0, &c));
+    let reason = s.stop_reason().expect("达标必须有原因");
+    assert!(reason.contains('2'), "原因里要有场次数：{reason}");
+    assert!(reason.contains("停止"), "原因要说清是自动停止：{reason}");
+
+    // 关键场次优先覆盖总场次那一条（更贴近用户设定）。
+    let mut s2 = MyLeagueScenario::new();
+    c.my_league.stop_after_key_matches = 1;
+    assert!(s2.check_match_stop(0, 1, &c));
+    assert!(s2.stop_reason().expect("原因").contains("关键比赛"));
+}
+
 // ---------- MyLeague：OnlyKeyMatches 重启保护 ----------
 
 fn skip_cfg() -> AppConfig {

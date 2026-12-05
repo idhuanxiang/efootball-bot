@@ -348,6 +348,8 @@ pub struct MyLeagueScenario {
     last_screen: MenuScreen,
     streak: i32,
     stop_requested: bool,
+    /// 请求停机时记下的原因（人话，引擎停机瞬间取走写日志/前端）。
+    stop_reason: Option<String>,
     /// 待发动作队列创建时的界面（B8 守卫：排空期间分类变了就清队列交回决策）。
     seq_screen: Option<MenuScreen>,
     /// 测试钩子：覆盖跳过倒计时（C# 下限 60s，单测用 0 立即触发）。
@@ -425,6 +427,7 @@ impl MyLeagueScenario {
             last_screen: MenuScreen::Unknown,
             streak: 0,
             stop_requested: false,
+            stop_reason: None,
             seq_screen: None,
             skip_delay_override_secs: None,
             unknown_streak: 0,
@@ -450,6 +453,12 @@ impl MyLeagueScenario {
     #[must_use]
     pub fn should_stop(&self) -> bool {
         self.stop_requested || (self.swap_test_only && self.swap_seen && !self.swap_active)
+    }
+
+    /// 停机原因（人话）。`None` = 没有需要解释的原因。
+    #[must_use]
+    pub fn stop_reason(&self) -> Option<String> {
+        self.stop_reason.clone()
     }
 
     /// 是否已请求重启游戏（跳过普通比赛）。引擎读到后执行重启。
@@ -544,11 +553,19 @@ impl MyLeagueScenario {
         if cfg.my_league.stop_after_matches > 0 && matches_done >= cfg.my_league.stop_after_matches
         {
             self.stop_requested = true;
+            self.stop_reason = Some(format!(
+                "已完成 {matches_done} 场，达到设定的 {} 场上限，自动停止挂机",
+                cfg.my_league.stop_after_matches
+            ));
         }
         if cfg.my_league.stop_after_key_matches > 0
             && key_matches_done >= cfg.my_league.stop_after_key_matches
         {
             self.stop_requested = true;
+            self.stop_reason = Some(format!(
+                "已完成 {key_matches_done} 场关键比赛，达到设定的 {} 场上限，自动停止挂机",
+                cfg.my_league.stop_after_key_matches
+            ));
         }
         self.stop_requested
     }
@@ -921,6 +938,10 @@ impl MyLeagueScenario {
         let round = self.difficulty_confirm_round;
         if round > 9 {
             self.stop_requested = true;
+            self.stop_reason = Some(
+                "难度选择页连续 9 轮没能确认，已停止挂机（请检查游戏语言/难度页是否改版）"
+                    .to_string(),
+            );
             return BotAction::Wait(3500);
         }
         match difficulty_leg_plan(round) {
@@ -951,6 +972,7 @@ impl MyLeagueScenario {
     ) -> Option<BotAction> {
         if self.swap_test_only && self.swap_seen && !self.swap_active {
             self.stop_requested = true;
+            self.stop_reason = Some("满级换人路径自检已跑完一轮，停止挂机（仅验证路径）".to_string());
             return Some(BotAction::Nothing);
         }
         if self.swap_active {
@@ -1283,6 +1305,10 @@ impl Scenario for MyLeagueScenario {
     // M2 遗留边信道：委托给固有方法（`Self::…` 调固有方法，避免递归）。
     fn should_stop(&self) -> bool {
         Self::should_stop(self)
+    }
+
+    fn stop_reason(&self) -> Option<String> {
+        Self::stop_reason(self)
     }
 
     fn take_restart_request(&mut self) -> bool {

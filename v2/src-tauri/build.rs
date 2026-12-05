@@ -1,4 +1,19 @@
+//! 构建脚本：DPI 清单 + 打包资源归位。
+//!
+//! 资源归位（2026-12-05）：`tauri.conf.json` 的 `bundle.resources` 原来
+//! 直接指向 `../../src/EfootballBot/models/` 与 `../../tools/xinput-proxy/`，
+//! 也就是**v2 的安装包依赖 C# 工程目录**——v2 单独检出、或者哪天 C# 目录
+//! 挪走/改名，`tauri build` 就在打包阶段报一句语焉不详的“资源不存在”。
+//! 现在改成：构建期把模型与三个 DLL 复制到 `src-tauri/resources/`
+//!（gitignore，产物目录），配置只引用 v2 自己的相对路径。
+//!
+//! 源仍是 C# 工程里那一份（模型只训练/更新一次，不复制两份进版本库）；
+//! 只有路径耦合被收进这一个函数，以后模型搬家只改这里。
+
+use std::path::{Path, PathBuf};
+
 fn main() {
+    stage_resources();
     // PerMonitorV2 DPI 清单（`app.manifest`）：嵌进 Windows exe。
     // 注意：`app_manifest()` 要的是清单内容本身，不是文件路径——传
     // `"app.manifest"` 只会把这 13 个字符当成清单，是错的；这里用
@@ -37,4 +52,104 @@ fn main() {
         ),
     )
     .expect("tauri build failed");
+}
+
+/// 把打包要用的模型与 DLL 复制到 `src-tauri/resources/`。
+///
+/// 只做「缺了才复制 / 大小变了才覆盖」，同一份源重复构建不会反复搬 35MB。
+/// 源目录找不到时只告警不中断：`cargo check` 不该因为资源缺失而失败，
+/// 真正打不出包时 `tauri build` 会在打包阶段点名缺哪个文件。
+fn stage_resources() {
+    let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let Some(v2) = manifest.parent() else {
+        return;
+    };
+    let Some(repo) = v2.parent() else {
+        return;
+    };
+    let stage = manifest.join("resources");
+
+    // 模型（C# 工程是唯一真源；这里只搬路径，不产生第二份维护点）。
+    stage_dir(
+        &repo.join("src/EfootballBot/models/v6"),
+        &stage.join("models/v6"),
+    );
+    stage_dir(
+        &repo.join("src/EfootballBot/models/yolo"),
+        &stage.join("models/yolo"),
+    );
+
+    // 运行时 DLL：ORT / ViGEm 走 v2 自己的 vendor，手柄代理走 tools。
+    stage_file(
+        &v2.join("vendor/onnxruntime.dll"),
+        &stage.join("onnxruntime.dll"),
+    );
+    stage_file(
+        &v2.join("vendor/vigem_client.dll"),
+        &stage.join("vigem_client.dll"),
+    );
+    stage_file(
+        &repo.join("tools/xinput-proxy/xinput1_3.dll"),
+        &stage.join("xinput1_3.dll"),
+    );
+    stage_file(
+        &repo.join("tools/xinput-proxy/xinput1_4.dll"),
+        &stage.join("xinput1_4.dll"),
+    );
+}
+
+fn stage_dir(src: &Path, dst: &Path) {
+    println!("cargo:rerun-if-changed={}", src.display());
+    if !src.is_dir() {
+        println!(
+            "cargo:warning=打包资源源目录不存在：{}（安装包里的模型会缺文件）",
+            src.display()
+        );
+        return;
+    }
+    if let Err(e) = copy_dir_if_needed(src, dst) {
+        println!("cargo:warning=复制模型目录失败 {}：{e}", src.display());
+    }
+}
+
+fn copy_dir_if_needed(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            copy_dir_if_needed(&from, &to)?;
+        } else {
+            copy_file_if_needed(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+fn stage_file(src: &Path, dst: &Path) {
+    println!("cargo:rerun-if-changed={}", src.display());
+    if !src.is_file() {
+        println!(
+            "cargo:warning=打包资源不存在：{}（安装包会缺这个文件）",
+            src.display()
+        );
+        return;
+    }
+    if let Err(e) = copy_file_if_needed(src, dst) {
+        println!("cargo:warning=复制 {} 失败：{e}", src.display());
+    }
+}
+
+/// 目标不存在或大小不同才复制（模型文件改版必定大小不同）。
+fn copy_file_if_needed(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if let (Ok(a), Ok(b)) = (std::fs::metadata(src), std::fs::metadata(dst)) {
+        if a.len() == b.len() {
+            return Ok(());
+        }
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::copy(src, dst).map(|_| ())
 }

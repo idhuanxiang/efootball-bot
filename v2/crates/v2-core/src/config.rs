@@ -2234,6 +2234,11 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// 只在 Linux 上跑：这个用例靠 `/proc` 不可写来制造 IO 错误。Windows 上
+    /// `/proc` 会被当成当前盘的 `\proc` 目录**真的建出来**（C:\proc 污染），
+    /// 而且建目录能成功，`unwrap_err()` 直接 panic——本机跑一直是红。
+    /// Windows 侧的“写盘失败不误判为腐蚀”由 `save_to` 的 temp+rename 覆盖。
+    #[cfg(not(target_os = "windows"))]
     #[test]
     fn update_on_disk_io_error_is_not_corrupt() {
         // /proc 不可写：load 读不到文件 → 默认配置；save 建目录失败 → IO 错误，

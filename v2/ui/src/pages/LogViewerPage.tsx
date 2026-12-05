@@ -1,3 +1,4 @@
+import { lineColor, lineRank } from "../logLevel";
 import {
   useCallback,
   useEffect,
@@ -34,22 +35,6 @@ const FILTERS: { id: HistoryFilter; name: string }[] = [
   { id: "Key", name: "关键" },
   { id: "Warn", name: "警告" },
 ];
-
-function lineRank(line: string): number {
-  const l = line.toLowerCase();
-  if (l.includes("error") || l.includes("fatal")) return 4;
-  if (l.includes("warn")) return 3;
-  if (l.includes("debug") || l.includes("trace")) return 1;
-  return 2;
-}
-
-function lineColor(line: string): string {
-  const r = lineRank(line);
-  if (r >= 4) return "var(--danger)";
-  if (r === 3) return "var(--warn)";
-  if (r <= 1) return "var(--text-muted)";
-  return "var(--text-primary)";
-}
 
 function dirOf(path: string): string {
   const i = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));

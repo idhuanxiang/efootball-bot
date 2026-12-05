@@ -16,6 +16,9 @@ import {
   netSetMonitor,
   netStartMonitor,
   netStatus,
+  overlayClose,
+  overlayOpen,
+  overlayStatus,
   netStopMonitor,
   netTargets,
   sameNetStatus,
@@ -195,6 +198,8 @@ export default function NetworkPage({
   const [p2pMsg, setP2pMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  // 游戏内延迟悬浮窗（贴游戏画面右上角；开着时按钮变「关闭悬浮窗」）。
+  const [overlayOn, setOverlayOn] = useState(false);
   // F4：测速结果反馈；F8：待删除目标（Modal 确认用）
   const [measureMsg, setMeasureMsg] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<TargetDto | null>(null);
@@ -307,6 +312,13 @@ export default function NetworkPage({
     },
     [],
   );
+
+  // 悬浮窗可能被它自己的 × 关掉，进页面时对一次真实状态。
+  useEffect(() => {
+    void overlayStatus()
+      .then(setOverlayOn)
+      .catch(() => setOverlayOn(false));
+  }, []);
 
   const connected = status?.connected === true;
   const monitoring = status?.monitoring === true;
@@ -591,6 +603,24 @@ export default function NetworkPage({
           </AccentButton>
           <GhostButton onClick={onMeasureAll} disabled={busy !== null}>
             {busy === "measure" ? "测速中…" : "测速全部"}
+          </GhostButton>
+          <GhostButton
+            onClick={() => {
+              void (async () => {
+                try {
+                  if (overlayOn) {
+                    await overlayClose();
+                  } else {
+                    setActionError(await overlayOpen());
+                  }
+                  setOverlayOn(await overlayStatus());
+                } catch (e) {
+                  setActionError(friendlyInvokeError(e));
+                }
+              })();
+            }}
+          >
+            {overlayOn ? "关闭悬浮窗" : "游戏内悬浮窗"}
           </GhostButton>
           {busy === "measure" ? (
             <GhostButton onClick={() => void onMeasureCancel()}>

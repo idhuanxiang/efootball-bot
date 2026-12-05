@@ -52,7 +52,7 @@ const TOOL_ITEMS: { id: ToolItem; name: string; icon: string }[] = [
   { id: "update", name: "更新", icon: "download" },
   { id: "github", name: "GitHub", icon: "branch" },
   { id: "network", name: "网络监测", icon: "globe" },
-  { id: "logs", name: "日志历史", icon: "doc" },
+  { id: "logs", name: "日志文件", icon: "doc" },
   { id: "feedback", name: "反馈", icon: "chat" },
 ];
 

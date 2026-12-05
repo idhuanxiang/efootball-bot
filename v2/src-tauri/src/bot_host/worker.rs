@@ -1,0 +1,1742 @@
+//! 挂机工作循环（从 `bot_host` 拆出，2026-12-05）。
+//!
+//! 这里放「会话跑起来之后」的全部执行体：主循环、降级循环（无捕获设备时）、
+//! Windows 逐拍 tick、重启游戏编排、场次结束记账、手柄重建、热键轮询。
+//!
+//! 拆出来的原因与网络命令层相同：`mod.rs` 之前 5000+ 行，命令层与执行层
+//! 混在一起，改一个 tick 要在整个文件里翻。这里是纯搬运，行为未变；
+//! 子模块可以直接访问父模块 `HostState` 的私有字段（Rust 可见性规则
+//! 允许子模块看父模块私有项），所以不需要把 20 多个字段改成 `pub(crate)`。
+
+use super::*;
+
+/// 每拍轮询一次全局热键（仅 Windows；Linux 上无钩子）。
+/// 钩子回调只把动作发进 channel，这里消费并按 `HotkeyState` 折算语义；
+/// 未注册 / 无待处理动作时返回 `None`。每拍最多消费一个动作（连按
+/// 两下暂停+停止会分两拍执行，天然防抖）。
+#[cfg(target_os = "windows")]
+fn poll_hotkey(state: &Arc<Mutex<HostState>>) -> Option<v2_input::hotkey::HotkeyOutcome> {
+    lock(state).hotkey.as_mut()?.poll_outcome()
+}
+
+/// 执行一次热键动作（worker 循环顶调用）。`Pause` / `Resume` 走与 GUI
+/// 按钮同口径的 `pause_inner` / `resume_inner`（含引擎 `HotkeyState`
+/// 同步）；`Stop` 只置 worker 的 stop 标志，循环顶随即以 `UserStop`
+/// 退出——终态原因保持“用户停止”，不走引擎自停。
+/// 返回 `true` 表示调用方应立即 `continue`（Stop 已置位，直接回循环顶退出）。
+#[cfg(target_os = "windows")]
+fn apply_hotkey_outcome(
+    engine: &Arc<Mutex<Option<BotEngine>>>,
+    state: &Arc<Mutex<HostState>>,
+    stop: &Arc<AtomicBool>,
+    outcome: v2_input::hotkey::HotkeyOutcome,
+) -> bool {
+    use v2_input::hotkey::HotkeyOutcome;
+    match outcome {
+        HotkeyOutcome::Pause => {
+            pause_inner(engine, state);
+            false
+        }
+        HotkeyOutcome::Resume => {
+            resume_inner(engine, state);
+            false
+        }
+        HotkeyOutcome::Stop => {
+            stop.store(true, Ordering::Relaxed);
+            lock(state).push_log("info", "热键 Ctrl+T：已停止");
+            true
+        }
+    }
+}
+
+/// worker 循环的共享依赖（打包成结构，避免参数过多；Windows 真机循环
+/// 与降级循环共用同一份）。
+struct LoopDeps {
+    engine: Arc<Mutex<Option<BotEngine>>>,
+    state: Arc<Mutex<HostState>>,
+    stop: Arc<AtomicBool>,
+    data_dir: PathBuf,
+    ring: FrameRing,
+    notify: Arc<Feed>,
+    sampling: SharedSampling,
+}
+
+/// 后台线程入口：Windows 走真机循环，Linux 走降级循环。
+/// 降级循环本身不分平台（Windows 上外设装配失败时也退到它），
+/// 只是失败原因不同：Linux 是捕获不可用，Windows 是装配中某步失败。
+pub(super) fn worker_loop(
+    engine: Arc<Mutex<Option<BotEngine>>>,
+    state: Arc<Mutex<HostState>>,
+    stop: Arc<AtomicBool>,
+    data_dir: PathBuf,
+    ring: FrameRing,
+    notify: Arc<Feed>,
+    sampling: SharedSampling,
+) {
+    let deps = LoopDeps {
+        engine,
+        state,
+        stop,
+        data_dir,
+        ring,
+        notify,
+        sampling,
+    };
+    // Linux 降级循环不需要模型目录（Windows 真机循环才用它找 models），
+    // 但转储（G39）仍需真 data_dir，所以不丢弃，直接传下去。
+    #[cfg(target_os = "windows")]
+    return worker_loop_windows(deps);
+    #[cfg(not(target_os = "windows"))]
+    {
+        // 先调一次 `open_capturer(0)` 拿到 Linux 上真实的失败原因。
+        let reason = {
+            let guard = lock(&deps.engine);
+            match guard.as_ref() {
+                Some(e) => match e.open_capturer(0) {
+                    Ok(_) => "捕获器意外可用，但本机无手柄/视觉管线，降级为空转".to_string(),
+                    Err(err) => err.to_string(),
+                },
+                None => return,
+            }
+        };
+        worker_loop_degraded(deps, reason);
+    }
+}
+
+/// 降级循环（Linux 常态；Windows 外设装配失败时的退路）：
+/// 捕获/手柄不可用是已知事实，不伪造动作、不 panic。
+/// `reason` 已记进 `last_error`；之后每 200ms 只轮询边信道
+///（无观测时场景不会置位），`bot_status` 如实报 `running=true` 但
+/// `last_error` 非空。
+///
+/// N3：每拍包 `catch_unwind`——`poll_side_channels` 一旦 panic，线程不再
+/// 静默死亡：记 error 日志、调 `finish_worker` 清理状态后退出，
+/// UI 不会一直显示“运行中但 bot 已死”，且可以重新启动。
+fn worker_loop_degraded(deps: LoopDeps, reason: String) {
+    let LoopDeps {
+        engine,
+        state,
+        stop,
+        data_dir,
+        ring,
+        notify,
+        sampling: _sampling,
+    } = deps;
+    lock(&state).note_error(reason);
+    let mut watcher = NotifyWatcher::new();
+    // G31 心跳：每 30 分钟写一行（只写文件，不进内存环），定位死亡时间。
+    let mut last_heartbeat = Instant::now();
+    let stop_reason = loop {
+        if stop.load(Ordering::Relaxed) {
+            // 降级循环因 stop 标志退出：`last_error` 非空（装配失败的原因）
+            // 即降级退出，否则是用户停止。
+            break if lock(&state).last_error.is_some() {
+                StopReason::DegradedExit
+            } else {
+                StopReason::UserStop
+            };
+        }
+        // N17：热键每拍轮询一次（仅 Windows；Linux 上无钩子，整段编译掉）。
+        #[cfg(target_os = "windows")]
+        if let Some(outcome) = poll_hotkey(&state) {
+            if apply_hotkey_outcome(&engine, &state, &stop, outcome) {
+                continue;
+            }
+        }
+        if last_heartbeat.elapsed() >= Duration::from_secs(30 * 60) {
+            last_heartbeat = Instant::now();
+            let line = heartbeat_line(&lock(&state));
+            file_log::write("info", &line);
+        }
+        // 每拍的 panic 边界：闭包只借 engine/state 的 Arc，不跨 panic 持锁。
+        let tick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (outcome, stopped, counters, dump) = {
+                let mut guard = lock(&engine);
+                let e = guard.as_mut()?;
+                let outcome = e.poll_side_channels();
+                let stopped = e.is_stopped();
+                let counters = (
+                    e.matches_done(),
+                    e.key_matches_done(),
+                    e.skipped_matches(),
+                    e.maxed_count(),
+                    e.is_paused(),
+                    e.active_scenario_id().map(str::to_string),
+                    // O1：直接取数值版组别；旧写法 `e.division()` 是
+                    // `"Division 8"` 展示串，`parse::<i32>()` 恒失败，
+                    // `BotStatus.division` 恒为 0。
+                    e.division_number(),
+                    e.rating(),
+                    e.last_page_label().to_string(),
+                );
+                let dump = e.take_failure_dump_request();
+                (outcome, stopped, counters, dump)
+            };
+            // 缓存写回（合入 HEAD 的 `bot_status` 缓存读）：`bot_status` 不抢
+            // 引擎锁，只读这里；worker 每拍把计数/暂停/停机写回。
+            {
+                let mut st = lock(&state);
+                st.matches_done = counters.0;
+                st.key_matches = counters.1;
+                st.skipped_matches = counters.2;
+                st.maxed_count = counters.3;
+                st.paused = counters.4;
+                st.active_scenario = counters.5.clone();
+                st.division = counters.6 as i32; // O1: counters.6 已是数值版组别
+                st.rating = counters.7 as i32;
+                st.last_screen = Some(counters.8.clone());
+                st.engine_stopped = stopped;
+            }
+            apply_side_channel(&mut lock(&state), &outcome);
+            // 降级循环（Linux / 装配失败）执行不了真重启：如实记错误，
+            // 引擎侧已按失败回调场景、熔断 3 次后停用。
+            if outcome.restart_requested {
+                lock(&state)
+                    .note_error("重启游戏仅支持 Windows（降级循环无法执行重启）".to_string());
+            }
+            watcher.observe(
+                &notify,
+                counters.0,
+                counters.1,
+                counters.3,
+                stopped,
+                lock(&state).last_error.as_deref(),
+            );
+            if dump {
+                let msg = save_failure_dump(&data_dir, &ring, &state);
+                lock(&state).push_log("warn", msg);
+            }
+            Some(stopped)
+        }));
+        match tick {
+            Ok(Some(true)) | Ok(None) => break StopReason::EngineStop,
+            Ok(Some(false)) => {}
+            Err(e) => {
+                lock(&state).note_error(format!(
+                    "后台线程 panic（已捕获，挂机停止）：{}",
+                    panic_payload(&e)
+                ));
+                break StopReason::WorkerPanic;
+            }
+        }
+        thread::sleep(TICK_INTERVAL);
+    };
+    finish_worker(&state, &stop, stop_reason);
+}
+
+/// Windows 真机循环的每拍状态（G09/G11/G24/G25/G30 共用的可变状态）。
+#[cfg(target_os = "windows")]
+struct WindowsTickState {
+    capturer: frame_ring::TappingCapturer,
+    stale: Arc<Mutex<StaleTracker>>,
+    /// 上次尝试重建捕获器的时刻（节流：失败后 5s 内不重复尝试，避免每拍重建）。
+    last_rebuild_attempt: Option<Instant>,
+    /// 上次提示「重建时找不到游戏窗口」的时刻（每 60s 一条，不刷屏）。
+    last_hwnd_gone: Option<Instant>,
+    parker: Option<parker::Parker>,
+    /// G-虚拟显示器：本次会话的停靠目标（重停靠时沿用；默认屏外）。
+    park_target: parker::ParkTarget,
+    /// G-虚拟显示器：本次会话是否用了虚拟屏停靠（结束时 `try_disable` 用）。
+    virtual_parked: bool,
+    blind: parker::ParkedBlindWatch,
+    last_blind: Instant,
+    /// 盲视触发过还原后，本会话不再重新停靠（避免“停靠→黑帧→还原→停靠”死循环）。
+    blind_unparked: bool,
+    watcher: NotifyWatcher,
+    ring: FrameRing,
+    notify: Arc<Feed>,
+    sampling: SharedSampling,
+    data_dir: PathBuf,
+    hwnd: isize,
+    /// 捕获后端是否为进程内 WGC（停靠后仍能取到屏外窗口画面；DXGI 整屏不行）。
+    backend_wgc: bool,
+    /// R1-① XInputProxy 看门狗：会话开始 30s 后查一次 `proxy_seen`（游戏进程
+    /// 是否真的在读共享内存）；`None` = 非代理后端，不查。查过一次后置 `None`。
+    proxy_seen_deadline: Option<Instant>,
+    /// 看门狗已查过（只报一次，不每拍刷屏）。
+    proxy_seen_checked: bool,
+    /// G32：上次尝试重建手柄的时刻（重建失败后 2s 内不重复重建；
+    /// C# 重建失败后等 2000ms 才下一轮，v2 节拍约 200ms，不节流会每拍重建）。
+    pad_last_rebuild_attempt: Option<Instant>,
+    /// G32：代理 `proxy_seen` 下次周期检查时刻（首次检查后每 30s 查一次；
+    /// `None` = 非代理后端，不查）。
+    proxy_seen_next_check: Option<Instant>,
+    /// G32：代理重建已发出、待下次 `proxy_seen` 检查裁决（`reclaim` 无返回值，
+    /// verdict 必须延迟到下次检查：fresh → 重建成，stale → 重建失败）。
+    proxy_rebuild_pending_verdict: bool,
+    /// G32：会话是否配了隐藏物理手柄（ViGEm 重建时按 C# 口径重藏一次）。
+    hide_physical: bool,
+}
+
+/// R1-① XInputProxy 看门狗：会话开始后多久查一次 `proxy_seen`，以及“新鲜”的判定窗口。
+#[cfg(target_os = "windows")]
+const PROXY_SEEN_CHECK_DELAY: Duration = Duration::from_secs(30);
+#[cfg(target_os = "windows")]
+const PROXY_SEEN_FRESH_MS: u64 = 5_000;
+
+/// 工作循环里的手柄输出（W3-B(b)）：按 `AppConfig.Pad.Backend` 二选一，
+/// 引擎只认 `PadSink`，不知道具体后端。
+#[cfg(target_os = "windows")]
+enum WorkerPad<'m> {
+    /// XInputProxy：写共享内存，游戏目录里的代理 DLL 消费。
+    Proxy(v2_input::PadWriter<'m>),
+    /// ViGEmBus：直连虚拟手柄驱动。
+    Vigem(VigemPad),
+}
+
+#[cfg(target_os = "windows")]
+impl WorkerPad<'_> {
+    /// R1-①：XInputProxy 下游戏进程是否真的在读共享内存
+    ///（`proxy_seen_ms` 新鲜，代理每次消费/透传都会回写）；ViGEm 不走共享内存，恒 true。
+    fn proxy_seen(&self, now_ms: u64, within_ms: u64) -> bool {
+        match self {
+            Self::Proxy(w) => w.proxy_seen(now_ms, within_ms),
+            Self::Vigem(_) => true,
+        }
+    }
+
+    /// G32：取走本拍 ViGEm 提交失败次数（宿主按拍折叠成一次失败事件
+    /// 喂给 `PadRebuildTracker`）；代理提交永不失败，恒 0。
+    fn take_pad_submit_failures(&mut self) -> u32 {
+        match self {
+            Self::Proxy(_) => 0,
+            Self::Vigem(v) => v.take_submit_failures(),
+        }
+    }
+
+    /// G32：最近一次提交失败的原文（日志行「连续第 N 次：…」用；
+    /// 代理恒 `None`，日志改用 `proxy_seen` 陈旧说明）。
+    fn last_pad_submit_error(&self) -> Option<String> {
+        match self {
+            Self::Proxy(_) => None,
+            Self::Vigem(v) => v.last_submit_error_text(),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl PadSink for WorkerPad<'_> {
+    fn publish(&mut self, state: &v2_input::PadState) {
+        match self {
+            Self::Proxy(w) => {
+                let _ = w.publish(state);
+            }
+            Self::Vigem(v) => v.publish(state),
+        }
+    }
+    fn heartbeat(&mut self, now_ms: u64) {
+        match self {
+            Self::Proxy(w) => w.heartbeat(now_ms),
+            Self::Vigem(v) => v.heartbeat(now_ms),
+        }
+    }
+    fn panic_release(&mut self) {
+        match self {
+            Self::Proxy(w) => w.panic_release(),
+            Self::Vigem(v) => v.panic_release(),
+        }
+    }
+}
+
+/// 恢复真实手柄禁用记录并记日志（G10-③；`BotHost::restore_pending_pads`
+/// 与工作循环共用同一份实现）。触发条件与原版一致（`MainWindow.Navigation.cs`
+/// `EnsurePadEnvironmentAsync` / `MainWindow.xaml.cs:566`
+/// `RestoreDisabledPadsIfNeeded`）：禁用记录 **或** 实机扫描到已禁用手柄
+/// 任一成立即恢复——记录丢失时扫描兜底（`has_disabled_gamepad`）。
+/// 恢复前先推原版检测行（触发点文案与原版一致：启动时 / 停止后 /
+/// Worker 断开时）。无记录且无已禁用节点时直接返回；恢复失败时记录保留、
+/// 记 warn 给出提权方案，绝不静默丢弃。
+#[cfg(target_os = "windows")]
+pub(super) fn restore_pads_logged(state: &Arc<Mutex<HostState>>, data_dir: &Path, trigger: &str) {
+    if !has_pending_restore(data_dir) && !has_disabled_gamepad().unwrap_or(false) {
+        return;
+    }
+    lock(state).push_log(
+        "info",
+        format!("检测到仍被禁用的真实手柄，正在恢复（{trigger}）…"),
+    );
+    match restore_physical_pads(data_dir) {
+        Ok(r) => lock(state).push_log(if r.success { "info" } else { "warn" }, r.message),
+        Err(e) => lock(state).push_log(
+            "warn",
+            format!(
+                "恢复真实手柄失败（{e}）：禁用记录已保留，请以管理员身份运行一次 eFootball Bot 后重试"
+            ),
+        ),
+    }
+}
+
+/// Windows 真机循环：装配捕获器 + 视觉管线 + 手柄共享内存后，
+/// 每轮调 `run_step`（200ms 节拍）再调 `poll_side_channels`。
+/// 任一步装配失败 → 记错误后退到降级循环（与 Linux 同款空转，不崩）；
+/// 唯一例外是 ViGEm 绑定硬失败：直接结束会话（`PadBindFailed`），
+/// 不降级空转（见该分支注释）。
+#[cfg(target_os = "windows")]
+fn worker_loop_windows(deps: LoopDeps) {
+    use v2_vision::{Capturer, Vision, VisionOptions};
+
+    let LoopDeps {
+        engine,
+        state,
+        stop,
+        data_dir,
+        ring,
+        notify,
+        sampling,
+    } = deps;
+    // 降级回退时重建依赖（Arc/PathBuf 都是廉价克隆）。
+    let deps_for_degraded = || LoopDeps {
+        engine: Arc::clone(&engine),
+        state: Arc::clone(&state),
+        stop: Arc::clone(&stop),
+        data_dir: data_dir.clone(),
+        ring: Arc::clone(&ring),
+        notify: Arc::clone(&notify),
+        sampling: Arc::clone(&sampling),
+    };
+
+    // onnxruntime.dll 必须在第一次建 ort 会话前定好路径（load-dynamic）。
+    // `main.rs` 的 `setup` 里已调过一次，这里再调一次兜底（幂等）；
+    // 找不到时明说（不找 dll 就会回退到 System32 的 1.17.1，而 ort 2.0
+    // 要求 ≥1.31.x，视觉装配会在下一步报缺失错误）。
+    match setup_ort_dylib() {
+        Some(p) => lock(&state).push_log(
+            "info",
+            format!("onnxruntime.dll 已定位：{}", p.display()),
+        ),
+        None if std::env::var_os("ORT_DYLIB_PATH").is_some() => lock(&state).push_log(
+            "info",
+            "ORT_DYLIB_PATH 已设置，沿用现值",
+        ),
+        None => lock(&state).push_log(
+            "warn",
+            "未找到 onnxruntime.dll（exe 旁 / resources / 当前目录均无）：将回退系统 DLL，可能因版本过低导致视觉装配失败",
+        ),
+    }
+
+    // 模型目录：配置里 `VisionSidecar.ModelsDir` 优先，否则按安装/开发布局找。
+    // 视觉选项一并从 `AppConfig.ocr_perf` 取（C12 接线）；手柄后端与接管开关
+    // 也在这里一次读出（W3-B(b)(c)(d)）。
+    let (
+        models_dir,
+        ep,
+        vision_options,
+        backend_wgc,
+        pad_backend,
+        hide_physical,
+        ocr_engine,
+        unlimited_ocr,
+    ) = {
+        let guard = lock(&engine);
+        let Some(e) = guard.as_ref() else {
+            return;
+        };
+        let cfg = e.config();
+        let models = resolve_models_dir(&cfg.vision_sidecar.models_dir, &data_dir);
+        let options = VisionOptions {
+            det_limit: cfg.ocr_perf.det_limit_side_length.max(0) as u32,
+            line_reread: cfg.ocr_perf.line_reread,
+            max_lines: 12,
+            // W3-B(d)：不再硬编码 true，从 `AppConfig.OcrPerf.PreferInt8`
+            // 取（默认 true，与 C# `RapidV6OcrBackend(preferInt8 = true)` 一致；
+            // 缺失自动回退 fp32，`VisionOptions::default()` 也是 true）。
+            prefer_int8: cfg.ocr_perf.prefer_int8,
+            // G34：OCR 引擎字段由 `load_vision_with_engine` 从下面
+            // 的 `ocr_engine` / `unlimited_ocr` 写进 options。
+            ..VisionOptions::default()
+        };
+        let wgc = cfg.capture_mode == v2_core::config::CaptureMode::Wgc;
+        (
+            models,
+            cfg.vision_sidecar.ep.clone(),
+            options,
+            wgc,
+            cfg.pad.backend,
+            cfg.hid_hide.hide_physical_gamepad,
+            cfg.ocr_engine,
+            cfg.unlimited_ocr.clone(),
+        )
+    };
+    // G09-①：把真实游戏窗口句柄传给 open_capturer（原先传 0）；
+    // 找不到时记日志并继续用 0（不挡启动）。
+    let hwnd = match crate::tools::find_game_window() {
+        Some(h) => {
+            let v = h.0 as isize;
+            lock(&state).push_log("info", format!("定位到游戏窗口 hwnd={v}"));
+            v
+        }
+        None => {
+            // 最小化窗口 WGC 抓不到：明确告诉用户先还原窗口，而不是含糊的
+            // “未找到窗口”（`find_game_window` 已跳过最小化窗口）。
+            if crate::tools::game_window_minimized() {
+                lock(&state).push_log(
+                    "warn",
+                    "游戏窗口已最小化（WGC 无法捕获最小化窗口），请先还原窗口；捕获器用 hwnd=0 启动",
+                );
+            } else {
+                lock(&state).push_log(
+                    "warn",
+                    "未定位到游戏窗口（游戏可能未启动），捕获器用 hwnd=0 启动",
+                );
+            }
+            0
+        }
+    };
+    // W3-B(a)：按配置 + 真实 hwnd 开捕获器（`open_capturer_with_data_dir`，
+    // 偏好文件落真实数据目录）；首选后端打不开时走一次 `"auto"` 完整探测链
+    //（WGC → DXGI → GDI，与 C# 熔断降级链同顺序），再失败才退降级循环——
+    // 旧版首选失败就直接降级，WGC 偶发失败（如窗口最小化）会让整轮挂机空转。
+    // 注意：引擎锁与状态锁不嵌套（见文件头注释），先放引擎锁再记日志。
+    let mut via_auto = false;
+    let capturer: Box<dyn Capturer> = {
+        let guard = lock(&engine);
+        let Some(e) = guard.as_ref() else {
+            return;
+        };
+        match e.open_capturer_with_data_dir(hwnd, &data_dir) {
+            Ok(c) => c,
+            Err(first_err) => {
+                let first_err = first_err.to_string();
+                drop(guard);
+                lock(&state).push_log(
+                    "warn",
+                    format!("首选捕获后端打开失败（{first_err}），走 auto 探测链重试"),
+                );
+                match v2_vision::open_capturer_with_data_dir("auto", hwnd, data_dir.clone()) {
+                    Ok(c) => {
+                        via_auto = true;
+                        c
+                    }
+                    Err(auto_err) => {
+                        return worker_loop_degraded(
+                            deps_for_degraded(),
+                            format!("捕获器打开失败（首选：{first_err}；auto：{auto_err}）"),
+                        );
+                    }
+                }
+            }
+        }
+    };
+    lock(&state).push_log(
+        "info",
+        format!(
+            "捕获后端{}：{}（hwnd={hwnd}）",
+            if via_auto { "（auto 兜底）" } else { "" },
+            capturer.backend_name()
+        ),
+    );
+    let mut vision: Vision = match BotEngine::load_vision_with_engine(
+        &models_dir,
+        &ep,
+        vision_options,
+        ocr_engine,
+        &unlimited_ocr,
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            return worker_loop_degraded(deps_for_degraded(), err.to_string());
+        }
+    };
+    // R2：推理后端诊断行同时进文件日志与 UI 日志页（`push_log` 单入口双写，
+    // 与 stdout 行同一份字符串，见 `Vision::ep_diagnostic`；旧版只进 stdout）。
+    lock(&state).push_log("info", vision.ep_diagnostic());
+    // G34：OCR 引擎诊断行同款进日志（请求/实际/回退说明）。
+    lock(&state).push_log("info", vision.ocr_engine_line());
+    // G10-②③：启动前禁用真实手柄（配置 `HidHide.HidePhysicalGamepad` 开启时），
+    // 把 XInput 玩家 1 让给虚拟手柄。放在视觉装配成功之后、手柄连接之前：
+    // 视觉失败就走降级循环（无输入），没必要先把用户的手柄禁掉。
+    // 提权只在首次启用时要一次：首次启用弹一次 UAC（提权助手重起注册
+    // 提权计划任务），之后非提权启动走任务静默执行（`HideResult.delegated`），
+    // 不再进 `warnings`；只有 UAC 被拒 / 注册失败才报 `NeedsElevation`。
+    // 无手柄可禁时 `hide_physical_pads` 直接成功，不查提权、不报任何提示。
+    let session = lock(&state).active_scenario.clone();
+    if hide_physical {
+        match hide_physical_pads(&data_dir) {
+            Ok(r) => {
+                let level = if r.success { "info" } else { "warn" };
+                // 任务代办（首次授权后）不是故障：只记日志，不进 warnings；
+                // 只有进程内禁用失败才进 warnings（slot0 真被占了）。
+                if !r.success && !r.delegated {
+                    lock(&state).warnings.push(r.message.clone());
+                }
+                lock(&state).push_log_full(
+                    level,
+                    LogFields {
+                        module: Some("pad"),
+                        kind: Some("takeover"),
+                        action: Some("hide"),
+                        session_id: session.clone(),
+                        ..Default::default()
+                    },
+                    r.message,
+                );
+            }
+            Err(e) => {
+                let msg = if matches!(e, v2_input::InputError::NeedsElevation(_)) {
+                    // 首次启用才到这里：提权助手重起注册已被拒绝或失败，
+                    // v2-input 的原因里已带具体失败（UAC 被拒 / Win32 错误 /
+                    // 超时）与处置，原样展示，不再用“右键以管理员身份运行”
+                    // 的旧文案覆盖（助手已经试过弹 UAC 了）。
+                    e.to_string()
+                } else {
+                    format!("禁用真实手柄失败（{e}）：虚拟手柄可能抢不到玩家 1")
+                };
+                // 非管理员时这是必然结果，不是故障：warn 级别（之前是 error，
+                // 每次启动必报一条 error，容易被当成故障；复验 §四-4）。
+                let mut st = lock(&state);
+                st.warnings.push(msg.clone());
+                st.push_log_full(
+                    "warn",
+                    LogFields {
+                        module: Some("pad"),
+                        kind: Some("takeover"),
+                        action: Some("hide"),
+                        session_id: session.clone(),
+                        ..Default::default()
+                    },
+                    msg,
+                );
+            }
+        }
+    }
+    // W3-B(b)：按 `AppConfig.Pad.Backend` 选手柄后端（旧版无视配置、永远走代理
+    // 共享内存，配了 ViGEm 也白配）。装配失败时先把刚禁的手柄恢复了再降级，
+    // 否则用户连手动玩都玩不了。
+    // 代理后端先建映射（ViGEm 不走共享内存）：映射必须比 writer 活得久，
+    // 所以它单独一个绑定，不能塞进下面那个返回 `WorkerPad` 的 match 里。
+    let mut mapping = match pad_backend {
+        PadBackendKind::XInputProxy | PadBackendKind::Unknown(_) => {
+            match PadSharedMapping::create_or_open_default() {
+                Ok(m) => Some(m),
+                Err(err) => {
+                    restore_pads_logged(&state, &data_dir, "Worker 断开时");
+                    return worker_loop_degraded(
+                        deps_for_degraded(),
+                        format!("手柄共享内存打开失败：{err}"),
+                    );
+                }
+            }
+        }
+        PadBackendKind::Vigem => None,
+    };
+    let mut pad: WorkerPad = match pad_backend {
+        PadBackendKind::Vigem => match VigemPad::connect() {
+            Ok(mut vigem_pad) => {
+                // G10-②：连接后立刻做微码见证：虚拟手柄落在 slot0，游戏才会响应。
+                let witness = witness_with_pad(&mut vigem_pad, IDENTITY_CODE);
+                let desc = describe_slot(
+                    witness.slot0_occupied,
+                    witness.virtual_in_slot0,
+                    vigem_pad.is_connected(),
+                );
+                lock(&state).push_log_full(
+                    "info",
+                    LogFields {
+                        module: Some("pad"),
+                        kind: Some("witness"),
+                        action: Some("witness"),
+                        session_id: session.clone(),
+                        ..Default::default()
+                    },
+                    format!(
+                        "手柄归属探测：{desc}（{}）",
+                        v2_input::describe_witness(&witness, IDENTITY_CODE)
+                    ),
+                );
+                if !witness.virtual_in_slot0 {
+                    lock(&state)
+                        .note_error(format!("虚拟手柄未落在玩家 1：{desc}，游戏不响应 bot 输入"));
+                }
+                WorkerPad::Vigem(vigem_pad)
+            }
+            Err(err) => {
+                // 复验 3 任务 3：ViGEm 绑定硬失败不再退降级循环空转——
+                // 降级循环要等用户手动停才退出，期间状态栏显示“运行中”，
+                // 与“手柄根本没连上”的事实不符。先把刚禁的手柄恢复了，
+                // 再记错误、直接结束会话（`finish_worker` 落 `running=false`
+                // + 终态行“原因=手柄绑定失败 · 最后错误：…”）。
+                restore_pads_logged(&state, &data_dir, "Worker 断开时");
+                let msg = format!(
+                    "虚拟手柄（ViGEm）连接失败：{err}；请按上述原因处理，或把手柄后端切回 XInputProxy"
+                );
+                lock(&state).note_error(msg);
+                finish_worker(&state, &stop, StopReason::PadBindFailed);
+                return;
+            }
+        },
+        PadBackendKind::XInputProxy | PadBackendKind::Unknown(_) => {
+            let mut w = mapping.as_mut().expect("代理后端已建好映射").writer();
+            // B2（复验 4 根因）：**必须初始化共享内存头再接管**。
+            // 之前只做 `writer()`（= `PadWriter::new`，不碰头部），magic/version/
+            // targetMask 一直是 0，代理 `BotOwns()` 第一关
+            //（`snap->magic != PAD_SHM_MAGIC`）就返回 FALSE，于是它把 slot0 原样
+            // 透传给真实手柄，也**永远不写 proxy_seen_ms**——v2 的看门狗因此恒定
+            // 报“代理 DLL 未被游戏加载（proxy_seen 陈旧）”，实际是 Worker 侧的
+            // 协议头没写，跟投放、路径、游戏重启时机都无关。
+            // `init` 同时清掉上一轮遗留的代理遥测（与 C# 构造器同口径）。
+            w.init(std::process::id());
+            w.set_targets(v2_input::pad::TARGET_GLOBAL);
+            w.set_active(true, false);
+            WorkerPad::Proxy(w)
+        }
+    };
+    // G30：包一层 TappingCapturer（帧环 + 陈旧跟踪），决策路径不受影响。
+    let tapping = frame_ring::TappingCapturer::new(capturer, Arc::clone(&ring));
+    let stale = tapping.stale();
+    // G24：停靠（只在 WGC 捕获下启用——DXGI 整屏拿不到屏外窗口画面，
+    // 盲视会误触发还原；配置开了但后端是 DXGI 时记 warn 并跳过停靠）。
+    // G-虚拟显示器：配置开启时先确保虚拟显示器（安装/激活最长等 35s+，
+    // 在后台线程做），成功则停到虚拟屏左上角，失败记 warn 回退屏外停靠。
+    let mut parker = None;
+    let mut park_target = parker::ParkTarget::Offscreen;
+    let mut virtual_parked = false;
+    {
+        let (cfg_enabled, vpark) = lock(&engine)
+            .as_ref()
+            .map(|e| {
+                (
+                    e.config().background_parking.enabled,
+                    e.config().virtual_display_park.clone(),
+                )
+            })
+            .unwrap_or((false, Default::default()));
+        if cfg_enabled && hwnd != 0 {
+            if backend_wgc {
+                if vpark.enabled {
+                    // 分辨率非法（≤0）时用 1920×1080 兜底并记 warn。
+                    let (w, h) = if vpark.desktop_width > 0 && vpark.desktop_height > 0 {
+                        (vpark.desktop_width, vpark.desktop_height)
+                    } else {
+                        lock(&state).push_log(
+                            "warn",
+                            format!(
+                                "虚拟显示器分辨率非法（{}×{}），用 1920×1080",
+                                vpark.desktop_width, vpark.desktop_height
+                            ),
+                        );
+                        (1920, 1080)
+                    };
+                    let state_ref = &state;
+                    let mut log = |level: &str, msg: &str| {
+                        lock(state_ref).push_log(level, msg.to_string());
+                    };
+                    if let Some(screen) = virtual_display::ensure_enabled(w, h, &mut log) {
+                        park_target = parker::ParkTarget::Virtual {
+                            x: screen.x,
+                            y: screen.y,
+                        };
+                    } else {
+                        lock(&state).push_log("warn", "虚拟显示器不可用，已回退到屏外停靠");
+                    }
+                }
+                match parker::Parker::start_with_target(hwnd, &data_dir, park_target) {
+                    Ok(p) => {
+                        if matches!(park_target, parker::ParkTarget::Virtual { .. }) {
+                            lock(&state).push_log("info", "游戏窗口已停靠到虚拟显示器");
+                            virtual_parked = true;
+                        } else {
+                            lock(&state).push_log("info", "游戏窗口已停靠到屏幕外");
+                        }
+                        parker = Some(p);
+                    }
+                    Err(e) => {
+                        lock(&state).push_log("warn", format!("停靠失败（继续前台挂机）：{e}"))
+                    }
+                }
+            } else {
+                lock(&state).push_log(
+                    "warn",
+                    "后台停靠已跳过：当前捕获后端是 DXGI 整屏，拿不到屏外窗口画面（请切 WGC 捕获再启用停靠）",
+                );
+            }
+        }
+    }
+    let mut tick_state = WindowsTickState {
+        capturer: tapping,
+        stale,
+        last_rebuild_attempt: None,
+        last_hwnd_gone: None,
+        parker,
+        park_target,
+        virtual_parked,
+        blind: parker::ParkedBlindWatch::new(),
+        last_blind: Instant::now(),
+        blind_unparked: false,
+        watcher: NotifyWatcher::new(),
+        ring: Arc::clone(&ring),
+        notify: Arc::clone(&notify),
+        sampling: Arc::clone(&sampling),
+        data_dir: data_dir.clone(),
+        hwnd,
+        backend_wgc,
+        proxy_seen_deadline: if matches!(
+            pad_backend,
+            PadBackendKind::XInputProxy | PadBackendKind::Unknown(_)
+        ) {
+            Some(Instant::now() + PROXY_SEEN_CHECK_DELAY)
+        } else {
+            None
+        },
+        proxy_seen_checked: false,
+        pad_last_rebuild_attempt: None,
+        proxy_seen_next_check: None,
+        proxy_rebuild_pending_verdict: false,
+        hide_physical,
+    };
+    // G-教学：轨迹落 `data/traces/`（C# `data\traces\` 同款）。
+    if let Some(e) = lock(&engine).as_mut() {
+        e.set_teaching_data_dir(&data_dir.join("traces"));
+    }
+    // N15：pad 的所有权在工作循环内——无论正常停机、panic 捕获后
+    // 还是 stop 超时后线程自行退出，循环结束时都调 `panic_release()`
+    //（代理：拉 PANIC 总闸 + 发布一次中性状态；ViGEm：发一次中性状态），
+    // 不让手柄停在半按状态。
+    // N3：每拍包 `catch_unwind`，panic 后记日志并退出循环（不再静默死亡）。
+    let engine_stopped = worker_loop_windows_tick(
+        &engine,
+        &state,
+        &stop,
+        &mut tick_state,
+        &mut vision,
+        &mut pad,
+    );
+    // G-教学：循环结束落盘脏轨迹（C# BotEngine 停机时 Flush 同款）。
+    if let Some(e) = lock(&engine).as_mut() {
+        e.flush_teaching();
+    }
+    pad.panic_release();
+    // G10-③：循环结束就恢复真实手柄（`WorkerPad::Vigem` 的 `Drop` 随后断开
+    // 虚拟手柄；`BotHost::stop` 里还会再调一次恢复，是幂等的）。
+    restore_pads_logged(&state, &data_dir, "Worker 断开时");
+    // 停靠器在 tick_state 里：先显式 drop（还原窗口），再判断自动关闭——
+    // 否则 process::exit 会跳过 drop，窗口留在屏外。
+    // G-虚拟显示器：窗口已还原回原位后，再停用本次会话用的虚拟显示器
+    //（C# 挂机结束时 TryDisable 同款；下次挂机自动重新激活）。
+    let virtual_parked = tick_state.virtual_parked;
+    drop(tick_state);
+    if virtual_parked {
+        let state_ref = &state;
+        let mut log = |level: &str, msg: &str| {
+            lock(state_ref).push_log(level, msg.to_string());
+        };
+        virtual_display::try_disable(&mut log);
+    }
+    // G35：AutoCloseWhenDone——引擎自停（非用户点停止）且配置开启时，
+    // 停靠已还原（Parker::drop），通知已推，退出应用。
+    if engine_stopped && !stop.load(Ordering::Relaxed) {
+        let auto_close = lock(&engine)
+            .as_ref()
+            .map(|e| e.config().auto_close_when_done)
+            .unwrap_or(false);
+        if auto_close {
+            lock(&state).push_log("info", "打完场次，自动关闭应用（AutoCloseWhenDone）");
+            std::process::exit(0);
+        }
+        // H3：MinimizeToTrayOnDone——自动关闭未开启时，引擎自停且配置开启，
+        // 藏进托盘而不是关闭（点托盘图标恢复）；托盘创建失败时记日志，
+        // 窗口保持显示，不静默丢状态。
+        // 只在 Windows 编译（钩子在 Windows 真机循环里；Linux 是降级循环，
+        // 引擎不会自停到这里）。
+        #[cfg(target_os = "windows")]
+        {
+            let minimize_to_tray = lock(&engine)
+                .as_ref()
+                .map(|e| e.config().minimize_to_tray_on_done)
+                .unwrap_or(false);
+            if minimize_to_tray {
+                // 先把 AppHandle 克隆出来再 match（match  scrutinee 里的临时
+                // 锁守卫会活到整个 match 结束，臂内再 lock(&state) 会死锁）。
+                let app_handle = lock(&state).emitter.clone();
+                match app_handle {
+                    Some(app) => match crate::tray::minimize_to_tray(&app) {
+                        Ok(()) => {
+                            lock(&state)
+                                .push_log("info", "打完场次，已最小化到托盘（点托盘图标恢复）");
+                        }
+                        Err(e) => {
+                            lock(&state)
+                                .push_log("warn", format!("最小化到托盘失败（窗口保持显示）：{e}"));
+                        }
+                    },
+                    None => {
+                        lock(&state).push_log(
+                            "warn",
+                            "最小化到托盘失败：宿主未拿到 AppHandle（窗口保持显示）",
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 等游戏窗口出现且客户区 >100×100（`restart::wait_for_game_window` 的
+/// 可打断版）。P1-5：原版在重启编排里等满 120s，期间不看 stop 标志——
+/// 用户在重启中点停止，worker 最长被拖 120s+，必报“2 秒内未退出”。
+/// 这里每 500ms（`restart::WINDOW_POLL` 同拍）检查一次 `stop`，置位
+/// 立即放弃。`restart.rs` 不在本组可改范围，停标志检查只能落在这里。
+/// 返回 `Some((hwnd, 标题))`；超时与被 `stop` 打断都返回 `None`，
+/// 调用方以 `stop` 是否置位区分两种 `None`。
+#[cfg(target_os = "windows")]
+pub(super) fn wait_for_game_window_stop_aware(
+    find: &dyn Fn() -> Option<(isize, String)>,
+    client_size_of: &dyn Fn(isize) -> Option<(i32, i32)>,
+    stop: &Arc<AtomicBool>,
+    timeout: Duration,
+) -> Option<(isize, String)> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        if let Some((hwnd, title)) = find() {
+            if let Some((w, h)) = client_size_of(hwnd) {
+                if w > restart::MIN_CLIENT_SIZE && h > restart::MIN_CLIENT_SIZE {
+                    return Some((hwnd, title));
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(restart::WINDOW_POLL);
+    }
+}
+
+/// G11：重启游戏编排（C# `BotEngine.RestartGameAsync` 分步口径）。
+/// 顺序：停停靠看门狗（不还原）→ 杀整棵进程树等 15s → 拉起（Steam→等 8s→exe）
+/// → 等窗口 120s（客户区>100×100）→ 重绑捕获/停靠 → 契约 3 回调。
+/// 返回 `(成功, 新 hwnd)`；失败时已调 `note_restart_result(false)`，
+/// 调用方按 C# 口径决定是否停机（拉起/等窗失败 → 停机；杀不干净 → 不停机，继续跑）。
+/// P1-5：编排全程可打断——每步之间查 `stop`，等窗 120s 走
+/// `wait_for_game_window_stop_aware`；用户点停止时立即放弃重启回循环顶
+/// 退出，不再把 worker 拖到 120s+。唯一残留：`kill_game_tree` 内部的
+/// 15s 等待在 `restart.rs` 里（不在本组可改范围），停机信号若恰好落在
+/// 这 15s 内，需等它自然返回（游戏通常 1–2s 即退出，很少等满）。
+#[cfg(target_os = "windows")]
+fn do_restart_game(
+    engine: &Arc<Mutex<Option<BotEngine>>>,
+    state: &Arc<Mutex<HostState>>,
+    tick: &mut WindowsTickState,
+    stop: &Arc<AtomicBool>,
+) -> (bool, isize) {
+    let log = |state: &Arc<Mutex<HostState>>, level: &str, msg: String| {
+        lock(state).push_log(level, msg);
+    };
+    // 停机信号已置位：直接放弃重启（调用方 `continue` 回循环顶即退出）。
+    if stop.load(Ordering::Relaxed) {
+        log(state, "info", "重启游戏已取消（用户停止）".to_string());
+        note_restart(engine, false);
+        return (false, tick.hwnd);
+    }
+    // ① 停停靠看门狗（不还原；C# `StopWatchdogOnly`）。
+    if let Some(p) = tick.parker.as_mut() {
+        p.stop_watchdog_only();
+    }
+    // ② 杀整棵进程树，等 15s。
+    let (killed, kill_msg) = restart::kill_game_tree_stop_aware(|| stop.load(Ordering::Relaxed));
+    log(state, "info", format!("重启游戏：{kill_msg}"));
+    if stop.load(Ordering::Relaxed) {
+        log(state, "info", "重启游戏已取消（用户停止）".to_string());
+        note_restart(engine, false);
+        return (false, tick.hwnd);
+    }
+    if !killed {
+        // 未退干净：放弃重启，恢复停靠（C# 同款），场景保持请求标记，
+        // 熔断在引擎侧（契约 3 传 false 即烧一次额度）。
+        if !restart::is_elevated() {
+            log(
+                state,
+                "warn",
+                "重启失败：游戏进程 15s 内未退干净，且本程序未提权（可能被 UIPI 挡住），请以管理员身份运行后重试"
+                    .to_string(),
+            );
+        }
+        if let Some(p) = tick.parker.take() {
+            drop(p); // 还原窗口（Parker::drop → stop）。
+        }
+        // 旧窗口还在：重新停靠（尽力而为；沿用本次会话的停靠目标）。
+        if tick.hwnd != 0 && tick.backend_wgc {
+            match parker::Parker::start_with_target(tick.hwnd, &tick.data_dir, tick.park_target) {
+                Ok(p) => tick.parker = Some(p),
+                Err(e) => log(state, "warn", format!("重启放弃后重新停靠失败：{e}")),
+            }
+        }
+        note_restart(engine, false);
+        return (false, tick.hwnd);
+    }
+    // ③ 拉起：Steam 链路优先，等 8s 见进程才报成功，否则回退 exe 直启。
+    let launch_cfg = AppConfig::load_from(&config_path(&tick.data_dir), false).unwrap_or_default();
+    match crate::tools::try_launch_game(&launch_cfg) {
+        Ok(msg) => log(state, "info", format!("重启游戏：{msg}")),
+        Err(e) => {
+            log(state, "error", format!("重启游戏拉起失败：{e}"));
+            note_restart(engine, false);
+            return (false, tick.hwnd);
+        }
+    }
+    if stop.load(Ordering::Relaxed) {
+        log(state, "info", "重启游戏已取消（用户停止）".to_string());
+        note_restart(engine, false);
+        return (false, tick.hwnd);
+    }
+    // ④ 等窗口 120s（客户区>100×100），可打断版（见上）。
+    let found = wait_for_game_window_stop_aware(
+        &|| crate::tools::find_game_window().map(|h| (h.0 as isize, String::new())),
+        &|hwnd| client_size_of(hwnd),
+        stop,
+        restart::WINDOW_WAIT,
+    );
+    let Some((new_hwnd, _)) = found else {
+        if stop.load(Ordering::Relaxed) {
+            log(state, "info", "重启游戏已取消（用户停止）".to_string());
+        } else {
+            log(
+                state,
+                "error",
+                "重启游戏：120s 内未等到游戏窗口，停机".to_string(),
+            );
+        }
+        note_restart(engine, false);
+        return (false, tick.hwnd);
+    };
+    if stop.load(Ordering::Relaxed) {
+        log(state, "info", "重启游戏已取消（用户停止）".to_string());
+        note_restart(engine, false);
+        return (false, tick.hwnd);
+    }
+    // ⑤ 重绑捕获/停靠（偏好文件落真实数据目录，与首选打开同口径）。
+    let rebuilt = {
+        let guard = lock(engine);
+        match guard.as_ref() {
+            Some(e) => e.open_capturer_with_data_dir(new_hwnd, &tick.data_dir),
+            None => {
+                note_restart(engine, false);
+                return (false, tick.hwnd);
+            }
+        }
+    };
+    match rebuilt {
+        Ok(c) => {
+            tick.capturer = frame_ring::TappingCapturer::new(c, Arc::clone(&tick.ring));
+            tick.stale = tick.capturer.stale();
+            tick.last_rebuild_attempt = None;
+            tick.last_hwnd_gone = None;
+            tick.hwnd = new_hwnd;
+        }
+        Err(e) => {
+            // C# 口径：捕获重绑失败仍返回 true（主循环自动重建）。
+            log(
+                state,
+                "warn",
+                format!("重启后捕获重绑失败（主循环将自动重建）：{e}"),
+            );
+        }
+    }
+    if tick.backend_wgc && !tick.blind_unparked {
+        match parker::Parker::start_with_target(new_hwnd, &tick.data_dir, tick.park_target) {
+            Ok(p) => tick.parker = Some(p),
+            Err(e) => log(state, "warn", format!("重启后重新停靠失败：{e}")),
+        }
+    }
+    note_restart(engine, true);
+    log(state, "info", "重启游戏成功，继续挂机".to_string());
+    (true, new_hwnd)
+}
+
+/// 契约 3 回调（引擎侧消费：失败时场景保持请求标记、熔断 3 次停用）。
+#[cfg(target_os = "windows")]
+fn note_restart(engine: &Arc<Mutex<Option<BotEngine>>>, restarted: bool) {
+    if let Some(e) = lock(engine).as_mut() {
+        e.note_restart_result(restarted);
+    }
+}
+
+/// 取窗口客户区尺寸（等窗口 120s 时用；失败返回 None）。
+#[cfg(target_os = "windows")]
+fn client_size_of(hwnd: isize) -> Option<(i32, i32)> {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+    let h = HWND(hwnd as *mut core::ffi::c_void);
+    let mut rect = RECT::default();
+    unsafe { GetClientRect(h, &mut rect) }.ok()?;
+    Some((rect.right - rect.left, rect.bottom - rect.top))
+}
+
+/// G32：一次重建尝试的结果。ViGEm 当场可判（`IsConnected`）；代理
+/// `reclaim` 无返回值，裁决延迟到下次 `proxy_seen` 周期检查。
+#[cfg(target_os = "windows")]
+enum PadRebuildOutcome {
+    /// ViGEm 重建已出结果（`true` = 已重连且 `IsConnected`）。
+    Rebuilt(bool),
+    /// 代理夺回已发出，待下次 `proxy_seen` 检查裁决。
+    VerdictPending,
+}
+
+/// G32：按 C# `BotEngine.ReconnectPadAsync`（`:1592`）重建手柄。
+///
+/// - ViGEm：`Disconnect` → 配了隐藏物理手柄则重藏一次（+300ms）
+///   → 等 500ms → `Connect`，`IsConnected` 真即成功；
+///   （C# 只判 `IsConnected`，不重做 slot0 见证——与原版同口径；
+///   阻塞约 500–800ms，节拍顺延一拍，C# 异步等待同理。）
+/// - 代理：`PadWriter::reclaim` 夺回映射（写头 + 发布中性状态），
+///   返回 [`PadRebuildOutcome::VerdictPending`]。
+#[cfg(target_os = "windows")]
+fn rebuild_pad(pad: &mut WorkerPad, hide_physical: bool, data_dir: &Path) -> PadRebuildOutcome {
+    match pad {
+        WorkerPad::Vigem(_) => {
+            if let WorkerPad::Vigem(old) = pad {
+                old.disconnect();
+            }
+            if hide_physical {
+                if let Err(e) = hide_physical_pads(data_dir) {
+                    eprintln!("[v2-input] ViGEm 重建时重藏物理手柄失败：{e}");
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            match VigemPad::connect() {
+                Ok(new_pad) => {
+                    let ok = new_pad.is_connected();
+                    *pad = WorkerPad::Vigem(new_pad);
+                    PadRebuildOutcome::Rebuilt(ok)
+                }
+                Err(e) => {
+                    eprintln!("[v2-input] ViGEm 重建连接失败：{e}");
+                    PadRebuildOutcome::Rebuilt(false)
+                }
+            }
+        }
+        WorkerPad::Proxy(w) => {
+            w.reclaim(
+                std::process::id(),
+                v2_input::pad::TARGET_GLOBAL,
+                &v2_input::PadState::neutral(),
+            );
+            PadRebuildOutcome::VerdictPending
+        }
+    }
+}
+
+/// G-教学：游戏窗口是否前台（教学录制门：C# 只在游戏窗口前台时录制；
+/// `hwnd == 0` = 未定位到游戏窗口，算非前台）。
+#[cfg(target_os = "windows")]
+fn is_game_foreground(hwnd: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    if hwnd == 0 {
+        return false;
+    }
+    let fg = unsafe { GetForegroundWindow() };
+    fg.0 as isize == hwnd
+}
+
+/// G-match_id：排出引擎刚可信关场的对局记录 → 最近对局（上限 20，
+/// 新的在前）+ `data/matches.jsonl` 归档 + 对局结束日志行（带 match_id）。
+/// 无记录时什么都不做；归档失败只记 warn，不中断循环。
+#[cfg(target_os = "windows")]
+fn apply_finished_match(
+    engine: &Arc<Mutex<Option<BotEngine>>>,
+    state: &Arc<Mutex<HostState>>,
+    data_dir: &Path,
+) {
+    let Some(finished) = lock(engine).as_mut().and_then(|e| e.take_finished_match()) else {
+        return;
+    };
+    let record = MatchRecord {
+        match_id: finished.match_id.clone(),
+        scenario: finished.scenario.clone(),
+        started_at: chrono::DateTime::<Local>::from(finished.started_at).to_rfc3339(),
+        duration_secs: finished.duration_secs,
+        key_match: finished.key_match,
+    };
+    if let Ok(line) = serde_json::to_string(&record) {
+        use std::io::Write as _;
+        let path = data_dir.join("matches.jsonl");
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                let _ = writeln!(f, "{line}");
+            }
+            Err(e) => {
+                lock(state).push_log("warn", format!("对局归档失败（{}）：{e}", path.display()));
+            }
+        }
+    }
+    let scenario = if record.scenario.is_empty() {
+        "未知场景"
+    } else {
+        record.scenario.as_str()
+    };
+    let kind = if record.key_match {
+        "关键场"
+    } else {
+        "普通场"
+    };
+    // 先拼好日志行再移交 record（`scenario` 借了 `record.scenario`）。
+    let message = format!(
+        "对局结束：{}（{}，{}分{:02}秒，{}）",
+        finished.match_id,
+        scenario,
+        finished.duration_secs / 60,
+        finished.duration_secs % 60,
+        kind
+    );
+    let mut st = lock(state);
+    st.recent_matches.push_front(record);
+    while st.recent_matches.len() > 20 {
+        st.recent_matches.pop_back();
+    }
+    st.push_log_full(
+        "info",
+        LogFields {
+            match_id: Some(finished.match_id.clone()),
+            ..Default::default()
+        },
+        message,
+    );
+}
+
+/// G32：每拍的手柄提交失败处理（C# 提交失败分支 `:929` 的宿主侧）。
+///
+/// 信号源：ViGEm 每拍取走的提交失败计数（已折叠成一拍一次事件）；
+/// 代理每 30s 的 `proxy_seen` 周期检查（陈旧 = 一次失败事件，
+/// fresh = 成功复位；待裁决的重建由本次检查判胜负）。
+/// 返回 `true` = 重建连续失败 2 次，调用方应记错并停机。
+#[cfg(target_os = "windows")]
+fn handle_pad_rebuild(
+    engine: &Arc<Mutex<Option<BotEngine>>>,
+    state: &Arc<Mutex<HostState>>,
+    pad: &mut WorkerPad,
+    tick: &mut WindowsTickState,
+    now: Instant,
+) -> bool {
+    let give_up = |action: PadRebuildAction, state: &Arc<Mutex<HostState>>| -> bool {
+        if action == PadRebuildAction::GiveUp {
+            lock(state).note_error("虚拟手柄重建失败，请检查 ViGEmBus 驱动后重试".to_string());
+            true
+        } else {
+            false
+        }
+    };
+
+    let mut failures = pad.take_pad_submit_failures();
+    // 代理周期性检查（每 30s）：待裁决的重建由本次检查判胜负；
+    // 无待裁决时 fresh 复位、stale 计一次失败事件。
+    if let Some(next) = tick.proxy_seen_next_check {
+        if now >= next {
+            tick.proxy_seen_next_check = Some(now + PROXY_SEEN_CHECK_DELAY);
+            let fresh = pad.proxy_seen(v2_input::shm::tick_ms(), PROXY_SEEN_FRESH_MS);
+            if tick.proxy_rebuild_pending_verdict {
+                tick.proxy_rebuild_pending_verdict = false;
+                let action = lock(engine)
+                    .as_mut()
+                    .map(|e| e.note_pad_rebuilt(fresh))
+                    .unwrap_or(PadRebuildAction::None);
+                if fresh {
+                    lock(state).push_log("info", "虚拟手柄已重建，挂机继续。");
+                }
+                if give_up(action, state) {
+                    return true;
+                }
+            } else if fresh {
+                if let Some(e) = lock(engine).as_mut() {
+                    e.note_pad_submit_ok();
+                }
+            } else {
+                failures += 1;
+            }
+        }
+    }
+    if failures == 0 {
+        if let Some(e) = lock(engine).as_mut() {
+            e.note_pad_submit_ok();
+        }
+        return false;
+    }
+    let action = lock(engine)
+        .as_mut()
+        .map(|e| e.note_pad_submit_failure())
+        .unwrap_or(PadRebuildAction::None);
+    let streak = lock(engine)
+        .as_ref()
+        .map(|e| e.pad_fail_streak())
+        .unwrap_or(0);
+    let detail = pad
+        .last_pad_submit_error()
+        .unwrap_or_else(|| "代理 DLL 未被游戏加载（proxy_seen 陈旧）".to_string());
+    lock(state).push_log(
+        "warn",
+        format!("虚拟手柄提交失败（连续第 {streak} 次）：{detail}"),
+    );
+    match action {
+        PadRebuildAction::None => false,
+        PadRebuildAction::Rebuild => {
+            // 待裁决期间不再重建；2s 节流（C# 重建失败后等 2000ms）。
+            if tick.proxy_rebuild_pending_verdict {
+                return false;
+            }
+            if let Some(last) = tick.pad_last_rebuild_attempt {
+                if now.duration_since(last) < Duration::from_secs(2) {
+                    return false;
+                }
+            }
+            tick.pad_last_rebuild_attempt = Some(now);
+            lock(state).push_log(
+                "warn",
+                "虚拟手柄提交连续失败或玩家 1 归属漂移，正在重建控制器自愈…",
+            );
+            match rebuild_pad(pad, tick.hide_physical, &tick.data_dir) {
+                PadRebuildOutcome::Rebuilt(ok) => {
+                    let action = lock(engine)
+                        .as_mut()
+                        .map(|e| e.note_pad_rebuilt(ok))
+                        .unwrap_or(PadRebuildAction::None);
+                    if ok {
+                        lock(state).push_log("info", "虚拟手柄已重建，挂机继续。");
+                    }
+                    give_up(action, state)
+                }
+                PadRebuildOutcome::VerdictPending => {
+                    tick.proxy_rebuild_pending_verdict = true;
+                    false
+                }
+            }
+        }
+        PadRebuildAction::GiveUp => give_up(action, state),
+    }
+}
+
+/// Windows 真机循环的每拍部分（`worker_loop_windows` 的循环体抽出，
+/// 以便调用方在循环结束后统一做 `panic_release`）。
+/// 返回 `true` 表示引擎自停（`is_stopped`），调用方据此判断 AutoCloseWhenDone。
+#[cfg(target_os = "windows")]
+fn worker_loop_windows_tick(
+    engine: &Arc<Mutex<Option<BotEngine>>>,
+    state: &Arc<Mutex<HostState>>,
+    stop: &Arc<AtomicBool>,
+    tick: &mut WindowsTickState,
+    vision: &mut v2_vision::Vision,
+    // R1-①：取具体类型 `WorkerPad` 而不是 `dyn PadSink`——看门狗要调
+    // `WorkerPad::proxy_seen`（`PadSink` trait 里没有这个方法，pad.rs 不在本组可改范围）。
+    // 传给引擎 `run_step` 时仍按 `&mut dyn PadSink` 走（自动强转）。
+    pad: &mut WorkerPad,
+) -> bool {
+    let mut engine_stopped = false;
+    // G31 心跳：每 30 分钟写一行（只写文件，不进内存环），定位死亡时间。
+    let mut last_heartbeat = Instant::now();
+    let reason = loop {
+        if stop.load(Ordering::Relaxed) {
+            break StopReason::UserStop;
+        }
+        // N17：热键每拍轮询一次（见 `poll_hotkey`）。
+        #[cfg(target_os = "windows")]
+        if let Some(outcome) = poll_hotkey(state) {
+            if apply_hotkey_outcome(engine, state, stop, outcome) {
+                continue;
+            }
+        }
+        // R1-① XInputProxy 看门狗（只查一次）：启动门禁只拦得住“DLL 不在盘上”，
+        // 拦不住“DLL 在盘上、但游戏在投放前就已启动”（运行中的游戏不会重载 DLL，
+        // 共享内存照写无人读）。会话开始 30s 后查一次 `proxy_seen`：游戏在跑
+        // 但从未读过 → 记 error + `last_error`（运行条/状态栏“最近错误”可见），
+        // 不停机（完全退出游戏重开即恢复）；游戏根本没起来时不报（捕获侧自会处理）。
+        if !tick.proxy_seen_checked {
+            if let Some(deadline) = tick.proxy_seen_deadline {
+                if Instant::now() >= deadline {
+                    tick.proxy_seen_checked = true;
+                    tick.proxy_seen_deadline = None;
+                    // G32：首次检查后每 30s 复查一次 `proxy_seen`（周期性信号：
+                    // 游戏中途关闭 / 代理 DLL 掉线时，陈旧即一次失败事件）。
+                    tick.proxy_seen_next_check = Some(Instant::now() + PROXY_SEEN_CHECK_DELAY);
+                    if crate::tools::find_game_window().is_some()
+                        && !pad.proxy_seen(v2_input::shm::tick_ms(), PROXY_SEEN_FRESH_MS)
+                    {
+                        lock(state).note_error(
+                            "代理 DLL 未被游戏加载：游戏进程没有读手柄共享内存（可能在投放代理 DLL 之前就已启动游戏）；请完全退出游戏后重新启动，挂机本身继续运行"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+        let now = Instant::now();
+        if last_heartbeat.elapsed() >= Duration::from_secs(30 * 60) {
+            last_heartbeat = Instant::now();
+            let line = heartbeat_line(&lock(state));
+            file_log::write("info", &line);
+        }
+        // G09-①：陈旧帧检测——超 10s 无新帧即重建捕获器（5s 节流），
+        // 重建 3 次失败 / 3 分钟内重建 3 次 → 熔断停机。
+        if tick.stale.lock().map(|s| s.is_stale(now)).unwrap_or(false)
+            && tick
+                .last_rebuild_attempt
+                .map(|t| now.duration_since(t) >= Duration::from_secs(5))
+                .unwrap_or(true)
+        {
+            tick.last_rebuild_attempt = Some(now);
+            // W3-B(a)：重建也走真实数据目录的偏好文件（与首选打开同口径），
+            // GDI 兜底同样如此——旧版两处都调默认目录版，AppData 兜底后
+            // 偏好文件会在两处目录各写一份、互相看不见。
+            let data_dir = tick.data_dir.clone();
+            // 先按进程重新定位窗口：游戏重启/重开后缓存的 `tick.hwnd` 已失效，
+            // 拿旧句柄重建只会连失败 3 次直接熔断停机（旧版即如此，15s 后停手，
+            // 日志表现为 `GetWindowRect 失败（窗口句柄可能已失效）`×3）。
+            // 找不到窗口时**不算失败**（不烧熔断额度、不刷屏）：游戏可能正在重启，
+            // 本拍照常走引擎逻辑（游戏退出/重启由引擎侧处理），5s 后再试。
+            let rebuilt = match crate::tools::find_game_window() {
+                Some(h) => {
+                    let hwnd = h.0 as isize;
+                    if hwnd != tick.hwnd {
+                        tick.hwnd = hwnd;
+                        tick.last_hwnd_gone = None;
+                        lock(state).push_log(
+                            "info",
+                            "捕获重建：游戏窗口已更换句柄，按新窗口重建捕获器".to_string(),
+                        );
+                    }
+                    let opened = {
+                        let guard = lock(engine);
+                        match guard.as_ref() {
+                            Some(e) => e.open_capturer_with_data_dir(hwnd, &data_dir),
+                            None => break StopReason::EngineStop,
+                        }
+                    };
+                    Some(match opened {
+                        Ok(c) => Ok(c),
+                        // 回退链：GDI 后端（v2-vision agent 实现；失败时原样返回 Err）。
+                        Err(_) => v2_vision::open_capturer_with_data_dir("gdi", hwnd, data_dir),
+                    })
+                }
+                None => {
+                    // 60s 一次提示（每 5s 一条会刷屏），继续等窗口回来。
+                    if tick
+                        .last_hwnd_gone
+                        .map(|t| now.duration_since(t) >= Duration::from_secs(60))
+                        .unwrap_or(true)
+                    {
+                        tick.last_hwnd_gone = Some(now);
+                        lock(state).push_log(
+                            "warn",
+                            "捕获重建：未找到游戏窗口（游戏可能正在重启），本次不重建，继续等待窗口"
+                                .to_string(),
+                        );
+                    }
+                    // 不重建也不判失败：本拍照常走引擎逻辑，游戏真的退出时由引擎
+                    // 侧的错误处理接管（请求重启/熔断），不会把这里等成死循环。
+                    None
+                }
+            };
+            let outcome = match rebuilt {
+                Some(Ok(c)) => {
+                    tick.capturer = frame_ring::TappingCapturer::new(c, Arc::clone(&tick.ring));
+                    tick.stale = tick.capturer.stale();
+                    tick.stale
+                        .lock()
+                        .map(|mut s| s.note_rebuild(true, now))
+                        .unwrap_or(frame_ring::RebuildOutcome::Ok)
+                }
+                Some(Err(e)) => {
+                    lock(state).push_log("warn", format!("捕获重建失败：{e}"));
+                    tick.stale
+                        .lock()
+                        .map(|mut s| s.note_rebuild(false, now))
+                        .unwrap_or(frame_ring::RebuildOutcome::Ok)
+                }
+                None => frame_ring::RebuildOutcome::Ok,
+            };
+            if let frame_ring::RebuildOutcome::Fuse(reason) = outcome {
+                lock(state).note_error(reason.to_string());
+                break StopReason::EngineStop;
+            }
+        }
+        let tick_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (action_desc, error_desc, outcome, stopped, counters, park_restore, dump, stop_note) = {
+                let mut guard = lock(engine);
+                let e = guard.as_mut()?;
+                // G-教学：每拍同步游戏窗口是否前台（录制门）。
+                e.set_teaching_foreground(is_game_foreground(tick.hwnd));
+                let (action_desc, error_desc) = match e.run_step(&mut tick.capturer, vision, pad) {
+                    Ok(action) => (Some(format!("{action:?}")), None),
+                    Err(err) => (None, Some(err.to_string())),
+                };
+                let outcome = e.poll_side_channels();
+                let stopped = e.is_stopped();
+                let counters = (
+                    e.matches_done(),
+                    e.key_matches_done(),
+                    e.skipped_matches(),
+                    e.maxed_count(),
+                    e.is_paused(),
+                    e.active_scenario_id().map(str::to_string),
+                    // O1：数值版组别（见降级循环同处注释）。
+                    e.division_number(),
+                    e.rating(),
+                    // G-match_id：当前对局 id（无对局为 `None`）。
+                    e.current_match_id().map(str::to_string),
+                );
+                let park_restore = e.take_park_restore_request();
+                let dump = e.take_failure_dump_request();
+                // 停机原因（用户可读）。只在真的停机那一拍取一次，
+                // 由下面写进运行日志与 `stop_reason` 字段。
+                let stop_note = if stopped { e.take_stop_note() } else { None };
+                (
+                    action_desc,
+                    error_desc,
+                    outcome,
+                    stopped,
+                    counters,
+                    park_restore,
+                    dump,
+                    stop_note,
+                )
+            };
+            let had_error = error_desc.is_some();
+            {
+                let mut st = lock(state);
+                if let Some(action) = action_desc {
+                    // 动作序列日志：PerfTrace 每 60s 才一条，出问题时日志里只剩
+                    // 一串“挂机中”什么也看不出——用户实机“依旧不行”时无法判断
+                    // 到底按没按 B、按了几下。动作类型变化记一条（Wait 与具体
+                    // 按键交替时不重复），1.2s 节流防比赛中 IdleTap 刷屏。
+                    let kind = action.split('(').next().unwrap_or("");
+                    let prev_kind = st
+                        .last_action
+                        .as_deref()
+                        .map(|s| s.split('(').next().unwrap_or(""));
+                    let due = st
+                        .last_action_log_at
+                        .is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(1200));
+                    if prev_kind != Some(kind) && due {
+                        st.last_action_log_at = Some(Instant::now());
+                        st.push_log("info", format!("动作：{action}"));
+                    }
+                    st.last_action = Some(action);
+                    st.last_error = None;
+                }
+                if let Some(err) = error_desc.clone() {
+                    st.note_error(err);
+                }
+                // 停机原因：既进运行日志（用户能翻到），也进 `stop_reason`
+                // 供挂机页/首页显示「停止原因」。用户自己按停止时没有原因，
+                // 这里保持 `None`，界面按普通停止显示。
+                if let Some(note) = stop_note.clone() {
+                    st.note_stop_reason(note);
+                }
+                // 缓存写回（合入 HEAD 的 `bot_status` 缓存读）：与降级循环同口径。
+                st.matches_done = counters.0;
+                st.key_matches = counters.1;
+                st.skipped_matches = counters.2;
+                st.maxed_count = counters.3;
+                st.paused = counters.4;
+                st.active_scenario = counters.5.clone();
+                st.division = counters.6 as i32; // O1: counters.6 已是数值版组别
+                st.rating = counters.7 as i32;
+                st.current_match_id = counters.8;
+                st.engine_stopped = stopped;
+                apply_side_channel(&mut st, &outcome);
+            }
+            // G23：观测状态变迁（场次/满级/停机/错误）。
+            tick.watcher.observe(
+                &tick.notify,
+                counters.0,
+                counters.1,
+                counters.3,
+                stopped,
+                error_desc.as_deref(),
+            );
+            // G24：契约 4 触发 → 还原停靠（盲视/黑帧），本会话不再重停靠。
+            if park_restore {
+                if let Some(p) = tick.parker.take() {
+                    drop(p);
+                    tick.blind_unparked = true;
+                    lock(state).push_log("info", "停靠盲视：已还原游戏窗口（本会话不再停靠）");
+                }
+            }
+            // G39：异常升级转储。
+            if dump {
+                let msg = save_failure_dump(&tick.data_dir, &tick.ring, state);
+                lock(state).push_log("warn", msg);
+            }
+            // G25-②：可疑帧自动收集（出错时按 kind 节流落盘）。
+            if had_error {
+                let cfg = lock(engine).as_ref().map(|e| e.config().learning.clone());
+                if let Some(lc) = cfg {
+                    if lc.collect_suspicious {
+                        let due = {
+                            let mut s = tick.sampling.lock().unwrap_or_else(|e| e.into_inner());
+                            s.suspicious_due(
+                                "error",
+                                Instant::now(),
+                                lc.throttle_seconds.max(1) as u64,
+                                lc.max_frames_per_day.max(1) as u32,
+                            )
+                        };
+                        if due {
+                            // G-YOLO.txt：可疑帧同写 YOLO 标注（整帧丢弃时返回
+                            // `None`，不记保存、不记日志）。
+                            let (detects, words, screen) = lock(engine)
+                                .as_ref()
+                                .map(|e| {
+                                    (
+                                        e.last_detects().to_vec(),
+                                        e.last_words().to_vec(),
+                                        e.last_page_kind(),
+                                    )
+                                })
+                                .unwrap_or_else(|| {
+                                    (
+                                        Vec::new(),
+                                        Vec::new(),
+                                        v2_bot::match_brain::PageKind::Unknown,
+                                    )
+                                });
+                            if let Some(p) = sampling::save_latest_frame_with_labels(
+                                &tick.data_dir,
+                                &tick.ring,
+                                "error",
+                                &error_desc.clone().unwrap_or_default(),
+                                &detects,
+                                &words,
+                                screen,
+                            ) {
+                                lock(state)
+                                    .push_log("info", format!("可疑帧已保存：{}", p.display()));
+                                tick.sampling
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .note_saved(Instant::now());
+                            }
+                        }
+                    }
+                }
+            }
+            // G25-①：手动采样（按间隔落盘）。`active` 只由
+            // `manual_sample_start/stop` 命令改；这里只读配置里的间隔
+            //（改配置后下一拍即生效，不用等重启）。
+            {
+                let cfg = lock(engine).as_ref().map(|e| {
+                    (
+                        e.config().frame_dump.interval_ms,
+                        e.config().learning.max_frames_per_day,
+                    )
+                });
+                if let Some((interval_ms, max_per_day)) = cfg {
+                    let due = {
+                        let mut s = tick.sampling.lock().unwrap_or_else(|e| e.into_inner());
+                        s.interval_ms = interval_ms as i64;
+                        s.manual_due(Instant::now(), max_per_day.max(1) as u32)
+                    };
+                    if due {
+                        // G-YOLO.txt：手动采样同写 YOLO 标注。
+                        let (detects, words, screen) = lock(engine)
+                            .as_ref()
+                            .map(|e| {
+                                (
+                                    e.last_detects().to_vec(),
+                                    e.last_words().to_vec(),
+                                    e.last_page_kind(),
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                (
+                                    Vec::new(),
+                                    Vec::new(),
+                                    v2_bot::match_brain::PageKind::Unknown,
+                                )
+                            });
+                        if sampling::save_latest_frame_with_labels(
+                            &tick.data_dir,
+                            &tick.ring,
+                            "manual",
+                            "手动采样",
+                            &detects,
+                            &words,
+                            screen,
+                        )
+                        .is_some()
+                        {
+                            tick.sampling
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .note_saved(Instant::now());
+                        }
+                    }
+                }
+            }
+            Some((stopped, had_error, outcome.restart_requested))
+        }));
+        match tick_result {
+            Ok(None) => break StopReason::EngineStop,
+            Ok(Some((stopped, had_error, restart_requested))) => {
+                if stopped {
+                    engine_stopped = true;
+                    break StopReason::EngineStop;
+                }
+                // G32：虚拟手柄提交失败计数与重建（3 次失败重建，
+                // 2 次重建失败记错停机；返回 true = 已放弃）。
+                if handle_pad_rebuild(engine, state, pad, tick, now) {
+                    break StopReason::EngineStop;
+                }
+                // G-match_id：排出刚关场的对局记录（最近对局 + 归档 + 结束日志）。
+                apply_finished_match(engine, state, &tick.data_dir);
+                // G11：场景请求重启 → 在 worker 循环内执行重启编排。
+                if restart_requested {
+                    let (ok, _) = do_restart_game(engine, state, tick, stop);
+                    if !ok {
+                        // 杀不干净时继续跑（C# 口径：不因重启失败停机，
+                        // 场景保持请求标记、熔断 3 次后停用）；
+                        // 拉起/等窗失败时 do_restart 已记 error，引擎侧熔断后
+                        // 会自停，这里只记一条日志并继续循环。
+                        lock(state).push_log("info", "重启游戏未成功（原因见上条日志），继续挂机");
+                    }
+                    // 重启后（无论成败）不补睡，直接进下一拍。
+                    continue;
+                }
+                // G24：停靠盲视看门狗（每拍检查，间隔 ≥1s 才计一次）。
+                if tick.parker.is_some() && !tick.backend_wgc && !tick.blind_unparked {
+                    let black = tick
+                        .ring
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|f| f.black))
+                        .unwrap_or(false);
+                    if black && now.duration_since(tick.last_blind) >= parker::BLIND_MIN_INTERVAL {
+                        tick.last_blind = now;
+                        if tick.blind.observe(true, false, true, now) {
+                            if let Some(p) = tick.parker.take() {
+                                drop(p);
+                                tick.blind_unparked = true;
+                                lock(state).push_log(
+                                    "info",
+                                    "停靠盲视：连续 3 帧全黑，已还原游戏窗口（本会话不再停靠）",
+                                );
+                            }
+                        }
+                    }
+                }
+                // 成功时 `run_step` 自带 200ms 取帧超时做节拍，不再补睡；
+                // 报错时退避一拍再继续。
+                if had_error {
+                    thread::sleep(TICK_INTERVAL);
+                }
+            }
+            Err(e) => {
+                lock(state).note_error(format!(
+                    "后台线程 panic（已捕获，挂机停止）：{}",
+                    panic_payload(&e)
+                ));
+                break StopReason::WorkerPanic;
+            }
+        }
+    };
+    finish_worker(state, stop, reason);
+    engine_stopped
+}
+
+// ---------------------------------------------------------------------------
+// Tauri 命令（命令名与参数名与前端约定一字不差；错误一律返回 String）
+// ---------------------------------------------------------------------------
+

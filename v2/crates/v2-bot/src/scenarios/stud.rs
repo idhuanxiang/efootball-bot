@@ -496,6 +496,19 @@ impl StudScenario {
         self.aborted.as_deref()
     }
 
+    /// 停机原因（人话）：熔断带原原因，买完/训完各给一句。
+    #[must_use]
+    pub fn stop_reason(&self) -> Option<String> {
+        if let Some(reason) = self.aborted.as_deref() {
+            return Some(format!("熔断中止：{reason}"));
+        }
+        match self.phase {
+            Phase::BuyDone => Some("球员购买任务已完成，自动停止挂机".to_string()),
+            Phase::TrainStopped => Some("球员培训任务已完成，自动停止挂机".to_string()),
+            _ => None,
+        }
+    }
+
     /// 已买入门将 / 非门将种马剩余数。
     #[must_use]
     pub fn remaining(&self) -> (i32, i32) {
@@ -1462,6 +1475,10 @@ impl Scenario for StudScenario {
     // M2 遗留边信道：委托给固有方法（`Self::…` 调固有方法，避免递归）。
     fn should_stop(&self) -> bool {
         Self::should_stop(self)
+    }
+
+    fn stop_reason(&self) -> Option<String> {
+        Self::stop_reason(self)
     }
 
     fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {

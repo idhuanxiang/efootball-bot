@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { friendlyInvokeError, getLogs, isTauri } from "../api";
 import type { BotEvent, LogEntry } from "../api";
 import { useBotEvents } from "../events";
+import { FILTER_MIN_RANK, levelColor, levelRank } from "../logLevel";
 import { openStandaloneWindow } from "../openWindow";
 import {
   Card,
@@ -30,25 +31,6 @@ const FILTERS: { id: LogFilter; name: string }[] = [
   { id: "Key", name: "关键" },
   { id: "Warn", name: "警告" },
 ];
-
-function levelRank(level: string): number {
-  switch (level.toLowerCase()) {
-    case "trace": return 0;
-    case "debug": return 1;
-    case "info": return 2;
-    case "warn": case "warning": return 3;
-    case "error": case "fatal": return 4;
-    default: return 2;
-  }
-}
-
-function levelColor(level: string): string {
-  const r = levelRank(level);
-  if (r >= 4) return "var(--danger)";
-  if (r === 3) return "var(--warn)";
-  if (r <= 1) return "var(--text-muted)";
-  return "var(--text-primary)";
-}
 
 function entryKey(e: LogEntry): string {
   return `${e.ts}|${e.level}|${e.message}`;
@@ -170,8 +152,7 @@ export default function LogsPage() {
           clearedKeysRef.current.has(entryKey(e))
         )
           return false;
-        if (filter === "Key" && levelRank(e.level) < 2) return false;
-        if (filter === "Warn" && levelRank(e.level) < 3) return false;
+        if (levelRank(e.level) < (FILTER_MIN_RANK[filter] ?? 0)) return false;
         if (
           q &&
           !`${e.ts} ${e.level} ${e.message}`.toLowerCase().includes(q)
@@ -267,7 +248,7 @@ export default function LogsPage() {
             <Muted>
               {error ??
                 (isTauri()
-                  ? "实时更新，最多保留 200 条"
+                  ? "实时更新，最多保留 200 条；要翻按日期滚动的旧会话，去 工具 → 日志文件"
                   : "请在应用内打开查看日志")}
             </Muted>
           </div>

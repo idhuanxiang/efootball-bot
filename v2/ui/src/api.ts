@@ -40,6 +40,8 @@ export interface BotStatus {
   skipped_matches: number;
   last_action: string | null;
   last_error: string | null;
+  /** 本次停机的可读原因（用户自己按停止时为 null）。 */
+  stop_reason?: string | null;
   /** 当前对局 id（对局进行中才有；`null` = 不在比赛中）。 */
   match_id?: string | null;
   /** 最近对局（上限 20，新的在前）。 */
@@ -307,6 +309,8 @@ export interface AppearanceConfig {
   World?: string;
   Backdrop?: string;
   GlassTint?: number;
+  /** 右栏记忆宽度（像素，0 = 用默认比例）。 */
+  RightPanelWidth?: number;
   [key: string]: unknown;
 }
 
@@ -412,6 +416,10 @@ export interface LearningConfig {
   TeachingEnabled?: boolean;
   TeachingMode?: string;
   TeachingTraceName?: string;
+  /** 复现时画面相似度下限（0.5–1，默认 0.82）。 */
+  TeachingSimilarity?: number;
+  /** 连续失配多少次自动交回正常挂机（默认 3）。 */
+  TeachingMaxMisses?: number;
   [key: string]: unknown;
 }
 
@@ -688,6 +696,21 @@ export async function getLogs(limit: number): Promise<LogEntry[]> {
 
 export async function netStatus(): Promise<NetStatus> {
   return call<NetStatus>("net_status");
+}
+
+/** 打开游戏内延迟悬浮窗（贴着游戏画面右上角，边打边看）。 */
+export async function overlayOpen(): Promise<string> {
+  return call<string>("overlay_open");
+}
+
+/** 关闭游戏内延迟悬浮窗。 */
+export async function overlayClose(): Promise<void> {
+  return call<void>("overlay_close");
+}
+
+/** 悬浮窗当前是否开着。 */
+export async function overlayStatus(): Promise<boolean> {
+  return call<boolean>("overlay_status");
 }
 
 export async function netMeasureAll(): Promise<{ id: number; ms: number }[]> {
