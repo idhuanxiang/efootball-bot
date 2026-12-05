@@ -13,6 +13,9 @@
 //! - 驱动载荷不在仓库里（`build_local/virtualdisplay` 不存在）：
 //!   `drivers/virtualdisplay/` 下缺 `deviceinstaller64.exe` /
 //!   `usbmmidd.inf` 时诚实报错并回退屏外停靠，不假装成功；
+//!   P2-26 评估（2026-12-06）：两个文件全仓任何地方都没有、也进不了安装包
+//!   （C# 正式版同样不带，只有 beta 构建拷 payload），所以不做打包改动，
+//!   只把报错精确到缺了哪几个文件、放哪、去哪找（见 `ensure_enabled`）；
 //! - 停用时的设备实例 ID：C# 用 WMI `Win32_PnPEntity`；Rust 侧用
 //!   SetupDi（显示类设备枚举 + 设备描述匹配关键字），不解析本地化
 //!   的 `pnputil` 输出；
@@ -134,10 +137,22 @@ pub fn ensure_enabled(
         let installer = dir.join(INSTALLER_NAME);
         let inf = dir.join(INF_NAME);
         if !installer.is_file() || !inf.is_file() {
+            // P2-26：驱动载荷不在仓库里、也不进安装包（全仓无 deviceinstaller64.exe /
+            // usbmmidd.inf；C# 正式版同样不带，只有 beta 构建拷 payload），所以这里
+            // 只能诚实报错。报错要精确到缺了哪几个文件、放哪、去哪找，而不是一句
+            // 含糊的“驱动缺失”——用户按这条就能自己补齐。
+            let mut missing: Vec<&str> = Vec::new();
+            if !installer.is_file() {
+                missing.push(INSTALLER_NAME);
+            }
+            if !inf.is_file() {
+                missing.push(INF_NAME);
+            }
             log(
                 "error",
                 &format!(
-                    "虚拟显示器驱动缺失：请把 build_local\\virtualdisplay\\usbmmidd_v2 整个目录拷到 {}（驱动为 WHQL 签名，来源 amyuni.com 官方包）",
+                    "虚拟显示器驱动载荷缺失（{} 不在 {} 里）：请把 build_local\\virtualdisplay\\usbmmidd_v2 整个目录拷到该位置（驱动为 WHQL 签名，来源 amyuni.com 官方 usbmmIdd 驱动包，含 deviceinstaller64.exe 与 usbmmidd.inf 两个文件）；缺文件时只能回退屏外停靠",
+                    missing.join("、"),
                     dir.display()
                 ),
             );

@@ -564,13 +564,23 @@ fn locate_game_exe_with_cfg(cfg: &AppConfig) -> Option<PathBuf> {
                 return Some(found);
             }
         }
-        let fallback = std::env::var("ProgramFiles(x86)")
+        // Steam 默认安装路径：只认环境变量（系统盘不一定是 C 盘）；
+        // 环境变量也读不到时诚实返回 None，不再硬编码 `C:\Program Files (x86)`（P2-24）。
+        // 注册表 + libraryfolders.vdf 一级在上面 `steam_libraries()` 里已经查过，
+        // 这里只是“默认路径”最后一级兜底。
+        let Some(fallback) = std::env::var("ProgramFiles(x86)")
+            .or_else(|_| std::env::var("ProgramFiles"))
+            .ok()
             .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from(r"C:\Program Files (x86)"))
-            .join("Steam")
-            .join("steamapps")
-            .join("common")
-            .join("eFootball");
+            .map(|pf| {
+                pf.join("Steam")
+                    .join("steamapps")
+                    .join("common")
+                    .join("eFootball")
+            })
+        else {
+            return None;
+        };
         find_game_exe_near(&fallback)
     }
 }
@@ -668,9 +678,27 @@ fn is_own_proxy_dll(path: &Path) -> bool {
     if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
         return false;
     }
+    bytes_contain_proxy_marker(&bytes)
+}
+
+/// 内容里是否含自家代理标记：ASCII 与 UTF-16LE 两种形式都认
+///（C 侧写的是宽字符串，DLL 里通常只有 UTF-16 形式；只搜 ASCII 会把自家
+/// 代理误判成游戏原版，导致二次投放时把代理备份成 .bak——
+/// C# `PadProxyAssets.OwnDllMarkerUtf16` 同款）。
+/// 纯函数，可单测（`PROXY_INI` 只在 Windows 下定义，这里用同值字面量）。
+#[cfg(any(test, target_os = "windows"))]
+fn bytes_contain_proxy_marker(bytes: &[u8]) -> bool {
+    const MARKER: &str = "xinput_proxy.ini"; // 与 PROXY_INI 同值
+    if bytes
+        .windows(MARKER.len())
+        .any(|w| w == MARKER.as_bytes())
+    {
+        return true;
+    }
+    let marker_utf16: Vec<u8> = MARKER.encode_utf16().flat_map(u16::to_le_bytes).collect();
     bytes
-        .windows(PROXY_INI.len())
-        .any(|w| w == PROXY_INI.as_bytes())
+        .windows(marker_utf16.len())
+        .any(|w| w == marker_utf16.as_slice())
 }
 
 // ---------------------------------------------------------------------------
@@ -734,10 +762,21 @@ fn readiness_cached(host: &BotHost, app: Option<&AppHandle>, force: bool) -> Rea
 pub async fn get_readiness(app: AppHandle, force: Option<bool>) -> Readiness {
     let force = force.unwrap_or(false);
     let app2 = app.clone();
+    // P1-7：`run_blocking` 改回 `Result`（阻塞任务 panic 变 Err，不再挂起 invoke）。
+    // 本命令对外仍返回 `Readiness`（前端按结构体解析），Err 时给全 false +
+    // note 写明原因，不编造“就绪”。
     crate::bot_host::run_blocking(app, move |host| {
         readiness_cached(host, Some(&app2), force)
     })
     .await
+    .unwrap_or_else(|e| Readiness {
+        pad_ok: false,
+        capture_ok: false,
+        ocr_ok: false,
+        game_found: false,
+        schedule_summary: String::new(),
+        note: format!("就绪检测失败：{e}"),
+    })
 }
 
 /// `get_readiness` 的核心逻辑（无 State，可单测）。
@@ -1960,18 +1999,18 @@ pub fn pad_backend_status(host: State<'_, BotHost>, app: AppHandle) -> PadBacken
     let bin = locate_game_bin_dir(&host);
     let proxy_path = bin.as_ref().map(|d| d.join(PROXY_DLLS[0]));
     let proxy_installed = proxy_path.as_ref().is_some_and(|p| p.is_file());
-    let mut message = if proxy_installed {
-        format!(
-            "代理 DLL 已投放：{}",
-            proxy_path.as_ref().unwrap().display()
-        )
-    } else if bin.is_none() {
-        "未定位到游戏目录，无法确认代理是否已投放".to_string()
-    } else {
+    // 不用 unwrap：proxy_installed 与 bin 的关系只存在于代码阅读者脑中，
+    // 分支重排即 panic（P2-10）。用 if-let 把“有路径且文件存在 / 有目录但无文件 /
+    // 连目录都没有”三态直接写出来。
+    let mut message = if let Some(p) = proxy_path.as_ref().filter(|p| p.is_file()) {
+        format!("代理 DLL 已投放：{}", p.display())
+    } else if let Some(b) = bin.as_ref() {
         format!(
             "游戏目录里没有代理 DLL（{} 缺失）",
-            bin.as_ref().unwrap().join(PROXY_DLLS[0]).display()
+            b.join(PROXY_DLLS[0]).display()
         )
+    } else {
+        "未定位到游戏目录，无法确认代理是否已投放".to_string()
     };
     // 打开设置页就把旧 ini 的目标进程名修正掉（旧版写的 eFootball 缺 .exe，
     // 代理恒判“非目标”）。放在这里而不是只在启动门禁里：用户进设置页看
@@ -2049,7 +2088,10 @@ pub fn proxy_install(
                 if dir.join(GAME_EXE).is_file() {
                     dir
                 } else if let Some(found) = find_game_exe_near(&dir) {
-                    found.parent().unwrap().to_path_buf()
+                    // parent() 只对根路径返回 None，实测到不了，但不要 unwrap。
+                    found.parent().map(|p| p.to_path_buf()).ok_or_else(|| {
+                        format!("定位到游戏 exe（{}）但无法取其父目录", found.display())
+                    })?
                 } else {
                     return Err(format!(
 "指定目录里找不到 {GAME_EXE}（要选 Binaries\\Win64 本身或游戏根目录）：{dir}",
@@ -2062,6 +2104,9 @@ dir = dir.display()
                     .to_string(),
             )?,
         };
+        // xinput1_4 缺源时旧代码直接跳过、成功文案只字不提：只读
+        // xinput1_4.dll 的启动方式下代理根本不生效，排查会被“已投放”带偏（P2-30）。
+        let missing14 = src14.is_none();
         let mut sources = vec![(src13, PROXY_DLLS[0])];
         if let Some(s14) = src14 {
             sources.push((s14, PROXY_DLLS[1]));
@@ -2106,10 +2151,61 @@ dir = dir.display()
         Ok(OkMessage {
             ok: true,
             message: format!(
-                "已投放到游戏目录：{}（请完全退出游戏后重新启动）",
-                bin.display()
+                "已投放到游戏目录：{}（请完全退出游戏后重新启动）{}",
+                bin.display(),
+                if missing14 {
+                    "；注意：未找到 xinput1_4.dll 源，只投放了 xinput1_3.dll——只读 xinput1_4.dll 的启动方式下代理不会生效，请补齐安装包/程序目录里的 xinput1_4.dll 后重新投放"
+                } else {
+                    ""
+                }
             ),
         })
+    }
+}
+
+/// 安装 ViGEmBus 驱动（P2-6：`v2-input::vigem::install_driver` 的 Tauri 接线）。
+/// 安装包随包提供（仓库 `assets/ViGEmBusSetup.exe` → build.rs 暂存 →
+/// `tauri.conf.json` resources）；调用前先按 `VIGEM_INSTALLER_SHA256` 校验
+/// （`install_driver` 的文档要求调用方先校验，`v2-input` 自身无 sha2 依赖）。
+/// 安装器需管理员授权时弹一次 UAC（由安装器自身提权），本进程不必提权；
+/// 最长等 5 分钟（命令是同步阻塞调用，跑在 Tauri 的阻塞线程池上，UI 侧应转圈等待）。
+/// 安装日志写 `data/tmp/vigembus_install.log`（C# `DriverInstaller` 同款位置）。
+#[tauri::command(rename_all = "snake_case")]
+pub fn vigem_install_driver(
+    host: State<'_, BotHost>,
+    app: AppHandle,
+) -> Result<OkMessage, String> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (host, app);
+        Err("安装 ViGEmBus 驱动仅支持 Windows".to_string())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use v2_input::vigem::{install_driver, DriverInstallResult, VIGEM_INSTALLER_SHA256};
+        let payload = proxy_source("ViGEmBusSetup.exe", Some(&app)).ok_or(
+            "找不到 ViGEmBus 安装包：安装目录里没有 ViGEmBusSetup.exe。\
+这通常意味着安装包不完整（resources 未解出），请重新安装；\
+临时可用：从 https://github.com/nefarius/ViGEmBus/releases 下载安装包放到本程序目录"
+                .to_string(),
+        )?;
+        verify_sha256(&payload, VIGEM_INSTALLER_SHA256, "ViGEmBusSetup.exe")?;
+        let log_path = host.data_dir().join("tmp").join("vigembus_install.log");
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let result = install_driver(&payload, &log_path, &|msg| {
+            eprintln!("[vigem-install] {msg}");
+        });
+        match result {
+            DriverInstallResult::Failed(reason) => {
+                Err(format!("ViGEmBus 驱动安装失败：{reason}"))
+            }
+            other => Ok(OkMessage {
+                ok: true,
+                message: other.message(),
+            }),
+        }
     }
 }
 
@@ -2720,6 +2816,31 @@ mod tests {
         assert_eq!(sections[0].0, "1.2.5");
         assert!(sections[0].1.contains("修了 xinput"));
         assert_eq!(sections[1].0, "1.2.4");
+    }
+
+    #[test]
+    fn proxy_marker_detects_ascii_and_utf16() {
+        // UTF-16LE 形式的标记（C 侧宽字符串）：ASCII 搜不到，必须认 UTF-16（P2-1）。
+        let marker_utf16: Vec<u8> = "xinput_proxy.ini"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let mut buf = b"MZ....".to_vec();
+        buf.extend_from_slice(&marker_utf16);
+        buf.extend_from_slice(b"....");
+        assert!(
+            bytes_contain_proxy_marker(&buf),
+            "只含 UTF-16 标记的 DLL 也是自家代理"
+        );
+        // ASCII 标记仍认。
+        assert!(bytes_contain_proxy_marker(b"xx xinput_proxy.ini yy"));
+        // 两种都没有 → 不是自家代理。
+        assert!(!bytes_contain_proxy_marker(b"MZ stock dll bytes"));
+        assert!(!bytes_contain_proxy_marker(b""));
+        // 形似但不完整（缺最后一个字节）不认。
+        assert!(!bytes_contain_proxy_marker(
+            &marker_utf16[..marker_utf16.len() - 1]
+        ));
     }
 
     #[test]

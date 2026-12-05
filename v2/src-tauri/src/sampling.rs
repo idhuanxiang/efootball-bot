@@ -293,42 +293,46 @@ pub enum LabelWrite {
 /// 按审核结果写标注（C# `DatasetSampleWriter` 的 YOLO 部分）：
 /// clean 框写 `<dir>/<stem>.txt`，review 框写 `<dir>/review/<stem>.txt`，
 /// `classes.txt` 每目录写一份（已存在不重写）；无 clean 框时不写 `.txt`
-///（与 C# `yoloTxt is not null` 才写一致）。写盘失败静默返回，不中断主循环。
-#[must_use]
-pub fn write_labels(dir: &Path, stem: &str, audit: &LabelAudit) -> LabelWrite {
+///（与 C# `yoloTxt is not null` 才写一致）。
+/// P1-11：写盘失败返回 `Err`（调用方按“未保存”处理，不计 `note_saved`），
+/// 不再静默返回 `Clean`/`ReviewOnly` 谎称已存——PNG 写成功、txt 没写成的
+/// 样本会被当成“无目标的负样本”喂回去（`CleanBoxes.Count==0` 那条老坑），
+/// 调用方收到 Err 后会把 PNG + meta 一并删掉，不留残缺样本。
+pub fn write_labels(dir: &Path, stem: &str, audit: &LabelAudit) -> Result<LabelWrite, String> {
     if audit.drop_frame {
-        return LabelWrite::Dropped;
+        return Ok(LabelWrite::Dropped);
     }
     if audit.clean.is_empty() && audit.review.is_empty() {
-        return LabelWrite::None;
+        return Ok(LabelWrite::None);
     }
     if !audit.clean.is_empty() {
         let lines: Vec<String> = audit.clean.iter().map(CleanYoloBox::to_yolo_line).collect();
-        // 标签写失败要留痕：PNG 写成功、txt 没写成的样本，后面会被当成
-        // “无目标的负样本”喂回去（`CleanBoxes.Count==0` 那条老坑）。
+        // 标签写失败要留痕 + 返回 Err：调用方删 PNG，不留“无目标负样本”。
         if let Err(e) = std::fs::write(dir.join(format!("{stem}.txt")), lines.join("\n") + "\n") {
             crate::file_log::write(
                 "warn",
                 &format!("采样标签写入失败（该帧会被当成负样本）：{stem}.txt：{e}"),
             );
+            return Err(format!("采样标签写入失败（{stem}.txt）：{e}"));
         }
-        write_classes_txt(dir);
+        write_classes_txt(dir).map_err(|e| format!("classes.txt 写入失败：{e}"))?;
         if !audit.review.is_empty() {
-            write_review_txt(dir, stem, &audit.review);
+            write_review_txt(dir, stem, &audit.review)
+                .map_err(|e| format!("review 标签写入失败（{stem}.txt）：{e}"))?;
         }
-        LabelWrite::Clean
+        Ok(LabelWrite::Clean)
     } else {
-        write_review_txt(dir, stem, &audit.review);
-        LabelWrite::ReviewOnly
+        write_review_txt(dir, stem, &audit.review)
+            .map_err(|e| format!("review 标签写入失败（{stem}.txt）：{e}"))?;
+        Ok(LabelWrite::ReviewOnly)
     }
 }
 
 /// review 框写 `<dir>/review/<stem>.txt`（同 clean 格式；`classes.txt` 同写一份）。
-fn write_review_txt(dir: &Path, stem: &str, review: &[Detect]) {
+/// 失败返回 `Err`（P1-11：调用方按“未保存”处理）。
+fn write_review_txt(dir: &Path, stem: &str, review: &[Detect]) -> std::io::Result<()> {
     let review_dir = dir.join("review");
-    if std::fs::create_dir_all(&review_dir).is_err() {
-        return;
-    }
+    std::fs::create_dir_all(&review_dir)?;
     let lines: Vec<String> = review
         .iter()
         .filter(|d| (0..YOLO_CLASSES.len() as i32).contains(&d.c))
@@ -340,20 +344,21 @@ fn write_review_txt(dir: &Path, stem: &str, review: &[Detect]) {
             to_yolo_line(d.c as usize, cx, cy, w, h)
         })
         .collect();
-    let _ = std::fs::write(
+    std::fs::write(
         review_dir.join(format!("{stem}.txt")),
         lines.join("\n") + "\n",
-    );
-    write_classes_txt(&review_dir);
+    )?;
+    write_classes_txt(&review_dir)
 }
 
 /// `classes.txt`（`YOLO_CLASSES` 顺序，每目录一份；已存在不重写）。
-fn write_classes_txt(dir: &Path) {
+/// 失败返回 `Err`（P1-11：调用方按“未保存”处理）。
+fn write_classes_txt(dir: &Path) -> std::io::Result<()> {
     let path = dir.join("classes.txt");
     if path.exists() {
-        return;
+        return Ok(());
     }
-    let _ = std::fs::write(&path, YOLO_CLASSES.join("\n") + "\n");
+    std::fs::write(&path, YOLO_CLASSES.join("\n") + "\n")
 }
 
 /// 手动采样状态（宿主持有；worker 每拍读它）。
@@ -465,7 +470,17 @@ pub fn save_latest_frame_with_labels(
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let written = write_labels(&dir, &stem, &audit);
+    // P1-11：标签落盘失败 → 样本不完整（PNG 无 txt 会被当成负样本），
+    // 删 PNG + meta、按“未保存”返回，调用方不计 note_saved。
+    let written = match write_labels(&dir, &stem, &audit) {
+        Ok(w) => w,
+        Err(e) => {
+            crate::file_log::write("warn", &format!("采样标签写入失败（样本已丢弃）：{e}"));
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(path.with_extension("meta.json"));
+            return None;
+        }
+    };
     // 标注结果进 meta（读不到/解析失败静默跳过，不影响主流程）。
     let meta_path = path.with_extension("meta.json");
     if let Ok(text) = std::fs::read_to_string(&meta_path) {
@@ -484,7 +499,18 @@ pub fn save_latest_frame_with_labels(
                 "needs_review": audit.needs_review,
                 "ocr_hard": audit.ocr_hard_reasons,
             });
-            let _ = std::fs::write(&meta_path, meta.to_string());
+            // P1-11：meta 补写失败要留痕——补写可能已截断 meta.json，先尽力
+            // 恢复原内容；PNG + 标签 txt 已完整落盘，样本本身可用，仍计数。
+            if let Err(e) = std::fs::write(&meta_path, meta.to_string()) {
+                let _ = std::fs::write(&meta_path, &text);
+                crate::file_log::write(
+                    "warn",
+                    &format!(
+                        "采样 meta 标注补写失败（已恢复原 meta，样本仍计）：{}：{e}",
+                        meta_path.display()
+                    ),
+                );
+            }
         }
     }
     Some(path)
@@ -529,7 +555,16 @@ pub fn save_latest_frame(
         "black": frame.black,
         "detail": detail,
     });
-    let _ = std::fs::write(path.with_extension("meta.json"), meta.to_string());
+    // P1-11：meta 写失败时样本记录不完整——删 PNG、按“未保存”返回，
+    // 调用方不计 note_saved（之前 `let _ =` 吞掉，计数照常）。
+    if let Err(e) = std::fs::write(path.with_extension("meta.json"), meta.to_string()) {
+        crate::file_log::write(
+            "warn",
+            &format!("采样 meta 写入失败（样本已丢弃）：{}：{e}", path.display()),
+        );
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
     if kind != "manual" {
         let prompt = dir.join(format!("{}-prompt.md", now.format("%Y%m%d")));
         let line = format!(
@@ -1098,7 +1133,10 @@ mod tests {
             &[],
             PageKind::MainMenu,
         );
-        assert_eq!(write_labels(&dir, "120000", &audit), LabelWrite::Clean);
+        assert_eq!(
+            write_labels(&dir, "120000", &audit).unwrap(),
+            LabelWrite::Clean
+        );
         let txt = std::fs::read_to_string(dir.join("120000.txt")).unwrap();
         assert_eq!(txt, "4 0.500000 0.150000 0.200000 0.100000\n");
         let classes = std::fs::read_to_string(dir.join("classes.txt")).unwrap();
@@ -1114,12 +1152,29 @@ mod tests {
             PageKind::MainMenu,
         );
         assert_eq!(
-            write_labels(&dir, "120001", &audit2),
+            write_labels(&dir, "120001", &audit2).unwrap(),
             LabelWrite::ReviewOnly
         );
         assert!(!dir.join("120001.txt").exists());
         assert!(dir.join("review").join("120001.txt").exists());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn write_labels_reports_failure_on_unwritable_target() {
+        // P1-11：写目标不可写（dir 本身是个文件）时返回 Err，不谎称已存；
+        // 调用方收到 Err 后不计 note_saved。
+        let file =
+            std::env::temp_dir().join(format!("v2-labels-fail-{}.tmp", std::process::id()));
+        std::fs::write(&file, b"x").unwrap();
+        let audit = audit_labels(
+            &[detect(4, 0.9, 0.4, 0.1, 0.2, 0.1)],
+            &[],
+            PageKind::MainMenu,
+        );
+        let err = write_labels(&file, "120000", &audit).expect_err("不可写目标应返回 Err");
+        assert!(err.contains("120000"), "错误应指明哪个样本：{err}");
+        std::fs::remove_file(&file).ok();
     }
 
     #[test]

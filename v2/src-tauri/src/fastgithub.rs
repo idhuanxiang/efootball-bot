@@ -26,8 +26,18 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+/// 测速线程 panic 的累计次数（P2-12：与“真不通”分开计数，排障时可区分；
+/// `speedtest_thread_panics()` 读它）。
+static SPEEDTEST_THREAD_PANICS: AtomicU64 = AtomicU64::new(0);
+
+/// 测速线程 panic 的累计次数（P2-12）。
+#[must_use]
+pub fn speedtest_thread_panics() -> u64 {
+    SPEEDTEST_THREAD_PANICS.load(Ordering::SeqCst)
+}
 
 /// hosts 标记段（与 C# `MarkBegin/MarkEnd` 一字不差）。
 pub const MARK_BEGIN: &str = "# ==== FastGithub BEGIN (auto generated) ====";
@@ -143,21 +153,50 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// 校验超时（C# `CurlTimeoutSeconds=10`）。
 pub const VERIFY_TIMEOUT_SECS: u64 = 10;
 
+/// Windows 目录（P2-24）：依次读 `%SystemRoot%`、`%windir%`，再调系统 API
+/// `GetWindowsDirectoryW`；都取不到返回 `None`，调用方诚实报错，
+/// 不再硬编码 `C:\Windows`（系统盘非 C 盘的机器会找错位置）。
+#[cfg(target_os = "windows")]
+fn windows_dir() -> Option<PathBuf> {
+    for var in ["SystemRoot", "windir"] {
+        if let Ok(v) = std::env::var(var) {
+            let v = v.trim().to_string();
+            if !v.is_empty() {
+                return Some(PathBuf::from(v));
+            }
+        }
+    }
+    use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
+    let mut buf = [0u16; 260];
+    let len = unsafe { GetWindowsDirectoryW(Some(&mut buf)) };
+    if len == 0 || len as usize >= buf.len() {
+        return None;
+    }
+    let s = String::from_utf16_lossy(&buf[..len as usize]);
+    if s.trim().is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(s))
+    }
+}
+
 /// hosts 文件路径（Windows：`%SystemRoot%\System32\drivers\etc\hosts`；Linux：`/etc/hosts`）。
+/// Windows 目录无法确定时返回 `None`（P2-24：调用方诚实报错，不硬编码盘符）。
 #[must_use]
-pub fn hosts_path() -> PathBuf {
+pub fn hosts_path() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-        PathBuf::from(sysroot)
-            .join("System32")
-            .join("drivers")
-            .join("etc")
-            .join("hosts")
+        windows_dir().map(|sysroot| {
+            sysroot
+                .join("System32")
+                .join("drivers")
+                .join("etc")
+                .join("hosts")
+        })
     }
     #[cfg(not(target_os = "windows"))]
     {
-        PathBuf::from("/etc/hosts")
+        Some(PathBuf::from("/etc/hosts"))
     }
 }
 
@@ -250,9 +289,20 @@ fn probe_ip(ip: &str, port: u16) -> Option<u64> {
     Some(start.elapsed().as_millis() as u64)
 }
 
+/// 单域名测速结果（P2-12：测速线程 panic 与“真不通”是两种状态，分开计数/展示）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MeasureOutcome {
+    /// 测到可用 IP（最快 IP，延迟 ms）。
+    Ok(String, u64),
+    /// 候选全部真不通（DNS/TCP 失败）。
+    Unreachable,
+    /// 有候选的测速线程 panic（无一测到可用 IP；见日志与 `speedtest_thread_panics()`）。
+    ThreadPanic,
+}
+
 /// 对一个域名测速：DNS 解析候选 + 修复池候选并行测，取最快可用 IP。
-/// 返回 `(最快 IP, 延迟 ms)`；全不可用返回 `None`。
-pub fn measure_host(host: &str) -> Option<(String, u64)> {
+/// 返回 [`MeasureOutcome`]；全不可用时区分“真不通”与“测速线程 panic”。
+pub fn measure_host(host: &str) -> MeasureOutcome {
     let mut candidates: Vec<String> = Vec::new();
     // DNS 解析（v2-net：8s 上限，失败即空）。
     for ip in v2_net::resolve_domain_timeout(host, Duration::from_secs(8)) {
@@ -264,26 +314,79 @@ pub fn measure_host(host: &str) -> Option<(String, u64)> {
     candidates.sort();
     candidates.dedup();
     if candidates.is_empty() {
-        return None;
+        return MeasureOutcome::Unreachable;
     }
-    let results: Vec<(String, Option<u64>)> = std::thread::scope(|s| {
-        candidates
-            .iter()
-            .map(|ip| {
-                let ip = ip.clone();
-                s.spawn(move || (ip.clone(), probe_ip(&ip, 443)))
-            })
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(|h| h.join().unwrap_or_else(|_| ("".to_string(), None)))
-            .collect()
-    });
+    let mut panics = 0u32;
+    let results = probe_candidates(host, &candidates, &mut panics, |ip| probe_ip(ip, 443));
     let mut ok: Vec<(String, u64)> = results
         .into_iter()
         .filter_map(|(ip, ms)| ms.map(|m| (ip, m)))
         .collect();
     ok.sort_by_key(|(_, ms)| *ms);
-    ok.into_iter().next()
+    match ok.into_iter().next() {
+        Some((ip, ms)) => MeasureOutcome::Ok(ip, ms),
+        None if panics > 0 => MeasureOutcome::ThreadPanic,
+        None => MeasureOutcome::Unreachable,
+    }
+}
+
+/// 并行测一批候选 IP（每 IP 一个线程；`probe` 为单 IP 测速函数）。
+/// 返回 `(IP, 延迟)` 列表与 panic 的线程数（P2-12：panic 的线程单独计数，
+/// 不与“真不通”混淆；`host` 只用于日志）。
+fn probe_candidates<F>(
+    host: &str,
+    candidates: &[String],
+    panics: &mut u32,
+    probe: F,
+) -> Vec<(String, Option<u64>)>
+where
+    F: Fn(&str) -> Option<u64> + Sync,
+{
+    // 测速闭包要分给 N 个线程：直接捕获 `probe` 会被 `move` 闭包按值搬走
+    //（`FnMut` 的 map 里搬一次就没了，E0507）。只搬共享引用（`&F` 是 Copy），
+    // 线程间共享读——`F: Sync` 已保证这点。
+    let probe = &probe;
+    std::thread::scope(|s| {
+        candidates
+            .iter()
+            .map(|ip| {
+                let ip = ip.clone();
+                (
+                    ip.clone(),
+                    s.spawn(move || (ip.clone(), probe(&ip))),
+                )
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|(ip, h)| {
+                h.join().unwrap_or_else(|payload| {
+                    // P2-12：测速线程 panic 不是“不通”——记日志（域名+IP+panic 文本）
+                    // 并单独计数，排障时能与真不通区分。
+                    *panics += 1;
+                    SPEEDTEST_THREAD_PANICS.fetch_add(1, Ordering::SeqCst);
+                    crate::file_log::write(
+                        "warn",
+                        &format!(
+                            "FastGithub 测速线程 panic（域名 {host}，IP {ip}）：{}；该 IP 按未测处理",
+                            panic_payload_text(&payload)
+                        ),
+                    );
+                    (String::new(), None)
+                })
+            })
+            .collect()
+    })
+}
+
+/// 线程 join 失败时 panic 负载的可读文本（`&str` / `String` 常见两种）。
+fn panic_payload_text(payload: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "未知 panic".to_string()
+    }
 }
 
 /// 真实 HTTPS 验收（C# `HostCheck`）：`curl --resolve host:443:ip`，
@@ -321,7 +424,8 @@ pub fn check_host(host: &str, ip: &str, path: &str) -> (bool, String) {
 /// 写 hosts：读 → 剥旧段 → 追加新段 → 原子替换（同目录 tmp + rename）。
 /// 无变化时不写盘。无权限时返回明确错误（Windows 需管理员，Linux 需 root）。
 pub fn write_block(map: &HashMap<String, String>) -> Result<String, String> {
-    let path = hosts_path();
+    let path = hosts_path()
+        .ok_or_else(|| "无法确定 Windows 目录（SystemRoot 未设置），写 hosts 失败".to_string())?;
     let old = std::fs::read_to_string(&path).unwrap_or_default();
     let old_map = parse_block(&old);
     if &old_map == map {
@@ -378,11 +482,16 @@ pub fn apply() -> Result<(usize, Vec<String>), String> {
     let mut notes: Vec<String> = Vec::new();
     for (host, _) in KERNEL_DOMAINS {
         match measure_host(host) {
-            Some((ip, ms)) => {
+            MeasureOutcome::Ok(ip, ms) => {
                 notes.push(format!("{host} → {ip}（{ms}ms）"));
                 map.insert(host.to_string(), ip);
             }
-            None => notes.push(format!("{host} → 测速失败（跳过）")),
+            MeasureOutcome::Unreachable => {
+                notes.push(format!("{host} → 测速失败（跳过）"))
+            }
+            MeasureOutcome::ThreadPanic => {
+                notes.push(format!("{host} → 测速线程异常（跳过，见日志）"))
+            }
         }
     }
     if map.is_empty() {
@@ -399,7 +508,8 @@ pub fn apply() -> Result<(usize, Vec<String>), String> {
 ///（C# `RepairFailedHostsAsync` 同款）。按标记段里实际有的域名走，
 /// 不只限 4 个关键域名——21 个域名加速后段里有 21 条，都要验。
 pub fn verify_and_repair() -> Result<(usize, Vec<String>), String> {
-    let path = hosts_path();
+    let path = hosts_path()
+        .ok_or_else(|| "无法确定 Windows 目录（SystemRoot 未设置），校验 hosts 失败".to_string())?;
     let old = std::fs::read_to_string(&path).unwrap_or_default();
     let mut map = parse_block(&old);
     if map.is_empty() {
@@ -464,7 +574,8 @@ pub fn verify_and_repair() -> Result<(usize, Vec<String>), String> {
 
 /// 还原：剥掉标记段（+ 旧版段），刷新 DNS。
 pub fn restore() -> Result<String, String> {
-    let path = hosts_path();
+    let path = hosts_path()
+        .ok_or_else(|| "无法确定 Windows 目录（SystemRoot 未设置），还原 hosts 失败".to_string())?;
     let old = std::fs::read_to_string(&path).unwrap_or_default();
     if parse_block(&old).is_empty() && !old.contains(LEGACY_BEGIN) {
         return Ok("hosts 里没有 FastGithub 标记段，无需还原".to_string());
@@ -483,10 +594,13 @@ pub fn restore() -> Result<String, String> {
     Ok("已清除 FastGithub hosts 标记段并刷新 DNS".to_string())
 }
 
-/// 当前标记段状态（设置页展示用）。
+/// 当前标记段状态（设置页展示用；Windows 目录无法确定时按“无标记段”返回空表）。
 #[must_use]
 pub fn status() -> HashMap<String, String> {
-    let text = std::fs::read_to_string(hosts_path()).unwrap_or_default();
+    let Some(path) = hosts_path() else {
+        return HashMap::new();
+    };
+    let text = std::fs::read_to_string(path).unwrap_or_default();
     parse_block(&text)
 }
 
@@ -505,30 +619,36 @@ pub struct FastGithubResult {
 /// 测速 + 写 hosts（`fastgithub_apply`）。
 /// async + `spawn_blocking`：21 个域名 × 多 IP 并行 TCP 测速，
 /// 最长数十秒；同步命令会把 UI 线程堵死（与 `check_update` 同类问题）。
+/// P1-7：阻塞任务 panic 转成 `Err`，前端 `invoke()` 收到 reject 而不是永久挂起。
 #[tauri::command(rename_all = "snake_case")]
 pub async fn fastgithub_apply() -> Result<FastGithubResult, String> {
-    tauri::async_runtime::spawn_blocking(apply)
+    // `apply()` 本身返回 `Result`：外层 `?` 是 Join 失败（panic），内层 `?` 是应用失败。
+    let result = tauri::async_runtime::spawn_blocking(apply)
         .await
-        .expect("FastGithub 应用任务 panic")
-        .map(|(count, notes)| FastGithubResult {
-            ok: true,
-            count,
-            notes,
-        })
+        .map_err(|e| format!("FastGithub 应用任务失败：{e}"))?;
+    let (count, notes) = result?;
+    Ok(FastGithubResult {
+        ok: true,
+        count,
+        notes,
+    })
 }
 
 /// 校验修复（`fastgithub_verify`）：逐个关键域名真实验收，失效的换 IP 或摘掉。
 /// async + `spawn_blocking`：同上，逐域名 curl 验收最长数十秒。
+/// P1-7：同上，panic 转 `Err`。
 #[tauri::command(rename_all = "snake_case")]
 pub async fn fastgithub_verify() -> Result<FastGithubResult, String> {
-    tauri::async_runtime::spawn_blocking(verify_and_repair)
+    // 同上：外层 `?` 是 Join 失败（panic），内层 `?` 是校验失败。
+    let result = tauri::async_runtime::spawn_blocking(verify_and_repair)
         .await
-        .expect("FastGithub 校验任务 panic")
-        .map(|(count, notes)| FastGithubResult {
-            ok: true,
-            count,
-            notes,
-        })
+        .map_err(|e| format!("FastGithub 校验任务失败：{e}"))?;
+    let (count, notes) = result?;
+    Ok(FastGithubResult {
+        ok: true,
+        count,
+        notes,
+    })
 }
 
 /// 还原 hosts（`fastgithub_restore`）：清除标记段并刷新 DNS。
@@ -586,7 +706,7 @@ pub async fn measure_github_hosts(
                 continue;
             }
             match measure_host(&domain) {
-                Some((ip, ms)) => {
+                MeasureOutcome::Ok(ip, ms) => {
                     let status = if probe {
                         let path = KERNEL_DOMAINS
                             .iter()
@@ -609,11 +729,18 @@ pub async fn measure_github_hosts(
                         status,
                     });
                 }
-                None => out.push(GithubHostResult {
+                MeasureOutcome::Unreachable => out.push(GithubHostResult {
                     domain,
                     ip: None,
                     latency_ms: None,
                     status: "无响应".to_string(),
+                }),
+                // P2-12：测速线程 panic 与“无响应”是两种状态，行状态要分开写。
+                MeasureOutcome::ThreadPanic => out.push(GithubHostResult {
+                    domain,
+                    ip: None,
+                    latency_ms: None,
+                    status: "测速线程异常（见日志）".to_string(),
                 }),
             }
         }
@@ -626,6 +753,58 @@ pub async fn measure_github_hosts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hosts_path_resolves_without_hardcoded_drive() {
+        // P2-24：不再硬编码 C:\Windows；Linux 上为 /etc/hosts。
+        let path = hosts_path().expect("应能确定 hosts 路径");
+        assert!(path.ends_with("hosts"), "路径应以 hosts 结尾：{}", path.display());
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(path, PathBuf::from("/etc/hosts"));
+        #[cfg(target_os = "windows")]
+        assert!(
+            path.to_string_lossy().contains("System32"),
+            "Windows 路径应走 SystemRoot 下的 System32：{}",
+            path.display()
+        );
+    }
+
+    #[test]
+    fn probe_panic_is_counted_apart_from_unreachable() {
+        // P2-12：一个 IP 的测速线程 panic、其余真不通时，panic 单独计数，
+        // 结果里该 IP 为未测（None），不与“不通”混淆。
+        let before = speedtest_thread_panics();
+        let mut panics = 0u32;
+        let results = probe_candidates(
+            "example.invalid",
+            &["10.0.0.1".to_string(), "10.0.0.2".to_string()],
+            &mut panics,
+            |ip| {
+                if ip == "10.0.0.1" {
+                    panic!("boom-probe-test");
+                }
+                None
+            },
+        );
+        assert_eq!(panics, 1, "panic 的线程应计 1 次");
+        assert!(
+            speedtest_thread_panics() >= before + 1,
+            "全局 panic 计数应增长"
+        );
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|(_, ms)| ms.is_none()));
+        assert!(results.iter().any(|(ip, _)| ip.is_empty()), "panic 的 IP 记为空串");
+    }
+
+    #[test]
+    fn panic_payload_text_reads_str_and_string() {
+        let s: Box<dyn std::any::Any + Send> = Box::new("oops");
+        assert_eq!(panic_payload_text(&s), "oops");
+        let s: Box<dyn std::any::Any + Send> = Box::new("oops".to_string());
+        assert_eq!(panic_payload_text(&s), "oops");
+        let s: Box<dyn std::any::Any + Send> = Box::new(42u32);
+        assert_eq!(panic_payload_text(&s), "未知 panic");
+    }
 
     #[test]
     fn block_roundtrip_keeps_other_lines() {

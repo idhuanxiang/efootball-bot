@@ -37,7 +37,9 @@ pub mod net_cmds;
 /// 工作循环（见 `worker.rs`）。
 mod worker;
 
-use worker::{restore_pads_logged, worker_loop};
+use worker::worker_loop;
+#[cfg(target_os = "windows")]
+use worker::restore_pads_logged;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -46,7 +48,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use v2_bot::engine::{BotEngine, HotApplyReport, SideChannelOutcome};
 #[cfg(target_os = "windows")]
-use v2_bot::pad_rebuild::PadRebuildAction;
+use v2_bot::pad_rebuild::{PadRebuildAction, ProxySeenVerdict};
 use v2_bot::scenarios::{all_scenarios, find_module, MODULES};
 #[cfg(target_os = "windows")]
 use v2_core::config::PadBackendKind;
@@ -1341,13 +1343,16 @@ impl BotHost {
                     )
                 }
             };
-        file_log::init_once(
+        // P1-10：写盘线程起不来时如实记错（stderr），不再静默丢日志。
+        if let Err(e) = file_log::init_once(
             &data_dir.join("logs"),
             log_enabled,
             &log_level,
             log_max_files,
             log_retention,
-        );
+        ) {
+            eprintln!("{e}");
+        }
         let mut state = HostState::default();
         // 应用会话起始行（启动零日志的缺口）：G31 的“会话开始”行只在用户
         // 点“启动挂机”时写；只打开应用、不启动挂机时文件里原来只有会话头、
@@ -2855,6 +2860,8 @@ struct NotifyWatcher {
     prev_matches: u32,
     prev_key: u32,
     prev_maxed: u32,
+    /// 上次看到的开赛次数（P2-9：`matches_started` 计数器）。
+    prev_started: u32,
     prev_error: Option<String>,
     stopped_sent: bool,
 }
@@ -2865,21 +2872,24 @@ impl NotifyWatcher {
             prev_matches: 0,
             prev_key: 0,
             prev_maxed: 0,
+            prev_started: 0,
             prev_error: None,
             stopped_sent: false,
         }
     }
 
     /// 观测一拍。`stopped` 为引擎自停标志；`error` 为本拍的 last_error。
+    /// 返回本拍新增的开赛次数（P2-9：调用方据此记“比赛开始”日志）。
     fn observe(
         &mut self,
         feed: &Feed,
         matches: u32,
         key: u32,
         maxed: u32,
+        started: u32,
         stopped: bool,
         error: Option<&str>,
-    ) {
+    ) -> u32 {
         if matches > self.prev_matches || key > self.prev_key {
             let key_match = key > self.prev_key;
             feed.match_done("", key_match, matches, key);
@@ -2887,9 +2897,17 @@ impl NotifyWatcher {
         if maxed > self.prev_maxed {
             feed.max_level("检出满级球员", maxed);
         }
+        // P2-9：开赛事件（`matches_started` 每开赛一次 +1，与场次 watch 同款）：
+        // 新增开赛即推一条开始通知（与完场推送同款，开关 `on_match_started`），
+        // 并返回新增次数由调用方记运行日志。
+        let new_starts = started.saturating_sub(self.prev_started);
+        if new_starts > 0 {
+            feed.match_started("", started);
+        }
         self.prev_matches = matches;
         self.prev_key = key;
         self.prev_maxed = maxed;
+        self.prev_started = started;
         if let Some(e) = error {
             if self.prev_error.as_deref() != Some(e) {
                 self.prev_error = Some(e.to_string());
@@ -2900,6 +2918,7 @@ impl NotifyWatcher {
             self.stopped_sent = true;
             feed.stopped(&format!("场次 {matches}（关键 {key}）· 满级 {maxed}"));
         }
+        new_starts
     }
 }
 
@@ -3119,6 +3138,142 @@ fn vigem_bus_running() -> bool {
         .unwrap_or(true)
 }
 
+/// 游戏窗口对应的进程 id（`find_game_window` + `GetWindowThreadProcessId`；
+/// 窗口找不到/最小化时返回 `None`，调用方按“未知”处理，不阻断）。
+#[cfg(target_os = "windows")]
+fn game_pid_from_window() -> Option<u32> {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    let hwnd = crate::tools::find_game_window()?;
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    (pid != 0).then_some(pid)
+}
+
+/// ToolHelp 模块路径（UTF-16，NUL 结尾）→ `PathBuf`；空串返回 `None`。
+#[cfg(target_os = "windows")]
+fn wide_to_path(buf: &[u16]) -> Option<PathBuf> {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    if end == 0 {
+        return None;
+    }
+    let s = String::from_utf16_lossy(&buf[..end]);
+    if s.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(s))
+    }
+}
+
+/// 游戏进程的代理 DLL 加载状态（P1-5，C# `IsProxyModuleLoaded` +
+/// `ProxyDeployedAfterGameStart` 的 Rust 版）。
+/// 返回 `(loaded, deployed_after_start)`：
+/// - `loaded`：游戏目录的 `xinput1_3.dll` / `xinput1_4.dll` 是否已在进程
+///   模块里（`None` = 快照/枚举失败，无法确定——调用方按旧口径处理，
+///   不掩盖真故障）；比对完整路径（系统目录的同名 DLL 不算）；
+/// - `deployed_after_start`：代理 DLL 写盘时间是否晚于游戏进程启动
+///   （1s 余量，C# 同款；任一信息取不到时为 false）。
+/// 游戏目录取进程主模块（exe）所在目录（C# `MainModule` 同款口径）。
+#[cfg(target_os = "windows")]
+pub(crate) fn probe_proxy_module(pid: u32) -> (Option<bool>, bool) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W,
+        TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32,
+    };
+    let snap = match unsafe {
+        CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid)
+    } {
+        Ok(s) => s,
+        Err(_) => return (None, false),
+    };
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut entry = MODULEENTRY32W {
+        dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32,
+        ..Default::default()
+    };
+    if unsafe { Module32FirstW(snap, &mut entry) }.is_ok() {
+        loop {
+            if let Some(p) = wide_to_path(&entry.szExePath) {
+                paths.push(p);
+            }
+            if unsafe { Module32NextW(snap, &mut entry) }.is_err() {
+                break;
+            }
+        }
+    }
+    unsafe {
+        let _ = CloseHandle(snap);
+    }
+    // 首条即主模块（exe 本身），其目录就是游戏目录。
+    let Some(exe) = paths.first() else {
+        return (None, false);
+    };
+    let Some(dir) = exe.parent() else {
+        return (None, false);
+    };
+    let expected: Vec<String> = ["xinput1_3.dll", "xinput1_4.dll"]
+        .iter()
+        .map(|n| dir.join(n).to_string_lossy().to_lowercase())
+        .collect();
+    let loaded = paths
+        .iter()
+        .any(|p| expected.contains(&p.to_string_lossy().to_lowercase()));
+    let deployed_after_start = proxy_deployed_after_game_start(pid, dir);
+    (Some(loaded), deployed_after_start)
+}
+
+/// 代理 DLL 的写入时间是否晚于游戏进程启动时间（C# `ProxyDeployedAfterGameStart`）。
+/// 任一信息取不到时返回 false（不做快速失败判定）。
+#[cfg(target_os = "windows")]
+fn proxy_deployed_after_game_start(pid: u32, game_dir: &Path) -> bool {
+    let Some(started) = process_start_time(pid) else {
+        return false;
+    };
+    let mut written: Option<SystemTime> = None;
+    for name in ["xinput1_3.dll", "xinput1_4.dll"] {
+        if let Ok(m) = std::fs::metadata(game_dir.join(name)) {
+            if let Ok(t) = m.modified() {
+                if written.map_or(true, |w| t > w) {
+                    written = Some(t);
+                }
+            }
+        }
+    }
+    // 留 1 秒余量：文件时间与进程启动时间在同一秒内时无法比较先后（C# 同款）。
+    match written {
+        Some(w) => w > started + Duration::from_secs(1),
+        None => false,
+    }
+}
+
+/// 进程启动时间（`OpenProcess` + `GetProcessTimes`；失败返回 `None`）。
+#[cfg(target_os = "windows")]
+fn process_start_time(pid: u32) -> Option<SystemTime> {
+    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    let ok =
+        unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) }
+            .is_ok();
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if !ok {
+        return None;
+    }
+    let ticks = ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64;
+    // FILETIME：1601-01-01 起的 100ns 数；Unix 纪元偏移 116444736000000000。
+    const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+    let micros = ticks.saturating_sub(EPOCH_DIFF_100NS) / 10;
+    Some(SystemTime::UNIX_EPOCH + Duration::from_micros(micros))
+}
+
 #[cfg(target_os = "windows")]
 fn check_pad_backend_gate(
     host: &BotHost,
@@ -3156,6 +3311,18 @@ fn check_pad_backend_gate(
                 Some(bin) => {
                     let dll = bin.join(crate::tools::PROXY_DLLS[0]);
                     if dll.is_file() {
+                        // P1-5：游戏已在跑且代理投放晚于游戏启动时，运行中的
+                        // 游戏进程永远不会加载新投放的 DLL——启动门禁直接拦下
+                        // 并明说重开游戏，不让 worker 白等 30s 再进重建循环
+                        //（C# ConnectPad 同款检查；游戏没跑/探查失败时不拦，
+                        // 由 worker 的 proxy_seen 看门狗兜底）。
+                        if let Some(pid) = game_pid_from_window() {
+                            let (loaded, deployed_after_start) = probe_proxy_module(pid);
+                            if loaded == Some(false) && deployed_after_start {
+                                return Err("手柄后端 XInputProxy 不可用：游戏启动早于代理 DLL 投放，运行中的游戏进程不会加载新投放的代理 DLL；请完全退出游戏后重新启动，再开始挂机"
+                                    .to_string());
+                            }
+                        }
                         // 代理已投放：顺手校一次 ini 里的目标进程名。旧版 v2 写成
                         // `eFootball`（缺 .exe），代理按 exe 全名精确比对 → 永远
                         // 判"非目标"、从不接管，游戏里按键没反应。
@@ -3208,51 +3375,61 @@ pub async fn bot_start(app: AppHandle, scenario_id: String) -> Result<BotStatus,
         }
         Ok(status)
     })
-    .await
+    .await?
 }
 
 /// 停止挂机。
 #[tauri::command(rename_all = "snake_case")]
-pub async fn bot_stop(app: AppHandle) -> BotStatus {
+pub async fn bot_stop(app: AppHandle) -> Result<BotStatus, String> {
     run_blocking(app, BotHost::stop).await
 }
 
 /// 暂停挂机。
 #[tauri::command(rename_all = "snake_case")]
-pub async fn bot_pause(app: AppHandle) -> BotStatus {
+pub async fn bot_pause(app: AppHandle) -> Result<BotStatus, String> {
     run_blocking(app, BotHost::pause).await
 }
 
 /// 从暂停恢复。
 #[tauri::command(rename_all = "snake_case")]
-pub async fn bot_resume(app: AppHandle) -> BotStatus {
+pub async fn bot_resume(app: AppHandle) -> Result<BotStatus, String> {
     run_blocking(app, BotHost::resume).await
 }
 
 /// 暂停中单步执行一拍。
 #[tauri::command(rename_all = "snake_case")]
-pub async fn bot_step_once(app: AppHandle) -> BotStatus {
+pub async fn bot_step_once(app: AppHandle) -> Result<BotStatus, String> {
     run_blocking(app, BotHost::step_once).await
 }
 
 /// 切换当前场景；id 不在注册表或尚未启动返回 `Err`。
 #[tauri::command(rename_all = "snake_case")]
 pub async fn bot_switch_scenario(app: AppHandle, scenario_id: String) -> Result<BotStatus, String> {
-    run_blocking(app, move |host| host.switch_scenario(&scenario_id)).await
+    run_blocking(app, move |host| host.switch_scenario(&scenario_id)).await?
+}
+
+/// `spawn_blocking` 的 Join 结果 → `Result<T, String>`（P1-7：阻塞任务 panic
+/// 也要变成 `Err`，让前端 `invoke()` 收到 reject，而不是 async 命令的
+/// future 直接 panic 导致调用永久挂起）。
+async fn join_blocking<T>(handle: tauri::async_runtime::JoinHandle<T>) -> Result<T, String> {
+    handle
+        .await
+        .map_err(|e| format!("阻塞任务失败：{e}"))
 }
 
 /// 在阻塞线程池里跑一段要等锁/等线程的宿主操作，避免挡住 webview 的消息循环。
-pub(crate) async fn run_blocking<T, F>(app: AppHandle, f: F) -> T
+/// P1-7：返回 `Result`——阻塞任务 panic 时返回 `Err`（前端收到 reject），
+/// 不再 `.expect` 让 future 直接 panic 导致 `invoke()` 永久挂起。
+pub(crate) async fn run_blocking<T, F>(app: AppHandle, f: F) -> Result<T, String>
 where
     T: Send + 'static,
     F: FnOnce(&BotHost) -> T + Send + 'static,
 {
-    tauri::async_runtime::spawn_blocking(move || {
+    join_blocking(tauri::async_runtime::spawn_blocking(move || {
         let host = app.state::<BotHost>();
         f(host.inner())
-    })
+    }))
     .await
-    .expect("阻塞任务 panic")
 }
 
 /// 当前挂机状态。
@@ -3270,7 +3447,7 @@ pub async fn get_daily_stats(
     app: AppHandle,
     days: Option<u32>,
     mode: Option<String>,
-) -> DailyStatsDto {
+) -> Result<DailyStatsDto, String> {
     let days = days.unwrap_or(7) as usize;
     let mode = mode.unwrap_or_default();
     run_blocking(app, move |host| host.daily_stats(days, &mode)).await
@@ -3279,7 +3456,7 @@ pub async fn get_daily_stats(
 /// 配置原样 JSON（`AppConfig` PascalCase）。
 /// async：每次调用都读盘 + 解析 `config.json`，放阻塞线程池。
 #[tauri::command(rename_all = "snake_case")]
-pub async fn get_config(app: AppHandle) -> serde_json::Value {
+pub async fn get_config(app: AppHandle) -> Result<serde_json::Value, String> {
     run_blocking(app, BotHost::config_json).await
 }
 
@@ -3304,7 +3481,7 @@ pub async fn set_right_panel_width(
             message: format!("右栏宽度已保存：{width:.0}"),
         })
     })
-    .await
+    .await?
 }
 
 /// 写回配置（先校验、备份旧文件为 `config.json.bak` 再写盘）。
@@ -3321,7 +3498,7 @@ pub async fn set_config(
     // 否则卡片换了世界、窗口底纹还停在旧材质。先读旧外观，保存成功后再比对。
     #[cfg(target_os = "windows")]
     let old_appearance = app.state::<BotHost>().load_config().appearance;
-    let result = run_blocking(app.clone(), move |host| host.save_config(config)).await;
+    let result = run_blocking(app.clone(), move |host| host.save_config(config)).await?;
     #[cfg(target_os = "windows")]
     if result.is_ok() {
         let new_appearance = app.state::<BotHost>().load_config().appearance;
@@ -3377,7 +3554,7 @@ pub fn preview_status(host: State<'_, BotHost>) -> PreviewStatusDto {
 /// async：`start` 要等引擎锁（与 `bot_start` 同理），不能跑在 UI 线程上。
 #[tauri::command(rename_all = "snake_case")]
 pub async fn test_swap(app: AppHandle) -> Result<BotStatus, String> {
-    run_blocking(app, move |host| host.start("intlswaptest")).await
+    run_blocking(app, move |host| host.start("intlswaptest")).await?
 }
 
 /// G29：启动 LAN 监控服务（已在跑时返回当前地址）。
@@ -3407,8 +3584,33 @@ pub fn get_logs(host: State<'_, BotHost>, limit: usize) -> Vec<LogEntry> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "windows")]
     use super::worker::wait_for_game_window_stop_aware;
     use super::*;
+
+    #[test]
+    fn panicking_blocking_task_yields_err() {
+        // P1-7：阻塞任务 panic 应变成 Err，而不是让调用方 panic/永久挂起。
+        let result: Result<i32, String> = tauri::async_runtime::block_on(join_blocking(
+            tauri::async_runtime::spawn_blocking(|| -> i32 { panic!("boom-panic-test") }),
+        ));
+        let err = result.expect_err("panic 的阻塞任务应返回 Err");
+        assert!(err.contains("阻塞任务失败"), "错误应说明阻塞任务失败：{err}");
+    }
+
+    #[test]
+    fn notify_watcher_reports_match_starts() {
+        // P2-9：开赛计数上涨时返回新增次数；其余计数不变时返回 0。
+        // Feed 未 session_start 时事件方法为空操作，只验计数逻辑。
+        let feed = Feed::new();
+        let mut w = NotifyWatcher::new();
+        assert_eq!(w.observe(&feed, 0, 0, 0, 0, false, None), 0);
+        assert_eq!(w.observe(&feed, 0, 0, 0, 1, false, None), 1);
+        assert_eq!(w.observe(&feed, 0, 0, 0, 1, false, None), 0);
+        assert_eq!(w.observe(&feed, 0, 0, 0, 3, false, None), 2);
+        // 开赛计数不影响场次/满级 watch：场次上涨仍走 match_done 路径（无 panic 即过）。
+        assert_eq!(w.observe(&feed, 1, 0, 0, 3, false, None), 0);
+    }
 
     #[test]
     fn list_modules_matches_registry() {

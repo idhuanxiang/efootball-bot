@@ -430,6 +430,7 @@ fn main() {
             tools::get_changelog,
             tools::pad_backend_status,
             tools::proxy_install,
+            tools::vigem_install_driver,
             tools::proxy_remove,
             tools::pick_dir,
             tools::notify_test,

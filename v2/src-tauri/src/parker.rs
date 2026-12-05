@@ -152,6 +152,8 @@ impl ParkedBlindWatch {
 /// 停靠器（Windows-only）。`start` 后看门狗线程每 2500ms 检查一次；
 /// `stop` 还原窗口并清理记录；`stop_watchdog_only` 只停看门狗不还原
 ///（C# `StopWatchdogOnly`，重启流程里用）。
+/// 停靠记录落盘失败时 `start` 不回滚（窗口已移走），错误记在
+/// [`Parker::record_save_error`] 里，调用方应取到后记 error 日志（P2-14）。
 #[cfg(target_os = "windows")]
 pub struct Parker {
     hwnd: windows::Win32::Foundation::HWND,
@@ -162,6 +164,8 @@ pub struct Parker {
     data_dir: PathBuf,
     parked: bool,
     corrections: u32,
+    /// 停靠记录落盘失败时的错误（`None` = 已落盘；P2-14）。
+    record_save_error: Option<String>,
     stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     watchdog: Option<std::thread::JoinHandle<()>>,
 }
@@ -244,7 +248,10 @@ impl Parker {
             height: orig_h,
             parked_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
         };
-        let _ = save_park_record(data_dir, &record);
+        // 停靠记录落盘失败不能吞（P2-14）：窗口已经被移走，记录没了崩溃后就
+        // 无法还原。这里不因此让 start 失败（回滚反而更乱），错误记在结构里，
+        // 调用方用 `record_save_error()` 取到后记 error 日志/报给用户。
+        let record_save_error = save_park_record(data_dir, &record).err();
         // 看门狗：先 600ms 后首检（缩窗多发生在停靠后数百毫秒内），再 2500ms 一拍。
         // HWND（*mut c_void）不是 Send：线程边界只传 isize，到线程里再还原。
         let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -252,13 +259,16 @@ impl Parker {
         let data_dir2 = data_dir.to_path_buf();
         let watchdog = std::thread::spawn(move || {
             let h = HWND(hwnd as *mut core::ffi::c_void);
-            std::thread::sleep(Duration::from_millis(600));
+            // 首检前 600ms 与每拍 2500ms 都按 100ms 切片睡、每片查停止信号：
+            // stop_watchdog_only 的 join() 最多等一片 + 一拍，不再拖满整个间隔（P2-19）。
+            if !sleep_checked(&flag2, Duration::from_millis(600)) {
+                return;
+            }
             loop {
-                if flag2.load(std::sync::atomic::Ordering::SeqCst) {
+                watchdog_tick(h, orig_w, orig_h, orig_left, target_y, target_x, &data_dir2);
+                if !sleep_checked(&flag2, WATCHDOG_INTERVAL) {
                     break;
                 }
-                watchdog_tick(h, orig_w, orig_h, orig_left, target_y, target_x, &data_dir2);
-                std::thread::sleep(WATCHDOG_INTERVAL);
             }
         });
         Ok(Self {
@@ -270,6 +280,7 @@ impl Parker {
             data_dir: data_dir.to_path_buf(),
             parked: true,
             corrections: 0,
+            record_save_error,
             stop_flag,
             watchdog: Some(watchdog),
         })
@@ -287,7 +298,17 @@ impl Parker {
         self.corrections
     }
 
+    /// 停靠记录落盘失败时的错误（`None` = 已落盘；P2-14）。
+    /// 调用方在 `start_with_target` 返回 `Ok` 后应检查一次：失败意味着
+    /// 崩溃后无法按记录还原窗口，要记 error 日志并报给用户。
+    #[must_use]
+    pub fn record_save_error(&self) -> Option<&str> {
+        self.record_save_error.as_deref()
+    }
+
     /// 只停看门狗，不还原（重启流程里用；C# `StopWatchdogOnly`）。
+    /// 看门狗循环按 100ms 切片睡并查停止信号，`join()` 最多等一片 + 一拍
+    ///（约 100ms），不再拖满整个 2500ms 间隔（P2-19）。
     pub fn stop_watchdog_only(&mut self) {
         self.stop_flag
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -325,6 +346,26 @@ impl Parker {
 impl Drop for Parker {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// 睡眠 `dur`，每 100ms 查一次停止信号；提前被叫停返回 `false`，
+/// 睡满返回 `true`。看门狗循环用它代替整段 `sleep`，这样
+/// `stop_watchdog_only` 的 `join()` 最多等一个 100ms 切片 + 一拍
+/// `watchdog_tick`，而不是整整一个 2500ms 间隔（P2-19：旧实现 join
+/// 最长阻塞一个节拍约 3.1s——首睡 600ms + 一拍 2500ms）。
+/// 纯 std，可单测。
+fn sleep_checked(flag: &std::sync::atomic::AtomicBool, dur: Duration) -> bool {
+    let deadline = Instant::now() + dur;
+    loop {
+        if flag.load(std::sync::atomic::Ordering::SeqCst) {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(100)));
     }
 }
 
@@ -597,6 +638,12 @@ impl Parker {
         0
     }
 
+    /// 停靠记录落盘失败时的错误（Linux 桩：无停靠，恒为 `None`）。
+    #[must_use]
+    pub fn record_save_error(&self) -> Option<&str> {
+        None
+    }
+
     pub fn stop_watchdog_only(&mut self) {}
 
     pub fn stop(&mut self) {}
@@ -675,6 +722,23 @@ mod tests {
         assert!(RestoreOutcome::Failed("测试".into())
             .message()
             .contains("记录已保留"));
+    }
+
+    #[test]
+    fn sleep_checked_sleeps_full_and_returns_early() {
+        // 信号未置位：睡满返回 true；信号已置位：立刻返回 false（P2-19）。
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let t0 = Instant::now();
+        assert!(sleep_checked(&flag, Duration::from_millis(120)));
+        assert!(t0.elapsed() >= Duration::from_millis(100));
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        let t0 = Instant::now();
+        assert!(!sleep_checked(&flag, Duration::from_secs(10)));
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "已叫停时 join 不应等满整个间隔，实测 {:?}",
+            t0.elapsed()
+        );
     }
 
     #[test]

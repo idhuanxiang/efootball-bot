@@ -353,29 +353,55 @@ fn append_update_log(data_dir: &Path, line: &str) {
 }
 
 /// zip 里找 exe：根目录优先，其次下一级目录（C# `FindExtractedExe` 同款）。
+/// 同一目录内按优先级挑：当前进程同名 → 固定 `EfootballBot.exe` → 第一个。
+/// 旧实现直接取“第一个 exe”：更新包里夹带 vc_redist、驱动安装器等其它 exe 时，
+/// 会把安装器换到主程序路径上，更新后一启动就报错（P2-2）。
 fn find_extracted_exe(dir: &Path) -> Option<PathBuf> {
-    let root = fs::read_dir(dir).ok()?;
-    let mut subdirs = Vec::new();
-    for entry in root.flatten() {
+    let current = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+    pick_exe_in_dir(dir, current.as_deref()).or_else(|| {
+        let Ok(root) = fs::read_dir(dir) else {
+            return None;
+        };
+        root.flatten()
+            .filter(|e| e.path().is_dir())
+            .find_map(|e| pick_exe_in_dir(&e.path(), current.as_deref()))
+    })
+}
+
+/// 在一个目录（仅顶层）里按优先级挑 exe：
+/// 当前进程同名 → `EfootballBot.exe` → 第一个（C# `FindExtractedExe.Pick` 同款）。
+/// 文件名比对忽略大小写（C# `OrdinalIgnoreCase`）。
+/// `current_name` 单独传参：Linux 下测试进程本身没有 `.exe` 后缀，
+/// 直接读 `current_exe()` 测不到“同名优先”分支。
+fn pick_exe_in_dir(dir: &Path, current_name: Option<&str>) -> Option<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return None;
+    };
+    let mut exes: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
         let p = entry.path();
         if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
-            return Some(p);
-        }
-        if p.is_dir() {
-            subdirs.push(p);
+            exes.push(p);
         }
     }
-    for sub in subdirs {
-        if let Ok(entries) = fs::read_dir(&sub) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
-                    return Some(p);
-                }
-            }
+    if exes.is_empty() {
+        return None;
+    }
+    let same_name = |p: &PathBuf, name: &str| {
+        p.file_name()
+            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name))
+    };
+    if let Some(cur) = current_name {
+        if let Some(p) = exes.iter().find(|p| same_name(p, cur)) {
+            return Some(p.clone());
         }
     }
-    None
+    if let Some(p) = exes.iter().find(|p| same_name(p, "EfootballBot.exe")) {
+        return Some(p.clone());
+    }
+    exes.into_iter().next()
 }
 
 /// 解 zip 到目标目录（拒绝绝对路径与 `..` 穿越；只解 deflate/store）。
@@ -712,3 +738,76 @@ fn apply_update_inner(host: &BotHost, app: &AppHandle) -> Result<String, String>
     std::process::exit(0)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir()
+            .join(format!("v2-upd-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn find_extracted_exe_prefers_fixed_main_name_over_first() {
+        // 更新包夹带其它 exe 时不能取“第一个”：固定主程序名优先（P2-2）。
+        let dir = tmpdir("fixed-name");
+        fs::write(dir.join("vc_redist.exe"), b"x").unwrap();
+        fs::write(dir.join("EfootballBot.exe"), b"y").unwrap();
+        fs::write(dir.join("driver-setup.exe"), b"z").unwrap();
+        assert_eq!(
+            find_extracted_exe(&dir).unwrap().file_name().unwrap(),
+            "EfootballBot.exe"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn find_extracted_exe_prefers_current_process_name() {
+        // 当前进程同名排第一（C# FindExtractedExe.Pick 同款）。
+        // 直接测 pick_exe_in_dir：Linux 下测试进程本身没有 .exe 后缀，
+        // 读 current_exe() 测不到这个分支。
+        let dir = tmpdir("current-name");
+        fs::write(dir.join("EfootballBot.exe"), b"y").unwrap();
+        fs::write(dir.join("MyApp.exe"), b"z").unwrap();
+        assert_eq!(
+            pick_exe_in_dir(&dir, Some("MyApp.exe"))
+                .unwrap()
+                .file_name()
+                .unwrap(),
+            "MyApp.exe"
+        );
+        // 大小写不同也算同名（C# OrdinalIgnoreCase）。
+        assert_eq!(
+            pick_exe_in_dir(&dir, Some("myapp.EXE"))
+                .unwrap()
+                .file_name()
+                .unwrap(),
+            "MyApp.exe"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn find_extracted_exe_falls_back_to_first_and_subdir() {
+        // 既无同名也无固定名时才取第一个；根目录没有时看下一级目录。
+        let dir = tmpdir("fallback");
+        fs::write(dir.join("something.exe"), b"x").unwrap();
+        assert_eq!(
+            find_extracted_exe(&dir).unwrap().file_name().unwrap(),
+            "something.exe"
+        );
+        let dir2 = tmpdir("subdir");
+        let sub = dir2.join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("EfootballBot.exe"), b"y").unwrap();
+        assert_eq!(
+            find_extracted_exe(&dir2).unwrap().file_name().unwrap(),
+            "EfootballBot.exe"
+        );
+        assert!(find_extracted_exe(&dir2.join("nope")).is_none());
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&dir2).ok();
+    }
+}

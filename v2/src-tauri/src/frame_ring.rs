@@ -131,13 +131,7 @@ impl StaleTracker {
         self.last_frame_at = Some(now);
     }
 
-    /// 上次收到帧的时刻（诊断用）。
-    #[must_use]
-    pub fn last_frame_at(&self) -> Option<Instant> {
-        self.last_frame_at
-    }
-
-    /// 是否陈旧：超过 10s 无新帧（从未收到帧时按“刚启动”不判陈旧，
+/// 是否陈旧：超过 10s 无新帧（从未收到帧时按“刚启动”不判陈旧，
     /// 调用方应在首次取帧成功后再开始计时——这里用 `None → false`）。
     #[must_use]
     pub fn is_stale(&self, now: Instant) -> bool {

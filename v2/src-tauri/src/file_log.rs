@@ -15,6 +15,14 @@
 //!   （之前同步写，`push_log_full` 在 `state` 锁内调它，warn/error 行的
 //!   fsync 会把 1s 轮询的 `bot_status` 一并卡住）；会话开始/结束行走
 //!   `write_sync()`，等写盘线程回执后才返回，取证锚点不会丢。
+//! - 有界队列（P1-10）：`write()` 只把行推进 **有界** channel
+//!   （`LOG_QUEUE_CAP` = 4096 行）；队满时丢弃并计数（`health().dropped_lines`），
+//!   永不阻塞调用方；写盘线程每行有 panic 边界，一行写盘 panic 不杀死线程，
+//!   线程存活/丢弃数由 `health()` 暴露给 UI/诊断包；`init_once` 线程起不来时
+//!   返回 `Err`，调用方如实记错，不再静默丢日志。
+//! - 单次格式化（P2-25）：`write()` 在调用方把行一次 `format` 成
+//!   （`format_log_line`），只发一个 `String` 入队；写盘线程直接写
+//!   预格式化行，不再 `level.to_string()` + `message.to_string()` 两次分配。
 //! - 会话锚点：会话开始/结束行（`SESSION_START_MARKER` / `SESSION_END_MARKER`）
 //!   是“挂着挂着自己停了”的取证锚点；`detect_abnormal_exit` 在启动时
 //!   扫描上一个会话是否缺终态行。
@@ -26,9 +34,73 @@ use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Sender, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
+
+/// 写盘队列上限 4096 行（P1-10）：宿主日志是低频生命周期事件，正常不到
+/// 1 行/秒；4096 行 ≈ 断盘/写盘线程卡死时数小时的缓冲，满了就丢弃并计数，
+/// 不让无界队列无限增长内存。
+pub const LOG_QUEUE_CAP: usize = 4096;
+
+/// `init_once` 是否跑过（跑过后 `write()` 才按启用/级别过滤并入队）。
+static LOG_INITIALIZED: AtomicBool = AtomicBool::new(false);
+/// 文件日志是否启用（`init_once` 的 `enabled` 参数；禁用时 `write()` 直接跳过，不计丢弃）。
+static LOG_ENABLED: AtomicBool = AtomicBool::new(false);
+/// 最小级别 rank（`init_once` 的 `min_level` 参数；`write()` 入队前先过滤，
+/// 避免为注定丢弃的行格式化）。
+static LOG_MIN_LEVEL: AtomicU8 = AtomicU8::new(0);
+/// 因队满 / 写盘线程不可用而丢弃的行数（P1-10：`health()` 可查）。
+static DROPPED_LINES: AtomicU64 = AtomicU64::new(0);
+/// 写盘线程内被 panic 边界接住的次数（P1-10：`health()` 可查）。
+static WRITER_PANICS: AtomicU64 = AtomicU64::new(0);
+/// 队内待写行数（约数：入队 +1、写盘线程取走 -1；诊断用）。
+static QUEUED_LINES: AtomicUsize = AtomicUsize::new(0);
+/// 丢弃警告是否已打过（stderr 只打一次，不刷屏）。
+static DROP_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// 写盘线程健康信号（P1-10，供 UI/诊断包读取）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileLogHealth {
+    /// `init_once` 是否跑过。
+    pub initialized: bool,
+    /// 文件日志是否启用。
+    pub enabled: bool,
+    /// 写盘线程是否仍在跑（线程退出/起不来时为 false）。
+    pub writer_alive: bool,
+    /// 因队满 / 写盘线程不可用而丢弃的行数。
+    pub dropped_lines: u64,
+    /// 写盘线程内被 panic 边界接住的次数。
+    pub writer_panics: u64,
+    /// 队内待写行数（约数）。
+    pub queued_lines: usize,
+}
+
+/// 当前文件日志健康状态（P1-10）。
+#[must_use]
+pub fn health() -> FileLogHealth {
+    FileLogHealth {
+        initialized: LOG_INITIALIZED.load(Ordering::Relaxed),
+        enabled: LOG_ENABLED.load(Ordering::Relaxed),
+        writer_alive: WRITER
+            .get()
+            .map(|w| w.alive.load(Ordering::SeqCst))
+            .unwrap_or(false),
+        dropped_lines: DROPPED_LINES.load(Ordering::Relaxed),
+        writer_panics: WRITER_PANICS.load(Ordering::Relaxed),
+        queued_lines: QUEUED_LINES.load(Ordering::Relaxed),
+    }
+}
+
+/// 记一次丢弃警告（stderr 只打一次；累计数由 `health()` 查）。
+fn note_dropped_line() {
+    if !DROP_WARNED.swap(true, Ordering::SeqCst) {
+        eprintln!(
+            "文件日志：写盘队列已满或写盘线程不可用，日志行开始丢弃（累计丢弃数见 health().dropped_lines）"
+        );
+    }
+}
 
 /// 单段上限 32MB（C# `RotateAtBytes`）。
 pub const ROTATE_AT_BYTES: u64 = 32 * 1024 * 1024;
@@ -116,6 +188,13 @@ fn escape_yaml_scalar(message: &str) -> Cow<'_, str> {
 fn session_base() -> String {
     let now = chrono::Local::now();
     format!("bot-{}-{}", now.format("%Y%m%d-%H%M%S"), std::process::id())
+}
+
+/// 一行日志的完整文本（P2-25：调用方一次 `format` 成，只分配一个 `String`；
+/// `FileLoggerCore::write` 与 `write()` 共用此格式，时间戳取入队/写盘时刻）。
+fn format_log_line(level: &str, message: &str) -> String {
+    let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+    format!("- [{ts}] [{level}] {}\n", escape_yaml_scalar(message))
 }
 
 /// 会话前缀：文件名去掉 `-rN` 轮转后缀与扩展名（同会话的各段共用前缀）。
@@ -275,25 +354,29 @@ impl FileLoggerCore {
         self.write_inner(level, message, true);
     }
 
-    /// 把当前段刷到磁盘（`push_log` 写完会话行后由调用方补调一次，
-    /// 与 `write_sync` 同效果；写盘器坏了时静默跳过）。
-    pub fn sync(&mut self) {
-        if let Some(w) = self.writer.as_mut() {
-            let _ = w.flush();
-            let _ = w.sync_all();
+    /// 已格式化好的行直接写盘（写盘线程用；P2-25：行在 `write()` 里一次
+    /// `format` 成，线程里不再重排。级别过滤已在入队前做过，这里只认
+    /// `enabled`；与 `write` 的行格式一字不差，见 `format_log_line`）。
+    pub fn write_preformatted(&mut self, line: &str, sync: bool) {
+        if !self.enabled {
+            return;
         }
+        self.write_line_bytes(line.as_bytes(), sync);
     }
 
     fn write_inner(&mut self, level: &str, message: &str, sync: bool) {
         if !self.enabled || level_rank(level) < self.min_level {
             return;
         }
+        let line = format_log_line(level, message);
+        self.write_line_bytes(line.as_bytes(), sync);
+    }
+
+    /// 写一行字节（含轮转/刷盘/fsync；`write` 与 `write_preformatted` 共用）。
+    fn write_line_bytes(&mut self, bytes: &[u8], sync: bool) {
         let Some(w) = self.writer.as_mut() else {
             return;
         };
-        let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
-        let line = format!("- [{ts}] [{level}] {}\n", escape_yaml_scalar(message));
-        let bytes = line.as_bytes();
         if self.bytes_written + bytes.len() as u64 > self.rotate_at_bytes && self.bytes_written > 0
         {
             // 滚动：关当前段，开下一段（同一次会话共用前缀）。
@@ -321,6 +404,15 @@ impl FileLoggerCore {
             self.bytes_written += bytes.len() as u64;
         }
         self.lines_written += 1;
+    }
+
+    /// 把当前段刷到磁盘（`push_log` 写完会话行后由调用方补调一次，
+    /// 与 `write_sync` 同效果；写盘器坏了时静默跳过）。
+    pub fn sync(&mut self) {
+        if let Some(w) = self.writer.as_mut() {
+            let _ = w.flush();
+            let _ = w.sync_all();
+        }
     }
 
     /// 会话结束时的轻量清理：只删超保留天数的文件，不数文件数
@@ -503,22 +595,22 @@ pub fn detect_abnormal_exit(dir: &Path, current: Option<&Path>) -> Option<Abnorm
 // worker 每拍记日志时 UI 线程的 `bot_status`（1s 轮询）要等这把锁，
 // 机械盘/杀毒软件过滤驱动下一次 fsync 就能把 UI 卡几十毫秒；
 // 同步 Tauri 命令（如 `set_config`）同样在锁外等。
-// 现在 `write()` 只把行推进无界 channel（不阻塞、不做 IO、不拿锁），
+// 现在 `write()` 只把行推进有界 channel（不阻塞、不做 IO、不拿锁），
 // 由写盘线程串行写文件；`write_sync()` / `sync()` 发带回执的消息并等
 // 确认（会话开始/结束行是取证锚点，必须落盘后才返回）。
 // 进程退出前一刻的普通行可能丢（窗口 <1ms），与原来"断电可能丢最后几秒"
 // 的容忍口径一致；会话终态行走 `write_sync`，不会丢。
 
-/// 写盘线程的消息（`Line` 普通行；`LineSync` 会话行，写完 fsync 后回执；
-/// `Flush` 刷盘后回执；`CleanupExpired` 会话结束时的轻量清理）。
+/// 写盘线程的消息（`Line` 普通行（已格式化好的整行 + 是否 fsync）；
+/// `LineSync` 会话行，写完 fsync 后回执；`Flush` 刷盘后回执；
+/// `CleanupExpired` 会话结束时的轻量清理）。
 enum WriterMsg {
     Line {
-        level: String,
-        message: String,
+        line: String,
+        sync: bool,
     },
     LineSync {
-        level: String,
-        message: String,
+        line: String,
         done: Sender<()>,
     },
     Flush {
@@ -527,22 +619,67 @@ enum WriterMsg {
     CleanupExpired,
 }
 
+/// 有界入队（P1-10）：队满或写盘线程已死时返回 `false`（丢弃并计数），
+/// 永不阻塞调用方。计数器由调用方传入，便于单测用本地计数器断言。
+fn try_enqueue(
+    tx: &SyncSender<WriterMsg>,
+    msg: WriterMsg,
+    queued: &AtomicUsize,
+    dropped: &AtomicU64,
+) -> bool {
+    match tx.try_send(msg) {
+        Ok(()) => {
+            queued.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        Err(_) => {
+            dropped.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+}
+
+/// 线程退出时把 `alive` 置 false（Drop 守卫，覆盖 panic 退出路径）。
+struct AliveGuard(Arc<AtomicBool>);
+
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// 写盘线程句柄（`init_once` 置入一次；重复 `BotHost::new` 时以第一次为准）。
 struct WriterHandle {
-    tx: Sender<WriterMsg>,
+    tx: SyncSender<WriterMsg>,
     /// 当前段路径（写盘线程在建段/轮转后更新；`current_path()` 读它）。
     current_path: Arc<Mutex<Option<PathBuf>>>,
+    /// 写盘线程是否仍在跑（`health()` 读它；线程退出即 false）。
+    alive: Arc<AtomicBool>,
 }
 
 static WRITER: OnceLock<WriterHandle> = OnceLock::new();
 
 /// 进程内初始化一次（`BotHost::new` 时调；重复调用忽略，以第一次为准）。
-pub fn init_once(dir: &Path, enabled: bool, min_level: &str, max_files: i32, retention_days: i32) {
+/// P1-10：写盘线程起不来时返回 `Err`（调用方如实记错，不再静默丢日志；
+/// `write()` 会把行计入 `health().dropped_lines`）。
+pub fn init_once(
+    dir: &Path,
+    enabled: bool,
+    min_level: &str,
+    max_files: i32,
+    retention_days: i32,
+) -> Result<(), String> {
     if WRITER.get().is_some() {
-        return;
+        return Ok(());
     }
-    let (tx, rx) = mpsc::channel::<WriterMsg>();
+    // 级别/启用先记进静态量：`write()` 入队前按它过滤（与 core 内过滤同口径），
+    // 即使 spawn 失败也能如实计数丢弃。
+    LOG_MIN_LEVEL.store(level_rank(min_level), Ordering::Relaxed);
+    LOG_ENABLED.store(enabled, Ordering::Relaxed);
+    LOG_INITIALIZED.store(true, Ordering::Relaxed);
+    let (tx, rx) = mpsc::sync_channel::<WriterMsg>(LOG_QUEUE_CAP);
     let current_path = Arc::new(Mutex::new(None));
+    let alive = Arc::new(AtomicBool::new(false));
     let mut core = FileLoggerCore::new(
         dir,
         enabled,
@@ -555,21 +692,30 @@ pub fn init_once(dir: &Path, enabled: bool, min_level: &str, max_files: i32, ret
         *current_path.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
     }
     let current_path2 = Arc::clone(&current_path);
+    let alive_start = Arc::clone(&alive);
+    let alive_guard = Arc::clone(&alive);
     let spawned = std::thread::Builder::new()
         .name("v2-filelog".to_string())
         .spawn(move || {
+            alive_start.store(true, Ordering::SeqCst);
+            // P1-10 panic 边界：线程退出（正常/ panic）即置 alive=false。
+            let _guard = AliveGuard(alive_guard);
             for msg in rx {
-                match msg {
-                    WriterMsg::Line { level, message } => {
-                        core.write(&level, &message);
+                // 取走即 -1（饱和减，防任何计数漂移导致下溢）。
+                QUEUED_LINES
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                        Some(v.saturating_sub(1))
+                    })
+                    .ok();
+                // 每行一个 panic 边界：一行写盘 panic 不杀死整条写盘线程，
+                // 只丢该行并计数，线程继续处理下一行。
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
+                    WriterMsg::Line { line, sync } => {
+                        core.write_preformatted(&line, sync);
                         refresh_current_path(&core, &current_path2);
                     }
-                    WriterMsg::LineSync {
-                        level,
-                        message,
-                        done,
-                    } => {
-                        core.write_sync(&level, &message);
+                    WriterMsg::LineSync { line, done } => {
+                        core.write_preformatted(&line, true);
                         refresh_current_path(&core, &current_path2);
                         let _ = done.send(());
                     }
@@ -578,15 +724,23 @@ pub fn init_once(dir: &Path, enabled: bool, min_level: &str, max_files: i32, ret
                         let _ = done.send(());
                     }
                     WriterMsg::CleanupExpired => core.cleanup_expired(),
+                }));
+                if r.is_err() {
+                    WRITER_PANICS.fetch_add(1, Ordering::Relaxed);
                 }
             }
         });
-    if spawned.is_err() {
-        // 线程起不来 → 不置入句柄，写日志静默跳过（与未初始化一致），
-        // 绝不让日志问题炸掉进程。
-        return;
+    if let Err(e) = spawned {
+        // 线程起不来 → 不置入句柄并返回 Err，绝不让日志问题炸掉进程，
+        // 但也不再静默：调用方记错，`write()` 计数丢弃。
+        return Err(format!("文件日志写盘线程启动失败：{e}"));
     }
-    let _ = WRITER.set(WriterHandle { tx, current_path });
+    let _ = WRITER.set(WriterHandle {
+        tx,
+        current_path,
+        alive,
+    });
+    Ok(())
 }
 
 /// 写盘线程内：建段/轮转后把当前段路径同步到共享槽（只在变化时写锁）。
@@ -599,29 +753,89 @@ fn refresh_current_path(core: &FileLoggerCore, slot: &Arc<Mutex<Option<PathBuf>>
     }
 }
 
-/// 写一行文件日志（未初始化时静默跳过；只入队，不做 IO、不阻塞调用方）。
+/// 写一行文件日志（未初始化/未启用时静默跳过；只入队，不做 IO、不阻塞调用方）。
 /// warn/error 行仍由写盘线程 fsync（见 `FileLoggerCore::write`）。
+/// P1-10：队满（`LOG_QUEUE_CAP` 行）或写盘线程起不来/已死时丢弃该行并计数
+/// （`health().dropped_lines`），首丢时打一条 stderr 警告，不再 `let _ =` 吞掉；
+/// P2-25：行在调用方一次 `format` 成，只发一个 `String` 入队。
 pub fn write(level: &str, message: &str) {
-    if let Some(w) = WRITER.get() {
-        let _ = w.tx.send(WriterMsg::Line {
-            level: level.to_string(),
-            message: message.to_string(),
-        });
+    if !LOG_INITIALIZED.load(Ordering::Relaxed) || !LOG_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    if level_rank(level) < LOG_MIN_LEVEL.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(w) = WRITER.get() else {
+        // 初始化过但写盘线程没起来（spawn 失败）：计入丢弃，不静默。
+        DROPPED_LINES.fetch_add(1, Ordering::Relaxed);
+        note_dropped_line();
+        return;
+    };
+    // warn/error 行要 fsync：无分配比较（`to_ascii_lowercase` 会分配）。
+    let sync = level.eq_ignore_ascii_case("warn") || level.eq_ignore_ascii_case("error");
+    let line = format_log_line(level, message);
+    if !try_enqueue(
+        &w.tx,
+        WriterMsg::Line { line, sync },
+        &QUEUED_LINES,
+        &DROPPED_LINES,
+    ) {
+        note_dropped_line();
+    }
+}
+
+/// 带回执的消息入队（`write_sync` / `sync` 用）：先 `try_send`，队满时
+/// 阻塞等空位（会话锚点行不能丢；每会话只两次，调用方本来就要等回执）；
+/// 写盘线程已死时返回 `false`（调用方不死等回执）。
+fn enqueue_with_receipt(tx: &SyncSender<WriterMsg>, msg: WriterMsg) -> bool {
+    match tx.try_send(msg) {
+        Ok(()) => {
+            QUEUED_LINES.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        Err(mpsc::TrySendError::Full(msg)) => match tx.send(msg) {
+            Ok(()) => {
+                QUEUED_LINES.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            Err(_) => {
+                DROPPED_LINES.fetch_add(1, Ordering::Relaxed);
+                note_dropped_line();
+                false
+            }
+        },
+        Err(mpsc::TrySendError::Disconnected(_)) => {
+            DROPPED_LINES.fetch_add(1, Ordering::Relaxed);
+            note_dropped_line();
+            false
+        }
     }
 }
 
 /// 写一行并 fsync，等写盘线程确认后才返回（会话开始/结束行用）。
+/// 写盘线程不可用时不死等回执（`enqueue_with_receipt` 返回 false 即返回）。
 pub fn write_sync(level: &str, message: &str) {
+    if !LOG_INITIALIZED.load(Ordering::Relaxed) || !LOG_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    if level_rank(level) < LOG_MIN_LEVEL.load(Ordering::Relaxed) {
+        return;
+    }
     if let Some(w) = WRITER.get() {
         let (done_tx, done_rx) = mpsc::channel();
-        let sent = w.tx.send(WriterMsg::LineSync {
-            level: level.to_string(),
-            message: message.to_string(),
-            done: done_tx,
-        });
-        if sent.is_ok() {
+        let sent = enqueue_with_receipt(
+            &w.tx,
+            WriterMsg::LineSync {
+                line: format_log_line(level, message),
+                done: done_tx,
+            },
+        );
+        if sent {
             let _ = done_rx.recv();
         }
+    } else {
+        DROPPED_LINES.fetch_add(1, Ordering::Relaxed);
+        note_dropped_line();
     }
 }
 
@@ -629,16 +843,24 @@ pub fn write_sync(level: &str, message: &str) {
 pub fn sync() {
     if let Some(w) = WRITER.get() {
         let (done_tx, done_rx) = mpsc::channel();
-        if w.tx.send(WriterMsg::Flush { done: done_tx }).is_ok() {
+        if enqueue_with_receipt(&w.tx, WriterMsg::Flush { done: done_tx }) {
             let _ = done_rx.recv();
         }
     }
 }
 
 /// 会话结束时的轻量清理（只删超期文件；未初始化时什么都不做）。
+/// 队满时丢弃（下次会话结束再清，不阻塞调用方）。
 pub fn cleanup_expired() {
     if let Some(w) = WRITER.get() {
-        let _ = w.tx.send(WriterMsg::CleanupExpired);
+        if !try_enqueue(
+            &w.tx,
+            WriterMsg::CleanupExpired,
+            &QUEUED_LINES,
+            &DROPPED_LINES,
+        ) {
+            note_dropped_line();
+        }
     }
 }
 
@@ -875,6 +1097,94 @@ mod tests {
         assert!(!stale.exists(), "超期应删");
         assert!(dir.join("bot-20260101-000000-1.yml").exists(), "新的应留");
         assert!(core.current_path().is_some(), "当前段不受影响");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn try_enqueue_drops_when_full_and_counts() {
+        // P1-10：有界队列满时 try_enqueue 返回 false 并计数，永不阻塞；
+        // 腾出空位后恢复入队。
+        let (tx, rx) = mpsc::sync_channel::<WriterMsg>(1);
+        let queued = AtomicUsize::new(0);
+        let dropped = AtomicU64::new(0);
+        assert!(try_enqueue(
+            &tx,
+            WriterMsg::Line {
+                line: "first\n".to_string(),
+                sync: false,
+            },
+            &queued,
+            &dropped
+        ));
+        assert_eq!(queued.load(Ordering::Relaxed), 1);
+        assert!(!try_enqueue(
+            &tx,
+            WriterMsg::Line {
+                line: "dropped\n".to_string(),
+                sync: false,
+            },
+            &queued,
+            &dropped
+        ));
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(queued.load(Ordering::Relaxed), 1);
+        assert!(rx.recv().is_ok(), "腾出空位");
+        assert!(try_enqueue(
+            &tx,
+            WriterMsg::Line {
+                line: "second\n".to_string(),
+                sync: false,
+            },
+            &queued,
+            &dropped
+        ));
+        assert_eq!(dropped.load(Ordering::Relaxed), 1, "恢复后不再丢");
+    }
+
+    #[test]
+    fn preformatted_write_rotates_and_counts_lines() {
+        // P2-25：预格式化行直接写盘，与 write() 同口径轮转/计数。
+        let dir = temp_logs();
+        let mut core = FileLoggerCore::new(&dir, true, "Debug", 10, 7, 1024);
+        for i in 0..100 {
+            core.write_preformatted(&format_log_line("info", &format!("第 {i} 行")), false);
+        }
+        assert_eq!(core.lines_written(), 100);
+        let names: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.len() >= 2, "应已轮转，实际 {names:?}");
+        assert!(names.iter().any(|n| n.contains("-r1.yml")));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn format_log_line_shape_matches_core_write() {
+        // P2-25：一次 format 出的行与 core.write() 落盘的行同格式
+        //（时间戳可能跨秒，只比结构：前缀 + 级别 + 内容 + 换行结尾）。
+        let line = format_log_line("warn", "警告：x: y # z");
+        assert!(line.starts_with("- [20"), "行首应为时间戳：{line}");
+        assert!(line.contains("[warn]"), "应含级别：{line}");
+        assert!(line.contains("警告：x: y # z"), "内容应保留：{line}");
+        assert!(line.ends_with('\n'), "行尾换行：{line}");
+        // 与 core.write() 同一条消息落盘后，文件里的行与之同形（除时间戳）。
+        let dir = temp_logs();
+        let mut core = FileLoggerCore::new(&dir, true, "Debug", 10, 7, ROTATE_AT_BYTES);
+        core.write("warn", "警告：x: y # z");
+        let path = core.current_path().expect("应有当前文件");
+        let text = fs::read_to_string(&path).unwrap();
+        let logged = text.lines().find(|l| l.contains("警告")).expect("应落盘");
+        assert!(logged.starts_with("- [20") && logged.contains("[warn]"));
+        // `str::lines()` 会剥掉文件行的结尾换行，`format_log_line` 的行尾
+        // 换行要先去掉再比，否则永远差一个 `\n`（生产侧两边都是同一
+        // `format_log_line`，见 `FileLoggerCore::write`）。
+        assert_eq!(
+            logged.split(']').nth(2).unwrap_or(""),
+            line.split(']').nth(2).unwrap_or("").trim_end(),
+            "时间戳之后的部分应与一次 format 的行一致"
+        );
         fs::remove_dir_all(&dir).ok();
     }
 

@@ -221,6 +221,7 @@ pub fn source_healthy() -> bool {
 // ---------------- 命令 ----------------
 
 /// 注册/更新缩略图。`x/y/w/h` 是预览框在窗口客户区的物理像素矩形。
+#[cfg(target_os = "windows")]
 #[tauri::command]
 pub fn preview_dwm_sync(
     window: tauri::WebviewWindow,
@@ -234,6 +235,19 @@ pub fn preview_dwm_sync(
         .map(|h| h.0 as isize)
         .map_err(|e| format!("取窗口句柄失败：{e}"))?;
     sync(dest, DwmRect { x, y, w, h })
+}
+
+#[cfg(not(target_os = "windows"))]
+#[tauri::command]
+pub fn preview_dwm_sync(
+    window: tauri::WebviewWindow,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) -> Result<String, String> {
+    let _ = (window, x, y, w, h);
+    Err("DWM 预览仅支持 Windows".to_string())
 }
 
 /// 注销缩略图（关预览 / 切页 / 退出时调用）。

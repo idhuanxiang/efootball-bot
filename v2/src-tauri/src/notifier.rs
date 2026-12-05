@@ -36,6 +36,7 @@ pub enum NotifyKind {
     Stop,
     Error,
     MatchDone,
+    MatchStarted,
     MaxLevel,
     /// 警告日志转发（C# `OnWarnLog`；宿主暂未接警告事件源，保留供后续接线）。
     #[allow(dead_code)]
@@ -50,6 +51,7 @@ fn kind_enabled(cfg: &AppConfig, kind: NotifyKind) -> bool {
         NotifyKind::Stop => n.on_stop,
         NotifyKind::Error => n.on_error,
         NotifyKind::MatchDone => n.on_match_done,
+        NotifyKind::MatchStarted => n.on_match_started,
         NotifyKind::MaxLevel => n.on_max_level,
         NotifyKind::Warn => n.on_warn_log,
         NotifyKind::Summary => n.on_running_summary,
@@ -314,6 +316,16 @@ impl Feed {
                     String::new()
                 }
             ),
+            SystemTime::now(),
+        );
+    }
+
+    /// 一场比赛开始（P2-9：与完场推送同款，开关 `on_match_started`）。
+    pub fn match_started(&self, module: &str, total: u32) {
+        self.enqueue(
+            NotifyKind::MatchStarted,
+            &format!("⚽ 比赛开始 · {module}"),
+            &format!("第 {total} 场"),
             SystemTime::now(),
         );
     }

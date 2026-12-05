@@ -168,6 +168,8 @@ fn worker_loop_degraded(deps: LoopDeps, reason: String) {
                     e.division_number(),
                     e.rating(),
                     e.last_page_label().to_string(),
+                    // P2-9：累计开赛次数（每开赛一次 +1）。
+                    e.matches_started().max(0) as u32,
                 );
                 let dump = e.take_failure_dump_request();
                 // 降级循环同样要交代停机原因：场次达标/熔断在这条路径上
@@ -205,14 +207,22 @@ fn worker_loop_degraded(deps: LoopDeps, reason: String) {
                 lock(&state)
                     .note_error("重启游戏仅支持 Windows（降级循环无法执行重启）".to_string());
             }
-            watcher.observe(
+            // P2-9：开赛事件——新增开赛时记一条运行日志（通知通道待 Feed 接线）。
+            let new_starts = watcher.observe(
                 &notify,
                 counters.0,
                 counters.1,
                 counters.3,
+                counters.9,
                 stopped,
                 lock(&state).last_error.as_deref(),
             );
+            if new_starts > 0 {
+                lock(&state).push_log(
+                    "info",
+                    format!("比赛开始（累计开赛 {} 场）", counters.9),
+                );
+            }
             if dump {
                 let msg = save_failure_dump(&data_dir, &ring, &state);
                 lock(&state).push_log("warn", msg);
@@ -281,6 +291,9 @@ struct WindowsTickState {
     /// G32：代理重建已发出、待下次 `proxy_seen` 检查裁决（`reclaim` 无返回值，
     /// verdict 必须延迟到下次检查：fresh → 重建成，stale → 重建失败）。
     proxy_rebuild_pending_verdict: bool,
+    /// P1-5：上次记“代理 DLL 已加载、游戏尚未轮询，继续等待”日志的时刻
+    ///（60s 节流，不刷屏）。
+    last_proxy_loaded_wait_log: Option<Instant>,
     /// G32：会话是否配了隐藏物理手柄（ViGEm 重建时按 C# 口径重藏一次）。
     hide_physical: bool,
 }
@@ -481,6 +494,9 @@ fn worker_loop_windows(deps: LoopDeps) {
             // 取（默认 true，与 C# `RapidV6OcrBackend(preferInt8 = true)` 一致；
             // 缺失自动回退 fp32，`VisionOptions::default()` 也是 true）。
             prefer_int8: cfg.ocr_perf.prefer_int8,
+            // P2-3：PP-OCRv6 模型档位跟配置走（Tiny 走 models/v6_tiny/，
+            // 三件套缺失时回退 Small；`..default()` 会永远 Small）。
+            tier: cfg.ocr_tier,
             // G34：OCR 引擎字段由 `load_vision_with_engine` 从下面
             // 的 `ocr_engine` / `unlimited_ocr` 写进 options。
             ..VisionOptions::default()
@@ -577,6 +593,9 @@ fn worker_loop_windows(deps: LoopDeps) {
             return worker_loop_degraded(deps_for_degraded(), err.to_string());
         }
     };
+    // P1-6：把宿主停机信号装进 Vision（与引擎 `set_stop_flag` 同一个
+    // `stop`）：停机到达时 Unlimited-OCR 走可中断路径，不等 VLM 超时。
+    vision.set_stop_flag(Arc::clone(&stop));
     // R2：推理后端诊断行同时进文件日志与 UI 日志页（`push_log` 单入口双写，
     // 与 stdout 行同一份字符串，见 `Vision::ep_diagnostic`；旧版只进 stdout）。
     lock(&state).push_log("info", vision.ep_diagnostic());
@@ -771,6 +790,13 @@ fn worker_loop_windows(deps: LoopDeps) {
                 }
                 match parker::Parker::start_with_target(hwnd, &data_dir, park_target) {
                     Ok(p) => {
+                        // P2-14：停靠记录落盘失败要记 error（崩溃后无法按记录还原窗口）。
+                        if let Some(e) = p.record_save_error() {
+                            lock(&state).push_log(
+                                "error",
+                                format!("停靠记录保存失败（崩溃后无法自动还原窗口）：{e}"),
+                            );
+                        }
                         if matches!(park_target, parker::ParkTarget::Virtual { .. }) {
                             lock(&state).push_log("info", "游戏窗口已停靠到虚拟显示器");
                             virtual_parked = true;
@@ -823,6 +849,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         pad_last_rebuild_attempt: None,
         proxy_seen_next_check: None,
         proxy_rebuild_pending_verdict: false,
+        last_proxy_loaded_wait_log: None,
         hide_physical,
     };
     // G-教学：轨迹落 `data/traces/`（C# `data\traces\` 同款）。
@@ -1000,7 +1027,17 @@ fn do_restart_game(
         // 旧窗口还在：重新停靠（尽力而为；沿用本次会话的停靠目标）。
         if tick.hwnd != 0 && tick.backend_wgc {
             match parker::Parker::start_with_target(tick.hwnd, &tick.data_dir, tick.park_target) {
-                Ok(p) => tick.parker = Some(p),
+                Ok(p) => {
+                    // P2-14：停靠记录落盘失败要记 error（崩溃后无法按记录还原窗口）。
+                    if let Some(e) = p.record_save_error() {
+                        log(
+                            state,
+                            "error",
+                            format!("停靠记录保存失败（崩溃后无法自动还原窗口）：{e}"),
+                        );
+                    }
+                    tick.parker = Some(p);
+                }
                 Err(e) => log(state, "warn", format!("重启放弃后重新停靠失败：{e}")),
             }
         }
@@ -1077,7 +1114,17 @@ fn do_restart_game(
     }
     if tick.backend_wgc && !tick.blind_unparked {
         match parker::Parker::start_with_target(new_hwnd, &tick.data_dir, tick.park_target) {
-            Ok(p) => tick.parker = Some(p),
+            Ok(p) => {
+                // P2-14：停靠记录落盘失败要记 error（崩溃后无法按记录还原窗口）。
+                if let Some(e) = p.record_save_error() {
+                    log(
+                        state,
+                        "error",
+                        format!("停靠记录保存失败（崩溃后无法自动还原窗口）：{e}"),
+                    );
+                }
+                tick.parker = Some(p);
+            }
             Err(e) => log(state, "warn", format!("重启后重新停靠失败：{e}")),
         }
     }
@@ -1266,29 +1313,76 @@ fn handle_pad_rebuild(
 
     let mut failures = pad.take_pad_submit_failures();
     // 代理周期性检查（每 30s）：待裁决的重建由本次检查判胜负；
-    // 无待裁决时 fresh 复位、stale 计一次失败事件。
+    // 无待裁决时 fresh 复位、stale 按加载状态裁决（P1-5）。
     if let Some(next) = tick.proxy_seen_next_check {
         if now >= next {
             tick.proxy_seen_next_check = Some(now + PROXY_SEEN_CHECK_DELAY);
             let fresh = pad.proxy_seen(v2_input::shm::tick_ms(), PROXY_SEEN_FRESH_MS);
+            // P1-5：陈旧 ≠ 代理没接管——先查代理 DLL 是否已在游戏进程里，
+            // 再按加载状态裁决（`classify_proxy_seen` 纯逻辑，见 pad_rebuild）。
+            let verdict = if fresh {
+                ProxySeenVerdict::Ok
+            } else {
+                let (loaded, deployed_after_start) = match game_pid_from_window() {
+                    Some(pid) => probe_proxy_module(pid),
+                    None => (None, false),
+                };
+                v2_bot::pad_rebuild::classify_proxy_seen(fresh, loaded, deployed_after_start)
+            };
+            // 游戏启动早于代理投放：运行中的进程永远不会加载新 DLL，
+            // 立即失败并明说完全退出游戏重开，不进重建循环。
+            if verdict == ProxySeenVerdict::FailDeployedAfterStart {
+                tick.proxy_rebuild_pending_verdict = false;
+                lock(state).note_error(
+                    "代理 DLL 未被游戏加载：游戏启动早于代理 DLL 投放，运行中的游戏进程不会加载新投放的代理 DLL；请完全退出游戏后重新启动，再开始挂机"
+                        .to_string(),
+                );
+                return true;
+            }
             if tick.proxy_rebuild_pending_verdict {
                 tick.proxy_rebuild_pending_verdict = false;
+                // Ok / 已加载未轮询都算重建成（代理已接管，只是游戏还没读）；
+                // 其余按旧口径裁决。
+                let ok = matches!(
+                    verdict,
+                    ProxySeenVerdict::Ok | ProxySeenVerdict::WaitLoadedNotPolling
+                );
                 let action = lock(engine)
                     .as_mut()
-                    .map(|e| e.note_pad_rebuilt(fresh))
+                    .map(|e| e.note_pad_rebuilt(ok))
                     .unwrap_or(PadRebuildAction::None);
-                if fresh {
+                if ok {
                     lock(state).push_log("info", "虚拟手柄已重建，挂机继续。");
                 }
                 if give_up(action, state) {
                     return true;
                 }
-            } else if fresh {
-                if let Some(e) = lock(engine).as_mut() {
-                    e.note_pad_submit_ok();
-                }
             } else {
-                failures += 1;
+                match verdict {
+                    ProxySeenVerdict::Ok | ProxySeenVerdict::WaitLoadedNotPolling => {
+                        if let Some(e) = lock(engine).as_mut() {
+                            e.note_pad_submit_ok();
+                        }
+                    }
+                    ProxySeenVerdict::Failure => {
+                        failures += 1;
+                    }
+                    // 已在上面处理（直接停机）。
+                    ProxySeenVerdict::FailDeployedAfterStart => unreachable!(),
+                }
+            }
+            // 已加载未轮询：60s 节流记一条“继续等待”，不刷屏、不计失败。
+            if verdict == ProxySeenVerdict::WaitLoadedNotPolling {
+                let due = tick.last_proxy_loaded_wait_log.is_none_or(|t| {
+                    now.duration_since(t) >= Duration::from_secs(60)
+                });
+                if due {
+                    tick.last_proxy_loaded_wait_log = Some(now);
+                    lock(state).push_log(
+                        "info",
+                        "代理 DLL 已加载，但游戏尚未开始轮询手柄；继续等待首次读取，不计失败",
+                    );
+                }
             }
         }
     }
@@ -1414,10 +1508,22 @@ fn worker_loop_windows_tick(
                     if crate::tools::find_game_window().is_some()
                         && !pad.proxy_seen(v2_input::shm::tick_ms(), PROXY_SEEN_FRESH_MS)
                     {
-                        lock(state).note_error(
-                            "代理 DLL 未被游戏加载：游戏进程没有读手柄共享内存（可能在投放代理 DLL 之前就已启动游戏）；请完全退出游戏后重新启动，挂机本身继续运行"
-                                .to_string(),
-                        );
+                        // P1-5：DLL 已加载只是游戏还没轮询时不报错（标题画面常见），
+                        // 只记一条 info；未加载时才按旧口径记 error（重开游戏可恢复）。
+                        let loaded = game_pid_from_window()
+                            .map(|pid| probe_proxy_module(pid).0)
+                            .unwrap_or(None);
+                        if loaded == Some(true) {
+                            lock(state).push_log(
+                                "info",
+                                "代理 DLL 已加载，但游戏尚未开始轮询手柄；继续等待首次读取",
+                            );
+                        } else {
+                            lock(state).note_error(
+                                "代理 DLL 未被游戏加载：游戏进程没有读手柄共享内存（可能在投放代理 DLL 之前就已启动游戏）；请完全退出游戏后重新启动，挂机本身继续运行"
+                                    .to_string(),
+                            );
+                        }
                     }
                 }
             }
@@ -1536,6 +1642,8 @@ fn worker_loop_windows_tick(
                     e.rating(),
                     // G-match_id：当前对局 id（无对局为 `None`）。
                     e.current_match_id().map(str::to_string),
+                    // P2-9：累计开赛次数（每开赛一次 +1）。
+                    e.matches_started().max(0) as u32,
                 );
                 let park_restore = e.take_park_restore_request();
                 let dump = e.take_failure_dump_request();
@@ -1599,14 +1707,22 @@ fn worker_loop_windows_tick(
                 apply_side_channel(&mut st, &outcome);
             }
             // G23：观测状态变迁（场次/满级/停机/错误）。
-            tick.watcher.observe(
+            // P2-9：开赛事件——新增开赛时记一条运行日志（通知通道待 Feed 接线）。
+            let new_starts = tick.watcher.observe(
                 &tick.notify,
                 counters.0,
                 counters.1,
                 counters.3,
+                counters.9,
                 stopped,
                 error_desc.as_deref(),
             );
+            if new_starts > 0 {
+                lock(state).push_log(
+                    "info",
+                    format!("比赛开始（累计开赛 {} 场）", counters.9),
+                );
+            }
             // G24：契约 4 触发 → 还原停靠（盲视/黑帧），本会话不再重停靠。
             if park_restore {
                 if let Some(p) = tick.parker.take() {
