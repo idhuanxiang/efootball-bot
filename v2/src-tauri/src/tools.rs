@@ -2594,7 +2594,7 @@ pub fn pad_backend_status(host: State<'_, BotHost>, app: AppHandle) -> PadBacken
     let bin = locate_game_bin_dir(&host);
     let proxy_path = bin.as_ref().map(|d| d.join(PROXY_DLLS[0]));
     let proxy_installed = proxy_path.as_ref().is_some_and(|p| p.is_file());
-    let message = if proxy_installed {
+    let mut message = if proxy_installed {
         format!(
             "代理 DLL 已投放：{}",
             proxy_path.as_ref().unwrap().display()
@@ -2607,6 +2607,18 @@ pub fn pad_backend_status(host: State<'_, BotHost>, app: AppHandle) -> PadBacken
             bin.as_ref().unwrap().join(PROXY_DLLS[0]).display()
         )
     };
+    // 打开设置页就把旧 ini 的目标进程名修正掉（旧版写的 eFootball 缺 .exe，
+    // 代理恒判“非目标”）。放在这里而不是只在启动门禁里：用户进设置页看
+    // 手柄状态时就能修好，少一步“必须先点一次开始”。
+    #[cfg(target_os = "windows")]
+    if proxy_installed {
+        if let Some(bin) = bin.as_ref() {
+            if let Some(tip) = ensure_proxy_ini(bin) {
+                message.push('\n');
+                message.push_str(&tip);
+            }
+        }
+    }
     // G1：4 行状态块（与 C# `MainWindow.Settings.cs` 的 `RefreshPadBackendState`
     // 同款文案；`backend_display` 用 `PadBackendInfo.DisplayName` 的原版展示名）。
     let backend_display = match cfg.pad.backend {
