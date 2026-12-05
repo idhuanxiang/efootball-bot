@@ -744,8 +744,8 @@ public sealed class AppConfig
     /// 旧值 Windows(1)=已删除的 Windows 内置 OCR，读取后按 SimdPaddle 处理。下次启动挂机生效。</summary>
     public OcrEngineKind OcrEngine { get; set; } = OcrEngineKind.SimdPaddle;
 
-    /// <summary>PP-OCRv6 模型档位：Tiny（默认，快）/ Small（精度保险）。下次开始挂机生效。</summary>
-    public OcrModelTier OcrTier { get; set; } = OcrModelTier.Tiny;
+    /// <summary>PP-OCRv6 模型档位：Small（默认，精度优先）/ Tiny（更快）。下次开始挂机生效。</summary>
+    public OcrModelTier OcrTier { get; set; } = OcrModelTier.Small;
 
     /// <summary>Unlimited-OCR 外部服务配置（仅 OcrEngine=UnlimitedOcr 时使用）。</summary>
     public UnlimitedOcrConfig UnlimitedOcr { get; set; } = new();
@@ -781,6 +781,8 @@ public sealed class AppConfig
     public bool PreviewIntervalMigrated { get; set; }
     /// <summary>一次性迁移标记：老配置里历史默认 OcrEngine=0（RapidV6）已自动升级为 SimdPaddle。</summary>
     public bool OcrEngineMigrated { get; set; } = true;
+    /// <summary>一次性迁移标记：历史默认模型档位 Tiny 已切到 Small（精度优先）；之后用户显式选择不再改动。</summary>
+    public bool OcrTierMigrated { get; set; }
 
     // —— 设置面板：日志 ——
     public bool FileLogEnabled { get; set; } = true;
@@ -915,6 +917,14 @@ public sealed class AppConfig
                     if (cfg.OcrEngine == OcrEngineKind.RapidV6) cfg.OcrEngine = OcrEngineKind.SimdPaddle;
                     cfg.OcrEngineMigrated = true;
                 }
+                // OCR 默认档位一次性迁移：老配置没有 OcrTierMigrated 字段且仍是历史默认 Tiny(0) → 切到 Small。
+                // 迁移后若用户主动再切回 Tiny，因已含 OcrTierMigrated=true，不再覆盖。
+                bool ocrTierMigrated = !text.Contains("\"OcrTierMigrated\"", StringComparison.Ordinal);
+                if (ocrTierMigrated)
+                {
+                    if (cfg.OcrTier == OcrModelTier.Tiny) cfg.OcrTier = OcrModelTier.Small;
+                    cfg.OcrTierMigrated = true;
+                }
                 // H9 动效三态迁移：旧配置只有二态 PageTransition，无 MotionMode 字段时一次性映射
                 //（false → ForceOff；true → FollowSystem，默认），之后以 MotionMode 为准，不再回看。
                 bool motionMigrated = !text.Contains("\"MotionMode\"", StringComparison.Ordinal);
@@ -928,7 +938,7 @@ public sealed class AppConfig
                 if (upgraded) cfg.Timing.MigrateIdleTapDefaults();
                 if (upgraded) cfg.HidHide.MigrateDefaults();
                 cfg.Pad.MigrateDefaults();
-                if ((upgraded || previewMigrated || ocrEngineMigrated || motionMigrated) && saveOnUpgrade)
+                if ((upgraded || previewMigrated || ocrEngineMigrated || ocrTierMigrated || motionMigrated) && saveOnUpgrade)
                 {
                     // 升级结果立即回写到本次加载的路径（审查修复③）：
                     // 此前无条件 cfg.Save() 固定写默认路径，自定义路径永远重复迁移且覆盖主配置。

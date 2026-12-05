@@ -648,7 +648,7 @@ public sealed class OcrRecognizer : IDisposable
     /// <param name="preferInt8">true = small 识别模型优先加载 int8 量化版（缺失自动回退 fp32）。</param>
     /// <param name="tuning">难读文本调优（美术字/碎词化）。null = <see cref="OcrTuning.Off"/>，历史行为不变。</param>
     /// <param name="sidecar">Rust vision-svc 配置（仅 OcrEngine=Sidecar 时使用）。</param>
-    /// <param name="tier">PP-OCRv6 模型档位：Tiny（界面默认，快）/ Small（精度保险）。</param>
+    /// <param name="tier">PP-OCRv6 模型档位：Small（默认，精度优先）/ Tiny（更快）。</param>
     public OcrRecognizer(OcrEngineKind engine, string? preferredTag = null,
         int downscaleLongSide = DefaultDownscaleLongSide, bool preferInt8 = true,
         EfootballBot.Core.Config.UnlimitedOcrConfig? unlimitedOcr = null, OcrTuning? tuning = null,

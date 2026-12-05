@@ -352,8 +352,8 @@
                             <views:SettingRow Label="OCR 识别引擎">
                                 <ComboBox x:Name="CmbOcrEngine" x:FieldModifier="internal" HorizontalAlignment="Left" Width="280" SelectedIndex="0"
                                           SelectionChanged="On_CmbOcrEngine_SelectionChanged">
-                                    <ComboBoxItem Content="PP-OCRv6 Tiny（默认，约快 2 倍）"/>
-                                    <ComboBoxItem Content="PP-OCRv6 Small（精度保险）"/>
+                                    <ComboBoxItem Content="PP-OCRv6 Tiny（更快）"/>
+                                    <ComboBoxItem Content="PP-OCRv6 Small（默认，精度优先）"/>
                                 </ComboBox>
                             </views:SettingRow>
                             <views:SettingRow x:Name="PnlUnlimitedOcr" x:FieldModifier="internal" Label="服务地址" Margin="0,10,0,0" HorizontalContentAlignment="Stretch" Visibility="Collapsed">

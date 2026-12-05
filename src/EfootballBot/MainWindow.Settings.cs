@@ -258,7 +258,7 @@ public partial class MainWindow
         CmbCaptureMode.SelectedIndex = _cfg.CaptureMode == EfootballBot.Core.Config.CaptureMode.Dxgi ? 1 : 0;
         CmbMotionMode.SelectedIndex = (int)_cfg.Appearance.MotionMode;
 
-        // OCR 引擎：下拉只提供两个离线档位（0=Tiny 默认 / 1=Small 精度保险）；
+        // OCR 引擎：下拉只提供两个离线档位（0=Tiny 更快 / 1=Small 默认）；
         // 旧配置里的 RapidV6/Windows 会在保存时归位到 SimdPaddle + 所选档位；
         // Sidecar/Unlimited 保持原引擎，只有用户主动改档位时才切回离线档。
         CmbOcrEngine.SelectedIndex = _cfg.OcrTier == OcrModelTier.Small ? 1 : 0;
@@ -495,7 +495,7 @@ public partial class MainWindow
         _cfg.Appearance.PageTransition = _cfg.Appearance.AnimationsEnabled;
 #pragma warning restore CS0618
 
-        // 下拉项 → 离线引擎档位（0=Tiny 默认 / 1=Small 精度保险）。
+        // 下拉项 → 离线引擎档位（0=Tiny 更快 / 1=Small 默认，精度优先）。
         // 只有用户真的改了档位，或当前仍是旧的 RapidV6/Windows 引擎时才归位到 SimdPaddle；
         // 旧配置里的 Sidecar/Unlimited 不因保存无关设置而被静默清掉。
         var selectedTier = CmbOcrEngine.SelectedIndex == 1 ? OcrModelTier.Small : OcrModelTier.Tiny;
