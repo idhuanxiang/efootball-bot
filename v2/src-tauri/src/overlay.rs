@@ -16,21 +16,32 @@
 //!
 //! 前端页由 `App.tsx` 按窗口 label `"overlay"` 分流渲染 `OverlayPage`。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
 /// 悬浮窗 label（capabilities 白名单里要有同名项，否则 invoke 全被拒）。
 pub const LABEL: &str = "overlay";
 
-/// 跟随线程是否在跑（关窗时置 false，线程自己退出）。
-static FOLLOWING: AtomicBool = AtomicBool::new(false);
+/// 当前跟随线程的代号：`0` = 没有线程在跟，非 0 = 该代号的线程在跟。
+///
+/// 用「代号」而不是 bool：`close()` 把代号清 0 后旧线程就失效，紧接着
+/// `open()` 起的新线程拿新代号。若只用一个 bool，旧线程醒来时看到的是
+/// **新线程**置的 true，会继续跑下去——它的 `WebviewWindow` 句柄属于已经
+/// 关掉的旧窗，于是每 250ms 对失效 HWND 调一次 SetWindowPos，永远不退出。
+/// 反复开关几次就会攒下几个空转线程。
+static FOLLOWING: AtomicU64 = AtomicU64::new(0);
+/// 代号发号器（单调递增，只用于区分「这一次的线程」和「上一次的」）。
+static NEXT_FOLLOW_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// 打开悬浮窗。已存在就只显示并置顶，不重复建。
 pub fn open(app: &AppHandle) -> Result<String, String> {
     if let Some(w) = app.get_webview_window(LABEL) {
         let _ = w.show();
         let _ = w.set_always_on_top(true);
+        // 窗口还在但跟随线程可能已经退出（取句柄失败等）；start_follow
+        // 内部会按代号判断，已有活线程时直接返回，不会起第二个。
+        start_follow(app.clone(), w.clone());
         return Ok("悬浮窗已显示".to_string());
     }
     let win = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("index.html".into()))
@@ -60,7 +71,9 @@ pub fn open(app: &AppHandle) -> Result<String, String> {
 
 /// 关闭悬浮窗（前端 × 与主窗按钮都走这里）。
 pub fn close(app: &AppHandle) {
-    FOLLOWING.store(false, Ordering::SeqCst);
+    // 只清「当前代号」：旧线程下一次循环发现对不上就退出；即使紧接着
+    // open() 起了新线程（新代号），旧线程也不会把新代号误认成自己的。
+    FOLLOWING.store(0, Ordering::SeqCst);
     if let Some(w) = app.get_webview_window(LABEL) {
         let _ = w.close();
     }
@@ -110,12 +123,14 @@ fn start_follow(app: AppHandle, win: tauri::WebviewWindow) {
         SWP_SHOWWINDOW,
     };
 
-    if FOLLOWING.swap(true, Ordering::SeqCst) {
-        return; // 已经在跟了
+    if FOLLOWING.load(Ordering::SeqCst) != 0 {
+        return; // 已经有一个活着的跟随线程
     }
+    let gen = NEXT_FOLLOW_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    FOLLOWING.store(gen, Ordering::SeqCst);
     std::thread::spawn(move || {
         // 悬浮窗物理尺寸（建窗 196×72 逻辑像素；跟随用实际窗口矩形更稳）。
-        while FOLLOWING.load(Ordering::SeqCst) {
+        while FOLLOWING.load(Ordering::SeqCst) == gen {
             // 窗口被关掉（用户 ×/主窗关闭）→ 线程退出。
             if app.get_webview_window(LABEL).is_none() || !win.is_visible().unwrap_or(false) {
                 // 不可见也可能是刚 show 之前的一拍，用 is_visible 判两次。
@@ -171,7 +186,9 @@ fn start_follow(app: AppHandle, win: tauri::WebviewWindow) {
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
-        FOLLOWING.store(false, Ordering::SeqCst);
+        // 只有「当前代号仍是自己」时才清 0：窗口被动关闭走的是另一条
+        // 退出路径，此时新的 open() 可能已经起了新线程，不能把它的代号抹掉。
+        let _ = FOLLOWING.compare_exchange(gen, 0, Ordering::SeqCst, Ordering::SeqCst);
     });
 }
 

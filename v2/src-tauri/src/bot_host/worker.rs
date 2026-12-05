@@ -150,7 +150,7 @@ fn worker_loop_degraded(deps: LoopDeps, reason: String) {
         }
         // 每拍的 panic 边界：闭包只借 engine/state 的 Arc，不跨 panic 持锁。
         let tick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let (outcome, stopped, counters, dump) = {
+            let (outcome, stopped, counters, dump, stop_note) = {
                 let mut guard = lock(&engine);
                 let e = guard.as_mut()?;
                 let outcome = e.poll_side_channels();
@@ -170,7 +170,10 @@ fn worker_loop_degraded(deps: LoopDeps, reason: String) {
                     e.last_page_label().to_string(),
                 );
                 let dump = e.take_failure_dump_request();
-                (outcome, stopped, counters, dump)
+                // 降级循环同样要交代停机原因：场次达标/熔断在这条路径上
+                // 也会触发，不能只有正常主循环写「停止原因」。
+                let stop_note = if stopped { e.take_stop_note() } else { None };
+                (outcome, stopped, counters, dump, stop_note)
             };
             // 缓存写回（合入 HEAD 的 `bot_status` 缓存读）：`bot_status` 不抢
             // 引擎锁，只读这里；worker 每拍把计数/暂停/停机写回。
@@ -187,7 +190,15 @@ fn worker_loop_degraded(deps: LoopDeps, reason: String) {
                 st.last_screen = Some(counters.8.clone());
                 st.engine_stopped = stopped;
             }
-            apply_side_channel(&mut lock(&state), &outcome);
+            {
+                let mut st = lock(&state);
+                // 顺序与主循环一致：具体原因先入环，apply_side_channel
+                // 看到 stop_reason 就不再补一条笼统的「场景请求停止」。
+                if let Some(note) = stop_note {
+                    st.note_stop_reason(note);
+                }
+                apply_side_channel(&mut st, &outcome);
+            }
             // 降级循环（Linux / 装配失败）执行不了真重启：如实记错误，
             // 引擎侧已按失败回调场景、熔断 3 次后停用。
             if outcome.restart_requested {
