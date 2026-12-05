@@ -63,7 +63,13 @@ pub fn open(app: &AppHandle) -> Result<String, String> {
         .build()
         .map_err(|e| format!("创建悬浮窗失败：{e}"))?;
 
-    apply_no_activate(&win)?;
+    if let Err(e) = apply_no_activate(&win) {
+        // 窗口已经建好了：直接返回 Err 会留下一个 visible=false 的僵尸窗口，
+        // 下次开启只会 show 它，永远补不上 NOACTIVATE / 排除捕获两道样式
+        //（结果就是悬浮窗抢游戏焦点、还被自己的 DXGI 抓进画面）。
+        let _ = win.close();
+        return Err(e);
+    }
     let _ = win.show();
     start_follow(app.clone(), win.clone());
     Ok("悬浮窗已开启（贴在游戏画面右上角）".to_string())

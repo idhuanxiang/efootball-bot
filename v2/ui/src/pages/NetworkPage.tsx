@@ -611,7 +611,9 @@ export default function NetworkPage({
                   if (overlayOn) {
                     await overlayClose();
                   } else {
-                    setActionError(await overlayOpen());
+                    // 返回的是成功提示，不是错误：按钮变成「关闭悬浮窗」
+                    // 本身就是反馈，别把它塞进 actionError。
+                    await overlayOpen();
                   }
                   setOverlayOn(await overlayStatus());
                 } catch (e) {
