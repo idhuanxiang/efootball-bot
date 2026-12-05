@@ -486,7 +486,14 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
         return MenuScreen::LeaguePage;
     }
     // 兜底：有返回键且不是其它模块页 → 联赛类页面。
+    // 但要求画面至少读到一个中文词：黑屏/加载/过场或只露出性能浮层时，YOLO 仍
+    // 可能检出一个返回键框，旧判据会把这种帧当联赛页，然后一路按 A 乱走
+    //（用户实机日志：整帧只读出「FPS 142 CPU 88C GPU 86℃」一条 ASCII）。
     if count_detect(obs, 1) >= 1
+        && obs
+            .words
+            .iter()
+            .any(|w| w.text.chars().any(|c| c >= '\u{2E80}'))
         && !obs.contains_any(&["对阵AI", "对阵玩家", "特殊球员名单", "组合包"])
     {
         return MenuScreen::LeaguePage;

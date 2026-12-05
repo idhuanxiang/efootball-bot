@@ -1328,11 +1328,42 @@ impl Scenario for MyLeagueScenario {
             screen = MenuScreen::Unknown;
         }
         self.track_unknown(screen, obs);
+        // 诊断日志放在最前：原来在引导之前，一旦赛后活动页/弹窗接管就一条都看不到，
+        // 日志里只剩“动作：…”完全无法判断它把画面认成了什么。界面变化或每 3s
+        // 记一条（一轮约 2~3s，等于每轮一条），带整帧 OCR 前 12 个词。
+        let cn_words = obs
+            .words
+            .iter()
+            .filter(|w| w.text.chars().any(|c| c >= '\u{2E80}'))
+            .count();
+        if self.logged_screen != Some(screen)
+            || self.screen_log_at.elapsed() >= Duration::from_secs(3)
+        {
+            self.logged_screen = Some(screen);
+            self.screen_log_at = Instant::now();
+            let mut words: Vec<&str> = obs.words.iter().map(|w| w.text.as_str()).collect();
+            words.truncate(12);
+            self.logs.push(format!(
+                "[我的联赛] 界面={screen:?} · 词{cn_words}={}",
+                words.join("|")
+            ));
+        }
+        // 画面读不到任何中文（加载黑屏 / 过场 / 游戏窗口没在渲染，只剩性能浮层
+        // 「FPS 142 CPU 88C GPU 86℃」这种 ASCII）：任何分类都不可信，按 A 只会把
+        // 游戏按到不可预期的地方。等一拍，等真实画面回来再决策。
+        if cn_words == 0 {
+            return BotAction::Wait(600);
+        }
         // G06：赛后活动任务页优先拦截（与 C# `RunOnce` 开头同位置）。
         if let Some(a) = self
             .pm
             .step(obs, cfg.post_match_activity.auto_advance_weekly_tasks)
         {
+            self.logs.push(format!(
+                "[我的联赛] 赛后活动任务地图接管（pm={:?}，可用开关={}）",
+                crate::post_match::classify(obs),
+                cfg.post_match_activity.auto_advance_weekly_tasks
+            ));
             return a;
         }
         // G07：启动引导——停在别的模块页时 B 收敛回主菜单/比赛页；
@@ -1386,21 +1417,6 @@ impl Scenario for MyLeagueScenario {
             || obs.contains_joined("挑战清单")
             || obs.contains_joined("种马")
             || obs.contains_joined("天梯");
-        // 诊断日志：日志里没有「当前界面」时，用户只能看到一条动作，无法判断是
-        // 没认出界面还是认出了没动作（C# 每轮 DescribeScreen）。界面变化或每 15s
-        // 记一条，带引导判定与 OCR 摘要，一条日志就能定位卡在哪。
-        if self.logged_screen != Some(screen)
-            || self.screen_log_at.elapsed() >= Duration::from_secs(15)
-        {
-            self.logged_screen = Some(screen);
-            self.screen_log_at = Instant::now();
-            let mut words: Vec<&str> = obs.words.iter().map(|w| w.text.as_str()).collect();
-            words.truncate(14);
-            self.logs.push(format!(
-                "[我的联赛] 界面={screen:?} · own={own_page} other={other_module} weekly={weekly_here} · 词={}",
-                words.join("|")
-            ));
-        }
         let attempts_before = self.guide.escape_attempts();
         if let Some(a) = self.guide.step(
             screen == MenuScreen::MainMenu,
@@ -1413,7 +1429,7 @@ impl Scenario for MyLeagueScenario {
         ) {
             if self.guide.escape_attempts() != attempts_before {
                 self.logs.push(format!(
-                    "[我的联赛] 检测到其他模块残留页，按 B 返回上级菜单（{}/6）· 界面={screen:?}",
+                    "[我的联赛] 检测到其他模块残留页，按 B 返回上级菜单（{}/6）· 界面={screen:?} own={own_page} other={other_module} weekly={weekly_here}",
                     self.guide.escape_attempts()
                 ));
             }
