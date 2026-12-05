@@ -311,11 +311,14 @@ public class AuditFixTests
         try
         {
             string own = Path.Combine(tmpDir, "own.dll");
+            string ownUtf16 = Path.Combine(tmpDir, "own_utf16.dll");
             string other = Path.Combine(tmpDir, "other.dll");
             File.WriteAllBytes(own, System.Text.Encoding.ASCII.GetBytes("MZ...xinput_proxy.ini..."));
+            File.WriteAllBytes(ownUtf16, System.Text.Encoding.Unicode.GetBytes("MZ...xinput_proxy.ini..."));
             File.WriteAllBytes(other, System.Text.Encoding.ASCII.GetBytes("MZ...genuine_xinput1_3..."));
 
             Assert.True(PadProxyAssets.IsOwnProxyDll(own));
+            Assert.True(PadProxyAssets.IsOwnProxyDll(ownUtf16));
             Assert.False(PadProxyAssets.IsOwnProxyDll(other));
             Assert.False(PadProxyAssets.IsOwnProxyDll(Path.Combine(tmpDir, "missing.dll")));
         }

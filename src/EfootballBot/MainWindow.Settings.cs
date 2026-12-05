@@ -259,7 +259,8 @@ public partial class MainWindow
         CmbMotionMode.SelectedIndex = (int)_cfg.Appearance.MotionMode;
 
         // OCR 引擎：下拉只提供两个离线档位（0=Tiny 默认 / 1=Small 精度保险）；
-        // 旧配置里的 RapidV6/Unlimited/Sidecar 在保存时统一归位到 SimdPaddle + 所选档位。
+        // 旧配置里的 RapidV6/Windows 会在保存时归位到 SimdPaddle + 所选档位；
+        // Sidecar/Unlimited 保持原引擎，只有用户主动改档位时才切回离线档。
         CmbOcrEngine.SelectedIndex = _cfg.OcrTier == OcrModelTier.Small ? 1 : 0;
         TxtUnlimitedOcrEndpoint.Text = _cfg.UnlimitedOcr.Endpoint;
         PnlUnlimitedOcr.Visibility = Visibility.Collapsed;
@@ -494,9 +495,17 @@ public partial class MainWindow
         _cfg.Appearance.PageTransition = _cfg.Appearance.AnimationsEnabled;
 #pragma warning restore CS0618
 
-        // 下拉项 → 离线引擎档位（0=Tiny 默认 / 1=Small 精度保险）
-        _cfg.OcrEngine = OcrEngineKind.SimdPaddle;
-        _cfg.OcrTier = CmbOcrEngine.SelectedIndex == 1 ? OcrModelTier.Small : OcrModelTier.Tiny;
+        // 下拉项 → 离线引擎档位（0=Tiny 默认 / 1=Small 精度保险）。
+        // 只有用户真的改了档位，或当前仍是旧的 RapidV6/Windows 引擎时才归位到 SimdPaddle；
+        // 旧配置里的 Sidecar/Unlimited 不因保存无关设置而被静默清掉。
+        var selectedTier = CmbOcrEngine.SelectedIndex == 1 ? OcrModelTier.Small : OcrModelTier.Tiny;
+        bool tierChanged = selectedTier != _cfg.OcrTier;
+        if (tierChanged || _cfg.OcrEngine is OcrEngineKind.SimdPaddle
+                or OcrEngineKind.RapidV6 or OcrEngineKind.Windows)
+        {
+            _cfg.OcrEngine = OcrEngineKind.SimdPaddle;
+            _cfg.OcrTier = selectedTier;
+        }
         string endpoint = TxtUnlimitedOcrEndpoint.Text.Trim();
         if (endpoint.Length > 0) _cfg.UnlimitedOcr.Endpoint = endpoint;
 
@@ -892,7 +901,20 @@ public partial class MainWindow
         TxtPadBackendState.Text = result + Environment.NewLine + TxtPadBackendState.Text;
         string resultSingleLine = result.Replace("\r\n", " ").Replace("\n", " ");
 
-        bool allPresent = targets.All(t => GameSettingsLocator.HasProxyDll(t.Dir));
+        // 投放成功不能只看 1_3 是否存在：1_4、ini 缺失或目录里是旧代理时，
+        // 游戏仍可能接管失败，却提示“已解决”。
+        static bool HasDeployedProxy(string dir)
+        {
+            string d13 = Path.Combine(dir, PadProxyAssets.Dll13);
+            string d14 = Path.Combine(dir, PadProxyAssets.Dll14);
+            string ini = Path.Combine(dir, PadProxyAssets.IniName);
+            if (!File.Exists(d13) || !PadProxyAssets.IsOwnProxyDll(d13) || !File.Exists(ini))
+                return false;
+            // 构建里没有 1_4 源文件时跳过该检查；有源文件则必须一起投放成功。
+            return !PadProxyAssets.HasSource(PadProxyAssets.Dll14)
+                || (File.Exists(d14) && PadProxyAssets.IsOwnProxyDll(d14));
+        }
+        bool allPresent = targets.All(t => HasDeployedProxy(t.Dir));
         bool noErrorText = !result.Contains("失败", StringComparison.Ordinal)
             && !result.Contains("错误", StringComparison.Ordinal)
             && !result.Contains("无法", StringComparison.Ordinal)
@@ -963,8 +985,8 @@ public partial class MainWindow
             Directory.CreateDirectory(dir);
             string dst = Path.Combine(dir, "xinput1_3.dll");
             string bak13 = dst + ".bak";
-            if (File.Exists(dst) && !File.Exists(bak13) && !PadProxyAssets.IsOwnProxyDll(dst))
-                File.Copy(dst, bak13, overwrite: false);
+            if (File.Exists(dst) && !PadProxyAssets.IsOwnProxyDll(dst))
+                File.Copy(dst, bak13, overwrite: true);
             try
             {
                 File.Copy(src, dst, overwrite: true);
@@ -989,8 +1011,8 @@ public partial class MainWindow
             {
                 string dst14 = Path.Combine(dir, "xinput1_4.dll");
                 string bak14 = dst14 + ".bak";
-                if (File.Exists(dst14) && !File.Exists(bak14) && !PadProxyAssets.IsOwnProxyDll(dst14))
-                    File.Copy(dst14, bak14, overwrite: false);
+                if (File.Exists(dst14) && !PadProxyAssets.IsOwnProxyDll(dst14))
+                    File.Copy(dst14, bak14, overwrite: true);
                 try { File.Copy(src14, dst14, overwrite: true); }
                 catch (IOException)
                 {

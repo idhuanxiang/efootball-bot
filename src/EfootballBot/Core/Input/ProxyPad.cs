@@ -21,7 +21,7 @@ public sealed class ProxyPad : IVirtualPad
     public const int ProxySlot = 0;
 
     /// <summary>等待"游戏真的读到我们的状态"的默认超时。</summary>
-    public const int DefaultProbeTimeoutMs = 5000;
+    public const int DefaultProbeTimeoutMs = 15000;
 
     private readonly SharedPadWriter _writer;
     private readonly Action<string>? _log;

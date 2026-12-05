@@ -342,7 +342,7 @@
                                 <StackPanel Orientation="Horizontal">
                                     <CheckBox x:Name="ChkVisionSidecar" x:FieldModifier="internal" VerticalAlignment="Center" Content="交给 vision-svc"
                                               Checked="On_ChkVisionSidecar_Changed" Unchecked="On_ChkVisionSidecar_Changed"
-                                              ToolTip="外置 Rust 进程 vision-svc 接管 WGC/DXGI 捕获，帧走共享内存回主进程；OCR 也由它跑（引擎下拉选 sidecar 时）。启动会自检 exe/模型/握手，任一失败自动回退进程内并写一条日志。下次开始挂机生效。"/>
+                                              ToolTip="外置 Rust 进程 vision-svc 接管 WGC/DXGI 捕获，帧走共享内存回主进程；OCR 仍在主进程按所选 Tiny/Small 运行。启动会自检 exe/模型/握手，任一失败自动回退进程内并写一条日志。下次开始挂机生效。"/>
                                     <TextBlock x:Name="TxtVisionSidecarState" x:FieldModifier="internal" Margin="10,0,0,0" VerticalAlignment="Center" Opacity="0.65"/>
                                 </StackPanel>
                             </views:SettingRow>
@@ -352,7 +352,7 @@
                             <views:SettingRow Label="OCR 识别引擎">
                                 <ComboBox x:Name="CmbOcrEngine" x:FieldModifier="internal" HorizontalAlignment="Left" Width="280" SelectedIndex="0"
                                           SelectionChanged="On_CmbOcrEngine_SelectionChanged">
-                                    <ComboBoxItem Content="PP-OCRv6 Tiny（默认，快 2.5 倍）"/>
+                                    <ComboBoxItem Content="PP-OCRv6 Tiny（默认，约快 2 倍）"/>
                                     <ComboBoxItem Content="PP-OCRv6 Small（精度保险）"/>
                                 </ComboBox>
                             </views:SettingRow>
@@ -373,7 +373,7 @@
                                 <Ellipse Grid.Row="0" Style="{StaticResource BulletDot}"/>
                                 <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="两项都是随程序自带的"/><Run Text="离线 PP-OCRv6 模型"/><Run Text="，只是模型尺寸不同，不联网、不装第三方软件"/></TextBlock>
                                 <Ellipse Grid.Row="1" Style="{StaticResource BulletDot}"/>
-                                <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="tiny 单帧约 96ms、small 约 241ms，判定逻辑完全不变"/></TextBlock>
+                                <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="真机 173 帧中位：tiny 约 436ms、small 约 928ms，判定逻辑完全不变"/></TextBlock>
                                 <Ellipse Grid.Row="2" Style="{StaticResource BulletDot}"/>
                                 <TextBlock Grid.Row="2" Grid.Column="1" Style="{StaticResource BulletText}"><Run Text="侧栏会显示每轮分段耗时（取帧/OCR/YOLO/动作）；切换档位后下次开始挂机生效"/></TextBlock>
                             </Grid>

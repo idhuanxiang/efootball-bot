@@ -1210,28 +1210,39 @@ public sealed class BotEngine : IDisposable
                     LogLevel.Success);
                 if (!proxy.WaitForProxy(ProxyPad.DefaultProbeTimeoutMs))
                 {
-                    // 代理没被游戏加载时，旧实现会偷偷换成 ViGEmBus。用户明明选了「不占设备」，
-                    // 却被创建了一个占玩家 1 的系统手柄，还弹出「无法接管手柄 / 手柄占用」。
-                    // 现在严格尊重选择：说清怎么修，然后停机，绝不擅自占设备。
-                    string? binDir = null;
-                    try { binDir = GameSettingsLocator.LocateGameBinDir(); } catch { }
-                    string where = binDir ?? "（未能定位游戏的 Binaries\\Win64 目录）";
-                    bool hasDll = GameSettingsLocator.HasProxyDll(binDir);
-                    LogInternal($"[手柄代理] 探测未就绪，目录={where}，已存在DLL={hasDll}", LogLevel.Warn);
-                    string fail = hasDll
-                        ? "游戏尚未加载手柄代理（xinput1_3.dll）。\n\n" +
-                          "游戏目录中已有代理文件，但当前游戏进程未读取它（通常是因为游戏运行中才投放/更新了代理，或代理文件已过期）。\n\n" +
-                          "点击下方「投放代理」将尝试自动重新投放并检测是否就绪；检测通过后完全退出并重启游戏，再点「开始挂机」即可。\n\n" +
-                          "（如需改用传统虚拟手柄，可到 设置 → 手柄与输入 切换为 ViGEmBus）"
-                        : "游戏目录缺少手柄代理（xinput1_3.dll）。\n\n" +
-                          "当前为「进程内代理」模式，需先将代理文件投放到游戏目录，游戏才能接收挂机按键。\n\n" +
-                          "点击下方「投放代理」将尝试自动写入游戏目录并检测是否就绪；检测通过后完全退出并重启游戏，再点「开始挂机」即可。\n\n" +
-                          "（如需改用传统虚拟手柄，可到 设置 → 手柄与输入 切换为 ViGEmBus）";
-                    LogInternal(fail.Replace("\n\n", " ").Replace("\n", " "), LogLevel.Error);
-                    Stats.LastError = fail.Replace("\n\n", " ").Replace("\n", " ");
-                    EmitStats();
-                    try { Pad360.Dispose(); } catch { }
-                    throw new PadTakeoverBlockedException(PadTakeoverBlockedException.Code + " " + fail);
+                    // 游戏刚启动/还在启动画面时，代理 DLL 往往已经加载，但游戏尚未调用
+                    // XInputGetState，proxySeenMs 不会更新。先确认模块是否真的加载，
+                    // 已加载就继续运行并等待首次输入，避免误报“无法接管手柄”。
+                    if (IsProxyModuleLoaded(_window.ProcessId))
+                    {
+                        LogInternal("[手柄代理] 代理 DLL 已加载，但游戏尚未开始轮询手柄；" +
+                            "继续挂机，等待游戏首次读取输入", LogLevel.Warn);
+                    }
+                    else
+                    {
+                        // 代理没被游戏加载时，旧实现会偷偷换成 ViGEmBus。用户明明选了「不占设备」，
+                        // 却被创建了一个占玩家 1 的系统手柄，还弹出「无法接管手柄 / 手柄占用」。
+                        // 现在严格尊重选择：说清怎么修，然后停机，绝不擅自占设备。
+                        string? binDir = null;
+                        try { binDir = GameSettingsLocator.LocateGameBinDir(); } catch { }
+                        string where = binDir ?? "（未能定位游戏的 Binaries\\Win64 目录）";
+                        bool hasDll = GameSettingsLocator.HasProxyDll(binDir);
+                        LogInternal($"[手柄代理] 探测未就绪，目录={where}，已存在DLL={hasDll}", LogLevel.Warn);
+                        string fail = hasDll
+                            ? "游戏尚未加载手柄代理（xinput1_3.dll）。\n\n" +
+                              "游戏目录中已有代理文件，但当前游戏进程未读取它（通常是因为游戏运行中才投放/更新了代理，或代理文件已过期）。\n\n" +
+                              "点击下方「投放代理」将尝试自动重新投放并检测是否就绪；检测通过后完全退出并重启游戏，再点「开始挂机」即可。\n\n" +
+                              "（如需改用传统虚拟手柄，可到 设置 → 手柄与输入 切换为 ViGEmBus）"
+                            : "游戏目录缺少手柄代理（xinput1_3.dll）。\n\n" +
+                              "当前为「进程内代理」模式，需先将代理文件投放到游戏目录，游戏才能接收挂机按键。\n\n" +
+                              "点击下方「投放代理」将尝试自动写入游戏目录并检测是否就绪；检测通过后完全退出并重启游戏，再点「开始挂机」即可。\n\n" +
+                              "（如需改用传统虚拟手柄，可到 设置 → 手柄与输入 切换为 ViGEmBus）";
+                        LogInternal(fail.Replace("\n\n", " ").Replace("\n", " "), LogLevel.Error);
+                        Stats.LastError = fail.Replace("\n\n", " ").Replace("\n", " ");
+                        EmitStats();
+                        try { Pad360.Dispose(); } catch { }
+                        throw new PadTakeoverBlockedException(PadTakeoverBlockedException.Code + " " + fail);
+                    }
                 }
             }
             else if (Pad360 is DryRunPad { Kind: PadBackendKind.XInputProxy })
@@ -1651,6 +1662,33 @@ public sealed class BotEngine : IDisposable
         var ocr = r.Words is null ? null : new OcrResult(r.Words, frame.Width, frame.Height);
         var dets = r.Boxes is null ? null : SidecarDetector.MapDetections(r.Boxes);
         return new SidecarObserveResult(r.Hash, ocr, dets, r.Boxes is not null);
+    }
+
+    /// <summary>目标进程是否已加载游戏目录里的 XInput 代理 DLL（用于区分“没加载”和“已加载但游戏还没轮询手柄”）。</summary>
+    private static bool IsProxyModuleLoaded(int pid)
+    {
+        try
+        {
+            using var p = global::System.Diagnostics.Process.GetProcessById(pid);
+            string? gameDir = null;
+            try { gameDir = Path.GetDirectoryName(p.MainModule?.FileName); } catch { }
+            gameDir ??= GameSettingsLocator.LocateGameBinDir();
+            if (string.IsNullOrWhiteSpace(gameDir)) return false;
+
+            // 必须比对完整路径：系统目录的 xinput1_3.dll 同名，只看模块名会把“没投放”误判成已加载。
+            string expected13 = Path.GetFullPath(Path.Combine(gameDir, "xinput1_3.dll"));
+            string expected14 = Path.GetFullPath(Path.Combine(gameDir, "xinput1_4.dll"));
+            foreach (global::System.Diagnostics.ProcessModule m in p.Modules)
+            {
+                string? file = m.FileName;
+                if (string.IsNullOrEmpty(file)) continue;
+                if (string.Equals(file, expected13, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(file, expected14, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+        }
+        catch { /* 游戏提权/权限不足时读不到模块列表，退回原有报错路径 */ }
+        return false;
     }
 
     /// <summary>

@@ -35,6 +35,9 @@ public static class PadProxyAssets
     public static string ResourceName(string fileName) => ResourcePrefix + fileName;
 
     private static readonly byte[] OwnDllMarker = global::System.Text.Encoding.ASCII.GetBytes(IniName);
+    // C 侧写的是宽字符串 L"xinput_proxy.ini"，DLL 里通常只有 UTF-16 形式；
+    // 只搜 ASCII 会把自家代理误判成游戏原版，导致二次投放时把代理备份成 .bak。
+    private static readonly byte[] OwnDllMarkerUtf16 = global::System.Text.Encoding.Unicode.GetBytes(IniName);
 
     /// <summary>判断磁盘上的 DLL 是否为本程序投放的 XInput 代理（含 xinput_proxy.ini 字面量），防止二次投放时把自己备份成 .bak。</summary>
     public static bool IsOwnProxyDll(string path)
@@ -44,7 +47,8 @@ public static class PadProxyAssets
             var fi = new FileInfo(path);
             if (!fi.Exists || fi.Length == 0 || fi.Length > 2 * 1024 * 1024) return false;
             byte[] bytes = File.ReadAllBytes(path);
-            return bytes.AsSpan().IndexOf(OwnDllMarker) >= 0;
+            return bytes.AsSpan().IndexOf(OwnDllMarker) >= 0
+                || bytes.AsSpan().IndexOf(OwnDllMarkerUtf16) >= 0;
         }
         catch { return false; }
     }
