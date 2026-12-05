@@ -809,3 +809,42 @@ fn decide_history_and_info_pages_wait_once_then_back() {
         BotAction::WaitAfter(Box::new(BotAction::Back), 2500)
     );
 }
+
+#[test]
+fn has_confirm_on_weekly_page_escapes_with_back() {
+    // 用户 2026-12-05 实机：停在周活动卡片页（对阵AI/对阵玩家 页签 + 卡上
+    // 「巡回活动 / 结束倒数 / 继续」，卡角绿勾被 YOLO 检成确认键）→ 判
+    // HasConfirm → 旧逻辑一路 Confirm(2000)，20 秒一步没动。
+    let frame = obs_d(
+        vec![
+            w("对阵AI", 0.36, 0.12),
+            w("对阵玩家", 0.62, 0.12),
+            w("巡回活动", 0.10, 0.26),
+            w("结束倒数:4天16小时", 0.08, 0.40),
+            w("继续", 0.16, 0.80),
+            w("奖励", 0.07, 0.62),
+            w("返回", 0.06, 0.92),
+        ],
+        vec![det(2, 0.9, 0.32, 0.24)],
+    );
+    let mut brain = MatchBrain::new();
+    assert_eq!(brain.classify(&frame), PageKind::HasConfirm);
+    // 首轮即 B 退出，不能落在 A 上。
+    assert!(brain.decide(&frame).is_back());
+}
+
+#[test]
+fn real_confirm_popup_still_confirms() {
+    // 有弹窗语法（确定 + 取消）时仍按 A 推进，别被上面的逃生误伤。
+    let frame = obs_d(
+        vec![
+            w("要覆盖目前的物品吗？", 0.50, 0.42),
+            w("确定", 0.40, 0.60),
+            w("取消", 0.60, 0.60),
+        ],
+        vec![det(2, 0.9, 0.40, 0.60)],
+    );
+    let mut brain = MatchBrain::new();
+    let a = brain.decide(&frame);
+    assert!(!a.is_back(), "真弹窗不该 B：{a:?}");
+}

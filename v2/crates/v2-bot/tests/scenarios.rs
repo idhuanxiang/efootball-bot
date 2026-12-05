@@ -17,9 +17,10 @@ use v2_bot::scenarios::stud::{
     read_visible_player_count, sort_arrow_up,
 };
 use v2_bot::scenarios::weekly::{
-    classify_weekly, has_challenge_list_card_numbers, is_activity_completed,
-    parse_activity_settings, scan_challenge_cards,
+    classify_weekly, has_challenge_list_card_numbers, is_activity_completed, is_weekly_only,
+    parse_activity_settings, scan_challenge_cards, WkScreen,
 };
+use v2_bot::scenarios::my_league::is_weekly_residual;
 use v2_bot::scenarios::MenuScreen;
 use v2_bot::scenarios::{
     all_scenarios, classify_menu, find_module, is_scenario_mode, AiLadderScenario,
@@ -1642,4 +1643,59 @@ fn real_frame_stud_main_menu_starts_contract_nav() {
     let mut s = StudScenario::buy();
     let c = cfg();
     assert_eq!(s.step(&frame, &c), BotAction::DpadDown);
+}
+
+// ---------- 周活动残留页：启动时停在该页必须 B 退回 ----------
+
+/// 用户 2026-12-05 实机截图（周活动「对阵AI / 对阵玩家」页签的活动卡列表）：
+/// 三张卡各印「巡回活动 / 结束倒数:4天16小时 / 继续」。
+fn wk_events_page() -> Observation {
+    obs(vec![
+        w("对阵AI", 0.36, 0.12),
+        w("对阵玩家", 0.62, 0.12),
+        w("巡回活动", 0.10, 0.26),
+        w("结束倒数:4天16小时", 0.08, 0.40),
+        w("继续", 0.16, 0.80),
+        w("奖励", 0.07, 0.62),
+        w("返回", 0.06, 0.92),
+    ])
+}
+
+#[test]
+fn ai_ladder_backs_out_of_weekly_page() {
+    // 用户实机：停在周活动页启动 AI 天梯，20 秒一步没动（日志只有
+    // WaitAfter(Confirm, 2000)）。原因是被判 HasConfirm 后一直按 A。
+    let mut s = AiLadderScenario::new();
+    let a = s.step(&wk_events_page(), &cfg());
+    assert!(a.is_back(), "周活动页应当按 B 退回，实际 {a:?}");
+}
+
+#[test]
+fn my_league_backs_out_of_weekly_page() {
+    let mut s = MyLeagueScenario::new();
+    let a = s.step(&wk_events_page(), &cfg());
+    assert!(a.is_back(), "周活动页应当按 B 退回，实际 {a:?}");
+}
+
+#[test]
+fn weekly_page_evidence_tolerates_single_word() {
+    // C# HasWeeklyEvidence：任一词单独成立即可（原来要求「页签 且 卡名」，
+    // OCR 读残一字就漏判）。
+    let one = obs(vec![w("结束倒数", 0.08, 0.40)]);
+    assert!(is_weekly_residual(&one));
+    let tab = obs(vec![w("对阵AI", 0.36, 0.12)]);
+    assert!(is_weekly_residual(&tab));
+    // 天梯的「对阵AI类别」页不能算周活动残留（该页含「类别」后缀）。
+    let cat = obs(vec![w("对阵AI类别", 0.36, 0.50)]);
+    assert!(!is_weekly_residual(&cat));
+}
+
+#[test]
+fn weekly_only_excludes_shared_match_pages() {
+    // 比赛历史 / 选球队 这些是所有模块共用的开赛流程页，不能当周活动残留。
+    assert!(!is_weekly_only(WkScreen::MatchHistory));
+    assert!(!is_weekly_only(WkScreen::TeamConfirm));
+    assert!(!is_weekly_only(WkScreen::TeamSelect));
+    assert!(is_weekly_only(WkScreen::EventsList));
+    assert!(is_weekly_only(WkScreen::TeamEffortHome));
 }

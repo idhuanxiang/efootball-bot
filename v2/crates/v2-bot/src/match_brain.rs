@@ -1003,6 +1003,20 @@ impl MatchBrain {
         if popup_button_count(obs, self.min_score) >= 2 {
             return BotAction::Nothing;
         }
+        // 别的模块页被误判成「确认弹窗」：周活动卡片页/锦标赛页底栏印「继续」，
+        // YOLO 又把卡角绿勾检成确认键，于是判 HasConfirm。这些页面没有任何
+        // 取消/关闭/确定/下一步 的弹窗语法，盲按 A 永远离不开（用户实机
+        // 2026-12-05：停在周活动页，全程只有 WaitAfter(Confirm, 2000)，
+        // 20 秒一步没动）。有其它模块证据时直接 B 退回。
+        if has_other_module_evidence(obs)
+            && !contains(obs, "取消")
+            && !contains(obs, "关闭")
+            && !contains(obs, "确定")
+            && !contains(obs, "确认")
+            && !contains(obs, "下一步")
+        {
+            return BotAction::Back.with_wait(2400);
+        }
         // 过场 / 回放动画：连点 A 跳过（668de24：判据并入 IsReplayCutscene）。
         if in_match
             && streak < CONFIRM_ESCAPE_STREAK
@@ -1708,7 +1722,11 @@ fn is_match_hub(obs: &Observation) -> bool {
 }
 
 /// 周活动板块页的 OCR 证据（与联赛门控同一份词表）。
-fn has_weekly_evidence(obs: &Observation) -> bool {
+///
+/// 场景层的「别家残留页」判定也复用这一份（`pub(crate)`），否则两处词表
+/// 各写一份，迟早不一致——本次卡死就是场景层多加了「对阵AI 必须同时有活动卡词」
+/// 这个额外条件造成的。
+pub(crate) fn has_weekly_evidence(obs: &Observation) -> bool {
     (contains(obs, "对阵AI") && !contains(obs, "对阵AI类别"))
         || (contains(obs, "对阵玩家") && !contains(obs, "对阵玩家类别"))
         || contains(obs, "赛事等级")

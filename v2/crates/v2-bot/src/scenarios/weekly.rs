@@ -83,6 +83,29 @@ pub enum WkScreen {
     AutoConfigOptions,
 }
 
+/// 该分类是否「只可能出现在周活动板块」。
+///
+/// `classify_weekly` 里有几类界面是所有模块共用的（比赛历史页、选球队/选地区、
+/// 球队确认、阵容编辑、自动配置弹窗）——它们出现在我的联赛/天梯的比赛流程里
+/// 完全正常。场景层拿「周活动分类命中」当「别家残留页」证据时，必须先过这一层，
+/// 否则联赛的选球队页会被误判成周活动页按 B 退出，整个开赛流程直接崩。
+#[must_use]
+pub fn is_weekly_only(wk: WkScreen) -> bool {
+    matches!(
+        wk,
+        WkScreen::EventsList
+            | WkScreen::EventIntro
+            | WkScreen::EntryPopup
+            | WkScreen::EventHome
+            | WkScreen::EventSettings
+            | WkScreen::ChallengeList
+            | WkScreen::ChallengeUnlockPopup
+            | WkScreen::EventDifficulty
+            | WkScreen::TeamEffortHome
+            | WkScreen::PlayerCardRestrictPopup
+    )
+}
+
 /// 阵容挑战是否已完成（C# `WeeklyBrain.IsActivityCompleted`）。
 /// 「活动已完成 / 不要忘记从收件箱领取奖励哦。」+ 全 100 GP 安慰奖
 ///（奖励区 ≥2 处独立的「100 GP」；词级近似，见实现注释）。

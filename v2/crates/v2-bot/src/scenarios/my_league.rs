@@ -215,15 +215,38 @@ pub fn looks_like_league_home(obs: &Observation) -> bool {
 /// `LeaguePage`——引导把它当「本模块页」直接放行，于是永远不去 B 退回。
 #[must_use]
 pub fn is_weekly_residual(obs: &Observation) -> bool {
-    if crate::scenarios::weekly::classify_weekly(obs) != crate::scenarios::weekly::WkScreen::None {
+    // 周活动自己的分类命中也算，但只认「周活动独有」那些页——比赛历史页、
+    // 选球队/选地区、球队确认、阵容编辑这些是所有模块共用的开赛流程页，
+    // 当成残留页按 B 会把本模块自己的开赛流程打断（见 `is_weekly_only`）。
+    if crate::scenarios::weekly::is_weekly_only(crate::scenarios::weekly::classify_weekly(obs)) {
         return true;
     }
-    (obs.contains_joined("对阵AI") || obs.contains_joined("对阵玩家"))
-        && (obs.contains_joined("Team Effort")
-            || obs.contains_joined("阵容挑战")
-            || obs.contains_joined("巡回活动")
-            || obs.contains_joined("结束倒数")
-            || obs.contains_joined("挑战清单"))
+    // 复用共享决策那份词表（C# `MatchBrain.HasWeeklyEvidence`）：
+    // 「对阵AI」单独出现即算（排除「对阵AI类别」），「赛事等级 / Team Effort /
+    // 巡回活动 / 结束倒数」同理各自成立。原来这里要求「页签词 且 活动卡词」同时
+    // 命中，OCR 少读一个词就整条失效——用户实机停在活动页启动天梯，页签读到了、
+    // 卡名读残一字，于是被当成“不是残留页”，一路按 A 不动。
+    crate::match_brain::has_weekly_evidence(obs)
+}
+
+/// AI 天梯「组别主页」/类别页的 OCR 证据（判「别家残留页」用）。
+///
+/// 组别主页与我的联赛主页几乎同版式（都有「前往比赛/组别」），只有这组统计行
+/// 是它独有的；而且页面上根本没有「天梯」二字，只按字面词会漏判。
+#[must_use]
+pub fn has_ai_ladder_evidence(obs: &Observation) -> bool {
+    let home_words = obs.contains_joined("前往比赛")
+        && (obs.contains_joined("组别分布")
+            || obs.contains_joined("当前实力评分")
+            || obs.contains_joined("比赛历史")
+            || obs.contains_joined("升级不再提供奖励"));
+    home_words
+        || obs.contains_joined("对阵AI类别")
+        || obs.contains_joined("对阵玩家类别")
+        || obs.contains_joined("AI类别")
+        || obs.contains_joined("玩家类别")
+        || obs.contains_joined("组别分布")
+        || obs.contains_joined("当前实力评分")
 }
 
 #[must_use]
@@ -1307,10 +1330,12 @@ impl Scenario for MyLeagueScenario {
         self.swap_controller.take_maxed_delta()
     }
 
-    // G15②：巡检激活期间多步操作专属页（球员动作/排序/筛选弹窗），
-    // 引擎级弹窗大脑让路，否则 PopupBrain 会在同屏抢按。
-    fn suppress_popup_brain(&self) -> bool {
-        self.swap_active
+    // 引擎级弹窗大脑让路：①巡检激活期间的多步专属页（球员动作/排序/筛选
+    // 弹窗），PopupBrain 会在同屏抢按；②当前帧是周活动/天梯这类**别的模块
+    // 残留页**——那页的「继续/进入」落在弹窗按钮带内，PopupBrain 当成单键
+    // 确认一路静默按 A，本场景的启动引导（B 退回）就永远轮不到。
+    fn suppress_popup_brain(&self, obs: &Observation) -> bool {
+        self.swap_active || is_weekly_residual(obs) || has_ai_ladder_evidence(obs)
     }
 
     fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
@@ -1351,7 +1376,8 @@ impl Scenario for MyLeagueScenario {
         // 画面读不到任何中文（加载黑屏 / 过场 / 游戏窗口没在渲染，只剩性能浮层
         // 「FPS 142 CPU 88C GPU 86℃」这种 ASCII）：任何分类都不可信，按 A 只会把
         // 游戏按到不可预期的地方。等一拍，等真实画面回来再决策。
-        if cn_words == 0 {
+        // 标题画面除外：它只有 ASCII 品牌词，等下去会挡住引擎层 TitleGrace。
+        if cn_words == 0 && screen != MenuScreen::TitleScreen {
             return BotAction::Wait(600);
         }
         // G06：赛后活动任务页优先拦截（与 C# `RunOnce` 开头同位置）。
@@ -1398,11 +1424,7 @@ impl Scenario for MyLeagueScenario {
         // 前往比赛），只有这组统计行是它独有的；且「天梯」两个字页面上并没有，
         // 只靠字面词会漏判（C# 2026-11-29 实机：站在该页启动我的联赛，共享决策
         // 把「前往比赛」当本模块主按钮按下，开了天梯的比赛）。
-        let ai_ladder_home_words = obs.contains_joined("前往比赛")
-            && (obs.contains_joined("组别分布")
-                || obs.contains_joined("当前实力评分")
-                || obs.contains_joined("比赛历史")
-                || obs.contains_joined("升级不再提供奖励"));
+        let ai_ladder_home_words = has_ai_ladder_evidence(obs);
         // 「强证据」：只有别的模块才有的页面特征（活动页分类/活动卡、天梯分类/
         // 统计行）。它们比「通用确认弹窗」可靠得多——周活动主页带确认按钮，会被
         // 共享分类判成 HasConfirm，而 v2 的引导把共用比赛流程放在最前直接放行，

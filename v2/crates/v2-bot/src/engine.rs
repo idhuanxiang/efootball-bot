@@ -1246,7 +1246,7 @@ impl BotEngine {
             PageKind::KeyMatchDialog | PageKind::MatchPause | PageKind::PurchaseDialog
         ) || self
             .active
-            .is_some_and(|i| self.scenarios[i].suppress_popup_brain());
+            .is_some_and(|i| self.scenarios[i].suppress_popup_brain(obs));
         if !popup_excluded {
             let popup_action = self.popup.decide(obs);
             if popup_action != BotAction::Nothing {

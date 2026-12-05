@@ -26,6 +26,8 @@
 
 use v2_core::AppConfig;
 
+use std::time::{Duration, Instant};
+
 use crate::home_guide::ReturnToHomeGuide;
 use crate::scenarios::my_league::looks_like_league_home;
 use crate::post_match::PostMatchActivityController;
@@ -177,6 +179,12 @@ pub struct AiLadderScenario {
     guide: ReturnToHomeGuide,
     /// 待发动作队列创建时的界面（B8 守卫：排空期间分类变了就清队列交回决策）。
     seq_screen: Option<(AlScreen, MenuScreen)>,
+    /// 场景自定义日志行（经 `take_pending_logs` 交给宿主入环）。
+    logs: Vec<String>,
+    /// 上次写进日志的界面组合（界面变化时记一条）。
+    logged_screen: Option<(AlScreen, MenuScreen, bool)>,
+    /// 上次界面日志时间（同界面每 3s 补一条，卡住时能看出停在哪）。
+    screen_log_at: Instant,
 }
 
 impl AiLadderScenario {
@@ -202,6 +210,9 @@ impl AiLadderScenario {
             pm: PostMatchActivityController::new(),
             guide: ReturnToHomeGuide::new(),
             seq_screen: None,
+            logs: Vec::new(),
+            logged_screen: None,
+            screen_log_at: Instant::now(),
         }
     }
 
@@ -463,6 +474,29 @@ impl Scenario for AiLadderScenario {
         *self = Self::new();
     }
 
+    fn take_pending_logs(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.logs)
+    }
+
+    // 引擎级弹窗大脑让路：当前帧是周活动/我的联赛/锦标赛这类**别的模块残留页**时，
+    // 那页的「继续 / 进入 / 领取」字高与位置都落在弹窗按钮带内，PopupBrain 会当成
+    // 单键确认弹窗一路静默按 A（用户实机 2026-12-05：停在周活动页启动天梯，20 秒
+    // 一步没动，日志只有一条 WaitAfter(Confirm, 2000)），启动引导的 B 永远轮不到。
+    fn suppress_popup_brain(&self, obs: &Observation) -> bool {
+        // 只认「别的模块」的证据；天梯自己的组别/类别页（组别分布、当前实力评分）
+        // 不算——那些页上的奖励/满级弹窗仍要弹窗大脑处理。
+        let weekly = crate::match_brain::has_weekly_evidence(obs)
+            || crate::scenarios::weekly::is_weekly_only(
+                crate::scenarios::weekly::classify_weekly(obs),
+            );
+        let my_league = looks_like_league_home(obs)
+            || obs.contains_joined("整体实力")
+            || obs.contains_joined("我的联赛物品")
+            || obs.contains_joined("种马")
+            || obs.contains_joined("我的联赛积分");
+        weekly || my_league
+    }
+
     // M2 遗留边信道：委托给固有方法（`Self::…` 调固有方法，避免递归）。
     fn should_stop(&self) -> bool {
         Self::should_stop(self)
@@ -496,18 +530,48 @@ impl Scenario for AiLadderScenario {
 
     fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
         let al = classify_ai_ladder(obs);
-        // 周活动残留页特征（Flow 扫格误入时 B 退回用）。
-        let wk_home_words = (obs.contains_joined("对阵AI") || obs.contains_joined("对阵玩家"))
-            && (obs.contains_joined("Team Effort")
-                || obs.contains_joined("阵容挑战")
-                || obs.contains_joined("巡回活动")
-                || obs.contains_joined("结束倒数")
-                || obs.contains_joined("挑战清单"));
+        // 周活动板块页特征（Flow 扫格误入、启动时停在该页都要 B 退回）。
+        // 词表直接复用共享决策那份（C# `MatchBrain.HasWeeklyEvidence`）：
+        // 「对阵AI」单独成立，且周活动自己的分类命中也算——原来只认自拼的
+        // 「页签 且 卡名」组合，OCR 读残一个字就漏判。用户实机在这个页启动
+        // 天梯，场景判成“自己页面”放行、共享决策判 HasConfirm 后一直按 A，
+        // 20 秒一步没动（日志只有一条 WaitAfter(Confirm, 2000)）。
+        let wk_here = crate::match_brain::has_weekly_evidence(obs)
+            || crate::scenarios::weekly::is_weekly_only(
+                crate::scenarios::weekly::classify_weekly(obs),
+            );
+        let wk_home_words = wk_here;
         let ml = if al == AlScreen::None {
             classify_menu(obs)
         } else {
             MenuScreen::Unknown
         };
+        // 诊断日志：界面变化或每 3s 一条（放在 pm 之前，任何拦截都能看见）。
+        // 2026-12-05 实机卡在周活动页时日志里只有一条 `WaitAfter(Confirm, 2000)`，
+        // 完全看不出它把画面认成了什么、读到了哪些词。
+        let cn_words = obs
+            .words
+            .iter()
+            .filter(|w| w.text.chars().any(|c| c >= '\u{2E80}'))
+            .count();
+        if self.logged_screen != Some((al, ml, wk_here))
+            || self.screen_log_at.elapsed() >= Duration::from_secs(3)
+        {
+            self.logged_screen = Some((al, ml, wk_here));
+            self.screen_log_at = Instant::now();
+            let mut words: Vec<&str> = obs.words.iter().map(|w| w.text.as_str()).collect();
+            words.truncate(12);
+            self.logs.push(format!(
+                "[AI天梯] 界面={al:?}/{ml:?} · 周活动证据={wk_here} · 词{cn_words}={}",
+                words.join("|")
+            ));
+        }
+        // 一个中文都读不到（加载黑屏/过场/只剩性能浮层）：分类不可信，等一拍。
+        // 标题画面除外——它本来就只有「eFootball」这类 ASCII 词，等下去会
+        // 挡住引擎层的 TitleGrace（3 分钟内见过比赛流程要等 30s 宽限）。
+        if cn_words == 0 && ml != MenuScreen::TitleScreen {
+            return BotAction::Wait(600);
+        }
         // G06：赛后活动任务页优先拦截（与 C# `RunOnce` 开头同位置）。
         if let Some(a) = self
             .pm
@@ -535,8 +599,14 @@ impl Scenario for AiLadderScenario {
             || (ml == MenuScreen::LeaguePage && looks_like_league_home(obs))
             || ml == MenuScreen::PointsPage
             || ml == MenuScreen::ItemList;
+        let attempts_before = self.guide.escape_attempts();
         if let Some(a) = self.guide.step(
             ml == MenuScreen::MainMenu,
+            // 本模块页（类别页/组别主页）：命中即跳过引导。注意不能在这里用
+            // 「周活动证据」反过来否定本模块页——天梯的类别页标题就是「对阵AI类别」，
+            // 周活动分类会把它判成活动列表页（C# `HasMatchTabRow` 同款，页签词
+            // 是子串），一否就把类别页按 B 退掉了。周活动页本身 al 恒为 None，
+            // 走下面的残留页分支。
             al != AlScreen::None,
             other_strong
                 || ml == MenuScreen::LeagueSquadPage
@@ -546,6 +616,12 @@ impl Scenario for AiLadderScenario {
             ml == MenuScreen::MatchHub,
             shared_flow && !other_strong,
         ) {
+            if self.guide.escape_attempts() != attempts_before {
+                self.logs.push(format!(
+                    "[AI天梯] 检测到其他模块残留页，按 B 返回上级菜单（{}/6）· 界面={al:?}/{ml:?} 周活动={wk_here}",
+                    self.guide.escape_attempts()
+                ));
+            }
             return a;
         }
         // 待发动作队列先排空，但每拍核对分类（B8）：排队期间界面变了
