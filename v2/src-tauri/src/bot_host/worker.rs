@@ -244,6 +244,12 @@ struct WindowsTickState {
     last_rebuild_attempt: Option<Instant>,
     /// 上次提示「重建时找不到游戏窗口」的时刻（每 60s 一条，不刷屏）。
     last_hwnd_gone: Option<Instant>,
+    /// 游戏进程连续消失的起点（`None` = 在跑）。用进程表判存活，不用
+    /// `find_game_window`：后者会排除最小化/屏外停靠的窗口，那两种都是
+    /// 合法挂机状态，不能当成游戏关了。
+    game_gone_since: Option<Instant>,
+    /// 上次查游戏进程的时刻（每秒一次即可，不必每拍枚举进程表）。
+    last_game_check: Option<Instant>,
     parker: Option<parker::Parker>,
     /// G-虚拟显示器：本次会话的停靠目标（重停靠时沿用；默认屏外）。
     park_target: parker::ParkTarget,
@@ -282,6 +288,29 @@ struct WindowsTickState {
 /// R1-① XInputProxy 看门狗：会话开始后多久查一次 `proxy_seen`，以及“新鲜”的判定窗口。
 #[cfg(target_os = "windows")]
 const PROXY_SEEN_CHECK_DELAY: Duration = Duration::from_secs(30);
+
+/// 游戏进程存活检查间隔（整屏捕获下唯一可靠的「游戏还在不在」信号）。
+const GAME_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// 连续多久查不到游戏进程才停机：重启游戏时进程有几秒空档，别把正常
+/// 重启当成游戏关了；10 秒后仍没起来，停比继续对着桌面按键安全。
+const GAME_GONE_GRACE: Duration = Duration::from_secs(10);
+
+/// 进程消失判定（纯函数，便于改宽限时长时单测）。`running=true` 时清零
+/// 计时；否则从第一次查不到开始累计，超过 `grace` 才返回 true。
+#[cfg(target_os = "windows")]
+fn game_process_gone(
+    gone_since: &mut Option<Instant>,
+    now: Instant,
+    running: bool,
+    grace: Duration,
+) -> bool {
+    if running {
+        gone_since.take();
+        return false;
+    }
+    let since = gone_since.get_or_insert(now);
+    now.duration_since(*since) >= grace
+}
 #[cfg(target_os = "windows")]
 const PROXY_SEEN_FRESH_MS: u64 = 5_000;
 
@@ -767,6 +796,8 @@ fn worker_loop_windows(deps: LoopDeps) {
         stale,
         last_rebuild_attempt: None,
         last_hwnd_gone: None,
+        game_gone_since: None,
+        last_game_check: None,
         parker,
         park_target,
         virtual_parked,
@@ -1349,6 +1380,24 @@ fn worker_loop_windows_tick(
                 continue;
             }
         }
+        // 游戏进程存活检查。整屏 DXGI 捕获在游戏退出后照样出桌面帧，
+        // 「无新帧 → 停止」那条链走不到；不额外判存活就会继续对着桌面
+        // 按键（C# `GameWindow.IsGameWindowAlive` 就是为这个加的）。
+        // 用进程表而不是 `find_game_window`：后者排除最小化与屏外停靠。
+        if tick.last_game_check.map_or(true, |t| t.elapsed() >= GAME_CHECK_INTERVAL) {
+            tick.last_game_check = Some(Instant::now());
+            if game_process_gone(
+                &mut tick.game_gone_since,
+                Instant::now(),
+                crate::restart::is_game_running(),
+                GAME_GONE_GRACE,
+            ) {
+                lock(state).note_stop_reason(
+                    "游戏进程已退出，自动停止挂机（避免对着桌面继续按键）".to_string(),
+                );
+                break StopReason::GameWindowGone;
+            }
+        }
         // R1-① XInputProxy 看门狗（只查一次）：启动门禁只拦得住“DLL 不在盘上”，
         // 拦不住“DLL 在盘上、但游戏在投放前就已启动”（运行中的游戏不会重载 DLL，
         // 共享内存照写无人读）。会话开始 30s 后查一次 `proxy_seen`：游戏在跑
@@ -1751,3 +1800,54 @@ fn worker_loop_windows_tick(
 // Tauri 命令（命令名与参数名与前端约定一字不差；错误一律返回 String）
 // ---------------------------------------------------------------------------
 
+
+#[cfg(all(test, target_os = "windows"))]
+mod game_watch_tests {
+    use super::*;
+
+    #[test]
+    fn game_gone_waits_for_grace_and_resets_when_game_returns() {
+        let grace = Duration::from_secs(10);
+        let t0 = Instant::now();
+        let mut since = None;
+
+        // 进程在跑：不清零以外没有任何动作。
+        assert!(!game_process_gone(&mut since, t0, true, grace));
+        assert!(since.is_none());
+
+        // 第一次查不到：只记起点，不停机。
+        assert!(!game_process_gone(&mut since, t0, false, grace));
+        assert_eq!(since, Some(t0));
+
+        // 重启空档：宽限内不误停。
+        assert!(!game_process_gone(
+            &mut since,
+            t0 + Duration::from_secs(9),
+            false,
+            grace
+        ));
+        // 十秒仍没起来：停。
+        assert!(game_process_gone(
+            &mut since,
+            t0 + Duration::from_secs(10),
+            false,
+            grace
+        ));
+
+        // 中途恢复：计时清零，下次消失重新数。
+        let mut since2 = Some(t0);
+        assert!(!game_process_gone(
+            &mut since2,
+            t0 + Duration::from_secs(30),
+            true,
+            grace
+        ));
+        assert!(since2.is_none());
+        assert!(!game_process_gone(
+            &mut since2,
+            t0 + Duration::from_secs(30),
+            false,
+            grace
+        ));
+    }
+}

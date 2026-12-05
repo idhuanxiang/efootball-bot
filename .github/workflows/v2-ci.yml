@@ -1,0 +1,68 @@
+name: v2 CI
+
+# v2 之前没有任何 PR 守卫：主 workflow 只构建 C# 与 vision-svc，
+# Tauri 侧的 Rust / 前端改动全靠本地跑一遍就算数。这里只做便宜的门禁
+# （编译 + 前端构建 + 单测），不打安装包——打包交给本地/发版流程。
+# 用 windows-latest：v2-vision 的捕获层、热键与手柄都是 Windows-only。
+on:
+  push:
+    branches: [main, v2-tauri]
+    paths:
+      - 'v2/**'
+      - '.github/workflows/v2-ci.yml'
+  pull_request:
+    paths:
+      - 'v2/**'
+      - '.github/workflows/v2-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: v2/ui/package-lock.json
+
+      - name: Install frontend deps
+        run: npm ci
+        working-directory: v2/ui
+
+      - name: Type-check and build frontend
+        run: npm run build
+        working-directory: v2/ui
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: v2
+
+      - name: Check Rust workspace
+        run: cargo check --manifest-path v2/Cargo.toml --workspace
+
+      - name: Core and bot unit tests
+        run: cargo test --manifest-path v2/Cargo.toml -p v2-core --lib
+
+      - name: Bot unit and integration tests
+        # popup_engine 不进门禁：load_vision_with_corrupt_model 要求 ORT ≥1.31，
+        # 仓库 vendor 里是 1.17.1，属已知环境依赖失败。
+        run: cargo test --manifest-path v2/Cargo.toml -p v2-bot --lib --test match_brain --test scenario_integration --test side_channels
+
+      - name: Scenario tests (no real-frame fixtures)
+        # real_frame_* 要本机样本帧 + ORT 动态库，CI 上没有，单独跳过；
+        # 其余场景测试（含停机原因）是纯逻辑，必须跑。
+        run: cargo test --manifest-path v2/Cargo.toml -p v2-bot --test scenarios -- --skip real_frame_
+
+      - name: Host unit tests
+        run: cargo test --manifest-path v2/Cargo.toml -p efootball-bot --bin efootball-bot

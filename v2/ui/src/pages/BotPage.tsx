@@ -14,6 +14,7 @@ import {
   previewStart,
   previewStop,
   setConfig,
+  setRightPanelWidth,
 } from "../api";
 import type { AppConfig, BotModule, BotStatus, LogEntry } from "../api";
 import { useBotStatus } from "../botStatus";
@@ -866,11 +867,9 @@ export default function BotPage({
       /* 本地写失败不影响本次宽度 */
     }
     try {
-      const cfg = await getConfig();
-      await setConfig({
-        ...cfg,
-        Appearance: { ...(cfg.Appearance ?? {}), RightPanelWidth: w },
-      });
+      // 只写这一个字段：整份 set_config 会把设置页正在编辑的其他字段
+      // 一起回写，和这里形成「谁最后保存谁赢」的覆盖竞态。
+      await setRightPanelWidth(w);
     } catch {
       /* 配置回写失败不打扰用户：下次拖动会再试 */
     }

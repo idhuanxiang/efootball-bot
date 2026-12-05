@@ -2085,10 +2085,26 @@ impl BotHost {
     /// G20：写盘后若引擎在跑，调契约 1 `apply_hot_config` 并返回回执
     ///（`applied` 已热更新的段 / `needs_restart` 需重启才生效的段）；
     /// 未在跑时回执为空并说明下次启动生效。
-    pub fn save_config(&self, config: serde_json::Value) -> Result<SetConfigResult, String> {
+    pub fn save_config(&self, mut config: serde_json::Value) -> Result<SetConfigResult, String> {
+        let path = config_path(&self.data_dir);
+        // 右栏宽由 `set_right_panel_width` 独占写入。设置页保存时前端拿到的
+        // 是 getConfig 的旧值，若在这之间拖了右栏，整份回写会把刚拖好的宽度
+        // 改回去。这里强制保留磁盘现值，与其余字段的编辑互不干扰。
+        if let Ok(old) = AppConfig::load_from(&path, false) {
+            if let Some(obj) = config.as_object_mut() {
+                let appearance = obj
+                    .entry("Appearance")
+                    .or_insert_with(|| serde_json::json!({}));
+                if let Some(a) = appearance.as_object_mut() {
+                    a.insert(
+                        "RightPanelWidth".to_string(),
+                        serde_json::json!(old.appearance.right_panel_width),
+                    );
+                }
+            }
+        }
         let text = serde_json::to_string(&config).map_err(|e| format!("配置序列化失败：{e}"))?;
         let cfg = AppConfig::from_json(&text).map_err(|e| format!("配置校验失败：{e}"))?;
-        let path = config_path(&self.data_dir);
         // N3：静音开关拨动即生效（原版 `MainWindow.Audio.cs` `ChkMuteGame_Toggled`）——
         // 拨动时前端已直接调 `set_config` 落盘；这里对比旧值，翻转才有动作。
         // 旧配置读不到时按默认配置比对（不因此报错）。
@@ -2914,6 +2930,8 @@ enum StopReason {
     UserStop,
     /// 引擎自停（`is_stopped`，含熔断、场景完成）。
     EngineStop,
+    /// 游戏进程连续消失超过宽限（整屏捕获下避免对着桌面按键）。
+    GameWindowGone,
     /// worker 线程 panic（已被 `catch_unwind` 捕获）。
     WorkerPanic,
     /// 装配失败降级后退出（降级循环因 stop 标志退出，但 `last_error` 非空）。
@@ -2934,6 +2952,7 @@ impl StopReason {
         match self {
             Self::UserStop => "用户停止",
             Self::EngineStop => "引擎自停",
+            Self::GameWindowGone => "游戏进程已退出",
             Self::WorkerPanic => "后台线程 panic（已捕获）",
             Self::DegradedExit => "降级退出",
             Self::PadBindFailed => "手柄绑定失败",
@@ -2945,7 +2964,7 @@ impl StopReason {
     fn level(self, st: &HostState) -> &'static str {
         match self {
             Self::WorkerPanic | Self::PadBindFailed => "error",
-            Self::DegradedExit => "warn",
+            Self::DegradedExit | Self::GameWindowGone => "warn",
             Self::EngineStop if st.last_error.as_deref().is_some_and(|e| e.contains("熔断")) => {
                 "warn"
             }
@@ -3239,6 +3258,30 @@ pub async fn get_daily_stats(
 #[tauri::command(rename_all = "snake_case")]
 pub async fn get_config(app: AppHandle) -> serde_json::Value {
     run_blocking(app, BotHost::config_json).await
+}
+
+/// 只改右栏宽度：与整份 `set_config` 分开，避免拖动宽度时把别处正在
+/// 编辑的配置一起写回去。前端拖完调用，写盘前仍从磁盘读最新配置。
+#[tauri::command(rename_all = "snake_case")]
+pub async fn set_right_panel_width(
+    app: AppHandle,
+    width: f64,
+) -> Result<crate::tools::OkMessage, String> {
+    let width = width.clamp(280.0, 520.0);
+    run_blocking(app, move |host| {
+        let path = config_path(&host.data_dir);
+        let mut cfg = AppConfig::load_from(&path, false)
+            .map_err(|e| format!("读配置失败：{e}"))?;
+        cfg.appearance.right_panel_width = width;
+        cfg.save_to(&path)
+            .map_err(|e| format!("写回配置失败：{e}"))?;
+        host.log("info", format!("右栏宽度已保存：{width:.0}"));
+        Ok(crate::tools::OkMessage {
+            ok: true,
+            message: format!("右栏宽度已保存：{width:.0}"),
+        })
+    })
+    .await
 }
 
 /// 写回配置（先校验、备份旧文件为 `config.json.bak` 再写盘）。

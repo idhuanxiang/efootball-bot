@@ -690,6 +690,11 @@ export async function setConfig(config: AppConfig): Promise<void> {
   return call<void>("set_config", { config });
 }
 
+/** 只改右栏宽度，避免整份配置回写覆盖设置页正在编辑的字段。 */
+export async function setRightPanelWidth(width: number): Promise<void> {
+  return call<void>("set_right_panel_width", { width });
+}
+
 export async function getLogs(limit: number): Promise<LogEntry[]> {
   return call<LogEntry[]>("get_logs", { limit });
 }
