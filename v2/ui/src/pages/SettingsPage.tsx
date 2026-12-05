@@ -232,8 +232,6 @@ function setByPath(obj: AppConfig, path: string, value: unknown): void {
 /** 设置子页签 id（与 ToolsPage 的 SettingsTab 同构；跳转用）。 */
 export type SettingsTabId =
   | "anti"
-  | "postmatch"
-  | "pace"
   | "capture"
   | "pad"
   | "log";
@@ -246,8 +244,8 @@ const ROW_TAB: Record<string, SettingsTabId> = {
   "virtual-display-park": "anti",
   "hotkey-enabled": "anti",
   "hotkey-main": "anti",
-  "post-match-activity": "postmatch",
-  "idle-tap": "pace",
+  "post-match-activity": "anti",
+  "idle-tap": "anti",
   capture: "capture",
   "ocr-engine": "capture",
   "vision-sidecar": "capture",
@@ -263,13 +261,12 @@ const ROW_TAB: Record<string, SettingsTabId> = {
   lan: "log",
   "file-log": "log",
   "log-retention": "log",
+  "file-log-level": "log",
   "show-runtime-log": "log",
 };
 
 const TAB_NAMES: Record<SettingsTabId, string> = {
   anti: "防检测",
-  postmatch: "赛后活动任务",
-  pace: "挂机节奏",
   capture: "画面与性能",
   pad: "手柄与输入",
   log: "挂机与日志",
@@ -1090,7 +1087,7 @@ export default function SettingsPage({
       },
       {
         id: "post-match-activity",
-        section: "重要设定",
+        section: "赛后活动任务",
         title: "自动完成（推进）周任务",
         desc: "开启后在活动地图上按 Y 回初始位置 → ↑ → 下一步，循环左侧小图标旁的数字次数并领取奖励后退出；关闭（默认）时只执行退出（→ 下一步），不推进任何任务。",
         keywords: "赛后 活动 任务 周任务 post match activity",
@@ -1326,7 +1323,7 @@ export default function SettingsPage({
       // ---- 启动与结束（已有） ----
       {
         id: "auto-close",
-        section: "启动与结束",
+        section: "结束行为",
         title: "完成后自动关闭",
         desc: "挂机全部完成后自动关闭程序。",
         keywords: "关闭 完成 结束 自动 close",
@@ -1341,15 +1338,17 @@ export default function SettingsPage({
       },
       {
         id: "minimize-tray",
-        section: "启动与结束",
+        section: "结束行为",
         title: "结束后最小化到托盘",
-        desc: "挂机全部完成后最小化到系统托盘（点托盘图标恢复），而不是关闭程序；与「完成后自动关闭」同时开启时以后者为准。",
+        desc: "暂未实现：与 C 版 1.2.6 一样只有开关位，打开也不会生效。需要挂机结束后程序继续留着，就别开「完成后自动关闭」。",
         keywords: "托盘 最小化 结束 tray minimize",
         paths: ["MinimizeToTrayOnDone"],
+        badge: "暂未实现",
         render: (d, p) => (
           <Toggle
-            label="结束后最小化到托盘"
+            label="结束后最小化到托盘（暂未实现）"
             checked={d.MinimizeToTrayOnDone ?? false}
+            disabled
             onChange={(v) => p((c) => { c.MinimizeToTrayOnDone = v; })}
           />
         ),
@@ -1804,7 +1803,7 @@ export default function SettingsPage({
       // ---- 日志与预览 F15 ----
       {
         id: "file-log",
-        section: "日志与预览",
+        section: "日志",
         title: "文件日志",
         desc: "把运行日志写入 data/logs 文件。",
         keywords: "日志 文件 log",
@@ -1819,11 +1818,11 @@ export default function SettingsPage({
       },
       {
         id: "log-retention",
-        section: "日志与预览",
+        section: "日志",
         title: "日志保留",
-        desc: "最多保留的日志文件数与天数；文件日志级别低于该级别的不写入文件。",
-        keywords: "日志 保留 天数 文件数 级别 log",
-        paths: ["MaxLogFiles", "LogRetentionDays", "FileLogLevel"],
+        desc: "超出后自动删除最早的日志文件；文件日志级别低于所选级别的不写入文件。",
+        keywords: "日志 保留 天数 文件数 log",
+        paths: ["MaxLogFiles", "LogRetentionDays"],
         render: (d, p) => (
           <span className="flex flex-wrap items-center gap-2">
             <NumberField
@@ -1834,6 +1833,9 @@ export default function SettingsPage({
               suffix="个文件"
               onChange={(v) => p((c) => { c.MaxLogFiles = v; })}
             />
+            <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
+              超过
+            </span>
             <NumberField
               value={d.LogRetentionDays ?? 7}
               ariaLabel="日志保留天数"
@@ -1842,6 +1844,21 @@ export default function SettingsPage({
               suffix="天"
               onChange={(v) => p((c) => { c.LogRetentionDays = v; })}
             />
+            <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
+              自动清理
+            </span>
+          </span>
+        ),
+      },
+      {
+        id: "file-log-level",
+        section: "日志",
+        title: "文件日志级别",
+        desc: "低于该级别的日志只留在界面，不写文件。Debug 最详细，排查问题用。",
+        keywords: "日志 级别 debug info warn error level",
+        paths: ["FileLogLevel"],
+        render: (d, p) => (
+          <span className="flex flex-wrap items-center gap-2">
             <Select
               value={d.FileLogLevel ?? "Debug"}
               ariaLabel="文件日志级别"
@@ -1867,7 +1884,7 @@ export default function SettingsPage({
       },
       {
         id: "preview-interval",
-        section: "日志与预览",
+        section: "画面与性能",
         title: "预览刷新间隔",
         desc: "右侧实时画面的刷新间隔，50ms ≈ 20fps。",
         keywords: "预览 刷新 间隔 画面 preview",
@@ -1887,7 +1904,7 @@ export default function SettingsPage({
       },
       {
         id: "show-runtime-log",
-        section: "日志与预览",
+        section: "日志",
         title: "显示运行日志",
         desc: "界面上显示实时运行日志。",
         keywords: "日志 显示 运行 runtime",

@@ -3,6 +3,7 @@
 mod audio;
 mod bot_host;
 mod delta_patch;
+mod dwm_preview;
 mod elevation;
 mod fastgithub;
 mod file_log;
@@ -331,6 +332,9 @@ fn main() {
             bot_host::preview_start,
             bot_host::preview_stop,
             bot_host::preview_status,
+            dwm_preview::preview_dwm_sync,
+            dwm_preview::preview_dwm_detach,
+            dwm_preview::preview_dwm_status,
             bot_host::test_swap,
             bot_host::lan_start,
             bot_host::lan_stop,

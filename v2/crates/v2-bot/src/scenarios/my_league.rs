@@ -306,6 +306,13 @@ pub struct MyLeagueScenario {
     seq_screen: Option<MenuScreen>,
     /// 测试钩子：覆盖跳过倒计时（C# 下限 60s，单测用 0 立即触发）。
     skip_delay_override_secs: Option<u64>,
+    /// 连续认不出界面的轮数（C# `_unknownStreak`）：到阈值时把 OCR 原文打进日志，
+    /// 否则「识别不出来」只能靠猜。
+    unknown_streak: u32,
+    /// 上次输出「认不出界面」诊断的时刻（C# `_lastUnknownDumpAt`，120s 节流）。
+    unknown_logged_at: Option<Instant>,
+    /// 场景自定义日志行（经 `Scenario::take_pending_logs` 交给宿主入环）。
+    logs: Vec<String>,
 }
 
 /// 本次运行最多跳过几场普通比赛后自动停用该功能（C# `MaxSkipRetriesPerRun = 30`）。
@@ -370,6 +377,9 @@ impl MyLeagueScenario {
             stop_requested: false,
             seq_screen: None,
             skip_delay_override_secs: None,
+            unknown_streak: 0,
+            unknown_logged_at: None,
+            logs: Vec::new(),
         }
     }
 
@@ -997,6 +1007,58 @@ impl MyLeagueScenario {
         Some(BotAction::Back)
     }
 
+    /// 「认不出的界面」诊断（C# `_unknownStreak` / `_lastUnknownDumpAt` 同口径）。
+    ///
+    /// 用户报「我的联赛识别不出来」时，日志里只有一句「等了一拍」，看不到这帧到底
+    /// 读到了什么——OCR 认错一个字还是整页没读出来，处置完全不同。连续 6 轮（约 3 秒）
+    /// 认不出且画面有字，就把 OCR 原文按行拼进去（C# `OcrDigest`：320 字上限），
+    /// 每 120 秒最多一条，不刷屏。
+    fn track_unknown(&mut self, screen: MenuScreen, obs: &Observation) {
+        if screen != MenuScreen::Unknown || obs.words.is_empty() {
+            self.unknown_streak = 0;
+            return;
+        }
+        self.unknown_streak += 1;
+        if self.unknown_streak < 6 {
+            return;
+        }
+        let due = self
+            .unknown_logged_at
+            .is_none_or(|t: Instant| t.elapsed() >= std::time::Duration::from_secs(120));
+        if !due {
+            return;
+        }
+        self.unknown_logged_at = Some(Instant::now());
+        // 按画面位置（先 y 后 x）拼，读日志时能还原"这一帧从上到下写了什么"。
+        let mut words: Vec<&crate::Word> = obs.words.iter().collect();
+        words.sort_by(|a, b| {
+            let ay = a.y + a.h / 2.0;
+            let by = b.y + b.h / 2.0;
+            ay.partial_cmp(&by)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    let ax = a.x + a.w / 2.0;
+                    let bx = b.x + b.w / 2.0;
+                    ax.partial_cmp(&bx).unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
+        let parts: Vec<String> = words
+            .iter()
+            .map(|w| w.text.replace(' ', ""))
+            .filter(|t| !t.is_empty())
+            .collect();
+        let mut digest = parts.join(" | ");
+        if digest.chars().count() > 320 {
+            digest = digest.chars().take(320).collect();
+        }
+        self.logs.push(format!(
+            "[我的联赛] 认不出的界面（连续 {} 轮，OCR {} 词）：{}",
+            self.unknown_streak,
+            obs.words.len(),
+            digest
+        ));
+    }
+
     /// 进卡守卫：刚从比赛页按 A 进「我的联赛」，核验是否真进了本模块
     ///（C# `_enteredFromHub` 分支移植）。返回 `Some(action)` = 已接管本轮。
     fn handle_entered_from_hub(
@@ -1206,7 +1268,9 @@ impl Scenario for MyLeagueScenario {
 
     // G15②：巡逻控制器攒下的逐人日志行（消费一次，引擎读走交宿主）。
     fn take_pending_logs(&mut self) -> Vec<String> {
-        self.swap_controller.take_pending_logs()
+        let mut out = std::mem::take(&mut self.logs);
+        out.extend(self.swap_controller.take_pending_logs());
+        out
     }
 
     // G15②：巡逻检出的新增满级球员数（消费一次，引擎加到 maxed_count）。
@@ -1222,6 +1286,7 @@ impl Scenario for MyLeagueScenario {
 
     fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
         let screen = classify_menu(obs);
+        self.track_unknown(screen, obs);
         // G06：赛后活动任务页优先拦截（与 C# `RunOnce` 开头同位置）。
         if let Some(a) = self
             .pm

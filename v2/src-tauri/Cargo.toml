@@ -64,6 +64,8 @@ windows = { version = "0.62", features = [
   "Wdk_System_SystemServices",
   "Win32_Graphics_Dxgi",
   "Win32_Graphics_Dxgi_Common",
+  # 实时画面：DWM 缩略图零拷贝（对齐 C# DwmLivePreview）。
+  "Win32_Graphics_Dwm",
   "Win32_Media_Audio",
   "Win32_System_Com",
   "Win32_System_Registry",

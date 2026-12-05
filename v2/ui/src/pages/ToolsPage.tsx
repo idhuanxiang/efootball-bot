@@ -39,8 +39,6 @@ export type ToolItem =
 
 export type SettingsTab =
   | "anti"
-  | "postmatch"
-  | "pace"
   | "capture"
   | "pad"
   | "log";
@@ -188,17 +186,12 @@ const SETTINGS_TABS: {
 }[] = [
   {
     id: "anti",
-    name: "防检测",
-    onlySections: ["重要设定", "热键"],
-    excludeRowIds: ["post-match-activity"],
+    name: "重要设定",
+    // C# 1.2.6 的「重要设定」一页装四组：防检测保护 / 赛后活动任务 /
+    // 挂机节奏 / 全局热键。v2 之前拆成三个页签，同一件事要在三个页签之间
+    // 来回切，页签数也比原版多。
+    onlySections: ["重要设定", "赛后活动任务", "挂机节奏", "热键"],
   },
-  {
-    id: "postmatch",
-    name: "赛后活动任务",
-    onlySections: ["重要设定"],
-    onlyRowIds: ["post-match-activity"],
-  },
-  { id: "pace", name: "挂机节奏", onlyRowIds: ["idle-tap"] },
   {
     id: "capture",
     name: "画面与性能",
@@ -227,6 +220,7 @@ const SETTINGS_TABS: {
       "lan",
       "file-log",
       "log-retention",
+      "file-log-level",
       "show-runtime-log",
     ],
   },
@@ -255,25 +249,25 @@ const SETTINGS_CARD_META: Record<
         </>
       ),
     },
+    赛后活动任务: {
+      title: "赛后活动任务",
+      sub: "比赛结束后 / 开始前会出现的全屏活动地图（活动名与图标每周随服务器推送变化）",
+    },
+    挂机节奏: { sub: "比赛中挂机点按的间隔区间" },
     热键: {
       title: "全局热键",
       sub: "单热键：第一次暂停，第二次终止；游戏全屏时也能响应",
     },
   },
-  postmatch: {
-    重要设定: {
-      title: "赛后活动任务",
-      sub: "比赛结束后 / 开始前会出现的全屏活动地图（活动名与图标每周随服务器推送变化）",
-    },
-  },
-  pace: {
-    挂机节奏: { sub: "比赛中挂机点按的间隔区间" },
-  },
   capture: {},
   pad: {},
   log: {
-    启动与结束: { title: "结束行为" },
-    日志与预览: { title: "日志" },
+    结束行为: {
+      sub: "流程全部走完后程序做什么；与「完成后自动关闭」同时开启时以后者为准",
+    },
+    日志: {
+      sub: "所有改动自动保存。文件日志全量落盘，界面上的日志卡只做显示过滤",
+    },
   },
 };
 

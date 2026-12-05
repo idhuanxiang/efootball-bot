@@ -1,13 +1,15 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
   friendlyInvokeError,
+  previewDwmDetach,
+  previewDwmStatus,
+  previewDwmSync,
   previewFrame,
   previewStart,
   previewStatus,
   previewStop,
 } from "../api";
 import type { PreviewFrameDto, PreviewStatusDto } from "../api";
-import { enqueueFrame } from "../annotationQueue";
 import { openStandaloneWindow } from "../openWindow";
 import {
   AccentButton,
@@ -18,26 +20,35 @@ import {
 } from "./ui";
 
 /**
- * 实时预览面板（C1/G30 的前端）：接后端 `preview_frame`（帧环最新 1 帧）。
+ * 实时预览面板。
  *
- * 诚实边界（写进界面，不假装）：
- * - C# 的 DWM 预览是 GPU 零拷贝、刷新率帧率、CPU ≈ 0；WebView 里没有
- *   等价物，v2 只能做节流帧流：前端按间隔轮询取帧（下限 500ms，
- *   设置里的 PreviewIntervalMs 低于 500ms 时按 500ms 取，不骗帧率）。
- * - 无帧时命令返回 Err，面板不再只有一行“暂无预览帧”：按 `preview_status`
- *   分态显示——未开启 / 等待第一帧 / 捕获失败（附后端最近错误）/ 黑帧 /
- *   陈旧帧各有各的文案。
- * - 独占全屏下预览与悬浮窗都会被游戏盖住，C# 与 v2 同样受限；
- *   缓解办法是切无边框窗口化（网络页“全屏兼容”按钮）。
+ * 两条路，按 C# 1.2.6 的取舍：
+ *
+ * - **DWM 零拷贝缩略图（首选）**：`DwmRegisterThumbnail(本窗口 ← 游戏窗口)`，
+ *   之后每帧由 DWM 在合成阶段直接搬运，不抓帧、不编码、不走 IPC，帧率等于
+ *   显示器刷新率、CPU ≈ 0。后端 `dwm_preview.rs` 负责注册与摆位，前端只把
+ *   预览框的物理像素矩形报过去（每 300ms 同步一次，位置没变就不发 IPC）。
+ * - **帧流（兜底）**：DWM 不可用（找不到游戏窗口、DWM 拒绝注册、独占全屏、
+ *   游戏窗口没有合成表面）时退回帧环 PNG 轮询。这条路的帧率上限就是轮询
+ *   频率，观感明显比 DWM 卡，所以 DWM 一生效就停掉轮询，不白烧 IPC 与解码。
+ *
+ * 用户可强制切回帧流（存在 localStorage）：DWM 缩略图是硬边矩形、直接合成在
+ * 窗口表面之上，个别机器/显卡组合下可能被 WebView 内容遮住——那时框里只显示
+ * 一行「实时画面（DWM 零拷贝）」，一眼就能看出没出来，切一下即可。
  */
 const POLL_FLOOR_MS = 500;
+/** DWM 摆位同步周期：窗口拖动/右栏拖宽时跟手，又不至于每帧都发 IPC。 */
+const DWM_SYNC_MS = 300;
+const MODE_KEY = "preview.mode";
+
+type Mode = "dwm" | "frames";
 
 export const PreviewPanel = memo(function PreviewPanel({
   intervalMs,
   standalone = false,
   bare = false,
 }: {
-  /** 设置里的 PreviewIntervalMs（默认 50ms）；前端轮询下限 500ms。 */
+  /** 设置里的 PreviewIntervalMs（默认 50ms）；帧流轮询下限 500ms。 */
   intervalMs?: number;
   /** 独立预览窗口内渲染时隐藏“独立窗口”按钮。 */
   standalone?: boolean;
@@ -54,20 +65,28 @@ export const PreviewPanel = memo(function PreviewPanel({
   const [frame, setFrame] = useState<PreviewFrameDto | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [paused, setPaused] = useState(false);
-  const [grabMsg, setGrabMsg] = useState<string | null>(null);
   const [windowMsg, setWindowMsg] = useState<string | null>(null);
-  const [fetchedAt, setFetchedAt] = useState<string | null>(null);
-  // 独立预览状态（分态文案的依据）；只在字段变化时才 setState，
-  // 避免每 500ms 一个新对象逼面板重渲染。
+  // 独立预览状态（分态文案的依据）；只在字段变化时才 setState。
   const [status, setStatus] = useState<PreviewStatusDto | null>(null);
   const statusRef = useRef<PreviewStatusDto | null>(null);
-  // standalone 窗口自动开启失败时记下原因（面板如实显示）。
   const [autoStartError, setAutoStartError] = useState<string | null>(null);
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
-  // 上一帧的 at：帧环 500ms 才编码一帧，轮询多半取到同一帧。
   const lastAtRef = useRef<string | null>(null);
 
+  // 画面模式：DWM 优先；用户在面板上切过就记住。
+  const [mode, setMode] = useState<Mode>(() =>
+    typeof localStorage !== "undefined" && localStorage.getItem(MODE_KEY) === "frames"
+      ? "frames"
+      : "dwm",
+  );
+  const [dwmState, setDwmState] = useState<"probing" | "on" | "fail">("probing");
+  const [dwmMsg, setDwmMsg] = useState<string | null>(null);
+  const boxRef = useRef<HTMLDivElement | null>(null);
+
+  const useDwm = mode === "dwm" && dwmState === "on";
+
+  // ---- 帧流：DWM 生效时不轮询（省 IPC 与 base64 解码）；DWM 失败/未启用时照旧 ----
   const fetchFrame = useCallback(async () => {
     if (pausedRef.current) return;
     try {
@@ -85,17 +104,15 @@ export const PreviewPanel = memo(function PreviewPanel({
         setStatus(s);
       }
     } catch {
-      /* 状态读失败不挡取帧；面板沿用旧状态，取帧失败仍走 error 文案 */
+      /* 状态读失败不挡取帧 */
     }
     try {
       const f = await previewFrame();
-      // at 不变说明是同一帧，不换 state——否则每 500ms 一个新 base64
-      //（640×360 PNG，约 100–300KB）进 IPC + React 重渲染 + img
-      // 重新解码上屏；只有新帧才 setFrame / 更新取帧时间。
+      // at 不变说明是同一帧，不换 state——否则每次轮询一个新 base64
+      //（640×360 PNG，约 100–300KB）进 IPC + React 重渲染 + img 重新解码上屏。
       if (lastAtRef.current === f.at) return;
       lastAtRef.current = f.at;
       setFrame(f);
-      setFetchedAt(new Date().toLocaleTimeString());
       setError(null);
     } catch (err) {
       setError(friendlyInvokeError(err));
@@ -103,13 +120,83 @@ export const PreviewPanel = memo(function PreviewPanel({
   }, []);
 
   useEffect(() => {
+    if (useDwm) return;
     void fetchFrame();
     const t = window.setInterval(() => void fetchFrame(), effectiveInterval);
     return () => window.clearInterval(t);
-  }, [fetchFrame, effectiveInterval]);
+  }, [fetchFrame, effectiveInterval, useDwm]);
+
+  // ---- DWM 摆位同步：位置/尺寸变了才发 IPC；每秒自检一次源窗口是否还有表面 ----
+  useEffect(() => {
+    if (mode !== "dwm" || dwmState === "fail") return;
+    let cancelled = false;
+    let timer = 0;
+    let lastKey = "";
+    let lastCheck = 0;
+
+    const tick = async () => {
+      if (cancelled) return;
+      const el = boxRef.current;
+      if (el) {
+        const r = el.getBoundingClientRect();
+        if (r.width >= 8 && r.height >= 8) {
+          const dpr = window.devicePixelRatio || 1;
+          // 12px 圆角 + DWM 硬边矩形：内缩 2px 让四角落在背景色上（与 C# 同口径）。
+          const inset = 2;
+          const x = Math.round(r.left * dpr) + inset;
+          const y = Math.round(r.top * dpr) + inset;
+          const w = Math.round(r.width * dpr) - inset * 2;
+          const h = Math.round(r.height * dpr) - inset * 2;
+          const key = `${x},${y},${w},${h}`;
+          if (key !== lastKey || lastCheck === 0) {
+            lastKey = key;
+            try {
+              const msg = await previewDwmSync(x, y, w, h);
+              if (!cancelled) {
+                setDwmState("on");
+                setDwmMsg(msg);
+              }
+            } catch (err) {
+              if (!cancelled) {
+                setDwmState("fail");
+                setDwmMsg(friendlyInvokeError(err));
+              }
+              return;
+            }
+          }
+          const now = Date.now();
+          if (now - lastCheck > 1000) {
+            lastCheck = now;
+            try {
+              const ok = await previewDwmStatus();
+              if (!cancelled && !ok) {
+                setDwmState("fail");
+                setDwmMsg("游戏画面暂时无合成表面（最小化 / 独占全屏 / 停靠到屏幕外）");
+                return;
+              }
+            } catch {
+              /* 自检失败不切模式，下一拍再试 */
+            }
+          }
+        }
+      }
+      timer = window.setTimeout(() => void tick(), DWM_SYNC_MS);
+    };
+    void tick();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      void previewDwmDetach();
+    };
+    // dwmState 变化不重跑：失败由 catch 里的 return 终止，成功由 lastKey 保持。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, dwmState === "fail"]);
+
+  // 卸载（切页 / 关窗口）时务必注销，否则缩略图会浮在原位置挡住界面。
+  useEffect(() => () => void previewDwmDetach(), []);
 
   // standalone 窗口：打开即自动开独立预览（否则窗口里永远是“未开启”）；
-  // 本窗口启动的预览随窗口关闭而停（挂机页开关已开的则不动——那是主窗口的）。
+  // 本窗口启动的预览随窗口关闭而停（挂机页开关已开的则不动）。
   useEffect(() => {
     if (!standalone) return;
     let owned = false;
@@ -132,8 +219,6 @@ export const PreviewPanel = memo(function PreviewPanel({
     };
   }, [standalone]);
 
-  // 无帧时的分态文案（不要只有一行“暂无预览帧”）：捕获失败附后端最近
-  // 错误；未开启告诉用户去哪开；取帧中说明在等第一帧。
   const emptyText = !frame
     ? status?.error
       ? `预览捕获失败：${status.error}`
@@ -149,69 +234,101 @@ export const PreviewPanel = memo(function PreviewPanel({
     : null;
   const emptyDanger = Boolean(status?.error) || Boolean(autoStartError);
 
-  const onGrab = () => {
-    if (!frame) return;
-    enqueueFrame(frame, "预览面板手动抓帧");
-    // B3：主窗口的标注队列就挂在预览下方，提示字面为真；独立预览窗口
-    // 是另一个 webview、没有队列，帧只留在本窗口的内存队列里，诚实说明。
-    setGrabMsg(
-      standalone
-        ? "已抓帧入队（独立预览窗口无标注队列，帧只保留在本窗口）"
-        : "已抓帧入队，去下方标注队列确认",
-    );
-    window.setTimeout(() => setGrabMsg(null), 4000);
-  };
-
   const onOpenWindow = async () => {
     setWindowMsg(null);
     try {
       await openStandaloneWindow("preview-window", "预览", 720, 480);
     } catch (err) {
-      setWindowMsg(
-        err instanceof Error ? err.message : "打开独立窗口失败",
-      );
+      setWindowMsg(err instanceof Error ? err.message : "打开独立窗口失败");
     }
   };
+
+  const switchMode = (next: Mode) => {
+    setMode(next);
+    setDwmState(next === "dwm" ? "probing" : "fail");
+    lastAtRef.current = null;
+    try {
+      localStorage.setItem(MODE_KEY, next);
+    } catch {
+      /* 隐私模式下存不了，本次运行内仍生效 */
+    }
+    if (next === "frames") void previewDwmDetach();
+  };
+
+  // DWM 生效时框里只留一行占位：缩略图会盖在它上面。若哪台机器上 DWM 缩略图
+  // 被 WebView 内容遮住，这一行就是"没出来"的提示，用户切帧流即可。
+  const screen = (
+    <div
+      ref={boxRef}
+      className="relative flex w-full items-center justify-center overflow-hidden rounded-xl"
+      style={{
+        aspectRatio: "16 / 9",
+        background: "var(--side-left)",
+        border: "1px solid var(--border)",
+      }}
+    >
+      {dwmState === "on" ? (
+        <span className="text-xs" style={{ color: "var(--text-muted)" }}>
+          实时画面（DWM 零拷贝）
+        </span>
+      ) : frame ? (
+        <img
+          src={`data:image/png;base64,${frame.png_base64}`}
+          alt={`游戏预览帧 ${frame.at}`}
+          className="block h-full w-full object-contain"
+        />
+      ) : (
+        <p
+          className="p-6 text-center text-sm"
+          style={{ color: emptyDanger ? "var(--danger)" : "var(--text-muted)" }}
+        >
+          {emptyText}
+        </p>
+      )}
+    </div>
+  );
+
+  // 画面来源一行：C 版没有这么多控件，这里只留"哪一路 / 帧率"的实话。
+  const sourceLine = (
+    <p className="mt-1.5 flex flex-wrap items-center gap-x-2 text-xs" style={{ color: "var(--text-muted)" }}>
+      {dwmState === "on" ? (
+        <span style={{ color: "var(--text-secondary)" }}>
+          实时·DWM 零拷贝（帧率=显示器刷新率，CPU≈0）
+        </span>
+      ) : dwmState === "fail" ? (
+        <span style={{ color: "var(--warn)" }}>
+          帧流 {effectiveInterval}ms 一帧（DWM 不可用：{dwmMsg ?? "未知原因"}）
+        </span>
+      ) : (
+        <span>正在尝试 DWM 零拷贝…</span>
+      )}
+      {frame && dwmState !== "on" ? (
+        <span>
+          {frame.width}×{frame.height} · {frame.screen ?? "—"} · {frame.at}
+        </span>
+      ) : null}
+      <button
+        type="button"
+        className="underline-offset-2 hover:underline"
+        onClick={() => switchMode(mode === "dwm" ? "frames" : "dwm")}
+      >
+        {mode === "dwm" ? "改用帧流" : "改用 DWM"}
+      </button>
+    </p>
+  );
 
   if (bare) {
     return (
       <div>
-        <div
-          className="relative flex min-h-40 items-center justify-center overflow-hidden rounded-xl"
-          style={{ background: "var(--side-left)", border: "1px solid var(--border)" }}
-        >
-          {frame ? (
-            <img
-              src={`data:image/png;base64,${frame.png_base64}`}
-              alt={`游戏预览帧 ${frame.at}`}
-              className="block max-h-[46vh] w-full object-contain"
-            />
-          ) : (
-            <p
-              className="p-6 text-center text-sm"
-              style={{
-                color: emptyDanger ? "var(--danger)" : "var(--text-muted)",
-              }}
-            >
-              {emptyText}
-            </p>
-          )}
-          {frame ? (
-            <span
-              className="absolute bottom-2 left-2 rounded-full px-2 py-0.5 text-xs"
-              style={{ background: "rgba(0, 0, 0, 0.55)", color: "#fff" }}
-            >
-              当前画面：{frame.screen ?? "—"}
-            </span>
-          ) : null}
-        </div>
-        {frame?.black ? (
-          <p className="mt-2 text-sm" style={{ color: "var(--warn)" }}>
+        {screen}
+        {sourceLine}
+        {dwmState !== "on" && frame?.black ? (
+          <p className="mt-1 text-xs" style={{ color: "var(--warn)" }}>
             当前帧为黑帧（游戏最小化 / 停靠移出屏幕 / 画面未出都可能出黑帧）。
           </p>
         ) : null}
-        {status?.stale && frame ? (
-          <p className="mt-2 text-sm" style={{ color: "var(--warn)" }}>
+        {dwmState !== "on" && status?.stale && frame ? (
+          <p className="mt-1 text-xs" style={{ color: "var(--warn)" }}>
             预览帧已陈旧（超过 10 秒无新帧，捕获可能已断开）。
           </p>
         ) : null}
@@ -225,17 +342,14 @@ export const PreviewPanel = memo(function PreviewPanel({
         <div>
           <SectionTitle>实时预览</SectionTitle>
           <Muted>
-            {frame
-              ? `${frame.width}×${frame.height} · 帧时间 ${frame.at}${fetchedAt ? ` · 取到 ${fetchedAt}` : ""}`
+            {dwmState === "on"
+              ? "DWM 零拷贝缩略图（与任务栏悬停预览同一机制）"
               : "帧环最新 1 帧（节流轮询，非 DWM 零拷贝）"}
           </Muted>
         </div>
         <div className="flex flex-wrap gap-2">
           <GhostButton onClick={() => setPaused((v) => !v)}>
             {paused ? "继续轮询" : "暂停轮询"}
-          </GhostButton>
-          <GhostButton onClick={onGrab} disabled={!frame}>
-            抓帧入队
           </GhostButton>
           {!standalone ? (
             <GhostButton onClick={() => void onOpenWindow()}>
@@ -245,41 +359,16 @@ export const PreviewPanel = memo(function PreviewPanel({
         </div>
       </div>
 
-      <div
-        className="mt-3 flex min-h-40 items-center justify-center overflow-hidden rounded-xl"
-        style={{ background: "var(--side-left)", border: "1px solid var(--border)" }}
-      >
-        {frame ? (
-          <img
-            src={`data:image/png;base64,${frame.png_base64}`}
-            alt={`游戏预览帧 ${frame.at}`}
-            className="block max-h-[46vh] w-full object-contain"
-          />
-        ) : (
-          <p
-            className="p-6 text-center text-sm"
-            style={{
-              color: emptyDanger ? "var(--danger)" : "var(--text-muted)",
-            }}
-          >
-            {emptyText}
-          </p>
-        )}
-      </div>
-
-      {frame?.black ? (
+      <div className="mt-3">{screen}</div>
+      {sourceLine}
+      {dwmState !== "on" && frame?.black ? (
         <p className="mt-2 text-sm" style={{ color: "var(--warn)" }}>
           当前帧为黑帧（游戏最小化 / 停靠移出屏幕 / 画面未出都可能出黑帧）。
         </p>
       ) : null}
-      {status?.stale && frame ? (
+      {dwmState !== "on" && status?.stale && frame ? (
         <p className="mt-2 text-sm" style={{ color: "var(--warn)" }}>
           预览帧已陈旧（超过 10 秒无新帧，捕获可能已断开）。
-        </p>
-      ) : null}
-      {grabMsg ? (
-        <p className="mt-2 text-sm" style={{ color: "var(--text-secondary)" }}>
-          {grabMsg}
         </p>
       ) : null}
       {windowMsg ? (
@@ -288,13 +377,9 @@ export const PreviewPanel = memo(function PreviewPanel({
         </p>
       ) : null}
       <p className="mt-2 text-xs" style={{ color: "var(--text-muted)" }}>
-        轮询间隔 {effectiveInterval}ms
-        {intervalMs !== undefined && intervalMs < POLL_FLOOR_MS
-          ? `（设置里的 ${intervalMs}ms 是 C# DWM 档的间隔，前端帧流下限 500ms）`
-          : ""}
-        ；独占全屏下本预览与悬浮窗都会被游戏盖住（与 C# 同样受限），切无边框窗口化可缓解。
+        独占全屏下实时画面与悬浮窗都会被游戏盖住（与 C# 同样受限），切无边框窗口化可缓解。
       </p>
-      {!standalone ? (
+      {!standalone && dwmState !== "on" ? (
         <div className="mt-2">
           <AccentButton onClick={() => void fetchFrame()} disabled={paused}>
             立即取一帧

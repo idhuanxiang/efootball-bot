@@ -389,7 +389,7 @@ function Shell() {
         goTools("update", { updateTab: "auto" });
         break;
       case "挂机节奏":
-        goTools("settings", { settingsTab: "pace" });
+        goTools("settings", { settingsTab: "anti" });
         break;
       case "手柄":
         goTools("settings", { settingsTab: "pad" });

@@ -17,9 +17,12 @@ import {
 } from "../api";
 import type { AppConfig, BotModule, BotStatus, LogEntry } from "../api";
 import { useBotStatus } from "../botStatus";
+import { useBotEvents } from "../events";
 import {
   AccentButton,
   Card,
+  Checkbox,
+  Dropdown,
   GhostButton,
   Muted,
   PageContainer,
@@ -178,15 +181,48 @@ function levelColor(level: string): string {
   return "var(--text-primary)";
 }
 
-/** 右栏运行日志（原版格式：时间 [级别] 文案；2s 轮询，内容不变不换引用）。 */
+/**
+ * 右栏运行日志（对齐 C# 1.2.6 的 LogCard）。
+ *
+ * C 版的日志是 AppendLog 直接追加控件，v2 原来是 2s 轮询 get_logs(100)。
+ * 后端每条 push_log 都会 emit `bot-event`，轮询等于把实时的东西做成延迟两秒
+ * 的东西，长会话里还每次重传 100 条。这里改成：初次 get_logs 回填，之后吃
+ * 事件流；事件流没连上（非 Tauri / listen 失败）才退回 2s 轮询。
+ *
+ * 显示照 C 版：`HH:mm:ss [级别] 文案`、Debug 不显示、缓冲 300 条、过滤三档
+ * （全部 / 仅关键流程 / 仅报错提醒）、双击复制单行、上翻暂停跟随并给「回到最新」。
+ */
+type RailLogFilter = "All" | "Key" | "Warn";
+
+const RAIL_FILTERS: { id: RailLogFilter; name: string; hint: string }[] = [
+  { id: "All", name: "全部", hint: "全部日志" },
+  { id: "Key", name: "关键", hint: "仅关键流程（成功 / 提醒 / 报错）" },
+  { id: "Warn", name: "报错", hint: "仅报错与提醒" },
+];
+
+/** RFC3339 → HH:mm:ss（C 版日志行就是 `[HH:mm:ss]` 前缀，不显示日期）。 */
+function hms(ts: string): string {
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return ts;
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+function isLowLevel(level: string): boolean {
+  const lv = level.toLowerCase();
+  return lv === "debug" || lv === "trace";
+}
+
 function BotRailLog({ tall }: { tall?: boolean }) {
-  const [logs, setLogs] = useState<LogEntry[]>([]);
-  const [filter, setFilter] = useState<"All" | "Key" | "Warn">("All");
+  const { connected, events } = useBotEvents();
+  const [polled, setPolled] = useState<LogEntry[]>([]);
+  const [filter, setFilter] = useState<RailLogFilter>("All");
   const [query, setQuery] = useState("");
   const [onlyAbnormal, setOnlyAbnormal] = useState(false);
-  const [copyMsg, setCopyMsg] = useState<string | null>(null);
+  const [msg, setMsg] = useState<string | null>(null);
   const fpRef = useRef<string | null>(null);
-  const clearedKeysRef = useRef<Set<string>>(new Set());
+  const clearedMsRef = useRef(0);
+  const [clearedAt, setClearedAt] = useState(0);
   // 回到最新：用户往上翻后不再自动跟随，新日志到时记未读数并浮出按钮。
   const listRef = useRef<HTMLDivElement | null>(null);
   const atBottomRef = useRef(true);
@@ -196,37 +232,64 @@ function BotRailLog({ tall }: { tall?: boolean }) {
 
   const load = useCallback(async () => {
     try {
-      const entries = await getLogs(100);
+      const entries = await getLogs(300);
       const fp = entries
         .map((e) => `${e.ts}|${e.level}|${e.message}`)
         .join("\n");
       if (fpRef.current === fp) return;
       fpRef.current = fp;
-      setLogs(entries);
+      setPolled(entries);
     } catch {
       /* 右栏日志读不到时静默留空，不刷屏 */
     }
   }, []);
 
+  // 事件流连上就不再轮询：只有连不上（纯浏览器预览 / listen 失败）才退回 2s 轮询。
   useEffect(() => {
     void load();
+    if (connected) return;
     const t = window.setInterval(load, 2000);
     return () => window.clearInterval(t);
-  }, [load]);
+  }, [load, connected]);
+
+  // 事件流 + 回填合并去重（事件最新在前，回填也是最新在前）。
+  const merged = useMemo(() => {
+    if (events.length === 0) return polled;
+    const seen = new Set<string>();
+    const out: LogEntry[] = [];
+    for (const e of events) {
+      const k = `${e.ts}|${e.level}|${e.message}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push(e as LogEntry);
+    }
+    for (const e of polled) {
+      const k = `${e.ts}|${e.level}|${e.message}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push(e);
+    }
+    return out.slice(0, 300);
+  }, [events, polled]);
 
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return logs.filter((e) => {
-      if (clearedKeysRef.current.has(`${e.ts}|${e.level}|${e.message}`))
-        return false;
+    return merged.filter((e) => {
+      // C 版：Debug 只在文件日志里，界面默认不显示。
+      if (isLowLevel(e.level)) return false;
+      if (clearedMsRef.current > 0) {
+        const t = Date.parse(e.ts);
+        if (Number.isFinite(t) && t <= clearedMsRef.current) return false;
+      }
       if (onlyAbnormal && levelRank(e.level) < 3) return false;
-      if (filter === "Key" && levelRank(e.level) < 2) return false;
+      if (filter === "Key" && !(levelRank(e.level) >= 3 || e.level === "success"))
+        return false;
       if (filter === "Warn" && levelRank(e.level) < 3) return false;
       if (q && !`${e.ts} ${e.level} ${e.message}`.toLowerCase().includes(q))
         return false;
       return true;
     });
-  }, [logs, filter, query, onlyAbnormal]);
+  }, [merged, filter, query, onlyAbnormal, clearedAt]);
 
   const scrollToLatest = useCallback(() => {
     const el = listRef.current;
@@ -257,52 +320,54 @@ function BotRailLog({ tall }: { tall?: boolean }) {
     prevVisibleRef.current = visible.length;
   }, [visible.length]);
 
-  const onCopy = () => {
-    const text = visible
-      .map((e) => `${e.ts} [${e.level}] ${e.message}`)
-      .join("\n");
+  const copyText = (text: string, ok: string) => {
     if (!text) {
-      setCopyMsg("暂无可见日志可复制");
+      setMsg("暂无可见日志可复制");
       return;
     }
     void navigator.clipboard
       .writeText(text)
-      .then(() => setCopyMsg(`已复制 ${visible.length} 行可见日志`))
-      .catch(() => setCopyMsg("复制失败：浏览器未授予剪贴板权限"));
+      .then(() => setMsg(ok))
+      .catch(() => setMsg("复制失败：未授予剪贴板权限"));
+    window.setTimeout(() => setMsg(null), 3000);
   };
 
-  const onClear = () => {
-    clearedKeysRef.current = new Set(
-      logs.map((e) => `${e.ts}|${e.level}|${e.message}`),
+  const onCopy = () =>
+    copyText(
+      visible.map((e) => `${hms(e.ts)} [${e.level}] ${e.message}`).join("\n"),
+      `已复制 ${visible.length} 行可见日志`,
     );
-    setCopyMsg("已清空界面缓冲（文件未动）");
-    setLogs((prev) => [...prev]);
+
+  const onClear = () => {
+    const now = Date.now();
+    clearedMsRef.current = now;
+    setClearedAt(now);
+    setMsg("已清空界面缓冲（文件未动）");
+    window.setTimeout(() => setMsg(null), 3000);
   };
 
   return (
     <div>
       <div className="flex flex-wrap items-center gap-2">
-        <select
+        {/* 过滤档：C# 1.2.6 右栏这里是 104px 的 ComboBox，用自绘下拉还原
+            （原生 select 展开是系统白底菜单，和深色外壳不是一套）。 */}
+        <Dropdown
           value={filter}
-          aria-label="日志级别过滤"
-          onChange={(e) =>
-            setFilter(e.target.value as "All" | "Key" | "Warn")
-          }
-          className="rounded-lg px-2 py-1.5 text-sm outline-none"
-          style={{
-            background: "var(--side-left)",
-            color: "var(--text-primary)",
-            border: "1px solid var(--border)",
-          }}
-        >
-          <option value="All">全部</option>
-          <option value="Key">关键</option>
-          <option value="Warn">警告</option>
-        </select>
-        <GhostButton onClick={onCopy}>复制</GhostButton>
-        <GhostButton onClick={onClear}>清空</GhostButton>
+          options={RAIL_FILTERS.map((f) => ({
+            value: f.id,
+            label: f.name,
+            hint: f.hint,
+          }))}
+          onChange={setFilter}
+          ariaLabel="日志级别过滤"
+          width={104}
+        />
+        <span className="ml-auto flex items-center gap-1.5">
+          <GhostButton onClick={onCopy}>复制</GhostButton>
+          <GhostButton onClick={onClear}>清空</GhostButton>
+        </span>
       </div>
-      <div className="mt-2 flex flex-wrap items-center gap-2">
+      <div className="mt-2 flex items-center gap-2">
         <input
           value={query}
           onChange={(e) => setQuery(e.target.value)}
@@ -311,15 +376,15 @@ function BotRailLog({ tall }: { tall?: boolean }) {
           }}
           placeholder="筛选日志…"
           aria-label="筛选日志"
-          className="min-w-0 flex-1 rounded-lg px-3 py-1.5 text-sm outline-none"
+          className="min-w-0 flex-1 rounded-lg px-3 py-1.5 text-xs outline-none"
           style={{
             background: "var(--side-left)",
             color: "var(--text-primary)",
             border: "1px solid var(--border)",
           }}
         />
-        <label className="flex cursor-pointer items-center gap-1.5 text-xs">
-          <Toggle
+        <label className="flex shrink-0 cursor-pointer items-center gap-1.5 text-xs">
+          <Checkbox
             label="只看异常"
             checked={onlyAbnormal}
             onChange={setOnlyAbnormal}
@@ -331,31 +396,35 @@ function BotRailLog({ tall }: { tall?: boolean }) {
         <div
           ref={listRef}
           onScroll={onScroll}
-          className={`overflow-y-auto rounded-xl p-3 font-mono text-[13px] leading-6 ${tall ? "max-h-[62vh]" : "max-h-[38vh]"}`}
+          className={`overflow-y-auto overflow-x-hidden rounded-xl px-1 py-1 font-mono text-[11.5px] ${tall ? "max-h-[62vh]" : "max-h-[38vh]"}`}
           style={{
             background: "var(--side-left)",
             border: "1px solid var(--border)",
           }}
         >
           {visible.length === 0 ? (
-            <p style={{ color: "var(--text-muted)" }}>暂无日志</p>
+            <p
+              className="px-3 py-6 text-center leading-5"
+              style={{ color: "var(--text-muted)", fontFamily: "inherit" }}
+            >
+              开始挂机后，这里会显示识屏与操作记录
+              <br />
+              上翻可暂停跟随，右下角按钮回到最新
+            </p>
           ) : (
             visible.map((e, i) => (
               <div
                 key={`${e.ts}|${e.level}|${e.message}#${i}`}
-                className="whitespace-pre-wrap break-words"
+                className="cursor-default whitespace-pre-wrap break-words rounded px-1.5 py-[3px] leading-[18px] hover:brightness-125"
                 title="双击复制这一行"
-                onDoubleClick={() => {
-                  const text = `${e.ts} [${e.level}] ${e.message}`;
-                  void navigator.clipboard
-                    .writeText(text)
-                    .then(() => setCopyMsg("已复制该行日志"))
-                    .catch(() =>
-                      setCopyMsg("复制失败：浏览器未授予剪贴板权限"),
-                    );
-                }}
+                onDoubleClick={() =>
+                  copyText(
+                    `${hms(e.ts)} [${e.level}] ${e.message}`,
+                    "已复制该行日志",
+                  )
+                }
               >
-                <span style={{ color: "var(--text-muted)" }}>{e.ts}</span>{" "}
+                <span style={{ color: "var(--text-muted)" }}>{hms(e.ts)}</span>{" "}
                 <span style={{ color: levelColor(e.level) }}>[{e.level}]</span>{" "}
                 <span>{e.message}</span>
               </div>
@@ -366,20 +435,20 @@ function BotRailLog({ tall }: { tall?: boolean }) {
           <button
             type="button"
             onClick={scrollToLatest}
-            className="absolute bottom-2 right-2 rounded-full px-3 py-1 text-xs font-medium"
+            className="absolute bottom-2 right-2 rounded-full px-2.5 py-1 text-[11px] font-medium"
             style={{
               background: "var(--accent)",
               color: "var(--on-accent)",
               border: "1px solid var(--border)",
             }}
           >
-            ↓ 回到最新{unread > 0 ? `（${unread} 条新日志）` : ""}
+            ↓ 回到最新{unread > 0 ? `（${unread} 条）` : ""}
           </button>
         ) : null}
       </div>
-      {copyMsg ? (
-        <p className="mt-2 text-xs" style={{ color: "var(--text-secondary)" }}>
-          {copyMsg}
+      {msg ? (
+        <p className="mt-2 text-[11px]" style={{ color: "var(--text-secondary)" }}>
+          {msg}
         </p>
       ) : null}
     </div>
@@ -1338,7 +1407,15 @@ export default function BotPage({
               {railTab === "all" || railTab === "log" ? (
                 <div>
                   <div className="mb-2 text-sm font-semibold">运行日志</div>
-                  <BotRailLog tall={railTab === "log"} />
+                  {/* 设置 → 挂机与日志 → 显示运行日志（C 版同名开关）。
+                      以前这个开关只存进配置、没有任何地方读，等于假开关。 */}
+                  {(config?.ShowRuntimeLog ?? true) ? (
+                    <BotRailLog tall={railTab === "log"} />
+                  ) : (
+                    <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+                      运行日志已在设置里关闭（设置 → 挂机与日志 → 显示运行日志）。文件日志照常写入。
+                    </p>
+                  )}
                 </div>
               ) : null}
             </div>

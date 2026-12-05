@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import { motion } from "framer-motion";
 import { useMotion } from "../motion";
@@ -208,10 +208,13 @@ export function Toggle({
   checked,
   onChange,
   label,
+  disabled = false,
 }: {
   checked: boolean;
   onChange: (next: boolean) => void;
   label: string;
+  /** 置灰：用于「有开关位但功能没接线」的项（如结束后最小化到托盘）。 */
+  disabled?: boolean;
 }) {
   return (
     <button
@@ -219,11 +222,16 @@ export function Toggle({
       role="switch"
       aria-checked={checked}
       aria-label={label}
-      onClick={() => onChange(!checked)}
+      disabled={disabled}
+      onClick={() => {
+        if (!disabled) onChange(!checked);
+      }}
       className="relative h-6 w-11 shrink-0 rounded-full transition-colors"
       style={{
         background: checked ? "var(--toggle)" : "var(--side-left)",
         border: "1px solid var(--border)",
+        opacity: disabled ? 0.45 : 1,
+        cursor: disabled ? "not-allowed" : "pointer",
       }}
     >
       <span
@@ -412,6 +420,106 @@ export function SettingRow({
       <div className="flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2">
         {children}
       </div>
+    </div>
+  );
+}
+
+/**
+ * 自绘下拉（对齐 C# 1.2.6 的 ComboBox 外观：左侧当前项、右侧 chevron、深色弹出层）。
+ *
+ * 不用原生 `<select>`：它在 WebView 里的展开列表由系统绘制，深色主题下会闪出一块
+ * 白底系统菜单——与外壳不是一套。这个组件只做单选、无搜索，点击外部/Esc 关闭。
+ */
+export function Dropdown<T extends string>({
+  value,
+  options,
+  onChange,
+  ariaLabel,
+  width = 104,
+}: {
+  value: T;
+  options: { value: T; label: string; hint?: string }[];
+  onChange: (v: T) => void;
+  ariaLabel: string;
+  /** 触发按钮宽度（C# 版这一处是 104）。 */
+  width?: number;
+}) {
+  const [open, setOpen] = useState(false);
+  const boxRef = useRef<HTMLDivElement | null>(null);
+  const current = options.find((o) => o.value === value)?.label ?? "";
+
+  useEffect(() => {
+    if (!open) return;
+    const onDoc = (e: MouseEvent) => {
+      if (boxRef.current && !boxRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", onDoc);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDoc);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  return (
+    <div ref={boxRef} className="relative shrink-0" style={{ width }}>
+      <button
+        type="button"
+        aria-label={ariaLabel}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center justify-between gap-1 rounded-lg px-2.5 py-1 text-xs outline-none"
+        style={{
+          background: "var(--side-left)",
+          color: "var(--text-primary)",
+          border: "1px solid var(--border)",
+        }}
+      >
+        <span className="truncate">{current}</span>
+        <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true" style={{ flexShrink: 0 }}>
+          <path d="M1 3.2 L5 7 L9 3.2" fill="none" stroke="var(--text-secondary)" strokeWidth="1.4" />
+        </svg>
+      </button>
+      {open ? (
+        <div
+          role="listbox"
+          aria-label={ariaLabel}
+          className="absolute left-0 z-30 mt-1 w-full overflow-hidden rounded-lg py-1"
+          style={{
+            background: "var(--card, var(--side-left))",
+            border: "1px solid var(--border)",
+            boxShadow: "0 8px 24px rgba(0,0,0,0.35)",
+          }}
+        >
+          {options.map((o) => {
+            const active = o.value === value;
+            return (
+              <button
+                key={o.value}
+                type="button"
+                role="option"
+                aria-selected={active}
+                title={o.hint}
+                onClick={() => {
+                  onChange(o.value);
+                  setOpen(false);
+                }}
+                className="block w-full px-2.5 py-1.5 text-left text-xs outline-none hover:brightness-125"
+                style={{
+                  color: active ? "var(--accent)" : "var(--text-primary)",
+                  background: active ? "var(--side-left)" : "transparent",
+                }}
+              >
+                {o.label}
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
     </div>
   );
 }
