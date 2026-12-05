@@ -754,6 +754,9 @@ public static class FastGithubKernel
     {
         lock (HostsFileLock)
         {
+            // 先写同目录临时文件再原子替换：hosts 被写到一半（断电/进程被杀/杀软拦截）
+            // 会留下半截内容，整机 DNS 都可能异常；替换失败时原文件保持不变。
+            string temp = HostsPath + ".fastgithub.tmp";
             try
             {
                 string backup = HostsPath + ".fastgithub.bak";
@@ -761,10 +764,18 @@ public static class FastGithubKernel
                 {
                     try { File.Copy(HostsPath, backup, false); } catch { }
                 }
-                File.WriteAllText(HostsPath, text, new UTF8Encoding(false));
+                File.WriteAllText(temp, text, new UTF8Encoding(false));
+                if (File.Exists(HostsPath))
+                    File.Replace(temp, HostsPath, null);
+                else
+                    File.Move(temp, HostsPath);
                 return true;
             }
-            catch { return false; }
+            catch
+            {
+                try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+                return false;
+            }
         }
     }
 

@@ -363,16 +363,21 @@ public static class UpdateApplier
 
     private static string? FindExtractedExe(string extractDir)
     {
-        var exe = Directory.GetFiles(extractDir, "*.exe", SearchOption.TopDirectoryOnly).FirstOrDefault();
-        if (exe is null)
+        // 优先认「当前进程同名」与固定主程序名：zip 里可能夹带 vc_redist、驱动安装器
+        // 等其它 exe，取「第一个 exe」会把它们换到主程序路径上，更新后一启动就报错。
+        string currentName = Path.GetFileName(Environment.ProcessPath) ?? "";
+        static string? Pick(string dir, string currentName)
         {
-            foreach (var sub in Directory.GetDirectories(extractDir))
-            {
-                exe = Directory.GetFiles(sub, "*.exe", SearchOption.TopDirectoryOnly).FirstOrDefault();
-                if (exe is not null) break;
-            }
+            var exes = Directory.GetFiles(dir, "*.exe", SearchOption.TopDirectoryOnly);
+            return exes.FirstOrDefault(f => currentName.Length > 0 &&
+                                            string.Equals(Path.GetFileName(f), currentName, StringComparison.OrdinalIgnoreCase))
+                ?? exes.FirstOrDefault(f => string.Equals(Path.GetFileName(f), "EfootballBot.exe", StringComparison.OrdinalIgnoreCase))
+                ?? exes.FirstOrDefault();
         }
-        return exe;
+
+        return Pick(extractDir, currentName)
+            ?? Directory.GetDirectories(extractDir).Select(d => Pick(d, currentName))
+                .FirstOrDefault(p => p is not null);
     }
 
     private static string HostOf(string? url)
