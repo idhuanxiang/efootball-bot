@@ -1004,6 +1004,10 @@ public partial class MainWindow
                 File.Copy(src, dst, overwrite: true);
             }
 
+            // 记录投放时间：BotEngine 用它判断“游戏是不是在投放前就启动了”。
+            // File.Copy 会保留源文件的写入时间（构建时间），必须改成当前时间才有意义。
+            try { File.SetLastWriteTimeUtc(dst, DateTime.UtcNow); } catch { }
+
             // 同时投放 1_4：SDL2 / 中间件是动态 LoadLibrary("XInput1_4.dll")，
             // 只有 1_3 只能覆盖游戏自身的静态导入。
             string? src14 = PadProxyAssets.ResolveSource(PadProxyAssets.Dll14);
@@ -1025,6 +1029,7 @@ public partial class MainWindow
                     }
                     File.Copy(src14, dst14, overwrite: true);
                 }
+                try { File.SetLastWriteTimeUtc(dst14, DateTime.UtcNow); } catch { }
             }
 
             string ini = string.Join(Environment.NewLine, new[]

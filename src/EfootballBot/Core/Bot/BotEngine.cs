@@ -1206,16 +1206,21 @@ public sealed class BotEngine : IDisposable
             if (Pad360 is ProxyPad proxy)
             {
                 // 代理模式：系统槽位无关紧要，真实手柄可以照常插着；只验证"游戏真的读到了"。
-                LogInternal("进程内代理已接管：按键只在游戏进程内生效，系统 XInput 与前台其他应用不受影响",
-                    LogLevel.Success);
+                // 游戏进程比代理 DLL 更早启动时，这个进程不会加载新代理，等待探测没有意义；
+                // 先确认模块是否已加载，没加载就直接提示重启，不再白等 15 秒。
+                bool restartRequired = await Task.Run(() =>
+                    !IsProxyModuleLoaded(_window.ProcessId) && ProxyDeployedAfterGameStart(_window.ProcessId));
+                if (!restartRequired)
+                    LogInternal("代理已连接，等待游戏确认读取输入（最长 15 秒）…", LogLevel.Info);
                 // 探测是同步轮询（最长 15s），放到线程池，避免开始挂机时卡住 UI 线程。
-                bool proxyReady = await Task.Run(() => proxy.WaitForProxy(ProxyPad.DefaultProbeTimeoutMs));
+                bool proxyReady = !restartRequired
+                    && await Task.Run(() => proxy.WaitForProxy(ProxyPad.DefaultProbeTimeoutMs));
                 if (!proxyReady)
                 {
                     // 游戏刚启动/还在启动画面时，代理 DLL 往往已经加载，但游戏尚未调用
                     // XInputGetState，proxySeenMs 不会更新。先确认模块是否真的加载，
                     // 已加载就继续运行并等待首次输入，避免误报“无法接管手柄”。
-                    if (await Task.Run(() => IsProxyModuleLoaded(_window.ProcessId)))
+                    if (!restartRequired && await Task.Run(() => IsProxyModuleLoaded(_window.ProcessId)))
                     {
                         LogInternal("[手柄代理] 代理 DLL 已加载，但游戏尚未开始轮询手柄；" +
                             "继续挂机，等待游戏首次读取输入", LogLevel.Warn);
@@ -1229,22 +1234,34 @@ public sealed class BotEngine : IDisposable
                         try { binDir = GameSettingsLocator.LocateGameBinDir(); } catch { }
                         string where = binDir ?? "（未能定位游戏的 Binaries\\Win64 目录）";
                         bool hasDll = GameSettingsLocator.HasProxyDll(binDir);
-                        LogInternal($"[手柄代理] 探测未就绪，目录={where}，已存在DLL={hasDll}", LogLevel.Warn);
-                        string fail = hasDll
-                            ? "游戏尚未加载手柄代理（xinput1_3.dll）。\n\n" +
-                              "游戏目录中已有代理文件，但当前游戏进程未读取它（通常是因为游戏运行中才投放/更新了代理，或代理文件已过期）。\n\n" +
-                              "点击下方「投放代理」将尝试自动重新投放并检测是否就绪；检测通过后完全退出并重启游戏，再点「开始挂机」即可。\n\n" +
+                        if (restartRequired)
+                            LogInternal("[手柄代理] 游戏启动早于代理投放，需重启游戏后再试", LogLevel.Warn);
+                        else
+                            LogInternal($"[手柄代理] 探测未就绪，目录={where}，已存在DLL={hasDll}", LogLevel.Warn);
+                        string fail = restartRequired
+                            ? "游戏是在代理投放之前启动的，当前进程不会加载新的手柄代理。\n\n" +
+                              "请完全退出游戏（任务管理器确认 eFootball.exe 已结束），重新启动游戏后再点「开始挂机」即可。\n\n" +
                               "（如需改用传统虚拟手柄，可到 设置 → 手柄与输入 切换为 ViGEmBus）"
-                            : "游戏目录缺少手柄代理（xinput1_3.dll）。\n\n" +
-                              "当前为「进程内代理」模式，需先将代理文件投放到游戏目录，游戏才能接收挂机按键。\n\n" +
-                              "点击下方「投放代理」将尝试自动写入游戏目录并检测是否就绪；检测通过后完全退出并重启游戏，再点「开始挂机」即可。\n\n" +
-                              "（如需改用传统虚拟手柄，可到 设置 → 手柄与输入 切换为 ViGEmBus）";
+                            : hasDll
+                                ? "游戏尚未加载手柄代理（xinput1_3.dll）。\n\n" +
+                                  "游戏目录中已有代理文件，但当前游戏进程未读取它（通常是因为游戏运行中才投放/更新了代理，或代理文件已过期）。\n\n" +
+                                  "点击下方「投放代理」将尝试自动重新投放并检测是否就绪；检测通过后完全退出并重启游戏，再点「开始挂机」即可。\n\n" +
+                                  "（如需改用传统虚拟手柄，可到 设置 → 手柄与输入 切换为 ViGEmBus）"
+                                : "游戏目录缺少手柄代理（xinput1_3.dll）。\n\n" +
+                                  "当前为「进程内代理」模式，需先将代理文件投放到游戏目录，游戏才能接收挂机按键。\n\n" +
+                                  "点击下方「投放代理」将尝试自动写入游戏目录并检测是否就绪；检测通过后完全退出并重启游戏，再点「开始挂机」即可。\n\n" +
+                                  "（如需改用传统虚拟手柄，可到 设置 → 手柄与输入 切换为 ViGEmBus）";
                         LogInternal(fail.Replace("\n\n", " ").Replace("\n", " "), LogLevel.Error);
                         Stats.LastError = fail.Replace("\n\n", " ").Replace("\n", " ");
                         EmitStats();
                         try { Pad360.Dispose(); } catch { }
                         throw new PadTakeoverBlockedException(PadTakeoverBlockedException.Code + " " + fail);
                     }
+                }
+                else
+                {
+                    LogInternal("代理已接管 XInput 玩家 1：游戏已在读取挂机按键（进程内生效）",
+                        LogLevel.Success);
                 }
             }
             else if (Pad360 is DryRunPad { Kind: PadBackendKind.XInputProxy })
@@ -1691,6 +1708,35 @@ public sealed class BotEngine : IDisposable
         }
         catch { /* 游戏提权/权限不足时读不到模块列表，退回原有报错路径 */ }
         return false;
+    }
+
+    /// <summary>
+    /// 代理 DLL 的写入时间是否晚于游戏进程启动时间（= 代理是在游戏启动后才投放/更新的）。
+    /// 这种进程不会加载新代理，等待探测没有意义；只在模块确实未加载时用它做快速失败。
+    /// </summary>
+    private static bool ProxyDeployedAfterGameStart(int pid)
+    {
+        try
+        {
+            using var p = global::System.Diagnostics.Process.GetProcessById(pid);
+            DateTime started = p.StartTime;
+            string? gameDir = null;
+            try { gameDir = Path.GetDirectoryName(p.MainModule?.FileName); } catch { }
+            gameDir ??= GameSettingsLocator.LocateGameBinDir();
+            if (string.IsNullOrWhiteSpace(gameDir)) return false;
+
+            DateTime? written = null;
+            foreach (string name in new[] { "xinput1_3.dll", "xinput1_4.dll" })
+            {
+                string file = Path.Combine(gameDir, name);
+                if (!File.Exists(file)) continue;
+                DateTime t = File.GetLastWriteTime(file);
+                if (written is null || t > written) written = t;
+            }
+            // 留 1 秒余量：文件时间与进程启动时间在同一秒内时无法比较先后
+            return written is DateTime w && w > started.AddSeconds(1);
+        }
+        catch { return false; }
     }
 
     /// <summary>
