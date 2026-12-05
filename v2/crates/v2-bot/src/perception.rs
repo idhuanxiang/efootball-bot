@@ -8,10 +8,63 @@
 
 pub use v2_vision::{Detect, Word};
 
+use std::cmp::Ordering;
 use std::sync::OnceLock;
 
 use crate::popup_brain::PopupButton;
 use crate::probes::ScreenProbes;
+
+/// 词块按阅读顺序聚成排版行（C# `OcrResult.GetGroupedLines` 同口径）。
+///
+/// C# `BuildJoinedText` 拼接前先做行聚类，注释写明原因：「避免同一行某字 Y 微抖 1px
+/// 就被全局 Y 排序打乱词序」。v2 原来 `joined_text`/`compact_joined` 用纯
+/// `sort_by(y).then(x)` 全局排序，同行字 Y 微抖时会被邻行的字插进中间，
+/// 「前往比赛」被拼成「前往比活赛动」导致 `ContainsJoined` 漏匹配。
+/// 现与 `text_lines`、C# 共用这一份聚类：先按 (y,x) 排序，逐词并入
+/// `|行平均中心y - 词中心y| < max(词高,行平均高)*0.7` 的首个组，再按行心 y 排序、
+/// 行内按 x 排序。返回的每行已按阅读顺序，调用方只需拼接。
+#[must_use]
+pub fn grouped_lines(words: &[Word]) -> Vec<Vec<&Word>> {
+    let mut sorted: Vec<&Word> = words.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.y.partial_cmp(&b.y)
+            .unwrap_or(Ordering::Equal)
+            .then(a.x.partial_cmp(&b.x).unwrap_or(Ordering::Equal))
+    });
+    // 每组：(词, 中心y之和, 高之和)。
+    let mut groups: Vec<(Vec<&Word>, f32, f32)> = Vec::new();
+    for w in sorted {
+        let cy = w.y + w.h / 2.0;
+        let mut hit: Option<usize> = None;
+        for (i, g) in groups.iter().enumerate() {
+            let n = g.0.len() as f32;
+            let avg_y = g.1 / n;
+            let avg_h = g.2 / n;
+            if (avg_y - cy).abs() < w.h.max(avg_h) * 0.7 {
+                hit = Some(i);
+                break;
+            }
+        }
+        match hit {
+            Some(i) => {
+                groups[i].0.push(w);
+                groups[i].1 += cy;
+                groups[i].2 += w.h;
+            }
+            None => groups.push((vec![w], cy, w.h)),
+        }
+    }
+    let mut lines: Vec<(Vec<&Word>, f32)> = groups
+        .into_iter()
+        .map(|(mut ws, sum_cy, _)| {
+            ws.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(Ordering::Equal));
+            let avg_cy = sum_cy / ws.len() as f32;
+            (ws, avg_cy)
+        })
+        .collect();
+    lines.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
+    lines.into_iter().map(|(ws, _)| ws).collect()
+}
 
 /// 一帧的感知结果。
 #[derive(Debug, Clone, Default)]
@@ -47,20 +100,20 @@ pub struct Observation {
 }
 
 impl Observation {
-    /// 所有 OCR 词按阅读顺序（先 y 后 x）拼成的整串文本。
+    /// 所有 OCR 词按阅读顺序（先聚类成行、行内按 x）拼成的整串文本。
     ///
-    /// 对应 C# `OcrResult.JoinedText`：`ContainsJoined` 就是在这串上做子串匹配。
+    /// 对应 C# `OcrResult.JoinedText`（`BuildJoinedText` 先 `GetGroupedLines` 再拼）：
+    /// `ContainsJoined` 就是在这串上做子串匹配。注意这里的行聚类与
+    /// `match_brain::compact_joined` / `text_lines` 共用 `grouped_lines`，三处行切分一致。
     #[must_use]
     pub fn joined_text(&self) -> String {
-        let mut words: Vec<&Word> = self.words.iter().collect();
-        words.sort_by(|a, b| {
-            a.y.partial_cmp(&b.y)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
-        });
+        // C# `BuildJoinedText`：先按行聚类，行内按 x 拼；不要纯 y 全局排序，
+        // 否则同行字 Y 微抖会被邻行字插队（见 `grouped_lines` 注释）。
         let mut out = String::new();
-        for w in words {
-            out.push_str(&w.text);
+        for line in grouped_lines(&self.words) {
+            for w in line {
+                out.push_str(&w.text);
+            }
         }
         out
     }
@@ -144,6 +197,26 @@ mod tests {
         assert!(obs.contains_any(&["集锦", "比赛回放"]));
         assert!(!obs.contains_joined("全场最佳"));
         assert_eq!(obs.word_count(), 2);
+    }
+
+    /// C# `BuildJoinedText` 行聚类的核心目的：同一行的字 Y 有抖动时，
+    /// 行内按 x 还原词序，不能被全局 y 排序打乱。全局排序会把「前往比赛」
+    /// 拼成「赛前往比活动」（「赛」的 y 恰好最小而被排到最前）。
+    #[test]
+    fn joined_text_groups_rows_when_y_jitters() {
+        let obs = Observation {
+            words: vec![
+                word("前往", 0.10, 0.5000),
+                word("比", 0.24, 0.5020),  // 同一行，y 微抖 +0.002
+                word("赛", 0.30, 0.4980),  // 同一行，y 微抖 -0.002
+                word("活动", 0.10, 0.5600), // 下一行，y 明显更大
+            ],
+            ..Default::default()
+        };
+        // 行聚类后应为「前往比赛」+「活动」，不是 y 排序的「赛前往比活动」。
+        assert_eq!(obs.joined_text(), "前往比赛活动");
+        assert!(obs.contains_joined("前往比赛"));
+        assert!(obs.contains_joined("活动"));
     }
 
     /// O1 回归：重复匹配结果稳定（归一串每帧只算一次，缓存不改变语义）；

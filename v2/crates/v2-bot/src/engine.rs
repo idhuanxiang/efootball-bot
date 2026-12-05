@@ -1635,7 +1635,12 @@ impl BotEngine {
             match vision.recognize(&frame.as_bgra()) {
                 Ok(words) => {
                     self.last_ocr_at = Some(Instant::now());
+                    // C# `OcrRecognizer.RecognizeAsync` 的 `FilterWindowTitlebar`：
+                    // 先剔窗口标题栏装饰词，再剔 RTSS/Afterburner 性能浮层词。
+                    // 两步都只过滤 OCR 词块，不裁切图像，YOLO/像素探针坐标不变。
                     let words = Self::correct_words(words);
+                    let words = Self::filter_titlebar_words(words);
+                    let words = Self::filter_perf_osd(words);
                     self.last_words = words.clone();
                     words
                 }
@@ -1699,6 +1704,36 @@ impl BotEngine {
                 }
                 w
             })
+            .collect()
+    }
+
+    /// Windows 窗口标题栏词过滤（C# `IsWindowTitlebarWord` 对齐）。
+    /// 必须早于 OSD 过滤：C# 的 OSD 候选也会先排除标题栏词。
+    fn filter_titlebar_words(words: Vec<Word>) -> Vec<Word> {
+        let refs: Vec<(&str, f32, f32, f32, f32)> = words
+            .iter()
+            .map(|w| (w.text.as_str(), w.x, w.y, w.w, w.h))
+            .collect();
+        let keep = crate::ocr_norm::titlebar_keep_mask(&refs);
+        words
+            .into_iter()
+            .zip(keep)
+            .filter_map(|(w, k)| k.then_some(w))
+            .collect()
+    }
+
+    /// 顶部性能监控浮层词过滤（C# `DetectTopBandPerfOsd` 精简移植）。
+    /// 词文本此时已经过 `correct_words` 和标题栏过滤，与 C# 的过滤顺序一致。
+    fn filter_perf_osd(words: Vec<Word>) -> Vec<Word> {
+        let refs: Vec<(&str, f32, f32, f32, f32)> = words
+            .iter()
+            .map(|w| (w.text.as_str(), w.x, w.y, w.w, w.h))
+            .collect();
+        let keep = crate::ocr_norm::perf_osd_keep_mask(&refs);
+        words
+            .into_iter()
+            .zip(keep)
+            .filter_map(|(w, k)| k.then_some(w))
             .collect()
     }
 

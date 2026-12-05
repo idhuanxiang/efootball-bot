@@ -1409,42 +1409,14 @@ struct TextLine {
     center_y: f32,
 }
 
-/// 按排版行聚类（C# `OcrResult::GetGroupedLines` 同款：按 Y 再按 X 排序，
-/// `|平均行心 y - 词心 y| < max(词高, 平均行高) * 0.7` 即同行）。
+/// 按排版行聚类，复用 `perception::grouped_lines`（C# `OcrResult::GetGroupedLines`
+/// 同款），使 `text_lines` 与 `joined_text`/`compact_joined` 的行切分完全一致。
 fn text_lines(obs: &Observation) -> Vec<TextLine> {
-    let mut words: Vec<&Word> = obs.words.iter().collect();
-    words.sort_by(|a, b| {
-        a.y.partial_cmp(&b.y)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
-    });
-    // 每组：(词, 中心 y 之和, 高之和)。
-    let mut groups: Vec<(Vec<&Word>, f32, f32)> = Vec::new();
-    for w in words {
-        let cy = word_cy(w);
-        let mut hit: Option<usize> = None;
-        for (i, g) in groups.iter().enumerate() {
-            let n = g.0.len() as f32;
-            let avg_y = g.1 / n;
-            let avg_h = g.2 / n;
-            if (avg_y - cy).abs() < w.h.max(avg_h) * 0.7 {
-                hit = Some(i);
-                break;
-            }
-        }
-        match hit {
-            Some(i) => {
-                groups[i].0.push(w);
-                groups[i].1 += cy;
-                groups[i].2 += w.h;
-            }
-            None => groups.push((vec![w], cy, w.h)),
-        }
-    }
-    groups
+    // 与 perception::grouped_lines / C# `OcrResult::GetGroupedLines` 共用同一份聚类，
+    // 避免三处（joined_text / compact_joined / text_lines）各写一份日后漂移。
+    crate::perception::grouped_lines(&obs.words)
         .into_iter()
-        .map(|(mut ws, _, _)| {
-            ws.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
+        .map(|ws| {
             let y0 = ws.iter().map(|w| w.y).fold(f32::INFINITY, f32::min);
             let y1 = ws
                 .iter()
@@ -1468,17 +1440,14 @@ fn text_lines(obs: &Observation) -> Vec<TextLine> {
 /// 阅读顺序拼接（先 y 后 x），每个词走与 C# `OcrText::Norm` 同款归一化
 ///（FormKC + 去空白/标点/符号）：`ContainsJoined` 的匹配底本。
 fn compact_joined(obs: &Observation) -> String {
-    let mut words: Vec<&Word> = obs.words.iter().collect();
-    words.sort_by(|a, b| {
-        a.y.partial_cmp(&b.y)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
-    });
+    // 与 C# `BuildJoinedText` 同口径：先按行聚类、行内按 x 拼，再对每个词
+    // 做 NormText 归一。纯 y 全局排序会在同行字 Y 微抖时被邻行字插队。
     let mut out = String::new();
-    for w in words {
-        // 与 C# `BuildJoinedText`（拼 `w.NormText`）同口径。只做字母数字
-        // 过滤会让繁体字与「北赛/设量」这类高频 OCR 误识直接漏匹配。
-        out.push_str(&crate::ocr_norm::normalize_text(&w.text));
+    for line in crate::perception::grouped_lines(&obs.words) {
+        for w in line {
+            // 只做字母数字过滤会让繁体字与「北赛/设量」这类高频 OCR 误识直接漏匹配。
+            out.push_str(&crate::ocr_norm::normalize_text(&w.text));
+        }
     }
     out
 }
