@@ -439,6 +439,16 @@ function DecimalField({
 let cachedDraft: AppConfig | null = null;
 let cachedSnapshot: AppConfig | null = null;
 
+/**
+ * P2-31：最近一次保存落盘的信号。卸载时刷出的保存（或定时器已触发的保存）
+ * 可能还在飞——`setConfig` 与新页 `load()` 的 `getConfig()` 是两次独立调用，
+ * 不保证顺序；`load()` 读盘前先等它落盘，否则读到旧值显示为“自动复原”。
+ * 只靠 `mergeDirty` 不够：主题/动效只存在本地 state、不进草稿，缓存盖不住它们。
+ * 每次真正写盘的 `save()` 都会换一个新的 deferred 并在 finally 里 resolve；
+ * 已 resolve 的初始值让首屏 `load()` 不用等。
+ */
+let saveSettled: Promise<void> = Promise.resolve();
+
 /** 递归合并：以 `snap`（旧快照）为准，把 `draft` 里与它不同的字段写进 `target`。 */
 function mergeDirty<T>(target: T, snap: T, draft: T): T {
   if (snap === draft) return target;
@@ -528,6 +538,14 @@ export default function SettingsPage({
   const [logFolderBusy, setLogFolderBusy] = useState(false);
 
   const load = useCallback(async () => {
+    // P2-31：先等上一页卸载时刷出的保存落盘，再读盘（见 saveSettled）。
+    // 保存链可能在等待期间又续一轮（如防抖窗口内又改了一笔触发补保存），
+    // 所以循环等到信号不再变化为止；失败的保存也会 resolve，见 save()。
+    for (;;) {
+      const s = saveSettled;
+      await s;
+      if (saveSettled === s) break;
+    }
     try {
       const cfg = await getConfig();
       // 有未保存草稿时，把「用户改过的字段」合并回新读到的配置（见 mergeDirty）。
@@ -701,6 +719,12 @@ export default function SettingsPage({
       return true;
     }
     savingRef.current = true;
+    // P2-31：换一个新的落盘信号，finally 里 resolve（补保存会再换一个，
+    // load() 的循环会接着等它）。
+    let resolveSave: () => void = () => {};
+    saveSettled = new Promise<void>((resolve) => {
+      resolveSave = resolve;
+    });
     try {
       await setConfig(payload);
       setSnapshot(structuredClone(payload));
@@ -736,6 +760,9 @@ export default function SettingsPage({
         savePendingRef.current = false;
         void save();
       }
+      // P2-31：无论成功失败都放行等在 load() 里的读盘；失败时缓存的草稿
+      // 还在，mergeDirty 会把改动盖回去，不会丢值。
+      resolveSave();
     }
   }, []);
 
