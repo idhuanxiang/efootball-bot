@@ -54,9 +54,11 @@ public static partial class MatchBrain
         // 往往要等几秒才出现。这里把过场单独拦下来：
         //   · 已有「跳过」提示 → 按 A 跳过（与回放跳过同键）；
         //   · 还没有 → Wait，等提示出现或过场自然结束。
-        // 只拦「无球场绿地 / 无比赛 HUD / 有时间条」且**没有推进词、不是结算页、不是跳过比赛
+        // 只拦「无球场绿地 / 无比赛 HUD」且**没有推进词、不是结算页、不是跳过比赛
         // 横幅、屏幕分类是比赛/确认/未知**的帧——菜单页不在此列，赛后结算有「全场/评分/下一步」
         // 也会被排除，避免挡住正常的 A 推进。
+        // ★时间条不作为判据（2026-12-05 用 20 张实机比赛帧标定）：底部球员姓名条/白线会在
+        //   30%~90% 宽度上形成亮段，误报率太高；“时间不显示 / 球场不显示”已经覆盖庆祝动画。
         bool cutsceneWaiting =
             inMatchRecently && !postMatchChain && frame is not null &&
             screen is MatchScreen.InMatch or MatchScreen.HasConfirm or MatchScreen.Unknown &&
@@ -64,8 +66,7 @@ public static partial class MatchBrain
             !ocr.ContainsJoined("下一步") && !ocr.ContainsJoined("继续") &&
             !ocr.ContainsJoined("确定") && !ocr.ContainsJoined("确认") &&
             !ocr.ContainsJoined("跳过比赛") &&
-            (!ScreenProbe.LooksLikePitch(frame) || !HasLiveMatchHud(ocr) ||
-             ScreenProbe.HasCutsceneTimeline(frame));
+            (!ScreenProbe.LooksLikePitch(frame) || !HasLiveMatchHud(ocr));
         if (cutsceneWaiting)
         {
             if (ocr.ContainsJoined("跳过"))

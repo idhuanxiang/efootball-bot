@@ -161,36 +161,6 @@ public static class ScreenProbe
         }
         return samples > 0 && blue >= samples * minShare;
     }
-
-    /// <summary>
-    /// 过场时间条探针：底部 14%（y 0.86~0.995）里存在**细而不满宽**的高亮横条
-    /// （单行最长亮段占宽 30%~90%，且满足条件的行不超过 10 行）。
-    /// 用途：进球庆祝/回放的时间条——提示「跳过」出现前先等条走，不要空按 A。
-    /// 排除：菜单底部页脚是满宽（&gt;90%）或很厚（行数远超 10）；字幕是碎段（最长段 &lt;30%）。
-    /// 只在「比赛 HUD 还在」的过场里调用（见 MatchBrain.Decide），不参与菜单判定。
-    /// </summary>
-    public static bool HasCutsceneTimeline(FrameData? f)
-    {
-        if (f is null) return false;
-        var bgra = f.Bgra;
-        int w = f.Width, h = f.Height;
-        if (w < 200 || h < 200 || bgra.Length < w * h * 4) return false;
-        int y0 = (int)(h * 0.86), y1 = (int)(h * 0.995);
-        int barRows = 0;
-        for (int y = y0; y < y1; y++)
-        {
-            int run = 0, best = 0, lit = 0;
-            for (int x = 0; x < w; x++)
-            {
-                int i = (y * w + x) * 4;
-                int lum = (bgra[i] + bgra[i + 1] + bgra[i + 2]) / 3;
-                if (lum >= 150) { run++; lit++; if (run > best) best = run; }
-                else run = 0;
-            }
-            if (best >= w * 0.30 && best <= w * 0.90 && lit <= w * 0.95) barRows++;
-        }
-        return barRows is >= 1 and <= 10;
-    }
 }
 
 
