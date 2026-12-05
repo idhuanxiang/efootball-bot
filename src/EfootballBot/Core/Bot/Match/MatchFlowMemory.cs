@@ -194,6 +194,11 @@ internal sealed class MatchSessionTracker
     /// <summary>场景层识别到自己的主页/菜单时调用：解除「须先见菜单」的门。</summary>
     internal void MarkAtMenu() => _needMenuBeforeRestart = false;
 
+    /// <summary>赛后结算链：已判到终场/离开比赛，但还没见过菜单或主页。
+    /// 结算页上按 B 会退回上一页、下一轮 A 又点回来，形成「A 一直按、页面不前进」的循环，
+    /// 共享决策据此禁掉结算页的 B 逃生（见 MatchBrain.Decide 的 postMatchChain）。</summary>
+    internal bool NeedsMenuBeforeRestart => _needMenuBeforeRestart;
+
     internal void Abort()
     {
         _active = false;

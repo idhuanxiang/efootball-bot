@@ -124,6 +124,14 @@ public sealed partial class WeeklyEventScenario : IScenario
     private string _lastLoggedScreenName = "";
 
     private int _streak;
+    /// <summary>上一次的界面内容签名（OCR 词 + 位置）：同名界面但内容变了（结算多页链、
+    /// 活动卡片翻页）时重置 streak——旧实现只按界面名累加，多页结算会被算成“同一页停了 30 轮”，
+    /// 进而触发 B 逃生把进度退回去（2026-12-05 用户实机）。</summary>
+    private string _lastStreakVisual = "";
+    /// <summary>结算/确认页“按了 A 但画面不动”看门狗：同画面起点与只报警一次标记。</summary>
+    private string _stuckVisual = "";
+    private DateTime _stuckSince = DateTime.MinValue;
+    private bool _stuckWarned;
 
     private readonly MatchFlowMemory _memory = new();
     /// <summary>赛中匹配（共享层）：开赛/终场判定 + 场内挂机节奏 + 场次记账，五个模块同一份实现。</summary>

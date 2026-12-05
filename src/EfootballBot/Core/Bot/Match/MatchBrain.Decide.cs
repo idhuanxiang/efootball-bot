@@ -30,9 +30,12 @@ public static partial class MatchBrain
     /// 暂停菜单不点对局获胜）。2026-10-31 曾按「跳过的对局不计积分」对挑战赛整体禁用；
     /// 2026-11-06 用户决定挑战赛也放开，改由调用方按"本场已试过一次"动态关闭
     /// （见 MyLeagueScenario._skipBlockedThisMatch），保留这个开关作为最后的安全阀。
+    /// <paramref name="postMatchChain"/> 为 true 表示已判到终场、但还没回到菜单（赛后结算链）：
+    /// 结算页（全场/评分）禁用周期性 B 逃生——B 会退回上一页，下一轮 A 又点回来，形成死循环。
     /// </summary>
     public static MatchAction Decide(MatchScreen screen, OcrResult ocr, int screenStreak,
-        bool inMatchRecently = false, FrameData? frame = null, bool allowMatchSkip = true)
+        bool inMatchRecently = false, FrameData? frame = null, bool allowMatchSkip = true,
+        bool postMatchChain = false)
     {
         // ★右下角「下一步」快通道——2026-11-25 实机收紧（用户回报「右下角不是下一步」+「弹窗和
         // 设置的优先级比下一步高」）：
@@ -158,7 +161,12 @@ public static partial class MatchBrain
                 // 反而进选项列表改难度）；启动设定窗除外（按 A 保留设置继续）。
                 // 超过退避轮数只放慢不停手：弹窗链的第 9+ 页仍需要 A 推进（见 StuckStreak 注释）。
                 // 到 ConfirmEscapeStreak 仍无进展（A 永不生效的 RT 型页）：B 退出该页自愈。
-                if (screenStreak >= ConfirmEscapeStreak && (screenStreak - ConfirmEscapeStreak) % 5 == 0)
+                // ★2026-12-05 用户实机（周活动赛后全场评分页）：这一页 B 只是退回上一页，
+                //   下一轮 A 又点回结算页，日志看起来「A 一直在按」，页面永远不前进。
+                //   赛后结算链上的全场/评分页只允许 A；真卡死由场景层的画面静止看门狗报警。
+                bool settlementChain = postMatchChain && IsSettlementEvidence(ocr);
+                if (!settlementChain &&
+                    screenStreak >= ConfirmEscapeStreak && (screenStreak - ConfirmEscapeStreak) % 5 == 0)
                     return PeriodicBackAction(screenStreak, ConfirmEscapeStreak, "弹窗久按无效，B 逃生");
                 bool slow = screenStreak >= StuckStreak;
                 // 弹窗按键规则（用户 2026-11-10）：单按钮直接 A；多按钮看白底高光那枚是不是
@@ -582,6 +590,12 @@ public static partial class MatchBrain
     /// </summary>
     private static bool IsChallengeGoalToast(OcrResult ocr)
         => ocr.ContainsJoined("累计进球") || ocr.ContainsJoined("至少打进");
+
+    /// <summary>赛后结算页证据（全场比分/球员评分/本场最佳/比赛数据）。只用于 postMatchChain
+    /// 下禁用 B 逃生：这类页面 B 会退回上一页而不是离开结算，越按越回不去。</summary>
+    private static bool IsSettlementEvidence(OcrResult ocr)
+        => ocr.ContainsJoined("全场") || ocr.ContainsJoined("球员评分") ||
+           ocr.ContainsJoined("本场最佳") || ocr.ContainsJoined("比赛数据");
 
     /// <summary>
     /// 「跳过比赛」横幅右端绿勾核验：绿像素足够多 = 这枚横幅是「可跳」的真横幅。
