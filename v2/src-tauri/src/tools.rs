@@ -614,9 +614,22 @@ pub(crate) fn locate_game_bin_dir(host: &BotHost) -> Option<PathBuf> {
     locate_game_exe(host)?.parent().map(|p| p.to_path_buf())
 }
 
-/// 代理 DLL 源：exe 同级文件（v2 未内嵌代理 DLL，见 `proxy_install`）。
+/// 代理 DLL 源：优先取随包 Resources（`xinput1_3.dll` / `xinput1_4.dll`
+/// 由 `tauri.conf.json` 的 `resources` 打进安装包，落地在 resource_dir），
+/// 再回退 exe 同级（绿色版/手工放入副本的场景）。
+///
+/// B1：v2 原先完全依赖"用户自己把 C# 版的 DLL 拷到程序目录"，干净安装点投放
+/// 必然报"找不到可投放的代理 DLL"。随包附带后，安装完即可直接投放。
 #[cfg(target_os = "windows")]
-fn proxy_source(file_name: &str) -> Option<PathBuf> {
+fn proxy_source(file_name: &str, app: Option<&AppHandle>) -> Option<PathBuf> {
+    if let Some(app) = app {
+        if let Ok(dir) = app.path().resource_dir() {
+            let p = dir.join(file_name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
     let p = exe_dir()?.join(file_name);
     p.is_file().then_some(p)
 }
@@ -644,8 +657,8 @@ fn is_own_proxy_dll(path: &Path) -> bool {
 /// Windows 上做真实检测；Linux 上做不到的项返回 false，并在 note 中注明
 /// “当前平台不支持检测”，不返回编造的 true。
 #[tauri::command(rename_all = "snake_case")]
-pub fn get_readiness(host: State<'_, BotHost>) -> Readiness {
-    readiness_inner(&host)
+pub fn get_readiness(host: State<'_, BotHost>, app: AppHandle) -> Readiness {
+    readiness_inner(&host, Some(&app))
 }
 
 /// `get_readiness` 的核心逻辑（无 State，可单测）。
@@ -655,7 +668,7 @@ pub fn get_readiness(host: State<'_, BotHost>) -> Readiness {
 /// 前端把这一位显示为“游戏窗口”（`StatusBar` / `HomePage` 的“未找到游戏
 /// 窗口”文案也是这个语义）。磁盘 exe 只用于手柄代理 DLL 定位与
 /// “游戏装没装”的区分（见 `game_not_found_note`）。
-fn readiness_inner(host: &BotHost) -> Readiness {
+fn readiness_inner(host: &BotHost, app: Option<&AppHandle>) -> Readiness {
     let cfg = host.load_config();
     let game_exe = locate_game_exe(host);
     // Windows：运行窗口为准；Linux：`find_game_window` 不存在，沿用 exe
@@ -684,8 +697,8 @@ fn readiness_inner(host: &BotHost) -> Readiness {
                 if !installed {
                     if bin.is_none() {
                         notes.push("未定位到游戏目录，无法确认代理 DLL 是否已投放".to_string());
-                    } else if proxy_source(PROXY_DLLS[0]).is_some() {
-                        notes.push("代理 DLL 未投放（程序目录有源文件，可一键投放）".to_string());
+                    } else if proxy_source(PROXY_DLLS[0], app).is_some() {
+                        notes.push("代理 DLL 未投放（安装目录自带源文件，可一键投放）".to_string());
                     } else {
                         notes.push("代理 DLL 未投放：游戏目录里没有 xinput1_3.dll".to_string());
                     }
@@ -2525,7 +2538,7 @@ pub fn get_changelog(app: AppHandle, version: Option<String>) -> Result<Changelo
 
 /// 手柄后端状态（`pad_backend_status`）：当前后端、代理 DLL 是否已投放、路径。
 #[tauri::command(rename_all = "snake_case")]
-pub fn pad_backend_status(host: State<'_, BotHost>) -> PadBackendStatus {
+pub fn pad_backend_status(host: State<'_, BotHost>, app: AppHandle) -> PadBackendStatus {
     let cfg = host.load_config();
     use v2_core::config::PadBackendKind;
     let backend = match cfg.pad.backend {
@@ -2558,9 +2571,9 @@ pub fn pad_backend_status(host: State<'_, BotHost>) -> PadBackendStatus {
     let program_proxy = {
         #[cfg(target_os = "windows")]
         {
-            match proxy_source(PROXY_DLLS[0]) {
-                Some(_) => "已就绪（exe 同级 dll）".to_string(),
-                None => "未找到（程序目录无 xinput1_3.dll，v2 未内嵌代理 DLL）".to_string(),
+            match proxy_source(PROXY_DLLS[0], Some(&app)) {
+                Some(_) => "已就绪（随包自带的副本）".to_string(),
+                None => "未找到（安装目录与程序目录都没有 xinput1_3.dll）".to_string(),
             }
         }
         #[cfg(not(target_os = "windows"))]
@@ -2581,30 +2594,32 @@ pub fn pad_backend_status(host: State<'_, BotHost>) -> PadBackendStatus {
     }
 }
 
-/// 投放 xinput 代理 DLL（`proxy_install`）：源为程序目录同级的
-/// `xinput1_3.dll` / `xinput1_4.dll`（v2 未内嵌代理 DLL——C# 版是内嵌
-/// 资源；源找不到时返回明确的 Err，不静默成功）。
+/// 投放 xinput 代理 DLL（`proxy_install`）：源优先取随包 Resources
+/// （`xinput1_3.dll` / `xinput1_4.dll`，安装完即可用），再回退 exe 同级；
+/// 两处都没有时返回明确的 Err，不静默成功。
 /// 目标目录：`game_dir`（须含 eFootball.exe 的 Binaries\Win64，或游戏根
 /// 目录，自动向下找）或自动定位；原有非代理 DLL 先备份为 `.bak`，
 /// 并写 `xinput_proxy.ini`（与 C# `DeployProxyTo` 同款）。
 #[tauri::command(rename_all = "snake_case")]
 pub fn proxy_install(
     host: State<'_, BotHost>,
+    app: AppHandle,
     game_dir: Option<String>,
 ) -> Result<OkMessage, String> {
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (host, game_dir);
+        let _ = (host, app, game_dir);
         Err("投放代理 DLL 仅支持 Windows".to_string())
     }
     #[cfg(target_os = "windows")]
     {
-        let src13 = proxy_source(PROXY_DLLS[0]).ok_or(
-            "找不到可投放的代理 DLL：程序目录下缺少 xinput1_3.dll（v2 未内嵌代理 DLL；\
-请把 C# 版程序目录下的 xinput1_3.dll / xinput1_4.dll 复制到本程序目录后再试）"
+        let src13 = proxy_source(PROXY_DLLS[0], Some(&app)).ok_or(
+            "找不到可投放的代理 DLL：安装目录里没有 xinput1_3.dll。\
+这通常意味着安装包不完整（resources 未解出），请重新安装；\
+临时可用：把 C# 版程序目录下的 xinput1_3.dll / xinput1_4.dll 复制到本程序目录"
                 .to_string(),
         )?;
-        let src14 = proxy_source(PROXY_DLLS[1]);
+        let src14 = proxy_source(PROXY_DLLS[1], Some(&app));
         let bin = match game_dir.as_deref() {
             Some(dir) => {
                 let dir = PathBuf::from(dir);
@@ -3348,7 +3363,7 @@ mod tests {
     #[test]
     fn readiness_dto_is_snake_case() {
         let host = BotHost::new();
-        let r = readiness_inner(&host);
+        let r = readiness_inner(&host, None);
         // Linux 上：手柄/捕获/游戏定位都不可检测，OCR 看模型文件（本机无模型 → false）。
         assert!(!r.pad_ok);
         assert!(!r.capture_ok);

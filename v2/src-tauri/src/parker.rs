@@ -220,13 +220,19 @@ impl Parker {
         };
         if let Err(e) = ok {
             let code = e.code().0;
-            if code == 5 {
-                return Err(
-                    "停靠失败：被 UIPI 拒绝（游戏以管理员身份运行，请以管理员身份运行本程序）"
-                        .to_string(),
-                );
+            // B7：这里原来只比 `code == 5`，但 `windows` crate 交回来的是 HRESULT
+            //（`HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED)` = 0x80070005 = -2147024891），
+            // 永远不等于 5，于是真实的 UIPI 拒绝被降级成“错误码 -2147024891”这种
+            // 看不懂的提示。两个值都认，并按是否已提权给出可执行的处置。
+            if code == 5 || code == -2147024891 {
+                let hint = if crate::restart::is_elevated() {
+                    "本程序已是管理员，仍被拒绝——游戏窗口受反作弊保护，无法从外部移动，请关闭「后台停靠」"
+                } else {
+                    "游戏以管理员身份运行，本程序不是管理员，无法移动该窗口；请以管理员身份重启本程序，或在设置里关闭「后台停靠」"
+                };
+                return Err(format!("停靠失败：被 UIPI 拒绝（{hint}）"));
             }
-            return Err(format!("停靠失败：SetWindowPos 错误码 {code}"));
+            return Err(format!("停靠失败：SetWindowPos 错误码 {code}（0x{code:X}）"));
         }
         let process_name = process_name_of_hwnd(h);
         let record = ParkRecord {

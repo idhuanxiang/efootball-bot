@@ -430,6 +430,45 @@ function DecimalField({
   );
 }
 
+/**
+ * 切页不丢未保存的改动。
+ *
+ * 原版 `SettingsPage` 是常驻的 WPF 页面，切走再回来草稿还在；v2 这里是条件
+ * 渲染（`page === "tools"` 才挂载），卸载就把 `draft` 一起丢了，于是「改完
+ * 切出去看一眼再回来，值自己变回旧的」——用户反馈的“设置自动复原”有一半
+ * 是这个。
+ *
+ * 缓存放模块级：卸载时把「草稿 + 当次快照」记下来，下次挂载读到的配置与快照
+ * 逐字段比对，只把**用户确实改过**的字段盖回去。这样既不会丢刚改的值，也不会
+ * 把别处已经保存的新值（例如首页改了热键）又顶回旧的。
+ */
+let cachedDraft: AppConfig | null = null;
+let cachedSnapshot: AppConfig | null = null;
+
+/** 递归合并：以 `snap`（旧快照）为准，把 `draft` 里与它不同的字段写进 `target`。 */
+function mergeDirty<T>(target: T, snap: T, draft: T): T {
+  if (snap === draft) return target;
+  if (
+    snap === null ||
+    draft === null ||
+    typeof snap !== "object" ||
+    typeof draft !== "object" ||
+    Array.isArray(snap) ||
+    Array.isArray(draft)
+  ) {
+    return draft;
+  }
+  const out: Record<string, unknown> = { ...(target as Record<string, unknown>) };
+  for (const k of Object.keys(draft as Record<string, unknown>)) {
+    out[k] = mergeDirty(
+      (target as Record<string, unknown>)?.[k],
+      (snap as Record<string, unknown>)[k],
+      (draft as Record<string, unknown>)[k],
+    );
+  }
+  return out as T;
+}
+
 export default function SettingsPage({
   focusSection,
   onlySections,
@@ -495,7 +534,12 @@ export default function SettingsPage({
   const load = useCallback(async () => {
     try {
       const cfg = await getConfig();
-      setDraft(cfg);
+      // 有未保存草稿时，把「用户改过的字段」合并回新读到的配置（见 mergeDirty）。
+      const next =
+        cachedDraft && cachedSnapshot
+          ? mergeDirty(cfg, cachedSnapshot, cachedDraft)
+          : cfg;
+      setDraft(next);
       setSnapshot(structuredClone(cfg));
       setLoadError(null);
       // 配置里的主题与本地主题同步（配置为准，只在不一致时应用一次）。
@@ -510,6 +554,19 @@ export default function SettingsPage({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // 卸载（切页）时记住草稿与快照；已保存时两者相等，缓存等于没有。
+  useEffect(() => {
+    return () => {
+      if (draft && snapshot && JSON.stringify(draft) !== JSON.stringify(snapshot)) {
+        cachedDraft = draft;
+        cachedSnapshot = snapshot;
+      } else {
+        cachedDraft = null;
+        cachedSnapshot = null;
+      }
+    };
+  }, [draft, snapshot]);
 
   useEffect(() => {
     void load();
@@ -618,6 +675,8 @@ export default function SettingsPage({
       await setConfig(toSave);
       setDraft(toSave);
       setSnapshot(structuredClone(toSave));
+      cachedDraft = null;
+      cachedSnapshot = null;
       setSaveMsg("已保存");
       // Glass：保存后按新外观应用（set_config 成功后后端也切窗口材质）。
       applyAppearance(

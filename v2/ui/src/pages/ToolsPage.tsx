@@ -347,8 +347,11 @@ export default function ToolsPage({
   feedbackTab,
   onFeedbackTabChange,
   onGoUpdate,
+  hideRail = false,
 }: {
   item: ToolItem;
+  /** 外壳已渲染全局左导航轨道时置 true，页内不再重复一份工具列表。 */
+  hideRail?: boolean;
   onItemChange: (item: ToolItem) => void;
   settingsTab: SettingsTab;
   onSettingsTabChange: (tab: SettingsTab) => void;
@@ -397,8 +400,8 @@ export default function ToolsPage({
   return (
     <PageContainer>
       <div className="flex flex-col items-stretch gap-4 lg:flex-row">
-        {/* 左栏：工具 */}
-        <aside className="w-full shrink-0 lg:w-56">
+        {/* 左栏：工具（外壳有全局左栏时隐藏，避免双份） */}
+        <aside className={`w-full shrink-0 lg:w-56${hideRail ? " hidden" : ""}`}>
           <Card className="h-full p-4">
             <div
               className="px-1 pb-2 text-xs font-semibold"

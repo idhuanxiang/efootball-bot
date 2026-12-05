@@ -3720,7 +3720,19 @@ fn worker_loop_windows(deps: LoopDeps) {
             }
         },
         PadBackendKind::XInputProxy | PadBackendKind::Unknown(_) => {
-            WorkerPad::Proxy(mapping.as_mut().expect("代理后端已建好映射").writer())
+            let mut w = mapping.as_mut().expect("代理后端已建好映射").writer();
+            // B2（复验 4 根因）：**必须初始化共享内存头再接管**。
+            // 之前只做 `writer()`（= `PadWriter::new`，不碰头部），magic/version/
+            // targetMask 一直是 0，代理 `BotOwns()` 第一关
+            //（`snap->magic != PAD_SHM_MAGIC`）就返回 FALSE，于是它把 slot0 原样
+            // 透传给真实手柄，也**永远不写 proxy_seen_ms**——v2 的看门狗因此恒定
+            // 报“代理 DLL 未被游戏加载（proxy_seen 陈旧）”，实际是 Worker 侧的
+            // 协议头没写，跟投放、路径、游戏重启时机都无关。
+            // `init` 同时清掉上一轮遗留的代理遥测（与 C# 构造器同口径）。
+            w.init(std::process::id());
+            w.set_targets(v2_input::pad::TARGET_GLOBAL);
+            w.set_active(true, false);
+            WorkerPad::Proxy(w)
         }
     };
     // G30：包一层 TappingCapturer（帧环 + 陈旧跟踪），决策路径不受影响。
@@ -3976,7 +3988,7 @@ fn do_restart_game(
         p.stop_watchdog_only();
     }
     // ② 杀整棵进程树，等 15s。
-    let (killed, kill_msg) = restart::kill_game_tree();
+    let (killed, kill_msg) = restart::kill_game_tree_stop_aware(|| stop.load(Ordering::Relaxed));
     log(state, "info", format!("重启游戏：{kill_msg}"));
     if stop.load(Ordering::Relaxed) {
         log(state, "info", "重启游戏已取消（用户停止）".to_string());

@@ -387,8 +387,14 @@ function BotRailLog({ tall }: { tall?: boolean }) {
 
 export default function BotPage({
   initialModule,
+  hideRail = false,
+  onSelectedChange,
 }: {
   initialModule?: string | null;
+  /** 外壳已渲染全局左导航轨道时置 true，页内不再重复一份模块列表。 */
+  hideRail?: boolean;
+  /** 上报当前选中的模块，供全局左栏高亮（页内切模块时也要同步）。 */
+  onSelectedChange?: (id: string) => void;
 }) {
   const [modules, setModules] = useState<BotModule[]>([]);
   const [modulesFromBackend, setModulesFromBackend] = useState(false);
@@ -471,10 +477,14 @@ export default function BotPage({
   const prevScenarioRef = useRef<string | null | undefined>(undefined);
   const prevRunningRef = useRef<boolean | undefined>(undefined);
 
-  const pickModule = useCallback((id: LeftId) => {
-    lastUserPickRef.current = Date.now();
-    setSelected(id);
-  }, []);
+  const pickModule = useCallback(
+    (id: LeftId) => {
+      lastUserPickRef.current = Date.now();
+      setSelected(id);
+      onSelectedChange?.(id);
+    },
+    [onSelectedChange],
+  );
 
   // 首页快捷卡 / 上次模块切换跳过来时选中对应模块；"prematch" 为赛前设置。
   useEffect(() => {
@@ -905,7 +915,7 @@ export default function BotPage({
     <PageContainer>
       <div className="flex flex-col items-start gap-4 lg:flex-row">
         {/* 左栏：游戏模块 */}
-        <aside className="w-full shrink-0 lg:w-56">
+        <aside className={`w-full shrink-0 lg:w-56${hideRail ? " hidden" : ""}`}>
           <Card className="p-4">
             <div
               className="px-1 pb-2 text-xs font-semibold"

@@ -20,6 +20,7 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { RunBar } from "./components/RunBar";
 import { StatusBar } from "./components/StatusBar";
 import { PreviewPanel } from "./components/PreviewPanel";
+import { LeftRail } from "./components/LeftRail";
 import { ThemeDialog } from "./components/ThemeDialog";
 import HomePage from "./pages/HomePage";
 import BotPage from "./pages/BotPage";
@@ -35,7 +36,6 @@ import type {
   ToolItem,
   UpdateTab,
 } from "./pages/ToolsPage";
-import { Card } from "./components/ui";
 
 /**
  * M3 路由壳（原版 v1.2.0 版式）：顶部通栏——左 logo、中间居中胶囊页签
@@ -68,38 +68,6 @@ const TOP_TABS: { id: PageId; name: string }[] = [
  * 纯浏览器预览时不渲染（浏览器自有窗口 chrome）。
  * A5：救援按钮（找回被停靠移出屏幕的游戏窗口）；A6：主题按钮（打开主题弹窗）。
  */
-/**
- * 关于左栏图标（A1：与原版 `NavToolBtn` 一一对应，24 viewBox 描边线稿，
- * 与全站 `ToolIcon` / `ModuleIcon` 同款笔触）：
- * - 关于 = 圆圈 + "i"；
- * - 法律与隐私 = 盾牌 + 对勾。
- */
-function AboutIcon({ icon }: { icon: "about" | "legal" }) {
-  const common = {
-    width: 18,
-    height: 18,
-    viewBox: "0 0 24 24",
-    fill: "none",
-    stroke: "currentColor",
-    strokeWidth: 1.8,
-    strokeLinecap: "round" as const,
-    strokeLinejoin: "round" as const,
-    "aria-hidden": true,
-  };
-  if (icon === "legal") {
-    return (
-      <svg {...common}>
-        <path d="M12 3l7 3v5.2c0 4.3-2.9 7.4-7 8.8-4.1-1.4-7-4.5-7-8.8V6l7-3Z M9.3 12.1l1.9 1.9 3.6-3.7" />
-      </svg>
-    );
-  }
-  return (
-    <svg {...common}>
-      <path d="M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z M12 11.2v5 M12 7.4v.4" />
-    </svg>
-  );
-}
-
 function TitleBar({
   page,
   onGoPage,
@@ -157,15 +125,19 @@ function TitleBar({
 
   return (
     <header
-      className="flex h-14 shrink-0 select-none items-center gap-3 px-4"
+      className="flex shrink-0 select-none items-center"
       style={{
+        height: 52,
+        paddingLeft: 14,
         background: "var(--side-left)",
         borderBottom: "1px solid var(--border)",
       }}
     >
+      {/* 品牌区：与原版 TopBar 同款——28px 徽标 + 两行标题，右侧留 26px 再接胶囊 */}
       <div
         data-tauri-drag-region
-        className="flex min-w-0 flex-1 items-center gap-2"
+        className="flex shrink-0 items-center"
+        style={{ marginRight: 26 }}
       >
         <img
           src="/brandmark.png"
@@ -174,23 +146,24 @@ function TitleBar({
           height={28}
           className="h-7 w-7 shrink-0 rounded-lg"
         />
-        <span className="min-w-0 leading-tight">
-          <span className="block truncate text-sm font-bold">
+        <span className="ml-[9px] min-w-0 leading-tight">
+          <span className="block truncate text-[13px] font-semibold">
             eFootball 挂机助手
           </span>
           <span
-            className="block truncate text-xs"
+            className="mt-[2px] block truncate text-[10.5px]"
             style={{ color: "var(--text-secondary)" }}
           >
-            自动化控制站
+            自动化控制台
           </span>
         </span>
       </div>
 
-      {/* 顶部居中胶囊页签（原版） */}
+      {/* 顶部胶囊页签（原版：紧贴品牌区左对齐，不居中） */}
       <nav
-        className="flex shrink-0 items-center gap-1 rounded-full p-1"
+        className="flex shrink-0 items-center gap-1 rounded-full"
         style={{
+          padding: 3,
           background: "var(--side-left)",
           border: "1px solid var(--border)",
         }}
@@ -216,7 +189,11 @@ function TitleBar({
         })}
       </nav>
 
-      <div className="flex min-w-0 flex-1 items-center justify-end">
+      <div className="flex min-w-0 flex-1 items-center justify-end" style={{ gap: 6 }}>
+        {/* 原版顶栏内胶囊运行条：挂机运行/启动/停止中才出现 */}
+        <div style={{ marginRight: 2 }}>
+          <RunBar inline />
+        </div>
         <button
           type="button"
           className="titlebar-btn"
@@ -457,11 +434,23 @@ function Shell() {
         onGoPage={setPage}
         onOpenTheme={() => setThemeOpen(true)}
       />
-      {/* A4：全局 RunBar（运行中才出现，任何页面可见可控） */}
-      <RunBar />
-      {/* 内容区：满宽（与 C# 原版一致，不再限 768px 居中）；切页淡入 + 8px 上浮 */}
-      <main className="min-w-0 flex-1 overflow-y-auto">
-        <div className="p-6">
+      {/* A4：全局 RunBar 已按原版并入顶栏（见 TitleBar 右侧胶囊），此处不再占一整行 */}
+      {/* 内容区：左导航轨道（原版 196px）+ 满宽内容；切页淡入 + 8px 上浮 */}
+      <div className="flex min-h-0 flex-1">
+        <LeftRail
+          page={page}
+          botModule={botModule}
+          toolItem={toolItem}
+          aboutTab={aboutTab}
+          onGoBot={goBot}
+          onGoTools={(id) => goTools(id as ToolItem)}
+          onGoAbout={(id) => {
+            setAboutTab(id);
+            setPage("about");
+          }}
+        />
+        <main className="min-w-0 flex-1 overflow-y-auto">
+        <div style={{ padding: "18px 20px" }}>
           <AnimatePresence mode="wait">
             <motion.div
               key={page}
@@ -481,13 +470,18 @@ function Shell() {
               )}
               {page === "bot" && (
                 <ErrorBoundary resetKey={page} onGoHome={() => setPage("home")}>
-                  <BotPage initialModule={botModule} />
+                  <BotPage
+                    initialModule={botModule}
+                    hideRail
+                    onSelectedChange={setBotModule}
+                  />
                 </ErrorBoundary>
               )}
               {page === "tools" && (
                 <ErrorBoundary resetKey={page} onGoHome={() => setPage("home")}>
                   <ToolsPage
                     item={toolItem}
+                    hideRail
                     onItemChange={setToolItem}
                     settingsTab={settingsTab}
                     onSettingsTabChange={setSettingsTab}
@@ -503,48 +497,8 @@ function Shell() {
               )}
               {page === "about" && (
                 <ErrorBoundary resetKey={page} onGoHome={() => setPage("home")}>
+                  {/* 关于/法律与隐私的入口已并入全局左导航轨道，页内不再重复一份 */}
                   <div className="flex flex-col items-start gap-4 lg:flex-row">
-                    <aside className="w-full shrink-0 lg:w-56">
-                      <Card className="p-4">
-                        <div
-                          className="px-1 pb-2 text-xs font-semibold"
-                          style={{ color: "var(--text-muted)" }}
-                        >
-                          关于
-                        </div>
-                        <div className="flex flex-col gap-1">
-                          {(
-                            [
-                              { id: "about", name: "关于" },
-                              { id: "legal", name: "法律与隐私" },
-                            ] as const
-                          ).map((t) => {
-                            const active = aboutTab === t.id;
-                            return (
-                              <button
-                                key={t.id}
-                                type="button"
-                                onClick={() => setAboutTab(t.id)}
-                                aria-pressed={active}
-                                className="flex items-center gap-2 rounded-xl px-3 py-2.5 text-left text-sm font-medium outline-none"
-                                style={{
-                                  background: active
-                                    ? "var(--accent)"
-                                    : "transparent",
-                                  color: active
-                                    ? "var(--on-accent)"
-                                    : "var(--text-primary)",
-                                  border: "1px solid transparent",
-                                }}
-                              >
-                                <AboutIcon icon={t.id} />
-                                {t.name}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </Card>
-                    </aside>
                     <div className="min-w-0 flex-1 self-stretch">
                       {aboutTab === "about" ? <AboutPage /> : <LegalPage />}
                     </div>
@@ -554,7 +508,8 @@ function Shell() {
             </motion.div>
           </AnimatePresence>
         </div>
-      </main>
+        </main>
+      </div>
       {/* A7：底部状态栏 */}
       <StatusBar onGoSettings={goSettings} onGoUpdate={goUpdate} />
       {themeOpen ? <ThemeDialog onClose={() => setThemeOpen(false)} /> : null}

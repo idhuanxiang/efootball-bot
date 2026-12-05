@@ -18,7 +18,12 @@ import { syncOverlayWithBot } from "../overlayAuto";
  * 未运行时不占位（返回 null）；状态来自共享 BotStatusProvider
  *（全应用唯一的 1s bot_status 轮询），本组件不再自己轮询。
  */
-export function RunBar() {
+/**
+ * 全局运行条。`inline` = 原版顶栏内的胶囊形态（`RunBarControl`：圆角、
+ * ControlFill 底、贴顶栏右侧）；不给 `inline` 时是整行占位条（独立窗口与
+ * 旧布局用）。
+ */
+export function RunBar({ inline = false }: { inline?: boolean }) {
   const { status, updateStatus, transition, markTransition } = useBotStatus();
   const [modules, setModules] = useState<BotModule[]>([]);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -119,11 +124,23 @@ export function RunBar() {
 
   return (
     <div
-      className="flex shrink-0 flex-wrap items-center gap-2 px-4 py-2"
-      style={{
-        background: "var(--side-left)",
-        borderBottom: "1px solid var(--border)",
-      }}
+      className={
+        inline
+          ? "flex min-w-0 shrink items-center gap-2 overflow-hidden rounded-full px-3 py-1"
+          : "flex shrink-0 flex-wrap items-center gap-2 px-4 py-2"
+      }
+      style={
+        inline
+          ? {
+              background: "var(--card)",
+              border: "1px solid var(--border)",
+              maxWidth: 560,
+            }
+          : {
+              background: "var(--side-left)",
+              borderBottom: "1px solid var(--border)",
+            }
+      }
       aria-label="全局运行条"
     >
       <span

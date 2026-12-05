@@ -76,6 +76,17 @@ pub fn is_game_running() -> bool {
 ///（C# `RestartGameAsync` 同款：`if (!stopped) { ResumeParkingWatchdogAfterRestartFailure(); return false; }`）。
 #[cfg(target_os = "windows")]
 pub fn kill_game_tree() -> (bool, String) {
+    kill_game_tree_stop_aware(|| false)
+}
+
+/// 同 `kill_game_tree`，但等待进程退出期间每 300ms 查一次 `should_stop`。
+/// 用户点停止时立刻返回，不再把 worker 拖满 15s（G11 唯一不可中断的等待）。
+/// 返回第二个元素以「已取消」开头时，调用方应直接放弃重启而不是当成失败。
+#[cfg(target_os = "windows")]
+pub fn kill_game_tree_stop_aware<F>(should_stop: F) -> (bool, String)
+where
+    F: Fn() -> bool,
+{
     use std::process::Command;
     // taskkill 是控制台程序：不加 CREATE_NO_WINDOW 会闪一个黑窗口。
     // 游戏重启（G11）是挂机中途的常规操作，用户不应看到命令行闪现。
@@ -101,6 +112,9 @@ pub fn kill_game_tree() -> (bool, String) {
     while Instant::now() < deadline {
         if !is_game_running() {
             return (true, "游戏进程已退出".to_string());
+        }
+        if should_stop() {
+            return (false, "已取消（用户停止，不等游戏退出）".to_string());
         }
         std::thread::sleep(Duration::from_millis(300));
     }
