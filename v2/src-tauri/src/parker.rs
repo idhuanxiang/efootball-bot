@@ -426,6 +426,149 @@ pub(crate) fn process_name_of_hwnd(h: windows::Win32::Foundation::HWND) -> Strin
     name
 }
 
+/// 进程名比对：忽略 `.exe` 后缀与大小写。
+///
+/// v2 的记录由 `process_name_of_hwnd` 写入（带 `.exe`），C# 的记录来自
+/// `Process.ProcessName`（不带后缀）；两边都可能留下旧文件，统一口径
+/// 才不会把同一次停靠的窗口判成别人的。
+#[must_use]
+pub fn same_process_name(a: &str, b: &str) -> bool {
+    let norm = |s: &str| s.trim().to_ascii_lowercase();
+    let a = norm(a);
+    let b = norm(b);
+    a.strip_suffix(".exe").unwrap_or(&a) == b.strip_suffix(".exe").unwrap_or(&b)
+}
+
+/// 启动恢复结果（写日志用；消息都是可以直接给用户看的中文）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreOutcome {
+    /// 按记录还原到了原坐标。
+    Restored(i32, i32),
+    /// 没有记录（上次正常退出已清）。
+    NoRecord,
+    /// 记录内容损坏，已清除。
+    CorruptRecord,
+    /// 游戏窗口已关闭，记录已清除。
+    GameClosed,
+    /// 还原失败，记录保留供下次重试。
+    Failed(String),
+}
+
+impl RestoreOutcome {
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self {
+            Self::Restored(left, top) => format!("已按停靠记录把游戏窗口还原到（{left},{top}）"),
+            Self::NoRecord => "没有停靠记录，无需还原".to_string(),
+            Self::CorruptRecord => "停靠记录损坏，已清除".to_string(),
+            Self::GameClosed => "游戏窗口已关闭，停靠记录已清除".to_string(),
+            Self::Failed(msg) => format!("还原停靠记录失败（记录已保留）：{msg}"),
+        }
+    }
+}
+
+/// 启动兜底：按停靠记录把游戏窗口还原到原位置（C# `TryRestoreFromRecord`）。
+///
+/// 正常退出走 `Parker::stop()` 自己还原并清记录；这个入口只在上次是崩溃、
+/// 强杀或更新中断时才有用。两道保护不能省：
+/// 1. HWND 仍有效 **且属主进程名与记录一致**——游戏退出后 Windows 会把
+///    同一个 HWND 值复用给别的窗口，只查 `IsWindow` 会把无关窗口挪走还
+///    报告“已还原”；
+/// 2. 进程重启后 HWND 必然失效，按记录里的进程名重新找可见主窗口。
+/// 找不到就当游戏已关、清记录；`SetWindowPos` 被拒则保留记录下次再试
+/// （瞬时权限/焦点问题不该让窗口永远停在屏外）。
+#[cfg(target_os = "windows")]
+pub fn restore_from_record(data_dir: &Path) -> RestoreOutcome {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, IsIconic, IsWindow, IsWindowVisible, SetWindowPos, ShowWindow, HWND_TOP,
+        SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE,
+    };
+    use windows::core::BOOL;
+
+    let path = park_record_path(data_dir);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return RestoreOutcome::NoRecord,
+        // 读不出来（占用/瞬时 IO）保留记录，下次启动还能再试。
+        Err(e) => return RestoreOutcome::Failed(format!("读停靠记录失败：{e}")),
+    };
+    let rec: ParkRecord = match serde_json::from_str(&text) {
+        Ok(r) => r,
+        Err(_) => {
+            clear_park_record(data_dir);
+            return RestoreOutcome::CorruptRecord;
+        }
+    };
+
+    // 按进程名找主窗口（进程重启后旧 HWND 必然失效）。
+    struct FindCtx {
+        name: String,
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam.0 as *mut FindCtx) };
+        // 最小化的窗口 IsWindowVisible 仍为 true，不能排除——找到后下面会
+        // ShowWindow(SW_RESTORE)，这正是 C# 的口径。
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            return BOOL(1);
+        }
+        if same_process_name(&process_name_of_hwnd(hwnd), &ctx.name) {
+            ctx.found = Some(hwnd);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    let mut hwnd = HWND(rec.hwnd as isize as *mut core::ffi::c_void);
+    if hwnd.0.is_null()
+        || !unsafe { IsWindow(Some(hwnd)) }.as_bool()
+        || (rec.process_name.is_empty()
+            || !same_process_name(&process_name_of_hwnd(hwnd), &rec.process_name))
+    {
+        let mut ctx = FindCtx {
+            name: rec.process_name.clone(),
+            found: None,
+        };
+        unsafe {
+            let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut FindCtx as isize));
+        }
+        match ctx.found {
+            Some(h) => hwnd = h,
+            None => {
+                clear_park_record(data_dir);
+                return RestoreOutcome::GameClosed;
+            }
+        }
+    }
+
+    if unsafe { IsIconic(hwnd) }.as_bool() {
+        let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+    }
+    // 让开当前焦点（停靠时窗口本来就不该抢前台），并保留尺寸。
+    let ok = unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(HWND_TOP),
+            rec.left,
+            rec.top,
+            rec.width,
+            rec.height,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        )
+    };
+    if ok.is_err() {
+        return RestoreOutcome::Failed(format!(
+            "SetWindowPos 被拒绝（窗口受保护或权限不足），{}",
+            crate::restart::is_elevated()
+                .then_some("本程序已是管理员，请关闭后台停靠")
+                .unwrap_or("请以管理员身份重启本程序")
+        ));
+    }
+    clear_park_record(data_dir);
+    RestoreOutcome::Restored(rec.left, rec.top)
+}
+
 /// Linux 桩：停靠仅 Windows，返回明确错误（不假装成功）。
 #[cfg(not(target_os = "windows"))]
 pub struct Parker;
@@ -511,6 +654,27 @@ mod tests {
             !w2.observe(true, true, true, t0 + Duration::from_secs(3)),
             "WGC 捕获不触发"
         );
+    }
+
+    #[test]
+    fn process_name_matching_ignores_exe_suffix_and_case() {
+        // v2 记录写 "eFootball.exe"，C# 旧记录写 "eFootball"，
+        // 进程枚举拿到的大小写也可能不同——都算同一个游戏。
+        assert!(same_process_name("eFootball.exe", "eFootball"));
+        assert!(same_process_name("EFOOTBALL.EXE", "efootball.exe"));
+        assert!(same_process_name("eFootballOnline.exe", "eFootballOnline"));
+        assert!(!same_process_name("eFootball.exe", "eFootballOnline"));
+        assert!(!same_process_name("eFootball.exe", "explorer.exe"));
+    }
+
+    #[test]
+    fn restore_outcome_messages_are_user_readable() {
+        assert!(RestoreOutcome::Restored(120, 80).message().contains("120,80"));
+        assert!(RestoreOutcome::NoRecord.message().contains("无需还原"));
+        assert!(RestoreOutcome::GameClosed.message().contains("已关闭"));
+        assert!(RestoreOutcome::Failed("测试".into())
+            .message()
+            .contains("记录已保留"));
     }
 
     #[test]

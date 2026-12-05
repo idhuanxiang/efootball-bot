@@ -269,6 +269,15 @@ fn main() {
         "info",
         "启动阶段：宿主已建（配置/文件日志就绪），开始建 Tauri 应用",
     );
+    // 上次若是崩溃/强杀/更新中断，停靠记录还留着，游戏窗口可能停在屏外。
+    // 正常退出时 Parker::stop 已还原并清记录，这里会拿到 NoRecord；
+    // 正常重启（游戏没开）拿到 GameClosed 并清掉陈旧记录。
+    // 放在单实例检查之后：二次启动不该去动已有实例的窗口。
+    #[cfg(target_os = "windows")]
+    {
+        let outcome = parker::restore_from_record(host.data_dir());
+        file_log::write("info", &format!("启动停靠恢复：{}", outcome.message()));
+    }
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())

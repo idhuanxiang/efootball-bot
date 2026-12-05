@@ -3580,6 +3580,13 @@ mod tests {
 
     #[test]
     fn start_stop_cycle_on_linux_is_degraded_but_honest() {
+        // Windows 上本机游戏窗口最小化时启动门禁按设计拒绝，这不是本用例
+        // 要测的降级行为；不碰用户窗口，直接跳过。
+        #[cfg(target_os = "windows")]
+        if crate::tools::game_window_minimized() {
+            eprintln!("跳过：本机游戏窗口最小化，启动门禁按设计拒绝");
+            return;
+        }
         let host = BotHost::new();
         // 未知 id 拒绝。
         assert!(host.start("nope").is_err());
@@ -3640,6 +3647,11 @@ mod tests {
     /// 终态原因=降级退出）；会话头带版本/系统/exe。
     #[test]
     fn file_log_session_lines_on_start_stop() {
+        #[cfg(target_os = "windows")]
+        if crate::tools::game_window_minimized() {
+            eprintln!("跳过：本机游戏窗口最小化，启动门禁按设计拒绝");
+            return;
+        }
         let host = BotHost::new();
         let started = host.start("intl").expect("启动应成功");
         assert!(started.running);
