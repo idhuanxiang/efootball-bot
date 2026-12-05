@@ -77,7 +77,9 @@ use v2_input::PadSharedMapping;
 use v2_input::PadSink;
 
 /// 日志环形缓冲上限（条）。只记生命周期事件，不记每节拍。
-const LOG_CAP: usize = 500;
+// 右栏日志历史深度：500 条只够几分钟的挂机记录，翻两页就到底；
+// 2000 条约 300KB，够回看一整场，也不至于让 IPC 克隆变成负担。
+const LOG_CAP: usize = 2000;
 
 /// 后台线程 200ms 节拍（与 `BotEngine::run_step` 的取帧超时同拍）。
 const TICK_INTERVAL: Duration = Duration::from_millis(200);

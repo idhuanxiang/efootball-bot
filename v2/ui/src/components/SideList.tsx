@@ -39,12 +39,16 @@ export function SideList({
 
   return (
     <aside
-      className="w-full shrink-0 self-stretch lg:w-auto"
+      className="w-full shrink-0 self-start lg:w-auto"
       style={{ width: "100%", maxWidth: width }}
     >
       <div
         style={{
-          height: "100%",
+          // 三个页面（挂机 / 工具 / 关于）左栏统一高度：项数不同（5/7/2）时
+          // 不能各按内容长，否则切页会看到一条忽长忽短的面板。300 能放下
+          // 工具页 7 项（最高的一页），再多就内部滚动。
+          height: 300,
+          overflowY: "auto",
           borderRadius: 14,
           background: "var(--side-left)",
           border: "1px solid var(--border)",

@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Dwm::{
     DWM_TNP_RECTDESTINATION, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
 };
 #[cfg(target_os = "windows")]
-use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IsWindow};
 
 /// 已注册的缩略图。`dest` 是我们自己的窗口，`src` 是游戏窗口。
 struct Attached {
@@ -95,7 +95,7 @@ pub fn sync(dest: isize, rect: DwmRect) -> Result<String, String> {
             Some(a) if a.dest == dest => {
                 let alive = unsafe { IsWindow(Some(HWND(a.src as _))) }.as_bool();
                 if alive {
-                    Some(a.thumb)
+                    Some((a.thumb, a.src))
                 } else {
                     None
                 }
@@ -103,8 +103,8 @@ pub fn sync(dest: isize, rect: DwmRect) -> Result<String, String> {
             _ => None,
         }
     };
-    if let Some(thumb) = reuse {
-        update(thumb, rect)?;
+    if let Some((thumb, src)) = reuse {
+        update(thumb, src, rect)?;
         return Ok("DWM 零拷贝缩略图".to_string());
     }
 
@@ -119,15 +119,13 @@ pub fn sync(dest: isize, rect: DwmRect) -> Result<String, String> {
         let mut props = DWM_THUMBNAIL_PROPERTIES::default();
         props.dwFlags =
             DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY | DWM_TNP_OPACITY;
-        props.rcDestination = RECT {
-            left: rect.x,
-            top: rect.y,
-            right: rect.x + rect.w,
-            bottom: rect.y + rect.h,
-        };
+        // letterbox：只按源客户区等比缩放并居中（C# 版 UpdatePlacement 同口径）。
+        props.rcDestination = dest_rect(thumb, src_hwnd, rect);
         props.opacity = 255;
         props.fVisible = true.into();
-        props.fSourceClientAreaOnly = false.into();
+        // 关键：只取客户区。置 false 时 DWM 会把窗口边框/标题栏和外围阴影一起搬过来，
+        // 阴影是半透明的，会透出目标窗口背后的桌面与其它应用——就是“读到外部应用”。
+        props.fSourceClientAreaOnly = true.into();
         if let Err(e) = DwmUpdateThumbnailProperties(thumb, &props) {
             let _ = DwmUnregisterThumbnail(thumb);
             return Err(format!("DwmUpdateThumbnailProperties 失败（{e}）"));
@@ -146,21 +144,53 @@ pub fn sync(dest: isize, rect: DwmRect) -> Result<String, String> {
 }
 
 #[cfg(target_os = "windows")]
-fn update(thumb: isize, rect: DwmRect) -> Result<(), String> {
+fn update(thumb: isize, src: isize, rect: DwmRect) -> Result<(), String> {
     unsafe {
         let mut props = DWM_THUMBNAIL_PROPERTIES::default();
         props.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY;
-        props.rcDestination = RECT {
-            left: rect.x,
-            top: rect.y,
-            right: rect.x + rect.w,
-            bottom: rect.y + rect.h,
-        };
+        props.rcDestination = dest_rect(thumb, src, rect);
         props.fVisible = true.into();
-        props.fSourceClientAreaOnly = false.into();
+        props.fSourceClientAreaOnly = true.into();
         DwmUpdateThumbnailProperties(thumb, &props)
             .map_err(|e| format!("更新缩略图位置失败（{e}）"))
     }
+}
+
+/// 缩略图的目标矩形（目标窗口客户区物理像素）。
+///
+/// DWM 自己会把源拉伸**填满**整个目标矩形、不保比例，所以比例得自己算：
+/// 取源客户区宽高，按 `min(缩放比)` 等比缩到目标框内并居中（letterbox）。
+/// 这样窗口化运行、预览框比画面更扁/更高时，画面不会被压扁或拉宽。
+#[cfg(target_os = "windows")]
+fn dest_rect(thumb: isize, src: isize, rect: DwmRect) -> RECT {
+    let mut r = RECT {
+        left: rect.x,
+        top: rect.y,
+        right: rect.x + rect.w,
+        bottom: rect.y + rect.h,
+    };
+    let size = unsafe {
+        let mut c = RECT::default();
+        if GetClientRect(HWND(src as _), &mut c).is_ok() {
+            Some((c.right - c.left, c.bottom - c.top))
+        } else {
+            DwmQueryThumbnailSourceSize(thumb)
+                .ok()
+                .map(|s| (s.cx, s.cy))
+        }
+    };
+    if let Some((sw, sh)) = size {
+        if sw > 0 && sh > 0 {
+            let k = (rect.w as f32 / sw as f32).min(rect.h as f32 / sh as f32);
+            let w = ((sw as f32 * k).round() as i32).max(1);
+            let h = ((sh as f32 * k).round() as i32).max(1);
+            r.left = rect.x + (rect.w - w) / 2;
+            r.top = rect.y + (rect.h - h) / 2;
+            r.right = r.left + w;
+            r.bottom = r.top + h;
+        }
+    }
+    r
 }
 
 /// 源窗口是否还有合成表面（`DwmQueryThumbnailSourceSize` 返回 0 表示没有）。

@@ -269,7 +269,9 @@ function TitleBar({
           title="最小化"
           onClick={() => act((w) => w.minimize())}
         >
-          —
+          <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+            <path d="M0 5h10" stroke="currentColor" strokeWidth="1" />
+          </svg>
         </button>
         <button
           type="button"
@@ -278,7 +280,16 @@ function TitleBar({
           title={maximized ? "还原" : "最大化"}
           onClick={toggleMaximize}
         >
-          {maximized ? "▣" : "▢"}
+          {maximized ? (
+            <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
+              <rect x="0.5" y="2.5" width="7" height="7" stroke="currentColor" strokeWidth="1" />
+              <path d="M2.5 0.5h7v7" stroke="currentColor" strokeWidth="1" />
+            </svg>
+          ) : (
+            <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
+              <rect x="0.5" y="0.5" width="9" height="9" stroke="currentColor" strokeWidth="1" />
+            </svg>
+          )}
         </button>
         <button
           type="button"
@@ -287,7 +298,9 @@ function TitleBar({
           title="关闭"
           onClick={() => act((w) => w.close())}
         >
-          ✕
+          <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+            <path d="M0.5 0.5l9 9M9.5 0.5l-9 9" stroke="currentColor" strokeWidth="1" />
+          </svg>
         </button>
       </div>
     </header>
@@ -422,7 +435,7 @@ function Shell() {
     <ToastProvider>
       <EventToastBridge onGoLogs={() => goTools("logs")} />
       <StartupUpdateWatcher onGoUpdate={goUpdate} />
-      <div className="flex h-full flex-col">
+      <div className="app-shell flex h-full flex-col">
       {/*
         * 顶栏（含胶囊导航）始终渲染：旧侧栏导航在纯浏览器预览下也有，
         * 只在 Tauri 下渲染会让浏览器预览失去导航。窗口按钮在浏览器下

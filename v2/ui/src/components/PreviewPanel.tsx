@@ -262,14 +262,22 @@ export const PreviewPanel = memo(function PreviewPanel({
       ref={boxRef}
       className="relative flex w-full items-center justify-center overflow-hidden rounded-xl"
       style={{
-        aspectRatio: "16 / 9",
-        background: "var(--side-left)",
-        border: "1px solid var(--border)",
+        // C 版右栏预览框是固定 Height=176：宽度变化时只改横向裁切/留边，
+        // 高度不跟着窗口或栏宽无限长（画面用 object-contain 保证完整）。
+        height: bare ? 176 : undefined,
+        aspectRatio: bare ? undefined : "16 / 9",
+        // DWM 生效时铺纯黑：缩略图按比例居中，四周留出的就是黑边（视频感），
+        // 不再透出卡片底色。
+        background: dwmState === "on" ? "#000" : "var(--side-left)",
+        border: dwmState === "on" ? "none" : "1px solid var(--border)",
       }}
     >
       {dwmState === "on" ? (
-        <span className="text-xs" style={{ color: "var(--text-muted)" }}>
-          实时画面（DWM 零拷贝）
+        <span
+          className="absolute bottom-1 left-2 text-[10px]"
+          style={{ color: "var(--text-muted)", opacity: 0.45 }}
+        >
+          DWM 零拷贝
         </span>
       ) : frame ? (
         <img

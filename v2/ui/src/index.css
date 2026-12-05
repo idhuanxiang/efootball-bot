@@ -12,7 +12,8 @@
   --text-primary: #f4f4f5;
   --text-secondary: #a1a1aa;
   --text-muted: #71717a;
-  --border: rgba(255, 255, 255, 0.08);
+  /* C 版 CardBorder = #20FFFFFF（12.5%）；8% 在亮背景上几乎看不见卡片轮廓 */
+  --border: rgba(255, 255, 255, 0.11);
   /* 开关拇指：默认白色；霜银主题用深色（见 silver 块，K7）。 */
   --toggle-thumb: #fff;
   /*
@@ -227,6 +228,18 @@ html:not(.in-tauri) body {
 }
 
 /*
+ * 窗口底（对齐 C# 版「半透明黑 + 系统 Acrylic」）。
+ * Tauri 的 transparent 窗口没有系统 Acrylic：整层直接透明时，亮色壁纸会
+ * 透过卡片把界面冲成一片灰白（对比度掉一半）。这里垫一层带主题色的深底
+ * 再模糊，深色毛玻璃的观感才立得住，同时仍能透出壁纸的色相。
+ */
+html.in-tauri .app-shell {
+  background: color-mix(in srgb, var(--bg) 88%, transparent);
+  backdrop-filter: blur(32px) saturate(120%);
+  -webkit-backdrop-filter: blur(32px) saturate(120%);
+}
+
+/*
  * 减弱动态门控：<html data-motion="reduced"> 时强制关闭一切
  * CSS 动画与过渡；Framer Motion 侧由 MotionConfig reducedMotion
  * 接管（见 motion.tsx），JS 驱动的位移动画同样停下。
@@ -253,23 +266,36 @@ html[data-motion="reduced"] *::after {
 }
 
 /* F9：自定义标题栏窗口按钮（跟随主题，不用白底）。 */
+/* 窗口控制钮：C 版走 WPF-UI TitleBar（46x32、10px 细线图标），
+   原来这里是「— ▢ ✕」三个字符，字号与字形由字体决定，三颗按钮宽度与
+   墨色对不齐。统一成 46x32 + 矢量图标。 */
 .titlebar-btn {
   display: flex;
-  height: 100%;
-  width: 44px;
+  height: 32px;
+  width: 46px;
   align-items: center;
   justify-content: center;
   color: var(--text-secondary);
   background: transparent;
   border: none;
+  border-radius: 8px;
   cursor: pointer;
-  font-size: 13px;
   line-height: 1;
+  transition: background-color 0.12s ease, color 0.12s ease;
 }
 
 .titlebar-btn:hover {
   background: var(--card);
   color: var(--text-primary);
+}
+
+.titlebar-btn:active {
+  background: var(--border);
+}
+
+.titlebar-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .titlebar-btn-close:hover {
@@ -358,4 +384,36 @@ html[data-motion="reduced"] *::after {
   background: var(--danger);
   border-color: var(--danger);
   color: #fff;
+}
+
+
+/* 细节：滚动条与选中色。WebView2 默认滚动条是浅灰系统样式，在深色毛玻璃里
+   会跳出来一截亮条；统一成半透明白、无轨道，hover 才提亮。 */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+}
+*::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border: 3px solid transparent;
+  border-radius: 8px;
+  background-clip: content-box;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.26);
+  background-clip: content-box;
+}
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+::selection {
+  background: color-mix(in srgb, var(--accent) 38%, transparent);
+  color: var(--text-primary);
 }

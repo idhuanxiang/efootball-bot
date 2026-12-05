@@ -284,6 +284,8 @@ interface RowDef {
   badge?: string;
   /** 原版黄色警告行（如“全屏模式无法移出”）。 */
   warn?: string;
+  /** 宽表单条目：说明在上、控件在下（C# 版整块卡片形态）。 */
+  stack?: boolean;
   keywords: string;
   /** 参与 dirty 比较与恢复默认的配置路径（点分，如 Timing.HumanPacingEnabled）。 */
   paths?: string[];
@@ -1608,6 +1610,7 @@ export default function SettingsPage({
         id: "notify",
         section: "通知与远程监控",
         title: "Webhook 通知",
+        stack: true,
         desc: (
           <>
             挂机事件（完赛 / 满级 / 异常 / 警告 / 摘要）可实时推送到微信或群机器人；留空不发送，改动下次开始挂机生效。
@@ -1655,7 +1658,7 @@ export default function SettingsPage({
             </label>
           );
           return (
-            <span className="flex min-w-0 max-w-full flex-col items-end gap-2">
+            <span className="flex min-w-0 max-w-[680px] flex-col items-start gap-2">
               <span className="flex flex-wrap items-end gap-2">
                 <label
                   className="flex flex-col gap-1 text-xs"
@@ -1692,7 +1695,7 @@ export default function SettingsPage({
                   />
                 </label>
               </span>
-              <span className="flex flex-wrap justify-end gap-x-3 gap-y-2">
+              <span className="flex flex-wrap justify-start gap-x-3 gap-y-2">
                 {sw("OnStop", "停止时推送")}
                 {sw("OnError", "异常时推送")}
                 {sw("OnMatchDone", "每场完成推送")}
@@ -1785,6 +1788,7 @@ export default function SettingsPage({
         id: "lan",
         section: "通知与远程监控",
         title: "局域网监控",
+        stack: true,
         desc: "手机同 WiFi 打开地址查看运行状态与日志、远程暂停/继续；Token 为空时只允许查看、禁止操作。服务随挂机启动自动开启（需先保存开启）。",
         keywords: "局域网 LAN 监控 手机 远程 monitor",
         paths: ["Monitor.Enabled", "Monitor.Port", "Monitor.Token"],
@@ -2363,7 +2367,7 @@ export default function SettingsPage({
                         {r.render(draft, patch)}
                       </div>
                     ) : (
-                      <SettingRow key={r.id} title={r.title} desc={r.desc} badge={r.badge} warn={r.warn}>
+                      <SettingRow key={r.id} title={r.title} desc={r.desc} badge={r.badge} warn={r.warn} stack={r.stack}>
                         {r.render(draft, patch)}
                         {isDirty(r) ? (
                           <GhostButton

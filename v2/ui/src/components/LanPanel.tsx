@@ -118,8 +118,8 @@ export function LanPanel({
   const token = monitor?.Token ?? "";
 
   return (
-    <span className="flex max-w-md flex-col items-end gap-2">
-      <span className="flex flex-wrap items-center justify-end gap-2 text-sm">
+    <span className="flex max-w-[680px] flex-col items-start gap-2">
+      <span className="flex flex-wrap items-end gap-2 text-sm">
         <Toggle
           label="局域网监控"
           checked={enabled}
@@ -141,7 +141,7 @@ export function LanPanel({
         可看实时日志、对局动态并远程暂停/继续/单步（仅监听局域网，不上传任何数据）。
       </Muted>
       <label
-        className="flex flex-col items-end gap-1 text-xs"
+        className="flex flex-col items-start gap-1 text-xs"
         style={{ color: "var(--text-muted)" }}
       >
         Token
@@ -160,7 +160,7 @@ export function LanPanel({
           }}
         />
       </label>
-      <span className="flex flex-wrap items-center justify-end gap-2">
+      <span className="flex flex-wrap items-center gap-2">
         {status?.running ? (
           <GhostButton onClick={() => void onStop()} disabled={busy}>
             {busy ? "处理中…" : "停止服务"}
@@ -187,14 +187,14 @@ export function LanPanel({
           </>
         ) : null}
       </span>
-      <span className="text-right text-sm" style={{ color: "var(--text-secondary)" }}>
+      <span className="text-left text-sm" style={{ color: "var(--text-secondary)" }}>
         {statusError ??
           (status?.running
             ? `运行中：${status.url}（端口 ${status.port}）`
             : "未运行")}
       </span>
       {msg ? (
-        <span className="text-right text-xs" style={{ color: "var(--text-secondary)" }}>
+        <span className="text-left text-xs" style={{ color: "var(--text-secondary)" }}>
           {msg}
         </span>
       ) : null}

@@ -232,7 +232,9 @@ function BotRailLog({ tall }: { tall?: boolean }) {
 
   const load = useCallback(async () => {
     try {
-      const entries = await getLogs(300);
+      // 回填 1200 条：后端环形缓冲 2000，滚动上翻时按需加渲染窗口
+      //（原来取 300 条，翻到顶就没了，看着像“日志不完整”）。
+      const entries = await getLogs(1200);
       const fp = entries
         .map((e) => `${e.ts}|${e.level}|${e.message}`)
         .join("\n");
@@ -269,7 +271,7 @@ function BotRailLog({ tall }: { tall?: boolean }) {
       seen.add(k);
       out.push(e);
     }
-    return out.slice(0, 300);
+    return out.slice(0, 1200);
   }, [events, polled]);
 
   const visible = useMemo(() => {
@@ -291,6 +293,16 @@ function BotRailLog({ tall }: { tall?: boolean }) {
     });
   }, [merged, filter, query, onlyAbnormal, clearedAt]);
 
+  // 顺序：merged 是「最新在前」（事件流与 get_logs 都是倒序），而界面是从上往下
+  // 追加、自动跟随底部——所以这里翻回「旧→新」，否则滚到底看到的是最早一条。
+  const ordered = useMemo(() => [...visible].reverse(), [visible]);
+  // 渲染窗口：先画最近 400 条，上翻到顶再加 400，避免一次塞进上千个节点。
+  const [shown, setShown] = useState(400);
+  const rows = useMemo(
+    () => ordered.slice(Math.max(0, ordered.length - shown)),
+    [ordered, shown],
+  );
+
   const scrollToLatest = useCallback(() => {
     const el = listRef.current;
     if (!el) return;
@@ -303,11 +315,20 @@ function BotRailLog({ tall }: { tall?: boolean }) {
   const onScroll = useCallback(() => {
     const el = listRef.current;
     if (!el) return;
+    if (el.scrollTop < 40 && ordered.length > shown) {
+      const before = el.scrollHeight;
+      setShown((n) => n + 400);
+      requestAnimationFrame(() => {
+        const now = listRef.current;
+        if (now) now.scrollTop = now.scrollHeight - before + 40;
+      });
+      return;
+    }
     const bottom = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
     atBottomRef.current = bottom;
     setAtBottom(bottom);
     if (bottom) setUnread(0);
-  }, []);
+  }, [ordered.length, shown]);
 
   // 新日志到时：在底部就跟随滚动；已上翻则只记未读数。
   useEffect(() => {
@@ -396,13 +417,13 @@ function BotRailLog({ tall }: { tall?: boolean }) {
         <div
           ref={listRef}
           onScroll={onScroll}
-          className={`overflow-y-auto overflow-x-hidden rounded-xl px-1 py-1 font-mono text-[11.5px] ${tall ? "max-h-[62vh]" : "max-h-[38vh]"}`}
+          className={`overflow-y-auto overflow-x-hidden rounded-lg px-1 py-1 font-mono text-[11.5px] ${tall ? "max-h-[66vh]" : "max-h-[46vh]"}`}
           style={{
-            background: "var(--side-left)",
-            border: "1px solid var(--border)",
+            // 无边框：与卡片同底，只留一点更深的压感，不再画一圈描边
+            background: "rgba(0, 0, 0, 0.12)",
           }}
         >
-          {visible.length === 0 ? (
+          {rows.length === 0 ? (
             <p
               className="px-3 py-6 text-center leading-5"
               style={{ color: "var(--text-muted)", fontFamily: "inherit" }}
@@ -412,10 +433,10 @@ function BotRailLog({ tall }: { tall?: boolean }) {
               上翻可暂停跟随，右下角按钮回到最新
             </p>
           ) : (
-            visible.map((e, i) => (
+            rows.map((e, i) => (
               <div
                 key={`${e.ts}|${e.level}|${e.message}#${i}`}
-                className="cursor-default whitespace-pre-wrap break-words rounded px-1.5 py-[3px] leading-[18px] hover:brightness-125"
+                className="cursor-default whitespace-pre-wrap rounded px-1.5 py-[4px] leading-[19px] [overflow-wrap:anywhere] hover:brightness-125"
                 title="双击复制这一行"
                 onDoubleClick={() =>
                   copyText(
@@ -876,15 +897,15 @@ export default function BotPage({
           <PreviewPanel bare intervalMs={config?.PreviewIntervalMs} />
         ) : (
           <div
-            className="flex min-h-40 flex-col items-center justify-center gap-2 rounded-xl"
+            className="flex h-[176px] w-full flex-col items-center justify-center gap-2 rounded-xl"
             style={{
               background: "#000",
               border: "1px solid var(--border)",
             }}
           >
             <svg
-              width="40"
-              height="40"
+              width="34"
+              height="34"
               viewBox="0 0 24 24"
               fill="none"
               stroke="var(--text-muted)"
@@ -898,7 +919,7 @@ export default function BotPage({
               <line x1="12" y1="17" x2="12" y2="21" />
               <line x1="3" y1="3" x2="21" y2="21" />
             </svg>
-            <span className="text-sm" style={{ color: "var(--text-muted)" }}>
+            <span className="text-sm" style={{ color: "var(--text-secondary)" }}>
               预览未开启
             </span>
             <span className="text-xs" style={{ color: "var(--text-muted)" }}>

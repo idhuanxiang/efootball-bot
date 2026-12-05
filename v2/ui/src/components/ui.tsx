@@ -365,12 +365,17 @@ export function Checkbox({
 }
 
 /** 一行设置：左标题+说明，右控件。badge 为原版「建议保持/建议开启」类
- * 小徽标，warn 为原版黄色警告行（如“全屏模式无法移出”）。 */
+ * 小徽标，warn 为原版黄色警告行（如“全屏模式无法移出”）。
+ *
+ * `stack` 用于宽表单条目（Webhook、局域网监控这类一屏塞五六行控件的）：
+ * 说明整行铺开、控件另起一行左对齐，对齐 C# 版「整块卡片竖排」的形态。
+ * 左右两列版本对这类内容必然打架——右列 max-content 一超标，左列就被压成竖排单字。 */
 export function SettingRow({
   title,
   desc,
   badge,
   warn,
+  stack = false,
   children,
 }: {
   title: string;
@@ -378,42 +383,62 @@ export function SettingRow({
   desc?: ReactNode;
   badge?: string;
   warn?: string;
+  /** true = 标题/说明在上、控件在下（宽表单条目）。 */
+  stack?: boolean;
   children: ReactNode;
 }) {
+  const head = (
+    <>
+      <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
+        <span>{title}</span>
+        {badge ? (
+          <span
+            className="rounded-full px-2 py-0.5 text-xs font-medium"
+            style={{
+              background: "var(--side-left)",
+              border: "1px solid var(--border)",
+              color: "var(--text-secondary)",
+            }}
+          >
+            {badge}
+          </span>
+        ) : null}
+      </div>
+      {desc ? (
+        <div className="mt-0.5 max-w-[680px] break-words text-xs" style={{ color: "var(--text-secondary)" }}>
+          {desc}
+        </div>
+      ) : null}
+      {warn ? (
+        <div className="mt-0.5 break-words text-xs" style={{ color: "var(--warn)" }}>
+          {warn}
+        </div>
+      ) : null}
+    </>
+  );
+
+  if (stack) {
+    return (
+      <div className="border-b py-3 last:border-b-0" style={{ borderColor: "var(--border)" }}>
+        {head}
+        <div className="mt-2 flex min-w-0 max-w-full flex-wrap items-center gap-2">
+          {children}
+        </div>
+      </div>
+    );
+  }
+
   // items-start：右列出现多行状态框时，垂直居中会让控件"飘"在标题下方
   // 看起来错位（单行 Toggle 与标题差 2px，肉眼不可见）。
+  // 外层 flex-wrap：左列被压到 12rem 以下时右列整块换行，不会把标题挤成竖排。
   return (
-    <div className="flex items-start justify-between gap-4 border-b py-3 last:border-b-0"
+    <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2 border-b py-3 last:border-b-0"
       style={{ borderColor: "var(--border)" }}
     >
-      {/* 左列吃剩余空间（flex-1 + min-w-0）：右侧出现多行状态框/长路径时，
-          旧版没有 flex-1，长内容会把左列标题挤成竖排单字、整行撑出卡片。 */}
-      <div className="min-w-0 flex-1">
-        <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
-          <span>{title}</span>
-          {badge ? (
-            <span
-              className="rounded-full px-2 py-0.5 text-xs font-medium"
-              style={{
-                background: "var(--side-left)",
-                border: "1px solid var(--border)",
-                color: "var(--text-secondary)",
-              }}
-            >
-              {badge}
-            </span>
-          ) : null}
-        </div>
-        {desc ? (
-          <div className="mt-0.5 break-words text-xs" style={{ color: "var(--text-secondary)" }}>
-            {desc}
-          </div>
-        ) : null}
-        {warn ? (
-          <div className="mt-0.5 break-words text-xs" style={{ color: "var(--warn)" }}>
-            {warn}
-          </div>
-        ) : null}
+      {/* 左列吃剩余空间（flex-1），但留 12rem 下限：右列 max-content 很长时
+          旧版 min-w-0 会把左列压到 0（标题溢出、说明逐字竖排）。 */}
+      <div className="min-w-[12rem] max-w-full flex-1">
+        {head}
       </div>
       {/* 右列可收缩（min-w-0）+ 换行（flex-wrap）+ 不超出行宽（max-w-full）：
           长路径/长状态在框内折行，而不是把卡片顶宽、出现横向滚动条。 */}
