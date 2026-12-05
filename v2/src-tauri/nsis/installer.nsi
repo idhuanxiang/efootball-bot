@@ -25,6 +25,7 @@ ManifestDPIAwareness PerMonitorV2
 {{/if}}
 
 !include MUI2.nsh
+!include "nsDialogs.nsh"
 !include FileFunc.nsh
 !include x64.nsh
 !include WordFunc.nsh
@@ -118,6 +119,19 @@ Var ExistingVersion
 ; How ${VERSION} compares to the version of a previous installation,
 ; 0 if equal, 1 if we are upgrading and -1 if we are downgrading
 Var VersionCompareResult
+
+; ---- Custom brand pages (welcome + finish) ----
+; Control handles and font handles for the custom nsDialogs pages.
+Var CustomDlg
+Var CustomFontHeadline
+Var CustomFontTitle
+Var CustomFontBody
+Var CustomHwndGlow
+Var CustomHwndLogo
+Var CustomHwndPathEdit
+Var CustomHwndBrowse
+Var CustomHwndCheckDesktop
+Var CustomHwndCheckRun
 
 ; Macros and variables only, with no instructions and no dependency on installer
 ; state, so that they stay safe to include from anywhere in a template
@@ -228,18 +242,15 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 !define MUI_BGCOLOR "0A0A0C"
 !define MUI_TEXTCOLOR "F5F5F7"
 !define MUI_INSTFILESPAGE_COLORS "F5F5F7 0A0A0C"
-; Welcome / finish copy in the app's voice (Chinese). Installer ships
-; SimpChinese (see tauri.conf.json `languages`), installer is Unicode.
-!define MUI_WELCOMEPAGE_TITLE "欢迎使用 eFootball Bot"
-!define MUI_WELCOMEPAGE_TEXT "把比赛跑完，剩下的交给它。$\r$\n$\r$\n本向导会将 eFootball Bot 安装到你的电脑上。安装完成后即可开始挂机。"
-!define MUI_FINISHPAGE_TITLE "安装完成"
-!define MUI_FINISHPAGE_TEXT "eFootball Bot 已安装完成。$\r$\n$\r$\n下面可以勾选创建桌面快捷方式、立即运行。"
-!define MUI_FINISHPAGE_RUN_TEXT "运行 eFootball Bot"
+; Welcome / finish copy lives in the custom nsDialogs pages below
+; (CustomWelcomeShow / CustomFinishShow). Installer ships SimpChinese
+; (see tauri.conf.json `languages`), installer is Unicode.
 
 ; Installer pages, must be ordered as they appear
-; 1. Welcome Page
-!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
-!insertmacro MUI_PAGE_WELCOME
+; 1. Custom welcome page: brand look + install directory
+;    (replaces MUI welcome + directory pages; matches mockup 1:
+;    dark page, big headline, path field, standard wizard buttons)
+Page custom CustomWelcomeShow CustomWelcomeLeave
 
 ; 2. License Page (if defined)
 !if "${LICENSE}" != ""
@@ -258,40 +269,183 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 !include "pages\reinstall.nsh"
 Page custom PageReinstall PageLeaveReinstall
 
-; 5. Choose install directory page
-!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
-!insertmacro MUI_PAGE_DIRECTORY
-
-; 6. Start menu shortcut page
-!if "${STARTMENUFOLDER}" != ""
-  !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
-  !define MUI_STARTMENUPAGE_DEFAULTFOLDER "${STARTMENUFOLDER}"
-!else
-  !define MUI_PAGE_CUSTOMFUNCTION_PRE Skip
-!endif
-!insertmacro MUI_PAGE_STARTMENU Application $AppStartMenuFolder
-
-; 7. Installation page
+; 5. Installation page (kept as MUI: sections run while it shows)
 !insertmacro MUI_PAGE_INSTFILES
 
-; 8. Finish page
-;
-; Don't auto jump to finish page after installation page,
-; because the installation page has useful info that can be used debug any issues with the installer.
-!define MUI_FINISHPAGE_NOAUTOCLOSE
-; Use show readme button in the finish page as a button create a desktop shortcut
-!define MUI_FINISHPAGE_SHOWREADME
-!define MUI_FINISHPAGE_SHOWREADME_TEXT "$(createDesktop)"
-!define MUI_FINISHPAGE_SHOWREADME_FUNCTION CreateOrUpdateDesktopShortcut
-; Show run app after installation.
-!define MUI_FINISHPAGE_RUN
-!define MUI_FINISHPAGE_RUN_FUNCTION RunMainBinary
-!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
-; Allow hooks to `!undef` or redefine the finish page defines above
-!ifmacrodef NSIS_HOOK_PREFINISHPAGE
-  !insertmacro NSIS_HOOK_PREFINISHPAGE
-!endif
-!insertmacro MUI_PAGE_FINISH
+; 6. Custom finish page (brand look; replaces MUI finish page)
+;    The NSIS_HOOK_PREFINISHPAGE hook used to redefine MUI finish defines;
+;    there are no MUI finish defines anymore, so the hook is not called.
+Page custom CustomFinishShow CustomFinishLeave
+
+
+; ---- Custom brand pages (welcome + finish) ----
+; Layout is in dialog units; the installer dialog is ~316u x ~214u.
+; The dialog background is flat 0A0A0C (SetCtlColors); the glow bitmap
+; fades to 0A0A0C at its edges so its rectangle stays invisible.
+; Standard wizard buttons are used (Next relabelled to the action);
+; Back/Cancel are hidden where they make no sense.
+; Visual fine-tuning needs a real-machine install to confirm.
+
+Function CustomCreateFonts
+  ${If} $CustomFontHeadline = 0
+    System::Call "GDI32::CreateFont(i -30, i 0, i 0, i 0, i 700, i 0, i 0, i 0, i 134, i 0, i 0, i 0, i 0, t 'Microsoft YaHei') i.r0"
+    StrCpy $CustomFontHeadline $0
+    System::Call "GDI32::CreateFont(i -16, i 0, i 0, i 0, i 700, i 0, i 0, i 0, i 134, i 0, i 0, i 0, i 0, t 'Microsoft YaHei') i.r0"
+    StrCpy $CustomFontTitle $0
+    System::Call "GDI32::CreateFont(i -13, i 0, i 0, i 0, i 400, i 0, i 0, i 0, i 134, i 0, i 0, i 0, i 0, t 'Microsoft YaHei') i.r0"
+    StrCpy $CustomFontBody $0
+  ${EndIf}
+FunctionEnd
+
+Function CustomSetLabelFont
+  ; $0 = control hwnd, $1 = font handle (0 = leave the default font)
+  ${If} $1 <> 0
+    SendMessage $0 48 $1 1
+  ${EndIf}
+FunctionEnd
+
+Function CustomBrowse
+  nsDialogs::SelectFolderDialog "选择安装位置" "$INSTDIR"
+  Pop $0
+  ${If} $0 != "error"
+    ${NSD_SetText} $CustomHwndPathEdit $0
+  ${EndIf}
+FunctionEnd
+
+Function CustomWelcomeShow
+  ${If} $PassiveMode = 1
+    Abort
+  ${EndIf}
+  Call CustomCreateFonts
+  nsDialogs::Create 1044
+  Pop $CustomDlg
+  ${If} $CustomDlg = error
+    Abort
+  ${EndIf}
+  SetCtlColors $CustomDlg "F5F5F7" "0A0A0C"
+  ; glow decoration, top right (bitmap fades to the dialog color)
+  ${NSD_CreateBitmap} 190u 8u 120u 120u ""
+  Pop $CustomHwndGlow
+  ${NSD_SetImage} $CustomHwndGlow "$PLUGINSDIR\custom-glow.bmp" ""
+  ; logo + app name
+  ${NSD_CreateBitmap} 12u 10u 36u 36u ""
+  Pop $CustomHwndLogo
+  ${NSD_SetImage} $CustomHwndLogo "$PLUGINSDIR\custom-logo.bmp" ""
+  ${NSD_CreateLabel} 54u 18u 140u 14u "eFootball Bot"
+  Pop $0
+  StrCpy $1 $CustomFontTitle
+  Call CustomSetLabelFont
+  SetCtlColors $0 "F5F5F7" "transparent"
+  ; headline
+  ${NSD_CreateLabel} 12u 70u 290u 22u "把比赛跑完，"
+  Pop $0
+  StrCpy $1 $CustomFontHeadline
+  Call CustomSetLabelFont
+  SetCtlColors $0 "F5F5F7" "transparent"
+  ${NSD_CreateLabel} 12u 94u 290u 22u "剩下的交给它。"
+  Pop $0
+  StrCpy $1 $CustomFontHeadline
+  Call CustomSetLabelFont
+  SetCtlColors $0 "F5F5F7" "transparent"
+  ; tagline
+  ${NSD_CreateLabel} 12u 120u 290u 10u "eFootball Bot ${VERSION}  ·  国际服 Steam 挂机助手"
+  Pop $0
+  StrCpy $1 $CustomFontBody
+  Call CustomSetLabelFont
+  SetCtlColors $0 "9AA3B2" "transparent"
+  ; install path
+  ${NSD_CreateLabel} 12u 142u 100u 9u "安装位置"
+  Pop $0
+  StrCpy $1 $CustomFontBody
+  Call CustomSetLabelFont
+  SetCtlColors $0 "9AA3B2" "transparent"
+  ${NSD_CreateText} 12u 152u 215u 14u "$INSTDIR"
+  Pop $CustomHwndPathEdit
+  SetCtlColors $CustomHwndPathEdit "E8E8E8" "1E212A"
+  ${NSD_CreateButton} 232u 152u 60u 14u "浏览..."
+  Pop $CustomHwndBrowse
+  ${NSD_OnClick} $CustomHwndBrowse CustomBrowse
+  ; Next is the install action on this page
+  GetDlgItem $0 $HWNDPARENT 1
+  SendMessage $0 12 0 "STR:安装"
+  nsDialogs::Show
+FunctionEnd
+
+Function CustomWelcomeLeave
+  ${NSD_GetText} $CustomHwndPathEdit $0
+  ${If} $0 == ""
+    MessageBox MB_ICONEXCLAMATION "请先选择一个安装位置。"
+    Abort
+  ${EndIf}
+  StrCpy $INSTDIR $0
+  ; Start menu folder keeps the configured default (no page anymore)
+  StrCpy $AppStartMenuFolder "${STARTMENUFOLDER}"
+FunctionEnd
+
+Function CustomFinishShow
+  ${If} $PassiveMode = 1
+    Abort
+  ${EndIf}
+  Call CustomCreateFonts
+  nsDialogs::Create 1044
+  Pop $CustomDlg
+  ${If} $CustomDlg = error
+    Abort
+  ${EndIf}
+  SetCtlColors $CustomDlg "F5F5F7" "0A0A0C"
+  ${NSD_CreateBitmap} 190u 8u 120u 120u ""
+  Pop $CustomHwndGlow
+  ${NSD_SetImage} $CustomHwndGlow "$PLUGINSDIR\custom-glow.bmp" ""
+  ${NSD_CreateBitmap} 12u 10u 36u 36u ""
+  Pop $CustomHwndLogo
+  ${NSD_SetImage} $CustomHwndLogo "$PLUGINSDIR\custom-logo.bmp" ""
+  ${NSD_CreateLabel} 54u 18u 140u 14u "eFootball Bot"
+  Pop $0
+  StrCpy $1 $CustomFontTitle
+  Call CustomSetLabelFont
+  SetCtlColors $0 "F5F5F7" "transparent"
+  ${NSD_CreateLabel} 12u 70u 290u 22u "安装完成"
+  Pop $0
+  StrCpy $1 $CustomFontHeadline
+  Call CustomSetLabelFont
+  SetCtlColors $0 "F5F5F7" "transparent"
+  ${NSD_CreateLabel} 12u 100u 290u 10u "eFootball Bot 已安装完成。"
+  Pop $0
+  StrCpy $1 $CustomFontBody
+  Call CustomSetLabelFont
+  SetCtlColors $0 "F5F5F7" "transparent"
+  ${NSD_CreateLabel} 12u 116u 290u 10u "下面可以勾选创建桌面快捷方式、立即运行。"
+  Pop $0
+  StrCpy $1 $CustomFontBody
+  Call CustomSetLabelFont
+  SetCtlColors $0 "F5F5F7" "transparent"
+  ${NSD_CreateCheckbox} 12u 142u 220u 10u "创建桌面快捷方式"
+  Pop $CustomHwndCheckDesktop
+  SetCtlColors $CustomHwndCheckDesktop "F5F5F7" "transparent"
+  ${NSD_CreateCheckbox} 12u 160u 220u 10u "运行 eFootball Bot"
+  Pop $CustomHwndCheckRun
+  SetCtlColors $CustomHwndCheckRun "F5F5F7" "transparent"
+  ${NSD_Check} $CustomHwndCheckRun
+  ; Next finishes the installer; no going back or cancelling here
+  GetDlgItem $0 $HWNDPARENT 1
+  SendMessage $0 12 0 "STR:完成"
+  GetDlgItem $0 $HWNDPARENT 2
+  ShowWindow $0 0
+  GetDlgItem $0 $HWNDPARENT 3
+  ShowWindow $0 0
+  nsDialogs::Show
+FunctionEnd
+
+Function CustomFinishLeave
+  ${NSD_GetState} $CustomHwndCheckDesktop $0
+  ${If} $0 = 1
+    Call CreateOrUpdateDesktopShortcut
+  ${EndIf}
+  ${NSD_GetState} $CustomHwndCheckRun $0
+  ${If} $0 = 1
+    Call RunMainBinary
+  ${EndIf}
+FunctionEnd
 
 Function RunMainBinary
   nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
@@ -345,6 +499,11 @@ Function .onInit
   !endif
 
   !insertmacro SetContext
+
+  ; Extract custom page artwork (welcome/finish pages)
+  InitPluginsDir
+  File /oname=$PLUGINSDIR\custom-logo.bmp "${TAURIDIR}/nsis/custom-logo.bmp"
+  File /oname=$PLUGINSDIR\custom-glow.bmp "${TAURIDIR}/nsis/custom-glow.bmp"
 
   ${If} $INSTDIR != "${PLACEHOLDER_INSTALL_DIR}"
     ; Remember the install dir passed with `/D=`,
