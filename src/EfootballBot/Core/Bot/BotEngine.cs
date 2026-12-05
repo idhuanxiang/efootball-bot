@@ -1208,12 +1208,14 @@ public sealed class BotEngine : IDisposable
                 // 代理模式：系统槽位无关紧要，真实手柄可以照常插着；只验证"游戏真的读到了"。
                 LogInternal("进程内代理已接管：按键只在游戏进程内生效，系统 XInput 与前台其他应用不受影响",
                     LogLevel.Success);
-                if (!proxy.WaitForProxy(ProxyPad.DefaultProbeTimeoutMs))
+                // 探测是同步轮询（最长 15s），放到线程池，避免开始挂机时卡住 UI 线程。
+                bool proxyReady = await Task.Run(() => proxy.WaitForProxy(ProxyPad.DefaultProbeTimeoutMs));
+                if (!proxyReady)
                 {
                     // 游戏刚启动/还在启动画面时，代理 DLL 往往已经加载，但游戏尚未调用
                     // XInputGetState，proxySeenMs 不会更新。先确认模块是否真的加载，
                     // 已加载就继续运行并等待首次输入，避免误报“无法接管手柄”。
-                    if (IsProxyModuleLoaded(_window.ProcessId))
+                    if (await Task.Run(() => IsProxyModuleLoaded(_window.ProcessId)))
                     {
                         LogInternal("[手柄代理] 代理 DLL 已加载，但游戏尚未开始轮询手柄；" +
                             "继续挂机，等待游戏首次读取输入", LogLevel.Warn);
