@@ -501,7 +501,9 @@ mod win {
 
     unsafe extern "system" fn keyboard_proc(n_code: i32, w_param: usize, l_param: isize) -> isize {
         let mut next_hook = 0isize;
-        if n_code >= 0 {
+        // P2-22：l_param 为空时不解引用，直接放行（Windows 保证 n_code >= 0 时有效，
+        // 这里是防御性检查，消除最后一丝不确定）。
+        if n_code >= 0 && l_param != 0 {
             let msg = w_param as u32;
             let vk = unsafe { *(l_param as *const Kbdllhookstruct) }.vk_code as u16;
             let mut guard = hook_shared().lock().unwrap_or_else(|e| e.into_inner());
@@ -525,7 +527,8 @@ mod win {
 
     unsafe extern "system" fn mouse_proc(n_code: i32, w_param: usize, l_param: isize) -> isize {
         let mut next_hook = 0isize;
-        if n_code >= 0 {
+        // P2-22：同键盘钩子，l_param 为空时直接放行。
+        if n_code >= 0 && l_param != 0 {
             let msg = w_param as u32;
             let mouse_data = unsafe { *(l_param as *const Msllhookstruct) }.mouse_data;
             let btn = mouse_msg_to_button(msg, mouse_data);

@@ -2362,7 +2362,12 @@ impl BotHost {
     fn ensure_net_targets(&self) -> Result<Vec<ProbeTarget>, String> {
         let mut guard = lock(&self.net_targets);
         load_net_targets_if_needed(&self.data_dir, &mut guard)?;
-        Ok(guard.as_ref().expect("刚填入的目标表").targets.clone())
+        // P2-15：不用 expect；加载后仍为空是内部不一致，返回 Err 而不是 panic。
+        debug_assert!(guard.is_some(), "目标表加载成功后应已填入");
+        let store = guard
+            .as_ref()
+            .ok_or_else(|| "目标表加载成功后仍为空（内部不一致）".to_string())?;
+        Ok(store.targets.clone())
     }
 
     /// 改目标表：先保证已加载，在副本上改，写盘成功后再提交进内存
@@ -2373,7 +2378,11 @@ impl BotHost {
     {
         let mut guard = lock(&self.net_targets);
         load_net_targets_if_needed(&self.data_dir, &mut guard)?;
-        let current = guard.as_mut().expect("刚填入的目标表");
+        // P2-15：同上，不用 expect。
+        debug_assert!(guard.is_some(), "目标表加载成功后应已填入");
+        let current = guard
+            .as_mut()
+            .ok_or_else(|| "目标表加载成功后仍为空（内部不一致）".to_string())?;
         let mut next = NetTargets {
             targets: current.targets.clone(),
             next_id: current.next_id,
@@ -2518,7 +2527,9 @@ impl BotHost {
             added = Some(target_dto(&t, -1));
             Ok(())
         })?;
-        Ok(added.expect("刚加入的目标"))
+        // P2-15：不用 expect；未取到回显返回 Err。
+        debug_assert!(added.is_some(), "目标已加入列表，回显应已填入");
+        Ok(added.ok_or_else(|| "目标加入后未取到回显（内部不一致）".to_string())?)
     }
 
     /// 按 id 删除目标并写盘；不存在时报错。
@@ -2680,7 +2691,15 @@ pub(crate) fn net_status_inner(host: &BotHost) -> NetStatus {
             ..NetStatus::default()
         };
     }
-    let targets = guard.as_ref().expect("刚填入的目标表").targets.as_slice();
+    // P2-15：不用 expect；同上面加载失败分支一样返回带 reason 的 NetStatus。
+    debug_assert!(guard.is_some(), "目标表加载成功后应已填入");
+    let Some(store) = guard.as_ref() else {
+        return NetStatus {
+            reason: "目标表加载成功后仍为空（内部不一致）".to_string(),
+            ..NetStatus::default()
+        };
+    };
+    let targets = store.targets.as_slice();
     // 目标表总数只计服务器行：播种为 155 条服务器 + 5 个 GitHub 验证域
     //（`TargetStore::open` 的口径，见 v2-net `store.rs`），验证域不是服务器。
     let servers_total = targets
