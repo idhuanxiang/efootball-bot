@@ -63,7 +63,9 @@ public sealed class ProxyPad : IVirtualPad
             _controlEpoch = _writer.ControlEpoch;
             _connected = true;
         }
-        _log?.Invoke("代理手柄已接管 XInput 玩家 1（共享内存通道，游戏进程内生效）。");
+        // 这里只是 bot 侧把状态写进共享内存，游戏是否读到由 WaitForProxy 判定；
+        // 不要提前说“已接管”，否则探测失败时用户会看到自相矛盾的两条日志。
+        _log?.Invoke("已连接代理（共享内存通道），等待游戏读取输入…");
     }
 
     /// <summary>
