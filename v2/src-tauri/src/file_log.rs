@@ -61,7 +61,7 @@ static QUEUED_LINES: AtomicUsize = AtomicUsize::new(0);
 static DROP_WARNED: AtomicBool = AtomicBool::new(false);
 
 /// 写盘线程健康信号（P1-10，供 UI/诊断包读取）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct FileLogHealth {
     /// `init_once` 是否跑过。
     pub initialized: bool,
@@ -91,6 +91,13 @@ pub fn health() -> FileLogHealth {
         writer_panics: WRITER_PANICS.load(Ordering::Relaxed),
         queued_lines: QUEUED_LINES.load(Ordering::Relaxed),
     }
+}
+
+/// 文件日志健康状态（Tauri 命令，诊断页/诊断包调用；P1-10 的 `health()` 本来就是
+/// 给 UI/诊断包读的，之前一直没有调用方）。
+#[tauri::command(rename_all = "snake_case")]
+pub fn get_file_log_health() -> FileLogHealth {
+    health()
 }
 
 /// 记一次丢弃警告（stderr 只打一次；累计数由 `health()` 查）。
@@ -227,6 +234,8 @@ fn rotate_index(file_name: &str) -> u32 {
 /// 可单测的核心写盘器（单例包装它）。
 pub struct FileLoggerCore {
     dir: PathBuf,
+    // 只被同步写盘 API（`write`/`write_inner`）读；生产异步路径在入队前用 LOG_MIN_LEVEL 过滤。
+    #[allow(dead_code)]
     min_level: u8,
     max_files: i32,
     retention_days: i32,
@@ -343,6 +352,8 @@ impl FileLoggerCore {
     /// warn/error 行 fsync（崩溃前最后一条错误最可能是停机原因，值得一次
     /// fsync；错误行低频，成本可忽略）；普通行只 flush（进程崩溃不丢，
     /// 断电可能丢最后几秒，可接受）。
+    // 同步写盘 API：生产异步路径走 `write_preformatted`，这里只被单测直接调。
+    #[allow(dead_code)]
     pub fn write(&mut self, level: &str, message: &str) {
         let sync = matches!(level.to_ascii_lowercase().as_str(), "warn" | "error");
         self.write_inner(level, message, sync);
@@ -350,6 +361,8 @@ impl FileLoggerCore {
 
     /// 写一行并 fsync（会话开始/结束行用：终态行是取证锚点，丢了它等于
     /// 丢了整个会话的结论；每会话只两次，成本为零）。
+    // 同 `write`：只被单测直接调。
+    #[allow(dead_code)]
     pub fn write_sync(&mut self, level: &str, message: &str) {
         self.write_inner(level, message, true);
     }
@@ -364,6 +377,8 @@ impl FileLoggerCore {
         self.write_line_bytes(line.as_bytes(), sync);
     }
 
+    // 同 `write`：只被 `write`/`write_sync`（及其单测）调。
+    #[allow(dead_code)]
     fn write_inner(&mut self, level: &str, message: &str, sync: bool) {
         if !self.enabled || level_rank(level) < self.min_level {
             return;

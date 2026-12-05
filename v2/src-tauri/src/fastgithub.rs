@@ -34,6 +34,9 @@ use std::time::{Duration, Instant};
 static SPEEDTEST_THREAD_PANICS: AtomicU64 = AtomicU64::new(0);
 
 /// 测速线程 panic 的累计次数（P2-12）。
+/// 诊断计数器：当前只被单测读它；生产代码用 `MeasureOutcome::ThreadPanic` 分流处理
+///（见 `apply` 里每域的 notes），这里不另接调用方。
+#[allow(dead_code)]
 #[must_use]
 pub fn speedtest_thread_panics() -> u64 {
     SPEEDTEST_THREAD_PANICS.load(Ordering::SeqCst)
@@ -788,7 +791,7 @@ mod tests {
         );
         assert_eq!(panics, 1, "panic 的线程应计 1 次");
         assert!(
-            speedtest_thread_panics() >= before + 1,
+            speedtest_thread_panics() > before,
             "全局 panic 计数应增长"
         );
         assert_eq!(results.len(), 2);

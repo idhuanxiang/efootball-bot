@@ -2880,6 +2880,9 @@ impl NotifyWatcher {
 
     /// 观测一拍。`stopped` 为引擎自停标志；`error` 为本拍的 last_error。
     /// 返回本拍新增的开赛次数（P2-9：调用方据此记“比赛开始”日志）。
+    // P2-9 加了 `started` 后 8 个参数过 clippy 阈值（7）：7 个都是同批观测值，
+    // 拆 struct 会牵动两个调用点，无收益；保留原样。
+    #[allow(clippy::too_many_arguments)]
     fn observe(
         &mut self,
         feed: &Feed,

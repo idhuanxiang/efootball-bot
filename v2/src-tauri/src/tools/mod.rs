@@ -2002,6 +2002,8 @@ pub fn pad_backend_status(host: State<'_, BotHost>, app: AppHandle) -> PadBacken
     // 不用 unwrap：proxy_installed 与 bin 的关系只存在于代码阅读者脑中，
     // 分支重排即 panic（P2-10）。用 if-let 把“有路径且文件存在 / 有目录但无文件 /
     // 连目录都没有”三态直接写出来。
+    // Windows 分支里 `message.push` 改它；Linux 上该分支编译掉，`mut` 看似多余。
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut message = if let Some(p) = proxy_path.as_ref().filter(|p| p.is_file()) {
         format!("代理 DLL 已投放：{}", p.display())
     } else if let Some(b) = bin.as_ref() {

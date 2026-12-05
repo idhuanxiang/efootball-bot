@@ -379,6 +379,7 @@ fn main() {
             bot_host::set_config,
             bot_host::set_right_panel_width,
             bot_host::get_logs,
+            file_log::get_file_log_health,
             bot_host::preview_frame,
             bot_host::preview_frame_if_new,
             bot_host::preview_start,

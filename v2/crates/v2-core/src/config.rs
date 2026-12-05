@@ -2340,9 +2340,11 @@ mod tests {
         assert!(cfg.ocr_tier_migrated);
 
         // 显式 Tiny 写盘再读回不变（JSON 形状与 C# 一致：数值 0）。
-        let mut cfg = AppConfig::default();
-        cfg.ocr_tier = OcrModelTier::Tiny;
-        cfg.ocr_tier_migrated = true;
+        let cfg = AppConfig {
+            ocr_tier: OcrModelTier::Tiny,
+            ocr_tier_migrated: true,
+            ..AppConfig::default()
+        };
         let json = cfg.to_json_pretty().unwrap();
         assert!(json.contains("\"OcrTier\": 0"));
         let back = AppConfig::from_json(&json).unwrap();

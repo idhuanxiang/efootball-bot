@@ -33,6 +33,8 @@ struct Attached {
 static STATE: Mutex<Option<Attached>> = Mutex::new(None);
 
 /// 预览框在目标窗口客户区里的矩形（物理像素）。
+// 只在 Windows 上构造（Windows 的 `preview_dwm_sync` 传入）；Linux 的根本地直接返回 Err。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DwmRect {
     pub x: i32,
@@ -71,6 +73,8 @@ pub fn attached() -> bool {
 }
 
 #[cfg(not(target_os = "windows"))]
+// 与 Windows 实现对称的根本地；Linux 的 `preview_dwm_sync` 直接返回 Err，不走这里。
+#[allow(dead_code)]
 pub fn sync(_dest: isize, _rect: DwmRect) -> Result<String, String> {
     Err("实时画面（DWM 缩略图）仅支持 Windows".to_string())
 }

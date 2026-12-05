@@ -1711,7 +1711,7 @@ impl BotEngine {
     }
 
     /// 对一帧做感知：OCR（按 `ocr_interval_ms` 节流，间隔内复用上次词块）
-    /// + YOLO 检测（P1-14：与 OCR 共用 `ocr_interval_ms` 节流，间隔内复用
+    /// 、YOLO 检测（P1-14：与 OCR 共用 `ocr_interval_ms` 节流，间隔内复用
     /// 上次检测）+ 像素探针，拼成 [`Observation`]。
     ///
     /// YOLO 模型缺失时只跑 OCR（检测为空），与 C#「YOLO 缺失不阻塞启动」一致。
