@@ -771,8 +771,12 @@ export async function netMeasureCancel(): Promise<void> {
 
 // --- C 组工具命令（E 波 UI 迁移接线） ---------------------------------------
 
-export async function getReadiness(): Promise<Readiness> {
-  return call<Readiness>("get_readiness");
+/**
+ * 环境就绪检查。后端按「配置 + 游戏窗口」指纹缓存 15 秒，避免重复
+ * 创建捕获器；用户手动点「重新检测」时传 force=true 立即重测。
+ */
+export async function getReadiness(force = false): Promise<Readiness> {
+  return call<Readiness>("get_readiness", { force });
 }
 
 export async function launchGame(): Promise<OkMessage> {
@@ -967,6 +971,19 @@ export async function deleteLogFile(path: string): Promise<OkMessage> {
 /** G30：帧环最新 1 帧（PNG base64）；无帧时抛错，调用方按“暂无预览帧”展示。 */
 export async function previewFrame(): Promise<PreviewFrameDto> {
   return call<PreviewFrameDto>("preview_frame");
+}
+
+/**
+ * 条件取帧：把上一次的时间戳带回去，帧没换时后端返回 null。
+ * 预览 200ms 一拍但帧 500ms 才更新一次，这样能省掉重复 PNG 编码和
+ * 100–300KB 的 IPC 传输（界面卡顿的主要来源之一）。
+ */
+export async function previewFrameIfNew(
+  lastAt: string | null,
+): Promise<PreviewFrameDto | null> {
+  return call<PreviewFrameDto | null>("preview_frame_if_new", {
+    last_at: lastAt,
+  });
 }
 
 /**

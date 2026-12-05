@@ -106,6 +106,8 @@ export function BotStatusProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     let cancelled = false;
     const load = async () => {
+      // 主窗切到后台（挂机时切去游戏是常态）就别再发状态 IPC。
+      if (document.hidden) return;
       try {
         const s = await botStatus();
         if (cancelled) return;

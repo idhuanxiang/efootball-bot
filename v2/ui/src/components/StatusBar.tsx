@@ -27,9 +27,10 @@ export function StatusBar({
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (force = false) => {
+    if (!force && document.hidden) return;
     try {
-      const r = await getReadiness();
+      const r = await getReadiness(force);
       // 结果不变时复用旧引用，不触发重渲染。
       setReady((prev) =>
         prev &&
@@ -49,8 +50,8 @@ export function StatusBar({
   }, []);
 
   useEffect(() => {
-    void load();
-    const t = window.setInterval(load, 3000);
+    void load(false);
+    const t = window.setInterval(() => void load(false), 3000);
     // 切回本窗口时立即补刷：用户还原游戏窗口后点回应用，
     // 状态栏当即重测，不必等下一轮 tick。
     const onFocus = () => void load();
@@ -112,7 +113,7 @@ export function StatusBar({
         type="button"
         onClick={() => {
           setRefreshing(true);
-          void load().finally(() => setRefreshing(false));
+          void load(true).finally(() => setRefreshing(false));
         }}
         title="点击重新检测环境"
         className="flex min-w-0 items-center whitespace-nowrap rounded-lg px-1 py-0.5 outline-none"

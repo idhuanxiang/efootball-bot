@@ -230,6 +230,7 @@ export default function NetworkPage({
   }, []);
 
   const loadStatus = useCallback(async () => {
+    if (document.hidden) return;
     try {
       const s = await netStatus();
       // 1s 轮询：监控没跑时快照几乎不变，不换引用、不重渲染 155 行目标表。

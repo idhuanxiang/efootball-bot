@@ -107,6 +107,7 @@ export default function LogsPage() {
   const clearedKeysRef = useRef<Set<string>>(new Set());
 
   const load = useCallback(async () => {
+    if (document.hidden) return;
     try {
       const entries = await getLogs(200);
       // 2s 轮询全量取回：内容不变（无新日志）时不换引用，200 行

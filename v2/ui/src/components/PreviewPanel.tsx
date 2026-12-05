@@ -4,7 +4,7 @@ import {
   previewDwmDetach,
   previewDwmStatus,
   previewDwmSync,
-  previewFrame,
+  previewFrameIfNew,
   previewStart,
   previewStatus,
   previewStop,
@@ -89,6 +89,10 @@ export const PreviewPanel = memo(function PreviewPanel({
   // ---- 帧流：DWM 生效时不轮询（省 IPC 与 base64 解码）；DWM 失败/未启用时照旧 ----
   const fetchFrame = useCallback(async () => {
     if (pausedRef.current) return;
+    // 主窗最小化/切到后台时（挂机时最常见的状态）别再取帧：即便后端
+    // 已做条件去重，status + 帧两次 IPC 仍在后台每拍跑，白烧 CPU。
+    // 切回可见时下面的 visibilitychange 会立刻补一帧。
+    if (typeof document !== "undefined" && document.hidden) return;
     try {
       const s = await previewStatus();
       const prev = statusRef.current;
@@ -107,10 +111,11 @@ export const PreviewPanel = memo(function PreviewPanel({
       /* 状态读失败不挡取帧 */
     }
     try {
-      const f = await previewFrame();
-      // at 不变说明是同一帧，不换 state——否则每次轮询一个新 base64
-      //（640×360 PNG，约 100–300KB）进 IPC + React 重渲染 + img 重新解码上屏。
-      if (lastAtRef.current === f.at) return;
+      // 去重在后端做：帧没换就只回 null，不会把整张 base64 PNG
+      //（640×360，约 100–300KB）送进 IPC。这里只在真有新帧时 setState，
+      // 否则 React 重渲染 + img 重新解码上屏就是纯浪费。
+      const f = await previewFrameIfNew(lastAtRef.current);
+      if (!f) return;
       lastAtRef.current = f.at;
       setFrame(f);
       setError(null);
@@ -123,7 +128,14 @@ export const PreviewPanel = memo(function PreviewPanel({
     if (useDwm) return;
     void fetchFrame();
     const t = window.setInterval(() => void fetchFrame(), effectiveInterval);
-    return () => window.clearInterval(t);
+    const onVisible = () => {
+      if (!document.hidden) void fetchFrame();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.clearInterval(t);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [fetchFrame, effectiveInterval, useDwm]);
 
   // ---- DWM 摆位同步：位置/尺寸变了才发 IPC；每秒自检一次源窗口是否还有表面 ----

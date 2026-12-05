@@ -27,7 +27,8 @@ use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::SystemTime;
+use std::sync::{Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -679,9 +680,64 @@ fn is_own_proxy_dll(path: &Path) -> bool {
 /// 就绪检查（`get_readiness`）。
 /// Windows 上做真实检测；Linux 上做不到的项返回 false，并在 note 中注明
 /// “当前平台不支持检测”，不返回编造的 true。
+const READINESS_TTL: Duration = Duration::from_secs(15);
+
+/// 就绪检测缓存 `(指纹, 检测时刻, 结果)`。
+///
+/// `readiness_inner` 在 Windows 上会**真的建一个捕获器**（D3D 设备 +
+/// WGC/DXGI 会话）来验证后端，状态栏每 3 秒轮询就是每 3 秒初始化一次
+/// 设备，既卡界面又可能干扰正在跑的捕获会话。这里按「配置 + 游戏窗口」
+/// 指纹缓存 15 秒：配置没动、游戏窗口没换就复用上次结果；用户点环境区
+/// 手动重测走 `force`，立即重做。
+static READINESS_CACHE: OnceLock<StdMutex<Option<(String, Instant, Readiness)>>> =
+    OnceLock::new();
+
+/// 带缓存的就绪检测：命中时只做一次配置序列化 + 窗口枚举，不建捕获器。
+fn readiness_cached(host: &BotHost, app: Option<&AppHandle>, force: bool) -> Readiness {
+    let cfg = host.load_config();
+    let window_key = {
+        #[cfg(target_os = "windows")]
+        {
+            find_game_window().map(|h| h.0 as isize).unwrap_or(0)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            0
+        }
+    };
+    let fp = format!(
+        "{}|{}",
+        window_key,
+        serde_json::to_string(&cfg).unwrap_or_default()
+    );
+    let cache = READINESS_CACHE.get_or_init(|| StdMutex::new(None));
+    let now = Instant::now();
+    if !force {
+        if let Ok(guard) = cache.lock() {
+            if let Some((key, at, value)) = guard.as_ref() {
+                if key == &fp && now.duration_since(*at) < READINESS_TTL {
+                    return value.clone();
+                }
+            }
+        }
+    }
+    let value = readiness_inner(host, app);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((fp, now, value.clone()));
+    }
+    value
+}
+
+/// async：缓存未命中时要真建捕获器（D3D 设备初始化，几十 ms 起），
+/// 放阻塞线程池，不让界面为一次环境检测停顿。
 #[tauri::command(rename_all = "snake_case")]
-pub fn get_readiness(host: State<'_, BotHost>, app: AppHandle) -> Readiness {
-    readiness_inner(&host, Some(&app))
+pub async fn get_readiness(app: AppHandle, force: Option<bool>) -> Readiness {
+    let force = force.unwrap_or(false);
+    let app2 = app.clone();
+    crate::bot_host::run_blocking(app, move |host| {
+        readiness_cached(host, Some(&app2), force)
+    })
+    .await
 }
 
 /// `get_readiness` 的核心逻辑（无 State，可单测）。
