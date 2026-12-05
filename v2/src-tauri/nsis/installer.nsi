@@ -269,6 +269,17 @@ Page custom CustomWelcomeShow CustomWelcomeLeave
 !include "pages\reinstall.nsh"
 Page custom PageReinstall PageLeaveReinstall
 
+; No start menu page anymore (the custom welcome page sets the folder), but
+; the install/uninstall sections still use MUI_STARTMENU_WRITE_BEGIN/END
+; and MUI_STARTMENU_GETFOLDER, which need the per-ID defines the page
+; macro used to set. Define them directly (no REGISTRY defines, as before).
+!define MUI_STARTMENUPAGE_Application_VARIABLE $AppStartMenuFolder
+!if "${STARTMENUFOLDER}" != ""
+  !define MUI_STARTMENUPAGE_Application_DEFAULTFOLDER "${STARTMENUFOLDER}"
+!else
+  !define MUI_STARTMENUPAGE_Application_DEFAULTFOLDER "$(^Name)"
+!endif
+
 ; 5. Installation page (kept as MUI: sections run while it shows)
 !insertmacro MUI_PAGE_INSTFILES
 
