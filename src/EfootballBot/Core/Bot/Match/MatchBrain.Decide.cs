@@ -48,20 +48,24 @@ public static partial class MatchBrain
         //   · 「确定 / 确认 / OK」只在**不是弹窗**（PopupBrain 挑不出按钮候选、也没有设置/难度
         //     面板词）时才当快通道，否则交回下面的 HasConfirm 分支走弹窗阶梯（上移/单键确认），
         //     旧客户端场景的 onConfirm 会按 RT → A → 后台鼠标点「确定」三级推进。
-        // ★2026-12-05 用户实机：比赛中的进球庆祝/回放过场是近景（没有球场绿地），
-        // 旧逻辑把这一帧当「比赛中随机点击」连按 A——庆祝段根本不吃按键，全是空按+日志噪音；
-        // 「跳过」提示往往要等几秒才出现。这里把过场单独拦下来：
+        // ★2026-12-05 用户实机：比赛中的进球庆祝/回放等过程动画——「时间不显示」或
+        // 「球场不显示」就是动画，哪怕时钟还在（进球动画常保留比分板）。旧逻辑把这一帧当
+        // 「比赛中随机点击」连按 A，庆祝段根本不吃按键，全是空按+日志噪音；「跳过」提示
+        // 往往要等几秒才出现。这里把过场单独拦下来：
         //   · 已有「跳过」提示 → 按 A 跳过（与回放跳过同键）；
         //   · 还没有 → Wait，等提示出现或过场自然结束。
-        // 只在「比赛 HUD/时钟还在 + 不是结算页 + 没有推进/确认词 + 不是跳过比赛横幅」时生效，
-        // 避免挡住中场菜单、赛后结算和真正的右下角下一步。
+        // 只拦「无球场绿地 / 无比赛 HUD / 有时间条」且**没有推进词、不是结算页、不是跳过比赛
+        // 横幅、屏幕分类是比赛/确认/未知**的帧——菜单页不在此列，赛后结算有「全场/评分/下一步」
+        // 也会被排除，避免挡住正常的 A 推进。
         bool cutsceneWaiting =
-            inMatchRecently && HasLiveMatchHud(ocr) && !IsSettlementEvidence(ocr) &&
+            inMatchRecently && !postMatchChain && frame is not null &&
+            screen is MatchScreen.InMatch or MatchScreen.HasConfirm or MatchScreen.Unknown &&
+            !IsSettlementEvidence(ocr) &&
             !ocr.ContainsJoined("下一步") && !ocr.ContainsJoined("继续") &&
             !ocr.ContainsJoined("确定") && !ocr.ContainsJoined("确认") &&
             !ocr.ContainsJoined("跳过比赛") &&
-            (ScreenProbe.HasCutsceneTimeline(frame) ||
-             (frame is not null && !ScreenProbe.LooksLikePitch(frame)));
+            (!ScreenProbe.LooksLikePitch(frame) || !HasLiveMatchHud(ocr) ||
+             ScreenProbe.HasCutsceneTimeline(frame));
         if (cutsceneWaiting)
         {
             if (ocr.ContainsJoined("跳过"))
