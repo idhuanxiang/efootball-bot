@@ -529,21 +529,22 @@ impl Scenario for AiLadderScenario {
                 | MenuScreen::HasConfirm
                 | MenuScreen::KeyMatchDialog
         );
+        // 强证据：周活动页分类/活动卡、我的联赛自有页。命中时压过「共用流程
+        // 放行」，否则这些页面被判 HasConfirm 时会直接按 A 乱走。
+        let other_strong = wk_home_words
+            || (ml == MenuScreen::LeaguePage && looks_like_league_home(obs))
+            || ml == MenuScreen::PointsPage
+            || ml == MenuScreen::ItemList;
         if let Some(a) = self.guide.step(
             ml == MenuScreen::MainMenu,
             al != AlScreen::None,
-            wk_home_words
-                // 我的联赛残留页：LeaguePage 必须带联赛主页专有词（天梯的
-                // 「对阵AI类别」页也含「前往比赛」，按分类认会当成自家页面）。
-                || (ml == MenuScreen::LeaguePage && looks_like_league_home(obs))
-                || ml == MenuScreen::PointsPage
-                || ml == MenuScreen::ItemList
+            other_strong
                 || ml == MenuScreen::LeagueSquadPage
                 || obs.contains_joined("整体实力")
                 || obs.contains_joined("我的联赛物品")
                 || obs.contains_joined("种马"),
             ml == MenuScreen::MatchHub,
-            shared_flow,
+            shared_flow && !other_strong,
         ) {
             return a;
         }

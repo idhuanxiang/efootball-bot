@@ -34,6 +34,7 @@ use v2_core::AppConfig;
 
 use crate::home_guide::ReturnToHomeGuide;
 use crate::post_match::PostMatchActivityController;
+use crate::scenarios::ai_ladder::{classify_ai_ladder, AlScreen};
 use crate::scenarios::{
     classify_menu, cy, detect_difficulty_options, find_tile_offset, has_ok_button, word_contains,
     MenuScreen, Seq, DIFFICULTIES,
@@ -335,6 +336,10 @@ pub struct MyLeagueScenario {
     unknown_logged_at: Option<Instant>,
     /// 场景自定义日志行（经 `Scenario::take_pending_logs` 交给宿主入环）。
     logs: Vec<String>,
+    /// 上一次写进日志的界面（「界面变化」诊断日志用）。
+    logged_screen: Option<MenuScreen>,
+    /// 上次界面日志的时间（同界面每 15s 补一条，长时间挂机也能看出卡在哪）。
+    screen_log_at: Instant,
 }
 
 /// 本次运行最多跳过几场普通比赛后自动停用该功能（C# `MaxSkipRetriesPerRun = 30`）。
@@ -402,6 +407,8 @@ impl MyLeagueScenario {
             unknown_streak: 0,
             unknown_logged_at: None,
             logs: Vec::new(),
+            logged_screen: None,
+            screen_log_at: Instant::now(),
         }
     }
 
@@ -1356,19 +1363,60 @@ impl Scenario for MyLeagueScenario {
             | MenuScreen::DifficultyPage => true,
             _ => false,
         };
-        // 其他模块残留页的证据：周活动分类/专有词 + 天梯/种马专有词。
-        let other_module = weekly_here
+        // AI 天梯「组别主页」专有词：该页与我的联赛主页几乎一样（都有组别/
+        // 前往比赛），只有这组统计行是它独有的；且「天梯」两个字页面上并没有，
+        // 只靠字面词会漏判（C# 2026-11-29 实机：站在该页启动我的联赛，共享决策
+        // 把「前往比赛」当本模块主按钮按下，开了天梯的比赛）。
+        let ai_ladder_home_words = obs.contains_joined("前往比赛")
+            && (obs.contains_joined("组别分布")
+                || obs.contains_joined("当前实力评分")
+                || obs.contains_joined("比赛历史")
+                || obs.contains_joined("升级不再提供奖励"));
+        // 「强证据」：只有别的模块才有的页面特征（活动页分类/活动卡、天梯分类/
+        // 统计行）。它们比「通用确认弹窗」可靠得多——周活动主页带确认按钮，会被
+        // 共享分类判成 HasConfirm，而 v2 的引导把共用比赛流程放在最前直接放行，
+        // 于是照 HasConfirm 按 A（用户实机日志：首轮动作 WaitAfter(Confirm, 2000)，
+        // 一次 B 都没按）。真正的赛前/赛中弹窗不会同屏出现这组活动/天梯特征词，
+        // 所以强证据命中时应当压过「确认弹窗」放行，先 B 退回。
+        let other_strong =
+            weekly_here || ai_ladder_home_words || classify_ai_ladder(obs) != AlScreen::None;
+        // 其他模块残留页的证据：强证据 + 一些零散词（活动列表/种马/天梯）。
+        let other_module = other_strong
             || obs.contains_joined("活动列表")
             || obs.contains_joined("挑战清单")
             || obs.contains_joined("种马")
             || obs.contains_joined("天梯");
+        // 诊断日志：日志里没有「当前界面」时，用户只能看到一条动作，无法判断是
+        // 没认出界面还是认出了没动作（C# 每轮 DescribeScreen）。界面变化或每 15s
+        // 记一条，带引导判定与 OCR 摘要，一条日志就能定位卡在哪。
+        if self.logged_screen != Some(screen)
+            || self.screen_log_at.elapsed() >= Duration::from_secs(15)
+        {
+            self.logged_screen = Some(screen);
+            self.screen_log_at = Instant::now();
+            let mut words: Vec<&str> = obs.words.iter().map(|w| w.text.as_str()).collect();
+            words.truncate(14);
+            self.logs.push(format!(
+                "[我的联赛] 界面={screen:?} · own={own_page} other={other_module} weekly={weekly_here} · 词={}",
+                words.join("|")
+            ));
+        }
+        let attempts_before = self.guide.escape_attempts();
         if let Some(a) = self.guide.step(
             screen == MenuScreen::MainMenu,
             own_page,
             other_module,
             screen == MenuScreen::MatchHub,
-            shared_flow,
+            // 强证据命中时不吃「共用流程放行」：否则周活动页被判 HasConfirm 就
+            // 直接按 A，永远轮不到 B 退回。
+            shared_flow && !other_strong,
         ) {
+            if self.guide.escape_attempts() != attempts_before {
+                self.logs.push(format!(
+                    "[我的联赛] 检测到其他模块残留页，按 B 返回上级菜单（{}/6）· 界面={screen:?}",
+                    self.guide.escape_attempts()
+                ));
+            }
             return a;
         }
         // 待发动作队列先排空，但每拍核对分类（B8）：排队期间界面变了

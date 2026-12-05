@@ -31,6 +31,7 @@ use std::collections::HashSet;
 use v2_core::AppConfig;
 
 use crate::home_guide::ReturnToHomeGuide;
+use crate::scenarios::ai_ladder::{classify_ai_ladder, AlScreen};
 use crate::scenarios::my_league::looks_like_league_home;
 use crate::post_match::PostMatchActivityController;
 use crate::scenarios::{
@@ -1367,18 +1368,22 @@ impl Scenario for WeeklyScenario {
         let my_league_residual = ml == MenuScreen::PointsPage
             || ml == MenuScreen::ItemList
             || (ml == MenuScreen::LeaguePage && looks_like_league_home(obs));
+        // 强证据：别的模块页面独有的特征。命中时压过「共用流程放行」——
+        // 否则站在我的联赛主页（带确认按钮，被判 HasConfirm）切到周活动，
+        // 会直接按 A 开错赛，永远轮不到 B 退回。
+        let other_strong = my_league_residual || classify_ai_ladder(obs) != AlScreen::None;
         if let Some(a) = self.guide.step(
             ml == MenuScreen::MainMenu,
             wk != WkScreen::None,
             // 其他模块残留页的证据（联赛主页/站位/物品页、天梯、种马专有词）。
-            my_league_residual
+            other_strong
                 || ml == MenuScreen::LeagueSquadPage
                 || obs.contains_joined("整体实力")
                 || obs.contains_joined("我的联赛物品")
                 || obs.contains_joined("种马")
                 || obs.contains_joined("天梯"),
             ml == MenuScreen::MatchHub,
-            shared_flow,
+            shared_flow && !other_strong,
         ) {
             return a;
         }

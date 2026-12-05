@@ -1035,6 +1035,8 @@ pub(crate) struct HostState {
     stop: Arc<AtomicBool>,
     logs: VecDeque<LogEntry>,
     last_action: Option<String>,
+    /// 上次「动作」日志的时间（动作类型变化时记一条，1.2s 内不重复）。
+    last_action_log_at: Option<Instant>,
     last_error: Option<String>,
     running: bool,
     // ---- 引擎状态的缓存 ----
@@ -1093,6 +1095,7 @@ impl Default for HostState {
             stop: Arc::new(AtomicBool::new(false)),
             logs: VecDeque::new(),
             last_action: None,
+            last_action_log_at: None,
             last_error: None,
             running: false,
             matches_done: 0,
@@ -4583,6 +4586,22 @@ fn worker_loop_windows_tick(
             {
                 let mut st = lock(state);
                 if let Some(action) = action_desc {
+                    // 动作序列日志：PerfTrace 每 60s 才一条，出问题时日志里只剩
+                    // 一串“挂机中”什么也看不出——用户实机“依旧不行”时无法判断
+                    // 到底按没按 B、按了几下。动作类型变化记一条（Wait 与具体
+                    // 按键交替时不重复），1.2s 节流防比赛中 IdleTap 刷屏。
+                    let kind = action.split('(').next().unwrap_or("");
+                    let prev_kind = st
+                        .last_action
+                        .as_deref()
+                        .map(|s| s.split('(').next().unwrap_or(""));
+                    let due = st
+                        .last_action_log_at
+                        .is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(1200));
+                    if prev_kind != Some(kind) && due {
+                        st.last_action_log_at = Some(Instant::now());
+                        st.push_log("info", format!("动作：{action}"));
+                    }
                     st.last_action = Some(action);
                     st.last_error = None;
                 }
