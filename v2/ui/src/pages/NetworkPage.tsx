@@ -8,7 +8,6 @@ import {
   netAddTarget,
   netMeasureAll,
   netMeasureCancel,
-  netOverlaySetVisible,
   netP2pDisable,
   netP2pEnable,
   netP2pStatus,
@@ -23,10 +22,6 @@ import {
 } from "../api";
 import type { MatchSummaryDto, P2pStatus, TargetDto } from "../api";
 import type { NetStatus } from "../api";
-import {
-  isOverlayAutoEnabled,
-  setOverlayAutoEnabled,
-} from "../overlayAuto";
 import {
   AccentButton,
   Card,
@@ -200,10 +195,6 @@ export default function NetworkPage({
   const [p2pMsg, setP2pMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [overlayMsg, setOverlayMsg] = useState<string | null>(null);
-  // 浮层自动显隐偏好（默认开）：挂机启动显示、停止隐藏；手动按钮仍可
-  // 一次性覆盖。见 overlayAuto.ts。
-  const [overlayAuto, setOverlayAuto] = useState(isOverlayAutoEnabled);
   // F4：测速结果反馈；F8：待删除目标（Modal 确认用）
   const [measureMsg, setMeasureMsg] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<TargetDto | null>(null);
@@ -516,15 +507,6 @@ export default function NetworkPage({
         return loadFgApplied();
       })
       .catch((err: unknown) => setP2pMsg(friendlyInvokeError(err)))
-      .finally(() => setBusy(null));
-  };
-
-  const onOverlay = (visible: boolean) => {
-    setOverlayMsg(null);
-    setBusy("overlay");
-    netOverlaySetVisible(visible)
-      .then(() => setOverlayMsg(visible ? "覆盖层已显示" : "覆盖层已隐藏"))
-      .catch((err: unknown) => setOverlayMsg(friendlyInvokeError(err)))
       .finally(() => setBusy(null));
   };
 
@@ -984,29 +966,12 @@ export default function NetworkPage({
       </Card>
 
       <Card>
-        <SectionTitle>游戏内覆盖层</SectionTitle>
+        <SectionTitle>全屏兼容</SectionTitle>
         <Muted>
-          覆盖层为置顶透明小窗；独占全屏下会被游戏盖住，请用无边框/窗口化运行游戏。
-          勾选自动时，挂机启动显示覆盖层、停止隐藏。
+          游戏以全屏独占运行时，覆盖在游戏上的窗口与热键都会失效；切一次无边框窗口化即可，
+          设置会写进游戏配置。
         </Muted>
-        <label className="mt-3 flex items-center gap-2 text-sm">
-          <Checkbox
-            checked={overlayAuto}
-            onChange={(next) => {
-              setOverlayAuto(next);
-              setOverlayAutoEnabled(next);
-            }}
-            label="挂机时自动显示覆盖层"
-          />
-          挂机时自动显示覆盖层
-        </label>
         <div className="mt-3 flex flex-wrap gap-3">
-          <AccentButton onClick={() => onOverlay(true)} disabled={busy !== null}>
-            {busy === "overlay" ? "处理中…" : "显示覆盖层"}
-          </AccentButton>
-          <GhostButton onClick={() => onOverlay(false)} disabled={busy !== null}>
-            隐藏覆盖层
-          </GhostButton>
           {/* J4：全屏兼容（切无边框窗口化）。 */}
           <GhostButton onClick={() => void onFixFullscreen()} disabled={busy !== null}>
             {busy === "fullscreen" ? "处理中…" : "全屏兼容（切无边框）"}
@@ -1015,11 +980,6 @@ export default function NetworkPage({
         {fullscreenMsg ? (
           <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
             {fullscreenMsg}
-          </p>
-        ) : null}
-        {overlayMsg ? (
-          <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
-            {overlayMsg}
           </p>
         ) : null}
       </Card>

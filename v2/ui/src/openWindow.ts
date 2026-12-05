@@ -15,7 +15,7 @@ import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
  * 额外加 `core:window:allow-set-theme` 权限。
  *
  * 前置条件（已满足）：`v2/src-tauri/capabilities/default.json` 的 windows
- * 白名单已有 ["main", "net-overlay", "log-window", "preview-window"]；
+ * 白名单已有 ["main", "log-window", "preview-window"]；
  * 若后续加新 label，需 Rust 侧同步加进白名单。建窗后 1s 内查不到该
  * label 即报明确错误，不静默。
  */

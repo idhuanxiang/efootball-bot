@@ -1153,31 +1153,6 @@ pub(crate) fn game_window_minimized() -> bool {
     found.minimized
 }
 
-/// 游戏窗口客户区在屏幕上的矩形（物理像素，`GetClientRect` + `ClientToScreen`），
-/// 覆盖层对齐用（R1-②）：`GetWindowRect` 的外框含标题栏，浮层贴外框左上角会压到
-/// 标题栏上；客户区左上角才是游戏画面内。找不到窗口返回 `None`。
-#[cfg(target_os = "windows")]
-pub(crate) fn game_window_client_rect() -> Option<(i32, i32, i32, i32)> {
-    use windows::Win32::Foundation::{POINT, RECT};
-    use windows::Win32::Graphics::Gdi::ClientToScreen;
-    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
-    let hwnd = find_game_window()?;
-    let mut rect = RECT::default();
-    unsafe { GetClientRect(hwnd, &mut rect) }.ok()?;
-    let mut origin = POINT {
-        x: rect.left,
-        y: rect.top,
-    };
-    // 注意：`ClientToScreen` 返回 `BOOL` 不是 `Result`（与 `GetClientRect` 不同），
-    // 用 `.as_bool()` 判断（同文件 `find_game_window` 里的 `IsWindowVisible` 写法）。
-    if !unsafe { ClientToScreen(hwnd, &mut origin) }.as_bool() {
-        return None;
-    }
-    let w = rect.right - rect.left;
-    let h = rect.bottom - rect.top;
-    Some((origin.x, origin.y, origin.x + w, origin.y + h))
-}
-
 /// 找回被停靠移出屏幕的游戏窗口（`rescue_game_window`，Windows-only）：
 /// 窗口矩形完全落在虚拟屏幕外时，把它移回 (100, 100)；已在屏幕内时不做
 /// 任何事；找不到窗口返回 Err。

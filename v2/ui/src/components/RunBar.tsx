@@ -10,7 +10,6 @@ import {
 import type { BotModule, BotStatus } from "../api";
 import { useBotStatus } from "../botStatus";
 import { formatLastAction } from "../actionLabels";
-import { syncOverlayWithBot } from "../overlayAuto";
 
 /**
  * A4 全局 RunBar：运行中常驻、任何页面可见可控。
@@ -30,19 +29,6 @@ export function RunBar({ inline = false }: { inline?: boolean }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  // 浮层接线：记上一次“会话是否活动”，只在启停边沿同步一次覆盖层显隐
-  //（启动→显示，停止→隐藏；暂停/恢复不触发；首轮只记不触发）。
-  const prevActiveRef = useRef<boolean | null>(null);
-
-  useEffect(() => {
-    if (!status) return;
-    const active = status.running || status.paused;
-    if (prevActiveRef.current !== null && prevActiveRef.current !== active) {
-      syncOverlayWithBot(active);
-    }
-    prevActiveRef.current = active;
-  }, [status]);
-
   // 运行时长本地 1s 滴答（后端 started_at_ms 变化时共享态已比对，不多轮询）。
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {

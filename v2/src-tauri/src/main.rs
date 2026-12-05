@@ -32,10 +32,10 @@ static CLOSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 
 /// 关闭应用：先让宿主把后台线程、停靠、手柄都收干净，再退出进程。
 ///
-/// 只调 `app.exit(0)` 是不够的——`net-overlay` 是启动时建的第二个窗口，
-/// 主窗口关掉后它还在，Tauri 的"最后一个窗口关闭即退出"永远不触发，
-/// 进程和它的后台线程就一直挂在任务管理器里（下次装包还会被它占住 exe）。
-/// 工作循环 join 最长 5s，所以放后台线程里做，别卡住事件循环。
+/// 只调 `app.exit(0)` 是不够的：工作循环、独立预览、LAN 服务都是后台线程，
+/// 直接杀进程会跳过停靠还原与手柄恢复（游戏窗口留在屏外）。而且只要还有
+/// 别的窗口（预览/日志）没关，Tauri 的"最后一个窗口关闭即退出"就不会触发，
+/// 进程会一直挂在任务管理器里。工作循环 join 最长 5s，所以放后台线程做。
 fn shutdown_and_exit(app: &tauri::AppHandle) {
     if CLOSING.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
@@ -309,25 +309,7 @@ fn main() {
             if app.get_webview_window("main").is_none() {
                 file_log::write("warn", "启动阶段：setup 里取不到 main 窗口");
             }
-            // M4：游戏内网络覆盖层（第二窗口，默认隐藏；与主窗口同 URL，
-            // 前端按窗口 label 识别后渲染覆盖层页，不靠 URL 区分）。
-            // 鼠标穿透；独占全屏下会被游戏盖掉是已知限制。
-            // 覆盖层窗口本来就是 decorations=false，C 组决定保持不变
-            //（主窗口去装饰后，覆盖层仍无装饰、无任务栏图标）。
-            let overlay = tauri::WebviewWindowBuilder::new(
-                app,
-                "net-overlay",
-                tauri::WebviewUrl::App("index.html".into()),
-            )
-            .decorations(false)
-            .transparent(true)
-            .always_on_top(true)
-            .skip_taskbar(true)
-            .visible(false)
-            .inner_size(320.0, 140.0)
-            .build()?;
-            let _ = overlay.set_ignore_cursor_events(true);
-            file_log::write("info", "启动阶段：setup 完成（覆盖层窗口已建），等前端加载");
+            file_log::write("info", "启动阶段：setup 完成（主窗口就绪），等前端加载");
             // Linux/macOS: nothing to do — plain window, no error.
             Ok(())
         })
@@ -372,7 +354,6 @@ fn main() {
             bot_host::net_p2p_enable,
             bot_host::net_p2p_disable,
             bot_host::net_measure_cancel,
-            bot_host::net_overlay_set_visible,
             tools::get_readiness,
             tools::launch_game,
             tools::open_game_settings,

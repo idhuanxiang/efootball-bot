@@ -33,7 +33,6 @@ import { ModuleIcon } from "../components/ModuleIcon";
 import { PreMatch } from "../components/PreMatch";
 import { PreviewPanel } from "../components/PreviewPanel";
 import { SideList } from "../components/SideList";
-import { AnnotationQueue } from "../components/AnnotationQueue";
 import {
   HotkeyChip,
   LadderRunSettings,
@@ -872,13 +871,29 @@ export default function BotPage({
     }
     return (
       <div>
-        <div className="grid grid-cols-2 gap-3 text-center">
+        {/* 2×2 统计格：与 C# 1.2.6 的 StatTile 同款（42 高、8 圆角、1px 描边，
+            左侧 11.5 号弱化标签、右侧 15 号半粗等宽数字），格子宽度自适应，
+            任何栏宽都不截断。 */}
+        <div className="grid grid-cols-2 gap-2">
           {cells.map((c) => (
-            <div key={c.label}>
-              <div className="text-xl font-bold tabular-nums">{c.value}</div>
-              <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
+            <div
+              key={c.label}
+              className="flex min-w-0 items-center justify-between gap-2 rounded-lg px-2.5"
+              style={{
+                height: 42,
+                background: "var(--card)",
+                border: "1px solid var(--border)",
+              }}
+            >
+              <span
+                className="min-w-0 truncate text-xs"
+                style={{ color: "var(--text-muted)" }}
+              >
                 {c.label}
-              </div>
+              </span>
+              <span className="shrink-0 text-[15px] font-semibold tabular-nums">
+                {c.value}
+              </span>
             </div>
           ))}
         </div>
@@ -1314,11 +1329,6 @@ export default function BotPage({
             </div>
             <div className="mt-3 flex flex-col gap-4">
               {(railTab === "all" || railTab === "preview") && previewBlock}
-              {/* B3：标注队列挂在预览正下方（与原版同页流程一致），抓帧提示
-                  “去下方标注队列确认”至此字面为真。 */}
-              {(railTab === "all" || railTab === "preview") && (
-                <AnnotationQueue />
-              )}
               {railTab === "all" || railTab === "stats" ? (
                 <div>
                   <div className="mb-2 text-sm font-semibold">统计</div>

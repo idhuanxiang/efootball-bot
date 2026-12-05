@@ -26,7 +26,6 @@ import HomePage from "./pages/HomePage";
 import BotPage from "./pages/BotPage";
 import LogsPage from "./pages/LogsPage";
 import AboutPage from "./pages/AboutPage";
-import OverlayPage from "./pages/OverlayPage";
 import LegalPage from "./pages/LegalPage";
 import ToolsPage from "./pages/ToolsPage";
 import type {
@@ -553,9 +552,8 @@ function Shell() {
 }
 
 export default function App() {
-  // 覆盖层窗口（label "net-overlay"）只渲染 OverlayPage。
-  // 同步取 label（getCurrentWindow().label 是同步属性），不拖慢主窗口首屏；
-  // 取不到 label 时（纯浏览器预览）一律渲染正常主界面。
+  // 独立窗口按 label 分渲染（预览窗口/日志窗口）；取不到 label 时
+  //（纯浏览器预览）一律渲染正常主界面。
   const [label] = useState(() => {
     try {
       return getCurrentWindow().label;
@@ -563,9 +561,6 @@ export default function App() {
       return "main";
     }
   });
-  const [isOverlay] = useState(() => label === "net-overlay");
-  if (isOverlay) return <OverlayPage />;
-
   return (
     <ErrorBoundary variant="app">
       <ThemeProvider>

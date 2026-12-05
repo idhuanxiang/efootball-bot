@@ -737,10 +737,6 @@ export async function netP2pDisable(): Promise<string> {
   return call<string>("net_p2p_disable");
 }
 
-export async function netOverlaySetVisible(visible: boolean): Promise<void> {
-  return call<void>("net_overlay_set_visible", { visible });
-}
-
 export async function netMeasureCancel(): Promise<void> {
   return call<void>("net_measure_cancel");
 }

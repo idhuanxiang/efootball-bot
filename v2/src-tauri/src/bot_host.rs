@@ -1891,8 +1891,6 @@ impl BotHost {
     /// 未在跑时直接返回当前状态。另推停机通知 + 结束通知会话 + 取消游戏静音。
     pub fn stop(&self) -> BotStatus {
         let status = stop_inner(&self.engine, &self.state, &self.notify);
-        // R1-②：停机即藏覆盖层（不只靠前端轮询边沿）。
-        hide_net_overlay(&self.state);
         // 终态行由 `finish_worker` 按原因写，这里不再事后补孤零零的“已停止”。
         // G10-③：工作循环结束时也会恢复一次（引擎自停路径）；这里再调一次
         // 是幂等的（无记录直接返回），覆盖降级循环 / 循环已提前退出的路径。
@@ -1902,11 +1900,11 @@ impl BotHost {
 
     /// 关闭应用前的完整收尾（主窗口关闭时由 `main.rs` 调用）。
     ///
-    /// 之前点关闭后进程还留在任务管理器里：`net-overlay` 是启动时就建的第二
-    /// 窗口，关掉主窗口不会关它，"最后一个窗口关闭即退出"因此永远不触发，
-    /// 进程连同后台线程（工作循环 / 独立预览 / LAN 服务 / 网络监控）一起
-    /// 挂在那里，下次安装还会被它占住 exe。这里把该停的都停掉、把停靠在
-    /// 屏外的游戏窗口拉回来，再由调用方 `app.exit(0)` 结束进程。
+    /// 之前点关闭后进程还留在任务管理器里：只要还有别的窗口（独立预览 /
+    /// 日志窗口）没关，"最后一个窗口关闭即退出"就不会触发，进程连同后台
+    /// 线程（工作循环 / 独立预览 / LAN 服务 / 网络监控）一起挂在那里，
+    /// 下次安装还会被它占住 exe。这里把该停的都停掉、把停靠在屏外的游戏
+    /// 窗口拉回来，再由调用方 `app.exit(0)` 结束进程。
     pub fn shutdown(&self) {
         // 工作循环：置停止位并等它收尾（停靠还原在 worker 退出路径里做，
         // 单次最长等 5s，超时只记日志不卡死）。
@@ -1923,7 +1921,6 @@ impl BotHost {
         {
             let _ = crate::tools::rescue_game_window();
         }
-        hide_net_overlay(&self.state);
     }
 
     /// 暂停（仅运行中有效；未在跑时直接返回当前状态）。
@@ -3008,9 +3005,6 @@ fn finish_worker(state: &Arc<Mutex<HostState>>, stop: &Arc<AtomicBool>, reason: 
         file_log::cleanup_expired();
     }
     drop(st);
-    // R1-②：会话结束（引擎自停 / 降级退出 / panic）也藏覆盖层——
-    // 这条路不走 `BotHost::stop`，前端轮询边沿是唯一的另一条路。
-    hide_net_overlay(state);
 }
 
 /// R1-① 手柄后端启动门禁（Windows）：`Err` = 不可用，直接拦启动；
@@ -3100,21 +3094,6 @@ fn check_pad_backend_gate(
                     }
                 }
             }
-        }
-    }
-}
-
-/// R1-② 停机时藏起覆盖层（尽力而为，失败静默）：覆盖层窗口随应用创建、
-/// 生命周期与会话无关，只靠前端轮询边沿同步显隐会漏掉引擎自停 / LAN 停机
-/// 等路径；宿主侧在 `stop()` 与 `finish_worker()` 里各藏一次兜底。
-/// 进程内只有一个 net-overlay（main.rs setup 里建一次），不存在“每次启动
-/// 又建一个”的泄漏；复验见到的多余隐藏窗口是跨进程残留（旧进程未退出），
-/// 进程内关不掉别人的窗口，不跨进程清理。
-fn hide_net_overlay(state: &Arc<Mutex<HostState>>) {
-    let app = lock(state).emitter.clone();
-    if let Some(app) = app {
-        if let Some(window) = app.get_webview_window("net-overlay") {
-            let _ = window.hide();
         }
     }
 }
@@ -5111,37 +5090,6 @@ pub async fn net_p2p_enable(
 #[tauri::command(rename_all = "snake_case")]
 pub async fn net_p2p_disable(app: AppHandle) -> Result<String, String> {
     run_blocking(app, BotHost::p2p_disable).await
-}
-
-/// R1-② 覆盖层贴游戏窗口的内边距（物理像素）：贴在游戏客户区左上角，
-/// 留一点边，不压住游戏画面边缘。
-#[cfg(target_os = "windows")]
-const OVERLAY_INSET_PX: i32 = 16;
-
-/// 游戏内覆盖层窗口（label `net-overlay`）的显示/隐藏；显示时鼠标穿透。
-#[tauri::command(rename_all = "snake_case")]
-pub fn net_overlay_set_visible(app: AppHandle, visible: bool) -> Result<(), String> {
-    let Some(window) = app.get_webview_window("net-overlay") else {
-        return Err("覆盖层窗口不存在（net-overlay 未创建）".to_string());
-    };
-    if visible {
-        // R1-② 显示时按游戏窗口客户区定位（物理像素，先定位再显示，避免
-        // 在旧位置闪一下）：之前固定在默认位置（复验实测 288~320），压在自家
-        // 主窗口左上角而非游戏画面里。找不到游戏窗口（未启动/最小化）时
-        // 不动位置，只显示。游戏窗口移动后不自动跟随——下次显示时重新对齐。
-        #[cfg(target_os = "windows")]
-        if let Some((left, top, _right, _bottom)) = crate::tools::game_window_client_rect() {
-            let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition {
-                x: left + OVERLAY_INSET_PX,
-                y: top + OVERLAY_INSET_PX,
-            }));
-        }
-        window.show().map_err(|e| format!("显示覆盖层失败：{e}"))?;
-        let _ = window.set_ignore_cursor_events(true);
-    } else {
-        window.hide().map_err(|e| format!("隐藏覆盖层失败：{e}"))?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
