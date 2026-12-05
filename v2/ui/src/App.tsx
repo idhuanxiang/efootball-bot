@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import type { MouseEvent as ReactMouseEvent } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { MotionProvider, useMotion } from "./motion";
@@ -100,6 +101,46 @@ function TitleBar({
     });
   };
 
+  /**
+   * 整条标题栏都能拖。
+   *
+   * 原来只有品牌区那一小块挂了 data-tauri-drag-region，而 Tauri 判定拖动是
+   * 看 mousedown 的 target 有没有该属性——按下 logo 图片或标题文字时 target
+   * 是子元素，属性不在身上，于是那 28px 图标和两行字都拖不动；标题栏其余
+   * 大块空白（品牌区与胶囊之间、按钮组左侧）更是完全没绑。用户体感就是
+   * “窗口不好拖”。
+   *
+   * 这里改为自己接管：整条 header 监听 mousedown，命中可交互元素就放行，
+   * 其余位置直接 startDragging()，空白处一律可拖。拖动期间给根节点加
+   * window-dragging，CSS 会临时取消整窗 backdrop-filter——移动窗口时模糊
+   * 每帧重算，是拖动发涩、跟手差的主要来源。
+   */
+  const lastDownRef = useRef(0);
+  const onBarMouseDown = (e: ReactMouseEvent<HTMLElement>) => {
+    if (e.button !== 0) return;
+    const t = e.target as HTMLElement | null;
+    if (t && t.closest("button, a, input, select, textarea, [data-no-drag]")) return;
+    const now = Date.now();
+    if (now - lastDownRef.current < 320) {
+      // 双击标题栏：最大化 / 还原（C 版 WPF 标题栏同行为）
+      lastDownRef.current = 0;
+      toggleMaximize();
+      return;
+    }
+    lastDownRef.current = now;
+    const root = document.documentElement;
+    root.classList.add("window-dragging");
+    void (async () => {
+      try {
+        await getCurrentWindow().startDragging();
+      } catch {
+        /* 浏览器预览或窗口权限缺失时静默忽略 */
+      } finally {
+        root.classList.remove("window-dragging");
+      }
+    })();
+  };
+
   // P2（复验 3）：救援结果不再写进顶栏流内——长文案曾把左侧撑宽、
     // 居中导航右推、logo 挤成“eF…”，且 4 秒后布局不自动复位。
     // 改走右下角 toast 浮层（fixed，不占布局），顶栏宽度恒定。
@@ -124,6 +165,7 @@ function TitleBar({
 
   return (
     <header
+      onMouseDown={onBarMouseDown}
       className="flex shrink-0 select-none items-center"
       style={{
         height: 52,
@@ -134,7 +176,6 @@ function TitleBar({
     >
       {/* 品牌区：与原版 TopBar 同款——28px 徽标 + 两行标题，右侧留 26px 再接胶囊 */}
       <div
-        data-tauri-drag-region
         className="flex shrink-0 items-center"
         style={{ marginRight: 26 }}
       >
@@ -166,6 +207,7 @@ function TitleBar({
           background: "var(--side-left)",
           border: "1px solid var(--border)",
         }}
+        data-no-drag
         aria-label="主导航"
       >
         {TOP_TABS.map((t) => {
@@ -190,7 +232,7 @@ function TitleBar({
 
       <div className="flex min-w-0 flex-1 items-center justify-end" style={{ gap: 6 }}>
         {/* 原版顶栏内胶囊运行条：挂机运行/启动/停止中才出现 */}
-        <div style={{ marginRight: 2 }}>
+        <div data-no-drag style={{ marginRight: 2 }}>
           <RunBar inline />
         </div>
         <button

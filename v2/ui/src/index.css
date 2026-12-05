@@ -240,6 +240,24 @@ html.in-tauri .app-shell {
 }
 
 /*
+ * 拖动窗口期间临时取消整窗模糊。
+ * backdrop-filter 是「按当前背后的桌面内容实时重算」的，窗口每移动一像素
+ * 就要把 8~9 万像素的模糊重算一遍，WebView2 跟不上就表现为拖动发涩、
+ * 画面滞后于鼠标。拖动时换成接近不透明的实底（视觉上几乎看不出差别），
+ * 松手立刻恢复毛玻璃。
+ */
+html.window-dragging .app-shell {
+  background: color-mix(in srgb, var(--bg) 97%, transparent);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+/* 拖动时别让 WebView 再做 hover 高亮与过渡，省一点重绘 */
+html.window-dragging * {
+  transition: none !important;
+}
+
+/*
  * 减弱动态门控：<html data-motion="reduced"> 时强制关闭一切
  * CSS 动画与过渡；Framer Motion 侧由 MotionConfig reducedMotion
  * 接管（见 motion.tsx），JS 驱动的位移动画同样停下。

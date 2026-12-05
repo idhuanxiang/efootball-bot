@@ -6,7 +6,7 @@
  *    只有 7 个工具项 —— 不是把三组一起常驻在窗口最左侧（那会和顶栏页签重复）。
  * 2. 选中态是 accent 14% 淡底 + 38% 描边 + 左侧 3×18 竖条 + accent 文字，
  *    不是整块实色填充（v2 早期自己发明的写法，观感和原版差很远）。
- * 3. 尺寸：宽 168、项高 38（工具/关于 36）、圆角 9、卡片圆角 14。
+ * 3. 尺寸：宽 184、项高 38（工具/关于 36）、圆角 9、卡片圆角 14。
  */
 import type { ReactNode } from "react";
 
@@ -23,7 +23,7 @@ export function SideList({
   items,
   active,
   onSelect,
-  width = 160,
+  width = 184,
   compact = false,
 }: {
   title: string;
@@ -52,7 +52,7 @@ export function SideList({
           borderRadius: 14,
           background: "var(--side-left)",
           border: "1px solid var(--border)",
-          padding: "10px 6px 12px",
+          padding: "10px 8px 12px",
         }}
       >
         <div
@@ -83,7 +83,7 @@ export function SideList({
                 gap: 10,
                 height: itemHeight,
                 width: "100%",
-                paddingLeft: 11,
+                paddingLeft: 12,
                 paddingRight: 8,
                 marginBottom: 1,
                 borderRadius: 9,
