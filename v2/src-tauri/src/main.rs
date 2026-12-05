@@ -27,6 +27,28 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bot_host::BotHost;
 use tauri::Manager;
 
+/// 关闭主窗口时只跑一次收尾（连点关闭会连进两次事件）。
+static CLOSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 关闭应用：先让宿主把后台线程、停靠、手柄都收干净，再退出进程。
+///
+/// 只调 `app.exit(0)` 是不够的——`net-overlay` 是启动时建的第二个窗口，
+/// 主窗口关掉后它还在，Tauri 的"最后一个窗口关闭即退出"永远不触发，
+/// 进程和它的后台线程就一直挂在任务管理器里（下次装包还会被它占住 exe）。
+/// 工作循环 join 最长 5s，所以放后台线程里做，别卡住事件循环。
+fn shutdown_and_exit(app: &tauri::AppHandle) {
+    if CLOSING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        if let Some(host) = app.try_state::<BotHost>() {
+            host.shutdown();
+        }
+        app.exit(0);
+    });
+}
+
 /// M0 IPC smoke test: returns `pong` plus the server-side unix timestamp.
 #[tauri::command(rename_all = "snake_case")]
 fn ping() -> String {
@@ -211,6 +233,20 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .manage(host)
+        // 主窗口关闭 = 退出应用（不再留进程）：见 `shutdown_and_exit`。
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                // 先藏窗口（用户看到的就是"关掉了"），再在后台收尾；
+                // 不 prevent_close 的话窗口先销毁，若此时只有它一个窗口，
+                // 进程会在收尾跑完前自行退出。
+                api.prevent_close();
+                let _ = window.hide();
+                shutdown_and_exit(window.app_handle());
+            }
+        })
         .on_page_load(|webview, payload| {
             // 前端加载开始/完成各一行：白屏时若只有 Started 没有
             // Finished，就是页面没加载完（资源/JS/渲染问题）；若连

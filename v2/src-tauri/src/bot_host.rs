@@ -1900,6 +1900,32 @@ impl BotHost {
         status
     }
 
+    /// 关闭应用前的完整收尾（主窗口关闭时由 `main.rs` 调用）。
+    ///
+    /// 之前点关闭后进程还留在任务管理器里：`net-overlay` 是启动时就建的第二
+    /// 窗口，关掉主窗口不会关它，"最后一个窗口关闭即退出"因此永远不触发，
+    /// 进程连同后台线程（工作循环 / 独立预览 / LAN 服务 / 网络监控）一起
+    /// 挂在那里，下次安装还会被它占住 exe。这里把该停的都停掉、把停靠在
+    /// 屏外的游戏窗口拉回来，再由调用方 `app.exit(0)` 结束进程。
+    pub fn shutdown(&self) {
+        // 工作循环：置停止位并等它收尾（停靠还原在 worker 退出路径里做，
+        // 单次最长等 5s，超时只记日志不卡死）。
+        let _ = self.stop();
+        // 独立预览线程自己持着捕获器，不停会一直抓帧。
+        self.stop_standalone_preview();
+        // LAN 监控服务 + 网络监控线程。
+        let _ = self.stop_lan_server();
+        let _ = self.stop_net_monitor();
+        // 手柄：把临时禁用的物理手柄恢复回去（未运行过也调一次，幂等）。
+        self.restore_pending_pads("关闭应用时");
+        // 兜底：worker 若在 join 超时内没退，停靠的窗口可能还停在屏外。
+        #[cfg(target_os = "windows")]
+        {
+            let _ = crate::tools::rescue_game_window();
+        }
+        hide_net_overlay(&self.state);
+    }
+
     /// 暂停（仅运行中有效；未在跑时直接返回当前状态）。
     ///
     /// 热键状态机同步（N17/C20，已落地，无待办）：引擎侧 `BotEngine::set_paused`

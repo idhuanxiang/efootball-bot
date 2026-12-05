@@ -49,7 +49,9 @@ fn ensure_tray(app: &AppHandle) -> Result<(), String> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "tray-show" => restore_main(app),
-            "tray-quit" => app.exit(0),
+            // 托盘「退出」与关窗口同一条收尾路径（停工作循环/预览/LAN、
+            // 还原停靠窗口与物理手柄），不能直接 exit(0) 了事。
+            "tray-quit" => crate::shutdown_and_exit(app),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
