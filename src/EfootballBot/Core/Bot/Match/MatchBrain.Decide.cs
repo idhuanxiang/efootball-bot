@@ -53,13 +53,14 @@ public static partial class MatchBrain
         // 直接按 A 跳过（提示可能几秒后才出现，出现前按也有效；出现后立刻生效）。
         // 只拦「无球场绿地 / 无比赛 HUD」且**没有推进词、不是结算页、不是跳过比赛
         // 横幅、屏幕分类是比赛/确认/未知**的帧——菜单页不在此列，赛后结算有「全场/评分/下一步」
-        // 也会被排除，避免把正常的 A 推进改成连点。
+        // 也会被排除，避免把正常的 A 推进改成连点。开赛加载水印页（只剩游戏名+版本号）也不走这条，
+        // 交回 Unknown 的等待（在加载页按 A 会把开赛流程取消）。
         // ★时间条不作为判据（2026-12-05 用 20 张实机比赛帧标定）：底部球员姓名条/白线会在
         //   30%~90% 宽度上形成亮段，误报率太高；“时间不显示 / 球场不显示”已经覆盖庆祝动画。
         bool cutsceneWaiting =
             inMatchRecently && !postMatchChain && frame is not null &&
             screen is MatchScreen.InMatch or MatchScreen.HasConfirm or MatchScreen.Unknown &&
-            !IsSettlementEvidence(ocr) &&
+            !IsSettlementEvidence(ocr) && !InputLivenessProbe.IsWatermarkPage(ocr) &&
             !ocr.ContainsJoined("下一步") && !ocr.ContainsJoined("继续") &&
             !ocr.ContainsJoined("确定") && !ocr.ContainsJoined("确认") &&
             !ocr.ContainsJoined("跳过比赛") &&
