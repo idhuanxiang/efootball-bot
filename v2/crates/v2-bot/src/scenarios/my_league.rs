@@ -1451,7 +1451,13 @@ impl Scenario for MyLeagueScenario {
             MenuScreen::PaymentConfirm => BotAction::Confirm,
             // DifficultyPage 在上面已提前返回，这里不可达。
             MenuScreen::DifficultyPage => BotAction::Wait(1500),
-            MenuScreen::Unknown | MenuScreen::MatchHub => BotAction::Wait(1500),
+            // 认不出的界面**不接管**：返回 Nothing 让引擎落到共享决策
+            //（`MatchBrain::decide_unknown`：3 轮按 A 试探、6 轮按 B，
+            // 比赛上下文按墙钟）。旧版这里 Wait(1500) 会把那条逃生短路，
+            // 画面一错就永远干等——用户实机「识别到错误页面不会自己退出」。
+            MenuScreen::Unknown => BotAction::Nothing,
+            // MatchHub 正常由 `handle_match_hub` 接管，这里只是兜底（保持原节奏）。
+            MenuScreen::MatchHub => BotAction::Wait(1500),
         }
     }
 }

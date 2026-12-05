@@ -584,7 +584,11 @@ impl Scenario for AiLadderScenario {
             // G16：标题画面宽限改走引擎/共享层统一逻辑（`TitleGrace`）；
             // 本场景只交还 Nothing。
             MenuScreen::TitleScreen => BotAction::Nothing,
-            _ => BotAction::Wait(1500),
+            // 认不出 / 停在别的模块页：同样**不接管**，交共享决策逃生
+            //（C# 的 `HandleAlAsync` 返回 null → `MatchBrain.Decide`）。
+            // 这里原来一律 Wait(1500)：误入我的联赛/活动页或画面认不出时，
+            // 场景既不推进也不退出，挂机就卡在这一屏。
+            _ => BotAction::Nothing,
         }
     }
 }
