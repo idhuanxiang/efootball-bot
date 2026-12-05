@@ -20,7 +20,7 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { RunBar } from "./components/RunBar";
 import { StatusBar } from "./components/StatusBar";
 import { PreviewPanel } from "./components/PreviewPanel";
-import { LeftRail } from "./components/LeftRail";
+import { SideList } from "./components/SideList";
 import { ThemeDialog } from "./components/ThemeDialog";
 import HomePage from "./pages/HomePage";
 import BotPage from "./pages/BotPage";
@@ -435,20 +435,9 @@ function Shell() {
         onOpenTheme={() => setThemeOpen(true)}
       />
       {/* A4：全局 RunBar 已按原版并入顶栏（见 TitleBar 右侧胶囊），此处不再占一整行 */}
-      {/* 内容区：左导航轨道（原版 196px）+ 满宽内容；切页淡入 + 8px 上浮 */}
+      {/* 内容区：原版没有全局左轨道 —— 左栏属于各页面自己（挂机=游戏模块、
+          工具=工具项、关于=关于项），首页占满整宽。这里只放页面容器。 */}
       <div className="flex min-h-0 flex-1">
-        <LeftRail
-          page={page}
-          botModule={botModule}
-          toolItem={toolItem}
-          aboutTab={aboutTab}
-          onGoBot={goBot}
-          onGoTools={(id) => goTools(id as ToolItem)}
-          onGoAbout={(id) => {
-            setAboutTab(id);
-            setPage("about");
-          }}
-        />
         {/* overflow-x-hidden：content 区只纵向滚。`overflow-y-auto` 会把另一轴的
             visible 算成 auto，任何一处超宽都会长出整页横向滚动条（设置页长路径踩过）。 */}
         <main className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto">
@@ -474,7 +463,6 @@ function Shell() {
                 <ErrorBoundary resetKey={page} onGoHome={() => setPage("home")}>
                   <BotPage
                     initialModule={botModule}
-                    hideRail
                     onSelectedChange={setBotModule}
                   />
                 </ErrorBoundary>
@@ -483,7 +471,6 @@ function Shell() {
                 <ErrorBoundary resetKey={page} onGoHome={() => setPage("home")}>
                   <ToolsPage
                     item={toolItem}
-                    hideRail
                     onItemChange={setToolItem}
                     settingsTab={settingsTab}
                     onSettingsTabChange={setSettingsTab}
@@ -499,8 +486,53 @@ function Shell() {
               )}
               {page === "about" && (
                 <ErrorBoundary resetKey={page} onGoHome={() => setPage("home")}>
-                  {/* 关于/法律与隐私的入口已并入全局左导航轨道，页内不再重复一份 */}
                   <div className="flex flex-col items-start gap-4 lg:flex-row">
+                    <SideList
+                      title="关于"
+                      compact
+                      active={aboutTab}
+                      onSelect={(id) => setAboutTab(id as "about" | "legal")}
+                      items={[
+                        {
+                          id: "about",
+                          name: "关于",
+                          icon: (
+                            <svg
+                              width="18"
+                              height="18"
+                              viewBox="0 0 24 24"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="1.8"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                              aria-hidden="true"
+                            >
+                              <path d="M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z M12 11.2v5 M12 7.4v.4" />
+                            </svg>
+                          ),
+                        },
+                        {
+                          id: "legal",
+                          name: "法律与隐私",
+                          icon: (
+                            <svg
+                              width="18"
+                              height="18"
+                              viewBox="0 0 24 24"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="1.8"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                              aria-hidden="true"
+                            >
+                              <path d="M12 3l7 3v5.2c0 4.3-2.9 7.4-7 8.8-4.1-1.4-7-4.5-7-8.8V6l7-3Z M9.3 12.1l1.9 1.9 3.6-3.7" />
+                            </svg>
+                          ),
+                        },
+                      ]}
+                    />
                     <div className="min-w-0 flex-1 self-stretch">
                       {aboutTab === "about" ? <AboutPage /> : <LegalPage />}
                     </div>

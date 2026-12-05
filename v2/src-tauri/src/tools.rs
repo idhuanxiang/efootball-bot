@@ -180,6 +180,10 @@ const PROXY_INI: &str = "xinput_proxy.ini";
 /// 代理共享内存名（与 C# `AppIdentity.PadSharedMemory` / v2 `PadSharedV1` 一致）。
 #[cfg(target_os = "windows")]
 const PAD_SHARED_NAME: &str = r"Local\EfootballBot-Intl.Pad.v1";
+/// 代理的目标进程名（**必须带扩展名**：代理侧用 GetModuleFileNameW 的
+/// 文件名做 _wcsicmp 精确比对，`eFootball` 与 `eFootball.exe` 不相等）。
+#[cfg(target_os = "windows")]
+pub(crate) const PROXY_TARGET_PROCESS: &str = "eFootball.exe";
 /// 当前（正在写入的）运行日志文件名——v2 文件日志写盘器尚未接线，
 /// 该名预留给它；`delete_log_file` 拒绝删除此文件。
 const CURRENT_LOG_NAME: &str = "efootball-bot.log";
@@ -612,6 +616,47 @@ fn locate_settings_exe(host: &BotHost) -> Option<PathBuf> {
 /// R1-①：启动门禁（bot_host `check_pad_backend_gate`）要读它，改为 `pub(crate)`。
 pub(crate) fn locate_game_bin_dir(host: &BotHost) -> Option<PathBuf> {
     locate_game_exe(host)?.parent().map(|p| p.to_path_buf())
+}
+
+/// 校正已投放的 `xinput_proxy.ini` 里的目标进程名（旧版 v2 写的是
+/// `TargetProcess=eFootball`，代理侧按 `GetModuleFileNameW` 得到的
+/// `eFootball.exe` 精确比对，永远判"非目标"——DLL 加载了但从不接管，
+/// 游戏里按键完全没有反应，日志表现为 `proxy_seen` 恒定陈旧）。
+///
+/// 返回 `Some(说明)` 表示这次确实改写了文件：代理只在 DLL 加载时判定一次
+/// 目标进程，所以改完必须**完全退出游戏再启动**才生效，调用方要把这句话
+/// 顶到状态栏，别让用户以为改完立刻生效。
+#[cfg(target_os = "windows")]
+pub(crate) fn ensure_proxy_ini(bin: &Path) -> Option<String> {
+    let p = bin.join(PROXY_INI);
+    let text = fs::read_to_string(&p).ok()?;
+    if text.is_empty() {
+        return None;
+    }
+    let mut fixed = String::with_capacity(text.len() + 8);
+    let mut changed = false;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("TargetProcess=") {
+            if rest.trim() != PROXY_TARGET_PROCESS {
+                fixed.push_str("TargetProcess=");
+                fixed.push_str(PROXY_TARGET_PROCESS);
+                changed = true;
+            } else {
+                fixed.push_str(line);
+            }
+        } else {
+            fixed.push_str(line);
+        }
+        fixed.push('\n');
+    }
+    if !changed {
+        return None;
+    }
+    fs::write(&p, fixed).ok()?;
+    Some(format!(
+        "已修正游戏目录里代理配置的目标进程名（改为 {PROXY_TARGET_PROCESS}）：旧值会让代理永远判「非目标」、手柄按键完全无效。\
+请完全退出游戏后重新启动一次，代理才会接管"
+    ))
 }
 
 /// 代理 DLL 源：优先取随包 Resources（`xinput1_3.dll` / `xinput1_4.dll`
@@ -2672,8 +2717,12 @@ dir = dir.display()
                 }
             }
         }
+        // 必须带 .exe：代理侧 `ProcessIsTarget` 用 GetModuleFileNameW 取到的
+        // 文件名（含扩展名）做 _wcsicmp 精确比对，写成 "eFootball" 永远不相等，
+        // 表现为「DLL 已加载但进程=非目标」：不接管、不写心跳，游戏里按键全无反应。
+        // C# 版这里写的是 "eFootball.exe"（MainWindow.Settings.cs 的 exeName）。
         let ini = format!(
-"[proxy]\nTargetProcess=eFootball\nTargetId=1\nSharedName={PAD_SHARED_NAME}\nEnable=1\nLog=1\nCounterHook=1\nHeartbeatTimeoutMs=1500\n"
+"[proxy]\nTargetProcess={PROXY_TARGET_PROCESS}\nTargetId=1\nSharedName={PAD_SHARED_NAME}\nEnable=1\nLog=1\nCounterHook=1\nHeartbeatTimeoutMs=1500\n"
 );
         fs::write(bin.join(PROXY_INI), ini).map_err(|e| format!("写 {PROXY_INI} 失败：{e}"))?;
         Ok(OkMessage {

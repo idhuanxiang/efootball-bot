@@ -3010,6 +3010,21 @@ fn finish_worker(state: &Arc<Mutex<HostState>>, stop: &Arc<AtomicBool>, reason: 
 ///   真正的连接失败由工作循环直接结束会话，不再退降级循环，见下）。
 /// - 游戏目录定位不到时不硬拦：游戏可能装在自定义位置，门禁无法核实；
 ///   此时只警告，启动后另有工作循环里的 `proxy_seen` 看门狗兜底。
+/// ViGEmBus 服务是否真的在运行（`is_driver_installed` 只查注册表键）。
+/// 用 `sc query`：输出是本地代码页，但状态词 "RUNNING" 是 ASCII，直接匹配即可；
+/// 查不到（sc 不在/被裁剪）时按"在运行"处理，避免误拦。
+#[cfg(target_os = "windows")]
+fn vigem_bus_running() -> bool {
+    std::process::Command::new("sc")
+        .args(["query", "ViGEmBus"])
+        .output()
+        .map(|o| {
+            let out = String::from_utf8_lossy(&o.stdout);
+            out.contains("RUNNING")
+        })
+        .unwrap_or(true)
+}
+
 #[cfg(target_os = "windows")]
 fn check_pad_backend_gate(
     host: &BotHost,
@@ -3019,6 +3034,14 @@ fn check_pad_backend_gate(
         PadBackendKind::Vigem => {
             if !VigemPad::is_driver_installed() {
                 return Err("手柄后端 ViGEm 不可用：未检测到 ViGEmBus 驱动，请安装 ViGEmBus，或把手柄后端切回 XInputProxy"
+                    .to_string());
+            }
+            // is_driver_installed 只查注册表键（驱动"装过"），不代表驱动正在运行。
+            // 服务停着时连接必然返回 0x20000000，旧版放行后工作循环才失败，
+            // 用户只看到"手柄绑定失败"一句话，根本不知道该 sc start。
+            if !vigem_bus_running() {
+                return Err("手柄后端 ViGEm 不可用：ViGEmBus 驱动已安装但服务没在运行（连接会返回 0x20000000）。\
+请重启电脑让它自动启动，或用管理员命令 `sc start ViGEmBus`；也可以把手柄后端切回 XInputProxy（代理 DLL 无需驱动）"
                     .to_string());
             }
             // ViGEmBus 设备只有管理员才能打开：asInvoker 下连接必然失败，
@@ -3039,7 +3062,10 @@ fn check_pad_backend_gate(
                 Some(bin) => {
                     let dll = bin.join(crate::tools::PROXY_DLLS[0]);
                     if dll.is_file() {
-                        Ok(None)
+                        // 代理已投放：顺手校一次 ini 里的目标进程名。旧版 v2 写成
+                        // `eFootball`（缺 .exe），代理按 exe 全名精确比对 → 永远
+                        // 判"非目标"、从不接管，游戏里按键没反应。
+                        Ok(crate::tools::ensure_proxy_ini(&bin))
                     } else {
                         Err(format!(
                             "手柄后端 XInputProxy 不可用：游戏目录里没有代理 DLL（{} 缺失），游戏收不到 bot 的手柄输入；请先用「工具 → 投放代理 DLL」投放并完全重启游戏，或把手柄后端切到 ViGEm",

@@ -32,6 +32,7 @@ import { formatLastAction } from "../actionLabels";
 import { ModuleIcon } from "../components/ModuleIcon";
 import { PreMatch } from "../components/PreMatch";
 import { PreviewPanel } from "../components/PreviewPanel";
+import { SideList } from "../components/SideList";
 import { AnnotationQueue } from "../components/AnnotationQueue";
 import {
   HotkeyChip,
@@ -388,18 +389,17 @@ function BotRailLog({ tall }: { tall?: boolean }) {
 
 export default function BotPage({
   initialModule,
-  hideRail = false,
   onSelectedChange,
 }: {
   initialModule?: string | null;
   /** 外壳已渲染全局左导航轨道时置 true，页内不再重复一份模块列表。 */
-  hideRail?: boolean;
   /** 上报当前选中的模块，供全局左栏高亮（页内切模块时也要同步）。 */
   onSelectedChange?: (id: string) => void;
 }) {
   const [modules, setModules] = useState<BotModule[]>([]);
-  const [modulesFromBackend, setModulesFromBackend] = useState(false);
-  const [modulesLoading, setModulesLoading] = useState(true);
+  // 模块清单来源/加载态只用于内部判定，左栏按原版不再显示加载提示。
+  const [, setModulesFromBackend] = useState(false);
+  const [, setModulesLoading] = useState(true);
   const [selected, setSelected] = useState<LeftId>("intl");
   // 种马页内购买/培训两页签（原版同一模块内的两个子页）。
   const [studTab, setStudTab] = useState<"buy" | "train">("buy");
@@ -744,7 +744,7 @@ export default function BotPage({
   const [railWidth, setRailWidth] = useState(() => {
     try {
       const v = Number(localStorage.getItem(RAIL_WIDTH_KEY));
-      return Number.isFinite(v) && v >= 280 && v <= 520 ? v : 340;
+      return Number.isFinite(v) && v >= 280 && v <= 520 ? v : 320;
     } catch {
       return 340;
     }
@@ -919,83 +919,27 @@ export default function BotPage({
   return (
     <PageContainer>
       <div className="flex flex-col items-start gap-4 lg:flex-row">
-        {/* 左栏：游戏模块 */}
-        <aside className={`w-full shrink-0 lg:w-56${hideRail ? " hidden" : ""}`}>
-          <Card className="p-4">
-            <div
-              className="px-1 pb-2 text-xs font-semibold"
-              style={{ color: "var(--text-muted)" }}
-            >
-              游戏模块
-            </div>
-            <div className="flex flex-col gap-1">
-              {modulesLoading && modules.length === 0 ? (
-                <Muted>模块加载中…</Muted>
-              ) : null}
-              {LEFT_ITEMS.map((item) => {
-                const active = item.id === selected;
-                const itemRunning =
-                  running &&
-                  status?.active_scenario &&
-                  (item.id === "stud"
-                    ? status.active_scenario === "intlstudbuy" ||
-                      status.active_scenario === "intlstudtrain"
-                    : status.active_scenario === item.id);
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => pickModule(item.id)}
-                    aria-pressed={active}
-                    className="flex items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-sm font-medium outline-none"
-                    style={{
-                      background: active ? "var(--accent)" : "transparent",
-                      color: active
-                        ? "var(--on-accent)"
-                        : "var(--text-primary)",
-                      border: active
-                        ? "1px solid transparent"
-                        : "1px solid transparent",
-                    }}
-                  >
-                    <span
-                      className="flex h-5 w-5 shrink-0 items-center justify-center"
-                      style={{
-                        color: active
-                          ? "var(--on-accent)"
-                          : "var(--text-secondary)",
-                      }}
-                    >
-                      <ModuleIcon icon={item.icon} />
-                    </span>
-                    <span className="min-w-0 flex-1 truncate">{item.name}</span>
-                    {itemRunning ? (
-                      <span
-                        className="shrink-0 text-xs"
-                        style={{
-                          color: active
-                            ? "var(--on-accent)"
-                            : "var(--text-secondary)",
-                        }}
-                      >
-                        运行中
-                      </span>
-                    ) : null}
-                  </button>
-                );
-              })}
-            </div>
-            {!modulesFromBackend && !modulesLoading ? (
-              <p
-                className="mt-2 px-1 text-xs"
-                style={{ color: "var(--text-muted)" }}
-              >
-                场景清单暂时读不到，启动时会提示原因
-              </p>
-            ) : null}
-          </Card>
-        </aside>
-
+        {/* 左栏：游戏模块（原版 168px，只列本页 5 项；选中为淡底+左竖条） */}
+        <SideList
+          title="游戏模块"
+          active={selected}
+          onSelect={(id) => pickModule(id as LeftId)}
+          items={LEFT_ITEMS.map((item) => {
+            const itemRunning =
+              running &&
+              status?.active_scenario &&
+              (item.id === "stud"
+                ? status.active_scenario === "intlstudbuy" ||
+                  status.active_scenario === "intlstudtrain"
+                : status.active_scenario === item.id);
+            return {
+              id: item.id,
+              name: item.name,
+              icon: <ModuleIcon icon={item.icon} size={18} />,
+              badge: itemRunning ? "运行中" : undefined,
+            };
+          })}
+        />
         {/* 中栏：模块内容 */}
         <div className="flex min-w-0 flex-1 flex-col gap-4 self-stretch">
           {selected === "prematch" ? (

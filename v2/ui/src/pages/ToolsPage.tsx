@@ -11,6 +11,7 @@ import {
   PageContainer,
   SectionTitle,
 } from "../components/ui";
+import { SideList } from "../components/SideList";
 import SettingsPage from "./SettingsPage";
 import UpdatePage from "./UpdatePage";
 import GitHubPage from "./GitHubPage";
@@ -340,11 +341,9 @@ export default function ToolsPage({
   feedbackTab,
   onFeedbackTabChange,
   onGoUpdate,
-  hideRail = false,
 }: {
   item: ToolItem;
   /** 外壳已渲染全局左导航轨道时置 true，页内不再重复一份工具列表。 */
-  hideRail?: boolean;
   onItemChange: (item: ToolItem) => void;
   settingsTab: SettingsTab;
   onSettingsTabChange: (tab: SettingsTab) => void;
@@ -393,51 +392,18 @@ export default function ToolsPage({
   return (
     <PageContainer>
       <div className="flex flex-col items-stretch gap-4 lg:flex-row">
-        {/* 左栏：工具（外壳有全局左栏时隐藏，避免双份） */}
-        <aside className={`w-full shrink-0 lg:w-56${hideRail ? " hidden" : ""}`}>
-          <Card className="h-full p-4">
-            <div
-              className="px-1 pb-2 text-xs font-semibold"
-              style={{ color: "var(--text-muted)" }}
-            >
-              工具
-            </div>
-            <div className="flex flex-col gap-1">
-              {TOOL_ITEMS.map((t) => {
-                const active = t.id === item;
-                return (
-                  <button
-                    key={t.id}
-                    type="button"
-                    onClick={() => onItemChange(t.id)}
-                    aria-pressed={active}
-                    className="flex items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-sm font-medium outline-none"
-                    style={{
-                      background: active ? "var(--accent)" : "transparent",
-                      color: active
-                        ? "var(--on-accent)"
-                        : "var(--text-primary)",
-                      border: "1px solid transparent",
-                    }}
-                  >
-                    <span
-                      className="flex h-5 w-5 shrink-0 items-center justify-center"
-                      style={{
-                        color: active
-                          ? "var(--on-accent)"
-                          : "var(--text-secondary)",
-                      }}
-                    >
-                      <ToolIcon icon={t.icon} />
-                    </span>
-                    <span className="min-w-0 flex-1 truncate">{t.name}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </Card>
-        </aside>
-
+        {/* 左栏：工具（原版 168px，只列本页 7 项；选中为淡底+左竖条） */}
+        <SideList
+          title="工具"
+          compact
+          active={item}
+          onSelect={(id) => onItemChange(id as ToolItem)}
+          items={TOOL_ITEMS.map((t) => ({
+            id: t.id,
+            name: t.name,
+            icon: <ToolIcon icon={t.icon} />,
+          }))}
+        />
         {/* 中栏 */}
         <div className="flex min-w-0 flex-1 flex-col gap-4 self-stretch">
           {item === "settings" ? (
