@@ -379,7 +379,36 @@ impl AiLadderScenario {
                 if self.hub_next_slot.is_none() && self.hub_try == 0 && self.streak == 0 {
                     return Some(BotAction::Wait(500));
                 }
-                // OCR 实时定位「eFootball联赛」磁贴（磁贴随活动增减会漂移）。
+                // 优先用 hub_tiles 一次定位「eFootball联赛」：目标可见才按 delta 移入并确认，
+                // 不可见仅滚屏不盲按 A，避免误进 Round 3 Ranking Event 等活动大卡。
+                if self.hub_next_slot.is_none() && self.hub_try < 4 {
+                    if let Some(plan) = crate::hub_tiles::plan_one_shot_move(
+                        obs,
+                        obs.focused_hub_slot,
+                        "eFootball联赛",
+                        "",
+                    ) {
+                        if plan.target_visible {
+                            if plan.delta > 0 {
+                                self.seq.push_n(BotAction::DpadRight, plan.delta as usize);
+                            } else if plan.delta < 0 {
+                                self.seq.push_n(BotAction::DpadLeft, (-plan.delta) as usize);
+                            }
+                            self.seq.push(BotAction::Confirm);
+                            self.hub_try += 1;
+                            return self.seq.next();
+                        } else if plan.delta != 0 {
+                            if plan.delta > 0 {
+                                self.seq.push_n(BotAction::DpadRight, plan.delta as usize);
+                            } else {
+                                self.seq.push_n(BotAction::DpadLeft, (-plan.delta) as usize);
+                            }
+                            self.hub_try += 1;
+                            return self.seq.next();
+                        }
+                    }
+                }
+                // 兜底：OCR 实时定位「eFootball联赛」磁贴（磁贴随活动增减会漂移）。
                 if self.hub_next_slot.is_none() && self.hub_try == 0 {
                     let tiles = ["锦标赛", "我的联赛", "活动", "eFootball联赛", "友谊赛"];
                     if let Some(slot) =
@@ -679,7 +708,9 @@ impl Scenario for AiLadderScenario {
         // （如已按 A 离开当前页），剩下的键不再属于当前界面，清掉交回决策。
         if !self.seq.is_empty() {
             if let Some(prev) = self.seq_screen {
-                if prev != (al, ml) {
+                if prev != (al, ml)
+                    && !(prev.1 == MenuScreen::MainMenu && ml == MenuScreen::Unknown)
+                {
                     self.seq.clear();
                 }
             }

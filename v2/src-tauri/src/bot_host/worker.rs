@@ -1959,19 +1959,51 @@ fn worker_loop_windows_tick(
 // ---------------------------------------------------------------------------
 
 
-/// 将引擎动作字符串转成 C# 同款中文日志（`手柄 A` / `等待 300ms`），
+/// 将引擎动作字符串转成 C# 同款中文日志（`手柄 A` / `手柄 方向下` / `等待 300ms`），
 /// 供前端按 `手柄 ` / `等待 ` 前缀自动弱化高频机械流水。
 fn format_action_log(action: &str) -> String {
     let trimmed = action.trim();
+    match trimmed {
+        "DpadUp" => return "手柄 方向上".to_string(),
+        "DpadDown" => return "手柄 方向下".to_string(),
+        "DpadLeft" => return "手柄 方向左".to_string(),
+        "DpadRight" => return "手柄 方向右".to_string(),
+        "Confirm" => return "手柄 A（确认）".to_string(),
+        "Back" => return "手柄 B（返回）".to_string(),
+        "None" => return "等待".to_string(),
+        _ => {}
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("WaitAfter(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let mut parts = inner.splitn(2, ',');
+        let btn = parts.next().unwrap_or("").trim();
+        let ms = parts.next().unwrap_or("").trim();
+        let label = match btn {
+            "Confirm" => "A（确认）",
+            "Back" => "B（返回）",
+            "DpadUp" => "方向上",
+            "DpadDown" => "方向下",
+            "DpadLeft" => "方向左",
+            "DpadRight" => "方向右",
+            other => other,
+        };
+        return if ms.is_empty() {
+            format!("手柄 {label}")
+        } else {
+            format!("手柄 {label}（等待 {ms}ms）")
+        };
+    }
     if let Some(inner) = trimmed
         .strip_prefix("Tap(")
         .and_then(|s| s.strip_suffix(')'))
     {
         let key = match inner.trim() {
-            "Up" => "方向上",
-            "Down" => "方向下",
-            "Left" => "方向左",
-            "Right" => "方向右",
+            "Up" | "DpadUp" => "方向上",
+            "Down" | "DpadDown" => "方向下",
+            "Left" | "DpadLeft" => "方向左",
+            "Right" | "DpadRight" => "方向右",
             other => other,
         };
         return format!("手柄 {key}");
@@ -1992,9 +2024,6 @@ fn format_action_log(action: &str) -> String {
         } else {
             format!("等待 {w}ms")
         };
-    }
-    if trimmed == "None" {
-        return "等待".to_string();
     }
     format!("动作：{trimmed}")
 }
@@ -2051,6 +2080,9 @@ mod game_watch_tests {
 
     #[test]
     fn format_action_log_matches_csharp_style() {
+        assert_eq!(format_action_log("DpadDown"), "手柄 方向下");
+        assert_eq!(format_action_log("WaitAfter(Confirm, 7500)"), "手柄 A（确认）（等待 7500ms）");
+        assert_eq!(format_action_log("WaitAfter(Back, 2400)"), "手柄 B（返回）（等待 2400ms）");
         assert_eq!(format_action_log("Tap(A)"), "手柄 A");
         assert_eq!(format_action_log("Tap(Up)"), "手柄 方向上");
         assert_eq!(format_action_log("Hold(A, 500)"), "手柄 长按 A, 500");

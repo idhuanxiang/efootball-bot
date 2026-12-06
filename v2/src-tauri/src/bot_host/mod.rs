@@ -1677,7 +1677,7 @@ impl BotHost {
             // 只会 20s 一次重建失败、运行条却显示“运行中”空转（复验报告 §二附注）。
             // 游戏根本没启动时不拦（hwnd=0 + auto 探测链是既有容忍行为，
             // 用户可先启动挂机再拉起游戏）；只拦“已判定最小化”这一态。
-            if crate::tools::game_window_minimized() {
+            if crate::tools::find_game_window().is_none() && crate::tools::game_window_minimized() {
                 return Err(self.refuse_start(
                     "游戏窗口已最小化（WGC 无法捕获最小化窗口），请先还原窗口再启动挂机",
                 ));

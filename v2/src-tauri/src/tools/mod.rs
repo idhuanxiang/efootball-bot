@@ -1142,8 +1142,21 @@ pub fn open_url(url: String) -> Result<OkMessage, String> {
 
 /// 游戏进程的可执行名（C# `GameFrameGrabber` / `BackgroundParker` 同款三别名，
 /// 大小写不敏感；`efootballsteam` 是 Steam 版别名）。
-#[cfg(target_os = "windows")]
+#[cfg(any(test, target_os = "windows"))]
 const GAME_PROCESS_NAMES: [&str; 3] = ["eFootball.exe", "eFootball2024.exe", "efootballsteam.exe"];
+
+/// 排除已知非游戏窗口（如 C# 挂机助手、浏览器、资源管理器等标题含 `eFootball` 的窗口）。
+#[cfg(any(test, target_os = "windows"))]
+fn is_non_game_window(title: &str, exe: &str) -> bool {
+    let exe = exe.trim();
+    if !exe.is_empty() {
+        return !GAME_PROCESS_NAMES.iter().any(|n| n.eq_ignore_ascii_case(exe));
+    }
+    let lower = title.to_ascii_lowercase();
+    title.contains("挂机助手")
+        || lower.contains("efootball-bot")
+        || lower.contains("efootball bot")
+}
 
 /// 在全部顶层可见窗口里找游戏窗口句柄（`bot_host.rs` 的 worker 循环用它拿
 /// 真实 hwnd 传给 `open_capturer`）。
@@ -1206,6 +1219,9 @@ pub(crate) fn find_game_window() -> Option<windows::Win32::Foundation::HWND> {
             return BOOL::from(true);
         }
         let exe = crate::parker::process_name_of_hwnd(hwnd);
+        if is_non_game_window(&title, &exe) {
+            return BOOL::from(true);
+        }
         let verified = GAME_PROCESS_NAMES
             .iter()
             .any(|n| n.eq_ignore_ascii_case(&exe));
@@ -1241,6 +1257,9 @@ pub(crate) fn find_game_window() -> Option<windows::Win32::Foundation::HWND> {
 /// 主窗口（标题 "eFootball Bot"）最小化时会被误判为“游戏已最小化”。
 #[cfg(target_os = "windows")]
 pub(crate) fn game_window_minimized() -> bool {
+    if find_game_window().is_some() {
+        return false;
+    }
     use windows::core::BOOL;
     use windows::Win32::Foundation::{HWND, LPARAM};
     use windows::Win32::System::Threading::GetCurrentProcessId;
@@ -1258,15 +1277,22 @@ pub(crate) fn game_window_minimized() -> bool {
         }
         let mut buf = [0u16; 256];
         let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
-        if len > 0 && String::from_utf16_lossy(&buf[..len as usize]).contains("eFootball") {
-            // 自家窗口最小化不是“游戏已最小化”，跳过。
-            let mut pid: u32 = 0;
-            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-            if pid != 0 && pid == found.own_pid {
-                return BOOL::from(true);
+        if len > 0 {
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            if title.contains("eFootball") {
+                // 自家窗口最小化不是“游戏已最小化”，跳过。
+                let mut pid: u32 = 0;
+                unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+                if pid != 0 && pid == found.own_pid {
+                    return BOOL::from(true);
+                }
+                let exe = crate::parker::process_name_of_hwnd(hwnd);
+                if is_non_game_window(&title, &exe) {
+                    return BOOL::from(true);
+                }
+                found.minimized = true;
+                return BOOL::from(false);
             }
-            found.minimized = true;
-            return BOOL::from(false);
         }
         BOOL::from(true)
     }
@@ -3134,5 +3160,15 @@ mod tests {
         assert_eq!(sections.len(), 2);
         assert_eq!(sections[0].0, "2.0.0-alpha.4");
         assert_eq!(sections[1].0, "1.3.0");
+    }
+
+    #[test]
+    fn non_game_window_filters_helpers_browsers_and_keeps_game() {
+        assert!(!is_non_game_window("eFootball", "eFootball.exe"));
+        assert!(!is_non_game_window("eFootball", ""));
+        assert!(is_non_game_window("eFootball 挂机助手", "EfootballBot.exe"));
+        assert!(is_non_game_window("eFootball - Google Chrome", "chrome.exe"));
+        assert!(is_non_game_window("eFootball 挂机助手", ""));
+        assert!(is_non_game_window("efootball-bot - VS Code", ""));
     }
 }

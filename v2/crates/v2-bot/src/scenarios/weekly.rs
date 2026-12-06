@@ -136,11 +136,11 @@ pub fn is_team_effort_home(obs: &Observation) -> bool {
             || is_activity_completed(obs))
 }
 
-/// 活动主页右栏「主要奖励已获得」的 OCR 部分
-///（C# `WeeklyBrain.IsMainRewardDone` 的 OCR 分支；绿勾像素探针未移植）。
+/// 活动主页右栏「主要奖励已获得」
+///（C# `WeeklyBrain.IsMainRewardDone`：OCR「获得的主要奖励」或右栏绿勾像素备份）。
 #[must_use]
 pub fn is_main_reward_done(obs: &Observation) -> bool {
-    obs.contains_joined("获得的主要奖励")
+    obs.contains_joined("获得的主要奖励") || obs.probes.weekly_main_reward_green_check
 }
 
 /// 阵容挑战入场弹窗「球员卡限制 / OK」（C# `IsPlayerCardRestrictPopup`）。
@@ -310,6 +310,9 @@ pub fn classify_weekly(obs: &Observation) -> WkScreen {
     }
     if is_challenge_unlock_popup(obs) {
         return WkScreen::ChallengeUnlockPopup;
+    }
+    if crate::match_brain::has_main_menu_top_bar(obs) {
+        return WkScreen::None;
     }
     if obs.contains_joined("挑战清单") || has_challenge_list_card_numbers(obs) {
         return WkScreen::ChallengeList;
@@ -577,6 +580,9 @@ pub struct WeeklyScenario {
     guide: ReturnToHomeGuide,
     /// 待发动作队列创建时的界面（B8 守卫：排空期间分类变了就清队列交回决策）。
     seq_screen: Option<(WkScreen, MenuScreen)>,
+    /// 诊断日志节流时间戳与上次状态键（切页或每 3 秒输出一次）。
+    last_diag_at: Option<Instant>,
+    last_diag_key: Option<(WkScreen, MenuScreen, WkPhase)>,
 }
 
 impl WeeklyScenario {
@@ -623,7 +629,42 @@ impl WeeklyScenario {
             pm: PostMatchActivityController::new(),
             guide: ReturnToHomeGuide::new(),
             seq_screen: None,
+            last_diag_at: None,
+            last_diag_key: None,
         }
+    }
+
+    /// 节流记录当前周活动界面/阶段/绿勾状态，便于实机排查导航或完成态误判。
+    fn maybe_log_diag(&mut self, wk: WkScreen, ml: MenuScreen, obs: &Observation) {
+        if ml == MenuScreen::InMatch {
+            return;
+        }
+        let now = Instant::now();
+        let key = (wk, ml, self.phase);
+        let key_changed = self.last_diag_key != Some(key);
+        let elapsed_ok = self
+            .last_diag_at
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(3));
+        if !key_changed && !elapsed_ok {
+            return;
+        }
+        self.last_diag_key = Some(key);
+        self.last_diag_at = Some(now);
+        let preview: String = obs
+            .words
+            .iter()
+            .take(12)
+            .map(|w| w.text.trim())
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("|");
+        self.logs.push(format!(
+            "[周活动] 界面={wk:?}/{ml:?} · 阶段={:?} · 槽位={} · 绿勾={:?} · 词{}={preview}",
+            self.phase,
+            self.slot_index,
+            obs.probes.weekly_card_green_checks,
+            obs.words.len()
+        ));
     }
 
     /// 结算页「按了 A 但画面不动」看门狗（P2-7；C# `NoteSettlementStuck` 同款）。
@@ -727,30 +768,51 @@ impl WeeklyScenario {
     ///（C# `FinishAllEventsAsync`）。
     fn finish_all_events(&mut self, cfg: &AppConfig) -> BotAction {
         if !cfg.weekly.after_complete_module.trim().is_empty() {
+            self.logs.push(
+                "[周活动] 可见活动槽位已全部刷完（完成或跳过），B 退回比赛页后接力目标模块"
+                    .to_string(),
+            );
             self.set_phase(WkPhase::Handoff);
             return BotAction::Back;
         }
+        self.logs
+            .push("[周活动] 可见活动槽位已全部刷完（完成或跳过），自动停止挂机".to_string());
         self.stop_requested = true;
         self.stop_reason = Some("周活动已全部刷完，自动停止挂机".to_string());
         BotAction::Nothing
     }
 
-    /// 下一个未拉黑槽位（C# `ResolveNextEventSlot`）；≥4 = 全部刷完。
-    fn resolve_next_slot(&self) -> i32 {
+    /// 结合列表卡右上角绿勾探针跳过已完成槽位（C# `ResolveNextEventSlot`）。
+    fn resolve_next_slot_with_obs(&mut self, obs: &Observation) -> i32 {
         let mut slot = self.slot_index;
-        while slot < 4 && self.done_slots.contains(&slot) {
-            slot += 1;
+        while slot < 4 {
+            if self.done_slots.contains(&slot) {
+                slot += 1;
+                continue;
+            }
+            if obs.probes.weekly_card_green_checks[slot as usize] {
+                self.done_slots.insert(slot);
+                self.logs.push(format!(
+                    "[周活动] 卡位 {} 右上角绿勾（主要奖励已完成），跳过不进入",
+                    slot + 1
+                ));
+                slot += 1;
+                continue;
+            }
+            break;
         }
         slot
     }
 
     /// 进入当前槽位活动（C# `EnterNextEventAsync`）：
-    /// 下×1（页签行→卡行）→ 饱和左移 → 右×槽位 → A。
-    fn enter_next_event(&mut self, cfg: &AppConfig) -> BotAction {
-        self.slot_index = self.resolve_next_slot();
+    /// 下×1（页签行→卡行）→ 饱和左移 → 跳过绿勾/已拉黑槽位 → 右×槽位 → A。
+    fn enter_next_event(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
+        self.slot_index = self.resolve_next_slot_with_obs(obs);
         if self.slot_index >= 4 {
             return self.finish_all_events(cfg);
         }
+        self.logs
+            .push(format!("[周活动] 活动列表：进入槽位 {}", self.slot_index));
         self.seq.push(BotAction::DpadDown);
         self.seq.push_n(BotAction::DpadLeft, 6);
         if self.slot_index > 0 {
@@ -794,6 +856,10 @@ impl WeeklyScenario {
     /// 活动已完成 → 拉黑槽位并返回列表换下一个（C# `RetireCompletedEventAsync`）。
     fn retire_completed_event(&mut self) -> BotAction {
         self.done_slots.insert(self.slot_index);
+        self.logs.push(format!(
+            "[周活动] 槽位 {} 主要奖励/活动已完成，B 返回活动列表换下一个",
+            self.slot_index
+        ));
         self.set_phase(WkPhase::Retreating);
         BotAction::Back
     }
@@ -931,7 +997,7 @@ impl WeeklyScenario {
         let wk_handled: Option<BotAction> = match wk {
             WkScreen::EventsList => {
                 self.challenge_tried.clear();
-                Some(self.enter_next_event(cfg))
+                Some(self.enter_next_event(obs, cfg))
             }
             WkScreen::EventIntro => {
                 if self.hub_step > 0 && is_tournament_page(obs) {
@@ -995,6 +1061,32 @@ impl WeeklyScenario {
                 }
                 if self.hub_step == 0 && self.streak == 0 {
                     return Some(BotAction::Wait(500));
+                }
+                // 优先用 hub_tiles 一次到位定位「活动」磁贴（每帧复算焦点与目标格）。
+                if let Some(plan) = crate::hub_tiles::plan_one_shot_move(
+                    obs,
+                    obs.focused_hub_slot,
+                    "活动",
+                    "",
+                ) {
+                    if plan.target_visible {
+                        if plan.delta > 0 {
+                            self.seq.push_n(BotAction::DpadRight, plan.delta as usize);
+                        } else if plan.delta < 0 {
+                            self.seq.push_n(BotAction::DpadLeft, (-plan.delta) as usize);
+                        }
+                        self.seq.push(BotAction::Confirm);
+                        self.hub_step += 1;
+                        return self.seq.next();
+                    } else if plan.delta != 0 {
+                        if plan.delta > 0 {
+                            self.seq.push_n(BotAction::DpadRight, plan.delta as usize);
+                        } else {
+                            self.seq.push_n(BotAction::DpadLeft, (-plan.delta) as usize);
+                        }
+                        self.hub_step += 1;
+                        return self.seq.next();
+                    }
                 }
                 // 一次定位「活动」磁贴；读不出退回逐格扫描。
                 let tiles = ["锦标赛", "活动", "我的联赛", "eFootball联赛", "友谊赛"];
@@ -1545,6 +1637,7 @@ impl Scenario for WeeklyScenario {
         } else {
             MenuScreen::Unknown
         };
+        self.maybe_log_diag(wk, ml, obs);
         // G06：赛后活动任务页优先拦截（与 C# `RunOnce` 开头同位置）。
         if let Some(a) = self
             .pm
@@ -1595,7 +1688,10 @@ impl Scenario for WeeklyScenario {
         // （如已按 A 离开当前页），剩下的键不再属于当前界面，清掉交回决策。
         if !self.seq.is_empty() {
             if let Some(prev) = self.seq_screen {
-                if prev != (wk, ml) {
+                // 主菜单 1 帧闪烁成 Unknown 时不清队列（与 MyLeague / AiLadder 同款）。
+                let flicker = prev == (WkScreen::None, MenuScreen::MainMenu)
+                    && (wk, ml) == (WkScreen::None, MenuScreen::Unknown);
+                if prev != (wk, ml) && !flicker {
                     self.seq.clear();
                 }
             }
@@ -1856,7 +1952,7 @@ mod tests {
         assert_eq!(scenario.handle_challenge_retreat(WkScreen::EventSettings), Some(BotAction::Back));
         scenario.handle_challenge_retreat(WkScreen::EventsList);
         assert!(scenario.challenge_tried.is_empty());
-        assert_eq!(scenario.resolve_next_slot(), 2);
+        assert_eq!(scenario.resolve_next_slot_with_obs(&obs(vec![])), 2);
     }
 
     #[test]
@@ -1866,5 +1962,48 @@ mod tests {
         assert_eq!(s.step(&obs(vec![w("未知提示", 0.5, 0.5)]), &cfg), BotAction::Nothing);
         assert!(s.suppress_popup_brain(&obs(vec![w("我的联赛物品", 0.4, 0.3)])));
         assert!(!s.suppress_popup_brain(&obs(vec![w("活动列表", 0.4, 0.2)])));
+    }
+
+    #[test]
+    fn events_list_all_green_checks_stops_immediately() {
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let mut o = obs(vec![w("对阵AI", 0.2, 0.08), w("对阵玩家", 0.4, 0.08)]);
+        o.probes.weekly_card_green_checks = [true, true, true, true];
+        assert_eq!(s.step(&o, &cfg), BotAction::Nothing);
+        assert!(s.should_stop());
+        assert_eq!(s.done_slots().len(), 4);
+    }
+
+    #[test]
+    fn events_list_all_green_checks_handoffs_when_configured() {
+        let mut s = WeeklyScenario::new();
+        let mut cfg = AppConfig::default();
+        cfg.weekly.after_complete_module = "intl".to_string();
+        let mut o = obs(vec![w("对阵AI", 0.2, 0.08), w("对阵玩家", 0.4, 0.08)]);
+        o.probes.weekly_card_green_checks = [true, true, true, true];
+        assert_eq!(s.step(&o, &cfg), BotAction::Back);
+        assert!(!s.should_stop());
+        let hub = obs(vec![
+            w("比赛", 0.15, 0.08),
+            w("锦标赛", 0.2, 0.6),
+            w("活动", 0.5, 0.6),
+            w("我的联赛", 0.8, 0.6),
+        ]);
+        assert_eq!(s.step(&hub, &cfg), BotAction::Nothing);
+        assert_eq!(s.take_handoff(), Some("intl".to_string()));
+    }
+
+    #[test]
+    fn event_home_green_check_retires_without_ocr_text() {
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let mut o = obs(vec![w("前往比赛", 0.15, 0.2), w("主要奖励", 0.75, 0.6)]);
+        o.probes.weekly_main_reward_green_check = true;
+        // 第 1 帧 streak=0 等待；第 2 帧进入 AtHome；第 3 帧触发 retire → Back。
+        assert_eq!(s.step(&o, &cfg), BotAction::Wait(800));
+        assert_eq!(s.step(&o, &cfg), BotAction::Wait(600));
+        assert_eq!(s.step(&o, &cfg), BotAction::Back);
+        assert!(s.done_slots().contains(&0));
     }
 }

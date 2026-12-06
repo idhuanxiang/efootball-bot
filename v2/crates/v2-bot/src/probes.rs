@@ -120,6 +120,10 @@ pub struct ScreenProbes {
     pub blue_share: f32,
     /// 满级换人巡逻探针（G15②；无像素输入时为 `SwapProbes::empty()`）。
     pub swap: SwapProbes,
+    /// 周活动列表页 4 张卡右上角绿勾（C# `WeeklyBrain.DetectGreenCheck`）。
+    pub weekly_card_green_checks: [bool; 4],
+    /// 周活动主页右栏主要奖励绿勾（C# `WeeklyBrain.IsMainRewardDone` 像素备份）。
+    pub weekly_main_reward_green_check: bool,
 }
 
 /// 弹窗按钮的像素探针（`PopupBrain.PopupButton` 的 luma/accent 部分）。
@@ -518,7 +522,41 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         dark_pitch_share: dark,
         blue_share: blue,
         swap: compute_swap_probes(frame, words),
+        weekly_card_green_checks: weekly_card_green_checks(frame),
+        weekly_main_reward_green_check: weekly_main_reward_green_check(frame),
     }
+}
+
+// ---------------------------------------------------------------------------
+// 周活动完成态绿勾探针（C# `WeeklyBrain.DetectGreenCheck` / `IsMainRewardDone`）
+// ---------------------------------------------------------------------------
+
+/// 周活动列表卡右缘 x 坐标（槽位 0..4；C# `WeeklyBrain.CardRightEdges`）。
+const WEEKLY_CARD_RIGHT_EDGES: [f64; 4] = [0.352, 0.643, 0.946, 1.24];
+
+/// 周活动列表卡右上角绿色勾（该活动主要奖励已完成，不进入；阈值 50，换算到 1280×720 基准）。
+#[must_use]
+pub fn weekly_card_green_checks(frame: &Frame) -> [bool; 4] {
+    let mut out = [false; 4];
+    for (slot, right) in WEEKLY_CARD_RIGHT_EDGES.iter().enumerate() {
+        let count = to_reference(
+            count_green(frame, right - 0.065, right - 0.005, 0.150, 0.265),
+            frame.w,
+            frame.h,
+        );
+        out[slot] = count >= 50;
+    }
+    out
+}
+
+/// 周活动主页右栏「主要奖励已获得」绿勾像素备份（C# `WeeklyBrain.IsMainRewardDone`）。
+#[must_use]
+pub fn weekly_main_reward_green_check(frame: &Frame) -> bool {
+    to_reference(
+        count_green(frame, 0.920, 0.965, 0.635, 0.715),
+        frame.w,
+        frame.h,
+    ) >= 50
 }
 
 // ---------------------------------------------------------------------------
@@ -1637,5 +1675,25 @@ mod tests {
             worst < std::time::Duration::from_millis(50),
             "探针单帧耗时 {worst:?} 超过 50ms 预算"
         );
+    }
+
+    #[test]
+    fn weekly_green_check_probes_detect_card_and_main_reward_badges() {
+        let mut list_frame = solid_frame(1280, 720, 20, 20, 20);
+        // 槽位 0 与槽位 2 右上角绘绿色徽章（G>100 且比 R/B 高 40+）。
+        paint_rect(&mut list_frame, 0.300, 0.340, 0.170, 0.240, 40, 210, 40);
+        paint_rect(&mut list_frame, 0.890, 0.930, 0.170, 0.240, 40, 210, 40);
+        let checks = weekly_card_green_checks(&list_frame);
+        assert_eq!(checks, [true, false, true, false]);
+
+        let mut home_frame = solid_frame(1280, 720, 20, 20, 20);
+        assert!(!weekly_main_reward_green_check(&home_frame));
+        paint_rect(&mut home_frame, 0.925, 0.960, 0.640, 0.700, 40, 210, 40);
+        assert!(weekly_main_reward_green_check(&home_frame));
+
+        let p_list = compute_screen_probes(&list_frame, &[]);
+        assert_eq!(p_list.weekly_card_green_checks, [true, false, true, false]);
+        let p_home = compute_screen_probes(&home_frame, &[]);
+        assert!(p_home.weekly_main_reward_green_check);
     }
 }

@@ -453,26 +453,32 @@ function BotRailLog({ tall }: { tall?: boolean }) {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex flex-wrap items-center gap-2">
-        <SectionTitle>运行日志</SectionTitle>
-        {/* 过滤档：C# 1.2.6 右栏这里是 104px 的 ComboBox，用自绘下拉还原 */}
-        <Dropdown
-          value={filter}
-          options={RAIL_FILTERS.map((f) => ({
-            value: f.id,
-            label: f.name,
-            hint: f.hint,
-          }))}
-          onChange={setFilter}
-          ariaLabel="日志级别过滤"
-          width={96}
-        />
-        <span className="ml-auto flex items-center gap-1.5">
-          <GhostButton onClick={onCopy}>复制</GhostButton>
-          <GhostButton onClick={onClear}>清空</GhostButton>
+      <div className="flex shrink-0 flex-nowrap items-center gap-1.5">
+        <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-sm font-semibold">
+          <span
+            aria-hidden="true"
+            className="block h-3 w-[3px] shrink-0 rounded-full"
+            style={{ background: "var(--accent)" }}
+          />
+          运行日志
+        </span>
+        <span className="ml-auto flex shrink-0 items-center gap-1">
+          <Dropdown
+            value={filter}
+            options={RAIL_FILTERS.map((f) => ({
+              value: f.id,
+              label: f.name,
+              hint: f.hint,
+            }))}
+            onChange={setFilter}
+            ariaLabel="日志级别过滤"
+            width={78}
+          />
+          <GhostButton small onClick={onCopy}>复制</GhostButton>
+          <GhostButton small onClick={onClear}>清空</GhostButton>
         </span>
       </div>
-      <div className="mt-2 flex items-center gap-2">
+      <div className="mt-1.5 flex shrink-0 items-center gap-2">
         <input
           value={query}
           onChange={(e) => setQuery(e.target.value)}
@@ -481,14 +487,14 @@ function BotRailLog({ tall }: { tall?: boolean }) {
           }}
           placeholder="筛选日志…"
           aria-label="筛选日志"
-          className="min-w-0 flex-1 rounded-lg px-3 py-1.5 text-xs outline-none"
+          className="h-[26px] min-w-0 flex-1 rounded-lg px-2.5 text-xs outline-none"
           style={{
             background: "var(--side-left)",
             color: "var(--text-primary)",
             border: "1px solid var(--border)",
           }}
         />
-        <label className="flex shrink-0 cursor-pointer items-center gap-1.5 text-xs">
+        <label className="flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap text-xs">
           <Checkbox
             label="只看异常"
             checked={onlyAbnormal}
@@ -501,9 +507,8 @@ function BotRailLog({ tall }: { tall?: boolean }) {
         <div
           ref={listRef}
           onScroll={onScroll}
-          className={`h-full overflow-y-auto overflow-x-hidden rounded-lg px-1 py-1 font-mono text-[11.5px] ${tall ? "min-h-[260px]" : "min-h-[160px]"}`}
+          className={`h-full overflow-y-auto overflow-x-hidden rounded-lg px-1 py-1 font-mono text-[11.5px] ${tall ? "min-h-[200px]" : "min-h-0"}`}
           style={{
-            // 无边框：与卡片同底，只留一点更深的压感，不再画一圈描边
             background: "var(--surface-subtle)",
           }}
         >
@@ -1072,19 +1077,26 @@ export default function BotPage({
   ];
 
   const previewBlock = (
-    <div>
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-sm font-semibold">实时画面</span>
-        <GhostButton onClick={() => void togglePreview()}>
+    <div className="shrink-0">
+      <div className="flex flex-nowrap items-center justify-between gap-2">
+        <span className="flex items-center gap-1.5 whitespace-nowrap text-sm font-semibold">
+          <span
+            aria-hidden="true"
+            className="block h-3 w-[3px] shrink-0 rounded-full"
+            style={{ background: "var(--accent)" }}
+          />
+          实时画面
+        </span>
+        <GhostButton small onClick={() => void togglePreview()}>
           {previewOn ? "关闭预览" : "开启预览"}
         </GhostButton>
       </div>
-      {previewMsg ? (
-        <p className="mt-2 text-xs" style={{ color: "var(--text-secondary)" }}>
+      {previewMsg && previewMsg.includes("失败") ? (
+        <p className="mt-1 text-xs" style={{ color: "var(--danger)" }}>
           {previewMsg}
         </p>
       ) : null}
-      <div className="mt-2">
+      <div className="mt-1.5">
         {previewOn ? (
           <PreviewPanel bare intervalMs={config?.PreviewIntervalMs} />
         ) : (
@@ -1153,67 +1165,67 @@ export default function BotPage({
     }
     return (
       <div>
-        {/* 2×2 统计格：与 C# 1.2.6 的 StatTile 同款（42 高、8 圆角、1px 描边，
-            左侧 11.5 号弱化标签、右侧 15 号半粗等宽数字），格子宽度自适应，
-            任何栏宽都不截断。 */}
-        <div className="grid grid-cols-2 gap-2">
+        {/* 2×2 统计格：对齐 C# RightStatsBox（紧凑单行，不抢运行日志高度） */}
+        <div className="grid grid-cols-2 gap-1.5">
           {cells.map((c) => (
             <div
               key={c.label}
               className="flex min-w-0 items-center justify-between gap-2 rounded-lg px-2.5"
               style={{
-                height: 42,
+                height: 36,
                 background: "var(--card)",
                 border: "1px solid var(--border)",
               }}
             >
               <span
-                className="min-w-0 truncate text-xs"
+                className="min-w-0 truncate text-[11.5px]"
                 style={{ color: "var(--text-muted)" }}
               >
                 {c.label}
               </span>
-              <span className="shrink-0 text-[15px] font-semibold tabular-nums">
+              <span className="shrink-0 text-[14px] font-semibold tabular-nums">
                 {c.value}
               </span>
             </div>
           ))}
         </div>
-        <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
-          状态：
-          {status.paused ? "已暂停" : status.running ? "运行中" : "已停止"}
-          {status.active_scenario ? ` · 当前场景 ${status.active_scenario}` : ""}
-        </p>
-        {status.last_action && (
-          <p className="mt-1 text-sm" style={{ color: "var(--text-secondary)" }}>
-            最近动作：{formatLastAction(status.last_action)}
-          </p>
-        )}
+        {railTab === "stats" ? (
+          <>
+            <p className="mt-2.5 text-xs" style={{ color: "var(--text-secondary)" }}>
+              状态：
+              {status.paused ? "已暂停" : status.running ? "运行中" : "已停止"}
+              {status.active_scenario ? ` · 当前场景 ${status.active_scenario}` : ""}
+            </p>
+            {status.last_action && (
+              <p className="mt-1 text-xs" style={{ color: "var(--text-secondary)" }}>
+                最近动作：{formatLastAction(status.last_action)}
+              </p>
+            )}
+            <div className="mt-2.5 flex flex-wrap gap-2">
+              <HotkeyChip config={config} />
+            </div>
+          </>
+        ) : null}
         {status.last_error && (
-          <p className="mt-1 text-sm" style={{ color: "var(--danger)" }}>
+          <p className="mt-1.5 text-xs" style={{ color: "var(--danger)" }}>
             最近错误：{status.last_error}
           </p>
         )}
         {!status.running && status.stop_reason ? (
-          <p className="mt-1 whitespace-pre-wrap text-sm" style={{ color: "var(--text-secondary)" }}>
+          <p className="mt-1.5 whitespace-pre-wrap text-xs" style={{ color: "var(--text-secondary)" }}>
             停止原因：{status.stop_reason}
           </p>
         ) : null}
         {status.warnings && status.warnings.length > 0 ? (
-          <p className="mt-1 text-sm" style={{ color: "var(--warn)" }}>
+          <p className="mt-1.5 text-xs" style={{ color: "var(--warn)" }}>
             {status.warnings.join("；")}
           </p>
         ) : null}
-        {/* 热键只在会话启动时注册，初始态与停机时后端 hotkey_available
-            恒为 false——停止态显示此提示属于误报。只在运行中才提示。 */}
         {status.running && status.hotkey_available === false && (
-          <p className="mt-1 text-sm" style={{ color: "var(--warn)" }}>
+          <p className="mt-1.5 text-xs" style={{ color: "var(--warn)" }}>
             全局热键不可用（Ctrl+T），请用界面按钮控制
           </p>
         )}
-        <div className="mt-3 flex flex-wrap gap-2">
-          <HotkeyChip config={config} />
-        </div>
       </div>
     );
   })();
@@ -1630,7 +1642,7 @@ export default function BotPage({
               ›
             </button>
             </div>
-            <div className="mt-3 flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pr-0.5">
+            <div className="mt-2.5 flex min-h-0 flex-1 flex-col gap-2.5 overflow-hidden">
               {(railTab === "all" || railTab === "preview") && previewBlock}
               {railTab === "all" || railTab === "stats" ? (
                 <div className="shrink-0">

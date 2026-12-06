@@ -425,33 +425,33 @@ export const PreviewPanel = memo(function PreviewPanel({
     </div>
   );
 
-  // 画面来源一行：C 版没有这么多控件，这里只留"哪一路 / 帧率"的实话。
+  // 画面来源一行：bare 模式下极简单行不折行，为右栏运行日志让出高度。
   const sourceLine = (
-    <p className="mt-1.5 flex flex-wrap items-center gap-x-2 text-xs" style={{ color: "var(--text-muted)" }}>
-      {dwmState === "on" ? (
-        <span style={{ color: "var(--text-secondary)" }}>
-          实时·DWM 零拷贝（帧率=显示器刷新率，CPU≈0）
-        </span>
-      ) : dwmState === "fail" ? (
-        <span style={{ color: "var(--warn)" }}>
-          帧流 {effectiveInterval}ms 一帧（DWM 不可用：{dwmMsg ?? "未知原因"}）
-        </span>
-      ) : (
-        <span>正在尝试 DWM 零拷贝…</span>
-      )}
-      {frame && dwmState !== "on" ? (
-        <span>
-          {frame.width}×{frame.height} · {frame.screen ?? "—"} · {frame.at}
-        </span>
-      ) : null}
+    <div className="mt-1 flex flex-nowrap items-center justify-between gap-2 text-[11px]" style={{ color: "var(--text-muted)" }}>
+      <span className="min-w-0 truncate">
+        {dwmState === "on" ? (
+          <span style={{ color: "var(--text-secondary)" }}>
+            DWM 零拷贝
+          </span>
+        ) : dwmState === "fail" ? (
+          <span style={{ color: "var(--warn)" }} title={dwmMsg ?? undefined}>
+            帧流 {effectiveInterval}ms（DWM 不可用）
+          </span>
+        ) : (
+          <span>正在连接 DWM…</span>
+        )}
+        {frame && dwmState !== "on" ? (
+          <span> · {frame.width}×{frame.height}</span>
+        ) : null}
+      </span>
       <button
         type="button"
-        className="underline-offset-2 hover:underline"
+        className="shrink-0 whitespace-nowrap underline-offset-2 hover:underline"
         onClick={() => switchMode(mode === "dwm" ? "frames" : "dwm")}
       >
         {mode === "dwm" ? "改用帧流" : "改用 DWM"}
       </button>
-    </p>
+    </div>
   );
 
   if (bare) {

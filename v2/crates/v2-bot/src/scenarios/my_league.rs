@@ -220,6 +220,9 @@ pub fn looks_like_league_home(obs: &Observation) -> bool {
 /// `LeaguePage`——引导把它当「本模块页」直接放行，于是永远不去 B 退回。
 #[must_use]
 pub fn is_weekly_residual(obs: &Observation) -> bool {
+    if crate::match_brain::has_main_menu_top_bar(obs) {
+        return false;
+    }
     // 周活动自己的分类命中也算，但只认「周活动独有」那些页——比赛历史页、
     // 选球队/选地区、球队确认、阵容编辑这些是所有模块共用的开赛流程页，
     // 当成残留页按 B 会把本模块自己的开赛流程打断（见 `is_weekly_only`）。
@@ -1072,8 +1075,8 @@ impl MyLeagueScenario {
             return Some(BotAction::Wait(500));
         }
         // 一次到位：结合像素焦点格位与可见磁贴（含「初出茅庐」/排除「自定义锦标赛」）。
-        // 目标未入屏时仅滚屏不盲按 A，下一帧确认入屏后再一次到位进入。
-        if self.hub_scan_moves == 0 {
+        // 滚屏后下一帧仍继续走一次到位（不再限 hub_scan_moves == 0），避免滚出后退回主菜单。
+        if self.hub_scan_moves < MAX_HUB_SCAN_STEPS {
             if let Some(plan) =
                 crate::hub_tiles::plan_one_shot_move(obs, obs.focused_hub_slot, "我的联赛", "")
             {
@@ -1096,7 +1099,7 @@ impl MyLeagueScenario {
                     } else {
                         self.seq.push_n(BotAction::DpadLeft, (-plan.delta) as usize);
                     }
-                    self.hub_scan_moves = 1;
+                    self.hub_scan_moves += 1;
                     return self.seq.next();
                 }
             }
@@ -1535,7 +1538,8 @@ impl Scenario for MyLeagueScenario {
         // （如已按 A 离开当前页），剩下的键不再属于当前界面，清掉交回决策。
         if !self.seq.is_empty() {
             if let Some(prev) = self.seq_screen {
-                if prev != screen {
+                // 主菜单轮播/动画单帧 OCR 漏读闪成 Unknown 时不截断下×2→左×6→A 导航序列。
+                if prev != screen && !(prev == MenuScreen::MainMenu && screen == MenuScreen::Unknown) {
                     self.seq.clear();
                 }
             }
@@ -1623,7 +1627,8 @@ impl Scenario for MyLeagueScenario {
                 if obs.contains_joined("前往比赛") || obs.contains_joined("下个赛季") {
                     self.go_match()
                 } else {
-                    BotAction::Wait(800)
+                    // 交回 MatchBrain::decide_league_page（合法子页可推进，异常页到阈值 B 自愈），不死等。
+                    BotAction::Nothing
                 }
             }
             MenuScreen::KeyMatchDialog | MenuScreen::PurchaseDialog => {
@@ -1722,5 +1727,72 @@ mod weekly_residual_tests {
         assert!(s.is_at_menu(&obs(&["前往比赛"])));
         assert!(s.is_at_menu(&obs(&["下个赛季"])));
         assert!(!s.is_at_menu(&obs(&["排名", "赛程表"])));
+    }
+
+    #[test]
+    fn main_menu_carousel_banner_is_not_weekly_residual() {
+        // 实机日志 bot-20261207-021933-9068.yml：主菜单轮播横幅含「结束倒数 /
+        // Championship Club Event / 好友对战活动 / 排名活动（主题）」，绝不能误判成周活动。
+        let frame1 = obs(&["LS", "游戏主菜单", "商店", "学院", "额外选项", "FC Barcelona 26-27", "结束倒数：80天7小时"]);
+        let frame2 = obs(&["LS", "游戏主菜单", "商店", "学院", "额外选项", "Championship Club Event", "结束倒数:6天20小时"]);
+        let frame3 = obs(&["LS", "游戏主菜单", "商店", "学院", "额外选项", "好友对战活动", "排名活动（主题）"]);
+        for f in [&frame1, &frame2, &frame3] {
+            assert!(!crate::match_brain::has_weekly_evidence(f));
+            assert_eq!(
+                crate::scenarios::weekly::classify_weekly(f),
+                crate::scenarios::weekly::WkScreen::None
+            );
+            assert!(!is_weekly_residual(f));
+        }
+    }
+
+    #[test]
+    fn my_team_page_with_back_btn_is_not_league_page() {
+        let mut o = obs(&["我的球队", "WE ARE THE ARSENAL"]);
+        o.detects.push(crate::Detect {
+            c: 1,
+            s: 0.9,
+            x: 0.1,
+            y: 0.9,
+            w: 0.1,
+            h: 0.05,
+        });
+        let brain = crate::match_brain::MatchBrain::new();
+        assert_ne!(
+            brain.classify(&o),
+            crate::match_brain::PageKind::LeaguePage
+        );
+    }
+
+    #[test]
+    fn match_hub_one_shot_continues_after_scroll_step() {
+        let mut s = MyLeagueScenario::new();
+        s.streak = 1; // 跳过首帧 Wait(500) 过渡
+        // 先在「eFootball联赛」+「初出茅庐」页滚屏一次（hub_scan_moves 变成 1）
+        let hub1 = Observation {
+            words: vec![
+                Word { text: "比赛".into(), x: 0.1, y: 0.08, w: 0.1, h: 0.04, score: 0.9 },
+                Word { text: "eFootball联赛".into(), x: 0.1, y: 0.5, w: 0.2, h: 0.2, score: 0.9 },
+                Word { text: "初出茅庐".into(), x: 0.4, y: 0.5, w: 0.2, h: 0.2, score: 0.9 },
+            ],
+            focused_hub_slot: Some(0),
+            ..Default::default()
+        };
+        let a1 = s.handle_match_hub(&hub1);
+        assert!(matches!(a1, Some(crate::BotAction::DpadRight)));
+        // 滚屏后「我的联赛」入屏：仍应直接定位到目标并确认，不再误按 Back
+        let hub2 = Observation {
+            words: vec![
+                Word { text: "比赛".into(), x: 0.1, y: 0.08, w: 0.1, h: 0.04, score: 0.9 },
+                Word { text: "eFootball联赛".into(), x: 0.1, y: 0.5, w: 0.2, h: 0.2, score: 0.9 },
+                Word { text: "初出茅庐".into(), x: 0.4, y: 0.5, w: 0.2, h: 0.2, score: 0.9 },
+                Word { text: "我的联赛".into(), x: 0.72, y: 0.35, w: 0.2, h: 0.2, score: 0.9 },
+            ],
+            focused_hub_slot: Some(1),
+            ..Default::default()
+        };
+        let a2 = s.handle_match_hub(&hub2);
+        // 应该向目标右移（而非 Back）
+        assert!(matches!(a2, Some(crate::BotAction::DpadRight)));
     }
 }

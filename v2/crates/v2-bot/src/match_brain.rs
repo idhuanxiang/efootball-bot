@@ -672,10 +672,12 @@ impl MatchBrain {
         if has_main_menu_nav_bar(obs) {
             return PageKind::MainMenu;
         }
-        // 联赛内部页兜底：显式排除其它模块页。
+        // 联赛内部页兜底：显式排除其它模块页与主菜单「我的球队 / 横幅设置」等子页。
         let other_module_page = (contains(obs, "对阵AI") && contains(obs, "对阵玩家"))
             || contains(obs, "特殊球员名单")
-            || contains(obs, "组合包");
+            || contains(obs, "组合包")
+            || (contains(obs, "我的球队") && !contains(obs, "前往比赛"))
+            || contains(obs, "横幅设置");
         if !other_module_page && count(CLASS_BTN_BACK) >= 1 {
             return PageKind::LeaguePage;
         }
@@ -1752,12 +1754,27 @@ fn is_match_hub(obs: &Observation) -> bool {
     })
 }
 
+/// 主菜单顶栏特征：含「游戏主菜单」及商店/学院/额外选项等顶栏页签，且不含周活动页签。
+/// 用于防止主菜单右侧轮播横幅（含「结束倒数 / Championship / 排名活动（主题）」）
+/// 被误判成周活动页导致无线按 B 卡死在主菜单。
+pub(crate) fn has_main_menu_top_bar(obs: &Observation) -> bool {
+    contains(obs, "游戏主菜单")
+        && ["商店", "学院", "额外选项", "合同", "俱乐部", "我的球队"]
+            .iter()
+            .any(|k| contains(obs, k))
+        && !contains(obs, "对阵AI")
+        && !contains(obs, "对阵玩家")
+}
+
 /// 周活动板块页的 OCR 证据（与联赛门控同一份词表）。
 ///
 /// 场景层的「别家残留页」判定也复用这一份（`pub(crate)`），否则两处词表
 /// 各写一份，迟早不一致——本次卡死就是场景层多加了「对阵AI 必须同时有活动卡词」
 /// 这个额外条件造成的。
 pub(crate) fn has_weekly_evidence(obs: &Observation) -> bool {
+    if has_main_menu_top_bar(obs) {
+        return false;
+    }
     (contains(obs, "对阵AI") && !contains(obs, "对阵AI类别"))
         || (contains(obs, "对阵玩家") && !contains(obs, "对阵玩家类别"))
         || contains(obs, "赛事等级")
