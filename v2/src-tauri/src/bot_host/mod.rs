@@ -3859,9 +3859,8 @@ mod tests {
     }
 
     #[test]
-    fn start_stop_cycle_on_linux_is_degraded_but_honest() {
-        // Windows 上本机游戏窗口最小化时启动门禁按设计拒绝，这不是本用例
-        // 要测的降级行为；不碰用户窗口，直接跳过。
+    fn start_stop_cycle_updates_state_and_records_events() {
+        // Windows 上游戏窗口最小化时，启动门禁会拒绝启停测试。
         #[cfg(target_os = "windows")]
         if crate::tools::game_window_minimized() {
             eprintln!("跳过：本机游戏窗口最小化，启动门禁按设计拒绝");
@@ -3880,21 +3879,20 @@ mod tests {
         assert!(started.running);
         assert!(!started.stopped);
         assert_eq!(started.active_scenario.as_deref(), Some("intl"));
-        // Linux 上捕获不可用：running=true，但 last_error 如实非空。
-        // 降级循环在后台线程里跑，等一拍（最多 2 秒）让它记下 last_error。
-        let mut status = host.status();
-        for _ in 0..40 {
-            if status.last_error.is_some() {
-                break;
+        // 无游戏窗口时，Windows 等待游戏，Linux 进入捕获不可用的降级循环。
+        #[cfg(not(target_os = "windows"))]
+        {
+            let mut status = host.status();
+            for _ in 0..40 {
+                if status.last_error.is_some() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+                status = host.status();
             }
-            thread::sleep(Duration::from_millis(50));
-            status = host.status();
+            assert!(status.running);
+            assert!(status.last_error.is_some(), "降级循环应记录捕获不可用");
         }
-        assert!(status.running);
-        assert!(
-            status.last_error.is_some(),
-            "Linux 降级循环应记下捕获不可用的 last_error"
-        );
         // 已在跑时再次 start 返回当前状态，不重启。
         let again = host.start("intlladder").unwrap();
         assert!(again.running);
@@ -3932,19 +3930,11 @@ mod tests {
             eprintln!("跳过：本机游戏窗口最小化，启动门禁按设计拒绝");
             return;
         }
+        #[cfg(target_os = "windows")]
+        let waiting_for_game = crate::tools::find_game_window().is_none();
         let host = BotHost::new();
         let started = host.start("intl").expect("启动应成功");
         assert!(started.running);
-        // 等降级循环记下 last_error（装配失败的原因），再停。
-        let mut status = host.status();
-        for _ in 0..40 {
-            if status.last_error.is_some() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(50));
-            status = host.status();
-        }
-        assert!(status.last_error.is_some());
         let stopped = host.stop();
         assert!(!stopped.running);
         // 终态行由 worker 线程的 finish_worker 写：最多等 2 秒让它落环。
@@ -3958,10 +3948,18 @@ mod tests {
             thread::sleep(Duration::from_millis(50));
         }
         let terminal = terminal.expect("终态行应进内存环");
+        #[cfg(not(target_os = "windows"))]
         assert!(
             terminal.contains("原因=降级退出"),
             "Linux 降级循环停机原因应为降级退出，实际：{terminal}"
         );
+        #[cfg(target_os = "windows")]
+        if waiting_for_game {
+            assert!(
+                terminal.contains("原因=用户停止"),
+                "等待游戏窗口时应可由用户停止，实际：{terminal}"
+            );
+        }
         assert!(terminal.contains("场次 0"), "终态行应含场次汇总");
         assert!(terminal.contains("运行时长"), "终态行应含运行时长");
         // 文件里有配对的会话开始/终态行（当前段；同一进程内各测试共用一段）。
