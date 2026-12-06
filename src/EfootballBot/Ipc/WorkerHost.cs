@@ -574,7 +574,12 @@ public sealed class WorkerHost : IDisposable
         try
         {
             var p = Process.GetProcessById(pid);
-            return p.HasExited ? null : p;
+            if (p.HasExited)
+            {
+                p.Dispose();
+                return null;
+            }
+            return p;
         }
         catch { return null; }
     }

@@ -165,6 +165,7 @@ public sealed class VisionSidecarClient : IAsyncDisposable
         catch (Exception ex)
         {
             try { pipe.Dispose(); } catch { }
+            try { proc.Dispose(); } catch { }
             throw new InvalidOperationException($"启动 vision-svc 失败：{ex.Message}", ex);
         }
 
@@ -431,7 +432,7 @@ public sealed class VisionSidecarClient : IAsyncDisposable
             await _writeLock.WaitAsync(sendCt).ConfigureAwait(false);
             try
             {
-                await _writer.WriteLineAsync(json.AsMemory(), sendCt).ConfigureAwait(false);
+                await _writer.WriteLineAsync(json.AsMemory()).ConfigureAwait(false);
             }
             finally
             {
@@ -536,7 +537,12 @@ public sealed class VisionSidecarClient : IAsyncDisposable
 
         _cts.Cancel();
         try { await _readLoop.ConfigureAwait(false); } catch { }
+        try { _writer.Dispose(); } catch { }
+        try { _reader.Dispose(); } catch { }
         try { _pipe.Dispose(); } catch { }
+        try { _cts.Dispose(); } catch { }
+        try { _writeLock.Dispose(); } catch { }
+        try { _uploadRpcGate.Dispose(); } catch { }
         TryKill(_proc);
         try { _proc.Dispose(); } catch { }
         Ring?.Dispose();

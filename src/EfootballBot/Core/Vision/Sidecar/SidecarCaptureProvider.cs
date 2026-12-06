@@ -312,6 +312,7 @@ public sealed class SidecarCaptureProvider : ICaptureProvider
             else _ = loop.ContinueWith(_ => cts.Dispose(), TaskScheduler.Default);
         }
         _latest = null;
+        _backend = null;
         _blackWarned = false;
         _backendLogged = false;
     }

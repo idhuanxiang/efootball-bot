@@ -397,7 +397,11 @@ public sealed class NetworkProbe
     public async Task<bool> MeasureAllAsync(CancellationToken ct, Action<ProbeTarget, int> onResult,
         Func<ProbeTarget, bool>? scope = null)
     {
-        var snapshot = scope is null ? _targets.ToList() : _targets.Where(scope).ToList();
+        List<ProbeTarget> snapshot;
+        lock (_targetsLock)
+        {
+            snapshot = scope is null ? _targets.ToList() : _targets.Where(scope).ToList();
+        }
         using var gate = new SemaphoreSlim(16);
         var tasks = snapshot.Select(async t =>
         {

@@ -91,6 +91,7 @@ public static class GameWindow
     public static bool IsClientCovered(nint hwnd)
     {
         if (hwnd == nint.Zero || !IsWindowVisible(hwnd)) return false;
+        if (IsIconic(hwnd)) return true;
         if (!GetClientRect(hwnd, out var rc)) return false;
         int w = rc.Right - rc.Left, h = rc.Bottom - rc.Top;
         if (w <= 0 || h <= 0) return false;
@@ -123,6 +124,7 @@ public static class GameWindow
     [DllImport("user32.dll")] private static extern bool IsWindow(nint h);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint hWnd, out int pid);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(nint h);
+    [DllImport("user32.dll")] private static extern bool IsIconic(nint h);
     [DllImport("user32.dll")] private static extern nint WindowFromPoint(POINT pt);
     [DllImport("user32.dll")] private static extern nint GetAncestor(nint hwnd, uint flags);
     [DllImport("user32.dll")] private static extern bool GetClientRect(nint h, out RECT rc);

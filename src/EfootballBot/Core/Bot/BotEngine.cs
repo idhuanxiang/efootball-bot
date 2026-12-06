@@ -739,6 +739,31 @@ public sealed class BotEngine : IDisposable
                         // 与其猜，不如停手等画面恢复；与黑帧分支同口径，按轮节流只记一条告警。
                         if (_lastObsUntrustedReason is { } untrusted)
                         {
+                            if (untrusted == "window_gone")
+                            {
+                                var procName = _window?.ProcessName ?? GameWindow.GlobalProcessName;
+                                if (GameWindow.FindFirst(procName) is { } found)
+                                {
+                                    var (fw, fh) = GameWindow.GetClientSize(found.Handle);
+                                    if (fw > 100 && fh > 100)
+                                    {
+                                        _window = found;
+                                        Observation.Window = found;
+                                        try
+                                        {
+                                            await StartCaptureAsync(fw, fh);
+                                            Observation.ResetCaptureHealth();
+                                            _lastObsUntrustedReason = null;
+                                            LogInternal($"已重新接管游戏窗口：{found.ProcessName} ({fw}x{fh})", LogLevel.Success);
+                                            continue;
+                                        }
+                                        catch (Exception ex)
+                                        {
+                                            LogInternal($"重接游戏窗口捕获失败：{ex.Message}", LogLevel.Warn);
+                                        }
+                                    }
+                                }
+                            }
                             if ((DateTime.Now - _lastUntrustedLogAt).TotalSeconds >= 30)
                             {
                                 _lastUntrustedLogAt = DateTime.Now;
@@ -1678,7 +1703,9 @@ public sealed class BotEngine : IDisposable
             .ConfigureAwait(false);
         if (r is null) return null;
 
-        var ocr = r.Words is null ? null : new OcrResult(r.Words, frame.Width, frame.Height);
+        var ocr = r.Words is null
+            ? null
+            : OcrResult.FilterWindowTitlebar(new OcrResult(r.Words, frame.Width, frame.Height));
         var dets = r.Boxes is null ? null : SidecarDetector.MapDetections(r.Boxes);
         return new SidecarObserveResult(r.Hash, ocr, dets, r.Boxes is not null);
     }
@@ -1981,8 +2008,10 @@ public sealed class BotEngine : IDisposable
             }
             if (Observation.Provider != _gdi)
             {
+                try { Capture.DisableSidecar(); } catch { }
                 try { Capture.Stop(); } catch { }
                 try { _dxgi?.Stop(); } catch { }
+                Observation.SidecarObserver = null;
                 Observation.AttachProvider(_gdi);
             }
             LogInternal($"GDI 兜底捕获已就绪（首帧已验证，{_gdi.FrameCount} 帧）", LogLevel.Success);
@@ -2426,9 +2455,12 @@ public sealed class BotEngine : IDisposable
         _lastHashMs = res.HashMs;
         _lastOcrMs = res.OcrMs;
         _lastYoloMs = 0;
-        // 距上次 OCR 不足间隔时返回缓存帧，直接复用上一次感知结果
+        // 距上次 OCR 不足间隔时返回缓存帧，直接复用上一次感知结果（仍刷新窗口可信度，避免遮挡/最小化/关窗滞后）
         if (_lastObs is not null && _lastObs.Frame == f && _lastObs.Ocr == ocr)
+        {
+            UpdateUntrustedReason(ocr);
             return _lastObs;
+        }
         long tYolo0 = Environment.TickCount64;
         // observe 合并路径已经顺带跑过检测（同一帧、同一侧车进程），直接复用；
         // 没有缓存（侧车未启用/未请求/失败）才走原来的进程内或独立侧车检测。
@@ -2437,28 +2469,7 @@ public sealed class BotEngine : IDisposable
         _lastYoloMs = Environment.TickCount64 - tYolo0;
         var obs = new Observation(f, ocr, dets);
         _lastObs = obs;
-        // 帧可信度：这一帧到底是不是"游戏画面"。桌面复制拍整屏，软件自己的窗口或任何聊天/
-        // 浏览器窗口压在游戏上时，帧里就是别人的界面——分类器仍会硬判成 InMatch/LeaguePage，
-        // 于是连按 A、满级计数误报、桌面截图还被当样本写进 data\samples（2026-11-29 实机）。
-        // 判据两条：① OCR 里有 ≥2 条本软件界面专有控件文案；②（仅桌面复制）游戏客户区中心
-        // 的顶层窗口已不是游戏。都不成立才认为这帧可信。
-        _lastObsUntrustedReason = null;
-        if (_requiresGamepad)
-        {
-            if (OwnWindowGuard.LooksLikeOwnGui(ocr))
-                _lastObsUntrustedReason = "own_gui";
-            else if (IsDesktopWideCapture())
-            {
-                // 整屏捕获不依赖游戏窗口是否有效：游戏退出后它照样出帧（拍的是桌面或别的窗口），
-                // 既有的"无新帧 → 窗口没了"停机链路（WaitForFreshFrameAsync）根本走不到，
-                // 于是引擎会以为游戏还在、继续对着桌面按 A（2026-11-29 实机：游戏进程已不存在，
-                // 挂机仍在按 A）。先判窗口存活，再判遮挡。
-                if (_window is null || !GameWindow.IsGameWindowAlive(_window.Handle))
-                    _lastObsUntrustedReason = "window_gone";
-                else if (GameWindow.IsClientCovered(_window.Handle))
-                    _lastObsUntrustedReason = "covered";
-            }
-        }
+        UpdateUntrustedReason(ocr);
         // 挂机智能自动采样（仅当开启且非手动采样场景自身时触发，避免双写）：
         // 统一经过黑屏/重复/反标清洗，以无损 PNG + 标准 YOLO/OCR/未知页提示词写入 data\samples\。
         if (_cfg.Learning.CollectSuspicious && _requiresGamepad && _lastObsUntrustedReason is null)
@@ -2578,6 +2589,28 @@ public sealed class BotEngine : IDisposable
     /// 注意侧车跑在 <see cref="CaptureHost"/> 里——旧实现只判 <c>Provider is SidecarCaptureProvider</c>，
     /// 而 Provider 永远是宿主本身，于是侧车 dxgi 的遮挡判定从未生效（2026-11-29 复查）。
     /// </summary>
+    private void UpdateUntrustedReason(OcrResult ocr)
+    {
+        // 帧可信度：这一帧到底是不是"游戏画面"。桌面复制拍整屏，软件自己的窗口或任何聊天/
+        // 浏览器窗口压在游戏上时，帧里就是别人的界面——分类器仍会硬判成 InMatch/LeaguePage，
+        // 于是连按 A、满级计数误报、桌面截图还被当样本写进 data\samples（2026-11-29 实机）。
+        // 判据两条：① OCR 里有 ≥2 条本软件界面专有控件文案；②（仅桌面复制）游戏客户区中心
+        // 的顶层窗口已不是游戏。都不成立才认为这帧可信。
+        _lastObsUntrustedReason = null;
+        if (_requiresGamepad)
+        {
+            if (OwnWindowGuard.LooksLikeOwnGui(ocr))
+                _lastObsUntrustedReason = "own_gui";
+            else if (IsDesktopWideCapture())
+            {
+                if (_window is null || !GameWindow.IsGameWindowAlive(_window.Handle))
+                    _lastObsUntrustedReason = "window_gone";
+                else if (GameWindow.IsClientCovered(_window.Handle))
+                    _lastObsUntrustedReason = "covered";
+            }
+        }
+    }
+
     private bool IsDesktopWideCapture()
     {
         if (Observation.Provider is DxgiDesktopCaptureVortice) return true;
