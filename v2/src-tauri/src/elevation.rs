@@ -121,10 +121,14 @@ pub fn park_preflight(host: State<'_, BotHost>) -> ParkPreflight {
 /// （停靠还原、手柄恢复这些 on_exit 逻辑都还在）。
 #[tauri::command(rename_all = "snake_case")]
 pub fn relaunch_elevated(app: tauri::AppHandle) -> Result<(), String> {
+    use tauri::Manager;
     crate::restart::relaunch_elevated()?;
     let handle = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(1200));
+        if let Some(host) = handle.try_state::<crate::bot_host::BotHost>() {
+            host.shutdown();
+        }
         handle.exit(0);
     });
     Ok(())

@@ -735,6 +735,7 @@ fn apply_update_inner(host: &BotHost, app: &AppHandle) -> Result<String, String>
     })?;
     emit("重启中", 0, info.size);
     append_update_log(&data_dir, "新实例已启动，当前进程退出");
+    host.shutdown();
     std::process::exit(0)
 }
 

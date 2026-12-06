@@ -70,6 +70,8 @@ interface BotStatusContextValue {
   transition: BotTransition;
   /** 标记一次过渡开始（启动/停止命令发出时调用）。 */
   markTransition: (t: Exclude<BotTransition, null>) => void;
+  /** 立即清除过渡态（命令失败时调用）。 */
+  clearTransition: () => void;
 }
 
 const BotStatusContext = createContext<BotStatusContextValue>({
@@ -78,6 +80,7 @@ const BotStatusContext = createContext<BotStatusContextValue>({
   updateStatus: () => {},
   transition: null,
   markTransition: () => {},
+  clearTransition: () => {},
 });
 
 export function BotStatusProvider({ children }: { children: ReactNode }) {
@@ -90,6 +93,18 @@ export function BotStatusProvider({ children }: { children: ReactNode }) {
     setTransition(t);
     window.clearTimeout(transitionTimer.current);
     transitionTimer.current = window.setTimeout(() => setTransition(null), 15000);
+  }, []);
+
+  const clearTransition = useCallback(() => {
+    window.clearTimeout(transitionTimer.current);
+    transitionTimer.current = undefined;
+    setTransition(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      window.clearTimeout(transitionTimer.current);
+    };
   }, []);
 
   const applyStatus = useCallback((next: BotStatus) => {
@@ -128,8 +143,15 @@ export function BotStatusProvider({ children }: { children: ReactNode }) {
   }, [applyStatus]);
 
   const value = useMemo(
-    () => ({ status, error, updateStatus: applyStatus, transition, markTransition }),
-    [status, error, applyStatus, transition, markTransition],
+    () => ({
+      status,
+      error,
+      updateStatus: applyStatus,
+      transition,
+      markTransition,
+      clearTransition,
+    }),
+    [status, error, applyStatus, transition, markTransition, clearTransition],
   );
   return (
     <BotStatusContext.Provider value={value}>

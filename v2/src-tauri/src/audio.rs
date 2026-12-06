@@ -25,6 +25,15 @@ pub fn set_game_muted(mute: bool) -> (bool, String) {
         Ok(s) => s,
         Err(e) => return (false, format!("静音失败：进程快照打不开：{e}")),
     };
+    struct SnapGuard(windows::Win32::Foundation::HANDLE);
+    impl Drop for SnapGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+    let _guard = SnapGuard(snap);
     let mut pids: Vec<u32> = Vec::new();
     let mut entry = PROCESSENTRY32 {
         dwSize: std::mem::size_of::<PROCESSENTRY32>() as u32,

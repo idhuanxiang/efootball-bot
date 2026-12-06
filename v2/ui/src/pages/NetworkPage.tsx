@@ -470,7 +470,7 @@ export default function NetworkPage({
   );
 
   const onP2pEnable = () => {
-    const path = exePath.trim();
+    const path = (exePath.trim() || p2p?.exe_path || "").trim();
     if (!path) {
       setP2pMsg("请先填写 eFootball.exe 的完整路径");
       return;

@@ -7,7 +7,7 @@
 //! - 内部 std 线程 1Hz 循环 + `Arc<Mutex<…>>` 最新快照 + `AtomicBool` 停止位；
 //! - 域名目标每轮先解析，逐 IP 测，取首个成功值并回填 IP。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::Write;
 use std::net::IpAddr;
@@ -128,6 +128,10 @@ struct Shared {
     csv_write_error: Option<String>,
     /// matchlog.csv 追加失败时的粘性记录；口径同上。
     matchlog_write_error: Option<String>,
+    /// 定期刷新的本机 IP / 游戏端口 / 加速器端口（供抓包回调过滤用）。
+    local_ips: HashSet<IpAddr>,
+    game_ports: HashSet<u16>,
+    relay_ports: HashSet<u16>,
 }
 
 /// 一场对局的进行中统计（与 C# `InGameConnectionMonitor.MatchSession` 同口径）。
@@ -414,6 +418,9 @@ impl NetMonitor {
                 regions: HashMap::new(),
                 csv_write_error: None,
                 matchlog_write_error: None,
+                local_ips: HashSet::new(),
+                game_ports: HashSet::new(),
+                relay_ports: HashSet::new(),
             })),
             stop_flag: Arc::new(AtomicBool::new(false)),
             handle: None,
@@ -501,7 +508,9 @@ impl NetMonitor {
             .collect();
         self.handle = Some(thread::spawn(move || {
             let mut last_sample_at: Option<u64> = None;
+            let mut round_idx: u64 = 0;
             while !stop_flag.load(Ordering::SeqCst) && generation.load(Ordering::SeqCst) == gen {
+                round_idx = round_idx.wrapping_add(1);
                 let round_start = Instant::now();
                 let round = monitored.clone();
                 if round.is_empty() {
@@ -544,8 +553,18 @@ impl NetMonitor {
                 };
                 let (ping_ms, ping_status) = game_ping_sample(&ping_cfg);
                 let accel = !crate::socket_map::running_accelerators().is_empty();
+                let refreshed_ports = if round_idx % 2 == 1 {
+                    Some((local_ipv4(), game_ports(), accelerator_ports()))
+                } else {
+                    None
+                };
                 {
                     let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((ips, gp, rp)) = refreshed_ports {
+                        shared.local_ips = ips;
+                        shared.game_ports = gp;
+                        shared.relay_ports = rp;
+                    }
                     for (id, label, ip, ms) in &results {
                         let stats = shared.stats.entry(*id).or_default();
                         stats.record(*ms);
@@ -666,17 +685,22 @@ impl NetMonitor {
                 return Ok(());
             }
             let mut cap = crate::capture::PcapCapture::open()?;
+            {
+                let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                st.local_ips = local_ipv4();
+                st.game_ports = game_ports();
+                st.relay_ports = accelerator_ports();
+            }
             let shared = Arc::clone(&self.shared);
-            let local_ips = local_ipv4();
-            let game = game_ports();
-            let relay = accelerator_ports();
             cap.start(move |frame| {
                 let Some(pkt) = parse_udp_packet(frame) else {
                     return;
                 };
                 let now = now_ms();
                 let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
-                shared.flows.on_packet(&pkt, &local_ips, &game, &relay, now);
+                let s = &mut *shared;
+                s.flows
+                    .on_packet(&pkt, &s.local_ips, &s.game_ports, &s.relay_ports, now);
             });
             self.capture = Some(cap);
             self.shared
@@ -839,13 +863,25 @@ fn sample_flows(
             Some(region.as_str()),
         );
     }
+    let jitter = match &primary {
+        Some(f) => crate::flows::FlowTable::jitter_of(f),
+        None => -1,
+    };
+    let via_relay = accel
+        || primary
+            .as_ref()
+            .is_some_and(|f| f.role == crate::flows::FlowRole::Relay);
     {
         let snap = &mut shared.latest;
         snap.up_pps = up_pps as u32;
         snap.down_pps = down_pps as u32;
         snap.up_kbps = up_kbps as u32;
         snap.down_kbps = down_kbps as u32;
-        snap.peers = peers;
+        if shared.capture_attached || peers > 0 {
+            snap.peers = peers;
+        }
+        snap.jitter_ms = jitter;
+        snap.via_relay = via_relay;
         snap.stun_rtt_ms = stun_rtt_ms;
         snap.mode = mode.clone();
         snap.speed_tests = speed_tests;
@@ -874,10 +910,6 @@ fn sample_flows(
     }
     // ---- 对局会话跟踪（C# `InGameConnectionMonitor` 会话口径）----
     let delay_sample = if ping_ms >= 0 { ping_ms } else { tcping_ms };
-    let jitter = match &primary {
-        Some(f) => crate::flows::FlowTable::jitter_of(f),
-        None => -1,
-    };
     match &primary {
         Some(f) if f.is_active(now) => {
             let remote_key = format!("{}:{}", f.remote_ip, f.remote_port);
@@ -1258,6 +1290,9 @@ mod tests {
             regions: HashMap::new(),
             csv_write_error: None,
             matchlog_write_error: None,
+            local_ips: HashSet::new(),
+            game_ports: HashSet::new(),
+            relay_ports: HashSet::new(),
         }
     }
 

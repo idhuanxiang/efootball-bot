@@ -42,9 +42,19 @@ export default function OverlayPage() {
   }, [load]);
 
   const connected = net?.connected ?? false;
-  const delay = net?.delay_ms ?? 0;
-  const loss = net?.loss_pct ?? 0;
-  const jitter = net?.jitter_ms ?? 0;
+  const delay = net?.delay_ms ?? -1;
+  const loss = net?.loss_pct ?? -1;
+  const jitter = net?.jitter_ms ?? -1;
+  const delayText =
+    !connected || !Number.isFinite(delay) || delay < 0
+      ? "—"
+      : delay === 0
+        ? "<1"
+        : String(delay);
+  const lossText =
+    Number.isFinite(loss) && loss >= 0 ? `${loss.toFixed(1)}%` : "—";
+  const jitterText =
+    Number.isFinite(jitter) && jitter >= 0 ? `${jitter}ms` : "—";
 
   return (
     <div
@@ -70,7 +80,7 @@ export default function OverlayPage() {
           className="text-2xl font-semibold tabular-nums leading-none"
           style={{ color: delayColor(delay, connected) }}
         >
-          {connected && delay > 0 ? delay : "—"}
+          {delayText}
         </span>
         <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
           ms
@@ -82,8 +92,8 @@ export default function OverlayPage() {
         ) : null}
       </div>
       <div className="flex items-center gap-2 text-[11px] tabular-nums">
-        <span style={{ color: "var(--text-secondary)" }}>丢包 {loss.toFixed(1)}%</span>
-        <span style={{ color: "var(--text-secondary)" }}>抖动 {jitter}ms</span>
+        <span style={{ color: "var(--text-secondary)" }}>丢包 {lossText}</span>
+        <span style={{ color: "var(--text-secondary)" }}>抖动 {jitterText}</span>
       </div>
       {err && !net ? (
         <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>

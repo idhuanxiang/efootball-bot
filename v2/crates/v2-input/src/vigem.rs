@@ -555,7 +555,6 @@ impl VigemPad {
         let client = unsafe { (funcs.alloc)() };
         if client.is_null() {
             eprintln!("[v2-input] vigem_alloc 返回空指针");
-            unsafe { FreeLibrary(dll) };
             return Err(InputError::VigemClientNotBound(
                 "vigem_alloc 返回空指针".to_string(),
             ));

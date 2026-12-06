@@ -94,10 +94,11 @@ pub fn load(data_dir: &Path) -> Option<BackendMemoryEntry> {
 /// 同一后端的再次确认不刷新判定时间与命中数（与 C# `Save` 一致：
 /// 判定时间代表“这个后端是唯一可用结论”第一次成立的时刻，那才是该过期的东西）。
 pub fn save(data_dir: &Path, kind: CaptureBackendKind, reason: &str) {
+    let now = SystemTime::now();
     let prev = load(data_dir);
     let (at, hits) = match prev {
-        Some(p) if p.kind == kind => (p.at, p.hits),
-        _ => (SystemTime::now(), 0),
+        Some(p) if p.kind == kind && !p.should_reprobe(now) => (p.at, p.hits),
+        _ => (now, 0),
     };
     save_state(data_dir, kind, reason, at, hits);
 }

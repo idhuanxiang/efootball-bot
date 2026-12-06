@@ -88,17 +88,20 @@ export default function UpdatePage({
 
   // B1：监听更新进度事件（下载中/校验中/安装中/重启中 + 字节数）。
   useEffect(() => {
+    let cancelled = false;
     let unlisten: (() => void) | null = null;
-    void listen<UpdateProgress>("update-progress", (ev) =>
-      setApplyProgress(ev.payload),
-    )
+    void listen<UpdateProgress>("update-progress", (ev) => {
+      if (!cancelled) setApplyProgress(ev.payload);
+    })
       .then((fn) => {
-        unlisten = fn;
+        if (cancelled) fn();
+        else unlisten = fn;
       })
       .catch(() => {
         /* 非 Tauri 环境下 listen 不可用，无进度事件也照常用 */
       });
     return () => {
+      cancelled = true;
       unlisten?.();
     };
   }, []);

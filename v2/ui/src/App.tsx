@@ -219,7 +219,9 @@ function TitleBar({
               type="button"
               onClick={() => onGoPage(t.id)}
               aria-current={active ? "page" : undefined}
-              className="rounded-full px-5 py-1.5 text-sm font-medium outline-none"
+              className={`cursor-pointer rounded-full px-5 py-1.5 text-sm font-medium outline-none transition-all duration-150 active:scale-[0.98] ${
+                active ? "shadow-sm" : "hover:bg-white/8"
+              }`}
               style={{
                 background: active ? "var(--accent)" : "transparent",
                 color: active ? "var(--on-accent)" : "var(--text-primary)",

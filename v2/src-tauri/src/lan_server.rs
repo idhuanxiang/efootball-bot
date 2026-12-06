@@ -133,10 +133,18 @@ struct Request {
 }
 
 fn read_request(stream: &mut TcpStream) -> Option<Request> {
+    stream.set_nonblocking(false).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut content_len: usize = 0;
     loop {
+        if let Some(hend) = header_end {
+            if buf.len() >= hend + content_len {
+                break;
+            }
+        }
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
@@ -144,8 +152,20 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
                 if buf.len() > 65536 {
                     return None;
                 }
-                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                    break;
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hend = pos + 4;
+                        header_end = Some(hend);
+                        let head_str = String::from_utf8_lossy(&buf[..pos]);
+                        for line in head_str.lines().skip(1) {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse::<usize>().unwrap_or(0).min(65536 - hend);
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
             }
             Err(_) => return None,
@@ -356,7 +376,7 @@ mod tests {
         let req = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
         s.write_all(req.as_bytes()).unwrap();
         let mut out = String::new();
-        s.read_to_string(&mut out).unwrap();
+        let _ = s.read_to_string(&mut out);
         let code: u16 = out
             .split_whitespace()
             .nth(1)
@@ -379,7 +399,7 @@ mod tests {
         );
         s.write_all(req.as_bytes()).unwrap();
         let mut out = String::new();
-        s.read_to_string(&mut out).unwrap();
+        let _ = s.read_to_string(&mut out);
         let code: u16 = out
             .split_whitespace()
             .nth(1)
@@ -419,5 +439,33 @@ mod tests {
         let err = LanServer::start(host.lan_control(), port, String::new()).unwrap_err();
         assert!(err.contains("已被占用"), "端口占用应明说：{err}");
         srv1.stop();
+    }
+
+    #[test]
+    fn lan_post_split_across_tcp_writes_reads_full_body() {
+        let host = BotHost::new();
+        let mut srv = LanServer::start(host.lan_control(), 0, "secret".to_string())
+            .expect("应能起 LAN 服务");
+        let port = srv.port();
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let body = r#"{"action":"pause"}"#;
+        let head = format!(
+            "POST /api/command?t=secret HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        s.write_all(head.as_bytes()).unwrap();
+        s.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        s.write_all(body.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        let code: u16 = out
+            .split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        assert_eq!(code, 200, "拆包 POST body 应被完整读取：{out}");
+        srv.stop();
     }
 }

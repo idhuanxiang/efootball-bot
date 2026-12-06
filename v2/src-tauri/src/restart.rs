@@ -40,6 +40,15 @@ pub fn is_game_running() -> bool {
         Ok(s) => s,
         Err(_) => return false,
     };
+    struct SnapGuard(windows::Win32::Foundation::HANDLE);
+    impl Drop for SnapGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+    let _guard = SnapGuard(snap);
     let mut entry = PROCESSENTRY32 {
         dwSize: std::mem::size_of::<PROCESSENTRY32>() as u32,
         ..Default::default()
@@ -237,12 +246,14 @@ pub fn relaunch_elevated() -> Result<(), String> {
         .chain(std::iter::once(0))
         .collect();
     let verb: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0)).collect();
+    let params: Vec<u16> = "--relaunch".encode_utf16().chain(std::iter::once(0)).collect();
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOASYNC,
         lpVerb: PCWSTR(verb.as_ptr()),
         lpFile: PCWSTR(file.as_ptr()),
-        nShow: SW_SHOWNORMAL.0 as i32,
+        lpParameters: PCWSTR(params.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
     unsafe { ShellExecuteExW(&mut info) }.map_err(|e| {

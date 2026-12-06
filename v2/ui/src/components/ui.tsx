@@ -31,6 +31,7 @@ export function cardStyle(): CSSProperties {
     background: "var(--card-glass)",
     border: "1px solid var(--border)",
     borderRadius: 16,
+    boxShadow: "inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 6px 20px rgba(0, 0, 0, 0.18)",
     backdropFilter: "blur(14px) saturate(1.25)",
     WebkitBackdropFilter: "blur(14px) saturate(1.25)",
   };
@@ -156,7 +157,7 @@ export function AccentButton({
       onClick={onClick}
       disabled={disabled}
       title={title}
-      className="btn-accent rounded-lg px-4 py-2 text-sm font-medium disabled:opacity-50"
+      className="btn-accent cursor-pointer rounded-lg px-4 py-2 text-sm font-medium transition-all duration-150 active:scale-[0.98] disabled:cursor-default disabled:opacity-50"
       style={{ background: "var(--accent)", color: "var(--on-accent)" }}
     >
       {children}
@@ -187,7 +188,7 @@ export function GhostButton({
       onClick={onClick}
       disabled={disabled}
       title={title}
-      className={`btn-ghost rounded-lg font-medium disabled:opacity-50 ${
+      className={`btn-ghost cursor-pointer rounded-lg font-medium transition-all duration-150 active:scale-[0.98] disabled:cursor-default disabled:opacity-50 ${
         small ? "px-3 py-1 text-xs" : "px-4 py-2 text-sm"
       }`}
       style={{

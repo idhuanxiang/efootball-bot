@@ -160,10 +160,11 @@ pub fn norm(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-/// 词文本（去空格）是否包含 `needle`。
+/// 词文本（繁简归一、去空白与标点）是否包含 `needle`。
 #[must_use]
 pub fn word_contains(w: &Word, needle: &str) -> bool {
-    norm(&w.text).contains(needle)
+    crate::ocr_norm::normalize_text(&w.text)
+        .contains(&crate::ocr_norm::normalize_text(needle))
 }
 
 /// 某 YOLO 类别的检出数（`score >= 0.45`，与 C# `MatchBrain.MinScore` 同值）。
@@ -256,17 +257,20 @@ pub fn detect_difficulty_options(obs: &Observation) -> Vec<String> {
 /// 对应 C# `HubTileLocator.FindTileOffset` 的 OCR 部分。
 #[must_use]
 pub fn find_tile_offset(obs: &Observation, target: &str, tiles: &[&str]) -> Option<usize> {
-    let mut slots: Vec<(f32, &str)> = Vec::new();
+    let target_norm = crate::ocr_norm::normalize_text(target);
+    let mut slots: Vec<(f32, String)> = Vec::new();
     for w in &obs.words {
-        let t = norm(&w.text);
+        let t = crate::ocr_norm::normalize_text(&w.text);
         for tile in tiles {
-            if t.contains(tile) && !slots.iter().any(|(_, s)| *s == *tile) {
-                slots.push((cx(w), tile));
+            let tile_norm = crate::ocr_norm::normalize_text(tile);
+            if t.contains(&tile_norm) && !slots.iter().any(|(_, s)| s == &tile_norm) {
+                slots.push((cx(w), tile_norm));
+                break;
             }
         }
     }
     slots.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-    slots.iter().position(|(_, s)| *s == target)
+    slots.iter().position(|(_, s)| s == &target_norm)
 }
 
 // ---------------------------------------------------------------------------
@@ -627,5 +631,19 @@ mod tests {
         };
         assert_ne!(classify_menu(&o), MenuScreen::HasConfirm);
         assert_eq!(classify_menu(&o), MenuScreen::InMatch);
+    }
+
+    #[test]
+    fn find_tile_offset_normalizes_and_avoids_duplicate_slot() {
+        let o = obs(
+            vec![
+                w("锦标赛", 0.15, 0.45),
+                w("eFootball™联赛", 0.35, 0.45),
+                w("我的联赛", 0.55, 0.45),
+            ],
+            vec![],
+        );
+        let tiles = ["锦标赛", "我的联赛", "活动", "eFootball联赛", "友谊赛"];
+        assert_eq!(find_tile_offset(&o, "我的联赛", &tiles), Some(2));
     }
 }

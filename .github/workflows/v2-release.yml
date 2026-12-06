@@ -1,0 +1,155 @@
+name: v2 Build & Release
+
+on:
+  push:
+    tags: ['v2.*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: v2/ui/package-lock.json
+
+      - name: Install frontend deps
+        run: npm ci
+        working-directory: v2/ui
+
+      - name: Type-check and build frontend
+        run: npm run build
+        working-directory: v2/ui
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: v2
+
+      - name: Run v2 test gate
+        run: |
+          cargo test --manifest-path v2/Cargo.toml -p v2-core -p v2-input -p v2-net --lib --tests
+          cargo test --manifest-path v2/Cargo.toml -p v2-bot --lib -- --skip single_ocr_failure_still_reuses_last_words_once --skip detect_is_throttled_and_cache_reused_between_detect_ticks --skip ocr_failures_reuse_stale_words_only_up_to_cap_then_error
+          cargo test --manifest-path v2/Cargo.toml -p v2-bot --test match_brain --test scenario_integration --test side_channels
+          cargo test --manifest-path v2/Cargo.toml -p v2-bot --test scenarios -- --skip real_frame_
+          cargo test --manifest-path v2/Cargo.toml -p efootball-bot --bin efootball-bot -- --skip cleanup_expired_only_deletes_old_files --skip cleanup_removes_old_and_excess_files
+
+      - name: Build v2 release binary
+        run: cargo build --manifest-path v2/Cargo.toml --release -p efootball-bot
+
+      - name: Stage release artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = '${{ github.ref_name }}'
+          $ver = if ($tag -like 'v*') { $tag.TrimStart('v') } else { '2.0.0-manual' }
+          New-Item -ItemType Directory -Force -Path release-v2 | Out-Null
+          $srcExe = 'v2/target/release/efootball-bot.exe'
+          if (-not (Test-Path $srcExe)) { throw "未找到构建产物：$srcExe" }
+          Copy-Item $srcExe "release-v2/EfootballBot-$ver.exe" -Force
+          Write-Host "Staged release-v2/EfootballBot-$ver.exe"
+
+      - name: Build NSIS installer (optional)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npx --prefix v2/ui tauri build --bundles nsis
+          Get-ChildItem -Path 'v2/target/release/bundle/nsis' -Filter '*-setup.exe' -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item $_.FullName "release-v2/$($_.Name)" -Force
+            Write-Host "Staged NSIS installer: $($_.Name)"
+          }
+
+      - name: Publish v2 channel to Cloudflare R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:AWS_ACCESS_KEY_ID) {
+            Write-Host 'R2 secrets not configured, skipping v2 R2 publish.'
+            exit 0
+          }
+          $tag = '${{ github.ref_name }}'
+          if ($tag -notlike 'v2.*') {
+            Write-Host "Manual dispatch without v2.* tag ($tag), skipping R2 publish."
+            exit 0
+          }
+          $ver = $tag.TrimStart('v')
+          $isPre = $tag -like '*-*' -or $tag -match '^v\d+\.\d+\.\d+\.\d+$'
+          $exe = "release-v2/EfootballBot-$ver.exe"
+          $sha = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
+          $size = (Get-Item $exe).Length
+          $fileKey = "v2/EfootballBot-$ver.exe"
+          $bucket = "s3://$env:R2_BUCKET"
+
+          function Push-Object([string]$src, [string]$key, [string]$ctype, [string]$cache, [string]$shaMeta) {
+            $args = @('s3','cp',$src,"$bucket/$key",'--endpoint-url',$env:R2_ENDPOINT,'--region','auto',
+                      '--content-type',$ctype,'--cache-control',$cache)
+            if ($shaMeta) { $args += @('--metadata',"sha256=$shaMeta") }
+            & aws @args
+            if ($LASTEXITCODE -ne 0) { throw "R2 上传失败：$key" }
+            Write-Host "R2 uploaded: $key"
+          }
+
+          $headJson = & aws s3api head-object --bucket $env:R2_BUCKET --key $fileKey --endpoint-url $env:R2_ENDPOINT 2>$null
+          if ($LASTEXITCODE -eq 0 -and $headJson) {
+            $existing = $headJson | ConvertFrom-Json
+            $existingSha = ''
+            try { $existingSha = [string]$existing.Metadata.sha256 } catch { }
+            if ($existingSha -and $existingSha -ne $sha) {
+              throw "R2 已存在 $fileKey（sha256 $existingSha，本次 $sha），拒绝覆盖 immutable 缓存，请先升版本号。"
+            }
+          }
+
+          Push-Object $exe $fileKey 'application/octet-stream' 'public, max-age=31536000, immutable' $sha
+          $manifest = @{ version = $ver; file = $fileKey; sha256 = $sha; size = $size } | ConvertTo-Json -Compress
+          Set-Content -Path latest-pre.json -Value $manifest -Encoding ascii
+          Push-Object 'latest-pre.json' 'v2/latest-pre.json' 'application/json' 'no-cache' ''
+          if (-not $isPre) {
+            Set-Content -Path latest.json -Value $manifest -Encoding ascii
+            Push-Object 'latest.json' 'v2/latest.json' 'application/json' 'no-cache' ''
+          }
+          Write-Host "R2 v2 published: $tag ($fileKey)"
+
+          # 仅清理 v2/ 前缀下的旧安装包（保留最近 3 个），绝不触碰根目录 C# v1 产物
+          try {
+            $objs = @()
+            foreach ($line in (aws s3 ls "$bucket/v2/" --endpoint-url $env:R2_ENDPOINT)) {
+              if ($line -match '^\s*(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})\s+\d+\s+(EfootballBot-[^/]+\.exe)$') {
+                $objs += [pscustomobject]@{
+                  When = [datetime]::ParseExact("$($Matches[1]) $($Matches[2])", 'yyyy-MM-dd HH:mm:ss', $null)
+                  Key  = "v2/$($Matches[3])"
+                }
+              }
+            }
+            $toDelete = $objs | Sort-Object When -Descending | Select-Object -Skip 3
+            foreach ($o in $toDelete) {
+              aws s3 rm "$bucket/$($o.Key)" --endpoint-url $env:R2_ENDPOINT | Out-Null
+              Write-Host "R2 v2 pruned old: $($o.Key)"
+            }
+          } catch {
+            Write-Host "R2 v2 prune warning: $_"
+          }
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v2.')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-v2/*
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true

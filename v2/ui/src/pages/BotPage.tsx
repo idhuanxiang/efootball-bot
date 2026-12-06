@@ -12,6 +12,7 @@ import {
   listModules,
   manualStopReport,
   previewStart,
+  previewStatus,
   previewStop,
   setConfig,
   setRightPanelWidth,
@@ -499,7 +500,13 @@ export default function BotPage({
   const [previewMsg, setPreviewMsg] = useState<string | null>(null);
   // 状态来自共享 BotStatusProvider（全应用唯一的 1s 轮询），本页
   // 不再自己轮询 bot_status；动作返回的状态经 updateStatus 并入共享态。
-  const { status, error: statusError, updateStatus, markTransition } = useBotStatus();
+  const {
+    status,
+    error: statusError,
+    updateStatus,
+    markTransition,
+    clearTransition,
+  } = useBotStatus();
   // 开跑前的停靠预检：开了后台停靠但移不动高权限游戏窗口时，先弹对话框
   // 让用户选（提权重启 / 关掉停靠 / 就前台挂着），不再等日志里报一句。
   const parkGate = useParkGate();
@@ -507,6 +514,26 @@ export default function BotPage({
   // 独立预览：开关拨动即调后端 preview_start / preview_stop（不只是
   // 本地 state——旧版开关只改本地态，点“开启预览”实际什么都没做）。
   // 会话在跑时 preview_start 只回提示、不另开线程（后端已处理）。
+  const previewOnRef = useRef(previewOn);
+  previewOnRef.current = previewOn;
+  const runningRef = useRef(false);
+  runningRef.current = Boolean(status?.running);
+
+  useEffect(() => {
+    let cancelled = false;
+    void previewStatus()
+      .then((s) => {
+        if (!cancelled && s.running) setPreviewOn(true);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      if (previewOnRef.current && !runningRef.current) {
+        void previewStop().catch(() => {});
+      }
+    };
+  }, []);
+
   const togglePreview = useCallback(async () => {
     const next = !previewOn;
     setPreviewOn(next);
@@ -518,8 +545,12 @@ export default function BotPage({
         setPreviewOn(false);
       }
     } else {
-      await previewStop();
-      setPreviewMsg(null);
+      try {
+        await previewStop();
+        setPreviewMsg(null);
+      } catch (err) {
+        setPreviewMsg(friendlyInvokeError(err));
+      }
     }
   }, [previewOn]);
 
@@ -718,6 +749,7 @@ export default function BotPage({
       const s = await fn();
       updateStatus(s);
     } catch (err) {
+      clearTransition();
       setError(`${label}失败：${friendlyInvokeError(err)}`);
     } finally {
       setBusy(null);
@@ -744,15 +776,23 @@ export default function BotPage({
   // 再 bot_start——否则后台读的是落盘旧配置，刚拨的开关（如“只打关键比赛”）
   // 会被静默丢掉；保存失败则不启动（saveConfigNow 已显示错误并重读磁盘）。
   const doStart = async () => {
-    if (!selectedModule) return;
-    if (!(await parkGate.guard())) return;
+    if (!selectedModule || busy !== null) return;
+    setBusy("start");
+    setError(null);
+    if (!(await parkGate.guard())) {
+      setBusy(null);
+      return;
+    }
     if (
       config &&
       savedRef.current !== null &&
       JSON.stringify(config) !== savedRef.current
     ) {
       const ok = await saveConfigNow(config);
-      if (!ok) return;
+      if (!ok) {
+        setBusy(null);
+        return;
+      }
       setConfigMsg("设置有未保存的改动，已自动保存，开始挂机");
     }
     markTransition("starting");

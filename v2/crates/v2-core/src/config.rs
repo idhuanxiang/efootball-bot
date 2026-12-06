@@ -1515,6 +1515,7 @@ impl AppConfig {
                                 && (!text.contains("\"SchemaVersion\"")
                                     || !text.contains("\"PreviewIntervalMigrated\"")
                                     || !text.contains("\"OcrEngineMigrated\"")
+                                    || !text.contains("\"OcrTierMigrated\"")
                                     || !text.contains("\"MotionMode\"")
                                     || raw_schema_version(&text) < CURRENT_SCHEMA_VERSION);
                             if needs_save {

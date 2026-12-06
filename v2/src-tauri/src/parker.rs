@@ -441,6 +441,15 @@ pub(crate) fn process_name_of_hwnd(h: windows::Win32::Foundation::HWND) -> Strin
         Ok(s) => s,
         Err(_) => return String::new(),
     };
+    struct SnapGuard(windows::Win32::Foundation::HANDLE);
+    impl Drop for SnapGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+    let _guard = SnapGuard(snap);
     let mut entry = PROCESSENTRY32 {
         dwSize: std::mem::size_of::<PROCESSENTRY32>() as u32,
         ..Default::default()

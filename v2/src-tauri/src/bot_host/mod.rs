@@ -1607,14 +1607,11 @@ impl BotHost {
             }
             st.starting = true;
         }
-        // 下面任何提前返回都要先落 `starting`，否则下次 start 永远被挡。
+        // 先停独立预览再进 start_inner，避免 worker_loop 与预览线程并发抢占游戏窗口捕获器。
+        self.stop_standalone_preview();
         let outcome = self.start_inner(scenario_id);
         if outcome.is_err() {
             lock(&self.state).starting = false;
-        } else {
-            // 会话起来了：独立预览让位，worker 独占捕获器（同帧环不断流）；
-            // 启动失败时不动它，预览继续跑。
-            self.stop_standalone_preview();
         }
         outcome
     }
@@ -1752,7 +1749,6 @@ impl BotHost {
             st.last_action = None;
             st.last_error = None;
             st.stop_reason = None;
-            st.starting = false;
             st.warnings = warnings;
             st.session_start = Some(SystemTime::now());
             st.session_terminal_written = false;
@@ -1829,7 +1825,11 @@ impl BotHost {
         let handle = thread::spawn(move || {
             worker_loop(engine, state, stop, data_dir, ring, notify, sampling)
         });
-        lock(&self.state).worker = Some(handle);
+        {
+            let mut st = lock(&self.state);
+            st.worker = Some(handle);
+            st.starting = false;
+        }
         Ok(self.status())
     }
 

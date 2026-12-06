@@ -573,10 +573,17 @@ impl BotEngine {
 
     /// 主热键（默认 Ctrl+T）按下：运行中 → 暂停；暂停中 → 彻底停止。
     /// 调用方须先做「同一主键未松开不重复触发」的去抖（见 `HotkeyState` 文档）。
+    fn clear_liveness(&mut self) {
+        self.liveness_text.clear();
+        self.liveness_since = None;
+        self.liveness_actions = 0;
+    }
+
     pub fn on_main_hotkey(&mut self) -> MainPressOutcome {
         match self.hotkey.on_main_press() {
             MainPressOutcome::Pause => {
                 self.paused = true;
+                self.clear_liveness();
                 MainPressOutcome::Pause
             }
             MainPressOutcome::Stop => {
@@ -590,6 +597,7 @@ impl BotEngine {
     pub fn on_resume_hotkey(&mut self) -> bool {
         if self.hotkey.on_resume_press() {
             self.paused = false;
+            self.clear_liveness();
             true
         } else {
             false
@@ -601,6 +609,7 @@ impl BotEngine {
         self.paused = on;
         // N17/C20：同步热键状态机，否则 GUI 恢复后下一次 Ctrl+T 会直接 Stop 而非 Pause。
         self.hotkey.sync_paused(on);
+        self.clear_liveness();
         if on {
             self.step_once = false;
         }
@@ -658,6 +667,9 @@ impl BotEngine {
         self.last_maxed_at = None;
         self.stats_session_start = None;
         self.stats_last_flush_at = None;
+        self.last_fulltime_at = None;
+        self.last_league_at = None;
+        self.pad_rebuild = PadRebuildTracker::new();
         // G05：新会话的场次基线 = 当前累计（`reset_session` 不清场次计数）。
         self.matches_baseline = self.matches_done;
         self.key_matches_baseline = self.key_matches;
@@ -1162,8 +1174,8 @@ impl BotEngine {
         let closing_started_wall = self.match_started_at_wall;
         let closing_started = self.match_started_at;
         self.match_active = false;
-        self.match_need_menu = true;
-        self.match_need_menu_since = Some(now);
+        self.match_need_menu = !back_to_menus;
+        self.match_need_menu_since = self.match_need_menu.then_some(now);
         self.match_last_end_at = Some(now);
         self.match_started_at = None;
         self.match_saw_key = false;
@@ -1277,6 +1289,7 @@ impl BotEngine {
         // G01：分类走带探针的入口。
         let page = self.match_brain.classify_with_probes(obs, &obs.probes);
         self.last_page = page;
+        self.match_brain.observe_page(page, obs);
         self.observe_match_session(page, obs);
 
         // G15①：比赛中满级提示（OCR 含“满级”+ 60s 节流 → maxed_count）。
@@ -1294,7 +1307,9 @@ impl BotEngine {
         // G10① 输入活性探针：同一屏文字 45s 一字不差且期间按过 ≥3 次键 →
         // 停机（`InputNotResponding`）。水印页/球场页（InMatch，时钟一直在变）
         // 与 DryRun 跳过；指纹短于 12 字不判（C# `MinSignatureChars`）。
-        if !self.cfg.dry_run && page != PageKind::InMatch {
+        if page == PageKind::InMatch {
+            self.clear_liveness();
+        } else if !self.cfg.dry_run {
             // O1：归一串走 Observation 的每帧缓存，不再每拍重拼重归一。
             let fp = obs.normalized_joined();
             if fp.chars().count() >= 12 {
@@ -1327,8 +1342,8 @@ impl BotEngine {
                 store.observe(
                     now,
                     Some(session_start),
-                    self.matches_done as i32,
-                    self.key_matches as i32,
+                    self.matches_done.saturating_sub(self.matches_baseline) as i32,
+                    self.key_matches.saturating_sub(self.key_matches_baseline) as i32,
                     self.maxed_count as i32,
                     mode,
                 );
@@ -1951,6 +1966,7 @@ impl BotEngine {
     ) -> Result<BotAction, EngineError> {
         // G13：作息调度门控（非活跃时中性状态 + 慢轮询 2500ms）。
         if !self.scheduler.should_run_now() {
+            self.clear_liveness();
             pad.publish(&PadState::neutral());
             pad.heartbeat(now_ms());
             self.sleep_interruptible(2500);

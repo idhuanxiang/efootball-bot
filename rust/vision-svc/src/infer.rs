@@ -570,7 +570,7 @@ impl OcrEngine {
         let mut items: Vec<Item> = Vec::with_capacity(boxes.len());
         for b in &boxes {
             let t = Instant::now();
-            let (chw, rw) = rec_preprocess(img, b, 48, 320);
+            let (chw, rw) = rec_preprocess(img, b, 48, 960);
             prep_s += t.elapsed().as_secs_f64();
             if rw < 4 {
                 continue;
@@ -611,7 +611,8 @@ impl OcrEngine {
                 let input = Tensor::<f32>::from_array(([n, 3usize, 48usize, bw], data))?;
                 let outputs = match self.rec.run(ort::inputs![input]) {
                     Ok(o) => o,
-                    Err(_) => {
+                    Err(e) => {
+                        eprintln!("[vision-svc] OCR rec batch failed (n={n}, bw={bw}): {e}");
                         s += n;
                         continue;
                     }
@@ -622,7 +623,8 @@ impl OcrEngine {
                 }
                 let (shape, logits) = match outputs[0].try_extract_tensor::<f32>() {
                     Ok(v) => v,
-                    Err(_) => {
+                    Err(e) => {
+                        eprintln!("[vision-svc] OCR rec extract tensor failed (n={n}, bw={bw}): {e}");
                         s += n;
                         continue;
                     }

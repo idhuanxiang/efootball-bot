@@ -146,11 +146,13 @@ pub fn send_now(cfg: &AppConfig, kind: NotifyKind, title: &str, body: &str) -> (
 }
 
 fn truncate_resp(s: &str) -> String {
-    let t: String = s.replace(['\r', '\n'], " ").trim().to_string();
-    if t.len() <= 80 {
-        t
+    let t = s.replace(['\r', '\n'], " ");
+    let t = t.trim();
+    if t.chars().count() <= 80 {
+        t.to_string()
     } else {
-        format!("{}…", &t[..80])
+        let prefix: String = t.chars().take(80).collect();
+        format!("{prefix}…")
     }
 }
 
@@ -464,16 +466,20 @@ fn do_send(
         hook(kind, title.to_string(), body.to_string());
         return;
     }
-    // Webhook 通道：没配 URL 时跳过（不记“未配置”warn——系统通知单通道
-    // 时那条 warn 每事件刷一次，是噪音）。
+    // Webhook 通道：没配 URL 时跳过。放到后台线程发送，避免 8s HTTP 超时阻塞 worker 节拍或拖住 FeedState 锁。
     if !cfg.notify.webhook_url.trim().is_empty() {
-        // ureq 是阻塞调用：定时器线程/事件线程里跑，不占 worker 节拍。
-        let (ok, msg) = send_now(cfg, kind, title, body);
-        if !ok {
-            if let Some(log) = &log {
-                log("warn", &msg);
+        let cfg_owned = cfg.clone();
+        let title_owned = title.to_string();
+        let body_owned = body.to_string();
+        let log_owned = log.clone();
+        std::thread::spawn(move || {
+            let (ok, msg) = send_now(&cfg_owned, kind, &title_owned, &body_owned);
+            if !ok {
+                if let Some(log) = &log_owned {
+                    log("warn", &msg);
+                }
             }
-        }
+        });
     }
     // 系统通知通道：总开关开且宿主已注入钩子时发；失败由钩子内记日志。
     if cfg.notify.system_notifications {
@@ -577,7 +583,7 @@ fn flush_due(state: &Arc<Mutex<FeedState>>, now: SystemTime) {
     //（系统通道）；两通道都关时不尝试。
     let interval = cfg.notify.summary_interval_minutes;
     let summary_body = st.summary_body.clone();
-    if cfg.notify.on_running_summary
+    let due_summary_fn = if cfg.notify.on_running_summary
         && interval > 0
         && (!cfg.notify.webhook_url.trim().is_empty() || cfg.notify.system_notifications)
     {
@@ -591,18 +597,29 @@ fn flush_due(state: &Arc<Mutex<FeedState>>, now: SystemTime) {
             };
             if due_summary {
                 st.last_summary_at = Some(now);
-                let body = summary_body();
-                do_send(
-                    &mut st,
-                    &cfg,
-                    NotifyKind::Summary,
-                    "📊 挂机运行摘要",
-                    &body,
-                    now,
-                    false,
-                );
+                Some(summary_body)
+            } else {
+                None
             }
+        } else {
+            None
         }
+    } else {
+        None
+    };
+    drop(st);
+    if let Some(summary_body) = due_summary_fn {
+        let body = summary_body();
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        do_send(
+            &mut st,
+            &cfg,
+            NotifyKind::Summary,
+            "📊 挂机运行摘要",
+            &body,
+            now,
+            false,
+        );
     }
 }
 
@@ -790,5 +807,13 @@ mod tests {
         assert!(is_wecom_url(
             "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=x"
         ));
+    }
+
+    #[test]
+    fn truncate_resp_handles_multibyte_utf8_without_panicking() {
+        let long_cn = "中文错误提示信息".repeat(20);
+        let out = truncate_resp(&long_cn);
+        assert!(out.ends_with('…'));
+        assert_eq!(out.chars().count(), 81);
     }
 }

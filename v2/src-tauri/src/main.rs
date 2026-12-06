@@ -218,8 +218,8 @@ fn main() {
     // 两个实例抢同一游戏窗口/虚拟手柄会把动作翻倍（见 single_instance.rs）。
     // `--updated` 是自动更新拉起的那个新实例：旧进程可能还没退完，
     // 此时要给旧进程留时间释放锁，不能一看到占用就退出（否则更新完程序没了）。
-    let is_updated_launch = std::env::args().any(|a| a == "--updated");
-    let got_lock = if is_updated_launch {
+    let wait_existing = std::env::args().any(|a| a == "--updated" || a == "--relaunch");
+    let got_lock = if wait_existing {
         single_instance::acquire_waiting(15_000)
     } else {
         single_instance::acquire()

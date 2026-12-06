@@ -176,13 +176,9 @@ pub struct PopupButton {
     pub accent: f32,
 }
 
-/// 词块的规范化词芯：去空白、去尾部数字残留（OCR 常把图标读进词尾，如「OK7」「确定2」）。
+/// 词块的规范化词芯：繁简归一、去空白与标点、去尾部数字残留（OCR 常把图标读进词尾，如「OK7」「确定2」）。
 fn core(text: &str) -> String {
-    let norm: String = text
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect::<String>()
-        .to_lowercase();
+    let norm = crate::ocr_norm::normalize_text(text).to_lowercase();
     let end = norm.trim_end_matches(|c: char| c.is_ascii_digit()).len();
     norm[..end].to_string()
 }
@@ -513,6 +509,20 @@ impl PopupBrain {
         if !has_confirm {
             // 有取消类词、没有推进键：同样走等待节奏，不盲按。
         }
+        // 同一弹窗连轮计数：放到像素分支前累计，保证像素路径卡死时也能触发 30 轮 Back 逃生。
+        if sig == self.multi_sig {
+            self.multi_streak += 1;
+        } else {
+            self.multi_sig = sig;
+            self.multi_streak = 1;
+            self.multi_tried_up = false;
+        }
+        if self.multi_streak >= CONFIRM_ESCAPE_STREAK
+            && (self.multi_streak - CONFIRM_ESCAPE_STREAK).is_multiple_of(5)
+        {
+            // C# `PeriodicBackAction`：B 逃生后等 2400ms。
+            return BotAction::Back.with_wait(2400);
+        }
         // G14 高光判据（有像素时）：聚焦推进键 → 直接 A；聚焦取消键 →
         // 向推进键挪一格再 A；浅色弹窗青蓝聚焦 → 直接 A；高光读不出 →
         // 直接 A（C# `Focused` 回退）。无像素（luma 全 -1）时跳过本段，
@@ -527,8 +537,6 @@ impl PopupBrain {
                 // 聚焦在取消键上：向推进键挪一格再 A（按 y 相对位置定方向）。
                 if let Some(target) = buttons.iter().find(|b| b.is_confirm) {
                     let dir_up = target.center_y < focused.center_y;
-                    self.multi_sig = sig.clone();
-                    self.multi_streak = 1;
                     self.multi_tried_up = true;
                     self.pending = Some(if dir_up {
                         Pending::MultiUp
@@ -546,32 +554,17 @@ impl PopupBrain {
                 self.reset_multi();
                 return BotAction::Confirm.with_wait(2000);
             } else {
-                // 高光读不出：C# 回退直接 A。
-                self.reset_multi();
+                // 高光读不出：C# 回退直接 A（不重置 multi_streak，若未关闭则由逃生计时接管）。
                 return BotAction::Confirm.with_wait(2000);
             }
         }
         // 多按钮含取消类词：无像素帧认不出焦点，绝不盲快跳。
-        // 同一弹窗连轮计数：先等 `MULTI_BUTTON_TRY_UP_AFTER` 轮，再试一次
-        // 上移+A（B7：此前要等满 30 轮才 B，60 秒+ 才有动作）；无效则继续等，
-        // 到 CONFIRM_ESCAPE_STREAK 仍无进展 → 每 5 轮 B 逃生。
-        if sig == self.multi_sig {
-            self.multi_streak += 1;
-        } else {
-            self.multi_sig = sig;
-            self.multi_streak = 1;
-            self.multi_tried_up = false;
-        }
+        // 先等 `MULTI_BUTTON_TRY_UP_AFTER` 轮，再试一次上移+A；无效则继续等，
+        // 到 CONFIRM_ESCAPE_STREAK 仍无进展 → 每 5 轮 B 逃生（见上方检查）。
         if !self.multi_tried_up && self.multi_streak > MULTI_BUTTON_TRY_UP_AFTER {
             self.multi_tried_up = true;
             self.pending = Some(Pending::MultiUp);
             return BotAction::DpadUp.with_wait(250);
-        }
-        if self.multi_streak >= CONFIRM_ESCAPE_STREAK
-            && (self.multi_streak - CONFIRM_ESCAPE_STREAK).is_multiple_of(5)
-        {
-            // C# `PeriodicBackAction`：B 逃生后等 2400ms。
-            return BotAction::Back.with_wait(2400);
         }
         BotAction::Wait(MULTI_BUTTON_WAIT_MS)
     }
@@ -763,5 +756,71 @@ impl ReconnectWatch {
     #[must_use]
     pub const fn structural_hits(&self) -> u32 {
         self.structural_hits
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn word(text: &str, x: f32, y: f32) -> crate::Word {
+        crate::Word {
+            text: text.to_string(),
+            x,
+            y,
+            w: 0.08,
+            h: 0.04,
+            score: 0.99,
+        }
+    }
+
+    #[test]
+    fn traditional_chinese_dual_button_is_not_treated_as_single_confirm() {
+        let mut pb = PopupBrain::default();
+        let obs = Observation {
+            words: vec![
+                word("確定", 0.45, 0.50),
+                word("關閉", 0.45, 0.60),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(pb.decide(&obs), BotAction::Wait(MULTI_BUTTON_WAIT_MS));
+    }
+
+    #[test]
+    fn stuck_pixel_multi_button_dialog_escapes_with_back() {
+        let mut pb = PopupBrain::default();
+        let obs = Observation {
+            words: vec![word("确定", 0.45, 0.50), word("取消", 0.45, 0.60)],
+            popup_buttons: vec![
+                PopupButton {
+                    label: "确定".to_string(),
+                    is_confirm: true,
+                    center_x: 0.49,
+                    center_y: 0.52,
+                    h: 0.04,
+                    luma: 100,
+                    accent: 0.0,
+                },
+                PopupButton {
+                    label: "取消".to_string(),
+                    is_confirm: false,
+                    center_x: 0.49,
+                    center_y: 0.62,
+                    h: 0.04,
+                    luma: 100,
+                    accent: 0.0,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut saw_back = false;
+        for _ in 0..CONFIRM_ESCAPE_STREAK {
+            if pb.decide(&obs).is_back() {
+                saw_back = true;
+                break;
+            }
+        }
+        assert!(saw_back, "卡死的多按钮弹窗应触发 Back 逃生");
     }
 }

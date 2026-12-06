@@ -95,9 +95,11 @@ pub fn db_postprocess(
         stack.push(start);
         let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0usize, 0usize);
         let mut count = 0usize;
+        let mut prob_sum = 0.0f32;
         while let Some(idx) = stack.pop() {
             let (px, py) = (idx % pw, idx / pw);
             count += 1;
+            prob_sum += prob[idx];
             x0 = x0.min(px);
             y0 = y0.min(py);
             x1 = x1.max(px);
@@ -120,7 +122,7 @@ pub fn db_postprocess(
                 }
             }
         }
-        if count < min_area {
+        if count < min_area || (prob_sum / count as f32) < 0.5 {
             continue;
         }
 

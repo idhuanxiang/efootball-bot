@@ -764,9 +764,9 @@ impl MatchBrain {
         self.decide_with_probes(obs, &ScreenProbes::default())
     }
 
-    /// 一个节拍的决策（带像素探针输入）。
-    pub fn decide_with_probes(&mut self, obs: &Observation, probes: &ScreenProbes) -> BotAction {
-        let page = self.classify_with_probes(obs, probes);
+    /// 仅同步界面流程状态（`last_*_at`、`in_settlement_chain`），供引擎每拍无条件调用。
+    /// 不递增 `screen_streak`（由 `decide_with_probes` 独占更新）。
+    pub fn observe_page(&mut self, page: PageKind, obs: &Observation) {
         let now = Instant::now();
         match page {
             PageKind::InMatch => self.last_in_match_at = Some(now),
@@ -791,6 +791,13 @@ impl MatchBrain {
         ) {
             self.in_settlement_chain = false;
         }
+    }
+
+    /// 一个节拍的决策（带像素探针输入）。
+    pub fn decide_with_probes(&mut self, obs: &Observation, probes: &ScreenProbes) -> BotAction {
+        let page = self.classify_with_probes(obs, probes);
+        let now = Instant::now();
+        self.observe_page(page, obs);
         // P1-2：同名界面但 OCR 内容变了（结算多页链 / 卡片翻页）也要重置 streak：
         // 只比 PageKind 会把整条结算链误算成同一页停留，一路累加到 B 逃生阈值。
         let signature = visual_signature(obs);

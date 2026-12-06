@@ -61,6 +61,12 @@ const MOTION_ID_TO_MODE: Record<MotionMode, number> = {
   reduced: 2,
 };
 
+const MOTION_MODE_TO_ID: Record<number, MotionMode> = {
+  0: "system",
+  1: "full",
+  2: "reduced",
+};
+
 /** C# HotkeyConfig.SpecDisplay：修饰键顺序 Win/Ctrl/Shift/Alt。 */
 function keyName(vk: number): string {
   if ((vk >= 0x41 && vk <= 0x5a) || (vk >= 0x30 && vk <= 0x39))
@@ -504,7 +510,7 @@ export default function SettingsPage({
   onJumpToTab?: (tab: SettingsTabId) => void;
 }) {
   const { theme, setTheme } = useTheme();
-  const { mode: motionMode } = useMotion();
+  const { mode: motionMode, setMode: setMotionMode } = useMotion();
   const [draft, setDraft] = useState<AppConfig | null>(null);
   // 权限自检：未提权时「后台停靠」「ViGEm 手柄」两处要显示提权入口。
   // 只在挂载时取一次——运行中权限不会变（点了提权重启程序会重启）。
@@ -556,10 +562,15 @@ export default function SettingsPage({
       setDraft(next);
       setSnapshot(structuredClone(cfg));
       setLoadError(null);
-      // 配置里的主题与本地主题同步（配置为准，只在不一致时应用一次）。
+      // 配置里的主题与动效和本地同步（配置为准，只在不一致时应用一次）。
       if (cfg.Theme && THEME_NAME_TO_ID[cfg.Theme]) {
         const id = THEME_NAME_TO_ID[cfg.Theme];
         if (id !== theme) setTheme(id);
+      }
+      const mm = cfg.Appearance?.MotionMode;
+      if (typeof mm === "number" && MOTION_MODE_TO_ID[mm]) {
+        const id = MOTION_MODE_TO_ID[mm];
+        if (id !== motionMode) setMotionMode(id);
       }
       const vk = cfg.Hotkey?.VirtualKey;
       if (typeof vk === "number") setHotkeyText(keyName(vk));
@@ -703,7 +714,8 @@ export default function SettingsPage({
     if (!current) return false;
     if (savingRef.current) {
       savePendingRef.current = true;
-      return true;
+      await saveSettled;
+      return save();
     }
     // 主题与减弱动态是本地状态，保存时同步写入配置（与 C# 回写 PageTransition 镜像同理）。
     const payload: AppConfig = structuredClone(current);
@@ -788,11 +800,17 @@ export default function SettingsPage({
     [scheduleSave],
   );
 
-  // 主题/动效不走 patch，单独监听后再走同一套保存。
+  // 动效模式变更后走同一套自动保存（跳过首屏挂载，避免把 config.json 覆写成默认值；
+  // 主题由 ThemeContext / ThemeDialog 自行持久化，不在这里监听，以免预览误落盘）。
+  const motionMountedRef = useRef(false);
   useEffect(() => {
+    if (!motionMountedRef.current) {
+      motionMountedRef.current = true;
+      return;
+    }
     scheduleSave();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [theme, motionMode]);
+  }, [motionMode]);
 
   // 卸载时把还没落盘的改动立即写掉（防抖 500ms 内切页不丢）。
   useEffect(() => {
@@ -922,11 +940,16 @@ export default function SettingsPage({
       const dataDir = j > 0 ? logsDir.slice(0, j) : "";
       if (!dataDir) throw new Error("暂无日志文件，无法定位 data 目录");
       try {
-        const r = await openPath(`${dataDir}/samples`, false);
-        setSamplingMsg(r.message || "已打开采样目录");
+        const r = await openPath(`${dataDir}/captures`, false);
+        setSamplingMsg(r.message || "已打开采样目录（data/captures）");
       } catch {
-        const r = await openPath(dataDir, false);
-        setSamplingMsg(`采样目录（data/samples）不存在，已打开 data 目录：${r.message || ""}`);
+        try {
+          const r = await openPath(`${dataDir}/suspicious`, false);
+          setSamplingMsg(`captures 不存在，已打开可疑帧目录：${r.message || ""}`);
+        } catch {
+          const r = await openPath(dataDir, false);
+          setSamplingMsg(`采样目录不存在，已打开 data 目录：${r.message || ""}`);
+        }
       }
     } catch (err) {
       setSamplingMsg(friendlyInvokeError(err));

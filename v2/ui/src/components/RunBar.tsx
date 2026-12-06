@@ -23,7 +23,7 @@ import { formatLastAction } from "../actionLabels";
  * 旧布局用）。
  */
 export function RunBar({ inline = false }: { inline?: boolean }) {
-  const { status, updateStatus, transition, markTransition } = useBotStatus();
+  const { status, updateStatus, transition, markTransition, clearTransition } = useBotStatus();
   const [modules, setModules] = useState<BotModule[]>([]);
   const [menuOpen, setMenuOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -102,6 +102,7 @@ export function RunBar({ inline = false }: { inline?: boolean }) {
     try {
       updateStatus(await fn());
     } catch (err) {
+      clearTransition();
       setError(`${label}失败：${friendlyInvokeError(err)}`);
     } finally {
       setBusy(false);

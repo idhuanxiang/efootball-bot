@@ -165,8 +165,14 @@ export default function HomePage({
   // 状态来自共享 BotStatusProvider（全应用唯一的 1s 轮询），本页
   // 不再自己轮询 bot_status；“继续上次”的启动结果经 updateStatus
   // 并入共享态。
-  const { status: bot, error: botError, updateStatus, transition, markTransition } =
-    useBotStatus();
+  const {
+    status: bot,
+    error: botError,
+    updateStatus,
+    transition,
+    markTransition,
+    clearTransition,
+  } = useBotStatus();
   // 开跑前的停靠预检（与挂机页同款）：开了后台停靠但移不动高权限游戏
   // 窗口时先弹对话框，不等到日志里报「停靠失败（继续前台挂机）」。
   const parkGate = useParkGate();
@@ -269,17 +275,20 @@ export default function HomePage({
 
   // B1：监听更新进度事件（首页横幅的“立即更新”同款）。
   useEffect(() => {
+    let cancelled = false;
     let unlisten: (() => void) | null = null;
-    void listen<UpdateProgress>("update-progress", (ev) =>
-      setApplyProgress(ev.payload),
-    )
+    void listen<UpdateProgress>("update-progress", (ev) => {
+      if (!cancelled) setApplyProgress(ev.payload);
+    })
       .then((fn) => {
-        unlisten = fn;
+        if (cancelled) fn();
+        else unlisten = fn;
       })
       .catch(() => {
         /* 非 Tauri 环境下 listen 不可用，无进度事件也照常用 */
       });
     return () => {
+      cancelled = true;
       unlisten?.();
     };
   }, []);
@@ -321,19 +330,23 @@ export default function HomePage({
     "";
 
   const onContinue = async () => {
-    // 原版 BtnHomeContinue_Click：无上次记录时默认我的联赛，且按钮始终可用。
-    if (!(await parkGate.guard())) return;
+    if (actionBusy) return;
+    setActionBusy(true);
+    setActionMsg(null);
+    if (!(await parkGate.guard())) {
+      setActionBusy(false);
+      return;
+    }
     const target = stats?.last_mode ?? "intl";
     const targetName =
       modules.find((m) => m.id === target)?.display_name ?? "我的联赛";
-    setActionBusy(true);
-    setActionMsg(null);
     try {
       markTransition("starting");
       const s = await botStart(target);
       updateStatus(s);
       setActionMsg(`已继续「${targetName}」`);
     } catch (err) {
+      clearTransition();
       setActionMsg(friendlyInvokeError(err));
     } finally {
       setActionBusy(false);

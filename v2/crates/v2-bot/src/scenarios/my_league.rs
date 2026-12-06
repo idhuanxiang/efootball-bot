@@ -977,8 +977,12 @@ impl MyLeagueScenario {
         }
         if self.swap_active {
             // 巡检进行中却闯进开赛链：立刻中止，交还正常开赛。
+            // 若当前仍在换人专属页面（Lineup/Detail/ActionPopup/Bench 等），底栏 YOLO
+            // 检出 btn_confirm (dcy >= 0.85) 会触发 MenuScreen::HasConfirm，不应中止巡检。
+            let in_swap_screen =
+                crate::max_level::classify_swap_screen(obs) != crate::max_level::SwapScreen::None;
             let swap_owned_confirm = screen == MenuScreen::HasConfirm
-                && (obs.contains_joined("错误") || has_ok_button(obs));
+                && (obs.contains_joined("错误") || has_ok_button(obs) || in_swap_screen);
             if !swap_owned_confirm
                 && matches!(
                     screen,
@@ -1055,7 +1059,6 @@ impl MyLeagueScenario {
             "活动",
             "eFootball联赛",
             "友谊赛",
-            "联赛",
         ];
         if let Some(slot) = find_tile_offset(obs, "我的联赛", &tiles) {
             self.seq.push_n(BotAction::DpadLeft, 6);

@@ -1458,6 +1458,18 @@ impl Scenario for WeeklyScenario {
         Self::check_match_stop(self, matches_done, cfg)
     }
 
+    fn suppress_popup_brain(&self, obs: &Observation) -> bool {
+        let my_league = looks_like_league_home(obs)
+            || obs.contains_joined("整体实力")
+            || obs.contains_joined("我的联赛物品")
+            || obs.contains_joined("种马")
+            || obs.contains_joined("我的联赛积分");
+        let ai_ladder = crate::scenarios::my_league::has_ai_ladder_evidence(obs)
+            || crate::scenarios::ai_ladder::classify_ai_ladder(obs)
+                != crate::scenarios::ai_ladder::AlScreen::None;
+        my_league || ai_ladder
+    }
+
     fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
         let wk = classify_weekly(obs);
         let ml = if wk == WkScreen::None {
@@ -1615,7 +1627,7 @@ impl Scenario for WeeklyScenario {
             // G16：标题画面宽限改走引擎/共享层统一逻辑（`TitleGrace`）；
             // 本场景只交还 Nothing。
             MenuScreen::TitleScreen => BotAction::Nothing,
-            _ => BotAction::Wait(1500),
+            _ => BotAction::Nothing,
         };
         // P2-7 结算看门狗：只报警，不换招（结算页按 B 会死循环，见 P1-1）。
         self.note_settlement_stuck(ml, &action, obs, Instant::now());
@@ -1733,5 +1745,14 @@ mod tests {
         let s = WeeklyScenario::new();
         assert!(s.is_at_menu(&obs(vec![w("挑战清单", 0.3, 0.3)])));
         assert!(!s.is_at_menu(&obs(vec![w("无关词", 0.3, 0.3)])));
+    }
+
+    #[test]
+    fn unknown_screen_returns_nothing_and_residual_pages_suppress_popup_brain() {
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        assert_eq!(s.step(&obs(vec![w("未知提示", 0.5, 0.5)]), &cfg), BotAction::Nothing);
+        assert!(s.suppress_popup_brain(&obs(vec![w("我的联赛物品", 0.4, 0.3)])));
+        assert!(!s.suppress_popup_brain(&obs(vec![w("活动列表", 0.4, 0.2)])));
     }
 }
