@@ -448,7 +448,10 @@ public static class WorkerProgram
                         var failed = Interlocked.Exchange(ref engine, null);
                         failed?.Dispose();
                         FileLogger.Instance.Write($"启动场景失败：{ex}", LogLevel.Error);
-                        await SendAsync(PipeProtocol.EvLog("Error", $"启动失败：{ex.Message}"));
+                        string logMessage = ex is EfootballBot.Core.Input.PadTakeoverBlockedException
+                            ? EfootballBot.Core.Input.PadTakeoverBlockedException.StripCode(ex.Message).Split('\n')[0]
+                            : ex.Message;
+                        await SendAsync(PipeProtocol.EvLog("Error", $"启动失败：{logMessage}"));
                         await SendAsync(PipeProtocol.EvExited($"启动失败：{ex.Message}"));
                         // 手柄未让路：记下退出码，GUI 据此弹窗且不再自动重启（用户不动手也是白跑）
                         if (ex is EfootballBot.Core.Input.PadTakeoverBlockedException)

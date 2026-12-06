@@ -290,17 +290,18 @@ public partial class MainWindow
         host.ActionRequired += reason => Dispatcher.BeginInvoke(() =>
         {
             if (IsWindowClosing || !IsLoaded || !ReferenceEquals(host, _workerHost)) return;
-            AppendLog($"需要处理：{reason.Replace("\n", " ")}", LogLevel.Error);
             string display = reason.StartsWith("启动失败：", StringComparison.Ordinal)
                 ? reason["启动失败：".Length..].TrimStart()
                 : reason;
             bool isProxyIssue = display.Contains("手柄代理", StringComparison.Ordinal)
                 || display.Contains("进程内代理", StringComparison.Ordinal)
                 || display.Contains("xinput1_3.dll", StringComparison.OrdinalIgnoreCase);
+            string logDetail = isProxyIssue ? display.Split('\n')[0] : display.Replace("\n", " ");
+            AppendLog($"需要处理：{logDetail}", LogLevel.Error);
             if (isProxyIssue)
             {
                 if (EfootballBot.Views.AppDialog.WarnConfirm(
-                    this, "无法接管手柄", display, actionText: "投放代理", closeText: "确定"))
+                    this, "手柄代理未就绪", display, actionText: "投放代理", closeText: "关闭"))
                 {
                     DeployProxyWithFeedback();
                 }

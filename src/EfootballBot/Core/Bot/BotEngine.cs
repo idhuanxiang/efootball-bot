@@ -1263,21 +1263,24 @@ public sealed class BotEngine : IDisposable
                             LogInternal("[手柄代理] 游戏启动早于代理投放，需重启游戏后再试", LogLevel.Warn);
                         else
                             LogInternal($"[手柄代理] 探测未就绪，目录={where}，已存在DLL={hasDll}", LogLevel.Warn);
-                        string fail = restartRequired
-                            ? "游戏是在代理投放之前启动的，当前进程不会加载新的手柄代理。\n\n" +
-                              "请完全退出游戏（任务管理器确认 eFootball.exe 已结束），重新启动游戏后再点「开始挂机」即可。\n\n" +
-                              "（如需改用传统虚拟手柄，可到 设置 → 手柄与输入 切换为 ViGEmBus）"
+                        string headline = restartRequired
+                            ? "游戏启动早于手柄代理投放，需要重启游戏。"
                             : hasDll
-                                ? "游戏尚未加载手柄代理（xinput1_3.dll）。\n\n" +
-                                  "游戏目录中已有代理文件，但当前游戏进程未读取它（通常是因为游戏运行中才投放/更新了代理，或代理文件已过期）。\n\n" +
-                                  "点击下方「投放代理」将尝试自动重新投放并检测是否就绪；检测通过后完全退出并重启游戏，再点「开始挂机」即可。\n\n" +
-                                  "（如需改用传统虚拟手柄，可到 设置 → 手柄与输入 切换为 ViGEmBus）"
-                                : "游戏目录缺少手柄代理（xinput1_3.dll）。\n\n" +
-                                  "当前为「进程内代理」模式，需先将代理文件投放到游戏目录，游戏才能接收挂机按键。\n\n" +
-                                  "点击下方「投放代理」将尝试自动写入游戏目录并检测是否就绪；检测通过后完全退出并重启游戏，再点「开始挂机」即可。\n\n" +
-                                  "（如需改用传统虚拟手柄，可到 设置 → 手柄与输入 切换为 ViGEmBus）";
-                        LogInternal(fail.Replace("\n\n", " ").Replace("\n", " "), LogLevel.Error);
-                        Stats.LastError = fail.Replace("\n\n", " ").Replace("\n", " ");
+                                ? "游戏目录已有手柄代理，但当前进程尚未加载。"
+                                : "游戏目录缺少手柄代理（xinput1_3.dll）。";
+                        string deployStep = !hasDll
+                            ? "\n2. 点击「投放代理」，等待文件检测完成。"
+                            : "";
+                        string fail = $"{headline}\n\n" +
+                            "1. 完全退出 eFootball，确认任务管理器里没有 eFootball.exe。" +
+                            deployStep + "\n" +
+                            $"{(hasDll ? 2 : 3)}. 从 Steam 重新启动 eFootball，进入主菜单后再开始挂机。\n\n" +
+                            "重启后仍无法接管时，在 Steam 库右键 eFootball → 属性 → 控制器，" +
+                            "在游戏的覆盖设置中选「禁用 Steam 输入」，然后完全退出并重新启动游戏。\n\n" +
+                            (hasDll ? "也可退出游戏后重新投放代理，或" : "也可") +
+                            "到「设置 → 手柄与输入」切换为 ViGEmBus。";
+                        LogInternal(headline, LogLevel.Error);
+                        Stats.LastError = headline;
                         EmitStats();
                         try { Pad360.Dispose(); } catch { }
                         throw new PadTakeoverBlockedException(PadTakeoverBlockedException.Code + " " + fail);

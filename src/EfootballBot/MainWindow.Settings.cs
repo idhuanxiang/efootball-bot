@@ -923,8 +923,8 @@ public partial class MainWindow
         if (allPresent && noErrorText)
         {
             AppendLog($"[手柄代理] 投放并检测通过：{resultSingleLine}", LogLevel.Success);
-            EfootballBot.Views.AppDialog.Info(this, "已解决：代理已就绪",
-                $"检测通过，手柄代理（xinput1_3.dll）已成功投放到游戏目录：\n{result}\n\n请完全退出游戏后重新启动，再点击「开始挂机」即可正常接管。");
+            EfootballBot.Views.AppDialog.Info(this, "代理文件已就绪",
+                $"已检测到游戏目录中的代理文件：\n{result}\n\n请完全退出 eFootball 后重新启动，进入主菜单再开始挂机。仍无法接管时，在 Steam 库右键 eFootball → 属性 → 控制器 → 禁用 Steam 输入，然后重启游戏。");
         }
         else
         {
