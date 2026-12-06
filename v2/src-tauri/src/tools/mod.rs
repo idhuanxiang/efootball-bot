@@ -704,6 +704,12 @@ fn proxy_source(file_name: &str, app: Option<&AppHandle>) -> Option<PathBuf> {
             }
         }
     }
+    if let Some(dir) = crate::embedded_assets::extracted_dir() {
+        let p = dir.join(file_name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
     let p = exe_dir()?.join(file_name);
     p.is_file().then_some(p)
 }
@@ -2010,6 +2016,9 @@ pub fn get_changelog(app: AppHandle, version: Option<String>) -> Result<Changelo
     let candidates: Vec<PathBuf> = {
         let mut v = Vec::new();
         if let Ok(dir) = app.path().resource_dir() {
+            v.push(dir.join("CHANGELOG.md"));
+        }
+        if let Some(dir) = crate::embedded_assets::extracted_dir() {
             v.push(dir.join("CHANGELOG.md"));
         }
         if let Some(exe) = exe_dir() {

@@ -81,6 +81,7 @@ function TitleBar({
   const [maximized, setMaximized] = useState(false);
   const { pushToast } = useToast();
   const [rescueBusy, setRescueBusy] = useState(false);
+  const { reduced } = useMotion();
 
   useEffect(() => {
     let unlisten: (() => void) | null = null;
@@ -240,26 +241,55 @@ function TitleBar({
               type="button"
               onClick={() => onGoPage(t.id)}
               aria-current={active ? "page" : undefined}
-              className={`relative h-9 min-w-[88px] cursor-pointer rounded-[18px] px-5 text-[13.5px] font-semibold outline-none transition-all duration-150 active:scale-[0.98] ${
-                active ? "shadow-sm" : "hover:bg-white/8"
+              className={`relative h-9 min-w-[88px] cursor-pointer rounded-[18px] px-5 text-[13.5px] font-semibold outline-none transition-colors duration-150 active:scale-[0.98] ${
+                active ? "" : "hover:bg-white/8"
               }`}
               style={{
-                background: active
-                  ? "color-mix(in srgb, var(--accent) 16%, rgba(255,255,255,0.08))"
-                  : "transparent",
-                border: active
-                  ? "1px solid rgba(255,255,255,0.28)"
-                  : "1px solid transparent",
                 color: active ? "var(--text-primary)" : "var(--text-secondary)",
               }}
             >
-              {t.name}
               {active ? (
-                <span
-                  aria-hidden="true"
-                  className="absolute bottom-1 left-1/2 h-[2.5px] w-[26px] -translate-x-1/2 rounded-full"
-                  style={{ background: "var(--accent)" }}
-                />
+                reduced ? (
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0 rounded-[18px] shadow-sm"
+                    style={{
+                      background:
+                        "color-mix(in srgb, var(--accent) 16%, rgba(255,255,255,0.08))",
+                      border: "1px solid rgba(255,255,255,0.28)",
+                    }}
+                  />
+                ) : (
+                  <motion.span
+                    layoutId="top-tab-pill"
+                    aria-hidden="true"
+                    transition={{ type: "spring", stiffness: 420, damping: 34 }}
+                    className="pointer-events-none absolute inset-0 rounded-[18px] shadow-sm"
+                    style={{
+                      background:
+                        "color-mix(in srgb, var(--accent) 16%, rgba(255,255,255,0.08))",
+                      border: "1px solid rgba(255,255,255,0.28)",
+                    }}
+                  />
+                )
+              ) : null}
+              <span className="relative z-10">{t.name}</span>
+              {active ? (
+                reduced ? (
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute bottom-1 left-1/2 z-10 h-[2.5px] w-[26px] -translate-x-1/2 rounded-full"
+                    style={{ background: "var(--accent)" }}
+                  />
+                ) : (
+                  <motion.span
+                    layoutId="top-tab-indicator"
+                    aria-hidden="true"
+                    transition={{ type: "spring", stiffness: 420, damping: 34 }}
+                    className="pointer-events-none absolute bottom-1 left-1/2 z-10 h-[2.5px] w-[26px] -translate-x-1/2 rounded-full"
+                    style={{ background: "var(--accent)" }}
+                  />
+                )
               ) : null}
             </button>
           );
@@ -272,7 +302,7 @@ function TitleBar({
           <RunBar inline />
         <button
           type="button"
-          className="titlebar-btn"
+          className="titlebar-btn transition-colors hover:border-white/25"
           style={{
             width: 32,
             height: 32,
@@ -326,7 +356,7 @@ function TitleBar({
         </button>
         <button
           type="button"
-          className="titlebar-btn"
+          className="titlebar-btn transition-colors hover:border-white/25"
           style={{
             width: 32,
             height: 32,
@@ -356,7 +386,7 @@ function TitleBar({
         </div>
         <button
           type="button"
-          className="titlebar-btn"
+          className="titlebar-btn transition-colors hover:border-white/25"
           aria-label="最小化"
           title="最小化"
           onClick={() => act((w) => w.minimize())}
@@ -367,7 +397,7 @@ function TitleBar({
         </button>
         <button
           type="button"
-          className="titlebar-btn"
+          className="titlebar-btn transition-colors hover:border-white/25"
           aria-label={maximized ? "还原" : "最大化"}
           title={maximized ? "还原" : "最大化"}
           onClick={toggleMaximize}

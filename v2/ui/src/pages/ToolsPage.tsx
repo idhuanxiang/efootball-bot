@@ -155,7 +155,9 @@ function SubTabs({
             role="tab"
             aria-selected={isActive}
             onClick={() => onChange(t.id)}
-            className="min-h-[32px] rounded-[7px] px-[13px] py-1.5 text-[13px] outline-none transition-colors"
+            className={`min-h-[32px] rounded-[7px] px-[13px] py-1.5 text-[13px] outline-none transition-colors ${
+              isActive ? "" : "hover:bg-white/8 hover:text-[var(--text-primary)]"
+            }`}
             style={{
               background: isActive
                 ? "color-mix(in srgb, var(--card) 140%, rgba(255,255,255,0.12))"

@@ -25,6 +25,7 @@ import { LanPanel } from "../components/LanPanel";
 import {
   Card,
   Checkbox,
+  Dropdown,
   GhostButton,
   Muted,
   NumberField,
@@ -164,6 +165,8 @@ function modifiersFromEvent(e: { ctrlKey: boolean; shiftKey: boolean; altKey: bo
 const SCHEMA_DEFAULTS: AppConfig = {
   CaptureMode: 1,
   OcrEngine: 2,
+  OcrTier: 1,
+  OcrTierMigrated: true,
   AutoLaunchGame: false,
   AutoCloseWhenDone: false,
   MinimizeToTrayOnDone: false,
@@ -1247,27 +1250,26 @@ export default function SettingsPage({
       {
         id: "ocr-engine",
         section: "捕获与识别",
-        title: "OCR 识别引擎",
-        // v2 只带随程序自带的离线条 PP-OCRv6 Small，用内置 ORT 推理；
-        // 后端不读 OcrEngine（`v2-vision` 恒加载 Small，int8 优先）。C# 版的
-        // SimdPaddle 是原生 Paddle 运行时，Rust 侧没有对应实现，所以这里不能
-        // 写成 SimdPaddle——日志里实际生效的一直是 RapidV6（同一份 PP-OCRv6
-        // Small 权重，不同推理实现）。Tiny 档不带：实测会漏读一屏几十个短词
-        // 的页面（球员列表、评分、排序）。
-        desc: "PP-OCRv6 Small（离线，随程序自带，内置推理），不联网、不装第三方软件。原版 v1.2.6 的 Tiny 档这里不带：实测 Tiny 会漏读一屏几十个短词的页面（球员列表、评分、排序），v2 保持 Small 不变。",
-        keywords: "ocr 识别 引擎 离线",
-        paths: ["OcrEngine"],
-        render: (d) => (
-          <span className="flex flex-wrap items-center gap-2">
-            <span className="text-sm font-medium">
-              PP-OCRv6 Small（离线，随程序自带）
-            </span>
-            {(d.OcrEngine ?? 2) !== 2 ? (
-              <span className="text-xs" style={{ color: "var(--warn)" }}>
-                旧配置存的是已移除的档位，实际仍按 Small 运行（配置里的旧值不影响运行）
-              </span>
-            ) : null}
-          </span>
+        title: "OCR 模型档位",
+        desc: "Small（精度优先，默认）与 Tiny（更快、更省资源）均已随程序离线内置，共享同一套离线推理、长行重读、YOLO 融合与识屏判定逻辑；切换后下次开始挂机生效。",
+        keywords: "ocr 识别 引擎 模型 离线 tiny small",
+        paths: ["OcrTier", "OcrTierMigrated", "OcrEngine"],
+        render: (d, patch) => (
+          <Dropdown
+            value={String(d.OcrTier ?? 1)}
+            ariaLabel="OCR 模型档位"
+            width={230}
+            options={[
+              { value: "1", label: "PP-OCRv6 Small（精度优先）" },
+              { value: "0", label: "PP-OCRv6 Tiny（更快）" },
+            ]}
+            onChange={(v) =>
+              patch((c) => {
+                c.OcrTier = Number(v);
+                c.OcrTierMigrated = true;
+              })
+            }
+          />
         ),
       },
       {

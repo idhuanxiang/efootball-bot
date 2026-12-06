@@ -135,7 +135,9 @@ export function RunBar({ inline = false }: { inline?: boolean }) {
         style={{ color: stateColor }}
       >
         <span
-          className="block h-2 w-2 rounded-full"
+          className={`block h-2 w-2 rounded-full ${
+            status.running && !status.paused && !transition ? "status-pulse" : ""
+          }`}
           style={{ background: stateColor }}
         />
         {stateLabel}
@@ -236,7 +238,7 @@ export function RunBar({ inline = false }: { inline?: boolean }) {
                     setMenuOpen(false);
                     void run(() => botSwitchScenario(m.id), "切换场景");
                   }}
-                  className="block w-full px-3 py-2 text-left text-sm disabled:opacity-50"
+                  className="block w-full px-3 py-2 text-left text-sm transition-colors hover:bg-white/10 disabled:opacity-50"
                   style={{ color: "var(--text-primary)" }}
                 >
                   {m.display_name}

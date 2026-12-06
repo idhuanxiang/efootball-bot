@@ -18,6 +18,8 @@ import {
   Muted,
   PageContainer,
   SectionTitle,
+  SettingRow,
+  SkeletonLine,
   Toggle,
 } from "../components/ui";
 
@@ -197,26 +199,26 @@ export default function UpdatePage({
       {view !== "log" ? (
       <Card>
         <SectionTitle>自动更新</SectionTitle>
-        <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
+        <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
           <div
-            className="rounded-lg px-3 py-2"
-            style={{ background: "var(--card)", border: "1px solid var(--border)" }}
+            className="rounded-xl px-3.5 py-2.5"
+            style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)" }}
           >
             <div className="text-xs" style={{ color: "var(--text-muted)" }}>当前版本</div>
-            <div className="mt-0.5 text-sm font-semibold tabular-nums">
+            <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums">
               {info?.current_version ?? appVersion}
             </div>
           </div>
           <div
-            className="rounded-lg px-3 py-2"
-            style={{ background: "var(--card)", border: "1px solid var(--border)" }}
+            className="rounded-xl px-3.5 py-2.5"
+            style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)" }}
           >
             <div className="text-xs" style={{ color: "var(--text-muted)" }}>GitHub 仓库</div>
-            <div className="mt-0.5 truncate text-sm font-medium">{repo}</div>
+            <div className="mt-0.5 truncate font-mono text-sm font-medium">{repo}</div>
           </div>
           <div
-            className="rounded-lg px-3 py-2 sm:col-span-2"
-            style={{ background: "var(--card)", border: "1px solid var(--border)" }}
+            className="rounded-xl px-3.5 py-2.5 sm:col-span-2"
+            style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)" }}
           >
             <div className="text-xs" style={{ color: "var(--text-muted)" }}>下载通道</div>
             <div className="mt-0.5 text-xs leading-5" style={{ color: "var(--text-secondary)" }}>
@@ -225,36 +227,39 @@ export default function UpdatePage({
           </div>
         </div>
         {upd ? (
-          <div className="mt-4 flex flex-col gap-2">
-            <label className="flex cursor-pointer items-center gap-2.5 text-sm">
+          <div className="mt-3">
+            <SettingRow
+              title="启动时自动检查更新"
+              desc="应用启动时立即检查新版本。"
+            >
               <Toggle
                 label="启动时自动检查更新"
                 checked={upd.CheckOnStartup}
                 onChange={(v) => onUpdToggle("CheckOnStartup", v)}
               />
-              <span>启动时自动检查更新</span>
-            </label>
-            <label className="flex cursor-pointer items-center gap-2.5 text-sm">
+            </SettingRow>
+            <SettingRow
+              title="包含测试版（pre-release）"
+              desc="切换后立即重新检查，可接收 alpha / beta 预发布版。"
+            >
               <Toggle
                 label="包含测试版（pre-release）"
                 checked={upd.IncludePrerelease}
                 onChange={(v) => onUpdToggle("IncludePrerelease", v)}
               />
-              <span>包含测试版（pre-release）</span>
-            </label>
-            <label className="flex cursor-pointer items-center gap-2.5 text-sm">
+            </SettingRow>
+            <SettingRow
+              title="发现更新后自动下载安装"
+              desc="发现可用更新时立即下载安装并重启，而非下次启动生效。"
+            >
               <Toggle
                 label="发现更新后自动下载安装"
                 checked={upd.AutoDownloadInstall}
                 onChange={(v) => onUpdToggle("AutoDownloadInstall", v)}
               />
-              <span>发现更新后自动下载安装</span>
-            </label>
-            <p className="text-xs" style={{ color: "var(--text-muted)" }}>
-              注：启动时自动检查在本次启动即执行（原版同款）；发现新版且「发现更新后自动下载安装」开启时，立即下载安装并重启——不是“下次启动生效”。「包含测试版」点检查更新时立即生效
-            </p>
+            </SettingRow>
             {updMsg ? (
-              <p className="text-xs" style={{ color: "var(--danger)" }}>
+              <p className="mt-2 text-xs" style={{ color: "var(--danger)" }}>
                 {updMsg}
               </p>
             ) : null}
@@ -283,42 +288,80 @@ export default function UpdatePage({
           ) : null}
         </div>
         {applyProgress ? (
-          <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
-            {applyProgress.phase}
-            {applyProgress.total
-              ? ` ${formatBytes(applyProgress.downloaded)} / ${formatBytes(applyProgress.total)}`
-              : applyProgress.downloaded > 0
-                ? ` ${formatBytes(applyProgress.downloaded)}`
-                : ""}
-          </p>
+          <div className="mt-3">
+            <div className="flex items-center justify-between text-xs" style={{ color: "var(--text-secondary)" }}>
+              <span>{applyProgress.phase}</span>
+              <span className="tabular-nums">
+                {applyProgress.total
+                  ? `${formatBytes(applyProgress.downloaded)} / ${formatBytes(applyProgress.total)}`
+                  : applyProgress.downloaded > 0
+                    ? formatBytes(applyProgress.downloaded)
+                    : ""}
+              </span>
+            </div>
+            {applyProgress.total !== null && applyProgress.total > 0 ? (
+              <div
+                className="mt-1.5 h-1 w-full overflow-hidden rounded-full"
+                style={{ background: "var(--surface-subtle)" }}
+              >
+                <div
+                  className="h-full rounded-full transition-all duration-150"
+                  style={{
+                    width: `${Math.min(100, Math.round((applyProgress.downloaded / applyProgress.total) * 100))}%`,
+                    background: "var(--accent)",
+                  }}
+                />
+              </div>
+            ) : null}
+          </div>
         ) : null}
-        <div className="mt-3 text-sm">
+        <div
+          className="mt-3 rounded-xl px-3.5 py-2.5 text-sm"
+          style={{
+            background: "var(--surface-subtle)",
+            border: "1px solid var(--border)",
+            borderLeft: `3px solid ${
+              infoError
+                ? "var(--danger)"
+                : info?.available
+                  ? "var(--accent)"
+                  : info
+                    ? "var(--toggle)"
+                    : "var(--border-strong)"
+            }`,
+          }}
+        >
           {infoError ? (
-            <div className="mb-2" style={{ color: "var(--danger)" }}>
+            <div className="mb-1" style={{ color: "var(--danger)" }}>
               检查更新失败：{infoError}
             </div>
           ) : null}
           {info ? (
-            <span style={{ color: "var(--text-secondary)" }}>
-              {info.available
-                ? `发现新版本 ${info.latest_version}${info.is_prerelease ? "（预发布）" : ""}，当前 ${info.current_version}。`
-                : info.is_prerelease
-                  ? `最新为预发布 ${info.latest_version}，当前 ${info.current_version} 已是最新正式版。`
-                  : `已是最新版本（${info.current_version}）。`}
+            <div style={{ color: "var(--text-secondary)" }}>
+              <div>
+                {info.available
+                  ? `发现新版本 ${info.latest_version}${info.is_prerelease ? "（预发布）" : ""}，当前 ${info.current_version}。`
+                  : info.is_prerelease
+                    ? `最新为预发布 ${info.latest_version}，当前 ${info.current_version} 已是最新正式版。`
+                    : `已是最新版本（${info.current_version}）。`}
+              </div>
               {info.notes ? (
-                <span className="mt-2 block whitespace-pre-wrap">
+                <span className="mt-2 block whitespace-pre-wrap text-xs leading-5">
                   {info.notes}
                 </span>
               ) : null}
               {/* B7：加速状态以 fastgithub_status（hosts 标记段）为准，不假装加速。 */}
-              <span className="mt-2 block text-xs" style={{ color: "var(--text-muted)" }}>
+              <span className="mt-2 block text-xs leading-5" style={{ color: "var(--text-muted)" }}>
                 {info.accelerated
                   ? `GitHub 加速：已加速（${info.accelerated_domains} 个域名，hosts 已写加速 IP；GitHub 请求走加速通道）`
                   : "GitHub 加速：未加速（直连；去「工具 > 访问加速」应用后，GitHub 请求走加速 IP）"}
               </span>
-            </span>
+            </div>
           ) : !infoError ? (
-            <span style={{ color: "var(--text-muted)" }}>正在检查更新…</span>
+            <div className="flex flex-col gap-2 py-0.5">
+              <SkeletonLine width="46%" height={14} />
+              <SkeletonLine width="72%" height={12} />
+            </div>
           ) : null}
         </div>
         {applyMsg ? (

@@ -30,6 +30,7 @@ import {
   Muted,
   PageContainer,
   SectionTitle,
+  SkeletonLine,
 } from "../components/ui";
 import { MODE_OPTIONS, WeekChart, formatDur } from "../components/WeekChart";
 import type { ModeId } from "../components/WeekChart";
@@ -529,10 +530,17 @@ export default function HomePage({
       <div className="mt-2 grid grid-cols-2 items-stretch gap-3 lg:grid-cols-4">
         <Card className="min-w-0 !px-4 !py-[14px]">
           <div
-            className="truncate text-[27px] font-semibold leading-8"
+            className="flex items-center gap-2 truncate text-[27px] font-semibold leading-8 tracking-tight tabular-nums"
             style={{ color: botColor }}
           >
-            {botLabel}
+            {bot?.running && !bot?.paused && !transition ? (
+              <span
+                className="status-pulse block h-2.5 w-2.5 shrink-0 rounded-full"
+                style={{ background: botColor }}
+                aria-hidden="true"
+              />
+            ) : null}
+            <span className="truncate">{botLabel}</span>
           </div>
           <div
             className="mt-1 truncate text-xs leading-5"
@@ -544,7 +552,7 @@ export default function HomePage({
         </Card>
         <Card className="min-w-0 !px-4 !py-[14px]">
           <div
-            className="truncate text-[27px] font-semibold leading-8"
+            className="truncate text-[27px] font-semibold leading-8 tracking-tight tabular-nums"
             style={{ color: envColor }}
           >
             {ready ? `${readyOk}/4` : "—/4"}
@@ -558,8 +566,8 @@ export default function HomePage({
           </div>
         </Card>
         <Card className="min-w-0 !px-4 !py-[14px]">
-          <div className="truncate text-[27px] font-semibold leading-8 tabular-nums">
-            {today ? today.matches : "—"}
+          <div className="flex h-8 items-center truncate text-[27px] font-semibold leading-8 tracking-tight tabular-nums">
+            {today ? today.matches : !stats && !statsError ? <SkeletonLine width={48} height={24} /> : "—"}
           </div>
           <div
             className="mt-1 truncate text-xs leading-5"
@@ -569,8 +577,8 @@ export default function HomePage({
           </div>
         </Card>
         <Card className="min-w-0 !px-4 !py-[14px]">
-          <div className="truncate text-[27px] font-semibold leading-8 tabular-nums">
-            {today ? formatDur(today.minutes) : "—"}
+          <div className="flex h-8 items-center truncate text-[27px] font-semibold leading-8 tracking-tight tabular-nums">
+            {today ? formatDur(today.minutes) : !stats && !statsError ? <SkeletonLine width={64} height={24} /> : "—"}
           </div>
           <div
             className="mt-1 truncate text-xs leading-5"

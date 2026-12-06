@@ -31,7 +31,7 @@ export function cardStyle(): CSSProperties {
     background: "var(--card-glass)",
     border: "1px solid var(--border)",
     borderRadius: 14,
-    boxShadow: "inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 6px 20px rgba(0, 0, 0, 0.18)",
+    boxShadow: "inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 8px 24px rgba(0, 0, 0, 0.2)",
     backdropFilter: "blur(14px) saturate(1.25)",
     WebkitBackdropFilter: "blur(14px) saturate(1.25)",
   };
@@ -235,16 +235,17 @@ export function Toggle({
       onClick={() => {
         if (!disabled) onChange(!checked);
       }}
-      className="relative h-6 w-11 shrink-0 rounded-full transition-colors"
+      className="relative h-6 w-11 shrink-0 rounded-full transition-colors duration-200 hover:brightness-110"
       style={{
         background: checked ? "var(--toggle)" : "var(--side-left)",
         border: "1px solid var(--border)",
+        boxShadow: "inset 0 1px 2px rgba(0, 0, 0, 0.22)",
         opacity: disabled ? 0.45 : 1,
         cursor: disabled ? "not-allowed" : "pointer",
       }}
     >
       <span
-        className="absolute top-1/2 h-4 w-4 -translate-y-1/2 rounded-full transition-all"
+        className="absolute top-1/2 h-4 w-4 -translate-y-1/2 rounded-full shadow-sm transition-all duration-200"
         style={{
           left: checked ? "calc(100% - 1.25rem)" : "0.25rem",
           // K7：拇指颜色按主题走——霜银主题用深色拇指（原版 `toggleThumbOn
@@ -414,12 +415,12 @@ export function SettingRow({
         ) : null}
       </div>
       {desc ? (
-        <div className="mt-0.5 max-w-[680px] break-words text-xs" style={{ color: "var(--text-secondary)" }}>
+        <div className="mt-0.5 max-w-[680px] break-words text-xs leading-5" style={{ color: "var(--text-secondary)" }}>
           {desc}
         </div>
       ) : null}
       {warn ? (
-        <div className="mt-0.5 break-words text-xs" style={{ color: "var(--warn)" }}>
+        <div className="mt-0.5 break-words text-xs leading-5" style={{ color: "var(--warn)" }}>
           {warn}
         </div>
       ) : null}
@@ -428,7 +429,7 @@ export function SettingRow({
 
   if (stack) {
     return (
-      <div className="border-b py-2.5 last:border-b-0" style={{ borderColor: "var(--border)" }}>
+      <div className="border-b py-3 last:border-b-0" style={{ borderColor: "var(--border)" }}>
         {head}
         <div className="mt-2 flex min-w-0 max-w-full flex-wrap items-center gap-2">
           {children}
@@ -441,7 +442,7 @@ export function SettingRow({
   // 看起来错位（单行 Toggle 与标题差 2px，肉眼不可见）。
   // 外层 flex-wrap：左列被压到 12rem 以下时右列整块换行，不会把标题挤成竖排。
   return (
-    <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2 border-b py-2.5 last:border-b-0"
+    <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2 border-b py-3 last:border-b-0"
       style={{ borderColor: "var(--border)" }}
     >
       {/* 左列吃剩余空间（flex-1），但留 12rem 下限：右列 max-content 很长时
@@ -455,6 +456,25 @@ export function SettingRow({
         {children}
       </div>
     </div>
+  );
+}
+
+/** 轻量加载骨架条，避免纯文字“读取中…”造成高度跳动。 */
+export function SkeletonLine({
+  width = "100%",
+  height = 14,
+  className = "",
+}: {
+  width?: number | string;
+  height?: number;
+  className?: string;
+}) {
+  return (
+    <span
+      aria-hidden="true"
+      className={`skeleton-bar block ${className}`}
+      style={{ width, height }}
+    />
   );
 }
 

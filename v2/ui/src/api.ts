@@ -467,6 +467,8 @@ export interface AppConfig {
   Theme?: string;
   CaptureMode?: number;
   OcrEngine?: number;
+  OcrTier?: number;
+  OcrTierMigrated?: boolean;
   AutoLaunchGame?: boolean;
   AutoCloseWhenDone?: boolean;
   MinimizeToTrayOnDone?: boolean;

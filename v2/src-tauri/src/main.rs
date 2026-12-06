@@ -5,6 +5,7 @@ mod bot_host;
 mod delta_patch;
 mod dwm_preview;
 mod elevation;
+mod embedded_assets;
 mod fastgithub;
 mod file_log;
 mod frame_ring;
@@ -265,6 +266,14 @@ fn main() {
     // 最后停在哪一行，就知道是窗口没建出来、setup 挂了、还是页面
     // 没加载完。file_log 由 BotHost::new 内 init_once，new 之后可用。
     let host = BotHost::new();
+    match embedded_assets::ensure_extracted() {
+        Ok(Some(dir)) => file_log::write(
+            "info",
+            &format!("内嵌资源包已就绪：{}", dir.display()),
+        ),
+        Ok(None) => {}
+        Err(err) => file_log::write("error", &format!("内嵌资源包解包失败：{err}")),
+    }
     file_log::write(
         "info",
         "启动阶段：宿主已建（配置/文件日志就绪），开始建 Tauri 应用",

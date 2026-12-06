@@ -243,6 +243,9 @@ pub(crate) fn resolve_models_dir(configured: &str, data_dir: &Path) -> PathBuf {
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
     let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(d) = crate::embedded_assets::extracted_dir() {
+        candidates.push(d.join("models"));
+    }
     if let Some(d) = &exe_dir {
         candidates.push(d.join("models"));
         candidates.push(d.join("resources").join("models"));
@@ -305,6 +308,9 @@ pub(crate) fn setup_ort_dylib() -> Option<PathBuf> {
         std::env::remove_var("ORT_DYLIB_PATH");
     }
     let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = crate::embedded_assets::extracted_dir() {
+        candidates.push(dir.join("onnxruntime.dll"));
+    }
     if let Some(dir) = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))

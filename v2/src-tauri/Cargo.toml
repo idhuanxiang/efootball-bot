@@ -5,8 +5,16 @@ description = "eFootball Bot v2 — Tauri 2 shell (M0 skeleton)"
 authors = ["idhuanxiang"]
 edition = "2021"
 
+[features]
+# 便携单文件发布用：build.rs 将 src-tauri/resources/ 与 CHANGELOG.md 打包为
+# zip 内嵌进 exe，首次启动自动解出到 exe 目录（不可写时回退 %LOCALAPPDATA%）。
+# NSIS 安装包构建不开此 feature，避免与 bundle.resources 双份体积。
+embed-resources = []
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+sha2 = "0.11"
 
 [dependencies]
 # custom-protocol 必须显式开（f2829e2 白屏根因）：Tauri 2 的 release 要把前端

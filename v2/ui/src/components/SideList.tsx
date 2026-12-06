@@ -72,6 +72,7 @@ export function SideList({
               type="button"
               onClick={() => onSelect(it.id)}
               aria-pressed={on}
+              className="sidelist-item transition-colors duration-150"
               style={{
                 position: "relative",
                 display: "flex",

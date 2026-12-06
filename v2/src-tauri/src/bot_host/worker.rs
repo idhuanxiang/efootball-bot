@@ -586,6 +586,12 @@ fn worker_loop_windows(deps: LoopDeps) {
             capturer.backend_name()
         ),
     );
+    let requested_tier = match vision_options.tier {
+        v2_core::config::OcrModelTier::Tiny => "Tiny (v6_tiny)",
+        v2_core::config::OcrModelTier::Small | v2_core::config::OcrModelTier::Unknown(_) => {
+            "Small (v6)"
+        }
+    };
     let mut vision: Vision = match BotEngine::load_vision_with_engine(
         &models_dir,
         &ep,
@@ -606,6 +612,7 @@ fn worker_loop_windows(deps: LoopDeps) {
     lock(&state).push_log("info", vision.ep_diagnostic());
     // G34：OCR 引擎诊断行同款进日志（请求/实际/回退说明）。
     lock(&state).push_log("info", vision.ocr_engine_line());
+    lock(&state).push_log("info", format!("[v2-vision] OCR 模型档位：{requested_tier}"));
     // G10-②③：启动前禁用真实手柄（配置 `HidHide.HidePhysicalGamepad` 开启时），
     // 把 XInput 玩家 1 让给虚拟手柄。放在视觉装配成功之后、手柄连接之前：
     // 视觉失败就走降级循环（无输入），没必要先把用户的手柄禁掉。

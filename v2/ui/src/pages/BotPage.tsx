@@ -423,7 +423,7 @@ function BotRailLog({ tall }: { tall?: boolean }) {
           className={`h-full overflow-y-auto overflow-x-hidden rounded-lg px-1 py-1 font-mono text-[11.5px] ${tall ? "min-h-[260px]" : "min-h-[160px]"}`}
           style={{
             // 无边框：与卡片同底，只留一点更深的压感，不再画一圈描边
-            background: "rgba(0, 0, 0, 0.12)",
+            background: "var(--surface-subtle)",
           }}
         >
           {rows.length === 0 ? (
@@ -439,7 +439,7 @@ function BotRailLog({ tall }: { tall?: boolean }) {
             rows.map((e, i) => (
               <div
                 key={`${e.ts}|${e.level}|${e.message}#${i}`}
-                className="cursor-default whitespace-pre-wrap rounded px-1.5 py-[4px] leading-[19px] [overflow-wrap:anywhere] hover:brightness-125"
+                className="cursor-default whitespace-pre-wrap rounded px-1.5 py-[4px] leading-[19px] [overflow-wrap:anywhere] transition-colors hover:bg-white/[0.05]"
                 title="双击复制这一行"
                 onDoubleClick={() =>
                   copyText(
@@ -448,8 +448,8 @@ function BotRailLog({ tall }: { tall?: boolean }) {
                   )
                 }
               >
-                <span style={{ color: "var(--text-muted)" }}>{hms(e.ts)}</span>{" "}
-                <span style={{ color: levelColor(e.level) }}>[{e.level}]</span>{" "}
+                <span className="tabular-nums" style={{ color: "var(--text-muted)" }}>{hms(e.ts)}</span>{" "}
+                <span className="font-semibold" style={{ color: levelColor(e.level) }}>[{e.level}]</span>{" "}
                 <span>{e.message}</span>
               </div>
             ))
@@ -1196,7 +1196,7 @@ export default function BotPage({
                     type="button"
                     onClick={() => setShowManualStop(true)}
                     disabled={busy !== null || !running}
-                    className="rounded-lg px-4 py-2 text-sm font-medium disabled:opacity-50"
+                    className="rounded-lg px-4 py-2 text-sm font-medium transition-colors hover:bg-red-500/15 disabled:opacity-50"
                     style={{
                       background: "transparent",
                       color: "var(--danger)",
@@ -1466,7 +1466,7 @@ export default function BotPage({
                 onClick={() => setRailCollapsed(false)}
                 aria-label="展开右栏"
                 title="展开右栏"
-                className="rounded-lg px-2 py-2 text-sm outline-none"
+                className="rounded-lg px-2 py-2 text-sm outline-none transition-colors hover:bg-white/10"
                 style={{ color: "var(--text-secondary)" }}
               >
                 ‹
@@ -1475,7 +1475,7 @@ export default function BotPage({
           ) : (
           <Card className="flex h-full min-h-0 flex-col p-[14px]">
             <div
-              className="absolute -left-1 top-0 hidden h-full w-2 cursor-ew-resize lg:block"
+              className="rail-splitter absolute -left-1 top-0 hidden h-full w-2 cursor-ew-resize lg:block"
               onPointerDown={onRailDragStart}
               title="拖动调整右栏宽度"
             />
@@ -1518,7 +1518,7 @@ export default function BotPage({
               onClick={() => setRailCollapsed(true)}
               aria-label="收起右栏"
               title="收起右栏"
-              className="shrink-0 rounded-lg px-2 py-1.5 text-sm outline-none"
+              className="shrink-0 rounded-lg px-2 py-1.5 text-sm outline-none transition-colors hover:bg-white/10"
               style={{ color: "var(--text-secondary)" }}
             >
               ›

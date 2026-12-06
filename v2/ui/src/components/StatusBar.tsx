@@ -78,23 +78,31 @@ export function StatusBar({
   }, [load]);
 
   // 原版点色：手柄缺失琥珀、捕获/OCR 缺失红、游戏未找到灰。
-  const dots: { label: string; color: string }[] = ready
+  const dots: { label: string; color: string; textColor?: string; ok: boolean }[] = ready
     ? [
         {
           label: "手柄驱动",
           color: ready.pad_ok ? "var(--toggle)" : "var(--warn)",
+          textColor: ready.pad_ok ? "var(--text-muted)" : "var(--warn)",
+          ok: ready.pad_ok,
         },
         {
           label: "后台捕获",
           color: ready.capture_ok ? "var(--toggle)" : "var(--danger)",
+          textColor: ready.capture_ok ? "var(--text-muted)" : "var(--danger)",
+          ok: ready.capture_ok,
         },
         {
           label: "OCR",
           color: ready.ocr_ok ? "var(--toggle)" : "var(--danger)",
+          textColor: ready.ocr_ok ? "var(--text-muted)" : "var(--danger)",
+          ok: ready.ocr_ok,
         },
         {
           label: ready.game_found ? "游戏窗口" : "游戏窗口（未找到）",
           color: ready.game_found ? "var(--toggle)" : "var(--text-muted)",
+          textColor: "var(--text-muted)",
+          ok: ready.game_found,
         },
       ]
     : [];
@@ -126,7 +134,7 @@ export function StatusBar({
           void load(true).finally(() => setRefreshing(false));
         }}
         title="点击重新检测环境"
-        className="flex min-w-0 items-center whitespace-nowrap rounded-lg outline-none"
+        className="-ml-2 flex min-w-0 items-center whitespace-nowrap rounded-lg px-2 py-0.5 outline-none transition-colors hover:bg-white/8"
       >
         {error ? (
           <span style={{ color: "var(--danger)" }}>
@@ -142,9 +150,12 @@ export function StatusBar({
               >
                 <span
                   className="block h-1.5 w-1.5 shrink-0 rounded-full"
-                  style={{ background: d.color }}
+                  style={{
+                    background: d.color,
+                    boxShadow: d.ok ? `0 0 6px ${d.color}` : undefined,
+                  }}
                 />
-                <span style={{ color: "var(--text-muted)" }}>{d.label}</span>
+                <span style={{ color: d.textColor }}>{d.label}</span>
               </span>
             ))}
             {refreshing ? <span className="ml-2">检测中…</span> : null}
@@ -176,7 +187,10 @@ export function StatusBar({
           className="block h-[9px] w-px shrink-0"
           style={{ background: "var(--border)", margin: "0 6px 0 5px" }}
         />
-        <span className="font-semibold" style={{ color: "var(--text-muted)" }}>
+        <span
+          className="font-semibold"
+          style={{ color: scheduleOn ? "var(--toggle)" : "var(--text-muted)" }}
+        >
           {scheduleOn ? "已开启" : "未启用"}
         </span>
       </button>

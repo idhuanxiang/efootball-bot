@@ -18,6 +18,16 @@ use std::path::{Path, PathBuf};
 #[cfg(not(test))]
 fn main() {
     stage_resources();
+    if std::env::var_os("CARGO_FEATURE_EMBED_RESOURCES").is_some() {
+        let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+        let stage = manifest.join("resources");
+        let changelog = manifest
+            .parent()
+            .and_then(|v2| v2.parent())
+            .map(|repo| repo.join("CHANGELOG.md"));
+        let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+        pack_embedded_resources(&stage, changelog.as_deref(), &out_dir);
+    }
     // PerMonitorV2 DPI 清单（`app.manifest`）：嵌进 Windows exe。
     // 注意：`app_manifest()` 要的是清单内容本身，不是文件路径——传
     // `"app.manifest"` 只会把这 13 个字符当成清单，是错的；这里用
@@ -182,6 +192,73 @@ fn stage_file(src: &Path, dst: &Path) {
     }
     if let Err(e) = copy_file_if_needed(src, dst) {
         println!("cargo:warning=复制 {} 失败：{e}", src.display());
+    }
+}
+
+/// 将 `src-tauri/resources/` 下全部文件及 `CHANGELOG.md` 打包成确定性 zip，
+/// 供 `embed-resources` feature 通过 `include_bytes!` 内嵌进单文件 exe。
+#[cfg(not(test))]
+fn pack_embedded_resources(stage: &Path, changelog: Option<&Path>, out_dir: &Path) {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+    use zip::write::SimpleFileOptions;
+    use zip::CompressionMethod;
+
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    collect_files_rel(stage, stage, &mut entries);
+    if let Some(cl) = changelog {
+        println!("cargo:rerun-if-changed={}", cl.display());
+        if cl.is_file() {
+            entries.push(("CHANGELOG.md".to_string(), cl.to_path_buf()));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let zip_path = out_dir.join("embedded_resources.zip");
+    let sha_path = out_dir.join("embedded_resources.sha256");
+
+    let file = std::fs::File::create(&zip_path).expect("create embedded_resources.zip");
+    let mut writer = zip::ZipWriter::new(file);
+    let opts = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .last_modified_time(zip::DateTime::default());
+
+    let mut buf = Vec::new();
+    for (rel, abs) in &entries {
+        writer.start_file(rel, opts).expect("zip start_file");
+        buf.clear();
+        std::fs::File::open(abs)
+            .and_then(|mut f| f.read_to_end(&mut buf))
+            .expect("read staged resource");
+        writer.write_all(&buf).expect("zip write_all");
+    }
+    writer.finish().expect("zip finish");
+
+    let zip_bytes = std::fs::read(&zip_path).expect("read embedded_resources.zip");
+    let digest = Sha256::digest(&zip_bytes);
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    std::fs::write(&sha_path, hex).expect("write embedded_resources.sha256");
+}
+
+#[cfg(not(test))]
+fn collect_files_rel(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_files_rel(root, &p, out);
+        } else if p.is_file() {
+            if let Ok(rel) = p.strip_prefix(root) {
+                let norm = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                out.push((norm, p));
+            }
+        }
     }
 }
 

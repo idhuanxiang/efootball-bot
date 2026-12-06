@@ -56,7 +56,7 @@ jobs:
               Add-Content -Path $env:GITHUB_ENV -Value "EFOOTBALL_APP_VERSION=$appVer"
             }
           }
-          cargo build --manifest-path v2/Cargo.toml --release -p efootball-bot
+          cargo build --manifest-path v2/Cargo.toml --release -p efootball-bot --features embed-resources
 
       - name: Stage release artifacts
         shell: pwsh
@@ -68,7 +68,11 @@ jobs:
           $srcExe = 'v2/target/release/efootball-bot.exe'
           if (-not (Test-Path $srcExe)) { throw "未找到构建产物：$srcExe" }
           Copy-Item $srcExe "release-v2/EfootballBot-$ver.exe" -Force
-          Write-Host "Staged release-v2/EfootballBot-$ver.exe"
+          $bytes = (Get-Item "release-v2/EfootballBot-$ver.exe").Length
+          if ($bytes -lt 31457280) {
+            throw "便携单文件体积异常（仅 $([math]::Round($bytes / 1MB, 1)) MB），疑似未内嵌模型与运行时资源"
+          }
+          Write-Host "Staged release-v2/EfootballBot-$ver.exe ($([math]::Round($bytes / 1MB, 1)) MB)"
 
       - name: Build NSIS installer (optional)
         continue-on-error: true
