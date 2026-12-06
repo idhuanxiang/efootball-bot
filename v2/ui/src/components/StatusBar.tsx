@@ -126,7 +126,7 @@ export function StatusBar({
           void load(true).finally(() => setRefreshing(false));
         }}
         title="点击重新检测环境"
-        className="flex min-w-0 items-center whitespace-nowrap rounded-lg px-1 py-0.5 outline-none"
+        className="flex min-w-0 items-center whitespace-nowrap rounded-lg outline-none"
       >
         {error ? (
           <span style={{ color: "var(--danger)" }}>
@@ -184,7 +184,7 @@ export function StatusBar({
         type="button"
         onClick={onGoUpdate}
         title="点击进入版本更新页面"
-        className="flex h-5 shrink-0 items-center whitespace-nowrap rounded-full px-2 font-semibold outline-none transition-colors hover:brightness-125"
+        className="flex h-5 shrink-0 items-center whitespace-nowrap rounded-full px-2 font-mono font-semibold tabular-nums outline-none transition-colors hover:brightness-125"
         style={{
           background: "var(--card)",
           border: "1px solid var(--border)",

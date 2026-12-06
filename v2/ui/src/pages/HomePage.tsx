@@ -34,7 +34,6 @@ import { MODE_OPTIONS, WeekChart, formatDur } from "../components/WeekChart";
 import type { ModeId } from "../components/WeekChart";
 import { formatLastAction } from "../actionLabels";
 import { ModuleIcon } from "../components/ModuleIcon";
-import { useParkGate } from "../components/ParkGate";
 
 function finiteNum(v: unknown): number {
   return typeof v === "number" && Number.isFinite(v) ? v : 0;
@@ -173,9 +172,6 @@ export default function HomePage({
     markTransition,
     clearTransition,
   } = useBotStatus();
-  // 开跑前的停靠预检（与挂机页同款）：开了后台停靠但移不动高权限游戏
-  // 窗口时先弹对话框，不等到日志里报「停靠失败（继续前台挂机）」。
-  const parkGate = useParkGate();
   const [ready, setReady] = useState<Readiness | null>(null);
   const [readyError, setReadyError] = useState<string | null>(null);
   const [readyBusy, setReadyBusy] = useState(false);
@@ -333,10 +329,6 @@ export default function HomePage({
     if (actionBusy) return;
     setActionBusy(true);
     setActionMsg(null);
-    if (!(await parkGate.guard())) {
-      setActionBusy(false);
-      return;
-    }
     const target = stats?.last_mode ?? "intl";
     const targetName =
       modules.find((m) => m.id === target)?.display_name ?? "我的联赛";
@@ -485,19 +477,22 @@ export default function HomePage({
 
       {/* 眉题 + 大标题 */}
       <div>
-        <p className="flex items-center gap-2 text-sm font-medium">
+        <p
+          className="flex items-center gap-2 text-[12.5px] font-semibold"
+          style={{ color: "var(--text-secondary)" }}
+        >
           <span
-            className="block h-2 w-2 rounded-full"
-            style={{ background: "var(--text-primary)" }}
+            className="block h-[7px] w-[7px] rounded-full"
+            style={{ background: "var(--accent-glow)" }}
           />
           eFootball · PC · 国际服
         </p>
-        <h1 className="mt-3 text-3xl font-bold leading-tight">
+        <h1 className="mt-2 text-[27px] font-semibold leading-[34px]">
           把比赛跑完，剩下的交给它
         </h1>
         <p
-          className="mt-2 text-sm leading-6"
-          style={{ color: "var(--text-secondary)" }}
+          className="mt-2 max-w-[640px] text-[13px] leading-[21px]"
+          style={{ color: "var(--text-muted)" }}
         >
           手柄模拟 + 后台挂机：我的联赛、周活动、AI 天梯、种马培训自动跑完，游戏窗口不用置顶。
         </p>
@@ -505,55 +500,55 @@ export default function HomePage({
 
       {/* 一行 4 张统计卡：同一行 grid 等高（items-stretch）；数值固定行高、
           副标题单行截断——副标题再长也不撑高单张（原版 DashLabel 同款截断）。 */}
-      <div className="grid grid-cols-2 items-stretch gap-4 lg:grid-cols-4">
-        <Card className="min-w-0">
+      <div className="mt-2 grid grid-cols-2 items-stretch gap-3 lg:grid-cols-4">
+        <Card className="min-w-0 !px-4 !py-[14px]">
           <div
-            className="truncate text-2xl font-bold leading-8"
+            className="truncate text-[27px] font-semibold leading-8"
             style={{ color: botColor }}
           >
             {botLabel}
           </div>
           <div
-            className="mt-1 truncate text-sm leading-5"
-            style={{ color: "var(--text-secondary)" }}
+            className="mt-1 truncate text-xs leading-5"
+            style={{ color: "var(--text-muted)" }}
             title={botSub}
           >
             {botSub}
           </div>
         </Card>
-        <Card className="min-w-0">
+        <Card className="min-w-0 !px-4 !py-[14px]">
           <div
-            className="truncate text-2xl font-bold leading-8"
+            className="truncate text-[27px] font-semibold leading-8"
             style={{ color: envColor }}
           >
             {ready ? `${readyOk}/4` : "—/4"}
           </div>
           <div
-            className="mt-1 truncate text-sm leading-5"
-            style={{ color: "var(--text-secondary)" }}
+            className="mt-1 truncate text-xs leading-5"
+            style={{ color: "var(--text-muted)" }}
             title={envSub}
           >
             {envSub}
           </div>
         </Card>
-        <Card className="min-w-0">
-          <div className="truncate text-2xl font-bold leading-8 tabular-nums">
+        <Card className="min-w-0 !px-4 !py-[14px]">
+          <div className="truncate text-[27px] font-semibold leading-8 tabular-nums">
             {today ? today.matches : "—"}
           </div>
           <div
-            className="mt-1 truncate text-sm leading-5"
-            style={{ color: "var(--text-secondary)" }}
+            className="mt-1 truncate text-xs leading-5"
+            style={{ color: "var(--text-muted)" }}
           >
             今日完成场次
           </div>
         </Card>
-        <Card className="min-w-0">
-          <div className="truncate text-2xl font-bold leading-8 tabular-nums">
+        <Card className="min-w-0 !px-4 !py-[14px]">
+          <div className="truncate text-[27px] font-semibold leading-8 tabular-nums">
             {today ? formatDur(today.minutes) : "—"}
           </div>
           <div
-            className="mt-1 truncate text-sm leading-5"
-            style={{ color: "var(--text-secondary)" }}
+            className="mt-1 truncate text-xs leading-5"
+            style={{ color: "var(--text-muted)" }}
           >
             运行时间
           </div>
@@ -589,10 +584,10 @@ export default function HomePage({
       {/* 2×2 统一网格：4 张卡直接做 grid 子项，同行等高、底边对齐
           （原版 MainWindow.xaml 同款：行高共享，左右上下严丝合缝齐平；
           最近事件卡 max-height 与模块卡绑定，超出的事件行内滚动）。 */}
-      <div className="grid items-stretch gap-4 lg:grid-cols-2">
+      <div className="grid items-stretch gap-3 lg:grid-cols-2">
           {/* 快速开始 */}
           <Card className="min-w-0 lg:col-start-1 lg:row-start-1">
-            <SectionTitle>快速开始</SectionTitle>
+            <SectionTitle bar={false}>快速开始</SectionTitle>
             <Muted>
               {stats?.last_mode
                 ? `上次：${lastModeName}`
@@ -639,79 +634,69 @@ export default function HomePage({
               </p>
             ) : null}
             <div
-              className="mt-4 flex items-baseline justify-between gap-2 text-sm"
+              className="mt-4 flex flex-wrap items-center justify-between gap-2 text-sm"
               style={{ color: "var(--text-secondary)" }}
             >
-              <span className="font-medium" style={{ color: "var(--text-primary)" }}>
-                近 {statsDays} 天场次
-                {statsMode !== "all"
-                  ? ` · ${MODE_OPTIONS.find((o) => o.id === statsMode)?.label ?? statsMode}`
-                  : ""}
-              </span>
-              <span>
-                {stats
-                  ? stats.week_total_matches === 0
-                    ? "暂无记录"
-                    : `共 ${stats.week_total_matches} 场 · ${formatDur(stats.week_total_minutes)}`
-                  : statsError
-                    ? "统计加载失败"
-                    : "读取中…"}
-              </span>
-            </div>
-            {/* B1：区间切换（7/30 天）与模式筛选；默认 7 天全模式。 */}
-            <div className="mt-2 flex flex-wrap items-center gap-2 text-sm">
-              <div
-                className="flex overflow-hidden rounded-lg"
-                style={{ border: "1px solid var(--border)" }}
-                role="group"
-                aria-label="曲线区间切换"
-              >
-                {([7, 30] as const).map((d) => {
-                  const active = statsDays === d;
-                  return (
-                    <button
-                      key={d}
-                      type="button"
-                      onClick={() => setStatsDays(d)}
-                      aria-pressed={active}
-                      className="px-2.5 py-1 outline-none"
-                      style={{
-                        background: active ? "var(--accent)" : "transparent",
-                        color: active
-                          ? "var(--on-accent)"
-                          : "var(--text-primary)",
-                      }}
-                    >
-                      {d}天
-                    </button>
-                  );
-                })}
-              </div>
-              <select
-                value={statsMode}
-                aria-label="按模式分段"
-                onChange={(e) => setStatsMode(e.target.value as ModeId)}
-                className="rounded-lg px-2 py-1 text-sm outline-none"
-                style={{
-                  background: "var(--side-left)",
-                  color: "var(--text-primary)",
-                  border: "1px solid var(--border)",
-                }}
-              >
-                {MODE_OPTIONS.map((o) => (
-                  <option key={o.id} value={o.id}>
-                    {o.label}
-                  </option>
-                ))}
-              </select>
-              {statsMode !== "all" ? (
-                <span
-                  className="text-xs"
-                  style={{ color: "var(--text-muted)" }}
-                >
-                  模式数据自本次更新后开始累积，旧记录无分桶
+              <div className="flex items-baseline gap-2">
+                <span className="font-medium" style={{ color: "var(--text-primary)" }}>
+                  近 {statsDays} 天场次
                 </span>
-              ) : null}
+                <span className="text-xs tabular-nums" style={{ color: "var(--text-muted)" }}>
+                  {stats
+                    ? stats.week_total_matches === 0
+                      ? "暂无记录"
+                      : `共 ${stats.week_total_matches} 场 · ${formatDur(stats.week_total_minutes)}`
+                    : statsError
+                      ? "统计加载失败"
+                      : "读取中…"}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 text-xs">
+                <div
+                  className="flex overflow-hidden rounded-lg"
+                  style={{ border: "1px solid var(--border)" }}
+                  role="group"
+                  aria-label="曲线区间切换"
+                >
+                  {([7, 30] as const).map((d) => {
+                    const active = statsDays === d;
+                    return (
+                      <button
+                        key={d}
+                        type="button"
+                        onClick={() => setStatsDays(d)}
+                        aria-pressed={active}
+                        className="px-2 py-0.5 outline-none"
+                        style={{
+                          background: active ? "var(--accent)" : "transparent",
+                          color: active
+                            ? "var(--on-accent)"
+                            : "var(--text-secondary)",
+                        }}
+                      >
+                        {d}天
+                      </button>
+                    );
+                  })}
+                </div>
+                <select
+                  value={statsMode}
+                  aria-label="按模式分段"
+                  onChange={(e) => setStatsMode(e.target.value as ModeId)}
+                  className="rounded-lg px-2 py-0.5 text-xs outline-none"
+                  style={{
+                    background: "var(--side-left)",
+                    color: "var(--text-primary)",
+                    border: "1px solid var(--border)",
+                  }}
+                >
+                  {MODE_OPTIONS.map((o) => (
+                    <option key={o.id} value={o.id}>
+                      {o.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
             <div className="mt-2">
               {stats ? (
@@ -730,15 +715,14 @@ export default function HomePage({
           </Card>
 
           {/* 模块入口：我的联赛 / 周活动 / AI 天梯联赛 / 种马培训 */}
-          <Card className="min-w-0 lg:col-start-1 lg:row-start-2">
-            <div className="flex flex-col">
+          <Card className="min-w-0 !px-[14px] !py-3 lg:col-start-1 lg:row-start-2">
+            <div className="flex flex-col gap-1.5">
               {moduleRows.map((m) => (
                 <button
                   key={m.id}
                   type="button"
                   onClick={() => onGoBot(m.id)}
-                  className="flex items-center gap-3 border-b py-3 text-left outline-none last:border-b-0"
-                  style={{ borderColor: "var(--border)" }}
+                  className="flex items-center gap-3 rounded-[9px] border border-transparent px-3 py-2.5 text-left outline-none transition-all hover:translate-x-[2px] hover:border-[var(--border)] hover:bg-[var(--card)]"
                 >
                   <span
                     className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
@@ -779,7 +763,7 @@ export default function HomePage({
 
           {/* 就绪检查 */}
           <Card className="min-w-0 lg:col-start-2 lg:row-start-1">
-            <SectionTitle>就绪检查</SectionTitle>
+            <SectionTitle bar={false}>就绪检查</SectionTitle>
             {ready ? (
               <div className="mt-3 flex flex-wrap gap-3">
                 {readyDots.map((d) => (
@@ -837,7 +821,7 @@ export default function HomePage({
 
           {/* 最近事件 */}
           <Card className="min-w-0 lg:col-start-2 lg:row-start-2">
-            <SectionTitle>最近事件</SectionTitle>
+            <SectionTitle bar={false}>最近事件</SectionTitle>
             {recentRows.length === 0 ? (
               <Muted>暂无事件</Muted>
             ) : (
@@ -869,7 +853,6 @@ export default function HomePage({
             )}
           </Card>
       </div>
-      {parkGate.dialog}
     </PageContainer>
   );
 }

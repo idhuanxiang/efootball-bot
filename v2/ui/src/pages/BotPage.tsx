@@ -27,12 +27,10 @@ import {
   Dropdown,
   GhostButton,
   Muted,
-  PageContainer,
   SectionTitle,
   Toggle,
 } from "../components/ui";
 import { TextInputModal } from "../components/Modal";
-import { useParkGate } from "../components/ParkGate";
 import { formatLastAction } from "../actionLabels";
 import { ModuleIcon } from "../components/ModuleIcon";
 import { PreMatch } from "../components/PreMatch";
@@ -373,10 +371,10 @@ function BotRailLog({ tall }: { tall?: boolean }) {
   };
 
   return (
-    <div>
+    <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex flex-wrap items-center gap-2">
-        {/* 过滤档：C# 1.2.6 右栏这里是 104px 的 ComboBox，用自绘下拉还原
-            （原生 select 展开是系统白底菜单，和深色外壳不是一套）。 */}
+        <SectionTitle>运行日志</SectionTitle>
+        {/* 过滤档：C# 1.2.6 右栏这里是 104px 的 ComboBox，用自绘下拉还原 */}
         <Dropdown
           value={filter}
           options={RAIL_FILTERS.map((f) => ({
@@ -386,7 +384,7 @@ function BotRailLog({ tall }: { tall?: boolean }) {
           }))}
           onChange={setFilter}
           ariaLabel="日志级别过滤"
-          width={104}
+          width={96}
         />
         <span className="ml-auto flex items-center gap-1.5">
           <GhostButton onClick={onCopy}>复制</GhostButton>
@@ -418,11 +416,11 @@ function BotRailLog({ tall }: { tall?: boolean }) {
           只看异常
         </label>
       </div>
-      <div className="relative mt-2">
+      <div className="relative mt-2 min-h-0 flex-1">
         <div
           ref={listRef}
           onScroll={onScroll}
-          className={`overflow-y-auto overflow-x-hidden rounded-lg px-1 py-1 font-mono text-[11.5px] ${tall ? "max-h-[66vh]" : "max-h-[46vh]"}`}
+          className={`h-full overflow-y-auto overflow-x-hidden rounded-lg px-1 py-1 font-mono text-[11.5px] ${tall ? "min-h-[260px]" : "min-h-[160px]"}`}
           style={{
             // 无边框：与卡片同底，只留一点更深的压感，不再画一圈描边
             background: "rgba(0, 0, 0, 0.12)",
@@ -510,9 +508,6 @@ export default function BotPage({
     markTransition,
     clearTransition,
   } = useBotStatus();
-  // 开跑前的停靠预检：开了后台停靠但移不动高权限游戏窗口时，先弹对话框
-  // 让用户选（提权重启 / 关掉停靠 / 就前台挂着），不再等日志里报一句。
-  const parkGate = useParkGate();
 
   // 独立预览：开关拨动即调后端 preview_start / preview_stop（不只是
   // 本地 state——旧版开关只改本地态，点“开启预览”实际什么都没做）。
@@ -782,10 +777,6 @@ export default function BotPage({
     if (!selectedModule || busy !== null) return;
     setBusy("start");
     setError(null);
-    if (!(await parkGate.guard())) {
-      setBusy(null);
-      return;
-    }
     if (
       config &&
       savedRef.current !== null &&
@@ -879,9 +870,9 @@ export default function BotPage({
   const [railWidth, setRailWidth] = useState(() => {
     try {
       const v = Number(localStorage.getItem(RAIL_WIDTH_KEY));
-      return Number.isFinite(v) && v >= 280 && v <= 520 ? v : 320;
+      return Number.isFinite(v) && v >= 320 && v <= 540 ? v : 360;
     } catch {
-      return 340;
+      return 360;
     }
   });
   const railWidthRef = useRef(railWidth);
@@ -897,7 +888,7 @@ export default function BotPage({
     }
     if (hasLocal) return;
     const v = Number(config.Appearance?.RightPanelWidth ?? 0);
-    if (Number.isFinite(v) && v >= 280 && v <= 520) {
+    if (Number.isFinite(v) && v >= 320 && v <= 540) {
       railWidthRef.current = v;
       setRailWidth(v);
     }
@@ -923,7 +914,7 @@ export default function BotPage({
       const startX = e.clientX;
       const startW = railWidthRef.current;
       const onMove = (ev: PointerEvent) => {
-        const w = Math.min(520, Math.max(280, startW + (startX - ev.clientX)));
+        const w = Math.min(540, Math.max(320, startW + (startX - ev.clientX)));
         railWidthRef.current = w;
         setRailWidth(w);
       };
@@ -1100,9 +1091,9 @@ export default function BotPage({
   })();
 
   return (
-    <PageContainer>
-      <div className="flex flex-col items-start gap-4 lg:flex-row">
-        {/* 左栏：游戏模块（原版 168px，只列本页 5 项；选中为淡底+左竖条） */}
+    <>
+    <div className="flex h-full min-h-0 flex-col lg:flex-row">
+        {/* 左栏：游戏模块（196px 全高停靠，只列本页 5 项；选中为淡底+左竖条） */}
         <SideList
           title="游戏模块"
           active={selected}
@@ -1123,8 +1114,8 @@ export default function BotPage({
             };
           })}
         />
-        {/* 中栏：模块内容 */}
-        <div className="flex min-w-0 flex-1 flex-col gap-4 self-stretch">
+        {/* 中栏：模块内容（独立纵向滚动） */}
+        <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-y-auto px-5 py-[18px]">
           {selected === "prematch" ? (
             <Card>
               <SectionTitle>赛前快捷设置</SectionTitle>
@@ -1211,7 +1202,7 @@ export default function BotPage({
                     挂机时静音游戏
                   </span>
                   <span
-                    className="rounded-full px-2.5 py-1 text-xs font-medium"
+                    className="rounded-[6px] px-[9px] py-1 text-[11px] font-medium"
                     style={{
                       background: "var(--side-left)",
                       color: "var(--text-secondary)",
@@ -1266,12 +1257,7 @@ export default function BotPage({
 
               {selected === "stud" ? (
                 <div
-                  className="flex gap-1 rounded-full p-1"
-                  style={{
-                    background: "var(--side-left)",
-                    border: "1px solid var(--border)",
-                    width: "fit-content",
-                  }}
+                  className="flex gap-1.5"
                   role="tablist"
                   aria-label="种马页签"
                 >
@@ -1287,15 +1273,28 @@ export default function BotPage({
                           lastUserPickRef.current = Date.now();
                           setStudTab(t);
                         }}
-                        className="rounded-full px-4 py-1.5 text-sm font-medium outline-none"
+                        className="relative rounded-[9px] px-4 py-1.5 text-[13px] font-medium outline-none transition-colors"
                         style={{
-                          background: active ? "var(--accent)" : "transparent",
+                          background: active
+                            ? "color-mix(in srgb, var(--card) 140%, rgba(255,255,255,0.12))"
+                            : "transparent",
+                          border: active
+                            ? "1px solid rgba(255,255,255,0.28)"
+                            : "1px solid var(--border)",
                           color: active
-                            ? "var(--on-accent)"
-                            : "var(--text-primary)",
+                            ? "var(--text-primary)"
+                            : "var(--text-secondary)",
+                          fontWeight: active ? 600 : 500,
                         }}
                       >
                         {t === "buy" ? "购买" : "培训"}
+                        {active ? (
+                          <span
+                            aria-hidden="true"
+                            className="absolute bottom-0.5 left-1/2 h-[2px] w-5 -translate-x-1/2 rounded-full"
+                            style={{ background: "var(--accent)" }}
+                          />
+                        ) : null}
                       </button>
                     );
                   })}
@@ -1428,18 +1427,18 @@ export default function BotPage({
           )}
         </div>
 
-        {/* 右栏：全部 / 画面 / 统计 / 日志——左侧边缘拖动调宽（280~520px，
-            落本地记忆），右上角收起按钮可折叠成窄条再展开。 */}
+        {/* 右栏：全部 / 画面 / 统计 / 日志——左侧边缘拖动调宽（320~540px，
+            落本地记忆），全高停靠。 */}
         <aside
-          className="relative w-full shrink-0 lg:w-[var(--rail-w)]"
+          className="relative w-full shrink-0 lg:h-full lg:w-[var(--rail-w)] lg:py-2 lg:pl-1 lg:pr-2"
           style={
             {
-              "--rail-w": `${railCollapsed ? 44 : railWidth}px`,
+              "--rail-w": `${railCollapsed ? 52 : railWidth}px`,
             } as React.CSSProperties
           }
         >
           {railCollapsed ? (
-            <Card className="flex flex-col items-center p-2">
+            <Card className="flex h-full flex-col items-center p-2">
               <button
                 type="button"
                 onClick={() => setRailCollapsed(false)}
@@ -1452,20 +1451,15 @@ export default function BotPage({
               </button>
             </Card>
           ) : (
-          <Card className="p-4">
+          <Card className="flex h-full min-h-0 flex-col p-[14px]">
             <div
               className="absolute -left-1 top-0 hidden h-full w-2 cursor-ew-resize lg:block"
               onPointerDown={onRailDragStart}
               title="拖动调整右栏宽度"
             />
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex shrink-0 items-center justify-between gap-2">
             <div
-              className="flex gap-1 rounded-full p-1"
-              style={{
-                background: "var(--side-left)",
-                border: "1px solid var(--border)",
-                width: "fit-content",
-              }}
+              className="flex flex-wrap gap-1"
               role="tablist"
               aria-label="右栏页签"
             >
@@ -1478,12 +1472,18 @@ export default function BotPage({
                     role="tab"
                     aria-selected={active}
                     onClick={() => setRailTab(t.id)}
-                    className="rounded-full px-3.5 py-1.5 text-sm font-medium outline-none"
+                    className="rounded-[7px] px-3 py-1 text-[13px] outline-none transition-colors"
                     style={{
-                      background: active ? "var(--accent)" : "transparent",
+                      background: active
+                        ? "color-mix(in srgb, var(--card) 140%, rgba(255,255,255,0.12))"
+                        : "transparent",
+                      border: active
+                        ? "1px solid rgba(255,255,255,0.28)"
+                        : "1px solid transparent",
                       color: active
-                        ? "var(--on-accent)"
-                        : "var(--text-primary)",
+                        ? "var(--text-primary)"
+                        : "var(--text-secondary)",
+                      fontWeight: active ? 600 : 500,
                     }}
                   >
                     {t.name}
@@ -1502,19 +1502,16 @@ export default function BotPage({
               ›
             </button>
             </div>
-            <div className="mt-3 flex flex-col gap-4">
+            <div className="mt-3 flex min-h-0 flex-1 flex-col gap-3">
               {(railTab === "all" || railTab === "preview") && previewBlock}
               {railTab === "all" || railTab === "stats" ? (
-                <div>
-                  <div className="mb-2 text-sm font-semibold">统计</div>
+                <div className="shrink-0">
                   {statsBlock}
                 </div>
               ) : null}
               {railTab === "all" || railTab === "log" ? (
-                <div>
-                  <div className="mb-2 text-sm font-semibold">运行日志</div>
-                  {/* 设置 → 挂机与日志 → 显示运行日志（C 版同名开关）。
-                      以前这个开关只存进配置、没有任何地方读，等于假开关。 */}
+                <div className="flex min-h-0 flex-1 flex-col">
+                  {/* 设置 → 挂机与日志 → 显示运行日志（C 版同名开关）。 */}
                   {(config?.ShowRuntimeLog ?? true) ? (
                     <BotRailLog tall={railTab === "log"} />
                   ) : (
@@ -1547,7 +1544,6 @@ export default function BotPage({
           onClose={() => setShowManualStop(false)}
         />
       ) : null}
-      {parkGate.dialog}
-    </PageContainer>
+    </>
   );
 }

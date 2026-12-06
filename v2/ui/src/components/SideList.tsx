@@ -23,7 +23,7 @@ export function SideList({
   items,
   active,
   onSelect,
-  width = 184,
+  width = 196,
   compact = false,
 }: {
   title: string;
@@ -39,16 +39,16 @@ export function SideList({
 
   return (
     <aside
-      className="w-full shrink-0 self-start lg:w-[var(--sidelist-w)]"
+      className="w-full shrink-0 lg:h-full lg:w-[var(--sidelist-w)] lg:py-2 lg:pl-2 lg:pr-1"
       style={{ "--sidelist-w": `${width}px` } as React.CSSProperties}
     >
       <div
-        className="h-auto overflow-y-auto lg:h-[380px]"
+        className="h-auto overflow-y-auto lg:h-full"
         style={{
-          borderRadius: 14,
+          borderRadius: 16,
           background: "var(--side-left)",
           border: "1px solid var(--border)",
-          padding: "10px 8px 12px",
+          padding: "10px 8px",
         }}
       >
         <div

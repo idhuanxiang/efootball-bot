@@ -240,29 +240,47 @@ function TitleBar({
               type="button"
               onClick={() => onGoPage(t.id)}
               aria-current={active ? "page" : undefined}
-              className={`cursor-pointer rounded-full px-5 py-1.5 text-sm font-medium outline-none transition-all duration-150 active:scale-[0.98] ${
+              className={`relative h-9 min-w-[88px] cursor-pointer rounded-[18px] px-5 text-[13.5px] font-semibold outline-none transition-all duration-150 active:scale-[0.98] ${
                 active ? "shadow-sm" : "hover:bg-white/8"
               }`}
               style={{
-                background: active ? "var(--accent)" : "transparent",
-                color: active ? "var(--on-accent)" : "var(--text-primary)",
+                background: active
+                  ? "color-mix(in srgb, var(--accent) 16%, rgba(255,255,255,0.08))"
+                  : "transparent",
+                border: active
+                  ? "1px solid rgba(255,255,255,0.28)"
+                  : "1px solid transparent",
+                color: active ? "var(--text-primary)" : "var(--text-secondary)",
               }}
             >
               {t.name}
+              {active ? (
+                <span
+                  aria-hidden="true"
+                  className="absolute bottom-1 left-1/2 h-[2.5px] w-[26px] -translate-x-1/2 rounded-full"
+                  style={{ background: "var(--accent)" }}
+                />
+              ) : null}
             </button>
           );
         })}
       </nav>
 
       <div className="flex min-w-0 flex-1 items-center justify-end" style={{ gap: 6 }}>
-        {/* 原版顶栏内胶囊运行条：挂机运行/启动/停止中才出现 */}
-        <div data-no-drag style={{ marginRight: 2 }}>
+        {/* 原版顶栏内胶囊运行条 + 救窗 + 主题与系统按钮保持 12px 间距 */}
+        <div className="mr-2 flex min-w-0 items-center gap-1.5" data-no-drag>
           <RunBar inline />
-        </div>
         <button
           type="button"
           className="titlebar-btn"
-          style={{ width: 32, height: 32, padding: 0, borderRadius: 8 }}
+          style={{
+            width: 32,
+            height: 32,
+            padding: 0,
+            borderRadius: 8,
+            background: "var(--card)",
+            border: "1px solid var(--border)",
+          }}
           aria-label="窗口防卡死"
           title="窗口防卡死：游戏窗口不在屏幕上、找不到或被停靠后回不来时，点此一键拉回"
           disabled={rescueBusy}
@@ -309,7 +327,14 @@ function TitleBar({
         <button
           type="button"
           className="titlebar-btn"
-          style={{ width: 32, height: 32, padding: 0, borderRadius: 8 }}
+          style={{
+            width: 32,
+            height: 32,
+            padding: 0,
+            borderRadius: 8,
+            background: "var(--card)",
+            border: "1px solid var(--border)",
+          }}
           aria-label="主题与外观"
           title="切换 6 套主题与外观风格（黑曜极夜 / 霜银流光 / 玄夜幻紫 / 翡翠绿茵 / 绯焰流火 / 天蓝晴空）"
           onClick={onOpenTheme}
@@ -328,6 +353,7 @@ function TitleBar({
             <path d="M12 3a9 9 0 1 0 0 18c.9 0 1.5-.8 1.3-1.6-.2-1 .6-1.9 1.6-1.9h1.5A3.6 3.6 0 0 0 21 13c0-5.2-4-8.8-9-8.8Z" />
           </svg>
         </button>
+        </div>
         <button
           type="button"
           className="titlebar-btn"
@@ -518,11 +544,21 @@ function Shell() {
       <div className="flex min-h-0 flex-1">
         {/* overflow-x-hidden：content 区只纵向滚。`overflow-y-auto` 会把另一轴的
             visible 算成 auto，任何一处超宽都会长出整页横向滚动条（设置页长路径踩过）。 */}
-        <main className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto">
-        <div style={{ padding: "18px 20px" }}>
+        <main
+          className={
+            page === "home"
+              ? "min-w-0 flex-1 overflow-x-hidden overflow-y-auto"
+              : "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+          }
+        >
+        <div
+          className={page === "home" ? "" : "flex h-full min-h-0 flex-1 flex-col"}
+          style={page === "home" ? { padding: "18px 20px" } : undefined}
+        >
           <AnimatePresence mode="wait">
             <motion.div
               key={page}
+              className={page === "home" ? "" : "h-full min-h-0 flex-1"}
               initial={reduced ? false : { opacity: 0, y: 8 }}
               animate={{ opacity: 1, y: 0 }}
               exit={reduced ? undefined : { opacity: 0 }}
@@ -564,7 +600,7 @@ function Shell() {
               )}
               {page === "about" && (
                 <ErrorBoundary resetKey={page} onGoHome={() => setPage("home")}>
-                  <div className="flex flex-col items-start gap-4 lg:flex-row">
+                  <div className="flex h-full min-h-0 flex-col lg:flex-row">
                     <SideList
                       title="关于"
                       compact
@@ -611,7 +647,7 @@ function Shell() {
                         },
                       ]}
                     />
-                    <div className="min-w-0 flex-1 self-stretch">
+                    <div className="h-full min-h-0 min-w-0 flex-1 overflow-y-auto px-5 py-[18px]">
                       {aboutTab === "about" ? <AboutPage /> : <LegalPage />}
                     </div>
                   </div>

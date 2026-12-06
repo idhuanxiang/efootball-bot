@@ -182,14 +182,33 @@ export default function UpdatePage({
       {view !== "log" ? (
       <Card>
         <SectionTitle>自动更新</SectionTitle>
-        <Muted>
-          当前版本 {info?.current_version ?? "2.0.0"} · 仓库 {repo}
-        </Muted>
-        <p className="mt-2 text-sm" style={{ color: "var(--text-secondary)" }}>
-          更新检查：R2 主源 → GitHub 兜底，SHA256 完整性校验。GitHub
-          请求走系统 hosts 解析，应用访问加速后即走加速 IP；未应用时直连，下方如实标注。
-          检查失败时会显示失败原因，不会谎报“已是最新”。
-        </p>
+        <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
+          <div
+            className="rounded-lg px-3 py-2"
+            style={{ background: "var(--card)", border: "1px solid var(--border)" }}
+          >
+            <div className="text-xs" style={{ color: "var(--text-muted)" }}>当前版本</div>
+            <div className="mt-0.5 text-sm font-semibold tabular-nums">
+              {info?.current_version ?? "2.0.0"}
+            </div>
+          </div>
+          <div
+            className="rounded-lg px-3 py-2"
+            style={{ background: "var(--card)", border: "1px solid var(--border)" }}
+          >
+            <div className="text-xs" style={{ color: "var(--text-muted)" }}>GitHub 仓库</div>
+            <div className="mt-0.5 truncate text-sm font-medium">{repo}</div>
+          </div>
+          <div
+            className="rounded-lg px-3 py-2 sm:col-span-2"
+            style={{ background: "var(--card)", border: "1px solid var(--border)" }}
+          >
+            <div className="text-xs" style={{ color: "var(--text-muted)" }}>下载通道</div>
+            <div className="mt-0.5 text-xs leading-5" style={{ color: "var(--text-secondary)" }}>
+              R2 主源 → GitHub 兜底，SHA256 完整性校验；检查失败时如实展示失败原因。
+            </div>
+          </div>
+        </div>
         {upd ? (
           <div className="mt-4 flex flex-col gap-2">
             <Toggle

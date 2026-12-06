@@ -30,7 +30,7 @@ export function cardStyle(): CSSProperties {
   return {
     background: "var(--card-glass)",
     border: "1px solid var(--border)",
-    borderRadius: 16,
+    borderRadius: 14,
     boxShadow: "inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 6px 20px rgba(0, 0, 0, 0.18)",
     backdropFilter: "blur(14px) saturate(1.25)",
     WebkitBackdropFilter: "blur(14px) saturate(1.25)",
@@ -58,14 +58,14 @@ export function PageContainer({
   const { reduced } = useMotion();
   if (reduced) {
     return (
-      <div className="flex min-w-0 flex-col gap-4" style={{ maxWidth }}>
+      <div className="flex min-w-0 flex-col gap-3" style={{ maxWidth }}>
         {children}
       </div>
     );
   }
   return (
     <motion.div
-      className="flex min-w-0 flex-col gap-4"
+      className="flex min-w-0 flex-col gap-3"
       style={{ maxWidth }}
       variants={{
         hidden: {},
@@ -93,7 +93,7 @@ export function Card({
     return (
       <section
         style={{ ...cardStyle(), ...style }}
-        className={`card min-w-0 p-5 ${className}`}
+        className={`card min-w-0 px-4 py-[15px] ${className}`}
       >
         {children}
       </section>
@@ -102,7 +102,7 @@ export function Card({
   return (
     <motion.section
       style={{ ...cardStyle(), ...style }}
-      className={`card min-w-0 p-5 ${className}`}
+      className={`card min-w-0 px-4 py-[15px] ${className}`}
       variants={{
         hidden: { opacity: 0, y: 8 },
         visible: {
@@ -119,14 +119,22 @@ export function Card({
 
 /** 卡片标题：原版每张卡标题前都有 3×12 Accent 竖条（`Surfaces.xaml:57`
  * `CardTitleBar`），全站统一恢复。 */
-export function SectionTitle({ children }: { children: ReactNode }) {
+export function SectionTitle({
+  children,
+  bar = true,
+}: {
+  children: ReactNode;
+  bar?: boolean;
+}) {
   return (
     <h2 className="flex items-center gap-2 text-base font-semibold">
-      <span
-        aria-hidden="true"
-        className="block h-3 w-[3px] shrink-0 rounded-full"
-        style={{ background: "var(--accent)" }}
-      />
+      {bar ? (
+        <span
+          aria-hidden="true"
+          className="block h-3 w-[3px] shrink-0 rounded-full"
+          style={{ background: "var(--accent)" }}
+        />
+      ) : null}
       {children}
     </h2>
   );
@@ -420,7 +428,7 @@ export function SettingRow({
 
   if (stack) {
     return (
-      <div className="border-b py-3 last:border-b-0" style={{ borderColor: "var(--border)" }}>
+      <div className="border-b py-2.5 last:border-b-0" style={{ borderColor: "var(--border)" }}>
         {head}
         <div className="mt-2 flex min-w-0 max-w-full flex-wrap items-center gap-2">
           {children}
@@ -433,7 +441,7 @@ export function SettingRow({
   // 看起来错位（单行 Toggle 与标题差 2px，肉眼不可见）。
   // 外层 flex-wrap：左列被压到 12rem 以下时右列整块换行，不会把标题挤成竖排。
   return (
-    <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2 border-b py-3 last:border-b-0"
+    <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2 border-b py-2.5 last:border-b-0"
       style={{ borderColor: "var(--border)" }}
     >
       {/* 左列吃剩余空间（flex-1），但留 12rem 下限：右列 max-content 很长时

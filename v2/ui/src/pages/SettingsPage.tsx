@@ -35,7 +35,6 @@ import {
   Toggle,
 } from "../components/ui";
 import { MotionGate } from "../components/ThemeControls";
-import { ElevationHint } from "../components/ParkGate";
 
 /**
  * 设置页。搜索行为参考 C# MainWindow.SettingsSearch.cs：
@@ -1006,12 +1005,6 @@ export default function SettingsPage({
                 })
               }
             />
-            {d.BackgroundParking?.Enabled ?? true ? (
-              <ElevationHint
-                elevated={elevated}
-                text="游戏以管理员身份运行，本程序不是管理员时停靠必然失败，只能前台挂机。"
-              />
-            ) : null}
           </span>
         ),
       },
@@ -1039,6 +1032,7 @@ export default function SettingsPage({
         id: "schedule",
         section: "重要设定",
         title: "作息调度",
+        stack: true,
         desc: "只在活跃时段挂机，每日累计到上限自动休息；启停时间每日随机漂移，运行中会随机短暂离开。支持跨午夜时段（如 22:00–02:00）；到点自动暂停/恢复，无需人工干预。",
         badge: "建议开启",
         keywords: "作息 调度 时间 上限 漂移 schedule 休息",
@@ -1417,6 +1411,7 @@ export default function SettingsPage({
         id: "pad-backend",
         section: "手柄",
         title: "手柄后端",
+        stack: true,
         desc: "进程内代理：不创建设备、不占 XInput 槽位，按键只出现在目标游戏进程里，前台其他应用收不到；需要把 xinput1_3.dll 放到游戏 Binaries\\Win64（下方按钮可直接投放）。ViGEmBus 托管：传统方式，会占用玩家 1，真实手柄需要让位。切换后下次开始挂机生效。",
         keywords: "手柄 后端 代理 vigem xinput pad",
         paths: ["Pad.Backend"],
@@ -1435,12 +1430,6 @@ export default function SettingsPage({
                 })
               }
             />
-            {(d.Pad?.Backend ?? 1) === 0 ? (
-              <ElevationHint
-                elevated={elevated}
-                text="ViGEmBus 需要管理员权限：普通权限下打开 \\.\ViGEmBus 会被拒绝（0x20000000），虚拟手柄提交不出去。"
-              />
-            ) : null}
             {padStatus ? (
               <span
                 className="max-w-full break-words rounded-lg px-3 py-2 text-left text-xs leading-5"
@@ -1576,6 +1565,7 @@ export default function SettingsPage({
         id: "hotkey-main",
         section: "热键",
         title: "主热键",
+        stack: true,
         desc: "输入键名（如 T、F5、Enter），勾选修饰键；或点「点击记录」后按一次键/鼠标键直接录制。运行中第一次按 = 暂停，第二次按 = 终止；恢复挂机请点界面「继续」。支持键盘任意键与鼠标键，全屏也能响应。",
         keywords: "热键 主热键 按键 ctrl shift alt win 录制 鼠标",
         paths: ["Hotkey.VirtualKey", "Hotkey.IsMouse", "Hotkey.Modifiers"],
@@ -2004,6 +1994,7 @@ export default function SettingsPage({
         id: "frame-dump",
         section: "开发者",
         title: "智能素材与路径采样",
+        stack: true,
         desc: "统一保存为分辨率自适应的无损 PNG 与标准 YOLO/OCR 标注（data\\samples\\日期），自动剔除黑屏过渡、静止重复帧以及过场右下角「跳过」反标 btn_back 样本，未知页自动聚类并生成提示词与路径导航图。手动采样：不接管手柄、不自动点击；随左侧当前服区监听手柄/键盘操作，采样目标界面与跳转路径。",
         keywords: "采样 素材 帧 收集 frame dump 开发者",
         paths: ["FrameDump.Enabled", "FrameDump.IntervalMs", "Learning.CollectSuspicious", "Learning.ThrottleSeconds"],
@@ -2106,6 +2097,7 @@ export default function SettingsPage({
         id: "teaching",
         section: "开发者",
         title: "自学习",
+        stack: true,
         desc: "录制只监听物理手柄白名单按键与 RT，仅游戏窗口前台生效；轨迹只存 OCR 词 + 检测计数 + 按键到 data\\traces\\，不存截图、不联网。复现时画面不匹配就停手，连续 3 次不匹配自动交回正常挂机。",
         keywords: "自学习 轨迹 录制 复现 teaching 开发者",
         paths: [
@@ -2345,7 +2337,7 @@ export default function SettingsPage({
             onChange={(e) => setQuery(e.target.value)}
             placeholder="搜索设置，例如：热键 OCR 更新…"
             aria-label="搜索设置"
-            className="min-w-0 flex-1 rounded-lg px-3 py-2 text-sm outline-none"
+            className="h-8 min-w-0 flex-1 rounded-lg px-3 py-1 text-sm outline-none"
             style={{
               background: "var(--side-left)",
               color: "var(--text-primary)",

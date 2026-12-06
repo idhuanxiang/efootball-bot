@@ -8,7 +8,6 @@ import {
   Card,
   GhostButton,
   Muted,
-  PageContainer,
   SectionTitle,
 } from "../components/ui";
 import { SideList } from "../components/SideList";
@@ -142,7 +141,12 @@ function SubTabs({
   label: string;
 }) {
   return (
-    <div className="flex flex-wrap gap-1" role="tablist" aria-label={label}>
+    <div
+      className="flex flex-wrap items-center gap-1.5 border-b px-5 py-2"
+      style={{ borderColor: "var(--border)" }}
+      role="tablist"
+      aria-label={label}
+    >
       {tabs.map((t) => {
         const isActive = t.id === active;
         return (
@@ -152,11 +156,16 @@ function SubTabs({
             role="tab"
             aria-selected={isActive}
             onClick={() => onChange(t.id)}
-            className="rounded-full px-4 py-1.5 text-sm font-medium outline-none"
+            className="min-h-[32px] rounded-[7px] px-[13px] py-1.5 text-[13px] outline-none transition-colors"
             style={{
-              background: isActive ? "var(--accent)" : "transparent",
-              color: isActive ? "var(--on-accent)" : "var(--text-primary)",
-              border: "1px solid var(--border)",
+              background: isActive
+                ? "color-mix(in srgb, var(--card) 140%, rgba(255,255,255,0.12))"
+                : "transparent",
+              border: isActive
+                ? "1px solid rgba(255,255,255,0.28)"
+                : "1px solid transparent",
+              color: isActive ? "var(--text-primary)" : "var(--text-secondary)",
+              fontWeight: isActive ? 600 : 500,
             }}
           >
             {t.name}
@@ -384,38 +393,73 @@ export default function ToolsPage({
   };
 
   return (
-    <PageContainer>
-      <div className="flex flex-col items-stretch gap-4 lg:flex-row">
-        {/* 左栏：工具（原版 168px，只列本页 7 项；选中为淡底+左竖条） */}
-        <SideList
-          title="工具"
-          compact
-          active={item}
-          onSelect={(id) => onItemChange(id as ToolItem)}
-          items={TOOL_ITEMS.map((t) => ({
-            id: t.id,
-            name: t.name,
-            icon: <ToolIcon icon={t.icon} />,
-          }))}
-        />
-        {/* 中栏 */}
-        <div className="flex min-w-0 flex-1 flex-col gap-4 self-stretch">
+    <div className="flex h-full min-h-0 flex-col lg:flex-row">
+      {/* 左栏：工具（196px 全高停靠，只列本页 7 项；选中为淡底+左竖条） */}
+      <SideList
+        title="工具"
+        compact
+        active={item}
+        onSelect={(id) => onItemChange(id as ToolItem)}
+        items={TOOL_ITEMS.map((t) => ({
+          id: t.id,
+          name: t.name,
+          icon: <ToolIcon icon={t.icon} />,
+        }))}
+      />
+      {/* 中栏：顶部固定子页签 + 下方独立滚动内容 */}
+      <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
+        {item === "settings" ? (
+          <SubTabs
+            label="设置子页签"
+            tabs={SETTINGS_TABS.map((t) => ({ id: t.id, name: t.name }))}
+            active={settingsTab}
+            onChange={(id) => onSettingsTabChange(id as SettingsTab)}
+          />
+        ) : null}
+        {item === "update" ? (
+          <SubTabs
+            label="更新子页签"
+            tabs={[
+              { id: "auto", name: "自动更新" },
+              { id: "log", name: "更新日志" },
+            ]}
+            active={updateTab}
+            onChange={(id) => onUpdateTabChange(id as UpdateTab)}
+          />
+        ) : null}
+        {item === "github" ? (
+          <SubTabs
+            label="GitHub 子页签"
+            tabs={[
+              { id: "accel", name: "访问加速" },
+              { id: "speed", name: "域名测速" },
+            ]}
+            active={githubTab}
+            onChange={(id) => onGithubTabChange(id as GithubTab)}
+          />
+        ) : null}
+        {item === "feedback" ? (
+          <SubTabs
+            label="反馈子页签"
+            tabs={[
+              { id: "diag", name: "诊断报告" },
+              { id: "issues", name: "反馈交流" },
+            ]}
+            active={feedbackTab}
+            onChange={(id) => onFeedbackTabChange(id as FeedbackTab)}
+          />
+        ) : null}
+
+        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-[18px]">
+          <div className="flex min-w-0 flex-col gap-3">
           {item === "settings" ? (
-            <>
-              <SubTabs
-                label="设置子页签"
-                tabs={SETTINGS_TABS.map((t) => ({ id: t.id, name: t.name }))}
-                active={settingsTab}
-                onChange={(id) => onSettingsTabChange(id as SettingsTab)}
-              />
-              <SettingsPage
-                onlySections={settingsTabDef.onlySections ?? null}
-                onlyRowIds={settingsTabDef.onlyRowIds ?? null}
-                excludeRowIds={settingsTabDef.excludeRowIds ?? null}
-                cardMeta={SETTINGS_CARD_META[settingsTab]}
-                onJumpToTab={(tab) => onSettingsTabChange(tab)}
-              />
-            </>
+            <SettingsPage
+              onlySections={settingsTabDef.onlySections ?? null}
+              onlyRowIds={settingsTabDef.onlyRowIds ?? null}
+              excludeRowIds={settingsTabDef.excludeRowIds ?? null}
+              cardMeta={SETTINGS_CARD_META[settingsTab]}
+              onJumpToTab={(tab) => onSettingsTabChange(tab)}
+            />
           ) : null}
 
           {item === "developer" ? (
@@ -426,36 +470,15 @@ export default function ToolsPage({
           ) : null}
 
           {item === "update" ? (
-            <>
-              <SubTabs
-                label="更新子页签"
-                tabs={[
-                  { id: "auto", name: "自动更新" },
-                  { id: "log", name: "更新日志" },
-                ]}
-                active={updateTab}
-                onChange={(id) => onUpdateTabChange(id as UpdateTab)}
-              />
-              {updateTab === "auto" ? (
-                <UpdatePage view="auto" />
-              ) : (
-                <UpdatePage view="log" />
-              )}
-            </>
+            updateTab === "auto" ? (
+              <UpdatePage view="auto" />
+            ) : (
+              <UpdatePage view="log" />
+            )
           ) : null}
 
           {item === "github" ? (
-            <>
-              <SubTabs
-                label="GitHub 子页签"
-                tabs={[
-                  { id: "accel", name: "访问加速" },
-                  { id: "speed", name: "域名测速" },
-                ]}
-                active={githubTab}
-                onChange={(id) => onGithubTabChange(id as GithubTab)}
-              />
-              {githubTab === "accel" ? (
+            githubTab === "accel" ? (
                 <>
                   <GitHubPage onGoUpdate={onGoUpdate} />
                   <Card>
@@ -518,8 +541,7 @@ export default function ToolsPage({
                 </>
               ) : (
                 <GithubSpeedPage />
-              )}
-            </>
+              )
           ) : null}
 
           {item === "network" ? (
@@ -533,21 +555,11 @@ export default function ToolsPage({
           {item === "logs" ? <LogViewerPage /> : null}
 
           {item === "feedback" ? (
-            <>
-              <SubTabs
-                label="反馈子页签"
-                tabs={[
-                  { id: "diag", name: "诊断报告" },
-                  { id: "issues", name: "反馈交流" },
-                ]}
-                active={feedbackTab}
-                onChange={(id) => onFeedbackTabChange(id as FeedbackTab)}
-              />
-              <FeedbackPage view={feedbackTab} />
-            </>
+            <FeedbackPage view={feedbackTab} />
           ) : null}
+          </div>
         </div>
       </div>
-    </PageContainer>
+    </div>
   );
 }
