@@ -263,12 +263,45 @@ fn check_update_inner(host: &BotHost) -> Result<UpdateInfo, String> {
             });
         }
     }
+    // ①-b 尚未发正式版时，R2 的 v2/latest.json 会 404；先探测 v2/latest-pre.json，
+    // 避免直接打到未认证的 GitHub API 触发 HTTP 403 限流。
+    if !want_pre {
+        if let Ok(pre_body) =
+            crate::http_client::http_get(&format!("{base}/v2/latest-pre.json"), HTTP_TIMEOUT_SECS)
+        {
+            if let Some((pre_ver, _, _, _)) = parse_r2_manifest(&pre_body) {
+                return Ok(UpdateInfo {
+                    available: false,
+                    current_version: current,
+                    latest_version: pre_ver.clone(),
+                    notes: format!(
+                        "v2 线目前仅有预发布版 {pre_ver}；开启上方「包含测试版（pre-release）」即可检查并更新"
+                    ),
+                    is_prerelease: true,
+                    channel: "v2".to_string(),
+                    source: "R2（v2 预发布清单）".to_string(),
+                    download_url: String::new(),
+                    size: None,
+                    expected_sha256: None,
+                    accelerated,
+                    accelerated_domains,
+                });
+            }
+        }
+    }
     // ② GitHub 兜底：Releases 列表里找 v2.* tag。
     let list_body = crate::http_client::http_get(
         &format!("https://api.github.com/repos/{repo}/releases?per_page=20"),
         HTTP_TIMEOUT_SECS,
     )
-    .map_err(|e| format!("更新检查失败（R2 与 GitHub 均不可达）：{e}"))?;
+    .map_err(|e| {
+        if e.contains("403") {
+            "GitHub API 触发频率限制（HTTP 403），请稍后再试或开启「包含测试版」走 R2 通道"
+                .to_string()
+        } else {
+            format!("更新检查失败（R2 与 GitHub 均不可达）：{e}")
+        }
+    })?;
     let releases: serde_json::Value = serde_json::from_str(&list_body)
         .map_err(|e| format!("GitHub Releases 响应解析失败：{e}"))?;
     match pick_v2_release(&releases, want_pre) {

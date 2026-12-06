@@ -49,10 +49,17 @@ fn main() {
     // 不同的清单——当前链路只有一次 `cargo:rustc-link-arg`，已无此问题。
     // 发布构建必须用 MSVC 工具链：MinGW ld 合并 .rsrc 段会失败（见包体评估 §5）；
     // CI Windows 作业用 MSVC（见 .github/workflows/v2-tauri.yml）。
+    let manifest_raw = include_str!("app.manifest");
+    let manifest_xml = if std::env::var("PROFILE").as_deref() == Ok("release") {
+        manifest_raw.to_string()
+    } else {
+        manifest_raw.replace("level=\"requireAdministrator\"", "level=\"asInvoker\"")
+    };
+    println!("cargo:rerun-if-env-changed=PROFILE");
     tauri_build::try_build(
         tauri_build::Attributes::new().windows_attributes(
             tauri_build::WindowsAttributes::new_without_app_manifest()
-                .app_manifest(include_str!("app.manifest")),
+                .app_manifest(manifest_xml),
         ),
     )
     .expect("tauri build failed");

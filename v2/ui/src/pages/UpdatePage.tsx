@@ -211,21 +211,30 @@ export default function UpdatePage({
         </div>
         {upd ? (
           <div className="mt-4 flex flex-col gap-2">
-            <Toggle
-              label="启动时自动检查更新"
-              checked={upd.CheckOnStartup}
-              onChange={(v) => onUpdToggle("CheckOnStartup", v)}
-            />
-            <Toggle
-              label="包含测试版（pre-release）"
-              checked={upd.IncludePrerelease}
-              onChange={(v) => onUpdToggle("IncludePrerelease", v)}
-            />
-            <Toggle
-              label="发现更新后自动下载安装"
-              checked={upd.AutoDownloadInstall}
-              onChange={(v) => onUpdToggle("AutoDownloadInstall", v)}
-            />
+            <label className="flex cursor-pointer items-center gap-2.5 text-sm">
+              <Toggle
+                label="启动时自动检查更新"
+                checked={upd.CheckOnStartup}
+                onChange={(v) => onUpdToggle("CheckOnStartup", v)}
+              />
+              <span>启动时自动检查更新</span>
+            </label>
+            <label className="flex cursor-pointer items-center gap-2.5 text-sm">
+              <Toggle
+                label="包含测试版（pre-release）"
+                checked={upd.IncludePrerelease}
+                onChange={(v) => onUpdToggle("IncludePrerelease", v)}
+              />
+              <span>包含测试版（pre-release）</span>
+            </label>
+            <label className="flex cursor-pointer items-center gap-2.5 text-sm">
+              <Toggle
+                label="发现更新后自动下载安装"
+                checked={upd.AutoDownloadInstall}
+                onChange={(v) => onUpdToggle("AutoDownloadInstall", v)}
+              />
+              <span>发现更新后自动下载安装</span>
+            </label>
             <p className="text-xs" style={{ color: "var(--text-muted)" }}>
               注：启动时自动检查在本次启动即执行（原版同款）；发现新版且「发现更新后自动下载安装」开启时，立即下载安装并重启——不是“下次启动生效”。「包含测试版」点检查更新时立即生效
             </p>
@@ -237,15 +246,15 @@ export default function UpdatePage({
           </div>
         ) : null}
         <div className="mt-4 flex flex-wrap items-center gap-2">
-          <AccentButton onClick={() => void doCheck()} disabled={checking || applying}>
+          <GhostButton onClick={() => void doCheck()} disabled={checking || applying}>
             {checking ? "检查中…" : "检查更新"}
-          </AccentButton>
-          <GhostButton
+          </GhostButton>
+          <AccentButton
             onClick={() => void onApply()}
             disabled={!info?.available || applying || checking}
           >
             {applying ? "更新中…" : "立即更新"}
-          </GhostButton>
+          </AccentButton>
           {info?.available && info.source.startsWith("GitHub") && info.download_url ? (
             <GhostButton onClick={() => void openUrl(info.download_url)}>
               打开发布页

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { ReactNode } from "react";
-import { botStepOnce, fastgithubApply, fastgithubRestore, fastgithubStatus, fastgithubVerify, friendlyInvokeError } from "../api";
+import { botStepOnce, fastgithubApply, fastgithubRestore, fastgithubStatus, fastgithubVerify, friendlyInvokeError, openUrl } from "../api";
 import type { BotStatus } from "../api";
 import { useBotStatus } from "../botStatus";
 import {
@@ -13,7 +13,6 @@ import {
 import { SideList } from "../components/SideList";
 import SettingsPage from "./SettingsPage";
 import UpdatePage from "./UpdatePage";
-import GitHubPage from "./GitHubPage";
 import GithubSpeedPage from "./GithubSpeedPage";
 import NetworkPage from "./NetworkPage";
 import LogViewerPage from "./LogViewerPage";
@@ -364,6 +363,7 @@ export default function ToolsPage({
   // B2：访问加速四按钮（一键加速 / 校验修复 / 还原 hosts / 当前状态）。
   const [fgBusy, setFgBusy] = useState<string | null>(null);
   const [fgMsg, setFgMsg] = useState<string | null>(null);
+  const [networkTab, setNetworkTab] = useState<"ping" | "monitor" | "line">("ping");
   const runFg = async (kind: "apply" | "verify" | "restore" | "status") => {
     setFgBusy(kind);
     setFgMsg(null);
@@ -438,6 +438,18 @@ export default function ToolsPage({
             onChange={(id) => onGithubTabChange(id as GithubTab)}
           />
         ) : null}
+        {item === "network" ? (
+          <SubTabs
+            label="网络监测子页签"
+            tabs={[
+              { id: "ping", name: "服务器测速" },
+              { id: "monitor", name: "游戏内监控" },
+              { id: "line", name: "对战线路" },
+            ]}
+            active={networkTab}
+            onChange={(id) => setNetworkTab(id as "ping" | "monitor" | "line")}
+          />
+        ) : null}
         {item === "feedback" ? (
           <SubTabs
             label="反馈子页签"
@@ -480,11 +492,10 @@ export default function ToolsPage({
           {item === "github" ? (
             githubTab === "accel" ? (
                 <>
-                  <GitHubPage onGoUpdate={onGoUpdate} />
                   <Card>
                     <SectionTitle>GitHub 访问加速</SectionTitle>
                     <div
-                      className="mt-1 space-y-1 text-xs leading-5"
+                      className="mt-2 space-y-1 text-xs leading-5"
                       style={{ color: "var(--text-secondary)" }}
                     >
                       <p>
@@ -538,6 +549,22 @@ export default function ToolsPage({
                       </p>
                     ) : null}
                   </Card>
+                  <Card>
+                    <SectionTitle>仓库与下载通道</SectionTitle>
+                    <Muted>仓库 idhuanxiang/efootball-bot · 国际服专线（仅支持 Steam 国际服）</Muted>
+                    <div className="mt-3 flex flex-wrap items-center gap-2">
+                      <GhostButton onClick={() => void openUrl("https://github.com/idhuanxiang/efootball-bot")}>
+                        打开仓库
+                      </GhostButton>
+                      <GhostButton onClick={() => void openUrl("https://github.com/idhuanxiang/efootball-bot/releases")}>
+                        发布页
+                      </GhostButton>
+                      <GhostButton onClick={() => void openUrl("https://github.com/idhuanxiang/efootball-bot/issues")}>
+                        提交 Issue
+                      </GhostButton>
+                      <GhostButton onClick={onGoUpdate}>去更新页</GhostButton>
+                    </div>
+                  </Card>
                 </>
               ) : (
                 <GithubSpeedPage />
@@ -546,6 +573,7 @@ export default function ToolsPage({
 
           {item === "network" ? (
             <NetworkPage
+              view={networkTab}
               onGoGithub={() => {
                 onItemChange("github");
                 onGithubTabChange("accel");

@@ -178,9 +178,11 @@ const TargetRow = memo(function TargetRow({
 
 export default function NetworkPage({
   onGoGithub,
+  view = "all",
 }: {
   /** L1：跳到工具 > GitHub > 访问加速。 */
   onGoGithub?: () => void;
+  view?: "ping" | "monitor" | "line" | "all";
 }) {
   const [status, setStatus] = useState<NetStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -531,16 +533,18 @@ export default function NetworkPage({
 
   return (
     <PageContainer>
-      {/* L8：原版页标题 + 说明。 */}
-      <div>
-        <h1 className="text-base font-semibold">国际服网络监测</h1>
-        <Muted>
-          内置 eFootball 服务器清单（游戏服走 ICMP、更新服/候选服走 TCP，与 ETK
-          工具同源）：测哪个服务器离你最近、当前能不能连。也可手动添加 IP。
-        </Muted>
-      </div>
+      {view === "all" ? (
+        <div>
+          <h1 className="text-base font-semibold">国际服网络监测</h1>
+          <Muted>
+            内置 eFootball 服务器清单（游戏服走 ICMP、更新服/候选服走 TCP，与 ETK
+            工具同源）：测哪个服务器离你最近、当前能不能连。也可手动添加 IP。
+          </Muted>
+        </div>
+      ) : null}
+      {view === "all" || view === "ping" || view === "monitor" ? (
       <Card>
-        <SectionTitle>网络状态</SectionTitle>
+        <SectionTitle>{view === "monitor" ? "游戏内连接监控" : "网络状态"}</SectionTitle>
         {/* J1 顶部总览行：游戏服 / GitHub / 更新源三通道状态 + 刷新总览 + GitHub 加速入口（L1）。 */}
         {status ? (
           <div className="mt-3 flex flex-wrap items-center gap-3 text-sm">
@@ -712,7 +716,9 @@ export default function NetworkPage({
           </p>
         ) : null}
       </Card>
+      ) : null}
 
+      {view === "all" || view === "ping" ? (
       <Card>
         <SectionTitle>目标</SectionTitle>
         <Muted>测速目标：标签 / IP / 端口 / 类型 / 国家·城市 / 最近延迟。</Muted>
@@ -857,7 +863,9 @@ export default function NetworkPage({
           </AccentButton>
         </div>
       </Card>
+      ) : null}
 
+      {view === "all" || view === "monitor" ? (
       <Card>
         <SectionTitle>最近对局</SectionTitle>
         {matchesError ? (
@@ -900,7 +908,9 @@ export default function NetworkPage({
           </div>
         )}
       </Card>
+      ) : null}
 
+      {view === "all" || view === "line" ? (
       <Card>
         <SectionTitle>强制 P2P</SectionTitle>
         <Muted>直连失败时强制走 P2P；仅 Windows 可用。</Muted>
@@ -997,7 +1007,9 @@ export default function NetworkPage({
           </p>
         ) : null}
       </Card>
+      ) : null}
 
+      {view === "all" || view === "monitor" ? (
       <Card>
         <SectionTitle>全屏兼容</SectionTitle>
         <Muted>
@@ -1016,6 +1028,7 @@ export default function NetworkPage({
           </p>
         ) : null}
       </Card>
+      ) : null}
 
       {pendingDelete ? (
         <Modal
