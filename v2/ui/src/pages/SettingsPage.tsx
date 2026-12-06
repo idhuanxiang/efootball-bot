@@ -3,7 +3,6 @@ import type { ReactNode } from "react";
 import {
   friendlyInvokeError,
   getConfig,
-  getElevation,
   listLogFiles,
   manualSampleStart,
   manualSampleStop,
@@ -511,9 +510,6 @@ export default function SettingsPage({
   const { theme, setTheme } = useTheme();
   const { mode: motionMode, setMode: setMotionMode } = useMotion();
   const [draft, setDraft] = useState<AppConfig | null>(null);
-  // 权限自检：未提权时「后台停靠」「ViGEm 手柄」两处要显示提权入口。
-  // 只在挂载时取一次——运行中权限不会变（点了提权重启程序会重启）。
-  const [elevated, setElevated] = useState<boolean | null>(null);
   const [snapshot, setSnapshot] = useState<AppConfig | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saveMsg, setSaveMsg] = useState<string | null>(null);
@@ -595,22 +591,6 @@ export default function SettingsPage({
   useEffect(() => {
     void load();
   }, [load]);
-
-  // 权限自检只取一次：决定「后台停靠 / ViGEm」两处是否显示提权入口。
-  // 取不到（后端报错）就当未知，不显示入口也不吓人。
-  useEffect(() => {
-    let alive = true;
-    void getElevation()
-      .then((e) => {
-        if (alive) setElevated(e.elevated);
-      })
-      .catch(() => {
-        if (alive) setElevated(null);
-      });
-    return () => {
-      alive = false;
-    };
-  }, []);
 
   useEffect(() => {
     if (focusSection) setSectionOnly(focusSection);
@@ -737,10 +717,30 @@ export default function SettingsPage({
       resolveSave = resolve;
     });
     try {
+      // 保留顶栏 ThemeDialog 可能刚修改过的 World / Backdrop / GlassTint，
+      // 防止设置页自动保存用挂载时旧缓存把主题弹窗改动冲掉。
+      try {
+        const latest = await getConfig();
+        if (latest.Appearance) {
+          payload.Appearance = {
+            ...latest.Appearance,
+            ...(payload.Appearance ?? {}),
+            World: latest.Appearance.World,
+            Backdrop: latest.Appearance.Backdrop,
+            GlassTint: latest.Appearance.GlassTint,
+            MotionMode: MOTION_ID_TO_MODE[motionRef.current],
+          };
+        }
+        if (latest.Theme && THEME_NAME_TO_ID[latest.Theme] && latest.Theme !== payload.Theme) {
+          // 若顶栏弹窗刚切了 Theme，以磁盘最新为准（除非用户在本页切了）。
+          payload.Theme = latest.Theme;
+        }
+      } catch {
+        /* 读最新配置失败时仍继续写当前 payload */
+      }
       await setConfig(payload);
       setSnapshot(structuredClone(payload));
-      // 只同步这两个非行内字段（主题/动效来自本地状态），其余字段保持
-      // 用户此刻的编辑，避免保存返回时把刚敲的值冲掉。
+      // 只同步非行内外观字段，其余字段保持用户此刻的编辑。
       setDraft((prev) =>
         prev
           ? {
@@ -748,7 +748,7 @@ export default function SettingsPage({
               Theme: payload.Theme,
               Appearance: {
                 ...(prev.Appearance ?? {}),
-                MotionMode: payload.Appearance?.MotionMode,
+                ...(payload.Appearance ?? {}),
               },
             }
           : prev,
@@ -2246,7 +2246,7 @@ export default function SettingsPage({
       hotkeyText, hotkeyInvalid, capturing, captureMsg,
       padStatus, padMsg, padBusy, gameDir,
       notifyMsg, notifyBusy, samplingMsg, samplingBusy, manualSampleBusy,
-      logFolderMsg, logFolderBusy, elevated,
+      logFolderMsg, logFolderBusy,
     ],
   );
 

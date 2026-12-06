@@ -870,7 +870,7 @@ export default function BotPage({
   const [railWidth, setRailWidth] = useState(() => {
     try {
       const v = Number(localStorage.getItem(RAIL_WIDTH_KEY));
-      return Number.isFinite(v) && v >= 320 && v <= 540 ? v : 360;
+      return Number.isFinite(v) && v >= 280 && v <= 520 ? v : 360;
     } catch {
       return 360;
     }
@@ -888,7 +888,7 @@ export default function BotPage({
     }
     if (hasLocal) return;
     const v = Number(config.Appearance?.RightPanelWidth ?? 0);
-    if (Number.isFinite(v) && v >= 320 && v <= 540) {
+    if (Number.isFinite(v) && v >= 280 && v <= 520) {
       railWidthRef.current = v;
       setRailWidth(v);
     }
@@ -914,7 +914,7 @@ export default function BotPage({
       const startX = e.clientX;
       const startW = railWidthRef.current;
       const onMove = (ev: PointerEvent) => {
-        const w = Math.min(540, Math.max(320, startW + (startX - ev.clientX)));
+        const w = Math.min(520, Math.max(280, startW + (startX - ev.clientX)));
         railWidthRef.current = w;
         setRailWidth(w);
       };
@@ -1502,7 +1502,7 @@ export default function BotPage({
               ›
             </button>
             </div>
-            <div className="mt-3 flex min-h-0 flex-1 flex-col gap-3">
+            <div className="mt-3 flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pr-0.5">
               {(railTab === "all" || railTab === "preview") && previewBlock}
               {railTab === "all" || railTab === "stats" ? (
                 <div className="shrink-0">

@@ -630,9 +630,14 @@ mod tests {
         // 全黑 100×100 → 黑。
         let black = vec![0u8; 100 * 100 * 4];
         assert!(is_mostly_black(&black, 100, 100));
-        // 下半区一个亮点 → 不黑。
+        // 标题栏区域（y < 25）亮像素被忽略 → 仍判黑。
+        let mut title_only = vec![0u8; 100 * 100 * 4];
+        let ti = (4 * 100 + 4) * 4;
+        title_only[ti] = 200;
+        assert!(is_mostly_black(&title_only, 100, 100));
+        // 下半区采样网格点（x=52, y=49）一个亮点 → 不黑。
         let mut lit = vec![0u8; 100 * 100 * 4];
-        let i = (50 * 100 + 50) * 4;
+        let i = (49 * 100 + 52) * 4;
         lit[i] = 30;
         assert!(!is_mostly_black(&lit, 100, 100));
     }

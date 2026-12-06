@@ -366,14 +366,18 @@ impl Parker {
         self.record_save_error.as_deref()
     }
 
-    /// 只停看门狗，不还原（重启流程里用；C# `StopWatchdogOnly`）。
-    /// 同时置 `parked = false` 并清掉停靠记录，避免后续 `Drop` 对已杀进程或复用句柄调用 `SetWindowPos`。
+    /// 只停看门狗，不还原也不清停靠记录（重启流程里杀进程前用；C# `StopWatchdogOnly`）。
+    /// 若杀进程失败或被取消，后续 `Drop` 仍可凭 `parked == true` 与停靠记录把窗口还原。
     pub fn stop_watchdog_only(&mut self) {
         self.stop_flag
             .store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(h) = self.watchdog.take() {
             let _ = h.join();
         }
+    }
+
+    /// 确认游戏进程已被杀掉后解除停靠状态并清记录，避免后续 `Drop` 对已死/复用句柄调 `SetWindowPos`。
+    pub fn disarm_after_kill(&mut self) {
         self.parked = false;
         clear_park_record(&self.data_dir);
     }

@@ -553,13 +553,31 @@ export default function ToolsPage({
                     <SectionTitle>仓库与下载通道</SectionTitle>
                     <Muted>仓库 idhuanxiang/efootball-bot · 国际服专线（仅支持 Steam 国际服）</Muted>
                     <div className="mt-3 flex flex-wrap items-center gap-2">
-                      <GhostButton onClick={() => void openUrl("https://github.com/idhuanxiang/efootball-bot")}>
+                      <GhostButton
+                        onClick={() =>
+                          void openUrl("https://github.com/idhuanxiang/efootball-bot").catch((err) =>
+                            setFgMsg(`打开链接失败：${friendlyInvokeError(err)}`),
+                          )
+                        }
+                      >
                         打开仓库
                       </GhostButton>
-                      <GhostButton onClick={() => void openUrl("https://github.com/idhuanxiang/efootball-bot/releases")}>
+                      <GhostButton
+                        onClick={() =>
+                          void openUrl("https://github.com/idhuanxiang/efootball-bot/releases").catch((err) =>
+                            setFgMsg(`打开链接失败：${friendlyInvokeError(err)}`),
+                          )
+                        }
+                      >
                         发布页
                       </GhostButton>
-                      <GhostButton onClick={() => void openUrl("https://github.com/idhuanxiang/efootball-bot/issues")}>
+                      <GhostButton
+                        onClick={() =>
+                          void openUrl("https://github.com/idhuanxiang/efootball-bot/issues").catch((err) =>
+                            setFgMsg(`打开链接失败：${friendlyInvokeError(err)}`),
+                          )
+                        }
+                      >
                         提交 Issue
                       </GhostButton>
                       <GhostButton onClick={onGoUpdate}>去更新页</GhostButton>

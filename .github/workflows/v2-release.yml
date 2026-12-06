@@ -50,7 +50,11 @@ jobs:
         run: |
           $tag = '${{ github.ref_name }}'
           if ($tag -like 'v2.*') {
-            $env:EFOOTBALL_APP_VERSION = $tag.TrimStart('v')
+            $appVer = $tag.TrimStart('v')
+            $env:EFOOTBALL_APP_VERSION = $appVer
+            if ($env:GITHUB_ENV) {
+              Add-Content -Path $env:GITHUB_ENV -Value "EFOOTBALL_APP_VERSION=$appVer"
+            }
           }
           cargo build --manifest-path v2/Cargo.toml --release -p efootball-bot
 

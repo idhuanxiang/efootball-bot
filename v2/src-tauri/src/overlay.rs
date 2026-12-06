@@ -183,6 +183,9 @@ fn start_follow(app: AppHandle, win: tauri::WebviewWindow) {
                 let tx = x.max(origin.x);
                 let ty = y.max(origin.y);
                 if tx + ow <= vx || ty + oh <= vy || tx >= vx + vw || ty >= vy + vh {
+                    if win.is_visible().unwrap_or(true) {
+                        let _ = win.hide();
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(600));
                     continue;
                 }

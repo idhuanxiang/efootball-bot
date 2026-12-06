@@ -5,6 +5,7 @@ import {
   botStart,
   checkUpdate,
   friendlyInvokeError,
+  getConfig,
   getDailyStats,
   getLogs,
   getReadiness,
@@ -148,6 +149,11 @@ function levelDotColor(level: string): string {
  * 最近事件）。数据全部接现有数据源（共享 bot_status / 每日统计 /
  * 就绪检查 / 事件流），不写死；满宽布局，不限窄列。
  */
+// A8：新版本横幅只在「启动时自动检查更新」开启且检查到可用更新时出现；
+// 模块级缓存避免每次切回首页都重复发网络请求。
+let homeUpdateChecked = false;
+let cachedHomeUpdate: UpdateInfo | null = null;
+
 export default function HomePage({
   onGoBot,
   onGoUpdate,
@@ -258,15 +264,31 @@ export default function HomePage({
     return () => window.clearInterval(t);
   }, [loadEvents, eventsConnected]);
 
-  // A8：新版本横幅只在检查到可用更新时出现；检查失败静默不展示。
+  // A8：新版本横幅只在检查到可用更新时出现；遵守 Update.CheckOnStartup。
   useEffect(() => {
-    void checkUpdate()
-      .then((r) => {
-        if (r.available) setUpdate(r);
+    if (homeUpdateChecked) {
+      if (cachedHomeUpdate?.available) setUpdate(cachedHomeUpdate);
+      return;
+    }
+    let alive = true;
+    void getConfig()
+      .then((cfg) => {
+        if (cfg.Update?.CheckOnStartup === false) {
+          homeUpdateChecked = true;
+          return;
+        }
+        return checkUpdate().then((r) => {
+          homeUpdateChecked = true;
+          cachedHomeUpdate = r;
+          if (alive && r.available) setUpdate(r);
+        });
       })
       .catch(() => {
         /* 检查失败不展示横幅 */
       });
+    return () => {
+      alive = false;
+    };
   }, []);
 
   // B1：监听更新进度事件（首页横幅的“立即更新”同款）。
@@ -329,7 +351,7 @@ export default function HomePage({
     if (actionBusy) return;
     setActionBusy(true);
     setActionMsg(null);
-    const target = stats?.last_mode ?? "intl";
+    const target = stats?.last_mode || "intl";
     const targetName =
       modules.find((m) => m.id === target)?.display_name ?? "我的联赛";
     try {

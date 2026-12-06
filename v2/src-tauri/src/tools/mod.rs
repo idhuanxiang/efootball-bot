@@ -282,7 +282,9 @@ fn parse_changelog(text: &str) -> Vec<(String, String)> {
                     let t = t.trim_start_matches('v');
                     let ok = !t.is_empty()
                         && t.chars().next().is_some_and(|c| c.is_ascii_digit())
-                        && t.chars().all(|c| c.is_ascii_digit() || c == '.');
+                        && t.contains('.')
+                        && t.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
                     ok.then_some(t.to_string())
                 })
                 .unwrap_or_default();
@@ -306,6 +308,7 @@ fn parse_changelog(text: &str) -> Vec<(String, String)> {
 
 /// 模型目录：配置里 `VisionSidecar.ModelsDir` 优先，否则 exe 旁 models
 ///（与 `worker_loop_windows` 的口径一致）。
+#[cfg(not(target_os = "windows"))]
 fn models_dir(host: &BotHost) -> PathBuf {
     let cfg = host.load_config();
     if !cfg.vision_sidecar.models_dir.trim().is_empty() {
@@ -1439,7 +1442,7 @@ const OCR_INT8_DET_SHA256: &str =
 const OCR_INT8_REC_SHA256: &str =
     "f4c20460c54600b370f223a1284cd9313529cfe43af34fc749eb9556a86e5ac0";
 const OCR_DICT_SHA256: &str = "b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d";
-const YOLO_ONNX_SHA256: &str = "5c9f6662c3daf69ca41d4d2b5726135709d42055d1cfd101068251a24ae43f89";
+const YOLO_ONNX_SHA256: &str = "d33feb5df7880c9412160d042ade0d22ec2aba95f178f587fbe02a1a74a68336";
 const YOLO_CLASSES_SHA256: &str =
     "1b88b2c4b4d39527edcd48d8b85816eaff8db32afe29612d2c3762b8661fa7de";
 #[cfg(target_os = "windows")]
@@ -3072,5 +3075,14 @@ mod tests {
             );
         }
         assert_eq!(json["schedule_summary"], "作息调度未启用");
+    }
+
+    #[test]
+    fn parse_changelog_keeps_prerelease_versions() {
+        let md = "## v2.0.0-alpha.4\n\n新版本内容\n\n## v1.3.0\n\n旧版本内容\n";
+        let sections = parse_changelog(md);
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[0].0, "2.0.0-alpha.4");
+        assert_eq!(sections[1].0, "1.3.0");
     }
 }

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { listen } from "@tauri-apps/api/event";
 import {
   applyUpdate,
@@ -41,6 +42,7 @@ export default function UpdatePage({
   view?: "auto" | "log" | "all";
 }) {
   const [info, setInfo] = useState<UpdateInfo | null>(null);
+  const [appVersion, setAppVersion] = useState("...");
   const [infoError, setInfoError] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
   const [repo, setRepo] = useState("idhuanxiang/efootball-bot");
@@ -65,6 +67,7 @@ export default function UpdatePage({
     key: "CheckOnStartup" | "IncludePrerelease" | "AutoDownloadInstall",
     value: boolean,
   ) => {
+    const prevUpd = upd;
     setUpd((prev) => (prev ? { ...prev, [key]: value } : prev));
     setUpdMsg(null);
     void getConfig()
@@ -74,7 +77,10 @@ export default function UpdatePage({
       .then(() => {
         if (key === "IncludePrerelease") void doCheck();
       })
-      .catch((err) => setUpdMsg(`保存失败：${friendlyInvokeError(err)}`));
+      .catch((err) => {
+        setUpd(prevUpd);
+        setUpdMsg(`保存失败：${friendlyInvokeError(err)}`);
+      });
   };
 
   const doCheck = useCallback(async () => {
@@ -147,17 +153,26 @@ export default function UpdatePage({
   // U1：默认选中当前版本对应的节（有才选，没有回落最新节）；用户手动选过后不再抢。
   useEffect(() => {
     if (!changelog || changelog.versions.length === 0 || version) return;
-    const current = info?.current_version ?? "2.0.0";
+    const current = info?.current_version ?? appVersion;
     const target = changelog.versions.includes(current)
       ? current
       : changelog.versions[0];
     setVersion(target);
-    void loadChangelog(target);
-  }, [changelog, info, version, loadChangelog]);
+    if (target !== changelog.versions[0]) {
+      void loadChangelog(target);
+    }
+  }, [changelog, info, appVersion, version, loadChangelog]);
 
   useEffect(() => {
-    void doCheck();
-    void loadChangelog();
+    void getVersion()
+      .then((v) => setAppVersion(v))
+      .catch(() => setAppVersion("2.0.0"));
+    if (view !== "log") {
+      void doCheck();
+    }
+    if (view !== "auto") {
+      void loadChangelog();
+    }
     void getConfig()
       .then((cfg) => {
         if (cfg.Update?.Repository) setRepo(cfg.Update.Repository);
@@ -170,7 +185,7 @@ export default function UpdatePage({
       .catch(() => {
         /* 仓库名读不到时用默认，不阻塞更新页 */
       });
-  }, [doCheck, loadChangelog]);
+  }, [view, doCheck, loadChangelog]);
 
   const onVersionChange = (v: string) => {
     setVersion(v);
@@ -189,7 +204,7 @@ export default function UpdatePage({
           >
             <div className="text-xs" style={{ color: "var(--text-muted)" }}>当前版本</div>
             <div className="mt-0.5 text-sm font-semibold tabular-nums">
-              {info?.current_version ?? "2.0.0"}
+              {info?.current_version ?? appVersion}
             </div>
           </div>
           <div
@@ -256,7 +271,13 @@ export default function UpdatePage({
             {applying ? "更新中…" : "立即更新"}
           </AccentButton>
           {info?.available && info.source.startsWith("GitHub") && info.download_url ? (
-            <GhostButton onClick={() => void openUrl(info.download_url)}>
+            <GhostButton
+              onClick={() =>
+                void openUrl(info.download_url).catch((err) =>
+                  setApplyMsg(`打开链接失败：${friendlyInvokeError(err)}`),
+                )
+              }
+            >
               打开发布页
             </GhostButton>
           ) : null}
