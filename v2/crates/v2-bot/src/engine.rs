@@ -2360,10 +2360,23 @@ mod tests {
     fn yolo_only_vision() -> Vision {
         static DIR_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = DIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let home = std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_default();
-        let dylib = home.join(".cache/ort-1.31.0-linux-x64/lib/libonnxruntime.so");
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let dylib = match std::env::var_os("ORT_DYLIB_PATH").filter(|v| !v.is_empty()) {
+            Some(v) => std::path::PathBuf::from(v),
+            None => {
+                #[cfg(windows)]
+                {
+                    repo.join("v2/vendor/onnxruntime.dll")
+                }
+                #[cfg(not(windows))]
+                {
+                    let home = std::env::var_os("HOME")
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_default();
+                    home.join(".cache/ort-1.31.0-linux-x64/lib/libonnxruntime.so")
+                }
+            }
+        };
         assert!(
             dylib.exists(),
             "找不到 ORT 动态库：请设置 ORT_DYLIB_PATH 或放到 {dylib:?}"
@@ -2372,7 +2385,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("v2-bot-yolo-only-models-{n}"));
         let yolo_dir = dir.join("yolo");
         std::fs::create_dir_all(&yolo_dir).expect("建临时模型目录");
-        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let model = repo.join("src/EfootballBot/models/yolo/yolo26n.onnx");
         assert!(model.exists(), "仓库 YOLO 模型缺失：{model:?}");
         std::fs::copy(&model, yolo_dir.join("yolo26n.onnx")).expect("复制 YOLO 模型");

@@ -1204,11 +1204,10 @@ mod tests {
     }
 
     fn filetime_set(p: &Path, t: SystemTime) {
-        // 不引新依赖：用 `filetime` 的等价物——直接调 libc utimensat 太重，
-        // 这里用 touch 命令（测试环境有 coreutils）。
-        let secs = t.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
-        let _ = std::process::Command::new("touch")
-            .args(["-d", &format!("@{secs}"), &p.to_string_lossy()])
-            .status();
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(p)
+            .expect("open file for set_modified");
+        f.set_modified(t).expect("set_modified");
     }
 }
