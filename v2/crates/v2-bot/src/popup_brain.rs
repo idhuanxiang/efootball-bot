@@ -351,24 +351,25 @@ impl PopupBrain {
         }
     }
 
-    /// 浅色弹窗的青蓝聚焦按钮（C# `FocusedAccent`）：某枚推进键
-    /// `accent` ≥ 0.35 且其余按钮均 < 0.175。
+    /// 浅色弹窗的青蓝聚焦按钮（C# `FocusedAccent`）：至少 2 枚有效按钮且全员 luma ≥ 120，
+    /// 恰有 1 枚按钮 `accent` ≥ 0.35（可为确认或取消）且其余按钮均 luma ≥ 200 且 `accent` < 0.175。
     #[must_use]
     pub fn accent_focused_button(buttons: &[PopupButton]) -> Option<&PopupButton> {
-        let mut best: Option<&PopupButton> = None;
-        for b in buttons {
-            if !b.is_confirm || b.accent < FOCUSED_ACCENT_SHARE {
-                continue;
-            }
-            if best.is_none_or(|cur: &PopupButton| b.accent > cur.accent) {
-                best = Some(b);
-            }
+        if buttons.len() < 2 || !buttons.iter().all(|b| b.luma >= FOCUSED_BUTTON_LUMA) {
+            return None;
         }
-        let best = best?;
+        let lit: Vec<&PopupButton> = buttons
+            .iter()
+            .filter(|b| b.accent >= FOCUSED_ACCENT_SHARE)
+            .collect();
+        if lit.len() != 1 {
+            return None;
+        }
+        let best = lit[0];
         let others_ok = buttons
             .iter()
             .filter(|b| !std::ptr::eq(*b, best))
-            .all(|b| b.accent < OTHER_ACCENT_SHARE_MAX);
+            .all(|b| b.luma >= 200 && b.accent < OTHER_ACCENT_SHARE_MAX);
         if others_ok {
             Some(best)
         } else {
@@ -523,13 +524,13 @@ impl PopupBrain {
             // C# `PeriodicBackAction`：B 逃生后等 2400ms。
             return BotAction::Back.with_wait(2400);
         }
-        // G14 高光判据（有像素时）：聚焦推进键 → 直接 A；聚焦取消键 →
-        // 向推进键挪一格再 A；浅色弹窗青蓝聚焦 → 直接 A；高光读不出 →
-        // 直接 A（C# `Focused` 回退）。无像素（luma 全 -1）时跳过本段，
-        // 走下面的保守 Wait 节奏。
+        // G14 高光判据（有像素时）：浅色弹窗青蓝聚焦优先于亮度差（防止纯白未选中键 Luma 255 压过青蓝选中键 131）；
+        // 聚焦推进键 → 直接 A；聚焦取消键 → 向推进键挪一格再 A；高光读不出 → 直接 A（C# `Focused` 回退）。
         let has_pixels = buttons.iter().any(|b| b.luma >= 0);
         if has_pixels && has_confirm && has_cancel {
-            if let Some(focused) = Self::focused_button(&buttons) {
+            if let Some(focused) =
+                Self::accent_focused_button(&buttons).or_else(|| Self::focused_button(&buttons))
+            {
                 if focused.is_confirm {
                     self.reset_multi();
                     return BotAction::Confirm.with_wait(2000);
@@ -549,10 +550,6 @@ impl PopupBrain {
                         BotAction::DpadDown.with_wait(250)
                     };
                 }
-            } else if let Some(accent) = Self::accent_focused_button(&buttons) {
-                let _ = accent;
-                self.reset_multi();
-                return BotAction::Confirm.with_wait(2000);
             } else {
                 // 高光读不出：C# 回退直接 A（不重置 multi_streak，若未关闭则由逃生计时接管）。
                 return BotAction::Confirm.with_wait(2000);

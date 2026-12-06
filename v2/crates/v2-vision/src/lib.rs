@@ -229,20 +229,21 @@ impl Frame {
         }
     }
 
-    /// 采样判断是否基本全黑（每 64 个像素取 1，阈值与 vision-svc
-    /// `capture::mostly_black` / C# `BotEngine.IsMostlyBlack` 同口径）。
+    /// 采样判断是否基本全黑（质数步长 97，≥99% 像素 b,g,r < 8；与 C# `BotEngine.IsMostlyBlack` 同口径）。
     #[must_use]
     pub fn mostly_black(&self) -> bool {
-        let step = 4 * 64;
-        let mut sum: u64 = 0;
-        let mut n: u64 = 0;
+        let step = 4 * 97;
+        let mut dark: u64 = 0;
+        let mut total: u64 = 0;
         let mut i = 0usize;
         while i + 3 < self.bgra.len() {
-            sum += self.bgra[i] as u64 + self.bgra[i + 1] as u64 + self.bgra[i + 2] as u64;
-            n += 1;
+            if self.bgra[i] < 8 && self.bgra[i + 1] < 8 && self.bgra[i + 2] < 8 {
+                dark += 1;
+            }
+            total += 1;
             i += step;
         }
-        n == 0 || sum / (n * 3) < 8
+        total == 0 || dark * 100 >= total * 99
     }
 }
 

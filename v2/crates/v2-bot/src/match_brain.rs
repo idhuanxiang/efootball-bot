@@ -1052,8 +1052,8 @@ impl MatchBrain {
         if in_match && has_live_match_hud(obs) {
             return BotAction::IdleTap;
         }
-        // 多按钮弹窗不盲快跳：交给 PopupBrain。
-        if popup_button_count(obs, self.min_score) >= 2 {
+        // 多按钮弹窗优先交给 PopupBrain；若 PopupBrain 未接管且连续停滞超 2 轮，回退挪格/确认避免死锁。
+        if popup_button_count(obs, self.min_score) >= 2 && streak < CONFIRM_REPOSITION_ROUNDS {
             return BotAction::Nothing;
         }
         // 别的模块页被误判成「确认弹窗」：周活动卡片页/锦标赛页底栏印「继续」，
@@ -1557,14 +1557,13 @@ fn popup_button_count(obs: &Observation, min_score: f32) -> usize {
     n
 }
 
-/// 是否含取消类按钮词（取消 / 关闭 / 稍后 / 离开 / 退出 / 返回）。
+/// 是否含取消类按钮词（取消 / 关闭 / 稍后 / 离开 / 退出；不含底栏「返回」以对齐 C#）。
 fn has_cancel_words(obs: &Observation) -> bool {
     contains(obs, "取消")
         || contains(obs, "关闭")
         || contains(obs, "稍后")
         || contains(obs, "离开")
         || contains(obs, "退出")
-        || contains(obs, "返回")
 }
 
 /// 记分牌时钟词（独立短词，如 0:57 / 45:00 / 38：28）。

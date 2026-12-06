@@ -66,6 +66,44 @@ pub fn grouped_lines(words: &[Word]) -> Vec<Vec<&Word>> {
     lines.into_iter().map(|(ws, _)| ws).collect()
 }
 
+/// 同行按水平间距合并碎片词（`<= 2.5 * avg_char_width`；C# `OcrRecognizer.SplitByHorizontalGap` 同口径）。
+#[must_use]
+pub fn merge_line_words(words: &[Word]) -> Vec<Word> {
+    let mut out = Vec::new();
+    for line in grouped_lines(words) {
+        let mut cur: Option<Word> = None;
+        for w in line {
+            match cur.take() {
+                None => cur = Some(w.clone()),
+                Some(mut prev) => {
+                    let chars = prev.text.chars().count().max(1) as f32;
+                    let char_w = (prev.w / chars).max(0.008);
+                    let gap = w.x - (prev.x + prev.w);
+                    if gap <= char_w * 2.5 {
+                        let right = (prev.x + prev.w).max(w.x + w.w);
+                        let top = prev.y.min(w.y);
+                        let bottom = (prev.y + prev.h).max(w.y + w.h);
+                        prev.text.push_str(&w.text);
+                        prev.x = prev.x.min(w.x);
+                        prev.y = top;
+                        prev.w = (right - prev.x).max(0.0);
+                        prev.h = (bottom - top).max(0.0);
+                        prev.score = prev.score.min(w.score);
+                        cur = Some(prev);
+                    } else {
+                        out.push(prev);
+                        cur = Some(w.clone());
+                    }
+                }
+            }
+        }
+        if let Some(last) = cur {
+            out.push(last);
+        }
+    }
+    out
+}
+
 /// 一帧的感知结果。
 #[derive(Debug, Clone, Default)]
 pub struct Observation {
@@ -153,6 +191,12 @@ impl Observation {
     #[must_use]
     pub fn word_count(&self) -> usize {
         self.words.len()
+    }
+
+    /// 同行水平近邻合并词（C# `OcrResult.MergedWords` 同口径）。
+    #[must_use]
+    pub fn merged_words(&self) -> Vec<Word> {
+        merge_line_words(&self.words)
     }
 
     /// 是否检出指定 YOLO 类别（`class_id` 见 `v2_vision::YOLO_CLASSES` 顺序）。

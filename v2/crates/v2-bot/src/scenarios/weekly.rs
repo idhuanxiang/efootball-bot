@@ -116,9 +116,11 @@ pub fn is_activity_completed(obs: &Observation) -> bool {
     if obs.contains_joined("活动已完成") || obs.contains_joined("收件箱领取奖励") {
         return true;
     }
+    let merged = obs.merged_words();
     let hits = obs
         .words
         .iter()
+        .chain(merged.iter())
         .filter(|w| cx(w) > 0.35 && cy(w) > 0.50 && norm(&w.text) == "100GP")
         .count();
     hits >= 2
@@ -637,7 +639,8 @@ impl WeeklyScenario {
         obs: &Observation,
         now: Instant,
     ) {
-        let pressing_a = action.is_confirm();
+        let pressing_a = action.is_confirm()
+            || (ml == MenuScreen::HasConfirm && matches!(action, BotAction::Nothing));
         let confirm_page = matches!(ml, MenuScreen::FullTime | MenuScreen::HasConfirm);
         let sig = crate::match_brain::visual_signature(obs);
         if !confirm_page
@@ -926,7 +929,10 @@ impl WeeklyScenario {
         cfg: &AppConfig,
     ) -> Option<BotAction> {
         let wk_handled: Option<BotAction> = match wk {
-            WkScreen::EventsList => Some(self.enter_next_event(cfg)),
+            WkScreen::EventsList => {
+                self.challenge_tried.clear();
+                Some(self.enter_next_event(cfg))
+            }
             WkScreen::EventIntro => {
                 if self.hub_step > 0 && is_tournament_page(obs) {
                     return Some(BotAction::Back);
@@ -1192,8 +1198,9 @@ impl WeeklyScenario {
             self.seq.push(BotAction::Confirm);
             return self.seq.next();
         }
-        // 有项读不出：保守等待，不盲按。
-        if settings.level.is_none()
+        // 有项读不出：保守等待，不盲按（挑战赛设置页没有「赛事等级」行，仅在页面含该词时才强检）。
+        let has_level_row = obs.contains_joined("赛事等级");
+        if (has_level_row && settings.level.is_none())
             || settings.auto_control.is_none()
             || settings.flexible_auto_control.is_none()
         {
@@ -1295,7 +1302,17 @@ impl WeeklyScenario {
 
     /// ChallengeList 阶段：逐卡进卡（锁/勾探针未移植，按卡号顺序进卡）。
     fn handle_challenge_list(&mut self, wk: WkScreen, obs: &Observation) -> Option<BotAction> {
-        if matches!(wk, WkScreen::EventHome | WkScreen::EventSettings) {
+        if matches!(
+            wk,
+            WkScreen::EventHome
+                | WkScreen::EventSettings
+                | WkScreen::EntryPopup
+                | WkScreen::TeamEffortHome
+                | WkScreen::EventIntro
+                | WkScreen::RegionSelect
+                | WkScreen::TeamSelect
+                | WkScreen::PlayerCardRestrictPopup
+        ) {
             if let Some(index) = self.challenge_pending.take() {
                 self.challenge_tried.insert(index);
             }
@@ -1311,6 +1328,15 @@ impl WeeklyScenario {
             WkScreen::EventSettings => {
                 self.set_phase(WkPhase::Settings);
                 return Some(BotAction::Wait(800));
+            }
+            WkScreen::EntryPopup
+            | WkScreen::TeamEffortHome
+            | WkScreen::EventIntro
+            | WkScreen::RegionSelect
+            | WkScreen::TeamSelect
+            | WkScreen::PlayerCardRestrictPopup => {
+                self.set_phase(WkPhase::Flow);
+                return None;
             }
             WkScreen::EventsList => {
                 self.challenge_pending = None;
@@ -1403,6 +1429,8 @@ impl WeeklyScenario {
             _ => {
                 self.attempts += 1;
                 if self.attempts > 3 {
+                    self.challenge_tried.clear();
+                    self.challenge_attempts = 0;
                     self.set_phase(WkPhase::Flow);
                     return Some(BotAction::Wait(600));
                 }

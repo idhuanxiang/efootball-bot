@@ -96,8 +96,8 @@ const DIB_RGB_COLORS: u32 = 0;
 const BI_RGB: u32 = 0;
 /// 抓帧最小间隔（与 C# `GdiWindowCapture` 的 33ms 一致）。
 const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(33);
-/// 高超过此值时等比降采样（与 C# `WindowCapture.CapSize` 的 720 一致）。
-const MAX_UNSCALED_HEIGHT: i32 = 720;
+/// 高超过此值时等比降采样（与 C# `WindowCapture.MaxUnscaledHeight` 的 780 一致，保留 1282×759 窗口帧不缩放）。
+const MAX_UNSCALED_HEIGHT: i32 = 780;
 
 type Hwnd = isize;
 type Hdc = isize;

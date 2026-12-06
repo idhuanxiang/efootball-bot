@@ -205,24 +205,24 @@ pub fn has_ocr_ok_button(obs: &Observation) -> bool {
 }
 
 /// 左上比分板时钟词（`HasScoreboard` 的 OCR 部分）：左上区
-///（`cx < 0.45`，`cy < 0.25`）含冒号的数字词，如 `38:28`。
+///（`cx < 0.45`，`cy < 0.25`）含冒号/全角冒号/分号的数字对，支持嵌入式如 `RMA 38:28 BAR`。
 #[must_use]
 pub fn has_scoreboard_clock(obs: &Observation) -> bool {
     obs.words.iter().any(|w| {
         if cx(w) >= 0.45 || cy(w) >= 0.25 {
             return false;
         }
-        let t = norm(&w.text);
-        let mut parts = t.split(':');
-        match (parts.next(), parts.next(), parts.next()) {
-            (Some(a), Some(b), None) => {
-                !a.is_empty()
-                    && !b.is_empty()
-                    && a.chars().all(|c| c.is_ascii_digit())
-                    && b.chars().all(|c| c.is_ascii_digit())
+        let chars: Vec<char> = w.text.chars().collect();
+        for (i, &ch) in chars.iter().enumerate() {
+            if matches!(ch, ':' | '：' | ';') {
+                let left_digit = i > 0 && chars[i - 1].is_ascii_digit();
+                let right_digit = i + 1 < chars.len() && chars[i + 1].is_ascii_digit();
+                if left_digit && right_digit {
+                    return true;
+                }
             }
-            _ => false,
         }
+        false
     })
 }
 
@@ -432,8 +432,18 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
     {
         return MenuScreen::PurchaseDialog;
     }
-    // 主菜单：YOLO main_menu。
-    if count_detect(obs, 4) >= 1 {
+    // 主菜单：YOLO main_menu（先排除抽卡/公告/未登录/活动地图/启动图/设置弹窗误检）。
+    let non_main_menu_guard = obs.contains_any(&[
+        "特殊球员名单",
+        "组合包",
+        "公告",
+        "收件箱",
+        "登录奖励",
+        "重新连接",
+        "画面模式",
+        "分辨率",
+    ]);
+    if !non_main_menu_guard && count_detect(obs, 4) >= 1 {
         return MenuScreen::MainMenu;
     }
     // 物品列表：item_row ≥ 2 + btn_back ≥ 1。
@@ -493,21 +503,24 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
     {
         return MenuScreen::PointsPage;
     }
-    // 我的联赛说明页。
-    if obs.contains_joined("联赛介绍") {
+    // 我的联赛说明页（亮色整页 + 至少 5 词，对齐 C# IsMostlyLightPage 守卫）。
+    if obs.contains_joined("联赛介绍")
+        && (!obs.probes.has_pixels || obs.probes.mostly_light_page)
+        && obs.word_count() >= 5
+    {
         return MenuScreen::LeagueInfoPage;
     }
-    // 比赛页磁贴行：顶部含「比赛」的标题行 + 磁贴词，且无「前往比赛」。
+    // 比赛页磁贴行：顶部含「比赛」的标题行 + 磁贴词，且无「前往比赛」且非球场绿地。
     let hub_title = obs
         .words
         .iter()
         .any(|w| cy(w) < 0.25 && word_contains(w, "比赛"));
-    let hub_tile = obs.contains_any(&["锦标赛", "自定义", "活动", "我的联赛", "友谊", "联赛"]);
-    if hub_title && hub_tile && !obs.contains_joined("前往比赛") {
+    let hub_tile = obs.contains_any(&["锦标赛", "自定义", "初出茅庐", "活动", "我的联赛", "友谊", "联赛"]);
+    if !obs.probes.pitch_like && hub_title && hub_tile && !obs.contains_joined("前往比赛") {
         return MenuScreen::MatchHub;
     }
     // 联赛主页。
-    if obs.contains_joined("前往比赛") || obs.contains_joined("下个赛季") {
+    if !obs.probes.pitch_like && (obs.contains_joined("前往比赛") || obs.contains_joined("下个赛季")) {
         return MenuScreen::LeaguePage;
     }
     // 兜底：有返回键且不是其它模块页 → 联赛类页面。

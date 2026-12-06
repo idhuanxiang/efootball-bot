@@ -12,10 +12,10 @@
 use crate::Observation;
 
 /// 磁贴标题（大字印在卡片下半部；描述句不是整词，不参与）。
-pub const HUB_TITLES: &[&str] = &["锦标赛", "活动", "我的联赛"];
+pub const HUB_TITLES: &[&str] = &["锦标赛", "活动", "初出茅庐", "我的联赛"];
 
 /// 比赛页国际服板块从左到右的标准物理顺序（目标卡被滚出视野时用于估算跨屏位移）。
-pub const CANONICAL_ORDER: &[&str] = &["锦标赛", "活动", "eFootball联赛", "我的联赛"];
+pub const CANONICAL_ORDER: &[&str] = &["锦标赛", "活动", "eFootball联赛", "初出茅庐", "我的联赛"];
 
 /// 磁贴行三格的横向区间（与 [`crate::probes::HUB_SLOTS`] 同值）。
 pub const HUB_SLOT_RANGES: [(f32, f32); 3] = [(0.050, 0.340), (0.355, 0.645), (0.650, 0.950)];
@@ -48,6 +48,9 @@ fn word_cy(w: &crate::Word) -> f32 {
 /// 一直停在“找不到入口”。这里按标题级关键词归并，但先用长度把描述句
 /// 挡在外面——标题都很短，长句里出现「我的…联」不算。
 fn normalize_title(norm: &str) -> Option<String> {
+    if norm.contains("自定义") {
+        return None;
+    }
     if HUB_TITLES.contains(&norm) {
         return Some(norm.to_string());
     }
@@ -57,6 +60,9 @@ fn normalize_title(norm: &str) -> Option<String> {
     }
     if norm.chars().count() > 8 {
         return None;
+    }
+    if norm.contains("初出") && (norm.contains('茅') || norm.contains('庐')) {
+        return Some("初出茅庐".to_string());
     }
     if norm.contains("我的") && (norm.contains('联') || norm.contains('赛')) {
         return Some("我的联赛".to_string());
@@ -261,11 +267,23 @@ mod tests {
         assert_eq!(plan2.delta, 0);
         // 焦点判不出 → 交回退扫描。
         assert_eq!(plan_one_shot_move(&o, None, "我的联赛", ""), None);
-        // 目标被滚出视野：按标准物理顺序估算（焦点“活动”第 2 位 → “我的联赛”第 4 位，+2）。
+        // 目标被滚出视野：按标准物理顺序估算（焦点“活动”第 2 位 → “我的联赛”第 5 位，+3）。
         let partial = obs(vec![w("活动", 0.50, 0.60)]);
         let plan3 = plan_one_shot_move(&partial, Some(1), "我的联赛", "").unwrap();
-        assert_eq!(plan3.delta, 2);
+        assert_eq!(plan3.delta, 3);
         assert!(!plan3.target_visible);
+
+        // 新版布局：eFootball™联赛 | 初出茅庐 | 我的联赛（右格下方自定义锦标赛不误判为锦标赛）。
+        let new_hub = obs(vec![
+            w("eFootball™联赛", 0.20, 0.72),
+            w("初出茅庐", 0.50, 0.72),
+            w("我的联赛", 0.80, 0.42),
+            w("自定义锦标赛", 0.80, 0.78),
+        ]);
+        let plan4 = plan_one_shot_move(&new_hub, Some(0), "我的联赛", "").unwrap();
+        assert!(plan4.target_visible);
+        assert_eq!(plan4.delta, 2);
+        assert_eq!(plan4.focused_title, "eFootball联赛");
     }
 
     #[test]

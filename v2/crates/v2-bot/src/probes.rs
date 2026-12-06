@@ -452,19 +452,19 @@ pub fn skip_banner_has_check(frame: &Frame, words: &[Word]) -> bool {
     {
         return true;
     }
-    for w in words {
-        let t: String = w.text.chars().filter(|c| !c.is_whitespace()).collect();
+    let check_word = |w: &Word| -> bool {
+        let t = crate::ocr_norm::normalize_text(&w.text);
         if !t.contains("跳过比赛") {
-            continue;
+            return false;
         }
         let x0 = (w.x + w.w).clamp(0.0, 1.0);
         let x1 = (w.x + w.w + 0.16).clamp(0.0, 1.0);
         let y0 = (w.y - 0.04).clamp(0.0, 1.0);
         let y1 = (w.y + w.h + 0.06).clamp(0.0, 1.0);
         if x1 - x0 < 0.03 || y1 - y0 < 0.03 {
-            continue;
+            return false;
         }
-        if to_reference(
+        to_reference(
             count_green(
                 frame,
                 f64::from(x0),
@@ -475,7 +475,15 @@ pub fn skip_banner_has_check(frame: &Frame, words: &[Word]) -> bool {
             frame.w,
             frame.h,
         ) >= 15
-        {
+    };
+    for w in words {
+        if check_word(w) {
+            return true;
+        }
+    }
+    let merged = crate::perception::merge_line_words(words);
+    for w in &merged {
+        if check_word(w) {
             return true;
         }
     }

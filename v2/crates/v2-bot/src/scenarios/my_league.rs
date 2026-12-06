@@ -36,7 +36,7 @@ use crate::home_guide::ReturnToHomeGuide;
 use crate::post_match::PostMatchActivityController;
 use crate::scenarios::ai_ladder::{classify_ai_ladder, AlScreen};
 use crate::scenarios::{
-    classify_menu, cy, detect_difficulty_options, find_tile_offset, has_ok_button, word_contains,
+    classify_menu, cy, detect_difficulty_options, has_ok_button, norm, word_contains,
     MenuScreen, Seq, DIFFICULTIES,
 };
 use crate::swap_controller::SwapController;
@@ -119,27 +119,32 @@ pub fn is_owned(obs: &Observation, target: &MlItemTarget) -> bool {
     match target.kind {
         MlItemKind::ExpBoost => {
             let want = exp_digit(&target.level).unwrap_or(2);
+            let has_multiplier = |s: &str| -> bool {
+                let n = norm(s).to_ascii_lowercase();
+                let chars: Vec<char> = n.chars().collect();
+                for i in 0usize..chars.len() {
+                    if let Some(d) = chars[i].to_digit(10).map(|v| v as i32) {
+                        if d >= want {
+                            let prev = i.checked_sub(1).and_then(|j| chars.get(j)).copied();
+                            let next = chars.get(i + 1).copied();
+                            if matches!(prev, Some('x' | '×'))
+                                || matches!(next, Some('x' | '×' | '倍'))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                false
+            };
             obs.words.iter().any(|w| {
                 if !word_contains(w, "经验值") {
                     return false;
                 }
-                // 同词内的数字位，或同行邻近词里的 `Nx`。
-                let in_word = w
-                    .text
-                    .chars()
-                    .filter(|c| c.is_ascii_digit())
-                    .filter_map(|c| c.to_digit(10).map(|d| d as i32))
-                    .any(|d| d >= want);
-                let near = obs.words.iter().any(|w2| {
-                    (cy(w2) - cy(w)).abs() < 0.05
-                        && w2
-                            .text
-                            .chars()
-                            .filter(|c| c.is_ascii_digit())
-                            .filter_map(|c| c.to_digit(10).map(|d| d as i32))
-                            .any(|d| d >= want)
-                });
-                in_word || near
+                has_multiplier(&w.text)
+                    || obs.words.iter().any(|w2| {
+                        (cy(w2) - cy(w)).abs() < 0.05 && has_multiplier(&w2.text)
+                    })
             })
         }
         MlItemKind::CoachBoost => obs.contains_joined("教练"),
@@ -977,6 +982,11 @@ impl MyLeagueScenario {
         cfg: &AppConfig,
     ) -> Option<BotAction> {
         if self.swap_test_only && self.swap_seen && !self.swap_active {
+            self.stop_requested = true;
+            if self.stop_reason.is_none() {
+                self.stop_reason =
+                    Some("满级换人路径自检已中断，停止挂机（仅验证路径）".to_string());
+            }
             return Some(BotAction::Nothing);
         }
         if self.swap_active {
@@ -1061,30 +1071,50 @@ impl MyLeagueScenario {
         if self.hub_scan_moves == 0 && self.streak == 0 {
             return Some(BotAction::Wait(500));
         }
-        // 一次定位：OCR 读出「我的联赛」槽位 → 饱和左移后右移进卡。
-        let tiles = [
-            "锦标赛",
-            "我的联赛",
-            "活动",
-            "eFootball联赛",
-            "友谊赛",
-        ];
-        if let Some(slot) = find_tile_offset(obs, "我的联赛", &tiles) {
-            self.seq.push_n(BotAction::DpadLeft, 6);
-            self.seq.push_n(BotAction::DpadRight, slot);
-            self.seq.push(BotAction::Confirm);
+        // 一次到位：结合像素焦点格位与可见磁贴（含「初出茅庐」/排除「自定义锦标赛」）。
+        // 目标未入屏时仅滚屏不盲按 A，下一帧确认入屏后再一次到位进入。
+        if self.hub_scan_moves == 0 {
+            if let Some(plan) =
+                crate::hub_tiles::plan_one_shot_move(obs, obs.focused_hub_slot, "我的联赛", "")
+            {
+                if plan.target_visible {
+                    if plan.delta > 0 {
+                        self.seq.push_n(BotAction::DpadRight, plan.delta as usize);
+                    } else if plan.delta < 0 {
+                        self.seq.push_n(BotAction::DpadLeft, (-plan.delta) as usize);
+                    }
+                    self.seq.push(BotAction::Confirm);
+                    self.hub_scan_moves = 0;
+                    self.entered_from_hub = true;
+                    self.entry_verify_rounds = 0;
+                    self.entry_loading_rounds = 0;
+                    self.entry_dialog_advances = 0;
+                    return self.seq.next();
+                } else if plan.delta != 0 {
+                    if plan.delta > 0 {
+                        self.seq.push_n(BotAction::DpadRight, plan.delta as usize);
+                    } else {
+                        self.seq.push_n(BotAction::DpadLeft, (-plan.delta) as usize);
+                    }
+                    self.hub_scan_moves = 1;
+                    return self.seq.next();
+                }
+            }
+        }
+        // 焦点已确认在「我的联赛」格位上：直接按 A 进卡。
+        if matches!(
+            crate::hub_tiles::is_focused_on_target(obs, obs.focused_hub_slot, "我的联赛"),
+            Some(true)
+        ) {
             self.hub_scan_moves = 0;
             self.entered_from_hub = true;
             self.entry_verify_rounds = 0;
             self.entry_loading_rounds = 0;
             self.entry_dialog_advances = 0;
-            return self.seq.next();
+            return Some(BotAction::Confirm);
         }
-        // 槽位读不出：逐格右移找卡（不盲按 A，焦点读不出就绝不进卡）。
+        // 槽位读不出：逐格右移找卡（不盲左×6，也不盲按 A）。
         if self.hub_scan_moves < MAX_HUB_SCAN_STEPS {
-            if self.hub_scan_moves == 0 {
-                self.seq.push_n(BotAction::DpadLeft, 6);
-            }
             self.seq.push(BotAction::DpadRight);
             self.hub_scan_moves += 1;
             return self.seq.next();

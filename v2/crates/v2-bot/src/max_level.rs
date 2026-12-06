@@ -312,14 +312,6 @@ pub fn parse_level_pair(text: &str) -> Option<(u32, u32)> {
             }
             Some((cur, max))
         }
-        2 => {
-            // 单数×自身兜底：如 "26" 可能是 26/26 的斜杠丢失。
-            let v: u32 = digits.parse().ok()?;
-            if v == 0 || v > 99 {
-                return None;
-            }
-            Some((v, v))
-        }
         _ => None,
     }
 }
@@ -686,7 +678,7 @@ mod tests {
     fn parse_level_pair_forms() {
         assert_eq!(parse_level_pair("23/26"), Some((23, 26)));
         assert_eq!(parse_level_pair("2326"), Some((23, 26)));
-        assert_eq!(parse_level_pair("26"), Some((26, 26)));
+        assert_eq!(parse_level_pair("26"), None); // 独立两位数字不再误判成满级 26/26
         assert_eq!(parse_level_pair("23 / 26"), Some((23, 26)));
         assert_eq!(parse_level_pair("O/26"), None); // O→0，cur=0 非法
         assert_eq!(parse_level_pair("27/26"), None); // cur > max

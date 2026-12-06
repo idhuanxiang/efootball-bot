@@ -89,7 +89,8 @@ pub fn classify_ai_ladder(obs: &Observation) -> AlScreen {
 /// 对应 C# `AiLadderBrain.ParseDivision`（手写解析，无正则依赖）。
 #[must_use]
 pub fn parse_division(obs: &Observation) -> Option<i32> {
-    for w in &obs.words {
+    let merged = obs.merged_words();
+    for w in obs.words.iter().chain(merged.iter()) {
         if cy(w) >= 0.22 || cx(w) >= 0.45 {
             continue;
         }
@@ -114,13 +115,15 @@ pub fn parse_division(obs: &Observation) -> Option<i32> {
 /// 多个候选取最长的（防 `1869` 被读成 `869`）；读不到返回 `None`。
 #[must_use]
 pub fn parse_home_rating(obs: &Observation) -> Option<i32> {
+    let merged = obs.merged_words();
     let label = obs
         .words
         .iter()
+        .chain(merged.iter())
         .find(|w| word_contains(w, "当前实力评分"))?;
     let (lx, ly) = (cx(label), cy(label));
     let mut best: Option<String> = None;
-    for w in &obs.words {
+    for w in obs.words.iter().chain(merged.iter()) {
         let dx = (cx(w) - lx).abs();
         let dy = cy(w) - ly;
         if dx >= 0.08 || dy < 0.02 || dy > 0.12 {

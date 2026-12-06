@@ -1831,12 +1831,20 @@ impl BotEngine {
             None => true,
             Some(t) => t.elapsed().as_millis() >= detect_interval,
         };
-        let detects = if detect_due {
-            match vision.detect(
-                &frame.as_bgra(),
-                YOLO_DEFAULT_SCORE_THRESH,
-                YOLO_DEFAULT_IOU_THRESH,
-            ) {
+        let detects = if !self.cfg.yolo.enabled {
+            Vec::new()
+        } else if detect_due {
+            let score_thresh = if self.cfg.yolo.score_threshold > 0.0 {
+                self.cfg.yolo.score_threshold as f32
+            } else {
+                YOLO_DEFAULT_SCORE_THRESH
+            };
+            let iou_thresh = if self.cfg.yolo.nms_iou > 0.0 {
+                self.cfg.yolo.nms_iou as f32
+            } else {
+                YOLO_DEFAULT_IOU_THRESH
+            };
+            match vision.detect(&frame.as_bgra(), score_thresh, iou_thresh) {
                 Ok(detects) => {
                     self.last_detect_at = Some(Instant::now());
                     detects
