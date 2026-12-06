@@ -81,6 +81,40 @@ jobs:
             Write-Host "Staged NSIS installer: $($_.Name)"
           }
 
+      - name: Setup .NET 10 (for delta PatchGen)
+        if: startsWith(github.ref, 'refs/tags/v2.')
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build delta patch from previous v2 release
+        if: startsWith(github.ref, 'refs/tags/v2.')
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = '${{ github.ref_name }}'
+          $cur = $tag.TrimStart('v')
+          $prevTag = $null
+          try {
+            $rels = gh release list --limit 30 --json tagName | ConvertFrom-Json
+            $prevTag = ($rels | Where-Object { $_.tagName -ne $tag -and $_.tagName -like 'v2.*' } | Select-Object -First 1).tagName
+          } catch { Write-Host "list v2 releases failed: $_" }
+          if (-not $prevTag) { Write-Host '没有上一个 v2 Release，跳过差量补丁'; exit 0 }
+          $prev = $prevTag.TrimStart('v')
+          Write-Host "v2 delta: prev=$prev cur=$cur"
+          New-Item -ItemType Directory -Force prev-v2 | Out-Null
+          gh release download $prevTag --pattern "EfootballBot-$prev.exe" --dir prev-v2 --clobber
+          if (-not (Test-Path "prev-v2/EfootballBot-$prev.exe")) {
+            Write-Host "上一版 $prevTag 未找到 EfootballBot-$prev.exe，跳过差量补丁"
+            exit 0
+          }
+          $patchName = "patch-$prev-to-$cur.bin"
+          dotnet run --project tools/PatchGen -c Release -- "prev-v2/EfootballBot-$prev.exe" "release-v2/EfootballBot-$cur.exe" "release-v2/$patchName"
+          Write-Host "v2 delta patch built: release-v2/$patchName"
+
       - name: Publish v2 channel to Cloudflare R2
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -127,6 +161,10 @@ jobs:
           }
 
           Push-Object $exe $fileKey 'application/octet-stream' 'public, max-age=31536000, immutable' $sha
+          foreach ($p in (Get-ChildItem 'release-v2/patch-*.bin' -ErrorAction SilentlyContinue)) {
+            $patchSha = (Get-FileHash -Algorithm SHA256 $p.FullName).Hash.ToLower()
+            Push-Object $p.FullName "v2/patches/$($p.Name)" 'application/octet-stream' 'public, max-age=31536000, immutable' $patchSha
+          }
           $manifest = @{ version = $ver; file = $fileKey; sha256 = $sha; size = $size } | ConvertTo-Json -Compress
           Set-Content -Path latest-pre.json -Value $manifest -Encoding ascii
           Push-Object 'latest-pre.json' 'v2/latest-pre.json' 'application/json' 'no-cache' ''
@@ -151,6 +189,19 @@ jobs:
             foreach ($o in $toDelete) {
               aws s3 rm "$bucket/$($o.Key)" --endpoint-url $env:R2_ENDPOINT | Out-Null
               Write-Host "R2 v2 pruned old: $($o.Key)"
+            }
+            $patchObjs = @()
+            foreach ($line in (aws s3 ls "$bucket/v2/patches/" --endpoint-url $env:R2_ENDPOINT)) {
+              if ($line -match '^\s*(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})\s+\d+\s+(patch-[^/]+\.bin)$') {
+                $patchObjs += [pscustomobject]@{
+                  When = [datetime]::ParseExact("$($Matches[1]) $($Matches[2])", 'yyyy-MM-dd HH:mm:ss', $null)
+                  Key  = "v2/patches/$($Matches[3])"
+                }
+              }
+            }
+            foreach ($old in ($patchObjs | Sort-Object When -Descending | Select-Object -Skip 5)) {
+              aws s3 rm "$bucket/$($old.Key)" --endpoint-url $env:R2_ENDPOINT | Out-Null
+              Write-Host "R2 v2 pruned patch: $($old.Key)"
             }
           } catch {
             Write-Host "R2 v2 prune warning: $_"
