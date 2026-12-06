@@ -1933,6 +1933,8 @@ fn ensure_ort_dll(app: &AppHandle) -> Result<String, String> {
     };
     if exe.join("onnxruntime.dll").is_file()
         || exe.join("resources").join("onnxruntime.dll").is_file()
+        || crate::embedded_assets::extracted_dir()
+            .is_some_and(|d| d.join("onnxruntime.dll").is_file())
     {
         return Ok("ORT 动态库已就位（onnxruntime.dll）".to_string());
     }

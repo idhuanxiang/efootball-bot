@@ -1,7 +1,9 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   friendlyInvokeError,
   previewDwmDetach,
+  previewDwmSetVisible,
   previewDwmStatus,
   previewDwmSync,
   previewFrameIfNew,
@@ -138,66 +140,181 @@ export const PreviewPanel = memo(function PreviewPanel({
     };
   }, [fetchFrame, effectiveInterval, useDwm]);
 
-  // ---- DWM 摆位同步：位置/尺寸变了才发 IPC；每秒自检一次源窗口是否还有表面 ----
+  // ---- DWM 摆位同步：事件驱动（拖动/调宽/滚动/缩放）+ 帧合流 + 每秒健康自检 ----
   useEffect(() => {
     if (mode !== "dwm" || dwmState === "fail") return;
     let cancelled = false;
-    let timer = 0;
+    let raf = 0;
     let lastKey = "";
-    let lastCheck = 0;
+    let hiddenByClip = false;
+    let dragging = false;
+    let syncing = false;
+    let pendingSync = false;
 
-    const tick = async () => {
-      if (cancelled) return;
-      const el = boxRef.current;
-      if (el) {
+    const findScrollClip = (el: HTMLElement): DOMRect | null => {
+      let cur = el.parentElement;
+      while (cur && cur !== document.body) {
+        const st = getComputedStyle(cur);
+        if (/(auto|scroll|hidden|clip)/.test(st.overflowY) || /(auto|scroll|hidden|clip)/.test(st.overflowX)) {
+          return cur.getBoundingClientRect();
+        }
+        cur = cur.parentElement;
+      }
+      return null;
+    };
+
+    const hideTemp = () => {
+      if (hiddenByClip) return;
+      hiddenByClip = true;
+      lastKey = "";
+      void previewDwmSetVisible(false).catch(() => {});
+    };
+
+    const syncNow = async () => {
+      if (cancelled || dragging) return;
+      if (syncing) {
+        pendingSync = true;
+        return;
+      }
+      syncing = true;
+      try {
+        const el = boxRef.current;
+        if (!el) return;
         const r = el.getBoundingClientRect();
-        if (r.width >= 8 && r.height >= 8) {
-          const dpr = window.devicePixelRatio || 1;
-          // 12px 圆角 + DWM 硬边矩形：内缩 2px 让四角落在背景色上（与 C# 同口径）。
-          const inset = 2;
-          const x = Math.round(r.left * dpr) + inset;
-          const y = Math.round(r.top * dpr) + inset;
-          const w = Math.round(r.width * dpr) - inset * 2;
-          const h = Math.round(r.height * dpr) - inset * 2;
-          const key = `${x},${y},${w},${h}`;
-          if (key !== lastKey || lastCheck === 0) {
-            lastKey = key;
-            try {
-              const msg = await previewDwmSync(x, y, w, h);
-              if (!cancelled) {
-                setDwmState("on");
-                setDwmMsg(msg);
-              }
-            } catch (err) {
-              if (!cancelled) {
-                setDwmState("fail");
-                setDwmMsg(friendlyInvokeError(err));
-              }
-              return;
-            }
+        if (r.width < 16 || r.height < 16) {
+          hideTemp();
+          return;
+        }
+        // 越界 / 滚动裁剪保护：被滚动容器裁掉或滑出视口时隐藏缩略图，防止浮在顶栏/底栏上乱飘
+        const clip = findScrollClip(el);
+        const visLeft = Math.max(0, r.left, clip ? clip.left : 0);
+        const visTop = Math.max(0, r.top, clip ? clip.top : 0);
+        const visRight = Math.min(window.innerWidth, r.right, clip ? clip.right : window.innerWidth);
+        const visBottom = Math.min(window.innerHeight, r.bottom, clip ? clip.bottom : window.innerHeight);
+        if (
+          visRight - visLeft < 16 ||
+          visBottom - visTop < 16 ||
+          (clip && (r.top < clip.top - 4 || r.bottom > clip.bottom + 4))
+        ) {
+          hideTemp();
+          return;
+        }
+        const dpr = window.devicePixelRatio || 1;
+        // 12px 圆角 + DWM 硬边矩形：内缩 2px 让四角落在背景色上（与 C# 同口径）。
+        const inset = 2;
+        const x = Math.round(r.left * dpr) + inset;
+        const y = Math.round(r.top * dpr) + inset;
+        const w = Math.round(r.width * dpr) - inset * 2;
+        const h = Math.round(r.height * dpr) - inset * 2;
+        const key = `${x},${y},${w},${h}`;
+        if (key === lastKey && !hiddenByClip) return;
+        lastKey = key;
+        hiddenByClip = false;
+        try {
+          const msg = await previewDwmSync(x, y, w, h);
+          if (!cancelled) {
+            setDwmState("on");
+            setDwmMsg(msg);
           }
-          const now = Date.now();
-          if (now - lastCheck > 1000) {
-            lastCheck = now;
-            try {
-              const ok = await previewDwmStatus();
-              if (!cancelled && !ok) {
-                setDwmState("fail");
-                setDwmMsg("游戏画面暂时无合成表面（最小化 / 独占全屏 / 停靠到屏幕外）");
-                return;
-              }
-            } catch {
-              /* 自检失败不切模式，下一拍再试 */
-            }
+        } catch (err) {
+          if (!cancelled) {
+            setDwmState("fail");
+            setDwmMsg(friendlyInvokeError(err));
           }
         }
+      } finally {
+        syncing = false;
+        if (pendingSync && !cancelled && !dragging) {
+          pendingSync = false;
+          scheduleSync();
+        }
       }
-      timer = window.setTimeout(() => void tick(), DWM_SYNC_MS);
     };
-    void tick();
+
+    const scheduleSync = () => {
+      if (cancelled || dragging) return;
+      if (raf) cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        void syncNow();
+      });
+    };
+
+    const onDragEvent = (ev: Event) => {
+      const next = Boolean((ev as CustomEvent<boolean>).detail);
+      dragging = next;
+      if (next) {
+        if (raf) {
+          cancelAnimationFrame(raf);
+          raf = 0;
+        }
+        hideTemp();
+      } else {
+        scheduleSync();
+      }
+    };
+
+    window.addEventListener("dwm-window-drag", onDragEvent);
+    window.addEventListener("resize", scheduleSync);
+    window.addEventListener("scroll", scheduleSync, true);
+
+    const ro = new ResizeObserver(scheduleSync);
+    if (boxRef.current) ro.observe(boxRef.current);
+    ro.observe(document.body);
+
+    let unlistenResize: (() => void) | null = null;
+    let unlistenMoved: (() => void) | null = null;
+    let unlistenScale: (() => void) | null = null;
+    try {
+      const win = getCurrentWindow();
+      void win.onResized(scheduleSync).then((fn) => {
+        if (cancelled) fn();
+        else unlistenResize = fn;
+      }).catch(() => {});
+      void win.onMoved(scheduleSync).then((fn) => {
+        if (cancelled) fn();
+        else unlistenMoved = fn;
+      }).catch(() => {});
+      void win.onScaleChanged(scheduleSync).then((fn) => {
+        if (cancelled) fn();
+        else unlistenScale = fn;
+      }).catch(() => {});
+    } catch {
+      /* 非 Tauri 浏览器预览忽略 */
+    }
+
+    // 兜底：300ms 轻同步（捕获纯 CSS 布局变化）+ 1s 源表面健康自检
+    let lastHealth = 0;
+    const timer = window.setInterval(async () => {
+      if (cancelled || dragging) return;
+      scheduleSync();
+      const now = Date.now();
+      if (now - lastHealth >= 1000) {
+        lastHealth = now;
+        try {
+          const ok = await previewDwmStatus();
+          if (!cancelled && !ok) {
+            setDwmState("fail");
+            setDwmMsg("游戏画面暂时无合成表面（最小化 / 独占全屏 / 停靠到屏幕外）");
+          }
+        } catch {
+          /* 自检失败不切模式，下一拍再试 */
+        }
+      }
+    }, DWM_SYNC_MS);
+
+    scheduleSync();
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
+      if (raf) cancelAnimationFrame(raf);
+      window.clearInterval(timer);
+      window.removeEventListener("dwm-window-drag", onDragEvent);
+      window.removeEventListener("resize", scheduleSync);
+      window.removeEventListener("scroll", scheduleSync, true);
+      ro.disconnect();
+      unlistenResize?.();
+      unlistenMoved?.();
+      unlistenScale?.();
       void previewDwmDetach();
     };
     // dwmState 变化不重跑：失败由 catch 里的 return 终止，成功由 lastKey 保持。

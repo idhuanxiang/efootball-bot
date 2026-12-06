@@ -77,11 +77,36 @@ fn ensure_extracted_from_bytes(zip_bytes: &[u8], expected_sha: &str) -> Result<P
 
     let fb = fallback_resources_dir();
     if is_bundle_intact(&fb, expected) {
+        register_dll_search_dir(&fb);
         return Ok(fb);
     }
     extract_zip_to(zip_bytes, &fb, expected)?;
+    register_dll_search_dir(&fb);
     Ok(fb)
 }
+
+#[cfg(target_os = "windows")]
+#[cfg_attr(not(feature = "embed-resources"), allow(dead_code))]
+fn register_dll_search_dir(dir: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+
+    extern "system" {
+        fn SetDllDirectoryW(lpPathName: *const u16) -> i32;
+    }
+
+    let wide: Vec<u16> = dir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let _ = SetDllDirectoryW(wide.as_ptr());
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+#[cfg_attr(not(feature = "embed-resources"), allow(dead_code))]
+fn register_dll_search_dir(_dir: &Path) {}
 
 fn is_bundle_intact(dir: &Path, expected_sha: &str) -> bool {
     let Ok(marker) = std::fs::read_to_string(dir.join(MARKER_FILE)) else {

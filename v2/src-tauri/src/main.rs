@@ -397,6 +397,7 @@ fn main() {
             dwm_preview::preview_dwm_sync,
             dwm_preview::preview_dwm_detach,
             dwm_preview::preview_dwm_status,
+            dwm_preview::preview_dwm_set_visible,
             bot_host::test_swap,
             bot_host::lan_start,
             bot_host::lan_stop,

@@ -1034,6 +1034,11 @@ export async function previewDwmStatus(): Promise<boolean> {
   return call<boolean>("preview_dwm_status");
 }
 
+/** 临时隐藏/恢复 DWM 缩略图（拖动窗口或滚出可视区时防飘移）。 */
+export async function previewDwmSetVisible(visible: boolean): Promise<void> {
+  return call<void>("preview_dwm_set_visible", { visible });
+}
+
 /**
  * G36：满级换人一次性测试——后端启动 `intlswaptest` 场景做一次巡检，
  * 返回切换后的 BotStatus；会切换当前运行场景，调用前应在 UI 里说明。

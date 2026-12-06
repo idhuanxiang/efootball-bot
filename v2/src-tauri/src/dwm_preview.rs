@@ -79,6 +79,28 @@ pub fn sync(_dest: isize, _rect: DwmRect) -> Result<String, String> {
     Err("实时画面（DWM 缩略图）仅支持 Windows".to_string())
 }
 
+/// 临时隐藏或恢复缩略图（不注销，用于拖动窗口或滚动越界时防飘移）。
+#[cfg(target_os = "windows")]
+pub fn set_visible(visible: bool) {
+    let thumb = {
+        let guard = match STATE.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.as_ref().map(|a| a.thumb)
+    };
+    let Some(thumb) = thumb else { return };
+    unsafe {
+        let mut props = DWM_THUMBNAIL_PROPERTIES::default();
+        props.dwFlags = DWM_TNP_VISIBLE;
+        props.fVisible = visible.into();
+        let _ = DwmUpdateThumbnailProperties(thumb, &props);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn set_visible(_visible: bool) {}
+
 /// 注册或更新缩略图，返回一句给前端显示的状态。
 ///
 /// 同一窗口、同一游戏句柄时只更新目标矩形（DwmUpdateThumbnailProperties 很便宜，
@@ -265,4 +287,10 @@ pub fn preview_dwm_detach() {
 #[must_use]
 pub fn preview_dwm_status() -> bool {
     attached() && source_healthy()
+}
+
+/// 临时隐藏/恢复 DWM 缩略图（拖动窗口或预览框滚出可视区时防飘移）。
+#[tauri::command]
+pub fn preview_dwm_set_visible(visible: bool) {
+    set_visible(visible);
 }

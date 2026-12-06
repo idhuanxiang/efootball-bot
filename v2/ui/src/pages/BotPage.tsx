@@ -213,6 +213,52 @@ function isLowLevel(level: string): boolean {
   return lv === "debug" || lv === "trace";
 }
 
+function isSuccessLevel(level: string): boolean {
+  const lv = level.toLowerCase();
+  return lv === "success" || lv === "ok";
+}
+
+const MILESTONE_LOG_RE = /界面：|比赛结束|球员满级|\[启动\]|\[停止\]|挂机已停止|已启动|已停止/;
+const LOG_TAG_RE = /^(\[[^\]]+\])\s*(.*)$/s;
+
+function splitLogTag(msg: string): { tag: string; body: string } {
+  const m = LOG_TAG_RE.exec(msg);
+  if (!m) return { tag: "", body: msg };
+  return { tag: m[1], body: m[2] };
+}
+
+function isRoutineLogBody(body: string): boolean {
+  return body.startsWith("手柄 ") || body.startsWith("等待 ") || body.startsWith("动作：");
+}
+
+function isTechnicalLogTag(tag: string): boolean {
+  return (
+    tag === "[性能]" ||
+    tag === "[sidecar 耗时]" ||
+    tag === "[sidecar]" ||
+    tag === "[OCR原文]" ||
+    tag === "[v2-vision]"
+  );
+}
+
+function logBodyColor(level: string, tag: string, body: string): string {
+  const r = levelRank(level);
+  if (r >= 4) return "var(--danger)";
+  if (r === 3) return "var(--warn)";
+  if (isSuccessLevel(level)) return "var(--toggle)";
+  return isRoutineLogBody(body) || isTechnicalLogTag(tag)
+    ? "var(--text-muted)"
+    : "var(--text-primary)";
+}
+
+interface CollapsedLogRow {
+  ts: string;
+  level: string;
+  tag: string;
+  body: string;
+  count: number;
+}
+
 function BotRailLog({ tall }: { tall?: boolean }) {
   const { connected, events } = useBotEvents();
   const [polled, setPolled] = useState<LogEntry[]>([]);
@@ -284,7 +330,14 @@ function BotRailLog({ tall }: { tall?: boolean }) {
         if (Number.isFinite(t) && t <= clearedMsRef.current) return false;
       }
       if (onlyAbnormal && levelRank(e.level) < 3) return false;
-      if (filter === "Key" && !(levelRank(e.level) >= 3 || e.level === "success"))
+      if (
+        filter === "Key" &&
+        !(
+          levelRank(e.level) >= 3 ||
+          isSuccessLevel(e.level) ||
+          MILESTONE_LOG_RE.test(e.message)
+        )
+      )
         return false;
       if (filter === "Warn" && levelRank(e.level) < 3) return false;
       if (q && !`${e.ts} ${e.level} ${e.message}`.toLowerCase().includes(q))
@@ -296,11 +349,39 @@ function BotRailLog({ tall }: { tall?: boolean }) {
   // 顺序：merged 是「最新在前」（事件流与 get_logs 都是倒序），而界面是从上往下
   // 追加、自动跟随底部——所以这里翻回「旧→新」，否则滚到底看到的是最早一条。
   const ordered = useMemo(() => [...visible].reverse(), [visible]);
+  // 对齐 C# MainWindow.Logs.cs：15 秒内连续同级别同文案自动折叠计数（×N）。
+  const collapsed = useMemo<CollapsedLogRow[]>(() => {
+    const out: CollapsedLogRow[] = [];
+    let prevTimeMs = NaN;
+    for (const e of ordered) {
+      const { tag, body } = splitLogTag(e.message);
+      const tMs = Date.parse(e.ts);
+      const last = out[out.length - 1];
+      if (
+        last &&
+        last.level.toLowerCase() === e.level.toLowerCase() &&
+        last.tag === tag &&
+        last.body === body &&
+        Number.isFinite(tMs) &&
+        Number.isFinite(prevTimeMs) &&
+        tMs - prevTimeMs >= 0 &&
+        tMs - prevTimeMs <= 15_000
+      ) {
+        last.ts = e.ts;
+        last.count += 1;
+        prevTimeMs = tMs;
+      } else {
+        out.push({ ts: e.ts, level: e.level, tag, body, count: 1 });
+        prevTimeMs = tMs;
+      }
+    }
+    return out;
+  }, [ordered]);
   // 渲染窗口：先画最近 400 条，上翻到顶再加 400，避免一次塞进上千个节点。
   const [shown, setShown] = useState(400);
   const rows = useMemo(
-    () => ordered.slice(Math.max(0, ordered.length - shown)),
-    [ordered, shown],
+    () => collapsed.slice(Math.max(0, collapsed.length - shown)),
+    [collapsed, shown],
   );
 
   const scrollToLatest = useCallback(() => {
@@ -436,23 +517,48 @@ function BotRailLog({ tall }: { tall?: boolean }) {
               上翻可暂停跟随，右下角按钮回到最新
             </p>
           ) : (
-            rows.map((e, i) => (
-              <div
-                key={`${e.ts}|${e.level}|${e.message}#${i}`}
-                className="cursor-default whitespace-pre-wrap rounded px-1.5 py-[4px] leading-[19px] [overflow-wrap:anywhere] transition-colors hover:bg-white/[0.05]"
-                title="双击复制这一行"
-                onDoubleClick={() =>
-                  copyText(
-                    `${hms(e.ts)} [${e.level}] ${e.message}`,
-                    "已复制该行日志",
-                  )
-                }
-              >
-                <span className="tabular-nums" style={{ color: "var(--text-muted)" }}>{hms(e.ts)}</span>{" "}
-                <span className="font-semibold" style={{ color: levelColor(e.level) }}>[{e.level}]</span>{" "}
-                <span>{e.message}</span>
-              </div>
-            ))
+            rows.map((e, i) => {
+              const r = levelRank(e.level);
+              const showBar = r >= 3 || isSuccessLevel(e.level);
+              const barColor = isSuccessLevel(e.level)
+                ? "var(--toggle)"
+                : levelColor(e.level);
+              const copyLine = `${hms(e.ts)} ${e.tag ? `${e.tag} ` : ""}${e.body}${e.count > 1 ? ` ×${e.count}` : ""}`;
+              return (
+                <div
+                  key={`${e.ts}|${e.level}|${e.tag}|${e.body}#${i}`}
+                  className="cursor-default whitespace-pre-wrap rounded px-1.5 py-[4px] leading-[19px] [overflow-wrap:anywhere] transition-colors hover:bg-white/[0.05]"
+                  title={
+                    e.count > 1
+                      ? `同提示在 15 秒内出现了 ${e.count} 次，已折叠；双击复制这一行`
+                      : "双击复制这一行"
+                  }
+                  onDoubleClick={() => copyText(copyLine, "已复制该行日志")}
+                >
+                  {showBar ? (
+                    <span className="font-bold" style={{ color: barColor }}>
+                      ▎{" "}
+                    </span>
+                  ) : null}
+                  <span className="tabular-nums" style={{ color: "var(--text-muted)" }}>
+                    {hms(e.ts)}
+                  </span>{" "}
+                  {e.tag ? (
+                    <>
+                      <span className="font-semibold" style={{ color: "var(--text-secondary)" }}>
+                        {e.tag}
+                      </span>{" "}
+                    </>
+                  ) : null}
+                  <span style={{ color: logBodyColor(e.level, e.tag, e.body) }}>
+                    {e.body}
+                  </span>
+                  {e.count > 1 ? (
+                    <span style={{ color: "var(--text-muted)" }}> ×{e.count}</span>
+                  ) : null}
+                </div>
+              );
+            })
           )}
         </div>
         {!atBottom ? (

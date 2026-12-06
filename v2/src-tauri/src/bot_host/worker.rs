@@ -586,12 +586,7 @@ fn worker_loop_windows(deps: LoopDeps) {
             capturer.backend_name()
         ),
     );
-    let requested_tier = match vision_options.tier {
-        v2_core::config::OcrModelTier::Tiny => "Tiny (v6_tiny)",
-        v2_core::config::OcrModelTier::Small | v2_core::config::OcrModelTier::Unknown(_) => {
-            "Small (v6)"
-        }
-    };
+    let requested_tier = vision_options.tier;
     let mut vision: Vision = match BotEngine::load_vision_with_engine(
         &models_dir,
         &ep,
@@ -612,7 +607,12 @@ fn worker_loop_windows(deps: LoopDeps) {
     lock(&state).push_log("info", vision.ep_diagnostic());
     // G34：OCR 引擎诊断行同款进日志（请求/实际/回退说明）。
     lock(&state).push_log("info", vision.ocr_engine_line());
-    lock(&state).push_log("info", format!("[v2-vision] OCR 模型档位：{requested_tier}"));
+    let effective_tier = match (requested_tier, vision.ocr_tier()) {
+        (_, v2_core::config::OcrModelTier::Tiny) => "Tiny (v6_tiny)",
+        (v2_core::config::OcrModelTier::Tiny, _) => "Small (v6，Tiny 模型缺失已回退)",
+        _ => "Small (v6)",
+    };
+    lock(&state).push_log("info", format!("[v2-vision] OCR 模型档位：{effective_tier}"));
     // G10-②③：启动前禁用真实手柄（配置 `HidHide.HidePhysicalGamepad` 开启时），
     // 把 XInput 玩家 1 让给虚拟手柄。放在视觉装配成功之后、手柄连接之前：
     // 视觉失败就走降级循环（无输入），没必要先把用户的手柄禁掉。
@@ -1721,7 +1721,7 @@ fn worker_loop_windows_tick(
                         .is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(1200));
                     if prev_kind != Some(kind) && due {
                         st.last_action_log_at = Some(Instant::now());
-                        st.push_log("info", format!("动作：{action}"));
+                        st.push_log("info", format_action_log(&action));
                     }
                     st.last_action = Some(action);
                     if last_step_errored {
@@ -1959,6 +1959,46 @@ fn worker_loop_windows_tick(
 // ---------------------------------------------------------------------------
 
 
+/// 将引擎动作字符串转成 C# 同款中文日志（`手柄 A` / `等待 300ms`），
+/// 供前端按 `手柄 ` / `等待 ` 前缀自动弱化高频机械流水。
+fn format_action_log(action: &str) -> String {
+    let trimmed = action.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("Tap(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let key = match inner.trim() {
+            "Up" => "方向上",
+            "Down" => "方向下",
+            "Left" => "方向左",
+            "Right" => "方向右",
+            other => other,
+        };
+        return format!("手柄 {key}");
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("Hold(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        return format!("手柄 长按 {inner}");
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("Wait(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let w = inner.trim();
+        return if w.ends_with("ms") || w.ends_with('s') {
+            format!("等待 {w}")
+        } else {
+            format!("等待 {w}ms")
+        };
+    }
+    if trimmed == "None" {
+        return "等待".to_string();
+    }
+    format!("动作：{trimmed}")
+}
+
 #[cfg(all(test, target_os = "windows"))]
 mod game_watch_tests {
     use super::*;
@@ -2007,5 +2047,14 @@ mod game_watch_tests {
             false,
             grace
         ));
+    }
+
+    #[test]
+    fn format_action_log_matches_csharp_style() {
+        assert_eq!(format_action_log("Tap(A)"), "手柄 A");
+        assert_eq!(format_action_log("Tap(Up)"), "手柄 方向上");
+        assert_eq!(format_action_log("Hold(A, 500)"), "手柄 长按 A, 500");
+        assert_eq!(format_action_log("Wait(300)"), "等待 300ms");
+        assert_eq!(format_action_log("None"), "等待");
     }
 }

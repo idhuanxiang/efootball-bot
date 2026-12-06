@@ -14,6 +14,7 @@ import {
 import {
   applyUpdate,
   friendlyInvokeError,
+  previewDwmSetVisible,
   rescueGameWindow,
   startupUpdateCheck,
 } from "./api";
@@ -153,13 +154,16 @@ function TitleBar({
     lastDownRef.current = now;
     const root = document.documentElement;
     root.classList.add("window-dragging");
+    window.dispatchEvent(new CustomEvent("dwm-window-drag", { detail: true }));
     void (async () => {
       try {
+        await previewDwmSetVisible(false).catch(() => {});
         await getCurrentWindow().startDragging();
       } catch {
         /* 浏览器预览或窗口权限缺失时静默忽略 */
       } finally {
         root.classList.remove("window-dragging");
+        window.dispatchEvent(new CustomEvent("dwm-window-drag", { detail: false }));
       }
     })();
   };

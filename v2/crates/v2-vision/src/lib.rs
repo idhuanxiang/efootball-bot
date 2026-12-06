@@ -502,6 +502,8 @@ pub struct Vision {
     pub requested_ocr_engine: OcrEngineKind,
     /// G34：实际跑 OCR 的引擎（回退后与请求可能不同，如 SimdPaddle→RapidV6）。
     pub ocr_engine: OcrEngineKind,
+    /// 实际生效的 PP-OCRv6 模型档位（Tiny 缺失时已回退为 Small）。
+    pub ocr_tier: OcrModelTier,
     /// G34：回退说明（`None` = 无回退，按请求引擎跑；供启动诊断行播报）。
     pub ocr_fallback_note: Option<String>,
     /// G34-③：Unlimited-OCR 客户端（仅探活成功时为 `Some`；每帧失败
@@ -821,6 +823,7 @@ impl Vision {
             models_dir: dir,
             requested_ocr_engine,
             ocr_engine: running_engine,
+            ocr_tier,
             ocr_fallback_note: fallback_note,
             unlimited,
             stop_flag: None,
@@ -865,6 +868,12 @@ impl Vision {
     #[must_use]
     pub const fn ocr_engine(&self) -> OcrEngineKind {
         self.ocr_engine
+    }
+
+    /// 实际生效的 PP-OCRv6 模型档位（Tiny 缺失时会回退为 Small）。
+    #[must_use]
+    pub const fn ocr_tier(&self) -> OcrModelTier {
+        self.ocr_tier
     }
 
     /// P1-6：装入外部停机信号（与 `BotEngine::set_stop_flag` 同款句柄，
