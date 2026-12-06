@@ -273,14 +273,18 @@ public sealed class WorkerHost : IDisposable
                         _scenarioRunning = false;
                         _expectedRunning = false;
                         // 手柄未让路这类"要用户动手"的退出：记下原因并通知 GUI 弹窗，
-                        // 后续进程退出处理据此跳过自动重启（用户不解决重开也是同样结果）
+                        // 后续进程退出处理据此跳过自动重启（用户不解决重开也是同样结果）；
+                        // Exited 日志只保留首行摘要，避免原始错误码与多行弹窗指引刷进运行日志。
+                        string exitedReason = msg.Text ?? "";
                         if (EfootballBot.Core.Input.PadTakeoverBlockedException.IsBlocked(msg.Text))
                         {
                             var reason = EfootballBot.Core.Input.PadTakeoverBlockedException.StripCode(msg.Text!);
                             _actionRequiredReason = reason;
                             ActionRequired?.Invoke(reason);
+                            var head = reason.Split('\n')[0].Trim();
+                            exitedReason = $"启动失败：{head}";
                         }
-                        Exited?.Invoke(msg.Text ?? "");
+                        Exited?.Invoke(exitedReason);
                         break;
                     case "stopped":
                         _scenarioRunning = false;

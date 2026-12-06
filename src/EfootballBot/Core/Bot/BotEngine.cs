@@ -1258,7 +1258,13 @@ public sealed class BotEngine : IDisposable
                         string? binDir = null;
                         try { binDir = GameSettingsLocator.LocateGameBinDir(); } catch { }
                         string where = binDir ?? "（未能定位游戏的 Binaries\\Win64 目录）";
-                        bool hasDll = GameSettingsLocator.HasProxyDll(binDir);
+                        bool hasDll = !string.IsNullOrWhiteSpace(binDir)
+                            && File.Exists(Path.Combine(binDir, PadProxyAssets.Dll13))
+                            && PadProxyAssets.IsOwnProxyDll(Path.Combine(binDir, PadProxyAssets.Dll13))
+                            && File.Exists(Path.Combine(binDir, PadProxyAssets.IniName))
+                            && (!PadProxyAssets.HasSource(PadProxyAssets.Dll14)
+                                || (File.Exists(Path.Combine(binDir, PadProxyAssets.Dll14))
+                                    && PadProxyAssets.IsOwnProxyDll(Path.Combine(binDir, PadProxyAssets.Dll14))));
                         if (restartRequired)
                             LogInternal("[手柄代理] 游戏启动早于代理投放，需重启游戏后再试", LogLevel.Warn);
                         else

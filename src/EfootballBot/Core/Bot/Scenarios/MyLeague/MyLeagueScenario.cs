@@ -86,6 +86,8 @@ public class MyLeagueScenario : IScenario, IModuleLifecycle
     private string? _itemLastRows;
     /// <summary>比赛页右移找「我的联赛」卡的格数（卡排可横向滚动，最右卡初始被裁切读不到标题）。</summary>
     private int _hubScanMoves;
+    /// <summary>目标磁贴不在视野时一次定位滚屏次数上限，防止连续滚屏死循环。</summary>
+    private int _hubScrollMoves;
     /// <summary>比赛页最多右移几格再放弃（磁贴行随活动增减，最多 5~6 张；超过说明标题读不出来）。</summary>
     private const int MaxHubScanSteps = 6;
     /// <summary>
@@ -613,16 +615,31 @@ public class MyLeagueScenario : IScenario, IModuleLifecycle
             if (_hubScanMoves == 0 &&
                 HubTileLocator.PlanOneShotMove(obs.Ocr, obs.Frame, "我的联赛") is { } move)
             {
-                if (move.Delta > 0) await _engine.Pad.DpadRepeat(PadDir.Right, move.Delta);
-                else if (move.Delta < 0) await _engine.Pad.DpadRepeat(PadDir.Left, -move.Delta);
-                await _engine.Pad.Confirm();
-                _log($"[我的联赛] 比赛页：一次定位「{move.FocusedTitle}」→「我的联赛」（{(move.Delta >= 0 ? "右" : "左")}×{Math.Abs(move.Delta)} → A） {move.Diag}", LogLevel.Info);
-                _hubScanMoves = 0;
-                _enteredFromHub = true;
-                _entryVerifyRounds = 0;
-                _entryLoadingRounds = 0;
-                _entryDialogAdvances = 0;
-                return 2800;
+                if (!move.TargetVisible)
+                {
+                    if (_hubScrollMoves < 2 && move.Delta != 0)
+                    {
+                        _hubScrollMoves++;
+                        if (move.Delta > 0) await _engine.Pad.DpadRepeat(PadDir.Right, move.Delta);
+                        else await _engine.Pad.DpadRepeat(PadDir.Left, -move.Delta);
+                        _log($"[我的联赛] 比赛页：目标未入屏，先滚屏「{move.FocusedTitle}」→（{(move.Delta >= 0 ? "右" : "左")}×{Math.Abs(move.Delta)}）待下一帧确认再进 {move.Diag}", LogLevel.Info);
+                        return 1200;
+                    }
+                }
+                else
+                {
+                    _hubScrollMoves = 0;
+                    if (move.Delta > 0) await _engine.Pad.DpadRepeat(PadDir.Right, move.Delta);
+                    else if (move.Delta < 0) await _engine.Pad.DpadRepeat(PadDir.Left, -move.Delta);
+                    await _engine.Pad.Confirm();
+                    _log($"[我的联赛] 比赛页：一次定位「{move.FocusedTitle}」→「我的联赛」（{(move.Delta >= 0 ? "右" : "左")}×{Math.Abs(move.Delta)} → A） {move.Diag}", LogLevel.Info);
+                    _hubScanMoves = 0;
+                    _enteredFromHub = true;
+                    _entryVerifyRounds = 0;
+                    _entryLoadingRounds = 0;
+                    _entryDialogAdvances = 0;
+                    return 2800;
+                }
             }
             // 焦点判定：几何/白框两路（见 HubTileLocator.FindFocusedSlot）。三种结果分开处理——
             // 焦点位置都读不出（白框暗相位、卡排正在滚动）→ 原地等一拍再读，绝不盲移：

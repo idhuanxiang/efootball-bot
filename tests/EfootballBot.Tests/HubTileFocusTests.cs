@@ -83,7 +83,7 @@ public class HubTileFocusTests
         Assert.Equal(2, HubTileLocator.FindFocusedSlot(frame));
         var plan = HubTileLocator.PlanOneShotMove(ocr, frame, "我的联赛");
         Assert.NotNull(plan);
-        Assert.Equal(1, plan!.Delta);          // 焦点在 eFootball联赛（第 3 格），我的联赛在它右边一格
+        Assert.Equal(2, plan!.Delta);          // 焦点在 eFootball联赛（新顺序后我的联赛在 +2）
         Assert.False(plan.TargetVisible);      // 目标卡被裁在右边缘，标题读不全
         Assert.Equal("eFootball联赛", plan.FocusedTitle);
     }
@@ -168,12 +168,12 @@ public class HubTileFocusTests
         Assert.NotNull(pSelf);
         Assert.Equal(0, pSelf!.Delta);
 
-        // 目标卡在屏幕外（当前焦点「锦标赛」0 → 目标「我的联赛」3）→ 跨屏估算 +3
+        // 目标卡在屏幕外（当前焦点「锦标赛」0 → 目标「我的联赛」4）→ 跨屏估算 +4
         var fLeft = MakeHubWhiteRingFrame(0);
         var oLeft = MakeHubOcr(("锦标赛", 0.20), ("活动", 0.50), ("eFootball™联赛", 0.80));
         var pOff = HubTileLocator.PlanOneShotMove(oLeft, fLeft, "我的联赛");
         Assert.NotNull(pOff);
-        Assert.Equal(3, pOff!.Delta);
+        Assert.Equal(4, pOff!.Delta);
         Assert.False(pOff.TargetVisible);
 
         // 白框灭相（无白框）→ null 交给回退扫描
@@ -242,6 +242,14 @@ public class HubTileFocusTests
         Assert.Equal(1, HubTileLocator.FindFocusedSlot(frame));
         var plan = HubTileLocator.PlanOneShotMove(ocr, frame, "我的联赛");
         Assert.NotNull(plan);
-        Assert.Equal(2, plan!.Delta);
+        Assert.Equal(3, plan!.Delta);
+
+        // 新版 5 卡布局：eFootball™联赛 | 初出茅庐 | 我的联赛（右格下方是自定义锦标赛）
+        var oNew = MakeHubOcr(("eFootball™联赛", 0.20), ("初出茅庐", 0.50), ("我的联赛", 0.80), ("自定义锦标赛", 0.80));
+        var pNew = HubTileLocator.PlanOneShotMove(oNew, MakeHubWhiteRingFrame(0), "我的联赛");
+        Assert.NotNull(pNew);
+        Assert.True(pNew!.TargetVisible);
+        Assert.Equal(2, pNew.Delta);
+        Assert.Equal("eFootball联赛", pNew.FocusedTitle);
     }
 }

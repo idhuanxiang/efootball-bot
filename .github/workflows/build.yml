@@ -190,10 +190,11 @@ jobs:
           $cur = '${{ github.ref_name }}'.TrimStart('v')
           $prevTag = $null
           try {
-            $rels = gh release list --limit 30 --json tagName,isPrerelease | ConvertFrom-Json
+            $major = ($cur -split '\.')[0]
+            $rels = gh release list --limit 100 --json tagName,isPrerelease | ConvertFrom-Json
             $prevTag = ($rels | Where-Object {
               $_.tagName -ne '${{ github.ref_name }}' -and
-              $_.tagName -match '^v1\.\d+\.\d+$' -and
+              $_.tagName -match "^v$major\.\d+\.\d+$" -and
               -not $_.isPrerelease
             } | Select-Object -First 1).tagName
           } catch { Write-Host "list releases failed: $_" }

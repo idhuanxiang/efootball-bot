@@ -17,10 +17,10 @@ public sealed record HubTileMovePlan(int Delta, bool TargetVisible, string Focus
 public static class HubTileLocator
 {
     /// <summary>磁贴标题（大字印在卡片下半部；描述句不是整词，不参与）。</summary>
-    private static readonly string[] Titles = { "锦标赛", "活动", "我的联赛" };
+    private static readonly string[] Titles = { "锦标赛", "活动", "初出茅庐", "我的联赛" };
 
     /// <summary>比赛页国际服板块从左到右的标准物理顺序（目标卡被滚出视野时用于估算跨屏位移）。</summary>
-    private static readonly string[] CanonicalOrder = { "锦标赛", "活动", "eFootball联赛", "我的联赛" };
+    private static readonly string[] CanonicalOrder = { "锦标赛", "活动", "eFootball联赛", "初出茅庐", "我的联赛" };
 
     /// <summary>
     /// 目标磁贴在磁贴行的序号（0 起，按屏幕从左到右）。读不全/找不到返回 null。
@@ -281,12 +281,16 @@ public static class HubTileLocator
         return tiles;
     }
 
-    /// <summary>磁贴标题归一：「eFootball™联赛」被拆写时也归为「eFootball联赛」。</summary>
+    /// <summary>磁贴标题归一：「eFootball™联赛」被拆写时也归为「eFootball联赛」，排除「自定义锦标赛」。</summary>
     private static string? NormalizeTitle(string norm)
     {
+        if (norm.Contains("自定义", StringComparison.Ordinal)) return null;
         if (Titles.Contains(norm)) return norm;
         if (norm.Contains("eFootball", StringComparison.OrdinalIgnoreCase) && norm.Contains("联赛"))
             return "eFootball联赛";
+        if (norm.Contains("初出", StringComparison.Ordinal) &&
+            (norm.Contains("茅", StringComparison.Ordinal) || norm.Contains("庐", StringComparison.Ordinal)))
+            return "初出茅庐";
         return null;
     }
 
