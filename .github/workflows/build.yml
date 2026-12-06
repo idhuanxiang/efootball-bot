@@ -190,8 +190,12 @@ jobs:
           $cur = '${{ github.ref_name }}'.TrimStart('v')
           $prevTag = $null
           try {
-            $rels = gh release list --limit 20 --json tagName | ConvertFrom-Json
-            $prevTag = ($rels | Where-Object { $_.tagName -ne '${{ github.ref_name }}' } | Select-Object -First 1).tagName
+            $rels = gh release list --limit 30 --json tagName,isPrerelease | ConvertFrom-Json
+            $prevTag = ($rels | Where-Object {
+              $_.tagName -ne '${{ github.ref_name }}' -and
+              $_.tagName -match '^v1\.\d+\.\d+$' -and
+              -not $_.isPrerelease
+            } | Select-Object -First 1).tagName
           } catch { Write-Host "list releases failed: $_" }
           if (-not $prevTag) { Write-Host '没有上一个 Release，跳过差量补丁'; exit 0 }
           $prev = $prevTag.TrimStart('v')
