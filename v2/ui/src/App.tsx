@@ -82,6 +82,27 @@ function TitleBar({
   const { pushToast } = useToast();
   const [rescueBusy, setRescueBusy] = useState(false);
 
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    try {
+      const win = getCurrentWindow();
+      void win.isMaximized().then(setMaximized).catch(() => {});
+      void win
+        .onResized(() => {
+          void win.isMaximized().then(setMaximized).catch(() => {});
+        })
+        .then((fn) => {
+          unlisten = fn;
+        })
+        .catch(() => {});
+    } catch {
+      /* 非 Tauri 环境忽略 */
+    }
+    return () => {
+      unlisten?.();
+    };
+  }, []);
+
   const act = (fn: (w: ReturnType<typeof getCurrentWindow>) => Promise<void>) => {
     try {
       // 异步失败必须记下来：窗口 IPC 被 capability 拦住时会 reject，
@@ -508,7 +529,7 @@ function Shell() {
               transition={
                 reduced
                   ? { duration: 0 }
-                  : { duration: 0.28, ease: "easeInOut" }
+                  : { duration: 0.15, ease: "easeOut" }
               }
             >
               {page === "home" && (

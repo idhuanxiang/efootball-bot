@@ -125,8 +125,9 @@ fn start_follow(app: AppHandle, win: tauri::WebviewWindow) {
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, IsIconic, IsWindow, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE,
-        SWP_SHOWWINDOW,
+        GetClientRect, GetSystemMetrics, IsIconic, IsWindow, SetWindowPos, HWND_TOPMOST,
+        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        SWP_NOACTIVATE, SWP_SHOWWINDOW,
     };
 
     if FOLLOWING.load(Ordering::SeqCst) != 0 {
@@ -175,6 +176,16 @@ fn start_follow(app: AppHandle, win: tauri::WebviewWindow) {
                 let (ow, oh) = (our.width as i32, our.height as i32);
                 let x = origin.x + (client.right - client.left) - ow - margin;
                 let y = origin.y + margin;
+                let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+                let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+                let tx = x.max(origin.x);
+                let ty = y.max(origin.y);
+                if tx + ow <= vx || ty + oh <= vy || tx >= vx + vw || ty >= vy + vh {
+                    std::thread::sleep(std::time::Duration::from_millis(600));
+                    continue;
+                }
                 let Ok(hwnd) = win.hwnd() else { break };
                 // 已隐藏的先显示（首次 / 游戏从最小化回来）。
                 if !win.is_visible().unwrap_or(true) {
@@ -183,8 +194,8 @@ fn start_follow(app: AppHandle, win: tauri::WebviewWindow) {
                 let _ = SetWindowPos(
                     HWND(hwnd.0),
                     Some(HWND_TOPMOST),
-                    x.max(origin.x),
-                    y.max(origin.y),
+                    tx,
+                    ty,
                     ow,
                     oh,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,

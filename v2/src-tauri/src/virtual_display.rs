@@ -319,14 +319,20 @@ fn write_default_resolution(width: i32, height: i32, log: &mut dyn FnMut(&str, &
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY_LOCAL_MACHINE,
-        KEY_SET_VALUE, REG_SZ,
+        KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
     };
 
     let value = format!("{width},{height}");
     unsafe {
         let mut hkey = Default::default();
         let path = HSTRING::from(MONITORS_REG_PATH);
-        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, &path, None, KEY_SET_VALUE, &mut hkey) != ERROR_SUCCESS
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            &path,
+            None,
+            KEY_QUERY_VALUE | KEY_SET_VALUE,
+            &mut hkey,
+        ) != ERROR_SUCCESS
         {
             log(
                 "warn",

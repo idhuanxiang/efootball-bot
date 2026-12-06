@@ -231,8 +231,9 @@ fn check_update_inner(host: &BotHost) -> Result<UpdateInfo, String> {
     // B7：加速状态以 `fastgithub_status`（hosts 标记段）为准，检查开始时
     // 取一次快照，随本次检查结果一起返回（三个返回点共用）。
     let (accelerated, accelerated_domains) = fastgithub_accelerated();
-    // ① R2 主源：v2 清单（pre-release 勾选时读 latest-pre.json）。
-    let manifest_name = if cfg.update.include_prerelease {
+    // ① R2 主源：v2 清单（pre-release 勾选或当前本身是预发布版时读 latest-pre.json）。
+    let want_pre = cfg.update.include_prerelease || current.contains('-');
+    let manifest_name = if want_pre {
         "latest-pre.json"
     } else {
         "latest.json"
@@ -247,7 +248,7 @@ fn check_update_inner(host: &BotHost) -> Result<UpdateInfo, String> {
                 current_version: current,
                 latest_version: latest.clone(),
                 notes: format!("v2 线最新版本 {latest}（{file}）"),
-                is_prerelease: cfg.update.include_prerelease,
+                is_prerelease: want_pre,
                 channel: "v2".to_string(),
                 source: "R2（v2 清单）".to_string(),
                 download_url: if file.is_empty() {
@@ -270,7 +271,7 @@ fn check_update_inner(host: &BotHost) -> Result<UpdateInfo, String> {
     .map_err(|e| format!("更新检查失败（R2 与 GitHub 均不可达）：{e}"))?;
     let releases: serde_json::Value = serde_json::from_str(&list_body)
         .map_err(|e| format!("GitHub Releases 响应解析失败：{e}"))?;
-    match pick_v2_release(&releases, cfg.update.include_prerelease) {
+    match pick_v2_release(&releases, want_pre) {
         Some((latest, notes, url, is_prerelease)) => {
             let available = compare_versions(&latest, &current) > 0;
             Ok(UpdateInfo {
@@ -288,21 +289,35 @@ fn check_update_inner(host: &BotHost) -> Result<UpdateInfo, String> {
                 accelerated_domains,
             })
         }
-        None => Ok(UpdateInfo {
-            available: false,
-            current_version: current,
-            latest_version: String::new(),
-            notes: "v2 线暂无发布（R2 的 v2 清单与 GitHub 的 v2 tag 均未找到；当前 2.0.0 是开发版，1.x 线的 1.2.x 不参与比较）"
-                .to_string(),
-            is_prerelease: false,
-            channel: "v2".to_string(),
-            source: String::new(),
-            download_url: String::new(),
-            size: None,
-            expected_sha256: None,
-            accelerated,
-            accelerated_domains,
-        }),
+        None => {
+            let notes = if !want_pre {
+                if let Some((pre_ver, _, _, _)) = pick_v2_release(&releases, true) {
+                    format!(
+                        "v2 线目前仅有预发布版 {pre_ver}；勾选上方「包含测试版（pre-release）」即可检查并更新"
+                    )
+                } else {
+                    "v2 线暂无发布（R2 的 v2 清单与 GitHub 的 v2 tag 均未找到；当前 2.0.0 是开发版，1.x 线的 1.2.x 不参与比较）"
+                        .to_string()
+                }
+            } else {
+                "v2 线暂无发布（R2 的 v2 清单与 GitHub 的 v2 tag 均未找到；当前 2.0.0 是开发版，1.x 线的 1.2.x 不参与比较）"
+                    .to_string()
+            };
+            Ok(UpdateInfo {
+                available: false,
+                current_version: current,
+                latest_version: String::new(),
+                notes,
+                is_prerelease: false,
+                channel: "v2".to_string(),
+                source: String::new(),
+                download_url: String::new(),
+                size: None,
+                expected_sha256: None,
+                accelerated,
+                accelerated_domains,
+            })
+        }
     }
 }
 

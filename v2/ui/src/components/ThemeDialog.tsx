@@ -113,7 +113,12 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
         aria-modal="true"
         aria-label="选择主题与外观风格"
         className="max-h-[90vh] w-full max-w-2xl overflow-y-auto p-5"
-        style={{ ...cardStyle(), background: "var(--card)" }}
+        style={{
+          ...cardStyle(),
+          background: "var(--surface-elevated)",
+          backdropFilter: "blur(18px)",
+          WebkitBackdropFilter: "blur(18px)",
+        }}
         onClick={(e) => e.stopPropagation()}
       >
         <h2 className="text-center text-lg font-bold">选择主题与外观风格</h2>

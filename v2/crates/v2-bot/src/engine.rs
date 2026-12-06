@@ -1671,6 +1671,9 @@ impl BotEngine {
     /// 配置 + 窗口句柄 → `v2-vision` 的后端名（见 [`BotEngine::open_capturer`]）。
     fn capture_backend_name(&self, hwnd: isize) -> &'static str {
         use v2_core::config::CaptureMode;
+        if self.cfg.background_parking.enabled && hwnd != 0 {
+            return "wgc";
+        }
         match self.cfg.capture_mode {
             CaptureMode::Wgc if hwnd != 0 => "wgc",
             CaptureMode::Wgc => "auto",

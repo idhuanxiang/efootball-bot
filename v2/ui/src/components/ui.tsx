@@ -514,11 +514,13 @@ export function Dropdown<T extends string>({
         <div
           role="listbox"
           aria-label={ariaLabel}
-          className="absolute left-0 z-30 mt-1 w-full overflow-hidden rounded-lg py-1"
+          className="absolute left-0 z-30 mt-1 max-h-64 w-full overflow-y-auto rounded-lg py-1"
           style={{
-            background: "var(--card, var(--side-left))",
+            background: "var(--surface-elevated)",
             border: "1px solid var(--border)",
-            boxShadow: "0 8px 24px rgba(0,0,0,0.35)",
+            backdropFilter: "blur(18px)",
+            WebkitBackdropFilter: "blur(18px)",
+            boxShadow: "0 8px 24px rgba(0,0,0,0.45)",
           }}
         >
           {options.map((o) => {

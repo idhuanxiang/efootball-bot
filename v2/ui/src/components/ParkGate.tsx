@@ -119,7 +119,12 @@ function ParkGateDialog({
         aria-modal="true"
         aria-label="后台停靠需要管理员权限"
         className="w-full max-w-md p-5"
-        style={{ ...cardStyle(), background: "var(--card)" }}
+        style={{
+          ...cardStyle(),
+          background: "var(--surface-elevated)",
+          backdropFilter: "blur(18px)",
+          WebkitBackdropFilter: "blur(18px)",
+        }}
         onClick={(e) => e.stopPropagation()}
       >
         <SectionTitle>后台停靠需要管理员权限</SectionTitle>

@@ -272,7 +272,7 @@ const ROW_TAB: Record<string, SettingsTabId> = {
 };
 
 const TAB_NAMES: Record<SettingsTabId, string> = {
-  anti: "防检测",
+  anti: "重要设定",
   capture: "画面与性能",
   pad: "手柄与输入",
   log: "挂机与日志",
@@ -858,6 +858,13 @@ export default function SettingsPage({
           if (def !== undefined) setByPath(c, p, structuredClone(def));
         }
       });
+      if (row.paths.some((p) => p.startsWith("Hotkey"))) {
+        const defVk = SCHEMA_DEFAULTS.Hotkey?.VirtualKey;
+        if (typeof defVk === "number") {
+          setHotkeyText(keyName(defVk));
+          setHotkeyInvalid(false);
+        }
+      }
     },
     [patch],
   );
@@ -1608,6 +1615,11 @@ export default function SettingsPage({
                     : "1px solid var(--border)",
                 }}
               />
+              {hotkeyInvalid ? (
+                <span className="text-xs" style={{ color: "var(--danger)" }}>
+                  无法识别该键名（示例：T / F9 / Space）
+                </span>
+              ) : null}
               {(
                 [
                   ["Ctrl", 2],

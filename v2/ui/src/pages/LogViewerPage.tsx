@@ -74,7 +74,13 @@ function VirtualLogList({ lines }: { lines: string[] }) {
 
   useEffect(() => {
     const el = containerRef.current;
-    if (el) setViewportH(el.clientHeight);
+    if (!el) return;
+    const update = () => setViewportH(el.clientHeight);
+    update();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
   }, []);
 
   const { offsets, totalH } = useMemo(() => {

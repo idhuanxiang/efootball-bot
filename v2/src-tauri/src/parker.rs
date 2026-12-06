@@ -25,6 +25,8 @@ pub const WATCHDOG_INTERVAL: Duration = Duration::from_millis(2500);
 pub const PARK_OFFSET_PX: i32 = 64;
 /// 判缩窗：原宽 ≥800 且当前宽 < 原宽一半（C# `ShrinkDetectionWidth=800`、`ShrinkRatio=0.5`）。
 pub const SHRINK_ORIG_MIN_W: i32 = 800;
+/// 停靠坐标容差（C# `ParkCoordTolerancePx = 16`）：容忍 Win11 隐形边框与 DPI 取整偏差。
+pub const PARK_COORD_TOLERANCE_PX: i32 = 16;
 /// 盲视：连续 N 帧全黑即还原（C# `ParkedBlindWatch.N = 3`）。
 pub const BLIND_FRAMES: u32 = 3;
 /// 盲视观察的最短间隔（C# `MinObserveIntervalSeconds = 1.0`）。
@@ -86,9 +88,19 @@ pub fn park_record_path(data_dir: &Path) -> PathBuf {
 
 pub fn save_park_record(data_dir: &Path, record: &ParkRecord) -> Result<(), String> {
     let path = park_record_path(data_dir);
+    let tmp = path.with_extension("json.tmp");
     let text =
         serde_json::to_string_pretty(record).map_err(|e| format!("停靠记录序列化失败：{e}"))?;
-    std::fs::write(&path, text).map_err(|e| format!("停靠记录写盘失败（{}）：{e}", path.display()))
+    std::fs::write(&tmp, text).map_err(|e| format!("停靠记录写盘失败（{}）：{e}", tmp.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        // Windows 上目标已存在时 rename 可能失败，回退删旧再改名。
+        let _ = std::fs::remove_file(&path);
+        if let Err(e2) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("停靠记录替换失败（{}）：{e} / {e2}", path.display()));
+        }
+    }
+    Ok(())
 }
 
 pub fn load_park_record(data_dir: &Path) -> Option<ParkRecord> {
@@ -179,18 +191,30 @@ impl Parker {
     }
 
     /// 停靠游戏窗口到指定目标（屏外，或虚拟显示器左上角；保持原尺寸）。
-    /// 失败返回明确原因（窗口不存在 / 已最小化 / UIPI 拒绝等）。
+    /// 失败返回明确原因（窗口不存在 / 已最小化 / 最大化 / UIPI 拒绝等）。
     pub fn start_with_target(
         hwnd: isize,
         data_dir: &Path,
         target: ParkTarget,
     ) -> Result<Self, String> {
+        Self::start_with_options(hwnd, data_dir, target, WATCHDOG_INTERVAL)
+    }
+
+    /// 停靠游戏窗口到指定目标，并指定看门狗巡检间隔（夹紧到 [500ms, 60_000ms]）。
+    pub fn start_with_options(
+        hwnd: isize,
+        data_dir: &Path,
+        target: ParkTarget,
+        watchdog_interval: Duration,
+    ) -> Result<Self, String> {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
-            GetSystemMetrics, GetWindowRect, IsIconic, IsWindow, SetWindowPos, HWND_TOP,
-            SM_CXVIRTUALSCREEN, SM_XVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOZORDER,
+            GetSystemMetrics, GetWindowRect, IsIconic, IsWindow, IsZoomed, SetWindowPos, HWND_TOP,
+            SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+            SWP_NOACTIVATE, SWP_NOZORDER,
         };
 
+        let watchdog_interval = watchdog_interval.clamp(Duration::from_millis(500), Duration::from_secs(60));
         let h = HWND(hwnd as *mut core::ffi::c_void);
         if !unsafe { IsWindow(Some(h)).as_bool() } {
             return Err("停靠失败：游戏窗口句柄无效（窗口已关闭？）".to_string());
@@ -198,18 +222,42 @@ impl Parker {
         if unsafe { IsIconic(h).as_bool() } {
             return Err("停靠失败：游戏窗口已最小化，请先还原".to_string());
         }
+        if unsafe { IsZoomed(h).as_bool() } {
+            return Err("停靠失败：游戏窗口当前处于最大化状态，请先还原为普通窗口".to_string());
+        }
         let mut rect = windows::Win32::Foundation::RECT::default();
         unsafe { GetWindowRect(h, &mut rect) }
             .map_err(|e| format!("停靠失败：读窗口矩形失败：{e}"))?;
-        let (orig_left, orig_top) = (rect.left, rect.top);
-        let (orig_w, orig_h) = (rect.right - rect.left, rect.bottom - rect.top);
+        let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+        let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+        let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+        let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+        let process_name = process_name_of_hwnd(h);
+        // 若已有同句柄或同进程的停靠记录且原矩形在屏幕内，沿用原坐标，避免二次停靠把屏外坐标当原位写覆盖。
+        let (orig_left, orig_top, orig_w, orig_h) = match load_park_record(data_dir) {
+            Some(prev)
+                if (prev.hwnd == hwnd as i64 || same_process_name(&prev.process_name, &process_name))
+                    && prev.width >= 200
+                    && prev.height >= 150
+                    && prev.left + prev.width > vx
+                    && prev.top + prev.height > vy
+                    && prev.left < vx + vw
+                    && prev.top < vy + vh =>
+            {
+                (prev.left, prev.top, prev.width, prev.height)
+            }
+            _ => (
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+            ),
+        };
         if orig_w <= 0 || orig_h <= 0 {
             return Err("停靠失败：窗口尺寸异常".to_string());
         }
         // 停靠点：屏外 = 虚拟屏幕右边界外 64px，Y 保持原位（C# 同款）；
         // 虚拟屏 = 虚拟屏左上角。
-        let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
-        let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
         let (target_x, target_y) = target.point(vx + vw, orig_top);
         let ok = unsafe {
             SetWindowPos(
@@ -238,7 +286,6 @@ impl Parker {
             }
             return Err(format!("停靠失败：SetWindowPos 错误码 {code}（0x{code:X}）"));
         }
-        let process_name = process_name_of_hwnd(h);
         let record = ParkRecord {
             process_name,
             hwnd: hwnd as i64,
@@ -252,21 +299,34 @@ impl Parker {
         // 无法还原。这里不因此让 start 失败（回滚反而更乱），错误记在结构里，
         // 调用方用 `record_save_error()` 取到后记 error 日志/报给用户。
         let record_save_error = save_park_record(data_dir, &record).err();
-        // 看门狗：先 600ms 后首检（缩窗多发生在停靠后数百毫秒内），再 2500ms 一拍。
+        // 看门狗：先 600ms 后首检（缩窗多发生在停靠后数百毫秒内），再按配置间隔一拍。
         // HWND（*mut c_void）不是 Send：线程边界只传 isize，到线程里再还原。
         let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag2 = std::sync::Arc::clone(&stop_flag);
         let data_dir2 = data_dir.to_path_buf();
+        let check_y_drift = matches!(target, ParkTarget::Virtual { .. });
         let watchdog = std::thread::spawn(move || {
             let h = HWND(hwnd as *mut core::ffi::c_void);
-            // 首检前 600ms 与每拍 2500ms 都按 100ms 切片睡、每片查停止信号：
+            // 首检前 600ms 与每拍都按 100ms 切片睡、每片查停止信号：
             // stop_watchdog_only 的 join() 最多等一片 + 一拍，不再拖满整个间隔（P2-19）。
             if !sleep_checked(&flag2, Duration::from_millis(600)) {
                 return;
             }
+            let mut first = true;
             loop {
-                watchdog_tick(h, orig_w, orig_h, orig_left, target_y, target_x, &data_dir2);
-                if !sleep_checked(&flag2, WATCHDOG_INTERVAL) {
+                watchdog_tick(
+                    h,
+                    orig_w,
+                    orig_h,
+                    orig_left,
+                    target_y,
+                    target_x,
+                    !first,
+                    check_y_drift,
+                    &data_dir2,
+                );
+                first = false;
+                if !sleep_checked(&flag2, watchdog_interval) {
                     break;
                 }
             }
@@ -307,27 +367,32 @@ impl Parker {
     }
 
     /// 只停看门狗，不还原（重启流程里用；C# `StopWatchdogOnly`）。
-    /// 看门狗循环按 100ms 切片睡并查停止信号，`join()` 最多等一片 + 一拍
-    ///（约 100ms），不再拖满整个 2500ms 间隔（P2-19）。
+    /// 同时置 `parked = false` 并清掉停靠记录，避免后续 `Drop` 对已杀进程或复用句柄调用 `SetWindowPos`。
     pub fn stop_watchdog_only(&mut self) {
         self.stop_flag
             .store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(h) = self.watchdog.take() {
             let _ = h.join();
         }
+        self.parked = false;
+        clear_park_record(&self.data_dir);
     }
 
-    /// 还原窗口到原位并清理记录。
+    /// 还原窗口到原位并清理记录（`SetWindowPos` 失败且窗口仍活着时保留记录，供下次启动兜底）。
     pub fn stop(&mut self) {
-        self.stop_watchdog_only();
+        self.stop_flag
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(h) = self.watchdog.take() {
+            let _ = h.join();
+        }
         if !self.parked {
             return;
         }
         self.parked = false;
         use windows::Win32::UI::WindowsAndMessaging::{
-            SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOZORDER,
+            IsWindow, SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOZORDER,
         };
-        let _ = unsafe {
+        let res = unsafe {
             SetWindowPos(
                 self.hwnd,
                 Some(HWND_TOP),
@@ -338,7 +403,9 @@ impl Parker {
                 SWP_NOACTIVATE | SWP_NOZORDER,
             )
         };
-        clear_park_record(&self.data_dir);
+        if res.is_ok() || !unsafe { IsWindow(Some(self.hwnd)).as_bool() } {
+            clear_park_record(&self.data_dir);
+        }
     }
 }
 
@@ -373,6 +440,7 @@ fn sleep_checked(flag: &std::sync::atomic::AtomicBool, dur: Duration) -> bool {
 /// `target_x` / `target_y` 为停靠点（屏外：右边界外 64px + 原 top；
 /// 虚拟屏：虚拟屏左上角）。
 #[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
 fn watchdog_tick(
     h: windows::Win32::Foundation::HWND,
     orig_w: i32,
@@ -380,13 +448,15 @@ fn watchdog_tick(
     _orig_left: i32,
     target_y: i32,
     target_x: i32,
+    check_drift: bool,
+    check_y_drift: bool,
     _data_dir: &Path,
 ) {
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowRect, IsWindow, SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOZORDER,
+        GetWindowRect, IsIconic, IsWindow, SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOZORDER,
     };
-    if !unsafe { IsWindow(Some(h)).as_bool() } {
-        return; // 窗口已死：看门狗静默退出（宿主侧的重启流程会接管）。
+    if !unsafe { IsWindow(Some(h)).as_bool() } || unsafe { IsIconic(h).as_bool() } {
+        return; // 窗口已死或已被用户最小化：不与用户最小化动作对抗。
     }
     let mut rect = windows::Win32::Foundation::RECT::default();
     if unsafe { GetWindowRect(h, &mut rect) }.is_err() {
@@ -408,7 +478,12 @@ fn watchdog_tick(
         };
         return;
     }
-    if rect.left != target_x || rect.top != target_y {
+    if !check_drift {
+        return;
+    }
+    let x_drifted = (rect.left - target_x).abs() > PARK_COORD_TOLERANCE_PX;
+    let y_drifted = check_y_drift && (rect.top - target_y).abs() > PARK_COORD_TOLERANCE_PX;
+    if x_drifted || y_drifted {
         // 被外力移回来了（用户拖动/游戏自己）：移回去。
         let _ = unsafe {
             SetWindowPos(

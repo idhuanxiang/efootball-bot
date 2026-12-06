@@ -450,7 +450,12 @@ export default function HomePage({
     <PageContainer>
       {/* A8 新版本横幅（仅有可用更新时出现） */}
       {update ? (
-        <Card>
+        <Card
+          style={{
+            borderColor: "color-mix(in srgb, var(--accent) 45%, var(--border))",
+            background: "color-mix(in srgb, var(--accent) 10%, var(--card-glass))",
+          }}
+        >
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <SectionTitle>发现新版本 {update.latest_version}</SectionTitle>
@@ -532,7 +537,7 @@ export default function HomePage({
           </div>
         </Card>
         <Card className="min-w-0">
-          <div className="truncate text-2xl font-bold leading-8">
+          <div className="truncate text-2xl font-bold leading-8 tabular-nums">
             {today ? today.matches : "—"}
           </div>
           <div
@@ -543,7 +548,7 @@ export default function HomePage({
           </div>
         </Card>
         <Card className="min-w-0">
-          <div className="truncate text-2xl font-bold leading-8">
+          <div className="truncate text-2xl font-bold leading-8 tabular-nums">
             {today ? formatDur(today.minutes) : "—"}
           </div>
           <div
@@ -648,7 +653,9 @@ export default function HomePage({
                   ? stats.week_total_matches === 0
                     ? "暂无记录"
                     : `共 ${stats.week_total_matches} 场 · ${formatDur(stats.week_total_minutes)}`
-                  : "读取中…"}
+                  : statsError
+                    ? "统计加载失败"
+                    : "读取中…"}
               </span>
             </div>
             {/* B1：区间切换（7/30 天）与模式筛选；默认 7 天全模式。 */}

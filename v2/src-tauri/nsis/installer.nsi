@@ -515,8 +515,8 @@ Function .onInit
 
   ; Extract custom page artwork (welcome/finish pages)
   InitPluginsDir
-  File /oname=$PLUGINSDIR\custom-logo.bmp "${TAURIDIR}/nsis/custom-logo.bmp"
-  File /oname=$PLUGINSDIR\custom-glow.bmp "${TAURIDIR}/nsis/custom-glow.bmp"
+  File /oname=$PLUGINSDIR\custom-logo.bmp "${TAURIDIR}\nsis\custom-logo.bmp"
+  File /oname=$PLUGINSDIR\custom-glow.bmp "${TAURIDIR}\nsis\custom-glow.bmp"
 
   ${If} $INSTDIR != "${PLACEHOLDER_INSTALL_DIR}"
     ; Remember the install dir passed with `/D=`,

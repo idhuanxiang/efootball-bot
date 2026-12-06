@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { friendlyInvokeError, getReadiness } from "../api";
 import type { Readiness } from "../api";
 
@@ -26,6 +27,15 @@ export function StatusBar({
   const [ready, setReady] = useState<Readiness | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [appVer, setAppVer] = useState("2.0.0");
+
+  useEffect(() => {
+    void getVersion()
+      .then((v) => {
+        if (v) setAppVer(v);
+      })
+      .catch(() => {});
+  }, []);
 
   const load = useCallback(async (force = false) => {
     if (!force && document.hidden) return;
@@ -148,7 +158,7 @@ export function StatusBar({
         type="button"
         onClick={() => onGoSettings("防检测")}
         title={scheduleTip}
-        className="mr-2 flex h-5 shrink-0 items-center whitespace-nowrap rounded-full px-2 outline-none"
+        className="mr-2 flex h-5 shrink-0 items-center whitespace-nowrap rounded-full px-2 outline-none transition-colors hover:brightness-125"
         style={{
           background: "var(--card)",
           border: "1px solid var(--border)",
@@ -174,14 +184,14 @@ export function StatusBar({
         type="button"
         onClick={onGoUpdate}
         title="点击进入版本更新页面"
-        className="flex h-5 shrink-0 items-center whitespace-nowrap rounded-full px-2 font-semibold outline-none"
+        className="flex h-5 shrink-0 items-center whitespace-nowrap rounded-full px-2 font-semibold outline-none transition-colors hover:brightness-125"
         style={{
           background: "var(--card)",
           border: "1px solid var(--border)",
           color: "var(--text-primary)",
         }}
       >
-        V2.0.0
+        V{appVer}
       </button>
     </footer>
   );

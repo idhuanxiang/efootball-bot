@@ -46,7 +46,13 @@ jobs:
           cargo test --manifest-path v2/Cargo.toml -p efootball-bot --bin efootball-bot -- --skip cleanup_expired_only_deletes_old_files --skip cleanup_removes_old_and_excess_files
 
       - name: Build v2 release binary
-        run: cargo build --manifest-path v2/Cargo.toml --release -p efootball-bot
+        shell: pwsh
+        run: |
+          $tag = '${{ github.ref_name }}'
+          if ($tag -like 'v2.*') {
+            $env:EFOOTBALL_APP_VERSION = $tag.TrimStart('v')
+          }
+          cargo build --manifest-path v2/Cargo.toml --release -p efootball-bot
 
       - name: Stage release artifacts
         shell: pwsh

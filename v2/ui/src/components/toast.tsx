@@ -110,7 +110,7 @@ export function ToastProvider({
       {children}
       <div
         aria-live="polite"
-        className="pointer-events-none fixed bottom-4 right-4 z-50 flex w-80 max-w-[calc(100vw-2rem)] flex-col gap-2"
+        className="pointer-events-none fixed bottom-10 right-4 z-50 flex w-80 max-w-[calc(100vw-2rem)] flex-col gap-2"
       >
         {toasts.map((t) => {
           const s = levelStyle(t.level);
@@ -120,10 +120,11 @@ export function ToastProvider({
               role="status"
               className="pointer-events-auto rounded-xl p-3 text-sm"
               style={{
-                background: "var(--card-glass)",
+                background: "var(--surface-elevated)",
                 border: `1px solid ${s.border}`,
-                backdropFilter: "blur(14px) saturate(1.25)",
-                WebkitBackdropFilter: "blur(14px) saturate(1.25)",
+                backdropFilter: "blur(18px) saturate(1.25)",
+                WebkitBackdropFilter: "blur(18px) saturate(1.25)",
+                boxShadow: "0 10px 26px rgba(0,0,0,0.35)",
               }}
             >
               <div className="flex items-start gap-2">

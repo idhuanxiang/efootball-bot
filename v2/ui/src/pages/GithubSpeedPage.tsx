@@ -112,7 +112,8 @@ export default function GithubSpeedPage() {
           </p>
         ) : null}
         {rows ? (
-          <table className="mt-3 w-full text-sm">
+          <div className="mt-3 overflow-x-auto">
+          <table className="w-full text-sm">
             <thead>
               <tr
                 className="text-left"
@@ -135,7 +136,7 @@ export default function GithubSpeedPage() {
                   <td className="py-2 pr-2" style={{ color: "var(--text-secondary)" }}>
                     {r.ip ?? "—"}
                   </td>
-                  <td className="py-2 pr-2">
+                  <td className="py-2 pr-2 tabular-nums">
                     {r.latency_ms === null ? "—" : `${r.latency_ms}ms`}
                   </td>
                   <td className="py-2">
@@ -151,6 +152,7 @@ export default function GithubSpeedPage() {
               ))}
             </tbody>
           </table>
+          </div>
         ) : (
           <Muted>点「测量 GitHub」开始测速（5 个域名）。</Muted>
         )}

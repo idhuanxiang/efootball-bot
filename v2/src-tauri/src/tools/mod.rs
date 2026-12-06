@@ -172,7 +172,10 @@ const HTTP_TIMEOUT_SECS: u64 = 15;
 
 /// 当前包版本（`src-tauri/Cargo.toml`，与 `check_update` 的口径一致）。
 fn current_version() -> String {
-    env!("CARGO_PKG_VERSION").to_string()
+    option_env!("EFOOTBALL_APP_VERSION")
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().trim_start_matches(['v', 'V']).to_string())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -207,25 +210,59 @@ fn open_with_system(target: &str) -> Result<(), String> {
 
 /// `a.b.c` 形式的版本号比较（缺段按 0；非数字段按 0）：-1/0/1。
 fn compare_versions(a: &str, b: &str) -> i32 {
-    let parse = |s: &str| {
-        s.trim()
-            .trim_start_matches('v')
-            .split('.')
+    fn split_ver(s: &str) -> (&str, Option<&str>) {
+        let s = s.trim().trim_start_matches(['v', 'V']);
+        match s.split_once('-') {
+            Some((core, pre)) => (core, Some(pre)),
+            None => (s, None),
+        }
+    }
+    let parse_core = |core: &str| -> Vec<u64> {
+        core.split('.')
             .map(|p| p.parse::<u64>().unwrap_or(0))
-            .collect::<Vec<_>>()
+            .collect()
     };
-    let (a, b) = (parse(a), parse(b));
-    let n = a.len().max(b.len());
+    let ((ca, pa), (cb, pb)) = (split_ver(a), split_ver(b));
+    let (va, vb) = (parse_core(ca), parse_core(cb));
+    let n = va.len().max(vb.len());
     for i in 0..n {
         let (x, y) = (
-            a.get(i).copied().unwrap_or(0),
-            b.get(i).copied().unwrap_or(0),
+            va.get(i).copied().unwrap_or(0),
+            vb.get(i).copied().unwrap_or(0),
         );
         if x != y {
             return if x > y { 1 } else { -1 };
         }
     }
-    0
+    match (pa, pb) {
+        (None, None) => 0,
+        (None, Some(_)) => 1,
+        (Some(_), None) => -1,
+        (Some(sa), Some(sb)) => {
+            let mut ia = sa.split('.');
+            let mut ib = sb.split('.');
+            loop {
+                match (ia.next(), ib.next()) {
+                    (None, None) => return 0,
+                    (None, Some(_)) => return -1,
+                    (Some(_), None) => return 1,
+                    (Some(xa), Some(xb)) => {
+                        let cmp = match (xa.parse::<u64>(), xb.parse::<u64>()) {
+                            (Ok(na), Ok(nb)) => na.cmp(&nb),
+                            _ => xa.cmp(xb),
+                        };
+                        if cmp != std::cmp::Ordering::Equal {
+                            return if cmp == std::cmp::Ordering::Greater {
+                                1
+                            } else {
+                                -1
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// 把 `CHANGELOG.md` 的 `## ...` 标题解析成 `(版本, 该节正文)` 列表。
@@ -1236,22 +1273,45 @@ pub(crate) fn game_window_minimized() -> bool {
 /// 窗口矩形完全落在虚拟屏幕外时，把它移回 (100, 100)；已在屏幕内时不做
 /// 任何事；找不到窗口返回 Err。
 #[tauri::command(rename_all = "snake_case")]
-pub fn rescue_game_window() -> Result<OkMessage, String> {
+pub fn rescue_game_window(host: State<'_, BotHost>) -> Result<OkMessage, String> {
+    rescue_game_window_inner(host.data_dir(), host.status().running)
+}
+
+pub(crate) fn rescue_game_window_inner(data_dir: &Path, running: bool) -> Result<OkMessage, String> {
     #[cfg(not(target_os = "windows"))]
     {
+        let _ = (data_dir, running);
         Err("找回游戏窗口仅支持 Windows（Win32 窗口操作）".to_string())
     }
     #[cfg(target_os = "windows")]
     {
         use windows::Win32::Foundation::RECT;
         use windows::Win32::UI::WindowsAndMessaging::{
-            GetSystemMetrics, GetWindowRect, SetWindowPos, HWND_TOP, SM_CXVIRTUALSCREEN,
-            SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOSIZE,
-            SWP_NOZORDER,
+            GetSystemMetrics, GetWindowRect, IsIconic, SetWindowPos, ShowWindow, HWND_TOP,
+            SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE,
         };
+        if running {
+            return Err("挂机运行中无法拉回窗口（会与后台停靠看门狗冲突），请先停止挂机".to_string());
+        }
+        match crate::parker::restore_from_record(data_dir) {
+            crate::parker::RestoreOutcome::Restored(x, y) => {
+                return Ok(OkMessage {
+                    ok: true,
+                    message: format!("已按停靠记录还原游戏窗口到 ({x}, {y})"),
+                });
+            }
+            crate::parker::RestoreOutcome::Failed(e) => return Err(e),
+            crate::parker::RestoreOutcome::NoRecord
+            | crate::parker::RestoreOutcome::CorruptRecord
+            | crate::parker::RestoreOutcome::GameClosed => {}
+        }
         let Some(hwnd) = find_game_window() else {
             return Err("未找到游戏窗口（eFootball 未运行或窗口标题不匹配）".to_string());
         };
+        if unsafe { IsIconic(hwnd) }.as_bool() {
+            let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+        }
         let mut rect = RECT::default();
         unsafe { GetWindowRect(hwnd, &mut rect) }.map_err(|e| format!("读取窗口位置失败：{e}"))?;
         let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
@@ -1266,12 +1326,18 @@ pub fn rescue_game_window() -> Result<OkMessage, String> {
                 message: "游戏窗口已在屏幕内，无需找回".to_string(),
             });
         }
+        let w = (rect.right - rect.left).max(1);
+        let h = (rect.bottom - rect.top).max(1);
+        let sx = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+        let sy = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+        let cx = ((sx - w) / 2).max(0);
+        let cy = ((sy - h) / 2).max(0);
         unsafe {
             SetWindowPos(
                 hwnd,
                 Some(HWND_TOP),
-                100,
-                100,
+                cx,
+                cy,
                 0,
                 0,
                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
@@ -1280,7 +1346,7 @@ pub fn rescue_game_window() -> Result<OkMessage, String> {
         .map_err(|e| format!("移动窗口失败：{e}"))?;
         Ok(OkMessage {
             ok: true,
-            message: "已把游戏窗口移回屏幕内（100, 100）".to_string(),
+            message: format!("已把游戏窗口居中移回主屏幕 ({cx}, {cy})"),
         })
     }
 }
@@ -2780,6 +2846,9 @@ mod tests {
         assert_eq!(compare_versions("2.0.0", "1.2.5"), 1);
         assert_eq!(compare_versions("1.10.0", "1.9.9"), 1);
         assert_eq!(compare_versions("1.2", "1.2.0"), 0);
+        assert_eq!(compare_versions("2.0.0-alpha.3", "2.0.0-alpha.2"), 1);
+        assert_eq!(compare_versions("2.0.0", "2.0.0-alpha.3"), 1);
+        assert_eq!(compare_versions("2.0.0-alpha.10", "2.0.0-alpha.2"), 1);
     }
 
     /// 尾部倒读：行数够不多读、不够就整份、首行被截断要丢掉。

@@ -45,7 +45,12 @@ export function Modal({
         aria-modal="true"
         aria-label={title}
         className="w-full max-w-sm p-5"
-        style={{ ...cardStyle(), background: "var(--card)" }}
+        style={{
+          ...cardStyle(),
+          background: "var(--surface-elevated)",
+          backdropFilter: "blur(18px)",
+          WebkitBackdropFilter: "blur(18px)",
+        }}
         onClick={(e) => e.stopPropagation()}
       >
         <SectionTitle>{title}</SectionTitle>
@@ -111,7 +116,12 @@ export function TextInputModal({
         aria-modal="true"
         aria-label={title}
         className="w-full max-w-sm p-5"
-        style={{ ...cardStyle(), background: "var(--card)" }}
+        style={{
+          ...cardStyle(),
+          background: "var(--surface-elevated)",
+          backdropFilter: "blur(18px)",
+          WebkitBackdropFilter: "blur(18px)",
+        }}
         onClick={(e) => e.stopPropagation()}
       >
         <SectionTitle>{title}</SectionTitle>

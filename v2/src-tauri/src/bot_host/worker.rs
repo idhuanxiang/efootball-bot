@@ -574,6 +574,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         }
     };
     let backend_wgc = capturer.backend_name() == "wgc";
+    let backend_gdi = capturer.backend_name() == "gdi";
     lock(&state).push_log(
         "info",
         format!(
@@ -751,17 +752,19 @@ fn worker_loop_windows(deps: LoopDeps) {
     let mut park_target = parker::ParkTarget::Offscreen;
     let mut virtual_display_enabled = false;
     {
-        let (cfg_enabled, vpark) = lock(&engine)
+        let (cfg_enabled, watchdog_ms, vpark) = lock(&engine)
             .as_ref()
             .map(|e| {
                 (
                     e.config().background_parking.enabled,
+                    e.config().background_parking.watchdog_interval_ms,
                     e.config().virtual_display_park.clone(),
                 )
             })
-            .unwrap_or((false, Default::default()));
+            .unwrap_or((false, 2500, Default::default()));
+        let can_park_backend = backend_wgc || backend_gdi;
         if cfg_enabled && hwnd != 0 {
-            if backend_wgc {
+            if can_park_backend {
                 if vpark.enabled {
                     // 分辨率非法（≤0）时用 1920×1080 兜底并记 warn。
                     let (w, h) = if vpark.desktop_width > 0 && vpark.desktop_height > 0 {
@@ -790,7 +793,12 @@ fn worker_loop_windows(deps: LoopDeps) {
                         lock(&state).push_log("warn", "虚拟显示器不可用，已回退到屏外停靠");
                     }
                 }
-                match parker::Parker::start_with_target(hwnd, &data_dir, park_target) {
+                match parker::Parker::start_with_options(
+                    hwnd,
+                    &data_dir,
+                    park_target,
+                    Duration::from_millis(watchdog_ms.clamp(500, 60_000) as u64),
+                ) {
                     Ok(p) => {
                         // P2-14：停靠记录落盘失败要记 error（崩溃后无法按记录还原窗口）。
                         if let Some(e) = p.record_save_error() {
@@ -1027,6 +1035,7 @@ fn do_restart_game(
         }
         // 旧窗口还在：重新停靠（尽力而为；沿用本次会话的停靠目标）。
         if tick.hwnd != 0 && tick.backend_wgc {
+            tick.blind_unparked = false;
             match parker::Parker::start_with_target(tick.hwnd, &tick.data_dir, tick.park_target) {
                 Ok(p) => {
                     // P2-14：停靠记录落盘失败要记 error（崩溃后无法按记录还原窗口）。
@@ -1117,7 +1126,8 @@ fn do_restart_game(
             );
         }
     }
-    if tick.backend_wgc && !tick.blind_unparked {
+    tick.blind_unparked = false;
+    if tick.backend_wgc {
         match parker::Parker::start_with_target(new_hwnd, &tick.data_dir, tick.park_target) {
             Ok(p) => {
                 // P2-14：停靠记录落盘失败要记 error（崩溃后无法按记录还原窗口）。
@@ -1738,8 +1748,8 @@ fn worker_loop_windows_tick(
                     format!("比赛开始（累计开赛 {} 场）", counters.9),
                 );
             }
-            // G24：契约 4 触发 → 还原停靠（盲视/黑帧），本会话不再重停靠。
-            if park_restore {
+            // G24：契约 4 触发 → 还原停靠（盲视/黑帧），本会话不再重停靠（WGC 进程内可抓屏外窗口，不因过场黑屏误退停靠）。
+            if park_restore && !tick.backend_wgc {
                 if let Some(p) = tick.parker.take() {
                     drop(p);
                     tick.blind_unparked = true;

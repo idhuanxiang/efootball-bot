@@ -11,7 +11,7 @@
 :root {
   --text-primary: #f4f4f5;
   --text-secondary: #a1a1aa;
-  --text-muted: #71717a;
+  --text-muted: #90929b;
   /* C 版 CardBorder = #20FFFFFF（12.5%）；8% 在亮背景上几乎看不见卡片轮廓 */
   --border: rgba(255, 255, 255, 0.11);
   /* 开关拇指：默认白色；霜银主题用深色（见 silver 块，K7）。 */
@@ -22,6 +22,7 @@
    * 再补一层毛玻璃。color-mix 在使用时才解析 var(--card)，各主题自动生效。
    */
   --card-glass: color-mix(in srgb, var(--card) 58%, transparent);
+  --surface-elevated: color-mix(in srgb, var(--bg) 92%, rgba(255, 255, 255, 0.08));
 }
 
 html[data-theme="obsidian"] {
@@ -202,6 +203,7 @@ body,
  */
 html {
   background: var(--bg);
+  color-scheme: dark;
 }
 
 html.in-tauri {
@@ -280,7 +282,12 @@ html[data-motion="reduced"] *::after {
 }
 
 .btn-ghost:hover:not(:disabled) {
-  filter: brightness(1.3);
+  background: var(--card) !important;
+  border-color: var(--text-muted) !important;
+}
+
+button:not(:disabled) {
+  cursor: pointer;
 }
 
 .card {

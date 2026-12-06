@@ -6,6 +6,7 @@ import {
   friendlyInvokeError,
   getChangelog,
   getConfig,
+  openUrl,
   setConfig,
 } from "../api";
 import type { Changelog, UpdateInfo, UpdateProgress } from "../api";
@@ -70,6 +71,9 @@ export default function UpdatePage({
       .then((cfg) =>
         setConfig({ ...cfg, Update: { ...(cfg.Update ?? {}), [key]: value } }),
       )
+      .then(() => {
+        if (key === "IncludePrerelease") void doCheck();
+      })
       .catch((err) => setUpdMsg(`保存失败：${friendlyInvokeError(err)}`));
   };
 
@@ -223,6 +227,11 @@ export default function UpdatePage({
           >
             {applying ? "更新中…" : "立即更新"}
           </GhostButton>
+          {info?.available && info.source.startsWith("GitHub") && info.download_url ? (
+            <GhostButton onClick={() => void openUrl(info.download_url)}>
+              打开发布页
+            </GhostButton>
+          ) : null}
         </div>
         {applyProgress ? (
           <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
@@ -236,17 +245,18 @@ export default function UpdatePage({
         ) : null}
         <div className="mt-3 text-sm">
           {infoError ? (
-            <span style={{ color: "var(--danger)" }}>
+            <div className="mb-2" style={{ color: "var(--danger)" }}>
               检查更新失败：{infoError}
-            </span>
-          ) : info ? (
+            </div>
+          ) : null}
+          {info ? (
             <span style={{ color: "var(--text-secondary)" }}>
               {info.available
                 ? `发现新版本 ${info.latest_version}${info.is_prerelease ? "（预发布）" : ""}，当前 ${info.current_version}。`
                 : info.is_prerelease
                   ? `最新为预发布 ${info.latest_version}，当前 ${info.current_version} 已是最新正式版。`
                   : `已是最新版本（${info.current_version}）。`}
-              {info.available && info.notes ? (
+              {info.notes ? (
                 <span className="mt-2 block whitespace-pre-wrap">
                   {info.notes}
                 </span>
@@ -258,9 +268,9 @@ export default function UpdatePage({
                   : "GitHub 加速：未加速（直连；去「工具 > 访问加速」应用后，GitHub 请求走加速 IP）"}
               </span>
             </span>
-          ) : (
+          ) : !infoError ? (
             <span style={{ color: "var(--text-muted)" }}>正在检查更新…</span>
-          )}
+          ) : null}
         </div>
         {applyMsg ? (
           <p className="mt-3 text-sm" style={{ color: "var(--warn)" }}>

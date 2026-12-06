@@ -113,7 +113,7 @@ export function RunBar({ inline = false }: { inline?: boolean }) {
     <div
       className={
         inline
-          ? "flex min-w-0 shrink items-center gap-2 overflow-hidden rounded-full px-3 py-1"
+          ? "flex min-w-0 shrink items-center gap-2 rounded-full px-3 py-1"
           : "flex shrink-0 flex-wrap items-center gap-2 px-4 py-2"
       }
       style={
@@ -146,21 +146,21 @@ export function RunBar({ inline = false }: { inline?: boolean }) {
         aria-hidden="true"
       />
       <span
-        className="max-w-[112px] shrink-0 truncate text-sm"
+        className="max-w-[112px] min-w-0 truncate text-sm"
         style={{ color: "var(--text-secondary)" }}
         title={activeName}
       >
         {activeName}
       </span>
       <span
-        className="shrink-0 text-sm tabular-nums"
+        className="hidden shrink-0 text-sm tabular-nums xl:inline"
         style={{ color: "var(--text-muted)" }}
       >
         {status.matches_done} 场 · 关键 {status.key_matches} 场
       </span>
       {elapsedText ? (
         <span
-          className="shrink-0 text-sm tabular-nums"
+          className="hidden shrink-0 text-sm tabular-nums lg:inline"
           style={{ color: "var(--text-muted)" }}
           title="本次运行时长"
         >
@@ -208,11 +208,13 @@ export function RunBar({ inline = false }: { inline?: boolean }) {
           </button>
           {menuOpen ? (
           <div
-            className="absolute right-0 z-40 mt-1 w-48 overflow-hidden rounded-xl py-1"
+            className="absolute right-0 z-40 mt-1 max-h-64 w-48 overflow-y-auto rounded-xl py-1"
             style={{
-              background: "var(--card)",
+              background: "var(--surface-elevated)",
               border: "1px solid var(--border)",
-              backdropFilter: "blur(14px)",
+              backdropFilter: "blur(18px)",
+              WebkitBackdropFilter: "blur(18px)",
+              boxShadow: "0 12px 28px rgba(0, 0, 0, 0.45)",
             }}
             role="menu"
           >

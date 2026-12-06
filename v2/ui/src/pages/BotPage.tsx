@@ -365,6 +365,9 @@ function BotRailLog({ tall }: { tall?: boolean }) {
     const now = Date.now();
     clearedMsRef.current = now;
     setClearedAt(now);
+    atBottomRef.current = true;
+    setAtBottom(true);
+    setUnread(0);
     setMsg("已清空界面缓冲（文件未动）");
     window.setTimeout(() => setMsg(null), 3000);
   };
@@ -1153,7 +1156,10 @@ export default function BotPage({
                   ) : (
                     <AccentButton
                       disabled={busy !== null}
-                      onClick={() => void run("stop", botStop, "停止")}
+                      onClick={() => {
+                        markTransition("stopping");
+                        void run("stop", botStop, "停止");
+                      }}
                     >
                       {busy === "stop" ? "停止中…" : "停止"}
                     </AccentButton>
@@ -1163,14 +1169,14 @@ export default function BotPage({
                       disabled={busy !== null}
                       onClick={() => void run("resume", botResume, "继续")}
                     >
-                      继续（{hotkeySpec}）
+                      {busy === "resume" ? "恢复中…" : `继续（${hotkeySpec}）`}
                     </GhostButton>
                   ) : (
                     <GhostButton
                       disabled={busy !== null || !running}
                       onClick={() => void run("pause", botPause, "暂停")}
                     >
-                      暂停（{hotkeySpec}）
+                      {busy === "pause" ? "暂停中…" : `暂停（${hotkeySpec}）`}
                     </GhostButton>
                   )}
                   <button
@@ -1425,8 +1431,12 @@ export default function BotPage({
         {/* 右栏：全部 / 画面 / 统计 / 日志——左侧边缘拖动调宽（280~520px，
             落本地记忆），右上角收起按钮可折叠成窄条再展开。 */}
         <aside
-          className="relative w-full shrink-0"
-          style={{ width: railCollapsed ? 44 : railWidth }}
+          className="relative w-full shrink-0 lg:w-[var(--rail-w)]"
+          style={
+            {
+              "--rail-w": `${railCollapsed ? 44 : railWidth}px`,
+            } as React.CSSProperties
+          }
         >
           {railCollapsed ? (
             <Card className="flex flex-col items-center p-2">

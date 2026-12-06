@@ -869,7 +869,7 @@ export const WeekChart = memo(function WeekChart({
                   fontSize={10}
                   fontWeight={isToday ? 600 : 400}
                   fill="var(--text-muted)"
-                  opacity={isToday ? 0.9 : 0.6}
+                  opacity={isToday ? 0.95 : 0.85}
                 >
                   {text}
                 </text>

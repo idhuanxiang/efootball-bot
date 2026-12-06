@@ -1955,7 +1955,7 @@ impl BotHost {
         // 兜底：worker 若在 join 超时内没退，停靠的窗口可能还停在屏外。
         #[cfg(target_os = "windows")]
         {
-            let _ = crate::tools::rescue_game_window();
+            let _ = crate::tools::rescue_game_window_inner(self.data_dir(), false);
         }
     }
 

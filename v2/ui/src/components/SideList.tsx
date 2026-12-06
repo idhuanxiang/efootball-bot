@@ -39,17 +39,12 @@ export function SideList({
 
   return (
     <aside
-      className="w-full shrink-0 self-start lg:w-auto"
-      style={{ width: "100%", maxWidth: width }}
+      className="w-full shrink-0 self-start lg:w-[var(--sidelist-w)]"
+      style={{ "--sidelist-w": `${width}px` } as React.CSSProperties}
     >
       <div
+        className="h-auto overflow-y-auto lg:h-[380px]"
         style={{
-          // 三个页面（挂机 / 工具 / 关于）左栏统一高度：项数不同（5/7/2）时
-          // 不能各按内容长，否则切页会看到一条忽长忽短的面板。380 能放下
-          // 工具页 7 项余量更松（原来 300 时挂机页 5 项下面空一小截，
-          // 看着像面板被截断），再多就内部滚动。
-          height: 380,
-          overflowY: "auto",
           borderRadius: 14,
           background: "var(--side-left)",
           border: "1px solid var(--border)",
