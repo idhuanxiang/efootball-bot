@@ -105,9 +105,12 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--weights", default="yolo26n.pt",
                     help="预训练权重；Ultralytics 首次会自动下载。也可用上次的 runs/.../best.pt 续训")
-    ap.add_argument("--epochs", type=int, default=100)
+    ap.add_argument("--epochs", type=int, default=120)
     ap.add_argument("--imgsz", type=int, default=640)
     ap.add_argument("--batch", type=int, default=16)
+    ap.add_argument("--patience", type=int, default=25, help="早停耐心轮数")
+    ap.add_argument("--close-mosaic", type=int, default=20, help="最后 N 轮关闭 mosaic 精调定位框")
+    ap.add_argument("--no-cos-lr", action="store_true", help="关闭余弦学习率衰减（默认开启 cos_lr=True）")
     ap.add_argument("--freeze", type=int, default=0,
                     help="冻结前 N 层骨干网络（如 10 用于基于 best.pt 的快速增量微调；0=全量微调）")
     ap.add_argument("--device", default="", help="留空自动；CPU 写 cpu；NVIDIA 写 0")
@@ -183,6 +186,12 @@ def main() -> None:
         fliplr=0.0,
         flipud=0.0,
         degrees=0.0,
+        cos_lr=not args.no_cos_lr,
+        patience=args.patience,
+        close_mosaic=args.close_mosaic,
+        scale=0.25,
+        translate=0.05,
+        erasing=0.0,
     )
     if args.freeze > 0:
         train_kwargs["freeze"] = args.freeze
