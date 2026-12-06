@@ -995,10 +995,10 @@ impl StudScenario {
             }
             StudScreen::Filter => {
                 // 筛选：上×9 归位 → 下×3（最佳位置）→ A。
+                // 保持在 TrainFilterPosition 直到真正进入 PositionFilter，避免误分类/未进子页时被跳步。
                 self.seq.push_n(BotAction::DpadUp, 9);
                 self.seq.push_n(BotAction::DpadDown, 3);
                 self.seq.push(BotAction::Confirm);
-                self.phase = Phase::TrainPositionSelect;
                 self.seq.next().unwrap_or(BotAction::Nothing)
             }
             _ => self.wait(),
@@ -1043,10 +1043,10 @@ impl StudScenario {
             }
             StudScreen::Filter => {
                 // 筛选：上×9 归位 → 下×9（培育）→ A。
+                // 保持在 TrainFilterTraining 直到真正进入 TrainingFilter。
                 self.seq.push_n(BotAction::DpadUp, 9);
                 self.seq.push_n(BotAction::DpadDown, 9);
                 self.seq.push(BotAction::Confirm);
-                self.phase = Phase::TrainTrainingSelect;
                 self.seq.next().unwrap_or(BotAction::Nothing)
             }
             _ => self.wait(),
@@ -1109,10 +1109,10 @@ impl StudScenario {
             }
             StudScreen::Filter => {
                 // 筛选：上×9 归位 → 下×10（球员评价）→ A。
+                // 保持在 TrainFilterRating 直到真正进入 RatingFilter。
                 self.seq.push_n(BotAction::DpadUp, 9);
                 self.seq.push_n(BotAction::DpadDown, 10);
                 self.seq.push(BotAction::Confirm);
-                self.phase = Phase::TrainRatingSelect;
                 self.seq.next().unwrap_or(BotAction::Nothing)
             }
             _ => self.wait(),

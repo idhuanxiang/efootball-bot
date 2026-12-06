@@ -259,14 +259,15 @@ fn run_netsh(args: &[&str]) -> (i32, String) {
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let mut out = String::new();
+                let mut out_bytes = Vec::new();
                 if let Some(mut stdout) = child.stdout.take() {
-                    let _ = stdout.read_to_string(&mut out);
+                    let _ = stdout.read_to_end(&mut out_bytes);
                 }
+                let mut out = String::from_utf8_lossy(&out_bytes).into_owned();
                 if let Some(mut stderr) = child.stderr.take() {
-                    let mut err = String::new();
-                    let _ = stderr.read_to_string(&mut err);
-                    out.push_str(&err);
+                    let mut err_bytes = Vec::new();
+                    let _ = stderr.read_to_end(&mut err_bytes);
+                    out.push_str(&String::from_utf8_lossy(&err_bytes));
                 }
                 return (status.code().unwrap_or(-1), out);
             }

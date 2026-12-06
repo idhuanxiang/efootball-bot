@@ -847,8 +847,11 @@ Section Uninstall
     DeleteRegKey /ifempty HKCU "${MANUKEY}"
 
     SetShellVarContext current
+    RmDir /r "$INSTDIR\data"
     RmDir /r "$APPDATA\${BUNDLEID}"
     RmDir /r "$LOCALAPPDATA\${BUNDLEID}"
+    RmDir /r "$LOCALAPPDATA\efootball-bot"
+    RmDir /r "$APPDATA\eFootballBot"
   ${EndIf}
 
   !ifmacrodef NSIS_HOOK_POSTUNINSTALL

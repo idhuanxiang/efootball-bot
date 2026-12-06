@@ -873,11 +873,17 @@ fn readiness_inner(host: &BotHost, app: Option<&AppHandle>) -> Readiness {
     };
 
     // OCR：只查模型文件在不在（平台无关的文件检查，不跑推理）。
+    #[cfg(target_os = "windows")]
+    let models = crate::bot_host::resolve_models_dir(&cfg.vision_sidecar.models_dir, host.data_dir());
+    #[cfg(not(target_os = "windows"))]
     let models = models_dir(host);
     let yolo = models.join("yolo").join("yolo26n.onnx");
-    let det = models.join("v6").join("PP-OCRv6_det_small.onnx");
-    let rec = models.join("v6").join("PP-OCRv6_rec_small.onnx");
-    let ocr_ok = yolo.is_file() && det.is_file() && rec.is_file();
+    let det_fp32 = models.join("v6").join("PP-OCRv6_det_small.onnx");
+    let rec_fp32 = models.join("v6").join("PP-OCRv6_rec_small.onnx");
+    let det_int8 = models.join("v6").join("int8").join("PP-OCRv6_det_small_int8.onnx");
+    let rec_int8 = models.join("v6").join("int8").join("PP-OCRv6_rec_small_int8.onnx");
+    let dict = models.join("v6").join("ppocrv6_small_dict.txt");
+    let ocr_ok = yolo.is_file() && (det_fp32.is_file() || det_int8.is_file()) && (rec_fp32.is_file() || rec_int8.is_file()) && dict.is_file();
     if !ocr_ok {
         notes.push(format!("OCR 模型不完整（{} 缺失）", models.display()));
     }

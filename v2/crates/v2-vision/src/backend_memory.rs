@@ -166,7 +166,7 @@ fn parse_entry(text: &str) -> Option<BackendMemoryEntry> {
 
 fn parse_time(s: &str) -> Option<SystemTime> {
     if let Ok(secs) = s.parse::<u64>() {
-        return Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs));
+        return SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs));
     }
     parse_iso8601_utc(s)
 }
@@ -188,22 +188,32 @@ fn parse_iso8601_utc(s: &str) -> Option<SystemTime> {
         t.next()?.parse::<u64>().ok()?,
         t.next()?.parse::<u64>().ok()?,
     );
-    if !(1..=12).contains(&m) || day == 0 || day > 31 || hh > 23 || mm > 59 || ss > 60 {
+    if !(1970..=9999).contains(&y)
+        || !(1..=12).contains(&m)
+        || day == 0
+        || day > 31
+        || hh > 23
+        || mm > 59
+        || ss > 60
+    {
         return None;
     }
-    let days = days_from_civil(y, m, day);
-    Some(SystemTime::UNIX_EPOCH + Duration::from_secs(days * 86400 + hh * 3600 + mm * 60 + ss))
+    let days = days_from_civil(y, m, day)?;
+    let secs = days
+        .checked_mul(86400)?
+        .checked_add(hh * 3600 + mm * 60 + ss)?;
+    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs))
 }
 
 /// Howard Hinnant 的 days-from-civil（1970-01-01 起算天数），无 chrono 也能算 UTC 日期。
-fn days_from_civil(y: u64, m: u64, d: u64) -> u64 {
-    let y = if m <= 2 { y - 1 } else { y } as i64;
+fn days_from_civil(y: u64, m: u64, d: u64) -> Option<u64> {
+    let y = if m <= 2 { y.checked_sub(1)? } else { y } as i64;
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
     let mp = if m > 2 { m - 3 } else { m + 9 } as i64;
     let doy = (153 * mp + 2) / 5 + d as i64 - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    (era * 146097 + doe - 719468) as u64
+    u64::try_from(era * 146097 + doe - 719468).ok()
 }
 
 /// `SystemTime` → `YYYY-MM-DDTHH:MM:SSZ`（UTC）。

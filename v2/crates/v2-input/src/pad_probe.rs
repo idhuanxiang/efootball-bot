@@ -28,7 +28,8 @@ pub struct XInputState {
 }
 
 #[cfg(target_os = "windows")]
-#[link(name = "xinput1_4")]
+#[cfg_attr(target_env = "msvc", link(name = "xinput"))]
+#[cfg_attr(not(target_env = "msvc"), link(name = "xinput1_4"))]
 extern "system" {
     fn XInputGetState(dw_user_index: u32, p_state: *mut XInputState) -> u32;
 }

@@ -100,6 +100,7 @@ type PcapOpenLiveFn =
 type PcapCompileFn =
     unsafe extern "C" fn(*mut PcapT, *mut BpfProgram, *const c_char, c_int, u32) -> c_int;
 type PcapSetfilterFn = unsafe extern "C" fn(*mut PcapT, *mut BpfProgram) -> c_int;
+type PcapFreecodeFn = unsafe extern "C" fn(*mut BpfProgram);
 type PcapNextExFn = unsafe extern "C" fn(*mut PcapT, *mut *mut PcapPkthdr, *mut *const u8) -> c_int;
 type PcapCloseFn = unsafe extern "C" fn(*mut PcapT);
 type PcapGeterrFn = unsafe extern "C" fn(*mut PcapT) -> *const c_char;
@@ -111,6 +112,7 @@ struct PcapLib {
     open_live: PcapOpenLiveFn,
     compile: PcapCompileFn,
     setfilter: PcapSetfilterFn,
+    freecode: PcapFreecodeFn,
     next_ex: PcapNextExFn,
     close: PcapCloseFn,
     // pcap_geterr：加载时校验导出存在即可（错误文本走各函数的 errbuf），
@@ -124,6 +126,17 @@ impl PcapLib {
         let wide: Vec<u16> = "wpcap.dll\0".encode_utf16().collect();
         let module = unsafe { LoadLibraryW(PCWSTR::from_raw(wide.as_ptr())) }
             .map_err(|_| NetError::Unavailable("未找到 wpcap.dll（需安装 Npcap）".to_string()))?;
+        struct ModuleGuard(Option<HMODULE>);
+        impl Drop for ModuleGuard {
+            fn drop(&mut self) {
+                if let Some(m) = self.0 {
+                    unsafe {
+                        let _ = windows::Win32::Foundation::FreeLibrary(m);
+                    }
+                }
+            }
+        }
+        let mut guard = ModuleGuard(Some(module));
         unsafe fn load_fn<F>(module: HMODULE, name: &[u8]) -> Option<F> {
             use windows::Win32::System::LibraryLoader::GetProcAddress;
             let proc = GetProcAddress(module, PCSTR::from_raw(name.as_ptr()));
@@ -141,6 +154,8 @@ impl PcapLib {
             .ok_or_else(|| NetError::Unavailable("wpcap.dll 缺少 pcap_compile".to_string()))?;
         let setfilter = unsafe { load_fn(module, b"pcap_setfilter\0") }
             .ok_or_else(|| NetError::Unavailable("wpcap.dll 缺少 pcap_setfilter".to_string()))?;
+        let freecode = unsafe { load_fn(module, b"pcap_freecode\0") }
+            .ok_or_else(|| NetError::Unavailable("wpcap.dll 缺少 pcap_freecode".to_string()))?;
         let next_ex = unsafe { load_fn(module, b"pcap_next_ex\0") }
             .ok_or_else(|| NetError::Unavailable("wpcap.dll 缺少 pcap_next_ex".to_string()))?;
         let close = unsafe { load_fn(module, b"pcap_close\0") }
@@ -148,6 +163,7 @@ impl PcapLib {
         // 校验 pcap_geterr 导出存在（运行时错误文本走 errbuf，不保存指针）。
         let _geterr: PcapGeterrFn = unsafe { load_fn(module, b"pcap_geterr\0") }
             .ok_or_else(|| NetError::Unavailable("wpcap.dll 缺少 pcap_geterr".to_string()))?;
+        guard.0 = None;
         Ok(Self {
             module,
             findalldevs,
@@ -155,6 +171,7 @@ impl PcapLib {
             open_live,
             compile,
             setfilter,
+            freecode,
             next_ex,
             close,
         })
@@ -289,7 +306,9 @@ impl PcapCapture {
                 unsafe { (lib.close)(handle) };
                 continue;
             }
-            if unsafe { (lib.setfilter)(handle, &mut prog) } != 0 {
+            let set_rc = unsafe { (lib.setfilter)(handle, &mut prog) };
+            unsafe { (lib.freecode)(&mut prog) };
+            if set_rc != 0 {
                 unsafe { (lib.close)(handle) };
                 continue;
             }

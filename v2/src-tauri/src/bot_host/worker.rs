@@ -474,7 +474,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         models_dir,
         ep,
         vision_options,
-        backend_wgc,
+        _cfg_wgc,
         pad_backend,
         hide_physical,
         ocr_engine,
@@ -573,6 +573,7 @@ fn worker_loop_windows(deps: LoopDeps) {
             }
         }
     };
+    let backend_wgc = capturer.backend_name() == "wgc";
     lock(&state).push_log(
         "info",
         format!(
@@ -748,7 +749,7 @@ fn worker_loop_windows(deps: LoopDeps) {
     // 在后台线程做），成功则停到虚拟屏左上角，失败记 warn 回退屏外停靠。
     let mut parker = None;
     let mut park_target = parker::ParkTarget::Offscreen;
-    let mut virtual_parked = false;
+    let mut virtual_display_enabled = false;
     {
         let (cfg_enabled, vpark) = lock(&engine)
             .as_ref()
@@ -780,6 +781,7 @@ fn worker_loop_windows(deps: LoopDeps) {
                         lock(state_ref).push_log(level, msg.to_string());
                     };
                     if let Some(screen) = virtual_display::ensure_enabled(w, h, &mut log) {
+                        virtual_display_enabled = true;
                         park_target = parker::ParkTarget::Virtual {
                             x: screen.x,
                             y: screen.y,
@@ -799,7 +801,6 @@ fn worker_loop_windows(deps: LoopDeps) {
                         }
                         if matches!(park_target, parker::ParkTarget::Virtual { .. }) {
                             lock(&state).push_log("info", "游戏窗口已停靠到虚拟显示器");
-                            virtual_parked = true;
                         } else {
                             lock(&state).push_log("info", "游戏窗口已停靠到屏幕外");
                         }
@@ -826,7 +827,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         last_game_check: None,
         parker,
         park_target,
-        virtual_parked,
+        virtual_parked: virtual_display_enabled,
         blind: parker::ParkedBlindWatch::new(),
         last_blind: Instant::now(),
         blind_unparked: false,
@@ -881,9 +882,9 @@ fn worker_loop_windows(deps: LoopDeps) {
     // 否则 process::exit 会跳过 drop，窗口留在屏外。
     // G-虚拟显示器：窗口已还原回原位后，再停用本次会话用的虚拟显示器
     //（C# 挂机结束时 TryDisable 同款；下次挂机自动重新激活）。
-    let virtual_parked = tick_state.virtual_parked;
+    let virtual_display_enabled = tick_state.virtual_parked;
     drop(tick_state);
-    if virtual_parked {
+    if virtual_display_enabled {
         let state_ref = &state;
         let mut log = |level: &str, msg: &str| {
             lock(state_ref).push_log(level, msg.to_string());
@@ -1044,6 +1045,8 @@ fn do_restart_game(
         note_restart(engine, false);
         return (false, tick.hwnd);
     }
+    // 旧进程已杀干净：立即清除旧停靠实例，防止后续步骤失败时 Parker::drop 对死/复用 HWND 调 SetWindowPos。
+    let _ = tick.parker.take();
     // ③ 拉起：Steam 链路优先，等 8s 见进程才报成功，否则回退 exe 直启。
     let launch_cfg = AppConfig::load_from(&config_path(&tick.data_dir), false).unwrap_or_default();
     match crate::tools::try_launch_game(&launch_cfg) {
@@ -1079,6 +1082,7 @@ fn do_restart_game(
         note_restart(engine, false);
         return (false, tick.hwnd);
     };
+    tick.hwnd = new_hwnd;
     if stop.load(Ordering::Relaxed) {
         log(state, "info", "重启游戏已取消（用户停止）".to_string());
         note_restart(engine, false);
@@ -1097,6 +1101,7 @@ fn do_restart_game(
     };
     match rebuilt {
         Ok(c) => {
+            tick.backend_wgc = c.backend_name() == "wgc";
             tick.capturer = frame_ring::TappingCapturer::new(c, Arc::clone(&tick.ring));
             tick.stale = tick.capturer.stale();
             tick.last_rebuild_attempt = None;
@@ -1387,8 +1392,10 @@ fn handle_pad_rebuild(
         }
     }
     if failures == 0 {
-        if let Some(e) = lock(engine).as_mut() {
-            e.note_pad_submit_ok();
+        if matches!(pad, WorkerPad::Vigem(_)) {
+            if let Some(e) = lock(engine).as_mut() {
+                e.note_pad_submit_ok();
+            }
         }
         return false;
     }
@@ -1461,6 +1468,7 @@ fn worker_loop_windows_tick(
     pad: &mut WorkerPad,
 ) -> bool {
     let mut engine_stopped = false;
+    let mut last_step_errored = false;
     // G31 心跳：每 30 分钟写一行（只写文件，不进内存环），定位死亡时间。
     let mut last_heartbeat = Instant::now();
     let reason = loop {
@@ -1597,6 +1605,10 @@ fn worker_loop_windows_tick(
             };
             let outcome = match rebuilt {
                 Some(Ok(c)) => {
+                    tick.backend_wgc = c.backend_name() == "wgc";
+                    if !tick.backend_wgc {
+                        let _ = tick.parker.take();
+                    }
                     tick.capturer = frame_ring::TappingCapturer::new(c, Arc::clone(&tick.ring));
                     tick.stale = tick.capturer.stale();
                     tick.stale
@@ -1682,8 +1694,11 @@ fn worker_loop_windows_tick(
                         st.push_log("info", format!("动作：{action}"));
                     }
                     st.last_action = Some(action);
-                    st.last_error = None;
+                    if last_step_errored {
+                        st.last_error = None;
+                    }
                 }
+                last_step_errored = had_error;
                 if let Some(err) = error_desc.clone() {
                     st.note_error(err);
                 }

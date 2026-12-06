@@ -228,7 +228,7 @@ fn encode_png_rgb(img: &Bgra<'_>) -> Result<Vec<u8>, UnlimitedOcrError> {
     let need = (img.h as u64)
         .saturating_mul(img.stride as u64)
         .min(usize::MAX as u64) as usize;
-    if img.data.len() < need || img.w == 0 || img.h == 0 {
+    if img.data.len() < need || img.w == 0 || img.h == 0 || img.stride < img.w.saturating_mul(4) {
         return Err(UnlimitedOcrError::Encode(format!(
             "BGRA 帧越界：{}x{} stride={} 数据 {} 字节",
             img.w,

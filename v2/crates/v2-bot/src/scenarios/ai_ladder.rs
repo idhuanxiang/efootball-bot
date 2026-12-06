@@ -161,6 +161,7 @@ pub struct AiLadderScenario {
     seq: Seq,
     phase: AlPhase,
     attempts: i32,
+    category_attempts: u32,
     hub_try: i32,
     hub_round: i32,
     hub_ocr_pinned: Option<i32>,
@@ -197,6 +198,7 @@ impl AiLadderScenario {
             seq: Seq::new(),
             phase: AlPhase::Flow,
             attempts: 0,
+            category_attempts: 0,
             hub_try: 0,
             hub_round: 0,
             hub_ocr_pinned: None,
@@ -285,10 +287,11 @@ impl AiLadderScenario {
         if self.streak < 1 {
             return BotAction::Wait(800);
         }
-        if self.attempts >= 5 {
+        if self.category_attempts >= 5 {
+            self.category_attempts = 0;
             return BotAction::Back;
         }
-        self.attempts += 1;
+        self.category_attempts += 1;
         self.seq.push_n(BotAction::DpadLeft, 2);
         self.seq.push(BotAction::Confirm);
         // 乐观进入主页阶段：A 后的组别主页在识别退化机器上可能认不出，
@@ -424,6 +427,7 @@ impl AiLadderScenario {
         }
         if on_home {
             self.home_round = 0;
+            self.category_attempts = 0;
         }
         // 盖层弹窗：先 A 清掉，绝不在弹窗上盲归位。
         if popup_on_top(obs) {

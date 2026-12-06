@@ -441,7 +441,17 @@ fn swap_exe(new_exe: &Path) -> Result<PathBuf, String> {
     // 上次更新的 .old 还在（上次 --updated 清理失败），先删掉，避免改名冲突。
     let _ = fs::remove_file(&old);
     fs::rename(&current, &old).map_err(|e| format!("重命名当前程序失败：{e}"))?;
-    match fs::rename(new_exe, &current) {
+    let move_result = fs::rename(new_exe, &current).or_else(|e| {
+        // 跨卷（如 data_dir 在 C: 而 exe 在 D:）时 fs::rename 报 EXDEV，回退 copy + remove。
+        if e.raw_os_error() == Some(17) {
+            fs::copy(new_exe, &current).map(|_| {
+                let _ = fs::remove_file(new_exe);
+            })
+        } else {
+            Err(e)
+        }
+    });
+    match move_result {
         Ok(()) => Ok(old),
         Err(e) => {
             // 回滚：把 `.old` 改回原名。这一步失败就是**用户手里没有 exe 了**
@@ -607,6 +617,18 @@ fn try_delta(
 }
 
 fn apply_update_inner(host: &BotHost, app: &AppHandle) -> Result<String, String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static APPLYING: AtomicBool = AtomicBool::new(false);
+    if APPLYING.swap(true, Ordering::SeqCst) {
+        return Err("更新正在进行中，请勿重复点击".to_string());
+    }
+    struct ApplyGuard;
+    impl Drop for ApplyGuard {
+        fn drop(&mut self) {
+            APPLYING.store(false, Ordering::SeqCst);
+        }
+    }
+    let _apply_guard = ApplyGuard;
     let info = check_update_inner(host)?;
     if !info.available {
         return Err("当前已是最新版本，无需更新".to_string());
@@ -636,13 +658,16 @@ fn apply_update_inner(host: &BotHost, app: &AppHandle) -> Result<String, String>
     let tmp_dir = data_dir.join("tmp").join("update").join(&guid);
     fs::create_dir_all(&tmp_dir).map_err(|e| format!("创建更新临时目录失败：{e}"))?;
     append_update_log(&data_dir, &format!("开始更新到 {version}（{guid}）"));
-    let file_name = info
+    let raw_name = info
         .download_url
-        .rsplit('/')
+        .split(['?', '#'])
         .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("update.bin")
-        .to_string();
+        .unwrap_or("")
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .unwrap_or("update.bin");
+    let file_name = raw_name.to_string();
     let tmp_file = tmp_dir.join(&file_name);
     let emit = |phase: &str, downloaded: u64, total: Option<u64>| {
         let _ = app.emit(
@@ -727,12 +752,13 @@ fn apply_update_inner(host: &BotHost, app: &AppHandle) -> Result<String, String>
     let mut cmd = Command::new(&current);
     cmd.arg("--updated");
     v2_core::hide_console_window(&mut cmd);
-    cmd.spawn().map_err(|e| {
-        format!(
-            "启动新版本失败（旧版备份在 {}，可手动恢复）：{e}",
+    if let Err(e) = cmd.spawn() {
+        let _ = fs::rename(&old, &current);
+        return Err(format!(
+            "启动新版本失败（已尝试回滚；旧版备份在 {}）：{e}",
             old.display()
-        )
-    })?;
+        ));
+    }
     emit("重启中", 0, info.size);
     append_update_log(&data_dir, "新实例已启动，当前进程退出");
     host.shutdown();

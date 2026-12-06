@@ -160,7 +160,10 @@ pub fn has_dialog_confirm_words(obs: &Observation) -> bool {
         || obs.contains_joined("确认")
         || obs.contains_joined("是否")
         || obs.contains_joined("OK")
-        || obs.contains_joined("是")
+        || obs
+            .words
+            .iter()
+            .any(|w| crate::ocr_norm::normalize_text(&w.text) == "是")
 }
 
 /// 筛选页「卡片类型」行是否已设置（右侧值 ≠「无」；固定行带：

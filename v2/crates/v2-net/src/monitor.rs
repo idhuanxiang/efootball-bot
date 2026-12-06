@@ -572,7 +572,12 @@ impl NetMonitor {
                             // P1-12：行写失败不再 `let _ =` 吞掉——记进粘性记录
                             //（路径 + 原因），快照 note 对外报出；写成功后清除。
                             // 磁盘恢复后下一轮即恢复记录，不用重启监控。
-                            match writeln!(f, "{date},{time},{label},{ip},{ms}") {
+                            let csv_label = if label.contains([',', '"', '\r', '\n']) {
+                                format!("\"{}\"", label.replace('"', "\"\""))
+                            } else {
+                                label.clone()
+                            };
+                            match writeln!(f, "{date},{time},{csv_label},{ip},{ms}") {
                                 Ok(()) => shared.csv_write_error = None,
                                 Err(e) => {
                                     let msg =
