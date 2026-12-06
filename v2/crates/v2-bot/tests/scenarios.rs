@@ -1368,6 +1368,7 @@ fn stud_train_full_chain_one_skill_card() {
     assert_eq!(s.step(&st_filter(), &c), BotAction::Wait(300));
     // 最佳位置子页入口：上×9 下×3 A（13 键）。
     assert_eq!(pump(&mut s, &st_filter(), &c, 13), BotAction::Confirm);
+    assert_eq!(s.step(&st_position_filter(), &c), BotAction::Wait(300));
     // 归顶上×9，再逐项下+确认 12 类，最后 B。
     assert_eq!(
         pump(&mut s, &st_position_filter(), &c, 9),
@@ -1380,6 +1381,7 @@ fn stud_train_full_chain_one_skill_card() {
     assert_eq!(s.step(&st_position_filter(), &c), BotAction::Back);
     // 培育子页入口：上×9 下×9 A（19 键）。
     assert_eq!(pump(&mut s, &st_filter(), &c, 19), BotAction::Confirm);
+    assert_eq!(s.step(&st_training_filter(), &c), BotAction::Wait(300));
     // 归顶上×9，帧含「未完成培育」即按 A。
     assert_eq!(
         pump(&mut s, &st_training_filter(), &c, 9),
@@ -1389,6 +1391,7 @@ fn stud_train_full_chain_one_skill_card() {
     assert_eq!(s.step(&st_training_filter(), &c), BotAction::Back);
     // 球员评价子页入口：上×9 下×10 A（20 键）。
     assert_eq!(pump(&mut s, &st_filter(), &c, 20), BotAction::Confirm);
+    assert_eq!(s.step(&st_rating_filter(), &c), BotAction::Wait(300));
     // 归顶上×9，下×4 到最后一档，A 选定，B 返回。
     assert_eq!(pump(&mut s, &st_rating_filter(), &c, 9), BotAction::DpadUp);
     assert_eq!(

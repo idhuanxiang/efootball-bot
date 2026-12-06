@@ -717,6 +717,7 @@ fn stud_train_two_skill_cards_full_run_then_stops() {
     assert_eq!(s.step(&st_filter(), &c), BotAction::PressY);
     assert_eq!(s.step(&st_filter(), &c), BotAction::Wait(300));
     assert_eq!(pump(&mut s, &st_filter(), &c, 13), BotAction::Confirm);
+    assert_eq!(s.step(&st_position_filter(), &c), BotAction::Wait(300));
     assert_eq!(
         pump(&mut s, &st_position_filter(), &c, 9),
         BotAction::DpadUp
@@ -727,6 +728,7 @@ fn stud_train_two_skill_cards_full_run_then_stops() {
     );
     assert_eq!(s.step(&st_position_filter(), &c), BotAction::Back);
     assert_eq!(pump(&mut s, &st_filter(), &c, 19), BotAction::Confirm);
+    assert_eq!(s.step(&st_training_filter(), &c), BotAction::Wait(300));
     assert_eq!(
         pump(&mut s, &st_training_filter(), &c, 9),
         BotAction::DpadUp
@@ -734,6 +736,7 @@ fn stud_train_two_skill_cards_full_run_then_stops() {
     assert_eq!(s.step(&st_training_filter(), &c), BotAction::Confirm);
     assert_eq!(s.step(&st_training_filter(), &c), BotAction::Back);
     assert_eq!(pump(&mut s, &st_filter(), &c, 20), BotAction::Confirm);
+    assert_eq!(s.step(&st_rating_filter(), &c), BotAction::Wait(300));
     assert_eq!(pump(&mut s, &st_rating_filter(), &c, 9), BotAction::DpadUp);
     assert_eq!(
         pump(&mut s, &st_rating_filter(), &c, 4),

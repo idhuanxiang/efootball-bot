@@ -74,6 +74,10 @@ impl Scenario for Stub {
     fn on_match_ended(&mut self, _cfg: &AppConfig) {
         *self.ended.lock().unwrap() = true;
     }
+
+    fn is_at_menu(&self, obs: &Observation) -> bool {
+        obs.words.iter().any(|w| w.text.contains("前往比赛"))
+    }
 }
 
 fn engine() -> BotEngine {
