@@ -1538,7 +1538,7 @@ fn count_class_scored(obs: &Observation, class: i32, min_score: f32) -> usize {
 ///
 /// 「跳过比赛✅」横幅右端的绿勾会被 YOLO 当成确认按钮，真正的确认按钮永远在
 /// 画面中部/底部——按位置剔除，避免它把整帧从 InMatch 抢成 HasConfirm。
-fn banner_corner_confirms(obs: &Observation, min_score: f32) -> usize {
+pub(crate) fn banner_corner_confirms(obs: &Observation, min_score: f32) -> usize {
     obs.detects
         .iter()
         .filter(|d| {

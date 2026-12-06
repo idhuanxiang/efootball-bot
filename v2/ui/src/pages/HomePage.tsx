@@ -193,13 +193,17 @@ export default function HomePage({
   );
   // B8：事件流连上后用 bot-event（结构化），未连上时回退 get_logs 轮询。
   const { events: liveEvents, connected: eventsConnected } = useBotEvents();
-  const recentRows = useMemo(
-    () =>
-      eventsConnected
-        ? toRecentRows(liveEvents)
-        : toRecentRows(events),
-    [eventsConnected, liveEvents, events],
-  );
+  const recentRows = useMemo(() => {
+    const seen = new Set<string>();
+    const merged = [...liveEvents, ...events].filter((event) => {
+      const key = JSON.stringify([event.ts, event.level, event.message]);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    merged.sort((a, b) => b.ts.localeCompare(a.ts));
+    return toRecentRows(merged);
+  }, [liveEvents, events]);
 
   const loadStats = useCallback(async () => {
     try {
@@ -214,7 +218,7 @@ export default function HomePage({
   const loadEvents = useCallback(async () => {
     try {
       const entries = await getLogs(50);
-      const next = entries.filter(isNotable).slice(-8);
+      const next = entries.filter(isNotable);
       // 回退轮询：内容不变时不换引用，最近事件区不重渲染。
       setEvents((prev) =>
         prev.length === next.length &&
@@ -258,8 +262,8 @@ export default function HomePage({
 
   // B8：事件流未连上时才轮询 get_logs 做回退；连上后停轮询，走 bot-event。
   useEffect(() => {
-    if (eventsConnected) return;
     void loadEvents();
+    if (eventsConnected) return;
     const t = window.setInterval(loadEvents, 5000);
     return () => window.clearInterval(t);
   }, [loadEvents, eventsConnected]);

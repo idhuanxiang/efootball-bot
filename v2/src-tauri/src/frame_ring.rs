@@ -179,17 +179,29 @@ pub struct TappingCapturer {
     ring: FrameRing,
     stale: Arc<Mutex<StaleTracker>>,
     last_encode: Instant,
+    fresh_frame_black: Option<bool>,
 }
 
 #[cfg(target_os = "windows")]
 impl TappingCapturer {
     #[must_use]
     pub fn new(inner: Box<dyn v2_vision::Capturer>, ring: FrameRing) -> Self {
+        let mut stale = StaleTracker::new();
+        stale.note_frame(Instant::now());
+        Self::with_tracker(inner, ring, Arc::new(Mutex::new(stale)))
+    }
+
+    pub fn with_tracker(
+        inner: Box<dyn v2_vision::Capturer>,
+        ring: FrameRing,
+        stale: Arc<Mutex<StaleTracker>>,
+    ) -> Self {
         Self {
             inner,
             ring,
-            stale: Arc::new(Mutex::new(StaleTracker::new())),
+            stale,
             last_encode: Instant::now() - ENCODE_MIN_INTERVAL,
+            fresh_frame_black: None,
         }
     }
 
@@ -197,6 +209,10 @@ impl TappingCapturer {
     #[must_use]
     pub fn stale(&self) -> Arc<Mutex<StaleTracker>> {
         Arc::clone(&self.stale)
+    }
+
+    pub fn take_frame_black(&mut self) -> Option<bool> {
+        self.fresh_frame_black.take()
     }
 
     /// 后端名（诊断用）。
@@ -212,13 +228,14 @@ impl v2_vision::Capturer for TappingCapturer {
         let frame = self.inner.next_frame(timeout_ms)?;
         let now = Instant::now();
         if let Some(f) = frame.as_ref() {
+            let black = f.mostly_black();
+            self.fresh_frame_black = Some(black);
             if let Ok(mut stale) = self.stale.lock() {
                 stale.note_frame(now);
             }
             // 编码节流 500ms：只在间隔到时才编码写环。
             if now.duration_since(self.last_encode) >= ENCODE_MIN_INTERVAL {
                 self.last_encode = now;
-                let black = f.mostly_black();
                 if let Some((png, w, h)) =
                     encode_frame_png(&f.bgra, f.w, f.h, f.stride, PREVIEW_MAX_WIDTH)
                 {

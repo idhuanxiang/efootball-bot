@@ -22,7 +22,7 @@ import type { BotEvent } from "./api";
  * 非 Tauri 环境（纯浏览器预览）下 listen 不可用，同样回退轮询。
  */
 
-const MAX_EVENTS = 200;
+const MAX_EVENTS = 1200;
 
 function eventKey(e: BotEvent): string {
   return `${e.ts}|${e.level}|${e.kind ?? ""}|${e.message}`;
@@ -42,7 +42,7 @@ export function normalizeBotEvent(raw: unknown): BotEvent | null {
     module: str(r.module),
     kind: str(r.kind),
     action: str(r.action),
-    session: str(r.session),
+    session: str(r.session_id) ?? str(r.session),
     match_id: str(r.match_id),
   };
 }
@@ -50,7 +50,7 @@ export function normalizeBotEvent(raw: unknown): BotEvent | null {
 interface BotEventContextValue {
   /** 事件流是否已连上（listen 成功且收到过事件不作为必要条件）。 */
   connected: boolean;
-  /** 最新在前，最多 200 条。 */
+  /** 最新在前，最多 1200 条。 */
   events: BotEvent[];
 }
 

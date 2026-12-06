@@ -242,6 +242,9 @@ fn worker_loop_degraded(deps: LoopDeps, reason: String) {
         }
         thread::sleep(TICK_INTERVAL);
     };
+    if let Some(engine) = lock(&engine).as_mut() {
+        engine.end_daily_session();
+    }
     finish_worker(&state, &stop, stop_reason);
 }
 
@@ -266,7 +269,6 @@ struct WindowsTickState {
     /// G-虚拟显示器：本次会话是否用了虚拟屏停靠（结束时 `try_disable` 用）。
     virtual_parked: bool,
     blind: parker::ParkedBlindWatch,
-    last_blind: Instant,
     /// 盲视触发过还原后，本会话不再重新停靠（避免“停靠→黑帧→还原→停靠”死循环）。
     blind_unparked: bool,
     watcher: NotifyWatcher,
@@ -513,31 +515,32 @@ fn worker_loop_windows(deps: LoopDeps) {
             cfg.unlimited_ocr.clone(),
         )
     };
-    // G09-①：把真实游戏窗口句柄传给 open_capturer（原先传 0）；
-    // 找不到时记日志并继续用 0（不挡启动）。
-    let hwnd = match crate::tools::find_game_window() {
-        Some(h) => {
-            let v = h.0 as isize;
-            lock(&state).push_log("info", format!("定位到游戏窗口 hwnd={v}"));
-            v
-        }
-        None => {
-            // 最小化窗口 WGC 抓不到：明确告诉用户先还原窗口，而不是含糊的
-            // “未找到窗口”（`find_game_window` 已跳过最小化窗口）。
-            if crate::tools::game_window_minimized() {
-                lock(&state).push_log(
-                    "warn",
-                    "游戏窗口已最小化（WGC 无法捕获最小化窗口），请先还原窗口；捕获器用 hwnd=0 启动",
-                );
+    let hwnd = if let Some(hwnd) = crate::tools::find_game_window() {
+        hwnd.0 as isize
+    } else {
+        lock(&state).push_log("info", "等待 eFootball 窗口打开并还原");
+        let found = wait_for_game_window_stop_aware(
+            &|| crate::tools::find_game_window().map(|h| (h.0 as isize, String::new())),
+            &client_size_of,
+            &stop,
+            restart::WINDOW_WAIT,
+        );
+        let Some((hwnd, _)) = found else {
+            let reason = if stop.load(Ordering::Relaxed) {
+                StopReason::UserStop
             } else {
-                lock(&state).push_log(
-                    "warn",
-                    "未定位到游戏窗口（游戏可能未启动），捕获器用 hwnd=0 启动",
-                );
-            }
-            0
-        }
+                lock(&state).note_error("等待 eFootball 窗口超时，请打开游戏后重试".to_string());
+                notify.session_stop();
+                let (ok, msg) = audio::set_game_muted(false);
+                lock(&state).push_log(if ok { "info" } else { "warn" }, msg);
+                StopReason::GameWindowGone
+            };
+            finish_worker(&state, &stop, reason);
+            return;
+        };
+        hwnd
     };
+    lock(&state).push_log("info", format!("定位到游戏窗口 hwnd={hwnd}"));
     // W3-B(a)：按配置 + 真实 hwnd 开捕获器（`open_capturer_with_data_dir`，
     // 偏好文件落真实数据目录）；首选后端打不开时走一次 `"auto"` 完整探测链
     //（WGC → DXGI → GDI，与 C# 熔断降级链同顺序），再失败才退降级循环——
@@ -837,7 +840,6 @@ fn worker_loop_windows(deps: LoopDeps) {
         park_target,
         virtual_parked: virtual_display_enabled,
         blind: parker::ParkedBlindWatch::new(),
-        last_blind: Instant::now(),
         blind_unparked: false,
         watcher: NotifyWatcher::new(),
         ring: Arc::clone(&ring),
@@ -1008,6 +1010,7 @@ fn do_restart_game(
         return (false, tick.hwnd);
     }
     // ① 停停靠看门狗（不还原；C# `StopWatchdogOnly`）。
+    let was_parked = tick.parker.is_some() && !tick.blind_unparked;
     if let Some(p) = tick.parker.as_mut() {
         p.stop_watchdog_only();
     }
@@ -1034,8 +1037,7 @@ fn do_restart_game(
             drop(p); // 还原窗口（Parker::drop → stop）。
         }
         // 旧窗口还在：重新停靠（尽力而为；沿用本次会话的停靠目标）。
-        if tick.hwnd != 0 && tick.backend_wgc {
-            tick.blind_unparked = false;
+        if was_parked && tick.hwnd != 0 {
             match parker::Parker::start_with_target(tick.hwnd, &tick.data_dir, tick.park_target) {
                 Ok(p) => {
                     // P2-14：停靠记录落盘失败要记 error（崩溃后无法按记录还原窗口）。
@@ -1108,11 +1110,18 @@ fn do_restart_game(
             }
         }
     };
+    let capture_rebound = rebuilt.is_ok();
     match rebuilt {
         Ok(c) => {
             tick.backend_wgc = c.backend_name() == "wgc";
-            tick.capturer = frame_ring::TappingCapturer::new(c, Arc::clone(&tick.ring));
-            tick.stale = tick.capturer.stale();
+            tick.capturer = frame_ring::TappingCapturer::with_tracker(
+                c,
+                Arc::clone(&tick.ring),
+                Arc::clone(&tick.stale),
+            );
+            if let Ok(mut stale) = tick.stale.lock() {
+                stale.note_frame(Instant::now());
+            }
             tick.last_rebuild_attempt = None;
             tick.last_hwnd_gone = None;
             tick.hwnd = new_hwnd;
@@ -1126,8 +1135,7 @@ fn do_restart_game(
             );
         }
     }
-    tick.blind_unparked = false;
-    if tick.backend_wgc {
+    if was_parked && capture_rebound && matches!(tick.capturer.backend_name(), "wgc" | "gdi") {
         match parker::Parker::start_with_target(new_hwnd, &tick.data_dir, tick.park_target) {
             Ok(p) => {
                 // P2-14：停靠记录落盘失败要记 error（崩溃后无法按记录还原窗口）。
@@ -1349,8 +1357,9 @@ fn handle_pad_rebuild(
             if verdict == ProxySeenVerdict::FailDeployedAfterStart {
                 tick.proxy_rebuild_pending_verdict = false;
                 lock(state).note_error(
-                    "代理 DLL 未被游戏加载：游戏启动早于代理 DLL 投放，运行中的游戏进程不会加载新投放的代理 DLL；请完全退出游戏后重新启动，再开始挂机"
-                        .to_string(),
+                    format!(
+                        "游戏启动早于手柄代理投放。请完全退出 eFootball，重启后再开始挂机。{STEAM_INPUT_HELP}"
+                    ),
                 );
                 return true;
             }
@@ -1538,8 +1547,9 @@ fn worker_loop_windows_tick(
                             );
                         } else {
                             lock(state).note_error(
-                                "代理 DLL 未被游戏加载：游戏进程没有读手柄共享内存（可能在投放代理 DLL 之前就已启动游戏）；请完全退出游戏后重新启动，挂机本身继续运行"
-                                    .to_string(),
+                                format!(
+                                    "当前游戏进程尚未加载手柄代理。请完全退出 eFootball 后重新启动。{STEAM_INPUT_HELP}"
+                                ),
                             );
                         }
                     }
@@ -1619,8 +1629,11 @@ fn worker_loop_windows_tick(
                     if !tick.backend_wgc {
                         let _ = tick.parker.take();
                     }
-                    tick.capturer = frame_ring::TappingCapturer::new(c, Arc::clone(&tick.ring));
-                    tick.stale = tick.capturer.stale();
+                    tick.capturer = frame_ring::TappingCapturer::with_tracker(
+                        c,
+                        Arc::clone(&tick.ring),
+                        Arc::clone(&tick.stale),
+                    );
                     tick.stale
                         .lock()
                         .map(|mut s| s.note_rebuild(true, now))
@@ -1872,6 +1885,7 @@ fn worker_loop_windows_tick(
         match tick_result {
             Ok(None) => break StopReason::EngineStop,
             Ok(Some((stopped, had_error, restart_requested))) => {
+                apply_finished_match(engine, state, &tick.data_dir);
                 if stopped {
                     engine_stopped = true;
                     break StopReason::EngineStop;
@@ -1881,8 +1895,6 @@ fn worker_loop_windows_tick(
                 if handle_pad_rebuild(engine, state, pad, tick, now) {
                     break StopReason::EngineStop;
                 }
-                // G-match_id：排出刚关场的对局记录（最近对局 + 归档 + 结束日志）。
-                apply_finished_match(engine, state, &tick.data_dir);
                 // G11：场景请求重启 → 在 worker 循环内执行重启编排。
                 if restart_requested {
                     let (ok, _) = do_restart_game(engine, state, tick, stop);
@@ -1897,25 +1909,20 @@ fn worker_loop_windows_tick(
                     continue;
                 }
                 // G24：停靠盲视看门狗（每拍检查，间隔 ≥1s 才计一次）。
-                if tick.parker.is_some() && !tick.backend_wgc && !tick.blind_unparked {
-                    let black = tick
-                        .ring
-                        .lock()
-                        .ok()
-                        .and_then(|g| g.as_ref().map(|f| f.black))
-                        .unwrap_or(false);
-                    if black && now.duration_since(tick.last_blind) >= parker::BLIND_MIN_INTERVAL {
-                        tick.last_blind = now;
-                        if tick.blind.observe(true, false, true, now) {
-                            if let Some(p) = tick.parker.take() {
-                                drop(p);
-                                tick.blind_unparked = true;
-                                lock(state).push_log(
-                                    "info",
-                                    "停靠盲视：连续 3 帧全黑，已还原游戏窗口（本会话不再停靠）",
-                                );
-                            }
-                        }
+                let fresh_frame_black = tick.capturer.take_frame_black();
+                if tick.parker.is_some()
+                    && !tick.backend_wgc
+                    && !tick.blind_unparked
+                    && fresh_frame_black
+                        .is_some_and(|black| tick.blind.observe(true, false, black, now))
+                {
+                    if let Some(p) = tick.parker.take() {
+                        drop(p);
+                        tick.blind_unparked = true;
+                        lock(state).push_log(
+                            "info",
+                            "停靠盲视：连续 3 帧全黑，已还原游戏窗口（本会话不再停靠）",
+                        );
                     }
                 }
                 // 成功时 `run_step` 自带 200ms 取帧超时做节拍，不再补睡；
@@ -1933,6 +1940,9 @@ fn worker_loop_windows_tick(
             }
         }
     };
+    if let Some(engine) = lock(engine).as_mut() {
+        engine.end_daily_session();
+    }
     finish_worker(state, stop, reason);
     engine_stopped
 }

@@ -32,6 +32,14 @@ const _: () = assert!(std::mem::size_of::<ParsedUdpPacket>() == 32);
 
 #[inline]
 fn link_header_offset(s: &[u8]) -> Option<usize> {
+    // An IPv4 source address can start with bytes that also encode an EtherType.
+    if s.len() >= 28 && s[0] >> 4 == 4 && s[9] == 17 {
+        let header_len = usize::from(s[0] & 0x0f) * 4;
+        let total_len = usize::from(u16::from_be_bytes([s[2], s[3]]));
+        if header_len >= 20 && total_len >= header_len + 8 && total_len == s.len() {
+            return Some(0);
+        }
+    }
     if s.len() >= 18 && u16::from_be_bytes([s[12], s[13]]) == 0x8100 {
         return if u16::from_be_bytes([s[16], s[17]]) == 0x0800 {
             Some(18)
@@ -232,6 +240,12 @@ mod tests {
         let mut tcp = ip.clone();
         tcp[9] = 6;
         assert!(parse_udp_packet(&tcp).is_none());
+    }
+
+    #[test]
+    fn raw_ipv4_with_ether_type_in_source_address() {
+        let packet = build_ipv4_udp([8, 0, 1, 2], [10, 0, 0, 2], 5555, 5735, &[0xAA; 12]);
+        assert_eq!(parse_udp_packet(&packet).unwrap().src_ip, u32::from_be_bytes([8, 0, 1, 2]));
     }
 
     #[test]

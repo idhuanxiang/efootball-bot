@@ -264,6 +264,7 @@ pub fn safe_trace_name(name: &str) -> bool {
 pub struct TeachingController {
     /// 是否启用（`Learning.TeachingEnabled`；false 时 `tick` 恒返回 `None`）。
     enabled: bool,
+    configured_mode: TeachingMode,
     /// 当前模式。
     mode: TeachingMode,
     /// 当前轨迹（Record 时攒，Replay 时读）。
@@ -304,6 +305,7 @@ impl TeachingController {
     pub fn new(min_score: f32) -> Self {
         Self {
             enabled: false,
+            configured_mode: TeachingMode::Off,
             mode: TeachingMode::Off,
             trace: ActionTrace::new("demo"),
             trace_name: "demo".to_string(),
@@ -369,9 +371,11 @@ impl TeachingController {
         let new_name = cfg.teaching_trace_name.clone();
         self.threshold = cfg.teaching_similarity.clamp(0.1, 1.0);
         self.max_misses = cfg.teaching_max_misses.max(1) as u32;
-        let mode_changed =
-            new_enabled != self.enabled || new_mode != self.mode || new_name != self.trace_name;
+        let mode_changed = new_enabled != self.enabled
+            || new_mode != self.configured_mode
+            || new_name != self.trace_name;
         self.enabled = new_enabled;
+        self.configured_mode = new_mode;
         self.trace_name = new_name;
         if !mode_changed {
             return;
@@ -732,6 +736,22 @@ mod tests {
             yolo_counts: [0; 9],
         };
         assert!((empty.similarity(&empty) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn unchanged_config_does_not_rearm_teaching_after_it_turns_off() {
+        let mut controller = TeachingController::new(0.45);
+        let config = learning("Record");
+        controller.apply_config(&config);
+        assert_eq!(controller.mode, TeachingMode::Record);
+        controller.mode = TeachingMode::Off;
+        controller.apply_config(&config);
+        assert_eq!(controller.mode, TeachingMode::Off);
+        let mut disabled = config.clone();
+        disabled.teaching_enabled = false;
+        controller.apply_config(&disabled);
+        controller.apply_config(&config);
+        assert_eq!(controller.mode, TeachingMode::Record);
     }
 
     #[test]

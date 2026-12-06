@@ -2248,10 +2248,16 @@ dir = dir.display()
 /// 最长等 5 分钟（命令是同步阻塞调用，跑在 Tauri 的阻塞线程池上，UI 侧应转圈等待）。
 /// 安装日志写 `data/tmp/vigembus_install.log`（C# `DriverInstaller` 同款位置）。
 #[tauri::command(rename_all = "snake_case")]
-pub fn vigem_install_driver(
-    host: State<'_, BotHost>,
-    app: AppHandle,
-) -> Result<OkMessage, String> {
+pub async fn vigem_install_driver(app: AppHandle) -> Result<OkMessage, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let host = app.state::<BotHost>();
+        vigem_install_driver_inner(host.inner(), &app)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败：{e}"))?
+}
+
+fn vigem_install_driver_inner(host: &BotHost, app: &AppHandle) -> Result<OkMessage, String> {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (host, app);
@@ -2260,7 +2266,7 @@ pub fn vigem_install_driver(
     #[cfg(target_os = "windows")]
     {
         use v2_input::vigem::{install_driver, DriverInstallResult, VIGEM_INSTALLER_SHA256};
-        let payload = proxy_source("ViGEmBusSetup.exe", Some(&app)).ok_or(
+        let payload = proxy_source("ViGEmBusSetup.exe", Some(app)).ok_or(
             "找不到 ViGEmBus 安装包：安装目录里没有 ViGEmBusSetup.exe。\
 这通常意味着安装包不完整（resources 未解出），请重新安装；\
 临时可用：从 https://github.com/nefarius/ViGEmBus/releases 下载安装包放到本程序目录"
@@ -2417,9 +2423,14 @@ pub async fn system_notify_test(app: AppHandle) -> Result<OkMessage, String> {
 
 /// 报告目录：`data/reports/<stem>-<yyyymmdd-HHMMSS>/`。
 fn report_dir(host: &BotHost, stem: &str) -> Result<PathBuf, String> {
-    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-    let dir = host.data_dir().join("reports").join(format!("{stem}-{ts}"));
-    fs::create_dir_all(&dir).map_err(|e| format!("创建报告目录失败：{e}"))?;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S-%f");
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let root = host.data_dir().join("reports");
+    fs::create_dir_all(&root).map_err(|e| format!("创建报告目录失败：{e}"))?;
+    let dir = root.join(format!("{stem}-{ts}-{sequence}"));
+    fs::create_dir(&dir).map_err(|e| format!("创建报告目录失败：{e}"))?;
     Ok(dir)
 }
 
@@ -2484,14 +2495,20 @@ fn env_info() -> String {
 /// 手动停止并生成反馈包（`manual_stop_report`）：截图 + 停止 + 生成包合一。
 /// G30：截图从帧环取最新帧（挂机未启动 / 尚未收到帧时 `shot_path` 为空并注明）。
 #[tauri::command(rename_all = "snake_case")]
-pub fn manual_stop_report(
-    host: State<'_, BotHost>,
-    note: Option<String>,
-) -> Result<ManualStopReport, String> {
+pub async fn manual_stop_report(app: AppHandle, note: Option<String>) -> Result<ManualStopReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let host = app.state::<BotHost>();
+        manual_stop_report_inner(host.inner(), note)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败：{e}"))?
+}
+
+fn manual_stop_report_inner(host: &BotHost, note: Option<String>) -> Result<ManualStopReport, String> {
     // 先取帧（停止前取，停机后帧环不再更新）。
     let shot = host.preview_frame().ok();
     host.stop();
-    let dir = report_dir(&host, "manual-stop")?;
+    let dir = report_dir(host, "manual-stop")?;
     let mut files: Vec<PathBuf> = Vec::new();
     let mut shot_path = String::new();
     if let Some(frame) = shot {
@@ -2536,11 +2553,32 @@ pub fn manual_stop_report(
 /// 配置里的 Webhook URL 会打码（不把带 token 的 URL 写进诊断包）。
 /// G30：有最新帧时附 `screenshot.png`。
 #[tauri::command(rename_all = "snake_case")]
-pub fn generate_diag_report(
-    host: State<'_, BotHost>,
+pub async fn generate_diag_report(app: AppHandle, note: Option<String>) -> Result<DiagReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let host = app.state::<BotHost>();
+        generate_diag_report_inner(host.inner(), note)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败：{e}"))?
+}
+
+fn generate_diag_report_inner(host: &BotHost, note: Option<String>) -> Result<DiagReport, String> {
+    let dir = report_dir(host, "diag")?;
+    let zip_path = dir.with_extension("zip");
+    let result = write_diag_report(host, note, &dir, &zip_path);
+    let _ = fs::remove_dir_all(&dir);
+    if result.is_err() {
+        let _ = fs::remove_file(&zip_path);
+    }
+    result
+}
+
+fn write_diag_report(
+    host: &BotHost,
     note: Option<String>,
+    dir: &Path,
+    zip_path: &Path,
 ) -> Result<DiagReport, String> {
-    let dir = report_dir(&host, "diag")?;
     let mut files: Vec<PathBuf> = Vec::new();
     if let Ok(frame) = host.preview_frame() {
         let bytes = base64_decode(&frame.png_base64);
@@ -2574,6 +2612,9 @@ pub fn generate_diag_report(
             }
         }
     }
+    if let Some(token) = cfg_json.get_mut("Monitor").and_then(|monitor| monitor.get_mut("Token")) {
+        *token = serde_json::Value::String("[已隐藏]".to_string());
+    }
     let cfg_path = dir.join("config.json");
     write_text(
         &cfg_path,
@@ -2605,9 +2646,7 @@ pub fn generate_diag_report(
             }
         }
     }
-    let zip_path = dir.with_extension("zip");
-    let count = zip_files(&files, &zip_path)?;
-    let _ = fs::remove_dir_all(&dir);
+    let count = zip_files(&files, zip_path)?;
     Ok(DiagReport {
         zip_path: zip_path.to_string_lossy().into_owned(),
         file_count: count,

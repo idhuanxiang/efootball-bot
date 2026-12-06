@@ -573,9 +573,23 @@ impl PopupBrain {
     /// 焦点已在「重试」无法用像素确认：默认焦点在「取消」上，按按钮上下关系
     /// 挪一格再 A；「重试」读不到也先下移一格再 A（绝不在未知焦点上直接 A）。
     pub fn decide_reconnect(&mut self, obs: &Observation) -> BotAction {
+        self.decide_watched_reconnect(obs, false)
+    }
+
+    pub(crate) fn clear_pending_reconnect(&mut self) {
+        if self.pending == Some(Pending::Reconnect) {
+            self.pending = None;
+        }
+    }
+
+    pub(crate) fn decide_watched_reconnect(
+        &mut self,
+        obs: &Observation,
+        structural: bool,
+    ) -> BotAction {
         // 上一轮刚挪过格：弹窗仍在 → 按 A。
         if self.pending == Some(Pending::Reconnect) {
-            if Self::is_reconnect_dialog(obs) {
+            if structural || Self::is_reconnect_dialog(obs) {
                 self.pending = None;
                 return BotAction::Confirm;
             }

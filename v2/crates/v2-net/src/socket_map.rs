@@ -319,8 +319,10 @@ fn port_to_pid() -> HashMap<u16, u32> {
 /// 网卡单播 IPv4 地址（`GetAdaptersAddresses`）。
 #[cfg(windows)]
 fn adapter_ipv4_addrs() -> Vec<IpAddr> {
+    use std::mem::{size_of, MaybeUninit};
+    use windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
     use windows::Win32::NetworkManagement::IpHelper::{
-        GetAdaptersAddresses, GET_ADAPTERS_ADDRESSES_FLAGS,
+        GetAdaptersAddresses, GET_ADAPTERS_ADDRESSES_FLAGS, IP_ADAPTER_ADDRESSES_LH,
     };
     use windows::Win32::Networking::WinSock::AF_INET;
     let mut out = Vec::new();
@@ -334,10 +336,11 @@ fn adapter_ipv4_addrs() -> Vec<IpAddr> {
             &mut size,
         )
     };
-    if rc != 122 || size == 0 {
+    if rc != ERROR_BUFFER_OVERFLOW.0 || size == 0 {
         return out;
     }
-    let mut buf = vec![0u8; size as usize];
+    let capacity = (size as usize).div_ceil(size_of::<IP_ADAPTER_ADDRESSES_LH>());
+    let mut buf = Vec::<MaybeUninit<IP_ADAPTER_ADDRESSES_LH>>::with_capacity(capacity);
     let rc = unsafe {
         GetAdaptersAddresses(
             AF_INET.0 as u32,

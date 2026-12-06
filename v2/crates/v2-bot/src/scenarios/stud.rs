@@ -799,6 +799,7 @@ impl StudScenario {
 
     fn buy_acquired(&mut self, screen: StudScreen) -> BotAction {
         match screen {
+            StudScreen::PaymentConfirm => BotAction::Confirm,
             StudScreen::PostAcquireDetail => {
                 self.phase = Phase::BuyPostAcquire;
                 BotAction::Wait(300)
@@ -1486,9 +1487,24 @@ impl Scenario for StudScenario {
         Self::stop_reason(self)
     }
 
+    fn suppress_popup_brain(&self, obs: &Observation) -> bool {
+        matches!(
+            classify_stud(obs),
+            StudScreen::AcquiredPopup | StudScreen::PaymentConfirm
+                | StudScreen::SkillResult | StudScreen::SkillConfirm
+        )
+    }
+
     fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
         self.ensure_cfg(cfg);
         let screen = classify_stud(obs);
+        if screen == StudScreen::Unknown && matches!(
+            crate::match_brain::MatchBrain::new().classify(obs),
+            crate::match_brain::PageKind::BootSplash | crate::match_brain::PageKind::TitleScreen
+                | crate::match_brain::PageKind::NotLoggedIn | crate::match_brain::PageKind::AnnouncementPage
+        ) {
+            return BotAction::Nothing;
+        }
         // G06：赛后活动任务页优先拦截（与 C# `RunOnce` 开头同位置）。
         if let Some(a) = self
             .pm
@@ -1635,6 +1651,47 @@ mod is_at_menu_tests {
             words: texts.iter().map(|t| w(t)).collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn acquired_popup_consumes_the_last_purchase_in_engine_tick() {
+        let mut cfg = v2_core::AppConfig::default();
+        cfg.stud_training.buy_goalkeeper_count = 0;
+        cfg.stud_training.buy_outfield_count = 1;
+        let mut scenario = StudScenario::buy();
+        scenario.phase = super::Phase::BuyAcquired;
+        scenario.buying_gk = false;
+        let mut engine = crate::engine::BotEngine::new(cfg);
+        engine.register(Box::new(scenario));
+        let mut popup = obs(&["获得", "OK"]);
+        popup.words[1].x = 0.45;
+        popup.words[1].y = 0.60;
+
+        assert_eq!(engine.tick(&popup), crate::BotAction::Confirm);
+        let list = obs(&["普通球员", "排序", "筛选"]);
+        engine.tick(&list);
+        engine.tick(&list);
+        assert!(engine.poll_side_channels().stop_requested);
+    }
+
+    #[test]
+    fn skill_result_consumes_the_last_training_card_in_engine_tick() {
+        let mut cfg = v2_core::AppConfig::default();
+        cfg.stud_training.skill_card_all = false;
+        cfg.stud_training.skill_card_count = 1;
+        let mut scenario = StudScenario::train();
+        scenario.phase = super::Phase::TrainSkillResult;
+        let mut engine = crate::engine::BotEngine::new(cfg);
+        engine.register(Box::new(scenario));
+        let mut popup = obs(&["技巧训练", "OK"]);
+        popup.words[1].x = 0.45;
+        popup.words[1].y = 0.60;
+
+        assert_eq!(engine.tick(&popup), crate::BotAction::Confirm);
+        engine.tick(&obs(&["技巧训练", "附加技巧", "技巧列表"]));
+        engine.tick(&obs(&["球员动作", "切换显示"]));
+        engine.tick(&obs(&["储备球员", "数量"]));
+        assert!(engine.poll_side_channels().stop_requested);
     }
 
     #[test]

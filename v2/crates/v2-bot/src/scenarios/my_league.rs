@@ -810,6 +810,12 @@ impl MyLeagueScenario {
                     }
                     return None;
                 }
+                if self.nav_attempts >= 3 {
+                    self.phase = PurchasePhase::Returning;
+                    self.purchase_satisfied = true;
+                    self.nav_attempts = 0;
+                    return Some(BotAction::Back);
+                }
                 // 积分页：锚定顶部后右移选「我的联赛物品」再 A。
                 // 第 1 次右×1，第 2 次右×2（C# 原样）。
                 self.nav_attempts += 1;
@@ -971,8 +977,6 @@ impl MyLeagueScenario {
         cfg: &AppConfig,
     ) -> Option<BotAction> {
         if self.swap_test_only && self.swap_seen && !self.swap_active {
-            self.stop_requested = true;
-            self.stop_reason = Some("满级换人路径自检已跑完一轮，停止挂机（仅验证路径）".to_string());
             return Some(BotAction::Nothing);
         }
         if self.swap_active {
@@ -1006,6 +1010,11 @@ impl MyLeagueScenario {
             if action.is_none() {
                 self.swap_active = false;
                 self.swap_seen = true;
+                if self.swap_test_only {
+                    self.stop_requested = true;
+                    self.stop_reason = Some("满级换人路径自检已跑完一轮，停止挂机（仅验证路径）".to_string());
+                    return Some(BotAction::Nothing);
+                }
             }
             return action;
         }
@@ -1412,7 +1421,7 @@ impl Scenario for MyLeagueScenario {
         // 「FPS 142 CPU 88C GPU 86℃」这种 ASCII）：任何分类都不可信，按 A 只会把
         // 游戏按到不可预期的地方。等一拍，等真实画面回来再决策。
         // 标题画面除外：它只有 ASCII 品牌词，等下去会挡住引擎层 TitleGrace。
-        if cn_words == 0 && screen != MenuScreen::TitleScreen {
+        if cn_words == 0 && super::needs_nonblank_frame(screen, obs) {
             return BotAction::Wait(600);
         }
         // G06：赛后活动任务页优先拦截（与 C# `RunOnce` 开头同位置）。
@@ -1592,7 +1601,7 @@ impl Scenario for MyLeagueScenario {
                 // 须 Up+A）都交给 MatchBrain 的专属处理；本场景盲按 A 会落在取消上。
                 BotAction::Nothing
             }
-            MenuScreen::HasConfirm => BotAction::Confirm,
+            MenuScreen::HasConfirm => BotAction::Nothing,
             MenuScreen::MatchStartPage => BotAction::Confirm,
             MenuScreen::FullTime => BotAction::Confirm,
             // B1：比赛中不回 IdleTap——IdleTap 是死动作（只发中性状态），

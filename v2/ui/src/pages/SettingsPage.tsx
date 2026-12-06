@@ -1393,15 +1393,13 @@ export default function SettingsPage({
         id: "minimize-tray",
         section: "结束行为",
         title: "结束后最小化到托盘",
-        desc: "暂未实现：与 C 版 1.2.6 一样只有开关位，打开也不会生效。需要挂机结束后程序继续留着，就别开「完成后自动关闭」。",
+        desc: "达标停机后将窗口最小化到系统托盘。",
         keywords: "托盘 最小化 结束 tray minimize",
         paths: ["MinimizeToTrayOnDone"],
-        badge: "暂未实现",
         render: (d, p) => (
           <Toggle
-            label="结束后最小化到托盘（暂未实现）"
+            label="结束后最小化到托盘"
             checked={d.MinimizeToTrayOnDone ?? false}
-            disabled
             onChange={(v) => p((c) => { c.MinimizeToTrayOnDone = v; })}
           />
         ),

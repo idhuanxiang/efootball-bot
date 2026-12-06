@@ -378,12 +378,16 @@ fn weekly_challenge_list_scan_enter_exhaust_retreat() {
         pump(&mut s, &wk_challenge_list(), &c, 6),
         BotAction::Confirm
     );
+    assert_eq!(s.step(&wk_event_home(), &c), BotAction::Wait(600));
+    assert_eq!(s.step(&wk_challenge_list(), &c), BotAction::Wait(800));
     assert_eq!(s.step(&wk_challenge_list(), &c), BotAction::DpadLeft);
     assert_eq!(
         pump(&mut s, &wk_challenge_list(), &c, 7),
         BotAction::Confirm
     );
-    // 两卡都试过：退清单。
+    assert_eq!(s.step(&wk_event_home(), &c), BotAction::Wait(600));
+    assert_eq!(s.step(&wk_challenge_list(), &c), BotAction::Wait(800));
+    // 两卡均已确认进入：退清单。
     assert_eq!(s.step(&wk_challenge_list(), &c), BotAction::Back);
     // 回到活动列表：回 Flow 阶段，下一拍重新进卡选活动。
     assert_eq!(s.step(&wk_events_list(), &c), BotAction::Wait(800));

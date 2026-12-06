@@ -37,6 +37,10 @@ pub mod net_cmds;
 /// 工作循环（见 `worker.rs`）。
 mod worker;
 
+#[cfg(windows)]
+const STEAM_INPUT_HELP: &str =
+    "仍无效时，可在 Steam 库右键 eFootball → 属性 → 控制器 → 禁用 Steam 输入，再重启游戏。";
+
 use worker::worker_loop;
 #[cfg(target_os = "windows")]
 use worker::restore_pads_logged;
@@ -704,16 +708,16 @@ fn step_inner(engine: &Arc<Mutex<Option<BotEngine>>>, state: &Arc<Mutex<HostStat
 /// 日志由 `push_log` 单入口负责（内存环 + 文件双写），这里只写内存环的说法
 /// 已过期：现在 `push_log` 内已同时写文件，LAN 路径同样进文件。
 fn stop_inner(
-    engine: &Arc<Mutex<Option<BotEngine>>>,
     state: &Arc<Mutex<HostState>>,
     notify: &Arc<Feed>,
 ) -> BotStatus {
-    let running = lock(state).running;
-    if !running {
-        return status_snapshot(state);
-    }
     let handle = {
         let mut st = lock(state);
+        if !st.running || st.stopping {
+            drop(st);
+            return status_snapshot(state);
+        }
+        st.stopping = true;
         st.stop.store(true, Ordering::Relaxed);
         // 热键随停机注销：实例 drop 即反注册并停泵线程（见 `register_hotkey`）；
         // `hotkey_available` 同步回落，否则面板会谎称热键可用。
@@ -748,7 +752,7 @@ fn stop_inner(
             );
         }
     }
-    {
+    let summary = {
         let mut st = lock(state);
         st.running = false;
         let session = st.active_scenario.clone();
@@ -763,16 +767,7 @@ fn stop_inner(
             },
             "已停止",
         );
-    }
-    let summary = {
-        let (matches, key, maxed) = {
-            let guard = lock(engine);
-            match guard.as_ref() {
-                Some(e) => (e.matches_done(), e.key_matches_done(), e.maxed_count()),
-                None => (0, 0, 0),
-            }
-        };
-        format!("场次 {matches}（关键 {key}）· 满级 {maxed}")
+        format!("场次 {}（关键 {}）· 满级 {}", st.matches_done, st.key_matches, st.maxed_count)
     };
     notify.stopped(&summary);
     notify.session_stop();
@@ -780,6 +775,7 @@ fn stop_inner(
     if !ok {
         lock(state).push_log("info", msg);
     }
+    lock(state).stopping = false;
     status_snapshot(state)
 }
 
@@ -798,7 +794,7 @@ pub(crate) fn ctl_resume(ctrl: &LanControl) -> BotStatus {
 }
 
 pub(crate) fn ctl_stop(ctrl: &LanControl) -> BotStatus {
-    stop_inner(&ctrl.engine, &ctrl.state, &ctrl.notify)
+    stop_inner(&ctrl.state, &ctrl.notify)
 }
 
 pub(crate) fn ctl_step(ctrl: &LanControl) -> BotStatus {
@@ -1082,6 +1078,7 @@ pub(crate) struct HostState {
     /// 置起它，第二次并发 `start` 看到它就直接返回当前状态，不会起
     /// 第二个 worker 线程。
     starting: bool,
+    stopping: bool,
     /// N17：全局热键是否已注册成功（`GlobalHotkey::register` 的结果）。
     hotkey_available: bool,
     /// N17：全局热键实例（仅 Windows）。钩子随实例存活——注册完就丢弃
@@ -1129,6 +1126,7 @@ impl Default for HostState {
             current_match_id: None,
             recent_matches: VecDeque::new(),
             starting: false,
+            stopping: false,
             hotkey_available: false,
             #[cfg(target_os = "windows")]
             hotkey: None,
@@ -1238,6 +1236,7 @@ pub struct BotHost {
     notify: Arc<Feed>,
     /// G25：采样状态（手动采样开关/间隔/当日计数 + 可疑帧节流）。
     sampling: SharedSampling,
+    config_write: Mutex<()>,
     /// G29：LAN 监控服务（随应用启停；`bot_stop` 不停它）。
     lan: Arc<Mutex<Option<LanServer>>>,
 }
@@ -1321,7 +1320,10 @@ impl BotHost {
     /// 初始化，不让“配置坏了 = 没有日志”）。
     #[must_use]
     pub fn new() -> Self {
-        let data_dir = resolve_data_dir();
+        Self::with_data_dir(resolve_data_dir())
+    }
+
+    fn with_data_dir(data_dir: PathBuf) -> Self {
         // 文件日志进程内只初始化一次（重复 `BotHost::new` 时以第一次为准）。
         // 配置读出来就用配置值，读不出来（损坏/被锁）就用默认值先初始化——
         // `init_once` 必须在 `if let Ok(cfg)` 之外，否则配置损坏时全程无文件日志。
@@ -1397,6 +1399,7 @@ impl BotHost {
             preview: Arc::new(Mutex::new(None)),
             notify: Arc::new(Feed::new()),
             sampling: sampling::new_sampling(),
+            config_write: Mutex::new(()),
             lan: Arc::new(Mutex::new(None)),
             data_dir,
         }
@@ -1528,23 +1531,47 @@ impl BotHost {
     /// 启动 LAN 监控服务（`bot_start` 时若 `monitor.enabled` 自动调；
     /// 已在跑时返回当前地址，不重复启动）。
     pub fn ensure_lan_server(&self) -> Result<String, String> {
-        if let Some(s) = lock(&self.lan).as_ref() {
-            return Ok(s.url().to_string());
+        let _write = lock(&self.config_write);
+        let mut lan = lock(&self.lan);
+        if let Some(server) = lan.as_ref() {
+            return Ok(server.url().to_string());
         }
-        let cfg = self.load_config();
-        if !cfg.monitor.enabled {
+        let monitor = self.load_config().monitor;
+        if !monitor.enabled {
             return Err("LAN 监控未启用（Monitor.Enabled）".to_string());
         }
-        let port = if cfg.monitor.port > 0 {
-            cfg.monitor.port as u16
-        } else {
-            lan_server::DEFAULT_PORT
-        };
-        let server = LanServer::start(self.lan_control(), port, cfg.monitor.token.clone())?;
+        let server = self.start_lan_listener(&monitor)?;
         let url = server.url().to_string();
-        *lock(&self.lan) = Some(server);
-        self.log("info", format!("LAN 监控已启动：{url}"));
+        *lan = Some(server);
         Ok(url)
+    }
+
+    fn start_lan_listener(&self, monitor: &v2_core::config::MonitorConfig) -> Result<LanServer, String> {
+        let port = u16::try_from(monitor.port).ok().filter(|port| *port != 0)
+            .unwrap_or(lan_server::DEFAULT_PORT);
+        let server = LanServer::start(self.lan_control(), port, monitor.token.clone())?;
+        self.log("info", format!("LAN 监控已启动（端口 {port}）"));
+        Ok(server)
+    }
+
+    fn apply_lan_config(
+        &self,
+        old: &v2_core::config::MonitorConfig,
+        next: &v2_core::config::MonitorConfig,
+    ) -> Result<(), String> {
+        if old.enabled == next.enabled && old.port == next.port && old.token == next.token {
+            return Ok(());
+        }
+        let mut lan = lock(&self.lan);
+        if let Some(mut server) = lan.take() {
+            server.stop();
+            if next.enabled {
+                *lan = Some(self.start_lan_listener(next)?);
+            } else {
+                self.log("info", "LAN 监控已停止");
+            }
+        }
+        Ok(())
     }
 
     /// 停止 LAN 监控服务（应用退出时由 `Drop` 兜底；`bot_stop` 不停它）。
@@ -1587,7 +1614,7 @@ impl BotHost {
         }
         {
             let mut st = lock(&self.state);
-            if st.running || st.starting {
+            if st.running || st.starting || st.stopping {
                 // 注意：先放锁再调 `status()`（它也要拿 `state` 锁）。
                 drop(st);
                 return Ok(self.status());
@@ -1785,25 +1812,17 @@ impl BotHost {
         }
         // G23：通知会话开始（摘要正文由宿主拼：当前状态快照）。
         let cfg_for_notify = self.load_config();
-        let engine_for_summary = Arc::clone(&self.engine);
         let state_for_summary = Arc::clone(&self.state);
         self.notify.session_start(
             cfg_for_notify,
             Arc::new(move || {
-                let (matches, key, maxed) = {
-                    let guard = lock(&engine_for_summary);
-                    match guard.as_ref() {
-                        Some(e) => (e.matches_done(), e.key_matches_done(), e.maxed_count()),
-                        None => (0, 0, 0),
-                    }
-                };
-                let running = lock(&state_for_summary).running;
+                let st = lock(&state_for_summary);
                 format!(
                     "状态：{} · 场次 {}（关键 {}）· 满级 {}",
-                    if running { "运行中" } else { "已停" },
-                    matches,
-                    key,
-                    maxed
+                    if st.running { "运行中" } else { "已停" },
+                    st.matches_done,
+                    st.key_matches,
+                    st.maxed_count
                 )
             }),
             Arc::new(|level, msg| {
@@ -1926,7 +1945,7 @@ impl BotHost {
     /// 线程靠 flag 自行退出，句柄留待下次 `bot_start` 时回收）。
     /// 未在跑时直接返回当前状态。另推停机通知 + 结束通知会话 + 取消游戏静音。
     pub fn stop(&self) -> BotStatus {
-        let status = stop_inner(&self.engine, &self.state, &self.notify);
+        let status = stop_inner(&self.state, &self.notify);
         // 终态行由 `finish_worker` 按原因写，这里不再事后补孤零零的“已停止”。
         // G10-③：工作循环结束时也会恢复一次（引擎自停路径）；这里再调一次
         // 是幂等的（无记录直接返回），覆盖降级循环 / 循环已提前退出的路径。
@@ -2090,12 +2109,24 @@ impl BotHost {
     /// G20：写盘后若引擎在跑，调契约 1 `apply_hot_config` 并返回回执
     ///（`applied` 已热更新的段 / `needs_restart` 需重启才生效的段）；
     /// 未在跑时回执为空并说明下次启动生效。
-    pub fn save_config(&self, mut config: serde_json::Value) -> Result<SetConfigResult, String> {
+    pub fn save_config(&self, config: serde_json::Value) -> Result<SetConfigResult, String> {
+        self.write_config(config, false)
+    }
+
+    fn write_config(&self, mut config: serde_json::Value, patch: bool) -> Result<SetConfigResult, String> {
+        let _write = lock(&self.config_write);
         let path = config_path(&self.data_dir);
+        let old = AppConfig::load_from(&path, false);
+        if patch {
+            let mut saved = serde_json::to_value(old.as_ref().map_err(|e| format!("读取现有配置失败：{e}"))?)
+                .map_err(|e| format!("读取现有配置失败：{e}"))?;
+            merge_config_fields(&mut saved, config);
+            config = saved;
+        }
         // 右栏宽由 `set_right_panel_width` 独占写入。设置页保存时前端拿到的
         // 是 getConfig 的旧值，若在这之间拖了右栏，整份回写会把刚拖好的宽度
         // 改回去。这里强制保留磁盘现值，与其余字段的编辑互不干扰。
-        if let Ok(old) = AppConfig::load_from(&path, false) {
+        if let Ok(old) = &old {
             if let Some(obj) = config.as_object_mut() {
                 let appearance = obj
                     .entry("Appearance")
@@ -2113,9 +2144,8 @@ impl BotHost {
         // N3：静音开关拨动即生效（原版 `MainWindow.Audio.cs` `ChkMuteGame_Toggled`）——
         // 拨动时前端已直接调 `set_config` 落盘；这里对比旧值，翻转才有动作。
         // 旧配置读不到时按默认配置比对（不因此报错）。
-        let old_mute = AppConfig::load_from(&path, false)
-            .map(|c| c.audio.mute_game)
-            .unwrap_or_else(|_| AppConfig::default().audio.mute_game);
+        let old = old.unwrap_or_default();
+        let old_mute = old.audio.mute_game;
         if path.exists() {
             let bak = PathBuf::from(format!("{}.bak", path.display()));
             fs::copy(&path, &bak).map_err(|e| format!("备份旧配置失败：{e}"))?;
@@ -2123,6 +2153,7 @@ impl BotHost {
         cfg.save_to(&path)
             .map_err(|e| format!("写回配置失败：{e}"))?;
         self.log("info", "配置已保存");
+        let lan_error = self.apply_lan_config(&old.monitor, &cfg.monitor).err();
         if old_mute != cfg.audio.mute_game {
             if lock(&self.state).running {
                 // 运行中拨动：立即静音/恢复（`apply_hot_config` 不同步 audio，
@@ -2144,6 +2175,11 @@ impl BotHost {
             Some(e) if lock(&self.state).running => Some(e.apply_hot_config(&cfg)),
             _ => None,
         };
+        if let Some(error) = lan_error {
+            let message = format!("配置已保存，LAN 监控已停止，启动新监听失败：{error}");
+            self.log("error", &message);
+            return Err(message);
+        }
         Ok(match report {
             Some(HotApplyReport {
                 applied,
@@ -3341,8 +3377,9 @@ fn check_pad_backend_gate(
                         if let Some(pid) = game_pid_from_window() {
                             let (loaded, deployed_after_start) = probe_proxy_module(pid);
                             if loaded == Some(false) && deployed_after_start {
-                                return Err("手柄后端 XInputProxy 不可用：游戏启动早于代理 DLL 投放，运行中的游戏进程不会加载新投放的代理 DLL；请完全退出游戏后重新启动，再开始挂机"
-                                    .to_string());
+                                return Err(format!(
+                                    "游戏启动早于手柄代理投放。请完全退出 eFootball，重新启动并进入主菜单后再开始挂机。{STEAM_INPUT_HELP}"
+                                ));
                             }
                         }
                         // 代理已投放：顺手校一次 ini 里的目标进程名。旧版 v2 写成
@@ -3351,8 +3388,8 @@ fn check_pad_backend_gate(
                         Ok(crate::tools::ensure_proxy_ini(&bin))
                     } else {
                         Err(format!(
-                            "手柄后端 XInputProxy 不可用：游戏目录里没有代理 DLL（{} 缺失），游戏收不到 bot 的手柄输入；请先用「工具 → 投放代理 DLL」投放并完全重启游戏，或把手柄后端切到 ViGEm",
-                            dll.display()
+                            "游戏目录缺少手柄代理（{}）。请先退出游戏，在「设置 → 手柄与输入」投放代理，再启动游戏。{STEAM_INPUT_HELP}",
+                            crate::tools::PROXY_DLLS[0]
                         ))
                     }
                 }
@@ -3491,6 +3528,7 @@ pub async fn set_right_panel_width(
 ) -> Result<crate::tools::OkMessage, String> {
     let width = width.clamp(280.0, 520.0);
     run_blocking(app, move |host| {
+        let _write = lock(&host.config_write);
         let path = config_path(&host.data_dir);
         let mut cfg = AppConfig::load_from(&path, false)
             .map_err(|e| format!("读配置失败：{e}"))?;
@@ -3507,6 +3545,17 @@ pub async fn set_right_panel_width(
 }
 
 /// 写回配置（先校验、备份旧文件为 `config.json.bak` 再写盘）。
+fn merge_config_fields(target: &mut serde_json::Value, patch: serde_json::Value) {
+    match (target, patch) {
+        (serde_json::Value::Object(target), serde_json::Value::Object(fields)) => {
+            for (key, value) in fields {
+                merge_config_fields(target.entry(key).or_insert(serde_json::Value::Null), value);
+            }
+        }
+        (target, value) => *target = value,
+    }
+}
+
 /// G20：返回热更新回执（`applied` / `needs_restart` / `message`）。
 /// async + `spawn_blocking`：原来是同步命令，`apply_hot_config` 要等
 /// 引擎锁（`run_step` 持锁整整一拍，常 785ms 以上），外加备份 + 全量
@@ -3515,12 +3564,19 @@ pub async fn set_right_panel_width(
 pub async fn set_config(
     app: AppHandle,
     config: serde_json::Value,
+    patch: Option<bool>,
 ) -> Result<SetConfigResult, String> {
     // Glass：World/Backdrop 变了要切窗口材质（Glass→Acrylic，Fluent→Mica），
     // 否则卡片换了世界、窗口底纹还停在旧材质。先读旧外观，保存成功后再比对。
     #[cfg(target_os = "windows")]
     let old_appearance = app.state::<BotHost>().load_config().appearance;
-    let result = run_blocking(app.clone(), move |host| host.save_config(config)).await?;
+    let result = run_blocking(app.clone(), move |host| {
+        if patch.unwrap_or(false) {
+            host.write_config(config, true)
+        } else {
+            host.save_config(config)
+        }
+    }).await?;
     #[cfg(target_os = "windows")]
     if result.is_ok() {
         let new_appearance = app.state::<BotHost>().load_config().appearance;
@@ -4096,6 +4152,54 @@ mod tests {
         assert_eq!(json["game_channel"], "unknown");
         assert_eq!(json["github_channel"], "unknown");
         assert_eq!(json["update_source_channel"], "unknown");
+    }
+
+    #[test]
+    fn config_patch_preserves_saved_fields_and_replaces_lan_credentials() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        fn available_port() -> u16 {
+            TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port()
+        }
+        fn post(port: u16, token: &str) -> String {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let body = r#"{"action":"pause"}"#;
+            write!(stream, "POST /api/command?t={token} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            response
+        }
+
+        let nonce = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("v2-config-patch-{}-{nonce}", std::process::id()));
+        let host = BotHost::with_data_dir(dir.clone());
+        let first_port = available_port();
+        host.write_config(serde_json::json!({
+            "Monitor": { "Enabled": true, "Port": first_port, "Token": "old-token" },
+            "Theme": "Sky"
+        }), true).unwrap();
+        host.ensure_lan_server().unwrap();
+        assert!(post(first_port, "old-token").starts_with("HTTP/1.1 200"));
+
+        host.write_config(serde_json::json!({
+            "Monitor": { "Token": "new-token" },
+            "MyLeague": { "StopAfterMatches": 7 }
+        }), true).unwrap();
+        assert!(post(first_port, "old-token").starts_with("HTTP/1.1 401"));
+        assert!(post(first_port, "new-token").starts_with("HTTP/1.1 200"));
+        assert_eq!(host.load_config().theme, "Sky");
+        assert_eq!(host.load_config().my_league.stop_after_matches, 7);
+
+        let second_port = available_port();
+        host.write_config(serde_json::json!({"Monitor": {"Port": second_port}}), true).unwrap();
+        assert_eq!(host.lan_status().port, second_port);
+        assert!(post(second_port, "new-token").starts_with("HTTP/1.1 200"));
+
+        host.write_config(serde_json::json!({"Monitor": {"Enabled": false}}), true).unwrap();
+        assert!(!host.lan_status().running);
+        assert!(TcpStream::connect(("127.0.0.1", second_port)).is_err());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

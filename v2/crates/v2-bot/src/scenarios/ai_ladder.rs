@@ -94,7 +94,7 @@ pub fn parse_division(obs: &Observation) -> Option<i32> {
             continue;
         }
         let t = norm(&w.text);
-        for key in ["组别", "組别"] {
+        for key in ["组别", "組别", "組別"] {
             if let Some(pos) = t.find(key) {
                 let rest = &t[pos + key.len()..];
                 let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -617,7 +617,7 @@ impl Scenario for AiLadderScenario {
         // 一个中文都读不到（加载黑屏/过场/只剩性能浮层）：分类不可信，等一拍。
         // 标题画面除外——它本来就只有「eFootball」这类 ASCII 词，等下去会
         // 挡住引擎层的 TitleGrace（3 分钟内见过比赛流程要等 30s 宽限）。
-        if cn_words == 0 && ml != MenuScreen::TitleScreen {
+        if cn_words == 0 && super::needs_nonblank_frame(ml, obs) {
             return BotAction::Wait(600);
         }
         // G06：赛后活动任务页优先拦截（与 C# `RunOnce` 开头同位置）。
@@ -705,7 +705,8 @@ impl Scenario for AiLadderScenario {
         match ml {
             // B1：比赛中不回 IdleTap，交给 MatchBrain（见 MyLeague 同款注释）。
             MenuScreen::InMatch => BotAction::Nothing,
-            MenuScreen::FullTime | MenuScreen::HasConfirm => BotAction::Confirm,
+            MenuScreen::FullTime => BotAction::Confirm,
+            MenuScreen::HasConfirm => BotAction::Nothing,
             // B6：关键比赛弹窗与购买确认弹窗交给 MatchBrain 的专属处理
             //（Up+Confirm），本场景盲按 A 会落在取消上。
             MenuScreen::KeyMatchDialog | MenuScreen::PurchaseDialog => BotAction::Nothing,

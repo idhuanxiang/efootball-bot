@@ -477,6 +477,16 @@ impl FlowTable {
         }
         self.peers = peers;
         let Some(key) = best else {
+            if !self.primary_key.is_empty()
+                && self.flows.get(&self.primary_key).is_none_or(|flow| {
+                    now.saturating_sub(flow.last_seen_ms()) >= REMOTE_STALE_MS
+                })
+            {
+                self.primary_key.clear();
+                self.primary_role = FlowRole::default();
+                self.stun.clear();
+                return true;
+            }
             return false;
         };
         if key != self.primary_key {
@@ -591,6 +601,9 @@ mod tests {
         assert_eq!(ip, "10.0.0.2");
         assert_eq!(port, 5735);
         assert_eq!(table.primary_role(), FlowRole::Game);
+        assert!(table.sample_rates(REMOTE_STALE_MS, 2000 + REMOTE_STALE_MS));
+        assert!(table.primary().is_none());
+        assert!(!table.sample_rates(1000, 3000 + REMOTE_STALE_MS));
     }
 
     #[test]

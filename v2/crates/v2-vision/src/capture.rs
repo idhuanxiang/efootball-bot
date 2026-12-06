@@ -13,6 +13,7 @@
 use std::ffi::c_void;
 use std::io;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
 
 use vision_svc::capture::GrabResult;
@@ -470,6 +471,72 @@ impl Capturer for GdiCapturer {
     }
 }
 
+/// PrintWindow is synchronous. Keep the window DC and all calls on a capture
+/// thread so the decision loop can time out while the game is unresponsive.
+struct GdiWorker {
+    requests: SyncSender<(u32, Vec<u8>)>,
+    frames: Receiver<io::Result<Option<Frame>>>,
+    pending: bool,
+    recycle_buf: Vec<u8>,
+}
+
+impl GdiWorker {
+    fn open(hwnd: isize, data_dir: PathBuf) -> io::Result<Self> {
+        let (ready, opened) = mpsc::sync_channel(1);
+        let (requests, work) = mpsc::sync_channel::<(u32, Vec<u8>)>(1);
+        let (output, frames) = mpsc::sync_channel(1);
+        std::thread::Builder::new().name("v2-gdi-capture".into()).spawn(move || {
+            let mut capturer = match GdiCapturer::with_data_dir(hwnd, Some(data_dir)) {
+                Ok(capturer) => capturer,
+                Err(err) => {
+                    let _ = ready.send(Err(err));
+                    return;
+                }
+            };
+            if ready.send(Ok(())).is_err() {
+                return;
+            }
+            while let Ok((timeout_ms, buffer)) = work.recv() {
+                capturer.recycle(buffer);
+                if output.send(capturer.next_frame(timeout_ms)).is_err() {
+                    break;
+                }
+            }
+        })?;
+        opened.recv_timeout(Duration::from_millis(1500)).map_err(|err| match err {
+            RecvTimeoutError::Timeout => io::Error::new(io::ErrorKind::TimedOut, "GDI 首帧等待超时"),
+            RecvTimeoutError::Disconnected => io::Error::other("GDI 抓帧线程已退出"),
+        })??;
+        Ok(Self { requests, frames, pending: false, recycle_buf: Vec::new() })
+    }
+}
+
+impl Capturer for GdiWorker {
+    fn next_frame(&mut self, timeout_ms: u32) -> io::Result<Option<Frame>> {
+        if !self.pending {
+            self.requests.try_send((timeout_ms, std::mem::take(&mut self.recycle_buf)))
+                .map_err(|_| io::Error::other("GDI 抓帧线程无法接收请求"))?;
+            self.pending = true;
+        }
+        match self.frames.recv_timeout(Duration::from_millis(u64::from(timeout_ms))) {
+            Ok(frame) => {
+                self.pending = false;
+                frame
+            }
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err(io::Error::other("GDI 抓帧线程已退出")),
+        }
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "gdi"
+    }
+
+    fn recycle(&mut self, buffer: Vec<u8>) {
+        self.recycle_buf = buffer;
+    }
+}
+
 /// 粗黑帧判定（与 C# `IsMostlyBlackLocal` 同口径）：跳过标题栏，
 /// 从 1/4 高度起隔行采样，全部 RGB 和 < 24 即黑。
 fn is_mostly_black(bgra: &[u8], w: i32, h: i32) -> bool {
@@ -552,7 +619,7 @@ pub fn create_capturer_with_data_dir(
     match backend {
         "wgc" => Ok(Box::new(WgcCapturer::new(hwnd)?)),
         "dxgi" => Ok(Box::new(DxgiCapturer::new(hwnd)?)),
-        "gdi" => Ok(Box::new(GdiCapturer::with_data_dir(hwnd, Some(data_dir))?)),
+        "gdi" => Ok(Box::new(GdiWorker::open(hwnd, data_dir)?)),
         _ => create_auto(hwnd, data_dir),
     }
 }
@@ -564,7 +631,7 @@ fn create_auto(hwnd: isize, data_dir: PathBuf) -> io::Result<Box<dyn Capturer>> 
             && !entry.should_reprobe(std::time::SystemTime::now())
             && hwnd != 0
         {
-            match GdiCapturer::with_data_dir(hwnd, Some(data_dir.clone())) {
+            match GdiWorker::open(hwnd, data_dir.clone()) {
                 Ok(cap) => {
                     backend_memory::note_hit(&data_dir);
                     return Ok(Box::new(cap));
@@ -591,7 +658,7 @@ fn create_auto(hwnd: isize, data_dir: PathBuf) -> io::Result<Box<dyn Capturer>> 
                     "DXGI 不可用（{e}）；GDI 需要窗口句柄，整屏无兜底后端"
                 )));
             }
-            Ok(Box::new(GdiCapturer::with_data_dir(hwnd, Some(data_dir))?))
+            Ok(Box::new(GdiWorker::open(hwnd, data_dir)?))
         }
     }
 }
@@ -610,6 +677,22 @@ pub fn list_outputs() -> io::Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gdi_poll_times_out_without_queuing_another_capture() {
+        let (requests, work) = mpsc::sync_channel(1);
+        let (output, frames) = mpsc::sync_channel(1);
+        let mut capturer = GdiWorker { requests, frames, pending: false, recycle_buf: Vec::new() };
+        assert!(capturer.next_frame(1).unwrap().is_none());
+        assert!(work.try_recv().is_ok());
+        assert!(capturer.next_frame(1).unwrap().is_none());
+        assert!(matches!(work.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        output.send(Ok(None)).unwrap();
+        assert!(capturer.next_frame(50).unwrap().is_none());
+        assert!(!capturer.pending);
+        assert!(capturer.next_frame(1).unwrap().is_none());
+        assert!(work.try_recv().is_ok());
+    }
 
     #[test]
     fn downscale_keeps_small_frames_and_caps_tall_ones() {

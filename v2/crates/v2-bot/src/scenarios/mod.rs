@@ -324,6 +324,21 @@ pub enum MenuScreen {
     PaymentConfirm,
 }
 
+pub(super) fn needs_nonblank_frame(screen: MenuScreen, obs: &Observation) -> bool {
+    !matches!(
+        screen,
+        MenuScreen::TitleScreen
+            | MenuScreen::InMatch
+            | MenuScreen::FullTime
+            | MenuScreen::MatchStartPage
+            | MenuScreen::HasConfirm
+    ) && !crate::match_brain::has_live_match_hud(obs)
+        && !obs.probes.pitch_like
+        && !obs.probes.blue_advance_button
+        && crate::match_brain::MatchBrain::new().classify(obs)
+            != crate::match_brain::PageKind::BootSplash
+}
+
 /// 通用菜单界面分类（纯函数，可单测）。
 #[must_use]
 pub fn classify_menu(obs: &Observation) -> MenuScreen {
@@ -442,7 +457,7 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
         "今天的进球",
         "比赛回放",
     ]);
-    if count_detect(obs, 2) >= 1 {
+    if count_detect(obs, 2) > crate::match_brain::banner_corner_confirms(obs, 0.45) {
         let pitch_scoreboard = !popup_words
             && obs.probes.pitch_like
             && crate::match_brain::has_scoreboard(obs);
@@ -616,6 +631,29 @@ mod tests {
             vec![],
         );
         assert_eq!(classify_menu(&o), MenuScreen::LeaguePage);
+    }
+
+    #[test]
+    fn corner_skip_badge_is_not_a_confirmation_dialog() {
+        let o = obs(
+            vec![w("38:28", 0.05, 0.05)],
+            vec![btn_confirm(0.87, 0.04)],
+        );
+        assert_eq!(classify_menu(&o), MenuScreen::InMatch);
+    }
+
+    #[test]
+    fn english_match_frames_reach_the_shared_engine_in_both_scenarios() {
+        let cfg = v2_core::AppConfig::default();
+        let mut league = my_league::MyLeagueScenario::new();
+        let mut ladder = ai_ladder::AiLadderScenario::new();
+        let frame = obs(vec![w("38:28", 0.05, 0.05)], vec![]);
+        assert_eq!(league.step(&frame, &cfg), BotAction::Nothing);
+        assert_eq!(ladder.step(&frame, &cfg), BotAction::Nothing);
+
+        let full_time = obs(vec![w("Full Time", 0.45, 0.10)], vec![]);
+        assert_eq!(league.step(&full_time, &cfg), BotAction::Confirm);
+        assert_eq!(ladder.step(&full_time, &cfg), BotAction::Confirm);
     }
 
     #[test]

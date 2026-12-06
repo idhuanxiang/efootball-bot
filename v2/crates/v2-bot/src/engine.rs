@@ -361,6 +361,8 @@ pub struct BotEngine {
     park_restore_requested: bool,
     /// 接力后场次计数基线（G05：`set_active` 时记当前累计，`check_match_stop` 用差值）。
     matches_baseline: u32,
+    stats_matches_baseline: u32,
+    stats_key_matches_baseline: u32,
     /// 接力后关键场次计数基线（G05）。
     key_matches_baseline: u32,
     /// 最近一次重启请求是否待回调（`note_restart_result` 消费）。
@@ -449,6 +451,8 @@ impl BotEngine {
             park_last_seen_at: None,
             park_restore_requested: false,
             matches_baseline: 0,
+            stats_matches_baseline: 0,
+            stats_key_matches_baseline: 0,
             key_matches_baseline: 0,
             restart_request_pending: false,
             perf_last_log_at: None,
@@ -639,6 +643,15 @@ impl BotEngine {
     /// 与 IdleTap 节流状态；场次计数不清零（会话统计由调用方在新建引擎时起算）。
     /// 外部停机信号（`set_stop_flag`）不清除——那是宿主的句柄，不是会话状态。
     pub fn reset_session(&mut self) {
+        self.end_daily_session();
+        self.last_ocr_at = None;
+        self.last_words.clear();
+        self.last_detect_at = None;
+        self.last_detects.clear();
+        self.last_page = PageKind::Unknown;
+        self.finished_match = None;
+        self.stats_matches_baseline = self.matches_done;
+        self.stats_key_matches_baseline = self.key_matches;
         self.hotkey = HotkeyState::new();
         self.paused = false;
         self.stopped = false;
@@ -854,6 +867,18 @@ impl BotEngine {
     /// `on_restarted(restarted)`，并清重启请求标记。
     pub fn note_restart_result(&mut self, restarted: bool) {
         self.restart_request_pending = false;
+        if restarted {
+            if self.match_active {
+                self.note_match_skipped();
+            }
+            self.reset_match_session();
+            self.match_brain.reset();
+            self.popup.reset();
+            self.reconnect_watch.reset();
+            self.title_grace.reset();
+            self.last_fulltime_at = None;
+            self.last_league_at = None;
+        }
         if let Some(i) = self.active {
             self.scenarios[i].on_restarted(restarted);
         }
@@ -878,7 +903,7 @@ impl BotEngine {
     }
 
     /// 每日统计会话收尾（G12）：停止时调 `end_session` 落盘。
-    fn end_daily_session(&mut self) {
+    pub fn end_daily_session(&mut self) {
         if let Some(store) = self.daily_stats.as_mut() {
             store.end_session(SystemTime::now());
         }
@@ -1309,7 +1334,7 @@ impl BotEngine {
         // 与 DryRun 跳过；指纹短于 12 字不判（C# `MinSignatureChars`）。
         if page == PageKind::InMatch {
             self.clear_liveness();
-        } else if !self.cfg.dry_run {
+        } else if !self.stopped && !self.cfg.dry_run {
             // O1：归一串走 Observation 的每帧缓存，不再每拍重拼重归一。
             let fp = obs.normalized_joined();
             if fp.chars().count() >= 12 {
@@ -1342,8 +1367,8 @@ impl BotEngine {
                 store.observe(
                     now,
                     Some(session_start),
-                    self.matches_done.saturating_sub(self.matches_baseline) as i32,
-                    self.key_matches.saturating_sub(self.key_matches_baseline) as i32,
+                    self.matches_done.saturating_sub(self.stats_matches_baseline) as i32,
+                    self.key_matches.saturating_sub(self.stats_key_matches_baseline) as i32,
                     self.maxed_count as i32,
                     mode,
                 );
@@ -1355,6 +1380,11 @@ impl BotEngine {
                     self.stats_last_flush_at = Some(Instant::now());
                 }
             }
+        }
+
+        if self.stopped {
+            self.end_daily_session();
+            return BotAction::Nothing;
         }
 
         // G16：标题画面宽限（引擎/共享层统一逻辑）：3 分钟内见过比赛流程
@@ -1374,11 +1404,11 @@ impl BotEngine {
 
         // 掉线重连弹窗（系统级，盖在任何界面上）：引擎层统一拦截。
         // G14：版式兜底（`dialog_panel_on_black`）连成 2 轮才 Act。
-        let (verdict, _text_evidence) = self.reconnect_watch.observe_with_probes(obs, &obs.probes);
+        let (verdict, text_evidence) = self.reconnect_watch.observe_with_probes(obs, &obs.probes);
         match verdict {
-            ReconnectVerdict::Act => return self.popup.decide_reconnect(obs),
+            ReconnectVerdict::Act => return self.popup.decide_watched_reconnect(obs, !text_evidence),
             ReconnectVerdict::Pending => return BotAction::Wait(RECONNECT_PENDING_WAIT_MS),
-            ReconnectVerdict::None => {}
+            ReconnectVerdict::None => self.popup.clear_pending_reconnect(),
         }
 
         // 教学控制器（G-教学，C# `BotEngine.cs:823`）：黑帧与掉线重连等
@@ -1415,6 +1445,9 @@ impl BotEngine {
         // ② 当前场景。
         if let Some(i) = self.active {
             let action = self.scenarios[i].step(obs, &self.cfg);
+            if action == BotAction::Nothing && self.scenarios[i].should_stop() {
+                return BotAction::Nothing;
+            }
             if action != BotAction::Nothing {
                 // G16：非 X 动作清标题宽限计时。
                 if !matches!(action.inner(), BotAction::PressX) {
@@ -2195,6 +2228,65 @@ mod tests {
 
     /// G-match_id：开赛生成 id → FullTime 可信关场排出记录（含 id/时长/关键场），
     /// 取走后不再重复排出。
+    #[test]
+    fn successful_restart_counts_the_active_match_as_skipped_once() {
+        let mut engine = test_engine();
+        let obs = empty_obs();
+        engine.match_brain.observe_page(PageKind::InMatch, &obs);
+        engine.observe_match_session(PageKind::InMatch, &obs);
+        engine.force_match_started_secs_ago(300);
+        engine.note_restart_result(false);
+        assert!(engine.match_active());
+        assert_eq!(engine.skipped_matches(), 0);
+        engine.note_restart_result(true);
+        engine.note_restart_result(true);
+        engine.observe_match_session(PageKind::MatchHub, &obs);
+        assert_eq!(engine.skipped_matches(), 1);
+        assert_eq!(engine.matches_done(), 0);
+        assert!(!engine.match_brain.in_match_recently());
+    }
+
+    #[test]
+    fn textless_reconnect_confirms_after_moving_focus() {
+        let mut engine = test_engine();
+        let mut obs = empty_obs();
+        obs.probes.has_pixels = true;
+        obs.probes.dialog_panel_on_black = true;
+        assert_eq!(engine.tick(&obs), BotAction::Wait(RECONNECT_PENDING_WAIT_MS));
+        assert_eq!(engine.tick(&obs), BotAction::DpadDown);
+        assert_eq!(engine.tick(&obs), BotAction::Confirm);
+    }
+
+    #[test]
+    fn reaching_target_after_handoff_records_both_matches_and_stops_without_confirm() {
+        let path = std::env::temp_dir().join(format!(
+            "v2-stats-handoff-{}-{}.json",
+            std::process::id(),
+            SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let mut cfg = AppConfig::default();
+        cfg.weekly.stop_after_matches = 1;
+        let mut engine = BotEngine::new(cfg);
+        engine.set_daily_stats_store(DailyStatsStore::new(&path));
+        engine.register(Box::new(PlainScenario));
+        engine.register(Box::new(crate::scenarios::weekly::WeeklyScenario::new()));
+        let mut full_time = words_obs(&["Full Time"]);
+        full_time.words[0].y = 0.10;
+        engine.observe_match_session(PageKind::InMatch, &empty_obs());
+        engine.force_match_started_secs_ago(300);
+        engine.tick(&full_time);
+        assert_eq!(engine.matches_done(), 1);
+
+        assert!(engine.set_active("intlweekly"));
+        engine.observe_match_session(PageKind::InMatch, &empty_obs());
+        engine.force_match_started_secs_ago(300);
+        assert_eq!(engine.tick(&full_time), BotAction::Nothing);
+        assert!(engine.is_stopped());
+        let store = DailyStatsStore::new(&path);
+        assert_eq!(store.data().days.values().map(|day| day.matches).sum::<i32>(), 2);
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn match_id_spans_a_trusted_match() {
         let mut engine = test_engine();

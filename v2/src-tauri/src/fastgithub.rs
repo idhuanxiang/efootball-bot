@@ -406,7 +406,7 @@ pub fn check_host(host: &str, ip: &str, path: &str) -> (bool, String) {
             "--max-time",
             &VERIFY_TIMEOUT_SECS.to_string(),
             "-o",
-            "/dev/null",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
             "-w",
             "%{http_code}",
             "--resolve",
@@ -656,8 +656,10 @@ pub async fn fastgithub_verify() -> Result<FastGithubResult, String> {
 
 /// 还原 hosts（`fastgithub_restore`）：清除标记段并刷新 DNS。
 #[tauri::command(rename_all = "snake_case")]
-pub fn fastgithub_restore() -> Result<String, String> {
-    restore()
+pub async fn fastgithub_restore() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(restore)
+        .await
+        .map_err(|e| format!("FastGithub 还原任务失败：{e}"))?
 }
 
 /// 当前标记段（`fastgithub_status`）：域名→IP 的 map。

@@ -485,27 +485,43 @@ pub(super) fn extract_update_zip(zip_path: &Path, dest: &Path) -> Result<PathBuf
 /// 移入原位；移入失败把 `.old` 改回来。返回 `.old` 备份路径。
 fn swap_exe(new_exe: &Path) -> Result<PathBuf, String> {
     let current = std::env::current_exe().map_err(|e| format!("取当前程序路径失败：{e}"))?;
+    swap_exe_at(new_exe, &current)
+}
+
+fn swap_exe_at(new_exe: &Path, current: &Path) -> Result<PathBuf, String> {
+    let expected = sha256_file(new_exe)?;
+    let nonce = SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| format!("读取更新时间失败：{e}"))?.as_nanos();
+    let pending = current.with_extension(format!("update-{}-{nonce}.tmp", std::process::id()));
+    // 写入目标卷并校验成功之前，当前程序仍保留在原路径。
+    let mut staged = fs::OpenOptions::new().create_new(true).write(true).open(&pending)
+        .map_err(|e| format!("创建更新暂存文件失败：{e}"))?;
+    let result = (|| -> Result<(), String> {
+        let mut source = fs::File::open(new_exe).map_err(|e| format!("读取新版程序失败：{e}"))?;
+        std::io::copy(&mut source, &mut staged)
+            .and_then(|_| staged.set_permissions(source.metadata()?.permissions()))
+            .and_then(|_| staged.sync_all())
+            .map_err(|e| format!("暂存新版程序失败：{e}"))
+    })();
+    drop(staged);
     let old = current.with_extension("old");
-    // 上次更新的 .old 还在（上次 --updated 清理失败），先删掉，避免改名冲突。
-    let _ = fs::remove_file(&old);
-    fs::rename(&current, &old).map_err(|e| format!("重命名当前程序失败：{e}"))?;
-    let move_result = fs::rename(new_exe, &current).or_else(|e| {
-        // 跨卷（如 data_dir 在 C: 而 exe 在 D:）时 fs::rename 报 EXDEV，回退 copy + remove。
-        if e.raw_os_error() == Some(17) {
-            fs::copy(new_exe, &current).map(|_| {
-                let _ = fs::remove_file(new_exe);
-            })
-        } else {
-            Err(e)
+    let install = (|| -> Result<std::io::Result<()>, String> {
+        result?;
+        if sha256_file(&pending)? != expected {
+            return Err("新版程序暂存校验失败".to_string());
         }
-    });
-    match move_result {
+        let _ = fs::remove_file(&old);
+        fs::rename(current, &old).map_err(|e| format!("重命名当前程序失败：{e}"))?;
+        Ok(fs::rename(&pending, current))
+    })();
+    let _ = fs::remove_file(&pending);
+    match install? {
         Ok(()) => Ok(old),
         Err(e) => {
             // 回滚：把 `.old` 改回原名。这一步失败就是**用户手里没有 exe 了**
             // （只剩 .old），必须把 .old 的绝对路径写进日志和错误文案，
             // 不能像以前那样 `let _ =` 吞掉——那等于把灾难静默掉。
-            match fs::rename(&old, &current) {
+            match fs::rename(&old, current) {
                 Ok(()) => Err(format!("替换程序失败，已回滚到旧版：{e}")),
                 Err(back) => {
                     crate::file_log::write(
@@ -822,6 +838,24 @@ mod tests {
             .join(format!("v2-upd-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn update_stages_and_verifies_before_replacing_the_executable() {
+        let dir = tmpdir("swap-staged");
+        let current = dir.join("current.exe");
+        let missing = dir.join("missing.exe");
+        let update = dir.join("download.exe");
+        fs::write(&current, b"current").unwrap();
+        assert!(swap_exe_at(&missing, &current).is_err());
+        assert_eq!(fs::read(&current).unwrap(), b"current");
+        assert!(!current.with_extension("old").exists());
+        fs::write(&update, b"updated").unwrap();
+        let backup = swap_exe_at(&update, &current).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), b"current");
+        assert_eq!(fs::read(&current).unwrap(), b"updated");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -228,7 +228,11 @@ pub fn is_advice_panel(obs: &Observation) -> bool {
 fn has_match_tab_row(obs: &Observation) -> bool {
     obs.words
         .iter()
-        .any(|w| cy(w) < 0.16 && (word_contains(w, "对阵AI") || word_contains(w, "对阵玩家")))
+        .any(|w| {
+            cy(w) < 0.16
+                && ((word_contains(w, "对阵AI") && !word_contains(w, "对阵AI类别"))
+                    || (word_contains(w, "对阵玩家") && !word_contains(w, "对阵玩家类别")))
+        })
 }
 
 /// 单场周活动「选择赛事等级」整页（C# `IsEventDifficultyPage`）。
@@ -532,7 +536,9 @@ pub struct WeeklyScenario {
     focus_miss_at_advice: bool,
     blacklist_escape: i32,
     intro_enter_tries: i32,
-    challenge_slot: i32,
+    challenge_pending: Option<i32>,
+    challenge_entry_tries: u8,
+    challenge_entry_waits: u8,
     challenge_tried: HashSet<i32>,
     challenge_attempts: i32,
     pick_random_pressed: bool,
@@ -587,7 +593,9 @@ impl WeeklyScenario {
             focus_miss_at_advice: false,
             blacklist_escape: 0,
             intro_enter_tries: 0,
-            challenge_slot: 0,
+            challenge_pending: None,
+            challenge_entry_tries: 0,
+            challenge_entry_waits: 0,
             challenge_tried: HashSet::new(),
             challenge_attempts: 0,
             pick_random_pressed: false,
@@ -1002,18 +1010,7 @@ impl WeeklyScenario {
                 self.hub_step += 1;
                 self.seq.next()
             }
-            MenuScreen::HasConfirm => {
-                // 弹窗一律先按弹窗规则推进；比赛中/刚退出比赛的过场回放弹窗交通用流程快跳。
-                if obs.contains_any(&["今天的进球", "比赛回放", "进球回放", "精彩回放", "集锦"])
-                {
-                    return None;
-                }
-                if self.streak >= 6 {
-                    return None;
-                }
-                self.hub_step = 0;
-                Some(self.handle_popup(obs))
-            }
+            MenuScreen::HasConfirm => None,
             MenuScreen::LeaguePage | MenuScreen::PointsPage | MenuScreen::ItemList
                 if self.hub_step > 0 && wk == WkScreen::None =>
             {
@@ -1298,6 +1295,14 @@ impl WeeklyScenario {
 
     /// ChallengeList 阶段：逐卡进卡（锁/勾探针未移植，按卡号顺序进卡）。
     fn handle_challenge_list(&mut self, wk: WkScreen, obs: &Observation) -> Option<BotAction> {
+        if matches!(wk, WkScreen::EventHome | WkScreen::EventSettings) {
+            if let Some(index) = self.challenge_pending.take() {
+                self.challenge_tried.insert(index);
+            }
+            self.challenge_entry_tries = 0;
+            self.challenge_entry_waits = 0;
+            self.challenge_attempts = 0;
+        }
         match wk {
             WkScreen::EventHome => {
                 self.set_phase(WkPhase::AtHome);
@@ -1308,6 +1313,11 @@ impl WeeklyScenario {
                 return Some(BotAction::Wait(800));
             }
             WkScreen::EventsList => {
+                self.challenge_pending = None;
+                self.challenge_entry_tries = 0;
+                self.challenge_entry_waits = 0;
+                self.challenge_attempts = 0;
+                self.challenge_tried.clear();
                 self.set_phase(WkPhase::Flow);
                 return Some(BotAction::Wait(800));
             }
@@ -1319,6 +1329,9 @@ impl WeeklyScenario {
             _ => {
                 self.challenge_attempts += 1;
                 if self.challenge_attempts > 10 {
+                    if let Some(index) = self.challenge_pending {
+                        return Some(self.stop_unconfirmed_challenge(index));
+                    }
                     self.set_phase(WkPhase::Flow);
                     return Some(BotAction::Wait(600));
                 }
@@ -1326,16 +1339,43 @@ impl WeeklyScenario {
             }
         }
         let cards = scan_challenge_cards(obs);
+        if let Some(index) = self.challenge_pending {
+            if self.challenge_entry_waits < 2 {
+                self.challenge_entry_waits += 1;
+                return Some(BotAction::Wait(800));
+            }
+            if self.challenge_entry_tries >= 3 {
+                return Some(self.stop_unconfirmed_challenge(index));
+            }
+            if !cards.iter().any(|card| card.index == index) {
+                if self.challenge_entry_waits < 4 {
+                    self.challenge_entry_waits += 1;
+                    return Some(BotAction::Wait(800));
+                }
+                return Some(self.stop_unconfirmed_challenge(index));
+            }
+        }
+        if cards.is_empty() && self.challenge_attempts < 3 {
+            self.challenge_attempts += 1;
+            return Some(BotAction::Wait(800));
+        }
         let next = cards
             .iter()
-            .find(|c| !self.challenge_tried.contains(&c.index));
+            .find(|card| self.challenge_pending.map_or_else(
+                || !self.challenge_tried.contains(&card.index),
+                |index| card.index == index,
+            ));
         let Some(card) = next else {
-            // 扫到尾全试过 = 全通关，退列表。
+            // OCR 读到的卡都试过才记为完成；空识别只退回重试。
+            if !cards.is_empty() {
+                self.done_slots.insert(self.slot_index);
+            }
             self.set_phase(WkPhase::ChallengeRetreat);
             return Some(BotAction::Back);
         };
-        self.challenge_tried.insert(card.index);
-        self.challenge_slot = card.slot;
+        self.challenge_pending = Some(card.index);
+        self.challenge_entry_tries += 1;
+        self.challenge_entry_waits = 0;
         // 饱和左移归位后右移到该卡 → A 进入。
         self.seq.push_n(BotAction::DpadLeft, 6);
         if card.slot > 0 {
@@ -1345,18 +1385,18 @@ impl WeeklyScenario {
         self.seq.next()
     }
 
+    fn stop_unconfirmed_challenge(&mut self, index: i32) -> BotAction {
+        self.stop_requested = true;
+        self.stop_reason = Some(format!("未能确认已进入挑战卡 {index:02}，已停止周活动"));
+        BotAction::Nothing
+    }
+
     /// ChallengeRetreat 阶段。
     fn handle_challenge_retreat(&mut self, wk: WkScreen) -> Option<BotAction> {
         match wk {
-            WkScreen::ChallengeList => {
-                self.set_phase(WkPhase::ChallengeList);
-                Some(BotAction::Wait(800))
-            }
-            WkScreen::EventSettings => {
-                self.set_phase(WkPhase::Settings);
-                Some(BotAction::Wait(800))
-            }
             WkScreen::EventsList => {
+                self.challenge_tried.clear();
+                self.challenge_attempts = 0;
                 self.set_phase(WkPhase::Flow);
                 Some(BotAction::Wait(800))
             }
@@ -1613,7 +1653,8 @@ impl Scenario for WeeklyScenario {
         let action = match ml {
             // B1：比赛中不回 IdleTap，交给 MatchBrain（见 MyLeague 同款注释）。
             MenuScreen::InMatch => BotAction::Nothing,
-            MenuScreen::FullTime | MenuScreen::HasConfirm => BotAction::Confirm,
+            MenuScreen::FullTime => BotAction::Confirm,
+            MenuScreen::HasConfirm => BotAction::Nothing,
             // B6：关键比赛弹窗与购买确认弹窗交给 MatchBrain 的专属处理
             //（Up+Confirm），本场景盲按 A 会落在取消上。
             MenuScreen::KeyMatchDialog | MenuScreen::PurchaseDialog => BotAction::Nothing,
@@ -1745,6 +1786,49 @@ mod tests {
         let s = WeeklyScenario::new();
         assert!(s.is_at_menu(&obs(vec![w("挑战清单", 0.3, 0.3)])));
         assert!(!s.is_at_menu(&obs(vec![w("无关词", 0.3, 0.3)])));
+    }
+
+    #[test]
+    fn category_labels_are_not_weekly_tabs() {
+        for text in ["对阵AI类别", "对阵玩家类别"] {
+            assert!(!has_match_tab_row(&obs(vec![w(text, 0.2, 0.06)])));
+        }
+        assert!(has_match_tab_row(&obs(vec![w("对阵AI", 0.2, 0.06)])));
+    }
+
+    #[test]
+    fn challenge_card_is_only_counted_after_entering_it() {
+        let mut scenario = WeeklyScenario::new();
+        let mut card = w("01", 0.2, 0.2);
+        card.h = 0.10;
+        let list = obs(vec![card]);
+        assert_eq!(scenario.handle_challenge_list(WkScreen::ChallengeList, &list), Some(BotAction::DpadLeft));
+        for _ in 0..2 {
+            assert_eq!(scenario.handle_challenge_list(WkScreen::ChallengeList, &list), Some(BotAction::Wait(800)));
+        }
+        assert_eq!(scenario.handle_challenge_list(WkScreen::ChallengeList, &list), Some(BotAction::DpadLeft));
+        assert!(scenario.challenge_tried.is_empty());
+        assert!(scenario.done_slots.is_empty());
+        scenario.handle_challenge_list(WkScreen::EventHome, &list);
+        assert!(scenario.challenge_pending.is_none());
+        assert!(scenario.challenge_tried.contains(&1));
+    }
+
+    #[test]
+    fn exhausted_challenge_advances_to_the_next_event_slot() {
+        let mut scenario = WeeklyScenario::new();
+        let mut card = w("01", 0.2, 0.2);
+        card.h = 0.10;
+        scenario.slot_index = 1;
+        scenario.challenge_tried.insert(1);
+        assert_eq!(
+            scenario.handle_challenge_list(WkScreen::ChallengeList, &obs(vec![card])),
+            Some(BotAction::Back)
+        );
+        assert_eq!(scenario.handle_challenge_retreat(WkScreen::EventSettings), Some(BotAction::Back));
+        scenario.handle_challenge_retreat(WkScreen::EventsList);
+        assert!(scenario.challenge_tried.is_empty());
+        assert_eq!(scenario.resolve_next_slot(), 2);
     }
 
     #[test]

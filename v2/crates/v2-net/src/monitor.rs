@@ -31,7 +31,6 @@ use crate::store::ProbeTarget;
 
 #[cfg(windows)]
 use crate::parse::parse_udp_packet;
-#[cfg(windows)]
 use crate::socket_map::{accelerator_ports, game_ports, local_ipv4};
 
 /// 样本环形缓冲上限（与 C# `MonitorStats.Samples` 一致）。
@@ -446,6 +445,9 @@ impl NetMonitor {
         if self.handle.is_some() {
             return Ok(());
         }
+        let known_server_ips = targets.iter().filter_map(|target| {
+            target.ip.parse::<std::net::Ipv4Addr>().ok().map(|ip| ip.to_string())
+        }).collect();
         let monitored: Vec<ProbeTarget> = targets.into_iter().filter(|t| t.monitor).collect();
         if monitored.is_empty() {
             return Err(NetError::Unavailable(
@@ -469,6 +471,7 @@ impl NetMonitor {
                 .collect();
             shared.ping_cfg = GamePingConfig::load(&self.data_dir);
             shared.flows = FlowTable::new();
+            shared.flows.set_known_server_ips(known_server_ips);
             shared.session = None;
         }
         // N13：CSV 在起线程前打开（打不开直接报错）；表头只在新建文件时写一次。

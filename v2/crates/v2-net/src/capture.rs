@@ -16,7 +16,7 @@
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::net::{IpAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -84,6 +84,12 @@ type PcapT = u8;
 /// 一个 pcap 句柄（`*mut PcapT` 的 newtype：原始指针本身不是 `Send`）。
 #[derive(Clone, Copy)]
 struct PcapHandle(*mut PcapT);
+
+impl PcapHandle {
+    fn as_ptr(self) -> *mut PcapT {
+        self.0
+    }
+}
 
 // SAFETY：句柄只在抓包线程内调 `pcap_next_ex`；主线程只在 `join` 之后才
 // `pcap_close`，两者永不同时触碰同一句柄。
@@ -228,7 +234,7 @@ pub struct PcapCapture {
     handles: Vec<PcapHandle>,
     devices: Vec<String>,
     stop_flag: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    threads: Vec<JoinHandle<()>>,
 }
 
 // SAFETY：句柄只在构造线程与抓包线程之间转移（start 时 move 进线程，
@@ -325,7 +331,7 @@ impl PcapCapture {
             handles,
             devices: names,
             stop_flag: Arc::new(AtomicBool::new(false)),
-            thread: None,
+            threads: Vec::new(),
         })
     }
 
@@ -335,30 +341,25 @@ impl PcapCapture {
         &self.devices
     }
 
-    /// 启动抓包线程：每帧解析后调用 `on_packet`（回调在抓包线程里执行，
-    /// 应尽快返回；解析失败的帧直接丢弃）。
-    pub fn start<F>(&mut self, mut on_packet: F)
+    /// 每张网卡独立读取。有效帧串行调用 `on_packet`，回调应尽快返回。
+    pub fn start<F>(&mut self, on_packet: F)
     where
         F: FnMut(&[u8]) + Send + 'static,
     {
-        if self.thread.is_some() {
+        if !self.threads.is_empty() {
             return;
         }
         self.stop_flag.store(false, Ordering::SeqCst);
-        let lib = Arc::clone(&self.lib);
-        let handles = self.handles.clone();
-        let stop_flag = Arc::clone(&self.stop_flag);
-        self.thread = Some(thread::spawn(move || {
-            // N11：连续读错计数——`pcap_next_ex` 返回 -1（驱动/句柄出错）
-            // 时不再紧循环烧 CPU，每错一次睡 10ms；连续 500 次仍错则退出
-            // 线程（句柄已坏，再读无意义），避免静默空转。
-            let mut consecutive_errors: u32 = 0;
-            while !stop_flag.load(Ordering::SeqCst) {
-                for &h in &handles {
-                    let handle = h.0;
-                    if stop_flag.load(Ordering::SeqCst) {
-                        break;
-                    }
+        let callback = Arc::new(Mutex::new(on_packet));
+        for handle in self.handles.iter().copied() {
+            let lib = Arc::clone(&self.lib);
+            let stop_flag = Arc::clone(&self.stop_flag);
+            let callback = Arc::clone(&callback);
+            self.threads.push(thread::spawn(move || {
+                // 读取持续失败时只关闭当前网卡的读取线程。
+                let handle = handle.as_ptr();
+                let mut consecutive_errors: u32 = 0;
+                while !stop_flag.load(Ordering::SeqCst) {
                     let mut header: *mut PcapPkthdr = std::ptr::null_mut();
                     let mut data: *const u8 = std::ptr::null();
                     // SAFETY：handle 来自 open_live；header/data 由 pcap_next_ex 回填。
@@ -384,18 +385,19 @@ impl PcapCapture {
                     if parse_udp_packet(frame).is_some() {
                         // N11：回调 panic 不再静默杀死捕获线程——捕获后丢弃该帧继续读。
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let mut on_packet = callback.lock().unwrap_or_else(|e| e.into_inner());
                             on_packet(frame);
                         }));
                     }
                 }
-            }
-        }));
+            }));
+        }
     }
 
     /// 停止抓包线程并关闭全部句柄。
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
-        if let Some(h) = self.thread.take() {
+        for h in self.threads.drain(..) {
             let _ = h.join();
         }
         for &h in &self.handles {

@@ -62,11 +62,15 @@ impl LanServer {
         let handle = thread::spawn(move || {
             accept_loop(listener, ctrl, token2, stop2);
         });
-        let url = if token.trim().is_empty() {
-            format!("http://127.0.0.1:{actual_port}/")
-        } else {
-            format!("http://127.0.0.1:{actual_port}/?t=***")
-        };
+        let mut url = tauri::Url::parse(&format!("http://127.0.0.1:{actual_port}/"))
+            .expect("fixed loopback URL with a u16 port");
+        if !token.trim().is_empty() {
+            if let Some(ip) = lan_ipv4() {
+                url.set_ip_host(ip).expect("IPv4 host for an HTTP URL");
+            }
+            url.query_pairs_mut().append_pair("t", &token);
+        }
+        let url = url.into();
         Ok(Self {
             handle: Some(handle),
             stop,
@@ -108,8 +112,9 @@ fn accept_loop(listener: TcpListener, ctrl: Arc<LanControl>, token: String, stop
             Ok((stream, _)) => {
                 let ctrl = Arc::clone(&ctrl);
                 let token = token.clone();
+                let stop = Arc::clone(&stop);
                 thread::spawn(move || {
-                    handle_connection(stream, &ctrl, &token);
+                    handle_connection(stream, &ctrl, &token, &stop);
                 });
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -223,12 +228,19 @@ fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &str) 
     let _ = stream.flush();
 }
 
+fn lan_ipv4() -> Option<std::net::IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:65530").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_unspecified()).then_some(ip)
+}
+
 fn token_of(req: &Request) -> String {
     // 查询串 ?t=xxx 或 X-Token 头。
-    for part in req.query.split('&') {
-        if let Some(v) = part.strip_prefix("t=") {
-            return v.to_string();
-        }
+    let mut url = tauri::Url::parse("http://localhost/").expect("fixed HTTP URL");
+    url.set_query(Some(&req.query));
+    if let Some((_, value)) = url.query_pairs().find(|(key, _)| key == "t") {
+        return value.into_owned();
     }
     for (k, v) in &req.headers {
         if k == "x-token" {
@@ -241,7 +253,7 @@ fn token_of(req: &Request) -> String {
 /// 鉴权：读操作本机直连可读、非本机需 Token；写操作一律需 Token
 ///（未配 Token 时只允许查看）。返回 `None` 表示通过，否则为错误码+说明。
 fn authorize(req: &Request, token: &str, write: bool) -> Option<(u16, String)> {
-    if token.is_empty() {
+    if token.trim().is_empty() {
         if write {
             return Some((
                 403,
@@ -263,10 +275,13 @@ fn authorize(req: &Request, token: &str, write: bool) -> Option<(u16, String)> {
     Some((401, "Token 不正确".to_string()))
 }
 
-fn handle_connection(mut stream: TcpStream, ctrl: &Arc<LanControl>, token: &str) {
+fn handle_connection(mut stream: TcpStream, ctrl: &Arc<LanControl>, token: &str, stop: &AtomicBool) {
     let Some(req) = read_request(&mut stream) else {
         return;
     };
+    if stop.load(Ordering::SeqCst) {
+        return;
+    }
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => {
             if let Some((code, msg)) = authorize(&req, token, false) {
@@ -335,6 +350,14 @@ fn json_err(msg: &str) -> String {
     serde_json::json!({ "error": msg }).to_string()
 }
 
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
 fn status_page(ctrl: &Arc<LanControl>) -> String {
     let s = ctl_status(ctrl);
     format!(
@@ -346,17 +369,17 @@ fn status_page(ctrl: &Arc<LanControl>) -> String {
 <pre id="log"></pre>
 <script>
 const q = new URLSearchParams(location.search); const t = q.get('t') || '';
-async function cmd(a) {{ const r = await fetch('/api/command?t=' + t, {{method:'POST', headers:{{'Content-Type':'application/json'}}, body: JSON.stringify({{action:a}})}}); document.getElementById('log').textContent = await r.text(); }}
-async function refresh() {{ const r = await fetch('/api/status?t=' + t); document.getElementById('log').textContent = await r.text(); }}
+async function cmd(a) {{ const r = await fetch('/api/command?t=' + encodeURIComponent(t), {{method:'POST', headers:{{'Content-Type':'application/json'}}, body: JSON.stringify({{action:a}})}}); document.getElementById('log').textContent = await r.text(); }}
+async function refresh() {{ const r = await fetch('/api/status?t=' + encodeURIComponent(t)); document.getElementById('log').textContent = await r.text(); }}
 setInterval(refresh, 2000); refresh();
 </script></body></html>"#,
         if s.running { "运行中" } else { "未运行" },
-        s.active_scenario.as_deref().unwrap_or("—"),
+        escape_html(s.active_scenario.as_deref().unwrap_or("—")),
         s.matches_done,
         s.key_matches,
         s.maxed_count,
         s.division,
-        s.last_error.as_deref().unwrap_or("无错误"),
+        escape_html(s.last_error.as_deref().unwrap_or("无错误")),
     )
 }
 
@@ -428,6 +451,29 @@ mod tests {
         let (code, body) = post(port, "pause", Some("secret"));
         assert_eq!(code, 200, "{body}");
         srv.stop();
+    }
+
+    #[test]
+    fn lan_status_url_round_trips_reserved_token_characters() {
+        let host = BotHost::new();
+        let server = LanServer::start(host.lan_control(), 0, " a+b&?# 汉 ".into()).unwrap();
+        let url = tauri::Url::parse(server.url()).unwrap();
+        let encoded = url.query().unwrap().strip_prefix("t=").unwrap();
+        assert_eq!(post(server.port(), "pause", Some(encoded)).0, 200);
+    }
+
+    #[test]
+    fn whitespace_token_allows_local_reads_only() {
+        let host = BotHost::new();
+        let server = LanServer::start(host.lan_control(), 0, "  ".into()).unwrap();
+        assert!(tauri::Url::parse(server.url()).unwrap().query().is_none());
+        assert_eq!(get(server.port(), "/api/status", None).0, 200);
+        assert_eq!(post(server.port(), "pause", None).0, 403);
+    }
+
+    #[test]
+    fn status_text_escapes_html() {
+        assert_eq!(escape_html("<b>&\"'</b>"), "&lt;b&gt;&amp;&quot;&#39;&lt;/b&gt;");
     }
 
     #[test]

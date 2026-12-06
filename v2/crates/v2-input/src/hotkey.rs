@@ -647,6 +647,9 @@ impl GlobalHotkey {
         if !config.enabled {
             return Err(InputError::HotkeyNotReady);
         }
+        // Hold the registration lock until the pump reports that its hooks are installed.
+        static REGISTRATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _registration = REGISTRATION.lock().unwrap_or_else(|e| e.into_inner());
         {
             let guard = win::hook_shared().lock().unwrap_or_else(|e| e.into_inner());
             if guard.is_some() {

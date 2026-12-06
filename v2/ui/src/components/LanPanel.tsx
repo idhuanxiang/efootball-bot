@@ -78,8 +78,8 @@ export function LanPanel({
           return;
         }
       }
-      const url = await lanStart();
-      setMsg(`LAN 监控已启动：${url}`);
+      await lanStart();
+      setMsg("LAN 监控已启动");
       await load();
     } catch (err) {
       setMsg(friendlyInvokeError(err));
@@ -190,7 +190,7 @@ export function LanPanel({
       <span className="text-left text-sm" style={{ color: "var(--text-secondary)" }}>
         {statusError ??
           (status?.running
-            ? `运行中：${status.url}（端口 ${status.port}）`
+            ? `运行中：${status.url.split("?")[0]}（端口 ${status.port}）`
             : "未运行")}
       </span>
       {msg ? (

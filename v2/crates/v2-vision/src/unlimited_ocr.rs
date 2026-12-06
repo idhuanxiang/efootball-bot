@@ -290,11 +290,11 @@ fn agent(timeout: Duration) -> ureq::Agent {
 /// 伪框词 `score=0.0`（无坐标，不参与纠错）。
 #[must_use]
 pub fn parse_unlimited_markup(text: &str) -> Vec<Word> {
-    let words = parse_det_format(text);
+    let words = parse_ref_format(text);
     if !words.is_empty() {
         return words;
     }
-    let words = parse_ref_format(text);
+    let words = parse_det_format(text);
     if !words.is_empty() {
         return words;
     }
@@ -315,7 +315,9 @@ fn parse_det_format(text: &str) -> Vec<Word> {
         // 正文到下一段 `<|det|>`（或 `<|ref|>`）为止。
         let body_end = body
             .find("<|det|>")
-            .or_else(|| body.find("<|ref|>"))
+            .into_iter()
+            .chain(body.find("<|ref|>"))
+            .min()
             .unwrap_or(body.len());
         let body_text = body[..body_end].trim();
         if let Some((x1, y1, x2, y2)) = find_box(det) {
@@ -339,10 +341,10 @@ fn parse_ref_format(text: &str) -> Vec<Word> {
         };
         let ref_text = after_open[..ref_end].trim();
         let after_ref = &after_open[ref_end + "<|/ref|>".len()..];
-        let Some(det_start) = after_ref.find("<|det|>") else {
-            break;
+        let Some(after_det) = after_ref.trim_start().strip_prefix("<|det|>") else {
+            rest = after_ref;
+            continue;
         };
-        let after_det = &after_ref[det_start + "<|det|>".len()..];
         let Some(det_end) = after_det.find("<|/det|>") else {
             break;
         };
@@ -496,6 +498,19 @@ mod tests {
         assert_eq!(words.len(), 2);
         assert!(words.iter().all(|w| w.text == "获得的主要奖励"));
         assert!(approx(words[1].x, 500.0 / 999.0));
+    }
+
+    #[test]
+    fn parse_ref_format_keeps_each_text_with_its_own_box() {
+        let words = parse_unlimited_markup(concat!(
+            "<|ref|>第一段<|/ref|><|det|>[[100,200,300,240]]<|/det|>",
+            "<|ref|>第二段<|/ref|><|det|>[[500,600,800,640]]<|/det|>",
+        ));
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0].text, "第一段");
+        assert_eq!(words[1].text, "第二段");
+        assert!(approx(words[0].x, 0.1));
+        assert!(approx(words[1].x, 0.5));
     }
 
     #[test]

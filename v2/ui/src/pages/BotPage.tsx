@@ -14,7 +14,7 @@ import {
   previewStart,
   previewStatus,
   previewStop,
-  setConfig,
+  patchConfig,
   setRightPanelWidth,
 } from "../api";
 import type { AppConfig, BotModule, BotStatus, LogEntry } from "../api";
@@ -479,6 +479,28 @@ function BotRailLog({ tall }: { tall?: boolean }) {
   );
 }
 
+function changedConfigFields(before: unknown, after: object): Record<string, unknown> {
+  const previous = isConfigObject(before) ? before : {};
+  const changes: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(after)) {
+    if (JSON.stringify(previous[name]) === JSON.stringify(value)) continue;
+    changes[name] = isConfigObject(value)
+      ? changedConfigFields(previous[name], value)
+      : value;
+  }
+  return changes;
+}
+
+function isConfigObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+async function saveModuleConfig(draft: AppConfig, baseline: string | null) {
+  if (baseline === null) throw new Error("模块设置尚未读取");
+  const changes = changedConfigFields(JSON.parse(baseline), draft);
+  if (Object.keys(changes).length > 0) await patchConfig(changes);
+}
+
 export default function BotPage({
   initialModule,
   onSelectedChange,
@@ -700,7 +722,7 @@ export default function BotPage({
     setConfigSaving(true);
     setConfigMsg(null);
     try {
-      await setConfig(config);
+      await saveModuleConfig(config, savedRef.current);
       savedRef.current = JSON.stringify(config);
       setConfigMsg("模块设置已保存");
     } catch (err) {
@@ -721,7 +743,7 @@ export default function BotPage({
       setConfigSaving(true);
       setConfigMsg(null);
       try {
-        await setConfig(next);
+        await saveModuleConfig(next, savedRef.current);
         savedRef.current = JSON.stringify(next);
         setConfigMsg("模块设置已保存");
         return true;
