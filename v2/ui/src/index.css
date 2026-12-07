@@ -17,7 +17,7 @@
   --on-danger: #231014;
   --warn: #dfbd79;
   --focus-ring: color-mix(in srgb, var(--accent-glow) 78%, transparent);
-  --glass-shell-opacity: 68%;
+  --glass-shell-opacity: 24%;
   --glass-ambient: 4%;
   --font-sans:
     "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC",
@@ -53,7 +53,6 @@ html[data-theme="obsidian"] {
   --focus-ring: #dde5f4e0;
   --border: #c5cfde27;
   --border-strong: #d8e0ed40;
-  --glass-shell-opacity: 72%;
   --glass-ambient: 4%;
   --card-glass: color-mix(in srgb, #14161b 82%, transparent);
 }
@@ -233,7 +232,11 @@ html.in-tauri[data-world="glass"] .app-shell {
       color-mix(in srgb, var(--accent) var(--glass-ambient), transparent),
       transparent 55%
     ),
-    color-mix(in srgb, var(--bg) var(--glass-shell-opacity), transparent);
+    color-mix(
+      in srgb,
+      var(--bg) calc(var(--glass-shell-opacity) + var(--glass-tint, 50) * 0.26%),
+      transparent
+    );
 }
 
 /*
@@ -245,6 +248,12 @@ html.in-tauri[data-world="glass"] .app-shell {
  */
 html.window-dragging .app-shell {
   background: color-mix(in srgb, var(--bg) 82%, transparent);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+/* Preserve the live Glass tint while dragging; only suspend its expensive blur. */
+html.in-tauri.window-dragging[data-world="glass"] .app-shell {
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
 }
