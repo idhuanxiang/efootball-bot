@@ -283,7 +283,7 @@ function TitleBar({
                   <span
                     aria-hidden="true"
                     className="pointer-events-none absolute bottom-1 left-1/2 z-10 h-[2.5px] w-[26px] -translate-x-1/2 rounded-full"
-                    style={{ background: "var(--accent)" }}
+                    style={{ background: "var(--nav-indicator, var(--accent))" }}
                   />
                 ) : (
                   <motion.span
@@ -291,7 +291,7 @@ function TitleBar({
                     aria-hidden="true"
                     transition={{ type: "spring", stiffness: 420, damping: 34 }}
                     className="pointer-events-none absolute bottom-1 left-1/2 z-10 h-[2.5px] w-[26px] -translate-x-1/2 rounded-full"
-                    style={{ background: "var(--accent)" }}
+                    style={{ background: "var(--nav-indicator, var(--accent))" }}
                   />
                 )
               ) : null}

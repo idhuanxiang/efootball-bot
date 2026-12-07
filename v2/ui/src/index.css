@@ -81,21 +81,24 @@ html[data-theme="silver"] {
 }
 
 html[data-theme="violet"] {
-  --bg: #0b0812;
-  --accent: #b894ff;
-  --accent-hover: #cfb1ff;
-  --accent-glow: #c3a7ff;
-  --on-accent: #170c28;
-  --card: #a27cff19;
-  --side-left: #0d0a18a3;
-  --brand-from: #8455cb;
-  --brand-to: #30204f;
-  --glass-top: #a074f637;
-  --glass-mid: #6d499f29;
-  --glass-low: #180f2714;
-  --glass-edge: #c0a2ff63;
-  --card-glass: color-mix(in srgb, #1b1428 83%, transparent);
-  --surface-subtle: color-mix(in srgb, #100b1c 68%, transparent);
+  --bg: #0c111c;
+  --accent: #b29bff;
+  --accent-hover: #c6b5ff;
+  --accent-glow: #c5b4ff;
+  --on-accent: #160e2d;
+  --card: #a18bf31a;
+  --side-left: #101628c7;
+  --brand-from: #8676d9;
+  --brand-to: #2b3157;
+  --glass-top: #91a5ed33;
+  --glass-mid: #59699e25;
+  --glass-low: #17213916;
+  --glass-edge: #a9bdff68;
+  --card-glass: color-mix(in srgb, #20273d 86%, transparent);
+  --surface-subtle: color-mix(in srgb, #121b2c 72%, transparent);
+  --nav-indicator: #86abff;
+  --focus-ring: #9bb9ff;
+  --glass-panel-lift: 8%;
 }
 
 html[data-theme="emerald"] {
@@ -133,20 +136,21 @@ html[data-theme="crimson"] {
 }
 
 html[data-theme="sky"] {
-  --bg: #080c14;
-  --accent: #65adff;
-  --accent-hover: #8cc3ff;
-  --accent-glow: #84bfff;
-  --on-accent: #071426;
-  --card: #68aaff17;
-  --side-left: #080d19a3;
-  --brand-from: #407ed4;
-  --brand-to: #172f58;
-  --glass-top: #5697f738;
-  --glass-mid: #375f9c25;
-  --glass-low: #0c152714;
-  --glass-edge: #8fbfff63;
-  --card-glass: color-mix(in srgb, #101a2b 82%, transparent);
+  --bg: #0b1321;
+  --accent: #7ab5ff;
+  --accent-hover: #9ac9ff;
+  --accent-glow: #9ecbff;
+  --on-accent: #07172c;
+  --card: #6ca4f419;
+  --side-left: #0d192dbf;
+  --brand-from: #497fc9;
+  --brand-to: #25395e;
+  --glass-top: #84b6f233;
+  --glass-mid: #557dba25;
+  --glass-low: #11203915;
+  --glass-edge: #a0caff68;
+  --card-glass: color-mix(in srgb, #192842 86%, transparent);
+  --glass-panel-lift: 9%;
 }
 
 /*
