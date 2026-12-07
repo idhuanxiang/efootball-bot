@@ -12,6 +12,8 @@ mod frame_ring;
 mod gpu;
 mod http_client;
 mod lan_server;
+#[cfg(target_os = "windows")]
+mod main_window_dpi;
 mod notification;
 mod notifier;
 mod overlay;
@@ -352,6 +354,7 @@ fn main() {
             let _ = bot_host::setup_ort_dylib();
             #[cfg(target_os = "windows")]
             if let Some(window) = app.get_webview_window("main") {
+                main_window_dpi::install(&window);
                 // Gap-C1：启动时按配置的 `Appearance.World` 选材质
                 //（Glass→Acrylic，Fluent→Mica，与 set_config 后同款），
                 // 不要再永远 Mica 优先——Glass 用户启动后不应等到第一次
