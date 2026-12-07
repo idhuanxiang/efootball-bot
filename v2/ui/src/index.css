@@ -2,195 +2,181 @@
 
 /*
  * efootball-bot v2 M0 — 6 套主题，CSS 变量驱动。
- * 色值对应 C# 版 ThemePalette（AARRGGBB 去掉前导 FF 即 RGB；
- * card / side-left 带 alpha 的转 rgba）。
- * 文本色与描边 6 套主题统一。
+ * 延续 6 套主题的色相；文字、按钮前景与玻璃层按 WebView 对比度单独调校。
  * 切换 = 改 <html> 的 data-theme，CSS 即时生效，无闪烁。
  */
 
 :root {
   --text-primary: #f4f4f5;
-  --text-secondary: #b4b4be;
-  --text-muted: #90929b;
+  --text-secondary: #c5cbd5;
+  --text-muted: #b6c0cd;
+  /* 语义色独立于主题，切到红色主题也不会把“运行中”染成警报色。 */
+  --toggle: #97c5aa;
+  --toggle-thumb: #122019;
+  --danger: #f6a4ac;
+  --on-danger: #231014;
+  --warn: #dfbd79;
+  --focus-ring: color-mix(in srgb, var(--accent-glow) 78%, transparent);
+  --glass-shell-opacity: 68%;
+  --glass-ambient: 4%;
+  --font-sans:
+    "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC",
+    "Noto Sans CJK SC", "Noto Sans SC", system-ui, sans-serif;
+  --font-mono:
+    "Cascadia Mono", Consolas, "SFMono-Regular", "Liberation Mono",
+    "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC",
+    "Noto Sans CJK SC", "Noto Sans SC", monospace;
   /* C 版 CardBorder = #20FFFFFF（12.5%）；适度提亮描边以保证通透底上的轮廓感 */
   --border: rgba(255, 255, 255, 0.13);
   --border-strong: rgba(255, 255, 255, 0.22);
-  /* 开关拇指：默认白色；霜银主题用深色（见 silver 块，K7）。 */
-  --toggle-thumb: #fff;
-  /*
-   * M3 Mica/Acrylic 通透化：主卡片用更轻盈的 --card-glass，配合透出系统
-   * Acrylic/Mica 底纹的 .app-shell；卡片内嵌子信息块使用 --surface-subtle
-   * 拉开表面层次。
-   */
-  --card-glass: color-mix(in srgb, var(--card) 48%, transparent);
+  /* 面板以主题底色垫一层深色，让桌面毛玻璃透出，但不冲淡里面的文字。 */
+  --card-glass: color-mix(in srgb, var(--bg) 72%, transparent);
   --surface-subtle: color-mix(in srgb, var(--bg) 42%, rgba(255, 255, 255, 0.05));
   --surface-elevated: color-mix(in srgb, var(--bg) 92%, rgba(255, 255, 255, 0.08));
 }
 
 html[data-theme="obsidian"] {
-  --bg: #08080a;
-  --accent: #f2f2f7;
-  --accent-hover: #ffffff;
-  --accent-glow: #d4d4dc;
-  --on-accent: #111113;
-  --toggle: #30d158;
-  --danger: #f87171;
-  --warn: #fbbf24;
-  --card: rgba(255, 255, 255, 0.07);
-  --side-left: rgba(0, 0, 0, 0.22);
-  --brand-from: #3a3a42;
-  --brand-to: #1c1c22;
-  /* Glass 世界卡片渐变（`ThemePalette.cs` LiquidGlassTop/Mid/Low/Edge，
-   * AARRGGBB → RRGGBBAA 8 位 hex；Obsidian 用 BuildDarkPalette 默认值）。 */
-  --glass-top: #ffffff3a;
-  --glass-mid: #ffffff1e;
-  --glass-low: #ffffff0a;
-  --glass-edge: #ffffffb4;
+  --bg: #10151c;
+  --accent: #cbd3dd;
+  --accent-hover: #dce3eb;
+  --accent-glow: #aab8ca;
+  --on-accent: #131820;
+  --card: #a9b7cb16;
+  --side-left: #090d1460;
+  --brand-from: #455163;
+  --brand-to: #232c39;
+  --glass-top: #8296b228;
+  --glass-mid: #647a9820;
+  --glass-low: #1119230e;
+  --glass-edge: #aab8cb49;
+  --text-primary: #edf1f6;
+  --focus-ring: #aebccce0;
+  --border: #aab8cc24;
+  --border-strong: #b3c0d13b;
+  --glass-shell-opacity: 72%;
+  --glass-ambient: 4%;
 }
 
 html[data-theme="silver"] {
-  --bg: #2a2c32;
-  --accent: #e4e4e7;
-  --accent-hover: #ffffff;
-  --accent-glow: #f4f4f5;
-  --on-accent: #111113;
-  /* K7：霜银主题开关是浅灰轨道 + 深色拇指（原版 `toggleOn #FFE4E4E7` /
-   * `toggleThumbOn #FF111113`），不用绿色。 */
-  --toggle: #e4e4e7;
-  --toggle-thumb: #111113;
-  --danger: #f87171;
-  --warn: #fbbf24;
-  --card: rgba(255, 255, 255, 0.12);
-  --side-left: rgba(58, 61, 70, 0.28);
-  --brand-from: #f4f4f5;
-  --brand-to: #a1a1aa;
-  --glass-top: #ffffff30;
-  --glass-mid: #ffffff1a;
-  --glass-low: #ffffff0c;
-  --glass-edge: #ffffff96;
+  --bg: #25242a;
+  --accent: #cbc2b8;
+  --accent-hover: #ded6cd;
+  --accent-glow: #beb3ac;
+  --on-accent: #211e23;
+  --card: #c1b7ad18;
+  --side-left: #19191f5c;
+  --brand-from: #a49489;
+  --brand-to: #504952;
+  --glass-top: #b7ac9e2b;
+  --glass-mid: #8f848124;
+  --glass-low: #2b272b12;
+  --card-glass: color-mix(in srgb, #25242a 82%, transparent);
+  --glass-edge: #c5b9ae4a;
 }
 
 html[data-theme="violet"] {
-  --bg: #1d112c;
-  --accent: #a855f7;
-  --accent-hover: #c084fc;
-  --accent-glow: #d8b4fe;
-  --on-accent: #ffffff;
-  --toggle: #a855f7;
-  --danger: #f87171;
-  --warn: #fbbf24;
-  --card: rgba(168, 85, 247, 0.11);
-  --side-left: rgba(42, 24, 64, 0.28);
-  --brand-from: #c084fc;
-  --brand-to: #7e22ce;
-  --glass-top: #c084fc40;
-  --glass-mid: #a855f71e;
-  --glass-low: #1d112c0a;
-  --glass-edge: #d8b4fea8;
+  --bg: #1d1525;
+  --accent: #c3aed5;
+  --accent-hover: #d7c5e7;
+  --accent-glow: #c2aad6;
+  --on-accent: #231b2b;
+  --card: #a581bd24;
+  --side-left: #140d1e70;
+  --brand-from: #8b6ba4;
+  --brand-to: #462c53;
+  --glass-top: #a784ba34;
+  --glass-mid: #80568d2a;
+  --glass-low: #27173311;
+  --glass-edge: #be9dd247;
+  --card-glass: color-mix(in srgb, #302137 78%, transparent);
+  --surface-subtle: color-mix(in srgb, #1c1426 70%, transparent);
 }
 
 html[data-theme="emerald"] {
-  --bg: #0d261d;
-  --accent: #10b981;
-  --accent-hover: #34d399;
-  --accent-glow: #6ee7b7;
-  --on-accent: #ffffff;
-  --toggle: #10b981;
-  --danger: #f87171;
-  --warn: #fbbf24;
-  --card: rgba(16, 185, 129, 0.11);
-  --side-left: rgba(16, 54, 40, 0.28);
-  --brand-from: #34d399;
-  --brand-to: #059669;
-  --glass-top: #34d39940;
-  --glass-mid: #10b9811e;
-  --glass-low: #0d261d0a;
-  --glass-edge: #6ee7b7a8;
+  --bg: #152621;
+  --accent: #94bba8;
+  --accent-hover: #afd0c0;
+  --accent-glow: #91b8a9;
+  --on-accent: #15241e;
+  --card: #7eab951b;
+  --side-left: #101c195e;
+  --brand-from: #547b6f;
+  --brand-to: #29463e;
+  --glass-top: #769e8b2b;
+  --glass-mid: #527e6d26;
+  --glass-low: #13272111;
+  --glass-edge: #91b4a04a;
 }
 
 html[data-theme="crimson"] {
-  --bg: #2b0f18;
-  --accent: #e11d48;
-  --accent-hover: #f43f5e;
-  --accent-glow: #fb7185;
-  --on-accent: #ffffff;
-  --toggle: #e11d48;
-  --danger: #f87171;
-  --warn: #fbbf24;
-  --card: rgba(225, 29, 72, 0.11);
-  --side-left: rgba(61, 20, 34, 0.28);
-  --brand-from: #f43f5e;
-  --brand-to: #be123c;
-  --glass-top: #f43f5e40;
-  --glass-mid: #e11d481e;
-  --glass-low: #2b0f180a;
-  --glass-edge: #fb7185a8;
+  --bg: #281c23;
+  --accent: #cfa4ad;
+  --accent-hover: #e2bac1;
+  --accent-glow: #ca9ca9;
+  --on-accent: #2b1b22;
+  --card: #b47f8e1a;
+  --side-left: #1c13195e;
+  --brand-from: #925e73;
+  --brand-to: #543344;
+  --glass-top: #ac7b892b;
+  --glass-mid: #8e5b7027;
+  --glass-low: #2f1d2a11;
+  --glass-edge: #c89aa84a;
 }
 
 html[data-theme="sky"] {
-  --bg: #0a1a2a;
-  --accent: #38bdf8;
-  --accent-hover: #7dd3fc;
-  --accent-glow: #bae6fd;
-  --on-accent: #111113;
-  --toggle: #38bdf8;
-  --danger: #f87171;
-  --warn: #fbbf24;
-  --card: rgba(56, 189, 248, 0.11);
-  --side-left: rgba(14, 34, 51, 0.28);
-  --brand-from: #7dd3fc;
-  --brand-to: #0284c7;
-  --glass-top: #7dd3fc40;
-  --glass-mid: #38bdf81e;
-  --glass-low: #0a1a2a0a;
-  --glass-edge: #bae6fda8;
+  --bg: #14212b;
+  --accent: #91aebe;
+  --accent-hover: #aac6d5;
+  --accent-glow: #9ab4c4;
+  --on-accent: #152430;
+  --card: #839fae21;
+  --side-left: #0e182170;
+  --brand-from: #56788e;
+  --brand-to: #294354;
+  --glass-top: #7d9bad2a;
+  --glass-mid: #55708227;
+  --glass-low: #14232b12;
+  --glass-edge: #a0b7c649;
+  --card-glass: color-mix(in srgb, #1d2d38 76%, transparent);
 }
 
 /*
- * Glass 世界卡片（见 appearance.ts；CSS 层，绝无 HLSL 着色器）：
- * 垂直渐变（各主题 LiquidGlassTop/Mid/Low）叠在 --card-glass 上 +
- * blur(18px) saturate(1.4) + 1px 高亮上描边；Fluent 世界保持 cardStyle()
- * 的扁平卡片。浓度 --glass-tint（0–100）按比例混透明度：
- * 0 = 渐变全透（只剩 --card-glass），100 = 渐变全强度。
- * `!important` 是必需的：cardStyle() 把 background / backdrop-filter
- * 写成内联样式，样式表规则不加 !important 盖不过内联样式。
+ * Glass：边缘反光和卡面透光分两层，由现有浓度滑块一起调节。
+ * 保留较深的底层，让亮色壁纸也不冲淡文字。Fluent/Mica 不走这套渐变。
  */
 html[data-world="glass"] .card {
-  /* 回退：不支持 color-mix 的旧 WebView 用固定强度渐变。 */
+  --glass-strength: calc(var(--glass-tint, 50) * 1%);
+  --glass-base: color-mix(in srgb, var(--card-glass), var(--bg) calc(var(--glass-strength) * 0.28));
   background:
-    linear-gradient(
-      180deg,
-      var(--glass-top),
-      var(--glass-mid) 55%,
-      var(--glass-low)
-    ),
+    radial-gradient(130% 42% at 12% 0%, var(--glass-top), transparent 72%),
+    linear-gradient(180deg, var(--glass-mid), transparent 52%, var(--glass-low)),
     var(--card-glass) !important;
   background:
+    radial-gradient(
+      130% 42% at 12% 0%,
+      color-mix(in srgb, var(--glass-top) var(--glass-strength), transparent),
+      transparent 72%
+    ),
     linear-gradient(
       180deg,
-      color-mix(
-        in srgb,
-        var(--glass-top) calc(var(--glass-tint, 50) * 1%),
-        transparent
-      ),
-      color-mix(
-          in srgb,
-          var(--glass-mid) calc(var(--glass-tint, 50) * 1%),
-          transparent
-        )
-        55%,
-      color-mix(
-        in srgb,
-        var(--glass-low) calc(var(--glass-tint, 50) * 1%),
-        transparent
-      )
+      color-mix(in srgb, var(--glass-mid) var(--glass-strength), transparent),
+      transparent 52%,
+      color-mix(in srgb, var(--glass-low) var(--glass-strength), transparent)
     ),
-    var(--card-glass) !important;
-  backdrop-filter: blur(20px) saturate(1.45) !important;
-  -webkit-backdrop-filter: blur(20px) saturate(1.45) !important;
+    var(--glass-base) !important;
+  backdrop-filter: blur(16px) saturate(1.15) !important;
+  -webkit-backdrop-filter: blur(16px) saturate(1.15) !important;
   box-shadow:
-    inset 0 1px 0 color-mix(in srgb, var(--glass-edge) 75%, transparent),
-    0 8px 28px rgba(0, 0, 0, 0.22);
+    inset 0 1px 0 color-mix(in srgb, var(--glass-edge) var(--glass-strength), transparent),
+    inset 0 -1px 0 rgb(0 0 0 / 16%),
+    0 7px 20px rgb(0 0 0 / 24%);
+}
+
+/* 拖动期间保留材质色与描边，但省去每张卡的额外实时模糊。 */
+html.window-dragging[data-world="glass"] .card {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
 }
 
 html,
@@ -218,14 +204,7 @@ body {
   margin: 0;
   background: transparent;
   color: var(--text-primary);
-  font-family:
-    ui-sans-serif,
-    system-ui,
-    -apple-system,
-    "Segoe UI",
-    "PingFang SC",
-    "Microsoft YaHei",
-    sans-serif;
+  font-family: var(--font-sans);
   /* F11：主题切换直达无动画——body 不留 background transition。 */
 }
 
@@ -235,8 +214,8 @@ html:not(.in-tauri) body {
 
 /*
  * 窗口底（通透升级：透出系统 Acrylic / Mica，同时保留主题色相与可读性）。
- * Fluent 世界（Mica）用 60% 主题底；Glass 世界（Acrylic）降至 46% 并叠一层
- * 极轻的主题顶光，让桌面壁纸/底层内容质感自然透出。
+ * Fluent 世界（Mica）用 60% 主题底；Glass 世界（Acrylic）让各主题控制
+ * 主题底与顶光的强度，让桌面壁纸/底层内容自然透出。
  */
 html.in-tauri .app-shell {
   background: color-mix(in srgb, var(--bg) 60%, transparent);
@@ -248,10 +227,10 @@ html.in-tauri[data-world="glass"] .app-shell {
   background:
     radial-gradient(
       120% 80% at 12% 0%,
-      color-mix(in srgb, var(--accent) 7%, transparent),
+      color-mix(in srgb, var(--accent) var(--glass-ambient), transparent),
       transparent 55%
     ),
-    color-mix(in srgb, var(--bg) 46%, transparent);
+    color-mix(in srgb, var(--bg) var(--glass-shell-opacity), transparent);
 }
 
 /*
@@ -386,7 +365,7 @@ button:focus-visible,
 input:focus-visible,
 select:focus-visible,
 textarea:focus-visible {
-  outline: 2px solid color-mix(in srgb, var(--accent) 70%, transparent);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
 
@@ -425,7 +404,7 @@ textarea:focus-visible {
 
 .titlebar-btn-close:hover {
   background: var(--danger);
-  color: #fff;
+  color: var(--on-danger);
 }
 
 /* T9：液态玻璃浓度滑杆（原版 `LiquidGlassSlider`，`Controls.xaml:1502`）：
@@ -508,7 +487,7 @@ textarea:focus-visible {
 .runbar-circle-btn-stop:hover {
   background: var(--danger);
   border-color: var(--danger);
-  color: #fff;
+  color: var(--on-danger);
 }
 
 

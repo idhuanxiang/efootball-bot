@@ -232,12 +232,8 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
           液态玻璃 {tint}%
         </div>
         <div
-          className="mx-auto mt-2 flex h-16 max-w-md items-center justify-center gap-3 rounded-2xl px-4"
-          style={{
-            background:
-              "linear-gradient(135deg, var(--brand-from), var(--brand-to))",
-            opacity: 0.35 + (tint / 100) * 0.65,
-          }}
+          className="card mx-auto mt-2 flex h-16 max-w-md items-center justify-center gap-3 rounded-2xl px-4"
+          style={{ background: "var(--surface-subtle)" }}
         >
           <span
             className="flex h-9 w-9 items-center justify-center rounded-full text-sm font-bold"
