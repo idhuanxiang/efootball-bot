@@ -156,8 +156,10 @@ mod native {
         if (changed || resize) && (x.position != pos.x || y.position != pos.y) {
             window.set_position(PhysicalPosition::new(x.position, y.position))?;
         }
-        if changed && let Ok(mut basis) = state.previous.lock() {
-            *basis = Some(next);
+        if changed {
+            if let Ok(mut basis) = state.previous.lock() {
+                *basis = Some(next);
+            }
         }
         Ok(())
     }
