@@ -22,6 +22,10 @@ use super::{compare_versions, current_version, sha256_file, HTTP_TIMEOUT_SECS};
 #[derive(Debug, Clone, Serialize)]
 pub struct UpdateInfo {
     pub available: bool,
+    /// 只在 R2 有可安装文件和有效 SHA256 的新版时为 true。
+    pub can_install: bool,
+    /// 仅 GitHub 回退提供发布页，链接不能当作更新包。
+    pub release_url: Option<String>,
     pub current_version: String,
     pub latest_version: String,
     pub notes: String,
@@ -97,6 +101,20 @@ pub(super) fn parse_r2_manifest(body: &str) -> Option<(String, String, Option<u6
     Some((version, file, size, sha256))
 }
 
+/// 与安装器支持的包格式及 SHA256 要求保持一致。
+fn can_install_r2_update(available: bool, file: &str, sha256: Option<&str>) -> bool {
+    let filename = file
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    available
+        && (filename.ends_with(".exe") || filename.ends_with(".zip"))
+        && sha256.is_some_and(|hash| {
+            hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+}
+
 /// GitHub Releases 列表里挑 v2 线的最新一条（`tag_name` 以 `v2.` 开头；
 /// 未勾选 pre-release 时跳过 `prerelease=true` 的条目）。
 pub(super) fn pick_v2_release(
@@ -129,8 +147,9 @@ pub struct StartupUpdateCheck {
     /// 是否执行了检查（`CheckOnStartup` 关时为 false，不检查也不报错）。
     pub checked: bool,
     pub available: bool,
+    pub can_install: bool,
     pub latest_version: String,
-    /// `AutoDownloadInstall` 开关当前值（调用方据此决定是否立即安装）。
+    /// 配置允许且本次来源提供可安装包时才为 true。
     pub auto_download_install: bool,
     pub message: String,
 }
@@ -140,7 +159,7 @@ pub struct StartupUpdateCheck {
 /// - `CheckOnStartup` 关：不检查，返回 `checked=false`；
 /// - 检查失败：不抛错（C# 同款：启动时自动检查失败不打扰用户），返回
 ///   `checked=false` + 失败原因写进 `update.log`；
-/// - 发现新版：返回 `available=true` + `auto_download_install` 开关值，
+/// - 发现新版：返回 `available=true`；仅可安装版本才允许自动下载，
 ///   安装本身由调用方（前端 Shell 挂载时）调 `apply_update` 执行，
 ///   这样“正在自动安装”的 toast 与失败提示都能正常展示。
 /// async + `spawn_blocking`：与 `check_update` 同理，不能占 UI 线程。
@@ -161,33 +180,40 @@ fn startup_update_check_inner(host: &BotHost) -> Result<StartupUpdateCheck, Stri
         return Ok(StartupUpdateCheck {
             checked: false,
             available: false,
+            can_install: false,
             latest_version: String::new(),
-            auto_download_install: cfg.update.auto_download_install,
+            auto_download_install: false,
             message: "启动时自动检查更新未开启".to_string(),
         });
     }
     match check_update_inner(host) {
-        Ok(info) => Ok(StartupUpdateCheck {
-            checked: true,
-            available: info.available,
-            latest_version: info.latest_version.clone(),
-            auto_download_install: cfg.update.auto_download_install,
-            message: if info.available {
-                format!("发现新版本 {}", info.latest_version)
-            } else {
-                "已是最新版本".to_string()
-            },
-        }),
+        Ok(info) => Ok(startup_update_result(info, cfg.update.auto_download_install)),
         Err(e) => {
             append_update_log(&data_dir, &format!("启动时自动检查更新失败（不打扰）：{e}"));
             Ok(StartupUpdateCheck {
                 checked: false,
                 available: false,
+                can_install: false,
                 latest_version: String::new(),
-                auto_download_install: cfg.update.auto_download_install,
+                auto_download_install: false,
                 message: format!("启动检查失败：{e}"),
             })
         }
+    }
+}
+
+fn startup_update_result(info: UpdateInfo, auto_download_install: bool) -> StartupUpdateCheck {
+    StartupUpdateCheck {
+        checked: true,
+        available: info.available,
+        can_install: info.can_install,
+        auto_download_install: info.can_install && auto_download_install,
+        message: if info.available {
+            format!("发现新版本 {}", info.latest_version)
+        } else {
+            "已是最新版本".to_string()
+        },
+        latest_version: info.latest_version,
     }
 }
 
@@ -245,6 +271,8 @@ fn check_update_inner(host: &BotHost) -> Result<UpdateInfo, String> {
             let available = compare_versions(&latest, &current) > 0;
             return Ok(UpdateInfo {
                 available,
+                can_install: can_install_r2_update(available, &file, sha256.as_deref()),
+                release_url: None,
                 current_version: current,
                 latest_version: latest.clone(),
                 notes: format!("v2 线最新版本 {latest}（{file}）"),
@@ -272,6 +300,8 @@ fn check_update_inner(host: &BotHost) -> Result<UpdateInfo, String> {
             if let Some((pre_ver, _, _, _)) = parse_r2_manifest(&pre_body) {
                 return Ok(UpdateInfo {
                     available: false,
+                    can_install: false,
+                    release_url: None,
                     current_version: current,
                     latest_version: pre_ver.clone(),
                     notes: format!(
@@ -309,13 +339,15 @@ fn check_update_inner(host: &BotHost) -> Result<UpdateInfo, String> {
             let available = compare_versions(&latest, &current) > 0;
             Ok(UpdateInfo {
                 available,
+                can_install: false,
+                release_url: (!url.is_empty()).then_some(url),
                 current_version: current,
                 latest_version: latest,
                 notes: notes.chars().take(2000).collect(),
                 is_prerelease,
                 channel: "v2".to_string(),
                 source: "GitHub（v2 tag）".to_string(),
-                download_url: url,
+                download_url: String::new(),
                 size: None,
                 expected_sha256: None,
                 accelerated,
@@ -338,6 +370,8 @@ fn check_update_inner(host: &BotHost) -> Result<UpdateInfo, String> {
             };
             Ok(UpdateInfo {
                 available: false,
+                can_install: false,
+                release_url: None,
                 current_version: current,
                 latest_version: String::new(),
                 notes,
@@ -697,16 +731,16 @@ fn apply_update_inner(host: &BotHost, app: &AppHandle) -> Result<String, String>
     if !info.available {
         return Err("当前已是最新版本，无需更新".to_string());
     }
-    if info.source.starts_with("GitHub") {
+    if info.release_url.is_some() {
         return Err(
             "GitHub 兜底通道只提供发布页链接，没有可下载的文件包；更新需要 R2 清单提供文件 + SHA256"
                 .to_string(),
         );
     }
-    if info.download_url.is_empty() {
-        return Err("更新清单里没有下载地址".to_string());
+    if !info.can_install {
+        return Err("没有可安装的更新包：R2 清单必须提供支持的文件格式和有效 SHA256".to_string());
     }
-    let Some(expected_sha256) = info.expected_sha256.clone().filter(|s| !s.is_empty()) else {
+    let Some(expected_sha256) = info.expected_sha256.clone() else {
         return Err("清单缺 SHA256：宁可拒绝更新，不可装来源不明的包".to_string());
     };
     let version = info.latest_version.clone();
@@ -780,7 +814,7 @@ fn apply_update_inner(host: &BotHost, app: &AppHandle) -> Result<String, String>
             }
             emit("校验中", 0, info.size);
             let actual_sha256 = sha256_file(&tmp_file)?;
-            if actual_sha256 != expected_sha256 {
+            if !actual_sha256.eq_ignore_ascii_case(&expected_sha256) {
                 let _ = fs::remove_dir_all(&tmp_dir);
                 let msg = "SHA256 校验失败：下载文件与清单不一致，拒绝安装".to_string();
                 append_update_log(&data_dir, &msg);
@@ -918,5 +952,60 @@ mod tests {
         assert!(find_extracted_exe(&dir2.join("nope")).is_none());
         std::fs::remove_dir_all(&dir).ok();
         std::fs::remove_dir_all(&dir2).ok();
+    }
+}
+
+#[cfg(test)]
+mod installability_tests {
+    use super::*;
+
+    fn available_update(can_install: bool, release_url: Option<&str>) -> UpdateInfo {
+        UpdateInfo {
+            available: true,
+            can_install,
+            release_url: release_url.map(str::to_string),
+            current_version: "2.0.0-alpha.10".into(),
+            latest_version: "2.0.0-alpha.11".into(),
+            notes: String::new(),
+            is_prerelease: true,
+            channel: "v2".into(),
+            source: String::new(),
+            download_url: String::new(),
+            size: None,
+            expected_sha256: None,
+            accelerated: false,
+            accelerated_domains: 0,
+        }
+    }
+
+    #[test]
+    fn r2_auto_install_requires_a_newer_supported_file_and_valid_sha256() {
+        let hash = "a".repeat(64);
+        assert!(can_install_r2_update(true, "v2/new.EXE", Some(&hash)));
+        assert!(can_install_r2_update(true, "v2/new.zip", Some(&hash)));
+        assert!(!can_install_r2_update(false, "v2/new.exe", Some(&hash)));
+        assert!(!can_install_r2_update(true, "v2/new.exe", None));
+        assert!(!can_install_r2_update(true, "v2/new.exe", Some("abcd")));
+        assert!(!can_install_r2_update(true, "v2/release-page", Some(&hash)));
+    }
+
+    #[test]
+    fn startup_announces_manual_release_without_arming_auto_install() {
+        let info = available_update(
+            false,
+            Some("https://github.com/example/project/releases/tag/v2.0.0-alpha.11"),
+        );
+        let result = startup_update_result(info, true);
+        assert!(result.available);
+        assert!(!result.can_install);
+        assert!(!result.auto_download_install);
+        assert_eq!(result.latest_version, "2.0.0-alpha.11");
+    }
+
+    #[test]
+    fn startup_respects_auto_install_preference_for_installable_update() {
+        let info = available_update(true, None);
+        assert!(startup_update_result(info.clone(), true).auto_download_install);
+        assert!(!startup_update_result(info, false).auto_download_install);
     }
 }

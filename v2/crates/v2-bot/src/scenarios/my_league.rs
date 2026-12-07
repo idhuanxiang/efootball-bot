@@ -1097,41 +1097,11 @@ impl MyLeagueScenario {
         if self.hub_scan_moves == 0 && self.streak == 0 {
             return Some(BotAction::Wait(500));
         }
-        // 一次到位：结合像素焦点格位与可见磁贴（含「初出茅庐」/排除「自定义锦标赛」）。
-        // 滚屏后下一帧仍继续走一次到位（不再限 hub_scan_moves == 0），避免滚出后退回主菜单。
-        if self.hub_scan_moves < MAX_HUB_SCAN_STEPS {
-            if let Some(plan) =
-                crate::hub_tiles::plan_one_shot_move(obs, obs.focused_hub_slot, "我的联赛", "")
-            {
-                if plan.target_visible {
-                    if plan.delta > 0 {
-                        self.seq.push_n(BotAction::DpadRight, plan.delta as usize);
-                    } else if plan.delta < 0 {
-                        self.seq.push_n(BotAction::DpadLeft, (-plan.delta) as usize);
-                    }
-                    self.seq.push(BotAction::Confirm);
-                    self.hub_scan_moves = 0;
-                    self.entered_from_hub = true;
-                    self.entry_verify_rounds = 0;
-                    self.entry_loading_rounds = 0;
-                    self.entry_dialog_advances = 0;
-                    return self.seq.next();
-                } else if plan.delta != 0 {
-                    if plan.delta > 0 {
-                        self.seq.push_n(BotAction::DpadRight, plan.delta as usize);
-                    } else {
-                        self.seq.push_n(BotAction::DpadLeft, (-plan.delta) as usize);
-                    }
-                    self.hub_scan_moves += 1;
-                    return self.seq.next();
-                }
-            }
-        }
-        // 焦点已确认在「我的联赛」格位上：直接按 A 进卡。
-        if matches!(
-            crate::hub_tiles::is_focused_on_target(obs, obs.focused_hub_slot, "我的联赛"),
-            Some(true)
-        ) {
+        // 只有这帧的焦点标题能授权 A；位移计划只负责导航，不能预排确认。
+        // 滚屏后卡片可能改位，也可能漏掉一次方向键，下轮重新识别实际位置。
+        if crate::hub_tiles::is_focused_on_target(obs, obs.focused_hub_slot, "我的联赛")
+            == Some(true)
+        {
             self.hub_scan_moves = 0;
             self.entered_from_hub = true;
             self.entry_verify_rounds = 0;
@@ -1139,11 +1109,13 @@ impl MyLeagueScenario {
             self.entry_dialog_advances = 0;
             return Some(BotAction::Confirm);
         }
-        // 槽位读不出：逐格右移找卡（不盲左×6，也不盲按 A）。
         if self.hub_scan_moves < MAX_HUB_SCAN_STEPS {
-            self.seq.push(BotAction::DpadRight);
+            let direction =
+                crate::hub_tiles::plan_one_shot_move(obs, obs.focused_hub_slot, "我的联赛", "")
+                    .filter(|plan| plan.delta < 0)
+                    .map_or(BotAction::DpadRight, |_| BotAction::DpadLeft);
             self.hub_scan_moves += 1;
-            return self.seq.next();
+            return Some(direction);
         }
         self.hub_scan_moves = 0;
         Some(BotAction::Back)
@@ -1815,7 +1787,17 @@ mod weekly_residual_tests {
             ..Default::default()
         };
         let a2 = s.handle_match_hub(&hub2);
-        // 应该向目标右移（而非 Back）
-        assert!(matches!(a2, Some(crate::BotAction::DpadRight)));
+        // 应该向目标右移（而非 Back），但不提前排队确认。
+        assert_eq!(a2, Some(crate::BotAction::DpadRight));
+        assert!(s.seq.is_empty());
+        assert!(!s.entered_from_hub);
+
+        // 若方向键没生效、目标仍是可见的邻卡，不得按 A。
+        assert_eq!(s.handle_match_hub(&hub2), Some(crate::BotAction::DpadRight));
+        assert!(!s.entered_from_hub);
+
+        let focused = Observation { focused_hub_slot: Some(2), ..hub2 };
+        assert_eq!(s.handle_match_hub(&focused), Some(crate::BotAction::Confirm));
+        assert!(s.entered_from_hub);
     }
 }

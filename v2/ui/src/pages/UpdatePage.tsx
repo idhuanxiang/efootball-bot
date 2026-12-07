@@ -125,6 +125,10 @@ export default function UpdatePage({
       setApplyMsg("当前已是最新版本，无需更新。");
       return;
     }
+    if (!info.can_install) {
+      setApplyMsg(info.release_url ? "请打开发布页手动更新。" : "当前没有可安装的更新包。");
+      return;
+    }
     setApplying(true);
     setApplyMsg(null);
     setApplyProgress(null);
@@ -271,17 +275,19 @@ export default function UpdatePage({
           </GhostButton>
           <AccentButton
             onClick={() => void onApply()}
-            disabled={!info?.available || applying || checking}
+            disabled={!info?.can_install || applying || checking}
           >
             {applying ? "更新中…" : "立即更新"}
           </AccentButton>
-          {info?.available && info.source.startsWith("GitHub") && info.download_url ? (
+          {info?.available && info.release_url ? (
             <GhostButton
-              onClick={() =>
-                void openUrl(info.download_url).catch((err) =>
+              disabled={checking}
+              onClick={() => {
+                const url = info.release_url;
+                if (url) void openUrl(url).catch((err) =>
                   setApplyMsg(`打开链接失败：${friendlyInvokeError(err)}`),
-                )
-              }
+                );
+              }}
             >
               打开发布页
             </GhostButton>
@@ -345,6 +351,13 @@ export default function UpdatePage({
                     ? `最新为预发布 ${info.latest_version}，当前 ${info.current_version} 已是最新正式版。`
                     : `已是最新版本（${info.current_version}）。`}
               </div>
+              {info.available && !info.can_install ? (
+                <div className="mt-1 text-xs">
+                  {info.release_url
+                    ? "此来源只提供发布页，请手动下载更新。"
+                    : "当前来源没有可安装的更新包，请稍后重试。"}
+                </div>
+              ) : null}
               {info.notes ? (
                 <span className="mt-2 block whitespace-pre-wrap text-xs leading-5">
                   {info.notes}

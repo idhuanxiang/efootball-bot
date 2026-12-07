@@ -56,7 +56,7 @@ use v2_bot::pad_rebuild::{PadRebuildAction, ProxySeenVerdict};
 use v2_bot::scenarios::{all_scenarios, find_module, MODULES};
 #[cfg(target_os = "windows")]
 use v2_core::config::PadBackendKind;
-use v2_core::config::{config_path, daily_stats_path, data_dir};
+use v2_core::config::{config_path, daily_stats_path, data_dir, migrate_daily_stats};
 use v2_core::{AppConfig, CalDate, DailyStatsStore};
 use v2_net::{MatchSummary, NetMonitor, ProbeTarget, TargetKind, TargetStore, STORE_VERSION};
 
@@ -186,6 +186,7 @@ fn legacy_appdata_data_dir() -> Option<PathBuf> {
         std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("eFootballBot").join("data"))?;
     let has_data = dir.join("config.json").exists()
         || dir.join("daily-stats.json").exists()
+        || daily_stats_path(&dir).exists()
         || dir.join("logs").exists();
     if !has_data {
         return None;
@@ -1362,6 +1363,9 @@ impl BotHost {
             eprintln!("{e}");
         }
         let mut state = HostState::default();
+        if let Err(e) = migrate_daily_stats(&data_dir) {
+            state.push_log("warn", format!("[统计] 旧版统计迁移失败，原文件未修改：{e}"));
+        }
         // 应用会话起始行（启动零日志的缺口）：G31 的“会话开始”行只在用户
         // 点“启动挂机”时写；只打开应用、不启动挂机时文件里原来只有会话头、
         // 零条目，无法证明日志系统在工作。应用启动时写一行，不刷屏；
@@ -2049,7 +2053,7 @@ impl BotHost {
         Ok(self.status())
     }
 
-    /// 每日统计：读 `data/daily-stats.json`，文件缺失或损坏时
+    /// 每日统计：读 `data/daily-stats-v2.json`，文件缺失或损坏时
     /// `DailyStatsStore` 从零开始，返回全零区间，不报错。
     /// 日期键按本机时区取（见 `local_utc_offset_secs`）。
     /// B1：`days` 为区间天数（1..=60，超界钳制；默认 7），`mode` 为模式
@@ -3505,7 +3509,7 @@ pub fn bot_status(host: State<'_, BotHost>) -> BotStatus {
 
 /// 每日统计（B1：`days` 区间天数省略时默认 7，`mode` 模式 id 省略时
 /// 默认全模式；文件缺失或损坏返回全零区间，不报错）。
-/// async：每次调用都读盘 + 解析 `daily-stats.json`，放阻塞线程池，
+/// async：每次调用都读盘 + 解析 `daily-stats-v2.json`，放阻塞线程池，
 /// 不占 UI 线程（前端首页每 5s 轮询一次）。
 #[tauri::command(rename_all = "snake_case")]
 pub async fn get_daily_stats(

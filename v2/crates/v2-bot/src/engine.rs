@@ -47,6 +47,7 @@
 
 use std::error::Error as StdError;
 use std::fmt;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::Path;
 use std::sync::{
@@ -270,6 +271,10 @@ pub struct BotEngine {
     last_page: PageKind,
     /// 上次 OCR 的时间（按 `ocr_interval_ms` 节流）。
     last_ocr_at: Option<Instant>,
+    last_ocr_frame: Option<u64>,
+    /// One early inference is allowed after our input actually changes the UI.
+    pending_ui_refresh: bool,
+    last_inference_attempt_at: Option<Instant>,
     /// 上次 OCR 的词块（间隔内复用，避免同帧双跑 OCR）。
     last_words: Vec<Word>,
     /// 上次 YOLO 检测（供采样标注用；G-YOLO.txt。P1-14 后检测按
@@ -277,6 +282,7 @@ pub struct BotEngine {
     last_detects: Vec<Detect>,
     /// 上次 YOLO 检测的时刻（P1-14：与 OCR 共用 `ocr_interval_ms` 节流）。
     last_detect_at: Option<Instant>,
+    last_detect_frame: Option<u64>,
     /// 连续 OCR 失败且复用了上次词块的次数（P1-9：到上限即返回错误，
     /// 不再无限续命；OCR 成功一次即清零）。
     ocr_stale_failures: u32,
@@ -410,9 +416,13 @@ impl BotEngine {
             skipped_matches: 0,
             last_page: PageKind::Unknown,
             last_ocr_at: None,
+            last_ocr_frame: None,
+            pending_ui_refresh: false,
+            last_inference_attempt_at: None,
             last_words: Vec::new(),
             last_detects: Vec::new(),
             last_detect_at: None,
+            last_detect_frame: None,
             ocr_stale_failures: 0,
             stop_flag: None,
             last_idle_tap_at: None,
@@ -645,8 +655,12 @@ impl BotEngine {
     pub fn reset_session(&mut self) {
         self.end_daily_session();
         self.last_ocr_at = None;
+        self.last_ocr_frame = None;
+        self.pending_ui_refresh = false;
+        self.last_inference_attempt_at = None;
         self.last_words.clear();
         self.last_detect_at = None;
+        self.last_detect_frame = None;
         self.last_detects.clear();
         self.last_page = PageKind::Unknown;
         self.finished_match = None;
@@ -1267,10 +1281,15 @@ impl BotEngine {
             self.end_daily_session();
             return BotAction::Nothing;
         }
+        if self.paused && !self.step_once {
+            return BotAction::Nothing;
+        }
+        // 不把旧词块/检测与新像素混用。等当前帧完成推理后，才让场景推进
+        // 状态或消费队列（仅在 execute 丢弃按键会让状态机误认为已执行）。
+        if obs.evidence_stale && !obs.mostly_black {
+            return BotAction::Wait(100);
+        }
         if self.paused {
-            if !self.step_once {
-                return BotAction::Nothing;
-            }
             // 单步：消费掉请求，跑一轮决策，本轮结束后仍处于暂停。
             self.step_once = false;
         }
@@ -1794,14 +1813,27 @@ impl BotEngine {
         vision: &mut Vision,
     ) -> Result<Observation, EngineError> {
         let interval = self.cfg.timing.ocr_interval_ms.max(0) as u128;
-        let ocr_due = match self.last_ocr_at {
-            None => true,
-            Some(t) => t.elapsed().as_millis() >= interval,
-        };
-        let words = if ocr_due {
+        let frame_key = Self::evidence_frame_key(frame);
+        let detect_enabled = self.cfg.yolo.enabled && vision.yolo.is_some();
+        // 两个模型在同一拍刷新，避免 OCR/YOLO 时间基准错开后始终拿不到
+        // 一帧一致的证据。完全相同的帧仍可在节流窗口内复用。
+        let due = |at: Option<Instant>| at.is_none_or(|t| t.elapsed().as_millis() >= interval);
+        let changed = self.evidence_is_stale(frame_key, detect_enabled);
+        let early = Self::early_ui_refresh_due(
+            self.pending_ui_refresh, changed, interval, self.last_inference_attempt_at
+        );
+        let inference_due = due(self.last_ocr_at) || (detect_enabled && due(self.last_detect_at)) || early;
+        if inference_due {
+            self.last_inference_attempt_at = Some(Instant::now());
+            if changed {
+                self.pending_ui_refresh = false;
+            }
+        }
+        let words = if inference_due {
             match vision.recognize(&frame.as_bgra()) {
                 Ok(words) => {
                     self.last_ocr_at = Some(Instant::now());
+                    self.last_ocr_frame = Some(frame_key);
                     // P1-9：OCR 一旦成功，清掉连续失败计数。
                     self.ocr_stale_failures = 0;
                     // C# `OcrRecognizer.RecognizeAsync` 的 `FilterWindowTitlebar`：
@@ -1827,23 +1859,16 @@ impl BotEngine {
                         )));
                     }
                     self.ocr_stale_failures += 1;
-                    // OCR 单轮失败不丢整帧：沿用上次词块继续决策。
+                    // 单轮失败仍保留诊断词块；像素变了则暂停决策。
                     self.last_words.clone()
                 }
             }
         } else {
             self.last_words.clone()
         };
-        // P1-14：YOLO 与 OCR 共用 `ocr_interval_ms` 节流（默认 900ms）：
-        // 间隔内复用上次检测，不再每拍跑一次 ~195ms 的 detect。
-        let detect_interval = self.cfg.timing.ocr_interval_ms.max(0) as u128;
-        let detect_due = match self.last_detect_at {
-            None => true,
-            Some(t) => t.elapsed().as_millis() >= detect_interval,
-        };
-        let detects = if !self.cfg.yolo.enabled {
+        let detects = if !detect_enabled {
             Vec::new()
-        } else if detect_due {
+        } else if inference_due {
             let score_thresh = if self.cfg.yolo.score_threshold > 0.0 {
                 self.cfg.yolo.score_threshold as f32
             } else {
@@ -1854,35 +1879,25 @@ impl BotEngine {
             } else {
                 YOLO_DEFAULT_IOU_THRESH
             };
-            match vision.detect(&frame.as_bgra(), score_thresh, iou_thresh) {
-                Ok(detects) => {
-                    self.last_detect_at = Some(Instant::now());
-                    detects
-                }
-                Err(e) => {
-                    if vision.yolo.is_none() {
-                        Vec::new()
-                    } else {
-                        return Err(EngineError::Inference(format!("YOLO 推理失败：{e}")));
-                    }
-                }
-            }
+            let detects = vision
+                .detect(&frame.as_bgra(), score_thresh, iou_thresh)
+                .map_err(|e| EngineError::Inference(format!("YOLO 推理失败：{e}")))?;
+            self.last_detect_at = Some(Instant::now());
+            self.last_detect_frame = Some(frame_key);
+            self.last_detects = detects.clone();
+            detects
         } else {
             // 节流拍：复用上次检测（`last_detects` 已是这份值，不重写缓存）。
             self.last_detects.clone()
         };
-        // G-YOLO.txt：本帧检测留一份（采样标注用；OCR 词块按节流复用，
-        // P1-14 后检测同样按 `ocr_interval_ms` 节流复用，节流拍里是缓存值，
-        // 不再保证“每帧新鲜”——标注框与当前帧可能差一拍）。
-        if detect_due {
-            self.last_detects = detects.clone();
-        }
+        let evidence_stale = self.evidence_is_stale(frame_key, detect_enabled);
         // G01：像素探针（2px 步进）+ 磁贴焦点格 + 弹窗按钮探针。
         let probes = compute_screen_probes(frame, &words);
         let focused_hub_slot = find_focused_slot(frame);
         let mut obs = Observation {
             words,
             detects,
+            evidence_stale,
             mostly_black: frame.mostly_black(),
             width: frame.w,
             height: frame.h,
@@ -1893,6 +1908,22 @@ impl BotEngine {
         };
         obs.popup_buttons = PopupBrain::find_buttons_with_frame(&obs, frame);
         Ok(obs)
+    }
+
+    fn early_ui_refresh_due(pending: bool, changed: bool, interval: u128, attempted: Option<Instant>) -> bool {
+        pending && changed && attempted.is_none_or(|at| at.elapsed().as_millis() >= interval.min(220))
+    }
+
+    fn evidence_is_stale(&self, frame_key: u64, detect_enabled: bool) -> bool {
+        self.last_ocr_frame != Some(frame_key)
+            || (detect_enabled && self.last_detect_frame != Some(frame_key))
+    }
+
+    fn evidence_frame_key(frame: &Frame) -> u64 {
+        let mut hash = DefaultHasher::new();
+        (frame.w, frame.h, frame.stride).hash(&mut hash);
+        frame.bgra.hash(&mut hash);
+        hash.finish()
     }
 
     /// G02：OCR 词块的词典纠错（`OcrLexiconCorrector`）。
@@ -2088,6 +2119,9 @@ impl BotEngine {
             return Ok(BotAction::Nothing);
         }
         let t_exec = Instant::now();
+        if !matches!(action.inner(), BotAction::Nothing | BotAction::Wait(_) | BotAction::IdleTap) {
+            self.pending_ui_refresh = true;
+        }
         self.execute(action.clone(), pad);
         let exec_ms = t_exec.elapsed().as_millis();
         // 任务 5 的定性就靠这行末尾的动作：执行段 1516ms = `Wait(1500)` 的
@@ -2654,6 +2688,45 @@ mod tests {
             format!("{:?}", obs1.detects),
             "同帧检测结果应一致"
         );
+    }
+
+    #[test]
+    fn early_refresh_requires_a_navigation_change_and_is_rate_limited() {
+        let now = Instant::now();
+        let prior = Some(now.checked_sub(Duration::from_millis(300)).unwrap());
+        assert!(!BotEngine::early_ui_refresh_due(false, true, 900, prior));
+        assert!(!BotEngine::early_ui_refresh_due(true, false, 900, prior));
+        assert!(!BotEngine::early_ui_refresh_due(true, true, 900, Some(now)));
+        assert!(BotEngine::early_ui_refresh_due(true, true, 900, prior));
+    }
+
+    #[test]
+    fn changed_pixels_invalidate_cached_evidence_before_any_decision() {
+        let mut engine = test_engine();
+        let mut frame = gray_frame();
+        let original_key = BotEngine::evidence_frame_key(&frame);
+        engine.last_ocr_frame = Some(original_key);
+        engine.last_detect_frame = Some(original_key);
+        assert!(!engine.evidence_is_stale(original_key, true));
+
+        frame.bgra[37] ^= 1;
+        let changed_key = BotEngine::evidence_frame_key(&frame);
+        assert!(engine.evidence_is_stale(changed_key, true));
+        engine.last_ocr_frame = Some(changed_key);
+        assert!(engine.evidence_is_stale(changed_key, true));
+        assert!(!engine.evidence_is_stale(changed_key, false));
+
+        let changed = Observation {
+            words: seeded_words(),
+            evidence_stale: engine.evidence_is_stale(changed_key, true),
+            ..Default::default()
+        };
+        assert!(changed.contains_joined("前往比赛"));
+        assert_eq!(engine.tick(&changed), BotAction::Wait(100));
+        assert_eq!(engine.last_page, PageKind::Unknown);
+
+        engine.last_detect_frame = Some(changed_key);
+        assert!(!engine.evidence_is_stale(changed_key, true));
     }
 
     // ---- P2-8：超时收尾分原因 ----
