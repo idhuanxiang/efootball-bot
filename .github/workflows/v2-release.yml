@@ -3,6 +3,7 @@ name: v2 Build & Release
 on:
   push:
     tags: ['v2.*']
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -80,11 +81,20 @@ jobs:
           Write-Host "Staged release-v2/EfootballBot-$ver.exe ($([math]::Round($bytes / 1MB, 1)) MB)"
 
       - name: Build NSIS installer
+        working-directory: v2
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $ver = '${{ github.ref_name }}'.TrimStart('v')
-          if ($ver -notmatch '^2\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?
+          $overridePath = Join-Path $env:RUNNER_TEMP 'efootball-tauri-ci.json'
+          @{ build = @{ beforeBuildCommand = $null }; version = $env:EFOOTBALL_APP_VERSION } | ConvertTo-Json -Depth 4 | Set-Content -Path $overridePath -Encoding utf8
+          & ./ui/node_modules/.bin/tauri.cmd build --bundles nsis --config $overridePath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installers = @(Get-ChildItem -Path 'target/release/bundle/nsis' -Filter '*-setup.exe' -File -ErrorAction SilentlyContinue)
+          if ($installers.Count -ne 1 -or $installers[0].Length -lt 31457280) { throw 'NSIS installer was not produced' }
+          foreach ($installer in $installers) {
+            Copy-Item $installer.FullName "../release-v2/$($installer.Name)" -Force
+          }
+
       - name: Setup .NET 10 (for delta PatchGen)
         if: startsWith(github.ref, 'refs/tags/v2.')
         uses: actions/setup-dotnet@v4
@@ -178,7 +188,7 @@ jobs:
           }
           Write-Host "R2 v2 published: $tag ($fileKey)"
 
-          # Keep existing packages: a stable manifest may still reference an older build.
+          # Keep existing packages: the stable manifest may reference an older build.
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v2.')
@@ -187,150 +197,6 @@ jobs:
           files: release-v2/*
           target_commitish: ${{ github.sha }}
           fail_on_unmatched_files: true
-          body_path: docs/releases/v2.0.0-alpha.13.md
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          generate_release_notes: true
-) { throw "Expected a v2 release tag, got $ver" }
-          $config = @{ version = $ver } | ConvertTo-Json -Compress
-          $configFile = Join-Path $env:RUNNER_TEMP 'efootballbot-v2-bundle-version.json'
-          Set-Content -Path $configFile -Value $config -Encoding utf8
-          npx --prefix v2/ui tauri build --bundles nsis --config "$configFile"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $installer = @(Get-ChildItem -Path 'v2/target/release/bundle/nsis' -Filter '*-setup.exe')
-          if ($installer.Count -ne 1 -or $installer[0].Length -lt 31457280) { throw 'Expected one complete NSIS installer.' }
-          Copy-Item $installer[0].FullName "release-v2/eFootball-Bot-$ver-x64-setup.exe"
-
-
-      - name: Setup .NET 10 (for delta PatchGen)
-        if: startsWith(github.ref, 'refs/tags/v2.')
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '10.0.x'
-
-      - name: Build delta patch from previous v2 release
-        if: startsWith(github.ref, 'refs/tags/v2.')
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $tag = '${{ github.ref_name }}'
-          $cur = $tag.TrimStart('v')
-          $prevTag = $null
-          try {
-            $rels = gh release list --limit 30 --json tagName | ConvertFrom-Json
-            $prevTag = ($rels | Where-Object { $_.tagName -ne $tag -and $_.tagName -like 'v2.*' } | Select-Object -First 1).tagName
-          } catch { Write-Host "list v2 releases failed: $_" }
-          if (-not $prevTag) { Write-Host '没有上一个 v2 Release，跳过差量补丁'; exit 0 }
-          $prev = $prevTag.TrimStart('v')
-          Write-Host "v2 delta: prev=$prev cur=$cur"
-          New-Item -ItemType Directory -Force prev-v2 | Out-Null
-          gh release download $prevTag --pattern "EfootballBot-$prev.exe" --dir prev-v2 --clobber
-          if (-not (Test-Path "prev-v2/EfootballBot-$prev.exe")) {
-            Write-Host "上一版 $prevTag 未找到 EfootballBot-$prev.exe，跳过差量补丁"
-            exit 0
-          }
-          $patchName = "patch-$prev-to-$cur.bin"
-          dotnet run --project tools/PatchGen -c Release -- "prev-v2/EfootballBot-$prev.exe" "release-v2/EfootballBot-$cur.exe" "release-v2/$patchName"
-          Write-Host "v2 delta patch built: release-v2/$patchName"
-
-      - name: Publish v2 channel to Cloudflare R2
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
-          R2_BUCKET: ${{ secrets.R2_BUCKET }}
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          if (-not $env:AWS_ACCESS_KEY_ID) {
-            Write-Host 'R2 secrets not configured, skipping v2 R2 publish.'
-            exit 0
-          }
-          $tag = '${{ github.ref_name }}'
-          if ($tag -notlike 'v2.*') {
-            Write-Host "Manual dispatch without v2.* tag ($tag), skipping R2 publish."
-            exit 0
-          }
-          $ver = $tag.TrimStart('v')
-          $isPre = $tag -like '*-*' -or $tag -match '^v\d+\.\d+\.\d+\.\d+$'
-          $exe = "release-v2/EfootballBot-$ver.exe"
-          $sha = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
-          $size = (Get-Item $exe).Length
-          $fileKey = "v2/EfootballBot-$ver.exe"
-          $bucket = "s3://$env:R2_BUCKET"
-
-          function Push-Object([string]$src, [string]$key, [string]$ctype, [string]$cache, [string]$shaMeta) {
-            $args = @('s3','cp',$src,"$bucket/$key",'--endpoint-url',$env:R2_ENDPOINT,'--region','auto',
-                      '--content-type',$ctype,'--cache-control',$cache)
-            if ($shaMeta) { $args += @('--metadata',"sha256=$shaMeta") }
-            & aws @args
-            if ($LASTEXITCODE -ne 0) { throw "R2 上传失败：$key" }
-            Write-Host "R2 uploaded: $key"
-          }
-
-          $headJson = & aws s3api head-object --bucket $env:R2_BUCKET --key $fileKey --endpoint-url $env:R2_ENDPOINT 2>$null
-          if ($LASTEXITCODE -eq 0 -and $headJson) {
-            $existing = $headJson | ConvertFrom-Json
-            $existingSha = ''
-            try { $existingSha = [string]$existing.Metadata.sha256 } catch { }
-            if ($existingSha -and $existingSha -ne $sha) {
-              throw "R2 已存在 $fileKey（sha256 $existingSha，本次 $sha），拒绝覆盖 immutable 缓存，请先升版本号。"
-            }
-          }
-
-          Push-Object $exe $fileKey 'application/octet-stream' 'public, max-age=31536000, immutable' $sha
-          foreach ($p in (Get-ChildItem 'release-v2/patch-*.bin' -ErrorAction SilentlyContinue)) {
-            $patchSha = (Get-FileHash -Algorithm SHA256 $p.FullName).Hash.ToLower()
-            Push-Object $p.FullName "v2/patches/$($p.Name)" 'application/octet-stream' 'public, max-age=31536000, immutable' $patchSha
-          }
-          $manifest = @{ version = $ver; file = $fileKey; sha256 = $sha; size = $size } | ConvertTo-Json -Compress
-          Set-Content -Path latest-pre.json -Value $manifest -Encoding ascii
-          Push-Object 'latest-pre.json' 'v2/latest-pre.json' 'application/json' 'no-cache' ''
-          if (-not $isPre) {
-            Set-Content -Path latest.json -Value $manifest -Encoding ascii
-            Push-Object 'latest.json' 'v2/latest.json' 'application/json' 'no-cache' ''
-          }
-          Write-Host "R2 v2 published: $tag ($fileKey)"
-
-          # 仅清理 v2/ 前缀下的旧安装包（保留最近 3 个），绝不触碰根目录 C# v1 产物
-          try {
-            $objs = @()
-            foreach ($line in (aws s3 ls "$bucket/v2/" --endpoint-url $env:R2_ENDPOINT)) {
-              if ($line -match '^\s*(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})\s+\d+\s+(EfootballBot-[^/]+\.exe)$') {
-                $objs += [pscustomobject]@{
-                  When = [datetime]::ParseExact("$($Matches[1]) $($Matches[2])", 'yyyy-MM-dd HH:mm:ss', $null)
-                  Key  = "v2/$($Matches[3])"
-                }
-              }
-            }
-            $toDelete = $objs | Sort-Object When -Descending | Select-Object -Skip 3
-            foreach ($o in $toDelete) {
-              aws s3 rm "$bucket/$($o.Key)" --endpoint-url $env:R2_ENDPOINT | Out-Null
-              Write-Host "R2 v2 pruned old: $($o.Key)"
-            }
-            $patchObjs = @()
-            foreach ($line in (aws s3 ls "$bucket/v2/patches/" --endpoint-url $env:R2_ENDPOINT)) {
-              if ($line -match '^\s*(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})\s+\d+\s+(patch-[^/]+\.bin)$') {
-                $patchObjs += [pscustomobject]@{
-                  When = [datetime]::ParseExact("$($Matches[1]) $($Matches[2])", 'yyyy-MM-dd HH:mm:ss', $null)
-                  Key  = "v2/patches/$($Matches[3])"
-                }
-              }
-            }
-            foreach ($old in ($patchObjs | Sort-Object When -Descending | Select-Object -Skip 5)) {
-              aws s3 rm "$bucket/$($old.Key)" --endpoint-url $env:R2_ENDPOINT | Out-Null
-              Write-Host "R2 v2 pruned patch: $($old.Key)"
-            }
-          } catch {
-            Write-Host "R2 v2 prune warning: $_"
-          }
-
-      - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v2.')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: release-v2/*
+          make_latest: ${{ contains(github.ref_name, '-') && 'false' || 'true' }}
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
