@@ -3,7 +3,8 @@ import { friendlyInvokeError, getConfig, patchConfig } from "../api";
 import { applyAppearance } from "../appearance";
 import { THEMES, THEME_ID_TO_NAME, rememberTheme, useTheme } from "../theme";
 import type { ThemeId } from "../theme";
-import { AccentButton, GhostButton, cardStyle } from "./ui";
+import { useToast } from "./toast";
+import { AccentButton, GhostButton, InlineNotice, cardStyle } from "./ui";
 
 /**
  * 选择主题与外观风格弹窗（原版布局参考）。
@@ -18,6 +19,7 @@ import { AccentButton, GhostButton, cardStyle } from "./ui";
  */
 export function ThemeDialog({ onClose }: { onClose: () => void }) {
   const { theme, setTheme } = useTheme();
+  const { pushToast } = useToast();
   const [world, setWorld] = useState<"Glass" | "Fluent">("Glass");
   const [backdrop, setBackdrop] = useState("Acrylic");
   const [tint, setTint] = useState(50);
@@ -86,6 +88,7 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
       rememberTheme(theme);
       // Glass：保存后按新外观应用（set_config 成功后后端也切窗口材质）。
       applyAppearance(world, tint);
+      pushToast({ level: "success", title: "主题与外观已保存" });
       onClose();
     } catch (err) {
       setMsg(friendlyInvokeError(err));
@@ -137,7 +140,6 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
                 // 原版 BtnThemeConfirm_Click 只在保存时写（已核对原版）。
                 onClick={() => setTheme(t.id as ThemeId, { persist: false })}
                 aria-pressed={active}
-                disabled={saving}
                 className="rounded-2xl p-2 text-left outline-none"
                 style={{
                   background: "var(--side-left)",
@@ -147,16 +149,50 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
                 }}
               >
                 <span
-                  className="block h-20 rounded-xl p-2"
-                  style={{ background: t.preview }}
+                  className="flex h-20 flex-col gap-1.5 overflow-hidden rounded-xl p-2"
+                  style={{
+                    background: t.preview,
+                    border: "1px solid rgba(255,255,255,0.08)",
+                  }}
                 >
-                  <span className="block h-2 w-8 rounded-full bg-white/25" />
-                  <span className="mt-2 block h-2 w-3/4 rounded-full bg-white/20" />
-                  <span className="mt-1.5 block h-2 w-1/2 rounded-full bg-white/20" />
-                  <span
-                    className="mt-2 block h-3 w-10 rounded-md"
-                    style={{ background: t.swatch }}
-                  />
+                  {/* 迷你标题栏：左点 + 居中胶囊 */}
+                  <span className="flex items-center justify-between">
+                    <span className="flex items-center gap-1">
+                      <span
+                        className="block h-1.5 w-1.5 rounded-full"
+                        style={{ background: t.swatch }}
+                      />
+                      <span className="block h-1 w-6 rounded-full bg-white/30" />
+                    </span>
+                    <span className="block h-2 w-10 rounded-full bg-white/15" />
+                  </span>
+                  {/* 迷你侧栏 + 主卡内容区 */}
+                  <span className="flex min-h-0 flex-1 gap-1.5">
+                    <span className="flex w-7 shrink-0 flex-col gap-1 rounded-md bg-black/25 p-1">
+                      <span
+                        className="block h-1.5 w-full rounded-sm opacity-80"
+                        style={{ background: t.swatch }}
+                      />
+                      <span className="block h-1 w-4/5 rounded-sm bg-white/20" />
+                      <span className="block h-1 w-3/4 rounded-sm bg-white/15" />
+                    </span>
+                    <span className="flex flex-1 flex-col justify-between rounded-md bg-white/[0.08] p-1.5">
+                      <span className="space-y-1">
+                        <span className="block h-1.5 w-3/4 rounded-full bg-white/25" />
+                        <span className="block h-1 w-1/2 rounded-full bg-white/15" />
+                      </span>
+                      <span className="flex items-center justify-between">
+                        <span
+                          className="block h-2.5 w-8 rounded"
+                          style={{ background: t.swatch }}
+                        />
+                        <span
+                          className="block h-2 w-2 rounded-full"
+                          style={{ background: t.swatch, opacity: 0.85 }}
+                        />
+                      </span>
+                    </span>
+                  </span>
                 </span>
                 <span className="mt-2 flex items-center gap-1.5 text-sm font-semibold">
                   <span
@@ -198,7 +234,22 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
               className="mt-0.5 block text-xs"
               style={{ color: "var(--text-secondary)" }}
             >
-              深度通透磨砂 + 渐变质感卡片
+              通透毛玻璃 + 柔光渐变卡片
+            </span>
+            <span
+              className="mt-2 flex h-9 items-center gap-2 rounded-xl px-2.5"
+              style={{
+                background:
+                  "linear-gradient(135deg, rgba(255,255,255,0.16), rgba(255,255,255,0.04))",
+                border: "1px solid rgba(255,255,255,0.22)",
+                opacity: 0.45 + (tint / 100) * 0.55,
+              }}
+            >
+              <span
+                className="h-3 w-3 rounded-full"
+                style={{ background: "var(--accent)" }}
+              />
+              <span className="h-2 flex-1 rounded-full bg-white/25" />
             </span>
           </button>
           <button
@@ -221,7 +272,20 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
               className="mt-0.5 block text-xs"
               style={{ color: "var(--text-secondary)" }}
             >
-              系统云母/亚克力 + 现代扁平卡片
+              沉稳实底质感 + 现代扁平卡片
+            </span>
+            <span
+              className="mt-2 flex h-9 items-center gap-2 rounded-xl px-2.5"
+              style={{
+                background: "color-mix(in srgb, var(--bg) 90%, white)",
+                border: "1px solid var(--border)",
+              }}
+            >
+              <span
+                className="h-3 w-3 rounded-full"
+                style={{ background: "var(--accent)" }}
+              />
+              <span className="h-2 flex-1 rounded-full bg-white/20" />
             </span>
           </button>
         </div>
@@ -230,8 +294,12 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
           液态玻璃 {tint}%
         </div>
         <div
-          className="card mx-auto mt-2 flex h-16 max-w-md items-center justify-center gap-3 rounded-2xl px-4"
-          style={{ background: "var(--surface-subtle)" }}
+          className="mx-auto mt-2 flex h-16 max-w-md items-center justify-center gap-3 rounded-2xl px-4"
+          style={{
+            background:
+              "linear-gradient(135deg, var(--brand-from), var(--brand-to))",
+            opacity: 0.35 + (tint / 100) * 0.65,
+          }}
         >
           <span
             className="flex h-9 w-9 items-center justify-center rounded-full text-sm font-bold"
@@ -253,7 +321,7 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
             min={0}
             max={100}
             value={tint}
-            aria-label="液态玻璃浓度"
+            aria-label="液态玻璃透明度"
             onChange={(e) => setTint(Number(e.target.value))}
             className="glass-tint-slider flex-1"
           />
@@ -266,16 +334,16 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
           「透明」更通透；「色调」增加不透明度，提升内容与控件的对比度。
         </p>
         {msg ? (
-          <p className="mt-2 text-center text-sm" style={{ color: "var(--danger)" }}>
+          <InlineNotice level="error" className="mt-2">
             {msg}
-          </p>
+          </InlineNotice>
         ) : null}
 
         <div className="mt-4 flex justify-center gap-2">
           <AccentButton onClick={() => void onSave()} disabled={saving}>
             {saving ? "保存中…" : "保存应用"}
           </AccentButton>
-          <GhostButton onClick={onCancel} disabled={saving}>取消</GhostButton>
+          <GhostButton onClick={onCancel}>取消</GhostButton>
         </div>
       </div>
     </div>

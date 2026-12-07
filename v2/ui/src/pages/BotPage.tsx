@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   botPause,
   botResume,
@@ -260,6 +260,30 @@ interface CollapsedLogRow {
   count: number;
 }
 
+const BotStatsGrid = memo(function BotStatsGrid({
+  cells,
+}: {
+  cells: { label: string; value: string }[];
+}) {
+  return (
+    <div className="grid grid-cols-2 gap-1.5">
+      {cells.map((c) => (
+        <div
+          key={c.label}
+          className="surface-stat flex h-9 min-w-0 items-center justify-between gap-2 rounded-lg px-2.5"
+        >
+          <span className="text-mut min-w-0 truncate text-[11.5px]">
+            {c.label}
+          </span>
+          <span className="shrink-0 text-[14px] font-semibold tabular-nums">
+            {c.value}
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+});
+
 function BotRailLog({ tall }: { tall?: boolean }) {
   const { connected, events } = useBotEvents();
   const [polled, setPolled] = useState<LogEntry[]>([]);
@@ -385,10 +409,25 @@ function BotRailLog({ tall }: { tall?: boolean }) {
     [collapsed, shown],
   );
 
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportH, setViewportH] = useState(320);
+
+  useEffect(() => {
+    const el = listRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    setViewportH(el.clientHeight || 320);
+    const ro = new ResizeObserver(() => {
+      setViewportH(el.clientHeight || 320);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
   const scrollToLatest = useCallback(() => {
     const el = listRef.current;
     if (!el) return;
     el.scrollTo({ top: el.scrollHeight });
+    setScrollTop(el.scrollHeight);
     atBottomRef.current = true;
     setAtBottom(true);
     setUnread(0);
@@ -397,6 +436,7 @@ function BotRailLog({ tall }: { tall?: boolean }) {
   const onScroll = useCallback(() => {
     const el = listRef.current;
     if (!el) return;
+    setScrollTop(el.scrollTop);
     if (el.scrollTop < 40 && ordered.length > shown) {
       const before = el.scrollHeight;
       setShown((n) => n + 400);
@@ -411,6 +451,24 @@ function BotRailLog({ tall }: { tall?: boolean }) {
     setAtBottom(bottom);
     if (bottom) setUnread(0);
   }, [ordered.length, shown]);
+
+  // 虚拟滚动窗口（> 120 条时只渲染可视区域 ±16 行，防止长挂机 DOM 膨胀）
+  const VIRTUAL_THRESHOLD = 120;
+  const ESTIMATED_ROW_PX = 27;
+  const OVERSCAN = 16;
+  const virtualized = rows.length > VIRTUAL_THRESHOLD;
+  const startIdx = virtualized
+    ? Math.max(0, Math.floor(scrollTop / ESTIMATED_ROW_PX) - OVERSCAN)
+    : 0;
+  const endIdx = virtualized
+    ? Math.min(
+        rows.length,
+        Math.ceil((scrollTop + viewportH) / ESTIMATED_ROW_PX) + OVERSCAN,
+      )
+    : rows.length;
+  const visibleRows = virtualized ? rows.slice(startIdx, endIdx) : rows;
+  const topPad = virtualized ? startIdx * ESTIMATED_ROW_PX : 0;
+  const bottomPad = virtualized ? (rows.length - endIdx) * ESTIMATED_ROW_PX : 0;
 
   // 新日志到时：在底部就跟随滚动；已上翻则只记未读数。
   useEffect(() => {
@@ -488,12 +546,7 @@ function BotRailLog({ tall }: { tall?: boolean }) {
           }}
           placeholder="筛选日志…"
           aria-label="筛选日志"
-          className="h-[26px] min-w-0 flex-1 rounded-lg px-2.5 text-xs outline-none"
-          style={{
-            background: "var(--side-left)",
-            color: "var(--text-primary)",
-            border: "1px solid var(--border)",
-          }}
+          className="surface-field h-[26px] min-w-0 flex-1 rounded-lg px-2.5 text-xs outline-none"
         />
         <label className="flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap text-xs">
           <Checkbox
@@ -508,63 +561,62 @@ function BotRailLog({ tall }: { tall?: boolean }) {
         <div
           ref={listRef}
           onScroll={onScroll}
-          className={`h-full overflow-y-auto overflow-x-hidden rounded-lg px-1 py-1 font-mono text-[11.5px] ${tall ? "min-h-[200px]" : "min-h-0"}`}
-          style={{
-            background: "var(--surface-subtle)",
-          }}
+          className={`surface-subtle h-full overflow-y-auto overflow-x-hidden rounded-lg px-1 py-1 font-mono text-[11.5px] ${tall ? "min-h-[200px]" : "min-h-0"}`}
         >
           {rows.length === 0 ? (
-            <p
-              className="px-3 py-6 text-center leading-5"
-              style={{ color: "var(--text-muted)", fontFamily: "inherit" }}
-            >
+            <p className="text-mut px-3 py-6 text-center leading-5" style={{ fontFamily: "inherit" }}>
               开始挂机后，这里会显示识屏与操作记录
               <br />
               上翻可暂停跟随，右下角按钮回到最新
             </p>
           ) : (
-            rows.map((e, i) => {
-              const r = levelRank(e.level);
-              const showBar = r >= 3 || isSuccessLevel(e.level);
-              const barColor = isSuccessLevel(e.level)
-                ? "var(--toggle)"
-                : levelColor(e.level);
-              const copyLine = `${hms(e.ts)} ${e.tag ? `${e.tag} ` : ""}${e.body}${e.count > 1 ? ` ×${e.count}` : ""}`;
-              return (
-                <div
-                  key={`${e.ts}|${e.level}|${e.tag}|${e.body}#${i}`}
-                  className="cursor-default whitespace-pre-wrap rounded px-1.5 py-[4px] leading-[19px] [overflow-wrap:anywhere] transition-colors hover:bg-white/[0.05]"
-                  title={
-                    e.count > 1
-                      ? `同提示在 15 秒内出现了 ${e.count} 次，已折叠；双击复制这一行`
-                      : "双击复制这一行"
-                  }
-                  onDoubleClick={() => copyText(copyLine, "已复制该行日志")}
-                >
-                  {showBar ? (
-                    <span className="font-bold" style={{ color: barColor }}>
-                      ▎{" "}
+            <>
+              {topPad > 0 ? <div style={{ height: topPad }} aria-hidden="true" /> : null}
+              {visibleRows.map((e, offset) => {
+                const i = startIdx + offset;
+                const r = levelRank(e.level);
+                const showBar = r >= 3 || isSuccessLevel(e.level);
+                const barColor = isSuccessLevel(e.level)
+                  ? "var(--toggle)"
+                  : levelColor(e.level);
+                const copyLine = `${hms(e.ts)} ${e.tag ? `${e.tag} ` : ""}${e.body}${e.count > 1 ? ` ×${e.count}` : ""}`;
+                return (
+                  <div
+                    key={`${e.ts}|${e.level}|${e.tag}|${e.body}#${i}`}
+                    className="cursor-default whitespace-pre-wrap rounded px-1.5 py-[4px] leading-[19px] [overflow-wrap:anywhere] transition-colors hover:bg-white/[0.05]"
+                    title={
+                      e.count > 1
+                        ? `同提示在 15 秒内出现了 ${e.count} 次，已折叠；双击复制这一行`
+                        : "双击复制这一行"
+                    }
+                    onDoubleClick={() => copyText(copyLine, "已复制该行日志")}
+                  >
+                    {showBar ? (
+                      <span className="font-bold" style={{ color: barColor }}>
+                        ▎{" "}
+                      </span>
+                    ) : null}
+                    <span className="text-mut tabular-nums">
+                      {hms(e.ts)}
+                    </span>{" "}
+                    {e.tag ? (
+                      <>
+                        <span className="text-sec font-semibold">
+                          {e.tag}
+                        </span>{" "}
+                      </>
+                    ) : null}
+                    <span style={{ color: logBodyColor(e.level, e.tag, e.body) }}>
+                      {e.body}
                     </span>
-                  ) : null}
-                  <span className="tabular-nums" style={{ color: "var(--text-muted)" }}>
-                    {hms(e.ts)}
-                  </span>{" "}
-                  {e.tag ? (
-                    <>
-                      <span className="font-semibold" style={{ color: "var(--text-secondary)" }}>
-                        {e.tag}
-                      </span>{" "}
-                    </>
-                  ) : null}
-                  <span style={{ color: logBodyColor(e.level, e.tag, e.body) }}>
-                    {e.body}
-                  </span>
-                  {e.count > 1 ? (
-                    <span style={{ color: "var(--text-muted)" }}> ×{e.count}</span>
-                  ) : null}
-                </div>
-              );
-            })
+                    {e.count > 1 ? (
+                      <span className="text-mut"> ×{e.count}</span>
+                    ) : null}
+                  </div>
+                );
+              })}
+              {bottomPad > 0 ? <div style={{ height: bottomPad }} aria-hidden="true" /> : null}
+            </>
           )}
         </div>
         {!atBottom ? (
@@ -1150,30 +1202,8 @@ export default function BotPage({
     }
     return (
       <div>
-        {/* 2×2 统计格：对齐 C# RightStatsBox（紧凑单行，不抢运行日志高度） */}
-        <div className="grid grid-cols-2 gap-1.5">
-          {cells.map((c) => (
-            <div
-              key={c.label}
-              className="flex min-w-0 items-center justify-between gap-2 rounded-lg px-2.5"
-              style={{
-                height: 36,
-                background: "var(--card)",
-                border: "1px solid var(--border)",
-              }}
-            >
-              <span
-                className="min-w-0 truncate text-[11.5px]"
-                style={{ color: "var(--text-muted)" }}
-              >
-                {c.label}
-              </span>
-              <span className="shrink-0 text-[14px] font-semibold tabular-nums">
-                {c.value}
-              </span>
-            </div>
-          ))}
-        </div>
+        {/* 2×2 统计格：对齐 C# RightStatsBox（紧凑单行，独立 memo 隔离高频刷新） */}
+        <BotStatsGrid cells={cells} />
         {railTab === "stats" ? (
           <>
             <p className="mt-2.5 text-xs" style={{ color: "var(--text-secondary)" }}>

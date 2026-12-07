@@ -1,24 +1,21 @@
 @import "tailwindcss";
 
 /*
- * efootball-bot v2 M0 — 6 套主题，CSS 变量驱动。
- * 延续 6 套主题的色相；文字、按钮前景与玻璃层按 WebView 对比度单独调校。
- * 切换 = 改 <html> 的 data-theme，CSS 即时生效，无闪烁。
+ * efootball-bot v2 — 6 套主题，CSS 变量驱动。
+ * 回归 alpha.10 经典色调，并将紫色/天蓝调整为更轻柔通透的淡色系；
+ * 严格区分 Fluent（Windows 11 沉稳实底）与 Liquid Glass（通透毛玻璃）两套外观。
  */
-
 :root {
   --text-primary: #f4f4f5;
-  --text-secondary: #c5cbd5;
-  --text-muted: #b6c0cd;
-  /* 语义色独立于主题，切到红色主题也不会把“运行中”染成警报色。 */
-  --toggle: #97c5aa;
-  --toggle-thumb: #122019;
-  --danger: #f6a4ac;
+  --text-secondary: #c4c6cf;
+  --text-muted: #a4a7b2;
+  --border: rgba(255, 255, 255, 0.13);
+  --border-strong: rgba(255, 255, 255, 0.22);
+  --toggle-thumb: #fff;
+  --danger: #f87171;
   --on-danger: #231014;
-  --warn: #dfbd79;
+  --warn: #fbbf24;
   --focus-ring: color-mix(in srgb, var(--accent-glow) 78%, transparent);
-  --glass-shell-opacity: 24%;
-  --glass-ambient: 4%;
   --font-sans:
     "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC",
     "Noto Sans CJK SC", "Noto Sans SC", system-ui, sans-serif;
@@ -26,110 +23,163 @@
     "Cascadia Mono", Consolas, "SFMono-Regular", "Liberation Mono",
     "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC",
     "Noto Sans CJK SC", "Noto Sans SC", monospace;
-  /* C 版 CardBorder = #20FFFFFF（12.5%）；适度提亮描边以保证通透底上的轮廓感 */
-  --border: rgba(255, 255, 255, 0.13);
-  --border-strong: rgba(255, 255, 255, 0.22);
-  /* 面板以主题底色垫一层深色，让桌面毛玻璃透出，但不冲淡里面的文字。 */
-  --card-glass: color-mix(in srgb, var(--bg) 72%, transparent);
-  --surface-subtle: color-mix(in srgb, var(--bg) 42%, rgba(255, 255, 255, 0.05));
-  --surface-elevated: color-mix(in srgb, var(--bg) 92%, rgba(255, 255, 255, 0.08));
-}
-
-/* Shared dark surfaces keep text and controls consistent across palettes. */
-:root {
-  --text-primary: #f5f5f7;
-  --text-secondary: #c4c5cb;
-  --text-muted: #a9abb3;
-  --border: rgb(255 255 255 / 10%);
-  --border-strong: rgb(255 255 255 / 20%);
-  --on-accent: #17181b;
-  --accent-hover: color-mix(in srgb, var(--accent) 82%, white);
-  --accent-glow: var(--accent-hover);
-  --toggle: #86d6a5;
-  --toggle-thumb: var(--on-accent);
-  --danger: #ff8983;
-  --warn: #eac181;
-  --card: color-mix(in srgb, var(--bg) 92%, white);
-  --card-glass: color-mix(in srgb, var(--card) 85%, transparent);
-  --side-left: color-mix(in srgb, var(--bg) 90%, transparent);
-  --surface-subtle: color-mix(in srgb, var(--bg) 95%, white);
-  --surface-elevated: color-mix(in srgb, var(--bg) 86%, white);
-  --glass-top: rgb(255 255 255 / 9%);
-  --glass-mid: rgb(255 255 255 / 3%);
-  --glass-low: transparent;
-  --glass-edge: rgb(255 255 255 / 23%);
-  --brand-from: color-mix(in srgb, var(--brand-to) 82%, white);
+  /* 默认按 Liquid Glass 通透口径；Fluent（Windows 11）在下方的 [data-world="fluent"] 覆盖为实底。 */
+  --card-glass: color-mix(in srgb, var(--card) 50%, transparent);
+  --surface-subtle: color-mix(in srgb, var(--bg) 38%, rgba(255, 255, 255, 0.06));
+  --surface-elevated: color-mix(in srgb, var(--bg) 86%, rgba(255, 255, 255, 0.08));
 }
 
 html[data-theme="obsidian"] {
-  --bg: #191a1d;
-  --accent: #78afff;
-  --brand-to: #344355;
+  --bg: #08080a;
+  --accent: #f2f2f7;
+  --accent-hover: #ffffff;
+  --accent-glow: #d4d4dc;
+  --on-accent: #111113;
+  --toggle: #30d158;
+  --card: rgba(255, 255, 255, 0.07);
+  --side-left: rgba(0, 0, 0, 0.22);
+  --brand-from: #3a3a42;
+  --brand-to: #1c1c22;
+  --glass-top: #ffffff3a;
+  --glass-mid: #ffffff1e;
+  --glass-low: #ffffff0a;
+  --glass-edge: #ffffffb4;
 }
 
 html[data-theme="silver"] {
-  --bg: #303237;
-  --accent: #d6dbe2;
-  --brand-to: #4b4e56;
+  --bg: #2a2c32;
+  --accent: #e4e4e7;
+  --accent-hover: #ffffff;
+  --accent-glow: #f4f4f5;
+  --on-accent: #111113;
+  --toggle: #e4e4e7;
+  --toggle-thumb: #111113;
+  --card: rgba(255, 255, 255, 0.12);
+  --side-left: rgba(58, 61, 70, 0.28);
+  --brand-from: #f4f4f5;
+  --brand-to: #a1a1aa;
+  --glass-top: #ffffff30;
+  --glass-mid: #ffffff1a;
+  --glass-low: #ffffff0c;
+  --glass-edge: #ffffff96;
 }
 
 html[data-theme="violet"] {
-  --bg: #242229;
-  --accent: #c2a8ed;
-  --brand-to: #504457;
+  --bg: #282336;
+  --accent: #c4b5fd;
+  --accent-hover: #ddd6fe;
+  --accent-glow: #ede9fe;
+  --on-accent: #1b1626;
+  --toggle: #c4b5fd;
+  --toggle-thumb: #1b1626;
+  --card: rgba(196, 181, 253, 0.11);
+  --side-left: rgba(45, 38, 64, 0.30);
+  --brand-from: #ddd6fe;
+  --brand-to: #a78bfa;
+  --glass-top: #ddd6fe38;
+  --glass-mid: #c4b5fd1c;
+  --glass-low: #2823360a;
+  --glass-edge: #ede9fe9c;
 }
 
 html[data-theme="emerald"] {
-  --bg: #1e2624;
-  --accent: #91cdb4;
-  --brand-to: #394e46;
+  --bg: #0d261d;
+  --accent: #10b981;
+  --accent-hover: #34d399;
+  --accent-glow: #6ee7b7;
+  --on-accent: #ffffff;
+  --toggle: #10b981;
+  --card: rgba(16, 185, 129, 0.11);
+  --side-left: rgba(16, 54, 40, 0.28);
+  --brand-from: #34d399;
+  --brand-to: #059669;
+  --glass-top: #34d39940;
+  --glass-mid: #10b9811e;
+  --glass-low: #0d261d0a;
+  --glass-edge: #6ee7b7a8;
 }
 
 html[data-theme="crimson"] {
-  --bg: #292326;
-  --accent: #efa8ae;
-  --brand-to: #584349;
+  --bg: #2b0f18;
+  --accent: #e11d48;
+  --accent-hover: #f43f5e;
+  --accent-glow: #fb7185;
+  --on-accent: #ffffff;
+  --toggle: #e11d48;
+  --card: rgba(225, 29, 72, 0.11);
+  --side-left: rgba(61, 20, 34, 0.28);
+  --brand-from: #f43f5e;
+  --brand-to: #be123c;
+  --glass-top: #f43f5e40;
+  --glass-mid: #e11d481e;
+  --glass-low: #2b0f180a;
+  --glass-edge: #fb7185a8;
 }
 
 html[data-theme="sky"] {
-  --bg: #20262d;
-  --accent: #96c9eb;
-  --brand-to: #394d5d;
+  --bg: #1e2d3b;
+  --accent: #7dd3fc;
+  --accent-hover: #bae6fd;
+  --accent-glow: #e0f2fe;
+  --on-accent: #101d28;
+  --toggle: #7dd3fc;
+  --toggle-thumb: #101d28;
+  --card: rgba(125, 211, 252, 0.11);
+  --side-left: rgba(27, 43, 58, 0.30);
+  --brand-from: #bae6fd;
+  --brand-to: #60a5fa;
+  --glass-top: #bae6fd38;
+  --glass-mid: #7dd3fc1c;
+  --glass-low: #1e2d3b0a;
+  --glass-edge: #e0f2fe9c;
 }
 
-/*
- * Glass：边缘反光和卡面透光分两层，由现有浓度滑块一起调节。
- * 保留较深的底层，让亮色壁纸也不冲淡文字。Fluent/Mica 不走这套渐变。
- */
+/* Windows 11（Fluent）一栏：沉稳不透的实底质感 + 现代扁平卡片 */
+html[data-world="fluent"] {
+  --card-glass: color-mix(in srgb, var(--bg) 90%, white);
+  --side-left: color-mix(in srgb, var(--bg) 95%, black);
+  --surface-subtle: color-mix(in srgb, var(--bg) 94%, white);
+  --surface-elevated: color-mix(in srgb, var(--bg) 88%, white);
+}
+
+/* Liquid Glass 一栏：真通透毛玻璃卡片（按 --glass-tint 调节渐变强度） */
 html[data-world="glass"] .card {
-  --glass-strength: calc(var(--glass-tint, 50) * 1%);
-  --glass-base: color-mix(in srgb, var(--card-glass), var(--bg) calc(var(--glass-strength) * 0.28));
   background:
-    radial-gradient(130% 42% at 12% 0%, var(--glass-top), transparent 72%),
-    linear-gradient(180deg, var(--glass-mid), transparent 52%, var(--glass-low)),
-    var(--card-glass) !important;
-  background:
-    radial-gradient(
-      130% 42% at 12% 0%,
-      color-mix(in srgb, var(--glass-top) var(--glass-strength), transparent),
-      transparent 72%
-    ),
     linear-gradient(
       180deg,
-      color-mix(in srgb, var(--glass-mid) var(--glass-strength), transparent),
-      transparent 52%,
-      color-mix(in srgb, var(--glass-low) var(--glass-strength), transparent)
+      var(--glass-top),
+      var(--glass-mid) 55%,
+      var(--glass-low)
     ),
-    var(--glass-base) !important;
-  backdrop-filter: blur(16px) saturate(1.15) !important;
-  -webkit-backdrop-filter: blur(16px) saturate(1.15) !important;
+    var(--card-glass) !important;
+  background:
+    linear-gradient(
+      180deg,
+      color-mix(
+        in srgb,
+        var(--glass-top) calc(var(--glass-tint, 50) * 1%),
+        transparent
+      ),
+      color-mix(
+          in srgb,
+          var(--glass-mid) calc(var(--glass-tint, 50) * 1%),
+          transparent
+        )
+        55%,
+      color-mix(
+        in srgb,
+        var(--glass-low) calc(var(--glass-tint, 50) * 1%),
+        transparent
+      )
+    ),
+    var(--card-glass) !important;
+  backdrop-filter: blur(18px) saturate(1.4) !important;
+  -webkit-backdrop-filter: blur(18px) saturate(1.4) !important;
   box-shadow:
-    inset 0 1px 0 color-mix(in srgb, var(--glass-edge) var(--glass-strength), transparent),
-    inset 0 -1px 0 rgb(0 0 0 / 16%),
-    0 7px 20px rgb(0 0 0 / 24%);
+    inset 0 1px 0 color-mix(in srgb, var(--glass-edge) 75%, transparent),
+    0 8px 28px rgba(0, 0, 0, 0.22);
 }
 
-/* 拖动期间保留材质色与描边，但省去每张卡的额外实时模糊。 */
 html.window-dragging[data-world="glass"] .card {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
@@ -141,12 +191,6 @@ body,
   height: 100%;
 }
 
-/*
- * M3 Mica 修复（M0 遗留）：body 原先用主题 --bg 实色，会盖住 Windows 上
- * 的 Mica 底纹。改成：只有在 Tauri 内运行时（main.tsx 给 <html> 加
- * in-tauri）html/body 才透明；纯浏览器打开时仍用 --bg 实色兜底，
- * 避免白底。tauri.conf.json 的窗口已是 transparent: true。
- */
 html {
   background: var(--bg);
   color-scheme: dark;
@@ -169,50 +213,42 @@ html:not(.in-tauri) body {
 }
 
 /*
- * 窗口底（通透升级：透出系统 Acrylic / Mica，同时保留主题色相与可读性）。
- * Fluent 世界（Mica）用 60% 主题底；Glass 世界（Acrylic）让各主题控制
- * 主题底与顶光的强度，让桌面壁纸/底层内容自然透出。
+ * 窗口底：
+ * - Windows 11（Fluent / 默认）：沉稳实底，不透底层壁纸。
+ * - Liquid Glass：真通透底 + 轻主题顶光，随 --glass-tint 平滑调节透出程度。
  */
-html.in-tauri .app-shell {
-  background: color-mix(in srgb, var(--bg) 60%, transparent);
-  backdrop-filter: blur(24px) saturate(135%);
-  -webkit-backdrop-filter: blur(24px) saturate(135%);
+html.in-tauri .app-shell,
+html.in-tauri[data-world="fluent"] .app-shell {
+  background: color-mix(in srgb, var(--bg) 96%, transparent);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 
 html.in-tauri[data-world="glass"] .app-shell {
   background:
     radial-gradient(
       120% 80% at 12% 0%,
-      color-mix(in srgb, var(--accent) var(--glass-ambient), transparent),
+      color-mix(in srgb, var(--accent) 7%, transparent),
       transparent 55%
     ),
     color-mix(
       in srgb,
-      var(--bg) calc(var(--glass-shell-opacity) + var(--glass-tint, 50) * 0.26%),
+      var(--bg) calc(36% + var(--glass-tint, 50) * 0.28%),
       transparent
     );
+  backdrop-filter: blur(24px) saturate(135%);
+  -webkit-backdrop-filter: blur(24px) saturate(135%);
 }
 
 /*
  * 拖动窗口期间临时取消整窗模糊。
- * backdrop-filter 是「按当前背后的桌面内容实时重算」的，窗口每移动一像素
- * 就要把 8~9 万像素的模糊重算一遍，WebView2 跟不上就表现为拖动发涩、
- * 画面滞后于鼠标。拖动时换成接近不透明的实底（视觉上几乎看不出差别），
- * 松手立刻恢复毛玻璃。
  */
 html.window-dragging .app-shell {
-  background: color-mix(in srgb, var(--bg) 82%, transparent);
+  background: color-mix(in srgb, var(--bg) 88%, transparent);
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
 }
 
-/* Preserve the live Glass tint while dragging; only suspend its expensive blur. */
-html.in-tauri.window-dragging[data-world="glass"] .app-shell {
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-}
-
-/* 拖动时别让 WebView 再做 hover 高亮与过渡，省一点重绘 */
 html.window-dragging * {
   transition: none !important;
 }
@@ -331,7 +367,7 @@ button:focus-visible,
 input:focus-visible,
 select:focus-visible,
 textarea:focus-visible {
-  outline: 2px solid var(--focus-ring);
+  outline: 2px solid color-mix(in srgb, var(--accent) 70%, transparent);
   outline-offset: 2px;
 }
 
@@ -370,7 +406,7 @@ textarea:focus-visible {
 
 .titlebar-btn-close:hover {
   background: var(--danger);
-  color: var(--on-danger);
+  color: #fff;
 }
 
 /* T9：液态玻璃浓度滑杆（原版 `LiquidGlassSlider`，`Controls.xaml:1502`）：
@@ -383,6 +419,34 @@ textarea:focus-visible {
   background: var(--border);
   outline: none;
   cursor: pointer;
+}
+
+.glass-tint-slider:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* 可复用表面与文字语义类（减少各页内联 style 重复） */
+.surface-field {
+  background: var(--side-left);
+  color: var(--text-primary);
+  border: 1px solid var(--border);
+}
+.surface-subtle {
+  background: var(--surface-subtle);
+}
+.surface-stat {
+  background: var(--card);
+  border: 1px solid var(--border);
+}
+.text-sec {
+  color: var(--text-secondary);
+}
+.text-mut {
+  color: var(--text-muted);
+}
+.text-err {
+  color: var(--danger);
 }
 
 .glass-tint-slider::-webkit-slider-thumb {
@@ -453,7 +517,7 @@ textarea:focus-visible {
 .runbar-circle-btn-stop:hover {
   background: var(--danger);
   border-color: var(--danger);
-  color: var(--on-danger);
+  color: #fff;
 }
 
 

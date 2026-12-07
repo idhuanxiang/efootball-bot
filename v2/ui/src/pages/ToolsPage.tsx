@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { Suspense, lazy, useState } from "react";
 import type { ReactNode } from "react";
 import { botStepOnce, fastgithubApply, fastgithubRestore, fastgithubStatus, fastgithubVerify, friendlyInvokeError, openUrl } from "../api";
 import type { BotStatus } from "../api";
@@ -11,12 +11,20 @@ import {
   SectionTitle,
 } from "../components/ui";
 import { SideList } from "../components/SideList";
-import SettingsPage from "./SettingsPage";
-import UpdatePage from "./UpdatePage";
-import GithubSpeedPage from "./GithubSpeedPage";
-import NetworkPage from "./NetworkPage";
-import LogViewerPage from "./LogViewerPage";
-import FeedbackPage from "./FeedbackPage";
+const SettingsPage = lazy(() => import("./SettingsPage"));
+const UpdatePage = lazy(() => import("./UpdatePage"));
+const GithubSpeedPage = lazy(() => import("./GithubSpeedPage"));
+const NetworkPage = lazy(() => import("./NetworkPage"));
+const LogViewerPage = lazy(() => import("./LogViewerPage"));
+const FeedbackPage = lazy(() => import("./FeedbackPage"));
+
+function SubpageFallback() {
+  return (
+    <div className="flex min-h-[160px] items-center justify-center p-6 text-xs text-mut">
+      加载模块中…
+    </div>
+  );
+}
 
 /**
  * 工具页（原版版式）：左栏 设置 / 开发者 / 更新 / GitHub / 网络监测 /
@@ -465,7 +473,8 @@ export default function ToolsPage({
         ) : null}
 
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-[18px]">
-          <div className="flex min-w-0 flex-col gap-3">
+          <Suspense fallback={<SubpageFallback />}>
+            <div className="flex min-w-0 flex-col gap-3">
           {item === "settings" ? (
             <SettingsPage
               onlySections={settingsTabDef.onlySections ?? null}
@@ -605,7 +614,8 @@ export default function ToolsPage({
           {item === "feedback" ? (
             <FeedbackPage view={feedbackTab} />
           ) : null}
-          </div>
+            </div>
+          </Suspense>
         </div>
       </div>
     </div>

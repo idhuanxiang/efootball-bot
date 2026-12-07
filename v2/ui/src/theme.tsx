@@ -30,12 +30,12 @@ export interface ThemeDef {
 }
 
 export const THEMES: readonly ThemeDef[] = [
-  { id: "obsidian", name: "黑曜极夜", en: "Obsidian", swatch: "#78afff", preview: "#191a1d" },
-  { id: "silver", name: "霜银流光", en: "Silver", swatch: "#d6dbe2", preview: "#303237" },
-  { id: "violet", name: "玄夜幻紫", en: "Violet", swatch: "#c2a8ed", preview: "#242229" },
-  { id: "emerald", name: "翡翠绿茵", en: "Emerald", swatch: "#91cdb4", preview: "#1e2624" },
-  { id: "crimson", name: "绯焰流火", en: "Crimson", swatch: "#efa8ae", preview: "#292326" },
-  { id: "sky", name: "天蓝晴空", en: "Sky", swatch: "#96c9eb", preview: "#20262d" },
+  { id: "obsidian", name: "黑曜极夜", en: "Obsidian", swatch: "#f2f2f7", preview: "#08080A" },
+  { id: "silver", name: "霜银流光", en: "Silver", swatch: "#e4e4e7", preview: "#2A2C32" },
+  { id: "violet", name: "玄夜幻紫", en: "Violet", swatch: "#c4b5fd", preview: "#282336" },
+  { id: "emerald", name: "翡翠绿茵", en: "Emerald", swatch: "#10b981", preview: "#0D261D" },
+  { id: "crimson", name: "绯焰流火", en: "Crimson", swatch: "#e11d48", preview: "#2B0F18" },
+  { id: "sky", name: "天蓝晴空", en: "Sky", swatch: "#7dd3fc", preview: "#1E2D3B" },
 ];
 
 const STORAGE_KEY = "efootball-bot.theme";

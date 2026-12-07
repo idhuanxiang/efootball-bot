@@ -579,3 +579,41 @@ export function Dropdown<T extends string>({
     </div>
   );
 }
+
+/** 统一行内状态提示条（各页保存/校验/警告反馈共用）。 */
+export function InlineNotice({
+  level = "info",
+  children,
+  className = "",
+}: {
+  level?: "info" | "success" | "warn" | "error";
+  children: ReactNode;
+  className?: string;
+}) {
+  const color =
+    level === "error"
+      ? "var(--danger)"
+      : level === "warn"
+        ? "var(--warn)"
+        : level === "success"
+          ? "var(--toggle)"
+          : "var(--accent)";
+  return (
+    <div
+      role={level === "error" ? "alert" : "status"}
+      className={`flex items-center gap-2 rounded-lg px-3 py-2 text-xs ${className}`}
+      style={{
+        background: `color-mix(in srgb, ${color} 10%, var(--surface-subtle))`,
+        border: `1px solid color-mix(in srgb, ${color} 34%, transparent)`,
+        color: "var(--text-primary)",
+      }}
+    >
+      <span
+        className="h-2 w-2 shrink-0 rounded-full"
+        style={{ background: color }}
+        aria-hidden="true"
+      />
+      <span className="min-w-0 flex-1">{children}</span>
+    </div>
+  );
+}

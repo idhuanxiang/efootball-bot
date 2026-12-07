@@ -29,7 +29,7 @@ export interface ToastItem {
   id: number;
   title: string;
   body?: string;
-  level: "info" | "warn" | "error";
+  level: "info" | "success" | "warn" | "error";
   actionLabel?: string;
   onAction?: () => void;
 }
@@ -50,6 +50,7 @@ let nextId = 1;
 
 const AUTO_DISMISS_MS: Record<ToastItem["level"], number> = {
   info: 4000,
+  success: 4000,
   warn: 4000,
   error: 8000,
 };
@@ -61,7 +62,63 @@ function levelStyle(level: ToastItem["level"]): {
   if (level === "error")
     return { border: "var(--danger)", dot: "var(--danger)" };
   if (level === "warn") return { border: "var(--warn)", dot: "var(--warn)" };
-  return { border: "var(--border)", dot: "var(--toggle)" };
+  if (level === "success")
+    return { border: "var(--toggle)", dot: "var(--toggle)" };
+  return { border: "var(--border)", dot: "var(--accent)" };
+}
+
+function ToastLevelIcon({
+  level,
+  color,
+}: {
+  level: ToastItem["level"];
+  color: string;
+}) {
+  const common = {
+    width: 14,
+    height: 14,
+    viewBox: "0 0 16 16",
+    fill: "none",
+    stroke: color,
+    strokeWidth: 1.8,
+    strokeLinecap: "round" as const,
+    strokeLinejoin: "round" as const,
+    className: "mt-0.5 shrink-0",
+    "aria-hidden": true,
+  };
+  if (level === "success") {
+    return (
+      <svg {...common}>
+        <circle cx="8" cy="8" r="6.5" />
+        <polyline points="5.2 8.2 7.2 10.2 11 6.2" />
+      </svg>
+    );
+  }
+  if (level === "error") {
+    return (
+      <svg {...common}>
+        <circle cx="8" cy="8" r="6.5" />
+        <line x1="5.7" y1="5.7" x2="10.3" y2="10.3" />
+        <line x1="10.3" y1="5.7" x2="5.7" y2="10.3" />
+      </svg>
+    );
+  }
+  if (level === "warn") {
+    return (
+      <svg {...common}>
+        <path d="M8 2.2 14 13H2L8 2.2Z" />
+        <line x1="8" y1="6.4" x2="8" y2="9.4" />
+        <circle cx="8" cy="11.3" r="0.6" fill={color} />
+      </svg>
+    );
+  }
+  return (
+    <svg {...common}>
+      <circle cx="8" cy="8" r="6.5" />
+      <line x1="8" y1="7.4" x2="8" y2="11" />
+      <circle cx="8" cy="5.2" r="0.6" fill={color} />
+    </svg>
+  );
 }
 
 export function ToastProvider({
@@ -128,10 +185,7 @@ export function ToastProvider({
               }}
             >
               <div className="flex items-start gap-2">
-                <span
-                  className="mt-1.5 block h-2 w-2 shrink-0 rounded-full"
-                  style={{ background: s.dot }}
-                />
+                <ToastLevelIcon level={t.level} color={s.dot} />
                 <div className="min-w-0 flex-1">
                   <div className="font-semibold">{t.title}</div>
                   {t.body ? (
@@ -158,7 +212,7 @@ export function ToastProvider({
                 </div>
                 <button
                   type="button"
-                  aria-label="关闭通知"
+                  aria-label="关闭提示"
                   onClick={() => dismiss(t.id)}
                   className="shrink-0 rounded px-1"
                   style={{ color: "var(--text-muted)" }}
