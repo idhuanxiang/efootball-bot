@@ -14,6 +14,7 @@ import {
   previewStart,
   previewStatus,
   previewStop,
+  changedConfigFields,
   patchConfig,
   setRightPanelWidth,
 } from "../api";
@@ -588,22 +589,6 @@ function BotRailLog({ tall }: { tall?: boolean }) {
       ) : null}
     </div>
   );
-}
-
-function changedConfigFields(before: unknown, after: object): Record<string, unknown> {
-  const previous = isConfigObject(before) ? before : {};
-  const changes: Record<string, unknown> = {};
-  for (const [name, value] of Object.entries(after)) {
-    if (JSON.stringify(previous[name]) === JSON.stringify(value)) continue;
-    changes[name] = isConfigObject(value)
-      ? changedConfigFields(previous[name], value)
-      : value;
-  }
-  return changes;
-}
-
-function isConfigObject(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 async function saveModuleConfig(draft: AppConfig, baseline: string | null) {

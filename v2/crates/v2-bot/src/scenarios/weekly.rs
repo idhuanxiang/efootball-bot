@@ -1824,7 +1824,8 @@ impl Scenario for WeeklyScenario {
         let visual = crate::match_brain::visual_signature(obs);
         if wk == self.last_wk
             && ml == self.last_screen
-            && self.last_streak_visual.as_ref() == Some(&visual)
+            // 比赛入口的卡面广告会变化；连续认出比赛页即可开始定位磁贴。
+            && (ml == MenuScreen::MatchHub || self.last_streak_visual.as_ref() == Some(&visual))
         {
             self.streak += 1;
         } else {
@@ -1968,6 +1969,30 @@ mod tests {
             w("-", 0.48, 0.50),
             w(b, 0.60, 0.50),
         ])
+    }
+
+    #[test]
+    fn weekly_enters_focused_event_despite_changing_hub_artwork() {
+        let mut scenario = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let mut entered = false;
+        for round in 0..5 {
+            let mut frame = obs(vec![
+                w("比赛", 0.08, 0.08),
+                w("锦标赛", 0.10, 0.70),
+                w("活动", 0.40, 0.70),
+                w("eFootball联赛", 0.72, 0.70),
+                w(&format!("Ranking Event {round}"), 0.12, 0.32),
+            ]);
+            frame.focused_hub_slot = Some(1);
+            assert_eq!(classify_menu(&frame), MenuScreen::MatchHub);
+            match scenario.step(&frame, &cfg) {
+                BotAction::Confirm => { entered = true; break; }
+                BotAction::Wait(_) => {}
+                other => panic!("活动已聚焦，意外动作 {other:?}"),
+            }
+        }
+        assert!(entered, "卡面 OCR 波动时仍应确认活动入口");
     }
 
     #[test]

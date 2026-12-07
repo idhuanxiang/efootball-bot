@@ -7,7 +7,7 @@ import {
   useState,
 } from "react";
 import type { ReactNode } from "react";
-import { getConfig, setConfig } from "./api";
+import { patchConfig } from "./api";
 
 export type ThemeId =
   | "obsidian"
@@ -30,12 +30,12 @@ export interface ThemeDef {
 }
 
 export const THEMES: readonly ThemeDef[] = [
-  { id: "obsidian", name: "黑曜极夜", en: "Obsidian", swatch: "#edf0f5", preview: "#090a0c" },
-  { id: "silver", name: "霜银流光", en: "Silver", swatch: "#bbcbe4", preview: "#0b0e14" },
-  { id: "violet", name: "玄夜幻紫", en: "Violet", swatch: "#b894ff", preview: "#0b0812" },
-  { id: "emerald", name: "翡翠绿茵", en: "Emerald", swatch: "#58e0ad", preview: "#070f0d" },
-  { id: "crimson", name: "绯焰流火", en: "Crimson", swatch: "#f184ab", preview: "#10090e" },
-  { id: "sky", name: "天蓝晴空", en: "Sky", swatch: "#65adff", preview: "#080c14" },
+  { id: "obsidian", name: "黑曜极夜", en: "Obsidian", swatch: "#78afff", preview: "#191a1d" },
+  { id: "silver", name: "霜银流光", en: "Silver", swatch: "#d6dbe2", preview: "#303237" },
+  { id: "violet", name: "玄夜幻紫", en: "Violet", swatch: "#c2a8ed", preview: "#242229" },
+  { id: "emerald", name: "翡翠绿茵", en: "Emerald", swatch: "#91cdb4", preview: "#1e2624" },
+  { id: "crimson", name: "绯焰流火", en: "Crimson", swatch: "#efa8ae", preview: "#292326" },
+  { id: "sky", name: "天蓝晴空", en: "Sky", swatch: "#96c9eb", preview: "#20262d" },
 ];
 
 const STORAGE_KEY = "efootball-bot.theme";
@@ -72,6 +72,14 @@ export const THEME_NAME_TO_ID: Record<string, ThemeId> = {
   天蓝晴空: "sky",
 };
 
+export function rememberTheme(id: ThemeId) {
+  try {
+    localStorage.setItem(STORAGE_KEY, id);
+  } catch {
+    /* 存储不可用时仍可使用当前主题。 */
+  }
+}
+
 function readStoredTheme(): ThemeId {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -105,27 +113,14 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   const setTheme = useCallback((id: ThemeId, opts?: { persist?: boolean }) => {
     setThemeState(id);
     document.documentElement.setAttribute("data-theme", id);
-    try {
-      localStorage.setItem(STORAGE_KEY, id);
-    } catch {
-      /* 持久化失败不影响当前会话 */
-    }
+    if (opts?.persist === false) return;
+    rememberTheme(id);
     // F6：默认立即写回后端配置（不经过“保存设置”按钮），下次启动
     // 不再静默回到配置里的旧主题。直达切换本身无动画，与之不冲突。
     // 后端未接入/纯浏览器时静默失败，本地主题照常用。
     // T13：主题弹窗点卡只预览（persist: false），保存时由弹窗的 onSave
     // 一次写回 Theme + Appearance；取消不写配置。
-    if (opts?.persist === false) return;
-    void (async () => {
-      try {
-        const cfg = await getConfig();
-        const name = THEME_ID_TO_NAME[id];
-        if (!cfg || cfg.Theme === name) return;
-        await setConfig({ ...cfg, Theme: name });
-      } catch {
-        /* 忽略：配置写回失败不影响当前主题 */
-      }
-    })();
+    void patchConfig({ Theme: THEME_ID_TO_NAME[id] }).catch(() => {});
   }, []);
 
   useEffect(() => {

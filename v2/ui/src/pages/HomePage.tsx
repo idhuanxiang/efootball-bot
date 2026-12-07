@@ -502,28 +502,12 @@ export default function HomePage({
         </Card>
       ) : null}
 
-      {/* 眉题 + 大标题 */}
-      <div>
-        <p
-          className="flex items-center gap-2 text-[12.5px] font-semibold"
-          style={{ color: "var(--text-secondary)" }}
-        >
-          <span
-            className="block h-[7px] w-[7px] rounded-full"
-            style={{ background: "var(--accent-glow)" }}
-          />
-          eFootball · PC · 国际服
+      <header className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+        <h1 className="text-2xl font-semibold leading-8">挂机概览</h1>
+        <p className="text-sm" style={{ color: "var(--text-secondary)" }}>
+          eFootball · PC 国际服
         </p>
-        <h1 className="mt-2 text-[27px] font-semibold leading-[34px]">
-          把比赛跑完，剩下的交给它
-        </h1>
-        <p
-          className="mt-2 max-w-[640px] text-[13px] leading-[21px]"
-          style={{ color: "var(--text-muted)" }}
-        >
-          手柄模拟 + 后台挂机：我的联赛、周活动、AI 天梯、种马培训自动跑完，游戏窗口不用置顶。
-        </p>
-      </div>
+      </header>
 
       {/* 一行 4 张统计卡：同一行 grid 等高（items-stretch）；数值固定行高、
           副标题单行截断——副标题再长也不撑高单张（原版 DashLabel 同款截断）。 */}

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { friendlyInvokeError, getConfig, setConfig } from "../api";
+import { friendlyInvokeError, getConfig, patchConfig } from "../api";
 import { applyAppearance } from "../appearance";
-import { THEMES, THEME_ID_TO_NAME, useTheme } from "../theme";
+import { THEMES, THEME_ID_TO_NAME, rememberTheme, useTheme } from "../theme";
 import type { ThemeId } from "../theme";
 import { AccentButton, GhostButton, cardStyle } from "./ui";
 
@@ -75,19 +75,11 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
     setSaving(true);
     setMsg(null);
     try {
-      const cfg = await getConfig();
-      const next = structuredClone(cfg);
-      // 任务 8：写配置只许用规范英文名（THEME_ID_TO_NAME）。之前这里写的是
-      // 中文名（THEMES[].name，如“翡翠绿茵”），与设置页的英文写法并存，
-      // 后端原样存串，前端读回时认不出中文名，主题会静默丢回默认。
-      next.Theme = THEME_ID_TO_NAME[theme];
-      next.Appearance = {
-        ...(next.Appearance ?? {}),
-        World: world,
-        Backdrop: backdrop,
-        GlassTint: tint,
-      };
-      await setConfig(next);
+      await patchConfig({
+        Theme: THEME_ID_TO_NAME[theme],
+        Appearance: { World: world, Backdrop: backdrop, GlassTint: tint },
+      });
+      rememberTheme(theme);
       // Glass：保存后按新外观应用（set_config 成功后后端也切窗口材质）。
       applyAppearance(world, tint);
       onClose();

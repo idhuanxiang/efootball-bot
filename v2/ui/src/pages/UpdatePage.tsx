@@ -8,7 +8,7 @@ import {
   getChangelog,
   getConfig,
   openUrl,
-  setConfig,
+  patchConfig,
 } from "../api";
 import type { Changelog, UpdateInfo, UpdateProgress } from "../api";
 import {
@@ -72,10 +72,7 @@ export default function UpdatePage({
     const prevUpd = upd;
     setUpd((prev) => (prev ? { ...prev, [key]: value } : prev));
     setUpdMsg(null);
-    void getConfig()
-      .then((cfg) =>
-        setConfig({ ...cfg, Update: { ...(cfg.Update ?? {}), [key]: value } }),
-      )
+    void patchConfig({ Update: { [key]: value } })
       .then(() => {
         if (key === "IncludePrerelease") void doCheck();
       })

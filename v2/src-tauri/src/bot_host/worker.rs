@@ -1633,7 +1633,7 @@ fn worker_loop_windows_tick(
             let outcome = match rebuilt {
                 Some(Ok(c)) => {
                     tick.backend_wgc = c.backend_name() == "wgc";
-                    if !tick.backend_wgc {
+                    if !matches!(c.backend_name(), "wgc" | "gdi") {
                         let _ = tick.parker.take();
                     }
                     tick.capturer = frame_ring::TappingCapturer::with_tracker(

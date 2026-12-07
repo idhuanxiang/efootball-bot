@@ -694,6 +694,22 @@ export async function setConfig(config: AppConfig): Promise<void> {
   return call<void>("set_config", { config });
 }
 
+export function changedConfigFields(before: unknown, after: object): Record<string, unknown> {
+  const previous = isConfigObject(before) ? before : {};
+  const changes: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(after)) {
+    if (JSON.stringify(previous[name]) === JSON.stringify(value)) continue;
+    changes[name] = isConfigObject(value)
+      ? changedConfigFields(previous[name], value)
+      : value;
+  }
+  return changes;
+}
+
+function isConfigObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 export async function patchConfig(config: Record<string, unknown>): Promise<void> {
   return call<void>("set_config", { config, patch: true });
 }

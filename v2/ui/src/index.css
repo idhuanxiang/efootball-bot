@@ -35,112 +35,66 @@
   --surface-elevated: color-mix(in srgb, var(--bg) 92%, rgba(255, 255, 255, 0.08));
 }
 
+/* Shared dark surfaces keep text and controls consistent across palettes. */
+:root {
+  --text-primary: #f5f5f7;
+  --text-secondary: #c4c5cb;
+  --text-muted: #a9abb3;
+  --border: rgb(255 255 255 / 10%);
+  --border-strong: rgb(255 255 255 / 20%);
+  --on-accent: #17181b;
+  --accent-hover: color-mix(in srgb, var(--accent) 82%, white);
+  --accent-glow: var(--accent-hover);
+  --toggle: #86d6a5;
+  --toggle-thumb: var(--on-accent);
+  --danger: #ff8983;
+  --warn: #eac181;
+  --card: color-mix(in srgb, var(--bg) 92%, white);
+  --card-glass: color-mix(in srgb, var(--card) 85%, transparent);
+  --side-left: color-mix(in srgb, var(--bg) 90%, transparent);
+  --surface-subtle: color-mix(in srgb, var(--bg) 95%, white);
+  --surface-elevated: color-mix(in srgb, var(--bg) 86%, white);
+  --glass-top: rgb(255 255 255 / 9%);
+  --glass-mid: rgb(255 255 255 / 3%);
+  --glass-low: transparent;
+  --glass-edge: rgb(255 255 255 / 23%);
+  --brand-from: color-mix(in srgb, var(--brand-to) 82%, white);
+}
+
 html[data-theme="obsidian"] {
-  --bg: #090a0c;
-  --accent: #edf0f5;
-  --accent-hover: #ffffff;
-  --accent-glow: #d9dfe8;
-  --on-accent: #101319;
-  --card: #d1d8e21a;
-  --side-left: #090a0da3;
-  --brand-from: #797f8a;
-  --brand-to: #252831;
-  --glass-top: #c9d1df2c;
-  --glass-mid: #8a93a222;
-  --glass-low: #13151a15;
-  --glass-edge: #d8dee85c;
-  --text-primary: #f1f3f7;
-  --focus-ring: #dde5f4e0;
-  --border: #c5cfde27;
-  --border-strong: #d8e0ed40;
-  --glass-ambient: 4%;
-  --card-glass: color-mix(in srgb, #14161b 82%, transparent);
+  --bg: #191a1d;
+  --accent: #78afff;
+  --brand-to: #344355;
 }
 
 html[data-theme="silver"] {
-  --bg: #0b0e14;
-  --accent: #bbcbe4;
-  --accent-hover: #dce8f8;
-  --accent-glow: #d0e0f7;
-  --on-accent: #101b2b;
-  --card: #aac4e61a;
-  --side-left: #0b111ba3;
-  --brand-from: #748eaf;
-  --brand-to: #293951;
-  --glass-top: #9ebce736;
-  --glass-mid: #627eaa26;
-  --glass-low: #131c2a15;
-  --card-glass: color-mix(in srgb, #17202c 82%, transparent);
-  --glass-edge: #b3c9ed60;
+  --bg: #303237;
+  --accent: #d6dbe2;
+  --brand-to: #4b4e56;
 }
 
 html[data-theme="violet"] {
-  --bg: #0b0812;
-  --accent: #b894ff;
-  --accent-hover: #cfb1ff;
-  --accent-glow: #c3a7ff;
-  --on-accent: #170c28;
-  --card: #a27cff19;
-  --side-left: #0d0a18a3;
-  --brand-from: #8455cb;
-  --brand-to: #30204f;
-  --glass-top: #a074f637;
-  --glass-mid: #6d499f29;
-  --glass-low: #180f2714;
-  --glass-edge: #c0a2ff63;
-  --card-glass: color-mix(in srgb, #1b1428 83%, transparent);
-  --surface-subtle: color-mix(in srgb, #100b1c 68%, transparent);
+  --bg: #242229;
+  --accent: #c2a8ed;
+  --brand-to: #504457;
 }
 
 html[data-theme="emerald"] {
-  --bg: #070f0d;
-  --accent: #58e0ad;
-  --accent-hover: #87f0c9;
-  --accent-glow: #82eac3;
-  --on-accent: #091b15;
-  --card: #64dcb017;
-  --side-left: #07120fa3;
-  --brand-from: #299c73;
-  --brand-to: #163e33;
-  --glass-top: #42c99636;
-  --glass-mid: #31826226;
-  --glass-low: #10221a13;
-  --glass-edge: #65daad60;
-  --card-glass: color-mix(in srgb, #10201a 82%, transparent);
+  --bg: #1e2624;
+  --accent: #91cdb4;
+  --brand-to: #394e46;
 }
 
 html[data-theme="crimson"] {
-  --bg: #10090e;
-  --accent: #f184ab;
-  --accent-hover: #ffc0d6;
-  --accent-glow: #f7a6c5;
-  --on-accent: #290c1b;
-  --card: #e795b819;
-  --side-left: #130b11a3;
-  --brand-from: #b95b86;
-  --brand-to: #4a2338;
-  --glass-top: #de75a33a;
-  --glass-mid: #93466727;
-  --glass-low: #26121d14;
-  --glass-edge: #f49bbd60;
-  --card-glass: color-mix(in srgb, #23141d 82%, transparent);
+  --bg: #292326;
+  --accent: #efa8ae;
+  --brand-to: #584349;
 }
 
 html[data-theme="sky"] {
-  --bg: #080c14;
-  --accent: #65adff;
-  --accent-hover: #8cc3ff;
-  --accent-glow: #84bfff;
-  --on-accent: #071426;
-  --card: #68aaff17;
-  --side-left: #080d19a3;
-  --brand-from: #407ed4;
-  --brand-to: #172f58;
-  --glass-top: #5697f738;
-  --glass-mid: #375f9c25;
-  --glass-low: #0c152714;
-  --glass-edge: #8fbfff63;
-  --card-glass: color-mix(in srgb, #101a2b 82%, transparent);
+  --bg: #20262d;
+  --accent: #96c9eb;
+  --brand-to: #394d5d;
 }
 
 /*

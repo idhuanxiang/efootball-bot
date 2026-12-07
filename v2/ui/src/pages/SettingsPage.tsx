@@ -12,13 +12,13 @@ import {
   pickDir,
   proxyInstall,
   proxyRemove,
-  setConfig,
+  changedConfigFields,
+  patchConfig,
   systemNotifyTest,
 } from "../api";
 import type { AppConfig, PadBackendStatus } from "../api";
 import { useTheme } from "../theme";
-import { THEME_ID_TO_NAME, THEME_NAME_TO_ID } from "../theme";
-import { applyAppearance } from "../appearance";
+import { rememberTheme, THEME_NAME_TO_ID } from "../theme";
 import { useMotion } from "../motion";
 import type { MotionMode } from "../motion";
 import { LanPanel } from "../components/LanPanel";
@@ -563,7 +563,10 @@ export default function SettingsPage({
       // 配置里的主题与动效和本地同步（配置为准，只在不一致时应用一次）。
       if (cfg.Theme && THEME_NAME_TO_ID[cfg.Theme]) {
         const id = THEME_NAME_TO_ID[cfg.Theme];
-        if (id !== theme) setTheme(id);
+        if (id !== theme) {
+          setTheme(id, { persist: false });
+          rememberTheme(id);
+        }
       }
       const mm = cfg.Appearance?.MotionMode;
       if (typeof mm === "number" && MOTION_MODE_TO_ID[mm]) {
@@ -683,8 +686,6 @@ export default function SettingsPage({
   draftRef.current = draft;
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
-  const themeRef = useRef(theme);
-  themeRef.current = theme;
   const motionRef = useRef(motionMode);
   motionRef.current = motionMode;
   const savingRef = useRef(false);
@@ -701,7 +702,8 @@ export default function SettingsPage({
     }
     // 主题与减弱动态是本地状态，保存时同步写入配置（与 C# 回写 PageTransition 镜像同理）。
     const payload: AppConfig = structuredClone(current);
-    payload.Theme = THEME_ID_TO_NAME[themeRef.current];
+    const baseline = snapshotRef.current;
+    if (!baseline) return false;
     payload.Appearance = {
       ...(payload.Appearance ?? {}),
       MotionMode: MOTION_ID_TO_MODE[motionRef.current],
@@ -720,50 +722,15 @@ export default function SettingsPage({
       resolveSave = resolve;
     });
     try {
-      // 保留顶栏 ThemeDialog 可能刚修改过的 World / Backdrop / GlassTint，
-      // 防止设置页自动保存用挂载时旧缓存把主题弹窗改动冲掉。
-      try {
-        const latest = await getConfig();
-        if (latest.Appearance) {
-          payload.Appearance = {
-            ...latest.Appearance,
-            ...(payload.Appearance ?? {}),
-            World: latest.Appearance.World,
-            Backdrop: latest.Appearance.Backdrop,
-            GlassTint: latest.Appearance.GlassTint,
-            MotionMode: MOTION_ID_TO_MODE[motionRef.current],
-          };
-        }
-        if (latest.Theme && THEME_NAME_TO_ID[latest.Theme] && latest.Theme !== payload.Theme) {
-          // 若顶栏弹窗刚切了 Theme，以磁盘最新为准（除非用户在本页切了）。
-          payload.Theme = latest.Theme;
-        }
-      } catch {
-        /* 读最新配置失败时仍继续写当前 payload */
-      }
-      await setConfig(payload);
+      await patchConfig(changedConfigFields(baseline, payload));
       setSnapshot(structuredClone(payload));
-      // 只同步非行内外观字段，其余字段保持用户此刻的编辑。
-      setDraft((prev) =>
-        prev
-          ? {
-              ...prev,
-              Theme: payload.Theme,
-              Appearance: {
-                ...(prev.Appearance ?? {}),
-                ...(payload.Appearance ?? {}),
-              },
-            }
-          : prev,
-      );
+      setDraft((prev) => prev ? {
+        ...prev,
+        Appearance: { ...prev.Appearance, MotionMode: payload.Appearance?.MotionMode },
+      } : prev);
       cachedDraft = null;
       cachedSnapshot = null;
       setSaveMsg(null);
-      // Glass：保存后按新外观应用（set_config 成功后后端也切窗口材质）。
-      applyAppearance(
-        payload.Appearance?.World ?? "Glass",
-        payload.Appearance?.GlassTint ?? 50,
-      );
       return true;
     } catch (err) {
       setSaveMsg(`保存失败：${friendlyInvokeError(err)}`);

@@ -1449,6 +1449,24 @@ impl BotEngine {
             return action;
         }
 
+        // YOLO 可能漏掉弹窗，仅凭明确的按钮组合接管。
+        if matches!(page, PageKind::Unknown | PageKind::Black | PageKind::HasConfirm)
+            && !self.active.is_some_and(|i| self.scenarios[i].suppress_popup_brain(obs))
+            && !crate::match_brain::is_difficulty_choice(obs)
+            && !crate::match_brain::is_game_settings_dialog(obs)
+        {
+            let buttons = PopupBrain::find_buttons(obs);
+            let single_ok = buttons.len() == 1 && buttons[0].label.eq_ignore_ascii_case("ok");
+            let confirm_cancel = buttons.iter().any(|b| b.is_confirm)
+                && buttons.iter().any(|b| b.label == "取消");
+            if single_ok || confirm_cancel {
+                let action = self.popup.decide(obs);
+                if action != BotAction::Nothing {
+                    return action;
+                }
+            }
+        }
+
         // ① 当前场景优先（C# `BotEngine.cs` + `MatchBrain.Decide.cs`：场景未接管且为
         // `HasConfirm`（排除难度选择页/画面设置弹窗/专属拦截）时再交给 `PopupBrain`）。
         if let Some(i) = self.active {
