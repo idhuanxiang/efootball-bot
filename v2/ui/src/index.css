@@ -166,7 +166,7 @@ html[data-world="glass"] .card {
       transparent 52%,
       color-mix(in srgb, var(--glass-low) var(--glass-strength), transparent)
     ),
-    var(--glass-base) !important;
+    color-mix(in srgb, var(--glass-base), rgb(255 255 255 / 80%) 6%) !important;
   backdrop-filter: blur(16px) saturate(1.15) !important;
   -webkit-backdrop-filter: blur(16px) saturate(1.15) !important;
   box-shadow:
