@@ -1052,6 +1052,7 @@ impl WeeklyScenario {
         ml: MenuScreen,
         obs: &Observation,
         cfg: &AppConfig,
+        same_screen_as_last: bool,
     ) -> Option<BotAction> {
         let wk_handled: Option<BotAction> = match wk {
             WkScreen::EventsList => {
@@ -1146,7 +1147,10 @@ impl WeeklyScenario {
                     self.hub_step = 0;
                     return Some(BotAction::Back);
                 }
-                if self.hub_step == 0 && self.streak == 0 {
+                // The rotating ranking ad and its OCR words can change on every
+                // observation while this is still the same hub. Only give the focus
+                // transition one settling observation per entry, not per OCR signature.
+                if self.hub_step == 0 && !same_screen_as_last {
                     return Some(BotAction::Wait(500));
                 }
                 // 优先用 hub_tiles 一次到位定位「活动」磁贴（每帧复算焦点与目标格）。
@@ -1157,14 +1161,13 @@ impl WeeklyScenario {
                     "",
                 ) {
                     if plan.target_visible {
-                        if plan.delta > 0 {
-                            self.seq.push_n(BotAction::DpadRight, plan.delta as usize);
-                        } else if plan.delta < 0 {
-                            self.seq.push_n(BotAction::DpadLeft, (-plan.delta) as usize);
-                        }
-                        self.seq.push(BotAction::Confirm);
                         self.hub_step += 1;
-                        return self.seq.next();
+                        return Some(match plan.delta.cmp(&0) {
+                            std::cmp::Ordering::Greater => BotAction::DpadRight,
+                            std::cmp::Ordering::Less => BotAction::DpadLeft,
+                            // Focus and title must agree in the current observation.
+                            std::cmp::Ordering::Equal => BotAction::Confirm,
+                        });
                     } else if plan.delta != 0 {
                         if plan.delta > 0 {
                             self.seq.push_n(BotAction::DpadRight, plan.delta as usize);
@@ -1822,10 +1825,8 @@ impl Scenario for WeeklyScenario {
         // 内容签名走共享层 `crate::match_brain::visual_signature`（排序词 +
         // 量化中心坐标），不要在本文件里另写一份签名 helper。
         let visual = crate::match_brain::visual_signature(obs);
-        if wk == self.last_wk
-            && ml == self.last_screen
-            && self.last_streak_visual.as_ref() == Some(&visual)
-        {
+        let same_screen_as_last = (wk, ml) == (self.last_wk, self.last_screen);
+        if same_screen_as_last && self.last_streak_visual.as_ref() == Some(&visual) {
             self.streak += 1;
         } else {
             self.streak = 0;
@@ -1858,7 +1859,7 @@ impl Scenario for WeeklyScenario {
             }
         }
         let handled = match self.phase {
-            WkPhase::Flow => self.handle_flow(wk, ml, obs, cfg),
+            WkPhase::Flow => self.handle_flow(wk, ml, obs, cfg, same_screen_as_last),
             WkPhase::IntroPopups => self.handle_intro_popups(wk, ml, obs),
             WkPhase::AtHome => self.handle_at_home(wk, obs),
             WkPhase::Settings => self.handle_settings(wk, obs, cfg),
@@ -1958,6 +1959,47 @@ mod tests {
             words,
             ..Default::default()
         }
+    }
+
+    fn weekly_hub_with_banner(banner: &str, focused_slot: usize) -> Observation {
+        let mut frame = obs(vec![
+            w("比赛", 0.09, 0.07),
+            w("锦标赛", 0.09, 0.62),
+            w("活动", 0.42, 0.62),
+            w("eFootball联赛", 0.71, 0.62),
+            w(banner, 0.1, 0.32),
+        ]);
+        frame.focused_hub_slot = Some(focused_slot);
+        frame
+    }
+
+    #[test]
+    fn weekly_enters_activity_even_when_hub_banner_ocr_changes() {
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let first = weekly_hub_with_banner("Round 3 Ranking Event", 1);
+        let next = weekly_hub_with_banner("Rank 1-100000 Top Ranked Users Only", 1);
+        assert_eq!(classify_menu(&first), MenuScreen::MatchHub);
+        assert_eq!(classify_menu(&next), MenuScreen::MatchHub);
+        assert_ne!(
+            crate::match_brain::visual_signature(&first),
+            crate::match_brain::visual_signature(&next)
+        );
+        assert_eq!(s.step(&first, &cfg), BotAction::Wait(500));
+        assert_eq!(s.step(&next, &cfg), BotAction::Confirm);
+    }
+
+    #[test]
+    fn weekly_does_not_queue_confirm_until_activity_focus_is_observed() {
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let left = weekly_hub_with_banner("Round 3 Ranking Event", 0);
+        let still_left = weekly_hub_with_banner("Top Ranked Users Only", 0);
+        let center = weekly_hub_with_banner("Rank 1-100000", 1);
+        assert_eq!(s.step(&left, &cfg), BotAction::Wait(500));
+        assert_eq!(s.step(&left, &cfg), BotAction::DpadRight);
+        assert_eq!(s.step(&still_left, &cfg), BotAction::DpadRight);
+        assert_eq!(s.step(&center, &cfg), BotAction::Confirm);
     }
 
     /// 全场结算页：比分 a-b（内容键随比分变）。
