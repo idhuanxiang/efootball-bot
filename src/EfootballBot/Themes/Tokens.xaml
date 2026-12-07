@@ -7,44 +7,44 @@
          运行时 ThemeManager.ApplyTheme 会按所选主题覆盖全部 token。
          ================================================================== -->
     <!-- ===== 底层：窗口与三栏 ===== -->
-    <SolidColorBrush x:Key="WindowBg" Color="#FF08080A"/>
-    <SolidColorBrush x:Key="ContentBg" Color="#F208080A"/>
-    <SolidColorBrush x:Key="CardBg" Color="#12FFFFFF"/>
-    <SolidColorBrush x:Key="CardBorder" Color="#20FFFFFF"/>
-    <SolidColorBrush x:Key="SideLeftBg" Color="#59000000"/>
-    <SolidColorBrush x:Key="SideRightBg" Color="#42000000"/>
+    <SolidColorBrush x:Key="WindowBg" Color="#FF090A0C"/>
+    <SolidColorBrush x:Key="ContentBg" Color="#F2090A0C"/>
+    <SolidColorBrush x:Key="CardBg" Color="#20EDF0F5"/>
+    <SolidColorBrush x:Key="CardBorder" Color="#2FD4DBE6"/>
+    <SolidColorBrush x:Key="SideLeftBg" Color="#BC161A20"/>
+    <SolidColorBrush x:Key="SideRightBg" Color="#B6111319"/>
     <SolidColorBrush x:Key="Surface2" Color="#1CFFFFFF"/>
     <SolidColorBrush x:Key="InsetBg" Color="#0A000000"/>
     <SolidColorBrush x:Key="TrackBg" Color="#4D000000"/>
-    <SolidColorBrush x:Key="GlassBg" Color="#D9101012"/>
+    <SolidColorBrush x:Key="GlassBg" Color="#D9111319"/>
     <SolidColorBrush x:Key="GlassStroke" Color="#24FFFFFF"/>
-    <SolidColorBrush x:Key="DialogBg" Color="#F5141418"/>
+    <SolidColorBrush x:Key="DialogBg" Color="#F5161A20"/>
     <SolidColorBrush x:Key="ControlFill" Color="#18FFFFFF"/>
     <SolidColorBrush x:Key="ControlStroke" Color="#2EFFFFFF"/>
-    <SolidColorBrush x:Key="ChromeGlass" Color="#4D08080A"/>
+    <SolidColorBrush x:Key="ChromeGlass" Color="#A8090A0C"/>
 
     <!-- ===== 文字（三级：主 白 / 次 #E5E5EA / 弱 #98989F） ===== -->
     <SolidColorBrush x:Key="TextPrimary" Color="#FFFFFFFF"/>
-    <SolidColorBrush x:Key="TextSecondary" Color="#FFE5E5EA"/>
-    <SolidColorBrush x:Key="TextMuted" Color="#FF98989F"/>
-    <SolidColorBrush x:Key="NavLabelFg" Color="#FF98989F"/>
+    <SolidColorBrush x:Key="TextSecondary" Color="#FFE2E8F0"/>
+    <SolidColorBrush x:Key="TextMuted" Color="#FFB4BDCB"/>
+    <SolidColorBrush x:Key="NavLabelFg" Color="#FFB4BDCB"/>
     <SolidColorBrush x:Key="NavDescFg" Color="#FFB8B8BF"/>
     <SolidColorBrush x:Key="SegTabFg" Color="#FFE5E5EA"/>
     <SolidColorBrush x:Key="SegTabHover" Color="#1AFFFFFF"/>
     <SolidColorBrush x:Key="SegTabHoverFg" Color="#FFFFFFFF"/>
     <SolidColorBrush x:Key="LogInfo" Color="#FFE5E5EA"/>
     <SolidColorBrush x:Key="LogTime" Color="#FF7E8694"/>
-    <SolidColorBrush x:Key="LogTag" Color="#FFD4D4DC"/>
+    <SolidColorBrush x:Key="LogTag" Color="#FFD4DBE6"/>
 
     <!-- ===== 强调色（默认 Obsidian 黑曜极夜：高对比珍珠白） ===== -->
-    <SolidColorBrush x:Key="Accent" Color="#FFF2F2F7"/>
+    <SolidColorBrush x:Key="Accent" Color="#FFEDF0F5"/>
     <SolidColorBrush x:Key="AccentHover" Color="#FFFFFFFF"/>
-    <SolidColorBrush x:Key="AccentGlow" Color="#FFD4D4DC"/>
-    <SolidColorBrush x:Key="AccentLight" Color="#26FFFFFF"/>
-    <SolidColorBrush x:Key="AccentBorder" Color="#4DFFFFFF"/>
-    <SolidColorBrush x:Key="AccentSoft" Color="#1AFFFFFF"/>
-    <SolidColorBrush x:Key="AccentBorderStrong" Color="#78FFFFFF"/>
-    <SolidColorBrush x:Key="TextOnAccent" Color="#FF111113"/>
+    <SolidColorBrush x:Key="AccentGlow" Color="#FFD4DBE6"/>
+    <SolidColorBrush x:Key="AccentLight" Color="#26EDF0F5"/>
+    <SolidColorBrush x:Key="AccentBorder" Color="#55FFFFFF"/>
+    <SolidColorBrush x:Key="AccentSoft" Color="#1DEDF0F5"/>
+    <SolidColorBrush x:Key="AccentBorderStrong" Color="#88D4DBE6"/>
+    <SolidColorBrush x:Key="TextOnAccent" Color="#FF090A0C"/>
 
     <!-- ===== 语义色 ===== -->
     <SolidColorBrush x:Key="Danger" Color="#FFEF4444"/>
@@ -55,7 +55,7 @@
     <SolidColorBrush x:Key="TextOnDanger" Color="#FFFFFFFF"/>
     <SolidColorBrush x:Key="Warning" Color="#FFF59E0B"/>
     <SolidColorBrush x:Key="Success" Color="#FF10B981"/>
-    <SolidColorBrush x:Key="Info" Color="#FFD4D4DC"/>
+    <SolidColorBrush x:Key="Info" Color="#FFD4DBE6"/>
     <SolidColorBrush x:Key="Amber" Color="#FFF59E0B"/>
     <SolidColorBrush x:Key="Orange" Color="#FFFB923C"/>
     <SolidColorBrush x:Key="Teal" Color="#FF2DD4BF"/>
@@ -87,16 +87,16 @@
     <SolidColorBrush x:Key="IntlTabBorder" Color="#1FFFFFFF"/>
 
     <!-- ===== 品牌 / 横幅 ===== -->
-    <SolidColorBrush x:Key="BrandFrom" Color="#FF3A3A42"/>
-    <SolidColorBrush x:Key="BrandTo" Color="#FF1C1C22"/>
-    <SolidColorBrush x:Key="BannerFrom" Color="#FF2C2C34"/>
-    <SolidColorBrush x:Key="BannerTo" Color="#FF18181E"/>
+    <SolidColorBrush x:Key="BrandFrom" Color="#FFFFFFFF"/>
+    <SolidColorBrush x:Key="BrandTo" Color="#FF242A33"/>
+    <SolidColorBrush x:Key="BannerFrom" Color="#FF242A33"/>
+    <SolidColorBrush x:Key="BannerTo" Color="#FF111319"/>
     <SolidColorBrush x:Key="TextOnBanner" Color="#FFFFFFFF"/>
-    <SolidColorBrush x:Key="HeroGlowFrom" Color="#16FFFFFF"/>
-    <SolidColorBrush x:Key="HeroGlowFade" Color="#00FFFFFF"/>
+    <SolidColorBrush x:Key="HeroGlowFrom" Color="#24EDF0F5"/>
+    <SolidColorBrush x:Key="HeroGlowFade" Color="#00EDF0F5"/>
     <SolidColorBrush x:Key="HeroTitleFrom" Color="#FFFFFFFF"/>
-    <SolidColorBrush x:Key="HeroTitleMid" Color="#FFE5E5EA"/>
-    <SolidColorBrush x:Key="HeroTitleTo" Color="#FFA1A1AA"/>
+    <SolidColorBrush x:Key="HeroTitleMid" Color="#FFFFFFFF"/>
+    <SolidColorBrush x:Key="HeroTitleTo" Color="#FFD4DBE6"/>
 
     <!-- ===== 浮层 ===== -->
     <SolidColorBrush x:Key="TooltipBg" Color="#F2242428"/>
@@ -135,19 +135,19 @@
 
     <!-- ===== 调色板 key 的默认值（ThemePalette.cs 各表同名；此处为 Obsidian 值，与下方的
          GlassFill / PrimaryBtnFill 渐变停点一致；运行时 ApplyTheme 按所选主题覆盖） ===== -->
-    <SolidColorBrush x:Key="GlassFillTop" Color="#14FFFFFF"/>
-    <SolidColorBrush x:Key="GlassFillMid" Color="#0DFFFFFF"/>
-    <SolidColorBrush x:Key="GlassFillBottom" Color="#09FFFFFF"/>
-    <SolidColorBrush x:Key="LiquidGlassTop" Color="#3AFFFFFF"/>
-    <SolidColorBrush x:Key="LiquidGlassMid" Color="#1EFFFFFF"/>
-    <SolidColorBrush x:Key="LiquidGlassLow" Color="#0AFFFFFF"/>
-    <SolidColorBrush x:Key="LiquidGlassEdge" Color="#B4FFFFFF"/>
+    <SolidColorBrush x:Key="GlassFillTop" Color="#1ED4DBE6"/>
+    <SolidColorBrush x:Key="GlassFillMid" Color="#13EDF0F5"/>
+    <SolidColorBrush x:Key="GlassFillBottom" Color="#0B090A0C"/>
+    <SolidColorBrush x:Key="LiquidGlassTop" Color="#22FFFFFF"/>
+    <SolidColorBrush x:Key="LiquidGlassMid" Color="#12EDF0F5"/>
+    <SolidColorBrush x:Key="LiquidGlassLow" Color="#0A090A0C"/>
+    <SolidColorBrush x:Key="LiquidGlassEdge" Color="#70D4DBE6"/>
     <SolidColorBrush x:Key="LiquidGlassEdgeFade" Color="#0AFFFFFF"/>
-    <SolidColorBrush x:Key="LiquidGlassEdgeLow" Color="#3AFFFFFF"/>
-    <SolidColorBrush x:Key="LiquidGlassEdgeHover" Color="#D9FFFFFF"/>
-    <SolidColorBrush x:Key="PrimaryBtnFrom" Color="#4AFFFFFF"/>
-    <SolidColorBrush x:Key="PrimaryBtnMid" Color="#36FFFFFF"/>
-    <SolidColorBrush x:Key="PrimaryBtnTo" Color="#28FFFFFF"/>
+    <SolidColorBrush x:Key="LiquidGlassEdgeLow" Color="#23EDF0F5"/>
+    <SolidColorBrush x:Key="LiquidGlassEdgeHover" Color="#A4FFFFFF"/>
+    <SolidColorBrush x:Key="PrimaryBtnFrom" Color="#57FFFFFF"/>
+    <SolidColorBrush x:Key="PrimaryBtnMid" Color="#42EDF0F5"/>
+    <SolidColorBrush x:Key="PrimaryBtnTo" Color="#33242A33"/>
 
     <!-- ===== 玻璃质感渐变 ===== -->
     <LinearGradientBrush x:Key="GlassFill" StartPoint="0,0" EndPoint="0,1">
@@ -214,16 +214,16 @@
     <SolidColorBrush x:Key="SelectBorder" Color="#38FFFFFF"/>
     <SolidColorBrush x:Key="SelectFg" Color="#FFFFFFFF"/>
     <SolidColorBrush x:Key="SelectBar" Color="#FFF2F2F7"/>
-    <SolidColorBrush x:Key="TopBarBg" Color="#4D08080A"/>
+    <SolidColorBrush x:Key="TopBarBg" Color="#A8090A0C"/>
     <SolidColorBrush x:Key="SubTabSelFill" Color="#5C42424A"/>
     <SolidColorBrush x:Key="SubTabSelStroke" Color="#4DFFFFFF"/>
     <SolidColorBrush x:Key="ChipFill" Color="#3D000000"/>
     <SolidColorBrush x:Key="ChipStroke" Color="#3DFFFFFF"/>
     <SolidColorBrush x:Key="TextOnPrimary" Color="#FFFFFFFF"/>
-    <SolidColorBrush x:Key="PrimaryBtnStroke" Color="#7AFFFFFF"/>
+    <SolidColorBrush x:Key="PrimaryBtnStroke" Color="#84D4DBE6"/>
     <SolidColorBrush x:Key="BtnFlash" Color="#FFFFFFFF"/>
     <SolidColorBrush x:Key="ComboBg" Color="#2A242428"/>
-    <SolidColorBrush x:Key="ComboPopupBg" Color="#F0151518"/>
+    <SolidColorBrush x:Key="ComboPopupBg" Color="#F0161A20"/>
     <Color x:Key="HeroGlowFromColor">#16FFFFFF</Color>
     <Color x:Key="HeroGlowFadeColor">#00FFFFFF</Color>
     <Color x:Key="HeroTitleFromColor">#FFFFFFFF</Color>

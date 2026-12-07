@@ -1194,23 +1194,23 @@
                                 Focusable="True" FocusVisualStyle="{StaticResource AppFocusVisual}"
                                 KeyDown="ThemeCard_KeyDown" AutomationProperties.Name="黑曜极夜">
                             <StackPanel>
-                                <Border CornerRadius="10" Width="178" Height="96" Background="#FF08080A"
-                                        BorderBrush="#2EFFFFFF" BorderThickness="1" Padding="8">
+                                <Border CornerRadius="10" Width="178" Height="96" Background="{fx:ThemePreviewBrush Obsidian, WindowBg}"
+                                        BorderBrush="{fx:ThemePreviewBrush Obsidian, AccentBorder}" BorderThickness="1" Padding="8">
                                     <Grid>
-                                        <Rectangle Width="32" Height="78" Fill="#FF141418" RadiusX="5" RadiusY="5"
+                                        <Rectangle Width="32" Height="78" Fill="{fx:ThemePreviewBrush Obsidian, DialogBg}" RadiusX="5" RadiusY="5"
                                                    HorizontalAlignment="Left" VerticalAlignment="Top"/>
-                                        <Rectangle Width="22" Height="8" Fill="#FFF2F2F7" RadiusX="4" RadiusY="4"
+                                        <Rectangle Width="22" Height="8" Fill="{fx:ThemePreviewBrush Obsidian, Accent}" RadiusX="4" RadiusY="4"
                                                    HorizontalAlignment="Left" Margin="5,10,0,0" VerticalAlignment="Top"/>
                                         <StackPanel Margin="41,4,0,0">
-                                            <Rectangle Height="6" Width="84" Fill="#FFFFFFFF" RadiusX="3" RadiusY="3" Margin="0,0,0,7"/>
-                                            <Rectangle Height="4" Width="64" Fill="#FFD4D4DC" Opacity="0.7" RadiusX="2" RadiusY="2" Margin="0,0,0,5"/>
-                                            <Rectangle Height="4" Width="74" Fill="#FF98989F" RadiusX="2" RadiusY="2" Margin="0,0,0,7"/>
-                                            <Rectangle Height="12" Width="46" Fill="#FFF2F2F7" RadiusX="4" RadiusY="4" HorizontalAlignment="Left"/>
+                                            <Rectangle Height="6" Width="84" Fill="{fx:ThemePreviewBrush Obsidian, TextPrimary}" RadiusX="3" RadiusY="3" Margin="0,0,0,7"/>
+                                            <Rectangle Height="4" Width="64" Fill="{fx:ThemePreviewBrush Obsidian, AccentGlow}" Opacity="0.7" RadiusX="2" RadiusY="2" Margin="0,0,0,5"/>
+                                            <Rectangle Height="4" Width="74" Fill="{fx:ThemePreviewBrush Obsidian, TextMuted}" RadiusX="2" RadiusY="2" Margin="0,0,0,7"/>
+                                            <Rectangle Height="12" Width="46" Fill="{fx:ThemePreviewBrush Obsidian, Accent}" RadiusX="4" RadiusY="4" HorizontalAlignment="Left"/>
                                         </StackPanel>
                                     </Grid>
                                 </Border>
                                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,7,0,1">
-                                    <Ellipse Width="7" Height="7" Fill="#FF18181C" Stroke="#99FFFFFF" StrokeThickness="1" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                    <Ellipse Width="7" Height="7" Fill="{fx:ThemePreviewBrush Obsidian, Accent}" Stroke="{fx:ThemePreviewBrush Obsidian, AccentBorderStrong}" StrokeThickness="1" Margin="0,0,6,0" VerticalAlignment="Center"/>
                                     <TextBlock Text="黑曜极夜" FontSize="{StaticResource FontSize13_5}" FontWeight="SemiBold"/>
                                 </StackPanel>
                                 <TextBlock Text="Obsidian" FontSize="{StaticResource FontSize11}" Margin="0,2,0,2"
@@ -1226,23 +1226,23 @@
                                 Focusable="True" FocusVisualStyle="{StaticResource AppFocusVisual}"
                                 KeyDown="ThemeCard_KeyDown" AutomationProperties.Name="霜银流光">
                             <StackPanel>
-                                <Border CornerRadius="10" Width="178" Height="96" Background="#FF2A2C32"
-                                        BorderBrush="#44FFFFFF" BorderThickness="1" Padding="8">
+                                <Border CornerRadius="10" Width="178" Height="96" Background="{fx:ThemePreviewBrush Silver, WindowBg}"
+                                        BorderBrush="{fx:ThemePreviewBrush Silver, AccentBorder}" BorderThickness="1" Padding="8">
                                     <Grid>
-                                        <Rectangle Width="32" Height="78" Fill="#FF3A3D46" RadiusX="5" RadiusY="5"
+                                        <Rectangle Width="32" Height="78" Fill="{fx:ThemePreviewBrush Silver, DialogBg}" RadiusX="5" RadiusY="5"
                                                    HorizontalAlignment="Left" VerticalAlignment="Top"/>
-                                        <Rectangle Width="22" Height="8" Fill="#FFE4E4E7" RadiusX="4" RadiusY="4"
+                                        <Rectangle Width="22" Height="8" Fill="{fx:ThemePreviewBrush Silver, Accent}" RadiusX="4" RadiusY="4"
                                                    HorizontalAlignment="Left" Margin="5,10,0,0" VerticalAlignment="Top"/>
                                         <StackPanel Margin="41,4,0,0">
-                                            <Rectangle Height="6" Width="84" Fill="#FFFFFFFF" RadiusX="3" RadiusY="3" Margin="0,0,0,7"/>
-                                            <Rectangle Height="4" Width="64" Fill="#FFD4D4D8" Opacity="0.7" RadiusX="2" RadiusY="2" Margin="0,0,0,5"/>
-                                            <Rectangle Height="4" Width="74" Fill="#FFB4B4BE" RadiusX="2" RadiusY="2" Margin="0,0,0,7"/>
-                                            <Rectangle Height="12" Width="46" Fill="#FFE4E4E7" RadiusX="4" RadiusY="4" HorizontalAlignment="Left"/>
+                                            <Rectangle Height="6" Width="84" Fill="{fx:ThemePreviewBrush Silver, TextPrimary}" RadiusX="3" RadiusY="3" Margin="0,0,0,7"/>
+                                            <Rectangle Height="4" Width="64" Fill="{fx:ThemePreviewBrush Silver, AccentGlow}" Opacity="0.7" RadiusX="2" RadiusY="2" Margin="0,0,0,5"/>
+                                            <Rectangle Height="4" Width="74" Fill="{fx:ThemePreviewBrush Silver, TextMuted}" RadiusX="2" RadiusY="2" Margin="0,0,0,7"/>
+                                            <Rectangle Height="12" Width="46" Fill="{fx:ThemePreviewBrush Silver, Accent}" RadiusX="4" RadiusY="4" HorizontalAlignment="Left"/>
                                         </StackPanel>
                                     </Grid>
                                 </Border>
                                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,7,0,1">
-                                    <Ellipse Width="7" Height="7" Fill="#FFE4E4E7" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                    <Ellipse Width="7" Height="7" Fill="{fx:ThemePreviewBrush Silver, Accent}" Margin="0,0,6,0" VerticalAlignment="Center"/>
                                     <TextBlock Text="霜银流光" FontSize="{StaticResource FontSize13_5}" FontWeight="SemiBold"/>
                                 </StackPanel>
                                 <TextBlock Text="Silver" FontSize="{StaticResource FontSize11}" Margin="0,2,0,2"
@@ -1258,23 +1258,23 @@
                                 Focusable="True" FocusVisualStyle="{StaticResource AppFocusVisual}"
                                 KeyDown="ThemeCard_KeyDown" AutomationProperties.Name="玄夜幻紫">
                             <StackPanel>
-                                <Border CornerRadius="10" Width="178" Height="96" Background="#FF1D112C"
-                                        BorderBrush="#48C084FC" BorderThickness="1" Padding="8">
+                                <Border CornerRadius="10" Width="178" Height="96" Background="{fx:ThemePreviewBrush Violet, WindowBg}"
+                                        BorderBrush="{fx:ThemePreviewBrush Violet, AccentBorder}" BorderThickness="1" Padding="8">
                                     <Grid>
-                                        <Rectangle Width="32" Height="78" Fill="#FF2A1840" RadiusX="5" RadiusY="5"
+                                        <Rectangle Width="32" Height="78" Fill="{fx:ThemePreviewBrush Violet, DialogBg}" RadiusX="5" RadiusY="5"
                                                    HorizontalAlignment="Left" VerticalAlignment="Top"/>
-                                        <Rectangle Width="22" Height="8" Fill="#FFA855F7" RadiusX="4" RadiusY="4"
+                                        <Rectangle Width="22" Height="8" Fill="{fx:ThemePreviewBrush Violet, Accent}" RadiusX="4" RadiusY="4"
                                                    HorizontalAlignment="Left" Margin="5,10,0,0" VerticalAlignment="Top"/>
                                         <StackPanel Margin="41,4,0,0">
-                                            <Rectangle Height="6" Width="84" Fill="#FFFFFFFF" RadiusX="3" RadiusY="3" Margin="0,0,0,7"/>
-                                            <Rectangle Height="4" Width="64" Fill="#FFD8B4FE" Opacity="0.7" RadiusX="2" RadiusY="2" Margin="0,0,0,5"/>
-                                            <Rectangle Height="4" Width="74" Fill="#FFA898C0" RadiusX="2" RadiusY="2" Margin="0,0,0,7"/>
-                                            <Rectangle Height="12" Width="46" Fill="#FFA855F7" RadiusX="4" RadiusY="4" HorizontalAlignment="Left"/>
+                                            <Rectangle Height="6" Width="84" Fill="{fx:ThemePreviewBrush Violet, TextPrimary}" RadiusX="3" RadiusY="3" Margin="0,0,0,7"/>
+                                            <Rectangle Height="4" Width="64" Fill="{fx:ThemePreviewBrush Violet, AccentGlow}" Opacity="0.7" RadiusX="2" RadiusY="2" Margin="0,0,0,5"/>
+                                            <Rectangle Height="4" Width="74" Fill="{fx:ThemePreviewBrush Violet, TextMuted}" RadiusX="2" RadiusY="2" Margin="0,0,0,7"/>
+                                            <Rectangle Height="12" Width="46" Fill="{fx:ThemePreviewBrush Violet, Accent}" RadiusX="4" RadiusY="4" HorizontalAlignment="Left"/>
                                         </StackPanel>
                                     </Grid>
                                 </Border>
                                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,7,0,1">
-                                    <Ellipse Width="7" Height="7" Fill="#FFA855F7" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                    <Ellipse Width="7" Height="7" Fill="{fx:ThemePreviewBrush Violet, Accent}" Margin="0,0,6,0" VerticalAlignment="Center"/>
                                     <TextBlock Text="玄夜幻紫" FontSize="{StaticResource FontSize13_5}" FontWeight="SemiBold"/>
                                 </StackPanel>
                                 <TextBlock Text="Violet" FontSize="{StaticResource FontSize11}" Margin="0,2,0,2"
@@ -1292,23 +1292,23 @@
                                 Focusable="True" FocusVisualStyle="{StaticResource AppFocusVisual}"
                                 KeyDown="ThemeCard_KeyDown" AutomationProperties.Name="翡翠绿茵">
                             <StackPanel>
-                                <Border CornerRadius="10" Width="178" Height="96" Background="#FF0D261D"
-                                        BorderBrush="#4434D399" BorderThickness="1" Padding="8">
+                                <Border CornerRadius="10" Width="178" Height="96" Background="{fx:ThemePreviewBrush Emerald, WindowBg}"
+                                        BorderBrush="{fx:ThemePreviewBrush Emerald, AccentBorder}" BorderThickness="1" Padding="8">
                                     <Grid>
-                                        <Rectangle Width="32" Height="78" Fill="#FF103628" RadiusX="5" RadiusY="5"
+                                        <Rectangle Width="32" Height="78" Fill="{fx:ThemePreviewBrush Emerald, DialogBg}" RadiusX="5" RadiusY="5"
                                                    HorizontalAlignment="Left" VerticalAlignment="Top"/>
-                                        <Rectangle Width="22" Height="8" Fill="#FF10B981" RadiusX="4" RadiusY="4"
+                                        <Rectangle Width="22" Height="8" Fill="{fx:ThemePreviewBrush Emerald, Accent}" RadiusX="4" RadiusY="4"
                                                    HorizontalAlignment="Left" Margin="5,10,0,0" VerticalAlignment="Top"/>
                                         <StackPanel Margin="41,4,0,0">
-                                            <Rectangle Height="6" Width="84" Fill="#FFFFFFFF" RadiusX="3" RadiusY="3" Margin="0,0,0,7"/>
-                                            <Rectangle Height="4" Width="64" Fill="#FF6EE7B7" Opacity="0.7" RadiusX="2" RadiusY="2" Margin="0,0,0,5"/>
-                                            <Rectangle Height="4" Width="74" Fill="#FF88B0A0" RadiusX="2" RadiusY="2" Margin="0,0,0,7"/>
-                                            <Rectangle Height="12" Width="46" Fill="#FF10B981" RadiusX="4" RadiusY="4" HorizontalAlignment="Left"/>
+                                            <Rectangle Height="6" Width="84" Fill="{fx:ThemePreviewBrush Emerald, TextPrimary}" RadiusX="3" RadiusY="3" Margin="0,0,0,7"/>
+                                            <Rectangle Height="4" Width="64" Fill="{fx:ThemePreviewBrush Emerald, AccentGlow}" Opacity="0.7" RadiusX="2" RadiusY="2" Margin="0,0,0,5"/>
+                                            <Rectangle Height="4" Width="74" Fill="{fx:ThemePreviewBrush Emerald, TextMuted}" RadiusX="2" RadiusY="2" Margin="0,0,0,7"/>
+                                            <Rectangle Height="12" Width="46" Fill="{fx:ThemePreviewBrush Emerald, Accent}" RadiusX="4" RadiusY="4" HorizontalAlignment="Left"/>
                                         </StackPanel>
                                     </Grid>
                                 </Border>
                                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,7,0,1">
-                                    <Ellipse Width="7" Height="7" Fill="#FF10B981" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                    <Ellipse Width="7" Height="7" Fill="{fx:ThemePreviewBrush Emerald, Accent}" Margin="0,0,6,0" VerticalAlignment="Center"/>
                                     <TextBlock Text="翡翠绿茵" FontSize="{StaticResource FontSize13_5}" FontWeight="SemiBold"/>
                                 </StackPanel>
                                 <TextBlock Text="Emerald" FontSize="{StaticResource FontSize11}" Margin="0,2,0,2"
@@ -1324,23 +1324,23 @@
                                 Focusable="True" FocusVisualStyle="{StaticResource AppFocusVisual}"
                                 KeyDown="ThemeCard_KeyDown" AutomationProperties.Name="绯焰流火">
                             <StackPanel>
-                                <Border CornerRadius="10" Width="178" Height="96" Background="#FF2B0F18"
-                                        BorderBrush="#5CF43F5E" BorderThickness="1" Padding="8">
+                                <Border CornerRadius="10" Width="178" Height="96" Background="{fx:ThemePreviewBrush Crimson, WindowBg}"
+                                        BorderBrush="{fx:ThemePreviewBrush Crimson, AccentBorder}" BorderThickness="1" Padding="8">
                                     <Grid>
-                                        <Rectangle Width="32" Height="78" Fill="#FF3D1422" RadiusX="5" RadiusY="5"
+                                        <Rectangle Width="32" Height="78" Fill="{fx:ThemePreviewBrush Crimson, DialogBg}" RadiusX="5" RadiusY="5"
                                                    HorizontalAlignment="Left" VerticalAlignment="Top"/>
-                                        <Rectangle Width="22" Height="8" Fill="#FFE11D48" RadiusX="4" RadiusY="4"
+                                        <Rectangle Width="22" Height="8" Fill="{fx:ThemePreviewBrush Crimson, Accent}" RadiusX="4" RadiusY="4"
                                                    HorizontalAlignment="Left" Margin="5,10,0,0" VerticalAlignment="Top"/>
                                         <StackPanel Margin="41,4,0,0">
-                                            <Rectangle Height="6" Width="84" Fill="#FFFFFFFF" RadiusX="3" RadiusY="3" Margin="0,0,0,7"/>
-                                            <Rectangle Height="4" Width="64" Fill="#FFFB7185" Opacity="0.7" RadiusX="2" RadiusY="2" Margin="0,0,0,5"/>
-                                            <Rectangle Height="4" Width="74" Fill="#FFB88A98" RadiusX="2" RadiusY="2" Margin="0,0,0,7"/>
-                                            <Rectangle Height="12" Width="46" Fill="#FFE11D48" RadiusX="4" RadiusY="4" HorizontalAlignment="Left"/>
+                                            <Rectangle Height="6" Width="84" Fill="{fx:ThemePreviewBrush Crimson, TextPrimary}" RadiusX="3" RadiusY="3" Margin="0,0,0,7"/>
+                                            <Rectangle Height="4" Width="64" Fill="{fx:ThemePreviewBrush Crimson, AccentGlow}" Opacity="0.7" RadiusX="2" RadiusY="2" Margin="0,0,0,5"/>
+                                            <Rectangle Height="4" Width="74" Fill="{fx:ThemePreviewBrush Crimson, TextMuted}" RadiusX="2" RadiusY="2" Margin="0,0,0,7"/>
+                                            <Rectangle Height="12" Width="46" Fill="{fx:ThemePreviewBrush Crimson, Accent}" RadiusX="4" RadiusY="4" HorizontalAlignment="Left"/>
                                         </StackPanel>
                                     </Grid>
                                 </Border>
                                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,7,0,1">
-                                    <Ellipse Width="7" Height="7" Fill="#FFE11D48" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                    <Ellipse Width="7" Height="7" Fill="{fx:ThemePreviewBrush Crimson, Accent}" Margin="0,0,6,0" VerticalAlignment="Center"/>
                                     <TextBlock Text="绯焰流火" FontSize="{StaticResource FontSize13_5}" FontWeight="SemiBold"/>
                                 </StackPanel>
                                 <TextBlock Text="Crimson" FontSize="{StaticResource FontSize11}" Margin="0,2,0,2"
@@ -1355,23 +1355,23 @@
                                 Focusable="True" FocusVisualStyle="{StaticResource AppFocusVisual}"
                                 KeyDown="ThemeCard_KeyDown" AutomationProperties.Name="天蓝晴空">
                             <StackPanel>
-                                <Border CornerRadius="10" Width="178" Height="96" Background="#FF0A1A2A"
-                                        BorderBrush="#4838BDF8" BorderThickness="1" Padding="8">
+                                <Border CornerRadius="10" Width="178" Height="96" Background="{fx:ThemePreviewBrush Sky, WindowBg}"
+                                        BorderBrush="{fx:ThemePreviewBrush Sky, AccentBorder}" BorderThickness="1" Padding="8">
                                     <Grid>
-                                        <Rectangle Width="32" Height="78" Fill="#FF0E2233" RadiusX="5" RadiusY="5"
+                                        <Rectangle Width="32" Height="78" Fill="{fx:ThemePreviewBrush Sky, DialogBg}" RadiusX="5" RadiusY="5"
                                                    HorizontalAlignment="Left" VerticalAlignment="Top"/>
-                                        <Rectangle Width="22" Height="8" Fill="#FF38BDF8" RadiusX="4" RadiusY="4"
+                                        <Rectangle Width="22" Height="8" Fill="{fx:ThemePreviewBrush Sky, Accent}" RadiusX="4" RadiusY="4"
                                                    HorizontalAlignment="Left" Margin="5,10,0,0" VerticalAlignment="Top"/>
                                         <StackPanel Margin="41,4,0,0">
-                                            <Rectangle Height="6" Width="84" Fill="#FFFFFFFF" RadiusX="3" RadiusY="3" Margin="0,0,0,7"/>
-                                            <Rectangle Height="4" Width="64" Fill="#FFBAE6FD" Opacity="0.7" RadiusX="2" RadiusY="2" Margin="0,0,0,5"/>
-                                            <Rectangle Height="4" Width="74" Fill="#FF8FB8CC" RadiusX="2" RadiusY="2" Margin="0,0,0,7"/>
-                                            <Rectangle Height="12" Width="46" Fill="#FF38BDF8" RadiusX="4" RadiusY="4" HorizontalAlignment="Left"/>
+                                            <Rectangle Height="6" Width="84" Fill="{fx:ThemePreviewBrush Sky, TextPrimary}" RadiusX="3" RadiusY="3" Margin="0,0,0,7"/>
+                                            <Rectangle Height="4" Width="64" Fill="{fx:ThemePreviewBrush Sky, AccentGlow}" Opacity="0.7" RadiusX="2" RadiusY="2" Margin="0,0,0,5"/>
+                                            <Rectangle Height="4" Width="74" Fill="{fx:ThemePreviewBrush Sky, TextMuted}" RadiusX="2" RadiusY="2" Margin="0,0,0,7"/>
+                                            <Rectangle Height="12" Width="46" Fill="{fx:ThemePreviewBrush Sky, Accent}" RadiusX="4" RadiusY="4" HorizontalAlignment="Left"/>
                                         </StackPanel>
                                     </Grid>
                                 </Border>
                                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,7,0,1">
-                                    <Ellipse Width="7" Height="7" Fill="#FF38BDF8" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                    <Ellipse Width="7" Height="7" Fill="{fx:ThemePreviewBrush Sky, Accent}" Margin="0,0,6,0" VerticalAlignment="Center"/>
                                     <TextBlock Text="天蓝晴空" FontSize="{StaticResource FontSize13_5}" FontWeight="SemiBold"/>
                                 </StackPanel>
                                 <TextBlock Text="Sky" FontSize="{StaticResource FontSize11}" Margin="0,2,0,2"

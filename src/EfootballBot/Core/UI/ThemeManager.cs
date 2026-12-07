@@ -108,14 +108,6 @@ public static class ThemeManager
         try { DeferredApplyCompleted?.Invoke(normalized, worldNorm); } catch { /* 高亮重跑失败不影响切换 */ }
     }
 
-    /// <summary>窗口底色玻璃不透明度（与 ApplyWindowBackdrop 同一套算式，抽出来共用）。</summary>
-    private static byte ShellAlpha(string? world)
-    {
-        int a = IsGlassWorld(world) ? (_activeTheme == Obsidian ? 0x84 : 0x92) : 0xF2;
-        if (IsGlassWorld(world)) a = Math.Clamp(a + (_glassTint - 50) * 2 / 5, 0x60, 0xE6);
-        return (byte)a;
-    }
-
     /// <summary>把指定暗黑主题 + 外观世界的所有 Token 颜色写入 Application.Current.Resources。</summary>
     private static void ApplyThemeCore(string? themeName, string? world = null)
     {
@@ -242,17 +234,26 @@ public static class ThemeManager
             BlendByte(a.G, b.G, ratio),
             BlendByte(a.B, b.B, ratio));
 
+        bool glass = IsGlassWorld(_activeWorld);
         var glassBase = ParseColor(colors.GetValueOrDefault("GlassBg"), "GlassBg");
         if (glassBase == Colors.Transparent)
             glassBase = Color.FromRgb(0x1A, 0x1A, 0x22);
 
-        var clearTop = Color.FromArgb(0x2E, 0xFF, 0xFF, 0xFF);
-        var clearMid = Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF);
-        var clearLow = Color.FromArgb(0x08, 0xFF, 0xFF, 0xFF);
+        // The outer shell supplies most of the transparency. Keep actual cards backed
+        // even over a bright desktop, then increase their depth as the tint goes up.
+        var rim = ParseColor(colors.GetValueOrDefault("AccentGlow"), "AccentGlow");
+        Color CardStop(byte alpha, double highlight)
+        {
+            Color rgb = BlendColor(glassBase, rim, highlight);
+            return Color.FromArgb(alpha, rgb.R, rgb.G, rgb.B);
+        }
+        var clearTop = glass ? CardStop(0xBB, 0.10) : Color.FromArgb(0x2E, 0xFF, 0xFF, 0xFF);
+        var clearMid = glass ? CardStop(0xB5, 0.025) : Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF);
+        var clearLow = glass ? CardStop(0xB2, 0.00) : Color.FromArgb(0x08, 0xFF, 0xFF, 0xFF);
 
-        var tintTop = Color.FromArgb(0xC8, BlendByte(glassBase.R, 255, 0.20), BlendByte(glassBase.G, 255, 0.20), BlendByte(glassBase.B, 255, 0.20));
-        var tintMid = Color.FromArgb(0xBA, glassBase.R, glassBase.G, glassBase.B);
-        var tintLow = Color.FromArgb(0xCC, (byte)(glassBase.R * 0.85), (byte)(glassBase.G * 0.85), (byte)(glassBase.B * 0.85));
+        var tintTop = glass ? CardStop(0xE0, 0.09) : Color.FromArgb(0xC8, BlendByte(glassBase.R, 255, 0.20), BlendByte(glassBase.G, 255, 0.20), BlendByte(glassBase.B, 255, 0.20));
+        var tintMid = Color.FromArgb(glass ? (byte)0xDA : (byte)0xBA, glassBase.R, glassBase.G, glassBase.B);
+        var tintLow = Color.FromArgb(glass ? (byte)0xDC : (byte)0xCC, (byte)(glassBase.R * 0.85), (byte)(glassBase.G * 0.85), (byte)(glassBase.B * 0.85));
 
         app["GlassFill"] = MakeGradient(
             Pick("GlassFillTop"), Pick("GlassFillMid"), Pick("GlassFillBottom"),
@@ -365,7 +366,7 @@ public static class ThemeManager
 
     /// <summary>
     /// 窗口材质（Acrylic / Mica / Tabbed）。必须在 <see cref="ApplyTheme"/> 之后调用。
-    /// Glass 世界默认强制 Acrylic + 0x8C（近纯黑毛玻璃透出壁纸）；
+    /// Glass 世界默认使用 Acrylic，外壳 24%–50% 不透明（可透出窗后背景）；
     /// Fluent 世界使用 Mica + 0xF2（柔和云母）。
     /// </summary>
     public static bool ApplyWindowBackdrop(Window? window, string? preference, string? world = null)
@@ -386,35 +387,37 @@ public static class ThemeManager
         else if (!IsGlassWorld(world) && want == WindowBackdropType.Acrylic)
             want = WindowBackdropType.Mica;
 
-        byte shellAlpha = ShellAlpha(world);
+        byte shellAlpha = ThemePalette.ShellOpacity(_glassTint, world);
+
+        var baseColor = ParseColor(_activeColors?.GetValueOrDefault("WindowBg")
+            ?? ThemePalette.For(_activeTheme, world)["WindowBg"], "WindowBg");
+
+        void ApplyShell(byte alpha)
+        {
+            var brush = new SolidColorBrush(Color.FromArgb(alpha, baseColor.R, baseColor.G, baseColor.B));
+            brush.Freeze();
+            Application.Current.Resources["WindowBg"] = brush;
+            window.Background = brush;
+        }
 
         try
         {
-            if (want != WindowBackdropType.None && !WindowBackdrop.IsSupported(want))
-                want = WindowBackdropType.None;
-
-            if (want == WindowBackdropType.None)
+            if (want != WindowBackdropType.None && WindowBackdrop.IsSupported(want))
             {
-                WindowBackdrop.RemoveBackdrop(window);
-                if (Application.Current.Resources["WindowBg"] is Brush solid) window.Background = solid;
-                return false;
+                WindowBackdrop.ApplyBackdrop(window, want);
+                ApplyShell(shellAlpha);
+                return true;
             }
-
-            WindowBackdrop.ApplyBackdrop(window, want);
-
-            if (Application.Current.Resources["WindowBg"] is SolidColorBrush cur)
-            {
-                var glass = new SolidColorBrush(Color.FromArgb(shellAlpha, cur.Color.R, cur.Color.G, cur.Color.B));
-                glass.Freeze();
-                Application.Current.Resources["WindowBg"] = glass;
-                window.Background = glass;
-            }
-            return true;
+            WindowBackdrop.RemoveBackdrop(window);
         }
         catch
         {
-            return false;
+            // Acrylic may be unavailable even on a supported version. Keep the
+            // same opaque tint when the native material fails to apply.
         }
+
+        ApplyShell(0xFF);
+        return false;
     }
 
     /// <summary>获取某主题（可指定世界）下某个 Token 的颜色。</summary>

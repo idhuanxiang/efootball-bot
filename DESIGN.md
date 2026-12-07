@@ -55,7 +55,7 @@
 
 ```
 DWM 亚克力/云母          ← 系统层，窗外内容被模糊（WindowBackdropType="Acrylic"）
-  WindowBg               ← 根容器：Fluent 0xF2 不透明（云母薄透）/ Glass：Obsidian 0x84、其余主题 0x92（黑玻璃明显透出；见 §3.4）
+  WindowBg               ← 根容器：Fluent 0xF2 不透明（云母薄透）/ Glass：六套主题统一 24%–50%（默认 37%；见 §3.4）
     根 Grid = Transparent ← 不再叠第二层窗口底色，否则两层叠加会把透明度吃掉
       DitherNoiseBrush   ← 抖色噪点（仅 Glass）：打散 8bit 深色渐变的色带，不参与命中测试
     ContentBg            ← 内容层（保留 token；Win11 的做法是"外框玻璃 + 内容近实色"）
@@ -134,9 +134,9 @@ Glass 世界强制 Acrylic（Mica 只有"纸感"，做不出透过去的黑玻�
 - `ThemeManager.ApplyTheme(theme, world)` 负责一次下发全部：颜色 Brush+Color、`GlassFill` 与
   `PrimaryBtnFill`（运行时按三停重建）、`CardShadowEffect`（Fluent 换成零强度投影）、
   `DitherNoiseBrush`（Fluent 换成透明）。
-- 窗口不透明度在 `ShellAlpha`（`ApplyWindowBackdrop` 调用）里：
-  Fluent 0xF2；Glass 世界 Obsidian 0x84、其余 5 套主题 0x92（基值，另受玻璃浓度滑块 `_glassTint` 微调，
-  夹在 0x60~0xE6）。`ThemeManager.cs:473` 注释里写的 0x8C 是旧值，不要照抄。
+- `ApplyWindowBackdrop` 从 `ThemePalette.ShellOpacity` 取外壳不透明度：
+  Fluent 保持 0xF2；Glass 的 0/50/100 浓度分别约为 24%/37%/50%，卡片与文字区域单独压深。
+  关闭材质或系统不支持时，仍使用同主题的实色窗口底。
 - 想知道"当前是什么世界"：`ThemeManager.IsGlassWorld(world)`，别自己比字符串。
 
 
