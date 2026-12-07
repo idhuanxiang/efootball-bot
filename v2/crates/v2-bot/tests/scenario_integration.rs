@@ -189,10 +189,13 @@ fn my_league_full_match_two_rounds_then_stop_after_matches() {
     assert_eq!(s.step(&ml_fulltime(), &c), BotAction::Confirm);
     s.on_match_ended(&c);
     assert!(!s.should_stop());
-    // 第 2 场：回主页后同样链路；难度页第 2 次只走确认腿（盲改已做完）。
+    // 第 2 场：上一场盲调记录已复位，不能当成当前帧已选中的证据。
+    // 本场蓝勾确实在配置选项上（默认新手，第 0 行），直接走确认腿。
     assert_eq!(s.step(&ml_league_home(), &c), BotAction::DpadLeft);
     assert_eq!(pump(&mut s, &ml_league_home(), &c, 10), BotAction::Confirm);
-    assert_eq!(s.step(&ml_difficulty(), &c), BotAction::Confirm);
+    let mut checked = ml_difficulty();
+    checked.probes.checked_difficulty = Some(0);
+    assert_eq!(s.step(&checked, &c), BotAction::Confirm);
     assert_eq!(s.step(&ml_match_start(), &c), BotAction::Confirm);
     assert_eq!(s.step(&ml_inmatch(), &c), BotAction::Nothing);
     assert_eq!(s.step(&ml_fulltime(), &c), BotAction::Confirm);
@@ -809,12 +812,8 @@ fn weekly_handoff_switches_engine_to_league_and_league_finishes_match() {
             BotAction::Confirm,
             "槽位 {slot} 进卡"
         );
-        // 介绍页：引擎层 PopupBrain 先认出单枚「下一步」按钮，
-        // 回 WaitAfter(Confirm, 2000)，场景本轮不推进（动作等价）。
-        assert_eq!(
-            engine.tick(&wk_intro()),
-            BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000)
-        );
+        // 介绍页由周活动场景接管，不交给通用弹窗确认路径。
+        assert_eq!(engine.tick(&wk_intro()), BotAction::Confirm);
         assert_eq!(
             engine.tick(&wk_team_effort_home(true)),
             BotAction::Wait(600)
@@ -850,11 +849,8 @@ fn weekly_handoff_switches_engine_to_league_and_league_finishes_match() {
         tick_pump(&mut engine, &ml_difficulty(), 9),
         BotAction::Confirm
     );
-    // 开赛页：同款弹窗脑拦截，动作等价于场景的 Confirm。
-    assert_eq!(
-        engine.tick(&ml_match_start()),
-        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000)
-    );
+    // 开赛页由联赛场景接管；通用弹窗不得抢走这一拍。
+    assert_eq!(engine.tick(&ml_match_start()), BotAction::Confirm);
     // 比赛中：引擎会话跟踪确认开赛。
     let _ = engine.tick(&ml_inmatch());
     assert!(engine.match_active());
