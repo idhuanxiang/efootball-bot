@@ -1,3 +1,4 @@
+using EfootballBot.Core.Bot.Match;
 using EfootballBot.Core.Bot.Scenarios.MyLeague;
 using EfootballBot.Core.Bot.Scenarios.Weekly;
 using EfootballBot.Core.Capture;
@@ -22,6 +23,19 @@ public class WeeklyBrainTests
         => new(cls, 0, score, cx - 0.1, cy - 0.05, 0.2, 0.1);
 
     private static OcrResult Ocr(params OcrWord[] words) => new(words, 1280, 720);
+
+    [Fact]
+    public void NavigationStreak_OnlyMatchHubIgnoresRotatingBanner()
+    {
+        var first = Ocr(W("比赛", 0.15, 0.1), W("活动", 0.48, 0.75), W("Ranking Event", 0.2, 0.35));
+        var next = Ocr(W("比赛", 0.15, 0.1), W("活动", 0.48, 0.75), W("Top Ranked Users", 0.2, 0.35));
+        Assert.Equal(
+            WeeklyEventScenario.NavigationStreakSignature(MatchScreen.MatchHub, first),
+            WeeklyEventScenario.NavigationStreakSignature(MatchScreen.MatchHub, next));
+        Assert.NotEqual(
+            WeeklyEventScenario.NavigationStreakSignature(MatchScreen.HasConfirm, first),
+            WeeklyEventScenario.NavigationStreakSignature(MatchScreen.HasConfirm, next));
+    }
 
     // ---------------- 界面分类 ----------------
 

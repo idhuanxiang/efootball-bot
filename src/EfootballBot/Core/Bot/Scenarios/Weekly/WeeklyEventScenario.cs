@@ -91,6 +91,7 @@ public sealed partial class WeeklyEventScenario : IScenario
     /// <summary>比赛页选活动板块：当前尝试的磁贴格（0=最左锦标赛，1=活动，…每轮起点经饱和
     /// 左移归一，按 A 后屏幕级验证，不对则 B 退回试下一格）。</summary>
     private int _hubStep;
+    private int _hubFocusMoves;
     /// <summary>比赛页整轮扫描（4 格）失败后 B 退主菜单重进的次数。</summary>
     private int _hubRound;
     /// <summary>当前挂机的活动槽位（0 起，按可见卡位计；活动名可变，槽位序号才是稳定标识）。</summary>
@@ -246,7 +247,8 @@ public sealed partial class WeeklyEventScenario : IScenario
         string screenName = wk != WkScreen.None ? $"周活动.{wk}" : MatchScreenNames.Describe(ml);
         // 同名界面但内容变了（结算多页链/活动卡片翻页）也要重置：旧实现只比界面名，
         // 多页结算全叫「确认/下一步页」，streak 会一直累加到 B 逃生阈值，把进度按回去。
-        string visual = VisualSignature(obs.Ocr);
+        string visual = NavigationStreakSignature(ml, obs.Ocr);
+        if (ml != MatchScreen.MatchHub) _hubFocusMoves = 0;
         if (screenName == _lastScreenName && visual == _lastStreakVisual) _streak++;
         else { _streak = 0; _lastScreenName = screenName; _lastStreakVisual = visual; }
         // 同一界面连续两轮才记（与我的联赛同规则）：比赛中 InMatch/HasConfirm 一秒一翻时
@@ -280,6 +282,9 @@ public sealed partial class WeeklyEventScenario : IScenario
 
     /// <summary>OCR 内容签名（词 + 归一化坐标）：判断「这一屏到底变没变」。
     /// 不扫像素——4K 帧的像素哈希每轮要扫 3.7MB，而 OCR 词只有几十个，足够区分结算各页/卡片翻页。</summary>
+    internal static string NavigationStreakSignature(MatchScreen screen, OcrResult ocr)
+        => screen == MatchScreen.MatchHub ? "" : VisualSignature(ocr);
+
     private static string VisualSignature(OcrResult ocr)
     {
         if (ocr.Words.Count == 0) return "";
@@ -569,12 +574,19 @@ public sealed partial class WeeklyEventScenario : IScenario
                         }
                         if (HubTileLocator.PlanOneShotMove(obs.Ocr, obs.Frame, "活动") is { } move)
                         {
-                            if (move.Delta > 0) await _engine.Pad.DpadRepeat(PadDir.Right, move.Delta);
-                            else if (move.Delta < 0) await _engine.Pad.DpadRepeat(PadDir.Left, -move.Delta);
-                            await _engine.Pad.Confirm();
-                            _log($"[周活动] 比赛页：一次定位「{move.FocusedTitle}」→「活动」（{(move.Delta >= 0 ? "右" : "左")}×{Math.Abs(move.Delta)} → A） {move.Diag}", LogLevel.Info);
-                            _hubStep = 1;
-                            return 2800;
+                            if (move.TargetVisible && move.Delta == 0)
+                            {
+                                await _engine.Pad.Confirm();
+                                _log($"[周活动] 比赛页：已确认焦点在「活动」磁贴 → A {move.Diag}", LogLevel.Info);
+                                _hubStep = 1;
+                                return 2800;
+                            }
+                            if (move.Delta != 0 && _hubFocusMoves < 4)
+                            {
+                                _hubFocusMoves++;
+                                await _engine.Pad.DpadRepeat(move.Delta > 0 ? PadDir.Right : PadDir.Left, 1);
+                                return 350; // 移动后重新取帧确认焦点，避免在旧位置按 A。
+                            }
                         }
                         int? activityTile = WeeklyBrain.FindActivityTileOffset(obs.Ocr);
                         if (activityTile is int offset)
