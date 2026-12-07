@@ -541,6 +541,7 @@ impl MyLeagueScenario {
         self.item_row = 0;
         self.skip_blocked_this_match = false;
         self.in_match_since = None;
+        self.difficulty_blind_applied = None;
         if cfg.my_league.auto_swap_max_level {
             self.matches_since_swap += 1;
             if self.matches_since_swap >= cfg.my_league.auto_swap_every_matches.max(1) {
@@ -593,6 +594,7 @@ impl MyLeagueScenario {
         self.skip_blocked_this_match = false;
         self.skip_countdown_logged = false;
         self.in_match_since = None;
+        self.difficulty_blind_applied = None;
         self.last_screen = MenuScreen::Unknown;
         self.streak = 0;
         self.entered_from_hub = false;
@@ -753,12 +755,11 @@ impl MyLeagueScenario {
                     return None;
                 }
                 if obs.contains_joined("使用的物品") {
-                    // G17：C# `EvaluatePanelAsync` 先 `RsFlick(Left)` 收回面板再读数。
-                    if !self.panel_flick_done {
-                        self.panel_flick_done = true;
+                    let res = self.evaluate_panel(obs, &targets);
+                    if self.purchase_satisfied {
                         return Some(BotAction::RsFlickLeft);
                     }
-                    return self.evaluate_panel(obs, &targets);
+                    return res;
                 }
                 self.panel_flick_done = false;
                 // G17：面板是「挑战」时 `RsFlick(Right)` 切换面板（C# 两次）；
@@ -795,7 +796,9 @@ impl MyLeagueScenario {
                     return None;
                 }
                 self.nav_attempts += 1;
-                // 盲归位序列（全确定边）：前往比赛 → 下×2 → 右 → 上×2 → A。
+                // 盲归位序列：先回左上「前往比赛」（左×4+上×6），再 下×2 → 右 → 上×2 → A。
+                self.seq.push_n(BotAction::DpadLeft, 4);
+                self.seq.push_n(BotAction::DpadUp, 6);
                 self.seq.push_n(BotAction::DpadDown, 2);
                 self.seq.push(BotAction::DpadRight);
                 self.seq.push_n(BotAction::DpadUp, 2);
@@ -803,7 +806,7 @@ impl MyLeagueScenario {
                 self.seq.next()
             }
             PurchasePhase::GoingItems => {
-                if screen == MenuScreen::ItemList && obs.contains_joined("我的联赛物品") {
+                if screen == MenuScreen::ItemList {
                     self.phase = PurchasePhase::Buying;
                     self.nav_attempts = 0;
                     self.item_row = 0;
@@ -839,7 +842,9 @@ impl MyLeagueScenario {
             PurchasePhase::Buying => {
                 // 「积分不足」弹窗：本场关弹窗回主页后跳过核验直接开赛，
                 // 不再反复进店空转。
-                if screen == MenuScreen::PurchaseDialog && obs.contains_joined("积分不足") {
+                if matches!(screen, MenuScreen::PurchaseDialog | MenuScreen::HasConfirm)
+                    && (obs.contains_joined("积分不足") || obs.contains_joined("insufficient"))
+                {
                     self.insufficient_points = true;
                     self.phase = PurchasePhase::Idle;
                     self.pending_target = None;
@@ -861,14 +866,27 @@ impl MyLeagueScenario {
                     self.phase = PurchasePhase::Returning;
                     return Some(BotAction::Back);
                 };
-                // OCR「使用中」预检：该类已在用 → 跳过购买。
-                if obs.contains_joined("使用中")
-                    && match target.kind {
-                        MlItemKind::ExpBoost => obs.contains_joined("经验值"),
-                        MlItemKind::CoachBoost => obs.contains_joined("教练"),
-                        MlItemKind::ConditionBoost => obs.contains_joined("状态"),
-                    }
-                {
+                // OCR「使用中」同行预检：该类同档已在用 → 跳过购买。
+                let in_use_same_line = obs.words.iter().any(|uw| {
+                    word_contains(uw, "使用中")
+                        && obs.words.iter().any(|kw| {
+                            (cy(kw) - cy(uw)).abs() < 0.04
+                                && match target.kind {
+                                    MlItemKind::ExpBoost => {
+                                        word_contains(kw, "经验值")
+                                            && (target.level.is_empty()
+                                                || obs.words.iter().any(|tw| {
+                                                    (cy(tw) - cy(uw)).abs() < 0.04
+                                                        && norm(&tw.text)
+                                                            .eq_ignore_ascii_case(&target.level)
+                                                }))
+                                    }
+                                    MlItemKind::CoachBoost => word_contains(kw, "教练"),
+                                    MlItemKind::ConditionBoost => word_contains(kw, "状态"),
+                                }
+                        })
+                });
+                if in_use_same_line {
                     self.bought.insert(target);
                     return Some(BotAction::Wait(300));
                 }
@@ -912,10 +930,15 @@ impl MyLeagueScenario {
     fn handle_difficulty(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
         let wanted = cfg.my_league.difficulty.clone();
         let options = detect_difficulty_options(obs);
-        // 蓝勾读不出（无像素探针）：恒按「未检出」走盲改选。
-        if !respect_game_difficulty(self.next_match_is_key, obs) {
+        let checked_diff = obs
+            .probes
+            .checked_difficulty
+            .and_then(|idx| DIFFICULTIES.get(idx as usize).copied());
+        let already_wanted = checked_diff == Some(wanted.as_str());
+        if !already_wanted && !respect_game_difficulty(self.next_match_is_key, obs) {
             let canonical = DIFFICULTIES.iter().position(|d| *d == wanted);
-            let blind_done = self.difficulty_blind_applied.as_deref() == Some(wanted.as_str());
+            let blind_done = checked_diff.is_none()
+                && self.difficulty_blind_applied.as_deref() == Some(wanted.as_str());
             let plan = canonical.and_then(|idx| {
                 if options.is_empty() || options.contains(&wanted) {
                     if blind_done {
@@ -1521,7 +1544,7 @@ impl Scenario for MyLeagueScenario {
             screen == MenuScreen::MainMenu,
             own_page,
             other_module,
-            screen == MenuScreen::MatchHub,
+            crate::hub_tiles::is_real_match_hub(obs, screen == MenuScreen::MatchHub),
             // 强证据命中时不吃「共用流程放行」：否则周活动页被判 HasConfirm 就
             // 直接按 A，永远轮不到 B 退回。
             shared_flow && !other_strong,

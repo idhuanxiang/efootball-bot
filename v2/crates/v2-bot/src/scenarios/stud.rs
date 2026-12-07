@@ -219,7 +219,7 @@ pub fn is_skill_result(obs: &Observation) -> bool {
         && !obs.contains_joined("付款确认")
 }
 
-/// 排序箭头方向（C# `IsSortArrowUp` 的 YOLO 分支）：
+/// 排序箭头方向（C# `IsSortArrowUp`：YOLO 优先，未检出回退像素探针）。
 /// `Some(true)` = 朝上（升序），`Some(false)` = 朝下，`None` = 读不出。
 #[must_use]
 pub fn sort_arrow_up(obs: &Observation) -> Option<bool> {
@@ -230,15 +230,14 @@ pub fn sort_arrow_up(obs: &Observation) -> Option<bool> {
     } else if down {
         Some(false)
     } else {
-        None
+        obs.probes.swap.sort_arrow_up
     }
 }
 
-/// 技巧训练页是否有空槽（蓝色加号，C# `HasEmptySkillSlot` 的 YOLO 分支：
-/// 类别 6 `skill_slot_empty` 检出即有空槽；像素计数分支未移植）。
+/// 技巧训练页是否有空槽（蓝色加号，C# `HasEmptySkillSlot`：YOLO 优先，未检出回退 5 格像素探针）。
 #[must_use]
 pub fn has_empty_skill_slot(obs: &Observation) -> bool {
-    obs.detects.iter().any(|d| d.c == 6 && d.s >= 0.45)
+    obs.detects.iter().any(|d| d.c == 6 && d.s >= 0.45) || obs.probes.stud_empty_skill_slot
 }
 
 /// 读训练结果大字技巧名（C# `ReadSkillResultName` 的词级近似：
@@ -574,10 +573,19 @@ impl StudScenario {
     }
 
     /// 主菜单磁贴进入（C# `EnterMainMenuTileAsync`）：
-    /// 下×4 → 左×6 归位 → 右×槽位 → A（槽位 OCR 定位，读不出回退默认）。
+    /// 下×4 → 左×6 归位 → 右×槽位 → A（底栏磁贴 OCR 定位，读不出回退默认）。
     fn enter_main_menu_tile(&mut self, obs: &Observation, target: &str, fallback: usize) {
-        let tiles = ["比赛", "我的球队", "合约", "商店", "学院"];
-        let offset = find_tile_offset(obs, target, &tiles).unwrap_or(fallback);
+        let tiles = ["比赛", "我的球队", "合约", "任务", "每日小游戏"];
+        let bottom_obs = Observation {
+            words: obs
+                .words
+                .iter()
+                .filter(|w| cy(w) > 0.60)
+                .cloned()
+                .collect(),
+            ..obs.clone()
+        };
+        let offset = find_tile_offset(&bottom_obs, target, &tiles).unwrap_or(fallback);
         self.seq.push_n(BotAction::DpadDown, 4);
         self.seq.push_n(BotAction::DpadLeft, 6);
         if offset > 0 {
@@ -1068,9 +1076,12 @@ impl StudScenario {
                     self.seq.push_n(BotAction::DpadUp, 9);
                     return self.seq.next().unwrap_or(BotAction::Nothing);
                 }
-                // 选中行读取需白底亮度探针（未移植）：归顶后逐行下移，
-                // 帧里出现「未完成培育」即按 A（固定步数假设，需实机验证）。
-                if obs.contains_joined("未完成培育") {
+                let selected = if obs.probes.has_pixels {
+                    obs.probes.stud_training_uncompleted_selected
+                } else {
+                    obs.contains_joined("未完成培育")
+                };
+                if selected {
                     self.phase = Phase::TrainTrainingConfirm;
                     return BotAction::Confirm;
                 }

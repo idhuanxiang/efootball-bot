@@ -166,6 +166,8 @@ pub struct PopupButton {
     pub center_x: f32,
     /// 中心 y（归一化）。
     pub center_y: f32,
+    /// 字宽（归一化，供青蓝/亮带探针使用）。
+    pub w: f32,
     /// 字高（归一化）。
     pub h: f32,
     /// 按钮带亮度中位数（C# `BandLuma`，聚焦白底 230~255、未聚焦深色 <120；
@@ -207,6 +209,8 @@ pub struct PopupBrain {
     multi_streak: u32,
     /// 当前多按钮弹窗是否已试过一次上移+A（每枚弹窗只试一次）。
     multi_tried_up: bool,
+    /// 高光挪格确认连续未关闭弹窗的次数（C# `ConfirmRepositionRounds = 2` 后改直接 A）。
+    reposition_attempts: u32,
 }
 
 /// 待确认的种类：下一轮同一弹窗仍在就按 A，否则丢弃。
@@ -248,7 +252,8 @@ impl PopupBrain {
     #[must_use]
     pub fn find_buttons(obs: &Observation) -> Vec<PopupButton> {
         let mut map: Vec<PopupButton> = Vec::new();
-        for w in &obs.words {
+        let merged = obs.merged_words();
+        for w in obs.words.iter().chain(merged.iter()) {
             let (cx, cy) = center(w);
             if !(MIN_BUTTON_Y..=MAX_BUTTON_Y).contains(&cy) {
                 continue;
@@ -273,6 +278,7 @@ impl PopupBrain {
                 is_confirm,
                 center_x: cx,
                 center_y: cy,
+                w: w.w,
                 h: w.h,
                 luma: -1,
                 accent: 0.0,
@@ -303,14 +309,11 @@ impl PopupBrain {
     ) -> Vec<PopupButton> {
         let mut buttons = Self::find_buttons(obs);
         for b in &mut buttons {
-            // 按钮词的原始包围盒未存进 PopupButton：按中心 + 字高重建
-            // 近似词框（宽取 0.10）供亮带/青蓝探针用；亮带左右各留 5% 余量，
-            // 近似误差不影响 120/40 的聚焦阈值判定。
             let word = crate::Word {
                 text: b.label.clone(),
-                x: b.center_x - 0.05,
+                x: b.center_x - b.w.max(0.02) / 2.0,
                 y: b.center_y - b.h / 2.0,
-                w: 0.10,
+                w: b.w.max(0.02),
                 h: b.h,
                 score: 0.0,
             };
@@ -344,7 +347,9 @@ impl PopupBrain {
             }
         }
         let best = best?;
-        if best.luma >= FOCUSED_BUTTON_LUMA && best.luma - second >= FOCUSED_GAP {
+        if (best.luma >= FOCUSED_BUTTON_LUMA && second < FOCUSED_BUTTON_LUMA)
+            || (best.luma - second >= FOCUSED_GAP)
+        {
             Some(best)
         } else {
             None
@@ -403,7 +408,8 @@ impl PopupBrain {
         if !obs.contains_joined("取消") {
             return false;
         }
-        for w in &obs.words {
+        let merged = obs.merged_words();
+        for w in obs.words.iter().chain(merged.iter()) {
             if !in_dialog_band(w) {
                 continue;
             }
@@ -535,10 +541,14 @@ impl PopupBrain {
                     self.reset_multi();
                     return BotAction::Confirm.with_wait(2000);
                 }
-                // 聚焦在取消键上：向推进键挪一格再 A（按 y 相对位置定方向）。
+                // 聚焦在取消键上：向推进键挪一格再 A（连续 2 轮无效改直接 A 兜底）。
+                if self.reposition_attempts >= 2 {
+                    return BotAction::Confirm.with_wait(2000);
+                }
                 if let Some(target) = buttons.iter().find(|b| b.is_confirm) {
                     let dir_up = target.center_y < focused.center_y;
                     self.multi_tried_up = true;
+                    self.reposition_attempts += 1;
                     self.pending = Some(if dir_up {
                         Pending::MultiUp
                     } else {
@@ -592,6 +602,14 @@ impl PopupBrain {
             }
             self.pending = None;
         }
+        // C# `PopupBrain.cs:412-425`：有像素时若「重试」已青蓝高亮，直接按 A 不再挪格。
+        if obs
+            .popup_buttons
+            .iter()
+            .any(|b| b.label == "重试" && b.accent >= FOCUSED_ACCENT_SHARE)
+        {
+            return BotAction::Confirm;
+        }
         let retry = find_retry_word(obs);
         let cancel = find_cancel_word(obs);
         self.pending = Some(Pending::Reconnect);
@@ -612,6 +630,7 @@ impl PopupBrain {
         self.multi_sig.clear();
         self.multi_streak = 0;
         self.multi_tried_up = false;
+        self.reposition_attempts = 0;
     }
 }
 
@@ -620,7 +639,8 @@ impl PopupBrain {
 /// 返回 `(词, 中心 y)`；候选多枚取字高最大的一枚。
 fn find_title_word(obs: &Observation) -> Option<(crate::Word, f32)> {
     let mut best: Option<(crate::Word, f32, f32)> = None;
-    for w in &obs.words {
+    let merged = obs.merged_words();
+    for w in obs.words.iter().chain(merged.iter()) {
         if !in_dialog_band(w) {
             continue;
         }
@@ -654,7 +674,8 @@ fn find_cancel_word(obs: &Observation) -> Option<(crate::Word, f32)> {
 
 fn find_dialog_word(obs: &Observation, want: &str) -> Option<(crate::Word, f32)> {
     let mut best: Option<(crate::Word, f32, f32)> = None;
-    for w in &obs.words {
+    let merged = obs.merged_words();
+    for w in obs.words.iter().chain(merged.iter()) {
         if !in_dialog_band(w) {
             continue;
         }
@@ -673,7 +694,8 @@ fn find_dialog_word(obs: &Observation, want: &str) -> Option<(crate::Word, f32)>
 /// 命中即说明这一屏是场景层自己的弹窗，不是掉线弹窗。
 /// 掉线弹窗自己的词先被排除，不会自伤。
 fn looks_like_other_dialog(obs: &Observation) -> bool {
-    for w in &obs.words {
+    let merged = obs.merged_words();
+    for w in obs.words.iter().chain(merged.iter()) {
         if !in_dialog_band(w) {
             continue;
         }
@@ -809,6 +831,7 @@ mod tests {
                     is_confirm: true,
                     center_x: 0.49,
                     center_y: 0.52,
+                    w: 0.08,
                     h: 0.04,
                     luma: 100,
                     accent: 0.0,
@@ -818,6 +841,7 @@ mod tests {
                     is_confirm: false,
                     center_x: 0.49,
                     center_y: 0.62,
+                    w: 0.08,
                     h: 0.04,
                     luma: 100,
                     accent: 0.0,

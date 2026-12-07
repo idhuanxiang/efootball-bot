@@ -957,14 +957,24 @@ impl MatchBrain {
             }
             PageKind::PaymentConfirmDialog => BotAction::Confirm.with_wait(2600),
             PageKind::CampaignGridPage => self.decide_campaign_grid_page(streak),
-            PageKind::NotLoggedIn => self.start_sequence(
-                PageKind::NotLoggedIn,
-                &[
-                    BotAction::DpadDown,
-                    BotAction::DpadRight,
-                    BotAction::Confirm.with_wait(if streak >= STUCK_STREAK { 5000 } else { 3500 }),
-                ],
-            ),
+            PageKind::NotLoggedIn => {
+                let wait_ms = if streak >= STUCK_STREAK { 5000 } else { 3500 };
+                match probes.not_logged_in_focus {
+                    crate::probes::LoginButtonFocus::Login => BotAction::Confirm.with_wait(wait_ms),
+                    crate::probes::LoginButtonFocus::ExitGame => self.start_sequence(
+                        PageKind::NotLoggedIn,
+                        &[BotAction::DpadUp, BotAction::Confirm.with_wait(wait_ms)],
+                    ),
+                    crate::probes::LoginButtonFocus::None => self.start_sequence(
+                        PageKind::NotLoggedIn,
+                        &[
+                            BotAction::DpadDown,
+                            BotAction::DpadRight,
+                            BotAction::Confirm.with_wait(wait_ms),
+                        ],
+                    ),
+                }
+            }
             PageKind::AnnouncementPage => {
                 BotAction::Back.with_wait(if streak >= STUCK_STREAK { 5000 } else { 2600 })
             }
@@ -1054,10 +1064,6 @@ impl MatchBrain {
         if in_match && has_live_match_hud(obs) {
             return BotAction::IdleTap;
         }
-        // 多按钮弹窗优先交给 PopupBrain；若 PopupBrain 未接管且连续停滞超 2 轮，回退挪格/确认避免死锁。
-        if popup_button_count(obs, self.min_score) >= 2 && streak < CONFIRM_REPOSITION_ROUNDS {
-            return BotAction::Nothing;
-        }
         // 别的模块页被误判成「确认弹窗」：周活动卡片页/锦标赛页底栏印「继续」，
         // YOLO 又把卡角绿勾检成确认键，于是判 HasConfirm。这些页面没有任何
         // 取消/关闭/确定/下一步 的弹窗语法，盲按 A 永远离不开（用户实机
@@ -1076,6 +1082,7 @@ impl MatchBrain {
         if in_match
             && streak < CONFIRM_ESCAPE_STREAK
             && !has_cancel_words(obs)
+            && !contains(obs, "返回")
             && (contains(obs, "今天的进球")
                 || contains(obs, "比赛回放")
                 || is_replay_cutscene(obs)
@@ -1083,10 +1090,10 @@ impl MatchBrain {
         {
             return BotAction::Confirm.with_wait(600);
         }
-        // 弹窗久按无效，B 逃生。P1-1：赛后结算链上禁用——B 只退回上一页，
+        // 弹窗久按无效，B 逃生。P1-1：赛后结算链上且当前帧确为结算页时禁用——B 只退回上一页，
         // 下一轮 A 又点回结算页，无限循环（C# `settlementChain` 同款；
         // 真卡死由场景层的画面静止看门狗报警，只报警不换招）。
-        if !self.in_settlement_chain
+        if !(self.in_settlement_chain && is_settlement_evidence(obs))
             && streak >= CONFIRM_ESCAPE_STREAK
             && (streak - CONFIRM_ESCAPE_STREAK).is_multiple_of(5)
         {
@@ -1697,7 +1704,7 @@ fn has_scoreboard_inner(obs: &Observation, allow_glued_clock: bool) -> bool {
 }
 
 /// 难度选择页特征（标题行或 ≥2 难度名列表）。
-fn is_difficulty_choice(obs: &Observation) -> bool {
+pub(crate) fn is_difficulty_choice(obs: &Observation) -> bool {
     text_lines(obs)
         .iter()
         .any(|l| strip_spaces(&l.text).contains("选择赛事等级"))
@@ -1705,7 +1712,7 @@ fn is_difficulty_choice(obs: &Observation) -> bool {
 }
 
 /// 游戏启动设定窗（画面模式 / 分辨率）。
-fn is_game_settings_dialog(obs: &Observation) -> bool {
+pub(crate) fn is_game_settings_dialog(obs: &Observation) -> bool {
     contains(obs, "画面模式") || contains(obs, "分辨率")
 }
 

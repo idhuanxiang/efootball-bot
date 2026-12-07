@@ -223,10 +223,9 @@ fn my_league_league_home_goes_to_match_after_item_check() {
     let mut c = cfg();
     c.my_league.buy_exp_boost = true;
     c.my_league.exp_boost_level = "4x".to_string();
-    // G17：面板显示 4x 已满足——首拍 `RsFlick(Left)` 收回面板（C# `EvaluatePanelAsync`），
-    // 次拍 Wait(300) 复核，再进前往比赛盲归位（左×4 首键）。
+    // G17：面板显示 4x 已满足——先核验满足后 `RsFlick(Left)` 收回面板，
+    // 下一拍直接进前往比赛盲归位（左×4 首键）。
     assert_eq!(s.step(&ml_league_home(), &c), BotAction::RsFlickLeft);
-    assert_eq!(s.step(&ml_league_home(), &c), BotAction::Wait(300));
     assert_eq!(s.step(&ml_league_home(), &c), BotAction::DpadLeft);
 }
 
@@ -417,19 +416,15 @@ fn my_league_missing_boost_goes_to_points_shop() {
     let mut c = cfg();
     c.my_league.buy_exp_boost = true;
     c.my_league.exp_boost_level = "4x".to_string();
-    // G17：面板只有 2x：核验不通过——首拍 `RsFlick(Left)` 收回面板，
-    // 次拍 Wait(1200)，再去兑换积分（导航首键 DpadDown）。
-    assert_eq!(
-        s.step(&ml_league_home_missing_boost(), &c),
-        BotAction::RsFlickLeft
-    );
+    // G17：面板只有 2x：先核验不通过直接进 `GoingPoints`（Wait(1200)），
+    // 下一拍先归位左上前往比赛（首键 DpadLeft）。
     assert_eq!(
         s.step(&ml_league_home_missing_boost(), &c),
         BotAction::Wait(1200)
     );
     assert_eq!(
         s.step(&ml_league_home_missing_boost(), &c),
-        BotAction::DpadDown
+        BotAction::DpadLeft
     );
 }
 

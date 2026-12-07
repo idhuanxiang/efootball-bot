@@ -124,6 +124,48 @@ pub struct ScreenProbes {
     pub weekly_card_green_checks: [bool; 4],
     /// 周活动主页右栏主要奖励绿勾（C# `WeeklyBrain.IsMainRewardDone` 像素备份）。
     pub weekly_main_reward_green_check: bool,
+    /// 未登录页焦点按钮（C# `MatchBrain.DetectNotLoggedInFocus`）。
+    pub not_logged_in_focus: LoginButtonFocus,
+    /// 挑战清单左右卡位灰锁探针（C# `WeeklyBrain.DetectChallengeLock`）。
+    pub weekly_challenge_locks: [bool; 2],
+    /// 挑战清单左右卡位绿勾探针（C# `WeeklyBrain.DetectChallengeCheck`）。
+    pub weekly_challenge_checks: [bool; 2],
+    /// 周活动介绍页「进入 / 详情」按钮聚焦（C# `WeeklyBrain.DetectFocusedIntroButton`）。
+    pub weekly_intro_focus: WeeklyIntroFocus,
+    /// 阵容挑战底栏「Y 比赛计划」红色叹号徽章（C# `WeeklyBrain.DetectPlanBadge`）。
+    pub weekly_plan_badge: bool,
+    /// 比赛计划编辑页左列侧边栏聚焦项（0=球队, 1=替补球员, 2=后备球员, 3=自动配置球员）。
+    pub weekly_sidebar_focus: Option<u8>,
+    /// 我的联赛难度页当前勾选的难度下标（0..6 对应 `DIFFICULTIES`）。
+    pub checked_difficulty: Option<u8>,
+    /// 种马技巧训练页是否有空附加技巧槽（5 格蓝 `+` 像素兜底）。
+    pub stud_empty_skill_slot: bool,
+    /// 种马培育筛选页是否已高亮选中「未完成培育」行。
+    pub stud_training_uncompleted_selected: bool,
+}
+
+/// 未登录页焦点按钮（C# `LoginButtonFocus`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LoginButtonFocus {
+    /// 读不出或无像素输入。
+    #[default]
+    None,
+    /// 焦点在「登录」。
+    Login,
+    /// 焦点在「退出游戏」。
+    ExitGame,
+}
+
+/// 周活动介绍页聚焦按钮（C# `WkIntroFocus`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WeeklyIntroFocus {
+    /// 读不出或无像素输入。
+    #[default]
+    Unknown,
+    /// 焦点在「进入」。
+    Enter,
+    /// 焦点在「详情」。
+    Detail,
 }
 
 /// 弹窗按钮的像素探针（`PopupBrain.PopupButton` 的 luma/accent 部分）。
@@ -524,6 +566,15 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         swap: compute_swap_probes(frame, words),
         weekly_card_green_checks: weekly_card_green_checks(frame),
         weekly_main_reward_green_check: weekly_main_reward_green_check(frame),
+        not_logged_in_focus: detect_not_logged_in_focus(frame),
+        weekly_challenge_locks: weekly_challenge_locks(frame),
+        weekly_challenge_checks: weekly_challenge_checks(frame),
+        weekly_intro_focus: detect_weekly_intro_focus(frame, words),
+        weekly_plan_badge: detect_weekly_plan_badge(frame, words),
+        weekly_sidebar_focus: detect_weekly_sidebar_focus(frame, words),
+        checked_difficulty: detect_checked_difficulty(frame, words),
+        stud_empty_skill_slot: stud_has_empty_skill_slot_pixels(frame),
+        stud_training_uncompleted_selected: stud_is_uncompleted_training_selected(frame, words),
     }
 }
 
@@ -557,6 +608,296 @@ pub fn weekly_main_reward_green_check(frame: &Frame) -> bool {
         frame.w,
         frame.h,
     ) >= 50
+}
+
+/// 区域内灰色像素计数（2px 步进采样，C# `RegionProbe.CountGray`）。
+#[must_use]
+pub fn count_gray(frame: &Frame, x0: f64, x1: f64, y0: f64, y1: f64) -> usize {
+    let Some(v) = BgraView::from_frame(frame) else {
+        return 0;
+    };
+    let (xa, xb, ya, yb) = v.rect(x0, x1, y0, y1);
+    let mut count = 0usize;
+    let mut y = ya;
+    while y < yb {
+        let mut x = xa;
+        while x < xb {
+            let (b, g, r) = v.px(x, y);
+            let lum = (i32::from(b) + i32::from(g) + i32::from(r)) / 3;
+            let mx = b.max(g).max(r);
+            let mn = b.min(g).min(r);
+            if mx - mn < 30 && (90..=220).contains(&lum) {
+                count += 1;
+            }
+            x += 2;
+        }
+        y += 2;
+    }
+    count
+}
+
+/// 未登录页焦点按钮探测（C# `MatchBrain.DetectNotLoggedInFocus`）。
+#[must_use]
+pub fn detect_not_logged_in_focus(frame: &Frame) -> LoginButtonFocus {
+    let Some(v) = BgraView::from_frame(frame) else {
+        return LoginButtonFocus::None;
+    };
+    let (xa, xb, ya, yb) = v.rect(0.52, 0.77, 0.47, 0.70);
+    let span = (xb.saturating_sub(xa)).max(1);
+    let mut best_start = 0usize;
+    let mut best_len = 0usize;
+    let mut run_start: Option<usize> = None;
+    for y in ya..yb {
+        let mut sum = 0i64;
+        for x in xa..xb {
+            let (b, g, r) = v.px(x, y);
+            sum += i64::from(luma601(b, g, r));
+        }
+        if sum / span as i64 >= 140 {
+            let s = *run_start.get_or_insert(y);
+            let len = y - s + 1;
+            if len > best_len {
+                best_len = len;
+                best_start = s;
+            }
+        } else {
+            run_start = None;
+        }
+    }
+    if best_len < yb.saturating_sub(ya) / 10 {
+        return LoginButtonFocus::None;
+    }
+    let center_y = (best_start as f64 + best_len as f64 / 2.0) / v.h as f64;
+    if center_y < 0.58 {
+        LoginButtonFocus::Login
+    } else {
+        LoginButtonFocus::ExitGame
+    }
+}
+
+const CHALLENGE_SLOT_RIGHTS: [f64; 2] = [0.352, 0.645];
+
+/// 挑战清单左右卡位右下角灰锁图标（C# `WeeklyBrain.DetectChallengeLock`）。
+#[must_use]
+pub fn weekly_challenge_locks(frame: &Frame) -> [bool; 2] {
+    let mut out = [false; 2];
+    for (slot, right) in CHALLENGE_SLOT_RIGHTS.iter().enumerate() {
+        out[slot] = to_reference(
+            count_gray(frame, right - 0.055, right - 0.005, 0.760, 0.850),
+            frame.w,
+            frame.h,
+        ) >= 25;
+    }
+    out
+}
+
+/// 挑战清单左右卡位右上角绿勾（C# `WeeklyBrain.DetectChallengeCheck`）。
+#[must_use]
+pub fn weekly_challenge_checks(frame: &Frame) -> [bool; 2] {
+    let mut out = [false; 2];
+    for (slot, right) in CHALLENGE_SLOT_RIGHTS.iter().enumerate() {
+        out[slot] = to_reference(
+            count_green(frame, right - 0.080, right - 0.005, 0.160, 0.280),
+            frame.w,
+            frame.h,
+        ) >= 40;
+    }
+    out
+}
+
+/// 周活动介绍页「进入 / 详情」按钮聚焦（C# `WeeklyBrain.DetectFocusedIntroButton`）。
+#[must_use]
+pub fn detect_weekly_intro_focus(frame: &Frame, words: &[Word]) -> WeeklyIntroFocus {
+    let find_btn = |kw: &str| -> Option<&Word> {
+        words
+            .iter()
+            .filter(|w| {
+                let cx = f64::from(w.x + w.w / 2.0);
+                let cy = f64::from(w.y + w.h / 2.0);
+                cy > 0.55 && cx < 0.55 && crate::ocr_norm::normalize_text(&w.text).contains(kw)
+            })
+            .max_by(|a, b| a.h.total_cmp(&b.h))
+    };
+    let (Some(enter), Some(detail)) = (find_btn("进入"), find_btn("详情")) else {
+        return WeeklyIntroFocus::Unknown;
+    };
+    let band = |w: &Word| -> i32 {
+        let pad_y = f64::from(w.h) * 0.5;
+        let x0 = (f64::from(w.x) - 0.05).clamp(0.0, 1.0);
+        let x1 = (f64::from(w.x + w.w) + 0.05).clamp(0.0, 1.0);
+        let y0 = (f64::from(w.y) - pad_y).clamp(0.0, 1.0);
+        let y1 = (f64::from(w.y + w.h) + pad_y).clamp(0.0, 1.0);
+        median_luma(frame, x0, x1, y0, y1)
+    };
+    let l_enter = band(enter);
+    let l_detail = band(detail);
+    let enter_lit = l_enter >= 120;
+    let detail_lit = l_detail >= 120;
+    if enter_lit && !detail_lit {
+        return WeeklyIntroFocus::Enter;
+    }
+    if detail_lit && !enter_lit {
+        return WeeklyIntroFocus::Detail;
+    }
+    if (l_enter - l_detail).abs() >= 40 {
+        return if l_enter > l_detail {
+            WeeklyIntroFocus::Enter
+        } else {
+            WeeklyIntroFocus::Detail
+        };
+    }
+    WeeklyIntroFocus::Unknown
+}
+
+/// 阵容挑战底栏「Y 比赛计划」红色叹号徽章（C# `WeeklyBrain.DetectPlanBadge`）。
+#[must_use]
+pub fn detect_weekly_plan_badge(frame: &Frame, words: &[Word]) -> bool {
+    let has_plan_btn = words.iter().any(|w| {
+        w.y + w.h / 2.0 > 0.85 && crate::ocr_norm::normalize_text(&w.text).contains("比赛计划")
+    });
+    if !has_plan_btn {
+        return false;
+    }
+    to_reference(count_red(frame, 0.700, 0.800, 0.865, 0.965), frame.w, frame.h) >= 60
+}
+
+/// 比赛计划编辑页左列侧边栏聚焦项（C# `WeeklyBrain.DetectFocusedSidebarItem`）。
+#[must_use]
+pub fn detect_weekly_sidebar_focus(frame: &Frame, words: &[Word]) -> Option<u8> {
+    const ITEMS: [&str; 4] = ["球队", "替补球员", "后备球员", "自动配置球员"];
+    let mut best: Option<u8> = None;
+    let mut best_luma = 0i32;
+    let mut second_luma = 0i32;
+    for (idx, item) in ITEMS.iter().enumerate() {
+        let Some(word) = words
+            .iter()
+            .filter(|w| {
+                w.x + w.w / 2.0 < 0.30
+                    && crate::ocr_norm::normalize_text(&w.text).contains(item)
+            })
+            .max_by(|a, b| a.h.total_cmp(&b.h))
+        else {
+            continue;
+        };
+        let pad_y = (f64::from(word.h) * 0.6).max(0.010);
+        let cy = f64::from(word.y + word.h / 2.0);
+        let x0 = (f64::from(word.x) - 0.015).clamp(0.0, 1.0);
+        let x1 = (f64::from(word.x + word.w) + 0.015).clamp(0.0, 1.0);
+        let y0 = (cy - pad_y).clamp(0.0, 1.0);
+        let y1 = (cy + pad_y).clamp(0.0, 1.0);
+        let luma = median_luma(frame, x0, x1, y0, y1);
+        if luma > best_luma {
+            second_luma = best_luma;
+            best_luma = luma;
+            best = Some(idx as u8);
+        } else if luma > second_luma {
+            second_luma = luma;
+        }
+    }
+    if best_luma < 120 || best_luma - second_luma < 40 {
+        return None;
+    }
+    best
+}
+
+/// 我的联赛难度页当前勾选的难度下标（C# `MyLeagueBrain.DetectCheckedDifficulty`）。
+#[must_use]
+pub fn detect_checked_difficulty(frame: &Frame, words: &[Word]) -> Option<u8> {
+    const DIFFS: [&str; 6] = ["新手", "业余", "普通", "职业", "顶级球员", "超级巨星"];
+    let v = BgraView::from_frame(frame)?;
+    let mut best: Option<u8> = None;
+    let mut best_blue = 0usize;
+    for (idx, diff) in DIFFS.iter().enumerate() {
+        let Some(word) = words
+            .iter()
+            .find(|w| crate::ocr_norm::normalize_text(&w.text).contains(diff))
+        else {
+            continue;
+        };
+        let cy = f64::from(word.y + word.h / 2.0);
+        let x0 = f64::from(word.x) - 0.034;
+        let x1 = f64::from(word.x) - 0.004;
+        let (xa, xb, ya, yb) = v.rect(x0, x1, cy - 0.016, cy + 0.016);
+        let mut blue = 0usize;
+        let mut y = ya;
+        while y < yb {
+            let mut x = xa;
+            while x < xb {
+                let (b, g, r) = v.px(x, y);
+                if b > 120 && i32::from(b) > i32::from(g) + 40 && i32::from(b) > i32::from(r) + 40 {
+                    blue += 1;
+                }
+                x += 2;
+            }
+            y += 2;
+        }
+        if blue > best_blue {
+            best_blue = blue;
+            best = Some(idx as u8);
+        }
+    }
+    if best_blue >= 12 { best } else { None }
+}
+
+/// 种马技巧训练页 5 个附加技巧槽是否有空槽（蓝色 `+` 像素兜底，C# `StudTrainingBrain.SkillSlotBlueCounts`）。
+#[must_use]
+pub fn stud_has_empty_skill_slot_pixels(frame: &Frame) -> bool {
+    const CENTERS: [(f64, f64); 5] = [
+        (0.574, 0.300),
+        (0.790, 0.300),
+        (0.574, 0.535),
+        (0.790, 0.535),
+        (0.574, 0.765),
+    ];
+    let Some(v) = BgraView::from_frame(frame) else {
+        return false;
+    };
+    if v.w < 200 || v.h < 120 {
+        return false;
+    }
+    for (cx, cy) in CENTERS {
+        let (xa, xb, ya, yb) = v.rect(cx - 0.056, cx + 0.056, cy - 0.065, cy + 0.065);
+        let mut blue = 0usize;
+        for y in ya..yb {
+            for x in xa..xb {
+                let (b, g, r) = v.px(x, y);
+                if b > 170 && g > 110 && r < 125 && i32::from(b) - i32::from(r) > 80 {
+                    blue += 1;
+                }
+            }
+        }
+        if blue >= 25 {
+            return true;
+        }
+    }
+    false
+}
+
+/// 种马培育筛选页是否高亮选中「未完成培育」行（C# `StudTrainingBrain.SelectedRightRowText`）。
+#[must_use]
+pub fn stud_is_uncompleted_training_selected(frame: &Frame, words: &[Word]) -> bool {
+    let Some(v) = BgraView::from_frame(frame) else {
+        return false;
+    };
+    if v.w < 200 || v.h < 120 {
+        return false;
+    }
+    for w in words {
+        let cx = f64::from(w.x + w.w / 2.0);
+        let cy = f64::from(w.y + w.h / 2.0);
+        if cx <= 0.30 || cy <= 0.12 || cy >= 0.90 {
+            continue;
+        }
+        if !crate::ocr_norm::normalize_text(&w.text).contains("未完成培育") {
+            continue;
+        }
+        let y0 = (cy - f64::from(w.h).max(0.02) * 0.4).clamp(0.0, 1.0);
+        let y1 = (cy + f64::from(w.h).max(0.02) * 0.4).clamp(0.0, 1.0);
+        if median_luma(frame, 0.32, 0.90, y0, y1) > 170 {
+            return true;
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------

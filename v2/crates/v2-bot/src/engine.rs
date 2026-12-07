@@ -1423,26 +1423,8 @@ impl BotEngine {
             return action;
         }
 
-        // ① 弹窗优先，但三类专属页除外（B6）：关键比赛弹窗 / 暂停菜单 /
-        // 购买确认由场景/MatchBrain 的专属处理接管——PopupBrain 的单枚 OK
-        // 直接 Confirm 会抢掉 MatchBrain 的 Up+Confirm（关键比赛唯一关法）。
-        // G15②：场景正在多步操作专属页（满级换人巡逻）时同样让路——
-        // 球员动作/排序/筛选弹窗与普通弹窗同屏有「取消」等词，PopupBrain
-        // 先跑会抢按，巡逻控制器自己认屏。
-        let popup_excluded = matches!(
-            page,
-            PageKind::KeyMatchDialog | PageKind::MatchPause | PageKind::PurchaseDialog
-        ) || self
-            .active
-            .is_some_and(|i| self.scenarios[i].suppress_popup_brain(obs));
-        if !popup_excluded {
-            let popup_action = self.popup.decide(obs);
-            if popup_action != BotAction::Nothing {
-                return popup_action;
-            }
-        }
-
-        // ② 当前场景。
+        // ① 当前场景优先（C# `BotEngine.cs` + `MatchBrain.Decide.cs`：场景未接管且为
+        // `HasConfirm`（排除难度选择页/画面设置弹窗/专属拦截）时再交给 `PopupBrain`）。
         if let Some(i) = self.active {
             let action = self.scenarios[i].step(obs, &self.cfg);
             if action == BotAction::Nothing && self.scenarios[i].should_stop() {
@@ -1454,6 +1436,27 @@ impl BotEngine {
                     self.title_grace.clear();
                 }
                 return action;
+            }
+        }
+
+        // ② 弹窗大脑：仅在场景未接管且界面为 `HasConfirm`（排除难度选择/画面设置/场景屏蔽）时运行。
+        let popup_excluded = matches!(
+            page,
+            PageKind::KeyMatchDialog | PageKind::MatchPause | PageKind::PurchaseDialog
+        ) || self
+            .active
+            .is_some_and(|i| self.scenarios[i].suppress_popup_brain(obs));
+        if page == PageKind::HasConfirm
+            && !popup_excluded
+            && !crate::match_brain::is_difficulty_choice(obs)
+            && !crate::match_brain::is_game_settings_dialog(obs)
+        {
+            let popup_action = self.popup.decide(obs);
+            if popup_action != BotAction::Nothing {
+                if !matches!(popup_action.inner(), BotAction::PressX) {
+                    self.title_grace.clear();
+                }
+                return popup_action;
             }
         }
 

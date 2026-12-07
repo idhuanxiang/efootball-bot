@@ -166,6 +166,7 @@ pub struct AiLadderScenario {
     attempts: i32,
     category_attempts: u32,
     hub_try: i32,
+    hub_scrolls: i32,
     hub_round: i32,
     hub_ocr_pinned: Option<i32>,
     hub_next_slot: Option<i32>,
@@ -203,6 +204,7 @@ impl AiLadderScenario {
             attempts: 0,
             category_attempts: 0,
             hub_try: 0,
+            hub_scrolls: 0,
             hub_round: 0,
             hub_ocr_pinned: None,
             hub_next_slot: None,
@@ -341,6 +343,7 @@ impl AiLadderScenario {
             AlScreen::CategorySelect => return Some(self.handle_category()),
             AlScreen::DivisionHome => {
                 self.hub_try = 0;
+                self.hub_scrolls = 0;
                 self.hub_round = 0;
                 self.home_round = 0;
                 self.hub_next_slot = None;
@@ -397,13 +400,13 @@ impl AiLadderScenario {
                             self.seq.push(BotAction::Confirm);
                             self.hub_try += 1;
                             return self.seq.next();
-                        } else if plan.delta != 0 {
+                        } else if plan.delta != 0 && self.hub_scrolls < 4 {
                             if plan.delta > 0 {
                                 self.seq.push_n(BotAction::DpadRight, plan.delta as usize);
                             } else {
                                 self.seq.push_n(BotAction::DpadLeft, (-plan.delta) as usize);
                             }
-                            self.hub_try += 1;
+                            self.hub_scrolls += 1;
                             return self.seq.next();
                         }
                     }
@@ -680,29 +683,26 @@ impl Scenario for AiLadderScenario {
             || ml == MenuScreen::PointsPage
             || ml == MenuScreen::ItemList;
         let attempts_before = self.guide.escape_attempts();
-        if let Some(a) = self.guide.step(
-            ml == MenuScreen::MainMenu,
-            // 本模块页（类别页/组别主页）：命中即跳过引导。注意不能在这里用
-            // 「周活动证据」反过来否定本模块页——天梯的类别页标题就是「对阵AI类别」，
-            // 周活动分类会把它判成活动列表页（C# `HasMatchTabRow` 同款，页签词
-            // 是子串），一否就把类别页按 B 退掉了。周活动页本身 al 恒为 None，
-            // 走下面的残留页分支。
-            al != AlScreen::None,
-            other_strong
-                || ml == MenuScreen::LeagueSquadPage
-                || obs.contains_joined("整体实力")
-                || obs.contains_joined("我的联赛物品")
-                || obs.contains_joined("种马"),
-            ml == MenuScreen::MatchHub,
-            shared_flow && !other_strong,
-        ) {
-            if self.guide.escape_attempts() != attempts_before {
-                self.logs.push(format!(
-                    "[AI天梯] 检测到其他模块残留页，按 B 返回上级菜单（{}/6）· 界面={al:?}/{ml:?} 周活动={wk_here}",
-                    self.guide.escape_attempts()
-                ));
+        if self.hub_try == 0 {
+            if let Some(a) = self.guide.step(
+                ml == MenuScreen::MainMenu,
+                al != AlScreen::None,
+                other_strong
+                    || ml == MenuScreen::LeagueSquadPage
+                    || obs.contains_joined("整体实力")
+                    || obs.contains_joined("我的联赛物品")
+                    || obs.contains_joined("种马"),
+                crate::hub_tiles::is_real_match_hub(obs, ml == MenuScreen::MatchHub),
+                shared_flow && !other_strong,
+            ) {
+                if self.guide.escape_attempts() != attempts_before {
+                    self.logs.push(format!(
+                        "[AI天梯] 检测到其他模块残留页，按 B 返回上级菜单（{}/6）· 界面={al:?}/{ml:?} 周活动={wk_here}",
+                        self.guide.escape_attempts()
+                    ));
+                }
+                return a;
             }
-            return a;
         }
         // 待发动作队列先排空，但每拍核对分类（B8）：排队期间界面变了
         // （如已按 A 离开当前页），剩下的键不再属于当前界面，清掉交回决策。
