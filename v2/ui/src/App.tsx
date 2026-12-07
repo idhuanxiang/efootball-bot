@@ -197,7 +197,7 @@ function TitleBar({
       style={{
         height: 52,
         paddingLeft: 14,
-        background: "color-mix(in srgb, var(--side-left), color-mix(in srgb, var(--accent) 64%, transparent) 10%)",
+        background: "color-mix(in srgb, var(--side-left), color-mix(in srgb, var(--accent) 64%, transparent) var(--titlebar-lift))",
         borderBottom: "1px solid var(--border)",
       }}
     >

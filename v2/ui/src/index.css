@@ -17,8 +17,10 @@
   --on-danger: #231014;
   --warn: #dfbd79;
   --focus-ring: color-mix(in srgb, var(--accent-glow) 78%, transparent);
-  --glass-shell-opacity: 24%;
-  --glass-ambient: 4%;
+  --glass-shell-opacity: 36%;
+  --glass-ambient: 3%;
+  --glass-panel-lift: 14%;
+  --titlebar-lift: 10%;
   --font-sans:
     "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC",
     "Noto Sans CJK SC", "Noto Sans SC", system-ui, sans-serif;
@@ -53,7 +55,9 @@ html[data-theme="obsidian"] {
   --focus-ring: #dde5f4e0;
   --border: #c5cfde27;
   --border-strong: #d8e0ed40;
-  --glass-ambient: 4%;
+  --glass-ambient: 2%;
+  --glass-panel-lift: 8%;
+  --titlebar-lift: 7%;
   --card-glass: color-mix(in srgb, #14161b 82%, transparent);
 }
 
@@ -71,6 +75,8 @@ html[data-theme="silver"] {
   --glass-mid: #627eaa26;
   --glass-low: #131c2a15;
   --card-glass: color-mix(in srgb, #17202c 82%, transparent);
+  --glass-panel-lift: 10%;
+  --titlebar-lift: 8%;
   --glass-edge: #b3c9ed60;
 }
 
@@ -166,7 +172,7 @@ html[data-world="glass"] .card {
       transparent 52%,
       color-mix(in srgb, var(--glass-low) var(--glass-strength), transparent)
     ),
-    color-mix(in srgb, var(--glass-base), color-mix(in srgb, var(--accent) 80%, transparent) 14%) !important;
+    color-mix(in srgb, var(--glass-base), color-mix(in srgb, var(--accent) 80%, transparent) var(--glass-panel-lift)) !important;
   backdrop-filter: blur(16px) saturate(1.15) !important;
   -webkit-backdrop-filter: blur(16px) saturate(1.15) !important;
   box-shadow:
@@ -234,7 +240,7 @@ html.in-tauri[data-world="glass"] .app-shell {
     ),
     color-mix(
       in srgb,
-      var(--bg) calc(var(--glass-shell-opacity) + var(--glass-tint, 50) * 0.26%),
+      var(--bg) calc(var(--glass-shell-opacity) + var(--glass-tint, 50) * 0.16%),
       transparent
     );
 }
