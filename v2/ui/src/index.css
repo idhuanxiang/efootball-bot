@@ -38,19 +38,19 @@
 }
 
 html[data-theme="obsidian"] {
-  --bg: #101114;
+  --bg: #1a1d23;
   --accent: #78b1ff;
   --accent-hover: #96c2ff;
   --accent-glow: #8bbaff;
   --on-accent: #08182e;
   --card: #a6b2c018;
-  --side-left: #111215d1;
+  --side-left: #282c33d1;
   --brand-from: #7b8495;
   --brand-to: #303743;
-  --glass-top: #b1bfd827;
-  --glass-mid: #78849a18;
-  --glass-low: #16181e13;
-  --glass-edge: #e6f0ff76;
+  --glass-top: #b9c7db31;
+  --glass-mid: #9daab31c;
+  --glass-low: #252a3312;
+  --glass-edge: #e9effb85;
   --text-primary: #f5f4f2;
   --focus-ring: #8cbcff;
   --border: #bec6d323;
@@ -58,7 +58,7 @@ html[data-theme="obsidian"] {
   --glass-ambient: 2%;
   --glass-panel-lift: 6%;
   --titlebar-lift: 5%;
-  --card-glass: color-mix(in srgb, #1a1d25 78%, transparent);
+  --card-glass: color-mix(in srgb, #353b45 78%, transparent);
   --glass-edge-sheen: linear-gradient(112deg,
     rgb(225 237 255 / calc(var(--glass-tint, 50) * 0.001)), transparent 21%,
     transparent 81%, rgb(145 185 250 / calc(var(--glass-tint, 50) * 0.0007)));
