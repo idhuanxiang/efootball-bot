@@ -1,5 +1,6 @@
 using System.IO;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace EfootballBot.Core.System;
 
@@ -10,6 +11,8 @@ public sealed class DayStat
     public int KeyMatches { get; set; }
     public int PlayersMaxed { get; set; }
     public double Seconds { get; set; }
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? Extra { get; set; }
 }
 
 /// <summary>落盘结构：按 yyyy-MM-dd 分天 + 最近一次运行的模块 id。</summary>
@@ -17,14 +20,16 @@ public sealed class DailyStatsData
 {
     public Dictionary<string, DayStat> Days { get; set; } = new();
     public string LastMode { get; set; } = "";
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? Extra { get; set; }
 }
 
 /// <summary>
 /// 每日汇总（本地 JSON，不上传）：首页「今日」看板与「回到上次模块」的数据源。
 ///   · 每秒的统计快照经 <see cref="Observe"/> 折算成增量累加（会话计数器重置时自动归零基线），
-///     崩溃/强杀最多丢最近 <see cref="FlushInterval"/> 的数据；
+///     正常可写时，崩溃/强杀最多丢最近 <see cref="FlushInterval"/> 的数据；
 ///   · 会话结束调用 <see cref="EndSession"/> 立即落盘；
-///   · 只保留最近 <see cref="KeepDays"/> 天，文件损坏时忽略并重建，绝不影响挂机。
+///   · 只保留最近 <see cref="KeepDays"/> 天，文件无法读取时保留原文件，离线增量留在内存等待重试，不影响挂机。
 /// 纯逻辑、可单测：时间由调用方传入。
 /// </summary>
 public sealed class DailyStatsStore
@@ -36,8 +41,11 @@ public sealed class DailyStatsStore
 
     private readonly string _path;
     private DailyStatsData _data = new();
+    private DailyStatsData _pending = new();
     private bool _dirty;
-    private DateTime _lastFlush = DateTime.MinValue;
+    private bool _hasRead;
+    private DateTime _nextReadRetryUtc;
+    private DateTime _lastFlushAttempt = DateTime.MinValue;
 
     // 会话基线
     private DateTime? _sessionStart;
@@ -46,28 +54,73 @@ public sealed class DailyStatsStore
 
     public DailyStatsStore(string path)
     {
-        _path = path;
-        Load();
+        _path = Path.GetFullPath(path);
+        TryRefreshForDisplay();
     }
 
-    public string LastMode => _data.LastMode;
+    public string LastMode
+    {
+        get { TryRefreshForDisplay(); return _data.LastMode; }
+    }
 
     private static string Key(DateTime d) => d.ToString("yyyy-MM-dd");
 
-    private void Load()
+    private bool TryRead(out DailyStatsData snapshot)
     {
+        snapshot = new();
         try
         {
-            if (!File.Exists(_path)) return;
-            var d = JsonSerializer.Deserialize<DailyStatsData>(File.ReadAllText(_path));
-            if (d is not null) _data = d;
-            _data.Days ??= new();
+            using var doc = JsonDocument.Parse(File.ReadAllText(_path));
+            if (doc.RootElement.ValueKind != JsonValueKind.Object
+                || !doc.RootElement.TryGetProperty("Days", out var days)
+                || days.ValueKind != JsonValueKind.Object)
+                return false;
+            var loaded = doc.RootElement.Deserialize<DailyStatsData>();
+            if (loaded?.Days == null || loaded.Days.Values.Any(day => day is null || !double.IsFinite(day.Seconds)))
+                return false;
+            loaded.LastMode ??= "";
+            snapshot = loaded;
+            return true;
         }
-        catch { _data = new(); /* 损坏：从零开始，不抛 */ }
+        catch (FileNotFoundException) { return true; }
+        catch (DirectoryNotFoundException) { return true; }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+        catch (JsonException) { return false; }
+    }
+
+    private void TryRefreshForDisplay()
+    {
+        if (_hasRead || DateTime.UtcNow < _nextReadRetryUtc) return;
+        _nextReadRetryUtc = DateTime.UtcNow.AddSeconds(1);
+        if (!TryRead(out var snapshot)) return;
+        MergePendingInto(snapshot);
+        _data = snapshot;
+        _hasRead = true;
+    }
+
+    private static void Accumulate(DailyStatsData data, string key, int matches, int keyMatches, int playersMaxed, double seconds)
+    {
+        if (!data.Days.TryGetValue(key, out var day))
+            data.Days[key] = day = new DayStat();
+        day.Matches += matches;
+        day.KeyMatches += keyMatches;
+        day.PlayersMaxed += playersMaxed;
+        day.Seconds += seconds;
+    }
+
+    private void MergePendingInto(DailyStatsData snapshot)
+    {
+        foreach (var (key, day) in _pending.Days)
+            Accumulate(snapshot, key, day.Matches, day.KeyMatches, day.PlayersMaxed, day.Seconds);
+        if (!string.IsNullOrEmpty(_pending.LastMode)) snapshot.LastMode = _pending.LastMode;
     }
 
     public DayStat GetDay(DateTime day)
-        => _data.Days.TryGetValue(Key(day), out var s) ? s : new DayStat();
+    {
+        TryRefreshForDisplay();
+        return _data.Days.TryGetValue(Key(day), out var s) ? s : new DayStat();
+    }
 
     /// <summary>最近 n 天（含今天），按时间从旧到新。</summary>
     public DayStat[] GetRecent(DateTime today, int n)
@@ -105,18 +158,18 @@ public sealed class DailyStatsStore
         }
         _lastObserve = now;
 
-        if (dm == 0 && dk == 0 && dx == 0 && sec <= 0 && (string.IsNullOrEmpty(mode) || mode == _data.LastMode))
-            return;
+        if (dm > 0 || dk > 0 || dx > 0 || sec > 0 || (!string.IsNullOrEmpty(mode) && mode != _data.LastMode))
+        {
+            var key = Key(now);
+            Accumulate(_data, key, dm, dk, dx, sec);
+            Accumulate(_pending, key, dm, dk, dx, sec);
+            if (!string.IsNullOrEmpty(mode))
+                _pending.LastMode = _data.LastMode = mode;
+            _dirty = true;
+        }
 
-        var day = _data.Days.TryGetValue(Key(now), out var s) ? s : (_data.Days[Key(now)] = new DayStat());
-        day.Matches += dm;
-        day.KeyMatches += dk;
-        day.PlayersMaxed += dx;
-        day.Seconds += sec;
-        if (!string.IsNullOrEmpty(mode)) _data.LastMode = mode;
-        _dirty = true;
-
-        if (now - _lastFlush >= FlushInterval) Flush(now);
+        // 即使本次没有新增量，仍在正常周期重试之前未写出的增量。
+        if (_dirty && now - _lastFlushAttempt >= FlushInterval) Flush(now);
     }
 
     /// <summary>会话结束：落盘并清空基线（下次运行从新基线开始）。</summary>
@@ -131,18 +184,46 @@ public sealed class DailyStatsStore
     public void Flush(DateTime now)
     {
         if (!_dirty) return;
+        _lastFlushAttempt = now;
+        string? tmp = null;
         try
         {
-            var cutoff = Key(now.Date.AddDays(-KeepDays));
-            foreach (var k in _data.Days.Keys.Where(k => string.CompareOrdinal(k, cutoff) < 0).ToList())
-                _data.Days.Remove(k);
             Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
-            string tmp = _path + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(_data));
+
+            // 同一份统计的已升级实例串行提交。每次重读并合并增量，
+            // 不把打开时的旧快照盖回去；锁文件不能删除，否则 Unix 上并行进程
+            // 可能锁住不同 inode。
+            using var writerLock = new FileStream(_path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            if (!TryRead(out var snapshot)) return;
+            MergePendingInto(snapshot);
+
+            var cutoff = Key(now.Date.AddDays(-KeepDays));
+            foreach (var k in snapshot.Days.Keys.Where(k => string.CompareOrdinal(k, cutoff) < 0).ToList())
+                snapshot.Days.Remove(k);
+
+            tmp = _path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                JsonSerializer.Serialize(stream, snapshot);
+                stream.Flush(flushToDisk: true);
+            }
+
             File.Move(tmp, _path, overwrite: true);
+            _data = snapshot;
+            _pending = new DailyStatsData();
             _dirty = false;
-            _lastFlush = now;
+            _hasRead = true;
         }
-        catch { /* 写盘失败只丢汇总，不影响挂机；下次继续尝试 */ }
+        catch (IOException) { /* 保留原文件和内存增量，下次重试 */ }
+        catch (UnauthorizedAccessException) { /* 保留原文件和内存增量，下次重试 */ }
+        finally
+        {
+            if (tmp is not null)
+            {
+                try { File.Delete(tmp); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
     }
 }

@@ -136,20 +136,17 @@ public static class Updater
     public static IReadOnlyList<string> DownloadMirrorPrefixes => FastGithubKernel.MirrorPrefixes;
 
     /// <summary>GitHub Release API 的简化模型。</summary>
-    private record GhRelease(
+    internal sealed record GhRelease(
         string Tag_Name,
         string? Name,
         bool Prerelease,
+        bool Draft,
         DateTime Published_at,
         string? Body,
         List<GhAsset> Assets
     );
 
-    private record GhAsset(
-        string Name,
-        long Size,
-        string Browser_Download_Url
-    );
+    internal sealed record GhAsset(string Name, long Size, string? Digest);
 
     /// <summary>主源版本清单（CI 发版时写入桶内 latest.json / latest-pre.json）。
     /// File = 桶内二进制文件名（带版本号，正式版与测试版互不覆盖；老清单无此字段时
@@ -432,7 +429,7 @@ public static class Updater
         try
         {
             using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(12) };
-            var url = $"https://api.github.com/repos/{repository}/releases";
+            var url = $"https://api.github.com/repos/{repository}/releases?per_page=100";
             http.DefaultRequestHeaders.UserAgent.ParseAdd("EfootballBot");
             if (!string.IsNullOrWhiteSpace(GithubToken))
                 http.DefaultRequestHeaders.Authorization =
@@ -444,30 +441,7 @@ public static class Updater
             resp.EnsureSuccessStatusCode();
 
             var releases = await resp.Content.ReadFromJsonAsync<List<GhRelease>>(JsonOpts);
-            var latest = (releases ?? new())
-                .Where(r => includePrerelease || !r.Prerelease)
-                .OrderByDescending(r => r.Published_at)
-                .FirstOrDefault();
-
-            if (latest is null)
-                return UpdateResult.Error("仓库没有 Release");
-            if (!TryParseVersion(latest.Tag_Name, out var remoteVer))
-                return UpdateResult.Error($"无法解析版本号：{latest.Tag_Name}");
-            if (CompareVersion(remoteVer, CurrentVersion) <= 0)
-                return UpdateResult.AlreadyLatest($"已是最新版本 v{FormatVersion(CurrentVersion)}");
-
-            // 新更新器优先裸 exe；老 Release 只有 zip 时兜底
-            var single = latest.Assets.FirstOrDefault(a =>
-                a.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-                ?? latest.Assets.FirstOrDefault(a =>
-                a.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase));
-            if (single is null)
-                return UpdateResult.Error($"Release v{remoteVer} 没有 exe/zip 资产");
-
-            return UpdateResult.Available(remoteVer, latest.Name ?? latest.Tag_Name,
-                BuildDownloadUrls(remoteVer, single.Name), single.Size, latest.Body,
-                single.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase),
-                expectedSha256: ParseExpectedSha256(latest.Body, single.Name));
+            return EvaluateGitHubReleases(releases ?? [], repository, includePrerelease, CurrentVersion);
         }
         catch (HttpRequestException ex)
         {
@@ -479,15 +453,77 @@ public static class Updater
         }
     }
 
+    /// <summary>在共用仓库里只选 C 版数字标签：三段正式版、四段测试版。</summary>
+    internal static UpdateResult EvaluateGitHubReleases(IEnumerable<GhRelease> releases, string repository,
+        bool includePrerelease, Version current)
+    {
+        GhRelease? latest = null;
+        GhAsset? single = null;
+        Version? remote = null;
+        bool latestIsPreview = false;
+        foreach (var release in releases)
+        {
+            if (release.Draft || release.Tag_Name is not string tag ||
+                !Regex.IsMatch(tag, @"\A[vV]?[0-9]+(?:\.[0-9]+){2,3}\z") ||
+                !Version.TryParse(tag.TrimStart('v', 'V'), out var version))
+                continue;
+            bool isPreview = release.Prerelease || version.Revision >= 0;
+            if (!includePrerelease && isPreview)
+                continue;
+
+            // C 和 v2 共用仓库。即使以后 v2 也发三段正式版，其带版本号的
+            // 便携包和 NSIS 安装器也不是 C 发布流程的固定资产名。
+            var assets = release.Assets ?? [];
+            var asset = assets.FirstOrDefault(a => a.Size > 0 &&
+                            string.Equals(a.Name, "EfootballBot.exe", StringComparison.OrdinalIgnoreCase))
+                ?? assets.FirstOrDefault(a => a.Size > 0 &&
+                            string.Equals(a.Name, "efootball-bot-win-x64.zip", StringComparison.OrdinalIgnoreCase));
+            if (asset is null)
+                continue;
+
+            int cmp = remote is null ? 1 : CompareVersion(version, remote);
+            if (cmp < 0 || (cmp == 0 && latest is not null &&
+                (isPreview == latestIsPreview
+                    ? release.Published_at <= latest.Published_at
+                    : isPreview)))
+                continue;
+            latest = release;
+            single = asset;
+            remote = version;
+            latestIsPreview = isPreview;
+        }
+
+        if (latest is null || remote is null || single is null)
+            return UpdateResult.Error("仓库没有可用的 C 版 Release");
+        if (CompareVersion(remote, current) <= 0)
+            return UpdateResult.AlreadyLatest($"已是最新版本 v{FormatVersion(current)}");
+
+        // GitHub 资产自带的 sha256 与具体文件绑定；旧资产才回退到同名的发布说明。
+        // 两处都缺时保留手动下载，UpdateApplier 仍拒绝无 SHA256 的自动安装。
+        var apiHash = single.Digest?.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase) == true
+            ? single.Digest[7..] : null;
+        var expectedSha256 = IsValidSha256Hex(apiHash)
+            ? apiHash!.Trim().ToLowerInvariant()
+            : ParseExpectedSha256(latest.Body, single.Name);
+        bool isExe = single.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
+        string file = isExe ? $"EfootballBot-{remote}.exe" : single.Name;
+        return UpdateResult.Available(remote, latest.Name ?? latest.Tag_Name,
+            BuildDownloadUrls(remote, file, single.Name, repository, latest.Tag_Name),
+            single.Size, latest.Body, isExe, expectedSha256);
+    }
+
     /// <summary>构建下载候选地址序列（同一份字节的多个来源，任一成功即可，非分卷拼接）：
     /// 主源直连（已配置且目标是 exe 时）→ 各加速镜像 → GitHub 直连（恒在最后兜底）。
     /// CI 用同一构建产物发布到所有来源，ExpectedSha256 对全部候选一体适用。</summary>
     internal static List<string> BuildDownloadUrls(Version v, string fileName = "EfootballBot.exe",
-        string? githubFileName = null)
+        string? githubFileName = null, string repository = DefaultRepository, string? githubTag = null)
     {
-        string gh = $"https://github.com/{DefaultRepository}/releases/download/v{v}/{githubFileName ?? fileName}";
+        string tag = Uri.EscapeDataString(githubTag ?? $"v{v}");
+        string asset = Uri.EscapeDataString(githubFileName ?? fileName);
+        string gh = $"https://github.com/{repository}/releases/download/{tag}/{asset}";
         var urls = new List<string>();
-        if (!string.IsNullOrEmpty(PrimaryBaseUrl) &&
+        if (string.Equals(repository, DefaultRepository, StringComparison.OrdinalIgnoreCase) &&
+            !string.IsNullOrEmpty(PrimaryBaseUrl) &&
             fileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
             urls.Add($"{PrimaryBaseUrl}/{fileName}");
         // 镜像链与内核下载同一条：默认镜像 → 其余预设 → 直连兜底（WithMirrors 内部去重）
@@ -496,12 +532,12 @@ public static class Updater
     }
 
     /// <summary>从 Release 正文解析 CI 追加的「SHA256 文件名: 64位十六进制」（取首个匹配）。
-    /// 正文无此行（旧版 Release）返回 null = 下载不做哈希校验，行为与历史版本一致。</summary>
+    /// 正文无此行（旧版 Release）返回 null；缺少期望哈希时安装器拒绝自动更新。</summary>
     internal static string? ParseExpectedSha256(string? body, string assetName)
     {
         if (string.IsNullOrWhiteSpace(body) || string.IsNullOrWhiteSpace(assetName)) return null;
         var m = Regex.Match(body,
-            $@"SHA256\s+{Regex.Escape(assetName)}\s*:\s*([0-9a-fA-F]{{64}})", RegexOptions.IgnoreCase);
+            $@"SHA256\s+{Regex.Escape(assetName)}\s*:\s*([0-9a-fA-F]{{64}})(?![0-9a-fA-F])", RegexOptions.IgnoreCase);
         return m.Success ? m.Groups[1].Value.ToLowerInvariant() : null;
     }
 
@@ -520,8 +556,8 @@ public static class Updater
 /// <param name="DownloadUrls">下载候选地址序列（同一文件的多个来源，按优先级排列，
 /// UpdateApplier 逐个尝试直到成功；不是分卷拼接）。</param>
 /// <param name="SingleExecutable">true=裸 exe（下载后直接替换本体）；false=zip（解压整目录覆盖）。</param>
-/// <param name="ExpectedSha256">期望的 SHA256（R2 清单或 Release 正文提供）；null=不做校验
-/// （仅旧版 Release 无哈希行时发生）。</param>
+/// <param name="ExpectedSha256">期望的 SHA256（R2 清单、GitHub 资产摘要或 Release 正文提供）；
+/// 缺失时安装器拒绝安装。</param>
 public record UpdateInfo(Version Version, string Name, IReadOnlyList<string> DownloadUrls, long TotalBytes,
     string? Body, bool SingleExecutable, string? ExpectedSha256 = null);
 

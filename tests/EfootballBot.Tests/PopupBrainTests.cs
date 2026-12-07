@@ -312,12 +312,12 @@ public class PopupBrainTests
     }
 
     [Fact]
-    public void ReconnectDialog_CancelFocused_MovesDownThenConfirm()
+    public void ReconnectDialog_CancelFocused_MovesDownWithoutConfirm()
     {
         var frame = ReconnectLayout(retryFocused: false);
         var action = PopupBrain.DecideReconnect(frame, ReconnectOcr(), out var note);
         _out.WriteLine(note);
-        Assert.Equal(PopupAction.DownThenConfirm, action);
+        Assert.Equal(PopupAction.MoveDown, action);
     }
 
     [Fact]
@@ -332,17 +332,17 @@ public class PopupBrainTests
     [Fact]
     public void ReconnectDialog_ButtonsUnreadable_NeverPressesBareA()
     {
-        // 只读到标题：焦点不可判定时按「默认焦点在取消」处理，绝不直接 A（那是放弃重连）
+        // 只读到标题时既不猜方向，也不按 A。
         var frame = ReconnectLayout(retryFocused: false);
         var ocr = Ocr(("要重新连接吗？", 0.50, 0.36, 0.22, 0.05));
         var action = PopupBrain.DecideReconnect(frame, ocr, out var note);
         _out.WriteLine(note);
-        Assert.Equal(PopupAction.DownThenConfirm, action);
-        Assert.Equal(PopupAction.DownThenConfirm, PopupBrain.DecideReconnect(frame, null, out _));
+        Assert.Equal(PopupAction.None, action);
+        Assert.Equal(PopupAction.None, PopupBrain.DecideReconnect(frame, null, out _));
     }
 
     [Fact]
-    public void ReconnectDialog_RealFrame_DetectedAndMovesDownThenConfirm()
+    public void ReconnectDialog_RealFrame_DetectedButNeverConfirmsCancel()
     {
         // 实机帧（2026-11-20 11:10 用户截图）：黑底 + 浅灰面板，「取消」在上且填充青蓝（默认焦点），
         // 「重试」在下。这一帧就是挂机原地空转的那一屏。
@@ -361,19 +361,20 @@ public class PopupBrainTests
         _out.WriteLine("ocr: " + ocr.JoinedText);
         var action = PopupBrain.DecideReconnect(frame, ocr, out var note);
         _out.WriteLine("decide: " + note);
-        Assert.Equal(PopupAction.DownThenConfirm, action);
+        Assert.True(action is PopupAction.MoveDown or PopupAction.None, note);
     }
 
     [Fact]
     public void ReconnectDialog_RetryAboveCancel_MovesUp()
     {
         // 换皮版式（重试在上、取消在下）：按上下关系上移
-        var frame = MakeBlackFrame(1280, 720, (0.21, 0.24, 0.79, 0.76, (byte)232, (byte)232, (byte)232));
+        var frame = MakeBlackFrame(1280, 720, (0.21, 0.24, 0.79, 0.76, (byte)232, (byte)232, (byte)232),
+            (0.33, 0.60, 0.67, 0.68, (byte)33, (byte)150, (byte)243));
         var ocr = Ocr(("要重新连接吗？", 0.50, 0.36, 0.22, 0.05),
             ("重试", 0.50, 0.54, 0.06, 0.04), ("取消", 0.50, 0.64, 0.06, 0.04));
         var action = PopupBrain.DecideReconnect(frame, ocr, out var note);
         _out.WriteLine(note);
-        Assert.Equal(PopupAction.UpThenConfirm, action);
+        Assert.Equal(PopupAction.MoveUp, action);
     }
 
     // ---------------- 误判回归（2026-11-20 15:23 天梯活动页） ----------------

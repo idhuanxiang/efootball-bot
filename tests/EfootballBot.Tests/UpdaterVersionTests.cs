@@ -106,4 +106,88 @@ public class UpdaterVersionTests
         Assert.NotNull(picked);
         Assert.Equal(new Version(1, 1, 2), picked!.Version);
     }
+
+    private static Updater.GhRelease Release(string tag, int day, bool preview = false, bool draft = false,
+        string? digest = null, string? notes = null, string asset = "EfootballBot.exe") =>
+        new(tag, null, preview, draft, new DateTime(2026, 12, day), notes, [new(asset, 42, digest)]);
+
+    [Fact]
+    public void GitHubFallback_RejectsV2AlphaAndDrafts_AndOrdersByCVersion()
+    {
+        var result = Updater.EvaluateGitHubReleases([
+            Release("v2.0.0-alpha.12", 7, preview: true),
+            Release("v2.0.0", 7, asset: "EfootballBot-2.0.0.exe"),
+            Release("v99.0.0", 7, draft: true),
+            Release("v1.4.0", 6),
+            Release("v1.3.9", 7),
+            Release("r1.8.0", 7),
+            Release("v1.9", 7),
+        ], Updater.DefaultRepository, includePrerelease: true, new Version(1, 3, 4, 0));
+
+        Assert.True(result.IsAvailable);
+        Assert.Equal(new Version(1, 4, 0), result.Info!.Version);
+    }
+
+    [Fact]
+    public void GitHubFallback_StableSkipsFlagsAndFourPartTags_WhilePreviewIncludesBoth()
+    {
+        var releases = new[]
+        {
+            Release("v1.4.0", 2),
+            Release("v1.5.0", 5, preview: true),
+            Release("v1.4.1.10", 3), // CI treats 4 segments as a C preview even if its flag was omitted.
+            Release("v1.4.1.2", 4),
+        };
+        var current = new Version(1, 3, 4, 0);
+        Assert.Equal(new Version(1, 4, 0),
+            Updater.EvaluateGitHubReleases(releases, Updater.DefaultRepository, false, current).Info!.Version);
+        Assert.Equal(new Version(1, 5, 0),
+            Updater.EvaluateGitHubReleases(releases, Updater.DefaultRepository, true, current).Info!.Version);
+        Assert.Equal(new Version(1, 4, 1, 10),
+            Updater.EvaluateGitHubReleases(releases.Where(r => !r.Prerelease), Updater.DefaultRepository, true, current).Info!.Version);
+    }
+
+    [Fact]
+    public void GitHubFallback_AlreadyLatestIgnoresNewerV2Release()
+    {
+        var result = Updater.EvaluateGitHubReleases([
+            Release("v2.0.0-alpha.12", 7, preview: true),
+            Release("v1.3.4", 6),
+        ], Updater.DefaultRepository, true, new Version(1, 3, 4, 0));
+
+        Assert.True(result.UpToDate);
+        Assert.False(result.IsError);
+    }
+
+    [Fact]
+    public void GitHubFallback_UsesCanonicalAssetDigestAndExactReleaseTag()
+    {
+        string apiHash = new('A', 64);
+        string noteHash = new('b', 64);
+        var result = Updater.EvaluateGitHubReleases([
+            Release("V1.4.0", 7, digest: $"sha256:{apiHash}", notes: $"SHA256 EfootballBot.exe: {noteHash}"),
+        ], "example/fork", true, new Version(1, 3, 4, 0));
+
+        Assert.Equal(apiHash.ToLowerInvariant(), result.Info!.ExpectedSha256);
+        Assert.EndsWith("/example/fork/releases/download/V1.4.0/EfootballBot.exe", result.Info.DownloadUrls.Last());
+    }
+
+    [Fact]
+    public void GitHubFallback_OldZipUsesNotesOrLeavesChecksumUnset()
+    {
+        const string zip = "efootball-bot-win-x64.zip";
+        string hash = new('c', 64);
+        var current = new Version(1, 3, 4, 0);
+        var result = Updater.EvaluateGitHubReleases([
+            Release("v1.4.0", 7, asset: zip, notes: $"SHA256 {zip}: {hash}", digest: "sha256:invalid"),
+        ], Updater.DefaultRepository, false, current);
+        Assert.False(result.Info!.SingleExecutable);
+        Assert.Equal(hash, result.Info.ExpectedSha256);
+        var missing = Updater.EvaluateGitHubReleases([
+            Release("v1.4.0", 7, asset: zip, notes: $"SHA256 {zip}: {hash}f"),
+        ], Updater.DefaultRepository, false, current);
+        Assert.True(missing.IsAvailable); // Still discoverable; UpdateApplier refuses automatic installation.
+        Assert.Null(missing.Info!.ExpectedSha256);
+    }
+
 }

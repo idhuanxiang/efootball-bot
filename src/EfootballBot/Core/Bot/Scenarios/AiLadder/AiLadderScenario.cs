@@ -183,7 +183,7 @@ public sealed class AiLadderScenario : IScenario
         // 实力评分只在「组别主页」读取（用户 2026-11-25 最终确认）：赛后弹窗不再读，
         // 更新一次后长期保持显示，直到下次经过主页读到新值或升到组 4+ 清值。
         // 未接管：走共用决策（比赛中/终场/弹窗/逃生）
-        var action = MatchBrain.Decide(ml, obs.Ocr, _streak, matchContext, obs.Frame);
+        var action = MatchBrain.Decide(ml, obs.Ocr, _streak, matchContext, obs.Frame, detections: obs.Detections);
         MatchShared.DecisionSnapshot(_log, "AI天梯联赛", ml, _streak, action, obs.Ocr);
         // 标题画面宽限（共享实现，含赛后弹窗链 90s 档）：比赛上下文中的品牌过场帧会
         // 连续出现 30s 以上，赛后弹窗链上下文宽限拉长到 90s

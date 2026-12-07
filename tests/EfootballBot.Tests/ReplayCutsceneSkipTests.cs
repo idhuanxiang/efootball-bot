@@ -1,6 +1,7 @@
 using EfootballBot.Core.Bot.Match;
 using EfootballBot.Core.Capture;
 using EfootballBot.Core.Vision;
+using EfootballBot.Core.Vision.Yolo;
 using Xunit;
 
 namespace EfootballBot.Tests;
@@ -182,7 +183,58 @@ public class ReplayCutsceneSkipTests
             W("取消", 0.42, 0.72),
             W("确认", 0.58, 0.72));
         var action = MatchBrain.Decide(MatchScreen.HasConfirm, ocr, 3, inMatchRecently: true);
-        Assert.DoesNotContain("过场/回放动画", action.Target);
+        Assert.Equal(MatchActionKind.Wait, action.Kind);
+    }
+
+    [Theory]
+    [InlineData(MatchScreen.HasConfirm)]
+    [InlineData(MatchScreen.InMatch)]
+    [InlineData(MatchScreen.Unknown)]
+    public void Decide_ReplayWithMissedConfirmLabel_DoesNotTakeBlindFastPath(MatchScreen screen)
+    {
+        var ocr = Ocr(W("精彩回放", 0.50, 0.22), W("取消", 0.50, 0.72));
+        var action = MatchBrain.Decide(screen, ocr, 99, inMatchRecently: true, frame: Frame());
+        Assert.Equal(MatchActionKind.Wait, action.Kind);
+    }
+
+    [Fact]
+    public void Decide_ReplayWithBothButtonLabelsMissed_TwoSeparateDetectionsVetoA()
+    {
+        var ocr = Ocr(W("精彩回放", 0.50, 0.22));
+        YoloDetection[] buttons =
+        [
+            new("btn_confirm", 2, 0.90f, 0.40, 0.50, 0.20, 0.06),
+            new("btn_back", 1, 0.93f, 0.40, 0.66, 0.20, 0.06),
+        ];
+        var withBoth = MatchBrain.Decide(MatchScreen.Unknown, ocr, 3, true, Frame(), detections: buttons);
+        Assert.Equal(MatchActionKind.Wait, withBoth.Kind);
+        var withOne = MatchBrain.Decide(MatchScreen.Unknown, ocr, 3, true, Frame(), detections: [buttons[0]]);
+        Assert.Equal(MatchActionKind.PadConfirm, withOne.Kind);
+    }
+
+    [Fact]
+    public void Decide_ReplayFocusMustChangeBeforeConfirm()
+    {
+        var ocr = Ocr(W("精彩回放", 0.50, 0.20), W("确认", 0.50, 0.55), W("取消", 0.50, 0.72));
+        FrameData Highlight(double y)
+        {
+            var frame = Frame();
+            for (int iy = (int)((y - 0.055) * frame.Height); iy < (y + 0.055) * frame.Height; iy++)
+            for (int ix = (int)(frame.Width * 0.30); ix < frame.Width * 0.70; ix++)
+            {
+                int p = (iy * frame.Width + ix) * 4;
+                frame.Bgra[p] = frame.Bgra[p + 1] = frame.Bgra[p + 2] = 250;
+            }
+            return frame;
+        }
+
+        var stillCancel = Highlight(0.72);
+        Assert.Equal(MatchActionKind.PadMoveUpForFocus,
+            MatchBrain.Decide(MatchScreen.InMatch, ocr, 3, true, stillCancel).Kind);
+        Assert.Equal(MatchActionKind.PadMoveUpForFocus,
+            MatchBrain.Decide(MatchScreen.InMatch, ocr, 90, true, stillCancel).Kind);
+        Assert.Equal(MatchActionKind.PadVerifiedConfirm,
+            MatchBrain.Decide(MatchScreen.InMatch, ocr, 4, true, Highlight(0.55)).Kind);
     }
 
     [Fact]

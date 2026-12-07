@@ -22,10 +22,10 @@ public sealed class ObservationService : IDisposable
     private readonly AppConfig _cfg;
 
     private volatile FrameData? _frame;
-    private volatile FrameData? _lastOcrFrame;
-    private OcrResult _lastOcr = OcrResult.Empty;
-    private ulong? _lastOcrHash;
-    private volatile IReadOnlyList<OcrMaskRect>? _osdMaskRects;
+    private readonly object _evidenceGate = new();
+    private long _captureGeneration;
+    private FrameData? _lastOcrFrame;
+    private volatile OcrResult _lastOcr = OcrResult.Empty;
     private long _lastOcrTick;
     private readonly List<DateTime> _rebuildTimes = new();
 
@@ -37,7 +37,7 @@ public sealed class ObservationService : IDisposable
     private readonly object _detsGate = new();
 
     /// <summary>
-    /// 侧车 observe 钩子：注入后每轮只发一次请求，同时拿帧指纹 +（可选）YOLO/OCR。
+    /// 侧车 observe 钩子：注入后每轮只发一次请求，在同一帧上执行可选的 YOLO/OCR。
     /// 返回 null 或抛异常时立即回退旧的进程内链路；连续失败会自动摘掉钩子。
     /// </summary>
     public Func<FrameData, SidecarObserveRequest, CancellationToken, Task<SidecarObserveResult?>>? SidecarObserver
@@ -65,7 +65,7 @@ public sealed class ObservationService : IDisposable
 
     public FrameData? LatestFrame => _frame;
     public OcrResult LatestOcr => _lastOcr;
-    public long LastOcrTick => _lastOcrTick;
+    public long LastOcrTick => Interlocked.Read(ref _lastOcrTick);
     public ICaptureProvider Provider => _provider;
 
     /// <summary>
@@ -98,12 +98,16 @@ public sealed class ObservationService : IDisposable
     private void OnFrame(object? sender, EventArgs e)
     {
         var p = _provider;
+        long generation = Volatile.Read(ref _captureGeneration);
         var f = p.TryGetLatest();
         if (f is null) return;
         // 取到帧的瞬间后端已被换掉（DXGI 切 WGC 等）：这是旧后端的在途回调，丢弃即可，
         // 否则新后端刚启动就会拿到一张过期画面。
-        if (!ReferenceEquals(p, _provider)) return;
-        _frame = f;
+        lock (_evidenceGate)
+        {
+            if (!ReferenceEquals(p, _provider) || generation != _captureGeneration) return;
+            _frame = f;
+        }
         try
         {
             if (_frameSignal.CurrentCount == 0)
@@ -123,6 +127,7 @@ public sealed class ObservationService : IDisposable
             try { _provider.Stop(); } catch { }
             try { _provider.Dispose(); } catch { }
             _provider = newProvider;
+            ClearFrameEvidence();
             _provider.FrameUpdated += OnFrame;
         }
     }
@@ -138,10 +143,24 @@ public sealed class ObservationService : IDisposable
         _lastCaptureRestart = DateTime.MinValue;
         _lastFreshFrameAt = DateTime.MinValue;
         _firstFreshAfterRestartAt = DateTime.MinValue;
-        _frame = null;
-        _lastOcrFrame = null;
-        _lastOcrHash = null;
-        _osdMaskRects = null;
+        ClearFrameEvidence();
+    }
+
+    private void ClearFrameEvidence()
+    {
+        lock (_evidenceGate)
+        {
+            Interlocked.Increment(ref _captureGeneration);
+            _frame = null;
+            _lastOcrFrame = null;
+            _lastOcr = OcrResult.Empty;
+            Interlocked.Exchange(ref _lastOcrTick, 0);
+            lock (_detsGate)
+            {
+                _roundDetsFrame = null;
+                _roundDets = null;
+            }
+        }
     }
 
     /// <summary>
@@ -154,8 +173,8 @@ public sealed class ObservationService : IDisposable
         {
             _provider.FrameUpdated -= OnFrame;
             _provider = provider;
+            ClearFrameEvidence();
             _provider.FrameUpdated += OnFrame;
-            _frame = null;
         }
     }
 
@@ -165,17 +184,36 @@ public sealed class ObservationService : IDisposable
     /// 等待一帧新鲜画面。捕获中断（全屏切换/最小化/D3D 设备丢失）时
     /// 自动整套重建捕获。只有游戏窗口真正消失才抛异常终止场景。
     /// </summary>
-    public async Task<FrameData> WaitForFreshFrameAsync(CancellationToken ct)
+    public async Task<FrameData> WaitForFreshFrameAsync(CancellationToken ct) =>
+        (await WaitForFrameWithGenerationAsync(ct)).Frame;
+
+    private (FrameData Frame, long Generation)? TryFreshFrame()
+    {
+        // Don't take a provider lock while holding the evidence lock; its frame callback
+        // may be running under that provider lock.
+        var provider = _provider;
+        bool fresh = (DateTime.Now - provider.LastFrameAt).TotalMilliseconds < StaleFrameMs;
+        lock (_evidenceGate)
+        {
+            return fresh && ReferenceEquals(provider, _provider) && _frame is { } f
+                ? (f, _captureGeneration)
+                : null;
+        }
+    }
+
+    internal bool IsCurrentGeneration(long generation) =>
+        generation == Volatile.Read(ref _captureGeneration);
+
+    private async Task<(FrameData Frame, long Generation)> WaitForFrameWithGenerationAsync(CancellationToken ct)
     {
         while (true)
         {
             ct.ThrowIfCancellationRequested();
 
-            var f = _frame;
-            if (f is not null && (DateTime.Now - _provider.LastFrameAt).TotalMilliseconds < StaleFrameMs)
+            if (TryFreshFrame() is { } initial)
             {
                 MarkFreshFrame();
-                return f;
+                return initial;
             }
 
             // 宽限 2s：启动首帧 / 切屏过渡 / 重建后第一帧（事件驱动唤醒，避免 100ms 轮询延迟）
@@ -185,11 +223,10 @@ public sealed class ObservationService : IDisposable
                 long remain = deadlineMs - Environment.TickCount64;
                 if (remain <= 0) break;
                 await _frameSignal.WaitAsync((int)Math.Min(remain, 200), ct);
-                f = _frame;
-                if (f is not null && (DateTime.Now - _provider.LastFrameAt).TotalMilliseconds < StaleFrameMs)
+                if (TryFreshFrame() is { } current)
                 {
                     MarkFreshFrame();
-                    return f;
+                    return current;
                 }
             }
 
@@ -401,8 +438,7 @@ public sealed class ObservationService : IDisposable
 
         LogInternal($"画面捕获中断（{reason}），重建捕获会话…", LogLevel.Warn);
 
-        _frame = null;
-        _lastOcrFrame = null;
+        ClearFrameEvidence();
         try { _provider.Stop(); } catch { } // 会话已失效时 Stop 可能抛异常，兜住走重建
         await Task.Delay(500, ct);
 
@@ -430,24 +466,66 @@ public sealed class ObservationService : IDisposable
     /// 不含画面分类——由 BotEngine 调用 ProbeEngine 完成。
     /// 返回值带分段耗时（取帧 / 指纹 / OCR），供引擎做性能埋点（P1-14）。
     /// </summary>
-    public async Task<ObserveResult> ObserveAsync(CancellationToken ct, int ocrIntervalMs)
+    public async Task<ObserveResult> ObserveAsync(CancellationToken ct, int ocrIntervalMs, bool afterInput = false)
     {
-        long tFrame0 = Environment.TickCount64;
-        var f = await WaitForFreshFrameAsync(ct);
-        long frameWaitMs = Environment.TickCount64 - tFrame0;
+        long frameStarted = Environment.TickCount64;
+        var (frame, generation) = await WaitForFrameWithGenerationAsync(ct);
+        long frameWaitMs = Environment.TickCount64 - frameStarted;
+        FrameData? cachedFrame;
+        OcrResult cachedOcr;
+        long cachedTick;
+        lock (_evidenceGate)
+        {
+            if (generation != _captureGeneration)
+                return new ObserveResult(frame, OcrResult.Empty, frameWaitMs, 0, 0,
+                    OcrMatchesFrame: false, CaptureGeneration: generation);
+            cachedFrame = _lastOcrFrame;
+            cachedOcr = _lastOcr;
+            cachedTick = _lastOcrTick;
+        }
 
-        long now = Environment.TickCount64;
+        long compareStarted = Environment.TickCount64;
+        bool same = SameFrameEvidence(cachedFrame, frame);
+        long compareMs = Environment.TickCount64 - compareStarted;
+        bool due = IsOcrDue(Environment.TickCount64 - cachedTick, ocrIntervalMs,
+            cachedFrame is not null, same, afterInput);
+        bool recognize = due && !same;
 
-        // ---- observe 合并路径：一次往返拿帧指纹 +（可选）YOLO/OCR ----
-        // 只在侧车捕获在跑时启用；任何异常/空结果都回退下面的进程内链路。
+        ObserveResult Complete(OcrResult ocr, SidecarObserveResult? sidecar, long ocrMs)
+        {
+            lock (_evidenceGate)
+            {
+                // Reset or provider switch invalidates any work in flight from the old source.
+                if (generation != _captureGeneration)
+                    return new ObserveResult(frame, OcrResult.Empty, frameWaitMs,
+                        compareMs, ocrMs, OcrMatchesFrame: false, CaptureGeneration: generation);
+                if (sidecar is { DetectDone: true })
+                {
+                    lock (_detsGate)
+                    {
+                        _roundDetsFrame = frame;
+                        _roundDets = sidecar.Detections;
+                    }
+                }
+                if (due)
+                {
+                    _lastOcrFrame = frame;
+                    _lastOcr = ocr;
+                    Interlocked.Exchange(ref _lastOcrTick, Environment.TickCount64);
+                }
+                // Matching the old sampled/masked hash alone never authorizes action.
+                return new ObserveResult(frame, ocr, frameWaitMs, compareMs, ocrMs,
+                    OcrMatchesFrame: same || recognize, Recognized: recognize, CaptureGeneration: generation);
+            }
+        }
+
         if (SidecarObserver is { } sidecar)
         {
-            bool ocrDue = now - _lastOcrTick >= ocrIntervalMs || _lastOcr is null;
-            long tSide = Environment.TickCount64;
-            SidecarObserveResult? r = null;
+            long sideStarted = Environment.TickCount64;
+            SidecarObserveResult? result = null;
             try
             {
-                r = await sidecar(f, new SidecarObserveRequest(ocrDue, true, _osdMaskRects), ct);
+                result = await sidecar(frame, new SidecarObserveRequest(recognize, true, null), ct);
             }
             catch (OperationCanceledException)
             {
@@ -457,39 +535,11 @@ public sealed class ObservationService : IDisposable
             {
                 LogInternal($"[sidecar] observe 失败：{ex.Message}", LogLevel.Warn);
             }
-            if (r is not null)
+            if (result is not null)
             {
                 _sidecarObserveFailures = 0;
-                if (r.DetectDone)
-                {
-                    lock (_detsGate)
-                    {
-                        _roundDetsFrame = f;
-                        _roundDets = r.Detections;
-                    }
-                }
-                if (!ocrDue && _lastOcr is { } cachedOcr)
-                {
-                    _lastOcrFrame = f;
-                    return new ObserveResult(f, cachedOcr, frameWaitMs, 0, 0);
-                }
-                // 静帧去重：指纹来自侧车（同算法），命中直接复用上次识别
-                if (_lastOcr is { } prevOcr && _lastOcrHash is { } prevHash && prevHash == r.Hash)
-                {
-                    _lastOcrTick = Environment.TickCount64;
-                    _lastOcrFrame = f;
-                    return new ObserveResult(f, prevOcr, frameWaitMs, 0, 0);
-                }
-                var sidecarOcr = r.Ocr ?? await _ocr.RecognizeAsync(f, ct);
-                var sidecarMasks = sidecarOcr.OsdMaskRects.Count > 0 ? sidecarOcr.OsdMaskRects : null;
-                if (!MaskRectsEqual(_osdMaskRects, sidecarMasks))
-                    _osdMaskRects = sidecarMasks;
-                _lastOcrFrame = f;
-                _lastOcr = sidecarOcr;
-                _lastOcrHash = r.Hash; // 指纹由侧车算好，省掉主进程每帧全帧扫描
-                _lastOcrTick = Environment.TickCount64;
-                return new ObserveResult(f, sidecarOcr, frameWaitMs, 0,
-                    Environment.TickCount64 - tSide);
+                var words = recognize ? result.Ocr ?? await _ocr.RecognizeAsync(frame, ct) : cachedOcr;
+                return Complete(words, result, recognize ? Environment.TickCount64 - sideStarted : 0);
             }
             if (++_sidecarObserveFailures >= 2)
             {
@@ -498,52 +548,26 @@ public sealed class ObservationService : IDisposable
             }
         }
 
-        if (now - _lastOcrTick < ocrIntervalMs && _lastOcr is not null)
-            return new ObserveResult(f, _lastOcr, frameWaitMs, 0, 0);
-
-        // 静帧去重：画面与上次 OCR 帧相同（等待页/静止菜单的常态）→ 识别结果必然
-        // 相同，跳过全帧 OCR——PP-OCR CPU 全帧一次几百 ms，是观察循环最大单项 CPU。
-        // 命中时返回【新帧】+ 缓存识别，YOLO 仍按新帧节奏跑，不被 OCR 绑死。
-        // 指纹只算【一次】：旧实现判断时一次、存缓存时又一次，同一帧 3.7MB 白扫两遍。
-        long tHash0 = Environment.TickCount64;
-        var masks = _osdMaskRects;
-        ulong hash = HashBgra(f, masks);
-        long hashMs = Environment.TickCount64 - tHash0;
-
-        if (_lastOcrHash is { } lastHash && hash == lastHash && _lastOcr is not null)
-        {
-            _lastOcrTick = Environment.TickCount64; // 视同一次 OCR 周期，维持节流节奏
-            // 同步更新帧引用（审查修复④）：否则后续节流命中会返回更旧的 _lastOcrFrame，
-            // 且 BotEngine 靠引用相等判缓存复用，静帧时每次新帧对象都会让 YOLO 白跑。
-            _lastOcrFrame = f;
-            return new ObserveResult(f, _lastOcr, frameWaitMs, hashMs, 0);
-        }
+        if (!recognize)
+            return Complete(cachedOcr, null, 0);
 
         await Task.Yield();
-        long tOcr0 = Environment.TickCount64;
-        var ocr = await _ocr.RecognizeAsync(f, ct);
-        long ocrMs = Environment.TickCount64 - tOcr0;
-        var nextMasks = ocr.OsdMaskRects.Count > 0 ? ocr.OsdMaskRects : null;
-        if (!MaskRectsEqual(masks, nextMasks))
-        {
-            _osdMaskRects = nextMasks;
-            hash = HashBgra(f, nextMasks);
-        }
-        _lastOcrFrame = f;
-        _lastOcr = ocr;
-        _lastOcrHash = hash;
-        _lastOcrTick = Environment.TickCount64;
-        return new ObserveResult(f, ocr, frameWaitMs, hashMs, ocrMs);
+        long ocrStarted = Environment.TickCount64;
+        var localOcr = await _ocr.RecognizeAsync(frame, ct);
+        return Complete(localOcr, null, Environment.TickCount64 - ocrStarted);
     }
 
-    private static bool MaskRectsEqual(IReadOnlyList<OcrMaskRect>? a, IReadOnlyList<OcrMaskRect>? b)
+    // A vectorized byte comparison stops at the first difference and avoids running OCR on stable menus.
+    internal static bool SameFrameEvidence(FrameData? cached, FrameData current) =>
+        cached is not null && cached.Width == current.Width && cached.Height == current.Height &&
+        (ReferenceEquals(cached, current) || cached.Bgra.AsSpan().SequenceEqual(current.Bgra));
+
+    internal static bool IsOcrDue(long elapsedMs, int intervalMs, bool hasOcrFrame,
+        bool samePixels, bool afterInput)
     {
-        int ca = a?.Count ?? 0, cb = b?.Count ?? 0;
-        if (ca == 0 && cb == 0) return true;
-        if (ca != cb || a is null || b is null) return false;
-        for (int i = 0; i < ca; i++)
-            if (a[i] != b[i]) return false;
-        return true;
+        // One early refresh after input changed the frame, never more often than 220 ms.
+        return !hasOcrFrame || elapsedMs >= intervalMs ||
+            (afterInput && !samePixels && elapsedMs >= Math.Min(intervalMs, 220));
     }
 
     internal static ulong HashBgra(FrameData f) => HashBgra(f, null);
@@ -644,11 +668,12 @@ public sealed class GameWindowClosedException(string message) : InvalidOperation
 
 /// <summary>
 /// 一次观察的产物 + 分段耗时（毫秒）：<see cref="FrameWaitMs"/> 等新鲜帧、
-/// <see cref="HashMs"/> 静态帧指纹、<see cref="OcrMs"/> OCR 推理（0 = 命中缓存未跑）。
+/// <see cref="HashMs"/> 静态帧比较、<see cref="OcrMs"/> OCR 推理（0 = 命中缓存未跑）。
 /// 供引擎做性能埋点，不参与任何判定。
 /// </summary>
 public readonly record struct ObserveResult(
-    FrameData Frame, OcrResult Ocr, long FrameWaitMs, long HashMs, long OcrMs);
+    FrameData Frame, OcrResult Ocr, long FrameWaitMs, long HashMs, long OcrMs,
+    bool OcrMatchesFrame = true, bool Recognized = false, long CaptureGeneration = 0);
 
 /// <summary>observe 请求：WantOcr 由 OCR 节流决定；WantDetect 表示希望顺带跑检测。</summary>
 public readonly record struct SidecarObserveRequest(

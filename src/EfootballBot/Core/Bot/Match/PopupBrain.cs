@@ -24,6 +24,11 @@ public enum PopupAction
     UpThenConfirm,
     /// <summary>下×1 挪到推进键再按 A（光标停在上方「取消/返回」上时）。</summary>
     DownThenConfirm,
+    /// <summary>只移动；下一帧重新检查焦点，绝不预排 A。</summary>
+    MoveUp,
+    MoveDown,
+    MoveLeft,
+    MoveRight,
 }
 
 /// <summary>弹窗里识别到的一枚按钮。<paramref name="Luma"/> 是按钮底色中位亮度（判定高光用），<paramref name="Accent"/> 是青蓝填充占比。</summary>
@@ -392,39 +397,51 @@ public static class PopupBrain
         => w.CenterY >= DialogWordMinY && w.CenterY <= DialogWordMaxY &&
            w.CenterX >= DialogWordMinX && w.CenterX <= DialogWordMaxX;
 
-    /// <summary>
-    /// 重连弹窗这一轮按什么：焦点已在「重试」→ 直接 A；焦点在「取消」/判不出 → 向下挪一格再 A；
-    /// 「重试」在上方（换皮版式）→ 向上挪一格。绝不返回「直接 A 在未知焦点上」。
-    /// </summary>
+    /// <summary>重连只在本帧确认「重试」有焦点时按 A；方向位移和确认不得在同一拍发出。</summary>
     public static PopupAction DecideReconnect(FrameData? frame, OcrResult? ocr, out string note)
     {
-        // 只认弹窗带里的整词：老代码用 FindButton/FindFirst（任意位置的子串都算），
-        // 活动页/加载页的碎词也能当「重试」，2026-11-20 15:23 就是这么在活页面上乱按的。
-        // 现在和判定用同一套取词（FindRetryWord / FindCancelWord），判得出才按得着。
         var retry = ocr is null ? null : FindRetryWord(ocr);
         var cancel = ocr is null ? null : FindCancelWord(ocr);
-        if (retry is null)
+        if (frame is null || retry is null || cancel is null)
         {
-            // 读不出按钮：弹窗默认焦点就在「取消」上（实机），先下移一格再 A 才不会自我取消
-            note = "没读到「重试」按钮：按默认焦点在「取消」处理 → 下移一格再 A";
-            return PopupAction.DownThenConfirm;
+            note = "未完整识别重连按钮，等待下一帧";
+            return PopupAction.None;
         }
-        if (frame is not null && cancel is not null)
+
+        var options = new[] { FromWord(retry, true), FromWord(cancel, false) };
+        return DecideVerifiedFocus(frame, options, out note);
+
+        PopupButton FromWord(OcrWord word, bool confirm) =>
+            new(word.NormText, confirm, word.CenterX, word.CenterY, word.H,
+                BandLuma(frame, word), AccentShare(frame, word));
+    }
+
+    /// <summary>在同一画面上验证唯一推进键及聚焦键。只移动到相邻项；不提前确认。</summary>
+    internal static PopupAction DecideVerifiedFocus(
+        FrameData? frame, IReadOnlyList<PopupButton> buttons, out string note)
+    {
+        note = "弹窗焦点不明确，等待下一帧";
+        if (frame is null || buttons.Count != 2)
+            return PopupAction.None;
+        var target = buttons.FirstOrDefault(b => b.IsConfirm);
+        if (target is null || buttons.All(b => b.IsConfirm))
+            return PopupAction.None;
+        var focused = Focused(buttons);
+        if (focused is null)
+            return PopupAction.None;
+        if (focused.IsConfirm)
         {
-            bool retryLit = AccentShare(frame, retry) >= FocusedAccentShare;
-            bool cancelLit = AccentShare(frame, cancel) >= FocusedAccentShare;
-            if (retryLit && !cancelLit)
-            {
-                note = "焦点已在「重试」→ 直接 A";
-                return PopupAction.PressConfirm;
-            }
-            bool retryBelow = retry.CenterY > cancel.CenterY;
-            note = (cancelLit ? "焦点在「取消」" : "焦点读不出") +
-                   $"，「重试」在{(retryBelow ? "下" : "上")}方 → 挪一格再 A";
-            return retryBelow ? PopupAction.DownThenConfirm : PopupAction.UpThenConfirm;
+            note = $"焦点已确认在「{focused.Label}」→ A";
+            return PopupAction.PressConfirm;
         }
-        note = "缺像素帧/「取消」没读到：焦点不可判定，按默认焦点（取消）处理 → 下移一格再 A";
-        return PopupAction.DownThenConfirm;
+        double dx = target.CenterX - focused.CenterX;
+        double dy = target.CenterY - focused.CenterY;
+        if (Math.Max(Math.Abs(dx), Math.Abs(dy)) < Math.Max(0.02, Math.Max(target.H, focused.H)))
+            return PopupAction.None;
+        note = $"从「{focused.Label}」移向「{target.Label}」，下一帧复核";
+        return Math.Abs(dx) > Math.Abs(dy)
+            ? (dx > 0 ? PopupAction.MoveRight : PopupAction.MoveLeft)
+            : (dy > 0 ? PopupAction.MoveDown : PopupAction.MoveUp);
     }
 
     /// <summary>面板亮度阈值：实机弹窗面板是 200–232 浅灰，聚焦键青蓝（RGB 33,150,243）亮度 131。</summary>

@@ -99,12 +99,12 @@ internal sealed class SidecarOcrBackend : IOcrBackend
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             var client = await EnsureClientAsync(ct).ConfigureAwait(false);
-            var fromCapture = ReferenceEquals(client, VisionSidecarRuntime.SharedClient)
-                              && VisionSidecarRuntime.MatchesCapturedFrame(frame);
+            // Mutable latest capture can advance before the sidecar handles the RPC.
+            // The upload-ring sequence identifies these exact pixels on every request.
             OcrResult result;
             try
             {
-                result = await client.RecognizeAsync(frame, fromCapture, ct).ConfigureAwait(false);
+                result = await client.RecognizeAsync(frame, fromCapture: false, ct).ConfigureAwait(false);
             }
             catch (InvalidOperationException ex) when (ex.Message.Contains("无响应", StringComparison.Ordinal))
             {
