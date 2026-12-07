@@ -1,4 +1,4 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import { useMotion } from "../motion";
 import type { DayStatPoint } from "../api";
@@ -189,6 +189,9 @@ export const WeekChart = memo(function WeekChart({
   chrome?: boolean;
 }) {
   const { reduced } = useMotion();
+  const chartId = `week-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
+  const fillId = `${chartId}-fill`;
+  const lineId = `${chartId}-line`;
   const containerRef = useRef<HTMLDivElement>(null);
   const capsuleRef = useRef<HTMLDivElement>(null);
   const linePathRef = useRef<SVGPathElement>(null);
@@ -204,7 +207,6 @@ export const WeekChart = memo(function WeekChart({
   const [capsuleW, setCapsuleW] = useState(0);
   // 开场只播一次（窗口缩放重画不重播，与 C# 一致）。
   const [introDone, setIntroDone] = useState(false);
-  const animateIntro = !reduced && !introDone;
   // B1：周期 / 模式 / 缩放窗口（[start, end] 为天数索引浮点；null = 全量）。
   // 受控时以 props 为准（首页取数参数），内部状态只作 chrome 工具条的回退。
   const [periodInner, setPeriodInner] = useState<Period>(7);
@@ -263,9 +265,9 @@ export const WeekChart = memo(function WeekChart({
     [period, safeDaysAll],
   );
   const max = Math.max(1, ...safeDays.map((d) => d.matches));
-  // F16：7 天全零时曲线与基线重合几乎看不见——全零时把线抬到绘图区
-  // 15% 高处并画成虚线（仍是曲线-only，不加柱状图）。
+  // 全零不抬高数据：在零刻度画一条清楚的虚线，不伪造趋势。
   const allZero = safeDays.length > 0 && safeDays.every((d) => d.matches === 0);
+  const animateIntro = !reduced && !introDone && !allZero;
 
   const count = safeDays.length;
   const viewStart = view?.start ?? 0;
@@ -286,10 +288,10 @@ export const WeekChart = memo(function WeekChart({
       x: PLOT_PAD_X + ((i - viewStart) * spanW) / span,
       y:
         baselineY -
-        ((baselineY - PLOT_TOP) * (allZero ? 0.15 : d.matches / max)),
+        ((baselineY - PLOT_TOP) * (d.matches / max)),
     }));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [width, safeDays, max, baselineY, allZero, viewStart, viewEnd]);
+  }, [width, safeDays, max, baselineY, viewStart, viewEnd]);
 
   const lineD = useMemo(
     () => (pts.length >= 2 ? buildSplinePath(pts, PLOT_TOP, baselineY) : ""),
@@ -723,13 +725,15 @@ export const WeekChart = memo(function WeekChart({
             style={{ overflow: "hidden", display: "block" }}
           >
             <defs>
-              <linearGradient id="week-fill" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" style={{ stopColor: "var(--accent)", stopOpacity: 0.18 }} />
-                <stop offset="55%" style={{ stopColor: "var(--accent)", stopOpacity: 0.055 }} />
+              {/* 用绘图区坐标而不是路径的包围盒，常数序列的水平线也有渐变。 */}
+              <linearGradient id={fillId} gradientUnits="userSpaceOnUse" x1={0} y1={PLOT_TOP} x2={0} y2={baselineY}>
+                <stop offset="0%" style={{ stopColor: "var(--accent)", stopOpacity: 0.23 }} />
+                <stop offset="58%" style={{ stopColor: "var(--accent)", stopOpacity: 0.065 }} />
                 <stop offset="100%" style={{ stopColor: "var(--accent)", stopOpacity: 0 }} />
               </linearGradient>
-              <linearGradient id="week-line" x1="0" y1="0" x2="1" y2="0">
-                <stop offset="0%" style={{ stopColor: "var(--accent)", stopOpacity: 0.72 }} />
+              <linearGradient id={lineId} gradientUnits="userSpaceOnUse" x1={PLOT_PAD_X} y1={0} x2={Math.max(PLOT_PAD_X + 1, width - PLOT_PAD_X)} y2={0}>
+                <stop offset="0%" style={{ stopColor: "var(--accent)", stopOpacity: 0.86 }} />
+                <stop offset="72%" style={{ stopColor: "var(--accent)" }} />
                 <stop offset="100%" style={{ stopColor: "var(--accent-glow)" }} />
               </linearGradient>
             </defs>
@@ -745,6 +749,7 @@ export const WeekChart = memo(function WeekChart({
               strokeDasharray="3 4"
               opacity={0.45}
             />
+            {!allZero && (
             <line
               x1={pts[0].x}
               x2={pts[pts.length - 1].x}
@@ -754,12 +759,13 @@ export const WeekChart = memo(function WeekChart({
               strokeWidth={1}
               opacity={0.75}
             />
+            )}
 
             {/* 面积填充（开场 35% 处起淡入 300ms）；全零时不画填充 */}
             {!allZero && (
             <motion.path
               d={fillD}
-              fill="url(#week-fill)"
+              fill={`url(#${fillId})`}
               initial={{ opacity: animateIntro ? 0 : 1 }}
               animate={{ opacity: 1 }}
               transition={
@@ -769,15 +775,20 @@ export const WeekChart = memo(function WeekChart({
               }
             />
             )}
-            {/* 光晕 + 主线：描绘展开 1000ms */}
+            {/* 全零序列保留真正虚线；普通序列才做主线开场动画。 */}
+            {allZero ? (
+              <path d={lineD} fill="none" stroke="var(--text-muted)"
+                strokeWidth={1.5} strokeDasharray="4 5" strokeLinecap="round" opacity={0.64} />
+            ) : (
+            <>
             <motion.path
               d={lineD}
               fill="none"
               stroke="var(--accent)"
-              strokeWidth={4.5}
+              strokeWidth={5}
               strokeLinecap="round"
               strokeLinejoin="round"
-              opacity={0.14}
+              opacity={0.10}
               initial={{ pathLength: animateIntro ? 0 : 1 }}
               animate={{ pathLength: 1 }}
               transition={
@@ -790,11 +801,10 @@ export const WeekChart = memo(function WeekChart({
               ref={linePathRef}
               d={lineD}
               fill="none"
-              stroke="url(#week-line)"
-              strokeWidth={2}
+              stroke={`url(#${lineId})`}
+              strokeWidth={2.5}
               strokeLinecap="round"
               strokeLinejoin="round"
-              strokeDasharray={allZero ? "6 4" : undefined}
               initial={{ pathLength: animateIntro ? 0 : 1 }}
               animate={{ pathLength: 1 }}
               transition={
@@ -804,8 +814,10 @@ export const WeekChart = memo(function WeekChart({
               }
               onAnimationComplete={() => setIntroDone(true)}
             />
+            </>
+            )}
 
-            {/* 数据点：0 场历史天不画，今日配柔光外环 */}
+            {/* 数据点：历史点压低存在感，今日保留细描边。 */}
             {pts.map((pt, i) => {
               const hot = i === safeDays.length - 1;
               const empty = safeDays[i].matches === 0;
@@ -813,12 +825,12 @@ export const WeekChart = memo(function WeekChart({
               const frac = safeDays.length > 1 ? i / (safeDays.length - 1) : 0;
               return (
                 <g key={i}>
-                  {hot && (
+                  {hot && !allZero && (
                     <motion.circle
                       cx={pt.x}
                       cy={pt.y}
-                      r={7.5}
-                      style={{ fill: "var(--accent)", opacity: 0.15, transformBox: "fill-box", transformOrigin: "center" }}
+                      r={7}
+                      style={{ fill: "none", stroke: "var(--accent)", strokeWidth: 1, opacity: 0.38, transformBox: "fill-box", transformOrigin: "center" }}
                       initial={{ scale: animateIntro ? 0 : 1 }}
                       animate={{ scale: 1 }}
                       transition={
@@ -831,15 +843,11 @@ export const WeekChart = memo(function WeekChart({
                   <motion.circle
                     cx={pt.x}
                     cy={pt.y}
-                    r={hot ? 3.5 : 2.6}
+                    r={hot ? 3.8 : 2.5}
                     style={{
-                      fill: hot
-                        ? empty
-                          ? "var(--accent)"
-                          : "var(--accent-glow)"
-                        : "var(--accent)",
-                      stroke: hot ? "rgba(255,255,255,0.9)" : "rgba(16,16,20,0.69)",
-                      strokeWidth: hot ? 1.5 : 1,
+                      fill: allZero ? "var(--surface-elevated)" : hot ? "var(--accent-glow)" : "var(--accent)",
+                      stroke: allZero ? "var(--text-muted)" : hot ? "var(--text-primary)" : "var(--bg)",
+                      strokeWidth: hot ? 1.2 : 1,
                       transformBox: "fill-box",
                       transformOrigin: "center",
                     }}
