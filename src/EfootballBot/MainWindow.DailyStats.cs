@@ -179,8 +179,8 @@ public partial class MainWindow
         ClearWeekCrosshairRefs();
         int max = Math.Max(1, week.Max(w => w.Matches));
 
-        var glowColor = (TryFindResource("AccentGlow") as SolidColorBrush)?.Color ?? Colors.White;
-        var accentColor = (TryFindResource("Accent") as SolidColorBrush)?.Color ?? Colors.White;
+        var glowColor = (TryFindResource("AccentGlow") as SolidColorBrush)?.Color ?? Color.FromRgb(0xC0, 0x84, 0xFC);
+        var accentColor = (TryFindResource("Accent") as SolidColorBrush)?.Color ?? Color.FromRgb(0x8B, 0x5C, 0xF6);
 
         // 折线点位：x 铺满左右边距，y 按场次映射到 plotTop..plotBottom。
         double cw = CvWeekLine.ActualWidth;
@@ -404,8 +404,8 @@ public partial class MainWindow
             || _weekIntroFracs is null || _weekIntroWeek is null) return;
         progress = Math.Clamp(progress, 0, 1);
         double offset = _weekIntroTotalLen * (1 - progress);
-        _weekIntroLine.StrokeDashOffset = offset / _weekIntroLine.StrokeThickness;
-        _weekIntroHalo.StrokeDashOffset = offset / _weekIntroHalo.StrokeThickness;
+        _weekIntroLine.StrokeDashOffset = offset;
+        _weekIntroHalo.StrokeDashOffset = offset;
         _weekIntroFlatGeo.GetPointAtFractionLength(progress, out Point pt, out _);
         _weekIntroTravel.X = pt.X;
         _weekIntroTravel.Y = pt.Y;
@@ -538,8 +538,6 @@ public partial class MainWindow
         _weekLinePlotTop = plotTop;
         _weekLineBaselineY = baselineY;
 
-        bool allZero = week.All(day => day.Matches == 0);
-
         // 像素对齐的 50% 虚线参考线与底部基线（与曲线左右端点对齐，避免 XAML 硬编码边距错位）
         double midY = Math.Round((plotTop + baselineY) / 2.0) + 0.5;
         var midGuide = new System.Windows.Shapes.Line
@@ -563,7 +561,7 @@ public partial class MainWindow
         };
         baseGuide.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty, "Divider");
         CvWeekLine.Children.Add(midGuide);
-        if (!allZero) CvWeekLine.Children.Add(baseGuide);
+        CvWeekLine.Children.Add(baseGuide);
 
         double[] tangents = ComputeMonotoneTangents(pts);
         var lineGeo = new StreamGeometry();
@@ -589,54 +587,42 @@ public partial class MainWindow
 
         var fillBrush = new LinearGradientBrush
         {
-            MappingMode = BrushMappingMode.Absolute,
-            StartPoint = new Point(0, plotTop),
-            EndPoint = new Point(0, baselineY),
+            StartPoint = new Point(0, 0),
+            EndPoint = new Point(0, 1),
         };
-        fillBrush.GradientStops.Add(new GradientStop(Color.FromArgb(0x26, accent.R, accent.G, accent.B), 0.0));
-        fillBrush.GradientStops.Add(new GradientStop(Color.FromArgb(0x0B, accent.R, accent.G, accent.B), 0.55));
+        fillBrush.GradientStops.Add(new GradientStop(Color.FromArgb(0x2E, accent.R, accent.G, accent.B), 0.0));
+        fillBrush.GradientStops.Add(new GradientStop(Color.FromArgb(0x0E, accent.R, accent.G, accent.B), 0.55));
         fillBrush.GradientStops.Add(new GradientStop(Color.FromArgb(0x00, accent.R, accent.G, accent.B), 1.0));
         fillBrush.Freeze();
         var fillPath = new System.Windows.Shapes.Path { Data = fillGeo, Fill = fillBrush };
 
-        // 光晕：柔和内敛（5.5px / 0.11 透明），不发白不糊
+        // 光晕：柔和内敛（4.5px / 0.14 透明），不发白不糊
         var haloBrush = new SolidColorBrush(accent);
         haloBrush.Freeze();
         var haloPath = new System.Windows.Shapes.Path
         {
-            Data = lineGeo, Stroke = haloBrush, StrokeThickness = 5.5, Opacity = 0.11,
+            Data = lineGeo, Stroke = haloBrush, StrokeThickness = 4.5, Opacity = 0.14,
             StrokeLineJoin = PenLineJoin.Round,
             StrokeStartLineCap = PenLineCap.Round,
             StrokeEndLineCap = PenLineCap.Round,
         };
 
-        // 按绘图区的绝对横坐标渐变，水平数据不会因为几何高度为零而丢颜色。
+        // 主线：2px 渐变，从柔和 Accent 过渡到高光 Glow
         var lineBrush = new LinearGradientBrush(
-            Color.FromArgb(0xE0, accent.R, accent.G, accent.B),
+            Color.FromArgb(0xB8, accent.R, accent.G, accent.B),
             glow,
-            pts[0], new Point(pts[^1].X, pts[0].Y))
-        {
-            MappingMode = BrushMappingMode.Absolute,
-        };
+            new Point(0, 0), new Point(1, 0));
         lineBrush.Freeze();
         var linePath = new System.Windows.Shapes.Path
         {
-            Data = lineGeo, Stroke = lineBrush, StrokeThickness = allZero ? 1.5 : 2.5,
+            Data = lineGeo, Stroke = lineBrush, StrokeThickness = 2.0,
             StrokeLineJoin = PenLineJoin.Round,
             StrokeStartLineCap = PenLineCap.Round,
             StrokeEndLineCap = PenLineCap.Round,
         };
 
-        if (allZero)
-        {
-            linePath.Opacity = 0.58;
-            linePath.StrokeDashArray = new DoubleCollection { 3, 3 };
-        }
-        else
-        {
-            CvWeekLine.Children.Add(fillPath);
-            CvWeekLine.Children.Add(haloPath);
-        }
+        CvWeekLine.Children.Add(fillPath);
+        CvWeekLine.Children.Add(haloPath);
         CvWeekLine.Children.Add(linePath);
 
         // 极简数据点：0 场历史天不画大圆珠，保留干净基线；有场次天用小圆点；今日配柔光外环 + 亮心
@@ -646,7 +632,7 @@ public partial class MainWindow
         {
             bool hot = i == week.Length - 1;
             bool empty = week[i].Matches == 0;
-            if (allZero || (!hot && empty)) continue;
+            if (!hot && empty) continue;
             if (hot)
             {
                 const double rRing = 7.5;
@@ -654,7 +640,7 @@ public partial class MainWindow
                 {
                     Width = rRing * 2,
                     Height = rRing * 2,
-                    Fill = new SolidColorBrush(Color.FromArgb(0x18, accent.R, accent.G, accent.B)),
+                    Fill = new SolidColorBrush(Color.FromArgb(0x26, accent.R, accent.G, accent.B)),
                     IsHitTestVisible = false,
                 };
                 Canvas.SetLeft(ring, pts[i].X - rRing);
@@ -663,13 +649,13 @@ public partial class MainWindow
                 dots.Add(ring);
                 dotEntries.Add((ring, i));
 
-                const double r = 4.0;
+                const double r = 3.5;
                 var dot = new System.Windows.Shapes.Ellipse
                 {
                     Width = r * 2,
                     Height = r * 2,
-                    Fill = (TryFindResource("GlassBg") as Brush) ?? Brushes.Black,
-                    Stroke = new SolidColorBrush(glow),
+                    Fill = new SolidColorBrush(empty ? accent : glow),
+                    Stroke = new SolidColorBrush(Color.FromArgb(0xE6, 0xFF, 0xFF, 0xFF)),
                     StrokeThickness = 1.5,
                     IsHitTestVisible = false,
                 };
@@ -779,7 +765,6 @@ public partial class MainWindow
         // 开场动画：每次进入首页播一次（进首页时重置标志，见 EnterHomeStats）。
         // 已起播的开场被重建打断后不再重播；尚在等待起播时被打断不消耗本次开场，下次重建还能播（R1）。
         // 减弱动态开时直接显示终态；画布不可见时不消耗这一次。
-        if (allZero) return; // 静态零基线，不绘制开场动画。
         PathGeometry flatGeo = lineGeo.GetFlattenedPathGeometry();
         (double totalLen, double[] pointFracs) = MeasureWeekLine(flatGeo, pts);
         // R1：这里只决定“是否建开场”，不置标志——减弱动态开、画布不可见、画布还没量出尺寸时
@@ -799,12 +784,10 @@ public partial class MainWindow
 
         // 1. 线与光晕描绘展开：dashoffset 由下面的进度动画统一驱动（totalLen → 0，1000ms），
         //    不再各建 DoubleAnimation——线与圆点必须共用同一个缓动后的进度，否则会错位。
-        double lineDash = totalLen / linePath.StrokeThickness;
-        double haloDash = totalLen / haloPath.StrokeThickness;
-        linePath.StrokeDashArray = new DoubleCollection { lineDash };
-        linePath.StrokeDashOffset = lineDash;
-        haloPath.StrokeDashArray = new DoubleCollection { haloDash };
-        haloPath.StrokeDashOffset = haloDash;
+        linePath.StrokeDashArray = new DoubleCollection { totalLen };
+        linePath.StrokeDashOffset = totalLen;
+        haloPath.StrokeDashArray = new DoubleCollection { totalLen };
+        haloPath.StrokeDashOffset = totalLen;
 
         // 2. 面积淡入：从 35% 处开始，300ms
         fillPath.Opacity = 0;
