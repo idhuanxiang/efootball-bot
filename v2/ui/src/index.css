@@ -38,27 +38,32 @@
 }
 
 html[data-theme="obsidian"] {
-  --bg: #090a0c;
-  --accent: #edf0f5;
-  --accent-hover: #ffffff;
-  --accent-glow: #d9dfe8;
-  --on-accent: #101319;
-  --card: #d1d8e21a;
-  --side-left: #090a0da3;
-  --brand-from: #797f8a;
-  --brand-to: #252831;
-  --glass-top: #c9d1df2c;
-  --glass-mid: #8a93a222;
-  --glass-low: #13151a15;
-  --glass-edge: #d8dee85c;
-  --text-primary: #f1f3f7;
-  --focus-ring: #dde5f4e0;
-  --border: #c5cfde27;
-  --border-strong: #d8e0ed40;
+  --bg: #101114;
+  --accent: #78b1ff;
+  --accent-hover: #96c2ff;
+  --accent-glow: #8bbaff;
+  --on-accent: #08182e;
+  --card: #a6b2c018;
+  --side-left: #111215d1;
+  --brand-from: #7b8495;
+  --brand-to: #303743;
+  --glass-top: #b1bfd827;
+  --glass-mid: #78849a18;
+  --glass-low: #16181e13;
+  --glass-edge: #e6f0ff76;
+  --text-primary: #f5f4f2;
+  --focus-ring: #8cbcff;
+  --border: #bec6d323;
+  --border-strong: #cbd3e339;
   --glass-ambient: 2%;
-  --glass-panel-lift: 8%;
-  --titlebar-lift: 7%;
-  --card-glass: color-mix(in srgb, #14161b 82%, transparent);
+  --glass-panel-lift: 6%;
+  --titlebar-lift: 5%;
+  --card-glass: color-mix(in srgb, #1a1d25 78%, transparent);
+  --glass-edge-sheen: linear-gradient(112deg,
+    rgb(225 237 255 / calc(var(--glass-tint, 50) * 0.001)), transparent 21%,
+    transparent 81%, rgb(145 185 250 / calc(var(--glass-tint, 50) * 0.0007)));
+  --text-secondary: #d0d0d3;
+  --text-muted: #bbc0c8;
 }
 
 html[data-theme="silver"] {
@@ -165,6 +170,7 @@ html[data-world="glass"] .card {
     linear-gradient(180deg, var(--glass-mid), transparent 52%, var(--glass-low)),
     var(--card-glass) !important;
   background:
+    var(--glass-edge-sheen, none),
     radial-gradient(
       130% 42% at 12% 0%,
       color-mix(in srgb, var(--glass-top) var(--glass-strength), transparent),

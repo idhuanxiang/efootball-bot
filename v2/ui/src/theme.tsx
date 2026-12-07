@@ -30,7 +30,7 @@ export interface ThemeDef {
 }
 
 export const THEMES: readonly ThemeDef[] = [
-  { id: "obsidian", name: "黑曜极夜", en: "Obsidian", swatch: "#edf0f5", preview: "#090a0c" },
+  { id: "obsidian", name: "黑曜极夜", en: "Obsidian", swatch: "#78b1ff", preview: "#101114" },
   { id: "silver", name: "霜银流光", en: "Silver", swatch: "#bbcbe4", preview: "#0b0e14" },
   { id: "violet", name: "玄夜幻紫", en: "Violet", swatch: "#b29bff", preview: "#0c111c" },
   { id: "emerald", name: "翡翠绿茵", en: "Emerald", swatch: "#58e0ad", preview: "#070f0d" },
