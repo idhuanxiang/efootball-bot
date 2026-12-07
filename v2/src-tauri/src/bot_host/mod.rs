@@ -2231,7 +2231,7 @@ impl BotHost {
         let frame = self.frame_ring.lock().ok().and_then(|g| g.clone());
         match frame {
             Some(f) => Ok(PreviewFrameDto {
-                png_base64: base64_encode(&f.png),
+                png_base64: base64_encode(f.png().ok_or("预览帧编码失败")?),
                 width: f.width,
                 height: f.height,
                 black: f.black,
@@ -2244,19 +2244,23 @@ impl BotHost {
 
     /// 条件取帧：前端把上一次的 `at` 带回来，帧没换就返回 `None`。
     ///
-    /// 预览默认 200ms 轮询，但捕获侧的 PNG 编码节流是 500ms（`frame_ring::
+    /// 预览默认 200ms 轮询，但捕获侧的快照节流是 500ms（`frame_ring::
     /// ENCODE_MIN_INTERVAL`）：一半以上的调用拿的是同一帧。原实现每次都
     /// 克隆整张 PNG、base64 编码再走 IPC（100–300KB/次），纯界面就为
     /// 重复传输付 CPU 和带宽。把去重放到只有一份帧数据的后端，帧没变
     /// 时回一个 `null`，省掉编码与传输。
     pub fn preview_frame_if_new(&self, last_at: Option<&str>) -> Option<PreviewFrameDto> {
-        let frame = self.frame_ring.lock().ok().and_then(|g| g.clone())?;
-        let at = chrono::DateTime::<chrono::Utc>::from(frame.at).to_rfc3339();
-        if last_at.is_some_and(|prev| prev == at) {
-            return None;
-        }
+        let (frame, at) = {
+            let ring = self.frame_ring.lock().ok()?;
+            let frame = ring.as_ref()?;
+            let at = chrono::DateTime::<chrono::Utc>::from(frame.at).to_rfc3339();
+            if last_at == Some(at.as_str()) {
+                return None;
+            }
+            (frame.clone(), at)
+        };
         Some(PreviewFrameDto {
-            png_base64: base64_encode(&frame.png),
+            png_base64: base64_encode(frame.png()?),
             width: frame.width,
             height: frame.height,
             black: frame.black,
@@ -3003,7 +3007,7 @@ fn save_failure_dump(data_dir: &Path, ring: &FrameRing, state: &Arc<Mutex<HostSt
     }
     let mut saved = Vec::new();
     if let Some(frame) = ring.lock().ok().and_then(|g| g.clone()) {
-        if fs::write(dir.join("frame.png"), &frame.png).is_ok() {
+        if frame.png().is_some_and(|png| fs::write(dir.join("frame.png"), png).is_ok()) {
             saved.push("frame.png");
         }
     }
@@ -3607,17 +3611,17 @@ pub async fn set_config(
 
 /// G30：预览帧（帧环里的最新 1 帧 PNG，base64；无帧返回 Err）。
 #[tauri::command(rename_all = "snake_case")]
-pub fn preview_frame(host: State<'_, BotHost>) -> Result<PreviewFrameDto, String> {
-    host.preview_frame()
+pub async fn preview_frame(app: AppHandle) -> Result<PreviewFrameDto, String> {
+    run_blocking(app, BotHost::preview_frame).await?
 }
 
 /// 条件取帧：帧时间戳与前端带来的一致时返回 `None`，不编码、不传大对象。
 #[tauri::command(rename_all = "snake_case")]
-pub fn preview_frame_if_new(
-    host: State<'_, BotHost>,
+pub async fn preview_frame_if_new(
+    app: AppHandle,
     last_at: Option<String>,
-) -> Option<PreviewFrameDto> {
-    host.preview_frame_if_new(last_at.as_deref())
+) -> Result<Option<PreviewFrameDto>, String> {
+    run_blocking(app, move |host| host.preview_frame_if_new(last_at.as_deref())).await
 }
 
 /// 独立预览：开启（不依赖挂机会话；会话在跑时复用会话帧环，只回提示）。

@@ -851,11 +851,15 @@ fn apply_update_inner(host: &BotHost, app: &AppHandle) -> Result<String, String>
     cmd.arg("--updated");
     v2_core::hide_console_window(&mut cmd);
     if let Err(e) = cmd.spawn() {
-        let _ = fs::rename(&old, &current);
-        return Err(format!(
-            "启动新版本失败（已尝试回滚；旧版备份在 {}）：{e}",
-            old.display()
-        ));
+        let message = match fs::rename(&old, &current) {
+            Ok(()) => format!("启动新版本失败，已恢复旧版：{e}"),
+            Err(rollback) => format!(
+                "启动新版本失败（{e}），恢复旧版失败（{rollback}）。旧版备份在 {}",
+                old.display()
+            ),
+        };
+        append_update_log(&data_dir, &message);
+        return Err(message);
     }
     emit("重启中", 0, info.size);
     append_update_log(&data_dir, "新实例已启动，当前进程退出");

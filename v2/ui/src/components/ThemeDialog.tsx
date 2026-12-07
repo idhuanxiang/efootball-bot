@@ -23,6 +23,7 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
   const [tint, setTint] = useState(50);
   const [msg, setMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const origRef = useRef({
     theme,
     world: "Glass" as "Glass" | "Fluent",
@@ -58,6 +59,7 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
   }, []);
 
   const onCancel = () => {
+    if (savingRef.current) return;
     // T13：取消只恢复内存（本地主题 + 外观世界/浓度），不写配置——
     // 原版 CancelThemeOverlay 同款；保存才由 onSave 写回。
     setTheme(origRef.current.theme, { persist: false });
@@ -72,6 +74,8 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
   }, [world, tint]);
 
   const onSave = async () => {
+    if (savingRef.current) return;
+    savingRef.current = true;
     setSaving(true);
     setMsg(null);
     try {
@@ -86,6 +90,7 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
     } catch (err) {
       setMsg(friendlyInvokeError(err));
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -132,6 +137,7 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
                 // 原版 BtnThemeConfirm_Click 只在保存时写（已核对原版）。
                 onClick={() => setTheme(t.id as ThemeId, { persist: false })}
                 aria-pressed={active}
+                disabled={saving}
                 className="rounded-2xl p-2 text-left outline-none"
                 style={{
                   background: "var(--side-left)",
@@ -269,7 +275,7 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
           <AccentButton onClick={() => void onSave()} disabled={saving}>
             {saving ? "保存中…" : "保存应用"}
           </AccentButton>
-          <GhostButton onClick={onCancel}>取消</GhostButton>
+          <GhostButton onClick={onCancel} disabled={saving}>取消</GhostButton>
         </div>
       </div>
     </div>

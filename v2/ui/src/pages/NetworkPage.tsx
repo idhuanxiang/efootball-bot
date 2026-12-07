@@ -231,8 +231,10 @@ export default function NetworkPage({
     }
   }, []);
 
+  const loadingStatus = useRef(false);
   const loadStatus = useCallback(async () => {
-    if (document.hidden) return;
+    if (document.hidden || loadingStatus.current) return;
+    loadingStatus.current = true;
     try {
       const s = await netStatus();
       // 1s 轮询：监控没跑时快照几乎不变，不换引用、不重渲染 155 行目标表。
@@ -240,6 +242,8 @@ export default function NetworkPage({
       setError(null);
     } catch (err) {
       setError(friendlyInvokeError(err));
+    } finally {
+      loadingStatus.current = false;
     }
   }, []);
 

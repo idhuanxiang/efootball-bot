@@ -392,14 +392,12 @@ impl AiLadderScenario {
                         "",
                     ) {
                         if plan.target_visible {
-                            if plan.delta > 0 {
-                                self.seq.push_n(BotAction::DpadRight, plan.delta as usize);
-                            } else if plan.delta < 0 {
-                                self.seq.push_n(BotAction::DpadLeft, (-plan.delta) as usize);
-                            }
-                            self.seq.push(BotAction::Confirm);
                             self.hub_try += 1;
-                            return self.seq.next();
+                            return Some(match plan.delta.cmp(&0) {
+                                std::cmp::Ordering::Greater => BotAction::DpadRight,
+                                std::cmp::Ordering::Less => BotAction::DpadLeft,
+                                std::cmp::Ordering::Equal => BotAction::Confirm,
+                            });
                         } else if plan.delta != 0 && self.hub_scrolls < 4 {
                             if plan.delta > 0 {
                                 self.seq.push_n(BotAction::DpadRight, plan.delta as usize);

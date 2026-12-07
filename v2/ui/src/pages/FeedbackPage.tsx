@@ -14,6 +14,8 @@ import {
   SectionTitle,
 } from "../components/ui";
 
+import { FEEDBACK_GROUP_NUMBER, FEEDBACK_GROUP_URL } from "../feedback";
+
 const ISSUES_URL = "https://github.com/idhuanxiang/efootball-bot/issues";
 
 /**
@@ -64,11 +66,11 @@ export default function FeedbackPage({
     }
   };
 
-  const onOpenIssues = async () => {
+  const openFeedbackLink = async (url: string, openedMessage: string) => {
     setUrlMsg(null);
     try {
-      await openUrl(ISSUES_URL);
-      setUrlMsg("已在浏览器中打开 Issues 页");
+      await openUrl(url);
+      setUrlMsg(openedMessage);
     } catch (err) {
       setUrlMsg(friendlyInvokeError(err));
     }
@@ -132,11 +134,19 @@ export default function FeedbackPage({
           遇到 Bug、流程卡住或有新功能想法，欢迎前往 GitHub Issue 反馈，顺手附上方生成的反馈包（zip）排查更快。简单说明「卡在哪个界面、当时在跑什么模块、大概什么时候发生的」，比单独发压缩包更容易一次定位。
         </Muted>
         <div className="mt-3 flex flex-wrap items-center gap-3">
-          <AccentButton onClick={() => void onOpenIssues()}>
+          <AccentButton onClick={() => void openFeedbackLink(ISSUES_URL, "已在浏览器中打开 Issues 页")}>
             提交 Issue
           </AccentButton>
           <span className="break-all text-sm" style={{ color: "var(--text-secondary)" }}>
             {ISSUES_URL}
+          </span>
+        </div>
+        <div className="mt-3 flex flex-wrap items-center gap-3">
+          <GhostButton onClick={() => void openFeedbackLink(FEEDBACK_GROUP_URL, "已在浏览器中打开反馈Q群")}>
+            反馈Q群
+          </GhostButton>
+          <span className="text-sm" style={{ color: "var(--text-secondary)" }}>
+            也可在 QQ 中搜索群号 {FEEDBACK_GROUP_NUMBER} 加入反馈群。
           </span>
         </div>
         {urlMsg ? (

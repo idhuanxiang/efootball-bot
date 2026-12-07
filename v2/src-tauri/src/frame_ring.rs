@@ -1,11 +1,10 @@
 //! 预览帧环形缓冲（G30）与陈旧帧检测（G09-①）。
 //!
 //! - worker 线程持有的捕获器外面包一层 [`TappingCapturer`]（Windows-only）：
-//!   每拍把最新帧（降采样到 ≤640 宽后 PNG 编码）写进共享环形缓冲（最新 1 帧），
+//!   每 500ms 把缩到 ≤640 宽的快照写进共享缓冲（最新 1 帧），
 //!   宿主侧 `preview_frame` / 诊断包 / 采样都从这里取图，与 bot 决策解耦——
 //!   取帧失败、编码失败都不影响挂机。
-//! - 编码节流 500ms：200ms 节拍里最多 2fps 编码，避免 PNG 编码吃掉节拍预算
-//!   （1280×720 下采样到 640×360 的 PNG 编码实测见单测上界断言）。
+//! - 预览、采样和诊断首次读取时生成 PNG，其他读取者复用同一份编码。
 //! - [`StaleTracker`] 是纯逻辑（跨平台可单测）：`LastFrameAt` 超 10s 无新帧即
 //!   判定陈旧（与 C# `ObservationService.StaleFrameMs=10000` 同口径）；
 //!   熔断（C# `CaptureHost` 同款）：3 分钟内重建 ≥3 次，或连续 3 次重建失败 → 停机。
@@ -27,14 +26,14 @@ pub const FUSE_MAX_REBUILDS: usize = 3;
 pub const FUSE_MAX_FAILURES: u32 = 3;
 /// 预览帧最长边（宽）上限：640（预览/诊断/采样共用，省编码与磁盘）。
 pub const PREVIEW_MAX_WIDTH: u32 = 640;
-/// 两次 PNG 编码的最短间隔（节流，见模块文档）。
+/// 保存预览快照的最短间隔。
 pub const ENCODE_MIN_INTERVAL: Duration = Duration::from_millis(500);
 
-/// 最新一帧（PNG 编码后）。
-#[derive(Clone, Debug)]
+/// 最新一帧，按需编码并缓存 PNG。
+#[derive(Debug)]
 pub struct LatestFrame {
-    /// PNG 字节（RGB 8-bit，≤640 宽）。
-    pub png: Vec<u8>,
+    rgb: Vec<u8>,
+    png: std::sync::OnceLock<Option<Vec<u8>>>,
     pub width: u32,
     pub height: u32,
     /// 是否基本全黑（`Frame::mostly_black` 同口径，供停靠盲视判断用）。
@@ -42,8 +41,27 @@ pub struct LatestFrame {
     pub at: SystemTime,
 }
 
+impl LatestFrame {
+    pub fn new(rgb: Vec<u8>, width: u32, height: u32, black: bool, at: SystemTime) -> Self {
+        Self {
+            rgb,
+            png: std::sync::OnceLock::new(),
+            width,
+            height,
+            black,
+            at,
+        }
+    }
+
+    pub fn png(&self) -> Option<&[u8]> {
+        self.png
+            .get_or_init(|| encode_rgb_png(&self.rgb, self.width, self.height))
+            .as_deref()
+    }
+}
+
 /// 共享帧环（最新 1 帧；`None` = 尚未收到任何帧）。
-pub type FrameRing = Arc<Mutex<Option<LatestFrame>>>;
+pub type FrameRing = Arc<Mutex<Option<Arc<LatestFrame>>>>;
 
 /// 新建空帧环。
 #[must_use]
@@ -61,7 +79,18 @@ pub fn encode_frame_png(
     stride: u32,
     max_width: u32,
 ) -> Option<(Vec<u8>, u32, u32)> {
-    if w == 0 || h == 0 || bgra.is_empty() {
+    let (rgb, width, height) = downsample_rgb(bgra, w, h, stride, max_width)?;
+    Some((encode_rgb_png(&rgb, width, height)?, width, height))
+}
+
+fn downsample_rgb(
+    bgra: &[u8],
+    w: u32,
+    h: u32,
+    stride: u32,
+    max_width: u32,
+) -> Option<(Vec<u8>, u32, u32)> {
+    if w == 0 || h == 0 || bgra.is_empty() || max_width == 0 {
         return None;
     }
     let scale = if w > max_width {
@@ -87,15 +116,19 @@ pub fn encode_frame_png(
             rgb.push(bgra[i]);
         }
     }
+    Some((rgb, out_w, out_h))
+}
+
+fn encode_rgb_png(rgb: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     {
-        let mut enc = png::Encoder::new(&mut out, out_w, out_h);
+        let mut enc = png::Encoder::new(&mut out, width, height);
         enc.set_color(png::ColorType::Rgb);
         enc.set_depth(png::BitDepth::Eight);
         let mut writer = enc.write_header().ok()?;
-        writer.write_image_data(&rgb).ok()?;
+        writer.write_image_data(rgb).ok()?;
     }
-    Some((out, out_w, out_h))
+    Some(out)
 }
 
 /// 陈旧帧跟踪器（纯逻辑）：记 `LastFrameAt`，判陈旧、记重建、判熔断。
@@ -178,7 +211,7 @@ pub struct TappingCapturer {
     inner: Box<dyn v2_vision::Capturer>,
     ring: FrameRing,
     stale: Arc<Mutex<StaleTracker>>,
-    last_encode: Instant,
+    last_snapshot: Instant,
     fresh_frame_black: Option<bool>,
 }
 
@@ -200,7 +233,7 @@ impl TappingCapturer {
             inner,
             ring,
             stale,
-            last_encode: Instant::now() - ENCODE_MIN_INTERVAL,
+            last_snapshot: Instant::now() - ENCODE_MIN_INTERVAL,
             fresh_frame_black: None,
         }
     }
@@ -233,20 +266,14 @@ impl v2_vision::Capturer for TappingCapturer {
             if let Ok(mut stale) = self.stale.lock() {
                 stale.note_frame(now);
             }
-            // 编码节流 500ms：只在间隔到时才编码写环。
-            if now.duration_since(self.last_encode) >= ENCODE_MIN_INTERVAL {
-                self.last_encode = now;
-                if let Some((png, w, h)) =
-                    encode_frame_png(&f.bgra, f.w, f.h, f.stride, PREVIEW_MAX_WIDTH)
+            // 抓帧线程仅缩图。预览、采样或诊断需要时才编码。
+            if now.duration_since(self.last_snapshot) >= ENCODE_MIN_INTERVAL {
+                self.last_snapshot = now;
+                if let Some((rgb, w, h)) =
+                    downsample_rgb(&f.bgra, f.w, f.h, f.stride, PREVIEW_MAX_WIDTH)
                 {
                     if let Ok(mut ring) = self.ring.lock() {
-                        *ring = Some(LatestFrame {
-                            png,
-                            width: w,
-                            height: h,
-                            black,
-                            at: SystemTime::now(),
-                        });
+                        *ring = Some(Arc::new(LatestFrame::new(rgb, w, h, black, SystemTime::now())));
                     }
                 }
             }
@@ -266,6 +293,15 @@ impl v2_vision::Capturer for TappingCapturer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_snapshot_encodes_once_on_demand() {
+        let frame = LatestFrame::new(vec![1, 2, 3], 1, 1, false, SystemTime::now());
+        assert!(frame.png.get().is_none());
+        let png = frame.png().unwrap();
+        assert!(png.starts_with(b"\x89PNG"));
+        assert_eq!(png.as_ptr(), frame.png().unwrap().as_ptr());
+    }
 
     fn gradient_frame(w: u32, h: u32) -> (Vec<u8>, u32) {
         let mut bgra = Vec::with_capacity((w * h * 4) as usize);

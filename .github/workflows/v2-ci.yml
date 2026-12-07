@@ -55,11 +55,10 @@ jobs:
         run: cargo test --manifest-path v2/Cargo.toml -p v2-core --lib
 
       - name: Bot unit and integration tests
-        # popup_engine 不进门禁：load_vision_with_corrupt_model 要求 ORT ≥1.31，
-        # 仓库 vendor 里是 1.17.1，属已知环境依赖失败。
+        # 损坏模型用例需要更新的 ORT；继续运行同一目标内的弹窗和引擎回归。
         env:
           ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
-        run: cargo test --manifest-path v2/Cargo.toml -p v2-bot --lib --test match_brain --test scenario_integration --test side_channels
+        run: cargo test --manifest-path v2/Cargo.toml -p v2-bot --lib --test match_brain --test popup_engine --test scenario_integration --test side_channels -- --skip load_vision_with_corrupt_model_reports_vision_missing
 
       - name: Scenario tests (no real-frame fixtures)
         # real_frame_* 要本机样本帧 + ORT 动态库，CI 上没有，单独跳过；

@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
-import { friendlyInvokeError, getReadiness } from "../api";
+import { friendlyInvokeError, getReadiness, openUrl } from "../api";
 import type { Readiness } from "../api";
+import { useToast } from "./toast";
+import { FEEDBACK_GROUP_URL } from "../feedback";
 
 /**
  * 底部状态栏（按 C# 原版 StatusBarControl.xaml 布置）：
@@ -9,7 +11,7 @@ import type { Readiness } from "../api";
  * 左侧 4 个状态点（手柄驱动 / 后台捕获 / OCR / 游戏窗口），点色按原版：
  * 手柄缺失 = 琥珀（开始挂机时自动安装，黄灯而非红灯），
  * 捕获/OCR 缺失 = 红，游戏未找到 = 灰，标签随之改为“游戏窗口（未找到）”；
- * 右侧作息调度胶囊（5.5px 点 + “作息调度” + 分隔线 + 未启用/已开启）
+ * 右侧反馈 Q 群入口
  * 与版本胶囊；运行态不进底栏，延迟/最小化提示也不占底栏。
  * 环境区点击 = 重新检测；数据走 get_readiness，3 秒轮询 +
  * 切回窗口时立即补刷（还原游戏窗口后不等下一轮 tick）。
@@ -18,12 +20,11 @@ import type { Readiness } from "../api";
  * 结果不变时不换引用，避免无意义重渲染。
  */
 export function StatusBar({
-  onGoSettings,
   onGoUpdate,
 }: {
-  onGoSettings: (section: string) => void;
   onGoUpdate: () => void;
 }) {
+  const { pushToast } = useToast();
   const [ready, setReady] = useState<Readiness | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -48,8 +49,7 @@ export function StatusBar({
         prev.capture_ok === r.capture_ok &&
         prev.ocr_ok === r.ocr_ok &&
         prev.game_found === r.game_found &&
-        prev.note === r.note &&
-        prev.schedule_summary === r.schedule_summary
+        prev.note === r.note
           ? prev
           : r,
       );
@@ -107,17 +107,6 @@ export function StatusBar({
       ]
     : [];
 
-  // schedule_summary 后端口径：启用时“作息调度已启用：09:00–23:30，每日上限 6 小时”，
-  // 未启用时“作息调度未启用”。胶囊只显示 未启用/已开启，窗口写进 Tooltip。
-  const scheduleOn = ready
-    ? !ready.schedule_summary.startsWith("作息调度未启用")
-    : false;
-  const scheduleTip = ready
-    ? scheduleOn
-      ? `${ready.schedule_summary}（点击进入设置）`
-      : "作息调度未启用，点击进入设置"
-    : "作息调度，点击进入设置";
-
   return (
     <footer
       className="flex h-7 shrink-0 flex-nowrap items-center overflow-hidden px-4 text-[11px]"
@@ -167,32 +156,19 @@ export function StatusBar({
       <span className="min-w-0 flex-1" />
       <button
         type="button"
-        onClick={() => onGoSettings("防检测")}
-        title={scheduleTip}
+        onClick={() => {
+          void openUrl(FEEDBACK_GROUP_URL).catch((err: unknown) =>
+            pushToast({ title: "无法打开反馈Q群", body: friendlyInvokeError(err), level: "error" }),
+          );
+        }}
+        title="在默认浏览器打开反馈Q群"
         className="mr-2 flex h-5 shrink-0 items-center whitespace-nowrap rounded-full px-2 outline-none transition-colors hover:brightness-125"
         style={{
           background: "var(--card)",
           border: "1px solid var(--border)",
         }}
       >
-        <span
-          className="block h-[5.5px] w-[5.5px] shrink-0 rounded-full"
-          style={{
-            background: scheduleOn ? "var(--toggle)" : "var(--text-muted)",
-            marginRight: 5,
-          }}
-        />
-        <span style={{ color: "var(--text-secondary)" }}>作息调度</span>
-        <span
-          className="block h-[9px] w-px shrink-0"
-          style={{ background: "var(--border)", margin: "0 6px 0 5px" }}
-        />
-        <span
-          className="font-semibold"
-          style={{ color: scheduleOn ? "var(--toggle)" : "var(--text-muted)" }}
-        >
-          {scheduleOn ? "已开启" : "未启用"}
-        </span>
+        反馈Q群
       </button>
       <button
         type="button"

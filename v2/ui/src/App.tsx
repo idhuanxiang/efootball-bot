@@ -515,48 +515,7 @@ function Shell() {
     if (opts?.feedbackTab) setFeedbackTab(opts.feedbackTab);
     setPage("tools");
   };
-  /** 旧设置分组名 → 工具页位置（底部状态栏作息胶囊、旧深链共用）。 */
-  const goSettings = (section?: string) => {
-    switch (section) {
-      case "防检测":
-      case "重要设定":
-        goTools("settings", { settingsTab: "anti" });
-        break;
-      case "开发者":
-      case "影子模式":
-        goTools("developer");
-        break;
-      case "更新":
-        goTools("update", { updateTab: "auto" });
-        break;
-      case "挂机节奏":
-        goTools("settings", { settingsTab: "anti" });
-        break;
-      case "手柄":
-        goTools("settings", { settingsTab: "pad" });
-        break;
-      // G5：热键行已移到防检测页签（原版 Imp4 位置），深链跟过去。
-      case "热键":
-        goTools("settings", { settingsTab: "anti" });
-        break;
-      case "日志与预览":
-      case "通知与远程监控":
-      case "启动与结束":
-        goTools("settings", { settingsTab: "log" });
-        break;
-      case "捕获与识别":
-      case "按键时序":
-        goTools("settings", { settingsTab: "capture" });
-        break;
-      // F10：外观行已归到「画面与性能」（主题走顶栏齿轮面板，不再单独占子页签）
-      case "外观":
-        goTools("settings", { settingsTab: "capture" });
-        break;
-      default:
-        goTools("settings", { settingsTab: "anti" });
-        break;
-    }
-  };
+
   const goUpdate = () => goTools("update", { updateTab: "auto" });
 
   return (
@@ -695,7 +654,7 @@ function Shell() {
         </main>
       </div>
       {/* A7：底部状态栏 */}
-      <StatusBar onGoSettings={goSettings} onGoUpdate={goUpdate} />
+      <StatusBar onGoUpdate={goUpdate} />
       {themeOpen ? <ThemeDialog onClose={() => setThemeOpen(false)} /> : null}
     </div>
     </ToastProvider>

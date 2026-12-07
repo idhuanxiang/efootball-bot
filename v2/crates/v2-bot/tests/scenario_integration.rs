@@ -390,8 +390,14 @@ fn weekly_challenge_list_scan_enter_exhaust_retreat() {
     );
     assert_eq!(s.step(&wk_event_home(), &c), BotAction::Wait(600));
     assert_eq!(s.step(&wk_challenge_list(), &c), BotAction::Wait(800));
-    // 两卡均已确认进入：退清单。
-    assert_eq!(s.step(&wk_challenge_list(), &c), BotAction::Back);
+    // 卡片绿勾确认完成，再向已知末卡右侧探查两次。
+    let mut completed = wk_challenge_list();
+    completed.probes.weekly_challenge_checks = [true, true];
+    for _ in 0..2 {
+        assert_eq!(s.step(&completed, &c), BotAction::DpadLeft);
+        assert_eq!(pump(&mut s, &completed, &c, 8), BotAction::Wait(800));
+    }
+    assert_eq!(s.step(&completed, &c), BotAction::Back);
     // 回到活动列表：回 Flow 阶段，下一拍重新进卡选活动。
     assert_eq!(s.step(&wk_events_list(), &c), BotAction::Wait(800));
     assert_eq!(s.step(&wk_events_list(), &c), BotAction::DpadDown);

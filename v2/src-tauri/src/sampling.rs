@@ -543,7 +543,7 @@ pub fn save_latest_frame(
         format!("{n}-{kind}.png")
     };
     let path = dir.join(name);
-    if std::fs::write(&path, &frame.png).is_err() {
+    if std::fs::write(&path, frame.png()?).is_err() {
         return None;
     }
     // meta（与 C# `.meta.json` 同口径的最小集：时间/尺寸/是否黑帧/说明）。
@@ -883,13 +883,9 @@ mod tests {
             save_latest_frame(&dir, &ring, "manual", "x").is_none(),
             "无帧不写盘"
         );
-        *ring.lock().unwrap() = Some(LatestFrame {
-            png: b"\x89PNG\r\n\x1a\n".to_vec(),
-            width: 640,
-            height: 360,
-            black: false,
-            at: std::time::SystemTime::now(),
-        });
+        *ring.lock().unwrap() = Some(std::sync::Arc::new(LatestFrame::new(
+            vec![0; 640 * 360 * 3], 640, 360, false, std::time::SystemTime::now(),
+        )));
         let path = save_latest_frame(&dir, &ring, "manual", "手动采样").unwrap();
         assert!(path.exists());
         assert!(path.with_extension("meta.json").exists());
@@ -1182,13 +1178,9 @@ mod tests {
         let ring = new_frame_ring();
         let dir = std::env::temp_dir().join(format!("v2-labels-save-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        *ring.lock().unwrap() = Some(LatestFrame {
-            png: b"\x89PNG\r\n\x1a\n".to_vec(),
-            width: 640,
-            height: 360,
-            black: false,
-            at: std::time::SystemTime::now(),
-        });
+        *ring.lock().unwrap() = Some(std::sync::Arc::new(LatestFrame::new(
+            vec![0; 640 * 360 * 3], 640, 360, false, std::time::SystemTime::now(),
+        )));
         // 过场跳过反标帧 → 整帧丢弃，什么都不写。
         let dropped = save_latest_frame_with_labels(
             &dir,
