@@ -52,6 +52,30 @@ public class PerfAndProbeTests
     }
 
     [Fact]
+    public void FrameEvidence_ExactCompareDoesNotTrustSampledHash()
+    {
+        var oldFrame = Frame(64, 36, 7);
+        var newFrame = Frame(64, 36, 7);
+        Assert.True(ObservationService.SameFrameEvidence(oldFrame, newFrame));
+        newFrame.Bgra[(11 * 64 + 10) * 4] = 200;
+        // The legacy fast hash samples even rows, so it cannot authorize a controller action.
+        Assert.Equal(ObservationService.HashBgra(oldFrame), ObservationService.HashBgra(newFrame));
+        Assert.False(ObservationService.SameFrameEvidence(oldFrame, newFrame));
+        Assert.False(ObservationService.SameFrameEvidence(null, newFrame));
+    }
+
+    [Fact]
+    public void OcrRefresh_OnlyAdvancesEarlyOnChangedFrameAfterInput()
+    {
+        Assert.False(ObservationService.IsOcrDue(219, 900, true, false, true));
+        Assert.True(ObservationService.IsOcrDue(220, 900, true, false, true));
+        Assert.False(ObservationService.IsOcrDue(220, 900, true, true, true));
+        Assert.False(ObservationService.IsOcrDue(220, 900, true, false, false));
+        Assert.True(ObservationService.IsOcrDue(900, 900, true, false, false));
+        Assert.True(ObservationService.IsOcrDue(0, 900, false, false, false));
+    }
+
+    [Fact]
     public void Hash_DifferentSizes_Differ()
         => Assert.NotEqual(ObservationService.HashBgra(Frame(64, 36, 7)),
                            ObservationService.HashBgra(Frame(32, 18, 7)));

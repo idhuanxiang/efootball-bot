@@ -181,6 +181,18 @@ public class HubTileFocusTests
     }
 
     [Fact]
+    public void MyLeagueNavigation_VisibleTargetRequiresFreshFocusedFrame()
+    {
+        var ocr = MakeHubOcr(("eFootball™联赛", 0.20), ("初出茅庐", 0.50), ("我的联赛", 0.80));
+        var before = MakeHubWhiteRingFrame(0);
+        Assert.Equal(2, HubTileLocator.PlanOneShotMove(ocr, before, "我的联赛")!.Delta);
+        Assert.False(HubTileLocator.IsFocusedOnTarget(ocr, before, "我的联赛") == true);
+        Assert.False(HubTileLocator.IsFocusedOnTarget(ocr, MakeHubWhiteRingFrame(1), "我的联赛") == true);
+        Assert.Null(HubTileLocator.IsFocusedOnTarget(ocr, MakeHubWhiteRingFrame(-1), "我的联赛"));
+        Assert.True(HubTileLocator.IsFocusedOnTarget(ocr, MakeHubWhiteRingFrame(2), "我的联赛") == true);
+    }
+
+    [Fact]
     public void PlanOneShotMove_CompensatesTitleBarOffsetOnWindowedWgcFrame()
     {
         // 1282×759 带 Windows 标题栏窗口帧（顶部多出 ~38px，纯客户区高 721.125px）

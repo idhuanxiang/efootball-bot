@@ -89,6 +89,14 @@ public static class MatchActionExecutor
                 await engine.Pad.Confirm();
                 break;
 
+            case MatchActionKind.PadVerifiedConfirm:
+            case MatchActionKind.PadMoveUpForFocus:
+            case MatchActionKind.PadMoveDownForFocus:
+            case MatchActionKind.PadMoveLeftForFocus:
+            case MatchActionKind.PadMoveRightForFocus:
+                await ExecuteProtectedPopupAsync(engine, action, log, module);
+                break;
+
             case MatchActionKind.PadUpConfirm:
                 log($"[{module}] 弹窗上移确认：{action.Target}", LogLevel.Info);
                 await engine.Pad.Dpad(PadDir.Up);
@@ -154,4 +162,22 @@ public static class MatchActionExecutor
         }
         return action.WaitMs;
     }
+    // A verified action bypasses the general scene confirmation callback: the callback might
+    // move focus or use another input. Wait is intentionally a no-op.
+    internal static async Task ExecuteProtectedPopupAsync(
+        BotEngine engine, MatchAction action, Action<string, LogLevel> log, string module)
+    {
+        if (action.Kind == MatchActionKind.Wait)
+            return;
+        log($"[{module}] {action.Target}", LogLevel.Info);
+        switch (action.Kind)
+        {
+            case MatchActionKind.PadVerifiedConfirm: await engine.Pad.Confirm(); break;
+            case MatchActionKind.PadMoveUpForFocus: await engine.Pad.Dpad(PadDir.Up); break;
+            case MatchActionKind.PadMoveDownForFocus: await engine.Pad.Dpad(PadDir.Down); break;
+            case MatchActionKind.PadMoveLeftForFocus: await engine.Pad.Dpad(PadDir.Left); break;
+            case MatchActionKind.PadMoveRightForFocus: await engine.Pad.Dpad(PadDir.Right); break;
+        }
+    }
+
 }

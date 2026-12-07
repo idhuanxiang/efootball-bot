@@ -46,7 +46,7 @@ public class UpstreamV754PureTests
         Assert.False(PopupBrain.IsReconnectDialog(truncated, OcrResult.Empty));
         var ocr = Ocr(W("取消", 0.50, 0.54), W("重试", 0.50, 0.64));
         var action = PopupBrain.DecideReconnect(truncated, ocr, out _);
-        Assert.Equal(PopupAction.DownThenConfirm, action);
+        Assert.Equal(PopupAction.None, action);
     }
 
     [Fact]

@@ -21,6 +21,57 @@ namespace EfootballBot.Core.Bot.Match;
 /// </summary>
 public static partial class MatchBrain
 {
+    // The engine may call this ahead of scene handlers for an explicit replay prompt.
+    internal static MatchAction? TryDecideProtectedPopup(MatchScreen screen, OcrResult ocr, FrameData? frame,
+        IReadOnlyList<PopupButton>? precomputedButtons = null,
+        IReadOnlyList<YoloDetection>? detections = null)
+    {
+        if (screen is not (MatchScreen.InMatch or MatchScreen.HasConfirm or MatchScreen.Unknown) ||
+            InputLivenessProbe.IsWatermarkPage(ocr) || IsDifficultyChoice(ocr) || IsGameSettingsDialog(ocr))
+            return null;
+        var buttons = precomputedButtons ?? PopupBrain.FindButtons(frame, ocr);
+        bool cancelKnown = buttons.Any(b => !b.IsConfirm) || ocr.ContainsJoined("取消") || ocr.ContainsJoined("稍后");
+        if (buttons.Count < 2 && !cancelKnown)
+        {
+            // Detection boxes do not identify which choice is safe. They can only veto a blind A.
+            bool modalContext = screen == MatchScreen.HasConfirm || IsReplayCutscene(ocr) || IsSkipOverlay(ocr) ||
+                (frame is not null && !HasLiveMatchHud(ocr) && !ScreenProbe.LooksLikePitch(frame));
+            return modalContext && HasCompetingButtonBoxes(detections) ? MatchAction.Wait(500) : null;
+        }
+        // Settlement pages sometimes contain several words for the same single forward action.
+        if (!cancelKnown && IsSettlementEvidence(ocr))
+            return null;
+        return PopupBrain.DecideVerifiedFocus(frame, buttons, out var note) switch
+        {
+            PopupAction.PressConfirm => new MatchAction(MatchActionKind.PadVerifiedConfirm, 2000, note),
+            PopupAction.MoveUp => new MatchAction(MatchActionKind.PadMoveUpForFocus, 350, note),
+            PopupAction.MoveDown => new MatchAction(MatchActionKind.PadMoveDownForFocus, 350, note),
+            PopupAction.MoveLeft => new MatchAction(MatchActionKind.PadMoveLeftForFocus, 350, note),
+            PopupAction.MoveRight => new MatchAction(MatchActionKind.PadMoveRightForFocus, 350, note),
+            _ => MatchAction.Wait(500),
+        };
+    }
+
+    internal static bool HasCompetingButtonBoxes(IReadOnlyList<YoloDetection>? detections)
+    {
+        if (detections is null)
+            return false;
+        var buttons = detections.Where(d =>
+            (d.ClassName is "btn_confirm" or "btn_back") && d.Score >= MinScore &&
+            d.CenterX is >= 0.16 and <= 0.84 && d.CenterY is >= 0.32 and <= 0.87 &&
+            d.W >= 0.04 && d.H >= 0.018).ToArray();
+        for (int i = 0; i < buttons.Length; i++)
+        for (int j = i + 1; j < buttons.Length; j++)
+        {
+            var first = buttons[i];
+            var other = buttons[j];
+            if (Math.Abs(first.CenterX - other.CenterX) >= Math.Max(first.W, other.W) * 0.65 ||
+                Math.Abs(first.CenterY - other.CenterY) >= Math.Max(first.H, other.H) * 0.65)
+                return true;
+        }
+        return false;
+    }
+
     /// <summary>
     /// 按当前界面 + OCR + 连续轮数决策。<paramref name="inMatchRecently"/> 来自流程帧记忆
     /// （最近刚见过比赛特征）：为 true 时无特征界面按比赛过场处理，延长 B 逃生耐心。
@@ -35,7 +86,7 @@ public static partial class MatchBrain
     /// </summary>
     public static MatchAction Decide(MatchScreen screen, OcrResult ocr, int screenStreak,
         bool inMatchRecently = false, FrameData? frame = null, bool allowMatchSkip = true,
-        bool postMatchChain = false)
+        bool postMatchChain = false, IReadOnlyList<YoloDetection>? detections = null)
     {
         // ★右下角「下一步」快通道——2026-11-25 实机收紧（用户回报「右下角不是下一步」+「弹窗和
         // 设置的优先级比下一步高」）：
@@ -57,6 +108,11 @@ public static partial class MatchBrain
         // 交回 Unknown 的等待（在加载页按 A 会把开赛流程取消）。
         // ★时间条不作为判据（2026-12-05 用 20 张实机比赛帧标定）：底部球员姓名条/白线会在
         //   30%~90% 宽度上形成亮段，误报率太高；“时间不显示 / 球场不显示”已经覆盖庆祝动画。
+        var cachedPopupButtons = PopupBrain.FindButtons(frame, ocr);
+        // 多按钮优先于赛中过场的 A 快捷通道。
+        if (inMatchRecently && TryDecideProtectedPopup(screen, ocr, frame, cachedPopupButtons, detections) is { } popupAction)
+            return popupAction;
+
         bool cutsceneWaiting =
             inMatchRecently && !postMatchChain && frame is not null &&
             screen is MatchScreen.InMatch or MatchScreen.HasConfirm or MatchScreen.Unknown &&
@@ -68,7 +124,6 @@ public static partial class MatchBrain
         if (cutsceneWaiting)
             return new MatchAction(MatchActionKind.PadConfirm, 600,
                 ocr.ContainsJoined("跳过") ? "比赛中过场：按 A 跳过" : "比赛中过场/庆祝动画：按 A 跳过");
-        var cachedPopupButtons = PopupBrain.FindButtons(frame, ocr);
         {
             bool nextStepWord = ocr.ContainsJoined("下一步") || ocr.ContainsJoined("继续");
             bool blueAdvance = ScreenProbe.HasBlueAdvanceButton(frame);

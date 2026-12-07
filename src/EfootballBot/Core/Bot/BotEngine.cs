@@ -180,6 +180,7 @@ public sealed class BotEngine : IDisposable
     /// <summary>主循环本轮已采集的感知结果：供 Scenario.RunOnceAsync 首行一次性复用，
     /// 避免每轮重复调 ObserveAsync 导致同帧双跑 OCR/YOLO 与 [性能] 统计归零。</summary>
     private Observation? _roundObs;
+    private long _lastRecognizedPadBusyMs;
     // 暂停标志：置位后主循环不再观察/操作，且立即清空手柄输出防残留半按状态
     private volatile bool _paused;
     /// <summary>单步请求：暂停状态下执行一轮「观察 + 决策」后自动回到暂停（见 RequestStep）。</summary>
@@ -591,20 +592,35 @@ public sealed class BotEngine : IDisposable
                             // 排障用——陌生界面上先看 Bot 会做什么，且只做一步。
                             if (_stepOnce)
                             {
-                                _stepOnce = false;
                                 ApplyActiveThrottle();
                                 // 单步要真正走一拍按键：暂停令牌此刻是取消态，临时恢复让 Pad 动作能执行；
                                 // finally 里再 Pause 回去保持暂停（审查修复）
                                 try { Pad.ResumeActions(); } catch { }
                                 try
                                 {
-                                    var stepObs = await ObserveAsync(token);
+                                    var stepObs = await ObserveAsync(token, forceOcr: true);
+                                    if (!HasCurrentEvidence(stepObs) || _lastObsUntrustedReason is not null ||
+                                        IsMostlyBlack(stepObs.Frame))
+                                    {
+                                        await Task.Delay(350, token);
+                                        continue;
+                                    }
+                                    _stepOnce = false;
                                     if (Scenario is not null)
                                     {
                                         int delay;
-                                        _roundObs = stepObs;
-                                        try { delay = await Scenario.RunOnceAsync(token); }
-                                        finally { _roundObs = null; }
+                                        if (ExplicitProtectedReplay(stepObs) is { } stepPopupAction)
+                                        {
+                                            await MatchActionExecutor.ExecuteProtectedPopupAsync(
+                                                this, stepPopupAction, LogInternal, "比赛");
+                                            delay = stepPopupAction.WaitMs;
+                                        }
+                                        else
+                                        {
+                                            _roundObs = stepObs;
+                                            try { delay = await Scenario.RunOnceAsync(token); }
+                                            finally { _roundObs = null; }
+                                        }
                                         LogInternal($"单步完成（场景建议下一轮 {delay}ms），继续暂停", LogLevel.Info);
                                     }
                                     else
@@ -806,6 +822,14 @@ public sealed class BotEngine : IDisposable
                             continue;
                         }
                         _blackFrameStreak = 0;
+                        // OCR 与新像素不同帧时，不推进状态机，也不发出玩家输入。下一拍按正常
+                        // 节奏复核（若是 Bot 自己刚移动焦点，观察层允许一次限频提前刷新）。
+                        if (!HasCurrentEvidence(obs))
+                        {
+                            RecordPerf(roundStartTick, actionStartMs);
+                            await Task.Delay(100, token);
+                            continue;
+                        }
                         // 掉线重连弹窗（系统级）：与服务器通讯中断时游戏自己弹出，盖在任何界面上
                         // （实机 2026-11-20 11:10：天梯巅峰赛跑到一半弹出「要重新连接吗？」
                         //   和 实况足球 进行通讯时发生未知错误 / 上＝取消（默认焦点）、下＝重试）。
@@ -816,7 +840,10 @@ public sealed class BotEngine : IDisposable
                         // 一票通过；只有版式证据要连成两轮才动手；没证据就什么都不做。
                         // 2026-11-20 15:23 实机：天梯活动页被老版「四周暗 + 中央亮」判成掉线弹窗，
                         // 于是每 6 秒「下 + A」在活页面上乱点 —— 单帧版式证据从此一律不按键。
-                        var reconnectVerdict = _reconnectWatch.Observe(obs.Frame, obs.Ocr, out bool reconnectText);
+                        bool reconnectText = false;
+                        var reconnectVerdict = _requiresGamepad && Scenario is not null
+                            ? _reconnectWatch.Observe(obs.Frame, obs.Ocr, out reconnectText)
+                            : ReconnectVerdict.None;
                         if (reconnectVerdict == ReconnectVerdict.None)
                         {
                             // 弹窗消失 = 已连回服务器，连着上的计数清零
@@ -840,6 +867,14 @@ public sealed class BotEngine : IDisposable
                             await HandleReconnectDialogAsync(obs, reconnectText);
                             RecordPerf(roundStartTick, actionStartMs);
                             await Task.Delay(2500, token);
+                            continue;
+                        }
+                        if (ExplicitProtectedReplay(obs) is { } popupAction)
+                        {
+                            await MatchActionExecutor.ExecuteProtectedPopupAsync(
+                                this, popupAction, LogInternal, "比赛");
+                            RecordPerf(roundStartTick, actionStartMs);
+                            await Task.Delay(popupAction.WaitMs, token);
                             continue;
                         }
                         // 自学习（v8.0.16，默认 Off）：录制只记物理手柄白名单按键，
@@ -1607,13 +1642,25 @@ public sealed class BotEngine : IDisposable
         }
     }
 
+    private bool HasCurrentEvidence(Observation obs) =>
+        obs.OcrMatchesFrame && Observation.IsCurrentGeneration(obs.CaptureGeneration);
+
+    private MatchAction? ExplicitProtectedReplay(Observation obs) =>
+        Scenario is { InMatch: true } &&
+        (MatchBrain.IsReplayCutscene(obs.Ocr) || MatchBrain.IsSkipOverlay(obs.Ocr) ||
+         MatchBrain.HasCompetingButtonBoxes(obs.Detections))
+            ? MatchBrain.TryDecideProtectedPopup(MatchScreen.InMatch, obs.Ocr, obs.Frame,
+                detections: obs.Detections)
+            : null;
+
     /// <summary>
     /// 处理「要重新连接吗？」掉线弹窗：焦点默认停在「取消」上，直接 A 就是放弃重连
     /// （游戏退回标题/黑屏，挂机整夜空转）。按 <see cref="PopupBrain.DecideReconnect"/>
-    /// 的焦点判定把光标挪到「重试」再 A；焦点读不出就按按钮上下关系挪一格。
+    /// 的焦点判定只发已核验的当拍动作；移动后下一帧再确认。
     /// 日志 30s 一条，第 6 / 30 轮各升级一次（连不上时让用户知道该手动看网络了）。
     /// <paramref name="textEvidence"/> 只是日志用：说明本轮是画面文字认出来的，还是版式兜底认出来的。
     /// </summary>
+
     private async Task HandleReconnectDialogAsync(Observation obs, bool textEvidence)
     {
         _reconnectRounds++;
@@ -1627,23 +1674,29 @@ public sealed class BotEngine : IDisposable
                 _reconnectRounds >= 6 ? LogLevel.Error : LogLevel.Warn);
         }
         if (_reconnectRounds == 6)
-            LogInternal("[掉线重连] 已连续 6 轮点「重试」仍未连上：若持续无进展，请手动确认网络/服务器状态（挂机保持运行，连上会自动继续）",
+            LogInternal("[掉线重连] 已连续 6 轮未恢复：若持续无进展，请手动确认网络/服务器状态（挂机保持运行，连上会自动继续）",
                 LogLevel.Error);
         switch (action)
         {
-            case PopupAction.DownThenConfirm:
+            case PopupAction.PressConfirm:
+                await Pad.Confirm();
+                break;
+            case PopupAction.MoveDown:
                 await Pad.Dpad(PadDir.Down);
-                await Pad.Confirm();
                 break;
-            case PopupAction.UpThenConfirm:
+            case PopupAction.MoveUp:
                 await Pad.Dpad(PadDir.Up);
-                await Pad.Confirm();
                 break;
-            default:
-                await Pad.Confirm();
+            case PopupAction.MoveLeft:
+                await Pad.Dpad(PadDir.Left);
+                break;
+            case PopupAction.MoveRight:
+                await Pad.Dpad(PadDir.Right);
                 break;
         }
-        Stats.LastError = "游戏掉线：已点「重试」重连";
+        Stats.LastError = action == PopupAction.PressConfirm
+            ? "游戏掉线：已点「重试」重连"
+            : "游戏掉线：等待确认「重试」位置";
         EmitStats();
     }
 
@@ -1702,13 +1755,13 @@ public sealed class BotEngine : IDisposable
     {
         var client = Vision.Sidecar.VisionSidecarRuntime.SharedClient;
         if (client is not { IsDisconnected: false }) return null;
-        if (!Vision.Sidecar.VisionSidecarRuntime.MatchesCapturedFrame(frame)) return null;
-
+        // The live capture slot may advance while the RPC is queued. Use the existing sequenced
+        // upload ring, not the mutable latest capture slot, so YOLO/OCR match the pixels we decide on.
         bool wantOcr = req.WantOcr && _cfg.OcrEngine == OcrEngineKind.Sidecar;
         bool wantDetect = req.WantDetect && _cfg.Yolo.Enabled && _cfg.VisionSidecar.UseForYolo;
-        // 指纹只在 OCR 到期那一轮才有用（静帧去重）；其余轮次让侧车跳过全帧扫描。
-        var r = await client.ObserveAsync(frame, fromCapture: true, wantOcr, wantDetect, req.Masks,
-                wantHash: req.WantOcr, ct)
+        // Main process compares exact pixels; no sampled hash needed in the sidecar.
+        var r = await client.ObserveAsync(frame, fromCapture: false, wantOcr, wantDetect, req.Masks,
+                wantHash: false, ct)
             .ConfigureAwait(false);
         if (r is null) return null;
 
@@ -2456,7 +2509,10 @@ public sealed class BotEngine : IDisposable
         int ocrIntervalMs = forceOcr ? 0 : _cfg.Timing.OcrIntervalMs;
         if (!forceOcr && _lastObs is { } prev && prev.Ocr.Words.Count == 0 && prev.Detections.Count == 0)
             ocrIntervalMs = Math.Min(ocrIntervalMs * 3, 2500);
-        var res = await Observation.ObserveAsync(ct, ocrIntervalMs);
+        long padBusyMs = Pad.BusyMs;
+        var res = await Observation.ObserveAsync(ct, ocrIntervalMs,
+            afterInput: padBusyMs != _lastRecognizedPadBusyMs);
+        if (res.Recognized) _lastRecognizedPadBusyMs = padBusyMs;
         var f = res.Frame;
         var ocr = res.Ocr;
         // 分段耗时留给主循环的 PerfTrace（P1-14）：命中缓存时为 0，如实反映"这轮没花 OCR 时间"
@@ -2465,9 +2521,11 @@ public sealed class BotEngine : IDisposable
         _lastOcrMs = res.OcrMs;
         _lastYoloMs = 0;
         // 距上次 OCR 不足间隔时返回缓存帧，直接复用上一次感知结果（仍刷新窗口可信度，避免遮挡/最小化/关窗滞后）
-        if (_lastObs is not null && _lastObs.Frame == f && _lastObs.Ocr == ocr)
+        if (_lastObs is not null && _lastObs.Frame == f && _lastObs.Ocr == ocr &&
+            _lastObs.OcrMatchesFrame == res.OcrMatchesFrame &&
+            _lastObs.CaptureGeneration == res.CaptureGeneration)
         {
-            UpdateUntrustedReason(ocr);
+            UpdateUntrustedReason(res.OcrMatchesFrame ? ocr : OcrResult.Empty);
             return _lastObs;
         }
         long tYolo0 = Environment.TickCount64;
@@ -2476,12 +2534,16 @@ public sealed class BotEngine : IDisposable
         var dets = Observation.TakeRoundDetections(f);
         if (dets is null) dets = await _perception!.DetectAsync(f, ct);
         _lastYoloMs = Environment.TickCount64 - tYolo0;
-        var obs = new Observation(f, ocr, dets);
+        var obs = new Observation(f, ocr, dets)
+        {
+            OcrMatchesFrame = res.OcrMatchesFrame && Observation.IsCurrentGeneration(res.CaptureGeneration),
+            CaptureGeneration = res.CaptureGeneration,
+        };
         _lastObs = obs;
-        UpdateUntrustedReason(ocr);
+        UpdateUntrustedReason(obs.OcrMatchesFrame ? ocr : OcrResult.Empty);
         // 挂机智能自动采样（仅当开启且非手动采样场景自身时触发，避免双写）：
         // 统一经过黑屏/重复/反标清洗，以无损 PNG + 标准 YOLO/OCR/未知页提示词写入 data\samples\。
-        if (_cfg.Learning.CollectSuspicious && _requiresGamepad && _lastObsUntrustedReason is null)
+        if (obs.OcrMatchesFrame && _cfg.Learning.CollectSuspicious && _requiresGamepad && _lastObsUntrustedReason is null)
         {
             var screen = MatchBrain.Classify(dets, ocr,
                 ScreenProbe.CornerHasContent(f),

@@ -135,11 +135,11 @@ internal sealed class SidecarDetector : IDetector
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             var client = await EnsureClientAsync(ct).ConfigureAwait(false);
-            var fromCapture = ReferenceEquals(client, VisionSidecarRuntime.SharedClient)
-                              && VisionSidecarRuntime.MatchesCapturedFrame(frame);
+            // Mutable latest capture can advance before the sidecar handles the RPC.
+            // The upload-ring sequence identifies these exact pixels on every request.
             try
             {
-                var raw = await client.DetectAsync(frame, fromCapture, ct).ConfigureAwait(false);
+                var raw = await client.DetectAsync(frame, fromCapture: false, ct).ConfigureAwait(false);
                 _rebuildFailStreak = 0; // 真正跑通一次检测才清零（与 OCR 侧同一规则）
                 return raw
                     .Select(b => new YoloDetection(NameOf(b.C), b.C, b.S, b.X, b.Y, b.W, b.H))

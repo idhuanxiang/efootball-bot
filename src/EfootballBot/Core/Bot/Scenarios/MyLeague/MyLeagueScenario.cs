@@ -568,9 +568,10 @@ public class MyLeagueScenario : IScenario, IModuleLifecycle
         // 模块自有界面拦截（旧客户端子类在此接管主页导航与 RT 确认键）：返回非 null = 本轮已处理
         int? customWait = await InterceptAsync(obs, screen, _streak, inMatchRecently, ct);
         if (customWait is not null) return customWait.Value;
-        if (screen != MatchScreen.MatchHub && (_hubScanMoves != 0 || _hubFocusWaits != 0))
+        if (screen != MatchScreen.MatchHub)
         {
             _hubScanMoves = 0; // 离开比赛页，重置卡排滚动扫描
+            _hubScrollMoves = 0;
             _hubFocusWaits = 0;
         }
         // 比赛页：定位「我的联赛」卡（国际服）。★ v8.2.0 修复（用户 2026-11-23 实机）：
@@ -612,34 +613,15 @@ public class MyLeagueScenario : IScenario, IModuleLifecycle
                 _log("[我的联赛] 比赛页：首帧刚切入，稍等 500ms 待焦点动画稳定后再一次定位", LogLevel.Debug);
                 return 500;
             }
-            if (_hubScanMoves == 0 &&
-                HubTileLocator.PlanOneShotMove(obs.Ocr, obs.Frame, "我的联赛") is { } move)
+            if (_hubScanMoves == 0 && _hubScrollMoves < 2 &&
+                HubTileLocator.PlanOneShotMove(obs.Ocr, obs.Frame, "我的联赛") is { Delta: not 0 } move)
             {
-                if (!move.TargetVisible)
-                {
-                    if (_hubScrollMoves < 2 && move.Delta != 0)
-                    {
-                        _hubScrollMoves++;
-                        if (move.Delta > 0) await _engine.Pad.DpadRepeat(PadDir.Right, move.Delta);
-                        else await _engine.Pad.DpadRepeat(PadDir.Left, -move.Delta);
-                        _log($"[我的联赛] 比赛页：目标未入屏，先滚屏「{move.FocusedTitle}」→（{(move.Delta >= 0 ? "右" : "左")}×{Math.Abs(move.Delta)}）待下一帧确认再进 {move.Diag}", LogLevel.Info);
-                        return 1200;
-                    }
-                }
-                else
-                {
-                    _hubScrollMoves = 0;
-                    if (move.Delta > 0) await _engine.Pad.DpadRepeat(PadDir.Right, move.Delta);
-                    else if (move.Delta < 0) await _engine.Pad.DpadRepeat(PadDir.Left, -move.Delta);
-                    await _engine.Pad.Confirm();
-                    _log($"[我的联赛] 比赛页：一次定位「{move.FocusedTitle}」→「我的联赛」（{(move.Delta >= 0 ? "右" : "左")}×{Math.Abs(move.Delta)} → A） {move.Diag}", LogLevel.Info);
-                    _hubScanMoves = 0;
-                    _enteredFromHub = true;
-                    _entryVerifyRounds = 0;
-                    _entryLoadingRounds = 0;
-                    _entryDialogAdvances = 0;
-                    return 2800;
-                }
+                _hubScrollMoves++;
+                _hubFocusWaits = 0;
+                if (move.Delta > 0) await _engine.Pad.DpadRepeat(PadDir.Right, move.Delta);
+                else await _engine.Pad.DpadRepeat(PadDir.Left, -move.Delta);
+                _log($"[我的联赛] 比赛页：移动后等待下一帧复核焦点 {move.Diag}", LogLevel.Info);
+                return 1200;
             }
             // 焦点判定：几何/白框两路（见 HubTileLocator.FindFocusedSlot）。三种结果分开处理——
             // 焦点位置都读不出（白框暗相位、卡排正在滚动）→ 原地等一拍再读，绝不盲移：
@@ -657,6 +639,7 @@ public class MyLeagueScenario : IScenario, IModuleLifecycle
             if (focusedOnTarget)
             {
                 _hubFocusWaits = 0;
+                _hubScrollMoves = 0;
                 _log($"[我的联赛] 比赛页：焦点确认在「我的联赛」卡，按 A（右移 {_hubScanMoves} 格）", LogLevel.Info);
                 await _engine.Pad.Confirm();
                 _hubScanMoves = 0;
@@ -689,7 +672,7 @@ public class MyLeagueScenario : IScenario, IModuleLifecycle
             return 2600;
         }
         var action = MatchBrain.Decide(screen, obs.Ocr, _streak, inMatchRecently, obs.Frame,
-            allowMatchSkip: !_skipBlockedThisMatch);
+            allowMatchSkip: !_skipBlockedThisMatch, detections: obs.Detections);
         if (screen == MatchScreen.MatchPause && action.Kind == MatchActionKind.GamepadBack)
             _skipBlockedThisMatch = true;
         MatchShared.DecisionSnapshot(_log, "我的联赛", screen, _streak, action, obs.Ocr);

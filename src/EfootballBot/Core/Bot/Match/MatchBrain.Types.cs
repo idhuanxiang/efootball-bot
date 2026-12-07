@@ -152,6 +152,11 @@ public enum MatchActionKind
     /// 见 BootSplash / NotLoggedIn。</summary>
     PadLoginNav,
     Wait,
+    PadVerifiedConfirm,
+    PadMoveUpForFocus,
+    PadMoveDownForFocus,
+    PadMoveLeftForFocus,
+    PadMoveRightForFocus,
 }
 
 /// <summary>

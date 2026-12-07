@@ -261,7 +261,7 @@ public sealed partial class WeeklyEventScenario : IScenario
         if (weeklyWait is not null) return weeklyWait.Value;
         // wk==None 且阶段已交回共享流程：走共用决策（比赛中/终场/弹窗/逃生）
         var action = MatchBrain.Decide(ml, obs.Ocr, _streak, matchContext, obs.Frame,
-            postMatchChain: _matchSession.NeedsMenuBeforeRestart);
+            postMatchChain: _matchSession.NeedsMenuBeforeRestart, detections: obs.Detections);
         MatchShared.DecisionSnapshot(_log, "周活动", ml, _streak, action, obs.Ocr);
         NoteSettlementStuck(ml, action, obs.Ocr, now);
         // 标题画面宽限（共享实现，含赛后弹窗链 90s 档）：比赛上下文中的「eFootball™+X」帧
