@@ -23,23 +23,9 @@
             BorderBrush="{DynamicResource Divider}" BorderThickness="0,1,0,0">
         <DockPanel>
             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                <Border x:Name="SchedulePill" x:FieldModifier="internal" Style="{StaticResource StatusPill}"
-                        Margin="0,0,8,0" VerticalAlignment="Center"
-                        ToolTip="作息调度未启用，点击前往防检测设置"
-                        AutomationProperties.Name="作息调度设置"
-                        MouseLeftButtonUp="OnScheduleClick">
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                        <!-- H4 状态点交叉淡化：后层旧色 + 前层新色，只动两层 Opacity；SetScheduleState 仍改 Fill，见 StatusBarControl.xaml.cs -->
-                        <Grid x:Name="DotStatusScheduleHost" Margin="0,0,5,0" VerticalAlignment="Center">
-                            <Ellipse x:Name="DotStatusScheduleBack" Width="5.5" Height="5.5" Opacity="0" Fill="{DynamicResource ModuleDot}"/>
-                            <Ellipse x:Name="DotStatusSchedule" x:FieldModifier="internal" Width="5.5" Height="5.5" Fill="{DynamicResource ModuleDot}" VerticalAlignment="Center"/>
-                        </Grid>
-                        <TextBlock Text="作息调度" FontSize="{StaticResource FontSize10_5}" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center"/>
-                        <Border Width="1" Height="9" Margin="6,0,5,0" Background="{DynamicResource Divider}" VerticalAlignment="Center"/>
-                        <TextBlock x:Name="TxtStatusSchedule" x:FieldModifier="internal" Text="未启用"
-                                   FontSize="{StaticResource FontSize10_5}" FontWeight="SemiBold" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center"/>
-                    </StackPanel>
-                </Border>
+                <Button Content="反馈Q群" Style="{StaticResource GhostBtn}" Height="20" MinHeight="0"
+                        Margin="0,0,8,0" Padding="8,0" FontSize="{StaticResource FontSize10_5}"
+                        ToolTip="在默认浏览器打开反馈Q群" Click="OnFeedbackGroupClick"/>
                 <Border Style="{StaticResource StatusPill}" VerticalAlignment="Center"
                         ToolTip="点击进入版本更新页面"
                         AutomationProperties.Name="查看版本与更新"

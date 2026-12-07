@@ -11,8 +11,8 @@ using EfootballBot.Core.UI;
 namespace EfootballBot.Views.Shell;
 
 // H4 状态点动效（只动 Opacity；不碰数字与文字）：
-//   · 五个状态点（四个环境点 + 作息调度点）均为两层叠加，外部仍直接改 Fill
-//     （MainWindow.StatusBar.cs 直接赋值 / SetScheduleState 用 SetResourceReference），
+//   · 四个环境状态点均为两层叠加，外部仍直接改 Fill
+//     （MainWindow.StatusBar.cs 直接赋值），
 //     本文件监听 Fill 变化做 150ms 交叉淡化（旧色后层淡出、新色前层淡入，
 //     避开冻结画笔的 ColorAnimation 问题）；变为 Warn / Bad 时宿主再做一次
 //     200ms 透明度脉冲（1→0.6→1，仅一次，不循环）。
@@ -20,7 +20,7 @@ namespace EfootballBot.Views.Shell;
 public partial class StatusBarControl : UserControl
 {
     public event MouseButtonEventHandler? EnvClicked;
-    public event MouseButtonEventHandler? ScheduleClicked;
+    public event RoutedEventHandler? FeedbackGroupClicked;
     public event MouseButtonEventHandler? VersionClicked;
 
     private static readonly Duration DotFade = new(TimeSpan.FromMilliseconds(150));
@@ -32,15 +32,6 @@ public partial class StatusBarControl : UserControl
         AttachDotFade(SbDotCapture, SbDotCaptureBack, SbDotCaptureHost);
         AttachDotFade(SbDotOcr, SbDotOcrBack, SbDotOcrHost);
         AttachDotFade(SbDotGame, SbDotGameBack, SbDotGameHost);
-        AttachDotFade(DotStatusSchedule, DotStatusScheduleBack, DotStatusScheduleHost);
-    }
-
-    internal void SetScheduleState(bool enabled, string tooltip)
-    {
-        TxtStatusSchedule.Text = enabled ? "已开启" : "未启用";
-        DotStatusSchedule.SetResourceReference(Shape.FillProperty, enabled ? "Success" : "ModuleDot");
-        TxtStatusSchedule.SetResourceReference(TextBlock.ForegroundProperty, enabled ? "Success" : "TextMuted");
-        SchedulePill.ToolTip = tooltip;
     }
 
     internal void SetVersion(string versionNumber, bool isBeta)
@@ -52,7 +43,7 @@ public partial class StatusBarControl : UserControl
     }
 
     private void OnEnvClick(object sender, MouseButtonEventArgs e) => EnvClicked?.Invoke(sender, e);
-    private void OnScheduleClick(object sender, MouseButtonEventArgs e) => ScheduleClicked?.Invoke(sender, e);
+    private void OnFeedbackGroupClick(object sender, RoutedEventArgs e) => FeedbackGroupClicked?.Invoke(sender, e);
     private void OnVersionClick(object sender, MouseButtonEventArgs e) => VersionClicked?.Invoke(sender, e);
 
     /// <summary>监听单个状态点 Fill 的变化，做 150ms 两层交叉淡化；变为 Warn / Bad 时宿主脉冲一次。</summary>

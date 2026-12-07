@@ -101,7 +101,7 @@
 
         <!-- ===== 底部状态栏：环境四项常驻（点击重新检测）+ 作息进度；逻辑见 MainWindow.StatusBar.cs ===== -->
         <shell:StatusBarControl x:Name="StatusBar" Grid.Row="2" EnvClicked="StatusBarEnv_Click"
-                                ScheduleClicked="StatusBarSchedule_Click" VersionClicked="StatusBarVersion_Click"/>
+                                FeedbackGroupClicked="OpenFeedbackGroup_Click" VersionClicked="StatusBarVersion_Click"/>
 
         <Grid Grid.Row="1">
             <Grid.ColumnDefinitions>
@@ -798,7 +798,7 @@
             <views:SettingsPage x:Name="SettingsPanel" Grid.Row="2" Visibility="Collapsed" Ev_ChkSettingsModifiedOnly_Changed="ChkSettingsModifiedOnly_Changed" Ev_TxtSettingsSearch_TextChanged="TxtSettingsSearch_TextChanged" Ev_SettingsTab_Checked="SettingsTab_Checked" Ev_ChkScheduleEnabled_Changed="ChkScheduleEnabled_Changed" Ev_ScheduleField_TextChanged="ScheduleField_TextChanged" Ev_IdleTap_TextChanged="IdleTap_TextChanged" Ev_ChkHotkeyEnabled_Changed="ChkHotkeyEnabled_Changed" Ev_BtnRecordHotkeyMain_Click="BtnRecordHotkeyMain_Click" Ev_ChkVisionSidecar_Changed="ChkVisionSidecar_Changed" Ev_CmbOcrEngine_SelectionChanged="CmbOcrEngine_SelectionChanged" Ev_CmbPadBackend_Changed="CmbPadBackend_Changed" Ev_BtnProxyInstall_Click="BtnProxyInstall_Click" Ev_BtnProxyRemove_Click="BtnProxyRemove_Click" Ev_BtnProxyRefresh_Click="BtnProxyRefresh_Click" Ev_BtnProxyPick_Click="BtnProxyPick_Click" Ev_ChkPadTakeover_Changed="ChkPadTakeover_Changed" Ev_BtnNotifyTest_Click="BtnNotifyTest_Click" Ev_BtnOpenLogFolder_Click="BtnOpenLogFolder_Click" Ev_BtnStep_Click="BtnStep_Click" Ev_ChkCollectSuspicious_Changed="ChkCollectSuspicious_Changed" Ev_CmbSuspiciousThrottle_SelectionChanged="CmbSuspiciousThrottle_SelectionChanged" Ev_BtnOpenSamples_Click="BtnOpenSamples_Click" Ev_BtnManualSample_Click="BtnManualSample_Click"/>
 
             <!-- ===== 反馈面板（诊断报告 + 反馈交流，独立页） ===== -->
-            <views:FeedbackPage x:Name="FeedbackPanel" Grid.Row="2" Visibility="Collapsed" Ev_BtnDiagReport_Click="BtnDiagReport_Click" Ev_BtnOpenDiagFolder_Click="BtnOpenDiagFolder_Click" Ev_BtnOpenIssue_Click="BtnOpenIssue_Click"/>
+            <views:FeedbackPage x:Name="FeedbackPanel" Grid.Row="2" Visibility="Collapsed" Ev_BtnDiagReport_Click="BtnDiagReport_Click" Ev_BtnOpenDiagFolder_Click="BtnOpenDiagFolder_Click" Ev_BtnOpenIssue_Click="BtnOpenIssue_Click" OpenFeedbackGroupClicked="OpenFeedbackGroup_Click"/>
 
             <!-- ===== 关于面板（声明）：视图本体见 Views/AboutPage.xaml ===== -->
             <views:AboutPage x:Name="PageAbout" Grid.Row="2" Visibility="Collapsed"/>

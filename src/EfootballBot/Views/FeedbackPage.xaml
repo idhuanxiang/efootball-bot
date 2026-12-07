@@ -43,7 +43,7 @@
                         </StackPanel>
                     </Border>
 
-                    <!-- ===== 问题反馈（GitHub Issue） ===== -->
+                    <!-- ===== 问题反馈 ===== -->
                     <Border Style="{StaticResource Card}" Margin="0,0,0,0">
                         <StackPanel>
                             <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
@@ -68,6 +68,12 @@
                                 <Button x:Name="BtnOpenIssue" x:FieldModifier="internal" Content="提交 Issue" Style="{StaticResource GhostBtn}"
                                         Padding="14,7" Click="On_BtnOpenIssue_Click"/>
                                 <TextBlock x:Name="TxtIssueUrl" x:FieldModifier="internal" Text="github.com/idhuanxiang/efootball-bot/issues"
+                                           FontSize="{StaticResource FontSize11_5}" VerticalAlignment="Center" Margin="12,0,0,0"
+                                           Foreground="{DynamicResource TextMuted}"/>
+                            </WrapPanel>
+                            <WrapPanel Margin="0,8,0,0">
+                                <Button Content="反馈Q群" Style="{StaticResource GhostBtn}" Padding="14,7" Click="On_OpenFeedbackGroup_Click"/>
+                                <TextBlock Text="也可在 QQ 中搜索群号 702295560 加入反馈群。"
                                            FontSize="{StaticResource FontSize11_5}" VerticalAlignment="Center" Margin="12,0,0,0"
                                            Foreground="{DynamicResource TextMuted}"/>
                             </WrapPanel>
