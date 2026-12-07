@@ -1411,6 +1411,13 @@ impl BotEngine {
             ReconnectVerdict::None => self.popup.clear_pending_reconnect(),
         }
 
+        // 多按钮回放框不能交给场景的排队操作或普通快跳；只认本帧
+        // 已验证的按钮焦点。一般弹窗与画面设置仍用原有仲裁顺序。
+        if self.match_brain.defer_replay_dialog(page, obs) {
+            self.popup.reset();
+            return PopupBrain::decide_verified_replay_dialog(obs);
+        }
+
         // 教学控制器（G-教学，C# `BotEngine.cs:823`）：黑帧与掉线重连等
         // 引擎级门控之后、场景决策之前；接管返回 `Some` 即跳过场景与
         // MatchBrain。Record 只在此时轮询物理手柄（slot 0；Linux 恒 `None`）。
@@ -2414,6 +2421,47 @@ mod tests {
             words,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn replay_dialog_moves_then_confirms_only_after_current_focus_is_verified() {
+        use crate::popup_brain::PopupButton;
+
+        let mut engine = test_engine();
+        let mut obs = words_obs(&["精彩回放"]);
+        engine.match_brain.observe_page(PageKind::InMatch, &obs);
+        obs.detects = [0.4, 0.6]
+            .into_iter()
+            .map(|x| Detect {
+                c: 2,
+                s: 0.9,
+                x,
+                y: 0.70,
+                w: 0.05,
+                h: 0.05,
+            })
+            .collect();
+        assert!(matches!(engine.tick(&obs), BotAction::Wait(_)));
+
+        obs.popup_buttons = [(false, 0.4, 240), (true, 0.6, 80)]
+            .into_iter()
+            .map(|(is_confirm, center_x, luma)| PopupButton {
+                label: if is_confirm { "确认" } else { "取消" }.to_owned(),
+                is_confirm,
+                center_x,
+                center_y: 0.73,
+                w: 0.05,
+                h: 0.04,
+                luma,
+                accent: 0.0,
+            })
+            .collect();
+        assert_eq!(engine.tick(&obs), BotAction::DpadRight.with_wait(250));
+        // 移动没生效，不发送已排队的 A。
+        assert_eq!(engine.tick(&obs), BotAction::DpadRight.with_wait(250));
+        obs.popup_buttons[0].luma = 80;
+        obs.popup_buttons[1].luma = 240;
+        assert_eq!(engine.tick(&obs), BotAction::Confirm.with_wait(2000));
     }
 
     /// P1-4：场景认领的 LeaguePage 主页帧清掉「须见菜单」门；不含主页词的

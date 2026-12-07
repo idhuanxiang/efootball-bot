@@ -449,6 +449,47 @@ impl PopupBrain {
         false
     }
 
+    /// 双按钮回放框只在本帧确认焦点后发 A；模糊时不走通用盲确认兜底。
+    pub(crate) fn decide_verified_replay_dialog(obs: &Observation) -> BotAction {
+        let buttons = &obs.popup_buttons;
+        if buttons.len() < 2 || buttons.iter().any(|button| button.luma < 0) {
+            return BotAction::Wait(MULTI_BUTTON_WAIT_MS);
+        }
+        let mut confirmations = buttons.iter().filter(|button| button.is_confirm);
+        let Some(target) = confirmations.next() else {
+            return BotAction::Wait(MULTI_BUTTON_WAIT_MS);
+        };
+        if confirmations.next().is_some() {
+            return BotAction::Wait(MULTI_BUTTON_WAIT_MS);
+        }
+        let focused =
+            Self::accent_focused_button(buttons).or_else(|| Self::focused_button(buttons));
+        if focused.is_some_and(|button| button.is_confirm) {
+            return BotAction::Confirm.with_wait(2000);
+        }
+        // 焦点在别的按钮时，先挪格；下一帧重新确认，不排队 A。
+        if let Some(from) = focused {
+            let dx = target.center_x - from.center_x;
+            let dy = target.center_y - from.center_y;
+            if dx.abs().max(dy.abs()) < 0.02 {
+                return BotAction::Wait(MULTI_BUTTON_WAIT_MS);
+            }
+            let direction = if dx.abs() > dy.abs() {
+                if dx > 0.0 {
+                    BotAction::DpadRight
+                } else {
+                    BotAction::DpadLeft
+                }
+            } else if dy > 0.0 {
+                BotAction::DpadDown
+            } else {
+                BotAction::DpadUp
+            };
+            return direction.with_wait(250);
+        }
+        BotAction::Wait(MULTI_BUTTON_WAIT_MS)
+    }
+
     /// 弹窗决策：单按钮 → A；多按钮含取消类词 → 有像素时走高光判据
     /// （G14），无像素时走 Wait 节奏（见模块文档）；
     /// 认不出按钮 → [`BotAction::Nothing`]（调用方按原逻辑处理）。

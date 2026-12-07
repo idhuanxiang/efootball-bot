@@ -795,6 +795,19 @@ impl MatchBrain {
         }
     }
 
+    /// 回放语境里至少两枚按钮：清掉已排队的按键，交给引擎的专用弹窗仲裁。
+    pub(crate) fn defer_replay_dialog(&mut self, page: PageKind, obs: &Observation) -> bool {
+        let intercepted = matches!(page, PageKind::HasConfirm | PageKind::InMatch | PageKind::Unknown)
+            && self.in_match_recently()
+            && (is_replay_cutscene(obs) || is_skip_overlay(obs))
+            && (popup_button_count(obs, self.min_score) >= 2 || obs.popup_buttons.len() >= 2);
+        if intercepted {
+            self.queue.clear();
+            self.queue_ctx = None;
+        }
+        intercepted
+    }
+
     /// 一个节拍的决策（带像素探针输入）。
     pub fn decide_with_probes(&mut self, obs: &Observation, probes: &ScreenProbes) -> BotAction {
         let page = self.classify_with_probes(obs, probes);
@@ -817,6 +830,9 @@ impl MatchBrain {
             self.escape_back_count = 0;
         }
         let streak = self.screen_streak;
+        if self.defer_replay_dialog(page, obs) {
+            return BotAction::Nothing;
+        }
 
         // 排队中的多步动作先打完；页面变了就丢弃队列。
         if let Some(ctx) = self.queue_ctx {

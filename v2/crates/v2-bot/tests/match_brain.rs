@@ -388,6 +388,8 @@ fn decide_has_confirm_replay_with_two_buttons_not_blind_confirm() {
     );
     assert_eq!(brain.classify(&o), PageKind::HasConfirm);
     assert_eq!(brain.decide(&o), BotAction::Nothing);
+    let probes = ScreenProbes { has_pixels: true, ..Default::default() };
+    assert_eq!(brain.decide_with_probes(&o, &probes), BotAction::Nothing);
 }
 
 #[test]
