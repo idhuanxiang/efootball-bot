@@ -468,10 +468,15 @@ public partial class MainWindow
 
     // ---------------- 主题选择 ----------------
 
-    // Use the same neutral fallback as the theme palette when application resources are absent.
-    private static readonly Brush FallbackAccent = ThemeManager.GetBrush(ThemeManager.Obsidian, "Accent");
-    private static readonly Brush FallbackAccentLight = ThemeManager.GetBrush(ThemeManager.Obsidian, "AccentLight");
-    private static readonly Brush FallbackCardBorder = ThemeManager.GetBrush(ThemeManager.Obsidian, "CardBorder");
+    // 主题卡片选中态的 fallback 画笔：只在 Application 资源未建好 / token 缺失时用，
+    // 取值 = 默认主题（黑曜极夜 / Glass）的 token 真实值（ThemePalette.cs ObsidianPalette）：
+    // Accent #FFF2F2F7（近白）、AccentLight #26FFFFFF（15% 白半透明）、CardBorder #20FFFFFF（12.5% 白半透明）。
+    // 正常运行时 ThemeManager.ApplyThemeCore 全量写入 palette，ResourceBrush 直接命中资源，fallback 不触发；
+    // 旧 fallback（LightBlue / DodgerBlue / DimGray）与 6 套主题的真实值全都不符，触发时整张卡片会变蓝/变灰。
+    // 写法照抄 ConnectionOverlay.xaml.cs 的静态 fallback 画笔先例，不动正常路径的颜色。
+    private static readonly Brush FallbackAccent = new SolidColorBrush(Color.FromRgb(0xF2, 0xF2, 0xF7));
+    private static readonly Brush FallbackAccentLight = new SolidColorBrush(Color.FromArgb(0x26, 0xFF, 0xFF, 0xFF));
+    private static readonly Brush FallbackCardBorder = new SolidColorBrush(Color.FromArgb(0x20, 0xFF, 0xFF, 0xFF));
 
     /// <summary>显示主题选择覆盖层，current 为当前生效主题（高亮选中），world 为当前外观世界。</summary>
     private void ShowThemeOverlay(string current, string? world = null)
