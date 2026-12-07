@@ -72,6 +72,7 @@ public partial class MainWindow
     public MainWindow()
     {
         InitializeComponent();
+        InstallWorkAreaFit();
 
         // 日志历史页：页面只管自己的文件列表与过滤，跨页能力由宿主注入
         PageLogViewer.LogMessage = AppendLog;
@@ -176,10 +177,6 @@ public partial class MainWindow
                 if (IsWindowClosing || !IsLoaded) return;
                 RunStartupEnvChecks();
             }));
-            // 小屏 / 高 DPI 缩放兜底：确保初始窗口不超出工作区被任务栏遮挡
-            var wa = SystemParameters.WorkArea;
-            if (Width > wa.Width - 24) Width = Math.Max(MinWidth, wa.Width - 24);
-            if (Height > wa.Height - 24) Height = Math.Max(MinHeight, wa.Height - 24);
             // 切页离开首页时停掉曲线开场动画：不让 Storyboard 在隐藏面板上残留。
             HomePanel.IsVisibleChanged += (_, e) =>
             {
