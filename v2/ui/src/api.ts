@@ -528,6 +528,8 @@ export interface GamePathResult {
 
 export interface UpdateInfo {
   available: boolean;
+  can_install: boolean;
+  release_url: string | null;
   current_version: string;
   latest_version: string;
   notes: string;
@@ -827,6 +829,7 @@ export async function checkUpdate(): Promise<UpdateInfo> {
 export interface StartupUpdateCheck {
   checked: boolean;
   available: boolean;
+  can_install: boolean;
   latest_version: string;
   auto_download_install: boolean;
   message: string;

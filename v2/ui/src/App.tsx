@@ -436,7 +436,7 @@ function TitleBar({
 /**
  * 启动时自动检查更新（C# `AutoCheckUpdateOnStartupAsync` 同款）：
  * Shell 挂载时调一次 `startup_update_check`；检查失败静默（不打扰，
- * 后端已记 update.log）；发现新版且「发现更新后自动下载安装」开 →
+ * 后端已记 update.log）；发现可安装新版且「自动下载安装」开 →
  * toast 后立即调 `applyUpdate` 安装重启（本次启动即执行，不是
  * “下次启动生效”）；发现新版但开关关 → toast 提示，可点跳转到更新页。
  * 必须放在 ToastProvider 内才能用 toast；只跑一次（StrictMode 双挂载
@@ -451,7 +451,7 @@ function StartupUpdateWatcher({ onGoUpdate }: { onGoUpdate: () => void }) {
     void startupUpdateCheck()
       .then((r) => {
         if (!r.checked || !r.available) return;
-        if (r.auto_download_install) {
+        if (r.can_install && r.auto_download_install) {
           pushToast({
             title: `发现新版本 ${r.latest_version}，正在自动下载安装，应用即将重启…`,
             level: "info",
@@ -467,7 +467,9 @@ function StartupUpdateWatcher({ onGoUpdate }: { onGoUpdate: () => void }) {
         } else {
           pushToast({
             title: `发现新版本 ${r.latest_version}`,
-            body: "可到「工具 > 更新」安装。",
+            body: r.can_install
+              ? "可到「工具 > 更新」安装。"
+              : "无法自动安装，可前往「工具 > 更新」查看手动更新方式。",
             level: "info",
             actionLabel: "去更新页",
             onAction: onGoUpdate,

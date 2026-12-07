@@ -111,6 +111,8 @@ pub struct Observation {
     pub words: Vec<Word>,
     /// YOLO 检测（归一化坐标）。
     pub detects: Vec<Detect>,
+    /// OCR 或 YOLO 来自不同像素帧；保留给诊断，不能用于动作决策。
+    pub evidence_stale: bool,
     /// 是否基本全黑。
     pub mostly_black: bool,
     /// 帧宽（像素）。

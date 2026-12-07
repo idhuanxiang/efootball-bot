@@ -13,10 +13,10 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::bot_host::{
     ctl_logs, ctl_pause, ctl_resume, ctl_status, ctl_step, ctl_stop, LanControl,
@@ -103,17 +103,45 @@ impl Drop for LanServer {
     }
 }
 
+const MAX_ACTIVE_CONNECTIONS: usize = 16;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The listener never starts more workers than it can keep track of. The slot
+/// returns on every exit path, including an unsuccessful thread spawn.
+struct ConnectionSlot(Arc<AtomicUsize>);
+
+impl ConnectionSlot {
+    fn acquire(active: &Arc<AtomicUsize>) -> Option<Self> {
+        active.fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            (count < MAX_ACTIVE_CONNECTIONS).then_some(count + 1)
+        }).ok()?;
+        Some(Self(Arc::clone(active)))
+    }
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 fn accept_loop(listener: TcpListener, ctrl: Arc<LanControl>, token: String, stop: Arc<AtomicBool>) {
+    let active = Arc::new(AtomicUsize::new(0));
     loop {
         if stop.load(Ordering::SeqCst) {
             break;
         }
         match listener.accept() {
             Ok((stream, _)) => {
+                let Some(slot) = ConnectionSlot::acquire(&active) else {
+                    // Drop promptly without writing or blocking the listener.
+                    continue;
+                };
                 let ctrl = Arc::clone(&ctrl);
                 let token = token.clone();
                 let stop = Arc::clone(&stop);
-                thread::spawn(move || {
+                let _ = thread::Builder::new().name("lan-request".into()).spawn(move || {
+                    let _slot = slot;
                     handle_connection(stream, &ctrl, &token, &stop);
                 });
             }
@@ -139,7 +167,7 @@ struct Request {
 
 fn read_request(stream: &mut TcpStream) -> Option<Request> {
     stream.set_nonblocking(false).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let mut header_end: Option<usize> = None;
@@ -150,6 +178,11 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
                 break;
             }
         }
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        if remaining.is_zero() {
+            return None;
+        }
+        stream.set_read_timeout(Some(remaining)).ok()?;
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
@@ -276,6 +309,9 @@ fn authorize(req: &Request, token: &str, write: bool) -> Option<(u16, String)> {
 }
 
 fn handle_connection(mut stream: TcpStream, ctrl: &Arc<LanControl>, token: &str, stop: &AtomicBool) {
+    if stream.set_write_timeout(Some(REQUEST_TIMEOUT)).is_err() {
+        return;
+    }
     let Some(req) = read_request(&mut stream) else {
         return;
     };
@@ -430,6 +466,20 @@ mod tests {
             .unwrap_or(0);
         let body = out.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
         (code, body)
+    }
+
+    #[test]
+    fn connection_slots_are_bounded_and_released() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let mut slots = Vec::new();
+        for _ in 0..MAX_ACTIVE_CONNECTIONS {
+            slots.push(ConnectionSlot::acquire(&active).unwrap());
+        }
+        assert!(ConnectionSlot::acquire(&active).is_none());
+        drop(slots.pop());
+        slots.push(ConnectionSlot::acquire(&active).unwrap());
+        drop(slots);
+        assert_eq!(active.load(Ordering::Acquire), 0);
     }
 
     #[test]

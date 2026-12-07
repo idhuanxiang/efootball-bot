@@ -2659,7 +2659,14 @@ fn write_diag_report(
     )?;
     files.push(cfg_path);
     // data 下的现成文件：每日统计、目标表、日志目录里的文件。
-    for rel in ["daily-stats.json", "network/servers.json"] {
+    let daily_stats = v2_core::config::daily_stats_path(host.data_dir());
+    if daily_stats.is_file() {
+        let dst = dir.join("daily-stats-v2.json");
+        if fs::copy(&daily_stats, &dst).is_ok() {
+            files.push(dst);
+        }
+    }
+    for rel in ["network/servers.json"] {
         let src = host.data_dir().join(rel);
         if src.is_file() {
             let dst = dir.join(rel.replace('/', "_"));

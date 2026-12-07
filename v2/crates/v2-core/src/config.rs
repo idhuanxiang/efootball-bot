@@ -1795,11 +1795,36 @@ pub fn config_path(data_dir: &Path) -> PathBuf {
     data_dir.join("config.json")
 }
 
-/// 每日统计文件路径：`{data_dir}\daily-stats.json`。
-/// 对应 `MainWindow.DailyStats.cs` 的 `Path.Combine(AppPaths.DataDir, "daily-stats.json")`。
+/// v2 独立的统计文件，避免同目录下 C# 和 Rust 并行写回彼此的旧快照。
 #[must_use]
 pub fn daily_stats_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("daily-stats.json")
+    data_dir.join("daily-stats-v2.json")
+}
+
+/// v2 首次启动将旧版统计作为初始快照；不写旧文件，也不覆盖已存在的 v2 统计。
+pub fn migrate_daily_stats(data_dir: &Path) -> io::Result<()> {
+    use std::io::Write as _;
+
+    let target = daily_stats_path(data_dir);
+    if target.try_exists()? {
+        return Ok(());
+    }
+    let legacy = match fs::read(data_dir.join("daily-stats.json")) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut output = match fs::OpenOptions::new().write(true).create_new(true).open(&target) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let result = output.write_all(&legacy).and_then(|()| output.sync_all());
+    drop(output);
+    if result.is_err() {
+        let _ = fs::remove_file(&target);
+    }
+    result
 }
 
 // 注意：配置段为 `null` 时的默认填充（C# `EnsureSectionsNonNull`）由各段字段的
@@ -1817,6 +1842,24 @@ pub fn daily_stats_path(data_dir: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use std::time::SystemTime;
+
+    #[test]
+    fn daily_stats_migration_preserves_independent_writes() {
+        let dir = temp_dir("daily-stats-v2");
+        let legacy = dir.join("daily-stats.json");
+        let current = daily_stats_path(&dir);
+        migrate_daily_stats(&dir).unwrap();
+        assert!(!current.exists());
+        fs::write(&legacy, b"legacy").unwrap();
+        migrate_daily_stats(&dir).unwrap();
+        assert_eq!(fs::read(&current).unwrap(), b"legacy");
+        fs::write(&current, b"v2 updated").unwrap();
+        fs::write(&legacy, b"C# updated").unwrap();
+        migrate_daily_stats(&dir).unwrap();
+        assert_eq!(fs::read(&current).unwrap(), b"v2 updated");
+        assert_eq!(fs::read(&legacy).unwrap(), b"C# updated");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -2496,7 +2539,7 @@ mod tests {
         );
         assert_eq!(
             daily_stats_path(&data_dir(exe, "")),
-            PathBuf::from("/opt/bot/data/daily-stats.json")
+            PathBuf::from("/opt/bot/data/daily-stats-v2.json")
         );
     }
 }
