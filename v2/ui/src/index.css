@@ -36,109 +36,112 @@
 }
 
 html[data-theme="obsidian"] {
-  --bg: #10151c;
-  --accent: #cbd3dd;
-  --accent-hover: #dce3eb;
-  --accent-glow: #aab8ca;
-  --on-accent: #131820;
-  --card: #a9b7cb16;
-  --side-left: #090d1460;
-  --brand-from: #455163;
-  --brand-to: #232c39;
-  --glass-top: #8296b228;
-  --glass-mid: #647a9820;
-  --glass-low: #1119230e;
-  --glass-edge: #aab8cb49;
-  --text-primary: #edf1f6;
-  --focus-ring: #aebccce0;
-  --border: #aab8cc24;
-  --border-strong: #b3c0d13b;
+  --bg: #090a0c;
+  --accent: #edf0f5;
+  --accent-hover: #ffffff;
+  --accent-glow: #d9dfe8;
+  --on-accent: #101319;
+  --card: #d1d8e21a;
+  --side-left: #090a0da3;
+  --brand-from: #797f8a;
+  --brand-to: #252831;
+  --glass-top: #c9d1df2c;
+  --glass-mid: #8a93a222;
+  --glass-low: #13151a15;
+  --glass-edge: #d8dee85c;
+  --text-primary: #f1f3f7;
+  --focus-ring: #dde5f4e0;
+  --border: #c5cfde27;
+  --border-strong: #d8e0ed40;
   --glass-shell-opacity: 72%;
   --glass-ambient: 4%;
+  --card-glass: color-mix(in srgb, #14161b 82%, transparent);
 }
 
 html[data-theme="silver"] {
-  --bg: #25242a;
-  --accent: #cbc2b8;
-  --accent-hover: #ded6cd;
-  --accent-glow: #beb3ac;
-  --on-accent: #211e23;
-  --card: #c1b7ad18;
-  --side-left: #19191f5c;
-  --brand-from: #a49489;
-  --brand-to: #504952;
-  --glass-top: #b7ac9e2b;
-  --glass-mid: #8f848124;
-  --glass-low: #2b272b12;
-  --card-glass: color-mix(in srgb, #25242a 82%, transparent);
-  --glass-edge: #c5b9ae4a;
+  --bg: #0b0e14;
+  --accent: #bbcbe4;
+  --accent-hover: #dce8f8;
+  --accent-glow: #d0e0f7;
+  --on-accent: #101b2b;
+  --card: #aac4e61a;
+  --side-left: #0b111ba3;
+  --brand-from: #748eaf;
+  --brand-to: #293951;
+  --glass-top: #9ebce736;
+  --glass-mid: #627eaa26;
+  --glass-low: #131c2a15;
+  --card-glass: color-mix(in srgb, #17202c 82%, transparent);
+  --glass-edge: #b3c9ed60;
 }
 
 html[data-theme="violet"] {
-  --bg: #1d1525;
-  --accent: #c3aed5;
-  --accent-hover: #d7c5e7;
-  --accent-glow: #c2aad6;
-  --on-accent: #231b2b;
-  --card: #a581bd24;
-  --side-left: #140d1e70;
-  --brand-from: #8b6ba4;
-  --brand-to: #462c53;
-  --glass-top: #a784ba34;
-  --glass-mid: #80568d2a;
-  --glass-low: #27173311;
-  --glass-edge: #be9dd247;
-  --card-glass: color-mix(in srgb, #302137 78%, transparent);
-  --surface-subtle: color-mix(in srgb, #1c1426 70%, transparent);
+  --bg: #0b0812;
+  --accent: #b894ff;
+  --accent-hover: #cfb1ff;
+  --accent-glow: #c3a7ff;
+  --on-accent: #170c28;
+  --card: #a27cff19;
+  --side-left: #0d0a18a3;
+  --brand-from: #8455cb;
+  --brand-to: #30204f;
+  --glass-top: #a074f637;
+  --glass-mid: #6d499f29;
+  --glass-low: #180f2714;
+  --glass-edge: #c0a2ff63;
+  --card-glass: color-mix(in srgb, #1b1428 83%, transparent);
+  --surface-subtle: color-mix(in srgb, #100b1c 68%, transparent);
 }
 
 html[data-theme="emerald"] {
-  --bg: #152621;
-  --accent: #94bba8;
-  --accent-hover: #afd0c0;
-  --accent-glow: #91b8a9;
-  --on-accent: #15241e;
-  --card: #7eab951b;
-  --side-left: #101c195e;
-  --brand-from: #547b6f;
-  --brand-to: #29463e;
-  --glass-top: #769e8b2b;
-  --glass-mid: #527e6d26;
-  --glass-low: #13272111;
-  --glass-edge: #91b4a04a;
+  --bg: #070f0d;
+  --accent: #58e0ad;
+  --accent-hover: #87f0c9;
+  --accent-glow: #82eac3;
+  --on-accent: #091b15;
+  --card: #64dcb017;
+  --side-left: #07120fa3;
+  --brand-from: #299c73;
+  --brand-to: #163e33;
+  --glass-top: #42c99636;
+  --glass-mid: #31826226;
+  --glass-low: #10221a13;
+  --glass-edge: #65daad60;
+  --card-glass: color-mix(in srgb, #10201a 82%, transparent);
 }
 
 html[data-theme="crimson"] {
-  --bg: #281c23;
-  --accent: #cfa4ad;
-  --accent-hover: #e2bac1;
-  --accent-glow: #ca9ca9;
-  --on-accent: #2b1b22;
-  --card: #b47f8e1a;
-  --side-left: #1c13195e;
-  --brand-from: #925e73;
-  --brand-to: #543344;
-  --glass-top: #ac7b892b;
-  --glass-mid: #8e5b7027;
-  --glass-low: #2f1d2a11;
-  --glass-edge: #c89aa84a;
+  --bg: #10090e;
+  --accent: #f184ab;
+  --accent-hover: #ffc0d6;
+  --accent-glow: #f7a6c5;
+  --on-accent: #290c1b;
+  --card: #e795b819;
+  --side-left: #130b11a3;
+  --brand-from: #b95b86;
+  --brand-to: #4a2338;
+  --glass-top: #de75a33a;
+  --glass-mid: #93466727;
+  --glass-low: #26121d14;
+  --glass-edge: #f49bbd60;
+  --card-glass: color-mix(in srgb, #23141d 82%, transparent);
 }
 
 html[data-theme="sky"] {
-  --bg: #14212b;
-  --accent: #91aebe;
-  --accent-hover: #aac6d5;
-  --accent-glow: #9ab4c4;
-  --on-accent: #152430;
-  --card: #839fae21;
-  --side-left: #0e182170;
-  --brand-from: #56788e;
-  --brand-to: #294354;
-  --glass-top: #7d9bad2a;
-  --glass-mid: #55708227;
-  --glass-low: #14232b12;
-  --glass-edge: #a0b7c649;
-  --card-glass: color-mix(in srgb, #1d2d38 76%, transparent);
+  --bg: #080c14;
+  --accent: #65adff;
+  --accent-hover: #8cc3ff;
+  --accent-glow: #84bfff;
+  --on-accent: #071426;
+  --card: #68aaff17;
+  --side-left: #080d19a3;
+  --brand-from: #407ed4;
+  --brand-to: #172f58;
+  --glass-top: #5697f738;
+  --glass-mid: #375f9c25;
+  --glass-low: #0c152714;
+  --glass-edge: #8fbfff63;
+  --card-glass: color-mix(in srgb, #101a2b 82%, transparent);
 }
 
 /*
