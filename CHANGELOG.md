@@ -6,6 +6,10 @@
 > 本仓库自 v1.0.0 起独立维护，仅面向 Steam 国际服。v9.4.7 及更早的历史条目属于原始项目
 > （原作者 Dabao#1392，原始仓库 https://github.com/abababaaaa/efootball-bot），不在本仓库重复记录。
 
+## v2.0.2
+
+- 将自研进程内 Rust OCR 的默认模型档位切换为 **PP-OCRv6 Tiny**（更快、更省资源），保留 **PP-OCRv6 Small**（精度优先）离线可选；已手动选择 Small 的现有配置不受影响。
+
 ## v2.0.1
 
 - Small 和 Tiny 全面切换至全新自研进程内 Rust OCR 引擎，保留模型档位，移除 V2 的旧 OCR 侧车、引擎切换入口及 .NET 构建步骤。

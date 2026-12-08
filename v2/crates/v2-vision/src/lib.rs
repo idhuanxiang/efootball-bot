@@ -303,7 +303,7 @@ pub struct VisionOptions {
     pub max_lines: usize,
     /// 是否优先加载 int8 量化 OCR 模型。
     pub prefer_int8: bool,
-    /// PP-OCRv6 模型档位（默认 Small，与 `AppConfig.ocr_tier` 一致）。
+    /// PP-OCRv6 模型档位（默认 Tiny，与 `AppConfig.ocr_tier` 一致）。
     pub tier: OcrModelTier,
 
 }
@@ -315,7 +315,7 @@ impl Default for VisionOptions {
             line_reread: false,
             max_lines: REREAD_DEFAULT_MAX_LINES,
             prefer_int8: true,
-            tier: OcrModelTier::Small,
+            tier: OcrModelTier::Tiny,
         }
     }
 }
@@ -925,8 +925,8 @@ mod tests {
 
     #[test]
     fn vision_options_default_tier_is_small() {
-        // P2-3：默认档位 Small（与 C# v1.2.9 默认一致），不改默认引擎。
-        assert_eq!(VisionOptions::default().tier, OcrModelTier::Small);
+        // 默认档位 Tiny，与 AppConfig.ocr_tier 一致。
+        assert_eq!(VisionOptions::default().tier, OcrModelTier::Tiny);
     }
 
     #[test]

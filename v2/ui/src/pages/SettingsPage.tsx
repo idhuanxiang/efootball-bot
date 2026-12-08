@@ -776,17 +776,17 @@ export default function SettingsPage({
         id: "ocr-engine",
         section: "捕获与识别",
         title: "OCR 模型档位",
-        desc: "Small（精度优先，默认）与 Tiny（更快、更省资源）均已随程序离线内置，共享同一套离线推理、长行重读、YOLO 融合与识屏判定逻辑；切换后下次开始挂机生效。",
+        desc: "Tiny（更快、更省资源，默认）与 Small（精度优先）均已随程序离线内置，共享同一套离线推理、长行重读、YOLO 融合与识屏判定逻辑；切换后下次开始挂机生效。",
         keywords: "ocr 识别 引擎 模型 离线 tiny small",
         paths: ["OcrTier", "OcrTierMigrated"],
         render: (d, patch) => (
           <Dropdown
-            value={String(d.OcrTier ?? 1)}
+            value={String(d.OcrTier ?? 0)}
             ariaLabel="OCR 模型档位"
             width={230}
             options={[
+              { value: "0", label: "PP-OCRv6 Tiny（更快，默认）" },
               { value: "1", label: "PP-OCRv6 Small（精度优先）" },
-              { value: "0", label: "PP-OCRv6 Tiny（更快）" },
             ]}
             onChange={(v) =>
               patch((c) => {

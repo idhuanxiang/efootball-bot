@@ -1310,7 +1310,7 @@ impl Default for AppConfig {
             schema_version: CURRENT_SCHEMA_VERSION,
             theme: "Obsidian".to_string(),
             ocr_engine: OcrEngineKind::RustOcr,
-            ocr_tier: OcrModelTier::Small,
+            ocr_tier: OcrModelTier::Tiny,
             unlimited_ocr: UnlimitedOcrConfig::default(),
             auto_launch_game: false,
             capture_mode: CaptureMode::Wgc,
@@ -1428,9 +1428,6 @@ impl AppConfig {
             cfg.ocr_engine_migrated = true;
         }
         if !text.contains("\"OcrTierMigrated\"") {
-            if cfg.ocr_tier == OcrModelTier::Tiny {
-                cfg.ocr_tier = OcrModelTier::Small;
-            }
             cfg.ocr_tier_migrated = true;
         }
         if !text.contains("\"MotionMode\"") && !cfg.appearance.page_transition {
@@ -2331,31 +2328,30 @@ mod tests {
 
     #[test]
     fn ocr_tier_default_small_and_one_time_migration() {
-        // 默认 Small（与 C# v1.2.9 一致）；缺字段的旧配置同样补 Small。
-        assert_eq!(AppConfig::default().ocr_tier, OcrModelTier::Small);
+        // 默认 Tiny；缺字段的配置同样补 Tiny。
+        assert_eq!(AppConfig::default().ocr_tier, OcrModelTier::Tiny);
         assert!(!AppConfig::default().ocr_tier_migrated);
         let cfg = AppConfig::from_json(r#"{"OcrTier": 1}"#).unwrap();
         assert_eq!(cfg.ocr_tier, OcrModelTier::Small);
 
-        // 老 C# 配置：无 OcrTierMigrated 标记且仍是历史默认 Tiny(0) → 切到 Small，
-        // 并把标记置 true；之后用户显式再切回 Tiny 不再覆盖。
+        // 旧配置：OcrTier=0 保持 Tiny，同时置位 OcrTierMigrated 标记。
         let cfg = AppConfig::from_json(r#"{"OcrTier": 0}"#).unwrap();
-        assert_eq!(cfg.ocr_tier, OcrModelTier::Small);
+        assert_eq!(cfg.ocr_tier, OcrModelTier::Tiny);
         assert!(cfg.ocr_tier_migrated);
         let cfg = AppConfig::from_json(r#"{"OcrTier": 0, "OcrTierMigrated": true}"#).unwrap();
         assert_eq!(cfg.ocr_tier, OcrModelTier::Tiny);
         assert!(cfg.ocr_tier_migrated);
 
-        // 显式 Tiny 写盘再读回不变（JSON 形状与 C# 一致：数值 0）。
+        // 显式 Small / Tiny 写盘再读回不变（JSON 形状与 C# 一致：0=Tiny, 1=Small）。
         let cfg = AppConfig {
-            ocr_tier: OcrModelTier::Tiny,
+            ocr_tier: OcrModelTier::Small,
             ocr_tier_migrated: true,
             ..AppConfig::default()
         };
         let json = cfg.to_json_pretty().unwrap();
-        assert!(json.contains("\"OcrTier\": 0"));
+        assert!(json.contains("\"OcrTier\": 1"));
         let back = AppConfig::from_json(&json).unwrap();
-        assert_eq!(back.ocr_tier, OcrModelTier::Tiny);
+        assert_eq!(back.ocr_tier, OcrModelTier::Small);
     }
 
     #[test]

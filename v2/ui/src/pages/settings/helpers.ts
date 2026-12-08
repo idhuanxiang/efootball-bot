@@ -113,7 +113,7 @@ export function modifiersFromEvent(e: { ctrlKey: boolean; shiftKey: boolean; alt
 export const SCHEMA_DEFAULTS: AppConfig = {
   CaptureMode: 1,
   OcrEngine: 2,
-  OcrTier: 1,
+  OcrTier: 0,
   OcrTierMigrated: true,
   AutoLaunchGame: false,
   AutoCloseWhenDone: false,
