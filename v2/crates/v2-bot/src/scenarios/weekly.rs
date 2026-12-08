@@ -574,6 +574,8 @@ pub struct WeeklyScenario {
     hub_moves: u8,
     hub_focus_misses: u8,
     hub_homed: bool,
+    /// 归位前 OCR 读到的活动物理格，只在同一轮大厅兜底中使用。
+    hub_activity_slot_before_homing: Option<usize>,
     slot_index: i32,
     done_slots: HashSet<i32>,
     launch_nudge: i32,
@@ -644,6 +646,7 @@ impl WeeklyScenario {
             hub_moves: 0,
             hub_focus_misses: 0,
             hub_homed: false,
+            hub_activity_slot_before_homing: None,
             slot_index: 0,
             done_slots: HashSet::new(),
             launch_nudge: 0,
@@ -1062,6 +1065,7 @@ impl WeeklyScenario {
         self.hub_moves = 0;
         self.hub_focus_misses = 0;
         self.hub_homed = false;
+        self.hub_activity_slot_before_homing = None;
     }
 
     /// Flow 阶段（菜单导航）。
@@ -1163,7 +1167,14 @@ impl WeeklyScenario {
                     self.reset_hub_position();
                     return Some(BotAction::Back);
                 }
+                let visible_activity = if self.hub_step == 0 {
+                    crate::hub_tiles::visible_tile_slot(obs, "活动")
+                } else {
+                    None
+                };
                 if self.hub_step == 0 && self.streak == 0 {
+                    // 等首帧的焦点动画稳定，但不丢掉已经读到的磁贴位置。
+                    self.hub_activity_slot_before_homing = visible_activity;
                     return Some(BotAction::Wait(500));
                 }
                 if let Some(plan) = crate::hub_tiles::plan_one_shot_move(
@@ -1178,6 +1189,7 @@ impl WeeklyScenario {
                     if plan.delta != 0 && self.hub_moves < 6 {
                         self.hub_moves += 1;
                         self.hub_homed = false;
+                        self.hub_activity_slot_before_homing = None;
                         return Some(if plan.delta < 0 { BotAction::DpadLeft } else { BotAction::DpadRight });
                     }
                 } else if self.hub_moves > 0 && self.hub_focus_misses < 2 {
@@ -1187,18 +1199,30 @@ impl WeeklyScenario {
                 }
 
                 if !self.hub_homed {
+                    // C# 先识别活动格位再归左。这里保留 v2 的物理格定位，
+                    // 避免仅按识别到的标题排序时把漏读的左卡跳过去。
+                    self.hub_activity_slot_before_homing =
+                        visible_activity.or(self.hub_activity_slot_before_homing);
                     self.hub_homed = true;
                     self.seq.push_n(BotAction::DpadLeft, 6);
                     return self.seq.next();
                 }
 
-                // 归位后重新读物理格。漏读左卡时，不能把「活动」误当第一格。
-                let slot = crate::hub_tiles::visible_tile_slot(obs, "活动")
-                    .filter(|_| self.hub_step == 0)
-                    .unwrap_or(self.hub_step as usize);
+                // 归位后的新证据优先。如果只是漏读，可沿用归位前的格位；
+                // 如果该格已明确读成另一张磁贴，不再相信旧位置。
+                let target_slot = visible_activity.or_else(|| {
+                    self.hub_activity_slot_before_homing.filter(|slot| {
+                        self.hub_step == 0 && crate::hub_tiles::title_at_slot(obs, *slot)
+                            .is_none_or(|title| title == "活动")
+                    })
+                });
+                let slot = target_slot.unwrap_or(self.hub_step as usize);
+                if target_slot.is_some() {
+                    self.logs.push(format!("[周活动] 比赛页：活动定位第 {} 格，归位后向右 {} 格再确认", slot + 1, slot));
+                }
                 self.seq.push_n(BotAction::DpadRight, slot);
                 self.seq.push(BotAction::Confirm);
-                self.hub_step += 1;
+                self.hub_step = slot as i32 + 1;
                 self.reset_hub_position();
                 self.seq.next()
             }
@@ -1796,6 +1820,9 @@ impl Scenario for WeeklyScenario {
             MenuScreen::Unknown
         };
         self.seq.reset_main_menu_on_exit(ml);
+        if ml != MenuScreen::MatchHub {
+            self.reset_hub_position();
+        }
         self.maybe_log_diag(wk, ml, obs);
         // G06：赛后活动任务页优先拦截（与 C# `RunOnce` 开头同位置）。
         if let Some(a) = self
@@ -1860,9 +1887,6 @@ impl Scenario for WeeklyScenario {
             if let Some(a) = self.seq.next() {
                 return a;
             }
-        }
-        if ml != MenuScreen::MatchHub {
-            self.reset_hub_position();
         }
         self.seq_screen = Some((wk, ml));
         // P1-2：同名界面但内容变了（结算多页链/活动卡片翻页）也要重置——
@@ -2114,6 +2138,80 @@ mod tests {
         }
         assert_eq!(scenario.step(&frame, &cfg), BotAction::DpadRight);
         assert_eq!(scenario.step(&frame, &cfg), BotAction::Confirm);
+    }
+
+    #[test]
+    fn weekly_hub_fallback_remembers_activity_slot_when_ocr_drops_after_homing() {
+        let mut scenario = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let known = obs(vec![
+            w("比赛", 0.08, 0.08),
+            w("锦标赛", 0.10, 0.70),
+            w("活动", 0.40, 0.70),
+            w("eFootball联赛", 0.72, 0.70),
+        ]);
+        let missed = obs(vec![
+            w("比赛", 0.08, 0.08),
+            w("锦标赛", 0.10, 0.70),
+            w("eFootball联赛", 0.72, 0.70),
+        ]);
+        assert_eq!(classify_menu(&known), MenuScreen::MatchHub);
+        assert_eq!(classify_menu(&missed), MenuScreen::MatchHub);
+        assert_eq!(scenario.step(&known, &cfg), BotAction::Wait(500));
+        assert_eq!(scenario.step(&known, &cfg), BotAction::DpadLeft);
+        for _ in 1..6 {
+            assert_eq!(scenario.step(&missed, &cfg), BotAction::DpadLeft);
+        }
+        assert_eq!(scenario.step(&missed, &cfg), BotAction::DpadRight);
+        assert_eq!(scenario.step(&missed, &cfg), BotAction::Confirm);
+        assert_eq!(scenario.hub_step, 2, "已试过第 2 格，下一次从第 3 格继续");
+    }
+
+    #[test]
+    fn weekly_hub_retains_a_tile_seen_only_on_the_first_hub_frame() {
+        let mut scenario = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let first = obs(vec![
+            w("比赛", 0.08, 0.08),
+            w("锦标赛", 0.10, 0.70),
+            w("活动", 0.40, 0.70),
+        ]);
+        let without_activity = obs(vec![
+            w("比赛", 0.08, 0.08),
+            w("锦标赛", 0.10, 0.70),
+            w("eFootball联赛", 0.72, 0.70),
+        ]);
+        assert_eq!(scenario.step(&first, &cfg), BotAction::Wait(500));
+        for _ in 0..6 {
+            assert_eq!(scenario.step(&without_activity, &cfg), BotAction::DpadLeft);
+        }
+        assert_eq!(scenario.step(&without_activity, &cfg), BotAction::DpadRight);
+        assert_eq!(scenario.step(&without_activity, &cfg), BotAction::Confirm);
+    }
+
+    #[test]
+    fn weekly_hub_fallback_prefers_current_slot_to_remembered_slot() {
+        let mut scenario = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let center = obs(vec![
+            w("比赛", 0.08, 0.08),
+            w("锦标赛", 0.10, 0.70),
+            w("活动", 0.40, 0.70),
+        ]);
+        let right = obs(vec![
+            w("比赛", 0.08, 0.08),
+            w("锦标赛", 0.10, 0.70),
+            w("eFootball联赛", 0.40, 0.70),
+            w("活动", 0.72, 0.70),
+        ]);
+        assert_eq!(scenario.step(&center, &cfg), BotAction::Wait(500));
+        for _ in 0..6 {
+            assert_eq!(scenario.step(&center, &cfg), BotAction::DpadLeft);
+        }
+        assert_eq!(scenario.step(&right, &cfg), BotAction::DpadRight);
+        assert_eq!(scenario.step(&right, &cfg), BotAction::DpadRight);
+        assert_eq!(scenario.step(&right, &cfg), BotAction::Confirm);
+        assert_eq!(scenario.hub_step, 3);
     }
 
     #[test]
