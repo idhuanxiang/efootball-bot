@@ -1,0 +1,59 @@
+name: Dispatch C v1.3.9 release via GitHub API
+on:
+  push:
+    branches: ['release-api/v1.3.9']
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: publish-c-v1.3.9
+  cancel-in-progress: false
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_REPO: ${{ github.repository }}
+      RELEASE_TAG: v1.3.9
+      RELEASE_SHA: 'bc4dd68b4c1a9f5dd38730b51380e8bd308edc15'
+      CI_RUN: '47994001675'
+    steps:
+      - name: Validate candidate, tag it, and dispatch the canonical C release
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="repos/$RELEASE_REPO"
+          ci_ok=false
+          for attempt in $(seq 1 90); do
+            run=$(gh api "$repo/actions/runs/$CI_RUN")
+            status=$(jq -r '.status' <<<"$run")
+            if [[ "$status" == completed ]]; then
+              [[ "$(jq -r '.conclusion' <<<"$run")" == success ]] ||
+                { echo "Windows CI failed; refusing to publish" >&2; exit 1; }
+              ci_ok=true
+              break
+            fi
+            sleep 20
+          done
+          [[ "$ci_ok" == true ]] || { echo "Windows CI wait timed out; refusing to publish" >&2; exit 1; }
+          test "$(gh api "$repo/git/ref/heads/main" --jq .object.sha)" = "$RELEASE_SHA"
+          gh api "$repo/actions/runs/$CI_RUN" |
+            jq -e --arg sha "$RELEASE_SHA" '
+              .head_sha == $sha and .head_branch == "main" and .event == "push"
+              and .path == ".github/workflows/build.yml" and .status == "completed"
+              and .conclusion == "success"' >/dev/null
+          if gh api "$repo/releases/tags/$RELEASE_TAG" > /dev/null 2> release-check.txt; then
+            echo "Release already exists, refusing to overwrite" >&2
+            exit 1
+          fi
+          grep -q 'HTTP 404' release-check.txt || { cat release-check.txt >&2; exit 1; }
+          if gh api "$repo/git/ref/tags/$RELEASE_TAG" > tag.json 2> tag-check.txt; then
+            jq -e --arg sha "$RELEASE_SHA" '.object.type == "commit" and .object.sha == $sha' tag.json >/dev/null
+          else
+            grep -q 'HTTP 404' tag-check.txt || { cat tag-check.txt >&2; exit 1; }
+            gh api -X POST "$repo/git/refs" -f "ref=refs/tags/$RELEASE_TAG" -f "sha=$RELEASE_SHA" |
+              jq -e --arg sha "$RELEASE_SHA" '.object.type == "commit" and .object.sha == $sha' >/dev/null
+          fi
+          # GITHUB_TOKEN does not emit the tag-push workflow, but can dispatch it explicitly.
+          gh api -X POST "$repo/actions/workflows/build.yml/dispatches" -f "ref=$RELEASE_TAG"
