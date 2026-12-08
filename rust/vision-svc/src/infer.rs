@@ -138,8 +138,8 @@ fn decode_yolo_head(
     scale: f32,
     ox: u32,
     oy: u32,
-    iw: u32,
-    ih: u32,
+    _iw: u32,
+    _ih: u32,
     img: &Bgra<'_>,
     num_classes: usize,
 ) -> Vec<Detect> {
@@ -179,7 +179,7 @@ fn decode_yolo_head(
                 continue;
             }
             dets.push(map_box_xyxy(
-                x0, y0, x1, y1, s, cls, scale, ox, oy, iw, ih, img,
+                x0, y0, x1, y1, s, cls, scale, ox, oy,
             ));
         }
     } else {
@@ -202,10 +202,20 @@ fn decode_yolo_head(
             if !(best_s >= score_thresh) {
                 continue;
             }
-            dets.push(map_box(at(0, c), at(1, c), at(2, c), at(3, c), best_s, best as i32, scale, ox, oy, iw, ih, img));
+            dets.push(map_box(at(0, c), at(1, c), at(2, c), at(3, c), best_s, best as i32, scale, ox, oy));
         }
     }
+    // C# 的 NMS 使用原帧坐标（允许框延伸到帧外），最后才归一化并钳制。
     nms(dets, iou_thresh)
+        .into_iter()
+        .map(|d| Detect {
+            x: (d.x / img.w as f32).clamp(0.0, 1.0),
+            y: (d.y / img.h as f32).clamp(0.0, 1.0),
+            w: (d.w / img.w as f32).clamp(0.0, 1.0),
+            h: (d.h / img.h as f32).clamp(0.0, 1.0),
+            ..d
+        })
+        .collect()
 }
 
 /// 从已建好的会话读输入张量形状（NCHW：`dims[2]=H dims[3]=W`），动态维或
@@ -222,27 +232,26 @@ fn resolve_input_size(session: &Session) -> (u32, u32) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn map_box_xyxy(x0: f32, y0: f32, x1: f32, y1: f32, score: f32, cls: i32, scale: f32, ox: u32, oy: u32, iw: u32, ih: u32, img: &Bgra<'_>) -> Detect {
+fn map_box_xyxy(x0: f32, y0: f32, x1: f32, y1: f32, score: f32, cls: i32, scale: f32, ox: u32, oy: u32) -> Detect {
     let w = (x1 - x0).max(0.0);
     let h = (y1 - y0).max(0.0);
-    map_box(x0 + w * 0.5, y0 + h * 0.5, w, h, score, cls, scale, ox, oy, iw, ih, img)
+    map_box(x0 + w * 0.5, y0 + h * 0.5, w, h, score, cls, scale, ox, oy)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn map_box(cx: f32, cy: f32, w: f32, h: f32, score: f32, cls: i32, scale: f32, ox: u32, oy: u32, iw: u32, ih: u32, img: &Bgra<'_>) -> Detect {
-    // 反 letterbox：先减 padding，再除 scale，最后归一化
+fn map_box(cx: f32, cy: f32, w: f32, h: f32, score: f32, cls: i32, scale: f32, ox: u32, oy: u32) -> Detect {
+    // 原帧像素坐标：保留帧外坐标供 NMS 使用。
     let x0 = (cx - w * 0.5 - ox as f32) / scale;
     let y0 = (cy - h * 0.5 - oy as f32) / scale;
     let x1 = (cx + w * 0.5 - ox as f32) / scale;
     let y1 = (cy + h * 0.5 - oy as f32) / scale;
-    let _ = (iw, ih);
     Detect {
         c: cls,
         s: score,
-        x: (x0 / img.w as f32).clamp(0.0, 1.0),
-        y: (y0 / img.h as f32).clamp(0.0, 1.0),
-        w: ((x1 - x0) / img.w as f32).clamp(0.0, 1.0),
-        h: ((y1 - y0) / img.h as f32).clamp(0.0, 1.0),
+        x: x0,
+        y: y0,
+        w: x1 - x0,
+        h: y1 - y0,
     }
 }
 
@@ -773,6 +782,21 @@ mod tests {
         );
         assert_eq!(dets.len(), 1);
         assert_eq!(dets[0].c, 4);
+    }
+
+    #[test]
+    fn yolo_nms_preserves_neighboring_boxes_at_left_edge() {
+        let pixels = vec![0; 100 * 100 * 4];
+        let img = Bgra { data: &pixels, w: 100, h: 100, stride: 400 };
+        // x limits before clipping: [-10,15] and [4,29]. IoU = 11/39; clipping x
+        // before NMS moves the first box right and incorrectly raises IoU to 21/29.
+        let output = [-10.0, 20.0, 15.0, 40.0, 0.9, 2.0, 4.0, 20.0, 29.0, 40.0, 0.8, 1.0];
+        let dets = decode_yolo_head(&[1, 2, 6], &output, 0.25, 0.45, 1.0, 0, 0, 100, 100, &img, 9);
+        assert_eq!(dets.len(), 2);
+        assert_eq!(dets[0].x, 0.0);
+        assert!((dets[1].x - 0.04).abs() < 1e-6);
+        assert_eq!(dets[0].c, 2);
+        assert_eq!(dets[1].c, 1);
     }
 
     #[test]
