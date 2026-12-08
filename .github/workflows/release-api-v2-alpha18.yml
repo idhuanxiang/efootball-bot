@@ -25,7 +25,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          repo="/repos/$GH_REPO"
+          repo="repos/$GH_REPO"
           test "$(gh api "$repo/git/ref/heads/v2-tauri" --jq .object.sha)" = "$RELEASE_SHA"
           gh api "$repo/actions/runs/$CI_RUN" | jq -e --arg sha "$RELEASE_SHA" '.head_sha == $sha and .head_branch == "v2-tauri" and .event == "push" and .name == "v2 CI" and .status == "completed" and .conclusion == "success"' >/dev/null
 
@@ -165,7 +165,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          repo="/repos/$GH_REPO"
+          repo="repos/$GH_REPO"
           test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
           test -s "release-v2/EfootballBot-${RELEASE_TAG#v}.exe"
           test -s "release-v2/eFootball.Bot_${RELEASE_TAG#v}_x64-setup.exe"
