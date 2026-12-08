@@ -572,28 +572,6 @@ impl StudScenario {
         BotAction::Nothing
     }
 
-    /// 主菜单磁贴进入（C# `EnterMainMenuTileAsync`）：
-    /// 下×4 → 左×6 归位 → 右×槽位 → A（底栏磁贴 OCR 定位，读不出回退默认）。
-    fn enter_main_menu_tile(&mut self, obs: &Observation, target: &str, fallback: usize) {
-        let tiles = ["比赛", "我的球队", "合约", "任务", "每日小游戏"];
-        let bottom_obs = Observation {
-            words: obs
-                .words
-                .iter()
-                .filter(|w| cy(w) > 0.60)
-                .cloned()
-                .collect(),
-            ..obs.clone()
-        };
-        let offset = find_tile_offset(&bottom_obs, target, &tiles).unwrap_or(fallback);
-        self.seq.push_n(BotAction::DpadDown, 4);
-        self.seq.push_n(BotAction::DpadLeft, 6);
-        if offset > 0 {
-            self.seq.push_n(BotAction::DpadRight, offset);
-        }
-        self.seq.push(BotAction::Confirm);
-    }
-
     /// 下一单：门将优先，买完门将再买非门将（C# `PrepareNextPurchase`）。
     fn prepare_next_purchase(&mut self) -> bool {
         if self.gk_left > 0 {
@@ -637,10 +615,7 @@ impl StudScenario {
                 self.phase = Phase::BuySortOpen;
                 BotAction::Wait(300)
             }
-            StudScreen::MainMenu => {
-                self.enter_main_menu_tile(obs, "合约", 2);
-                self.seq.next().unwrap_or(BotAction::Nothing)
-            }
+            StudScreen::MainMenu => self.seq.enter_main_menu_tile(obs, "合约", 2, 1800),
             _ => self.wait(),
         }
     }
@@ -895,10 +870,7 @@ impl StudScenario {
                 self.phase = Phase::TrainFilterReset;
                 BotAction::Wait(300)
             }
-            StudScreen::MainMenu => {
-                self.enter_main_menu_tile(obs, "我的球队", 1);
-                self.seq.next().unwrap_or(BotAction::Nothing)
-            }
+            StudScreen::MainMenu => self.seq.enter_main_menu_tile(obs, "我的球队", 1, 1800),
             _ => self.wait(),
         }
     }
@@ -1508,13 +1480,30 @@ impl Scenario for StudScenario {
 
     fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
         self.ensure_cfg(cfg);
-        let screen = classify_stud(obs);
-        if screen == StudScreen::Unknown && matches!(
-            crate::match_brain::MatchBrain::new().classify(obs),
-            crate::match_brain::PageKind::BootSplash | crate::match_brain::PageKind::TitleScreen
-                | crate::match_brain::PageKind::NotLoggedIn | crate::match_brain::PageKind::AnnouncementPage
-        ) {
-            return BotAction::Nothing;
+        let mut screen = classify_stud(obs);
+        if screen == StudScreen::Unknown {
+            use crate::match_brain::{MatchBrain, PageKind};
+            let page = MatchBrain::new().classify(obs);
+            if matches!(page, PageKind::BootSplash | PageKind::TitleScreen
+                | PageKind::NotLoggedIn | PageKind::AnnouncementPage) {
+                return BotAction::Nothing;
+            }
+            // C# 种马允许共享层确认主菜单；下移后顶部标题暂不可见时，
+            // 只在这次入口导航中接受由 C# 底栏条件确认的目标行。
+            let target = match self.phase {
+                Phase::BuyGoContract => Some("合约"),
+                Phase::TrainGoMyTeam => Some("我的球队"),
+                _ => None,
+            };
+            if page == PageKind::MainMenu
+                || (self.seq.main_menu_lowered() && target.is_some_and(|label|
+                    crate::hub_tiles::main_menu_tile_offset(obs, label).is_some()))
+            {
+                screen = StudScreen::MainMenu;
+            }
+        }
+        if screen != StudScreen::MainMenu {
+            self.seq.clear_main_menu_position();
         }
         // G06：赛后活动任务页优先拦截（与 C# `RunOnce` 开头同位置）。
         if let Some(a) = self

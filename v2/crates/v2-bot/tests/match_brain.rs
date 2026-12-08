@@ -599,7 +599,7 @@ fn decide_main_menu_navigation_sequence() {
     let mut brain = MatchBrain::new();
     let o = obs_d(vec![], vec![det(4, 0.9, 0.5, 0.5)]);
     assert_eq!(brain.classify(&o), PageKind::MainMenu);
-    let actions = drive_all(&mut brain, &o, 5);
+    let actions = drive_all(&mut brain, &o, 4);
     assert_eq!(
         actions,
         vec![
@@ -607,9 +607,18 @@ fn decide_main_menu_navigation_sequence() {
             BotAction::DpadDown,
             BotAction::DpadDown,
             BotAction::DpadDown,
-            BotAction::DpadLeft,
         ]
     );
+    let mut bottom = o.clone();
+    bottom.words = vec![
+        w("我的球队", 0.10, 0.76),
+        w("比赛", 0.34, 0.76),
+        w("任务", 0.56, 0.76),
+    ];
+    assert_eq!(brain.decide(&bottom), BotAction::DpadLeft);
+    assert_eq!(drive_all(&mut brain, &o, 5), vec![BotAction::DpadLeft; 5]);
+    assert_eq!(brain.decide(&o), BotAction::DpadRight);
+    assert_eq!(brain.decide(&o), BotAction::Confirm.with_wait(3000));
 }
 
 #[test]
