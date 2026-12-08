@@ -27,6 +27,16 @@ pub trait Scenario: Send {
     /// 复位到初始状态（对应 C# `IModuleLifecycle.Reset`）。
     fn reset(&mut self);
 
+    /// Optional same-frame OCR request for a known menu and one missing field.
+    fn ui_ocr_request(&self, _obs: &Observation, _cfg: &AppConfig) -> Option<crate::ui_ocr::UiOcrRequest> {
+        None
+    }
+
+    /// Reject enrichment if it would change the scenario's page classification.
+    fn accepts_ui_ocr(&self, _before: &Observation, _after: &Observation) -> bool {
+        true
+    }
+
     /// 一个节拍的决策：只读感知结果与配置，返回本节拍的动作。
     fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction;
 

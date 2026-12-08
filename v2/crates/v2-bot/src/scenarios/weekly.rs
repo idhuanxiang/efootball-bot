@@ -1810,6 +1810,29 @@ impl Default for WeeklyScenario {
 }
 
 impl Scenario for WeeklyScenario {
+    fn ui_ocr_request(&self, obs: &Observation, cfg: &AppConfig) -> Option<crate::ui_ocr::UiOcrRequest> {
+        use crate::ui_ocr::UiOcrRequest;
+        let page = classify_weekly(obs);
+        if !self.difficulty_confirm_raised
+            && !is_event_difficulty_confirm_popup(obs)
+            && !has_ocr_ok_button(obs)
+            && (page == WkScreen::EventDifficulty
+                || (page == WkScreen::None && self.phase != WkPhase::LevelDropdown
+                    && classify_menu(obs) == MenuScreen::DifficultyPage))
+        {
+            return UiOcrRequest::difficulty(obs, &cfg.weekly.event_level, page != WkScreen::EventDifficulty);
+        }
+        if page == WkScreen::None && classify_menu(obs) == MenuScreen::MatchHub {
+            return UiOcrRequest::hub(obs, "活动");
+        }
+        None
+    }
+
+    fn accepts_ui_ocr(&self, before: &Observation, after: &Observation) -> bool {
+        classify_weekly(before) == classify_weekly(after)
+            && !is_event_difficulty_confirm_popup(after)
+    }
+
     fn id(&self) -> &'static str {
         "intlweekly"
     }

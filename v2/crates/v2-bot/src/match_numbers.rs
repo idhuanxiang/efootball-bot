@@ -9,11 +9,11 @@ use crate::{
 };
 
 #[derive(Clone, Copy)]
-struct Region {
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
+pub(crate) struct Region {
+    pub(crate) x0: f32,
+    pub(crate) y0: f32,
+    pub(crate) x1: f32,
+    pub(crate) y1: f32,
 }
 
 const LIVE_HUD: Region = Region {
@@ -70,7 +70,7 @@ impl Region {
         (self.x0..self.x1).contains(&x) && (self.y0..self.y1).contains(&y)
     }
 
-    fn crop(self, frame: &Frame) -> Option<(Bgra<'_>, u32, u32)> {
+    pub(crate) fn crop(self, frame: &Frame) -> Option<(Bgra<'_>, u32, u32)> {
         let x0 = (self.x0 * frame.w as f32).floor() as u32;
         let x1 = (self.x1 * frame.w as f32).ceil() as u32;
         let y0 = (self.y0 * frame.h as f32).floor() as u32;

@@ -24,6 +24,7 @@ pub mod scheduler;
 pub mod swap_controller;
 pub mod teaching;
 pub mod title_grace;
+pub mod ui_ocr;
 
 pub use action::BotAction;
 pub use perception::{Detect, Observation, Word};

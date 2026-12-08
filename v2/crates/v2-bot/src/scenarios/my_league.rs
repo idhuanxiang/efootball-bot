@@ -1353,6 +1353,18 @@ fn looks_like_full_table(options: &[String], obs: &Observation) -> bool {
 }
 
 impl Scenario for MyLeagueScenario {
+    fn ui_ocr_request(&self, obs: &Observation, cfg: &AppConfig) -> Option<crate::ui_ocr::UiOcrRequest> {
+        use crate::ui_ocr::UiOcrRequest;
+        if self.mode_id == "intlswaptest" || super::has_ocr_ok_button(obs) {
+            return None;
+        }
+        match classify_menu(obs) {
+            MenuScreen::DifficultyPage => UiOcrRequest::difficulty(obs, &cfg.my_league.difficulty, true),
+            MenuScreen::MatchHub => UiOcrRequest::hub(obs, "我的联赛"),
+            _ => None,
+        }
+    }
+
     fn id(&self) -> &'static str {
         self.mode_id
     }

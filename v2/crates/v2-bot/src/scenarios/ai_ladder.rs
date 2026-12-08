@@ -551,6 +551,24 @@ impl Default for AiLadderScenario {
 }
 
 impl Scenario for AiLadderScenario {
+    fn ui_ocr_request(&self, obs: &Observation, _cfg: &AppConfig) -> Option<crate::ui_ocr::UiOcrRequest> {
+        use crate::ui_ocr::UiOcrRequest;
+        match classify_ai_ladder(obs) {
+            AlScreen::DivisionHome if !popup_on_top(obs) && parse_division(obs).is_none() =>
+                Some(UiOcrRequest::Division),
+            AlScreen::CategorySelect if !popup_on_top(obs)
+                && !obs.contains_joined("对阵AI类别") && !obs.contains_joined("AI类别") =>
+                Some(UiOcrRequest::AiCategory),
+            AlScreen::None if classify_menu(obs) == MenuScreen::MatchHub =>
+                UiOcrRequest::hub(obs, HUB_TARGET),
+            _ => None,
+        }
+    }
+
+    fn accepts_ui_ocr(&self, before: &Observation, after: &Observation) -> bool {
+        classify_ai_ladder(before) == classify_ai_ladder(after)
+    }
+
     fn id(&self) -> &'static str {
         "intlladder"
     }

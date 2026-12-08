@@ -2005,6 +2005,44 @@ impl BotEngine {
                 }
             }
         }
+        // The active scenario can ask for one missing UI label. The full frame
+        // must still agree on the page; popup/transition frames never use a crop.
+        if fresh_ocr
+            && matches!(vision.ocr_engine(), OcrEngineKind::SimdPaddle | OcrEngineKind::RapidV6)
+            && !obs.evidence_stale && !obs.mostly_black && !obs.probes.dialog_panel_on_black
+            && !looks_like_own_gui(&obs)
+        {
+            if let Some(i) = self.active {
+                if let Some(request) = self.scenarios[i].ui_ocr_request(&obs, &self.cfg) {
+                    let start = Instant::now();
+                    let prior_engine = vision.ocr_engine();
+                    let recovered = crate::ui_ocr::recover(frame, &obs, request, |crop| {
+                        vision.recognize(crop).ok()
+                    });
+                    self.last_ocr_cost = self.last_ocr_cost.map(|time| time + start.elapsed());
+                    if vision.ocr_engine() != prior_engine {
+                        self.emit_perf_trace(&vision.ocr_engine_line());
+                    }
+                    if let Some(word) = recovered {
+                        let augmented = Observation {
+                            words: obs.words.iter().cloned().chain([word]).collect(),
+                            joined_normalized: Default::default(),
+                            joined_normalized_lower: Default::default(),
+                            ..obs.clone()
+                        };
+                        if self.match_brain.classify_with_probes(&augmented, &obs.probes)
+                            == self.match_brain.classify_with_probes(&obs, &obs.probes)
+                            && crate::scenarios::classify_menu(&augmented)
+                                == crate::scenarios::classify_menu(&obs)
+                            && self.scenarios[i].accepts_ui_ocr(&obs, &augmented)
+                        {
+                            self.last_words = augmented.words.clone();
+                            obs = augmented;
+                        }
+                    }
+                }
+            }
+        }
         obs.popup_buttons = PopupBrain::find_buttons_with_frame(&obs, frame);
         Ok(obs)
     }
