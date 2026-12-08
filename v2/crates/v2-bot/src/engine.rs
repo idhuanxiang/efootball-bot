@@ -274,14 +274,12 @@ pub struct BotEngine {
     last_ocr_frame: Option<u64>,
     /// One early inference is allowed after our input actually changes the UI.
     pending_ui_refresh: bool,
-    last_inference_attempt_at: Option<Instant>,
+    last_ocr_attempt_at: Option<Instant>,
     /// 上次 OCR 的词块（间隔内复用，避免同帧双跑 OCR）。
     last_words: Vec<Word>,
-    /// 上次 YOLO 检测（供采样标注用；G-YOLO.txt。P1-14 后检测按
-    /// `ocr_interval_ms` 节流复用，节流拍里是缓存值，不再保证“每帧新鲜”）。
+    /// 当前帧 YOLO 检测缓存（也用于采样标注 G-YOLO.txt）。
     last_detects: Vec<Detect>,
-    /// 上次 YOLO 检测的时刻（P1-14：与 OCR 共用 `ocr_interval_ms` 节流）。
-    last_detect_at: Option<Instant>,
+    /// YOLO 缓存所属的像素指纹。
     last_detect_frame: Option<u64>,
     /// 连续 OCR 失败且复用了上次词块的次数（P1-9：到上限即返回错误，
     /// 不再无限续命；OCR 成功一次即清零）。
@@ -418,10 +416,9 @@ impl BotEngine {
             last_ocr_at: None,
             last_ocr_frame: None,
             pending_ui_refresh: false,
-            last_inference_attempt_at: None,
+            last_ocr_attempt_at: None,
             last_words: Vec::new(),
             last_detects: Vec::new(),
-            last_detect_at: None,
             last_detect_frame: None,
             ocr_stale_failures: 0,
             stop_flag: None,
@@ -657,9 +654,8 @@ impl BotEngine {
         self.last_ocr_at = None;
         self.last_ocr_frame = None;
         self.pending_ui_refresh = false;
-        self.last_inference_attempt_at = None;
+        self.last_ocr_attempt_at = None;
         self.last_words.clear();
-        self.last_detect_at = None;
         self.last_detect_frame = None;
         self.last_detects.clear();
         self.last_page = PageKind::Unknown;
@@ -1809,8 +1805,7 @@ impl BotEngine {
     }
 
     /// 对一帧做感知：OCR（按 `ocr_interval_ms` 节流，间隔内复用上次词块）
-    /// 、YOLO 检测（P1-14：与 OCR 共用 `ocr_interval_ms` 节流，间隔内复用
-    /// 上次检测）+ 像素探针，拼成 [`Observation`]。
+    /// 、YOLO（像素变化时独立检测，同帧复用）+ 像素探针，拼成 [`Observation`]。
     ///
     /// YOLO 模型缺失时只跑 OCR（检测为空），与 C#「YOLO 缺失不阻塞启动」一致。
     /// G02：OCR 词块先走词典纠错（`Word.score` 在 [0,1] 区间内才按 0.85
@@ -1833,21 +1828,19 @@ impl BotEngine {
         let interval = self.cfg.timing.ocr_interval_ms.max(0) as u128;
         let frame_key = Self::evidence_frame_key(frame);
         let detect_enabled = self.cfg.yolo.enabled && vision.yolo.is_some();
-        // 两个模型在同一拍刷新，避免 OCR/YOLO 时间基准错开后始终拿不到
-        // 一帧一致的证据。完全相同的帧仍可在节流窗口内复用。
-        let due = |at: Option<Instant>| at.is_none_or(|t| t.elapsed().as_millis() >= interval);
-        let changed = self.evidence_is_stale(frame_key, detect_enabled);
+        // 和 C# 一样，OCR 节流不阻止新帧做 YOLO。决策仍要求证据与像素同帧。
+        let ocr_changed = self.last_ocr_frame != Some(frame_key);
         let early = Self::early_ui_refresh_due(
-            self.pending_ui_refresh, changed, interval, self.last_inference_attempt_at
+            self.pending_ui_refresh, ocr_changed, interval, self.last_ocr_attempt_at
         );
-        let inference_due = due(self.last_ocr_at) || (detect_enabled && due(self.last_detect_at)) || early;
-        if inference_due {
-            self.last_inference_attempt_at = Some(Instant::now());
-            if changed {
+        let ocr_due = self.last_ocr_at.is_none_or(|t| t.elapsed().as_millis() >= interval) || early;
+        if ocr_due {
+            self.last_ocr_attempt_at = Some(Instant::now());
+            if ocr_changed {
                 self.pending_ui_refresh = false;
             }
         }
-        let words = if inference_due {
+        let words = if ocr_due {
             match vision.recognize(&frame.as_bgra()) {
                 Ok(words) => {
                     self.last_ocr_at = Some(Instant::now());
@@ -1886,7 +1879,7 @@ impl BotEngine {
         };
         let detects = if !detect_enabled {
             Vec::new()
-        } else if inference_due {
+        } else if self.last_detect_frame != Some(frame_key) {
             let score_thresh = if self.cfg.yolo.score_threshold > 0.0 {
                 self.cfg.yolo.score_threshold as f32
             } else {
@@ -1900,12 +1893,11 @@ impl BotEngine {
             let detects = vision
                 .detect(&frame.as_bgra(), score_thresh, iou_thresh)
                 .map_err(|e| EngineError::Inference(format!("YOLO 推理失败：{e}")))?;
-            self.last_detect_at = Some(Instant::now());
             self.last_detect_frame = Some(frame_key);
             self.last_detects = detects.clone();
             detects
         } else {
-            // 节流拍：复用上次检测（`last_detects` 已是这份值，不重写缓存）。
+            // 像素未变：复用当前帧的检测，不因 OCR 到期重复推理。
             self.last_detects.clone()
         };
         let evidence_stale = self.evidence_is_stale(frame_key, detect_enabled);
@@ -2594,6 +2586,8 @@ mod tests {
         let model = repo.join("src/EfootballBot/models/yolo/yolo26n.onnx");
         assert!(model.exists(), "仓库 YOLO 模型缺失：{model:?}");
         std::fs::copy(&model, yolo_dir.join("yolo26n.onnx")).expect("复制 YOLO 模型");
+        std::fs::copy(model.with_file_name("classes.txt"), yolo_dir.join("classes.txt"))
+            .expect("复制 YOLO 类别表");
         Vision::from_models_dir(
             &dir,
             v2_vision::Ep::Cpu,
@@ -2670,42 +2664,41 @@ mod tests {
         assert_eq!(engine.ocr_stale_failures, 1);
     }
 
-    /// P1-14：YOLO 与 OCR 共用 `ocr_interval_ms` 节流——首拍跑新鲜检测，
-    /// 间隔内的拍复用缓存（`last_detect_at` 不变），拨过间隔后重跑检测。
     #[test]
-    fn detect_is_throttled_and_cache_reused_between_detect_ticks() {
+    fn new_frame_refreshes_yolo_without_waiting_for_ocr() {
         let mut engine = test_engine();
+        // 即使慢速 CI 跑模型也确定仍在 OCR 间隔内。
+        engine.cfg.timing.ocr_interval_ms = 60_000;
         let mut vision = yolo_only_vision();
-        let frame = gray_frame();
-        // OCR 恒失败会干扰节流观察：把 OCR 钉在节流内（复用上次词块，
-        // 不调 recognize、不计失败）。
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../tests/EfootballBot.Tests/TestData/match_start_page.png");
+        let (bgra, w, h) = v2_vision::load_image_bgra(&fixture).expect("读取仓库开赛截图");
+        let mut frame = Frame { w, h, stride: w * 4, bgra, dbg: String::new() };
+        let original_key = BotEngine::evidence_frame_key(&frame);
+        let ocr_at = Instant::now();
         engine.last_words = seeded_words();
-        engine.last_ocr_at = Some(Instant::now());
-        // 第 1 拍：detect 到期，跑新鲜检测。
-        let obs1 = engine.observe(&frame, &mut vision).expect("首拍 observe");
-        let first_detect_at = engine.last_detect_at.expect("首拍应跑 detect");
-        // 第 2 拍（立即）：节流内，复用缓存，不跑 detect。
-        let obs2 = engine.observe(&frame, &mut vision).expect("节流拍 observe");
-        assert_eq!(
-            engine.last_detect_at,
-            Some(first_detect_at),
-            "节流拍不应重跑 detect"
-        );
-        assert_eq!(
-            format!("{:?}", obs2.detects),
-            format!("{:?}", obs1.detects),
-            "节流拍应复用缓存检测"
-        );
-        // 拨过间隔：第 3 拍重新跑 detect。
-        engine.last_detect_at = Some(Instant::now() - Duration::from_millis(950));
-        let obs3 = engine.observe(&frame, &mut vision).expect("到期拍 observe");
-        let third_detect_at = engine.last_detect_at.expect("到期拍应跑 detect");
-        assert!(third_detect_at > first_detect_at, "到期拍应重跑 detect");
-        assert_eq!(
-            format!("{:?}", obs3.detects),
-            format!("{:?}", obs1.detects),
-            "同帧检测结果应一致"
-        );
+        engine.last_ocr_at = Some(ocr_at);
+        engine.last_ocr_frame = Some(original_key);
+
+        let first = engine.observe(&frame, &mut vision).expect("首拍检测");
+        assert!(!first.evidence_stale);
+        assert!(first.detects.iter().any(|d| d.c == 2 && d.s >= 0.45));
+        assert_eq!(engine.last_ocr_at, Some(ocr_at));
+
+        // 相同像素不重跑；消掉缓存后，结果保留为空直到确实换帧。
+        engine.last_detects.clear();
+        assert!(engine.observe(&frame, &mut vision).unwrap().detects.is_empty());
+        frame.bgra[37] ^= 1;
+        let changed_key = BotEngine::evidence_frame_key(&frame);
+        assert_ne!(changed_key, original_key);
+        let changed = engine.observe(&frame, &mut vision).expect("新鲜 YOLO 应独立刷新");
+        assert!(changed.detects.iter().any(|d| d.c == 2 && d.s >= 0.45));
+        assert_eq!(engine.last_detect_frame, Some(changed_key));
+        assert_eq!(engine.last_ocr_at, Some(ocr_at));
+        assert_eq!(engine.last_ocr_frame, Some(original_key));
+        assert_eq!(engine.ocr_stale_failures, 0);
+        assert!(changed.evidence_stale, "旧 OCR 不得配合新 YOLO 执行");
+        assert_eq!(engine.tick(&changed), BotAction::Wait(100));
     }
 
     #[test]
