@@ -1594,7 +1594,7 @@ fn has_cancel_words(obs: &Observation) -> bool {
 
 /// 记分牌时钟词（独立短词，如 0:57 / 45:00 / 38：28）。
 /// 冒号放宽到 `: ： ;` 三种并允许空白（C# `ClockStandalone`）。
-fn is_clock_standalone(text: &str) -> bool {
+pub(crate) fn is_clock_standalone(text: &str) -> bool {
     let chars: Vec<char> = text.trim().chars().collect();
     let mut i = 0usize;
     let mut digits = 0usize;

@@ -1873,6 +1873,7 @@ impl BotEngine {
                 self.pending_ui_refresh = false;
             }
         }
+        let mut fresh_ocr = false;
         let words = if ocr_due {
             let started = Instant::now();
             let prior_engine = vision.ocr_engine();
@@ -1887,6 +1888,7 @@ impl BotEngine {
                     if self.perf_trace_sink.is_some() {
                         self.runtime_raw_ocr = words.iter().map(|word| word.text.clone()).collect();
                     }
+                    fresh_ocr = true;
                     self.last_ocr_at = Some(Instant::now());
                     self.last_ocr_frame = Some(frame_key);
                     // P1-9：OCR 一旦成功，清掉连续失败计数。
@@ -1966,6 +1968,43 @@ impl BotEngine {
             popup_buttons: Vec::new(),
             ..Default::default()
         };
+        // Keep the full OCR for scene/popup recognition. Reread only missing
+        // numeric fields from this exact frame, never on an external backend.
+        if fresh_ocr
+            && matches!(vision.ocr_engine(), OcrEngineKind::SimdPaddle | OcrEngineKind::RapidV6)
+            && !obs.evidence_stale && !obs.mostly_black && !looks_like_own_gui(&obs)
+        {
+            let page = self.match_brain.classify_with_probes(&obs, &obs.probes);
+            let prior_engine = vision.ocr_engine();
+            let start = Instant::now();
+            let mut attempted = false;
+            let recovered = crate::match_numbers::recover(frame, &obs, page, |crop| {
+                attempted = true;
+                vision.recognize(crop).ok()
+            });
+            if attempted {
+                self.last_ocr_cost = self.last_ocr_cost.map(|time| time + start.elapsed());
+            }
+            if vision.ocr_engine() != prior_engine {
+                self.emit_perf_trace(&vision.ocr_engine_line());
+            }
+            if !recovered.is_empty() {
+                let mut augmented = Observation {
+                    words: obs.words.iter().cloned().chain(recovered).collect(),
+                    joined_normalized: Default::default(),
+                    joined_normalized_lower: Default::default(),
+                    ..obs.clone()
+                };
+                // The reread must not change which page drives controller actions.
+                if self.match_brain.classify_with_probes(&augmented, &obs.probes) == page {
+                    self.last_words = augmented.words.clone();
+                    // Reset caches for calls that inspect the complete enriched observation.
+                    augmented.joined_normalized = Default::default();
+                    augmented.joined_normalized_lower = Default::default();
+                    obs = augmented;
+                }
+            }
+        }
         obs.popup_buttons = PopupBrain::find_buttons_with_frame(&obs, frame);
         Ok(obs)
     }
