@@ -134,11 +134,13 @@ fn match_modules_enter_from_main_menu_without_yolo_and_read_fresh_bottom_row() {
         for _ in 0..4 {
             assert_eq!(scenario.step(&menu, &cfg), BotAction::DpadDown, "{}", scenario.id());
         }
-        for _ in 0..6 {
+        // C 版在下移完成后读取底栏；左右归位过程的漏读不能改掉本次偏移。
+        assert_eq!(scenario.step(&ready, &cfg), BotAction::DpadLeft, "{}", scenario.id());
+        for _ in 1..6 {
             assert_eq!(scenario.step(&menu, &cfg), BotAction::DpadLeft, "{}", scenario.id());
         }
-        assert_eq!(scenario.step(&ready, &cfg), BotAction::DpadRight, "{}", scenario.id());
-        assert_eq!(scenario.step(&ready, &cfg), BotAction::Confirm, "{}", scenario.id());
+        assert_eq!(scenario.step(&menu, &cfg), BotAction::DpadRight, "{}", scenario.id());
+        assert_eq!(scenario.step(&menu, &cfg), BotAction::Confirm.with_wait(3000), "{}", scenario.id());
         let mut hub = obs(vec![
             w("比赛", 0.08, 0.08),
             w("活动", 0.10, 0.65),
@@ -147,7 +149,8 @@ fn match_modules_enter_from_main_menu_without_yolo_and_read_fresh_bottom_row() {
         ]);
         hub.focused_hub_slot = focus;
         assert_eq!(scenario.step(&hub, &cfg), BotAction::Wait(500), "{}", scenario.id());
-        assert_eq!(scenario.step(&hub, &cfg), BotAction::Confirm, "{}", scenario.id());
+        let enter = BotAction::Confirm.with_wait(2800);
+        assert_eq!(scenario.step(&hub, &cfg), enter, "{}", scenario.id());
     }
 }
 
@@ -221,7 +224,7 @@ fn my_league_full_match_two_rounds_then_stop_after_matches() {
     c.my_league.stop_after_matches = 2;
     // 第 1 场：主菜单 → 联赛主页 → 难度页 → 开赛 → 比赛中 → 终场。
     assert_eq!(s.step(&ml_main_menu(), &c), BotAction::DpadDown);
-    assert_eq!(pump(&mut s, &ml_main_menu(), &c, 10), BotAction::Confirm);
+    assert_eq!(pump(&mut s, &ml_main_menu(), &c, 10), BotAction::Confirm.with_wait(3000));
     assert_eq!(s.step(&ml_league_home(), &c), BotAction::DpadLeft);
     assert_eq!(pump(&mut s, &ml_league_home(), &c, 10), BotAction::Confirm);
     assert_eq!(s.step(&ml_difficulty(), &c), BotAction::DpadUp);
@@ -273,7 +276,7 @@ fn my_league_post_match_map_intercepts_after_full_time() {
     c.post_match_activity.auto_advance_weekly_tasks = true;
     // 先打完一轮到终场。
     assert_eq!(s.step(&ml_main_menu(), &c), BotAction::DpadDown);
-    assert_eq!(pump(&mut s, &ml_main_menu(), &c, 10), BotAction::Confirm);
+    assert_eq!(pump(&mut s, &ml_main_menu(), &c, 10), BotAction::Confirm.with_wait(3000));
     assert_eq!(s.step(&ml_league_home(), &c), BotAction::DpadLeft);
     assert_eq!(pump(&mut s, &ml_league_home(), &c, 10), BotAction::Confirm);
     assert_eq!(s.step(&ml_difficulty(), &c), BotAction::DpadUp);
@@ -487,7 +490,7 @@ fn ai_ladder_full_match_two_rounds_then_stop_after_matches() {
     assert_eq!(s.step(&al_hub(), &c), BotAction::Wait(500));
     assert_eq!(pump(&mut s, &al_hub(), &c, 6), BotAction::DpadLeft);
     assert_eq!(pump(&mut s, &al_hub(), &c, 2), BotAction::DpadRight);
-    assert_eq!(s.step(&al_hub(), &c), BotAction::Confirm);
+    assert_eq!(s.step(&al_hub(), &c), BotAction::Confirm.with_wait(2800));
     assert_eq!(s.step(&al_category(), &c), BotAction::Wait(800));
     assert_eq!(s.step(&al_category(), &c), BotAction::DpadLeft);
     assert_eq!(s.step(&al_category(), &c), BotAction::DpadLeft);
@@ -575,10 +578,23 @@ fn st_main_menu() -> Observation {
     ])
 }
 
+// 两个合成子菜单均把目标排在左锚点后的一格。
+fn assert_stud_submenu_entry(s: &mut StudScenario, o: &Observation, c: &AppConfig) {
+    for _ in 0..8 {
+        assert_eq!(s.step(o, c), BotAction::DpadLeft);
+    }
+    assert!(!s.wants_fresh_ocr());
+    assert_eq!(s.step(o, c), BotAction::DpadLeft.with_wait(350));
+    assert!(s.wants_fresh_ocr());
+    assert_eq!(s.step(o, c), BotAction::DpadRight);
+    assert!(!s.wants_fresh_ocr());
+    assert_eq!(s.step(o, c), BotAction::Confirm.with_wait(1600));
+}
+
 fn st_contract_home() -> Observation {
     obs(vec![
         w("合约", 0.20, 0.30),
-        w("特殊球员名单", 0.40, 0.30),
+        w("特殊球员名单", 0.12, 0.30),
         w("普通球员", 0.60, 0.30),
     ])
 }
@@ -632,7 +648,7 @@ fn st_post_acquire() -> Observation {
 fn st_myteam_home() -> Observation {
     obs(vec![
         w("我的球队", 0.20, 0.20),
-        w("比赛计划", 0.50, 0.20),
+        w("比赛计划", 0.12, 0.50),
         w("球员", 0.60, 0.50),
     ])
 }
@@ -712,6 +728,31 @@ fn st_skill_result() -> Observation {
 }
 
 #[test]
+fn stud_entry_uses_the_fresh_c_bottom_row_for_buy_and_train() {
+    let c = cfg();
+    // 初始帧故意给旧布局；下移后的帧把「合约」与「我的球队」互换。
+    // 不带顶部标题，验证严格底栏证据也能用于当前入口。
+    let bottom = obs(vec![
+        w("比赛", 0.10, 0.76),
+        w("合约", 0.37, 0.76),
+        w("我的球队", 0.67, 0.76),
+    ]);
+    for (mut scene, right) in [(StudScenario::buy(), 1), (StudScenario::train(), 2)] {
+        for _ in 0..4 {
+            assert_eq!(scene.step(&st_main_menu(), &c), BotAction::DpadDown);
+        }
+        assert_eq!(scene.step(&bottom, &c), BotAction::DpadLeft);
+        for _ in 1..6 {
+            assert_eq!(scene.step(&st_main_menu(), &c), BotAction::DpadLeft);
+        }
+        for _ in 0..right {
+            assert_eq!(scene.step(&st_main_menu(), &c), BotAction::DpadRight);
+        }
+        assert_eq!(scene.step(&st_main_menu(), &c), BotAction::Confirm.with_wait(1800));
+    }
+}
+
+#[test]
 fn stud_buy_two_outfield_full_run_then_stops() {
     let mut s = StudScenario::buy();
     let mut c = cfg();
@@ -719,12 +760,9 @@ fn stud_buy_two_outfield_full_run_then_stops() {
     c.stud_training.buy_outfield_count = 2;
     assert_eq!(s.id(), "intlstudbuy");
     // 第 1 张：主菜单 → 合约主页 → 列表 → 排序 → 选第 2 张 → 详情 → 付款 → 获得 → 详情。
-    assert_eq!(pump(&mut s, &st_main_menu(), &c, 13), BotAction::Confirm);
+    assert_eq!(pump(&mut s, &st_main_menu(), &c, 13), BotAction::Confirm.with_wait(1800));
     assert_eq!(s.step(&st_contract_home(), &c), BotAction::Wait(300));
-    assert_eq!(
-        pump(&mut s, &st_contract_home(), &c, 11),
-        BotAction::Confirm
-    );
+    assert_stud_submenu_entry(&mut s, &st_contract_home(), &c);
     assert_eq!(s.step(&st_contract_list(), &c), BotAction::Wait(300));
     assert_eq!(s.step(&st_contract_list(), &c), BotAction::PressX);
     assert_eq!(pump(&mut s, &st_sort_popup(), &c, 12), BotAction::DpadDown);
@@ -762,9 +800,9 @@ fn stud_train_two_skill_cards_full_run_then_stops() {
     c.stud_training.train_goalkeepers = false;
     assert_eq!(s.id(), "intlstudtrain");
     // 主菜单 → 我的球队 → 球员列表 → X 开动作 → 筛选。
-    assert_eq!(pump(&mut s, &st_main_menu(), &c, 12), BotAction::Confirm);
+    assert_eq!(pump(&mut s, &st_main_menu(), &c, 12), BotAction::Confirm.with_wait(1800));
     assert_eq!(s.step(&st_myteam_home(), &c), BotAction::Wait(300));
-    assert_eq!(pump(&mut s, &st_myteam_home(), &c, 11), BotAction::Confirm);
+    assert_stud_submenu_entry(&mut s, &st_myteam_home(), &c);
     assert_eq!(s.step(&st_squad_list(), &c), BotAction::Wait(300));
     assert_eq!(s.step(&st_squad_list(), &c), BotAction::PressX);
     assert_eq!(pump(&mut s, &st_action_menu(), &c, 3), BotAction::Confirm);
@@ -885,7 +923,7 @@ fn weekly_handoff_switches_engine_to_league_and_league_finishes_match() {
     assert_eq!(engine.tick(&ml_main_menu()), BotAction::DpadDown);
     assert_eq!(
         tick_pump(&mut engine, &ml_main_menu(), 10),
-        BotAction::Confirm
+        BotAction::Confirm.with_wait(3000)
     );
     assert_eq!(engine.tick(&ml_league_home()), BotAction::DpadLeft);
     assert_eq!(

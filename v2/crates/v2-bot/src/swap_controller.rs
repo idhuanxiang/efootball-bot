@@ -24,15 +24,9 @@
 //!
 //! - 读不出详情页帧的 `data\dump\` 落帧：场景层不写盘，可疑帧收集
 //!   由宿主 `sampling.rs` 覆盖（引擎出错时节流落盘）；
-//! - 裁切放大重读：场景层拿不到 Vision 入口（见 `max_level` 模块头注释）；
+//! - C# 的详情裁切重读仍保留为工具函数，但 `StepCore` 不调用读取回调；
+//!   v2 与 C# 实际运行路径一致，不额外重读、不用等级数字控制换人。
 //! - C# 的 `_readTries` 字段在原版里只声明/清零、从未使用，本移植不含它。
-//!
-//! # 与 C# 的另一处次序差异
-//!
-//! 游戏错误弹窗的全局拦截在队空时才跑：队里还有未按键时先弹队首
-//! （C# 无队列、每轮先查弹窗）。队最长约 17 键（侧栏导航），弹窗
-//! 最多晚几拍处理；队内按键落在单按钮错误弹窗上无害（只有关闭键），
-//! 队排空后拦截即按 A 关闭。
 
 use std::collections::VecDeque;
 
@@ -268,7 +262,7 @@ impl SwapController {
         }
     }
 
-    /// 一拍决策：队非空时只弹队首一键；队空时跑相位逻辑。
+    /// 一拍决策：先关游戏错误弹窗，再取队首动作；队空时跑相位逻辑。
     /// 返回 `None` = 巡检结束（已复位，交还场景正常流程）。
     pub fn step(&mut self, obs: &Observation) -> Option<BotAction> {
         if !self.is_active() {
@@ -281,14 +275,14 @@ impl SwapController {
                 return self.abort("巡检轮数超限");
             }
         }
-        if let Some(a) = self.next_queued() {
-            return Some(a);
-        }
-        // 游戏错误弹窗（功能目前无法使用）：任何阶段出现都先 A 关闭再继续。
+        // 与 C# 一样先处理错误弹窗。此确认不入队，避免被旧页面的按键挡住，
+        // 也不消耗原队列：弹窗消失后才恢复该相位尚未发送的动作。
         if is_game_error_dialog(obs) {
             self.log("游戏错误弹窗（功能暂时不可用）：按 A 关闭后继续");
-            self.push(BotAction::Confirm.with_wait(1200));
-            return self.next_queued();
+            return Some(BotAction::Confirm.with_wait(1200));
+        }
+        if let Some(a) = self.next_queued() {
+            return Some(a);
         }
         let screen = classify_swap_screen(obs);
         let home = obs.contains_joined("前往比赛") || obs.contains_joined("下个赛季");
@@ -1041,6 +1035,34 @@ mod tests {
             w("等级训练", 0.5, 0.4),
             w("取消", 0.5, 0.8),
         ])
+    }
+
+    #[test]
+    fn game_error_preempts_and_preserves_queued_phase_input() {
+        let mut c = SwapController::new();
+        c.start_on_plan();
+        c.pos = 1;
+        assert_eq!(c.step(&lineup_obs()), Some(BotAction::DpadUp));
+        assert_eq!(c.phase, Phase::DetailRead);
+
+        // 错误弹窗覆盖站位页，原来排好的 Y 不能先按。
+        let mut words = lineup_obs().words;
+        words.extend([w("功能目前无法使用", 0.47, 0.47), w("OK", 0.5, 0.65)]);
+        let error = obs(words);
+        for _ in 0..2 {
+            assert_eq!(c.step(&error), Some(BotAction::Confirm.with_wait(1200)));
+            assert_eq!(c.phase, Phase::DetailRead);
+            assert_eq!(c.queue.len(), 1);
+        }
+        assert_eq!(
+            c.step(&lineup_obs()),
+            Some(BotAction::PressY.with_wait(1300))
+        );
+        assert!(c.queue.is_empty());
+        assert_eq!(
+            c.step(&detail_obs()),
+            Some(BotAction::PressX.with_wait(1100))
+        );
     }
 
     #[test]

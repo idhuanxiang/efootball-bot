@@ -19,7 +19,7 @@
 //! - 界面分类与组别/评分解析用 [`classify_ai_ladder`] / [`parse_division`] /
 //!   [`parse_home_rating`]（`AiLadderBrain` 的 OCR 移植；组别数字用
 //!   手写解析代替正则，`Observation` 里无正则依赖）；
-//! - 磁贴焦点白框探针未移植：比赛页扫格改用 OCR 槽位定位 + 固定扫描；
+//! - 比赛页复用 C# 的磁贴焦点与相对位移规划，位移结束后重新观察再按 A；
 //! - 识别退化兜底保留：组别主页没被正判、但也没离开本模块时
 //!   （无特征 `LeaguePage`），仍按主页流程盲归位开赛；
 //! - 比赛内挂机节奏与场次记账只走引擎：比赛中只返回 `IdleTap`。
@@ -158,6 +158,10 @@ enum AlPhase {
 
 /// 比赛页卡行中「eFootball™联赛」卡槽位（0 起；C# `HubStartSlot = 2`）。
 pub const HUB_START_SLOT: i32 = 2;
+const HUB_TARGET: &str = "eFootball联赛";
+const HUB_RELOCATE_LIMIT: i32 = 4;
+const HUB_MOVE_SETTLE_MS: u64 = 350;
+const HUB_CONFIRM_SETTLE_MS: u64 = 2800;
 
 /// AI 天梯联赛场景。
 pub struct AiLadderScenario {
@@ -166,7 +170,7 @@ pub struct AiLadderScenario {
     attempts: i32,
     category_attempts: u32,
     hub_try: i32,
-    hub_scrolls: i32,
+    hub_rechecks: i32,
     hub_round: i32,
     hub_ocr_pinned: Option<i32>,
     hub_next_slot: Option<i32>,
@@ -204,7 +208,7 @@ impl AiLadderScenario {
             attempts: 0,
             category_attempts: 0,
             hub_try: 0,
-            hub_scrolls: 0,
+            hub_rechecks: 0,
             hub_round: 0,
             hub_ocr_pinned: None,
             hub_next_slot: None,
@@ -343,7 +347,7 @@ impl AiLadderScenario {
             AlScreen::CategorySelect => return Some(self.handle_category()),
             AlScreen::DivisionHome => {
                 self.hub_try = 0;
-                self.hub_scrolls = 0;
+                self.hub_rechecks = 0;
                 self.hub_round = 0;
                 self.home_round = 0;
                 self.hub_next_slot = None;
@@ -378,47 +382,24 @@ impl AiLadderScenario {
                 if self.hub_next_slot.is_none() && self.hub_try == 0 && self.streak == 0 {
                     return Some(BotAction::Wait(500));
                 }
-                // 优先用 hub_tiles 一次定位「eFootball联赛」：目标可见才按 delta 移入并确认，
-                // 不可见仅滚屏不盲按 A，避免误进 Round 3 Ranking Event 等活动大卡。
-                if self.hub_next_slot.is_none() && self.hub_try < 4 {
-                    if let Some(plan) = crate::hub_tiles::plan_one_shot_move(
-                        obs,
-                        obs.focused_hub_slot,
-                        "eFootball联赛",
-                        "",
-                    ) {
-                        if plan.target_visible && plan.delta == 0 {
-                            self.hub_try += 1;
-                            self.hub_scrolls = 0;
-                            return Some(BotAction::Confirm);
-                        }
-                        if plan.delta != 0 && self.hub_scrolls < 6 {
-                            self.hub_scrolls += 1;
-                            return Some(if plan.delta < 0 {
-                                BotAction::DpadLeft
-                            } else {
-                                BotAction::DpadRight
-                            });
-                        }
-                    }
-                }
-                // 兜底：OCR 实时定位「eFootball联赛」磁贴（磁贴随活动增减会漂移）。
+                // 优先复用 C# 的一次位移规划。方向键按计划发完，A 不进这组队列：
+                // 卡片增减会让离屏估算失准，等焦点动画完成再用新观察确认目标。
                 if self.hub_next_slot.is_none() && self.hub_try == 0 {
-                    let tiles = ["锦标赛", "我的联赛", "活动", "eFootball联赛", "友谊赛"];
-                    if let Some(slot) =
-                        crate::scenarios::find_tile_offset(obs, "eFootball联赛", &tiles)
-                    {
-                        self.seq.push_n(BotAction::DpadLeft, 6);
-                        self.seq.push_n(BotAction::DpadRight, slot);
-                        self.seq.push(BotAction::Confirm);
-                        self.hub_ocr_pinned = Some(slot as i32);
-                        self.hub_try += 1;
-                        return self.seq.next();
+                    if let Some(action) = self.try_hub_relative_move(obs) {
+                        return Some(action);
                     }
                 }
+                let ocr_slot = if self.hub_next_slot.is_none() {
+                    crate::hub_tiles::find_tile_offset(obs, HUB_TARGET)
+                } else {
+                    None
+                };
                 let slot = if let Some(forced) = self.hub_next_slot.take() {
                     self.hub_ocr_pinned = None;
                     forced
+                } else if let Some(slot) = ocr_slot {
+                    self.hub_ocr_pinned = Some(slot as i32);
+                    slot as i32
                 } else {
                     // OCR 读不全时回退固定扫描（读不到就不瞎猜）。
                     self.hub_ocr_pinned = None;
@@ -428,12 +409,51 @@ impl AiLadderScenario {
                 if slot > 0 {
                     self.seq.push_n(BotAction::DpadRight, slot as usize);
                 }
-                self.seq.push(BotAction::Confirm);
+                self.seq.push(BotAction::Confirm.with_wait(HUB_CONFIRM_SETTLE_MS));
                 self.hub_try += 1;
                 self.seq.next()
             }
             _ => None,
         }
+    }
+
+    fn try_hub_relative_move(&mut self, obs: &Observation) -> Option<BotAction> {
+        let plan = crate::hub_tiles::plan_c_one_shot_move(obs, obs.focused_hub_slot, HUB_TARGET);
+        if let Some(plan) = &plan {
+            if plan.target_visible && plan.delta == 0 && plan.focused_title == HUB_TARGET {
+                self.hub_try += 1;
+                self.hub_rechecks = 0;
+                self.hub_ocr_pinned = None;
+                return Some(BotAction::Confirm.with_wait(HUB_CONFIRM_SETTLE_MS));
+            }
+        }
+
+        if plan.is_none() && self.hub_rechecks == 0 {
+            return None; // C# 的低证据入口：找不到一次位移方案时仍可启动原兜底。
+        }
+        if self.hub_rechecks >= HUB_RELOCATE_LIMIT {
+            self.hub_rechecks = 0;
+            // 重新进入比赛页，不将未核验的位移降级成盲按 A。
+            return Some(BotAction::Back.with_wait(2500));
+        }
+        self.hub_rechecks += 1;
+        let Some(plan) = plan.filter(|plan| plan.delta != 0) else {
+            return Some(BotAction::Wait(HUB_MOVE_SETTLE_MS));
+        };
+
+        let count = plan.delta.unsigned_abs() as usize;
+        let (dir, label) = if plan.delta < 0 {
+            (BotAction::DpadLeft, "左")
+        } else {
+            (BotAction::DpadRight, "右")
+        };
+        self.logs.push(format!(
+            "[AI天梯] 比赛页：从「{}」向{label}×{count}定位「eFootball™联赛」（目标可见={}），移动后复核",
+            plan.focused_title, plan.target_visible
+        ));
+        self.seq.push_n(dir.clone(), count - 1);
+        self.seq.push(dir.with_wait(HUB_MOVE_SETTLE_MS));
+        self.seq.next()
     }
 
     /// Home 阶段（C# `HandleAlAsync` 的 `AlPhase.Home` 分支）。
@@ -620,9 +640,15 @@ impl Scenario for AiLadderScenario {
         } else {
             MenuScreen::Unknown
         };
+        // 引擎已统一拦截陈旧证据；独立调用场景时也不推进比赛页动作队列。
+        if obs.evidence_stale
+            && (ml == MenuScreen::MatchHub || self.last_screen == MenuScreen::MatchHub)
+        {
+            return BotAction::Wait(HUB_MOVE_SETTLE_MS);
+        }
         self.seq.reset_main_menu_on_exit(ml);
         if ml != MenuScreen::MatchHub {
-            self.hub_scrolls = 0;
+            self.hub_rechecks = 0;
         }
         // 诊断日志：界面变化或每 3s 一条（放在 pm 之前，任何拦截都能看见）。
         // 2026-12-05 实机卡在周活动页时日志里只有一条 `WaitAfter(Confirm, 2000)`，
@@ -782,6 +808,64 @@ mod tests {
             detects,
             ..Default::default()
         }
+    }
+
+    fn hub_observation(tiles: &[(&str, f32)], focused: Option<usize>) -> Observation {
+        Observation {
+            focused_hub_slot: focused,
+            words: std::iter::once(w("比赛", 0.11, 0.12))
+                .chain(tiles.iter().map(|(title, x)| w(title, *x, 0.50)))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn visible_hub_target_batches_moves_then_requires_current_focus() {
+        let mut scenario = AiLadderScenario::new();
+        let mut hub = hub_observation(
+            &[("锦标赛", 0.11), ("活动", 0.42), ("eFootball™联赛", 0.72)],
+            Some(0),
+        );
+        assert_eq!(classify_menu(&hub), MenuScreen::MatchHub);
+        // Already at the real hub; skip startup guide and the initial settling frame.
+        scenario.last_screen = MenuScreen::MatchHub;
+        let cfg = AppConfig::default();
+        assert_eq!(scenario.step(&hub, &cfg), BotAction::DpadRight);
+        hub.evidence_stale = true;
+        assert_eq!(scenario.step(&hub, &cfg), BotAction::Wait(HUB_MOVE_SETTLE_MS));
+        hub.evidence_stale = false;
+        assert_eq!(
+            scenario.step(&hub, &cfg),
+            BotAction::DpadRight.with_wait(HUB_MOVE_SETTLE_MS)
+        );
+        hub.focused_hub_slot = Some(2);
+        assert_eq!(
+            scenario.step(&hub, &cfg),
+            BotAction::Confirm.with_wait(HUB_CONFIRM_SETTLE_MS)
+        );
+    }
+
+    #[test]
+    fn offscreen_hub_plan_moves_left_without_blind_confirm_on_missing_focus() {
+        let mut scenario = AiLadderScenario::new();
+        let hub = hub_observation(&[("初出茅庐", 0.42), ("我的联赛", 0.72)], Some(2));
+        assert_eq!(scenario.try_hub_relative_move(&hub), Some(BotAction::DpadLeft));
+        assert_eq!(
+            scenario.seq.next(),
+            Some(BotAction::DpadLeft.with_wait(HUB_MOVE_SETTLE_MS))
+        );
+        let no_focus = hub_observation(&[("活动", 0.42), ("eFootball联赛", 0.72)], None);
+        for _ in 1..HUB_RELOCATE_LIMIT {
+            assert_eq!(
+                scenario.try_hub_relative_move(&no_focus),
+                Some(BotAction::Wait(HUB_MOVE_SETTLE_MS))
+            );
+        }
+        assert_eq!(
+            scenario.try_hub_relative_move(&no_focus),
+            Some(BotAction::Back.with_wait(2500))
+        );
     }
 
     #[test]

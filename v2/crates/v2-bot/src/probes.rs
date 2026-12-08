@@ -136,6 +136,8 @@ pub struct ScreenProbes {
     pub weekly_plan_badge: bool,
     /// 比赛计划编辑页左列侧边栏聚焦项（0=球队, 1=替补球员, 2=后备球员, 3=自动配置球员）。
     pub weekly_sidebar_focus: Option<u8>,
+    /// 周活动「选择赛事等级」白底高亮行（按共享难度顺序编号）。
+    pub weekly_difficulty_focus: Option<u8>,
     /// 我的联赛难度页当前勾选的难度下标（0..6 对应 `DIFFICULTIES`）。
     pub checked_difficulty: Option<u8>,
     /// 种马技巧训练页是否有空附加技巧槽（5 格蓝 `+` 像素兜底）。
@@ -572,6 +574,7 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         weekly_intro_focus: detect_weekly_intro_focus(frame, words),
         weekly_plan_badge: detect_weekly_plan_badge(frame, words),
         weekly_sidebar_focus: detect_weekly_sidebar_focus(frame, words),
+        weekly_difficulty_focus: detect_weekly_difficulty_focus(&v, words),
         checked_difficulty: detect_checked_difficulty(frame, words),
         stud_empty_skill_slot: stud_has_empty_skill_slot_pixels(frame),
         stud_training_uncompleted_selected: stud_is_uncompleted_training_selected(frame, words),
@@ -796,6 +799,52 @@ pub fn detect_weekly_sidebar_focus(frame: &Frame, words: &[Word]) -> Option<u8> 
     }
     if best_luma < 120 || best_luma - second_luma < 40 {
         return None;
+    }
+    best
+}
+
+/// C# WeeklyBrain.DetectFocusedDifficulty：左列难度词附近的行带中，
+/// 白底高亮的平均亮度 > 200 样本最多，标定下限为 400 个 2px 步进样本。
+fn detect_weekly_difficulty_focus(v: &BgraView<'_>, words: &[Word]) -> Option<u8> {
+    // 整页的分类一定需要页首标题；其他场景即使出现难度词，也不扫像素。
+    if !words.iter().any(|w| {
+        w.y + w.h / 2.0 < 0.18
+            && crate::ocr_norm::normalize_text(&w.text).contains("选择赛事等级")
+    }) {
+        return None;
+    }
+    let mut rows = [None; crate::match_brain::DIFFICULTIES.len()];
+    for word in words.iter().filter(|w| w.x + w.w / 2.0 < 0.25) {
+        let text = crate::ocr_norm::normalize_text(&word.text);
+        for (idx, difficulty) in crate::match_brain::DIFFICULTIES.iter().enumerate() {
+            if rows[idx].is_none() && text.contains(difficulty) {
+                rows[idx] = Some(word);
+            }
+        }
+    }
+    let mut best = None;
+    let mut best_bright = 399;
+    for (idx, word) in rows.into_iter().enumerate().filter_map(|(idx, w)| w.map(|w| (idx, w))) {
+        let y = f64::from(word.y + word.h / 2.0);
+        let (xa, xb, ya, yb) = v.rect(
+            f64::from(word.x) - 0.28,
+            f64::from(word.x + word.w) + 0.06,
+            y - 0.035,
+            y + 0.035,
+        );
+        let mut bright = 0;
+        for y in (ya..yb).step_by(2) {
+            for x in (xa..xb).step_by(2) {
+                let (b, g, r) = v.px(x, y);
+                if (u16::from(b) + u16::from(g) + u16::from(r)) / 3 > 200 {
+                    bright += 1;
+                }
+            }
+        }
+        if bright > best_bright {
+            best_bright = bright;
+            best = Some(idx as u8);
+        }
     }
     best
 }

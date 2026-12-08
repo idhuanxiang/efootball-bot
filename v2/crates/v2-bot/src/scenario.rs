@@ -13,6 +13,9 @@ use v2_core::AppConfig;
 
 use crate::{BotAction, Observation};
 
+/// Optional extra OCR on the exact frame supplying this observation.
+pub type FragmentReread<'a> = dyn FnMut(&Observation) -> Option<Observation> + 'a;
+
 /// 一个可挂机场景。
 ///
 /// `Send` 界是 M3 宿主的要求：引擎要进 `Mutex<BotEngine>` 交给后台线程，
@@ -27,6 +30,16 @@ pub trait Scenario: Send {
     /// 一个节拍的决策：只读感知结果与配置，返回本节拍的动作。
     fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction;
 
+    /// Runtime variant with an on-demand OCR pass. Other scenarios keep their normal step.
+    fn step_with_fragment_reread(
+        &mut self,
+        obs: &Observation,
+        cfg: &AppConfig,
+        _reread: &mut FragmentReread<'_>,
+    ) -> BotAction {
+        self.step(obs, cfg)
+    }
+
     // ---- M2 遗留边信道（M3 接线，全部带默认实现 = 无动作）----
     //
     // 引擎每轮 `run_step` 后调 `BotEngine::poll_side_channels` 读这些钩子，
@@ -34,6 +47,12 @@ pub trait Scenario: Send {
     // 在 `note_match_done` 里调一次。场景里已有的同名方法在这里委托，
     // 不要在 trait 方法里直接调同名方法（会递归）——各场景实现里用
     // `Self::方法(self)` 的形式调固有方法。
+
+    /// 已完成菜单归零操作时，要求引擎从新采集的一帧重读 OCR。
+    /// 强制重读失败不推进场景，因此不会用旧的磁贴位置发送按键。
+    fn wants_fresh_ocr(&self) -> bool {
+        false
+    }
 
     /// 是否请求停机（买完/训完/刷完/熔断/场次达标）。
     fn should_stop(&self) -> bool {

@@ -1766,7 +1766,12 @@ impl BotHost {
         // 只做入环 + 事件发射 + 写盘入队，不阻塞 worker 线程。
         let perf_state = Arc::clone(&self.state);
         engine.set_perf_trace_sink(Box::new(move |line: &str| {
-            lock(&perf_state).push_log("info", line);
+            // 与 C 版一样，原文只在 Debug 文件里，实时面板不刷 OCR。
+            if line.starts_with("[OCR原文] ") || line.starts_with("[决策] ") {
+                file_log::write("debug", line);
+            } else {
+                lock(&perf_state).push_log("info", line);
+            }
         }));
         *lock(&self.engine) = Some(engine);
         {

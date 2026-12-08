@@ -27,13 +27,14 @@
 use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{atomic::AtomicBool, Arc};
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 
 use ort::session::Session;
 use ort::value::Tensor;
 use v2_core::config::{OcrEngineKind, OcrModelTier, UnlimitedOcrConfig};
 use vision_svc::ocr::{ctc_decode, load_dict, rec_preprocess, DetBox};
 
+use crate::simd_paddle::{SimdError, SimdPaddle};
 use crate::unlimited_ocr::{UnlimitedOcrClient, UnlimitedOcrError};
 
 pub use vision_svc::infer::{
@@ -44,6 +45,7 @@ pub use vision_svc::preproc::Bgra;
 
 /// Unlimited-OCR 外部 VLM 客户端（G34-③，C# `UnlimitedOcrBackend.cs`）。
 pub mod unlimited_ocr;
+mod simd_paddle;
 
 /// 捕获后端偏好记录（`capture-backend.json`，C# `CaptureBackendMemory` 的 v2 版）。
 /// 纯文件 IO，与平台无关，故不在 `#[cfg(windows)]` 之内。
@@ -339,6 +341,9 @@ pub struct VisionOptions {
     pub unlimited_ocr: UnlimitedOcrConfig,
     /// PP-OCRv6 模型档位（默认 Small，与 `AppConfig.ocr_tier` 一致）。
     pub tier: OcrModelTier,
+    /// Absolute, verified app-bundled SimdPaddle helper; never discovered in
+    /// model directories supplied by configuration.
+    pub simd_paddle_worker: Option<PathBuf>,
 }
 
 impl Default for VisionOptions {
@@ -351,6 +356,7 @@ impl Default for VisionOptions {
             ocr_engine: OcrEngineKind::SimdPaddle,
             unlimited_ocr: UnlimitedOcrConfig::default(),
             tier: OcrModelTier::Small,
+            simd_paddle_worker: None,
         }
     }
 }
@@ -359,8 +365,7 @@ impl Default for VisionOptions {
 /// 的回退链，不含动态探活）。
 ///
 /// - `RapidV6` → 直跑 ORT PP-OCRv6；
-/// - `SimdPaddle` → Rust 侧无原生 Paddle 推理运行时，诚实回退 RapidV6
-///   + `FallbackNote`（与 C# 加载失败回退同口径，不是真的跑了 SimdPaddle）；
+/// - `SimdPaddle` → 静态预设 RapidV6；装配时如随包助手握手成功，使用与 C# 同款 SimdPaddle；
 /// - `Sidecar` → v2 的 vision-svc 是库内调用、没有独立 OCR sidecar 进程，
 ///   回退 RapidV6 + note；
 /// - `UnlimitedOcr` → 返回 `(UnlimitedOcr, None)`，调用方另做构造期探活：
@@ -376,7 +381,7 @@ pub fn resolve_static_ocr_backend(
         OcrEngineKind::RapidV6 => (OcrEngineKind::RapidV6, None),
         OcrEngineKind::SimdPaddle => (
             OcrEngineKind::RapidV6,
-            Some("SimdPaddle 无原生 Rust 推理运行时，回退 PP-OCRv6 Small（RapidV6）"),
+            Some("缺少随包 SimdPaddle OCR 助手，回退 RapidV6"),
         ),
         OcrEngineKind::Sidecar => (
             OcrEngineKind::RapidV6,
@@ -489,6 +494,8 @@ pub struct Vision {
     pub threads: usize,
     /// 长行重读的 rec 会话；建不出时为 `None`（重读关闭，只出 base 结果）。
     reread: Option<RereadRec>,
+    /// The always-off default defers creation until the first useful on-demand crop.
+    reread_models: Option<(String, String)>,
     /// 是否开启碎词行重读（见 [`VisionOptions::line_reread`]）。
     line_reread: bool,
     /// 单帧最多重读行数（见 [`VisionOptions::max_lines`]）。
@@ -509,6 +516,10 @@ pub struct Vision {
     /// G34-③：Unlimited-OCR 客户端（仅探活成功时为 `Some`；每帧失败
     /// 时 `recognize` 回退 ORT 本帧，不永久丢弃客户端）。
     unlimited: Option<UnlimitedOcrClient>,
+    /// C edition's actual SimdPaddle runtime over a private child-process pipe.
+    simd: Option<SimdPaddle>,
+    rapid_ocr_ep: Option<Ep>,
+    rapid_ocr_int8: bool,
     /// P1-6：外部停机信号（与 `BotEngine::set_stop_flag` 同款句柄）：
     /// 置位后 `recognize` 里的 Unlimited-OCR 调用走可中断路径，
     /// 停机到达即放弃本帧，不等 VLM 超时；未设置时走原同步调用。
@@ -753,29 +764,12 @@ impl Vision {
             options.prefer_int8,
             ocr_tier,
         );
-        // 重读会话只在开关打开时建（默认关闭，与 C# OcrPerf.LineReread 一致）。
         let reread = if options.line_reread {
-            match load_dict(&paths.dict) {
-                Ok(dict) => match build_reread_session(ep, 2, &paths.rec) {
-                    Ok(session) => Some(RereadRec { session, dict }),
-                    Err(e) => {
-                        eprintln!("[v2-vision] 长行重读会话建不出（{e}），重读关闭");
-                        None
-                    }
-                },
-                Err(e) => {
-                    eprintln!("[v2-vision] 词典读不到（{e}），长行重读关闭");
-                    None
-                }
-            }
+            open_reread_session(ep, &paths.rec, &paths.dict)
         } else {
             None
         };
-        if yolo.is_none() && ocr.is_none() {
-            return Err(
-                "YOLO 与 OCR 模型均未加载（模型文件缺失或损坏，或 ONNX Runtime 不可用）".into(),
-            );
-        }
+        let reread_models = (!options.line_reread).then_some((paths.rec, paths.dict));
         // 启动时一次诊断（只打一行，供真机核对实际生效的后端），见
         // [`Vision::ep_diagnostic`]：实际生效的后端取自各引擎建会话的
         // 真实结果（`commit_session` 回落即记 Cpu），DML/CUDA“可用”取自
@@ -803,8 +797,29 @@ impl Vision {
                 }
             }
         }
+        let mut simd = None;
+        if requested_ocr_engine == OcrEngineKind::SimdPaddle {
+            if let Some(worker) = &options.simd_paddle_worker {
+                match SimdPaddle::start(worker, &dir, ocr_tier, options.det_limit) {
+                    Ok(client) => {
+                        simd = Some(client);
+                        running_engine = OcrEngineKind::SimdPaddle;
+                        fallback_note = None;
+                    }
+                    Err(e) => fallback_note = Some(format!("SimdPaddle 启动失败（{e}），回退 RapidV6")),
+                }
+            }
+        }
+        if yolo.is_none() && ocr.is_none() && simd.is_none() && unlimited.is_none() {
+            return Err(
+                "YOLO 与 OCR 模型均未加载（模型文件缺失或损坏，或 ONNX Runtime 不可用）".into(),
+            );
+        }
         let yolo_ep = yolo.as_ref().map(|e| e.effective_ep);
-        let ocr_ep = ocr.as_ref().map(|e| e.effective_ep);
+        let rapid_ocr_ep = ocr.as_ref().map(|e| e.effective_ep);
+        let ocr_ep = if simd.is_some() { Some(Ep::Cpu) } else { rapid_ocr_ep };
+        let rapid_ocr_int8 = ocr_int8;
+        let ocr_int8 = simd.is_none() && rapid_ocr_int8;
         let diagnostic = ep_diagnostic_line(ep, yolo_ep, ocr_ep, det_limit, threads, ocr_int8);
         eprintln!("{diagnostic}");
         let vision = Self {
@@ -817,6 +832,7 @@ impl Vision {
             det_limit,
             threads,
             reread,
+            reread_models,
             line_reread: options.line_reread,
             max_lines: options.max_lines,
             classes,
@@ -826,6 +842,9 @@ impl Vision {
             ocr_tier,
             ocr_fallback_note: fallback_note,
             unlimited,
+            simd,
+            rapid_ocr_ep,
+            rapid_ocr_int8,
             stop_flag: None,
         };
         eprintln!("{}", vision.ocr_engine_line());
@@ -926,6 +945,26 @@ impl Vision {
     /// [`Self::set_stop_flag`]）时走可中断调用，停机到达即放弃本帧并
     /// 直接返回 `Err`（不回退 ORT——停机优先）；未装信号时走原同步调用。
     pub fn recognize(&mut self, img: &Bgra<'_>) -> Result<Vec<Word>, Box<dyn Error>> {
+        if let Some(simd) = self.simd.as_ref() {
+            match simd.recognize(img, self.stop_flag.as_deref()) {
+                Ok(mut words) => {
+                    self.reread_long_lines(img, &mut words);
+                    return Ok(words);
+                }
+                Err(SimdError::Stopped) => {
+                    self.simd = None; // Kill any inflight request; stop takes precedence over fallback.
+                    return Err("SimdPaddle OCR 识别被停机信号中断".into());
+                }
+                Err(e) => {
+                    self.simd = None;
+                    self.ocr_engine = OcrEngineKind::RapidV6;
+                    self.ocr_ep = self.rapid_ocr_ep;
+                    self.ocr_int8 = self.rapid_ocr_int8;
+                    self.ocr_fallback_note = Some(format!("SimdPaddle 运行失败（{e}），回退 RapidV6"));
+                    eprintln!("{}", self.ocr_engine_line());
+                }
+            }
+        }
         // G34-③：UnlimitedOcr 探活成功时先走 VLM；本帧失败（服务抖动、
         // 超时）只回退本帧到 ORT，不永久丢弃客户端（下帧再试）。
         if let Some(client) = self.unlimited.as_ref() {
@@ -954,15 +993,43 @@ impl Vision {
         Ok(words)
     }
 
-    fn reread_long_lines(&mut self, img: &Bgra<'_>, words: &mut Vec<Word>) {
-        if !self.line_reread {
-            return;
+    /// Retry up to four fragmented lines even when the global per-frame option is off.
+    /// The on-demand pass leaves the base result intact unless it reads more characters.
+    pub fn reread_fragments(&mut self, img: &Bgra<'_>, words: &[Word]) -> Option<Vec<Word>> {
+        let ranges = fragment_lines(words, 4);
+        if ranges.is_empty() || img.w == 0 || img.h == 0
+            || self.stop_flag.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            return None;
         }
+        if self.reread.is_none() {
+            let (rec, dict) = self.reread_models.take()?;
+            self.reread = open_reread_session(self.requested_ep, &rec, &dict);
+        }
+        let mut merged = words.to_vec();
+        self.reread_lines(img, &mut merged, ranges).then_some(merged)
+    }
+
+    fn reread_long_lines(&mut self, img: &Bgra<'_>, words: &mut Vec<Word>) {
+        if self.line_reread {
+            let ranges = fragment_lines(words, self.max_lines);
+            self.reread_lines(img, words, ranges);
+        }
+    }
+
+    fn reread_lines(
+        &mut self, img: &Bgra<'_>, words: &mut Vec<Word>,
+        ranges: Vec<std::ops::Range<usize>>,
+    ) -> bool {
         let Some(rr) = self.reread.as_mut() else {
-            return;
+            return false;
         };
+        let mut changed = false;
         // 从后往前替换：splice 会改变后续下标，倒序处理使已算好的行区间保持有效。
-        for range in fragment_lines(words, self.max_lines).into_iter().rev() {
+        for range in ranges.into_iter().rev() {
+            if self.stop_flag.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                break;
+            }
             let line = &words[range.clone()];
             let old_len: usize = line.iter().map(|w| norm_text_len(&w.text)).sum();
             // 整行包围盒，按行高外扩 0.35（C# LineRereadPadRatio），防描边笔画被切掉。
@@ -1001,6 +1068,21 @@ impl Vision {
                 score,
             };
             words.splice(range, [merged]);
+            changed = true;
+        }
+        changed
+    }
+}
+
+fn open_reread_session(ep: Ep, rec: &str, dict: &str) -> Option<RereadRec> {
+    let opened = load_dict(dict).map_err(Box::<dyn Error>::from).and_then(|dict| {
+        build_reread_session(ep, 2, rec).map(|session| RereadRec { session, dict })
+    });
+    match opened {
+        Ok(rr) => Some(rr),
+        Err(e) => {
+            eprintln!("[v2-vision] 长行重读会话建不出（{e}），重读关闭");
+            None
         }
     }
 }

@@ -34,7 +34,7 @@ use v2_core::AppConfig;
 
 use crate::home_guide::ReturnToHomeGuide;
 use crate::post_match::PostMatchActivityController;
-use crate::scenarios::{cx, cy, find_tile_offset, norm, word_contains, Seq};
+use crate::scenarios::{cx, cy, norm, word_contains, Seq};
 use crate::{BotAction, Observation, Scenario};
 
 /// 种马流程涉及的界面（C# `StudScreen`）。
@@ -414,6 +414,8 @@ pub struct StudScenario {
     cfg_snapshot: Option<(i32, i32, bool, i32, bool)>,
     /// 待发动作队列创建时的界面（B8 守卫：排空期间分类变了就清队列交回决策）。
     seq_screen: Option<StudScreen>,
+    /// 左归位结束后必须在同一子菜单重新读卡片。
+    submenu_homing: Option<StudScreen>,
 }
 
 impl StudScenario {
@@ -474,6 +476,7 @@ impl StudScenario {
             aborted: None,
             cfg_snapshot: None,
             seq_screen: None,
+            submenu_homing: None,
         }
     }
 
@@ -572,28 +575,6 @@ impl StudScenario {
         BotAction::Nothing
     }
 
-    /// 主菜单磁贴进入（C# `EnterMainMenuTileAsync`）：
-    /// 下×4 → 左×6 归位 → 右×槽位 → A（底栏磁贴 OCR 定位，读不出回退默认）。
-    fn enter_main_menu_tile(&mut self, obs: &Observation, target: &str, fallback: usize) {
-        let tiles = ["比赛", "我的球队", "合约", "任务", "每日小游戏"];
-        let bottom_obs = Observation {
-            words: obs
-                .words
-                .iter()
-                .filter(|w| cy(w) > 0.60)
-                .cloned()
-                .collect(),
-            ..obs.clone()
-        };
-        let offset = find_tile_offset(&bottom_obs, target, &tiles).unwrap_or(fallback);
-        self.seq.push_n(BotAction::DpadDown, 4);
-        self.seq.push_n(BotAction::DpadLeft, 6);
-        if offset > 0 {
-            self.seq.push_n(BotAction::DpadRight, offset);
-        }
-        self.seq.push(BotAction::Confirm);
-    }
-
     /// 下一单：门将优先，买完门将再买非门将（C# `PrepareNextPurchase`）。
     fn prepare_next_purchase(&mut self) -> bool {
         if self.gk_left > 0 {
@@ -637,12 +618,59 @@ impl StudScenario {
                 self.phase = Phase::BuySortOpen;
                 BotAction::Wait(300)
             }
-            StudScreen::MainMenu => {
-                self.enter_main_menu_tile(obs, "合约", 2);
-                self.seq.next().unwrap_or(BotAction::Nothing)
-            }
+            StudScreen::MainMenu => self.seq.enter_main_menu_tile(obs, "合约", 2, 1800),
             _ => self.wait(),
         }
+    }
+
+    /// 复刻 C# 子菜单定位：只计入卡片区域内的独立卡片标题。
+    fn submenu_card_offset(obs: &Observation, screen: StudScreen, target: &str) -> Option<usize> {
+        let labels = match screen {
+            StudScreen::ContractHome => ["特殊球员名单", "组合包", "可自定义物品", "普通球员"],
+            StudScreen::MyTeamHome => ["比赛计划", "球员", "球衣", "自定义球场"],
+            _ => return None,
+        };
+        let mut cards: Vec<(f32, &str)> = Vec::new();
+        for word in &obs.words {
+            let (x, y) = (cx(word), cy(word));
+            if !(0.25..=0.92).contains(&y) || !x.is_finite() || x > 0.99 {
+                continue;
+            }
+            let normalized = crate::ocr_norm::normalize_text(&word.text);
+            let label = labels.iter().copied().find(|label| normalized == *label).or_else(|| {
+                (screen == StudScreen::MyTeamHome && normalized == "球场").then_some("自定义球场")
+            });
+            if let Some(label) = label {
+                if !cards.iter().any(|(px, _)| (*px - x).abs() < 0.04) {
+                    cards.push((x, label));
+                }
+            }
+        }
+        cards.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let &(left_x, left_label) = cards.first()?;
+        if left_x > 0.35 || !cards.iter().any(|(_, label)| *label != left_label) {
+            return None;
+        }
+        cards.iter().position(|(_, label)| *label == target)
+    }
+
+    fn enter_submenu_tile(
+        &mut self,
+        screen: StudScreen,
+        obs: &Observation,
+        target: &str,
+        fallback: usize,
+    ) -> BotAction {
+        if self.submenu_homing.take() == Some(screen) {
+            let offset = Self::submenu_card_offset(obs, screen, target).unwrap_or(fallback);
+            self.seq.push_n(BotAction::DpadRight, offset);
+            self.seq.push(BotAction::Confirm.with_wait(1600));
+        } else {
+            self.submenu_homing = Some(screen);
+            self.seq.push_n(BotAction::DpadLeft, 8);
+            self.seq.push(BotAction::DpadLeft.with_wait(350));
+        }
+        self.seq.next().unwrap_or(BotAction::Nothing)
     }
 
     fn buy_go_normal(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
@@ -651,16 +679,7 @@ impl StudScenario {
                 self.phase = Phase::BuySortOpen;
                 BotAction::Wait(300)
             }
-            StudScreen::ContractHome => {
-                let tiles = ["普通球员", "特殊球员名单", "组合包", "可自定义物品"];
-                let offset = find_tile_offset(obs, "普通球员", &tiles).unwrap_or(3);
-                self.seq.push_n(BotAction::DpadLeft, 9);
-                if offset > 0 {
-                    self.seq.push_n(BotAction::DpadRight, offset);
-                }
-                self.seq.push(BotAction::Confirm);
-                self.seq.next().unwrap_or(BotAction::Nothing)
-            }
+            StudScreen::ContractHome => self.enter_submenu_tile(screen, obs, "普通球员", 3),
             StudScreen::MainMenu => {
                 self.phase = Phase::BuyGoContract;
                 BotAction::Wait(200)
@@ -895,10 +914,7 @@ impl StudScenario {
                 self.phase = Phase::TrainFilterReset;
                 BotAction::Wait(300)
             }
-            StudScreen::MainMenu => {
-                self.enter_main_menu_tile(obs, "我的球队", 1);
-                self.seq.next().unwrap_or(BotAction::Nothing)
-            }
+            StudScreen::MainMenu => self.seq.enter_main_menu_tile(obs, "我的球队", 1, 1800),
             _ => self.wait(),
         }
     }
@@ -917,16 +933,7 @@ impl StudScenario {
                 self.phase = Phase::TrainFilterReset;
                 BotAction::Wait(300)
             }
-            StudScreen::MyTeamHome => {
-                let tiles = ["球员", "比赛计划", "球衣", "自定义球场"];
-                let offset = find_tile_offset(obs, "球员", &tiles).unwrap_or(1);
-                self.seq.push_n(BotAction::DpadLeft, 9);
-                if offset > 0 {
-                    self.seq.push_n(BotAction::DpadRight, offset);
-                }
-                self.seq.push(BotAction::Confirm);
-                self.seq.next().unwrap_or(BotAction::Nothing)
-            }
+            StudScreen::MyTeamHome => self.enter_submenu_tile(screen, obs, "球员", 1),
             _ => self.wait(),
         }
     }
@@ -1506,15 +1513,40 @@ impl Scenario for StudScenario {
         )
     }
 
+    fn wants_fresh_ocr(&self) -> bool {
+        self.submenu_homing.is_some() && self.seq.is_empty()
+    }
+
     fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
         self.ensure_cfg(cfg);
-        let screen = classify_stud(obs);
-        if screen == StudScreen::Unknown && matches!(
-            crate::match_brain::MatchBrain::new().classify(obs),
-            crate::match_brain::PageKind::BootSplash | crate::match_brain::PageKind::TitleScreen
-                | crate::match_brain::PageKind::NotLoggedIn | crate::match_brain::PageKind::AnnouncementPage
-        ) {
-            return BotAction::Nothing;
+        let mut screen = classify_stud(obs);
+        if screen == StudScreen::Unknown {
+            use crate::match_brain::{MatchBrain, PageKind};
+            let page = MatchBrain::new().classify(obs);
+            if matches!(page, PageKind::BootSplash | PageKind::TitleScreen
+                | PageKind::NotLoggedIn | PageKind::AnnouncementPage) {
+                return BotAction::Nothing;
+            }
+            // C# 种马允许共享层确认主菜单；下移后顶部标题暂不可见时，
+            // 只在这次入口导航中接受由 C# 底栏条件确认的目标行。
+            let target = match self.phase {
+                Phase::BuyGoContract => Some("合约"),
+                Phase::TrainGoMyTeam => Some("我的球队"),
+                _ => None,
+            };
+            if page == PageKind::MainMenu
+                || (self.seq.main_menu_lowered() && target.is_some_and(|label|
+                    crate::hub_tiles::main_menu_tile_offset(obs, label).is_some()))
+            {
+                screen = StudScreen::MainMenu;
+            }
+        }
+        if self.submenu_homing.is_some_and(|home| home != screen) {
+            self.submenu_homing = None;
+            self.seq.clear();
+        }
+        if screen != StudScreen::MainMenu {
+            self.seq.clear_main_menu_position();
         }
         // G06：赛后活动任务页优先拦截（与 C# `RunOnce` 开头同位置）。
         if let Some(a) = self
@@ -1662,6 +1694,89 @@ mod is_at_menu_tests {
             words: texts.iter().map(|t| w(t)).collect(),
             ..Default::default()
         }
+    }
+
+    fn submenu(header: &str, rows: &[(&str, f32, f32)]) -> Observation {
+        let mut frame = obs(&[header]);
+        frame.words.extend(rows.iter().map(|(text, x, y)| {
+            let mut word = w(text);
+            word.x = *x;
+            word.y = *y;
+            word.w = 0.06;
+            word
+        }));
+        frame
+    }
+
+    fn home_submenu(scenario: &mut StudScenario, frame: &Observation, cfg: &v2_core::AppConfig) {
+        use crate::BotAction;
+        for _ in 0..8 {
+            assert_eq!(scenario.step(frame, cfg), BotAction::DpadLeft);
+            assert!(!scenario.wants_fresh_ocr());
+        }
+        assert_eq!(scenario.step(frame, cfg), BotAction::DpadLeft.with_wait(350));
+        assert!(scenario.wants_fresh_ocr());
+    }
+
+    #[test]
+    fn buy_submenu_locates_normal_players_only_after_homing() {
+        use crate::BotAction;
+        let cfg = v2_core::AppConfig::default();
+        let mut scenario = StudScenario::buy();
+        scenario.phase = super::Phase::BuyGoNormal;
+        let initial = submenu("合约", &[("普通球员", 0.08, 0.6), ("特殊球员名单", 0.25, 0.6)]);
+        let settled = submenu(
+            "合约",
+            &[("普通球员", 0.04, 0.08), ("特殊球员名单", 0.08, 0.6),
+              ("特殊球员名单", 0.092, 0.65), ("组合包", 0.29, 0.6), ("普通球员", 0.50, 0.6)],
+        );
+        home_submenu(&mut scenario, &initial, &cfg);
+        assert_eq!(scenario.step(&settled, &cfg), BotAction::DpadRight);
+        assert!(!scenario.wants_fresh_ocr());
+        assert_eq!(scenario.step(&initial, &cfg), BotAction::DpadRight);
+        assert_eq!(scenario.step(&initial, &cfg), BotAction::Confirm.with_wait(1600));
+    }
+
+    #[test]
+    fn train_submenu_uses_exact_player_label_and_stadium_alias() {
+        use crate::BotAction;
+        let cfg = v2_core::AppConfig::default();
+        let mut scenario = StudScenario::train();
+        scenario.phase = super::Phase::TrainGoPlayers;
+        let initial = submenu("我的球队", &[("比赛计划", 0.08, 0.6), ("球员", 0.27, 0.6)]);
+        let settled = submenu(
+            "我的球队",
+            &[("储备球员", 0.03, 0.6), ("比赛计划", 0.08, 0.6),
+              ("球场", 0.30, 0.6), ("球员", 0.50, 0.6)],
+        );
+        home_submenu(&mut scenario, &initial, &cfg);
+        assert_eq!(scenario.step(&settled, &cfg), BotAction::DpadRight);
+        assert_eq!(scenario.step(&initial, &cfg), BotAction::DpadRight);
+        assert_eq!(scenario.step(&initial, &cfg), BotAction::Confirm.with_wait(1600));
+    }
+
+    #[test]
+    fn submenu_weak_ocr_uses_c_defaults_and_page_exit_cancels_homing() {
+        use crate::BotAction;
+        let cfg = v2_core::AppConfig::default();
+        let mut buy = StudScenario::buy();
+        buy.phase = super::Phase::BuyGoNormal;
+        let contract = submenu("合约", &[("特殊球员名单", 0.4, 0.6), ("普通球员", 0.62, 0.6)]);
+        home_submenu(&mut buy, &contract, &cfg);
+        for _ in 0..3 {
+            assert_eq!(buy.step(&contract, &cfg), BotAction::DpadRight);
+        }
+        assert_eq!(buy.step(&contract, &cfg), BotAction::Confirm.with_wait(1600));
+
+        let mut train = StudScenario::train();
+        train.phase = super::Phase::TrainGoPlayers;
+        let team = submenu("我的球队", &[("比赛计划", 0.1, 0.6)]);
+        home_submenu(&mut train, &team, &cfg);
+        assert!(!train.step(&obs(&[]), &cfg).is_confirm());
+        assert!(!train.wants_fresh_ocr());
+        home_submenu(&mut train, &team, &cfg);
+        assert_eq!(train.step(&team, &cfg), BotAction::DpadRight);
+        assert_eq!(train.step(&team, &cfg), BotAction::Confirm.with_wait(1600));
     }
 
     #[test]

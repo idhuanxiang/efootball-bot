@@ -586,6 +586,10 @@ fn worker_loop_windows(deps: LoopDeps) {
             capturer.backend_name()
         ),
     );
+    let mut vision_options = vision_options;
+    if ocr_engine.effective() == v2_core::config::OcrEngineKind::SimdPaddle {
+        vision_options.simd_paddle_worker = crate::embedded_assets::verified_simd_worker();
+    }
     let requested_tier = vision_options.tier;
     let mut vision: Vision = match BotEngine::load_vision_with_engine(
         &models_dir,

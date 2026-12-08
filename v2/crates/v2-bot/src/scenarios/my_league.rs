@@ -315,6 +315,8 @@ pub struct MyLeagueScenario {
     insufficient_points: bool,
     verify_retries: i32,
     hub_scan_moves: i32,
+    hub_scroll_moves: u32,
+    hub_focus_waits: u32,
     hub_force_right: bool,
     hub_wrong_entries: i32,
     entered_from_hub: bool,
@@ -380,6 +382,8 @@ pub const MAX_SKIP_RETRIES_PER_RUN: i32 = 30;
 
 /// 比赛页最多右移几格再放弃（C# `MaxHubScanSteps = 6`）。
 pub const MAX_HUB_SCAN_STEPS: i32 = 6;
+const MAX_HUB_FOCUS_WAITS: u32 = 3;
+const MAX_HUB_SCROLL_MOVES: u32 = 2;
 
 /// 连续进错卡上限（C# `HubWrongEntryLimit = 6`）。
 pub const HUB_WRONG_ENTRY_LIMIT: i32 = 6;
@@ -400,6 +404,8 @@ impl MyLeagueScenario {
             insufficient_points: false,
             verify_retries: 0,
             hub_scan_moves: 0,
+            hub_scroll_moves: 0,
+            hub_focus_waits: 0,
             hub_force_right: false,
             hub_wrong_entries: 0,
             entered_from_hub: false,
@@ -1081,59 +1087,79 @@ impl MyLeagueScenario {
         Some(BotAction::PressY)
     }
 
-    /// 比赛页磁贴导航（C# 比赛页分支移植；焦点白框改用 OCR 槽位定位）。
-    /// 返回 `Some(action)` = 已接管本轮。
+    fn reset_hub_navigation(&mut self) {
+        self.hub_scan_moves = 0;
+        self.hub_scroll_moves = 0;
+        self.hub_focus_waits = 0;
+    }
+
+    /// C# MatchHub: two planned moves with re-observation, then bounded focus scan.
     fn handle_match_hub(&mut self, obs: &Observation) -> Option<BotAction> {
         if self.hub_force_right {
             self.hub_force_right = false;
             self.hub_scan_moves = self.hub_scan_moves.max(1) + 1;
-            return Some(BotAction::DpadRight);
+            return Some(BotAction::DpadRight.with_wait(1800));
         }
         if self.hub_wrong_entries >= HUB_WRONG_ENTRY_LIMIT {
             self.hub_wrong_entries = 0;
-            self.hub_scan_moves = 0;
-            return Some(BotAction::Back);
+            self.reset_hub_navigation();
+            return Some(BotAction::Back.with_wait(2600));
         }
         if self.hub_scan_moves == 0 && self.streak == 0 {
             return Some(BotAction::Wait(500));
         }
-        // 只有这帧的焦点标题能授权 A；位移计划只负责导航，不能预排确认。
-        // 滚屏后卡片可能改位，也可能漏掉一次方向键，下轮重新识别实际位置。
-        if crate::hub_tiles::is_focused_on_target(obs, obs.focused_hub_slot, "我的联赛")
-            == Some(true)
-        {
-            self.hub_scan_moves = 0;
+        // Only this frame's focus can authorize confirmation. Never append A to a
+        // movement batch: the carousel may be reordered or a press may be missed.
+        let plan = crate::hub_tiles::plan_c_one_shot_move(obs, obs.focused_hub_slot, "我的联赛");
+        if plan.as_ref().is_some_and(|p| p.focused_title == "我的联赛") {
+            self.reset_hub_navigation();
             self.entered_from_hub = true;
             self.entry_verify_rounds = 0;
             self.entry_loading_rounds = 0;
             self.entry_dialog_advances = 0;
-            return Some(BotAction::Confirm);
+            return Some(BotAction::Confirm.with_wait(2800));
+        }
+        if self.hub_scan_moves == 0 && self.hub_scroll_moves < MAX_HUB_SCROLL_MOVES {
+            if let Some(plan) = plan.filter(|p| p.delta != 0) {
+                self.hub_scroll_moves += 1;
+                self.hub_focus_waits = 0;
+                let direction = if plan.delta < 0 { BotAction::DpadLeft } else { BotAction::DpadRight };
+                self.seq.push_n(direction.clone(), plan.delta.unsigned_abs() as usize - 1);
+                self.seq.push(direction.with_wait(1200));
+                self.logs.push(format!("[我的联赛] 比赛页：相对移动 {} 格后复核焦点", plan.delta));
+                return self.seq.next();
+            }
+        }
+        if obs.focused_hub_slot.is_none() && self.hub_focus_waits < MAX_HUB_FOCUS_WAITS {
+            self.hub_focus_waits += 1;
+            return Some(BotAction::Wait(500));
         }
         if self.hub_scan_moves < MAX_HUB_SCAN_STEPS {
-            let direction =
-                crate::hub_tiles::plan_one_shot_move(obs, obs.focused_hub_slot, "我的联赛", "")
-                    .filter(|plan| plan.delta < 0)
-                    .map_or(BotAction::DpadRight, |_| BotAction::DpadLeft);
+            if self.hub_scan_moves == 0 {
+                self.seq.push_n(BotAction::DpadLeft, 6);
+            }
             self.hub_scan_moves += 1;
-            return Some(direction);
+            self.hub_focus_waits = 0;
+            self.seq.push(BotAction::DpadRight.with_wait(1800));
+            return self.seq.next();
         }
-        self.hub_scan_moves = 0;
-        Some(BotAction::Back)
+        self.reset_hub_navigation();
+        Some(BotAction::Back.with_wait(2600))
     }
 
     /// 「认不出的界面」诊断（C# `_unknownStreak` / `_lastUnknownDumpAt` 同口径）。
     ///
     /// 用户报「我的联赛识别不出来」时，日志里只有一句「等了一拍」，看不到这帧到底
-    /// 读到了什么——OCR 认错一个字还是整页没读出来，处置完全不同。连续 6 轮（约 3 秒）
+    /// 读到了什么——OCR 认错一个字还是整页没读出来，处置完全不同。连续 2 轮
     /// 认不出且画面有字，就把 OCR 原文按行拼进去（C# `OcrDigest`：320 字上限），
     /// 每 120 秒最多一条，不刷屏。
     fn track_unknown(&mut self, screen: MenuScreen, obs: &Observation) {
-        if screen != MenuScreen::Unknown || obs.words.is_empty() {
+        if screen != MenuScreen::Unknown {
             self.unknown_streak = 0;
             return;
         }
-        self.unknown_streak += 1;
-        if self.unknown_streak < 6 {
+        self.unknown_streak = self.unknown_streak.saturating_add(1);
+        if self.unknown_streak < 2 || obs.words.is_empty() {
             return;
         }
         let due = self
@@ -1411,20 +1437,47 @@ impl Scenario for MyLeagueScenario {
     }
 
     fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
-        let mut screen = classify_menu(obs);
-        // 界面纠正：周活动主页会被 YOLO 误检成 main_menu，与我的联赛主页同归
-        // LeaguePage（两页都带「前往比赛」）。按 MainMenu 放行，主菜单导航会
-        // 朝活动页跑偏；按 LeaguePage 当「本模块页」，启动引导就不 B 退回——
-        // 用户实机「站在周活动页切到我的联赛」永远进不去，就是这条。纠正为
-        // Unknown，交给下面的引导按 B 收敛回主页再走正常导航（C# 同款处理）。
+        self.step_with_fragment_reread(obs, cfg, &mut |_| None)
+    }
+
+    fn step_with_fragment_reread(
+        &mut self, base: &Observation, cfg: &AppConfig,
+        reread: &mut crate::scenario::FragmentReread<'_>,
+    ) -> BotAction {
+        // 周活动的主菜单样式是假阳性，重读前后都使用同一份界面纠正规则。
+        let classify = |obs: &Observation| {
+            let screen = classify_menu(obs);
+            if screen == MenuScreen::MainMenu && is_weekly_residual(obs) {
+                MenuScreen::Unknown
+            } else {
+                screen
+            }
+        };
+        let mut screen = classify(base);
+        let next_unknown = self.unknown_streak.saturating_add(1);
+        let should_reread = screen == MenuScreen::Unknown
+            && !base.evidence_stale
+            && !base.mostly_black
+            && base.words.len() >= 2
+            && (next_unknown == 2 || next_unknown % 4 == 0);
+        let enriched = if should_reread { reread(base) } else { None };
+        let obs = enriched.as_ref().unwrap_or(base);
+        if enriched.is_some() {
+            screen = classify(obs);
+            if screen != MenuScreen::Unknown {
+                self.logs.push(format!("[我的联赛] 碎词重读后重分类：{screen:?}"));
+            }
+        }
         let weekly_here = is_weekly_residual(obs);
-        if screen == MenuScreen::MainMenu && weekly_here {
+        if screen == MenuScreen::Unknown && weekly_here && classify_menu(obs) == MenuScreen::MainMenu {
             self.logs.push(
                 "[我的联赛] 界面纠正：周活动页被误判成主菜单 → 按未知页 B 退回".to_string(),
             );
-            screen = MenuScreen::Unknown;
         }
         self.seq.reset_main_menu_on_exit(screen);
+        if screen != MenuScreen::MatchHub {
+            self.reset_hub_navigation();
+        }
         self.track_unknown(screen, obs);
         // 诊断日志放在最前：原来在引导之前，一旦赛后活动页/弹窗接管就一条都看不到，
         // 日志里只剩“动作：…”完全无法判断它把画面认成了什么。界面变化或每 3s
@@ -1592,12 +1645,10 @@ impl Scenario for MyLeagueScenario {
             return a;
         }
         // 比赛页磁贴导航。
-        if screen == MenuScreen::MatchHub {
+        if screen == MenuScreen::MatchHub && self.streak < crate::match_brain::NAV_ESCAPE_STREAK as i32 {
             if let Some(a) = self.handle_match_hub(obs) {
                 return a;
             }
-        } else {
-            self.hub_scan_moves = 0;
         }
         // 难度选择页。
         if screen == MenuScreen::DifficultyPage {
@@ -1756,45 +1807,87 @@ mod weekly_residual_tests {
         );
     }
 
+    fn hub(focus: Option<usize>) -> Observation {
+        Observation {
+            words: vec![
+                Word { text: "比赛".into(), x: 0.1, y: 0.08, ..w("比赛") },
+                Word { text: "锦标赛".into(), x: 0.1, y: 0.5, ..w("锦标赛") },
+                Word { text: "初出茅庐".into(), x: 0.4, y: 0.5, ..w("初出茅庐") },
+                Word { text: "我的联赛".into(), x: 0.72, y: 0.35, ..w("我的联赛") },
+            ],
+            focused_hub_slot: focus,
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn match_hub_one_shot_continues_after_scroll_step() {
+    fn match_hub_moves_by_offset_then_rechecks_and_never_queues_confirm() {
+        use crate::BotAction;
         let mut s = MyLeagueScenario::new();
-        s.streak = 1; // 跳过首帧 Wait(500) 过渡
-        // 先在「eFootball联赛」+「初出茅庐」页滚屏一次（hub_scan_moves 变成 1）
-        let hub1 = Observation {
-            words: vec![
-                Word { text: "比赛".into(), x: 0.1, y: 0.08, w: 0.1, h: 0.04, score: 0.9 },
-                Word { text: "eFootball联赛".into(), x: 0.1, y: 0.5, w: 0.2, h: 0.2, score: 0.9 },
-                Word { text: "初出茅庐".into(), x: 0.4, y: 0.5, w: 0.2, h: 0.2, score: 0.9 },
-            ],
-            focused_hub_slot: Some(0),
-            ..Default::default()
-        };
-        let a1 = s.handle_match_hub(&hub1);
-        assert!(matches!(a1, Some(crate::BotAction::DpadRight)));
-        // 滚屏后「我的联赛」入屏：仍应直接定位到目标并确认，不再误按 Back
-        let hub2 = Observation {
-            words: vec![
-                Word { text: "比赛".into(), x: 0.1, y: 0.08, w: 0.1, h: 0.04, score: 0.9 },
-                Word { text: "eFootball联赛".into(), x: 0.1, y: 0.5, w: 0.2, h: 0.2, score: 0.9 },
-                Word { text: "初出茅庐".into(), x: 0.4, y: 0.5, w: 0.2, h: 0.2, score: 0.9 },
-                Word { text: "我的联赛".into(), x: 0.72, y: 0.35, w: 0.2, h: 0.2, score: 0.9 },
-            ],
-            focused_hub_slot: Some(1),
-            ..Default::default()
-        };
-        let a2 = s.handle_match_hub(&hub2);
-        // 应该向目标右移（而非 Back），但不提前排队确认。
-        assert_eq!(a2, Some(crate::BotAction::DpadRight));
+        s.streak = 1;
+        let leftmost = hub(Some(0));
+        let neighbor = hub(Some(1));
+        assert_eq!(s.handle_match_hub(&leftmost), Some(BotAction::DpadRight));
+        assert_eq!(s.seq.next(), Some(BotAction::DpadRight.with_wait(1200)));
         assert!(s.seq.is_empty());
         assert!(!s.entered_from_hub);
-
-        // 若方向键没生效、目标仍是可见的邻卡，不得按 A。
-        assert_eq!(s.handle_match_hub(&hub2), Some(crate::BotAction::DpadRight));
+        // First plan only got to the neighboring tile: plan again; do not confirm.
+        assert_eq!(s.handle_match_hub(&neighbor), Some(BotAction::DpadRight.with_wait(1200)));
         assert!(!s.entered_from_hub);
 
-        let focused = Observation { focused_hub_slot: Some(2), ..hub2 };
-        assert_eq!(s.handle_match_hub(&focused), Some(crate::BotAction::Confirm));
+        assert_eq!(s.handle_match_hub(&hub(Some(2))), Some(BotAction::Confirm.with_wait(2800)));
         assert!(s.entered_from_hub);
+        assert_eq!(s.hub_scroll_moves, 0);
+    }
+
+    #[test]
+    fn match_hub_waits_for_focus_before_homing_and_scanning() {
+        use crate::BotAction;
+        let mut s = MyLeagueScenario::new();
+        let hidden_focus = hub(None);
+        assert_eq!(s.handle_match_hub(&hidden_focus), Some(BotAction::Wait(500)));
+        s.streak = 1;
+        for _ in 0..3 {
+            assert_eq!(s.handle_match_hub(&hidden_focus), Some(BotAction::Wait(500)));
+            assert!(s.seq.is_empty());
+            assert_eq!(s.hub_scan_moves, 0);
+        }
+        assert_eq!(s.handle_match_hub(&hidden_focus), Some(BotAction::DpadLeft));
+        for _ in 0..5 {
+            assert_eq!(s.seq.next(), Some(BotAction::DpadLeft));
+        }
+        assert_eq!(s.seq.next(), Some(BotAction::DpadRight.with_wait(1800)));
+        for _ in 1..super::MAX_HUB_SCAN_STEPS {
+            assert_eq!(s.handle_match_hub(&hub(Some(0))), Some(BotAction::DpadRight.with_wait(1800)));
+        }
+        assert_eq!(s.handle_match_hub(&hub(Some(0))), Some(BotAction::Back.with_wait(2600)));
+    }
+
+    #[test]
+    fn unknown_reread_runs_on_second_and_every_fourth_unknown_and_reclassifies() {
+        let cfg = v2_core::AppConfig::default();
+        let unknown = obs(&["a", "b"]);
+        assert_eq!(super::classify_menu(&unknown), super::MenuScreen::Unknown);
+        let mut s = MyLeagueScenario::new();
+        let calls = std::cell::Cell::new(0);
+        let mut no_improvement = |_: &Observation| -> Option<Observation> {
+            calls.set(calls.get() + 1);
+            None
+        };
+        for expected in [0, 1, 1, 2, 2, 2, 2, 3] {
+            s.step_with_fragment_reread(&unknown, &cfg, &mut no_improvement);
+            assert_eq!(calls.get(), expected);
+        }
+        let still_unknown = |_: &Observation| -> Option<Observation> { panic!("not due") };
+        let stale = Observation { evidence_stale: true, ..unknown.clone() };
+        let mut s = MyLeagueScenario::new();
+        s.step(&unknown, &cfg);
+        s.step_with_fragment_reread(&stale, &cfg, &mut still_unknown.clone());
+        s.unknown_streak = 1;
+        s.step_with_fragment_reread(&unknown, &cfg, &mut |_| {
+            Some(obs(&["前往比赛", "比赛记录"]))
+        });
+        assert_eq!(s.unknown_streak, 0);
+        assert!(s.take_pending_logs().iter().any(|log| log.contains("碎词重读后重分类")));
     }
 }
