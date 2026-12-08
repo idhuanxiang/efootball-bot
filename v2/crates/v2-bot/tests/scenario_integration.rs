@@ -147,7 +147,12 @@ fn match_modules_enter_from_main_menu_without_yolo_and_read_fresh_bottom_row() {
         ]);
         hub.focused_hub_slot = focus;
         assert_eq!(scenario.step(&hub, &cfg), BotAction::Wait(500), "{}", scenario.id());
-        assert_eq!(scenario.step(&hub, &cfg), BotAction::Confirm, "{}", scenario.id());
+        let enter = if scenario.id() == "intlweekly" {
+            BotAction::Confirm.with_wait(2800)
+        } else {
+            BotAction::Confirm
+        };
+        assert_eq!(scenario.step(&hub, &cfg), enter, "{}", scenario.id());
     }
 }
 

@@ -102,16 +102,20 @@ fn normalize_title(norm: &str) -> Option<String> {
 /// 常规收集：y 0.40~0.90。
 #[must_use]
 pub fn collect_tiles(obs: &Observation) -> Vec<(f32, String)> {
-    collect_tiles_in(obs, 0.40)
+    collect_tiles_in(obs, 0.40, normalize_title)
 }
 
 /// 焦点检测专用标题收集：y 下限放宽到 0.30（聚焦卡滚入后标题大字在卡面中部 y≈0.37）。
 #[must_use]
 pub fn collect_tiles_for_focus(obs: &Observation) -> Vec<(f32, String)> {
-    collect_tiles_in(obs, 0.30)
+    collect_tiles_in(obs, 0.30, normalize_title)
 }
 
-fn collect_tiles_in(obs: &Observation, y_min: f32) -> Vec<(f32, String)> {
+fn collect_tiles_in(
+    obs: &Observation,
+    y_min: f32,
+    normalize: fn(&str) -> Option<String>,
+) -> Vec<(f32, String)> {
     let mut tiles: Vec<(f32, String)> = Vec::new();
     for w in &obs.words {
         let cy = word_cy(w);
@@ -119,7 +123,7 @@ fn collect_tiles_in(obs: &Observation, y_min: f32) -> Vec<(f32, String)> {
             continue;
         }
         let norm: String = w.text.chars().filter(|c| !c.is_whitespace()).collect();
-        let Some(title) = normalize_title(&norm) else {
+        let Some(title) = normalize(&norm) else {
             continue;
         };
         if tiles.iter().any(|(x, _)| (x - word_cx(w)).abs() < 0.02) {
@@ -161,6 +165,34 @@ pub fn is_real_match_hub(obs: &Observation, is_match_hub_screen: bool) -> bool {
             }))
 }
 
+// 周活动移植 C 的标题规则；其他场景保留 v2 原有宽松容错。
+fn normalize_c_title(norm: &str) -> Option<String> {
+    if norm.contains("自定义") {
+        return None;
+    }
+    if HUB_TITLES.contains(&norm) {
+        return Some(norm.to_owned());
+    }
+    if norm.to_ascii_lowercase().contains("efootball") && norm.contains("联赛") {
+        return Some("eFootball联赛".to_owned());
+    }
+    if norm.contains("初出") && (norm.contains('茅') || norm.contains('庐')) {
+        return Some("初出茅庐".to_owned());
+    }
+    None
+}
+
+/// C# HubTileLocator.FindTileOffset：至少识别到两个标题才取从左到右的序号。
+/// 用在无可靠高亮时的周活动归左兜底，不等同于可见物理格。
+pub(crate) fn find_tile_offset(obs: &Observation, target: &str) -> Option<usize> {
+    let mut tiles = collect_tiles_in(obs, 0.40, normalize_c_title);
+    if tiles.len() < 2 {
+        return None;
+    }
+    tiles.sort_by(|a, b| a.0.total_cmp(&b.0));
+    tiles.iter().position(|(_, title)| title == target)
+}
+
 /// 目标标题对应的可见物理格，不受其它标题漏读影响。
 pub fn visible_tile_slot(obs: &Observation, target: &str) -> Option<usize> {
     let titles = collect_tiles_for_focus(obs);
@@ -198,6 +230,37 @@ pub fn plan_one_shot_move(
         target_visible: false,
         focused_title,
         diag: diag.to_string(),
+    })
+}
+
+/// C# HubTileLocator.PlanOneShotMove：可见时按物理格差，不可见时按标题顺序。
+pub(crate) fn plan_c_one_shot_move(
+    obs: &Observation,
+    focused_slot: Option<usize>,
+    target: &str,
+) -> Option<HubTileMovePlan> {
+    let focused = focused_slot?;
+    let &(left, right) = HUB_SLOT_RANGES.get(focused)?;
+    let titles = collect_tiles_in(obs, 0.30, normalize_c_title);
+    let focused_title = titles.iter()
+        .find(|(x, _)| *x >= left && *x < right)
+        .map(|(_, title)| title.as_str())
+        .unwrap_or("");
+    let target_slot = HUB_SLOT_RANGES.iter().position(|(x0, x1)| {
+        titles.iter().any(|(x, title)| title == target && *x >= *x0 && *x < *x1)
+    });
+    let (delta, target_visible) = if let Some(target_slot) = target_slot {
+        (target_slot as i32 - focused as i32, true)
+    } else {
+        let from = CANONICAL_ORDER.iter().position(|title| *title == focused_title)?;
+        let to = CANONICAL_ORDER.iter().position(|title| *title == target)?;
+        (to as i32 - from as i32, false)
+    };
+    Some(HubTileMovePlan {
+        delta,
+        target_visible,
+        focused_title: focused_title.to_owned(),
+        diag: String::new(),
     })
 }
 
