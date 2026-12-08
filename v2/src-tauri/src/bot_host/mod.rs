@@ -718,27 +718,37 @@ fn stop_inner(
     state: &Arc<Mutex<HostState>>,
     notify: &Arc<Feed>,
 ) -> BotStatus {
-    let handle = {
-        let mut st = lock(state);
-        if !st.running || st.stopping {
-            drop(st);
-            return status_snapshot(state);
-        }
-        st.stopping = true;
-        st.stop.store(true, Ordering::Relaxed);
-        // 热键随停机注销：实例 drop 即反注册并停泵线程（见 `register_hotkey`）；
-        // `hotkey_available` 同步回落，否则面板会谎称热键可用。
-        #[cfg(target_os = "windows")]
-        {
-            st.hotkey.take();
-            st.hotkey_available = false;
-        }
-        st.worker.take()
+    stop_inner_with_timeout(state, notify, STOP_JOIN_TIMEOUT)
+}
+
+fn stop_inner_with_timeout(
+    state: &Arc<Mutex<HostState>>,
+    notify: &Arc<Feed>,
+    timeout: Duration,
+) -> BotStatus {
+    let mut st = lock(state);
+    if !st.running || st.stopping {
+        drop(st);
+        return status_snapshot(state);
+    }
+    st.stopping = true;
+    st.stop.store(true, Ordering::Release);
+    #[cfg(target_os = "windows")]
+    let hotkey = {
+        st.hotkey_available = false;
+        st.hotkey.take()
     };
+    let handle = st.worker.take();
+    drop(st);
+    // GlobalHotkey::drop joins its message pump. Never do that with the
+    // shared window/status lock held.
+    #[cfg(target_os = "windows")]
+    drop(hotkey);
+    let mut timed_out = false;
     if let Some(handle) = handle {
-        let deadline = std::time::Instant::now() + STOP_JOIN_TIMEOUT;
+        let deadline = std::time::Instant::now() + timeout;
         while !handle.is_finished() && std::time::Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(50));
+            thread::sleep(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(20)));
         }
         if handle.is_finished() {
             if let Err(e) = handle.join() {
@@ -748,15 +758,10 @@ fn stop_inner(
                 );
             }
         } else {
+            timed_out = true;
             let mut st = lock(state);
             st.worker = Some(handle);
-            st.push_log(
-                "warn",
-                format!(
-                    "后台线程 {} 秒内未退出，已标记停止，线程将自行退出",
-                    STOP_JOIN_TIMEOUT.as_secs()
-                ),
-            );
+            st.note_stop_reason("停止请求已发送，但后台仍卡在取帧、识别或原生调用；恢复前不会启动第二个会话".into());
         }
     }
     let summary = {
@@ -772,7 +777,7 @@ fn stop_inner(
                 session_id: session,
                 ..Default::default()
             },
-            "已停止",
+            if timed_out { "停止请求已发送，等待后台退出" } else { "已停止" },
         );
         format!("场次 {}（关键 {}）· 满级 {}", st.matches_done, st.key_matches, st.maxed_count)
     };
@@ -1823,8 +1828,8 @@ impl BotHost {
                     std::process::id()
                 ),
             );
-            file_log::sync();
         }
+        file_log::sync();
         // G23：通知会话开始（摘要正文由宿主拼：当前状态快照）。
         let cfg_for_notify = self.load_config();
         let state_for_summary = Arc::clone(&self.state);
@@ -1882,7 +1887,8 @@ impl BotHost {
             // 旧实例先注销（上次会话结束时 `stop_inner` / `finish_worker`
             // 已取走，这里再取一次兜底——否则 `hook_shared` 仍被占着，
             // 注册必报“已有实例”。
-            lock(&self.state).hotkey.take();
+            let old_hotkey = { lock(&self.state).hotkey.take() };
+            drop(old_hotkey);
             // 注意：`engine.config().hotkey` 是 v2-core 的 `HotkeyConfig`
             //（i32 字段），与 v2-input 的 `HotkeyConfig`（u16/u8 字段）
             // 是两个同名不同类型，需转换后才能注册。
@@ -3161,20 +3167,23 @@ fn finish_worker(state: &Arc<Mutex<HostState>>, stop: &Arc<AtomicBool>, reason: 
     // 热键随会话结束注销（引擎自停/panic 路径不走 `stop_inner`，旧实例
     // 留在这里会占着 `hook_shared`，挡下一次 `register_hotkey`）。
     #[cfg(target_os = "windows")]
-    {
-        st.hotkey.take();
+    let hotkey = {
         st.hotkey_available = false;
-    }
-    if st.session_start.is_some() && !st.session_terminal_written {
+        st.hotkey.take()
+    };
+    let terminal = st.session_start.is_some() && !st.session_terminal_written;
+    if terminal {
         st.session_terminal_written = true;
         let (level, msg) = session_terminal_line(&st, reason);
-        // 进环 + 发事件 + 写文件，随后 fsync（终态行是取证锚点）。
         st.push_log(level, msg);
-        file_log::sync();
-        // 会话结束时轻量清理：只删超期文件（不数文件数）。
-        file_log::cleanup_expired();
     }
     drop(st);
+    #[cfg(target_os = "windows")]
+    drop(hotkey);
+    if terminal {
+        file_log::sync();
+        file_log::cleanup_expired();
+    }
 }
 
 /// R1-① 手柄后端启动门禁（Windows）：`Err` = 不可用，直接拦启动；
@@ -3693,6 +3702,49 @@ mod tests {
         ));
         let err = result.expect_err("panic 的阻塞任务应返回 Err");
         assert!(err.contains("阻塞任务失败"), "错误应说明阻塞任务失败：{err}");
+    }
+
+    #[test]
+    fn stalled_capture_or_ocr_does_not_hold_status_or_stop() {
+        use std::sync::mpsc;
+        let state = Arc::new(Mutex::new(HostState::default()));
+        let stop = Arc::clone(&lock(&state).stop);
+        let engine = Arc::new(Mutex::new(()));
+        let worker_engine = Arc::clone(&engine);
+        let worker_stop = Arc::clone(&stop);
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            // Same lock scope as the Windows worker during capture/OCR.
+            let _engine = lock(&worker_engine);
+            ready_tx.send(()).unwrap();
+            resume_rx.recv().unwrap();
+            assert!(worker_stop.load(Ordering::Acquire));
+        });
+        {
+            let mut st = lock(&state);
+            st.running = true;
+            st.active_scenario = Some("weekly".into());
+            st.worker = Some(handle);
+        }
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(engine.try_lock().is_err());
+        assert!(status_snapshot(&state).running);
+        let (done_tx, done_rx) = mpsc::channel();
+        let cmd_state = Arc::clone(&state);
+        let command = thread::spawn(move || {
+            let result = stop_inner_with_timeout(&cmd_state, &Arc::new(Feed::new()), Duration::from_millis(30));
+            done_tx.send(result).unwrap();
+        });
+        let status = done_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(stop.load(Ordering::Acquire));
+        assert!(!status.running);
+        assert!(status.stop_reason.as_deref().unwrap().contains("后台仍卡"));
+        assert!(state.lock().unwrap().worker.is_some(), "hung worker must remain tracked");
+        resume_tx.send(()).unwrap();
+        command.join().unwrap();
+        let worker = lock(&state).worker.take().unwrap();
+        worker.join().unwrap();
     }
 
     #[test]

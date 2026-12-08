@@ -858,8 +858,15 @@ pub fn write_sync(level: &str, message: &str) {
 pub fn sync() {
     if let Some(w) = WRITER.get() {
         let (done_tx, done_rx) = mpsc::channel();
-        if enqueue_with_receipt(&w.tx, WriterMsg::Flush { done: done_tx }) {
-            let _ = done_rx.recv();
+        // A blocked disk must not prevent window startup or worker teardown.
+        // The already queued lines remain intact even if this flush cannot be queued.
+        if try_enqueue(
+            &w.tx,
+            WriterMsg::Flush { done: done_tx },
+            &QUEUED_LINES,
+            &DROPPED_LINES,
+        ) {
+            let _ = done_rx.recv_timeout(std::time::Duration::from_millis(500));
         }
     }
 }

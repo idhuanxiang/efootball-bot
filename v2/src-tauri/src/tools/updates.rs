@@ -4,7 +4,7 @@
 //! 差量补丁、换 exe 与回滚。单独成文件是为了让「更新为什么失败」能在
 //! 一个文件里读完，而不是在 3500 行的命令集合里翻。
 //!
-//! 行为未变：全是搬运。
+//! 下载与安装分开：只有已经校验的文件才允许进入替换步骤。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -257,15 +257,33 @@ fn check_update_inner(host: &BotHost) -> Result<UpdateInfo, String> {
     // B7：加速状态以 `fastgithub_status`（hosts 标记段）为准，检查开始时
     // 取一次快照，随本次检查结果一起返回（三个返回点共用）。
     let (accelerated, accelerated_domains) = fastgithub_accelerated();
+    check_update_sources(
+        current,
+        &base,
+        &repo,
+        cfg.update.include_prerelease,
+        (accelerated, accelerated_domains),
+        crate::http_client::http_get,
+    )
+}
+
+fn check_update_sources(
+    current: String,
+    base: &str,
+    repo: &str,
+    include_prerelease: bool,
+    (accelerated, accelerated_domains): (bool, usize),
+    mut get: impl FnMut(&str, u64) -> Result<String, String>,
+) -> Result<UpdateInfo, String> {
     // ① R2 主源：v2 清单（pre-release 勾选或当前本身是预发布版时读 latest-pre.json）。
-    let want_pre = cfg.update.include_prerelease || current.contains('-');
+    let want_pre = include_prerelease || current.contains('-');
     let manifest_name = if want_pre {
         "latest-pre.json"
     } else {
         "latest.json"
     };
     if let Ok(body) =
-        crate::http_client::http_get(&format!("{base}/v2/{manifest_name}"), HTTP_TIMEOUT_SECS)
+        get(&format!("{base}/v2/{manifest_name}"), HTTP_TIMEOUT_SECS)
     {
         if let Some((latest, file, size, sha256)) = parse_r2_manifest(&body) {
             let available = compare_versions(&latest, &current) > 0;
@@ -295,7 +313,7 @@ fn check_update_inner(host: &BotHost) -> Result<UpdateInfo, String> {
     // 避免直接打到未认证的 GitHub API 触发 HTTP 403 限流。
     if !want_pre {
         if let Ok(pre_body) =
-            crate::http_client::http_get(&format!("{base}/v2/latest-pre.json"), HTTP_TIMEOUT_SECS)
+            get(&format!("{base}/v2/latest-pre.json"), HTTP_TIMEOUT_SECS)
         {
             if let Some((pre_ver, _, _, _)) = parse_r2_manifest(&pre_body) {
                 return Ok(UpdateInfo {
@@ -320,7 +338,7 @@ fn check_update_inner(host: &BotHost) -> Result<UpdateInfo, String> {
         }
     }
     // ② GitHub 兜底：Releases 列表里找 v2.* tag。
-    let list_body = crate::http_client::http_get(
+    let list_body = get(
         &format!("https://api.github.com/repos/{repo}/releases?per_page=20"),
         HTTP_TIMEOUT_SECS,
     )
@@ -517,11 +535,6 @@ pub(super) fn extract_update_zip(zip_path: &Path, dest: &Path) -> Result<PathBuf
 
 /// 原子换 exe：当前 exe 改名 `.old`（运行中 exe 只改名不删除），新 exe
 /// 移入原位；移入失败把 `.old` 改回来。返回 `.old` 备份路径。
-fn swap_exe(new_exe: &Path) -> Result<PathBuf, String> {
-    let current = std::env::current_exe().map_err(|e| format!("取当前程序路径失败：{e}"))?;
-    swap_exe_at(new_exe, &current)
-}
-
 fn swap_exe_at(new_exe: &Path, current: &Path) -> Result<PathBuf, String> {
     let expected = sha256_file(new_exe)?;
     let nonce = SystemTime::now().duration_since(std::time::UNIX_EPOCH)
@@ -584,22 +597,23 @@ fn swap_exe_at(new_exe: &Path, current: &Path) -> Result<PathBuf, String> {
 /// 「上一版 → 新版」一跳）。
 ///
 /// 从同一发布源取 `patch-<当前版本>-to-<新版本>.bin`（两种发布约定都试：
-/// ① 与 exe 同目录的独立资产 `<dir>/patch-xxx.bin`；
-/// ② R2 桶目录 `<dir>/patches/patch-xxx.bin`），对当前 exe 应用补丁，
+/// ① R2 桶目录 `<dir>/patches/patch-xxx.bin`；
+/// ② 与 exe 同目录的旧式资产 `<dir>/patch-xxx.bin`），对当前 exe 应用补丁，
 /// 产出的文件必须与整包 SHA256 完全一致才返回。
 ///
 /// 返回 `None` 表示「没有差量可用」——没配 SHA256、下载地址不是 exe、
 /// 没有补丁、补丁下载/应用/校验任一失败。调用方在这种情况直接走整包，
 /// 用户无感。差量只加速，不承担正确性。
-/// 主源 R2 明确返回 404 时直接回落整包，不再遍历其余候选白耗时间。
+/// R2 的标准路径先试；两个候选均无可用补丁时回落整包。
 fn try_delta(
     info: &UpdateInfo,
+    current_exe: &Path,
     data_dir: &Path,
     tmp_dir: &Path,
     emit: &impl Fn(&str, u64, Option<u64>),
 ) -> Option<PathBuf> {
     let expected_sha256 = info.expected_sha256.clone().filter(|s| !s.is_empty())?;
-    let from = current_version();
+    let from = info.current_version.trim_start_matches('v').trim();
     let to = info.latest_version.trim_start_matches('v').trim();
     if from.is_empty() || to.is_empty() || from == to {
         return None;
@@ -611,8 +625,8 @@ fn try_delta(
     let dir = &info.download_url[..=slash];
     let patch_name = format!("patch-{from}-to-{to}.bin");
     let urls = [
-        format!("{dir}{patch_name}"),
         format!("{dir}patches/{patch_name}"),
+        format!("{dir}{patch_name}"),
     ];
     let patch_path = tmp_dir.join(&patch_name);
     let mut downloaded = false;
@@ -626,15 +640,6 @@ fn try_delta(
                 break;
             }
             Err(e) => {
-                // 主源 R2 明确 404 = 本次跨版本跳升未生成差量包，直接回落整包。
-                if url.contains(".r2.dev") && e.contains("HTTP 404") {
-                    append_update_log(
-                        data_dir,
-                        &format!("主源无此版本差量补丁（{patch_name} 404），直接走整包下载"),
-                    );
-                    let _ = fs::remove_file(&patch_path);
-                    return None;
-                }
                 append_update_log(data_dir, &format!("差量候选 {url} 取不到：{e}"));
             }
         }
@@ -653,17 +658,10 @@ fn try_delta(
         let _ = fs::remove_file(&patch_path);
         return None;
     }
-    let exe_path = match std::env::current_exe() {
-        Ok(p) => p,
-        Err(e) => {
-            append_update_log(data_dir, &format!("取当前程序路径失败，差量不可用：{e}"));
-            return None;
-        }
-    };
     let out_exe = tmp_dir.join("delta_new.exe");
     emit("打补丁中", 0, info.size);
     let started = std::time::Instant::now();
-    if let Err(e) = crate::delta_patch::apply(&exe_path, &patch_path, &out_exe) {
+    if let Err(e) = crate::delta_patch::apply(current_exe, &patch_path, &out_exe) {
         append_update_log(data_dir, &format!("差量补丁应用失败，回退整包：{e}"));
         let _ = fs::remove_file(&out_exe);
         let _ = fs::remove_file(&patch_path);
@@ -755,18 +753,14 @@ fn apply_update_inner(host: &BotHost, app: &AppHandle) -> Result<String, String>
     );
     let tmp_dir = data_dir.join("tmp").join("update").join(&guid);
     fs::create_dir_all(&tmp_dir).map_err(|e| format!("创建更新临时目录失败：{e}"))?;
+    struct TempGuard(PathBuf);
+    impl Drop for TempGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _tmp_guard = TempGuard(tmp_dir.clone());
     append_update_log(&data_dir, &format!("开始更新到 {version}（{guid}）"));
-    let raw_name = info
-        .download_url
-        .split(['?', '#'])
-        .next()
-        .unwrap_or("")
-        .rsplit(['/', '\\'])
-        .next()
-        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
-        .unwrap_or("update.bin");
-    let file_name = raw_name.to_string();
-    let tmp_file = tmp_dir.join(&file_name);
     let emit = |phase: &str, downloaded: u64, total: Option<u64>| {
         let _ = app.emit(
             "update-progress",
@@ -778,14 +772,54 @@ fn apply_update_inner(host: &BotHost, app: &AppHandle) -> Result<String, String>
             },
         );
     };
+    let current = std::env::current_exe().map_err(|e| format!("取当前程序路径失败：{e}"))?;
+    let new_exe =
+        prepare_verified_update(&info, &current, &data_dir, &tmp_dir, &expected_sha256, &emit)?;
+    emit("安装中", 0, info.size);
+    if let Err(message) = install_and_launch_update(&new_exe, &current, &data_dir, |installed| {
+        let mut cmd = Command::new(installed);
+        cmd.arg("--updated");
+        v2_core::hide_console_window(&mut cmd);
+        cmd.spawn().map(|_| ())
+    }) {
+        append_update_log(&data_dir, &message);
+        return Err(message);
+    }
+    // `std::process::exit` 不执行 Drop，成功路径也显式清理。
+    let _ = fs::remove_dir_all(&tmp_dir);
+    emit("重启中", 0, info.size);
+    append_update_log(&data_dir, "新实例已启动，当前进程退出");
+    host.shutdown();
+    std::process::exit(0)
+}
+
+fn prepare_verified_update(
+    info: &UpdateInfo,
+    current: &Path,
+    data_dir: &Path,
+    tmp_dir: &Path,
+    expected_sha256: &str,
+    emit: &impl Fn(&str, u64, Option<u64>),
+) -> Result<PathBuf, String> {
+    let raw_name = info
+        .download_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .unwrap_or("update.bin");
+    let file_name = raw_name.to_string();
+    let tmp_file = tmp_dir.join(&file_name);
     emit("下载中", 0, info.size);
     // ①' 差量优先（C# `UpdateApplier.TryDeltaAsync` 同款）：从同一发布源取
     // `patch-<当前版本>-to-<新版本>.bin`，打到当前 exe 上；产物必须与整包
     // SHA256 完全一致才算数，任何失败都静默回落整包下载（用户无感）。
     // 差量只加速，不承担正确性。
-    let new_exe = match try_delta(&info, &data_dir, &tmp_dir, &emit) {
+    let new_exe = match try_delta(info, current, data_dir, tmp_dir, emit) {
         Some(delta_exe) => {
-            append_update_log(&data_dir, "已用差量补丁生成新版本（本次未下载整包）");
+            append_update_log(data_dir, "已用差量补丁生成新版本（本次未下载整包）");
             delta_exe
         }
         None => {
@@ -796,31 +830,28 @@ fn apply_update_inner(host: &BotHost, app: &AppHandle) -> Result<String, String>
                 |downloaded, total| emit("下载中", downloaded, total.or(info.size)),
             );
             if let Err(e) = download_result {
-                let _ = fs::remove_dir_all(&tmp_dir);
-                append_update_log(&data_dir, &format!("下载失败：{e}"));
+                append_update_log(data_dir, &format!("下载失败：{e}"));
                 return Err(e);
             }
             // 大小校验（清单给了 size 才验）。
             if let Some(expected_size) = info.size {
                 let actual = fs::metadata(&tmp_file).map(|m| m.len()).unwrap_or(u64::MAX);
                 if actual != expected_size {
-                    let _ = fs::remove_dir_all(&tmp_dir);
                     let msg = format!(
                         "下载文件大小不符（期望 {expected_size} 字节，实际 {actual} 字节）"
                     );
-                    append_update_log(&data_dir, &msg);
+                    append_update_log(data_dir, &msg);
                     return Err(msg);
                 }
             }
             emit("校验中", 0, info.size);
             let actual_sha256 = sha256_file(&tmp_file)?;
-            if !actual_sha256.eq_ignore_ascii_case(&expected_sha256) {
-                let _ = fs::remove_dir_all(&tmp_dir);
+            if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
                 let msg = "SHA256 校验失败：下载文件与清单不一致，拒绝安装".to_string();
-                append_update_log(&data_dir, &msg);
+                append_update_log(data_dir, &msg);
                 return Err(msg);
             }
-            append_update_log(&data_dir, "下载 + SHA256 校验通过");
+            append_update_log(data_dir, "下载 + SHA256 校验通过");
             // .exe 直接换；.zip 解包后取 exe；其它后缀拒绝。
             let lower = file_name.to_lowercase();
             if lower.ends_with(".zip") {
@@ -830,41 +861,34 @@ fn apply_update_inner(host: &BotHost, app: &AppHandle) -> Result<String, String>
             } else if lower.ends_with(".exe") {
                 tmp_file.clone()
             } else {
-                let _ = fs::remove_dir_all(&tmp_dir);
                 return Err(format!(
                     "不支持的更新文件格式：{file_name}（只支持 .exe 与 .zip）"
                 ));
             }
         }
     };
-    emit("安装中", 0, info.size);
-    let old = swap_exe(&new_exe)?;
+    Ok(new_exe)
+}
+
+fn install_and_launch_update(
+    new_exe: &Path,
+    current: &Path,
+    data_dir: &Path,
+    launch: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let old = swap_exe_at(new_exe, current)?;
     append_update_log(
-        &data_dir,
+        data_dir,
         &format!("已换 exe（旧版备份 {}），启动新实例", old.display()),
     );
-    let _ = fs::remove_dir_all(&tmp_dir);
-    // 新实例带 --updated 启动（10 秒后删 .old 备份，见 main.rs）；
-    // 当前进程退出。子进程不继承控制台窗口。
-    let current = std::env::current_exe().map_err(|e| format!("取当前程序路径失败：{e}"))?;
-    let mut cmd = Command::new(&current);
-    cmd.arg("--updated");
-    v2_core::hide_console_window(&mut cmd);
-    if let Err(e) = cmd.spawn() {
-        let message = match fs::rename(&old, &current) {
-            Ok(()) => format!("启动新版本失败，已恢复旧版：{e}"),
-            Err(rollback) => format!(
-                "启动新版本失败（{e}），恢复旧版失败（{rollback}）。旧版备份在 {}",
-                old.display()
-            ),
-        };
-        append_update_log(&data_dir, &message);
-        return Err(message);
-    }
-    emit("重启中", 0, info.size);
-    append_update_log(&data_dir, "新实例已启动，当前进程退出");
-    host.shutdown();
-    std::process::exit(0)
+    // 在同一路径替换后，启动失败时把旧版恢复到原始 .exe 路径。
+    launch(current).map_err(|e| match fs::rename(&old, current) {
+        Ok(()) => format!("启动新版本失败，已恢复旧版：{e}"),
+        Err(rollback) => format!(
+            "启动新版本失败（{e}），恢复旧版失败（{rollback}）。旧版备份在 {}",
+            old.display()
+        ),
+    })
 }
 
 #[cfg(test)]
@@ -876,6 +900,269 @@ mod tests {
             .join(format!("v2-upd-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    // Each expected request is served by a fresh local HTTP connection. Bound the
+    // test server's wait so a missing fallback cannot hang a failing test.
+    fn serve(
+        responses: Vec<(&'static str, &'static str, Vec<u8>)>,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let task = std::thread::spawn(move || {
+            for (path, status, body) in responses {
+                let until = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < until =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5))
+                        }
+                        Err(e) => panic!("waiting for {path}: {e}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line.split_whitespace().nth(1), Some(path));
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                stream.write_all(&body).unwrap();
+            }
+        });
+        (base, task)
+    }
+
+    #[test]
+    fn unavailable_r2_falls_back_to_manual_v2_release_without_auto_install() {
+        let releases = br#"[
+          {"tag_name":"v1.3.8","prerelease":false},
+          {"tag_name":"v2.0.0-alpha.19","prerelease":true,
+           "html_url":"https://github.com/example/project/releases/tag/v2.0.0-alpha.19"}
+        ]"#;
+        let (base, server) = serve(vec![
+            ("/v2/latest-pre.json", "503 Service Unavailable", vec![]),
+            (
+                "/repos/example/project/releases?per_page=20",
+                "200 OK",
+                releases.to_vec(),
+            ),
+        ]);
+        let info = check_update_sources(
+            "2.0.0-alpha.18".into(),
+            &base,
+            "example/project",
+            false,
+            (false, 0),
+            |url, _| {
+                let url = url.replacen("https://api.github.com", &base, 1);
+                crate::http_client::http_get(&url, 3)
+            },
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert!(info.available);
+        assert_eq!(info.latest_version, "2.0.0-alpha.19");
+        assert!(!info.can_install);
+        assert!(info.release_url.is_some());
+        assert!(info.download_url.is_empty());
+        assert!(!startup_update_result(info, true).auto_download_install);
+    }
+
+    #[test]
+    fn newer_r2_manifest_with_malformed_hash_never_arms_auto_install() {
+        let body = br#"{"version":"2.0.0-alpha.19","file":"v2/new.exe","sha256":"abcd"}"#;
+        let (base, server) = serve(vec![("/v2/latest-pre.json", "200 OK", body.to_vec())]);
+        let info = check_update_sources(
+            "2.0.0-alpha.18".into(),
+            &base,
+            "example/project",
+            false,
+            (false, 0),
+            |url, _| crate::http_client::http_get(url, 3),
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert!(info.available);
+        assert!(!info.can_install);
+        assert!(!startup_update_result(info, true).auto_download_install);
+    }
+
+    fn local_exe_update(base: &str, expected_size: u64, expected: String) -> UpdateInfo {
+        UpdateInfo {
+            available: true,
+            can_install: true,
+            release_url: None,
+            current_version: "2.0.0-alpha.18".into(),
+            latest_version: "2.0.0-alpha.19".into(),
+            notes: String::new(),
+            is_prerelease: true,
+            channel: "v2".into(),
+            source: "R2".into(),
+            download_url: format!("{base}/v2/new.exe"),
+            size: Some(expected_size),
+            expected_sha256: Some(expected),
+            accelerated: false,
+            accelerated_domains: 0,
+        }
+    }
+
+    #[test]
+    fn corrupt_r2_delta_falls_back_to_the_verified_whole_payload() {
+        let dir = tmpdir("delta-fallback");
+        let current = dir.join("old.exe");
+        let input = dir.join("fixture.bin");
+        let stage = dir.join("staging");
+        fs::create_dir_all(&stage).unwrap();
+        fs::write(&current, b"old").unwrap();
+        let payload = b"whole-payload";
+        fs::write(&input, payload).unwrap();
+        let hash = sha256_file(&input).unwrap();
+        let (base, server) = serve(vec![
+            (
+                "/v2/patches/patch-2.0.0-alpha.18-to-2.0.0-alpha.19.bin",
+                "200 OK",
+                b"bad patch".to_vec(),
+            ),
+            ("/v2/new.exe", "200 OK", payload.to_vec()),
+        ]);
+        let info = local_exe_update(&base, payload.len() as u64, hash.clone());
+        let staged =
+            prepare_verified_update(&info, &current, &dir, &stage, &hash, &|_, _, _| {}).unwrap();
+        server.join().unwrap();
+        assert_eq!(fs::read(&staged).unwrap(), payload);
+        assert_eq!(fs::read(&current).unwrap(), b"old");
+        assert_eq!(
+            fs::read_dir(&stage).unwrap().count(),
+            1,
+            "bad patch is removed"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn valid_r2_delta_uses_the_published_path_and_skips_whole_download() {
+        use sha2::{Digest, Sha256};
+
+        let dir = tmpdir("canonical-delta");
+        let current = dir.join("old.exe");
+        let stage = dir.join("staging");
+        fs::create_dir_all(&stage).unwrap();
+        fs::write(&current, b"old").unwrap();
+        let payload = b"new payload";
+        let digest = Sha256::digest(payload);
+        let hash: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        // One INSERT op with the independently verified digest as its trailer.
+        let mut patch = b"EBDP1\0".to_vec();
+        patch.extend_from_slice(&(payload.len() as i64).to_le_bytes());
+        patch.extend_from_slice(&1_i32.to_le_bytes());
+        patch.push(2);
+        patch.extend_from_slice(&(payload.len() as i32).to_le_bytes());
+        patch.extend_from_slice(payload);
+        patch.extend_from_slice(&digest);
+        let (base, server) = serve(vec![(
+            "/v2/patches/patch-2.0.0-alpha.18-to-2.0.0-alpha.19.bin",
+            "200 OK",
+            patch,
+        )]);
+        let info = local_exe_update(&base, payload.len() as u64, hash.clone());
+        let staged =
+            prepare_verified_update(&info, &current, &dir, &stage, &hash, &|_, _, _| {}).unwrap();
+        server.join().unwrap();
+        assert_eq!(staged, stage.join("delta_new.exe"));
+        assert_eq!(fs::read(staged).unwrap(), payload);
+        assert_eq!(fs::read(&current).unwrap(), b"old");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mismatched_whole_payload_does_not_touch_current_executable() {
+        let dir = tmpdir("bad-package");
+        let current = dir.join("old.exe");
+        let stage = dir.join("staging");
+        fs::create_dir_all(&stage).unwrap();
+        fs::write(&current, b"old").unwrap();
+        let (base, server) = serve(vec![
+            (
+                "/v2/patches/patch-2.0.0-alpha.18-to-2.0.0-alpha.19.bin",
+                "404 Not Found",
+                vec![],
+            ),
+            (
+                "/v2/patch-2.0.0-alpha.18-to-2.0.0-alpha.19.bin",
+                "404 Not Found",
+                vec![],
+            ),
+            ("/v2/new.exe", "200 OK", b"same size".to_vec()),
+        ]);
+        let hash = "a".repeat(64);
+        let info = local_exe_update(&base, 9, hash.clone());
+        let failure = prepare_verified_update(&info, &current, &dir, &stage, &hash, &|_, _, _| {})
+            .unwrap_err();
+        server.join().unwrap();
+        assert!(failure.contains("SHA256 校验失败"));
+        assert_eq!(fs::read(&current).unwrap(), b"old");
+        assert!(!current.with_extension("old").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn failed_launch_restores_a_launchable_previous_executable() {
+        let dir = tmpdir("launch-rollback");
+        let current = dir.join("current.exe");
+        let new_exe = dir.join("new.exe");
+        // Not a runnable format: force the actual OS spawn failure without
+        // launching a real eFootball process or replacing the test executable.
+        fs::write(&new_exe, b"not an executable format").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(&current, b"#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&current, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&new_exe, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join("System32")
+                .join("cmd.exe");
+            fs::copy(cmd, &current).unwrap();
+        }
+        let before = sha256_file(&current).unwrap();
+        let result = install_and_launch_update(&new_exe, &current, &dir, |installed| {
+            Command::new(installed).spawn().map(|_| ())
+        });
+        assert!(result.unwrap_err().contains("已恢复旧版"));
+        assert_eq!(sha256_file(&current).unwrap(), before);
+        assert!(!current.with_extension("old").exists());
+        let mut cmd = Command::new(&current);
+        #[cfg(windows)]
+        cmd.args(["/D", "/C", "exit", "0"]);
+        assert!(cmd.status().unwrap().success());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

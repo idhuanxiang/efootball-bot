@@ -896,6 +896,7 @@ version = "2.0.0"
 dependencies = [
  "chrono",
  "png 0.17.16",
+ "regex",
  "serde",
  "serde_json",
  "sha2",

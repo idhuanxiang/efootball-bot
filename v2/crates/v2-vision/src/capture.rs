@@ -13,13 +13,13 @@
 use std::ffi::c_void;
 use std::io;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
 
 use vision_svc::capture::GrabResult;
 use vision_svc::capture_wgc::WgcCapturer as SvcWgc;
 
 use crate::backend_memory::{self, CaptureBackendKind};
+use crate::capture_worker::CaptureWorker;
 use crate::{Capturer, Frame};
 
 fn to_frame(f: GrabResult) -> Frame {
@@ -137,6 +137,8 @@ struct BitmapInfo {
 
 #[link(name = "user32")]
 extern "system" {
+    fn IsWindow(hwnd: Hwnd) -> i32;
+    fn IsHungAppWindow(hwnd: Hwnd) -> i32;
     fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
     fn PrintWindow(hwnd: Hwnd, hdc_blt: Hdc, flags: u32) -> i32;
     fn GetDC(hwnd: Hwnd) -> Hdc;
@@ -218,6 +220,9 @@ impl GdiCapturer {
                 io::ErrorKind::InvalidInput,
                 "GDI 捕获需要窗口句柄（hwnd=0 无窗口可抓）",
             ));
+        }
+        if let Some(err) = game_window_error(hwnd) {
+            return Err(err);
         }
         let hdc_mem = unsafe {
             let screen = GetDC(0);
@@ -471,60 +476,58 @@ impl Capturer for GdiCapturer {
     }
 }
 
-/// PrintWindow is synchronous. Keep the window DC and all calls on a capture
-/// thread so the decision loop can time out while the game is unresponsive.
-struct GdiWorker {
-    requests: SyncSender<(u32, Vec<u8>)>,
-    frames: Receiver<io::Result<Option<Frame>>>,
-    pending: bool,
-    recycle_buf: Vec<u8>,
+// IsHungAppWindow is a non-blocking Windows heuristic. Test whether the
+// handle still names a window first; a missing window is not a GPU failure.
+fn game_window_error(hwnd: isize) -> Option<io::Error> {
+    if hwnd == 0 {
+        return None; // DXGI explicitly supports full desktop capture.
+    }
+    window_status_error(
+        unsafe { IsWindow(hwnd) } != 0,
+        || unsafe { IsHungAppWindow(hwnd) } != 0,
+    )
 }
+
+fn window_status_error(is_window: bool, is_hung: impl FnOnce() -> bool) -> Option<io::Error> {
+    if !is_window {
+        Some(io::Error::new(io::ErrorKind::NotFound, "游戏窗口未绑定或句柄已失效"))
+    } else if is_hung() {
+        Some(io::Error::new(io::ErrorKind::TimedOut, "Windows 检测到游戏窗口无响应"))
+    } else {
+        None
+    }
+}
+
+/// PrintWindow is synchronous. Keep its DC and native calls on one capture
+/// thread so a blocked game window cannot also block the decision loop.
+struct GdiWorker {
+    hwnd: isize,
+    inner: CaptureWorker,
+}
+
+const GDI_STARTUP_TIMEOUT: Duration = Duration::from_millis(1500);
 
 impl GdiWorker {
     fn open(hwnd: isize, data_dir: PathBuf) -> io::Result<Self> {
-        let (ready, opened) = mpsc::sync_channel(1);
-        let (requests, work) = mpsc::sync_channel::<(u32, Vec<u8>)>(1);
-        let (output, frames) = mpsc::sync_channel(1);
-        std::thread::Builder::new().name("v2-gdi-capture".into()).spawn(move || {
-            let mut capturer = match GdiCapturer::with_data_dir(hwnd, Some(data_dir)) {
-                Ok(capturer) => capturer,
-                Err(err) => {
-                    let _ = ready.send(Err(err));
-                    return;
-                }
-            };
-            if ready.send(Ok(())).is_err() {
-                return;
-            }
-            while let Ok((timeout_ms, buffer)) = work.recv() {
-                capturer.recycle(buffer);
-                if output.send(capturer.next_frame(timeout_ms)).is_err() {
-                    break;
-                }
-            }
-        })?;
-        opened.recv_timeout(Duration::from_millis(1500)).map_err(|err| match err {
-            RecvTimeoutError::Timeout => io::Error::new(io::ErrorKind::TimedOut, "GDI 首帧等待超时"),
-            RecvTimeoutError::Disconnected => io::Error::other("GDI 抓帧线程已退出"),
-        })??;
-        Ok(Self { requests, frames, pending: false, recycle_buf: Vec::new() })
+        let inner = CaptureWorker::open(GDI_STARTUP_TIMEOUT, move || {
+            let capturer = GdiCapturer::with_data_dir(hwnd, Some(data_dir))?;
+            Ok(Box::new(capturer))
+        })
+        .map_err(|capture_error| game_window_error(hwnd).unwrap_or(capture_error))?;
+        Ok(Self { hwnd, inner })
     }
 }
 
 impl Capturer for GdiWorker {
     fn next_frame(&mut self, timeout_ms: u32) -> io::Result<Option<Frame>> {
-        if !self.pending {
-            self.requests.try_send((timeout_ms, std::mem::take(&mut self.recycle_buf)))
-                .map_err(|_| io::Error::other("GDI 抓帧线程无法接收请求"))?;
-            self.pending = true;
-        }
-        match self.frames.recv_timeout(Duration::from_millis(u64::from(timeout_ms))) {
-            Ok(frame) => {
-                self.pending = false;
-                frame
+        match self.inner.next_frame(timeout_ms) {
+            Ok(None) if self.inner.pending_for(GDI_STARTUP_TIMEOUT) => {
+                // Ordinary short timeouts are still idle frames. Only escalate
+                // a confirmed invalid / unresponsive window, not a slow GPU.
+                game_window_error(self.hwnd).map_or(Ok(None), Err)
             }
-            Err(RecvTimeoutError::Timeout) => Ok(None),
-            Err(RecvTimeoutError::Disconnected) => Err(io::Error::other("GDI 抓帧线程已退出")),
+            Err(err) => Err(game_window_error(self.hwnd).unwrap_or(err)),
+            result => result,
         }
     }
 
@@ -533,7 +536,7 @@ impl Capturer for GdiWorker {
     }
 
     fn recycle(&mut self, buffer: Vec<u8>) {
-        self.recycle_buf = buffer;
+        self.inner.recycle(buffer);
     }
 }
 
@@ -616,6 +619,9 @@ pub fn create_capturer_with_data_dir(
     hwnd: isize,
     data_dir: PathBuf,
 ) -> io::Result<Box<dyn Capturer>> {
+    if let Some(err) = game_window_error(hwnd) {
+        return Err(err);
+    }
     match backend {
         "wgc" => Ok(Box::new(WgcCapturer::new(hwnd)?)),
         "dxgi" => Ok(Box::new(DxgiCapturer::new(hwnd)?)),
@@ -679,19 +685,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gdi_poll_times_out_without_queuing_another_capture() {
-        let (requests, work) = mpsc::sync_channel(1);
-        let (output, frames) = mpsc::sync_channel(1);
-        let mut capturer = GdiWorker { requests, frames, pending: false, recycle_buf: Vec::new() };
-        assert!(capturer.next_frame(1).unwrap().is_none());
-        assert!(work.try_recv().is_ok());
-        assert!(capturer.next_frame(1).unwrap().is_none());
-        assert!(matches!(work.try_recv(), Err(mpsc::TryRecvError::Empty)));
-        output.send(Ok(None)).unwrap();
-        assert!(capturer.next_frame(50).unwrap().is_none());
-        assert!(!capturer.pending);
-        assert!(capturer.next_frame(1).unwrap().is_none());
-        assert!(work.try_recv().is_ok());
+    fn window_errors_distinguish_missing_hung_and_capture_failure() {
+        let missing = window_status_error(false, || panic!("invalid handle cannot be hung")).unwrap();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        assert!(missing.to_string().contains("游戏窗口"));
+        let hung = window_status_error(true, || true).unwrap();
+        assert_eq!(hung.kind(), io::ErrorKind::TimedOut);
+        assert!(hung.to_string().contains("无响应"));
+        let capture_failure = window_status_error(true, || false)
+            .unwrap_or_else(|| io::Error::other("PrintWindow 与 BitBlt 均失败"));
+        assert_eq!(capture_failure.kind(), io::ErrorKind::Other);
+        assert!(capture_failure.to_string().contains("PrintWindow"));
+    }
+
+    #[test]
+    fn actual_windows_factory_never_reports_ready_on_invalid_window() {
+        // A nonzero bogus HWND must be rejected before backend probing. No
+        // desktop session or GPU is needed to exercise this Windows API path.
+        let dir = std::env::temp_dir();
+        for backend in ["gdi", "wgc", "dxgi", "auto"] {
+            let failed = create_capturer_with_data_dir(backend, -1, dir.clone())
+                .err()
+                .expect("invalid HWND cannot report capture readiness");
+            assert_eq!(failed.kind(), io::ErrorKind::NotFound);
+            assert!(failed.to_string().contains("句柄已失效"));
+        }
+        let no_window = create_capturer_with_data_dir("gdi", 0, dir)
+            .err()
+            .expect("GDI cannot capture without a target");
+        assert_eq!(no_window.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]

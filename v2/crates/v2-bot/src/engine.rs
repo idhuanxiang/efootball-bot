@@ -115,6 +115,16 @@ impl From<io::Error> for EngineError {
     }
 }
 
+/// Keep native capture and inference outside any held gamepad input.
+fn capture_with_released_input(
+    capturer: &mut dyn Capturer,
+    pad: &mut dyn PadSink,
+) -> io::Result<Option<Frame>> {
+    pad.publish(&PadState::neutral());
+    pad.heartbeat(now_ms());
+    capturer.next_frame(CAPTURE_TIMEOUT_MS)
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2294,12 +2304,9 @@ impl BotEngine {
         pad: &mut dyn PadSink,
     ) -> Result<BotAction, EngineError> {
         let t_cap = Instant::now();
-        let frame = capturer.next_frame(CAPTURE_TIMEOUT_MS)?;
+        let frame = capture_with_released_input(capturer, pad)?;
         let cap_ms = t_cap.elapsed().as_millis();
         let Some(frame) = frame else {
-            // 无新帧：只发中性状态 + 心跳，不按键（B12：无残留半按）。
-            pad.publish(&PadState::neutral());
-            pad.heartbeat(now_ms());
             return Ok(BotAction::Nothing);
         };
         // P1-5：停机信号已置位时跳过本拍的感知与执行——OCR 约 771ms
@@ -2431,6 +2438,30 @@ mod tests {
         }
 
         fn panic_release(&mut self) {}
+    }
+
+    #[test]
+    fn releases_previous_input_before_native_capture_can_stall() {
+        use std::cell::Cell;
+        struct ProbePad<'a>(&'a Cell<PadState>);
+        impl PadSink for ProbePad<'_> {
+            fn publish(&mut self, state: &PadState) { self.0.set(*state); }
+            fn heartbeat(&mut self, _: u64) {}
+            fn panic_release(&mut self) {}
+        }
+        struct StalledCapture<'a>(&'a Cell<PadState>);
+        impl Capturer for StalledCapture<'_> {
+            fn next_frame(&mut self, _: u32) -> io::Result<Option<Frame>> {
+                assert_eq!(self.0.get(), PadState::neutral());
+                Err(io::Error::new(io::ErrorKind::TimedOut, "simulated capture stall"))
+            }
+            fn backend_name(&self) -> &'static str { "fixture" }
+            fn recycle(&mut self, _: Vec<u8>) {}
+        }
+        let state = Cell::new(BotEngine::action_to_pad_state(BotAction::Confirm));
+        let result = capture_with_released_input(&mut StalledCapture(&state), &mut ProbePad(&state));
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::TimedOut));
+        assert_eq!(state.get(), PadState::neutral());
     }
 
     fn test_engine() -> BotEngine {

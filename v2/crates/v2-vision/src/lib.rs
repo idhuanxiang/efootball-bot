@@ -51,6 +51,8 @@ mod simd_paddle;
 /// 纯文件 IO，与平台无关，故不在 `#[cfg(windows)]` 之内。
 pub mod backend_memory;
 pub use backend_memory::{BackendMemoryEntry, CaptureBackendKind};
+#[cfg(any(windows, test))]
+mod capture_worker;
 #[cfg(windows)]
 pub mod capture;
 #[cfg(windows)]

@@ -66,6 +66,9 @@ jobs:
       - name: Check SimdPaddle OCR on a real C fixture
         run: cargo test --manifest-path v2/Cargo.toml -p v2-vision --lib simd_paddle::tests
 
+      - name: Verify capture recovery and window diagnosis
+        run: cargo test --manifest-path v2/Cargo.toml -p v2-vision --lib capture
+
       - name: Check Rust workspace
         run: cargo check --manifest-path v2/Cargo.toml --workspace
 

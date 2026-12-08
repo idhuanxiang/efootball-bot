@@ -20,7 +20,7 @@
 //! G28/G29 已在本波落地：`fastgithub_*`（`fastgithub.rs`）、LAN 监控服务
 //!（`lan_server.rs`，`lan_start/lan_stop/lan_status` 在 `bot_host.rs`）；
 //! G25 手动采样已接线（`manual_sample_start/stop` 调宿主方法）；
-//! G30 预览帧已接线（`manual_stop_report`/`generate_diag_report` 从帧环取图）。
+//! 手动停止反馈包可附预览帧；普通诊断报告不默认收集截图。
 
 #[cfg(target_os = "windows")]
 use std::collections::VecDeque;
@@ -34,6 +34,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use v2_core::AppConfig;
 
+mod diagnostics;
 pub mod updates;
 
 use updates::{update_base, update_repo};
@@ -2546,6 +2547,7 @@ fn manual_stop_report_inner(host: &BotHost, note: Option<String>) -> Result<Manu
     let shot = host.preview_frame().ok();
     host.stop();
     let dir = report_dir(host, "manual-stop")?;
+    let redactor = diagnostics::Redactor::new(&host.config_json());
     let mut files: Vec<PathBuf> = Vec::new();
     let mut shot_path = String::new();
     if let Some(frame) = shot {
@@ -2563,10 +2565,10 @@ fn manual_stop_report_inner(host: &BotHost, note: Option<String>) -> Result<Manu
         .collect::<Vec<_>>()
         .join("\n");
     let log_path = dir.join("runtime-log.txt");
-    write_text(&log_path, &log_text)?;
+    write_text(&log_path, &redactor.text(&log_text))?;
     files.push(log_path);
     let note_path = dir.join("note.txt");
-    write_text(&note_path, note.as_deref().unwrap_or("（无备注）"))?;
+    write_text(&note_path, &redactor.text(note.as_deref().unwrap_or("（无备注）")))?;
     files.push(note_path);
     let env_path = dir.join("env.txt");
     write_text(&env_path, &env_info())?;
@@ -2587,8 +2589,7 @@ fn manual_stop_report_inner(host: &BotHost, note: Option<String>) -> Result<Manu
 }
 
 /// 生成诊断包（`generate_diag_report`）：日志 + 环境 + 崩溃记录 zip。
-/// 配置里的 Webhook URL 会打码（不把带 token 的 URL 写进诊断包）。
-/// G30：有最新帧时附 `screenshot.png`。
+/// 配置、日志、备注统一脱敏，普通诊断包不包含截图和原始内存转储。
 #[tauri::command(rename_all = "snake_case")]
 pub async fn generate_diag_report(app: AppHandle, note: Option<String>) -> Result<DiagReport, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -2617,13 +2618,8 @@ fn write_diag_report(
     zip_path: &Path,
 ) -> Result<DiagReport, String> {
     let mut files: Vec<PathBuf> = Vec::new();
-    if let Ok(frame) = host.preview_frame() {
-        let bytes = base64_decode(&frame.png_base64);
-        let path = dir.join("screenshot.png");
-        if !bytes.is_empty() && fs::write(&path, &bytes).is_ok() {
-            files.push(path);
-        }
-    }
+    let config = host.config_json();
+    let redactor = diagnostics::Redactor::new(&config);
     let logs = host.logs(500);
     let log_text = logs
         .iter()
@@ -2631,65 +2627,24 @@ fn write_diag_report(
         .collect::<Vec<_>>()
         .join("\n");
     let log_path = dir.join("runtime-log.txt");
-    write_text(&log_path, &log_text)?;
+    write_text(&log_path, &redactor.text(&log_text))?;
     files.push(log_path);
     let env_path = dir.join("env.txt");
     let mut env = env_info();
     if let Some(n) = note.as_deref() {
         env.push_str(&format!("备注: {n}\n"));
     }
-    write_text(&env_path, &env)?;
+    env.push_str(&diagnostics::windows_summary());
+    write_text(&env_path, &redactor.text(&env))?;
     files.push(env_path);
-    // 配置（Webhook URL 打码）。
-    let mut cfg_json = host.config_json();
-    if let Some(notify) = cfg_json.get_mut("Notify") {
-        if let Some(url) = notify.get_mut("WebhookUrl") {
-            if url.as_str().is_some_and(|u| !u.is_empty()) {
-                *url = serde_json::Value::String("[已隐藏]".to_string());
-            }
-        }
-    }
-    if let Some(token) = cfg_json.get_mut("Monitor").and_then(|monitor| monitor.get_mut("Token")) {
-        *token = serde_json::Value::String("[已隐藏]".to_string());
-    }
+
     let cfg_path = dir.join("config.json");
-    write_text(
-        &cfg_path,
-        &serde_json::to_string_pretty(&cfg_json).unwrap_or_default(),
-    )?;
+    let config = serde_json::to_string_pretty(&redactor.config(config))
+        .map_err(|err| format!("序列化诊断配置失败：{err}"))?;
+    write_text(&cfg_path, &config)?;
     files.push(cfg_path);
-    // data 下的现成文件：每日统计、目标表、日志目录里的文件。
-    let daily_stats = v2_core::config::daily_stats_path(host.data_dir());
-    if daily_stats.is_file() {
-        let dst = dir.join("daily-stats-v2.json");
-        if fs::copy(&daily_stats, &dst).is_ok() {
-            files.push(dst);
-        }
-    }
-    for rel in ["network/servers.json"] {
-        let src = host.data_dir().join(rel);
-        if src.is_file() {
-            let dst = dir.join(rel.replace('/', "_"));
-            if fs::copy(&src, &dst).is_ok() {
-                files.push(dst);
-            }
-        }
-    }
-    let logs_dir = host.logs_dir();
-    if let Ok(entries) = fs::read_dir(&logs_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file() {
-                let dst = dir.join(format!(
-                    "logs_{}",
-                    p.file_name().unwrap_or_default().to_string_lossy()
-                ));
-                if fs::copy(&p, &dst).is_ok() {
-                    files.push(dst);
-                }
-            }
-        }
-    }
+    // 只导出近期应用日志的有限尾部，不复制统计、服务器表、其他日志或转储。
+    files.extend(diagnostics::export_recent_logs(&host.logs_dir(), dir, &redactor));
     let count = zip_files(&files, zip_path)?;
     Ok(DiagReport {
         zip_path: zip_path.to_string_lossy().into_owned(),

@@ -947,3 +947,6 @@ fn weekly_handoff_switches_engine_to_league_and_league_finishes_match() {
     assert_eq!(engine.matches_done(), 1);
     assert!(!engine.is_stopped());
 }
+
+#[path = "replay/hub_navigation.rs"]
+mod hub_navigation_replay;
