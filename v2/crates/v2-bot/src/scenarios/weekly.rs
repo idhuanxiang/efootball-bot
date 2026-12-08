@@ -574,6 +574,9 @@ pub struct WeeklyScenario {
     hub_moves: u8,
     hub_focus_misses: u8,
     hub_homed: bool,
+    /// 目标尚未出现在屏上：扫磁贴行，直到看见标题与高亮，绝不盲按 A。
+    hub_scanning: bool,
+    hub_scan_steps: u8,
     /// 归位前 OCR 读到的活动物理格，只在同一轮大厅兜底中使用。
     hub_activity_slot_before_homing: Option<usize>,
     slot_index: i32,
@@ -646,6 +649,8 @@ impl WeeklyScenario {
             hub_moves: 0,
             hub_focus_misses: 0,
             hub_homed: false,
+            hub_scanning: false,
+            hub_scan_steps: 0,
             hub_activity_slot_before_homing: None,
             slot_index: 0,
             done_slots: HashSet::new(),
@@ -1065,7 +1070,21 @@ impl WeeklyScenario {
         self.hub_moves = 0;
         self.hub_focus_misses = 0;
         self.hub_homed = false;
+        self.hub_scanning = false;
+        self.hub_scan_steps = 0;
         self.hub_activity_slot_before_homing = None;
+    }
+
+    fn retry_hub_search(&mut self) -> BotAction {
+        self.hub_round += 1;
+        self.hub_step = 0;
+        self.reset_hub_position();
+        if self.hub_round > 2 {
+            self.hub_round = 0;
+            BotAction::Wait(30000)
+        } else {
+            BotAction::Back
+        }
     }
 
     /// Flow 阶段（菜单导航）。
@@ -1157,25 +1176,33 @@ impl WeeklyScenario {
             }
             MenuScreen::MatchHub => {
                 if self.hub_step > 3 {
-                    self.hub_round += 1;
-                    if self.hub_round > 2 {
-                        self.hub_step = 0;
-                        self.hub_round = 0;
-                        return Some(BotAction::Wait(30000));
-                    }
-                    self.hub_step = 0;
-                    self.reset_hub_position();
-                    return Some(BotAction::Back);
+                    return Some(self.retry_hub_search());
                 }
-                let visible_activity = if self.hub_step == 0 {
-                    crate::hub_tiles::visible_tile_slot(obs, "活动")
-                } else {
-                    None
-                };
+                let visible_activity = crate::hub_tiles::visible_tile_slot(obs, "活动");
                 if self.hub_step == 0 && self.streak == 0 {
                     // 等首帧的焦点动画稳定，但不丢掉已经读到的磁贴位置。
                     self.hub_activity_slot_before_homing = visible_activity;
                     return Some(BotAction::Wait(500));
+                }
+                let remembered = self.hub_activity_slot_before_homing.filter(|slot| {
+                    self.hub_step == 0 && crate::hub_tiles::title_at_slot(obs, *slot)
+                        .is_none_or(|title| title == "活动")
+                });
+                if visible_activity.is_none() && (self.hub_scanning || remembered.is_none()) {
+                    // 入大厅时目标可在当前视口右侧。先向右扫至边，再向左补扫；
+                    // 每格重新观察，不假定磁贴顺序，不排队 A。
+                    self.hub_scanning = true;
+                    self.hub_focus_misses = 0;
+                    if self.hub_scan_steps >= 12 {
+                        return Some(self.retry_hub_search());
+                    }
+                    let action = if self.hub_scan_steps < 6 {
+                        BotAction::DpadRight
+                    } else {
+                        BotAction::DpadLeft
+                    };
+                    self.hub_scan_steps += 1;
+                    return Some(action);
                 }
                 if let Some(plan) = crate::hub_tiles::plan_one_shot_move(
                     obs, obs.focused_hub_slot, "活动", "",
@@ -1192,12 +1219,16 @@ impl WeeklyScenario {
                         self.hub_activity_slot_before_homing = None;
                         return Some(if plan.delta < 0 { BotAction::DpadLeft } else { BotAction::DpadRight });
                     }
-                } else if self.hub_moves > 0 && self.hub_focus_misses < 2 {
+                } else if (self.hub_moves > 0 || self.hub_scanning) && self.hub_focus_misses < 2 {
                     // 滚动中的过渡帧可能看不到焦点，先让画面稳定。
                     self.hub_focus_misses += 1;
                     return Some(BotAction::Wait(350));
                 }
 
+                if self.hub_scanning {
+                    // 活动已出现但无法确认高亮，不能退回按固定格位的兜底。
+                    return Some(self.retry_hub_search());
+                }
                 if !self.hub_homed {
                     // C# 先识别活动格位再归左。这里保留 v2 的物理格定位，
                     // 避免仅按识别到的标题排序时把漏读的左卡跳过去。
@@ -1210,16 +1241,14 @@ impl WeeklyScenario {
 
                 // 归位后的新证据优先。如果只是漏读，可沿用归位前的格位；
                 // 如果该格已明确读成另一张磁贴，不再相信旧位置。
-                let target_slot = visible_activity.or_else(|| {
-                    self.hub_activity_slot_before_homing.filter(|slot| {
-                        self.hub_step == 0 && crate::hub_tiles::title_at_slot(obs, *slot)
-                            .is_none_or(|title| title == "活动")
-                    })
-                });
-                let slot = target_slot.unwrap_or(self.hub_step as usize);
-                if target_slot.is_some() {
-                    self.logs.push(format!("[周活动] 比赛页：活动定位第 {} 格，归位后向右 {} 格再确认", slot + 1, slot));
-                }
+                let Some(slot) = visible_activity.or(remembered) else {
+                    return Some(self.retry_hub_search());
+                };
+                self.logs.push(format!(
+                    "[周活动] 比赛页：活动定位第 {} 格，归位后向右 {} 格再确认",
+                    slot + 1,
+                    slot
+                ));
                 self.seq.push_n(BotAction::DpadRight, slot);
                 self.seq.push(BotAction::Confirm);
                 self.hub_step = slot as i32 + 1;
@@ -1820,6 +1849,13 @@ impl Scenario for WeeklyScenario {
             MenuScreen::Unknown
         };
         self.seq.reset_main_menu_on_exit(ml);
+        if self.hub_scanning && wk == WkScreen::None && ml == MenuScreen::Unknown {
+            if self.hub_focus_misses < 2 {
+                self.hub_focus_misses += 1;
+                return BotAction::Wait(350);
+            }
+            return self.retry_hub_search();
+        }
         if ml != MenuScreen::MatchHub {
             self.reset_hub_position();
         }
@@ -2212,6 +2248,52 @@ mod tests {
         assert_eq!(scenario.step(&right, &cfg), BotAction::DpadRight);
         assert_eq!(scenario.step(&right, &cfg), BotAction::Confirm);
         assert_eq!(scenario.hub_step, 3);
+    }
+
+    fn hub_with_activity_offscreen() -> Observation {
+        obs(vec![
+            w("比赛", 0.08, 0.08),
+            w("锦标赛", 0.10, 0.70),
+            w("友谊", 0.40, 0.70),
+        ])
+    }
+
+    #[test]
+    fn weekly_hub_scrolls_right_until_activity_is_visible_and_focused() {
+        let mut scenario = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let hidden = hub_with_activity_offscreen();
+        assert_eq!(scenario.step(&hidden, &cfg), BotAction::Wait(500));
+        assert_eq!(scenario.step(&hidden, &cfg), BotAction::DpadRight);
+        let moving = obs(vec![w("比赛", 0.08, 0.08)]);
+        assert_eq!(classify_menu(&moving), MenuScreen::Unknown);
+        assert_eq!(scenario.step(&moving, &cfg), BotAction::Wait(350));
+        assert_eq!(scenario.step(&hidden, &cfg), BotAction::DpadRight);
+        let mut visible = obs(vec![
+            w("比赛", 0.08, 0.08),
+            w("锦标赛", 0.10, 0.70),
+            w("活动", 0.40, 0.70),
+        ]);
+        assert_eq!(scenario.step(&visible, &cfg), BotAction::Wait(350));
+        visible.focused_hub_slot = Some(0);
+        assert_eq!(scenario.step(&visible, &cfg), BotAction::DpadRight);
+        visible.focused_hub_slot = Some(1);
+        assert_eq!(scenario.step(&visible, &cfg), BotAction::Confirm);
+    }
+
+    #[test]
+    fn weekly_hub_search_exhaustion_never_confirms_an_unseen_tile() {
+        let mut scenario = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let hidden = hub_with_activity_offscreen();
+        assert_eq!(scenario.step(&hidden, &cfg), BotAction::Wait(500));
+        for _ in 0..6 {
+            assert_eq!(scenario.step(&hidden, &cfg), BotAction::DpadRight);
+        }
+        for _ in 0..6 {
+            assert_eq!(scenario.step(&hidden, &cfg), BotAction::DpadLeft);
+        }
+        assert_eq!(scenario.step(&hidden, &cfg), BotAction::Back);
     }
 
     #[test]
