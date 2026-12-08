@@ -9,7 +9,7 @@ use std::io;
 
 use windows::core::Interface;
 use windows::Win32::Foundation::{HMODULE, HWND, POINT, RECT};
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
     D3D11_BOX, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
@@ -20,20 +20,52 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+    CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
 };
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 
 /// 一帧 BGRA（紧密排列，stride = w*4）。
 pub struct GrabResult {
+    /// 合成画面的单调时间戳，缺失时由调用方标记采集请求时间。
+    pub captured_at: Option<std::time::Instant>,
     pub w: u32,
     pub h: u32,
     pub stride: u32,
     pub bgra: Vec<u8>,
     /// 诊断信息（Map 指针/行距/样本非零数），--selftest 会打印
     pub dbg: String,
+}
+
+pub(crate) fn qpc_frequency() -> io::Result<i64> {
+    let mut frequency = 0;
+    unsafe { windows::Win32::System::Performance::QueryPerformanceFrequency(&mut frequency) }
+        .map_err(|err| io::Error::other(format!("读取捕获计时器频率失败: {err}")))?;
+    if frequency <= 0 {
+        return Err(io::Error::other("捕获计时器频率无效"));
+    }
+    Ok(frequency)
+}
+
+pub(crate) fn qpc_instant(timestamp: i64, frequency: i64) -> Option<std::time::Instant> {
+    if timestamp <= 0 {
+        return None;
+    }
+    let now = std::time::Instant::now();
+    let mut ticks = 0;
+    unsafe { windows::Win32::System::Performance::QueryPerformanceCounter(&mut ticks) }.ok()?;
+    let observed = i128::from(ticks) * 1_000_000_000 / i128::from(frequency_from_system()?);
+    let recorded = i128::from(timestamp) * 1_000_000_000 / i128::from(frequency);
+    let age = u64::try_from((observed - recorded).max(0)).ok()?;
+    now.checked_sub(std::time::Duration::from_nanos(age))
+}
+
+fn frequency_from_system() -> Option<i64> {
+    static FREQUENCY: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let frequency = *FREQUENCY.get_or_init(|| qpc_frequency().unwrap_or_default());
+    (frequency > 0).then_some(frequency)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -45,6 +77,8 @@ pub(crate) struct Crop {
 }
 
 pub struct DxgiCapturer {
+    qpc_frequency: i64,
+    last_present_at: Option<std::time::Instant>,
     hwnd: isize,
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
@@ -54,6 +88,28 @@ pub struct DxgiCapturer {
     crop: Option<Crop>,
     buf: Vec<u8>,
     pub last_format: DXGI_FORMAT,
+    _apartment: CaptureApartment,
+}
+
+// Keep COM initialized for the lifetime of the D3D device on the capture thread.
+struct CaptureApartment(bool);
+
+impl CaptureApartment {
+    fn enter() -> io::Result<Self> {
+        match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
+            Ok(()) => Ok(Self(true)),
+            Err(err) if err.code() == windows::Win32::Foundation::RPC_E_CHANGED_MODE => Ok(Self(false)),
+            Err(err) => Err(io::Error::other(format!("初始化 DXGI 抓帧线程失败: {err}"))),
+        }
+    }
+}
+
+impl Drop for CaptureApartment {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { RoUninitialize() };
+        }
+    }
 }
 
 pub(crate) fn client_rect_of(hwnd: HWND) -> io::Result<Crop> {
@@ -150,6 +206,7 @@ pub fn list_outputs() -> io::Result<Vec<String>> {
 impl DxgiCapturer {
     /// hwnd = 0 表示整块主屏。
     pub fn new(hwnd: isize) -> io::Result<DxgiCapturer> {
+        let apartment = CaptureApartment::enter()?;
         let crop = if hwnd != 0 {
             Some(client_rect_of(HWND(hwnd as *mut _))?)
         } else {
@@ -200,28 +257,26 @@ impl DxgiCapturer {
                 io::Error::other("找不到包含目标窗口的 DXGI 输出（窗口是否在另一块屏/已最小化？）")
             })?;
 
-            let levels = [
-                windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0,
-                windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_10_1,
-                windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_10_0,
-            ];
+            let adapter: IDXGIAdapter = chosen_adapter
+                .cast()
+                .map_err(|e| io::Error::other(format!("读取 DXGI 适配器接口失败: {e}")))?;
             let mut device: Option<ID3D11Device> = None;
-            let mut ctx: Option<ID3D11DeviceContext> = None;
-            let mut level = D3D_FEATURE_LEVEL::default();
             D3D11CreateDevice(
-                &chosen_adapter,
+                &adapter,
                 D3D_DRIVER_TYPE_UNKNOWN,
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&levels),
+                None,
                 D3D11_SDK_VERSION,
-                Some(&mut device as *mut _),
-                Some(&mut level),
-                Some(&mut ctx as *mut _),
+                Some(&mut device),
+                None,
+                None,
             )
             .map_err(|e| io::Error::other(format!("D3D11CreateDevice 失败: {e}")))?;
             let device = device.ok_or_else(|| io::Error::other("D3D11CreateDevice 未返回设备"))?;
-            let ctx = ctx.ok_or_else(|| io::Error::other("D3D11CreateDevice 未返回上下文"))?;
+            let ctx = device
+                .GetImmediateContext()
+                .map_err(|e| io::Error::other(format!("读取 D3D11 设备上下文失败: {e}")))?;
 
             let dupl = output1.DuplicateOutput(&device).map_err(|e| {
                 io::Error::other(format!("DuplicateOutput 失败（可能已被其它捕获占用）: {e}"))
@@ -237,6 +292,9 @@ impl DxgiCapturer {
                 crop,
                 buf: Vec::new(),
                 last_format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                qpc_frequency: qpc_frequency()?,
+                last_present_at: None,
+                _apartment: apartment,
             })
         }
     }
@@ -269,6 +327,10 @@ impl DxgiCapturer {
                 return Err(io::Error::other(format!("AcquireNextFrame 失败: {e}")));
             }
 
+            // LastPresentTime 为 0 代表只有鼠标变化，不能把上一帧桌面当成新画面。
+            if info.LastPresentTime != 0 {
+                self.last_present_at = qpc_instant(info.LastPresentTime, self.qpc_frequency);
+            }
             let result = self.copy_from_resource(resource);
             let _ = self.dupl.ReleaseFrame();
             result
@@ -410,6 +472,7 @@ impl DxgiCapturer {
 
         self.ctx.Unmap(staging, 0);
         Ok(Some(GrabResult {
+            captured_at: self.last_present_at,
             w: cw,
             h: ch,
             stride,

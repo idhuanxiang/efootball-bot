@@ -20,6 +20,7 @@ use vision_svc::capture_wgc::WgcCapturer as SvcWgc;
 
 use crate::backend_memory::{self, CaptureBackendKind};
 use crate::capture_worker::CaptureWorker;
+use crate::latest_capture::LatestCapture;
 use crate::{Capturer, Frame};
 
 fn to_frame(f: GrabResult) -> Frame {
@@ -34,14 +35,20 @@ fn to_frame(f: GrabResult) -> Frame {
 
 /// DXGI Desktop Duplication 捕获（整屏或窗口客户区裁剪）。
 pub struct DxgiCapturer {
-    inner: vision_svc::capture::DxgiCapturer,
+    inner: LatestCapture,
 }
 
 impl DxgiCapturer {
     /// `hwnd = 0` 表示整块主屏，否则抓该窗口的客户区。
     pub fn new(hwnd: isize) -> io::Result<Self> {
         Ok(Self {
-            inner: vision_svc::capture::DxgiCapturer::new(hwnd)?,
+            inner: LatestCapture::open("dxgi", move || {
+                let mut capture = vision_svc::capture::DxgiCapturer::new(hwnd)?;
+                Ok(move |timeout, buffer| {
+                    capture.recycle(buffer);
+                    capture.next_frame(timeout)
+                })
+            })?,
         })
     }
 }
@@ -49,6 +56,10 @@ impl DxgiCapturer {
 impl Capturer for DxgiCapturer {
     fn next_frame(&mut self, timeout_ms: u32) -> io::Result<Option<Frame>> {
         Ok(self.inner.next_frame(timeout_ms)?.map(to_frame))
+    }
+
+    fn discard_frames_before(&mut self, cutoff: Instant) {
+        self.inner.discard_frames_before(cutoff);
     }
 
     fn backend_name(&self) -> &'static str {
@@ -62,14 +73,20 @@ impl Capturer for DxgiCapturer {
 
 /// Windows Graphics Capture（窗口级，被遮挡/后台也能出图）。
 pub struct WgcCapturer {
-    inner: SvcWgc,
+    inner: LatestCapture,
 }
 
 impl WgcCapturer {
     /// 必须给窗口句柄（`hwnd = 0` 会报错，整屏请用 DXGI）。
     pub fn new(hwnd: isize) -> io::Result<Self> {
         Ok(Self {
-            inner: SvcWgc::new(hwnd)?,
+            inner: LatestCapture::open("wgc", move || {
+                let mut capture = SvcWgc::new(hwnd)?;
+                Ok(move |timeout, buffer| {
+                    capture.recycle(buffer);
+                    capture.next_frame(timeout)
+                })
+            })?,
         })
     }
 }
@@ -77,6 +94,10 @@ impl WgcCapturer {
 impl Capturer for WgcCapturer {
     fn next_frame(&mut self, timeout_ms: u32) -> io::Result<Option<Frame>> {
         Ok(self.inner.next_frame(timeout_ms)?.map(to_frame))
+    }
+
+    fn discard_frames_before(&mut self, cutoff: Instant) {
+        self.inner.discard_frames_before(cutoff);
     }
 
     fn backend_name(&self) -> &'static str {

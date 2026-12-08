@@ -442,6 +442,10 @@ impl MatchBrain {
         let lines = text_lines(obs);
         let count = |class: i32| self.count_scored(obs, class);
 
+        if is_login_reward_overlay(obs) {
+            return PageKind::HasConfirm;
+        }
+
         // 难度选择页标题置顶：覆盖在联赛主页上，不先判会被 LeaguePage 抢走。
         if lines
             .iter()
@@ -530,9 +534,7 @@ impl MatchBrain {
             return PageKind::HasConfirm;
         }
         // eFootball 2027 标题页。
-        if contains(obs, "法律及隐私政策")
-            || (contains(obs, "确认按钮")
-                && (contains(obs, "footbal") || contains(obs, "konami") || contains(obs, "版本")))
+        if has_boot_splash_prompt(obs)
             || (self.login_recovery()
                 && count(CLASS_MAIN_MENU) == 0
                 && !has_main_menu_nav_bar(obs)
@@ -1067,6 +1069,9 @@ impl MatchBrain {
     /// 比赛内这条链只做一件事：0.6s 一拍连按 A，直到弹窗消失；绝不挪格、绝不 B。
     /// 多按钮弹窗（btn_confirm ≥ 2）返回 `Nothing`，交给 PopupBrain 处理。
     fn decide_has_confirm(&mut self, obs: &Observation, streak: u32) -> BotAction {
+        if is_login_reward_overlay(obs) {
+            return BotAction::Confirm.with_wait(2000);
+        }
         let in_match = self.in_match_recently();
         // 比赛内推进键：真的在比赛里（画面还有比赛 HUD/时钟）才走连点。
         if in_match
@@ -1744,6 +1749,21 @@ fn has_difficulty_list(obs: &Observation) -> bool {
     rows.sort_unstable();
     rows.dedup();
     rows.len() >= 2
+}
+
+pub(crate) fn has_boot_splash_prompt(obs: &Observation) -> bool {
+    contains(obs, "法律及隐私政策")
+        || (contains(obs, "确认按钮")
+            && (contains(obs, "footbal") || contains(obs, "konami") || contains(obs, "版本")))
+}
+
+/// 登录奖励盖住主菜单时，背后的顶栏仍可见。
+pub(crate) fn is_login_reward_overlay(obs: &Observation) -> bool {
+    contains(obs, "登录奖励")
+        && (contains(obs, "金币") || obs.words.iter().any(|word| {
+            let text = word.text.trim();
+            text.ends_with("GP") && text.chars().any(|c| c.is_ascii_digit())
+        }))
 }
 
 /// 主菜单顶部导航条的 OCR 证据（四项固定 UI 词同在 y≈0.08 一行）。

@@ -170,6 +170,7 @@ pub struct AiLadderScenario {
     attempts: i32,
     category_attempts: u32,
     hub_try: i32,
+    hub_entry_rounds: u8,
     hub_rechecks: i32,
     hub_round: i32,
     hub_ocr_pinned: Option<i32>,
@@ -208,6 +209,7 @@ impl AiLadderScenario {
             attempts: 0,
             category_attempts: 0,
             hub_try: 0,
+            hub_entry_rounds: 0,
             hub_rechecks: 0,
             hub_round: 0,
             hub_ocr_pinned: None,
@@ -317,32 +319,9 @@ impl AiLadderScenario {
     fn handle_flow(
         &mut self,
         al: AlScreen,
-        wk_home_words: bool,
         ml: MenuScreen,
         obs: &Observation,
     ) -> Option<BotAction> {
-        // 扫格途中按 A 打开了别的板块页：B 退回比赛页，下一轮换下一格。
-        if self.hub_try > 0
-            && al == AlScreen::None
-            && matches!(
-                ml,
-                MenuScreen::LeaguePage | MenuScreen::PointsPage | MenuScreen::ItemList
-            )
-        {
-            if let Some(pinned) = self.hub_ocr_pinned {
-                self.hub_next_slot = Some((pinned + 1) % 4);
-            }
-            self.hub_ocr_pinned = None;
-            return Some(BotAction::Back);
-        }
-        // 误入周活动板块页：同上 B 退回。
-        if self.hub_try > 0 && al == AlScreen::None && wk_home_words {
-            if let Some(pinned) = self.hub_ocr_pinned {
-                self.hub_next_slot = Some((pinned + 1) % 4);
-            }
-            self.hub_ocr_pinned = None;
-            return Some(BotAction::Back);
-        }
         match al {
             AlScreen::CategorySelect => return Some(self.handle_category()),
             AlScreen::DivisionHome => {
@@ -585,6 +564,10 @@ impl Scenario for AiLadderScenario {
     // 那页的「继续 / 进入 / 领取」字高与位置都落在弹窗按钮带内，PopupBrain 会当成
     // 单键确认弹窗一路静默按 A（用户实机 2026-12-05：停在周活动页启动天梯，20 秒
     // 一步没动，日志只有一条 WaitAfter(Confirm, 2000)），启动引导的 B 永远轮不到。
+    fn wants_fresh_ocr(&self) -> bool {
+        self.seq.wants_main_menu_ocr()
+    }
+
     fn suppress_popup_brain(&self, obs: &Observation) -> bool {
         // 只认「别的模块」的证据；天梯自己的组别/类别页（组别分布、当前实力评分）
         // 不算——那些页上的奖励/满级弹窗仍要弹窗大脑处理。
@@ -597,7 +580,7 @@ impl Scenario for AiLadderScenario {
             || obs.contains_joined("我的联赛物品")
             || obs.contains_joined("种马")
             || obs.contains_joined("我的联赛积分");
-        weekly || my_league
+        weekly || my_league || (self.phase == AlPhase::Flow && self.hub_try > 0 && self.seq.is_empty())
     }
 
     // M2 遗留边信道：委托给固有方法（`Self::…` 调固有方法，避免递归）。
@@ -641,6 +624,9 @@ impl Scenario for AiLadderScenario {
     }
 
     fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
+        if let Some(action) = self.seq.dismiss_startup_overlay(obs) {
+            return action;
+        }
         let al = classify_ai_ladder(obs);
         // 周活动板块页特征（Flow 扫格误入、启动时停在该页都要 B 退回）。
         // 词表直接复用共享决策那份（C# `MatchBrain.HasWeeklyEvidence`）：
@@ -665,6 +651,9 @@ impl Scenario for AiLadderScenario {
             return BotAction::Wait(HUB_MOVE_SETTLE_MS);
         }
         self.seq.reset_main_menu_on_exit(ml);
+        if let Some(action) = self.seq.wait_for_match_hub() {
+            return action;
+        }
         if ml != MenuScreen::MatchHub {
             self.hub_rechecks = 0;
         }
@@ -687,6 +676,32 @@ impl Scenario for AiLadderScenario {
                 "[AI天梯] 界面={al:?}/{ml:?} · 周活动证据={wk_here} · 词{cn_words}={}",
                 words.join("|")
             ));
+        }
+        if self.phase == AlPhase::Flow && self.hub_try > 0 && self.seq.is_empty() {
+            let at_hub = crate::hub_tiles::is_real_match_hub(obs, ml == MenuScreen::MatchHub);
+            if at_hub && !obs.evidence_stale && self.hub_entry_rounds < 2 {
+                self.hub_entry_rounds += 1;
+                return BotAction::Wait(500);
+            }
+            if !obs.evidence_stale && (at_hub || ml == MenuScreen::MainMenu || al != AlScreen::None) {
+                self.hub_entry_rounds = 0;
+            } else {
+                let wrong_page = wk_here
+                    || looks_like_league_home(obs)
+                    || super::weekly::is_tournament_page(obs)
+                    || matches!(
+                        ml,
+                        MenuScreen::LeaguePage | MenuScreen::PointsPage | MenuScreen::ItemList
+                    );
+                let action = Seq::unverified_hub_entry(obs, &mut self.hub_entry_rounds, wrong_page);
+                if action.is_back() {
+                    if let Some(pinned) = self.hub_ocr_pinned.take() {
+                        self.hub_next_slot = Some((pinned + 1) % 4);
+                    }
+                    self.logs.push(format!("[AI天梯] 进卡后未到类别页或组别主页（{ml:?}），按 B 退回重定位"));
+                }
+                return action;
+            }
         }
         // 一个中文都读不到（加载黑屏/过场/只剩性能浮层）：分类不可信，等一拍。
         // 标题画面除外——它本来就只有「eFootball」这类 ASCII 词，等下去会
@@ -770,7 +785,7 @@ impl Scenario for AiLadderScenario {
             self.attempts = 0;
         }
         let handled = match self.phase {
-            AlPhase::Flow => self.handle_flow(al, wk_home_words, ml, obs),
+            AlPhase::Flow => self.handle_flow(al, ml, obs),
             AlPhase::Home => self.handle_home(al, ml, obs, cfg),
         };
         if let Some(a) = handled {

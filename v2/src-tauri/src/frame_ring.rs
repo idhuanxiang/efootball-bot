@@ -285,6 +285,10 @@ impl v2_vision::Capturer for TappingCapturer {
         self.inner.backend_name()
     }
 
+    fn discard_frames_before(&mut self, cutoff: Instant) {
+        self.inner.discard_frames_before(cutoff);
+    }
+
     fn recycle(&mut self, buf: Vec<u8>) {
         self.inner.recycle(buf);
     }

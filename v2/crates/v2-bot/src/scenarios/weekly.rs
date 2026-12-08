@@ -581,6 +581,7 @@ pub struct WeeklyScenario {
     phase: WkPhase,
     attempts: i32,
     hub_step: i32,
+    hub_entry_rounds: u8,
     hub_round: i32,
     hub_moves: u8,
     slot_index: i32,
@@ -653,6 +654,7 @@ impl WeeklyScenario {
             phase: WkPhase::Flow,
             attempts: 0,
             hub_step: 0,
+            hub_entry_rounds: 0,
             hub_round: 0,
             hub_moves: 0,
             slot_index: 0,
@@ -1091,14 +1093,13 @@ impl WeeklyScenario {
     ) -> Option<BotAction> {
         let wk_handled: Option<BotAction> = match wk {
             WkScreen::EventsList => {
+                self.hub_step = 0;
+                self.hub_round = 0;
                 self.clear_challenge_scan();
                 Some(self.enter_next_event(obs, cfg))
             }
             WkScreen::None if is_intro_detail_panel(obs) => Some(BotAction::Back),
             WkScreen::EventIntro => {
-                if self.hub_step > 0 && is_tournament_page(obs) {
-                    return Some(BotAction::Back);
-                }
                 if self.done_slots.contains(&self.slot_index) {
                     self.blacklist_escape += 1;
                     if self.blacklist_escape > 3 {
@@ -1190,8 +1191,9 @@ impl WeeklyScenario {
                         obs, obs.focused_hub_slot, "活动",
                     ) {
                         if plan.target_visible && plan.delta == 0 {
+                            self.reset_hub_position();
                             self.hub_step = 1;
-                            self.logs.push("[周活动] 比赛页：已确认焦点在「活动」磁贴 → A".to_string());
+                            self.logs.push("[周活动] 比赛页：焦点在「活动」磁贴，按 A 后核验页面".into());
                             return Some(BotAction::Confirm.with_wait(2800));
                         }
                         if plan.delta != 0 && self.hub_moves < 4 {
@@ -1201,30 +1203,21 @@ impl WeeklyScenario {
                         }
                     }
                 }
-                // C# FindActivityTileOffset：第一次优先用同帧标题的左到右序号；
-                // 读不全或已试过目标时，沿用 C# 逐格探索与回退，不额外固定右扫。
-                let offset = if self.hub_step == 0 {
-                    crate::hub_tiles::find_tile_offset(obs, "活动")
+                // C 版兜底：先归左，优先试 OCR 指出的卡位，失败后换下一格。
+                let slot = if self.hub_step == 0 {
+                    crate::hub_tiles::find_tile_offset(obs, "活动").unwrap_or(0)
                 } else {
-                    None
-                }.unwrap_or(self.hub_step as usize);
-                self.logs.push(format!(
-                    "[周活动] 比赛页：归位最左后右×{offset} → A（第 {} 格）",
-                    offset + 1
-                ));
+                    self.hub_step as usize
+                };
                 self.seq.push_n(BotAction::DpadLeft, 6);
-                self.seq.push_n(BotAction::DpadRight, offset);
+                self.seq.push_n(BotAction::DpadRight, slot);
                 self.seq.push(BotAction::Confirm.with_wait(2800));
-                self.hub_step = offset as i32 + 1;
+                self.hub_step = slot as i32 + 1;
+                self.hub_entry_rounds = 0;
+                self.logs.push(format!("[周活动] 比赛页：归左后试第 {} 格，按 A 后核验页面", slot + 1));
                 self.seq.next()
             }
             MenuScreen::HasConfirm => None,
-            MenuScreen::LeaguePage | MenuScreen::PointsPage | MenuScreen::ItemList
-                if self.hub_step > 0 && wk == WkScreen::None =>
-            {
-                // 扫格途中按 A 打开了别的板块页：B 退回比赛页换下一格。
-                Some(BotAction::Back)
-            }
             _ => None,
         }
     }
@@ -1879,8 +1872,12 @@ impl Scenario for WeeklyScenario {
         Self::check_match_stop(self, matches_done, cfg)
     }
 
+    fn wants_fresh_ocr(&self) -> bool {
+        self.seq.wants_main_menu_ocr()
+    }
+
     fn suppress_popup_brain(&self, obs: &Observation) -> bool {
-        if classify_weekly(obs) != WkScreen::None
+        if (self.hub_step > 0 && self.seq.is_empty()) || classify_weekly(obs) != WkScreen::None
             || (self.difficulty_active && is_event_difficulty_confirm_popup(obs))
         {
             return true;
@@ -1897,6 +1894,9 @@ impl Scenario for WeeklyScenario {
     }
 
     fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
+        if let Some(action) = self.seq.dismiss_startup_overlay(obs) {
+            return action;
+        }
         let wk = classify_weekly(obs);
         let ml = if wk == WkScreen::None {
             classify_menu(obs)
@@ -1904,7 +1904,35 @@ impl Scenario for WeeklyScenario {
             MenuScreen::Unknown
         };
         self.seq.reset_main_menu_on_exit(ml);
+        if let Some(action) = self.seq.wait_for_match_hub() {
+            return action;
+        }
         self.maybe_log_diag(wk, ml, obs);
+        if self.phase == WkPhase::Flow && self.hub_step > 0 && self.seq.is_empty() {
+            let at_hub = crate::hub_tiles::is_real_match_hub(obs, ml == MenuScreen::MatchHub);
+            if at_hub && !obs.evidence_stale && self.hub_entry_rounds < 2 {
+                self.hub_entry_rounds += 1;
+                return BotAction::Wait(500);
+            }
+            let wrong_page = !at_hub
+                && (is_tournament_page(obs)
+                    || classify_ai_ladder(obs) != AlScreen::None
+                    || looks_like_league_home(obs)
+                    || matches!(ml, MenuScreen::PointsPage | MenuScreen::ItemList));
+            if !obs.evidence_stale
+                && (at_hub
+                    || ml == MenuScreen::MainMenu
+                    || (!wrong_page && is_weekly_only(wk) && wk != WkScreen::EntryPopup))
+            {
+                self.hub_entry_rounds = 0;
+            } else {
+                let action = Seq::unverified_hub_entry(obs, &mut self.hub_entry_rounds, wrong_page);
+                if action.is_back() {
+                    self.logs.push(format!("[周活动] 进卡后未到活动板块（{wk:?}/{ml:?}），按 B 退回重定位"));
+                }
+                return action;
+            }
+        }
         // G06：赛后活动任务页优先拦截（与 C# `RunOnce` 开头同位置）。
         if let Some(a) = self
             .pm
@@ -2314,7 +2342,7 @@ mod tests {
     }
 
     #[test]
-    fn c_hub_limits_relative_moves_to_four_then_uses_c_fallback() {
+    fn c_hub_limits_relative_moves_then_homes() {
         let cfg = AppConfig::default();
         let mut scenario = WeeklyScenario::new();
         let frame = c_hub(&[("锦标赛", 0.10), ("活动", 0.40)], Some(0));
@@ -2326,17 +2354,17 @@ mod tests {
     }
 
     #[test]
-    fn c_hub_without_focus_uses_title_order_then_advances_fallback_cursor() {
+    fn c_hub_without_focus_tries_ocr_offset_after_homing() {
         let cfg = AppConfig::default();
         let mut scenario = WeeklyScenario::new();
-        // 标题虽出现在画面右侧，C# 的无焦点后备用标题序号，而非物理 x 格。
         let frame = c_hub(&[("锦标赛", 0.10), ("活动", 0.73)], None);
         assert_eq!(scenario.step(&frame, &cfg), BotAction::Wait(500));
         for _ in 0..6 {
             assert_eq!(scenario.step(&frame, &cfg), BotAction::DpadLeft);
         }
         assert_eq!(scenario.step(&frame, &cfg), BotAction::DpadRight);
-        assert_eq!(scenario.step(&frame, &cfg), BotAction::Confirm.with_wait(2800));
+        let focused = c_hub(&[("锦标赛", 0.10), ("活动", 0.73)], Some(2));
+        assert_eq!(scenario.step(&focused, &cfg), BotAction::Confirm.with_wait(2800));
         assert_eq!(scenario.hub_step, 2);
     }
 

@@ -52,7 +52,7 @@ export const PreMatch = memo(function PreMatch() {
           disabled={busy !== null}
           onClick={() => void run("launch", launchGame)}
         >
-          {busy === "launch" ? "启动中…" : "快捷打开游戏"}
+          {busy === "launch" ? "等待游戏启动…" : "快捷打开游戏"}
         </AccentButton>
         <GhostButton
           disabled={busy !== null}

@@ -134,6 +134,7 @@ fn match_modules_enter_from_main_menu_without_yolo_and_read_fresh_bottom_row() {
         for _ in 0..4 {
             assert_eq!(scenario.step(&menu, &cfg), BotAction::DpadDown, "{}", scenario.id());
         }
+        assert!(scenario.wants_fresh_ocr(), "{}", scenario.id());
         // C 版在下移完成后读取底栏；左右归位过程的漏读不能改掉本次偏移。
         assert_eq!(scenario.step(&ready, &cfg), BotAction::DpadLeft, "{}", scenario.id());
         for _ in 1..6 {
@@ -141,6 +142,9 @@ fn match_modules_enter_from_main_menu_without_yolo_and_read_fresh_bottom_row() {
         }
         assert_eq!(scenario.step(&menu, &cfg), BotAction::DpadRight, "{}", scenario.id());
         assert_eq!(scenario.step(&menu, &cfg), BotAction::Confirm.with_wait(3000), "{}", scenario.id());
+        for _ in 0..2 {
+            assert_eq!(scenario.step(&menu, &cfg), BotAction::Wait(500), "{}", scenario.id());
+        }
         let mut hub = obs(vec![
             w("比赛", 0.08, 0.08),
             w("活动", 0.10, 0.65),
@@ -151,6 +155,36 @@ fn match_modules_enter_from_main_menu_without_yolo_and_read_fresh_bottom_row() {
         assert_eq!(scenario.step(&hub, &cfg), BotAction::Wait(500), "{}", scenario.id());
         let enter = BotAction::Confirm.with_wait(2800);
         assert_eq!(scenario.step(&hub, &cfg), enter, "{}", scenario.id());
+    }
+}
+
+#[test]
+fn login_rewards_and_controller_selection_never_reuse_main_menu_keys() {
+    let cfg = cfg();
+    let menu = ml_main_menu();
+    let reward = obs(vec![
+        w("游戏主菜单", 0.08, 0.08),
+        w("商店", 0.4, 0.08),
+        w("学院", 0.6, 0.08),
+        w("登录奖励", 0.45, 0.3),
+        w("10,000 GP", 0.45, 0.53),
+    ]);
+    let controller = obs(vec![
+        w("主场", 0.25, 0.25),
+        w("客场", 0.68, 0.25),
+        w("添加控制器", 0.25, 0.48),
+        w("指令配置", 0.50, 0.88),
+    ]);
+    let scenarios: [Box<dyn Scenario>; 3] = [
+        Box::new(MyLeagueScenario::new()),
+        Box::new(AiLadderScenario::new()),
+        Box::new(WeeklyScenario::new()),
+    ];
+    for mut scenario in scenarios {
+        assert_eq!(scenario.step(&menu, &cfg), BotAction::DpadDown);
+        assert_eq!(scenario.step(&reward, &cfg), BotAction::Confirm.with_wait(2000));
+        assert_eq!(scenario.step(&controller, &cfg), BotAction::Back.with_wait(1800));
+        assert_eq!(scenario.step(&menu, &cfg), BotAction::DpadDown);
     }
 }
 

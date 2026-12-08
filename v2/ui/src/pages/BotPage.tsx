@@ -560,11 +560,11 @@ function BotRailLog({ tall }: { tall?: boolean }) {
         <div
           ref={listRef}
           onScroll={onScroll}
-          className={`surface-subtle h-full overflow-y-auto overflow-x-hidden rounded-lg px-1 py-1 font-mono text-[11.5px] ${tall ? "min-h-[200px]" : "min-h-0"}`}
+          className={`surface-subtle h-full overflow-y-auto overflow-x-hidden rounded-lg px-1 py-1 text-[12px] ${tall ? "min-h-[200px]" : "min-h-0"}`}
         >
           {rows.length === 0 ? (
             <p className="text-mut px-3 py-6 text-center leading-5" style={{ fontFamily: "inherit" }}>
-              开始挂机后，这里会显示识屏与操作记录
+              开始挂机后，这里会显示运行进度
               <br />
               上翻可暂停跟随，右下角按钮回到最新
             </p>
@@ -582,11 +582,11 @@ function BotRailLog({ tall }: { tall?: boolean }) {
                 return (
                   <div
                     key={`${e.ts}|${e.level}|${e.tag}|${e.body}#${i}`}
-                    className="cursor-default whitespace-pre-wrap rounded px-1.5 py-[4px] leading-[19px] [overflow-wrap:anywhere] transition-colors hover:bg-white/[0.05]"
+                    className="flex h-[27px] min-w-0 cursor-default items-center gap-1.5 rounded px-1.5 hover:bg-white/[0.05]"
                     title={
                       e.count > 1
-                        ? `同提示在 15 秒内出现了 ${e.count} 次，已折叠；双击复制这一行`
-                        : "双击复制这一行"
+                        ? `${copyLine}（重复 ${e.count} 次）`
+                        : copyLine
                     }
                     onDoubleClick={() => copyText(copyLine, "已复制该行日志")}
                   >
@@ -595,17 +595,17 @@ function BotRailLog({ tall }: { tall?: boolean }) {
                         ▎{" "}
                       </span>
                     ) : null}
-                    <span className="text-mut tabular-nums">
+                    <span className="text-mut shrink-0 tabular-nums">
                       {hms(e.ts)}
                     </span>{" "}
                     {e.tag ? (
                       <>
-                        <span className="text-sec font-semibold">
+                        <span className="text-sec shrink-0">
                           {e.tag}
                         </span>{" "}
                       </>
                     ) : null}
-                    <span style={{ color: logBodyColor(e.level, e.tag, e.body) }}>
+                    <span className="min-w-0 truncate" style={{ color: logBodyColor(e.level, e.tag, e.body) }}>
                       {e.body}
                     </span>
                     {e.count > 1 ? (

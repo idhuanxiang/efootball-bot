@@ -962,7 +962,7 @@ fn readiness_inner(host: &BotHost, app: Option<&AppHandle>) -> Readiness {
 }
 
 /// 拉起游戏（G11/G35 共用；C# `PreMatchTool.LaunchGame` 同款口径）：
-/// Steam 链路优先，等 8s 见进程才报成功，否则回退 exe 直启；
+/// Steam 链路优先，等进程出现；协议未注册时回退 exe 直启。
 /// 两条路都走不通时返回 Err。`cfg` 由调用方传入（重启流程里没有 `&BotHost`）。
 pub(crate) fn try_launch_game(cfg: &AppConfig) -> Result<String, String> {
     #[cfg(not(target_os = "windows"))]
@@ -973,21 +973,44 @@ pub(crate) fn try_launch_game(cfg: &AppConfig) -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
         use crate::restart;
-        // Steam 链路：explorer 能打开 steam:// 协议即代表 Steam 已装；
-        // 等 8s 见进程才算成功（C# `PreMatchTool` 同款：不等就报假成功）。
-        let steam = Command::new("explorer")
-            .arg(format!("steam://rungameid/{STEAM_APP_ID}"))
-            .spawn();
-        if steam.is_ok() {
+        if restart::is_game_running() {
+            return Ok("游戏已在运行。".to_string());
+        }
+
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+        use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+
+        let uri: Vec<u16> = format!("steam://rungameid/{STEAM_APP_ID}")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let request = unsafe {
+            let apartment = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let result = ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(uri.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+            if apartment.is_ok() {
+                CoUninitialize();
+            }
+            result
+        };
+        if request.0 as isize > 32 {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
             while std::time::Instant::now() < deadline {
                 if restart::is_game_running() {
-                    return Ok("已通过 Steam 启动游戏（eFootball），进程已出现".to_string());
+                    return Ok("已通过 Steam 启动游戏。".to_string());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(300));
             }
-            // Steam 链路 8s 未见进程：回退 exe 直启（不直接报错）。
+            return Ok("已请求 Steam 启动。若游戏窗口迟迟未出现，请查看 Steam 的登录或更新提示。".to_string());
         }
+
         let Some(exe) = locate_game_exe_with_cfg(cfg) else {
             return Err(
                 "未定位到游戏本体（eFootball.exe），且 Steam 协议未注册：请确认已安装 Steam 版 eFootball"
@@ -995,9 +1018,10 @@ pub(crate) fn try_launch_game(cfg: &AppConfig) -> Result<String, String> {
             );
         };
         Command::new(&exe)
+            .current_dir(exe.parent().ok_or("游戏路径没有父目录")?)
             .spawn()
             .map_err(|e| format!("启动游戏失败：{e}"))?;
-        Ok(format!("已直接启动游戏：{}", exe.display()))
+        Ok("已启动游戏，正在等待游戏窗口。".to_string())
     }
 }
 
@@ -1005,18 +1029,20 @@ pub(crate) fn try_launch_game(cfg: &AppConfig) -> Result<String, String> {
 /// `steam://rungameid/1665460`（不依赖安装位置），Steam 不在时回退 exe 直启；
 /// 两条路都走不通时返回 Err。
 #[tauri::command(rename_all = "snake_case")]
-pub fn launch_game(host: State<'_, BotHost>) -> Result<OkMessage, String> {
-    let cfg = host.load_config();
-    match try_launch_game(&cfg) {
-        Ok(message) => Ok(OkMessage { ok: true, message }),
-        Err(e) => Err(e),
-    }
+pub async fn launch_game(app: AppHandle) -> Result<OkMessage, String> {
+    crate::bot_host::run_blocking(app, |host| {
+        try_launch_game(&host.load_config()).map(|message| OkMessage { ok: true, message })
+    }).await?
 }
 
 /// 打开游戏设置工具（`open_game_settings`）：配置里记的 Settings.exe
 /// 优先，否则在游戏目录附近找；找不到返回 Err。
 #[tauri::command(rename_all = "snake_case")]
-pub fn open_game_settings(host: State<'_, BotHost>) -> Result<OkMessage, String> {
+pub async fn open_game_settings(app: AppHandle) -> Result<OkMessage, String> {
+    crate::bot_host::run_blocking(app, open_game_settings_inner).await?
+}
+
+fn open_game_settings_inner(host: &BotHost) -> Result<OkMessage, String> {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = host;
@@ -1024,7 +1050,7 @@ pub fn open_game_settings(host: State<'_, BotHost>) -> Result<OkMessage, String>
     }
     #[cfg(target_os = "windows")]
     {
-        let Some(settings) = locate_settings_exe(&host) else {
+        let Some(settings) = locate_settings_exe(host) else {
             return Err(
                 "未定位到游戏设置工具（Settings.exe）：请先启动一次游戏，或在设置里手动指定路径"
                     .to_string(),
@@ -1042,8 +1068,12 @@ pub fn open_game_settings(host: State<'_, BotHost>) -> Result<OkMessage, String>
 
 /// 打开游戏目录（`open_game_dir`）：定位不到游戏时返回 Err。
 #[tauri::command(rename_all = "snake_case")]
-pub fn open_game_dir(host: State<'_, BotHost>) -> Result<OkMessage, String> {
-    let Some(exe) = locate_game_exe(&host) else {
+pub async fn open_game_dir(app: AppHandle) -> Result<OkMessage, String> {
+    crate::bot_host::run_blocking(app, open_game_dir_inner).await?
+}
+
+fn open_game_dir_inner(host: &BotHost) -> Result<OkMessage, String> {
+    let Some(exe) = locate_game_exe(host) else {
         return Err("未定位到游戏本体（eFootball.exe），打不开游戏目录".to_string());
     };
     let dir = exe.parent().ok_or("游戏路径没有父目录")?;
@@ -1057,11 +1087,11 @@ pub fn open_game_dir(host: State<'_, BotHost>) -> Result<OkMessage, String> {
 /// G36：赛前设置流程（C# `PreMatchTool.ExecuteAsync` 同款三动作）：
 /// `launch_game`（拉起游戏）/ `open_settings`（打开设置工具）/ `open_game_dir`（打开游戏目录）。
 #[tauri::command(rename_all = "snake_case")]
-pub fn prematch(host: State<'_, BotHost>, action: String) -> Result<OkMessage, String> {
+pub async fn prematch(app: AppHandle, action: String) -> Result<OkMessage, String> {
     match action.as_str() {
-        "launch_game" => launch_game(host),
-        "open_settings" => open_game_settings(host),
-        "open_game_dir" => open_game_dir(host),
+        "launch_game" => launch_game(app).await,
+        "open_settings" => open_game_settings(app).await,
+        "open_game_dir" => open_game_dir(app).await,
         other => Err(format!(
             "未知的赛前动作：{other}（应为 launch_game/open_settings/open_game_dir）"
         )),
@@ -1070,8 +1100,8 @@ pub fn prematch(host: State<'_, BotHost>, action: String) -> Result<OkMessage, S
 /// 定位游戏路径（`detect_game_path`）：注册表/Steam 库/默认路径扫描
 ///（Windows）；Linux 返回 `found=false`。
 #[tauri::command(rename_all = "snake_case")]
-pub fn detect_game_path(host: State<'_, BotHost>) -> GamePath {
-    match locate_game_exe(&host) {
+pub async fn detect_game_path(app: AppHandle) -> Result<GamePath, String> {
+    crate::bot_host::run_blocking(app, |host| match locate_game_exe(host) {
         Some(exe) => GamePath {
             found: true,
             path: Some(exe.to_string_lossy().into_owned()),
@@ -1086,7 +1116,7 @@ pub fn detect_game_path(host: State<'_, BotHost>) -> GamePath {
                 "当前平台不支持检测游戏路径（仅 Windows）".to_string()
             },
         },
-    }
+    }).await
 }
 
 /// 通用打开文件/文件夹（`open_path`）：`reveal=true` 时在文件管理器中

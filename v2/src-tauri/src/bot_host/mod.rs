@@ -1158,6 +1158,39 @@ struct LogFields<'a> {
     match_id: Option<String>,
 }
 
+/// 运行栏只显示进度和异常。文件保留原始日志用于排查。
+fn runtime_log_text<'a>(level: &str, message: &'a str) -> Option<&'a str> {
+    if matches!(level, "debug" | "trace") {
+        return None;
+    }
+    if level != "info" {
+        return Some(message);
+    }
+    let (tag, body) = message.strip_prefix('[')
+        .and_then(|text| text.split_once("] "))
+        .unwrap_or(("", message));
+    if matches!(
+        tag,
+        "OCR原文" | "决策" | "比赛页定位" | "性能" | "PerfTrace" | "v2-vision"
+            | "sidecar" | "sidecar 耗时"
+    ) || body.starts_with("手柄 ")
+        || (body.starts_with("等待 ") && body.ends_with("ms"))
+        || body.starts_with("动作：")
+        || body.starts_with("认不出的界面（")
+        || (body.starts_with("界面=") && body.contains(" · 词"))
+        || (tag == "周活动" && body.starts_with("界面：") && body.contains(" · 阶段="))
+    {
+        return None;
+    }
+    if message.starts_with("定位到游戏窗口 hwnd=") {
+        return Some("已定位到游戏窗口");
+    }
+    if message.starts_with("界面：") {
+        return Some(message.split("（OCR ").next().unwrap_or(message));
+    }
+    Some(message.split("（目标可见=").next().unwrap_or(message))
+}
+
 impl HostState {
     /// 记一条生命周期日志（启动/停止/暂停/恢复/切场景/错误/边信道动作）。
     /// 每节拍的动作不记，只在 `last_action` 里滚动更新。
@@ -1173,6 +1206,10 @@ impl HostState {
     /// 未填的 `Option` 字段不出现在 JSON 里，旧前端按原来三个字段消费即可。
     fn push_log_full(&mut self, level: &str, fields: LogFields<'_>, message: impl Into<String>) {
         let message = message.into();
+        file_log::write(level, &message);
+        let Some(message) = runtime_log_text(level, &message) else {
+            return;
+        };
         // G-match_id：调用方没填 match_id 时，默认取当前对局 id——
         // 对局期间的日志全带 match_id；对局外为 None。
         let match_id = fields.match_id.or_else(|| self.current_match_id.clone());
@@ -1184,7 +1221,7 @@ impl HostState {
             action: fields.action.map(str::to_string),
             session_id: fields.session_id,
             match_id,
-            message: message.clone(),
+            message: message.to_string(),
         });
         while self.logs.len() > LOG_CAP {
             self.logs.pop_front();
@@ -1192,11 +1229,6 @@ impl HostState {
         if let (Some(app), Some(entry)) = (&self.emitter, self.logs.back()) {
             let _ = app.emit("bot-event", entry);
         }
-        // 文件与内存环在此分叉。写盘是异步的：`file_log::write` 只入队，
-        // 不做 IO、不拿锁（之前同步写 + warn/error 行 fsync，`state` 锁内
-        // 的一次 fsync 会把 1s 轮询的 `bot_status` 一并卡住）；`emit` 仍在
-        // 锁内——Tauri `emit` 只是小结构序列化 + 通道发送，约微秒级。
-        file_log::write(level, &message);
     }
 
     /// 记一次错误：更新 `last_error`；只有错误文本变化时才进环形缓冲，
@@ -3856,6 +3888,17 @@ mod tests {
             }),
             "周四"
         );
+    }
+
+    #[test]
+    fn runtime_log_hides_diagnostics_and_keeps_progress_and_errors() {
+        use super::runtime_log_text;
+        assert_eq!(runtime_log_text("info", "[比赛页定位] backend=wgc age=28ms"), None);
+        assert_eq!(runtime_log_text("info", "[AI天梯] 界面=None/MatchHub · 词10=比赛"), None);
+        assert_eq!(runtime_log_text("info", "手柄 方向右（等待 350ms）"), None);
+        assert_eq!(runtime_log_text("info", "界面：比赛页（OCR 25 词 / YOLO 1 框）"), Some("界面：比赛页"));
+        assert_eq!(runtime_log_text("info", "等待 eFootball 窗口打开并还原"), Some("等待 eFootball 窗口打开并还原"));
+        assert_eq!(runtime_log_text("warn", "[周活动] 识别失败，已停止"), Some("[周活动] 识别失败，已停止"));
     }
 
     #[test]

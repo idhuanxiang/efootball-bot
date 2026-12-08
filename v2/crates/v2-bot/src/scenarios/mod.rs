@@ -342,6 +342,12 @@ pub(super) fn needs_nonblank_frame(screen: MenuScreen, obs: &Observation) -> boo
 /// 通用菜单界面分类（纯函数，可单测）。
 #[must_use]
 pub fn classify_menu(obs: &Observation) -> MenuScreen {
+    if crate::match_brain::has_boot_splash_prompt(obs) {
+        return MenuScreen::TitleScreen;
+    }
+    if crate::match_brain::is_login_reward_overlay(obs) {
+        return MenuScreen::HasConfirm;
+    }
     // 难度选择页置顶：该页盖在联赛主页上，不先判会被 LeaguePage 抢走。
     if obs
         .words
@@ -551,6 +557,8 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
 pub(crate) struct Seq {
     q: VecDeque<BotAction>,
     main_menu_lowered: bool,
+    main_menu_confirm_queued: bool,
+    main_menu_wait_frames: u8,
 }
 
 impl Seq {
@@ -583,6 +591,7 @@ impl Seq {
             let offset = crate::hub_tiles::main_menu_tile_offset(obs, target).unwrap_or(fallback);
             self.push_n(BotAction::DpadLeft, 6);
             self.push_n(BotAction::DpadRight, offset);
+            self.main_menu_confirm_queued = target == "比赛";
             self.push(BotAction::Confirm.with_wait(settle_ms));
         } else {
             self.main_menu_lowered = true;
@@ -594,7 +603,20 @@ impl Seq {
     pub(crate) fn reset_main_menu_on_exit(&mut self, screen: MenuScreen) {
         if !matches!(screen, MenuScreen::MainMenu | MenuScreen::Unknown) {
             self.clear_main_menu_position();
+            self.main_menu_wait_frames = 0;
         }
+    }
+
+    fn wants_main_menu_ocr(&self) -> bool {
+        self.q.is_empty() && (self.main_menu_lowered || self.main_menu_wait_frames > 0)
+    }
+
+    fn wait_for_match_hub(&mut self) -> Option<BotAction> {
+        if self.main_menu_wait_frames == 0 {
+            return None;
+        }
+        self.main_menu_wait_frames -= 1;
+        Some(BotAction::Wait(500))
     }
 
     pub(crate) fn main_menu_lowered(&self) -> bool {
@@ -605,9 +627,47 @@ impl Seq {
         self.main_menu_lowered = false;
     }
 
+    pub(crate) fn dismiss_startup_overlay(&mut self, obs: &Observation) -> Option<BotAction> {
+        let action = if crate::match_brain::is_login_reward_overlay(obs) {
+            BotAction::Confirm.with_wait(2000)
+        } else if obs.contains_joined("添加控制器")
+            && (obs.contains_joined("主场") || obs.contains_joined("客场"))
+        {
+            BotAction::Back.with_wait(1800)
+        } else {
+            return None;
+        };
+        self.clear();
+        Some(action)
+    }
+
+    /// 进卡后没有本模块证据时，等待新画面。识别到错页或超时就退出。
+    fn unverified_hub_entry(
+        obs: &Observation,
+        rounds: &mut u8,
+        wrong_page: bool,
+    ) -> BotAction {
+        if obs.evidence_stale {
+            return BotAction::Wait(500);
+        }
+        *rounds = if wrong_page { 8 } else { rounds.saturating_add(1) };
+        let loading = obs.words.is_empty() && obs.detects.is_empty();
+        let limit = if loading { 8 } else { 3 };
+        if *rounds >= limit {
+            BotAction::Back.with_wait(2200)
+        } else {
+            BotAction::Wait(1500)
+        }
+    }
+
     /// 下一个待发动作；队空返回 `None`。
     pub(crate) fn next(&mut self) -> Option<BotAction> {
-        self.q.pop_front()
+        let action = self.q.pop_front()?;
+        if self.main_menu_confirm_queued && action.is_confirm() {
+            self.main_menu_confirm_queued = false;
+            self.main_menu_wait_frames = 2;
+        }
+        Some(action)
     }
 
     /// 队列是否为空。
@@ -619,6 +679,8 @@ impl Seq {
     pub(crate) fn clear(&mut self) {
         self.q.clear();
         self.main_menu_lowered = false;
+        self.main_menu_confirm_queued = false;
+        self.main_menu_wait_frames = 0;
     }
 }
 

@@ -2389,6 +2389,15 @@ impl BotEngine {
         }
         self.phase_probe.mark(EnginePhase::Input);
         let t_exec = Instant::now();
+        let navigation_input = matches!(self.last_page, PageKind::MainMenu | PageKind::MatchHub)
+            && matches!(
+                action.inner(),
+                BotAction::DpadUp | BotAction::DpadDown | BotAction::DpadLeft | BotAction::DpadRight
+                    | BotAction::Confirm | BotAction::Back
+            );
+        if navigation_input {
+            capturer.discard_frames_before(t_exec);
+        }
         if !matches!(action.inner(), BotAction::Nothing | BotAction::Wait(_) | BotAction::IdleTap) {
             self.pending_ui_refresh = true;
         }
@@ -2399,6 +2408,14 @@ impl BotEngine {
         {
             let page = self.last_page.describe();
             self.emit_perf_trace(&format!("[决策] 界面：{page} / {action:?} / 执行 {exec_ms}ms"));
+            if self.last_page == PageKind::MatchHub {
+                let (_, focus_diag) = crate::probes::find_focused_slot_with_diag(&frame);
+                let titles = crate::hub_tiles::collect_tiles_for_focus(&obs);
+                self.emit_perf_trace(&format!(
+                    "[比赛页定位] {} · 焦点={:?} {focus_diag} · 标题={titles:?}",
+                    frame.dbg, obs.focused_hub_slot
+                ));
+            }
         }
         // 任务 5 的定性就靠这行末尾的动作：执行段 1516ms = `Wait(1500)` 的
         // 合法等待（赛后 `Phase::Done` 等画面切走），不是代理确认超时。

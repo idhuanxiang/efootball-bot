@@ -54,6 +54,8 @@ pub use backend_memory::{BackendMemoryEntry, CaptureBackendKind};
 #[cfg(any(windows, test))]
 mod capture_worker;
 #[cfg(windows)]
+mod latest_capture;
+#[cfg(windows)]
 pub mod capture;
 #[cfg(windows)]
 pub use capture::{DxgiCapturer, GdiCapturer, WgcCapturer};
@@ -258,6 +260,8 @@ pub trait Capturer {
     fn next_frame(&mut self, timeout_ms: u32) -> io::Result<Option<Frame>>;
     /// 后端名：`"dxgi"` 或 `"wgc"`。
     fn backend_name(&self) -> &'static str;
+    /// 当导航已发键时，等待该动作之后采集的画面。
+    fn discard_frames_before(&mut self, _cutoff: std::time::Instant) {}
     /// 归还一帧缓冲复用（与 vision-svc 的 `recycle` 同语义）。
     fn recycle(&mut self, buf: Vec<u8>);
 }

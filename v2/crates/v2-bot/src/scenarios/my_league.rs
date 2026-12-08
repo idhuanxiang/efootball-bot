@@ -383,7 +383,8 @@ pub const MAX_SKIP_RETRIES_PER_RUN: i32 = 30;
 /// 比赛页最多右移几格再放弃（C# `MaxHubScanSteps = 6`）。
 pub const MAX_HUB_SCAN_STEPS: i32 = 6;
 const MAX_HUB_FOCUS_WAITS: u32 = 3;
-const MAX_HUB_SCROLL_MOVES: u32 = 2;
+const MAX_HUB_SCROLL_MOVES: u32 = 8;
+const HUB_SCROLL_SETTLE_MS: u64 = 1200;
 
 /// 连续进错卡上限（C# `HubWrongEntryLimit = 6`）。
 pub const HUB_WRONG_ENTRY_LIMIT: i32 = 6;
@@ -1093,7 +1094,7 @@ impl MyLeagueScenario {
         self.hub_focus_waits = 0;
     }
 
-    /// C# MatchHub: two planned moves with re-observation, then bounded focus scan.
+    /// 比赛页每移动一格后重新观察，焦点不清时退回有限扫描。
     fn handle_match_hub(&mut self, obs: &Observation) -> Option<BotAction> {
         if self.hub_force_right {
             self.hub_force_right = false;
@@ -1111,7 +1112,7 @@ impl MyLeagueScenario {
         // Only this frame's focus can authorize confirmation. Never append A to a
         // movement batch: the carousel may be reordered or a press may be missed.
         let plan = crate::hub_tiles::plan_c_one_shot_move(obs, obs.focused_hub_slot, "我的联赛");
-        if plan.as_ref().is_some_and(|p| p.focused_title == "我的联赛") {
+        if plan.as_ref().is_some_and(|p| p.target_visible && p.delta == 0) {
             self.reset_hub_navigation();
             self.entered_from_hub = true;
             self.entry_verify_rounds = 0;
@@ -1119,15 +1120,12 @@ impl MyLeagueScenario {
             self.entry_dialog_advances = 0;
             return Some(BotAction::Confirm.with_wait(2800));
         }
-        if self.hub_scan_moves == 0 && self.hub_scroll_moves < MAX_HUB_SCROLL_MOVES {
-            if let Some(plan) = plan.filter(|p| p.delta != 0) {
+        if self.hub_scroll_moves < MAX_HUB_SCROLL_MOVES {
+            if let Some(plan) = plan.filter(|p| p.delta != 0 && (self.hub_scan_moves == 0 || (p.target_visible && p.delta < 0))) {
                 self.hub_scroll_moves += 1;
                 self.hub_focus_waits = 0;
                 let direction = if plan.delta < 0 { BotAction::DpadLeft } else { BotAction::DpadRight };
-                self.seq.push_n(direction.clone(), plan.delta.unsigned_abs() as usize - 1);
-                self.seq.push(direction.with_wait(1200));
-                self.logs.push(format!("[我的联赛] 比赛页：相对移动 {} 格后复核焦点", plan.delta));
-                return self.seq.next();
+                return Some(direction.with_wait(HUB_SCROLL_SETTLE_MS));
             }
         }
         if obs.focused_hub_slot.is_none() && self.hub_focus_waits < MAX_HUB_FOCUS_WAITS {
@@ -1207,17 +1205,10 @@ impl MyLeagueScenario {
         obs: &Observation,
     ) -> Option<BotAction> {
         // 其它模块特征：周活动 Brain / AI 天梯 / 锦标赛页 / 活动特征词。
-        let weekly_page = (obs.contains_joined("对阵AI") || obs.contains_joined("对阵玩家"))
-            && (obs.contains_joined("Team Effort")
-                || obs.contains_joined("阵容挑战")
-                || obs.contains_joined("巡回活动")
-                || obs.contains_joined("结束倒数"));
-        let ai_ladder_page = obs.contains_joined("前往比赛")
-            && (obs.contains_joined("组别分布")
-                || obs.contains_joined("当前实力评分")
-                || obs.contains_joined("比赛历史")
-                || obs.contains_joined("升级不再提供奖励"));
-        let other_brain = weekly_page || ai_ladder_page;
+        if obs.evidence_stale {
+            return Some(BotAction::Wait(500));
+        }
+        let other_brain = is_weekly_residual(obs) || classify_ai_ladder(obs) != AlScreen::None;
         let event_feature = obs.contains_joined("赛事等级")
             || obs.contains_joined("Team Effort")
             || (obs.contains_joined("对阵AI") && !obs.contains_joined("对阵AI类别"));
@@ -1241,8 +1232,12 @@ impl MyLeagueScenario {
                 | MenuScreen::FullTime
                 | MenuScreen::MainMenu
         );
-        let is_real_hub = screen == MenuScreen::MatchHub;
-        if is_my_league_home || is_league_flow || is_real_hub {
+        let is_real_hub = crate::hub_tiles::is_real_match_hub(obs, screen == MenuScreen::MatchHub);
+        if is_real_hub && self.entry_verify_rounds < 2 && self.wrong_card_backs == 0 {
+            self.entry_verify_rounds += 1;
+            return Some(BotAction::Wait(500));
+        }
+        if is_real_hub || is_my_league_home || (is_league_flow && no_other_module) {
             self.entered_from_hub = false;
             self.wrong_card_backs = 0;
             self.entry_verify_rounds = 0;
@@ -1254,6 +1249,7 @@ impl MyLeagueScenario {
             return None;
         }
         if tournament_page || other_brain || event_feature {
+            self.logs.push(format!("[我的联赛] 比赛页进错板块（{screen:?}），退回重定位"));
             self.wrong_card_backs += 1;
             let escalate = self.wrong_card_backs >= 3;
             if escalate {
@@ -1277,7 +1273,9 @@ impl MyLeagueScenario {
             screen,
             MenuScreen::HasConfirm | MenuScreen::PurchaseDialog | MenuScreen::KeyMatchDialog
         ) && self.entry_dialog_advances < 3
-            && has_ok_button(obs)
+            && ["取消", "确定", "确认", "OK", "下一步", "继续", "领取", "覆盖"]
+                .iter()
+                .any(|word| obs.contains_joined(word))
         {
             // 进卡后弹窗链（奖励/关键比赛预告）：放行推进，最多 3 次。
             self.entry_dialog_advances += 1;
@@ -1290,17 +1288,18 @@ impl MyLeagueScenario {
             self.entry_loading_rounds += 1;
             return Some(BotAction::Wait(1500));
         }
-        self.entry_verify_rounds += 1;
+        self.entry_verify_rounds = self.entry_verify_rounds.saturating_add(1);
         if self.entry_verify_rounds < 3 {
             return Some(BotAction::Wait(1500));
         }
-        self.entered_from_hub = false;
-        self.entry_verify_rounds = 0;
+        self.logs.push(format!("[我的联赛] 进卡后仍无法确认联赛主页（{screen:?}），按 B 退回重定位"));
         self.entry_loading_rounds = 0;
-        self.entry_dialog_advances = 0;
+        self.entry_dialog_advances = 3;
         self.hub_force_right = true;
-        self.hub_wrong_entries += 1;
-        Some(BotAction::Back)
+        if self.entry_verify_rounds == 3 {
+            self.hub_wrong_entries += 1;
+        }
+        Some(BotAction::Back.with_wait(2200))
     }
 
     /// 联赛主页「前往比赛」：盲归位（左×4+上×6）后按 A（C# `HandleHomeGoMatchAsync`）。
@@ -1444,8 +1443,13 @@ impl Scenario for MyLeagueScenario {
     // 弹窗），PopupBrain 会在同屏抢按；②当前帧是周活动/天梯这类**别的模块
     // 残留页**——那页的「继续/进入」落在弹窗按钮带内，PopupBrain 当成单键
     // 确认一路静默按 A，本场景的启动引导（B 退回）就永远轮不到。
+    fn wants_fresh_ocr(&self) -> bool {
+        self.seq.wants_main_menu_ocr()
+    }
+
     fn suppress_popup_brain(&self, obs: &Observation) -> bool {
         self.swap_active || is_weekly_residual(obs) || has_ai_ladder_evidence(obs)
+            || (self.entered_from_hub && !crate::match_brain::has_ok_button(obs))
     }
 
     fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
@@ -1456,6 +1460,15 @@ impl Scenario for MyLeagueScenario {
         &mut self, base: &Observation, cfg: &AppConfig,
         reread: &mut crate::scenario::FragmentReread<'_>,
     ) -> BotAction {
+        if let Some(action) = self.seq.dismiss_startup_overlay(base) {
+            self.reset_hub_navigation();
+            if self.entered_from_hub && action.is_back() {
+                self.hub_force_right = true;
+                self.entry_verify_rounds = 3;
+                self.logs.push("[我的联赛] 进卡后到了控制器选择页，按 B 退回重定位".into());
+            }
+            return action;
+        }
         // 周活动的主菜单样式是假阳性，重读前后都使用同一份界面纠正规则。
         let classify = |obs: &Observation| {
             let screen = classify_menu(obs);
@@ -1487,6 +1500,9 @@ impl Scenario for MyLeagueScenario {
             );
         }
         self.seq.reset_main_menu_on_exit(screen);
+        if let Some(action) = self.seq.wait_for_match_hub() {
+            return action;
+        }
         if screen != MenuScreen::MatchHub {
             self.reset_hub_navigation();
         }
@@ -1510,6 +1526,11 @@ impl Scenario for MyLeagueScenario {
                 "[我的联赛] 界面={screen:?} · 词{cn_words}={}",
                 words.join("|")
             ));
+        }
+        if self.entered_from_hub {
+            if let Some(action) = self.handle_entered_from_hub(screen, obs) {
+                return action;
+            }
         }
         // 画面读不到任何中文（加载黑屏 / 过场 / 游戏窗口没在渲染，只剩性能浮层
         // 「FPS 142 CPU 88C GPU 86℃」这种 ASCII）：任何分类都不可信，按 A 只会把
@@ -1641,12 +1662,6 @@ impl Scenario for MyLeagueScenario {
                 | MenuScreen::MatchHub
         ) {
             self.go_match_attempts = 0;
-        }
-        // 进卡守卫（刚从比赛页按 A 进联赛）。
-        if self.entered_from_hub {
-            if let Some(a) = self.handle_entered_from_hub(screen, obs) {
-                return a;
-            }
         }
         // 只打关键比赛：普通比赛杀进程跳过。
         if let Some(a) = self.handle_skip_normal_match(screen, obs, cfg) {
@@ -1839,12 +1854,11 @@ mod weekly_residual_tests {
         s.streak = 1;
         let leftmost = hub(Some(0));
         let neighbor = hub(Some(1));
-        assert_eq!(s.handle_match_hub(&leftmost), Some(BotAction::DpadRight));
-        assert_eq!(s.seq.next(), Some(BotAction::DpadRight.with_wait(1200)));
+        assert_eq!(s.handle_match_hub(&leftmost), Some(BotAction::DpadRight.with_wait(super::HUB_SCROLL_SETTLE_MS)));
         assert!(s.seq.is_empty());
         assert!(!s.entered_from_hub);
         // First plan only got to the neighboring tile: plan again; do not confirm.
-        assert_eq!(s.handle_match_hub(&neighbor), Some(BotAction::DpadRight.with_wait(1200)));
+        assert_eq!(s.handle_match_hub(&neighbor), Some(BotAction::DpadRight.with_wait(super::HUB_SCROLL_SETTLE_MS)));
         assert!(!s.entered_from_hub);
 
         assert_eq!(s.handle_match_hub(&hub(Some(2))), Some(BotAction::Confirm.with_wait(2800)));

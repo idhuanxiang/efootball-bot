@@ -161,14 +161,14 @@ fn league_scrolls_right_when_target_is_offscreen_and_waits_for_the_correct_card(
     let hidden = left_layout(2);
     assert_card(&hidden, LEAGUE, None, LADDER);
     assert_eq!(league.step(&hidden, &cfg), BotAction::Wait(500));
-    assert_eq!(league.step(&hidden, &cfg), BotAction::DpadRight);
+    assert_eq!(league.step(&hidden, &cfg), BotAction::DpadRight.with_wait(1200));
     let neighbor = right_layout(1);
     assert_card(&neighbor, LEAGUE, Some(2), STARTER);
     assert_eq!(
         league.step(&neighbor, &cfg),
         BotAction::DpadRight.with_wait(1200)
     );
-    // The first batch's last press did not move focus in this replay.
+    // The first press did not move focus in this replay.
     assert_eq!(
         league.step(&neighbor, &cfg),
         BotAction::DpadRight.with_wait(1200)
@@ -217,4 +217,149 @@ fn ladder_rechecks_current_focus_after_tournament_card_is_inserted() {
     ]);
     assert_eq!(ladder.step(&category, &cfg), BotAction::Wait(800));
     assert_eq!(ladder.step(&category, &cfg), BotAction::DpadLeft);
+}
+
+#[test]
+fn hub_entry_rejects_tournament_confirm_and_unrecognized_destination_in_all_modes() {
+    let cfg = AppConfig::default();
+    let tournament = page(&[
+        (TOURNAMENT, 0.10, 0.10),
+        ("自定义锦标赛", 0.4, 0.45),
+        ("确认", 0.50, 0.82),
+    ]);
+    let unknown = page(&[
+        ("欧洲", 0.10, 0.10),
+        ("苏格兰足球超级联赛", 0.40, 0.50),
+        ("返回", 0.10, 0.90),
+    ]);
+    for (mut scenario, focused) in [
+        (Box::new(WeeklyScenario::new()) as Box<dyn Scenario>, left_layout(1)),
+        (Box::new(AiLadderScenario::new()) as Box<dyn Scenario>, left_layout(2)),
+        (Box::new(MyLeagueScenario::new()) as Box<dyn Scenario>, right_layout(2)),
+    ] {
+        assert_eq!(scenario.step(&focused, &cfg), BotAction::Wait(500));
+        assert!(scenario.step(&focused, &cfg).is_confirm());
+        let mut stale = tournament.clone();
+        stale.evidence_stale = true;
+        assert!(matches!(scenario.step(&stale, &cfg), BotAction::Wait(_)));
+        assert!(scenario.step(&tournament, &cfg).is_back());
+        assert!(!scenario.step(&unknown, &cfg).is_confirm());
+    }
+}
+
+#[test]
+fn unknown_destination_waits_then_backs_out_before_shared_confirmation() {
+    let cfg = AppConfig::default();
+    let unknown = page(&[("苏格兰足球超级联赛", 0.40, 0.50), ("返回", 0.10, 0.90)]);
+    for (mut scenario, focused) in [
+        (Box::new(WeeklyScenario::new()) as Box<dyn Scenario>, left_layout(1)),
+        (Box::new(AiLadderScenario::new()) as Box<dyn Scenario>, left_layout(2)),
+        (Box::new(MyLeagueScenario::new()) as Box<dyn Scenario>, right_layout(2)),
+    ] {
+        assert_eq!(scenario.step(&focused, &cfg), BotAction::Wait(500));
+        assert!(scenario.step(&focused, &cfg).is_confirm());
+        assert_eq!(scenario.step(&unknown, &cfg), BotAction::Wait(1500));
+        assert_eq!(scenario.step(&unknown, &cfg), BotAction::Wait(1500));
+        assert!(scenario.step(&unknown, &cfg).is_back());
+        assert!(scenario.step(&unknown, &cfg).is_back());
+    }
+}
+
+#[test]
+fn league_keeps_recovering_when_controller_selection_goes_back_to_another_wrong_page() {
+    let cfg = AppConfig::default();
+    let mut league = MyLeagueScenario::new();
+    let focused = right_layout(2);
+    assert_eq!(league.step(&focused, &cfg), BotAction::Wait(500));
+    assert!(league.step(&focused, &cfg).is_confirm());
+
+    let controllers = page(&[
+        ("主场", 0.20, 0.10),
+        ("客场", 0.70, 0.10),
+        ("添加控制器", 0.25, 0.40),
+    ]);
+    assert!(league.step(&controllers, &cfg).is_back());
+
+    let region = page(&[
+        ("欧洲", 0.20, 0.10),
+        ("返回", 0.10, 0.90),
+        ("设置", 0.30, 0.90),
+        ("随机", 0.50, 0.90),
+    ]);
+    assert!(league.step(&region, &cfg).is_back());
+    assert!(!league.step(&right_layout(1), &cfg).is_confirm());
+}
+
+#[test]
+fn remaining_on_hub_after_confirm_waits_before_moving_again() {
+    let cfg = AppConfig::default();
+    for (mut scenario, focused) in [
+        (Box::new(WeeklyScenario::new()) as Box<dyn Scenario>, left_layout(1)),
+        (Box::new(AiLadderScenario::new()) as Box<dyn Scenario>, left_layout(2)),
+        (Box::new(MyLeagueScenario::new()) as Box<dyn Scenario>, right_layout(2)),
+    ] {
+        assert_eq!(scenario.step(&focused, &cfg), BotAction::Wait(500));
+        assert!(scenario.step(&focused, &cfg).is_confirm());
+        assert_eq!(scenario.step(&focused, &cfg), BotAction::Wait(500));
+        assert_eq!(scenario.step(&focused, &cfg), BotAction::Wait(500));
+    }
+}
+
+#[test]
+fn c_edition_hub_frames_preserve_focus_and_target_direction() {
+    use std::path::Path;
+    use v2_bot::hub_tiles::plan_one_shot_move;
+    use v2_bot::probes::{compute_screen_probes, find_focused_slot_with_diag};
+    use v2_vision::{Frame, Vision, VisionOptions};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let models = root.join("src/EfootballBot/models");
+    let fixtures = root.join("tests/EfootballBot.Tests/TestData");
+    let worker = std::env::var_os("EFOOTBALL_TEST_SIMD_WORKER").map(std::path::PathBuf::from);
+    let mut vision = Vision::from_models_dir(&models, v2_vision::default_ep(), VisionOptions {
+        simd_paddle_worker: worker.clone(),
+        ..VisionOptions::default()
+    }).expect("load vision");
+    if worker.is_some() {
+        assert!(vision.ocr_engine_line().contains("实际 SimdPaddle"));
+    }
+
+    let (bgra, w, h) = v2_vision::load_image_bgra(&fixtures.join("intlboot/boot_splash.png"))
+        .expect("C edition login screen");
+    let boot = Frame { w, h, stride: w * 4, bgra, dbg: String::new() };
+    let words = vision.recognize(&boot.as_bgra()).expect("login OCR");
+    let obs = Observation { words, width: w, height: h, ..Observation::default() };
+    assert_eq!(v2_bot::scenarios::classify_menu(&obs), v2_bot::scenarios::MenuScreen::TitleScreen);
+
+    // C# HubTileFocusTests uses these exact same screenshots and expected slots.
+    for (name, target, expected_slot, expected_delta) in [
+        ("matchhub_user_1.png", ACTIVITY, 0, 1),
+        ("matchhub_user_2.png", LEAGUE, 2, 0),
+        ("matchhub_after_category_exit.png", LEAGUE, 2, 2),
+        ("matchhub_focus_friends.png", LEAGUE, 2, -2),
+    ] {
+        let (bgra, w, h) = v2_vision::load_image_bgra(&fixtures.join(name)).expect(name);
+        let frame = Frame { w, h, stride: w * 4, bgra, dbg: String::new() };
+        let (focus, diag) = find_focused_slot_with_diag(&frame);
+        assert_eq!(focus, Some(expected_slot), "{name}: {diag}");
+        let words = vision.recognize(&frame.as_bgra()).expect(name);
+        let probes = compute_screen_probes(&frame, &words);
+        let obs = Observation { words, probes, focused_hub_slot: focus, width: w, height: h,
+            ..Observation::default() };
+        let plan = plan_one_shot_move(&obs, focus, target, &diag);
+        assert_eq!(plan.as_ref().map(|plan| plan.delta), Some(expected_delta), "{name}: {plan:?}, OCR: {}", obs.joined_text());
+        let cfg = AppConfig::default();
+        let mut scenario: Box<dyn Scenario> = if target == ACTIVITY {
+            Box::new(WeeklyScenario::new())
+        } else {
+            Box::new(MyLeagueScenario::new())
+        };
+        assert_eq!(scenario.step(&obs, &cfg), BotAction::Wait(500), "{name}: {}", obs.joined_text());
+        let expected_action = match expected_delta {
+            0 => BotAction::Confirm,
+            d if d > 0 => BotAction::DpadRight,
+            _ => BotAction::DpadLeft,
+        };
+        assert_eq!(scenario.step(&obs, &cfg).inner(), &expected_action, "{name}: {diag}");
+    }
 }
