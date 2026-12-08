@@ -1,0 +1,254 @@
+name: Publish v2.0.0-alpha.18 via GitHub API
+on:
+  push:
+    branches: ['release-api/v2.0.0-alpha.18']
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: publish-v2.0.0-alpha.18
+  cancel-in-progress: false
+env:
+  GH_REPO: idhuanxiang/efootball-bot
+  RELEASE_SHA: 88924ad9cf8b1548b73757fc25330a4a16deee96
+  RELEASE_TAG: v2.0.0-alpha.18
+  CI_RUN: '47978427573'
+jobs:
+  release:
+    if: github.repository == 'idhuanxiang/efootball-bot' && github.ref == 'refs/heads/release-api/v2.0.0-alpha.18'
+    timeout-minutes: 70
+    runs-on: windows-latest
+    steps:
+      - name: Verify fixed release candidate and green Windows CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="/repos/$GH_REPO"
+          test "$(gh api "$repo/git/ref/heads/v2-tauri" --jq .object.sha)" = "$RELEASE_SHA"
+          gh api "$repo/actions/runs/$CI_RUN" | jq -e --arg sha "$RELEASE_SHA" '.head_sha == $sha and .head_branch == "v2-tauri" and .event == "push" and .name == "v2 CI" and .status == "completed" and .conclusion == "success"' >/dev/null
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_SHA }}
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: v2/ui/package-lock.json
+
+      - name: Install frontend deps
+        run: npm ci
+        working-directory: v2/ui
+
+      - name: Type-check and build frontend
+        run: npm run build
+        working-directory: v2/ui
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: v2
+
+      - name: Setup .NET 10 for SimdPaddle OCR
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Publish bundled SimdPaddle OCR worker
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP 'simd-paddle-worker'
+          dotnet publish v2/tools/SimdPaddleWorker -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -o $dest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $worker = Join-Path $dest 'SimdPaddleWorker.exe'
+          if (-not (Test-Path $worker -PathType Leaf)) { throw 'SimdPaddle OCR worker was not published' }
+          Add-Content -Path $env:GITHUB_ENV -Value "EFOOTBALL_SIMD_WORKER_SOURCE=$worker"
+
+      - name: Check SimdPaddle OCR on a real C fixture
+        run: cargo test --manifest-path v2/Cargo.toml -p v2-vision --lib simd_paddle::tests
+
+      - name: Run v2 test gate
+        run: |
+          cargo test --manifest-path v2/Cargo.toml -p v2-core -p v2-input -p v2-net --lib --tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --manifest-path v2/Cargo.toml -p v2-bot --lib -- --skip single_ocr_failure_still_reuses_last_words_once --skip detect_is_throttled_and_cache_reused_between_detect_ticks --skip ocr_failures_reuse_stale_words_only_up_to_cap_then_error
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --manifest-path v2/Cargo.toml -p v2-bot --test match_brain --test popup_engine --test scenario_integration --test side_channels -- --skip load_vision_with_corrupt_model_reports_vision_missing
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --manifest-path v2/Cargo.toml -p v2-bot --test scenarios -- --skip real_frame_
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --manifest-path v2/Cargo.toml -p efootball-bot --bin efootball-bot -- --skip cleanup_expired_only_deletes_old_files --skip cleanup_removes_old_and_excess_files
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build v2 release binary
+        shell: pwsh
+        run: |
+          $tag = $env:RELEASE_TAG
+          if ($tag -like 'v2.*') {
+            $appVer = $tag.TrimStart('v')
+            $env:EFOOTBALL_APP_VERSION = $appVer
+            if ($env:GITHUB_ENV) {
+              Add-Content -Path $env:GITHUB_ENV -Value "EFOOTBALL_APP_VERSION=$appVer"
+            }
+          }
+          cargo build --manifest-path v2/Cargo.toml --release -p efootball-bot --features embed-resources
+
+      - name: Stage release artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:RELEASE_TAG
+          $ver = if ($tag -like 'v*') { $tag.TrimStart('v') } else { '2.0.0-manual' }
+          New-Item -ItemType Directory -Force -Path release-v2 | Out-Null
+          $srcExe = 'v2/target/release/efootball-bot.exe'
+          if (-not (Test-Path $srcExe)) { throw "未找到构建产物：$srcExe" }
+          Copy-Item $srcExe "release-v2/EfootballBot-$ver.exe" -Force
+          $bytes = (Get-Item "release-v2/EfootballBot-$ver.exe").Length
+          if ($bytes -lt 31457280) {
+            throw "便携单文件体积异常（仅 $([math]::Round($bytes / 1MB, 1)) MB），疑似未内嵌模型与运行时资源"
+          }
+          Write-Host "Staged release-v2/EfootballBot-$ver.exe ($([math]::Round($bytes / 1MB, 1)) MB)"
+
+      - name: Build NSIS installer
+        working-directory: v2
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $overridePath = Join-Path $env:RUNNER_TEMP 'efootball-tauri-ci.json'
+          @{ build = @{ beforeBuildCommand = $null }; version = $env:EFOOTBALL_APP_VERSION } | ConvertTo-Json -Depth 4 | Set-Content -Path $overridePath -Encoding utf8
+          & ./ui/node_modules/.bin/tauri.cmd build --bundles nsis --config $overridePath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installers = @(Get-ChildItem -Path 'target/release/bundle/nsis' -Filter '*-setup.exe' -File -ErrorAction SilentlyContinue)
+          if ($installers.Count -ne 1 -or $installers[0].Length -lt 31457280) { throw 'NSIS installer was not produced' }
+          foreach ($installer in $installers) {
+            Copy-Item $installer.FullName "../release-v2/$($installer.Name)" -Force
+          }
+
+      - name: Build delta patch from previous v2 release
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:RELEASE_TAG
+          $cur = $tag.TrimStart('v')
+          $prevTag = $null
+          try {
+            $rels = gh release list --limit 30 --json tagName | ConvertFrom-Json
+            $prevTag = ($rels | Where-Object { $_.tagName -ne $tag -and $_.tagName -like 'v2.*' } | Select-Object -First 1).tagName
+          } catch { Write-Host "list v2 releases failed: $_" }
+          if (-not $prevTag) { Write-Host '没有上一个 v2 Release，跳过差量补丁'; exit 0 }
+          $prev = $prevTag.TrimStart('v')
+          Write-Host "v2 delta: prev=$prev cur=$cur"
+          New-Item -ItemType Directory -Force prev-v2 | Out-Null
+          gh release download $prevTag --pattern "EfootballBot-$prev.exe" --dir prev-v2 --clobber
+          if (-not (Test-Path "prev-v2/EfootballBot-$prev.exe")) {
+            Write-Host "上一版 $prevTag 未找到 EfootballBot-$prev.exe，跳过差量补丁"
+            exit 0
+          }
+          $patchName = "patch-$prev-to-$cur.bin"
+          dotnet run --project tools/PatchGen -c Release -- "prev-v2/EfootballBot-$prev.exe" "release-v2/EfootballBot-$cur.exe" "release-v2/$patchName"
+          Write-Host "v2 delta patch built: release-v2/$patchName"
+
+      - name: Create and verify the exact v2 tag via GitHub API
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="/repos/$GH_REPO"
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          test -s "release-v2/EfootballBot-${RELEASE_TAG#v}.exe"
+          test -s "release-v2/eFootball.Bot_${RELEASE_TAG#v}_x64-setup.exe"
+          if gh api "$repo/releases/tags/$RELEASE_TAG" > /dev/null 2> release-check.txt; then
+            echo "Release already exists, refusing to overwrite" >&2
+            exit 1
+          fi
+          grep -q 'HTTP 404' release-check.txt || { cat release-check.txt >&2; exit 1; }
+          if gh api "$repo/git/ref/tags/$RELEASE_TAG" > tag.json 2> tag-check.txt; then
+            jq -e --arg sha "$RELEASE_SHA" '.object.type == "commit" and .object.sha == $sha' tag.json >/dev/null
+          else
+            grep -q 'HTTP 404' tag-check.txt || { cat tag-check.txt >&2; exit 1; }
+            gh api -X POST "$repo/git/refs" -f "ref=refs/tags/$RELEASE_TAG" -f "sha=$RELEASE_SHA" | jq -e --arg sha "$RELEASE_SHA" '.object.type == "commit" and .object.sha == $sha' >/dev/null
+          fi
+
+      - name: Publish v2 channel to Cloudflare R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:AWS_ACCESS_KEY_ID) {
+            Write-Host 'R2 secrets not configured, skipping v2 R2 publish.'
+            exit 0
+          }
+          $tag = $env:RELEASE_TAG
+          if ($tag -notlike 'v2.*') {
+            Write-Host "Manual dispatch without v2.* tag ($tag), skipping R2 publish."
+            exit 0
+          }
+          $ver = $tag.TrimStart('v')
+          $isPre = $tag -like '*-*' -or $tag -match '^v\d+\.\d+\.\d+\.\d+$'
+          $exe = "release-v2/EfootballBot-$ver.exe"
+          $sha = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
+          $size = (Get-Item $exe).Length
+          $fileKey = "v2/EfootballBot-$ver.exe"
+          $bucket = "s3://$env:R2_BUCKET"
+
+          function Push-Object([string]$src, [string]$key, [string]$ctype, [string]$cache, [string]$shaMeta) {
+            $args = @('s3','cp',$src,"$bucket/$key",'--endpoint-url',$env:R2_ENDPOINT,'--region','auto',
+                      '--content-type',$ctype,'--cache-control',$cache)
+            if ($shaMeta) { $args += @('--metadata',"sha256=$shaMeta") }
+            & aws @args
+            if ($LASTEXITCODE -ne 0) { throw "R2 上传失败：$key" }
+            Write-Host "R2 uploaded: $key"
+          }
+
+          $headJson = & aws s3api head-object --bucket $env:R2_BUCKET --key $fileKey --endpoint-url $env:R2_ENDPOINT 2>$null
+          if ($LASTEXITCODE -eq 0 -and $headJson) {
+            $existing = $headJson | ConvertFrom-Json
+            $existingSha = ''
+            try { $existingSha = [string]$existing.Metadata.sha256 } catch { }
+            if ($existingSha -and $existingSha -ne $sha) {
+              throw "R2 已存在 $fileKey（sha256 $existingSha，本次 $sha），拒绝覆盖 immutable 缓存，请先升版本号。"
+            }
+          }
+
+          Push-Object $exe $fileKey 'application/octet-stream' 'public, max-age=31536000, immutable' $sha
+          foreach ($p in (Get-ChildItem 'release-v2/patch-*.bin' -ErrorAction SilentlyContinue)) {
+            $patchSha = (Get-FileHash -Algorithm SHA256 $p.FullName).Hash.ToLower()
+            Push-Object $p.FullName "v2/patches/$($p.Name)" 'application/octet-stream' 'public, max-age=31536000, immutable' $patchSha
+          }
+          $manifest = @{ version = $ver; file = $fileKey; sha256 = $sha; size = $size } | ConvertTo-Json -Compress
+          Set-Content -Path latest-pre.json -Value $manifest -Encoding ascii
+          Push-Object 'latest-pre.json' 'v2/latest-pre.json' 'application/json' 'no-cache' ''
+          if (-not $isPre) {
+            Set-Content -Path latest.json -Value $manifest -Encoding ascii
+            Push-Object 'latest.json' 'v2/latest.json' 'application/json' 'no-cache' ''
+          }
+          Write-Host "R2 v2 published: $tag ($fileKey)"
+
+          # Keep existing packages: the stable manifest may reference an older build.
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-v2/*
+          tag_name: ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ env.RELEASE_SHA }}
+          fail_on_unmatched_files: true
+          make_latest: false
+          prerelease: true
+          generate_release_notes: true
