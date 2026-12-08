@@ -84,21 +84,14 @@ pub(super) fn update_repo(cfg: &AppConfig) -> String {
 /// R2 清单解析（`latest.json` / `latest-pre.json`：`version` / `file` / `size` / `sha256`）。
 pub(super) fn parse_r2_manifest(body: &str) -> Option<(String, String, Option<u64>, Option<String>)> {
     let v: serde_json::Value = serde_json::from_str(body).ok()?;
-    let version = v["version"]
-        .as_str()?
-        .trim()
-        .trim_start_matches('v')
-        .to_string();
+    let (version, _) = published_v2_version(v["version"].as_str()?)?;
     let file = v["file"].as_str().unwrap_or("").to_string();
-    if version.is_empty() {
-        return None;
-    }
     let size = v["size"].as_u64();
     let sha256 = v["sha256"]
         .as_str()
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty());
-    Some((version, file, size, sha256))
+    Some((version.to_string(), file, size, sha256))
 }
 
 /// 与安装器支持的包格式及 SHA256 要求保持一致。
@@ -115,28 +108,79 @@ fn can_install_r2_update(available: bool, file: &str, sha256: Option<&str>) -> b
         })
 }
 
-/// GitHub Releases 列表里挑 v2 线的最新一条（`tag_name` 以 `v2.` 开头；
-/// 未勾选 pre-release 时跳过 `prerelease=true` 的条目）。
+/// 发布使用三段数字；可追加第四段数字或字母后缀表示预发布。
+fn published_v2_version(raw: &str) -> Option<(&str, bool)> {
+    let raw = raw.trim();
+    let version = raw.strip_prefix('v').unwrap_or(raw);
+    let (core, pre) = version
+        .split_once('-')
+        .map_or((version, None), |(core, pre)| (core, Some(pre)));
+    let mut parts = core.split('.');
+    let numeric = |part: &str| {
+        !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) && part.parse::<u64>().is_ok()
+    };
+    let component = |part: &str| {
+        !part.is_empty()
+            && part.bytes().all(|b| b.is_ascii_digit())
+            && (part.len() == 1 || !part.starts_with('0'))
+            && part.parse::<u64>().is_ok()
+    };
+    if parts.next() != Some("2")
+        || !parts.next().is_some_and(component)
+        || !parts.next().is_some_and(component)
+    {
+        return None;
+    }
+    let build = parts.next();
+    if build.is_some_and(|part| pre.is_some() || !numeric(part))
+        || parts.next().is_some()
+        || pre.is_some_and(|suffix| {
+            suffix.split('.').any(|part| {
+                part.is_empty()
+                    || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    || (part.len() > 1
+                        && part.starts_with('0')
+                        && part.bytes().all(|b| b.is_ascii_digit()))
+            })
+        })
+    {
+        return None;
+    }
+    Some((version, pre.is_some() || build.is_some()))
+}
+
+/// 取 GitHub 公共 v2 发布中版本最高的一项，而不是按重新发布的时间排序。
 pub(super) fn pick_v2_release(
     releases: &serde_json::Value,
     include_prerelease: bool,
 ) -> Option<(String, String, String, bool)> {
-    let list = releases.as_array()?;
-    for r in list {
-        let tag = r["tag_name"].as_str().unwrap_or("");
-        if !tag.starts_with("v2.") {
-            continue;
-        }
-        let prerelease = r["prerelease"].as_bool().unwrap_or(false);
-        if prerelease && !include_prerelease {
-            continue;
-        }
-        let version = tag.trim_start_matches('v').to_string();
-        let notes = r["body"].as_str().unwrap_or("").to_string();
-        let url = r["html_url"].as_str().unwrap_or("").to_string();
-        return Some((version, notes, url, prerelease));
-    }
-    None
+    releases
+        .as_array()?
+        .iter()
+        .filter_map(|r| {
+            if r["draft"].as_bool() == Some(true) {
+                return None;
+            }
+            let tag = r["tag_name"].as_str()?.strip_prefix('v')?;
+            let (version, tag_is_pre) = published_v2_version(tag)?;
+            let prerelease = tag_is_pre || r["prerelease"].as_bool() == Some(true);
+            if prerelease && !include_prerelease {
+                return None;
+            }
+            let notes = r["body"].as_str().unwrap_or("");
+            let url = r["html_url"].as_str().unwrap_or("");
+            Some((
+                version.to_string(),
+                notes.to_string(),
+                url.to_string(),
+                prerelease,
+            ))
+        })
+        .max_by(|a, b| {
+            compare_versions(&a.0, &b.0)
+                .cmp(&0)
+                .then_with(|| b.3.cmp(&a.3))
+        })
 }
 
 /// 启动时更新检查的结果（`startup_update_check`，C# `AutoCheckUpdateOnStartupAsync`
@@ -231,6 +275,8 @@ fn startup_update_result(info: UpdateInfo, auto_download_install: bool) -> Start
         auto_download_install: info.can_install && auto_download_install,
         message: if info.available {
             format!("发现新版本 {}", info.latest_version)
+        } else if info.latest_version.is_empty() {
+            info.notes
         } else {
             "已是最新版本".to_string()
         },
@@ -244,8 +290,8 @@ fn startup_update_result(info: UpdateInfo, auto_download_install: bool) -> Start
 /// v2 线尚无发布时返回 `available=false` + `latest_version=""` + notes 明说
 /// “v2 线暂无发布”，而不是冒充“已是最新”。
 /// 网络/解析失败时返回 Err，不返回 `available=false` 冒充“已是最新”。
-/// async + `spawn_blocking`：原来是同步命令，R2 与 GitHub 两次请求最长
-/// 30s 全堵在 UI 线程上，更新页/GitHub 页的"检查中…"转个不停，连带
+/// async + `spawn_blocking`：原来是同步命令，R2 与 GitHub 请求
+/// 全堵在 UI 线程上，更新页/GitHub 页的"检查中…"转个不停，连带
 /// `get_changelog` 的"读取中…"也被堵住；还每次弹一个空白 curl.exe 窗口
 ///（现在请求走进程内 ureq、执行走阻塞线程池，两项都已消除）。
 #[tauri::command(rename_all = "snake_case")]
@@ -297,82 +343,86 @@ fn check_update_sources(
     mut get: impl FnMut(&str, u64) -> Result<String, String>,
 ) -> Result<UpdateInfo, String> {
     // ① R2 主源：v2 清单（pre-release 勾选或当前本身是预发布版时读 latest-pre.json）。
-    let want_pre = include_prerelease || current.contains('-');
+    let want_pre = include_prerelease
+        || published_v2_version(&current).map_or_else(|| current.contains('-'), |(_, pre)| pre);
     let manifest_name = if want_pre {
         "latest-pre.json"
     } else {
         "latest.json"
     };
-    if let Ok(body) =
-        get(&format!("{base}/v2/{manifest_name}"), HTTP_TIMEOUT_SECS)
-    {
-        if let Some((latest, file, size, sha256)) = parse_r2_manifest(&body) {
-            let available = compare_versions(&latest, &current) > 0;
-            return Ok(UpdateInfo {
-                available,
-                can_install: can_install_r2_update(available, &file, sha256.as_deref()),
-                release_url: None,
-                current_version: current,
-                latest_version: latest.clone(),
-                notes: format!("v2 线最新版本 {latest}（{file}）"),
-                is_prerelease: want_pre,
-                channel: "v2".to_string(),
-                source: "R2（v2 清单）".to_string(),
-                download_url: if file.is_empty() {
-                    String::new()
-                } else {
-                    format!("{base}/{file}")
-                },
-                size,
-                expected_sha256: sha256,
-                accelerated,
-                accelerated_domains,
+    let manifest_url = format!("{base}/v2/{manifest_name}");
+    let (r2_missing, r2_error) = match get(&manifest_url, HTTP_TIMEOUT_SECS) {
+        Ok(body) => {
+            let manifest = parse_r2_manifest(&body).and_then(|(latest, file, size, sha256)| {
+                let (_, is_pre) = published_v2_version(&latest)?;
+                // 预发布清单也可能镜像正式版；正式清单绝不能放行预发布。
+                let stem = format!("v2/EfootballBot-{latest}");
+                let portable = file.strip_prefix(&stem).is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case(".exe") || ext.eq_ignore_ascii_case(".zip")
+                });
+                if (!want_pre && is_pre)
+                    || !portable
+                    || !size.is_some_and(|n| n > 0 && n <= crate::http_client::MAX_DOWNLOAD_BYTES)
+                    || !can_install_r2_update(true, &file, sha256.as_deref())
+                {
+                    return None;
+                }
+                Some((latest, file, size, sha256, is_pre))
             });
-        }
-    }
-    // ①-b 尚未发正式版时，R2 的 v2/latest.json 会 404；先探测 v2/latest-pre.json，
-    // 避免直接打到未认证的 GitHub API 触发 HTTP 403 限流。
-    if !want_pre {
-        if let Ok(pre_body) =
-            get(&format!("{base}/v2/latest-pre.json"), HTTP_TIMEOUT_SECS)
-        {
-            if let Some((pre_ver, _, _, _)) = parse_r2_manifest(&pre_body) {
+            if let Some((latest, file, size, sha256, is_prerelease)) = manifest {
+                let available = compare_versions(&latest, &current) > 0;
                 return Ok(UpdateInfo {
-                    available: false,
-                    can_install: false,
+                    available,
+                    can_install: available,
                     release_url: None,
                     current_version: current,
-                    latest_version: pre_ver.clone(),
-                    notes: format!(
-                        "v2 线目前仅有预发布版 {pre_ver}；开启上方「包含测试版（pre-release）」即可检查并更新"
-                    ),
-                    is_prerelease: true,
+                    latest_version: latest.clone(),
+                    notes: format!("v2 线最新版本 {latest}（{file}）"),
+                    is_prerelease,
                     channel: "v2".to_string(),
-                    source: "R2（v2 预发布清单）".to_string(),
-                    download_url: String::new(),
-                    size: None,
-                    expected_sha256: None,
+                    source: "R2（v2 清单）".to_string(),
+                    download_url: format!("{base}/{file}"),
+                    size,
+                    expected_sha256: sha256,
                     accelerated,
                     accelerated_domains,
                 });
             }
+            (false, format!("R2 {manifest_name} 无效或不符合所选通道"))
+        }
+        Err(error) => {
+            // 与 http_client 附带的 ureq 状态对应，只把确认的 404 当「不存在」。
+            let missing =
+                error == "请求失败：http status: 404" || error == "请求失败（HTTP 404 Not Found）";
+            (missing, format!("R2 {manifest_name}：{error}"))
+        }
+    };
+
+    // 正式用户不读预发布指针作兜底：它可能只是镜像，也可能尚未晋升。
+    // 必须先实际查询 GitHub 正式发布，不能用测试清单宣布正式版不存在。
+    let github_url = format!("https://api.github.com/repos/{repo}/releases?per_page=100");
+    let mut get_releases = |url: &str, timeout| -> Result<Vec<serde_json::Value>, String> {
+        let body = get(url, timeout)
+            .map_err(|e| format!("无法确认 v2 更新（{r2_error}；GitHub：{e}）"))?;
+        serde_json::from_str(&body)
+            .map_err(|e| format!("GitHub Releases 响应解析失败：{e}（{r2_error}）"))
+    };
+    let mut releases = serde_json::Value::Array(get_releases(&github_url, HTTP_TIMEOUT_SECS)?);
+    if releases.as_array().is_some_and(|items| items.len() >= 100)
+        && pick_v2_release(&releases, want_pre).is_none()
+    {
+        // 一整页测试版可能挡住最后一个正式版；限制额外查询次数与时长。
+        let next = get_releases(&format!("{github_url}&page=2"), 5)?;
+        let reached_limit = next.len() >= 100;
+        if let Some(items) = releases.as_array_mut() {
+            items.extend(next);
+        }
+        if reached_limit && pick_v2_release(&releases, want_pre).is_none() {
+            return Err(format!(
+                "无法确认 v2 更新（{r2_error}；在 GitHub 前 200 条发布中未找到所选通道）"
+            ));
         }
     }
-    // ② GitHub 兜底：Releases 列表里找 v2.* tag。
-    let list_body = get(
-        &format!("https://api.github.com/repos/{repo}/releases?per_page=20"),
-        HTTP_TIMEOUT_SECS,
-    )
-    .map_err(|e| {
-        if e.contains("403") {
-            "GitHub API 触发频率限制（HTTP 403），请稍后再试或开启「包含测试版」走 R2 通道"
-                .to_string()
-        } else {
-            format!("更新检查失败（R2 与 GitHub 均不可达）：{e}")
-        }
-    })?;
-    let releases: serde_json::Value = serde_json::from_str(&list_body)
-        .map_err(|e| format!("GitHub Releases 响应解析失败：{e}"))?;
     match pick_v2_release(&releases, want_pre) {
         Some((latest, notes, url, is_prerelease)) => {
             let available = compare_versions(&latest, &current) > 0;
@@ -394,18 +444,16 @@ fn check_update_sources(
             })
         }
         None => {
-            let notes = if !want_pre {
-                if let Some((pre_ver, _, _, _)) = pick_v2_release(&releases, true) {
-                    format!(
-                        "v2 线目前仅有预发布版 {pre_ver}；勾选上方「包含测试版（pre-release）」即可检查并更新"
-                    )
-                } else {
-                    "v2 线暂无发布（R2 的 v2 清单与 GitHub 的 v2 tag 均未找到；当前 2.0.0 是开发版，1.x 线的 1.2.x 不参与比较）"
-                        .to_string()
-                }
-            } else {
-                "v2 线暂无发布（R2 的 v2 清单与 GitHub 的 v2 tag 均未找到；当前 2.0.0 是开发版，1.x 线的 1.2.x 不参与比较）"
-                    .to_string()
+            if !r2_missing {
+                return Err(format!(
+                    "无法确认 v2 更新（{r2_error}；GitHub 未找到所选通道的 v2 发布）"
+                ));
+            }
+            let notes = match pick_v2_release(&releases, true) {
+                Some((pre_ver, _, _, true)) if !want_pre => format!(
+                    "未找到 v2 正式版；GitHub 有预发布版 {pre_ver}。如需查看，请开启「包含测试版（pre-release）」"
+                ),
+                _ => "R2 与 GitHub 暂未找到所选通道的 v2 发布。".to_string(),
             };
             Ok(UpdateInfo {
                 available: false,
@@ -1088,7 +1136,7 @@ mod tests {
         let (base, server) = serve(vec![
             ("/v2/latest-pre.json", "503 Service Unavailable", vec![]),
             (
-                "/repos/example/project/releases?per_page=20",
+                "/repos/example/project/releases?per_page=100",
                 "200 OK",
                 releases.to_vec(),
             ),
@@ -1114,23 +1162,203 @@ mod tests {
         assert!(!startup_update_result(info, true).auto_download_install);
     }
 
+    fn stable_check_with_fixture(
+        r2: Result<&str, &str>,
+        github: Result<&str, &str>,
+    ) -> Result<UpdateInfo, String> {
+        let mut calls = Vec::new();
+        let result = check_update_sources(
+            "2.0.1".into(),
+            "https://test.invalid",
+            "example/project",
+            false,
+            (false, 0),
+            |url, _| {
+                calls.push(url.to_string());
+                match url {
+                    "https://test.invalid/v2/latest.json" => {
+                        r2.map(str::to_string).map_err(str::to_string)
+                    }
+                    "https://api.github.com/repos/example/project/releases?per_page=100" => {
+                        github.map(str::to_string).map_err(str::to_string)
+                    }
+                    _ => panic!("stable check must not consult the preview manifest: {url}"),
+                }
+            },
+        );
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].ends_with("/v2/latest.json"));
+        assert!(calls[1].starts_with("https://api.github.com/"));
+        result
+    }
+
     #[test]
-    fn newer_r2_manifest_with_malformed_hash_never_arms_auto_install() {
-        let body = br#"{"version":"2.0.0-alpha.19","file":"v2/new.exe","sha256":"abcd"}"#;
-        let (base, server) = serve(vec![("/v2/latest-pre.json", "200 OK", body.to_vec())]);
+    fn stable_fallback_uses_actual_v2_releases_after_invalid_or_failed_r2() {
+        let releases = r#"[
+            {"tag_name":"v2.9.0-rc.1","prerelease":false},
+            {"tag_name":"v2.8.0","prerelease":false,"draft":true},
+            {"tag_name":"v2.7.0","prerelease":true},
+            {"tag_name":"v2.0.2-","prerelease":false},
+            {"tag_name":"v2.0.4.1","prerelease":false},
+            {"tag_name":"v2.0.2","prerelease":false},
+            {"tag_name":"v2.0.3","prerelease":false,
+             "html_url":"https://github.com/example/project/releases/tag/v2.0.3"}
+        ]"#;
+        let invalid_hash =
+            r#"{"version":"2.0.9","file":"v2/EfootballBot-2.0.9.exe","size":42,"sha256":"abcd"}"#;
+        let wrong_channel = format!(
+            r#"{{"version":"2.0.9-rc.1","file":"v2/EfootballBot-2.0.9-rc.1.exe","size":42,"sha256":"{}"}}"#,
+            "a".repeat(64)
+        );
+        let wrong_file = format!(
+            r#"{{"version":"2.0.9","file":"v2/EfootballBot-2.0.8.exe","size":42,"sha256":"{}"}}"#,
+            "a".repeat(64)
+        );
+        for manifest in [
+            Err("请求失败：http status: 404"),
+            Err("请求失败：http status: 503"),
+            Ok("broken-json"),
+            Ok(invalid_hash),
+            Ok(wrong_channel.as_str()),
+            Ok(wrong_file.as_str()),
+        ] {
+            let info = stable_check_with_fixture(manifest, Ok(releases)).unwrap();
+            assert_eq!(info.latest_version, "2.0.3");
+            assert!(info.available);
+            assert!(!info.is_prerelease);
+            assert!(!info.can_install);
+            assert!(info.download_url.is_empty());
+            assert!(info.release_url.is_some());
+            assert!(!startup_update_result(info, true).auto_download_install);
+        }
+    }
+
+    #[test]
+    fn stable_fallback_checks_one_extra_page_if_releases_are_all_previews() {
+        let first = serde_json::Value::Array(
+            (0..100)
+                .map(
+                    |n| serde_json::json!({"tag_name":format!("v2.1.0-rc.{n}"), "prerelease":true}),
+                )
+                .collect(),
+        )
+        .to_string();
         let info = check_update_sources(
-            "2.0.0-alpha.18".into(),
+            "2.0.1".into(),
+            "https://test.invalid",
+            "example/project",
+            false,
+            (false, 0),
+            |url, timeout| match url {
+                "https://test.invalid/v2/latest.json" => Err("请求失败：http status: 404".into()),
+                "https://api.github.com/repos/example/project/releases?per_page=100" => {
+                    Ok(first.clone())
+                }
+                "https://api.github.com/repos/example/project/releases?per_page=100&page=2" => {
+                    assert_eq!(timeout, 5);
+                    Ok(r#"[{"tag_name":"v2.0.2","prerelease":false}]"#.into())
+                }
+                _ => panic!("unexpected request {url}"),
+            },
+        )
+        .unwrap();
+        assert!(info.available && !info.is_prerelease && !info.can_install);
+        assert_eq!(info.latest_version, "2.0.2");
+    }
+
+    #[test]
+    fn stable_fallback_distinguishes_absent_from_unverified() {
+        let preview_json = r#"[{"tag_name":"v2.1.0-alpha.1","prerelease":true}]"#;
+        let missing = Err("请求失败：http status: 404");
+        let info = stable_check_with_fixture(missing, Ok(preview_json)).unwrap();
+        assert!(!info.is_prerelease && !info.available && !info.can_install);
+        assert!(info.latest_version.is_empty());
+        assert!(startup_update_result(info, true)
+            .message
+            .contains("未找到 v2 正式版"));
+
+        let outage = Err("请求失败：http status: 503");
+        for github in [
+            Ok(preview_json),
+            Err("请求失败：http status: 403"),
+            Ok("{}"),
+        ] {
+            let error = stable_check_with_fixture(outage, github).unwrap_err();
+            assert!(error.contains("503"));
+            assert!(!error.contains("仅有预发布版"));
+        }
+    }
+
+    #[test]
+    fn actual_http_404_does_not_look_like_a_transient_failure() {
+        let (base, server) = serve(vec![
+            ("/v2/latest.json", "404 Not Found", vec![]),
+            (
+                "/repos/example/project/releases?per_page=100",
+                "200 OK",
+                b"[]".to_vec(),
+            ),
+        ]);
+        let info = check_update_sources(
+            "2.0.1".into(),
             &base,
             "example/project",
             false,
             (false, 0),
-            |url, _| crate::http_client::http_get(url, 3),
+            |url, _| {
+                let url = url.replacen("https://api.github.com", &base, 1);
+                crate::http_client::http_get(&url, 3)
+            },
         )
         .unwrap();
         server.join().unwrap();
-        assert!(info.available);
-        assert!(!info.can_install);
-        assert!(!startup_update_result(info, true).auto_download_install);
+        assert!(!info.available && !info.can_install);
+        assert!(info.latest_version.is_empty());
+    }
+
+    #[test]
+    fn preview_manifest_reports_real_channel_of_mirrored_stable_release() {
+        let body = format!(
+            r#"{{"version":"2.0.2","file":"v2/EfootballBot-2.0.2.exe","size":42,"sha256":"{}"}}"#,
+            "a".repeat(64)
+        );
+        let info = check_update_sources(
+            "2.0.1".into(),
+            "https://test.invalid",
+            "example/project",
+            true,
+            (false, 0),
+            |url, _| {
+                assert_eq!(url, "https://test.invalid/v2/latest-pre.json");
+                Ok(body.clone())
+            },
+        )
+        .unwrap();
+        assert!(info.available && info.can_install);
+        assert!(!info.is_prerelease);
+        assert_eq!(info.latest_version, "2.0.2");
+    }
+
+    #[test]
+    fn legacy_numeric_preview_uses_preview_pointer_without_manual_opt_in() {
+        let body = format!(
+            r#"{{"version":"2.0.2.4","file":"v2/EfootballBot-2.0.2.4.exe","size":42,"sha256":"{}"}}"#,
+            "a".repeat(64)
+        );
+        let info = check_update_sources(
+            "2.0.2.3".into(),
+            "https://test.invalid",
+            "example/project",
+            false,
+            (false, 0),
+            |url, _| {
+                assert_eq!(url, "https://test.invalid/v2/latest-pre.json");
+                Ok(body.clone())
+            },
+        )
+        .unwrap();
+        assert!(info.available && info.can_install && info.is_prerelease);
+        assert_eq!(info.latest_version, "2.0.2.4");
     }
 
     fn local_exe_update(base: &str, expected_size: u64, expected: String) -> UpdateInfo {

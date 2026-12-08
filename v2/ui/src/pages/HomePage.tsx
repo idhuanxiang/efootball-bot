@@ -7,7 +7,6 @@ import {
   friendlyInvokeError,
   getConfig,
   getDailyStats,
-  getLogs,
   getReadiness,
   launchGame,
   listModules,
@@ -16,14 +15,14 @@ import { useBotStatus } from "../botStatus";
 import type {
   BotEvent,
   DailyStats,
-  LogEntry,
   Readiness,
   UpdateInfo,
   UpdateProgress,
 } from "../api";
 import { useBotEvents } from "../events";
+import { useRuntimeLogHistory } from "../runtimeLogHistory";
+import { createSerialPolling } from "../serialPolling";
 import {
-  RUNTIME_LOG_HISTORY_LIMIT,
   formatStandardRuntimeLog,
   levelRank,
   passesStandardRuntimeLog,
@@ -138,6 +137,8 @@ function levelDotColor(level: string): string {
 // 模块级缓存避免每次切回首页都重复发网络请求。
 let homeUpdateChecked = false;
 let cachedHomeUpdate: UpdateInfo | null = null;
+// One real stats IPC slot even across route unmount/remount.
+const pollHomeStats = createSerialPolling<DailyStats>();
 
 export default function HomePage({
   onGoBot,
@@ -146,12 +147,17 @@ export default function HomePage({
   onGoBot: (moduleId?: string) => void;
   onGoUpdate: () => void;
 }) {
-  const [stats, setStats] = useState<DailyStats | null>(null);
-  const [statsError, setStatsError] = useState<string | null>(null);
-  // B1：曲线区间与模式筛选（默认 7 天全模式，与旧行为一致；切换后
-  // loadStats 按新参数取数，5s 轮询也跟着新参数走）。
+  // B1：区间/模式与数据一起存储，切换后不拿上一组数据绘制新曲线。
   const [statsDays, setStatsDays] = useState<7 | 30>(7);
   const [statsMode, setStatsMode] = useState<ModeId>("all");
+  const queryKey = `${statsDays}:${statsMode}`;
+  const [statsResult, setStatsResult] = useState<{
+    key: string;
+    data: DailyStats | null;
+    error: string | null;
+  } | null>(null);
+  const stats = statsResult?.key === queryKey ? statsResult.data : null;
+  const statsError = statsResult?.key === queryKey ? statsResult.error : null;
   // 状态来自共享 BotStatusProvider（全应用唯一的 1s 轮询），本页
   // 不再自己轮询 bot_status；“继续上次”的启动结果经 updateStatus
   // 并入共享态。
@@ -169,7 +175,6 @@ export default function HomePage({
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
   const [modules, setModules] = useState<BotModule[]>([]);
   const [switchModule, setSwitchModule] = useState("");
-  const [events, setEvents] = useState<LogEntry[]>([]);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
   const [applying, setApplying] = useState(false);
@@ -178,6 +183,7 @@ export default function HomePage({
   );
   // B8：事件流连上后用 bot-event（结构化），未连上时回退 get_logs 轮询。
   const { events: liveEvents, connected: eventsConnected } = useBotEvents();
+  const events = useRuntimeLogHistory(eventsConnected, 5000);
   const recentRows = useMemo(() => {
     const seen = new Set<string>();
     const merged = [...liveEvents, ...events].filter((event) => {
@@ -190,37 +196,6 @@ export default function HomePage({
     return toRecentRows(merged);
   }, [liveEvents, events]);
 
-  const loadStats = useCallback(async () => {
-    try {
-      const d = sanitizeStats(await getDailyStats(statsDays, statsMode));
-      setStats((prev) => (sameDailyStats(prev, d) ? prev : d));
-      setStatsError(null);
-    } catch (err) {
-      setStatsError(friendlyInvokeError(err));
-    }
-  }, [statsDays, statsMode]);
-
-  const loadEvents = useCallback(async () => {
-    try {
-      const entries = await getLogs(RUNTIME_LOG_HISTORY_LIMIT);
-      const next = entries.filter(passesStandardRuntimeLog);
-      // 回退轮询：内容不变时不换引用，最近事件区不重渲染。
-      setEvents((prev) =>
-        prev.length === next.length &&
-        prev.every(
-          (e, i) =>
-            e.ts === next[i].ts &&
-            e.level === next[i].level &&
-            e.message === next[i].message,
-        )
-          ? prev
-          : next,
-      );
-    } catch {
-      /* 最近事件读不到时静默留空，不刷屏 */
-    }
-  }, []);
-
   const loadReady = useCallback(async () => {
     try {
       setReady(await getReadiness());
@@ -230,11 +205,20 @@ export default function HomePage({
     }
   }, []);
 
-  useEffect(() => {
-    void loadStats();
-    const t = window.setInterval(loadStats, 5000);
-    return () => window.clearInterval(t);
-  }, [loadStats]);
+  useEffect(() => pollHomeStats({
+    request: async () => sanitizeStats(await getDailyStats(statsDays, statsMode)),
+    accept: (data) => setStatsResult((prev) =>
+      prev?.key === queryKey && prev.error === null && sameDailyStats(prev.data, data)
+        ? prev
+        : { key: queryKey, data, error: null },
+    ),
+    failed: (err) => setStatsResult((prev) => ({
+      key: queryKey,
+      data: prev?.key === queryKey ? prev.data : null,
+      error: friendlyInvokeError(err),
+    })),
+    delay: 5000,
+  }), [queryKey, statsDays, statsMode]);
 
   useEffect(() => {
     void loadReady();
@@ -244,14 +228,6 @@ export default function HomePage({
         /* 快捷卡失败时只留“继续上次”，不阻塞首页 */
       });
   }, [loadReady]);
-
-  // B8：事件流未连上时才轮询 get_logs 做回退；连上后停轮询，走 bot-event。
-  useEffect(() => {
-    void loadEvents();
-    if (eventsConnected) return;
-    const t = window.setInterval(loadEvents, 5000);
-    return () => window.clearInterval(t);
-  }, [loadEvents, eventsConnected]);
 
   // A8：新版本横幅只在检查到可用更新时出现；遵守 Update.CheckOnStartup。
   useEffect(() => {

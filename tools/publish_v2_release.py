@@ -1,0 +1,210 @@
+"""Publish a tagged V2 release; never replace versioned assets."""
+import argparse
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+from urllib.request import urlopen
+
+
+VERSION = re.compile(r"2\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.[0-9]+|-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?")
+MISSING = re.compile(r"\((?:404|NoSuchKey|NotFound)\)")
+
+
+def version_key(version):
+    if not VERSION.fullmatch(version):
+        raise ValueError(f"Invalid V2 version: {version!r}")
+    numbers, _, pre = version.partition("-")
+    base = tuple(map(int, numbers.split(".")))
+    ids = pre.split(".") if pre else []
+    if any(p.isdigit() and len(p) > 1 and p.startswith("0") for p in ids):
+        raise ValueError(f"Invalid numeric prerelease identifier: {version!r}")
+    pre_key = tuple((0, int(p)) if p.isdigit() else (1, p) for p in ids)
+    return base, not pre, pre_key
+
+
+def is_preview(version):
+    return "-" in version or version.count(".") == 3
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        result = sha256()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            result.update(chunk)
+        return result.hexdigest()
+
+
+def invoke(*args, allow_missing=False):
+    proc = subprocess.run(args, capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", check=False)
+    if proc.returncode:
+        if allow_missing and MISSING.search(proc.stderr):
+            return None
+        raise RuntimeError(f"{' '.join(args[:3])} exited {proc.returncode}: {proc.stderr.strip()}")
+    return proc.stdout
+
+
+class Publisher:
+    def __init__(self, env, args, scratch):
+        self.repo = env["GITHUB_REPOSITORY"]
+        self.commit = env["GITHUB_SHA"]
+        self.tag = env["GITHUB_REF_NAME"]
+        self.version = self.tag.removeprefix("v")
+        if self.tag != f"v{self.version}":
+            raise ValueError("Expected a v2.* tag")
+        version_key(self.version)
+        self.preview = is_preview(self.version)
+        self.endpoint = env["R2_ENDPOINT"]
+        self.bucket = env["R2_BUCKET"]
+        self.public_base = env["R2_PUBLIC_BASE"].rstrip("/")
+        if (not self.bucket or not self.endpoint or not self.public_base
+                or not env.get("AWS_ACCESS_KEY_ID") or not env.get("AWS_SECRET_ACCESS_KEY")):
+            raise RuntimeError("Missing R2 publishing configuration")
+        self.scratch = scratch
+        self.notes = args.notes
+        self.exe = args.assets / f"EfootballBot-{self.version}.exe"
+        self.assets = sorted(p for p in args.assets.iterdir() if p.is_file())
+        if self.exe not in self.assets or not any(p.name.endswith("-setup.exe") for p in self.assets):
+            raise RuntimeError("Missing portable EXE or NSIS installer")
+        self.artifacts = {p.name: (p.stat().st_size, digest(p)) for p in self.assets}
+        self.manifest = {
+            "version": self.version,
+            "file": f"v2/{self.exe.name}",
+            "sha256": self.artifacts[self.exe.name][1],
+            "size": self.artifacts[self.exe.name][0],
+        }
+
+    def gh(self, *args):
+        return invoke("gh", *args)
+
+    def aws(self, op, key, *args, allow_missing=False):
+        raw = invoke("aws", "s3api", op, "--bucket", self.bucket, "--key", key,
+                     "--endpoint-url", self.endpoint, "--region", "auto", "--output", "json",
+                     *args, allow_missing=allow_missing)
+        return None if raw is None else json.loads(raw or "{}")
+
+    def verify_tag(self):
+        target = json.loads(self.gh("api", f"repos/{self.repo}/commits/{self.tag}"))
+        if target["sha"] != self.commit:
+            raise RuntimeError(f"Tag {self.tag} no longer points at this workflow commit")
+
+    def get_release(self):
+        # Tag endpoint can omit draft releases. The authenticated release list includes them.
+        raw = self.gh("api", "--paginate", "--slurp", f"repos/{self.repo}/releases?per_page=100")
+        matches = [r for page in json.loads(raw) for r in page if r["tag_name"] == self.tag]
+        if len(matches) > 1:
+            raise RuntimeError(f"Multiple releases for {self.tag}")
+        return matches[0] if matches else None
+
+    def stage_github(self):
+        current = self.get_release()
+        if current is None:
+            options = ["--notes-file", self.notes] if self.notes else ["--generate-notes"]
+            self.gh("release", "create", self.tag, "--verify-tag", "--draft", "--repo", self.repo,
+                    *(["--prerelease"] if self.preview else []), *options)
+            current = self.get_release()
+        if not current or bool(current["prerelease"]) != self.preview:
+            raise RuntimeError("GitHub release channel does not match the tag")
+        existing = self.verify_github_assets(current, allow_missing=current["draft"])
+        for asset in self.assets:
+            if asset.name not in existing:
+                # No --clobber: an existing release asset is never replaced.
+                self.gh("release", "upload", self.tag, str(asset), "--repo", self.repo)
+        current = self.get_release()
+        self.verify_github_assets(current)
+        return current
+
+    def verify_github_assets(self, release, allow_missing=False):
+        existing = {a["name"]: a for a in release["assets"]}
+        if set(existing) - self.artifacts.keys():
+            raise RuntimeError("GitHub release contains unexpected assets")
+        for name, (size, checksum) in self.artifacts.items():
+            a = existing.get(name)
+            if a is None and allow_missing:
+                continue
+            if not a or a["state"] != "uploaded" or a["size"] != size or a.get("digest") != f"sha256:{checksum}":
+                raise RuntimeError(f"GitHub asset missing or hash mismatch: {name}; refusing to overwrite")
+        return existing
+
+    def stage_object(self, asset, key):
+        size, checksum = self.artifacts[asset.name]
+        meta = self.aws("head-object", key, allow_missing=True)
+        if meta is None:
+            self.aws("put-object", key, "--body", str(asset), "--if-none-match", "*",
+                     "--metadata", f"sha256={checksum}", "--content-type", "application/octet-stream",
+                     "--cache-control", "public, max-age=31536000, immutable")
+        elif (meta["ContentLength"] != size
+              or (meta.get("Metadata", {}).get("sha256") or checksum) != checksum):
+            raise RuntimeError(f"R2 {key} already exists with different contents; bump the version")
+        # Check the served bytes, not just the uploaded object's metadata.
+        tmp = self.scratch / "download"
+        with urlopen(f"{self.public_base}/{key}", timeout=60) as response, tmp.open("wb") as out:
+            for chunk in iter(lambda: response.read(1024 * 1024), b""):
+                out.write(chunk)
+        if tmp.stat().st_size != size or digest(tmp) != checksum:
+            raise RuntimeError(f"R2 public asset mismatch: {key}; refusing to advance channel")
+
+    def plan_pointer(self, pointer, allow_newer=False):
+        file = self.scratch / "old-manifest.json"
+        meta = self.aws("get-object", pointer, str(file), allow_missing=True)
+        if meta is None:
+            return ("--if-none-match", "*")
+        old = json.loads(file.read_text(encoding="utf-8-sig"))
+        new_key, old_key = version_key(self.version), version_key(old["version"])
+        if old_key > new_key:
+            if allow_newer:
+                print(f"Keeping newer preview {old['version']} on {pointer}", flush=True)
+                return None
+            raise RuntimeError(f"Refusing to downgrade {pointer} from {old['version']} to {self.version}")
+        if old_key == new_key:
+            if old != self.manifest:
+                raise RuntimeError(f"{pointer} already advertises a different package for {self.tag}")
+            return None
+        return ("--if-match", meta["ETag"])
+
+    def run(self):
+        self.verify_tag()
+        channels = {"v2/latest-pre.json": not self.preview}
+        if not self.preview:
+            channels = {"v2/latest.json": False, **channels}
+        pointers = {key: params for key, allow in channels.items()
+                    if (params := self.plan_pointer(key, allow)) is not None}
+        # Writing a private draft is our GitHub write-permission check. Never move
+        # an updater pointer if that fails, or while GitHub is still only a draft.
+        release = self.stage_github()
+        self.stage_object(self.exe, self.manifest["file"])
+        for asset in self.assets:
+            if re.fullmatch(r"patch-[0-9A-Za-z.-]+\.bin", asset.name):
+                self.stage_object(asset, f"v2/patches/{asset.name}")
+        self.verify_tag()
+        if release["draft"]:
+            self.gh("release", "edit", self.tag, "--draft=false", "--repo", self.repo,
+                    "--latest=false" if self.preview else "--latest")
+        public = json.loads(self.gh("api", f"repos/{self.repo}/releases/tags/{self.tag}"))
+        if public["draft"] or bool(public["prerelease"]) != self.preview:
+            raise RuntimeError("GitHub release is not visible on the expected channel")
+        self.verify_github_assets(public)
+        data = self.scratch / "new-manifest.json"
+        data.write_text(json.dumps(self.manifest, separators=(",", ":")), encoding="utf-8")
+        # Each compare-and-swap prevents overwriting an externally advanced feed.
+        # If a transient pointer write fails, GitHub and immutable files remain
+        # usable; an identical rerun safely finishes the missing pointer(s).
+        for key, params in pointers.items():
+            self.aws("put-object", key, "--body", str(data), *params,
+                     "--content-type", "application/json", "--cache-control", "no-cache")
+            with urlopen(f"{self.public_base}/{key}", timeout=30) as response:
+                if json.load(response) != self.manifest:
+                    raise RuntimeError(f"R2 public pointer verification failed: {key}")
+        print(f"Verified GitHub Release and R2 for {self.tag}", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--assets", type=Path, required=True)
+    parser.add_argument("--notes")
+    with tempfile.TemporaryDirectory(prefix="v2-release-") as target:
+        Publisher(os.environ, parser.parse_args(), Path(target)).run()

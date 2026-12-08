@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { friendlyInvokeError, getLogs, isTauri } from "../api";
 import type { BotEvent, LogEntry } from "../api";
 import { useBotEvents } from "../events";
+import { createSerialPolling } from "../serialPolling";
 import { FILTER_MIN_RANK, levelColor, levelRank } from "../logLevel";
 import { openStandaloneWindow } from "../openWindow";
 import {
@@ -25,6 +26,7 @@ import {
  * B7：右上角“独立窗口”在新窗口打开本页（log-window）。
  */
 type LogFilter = "All" | "Key" | "Warn";
+const pollStandaloneLogs = createSerialPolling<LogEntry[] | undefined>();
 
 const FILTERS: { id: LogFilter; name: string }[] = [
   { id: "All", name: "全部" },
@@ -106,27 +108,20 @@ export default function LogsPage() {
   // 仍隐藏，新到的行正常显示；文件本身不动。
   const clearedKeysRef = useRef<Set<string>>(new Set());
 
-  const load = useCallback(async () => {
-    if (document.hidden) return;
-    try {
-      const entries = await getLogs(200);
-      // 2s 轮询全量取回：内容不变（无新日志）时不换引用，200 行
-      // 列表 + 合并 + 过滤整条链都不重算、不重渲染。
+  useEffect(() => pollStandaloneLogs({
+    request: () => document.hidden ? Promise.resolve(undefined) : getLogs(200),
+    accept: (entries) => {
+      if (!entries) return;
+      setError(null);
+      // 内容不变时不换引用，列表 + 合并 + 过滤不用重算。
       const fp = entries.map(entryKey).join("\n");
       if (fpRef.current === fp) return;
       fpRef.current = fp;
       setLogs(entries);
-      setError(null);
-    } catch (err) {
-      setError(friendlyInvokeError(err));
-    }
-  }, []);
-
-  useEffect(() => {
-    void load();
-    const t = window.setInterval(load, 2000);
-    return () => window.clearInterval(t);
-  }, [load]);
+    },
+    failed: (err) => setError(friendlyInvokeError(err)),
+    delay: 2000,
+  }), []);
 
   // 关键词筛选 150ms 防抖（与设置搜索同款口径）。
   useEffect(() => {

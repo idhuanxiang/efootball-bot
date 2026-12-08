@@ -698,6 +698,7 @@ impl NetMonitor {
                 st.local_ips = local_ipv4();
                 st.game_ports = game_ports();
                 st.relay_ports = accelerator_ports();
+                st.capture_attached = true;
             }
             let shared = Arc::clone(&self.shared);
             cap.start(move |frame| {
@@ -707,30 +708,31 @@ impl NetMonitor {
                 let now = now_ms();
                 let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
                 let s = &mut *shared;
+                if !s.capture_attached {
+                    return;
+                }
                 s.flows
                     .on_packet(&pkt, &s.local_ips, &s.game_ports, &s.relay_ports, now);
             });
             self.capture = Some(cap);
-            self.shared
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .capture_attached = true;
             Ok(())
         }
     }
 
     /// 停抓包（幂等；`stop()` 内部也会调）。
     pub fn stop_capture(&mut self) {
+        // Stop callbacks waiting on the shared flow lock from mutating the
+        // stopped capture; drop that lock before waiting for worker exit.
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .capture_attached = false;
         #[cfg(windows)]
         {
             if let Some(mut cap) = self.capture.take() {
                 cap.stop();
             }
         }
-        self.shared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .capture_attached = false;
     }
 
     /// 最新聚合快照（监控中为各目标聚合，未启动时为默认快照）。

@@ -119,7 +119,7 @@ export default function UpdatePage({
   // 新实例，await 不会 resolve；失败时 reject，原因直接展示。
   const onApply = useCallback(async () => {
     if (!info?.available) {
-      setApplyMsg("当前已是最新版本，无需更新。");
+      setApplyMsg(info?.latest_version ? "所选通道暂无更高版本。" : "未找到所选通道的发布版本。");
       return;
     }
     if (!info.can_install) {
@@ -344,9 +344,9 @@ export default function UpdatePage({
               <div>
                 {info.available
                   ? `发现新版本 ${info.latest_version}${info.is_prerelease ? "（预发布）" : ""}，当前 ${info.current_version}。`
-                  : info.is_prerelease
-                    ? `最新为预发布 ${info.latest_version}，当前 ${info.current_version} 已是最新正式版。`
-                    : `已是最新版本（${info.current_version}）。`}
+                  : !info.latest_version
+                    ? "未找到所选通道的发布版本。"
+                    : `所选通道暂无更高版本（当前 ${info.current_version}）。`}
               </div>
               {info.available && !info.can_install ? (
                 <div className="mt-1 text-xs">

@@ -32,6 +32,9 @@ pub mod store;
 #[cfg(windows)]
 pub mod capture;
 
+#[cfg(any(windows, test))]
+mod capture_shutdown;
+
 #[cfg(windows)]
 pub use capture::{PcapCapture, CAPTURE_FILTER, CAPTURE_SNAPLEN, MAX_CAPTURE_DEVICES};
 

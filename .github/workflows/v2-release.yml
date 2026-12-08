@@ -5,6 +5,10 @@ on:
     tags: ['v2.*']
   workflow_dispatch:
 
+concurrency:
+  group: v2-release-publish
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
@@ -14,6 +18,15 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify release tag format
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_NAME -cnotmatch '^v2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.[0-9]+|-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
+            throw 'Expected a valid v2 release tag'
+          }
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -38,6 +51,11 @@ jobs:
         with:
           workspaces: v2
 
+      - name: Test weekly OCR against real screenshots
+        env:
+          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
+        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --test weekly_ocr
+
       - name: Test in-process Rust OCR
         env:
           ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
@@ -61,7 +79,7 @@ jobs:
       - name: Build v2 release binary
         shell: pwsh
         run: |
-          $tag = '${{ github.ref_name }}'
+          $tag = $env:GITHUB_REF_NAME
           if ($tag -like 'v2.*') {
             $appVer = $tag.TrimStart('v')
             $env:EFOOTBALL_APP_VERSION = $appVer
@@ -75,7 +93,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = '${{ github.ref_name }}'
+          $tag = $env:GITHUB_REF_NAME
           $ver = if ($tag -like 'v*') { $tag.TrimStart('v') } else { '2.0.0-manual' }
           New-Item -ItemType Directory -Force -Path release-v2 | Out-Null
           $srcExe = 'v2/target/release/efootball-bot.exe'
@@ -110,7 +128,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = '${{ github.ref_name }}'
+          $tag = $env:GITHUB_REF_NAME
           $cur = $tag.TrimStart('v')
           $prevTag = $null
           try {
@@ -130,67 +148,6 @@ jobs:
           dotnet run --project tools/PatchGen -c Release -- "prev-v2/EfootballBot-$prev.exe" "release-v2/EfootballBot-$cur.exe" "release-v2/$patchName"
           Write-Host "v2 delta patch built: release-v2/$patchName"
 
-      - name: Publish v2 channel to Cloudflare R2
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
-          R2_BUCKET: ${{ secrets.R2_BUCKET }}
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          if (-not $env:AWS_ACCESS_KEY_ID) {
-            Write-Host 'R2 secrets not configured, skipping v2 R2 publish.'
-            exit 0
-          }
-          $tag = '${{ github.ref_name }}'
-          if ($tag -notlike 'v2.*') {
-            Write-Host "Manual dispatch without v2.* tag ($tag), skipping R2 publish."
-            exit 0
-          }
-          $ver = $tag.TrimStart('v')
-          $isPre = $tag -like '*-*' -or $tag -match '^v\d+\.\d+\.\d+\.\d+$'
-          $exe = "release-v2/EfootballBot-$ver.exe"
-          $sha = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
-          $size = (Get-Item $exe).Length
-          $fileKey = "v2/EfootballBot-$ver.exe"
-          $bucket = "s3://$env:R2_BUCKET"
-
-          function Push-Object([string]$src, [string]$key, [string]$ctype, [string]$cache, [string]$shaMeta) {
-            $args = @('s3','cp',$src,"$bucket/$key",'--endpoint-url',$env:R2_ENDPOINT,'--region','auto',
-                      '--content-type',$ctype,'--cache-control',$cache)
-            if ($shaMeta) { $args += @('--metadata',"sha256=$shaMeta") }
-            & aws @args
-            if ($LASTEXITCODE -ne 0) { throw "R2 上传失败：$key" }
-            Write-Host "R2 uploaded: $key"
-          }
-
-          $headJson = & aws s3api head-object --bucket $env:R2_BUCKET --key $fileKey --endpoint-url $env:R2_ENDPOINT 2>$null
-          if ($LASTEXITCODE -eq 0 -and $headJson) {
-            $existing = $headJson | ConvertFrom-Json
-            $existingSha = ''
-            try { $existingSha = [string]$existing.Metadata.sha256 } catch { }
-            if ($existingSha -and $existingSha -ne $sha) {
-              throw "R2 已存在 $fileKey（sha256 $existingSha，本次 $sha），拒绝覆盖 immutable 缓存，请先升版本号。"
-            }
-          }
-
-          Push-Object $exe $fileKey 'application/octet-stream' 'public, max-age=31536000, immutable' $sha
-          foreach ($p in (Get-ChildItem 'release-v2/patch-*.bin' -ErrorAction SilentlyContinue)) {
-            $patchSha = (Get-FileHash -Algorithm SHA256 $p.FullName).Hash.ToLower()
-            Push-Object $p.FullName "v2/patches/$($p.Name)" 'application/octet-stream' 'public, max-age=31536000, immutable' $patchSha
-          }
-          $manifest = @{ version = $ver; file = $fileKey; sha256 = $sha; size = $size } | ConvertTo-Json -Compress
-          Set-Content -Path latest-pre.json -Value $manifest -Encoding ascii
-          Push-Object 'latest-pre.json' 'v2/latest-pre.json' 'application/json' 'no-cache' ''
-          if (-not $isPre) {
-            Set-Content -Path latest.json -Value $manifest -Encoding ascii
-            Push-Object 'latest.json' 'v2/latest.json' 'application/json' 'no-cache' ''
-          }
-          Write-Host "R2 v2 published: $tag ($fileKey)"
-
-          # Keep existing packages: the stable manifest may reference an older build.
-
       - name: Read release notes from changelog
         id: notes
         shell: pwsh
@@ -206,14 +163,22 @@ jobs:
             Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "path=$notes"
           }
 
-      - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v2.')
-        uses: softprops/action-gh-release@v2
+      - uses: actions/setup-python@v5
         with:
-          files: release-v2/*
-          target_commitish: ${{ github.sha }}
-          fail_on_unmatched_files: true
-          make_latest: ${{ contains(github.ref_name, '-') && 'false' || 'true' }}
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          body_path: ${{ steps.notes.outputs.path }}
-          generate_release_notes: ${{ steps.notes.outputs.path == '' }}
+          python-version: '3.12'
+
+      - name: Publish and verify GitHub and R2 before promoting update pointers
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_PUBLIC_BASE: https://pub-e6a361994f044baaaf4850ed7c9f2449.r2.dev
+          V2_NOTES_PATH: ${{ steps.notes.outputs.path }}
+        shell: pwsh
+        run: |
+          $publishArgs = @('tools/publish_v2_release.py', '--assets', 'release-v2')
+          if ($env:V2_NOTES_PATH) { $publishArgs += @('--notes', $env:V2_NOTES_PATH) }
+          python @publishArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

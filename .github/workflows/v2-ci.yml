@@ -10,10 +10,14 @@ on:
     paths:
       - 'v2/**'
       - '.github/workflows/v2-ci.yml'
+      - '.github/workflows/v2-release.yml'
+      - 'tools/*publish_v2_release.py'
   pull_request:
     paths:
       - 'v2/**'
       - '.github/workflows/v2-ci.yml'
+      - '.github/workflows/v2-release.yml'
+      - 'tools/*publish_v2_release.py'
   workflow_dispatch:
 
 permissions:
@@ -40,9 +44,16 @@ jobs:
         run: npm run build
         working-directory: v2/ui
 
-      - name: Test slow status polling
-        run: node --test tests/statusPolling.test.mjs tests/runtimeLogFilter.test.mjs
+      - name: Test frontend status and log polling
+        run: node --test
         working-directory: v2/ui
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify release publish order without publishing
+        run: python -B -m unittest discover -s tools -p test_publish_v2_release.py
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -51,6 +62,11 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: v2
+
+      - name: Test weekly OCR against real screenshots
+        env:
+          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
+        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --test weekly_ocr
 
       - name: Test in-process Rust OCR
         env:

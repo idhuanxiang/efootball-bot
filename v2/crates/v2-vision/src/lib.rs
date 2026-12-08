@@ -15,6 +15,7 @@ pub use vision_svc::ocr::Word;
 pub use vision_svc::preproc::Bgra;
 
 mod rust_ocr;
+mod weekly_text;
 
 /// 捕获后端偏好记录（`capture-backend.json`，C# `CaptureBackendMemory` 的 v2 版）。
 /// 纯文件 IO，与平台无关，故不在 `#[cfg(windows)]` 之内。
@@ -671,6 +672,11 @@ impl Vision {
         let engine = self.ocr.as_mut().ok_or("Rust OCR 模型未加载")?;
         let mut words = engine.recognize(img)?;
         self.reread_long_lines(img, &mut words);
+        if !self.stop_flag.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            if let Some(engine) = self.ocr.as_mut() {
+                weekly_text::reread(img, engine, &mut words);
+            }
+        }
         Ok(words)
     }
     /// Retry up to four fragmented lines even when the global per-frame option is off.

@@ -7,7 +7,6 @@ import {
   botSwitchScenario,
   friendlyInvokeError,
   getConfig,
-  getLogs,
   listModules,
   manualStopReport,
   previewStart,
@@ -20,6 +19,7 @@ import {
 import type { AppConfig, BotModule, BotStatus, LogEntry } from "../api";
 import { useBotStatus } from "../botStatus";
 import { useBotEvents } from "../events";
+import { useRuntimeLogHistory } from "../runtimeLogHistory";
 import {
   RUNTIME_LOG_HISTORY_LIMIT,
   formatQuietRuntimeLog,
@@ -227,12 +227,11 @@ const BotStatsGrid = memo(function BotStatsGrid({
 
 function BotRailLog({ tall }: { tall?: boolean }) {
   const { connected, events } = useBotEvents();
-  const [polled, setPolled] = useState<LogEntry[]>([]);
+  const polled = useRuntimeLogHistory(connected, 2000);
   const [filter, setFilter] = useState<RailLogFilter>("Normal");
   const [query, setQuery] = useState("");
   const [onlyAbnormal, setOnlyAbnormal] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
-  const fpRef = useRef<string | null>(null);
   const clearedMsRef = useRef(0);
   const [clearedAt, setClearedAt] = useState(0);
   // 回到最新：用户往上翻后不再自动跟随，新日志到时记未读数并浮出按钮。
@@ -241,30 +240,6 @@ function BotRailLog({ tall }: { tall?: boolean }) {
   const prevVisibleRef = useRef(0);
   const [atBottom, setAtBottom] = useState(true);
   const [unread, setUnread] = useState(0);
-
-  const load = useCallback(async () => {
-    try {
-      // 回填 1200 条：后端环形缓冲 2000，滚动上翻时按需加渲染窗口
-      //（原来取 300 条，翻到顶就没了，看着像“日志不完整”）。
-      const entries = await getLogs(RUNTIME_LOG_HISTORY_LIMIT);
-      const fp = entries
-        .map((e) => `${e.ts}|${e.level}|${e.message}`)
-        .join("\n");
-      if (fpRef.current === fp) return;
-      fpRef.current = fp;
-      setPolled(entries);
-    } catch {
-      /* 右栏日志读不到时静默留空，不刷屏 */
-    }
-  }, []);
-
-  // 事件流连上就不再轮询：只有连不上（纯浏览器预览 / listen 失败）才退回 2s 轮询。
-  useEffect(() => {
-    void load();
-    if (connected) return;
-    const t = window.setInterval(load, 2000);
-    return () => window.clearInterval(t);
-  }, [load, connected]);
 
   // 事件流 + 回填合并去重（事件最新在前，回填也是最新在前）。
   const merged = useMemo(() => {
@@ -283,6 +258,7 @@ function BotRailLog({ tall }: { tall?: boolean }) {
       seen.add(k);
       out.push(e);
     }
+    out.sort((a, b) => b.ts.localeCompare(a.ts));
     return out.slice(0, RUNTIME_LOG_HISTORY_LIMIT);
   }, [events, polled]);
 

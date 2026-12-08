@@ -5,7 +5,7 @@
 //! 找不到即返回 [`NetError::Unavailable`]（只显示、不崩）。
 //! 手工绑定最少需要的 pcap 函数：`pcap_findalldevs` / `pcap_freealldevs` /
 //! `pcap_open_live` / `pcap_compile` / `pcap_setfilter` / `pcap_next_ex` /
-//! `pcap_close` / `pcap_geterr`。
+//! `pcap_setnonblock` / `pcap_close` / `pcap_geterr`。
 //!
 //! 职责与 C# `InGameConnectionMonitor::Start` 相同：选出口网卡（用 UDP
 //! connect 探测 8.8.8.8 定出口 IP）+ TAP/TUN/WireGuard/Wintun/VPN 描述的
@@ -23,6 +23,7 @@ use std::time::Duration;
 use windows::core::{PCSTR, PCWSTR};
 use windows::Win32::Foundation::HMODULE;
 
+use crate::capture_shutdown::{join_until_finished, CapturePermit};
 use crate::error::NetError;
 use crate::parse::parse_udp_packet;
 
@@ -33,8 +34,11 @@ pub const CAPTURE_FILTER: &str =
 pub const CAPTURE_SNAPLEN: c_int = 65535;
 /// 最多同时抓的网卡数（出口网卡 + 虚拟网卡）。
 pub const MAX_CAPTURE_DEVICES: usize = 4;
-/// `pcap_open_live` 读超时（ms）：超时即返回，让循环有机会检查停止位。
+/// Npcap 缓冲超时，不作为停止的硬上限。
 const READ_TIMEOUT_MS: c_int = 500;
+const IDLE_DELAY: Duration = Duration::from_millis(10);
+const CAPTURE_STOP_BUDGET: Duration = Duration::from_millis(300);
+static CAPTURE_SLOT: AtomicBool = AtomicBool::new(false);
 
 // ---------------------------------------------------------------------------
 // 最小 pcap C 结构（只取用到的字段，布局与 wpcap 对齐）
@@ -81,18 +85,22 @@ struct BpfProgram {
 /// 不透明的 pcap 句柄类型：用 `u8` 作占位（从不解引用）。
 type PcapT = u8;
 
-/// 一个 pcap 句柄（`*mut PcapT` 的 newtype：原始指针本身不是 `Send`）。
-#[derive(Clone, Copy)]
-struct PcapHandle(*mut PcapT);
+/// Each native handle has exactly one owner; the DLL and restart permit
+/// outlive pcap_close, even if a stuck worker has been detached.
+struct PcapHandle {
+    raw: *mut PcapT,
+    lib: Arc<PcapLib>,
+    _permit: Arc<CapturePermit>,
+}
 
-impl PcapHandle {
-    fn as_ptr(self) -> *mut PcapT {
-        self.0
+impl Drop for PcapHandle {
+    fn drop(&mut self) {
+        unsafe { (self.lib.close)(self.raw) };
     }
 }
 
-// SAFETY：句柄只在抓包线程内调 `pcap_next_ex`；主线程只在 `join` 之后才
-// `pcap_close`，两者永不同时触碰同一句柄。
+// SAFETY: Before start, this handle is configured on the caller; afterwards
+// its one owner is the worker, which alone reads and closes it.
 unsafe impl Send for PcapHandle {}
 
 // ---------------------------------------------------------------------------
@@ -108,6 +116,7 @@ type PcapCompileFn =
 type PcapSetfilterFn = unsafe extern "C" fn(*mut PcapT, *mut BpfProgram) -> c_int;
 type PcapFreecodeFn = unsafe extern "C" fn(*mut BpfProgram);
 type PcapNextExFn = unsafe extern "C" fn(*mut PcapT, *mut *mut PcapPkthdr, *mut *const u8) -> c_int;
+type PcapSetNonblockFn = unsafe extern "C" fn(*mut PcapT, c_int, *mut c_char) -> c_int;
 type PcapCloseFn = unsafe extern "C" fn(*mut PcapT);
 type PcapGeterrFn = unsafe extern "C" fn(*mut PcapT) -> *const c_char;
 
@@ -120,13 +129,14 @@ struct PcapLib {
     setfilter: PcapSetfilterFn,
     freecode: PcapFreecodeFn,
     next_ex: PcapNextExFn,
+    setnonblock: PcapSetNonblockFn,
     close: PcapCloseFn,
     // pcap_geterr：加载时校验导出存在即可（错误文本走各函数的 errbuf），
     // 运行时不需要保存函数指针。
 }
 
 impl PcapLib {
-    /// 动态加载 `wpcap.dll` 并取全部 8 个函数指针；缺一个即失败。
+    /// 动态加载 `wpcap.dll` 并校验所需的函数。
     fn load() -> Result<Self, NetError> {
         use windows::Win32::System::LibraryLoader::LoadLibraryW;
         let wide: Vec<u16> = "wpcap.dll\0".encode_utf16().collect();
@@ -164,6 +174,8 @@ impl PcapLib {
             .ok_or_else(|| NetError::Unavailable("wpcap.dll 缺少 pcap_freecode".to_string()))?;
         let next_ex = unsafe { load_fn(module, b"pcap_next_ex\0") }
             .ok_or_else(|| NetError::Unavailable("wpcap.dll 缺少 pcap_next_ex".to_string()))?;
+        let setnonblock = unsafe { load_fn(module, b"pcap_setnonblock\0") }
+            .ok_or_else(|| NetError::Unavailable("wpcap.dll 缺少 pcap_setnonblock".to_string()))?;
         let close = unsafe { load_fn(module, b"pcap_close\0") }
             .ok_or_else(|| NetError::Unavailable("wpcap.dll 缺少 pcap_close".to_string()))?;
         // 校验 pcap_geterr 导出存在（运行时错误文本走 errbuf，不保存指针）。
@@ -179,6 +191,7 @@ impl PcapLib {
             setfilter,
             freecode,
             next_ex,
+            setnonblock,
             close,
         })
     }
@@ -230,22 +243,20 @@ struct DeviceInfo {
 /// `start` 后在后台线程里循环 `pcap_next_ex`，每帧经
 /// [`parse_udp_packet`] 解析后交给回调；`stop` 后线程退出并关闭全部句柄。
 pub struct PcapCapture {
-    lib: Arc<PcapLib>,
     handles: Vec<PcapHandle>,
     devices: Vec<String>,
     stop_flag: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
 }
 
-// SAFETY：句柄只在构造线程与抓包线程之间转移（start 时 move 进线程，
-// stop 时 join 后才在主线程关闭）；PcapLib 的函数指针是纯数据。
-unsafe impl Send for PcapCapture {}
-
 impl PcapCapture {
     /// 枚举并打开网卡：出口网卡优先，另加 TAP/TUN/WireGuard/Wintun/VPN
     /// 描述的网卡（最多 4 块）；混杂模式、snaplen 65535、设好过滤表达式。
     /// 启动失败返回 [`NetError::Unavailable`]（只显示、不崩）。
     pub fn open() -> Result<Self, NetError> {
+        let permit = CapturePermit::acquire(&CAPTURE_SLOT).ok_or_else(|| {
+            NetError::Unavailable("上一次抓包仍在使用或停止中，请稍后重试".to_string())
+        })?;
         let lib = Arc::new(PcapLib::load()?);
         let devices = Self::list_devices(&lib)?;
         if devices.is_empty() {
@@ -318,7 +329,15 @@ impl PcapCapture {
                 unsafe { (lib.close)(handle) };
                 continue;
             }
-            handles.push(PcapHandle(handle));
+            // In nonblocking mode pcap_next_ex returns 0 when the adapter is idle.
+            // Adapters that reject the mode retain the old read behavior; shutdown
+            // still never waits beyond its worker budget for those adapters.
+            let _ = unsafe { (lib.setnonblock)(handle, 1, errbuf.as_mut_ptr()) };
+            handles.push(PcapHandle {
+                raw: handle,
+                lib: Arc::clone(&lib),
+                _permit: Arc::clone(&permit),
+            });
             names.push(dev.name.clone());
         }
         if handles.is_empty() {
@@ -327,7 +346,6 @@ impl PcapCapture {
             ));
         }
         Ok(Self {
-            lib,
             handles,
             devices: names,
             stop_flag: Arc::new(AtomicBool::new(false)),
@@ -346,24 +364,34 @@ impl PcapCapture {
     where
         F: FnMut(&[u8]) + Send + 'static,
     {
-        if !self.threads.is_empty() {
+        // A stopped capture has permanently handed off its handles. Do not
+        // reset the stop bit and accidentally re-enable a detached old worker.
+        if !self.threads.is_empty() || self.handles.is_empty() {
             return;
         }
-        self.stop_flag.store(false, Ordering::SeqCst);
         let callback = Arc::new(Mutex::new(on_packet));
-        for handle in self.handles.iter().copied() {
-            let lib = Arc::clone(&self.lib);
+        for handle in self.handles.drain(..) {
             let stop_flag = Arc::clone(&self.stop_flag);
             let callback = Arc::clone(&callback);
             self.threads.push(thread::spawn(move || {
                 // 读取持续失败时只关闭当前网卡的读取线程。
-                let handle = handle.as_ptr();
+                // Capture the whole RAII owner, not just its raw pointer.
+                let owned = handle;
+                let handle = owned.raw;
                 let mut consecutive_errors: u32 = 0;
                 while !stop_flag.load(Ordering::SeqCst) {
                     let mut header: *mut PcapPkthdr = std::ptr::null_mut();
                     let mut data: *const u8 = std::ptr::null();
                     // SAFETY：handle 来自 open_live；header/data 由 pcap_next_ex 回填。
-                    let rc = unsafe { (lib.next_ex)(handle, &mut header, &mut data) };
+                    let rc = unsafe { (owned.lib.next_ex)(handle, &mut header, &mut data) };
+                    if stop_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if rc == 0 {
+                        consecutive_errors = 0;
+                        thread::sleep(IDLE_DELAY);
+                        continue;
+                    }
                     if rc < 0 {
                         consecutive_errors += 1;
                         thread::sleep(Duration::from_millis(10));
@@ -386,7 +414,9 @@ impl PcapCapture {
                         // N11：回调 panic 不再静默杀死捕获线程——捕获后丢弃该帧继续读。
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             let mut on_packet = callback.lock().unwrap_or_else(|e| e.into_inner());
-                            on_packet(frame);
+                            if !stop_flag.load(Ordering::SeqCst) {
+                                on_packet(frame);
+                            }
                         }));
                     }
                 }
@@ -394,16 +424,46 @@ impl PcapCapture {
         }
     }
 
-    /// 停止抓包线程并关闭全部句柄。
+    /// 请求停止，再使用一次共享截止时间等待读取线程。
+    /// 驱动仍阻塞时线程自行持有并最终关闭句柄，不阻塞退出或更新。
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
-        for h in self.threads.drain(..) {
-            let _ = h.join();
+        if let Some(cleanup) = self.close_unstarted_in_background() {
+            self.threads.push(cleanup);
         }
-        for &h in &self.handles {
-            unsafe { (self.lib.close)(h.0) };
+        if !join_until_finished(std::mem::take(&mut self.threads), CAPTURE_STOP_BUDGET) {
+            eprintln!("[v2-net] 抓包驱动未及时返回，后台等待关闭；暂不允许重复抓包");
         }
-        self.handles.clear();
+    }
+
+    /// Usually empty: NetMonitor starts immediately. Keep even the exceptional
+    /// open-without-start path's pcap_close off exit/update's calling thread.
+    fn close_unstarted_in_background(&mut self) -> Option<JoinHandle<()>> {
+        if self.handles.is_empty() {
+            return None;
+        }
+        let handles = std::mem::take(&mut self.handles);
+        // Only hand over the owners after a thread exists, so even a spawn
+        // failure cannot implicitly close them on the calling thread.
+        let (send, recv) = std::sync::mpsc::channel::<Vec<PcapHandle>>();
+        match thread::Builder::new()
+            .name("npcap-cleanup".to_string())
+            .spawn(move || drop(recv.recv()))
+        {
+            Ok(worker) => {
+                if let Err(e) = send.send(handles) {
+                    std::mem::forget(e.0);
+                }
+                Some(worker)
+            }
+            Err(e) => {
+                eprintln!("[v2-net] 无法启动抓包清理线程，将在进程退出时回收: {e}");
+                // Process exit will reclaim these handles. Keeping the permit
+                // prevents reopening or unloading the DLL prematurely.
+                std::mem::forget(handles);
+                None
+            }
+        }
     }
 
     fn list_devices(lib: &PcapLib) -> Result<Vec<DeviceInfo>, NetError> {
@@ -472,6 +532,8 @@ impl PcapCapture {
 
 impl Drop for PcapCapture {
     fn drop(&mut self) {
-        self.stop();
+        // Never wait in a destructor. Unfinished workers retain their own handles.
+        self.stop_flag.store(true, Ordering::SeqCst);
+        let _ = self.close_unstarted_in_background();
     }
 }
