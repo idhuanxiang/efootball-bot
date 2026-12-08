@@ -4082,7 +4082,10 @@ mod tests {
         let text = fs::read_to_string(&path).expect("日志文件应可读");
         assert!(text.contains("=== 会话开始"), "文件应有会话开始行");
         assert!(text.contains("=== 会话结束"), "文件应有会话结束行");
-        assert!(text.contains("version: \"2.0.0\""), "会话头应有版本");
+        assert!(
+            text.contains(&format!("version: \"{}\"", env!("CARGO_PKG_VERSION"))),
+            "会话头应有版本"
+        );
         assert!(text.contains("os: \""), "会话头应有系统");
     }
 

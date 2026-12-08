@@ -1011,7 +1011,10 @@ mod tests {
         let core = FileLoggerCore::new(&dir, true, "Debug", 10, 7, ROTATE_AT_BYTES);
         let path = core.current_path().expect("应有当前文件");
         let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains("version: \"2.0.0\""), "会话头应有版本");
+        assert!(
+            text.contains(&format!("version: \"{}\"", env!("CARGO_PKG_VERSION"))),
+            "会话头应有版本"
+        );
         assert!(text.contains("os: \""), "会话头应有系统");
         assert!(text.contains("exe: \""), "会话头应有 exe 文件名");
         fs::remove_dir_all(&dir).ok();
