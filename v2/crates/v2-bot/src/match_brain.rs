@@ -269,6 +269,7 @@ pub struct MatchBrain {
     queue: VecDeque<BotAction>,
     /// 队列所属的界面；页面变了就丢弃队列。
     queue_ctx: Option<PageKind>,
+    main_menu_lowered: bool,
     /// 当前同页 streak 的起始时刻（墙钟逃生用：B9）。
     streak_since: Option<Instant>,
     /// 上次 B 逃生的时刻（墙钟节流用：B9）。
@@ -305,6 +306,7 @@ impl MatchBrain {
             allow_match_skip: true,
             queue: VecDeque::new(),
             queue_ctx: None,
+            main_menu_lowered: false,
             streak_since: None,
             escape_back_at: None,
             escape_back_count: 0,
@@ -769,6 +771,9 @@ impl MatchBrain {
     /// 仅同步界面流程状态（`last_*_at`、`in_settlement_chain`），供引擎每拍无条件调用。
     /// 不递增 `screen_streak`（由 `decide_with_probes` 独占更新）。
     pub fn observe_page(&mut self, page: PageKind, obs: &Observation) {
+        if page != PageKind::MainMenu {
+            self.main_menu_lowered = false;
+        }
         let now = Instant::now();
         match page {
             PageKind::InMatch => self.last_in_match_at = Some(now),
@@ -1004,13 +1009,19 @@ impl MatchBrain {
         }
     }
 
-    /// 主菜单先归位到底部，再按已识别的「比赛」格位移动。
+    /// C# 主菜单入口：下移后先用新的底部画面定格，再执行左右归位动作。
     fn decide_main_menu(&mut self, obs: &Observation, streak: u32) -> BotAction {
         if let Some(action) = self.timed_escape(PageKind::MainMenu, NAV_ESCAPE_DURATION) {
+            self.main_menu_lowered = false;
             return action;
         }
+        if !self.main_menu_lowered {
+            self.main_menu_lowered = true;
+            return self.start_sequence(PageKind::MainMenu, &[const { BotAction::DpadDown }; 4]);
+        }
+        self.main_menu_lowered = false;
         let offset = crate::hub_tiles::main_menu_match_offset(obs).unwrap_or(0);
-        let mut actions = vec![BotAction::DpadDown; 4];
+        let mut actions = Vec::with_capacity(7 + offset);
         actions.extend(std::iter::repeat_n(BotAction::DpadLeft, 6));
         actions.extend(std::iter::repeat_n(BotAction::DpadRight, offset));
         actions.push(BotAction::Confirm.with_wait(if streak >= STUCK_STREAK { 5000 } else { 3000 }));

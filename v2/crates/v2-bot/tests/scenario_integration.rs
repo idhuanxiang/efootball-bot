@@ -134,11 +134,13 @@ fn match_modules_enter_from_main_menu_without_yolo_and_read_fresh_bottom_row() {
         for _ in 0..4 {
             assert_eq!(scenario.step(&menu, &cfg), BotAction::DpadDown, "{}", scenario.id());
         }
-        for _ in 0..6 {
+        // C 版在下移完成后读取底栏；左右归位过程的漏读不能改掉本次偏移。
+        assert_eq!(scenario.step(&ready, &cfg), BotAction::DpadLeft, "{}", scenario.id());
+        for _ in 1..6 {
             assert_eq!(scenario.step(&menu, &cfg), BotAction::DpadLeft, "{}", scenario.id());
         }
-        assert_eq!(scenario.step(&ready, &cfg), BotAction::DpadRight, "{}", scenario.id());
-        assert_eq!(scenario.step(&ready, &cfg), BotAction::Confirm, "{}", scenario.id());
+        assert_eq!(scenario.step(&menu, &cfg), BotAction::DpadRight, "{}", scenario.id());
+        assert_eq!(scenario.step(&menu, &cfg), BotAction::Confirm.with_wait(3000), "{}", scenario.id());
         let mut hub = obs(vec![
             w("比赛", 0.08, 0.08),
             w("活动", 0.10, 0.65),
@@ -226,7 +228,7 @@ fn my_league_full_match_two_rounds_then_stop_after_matches() {
     c.my_league.stop_after_matches = 2;
     // 第 1 场：主菜单 → 联赛主页 → 难度页 → 开赛 → 比赛中 → 终场。
     assert_eq!(s.step(&ml_main_menu(), &c), BotAction::DpadDown);
-    assert_eq!(pump(&mut s, &ml_main_menu(), &c, 10), BotAction::Confirm);
+    assert_eq!(pump(&mut s, &ml_main_menu(), &c, 10), BotAction::Confirm.with_wait(3000));
     assert_eq!(s.step(&ml_league_home(), &c), BotAction::DpadLeft);
     assert_eq!(pump(&mut s, &ml_league_home(), &c, 10), BotAction::Confirm);
     assert_eq!(s.step(&ml_difficulty(), &c), BotAction::DpadUp);
@@ -278,7 +280,7 @@ fn my_league_post_match_map_intercepts_after_full_time() {
     c.post_match_activity.auto_advance_weekly_tasks = true;
     // 先打完一轮到终场。
     assert_eq!(s.step(&ml_main_menu(), &c), BotAction::DpadDown);
-    assert_eq!(pump(&mut s, &ml_main_menu(), &c, 10), BotAction::Confirm);
+    assert_eq!(pump(&mut s, &ml_main_menu(), &c, 10), BotAction::Confirm.with_wait(3000));
     assert_eq!(s.step(&ml_league_home(), &c), BotAction::DpadLeft);
     assert_eq!(pump(&mut s, &ml_league_home(), &c, 10), BotAction::Confirm);
     assert_eq!(s.step(&ml_difficulty(), &c), BotAction::DpadUp);
@@ -890,7 +892,7 @@ fn weekly_handoff_switches_engine_to_league_and_league_finishes_match() {
     assert_eq!(engine.tick(&ml_main_menu()), BotAction::DpadDown);
     assert_eq!(
         tick_pump(&mut engine, &ml_main_menu(), 10),
-        BotAction::Confirm
+        BotAction::Confirm.with_wait(3000)
     );
     assert_eq!(engine.tick(&ml_league_home()), BotAction::DpadLeft);
     assert_eq!(

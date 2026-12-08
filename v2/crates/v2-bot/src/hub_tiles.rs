@@ -11,9 +11,9 @@
 
 use crate::Observation;
 
-const MAIN_MENU_LABELS: &[&str] = &["比赛", "我的球队", "合约", "合同", "任务", "每日小游戏"];
+const MAIN_MENU_LABELS: &[&str] = &["比赛", "我的球队", "合约", "任务", "每日小游戏"];
 
-/// 用归位后的底部一行定位「比赛」，排除顶栏和横幅里的同名词。
+/// C# FindMainMenuMatchOffset：下移后用底部一行定位「比赛」，排除顶栏和横幅。
 pub(crate) fn main_menu_match_offset(obs: &Observation) -> Option<usize> {
     let mut tiles = Vec::new();
     for word in &obs.words {
@@ -22,15 +22,17 @@ pub(crate) fn main_menu_match_offset(obs: &Observation) -> Option<usize> {
         }
         let label = crate::ocr_norm::normalize_text(&word.text);
         if MAIN_MENU_LABELS.contains(&label.as_str())
-            && !tiles.iter().any(|(x, t): &(f32, String)| {
-                *t == label || (*x - word_cx(word)).abs() < 0.02
+            && !tiles.iter().any(|(x, _): &(f32, String)| {
+                (*x - word_cx(word)).abs() < 0.02
             })
         {
             tiles.push((word_cx(word), label));
         }
     }
     tiles.sort_by(|a, b| a.0.total_cmp(&b.0));
-    if tiles.len() < 3 || tiles[0].0 > 0.28 {
+    let distinct: std::collections::HashSet<&str> =
+        tiles.iter().map(|(_, title)| title.as_str()).collect();
+    if distinct.len() < 3 || tiles.first().is_none_or(|(x, _)| *x > 0.28) {
         return None;
     }
     tiles.iter().position(|(_, label)| label == "比赛")
@@ -328,6 +330,23 @@ mod tests {
             0.60,
         )]);
         assert_eq!(visible_title_count(&desc), 0);
+    }
+
+    #[test]
+    fn c_main_menu_rejects_header_and_duplicate_labels() {
+        let two_labels = obs(vec![
+            w("比赛", 0.34, 0.76),
+            w("我的球队", 0.10, 0.76),
+            w("我的球队", 0.60, 0.76),
+            w("任务", 0.80, 0.10),
+        ]);
+        assert_eq!(main_menu_match_offset(&two_labels), None);
+        let third_label = obs(vec![
+            w("比赛", 0.34, 0.76),
+            w("我的球队", 0.10, 0.76),
+            w("任务", 0.60, 0.76),
+        ]);
+        assert_eq!(main_menu_match_offset(&third_label), Some(1));
     }
 
     #[test]
