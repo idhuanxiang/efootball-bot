@@ -70,7 +70,7 @@ use crate::match_brain::{MatchBrain, PageKind};
 use crate::own_window_guard::looks_like_own_gui;
 use crate::pad_rebuild::{PadRebuildAction, PadRebuildTracker};
 use crate::popup_brain::{PopupBrain, ReconnectVerdict, ReconnectWatch};
-use crate::probes::{compute_screen_probes, find_focused_slot};
+use crate::probes::{compute_screen_probes, inspect_hub_focus};
 use crate::scheduler::SessionScheduler;
 use crate::teaching::TeachingController;
 use crate::title_grace::TitleGrace;
@@ -274,6 +274,7 @@ pub struct BotEngine {
     last_ocr_frame: Option<u64>,
     /// One early inference is allowed after our input actually changes the UI.
     pending_ui_refresh: bool,
+    hub_focus_waited: bool,
     last_ocr_attempt_at: Option<Instant>,
     /// 上次 OCR 的词块（间隔内复用，避免同帧双跑 OCR）。
     last_words: Vec<Word>,
@@ -422,6 +423,7 @@ impl BotEngine {
             last_ocr_at: None,
             last_ocr_frame: None,
             pending_ui_refresh: false,
+            hub_focus_waited: false,
             last_ocr_attempt_at: None,
             last_words: Vec::new(),
             last_detects: Vec::new(),
@@ -516,6 +518,7 @@ impl BotEngine {
         match self.scenarios.iter().position(|s| s.id() == id) {
             Some(i) => {
                 self.active = Some(i);
+                self.hub_focus_waited = false;
                 self.scenarios[i].reset();
                 self.popup.reset();
                 self.match_brain.reset();
@@ -666,6 +669,7 @@ impl BotEngine {
         self.last_ocr_at = None;
         self.last_ocr_frame = None;
         self.pending_ui_refresh = false;
+        self.hub_focus_waited = false;
         self.last_ocr_attempt_at = None;
         self.last_words.clear();
         self.last_detect_frame = None;
@@ -1485,6 +1489,19 @@ impl BotEngine {
             }
         }
 
+        // Never spend the first ambiguous hub frame on queued navigation.
+        // On a persistently ambiguous layout, the next observation can still
+        // use the existing bounded fallback instead of waiting indefinitely.
+        let hub_focus_retry = obs.hub_focus_needs_retry && obs.focused_hub_slot.is_none()
+            && (page == PageKind::MatchHub
+                || crate::scenarios::classify_menu(obs) == crate::scenarios::MenuScreen::MatchHub);
+        if hub_focus_retry && !std::mem::replace(&mut self.hub_focus_waited, true) {
+            return BotAction::Wait(150);
+        }
+        if !hub_focus_retry {
+            self.hub_focus_waited = false;
+        }
+
         // ① 当前场景优先（C# `BotEngine.cs` + `MatchBrain.Decide.cs`：场景未接管且为
         // `HasConfirm`（排除难度选择页/画面设置弹窗/专属拦截）时再交给 `PopupBrain`）。
         if let Some(i) = self.active {
@@ -1955,7 +1972,7 @@ impl BotEngine {
         let evidence_stale = self.evidence_is_stale(frame_key, detect_enabled);
         // G01：像素探针（2px 步进）+ 磁贴焦点格 + 弹窗按钮探针。
         let probes = compute_screen_probes(frame, &words);
-        let focused_hub_slot = find_focused_slot(frame);
+        let (focused_hub_slot, _, hub_focus_needs_retry) = inspect_hub_focus(frame);
         let mut obs = Observation {
             words,
             detects,
@@ -1965,6 +1982,7 @@ impl BotEngine {
             height: frame.h,
             probes,
             focused_hub_slot,
+            hub_focus_needs_retry,
             popup_buttons: Vec::new(),
             ..Default::default()
         };
@@ -2696,6 +2714,22 @@ mod tests {
             words,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn borderline_hub_waits_once_for_a_fresh_observation() {
+        let mut engine = test_engine();
+        let hub = Observation {
+            hub_focus_needs_retry: true,
+            ..words_obs(&["比赛", "活动", "我的联赛"])
+        };
+        assert_eq!(engine.tick(&hub), BotAction::Wait(150));
+        let stale = Observation { evidence_stale: true, ..hub.clone() };
+        assert_eq!(engine.tick(&stale), BotAction::Wait(100));
+        assert_ne!(engine.tick(&hub), BotAction::Wait(150));
+        let certain = Observation { hub_focus_needs_retry: false, ..hub.clone() };
+        assert_ne!(engine.tick(&certain), BotAction::Wait(150));
+        assert_eq!(engine.tick(&hub), BotAction::Wait(150));
     }
 
     #[test]

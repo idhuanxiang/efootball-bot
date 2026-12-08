@@ -124,6 +124,8 @@ pub struct Observation {
     pub probes: ScreenProbes,
     /// 比赛页磁贴焦点格（G37：`probes::find_focused_slot`，`None` = 判不出）。
     pub focused_hub_slot: Option<usize>,
+    /// Borderline hub geometry failed both the exact reread and the white-ring check.
+    pub hub_focus_needs_retry: bool,
     /// 弹窗按钮（含像素亮度/青蓝探针，G14：引擎 `observe()` 算出；
     /// 为空 = 无像素输入，`PopupBrain` 走词路保守路径）。
     pub popup_buttons: Vec<PopupButton>,

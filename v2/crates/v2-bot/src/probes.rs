@@ -1601,6 +1601,10 @@ pub const HUB_SLOTS: [(f64, f64); 3] = [(0.050, 0.340), (0.355, 0.645), (0.650, 
 /// 2px 步进（C# 逐像素；2px 下阈值同口径，速度约 4 倍）。
 #[must_use]
 pub fn bright_percent(frame: &Frame, x0: f64, x1: f64, y0: f64, y1: f64) -> i32 {
+    bright_percent_at_step(frame, x0, x1, y0, y1, 2)
+}
+
+fn bright_percent_at_step(frame: &Frame, x0: f64, x1: f64, y0: f64, y1: f64, step: usize) -> i32 {
     let Some(v) = BgraView::from_frame(frame) else {
         return 0;
     };
@@ -1617,9 +1621,9 @@ pub fn bright_percent(frame: &Frame, x0: f64, x1: f64, y0: f64, y1: f64) -> i32 
             if lum > 60 {
                 n += 1;
             }
-            x += 2;
+            x += step;
         }
-        y += 2;
+        y += step;
     }
     if total == 0 {
         0
@@ -1677,7 +1681,7 @@ pub fn count_white_ring(frame: &Frame, x0: f64, x1: f64, y0: f64, y1: f64, ring:
 fn client_vertical_bounds(frame: &Frame) -> (f64, f64) {
     let expected_h = frame.w as f64 * 9.0 / 16.0;
     let extra = frame.h as f64 - expected_h;
-    if (12.0..=56.0).contains(&extra) {
+    if extra > 12.0 && extra <= 56.0 {
         (extra, expected_h)
     } else {
         (0.0, frame.h as f64)
@@ -1686,34 +1690,29 @@ fn client_vertical_bounds(frame: &Frame) -> (f64, f64) {
 
 /// 聚焦卡“更高”判据：磁贴行上方横带（y 0.14~0.19）亮占比。
 /// 标定：聚焦格 12%~37%，其余格 0%；最佳 ≥8% 且比次佳高 ≥10pt 才认。
-fn focus_slot_by_protrusion(frame: &Frame) -> (Option<usize>, String) {
+fn hub_protrusion_bands(frame: &Frame, step: usize) -> [i32; 3] {
     let (top_off, client_h) = client_vertical_bounds(frame);
     let y0 = (top_off + 0.14 * client_h) / frame.h as f64;
     let y1 = (top_off + 0.19 * client_h) / frame.h as f64;
-    let mut bands = [0i32; 3];
-    for (i, (x0, x1)) in HUB_SLOTS.iter().enumerate() {
-        bands[i] = bright_percent(frame, *x0, *x1, y0, y1);
-    }
-    let mut best = 0usize;
-    for i in 1..3 {
+    HUB_SLOTS.map(|(x0, x1)| bright_percent_at_step(frame, x0, x1, y0, y1, step))
+}
+
+fn hub_protrusion_candidate(bands: [i32; 3]) -> (usize, i32, i32) {
+    let mut best = 0;
+    for i in 1..bands.len() {
         if bands[i] > bands[best] {
             best = i;
         }
     }
-    let second = bands
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| *i != best)
-        .map(|(_, b)| *b)
-        .max()
-        .unwrap_or(0);
-    let diag = format!("protrusion[{},{},{}]", bands[0], bands[1], bands[2]);
-    if bands[best] >= 8 && bands[best] - second >= 10 {
-        (Some(best), diag)
-    } else {
-        (None, diag)
-    }
+    let second = bands.iter().enumerate()
+        .filter_map(|(i, &value)| (i != best).then_some(value))
+        .max().unwrap_or(0);
+    (best, bands[best], bands[best] - second)
 }
+
+const HUB_PROTRUSION_MIN: i32 = 8;
+const HUB_PROTRUSION_GAP: i32 = 10;
+const HUB_PROTRUSION_RECHECK_MARGIN: i32 = 3;
 
 /// 焦点白框判据：`FocusRingMin=100`，最佳分 ≥ 其余最大分 2 倍才认。
 fn focus_slot_by_ring(frame: &Frame) -> (Option<usize>, String) {
@@ -1754,17 +1753,42 @@ pub fn find_focused_slot(frame: &Frame) -> Option<usize> {
 /// 同上，附诊断串（`protrusion[…]` / `ring[…]`）。
 #[must_use]
 pub fn find_focused_slot_with_diag(frame: &Frame) -> (Option<usize>, String) {
+    let (slot, diag, _) = inspect_hub_focus(frame);
+    (slot, diag)
+}
+
+/// The last flag is true only when a borderline shape was checked at full
+/// resolution and the exact geometry and border still could not establish focus.
+pub(crate) fn inspect_hub_focus(frame: &Frame) -> (Option<usize>, String, bool) {
     if frame.w < 100 || frame.h < 100 {
-        return (None, "invalid".to_string());
+        return (None, "invalid".to_string(), false);
     }
     if frame.bgra.len() < frame.w as usize * frame.h as usize * 4 {
-        return (None, "short-buf".to_string());
+        return (None, "short-buf".to_string(), false);
     }
-    let (by_shape, shape_diag) = focus_slot_by_protrusion(frame);
-    if by_shape.is_some() {
-        return (by_shape, shape_diag);
+    let coarse = hub_protrusion_bands(frame, 2);
+    let (_, peak, gap) = hub_protrusion_candidate(coarse);
+    // Is the coarse result within three percentage points of the boundary?
+    // This also catches barely rejected candidates, without rereading plain dark bands.
+    let rechecked = peak >= HUB_PROTRUSION_MIN - HUB_PROTRUSION_RECHECK_MARGIN
+        && (gap - HUB_PROTRUSION_GAP).abs() <= HUB_PROTRUSION_RECHECK_MARGIN;
+    let bands = if rechecked { hub_protrusion_bands(frame, 1) } else { coarse };
+    let (best, peak, gap) = hub_protrusion_candidate(bands);
+    let diag = if rechecked {
+        format!("protrusion_exact{bands:?}; coarse{coarse:?}")
+    } else {
+        format!("protrusion[{},{},{}]", bands[0], bands[1], bands[2])
+    };
+    if peak >= HUB_PROTRUSION_MIN && gap >= HUB_PROTRUSION_GAP {
+        return (Some(best), diag, false);
     }
-    focus_slot_by_ring(frame)
+    let (slot, ring) = focus_slot_by_ring(frame);
+    if rechecked {
+        let retry = slot.is_none();
+        (slot, format!("{diag}; {ring}"), retry)
+    } else {
+        (slot, ring, false)
+    }
 }
 
 #[cfg(test)]
@@ -1917,6 +1941,32 @@ mod tests {
         // 全黑：判不出。
         let black = solid_frame(640, 360, 0, 0, 0);
         assert_eq!(find_focused_slot(&black), None);
+    }
+
+    #[test]
+    fn hub_focus_rechecks_a_false_sampled_highlight() {
+        let mut frame = solid_frame(640, 360, 0, 0, 0);
+        // A sparse pattern exactly on the 2px sample grid reads 11% sampled,
+        // but measures below the C# threshold when all pixels are included.
+        for y in (50..68).step_by(2) {
+            for x in (416..438).step_by(2) {
+                let offset = y * frame.stride as usize + x * 4;
+                frame.bgra[offset..offset + 3].fill(200);
+            }
+        }
+        assert_eq!(hub_protrusion_bands(&frame, 2), [0, 0, 11]);
+        let (slot, diag, retry) = inspect_hub_focus(&frame);
+        assert_eq!(slot, None);
+        assert!(retry && diag.contains("protrusion_exact"), "{diag}");
+    }
+
+    #[test]
+    fn hub_focus_keeps_a_clear_focus_without_exact_scan() {
+        let mut frame = solid_frame(640, 360, 0, 0, 0);
+        paint_rect(&mut frame, 0.40, 0.60, 0.15, 0.18, 200, 200, 200);
+        let (slot, diag, retry) = inspect_hub_focus(&frame);
+        assert_eq!(slot, Some(1));
+        assert!(!retry && !diag.contains("exact"));
     }
 
     #[test]
