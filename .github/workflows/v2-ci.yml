@@ -41,7 +41,7 @@ jobs:
         working-directory: v2/ui
 
       - name: Test slow status polling
-        run: node --test tests/statusPolling.test.mjs
+        run: node --test tests/statusPolling.test.mjs tests/runtimeLogFilter.test.mjs
         working-directory: v2/ui
 
       - name: Setup Rust

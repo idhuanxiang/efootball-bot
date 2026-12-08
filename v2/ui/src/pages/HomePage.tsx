@@ -22,6 +22,12 @@ import type {
   UpdateProgress,
 } from "../api";
 import { useBotEvents } from "../events";
+import {
+  RUNTIME_LOG_HISTORY_LIMIT,
+  formatStandardRuntimeLog,
+  levelRank,
+  passesStandardRuntimeLog,
+} from "../runtimeLogFilter";
 import type { BotModule } from "../api";
 import {
   AccentButton,
@@ -76,29 +82,6 @@ function sameDailyStats(a: DailyStats | null, b: DailyStats): boolean {
   );
 }
 
-function levelRank(level: string): number {
-  switch (level.toLowerCase()) {
-    case "trace": return 0;
-    case "debug": return 1;
-    case "info": return 2;
-    case "warn": case "warning": return 3;
-    case "error": case "fatal": return 4;
-    default: return 2;
-  }
-}
-
-/** B6 IsNotable 口径（前端过滤）：警告及以上，或提到完成/开始/停止/满级/关键。 */
-function isNotable(e: LogEntry): boolean {
-  if (levelRank(e.level) >= 3) return true;
-  return /完成|开始|停止|满级|关键/.test(e.message);
-}
-
-/** B8：结构化事件同样口径 + 有 kind 的非日志事件一律算关键事件。 */
-function isNotableEvent(e: BotEvent): boolean {
-  if (e.kind !== undefined && e.kind !== "log") return true;
-  return isNotable(e);
-}
-
 interface RecentEventRow {
   key: string;
   ts: string;
@@ -117,8 +100,9 @@ interface RecentEventRow {
 function toRecentRows(list: BotEvent[]): RecentEventRow[] {
   const map = new Map<string, RecentEventRow>();
   for (const e of list) {
-    if (!isNotableEvent(e)) continue;
-    const k = `${e.kind ?? ""}|${e.message}`;
+    if (!passesStandardRuntimeLog(e)) continue;
+    const message = formatStandardRuntimeLog(e);
+    const k = `${e.kind ?? ""}|${message}`;
     const ex = map.get(k);
     if (ex) {
       ex.count += 1;
@@ -127,7 +111,7 @@ function toRecentRows(list: BotEvent[]): RecentEventRow[] {
         key: k,
         ts: e.ts,
         level: e.level,
-        message: e.message,
+        message,
         kind: e.kind,
         module: e.module,
         count: 1,
@@ -218,8 +202,8 @@ export default function HomePage({
 
   const loadEvents = useCallback(async () => {
     try {
-      const entries = await getLogs(50);
-      const next = entries.filter(isNotable);
+      const entries = await getLogs(RUNTIME_LOG_HISTORY_LIMIT);
+      const next = entries.filter(passesStandardRuntimeLog);
       // 回退轮询：内容不变时不换引用，最近事件区不重渲染。
       setEvents((prev) =>
         prev.length === next.length &&

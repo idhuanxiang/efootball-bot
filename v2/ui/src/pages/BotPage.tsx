@@ -21,6 +21,19 @@ import type { AppConfig, BotModule, BotStatus, LogEntry } from "../api";
 import { useBotStatus } from "../botStatus";
 import { useBotEvents } from "../events";
 import {
+  RUNTIME_LOG_HISTORY_LIMIT,
+  formatQuietRuntimeLog,
+  formatStandardRuntimeLog,
+  detailedRuntimeLogMarker,
+  passesQuietRuntimeLog,
+  isRoutineLogBody,
+  isSuccessLevel,
+  isTechnicalLogTag,
+  levelRank,
+  passesStandardRuntimeLog,
+  splitLogTag,
+} from "../runtimeLogFilter";
+import {
   AccentButton,
   Card,
   Checkbox,
@@ -140,17 +153,6 @@ const MODULE_META: Record<
   },
 };
 
-function levelRank(level: string): number {
-  switch (level.toLowerCase()) {
-    case "trace": return 0;
-    case "debug": return 1;
-    case "info": return 2;
-    case "warn": case "warning": return 3;
-    case "error": case "fatal": return 4;
-    default: return 2;
-  }
-}
-
 function levelColor(level: string): string {
   const r = levelRank(level);
   if (r >= 4) return "var(--danger)";
@@ -173,55 +175,12 @@ const RAIL_FILTERS: { id: RailLogFilter; name: string; hint: string }[] = [
   { id: "Debug", name: "详细", hint: "完整显示识屏、OCR 原文与逐步按键" },
 ];
 
-const QUIET_MILESTONE_RE =
-  /会话开始|会话结束|比赛开始|比赛结束|球员满级|接力|\[启动\]|\[停止\]|挂机已停止|已启动|已停止|自动停止/;
-
-function inputSourceIcon(body: string): string {
-  if (body.startsWith("手柄 ")) return "🎮 ";
-  if (body.includes("键盘")) return "⌨ ";
-  if (body.includes("鼠标")) return "🖱 ";
-  return "";
-}
-
 /** RFC3339 → HH:mm:ss（C 版日志行就是 `[HH:mm:ss]` 前缀，不显示日期）。 */
 function hms(ts: string): string {
   const d = new Date(ts);
   if (Number.isNaN(d.getTime())) return ts;
   const p = (n: number) => String(n).padStart(2, "0");
   return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
-}
-
-function isLowLevel(level: string): boolean {
-  const lv = level.toLowerCase();
-  return lv === "debug" || lv === "trace";
-}
-
-function isSuccessLevel(level: string): boolean {
-  const lv = level.toLowerCase();
-  return lv === "success" || lv === "ok";
-}
-
-const LOG_TAG_RE = /^(\[[^\]]+\])\s*(.*)$/s;
-
-function splitLogTag(msg: string): { tag: string; body: string } {
-  const m = LOG_TAG_RE.exec(msg);
-  if (!m) return { tag: "", body: msg };
-  return { tag: m[1], body: m[2] };
-}
-
-function isRoutineLogBody(body: string): boolean {
-  return body.startsWith("手柄 ") || body.startsWith("等待 ") || body.startsWith("动作：");
-}
-
-function isTechnicalLogTag(tag: string): boolean {
-  return (
-    tag === "[性能]" ||
-    tag === "[PerfTrace]" ||
-    tag === "[sidecar 耗时]" ||
-    tag === "[sidecar]" ||
-    tag === "[OCR原文]" ||
-    tag === "[v2-vision]"
-  );
 }
 
 function logBodyColor(level: string, tag: string, body: string): string {
@@ -287,7 +246,7 @@ function BotRailLog({ tall }: { tall?: boolean }) {
     try {
       // 回填 1200 条：后端环形缓冲 2000，滚动上翻时按需加渲染窗口
       //（原来取 300 条，翻到顶就没了，看着像“日志不完整”）。
-      const entries = await getLogs(1200);
+      const entries = await getLogs(RUNTIME_LOG_HISTORY_LIMIT);
       const fp = entries
         .map((e) => `${e.ts}|${e.level}|${e.message}`)
         .join("\n");
@@ -324,7 +283,7 @@ function BotRailLog({ tall }: { tall?: boolean }) {
       seen.add(k);
       out.push(e);
     }
-    return out.slice(0, 1200);
+    return out.slice(0, RUNTIME_LOG_HISTORY_LIMIT);
   }, [events, polled]);
 
   const visible = useMemo(() => {
@@ -335,29 +294,16 @@ function BotRailLog({ tall }: { tall?: boolean }) {
         if (Number.isFinite(t) && t <= clearedMsRef.current) return false;
       }
       if (onlyAbnormal && levelRank(e.level) < 3) return false;
-      const { tag, body } = splitLogTag(e.message);
       if (filter === "Normal") {
-        if (isLowLevel(e.level)) return false;
-        if (
-          levelRank(e.level) < 3 &&
-          !isSuccessLevel(e.level) &&
-          (isTechnicalLogTag(tag) || isRoutineLogBody(body))
-        ) {
-          return false;
-        }
+        if (!passesStandardRuntimeLog(e)) return false;
       } else if (filter === "Quiet") {
-        if (
-          !(
-            levelRank(e.level) >= 4 ||
-            isSuccessLevel(e.level) ||
-            QUIET_MILESTONE_RE.test(e.message)
-          )
-        ) {
-          return false;
-        }
+        if (!passesQuietRuntimeLog(e)) return false;
       }
-      if (q && !`${e.ts} ${e.level} ${e.message}`.toLowerCase().includes(q))
-        return false;
+      if (q) {
+        const displayed = filter === "Normal" ? formatStandardRuntimeLog(e)
+          : filter === "Quiet" ? formatQuietRuntimeLog(e) : e.message;
+        if (!`${e.ts} ${e.level} ${e.message} ${displayed}`.toLowerCase().includes(q)) return false;
+      }
       return true;
     });
   }, [merged, filter, query, onlyAbnormal, clearedAt]);
@@ -370,7 +316,9 @@ function BotRailLog({ tall }: { tall?: boolean }) {
     const out: CollapsedLogRow[] = [];
     let prevTimeMs = NaN;
     for (const e of ordered) {
-      const { tag, body } = splitLogTag(e.message);
+      const message = filter === "Normal" ? formatStandardRuntimeLog(e)
+          : filter === "Quiet" ? formatQuietRuntimeLog(e) : e.message;
+      const { tag, body } = splitLogTag(message);
       const tMs = Date.parse(e.ts);
       const last = out[out.length - 1];
       if (
@@ -392,7 +340,7 @@ function BotRailLog({ tall }: { tall?: boolean }) {
       }
     }
     return out;
-  }, [ordered]);
+  }, [ordered, filter]);
   // 渲染窗口：先画最近 400 条，上翻到顶再加 400，避免一次塞进上千个节点。
   const [shown, setShown] = useState(400);
   const rows = useMemo(
@@ -613,7 +561,7 @@ function BotRailLog({ tall }: { tall?: boolean }) {
                       </>
                     ) : null}
                     <span className="min-w-0 truncate" style={{ color: logBodyColor(e.level, e.tag, e.body) }}>
-                      {filter === "Debug" ? `${inputSourceIcon(e.body)}${e.body}` : e.body}
+                      {filter === "Debug" ? `${detailedRuntimeLogMarker(e.tag, e.body)}${e.body}` : e.body}
                     </span>
                     {e.count > 1 ? (
                       <span className="text-mut"> ×{e.count}</span>
