@@ -612,6 +612,12 @@ impl Vision {
         )
     }
 
+    /// 是否已成功加载 OCR 引擎。
+    #[must_use]
+    pub const fn has_ocr(&self) -> bool {
+        self.ocr.is_some()
+    }
+
     pub fn ocr_engine_line(&self) -> String {
         let state = if self.ocr.is_some() { "RustOcr（进程内 CPU）" } else { "RustOcr（未加载）" };
         format!("[v2-vision] OCR 引擎：{state}")

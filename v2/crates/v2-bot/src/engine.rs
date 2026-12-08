@@ -47,6 +47,7 @@
 
 use std::error::Error as StdError;
 use std::fmt;
+use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::Path;
@@ -199,7 +200,12 @@ const MATCH_NO_FEATURE_TIMEOUT: Duration = Duration::from_secs(300);
 /// OCR 失败时复用上次词块的上限（P1-9）：连续失败 ≤3 次沿用旧词块继续
 /// 决策，第 4 次起返回推理错误，让 G32 的连续错误计数/退避/failure-dump
 /// 接管。3 次 ≈ 2.7s（`ocr_interval_ms` 900ms 档），旧画面不会无限续命。
+/// 连续 3 次复用上限。
 const OCR_STALE_MAX_REUSE: u32 = 3;
+/// 比赛平稳期判定：连续至少多少拍处于 InMatch + 球场绿才进入降频模式。
+const STEADY_IN_MATCH_MIN_STREAK: u32 = 4;
+/// 比赛平稳期 OCR 节流间隔（ms，4 秒；遇到异常画面瞬时唤醒）。
+const STEADY_IN_MATCH_OCR_INTERVAL_MS: u128 = 4_000;
 
 /// 比赛会话超时收尾的原因（P2-8）：5 分钟无比赛特征时，两种成因的
 /// 事后定位完全不同，必须分开记。判据是本场“见过比赛画面的跨度”
@@ -430,6 +436,20 @@ pub struct BotEngine {
     last_league_at: Option<Instant>,
     /// 教学控制器（G-教学：录制/复现；默认 Off，见 `teaching.rs`）。
     teaching: TeachingController,
+    /// 连续平稳处于 InMatch + 球场绿的拍数（≥4 拍跳过 YOLO 并将 OCR 降频至 4s）。
+    steady_in_match_streak: u32,
+    /// 引擎级根因诊断日志（经 `poll_side_channels` 交给宿主写日志）。
+    diag_logs: Vec<String>,
+    /// 最近非 InMatch/Unknown 界面跳转历史（检测 A↔B 跨页乒乓循环）。
+    page_history: VecDeque<(PageKind, Instant)>,
+    /// 上次跨页循环告警时刻（30s 节流）。
+    last_loop_diag_at: Option<Instant>,
+    /// 上次同页无响应根因告警时刻（30s 节流）。
+    last_stall_diag_at: Option<Instant>,
+    /// 当前页面指纹起始时的视觉探针签名（区分“画面未更新”与“画面有变化但焦点未移/误点”）。
+    liveness_visual_sig: Option<(u32, u32, u32, Option<usize>)>,
+    /// 同页期间视觉探针是否发生过变化。
+    liveness_visual_changed: bool,
 }
 
 impl BotEngine {
@@ -523,6 +543,13 @@ impl BotEngine {
             last_fulltime_at: None,
             last_league_at: None,
             teaching,
+            steady_in_match_streak: 0,
+            diag_logs: Vec::new(),
+            page_history: VecDeque::with_capacity(12),
+            last_loop_diag_at: None,
+            last_stall_diag_at: None,
+            liveness_visual_sig: None,
+            liveness_visual_changed: false,
         }
     }
 
@@ -565,6 +592,8 @@ impl BotEngine {
                 self.popup.reset();
                 self.match_brain.reset();
                 self.black_streak = 0;
+                self.steady_in_match_streak = 0;
+                self.page_history.clear();
                 self.reset_match_session();
                 // G05：接力时把当前累计记为新场景基线，场次停止判定用差值。
                 self.matches_baseline = self.matches_done;
@@ -649,6 +678,9 @@ impl BotEngine {
         self.liveness_text.clear();
         self.liveness_since = None;
         self.liveness_actions = 0;
+        self.liveness_visual_sig = None;
+        self.liveness_visual_changed = false;
+        self.last_stall_diag_at = None;
     }
 
     pub fn on_main_hotkey(&mut self) -> MainPressOutcome {
@@ -743,6 +775,13 @@ impl BotEngine {
         self.liveness_text.clear();
         self.liveness_since = None;
         self.liveness_actions = 0;
+        self.liveness_visual_sig = None;
+        self.liveness_visual_changed = false;
+        self.steady_in_match_streak = 0;
+        self.diag_logs.clear();
+        self.page_history.clear();
+        self.last_loop_diag_at = None;
+        self.last_stall_diag_at = None;
         self.input_not_responding = false;
         self.stop_note = None;
         self.consecutive_errors = 0;
@@ -944,6 +983,8 @@ impl BotEngine {
     pub fn note_restart_result(&mut self, restarted: bool) {
         self.restart_request_pending = false;
         if restarted {
+            self.steady_in_match_streak = 0;
+            self.page_history.clear();
             if self.match_active {
                 self.note_match_skipped();
             }
@@ -1071,6 +1112,7 @@ impl BotEngine {
             logs: self.teaching.take_pending_logs(),
             ..Default::default()
         };
+        out.logs.extend(std::mem::take(&mut self.diag_logs));
         let Some(i) = self.active else {
             return out;
         };
@@ -1398,6 +1440,12 @@ impl BotEngine {
         // G01：分类走带探针的入口。
         let page = self.match_brain.classify_with_probes(obs, &obs.probes);
         self.last_page = page;
+        if page == PageKind::InMatch && obs.probes.pitch_like && !obs.probes.mostly_light_page {
+            self.steady_in_match_streak = self.steady_in_match_streak.saturating_add(1);
+        } else {
+            self.steady_in_match_streak = 0;
+        }
+        self.record_page_history(page);
         self.match_brain.observe_page(page, obs);
         self.observe_match_session(page, obs);
 
@@ -1414,17 +1462,48 @@ impl BotEngine {
         }
 
         // G10① 输入活性探针：同一屏文字 45s 一字不差且期间按过 ≥3 次键 →
-        // 停机（`InputNotResponding`）。水印页/球场页（InMatch，时钟一直在变）
-        // 与 DryRun 跳过；指纹短于 12 字不判（C# `MinSignatureChars`）。
+        // 停机（`InputNotResponding`）。20s 起先输出根因告警区分「画面未更新」与「焦点未移动」。
         if page == PageKind::InMatch {
             self.clear_liveness();
         } else if !self.stopped && !self.cfg.dry_run {
+            let visual_sig = (
+                obs.probes.corner_content_share.to_bits(),
+                obs.probes.light_share.to_bits(),
+                obs.probes.blue_share.to_bits(),
+                obs.focused_hub_slot,
+            );
             // O1：归一串走 Observation 的每帧缓存，不再每拍重拼重归一。
             let fp = obs.normalized_joined();
             if fp.chars().count() >= 12 {
                 if fp == self.liveness_text {
+                    if self.liveness_visual_sig.is_some_and(|s| s != visual_sig) {
+                        self.liveness_visual_changed = true;
+                    }
                     if let Some(since) = self.liveness_since {
-                        if since.elapsed() >= Duration::from_secs(45) && self.liveness_actions >= 3
+                        let elapsed = since.elapsed();
+                        if elapsed >= Duration::from_secs(20)
+                            && self.liveness_actions >= 3
+                            && self
+                                .last_stall_diag_at
+                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+                        {
+                            self.last_stall_diag_at = Some(Instant::now());
+                            let scenario = self.active.map(|i| self.scenarios[i].id()).unwrap_or("-");
+                            if self.liveness_visual_changed {
+                                self.diag_logs.push(format!(
+                                    "[根因告警] 同页（{page:?}）已操作 {} 次超过 {}s 画面有变化但界面未推进，疑似焦点未移动或按键未生效（模块={scenario}）",
+                                    self.liveness_actions,
+                                    elapsed.as_secs()
+                                ));
+                            } else {
+                                self.diag_logs.push(format!(
+                                    "[根因告警] 同页（{page:?}）已操作 {} 次超过 {}s 画面未更新，疑似游戏卡顿或捕获停滞（模块={scenario}）",
+                                    self.liveness_actions,
+                                    elapsed.as_secs()
+                                ));
+                            }
+                        }
+                        if elapsed >= Duration::from_secs(45) && self.liveness_actions >= 3
                         {
                             self.input_not_responding = true;
                             self.stopped = true;
@@ -1436,6 +1515,8 @@ impl BotEngine {
                     self.liveness_text = fp.to_string();
                     self.liveness_since = Some(Instant::now());
                     self.liveness_actions = 0;
+                    self.liveness_visual_sig = Some(visual_sig);
+                    self.liveness_visual_changed = false;
                 }
             }
         }
@@ -1896,15 +1977,42 @@ impl BotEngine {
         vision: &mut Vision,
         force_ocr: bool,
     ) -> Result<Observation, EngineError> {
-        let interval = self.cfg.timing.ocr_interval_ms.max(0) as u128;
+        let base_interval = self.cfg.timing.ocr_interval_ms.max(0) as u128;
         let frame_key = Self::evidence_frame_key(frame);
         let detect_enabled = self.cfg.yolo.enabled && vision.yolo.is_some();
+        // 比赛平稳期：连续 ≥4 拍 InMatch + 球场绿时，先做轻量像素自检；
+        // 若出现非绿场/亮色弹窗/黑底弹窗则瞬时唤醒，否则跳过 YOLO 并将 OCR 降频至 4s。
+        let (steady_match, wakeup_now) = if self.steady_in_match_streak >= STEADY_IN_MATCH_MIN_STREAK
+        {
+            let quick = compute_screen_probes(frame, &self.last_words);
+            let abnormal = !quick.pitch_like
+                || quick.mostly_light_page
+                || quick.dialog_panel_on_black
+                || force_ocr
+                || self.pending_ui_refresh;
+            if abnormal {
+                self.steady_in_match_streak = 0;
+                (false, true)
+            } else {
+                (true, false)
+            }
+        } else {
+            (false, false)
+        };
+        let interval = if steady_match {
+            base_interval.max(STEADY_IN_MATCH_OCR_INTERVAL_MS)
+        } else {
+            base_interval
+        };
         // 和 C# 一样，OCR 节流不阻止新帧做 YOLO。决策仍要求证据与像素同帧。
         let ocr_changed = self.last_ocr_frame != Some(frame_key);
         let early = Self::early_ui_refresh_due(
             self.pending_ui_refresh, ocr_changed, interval, self.last_ocr_attempt_at
         );
-        let ocr_due = force_ocr || self.last_ocr_at.is_none_or(|t| t.elapsed().as_millis() >= interval) || early;
+        let ocr_due = force_ocr
+            || wakeup_now
+            || self.last_ocr_at.is_none_or(|t| t.elapsed().as_millis() >= interval)
+            || early;
         self.last_ocr_cost = None;
         self.last_yolo_cost = None;
         if ocr_due {
@@ -1959,6 +2067,8 @@ impl BotEngine {
         };
         let detects = if !detect_enabled {
             Vec::new()
+        } else if steady_match {
+            self.last_detects.clone()
         } else if self.last_detect_frame != Some(frame_key) {
             let score_thresh = if self.cfg.yolo.score_threshold > 0.0 {
                 self.cfg.yolo.score_threshold as f32
@@ -1981,7 +2091,11 @@ impl BotEngine {
             // 像素未变：复用当前帧的检测，不因 OCR 到期重复推理。
             self.last_detects.clone()
         };
-        let evidence_stale = self.evidence_is_stale(frame_key, detect_enabled);
+        let evidence_stale = if steady_match {
+            false
+        } else {
+            self.evidence_is_stale(frame_key, detect_enabled)
+        };
         // G01：像素探针（2px 步进）+ 磁贴焦点格 + 弹窗按钮探针。
         let probes = compute_screen_probes(frame, &words);
         let (focused_hub_slot, _, hub_focus_needs_retry) = inspect_hub_focus(frame);
@@ -2074,6 +2188,47 @@ impl BotEngine {
     fn evidence_is_stale(&self, frame_key: u64, detect_enabled: bool) -> bool {
         self.last_ocr_frame != Some(frame_key)
             || (detect_enabled && self.last_detect_frame != Some(frame_key))
+    }
+
+    /// 记录非 InMatch/Unknown 界面跳转历史，并在 60s 内出现连续 3 次 A↔B 往返时输出根因告警（30s 节流）。
+    fn record_page_history(&mut self, page: PageKind) {
+        if matches!(page, PageKind::InMatch | PageKind::Unknown | PageKind::Black) {
+            return;
+        }
+        let now = Instant::now();
+        if self.page_history.back().is_some_and(|(p, _)| *p == page) {
+            return;
+        }
+        if self.page_history.len() >= 10 {
+            self.page_history.pop_front();
+        }
+        self.page_history.push_back((page, now));
+        if self.page_history.len() < 6 {
+            return;
+        }
+        let n = self.page_history.len();
+        let (p0, t0) = self.page_history[n - 6];
+        let p1 = self.page_history[n - 5].0;
+        let p2 = self.page_history[n - 4].0;
+        let p3 = self.page_history[n - 3].0;
+        let p4 = self.page_history[n - 2].0;
+        let (p5, t5) = self.page_history[n - 1];
+        if p0 != p1
+            && p0 == p2
+            && p2 == p4
+            && p1 == p3
+            && p3 == p5
+            && t5.duration_since(t0) <= Duration::from_secs(60)
+            && self
+                .last_loop_diag_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+        {
+            self.last_loop_diag_at = Some(now);
+            let scenario = self.active.map(|i| self.scenarios[i].id()).unwrap_or("-");
+            self.diag_logs.push(format!(
+                "[根因告警] 检测到跨页循环（{p0:?} ↔ {p1:?} 连续往返），当前模块={scenario}，疑似误入或退回死循环"
+            ));
+        }
     }
 
     fn evidence_frame_key(frame: &Frame) -> u64 {
@@ -3175,6 +3330,93 @@ mod tests {
         assert_eq!(
             line,
             "[MatchSession] 比赛开始：M20261206-120000-001（本进程第 3 场，场景 myleague）"
+        );
+    }
+
+    #[test]
+    fn steady_in_match_streak_activates_and_resets_on_non_pitch() {
+        let mut engine = test_engine();
+        let mut pitch_obs = Observation::default();
+        pitch_obs.words = vec![Word {
+            text: "35:10".to_string(),
+            x: 0.05,
+            y: 0.05,
+            w: 0.05,
+            h: 0.03,
+            score: 0.9,
+        }];
+        pitch_obs.probes.has_pixels = true;
+        pitch_obs.probes.pitch_like = true;
+        for _ in 0..STEADY_IN_MATCH_MIN_STREAK {
+            let _ = engine.tick(&pitch_obs);
+        }
+        assert_eq!(engine.steady_in_match_streak, STEADY_IN_MATCH_MIN_STREAK);
+
+        let mut popup_obs = Observation::default();
+        popup_obs.words = vec![Word {
+            text: "确定".to_string(),
+            x: 0.45,
+            y: 0.6,
+            w: 0.1,
+            h: 0.04,
+            score: 0.9,
+        }];
+        popup_obs.probes.has_pixels = true;
+        popup_obs.probes.mostly_light_page = true;
+        let _ = engine.tick(&popup_obs);
+        assert_eq!(engine.steady_in_match_streak, 0);
+    }
+
+    #[test]
+    fn cross_page_ping_pong_emits_root_cause_warning() {
+        let mut engine = test_engine();
+        for _ in 0..3 {
+            engine.record_page_history(PageKind::MatchHub);
+            engine.record_page_history(PageKind::LeaguePage);
+        }
+        let outcome = engine.poll_side_channels();
+        assert!(
+            outcome
+                .logs
+                .iter()
+                .any(|l| l.contains("[根因告警]") && l.contains("跨页循环")),
+            "expected cross-page loop warning, got {:?}",
+            outcome.logs
+        );
+    }
+
+    #[test]
+    fn same_page_no_response_attributes_static_vs_changed_visual() {
+        let mut engine = test_engine();
+        let mut obs = Observation::default();
+        obs.words = vec![Word {
+            text: "前往比赛设置查看详情当前不可用请重试确认".to_string(),
+            x: 0.3,
+            y: 0.5,
+            w: 0.3,
+            h: 0.04,
+            score: 0.9,
+        }];
+        obs.probes.light_share = 0.2;
+        let _ = engine.tick(&obs);
+        engine.liveness_since = Some(Instant::now() - Duration::from_secs(25));
+        engine.liveness_actions = 3;
+        let _ = engine.tick(&obs);
+        let first = engine.poll_side_channels();
+        assert!(
+            first.logs.iter().any(|l| l.contains("画面未更新")),
+            "expected static frame attribution, got {:?}",
+            first.logs
+        );
+
+        engine.last_stall_diag_at = None;
+        obs.probes.light_share = 0.45;
+        let _ = engine.tick(&obs);
+        let second = engine.poll_side_channels();
+        assert!(
+            second.logs.iter().any(|l| l.contains("画面有变化但界面未推进")),
+            "expected visual-changed attribution, got {:?}",
+            second.logs
         );
     }
 }

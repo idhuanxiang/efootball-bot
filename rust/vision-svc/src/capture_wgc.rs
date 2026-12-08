@@ -122,6 +122,8 @@ impl WgcCapturer {
                 .CreateCaptureSession(&item)
                 .map_err(|e| io::Error::other(format!("CreateCaptureSession 失败: {e}")))?;
             let _ = session.SetIsCursorCaptureEnabled(false);
+            // Win11 下尝试关闭黄色采集边框；受系统授权约束或 Win10 不支持时静默忽略。
+            let _ = session.SetIsBorderRequired(false);
             session
                 .StartCapture()
                 .map_err(|e| io::Error::other(format!("StartCapture 失败: {e}")))?;

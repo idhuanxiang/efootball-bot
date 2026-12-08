@@ -781,7 +781,7 @@ fn load_vision_with_missing_models_dir_reports_vision_missing() {
         Ok(v) => panic!(
             "缺模型目录应报错，实际装配成功：yolo={:?} ocr={:?}",
             v.yolo.is_some(),
-            v.ocr.is_some()
+            v.has_ocr()
         ),
         Err(other) => panic!("缺模型目录应返回 VisionMissing，实际：{other}"),
     }

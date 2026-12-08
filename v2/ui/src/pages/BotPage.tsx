@@ -24,7 +24,6 @@ import {
   AccentButton,
   Card,
   Checkbox,
-  Dropdown,
   GhostButton,
   Muted,
   SectionTitle,
@@ -161,23 +160,28 @@ function levelColor(level: string): string {
 }
 
 /**
- * 右栏运行日志（对齐 C# 1.2.6 的 LogCard）。
- *
- * C 版的日志是 AppendLog 直接追加控件，v2 原来是 2s 轮询 get_logs(100)。
- * 后端每条 push_log 都会 emit `bot-event`，轮询等于把实时的东西做成延迟两秒
- * 的东西，长会话里还每次重传 100 条。这里改成：初次 get_logs 回填，之后吃
- * 事件流；事件流没连上（非 Tauri / listen 失败）才退回 2s 轮询。
- *
- * 显示照 C 版：`HH:mm:ss [级别] 文案`、Debug 不显示、缓冲 300 条、过滤三档
- * （全部 / 仅关键流程 / 仅报错提醒）、双击复制单行、上翻暂停跟随并给「回到最新」。
+ * 右栏运行日志三档切换：精简 / 标准（默认）/ 详细（少 → 多）。
+ * - 精简：仅保留开赛/完赛/满级/接力/停机等关键节点与报错；
+ * - 标准：屏蔽高频按键与底层技术指标，突出业务进度、根因告警与报错；
+ * - 详细：完整输出识屏与动作（区分 🎮 手柄 / ⌨ 键盘 / 🖱 鼠标）。
  */
-type RailLogFilter = "All" | "Key" | "Warn";
+type RailLogFilter = "Debug" | "Normal" | "Quiet";
 
 const RAIL_FILTERS: { id: RailLogFilter; name: string; hint: string }[] = [
-  { id: "All", name: "全部", hint: "全部日志" },
-  { id: "Key", name: "关键", hint: "仅关键流程（成功 / 提醒 / 报错）" },
-  { id: "Warn", name: "报错", hint: "仅报错与提醒" },
+  { id: "Quiet", name: "精简", hint: "仅显示开赛/完赛/停机等重要节点与报错" },
+  { id: "Normal", name: "标准", hint: "隐藏高频按键与底层指标，突出业务进度与告警" },
+  { id: "Debug", name: "详细", hint: "完整显示识屏、OCR 原文与逐步按键" },
 ];
+
+const QUIET_MILESTONE_RE =
+  /会话开始|会话结束|比赛开始|比赛结束|球员满级|接力|\[启动\]|\[停止\]|挂机已停止|已启动|已停止|自动停止/;
+
+function inputSourceIcon(body: string): string {
+  if (body.startsWith("手柄 ")) return "🎮 ";
+  if (body.includes("键盘")) return "⌨ ";
+  if (body.includes("鼠标")) return "🖱 ";
+  return "";
+}
 
 /** RFC3339 → HH:mm:ss（C 版日志行就是 `[HH:mm:ss]` 前缀，不显示日期）。 */
 function hms(ts: string): string {
@@ -197,7 +201,6 @@ function isSuccessLevel(level: string): boolean {
   return lv === "success" || lv === "ok";
 }
 
-const MILESTONE_LOG_RE = /界面：|比赛结束|球员满级|\[启动\]|\[停止\]|挂机已停止|已启动|已停止/;
 const LOG_TAG_RE = /^(\[[^\]]+\])\s*(.*)$/s;
 
 function splitLogTag(msg: string): { tag: string; body: string } {
@@ -213,6 +216,7 @@ function isRoutineLogBody(body: string): boolean {
 function isTechnicalLogTag(tag: string): boolean {
   return (
     tag === "[性能]" ||
+    tag === "[PerfTrace]" ||
     tag === "[sidecar 耗时]" ||
     tag === "[sidecar]" ||
     tag === "[OCR原文]" ||
@@ -265,7 +269,7 @@ const BotStatsGrid = memo(function BotStatsGrid({
 function BotRailLog({ tall }: { tall?: boolean }) {
   const { connected, events } = useBotEvents();
   const [polled, setPolled] = useState<LogEntry[]>([]);
-  const [filter, setFilter] = useState<RailLogFilter>("All");
+  const [filter, setFilter] = useState<RailLogFilter>("Normal");
   const [query, setQuery] = useState("");
   const [onlyAbnormal, setOnlyAbnormal] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
@@ -326,23 +330,32 @@ function BotRailLog({ tall }: { tall?: boolean }) {
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase();
     return merged.filter((e) => {
-      // C 版：Debug 只在文件日志里，界面默认不显示。
-      if (isLowLevel(e.level)) return false;
       if (clearedMsRef.current > 0) {
         const t = Date.parse(e.ts);
         if (Number.isFinite(t) && t <= clearedMsRef.current) return false;
       }
       if (onlyAbnormal && levelRank(e.level) < 3) return false;
-      if (
-        filter === "Key" &&
-        !(
-          levelRank(e.level) >= 3 ||
-          isSuccessLevel(e.level) ||
-          MILESTONE_LOG_RE.test(e.message)
-        )
-      )
-        return false;
-      if (filter === "Warn" && levelRank(e.level) < 3) return false;
+      const { tag, body } = splitLogTag(e.message);
+      if (filter === "Normal") {
+        if (isLowLevel(e.level)) return false;
+        if (
+          levelRank(e.level) < 3 &&
+          !isSuccessLevel(e.level) &&
+          (isTechnicalLogTag(tag) || isRoutineLogBody(body))
+        ) {
+          return false;
+        }
+      } else if (filter === "Quiet") {
+        if (
+          !(
+            levelRank(e.level) >= 4 ||
+            isSuccessLevel(e.level) ||
+            QUIET_MILESTONE_RE.test(e.message)
+          )
+        ) {
+          return false;
+        }
+      }
       if (q && !`${e.ts} ${e.level} ${e.message}`.toLowerCase().includes(q))
         return false;
       return true;
@@ -500,17 +513,32 @@ function BotRailLog({ tall }: { tall?: boolean }) {
           运行日志
         </span>
         <span className="ml-auto flex shrink-0 items-center gap-1">
-          <Dropdown
-            value={filter}
-            options={RAIL_FILTERS.map((f) => ({
-              value: f.id,
-              label: f.name,
-              hint: f.hint,
-            }))}
-            onChange={setFilter}
-            ariaLabel="日志级别过滤"
-            width={78}
-          />
+          <span
+            role="group"
+            aria-label="日志显示档位"
+            className="surface-field inline-flex h-[24px] items-center rounded-lg p-0.5 text-[11px]"
+          >
+            {RAIL_FILTERS.map((f) => {
+              const active = filter === f.id;
+              return (
+                <button
+                  key={f.id}
+                  type="button"
+                  title={f.hint}
+                  aria-pressed={active}
+                  onClick={() => setFilter(f.id)}
+                  className="rounded-md px-1.5 py-0.5 leading-none transition-colors"
+                  style={{
+                    background: active ? "var(--accent)" : "transparent",
+                    color: active ? "var(--on-accent)" : "var(--text-secondary)",
+                    fontWeight: active ? 600 : 400,
+                  }}
+                >
+                  {f.name}
+                </button>
+              );
+            })}
+          </span>
           <GhostButton small onClick={onCopy}>复制</GhostButton>
           <GhostButton small onClick={onClear}>清空</GhostButton>
         </span>
@@ -585,7 +613,7 @@ function BotRailLog({ tall }: { tall?: boolean }) {
                       </>
                     ) : null}
                     <span className="min-w-0 truncate" style={{ color: logBodyColor(e.level, e.tag, e.body) }}>
-                      {e.body}
+                      {filter === "Debug" ? `${inputSourceIcon(e.body)}${e.body}` : e.body}
                     </span>
                     {e.count > 1 ? (
                       <span className="text-mut"> ×{e.count}</span>
