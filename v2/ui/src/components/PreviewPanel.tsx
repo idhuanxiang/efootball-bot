@@ -348,7 +348,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     })();
     return () => {
       cancelled = true;
-      if (owned) void previewStop();
+      if (owned) void previewStop().catch(() => {});
     };
   }, [standalone]);
 

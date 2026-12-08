@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { singleFlight } from "./statusPolling";
 
 /**
  * v2 M3 — 全部 Tauri 命令集中在这里，页面只调 api.ts，不直接散写 invoke。
@@ -640,9 +641,7 @@ export async function listModules(): Promise<BotModule[]> {
   return call<BotModule[]>("list_modules");
 }
 
-export async function botStatus(): Promise<BotStatus> {
-  return call<BotStatus>("bot_status");
-}
+export const botStatus = singleFlight(() => call<BotStatus>("bot_status"));
 
 export async function botStart(scenarioId: string): Promise<BotStatus> {
   return call<BotStatus>("bot_start", { scenario_id: scenarioId });

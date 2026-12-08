@@ -51,7 +51,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::Path;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
     Arc,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -75,6 +75,37 @@ use crate::scheduler::SessionScheduler;
 use crate::teaching::TeachingController;
 use crate::title_grace::TitleGrace;
 use crate::{BotAction, Detect, Observation, Scenario, Word};
+
+/// Lock-free snapshot for a host stop command; reading it never waits for
+/// the engine mutex or for a native capture/model call to return.
+#[derive(Clone, Default)]
+pub struct EnginePhaseProbe(Arc<AtomicU8>);
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum EnginePhase { Idle, Capture, Inference, Decision, Input }
+
+impl EnginePhaseProbe {
+    fn mark(&self, phase: EnginePhase) {
+        self.0.store(phase as u8, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn label(&self) -> Option<&'static str> {
+        match self.0.load(Ordering::Acquire) {
+            x if x == EnginePhase::Capture as u8 => Some("抓图"),
+            x if x == EnginePhase::Inference as u8 => Some("OCR / YOLO 识别"),
+            x if x == EnginePhase::Decision as u8 => Some("界面判断或局部 OCR 复读"),
+            x if x == EnginePhase::Input as u8 => Some("手柄动作"),
+            _ => None,
+        }
+    }
+}
+
+struct ClearPhase(EnginePhaseProbe);
+impl Drop for ClearPhase {
+    fn drop(&mut self) { self.0.mark(EnginePhase::Idle); }
+}
 
 /// 引擎错误：调用方按种类处理，绝不 panic。
 #[derive(Debug)]
@@ -298,6 +329,7 @@ pub struct BotEngine {
     /// 外部停机信号（bot_host 侧，见 [`BotEngine::set_stop_flag`]）：置位后
     /// `execute` 里的长等待立即中断。`None` = 无外部信号，保持原有行为。
     stop_flag: Option<Arc<AtomicBool>>,
+    phase_probe: EnginePhaseProbe,
     /// 上次 IdleTap 按 A 的时刻（`None` = 还没按过，下次到间隔即按）。
     last_idle_tap_at: Option<Instant>,
     /// 下一次 IdleTap 按 A 的间隔（毫秒）：每次按完在配置区间内重抽。
@@ -440,6 +472,7 @@ impl BotEngine {
             last_detect_frame: None,
             ocr_stale_failures: 0,
             stop_flag: None,
+            phase_probe: EnginePhaseProbe::default(),
             last_idle_tap_at: None,
             idle_tap_next_interval_ms: 0,
             idle_tap_seed: 0,
@@ -547,6 +580,10 @@ impl BotEngine {
     /// （`Wait` / 按住 / IdleTap 间隔等待）切成 ≤50ms 的小片，每片检查
     /// 该 flag，置位则立即停止等待并先发中性状态后返回。
     /// flag 为 `None`（默认）时保持原有行为。
+    pub fn phase_probe(&self) -> EnginePhaseProbe {
+        self.phase_probe.clone()
+    }
+
     pub fn set_stop_flag(&mut self, flag: Arc<AtomicBool>) {
         self.stop_flag = Some(flag);
     }
@@ -2304,6 +2341,8 @@ impl BotEngine {
         pad: &mut dyn PadSink,
     ) -> Result<BotAction, EngineError> {
         let t_cap = Instant::now();
+        let _phase_guard = ClearPhase(self.phase_probe.clone());
+        self.phase_probe.mark(EnginePhase::Capture);
         let frame = capture_with_released_input(capturer, pad)?;
         let cap_ms = t_cap.elapsed().as_millis();
         let Some(frame) = frame else {
@@ -2316,6 +2355,7 @@ impl BotEngine {
         if self.stop_flag_set() {
             return Ok(BotAction::Nothing);
         }
+        self.phase_probe.mark(EnginePhase::Inference);
         let t_obs = Instant::now();
         let force_ocr = (!self.paused || self.step_once)
             && self.active.is_some_and(|i| self.scenarios[i].wants_fresh_ocr())
@@ -2323,6 +2363,7 @@ impl BotEngine {
         let obs = self.observe_with_request(&frame, vision, force_ocr)?;
         let obs_ms = t_obs.elapsed().as_millis();
         let previous = self.last_page;
+        self.phase_probe.mark(EnginePhase::Decision);
         let t_tick = Instant::now();
         let mut reread = |base: &Observation| {
             // Never combine crops from a different frame with cached OCR or YOLO.
@@ -2346,6 +2387,7 @@ impl BotEngine {
         if self.stop_flag_set() {
             return Ok(BotAction::Nothing);
         }
+        self.phase_probe.mark(EnginePhase::Input);
         let t_exec = Instant::now();
         if !matches!(action.inner(), BotAction::Nothing | BotAction::Wait(_) | BotAction::IdleTap) {
             self.pending_ui_refresh = true;
@@ -2462,6 +2504,19 @@ mod tests {
         let result = capture_with_released_input(&mut StalledCapture(&state), &mut ProbePad(&state));
         assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::TimedOut));
         assert_eq!(state.get(), PadState::neutral());
+    }
+
+    #[test]
+    fn phase_probe_distinguishes_capture_and_inference_and_resets() {
+        let probe = EnginePhaseProbe::default();
+        {
+            let _reset = ClearPhase(probe.clone());
+            probe.mark(EnginePhase::Capture);
+            assert_eq!(probe.label(), Some("抓图"));
+            probe.mark(EnginePhase::Inference);
+            assert_eq!(probe.label(), Some("OCR / YOLO 识别"));
+        }
+        assert_eq!(probe.label(), None);
     }
 
     fn test_engine() -> BotEngine {

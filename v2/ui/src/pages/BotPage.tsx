@@ -3,7 +3,6 @@ import {
   botPause,
   botResume,
   botStart,
-  botStatus,
   botStop,
   botSwitchScenario,
   friendlyInvokeError,
@@ -1012,7 +1011,6 @@ export default function BotPage({
     setManualStopMsg(null);
     try {
       const r = await manualStopReport(note);
-      updateStatus(await botStatus());
       setManualStopMsg(
         r.shot_path
           ? `已停止并生成反馈包：${r.zip_path}（截图：${r.shot_path}）`
@@ -1181,7 +1179,7 @@ export default function BotPage({
     if (!status) return <Muted>{error ?? statusError ?? "读取中…"}</Muted>;
     const started =
       status.running || status.paused || status.matches_done > 0;
-    if (!started) return <Muted>尚未开始挂机，统计会在开始后出现。</Muted>;
+    if (!started) return <Muted>{statusError ?? "尚未开始挂机，统计会在开始后出现。"}</Muted>;
     const elapsedText =
       status.running && status.started_at_ms
         ? formatElapsedMs(now - status.started_at_ms)
@@ -1221,6 +1219,9 @@ export default function BotPage({
             </div>
           </>
         ) : null}
+        {statusError && (
+          <p className="mt-1.5 text-xs" style={{ color: "var(--warn)" }} role="status">{statusError}</p>
+        )}
         {status.last_error && (
           <p className="mt-1.5 text-xs" style={{ color: "var(--danger)" }}>
             最近错误：{status.last_error}

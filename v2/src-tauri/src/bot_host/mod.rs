@@ -36,6 +36,9 @@ pub mod net_cmds;
 
 /// 工作循环（见 `worker.rs`）。
 mod worker;
+mod preview_lifecycle;
+
+use preview_lifecycle::StandalonePreview;
 
 #[cfg(windows)]
 const STEAM_INPUT_HELP: &str =
@@ -50,7 +53,7 @@ use std::time::{Duration, Instant, SystemTime};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
-use v2_bot::engine::{BotEngine, HotApplyReport, SideChannelOutcome};
+use v2_bot::engine::{BotEngine, EnginePhaseProbe, HotApplyReport, SideChannelOutcome};
 #[cfg(target_os = "windows")]
 use v2_bot::pad_rebuild::{PadRebuildAction, ProxySeenVerdict};
 use v2_bot::scenarios::{all_scenarios, find_module, MODULES};
@@ -538,15 +541,6 @@ pub struct SetConfigResult {
     pub message: String,
 }
 
-/// 独立预览线程的状态（表五“预览（用户已报）”）：点“开启预览”即按游戏
-/// 窗口开 WGC/DXGI 取帧进同一帧环，不依赖挂机会话；会话启动后 `start`
-/// 先停掉它，worker 复用同一帧环，不双开捕获器。
-struct StandalonePreview {
-    stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
-    last_error: Arc<Mutex<Option<String>>>,
-}
-
 /// `preview_status` 的返回值：面板按无帧原因分态显示，不要只有一行
 /// “暂无预览帧”。
 #[derive(Debug, Clone, Serialize)]
@@ -761,7 +755,8 @@ fn stop_inner_with_timeout(
             timed_out = true;
             let mut st = lock(state);
             st.worker = Some(handle);
-            st.note_stop_reason("停止请求已发送，但后台仍卡在取帧、识别或原生调用；恢复前不会启动第二个会话".into());
+            let stage = st.worker_phase.label().unwrap_or("原生调用或收尾");
+            st.note_stop_reason(format!("停止请求已发送，但后台仍卡在{stage}；恢复前不会启动第二个会话"));
         }
     }
     let summary = {
@@ -1063,6 +1058,7 @@ pub(crate) struct HostState {
     /// 本次停机的可读原因（「已完成 20 场…」「输入链路无响应…」）。
     /// 用户自己按停止时为空。随下一次 `bot_start` 清空。
     stop_reason: Option<String>,
+    worker_phase: EnginePhaseProbe,
     running: bool,
     // ---- 引擎状态的缓存 ----
     // `bot_status` 只读这里，不去抢引擎锁：worker 在 `run_step` 期间会持锁
@@ -1124,6 +1120,7 @@ impl Default for HostState {
             last_action_log_at: None,
             last_error: None,
             stop_reason: None,
+            worker_phase: EnginePhaseProbe::default(),
             running: false,
             matches_done: 0,
             key_matches: 0,
@@ -1650,8 +1647,7 @@ impl BotHost {
             st.starting = true;
         }
         // 先停独立预览再进 start_inner，避免 worker_loop 与预览线程并发抢占游戏窗口捕获器。
-        self.stop_standalone_preview();
-        let outcome = self.start_inner(scenario_id);
+        let outcome = self.stop_standalone_preview().and_then(|()| self.start_inner(scenario_id));
         if outcome.is_err() {
             lock(&self.state).starting = false;
         }
@@ -1778,10 +1774,12 @@ impl BotHost {
                 lock(&perf_state).push_log("info", line);
             }
         }));
+        let worker_phase = engine.phase_probe();
         *lock(&self.engine) = Some(engine);
         {
             let mut st = lock(&self.state);
             st.stop = Arc::clone(&stop);
+            st.worker_phase = worker_phase;
             st.running = true;
             st.paused = false;
             st.engine_stopped = false;
@@ -1986,7 +1984,7 @@ impl BotHost {
         // 单次最长等 5s，超时只记日志不卡死）。
         let _ = self.stop();
         // 独立预览线程自己持着捕获器，不停会一直抓帧。
-        self.stop_standalone_preview();
+        let _ = self.stop_standalone_preview();
         // LAN 监控服务 + 网络监控线程。
         let _ = self.stop_lan_server();
         let _ = self.stop_net_monitor();
@@ -2292,30 +2290,25 @@ impl BotHost {
         }
         #[cfg(target_os = "windows")]
         {
-            if lock(&self.state).running {
+            // Read config outside the locks; then reserve the preview slot atomically
+            // with the bot's starting/running state (state → preview).
+            let mode = self.load_config().capture_mode;
+            let state = lock(&self.state);
+            if state.running {
                 return Ok("会话运行中，预览复用会话帧环".to_string());
             }
-            // 线程意外退出过：回收句柄（join 掉 panic）再重起，否则
-            // entry 永远占着 Some，preview_start 会一直谎称“已在运行”。
-            let dead = lock(&self.preview)
-                .as_ref()
-                .map(|e| {
-                    e.handle
-                        .as_ref()
-                        .map(JoinHandle::is_finished)
-                        .unwrap_or(false)
-                })
-                .unwrap_or(false);
-            if dead {
-                if let Some(mut entry) = lock(&self.preview).take() {
-                    if let Some(handle) = entry.handle.take() {
-                        let _ = handle.join();
-                    }
-                }
-            } else if lock(&self.preview).is_some() {
-                return Ok("预览已在运行".to_string());
+            if state.starting || state.stopping {
+                return Err("挂机正在启动或退出，请稍后开启独立预览".to_string());
             }
-            let mode = self.load_config().capture_mode;
+            let mut slot = lock(&self.preview);
+            preview_lifecycle::reap_finished(&mut slot);
+            if let Some(entry) = slot.as_ref() {
+                return if entry.stop.load(Ordering::Acquire) {
+                    Err(preview_lifecycle::STOP_TIMEOUT_MESSAGE.to_string())
+                } else {
+                    Ok("预览已在运行".to_string())
+                };
+            }
             let stop = Arc::new(AtomicBool::new(false));
             let last_error = Arc::new(Mutex::new(None));
             let ring = Arc::clone(&self.frame_ring);
@@ -2330,44 +2323,38 @@ impl BotHost {
                     }
                 })
                 .map_err(|e| format!("独立预览线程启动失败：{e}"))?;
-            *lock(&self.preview) = Some(StandalonePreview {
-                stop,
-                handle: Some(handle),
-                last_error,
-            });
+            *slot = Some(StandalonePreview { stop, handle, last_error });
+            drop(slot);
+            drop(state);
             self.log("info", "独立预览已开启（未启动挂机，按游戏窗口取帧）");
             Ok("独立预览已开启".to_string())
         }
     }
 
-    /// 独立预览：停止（置停止标志并 join 线程；`next_frame` 超时 500ms，
-    /// 正常情况下 1s 内退出）。
-    pub fn preview_stop(&self) {
-        self.stop_standalone_preview();
+    /// 请求停止，至多等 1.5 秒。未退的原生线程仍占槽，等它真的退出后才能重开。
+    pub fn preview_stop(&self) -> Result<(), String> {
+        self.stop_standalone_preview()
     }
 
-    /// 停掉独立预览线程（无线程时为空操作）。`start` 成功后也调它，
-    /// 让会话 worker 独占捕获器。
-    fn stop_standalone_preview(&self) {
-        let entry = lock(&self.preview).take();
-        if let Some(mut entry) = entry {
-            entry.stop.store(true, Ordering::Relaxed);
-            if let Some(handle) = entry.handle.take() {
-                let _ = handle.join();
-            }
-        }
+    fn stop_standalone_preview(&self) -> Result<(), String> {
+        preview_lifecycle::stop_preview(&self.preview, preview_lifecycle::STOP_TIMEOUT)
+            .map_err(|reason| {
+                self.log("warn", reason);
+                reason.to_string()
+            })
     }
 
     /// 独立预览：状态（面板按无帧原因分态显示的依据）。
     #[must_use]
     pub fn preview_status(&self) -> PreviewStatusDto {
-        let error_handle = lock(&self.preview)
-            .as_ref()
-            .map(|e| Arc::clone(&e.last_error));
-        let standalone_running = lock(&self.preview)
-            .as_ref()
-            .map(|e| e.handle.as_ref().map(|h| !h.is_finished()).unwrap_or(false))
-            .unwrap_or(false);
+        let (standalone_running, stopping, error_handle) = {
+            let slot = lock(&self.preview);
+            slot.as_ref().filter(|entry| !entry.handle.is_finished())
+                .map(|entry| {
+                    let stopping = entry.stop.load(Ordering::Acquire);
+                    (!stopping, stopping, Some(Arc::clone(&entry.last_error)))
+                }).unwrap_or((false, false, None))
+        };
         let (has_frame, black, stale) = match self.frame_ring.lock().ok().and_then(|g| g.clone()) {
             Some(f) => (
                 true,
@@ -2380,7 +2367,11 @@ impl BotHost {
         };
         PreviewStatusDto {
             running: standalone_running || lock(&self.state).running,
-            error: error_handle.and_then(|e| lock(&e).clone()),
+            error: if stopping {
+                Some("独立预览正在停止：等待后台抓图退出".to_string())
+            } else {
+                error_handle.and_then(|e| lock(&e).clone())
+            },
             has_frame,
             black,
             stale,
@@ -3640,14 +3631,14 @@ pub async fn preview_frame_if_new(
 
 /// 独立预览：开启（不依赖挂机会话；会话在跑时复用会话帧环，只回提示）。
 #[tauri::command(rename_all = "snake_case")]
-pub fn preview_start(host: State<'_, BotHost>) -> Result<String, String> {
-    host.preview_start()
+pub async fn preview_start(app: AppHandle) -> Result<String, String> {
+    run_blocking(app, BotHost::preview_start).await?
 }
 
 /// 独立预览：停止。
 #[tauri::command(rename_all = "snake_case")]
-pub fn preview_stop(host: State<'_, BotHost>) {
-    host.preview_stop()
+pub async fn preview_stop(app: AppHandle) -> Result<(), String> {
+    run_blocking(app, BotHost::preview_stop).await?
 }
 
 /// 独立预览：状态（在跑/最近错误/有无帧/黑帧/陈旧；面板分态显示的依据）。
@@ -3841,8 +3832,8 @@ mod tests {
     #[test]
     fn preview_stop_is_idempotent() {
         let host = BotHost::new();
-        host.preview_stop();
-        host.preview_stop();
+        host.preview_stop().unwrap();
+        host.preview_stop().unwrap();
         assert!(!host.preview_status().running);
     }
 

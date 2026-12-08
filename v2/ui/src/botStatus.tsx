@@ -10,6 +10,7 @@ import {
 import type { ReactNode } from "react";
 import { botStatus, friendlyInvokeError } from "./api";
 import type { BotStatus } from "./api";
+import { createStatusPoll } from "./statusPolling";
 
 /**
  * 共享 bot_status 数据源（卡顿审计 P0）。
@@ -59,7 +60,7 @@ export type BotTransition = "starting" | "stopping" | null;
 interface BotStatusContextValue {
   /** 最新状态（未变时引用稳定，消费方不会被空转轮询拖着重渲染）。 */
   status: BotStatus | null;
-  /** 最近一次轮询失败的文案；成功即清。状态为 null 时页面据此展示。 */
+  /** 轮询失败或后台响应慢时的提示；不覆盖最后一次状态。 */
   error: string | null;
   /**
    * 动作（启动/停止/暂停/切换…）返回的 BotStatus 直接并入共享态，
@@ -88,6 +89,7 @@ export function BotStatusProvider({ children }: { children: ReactNode }) {
   const [error, setError] = useState<string | null>(null);
   const [transition, setTransition] = useState<BotTransition>(null);
   const transitionTimer = useRef<number | undefined>(undefined);
+  const statusRevision = useRef(0);
 
   const markTransition = useCallback((t: Exclude<BotTransition, null>) => {
     setTransition(t);
@@ -118,27 +120,35 @@ export function BotStatusProvider({ children }: { children: ReactNode }) {
     setStatus((prev) => (sameBotStatus(prev, next) ? prev : next));
   }, []);
 
+  const updateStatus = useCallback((next: BotStatus) => {
+    statusRevision.current++;
+    applyStatus(next);
+  }, [applyStatus]);
+
   useEffect(() => {
-    let cancelled = false;
-    const load = async () => {
-      // 主窗切到后台（挂机时切去游戏是常态）就别再发状态 IPC。
-      if (document.hidden) return;
-      try {
-        const s = await botStatus();
-        if (cancelled) return;
-        applyStatus(s);
+    let requestedRevision = statusRevision.current;
+    const poller = createStatusPoll(() => {
+      requestedRevision = statusRevision.current;
+      return botStatus();
+    }, {
+      accept: (next) => {
+        // 动作回执可能晚于请求发出、早于旧状态返回；不把状态回滚。
+        if (requestedRevision === statusRevision.current) applyStatus(next);
         setError(null);
-      } catch (err) {
-        if (cancelled) return;
-        // 轮询失败不清空上次状态（RunBar 此前也是静默保持旧态）。
-        setError(friendlyInvokeError(err));
-      }
+      },
+      failed: (err) => setError(friendlyInvokeError(err)),
+      delayed: () => setError("后台状态读取较慢，显示上次可用状态。"),
+    }, 5_000);
+    const load = () => {
+      if (!document.hidden) void poller.poll();
     };
-    void load();
-    const t = window.setInterval(() => void load(), 1000);
+    load();
+    const timer = window.setInterval(load, 1_000);
+    document.addEventListener("visibilitychange", load);
     return () => {
-      cancelled = true;
-      window.clearInterval(t);
+      poller.dispose();
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", load);
     };
   }, [applyStatus]);
 
@@ -146,12 +156,12 @@ export function BotStatusProvider({ children }: { children: ReactNode }) {
     () => ({
       status,
       error,
-      updateStatus: applyStatus,
+      updateStatus,
       transition,
       markTransition,
       clearTransition,
     }),
-    [status, error, applyStatus, transition, markTransition, clearTransition],
+    [status, error, updateStatus, transition, markTransition, clearTransition],
   );
   return (
     <BotStatusContext.Provider value={value}>
