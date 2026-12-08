@@ -802,6 +802,18 @@ public sealed class OcrRecognizer : IDisposable
         }
     }
 
+    /// <summary>只认同帧局部，不再套标题栏过滤或碎字复读，也不为此发起第二次远程 VLM 请求。</summary>
+    internal async Task<OcrResult> RecognizeTargetCropAsync(FrameData crop, CancellationToken ct)
+    {
+        if (!await _gate.WaitAsync(0, ct).ConfigureAwait(false)) return OcrResult.Empty;
+        try
+        {
+            if (_disposed || _backend is UnlimitedOcrBackend) return OcrResult.Empty;
+            return await _backend.RecognizeAsync(crop, ct).ConfigureAwait(false);
+        }
+        finally { _gate.Release(); }
+    }
+
     private void FallbackFromSidecar(Exception ex)
     {
         try { _backend.Dispose(); } catch { }

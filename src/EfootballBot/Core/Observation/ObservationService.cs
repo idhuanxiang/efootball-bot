@@ -459,6 +459,18 @@ public sealed class ObservationService : IDisposable
         }
     }
 
+    // Keep enrichment only for the exact OCR/frame pair that produced it.
+    internal bool TryRefineOcr(FrameData frame, OcrResult original, OcrResult refined, long generation)
+    {
+        lock (_evidenceGate)
+        {
+            if (generation != _captureGeneration || !ReferenceEquals(_lastOcrFrame, frame) ||
+                !ReferenceEquals(_lastOcr, original)) return false;
+            _lastOcr = refined;
+            return true;
+        }
+    }
+
     // ---------------- OCR ----------------
 
     /// <summary>

@@ -152,6 +152,17 @@ public sealed partial class WeeklyEventScenario : IScenario
     private bool _probeNoteLogged;
 
     public string Name => "周活动";
+
+    public TargetedOcrRequest? RequestTargetedOcr(Observation obs, MatchScreen screen)
+    {
+        if (screen == MatchScreen.MatchHub && _phase == WkPhase.Flow)
+            return new(TargetedOcrField.Hub, "活动");
+        if (_phase != WkPhase.LevelDropdown) return null;
+        if (WeeklyBrain.IsEventSettingsDropdown(obs.Ocr))
+            return new(TargetedOcrField.Difficulty, _engine.Config.Weekly.EventLevel, Layout: 2);
+        return screen == MatchScreen.DifficultyPage
+            ? new(TargetedOcrField.Difficulty, _engine.Config.Weekly.EventLevel, Layout: 1) : null;
+    }
     /// <summary>比赛中（供引擎把手柄诊断挡在比赛之外）。</summary>
     public bool InMatch => _matchSession.Active;
 

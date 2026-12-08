@@ -188,6 +188,20 @@ public class MyLeagueScenario : IScenario, IModuleLifecycle
     private bool _swapSeen;
 
     public virtual string Name => _swapTestOnly ? "满级换人测试" : "我的联赛";
+
+    public TargetedOcrRequest? RequestTargetedOcr(Observation obs, MatchScreen screen)
+    {
+        if (SupportsOcrTileNav && !_swapTestOnly && screen == MatchScreen.MatchHub)
+            return new(TargetedOcrField.Hub, "我的联赛");
+        if (!_swapTestOnly && screen == MatchScreen.DifficultyPage &&
+            !MyLeagueBrain.RespectGameDifficulty(_nextMatchIsKey, obs.Ocr))
+        {
+            bool centered = obs.Ocr.Words.Any(w => w.CenterX is >= .25 and < .43 &&
+                w.CenterY is >= .26 and < .83 && MatchBrain.Difficulties.Contains(w.NormText));
+            return new(TargetedOcrField.Difficulty, LeagueConfig.Difficulty, Layout: centered ? 1 : 0);
+        }
+        return null;
+    }
     /// <summary>比赛中（供引擎把手柄诊断挡在比赛之外）。</summary>
     public bool InMatch => _matchSession.Active;
     /// <summary>难度/道具购买/停止场次等配置来源（配置段 <c>config.MyLeague</c>）。</summary>

@@ -80,6 +80,8 @@ public interface IScenario
     /// </summary>
     bool InMatch => false;
 
+    TargetedOcrRequest? RequestTargetedOcr(Observation obs, MatchScreen screen) => null;
+
     Task<int> RunOnceAsync(CancellationToken ct);
 }
 
@@ -2539,8 +2541,38 @@ public sealed class BotEngine : IDisposable
             OcrMatchesFrame = res.OcrMatchesFrame && Observation.IsCurrentGeneration(res.CaptureGeneration),
             CaptureGeneration = res.CaptureGeneration,
         };
-        _lastObs = obs;
         UpdateUntrustedReason(obs.OcrMatchesFrame ? ocr : OcrResult.Empty);
+        if (res.Recognized && _requiresGamepad && Scenario is { } scenario &&
+            _lastObsUntrustedReason is null && Ocr.EngineKind != OcrEngineKind.UnlimitedOcr &&
+            TargetedOcr.CanRead(obs))
+        {
+            long started = Environment.TickCount64;
+            bool pitch = ScreenProbe.LooksLikePitch(f);
+            var page = MatchBrain.Classify(dets, ocr, ScreenProbe.CornerHasContent(f),
+                allowCornerInMatch: false, mostlyLightPage: ScreenProbe.IsMostlyLightPage(f), pitchLike: pitch);
+            var request = scenario.RequestTargetedOcr(obs, page);
+            try
+            {
+                var refined = await TargetedOcr.RecoverAsync(obs, page, pitch, request, Ocr.RecognizeTargetCropAsync, ct);
+                if (!ReferenceEquals(ocr, refined) &&
+                    Observation.TryRefineOcr(f, ocr, refined, res.CaptureGeneration))
+                {
+                    ocr = refined;
+                    obs = obs with { Ocr = refined };
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception) { /* Optional local OCR must not invalidate successful full OCR. */ }
+            _lastOcrMs += Environment.TickCount64 - started;
+            // A capture switch during the crop must not authorize actions on the old snapshot.
+            if (!Observation.IsCurrentGeneration(res.CaptureGeneration))
+            {
+                ocr = OcrResult.Empty;
+                obs = obs with { Ocr = ocr, OcrMatchesFrame = false };
+            }
+            UpdateUntrustedReason(obs.OcrMatchesFrame ? ocr : OcrResult.Empty);
+        }
+        _lastObs = obs;
         // 挂机智能自动采样（仅当开启且非手动采样场景自身时触发，避免双写）：
         // 统一经过黑屏/重复/反标清洗，以无损 PNG + 标准 YOLO/OCR/未知页提示词写入 data\samples\。
         if (obs.OcrMatchesFrame && _cfg.Learning.CollectSuspicious && _requiresGamepad && _lastObsUntrustedReason is null)

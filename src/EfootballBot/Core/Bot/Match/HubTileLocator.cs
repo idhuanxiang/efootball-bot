@@ -107,6 +107,12 @@ public static class HubTileLocator
         return FocusSlotByRing(frame);
     }
 
+    internal static int? FindSlotForWord(OcrWord word)
+    {
+        int slot = Array.FindIndex(Slots, s => word.CenterX >= s[0] && word.CenterX < s[1]);
+        return slot >= 0 ? slot : null;
+    }
+
     /// <summary>某一格磁贴的标题（按该格横向区间取读数）；读不出返回 null。</summary>
     public static string? TitleAtSlot(OcrResult ocr, int slot)
     {

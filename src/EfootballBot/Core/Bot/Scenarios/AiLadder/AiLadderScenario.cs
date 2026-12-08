@@ -83,6 +83,18 @@ public sealed class AiLadderScenario : IScenario
     private const int HubStartSlot = 2;
 
     public string Name => "AI天梯联赛";
+
+    public TargetedOcrRequest? RequestTargetedOcr(Observation obs, MatchScreen screen)
+    {
+        if (screen == MatchScreen.MatchHub)
+            return new(TargetedOcrField.Hub, "eFootball联赛");
+        var ladder = AiLadderBrain.Classify(obs.Ocr);
+        if (ladder == AlScreen.DivisionHome && AiLadderBrain.ParseDivision(obs.Ocr) is null)
+            return new(TargetedOcrField.Division);
+        if (ladder == AlScreen.CategorySelect && !obs.Ocr.ContainsJoined("AI类别"))
+            return new(TargetedOcrField.AiCategory);
+        return null;
+    }
     /// <summary>比赛中（供引擎把手柄诊断挡在比赛之外）。</summary>
     public bool InMatch => _matchSession.Active;
 
