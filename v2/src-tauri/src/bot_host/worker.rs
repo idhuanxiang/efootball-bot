@@ -1690,6 +1690,7 @@ fn worker_loop_windows_tick(
                     e.current_match_id().map(str::to_string),
                     // P2-9：累计开赛次数（每开赛一次 +1）。
                     e.matches_started().max(0) as u32,
+                    e.last_page_label(),
                 );
                 let park_restore = e.take_park_restore_request();
                 let dump = e.take_failure_dump_request();
@@ -1752,6 +1753,7 @@ fn worker_loop_windows_tick(
                 st.division = counters.6 as i32; // O1: counters.6 已是数值版组别
                 st.rating = counters.7 as i32;
                 st.current_match_id = counters.8;
+                st.last_screen = Some(counters.10.to_string());
                 st.engine_stopped = stopped;
                 apply_side_channel(&mut st, &outcome);
             }

@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { useEffect, useState } from "react";
 import { friendlyInvokeError, testSwap } from "../api";
 import type { AppConfig, BotModule } from "../api";
@@ -213,6 +214,14 @@ function SwapTestButton() {
  * 同一份行定义，不做两份（ModuleForm 已删：BotPage 中栏与它不等价，
  * 接回会丢每模块提示 bullets 与满级换人独立卡片，见 Gap-C1 报告）。
  */
+function AdvancedSettings({ children }: { children: ReactNode }) {
+  return (
+    <details className="bot-advanced">
+      <summary>高级设置</summary>
+      <div>{children}</div>
+    </details>
+  );
+}
 export function MyLeagueRunSettings({
   draft,
   patch,
@@ -247,119 +256,123 @@ export function MyLeagueRunSettings({
           }
         />
       </SettingRow>
-      <SettingRow title="打满关键场后停止" desc="本次挂机累计关键场次，0 = 无限跑。">
-        <StopChips
-          value={ml.StopAfterKeyMatches ?? 0}
-          label="打满关键场后停止"
-          onChange={(v) =>
-            patch((c) => {
-              c.MyLeague = {
-                ...(c.MyLeague ?? {}),
-                StopAfterKeyMatches: v,
-              };
-            })
-          }
-        />
-      </SettingRow>
-      <SettingRow title="只打关键比赛" desc="每跳过一场需重启游戏（约 1~2 分钟），连续 3 次失败自动停用。">
-        <Toggle
-          label="只打关键比赛"
-          checked={ml.OnlyKeyMatches ?? false}
-          onChange={(v) =>
-            patch((c) => {
-              c.MyLeague = { ...(c.MyLeague ?? {}), OnlyKeyMatches: v };
-            })
-          }
-        />
-      </SettingRow>
-      {ml.OnlyKeyMatches ? (
-        <SettingRow title="普通比赛等待秒数" desc="判定为普通比赛后，等比赛时钟走满该秒数再重启游戏。">
-          <NumberField
-            value={ml.SkipNormalMatchDelaySeconds ?? 60}
-            ariaLabel="普通比赛等待秒数"
-            min={0}
-            max={3600}
-            suffix="秒"
+      <AdvancedSettings>
+        <SettingRow title="打满关键场后停止" desc="本次挂机累计关键场次，0 = 无限跑。">
+          <StopChips
+            value={ml.StopAfterKeyMatches ?? 0}
+            label="打满关键场后停止"
             onChange={(v) =>
               patch((c) => {
                 c.MyLeague = {
                   ...(c.MyLeague ?? {}),
-                  SkipNormalMatchDelaySeconds: v,
+                  StopAfterKeyMatches: v,
                 };
               })
             }
           />
         </SettingRow>
-      ) : null}
-      <div
-        className="mt-4 text-sm font-semibold"
-        style={{ color: "var(--text-primary)" }}
-      >
-        物品页自动购买
-      </div>
-      <SettingRow title="购买经验加成" desc="开赛前自动购买经验加成道具。">
-        <span className="flex items-center gap-2">
+        <SettingRow title="只打关键比赛" desc="每跳过一场需重启游戏（约 1~2 分钟），连续 3 次失败自动停用。">
           <Toggle
-            label="购买经验加成"
-            checked={ml.BuyExpBoost ?? false}
+            label="只打关键比赛"
+            checked={ml.OnlyKeyMatches ?? false}
             onChange={(v) =>
               patch((c) => {
-                c.MyLeague = { ...(c.MyLeague ?? {}), BuyExpBoost: v };
+                c.MyLeague = { ...(c.MyLeague ?? {}), OnlyKeyMatches: v };
               })
             }
           />
-          <StringSelect
-            value={ml.ExpBoostLevel ?? "2x"}
-            ariaLabel="经验加成档位"
-            options={["2x", "3x", "4x"].map((d) => ({ value: d, label: d }))}
-            onChange={(v) =>
-              patch((c) => {
-                c.MyLeague = { ...(c.MyLeague ?? {}), ExpBoostLevel: v };
-              })
-            }
-          />
-        </span>
-      </SettingRow>
-      <SettingRow title="购买教练强化" desc="开赛前自动购买教练强化道具。">
-        <Toggle
-          label="购买教练强化"
-          checked={ml.BuyCoachBoost ?? false}
-          onChange={(v) =>
-            patch((c) => {
-              c.MyLeague = { ...(c.MyLeague ?? {}), BuyCoachBoost: v };
-            })
-          }
-        />
-      </SettingRow>
-      <SettingRow title="购买状态加成" desc="开赛前自动购买状态加成道具。">
-        <span className="flex items-center gap-2">
+        </SettingRow>
+        {ml.OnlyKeyMatches ? (
+        <SettingRow title="普通比赛等待秒数" desc="判定为普通比赛后，等比赛时钟走满该秒数再重启游戏。">
+            <NumberField
+              value={ml.SkipNormalMatchDelaySeconds ?? 60}
+              ariaLabel="普通比赛等待秒数"
+              min={0}
+              max={3600}
+              suffix="秒"
+              onChange={(v) =>
+                patch((c) => {
+                  c.MyLeague = {
+                    ...(c.MyLeague ?? {}),
+                    SkipNormalMatchDelaySeconds: v,
+                  };
+                })
+              }
+            />
+        </SettingRow>
+        ) : null}
+        <div
+          className="mt-4 text-sm font-semibold"
+          style={{ color: "var(--text-primary)" }}
+        >
+          物品页自动购买
+        </div>
+        <SettingRow title="购买经验加成" desc="开赛前自动购买经验加成道具。">
+          <span className="flex items-center gap-2">
+            <Toggle
+              label="购买经验加成"
+              checked={ml.BuyExpBoost ?? false}
+              onChange={(v) =>
+                patch((c) => {
+                  c.MyLeague = { ...(c.MyLeague ?? {}), BuyExpBoost: v };
+                })
+              }
+            />
+            <StringSelect
+              value={ml.ExpBoostLevel ?? "2x"}
+              ariaLabel="经验加成档位"
+              options={["2x", "3x", "4x"].map((d) => ({ value: d, label: d }))}
+              onChange={(v) =>
+                patch((c) => {
+                  c.MyLeague = { ...(c.MyLeague ?? {}), ExpBoostLevel: v };
+                })
+              }
+            />
+          </span>
+        </SettingRow>
+        <SettingRow title="购买教练强化" desc="开赛前自动购买教练强化道具。">
           <Toggle
-            label="购买状态加成"
-            checked={ml.BuyConditionBoost ?? false}
+            label="购买教练强化"
+            checked={ml.BuyCoachBoost ?? false}
             onChange={(v) =>
               patch((c) => {
-                c.MyLeague = {
-                  ...(c.MyLeague ?? {}),
-                  BuyConditionBoost: v,
-                };
+                c.MyLeague = { ...(c.MyLeague ?? {}), BuyCoachBoost: v };
               })
             }
           />
-          <StringSelect
-            value={ml.ConditionLevel ?? "普通+"}
-            ariaLabel="状态加成档位"
-            options={["普通+", "好+", "杰出"].map((d) => ({
-              value: d,
-              label: d,
-            }))}
-            onChange={(v) =>
-              patch((c) => {
-                c.MyLeague = { ...(c.MyLeague ?? {}), ConditionLevel: v };
-              })
-            }
-          />
-        </span>
-      </SettingRow>
+        </SettingRow>
+        <SettingRow title="购买状态加成" desc="开赛前自动购买状态加成道具。">
+          <span className="flex items-center gap-2">
+            <Toggle
+              label="购买状态加成"
+              checked={ml.BuyConditionBoost ?? false}
+              onChange={(v) =>
+                patch((c) => {
+                  c.MyLeague = {
+                    ...(c.MyLeague ?? {}),
+                    BuyConditionBoost: v,
+                  };
+                })
+              }
+            />
+            <StringSelect
+              value={ml.ConditionLevel ?? "普通+"}
+              ariaLabel="状态加成档位"
+              options={["普通+", "好+", "杰出"].map((d) => ({
+                value: d,
+                label: d,
+              }))}
+              onChange={(v) =>
+                patch((c) => {
+                  c.MyLeague = { ...(c.MyLeague ?? {}), ConditionLevel: v };
+                })
+              }
+            />
+          </span>
+        </SettingRow>
+        <h4 className="mt-4 text-sm font-semibold">满级换人</h4>
+        <MyLeagueSwapSection draft={draft} patch={patch} />
+      </AdvancedSettings>
     </div>
   );
 }
@@ -457,18 +470,20 @@ export function WeeklyRunSettings({
           }
         />
       </SettingRow>
-      <SettingRow title="全部完成后" desc="周活动刷完后自动接力到另一模块；不选则停止。">
-        <StringSelect
-          value={w.AfterCompleteModule ?? ""}
-          ariaLabel="全部完成后接力"
-          options={handoffOptions}
-          onChange={(v) =>
-            patch((c) => {
-              c.Weekly = { ...(c.Weekly ?? {}), AfterCompleteModule: v };
-            })
-          }
-        />
-      </SettingRow>
+      <AdvancedSettings>
+        <SettingRow title="全部完成后" desc="周活动刷完后自动接力到另一模块；不选则停止。">
+          <StringSelect
+            value={w.AfterCompleteModule ?? ""}
+            ariaLabel="全部完成后接力"
+            options={handoffOptions}
+            onChange={(v) =>
+              patch((c) => {
+                c.Weekly = { ...(c.Weekly ?? {}), AfterCompleteModule: v };
+              })
+            }
+          />
+        </SettingRow>
+      </AdvancedSettings>
     </div>
   );
 }
@@ -504,20 +519,6 @@ export function LadderRunSettings({
           }
         />
       </SettingRow>
-      <SettingRow title="达到分数停止" desc="达到实力评分（组别主页读到，含更高）自动停止；0 = 不启用；仅组别 1~3 有评分。">
-        <NumberField
-          value={a.StopAtRating ?? 0}
-          ariaLabel="目标实力评分"
-          min={0}
-          max={3200}
-          suffix="分（0=无限）"
-          onChange={(v) =>
-            patch((c) => {
-              c.AiLadder = { ...(c.AiLadder ?? {}), StopAtRating: v };
-            })
-          }
-        />
-      </SettingRow>
       <SettingRow title="打满场次后停止" desc="本次挂机累计场次，0 = 无限跑。">
         <StopChips
           value={a.StopAfterMatches ?? 0}
@@ -529,6 +530,22 @@ export function LadderRunSettings({
           }
         />
       </SettingRow>
+      <AdvancedSettings>
+        <SettingRow title="达到分数停止" desc="达到实力评分（组别主页读到，含更高）自动停止；0 = 不启用；仅组别 1~3 有评分。">
+          <NumberField
+            value={a.StopAtRating ?? 0}
+            ariaLabel="目标实力评分"
+            min={0}
+            max={3200}
+            suffix="分（0=无限）"
+            onChange={(v) =>
+              patch((c) => {
+                c.AiLadder = { ...(c.AiLadder ?? {}), StopAtRating: v };
+              })
+            }
+          />
+        </SettingRow>
+      </AdvancedSettings>
     </div>
   );
 }
@@ -591,24 +608,6 @@ export function StudTrainSettings({
   const s = draft.StudTraining ?? {};
   return (
     <div>
-      <SettingRow
-        title="培训门将种马"
-        desc="培训时是否也培训门将种马。"
-        warn="注意：开启「培训门将种马」后，筛选会保留全部位置（不再排除 GK）；游戏内无法单独设定只培训几个门将种马，请谨慎开启。"
-      >
-        <Toggle
-          label="培训门将种马"
-          checked={s.TrainGoalkeepers ?? false}
-          onChange={(v) =>
-            patch((c) => {
-              c.StudTraining = {
-                ...(c.StudTraining ?? {}),
-                TrainGoalkeepers: v,
-              };
-            })
-          }
-        />
-      </SettingRow>
       <SettingRow
         title="技能卡消耗"
         desc="每名球员执行一次随机技巧训练（消耗 1 张随机技巧卡）；0 = 只筛选不训练，「全部」= 训练筛选后的所有球员。"
@@ -674,6 +673,26 @@ export function StudTrainSettings({
           ) : null}
         </span>
       </SettingRow>
+      <AdvancedSettings>
+        <SettingRow
+          title="培训门将种马"
+          desc="培训时是否也培训门将种马。"
+          warn="注意：开启「培训门将种马」后，筛选会保留全部位置（不再排除 GK）；游戏内无法单独设定只培训几个门将种马，请谨慎开启。"
+        >
+          <Toggle
+            label="培训门将种马"
+            checked={s.TrainGoalkeepers ?? false}
+            onChange={(v) =>
+              patch((c) => {
+                c.StudTraining = {
+                  ...(c.StudTraining ?? {}),
+                  TrainGoalkeepers: v,
+                };
+              })
+            }
+          />
+        </SettingRow>
+      </AdvancedSettings>
     </div>
   );
 }

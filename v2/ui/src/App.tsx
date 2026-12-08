@@ -193,7 +193,7 @@ function TitleBar({
   return (
     <header
       onMouseDown={onBarMouseDown}
-      className="flex shrink-0 select-none items-center"
+      className="app-titlebar flex shrink-0 select-none items-center"
       style={{
         height: 52,
         paddingLeft: 14,
@@ -203,8 +203,7 @@ function TitleBar({
     >
       {/* 品牌区：与原版 TopBar 同款——28px 徽标 + 两行标题，右侧留 26px 再接胶囊 */}
       <div
-        className="flex shrink-0 items-center"
-        style={{ marginRight: 26 }}
+        className="app-title-brand flex shrink-0 items-center"
       >
         <img
           src="/brandmark.png"
@@ -213,7 +212,7 @@ function TitleBar({
           height={28}
           className="h-7 w-7 shrink-0 rounded-lg"
         />
-        <span className="ml-[9px] min-w-0 leading-tight">
+        <span className="app-title-label ml-[9px] min-w-0 leading-tight">
           <span className="block truncate text-[13px] font-semibold">
             eFootball 挂机助手
           </span>
@@ -228,7 +227,7 @@ function TitleBar({
 
       {/* 顶部胶囊页签（原版：紧贴品牌区左对齐，不居中） */}
       <nav
-        className="flex shrink-0 items-center gap-1 rounded-full"
+        className="app-title-nav flex shrink-0 items-center gap-1 rounded-full"
         style={{
           padding: 3,
           background: "var(--side-left)",
@@ -245,7 +244,7 @@ function TitleBar({
               type="button"
               onClick={() => onGoPage(t.id)}
               aria-current={active ? "page" : undefined}
-              className={`relative h-9 min-w-[88px] cursor-pointer rounded-[18px] px-5 text-[13.5px] font-semibold outline-none transition-colors duration-150 active:scale-[0.98] ${
+              className={`app-title-tab relative h-9 cursor-pointer rounded-[18px] text-[13.5px] font-semibold outline-none transition-colors duration-150 active:scale-[0.98] ${
                 active ? "" : "hover:bg-white/8"
               }`}
               style={{
@@ -259,8 +258,8 @@ function TitleBar({
                     className="pointer-events-none absolute inset-0 rounded-[18px] shadow-sm"
                     style={{
                       background:
-                        "color-mix(in srgb, var(--accent) 16%, rgba(255,255,255,0.08))",
-                      border: "1px solid rgba(255,255,255,0.28)",
+                        "var(--selection)",
+                      border: "1px solid var(--selection-edge)",
                     }}
                   />
                 ) : (
@@ -271,8 +270,8 @@ function TitleBar({
                     className="pointer-events-none absolute inset-0 rounded-[18px] shadow-sm"
                     style={{
                       background:
-                        "color-mix(in srgb, var(--accent) 16%, rgba(255,255,255,0.08))",
-                      border: "1px solid rgba(255,255,255,0.28)",
+                        "var(--selection)",
+                      border: "1px solid var(--selection-edge)",
                     }}
                   />
                 )

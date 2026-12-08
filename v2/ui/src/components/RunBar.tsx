@@ -113,7 +113,7 @@ export function RunBar({ inline = false }: { inline?: boolean }) {
     <div
       className={
         inline
-          ? "flex min-w-0 shrink items-center gap-2 rounded-full px-3 py-1"
+          ? "runbar-inline flex min-w-0 shrink items-center gap-2 rounded-full px-3 py-1"
           : "flex shrink-0 flex-wrap items-center gap-2 px-4 py-2"
       }
       style={
@@ -143,26 +143,26 @@ export function RunBar({ inline = false }: { inline?: boolean }) {
         {stateLabel}
       </span>
       <span
-        className="block h-3 w-px shrink-0"
+        className="runbar-detail block h-3 w-px shrink-0"
         style={{ background: "var(--border)" }}
         aria-hidden="true"
       />
       <span
-        className="max-w-[112px] min-w-0 truncate text-sm"
+        className="runbar-detail max-w-[112px] min-w-0 truncate text-sm"
         style={{ color: "var(--text-secondary)" }}
         title={activeName}
       >
         {activeName}
       </span>
       <span
-        className="hidden shrink-0 text-sm tabular-nums xl:inline"
+        className="runbar-detail hidden shrink-0 text-sm tabular-nums xl:inline"
         style={{ color: "var(--text-muted)" }}
       >
         {status.matches_done} 场 · 关键 {status.key_matches} 场
       </span>
       {elapsedText ? (
         <span
-          className="hidden shrink-0 text-sm tabular-nums lg:inline"
+          className="runbar-detail hidden shrink-0 text-sm tabular-nums lg:inline"
           style={{ color: "var(--text-muted)" }}
           title="本次运行时长"
         >
@@ -171,7 +171,7 @@ export function RunBar({ inline = false }: { inline?: boolean }) {
       ) : null}
       {status.last_action ? (
         <span
-          className="min-w-0 flex-1 truncate text-xs"
+          className="runbar-detail min-w-0 flex-1 truncate text-xs"
           style={{ color: "var(--text-muted)" }}
         >
           {formatLastAction(status.last_action)}
@@ -180,7 +180,7 @@ export function RunBar({ inline = false }: { inline?: boolean }) {
         <span className="min-w-0 flex-1" />
       )}
       {error ? (
-        <span className="text-xs" style={{ color: "var(--danger)" }}>
+        <span className="runbar-detail text-xs" style={{ color: "var(--danger)" }}>
           {error}
         </span>
       ) : null}

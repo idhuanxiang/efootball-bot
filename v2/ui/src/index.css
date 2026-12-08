@@ -7,9 +7,14 @@
  */
 :root {
   --text-primary: #f4f4f5;
-  --text-secondary: #c4c6cf;
-  --text-muted: #a4a7b2;
-  --border: rgba(255, 255, 255, 0.13);
+  --text-secondary: #d5d7df;
+  --text-muted: #b6b9c5;
+  --border: rgba(255, 255, 255, 0.09);
+  --card-radius: 16px;
+  --control-radius: 10px;
+  --card-shadow: 0 3px 14px rgb(0 0 0 / 0.14);
+  --selection: color-mix(in srgb, var(--accent) 20%, var(--surface-elevated));
+  --selection-edge: color-mix(in srgb, var(--accent) 21%, transparent);
   --border-strong: rgba(255, 255, 255, 0.22);
   --toggle-thumb: #fff;
   --danger: #f87171;
@@ -24,7 +29,7 @@
     "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC",
     "Noto Sans CJK SC", "Noto Sans SC", monospace;
   /* 默认按 Liquid Glass 通透口径；Fluent（Windows 11）在下方的 [data-world="fluent"] 覆盖为实底。 */
-  --card-glass: color-mix(in srgb, var(--card) 50%, transparent);
+  --card-glass: color-mix(in srgb, var(--surface-elevated) 94%, transparent);
   --surface-subtle: color-mix(in srgb, var(--bg) 38%, rgba(255, 255, 255, 0.06));
   --surface-elevated: color-mix(in srgb, var(--bg) 86%, rgba(255, 255, 255, 0.08));
 }
@@ -84,11 +89,12 @@ html[data-theme="violet"] {
 
 html[data-theme="emerald"] {
   --bg: #0d261d;
-  --accent: #10b981;
-  --accent-hover: #34d399;
+  --accent: #6ee7b7;
+  --accent-hover: #a7f3d0;
   --accent-glow: #6ee7b7;
-  --on-accent: #ffffff;
-  --toggle: #10b981;
+  --on-accent: #082019;
+  --toggle: #6ee7b7;
+  --toggle-thumb: #082019;
   --card: rgba(16, 185, 129, 0.11);
   --side-left: rgba(16, 54, 40, 0.28);
   --brand-from: #34d399;
@@ -101,11 +107,12 @@ html[data-theme="emerald"] {
 
 html[data-theme="crimson"] {
   --bg: #2b0f18;
-  --accent: #e11d48;
-  --accent-hover: #f43f5e;
+  --accent: #fda4af;
+  --accent-hover: #fecdd3;
   --accent-glow: #fb7185;
-  --on-accent: #ffffff;
-  --toggle: #e11d48;
+  --on-accent: #310b15;
+  --toggle: #fda4af;
+  --toggle-thumb: #310b15;
   --card: rgba(225, 29, 72, 0.11);
   --side-left: rgba(61, 20, 34, 0.28);
   --brand-from: #f43f5e;
@@ -144,42 +151,15 @@ html[data-world="fluent"] {
 
 /* Liquid Glass 一栏：真通透毛玻璃卡片（按 --glass-tint 调节渐变强度） */
 html[data-world="glass"] .card {
-  background:
-    linear-gradient(
-      180deg,
-      var(--glass-top),
-      var(--glass-mid) 55%,
-      var(--glass-low)
-    ),
-    var(--card-glass) !important;
-  background:
-    linear-gradient(
-      180deg,
-      color-mix(
-        in srgb,
-        var(--glass-top) calc(var(--glass-tint, 50) * 1%),
-        transparent
-      ),
-      color-mix(
-          in srgb,
-          var(--glass-mid) calc(var(--glass-tint, 50) * 1%),
-          transparent
-        )
-        55%,
-      color-mix(
-        in srgb,
-        var(--glass-low) calc(var(--glass-tint, 50) * 1%),
-        transparent
-      )
-    ),
-    var(--card-glass) !important;
-  backdrop-filter: blur(18px) saturate(1.4) !important;
-  -webkit-backdrop-filter: blur(18px) saturate(1.4) !important;
-  box-shadow:
-    inset 0 1px 0 color-mix(in srgb, var(--glass-edge) 75%, transparent),
-    0 8px 28px rgba(0, 0, 0, 0.22);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--glass-top) calc(var(--glass-tint, 50) * 0.45%), transparent),
+    transparent 65%
+  ), var(--card-glass) !important;
+  backdrop-filter: blur(12px) saturate(1.15) !important;
+  -webkit-backdrop-filter: blur(12px) saturate(1.15) !important;
+  box-shadow: var(--card-shadow);
 }
-
 html.window-dragging[data-world="glass"] .card {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
@@ -228,7 +208,7 @@ html.in-tauri[data-world="glass"] .app-shell {
   background:
     radial-gradient(
       120% 80% at 12% 0%,
-      color-mix(in srgb, var(--accent) 7%, transparent),
+      color-mix(in srgb, var(--accent) 3%, transparent),
       transparent 55%
     ),
     color-mix(
@@ -236,8 +216,8 @@ html.in-tauri[data-world="glass"] .app-shell {
       var(--bg) calc(36% + var(--glass-tint, 50) * 0.28%),
       transparent
     );
-  backdrop-filter: blur(24px) saturate(135%);
-  -webkit-backdrop-filter: blur(24px) saturate(135%);
+  backdrop-filter: blur(16px) saturate(115%);
+  -webkit-backdrop-filter: blur(16px) saturate(115%);
 }
 
 /*
@@ -550,4 +530,127 @@ textarea:focus-visible {
 ::selection {
   background: color-mix(in srgb, var(--accent) 38%, transparent);
   color: var(--text-primary);
+}
+
+/* Compact desktop title bar and a scrollable layout for high-DPI, narrow windows. */
+.app-title-brand { margin-right: clamp(10px, 1.7vw, 22px); }
+.app-title-tab { min-width: clamp(54px, 6.1vw, 88px); padding-inline: 12px; }
+.app-titlebar .titlebar-btn { flex-shrink: 0; }
+.bot-layout {
+  display: flex;
+  height: 100%;
+  min-height: 0;
+}
+.bot-module-nav { flex: 0 0 var(--sidelist-w); min-width: 0; padding: 10px 4px 10px 10px; }
+.bot-module-list { height: 100%; overflow-y: auto; }
+.bot-content {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  gap: 12px;
+  padding: 12px 16px;
+  overflow-y: auto;
+}
+.bot-content > * { flex-shrink: 0; }
+.bot-rail {
+  position: relative;
+  flex: 0 0 min(var(--rail-w), max(300px, 32vw));
+  min-width: 0;
+  padding: 10px 10px 10px 4px;
+}
+.bot-rail-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  overflow: auto;
+  gap: 12px;
+  margin-top: 10px;
+}
+.bot-rail-body > * { flex-shrink: 0; }
+.bot-rail-log { overflow: hidden; }
+.bot-rail-log > * { flex-shrink: 1; }
+.bot-tab {
+  position: relative;
+  border-radius: var(--control-radius);
+  transition: background-color 150ms ease;
+}
+.bot-step, .bot-issue {
+  border-radius: var(--control-radius);
+  background: var(--surface-subtle);
+}
+.bot-step {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-top: 12px;
+  font-size: 0.875rem;
+  font-weight: 600;
+  min-height: 36px;
+}
+.bot-step-dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--text-muted); }
+.bot-step-dot[data-activity="active"] { background: var(--toggle); }
+.bot-issue { padding: 10px 12px; }
+.bot-issue p {
+  color: var(--text-secondary);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  white-space: pre-line;
+}
+.bot-issue p[data-issue="warn"] { color: var(--warn); }
+.bot-issue p[data-issue="error"] { color: var(--danger); }
+.bot-advanced { margin-top: 10px; }
+.bot-advanced > summary {
+  padding: 9px 10px;
+  border-radius: var(--control-radius);
+  background: var(--surface-subtle);
+  font-size: 0.875rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.bot-advanced > summary::marker { color: var(--text-secondary); }
+.bot-advanced[open] > summary { background: var(--selection); }
+
+@media (max-width: 1120px) {
+  .app-titlebar .runbar-detail { display: none; }
+  .app-titlebar .runbar-inline { gap: 5px; padding-inline: 7px; }
+  .bot-module-nav { flex-basis: 66px; }
+  .bot-module-nav .bot-module-title, .bot-module-nav .bot-module-label,
+  .bot-module-nav .bot-module-badge { display: none; }
+  .bot-module-nav .sidelist-item { justify-content: center; padding-inline: 0 !important; }
+  .bot-content { padding-inline: 10px; }
+}
+
+@media (max-width: 800px) {
+  .bot-layout { display: block; overflow-y: auto; }
+  .bot-module-nav { padding: 8px 10px 0; }
+  .bot-module-list {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 3px;
+    overflow: visible;
+  }
+  .bot-module-nav .bot-module-label { display: block; flex: initial; }
+  .bot-module-nav .sidelist-item { gap: 5px !important; }
+  .bot-content { overflow: visible; }
+  .bot-rail { padding: 0 10px 12px; }
+  .bot-rail-body { overflow: visible; }
+  .bot-rail-log { min-height: 300px; height: min(54vh, 540px); overflow: hidden; }
+  .bot-rail .rail-splitter { display: none; }
+}
+
+@media (max-width: 770px) {
+  .app-title-label { display: none; }
+  .app-title-tab { min-width: 45px; padding-inline: 7px; }
+  .app-titlebar .titlebar-btn { min-width: 27px; }
+}
+
+@media (max-width: 600px) {
+  .bot-module-nav .bot-module-label { display: none; }
+  .app-titlebar .runbar-inline { font-size: 12px; }
 }

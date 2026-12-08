@@ -507,6 +507,8 @@ pub struct BotStatus {
     pub key_matches: u32,
     pub skipped_matches: u32,
     pub last_action: Option<String>,
+    pub current_screen: Option<String>,
+    pub recent_issue: Option<LogEntry>,
     pub last_error: Option<String>,
     /// 本次停机的可读原因（用户自己按停止时为 `None`）。
     pub stop_reason: Option<String>,
@@ -601,6 +603,13 @@ fn status_snapshot(state: &Arc<Mutex<HostState>>) -> BotStatus {
         key_matches: st.key_matches,
         skipped_matches: st.skipped_matches,
         last_action: st.last_action.clone(),
+        current_screen: st.last_screen.clone(),
+        recent_issue: st
+            .logs
+            .iter()
+            .rev()
+            .find(|entry| matches!(entry.level.as_str(), "warn" | "error"))
+            .cloned(),
         last_error: st.last_error.clone(),
         stop_reason: st.stop_reason.clone(),
         match_id: st.current_match_id.clone(),
@@ -1824,6 +1833,7 @@ impl BotHost {
             st.rating = 0;
             st.hotkey_available = hotkey_available;
             st.last_action = None;
+            st.last_screen = None;
             st.last_error = None;
             st.stop_reason = None;
             st.warnings = warnings;

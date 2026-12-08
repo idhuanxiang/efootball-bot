@@ -40,6 +40,8 @@ export interface BotStatus {
   key_matches: number;
   skipped_matches: number;
   last_action: string | null;
+  current_screen?: string | null;
+  recent_issue?: LogEntry | null;
   last_error: string | null;
   /** 本次停机的可读原因（用户自己按停止时为 null）。 */
   stop_reason?: string | null;

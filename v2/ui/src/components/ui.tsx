@@ -30,10 +30,10 @@ export function cardStyle(): CSSProperties {
   return {
     background: "var(--card-glass)",
     border: "1px solid var(--border)",
-    borderRadius: 14,
-    boxShadow: "inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 8px 24px rgba(0, 0, 0, 0.2)",
-    backdropFilter: "blur(14px) saturate(1.25)",
-    WebkitBackdropFilter: "blur(14px) saturate(1.25)",
+    borderRadius: "var(--card-radius)",
+    boxShadow: "var(--card-shadow)",
+    backdropFilter: "blur(10px) saturate(1.15)",
+    WebkitBackdropFilter: "blur(10px) saturate(1.15)",
   };
 }
 

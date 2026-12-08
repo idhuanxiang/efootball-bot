@@ -31,7 +31,7 @@ import {
   Toggle,
 } from "../components/ui";
 import { TextInputModal } from "../components/Modal";
-import { formatLastAction } from "../actionLabels";
+import { describeRunStep, formatLastAction } from "../actionLabels";
 import { ModuleIcon } from "../components/ModuleIcon";
 import { PreMatch } from "../components/PreMatch";
 import { PreviewPanel } from "../components/PreviewPanel";
@@ -40,7 +40,6 @@ import {
   HotkeyChip,
   LadderRunSettings,
   MyLeagueRunSettings,
-  MyLeagueSwapSection,
   StartConfirmDialog,
   StudBuySettings,
   StudTrainSettings,
@@ -118,47 +117,27 @@ const LEFT_ITEMS: { id: LeftId; name: string; icon: string }[] = [
 
 const MODULE_META: Record<
   string,
-  { title: string; desc: string; bullets: string[] }
+  { title: string; desc: string }
 > = {
   intl: {
     title: "我的联赛挂机",
     desc: "自动核对难度、按需购买加成道具，全程打完「我的联赛」并支持满级换人",
-    bullets: [],
   },
   intlweekly: {
     title: "周活动挂机",
     desc: "自动刷完各类周活动，拿满主要奖励后无缝切换到下一活动或接力其他模块",
-    bullets: [
-      "开赛前自动核验活动设置，等级不一致会自动改选",
-      "主要奖励拿满自动下一个，已完成的自动跳过",
-      "达到设定场次自动停止；需要连接虚拟手柄",
-    ],
   },
   intlladder: {
     title: "AI天梯联赛挂机",
     desc: "自动进行「eFootball™联赛·对阵 AI」循环冲分，达到目标组别自动停止",
-    bullets: [
-      "可设置到指定组别自动停止，也可按完成场次停止",
-      "需要连接虚拟手柄，真实手柄占用时自动让步，停手后恢复",
-    ],
   },
   intlstudbuy: {
     title: "种马球员培训（购买）",
     desc: "批量签下 0GP 种马（按价格升序取前两张，第 1 张留给门将）",
-    bullets: [
-      "购买：按价格升序取前两张，第 1 张留给门将",
-      "培训：筛掉门将、未完成培育、评价不是最低的球员",
-      "开始前请先回到游戏主菜单，全程自动模拟手柄操作",
-    ],
   },
   intlstudtrain: {
     title: "种马球员培训（培训）",
     desc: "筛选待培训球员并自动消耗随机技巧训练道具",
-    bullets: [
-      "购买：按价格升序取前两张，第 1 张留给门将",
-      "培训：筛掉门将、未完成培育、评价不是最低的球员",
-      "开始前请先回到游戏主菜单，全程自动模拟手柄操作",
-    ],
   },
 };
 
@@ -265,7 +244,7 @@ const BotStatsGrid = memo(function BotStatsGrid({
   cells: { label: string; value: string }[];
 }) {
   return (
-    <div className="grid grid-cols-2 gap-1.5">
+    <div className={cells.length === 1 ? "grid" : "grid grid-cols-2 gap-1.5"}>
       {cells.map((c) => (
         <div
           key={c.label}
@@ -664,8 +643,8 @@ export default function BotPage({
   const [selected, setSelected] = useState<LeftId>("intl");
   // 种马页内购买/培训两页签（原版同一模块内的两个子页）。
   const [studTab, setStudTab] = useState<"buy" | "train">("buy");
-  // 右栏页签：全部 = 画面 + 日志；统计接现有 bot_status，不造数据。
-  const [railTab, setRailTab] = useState<"all" | "preview" | "stats" | "log">("all");
+  // 概览展示预览、场次和最近异常。
+  const [railTab, setRailTab] = useState<"overview" | "preview" | "stats" | "log">("overview");
   const [previewOn, setPreviewOn] = useState(false);
   const [previewMsg, setPreviewMsg] = useState<string | null>(null);
   // 状态来自共享 BotStatusProvider（全应用唯一的 1s 轮询），本页
@@ -673,6 +652,7 @@ export default function BotPage({
   const {
     status,
     error: statusError,
+    transition,
     updateStatus,
     markTransition,
     clearTransition,
@@ -682,6 +662,7 @@ export default function BotPage({
   // 本地 state——旧版开关只改本地态，点“开启预览”实际什么都没做）。
   // 会话在跑时 preview_start 只回提示、不另开线程（后端已处理）。
   const previewOnRef = useRef(previewOn);
+  const previewPreference = useRef<boolean | null>(null);
   previewOnRef.current = previewOn;
   const runningRef = useRef(false);
   runningRef.current = Boolean(status?.running);
@@ -690,7 +671,7 @@ export default function BotPage({
     let cancelled = false;
     void previewStatus()
       .then((s) => {
-        if (!cancelled && s.running) setPreviewOn(true);
+        if (!cancelled && previewPreference.current === null && s.running) setPreviewOn(true);
       })
       .catch(() => {});
     return () => {
@@ -703,6 +684,7 @@ export default function BotPage({
 
   const togglePreview = useCallback(async () => {
     const next = !previewOn;
+    previewPreference.current = next;
     setPreviewOn(next);
     if (next) {
       try {
@@ -728,7 +710,12 @@ export default function BotPage({
   useEffect(() => {
     const was = prevRunningForPreviewRef.current;
     prevRunningForPreviewRef.current = status?.running;
-    if (was === true && status?.running === false && previewOn) {
+    if (status?.running === true && was !== true && previewPreference.current === null) {
+      setPreviewOn(true);
+    }
+    if (was === true && status?.running === false && previewPreference.current === null) {
+      setPreviewOn(false);
+    } else if (was === true && status?.running === false && previewOn) {
       void (async () => {
         try {
           setPreviewMsg(await previewStart());
@@ -1105,7 +1092,7 @@ export default function BotPage({
     : "Ctrl+T";
 
   const railTabs: { id: typeof railTab; name: string }[] = [
-    { id: "all", name: "全部" },
+    { id: "overview", name: "概览" },
     { id: "preview", name: "画面" },
     { id: "stats", name: "统计" },
     { id: "log", name: "日志" },
@@ -1142,27 +1129,11 @@ export default function BotPage({
               border: "1px solid var(--border)",
             }}
           >
-            <svg
-              width="34"
-              height="34"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="var(--text-muted)"
-              strokeWidth="1.5"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <rect x="2" y="4" width="20" height="13" rx="2" />
-              <line x1="8" y1="21" x2="16" y2="21" />
-              <line x1="12" y1="17" x2="12" y2="21" />
-              <line x1="3" y1="3" x2="21" y2="21" />
-            </svg>
+            <span className="text-sec">
+              <ModuleIcon icon="monitor" size={30} />
+            </span>
             <span className="text-sm" style={{ color: "var(--text-secondary)" }}>
               预览未开启
-            </span>
-            <span className="text-xs" style={{ color: "var(--text-muted)" }}>
-              当前画面：—
             </span>
           </div>
         )}
@@ -1248,10 +1219,11 @@ export default function BotPage({
 
   return (
     <>
-    <div className="flex h-full min-h-0 flex-col lg:flex-row">
+    <div className="bot-layout">
         {/* 左栏：游戏模块（196px 全高停靠，只列本页 5 项；选中为淡底+左竖条） */}
         <SideList
           title="游戏模块"
+          responsive
           active={selected}
           onSelect={(id) => pickModule(id as LeftId)}
           items={LEFT_ITEMS.map((item) => {
@@ -1265,13 +1237,13 @@ export default function BotPage({
             return {
               id: item.id,
               name: item.name,
-              icon: <ModuleIcon icon={item.icon} size={18} />,
+              icon: <ModuleIcon icon={item.icon} />,
               badge: itemRunning ? "运行中" : undefined,
             };
           })}
         />
         {/* 中栏：模块内容（独立纵向滚动） */}
-        <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-y-auto px-5 py-[18px]">
+        <div className="bot-content">
           {selected === "prematch" ? (
             <Card>
               <SectionTitle>赛前快捷设置</SectionTitle>
@@ -1292,7 +1264,11 @@ export default function BotPage({
                 >
                   {meta.desc}
                 </p>
-                <div className="mt-4 flex flex-wrap items-center gap-2">
+                <div className="bot-step" role="status" aria-live="polite">
+                  <span className="bot-step-dot" data-activity={running && !paused ? "active" : "idle"} />
+                  <span>{describeRunStep(status, modules.find((m) => m.id === status?.active_scenario)?.display_name, transition)}</span>
+                </div>
+                <div className="mt-3 flex flex-wrap items-center gap-2">
                   {!running ? (
                     <AccentButton
                       disabled={busy !== null || !selectedModule}
@@ -1357,16 +1333,6 @@ export default function BotPage({
                     />
                     挂机时静音游戏
                   </span>
-                  <span
-                    className="rounded-[6px] px-[9px] py-1 text-[11px] font-medium"
-                    style={{
-                      background: "var(--side-left)",
-                      color: "var(--text-secondary)",
-                      border: "1px solid var(--border)",
-                    }}
-                  >
-                    暂停/终止热键 {hotkeySpec}
-                  </span>
                 </div>
                 {running &&
                   selectedModule &&
@@ -1396,19 +1362,6 @@ export default function BotPage({
                     {manualStopMsg}
                   </p>
                 ) : null}
-                {meta.bullets.length > 0 ? (
-                  <div
-                    className="mt-4 flex flex-col gap-1 border-t pt-3 text-sm"
-                    style={{
-                      borderColor: "var(--border)",
-                      color: "var(--text-secondary)",
-                    }}
-                  >
-                    {meta.bullets.map((b) => (
-                      <span key={b}>· {b}</span>
-                    ))}
-                  </div>
-                ) : null}
               </Card>
 
               {selected === "stud" ? (
@@ -1429,14 +1382,9 @@ export default function BotPage({
                           lastUserPickRef.current = Date.now();
                           setStudTab(t);
                         }}
-                        className="relative rounded-[9px] px-4 py-1.5 text-[13px] font-medium outline-none transition-colors"
+                        className="bot-tab px-4 py-1.5 text-[13px] font-medium"
                         style={{
-                          background: active
-                            ? "color-mix(in srgb, var(--card) 140%, rgba(255,255,255,0.12))"
-                            : "transparent",
-                          border: active
-                            ? "1px solid rgba(255,255,255,0.28)"
-                            : "1px solid var(--border)",
+                          background: active ? "var(--selection)" : "transparent",
                           color: active
                             ? "var(--text-primary)"
                             : "var(--text-secondary)",
@@ -1486,78 +1434,11 @@ export default function BotPage({
                     ) : selected === "stud" ? (
                       <StudTrainSettings draft={config} patch={patch} />
                     ) : null}
-                    {selected === "intlweekly" ? (
-                      <div
-                        className="mt-3 flex flex-col gap-1 text-sm"
-                        style={{ color: "var(--text-secondary)" }}
-                      >
-                        <span>· 开赛前自动核对活动设置：等级不一致会自动改选；强制开 / 强制关由程序弹性控制，无需手动设置</span>
-                        <span>· 达到设定场次（本次挂机累计）自动停止并还原窗口；0 = 刷到主要奖励全部完成或手动停止</span>
-                      </div>
-                    ) : null}
-                    {selected === "intlladder" ? (
-                      <div
-                        className="mt-3 flex flex-col gap-1 text-sm"
-                        style={{ color: "var(--text-secondary)" }}
-                      >
-                        <span>· 组别 10 最低、1 最高：达到设定组别（含更高）自动停止；不启用则一直打到完成场次或手动停止</span>
-                        <span>· 达到实力评分（组别主页读到，含更高）自动停止；0 = 不启用；仅组别 1~3 有评分</span>
-                        <span>· 达到设定场次（本次挂机累计）自动停止并还原窗口；0 = 一直挂机，自定义请输入正整数</span>
-                      </div>
-                    ) : null}
-                    {selected === "stud" && studTab === "train" ? (
-                      <div
-                        className="mt-3 flex flex-col gap-1 text-sm"
-                        style={{ color: "var(--text-secondary)" }}
-                      >
-                        <span>· 最佳位置：除 GK 外 12 类全选（开启培训门将时跳过这一步）</span>
-                        <span>· 培育 = 未完成培育；球员评价 = 最后一档（一颗星，OCR 读不出时走固定 ↓×4）</span>
-                        <span>· 筛选完成后逐名进入技巧训练：随机道具 → 执行训练课 → 记录技巧名，结束输出消耗与收获汇总</span>
-                      </div>
-                    ) : null}
-                    {selected === "stud" && studTab === "buy" ? (
-                      <div
-                        className="mt-3 flex flex-col gap-1 text-sm"
-                        style={{ color: "var(--text-secondary)" }}
-                      >
-                        <span>两类可分别设置、可同时购买（0 = 不买）。每买 1 个都会重新归顶并按「价格升序」选人；门将取第 1 张，非门将取第 2 张。</span>
-                        <span>· 购买预算按 0GP 设计：付款弹窗会自动上移焦点再确认，不会碰到取消</span>
-                        <span>· 列表没有可买球员时会停在普通球员页并写日志，请及时手动停止</span>
-                      </div>
-                    ) : null}
                   </div>
                 ) : (
                   <Muted>正在读取配置…</Muted>
                 )}
               </Card>
-
-              {selected === "intl" ? (
-                <Card>
-                  <div className="flex items-center gap-2">
-                    <SectionTitle>满级换人</SectionTitle>
-                    <span
-                      className="rounded-full px-2 py-0.5 text-xs font-medium"
-                      style={{
-                        background: "var(--danger)",
-                        color: "#fff",
-                      }}
-                    >
-                      有风险
-                    </span>
-                  </div>
-                  {configError ? (
-                    <p className="mt-3 text-sm" style={{ color: "var(--danger)" }}>
-                      配置读取失败：{configError}
-                    </p>
-                  ) : config ? (
-                    <div className="mt-1">
-                      <MyLeagueSwapSection draft={config} patch={patch} />
-                    </div>
-                  ) : (
-                    <Muted>正在读取配置…</Muted>
-                  )}
-                </Card>
-              ) : null}
 
               <div className="flex flex-wrap items-center gap-3">
                 <AccentButton
@@ -1583,10 +1464,9 @@ export default function BotPage({
           )}
         </div>
 
-        {/* 右栏：全部 / 画面 / 统计 / 日志——左侧边缘拖动调宽（320~540px，
-            落本地记忆），全高停靠。 */}
+        {/* 宽窗口下可拖动分隔线并保存右栏宽度。 */}
         <aside
-          className="relative w-full shrink-0 lg:h-full lg:w-[var(--rail-w)] lg:py-2 lg:pl-1 lg:pr-2"
+          className="bot-rail" aria-label="运行概览与日志"
           style={
             {
               "--rail-w": `${railCollapsed ? 52 : railWidth}px`,
@@ -1609,7 +1489,7 @@ export default function BotPage({
           ) : (
           <Card className="flex h-full min-h-0 flex-col p-[14px]">
             <div
-              className="rail-splitter absolute -left-1 top-0 hidden h-full w-2 cursor-ew-resize lg:block"
+              className="rail-splitter absolute -left-1 top-0 h-full w-2 cursor-ew-resize"
               onPointerDown={onRailDragStart}
               title="拖动调整右栏宽度"
             />
@@ -1628,14 +1508,9 @@ export default function BotPage({
                     role="tab"
                     aria-selected={active}
                     onClick={() => setRailTab(t.id)}
-                    className="rounded-[7px] px-3 py-1 text-[13px] outline-none transition-colors"
+                    className="bot-tab px-3 py-1 text-[13px]"
                     style={{
-                      background: active
-                        ? "color-mix(in srgb, var(--card) 140%, rgba(255,255,255,0.12))"
-                        : "transparent",
-                      border: active
-                        ? "1px solid rgba(255,255,255,0.28)"
-                        : "1px solid transparent",
+                      background: active ? "var(--selection)" : "transparent",
                       color: active
                         ? "var(--text-primary)"
                         : "var(--text-secondary)",
@@ -1658,14 +1533,29 @@ export default function BotPage({
               ›
             </button>
             </div>
-            <div className="mt-2.5 flex min-h-0 flex-1 flex-col gap-2.5 overflow-hidden">
-              {(railTab === "all" || railTab === "preview") && previewBlock}
-              {railTab === "all" || railTab === "stats" ? (
+            <div className={`bot-rail-body ${railTab === "log" ? "bot-rail-log" : ""}`}>
+              {(railTab === "overview" || railTab === "preview") && previewBlock}
+              {railTab === "overview" && (
+                <>
+                  <BotStatsGrid cells={[{ label: "完成场次", value: status ? String(status.matches_done) : "—" }]} />
+                  <section className="bot-issue">
+                    <h3 className="text-sm font-semibold">最近异常</h3>
+                    <p
+                      className="mt-1 break-words text-sm"
+                      data-issue={status?.recent_issue?.level ?? (status?.last_error ? "error" : undefined)}
+                      title={status?.recent_issue?.message ?? status?.last_error ?? undefined}
+                    >
+                      {status?.recent_issue?.message ?? status?.last_error ?? status?.warnings?.[0] ?? statusError ?? "暂无异常"}
+                    </p>
+                  </section>
+                </>
+              )}
+              {railTab === "stats" ? (
                 <div className="shrink-0">
                   {statsBlock}
                 </div>
               ) : null}
-              {railTab === "all" || railTab === "log" ? (
+              {railTab === "log" ? (
                 <div className="flex min-h-0 flex-1 flex-col">
                   {/* 设置 → 挂机与日志 → 显示运行日志（C 版同名开关）。 */}
                   {(config?.ShowRuntimeLog ?? true) ? (

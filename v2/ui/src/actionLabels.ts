@@ -1,3 +1,5 @@
+import type { BotStatus } from "./api";
+
 /**
  * P1-7：把 Rust 侧 `BotAction` 的 Debug 串（`bot_status.last_action`，
  * 见 bot_host.rs `format!("{action:?}")`）译成用户看得懂的中文。
@@ -47,4 +49,32 @@ export function formatLastAction(raw: string | null | undefined): string {
   const wait = raw.match(/^Wait\((\d+)\)$/);
   if (wait) return `等待 ${formatWaitMs(Number(wait[1]))}`;
   return BASE_LABELS[raw] ?? raw;
+}
+
+export function describeRunStep(
+  status: BotStatus | null,
+  moduleName?: string,
+  transition?: "starting" | "stopping" | null,
+): string {
+  if (transition === "starting") return "正在启动挂机";
+  if (transition === "stopping") return "正在停止挂机";
+  if (!status) return "正在读取运行状态";
+  if (status.paused) return "已暂停";
+  if (!status.running) return status.stopped ? "已停止" : "就绪";
+  if (status.last_error) return "运行遇到异常";
+
+  const page = status.current_screen;
+  if (page === "比赛暂停菜单") return "比赛已暂停";
+  if (page === "全场结束") return "正在处理比赛结果";
+  if (page === "比赛中" || status.match_id) return "比赛进行中";
+  if (page === "主菜单" || page === "比赛页") {
+    return moduleName ? `正在定位${moduleName}` : "正在定位游戏入口";
+  }
+  if (page === "开赛确认页") return "正在准备开赛";
+  if (page === "启动标题页" || page === "登录标题页") return "正在等待游戏登录";
+  if (page === "黑屏" || page === "水印加载页" || /^Wait(?:After)?\(/.test(status.last_action ?? "")) {
+    return "等待游戏响应";
+  }
+  if (page && page !== "识别中") return `正在处理${page}`;
+  return "正在识别游戏画面";
 }

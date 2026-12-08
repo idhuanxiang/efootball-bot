@@ -36,6 +36,11 @@ export function sameBotStatus(a: BotStatus | null, b: BotStatus | null): boolean
     a.key_matches === b.key_matches &&
     a.skipped_matches === b.skipped_matches &&
     a.last_action === b.last_action &&
+    a.current_screen === b.current_screen &&
+    a.match_id === b.match_id &&
+    a.recent_issue?.ts === b.recent_issue?.ts &&
+    a.recent_issue?.level === b.recent_issue?.level &&
+    a.recent_issue?.message === b.recent_issue?.message &&
     a.last_error === b.last_error &&
     a.stop_reason === b.stop_reason &&
     a.hotkey_available === b.hotkey_available &&

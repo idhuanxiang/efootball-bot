@@ -25,6 +25,7 @@ export function SideList({
   onSelect,
   width = 196,
   compact = false,
+  responsive = false,
 }: {
   title: string;
   items: SideListItem[];
@@ -33,25 +34,26 @@ export function SideList({
   width?: number;
   /** 工具/关于页的项略矮一点（36 对 38），原版如此。 */
   compact?: boolean;
+  responsive?: boolean;
 }) {
   const itemHeight = compact ? 36 : 38;
   const fontSize = compact ? 12.5 : 13;
 
   return (
     <aside
-      className="w-full shrink-0 lg:h-full lg:w-[var(--sidelist-w)] lg:py-2 lg:pl-2 lg:pr-1"
+      className={responsive ? "bot-module-nav" : "w-full shrink-0 lg:h-full lg:w-[var(--sidelist-w)] lg:py-2 lg:pl-2 lg:pr-1"}
       style={{ "--sidelist-w": `${width}px` } as React.CSSProperties}
     >
       <div
-        className="h-auto overflow-y-auto lg:h-full"
+        className={responsive ? "bot-module-list" : "h-auto overflow-y-auto lg:h-full"}
         style={{
-          borderRadius: 16,
+          borderRadius: "var(--card-radius)",
           background: "var(--side-left)",
           border: "1px solid var(--border)",
           padding: "10px 8px",
         }}
       >
-        <div
+        <div className="bot-module-title"
           style={{
             marginBottom: 8,
             padding: "0 4px",
@@ -71,6 +73,8 @@ export function SideList({
               key={it.id}
               type="button"
               onClick={() => onSelect(it.id)}
+              aria-label={it.name}
+              title={it.name}
               aria-pressed={on}
               className="sidelist-item transition-colors duration-150"
               style={{
@@ -86,13 +90,13 @@ export function SideList({
                 borderRadius: 9,
                 border: `1px solid ${
                   on
-                    ? "color-mix(in srgb, var(--accent) 38%, transparent)"
+                    ? "var(--selection-edge)"
                     : "transparent"
                 }`,
                 background: on
-                  ? "color-mix(in srgb, var(--accent) 14%, transparent)"
+                  ? "var(--selection)"
                   : "transparent",
-                color: on ? "var(--accent)" : "var(--text-secondary)",
+                color: on ? "var(--text-primary)" : "var(--text-secondary)",
                 fontSize,
                 fontWeight: on ? 600 : 500,
                 textAlign: "left",
@@ -121,16 +125,16 @@ export function SideList({
                   style={{
                     width: 18,
                     height: 18,
-                    color: on ? "var(--accent)" : "var(--text-secondary)",
+                    color: on ? "var(--text-primary)" : "var(--text-secondary)",
                   }}
                 >
                   {it.icon}
                 </span>
               ) : null}
-              <span className="min-w-0 flex-1 truncate">{it.name}</span>
+              <span className="bot-module-label min-w-0 flex-1 truncate">{it.name}</span>
               {it.badge ? (
                 <span
-                  className="shrink-0"
+                  className="bot-module-badge shrink-0"
                   style={{
                     fontSize: 10.5,
                     color: on
