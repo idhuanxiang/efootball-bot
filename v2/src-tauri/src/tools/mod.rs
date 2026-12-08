@@ -172,7 +172,7 @@ const CURRENT_LOG_NAME: &str = "efootball-bot.log";
 const HTTP_TIMEOUT_SECS: u64 = 15;
 
 /// 当前包版本（`src-tauri/Cargo.toml`，与 `check_update` 的口径一致）。
-fn current_version() -> String {
+pub(crate) fn current_version() -> String {
     option_env!("EFOOTBALL_APP_VERSION")
         .filter(|s| !s.trim().is_empty())
         .map(|s| s.trim().trim_start_matches(['v', 'V']).to_string())

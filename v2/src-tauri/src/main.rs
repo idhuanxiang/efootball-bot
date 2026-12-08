@@ -22,6 +22,7 @@ mod restart;
 mod sampling;
 mod single_instance;
 mod tools;
+mod update_handoff;
 /// 托盘最小化只在 Windows 编译（钩子在 Windows 真机循环里；Linux 是
 /// 降级循环，引擎不会自停到这里）。
 #[cfg(target_os = "windows")]
@@ -35,6 +36,17 @@ use tauri::Manager;
 
 /// 关闭主窗口时只跑一次收尾（连点关闭会连进两次事件）。
 static CLOSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The old updater instance retains the singleton lock and its executable until
+/// the replacement reports readiness; a simultaneous UI close cannot kill that watchdog.
+pub(crate) fn begin_update_watch() -> bool {
+    CLOSING.compare_exchange(false, true, std::sync::atomic::Ordering::SeqCst,
+        std::sync::atomic::Ordering::SeqCst).is_ok()
+}
+
+pub(crate) fn cancel_update_watch() {
+    CLOSING.store(false, std::sync::atomic::Ordering::SeqCst);
+}
 
 /// 关闭应用：先让宿主把后台线程、停靠、手柄都收干净，再退出进程。
 ///
@@ -217,12 +229,20 @@ fn main() {
     if let Some(code) = run_pad_config_mode() {
         std::process::exit(code);
     }
-    // 单实例：已有实例在跑就把它的窗口叫到前台，本进程安静退出。
-    // 两个实例抢同一游戏窗口/虚拟手柄会把动作翻倍（见 single_instance.rs）。
-    // `--updated` 是自动更新拉起的那个新实例：旧进程可能还没退完，
-    // 此时要给旧进程留时间释放锁，不能一看到占用就退出（否则更新完程序没了）。
-    let wait_existing = std::env::args().any(|a| a == "--updated" || a == "--relaunch");
-    let got_lock = if wait_existing {
+    // Standard launches must never overlap. A replacement may overlap the
+    // stopped old instance only after claiming its matching, one-time ticket.
+    let args: Vec<_> = std::env::args().collect();
+    let handoff = args.iter().position(|a| a == update_handoff::ARG);
+    let got_lock = if let Some(index) = handoff {
+        let valid = args.get(index + 1)
+            .ok_or_else(|| std::io::Error::other("missing update nonce"))
+            .and_then(|nonce| update_handoff::claim_startup(nonce, &tools::current_version()));
+        if let Err(err) = valid {
+            eprintln!("拒绝无效的更新接管：{err}");
+            std::process::exit(2);
+        }
+        single_instance::acquire_update_handoff()
+    } else if args.iter().any(|a| a == "--updated" || a == "--relaunch") {
         single_instance::acquire_waiting(15_000)
     } else {
         single_instance::acquire()
@@ -232,19 +252,8 @@ fn main() {
         file_log::write("info", "已有一个实例在运行，本次启动已退出并把原窗口叫到前台");
         std::process::exit(0);
     }
-    // `--updated`：更新后的新实例启动参数（C# `FinalizeAfterUpdate` 的
-    // DeleteOld 分支同款）：新实例稳定 10 秒后删掉旧 exe 的 `.old` 备份。
-    // 后台线程做，不阻塞启动、不建窗口。
-    if std::env::args().any(|a| a == "--updated") {
-        std::thread::spawn(|| {
-            std::thread::sleep(std::time::Duration::from_secs(10));
-            if let Ok(exe) = std::env::current_exe() {
-                if exe.exists() {
-                    let _ = std::fs::remove_file(exe.with_extension("old"));
-                }
-            }
-        });
-    }
+    // No age-based backup deletion: a legacy launcher cannot distinguish
+    // process creation from completed startup. Keep the backup for recovery.
     // G31 panic hook（主线程的最后一道网）：panic 时把 panic 文本 + 发生位置
     // 写进文件日志。先走默认钩子（stderr 仍有记录），再写文件；hook 内只调
     // `file_log::write`（它内部有锁、有降级，不会二次 panic），绝不碰

@@ -301,7 +301,7 @@ export default function SettingsPage({
       resolveSave = resolve;
     });
     try {
-      await patchConfig(changedConfigFields(baseline, payload));
+      const receipt = await patchConfig(changedConfigFields(baseline, payload));
       setSnapshot(structuredClone(payload));
       setDraft((prev) => prev ? {
         ...prev,
@@ -310,7 +310,7 @@ export default function SettingsPage({
       cachedDraft = null;
       cachedSnapshot = null;
       setSaveMsg(null);
-      pushToast({ level: "success", title: "设置已保存" });
+      pushToast({ level: "success", title: "设置已保存", body: receipt?.pending ? receipt.message : undefined });
       return true;
     } catch (err) {
       const msg = friendlyInvokeError(err);

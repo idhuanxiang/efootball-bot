@@ -59,6 +59,8 @@ export function describeRunStep(
   if (transition === "starting") return "正在启动挂机";
   if (transition === "stopping") return "正在停止挂机";
   if (!status) return "正在读取运行状态";
+  if (status.pause_pending === true) return "正在暂停（等待后台确认）";
+  if (status.pause_pending === false) return "正在恢复（等待后台确认）";
   if (status.paused) return "已暂停";
   if (!status.running) return status.stopped ? "已停止" : "就绪";
   if (status.last_error) return "运行遇到异常";

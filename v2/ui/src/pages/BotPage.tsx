@@ -600,7 +600,7 @@ function BotRailLog({ tall }: { tall?: boolean }) {
 async function saveModuleConfig(draft: AppConfig, baseline: string | null) {
   if (baseline === null) throw new Error("模块设置尚未读取");
   const changes = changedConfigFields(JSON.parse(baseline), draft);
-  if (Object.keys(changes).length > 0) await patchConfig(changes);
+  if (Object.keys(changes).length > 0) return patchConfig(changes);
 }
 
 export default function BotPage({
@@ -832,9 +832,9 @@ export default function BotPage({
     setConfigSaving(true);
     setConfigMsg(null);
     try {
-      await saveModuleConfig(config, savedRef.current);
+      const receipt = await saveModuleConfig(config, savedRef.current);
       savedRef.current = JSON.stringify(config);
-      setConfigMsg("模块设置已保存");
+      setConfigMsg(receipt?.pending ? receipt.message : "模块设置已保存");
     } catch (err) {
       setConfigMsg(`保存失败：${friendlyInvokeError(err)}`);
     } finally {
@@ -853,9 +853,9 @@ export default function BotPage({
       setConfigSaving(true);
       setConfigMsg(null);
       try {
-        await saveModuleConfig(next, savedRef.current);
+        const receipt = await saveModuleConfig(next, savedRef.current);
         savedRef.current = JSON.stringify(next);
-        setConfigMsg("模块设置已保存");
+        setConfigMsg(receipt?.pending ? receipt.message : "模块设置已保存");
         return true;
       } catch (err) {
         setConfigMsg(`保存失败：${friendlyInvokeError(err)}`);
@@ -988,6 +988,7 @@ export default function BotPage({
 
   const running = status?.running === true;
   const paused = status?.paused === true;
+  const pausePending = typeof status?.pause_pending === "boolean";
   // 运行时长本地 1s 滴答（started_at_ms 不变时共享态不触发重渲染，时长会冻住）。
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -1153,7 +1154,7 @@ export default function BotPage({
           <>
             <p className="mt-2.5 text-xs" style={{ color: "var(--text-secondary)" }}>
               状态：
-              {status.paused ? "已暂停" : status.running ? "运行中" : "已停止"}
+              {pausePending ? describeRunStep(status) : status.paused ? "已暂停" : status.running ? "运行中" : "已停止"}
               {status.active_scenario ? ` · 当前场景 ${status.active_scenario}` : ""}
             </p>
             {status.last_action && (
@@ -1241,7 +1242,7 @@ export default function BotPage({
                   {meta.desc}
                 </p>
                 <div className="bot-step" role="status" aria-live="polite">
-                  <span className="bot-step-dot" data-activity={running && !paused ? "active" : "idle"} />
+                  <span className="bot-step-dot" data-activity={running && !paused && !pausePending ? "active" : "idle"} />
                   <span>{describeRunStep(status, modules.find((m) => m.id === status?.active_scenario)?.display_name, transition)}</span>
                 </div>
                 <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -1265,17 +1266,17 @@ export default function BotPage({
                   )}
                   {paused ? (
                     <GhostButton
-                      disabled={busy !== null}
+                      disabled={busy !== null || pausePending}
                       onClick={() => void run("resume", botResume, "继续")}
                     >
-                      {busy === "resume" ? "恢复中…" : `继续（${hotkeySpec}）`}
+                      {busy === "resume" || pausePending ? "恢复中…" : `继续（${hotkeySpec}）`}
                     </GhostButton>
                   ) : (
                     <GhostButton
-                      disabled={busy !== null || !running}
+                      disabled={busy !== null || !running || pausePending}
                       onClick={() => void run("pause", botPause, "暂停")}
                     >
-                      {busy === "pause" ? "暂停中…" : `暂停（${hotkeySpec}）`}
+                      {busy === "pause" || pausePending ? "暂停中…" : `暂停（${hotkeySpec}）`}
                     </GhostButton>
                   )}
                   <button

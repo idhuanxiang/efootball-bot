@@ -30,6 +30,7 @@ export function sameBotStatus(a: BotStatus | null, b: BotStatus | null): boolean
   return (
     a.running === b.running &&
     a.paused === b.paused &&
+    a.pause_pending === b.pause_pending &&
     a.stopped === b.stopped &&
     a.active_scenario === b.active_scenario &&
     a.matches_done === b.matches_done &&

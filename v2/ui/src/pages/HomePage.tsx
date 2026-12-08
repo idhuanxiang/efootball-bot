@@ -386,13 +386,17 @@ export default function HomePage({
       ? "启动中…"
       : transition === "stopping"
         ? "停止中…"
-        : bot?.paused
-          ? "已暂停"
-          : bot?.running
-            ? "运行中"
-            : "就绪";
+        : bot?.pause_pending === true
+          ? "暂停中…"
+          : bot?.pause_pending === false
+            ? "恢复中…"
+            : bot?.paused
+              ? "已暂停"
+              : bot?.running
+                ? "运行中"
+                : "就绪";
   const botColor =
-    transition || bot?.paused
+    transition || bot?.paused || typeof bot?.pause_pending === "boolean"
       ? "var(--warn)"
       : bot?.running
         ? "var(--toggle)"
@@ -501,7 +505,7 @@ export default function HomePage({
             className="flex items-center gap-2 truncate text-[27px] font-semibold leading-8 tracking-tight tabular-nums"
             style={{ color: botColor }}
           >
-            {bot?.running && !bot?.paused && !transition ? (
+            {bot?.running && !bot?.paused && typeof bot?.pause_pending !== "boolean" && !transition ? (
               <span
                 className="status-pulse block h-2.5 w-2.5 shrink-0 rounded-full"
                 style={{ background: botColor }}

@@ -8,14 +8,14 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::time::SystemTime;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use v2_core::AppConfig;
 
-use crate::bot_host::BotHost;
+use crate::{bot_host::BotHost, update_handoff};
 use super::{compare_versions, current_version, sha256_file, HTTP_TIMEOUT_SECS};
 
 /// 更新检查（`check_update`）。
@@ -164,8 +164,29 @@ pub struct StartupUpdateCheck {
 ///   这样“正在自动安装”的 toast 与失败提示都能正常展示。
 /// async + `spawn_blocking`：与 `check_update` 同理，不能占 UI 线程。
 #[tauri::command(rename_all = "snake_case")]
-pub async fn startup_update_check(app: AppHandle) -> Result<StartupUpdateCheck, String> {
+pub async fn startup_update_check(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<StartupUpdateCheck, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        // Called by StartupUpdateWatcher after React's main shell mounts. Native
+        // setup alone is not readiness, since the WebView can still be blank.
+        if update_handoff::startup_pending() {
+            if window.label() != "main" {
+                return Err("只允许主窗口确认更新已就绪".into());
+            }
+            update_handoff::acknowledge_startup()
+                .map_err(|e| format!("确认新版窗口启动失败：{e}"))?;
+            // No chained auto-update while the old process finalizes the handoff.
+            return Ok(StartupUpdateCheck {
+                checked: false,
+                available: false,
+                can_install: false,
+                latest_version: String::new(),
+                auto_download_install: false,
+                message: "新版已完成启动确认".into(),
+            });
+        }
         let host = app.state::<BotHost>();
         startup_update_check_inner(host.inner())
     })
@@ -557,7 +578,11 @@ fn swap_exe_at(new_exe: &Path, current: &Path) -> Result<PathBuf, String> {
         if sha256_file(&pending)? != expected {
             return Err("新版程序暂存校验失败".to_string());
         }
-        let _ = fs::remove_file(&old);
+        match fs::remove_file(&old) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("无法清理上一笔更新备份，当前程序未替换：{err}")),
+        }
         fs::rename(current, &old).map_err(|e| format!("重命名当前程序失败：{e}"))?;
         Ok(fs::rename(&pending, current))
     })();
@@ -713,6 +738,9 @@ fn try_delta(
 }
 
 fn apply_update_inner(host: &BotHost, app: &AppHandle) -> Result<String, String> {
+    if update_handoff::startup_pending() {
+        return Err("上一次更新仍在确认启动，请稍后再试".into());
+    }
     use std::sync::atomic::{AtomicBool, Ordering};
     static APPLYING: AtomicBool = AtomicBool::new(false);
     if APPLYING.swap(true, Ordering::SeqCst) {
@@ -776,20 +804,55 @@ fn apply_update_inner(host: &BotHost, app: &AppHandle) -> Result<String, String>
     let new_exe =
         prepare_verified_update(&info, &current, &data_dir, &tmp_dir, &expected_sha256, &emit)?;
     emit("安装中", 0, info.size);
+    let handoff = update_handoff::Handoff::create(
+        &current,
+        &guid,
+        version.trim().trim_start_matches(['v', 'V']),
+    ).map_err(|e| format!("创建更新交接凭证失败：{e}"))?;
+    if !crate::begin_update_watch() {
+        return Err("程序正在关闭，本次未替换程序".into());
+    }
+    struct UpdateWatchGuard;
+    impl Drop for UpdateWatchGuard {
+        fn drop(&mut self) { crate::cancel_update_watch(); }
+    }
+    let _watch_guard = UpdateWatchGuard;
+
+    // The old instance owns the local watchdog and the singleton mutex until
+    // the candidate has responded. Quiesce the old host before starting it.
+    let _host_quiesce = host.begin_update_quiesce()?;
+    host.shutdown();
+    if !host.quiesced_for_update() {
+        return Err("旧版挂机或预览线程尚未退出，本次未替换程序".into());
+    }
+    let window = app.get_webview_window("main");
+    if let Some(window) = &window {
+        if let Err(err) = window.hide() {
+            return Err(format!("无法隐藏旧窗口，本次未替换程序：{err}"));
+        }
+    }
+
     if let Err(message) = install_and_launch_update(&new_exe, &current, &data_dir, |installed| {
         let mut cmd = Command::new(installed);
-        cmd.arg("--updated");
+        cmd.args([update_handoff::ARG, &guid]);
         v2_core::hide_console_window(&mut cmd);
-        cmd.spawn().map(|_| ())
+        let mut child = cmd.spawn().map_err(LaunchFailure::Stopped)?;
+        emit("等待新版窗口就绪", 0, info.size);
+        watch_update_candidate(&handoff, &mut child, update_handoff::STARTUP_TIMEOUT)
     }) {
         append_update_log(&data_dir, &message);
+        if let Some(window) = &window {
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
         return Err(message);
     }
-    // `std::process::exit` 不执行 Drop，成功路径也显式清理。
+    // A successful start no longer depends on a delay or on process creation
+    // alone. Keep .old until the next update to cover failures after readiness.
     let _ = fs::remove_dir_all(&tmp_dir);
-    emit("重启中", 0, info.size);
-    append_update_log(&data_dir, "新实例已启动，当前进程退出");
-    host.shutdown();
+    emit("新版已就绪", 0, info.size);
+    append_update_log(&data_dir, "新版主窗口已确认就绪，保留旧版备份，当前进程退出");
+    drop(handoff);
     std::process::exit(0)
 }
 
@@ -870,25 +933,85 @@ fn prepare_verified_update(
     Ok(new_exe)
 }
 
+enum LaunchFailure {
+    Stopped(std::io::Error),
+    // If the OS could not confirm termination, never rename a running image.
+    Unconfirmed(std::io::Error),
+}
+
+fn watch_update_candidate(
+    handoff: &update_handoff::Handoff,
+    child: &mut Child,
+    startup_timeout: std::time::Duration,
+) -> Result<(), LaunchFailure> {
+    let failure = match handoff.wait_ready(child, startup_timeout) {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+    if child.try_wait().is_ok_and(|status| status.is_some()) {
+        return Err(LaunchFailure::Stopped(failure));
+    }
+    let kill_error = child.kill().err();
+    let started_waiting = std::time::Instant::now();
+    loop {
+        if child.try_wait().is_ok_and(|status| status.is_some()) {
+            return Err(LaunchFailure::Stopped(failure));
+        }
+        if started_waiting.elapsed() >= std::time::Duration::from_secs(3) {
+            let detail = kill_error.as_ref().map_or_else(
+                || "操作系统未确认退出".into(),
+                ToString::to_string,
+            );
+            return Err(LaunchFailure::Unconfirmed(std::io::Error::other(
+                format!("{failure}；停止失败：{detail}"),
+            )));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 fn install_and_launch_update(
     new_exe: &Path,
     current: &Path,
     data_dir: &Path,
-    launch: impl FnOnce(&Path) -> std::io::Result<()>,
+    launch: impl FnOnce(&Path) -> Result<(), LaunchFailure>,
 ) -> Result<(), String> {
     let old = swap_exe_at(new_exe, current)?;
     append_update_log(
         data_dir,
-        &format!("已换 exe（旧版备份 {}），启动新实例", old.display()),
+        &format!("已换 exe（旧版备份 {}），等待新版启动确认", old.display()),
     );
-    // 在同一路径替换后，启动失败时把旧版恢复到原始 .exe 路径。
-    launch(current).map_err(|e| match fs::rename(&old, current) {
-        Ok(()) => format!("启动新版本失败，已恢复旧版：{e}"),
-        Err(rollback) => format!(
-            "启动新版本失败（{e}），恢复旧版失败（{rollback}）。旧版备份在 {}",
+    match launch(current) {
+        Ok(()) => Ok(()),
+        Err(LaunchFailure::Stopped(e)) => {
+            // The failed candidate has already stopped. Move its image out of
+            // the original path before trying to restore an open Windows exe.
+            let rejected = current.with_extension(format!("failed-{}", std::process::id()));
+            let rollback = fs::rename(current, &rejected).and_then(|()| {
+                match fs::rename(&old, current) {
+                    Ok(()) => {
+                        let _ = fs::remove_file(&rejected);
+                        Ok(())
+                    }
+                    Err(back) => {
+                        let _ = fs::rename(&rejected, current);
+                        Err(back)
+                    }
+                }
+            });
+            match rollback {
+                Ok(()) => Err(format!("启动新版本失败，已恢复旧版：{e}")),
+                Err(back) => Err(format!(
+                    "启动新版本失败（{e}），恢复旧版失败（{back}）。旧版备份在 {}",
+                    old.display()
+                )),
+            }
+        }
+        Err(LaunchFailure::Unconfirmed(e)) => Err(format!(
+            "无法确认新版已退出，未尝试覆盖运行中的程序（{e}）。旧版备份在 {}",
             old.display()
-        ),
-    })
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -1153,7 +1276,7 @@ mod tests {
         }
         let before = sha256_file(&current).unwrap();
         let result = install_and_launch_update(&new_exe, &current, &dir, |installed| {
-            Command::new(installed).spawn().map(|_| ())
+            Command::new(installed).spawn().map(|_| ()).map_err(LaunchFailure::Stopped)
         });
         assert!(result.unwrap_err().contains("已恢复旧版"));
         assert_eq!(sha256_file(&current).unwrap(), before);
@@ -1163,6 +1286,45 @@ mod tests {
         cmd.args(["/D", "/C", "exit", "0"]);
         assert!(cmd.status().unwrap().success());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn update_watchdog_test_child() {
+        if std::env::var("EB_UPDATE_WATCHDOG_TEST").as_deref() == Ok("hang") {
+            std::thread::sleep(std::time::Duration::from_secs(15));
+        }
+    }
+
+    #[test]
+    fn candidate_that_exits_or_hangs_before_ready_restores_previous_file() {
+        use std::process::Stdio;
+        use std::time::Duration;
+        for (mode, timeout) in [
+            ("exit", Duration::from_secs(4)),
+            ("hang", Duration::from_millis(150)),
+        ] {
+            let dir = tmpdir(mode);
+            let current = dir.join("current.exe");
+            let new_exe = dir.join("new.exe");
+            fs::write(&current, b"old file").unwrap();
+            fs::write(&new_exe, b"new file").unwrap();
+            let handoff = update_handoff::Handoff::create(&current, "123-456", "2.0.3").unwrap();
+            let result = install_and_launch_update(&new_exe, &current, &dir, |installed| {
+                assert_eq!(fs::read(installed).unwrap(), b"new file");
+                assert_eq!(fs::read(current.with_extension("old")).unwrap(), b"old file");
+                let mut child = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "tools::updates::tests::update_watchdog_test_child"])
+                    .env("EB_UPDATE_WATCHDOG_TEST", mode)
+                    .stdout(Stdio::null()).stderr(Stdio::null())
+                    .spawn().unwrap();
+                watch_update_candidate(&handoff, &mut child, timeout)
+            });
+            assert!(result.unwrap_err().contains("已恢复旧版"));
+            assert_eq!(fs::read(&current).unwrap(), b"old file");
+            assert!(!current.with_extension("old").exists());
+            drop(handoff);
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

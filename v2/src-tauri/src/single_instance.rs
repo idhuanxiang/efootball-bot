@@ -31,9 +31,9 @@ const WINDOW_TITLE: &str = "eFootball Bot";
 /// 返回 `true` = 本进程是唯一实例，继续启动；
 /// 返回 `false` = 已有实例在跑，调用方应激活它并退出。
 #[cfg(target_os = "windows")]
-pub fn acquire() -> bool {
+fn acquire_windows(update_handoff: bool) -> bool {
     use windows::core::HSTRING;
-    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
     use windows::Win32::System::Threading::CreateMutexW;
 
     // 不请求初始所有权（bInitialOwner=false）：我们只关心“名字是否已存在”，
@@ -48,10 +48,28 @@ pub fn acquire() -> bool {
         crate::file_log::write("warn", "单实例锁创建失败，本次未做单实例保护");
         return true;
     }
-    // 故意不关句柄：它要活到进程结束，否则名字提前释放、第二次启动就拦不住。
-    // SAFETY: 只是读线程局部 LastError，无副作用。
+    // 只有获准实例持有句柄。等待者若也泄漏，会让旧实例退出后 mutex 仍然存活。
     let exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-    !exists
+    if exists && !update_handoff {
+        // 本进程尚不拥有实例，必须立即关闭其试探句柄。
+        let _ = unsafe { CloseHandle(handle) };
+        return false;
+    }
+    // 启动获准后由操作系统在进程退出时关闭（交接时新旧进程各持一份）。
+    true
+}
+
+#[cfg(target_os = "windows")]
+pub fn acquire() -> bool {
+    acquire_windows(false)
+}
+
+/// Only call after consuming the single-use update ticket, before creating the new host.
+pub fn acquire_update_handoff() -> bool {
+    #[cfg(target_os = "windows")]
+    { acquire_windows(true) }
+    #[cfg(not(target_os = "windows"))]
+    { true }
 }
 
 /// 非 Windows：不做单实例保护（见模块文档）。

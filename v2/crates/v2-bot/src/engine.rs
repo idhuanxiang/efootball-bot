@@ -37,9 +37,9 @@
 //!
 //! # 运行外壳（`run_step` / `observe`）
 //!
-//! 薄壳：捕获一帧（200ms 节拍）→ OCR（按 `ocr_interval_ms` 节流复用
-//! 上次结果）+ YOLO（P1-14：与 OCR 共用同一节流）→ [`BotEngine::tick`] →
-//! [`BotEngine::execute`]。
+//! 薄壳：捕获一帧 → OCR 节流 + 换帧时独立刷新 YOLO →
+//! [`BotEngine::tick`] → [`BotEngine::execute`]。比赛平稳时可跳过感知，
+//! 但过场、弹窗和待执行输入走当前帧复核。
 //! Linux 上 [`open_capturer`] 直接报 `Unsupported`，这里把它翻成明确的
 //! [`EngineError::CaptureUnavailable`]，不 panic、不假装工作。
 //! 真机才有的东西（DXGI/WGC 捕获、DML、共享内存跨进程、ViGEmBus 真连接、
@@ -70,7 +70,7 @@ use crate::match_brain::{MatchBrain, PageKind};
 use crate::own_window_guard::looks_like_own_gui;
 use crate::pad_rebuild::{PadRebuildAction, PadRebuildTracker};
 use crate::popup_brain::{PopupBrain, ReconnectVerdict, ReconnectWatch};
-use crate::probes::{compute_screen_probes, inspect_hub_focus};
+use crate::probes::{compute_screen_probes, inspect_hub_focus, probe_match_wake};
 use crate::scheduler::SessionScheduler;
 use crate::teaching::TeachingController;
 use crate::title_grace::TitleGrace;
@@ -206,6 +206,9 @@ const OCR_STALE_MAX_REUSE: u32 = 3;
 const STEADY_IN_MATCH_MIN_STREAK: u32 = 4;
 /// 比赛平稳期 OCR 节流间隔（ms，4 秒；遇到异常画面瞬时唤醒）。
 const STEADY_IN_MATCH_OCR_INTERVAL_MS: u128 = 4_000;
+/// Bound repeat OCR attempts on animated popup frames while bypassing the
+/// normal ~900 ms sampling interval for the first visible transition.
+const POPUP_REREAD_MIN_MS: u128 = 180;
 
 /// 比赛会话超时收尾的原因（P2-8）：5 分钟无比赛特征时，两种成因的
 /// 事后定位完全不同，必须分开记。判据是本场“见过比赛画面的跨度”
@@ -334,6 +337,7 @@ pub struct BotEngine {
     /// 外部停机信号（bot_host 侧，见 [`BotEngine::set_stop_flag`]）：置位后
     /// `execute` 里的长等待立即中断。`None` = 无外部信号，保持原有行为。
     stop_flag: Option<Arc<AtomicBool>>,
+    pause_requested_flag: Option<Arc<AtomicBool>>,
     phase_probe: EnginePhaseProbe,
     /// 上次 IdleTap 按 A 的时刻（`None` = 还没按过，下次到间隔即按）。
     last_idle_tap_at: Option<Instant>,
@@ -438,6 +442,9 @@ pub struct BotEngine {
     teaching: TeachingController,
     /// 连续平稳处于 InMatch + 球场绿的拍数（≥4 拍跳过 YOLO 并将 OCR 降频至 4s）。
     steady_in_match_streak: u32,
+    /// This frame intentionally did not enter inference or decision; do not
+    /// report routine low-load ticks as a stalled OCR or YOLO backend.
+    steady_observation_skipped: bool,
     /// 引擎级根因诊断日志（经 `poll_side_channels` 交给宿主写日志）。
     diag_logs: Vec<String>,
     /// 最近非 InMatch/Unknown 界面跳转历史（检测 A↔B 跨页乒乓循环）。
@@ -491,6 +498,7 @@ impl BotEngine {
             last_detect_frame: None,
             ocr_stale_failures: 0,
             stop_flag: None,
+            pause_requested_flag: None,
             phase_probe: EnginePhaseProbe::default(),
             last_idle_tap_at: None,
             idle_tap_next_interval_ms: 0,
@@ -544,6 +552,7 @@ impl BotEngine {
             last_league_at: None,
             teaching,
             steady_in_match_streak: 0,
+            steady_observation_skipped: false,
             diag_logs: Vec::new(),
             page_history: VecDeque::with_capacity(12),
             last_loop_diag_at: None,
@@ -623,19 +632,29 @@ impl BotEngine {
             .is_some_and(|f| f.load(Ordering::SeqCst))
     }
 
-    /// 可中断的睡眠：切成 ≤50ms 的小片，每片检查 stop_flag；
-    /// 返回 `true` = 等待被外部停机信号中断（或结束时信号已置位）。
+    /// Host acknowledges a pending pause only between ticks. The request can already
+    /// interrupt a reversible wait or suppress the next action while OCR is in flight.
+    pub fn set_pause_requested_flag(&mut self, flag: Arc<AtomicBool>) {
+        self.pause_requested_flag = Some(flag);
+    }
+
+    fn step_interrupted(&self) -> bool {
+        self.stop_flag_set()
+            || self.pause_requested_flag.as_ref().is_some_and(|f| f.load(Ordering::Acquire))
+    }
+
+    /// 可中断的睡眠：切成 ≤50ms 的小片，每片检查外部暂停/停机信号。
     fn sleep_interruptible(&self, ms: u64) -> bool {
         let mut left = ms;
         while left > 0 {
-            if self.stop_flag_set() {
+            if self.step_interrupted() {
                 return true;
             }
             let chunk = left.min(50);
             std::thread::sleep(Duration::from_millis(chunk));
             left -= chunk;
         }
-        self.stop_flag_set()
+        self.step_interrupted()
     }
 
     /// 在配置区间内抽下一个 IdleTap 间隔（xorshift64，种子取纳秒时间戳；
@@ -1779,6 +1798,11 @@ impl BotEngine {
         self.pacer.sample(base as i64, 40, cap.max(base) as i64)
     }
 
+    fn idle_tap_due(&self) -> bool {
+        self.last_idle_tap_at
+            .is_none_or(|t| t.elapsed().as_millis() >= u128::from(self.idle_tap_next_interval_ms))
+    }
+
     /// 执行一个动作：按键类先发布按压态（并刷一次心跳），按
     /// `tap_hold_ms` 后松手，再等 `tap_gap_ms`；`Wait(ms)` 先发一次中性状态
     /// 并刷一次心跳再等；`IdleTap` 按挂机节奏节流按 A（B1：未到随机间隔
@@ -1788,6 +1812,11 @@ impl BotEngine {
     /// 长等待都可被 [`BotEngine::set_stop_flag`] 的信号中断，中断时先发
     /// 中性状态再返回，不留半按。
     pub fn execute(&mut self, action: BotAction, pad: &mut dyn PadSink) {
+        if self.step_interrupted() {
+            pad.publish(&PadState::neutral());
+            pad.heartbeat(now_ms());
+            return;
+        }
         // G19：DryRun 拦截全部手柄输出并记日志，同时跳过活性探针计数。
         if self.cfg.dry_run {
             eprintln!("[DryRun] 本应按 {action:?}");
@@ -1804,11 +1833,7 @@ impl BotEngine {
                 self.sleep_interruptible(ms);
             }
             BotAction::IdleTap => {
-                let due = match self.last_idle_tap_at {
-                    None => true,
-                    Some(t) => t.elapsed().as_millis() as u64 >= self.idle_tap_next_interval_ms,
-                };
-                if !due {
+                if !self.idle_tap_due() {
                     pad.publish(&PadState::neutral());
                     pad.heartbeat(now_ms());
                     return;
@@ -1956,8 +1981,8 @@ impl BotEngine {
     /// 不纠，只归一化匹配用文本；纠错只改匹配用文本，不改原始词显示/日志——
     /// 这里纠错直接写回 `words` 文本，因为 `Observation` 的词文本本身就是
     /// 匹配用文本，日志层另有原始帧可查）；
-    /// G01：每帧从 BGRA 算像素探针（2px 步进，1280×720 全量约 40 万次
-    /// 像素访问，Rust 下单帧 <5ms）+ 磁贴焦点格 + 弹窗按钮亮度/青蓝。
+    /// G01：需要判定的帧从 BGRA 算完整像素探针、磁贴焦点和弹窗按钮。
+    /// 比赛平稳且没有动作到期时只做点阵探测；跳过感知的帧禁止输入。
     ///
     /// # Errors
     /// - OCR 引擎缺失且无可复用的上次结果时返回 `Inference`；
@@ -1978,43 +2003,75 @@ impl BotEngine {
         force_ocr: bool,
     ) -> Result<Observation, EngineError> {
         let base_interval = self.cfg.timing.ocr_interval_ms.max(0) as u128;
-        let frame_key = Self::evidence_frame_key(frame);
-        let detect_enabled = self.cfg.yolo.enabled && vision.yolo.is_some();
-        // 比赛平稳期：连续 ≥4 拍 InMatch + 球场绿时，先做轻量像素自检；
-        // 若出现非绿场/亮色弹窗/黑底弹窗则瞬时唤醒，否则跳过 YOLO 并将 OCR 降频至 4s。
-        let (steady_match, wakeup_now) = if self.steady_in_match_streak >= STEADY_IN_MATCH_MIN_STREAK
-        {
-            let quick = compute_screen_probes(frame, &self.last_words);
-            let abnormal = !quick.pitch_like
-                || quick.mostly_light_page
-                || quick.dialog_panel_on_black
-                || force_ocr
-                || self.pending_ui_refresh;
-            if abnormal {
-                self.steady_in_match_streak = 0;
-                (false, true)
-            } else {
-                (true, false)
-            }
-        } else {
-            (false, false)
-        };
+        self.steady_observation_skipped = false;
+        self.last_ocr_cost = None;
+        self.last_yolo_cost = None;
+        let was_steady = self.steady_in_match_streak >= STEADY_IN_MATCH_MIN_STREAK;
+        // Only apply the faster popup path around active/recent match pages,
+        // never to the game startup/login flow.
+        let match_popup_context = was_steady
+            || self.match_brain.in_settlement_chain()
+            || (self.match_brain.in_match_recently()
+                && matches!(
+                    self.last_page,
+                    PageKind::InMatch | PageKind::HasConfirm | PageKind::FullTime
+                ));
+        let quick = match_popup_context.then(|| probe_match_wake(frame));
+        let steady_match = was_steady
+            && quick.is_some_and(|q| q.ordinary_pitch)
+            && !force_ocr
+            && !self.pending_ui_refresh
+            && !self.step_once;
+        // The first abnormal frame always wakes immediately. Later animated
+        // frames can accelerate OCR below, but with a small retry floor.
+        let wakeup_now = was_steady && !steady_match;
+        if wakeup_now || quick.is_some_and(|q| q.popup_hint) {
+            self.steady_in_match_streak = 0;
+        }
         let interval = if steady_match {
             base_interval.max(STEADY_IN_MATCH_OCR_INTERVAL_MS)
         } else {
             base_interval
         };
-        // 和 C# 一样，OCR 节流不阻止新帧做 YOLO。决策仍要求证据与像素同帧。
+        let periodic = self.last_ocr_at.is_none_or(|t| t.elapsed().as_millis() >= interval);
+        // IdleTap can actually press A. Refresh before a due tap instead of
+        // allowing an old screenshot to authorize input, even on a green pitch.
+        let input_due = steady_match && !self.paused && self.idle_tap_due();
+        if steady_match && !periodic && !input_due {
+            self.steady_observation_skipped = true;
+            return Ok(Observation {
+                evidence_stale: true,
+                width: frame.w,
+                height: frame.h,
+                ..Observation::default()
+            });
+        }
+
+        let frame_key = Self::evidence_frame_key(frame);
+        let detect_enabled = self.cfg.yolo.enabled && vision.yolo.is_some();
         let ocr_changed = self.last_ocr_frame != Some(frame_key);
+        let popup_or_transition = quick.is_some_and(|q| {
+            q.popup_hint || (self.last_page == PageKind::InMatch && !q.ordinary_pitch)
+        });
+        let popup_early = ocr_changed
+            && popup_or_transition
+            && !frame.mostly_black()
+            && self
+                .last_ocr_attempt_at
+                .is_none_or(|t| t.elapsed().as_millis() >= POPUP_REREAD_MIN_MS);
         let early = Self::early_ui_refresh_due(
-            self.pending_ui_refresh, ocr_changed, interval, self.last_ocr_attempt_at
+            self.pending_ui_refresh,
+            ocr_changed,
+            interval,
+            self.last_ocr_attempt_at,
         );
         let ocr_due = force_ocr
+            || self.step_once
             || wakeup_now
-            || self.last_ocr_at.is_none_or(|t| t.elapsed().as_millis() >= interval)
+            || periodic
+            || popup_early
+            || (input_due && ocr_changed)
             || early;
-        self.last_ocr_cost = None;
-        self.last_yolo_cost = None;
         if ocr_due {
             self.last_ocr_attempt_at = Some(Instant::now());
             if ocr_changed {
@@ -2067,8 +2124,6 @@ impl BotEngine {
         };
         let detects = if !detect_enabled {
             Vec::new()
-        } else if steady_match {
-            self.last_detects.clone()
         } else if self.last_detect_frame != Some(frame_key) {
             let score_thresh = if self.cfg.yolo.score_threshold > 0.0 {
                 self.cfg.yolo.score_threshold as f32
@@ -2091,11 +2146,7 @@ impl BotEngine {
             // 像素未变：复用当前帧的检测，不因 OCR 到期重复推理。
             self.last_detects.clone()
         };
-        let evidence_stale = if steady_match {
-            false
-        } else {
-            self.evidence_is_stale(frame_key, detect_enabled)
-        };
+        let evidence_stale = self.evidence_is_stale(frame_key, detect_enabled);
         // G01：像素探针（2px 步进）+ 磁贴焦点格 + 弹窗按钮探针。
         let probes = compute_screen_probes(frame, &words);
         let (focused_hub_slot, _, hub_focus_needs_retry) = inspect_hub_focus(frame);
@@ -2308,7 +2359,7 @@ impl BotEngine {
 
     /// 运行日志独立于识别/派发，不重复做推理或分类。
     fn log_runtime_observation(&mut self, previous: PageKind, obs: &Observation, now: Instant) {
-        if self.perf_trace_sink.is_none() {
+        if self.steady_observation_skipped || self.perf_trace_sink.is_none() {
             return;
         }
         if obs.mostly_black || looks_like_own_gui(obs) {
@@ -2408,6 +2459,11 @@ impl BotEngine {
         vision: &mut Vision,
         pad: &mut dyn PadSink,
     ) -> Result<BotAction, EngineError> {
+        if self.step_interrupted() {
+            pad.publish(&PadState::neutral());
+            pad.heartbeat(now_ms());
+            return Ok(BotAction::Nothing);
+        }
         // G13：作息调度门控（非活跃时中性状态 + 慢轮询 2500ms）。
         if !self.scheduler.should_run_now() {
             self.clear_liveness();
@@ -2462,7 +2518,7 @@ impl BotEngine {
         //（真机实测）不可打断，刚置位就又花一拍做 OCR 才退出，是 2s
         // join 超时吃紧的原因之一；上一拍结束时手柄已是中性状态，
         // 直接返回是安全的。
-        if self.stop_flag_set() {
+        if self.step_interrupted() {
             return Ok(BotAction::Nothing);
         }
         self.phase_probe.mark(EnginePhase::Inference);
@@ -2472,6 +2528,11 @@ impl BotEngine {
             && !frame.mostly_black();
         let obs = self.observe_with_request(&frame, vision, force_ocr)?;
         let obs_ms = t_obs.elapsed().as_millis();
+        // Native inference cannot be cancelled; do not decide an action after
+        // returning from a blocked call if pause or stop arrived meanwhile.
+        if self.step_interrupted() {
+            return Ok(BotAction::Nothing);
+        }
         let previous = self.last_page;
         self.phase_probe.mark(EnginePhase::Decision);
         let t_tick = Instant::now();
@@ -2494,7 +2555,7 @@ impl BotEngine {
         }
         // P1-5：执行前再检查一次——感知（OCR+YOLO）耗时近 1s，期间置位的
         // 停机信号不应再花按键保持时间才退出。
-        if self.stop_flag_set() {
+        if self.step_interrupted() {
             return Ok(BotAction::Nothing);
         }
         self.phase_probe.mark(EnginePhase::Input);
@@ -2607,6 +2668,29 @@ mod tests {
         }
 
         fn panic_release(&mut self) {}
+    }
+
+    #[test]
+    fn pending_pause_interrupts_wait_and_prevents_later_non_neutral_input() {
+        use std::cell::RefCell;
+        #[derive(Default)]
+        struct InputLog(RefCell<Vec<PadState>>);
+        impl PadSink for InputLog {
+            fn publish(&mut self, state: &PadState) { self.0.borrow_mut().push(*state); }
+            fn heartbeat(&mut self, _: u64) {}
+            fn panic_release(&mut self) {}
+        }
+        let mut engine = BotEngine::new(AppConfig::default());
+        let pause = Arc::new(AtomicBool::new(true));
+        engine.set_pause_requested_flag(Arc::clone(&pause));
+        let mut output = InputLog::default();
+        engine.execute(BotAction::Confirm, &mut output);
+        assert_eq!(&*output.0.borrow(), &[PadState::neutral()]);
+        assert!(engine.sleep_interruptible(5000));
+
+        pause.store(false, Ordering::Release);
+        assert!(!engine.sleep_interruptible(0));
+        assert!(!engine.is_stopped());
     }
 
     #[test]
@@ -3331,6 +3415,125 @@ mod tests {
             line,
             "[MatchSession] 比赛开始：M20261206-120000-001（本进程第 3 场，场景 myleague）"
         );
+    }
+
+    fn match_wake_fixture(name: &str) -> Frame {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../tests/EfootballBot.Tests/TestData")
+            .join(name);
+        let (bgra, w, h) = v2_vision::load_image_bgra(&path)
+            .unwrap_or_else(|err| panic!("{name}: {err}"));
+        Frame { w, h, stride: w * 4, bgra, dbg: name.to_owned() }
+    }
+
+    fn steady_match_engine(pitch: &Frame) -> BotEngine {
+        let mut engine = test_engine();
+        // Prove the wake is independent of normal OCR timing.
+        engine.cfg.timing.ocr_interval_ms = 60_000;
+        engine.last_idle_tap_at = Some(Instant::now());
+        engine.idle_tap_next_interval_ms = 60_000;
+        engine.last_page = PageKind::InMatch;
+        engine.match_brain.observe_page(PageKind::InMatch, &Observation::default());
+        engine.steady_in_match_streak = STEADY_IN_MATCH_MIN_STREAK;
+        engine.last_words = words_obs(&["35:10"]).words;
+        engine.last_ocr_at = Some(Instant::now());
+        engine.last_ocr_attempt_at = engine.last_ocr_at;
+        engine.last_ocr_frame = Some(BotEngine::evidence_frame_key(pitch));
+        engine
+    }
+
+    #[test]
+    fn match_wake_samples_distinguish_live_pitch_replays_and_centered_panels() {
+        let pitch = match_wake_fixture("inmatch_user_1.png");
+        let live = probe_match_wake(&pitch);
+        assert!(live.ordinary_pitch && !live.popup_hint);
+        for name in ["inmatch_popup_tr.png", "postmatch_popup_2.png", "cnmatch/cn_skip_popup.png"] {
+            let probe = probe_match_wake(&match_wake_fixture(name));
+            assert!(!probe.ordinary_pitch && probe.popup_hint, "{name}: {probe:?}");
+        }
+        // This sample is the crowd/goal celebration, not the replay control.
+        let celebration = probe_match_wake(&match_wake_fixture("postmatch_popup_1.png"));
+        assert!(!celebration.ordinary_pitch);
+
+        // Small light or dark centered dialogs still leave abundant green
+        // pixels around them: neither full-screen brightness nor black-base
+        // detection can be relied upon as the sole wake trigger.
+        for panel in [[208, 208, 208, 255], [34, 39, 50, 255]] {
+            let mut frame = Frame {
+                w: 400,
+                h: 300,
+                stride: 1600,
+                bgra: [34, 125, 38, 255].repeat(400 * 300),
+                dbg: String::new(),
+            };
+            for y in 96..171 {
+                for x in 125..275 {
+                    let offset = (y * 400 + x) * 4;
+                    frame.bgra[offset..offset + 4].copy_from_slice(&panel);
+                }
+            }
+            let full = compute_screen_probes(&frame, &[]);
+            assert!(full.pitch_like && !full.mostly_light_page && !full.dialog_panel_on_black);
+            let quick = probe_match_wake(&frame);
+            assert!(!quick.ordinary_pitch && quick.popup_hint, "{panel:?}: {quick:?}");
+        }
+    }
+
+    #[test]
+    fn running_match_wakes_real_replay_before_interval_and_rechecks_current_frame() {
+        let live = match_wake_fixture("inmatch_user_1.png");
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let mut vision = Vision::from_models_dir(
+            &repo.join("src/EfootballBot/models"),
+            v2_vision::Ep::Cpu,
+            v2_vision::VisionOptions::default(),
+        )
+        .expect("load Tiny and YOLO");
+        let mut engine = steady_match_engine(&live);
+        let skipped = engine.observe(&live, &mut vision).expect("steady pitch");
+        assert!(engine.steady_observation_skipped && skipped.evidence_stale);
+        assert!(skipped.words.is_empty() && skipped.detects.is_empty());
+        assert_eq!(engine.tick(&skipped), BotAction::Wait(100));
+        assert!(engine.last_ocr_cost.is_none() && engine.last_yolo_cost.is_none());
+
+        for (i, name) in ["inmatch_popup_tr.png", "postmatch_popup_2.png"].into_iter().enumerate() {
+            let frame = match_wake_fixture(name);
+            if i > 0 {
+                // The next replay during settlement bypasses the regular
+                // interval too, without requiring a fresh steady streak.
+                engine.match_brain.observe_page(PageKind::FullTime, &Observation::default());
+                engine.last_page = PageKind::FullTime;
+                engine.last_ocr_attempt_at = Some(Instant::now() - Duration::from_millis(200));
+            }
+            let obs = engine.observe(&frame, &mut vision).expect("fresh replay inference");
+            assert!(crate::match_brain::is_replay_cutscene(&obs), "{name}: {:?}", obs.words);
+            assert!(!obs.evidence_stale);
+            assert!(engine.last_ocr_cost.is_some() && engine.last_yolo_cost.is_some());
+            let key = Some(BotEngine::evidence_frame_key(&frame));
+            assert_eq!(engine.last_ocr_frame, key);
+            assert_eq!(engine.last_detect_frame, key);
+        }
+    }
+
+    #[test]
+    fn match_wake_waits_if_replay_recognition_fails_or_a_tap_would_use_old_pixels() {
+        let live = match_wake_fixture("inmatch_user_1.png");
+        let mut vision = yolo_only_vision(); // Deliberately cannot run OCR.
+        let mut engine = steady_match_engine(&live);
+        engine.cfg.yolo.enabled = false;
+        let replay = match_wake_fixture("inmatch_popup_tr.png");
+        let obs = engine.observe(&replay, &mut vision).expect("cached words for diagnosis only");
+        assert!(engine.last_ocr_cost.is_some() && obs.evidence_stale && !obs.mostly_black);
+        assert_eq!(engine.tick(&obs), BotAction::Wait(100));
+        assert_eq!(engine.last_page, PageKind::InMatch, "stale text must not advance policy");
+
+        let mut engine = steady_match_engine(&live);
+        engine.cfg.yolo.enabled = false;
+        engine.last_idle_tap_at = None; // Tap is due now.
+        engine.last_ocr_frame = None;   // Evidence is not from this screenshot.
+        let obs = engine.observe(&live, &mut vision).expect("no usable fresh OCR");
+        assert!(engine.last_ocr_cost.is_some() && obs.evidence_stale);
+        assert_eq!(engine.tick(&obs), BotAction::Wait(100), "no A on stale pitch");
     }
 
     #[test]

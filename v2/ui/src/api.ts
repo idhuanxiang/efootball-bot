@@ -34,6 +34,7 @@ export interface MatchRecord {
 export interface BotStatus {
   running: boolean;
   paused: boolean;
+  pause_pending?: boolean | null;
   stopped: boolean;
   active_scenario: string | null;
   matches_done: number;
@@ -711,8 +712,8 @@ function isConfigObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-export async function patchConfig(config: Record<string, unknown>): Promise<void> {
-  return call<void>("set_config", { config, patch: true });
+export async function patchConfig(config: Record<string, unknown>): Promise<{ pending?: boolean; message: string }> {
+  return call("set_config", { config, patch: true });
 }
 
 /** 只改右栏宽度，避免整份配置回写覆盖设置页正在编辑的字段。 */

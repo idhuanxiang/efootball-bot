@@ -20,13 +20,12 @@ fn poll_hotkey(state: &Arc<Mutex<HostState>>) -> Option<v2_input::hotkey::Hotkey
 }
 
 /// 执行一次热键动作（worker 循环顶调用）。`Pause` / `Resume` 走与 GUI
-/// 按钮同口径的 `pause_inner` / `resume_inner`（含引擎 `HotkeyState`
+/// 按钮同口径的暂停请求（含引擎 `HotkeyState`
 /// 同步）；`Stop` 只置 worker 的 stop 标志，循环顶随即以 `UserStop`
 /// 退出——终态原因保持“用户停止”，不走引擎自停。
 /// 返回 `true` 表示调用方应立即 `continue`（Stop 已置位，直接回循环顶退出）。
 #[cfg(target_os = "windows")]
 fn apply_hotkey_outcome(
-    engine: &Arc<Mutex<Option<BotEngine>>>,
     state: &Arc<Mutex<HostState>>,
     stop: &Arc<AtomicBool>,
     outcome: v2_input::hotkey::HotkeyOutcome,
@@ -34,11 +33,11 @@ fn apply_hotkey_outcome(
     use v2_input::hotkey::HotkeyOutcome;
     match outcome {
         HotkeyOutcome::Pause => {
-            pause_inner(engine, state);
+            request_pause_inner(state, true);
             false
         }
         HotkeyOutcome::Resume => {
-            resume_inner(engine, state);
+            request_pause_inner(state, false);
             false
         }
         HotkeyOutcome::Stop => {
@@ -139,7 +138,7 @@ fn worker_loop_degraded(deps: LoopDeps, reason: String) {
         // N17：热键每拍轮询一次（仅 Windows；Linux 上无钩子，整段编译掉）。
         #[cfg(target_os = "windows")]
         if let Some(outcome) = poll_hotkey(&state) {
-            if apply_hotkey_outcome(&engine, &state, &stop, outcome) {
+            if apply_hotkey_outcome(&state, &stop, outcome) {
                 continue;
             }
         }
@@ -153,6 +152,7 @@ fn worker_loop_degraded(deps: LoopDeps, reason: String) {
             let (outcome, stopped, counters, dump, stop_note) = {
                 let mut guard = lock(&engine);
                 let e = guard.as_mut()?;
+                apply_pending_controls(e, &state);
                 let outcome = e.poll_side_channels();
                 let stopped = e.is_stopped();
                 let counters = (
@@ -514,7 +514,12 @@ fn worker_loop_windows(deps: LoopDeps) {
     } else {
         lock(&state).push_log("info", "等待 eFootball 窗口打开并还原");
         let found = wait_for_game_window_stop_aware(
-            &|| crate::tools::find_game_window().map(|h| (h.0 as isize, String::new())),
+            &|| {
+                if let Some(e) = lock(&engine).as_mut() {
+                    apply_pending_controls(e, &state);
+                }
+                crate::tools::find_game_window().map(|h| (h.0 as isize, String::new()))
+            },
             &client_size_of,
             &stop,
             restart::WINDOW_WAIT,
@@ -1496,7 +1501,7 @@ fn worker_loop_windows_tick(
         // N17：热键每拍轮询一次（见 `poll_hotkey`）。
         #[cfg(target_os = "windows")]
         if let Some(outcome) = poll_hotkey(state) {
-            if apply_hotkey_outcome(engine, state, stop, outcome) {
+            if apply_hotkey_outcome(state, stop, outcome) {
                 continue;
             }
         }
@@ -1656,6 +1661,7 @@ fn worker_loop_windows_tick(
             let (action_desc, error_desc, outcome, stopped, counters, park_restore, dump, stop_note) = {
                 let mut guard = lock(engine);
                 let e = guard.as_mut()?;
+                apply_pending_controls(e, state);
                 // G-教学：每拍同步游戏窗口是否前台（录制门）。
                 e.set_teaching_foreground(is_game_foreground(tick.hwnd));
                 let (action_desc, error_desc) = match e.run_step(&mut tick.capturer, vision, pad) {
