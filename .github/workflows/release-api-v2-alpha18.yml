@@ -168,7 +168,8 @@ jobs:
           repo="repos/$GH_REPO"
           test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
           test -s "release-v2/EfootballBot-${RELEASE_TAG#v}.exe"
-          test -s "release-v2/eFootball.Bot_${RELEASE_TAG#v}_x64-setup.exe"
+          installer="release-v2/eFootball Bot_${RELEASE_TAG#v}_x64-setup.exe"
+          test -s "$installer" || { echo "Missing staged NSIS installer: $installer" >&2; ls -la release-v2 >&2; exit 1; }
           if gh api "$repo/releases/tags/$RELEASE_TAG" > /dev/null 2> release-check.txt; then
             echo "Release already exists, refusing to overwrite" >&2
             exit 1
