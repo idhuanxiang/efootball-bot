@@ -203,7 +203,6 @@ export const ROW_TAB: Record<string, SettingsTabId> = {
   "idle-tap": "anti",
   capture: "capture",
   "ocr-engine": "capture",
-  "vision-sidecar": "capture",
   "ocr-interval": "capture",
   "ocr-perf": "capture",
   "preview-interval": "capture",

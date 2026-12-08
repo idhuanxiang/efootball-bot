@@ -161,29 +161,16 @@ int_enum!(
 int_enum!(
     /// OCR 识别引擎，对应 C# `OcrEngineKind`：
     /// `RapidV6 = 0`，`Windows = 1`（已删除，仅编号兼容），
-    /// `SimdPaddle = 2`，`UnlimitedOcr = 3`，`Sidecar = 4`。
+    /// `SimdPaddle = 2`，`UnlimitedOcr = 3`，`Sidecar = 4`。V2 自有 `RustOcr = 5`。
     OcrEngineKind,
-    SimdPaddle,
+    RustOcr,
     RapidV6 = 0,
     Windows = 1,
     SimdPaddle = 2,
     UnlimitedOcr = 3,
     Sidecar = 4,
+    RustOcr = 5,
 );
-
-impl OcrEngineKind {
-    /// 已删除的 `Windows` 引擎读取后一律按 `SimdPaddle` 处理
-    ///（C# `OcrRecognizer.cs` 的读取处约定，不在配置加载里改写原值）。
-    /// 未知值一律按 `RapidV6` 处理（C# `OcrRecognizer.cs:667` 的 `default:` 分支）。
-    #[must_use]
-    pub fn effective(self) -> Self {
-        match self {
-            Self::Windows => Self::SimdPaddle,
-            Self::Unknown(_) => Self::RapidV6,
-            other => other,
-        }
-    }
-}
 
 int_enum!(
     /// PP-OCRv6 模型档位，对应 C# `OcrModelTier`：
@@ -418,7 +405,7 @@ impl Default for YoloConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct OcrPerfConfig {
-    /// 检测阶段长边上限（像素）：0 = Sdcb 默认（960）。
+    /// 检测阶段长边上限（像素）：0 = 按模型档位自动选择。
     pub det_limit_side_length: i32,
     /// 难读文本行级重读（碎词行裁切放大重识别）：更准但更慢，默认关。
     pub line_reread: bool,
@@ -1241,7 +1228,7 @@ pub struct AppConfig {
     pub preview_interval_ms: i32,
     /// 预览间隔默认值迁移标记（见 [`AppConfig::from_json`]）。
     pub preview_interval_migrated: bool,
-    /// 一次性迁移标记：老配置里历史默认 OcrEngine=0（RapidV6）已自动升级为 SimdPaddle。
+    /// 一次性迁移标记：老配置里历史默认 OcrEngine=0（RapidV6）已升级为 RustOcr。
     pub ocr_engine_migrated: bool,
     /// 一次性迁移标记：历史默认模型档位 Tiny 已切到 Small（精度优先）；
     /// 之后用户显式选择不再改动（见 [`AppConfig::from_json`]）。
@@ -1322,7 +1309,7 @@ impl Default for AppConfig {
         Self {
             schema_version: CURRENT_SCHEMA_VERSION,
             theme: "Obsidian".to_string(),
-            ocr_engine: OcrEngineKind::SimdPaddle,
+            ocr_engine: OcrEngineKind::RustOcr,
             ocr_tier: OcrModelTier::Small,
             unlimited_ocr: UnlimitedOcrConfig::default(),
             auto_launch_game: false,
@@ -1399,7 +1386,7 @@ impl AppConfig {
     /// 1. 文本里没有 `"SchemaVersion"` → 视为隐式老版本，`SchemaVersion = 1`；
     /// 2. 没有 `"PreviewIntervalMigrated"` → `PreviewIntervalMs == 300` 时一次性提到 50，
     ///    并置 `PreviewIntervalMigrated = true`；
-    /// 3. 没有 `"OcrEngineMigrated"` → 仍为历史默认 `RapidV6(0)` 时切到 `SimdPaddle`，
+    /// 3. 没有 `"OcrEngineMigrated"` → 仍为历史默认 `RapidV6(0)` 时迁移为 `RustOcr`，
     ///    并置 `OcrEngineMigrated = true`；
     /// 4. 没有 `"MotionMode"` → `PageTransition == false` 时 `MotionMode = ForceOff`；
     /// 5. [`AppConfig::migrate_schema`]（v1→v2、v2→v3 均无结构变更，只升版本号）；
@@ -1436,7 +1423,7 @@ impl AppConfig {
         }
         if !text.contains("\"OcrEngineMigrated\"") {
             if cfg.ocr_engine == OcrEngineKind::RapidV6 {
-                cfg.ocr_engine = OcrEngineKind::SimdPaddle;
+                cfg.ocr_engine = OcrEngineKind::RustOcr;
             }
             cfg.ocr_engine_migrated = true;
         }
@@ -1466,8 +1453,7 @@ impl AppConfig {
         if self.schema_version >= CURRENT_SCHEMA_VERSION {
             return;
         }
-        // v1 → v2：无结构变更（Windows OCR 的静默迁移在读取处做，见
-        // `OcrEngineKind::effective`；HidHide 键名兼容各自保留在对应配置类里）。
+        // v1 → v2：无结构变更。旧 OCR 编号和 HidHide 键名仍可读取。
         // v2 → v3：新增 DryRun / Notify / Monitor 段，默认值即正确行为，无需搬运数据。
         self.schema_version = CURRENT_SCHEMA_VERSION;
     }
@@ -2029,7 +2015,7 @@ mod tests {
         assert_eq!(cfg, back);
         // 写盘格式：2 空格缩进、中文不转义、枚举是数字。
         assert!(json.contains("\"Theme\": \"Obsidian\""));
-        assert!(json.contains("\"OcrEngine\": 2"));
+        assert!(json.contains("\"OcrEngine\": 5"));
         assert!(json.contains("\"ConditionLevel\": \"普通+\""));
         assert!(json.contains("\"EventLevel\": \"传奇\""));
         assert!(json.contains("\"Difficulty\": \"新手\""));
@@ -2054,8 +2040,9 @@ mod tests {
         let cfg = AppConfig::from_json(SAMPLE_DEFAULT_JSON).unwrap();
         // 样本里 PreviewIntervalMigrated 已为 true（真实写盘文件总含该字段），
         // OcrTierMigrated 缺失则触发一次性迁移（档位已是 Small，只置标记），
-        // 其余字段全部等于 C# 默认值。
+        // 样本保留了历史引擎编号，V2 装配时统一使用 Rust OCR。
         let expected = AppConfig {
+            ocr_engine: OcrEngineKind::SimdPaddle,
             preview_interval_migrated: true,
             ocr_tier_migrated: true,
             ..AppConfig::default()
@@ -2161,7 +2148,7 @@ mod tests {
         assert_eq!(cfg.schema_version, 3);
         assert_eq!(cfg.preview_interval_ms, 50);
         assert!(cfg.preview_interval_migrated);
-        assert_eq!(cfg.ocr_engine, OcrEngineKind::SimdPaddle);
+        assert_eq!(cfg.ocr_engine, OcrEngineKind::RustOcr);
         assert!(cfg.ocr_engine_migrated);
         assert_eq!(cfg.appearance.motion_mode, MotionPreference::ForceOff);
         assert_eq!(cfg.timing.idle_tap_min_ms, 1000);
@@ -2204,30 +2191,6 @@ mod tests {
         assert_eq!(cfg.ocr_engine, OcrEngineKind::RapidV6);
         assert_eq!(cfg.timing.idle_tap_max_ms, 10000);
         assert!(!cfg.hid_hide.hide_physical_gamepad);
-    }
-
-    #[test]
-    fn ocr_engine_windows_preserved_but_effective_is_simd() {
-        let cfg = AppConfig::from_json(r#"{"SchemaVersion": 3, "OcrEngine": 1}"#).unwrap();
-        assert_eq!(cfg.ocr_engine, OcrEngineKind::Windows);
-        assert_eq!(cfg.ocr_engine.effective(), OcrEngineKind::SimdPaddle);
-    }
-
-    #[test]
-    fn ocr_engine_unknown_effective_is_rapid_v6() {
-        // C# OcrRecognizer.cs:667 default: → RapidV6；未知值不许原样漏出去。
-        assert_eq!(
-            OcrEngineKind::Unknown(99).effective(),
-            OcrEngineKind::RapidV6
-        );
-        assert_eq!(
-            OcrEngineKind::Unknown(-1).effective(),
-            OcrEngineKind::RapidV6
-        );
-        assert_eq!(
-            OcrEngineKind::SimdPaddle.effective(),
-            OcrEngineKind::SimdPaddle
-        );
     }
 
     #[test]

@@ -38,25 +38,14 @@ jobs:
         with:
           workspaces: v2
 
-      - name: Setup .NET 10 for SimdPaddle OCR
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '10.0.x'
-
-      - name: Publish bundled SimdPaddle OCR worker
-        shell: pwsh
-        run: |
-          $dest = Join-Path $env:RUNNER_TEMP 'simd-paddle-worker'
-          dotnet publish v2/tools/SimdPaddleWorker -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -o $dest
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $worker = Join-Path $dest 'SimdPaddleWorker.exe'
-          if (-not (Test-Path $worker -PathType Leaf)) { throw 'SimdPaddle OCR worker was not published' }
-          Add-Content -Path $env:GITHUB_ENV -Value "EFOOTBALL_SIMD_WORKER_SOURCE=$worker"
-
-      - name: Check SimdPaddle OCR on a real C fixture
-        run: cargo test --manifest-path v2/Cargo.toml -p v2-vision --lib simd_paddle::tests
+      - name: Test in-process Rust OCR
+        env:
+          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
+        run: cargo test --manifest-path v2/Cargo.toml -p v2-vision --lib
 
       - name: Run v2 test gate
+        env:
+          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
         run: |
           cargo test --manifest-path v2/Cargo.toml -p v2-core -p v2-input -p v2-net --lib --tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -202,6 +191,21 @@ jobs:
 
           # Keep existing packages: the stable manifest may reference an older build.
 
+      - name: Read release notes from changelog
+        id: notes
+        shell: pwsh
+        run: |
+          $heading = [regex]::Escape("## $env:GITHUB_REF_NAME")
+          $section = [regex]::Match(
+            (Get-Content CHANGELOG.md -Raw),
+            "(?ms)^$heading[ \t]*\r?\n.*?(?=^## |\z)"
+          )
+          if ($section.Success) {
+            $notes = Join-Path $env:RUNNER_TEMP 'v2-release-notes.md'
+            Set-Content -LiteralPath $notes -Value $section.Value.TrimEnd() -Encoding utf8
+            Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "path=$notes"
+          }
+
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v2.')
         uses: softprops/action-gh-release@v2
@@ -211,4 +215,5 @@ jobs:
           fail_on_unmatched_files: true
           make_latest: ${{ contains(github.ref_name, '-') && 'false' || 'true' }}
           prerelease: ${{ contains(github.ref_name, '-') }}
-          generate_release_notes: true
+          body_path: ${{ steps.notes.outputs.path }}
+          generate_release_notes: ${{ steps.notes.outputs.path == '' }}

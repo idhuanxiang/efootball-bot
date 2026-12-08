@@ -479,8 +479,6 @@ fn worker_loop_windows(deps: LoopDeps) {
         _cfg_wgc,
         pad_backend,
         hide_physical,
-        ocr_engine,
-        unlimited_ocr,
     ) = {
         let guard = lock(&engine);
         let Some(e) = guard.as_ref() else {
@@ -499,8 +497,6 @@ fn worker_loop_windows(deps: LoopDeps) {
             // P2-3：PP-OCRv6 模型档位跟配置走（Tiny 走 models/v6_tiny/，
             // 三件套缺失时回退 Small；`..default()` 会永远 Small）。
             tier: cfg.ocr_tier,
-            // G34：OCR 引擎字段由 `load_vision_with_engine` 从下面
-            // 的 `ocr_engine` / `unlimited_ocr` 写进 options。
             ..VisionOptions::default()
         };
         let wgc = cfg.capture_mode == v2_core::config::CaptureMode::Wgc;
@@ -511,8 +507,6 @@ fn worker_loop_windows(deps: LoopDeps) {
             wgc,
             cfg.pad.backend,
             cfg.hid_hide.hide_physical_gamepad,
-            cfg.ocr_engine,
-            cfg.unlimited_ocr.clone(),
         )
     };
     let hwnd = if let Some(hwnd) = crate::tools::find_game_window() {
@@ -586,17 +580,11 @@ fn worker_loop_windows(deps: LoopDeps) {
             capturer.backend_name()
         ),
     );
-    let mut vision_options = vision_options;
-    if ocr_engine.effective() == v2_core::config::OcrEngineKind::SimdPaddle {
-        vision_options.simd_paddle_worker = crate::embedded_assets::verified_simd_worker();
-    }
     let requested_tier = vision_options.tier;
-    let mut vision: Vision = match BotEngine::load_vision_with_engine(
+    let mut vision: Vision = match BotEngine::load_vision_with_options(
         &models_dir,
         &ep,
         vision_options,
-        ocr_engine,
-        &unlimited_ocr,
     ) {
         Ok(v) => v,
         Err(err) => {
@@ -604,7 +592,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         }
     };
     // P1-6：把宿主停机信号装进 Vision（与引擎 `set_stop_flag` 同一个
-    // `stop`）：停机到达时 Unlimited-OCR 走可中断路径，不等 VLM 超时。
+    // `stop`）：停机后跳过 OCR 和长行重读。
     vision.set_stop_flag(Arc::clone(&stop));
     // R2：推理后端诊断行同时进文件日志与 UI 日志页（`push_log` 单入口双写，
     // 与 stdout 行同一份字符串，见 `Vision::ep_diagnostic`；旧版只进 stdout）。

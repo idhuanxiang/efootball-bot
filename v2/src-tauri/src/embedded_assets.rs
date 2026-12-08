@@ -10,11 +10,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-const SIMD_SENTINELS: &[&str] = &[
-    "simd-paddle/SimdPaddleWorker.exe",
-    "models/v5/ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx",
-];
-
 static EXTRACTED_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 #[cfg(feature = "embed-resources")]
@@ -38,42 +33,6 @@ const SENTINELS: &[&str] = &[
 /// 返回本次启动解包落盘的资源根目录（未开启 `embed-resources` 或未解包时返回 `None`）。
 pub fn extracted_dir() -> Option<&'static Path> {
     EXTRACTED_DIR.get().map(PathBuf::as_path)
-}
-
-/// Resolve only app-owned bundle locations, never custom model dirs or PATH.
-#[cfg(target_os = "windows")]
-pub(crate) fn verified_simd_worker() -> Option<PathBuf> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
-    let expected = option_env!("EFOOTBALL_SIMD_WORKER_SHA256")?;
-    let exe = std::env::current_exe().ok()?;
-    let exe_dir = exe.parent()?;
-    let dirs = [extracted_dir(), Some(exe_dir)];
-    for dir in dirs.into_iter().flatten() {
-        let path = dir.join("simd-paddle").join("SimdPaddleWorker.exe");
-        let Ok(file) = std::fs::File::open(&path) else { continue };
-        let mut digest = Sha256::new();
-        let mut bytes = 0;
-        let mut buf = [0; 65536];
-        let mut file = file.take(96 * 1024 * 1024);
-        loop {
-            match file.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    digest.update(&buf[..n]);
-                    bytes += n;
-                }
-                Err(_) => { bytes = 0; break; }
-            }
-        }
-        if bytes > 0 && bytes < 96 * 1024 * 1024 {
-            let hex: String = digest.finalize().iter().map(|b| format!("{b:02x}")).collect();
-            if hex == expected {
-                return Some(path);
-            }
-        }
-    }
-    None
 }
 
 /// 确保随单文件内嵌的资源已解包就绪；未开启 `embed-resources` 时直接返回 `Ok(None)`。
@@ -157,8 +116,6 @@ fn is_bundle_intact(dir: &Path, expected_sha: &str) -> bool {
         return false;
     }
     SENTINELS.iter().all(|rel| dir.join(rel).is_file())
-        && (option_env!("EFOOTBALL_SIMD_WORKER_SHA256").is_none()
-            || SIMD_SENTINELS.iter().all(|rel| dir.join(rel).is_file()))
 }
 
 fn safe_rel_path(name: &str) -> Option<PathBuf> {
@@ -259,9 +216,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         let mut files: Vec<(&str, &[u8])> = SENTINELS.iter().map(|s| (*s, b"ok" as &[u8])).collect();
-        if option_env!("EFOOTBALL_SIMD_WORKER_SHA256").is_some() {
-            files.extend(SIMD_SENTINELS.iter().map(|s| (*s, b"ok" as &[u8])));
-        }
         files.push(("extra/test.txt", b"hello"));
         let zip_bytes = build_test_zip(&files);
 

@@ -295,10 +295,6 @@ mod tests {
         use v2_core::config::{OcrEngineKind, OcrModelTier};
         use v2_vision::{Ep, Vision, VisionOptions};
 
-        let Some(helper) = std::env::var_os("EFOOTBALL_SIMD_WORKER_SOURCE") else {
-            return;
-        };
-        let helper = std::fs::canonicalize(helper).unwrap();
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let fixtures = repo.join("tests/EfootballBot.Tests/TestData");
         for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
@@ -307,12 +303,11 @@ mod tests {
                 Ep::Cpu,
                 VisionOptions {
                     tier,
-                    simd_paddle_worker: Some(helper.clone()),
                     ..Default::default()
                 },
             )
             .unwrap();
-            assert_eq!(vision.ocr_engine(), OcrEngineKind::SimdPaddle);
+            assert_eq!(vision.ocr_engine(), OcrEngineKind::RustOcr);
             for (path, request, expected) in [
                 (
                     "matchhub_after_category_exit.png",

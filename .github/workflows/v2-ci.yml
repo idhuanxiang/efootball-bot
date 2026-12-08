@@ -52,23 +52,10 @@ jobs:
         with:
           workspaces: v2
 
-      - name: Setup .NET 10 for SimdPaddle OCR
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '10.0.x'
-
-      - name: Publish bundled SimdPaddle OCR worker
-        shell: pwsh
-        run: |
-          $dest = Join-Path $env:RUNNER_TEMP 'simd-paddle-worker'
-          dotnet publish v2/tools/SimdPaddleWorker -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -o $dest
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $worker = Join-Path $dest 'SimdPaddleWorker.exe'
-          if (-not (Test-Path $worker -PathType Leaf)) { throw 'SimdPaddle OCR worker was not published' }
-          Add-Content -Path $env:GITHUB_ENV -Value "EFOOTBALL_SIMD_WORKER_SOURCE=$worker"
-
-      - name: Check SimdPaddle OCR on a real C fixture
-        run: cargo test --manifest-path v2/Cargo.toml -p v2-vision --lib simd_paddle::tests
+      - name: Test in-process Rust OCR
+        env:
+          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
+        run: cargo test --manifest-path v2/Cargo.toml -p v2-vision --lib
 
       - name: Verify capture recovery and window diagnosis
         run: cargo test --manifest-path v2/Cargo.toml -p v2-vision --lib capture
@@ -91,4 +78,6 @@ jobs:
         run: cargo test --manifest-path v2/Cargo.toml -p v2-bot --test scenarios -- --skip real_frame_
 
       - name: Host unit tests
+        env:
+          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
         run: cargo test --manifest-path v2/Cargo.toml -p efootball-bot --bin efootball-bot

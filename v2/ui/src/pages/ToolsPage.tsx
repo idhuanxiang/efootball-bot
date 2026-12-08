@@ -10,6 +10,7 @@ import {
   Muted,
   SectionTitle,
 } from "../components/ui";
+import { ModuleIcon } from "../components/ModuleIcon";
 import { SideList } from "../components/SideList";
 const SettingsPage = lazy(() => import("./SettingsPage"));
 const UpdatePage = lazy(() => import("./UpdatePage"));
@@ -61,80 +62,6 @@ const TOOL_ITEMS: { id: ToolItem; name: string; icon: string }[] = [
   { id: "logs", name: "日志文件", icon: "doc" },
   { id: "feedback", name: "反馈", icon: "chat" },
 ];
-
-function ToolIcon({ icon }: { icon: string }) {
-  const common = {
-    width: 18,
-    height: 18,
-    viewBox: "0 0 24 24",
-    fill: "none",
-    stroke: "currentColor",
-    strokeWidth: 1.8,
-    strokeLinecap: "round" as const,
-    strokeLinejoin: "round" as const,
-    "aria-hidden": true,
-  };
-  switch (icon) {
-    case "code":
-      return (
-        <svg {...common}>
-          <polyline points="8 6 3 12 8 18" />
-          <polyline points="16 6 21 12 16 18" />
-        </svg>
-      );
-    case "download":
-      return (
-        <svg {...common}>
-          <path d="M12 3v12" />
-          <polyline points="6 11 12 17 18 11" />
-          <line x1="4" y1="21" x2="20" y2="21" />
-        </svg>
-      );
-    case "branch":
-      return (
-        <svg {...common}>
-          <circle cx="6" cy="6" r="2.5" />
-          <circle cx="6" cy="18" r="2.5" />
-          <circle cx="18" cy="8" r="2.5" />
-          <path d="M6 8.5v7M18 10.5c0 4-6 3-9 5" />
-        </svg>
-      );
-    case "globe":
-      return (
-        <svg {...common}>
-          <circle cx="12" cy="12" r="9" />
-          <line x1="3" y1="12" x2="21" y2="12" />
-          <path d="M12 3a13 13 0 0 1 0 18M12 3a13 13 0 0 0 0 18" />
-        </svg>
-      );
-    case "doc":
-      return (
-        <svg {...common}>
-          <path d="M6 2h9l5 5v15H6V2z" />
-          <polyline points="15 2 15 7 20 7" />
-          <line x1="9" y1="12" x2="15" y2="12" />
-          <line x1="9" y1="16" x2="15" y2="16" />
-        </svg>
-      );
-    case "chat":
-      return (
-        <svg {...common}>
-          <path d="M21 12a8 8 0 0 1-8 8H4l2-3a8 8 0 1 1 15-5z" />
-        </svg>
-      );
-    default:
-      return (
-        <svg {...common}>
-          <line x1="4" y1="6" x2="20" y2="6" />
-          <circle cx="9" cy="6" r="2.2" />
-          <line x1="4" y1="12" x2="20" y2="12" />
-          <circle cx="15" cy="12" r="2.2" />
-          <line x1="4" y1="18" x2="20" y2="18" />
-          <circle cx="7" cy="18" r="2.2" />
-        </svg>
-      );
-  }
-}
 
 function SubTabs({
   tabs,
@@ -215,7 +142,6 @@ const SETTINGS_TABS: {
     name: "画面与性能",
     onlyRowIds: [
       "capture",
-      "vision-sidecar",
       "ocr-engine",
       "ocr-interval",
       "ocr-perf",
@@ -413,7 +339,7 @@ export default function ToolsPage({
         items={TOOL_ITEMS.map((t) => ({
           id: t.id,
           name: t.name,
-          icon: <ToolIcon icon={t.icon} />,
+          icon: <ModuleIcon icon={t.icon} />,
         }))}
       />
       {/* 中栏：顶部固定子页签 + 下方独立滚动内容 */}

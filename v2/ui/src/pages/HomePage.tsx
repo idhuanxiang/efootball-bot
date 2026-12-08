@@ -750,7 +750,7 @@ export default function HomePage({
                       color: "var(--accent-glow)",
                     }}
                   >
-                    <ModuleIcon icon={m.icon} size={16} />
+                    <ModuleIcon icon={m.icon} size={18} />
                   </span>
                   <span className="min-w-0 flex-1">
                     <span className="block text-sm font-semibold">{m.name}</span>

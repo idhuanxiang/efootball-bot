@@ -56,7 +56,6 @@ use std::sync::{
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use v2_core::config::{OcrEngineKind, UnlimitedOcrConfig};
 use v2_core::{AppConfig, DailyStatsStore};
 use v2_input::pad::buttons;
 use v2_input::{HotkeyState, MainPressOutcome, PadSink, PadState};
@@ -1041,9 +1040,6 @@ impl BotEngine {
         if self.cfg.capture_mode != cfg.capture_mode {
             report.needs_restart.push("capture_mode".to_string());
         }
-        if self.cfg.ocr_engine != cfg.ocr_engine {
-            report.needs_restart.push("ocr_engine".to_string());
-        }
         if self.cfg.hotkey != cfg.hotkey {
             report.needs_restart.push("hotkey".to_string());
         }
@@ -1869,26 +1865,6 @@ impl BotEngine {
         })
     }
 
-    /// G34：从模型目录装配视觉管线，OCR 引擎由调用方从 `AppConfig` 传入
-    ///（`ocr_engine` + `unlimited_ocr`；选择规则见
-    /// `v2_vision::resolve_static_ocr_backend`，UnlimitedOcr 探活失败
-    /// 回退 Small）。OCR 引擎变更属“下次重启生效”（`apply_hot_config`
-    /// 里已置 `needs_restart`）。
-    ///
-    /// # Errors
-    /// - 模型目录缺文件或 ONNX 会话建不出时返回 `VisionMissing`。
-    pub fn load_vision_with_engine(
-        models_dir: &Path,
-        ep_name: &str,
-        options: VisionOptions,
-        ocr_engine: OcrEngineKind,
-        unlimited: &UnlimitedOcrConfig,
-    ) -> Result<Vision, EngineError> {
-        let mut options = options;
-        options.ocr_engine = ocr_engine;
-        options.unlimited_ocr = unlimited.clone();
-        Self::load_vision_with_options(models_dir, ep_name, options)
-    }
 
     /// 对一帧做感知：OCR（按 `ocr_interval_ms` 节流，间隔内复用上次词块）
     /// 、YOLO（像素变化时独立检测，同帧复用）+ 像素探针，拼成 [`Observation`]。
@@ -1940,13 +1916,8 @@ impl BotEngine {
         let mut fresh_ocr = false;
         let words = if ocr_due {
             let started = Instant::now();
-            let prior_engine = vision.ocr_engine();
             let result = vision.recognize(&frame.as_bgra());
             self.last_ocr_cost = Some(started.elapsed());
-            let actual_engine = vision.ocr_engine();
-            if actual_engine != prior_engine {
-                self.emit_perf_trace(&vision.ocr_engine_line());
-            }
             match result {
                 Ok(words) => {
                     if self.perf_trace_sink.is_some() {
@@ -1960,13 +1931,7 @@ impl BotEngine {
                     // C# `OcrRecognizer.RecognizeAsync` 的 `FilterWindowTitlebar`：
                     // 先剔窗口标题栏装饰词，再剔 RTSS/Afterburner 性能浮层词。
                     // 两步都只过滤 OCR 词块，不裁切图像，YOLO/像素探针坐标不变。
-                    // The C helper already ran the C lexicon on the primary result.
-                    let words = if actual_engine == OcrEngineKind::SimdPaddle {
-                        words
-                    } else {
-                        Self::correct_words(words)
-                    };
-                    let words = Self::filter_titlebar_words(words);
+                    let words = Self::filter_titlebar_words(Self::correct_words(words));
                     let words = Self::filter_perf_osd(words);
                     self.last_words = words.clone();
                     words
@@ -2036,11 +2001,9 @@ impl BotEngine {
         // Keep the full OCR for scene/popup recognition. Reread only missing
         // numeric fields from this exact frame, never on an external backend.
         if fresh_ocr
-            && matches!(vision.ocr_engine(), OcrEngineKind::SimdPaddle | OcrEngineKind::RapidV6)
             && !obs.evidence_stale && !obs.mostly_black && !looks_like_own_gui(&obs)
         {
             let page = self.match_brain.classify_with_probes(&obs, &obs.probes);
-            let prior_engine = vision.ocr_engine();
             let start = Instant::now();
             let mut attempted = false;
             let recovered = crate::match_numbers::recover(frame, &obs, page, |crop| {
@@ -2049,9 +2012,6 @@ impl BotEngine {
             });
             if attempted {
                 self.last_ocr_cost = self.last_ocr_cost.map(|time| time + start.elapsed());
-            }
-            if vision.ocr_engine() != prior_engine {
-                self.emit_perf_trace(&vision.ocr_engine_line());
             }
             if !recovered.is_empty() {
                 let mut augmented = Observation {
@@ -2073,21 +2033,16 @@ impl BotEngine {
         // The active scenario can ask for one missing UI label. The full frame
         // must still agree on the page; popup/transition frames never use a crop.
         if fresh_ocr
-            && matches!(vision.ocr_engine(), OcrEngineKind::SimdPaddle | OcrEngineKind::RapidV6)
             && !obs.evidence_stale && !obs.mostly_black && !obs.probes.dialog_panel_on_black
             && !looks_like_own_gui(&obs)
         {
             if let Some(i) = self.active {
                 if let Some(request) = self.scenarios[i].ui_ocr_request(&obs, &self.cfg) {
                     let start = Instant::now();
-                    let prior_engine = vision.ocr_engine();
                     let recovered = crate::ui_ocr::recover(frame, &obs, request, |crop| {
                         vision.recognize(crop).ok()
                     });
                     self.last_ocr_cost = self.last_ocr_cost.map(|time| time + start.elapsed());
-                    if vision.ocr_engine() != prior_engine {
-                        self.emit_perf_trace(&vision.ocr_engine_line());
-                    }
                     if let Some(word) = recovered {
                         let augmented = Observation {
                             words: obs.words.iter().cloned().chain([word]).collect(),

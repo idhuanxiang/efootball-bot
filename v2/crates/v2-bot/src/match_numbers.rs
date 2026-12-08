@@ -420,10 +420,6 @@ mod tests {
         use v2_core::config::{OcrEngineKind, OcrModelTier};
         use v2_vision::{Ep, Vision, VisionOptions};
 
-        let Some(helper) = std::env::var_os("EFOOTBALL_SIMD_WORKER_SOURCE") else {
-            return; // The Windows workflow sets this to the actual bundled worker.
-        };
-        let helper = std::fs::canonicalize(helper).unwrap();
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let models = repo.join("src/EfootballBot/models");
         let fixtures = repo.join("tests/EfootballBot.Tests/TestData");
@@ -433,12 +429,11 @@ mod tests {
                 Ep::Cpu,
                 VisionOptions {
                     tier,
-                    simd_paddle_worker: Some(helper.clone()),
                     ..Default::default()
                 },
             )
             .unwrap();
-            assert_eq!(vision.ocr_engine(), OcrEngineKind::SimdPaddle);
+            assert_eq!(vision.ocr_engine(), OcrEngineKind::RustOcr);
             assert_eq!(vision.ocr_tier(), tier);
             for (path, page, expected) in [
                 ("inmatch_user_1.png", PageKind::InMatch, &["0:31"][..]),

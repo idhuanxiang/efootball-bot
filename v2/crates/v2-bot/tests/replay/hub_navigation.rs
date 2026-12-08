@@ -307,6 +307,12 @@ fn remaining_on_hub_after_confirm_waits_before_moving_again() {
 
 #[test]
 fn c_edition_hub_frames_preserve_focus_and_target_direction() {
+    for tier in [v2_core::config::OcrModelTier::Tiny, v2_core::config::OcrModelTier::Small] {
+        assert_hub_frame_navigation(tier);
+    }
+}
+
+fn assert_hub_frame_navigation(tier: v2_core::config::OcrModelTier) {
     use std::path::Path;
     use v2_bot::hub_tiles::plan_one_shot_move;
     use v2_bot::probes::{compute_screen_probes, find_focused_slot_with_diag};
@@ -315,15 +321,13 @@ fn c_edition_hub_frames_preserve_focus_and_target_direction() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let models = root.join("src/EfootballBot/models");
     let fixtures = root.join("tests/EfootballBot.Tests/TestData");
-    let worker = std::env::var_os("EFOOTBALL_TEST_SIMD_WORKER").map(std::path::PathBuf::from);
-    let mut vision = Vision::from_models_dir(&models, v2_vision::default_ep(), VisionOptions {
-        simd_paddle_worker: worker.clone(),
-        ..VisionOptions::default()
-    }).expect("load vision");
-    if worker.is_some() {
-        assert!(vision.ocr_engine_line().contains("实际 SimdPaddle"));
-    }
-
+    let mut vision = Vision::from_models_dir(
+        &models,
+        v2_vision::default_ep(),
+        VisionOptions { tier, ..VisionOptions::default() },
+    )
+        .expect("load vision");
+    assert_eq!(vision.ocr_engine(), v2_core::config::OcrEngineKind::RustOcr);
     let (bgra, w, h) = v2_vision::load_image_bgra(&fixtures.join("intlboot/boot_splash.png"))
         .expect("C edition login screen");
     let boot = Frame { w, h, stride: w * 4, bgra, dbg: String::new() };

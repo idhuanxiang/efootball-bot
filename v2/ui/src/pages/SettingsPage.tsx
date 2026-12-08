@@ -773,36 +773,12 @@ export default function SettingsPage({
         ),
       },
       {
-        id: "vision-sidecar",
-        section: "捕获与识别",
-        title: "Rust 侧车捕获",
-        desc: "把画面捕获/推理交给 vision-svc 进程（sidecar）；关闭则走进程内推理。",
-        keywords: "vision sidecar 视觉 进程",
-        paths: ["VisionSidecar.Enabled"],
-        render: (d, p) => (
-          <span className="flex items-center gap-2">
-            <Toggle
-              label="交给 vision-svc"
-              checked={d.VisionSidecar?.Enabled ?? false}
-              onChange={(v) =>
-                p((c) => {
-                  c.VisionSidecar = { ...(c.VisionSidecar ?? {}), Enabled: v };
-                })
-              }
-            />
-            <span className="text-xs" style={{ color: "var(--text-muted)" }}>
-              已就绪（开始挂机时自检）
-            </span>
-          </span>
-        ),
-      },
-      {
         id: "ocr-engine",
         section: "捕获与识别",
         title: "OCR 模型档位",
         desc: "Small（精度优先，默认）与 Tiny（更快、更省资源）均已随程序离线内置，共享同一套离线推理、长行重读、YOLO 融合与识屏判定逻辑；切换后下次开始挂机生效。",
         keywords: "ocr 识别 引擎 模型 离线 tiny small",
-        paths: ["OcrTier", "OcrTierMigrated", "OcrEngine"],
+        paths: ["OcrTier", "OcrTierMigrated"],
         render: (d, patch) => (
           <Dropdown
             value={String(d.OcrTier ?? 1)}
@@ -1815,7 +1791,7 @@ export default function SettingsPage({
   );
 
   // F1：外观行排在最后——画面与性能页签的顺序是
-  // 捕获 → 侧车 → OCR 引擎 → 识别频率 → 性能档 → 预览间隔 → 页面动效。
+  // 捕获 → OCR 模型档位 → 识别频率 → 性能档 → 预览间隔 → 页面动效。
   const allRows = useMemo(
     () => [...rows, ...appearanceRows],
     [appearanceRows, rows],

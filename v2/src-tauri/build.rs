@@ -95,11 +95,6 @@ fn stage_resources() {
         &repo.join("src/EfootballBot/models/v6"),
         &stage.join("models/v6"),
     );
-    stage_dir(
-        &repo.join("src/EfootballBot/models/v5"),
-        &stage.join("models/v5"),
-    );
-    stage_simd_worker(v2, &stage.join("simd-paddle"));
     // P2-3：Tiny 档模型（三件套；缺失时 `Vision::from_models_dir` 回退 Small，
     // 但打包时源目录缺失即构建失败——见 `stage_dir` 的注释）。
     stage_dir(
@@ -134,30 +129,6 @@ fn stage_resources() {
         &repo.join("assets/ViGEmBusSetup.exe"),
         &stage.join("ViGEmBusSetup.exe"),
     );
-}
-
-/// Build workflows publish the worker once. Dev builds without a staged
-/// worker still run RapidV6, and cannot accidentally bundle a stale exe.
-fn stage_simd_worker(v2: &Path, stage: &Path) {
-    use sha2::{Digest, Sha256};
-
-    println!("cargo:rerun-if-env-changed=EFOOTBALL_SIMD_WORKER_SOURCE");
-    let docs = v2.join("tools/SimdPaddleWorker/README.md");
-    stage_file(&docs, &stage.join("README.md"));
-    stage_dir(&v2.join("tools/SimdPaddleWorker/licenses"), &stage.join("licenses"));
-    let target = stage.join("SimdPaddleWorker.exe");
-    if let Some(source) = std::env::var_os("EFOOTBALL_SIMD_WORKER_SOURCE") {
-        let source = PathBuf::from(source);
-        println!("cargo:rerun-if-changed={}", source.display());
-        assert!(source.is_file(), "packaged SimdPaddle worker does not exist: {}", source.display());
-        copy_file_if_needed(&source, &target).expect("stage packaged SimdPaddle worker");
-        let bytes = std::fs::read(&target).expect("read packaged SimdPaddle worker");
-        let digest = Sha256::digest(bytes);
-        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        println!("cargo:rustc-env=EFOOTBALL_SIMD_WORKER_SHA256={hex}");
-    } else if target.exists() {
-        std::fs::remove_file(target).expect("remove stale SimdPaddle worker");
-    }
 }
 
 /// 暂存一个模型目录。源目录是版本库里的固定内容，`tauri.conf.json` 的
@@ -235,6 +206,12 @@ fn pack_embedded_resources(stage: &Path, changelog: Option<&Path>, out_dir: &Pat
 
     let mut entries: Vec<(String, PathBuf)> = Vec::new();
     collect_files_rel(stage, stage, &mut entries);
+    // Exclude legacy files left in the staging directory by older builds.
+    entries.retain(|(rel, _)| {
+        !rel.starts_with("simd-paddle/")
+            && !rel.starts_with("models/v5/")
+            && !rel.eq_ignore_ascii_case("vision-svc.exe")
+    });
     if let Some(cl) = changelog {
         println!("cargo:rerun-if-changed={}", cl.display());
         if cl.is_file() {
