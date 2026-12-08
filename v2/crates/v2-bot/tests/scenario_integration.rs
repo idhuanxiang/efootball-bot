@@ -109,6 +109,48 @@ fn ml_main_menu() -> Observation {
     )
 }
 
+#[test]
+fn match_modules_enter_from_main_menu_without_yolo_and_read_fresh_bottom_row() {
+    let cfg = cfg();
+    let menu = obs(vec![
+        w("游戏主菜单", 0.08, 0.08),
+        w("商店", 0.4, 0.08),
+        w("学院", 0.6, 0.08),
+        w("比赛", 0.10, 0.28),
+    ]);
+    let mut row = menu.words.clone();
+    row.extend([
+        w("我的球队", 0.1, 0.75),
+        w("比赛", 0.34, 0.75),
+        w("任务", 0.54, 0.75),
+    ]);
+    let ready = obs(row);
+    let scenarios: [(Box<dyn Scenario>, Option<usize>); 3] = [
+        (Box::new(MyLeagueScenario::new()), Some(2)),
+        (Box::new(AiLadderScenario::new()), Some(1)),
+        (Box::new(WeeklyScenario::new()), Some(0)),
+    ];
+    for (mut scenario, focus) in scenarios {
+        for _ in 0..4 {
+            assert_eq!(scenario.step(&menu, &cfg), BotAction::DpadDown, "{}", scenario.id());
+        }
+        for _ in 0..6 {
+            assert_eq!(scenario.step(&menu, &cfg), BotAction::DpadLeft, "{}", scenario.id());
+        }
+        assert_eq!(scenario.step(&ready, &cfg), BotAction::DpadRight, "{}", scenario.id());
+        assert_eq!(scenario.step(&ready, &cfg), BotAction::Confirm, "{}", scenario.id());
+        let mut hub = obs(vec![
+            w("比赛", 0.08, 0.08),
+            w("活动", 0.10, 0.65),
+            w("eFootball联赛", 0.42, 0.65),
+            w("我的联赛", 0.72, 0.65),
+        ]);
+        hub.focused_hub_slot = focus;
+        assert_eq!(scenario.step(&hub, &cfg), BotAction::Wait(500), "{}", scenario.id());
+        assert_eq!(scenario.step(&hub, &cfg), BotAction::Confirm, "{}", scenario.id());
+    }
+}
+
 fn ml_league_home() -> Observation {
     obs(vec![
         w("我的联赛", 0.50, 0.10),
@@ -179,7 +221,7 @@ fn my_league_full_match_two_rounds_then_stop_after_matches() {
     c.my_league.stop_after_matches = 2;
     // 第 1 场：主菜单 → 联赛主页 → 难度页 → 开赛 → 比赛中 → 终场。
     assert_eq!(s.step(&ml_main_menu(), &c), BotAction::DpadDown);
-    assert_eq!(pump(&mut s, &ml_main_menu(), &c, 8), BotAction::Confirm);
+    assert_eq!(pump(&mut s, &ml_main_menu(), &c, 10), BotAction::Confirm);
     assert_eq!(s.step(&ml_league_home(), &c), BotAction::DpadLeft);
     assert_eq!(pump(&mut s, &ml_league_home(), &c, 10), BotAction::Confirm);
     assert_eq!(s.step(&ml_difficulty(), &c), BotAction::DpadUp);
@@ -231,7 +273,7 @@ fn my_league_post_match_map_intercepts_after_full_time() {
     c.post_match_activity.auto_advance_weekly_tasks = true;
     // 先打完一轮到终场。
     assert_eq!(s.step(&ml_main_menu(), &c), BotAction::DpadDown);
-    assert_eq!(pump(&mut s, &ml_main_menu(), &c, 8), BotAction::Confirm);
+    assert_eq!(pump(&mut s, &ml_main_menu(), &c, 10), BotAction::Confirm);
     assert_eq!(s.step(&ml_league_home(), &c), BotAction::DpadLeft);
     assert_eq!(pump(&mut s, &ml_league_home(), &c, 10), BotAction::Confirm);
     assert_eq!(s.step(&ml_difficulty(), &c), BotAction::DpadUp);
@@ -842,7 +884,7 @@ fn weekly_handoff_switches_engine_to_league_and_league_finishes_match() {
     // 联赛（引擎已复位的新场景）：主菜单 → 联赛主页 → 难度页 → 开赛。
     assert_eq!(engine.tick(&ml_main_menu()), BotAction::DpadDown);
     assert_eq!(
-        tick_pump(&mut engine, &ml_main_menu(), 8),
+        tick_pump(&mut engine, &ml_main_menu(), 10),
         BotAction::Confirm
     );
     assert_eq!(engine.tick(&ml_league_home()), BotAction::DpadLeft);

@@ -913,7 +913,7 @@ impl MatchBrain {
         }
 
         match page {
-            PageKind::MainMenu => self.decide_main_menu(streak),
+            PageKind::MainMenu => self.decide_main_menu(obs, streak),
             PageKind::MatchHub => self.decide_match_hub(obs, streak),
             PageKind::ItemList => self.decide_item_list(streak),
             PageKind::HasConfirm => self.decide_has_confirm(obs, streak),
@@ -1004,27 +1004,17 @@ impl MatchBrain {
         }
     }
 
-    /// 主菜单：复合导航（下×2 → 左×6 → A）；导航失效时周期 B 清盖层。
-    fn decide_main_menu(&mut self, streak: u32) -> BotAction {
+    /// 主菜单先归位到底部，再按已识别的「比赛」格位移动。
+    fn decide_main_menu(&mut self, obs: &Observation, streak: u32) -> BotAction {
         if let Some(action) = self.timed_escape(PageKind::MainMenu, NAV_ESCAPE_DURATION) {
             return action;
         }
-        // C# `PadEnterMatch`：整段导航（下×2→左×6→A）做完后等 3000ms
-        //（退避档 5000ms）；等待只挂在序列末尾的 A 上，中间方向键不挂等待。
-        self.start_sequence(
-            PageKind::MainMenu,
-            &[
-                BotAction::DpadDown,
-                BotAction::DpadDown,
-                BotAction::DpadLeft,
-                BotAction::DpadLeft,
-                BotAction::DpadLeft,
-                BotAction::DpadLeft,
-                BotAction::DpadLeft,
-                BotAction::DpadLeft,
-                BotAction::Confirm.with_wait(if streak >= STUCK_STREAK { 5000 } else { 3000 }),
-            ],
-        )
+        let offset = crate::hub_tiles::main_menu_match_offset(obs).unwrap_or(0);
+        let mut actions = vec![BotAction::DpadDown; 4];
+        actions.extend(std::iter::repeat_n(BotAction::DpadLeft, 6));
+        actions.extend(std::iter::repeat_n(BotAction::DpadRight, offset));
+        actions.push(BotAction::Confirm.with_wait(if streak >= STUCK_STREAK { 5000 } else { 3000 }));
+        self.start_sequence(PageKind::MainMenu, &actions)
     }
 
     /// 比赛页：焦点在目标卡才按 A，否则右移；不盲按 A 试进当前卡。
@@ -1746,7 +1736,7 @@ fn has_difficulty_list(obs: &Observation) -> bool {
 }
 
 /// 主菜单顶部导航条的 OCR 证据（四项固定 UI 词同在 y≈0.08 一行）。
-fn has_main_menu_nav_bar(obs: &Observation) -> bool {
+pub(crate) fn has_main_menu_nav_bar(obs: &Observation) -> bool {
     text_lines(obs)
         .iter()
         .any(|l| l.center_y < 0.20 && l.text.contains("游戏主菜单"))

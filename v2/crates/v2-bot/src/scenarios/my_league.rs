@@ -1424,6 +1424,7 @@ impl Scenario for MyLeagueScenario {
             );
             screen = MenuScreen::Unknown;
         }
+        self.seq.reset_main_menu_on_exit(screen);
         self.track_unknown(screen, obs);
         // 诊断日志放在最前：原来在引导之前，一旦赛后活动页/弹窗接管就一条都看不到，
         // 日志里只剩“动作：…”完全无法判断它把画面认成了什么。界面变化或每 3s
@@ -1612,11 +1613,7 @@ impl Scenario for MyLeagueScenario {
         // 通用流程。
         match screen {
             MenuScreen::MainMenu => {
-                // 主菜单 → 比赛页：下×2 → 左×6 → A。
-                self.seq.push_n(BotAction::DpadDown, 2);
-                self.seq.push_n(BotAction::DpadLeft, 6);
-                self.seq.push(BotAction::Confirm);
-                self.seq.next().unwrap_or(BotAction::Nothing)
+                self.seq.enter_match_from_main_menu(obs)
             }
             MenuScreen::LeaguePage => {
                 if obs.contains_joined("前往比赛") || obs.contains_joined("下个赛季") {

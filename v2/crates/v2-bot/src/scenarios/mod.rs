@@ -443,7 +443,9 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
         "画面模式",
         "分辨率",
     ]);
-    if !non_main_menu_guard && count_detect(obs, 4) >= 1 {
+    if crate::match_brain::has_main_menu_nav_bar(obs)
+        || (!non_main_menu_guard && count_detect(obs, 4) >= 1)
+    {
         return MenuScreen::MainMenu;
     }
     // 物品列表：item_row ≥ 2 + btn_back ≥ 1。
@@ -548,6 +550,7 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
 #[derive(Debug, Default)]
 pub(crate) struct Seq {
     q: VecDeque<BotAction>,
+    main_menu_homed: bool,
 }
 
 impl Seq {
@@ -566,6 +569,27 @@ impl Seq {
         }
     }
 
+    /// 主菜单底部卡常驻显示，先归位再用新帧定位「比赛」。
+    pub(crate) fn enter_match_from_main_menu(&mut self, obs: &Observation) -> BotAction {
+        if self.main_menu_homed {
+            self.main_menu_homed = false;
+            let offset = crate::hub_tiles::main_menu_match_offset(obs).unwrap_or(0);
+            self.push_n(BotAction::DpadRight, offset);
+            self.push(BotAction::Confirm);
+        } else {
+            self.main_menu_homed = true;
+            self.push_n(BotAction::DpadDown, 4);
+            self.push_n(BotAction::DpadLeft, 6);
+        }
+        self.next().unwrap_or(BotAction::Nothing)
+    }
+
+    pub(crate) fn reset_main_menu_on_exit(&mut self, screen: MenuScreen) {
+        if !matches!(screen, MenuScreen::MainMenu | MenuScreen::Unknown) {
+            self.main_menu_homed = false;
+        }
+    }
+
     /// 下一个待发动作；队空返回 `None`。
     pub(crate) fn next(&mut self) -> Option<BotAction> {
         self.q.pop_front()
@@ -579,6 +603,7 @@ impl Seq {
     /// 清空队列（页面变了：排队的键不再属于当前界面，交回决策）。
     pub(crate) fn clear(&mut self) {
         self.q.clear();
+        self.main_menu_homed = false;
     }
 }
 

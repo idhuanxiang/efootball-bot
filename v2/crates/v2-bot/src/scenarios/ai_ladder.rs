@@ -357,11 +357,7 @@ impl AiLadderScenario {
                 if self.streak >= 20 && (self.streak - 20) % 5 == 0 {
                     return Some(BotAction::Back);
                 }
-                // 主菜单 → 比赛页：下×2 → 左×6 → A。
-                self.seq.push_n(BotAction::DpadDown, 2);
-                self.seq.push_n(BotAction::DpadLeft, 6);
-                self.seq.push(BotAction::Confirm);
-                Some(self.seq.next().unwrap_or(BotAction::Nothing))
+                Some(self.seq.enter_match_from_main_menu(obs))
             }
             MenuScreen::MatchHub => {
                 if self.streak >= 20 && (self.streak - 20) % 5 == 0 {
@@ -391,21 +387,18 @@ impl AiLadderScenario {
                         "eFootball联赛",
                         "",
                     ) {
-                        if plan.target_visible {
+                        if plan.target_visible && plan.delta == 0 {
                             self.hub_try += 1;
-                            return Some(match plan.delta.cmp(&0) {
-                                std::cmp::Ordering::Greater => BotAction::DpadRight,
-                                std::cmp::Ordering::Less => BotAction::DpadLeft,
-                                std::cmp::Ordering::Equal => BotAction::Confirm,
-                            });
-                        } else if plan.delta != 0 && self.hub_scrolls < 4 {
-                            if plan.delta > 0 {
-                                self.seq.push_n(BotAction::DpadRight, plan.delta as usize);
-                            } else {
-                                self.seq.push_n(BotAction::DpadLeft, (-plan.delta) as usize);
-                            }
+                            self.hub_scrolls = 0;
+                            return Some(BotAction::Confirm);
+                        }
+                        if plan.delta != 0 && self.hub_scrolls < 6 {
                             self.hub_scrolls += 1;
-                            return self.seq.next();
+                            return Some(if plan.delta < 0 {
+                                BotAction::DpadLeft
+                            } else {
+                                BotAction::DpadRight
+                            });
                         }
                     }
                 }
@@ -627,6 +620,10 @@ impl Scenario for AiLadderScenario {
         } else {
             MenuScreen::Unknown
         };
+        self.seq.reset_main_menu_on_exit(ml);
+        if ml != MenuScreen::MatchHub {
+            self.hub_scrolls = 0;
+        }
         // 诊断日志：界面变化或每 3s 一条（放在 pm 之前，任何拦截都能看见）。
         // 2026-12-05 实机卡在周活动页时日志里只有一条 `WaitAfter(Confirm, 2000)`，
         // 完全看不出它把画面认成了什么、读到了哪些词。
@@ -690,7 +687,9 @@ impl Scenario for AiLadderScenario {
                     || obs.contains_joined("整体实力")
                     || obs.contains_joined("我的联赛物品")
                     || obs.contains_joined("种马"),
-                crate::hub_tiles::is_real_match_hub(obs, ml == MenuScreen::MatchHub),
+                ml == MenuScreen::MatchHub
+                    && (crate::hub_tiles::is_real_match_hub(obs, true)
+                        || crate::hub_tiles::visible_tile_slot(obs, "eFootball联赛").is_some()),
                 shared_flow && !other_strong,
             ) {
                 if self.guide.escape_attempts() != attempts_before {

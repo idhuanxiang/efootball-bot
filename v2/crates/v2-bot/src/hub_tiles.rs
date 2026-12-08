@@ -11,6 +11,31 @@
 
 use crate::Observation;
 
+const MAIN_MENU_LABELS: &[&str] = &["比赛", "我的球队", "合约", "合同", "任务", "每日小游戏"];
+
+/// 用归位后的底部一行定位「比赛」，排除顶栏和横幅里的同名词。
+pub(crate) fn main_menu_match_offset(obs: &Observation) -> Option<usize> {
+    let mut tiles = Vec::new();
+    for word in &obs.words {
+        if !(0.62..=0.92).contains(&word_cy(word)) {
+            continue;
+        }
+        let label = crate::ocr_norm::normalize_text(&word.text);
+        if MAIN_MENU_LABELS.contains(&label.as_str())
+            && !tiles.iter().any(|(x, t): &(f32, String)| {
+                *t == label || (*x - word_cx(word)).abs() < 0.02
+            })
+        {
+            tiles.push((word_cx(word), label));
+        }
+    }
+    tiles.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if tiles.len() < 3 || tiles[0].0 > 0.28 {
+        return None;
+    }
+    tiles.iter().position(|(_, label)| label == "比赛")
+}
+
 /// 磁贴标题（大字印在卡片下半部；描述句不是整词，不参与）。
 pub const HUB_TITLES: &[&str] = &["锦标赛", "活动", "初出茅庐", "我的联赛"];
 
@@ -136,6 +161,14 @@ pub fn is_real_match_hub(obs: &Observation, is_match_hub_screen: bool) -> bool {
             }))
 }
 
+/// 目标标题对应的可见物理格，不受其它标题漏读影响。
+pub fn visible_tile_slot(obs: &Observation, target: &str) -> Option<usize> {
+    let titles = collect_tiles_for_focus(obs);
+    HUB_SLOT_RANGES.iter().position(|(x0, x1)| {
+        titles.iter().any(|(x, t)| t == target && *x >= *x0 && *x < *x1)
+    })
+}
+
 /// 一次到位磁贴移动规划：同帧结合可见磁贴格位与焦点所在格，算出相对偏移量。
 ///
 /// `focused_slot` = 像素焦点格（`probes::find_focused_slot`，`None` = 判不出，
@@ -150,12 +183,7 @@ pub fn plan_one_shot_move(
 ) -> Option<HubTileMovePlan> {
     let focused = focused_slot?;
     let focused_title = title_at_slot(obs, focused).unwrap_or_default();
-    let target_slot = HUB_SLOT_RANGES.iter().position(|(x0, x1)| {
-        collect_tiles_for_focus(obs)
-            .iter()
-            .any(|(x, t)| t == target && *x >= *x0 && *x < *x1)
-    });
-    if let Some(ts) = target_slot {
+    if let Some(ts) = visible_tile_slot(obs, target) {
         return Some(HubTileMovePlan {
             delta: ts as i32 - focused as i32,
             target_visible: true,
