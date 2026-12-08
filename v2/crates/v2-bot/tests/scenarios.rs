@@ -1248,7 +1248,7 @@ fn stud_buy_full_chain_one_outfield() {
     let mut s = StudScenario::buy();
     let c = cfg();
     assert_eq!(s.id(), "intlstudbuy");
-    assert_eq!(pump(&mut s, &st_main_menu(), &c, 13), BotAction::Confirm);
+    assert_eq!(pump(&mut s, &st_main_menu(), &c, 13), BotAction::Confirm.with_wait(1800));
     // 合约主页首拍：阶段切换（BuyGoContract → BuyGoNormal），等 300ms。
     assert_eq!(s.step(&st_contract_home(), &c), BotAction::Wait(300));
     assert_eq!(
@@ -1280,7 +1280,7 @@ fn stud_buy_goalkeeper_first_then_outfield() {
     let mut c = cfg();
     c.stud_training.buy_goalkeeper_count = 1;
     c.stud_training.buy_outfield_count = 1;
-    assert_eq!(pump(&mut s, &st_main_menu(), &c, 13), BotAction::Confirm);
+    assert_eq!(pump(&mut s, &st_main_menu(), &c, 13), BotAction::Confirm.with_wait(1800));
     assert_eq!(s.step(&st_contract_home(), &c), BotAction::Wait(300));
     assert_eq!(
         pump(&mut s, &st_contract_home(), &c, 11),
@@ -1321,7 +1321,7 @@ fn stud_buy_goalkeeper_first_then_outfield() {
 fn stud_buy_sort_arrow_down_flips_twice_then_confirms() {
     let mut s = StudScenario::buy();
     let c = cfg();
-    assert_eq!(pump(&mut s, &st_main_menu(), &c, 13), BotAction::Confirm);
+    assert_eq!(pump(&mut s, &st_main_menu(), &c, 13), BotAction::Confirm.with_wait(1800));
     assert_eq!(s.step(&st_contract_home(), &c), BotAction::Wait(300));
     assert_eq!(
         pump(&mut s, &st_contract_home(), &c, 11),
@@ -1348,7 +1348,7 @@ fn stud_train_full_chain_one_skill_card() {
     c.stud_training.train_goalkeepers = false;
     assert_eq!(s.id(), "intlstudtrain");
     // 我的球队槽位 1：下×4 左×6 右×1 A（12 键）。
-    assert_eq!(pump(&mut s, &st_main_menu(), &c, 12), BotAction::Confirm);
+    assert_eq!(pump(&mut s, &st_main_menu(), &c, 12), BotAction::Confirm.with_wait(1800));
     // 我的球队主页首拍：阶段切换（TrainGoMyTeam → TrainGoPlayers），等 300ms。
     assert_eq!(s.step(&st_myteam_home(), &c), BotAction::Wait(300));
     // 球员槽位 1：左×9 右×1 A（11 键）。
@@ -1631,7 +1631,7 @@ fn real_frame_stud_sort_popup_navigates_up() {
     assert_eq!(sort_arrow_up(&sort), Some(true));
     let mut s = StudScenario::buy();
     let c = cfg();
-    assert_eq!(pump(&mut s, &st_main_menu(), &c, 13), BotAction::Confirm);
+    assert_eq!(pump(&mut s, &st_main_menu(), &c, 13), BotAction::Confirm.with_wait(1800));
     assert_eq!(s.step(&st_contract_home(), &c), BotAction::Wait(300));
     assert_eq!(
         pump(&mut s, &st_contract_home(), &c, 11),

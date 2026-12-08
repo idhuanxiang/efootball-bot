@@ -719,6 +719,31 @@ fn st_skill_result() -> Observation {
 }
 
 #[test]
+fn stud_entry_uses_the_fresh_c_bottom_row_for_buy_and_train() {
+    let c = cfg();
+    // 初始帧故意给旧布局；下移后的帧把「合约」与「我的球队」互换。
+    // 不带顶部标题，验证严格底栏证据也能用于当前入口。
+    let bottom = obs(vec![
+        w("比赛", 0.10, 0.76),
+        w("合约", 0.37, 0.76),
+        w("我的球队", 0.67, 0.76),
+    ]);
+    for (mut scene, right) in [(StudScenario::buy(), 1), (StudScenario::train(), 2)] {
+        for _ in 0..4 {
+            assert_eq!(scene.step(&st_main_menu(), &c), BotAction::DpadDown);
+        }
+        assert_eq!(scene.step(&bottom, &c), BotAction::DpadLeft);
+        for _ in 1..6 {
+            assert_eq!(scene.step(&st_main_menu(), &c), BotAction::DpadLeft);
+        }
+        for _ in 0..right {
+            assert_eq!(scene.step(&st_main_menu(), &c), BotAction::DpadRight);
+        }
+        assert_eq!(scene.step(&st_main_menu(), &c), BotAction::Confirm.with_wait(1800));
+    }
+}
+
+#[test]
 fn stud_buy_two_outfield_full_run_then_stops() {
     let mut s = StudScenario::buy();
     let mut c = cfg();
@@ -726,7 +751,7 @@ fn stud_buy_two_outfield_full_run_then_stops() {
     c.stud_training.buy_outfield_count = 2;
     assert_eq!(s.id(), "intlstudbuy");
     // 第 1 张：主菜单 → 合约主页 → 列表 → 排序 → 选第 2 张 → 详情 → 付款 → 获得 → 详情。
-    assert_eq!(pump(&mut s, &st_main_menu(), &c, 13), BotAction::Confirm);
+    assert_eq!(pump(&mut s, &st_main_menu(), &c, 13), BotAction::Confirm.with_wait(1800));
     assert_eq!(s.step(&st_contract_home(), &c), BotAction::Wait(300));
     assert_eq!(
         pump(&mut s, &st_contract_home(), &c, 11),
@@ -769,7 +794,7 @@ fn stud_train_two_skill_cards_full_run_then_stops() {
     c.stud_training.train_goalkeepers = false;
     assert_eq!(s.id(), "intlstudtrain");
     // 主菜单 → 我的球队 → 球员列表 → X 开动作 → 筛选。
-    assert_eq!(pump(&mut s, &st_main_menu(), &c, 12), BotAction::Confirm);
+    assert_eq!(pump(&mut s, &st_main_menu(), &c, 12), BotAction::Confirm.with_wait(1800));
     assert_eq!(s.step(&st_myteam_home(), &c), BotAction::Wait(300));
     assert_eq!(pump(&mut s, &st_myteam_home(), &c, 11), BotAction::Confirm);
     assert_eq!(s.step(&st_squad_list(), &c), BotAction::Wait(300));

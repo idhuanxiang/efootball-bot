@@ -15,6 +15,11 @@ const MAIN_MENU_LABELS: &[&str] = &["比赛", "我的球队", "合约", "任务"
 
 /// C# FindMainMenuMatchOffset：下移后用底部一行定位「比赛」，排除顶栏和横幅。
 pub(crate) fn main_menu_match_offset(obs: &Observation) -> Option<usize> {
+    main_menu_tile_offset(obs, "比赛")
+}
+
+/// C# FindMainMenuTileOffset 的通用版本（购买 / 培训使用同一个底栏规则）。
+pub(crate) fn main_menu_tile_offset(obs: &Observation, target: &str) -> Option<usize> {
     let mut tiles = Vec::new();
     for word in &obs.words {
         if !(0.62..=0.92).contains(&word_cy(word)) {
@@ -35,7 +40,7 @@ pub(crate) fn main_menu_match_offset(obs: &Observation) -> Option<usize> {
     if distinct.len() < 3 || tiles.first().is_none_or(|(x, _)| *x > 0.28) {
         return None;
     }
-    tiles.iter().position(|(_, label)| label == "比赛")
+    tiles.iter().position(|(_, label)| label == target)
 }
 
 /// 磁贴标题（大字印在卡片下半部；描述句不是整词，不参与）。

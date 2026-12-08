@@ -571,12 +571,19 @@ impl Seq {
 
     /// 对应 C# EnterMatchFromMainMenuAsync：下×4，观察底部，再归左与定位。
     pub(crate) fn enter_match_from_main_menu(&mut self, obs: &Observation) -> BotAction {
+        self.enter_main_menu_tile(obs, "比赛", 0, 3000)
+    }
+
+    /// C# EnterMainMenuTileAsync：下移完成后的新帧定位，之后固定本次偏移。
+    pub(crate) fn enter_main_menu_tile(
+        &mut self, obs: &Observation, target: &str, fallback: usize, settle_ms: u64,
+    ) -> BotAction {
         if self.main_menu_lowered {
             self.main_menu_lowered = false;
-            let offset = crate::hub_tiles::main_menu_match_offset(obs).unwrap_or(0);
+            let offset = crate::hub_tiles::main_menu_tile_offset(obs, target).unwrap_or(fallback);
             self.push_n(BotAction::DpadLeft, 6);
             self.push_n(BotAction::DpadRight, offset);
-            self.push(BotAction::Confirm.with_wait(3000));
+            self.push(BotAction::Confirm.with_wait(settle_ms));
         } else {
             self.main_menu_lowered = true;
             self.push_n(BotAction::DpadDown, 4);
@@ -586,8 +593,16 @@ impl Seq {
 
     pub(crate) fn reset_main_menu_on_exit(&mut self, screen: MenuScreen) {
         if !matches!(screen, MenuScreen::MainMenu | MenuScreen::Unknown) {
-            self.main_menu_lowered = false;
+            self.clear_main_menu_position();
         }
+    }
+
+    pub(crate) fn main_menu_lowered(&self) -> bool {
+        self.main_menu_lowered
+    }
+
+    pub(crate) fn clear_main_menu_position(&mut self) {
+        self.main_menu_lowered = false;
     }
 
     /// 下一个待发动作；队空返回 `None`。
