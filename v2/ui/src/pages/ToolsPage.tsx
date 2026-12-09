@@ -12,6 +12,7 @@ import {
 } from "../components/ui";
 import { ModuleIcon } from "../components/ModuleIcon";
 import { SideList } from "../components/SideList";
+const FlowCollectionCard = lazy(() => import("./FlowCollectionCard"));
 const SettingsPage = lazy(() => import("./SettingsPage"));
 const UpdatePage = lazy(() => import("./UpdatePage"));
 const GithubSpeedPage = lazy(() => import("./GithubSpeedPage"));
@@ -414,6 +415,7 @@ export default function ToolsPage({
           {item === "developer" ? (
             <>
               <StepCard />
+              <FlowCollectionCard />
               <SettingsPage onlySections={["影子模式", "开发者"]} hideSearch />
             </>
           ) : null}

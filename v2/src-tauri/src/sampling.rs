@@ -468,6 +468,45 @@ pub fn save_training_frame(
     )
 }
 
+/// Store auto-labels only when the same-frame audit accepts the sample.
+pub fn save_collection_frame(data_dir: &Path, sample: TrainingFrame) -> Option<PathBuf> {
+    let (frame, obs, screen) = sample.into_parts();
+    let image = LatestFrame::from_capture(&frame, obs.mostly_black)?;
+    save_collection_image(data_dir, &image, &obs, screen)
+}
+
+fn save_collection_image(
+    data_dir: &Path,
+    image: &LatestFrame,
+    obs: &v2_bot::Observation,
+    screen: PageKind,
+) -> Option<PathBuf> {
+    let audit = audit_labels(&obs.detects, &obs.words, screen);
+    let clean = !audit.drop_frame && !audit.clean.is_empty() && !audit.needs_review;
+    let dir = data_dir.join(if clean { "training" } else { "review" });
+    let path = if clean {
+        save_paired_image(&dir, image, "flow-training", screen.describe(),
+                          &obs.detects, &obs.words, screen)?
+    } else {
+        save_image(&dir, image, "flow-review", screen.describe(), true)?
+    };
+    let ocr: Vec<_> = obs.words.iter().map(|word| serde_json::json!({
+        "text": word.text, "x": word.x, "y": word.y, "w": word.w, "h": word.h, "score": word.score
+    })).collect();
+    let evidence = serde_json::json!({
+        "same_capture": true, "screen": screen.describe(), "qualified_for_training": clean,
+        "ocr": ocr, "review_boxes": audit.review.len(), "discarded_boxes": audit.rejected.len(),
+    });
+    if std::fs::write(path.with_extension("ocr.json"), evidence.to_string()).is_err() {
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("txt"));
+        let _ = std::fs::remove_file(path.with_extension("meta.json"));
+        let _ = std::fs::remove_file(path.with_extension("ocr.json"));
+        return None;
+    }
+    Some(path)
+}
+
 fn save_paired_image(
     data_dir: &Path,
     frame: &LatestFrame,
@@ -561,8 +600,11 @@ fn save_image(
 ) -> Option<PathBuf> {
     let now = chrono::Local::now();
     let diagnostic = kind == "unpaired-sampling";
+    let flow = matches!(kind, "flow-training" | "flow-review");
     let dir = if diagnostic {
         data_dir.join("diagnostics").join("unpaired-sampling")
+    } else if flow {
+        data_dir.to_path_buf()
     } else if kind == "manual" {
         data_dir
             .join("captures")
@@ -603,7 +645,7 @@ fn save_image(
         let _ = std::fs::remove_file(&path);
         return None;
     }
-    if kind != "manual" && !diagnostic {
+    if kind != "manual" && !diagnostic && !flow {
         let prompt = dir.join(format!("{}-prompt.md", now.format("%Y%m%d")));
         let line = format!(
             "- {} `{}` {}：{}\n",
@@ -1209,6 +1251,28 @@ mod tests {
         let err = write_labels(&file, "120000", &audit).expect_err("不可写目标应返回 Err");
         assert!(err.contains("120000"), "错误应指明哪个样本：{err}");
         std::fs::remove_file(&file).ok();
+    }
+
+    #[test]
+    fn flow_collection_retains_clean_training_and_unlabelled_review_separately() {
+        let dir = std::env::temp_dir().join(format!("v2-flow-labels-{}", std::process::id()));
+        let image = LatestFrame::new(vec![42, 18, 120], 1, 1, false, std::time::SystemTime::now());
+        let mut obs = v2_bot::Observation::default();
+        obs.words.push(word("我的联赛", 0.2, 0.4, 0.1, 0.05, 0.95));
+        obs.detects.push(detect(4, 0.95, 0.2, 0.4, 0.2, 0.1));
+        let clean = save_collection_image(&dir, &image, &obs, PageKind::MainMenu).unwrap();
+        assert!(clean.starts_with(dir.join("training")));
+        assert!(clean.with_extension("txt").is_file());
+        let evidence = std::fs::read_to_string(clean.with_extension("ocr.json")).unwrap();
+        assert!(evidence.contains("我的联赛"));
+        assert!(evidence.contains(r#""qualified_for_training":true"#));
+        obs.detects[0].s = 0.4;
+        let review = save_collection_image(&dir, &image, &obs, PageKind::MainMenu).unwrap();
+        assert!(review.starts_with(dir.join("review")));
+        assert!(!review.with_extension("txt").exists());
+        let evidence = std::fs::read_to_string(review.with_extension("ocr.json")).unwrap();
+        assert!(evidence.contains(r#""qualified_for_training":false"#));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

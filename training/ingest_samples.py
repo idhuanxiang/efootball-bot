@@ -255,6 +255,7 @@ def main() -> int:
             neg_imgs = sorted(
                 p for p in args.hard_negatives.rglob("*")
                 if p.is_file() and p.suffix.lower() in IMAGE_EXTS
+                and not p.name.endswith("-flow-review.png")
                 and "unpaired-sampling" not in p.relative_to(args.hard_negatives).parts
                 and args.hard_negatives.name != "unpaired-sampling"
             )

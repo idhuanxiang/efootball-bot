@@ -41,6 +41,9 @@ fn apply_hotkey_outcome(
             false
         }
         HotkeyOutcome::Stop => {
+            if let Some(run) = lock(state).collection.as_ref() {
+                run.cancel();
+            }
             stop.store(true, Ordering::Relaxed);
             lock(state).push_log("info", "热键 Ctrl+T：已停止");
             true
@@ -58,6 +61,7 @@ struct LoopDeps {
     ring: FrameRing,
     notify: Arc<Feed>,
     sampling: SharedSampling,
+    collection: Option<Arc<collection::Collector>>,
 }
 
 /// 后台线程入口：Windows 走真机循环，Linux 走降级循环。
@@ -71,6 +75,7 @@ pub(super) fn worker_loop(
     ring: FrameRing,
     notify: Arc<Feed>,
     sampling: SharedSampling,
+    collection: Option<Arc<collection::Collector>>,
 ) {
     let deps = LoopDeps {
         engine,
@@ -80,6 +85,7 @@ pub(super) fn worker_loop(
         ring,
         notify,
         sampling,
+        collection,
     };
     // Linux 降级循环不需要模型目录（Windows 真机循环才用它找 models），
     // 但转储（G39）仍需真 data_dir，所以不丢弃，直接传下去。
@@ -120,6 +126,7 @@ fn worker_loop_degraded(deps: LoopDeps, reason: String) {
         ring,
         notify,
         sampling: _sampling,
+        collection: _collection,
     } = deps;
     lock(&state).note_error(reason);
     let mut watcher = NotifyWatcher::new();
@@ -275,6 +282,7 @@ struct WindowsTickState {
     ring: FrameRing,
     notify: Arc<Feed>,
     sampling: SharedSampling,
+    collection: Option<Arc<collection::Collector>>,
     data_dir: PathBuf,
     hwnd: isize,
     /// 捕获后端是否为进程内 WGC（停靠后仍能取到屏外窗口画面；DXGI 整屏不行）。
@@ -438,6 +446,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         ring,
         notify,
         sampling,
+        collection,
     } = deps;
     // 降级回退时重建依赖（Arc/PathBuf 都是廉价克隆）。
     let deps_for_degraded = || LoopDeps {
@@ -448,6 +457,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         ring: Arc::clone(&ring),
         notify: Arc::clone(&notify),
         sampling: Arc::clone(&sampling),
+        collection: collection.clone(),
     };
 
     // onnxruntime.dll 必须在第一次建 ort 会话前定好路径（load-dynamic）。
@@ -596,6 +606,9 @@ fn worker_loop_windows(deps: LoopDeps) {
             return worker_loop_degraded(deps_for_degraded(), err.to_string());
         }
     };
+    if collection.is_some() && vision.yolo.is_none() {
+        return worker_loop_degraded(deps_for_degraded(), "全流程采集缺少 YOLO，无法产出同帧标注。".into());
+    }
     // P1-6：把宿主停机信号装进 Vision（与引擎 `set_stop_flag` 同一个
     // `stop`）：停机后跳过 OCR 和长行重读。
     vision.set_stop_flag(Arc::clone(&stop));
@@ -849,6 +862,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         ring: Arc::clone(&ring),
         notify: Arc::clone(&notify),
         sampling: Arc::clone(&sampling),
+        collection: collection.clone(),
         data_dir: data_dir.clone(),
         hwnd,
         backend_wgc,
@@ -1691,6 +1705,9 @@ fn worker_loop_windows_tick(
                 break StopReason::EngineStop;
             }
         }
+        if tick.collection.as_ref().is_some_and(|run| run.is_cancelled()) {
+            break StopReason::UserStop;
+        }
         let tick_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut sample = None;
             let (action_desc, error_desc, outcome, stopped, counters, park_restore, dump, stop_note) = {
@@ -1699,7 +1716,7 @@ fn worker_loop_windows_tick(
                 apply_pending_controls(e, state);
                 // G-教学：每拍同步游戏窗口是否前台（录制门）。
                 e.set_teaching_foreground(is_game_foreground(tick.hwnd));
-                let manual_due = {
+                let manual_due = tick.collection.is_none() && {
                     let mut sampling = tick.sampling.lock().unwrap_or_else(|e| e.into_inner());
                     sampling.interval_ms = e.config().frame_dump.interval_ms as i64;
                     sampling.manual_due(
@@ -1707,7 +1724,8 @@ fn worker_loop_windows_tick(
                         e.config().learning.max_frames_per_day.max(1) as u32,
                     )
                 };
-                let collect = manual_due.then_some(|paired| sample = Some(paired));
+                let flow_due = tick.collection.as_ref().is_some_and(|run| run.wants_sample(Instant::now()));
+                let collect = (manual_due || flow_due).then_some(|paired| sample = Some(paired));
                 let (action_desc, error_desc) = match e.run_step_with_sample(
                     &mut tick.capturer, vision, pad, collect,
                 ) {
@@ -1863,6 +1881,9 @@ fn worker_loop_windows_tick(
             // A due manual sample retries on later ticks if evidence was
             // cached, absent, or black. Nothing is written to the training directory.
             if let Some(paired) = sample {
+                if let Some(run) = tick.collection.as_ref() {
+                    run.sample(paired, Instant::now());
+                } else {
                 let active = tick.sampling.lock().unwrap_or_else(|e| e.into_inner()).active;
                 if active && sampling::save_training_frame(
                     &tick.data_dir, "manual", "手动采样", paired,
@@ -1871,6 +1892,7 @@ fn worker_loop_windows_tick(
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .note_saved(Instant::now());
+                }
                 }
             }
             Some((stopped, had_error, outcome.restart_requested))
@@ -1890,6 +1912,10 @@ fn worker_loop_windows_tick(
                 }
                 // G11：场景请求重启 → 在 worker 循环内执行重启编排。
                 if restart_requested {
+                    if tick.collection.is_some() {
+                        lock(state).note_error("采集期间不自动重启游戏。已停止以保留现场。".into());
+                        break StopReason::EngineStop;
+                    }
                     let (ok, _) = do_restart_game(engine, state, tick, stop);
                     if !ok {
                         // 杀不干净时继续跑（C# 口径：不因重启失败停机，

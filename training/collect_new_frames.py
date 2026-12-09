@@ -206,6 +206,7 @@ def main():
     files = [
         p for p in src.rglob("*")
         if p.suffix.lower() in IMG_EXTS
+        and not p.name.endswith("-flow-review.png")
         and "unpaired-sampling" not in p.relative_to(src).parts
         and src.name != "unpaired-sampling"
     ]

@@ -303,6 +303,10 @@ pub struct TrainingFrame {
 }
 
 impl TrainingFrame {
+    pub fn page(&self) -> PageKind {
+        self.page
+    }
+
     pub fn into_parts(self) -> (Frame, Observation, PageKind) {
         (self.frame, self.observation, self.page)
     }
@@ -330,6 +334,8 @@ struct ObservedFrame {
 
 pub struct BotEngine {
     cfg: AppConfig,
+    collection_guard: bool,
+    collection_needs_main_menu: bool,
     popup: PopupBrain,
     match_brain: MatchBrain,
     reconnect_watch: ReconnectWatch,
@@ -507,6 +513,8 @@ impl BotEngine {
         teaching.apply_config(&cfg.learning);
         Self {
             cfg,
+            collection_guard: false,
+            collection_needs_main_menu: false,
             match_brain,
             popup: PopupBrain::new(),
             reconnect_watch: ReconnectWatch::new(),
@@ -2515,6 +2523,22 @@ impl BotEngine {
         self.run_step_with_sample(capturer, vision, pad, None::<fn(TrainingFrame)>)
     }
 
+    /// Developer collection runs the usual read/navigate path, but must stop
+    /// before a recognized purchase or training-material confirmation.
+    pub fn enable_collection_guard(&mut self, require_main_menu: bool) {
+        self.collection_guard = true;
+        self.collection_needs_main_menu = require_main_menu;
+    }
+
+    fn collection_blocked(&self, obs: &Observation) -> bool {
+        use crate::scenarios::stud::{classify_stud, StudScreen};
+        self.collection_guard && !obs.evidence_stale && (
+            self.match_brain.classify_with_probes(obs, &obs.probes) == PageKind::PurchaseDialog
+                || matches!(classify_stud(obs), StudScreen::PaymentConfirm
+                    | StudScreen::SkillItemSelect | StudScreen::SkillConfirm)
+        )
+    }
+
     /// As `run_step`, with an optional consumer for a fresh, same-capture sample.
     /// The consumer runs after controller execution; it must not do blocking I/O.
     pub fn run_step_with_sample(
@@ -2598,6 +2622,34 @@ impl BotEngine {
         // Native inference cannot be cancelled; do not decide an action after
         // returning from a blocked call if pause or stop arrived meanwhile.
         if self.step_interrupted() {
+            return Ok(BotAction::Nothing);
+        }
+        let collection_stop = if self.collection_blocked(&obs) {
+            Some("采集已停在资源消耗确认前；没有提交按键。")
+        } else if self.collection_needs_main_menu {
+            if obs.evidence_stale || obs.mostly_black {
+                return Ok(BotAction::Nothing);
+            }
+            if self.match_brain.classify_with_probes(&obs, &obs.probes) != PageKind::MainMenu {
+                Some("全流程采集需要从游戏主菜单开始；没有提交按键。")
+            } else {
+                self.collection_needs_main_menu = false;
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(note) = collection_stop {
+            self.stopped = true;
+            self.stop_note = Some(note.into());
+            if let Some(consume) = sample {
+                if let Some(paired) = TrainingFrame::from_fresh(
+                    frame, obs, |obs| self.match_brain.classify_with_probes(obs, &obs.probes),
+                    fresh_ocr, fresh_yolo,
+                ) {
+                    consume(paired);
+                }
+            }
             return Ok(BotAction::Nothing);
         }
         let previous = self.last_page;
@@ -3299,6 +3351,16 @@ mod tests {
             h: 0.05,
             score: 0.9,
         }]
+    }
+
+    #[test]
+    fn collection_guard_stops_on_payment_and_never_changes_regular_run() {
+        let mut engine = test_engine();
+        let obs = words_obs(&["付款确认"]);
+        assert!(!engine.collection_blocked(&obs));
+        engine.enable_collection_guard(false);
+        assert!(engine.collection_blocked(&obs));
+        assert!(!engine.collection_blocked(&words_obs(&["我的联赛"])));
     }
 
     #[test]

@@ -1170,3 +1170,33 @@ export async function parkPreflight(): Promise<ParkPreflight> {
 export async function relaunchElevated(): Promise<void> {
   await call<null>("relaunch_elevated");
 }
+
+
+export interface FlowCollectionStatus {
+  running: boolean;
+  message: string;
+  output_dir: string | null;
+  steps: Array<{
+    id: string;
+    name: string;
+    result: string;
+    detail: string;
+    samples: number;
+    training_samples: number;
+    review_samples: number;
+    matches: number;
+    dropped: number;
+  }>;
+}
+
+export function startFlowCollection() {
+  return call<FlowCollectionStatus>("collection_start");
+}
+
+export function cancelFlowCollection() {
+  return call<FlowCollectionStatus>("collection_cancel");
+}
+
+export function flowCollectionStatus() {
+  return callTimed<FlowCollectionStatus>("collection_status", 5000);
+}

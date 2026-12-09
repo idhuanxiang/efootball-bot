@@ -224,6 +224,7 @@ fn run_pad_restore_job(data_dir: &std::path::Path) -> i32 {
 }
 
 fn main() {
+    std::env::set_var("ORT_DISABLE_TELEMETRY", "1");
     // `--pad-config` 任务模式先拦截：提权子进程不建窗口、不跑前端。
     #[cfg(target_os = "windows")]
     if let Some(code) = run_pad_config_mode() {
@@ -464,6 +465,9 @@ fn main() {
             tools::delete_log_file,
             tools::fix_fullscreen,
             tools::manual_sample_start,
+            bot_host::collection::collection_start,
+            bot_host::collection::collection_status,
+            bot_host::collection::collection_cancel,
             tools::manual_sample_stop,
             tools::list_samples,
             elevation::get_elevation,

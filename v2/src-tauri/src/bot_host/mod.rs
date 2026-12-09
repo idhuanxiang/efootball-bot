@@ -36,6 +36,7 @@ pub mod net_cmds;
 
 /// 工作循环（见 `worker.rs`）。
 mod worker;
+pub(crate) mod collection;
 mod preview_lifecycle;
 
 use preview_lifecycle::StandalonePreview;
@@ -709,7 +710,10 @@ fn apply_pending_controls(engine: &mut BotEngine, state: &Arc<Mutex<HostState>>)
 
 fn queue_hot_config(state: &Arc<Mutex<HostState>>, cfg: AppConfig) -> bool {
     let mut st = lock(state);
-    if (st.starting || (st.running && !st.stop.load(Ordering::Acquire))) && !st.stopping && !st.updating {
+    if (st.starting || (st.running && !st.stop.load(Ordering::Acquire)))
+        && !st.stopping && !st.updating
+        && !st.collection.as_ref().is_some_and(|run| run.is_running())
+    {
         st.pending_hot_config = Some(cfg);
         true
     } else {
@@ -812,6 +816,9 @@ pub(crate) fn ctl_resume(ctrl: &LanControl) -> BotStatus {
 }
 
 pub(crate) fn ctl_stop(ctrl: &LanControl) -> BotStatus {
+    if let Some(run) = lock(&ctrl.state).collection.as_ref().filter(|r| r.is_running()) {
+        run.cancel();
+    }
     stop_inner(&ctrl.state, &ctrl.notify)
 }
 
@@ -1103,6 +1110,7 @@ pub(crate) struct HostState {
     starting: bool,
     stopping: bool,
     updating: bool,
+    collection: Option<Arc<collection::Collector>>,
     /// N17：全局热键是否已注册成功（`GlobalHotkey::register` 的结果）。
     hotkey_available: bool,
     /// N17：全局热键实例（仅 Windows）。钩子随实例存活——注册完就丢弃
@@ -1157,6 +1165,7 @@ impl Default for HostState {
             starting: false,
             stopping: false,
             updating: false,
+            collection: None,
             hotkey_available: false,
             #[cfg(target_os = "windows")]
             hotkey: None,
@@ -1683,6 +1692,23 @@ impl BotHost {
     /// 两次并发 `start` 只有第一次能置起 `starting` 并继续，第二
     /// 次直接返回当前状态，不会起两个 worker 线程跑同一个 engine。
     pub fn start(&self, scenario_id: &str) -> Result<BotStatus, String> {
+        self.start_impl(scenario_id, None)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn start_collecting(
+        &self,
+        scenario_id: &str,
+        run: Arc<collection::Collector>,
+    ) -> Result<BotStatus, String> {
+        self.start_impl(scenario_id, Some(run))
+    }
+
+    fn start_impl(
+        &self,
+        scenario_id: &str,
+        run: Option<Arc<collection::Collector>>,
+    ) -> Result<BotStatus, String> {
         if find_module(scenario_id).is_none() {
             return Err(format!("未注册的场景 id：{scenario_id}"));
         }
@@ -1690,6 +1716,12 @@ impl BotHost {
             let mut st = lock(&self.state);
             if st.updating {
                 return Err("正在安装更新，暂不能启动挂机".to_string());
+            }
+            let owner = st.collection.as_ref().filter(|r| r.is_running());
+            match (owner, run.as_ref()) {
+                (None, None) => (),
+                (Some(owner), Some(run)) if Arc::ptr_eq(owner, run) && !run.is_cancelled() => (),
+                _ => return Err("全流程采集正在运行或已取消。".to_string()),
             }
             if st.running || st.starting || st.stopping {
                 // 注意：先放锁再调 `status()`（它也要拿 `state` 锁）。
@@ -1715,7 +1747,7 @@ impl BotHost {
             st.starting = true;
         }
         // 先停独立预览再进 start_inner，避免 worker_loop 与预览线程并发抢占游戏窗口捕获器。
-        let outcome = self.stop_standalone_preview().and_then(|()| self.start_inner(scenario_id));
+        let outcome = self.stop_standalone_preview().and_then(|()| self.start_inner(scenario_id, run));
         if outcome.is_err() {
             lock(&self.state).starting = false;
         }
@@ -1741,8 +1773,21 @@ impl BotHost {
     ///
     /// R1 启动门禁（Windows）：最小化拒绝 + 手柄后端可用性校验都落在这里、
     /// 引擎与工作线程建出来之前——拒绝后无半启动状态，`running` 仍为 false。
-    fn start_inner(&self, scenario_id: &str) -> Result<BotStatus, String> {
-        let cfg = self.load_config();
+    fn start_inner(
+        &self,
+        scenario_id: &str,
+        run: Option<Arc<collection::Collector>>,
+    ) -> Result<BotStatus, String> {
+        let mut cfg = self.load_config();
+        if let Some(run) = run.as_ref() {
+            if run.is_cancelled() {
+                return Err("采集已取消。".into());
+            }
+            if cfg.dry_run {
+                return Err("影子模式已开启，关闭后才能开始实机采集。".into());
+            }
+            cfg = collection::session_config(cfg);
+        }
         // R1 启动门禁（Windows）：最小化拒绝 + 手柄后端可用性校验。
         #[cfg(target_os = "windows")]
         {
@@ -1774,7 +1819,12 @@ impl BotHost {
                 Err(e) => self.log("warn", format!("自动拉起游戏失败（挂机继续）：{e}")),
             }
         }
+        let muted_notice = !cfg.notify.system_notifications;
+        let cfg_for_notify = cfg.clone();
         let mut engine = BotEngine::new(cfg);
+        if let Some(run) = run.as_ref() {
+            engine.enable_collection_guard(run.is_first_step());
+        }
         for scenario in all_scenarios() {
             engine.register(scenario);
         }
@@ -1787,7 +1837,9 @@ impl BotHost {
         let stats_path = daily_stats_path(&self.data_dir);
         let stats_store =
             DailyStatsStore::new(&stats_path).with_utc_offset(local_utc_offset_secs());
-        engine.set_daily_stats_store(stats_store);
+        if run.is_none() {
+            engine.set_daily_stats_store(stats_store);
+        }
         // N17：热键注册。Windows 上调 `GlobalHotkey::register`
         //（WH_KEYBOARD_LL + 消息泵线程）；实例留在 `state.hotkey` 里随
         // 会话存活，worker 循环每拍 `poll_hotkey` 消费；失败记 Warn 日志
@@ -1901,7 +1953,6 @@ impl BotHost {
         }
         file_log::sync();
         // G23：通知会话开始（摘要正文由宿主拼：当前状态快照）。
-        let cfg_for_notify = self.load_config();
         let state_for_summary = Arc::clone(&self.state);
         self.notify.session_start(
             cfg_for_notify,
@@ -1924,7 +1975,9 @@ impl BotHost {
             .session_started(&format!("场景 {scenario_id} 已启动"));
         // B5：开始事件直发一条系统通知（用户主动操作、每会话一次，
         // 不走 Feed 的合并/配额；只受 SystemNotifications 总开关管辖）。
-        self.notify_system("▶ 挂机已启动", &format!("场景 {scenario_id} 已启动"));
+        if !muted_notice {
+            self.notify_system("▶ 挂机已启动", &format!("场景 {scenario_id} 已启动"));
+        }
         let engine = Arc::clone(&self.engine);
         let state = Arc::clone(&self.state);
         let data_dir = self.data_dir.clone();
@@ -1932,7 +1985,7 @@ impl BotHost {
         let notify = Arc::clone(&self.notify);
         let sampling = Arc::clone(&self.sampling);
         let handle = thread::spawn(move || {
-            worker_loop(engine, state, stop, data_dir, ring, notify, sampling)
+            worker_loop(engine, state, stop, data_dir, ring, notify, sampling, run)
         });
         {
             let mut st = lock(&self.state);
@@ -2036,6 +2089,13 @@ impl BotHost {
     /// 线程靠 flag 自行退出，句柄留待下次 `bot_start` 时回收）。
     /// 未在跑时直接返回当前状态。另推停机通知 + 结束通知会话 + 取消游戏静音。
     pub fn stop(&self) -> BotStatus {
+        if let Some(run) = lock(&self.state).collection.as_ref().filter(|r| r.is_running()) {
+            run.cancel();
+        }
+        self.stop_game_session()
+    }
+
+    fn stop_game_session(&self) -> BotStatus {
         let status = stop_inner(&self.state, &self.notify);
         // 终态行由 `finish_worker` 按原因写，这里不再事后补孤零零的“已停止”。
         // G10-③：工作循环结束时也会恢复一次（引擎自停路径）；这里再调一次
@@ -2044,10 +2104,18 @@ impl BotHost {
         status
     }
 
+    #[cfg(target_os = "windows")]
+    fn collection_worker_busy(&self) -> bool {
+        let st = lock(&self.state);
+        st.running || st.stopping || st.starting || st.worker.as_ref().is_some_and(|h| !h.is_finished())
+    }
+
     pub(crate) fn begin_update_quiesce(&self) -> Result<UpdateQuiesce<'_>, String> {
         let mut st = lock(&self.state);
-        if st.updating || st.starting || st.stopping {
-            return Err("挂机正在启动或停止，请稍后再安装更新".to_string());
+        if st.updating || st.starting || st.stopping
+            || st.collection.as_ref().is_some_and(|r| r.is_running())
+        {
+            return Err("挂机或采集正在运行，请稍后再安装更新".to_string());
         }
         st.updating = true;
         Ok(UpdateQuiesce(self))
@@ -2105,6 +2173,9 @@ impl BotHost {
 
     /// 切场景（运行中或已停机但引擎还在时均可；未启动过则报错）。
     pub fn switch_scenario(&self, scenario_id: &str) -> Result<BotStatus, String> {
+        if lock(&self.state).collection.as_ref().is_some_and(|run| run.is_running()) {
+            return Err("全流程采集运行中，不能切换场景。".to_string());
+        }
         if find_module(scenario_id).is_none() {
             return Err(format!("未注册的场景 id：{scenario_id}"));
         }
