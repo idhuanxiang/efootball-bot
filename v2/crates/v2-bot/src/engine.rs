@@ -2582,7 +2582,7 @@ impl BotEngine {
                     });
                     self.last_ocr_cost = Some(self.last_ocr_cost.unwrap_or_default() + start.elapsed());
                     if let Some(word) = recovered {
-                        let augmented = Observation {
+                        let mut augmented = Observation {
                             words: obs.words.iter().cloned().chain([word]).collect(),
                             joined_normalized: Default::default(),
                             joined_normalized_lower: Default::default(),
@@ -2594,6 +2594,10 @@ impl BotEngine {
                                 == crate::scenarios::classify_menu(&obs)
                             && self.scenarios[i].accepts_ui_ocr(&obs, &augmented)
                         {
+                            if matches!(request, crate::ui_ocr::UiOcrRequest::Difficulty(_, true)) {
+                                augmented.probes.league_difficulty =
+                                    crate::probes::recompute_league_difficulty(frame, &augmented.words);
+                            }
                             self.last_words = augmented.words.clone();
                             obs = augmented;
                         }

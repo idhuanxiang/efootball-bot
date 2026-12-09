@@ -36,7 +36,7 @@ use crate::home_guide::ReturnToHomeGuide;
 use crate::post_match::PostMatchActivityController;
 use crate::scenarios::ai_ladder::{classify_ai_ladder, AlScreen};
 use crate::scenarios::{
-    classify_menu, cy, detect_difficulty_options, has_ok_button, norm, word_contains,
+    classify_menu, cy, has_ok_button, norm, word_contains,
     MenuScreen, Seq, DIFFICULTIES,
 };
 use crate::swap_controller::SwapController;
@@ -328,8 +328,9 @@ pub struct MyLeagueScenario {
     key_match_announced: bool,
     go_match_attempts: i32,
     difficulty_confirm_round: i32,
-    difficulty_switch_attempts: i32,
-    difficulty_blind_applied: Option<String>,
+    difficulty_safe_attempts: u8,
+    difficulty_last_probe: Option<crate::probes::LeagueDifficultyProbe>,
+    difficulty_same_reads: u8,
     swap_queued: bool,
     /// 赛后活动任务页状态机（G06：三场景 step 开头优先拦截）。
     pm: PostMatchActivityController,
@@ -418,8 +419,9 @@ impl MyLeagueScenario {
             key_match_announced: false,
             go_match_attempts: 0,
             difficulty_confirm_round: 0,
-            difficulty_switch_attempts: 0,
-            difficulty_blind_applied: None,
+            difficulty_safe_attempts: 0,
+            difficulty_last_probe: None,
+            difficulty_same_reads: 0,
             swap_queued: false,
             pm: PostMatchActivityController::new(),
             guide: ReturnToHomeGuide::new(),
@@ -548,7 +550,7 @@ impl MyLeagueScenario {
         self.item_row = 0;
         self.skip_blocked_this_match = false;
         self.in_match_since = None;
-        self.difficulty_blind_applied = None;
+        self.clear_safe_difficulty();
         if cfg.my_league.auto_swap_max_level {
             self.matches_since_swap += 1;
             if self.matches_since_swap >= cfg.my_league.auto_swap_every_matches.max(1) {
@@ -601,7 +603,7 @@ impl MyLeagueScenario {
         self.skip_blocked_this_match = false;
         self.skip_countdown_logged = false;
         self.in_match_since = None;
-        self.difficulty_blind_applied = None;
+        self.clear_safe_difficulty();
         self.last_screen = MenuScreen::Unknown;
         self.streak = 0;
         self.entered_from_hub = false;
@@ -932,52 +934,87 @@ impl MyLeagueScenario {
         }
     }
 
-    /// 难度选择页（C# `HandleDifficultyAsync` 移植；蓝勾恒按「未检出」，
-    /// 见模块文档）。
+    fn clear_safe_difficulty(&mut self) {
+        self.difficulty_safe_attempts = 0;
+        self.difficulty_last_probe = None;
+        self.difficulty_same_reads = 0;
+    }
+
+    /// Ordinary matches use current-pixel evidence. Key matches follow the
+    /// existing confirmation path without changing the game's difficulty.
     fn handle_difficulty(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
-        let wanted = cfg.my_league.difficulty.clone();
-        let options = detect_difficulty_options(obs);
-        let checked_diff = obs
-            .probes
-            .checked_difficulty
-            .and_then(|idx| DIFFICULTIES.get(idx as usize).copied());
-        let already_wanted = checked_diff == Some(wanted.as_str());
-        if !already_wanted && !respect_game_difficulty(self.next_match_is_key, obs) {
-            let canonical = DIFFICULTIES.iter().position(|d| *d == wanted);
-            let blind_done = checked_diff.is_none()
-                && self.difficulty_blind_applied.as_deref() == Some(wanted.as_str());
-            let plan = canonical.and_then(|idx| {
-                if options.is_empty() || options.contains(&wanted) {
-                    if blind_done {
-                        return None;
-                    }
-                    let target_idx = if looks_like_full_table(&options, obs) {
-                        idx
-                    } else {
-                        options.iter().position(|o| *o == wanted).unwrap_or(idx)
-                    };
-                    Some((9usize, target_idx))
-                } else {
-                    None
-                }
-            });
-            if let Some((up, down)) = plan {
-                if self.difficulty_switch_attempts < 2 {
-                    self.difficulty_switch_attempts += 1;
-                    self.difficulty_blind_applied = Some(wanted);
-                    self.seq.push_n(BotAction::DpadUp, up);
-                    self.seq.push_n(BotAction::DpadDown, down);
-                    self.seq.push(BotAction::Confirm);
-                    if let Some(a) = self.seq.next() {
-                        return a;
-                    }
-                }
+        use crate::probes::LeagueDifficultyFocus::{Cancel, Confirm, Row};
+        if !respect_game_difficulty(self.next_match_is_key, obs) {
+            if obs.evidence_stale || obs.mostly_black {
+                return BotAction::Wait(450);
             }
+            let wanted = cfg.my_league.difficulty.as_str();
+            let Some(target) = DIFFICULTIES.iter().position(|&d| d == wanted).map(|i| i as u8) else {
+                self.stop_requested = true;
+                self.stop_reason = Some(format!("无法识别配置的比赛难度「{wanted}」，未确认开赛"));
+                return BotAction::Wait(1200);
+            };
+            let menu = obs.probes.league_difficulty;
+            let repeated = self.difficulty_last_probe == Some(menu);
+            self.difficulty_last_probe = Some(menu);
+            self.difficulty_same_reads = if repeated { self.difficulty_same_reads.saturating_add(1) } else { 0 };
+            self.difficulty_safe_attempts = self.difficulty_safe_attempts.saturating_add(1);
+            if self.difficulty_safe_attempts > 18 || self.difficulty_same_reads > 4 {
+                self.stop_requested = true;
+                self.stop_reason = Some(format!("无法核验「{wanted}」难度或确认按钮，未继续开赛"));
+                return BotAction::Wait(1200);
+            }
+            if !menu.shows_row(target) {
+                return BotAction::Wait(500);
+            }
+            if menu.checked == Some(target) {
+                return match menu.focus {
+                    Some(Confirm) if !repeated => {
+                        self.logs.push(format!("[我的联赛] 已复核「{wanted}」已勾选且确认按钮高亮，开赛"));
+                        BotAction::Confirm.with_wait(1200)
+                    }
+                    Some(Cancel) => BotAction::DpadRight.with_wait(350),
+                    Some(Row(row)) if row < 6 && (row..=6).all(|r| menu.shows_row(r)) => {
+                        // Go directly to the last visible row, but again
+                        // verify the footer before sending any confirmation.
+                        self.seq.push_n(BotAction::DpadDown, usize::from(5 - row));
+                        self.seq.push(BotAction::DpadDown.with_wait(350));
+                        self.seq.next().unwrap_or(BotAction::Wait(500))
+                    }
+                    Some(Row(6)) if repeated => BotAction::DpadRight.with_wait(350),
+                    Some(Row(_)) => BotAction::DpadDown.with_wait(350),
+                    _ => BotAction::Wait(500),
+                };
+            }
+            let Some(from) = (match menu.focus {
+                Some(Row(row)) => Some(row),
+                Some(Confirm | Cancel) => return BotAction::DpadUp.with_wait(380),
+                None => None,
+            }) else {
+                return BotAction::Wait(500);
+            };
+            if from == target {
+                if repeated {
+                    return BotAction::Wait(500);
+                }
+                self.logs.push(format!("[我的联赛] 已定位「{wanted}」，应用该档并复核蓝勾"));
+                return BotAction::Confirm.with_wait(480);
+            }
+            let direction = if from < target { BotAction::DpadDown } else { BotAction::DpadUp };
+            let lo = from.min(target);
+            let hi = from.max(target);
+            let steps = if (lo..=hi).all(|row| menu.shows_row(row)) {
+                usize::from(hi - lo)
+            } else {
+                1
+            };
+            self.logs.push(format!("[我的联赛] 定位「{wanted}」：最短方向键 ×{steps}，移动后复核"));
+            self.seq.push_n(direction.clone(), steps.saturating_sub(1));
+            self.seq.push(direction.with_wait(420));
+            return self.seq.next().unwrap_or(BotAction::Wait(500));
         }
-        // 确认腿（C# `DifficultyLegPlan`）。
-        if self.difficulty_switch_attempts > 0 && self.difficulty_confirm_round == 0 {
-            self.difficulty_confirm_round = 1;
-        }
+
+        // 关键赛保留旧确认步法，绝不按普通赛的目标选档。
         self.difficulty_confirm_round += 1;
         let round = self.difficulty_confirm_round;
         if round > 9 {
@@ -991,7 +1028,6 @@ impl MyLeagueScenario {
         match difficulty_leg_plan(round) {
             None => {
                 // 第 4/7 轮：B 退出对话框回联赛主页重进。
-                self.difficulty_switch_attempts = 0;
                 BotAction::Back
             }
             Some((up_first, downs, rights)) => {
@@ -1319,31 +1355,6 @@ impl Default for MyLeagueScenario {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// 难度选项是否来自「全表」（C# `LooksLikeFullDifficultyTable` 移植）。
-fn looks_like_full_table(options: &[String], obs: &Observation) -> bool {
-    if options.is_empty() {
-        return true;
-    }
-    if options.first().map(String::as_str) == Some(DIFFICULTIES[0]) {
-        return true;
-    }
-    if options.len() >= DIFFICULTIES.len() - 1 {
-        return true;
-    }
-    let mut ys: Vec<f32> = options
-        .iter()
-        .filter_map(|name| obs.words.iter().find(|w| word_contains(w, name)).map(cy))
-        .collect();
-    if ys.len() < 3 {
-        return false;
-    }
-    ys.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let mut gaps: Vec<f32> = ys.windows(2).map(|w| w[1] - w[0]).collect();
-    gaps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let median = gaps[gaps.len() / 2];
-    median > 0.005 && gaps.iter().fold(0.0f32, |m, g| m.max(*g)) > median * 1.6
 }
 
 impl Scenario for MyLeagueScenario {
@@ -1678,7 +1689,7 @@ impl Scenario for MyLeagueScenario {
         }
         // 离开难度页：确认腿轮数与改选次数清零。
         self.difficulty_confirm_round = 0;
-        self.difficulty_switch_attempts = 0;
+        self.clear_safe_difficulty();
         // 道具购买状态机（只在联赛主页/积分页/物品页介入）。
         if let Some(a) = self.handle_purchase(screen, obs, cfg) {
             return a;
@@ -1910,5 +1921,81 @@ mod weekly_residual_tests {
         });
         assert_eq!(s.unknown_streak, 0);
         assert!(s.take_pending_logs().iter().any(|log| log.contains("碎词重读后重分类")));
+    }
+}
+
+#[cfg(test)]
+mod league_difficulty_route_tests {
+    use super::*;
+    use crate::probes::{LeagueDifficultyFocus as Focus, LeagueDifficultyProbe};
+
+    fn menu(focus: Option<Focus>, selected: Option<u8>, rows: u8) -> Observation {
+        let mut obs = Observation::default();
+        obs.probes.league_difficulty = LeagueDifficultyProbe { rows, checked: selected, focus };
+        obs
+    }
+
+    #[test]
+    fn adjacent_target_needs_one_move_and_two_separate_proofs() {
+        let mut scenario = MyLeagueScenario::new();
+        let mut config = AppConfig::default();
+        config.my_league.difficulty = "传奇".into();
+        assert_eq!(
+            scenario.handle_difficulty(&menu(Some(Focus::Row(5)), Some(5), 127), &config),
+            BotAction::DpadDown.with_wait(420),
+        );
+        assert!(scenario.seq.is_empty(), "no queued A after the move");
+        let reached = menu(Some(Focus::Row(6)), Some(5), 127);
+        assert_eq!(scenario.handle_difficulty(&reached, &config), BotAction::Confirm.with_wait(480));
+        assert_eq!(scenario.handle_difficulty(&reached, &config), BotAction::Wait(500));
+        assert_eq!(
+            scenario.handle_difficulty(&menu(Some(Focus::Cancel), Some(6), 127), &config),
+            BotAction::DpadRight.with_wait(350),
+        );
+        let ready = menu(Some(Focus::Confirm), Some(6), 127);
+        assert_eq!(scenario.handle_difficulty(&ready, &config), BotAction::Confirm.with_wait(1200));
+        assert_eq!(scenario.handle_difficulty(&ready, &config), BotAction::Wait(500));
+    }
+
+    #[test]
+    fn verified_spacing_uses_row_distance_and_never_queues_a() {
+        let mut scenario = MyLeagueScenario::new();
+        let mut config = AppConfig::default();
+        config.my_league.difficulty = "职业".into();
+        let obs = menu(Some(Focus::Row(1)), Some(1), 127);
+        assert_eq!(scenario.handle_difficulty(&obs, &config), BotAction::DpadDown);
+        assert_eq!(scenario.seq.next(), Some(BotAction::DpadDown.with_wait(420)));
+        assert!(scenario.seq.is_empty());
+
+        let obscured = menu(Some(Focus::Row(1)), Some(1), 127 & !(1 << 2));
+        assert_eq!(scenario.handle_difficulty(&obscured, &config), BotAction::DpadDown.with_wait(420));
+        assert!(scenario.seq.is_empty(), "missing middle row means one verified move only");
+    }
+
+    #[test]
+    fn missing_target_and_stale_focus_never_confirm() {
+        let mut scenario = MyLeagueScenario::new();
+        let mut config = AppConfig::default();
+        config.my_league.difficulty = "传奇".into();
+        let mut obs = menu(Some(Focus::Confirm), Some(6), 127);
+        obs.evidence_stale = true;
+        assert_eq!(scenario.handle_difficulty(&obs, &config), BotAction::Wait(450));
+        let missing = menu(Some(Focus::Confirm), None, 63);
+        for _ in 0..5 {
+            assert_eq!(scenario.handle_difficulty(&missing, &config), BotAction::Wait(500));
+        }
+        assert_eq!(scenario.handle_difficulty(&missing, &config), BotAction::Wait(1200));
+        assert!(scenario.stop_reason().unwrap().contains("未继续开赛"));
+    }
+
+    #[test]
+    fn key_match_does_not_choose_ordinary_target() {
+        let mut scenario = MyLeagueScenario::new();
+        scenario.next_match_is_key = true;
+        let mut config = AppConfig::default();
+        config.my_league.difficulty = "传奇".into();
+        let obs = menu(Some(Focus::Confirm), Some(3), 127);
+        assert_eq!(scenario.handle_difficulty(&obs, &config), BotAction::Confirm);
+        assert!(scenario.seq.is_empty());
     }
 }

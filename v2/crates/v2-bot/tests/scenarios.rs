@@ -439,17 +439,11 @@ fn my_league_key_match_dialog_marks_key_and_defers_to_match_brain() {
 }
 
 #[test]
-fn my_league_difficulty_first_visit_blind_selects_then_confirms() {
+fn my_league_difficulty_first_visit_without_focus_waits() {
     let mut s = MyLeagueScenario::new();
-    let c = cfg(); // 默认难度 新手（下标 0）：上×9 首键
-    assert_eq!(s.step(&ml_difficulty(), &c), BotAction::DpadUp);
-    // 排空 上×9 + Confirm（共 10 键，第 1 键已发）。
-    assert_eq!(pump(&mut s, &ml_difficulty(), &c, 9), BotAction::Confirm);
-    // 盲改已做完：再进难度页走确认腿第 2 轮（上×9 下×10 右×2 A），首键仍是上。
-    assert_eq!(s.step(&ml_difficulty(), &c), BotAction::DpadUp);
-    assert_eq!(pump(&mut s, &ml_difficulty(), &c, 21), BotAction::Confirm);
-    // 第 3 轮（奇数轮右×1）首键仍是上。
-    assert_eq!(s.step(&ml_difficulty(), &c), BotAction::DpadUp);
+    let c = cfg();
+    assert_eq!(s.step(&ml_difficulty(), &c), BotAction::Wait(500));
+    assert_eq!(s.step(&ml_difficulty(), &c), BotAction::Wait(500));
 }
 
 #[test]
@@ -958,12 +952,12 @@ fn ai_ladder_rating_target_stops() {
     let mut c = cfg();
     c.ai_ladder.stop_at_rating = 1500;
     assert_eq!(
-        s.step(&al_division_home("组别8", Some("1869")), &c),
+        s.step(&al_division_home("组别3", Some("1869")), &c),
         BotAction::Wait(700)
     );
     // 实测评分 1869 ≥ 目标 1500：停机。
     assert_eq!(
-        s.step(&al_division_home("组别8", Some("1869")), &c),
+        s.step(&al_division_home("组别3", Some("1869")), &c),
         BotAction::Nothing
     );
     assert!(s.should_stop());
@@ -1499,14 +1493,12 @@ fn real_frame_keymatch_dialog_marks_key_and_defers_to_match_brain() {
 }
 
 #[test]
-fn real_frame_difficulty_page_blind_selects() {
-    // difficulty_1.png 是助手窗口的桌面截图（非纯难度页），不用；
-    // difficulty_2.png 是纯难度页：分类 DifficultyPage，首轮盲改选上×9。
+fn real_frame_difficulty_words_alone_do_not_authorize_movement() {
     let root = repo_root();
     let frame = frame_observation(&root, "difficulty_2.png");
     let mut s = MyLeagueScenario::new();
     let c = cfg();
-    assert_eq!(s.step(&frame, &c), BotAction::DpadUp);
+    assert_eq!(s.step(&frame, &c), BotAction::Wait(500));
 }
 
 #[test]

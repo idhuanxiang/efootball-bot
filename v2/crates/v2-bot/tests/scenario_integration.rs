@@ -211,6 +211,15 @@ fn ml_difficulty() -> Observation {
         w("传奇", 0.30, 0.90),
     ])
 }
+fn ml_difficulty_verified() -> Observation {
+    let mut frame = ml_difficulty();
+    frame.probes.league_difficulty = v2_bot::probes::LeagueDifficultyProbe {
+        rows: 127,
+        checked: Some(0),
+        focus: Some(v2_bot::probes::LeagueDifficultyFocus::Confirm),
+    };
+    frame
+}
 
 fn ml_match_start() -> Observation {
     obs(vec![w("球场", 0.50, 0.30), w("下一步", 0.50, 0.90)])
@@ -261,20 +270,17 @@ fn my_league_full_match_two_rounds_then_stop_after_matches() {
     assert_eq!(pump(&mut s, &ml_main_menu(), &c, 10), BotAction::Confirm.with_wait(3000));
     assert_eq!(s.step(&ml_league_home(), &c), BotAction::DpadLeft);
     assert_eq!(pump(&mut s, &ml_league_home(), &c, 10), BotAction::Confirm);
-    assert_eq!(s.step(&ml_difficulty(), &c), BotAction::DpadUp);
-    assert_eq!(pump(&mut s, &ml_difficulty(), &c, 9), BotAction::Confirm);
+    assert_eq!(s.step(&ml_difficulty(), &c), BotAction::Wait(500));
+    assert_eq!(s.step(&ml_difficulty_verified(), &c), BotAction::Confirm.with_wait(1200));
     assert_eq!(s.step(&ml_match_start(), &c), BotAction::Confirm);
     assert_eq!(s.step(&ml_inmatch(), &c), BotAction::Nothing);
     assert_eq!(s.step(&ml_fulltime(), &c), BotAction::Confirm);
     s.on_match_ended(&c);
     assert!(!s.should_stop());
-    // 第 2 场：上一场盲调记录已复位，不能当成当前帧已选中的证据。
-    // 本场蓝勾确实在配置选项上（默认新手，第 0 行），直接走确认腿。
+    // 第 2 场必须使用本场蓝勾与已高亮的确认键。
     assert_eq!(s.step(&ml_league_home(), &c), BotAction::DpadLeft);
     assert_eq!(pump(&mut s, &ml_league_home(), &c, 10), BotAction::Confirm);
-    let mut checked = ml_difficulty();
-    checked.probes.checked_difficulty = Some(0);
-    assert_eq!(s.step(&checked, &c), BotAction::Confirm);
+    assert_eq!(s.step(&ml_difficulty_verified(), &c), BotAction::Confirm.with_wait(1200));
     assert_eq!(s.step(&ml_match_start(), &c), BotAction::Confirm);
     assert_eq!(s.step(&ml_inmatch(), &c), BotAction::Nothing);
     assert_eq!(s.step(&ml_fulltime(), &c), BotAction::Confirm);
@@ -313,8 +319,7 @@ fn my_league_post_match_map_intercepts_after_full_time() {
     assert_eq!(pump(&mut s, &ml_main_menu(), &c, 10), BotAction::Confirm.with_wait(3000));
     assert_eq!(s.step(&ml_league_home(), &c), BotAction::DpadLeft);
     assert_eq!(pump(&mut s, &ml_league_home(), &c, 10), BotAction::Confirm);
-    assert_eq!(s.step(&ml_difficulty(), &c), BotAction::DpadUp);
-    assert_eq!(pump(&mut s, &ml_difficulty(), &c, 9), BotAction::Confirm);
+    assert_eq!(s.step(&ml_difficulty_verified(), &c), BotAction::Confirm.with_wait(1200));
     assert_eq!(s.step(&ml_match_start(), &c), BotAction::Confirm);
     assert_eq!(s.step(&ml_inmatch(), &c), BotAction::Nothing);
     assert_eq!(s.step(&ml_fulltime(), &c), BotAction::Confirm);
@@ -964,11 +969,8 @@ fn weekly_handoff_switches_engine_to_league_and_league_finishes_match() {
         tick_pump(&mut engine, &ml_league_home(), 10),
         BotAction::Confirm
     );
-    assert_eq!(engine.tick(&ml_difficulty()), BotAction::DpadUp);
-    assert_eq!(
-        tick_pump(&mut engine, &ml_difficulty(), 9),
-        BotAction::Confirm
-    );
+    assert_eq!(engine.tick(&ml_difficulty()), BotAction::Wait(500));
+    assert_eq!(engine.tick(&ml_difficulty_verified()), BotAction::Confirm.with_wait(1200));
     // 开赛页由联赛场景接管；通用弹窗不得抢走这一拍。
     assert_eq!(engine.tick(&ml_match_start()), BotAction::Confirm);
     // 比赛中：引擎会话跟踪确认开赛。

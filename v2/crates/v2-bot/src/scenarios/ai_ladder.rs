@@ -115,14 +115,45 @@ pub fn parse_division(obs: &Observation) -> Option<i32> {
 /// 多个候选取最长的（防 `1869` 被读成 `869`）；读不到返回 `None`。
 #[must_use]
 pub fn parse_home_rating(obs: &Observation) -> Option<i32> {
+    if obs.evidence_stale
+        || popup_on_top(obs)
+        || obs.contains_joined("实力评分保持不变")
+    {
+        return None;
+    }
+    const LABEL: &str = "当前实力评分";
     let merged = obs.merged_words();
-    let label = obs
+    let (lx, ly) = obs
         .words
         .iter()
         .chain(merged.iter())
-        .find(|w| word_contains(w, "当前实力评分"))?;
-    let (lx, ly) = (cx(label), cy(label));
-    let mut best: Option<String> = None;
+        .find(|w| word_contains(w, LABEL))
+        .map(|w| (cx(w), cy(w)))
+        .or_else(|| {
+            // 按 C# FindLines 补认同行拆开的标签；只取标签碎片的范围，
+            // 不让旁边同一排的「当前排名」把锚点拉偏。
+            for line in crate::perception::grouped_lines(&obs.words) {
+                for (i, first) in line.iter().enumerate() {
+                    let mut text = String::new();
+                    let (mut right, mut top, mut bottom) =
+                        (first.x + first.w, first.y, first.y + first.h);
+                    for w in &line[i..] {
+                        text.push_str(&norm(&w.text));
+                        if !LABEL.starts_with(&text) {
+                            break;
+                        }
+                        right = right.max(w.x + w.w);
+                        top = top.min(w.y);
+                        bottom = bottom.max(w.y + w.h);
+                        if text == LABEL {
+                            return Some(((first.x + right) / 2.0, (top + bottom) / 2.0));
+                        }
+                    }
+                }
+            }
+            None
+        })?;
+    let mut best: Option<(usize, i32)> = None;
     for w in obs.words.iter().chain(merged.iter()) {
         let dx = (cx(w) - lx).abs();
         let dy = cy(w) - ly;
@@ -133,12 +164,13 @@ pub fn parse_home_rating(obs: &Observation) -> Option<i32> {
         if t.len() < 3 || t.len() > 7 || !t.chars().all(|c| c.is_ascii_digit()) {
             continue;
         }
-        if best.as_ref().is_none_or(|b: &String| t.len() > b.len()) {
-            best = Some(t);
+        if let Ok(score @ 100..=99999) = t.parse::<i32>() {
+            if best.is_none_or(|(len, _)| t.len() > len) {
+                best = Some((t.len(), score));
+            }
         }
     }
-    best.and_then(|t| t.parse::<i32>().ok())
-        .filter(|s| (100..=99999).contains(s))
+    best.map(|(_, score)| score)
 }
 
 /// 组别主页上的盖层弹窗探测（C# `AiLadderScenario.PopupOnTop`）。
@@ -467,28 +499,29 @@ impl AiLadderScenario {
         if self.streak < 1 {
             return Some(BotAction::Wait(800));
         }
-        // 当前实力评分：只在组别主页读取；达到设定分数停止。
-        if let Some(rating) = parse_home_rating(obs) {
-            if self.last_rating != Some(rating) {
+        let division = parse_division(obs);
+        // 组 4+ 没有实力评分。先排除无评分组，再允许评分触发停止。
+        let no_rating = division.or(self.last_division).is_some_and(|div| (4..=10).contains(&div));
+        if on_home && !obs.evidence_stale {
+            if no_rating {
+                self.last_rating = None;
+            } else if let Some(rating) = parse_home_rating(obs) {
                 self.last_rating = Some(rating);
-            }
-            let stop_rating = cfg.ai_ladder.stop_at_rating;
-            if stop_rating > 0 && rating >= stop_rating {
-                self.stop_requested = true;
-                self.stop_reason =
-                    Some(format!("当前实力评分 {rating}，已达到设定的 {stop_rating}，自动停止挂机"));
-                return Some(BotAction::Nothing);
+                let stop_rating = cfg.ai_ladder.stop_at_rating;
+                if stop_rating > 0 && rating >= stop_rating {
+                    self.stop_requested = true;
+                    self.stop_reason = Some(format!(
+                        "当前实力评分 {rating}，已达到设定的 {stop_rating}，自动停止挂机"
+                    ));
+                    return Some(BotAction::Nothing);
+                }
             }
         }
         // 组别检测：达到设定组别（含更高组别）即停。
-        if let Some(div) = parse_division(obs) {
+        if let Some(div) = division {
             if div != self.division_logged {
                 self.division_logged = div;
                 self.last_division = Some(div);
-                // 升到组 4+ 不再有赛后实力评分弹窗：清掉旧值。
-                if (4..=10).contains(&div) {
-                    self.last_rating = None;
-                }
             }
             let stop_at = cfg.ai_ladder.stop_at_division;
             if (1..=10).contains(&stop_at) && div <= stop_at {
@@ -836,6 +869,51 @@ mod tests {
             words,
             detects,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn rating_joins_split_label_and_digits_but_not_neighboring_rank() {
+        let narrow = |text, x, y, width| Word { w: width, ..w(text, x, y) };
+        let frame = obs(vec![
+            narrow("当前", 0.28, 0.4, 0.02),
+            narrow("实力评分", 0.34, 0.4, 0.04),
+            w("当前排名", 0.48, 0.4),
+            narrow("1", 0.31, 0.46, 0.01),
+            narrow("869", 0.322, 0.46, 0.03),
+            narrow("12345", 0.48, 0.46, 0.06),
+        ], vec![]);
+        assert_eq!(parse_home_rating(&frame), Some(1869));
+    }
+
+    #[test]
+    fn rating_only_updates_from_fresh_group_home_and_skips_unrated_groups() {
+        let mut cfg = AppConfig::default();
+        cfg.ai_ladder.stop_at_rating = 1800;
+        let frame = obs(vec![
+            w("组别3", 0.12, 0.12),
+            w("当前实力评分", 0.3, 0.4),
+            w("1869", 0.3, 0.46),
+        ], vec![]);
+        for (screen, stale, modal, div, expected_rating) in [
+            (AlScreen::None, false, false, "组别3", Some(1700)),
+            (AlScreen::DivisionHome, true, false, "组别3", Some(1700)),
+            (AlScreen::DivisionHome, false, true, "组别3", Some(1700)),
+            (AlScreen::DivisionHome, false, false, "组别4", None),
+            (AlScreen::DivisionHome, false, false, "组别3", Some(1869)),
+        ] {
+            let mut scenario = AiLadderScenario::new();
+            scenario.streak = 1;
+            scenario.last_rating = Some(1700);
+            let mut frame = frame.clone();
+            frame.evidence_stale = stale;
+            frame.words[0].text = div.to_string();
+            if modal {
+                frame.words.push(w("实力评分保持不变", 0.5, 0.3));
+            }
+            scenario.handle_home(screen, MenuScreen::LeaguePage, &frame, &cfg);
+            assert_eq!(scenario.last_rating(), expected_rating);
+            assert_eq!(scenario.stop_requested, expected_rating == Some(1869));
         }
     }
 

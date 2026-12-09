@@ -140,8 +140,8 @@ pub struct ScreenProbes {
     pub weekly_sidebar_focus: Option<u8>,
     /// 周活动「选择赛事等级」白底高亮行（按共享难度顺序编号）。
     pub weekly_difficulty_focus: Option<u8>,
-    /// 我的联赛难度页当前勾选的难度下标（0..6 对应 `DIFFICULTIES`）。
-    pub checked_difficulty: Option<u8>,
+    /// 我的联赛居中难度弹窗的行焦点与已勾选项。二者不能混用。
+    pub league_difficulty: LeagueDifficultyProbe,
     /// 种马技巧训练页是否有空附加技巧槽（5 格蓝 `+` 像素兜底）。
     pub stud_empty_skill_slot: bool,
     /// 种马培育筛选页是否已高亮选中「未完成培育」行。
@@ -821,7 +821,7 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         weekly_plan_badge: detect_weekly_plan_badge(frame, words),
         weekly_sidebar_focus: detect_weekly_sidebar_focus(frame, words),
         weekly_difficulty_focus: detect_weekly_difficulty_focus(&v, words),
-        checked_difficulty: detect_checked_difficulty(frame, words),
+        league_difficulty: detect_league_difficulty(&v, words),
         stud_empty_skill_slot: stud_has_empty_skill_slot_pixels(frame),
         stud_training_uncompleted_selected: stud_is_uncompleted_training_selected(frame, words),
     }
@@ -1095,43 +1095,131 @@ fn detect_weekly_difficulty_focus(v: &BgraView<'_>, words: &[Word]) -> Option<u8
     best
 }
 
-/// 我的联赛难度页当前勾选的难度下标（C# `MyLeagueBrain.DetectCheckedDifficulty`）。
-#[must_use]
-pub fn detect_checked_difficulty(frame: &Frame, words: &[Word]) -> Option<u8> {
-    const DIFFS: [&str; 6] = ["新手", "业余", "普通", "职业", "顶级球员", "超级巨星"];
-    let v = BgraView::from_frame(frame)?;
-    let mut best: Option<u8> = None;
-    let mut best_blue = 0usize;
-    for (idx, diff) in DIFFS.iter().enumerate() {
-        let Some(word) = words
-            .iter()
-            .find(|w| crate::ocr_norm::normalize_text(&w.text).contains(diff))
-        else {
-            continue;
-        };
-        let cy = f64::from(word.y + word.h / 2.0);
-        let x0 = f64::from(word.x) - 0.034;
-        let x1 = f64::from(word.x) - 0.004;
-        let (xa, xb, ya, yb) = v.rect(x0, x1, cy - 0.016, cy + 0.016);
-        let mut blue = 0usize;
-        let mut y = ya;
-        while y < yb {
-            let mut x = xa;
-            while x < xb {
-                let (b, g, r) = v.px(x, y);
-                if b > 120 && i32::from(b) > i32::from(g) + 40 && i32::from(b) > i32::from(r) + 40 {
-                    blue += 1;
-                }
-                x += 2;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeagueDifficultyFocus {
+    Row(u8),
+    Cancel,
+    Confirm,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LeagueDifficultyProbe {
+    pub rows: u8,
+    pub checked: Option<u8>,
+    pub focus: Option<LeagueDifficultyFocus>,
+}
+
+impl LeagueDifficultyProbe {
+    pub fn shows_row(self, row: u8) -> bool {
+        row < 7 && self.rows & (1 << row) != 0
+    }
+}
+
+fn is_difficulty_blue((b, g, r): (u8, u8, u8)) -> bool {
+    b > 125 && b.saturating_sub(r) > 43 && g.saturating_sub(r) > 12 && b > g
+}
+
+/// The centered list uses a two-edge blue outline on the focused row, a small
+/// blue check left of the selected label, and a blue fill on a focused footer
+/// button. A bare OCR label, a checkbox, or a single blue streak is not focus.
+pub(crate) fn recompute_league_difficulty(frame: &Frame, words: &[Word]) -> LeagueDifficultyProbe {
+    BgraView::from_frame(frame)
+        .map(|view| detect_league_difficulty(&view, words))
+        .unwrap_or_default()
+}
+
+fn detect_league_difficulty(v: &BgraView<'_>, words: &[Word]) -> LeagueDifficultyProbe {
+    let text = |w: &Word| crate::ocr_norm::normalize_text(&w.text);
+    let Some(_title) = words.iter().find(|w| {
+        (0.25..0.52).contains(&(w.x + w.w / 2.0))
+            && (0.06..0.25).contains(&(w.y + w.h / 2.0))
+            && text(w).contains("选择赛事等级")
+    }) else {
+        return LeagueDifficultyProbe::default();
+    };
+    let mut result = LeagueDifficultyProbe::default();
+    let mut focus = Vec::with_capacity(2);
+    let mut checked = Vec::with_capacity(2);
+    let mut last_y = 0.0f32;
+    for (idx, difficulty) in crate::match_brain::DIFFICULTIES.iter().enumerate() {
+        let mut matches = words.iter().filter(|w| {
+            if !(0.245..0.37).contains(&(w.x + w.w / 2.0))
+                || !(0.29..0.81).contains(&(w.y + w.h / 2.0))
+            {
+                return false;
             }
-            y += 2;
+            let t = text(w);
+            t == *difficulty
+                || matches!((idx, t.as_str()), (2, "普通") | (4, "顶级球员") | (5, "超级巨星"))
+        });
+        let Some(w) = matches.next() else { continue };
+        if matches.next().is_some() || w.y + w.h / 2.0 <= last_y + 0.025 {
+            return LeagueDifficultyProbe::default();
         }
-        if blue > best_blue {
-            best_blue = blue;
-            best = Some(idx as u8);
+        last_y = w.y + w.h / 2.0;
+        let y = f64::from(last_y);
+        let x = f64::from(w.x);
+        result.rows |= 1 << idx;
+
+        let (xa, xb, ya, yb) = v.rect(x - 0.034, x - 0.005, y - 0.014, y + 0.014);
+        let mut blue = 0;
+        let mut samples = 0;
+        for yy in (ya..yb).step_by(2) {
+            for xx in (xa..xb).step_by(2) {
+                blue += usize::from(is_difficulty_blue(v.px(xx, yy)));
+                samples += 1;
+            }
+        }
+        if blue >= 8 && blue * 100 >= samples * 7 {
+            checked.push(idx as u8);
+        }
+
+        let (xa, xb, ya, yb) = v.rect(0.40, 0.64, y - 0.033, y + 0.033);
+        let mut first = None;
+        for yy in ya..yb {
+            let count = (xa..xb).step_by(3).filter(|&xx| is_difficulty_blue(v.px(xx, yy))).count();
+            if count < 8 || count * 10 < ((xb - xa).div_ceil(3)) * 7 { continue; }
+            let first = *first.get_or_insert(yy);
+            if (yy - first) as f64 >= 0.037 * v.h as f64 {
+                focus.push(LeagueDifficultyFocus::Row(idx as u8));
+                break;
+            }
         }
     }
-    if best_blue >= 12 { best } else { None }
+    if result.rows.count_ones() < 2 {
+        return LeagueDifficultyProbe::default();
+    }
+    if let [only] = checked.as_slice() {
+        result.checked = Some(*only);
+    }
+    for (label, lo, hi, kind) in [
+        ("取消", 0.26, 0.43, LeagueDifficultyFocus::Cancel),
+        ("确认", 0.57, 0.74, LeagueDifficultyFocus::Confirm),
+    ] {
+        let mut candidates = words.iter().filter(|w| {
+            (lo..hi).contains(&(w.x + w.w / 2.0))
+                && (0.86..0.99).contains(&(w.y + w.h / 2.0))
+                && text(w) == label
+        });
+        let Some(w) = candidates.next() else { continue };
+        if candidates.next().is_some() { continue; }
+        let y = f64::from(w.y + w.h / 2.0);
+        let x = f64::from(w.x + w.w / 2.0);
+        let (xa, xb, ya, yb) = v.rect(x - 0.074, x + 0.074, y - 0.016, y + 0.016);
+        let mut blue = 0;
+        let mut samples = 0;
+        for yy in (ya..yb).step_by(2) {
+            for xx in (xa..xb).step_by(3) {
+                blue += usize::from(is_difficulty_blue(v.px(xx, yy)));
+                samples += 1;
+            }
+        }
+        if blue >= 20 && blue * 100 >= samples * 48 { focus.push(kind); }
+    }
+    if let [only] = focus.as_slice() {
+        result.focus = Some(*only);
+    }
+    result
 }
 
 /// 种马技巧训练页 5 个附加技巧槽是否有空槽（蓝色 `+` 像素兜底，C# `StudTrainingBrain.SkillSlotBlueCounts`）。
