@@ -1,4 +1,4 @@
-name: Verify public objects and finish V2 2.0.3
+name: Publish verified V2 2.0.3
 
 on:
   push:
@@ -16,8 +16,8 @@ jobs:
   publish:
     if: >-
       ${{ github.repository == 'idhuanxiang/efootball-bot'
-          && github.event.before == '132ce2c32d66bd2beb857adfe3bcc07c8b1936fe' }}
-    runs-on: windows-latest
+          && github.event.before == '4bdbab46b701b3e1b8db0c253266b7761a5da033' }}
+    runs-on: ubuntu-latest
     permissions:
       actions: read
       contents: write
@@ -47,40 +47,44 @@ jobs:
           R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           R2_PUBLIC_BASE: https://pub-e6a361994f044baaaf4850ed7c9f2449.r2.dev
-        shell: pwsh
+        shell: bash
         run: |
-          $ErrorActionPreference = 'Stop'
-          $env:GITHUB_SHA = '5a2284c7d00bbbf63a00ff7ed9e9a8f8c40f7e2a'
-          $env:GITHUB_REF_NAME = 'v2.0.3'
-          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Unexpected release checkout' }
-          @'
+          set -euo pipefail
+          export GITHUB_SHA=5a2284c7d00bbbf63a00ff7ed9e9a8f8c40f7e2a
+          export GITHUB_REF_NAME=v2.0.3
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python - <<'PYTHON'
           import os
           import sys
           import tempfile
           from pathlib import Path
           sys.path.insert(0, "tools")
-          import time
-          from urllib.error import HTTPError
+          import subprocess
+          from contextlib import contextmanager
           from urllib.parse import urlsplit
           import publish_v2_release as release_module
           from publish_v2_release import Publisher, digest, verify_archive
 
-          # Newly created public objects can take a moment to become readable.
-          original_urlopen = release_module.urlopen
-          def verified_read(url, *args, **kwargs):
-              public_host = "pub-e6a361994f044baaaf4850ed7c9f2449.r2.dev"
-              if urlsplit(url).hostname != public_host:
-                  return original_urlopen(url, *args, **kwargs)
-              for delay in (3, 6, 12, 20, None):
-                  try:
-                      return original_urlopen(url, *args, **kwargs)
-                  except HTTPError as err:
-                      if delay is None or err.code not in (403, 404, 429, 500, 502, 503, 504):
-                          raise
-                      print(f"Public read returned HTTP {err.code}; checking again in {delay}s", flush=True)
-                      time.sleep(delay)
-          release_module.urlopen = verified_read
+          @contextmanager
+          def public_read(url, *, timeout):
+              # Use the normal public HTTPS endpoint. Failure or hash mismatch
+              # is fatal and no update pointer advances.
+              parsed = urlsplit(url)
+              if parsed.scheme != "https" or parsed.hostname != "pub-e6a361994f044baaaf4850ed7c9f2449.r2.dev":
+                  raise RuntimeError("Unexpected public verification URL")
+              with tempfile.TemporaryDirectory(prefix="v2-public-read-") as tmp:
+                  target = Path(tmp) / "object"
+                  subprocess.run(
+                      ["curl", "--fail", "--silent", "--show-error",
+                       "--retry", "3", "--max-time", str(timeout),
+                       "--output", str(target), url],
+                      check=True, timeout=4 * timeout + 15,
+                  )
+                  with target.open("rb") as stream:
+                      yield stream
 
+          release_module.urlopen = public_read
+          
           # Authenticate the original artifact and names before using a staging alias.
           verified = verify_archive(Path("release-snapshot"), os.environ, "48242449531")
           original = verified.assets / "eFootball Bot_2.0.3_x64-setup.exe"
@@ -98,5 +102,4 @@ jobs:
                   raise RuntimeError("Unexpected GitHub stable release identity")
               publisher.verify_github_assets(release, allow_missing=False)
               publisher.run()
-          '@ | python -
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          PYTHON
