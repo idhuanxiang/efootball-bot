@@ -490,11 +490,12 @@ fn corner_share(v: &BgraView) -> f32 {
     }
 }
 
-/// 中央亮色占比：x/y 均 15%~85%，RGB 均 >180。
-fn light_share(v: &BgraView) -> f32 {
+/// Central light and grass fractions share the exact same pixel grid.
+fn central_light_and_pitch_shares(v: &BgraView) -> (f32, f32) {
     let (xa, xb, ya, yb) = v.rect(0.15, 0.85, 0.15, 0.85);
     let mut samples = 0u32;
     let mut lit = 0u32;
+    let mut green = 0u32;
     let mut y = ya;
     while y < yb {
         let mut x = xa;
@@ -504,28 +505,6 @@ fn light_share(v: &BgraView) -> f32 {
             if b > 180 && g > 180 && r > 180 {
                 lit += 1;
             }
-            x += 2;
-        }
-        y += 2;
-    }
-    if samples == 0 {
-        0.0
-    } else {
-        lit as f32 / samples as f32
-    }
-}
-
-/// 草地绿占比：中央区 G>60 且 G > R×1.25、G > B×1.25。
-fn pitch_share(v: &BgraView) -> f32 {
-    let (xa, xb, ya, yb) = v.rect(0.15, 0.85, 0.15, 0.85);
-    let mut samples = 0u32;
-    let mut green = 0u32;
-    let mut y = ya;
-    while y < yb {
-        let mut x = xa;
-        while x < xb {
-            let (b, g, r) = v.px(x, y);
-            samples += 1;
             let (bf, gf, rf) = (f32::from(b), f32::from(g), f32::from(r));
             if gf > 60.0 && gf > rf * 1.25 && gf > bf * 1.25 {
                 green += 1;
@@ -535,9 +514,9 @@ fn pitch_share(v: &BgraView) -> f32 {
         y += 2;
     }
     if samples == 0 {
-        0.0
+        (0.0, 0.0)
     } else {
-        green as f32 / samples as f32
+        (lit as f32 / samples as f32, green as f32 / samples as f32)
     }
 }
 
@@ -793,8 +772,7 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         return ScreenProbes::default();
     };
     let corner = corner_share(&v);
-    let light = light_share(&v);
-    let pitch = pitch_share(&v);
+    let (light, pitch) = central_light_and_pitch_shares(&v);
     let dark = dark_pitch_share(&v);
     let blue = blue_share(&v);
     ScreenProbes {
@@ -2128,6 +2106,48 @@ pub(crate) fn inspect_hub_focus(frame: &Frame) -> (Option<usize>, String, bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fused_central_fractions_match_independent_reference_on_odd_padded_frames() {
+        let colors = [
+            (240u8, 240u8, 240u8), (180, 240, 240), (20, 60, 20),
+            (80, 100, 80), (80, 101, 80), (81, 100, 20), (20, 100, 81),
+        ];
+        for (w, h) in [(131usize, 107usize), (1280, 721)] {
+            let stride = w * 4 + 12;
+            let mut frame = Frame {
+                w: w as u32, h: h as u32, stride: stride as u32,
+                bgra: vec![0; stride * h], dbg: String::new(),
+            };
+            for y in 0..h {
+                for x in 0..w {
+                    let (b, g, r) = colors[(3 * x + 5 * y) % colors.len()];
+                    let i = y * stride + x * 4;
+                    frame.bgra[i..i + 4].copy_from_slice(&[b, g, r, 255]);
+                }
+            }
+
+            let view = BgraView::from_frame(&frame).unwrap();
+            let (x0, x1, y0, y1) = view.rect(0.15, 0.85, 0.15, 0.85);
+            let (mut light, mut pitch, mut total) = (0u32, 0u32, 0u32);
+            for y in (y0..y1).step_by(2) {
+                for x in (x0..x1).step_by(2) {
+                    let i = y * stride + x * 4;
+                    let (b, g, r) = (
+                        u16::from(frame.bgra[i]), u16::from(frame.bgra[i + 1]),
+                        u16::from(frame.bgra[i + 2]),
+                    );
+                    light += u32::from(b.min(g).min(r) > 180);
+                    // 1.25 = 5/4 exactly for all 8-bit operands, including ties.
+                    pitch += u32::from(g > 60 && g * 4 > b * 5 && g * 4 > r * 5);
+                    total += 1;
+                }
+            }
+            let actual = central_light_and_pitch_shares(&view);
+            assert_eq!(actual.0.to_bits(), (light as f32 / total as f32).to_bits());
+            assert_eq!(actual.1.to_bits(), (pitch as f32 / total as f32).to_bits());
+        }
+    }
 
     fn solid_frame(w: u32, h: u32, b: u8, g: u8, r: u8) -> Frame {
         let mut bgra = vec![0u8; (w * h * 4) as usize];
