@@ -42,7 +42,7 @@ pub use pad_probe::{
     WitnessResult, XInputState, WITNESS_MAX_WAIT_MS, WITNESS_POLL_INTERVAL_MS,
 };
 #[cfg(target_os = "windows")]
-pub use physical_pad::launch_elevated_task_registration;
+pub use physical_pad::{launch_elevated_task_registration, repair_stale_legacy_pad_logon_tasks};
 pub use physical_pad::{
     append_pad_control_log, build_query_task_args, build_register_task_args,
     build_register_tasks_args, build_run_task_args, consume_hide_request,
