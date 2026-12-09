@@ -75,14 +75,14 @@ pub async fn net_start_monitor(app: AppHandle, csv: bool) -> Result<(), String> 
 
 /// 停止实时监控（未在跑时也是 Ok，幂等）。
 #[tauri::command(rename_all = "snake_case")]
-pub fn net_stop_monitor(host: State<'_, BotHost>) -> Result<(), String> {
-    host.stop_net_monitor()
+pub async fn net_stop_monitor(app: AppHandle) -> Result<(), String> {
+    run_blocking(app, BotHost::stop_net_monitor).await?
 }
 
-/// 对局小结：`NetMonitor` 目前没有对局小结存储，返回空数组（不编造）。
+/// 对局小结：从监控的快照读，在阻塞池等待监控锁。
 #[tauri::command(rename_all = "snake_case")]
-pub fn net_recent_matches(host: State<'_, BotHost>) -> Vec<MatchSummaryDto> {
-    host.recent_matches()
+pub async fn net_recent_matches(app: AppHandle) -> Result<Vec<MatchSummaryDto>, String> {
+    run_blocking(app, BotHost::recent_matches).await
 }
 
 /// 强制 P2P 状态（实读规则，不读配置）。

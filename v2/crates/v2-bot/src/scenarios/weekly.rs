@@ -1919,6 +1919,30 @@ impl Scenario for WeeklyScenario {
                     || classify_ai_ladder(obs) != AlScreen::None
                     || looks_like_league_home(obs)
                     || matches!(ml, MenuScreen::PointsPage | MenuScreen::ItemList));
+            // Closing the setup notice is not proof that the activity list loaded.
+            // Keep entry pending, and share the existing bounded wait/back budget.
+            if !at_hub
+                && !wrong_page
+                && !obs.evidence_stale
+                && !obs.mostly_black
+                && wk == WkScreen::EntryPopup
+                && obs.contains_joined("专用比赛计划")
+                && has_ocr_ok_button(obs)
+            {
+                let buttons = crate::popup_brain::PopupBrain::find_buttons(obs);
+                if matches!(buttons.as_slice(), [ok] if ok.is_confirm && ok.label == "ok")
+                    && !obs.contains_joined("取消")
+                    && !obs.contains_joined("关闭")
+                {
+                    let fallback =
+                        Seq::unverified_hub_entry(obs, &mut self.hub_entry_rounds, false);
+                    if !fallback.is_back() {
+                        return BotAction::Confirm.with_wait(1500);
+                    }
+                    self.logs.push("[周活动] 入场提示反复出现，按 B 退回重定位".into());
+                    return fallback;
+                }
+            }
             if !obs.evidence_stale
                 && (at_hub
                     || ml == MenuScreen::MainMenu
@@ -2339,6 +2363,63 @@ mod tests {
         assert_eq!(scenario.step(&from_right, &cfg), BotAction::DpadLeft.with_wait(350));
         let focused = c_hub(&titles, Some(1));
         assert_eq!(scenario.step(&focused, &cfg), BotAction::Confirm.with_wait(2800));
+    }
+
+    fn begin_focused_activity_entry(scenario: &mut WeeklyScenario, cfg: &AppConfig) {
+        let frame = c_hub(&[("锦标赛", 0.10), ("活动", 0.40)], Some(1));
+        assert_eq!(scenario.step(&frame, cfg), BotAction::Wait(500));
+        assert_eq!(scenario.step(&frame, cfg), BotAction::Confirm.with_wait(2800));
+    }
+
+    #[test]
+    fn hub_entry_dismisses_owned_ok_then_resumes_on_weekly_list() {
+        let mut scenario = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        begin_focused_activity_entry(&mut scenario, &cfg);
+        let popup = obs(vec![w("设置专用比赛计划", 0.4, 0.38), w("OK", 0.45, 0.66)]);
+        let mut stale = popup.clone();
+        stale.evidence_stale = true;
+        assert_eq!(scenario.step(&stale, &cfg), BotAction::Wait(500));
+        assert_eq!(scenario.step(&popup, &cfg), BotAction::Confirm.with_wait(1500));
+        assert!(scenario.hub_step > 0);
+        assert_eq!(scenario.phase, WkPhase::Flow);
+        let list = obs(vec![w("对阵AI", 0.2, 0.06), w("对阵玩家", 0.5, 0.06)]);
+        assert_eq!(classify_weekly(&list), WkScreen::EventsList);
+        assert_eq!(scenario.step(&list, &cfg), BotAction::DpadDown);
+        assert_eq!(scenario.hub_step, 0);
+        assert_eq!(scenario.phase, WkPhase::IntroPopups);
+    }
+
+    #[test]
+    fn hub_entry_does_not_confirm_foreign_or_multi_button_popup() {
+        let cfg = AppConfig::default();
+        let mut scenario = WeeklyScenario::new();
+        begin_focused_activity_entry(&mut scenario, &cfg);
+        let foreign = obs(vec![
+            w("对阵AI", 0.2, 0.06),
+            w("其他提示", 0.4, 0.38),
+            w("OK", 0.45, 0.60),
+        ]);
+        assert_eq!(classify_weekly(&foreign), WkScreen::EntryPopup);
+        assert_eq!(scenario.step(&foreign, &cfg), BotAction::Wait(1500));
+        let multi = obs(vec![
+            w("设置专用比赛计划", 0.4, 0.38),
+            w("OK", 0.45, 0.60),
+            w("取消", 0.45, 0.75),
+        ]);
+        assert_eq!(scenario.step(&multi, &cfg), BotAction::Wait(1500));
+        assert_eq!(scenario.step(&multi, &cfg), BotAction::Back.with_wait(2200));
+    }
+
+    #[test]
+    fn hub_entry_bounds_repeated_owned_acknowledgments() {
+        let cfg = AppConfig::default();
+        let mut scenario = WeeklyScenario::new();
+        begin_focused_activity_entry(&mut scenario, &cfg);
+        let popup = obs(vec![w("设置专用比赛计划", 0.4, 0.38), w("OK", 0.45, 0.66)]);
+        assert_eq!(scenario.step(&popup, &cfg), BotAction::Confirm.with_wait(1500));
+        assert_eq!(scenario.step(&popup, &cfg), BotAction::Confirm.with_wait(1500));
+        assert_eq!(scenario.step(&popup, &cfg), BotAction::Back.with_wait(2200));
     }
 
     #[test]

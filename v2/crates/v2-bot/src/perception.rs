@@ -133,8 +133,8 @@ pub struct Observation {
     /// 都重排词、重拼串、重归一（全仓 218 处调用点，每拍几十次）；
     /// 现在每帧只算一次，`OnceLock` 让 `&self` 方法也能懒算。
     /// `pub` 是为了让 134 处已有的 `Observation { ..Default::default() }`
-    /// 构造点不用改：**缓存字段，不要手动赋值**；`words` 构造后不再改动，
-    /// 缓存不会过期。
+    /// 构造点不用改：**缓存字段，不要手动赋值**；构造后须通过
+    /// `replace_words` 替换 OCR，避免沿用旧缓存。
     pub joined_normalized: OnceLock<String>,
     /// 同上，小写版（带 ASCII 字母的 needle 匹配用，避免每次 `to_lowercase`）。
     /// 同样是缓存字段，不要手动赋值。
@@ -142,6 +142,13 @@ pub struct Observation {
 }
 
 impl Observation {
+    /// Replace the text evidence and invalidate both lazy match caches together.
+    pub(crate) fn replace_words(&mut self, words: Vec<Word>) {
+        self.words = words;
+        self.joined_normalized.take();
+        self.joined_normalized_lower.take();
+    }
+
     /// 所有 OCR 词按阅读顺序（先聚类成行、行内按 x）拼成的整串文本。
     ///
     /// 对应 C# `OcrResult.JoinedText`（`BuildJoinedText` 先 `GetGroupedLines` 再拼）：

@@ -215,6 +215,44 @@ fn multi_button_cancel_popup_never_confirms_and_escapes_on_streak() {
 }
 
 #[test]
+fn generic_two_button_dialog_must_observe_confirm_focus_after_move() {
+    let mut brain = PopupBrain::new();
+    let mut popup = two_button_obs();
+    popup.popup_buttons = PopupBrain::find_buttons(&popup);
+    popup.popup_buttons[0].luma = 70;
+    popup.popup_buttons[1].luma = 240;
+    let up = BotAction::WaitAfter(Box::new(BotAction::DpadUp), 250);
+    assert_eq!(brain.decide(&popup), up);
+    assert_eq!(brain.decide(&popup), up); // Move did not register.
+    assert_eq!(brain.decide(&popup), BotAction::Wait(MULTI_BUTTON_WAIT_MS));
+    popup.popup_buttons[0].luma = 200;
+    popup.popup_buttons[1].luma = 200;
+    assert_eq!(brain.decide(&popup), BotAction::Wait(MULTI_BUTTON_WAIT_MS));
+    popup.popup_buttons[0].luma = 240;
+    popup.popup_buttons[1].luma = 70;
+    assert_eq!(brain.decide(&popup), BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000));
+}
+
+#[test]
+fn main_menu_clears_queued_text_only_popup_confirmation() {
+    let mut engine = engine();
+    let popup = two_button_obs();
+    for _ in 0..3 {
+        assert_eq!(engine.tick(&popup), BotAction::Wait(MULTI_BUTTON_WAIT_MS));
+    }
+    assert_eq!(engine.tick(&popup), BotAction::WaitAfter(Box::new(BotAction::DpadUp), 250));
+    let menu = Observation {
+        detects: vec![v2_bot::Detect {
+            c: 4, s: 0.9, x: 0.5, y: 0.5, w: 0.05, h: 0.05,
+        }],
+        ..Observation::default()
+    };
+    let _ = engine.tick(&menu);
+    assert_eq!(engine.last_page_kind(), v2_bot::match_brain::PageKind::MainMenu);
+    assert_eq!(engine.tick(&popup), BotAction::Wait(MULTI_BUTTON_WAIT_MS));
+}
+
+#[test]
 fn multi_button_popup_streak_resets_when_popup_goes_away() {
     let mut brain = PopupBrain::new();
     let o = two_button_obs();

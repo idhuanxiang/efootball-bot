@@ -7,6 +7,7 @@
 //! - 预览、采样和诊断首次读取时生成 PNG，其他读取者复用同一份编码。
 //! - [`StaleTracker`] 是纯逻辑（跨平台可单测）：`LastFrameAt` 超 10s 无新帧即
 //!   判定陈旧（与 C# `ObservationService.StaleFrameMs=10000` 同口径）；
+//!   黑帧另计：连续得到黑帧 12s 时请求切换捕获后端，短暂过场不处理。
 //!   熔断（C# `CaptureHost` 同款）：3 分钟内重建 ≥3 次，或连续 3 次重建失败 → 停机。
 //!
 //! 注意：本模块的公开面只在 Windows 运行时（+ 单测）可达，Linux 构建不走
@@ -18,6 +19,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// 陈旧判定阈值：10s 无新帧（C# `StaleFrameMs`）。
 pub const STALE_AFTER: Duration = Duration::from_secs(10);
+/// 连续取得不可用黑帧的阈值，比短暂过场长；与无帧超时分别处理。
+pub const BLACK_AFTER: Duration = Duration::from_secs(12);
 /// 熔断窗口：3 分钟内重建达到该次数即停机（C# 熔断口径）。
 pub const FUSE_WINDOW: Duration = Duration::from_secs(180);
 /// 熔断：窗口内重建次数上限。
@@ -136,6 +139,7 @@ fn encode_rgb_png(rgb: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
 #[derive(Debug)]
 pub struct StaleTracker {
     last_frame_at: Option<Instant>,
+    black_since: Option<Instant>,
     rebuilds: Vec<Instant>,
     failures: u32,
 }
@@ -154,17 +158,41 @@ impl StaleTracker {
     pub fn new() -> Self {
         Self {
             last_frame_at: None,
+            black_since: None,
             rebuilds: Vec::new(),
             failures: 0,
         }
     }
 
-    /// 收到一帧（成功取帧即记，不论黑白）。
+    /// 开始新一轮捕获（包括切换窗口后）：重置上一轮的黑帧证据。
     pub fn note_frame(&mut self, now: Instant) {
+        self.last_frame_at = Some(now);
+        self.black_since = None;
+    }
+
+    /// 同一帧既更新取帧活性，也更新画面质量；一张正常帧即清除黑帧证据。
+    pub fn note_frame_quality(&mut self, now: Instant, black: bool) {
+        if !black {
+            self.note_frame(now);
+            return;
+        }
+        if self.is_stale(now) {
+            // A long delivery gap is not evidence of continuously black frames.
+            self.black_since = None;
+        }
+        self.black_since.get_or_insert(now);
         self.last_frame_at = Some(now);
     }
 
-/// 是否陈旧：超过 10s 无新帧（从未收到帧时按“刚启动”不判陈旧，
+    /// 仅由实际收到的连续黑帧推进：单张黑帧后断流仍走无帧恢复。
+    #[must_use]
+    pub fn has_persistent_black(&self) -> bool {
+        self.black_since.zip(self.last_frame_at).is_some_and(|(start, last)| {
+            last.saturating_duration_since(start) >= BLACK_AFTER
+        })
+    }
+
+    /// 是否陈旧：超过 10s 无新帧（从未收到帧时按“刚启动”不判陈旧，
     /// 调用方应在首次取帧成功后再开始计时——这里用 `None → false`）。
     #[must_use]
     pub fn is_stale(&self, now: Instant) -> bool {
@@ -180,7 +208,7 @@ impl StaleTracker {
     pub fn note_rebuild(&mut self, ok: bool, now: Instant) -> RebuildOutcome {
         if ok {
             self.failures = 0;
-            self.last_frame_at = Some(now);
+            self.note_frame(now);
             self.rebuilds
                 .retain(|t| now.duration_since(*t) < FUSE_WINDOW);
             self.rebuilds.push(now);
@@ -264,7 +292,7 @@ impl v2_vision::Capturer for TappingCapturer {
             let black = f.mostly_black();
             self.fresh_frame_black = Some(black);
             if let Ok(mut stale) = self.stale.lock() {
-                stale.note_frame(now);
+                stale.note_frame_quality(now, black);
             }
             // 抓帧线程仅缩图。预览、采样或诊断需要时才编码。
             if now.duration_since(self.last_snapshot) >= ENCODE_MIN_INTERVAL {
@@ -348,6 +376,58 @@ mod tests {
     #[test]
     fn encode_rejects_empty_frame() {
         assert!(encode_frame_png(&[], 0, 0, 0, PREVIEW_MAX_WIDTH).is_none());
+    }
+
+    #[test]
+    fn short_black_transition_and_single_black_then_stall_are_not_persistent() {
+        let mut t = StaleTracker::new();
+        let start = Instant::now();
+        t.note_frame_quality(start, true);
+        t.note_frame_quality(start + Duration::from_secs(4), true);
+        t.note_frame_quality(start + Duration::from_secs(8), false);
+        t.note_frame_quality(start + Duration::from_secs(9), true);
+        let stall = start + Duration::from_secs(20);
+        assert!(t.is_stale(stall));
+        assert!(!t.has_persistent_black());
+        // A second black frame after a long gap starts a new interval.
+        t.note_frame_quality(stall, true);
+        assert!(!t.is_stale(stall));
+        assert!(!t.has_persistent_black());
+    }
+
+    #[test]
+    fn black_frames_keep_arriving_but_trigger_bounded_recovery() {
+        let mut t = StaleTracker::new();
+        let start = Instant::now();
+        for attempt in 0..3 {
+            let base = start + Duration::from_secs(20 * attempt);
+            for secs in [0, 4, 8, 11] {
+                let now = base + Duration::from_secs(secs);
+                t.note_frame_quality(now, true);
+                assert!(!t.has_persistent_black());
+                assert!(!t.is_stale(now));
+            }
+            let now = base + BLACK_AFTER;
+            t.note_frame_quality(now, true);
+            assert!(!t.is_stale(now));
+            assert!(t.has_persistent_black());
+            let outcome = t.note_rebuild(true, now);
+            assert!(!t.has_persistent_black(), "await new evidence after rebind");
+            assert_eq!(matches!(outcome, RebuildOutcome::Fuse(_)), attempt == 2);
+        }
+    }
+
+    #[test]
+    fn failed_rebuild_keeps_black_evidence_until_a_usable_frame_arrives() {
+        let mut t = StaleTracker::new();
+        let start = Instant::now();
+        for secs in [0, 4, 8, 12] {
+            t.note_frame_quality(start + Duration::from_secs(secs), true);
+        }
+        assert_eq!(t.note_rebuild(false, start + BLACK_AFTER), RebuildOutcome::Ok);
+        assert!(t.has_persistent_black());
+        t.note_frame_quality(start + Duration::from_secs(13), false);
+        assert!(!t.has_persistent_black());
     }
 
     #[test]

@@ -31,11 +31,11 @@
 //! 先 [`BotAction::Wait`]（2000ms），3 轮后试一次上移+A，
 //! 30 轮后每 5 轮 B 逃生——绝不把 A 落在「取消/关闭」上）。
 //!
-//! 有像素时走 C# `PopupBrain.Focused` 同款：
+//! 有像素时只按当前帧确认的推进焦点：
 //! - 聚焦推进键（白底亮度 ≥120 且比次高亮 ≥40）→ 直接 A；
-//! - 聚焦取消键 → 向推进键挪一格再 A；
+//! - 聚焦取消键 → 向推进键挪一格，下一帧重新核对；
 //! - 浅色弹窗聚焦青蓝（`AccentShare` ≥0.35、其余 <0.175）→ 直接 A；
-//! - 高光读不出 → 直接 A（C# 同款回退）。
+//! - 高光读不出 → 等待，不降级为盲按 A。
 //!
 //! 掉线弹窗版式兜底（`IsDialogPanelOnBlack`）也已接入：
 //! 只有版式证据时连续 [`STRUCTURAL_CONFIRM_ROUNDS`]（2）轮成立才动手
@@ -209,7 +209,7 @@ pub struct PopupBrain {
     multi_streak: u32,
     /// 当前多按钮弹窗是否已试过一次上移+A（每枚弹窗只试一次）。
     multi_tried_up: bool,
-    /// 高光挪格确认连续未关闭弹窗的次数（C# `ConfirmRepositionRounds = 2` 后改直接 A）。
+    /// 高光挪格尝试次数；达到上限后等待，保留 B 逃生节奏。
     reposition_attempts: u32,
 }
 
@@ -220,10 +220,8 @@ enum Pending {
     Replace,
     /// 掉线重连弹窗：按重连标题 + 「重试」是否仍在核对。
     Reconnect,
-    /// 多按钮取消类弹窗：上移后等本轮按 A，按弹窗签名核对。
-    MultiUp,
-    /// 多按钮取消类弹窗：下移后等本轮按 A（高光在上方取消键时）。
-    MultiDown,
+    /// 仅文字路径的既有上移兜底，按弹窗签名核对。
+    TextOnlyMultiUp,
 }
 
 impl PopupBrain {
@@ -236,9 +234,15 @@ impl PopupBrain {
     /// 清掉全部内部状态（换局 / 重新开始挂机时调用，别让上一局的证据串场）。
     pub fn reset(&mut self) {
         self.pending = None;
-        self.multi_sig.clear();
-        self.multi_streak = 0;
-        self.multi_tried_up = false;
+        self.reset_multi();
+    }
+
+    /// A recognized non-dialog screen ends an ordinary popup sequence.
+    pub(crate) fn clear_regular_dialog(&mut self) {
+        if self.pending != Some(Pending::Reconnect) {
+            self.pending = None;
+        }
+        self.reset_multi();
     }
 
     /// 当前多按钮取消类弹窗已连续出现的轮数（测试与日志用）。
@@ -506,9 +510,8 @@ impl PopupBrain {
             .collect::<Vec<_>>()
             .join("|");
 
-        // 上一轮刚挪过格：同一弹窗仍在 → 按 A；画面变了 → 丢弃，重新判定。
-        // 掉线重连的待确认归 decide_reconnect 管，这里只在它已消失时清掉。
-        // 多按钮弹窗的上移待确认按按钮签名核对（签名变了 = 弹窗变了，丢弃）。
+        let has_pixels = obs.probes.has_pixels || buttons.iter().any(|b| b.luma >= 0);
+        // A pixel frame overrides the legacy text-only queue, including unreadable focus.
         if let Some(pending) = self.pending.take() {
             match pending {
                 Pending::Replace if Self::is_replace_dialog(obs) => {
@@ -517,8 +520,8 @@ impl PopupBrain {
                 Pending::Reconnect if Self::is_reconnect_dialog(obs) => {
                     self.pending = Some(Pending::Reconnect);
                 }
-                Pending::MultiUp | Pending::MultiDown
-                    if sig == self.multi_sig && !self.multi_sig.is_empty() =>
+                Pending::TextOnlyMultiUp
+                    if !has_pixels && sig == self.multi_sig && !self.multi_sig.is_empty() =>
                 {
                     return BotAction::Confirm.with_wait(2000);
                 }
@@ -564,6 +567,7 @@ impl PopupBrain {
             self.multi_sig = sig;
             self.multi_streak = 1;
             self.multi_tried_up = false;
+            self.reposition_attempts = 0;
         }
         if self.multi_streak >= CONFIRM_ESCAPE_STREAK
             && (self.multi_streak - CONFIRM_ESCAPE_STREAK).is_multiple_of(5)
@@ -571,47 +575,40 @@ impl PopupBrain {
             // C# `PeriodicBackAction`：B 逃生后等 2400ms。
             return BotAction::Back.with_wait(2400);
         }
-        // G14 高光判据（有像素时）：浅色弹窗青蓝聚焦优先于亮度差（防止纯白未选中键 Luma 255 压过青蓝选中键 131）；
-        // 聚焦推进键 → 直接 A；聚焦取消键 → 向推进键挪一格再 A；高光读不出 → 直接 A（C# `Focused` 回退）。
-        let has_pixels = buttons.iter().any(|b| b.luma >= 0);
-        if has_pixels && has_confirm && has_cancel {
-            if let Some(focused) =
-                Self::accent_focused_button(&buttons).or_else(|| Self::focused_button(&buttons))
-            {
-                if focused.is_confirm {
+        // A real frame must verify the confirm focus. Repositioning never queues A.
+        if has_pixels {
+            self.multi_tried_up = true;
+            if has_confirm && buttons.iter().all(|button| button.luma >= 0) {
+                let focused =
+                    Self::accent_focused_button(&buttons).or_else(|| Self::focused_button(&buttons));
+                if focused.is_some_and(|button| button.is_confirm) {
                     self.reset_multi();
                     return BotAction::Confirm.with_wait(2000);
                 }
-                // 聚焦在取消键上：向推进键挪一格再 A（连续 2 轮无效改直接 A 兜底）。
-                if self.reposition_attempts >= 2 {
-                    return BotAction::Confirm.with_wait(2000);
+                if let (Some(from), Some(target)) = (focused, buttons.iter().find(|b| b.is_confirm)) {
+                    let dx = target.center_x - from.center_x;
+                    let dy = target.center_y - from.center_y;
+                    if self.reposition_attempts < 2 && dx.abs().max(dy.abs()) >= 0.02 {
+                        self.reposition_attempts += 1;
+                        let direction = if dx.abs() > dy.abs() {
+                            if dx > 0.0 { BotAction::DpadRight } else { BotAction::DpadLeft }
+                        } else if dy > 0.0 {
+                            BotAction::DpadDown
+                        } else {
+                            BotAction::DpadUp
+                        };
+                        return direction.with_wait(250);
+                    }
                 }
-                if let Some(target) = buttons.iter().find(|b| b.is_confirm) {
-                    let dir_up = target.center_y < focused.center_y;
-                    self.multi_tried_up = true;
-                    self.reposition_attempts += 1;
-                    self.pending = Some(if dir_up {
-                        Pending::MultiUp
-                    } else {
-                        Pending::MultiDown
-                    });
-                    return if dir_up {
-                        BotAction::DpadUp.with_wait(250)
-                    } else {
-                        BotAction::DpadDown.with_wait(250)
-                    };
-                }
-            } else {
-                // 高光读不出：C# 回退直接 A（不重置 multi_streak，若未关闭则由逃生计时接管）。
-                return BotAction::Confirm.with_wait(2000);
             }
+            return BotAction::Wait(MULTI_BUTTON_WAIT_MS);
         }
         // 多按钮含取消类词：无像素帧认不出焦点，绝不盲快跳。
         // 先等 `MULTI_BUTTON_TRY_UP_AFTER` 轮，再试一次上移+A；无效则继续等，
         // 到 CONFIRM_ESCAPE_STREAK 仍无进展 → 每 5 轮 B 逃生（见上方检查）。
         if !self.multi_tried_up && self.multi_streak > MULTI_BUTTON_TRY_UP_AFTER {
             self.multi_tried_up = true;
-            self.pending = Some(Pending::MultiUp);
+            self.pending = Some(Pending::TextOnlyMultiUp);
             return BotAction::DpadUp.with_wait(250);
         }
         BotAction::Wait(MULTI_BUTTON_WAIT_MS)

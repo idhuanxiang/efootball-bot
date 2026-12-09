@@ -79,8 +79,8 @@ jobs:
       - name: Check Rust workspace
         run: cargo check --manifest-path v2/Cargo.toml --workspace
 
-      - name: Core and bot unit tests
-        run: cargo test --manifest-path v2/Cargo.toml -p v2-core --lib
+      - name: Core and network unit tests
+        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-core -p v2-net --lib
 
       - name: Bot unit and integration tests
         # 损坏模型用例需要更新的 ORT；继续运行同一目标内的弹窗和引擎回归。

@@ -1566,15 +1566,22 @@ fn worker_loop_windows_tick(
             let line = heartbeat_line(&lock(state));
             file_log::write("info", &line);
         }
-        // G09-①：陈旧帧检测——超 10s 无新帧即重建捕获器（5s 节流），
-        // 重建 3 次失败 / 3 分钟内重建 3 次 → 熔断停机。
-        if tick.stale.lock().map(|s| s.is_stale(now)).unwrap_or(false)
+        // 持续收到黑帧不等于捕获正常。短暂过场仍由引擎安全等待；
+        // 超时才走同一套重建节流与熔断，避免一直显示运行中。
+        let (no_frames, persistent_black) = tick
+            .stale
+            .lock()
+            .map(|s| (s.is_stale(now), s.has_persistent_black()))
+            .unwrap_or_default();
+        if (no_frames || persistent_black)
             && tick
                 .last_rebuild_attempt
                 .map(|t| now.duration_since(t) >= Duration::from_secs(5))
                 .unwrap_or(true)
         {
             tick.last_rebuild_attempt = Some(now);
+            // If frame delivery has also stopped, prefer the existing no-frame recovery.
+            let recover_black = persistent_black && !no_frames;
             // W3-B(a)：重建也走真实数据目录的偏好文件（与首选打开同口径），
             // GDI 兜底同样如此——旧版两处都调默认目录版，AppData 兜底后
             // 偏好文件会在两处目录各写一份、互相看不见。
@@ -1595,7 +1602,34 @@ fn worker_loop_windows_tick(
                             "捕获重建：游戏窗口已更换句柄，按新窗口重建捕获器".to_string(),
                         );
                     }
-                    let opened = {
+                    let alternate = if recover_black {
+                        let backend = if tick.backend_wgc { "gdi" } else { "wgc" };
+                        lock(state).push_log(
+                            "warn",
+                            format!("捕获持续黑屏：尝试切换到 {backend} 后端"),
+                        );
+                        // GDI needs a visible window. Return an off-screen game
+                        // window before trying it, and do not park it again this run.
+                        if backend == "gdi" && tick.parker.take().is_some() {
+                            tick.blind_unparked = true;
+                        }
+                        match v2_vision::open_capturer_with_data_dir(backend, hwnd, data_dir.clone())
+                        {
+                            Ok(c) => Some(c),
+                            Err(e) => {
+                                lock(state).push_log(
+                                    "warn",
+                                    format!("切换捕获后端失败：{e}；尝试常规重建"),
+                                );
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let opened = if let Some(c) = alternate {
+                        Ok(c)
+                    } else {
                         let guard = lock(engine);
                         match guard.as_ref() {
                             Some(e) => e.open_capturer_with_data_dir(hwnd, &data_dir),

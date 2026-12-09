@@ -13,7 +13,7 @@ use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -108,7 +108,6 @@ impl MonitorStats {
 struct Shared {
     stats: HashMap<u32, MonitorStats>,
     latest: ConnSnapshot,
-    data_dir: PathBuf,
     /// 抓包驱动的流表（`start_capture` 的回调往里喂包；1Hz 轮次里采样）。
     /// 跨平台：`FlowTable::on_packet` 本身是纯逻辑，Linux 上只是没人喂包。
     flows: FlowTable,
@@ -391,6 +390,8 @@ pub struct NetMonitor {
     shared: Arc<Mutex<Shared>>,
     stop_flag: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    retired_probe: Option<JoinHandle<()>>,
+    matchlog: Option<MatchLogQueue>,
     /// 代次：每次 `start`/`stop` +1；工作线程每轮核对，代次变了就退出。
     /// 防止 `stop` 超时放弃 join 后旧线程与新线程同时写统计/CSV。
     generation: Arc<AtomicU64>,
@@ -404,11 +405,10 @@ impl NetMonitor {
     #[must_use]
     pub fn new(data_dir: PathBuf) -> Self {
         Self {
-            data_dir: data_dir.clone(),
+            data_dir,
             shared: Arc::new(Mutex::new(Shared {
                 stats: HashMap::new(),
                 latest: ConnSnapshot::default(),
-                data_dir,
                 flows: FlowTable::new(),
                 session: None,
                 recent: VecDeque::new(),
@@ -423,6 +423,8 @@ impl NetMonitor {
             })),
             stop_flag: Arc::new(AtomicBool::new(false)),
             handle: None,
+            retired_probe: None,
+            matchlog: None,
             generation: Arc::new(AtomicU64::new(0)),
             #[cfg(windows)]
             capture: None,
@@ -445,34 +447,33 @@ impl NetMonitor {
         if self.handle.is_some() {
             return Ok(());
         }
-        let known_server_ips = targets.iter().filter_map(|target| {
-            target.ip.parse::<std::net::Ipv4Addr>().ok().map(|ip| ip.to_string())
-        }).collect();
+        if self
+            .retired_probe
+            .as_ref()
+            .is_some_and(|h| !h.is_finished())
+        {
+            return Err(NetError::Unavailable(
+                "上次网络监控仍在收尾，请稍后重试。".into(),
+            ));
+        }
+        if let Some(h) = self.retired_probe.take() {
+            let _ = h.join();
+        }
+        let known_server_ips = targets
+            .iter()
+            .filter_map(|target| {
+                target
+                    .ip
+                    .parse::<std::net::Ipv4Addr>()
+                    .ok()
+                    .map(|ip| ip.to_string())
+            })
+            .collect();
         let monitored: Vec<ProbeTarget> = targets.into_iter().filter(|t| t.monitor).collect();
         if monitored.is_empty() {
             return Err(NetError::Unavailable(
                 "没有勾选监控的目标：请先在目标表里勾选需要监控的目标".to_string(),
             ));
-        }
-        {
-            let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            shared.stats.clear();
-            for t in &monitored {
-                shared.stats.insert(t.id, MonitorStats::default());
-            }
-            shared.latest = ConnSnapshot::default();
-            shared.latest.state = "监控中".to_string();
-            // G22：地区查询表（IP → 中文地区）与内存读 ping 配置随监控启动加载；
-            // 流表与进行中会话清零（recent 跨启动保留，与 C# RecentMatches 一致）。
-            shared.regions = monitored
-                .iter()
-                .filter(|t| !t.ip.is_empty())
-                .map(|t| (t.ip.clone(), localize_label(&t.country, &t.region)))
-                .collect();
-            shared.ping_cfg = GamePingConfig::load(&self.data_dir);
-            shared.flows = FlowTable::new();
-            shared.flows.set_known_server_ips(known_server_ips);
-            shared.session = None;
         }
         // N13：CSV 在起线程前打开（打不开直接报错）；表头只在新建文件时写一次。
         let csv_path = self.data_dir.join("network").join("monitor.csv");
@@ -494,6 +495,34 @@ impl NetMonitor {
                 writeln!(f, "{date},time,label,ip,ms").map_err(NetError::Io)?;
             }
             csv_file = Some(f);
+        }
+        if self.matchlog.is_none() {
+            self.matchlog = Some(MatchLogQueue::new(
+                self.data_dir.clone(),
+                Arc::clone(&self.shared),
+            )?);
+        }
+        let matchlog = self.matchlog.as_ref().expect("initialized above").clone();
+        let ping_cfg = GamePingConfig::load(&self.data_dir);
+        {
+            let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            shared.stats.clear();
+            for t in &monitored {
+                shared.stats.insert(t.id, MonitorStats::default());
+            }
+            shared.latest = ConnSnapshot::default();
+            shared.latest.state = "监控中".to_string();
+            // G22：地区查询表（IP → 中文地区）与内存读 ping 配置随监控启动加载；
+            // 流表与进行中会话清零（recent 跨启动保留，与 C# RecentMatches 一致）。
+            shared.regions = monitored
+                .iter()
+                .filter(|t| !t.ip.is_empty())
+                .map(|t| (t.ip.clone(), localize_label(&t.country, &t.region)))
+                .collect();
+            shared.ping_cfg = ping_cfg;
+            shared.flows = FlowTable::new();
+            shared.flows.set_known_server_ips(known_server_ips);
+            shared.session = None;
         }
         self.stop_flag.store(false, Ordering::SeqCst);
         let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -563,46 +592,23 @@ impl NetMonitor {
                 };
                 {
                     let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if generation.load(Ordering::SeqCst) != gen {
+                        break;
+                    }
                     if let Some((ips, gp, rp)) = refreshed_ports {
                         shared.local_ips = ips;
                         shared.game_ports = gp;
                         shared.relay_ports = rp;
                     }
-                    for (id, label, ip, ms) in &results {
-                        let stats = shared.stats.entry(*id).or_default();
-                        stats.record(*ms);
-                        if let Some(f) = csv_file.as_mut() {
-                            // P1-12：行写失败不再 `let _ =` 吞掉——记进粘性记录
-                            //（路径 + 原因），快照 note 对外报出；写成功后清除。
-                            // 磁盘恢复后下一轮即恢复记录，不用重启监控。
-                            let csv_label = if label.contains([',', '"', '\r', '\n']) {
-                                format!("\"{}\"", label.replace('"', "\"\""))
-                            } else {
-                                label.clone()
-                            };
-                            match writeln!(f, "{date},{time},{csv_label},{ip},{ms}") {
-                                Ok(()) => shared.csv_write_error = None,
-                                Err(e) => {
-                                    let msg =
-                                        format!("monitor.csv 写入失败（{csv_path_display}）：{e}");
-                                    // 首次失败才打一行日志（之后每轮只更新粘性记录，不刷屏）。
-                                    if shared.csv_write_error.is_none() {
-                                        eprintln!("[v2-net] {msg}");
-                                    }
-                                    shared.csv_write_error = Some(msg);
-                                }
-                            }
-                        }
+                    for (id, _, _, ms) in &results {
+                        shared.stats.entry(*id).or_default().record(*ms);
                     }
                     shared.latest = aggregate_snapshot(&shared.stats, true);
-                    // G22：流表采样（流量/STUN/模式/游戏内 ping/对局会话）。
                     let now = now_ms();
-                    let elapsed = match last_sample_at {
-                        Some(prev) => now.saturating_sub(prev).max(200),
-                        None => 1000,
-                    };
+                    let elapsed =
+                        last_sample_at.map_or(1000, |prev| now.saturating_sub(prev).max(200));
                     last_sample_at = Some(now);
-                    sample_flows(
+                    let finished = sample_flows(
                         &mut shared,
                         &game_targets,
                         elapsed,
@@ -611,8 +617,32 @@ impl NetMonitor {
                         &ping_status,
                         accel,
                     );
-                    // P1-12：本轮如有写失败，记进快照 note（`net_status` 原样带出）。
-                    refresh_write_error_note(&mut shared);
+                    // Queue while locked so final stop cannot overtake a match just settled
+                    // here. try_send never waits and the writer never holds this lock for I/O.
+                    if let Some(record) = finished {
+                        submit_match(&matchlog, &mut shared, record);
+                    }
+                }
+                if let Some(f) = csv_file.as_mut() {
+                    // Disk stalls must not own the snapshot lock. A timed-out producer
+                    // cannot start a second writer; its retired handle blocks new starts.
+                    let error = write_monitor_rows(f, &date, &time, &results)
+                        .err()
+                        .map(|e| format!("monitor.csv 写入失败（{csv_path_display}）：{e}"));
+                    let was_new = {
+                        let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        if generation.load(Ordering::SeqCst) != gen {
+                            break;
+                        }
+                        let was_new = shared.csv_write_error.is_none();
+                        shared.csv_write_error = error.clone();
+                        was_new
+                    };
+                    if was_new {
+                        if let Some(msg) = error {
+                            eprintln!("[v2-net] {msg}");
+                        }
+                    }
                 }
                 // N13：每轮固定 1Hz——本轮已耗时 `elapsed`，只补剩余的 sleep；
                 // 本轮超过 1 秒时不再补睡（下一轮立刻开始，不再越拖越久）。
@@ -625,12 +655,12 @@ impl NetMonitor {
         Ok(())
     }
 
-    /// 停止监控：置停止位 + 代次 +1（旧线程本轮结束即退），最多等 1.5 秒 join；
-    /// 超时后放弃 join（N1：不再无限等、不再拖住调用方的 net 锁）。
-    /// 停止时结算进行中的对局会话（C# `Stop` → `FinishSession`）并停抓包。
+    /// Stop sampling and capture with bounded waits; never wait indefinitely
+    /// for a filesystem operation, including the last match's persistence.
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
         self.generation.fetch_add(1, Ordering::SeqCst);
+        let had_worker = self.handle.is_some();
         if let Some(h) = self.handle.take() {
             let deadline = Instant::now() + STOP_JOIN_TIMEOUT;
             while !h.is_finished() && Instant::now() < deadline {
@@ -638,17 +668,26 @@ impl NetMonitor {
             }
             if h.is_finished() {
                 let _ = h.join();
+            } else {
+                self.retired_probe = Some(h);
             }
-            // 超时：句柄丢弃，线程靠停止位/代次自行退出。
         }
         self.stop_capture();
-        let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        // 停止即结算：不管空闲够不够 10s（本场已结束，够格才落盘）。
-        finish_session(&mut shared, now_ms());
-        // 停止时结算也可能写 matchlog 失败：同样记进快照 note。
-        refresh_write_error_note(&mut shared);
-        if shared.latest.state == "监控中" {
-            shared.latest.state = "未启动".to_string();
+        {
+            let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(record) = finish_session(&mut shared, now_ms()) {
+                if let Some(queue) = &self.matchlog {
+                    submit_match(queue, &mut shared, record);
+                }
+            }
+            if shared.latest.state == "监控中" {
+                shared.latest.state = "未启动".to_string();
+            }
+        }
+        if had_worker {
+            if let Some(queue) = &self.matchlog {
+                queue.flush_for(Duration::from_millis(150));
+            }
         }
     }
 
@@ -693,11 +732,13 @@ impl NetMonitor {
                 return Ok(());
             }
             let mut cap = crate::capture::PcapCapture::open()?;
+            let (local_ips, game_ports, relay_ports) =
+                (local_ipv4(), game_ports(), accelerator_ports());
             {
                 let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-                st.local_ips = local_ipv4();
-                st.game_ports = game_ports();
-                st.relay_ports = accelerator_ports();
+                st.local_ips = local_ips;
+                st.game_ports = game_ports;
+                st.relay_ports = relay_ports;
                 st.capture_attached = true;
             }
             let shared = Arc::clone(&self.shared);
@@ -738,11 +779,8 @@ impl NetMonitor {
     /// 最新聚合快照（监控中为各目标聚合，未启动时为默认快照）。
     #[must_use]
     pub fn latest_snapshot(&self) -> ConnSnapshot {
-        self.shared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .latest
-            .clone()
+        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        snapshot_with_write_errors(&shared)
     }
 
     /// 某个目标的统计（不存在时返回空统计）。
@@ -777,43 +815,104 @@ fn measure_target(t: &ProbeTarget, dns: &DnsCache) -> (u32, String, String, i32)
     (t.id, t.label.clone(), used_ip, ms)
 }
 
-/// 结算进行中的会话（远端切换 / 空闲超时 / 停止监控时调）：够一场
-/// （≥10s 且 ≥5 个有效样本）才写 matchlog.csv 并进 recent，否则静默丢弃。
-fn finish_session(shared: &mut Shared, now_ms: u64) {
-    let Some(s) = shared.session.take() else {
-        return;
-    };
-    if let Some(summary) = summarize_session(&s, now_ms) {
-        // 写失败记进粘性记录（成功则清除）：对局记录丢了事后无法对账，
-        // 不能静默当作已落盘（P1-12）。
-        let data_dir = shared.data_dir.clone();
-        shared.matchlog_write_error = append_matchlog(&data_dir, &s.started_full, &summary);
-        shared.recent.push_front(summary);
-        while shared.recent.len() > 20 {
-            shared.recent.pop_back();
+struct MatchLogRecord {
+    started_full: String,
+    summary: MatchSummary,
+}
+
+enum MatchLogMessage {
+    Write(MatchLogRecord),
+    Flush(mpsc::Sender<()>),
+}
+
+#[derive(Clone)]
+struct MatchLogQueue(mpsc::SyncSender<MatchLogMessage>);
+
+impl MatchLogQueue {
+    fn new(data_dir: PathBuf, shared: Arc<Mutex<Shared>>) -> Result<Self, NetError> {
+        // Bounded queue means a failed disk cannot grow memory or block monitoring.
+        let (send, receive) = mpsc::sync_channel(32);
+        thread::Builder::new()
+            .name("v2-matchlog".into())
+            .spawn(move || {
+                while let Ok(message) = receive.recv() {
+                    match message {
+                        MatchLogMessage::Write(record) => {
+                            let error =
+                                append_matchlog(&data_dir, &record.started_full, &record.summary);
+                            shared
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .matchlog_write_error = error;
+                        }
+                        MatchLogMessage::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            })
+            .map_err(NetError::Io)?;
+        Ok(Self(send))
+    }
+
+    fn flush_for(&self, budget: Duration) {
+        let (done, receive) = mpsc::channel();
+        if self.0.try_send(MatchLogMessage::Flush(done)).is_ok() {
+            let _ = receive.recv_timeout(budget);
         }
     }
 }
 
-/// 把粘性的 CSV/matchlog 写失败记进快照 note（P1-12：`net_status`
-/// 原样带出该 note，监控不再谎报“监控中”）。
-/// 每轮重建一次（`latest` 每轮由 `aggregate_snapshot` 重建），不叠加；
-/// 无失败时不碰 note。
-fn refresh_write_error_note(shared: &mut Shared) {
-    let mut parts = Vec::new();
-    if let Some(e) = &shared.csv_write_error {
-        parts.push(e.as_str());
+fn submit_match(queue: &MatchLogQueue, shared: &mut Shared, record: MatchLogRecord) {
+    if queue.0.try_send(MatchLogMessage::Write(record)).is_err() {
+        shared.matchlog_write_error =
+            Some("matchlog.csv 写入队列暂不可用；最近对局仍保留在内存中".into());
     }
-    if let Some(e) = &shared.matchlog_write_error {
-        parts.push(e.as_str());
+}
+
+fn write_monitor_rows(
+    f: &mut impl Write,
+    date: &str,
+    time: &str,
+    results: &[(u32, String, String, i32)],
+) -> std::io::Result<()> {
+    for (_, label, ip, ms) in results {
+        let csv_label = if label.contains([',', '"', '\r', '\n']) {
+            format!("\"{}\"", label.replace('"', "\"\""))
+        } else {
+            label.clone()
+        };
+        writeln!(f, "{date},{time},{csv_label},{ip},{ms}")?;
     }
-    if parts.is_empty() {
-        return;
+    Ok(())
+}
+
+/// Settle a match in memory and return its write payload. No IO under the lock.
+fn finish_session(shared: &mut Shared, now_ms: u64) -> Option<MatchLogRecord> {
+    let session = shared.session.take()?;
+    let summary = summarize_session(&session, now_ms)?;
+    shared.recent.push_front(summary.clone());
+    while shared.recent.len() > 20 {
+        shared.recent.pop_back();
     }
-    if !shared.latest.note.is_empty() {
-        shared.latest.note.push('；');
+    Some(MatchLogRecord {
+        started_full: session.started_full,
+        summary,
+    })
+}
+
+fn snapshot_with_write_errors(shared: &Shared) -> ConnSnapshot {
+    let mut latest = shared.latest.clone();
+    for error in [&shared.csv_write_error, &shared.matchlog_write_error]
+        .into_iter()
+        .flatten()
+    {
+        if !latest.note.is_empty() {
+            latest.note.push('；');
+        }
+        latest.note.push_str(error);
     }
-    shared.latest.note.push_str(&parts.join("；"));
+    latest
 }
 
 /// 1Hz 轮次里的流表采样（G22）：流速率/STUN/模式/游戏内 ping/对局会话。
@@ -830,7 +929,8 @@ fn sample_flows(
     ping_ms: i32,
     ping_status: &str,
     accel: bool,
-) {
+) -> Option<MatchLogRecord> {
+    let mut finished = None;
     let now = now_ms();
     let _remote_changed = shared.flows.sample_rates(elapsed_ms, now);
     let regions = shared.regions.clone();
@@ -929,7 +1029,7 @@ fn sample_flows(
             };
             if need_new {
                 // 远端切换：先结算旧场（够格才落盘），再开新场。
-                finish_session(shared, now);
+                finished = finish_session(shared, now);
                 let (date, time) = local_now_strings();
                 let started_full = format!("{date} {time}");
                 let started_hm = time[..5].to_string();
@@ -953,10 +1053,11 @@ fn sample_flows(
                 None => 0,
             };
             if idle >= SESSION_IDLE_MS {
-                finish_session(shared, now);
+                finished = finish_session(shared, now);
             }
         }
     }
+    finished
 }
 fn aggregate_snapshot(stats: &HashMap<u32, MonitorStats>, running: bool) -> ConnSnapshot {
     let mut snap = ConnSnapshot {
@@ -1287,11 +1388,10 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    fn test_shared(dir: &Path) -> Shared {
+    fn test_shared(_dir: &Path) -> Shared {
         Shared {
             stats: HashMap::new(),
             latest: ConnSnapshot::default(),
-            data_dir: dir.to_path_buf(),
             flows: FlowTable::new(),
             session: None,
             recent: VecDeque::new(),
@@ -1312,23 +1412,27 @@ mod tests {
         // 带出路径与原因（`net_status` 原样带出该 note）。
         let dir = temp_data_dir();
         std::fs::write(dir.join("network"), b"not a dir").expect("应能写占位文件");
-        let mut shared = test_shared(&dir);
+        let shared = Arc::new(Mutex::new(test_shared(&dir)));
+        let queue = MatchLogQueue::new(dir.clone(), Arc::clone(&shared)).unwrap();
         let mut s = test_session();
         s.started_ms = s.started_ms.saturating_sub(15_000);
-        shared.session = Some(s);
-        finish_session(&mut shared, now_ms());
-        assert_eq!(shared.recent.len(), 1, "对局小结仍进 recent，只丢落盘");
+        {
+            let mut shared = shared.lock().unwrap();
+            shared.session = Some(s);
+            let record = finish_session(&mut shared, now_ms()).unwrap();
+            assert_eq!(shared.recent.len(), 1, "对局小结仍进 recent，只丢落盘");
+            submit_match(&queue, &mut shared, record);
+        }
+        queue.flush_for(Duration::from_secs(2));
+        let shared = shared.lock().unwrap();
         let err = shared
             .matchlog_write_error
             .as_deref()
             .expect("matchlog 写失败应记进粘性记录");
-        assert!(err.contains("matchlog.csv"), "错误应点名文件，得到 {err}");
-        refresh_write_error_note(&mut shared);
-        assert!(
-            shared.latest.note.contains("matchlog.csv"),
-            "快照 note 应带出写失败，得到 {}",
-            shared.latest.note
-        );
+        assert!(err.contains("matchlog.csv"));
+        assert!(snapshot_with_write_errors(&shared)
+            .note
+            .contains("matchlog.csv"));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1339,17 +1443,17 @@ mod tests {
         let mut shared = test_shared(&dir);
         shared.csv_write_error =
             Some("monitor.csv 写入失败（/tmp/x/network/monitor.csv）：磁盘满".to_string());
-        refresh_write_error_note(&mut shared);
+        let snapshot = snapshot_with_write_errors(&shared);
         assert!(
-            shared.latest.note.contains("monitor.csv 写入失败"),
+            snapshot.note.contains("monitor.csv 写入失败"),
             "快照 note 应带出 CSV 写失败，得到 {}",
-            shared.latest.note
+            snapshot.note
         );
         // 恢复：清除粘性记录、重建快照 note 后不再出现。
         shared.csv_write_error = None;
         shared.latest.note.clear();
-        refresh_write_error_note(&mut shared);
-        assert!(shared.latest.note.is_empty());
+        let snapshot = snapshot_with_write_errors(&shared);
+        assert!(snapshot.note.is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1365,6 +1469,63 @@ mod tests {
             stun_kind: 0,
             _pad: [0; 3],
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stalled_csv_does_not_block_snapshot_or_extend_stop_deadline() {
+        let dir = temp_data_dir();
+        let network = dir.join("network");
+        std::fs::create_dir_all(&network).unwrap();
+        let fifo = network.join("monitor.csv");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        // Open both sides without a reader draining it. The CSV header fits but
+        // the first large row cannot; dropping this handle releases the writer.
+        let pipe = File::options().read(true).write(true).open(&fifo).unwrap();
+        let (done, receive) = mpsc::channel();
+        let worker_dir = dir.clone();
+        let worker = thread::spawn(move || {
+            let mut monitor = NetMonitor::new(worker_dir);
+            monitor
+                .start(
+                    vec![ProbeTarget {
+                        id: 1,
+                        label: "a".repeat(1024 * 1024),
+                        ip: "127.0.0.1".into(),
+                        port: 1,
+                        monitor: true,
+                        ..ProbeTarget::default()
+                    }],
+                    true,
+                )
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while monitor.stats_for(1).fail == 0 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(monitor.stats_for(1).fail, 1);
+            thread::sleep(Duration::from_millis(50));
+            monitor.stop();
+            assert_eq!(monitor.latest_snapshot().state, "未启动");
+            let writer_was_still_blocked = monitor
+                .retired_probe
+                .as_ref()
+                .is_some_and(|worker| !worker.is_finished());
+            let _ = done.send(writer_was_still_blocked);
+        });
+        let completed = receive.recv_timeout(Duration::from_secs(4));
+        drop(pipe);
+        worker.join().unwrap();
+        assert_eq!(
+            completed,
+            Ok(true),
+            "stop must return while the writer is still blocked"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1398,7 +1559,9 @@ mod tests {
             }
             {
                 let mut shared = m.shared.lock().unwrap_or_else(|e| e.into_inner());
-                sample_flows(&mut shared, &[], 1000, 41, 42, "游戏内 42ms", false);
+                assert!(
+                    sample_flows(&mut shared, &[], 1000, 41, 42, "游戏内 42ms", false).is_none()
+                );
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1415,15 +1578,18 @@ mod tests {
         assert_eq!(snap.peers, 1);
         assert!(has_session, "主连接活跃应开会话");
         // 结算：改写会话起始时间使其够 15s，再 finish。
+        let queue = MatchLogQueue::new(dir.clone(), Arc::clone(&m.shared)).unwrap();
         {
             let mut shared = m.shared.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(s) = shared.session.as_mut() {
                 s.started_ms = s.started_ms.saturating_sub(15_000);
             }
-            finish_session(&mut shared, now_ms());
+            let record = finish_session(&mut shared, now_ms()).unwrap();
+            submit_match(&queue, &mut shared, record);
             assert_eq!(shared.recent.len(), 1);
             assert_eq!(shared.recent[0].samples, 5);
         }
+        queue.flush_for(Duration::from_secs(2));
         assert!(dir.join("network").join("matchlog.csv").is_file());
         std::fs::remove_dir_all(&dir).ok();
     }

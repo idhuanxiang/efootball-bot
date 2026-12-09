@@ -1458,6 +1458,11 @@ impl BotEngine {
         // 比赛会话跟踪：开赛/终场/超时判定 + 场次记账（B3），与派发无关。
         // G01：分类走带探针的入口。
         let page = self.match_brain.classify_with_probes(obs, &obs.probes);
+        if !matches!(page, PageKind::Unknown | PageKind::Black | PageKind::HasConfirm)
+            && !obs.probes.dialog_panel_on_black
+        {
+            self.popup.clear_regular_dialog();
+        }
         self.last_page = page;
         if page == PageKind::InMatch && obs.probes.pitch_like && !obs.probes.mostly_light_page {
             self.steady_in_match_streak = self.steady_in_match_streak.saturating_add(1);
@@ -2236,6 +2241,16 @@ impl BotEngine {
         pending && changed && attempted.is_none_or(|at| at.elapsed().as_millis() >= interval.min(220))
     }
 
+    fn enrich_fragment_ocr(base: &Observation, frame: &Frame, words: Vec<Word>) -> Observation {
+        let mut enriched = base.clone();
+        enriched.replace_words(Self::filter_perf_osd(Self::filter_titlebar_words(
+            Self::correct_words(words),
+        )));
+        enriched.probes = compute_screen_probes(frame, &enriched.words);
+        enriched.popup_buttons = PopupBrain::find_buttons_with_frame(&enriched, frame);
+        enriched
+    }
+
     fn evidence_is_stale(&self, frame_key: u64, detect_enabled: bool) -> bool {
         self.last_ocr_frame != Some(frame_key)
             || (detect_enabled && self.last_detect_frame != Some(frame_key))
@@ -2542,11 +2557,7 @@ impl BotEngine {
                 return None;
             }
             let words = vision.reread_fragments(&frame.as_bgra(), &base.words)?;
-            let mut enriched = base.clone();
-            enriched.words = Self::filter_perf_osd(Self::filter_titlebar_words(Self::correct_words(words)));
-            enriched.probes = compute_screen_probes(&frame, &enriched.words);
-            enriched.popup_buttons = PopupBrain::find_buttons_with_frame(&enriched, &frame);
-            Some(enriched)
+            Some(Self::enrich_fragment_ocr(base, &frame, words))
         };
         let action = self.tick_with_fragment_reread(&obs, &mut reread);
         let tick_ms = t_tick.elapsed().as_millis();
@@ -3050,6 +3061,29 @@ mod tests {
         assert_eq!(calls.get(), 0);
         assert_ne!(engine.tick_with_fragment_reread(&unknown, &mut reread), BotAction::Wait(600));
         assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn fragment_reread_reclassifies_from_new_text_not_cloned_caches() {
+        let base = words_obs(&["旧界面", "UNKNOWN AI"]);
+        assert!(base.contains_joined("旧界面"));
+        assert!(base.contains_joined("unknown ai"));
+        let frame = Frame {
+            w: 160,
+            h: 90,
+            stride: 160 * 4,
+            bgra: vec![64; 160 * 90 * 4],
+            dbg: String::new(),
+        };
+        let words = words_obs(&["前往比赛", "比赛记录", "VS AI"]).words;
+
+        let updated = BotEngine::enrich_fragment_ocr(&base, &frame, words);
+
+        assert!(updated.contains_joined("前往比赛"));
+        assert!(updated.contains_joined("vs ai"));
+        assert!(!updated.contains_joined("旧界面"));
+        assert!(!updated.contains_joined("unknown ai"));
+        assert!(base.contains_joined("unknown ai"));
     }
 
     #[test]
