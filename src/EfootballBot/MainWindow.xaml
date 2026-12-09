@@ -813,7 +813,7 @@
             <views:NetworkPage x:Name="NetworkPanel" Grid.Row="2" Visibility="Collapsed" Ev_BtnAddTarget_Click="BtnAddTarget_Click" Ev_TxtAddTarget_KeyDown="TxtAddTarget_KeyDown" Ev_BtnFixFullscreen_Click="BtnFixFullscreen_Click" Ev_BtnInGameMonitor_Click="BtnInGameMonitor_Click" Ev_BtnInGameOverlay_Click="BtnInGameOverlay_Click" Ev_BtnMeasureAll_Click="BtnMeasureAll_Click" Ev_BtnMeasureCancel_Click="BtnMeasureCancel_Click" Ev_BtnNetOvGoGh_Click="BtnNetOvGoGh_Click" Ev_BtnNetOvRefresh_Click="BtnNetOvRefresh_Click" Ev_BtnP2PToggle_Click="BtnP2PToggle_Click" Ev_BtnRemoveTarget_Click="BtnRemoveTarget_Click" Ev_BtnUpdateHosts_Click="BtnUpdateHosts_Click" Ev_BtnUpdateHostsRestore_Click="BtnUpdateHostsRestore_Click" Ev_TxtFilterMs_TextChanged="TxtFilterMs_TextChanged" Ev_TxtServerFilter_TextChanged="TxtServerFilter_TextChanged"/>
 
             <!-- ===== 自动更新面板（独立） ===== -->
-            <views:UpdatePage x:Name="UpdatePanel" Grid.Row="2" Visibility="Collapsed" Ev_BtnApplyUpdate_Click="BtnApplyUpdate_Click" Ev_BtnCheckUpdate_Click="BtnCheckUpdate_Click" Ev_CmbChangelogVersion_SelectionChanged="CmbChangelogVersion_SelectionChanged" Ev_TxtUpdateRepo_MouseLeftButtonUp="TxtUpdateRepo_MouseLeftButtonUp"/>
+            <views:UpdatePage x:Name="UpdatePanel" Grid.Row="2" Visibility="Collapsed" Ev_BtnApplyUpdate_Click="BtnApplyUpdate_Click" Ev_BtnGetV2_Click="BtnGetV2_Click" Ev_BtnCheckUpdate_Click="BtnCheckUpdate_Click" Ev_CmbChangelogVersion_SelectionChanged="CmbChangelogVersion_SelectionChanged" Ev_TxtUpdateRepo_MouseLeftButtonUp="TxtUpdateRepo_MouseLeftButtonUp"/>
 
             <!-- ===== 历史日志查看器（独立页面：Views/LogViewerPage.xaml） ===== -->
             <views:LogViewerPage x:Name="PageLogViewer" Grid.Row="2" Visibility="Collapsed"/>

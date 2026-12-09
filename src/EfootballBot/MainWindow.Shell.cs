@@ -73,7 +73,7 @@ public partial class MainWindow
                 Panels = [Slot(UpdatePanel)],
                 RailButton = BtnUpdate,
                 SubMenus = [Slot(SubMenuUpdate)],
-                OnEnter = () => { ShowSection("UpdatePanel", 0); UpTabAuto.IsChecked = true; },
+                OnEnter = () => { ShowSection("UpdatePanel", 0); UpTabAuto.IsChecked = true; QueueV2UpgradeNotice(); },
             },
 
             new()

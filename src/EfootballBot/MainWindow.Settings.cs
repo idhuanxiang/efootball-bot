@@ -1364,6 +1364,38 @@ public partial class MainWindow
         TxtChangelogHistory.ScrollToHome();
     }
 
+    private bool _v2UpgradeNoticeShown;
+    private static string V2ReleasePage => $"https://github.com/{Updater.DefaultRepository}/releases/latest";
+
+    private void QueueV2UpgradeNotice()
+    {
+        if (_v2UpgradeNoticeShown) return;
+        Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, new Action(() =>
+        {
+            if (_v2UpgradeNoticeShown || !IsLoaded || _currentNav != NavMode.Update || UpTabAuto.IsChecked != true)
+                return;
+            _v2UpgradeNoticeShown = true;
+            if (EfootballBot.Views.AppDialog.Confirm(this, "V2 已发布",
+                "想体验新版？可以前往正式版页面下载 V2。打开下载页不会替换当前 C 版，也不会改动 C 版配置。",
+                okText: "去下载", cancelText: "继续使用 C 版"))
+                _ = OpenV2DownloadAsync();
+        }));
+    }
+
+    private async void BtnGetV2_Click(object sender, RoutedEventArgs e)
+    {
+        _v2UpgradeNoticeShown = true;
+        await OpenV2DownloadAsync();
+    }
+
+    private async Task OpenV2DownloadAsync()
+    {
+        var result = await OpenUrlAsync(V2ReleasePage);
+        if (!result.Ok)
+            EfootballBot.Views.AppDialog.Warn(this, "未能打开 V2 下载页",
+                $"请在浏览器中手动打开：\n{V2ReleasePage}");
+    }
+
     private void TxtUpdateRepo_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
     {
         _ = OpenUrlAsync($"https://github.com/{Updater.DefaultRepository}");
