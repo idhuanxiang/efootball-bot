@@ -202,6 +202,8 @@ const RECONNECT_PENDING_WAIT_MS: u64 = 1200;
 
 const AMBIGUOUS_POPUP_TIMEOUT: Duration = Duration::from_secs(10);
 const AMBIGUOUS_POPUP_RETRIES: u8 = 3;
+const MATCH_POPUP_FAST_RECHECKS: u8 = 2;
+const MATCH_POPUP_CONFIRM_COOLDOWN: Duration = Duration::from_secs(2);
 const AMBIGUOUS_POPUP_NOTE: &str =
     "弹窗疑似有多个按钮，但复读后仍无法确认按钮和焦点。为避免误操作已停止挂机；请手动处理弹窗再重新开始。";
 
@@ -436,6 +438,7 @@ struct AmbiguousPopupRetry {
     since: Instant,
     forced_reads: u8,
     fresh_reads: u8,
+    fast_waits: u8,
 }
 
 pub struct BotEngine {
@@ -444,6 +447,9 @@ pub struct BotEngine {
     collection_needs_main_menu: bool,
     popup: PopupBrain,
     ambiguous_popup_retry: Option<AmbiguousPopupRetry>,
+    replay_popup_fast_waits: u8,
+    watch_next_popup_confirm: bool,
+    popup_confirm_at: Option<Instant>,
     match_brain: MatchBrain,
     reconnect_watch: ReconnectWatch,
     scenarios: Vec<Box<dyn Scenario>>,
@@ -632,6 +638,9 @@ impl BotEngine {
             match_brain,
             popup: PopupBrain::new(),
             ambiguous_popup_retry: None,
+            replay_popup_fast_waits: 0,
+            watch_next_popup_confirm: false,
+            popup_confirm_at: None,
             reconnect_watch: ReconnectWatch::new(),
             scenarios: Vec::new(),
             active: None,
@@ -763,6 +772,8 @@ impl BotEngine {
                 self.scenarios[i].reset();
                 self.popup.reset();
                 self.ambiguous_popup_retry = None;
+                self.popup_confirm_at = None;
+                self.replay_popup_fast_waits = 0;
                 self.match_brain.reset();
                 self.black_streak = 0;
                 self.steady_in_match_streak = 0;
@@ -936,6 +947,9 @@ impl BotEngine {
         self.last_ocr_frame = None;
         self.static_ocr_pixels = None;
         self.pending_ui_refresh = false;
+        self.replay_popup_fast_waits = 0;
+        self.watch_next_popup_confirm = false;
+        self.popup_confirm_at = None;
         self.hub_focus_waited = false;
         self.last_ocr_attempt_at = None;
         self.last_match_wake_cue = None;
@@ -1635,7 +1649,7 @@ impl BotEngine {
             }
             self.popup.clear_regular_dialog();
             self.ambiguous_popup_retry = Some(AmbiguousPopupRetry {
-                since: Instant::now(), forced_reads: 0, fresh_reads: 0,
+                since: Instant::now(), forced_reads: 0, fresh_reads: 0, fast_waits: 0,
             });
         } else if fresh_ocr && PopupBrain::has_verified_choices(obs) {
             self.ambiguous_popup_retry = None;
@@ -1648,13 +1662,62 @@ impl BotEngine {
                 retry.fresh_reads += 1;
             }
         }
-        Some(self.unresolved_popup_wait())
+        let wait = self.unresolved_popup_wait();
+        if wait == BotAction::Wait(MULTI_BUTTON_WAIT_MS) && self.match_popup_fast_context() {
+            if let Some(retry) = &mut self.ambiguous_popup_retry {
+                if retry.fast_waits < MATCH_POPUP_FAST_RECHECKS {
+                    retry.fast_waits += 1;
+                    return Some(BotAction::Wait(VERIFIED_POPUP_RECHECK_MS));
+                }
+            }
+        }
+        Some(wait)
+    }
+
+    fn match_popup_fast_context(&self) -> bool {
+        !self.match_brain.login_recovery()
+            && (self.match_active() || self.match_brain.in_settlement_chain()
+                || self.match_brain.in_match_recently())
+    }
+
+    fn watch_verified_popup_confirm(&mut self, action: BotAction) -> BotAction {
+        if action.is_confirm() && action.wait_ms() == MULTI_BUTTON_WAIT_MS {
+            self.watch_next_popup_confirm = true;
+            return action.with_wait(VERIFIED_POPUP_RECHECK_MS);
+        }
+        action
+    }
+
+    fn wait_after_popup_confirm(
+        &mut self, page: PageKind, obs: &Observation, fresh_ocr: bool,
+    ) -> Option<BotAction> {
+        let pressed = self.popup_confirm_at?;
+        let positive_destination = match page {
+            PageKind::InMatch => obs.probes.pitch_like && crate::match_brain::has_live_match_hud(obs),
+            PageKind::FullTime => crate::match_brain::is_settlement_evidence(obs),
+            _ => false,
+        };
+        if fresh_ocr && !obs.evidence_stale && !obs.mostly_black && positive_destination
+            && !obs.probes.unlabelled_popup_button && obs.popup_buttons.is_empty()
+            && !crate::match_brain::is_replay_cutscene(obs)
+            && !crate::match_brain::is_skip_overlay(obs)
+        {
+            self.popup_confirm_at = None;
+            return None;
+        }
+        let remaining = MATCH_POPUP_CONFIRM_COOLDOWN.saturating_sub(pressed.elapsed());
+        if remaining.is_zero() {
+            self.popup_confirm_at = None;
+            return None; // Preserve the previous two-second fallback and re-decide.
+        }
+        Some(BotAction::Wait(VERIFIED_POPUP_RECHECK_MS.min(remaining.as_millis() as u64 + 1)))
     }
 
     fn tick_with_fragment_reread(
         &mut self, obs: &Observation, fresh_ocr: bool,
         reread: &mut crate::scenario::FragmentReread<'_>,
     ) -> BotAction {
+        self.watch_next_popup_confirm = false;
         if self.stopped {
             // G12：停止时每日统计 end_session 落盘（幂等：无会话时只刷盘）。
             self.end_daily_session();
@@ -1863,13 +1926,30 @@ impl BotEngine {
             ReconnectVerdict::None => {},
         }
 
+        if let Some(wait) = self.wait_after_popup_confirm(page, obs, fresh_ocr) {
+            return wait;
+        }
+
         // 多按钮回放框不能交给场景的排队操作或普通快跳；只认本帧
         // 已验证的按钮焦点。一般弹窗与画面设置仍用原有仲裁顺序。
         if self.match_brain.defer_replay_dialog(page, obs) {
             self.popup.reset();
             self.ambiguous_popup_retry = None;
-            return PopupBrain::decide_verified_replay_dialog(obs);
+            let action = PopupBrain::decide_verified_replay_dialog(obs);
+            if self.match_popup_fast_context() {
+                if action.is_confirm() {
+                    return self.watch_verified_popup_confirm(action);
+                }
+                if action == BotAction::Wait(MULTI_BUTTON_WAIT_MS)
+                    && self.replay_popup_fast_waits < MATCH_POPUP_FAST_RECHECKS
+                {
+                    self.replay_popup_fast_waits += 1;
+                    return BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
+                }
+            }
+            return action;
         }
+        self.replay_popup_fast_waits = 0;
 
         // Preserve explicit teaching takeover before ordinary popup automation.
         let pad = if self.teaching.needs_pad_poll() {
@@ -2970,6 +3050,12 @@ impl BotEngine {
             action
         };
         self.execute(action.clone(), &mut measured);
+        if std::mem::take(&mut self.watch_next_popup_confirm) && action.is_confirm() {
+            if let Some(pressed_at) = measured.pressed_at {
+                self.popup_confirm_at = Some(pressed_at);
+                source.discard_frames_before(pressed_at);
+            }
+        }
         if let (Some(pressed_at), Some(expected)) = (measured.pressed_at, expected) {
             source.discard_frames_before(pressed_at);
             let event = NavigationEvent {
@@ -3135,7 +3221,7 @@ impl BotEngine {
             Some(Self::enrich_fragment_ocr(base, frame, words))
         };
         let action = self.tick_with_fragment_reread(&obs, fresh_ocr, &mut reread);
-        if action == BotAction::Wait(VERIFIED_POPUP_RECHECK_MS) {
+        if action == BotAction::Wait(VERIFIED_POPUP_RECHECK_MS) || self.popup_confirm_at.is_some() {
             // New pixels can trigger an early OCR read without changing the
             // normal sampling interval or polling an unchanged frame faster.
             self.pending_ui_refresh = true;
@@ -3805,7 +3891,10 @@ mod tests {
                 h: 0.05,
             })
             .collect();
-        assert!(matches!(engine.tick(&obs), BotAction::Wait(_)));
+        for _ in 0..MATCH_POPUP_FAST_RECHECKS {
+            assert_eq!(engine.tick(&obs), BotAction::Wait(VERIFIED_POPUP_RECHECK_MS));
+        }
+        assert_eq!(engine.tick(&obs), BotAction::Wait(MULTI_BUTTON_WAIT_MS));
 
         obs.popup_buttons = [(false, 0.4, 240), (true, 0.6, 80)]
             .into_iter()
@@ -3825,7 +3914,57 @@ mod tests {
         assert_eq!(engine.tick(&obs), BotAction::DpadRight.with_wait(250));
         obs.popup_buttons[0].luma = 80;
         obs.popup_buttons[1].luma = 240;
-        assert_eq!(engine.tick(&obs), BotAction::Confirm.with_wait(2000));
+        assert_eq!(engine.tick(&obs), BotAction::Confirm.with_wait(VERIFIED_POPUP_RECHECK_MS));
+        assert!(engine.watch_next_popup_confirm);
+        engine.popup_confirm_at = Some(Instant::now());
+        assert_eq!(engine.tick(&obs), BotAction::Wait(VERIFIED_POPUP_RECHECK_MS));
+        assert!(!engine.watch_next_popup_confirm);
+        let unreadable = empty_obs();
+        assert_eq!(engine.tick(&unreadable), BotAction::Wait(VERIFIED_POPUP_RECHECK_MS));
+        let settlement = words_obs(&["全场结束", "比赛结果", "控球率", "射门"]);
+        assert!(engine.wait_after_popup_confirm(PageKind::FullTime, &settlement, false).is_some());
+        assert!(engine.wait_after_popup_confirm(PageKind::FullTime, &settlement, true).is_none());
+        assert!(engine.popup_confirm_at.is_none());
+    }
+
+    #[test]
+    fn match_popup_fallback_is_bounded_and_never_accelerates_login() {
+        let mut engine = test_engine();
+        let mut obs = words_obs(&["比赛结束"]);
+        obs.probes.unlabelled_popup_button = true;
+        engine.match_brain.observe_page(PageKind::FullTime, &obs);
+        assert_eq!(engine.guard_ambiguous_popup(&obs, true), Some(BotAction::Wait(VERIFIED_POPUP_RECHECK_MS)));
+        assert_eq!(engine.guard_ambiguous_popup(&obs, true), Some(BotAction::Wait(VERIFIED_POPUP_RECHECK_MS)));
+        assert_eq!(engine.guard_ambiguous_popup(&obs, true), Some(BotAction::Wait(MULTI_BUTTON_WAIT_MS)));
+
+        let mut boot = test_engine();
+        boot.match_brain.observe_page(PageKind::BootSplash, &obs);
+        boot.match_brain.observe_page(PageKind::FullTime, &obs);
+        assert_eq!(boot.guard_ambiguous_popup(&obs, true), Some(BotAction::Wait(MULTI_BUTTON_WAIT_MS)));
+    }
+
+    #[test]
+    fn popup_post_press_watch_discards_old_captures_only_after_real_input() {
+        #[derive(Default)]
+        struct Source(Option<Instant>);
+        impl Capturer for Source {
+            fn next_frame(&mut self, _: u32) -> io::Result<Option<Frame>> { Ok(None) }
+            fn backend_name(&self) -> &'static str { "fixture" }
+            fn recycle(&mut self, _: Vec<u8>) {}
+            fn discard_frames_before(&mut self, at: Instant) { self.0 = Some(at); }
+        }
+        let mut engine = test_engine();
+        let mut source = Source::default();
+        let mut pad = RecordingPad::new();
+        let obs = empty_obs();
+        let evidence = FrameEvidence::from_observation(&obs, true, false, false);
+        let confirm = engine.watch_verified_popup_confirm(BotAction::Confirm.with_wait(2000));
+        engine.execute_on_observation(confirm, &obs, evidence, 0, &mut source, &mut pad);
+        assert!(source.0.is_some());
+        assert_eq!(engine.popup_confirm_at, source.0);
+        assert!(engine.wait_after_popup_confirm(PageKind::Unknown, &obs, true).is_some());
+        engine.popup_confirm_at = Some(Instant::now() - MATCH_POPUP_CONFIRM_COOLDOWN);
+        assert!(engine.wait_after_popup_confirm(PageKind::Unknown, &obs, true).is_none());
     }
 
     /// P1-4：场景认领的 LeaguePage 主页帧清掉「须见菜单」门；不含主页词的
