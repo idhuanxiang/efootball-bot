@@ -284,7 +284,7 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
                 : "2px solid var(--border)",
             }}
           >
-            <span className="block text-sm font-semibold">Windows 11（云母）</span>
+            <span className="block text-sm font-semibold">Fluent Mica</span>
             <span
               className="mt-0.5 block text-xs"
               style={{ color: "var(--text-secondary)" }}
