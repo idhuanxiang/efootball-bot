@@ -159,6 +159,8 @@ public sealed class SamplingPipelineTests
             Assert.Equal("unknown", res.Bucket);
 
             writer.RecordTransition("MainMenu", "Key:Enter", res.PageId, isUnknownTarget: true, 1280, 720);
+            // Wait for asynchronous sample writes before checking files on a busy CI runner.
+            writer.Flush(30000);
             writer.WriteNavigationGraph();
 
             Assert.True(File.Exists(res.ImagePath));
