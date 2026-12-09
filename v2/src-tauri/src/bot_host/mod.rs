@@ -63,7 +63,7 @@ use v2_bot::scenarios::{all_scenarios, find_module, MODULES};
 #[cfg(target_os = "windows")]
 use v2_core::config::PadBackendKind;
 use v2_core::config::{config_path, daily_stats_path, data_dir, migrate_daily_stats};
-use v2_core::{AppConfig, CalDate, DailyStatsStore};
+use v2_core::{AppConfig, CalDate, DailyStatsStore, DailyStatsWriter};
 use v2_net::{MatchSummary, NetMonitor, ProbeTarget, TargetKind, TargetStore, STORE_VERSION};
 
 use crate::audio;
@@ -1310,6 +1310,8 @@ pub struct BotHost {
     /// G25：采样状态（手动采样开关/间隔/当日计数 + 可疑帧节流）。
     sampling: SharedSampling,
     diagnostics: std::sync::OnceLock<Arc<diagnostics::DiagnosticWriter>>,
+    // Same writer and latest totals across every stop/start.
+    stats_writer: std::sync::OnceLock<Option<DailyStatsWriter>>,
     config_write: Mutex<()>,
     /// G29：LAN 监控服务（随应用启停；`bot_stop` 不停它）。
     lan: Arc<Mutex<Option<LanServer>>>,
@@ -1487,6 +1489,7 @@ impl BotHost {
             notify: Arc::new(Feed::new()),
             sampling: sampling::new_sampling(),
             diagnostics: std::sync::OnceLock::new(),
+            stats_writer: std::sync::OnceLock::new(),
             config_write: Mutex::new(()),
             lan: Arc::new(Mutex::new(None)),
             data_dir,
@@ -1817,13 +1820,21 @@ impl BotHost {
             return Err(format!("场景 {scenario_id} 已注册但切换失败"));
         }
         engine.reset_session();
-        // G12：每日统计交给引擎（与 `daily_stats()` 同款路径 + 本机时区偏移）；
-        // 停止时由引擎内部 `end_session` 落盘，宿主只保证 setter 被调用。
-        let stats_path = daily_stats_path(&self.data_dir);
-        let stats_store =
-            DailyStatsStore::new(&stats_path).with_utc_offset(local_utc_offset_secs());
+        // G12: restore pending totals across sessions, not a stale disk copy.
+        // No filesystem writes on the engine thread.
         if run.is_none() {
-            engine.set_daily_stats_store(stats_store);
+            let writer = self.stats_writer.get_or_init(|| {
+                match DailyStatsWriter::new(&daily_stats_path(&self.data_dir)) {
+                    Ok(writer) => Some(writer),
+                    Err(err) => {
+                        self.log("warn", &format!("无法启动每日统计写盘线程：{err}"));
+                        None
+                    }
+                }
+            });
+            if let Some(writer) = writer {
+                engine.set_daily_stats_writer(writer.clone(), local_utc_offset_secs());
+            }
         }
         // N17：热键注册。Windows 上调 `GlobalHotkey::register`
         //（WH_KEYBOARD_LL + 消息泵线程）；实例留在 `state.hotkey` 里随
@@ -2120,6 +2131,13 @@ impl BotHost {
         lock(&self.preview).as_ref().is_none_or(|entry| entry.handle.is_finished())
     }
 
+    /// Check after the gameplay worker has exited, while the update quiesce
+    /// guard prevents new sessions. Never wait under a host lock.
+    pub(crate) fn stats_write_pending(&self) -> bool {
+        self.stats_writer.get().and_then(Option::as_ref)
+            .is_some_and(|writer| !writer.wait_until_saved(Duration::ZERO))
+    }
+
     /// 关闭应用前的完整收尾（主窗口关闭时由 `main.rs` 调用）。
     ///
     /// 之前点关闭后进程还留在任务管理器里：只要还有别的窗口（独立预览 /
@@ -2131,6 +2149,11 @@ impl BotHost {
         // 工作循环：置停止位并等它收尾（停靠还原在 worker 退出路径里做，
         // 单次最长等 5s，超时只记日志不卡死）。
         let _ = self.stop();
+        if let Some(Some(writer)) = self.stats_writer.get() {
+            if !writer.wait_until_saved(Duration::from_millis(300)) {
+                self.log("warn", "关闭前等待每日统计写盘超时");
+            }
+        }
         // 独立预览线程自己持着捕获器，不停会一直抓帧。
         let _ = self.stop_standalone_preview();
         // LAN 监控服务 + 网络监控线程。
@@ -2211,9 +2234,11 @@ impl BotHost {
     #[must_use]
     pub fn daily_stats(&self, n_days: usize, mode: &str) -> DailyStatsDto {
         let n_days = n_days.clamp(1, 60);
-        let path = daily_stats_path(&self.data_dir);
         let offset = local_utc_offset_secs();
-        let store = DailyStatsStore::new(&path).with_utc_offset(offset);
+        let store = match self.stats_writer.get() {
+            Some(Some(writer)) => DailyStatsStore::from_writer(writer.clone()),
+            _ => DailyStatsStore::new(&daily_stats_path(&self.data_dir)),
+        }.with_utc_offset(offset);
         let today = CalDate::from_system_time(SystemTime::now(), offset);
         let recent = store.get_recent_filtered(today, n_days, mode);
         let mut week_total_matches = 0;

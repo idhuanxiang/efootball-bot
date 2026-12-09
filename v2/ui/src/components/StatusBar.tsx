@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { friendlyInvokeError, openUrl } from "../api";
 import { refreshReadiness, useReadiness } from "../readiness";
+import { READINESS_TIMEOUT_MESSAGE } from "../readinessPolling";
 import { useToast } from "./toast";
 import { FEEDBACK_GROUP_URL } from "../feedback";
 
@@ -27,6 +28,7 @@ export function StatusBar({
   const { pushToast } = useToast();
   const { ready, error, refreshing } = useReadiness();
   const [appVer, setAppVer] = useState("2.0.0");
+  const timedOut = error === READINESS_TIMEOUT_MESSAGE;
 
   useEffect(() => {
     void getVersion()
@@ -99,7 +101,7 @@ export function StatusBar({
         title="点击重新检测环境"
         className="-ml-2 flex min-w-0 items-center whitespace-nowrap rounded-lg px-2 py-0.5 outline-none transition-colors hover:bg-white/8"
       >
-        {error ? (
+        {error && !(ready && timedOut) ? (
           <span style={{ color: "var(--danger)" }}>
             环境检测失败：{error}
           </span>
@@ -121,7 +123,11 @@ export function StatusBar({
                 <span style={{ color: d.textColor }}>{d.label}</span>
               </span>
             ))}
-            {refreshing ? <span className="ml-2">检测中…</span> : null}
+            {refreshing ? <span className="ml-2">检测中…</span> : timedOut ? (
+              <span className="ml-2" style={{ color: "var(--warn)" }} title={READINESS_TIMEOUT_MESSAGE}>
+                检测超时
+              </span>
+            ) : null}
           </>
         ) : (
           <span>环境检测中…</span>

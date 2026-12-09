@@ -250,10 +250,23 @@ fn worker_loop_degraded(deps: LoopDeps, reason: String) {
         }
         thread::sleep(TICK_INTERVAL);
     };
-    if let Some(engine) = lock(&engine).as_mut() {
-        engine.end_daily_session();
-    }
+    wait_for_daily_stats(end_daily_stats(&engine), &state);
     finish_worker(&state, &stop, stop_reason);
+}
+
+fn end_daily_stats(engine: &Mutex<Option<BotEngine>>) -> Option<DailyStatsWriter> {
+    lock(engine).as_mut().and_then(|engine| {
+        engine.end_daily_session();
+        engine.daily_stats_writer()
+    })
+}
+
+fn wait_for_daily_stats(writer: Option<DailyStatsWriter>, state: &Arc<Mutex<HostState>>) -> bool {
+    let saved = writer.is_none_or(|writer| writer.wait_until_saved(Duration::from_millis(300)));
+    if !saved {
+        lock(state).push_log("warn", "每日统计仍在后台写盘，挂机已结束");
+    }
+    saved
 }
 
 /// Windows 真机循环的每拍状态（G09/G11/G24/G25/G30 共用的可变状态）。
@@ -895,7 +908,7 @@ fn worker_loop_windows(deps: LoopDeps) {
     //（代理：拉 PANIC 总闸 + 发布一次中性状态；ViGEm：发一次中性状态），
     // 不让手柄停在半按状态。
     // N3：每拍包 `catch_unwind`，panic 后记日志并退出循环（不再静默死亡）。
-    let engine_stopped = worker_loop_windows_tick(
+    let (engine_stopped, stats_writer) = worker_loop_windows_tick(
         &engine,
         &state,
         &stop,
@@ -924,6 +937,8 @@ fn worker_loop_windows(deps: LoopDeps) {
         };
         virtual_display::try_disable(&mut log);
     }
+    // Release input and restore the parked window before bounded disk drain.
+    let stats_saved = wait_for_daily_stats(stats_writer, &state);
     // G35：AutoCloseWhenDone——引擎自停（非用户点停止）且配置开启时，
     // 停靠已还原（Parker::drop），通知已推，退出应用。
     if engine_stopped && !stop.load(Ordering::Relaxed) {
@@ -932,6 +947,10 @@ fn worker_loop_windows(deps: LoopDeps) {
             .map(|e| e.config().auto_close_when_done)
             .unwrap_or(false);
         if auto_close {
+            if !stats_saved {
+                lock(&state).push_log("warn", "每日统计还在写盘，已跳过本次自动关闭");
+                return;
+            }
             lock(&state).push_log("info", "打完场次，自动关闭应用（AutoCloseWhenDone）");
             std::process::exit(0);
         }
@@ -1476,7 +1495,7 @@ fn worker_loop_windows_tick(
     // `WorkerPad::proxy_seen`（`PadSink` trait 里没有这个方法，pad.rs 不在本组可改范围）。
     // 传给引擎 `run_step` 时仍按 `&mut dyn PadSink` 走（自动强转）。
     pad: &mut WorkerPad,
-) -> bool {
+) -> (bool, Option<DailyStatsWriter>) {
     let mut engine_stopped = false;
     let mut last_step_errored = false;
     // G31 心跳：每 30 分钟写一行（只写文件，不进内存环），定位死亡时间。
@@ -1905,11 +1924,9 @@ fn worker_loop_windows_tick(
             }
         }
     };
-    if let Some(engine) = lock(engine).as_mut() {
-        engine.end_daily_session();
-    }
+    let stats_writer = end_daily_stats(engine);
     finish_worker(state, stop, reason);
-    engine_stopped
+    (engine_stopped, stats_writer)
 }
 
 // ---------------------------------------------------------------------------

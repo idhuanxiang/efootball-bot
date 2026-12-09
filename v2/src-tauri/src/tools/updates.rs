@@ -899,6 +899,9 @@ fn apply_update_inner(host: &BotHost, app: &AppHandle) -> Result<String, String>
     if !host.quiesced_for_update() {
         return Err("旧版挂机或预览线程尚未退出，本次未替换程序".into());
     }
+    if host.stats_write_pending() {
+        return Err("每日统计仍在写盘，本次未替换程序，请稍后重试".into());
+    }
     let window = app.get_webview_window("main");
     if let Some(window) = &window {
         if let Err(err) = window.hide() {

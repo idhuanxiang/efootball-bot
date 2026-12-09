@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use crate::DailyStatsWriter;
 
 /// 只保留最近这么多天，对应 `DailyStatsStore.KeepDays = 60`。
 pub const KEEP_DAYS: i64 = 60;
@@ -176,7 +177,7 @@ impl CalDate {
 ///
 /// 纯逻辑、可单测：时间由调用方传入。
 pub struct DailyStatsStore {
-    path: PathBuf,
+    persistence: Persistence,
     data: DailyStatsData,
     dirty: bool,
     last_flush: Option<SystemTime>,
@@ -190,13 +191,41 @@ pub struct DailyStatsStore {
     utc_offset_secs: i64,
 }
 
+enum Persistence {
+    Disk(PathBuf),
+    Background(DailyStatsWriter),
+}
+
 impl DailyStatsStore {
     /// 打开（或新建）指定路径的统计文件。文件不存在或损坏都从零开始，不抛错。
     #[must_use]
     pub fn new(path: &Path) -> Self {
-        let mut store = Self {
-            path: path.to_path_buf(),
-            data: DailyStatsData::default(),
+        let data = fs::read(path).ok().and_then(|bytes| {
+            DailyStatsData::from_json(&crate::decode_json_bytes(&bytes)).ok()
+        }).unwrap_or_default();
+        Self::from_data(Persistence::Disk(path.to_path_buf()), data)
+    }
+
+    /// Resume totals from the writer's latest accepted snapshot, including a
+    /// previous session's final snapshot that may still be waiting for disk.
+    #[must_use]
+    pub fn from_writer(writer: DailyStatsWriter) -> Self {
+        let data = (*writer.snapshot()).clone();
+        Self::from_data(Persistence::Background(writer), data)
+    }
+
+    #[must_use]
+    pub fn background_writer(&self) -> Option<DailyStatsWriter> {
+        match &self.persistence {
+            Persistence::Disk(_) => None,
+            Persistence::Background(writer) => Some(writer.clone()),
+        }
+    }
+
+    fn from_data(persistence: Persistence, data: DailyStatsData) -> Self {
+        Self {
+            persistence,
+            data,
             dirty: false,
             last_flush: None,
             session_start: None,
@@ -205,9 +234,7 @@ impl DailyStatsStore {
             base_maxed: 0,
             last_observe: None,
             utc_offset_secs: 0,
-        };
-        store.load();
-        store
+        }
     }
 
     /// 设置本地时区偏移（秒，如东八区 28800），用于日期键的换算。
@@ -238,23 +265,6 @@ impl DailyStatsStore {
 
     fn date_of(&self, now: SystemTime) -> CalDate {
         CalDate::from_system_time(now, self.utc_offset_secs)
-    }
-
-    fn load(&mut self) {
-        match fs::read(&self.path) {
-            Ok(bytes) => {
-                // UTF-8 / UTF-16 BOM 先处理（见 decode_json_bytes），否则带 BOM 的
-                // 文件解析失败、全部历史静默丢失。
-                let text = crate::decode_json_bytes(&bytes);
-                if let Ok(d) = DailyStatsData::from_json(&text) {
-                    self.data = d;
-                }
-                // 损坏：从零开始，不抛（C# catch-all）。
-            }
-            Err(_) => {
-                // 不存在：从零开始。
-            }
-        }
     }
 
     /// 取某一天的统计（没有则返回全零的 `DayStat`），对应 C# `GetDay`。
@@ -387,31 +397,35 @@ impl DailyStatsStore {
         }
         let cutoff = self.date_of(now).add_days(-KEEP_DAYS).key();
         self.data.days.retain(|k, _| k.as_str() >= cutoff.as_str());
-        let text = match self.data.to_json() {
-            Ok(t) => t,
-            Err(_) => return,
-        };
-        // 临时文件名必须进程唯一（pid+纳秒+计数器，与 config 的 tmp_path_for 同款）：
-        // 固定 `{path}.tmp` 会在双进程同刷时互相撕裂。
-        let tmp = crate::config::tmp_path_for(&self.path);
-        let ok = (|| {
-            if let Some(parent) = self.path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)?;
-                }
+        let ok = match &self.persistence {
+            Persistence::Disk(path) => write_snapshot(path, &self.data).is_ok(),
+            Persistence::Background(writer) => {
+                writer.offer(self.data.clone());
+                true
             }
-            fs::write(&tmp, text.as_bytes())?;
-            fs::rename(&tmp, &self.path)?;
-            Ok::<(), std::io::Error>(())
-        })();
-        // 失败时删残留临时文件，不留垃圾。
-        let _ = fs::remove_file(&tmp);
-        if ok.is_ok() {
+        };
+        if ok {
             self.dirty = false;
             self.last_flush = Some(now);
         }
         // 写盘失败：保持 dirty，下次继续尝试（C# catch-all 同款）。
     }
+}
+
+pub(crate) fn write_snapshot(path: &Path, data: &DailyStatsData) -> std::io::Result<()> {
+    let text = data.to_json().map_err(std::io::Error::other)?;
+    let tmp = crate::config::tmp_path_for(path);
+    let result = (|| {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&tmp, text.as_bytes())?;
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 #[cfg(test)]

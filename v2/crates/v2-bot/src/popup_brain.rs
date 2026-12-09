@@ -336,6 +336,17 @@ impl PopupBrain {
         obs.popup_buttons = buttons;
     }
 
+    /// Exit a missing-label guard only with both roles and a current pixel focus.
+    pub(crate) fn has_verified_choices(obs: &Observation) -> bool {
+        let buttons = &obs.popup_buttons;
+        buttons.iter().any(|b| b.is_confirm)
+            && buttons.iter().any(|b| !b.is_confirm)
+            && buttons.iter().all(|b| b.luma >= 0)
+            && Self::accent_focused_button(buttons)
+                .or_else(|| Self::focused_button(buttons))
+                .is_some()
+    }
+
     /// 高光聚焦的那枚按钮（C# `PopupBrain.Focused`）：
     /// 亮度最高的那枚 ≥ [`FOCUSED_BUTTON_LUMA`]（120）且比次高亮
     /// 高 ≥ [`FOCUSED_GAP`]（40）；否则 `None`（高光读不出）。
