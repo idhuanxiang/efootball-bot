@@ -1,3 +1,5 @@
+import { botRailStats } from "../botRailStats";
+import type { RailStat } from "../botRailStats";
 import { createUnreadLogTracker } from "../unreadLogs";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -110,11 +112,6 @@ function formatElapsedMs(ms: number): string {
   return `${h}:${m}:${ss}`;
 }
 
-/** C3：后端目前恒填 0 的字段按未知显示为 —，不要显示成真实 0。 */
-function unknownNum(v: number | undefined): string {
-  return typeof v === "number" && v > 0 ? String(v) : "—";
-}
-
 const START_CONFIRMED_KEY = "efootball-bot.start-confirmed";
 const RAIL_WIDTH_KEY = "efootball-bot.rail-width";
 
@@ -205,20 +202,22 @@ interface CollapsedLogRow {
 const BotStatsGrid = memo(function BotStatsGrid({
   cells,
 }: {
-  cells: { label: string; value: React.ReactNode }[];
+  cells: readonly RailStat[];
 }) {
+  if (cells.length === 0) return null;
   return (
-    <div className={cells.length === 1 ? "grid" : "grid grid-cols-2 gap-1.5"}>
+    <div className="grid grid-cols-2 gap-1.5" aria-label="本次挂机统计">
       {cells.map((c) => (
         <div
           key={c.label}
           className="surface-stat flex h-9 min-w-0 items-center justify-between gap-2 rounded-lg px-2.5"
+          style={{ gridColumn: c.slot % 2 + 1, gridRow: Math.floor(c.slot / 2) + 1 }}
         >
-          <span className="text-mut min-w-0 truncate text-[11.5px]">
+          <span className="text-mut min-w-0 truncate text-[11.5px]" title={c.label}>
             {c.label}
           </span>
           <span className="shrink-0 text-[14px] font-semibold tabular-nums">
-            {c.value}
+            {c.startedAt ? <SessionElapsed startedAt={c.startedAt} /> : c.value}
           </span>
         </div>
       ))}
@@ -1138,38 +1137,17 @@ export default function BotPage({
     </div>
   );
 
-  // H6：统计按当前模块分档（原版右栏统计 2×2）：
-  // 联赛/种马 = 完成场次/关键比赛/球员满级/运行时长；
-  // 周活动 = 完成场次/运行时长；
-  // 天梯 = 完成场次/运行时长/当前组别/实力评分（组别/评分读不到时整格隐藏）。
-  // 未开始过（未运行且 0 场）整块不显示；“已跳过”不常驻。
+  // Both rail views use the same active-session slots.
+  const statCells = botRailStats(status);
   const statsBlock = (() => {
     if (!status) return <Muted>{error ?? statusError ?? "读取中…"}</Muted>;
-    const started =
-      status.running || status.paused || status.matches_done > 0;
-    if (!started) return <Muted>{statusError ?? "尚未开始挂机，统计会在开始后出现。"}</Muted>;
-    const elapsed =
-      status.running && status.started_at_ms
-        ? <SessionElapsed startedAt={status.started_at_ms} />
-        : "—";
-    const cells: { label: string; value: React.ReactNode }[] = [
-      { label: "完成场次", value: String(status.matches_done) },
-    ];
-    if (selected === "intl" || selected === "stud") {
-      cells.push({ label: "关键比赛", value: String(status.key_matches) });
-      cells.push({ label: "球员满级", value: unknownNum(status.maxed_count) });
-    }
-    cells.push({ label: "运行时长", value: elapsed });
-    if (selected === "intlladder") {
-      if (status.division && status.division > 0)
-        cells.push({ label: "当前组别", value: String(status.division) });
-      if (status.rating && status.rating > 0)
-        cells.push({ label: "实力评分", value: String(status.rating) });
+    if (statCells.length === 0 && !status.stop_reason && !status.last_error && status.matches_done === 0) {
+      return <Muted>{statusError ?? "尚未开始挂机，统计会在开始后出现。"}</Muted>;
     }
     return (
       <div>
         {/* 2×2 统计格：对齐 C# RightStatsBox（紧凑单行，独立 memo 隔离高频刷新） */}
-        <BotStatsGrid cells={cells} />
+        <BotStatsGrid cells={statCells} />
         {railTab === "stats" ? (
           <>
             <p className="mt-2.5 text-xs" style={{ color: "var(--text-secondary)" }}>
@@ -1526,7 +1504,7 @@ export default function BotPage({
               {(railTab === "overview" || railTab === "preview") && previewBlock}
               {railTab === "overview" && (
                 <>
-                  <BotStatsGrid cells={[{ label: "完成场次", value: status ? String(status.matches_done) : "—" }]} />
+                  <BotStatsGrid cells={statCells} />
                   <section className="bot-issue">
                     <h3 className="text-sm font-semibold">最近异常</h3>
                     <p
