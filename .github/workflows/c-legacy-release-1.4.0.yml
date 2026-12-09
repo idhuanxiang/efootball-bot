@@ -13,11 +13,11 @@ permissions:
   contents: read
 
 env:
-  RELEASE_SHA: '9c564986fe5857bc1796acd8cde731972fff2216'
+  RELEASE_SHA: '3436cad392056dacf48c5ac240d53ee245cf87ef'
 
 jobs:
   build:
-    if: ${{ github.repository == 'idhuanxiang/efootball-bot' && github.ref == 'refs/heads/c-legacy' && github.event.before == '9c564986fe5857bc1796acd8cde731972fff2216' && github.run_attempt == '1' }}
+    if: ${{ github.repository == 'idhuanxiang/efootball-bot' && github.ref == 'refs/heads/c-legacy' && github.event.before == '17ac2d6490975839a0c3720edafc41b69844b8c9' && github.run_attempt == '1' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -82,7 +82,7 @@ jobs:
           retention-days: 30
   publish:
     needs: build
-    if: ${{ always() && !cancelled() && github.repository == 'idhuanxiang/efootball-bot' && github.ref == 'refs/heads/c-legacy' && github.event.before == '9c564986fe5857bc1796acd8cde731972fff2216' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    if: ${{ always() && !cancelled() && github.repository == 'idhuanxiang/efootball-bot' && github.ref == 'refs/heads/c-legacy' && github.event.before == '17ac2d6490975839a0c3720edafc41b69844b8c9' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -133,13 +133,13 @@ jobs:
             gh release create "$tag" --verify-tag --draft --latest=false --title 'C 版 1.4.0' --notes-file release-notes.md
           fi
           for p in EfootballBot.exe efootball-bot-win-x64.zip patch-1.3.9-to-1.4.0.bin; do
-            gh release view "$tag" --json isDraft,assets > release.json
+            gh api "$repo/releases/tags/$tag" > release.json
             asset="$(jq -c --arg p "$p" '.assets[] | select(.name == $p)' release.json)"
             if [[ -z "$asset" ]]; then
-              [[ "$(jq -r .isDraft release.json)" == true ]]
+              [[ "$(jq -r .draft release.json)" == true ]]
               gh release upload "$tag" "assets/$p"
             fi
-            gh release view "$tag" --json assets > release.json
+            gh api "$repo/releases/tags/$tag" > release.json
             jq -e --arg p "$p" --slurpfile m manifest.json '.assets[] | select(.name == $p) | .size == $m[0].assets[$p].size and .digest == ("sha256:" + $m[0].assets[$p].sha256)' release.json >/dev/null
           done
           upload_verified() {
@@ -158,8 +158,8 @@ jobs:
           }
           upload_verified assets/EfootballBot.exe EfootballBot-1.4.0.exe
           upload_verified assets/patch-1.3.9-to-1.4.0.bin patches/patch-1.3.9-to-1.4.0.bin
-          gh release view "$tag" --json isDraft > release.json
-          if [[ "$(jq -r .isDraft release.json)" == true ]]; then
+          gh api "$repo/releases/tags/$tag" > release.json
+          if [[ "$(jq -r .draft release.json)" == true ]]; then
             gh release edit "$tag" --draft=false --latest=false
           fi
           gh api "$repo/releases/tags/$tag" | jq -e '.draft == false and .prerelease == false' >/dev/null
