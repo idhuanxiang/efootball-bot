@@ -12,7 +12,7 @@
 //!   `lan_stop` 可手动停）；端口占用返回明确错误。
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
@@ -49,14 +49,15 @@ impl LanServer {
     /// Reserve the new address without serving requests until the configuration
     /// is durable. Dropping an uncommitted listener releases its socket.
     pub(crate) fn prepare(ctrl: LanControl, port: u16, token: String) -> Result<Self, String> {
-        let bind_addr = if token.trim().is_empty() {
-            format!("127.0.0.1:{port}")
-        } else {
-            format!("0.0.0.0:{port}")
-        };
-        let listener = TcpListener::bind(&bind_addr).map_err(|e| {
+        let ip = if token.trim().is_empty() { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED };
+        let bind_addr = SocketAddrV4::new(ip, port);
+        let listener = bind_listener(bind_addr).map_err(|e| {
             if e.kind() == std::io::ErrorKind::AddrInUse {
                 format!("LAN 监控端口 {port} 已被占用（换个端口或关掉占用的程序）")
+            } else if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied {
+                // Windows can return WSAEACCES for a conflicting exclusive
+                // bind as well as for a reserved or restricted port.
+                format!("LAN 监控端口 {port} 无法独占（可能已被占用、保留或受限）：{e}")
             } else {
                 format!("LAN 监控启动失败（{bind_addr}）：{e}")
             }
@@ -132,6 +133,74 @@ impl Drop for LanServer {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+#[cfg(not(windows))]
+fn bind_listener(address: SocketAddrV4) -> std::io::Result<TcpListener> {
+    TcpListener::bind(address)
+}
+
+#[cfg(windows)]
+fn bind_listener(address: SocketAddrV4) -> std::io::Result<TcpListener> {
+    use std::io;
+    use std::os::windows::io::FromRawSocket;
+    use std::sync::OnceLock;
+    use windows::Win32::Networking::WinSock::{
+        bind, listen, setsockopt, AF_INET, IN_ADDR, IN_ADDR_0, IPPROTO_TCP, SOCKADDR,
+        SOCKADDR_IN, SOCKET_ERROR, SOCK_STREAM, SOL_SOCKET, SOMAXCONN, SO_EXCLUSIVEADDRUSE,
+        WSADATA, WSAGetLastError, WSASocketW, WSAStartup, WSA_FLAG_NO_HANDLE_INHERIT,
+        WSA_FLAG_OVERLAPPED,
+    };
+
+    // Keep a Winsock reference for the process lifetime, independent of when
+    // Rust's own network API initializes it.
+    static STARTUP: OnceLock<i32> = OnceLock::new();
+    let result = *STARTUP.get_or_init(|| {
+        let mut data = WSADATA::default();
+        // SAFETY: data is valid, writable storage for the Winsock 2.2 result.
+        unsafe { WSAStartup(0x0202, &mut data) }
+    });
+    if result != 0 {
+        return Err(io::Error::from_raw_os_error(result));
+    }
+    let last_error = || {
+        // SAFETY: WSAGetLastError retrieves this thread's last Winsock error.
+        io::Error::from_raw_os_error(unsafe { WSAGetLastError() }.0)
+    };
+    // SAFETY: IPv4 TCP with no protocol-info pointer and valid creation flags.
+    let socket = unsafe {
+        WSASocketW(
+            i32::from(AF_INET.0),
+            SOCK_STREAM.0,
+            IPPROTO_TCP.0,
+            None,
+            0,
+            WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
+        )
+    }
+    .map_err(|_| last_error())?;
+    // SAFETY: the fresh socket's ownership transfers once to the listener;
+    // it will close on all following errors.
+    let listener = unsafe { TcpListener::from_raw_socket(socket.0 as _) };
+    let raw_address = SOCKADDR_IN {
+        sin_family: AF_INET,
+        sin_port: address.port().to_be(),
+        sin_addr: IN_ADDR { S_un: IN_ADDR_0 { S_addr: u32::from_ne_bytes(address.ip().octets()) } },
+        sin_zero: [0; 8],
+    };
+    // SAFETY: live socket, four-byte Winsock BOOL, and initialized IPv4 address
+    // whose size and alignment match the concrete address passed to bind.
+    unsafe {
+        if setsockopt(socket, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, Some(&1i32.to_ne_bytes()))
+            == SOCKET_ERROR
+            || bind(socket, (&raw_address as *const SOCKADDR_IN).cast::<SOCKADDR>(),
+                    std::mem::size_of::<SOCKADDR_IN>() as i32) == SOCKET_ERROR
+            || listen(socket, SOMAXCONN as i32) == SOCKET_ERROR
+        {
+            return Err(last_error());
+        }
+    }
+    Ok(listener)
 }
 
 fn server_url(port: u16, ip_host: Option<std::net::IpAddr>, token: &str) -> String {
@@ -528,6 +597,17 @@ mod tests {
             .unwrap_or(0);
         let body = out.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
         (code, body)
+    }
+
+    #[test]
+    fn exclusive_wildcard_rejects_an_occupied_specific_port() {
+        let specific = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = specific.local_addr().unwrap().port();
+        assert!(bind_listener(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port)).is_err());
+        drop(specific);
+        let wildcard = bind_listener(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port)).unwrap();
+        assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err());
+        drop(wildcard);
     }
 
     #[test]

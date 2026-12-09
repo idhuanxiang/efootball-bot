@@ -62,6 +62,7 @@ window-vibrancy = "0.5"
 # R1-② 追加：Win32_Graphics_Gdi（ClientToScreen，覆盖层按游戏客户区定位）。
 windows = { version = "0.62", features = [
   "Win32_Foundation",
+  "Win32_Networking_WinSock",
   "Win32_UI_WindowsAndMessaging",
   # 提权重启（relaunch_elevated）：ShellExecuteExW 的 runas verb。
   "Win32_UI_Shell",
