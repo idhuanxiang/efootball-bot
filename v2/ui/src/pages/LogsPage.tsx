@@ -1,3 +1,4 @@
+import { createUnreadLogTracker } from "../unreadLogs";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { friendlyInvokeError, getLogs, isTauri } from "../api";
 import type { BotEvent, LogEntry } from "../api";
@@ -82,7 +83,7 @@ export default function LogsPage() {
   const [follow, setFollow] = useState(true);
   const [unread, setUnread] = useState(0);
   const listRef = useRef<HTMLDivElement>(null);
-  const lastSeenCountRef = useRef(0);
+  const [unreadTracker] = useState(createUnreadLogTracker);
   // B2：事件流（连上后）与轮询合并；B7：独立窗口按钮状态。
   const { events: liveEvents, connected: eventsConnected } = useBotEvents();
   const [windowMsg, setWindowMsg] = useState<string | null>(null);
@@ -158,18 +159,15 @@ export default function LogsPage() {
       });
   }, [mergedLogs, filter, debouncedQuery]);
 
-  // 跟随到底；暂停跟随时累计未读（以可见行数增长计）。
+  // 跟随到底；暂停跟随时，只累计新到且匹配当前筛选的日志。
   useEffect(() => {
     if (follow) {
       if (listRef.current) {
         listRef.current.scrollTop = listRef.current.scrollHeight;
       }
-      lastSeenCountRef.current = visible.length;
-      setUnread(0);
-    } else {
-      setUnread(Math.max(0, visible.length - lastSeenCountRef.current));
     }
-  }, [visible, follow]);
+    setUnread(unreadTracker.update(mergedLogs, visible.map(({ e }) => e), follow));
+  }, [mergedLogs, visible, follow, unreadTracker]);
 
   const onScroll = () => {
     const el = listRef.current;
@@ -179,7 +177,6 @@ export default function LogsPage() {
     if (nearBottom) {
       setFollow(true);
     } else if (follow) {
-      lastSeenCountRef.current = visible.length;
       setFollow(false);
     }
   };
@@ -192,6 +189,8 @@ export default function LogsPage() {
     clearedKeysRef.current = new Set(
       mergedLogs.map((e) => entryKey(e)),
     );
+    unreadTracker.markRead();
+    setUnread(0);
     setCopyMsg("已清空界面缓冲（文件未动）");
     // 触发一次重算：清空集合本身不是 state，靠 logs 下次轮询刷新；
     // 立即用一次空跑让 visible 当场变空。

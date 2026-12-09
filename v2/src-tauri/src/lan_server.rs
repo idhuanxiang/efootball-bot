@@ -14,7 +14,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -30,6 +30,9 @@ pub const DEFAULT_PORT: u16 = 18321;
 pub struct LanServer {
     handle: Option<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
+    active: Arc<AtomicBool>,
+    token: Arc<RwLock<String>>,
+    ip_host: Option<std::net::IpAddr>,
     port: u16,
     url: String,
 }
@@ -38,6 +41,14 @@ impl LanServer {
     /// 启动服务。`token` 为空 → 只绑本机；非空 → 绑 0.0.0.0 并要求鉴权。
     /// `ctrl` 是宿主的控制句柄（与 GUI 命令共用同一套自由函数）。
     pub fn start(ctrl: LanControl, port: u16, token: String) -> Result<Self, String> {
+        let server = Self::prepare(ctrl, port, token)?;
+        server.activate();
+        Ok(server)
+    }
+
+    /// Reserve the new address without serving requests until the configuration
+    /// is durable. Dropping an uncommitted listener releases its socket.
+    pub(crate) fn prepare(ctrl: LanControl, port: u16, token: String) -> Result<Self, String> {
         let bind_addr = if token.trim().is_empty() {
             format!("127.0.0.1:{port}")
         } else {
@@ -57,26 +68,46 @@ impl LanServer {
         let actual_port = local.port();
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = Arc::clone(&stop);
-        let token2 = token.clone();
+        let active = Arc::new(AtomicBool::new(false));
+        let active2 = Arc::clone(&active);
+        let ip_host = if token.trim().is_empty() { None } else { lan_ipv4() };
+        let url = server_url(actual_port, ip_host, &token);
+        let token = Arc::new(RwLock::new(token));
+        let token2 = Arc::clone(&token);
         let ctrl = Arc::new(ctrl);
-        let handle = thread::spawn(move || {
-            accept_loop(listener, ctrl, token2, stop2);
-        });
-        let mut url = tauri::Url::parse(&format!("http://127.0.0.1:{actual_port}/"))
-            .expect("fixed loopback URL with a u16 port");
-        if !token.trim().is_empty() {
-            if let Some(ip) = lan_ipv4() {
-                url.set_ip_host(ip).expect("IPv4 host for an HTTP URL");
-            }
-            url.query_pairs_mut().append_pair("t", &token);
-        }
-        let url = url.into();
+        let handle = thread::Builder::new()
+            .name("lan-listener".into())
+            .spawn(move || accept_loop(listener, ctrl, token2, stop2, active2))
+            .map_err(|e| format!("LAN 监控启动失败：{e}"))?;
         Ok(Self {
             handle: Some(handle),
             stop,
+            active,
+            token,
+            ip_host,
             port: actual_port,
             url,
         })
+    }
+
+    pub(crate) fn activate(&self) {
+        self.active.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn same_bind_scope(&self, token: &str) -> bool {
+        self.token.read().unwrap_or_else(|e| e.into_inner()).trim().is_empty()
+            == token.trim().is_empty()
+    }
+
+    /// Called only after verifying that the socket does not need to be rebound.
+    pub(crate) fn replace_token(&mut self, token: String) {
+        debug_assert!(self.same_bind_scope(&token));
+        self.url = server_url(self.port, self.ip_host, &token);
+        *self.token.write().unwrap_or_else(|e| e.into_inner()) = token;
     }
 
     #[must_use]
@@ -90,7 +121,7 @@ impl LanServer {
     }
 
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.request_stop();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -101,6 +132,18 @@ impl Drop for LanServer {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+fn server_url(port: u16, ip_host: Option<std::net::IpAddr>, token: &str) -> String {
+    let mut url = tauri::Url::parse(&format!("http://127.0.0.1:{port}/"))
+        .expect("fixed loopback URL with a u16 port");
+    if !token.trim().is_empty() {
+        if let Some(ip) = ip_host {
+            url.set_ip_host(ip).expect("IPv4 host for an HTTP URL");
+        }
+        url.query_pairs_mut().append_pair("t", token);
+    }
+    url.into()
 }
 
 const MAX_ACTIVE_CONNECTIONS: usize = 16;
@@ -125,11 +168,21 @@ impl Drop for ConnectionSlot {
     }
 }
 
-fn accept_loop(listener: TcpListener, ctrl: Arc<LanControl>, token: String, stop: Arc<AtomicBool>) {
+fn accept_loop(
+    listener: TcpListener,
+    ctrl: Arc<LanControl>,
+    token: Arc<RwLock<String>>,
+    stop: Arc<AtomicBool>,
+    serving: Arc<AtomicBool>,
+) {
     let active = Arc::new(AtomicUsize::new(0));
     loop {
         if stop.load(Ordering::SeqCst) {
             break;
+        }
+        if !serving.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(50));
+            continue;
         }
         match listener.accept() {
             Ok((stream, _)) => {
@@ -308,7 +361,12 @@ fn authorize(req: &Request, token: &str, write: bool) -> Option<(u16, String)> {
     Some((401, "Token 不正确".to_string()))
 }
 
-fn handle_connection(mut stream: TcpStream, ctrl: &Arc<LanControl>, token: &str, stop: &AtomicBool) {
+fn handle_connection(
+    mut stream: TcpStream,
+    ctrl: &Arc<LanControl>,
+    current_token: &RwLock<String>,
+    stop: &AtomicBool,
+) {
     if stream.set_write_timeout(Some(REQUEST_TIMEOUT)).is_err() {
         return;
     }
@@ -318,6 +376,10 @@ fn handle_connection(mut stream: TcpStream, ctrl: &Arc<LanControl>, token: &str,
     if stop.load(Ordering::SeqCst) {
         return;
     }
+    // Read after the request arrives, so a connection waiting on bytes
+    // cannot retain the credentials from before a hot rotation.
+    let token = current_token.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let token = token.as_str();
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => {
             if let Some((code, msg)) = authorize(&req, token, false) {

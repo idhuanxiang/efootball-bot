@@ -1,3 +1,4 @@
+import { createUnreadLogTracker } from "../unreadLogs";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   botPause,
@@ -237,7 +238,7 @@ function BotRailLog({ tall }: { tall?: boolean }) {
   // 回到最新：用户往上翻后不再自动跟随，新日志到时记未读数并浮出按钮。
   const listRef = useRef<HTMLDivElement | null>(null);
   const atBottomRef = useRef(true);
-  const prevVisibleRef = useRef(0);
+  const [unreadTracker] = useState(createUnreadLogTracker);
   const [atBottom, setAtBottom] = useState(true);
   const [unread, setUnread] = useState(0);
 
@@ -345,8 +346,9 @@ function BotRailLog({ tall }: { tall?: boolean }) {
     setScrollTop(el.scrollHeight);
     atBottomRef.current = true;
     setAtBottom(true);
+    unreadTracker.markRead();
     setUnread(0);
-  }, []);
+  }, [unreadTracker]);
 
   const onScroll = useCallback(() => {
     const el = listRef.current;
@@ -364,8 +366,11 @@ function BotRailLog({ tall }: { tall?: boolean }) {
     const bottom = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
     atBottomRef.current = bottom;
     setAtBottom(bottom);
-    if (bottom) setUnread(0);
-  }, [ordered.length, shown]);
+    if (bottom) {
+      unreadTracker.markRead();
+      setUnread(0);
+    }
+  }, [ordered.length, shown, unreadTracker]);
 
   // 虚拟滚动窗口（> 120 条时只渲染可视区域 ±16 行，防止长挂机 DOM 膨胀）
   const VIRTUAL_THRESHOLD = 120;
@@ -388,13 +393,10 @@ function BotRailLog({ tall }: { tall?: boolean }) {
   // 新日志到时：在底部就跟随滚动；已上翻则只记未读数。
   useEffect(() => {
     if (atBottomRef.current) {
-      setUnread(0);
       listRef.current?.scrollTo({ top: listRef.current.scrollHeight });
-    } else {
-      setUnread((u) => u + Math.max(0, visible.length - prevVisibleRef.current));
     }
-    prevVisibleRef.current = visible.length;
-  }, [visible.length]);
+    setUnread(unreadTracker.update(merged, visible, atBottomRef.current));
+  }, [merged, visible, unreadTracker]);
 
   const copyText = (text: string, ok: string) => {
     if (!text) {
@@ -420,6 +422,7 @@ function BotRailLog({ tall }: { tall?: boolean }) {
     setClearedAt(now);
     atBottomRef.current = true;
     setAtBottom(true);
+    unreadTracker.markRead();
     setUnread(0);
     setMsg("已清空界面缓冲（文件未动）");
     window.setTimeout(() => setMsg(null), 3000);

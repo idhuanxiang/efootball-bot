@@ -3,18 +3,18 @@ name: v2 Build & Release
 on:
   push:
     tags: ['v2.*']
-  workflow_dispatch:
 
 concurrency:
   group: v2-release-publish
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
-    if: startsWith(github.ref, 'refs/tags/v2.')
+  build:
+    # Never replace the original byte snapshot when re-running an existing run.
+    if: startsWith(github.ref, 'refs/tags/v2.') && github.run_attempt == '1'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -167,7 +167,58 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Publish and verify GitHub and R2 before promoting update pointers
+      - name: Seal exact release bytes
+        shell: pwsh
+        env:
+          V2_NOTES_PATH: ${{ steps.notes.outputs.path }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path release-snapshot | Out-Null
+          Move-Item -LiteralPath release-v2 -Destination release-snapshot/assets
+          if ($env:V2_NOTES_PATH) {
+            Copy-Item -LiteralPath $env:V2_NOTES_PATH -Destination release-snapshot/notes.md
+          }
+          python tools/publish_v2_release.py --archive release-snapshot --seal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Archive original bytes before any public writes
+        uses: actions/upload-artifact@v4
+        with:
+          name: v2-release-${{ github.ref_name }}-${{ github.run_id }}
+          path: release-snapshot/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+  publish:
+    needs: build
+    # On retry github.run_id stays the same. A missing archive must fail
+    # at download, never triggering a new build here.
+    if: >-
+      ${{ always() && !cancelled() && startsWith(github.ref, 'refs/tags/v2.')
+          && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    runs-on: windows-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Restore original release bytes
+        uses: actions/download-artifact@v4
+        with:
+          name: v2-release-${{ github.ref_name }}-${{ github.run_id }}
+          path: release-snapshot
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ github.run_id }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify snapshot, then publish and verify GitHub and R2
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -175,10 +226,7 @@ jobs:
           R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           R2_PUBLIC_BASE: https://pub-e6a361994f044baaaf4850ed7c9f2449.r2.dev
-          V2_NOTES_PATH: ${{ steps.notes.outputs.path }}
         shell: pwsh
         run: |
-          $publishArgs = @('tools/publish_v2_release.py', '--assets', 'release-v2')
-          if ($env:V2_NOTES_PATH) { $publishArgs += @('--notes', $env:V2_NOTES_PATH) }
-          python @publishArgs
+          python tools/publish_v2_release.py --archive release-snapshot
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

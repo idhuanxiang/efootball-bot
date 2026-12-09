@@ -1623,44 +1623,25 @@ impl BotHost {
         if !monitor.enabled {
             return Err("LAN 监控未启用（Monitor.Enabled）".to_string());
         }
-        let server = self.start_lan_listener(&monitor)?;
+        let port = Self::lan_port(&monitor);
+        let server = LanServer::start(self.lan_control(), port, monitor.token)?;
         let url = server.url().to_string();
         *lan = Some(server);
+        self.log("info", format!("LAN 监控已启动（端口 {port}）"));
         Ok(url)
     }
 
-    fn start_lan_listener(&self, monitor: &v2_core::config::MonitorConfig) -> Result<LanServer, String> {
-        let port = u16::try_from(monitor.port).ok().filter(|port| *port != 0)
-            .unwrap_or(lan_server::DEFAULT_PORT);
-        let server = LanServer::start(self.lan_control(), port, monitor.token.clone())?;
-        self.log("info", format!("LAN 监控已启动（端口 {port}）"));
-        Ok(server)
+    fn lan_port(monitor: &v2_core::config::MonitorConfig) -> u16 {
+        u16::try_from(monitor.port).ok().filter(|port| *port != 0)
+            .unwrap_or(lan_server::DEFAULT_PORT)
     }
 
-    fn apply_lan_config(
-        &self,
-        old: &v2_core::config::MonitorConfig,
-        next: &v2_core::config::MonitorConfig,
-    ) -> Result<(), String> {
-        if old.enabled == next.enabled && old.port == next.port && old.token == next.token {
-            return Ok(());
-        }
-        let mut lan = lock(&self.lan);
-        if let Some(mut server) = lan.take() {
-            server.stop();
-            if next.enabled {
-                *lan = Some(self.start_lan_listener(next)?);
-            } else {
-                self.log("info", "LAN 监控已停止");
-            }
-        }
-        Ok(())
-    }
-
-    /// 停止 LAN 监控服务（应用退出时由 `Drop` 兜底；`bot_stop` 不停它）。
+    /// Stop and credential/port changes share the configuration write lock.
     pub fn stop_lan_server(&self) -> Result<(), String> {
-        if let Some(mut s) = lock(&self.lan).take() {
-            s.stop();
+        let _write = lock(&self.config_write);
+        let server = lock(&self.lan).take();
+        if let Some(mut server) = server {
+            server.stop();
             self.log("info", "LAN 监控已停止");
         }
         Ok(())
@@ -2313,14 +2294,66 @@ impl BotHost {
         // 旧配置读不到时按默认配置比对（不因此报错）。
         let old = old.unwrap_or_default();
         let old_mute = old.audio.mute_game;
+        // Reserve a new port before publishing either the configuration or the
+        // listener. config_write serializes LAN start/stop without holding the
+        // LAN status lock across filesystem I/O.
+        let desired_port = Self::lan_port(&cfg.monitor);
+        let live_port = {
+            let lan = lock(&self.lan);
+            if let Some(live) = lan.as_ref() {
+                if cfg.monitor.enabled && live.port() == desired_port
+                    && !live.same_bind_scope(&cfg.monitor.token)
+                {
+                    // A wildcard and loopback socket cannot safely coexist on
+                    // the same port. Don't drop the live socket to test a bind.
+                    return Err("同端口切换本机/局域网模式，请先停止 LAN 监控；旧服务和配置未更改。".into());
+                }
+            }
+            lan.as_ref().map(LanServer::port)
+        };
+        let replacement = if cfg.monitor.enabled
+            && live_port.is_some_and(|port| port != desired_port)
+        {
+            Some(LanServer::prepare(
+                self.lan_control(), desired_port, cfg.monitor.token.clone(),
+            ).map_err(|e| format!("{e}；旧服务和配置未更改。"))?)
+        } else {
+            None
+        };
         if path.exists() {
             let bak = PathBuf::from(format!("{}.bak", path.display()));
             fs::copy(&path, &bak).map_err(|e| format!("备份旧配置失败：{e}"))?;
         }
         cfg.save_to(&path)
             .map_err(|e| format!("写回配置失败：{e}"))?;
+        let mut lan_message = None;
+        let retired = {
+            let mut lan = lock(&self.lan);
+            if let Some(next) = replacement {
+                if let Some(old) = lan.as_ref() {
+                    old.request_stop();
+                }
+                next.activate();
+                lan_message = Some(format!("LAN 监控已切换（端口 {desired_port}）"));
+                lan.replace(next)
+            } else if !cfg.monitor.enabled {
+                if let Some(old) = lan.as_ref() {
+                    old.request_stop();
+                    lan_message = Some("LAN 监控已停止".into());
+                }
+                lan.take()
+            } else {
+                if let Some(live) = lan.as_mut() {
+                    live.replace_token(cfg.monitor.token.clone());
+                }
+                None
+            }
+        };
+        drop(retired);
         self.log("info", "配置已保存");
-        let lan_error = self.apply_lan_config(&old.monitor, &cfg.monitor).err();
+        if let Some(message) = lan_message {
+            self.log("info", message);
+        }
         if old_mute != cfg.audio.mute_game {
             if lock(&self.state).running {
                 // 运行中拨动：立即静音/恢复（`apply_hot_config` 不同步 audio，
@@ -2339,11 +2372,6 @@ impl BotHost {
             }
         }
         let pending = queue_hot_config(&self.state, cfg);
-        if let Some(error) = lan_error {
-            let message = format!("配置已保存，LAN 监控已停止，启动新监听失败：{error}");
-            self.log("error", &message);
-            return Err(message);
-        }
         Ok(SetConfigResult {
             applied: Vec::new(),
             needs_restart: Vec::new(),
@@ -3790,14 +3818,14 @@ pub async fn test_swap(app: AppHandle) -> Result<BotStatus, String> {
 
 /// G29：启动 LAN 监控服务（已在跑时返回当前地址）。
 #[tauri::command(rename_all = "snake_case")]
-pub fn lan_start(host: State<'_, BotHost>) -> Result<String, String> {
-    host.ensure_lan_server()
+pub async fn lan_start(app: AppHandle) -> Result<String, String> {
+    run_blocking(app, BotHost::ensure_lan_server).await?
 }
 
 /// G29：停止 LAN 监控服务。
 #[tauri::command(rename_all = "snake_case")]
-pub fn lan_stop(host: State<'_, BotHost>) -> Result<(), String> {
-    host.stop_lan_server()
+pub async fn lan_stop(app: AppHandle) -> Result<(), String> {
+    run_blocking(app, BotHost::stop_lan_server).await?
 }
 
 /// G29：LAN 监控服务状态。
@@ -4487,6 +4515,45 @@ mod tests {
         assert!(post(first_port, "new-token").starts_with("HTTP/1.1 200"));
         assert_eq!(host.load_config().theme, "Sky");
         assert_eq!(host.load_config().my_league.stop_after_matches, 7);
+
+        // Hold a real listening socket to reproduce a failed port switch.
+        let conflict = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let blocked = conflict.local_addr().unwrap().port();
+        let before = fs::read(config_path(&dir)).unwrap();
+        let err = host.write_config(serde_json::json!({
+            "Monitor": {"Port": blocked, "Token": "rejected-token"},
+            "MyLeague": {"StopAfterMatches": 12}
+        }), true).unwrap_err();
+        assert!(err.contains("已被占用"), "{err}");
+        assert_eq!(fs::read(config_path(&dir)).unwrap(), before);
+        assert_eq!(host.lan_status().port, first_port);
+        assert!(post(first_port, "new-token").starts_with("HTTP/1.1 200"));
+        assert!(post(first_port, "rejected-token").starts_with("HTTP/1.1 401"));
+        drop(conflict);
+
+        // A change from all interfaces to loopback on the same port cannot
+        // reserve a second socket. Tell the user to stop it rather than lose it.
+        let err = host.write_config(serde_json::json!({
+            "Monitor": {"Token": ""}
+        }), true).unwrap_err();
+        assert!(err.contains("请先停止 LAN 监控"), "{err}");
+        assert_eq!(fs::read(config_path(&dir)).unwrap(), before);
+        assert!(post(first_port, "new-token").starts_with("HTTP/1.1 200"));
+
+        // If disk work fails after staging a free port, drop the staged socket.
+        let staged_port = available_port();
+        let backup = PathBuf::from(format!("{}.bak", config_path(&dir).display()));
+        fs::remove_file(&backup).unwrap();
+        fs::create_dir(&backup).unwrap();
+        let err = host.write_config(serde_json::json!({
+            "Monitor": {"Port": staged_port}
+        }), true).unwrap_err();
+        assert!(err.contains("备份旧配置失败"), "{err}");
+        assert_eq!(fs::read(config_path(&dir)).unwrap(), before);
+        assert!(post(first_port, "new-token").starts_with("HTTP/1.1 200"));
+        let staged = TcpListener::bind(("127.0.0.1", staged_port)).unwrap();
+        drop(staged);
+        fs::remove_dir(&backup).unwrap();
 
         let second_port = available_port();
         host.write_config(serde_json::json!({"Monitor": {"Port": second_port}}), true).unwrap();

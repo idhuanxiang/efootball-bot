@@ -342,60 +342,86 @@ fn check_update_sources(
     (accelerated, accelerated_domains): (bool, usize),
     mut get: impl FnMut(&str, u64) -> Result<String, String>,
 ) -> Result<UpdateInfo, String> {
-    // ① R2 主源：v2 清单（pre-release 勾选或当前本身是预发布版时读 latest-pre.json）。
+    // 预发布用户同时看正式通道，避免正式指针已推进但测试指针仍旧时漏报。
     let want_pre = include_prerelease
         || published_v2_version(&current).map_or_else(|| current.contains('-'), |(_, pre)| pre);
-    let manifest_name = if want_pre {
-        "latest-pre.json"
-    } else {
-        "latest.json"
-    };
-    let manifest_url = format!("{base}/v2/{manifest_name}");
-    let (r2_missing, r2_error) = match get(&manifest_url, HTTP_TIMEOUT_SECS) {
-        Ok(body) => {
-            let manifest = parse_r2_manifest(&body).and_then(|(latest, file, size, sha256)| {
-                let (_, is_pre) = published_v2_version(&latest)?;
-                // 预发布清单也可能镜像正式版；正式清单绝不能放行预发布。
-                let stem = format!("v2/EfootballBot-{latest}");
-                let portable = file.strip_prefix(&stem).is_some_and(|ext| {
-                    ext.eq_ignore_ascii_case(".exe") || ext.eq_ignore_ascii_case(".zip")
-                });
-                if (!want_pre && is_pre)
-                    || !portable
-                    || !size.is_some_and(|n| n > 0 && n <= crate::http_client::MAX_DOWNLOAD_BYTES)
-                    || !can_install_r2_update(true, &file, sha256.as_deref())
-                {
-                    return None;
-                }
-                Some((latest, file, size, sha256, is_pre))
-            });
-            if let Some((latest, file, size, sha256, is_prerelease)) = manifest {
-                let available = compare_versions(&latest, &current) > 0;
-                return Ok(UpdateInfo {
-                    available,
-                    can_install: available,
-                    release_url: None,
-                    current_version: current,
-                    latest_version: latest.clone(),
-                    notes: format!("v2 线最新版本 {latest}（{file}）"),
-                    is_prerelease,
-                    channel: "v2".to_string(),
-                    source: "R2（v2 清单）".to_string(),
-                    download_url: format!("{base}/{file}"),
-                    size,
-                    expected_sha256: sha256,
-                    accelerated,
-                    accelerated_domains,
-                });
+    let mut read_manifest = |manifest_name: &str, allow_pre: bool, timeout: u64| {
+        let url = format!("{base}/v2/{manifest_name}");
+        match get(&url, timeout) {
+            Ok(body) => parse_r2_manifest(&body)
+                .and_then(|(latest, file, size, sha256)| {
+                    let (_, is_pre) = published_v2_version(&latest)?;
+                    // A preview pointer may mirror a stable package, never the reverse.
+                    let stem = format!("v2/EfootballBot-{latest}");
+                    let portable = file.strip_prefix(&stem).is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case(".exe") || ext.eq_ignore_ascii_case(".zip")
+                    });
+                    if (!allow_pre && is_pre)
+                        || !portable
+                        || !size.is_some_and(|n| n > 0 && n <= crate::http_client::MAX_DOWNLOAD_BYTES)
+                        || !can_install_r2_update(true, &file, sha256.as_deref())
+                    {
+                        return None;
+                    }
+                    Some((latest, file, size, sha256, is_pre))
+                })
+                .ok_or_else(|| (false, format!("R2 {manifest_name} 无效或不符合所选通道"))),
+            Err(error) => {
+                // Distinguish confirmed absence from a channel we could not verify.
+                let missing = error == "请求失败：http status: 404"
+                    || error == "请求失败（HTTP 404 Not Found）";
+                Err((missing, format!("R2 {manifest_name}：{error}")))
             }
-            (false, format!("R2 {manifest_name} 无效或不符合所选通道"))
         }
-        Err(error) => {
-            // 与 http_client 附带的 ureq 状态对应，只把确认的 404 当「不存在」。
-            let missing =
-                error == "请求失败：http status: 404" || error == "请求失败（HTTP 404 Not Found）";
-            (missing, format!("R2 {manifest_name}：{error}"))
+    };
+    let manifest = if want_pre {
+        // Keep the combined R2 budget unchanged so GitHub fallback and its
+        // optional second page still fit the existing UI timeout.
+        const STABLE_CHECK_TIMEOUT_SECS: u64 = 5;
+        let preview = read_manifest(
+            "latest-pre.json",
+            true,
+            HTTP_TIMEOUT_SECS - STABLE_CHECK_TIMEOUT_SECS,
+        );
+        let stable = read_manifest("latest.json", false, STABLE_CHECK_TIMEOUT_SECS);
+        match (preview, stable) {
+            (Ok(pre), Ok(stable)) => {
+                // Prefer the stable pointer on a version tie; its metadata is authoritative.
+                Ok(if compare_versions(&pre.0, &stable.0) > 0 {
+                    pre
+                } else {
+                    stable
+                })
+            }
+            (Ok(candidate), Err(_)) | (Err(_), Ok(candidate)) => Ok(candidate),
+            (Err((pre_missing, pre_error)), Err((stable_missing, stable_error))) => {
+                Err((pre_missing && stable_missing, format!("{pre_error}；{stable_error}")))
+            }
         }
+    } else {
+        read_manifest("latest.json", false, HTTP_TIMEOUT_SECS)
+    };
+    let (r2_missing, r2_error) = match manifest {
+        Ok((latest, file, size, sha256, is_prerelease)) => {
+            let available = compare_versions(&latest, &current) > 0;
+            return Ok(UpdateInfo {
+                available,
+                can_install: available,
+                release_url: None,
+                current_version: current,
+                latest_version: latest.clone(),
+                notes: format!("v2 线最新版本 {latest}（{file}）"),
+                is_prerelease,
+                channel: "v2".to_string(),
+                source: "R2（v2 清单）".to_string(),
+                download_url: format!("{base}/{file}"),
+                size,
+                expected_sha256: sha256,
+                accelerated,
+                accelerated_domains,
+            });
+        }
+        Err(error) => error,
     };
 
     // 正式用户不读预发布指针作兜底：它可能只是镜像，也可能尚未晋升。
@@ -1135,6 +1161,7 @@ mod tests {
         ]"#;
         let (base, server) = serve(vec![
             ("/v2/latest-pre.json", "503 Service Unavailable", vec![]),
+            ("/v2/latest.json", "404 Not Found", vec![]),
             (
                 "/repos/example/project/releases?per_page=100",
                 "200 OK",
@@ -1328,9 +1355,10 @@ mod tests {
             "example/project",
             true,
             (false, 0),
-            |url, _| {
-                assert_eq!(url, "https://test.invalid/v2/latest-pre.json");
-                Ok(body.clone())
+            |url, _| match url {
+                "https://test.invalid/v2/latest-pre.json" => Ok(body.clone()),
+                "https://test.invalid/v2/latest.json" => Err("请求失败：http status: 404".into()),
+                _ => panic!("unexpected request {url}"),
             },
         )
         .unwrap();
@@ -1351,14 +1379,105 @@ mod tests {
             "example/project",
             false,
             (false, 0),
-            |url, _| {
-                assert_eq!(url, "https://test.invalid/v2/latest-pre.json");
-                Ok(body.clone())
+            |url, _| match url {
+                "https://test.invalid/v2/latest-pre.json" => Ok(body.clone()),
+                "https://test.invalid/v2/latest.json" => Err("请求失败：http status: 404".into()),
+                _ => panic!("unexpected request {url}"),
             },
         )
         .unwrap();
         assert!(info.available && info.can_install && info.is_prerelease);
         assert_eq!(info.latest_version, "2.0.2.4");
+    }
+
+    #[test]
+    fn preview_and_stable_choose_newest_valid_candidate_and_preserve_its_integrity() {
+        let manifest = |version: &str, size: u64, byte: &str| {
+            serde_json::json!({
+                "version": version,
+                "file": format!("v2/EfootballBot-{version}.exe"),
+                "size": size,
+                "sha256": byte.repeat(64),
+            })
+            .to_string()
+        };
+        let check = |preview: Result<String, String>, stable: Result<String, String>| {
+            check_update_sources(
+                "2.0.2-alpha.1".into(),
+                "https://test.invalid",
+                "example/project",
+                true,
+                (true, 2),
+                |url, timeout| match url {
+                    "https://test.invalid/v2/latest-pre.json" => {
+                        assert_eq!(timeout, HTTP_TIMEOUT_SECS - 5);
+                        preview.clone()
+                    }
+                    "https://test.invalid/v2/latest.json" => {
+                        assert_eq!(timeout, 5);
+                        stable.clone()
+                    }
+                    _ => panic!("GitHub is not needed with a usable R2 manifest: {url}"),
+                },
+            )
+            .unwrap()
+        };
+
+        let newer_stable = check(
+            Ok(manifest("2.0.2-alpha.1", 12, "a")),
+            Ok(manifest("2.0.2", 24, "b")),
+        );
+        assert!(newer_stable.available && newer_stable.can_install && !newer_stable.is_prerelease);
+        assert_eq!(newer_stable.latest_version, "2.0.2");
+        assert_eq!(newer_stable.size, Some(24));
+        assert_eq!(newer_stable.expected_sha256, Some("b".repeat(64)));
+        assert!(newer_stable.download_url.ends_with("2.0.2.exe"));
+        assert_eq!(newer_stable.accelerated_domains, 2);
+
+        let newer_preview = check(
+            Ok(manifest("2.0.3-alpha.1", 13, "a")),
+            Ok(manifest("2.0.2", 24, "b")),
+        );
+        assert!(newer_preview.is_prerelease && newer_preview.can_install);
+        assert_eq!(newer_preview.latest_version, "2.0.3-alpha.1");
+
+        let same_version = check(
+            Ok(manifest("2.0.2", 12, "a")),
+            Ok(manifest("2.0.2", 24, "b")),
+        );
+        assert_eq!(same_version.expected_sha256, Some("b".repeat(64)));
+
+        let invalid_stable = check(
+            Ok(manifest("2.0.3-alpha.1", 13, "a")),
+            Ok(manifest("2.0.9-alpha.1", 24, "b")),
+        );
+        assert_eq!(invalid_stable.latest_version, "2.0.3-alpha.1");
+
+        let missing_preview = check(
+            Err("请求失败：http status: 503".into()),
+            Ok(manifest("2.0.2", 24, "b")),
+        );
+        assert!(!missing_preview.is_prerelease && missing_preview.can_install);
+    }
+
+    #[test]
+    fn preview_fallback_does_not_treat_one_missing_manifest_as_both_absent() {
+        let error = check_update_sources(
+            "2.0.1".into(),
+            "https://test.invalid",
+            "example/project",
+            true,
+            (false, 0),
+            |url, _| match url {
+                "https://test.invalid/v2/latest-pre.json" => Err("请求失败：http status: 404".into()),
+                "https://test.invalid/v2/latest.json" => Err("请求失败：http status: 503".into()),
+                "https://api.github.com/repos/example/project/releases?per_page=100" => Ok("[]".into()),
+                _ => panic!("unexpected request {url}"),
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("latest-pre.json") && error.contains("latest.json"));
+        assert!(error.contains("503"));
     }
 
     fn local_exe_update(base: &str, expected_size: u64, expected: String) -> UpdateInfo {

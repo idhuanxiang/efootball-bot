@@ -38,6 +38,78 @@ def digest(path):
         return result.hexdigest()
 
 
+
+ARCHIVE_MANIFEST = "snapshot.json"
+ARCHIVE_NOTES = "notes.md"
+
+
+def release_identity(env):
+    tag = env["GITHUB_REF_NAME"]
+    if not tag.startswith("v2."):
+        raise ValueError("Expected a v2.* tag")
+    version_key(tag[1:])
+    commit = env["GITHUB_SHA"]
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError("Expected a full release commit SHA")
+    return {"repository": env["GITHUB_REPOSITORY"], "tag": tag, "commit": commit}
+
+
+def inventory(path):
+    files = sorted(path.iterdir())
+    if any(not f.is_file() or f.is_symlink() for f in files):
+        raise RuntimeError("Release archive assets must contain only regular files")
+    return {f.name: {"size": f.stat().st_size, "sha256": digest(f)} for f in files}
+
+
+def archive_metadata(root, env, source_run_id):
+    if not re.fullmatch(r"[1-9][0-9]*", source_run_id):
+        raise ValueError("Expected a GitHub Actions run ID")
+    assets = root / "assets"
+    notes = root / ARCHIVE_NOTES
+    if not assets.is_dir() or assets.is_symlink() or notes.is_symlink():
+        raise RuntimeError("Release archive has invalid assets or notes")
+    if notes.exists() and not notes.is_file():
+        raise RuntimeError("Release notes must be a regular file")
+    identity = release_identity(env)
+    version = identity["tag"][1:]
+    artifacts = inventory(assets)
+    portable = f"EfootballBot-{version}.exe"
+    installers = [name for name in artifacts if name.endswith("-setup.exe")]
+    if portable not in artifacts or len(installers) != 1:
+        raise RuntimeError("Missing portable EXE or exactly one NSIS installer")
+    for name, info in artifacts.items():
+        if (not re.fullmatch(r"[0-9A-Za-z ._-]+", name) or info["size"] <= 0
+                or (name not in {portable, *installers} and not re.fullmatch(
+                    rf"patch-[0-9A-Za-z.-]+-to-{re.escape(version)}\.bin", name))):
+            raise RuntimeError(f"Unexpected release asset: {name}")
+    return {
+        "schema": 1, **identity, "source_run_id": source_run_id,
+        "assets": artifacts,
+        "notes_sha256": digest(notes) if notes.exists() else None,
+    }
+
+
+def seal_archive(root, env):
+    metadata = archive_metadata(root, env, env["GITHUB_RUN_ID"])
+    # Fail closed instead of changing an existing seal.
+    with (root / ARCHIVE_MANIFEST).open("x", encoding="utf-8") as stream:
+        stream.write(json.dumps(metadata, ensure_ascii=True, indent=2) + "\n")
+
+
+def verify_archive(root, env, source_run_id):
+    manifest = root / ARCHIVE_MANIFEST
+    notes = root / ARCHIVE_NOTES
+    expected = {"assets", ARCHIVE_MANIFEST}
+    if notes.exists():
+        expected.add(ARCHIVE_NOTES)
+    if manifest.is_symlink() or {p.name for p in root.iterdir()} != expected:
+        raise RuntimeError("Release archive has missing or unexpected entries")
+    stored = json.loads(manifest.read_text(encoding="utf-8"))
+    actual = archive_metadata(root, env, source_run_id)
+    if stored != actual:
+        raise RuntimeError("Release archive identity, file list or SHA-256 mismatch; nothing was published")
+    return argparse.Namespace(assets=root / "assets", notes=notes if notes.exists() else None)
+
 def invoke(*args, allow_missing=False):
     proc = subprocess.run(args, capture_output=True, text=True, encoding="utf-8",
                           errors="replace", check=False)
@@ -202,9 +274,22 @@ class Publisher:
         print(f"Verified GitHub Release and R2 for {self.tag}", flush=True)
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--assets", type=Path, required=True)
-    parser.add_argument("--notes")
+    parser.add_argument("--archive", type=Path, required=True)
+    parser.add_argument("--seal", action="store_true", help="Record immutable asset names and SHA-256 before upload")
+    parser.add_argument("--source-run-id", help="Verify the original Actions run (defaults to current run)")
+    args = parser.parse_args()
+    if args.seal:
+        if args.source_run_id:
+            parser.error("--source-run-id is only for publication")
+        seal_archive(args.archive, os.environ)
+        return
+    source_run_id = args.source_run_id or os.environ["GITHUB_RUN_ID"]
+    assets = verify_archive(args.archive, os.environ, source_run_id)
     with tempfile.TemporaryDirectory(prefix="v2-release-") as target:
-        Publisher(os.environ, parser.parse_args(), Path(target)).run()
+        Publisher(os.environ, assets, Path(target)).run()
+
+
+if __name__ == "__main__":
+    main()
