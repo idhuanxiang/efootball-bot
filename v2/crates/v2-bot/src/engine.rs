@@ -362,6 +362,9 @@ pub struct BotEngine {
     /// 上次 OCR 的时间（按 `ocr_interval_ms` 节流）。
     last_ocr_at: Option<Instant>,
     last_ocr_frame: Option<u64>,
+    /// Pixels of the last successful, non-modal menu observation. A hash is
+    /// only a prefilter; the periodic OCR bypass requires byte equality.
+    static_ocr_pixels: Option<((u32, u32, u32), Vec<u8>)>,
     /// One early inference is allowed after our input actually changes the UI.
     pending_ui_refresh: bool,
     hub_focus_waited: bool,
@@ -535,6 +538,7 @@ impl BotEngine {
             last_page: PageKind::Unknown,
             last_ocr_at: None,
             last_ocr_frame: None,
+            static_ocr_pixels: None,
             pending_ui_refresh: false,
             hub_focus_waited: false,
             last_ocr_attempt_at: None,
@@ -812,6 +816,7 @@ impl BotEngine {
         self.end_daily_session();
         self.last_ocr_at = None;
         self.last_ocr_frame = None;
+        self.static_ocr_pixels = None;
         self.pending_ui_refresh = false;
         self.hub_focus_waited = false;
         self.last_ocr_attempt_at = None;
@@ -1102,9 +1107,10 @@ impl BotEngine {
     /// Teaching*（G-教学：模式/阈值/轨迹名即时生效，Replay 读盘）、
     /// YOLO `classify_score`（G38，教学签名阈值随之同步）。
     /// 下次重启生效（进 `needs_restart`）：DryRun 变更、手柄后端、
-    /// 捕获后端、OCR 引擎、热键。
+    /// 捕获后端、OCR 配置、热键。
     pub fn apply_hot_config(&mut self, cfg: &AppConfig) -> HotApplyReport {
         let mut report = HotApplyReport::default();
+        self.static_ocr_pixels = None;
         self.cfg.timing = cfg.timing.clone();
         report.applied.push("timing".to_string());
         if self.cfg.dry_run != cfg.dry_run {
@@ -2139,11 +2145,30 @@ impl BotEngine {
             || self.step_once
             || wakeup_now
             || (edge_wake && !mostly_black)
-            || periodic
             || popup_early
             || (input_due && ocr_changed)
             || early;
+        // Never skip a requested refresh, a match transition or a retry.
+        // Leave the real OCR clock untouched on reuse: when even one pixel
+        // moves on this overdue frame, the normal periodic read is due at once.
+        let reuse_static = periodic
+            && !ocr_due
+            && !self.pending_ui_refresh
+            && !self.collection_guard
+            && !self.match_brain.in_settlement_chain()
+            && !popup_or_transition
+            && cue.is_none()
+            && !mostly_black
+            && !input_due
+            && self.ocr_stale_failures == 0
+            && vision.has_ocr()
+            && !ocr_changed
+            && self.static_ocr_pixels.as_ref().is_some_and(|(shape, pixels)| {
+                *shape == (frame.w, frame.h, frame.stride) && pixels == &frame.bgra
+            });
+        let ocr_due = ocr_due || (periodic && !reuse_static);
         if ocr_due {
+            self.static_ocr_pixels = None;
             if let Some(cue) = cue.filter(|_| !mostly_black) {
                 self.last_match_wake_cue = Some(cue);
                 if edge_wake {
@@ -2241,12 +2266,16 @@ impl BotEngine {
             popup_buttons: Vec::new(),
             ..Default::default()
         };
+        let mut cacheable_menu = false;
         // Keep the full OCR for scene/popup recognition. Reread only missing
         // numeric fields from this exact frame, never on an external backend.
         if fresh_ocr
             && !obs.evidence_stale && !obs.mostly_black && !looks_like_own_gui(&obs)
         {
             let page = self.match_brain.classify_with_probes(&obs, &obs.probes);
+            cacheable_menu = matches!(page, PageKind::MainMenu | PageKind::MatchHub | PageKind::LeaguePage)
+                && !obs.words.is_empty()
+                && !obs.probes.dialog_panel_on_black;
             let start = Instant::now();
             let mut attempted = false;
             let recovered = crate::match_numbers::recover(frame, &obs, page, |crop| {
@@ -2303,17 +2332,21 @@ impl BotEngine {
         }
         // The active scenario can ask for one missing UI label. The full frame
         // must still agree on the page; popup/transition frames never use this scenario crop.
-        if fresh_ocr
+        if (fresh_ocr || reuse_static)
             && !obs.evidence_stale && !obs.mostly_black && !obs.probes.dialog_panel_on_black
             && !looks_like_own_gui(&obs)
         {
             if let Some(i) = self.active {
                 if let Some(request) = self.scenarios[i].ui_ocr_request(&obs, &self.cfg) {
+                    // Preserve on-demand rereads and don't carry augmented menu
+                    // words forward as a reusable full-frame result.
+                    cacheable_menu = false;
+                    self.static_ocr_pixels = None;
                     let start = Instant::now();
                     let recovered = crate::ui_ocr::recover(frame, &obs, request, |crop| {
                         vision.recognize(crop).ok()
                     });
-                    self.last_ocr_cost = self.last_ocr_cost.map(|time| time + start.elapsed());
+                    self.last_ocr_cost = Some(self.last_ocr_cost.unwrap_or_default() + start.elapsed());
                     if let Some(word) = recovered {
                         let augmented = Observation {
                             words: obs.words.iter().cloned().chain([word]).collect(),
@@ -2335,6 +2368,11 @@ impl BotEngine {
             }
         }
         obs.popup_buttons = PopupBrain::find_buttons_with_frame(&obs, frame);
+        // Limit this cache to unambiguous menu frames, and bound retained
+        // memory to at most one normal 4K BGRA capture. Focus is never cached.
+        if cacheable_menu && obs.popup_buttons.is_empty() && frame.bgra.len() <= 32 * 1024 * 1024 {
+            self.static_ocr_pixels = Some(((frame.w, frame.h, frame.stride), frame.bgra.clone()));
+        }
         Ok(ObservedFrame { observation: obs, fresh_ocr, fresh_yolo })
     }
 
@@ -3511,6 +3549,82 @@ mod tests {
         engine.last_ocr_frame = Some(BotEngine::evidence_frame_key(&frame));
         assert!(!engine.observe(&frame, &mut vision).unwrap().evidence_stale);
         assert!(engine.observe_with_request(&frame, &mut vision, true).is_err());
+    }
+
+    #[test]
+    fn static_ocr_reuses_only_identical_menu_pixels_and_keeps_focus_current() {
+        let mut engine = test_engine();
+        engine.cfg.timing.ocr_interval_ms = 0;
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let mut vision = Vision::from_models_dir(
+            repo.join("src/EfootballBot/models"),
+            v2_vision::Ep::Cpu,
+            v2_vision::VisionOptions::default(),
+        ).unwrap();
+        let mut frame = match_wake_fixture("matchhub_user_1.png");
+        let first = engine.observe_with_request(&frame, &mut vision, false).unwrap();
+        assert!(first.fresh_ocr && first.fresh_yolo);
+        assert_eq!(first.observation.focused_hub_slot, Some(0));
+        assert!(engine.static_ocr_pixels.is_some(), "{:?}",
+            engine.match_brain.classify_with_probes(&first.observation, &first.observation.probes));
+        let ocr_at = engine.last_ocr_at;
+        let attempted_at = engine.last_ocr_attempt_at;
+        let repeated = engine.observe_with_request(&frame, &mut vision, false).unwrap();
+        assert!(!repeated.fresh_ocr && !repeated.fresh_yolo);
+        assert!(!repeated.observation.evidence_stale);
+        assert_eq!(engine.last_ocr_at, ocr_at);
+        assert_eq!(engine.last_ocr_attempt_at, attempted_at);
+        assert!(engine.last_ocr_cost.is_none());
+        assert_eq!(first.observation.joined_text(), repeated.observation.joined_text());
+        assert_eq!(repeated.observation.focused_hub_slot, Some(0));
+
+        // Repaint only the highlight band of the same real fixture: keep
+        // the underlying tiles and all other pixels, but move the high spot.
+        for y in (frame.h as usize * 14 / 100)..(frame.h as usize * 19 / 100) {
+            for x in (frame.w as usize / 25)..(frame.w as usize * 24 / 25) {
+                let offset = y * frame.stride as usize + x * 4;
+                let value = if (40..60).contains(&(x * 100 / frame.w as usize)) { 225 } else { 25 };
+                frame.bgra[offset..offset + 3].fill(value);
+            }
+        }
+        let changed = engine.observe_with_request(&frame, &mut vision, false).unwrap();
+        assert!(changed.fresh_ocr && changed.fresh_yolo);
+        assert!(!changed.observation.evidence_stale);
+        assert_eq!(changed.observation.focused_hub_slot, Some(1));
+    }
+
+    #[test]
+    fn static_ocr_bypass_keeps_requested_refreshes_and_failure_retries() {
+        let mut engine = test_engine();
+        engine.cfg.timing.ocr_interval_ms = 0;
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let mut vision = Vision::from_models_dir(
+            repo.join("src/EfootballBot/models"),
+            v2_vision::Ep::Cpu,
+            v2_vision::VisionOptions::default(),
+        ).unwrap();
+        let frame = match_wake_fixture("matchhub_user_1.png");
+        assert!(engine.observe_with_request(&frame, &mut vision, false).unwrap().fresh_ocr);
+        assert!(engine.static_ocr_pixels.is_some());
+        engine.pending_ui_refresh = true;
+        assert!(engine.observe_with_request(&frame, &mut vision, false).unwrap().fresh_ocr);
+        engine.pending_ui_refresh = false;
+        assert!(engine.observe_with_request(&frame, &mut vision, true).unwrap().fresh_ocr);
+        // Saturate the simulated error path without touching the OCR model.
+        engine.ocr_stale_failures = 1;
+        assert!(engine.observe_with_request(&frame, &mut vision, false).unwrap().fresh_ocr);
+        assert_eq!(engine.ocr_stale_failures, 0);
+        engine.step_once = true;
+        assert!(engine.observe_with_request(&frame, &mut vision, false).unwrap().fresh_ocr);
+        engine.step_once = false;
+
+        let modal = match_wake_fixture("keymatch_ok_focused.png");
+        assert!(engine.observe_with_request(&modal, &mut vision, false).unwrap().fresh_ocr);
+        assert!(engine.static_ocr_pixels.is_none());
+        let modal_repeat = engine.observe_with_request(&modal, &mut vision, false).unwrap();
+        assert!(modal_repeat.fresh_ocr, "modal must not use full-frame dedup");
+        engine.reset_session();
+        assert!(engine.static_ocr_pixels.is_none());
     }
 
     #[test]

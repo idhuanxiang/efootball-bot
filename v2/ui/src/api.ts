@@ -433,11 +433,6 @@ export interface VisionRuntimeConfig {
   [key: string]: unknown;
 }
 
-export interface UnlimitedOcrConfig {
-  Endpoint?: string;
-  [key: string]: unknown;
-}
-
 export interface OcrPerfConfig {
   DetLimitSideLength?: number;
   LineReread?: boolean;
@@ -471,7 +466,6 @@ export interface AppConfig {
   SchemaVersion?: number;
   Theme?: string;
   CaptureMode?: number;
-  OcrEngine?: number;
   OcrTier?: number;
   OcrTierMigrated?: boolean;
   AutoLaunchGame?: boolean;
@@ -503,7 +497,6 @@ export interface AppConfig {
   Learning?: LearningConfig;
   /** 历史 JSON 段名，设置实际用于进程内推理。 */
   VisionSidecar?: VisionRuntimeConfig;
-  UnlimitedOcr?: UnlimitedOcrConfig;
   OcrPerf?: OcrPerfConfig;
   Pad?: PadConfig;
   HidHide?: PadTakeoverConfig;

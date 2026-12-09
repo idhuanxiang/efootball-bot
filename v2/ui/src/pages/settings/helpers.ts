@@ -109,10 +109,9 @@ export function modifiersFromEvent(e: { ctrlKey: boolean; shiftKey: boolean; alt
   return m;
 }
 
-/** schema 默认值（v2-core config.rs 的 Default 实现），供“单项恢复默认”用。 */
+/** 可编辑设置的 schema 默认值，供“单项恢复默认”用。旧 OCR 引擎字段由后端兼容。 */
 export const SCHEMA_DEFAULTS: AppConfig = {
   CaptureMode: 1,
-  OcrEngine: 2,
   OcrTier: 0,
   OcrTierMigrated: true,
   AutoLaunchGame: false,
@@ -142,7 +141,6 @@ export const SCHEMA_DEFAULTS: AppConfig = {
   Schedule: { Enabled: false, StartTime: "09:00", EndTime: "23:30", DailyCapHours: 6, DriftMinutes: 20 },
   PostMatchActivity: { AutoAdvanceWeeklyTasks: false },
   VisionSidecar: { ModelsDir: "", Ep: "auto" },
-  UnlimitedOcr: { Endpoint: "http://127.0.0.1:10000/v1/chat/completions" },
   OcrPerf: { DetLimitSideLength: 0, LineReread: false },
   Pad: { Backend: 1 },
   HidHide: { HidePhysicalGamepad: true },

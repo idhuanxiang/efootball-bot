@@ -1180,12 +1180,12 @@ pub struct AppConfig {
     ///（黑曜极夜 / 翡翠绿茵等），`from_json` 读入时按 [`canonical_theme_name`]
     /// 归一化回英文名；未知取值原样保留，不丢用户数据。
     pub theme: String,
-    /// OCR 识别引擎。
+    /// 旧版配置兼容字段；V2 推理固定使用内置 Rust OCR，不读取此项。
     pub ocr_engine: OcrEngineKind,
     /// PP-OCRv6 模型档位：Small（默认，精度优先）/ Tiny（更快）。
     /// 下次开始挂机生效；Tiny 模型缺失时回退 Small（见 `Vision::from_models_dir`）。
     pub ocr_tier: OcrModelTier,
-    /// Unlimited-OCR 外部服务配置（仅 OcrEngine=UnlimitedOcr 时使用）。
+    /// 旧版 Unlimited-OCR 设置仅保留读写兼容；V2 不调用此服务。
     #[serde(default, deserialize_with = "null_as_default")]
     pub unlimited_ocr: UnlimitedOcrConfig,
     pub auto_launch_game: bool,
