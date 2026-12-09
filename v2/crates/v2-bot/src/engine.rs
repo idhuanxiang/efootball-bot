@@ -51,6 +51,7 @@ use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::Path;
+use std::cell::Cell;
 use std::sync::{
     atomic::{AtomicBool, AtomicU8, Ordering},
     Arc,
@@ -66,7 +67,7 @@ use v2_vision::{
 };
 
 use crate::human_pacer::HumanPacer;
-use crate::match_brain::{MatchBrain, PageKind};
+use crate::match_brain::{MatchBrain, PageClassifierContext, PageKind};
 use crate::own_window_guard::looks_like_own_gui;
 use crate::pad_rebuild::{PadRebuildAction, PadRebuildTracker};
 use crate::popup_brain::{PopupBrain, ReconnectVerdict, ReconnectWatch, MULTI_BUTTON_WAIT_MS, VERIFIED_POPUP_RECHECK_MS};
@@ -432,6 +433,44 @@ struct ObservedFrame {
     observation: Observation,
     fresh_ocr: bool,
     fresh_yolo: bool,
+}
+
+/// Local to one immutable, fully processed observation. Reading a crop or a
+/// new frame cannot reuse this value because it borrows the original evidence.
+struct FramePage<'a> {
+    obs: &'a Observation,
+    known: Cell<Option<(PageClassifierContext, PageKind)>>,
+    #[cfg(test)]
+    bypass: bool,
+}
+
+impl<'a> FramePage<'a> {
+    fn new(obs: &'a Observation) -> Self {
+        Self {
+            obs,
+            known: Cell::new(None),
+            #[cfg(test)]
+            bypass: false,
+        }
+    }
+
+    fn get(&self, brain: &MatchBrain) -> PageKind {
+        #[cfg(test)]
+        if self.bypass {
+            return brain.classify_without_same_frame_reuse(self.obs, &self.obs.probes);
+        }
+        let context = brain.page_classifier_context();
+        if let Some((known_context, page)) = self.known.get() {
+            if known_context == context {
+                return page;
+            }
+        }
+        let page = brain.classify_with_probes(self.obs, &self.obs.probes);
+        // The two time-based contexts can expire during a classification.
+        // Do not retain a result evaluated across that boundary.
+        self.known.set((context == brain.page_classifier_context()).then_some((context, page)));
+        page
+    }
 }
 
 struct AmbiguousPopupRetry {
@@ -1717,6 +1756,14 @@ impl BotEngine {
         &mut self, obs: &Observation, fresh_ocr: bool,
         reread: &mut crate::scenario::FragmentReread<'_>,
     ) -> BotAction {
+        self.tick_frame(&FramePage::new(obs), fresh_ocr, reread)
+    }
+
+    fn tick_frame(
+        &mut self, frame_page: &FramePage<'_>, fresh_ocr: bool,
+        reread: &mut crate::scenario::FragmentReread<'_>,
+    ) -> BotAction {
+        let obs = frame_page.obs;
         self.watch_next_popup_confirm = false;
         if self.stopped {
             // G12：停止时每日统计 end_session 落盘（幂等：无会话时只刷盘）。
@@ -1780,7 +1827,7 @@ impl BotEngine {
 
         // 比赛会话跟踪：开赛/终场/超时判定 + 场次记账（B3），与派发无关。
         // G01：分类走带探针的入口。
-        let page = self.match_brain.classify_with_probes(obs, &obs.probes);
+        let page = frame_page.get(&self.match_brain);
         if !matches!(page, PageKind::Unknown | PageKind::Black | PageKind::HasConfirm)
             && !obs.probes.dialog_panel_on_black
         {
@@ -2051,7 +2098,9 @@ impl BotEngine {
             let blocked = self.scenarios[i].match_skip_blocked();
             self.match_brain.set_allow_match_skip(!blocked);
         }
-        let match_action = self.match_brain.decide_with_probes(obs, &obs.probes);
+        // observe_page above can change login/match context; get checks it.
+        let current_page = frame_page.get(&self.match_brain);
+        let match_action = self.match_brain.decide_classified(obs, &obs.probes, current_page);
         if match_action != BotAction::Nothing {
             // MatchBrain 在暂停菜单回了 Back = 本场确认无法跳过，记到场景上（B4）。
             // G03：Back 可能包在 `WaitAfter` 里，用 `is_back()` 递归判。
@@ -2949,10 +2998,11 @@ impl BotEngine {
         self.collection_needs_main_menu = require_main_menu;
     }
 
-    fn collection_blocked(&self, obs: &Observation) -> bool {
+    fn collection_blocked(&self, frame_page: &FramePage<'_>) -> bool {
+        let obs = frame_page.obs;
         use crate::scenarios::stud::{classify_stud, StudScreen};
         self.collection_guard && !obs.evidence_stale && (
-            self.match_brain.classify_with_probes(obs, &obs.probes) == PageKind::PurchaseDialog
+            frame_page.get(&self.match_brain) == PageKind::PurchaseDialog
                 || matches!(classify_stud(obs), StudScreen::PaymentConfirm
                     | StudScreen::SkillItemSelect | StudScreen::SkillConfirm)
         )
@@ -3151,6 +3201,7 @@ impl BotEngine {
         let force_ocr = scenario_force_ocr || popup_force_ocr;
         let ObservedFrame { observation: obs, fresh_ocr, fresh_yolo } =
             self.observe_with_quality(frame, vision, force_ocr, Some(mostly_black))?;
+        let frame_page = FramePage::new(&obs);
         let evidence = FrameEvidence::from_observation(
             &obs, fresh_ocr, fresh_yolo, self.cfg.yolo.enabled && vision.yolo.is_some(),
         );
@@ -3166,7 +3217,7 @@ impl BotEngine {
                 event.observed_frame = Some(self.observation_sequence);
                 event.observed_at_ms = Some(captured_at_ms);
                 event.observed = Some(
-                    self.match_brain.classify_with_probes(&obs, &obs.probes).describe(),
+                    frame_page.get(&self.match_brain).describe(),
                 );
                 event.focus_after = obs.focused_hub_slot;
                 event.ocr_words = obs.word_count();
@@ -3181,13 +3232,13 @@ impl BotEngine {
         if self.step_interrupted() {
             return Ok(BotAction::Nothing);
         }
-        let collection_stop = if self.collection_blocked(&obs) {
+        let collection_stop = if self.collection_blocked(&frame_page) {
             Some("采集已停在资源消耗确认前；没有提交按键。")
         } else if self.collection_needs_main_menu {
             if obs.evidence_stale || obs.mostly_black {
                 return Ok(BotAction::Nothing);
             }
-            if self.match_brain.classify_with_probes(&obs, &obs.probes) != PageKind::MainMenu {
+            if frame_page.get(&self.match_brain) != PageKind::MainMenu {
                 Some("全流程采集需要从游戏主菜单开始；没有提交按键。")
             } else {
                 self.collection_needs_main_menu = false;
@@ -3220,7 +3271,7 @@ impl BotEngine {
             let words = vision.reread_fragments(&frame.as_bgra(), &base.words)?;
             Some(Self::enrich_fragment_ocr(base, frame, words))
         };
-        let action = self.tick_with_fragment_reread(&obs, fresh_ocr, &mut reread);
+        let action = self.tick_frame(&frame_page, fresh_ocr, &mut reread);
         if action == BotAction::Wait(VERIFIED_POPUP_RECHECK_MS) || self.popup_confirm_at.is_some() {
             // New pixels can trigger an early OCR read without changing the
             // normal sampling interval or polling an unchanged frame faster.
@@ -3709,6 +3760,134 @@ mod tests {
     }
 
     #[test]
+    fn same_frame_page_rechecks_context_and_uses_new_evidence() {
+        let o = words_obs(&["继续"]);
+        let frame = FramePage::new(&o);
+        let mut brain = MatchBrain::new();
+        assert_eq!(frame.get(&brain), PageKind::Unknown);
+        brain.observe_page(PageKind::BootSplash, &o);
+        assert_eq!(frame.get(&brain), PageKind::HasConfirm);
+
+        let mut next = o.clone();
+        next.replace_words(words_obs(&["付款确认"]).words);
+        assert_eq!(FramePage::new(&next).get(&brain), PageKind::PaymentConfirmDialog);
+
+        let mut pitch = empty_obs();
+        pitch.probes.top_right_has_content = true;
+        let memo = FramePage::new(&pitch);
+        assert_eq!(memo.get(&brain), PageKind::Unknown);
+        brain.observe_page(PageKind::InMatch, &pitch);
+        assert_eq!(memo.get(&brain), PageKind::InMatch);
+
+        let scored = Observation {
+            detects: vec![Detect { c: 4, s: 0.6, x: 0.2, y: 0.2, w: 0.1, h: 0.1 }],
+            ..Default::default()
+        };
+        brain.set_min_score(0.5);
+        let memo = FramePage::new(&scored);
+        assert_eq!(memo.get(&brain), PageKind::MainMenu);
+        brain.set_min_score(0.9);
+        assert_eq!(memo.get(&brain), PageKind::Unknown);
+    }
+
+    #[test]
+    fn same_frame_decisions_match_uncached_real_replay() {
+        use crate::scenarios::{MyLeagueScenario, WeeklyScenario, AiLadderScenario};
+        use v2_core::config::OcrModelTier;
+
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        // Keep frames in flow order with both real focus changes and mode switches.
+        let fixtures = [
+            ("intlboot/boot_splash.png", 0),
+            ("intlboot/inbox_popup.png", 0),
+            ("matchhub_user_1.png", 0),
+            ("matchhub_user_2.png", 0),
+            ("user_focus_go.png", 0),
+            ("keymatch_p3.png", 0),
+            ("difficulty_3.png", 0),
+            ("difficulty_2.png", 0),
+            ("match_start_page.png", 0),
+            ("inmatch_user_1.png", 0),
+            ("inmatch_popup_tr.png", 0),
+            ("fulltime_user_1.png", 0),
+            ("postmatch_popup_2.png", 0),
+            ("weekly/weekly_hub.png", 1),
+            ("weekly/weekly_event_home_popup.png", 1),
+            ("weekly/wk_difficulty_focus.png", 1),
+            ("cnmatch/cn_ladder_mode_select_20261120.png", 2),
+            ("rank_progress_20261107.png", 2),
+            ("cnmatch/cn_reconnect_popup_20261120.png", 2),
+        ];
+        let mut prepared = Vec::new();
+        for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+            let mut vision = Vision::from_models_dir(
+                &repo.join("src/EfootballBot/models"), v2_vision::Ep::Cpu,
+                v2_vision::VisionOptions { tier, ..Default::default() },
+            ).expect("load shipped OCR and YOLO");
+            for (file, mode) in fixtures {
+                let frame = match_wake_fixture(file);
+                let mut observer = test_engine();
+                let observation = observer.observe(&frame, &mut vision).expect(file);
+                assert!(!observation.evidence_stale, "{tier:?} {file}");
+                prepared.push((file, mode, tier, observation));
+            }
+        }
+
+        fn replay(
+            prepared: &[(&str, usize, OcrModelTier, Observation)], bypass: bool,
+        ) -> (Vec<String>, Duration) {
+            let mut engines = [test_engine(), test_engine(), test_engine()];
+            engines[0].register(Box::new(MyLeagueScenario::new()));
+            engines[1].register(Box::new(WeeklyScenario::new()));
+            engines[2].register(Box::new(AiLadderScenario::new()));
+            let mut trace = Vec::new();
+            let mut time = Duration::ZERO;
+            for (i, (file, mode, tier, obs)) in prepared.iter().enumerate() {
+                if i > 0 && tier != &prepared[i - 1].2 {
+                    for engine in &mut engines { engine.reset_session(); }
+                }
+                let engine = &mut engines[*mode];
+                let mut page = FramePage::new(obs);
+                page.bypass = bypass;
+                let start = Instant::now();
+                let action = engine.tick_frame(&page, true, &mut |_| None);
+                time += start.elapsed();
+                trace.push(format!("{tier:?} {file} {action:?} {:?} {:?} {:?} {:?} {} {} {}",
+                    engine.last_page, page.get(&engine.match_brain), obs.focused_hub_slot,
+                    obs.probes.league_difficulty, engine.division_number(), engine.rating(),
+                    engine.matches_done()));
+            }
+            (trace, time)
+        }
+        let (old, _) = replay(&prepared, true);
+        let (new, _) = replay(&prepared, false);
+        assert_eq!(new, old);
+
+        if std::env::var_os("V2_SAME_FRAME_BENCH").is_some() {
+            let mut baseline = Vec::new();
+            let mut cached = Vec::new();
+            for i in 0..101 {
+                // Alternate which path runs first to reduce thermal/order effects.
+                let (a, b) = if i % 2 == 0 {
+                    (replay(&prepared, true), replay(&prepared, false))
+                } else {
+                    let b = replay(&prepared, false);
+                    (replay(&prepared, true), b)
+                };
+                assert_eq!(a.0, b.0);
+                if i > 0 {
+                    baseline.push(a.1.as_secs_f64() * 1e6 / prepared.len() as f64);
+                    cached.push(b.1.as_secs_f64() * 1e6 / prepared.len() as f64);
+                }
+            }
+            baseline.sort_unstable_by(f64::total_cmp);
+            cached.sort_unstable_by(f64::total_cmp);
+            eprintln!("decision only ({} real observations): baseline median {:.2} µs P95 {:.2} µs; same-frame median {:.2} µs P95 {:.2} µs",
+                prepared.len(), baseline[49], baseline[94], cached[49], cached[94]);
+        }
+    }
+
+    #[test]
     fn borderline_hub_waits_once_for_a_fresh_observation() {
         let mut engine = test_engine();
         let hub = Observation {
@@ -4082,10 +4261,10 @@ mod tests {
     fn collection_guard_stops_on_payment_and_never_changes_regular_run() {
         let mut engine = test_engine();
         let obs = words_obs(&["付款确认"]);
-        assert!(!engine.collection_blocked(&obs));
+        assert!(!engine.collection_blocked(&FramePage::new(&obs)));
         engine.enable_collection_guard(false);
-        assert!(engine.collection_blocked(&obs));
-        assert!(!engine.collection_blocked(&words_obs(&["我的联赛"])));
+        assert!(engine.collection_blocked(&FramePage::new(&obs)));
+        assert!(!engine.collection_blocked(&FramePage::new(&words_obs(&["我的联赛"]))));
     }
 
     #[test]

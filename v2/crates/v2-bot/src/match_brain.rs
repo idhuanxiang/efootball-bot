@@ -32,6 +32,7 @@
 //! - **标题画面宽限**（`MatchShared::TitleGrace`，30s/90s）：属于场景/引擎层，
 //!   不在 MatchBrain 内；`TitleScreen` 在此直接返回 `PressX`，引擎层必须先过宽限。
 
+use std::cell::OnceCell;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -292,6 +293,14 @@ impl Default for MatchBrain {
     }
 }
 
+/// Complete context read by the page classifier outside the frame itself.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PageClassifierContext {
+    score_bits: u32,
+    login_recovery: bool,
+    recently_in_match: bool,
+}
+
 impl MatchBrain {
     /// 新建一个大脑（`allow_match_skip` 默认开）。
     #[must_use]
@@ -436,10 +445,43 @@ impl MatchBrain {
         self.classify_with_probes(obs, &ScreenProbes::default())
     }
 
+    pub(crate) fn page_classifier_context(&self) -> PageClassifierContext {
+        PageClassifierContext {
+            score_bits: self.min_score.to_bits(),
+            login_recovery: self.login_recovery(),
+            recently_in_match: self.in_match_recently(),
+        }
+    }
+
     /// 界面分类（带像素探针输入）。
     #[must_use]
     pub fn classify_with_probes(&self, obs: &Observation, probes: &ScreenProbes) -> PageKind {
+        self.classify_page(obs, probes, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn classify_without_same_frame_reuse(
+        &self, obs: &Observation, probes: &ScreenProbes,
+    ) -> PageKind {
+        self.classify_page(obs, probes, false)
+    }
+
+    fn classify_page(
+        &self, obs: &Observation, probes: &ScreenProbes, reuse_text: bool,
+    ) -> PageKind {
         let lines = text_lines(obs);
+        // The line strings already contain the same per-word normalization
+        // and order as compact_joined. Only build this lookup for this call.
+        let joined = OnceCell::<String>::new();
+        let lower = OnceCell::<String>::new();
+        let contains_text = |needle| {
+            if reuse_text {
+                let text = joined.get_or_init(|| lines.iter().map(|line| line.text.as_str()).collect());
+                contains_compact(text, needle, Some(&lower))
+            } else {
+                contains(obs, needle)
+            }
+        };
         let count = |class: i32| self.count_scored(obs, class);
 
         if is_login_reward_overlay(obs) {
@@ -458,33 +500,33 @@ impl MatchBrain {
             return PageKind::KeyMatchDialog;
         }
         // 我的联赛·首发站位页：先于 btn_confirm / LeaguePage 兜底。
-        if !contains(obs, "前往比赛")
-            && !contains(obs, "下个赛季")
-            && (contains(obs, "替补球员") || contains(obs, "自动配置球员"))
-            && contains(obs, "整体实力")
+        if !contains_text("前往比赛")
+            && !contains_text("下个赛季")
+            && (contains_text("替补球员") || contains_text("自动配置球员"))
+            && contains_text("整体实力")
         {
             return PageKind::LeagueSquadPage;
         }
         // 比赛起始页：三种形态，先于通用 btn_confirm。
         let stadium_start_page =
-            (contains(obs, "球场") || contains(obs, "Stadium") || contains(obs, "体育场"))
+            (contains_text("球场") || contains_text("Stadium") || contains_text("体育场"))
                 && (find_bottom_push_word(obs, 0.80).is_some()
                     || lines
                         .iter()
                         .any(|l| l.center_y > 0.80 && l.text.contains("下一步")));
-        let bottom_buttons_start_page = !contains(obs, "取消")
-            && !contains(obs, "关闭")
-            && contains(obs, "球场")
-            && contains(obs, "设置")
+        let bottom_buttons_start_page = !contains_text("取消")
+            && !contains_text("关闭")
+            && contains_text("球场")
+            && contains_text("设置")
             && obs.words.iter().any(|w| word_cy(w) > 0.78);
-        let warmup_start_page = !contains(obs, "整体实力")
-            && !contains(obs, "赛程表")
-            && !contains(obs, "活动设置")
-            && (((contains(obs, "替补球员")
-                || contains(obs, "首发球员")
-                || contains(obs, "首发阵容"))
-                && contains(obs, "前往比赛"))
-                || (contains(obs, "比赛计划")
+        let warmup_start_page = !contains_text("整体实力")
+            && !contains_text("赛程表")
+            && !contains_text("活动设置")
+            && (((contains_text("替补球员")
+                || contains_text("首发球员")
+                || contains_text("首发阵容"))
+                && contains_text("前往比赛"))
+                || (contains_text("比赛计划")
                     && (obs.words.iter().any(|w| {
                         word_cy(w) > 0.80 && strip_spaces(&w.text).contains("前往比赛")
                     }) || lines.iter().any(|l| {
@@ -495,20 +537,20 @@ impl MatchBrain {
         }
         // ---- 防掉线重登链 ----
         // 付款确认弹窗：必须最先判（底下就是抽取页，落入 HasConfirm 会上移到付款键）。
-        if contains(obs, "付款确认") {
+        if contains_text("付款确认") {
             return PageKind::PaymentConfirmDialog;
         }
         // 抽取界面。
-        if contains(obs, "有限次数抽取") || (contains(obs, "查看全部") && contains(obs, "名球员"))
+        if contains_text("有限次数抽取") || (contains_text("查看全部") && contains_text("名球员"))
         {
             return PageKind::GachaPage;
         }
         // 登录后公告白页。
-        if contains(obs, "官方网站问题") || contains(obs, "深表歉意") {
+        if contains_text("官方网站问题") || contains_text("深表歉意") {
             return PageKind::AnnouncementPage;
         }
         // 未登录页：先于一切菜单判定。
-        if contains(obs, "未登录") || contains(obs, "网络环境") {
+        if contains_text("未登录") || contains_text("网络环境") {
             return PageKind::NotLoggedIn;
         }
         // New Playing Style 活动奖励网格页（标题在页首 y<0.35，不门控重登窗口）。
@@ -517,19 +559,19 @@ impl MatchBrain {
                 && strip_spaces(&l.text)
                     .to_lowercase()
                     .contains("playingstyle")
-        }) && (contains(obs, "继续")
+        }) && (contains_text("继续")
             || has_ok_button(obs)
-            || contains(obs, "下一步")
-            || contains(obs, "确定"))
+            || contains_text("下一步")
+            || contains_text("确定"))
         {
             return PageKind::CampaignGridPage;
         }
         // 掉线重登后的弹窗链：只认推进按钮词，必须 loginRecovery 门控。
         if self.login_recovery()
-            && (contains(obs, "继续")
+            && (contains_text("继续")
                 || has_ok_button(obs)
-                || contains(obs, "下一步")
-                || contains(obs, "确定"))
+                || contains_text("下一步")
+                || contains_text("确定"))
         {
             return PageKind::HasConfirm;
         }
@@ -539,12 +581,12 @@ impl MatchBrain {
                 && count(CLASS_MAIN_MENU) == 0
                 && !has_main_menu_nav_bar(obs)
                 && obs.word_count() <= 8
-                && contains(obs, "footbal"))
+                && contains_text("footbal"))
         {
             return PageKind::BootSplash;
         }
         // 游戏启动设定窗（画面模式 / 分辨率）：默认光标在确认，按 A 保留设置继续。
-        if contains(obs, "画面模式") || contains(obs, "分辨率") {
+        if contains_text("画面模式") || contains_text("分辨率") {
             return PageKind::HasConfirm;
         }
         // 标题画面：几乎只有 eFootball 标志 + X 提示（纯 ASCII，无中文）。
@@ -554,16 +596,16 @@ impl MatchBrain {
                 .words
                 .iter()
                 .all(|w| !w.text.chars().any(|ch| ch >= '\u{2E80}'))
-            && contains(obs, "footbal")
+            && contains_text("footbal")
         {
             return PageKind::TitleScreen;
         }
         // 「要覆盖目前的物品吗？」替换确认弹窗：按购买弹窗处理。
-        if contains(obs, "覆盖目前的物品") || contains(obs, "要覆盖") {
+        if contains_text("覆盖目前的物品") || contains_text("要覆盖") {
             return PageKind::PurchaseDialog;
         }
         // 物品购买确认弹窗：标题 + 取消，焦点默认在取消。
-        if contains(obs, "取消") && (contains(obs, "使用物品") || contains(obs, "消耗我的联赛积分"))
+        if contains_text("取消") && (contains_text("使用物品") || contains_text("消耗我的联赛积分"))
         {
             return PageKind::PurchaseDialog;
         }
@@ -574,7 +616,7 @@ impl MatchBrain {
             return PageKind::ItemList;
         }
         // 全场结束：优先于一切比赛判定。
-        if !contains(obs, "比赛历史")
+        if !contains_text("比赛历史")
             && lines.iter().any(|l| {
                 (l.center_y < 0.35 && l.text.contains("全场"))
                     || (l.center_y < 0.45
@@ -588,8 +630,8 @@ impl MatchBrain {
             return PageKind::FullTime;
         }
         // 比赛暂停菜单：先于“比赛回放”→ HasConfirm 弹窗判定。
-        if contains(obs, "跳过比赛")
-            && (contains(obs, "比赛回放") || contains(obs, "重新开始") || contains(obs, "放弃"))
+        if contains_text("跳过比赛")
+            && (contains_text("比赛回放") || contains_text("重新开始") || contains_text("放弃"))
         {
             return PageKind::MatchPause;
         }
@@ -598,8 +640,8 @@ impl MatchBrain {
             return PageKind::DifficultyPage;
         }
         // 比赛历史页：先于通用 btn_confirm 兜底。
-        if !contains(obs, "前往比赛")
-            && contains(obs, "返回")
+        if !contains_text("前往比赛")
+            && contains_text("返回")
             && obs
                 .words
                 .iter()
@@ -609,17 +651,17 @@ impl MatchBrain {
         }
         // 确认按钮优先于比赛判定（剔除“跳过比赛✅”横幅右端的绿勾误检）。
         let mut confirm_btns = count(CLASS_BTN_CONFIRM);
-        if contains(obs, "跳过比赛") {
+        if contains_text("跳过比赛") {
             confirm_btns = confirm_btns.saturating_sub(banner_corner_confirms(obs, self.min_score));
         }
         if confirm_btns >= 1 {
-            let popup_words = contains(obs, "取消")
-                || contains(obs, "关闭")
-                || contains(obs, "确定")
-                || contains(obs, "确认")
-                || contains(obs, "下一步")
-                || contains(obs, "今天的进球")
-                || contains(obs, "比赛回放");
+            let popup_words = contains_text("取消")
+                || contains_text("关闭")
+                || contains_text("确定")
+                || contains_text("确认")
+                || contains_text("下一步")
+                || contains_text("今天的进球")
+                || contains_text("比赛回放");
             if !popup_words
                 && probes.pitch_like
                 && has_scoreboard(obs)
@@ -631,14 +673,14 @@ impl MatchBrain {
             return PageKind::HasConfirm;
         }
         // 赛中 / 赛后弹窗：先于比赛判定。
-        if contains(obs, "今天的进球") || contains(obs, "比赛回放") {
+        if contains_text("今天的进球") || contains_text("比赛回放") {
             return PageKind::HasConfirm;
         }
         // 我的联赛积分页。
         if lines
             .iter()
             .any(|l| l.center_y < 0.2 && l.text.contains("我的联赛积分"))
-            && contains(obs, "租借球员")
+            && contains_text("租借球员")
         {
             return PageKind::PointsPage;
         }
@@ -659,7 +701,7 @@ impl MatchBrain {
             return PageKind::MatchHub;
         }
         // 我的联赛主页 OCR 兜底。
-        if contains(obs, "前往比赛") || contains(obs, "下个赛季") {
+        if contains_text("前往比赛") || contains_text("下个赛季") {
             return PageKind::LeaguePage;
         }
         // 比赛页无 YOLO 训练特征时的兜底。
@@ -677,11 +719,11 @@ impl MatchBrain {
             return PageKind::MainMenu;
         }
         // 联赛内部页兜底：显式排除其它模块页与主菜单「我的球队 / 横幅设置」等子页。
-        let other_module_page = (contains(obs, "对阵AI") && contains(obs, "对阵玩家"))
-            || contains(obs, "特殊球员名单")
-            || contains(obs, "组合包")
-            || (contains(obs, "我的球队") && !contains(obs, "前往比赛"))
-            || contains(obs, "横幅设置");
+        let other_module_page = (contains_text("对阵AI") && contains_text("对阵玩家"))
+            || contains_text("特殊球员名单")
+            || contains_text("组合包")
+            || (contains_text("我的球队") && !contains_text("前往比赛"))
+            || contains_text("横幅设置");
         if !other_module_page && count(CLASS_BTN_BACK) >= 1 {
             return PageKind::LeaguePage;
         }
@@ -818,6 +860,12 @@ impl MatchBrain {
     /// 一个节拍的决策（带像素探针输入）。
     pub fn decide_with_probes(&mut self, obs: &Observation, probes: &ScreenProbes) -> BotAction {
         let page = self.classify_with_probes(obs, probes);
+        self.decide_classified(obs, probes, page)
+    }
+
+    pub(crate) fn decide_classified(
+        &mut self, obs: &Observation, probes: &ScreenProbes, page: PageKind,
+    ) -> BotAction {
         let now = Instant::now();
         self.observe_page(page, obs);
         // P1-2：同名界面但 OCR 内容变了（结算多页链 / 卡片翻页）也要重置 streak：
@@ -1543,14 +1591,20 @@ fn compact_joined(obs: &Observation) -> String {
 
 /// 全文拼接里找子串（C# `OcrResult::ContainsJoined`，拉丁词大小写不敏感）。
 fn contains(obs: &Observation, needle: &str) -> bool {
-    let hay = compact_joined(obs);
+    contains_compact(&compact_joined(obs), needle, None)
+}
+
+fn contains_compact(hay: &str, needle: &str, lower_cache: Option<&OnceCell<String>>) -> bool {
     if needle.chars().any(|c| c.is_ascii_alphabetic()) {
         let n: String = needle
             .chars()
             .filter(|c| c.is_alphanumeric())
             .collect::<String>()
             .to_lowercase();
-        hay.to_lowercase().contains(&n)
+        match lower_cache {
+            Some(cache) => cache.get_or_init(|| hay.to_lowercase()).contains(&n),
+            None => hay.to_lowercase().contains(&n),
+        }
     } else {
         let n: String = needle.chars().filter(|c| c.is_alphanumeric()).collect();
         hay.contains(&n)
