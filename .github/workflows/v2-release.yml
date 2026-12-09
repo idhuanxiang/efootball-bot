@@ -90,6 +90,7 @@ jobs:
           set -e
           gcc -shared -O2 -Wall -o xinput1_3.dll xinput1_3.c xinput1_3.def -lkernel32 -luser32 -static-libgcc
           gcc -shared -O2 -Wall -o xinput1_4.dll xinput1_3.c xinput1_4.def -lkernel32 -luser32 -static-libgcc
+          printf 'PROXY_TEST_GCC=%s\n' "$(cygpath -w "$(command -v gcc)")" >> "$(cygpath -u "$GITHUB_ENV")"
 
       - name: Verify DLL exports
         shell: pwsh
@@ -101,9 +102,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Test DLL telemetry in an isolated harness
-        shell: msys2 {0}
+        shell: pwsh
         working-directory: tools/xinput-proxy
-        run: pwsh.exe -NoProfile -File ./tests/run-selftest.ps1 -Gcc "$(cygpath -w "$(command -v gcc)")"
+        run: ./tests/run-selftest.ps1 -Gcc $env:PROXY_TEST_GCC
 
       - name: Build v2 release binary
         shell: pwsh
