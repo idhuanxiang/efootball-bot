@@ -1,7 +1,7 @@
 //! 采样与自学习（G25，C# `DatasetSampleWriter` 的落盘口径）。
 //!
 //! - 手动采样：`manual_sample_start` 后 worker 每拍按间隔（`FrameDump.IntervalMs`，
-//!   最小 2000ms）把帧环里的最新帧存为 PNG 到 `data/captures/<yyyyMMdd>/HHmmss-<n>.png`；
+//!   最小 2000ms）把当前推理所用的原帧存为 PNG 到 `data/captures/<yyyyMMdd>/HHmmss-<n>.png`；
 //! - 可疑帧自动收集：`LearningConfig.CollectSuspicious` 开启时，
 //!   出错/陈旧重建/可疑页时按 kind 节流（`ThrottleSeconds`）存到 `data/suspicious/`，
 //!   并追加当日 `prompt.md`（未知页提示，需人工标注）；
@@ -9,7 +9,7 @@
 //! - 注意：任务要求存 JPG，但 `jpeg-encoder` 不在本地 registry、离线拉不到，
 //!   这里用 PNG（无损，C# `DatasetSampleWriter` 也是 PNG + YOLO `.txt` +
 //!   `.meta.json`）；YOLO 标注见本文件 `audit_labels` /
-//!   `save_latest_frame_with_labels`（G-YOLO.txt，引擎 `last_detects()` 供框）；
+//!   `save_training_frame`（引擎提供同一次捕获的截图与识别结果）；
 //! - TeachingController（录制/复现）本波不做：需引擎决策拦截，属引擎侧。
 //!
 //! YOLO 自动标注（G-YOLO.txt，C# `AutoLabelGuard.cs` + `DatasetSampleWriter.cs`
@@ -21,7 +21,7 @@
 //!   （过场/赛中/加载页的「跳过」按钮；C# 注：真返回只在左下/左上角，
 //!   右下角的 btn_back 必为误检）；拦截到跳过反标且无 clean 框、无菜单
 //!   返回词、画面为 InMatch/Unknown 时整帧丢弃（不写 PNG 也不写 .txt）；
-//! - `save_latest_frame_with_labels`：同 stem 写 `.txt`（clean 框每行
+//! - `save_training_frame`：同 stem 写 `.txt`（clean 框每行
 //!   `class cx cy w h`，6 位小数，与 `training/` 标注格式一致）+ `classes.txt`
 //!   （目录首次写一份）；无 clean 框时不写 `.txt`；review 框写
 //!   `review/<stem>.txt`，不混入 clean 集；写盘失败静默不中断主循环。
@@ -36,10 +36,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use v2_bot::match_brain::PageKind;
+use v2_bot::{engine::TrainingFrame, match_brain::PageKind};
 use v2_vision::{Detect, Word, YOLO_CLASSES};
 
-use crate::frame_ring::FrameRing;
+use crate::frame_ring::{FrameRing, LatestFrame};
 
 /// 自动标注接受阈值（C# `AutoLabelGuard.AcceptThreshold` = 0.65）。
 pub const LABEL_ACCEPT_THRESHOLD: f32 = 0.65;
@@ -429,6 +429,11 @@ impl SamplingState {
         }
     }
 
+    /// 诊断截图占用单日额度，但不推迟等待同帧证据的手动采样。
+    pub fn note_diagnostic_saved(&mut self) {
+        self.saved_today += 1;
+    }
+
     /// 记一次落盘成功。
     pub fn note_saved(&mut self, now: Instant) {
         self.last_saved = Some(now);
@@ -443,17 +448,29 @@ pub fn new_sampling() -> SharedSampling {
     Arc::new(Mutex::new(SamplingState::new()))
 }
 
-/// 从帧环取最新帧落盘并写 YOLO 标注（G-YOLO.txt）：先审核，
-/// 整帧丢弃（跳过反标 + 无 clean 框 + 无菜单返回词 + InMatch/Unknown）
-/// 时整帧不写（返回 `None`，调用方按“未保存”处理，与 C# 整帧丢弃一致）；
-/// 否则先写 PNG + meta（`save_latest_frame`），再同 stem 写 `.txt`
-///（+ `classes.txt`），并把标注结果（verdict/clean/review/rejected/
-///// ocr_hard）补进 `.meta.json` 的 `labels` 字段。
-/// `detects` / `words` 取引擎 `last_detects()` / `last_words()`，
-/// `screen` 取引擎 `last_page_kind()`。
-pub fn save_latest_frame_with_labels(
+/// Only the engine can produce a paired training sample. The preview ring is
+/// deliberately absent: its newest image often belongs to a different tick.
+pub fn save_training_frame(
     data_dir: &Path,
-    ring: &FrameRing,
+    kind: &str,
+    detail: &str,
+    sample: TrainingFrame,
+) -> Option<PathBuf> {
+    let (frame, obs, screen) = sample.into_parts();
+    save_paired_image(
+        data_dir,
+        &LatestFrame::from_capture(&frame, obs.mostly_black)?,
+        kind,
+        detail,
+        &obs.detects,
+        &obs.words,
+        screen,
+    )
+}
+
+fn save_paired_image(
+    data_dir: &Path,
+    frame: &LatestFrame,
     kind: &str,
     detail: &str,
     detects: &[Detect],
@@ -464,7 +481,7 @@ pub fn save_latest_frame_with_labels(
     if audit.drop_frame {
         return None;
     }
-    let path = save_latest_frame(data_dir, ring, kind, detail)?;
+    let path = save_image(data_dir, frame, kind, detail, true)?;
     let dir = path.parent().unwrap_or(data_dir).to_path_buf();
     let stem = path
         .file_stem()
@@ -525,8 +542,28 @@ pub fn save_latest_frame(
     detail: &str,
 ) -> Option<PathBuf> {
     let frame = ring.lock().ok().and_then(|g| g.clone())?;
+    save_image(data_dir, &frame, kind, detail, false)
+}
+
+/// Failed inference cannot produce a training sample. Preserve its preview only
+/// as a diagnostic screenshot with no YOLO sidecar.
+pub fn save_unpaired_diagnostic(data_dir: &Path, ring: &FrameRing, detail: &str) -> Option<PathBuf> {
+    let frame = ring.lock().ok().and_then(|g| g.clone())?;
+    save_image(data_dir, &frame, "unpaired-sampling", detail, false)
+}
+
+fn save_image(
+    data_dir: &Path,
+    frame: &LatestFrame,
+    kind: &str,
+    detail: &str,
+    same_capture: bool,
+) -> Option<PathBuf> {
     let now = chrono::Local::now();
-    let dir = if kind == "manual" {
+    let diagnostic = kind == "unpaired-sampling";
+    let dir = if diagnostic {
+        data_dir.join("diagnostics").join("unpaired-sampling")
+    } else if kind == "manual" {
         data_dir
             .join("captures")
             .join(now.format("%Y%m%d").to_string())
@@ -553,6 +590,7 @@ pub fn save_latest_frame(
         "width": frame.width,
         "height": frame.height,
         "black": frame.black,
+        "same_capture": same_capture,
         "detail": detail,
     });
     // P1-11：meta 写失败时样本记录不完整——删 PNG、按“未保存”返回，
@@ -565,7 +603,7 @@ pub fn save_latest_frame(
         let _ = std::fs::remove_file(&path);
         return None;
     }
-    if kind != "manual" {
+    if kind != "manual" && !diagnostic {
         let prompt = dir.join(format!("{}-prompt.md", now.format("%Y%m%d")));
         let line = format!(
             "- {} `{}` {}：{}\n",
@@ -1175,16 +1213,17 @@ mod tests {
 
     #[test]
     fn save_with_labels_drops_cutscene_and_writes_clean() {
-        let ring = new_frame_ring();
         let dir = std::env::temp_dir().join(format!("v2-labels-save-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let image = LatestFrame::new(vec![216, 53, 8], 1, 1, false, std::time::SystemTime::now());
+        let ring = new_frame_ring();
         *ring.lock().unwrap() = Some(std::sync::Arc::new(LatestFrame::new(
-            vec![0; 640 * 360 * 3], 640, 360, false, std::time::SystemTime::now(),
+            vec![0, 0, 255], 1, 1, false, std::time::SystemTime::now(),
         )));
         // 过场跳过反标帧 → 整帧丢弃，什么都不写。
-        let dropped = save_latest_frame_with_labels(
+        let dropped = save_paired_image(
             &dir,
-            &ring,
+            &image,
             "manual",
             "手动采样",
             &[detect(1, 0.9, 0.8, 0.8, 0.1, 0.1)],
@@ -1199,9 +1238,9 @@ mod tests {
             "丢弃帧不应落盘"
         );
         // 正常帧 → PNG + .txt + meta.labels。
-        let path = save_latest_frame_with_labels(
+        let path = save_paired_image(
             &dir,
-            &ring,
+            &image,
             "manual",
             "手动采样",
             &[detect(4, 0.9, 0.4, 0.1, 0.2, 0.1)],
@@ -1210,7 +1249,15 @@ mod tests {
         )
         .expect("正常帧应落盘");
         assert!(path.with_extension("txt").exists());
+        assert_eq!(std::fs::read(&path).unwrap(), image.png().unwrap());
+        let diagnostic = save_unpaired_diagnostic(&dir, &ring, "OCR 失败").unwrap();
+        assert!(diagnostic.starts_with(dir.join("diagnostics").join("unpaired-sampling")));
+        assert!(!diagnostic.with_extension("txt").exists());
+        assert_ne!(std::fs::read(&path).unwrap(), std::fs::read(&diagnostic).unwrap());
+        let diag_meta = std::fs::read_to_string(diagnostic.with_extension("meta.json")).unwrap();
+        assert!(diag_meta.contains(r#""same_capture":false"#));
         let meta = std::fs::read_to_string(path.with_extension("meta.json")).expect("meta 应存在");
+        assert!(meta.contains(r#""same_capture":true"#));
         assert!(
             meta.contains("\"verdict\":\"clean\""),
             "meta 应记 verdict：{meta}"

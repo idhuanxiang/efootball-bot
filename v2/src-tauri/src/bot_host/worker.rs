@@ -1692,13 +1692,25 @@ fn worker_loop_windows_tick(
             }
         }
         let tick_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut sample = None;
             let (action_desc, error_desc, outcome, stopped, counters, park_restore, dump, stop_note) = {
                 let mut guard = lock(engine);
                 let e = guard.as_mut()?;
                 apply_pending_controls(e, state);
                 // G-教学：每拍同步游戏窗口是否前台（录制门）。
                 e.set_teaching_foreground(is_game_foreground(tick.hwnd));
-                let (action_desc, error_desc) = match e.run_step(&mut tick.capturer, vision, pad) {
+                let manual_due = {
+                    let mut sampling = tick.sampling.lock().unwrap_or_else(|e| e.into_inner());
+                    sampling.interval_ms = e.config().frame_dump.interval_ms as i64;
+                    sampling.manual_due(
+                        Instant::now(),
+                        e.config().learning.max_frames_per_day.max(1) as u32,
+                    )
+                };
+                let collect = manual_due.then_some(|paired| sample = Some(paired));
+                let (action_desc, error_desc) = match e.run_step_with_sample(
+                    &mut tick.capturer, vision, pad, collect,
+                ) {
                     Ok(action) => (Some(format!("{action:?}")), None),
                     Err(err) => (None, Some(err.to_string())),
                 };
@@ -1830,95 +1842,35 @@ fn worker_loop_windows_tick(
                             )
                         };
                         if due {
-                            // G-YOLO.txt：可疑帧同写 YOLO 标注（整帧丢弃时返回
-                            // `None`，不记保存、不记日志）。
-                            let (detects, words, screen) = lock(engine)
-                                .as_ref()
-                                .map(|e| {
-                                    (
-                                        e.last_detects().to_vec(),
-                                        e.last_words().to_vec(),
-                                        e.last_page_kind(),
-                                    )
-                                })
-                                .unwrap_or_else(|| {
-                                    (
-                                        Vec::new(),
-                                        Vec::new(),
-                                        v2_bot::match_brain::PageKind::Unknown,
-                                    )
-                                });
-                            if let Some(p) = sampling::save_latest_frame_with_labels(
+                            if let Some(p) = sampling::save_unpaired_diagnostic(
                                 &tick.data_dir,
                                 &tick.ring,
-                                "error",
-                                &error_desc.clone().unwrap_or_default(),
-                                &detects,
-                                &words,
-                                screen,
+                                error_desc.as_deref().unwrap_or_default(),
                             ) {
-                                lock(state)
-                                    .push_log("info", format!("可疑帧已保存：{}", p.display()));
+                                lock(state).push_log(
+                                    "info",
+                                    format!("识别失败截图（仅诊断，不用于训练）：{}", p.display()),
+                                );
                                 tick.sampling
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .note_saved(Instant::now());
+                                    .note_diagnostic_saved();
                             }
                         }
                     }
                 }
             }
-            // G25-①：手动采样（按间隔落盘）。`active` 只由
-            // `manual_sample_start/stop` 命令改；这里只读配置里的间隔
-            //（改配置后下一拍即生效，不用等重启）。
-            {
-                let cfg = lock(engine).as_ref().map(|e| {
-                    (
-                        e.config().frame_dump.interval_ms,
-                        e.config().learning.max_frames_per_day,
-                    )
-                });
-                if let Some((interval_ms, max_per_day)) = cfg {
-                    let due = {
-                        let mut s = tick.sampling.lock().unwrap_or_else(|e| e.into_inner());
-                        s.interval_ms = interval_ms as i64;
-                        s.manual_due(Instant::now(), max_per_day.max(1) as u32)
-                    };
-                    if due {
-                        // G-YOLO.txt：手动采样同写 YOLO 标注。
-                        let (detects, words, screen) = lock(engine)
-                            .as_ref()
-                            .map(|e| {
-                                (
-                                    e.last_detects().to_vec(),
-                                    e.last_words().to_vec(),
-                                    e.last_page_kind(),
-                                )
-                            })
-                            .unwrap_or_else(|| {
-                                (
-                                    Vec::new(),
-                                    Vec::new(),
-                                    v2_bot::match_brain::PageKind::Unknown,
-                                )
-                            });
-                        if sampling::save_latest_frame_with_labels(
-                            &tick.data_dir,
-                            &tick.ring,
-                            "manual",
-                            "手动采样",
-                            &detects,
-                            &words,
-                            screen,
-                        )
-                        .is_some()
-                        {
-                            tick.sampling
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .note_saved(Instant::now());
-                        }
-                    }
+            // A due manual sample retries on later ticks if evidence was
+            // cached, absent, or black. Nothing is written to the training directory.
+            if let Some(paired) = sample {
+                let active = tick.sampling.lock().unwrap_or_else(|e| e.into_inner()).active;
+                if active && sampling::save_training_frame(
+                    &tick.data_dir, "manual", "手动采样", paired,
+                ).is_some() {
+                    tick.sampling
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .note_saved(Instant::now());
                 }
             }
             Some((stopped, had_error, outcome.restart_requested))

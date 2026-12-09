@@ -295,6 +295,39 @@ pub struct HotApplyReport {
 /// `clippy::type_complexity`，故抽成别名。
 type PerfTraceSink = Box<dyn FnMut(&str) + Send>;
 
+/// An owned capture and the fresh inference computed on that exact capture.
+pub struct TrainingFrame {
+    frame: Frame,
+    observation: Observation,
+    page: PageKind,
+}
+
+impl TrainingFrame {
+    pub fn into_parts(self) -> (Frame, Observation, PageKind) {
+        (self.frame, self.observation, self.page)
+    }
+
+    fn from_fresh(
+        frame: Frame,
+        observation: Observation,
+        classify: impl FnOnce(&Observation) -> PageKind,
+        fresh_ocr: bool,
+        fresh_yolo: bool,
+    ) -> Option<Self> {
+        if !fresh_ocr || !fresh_yolo || observation.evidence_stale || observation.mostly_black {
+            return None;
+        }
+        let page = classify(&observation);
+        Some(Self { frame, observation, page })
+    }
+}
+
+struct ObservedFrame {
+    observation: Observation,
+    fresh_ocr: bool,
+    fresh_yolo: bool,
+}
+
 pub struct BotEngine {
     cfg: AppConfig,
     popup: PopupBrain,
@@ -1998,7 +2031,7 @@ impl BotEngine {
         frame: &Frame,
         vision: &mut Vision,
     ) -> Result<Observation, EngineError> {
-        self.observe_with_request(frame, vision, false)
+        self.observe_with_request(frame, vision, false).map(|result| result.observation)
     }
 
     fn observe_with_request(
@@ -2006,7 +2039,7 @@ impl BotEngine {
         frame: &Frame,
         vision: &mut Vision,
         force_ocr: bool,
-    ) -> Result<Observation, EngineError> {
+    ) -> Result<ObservedFrame, EngineError> {
         let base_interval = self.cfg.timing.ocr_interval_ms.max(0) as u128;
         self.steady_observation_skipped = false;
         self.last_ocr_cost = None;
@@ -2044,11 +2077,15 @@ impl BotEngine {
         let input_due = steady_match && !self.paused && self.idle_tap_due();
         if steady_match && !periodic && !input_due {
             self.steady_observation_skipped = true;
-            return Ok(Observation {
-                evidence_stale: true,
-                width: frame.w,
-                height: frame.h,
-                ..Observation::default()
+            return Ok(ObservedFrame {
+                observation: Observation {
+                    evidence_stale: true,
+                    width: frame.w,
+                    height: frame.h,
+                    ..Observation::default()
+                },
+                fresh_ocr: false,
+                fresh_yolo: false,
             });
         }
 
@@ -2127,9 +2164,10 @@ impl BotEngine {
         } else {
             self.last_words.clone()
         };
+        let fresh_yolo = detect_enabled && self.last_detect_frame != Some(frame_key);
         let detects = if !detect_enabled {
             Vec::new()
-        } else if self.last_detect_frame != Some(frame_key) {
+        } else if fresh_yolo {
             let score_thresh = if self.cfg.yolo.score_threshold > 0.0 {
                 self.cfg.yolo.score_threshold as f32
             } else {
@@ -2234,7 +2272,7 @@ impl BotEngine {
             }
         }
         obs.popup_buttons = PopupBrain::find_buttons_with_frame(&obs, frame);
-        Ok(obs)
+        Ok(ObservedFrame { observation: obs, fresh_ocr, fresh_yolo })
     }
 
     fn early_ui_refresh_due(pending: bool, changed: bool, interval: u128, attempted: Option<Instant>) -> bool {
@@ -2474,6 +2512,18 @@ impl BotEngine {
         vision: &mut Vision,
         pad: &mut dyn PadSink,
     ) -> Result<BotAction, EngineError> {
+        self.run_step_with_sample(capturer, vision, pad, None::<fn(TrainingFrame)>)
+    }
+
+    /// As `run_step`, with an optional consumer for a fresh, same-capture sample.
+    /// The consumer runs after controller execution; it must not do blocking I/O.
+    pub fn run_step_with_sample(
+        &mut self,
+        capturer: &mut dyn Capturer,
+        vision: &mut Vision,
+        pad: &mut dyn PadSink,
+        sample: Option<impl FnOnce(TrainingFrame)>,
+    ) -> Result<BotAction, EngineError> {
         if self.step_interrupted() {
             pad.publish(&PadState::neutral());
             pad.heartbeat(now_ms());
@@ -2488,7 +2538,7 @@ impl BotEngine {
             return Ok(BotAction::Nothing);
         }
         let t0 = Instant::now();
-        let result = self.run_step_inner(capturer, vision, pad);
+        let result = self.run_step_inner(capturer, vision, pad, sample);
         let total = t0.elapsed();
         match &result {
             Ok(_) => {
@@ -2520,6 +2570,7 @@ impl BotEngine {
         capturer: &mut dyn Capturer,
         vision: &mut Vision,
         pad: &mut dyn PadSink,
+        sample: Option<impl FnOnce(TrainingFrame)>,
     ) -> Result<BotAction, EngineError> {
         let t_cap = Instant::now();
         let _phase_guard = ClearPhase(self.phase_probe.clone());
@@ -2541,7 +2592,8 @@ impl BotEngine {
         let force_ocr = (!self.paused || self.step_once)
             && self.active.is_some_and(|i| self.scenarios[i].wants_fresh_ocr())
             && !frame.mostly_black();
-        let obs = self.observe_with_request(&frame, vision, force_ocr)?;
+        let ObservedFrame { observation: obs, fresh_ocr, fresh_yolo } =
+            self.observe_with_request(&frame, vision, force_ocr)?;
         let obs_ms = t_obs.elapsed().as_millis();
         // Native inference cannot be cancelled; do not decide an action after
         // returning from a blocked call if pause or stop arrived meanwhile.
@@ -2608,6 +2660,17 @@ impl BotEngine {
             let yolo = Self::inference_cost(self.last_yolo_cost, detect_enabled);
             let stages = line.replace("[PerfTrace]", "[性能]");
             self.emit_perf_trace(&format!("{stages} / OCR {ocr} / YOLO {yolo}"));
+        }
+        if let Some(consume) = sample {
+            if let Some(paired) = TrainingFrame::from_fresh(
+                frame,
+                obs,
+                |obs| self.match_brain.classify_with_probes(obs, &obs.probes),
+                fresh_ocr,
+                fresh_yolo,
+            ) {
+                consume(paired);
+            }
         }
         Ok(action)
     }
@@ -3236,6 +3299,33 @@ mod tests {
             h: 0.05,
             score: 0.9,
         }]
+    }
+
+    #[test]
+    fn training_frame_never_pairs_cached_or_black_evidence() {
+        for (fresh_ocr, fresh_yolo, stale, black, accepted) in [
+            (true, true, false, false, true),
+            (false, true, false, false, false),
+            (true, false, false, false, false),
+            (true, true, true, false, false),
+            (true, true, false, true, false),
+        ] {
+            let mut frame = gray_frame();
+            frame.bgra[0] = 77;
+            let mut observation = words_obs(&["当前帧"]);
+            observation.evidence_stale = stale;
+            observation.mostly_black = black;
+            let sample = TrainingFrame::from_fresh(
+                frame, observation, |_| PageKind::MatchHub, fresh_ocr, fresh_yolo,
+            );
+            assert_eq!(sample.is_some(), accepted);
+            if let Some(sample) = sample {
+                let (frame, observation, page) = sample.into_parts();
+                assert_eq!(frame.bgra[0], 77);
+                assert_eq!(observation.words[0].text, "当前帧");
+                assert_eq!(page, PageKind::MatchHub);
+            }
+        }
     }
 
     /// P1-9：OCR 连续失败时，陈旧词块只复用 3 次，第 4 次起 `observe`

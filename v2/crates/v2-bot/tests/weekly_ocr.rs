@@ -88,3 +88,76 @@ fn weekly_reward_and_intro_screen_regression_in_both_shipping_tiers() {
         assert_eq!(classify_weekly(&intro), WkScreen::EventIntro, "{tier:?}");
     }
 }
+
+#[test]
+fn sampling_consumer_gets_exact_capture_and_rejects_cached_evidence() {
+    use v2_input::pad::{PadSink, PadState};
+    use v2_vision::Capturer;
+
+    struct FixtureCapture(Option<Frame>);
+    impl Capturer for FixtureCapture {
+        fn next_frame(&mut self, _: u32) -> std::io::Result<Option<Frame>> {
+            Ok(self.0.take())
+        }
+        fn backend_name(&self) -> &'static str {
+            "test"
+        }
+        fn recycle(&mut self, _: Vec<u8>) {}
+    }
+
+    struct NoInput;
+    impl PadSink for NoInput {
+        fn publish(&mut self, _: &PadState) {}
+        fn heartbeat(&mut self, _: u64) {}
+        fn panic_release(&mut self) {}
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let mut vision = Vision::from_models_dir(
+        &root.join("src/EfootballBot/models"),
+        default_ep(),
+        VisionOptions::default(),
+    )
+    .expect("load bundled OCR and YOLO");
+    let file = root.join("tests/EfootballBot.Tests/TestData/weekly/weekly_event_home.png");
+    let (bgra, w, h) = load_image_bgra(&file).expect("load fixture");
+    let make_frame = || Frame {
+        w,
+        h,
+        stride: w * 4,
+        bgra: bgra.clone(),
+        dbg: "fixture_capture".into(),
+    };
+    let mut cfg = AppConfig::default();
+    cfg.yolo.enabled = true;
+    cfg.timing.ocr_interval_ms = 60_000;
+    let expected = BotEngine::new(cfg.clone())
+        .observe(&make_frame(), &mut vision)
+        .expect("infer directly from fixture");
+    let mut engine = BotEngine::new(cfg);
+    let mut paired = None;
+    engine
+        .run_step_with_sample(
+            &mut FixtureCapture(Some(make_frame())),
+            &mut vision,
+            &mut NoInput,
+            Some(|sample| paired = Some(sample)),
+        )
+        .expect("process capture");
+    let (frame, obs, _) = paired.expect("fresh inference yields a sample").into_parts();
+    assert_eq!(frame.bgra, bgra);
+    assert!(!expected.words.is_empty());
+    assert_eq!(obs.joined_text(), expected.joined_text());
+    assert_eq!(obs.detects.len(), expected.detects.len());
+
+    for capture in [None, Some(make_frame())] {
+        engine
+            .run_step_with_sample(
+                &mut FixtureCapture(capture),
+                &mut vision,
+                &mut NoInput,
+                Some(|_| panic!("no new evidence must not yield a training sample")),
+            )
+            .expect("no sample is not an engine error");
+    }
+}

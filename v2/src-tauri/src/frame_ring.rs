@@ -2,9 +2,9 @@
 //!
 //! - worker 线程持有的捕获器外面包一层 [`TappingCapturer`]（Windows-only）：
 //!   每 500ms 把缩到 ≤640 宽的快照写进共享缓冲（最新 1 帧），
-//!   宿主侧 `preview_frame` / 诊断包 / 采样都从这里取图，与 bot 决策解耦——
+//!   宿主侧 `preview_frame` / 诊断包从这里取图，与 bot 决策解耦——
 //!   取帧失败、编码失败都不影响挂机。
-//! - 预览、采样和诊断首次读取时生成 PNG，其他读取者复用同一份编码。
+//! - 预览和诊断首次读取时生成 PNG，其他读取者复用同一份编码。
 //! - [`StaleTracker`] 是纯逻辑（跨平台可单测）：`LastFrameAt` 超 10s 无新帧即
 //!   判定陈旧（与 C# `ObservationService.StaleFrameMs=10000` 同口径）；
 //!   黑帧另计：连续得到黑帧 12s 时请求切换捕获后端，短暂过场不处理。
@@ -54,6 +54,14 @@ impl LatestFrame {
             black,
             at,
         }
+    }
+
+    /// Resize the given capture, not the latest preview. Used for paired samples.
+    pub fn from_capture(frame: &v2_vision::Frame, black: bool) -> Option<Self> {
+        let (rgb, w, h) = downsample_rgb(
+            &frame.bgra, frame.w, frame.h, frame.stride, PREVIEW_MAX_WIDTH,
+        )?;
+        Some(Self::new(rgb, w, h, black, SystemTime::now()))
     }
 
     pub fn png(&self) -> Option<&[u8]> {
