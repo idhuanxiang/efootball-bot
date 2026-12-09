@@ -2,8 +2,8 @@
 //!
 //! 编排（停捕获 → 杀整棵进程树 → 拉起 → 等窗口 → 重绑）放在 `bot_host.rs` 的
 //! worker 循环里（它持有捕获器/停靠器/引擎）；这里只放可单测的 Win32 助手：
-//! - `kill_game_tree`：taskkill 杀整棵进程树，等 15s（C# `KILL_WAIT_MS`）；
-//! - `wait_for_game_window`：等窗口 120s 且客户区 >100×100（C# `WINDOW_WAIT_MS`）；
+//! - `kill_game_tree_stop_aware`：taskkill 杀整棵进程树，等 15s（C# `KILL_WAIT_MS`）；
+//! - `wait_for_game_window_stop_aware`：可取消地等窗口 120s 且客户区 >100×100（C# `WINDOW_WAIT_MS`）；
 //! - `is_elevated`：是否提权（未提权时杀进程/移窗口可能被 UIPI 挡，报错要明说）。
 //!
 //! 超时取值的合理性（与 C# 对照）：杀进程等 15s——正常退出 1–2s，
@@ -15,6 +15,7 @@
 //! 这些路径——`dead_code` 是预期内的，`allow` 在此是有意的。
 #![allow(dead_code)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// 杀进程树后等进程退出的上限（C# `KILL_WAIT_MS = 15000`）。
@@ -80,15 +81,7 @@ pub fn is_game_running() -> bool {
     false
 }
 
-/// 杀整棵进程树并等进程退出。
-/// 返回 `(进程已退干净, 说明)`：未退干净时调用方应放弃重启并恢复停靠
-///（C# `RestartGameAsync` 同款：`if (!stopped) { ResumeParkingWatchdogAfterRestartFailure(); return false; }`）。
-#[cfg(target_os = "windows")]
-pub fn kill_game_tree() -> (bool, String) {
-    kill_game_tree_stop_aware(|| false)
-}
-
-/// 同 `kill_game_tree`，但等待进程退出期间每 300ms 查一次 `should_stop`。
+/// 杀整棵进程树并等进程退出；等待期间每 300ms 检查一次 `should_stop`。
 /// 用户点停止时立刻返回，不再把 worker 拖满 15s（G11 唯一不可中断的等待）。
 /// 返回第二个元素以「已取消」开头时，调用方应直接放弃重启而不是当成失败。
 #[cfg(target_os = "windows")]
@@ -130,14 +123,6 @@ where
     (
         false,
         "15s 内游戏进程未退干净（可能卡在写存档/子进程），放弃重启".to_string(),
-    )
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn kill_game_tree() -> (bool, String) {
-    (
-        false,
-        "重启游戏仅支持 Windows（需杀游戏进程树）".to_string(),
     )
 }
 
@@ -274,14 +259,18 @@ pub fn relaunch_elevated() -> Result<(), String> {
 
 /// 等游戏窗口出现且客户区 >100×100（C# `WaitForGameWindowAsync` 同款）。
 /// `find` 由调用方传入（宿主侧的 `find_game_window`），便于单测注入假窗口。
-/// 返回 `(hwnd, 标题)`；超时返回 `None`。
-pub fn wait_for_game_window(
+/// 返回 `(hwnd, 标题)`；超时或停止时返回 `None`。
+pub(crate) fn wait_for_game_window_stop_aware(
     find: &dyn Fn() -> Option<(isize, String)>,
     client_size_of: &dyn Fn(isize) -> Option<(i32, i32)>,
+    stop: &AtomicBool,
     timeout: Duration,
 ) -> Option<(isize, String)> {
     let deadline = Instant::now() + timeout;
     loop {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
         if let Some((hwnd, title)) = find() {
             if let Some((w, h)) = client_size_of(hwnd) {
                 if w > MIN_CLIENT_SIZE && h > MIN_CLIENT_SIZE {
@@ -304,7 +293,7 @@ mod tests {
     #[test]
     fn wait_returns_when_client_big_enough() {
         let calls = AtomicUsize::new(0);
-        let found = wait_for_game_window(
+        let found = wait_for_game_window_stop_aware(
             &|| Some((1234, "eFootball".to_string())),
             &|_| {
                 // 前两次客户区太小（启动中），第三次达标。
@@ -315,6 +304,7 @@ mod tests {
                     Some((1280, 720))
                 }
             },
+            &AtomicBool::new(false),
             Duration::from_secs(10),
         );
         assert_eq!(found, Some((1234, "eFootball".to_string())));
@@ -324,10 +314,26 @@ mod tests {
     #[test]
     fn wait_times_out_honestly() {
         let start = Instant::now();
-        let found = wait_for_game_window(&|| None, &|_| None, Duration::from_millis(1100));
+        let found = wait_for_game_window_stop_aware(
+            &|| None,
+            &|_| None,
+            &AtomicBool::new(false),
+            Duration::from_millis(1100),
+        );
         assert!(found.is_none());
         // 轮询 500ms：1100ms 超时约 2–3 拍，不应无限等。
         assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn wait_cancels_before_reading_a_window() {
+        let found = wait_for_game_window_stop_aware(
+            &|| panic!("must not inspect the window after stop"),
+            &|_| None,
+            &AtomicBool::new(true),
+            Duration::from_secs(120),
+        );
+        assert!(found.is_none());
     }
 
     #[test]
@@ -336,7 +342,6 @@ mod tests {
         {
             assert!(!is_game_running());
             assert!(!is_elevated());
-            assert!(!kill_game_tree().0);
         }
     }
 }

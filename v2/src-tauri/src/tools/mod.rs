@@ -2573,17 +2573,16 @@ pub async fn manual_stop_report(app: AppHandle, note: Option<String>) -> Result<
 }
 
 fn manual_stop_report_inner(host: &BotHost, note: Option<String>) -> Result<ManualStopReport, String> {
-    // 先取帧（停止前取，停机后帧环不再更新）。
-    let shot = host.preview_frame().ok();
+    // Capture the frame handle before stop, then write its cached PNG directly.
+    let shot = host.latest_preview_frame();
     host.stop();
     let dir = report_dir(host, "manual-stop")?;
     let redactor = diagnostics::Redactor::new(&host.config_json());
     let mut files: Vec<PathBuf> = Vec::new();
     let mut shot_path = String::new();
-    if let Some(frame) = shot {
-        let bytes = base64_decode(&frame.png_base64);
+    if let Some(bytes) = shot.as_ref().and_then(|frame| frame.png()) {
         let path = dir.join("screenshot.png");
-        if !bytes.is_empty() && fs::write(&path, &bytes).is_ok() {
+        if !bytes.is_empty() && fs::write(&path, bytes).is_ok() {
             shot_path = path.to_string_lossy().into_owned();
             files.push(path);
         }
@@ -2863,47 +2862,6 @@ pub async fn list_samples(
     .map_err(|e| format!("采样列表任务异常终止：{e}"))
 }
 
-/// 最小 base64 解码（`preview_frame` 的 PNG base64 还原成字节；非法字符忽略）。
-fn base64_decode(s: &str) -> Vec<u8> {
-    fn val(c: u8) -> Option<u8> {
-        match c {
-            b'A'..=b'Z' => Some(c - b'A'),
-            b'a'..=b'z' => Some(c - b'a' + 26),
-            b'0'..=b'9' => Some(c - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-    let clean: Vec<u8> = s
-        .bytes()
-        .filter(|&c| val(c).is_some() || c == b'=')
-        .collect();
-    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
-    for chunk in clean.chunks(4) {
-        if chunk.len() < 4 {
-            break;
-        }
-        let mut n: u32 = 0;
-        let mut pad = 0;
-        for (i, &c) in chunk.iter().enumerate() {
-            if c == b'=' {
-                pad += 1;
-            } else {
-                n |= (val(c).unwrap_or(0) as u32) << (18 - 6 * i);
-            }
-        }
-        out.push((n >> 16) as u8);
-        if pad < 2 {
-            out.push((n >> 8) as u8);
-        }
-        if pad < 1 {
-            out.push(n as u8);
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::updates::{extract_update_zip, parse_r2_manifest, pick_v2_release};
@@ -3076,11 +3034,42 @@ mod tests {
     }
 
     #[test]
-    fn base64_roundtrip() {
-        let bytes = b"\x89PNG\r\n\x1a\nhello";
-        let encoded = crate::bot_host::base64_encode(bytes);
-        let decoded = base64_decode(&encoded);
-        assert_eq!(decoded, bytes);
+    fn manual_stop_report_writes_cached_png_and_handles_no_frame() {
+        use std::io::Read;
+        use std::sync::Arc;
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir()
+            .join(format!("v2-stop-report-{}-{stamp}", std::process::id()));
+        let frame = Arc::new(crate::frame_ring::LatestFrame::new(
+            vec![12, 34, 56], 1, 1, false, std::time::SystemTime::now(),
+        ));
+        let expected = frame.png().unwrap().to_vec();
+
+        for (label, shot) in [("with-frame", Some(frame)), ("no-frame", None)] {
+            let path = base.join(label);
+            let has_shot = shot.is_some();
+            let host = BotHost::with_report_test_frame(path, shot);
+            let report = manual_stop_report_inner(&host, Some("test".to_string())).unwrap();
+            let mut archive = zip::ZipArchive::new(fs::File::open(report.zip_path).unwrap())
+                .unwrap();
+            assert_eq!(has_shot, !report.shot_path.is_empty());
+            for name in ["runtime-log.txt", "note.txt", "env.txt"] {
+                assert!(archive.by_name(name).is_ok(), "{name}");
+            }
+            if has_shot {
+                let mut bytes = Vec::new();
+                archive.by_name("screenshot.png").unwrap().read_to_end(&mut bytes).unwrap();
+                assert_eq!(bytes, expected);
+            } else {
+                assert!(archive.by_name("screenshot.png").is_err());
+            }
+        }
+
+        let _ = fs::remove_dir_all(base);
     }
 
     #[test]

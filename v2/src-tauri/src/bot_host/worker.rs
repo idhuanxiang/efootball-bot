@@ -968,38 +968,8 @@ fn worker_loop_windows(deps: LoopDeps) {
     }
 }
 
-/// 等游戏窗口出现且客户区 >100×100（`restart::wait_for_game_window` 的
-/// 可打断版）。P1-5：原版在重启编排里等满 120s，期间不看 stop 标志——
-/// 用户在重启中点停止，worker 最长被拖 120s+，必报“2 秒内未退出”。
-/// 这里每 500ms（`restart::WINDOW_POLL` 同拍）检查一次 `stop`，置位
-/// 立即放弃。`restart.rs` 不在本组可改范围，停标志检查只能落在这里。
-/// 返回 `Some((hwnd, 标题))`；超时与被 `stop` 打断都返回 `None`，
-/// 调用方以 `stop` 是否置位区分两种 `None`。
 #[cfg(target_os = "windows")]
-pub(super) fn wait_for_game_window_stop_aware(
-    find: &dyn Fn() -> Option<(isize, String)>,
-    client_size_of: &dyn Fn(isize) -> Option<(i32, i32)>,
-    stop: &Arc<AtomicBool>,
-    timeout: Duration,
-) -> Option<(isize, String)> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            return None;
-        }
-        if let Some((hwnd, title)) = find() {
-            if let Some((w, h)) = client_size_of(hwnd) {
-                if w > restart::MIN_CLIENT_SIZE && h > restart::MIN_CLIENT_SIZE {
-                    return Some((hwnd, title));
-                }
-            }
-        }
-        if Instant::now() >= deadline {
-            return None;
-        }
-        std::thread::sleep(restart::WINDOW_POLL);
-    }
-}
+pub(super) use crate::restart::wait_for_game_window_stop_aware;
 
 /// G11：重启游戏编排（C# `BotEngine.RestartGameAsync` 分步口径）。
 /// 顺序：停停靠看门狗（不还原）→ 杀整棵进程树等 15s → 拉起（Steam→等 8s→exe）
@@ -1008,9 +978,7 @@ pub(super) fn wait_for_game_window_stop_aware(
 /// 调用方按 C# 口径决定是否停机（拉起/等窗失败 → 停机；杀不干净 → 不停机，继续跑）。
 /// P1-5：编排全程可打断——每步之间查 `stop`，等窗 120s 走
 /// `wait_for_game_window_stop_aware`；用户点停止时立即放弃重启回循环顶
-/// 退出，不再把 worker 拖到 120s+。唯一残留：`kill_game_tree` 内部的
-/// 15s 等待在 `restart.rs` 里（不在本组可改范围），停机信号若恰好落在
-/// 这 15s 内，需等它自然返回（游戏通常 1–2s 即退出，很少等满）。
+/// 退出；等待游戏进程退出时同样定期检查停止标志。
 #[cfg(target_os = "windows")]
 fn do_restart_game(
     engine: &Arc<Mutex<Option<BotEngine>>>,

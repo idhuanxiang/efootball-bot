@@ -294,6 +294,7 @@ impl TappingCapturer {
 #[cfg(target_os = "windows")]
 impl v2_vision::Capturer for TappingCapturer {
     fn next_frame(&mut self, timeout_ms: u32) -> std::io::Result<Option<v2_vision::Frame>> {
+        self.fresh_frame_black = None;
         let frame = self.inner.next_frame(timeout_ms)?;
         let now = Instant::now();
         if let Some(f) = frame.as_ref() {
@@ -315,6 +316,18 @@ impl v2_vision::Capturer for TappingCapturer {
             }
         }
         Ok(frame)
+    }
+
+    fn next_frame_with_quality(
+        &mut self,
+        timeout_ms: u32,
+    ) -> std::io::Result<Option<(v2_vision::Frame, bool)>> {
+        Ok(self.next_frame(timeout_ms)?.map(|frame| {
+            // next_frame clears the previous result and records this one.
+            // Leave it available for the worker's black-frame recovery too.
+            let black = self.fresh_frame_black.unwrap_or_else(|| frame.mostly_black());
+            (frame, black)
+        }))
     }
 
     fn backend_name(&self) -> &'static str {

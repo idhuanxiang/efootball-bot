@@ -2390,11 +2390,26 @@ impl BotHost {
         logs_inner(&self.state, limit)
     }
 
+    /// Snapshot the latest frame without holding the ring lock during encoding or I/O.
+    pub(crate) fn latest_preview_frame(&self) -> Option<Arc<frame_ring::LatestFrame>> {
+        self.frame_ring.lock().ok().and_then(|ring| ring.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_report_test_frame(
+        data_dir: PathBuf,
+        frame: Option<Arc<frame_ring::LatestFrame>>,
+    ) -> Self {
+        let host = Self::with_data_dir(data_dir);
+        *lock(&host.frame_ring) = frame;
+        host
+    }
+
     /// G30：预览帧（帧环里的最新 1 帧 PNG，base64）。无帧时返回 Err，
     /// 不返回旧帧/空白图。
     pub fn preview_frame(&self) -> Result<PreviewFrameDto, String> {
         let screen = lock(&self.state).last_screen.clone();
-        let frame = self.frame_ring.lock().ok().and_then(|g| g.clone());
+        let frame = self.latest_preview_frame();
         match frame {
             Some(f) => Ok(PreviewFrameDto {
                 png_base64: base64_encode(f.png().ok_or("预览帧编码失败")?),

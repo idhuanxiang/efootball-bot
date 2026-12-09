@@ -1,9 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
 import { MOTION_MODES, useMotion } from "../motion";
 import { THEMES, useTheme } from "../theme";
 import type { ThemeId } from "../theme";
-import { ping, friendlyInvokeError } from "../api";
-import { Card, Muted, SectionTitle, AccentButton } from "./ui";
+import { Muted } from "./ui";
 
 /** M0 主题选择器（原样迁移自 App.tsx，供设置页复用）。
  * 行内标题用 h3 text-sm：卡片标题已是 h2 text-base，行标题低一级。 */
@@ -88,54 +86,5 @@ export function MotionGate() {
         })}
       </div>
     </div>
-  );
-}
-
-/** M0 IPC ping 卡片（原样迁移自 App.tsx，供关于页复用）。 */
-export function PingCard() {
-  const [result, setResult] = useState("尚未 ping");
-  const [latencyMs, setLatencyMs] = useState<number | null>(null);
-  const [busy, setBusy] = useState(false);
-
-  const doPing = useCallback(async () => {
-    setBusy(true);
-    const started = performance.now();
-    try {
-      const res = await ping();
-      setLatencyMs(performance.now() - started);
-      setResult(res);
-    } catch (err) {
-      // 纯浏览器打开时 invoke 不可用：友好提示，不白屏。
-      setLatencyMs(null);
-      setResult(friendlyInvokeError(err));
-    } finally {
-      setBusy(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void doPing();
-  }, [doPing]);
-
-  return (
-    <Card>
-      <SectionTitle>前后端 IPC</SectionTitle>
-      <Muted>
-        调用 Rust 端 <code>ping</code> 命令，挂载时自动 ping 一次。
-      </Muted>
-      <div className="mt-4 flex flex-wrap items-center gap-3">
-        <AccentButton onClick={() => void doPing()} disabled={busy}>
-          {busy ? "Ping 中…" : "Ping"}
-        </AccentButton>
-        <span className="text-sm">
-          结果：<code>{result}</code>
-        </span>
-        {latencyMs !== null && (
-          <span className="text-sm" style={{ color: "var(--text-secondary)" }}>
-            往返 {latencyMs.toFixed(1)} ms
-          </span>
-        )}
-      </div>
-    </Card>
   );
 }

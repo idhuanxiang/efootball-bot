@@ -5,7 +5,7 @@ import { singleFlight } from "./statusPolling";
  * v2 M3 — 全部 Tauri 命令集中在这里，页面只调 api.ts，不直接散写 invoke。
  * 命令名与字段名与后端工人约定一致（见任务书），一字不差。
  *
- * 后端命令除 ping 外尚未接线（M3 后端接线中）：invoke 失败时抛错，
+ * invoke 失败时抛错，
  * 页面捕获后友好降级，绝不白屏、绝不编造数据。
  */
 
@@ -631,10 +631,6 @@ async function callTimed<T>(
   }
 }
 
-export async function ping(): Promise<string> {
-  return call<string>("ping");
-}
-
 export async function listModules(): Promise<BotModule[]> {
   return call<BotModule[]>("list_modules");
 }
@@ -685,10 +681,6 @@ export async function getConfig(): Promise<AppConfig> {
     throw new Error("后端 get_config 未返回有效配置（返回为空）");
   }
   return cfg;
-}
-
-export async function setConfig(config: AppConfig): Promise<void> {
-  return call<void>("set_config", { config });
 }
 
 export function changedConfigFields(before: unknown, after: object): Record<string, unknown> {
@@ -988,11 +980,6 @@ export async function deleteLogFile(path: string): Promise<OkMessage> {
 
 // --- 第四波前端补齐：预览 / 换人测试 / LAN / 手动采样 -----------------------
 
-/** G30：帧环最新 1 帧（PNG base64）；无帧时抛错，调用方按“暂无预览帧”展示。 */
-export async function previewFrame(): Promise<PreviewFrameDto> {
-  return call<PreviewFrameDto>("preview_frame");
-}
-
 /**
  * 条件取帧：把上一次的时间戳带回去，帧没换时后端返回 null。
  * 预览 200ms 一拍但帧 500ms 才更新一次，这样能省掉重复 PNG 编码和
@@ -1083,85 +1070,6 @@ export async function manualSampleStart(): Promise<OkMessage> {
 export async function manualSampleStop(): Promise<OkMessage> {
   return call<OkMessage>("manual_sample_stop");
 }
-
-/** B6：一条磁盘样本的元数据（`list_samples` 返回；不含图片字节）。 */
-export interface SampleItem {
-  path: string;
-  rel_path: string;
-  name: string;
-  source: string;
-  kind: string;
-  at: string;
-  width: number;
-  height: number;
-  black: boolean;
-  detail: string;
-  labels_verdict: string | null;
-  labels_clean: number;
-  labels_review: number;
-  has_txt: boolean;
-}
-
-export interface SampleList {
-  items: SampleItem[];
-  total: number;
-}
-
-/**
- * B6：采样文件列表——扫描 `data/captures/<日期>/` 与 `data/suspicious/`，
- * 按来源/kind/日期过滤，最新在前（默认 100 条）。
- */
-export async function listSamples(
-  opts: {
-    source?: string;
-    kind?: string;
-    date?: string;
-    limit?: number;
-  } = {},
-): Promise<SampleList> {
-  return call<SampleList>("list_samples", {
-    source: opts.source ?? null,
-    kind: opts.kind ?? null,
-    date: opts.date ?? null,
-    limit: opts.limit ?? null,
-  });
-}
-
-// ---- 权限自检与提权重启（后台停靠 / ViGEm 需要管理员） ----
-
-/** 本程序与游戏进程的提权状态。 */
-export interface ElevationInfo {
-  /** 本程序是否以管理员运行。 */
-  elevated: boolean;
-  /** 是否找到游戏窗口（找不到时 game_elevated 恒为 null）。 */
-  game_running: boolean;
-  /** 游戏是否提权：null = 未知（进程已退出或句柄打不开）。 */
-  game_elevated: boolean | null;
-}
-
-export async function getElevation(): Promise<ElevationInfo> {
-  return call<ElevationInfo>("get_elevation");
-}
-
-/** 开始挂机前的停靠预检（blocked = 开了停靠但移不动窗口）。 */
-export interface ParkPreflight {
-  park_enabled: boolean;
-  elevated: boolean;
-  game_running: boolean;
-  game_elevated: boolean | null;
-  blocked: boolean;
-  reason: string;
-}
-
-export async function parkPreflight(): Promise<ParkPreflight> {
-  return call<ParkPreflight>("park_preflight");
-}
-
-/** 以管理员身份重启本程序（弹一次 UAC；成功后本进程约 1.2 秒后退出）。 */
-export async function relaunchElevated(): Promise<void> {
-  await call<null>("relaunch_elevated");
-}
-
 
 export interface FlowCollectionStatus {
   running: boolean;

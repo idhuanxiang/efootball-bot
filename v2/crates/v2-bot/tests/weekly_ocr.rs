@@ -94,15 +94,25 @@ fn sampling_consumer_gets_exact_capture_and_rejects_cached_evidence() {
     use v2_input::pad::{PadSink, PadState};
     use v2_vision::Capturer;
 
-    struct FixtureCapture(Option<Frame>);
+    struct FixtureCapture {
+        frame: Option<Frame>,
+        returned: Vec<Vec<u8>>,
+    }
+    impl FixtureCapture {
+        fn new(frame: Option<Frame>) -> Self {
+            Self { frame, returned: Vec::new() }
+        }
+    }
     impl Capturer for FixtureCapture {
         fn next_frame(&mut self, _: u32) -> std::io::Result<Option<Frame>> {
-            Ok(self.0.take())
+            Ok(self.frame.take())
         }
         fn backend_name(&self) -> &'static str {
             "test"
         }
-        fn recycle(&mut self, _: Vec<u8>) {}
+        fn recycle(&mut self, buf: Vec<u8>) {
+            self.returned.push(buf);
+        }
     }
 
     struct NoInput;
@@ -136,28 +146,39 @@ fn sampling_consumer_gets_exact_capture_and_rejects_cached_evidence() {
         .expect("infer directly from fixture");
     let mut engine = BotEngine::new(cfg);
     let mut paired = None;
+    let mut capture = FixtureCapture::new(Some(make_frame()));
     engine
         .run_step_with_sample(
-            &mut FixtureCapture(Some(make_frame())),
+            &mut capture,
             &mut vision,
             &mut NoInput,
             Some(|sample| paired = Some(sample)),
         )
         .expect("process capture");
+    assert!(capture.returned.is_empty(), "sample owns the original buffer");
     let (frame, obs, _) = paired.expect("fresh inference yields a sample").into_parts();
     assert_eq!(frame.bgra, bgra);
     assert!(!expected.words.is_empty());
     assert_eq!(obs.joined_text(), expected.joined_text());
     assert_eq!(obs.detects.len(), expected.detects.len());
 
-    for capture in [None, Some(make_frame())] {
+    for (frame, expect_recycle) in [(None, false), (Some(make_frame()), true)] {
+        let mut capture = FixtureCapture::new(frame);
         engine
             .run_step_with_sample(
-                &mut FixtureCapture(capture),
+                &mut capture,
                 &mut vision,
                 &mut NoInput,
                 Some(|_| panic!("no new evidence must not yield a training sample")),
             )
             .expect("no sample is not an engine error");
+        if expect_recycle {
+            assert_eq!(capture.returned, vec![bgra.clone()]);
+        } else {
+            assert!(capture.returned.is_empty());
+        }
     }
+    let mut capture = FixtureCapture::new(Some(make_frame()));
+    engine.run_step(&mut capture, &mut vision, &mut NoInput).unwrap();
+    assert_eq!(capture.returned, vec![bgra]);
 }

@@ -229,6 +229,14 @@ impl Frame {
 pub trait Capturer {
     /// 取一帧；超时/无新帧返回 `Ok(None)`。
     fn next_frame(&mut self, timeout_ms: u32) -> io::Result<Option<Frame>>;
+    /// Capture and check the same frame. A decorator that already inspected
+    /// the returned pixels can supply its result without a second scan.
+    fn next_frame_with_quality(&mut self, timeout_ms: u32) -> io::Result<Option<(Frame, bool)>> {
+        Ok(self.next_frame(timeout_ms)?.map(|frame| {
+            let black = frame.mostly_black();
+            (frame, black)
+        }))
+    }
     /// 后端名：`"dxgi"` 或 `"wgc"`。
     fn backend_name(&self) -> &'static str;
     /// 当导航已发键时，等待该动作之后采集的画面。

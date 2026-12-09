@@ -150,10 +150,25 @@ impl From<io::Error> for EngineError {
 fn capture_with_released_input(
     capturer: &mut dyn Capturer,
     pad: &mut dyn PadSink,
-) -> io::Result<Option<Frame>> {
+) -> io::Result<Option<(Frame, bool)>> {
     pad.publish(&PadState::neutral());
     pad.heartbeat(now_ms());
-    capturer.next_frame(CAPTURE_TIMEOUT_MS)
+    capturer.next_frame_with_quality(CAPTURE_TIMEOUT_MS)
+}
+
+/// Return borrowed capture storage even on early exits and inference errors.
+/// A frame whose ownership moved to an asynchronous sample cannot be reused.
+struct RecyclableCapture<'a> {
+    source: &'a mut dyn Capturer,
+    frame: Option<Frame>,
+}
+
+impl Drop for RecyclableCapture<'_> {
+    fn drop(&mut self) {
+        if let Some(frame) = self.frame.take() {
+            self.source.recycle(frame.bgra);
+        }
+    }
 }
 
 fn now_ms() -> u64 {
@@ -314,7 +329,7 @@ impl TrainingFrame {
     }
 
     fn from_fresh(
-        frame: Frame,
+        frame: &mut Option<Frame>,
         observation: Observation,
         classify: impl FnOnce(&Observation) -> PageKind,
         fresh_ocr: bool,
@@ -323,6 +338,7 @@ impl TrainingFrame {
         if !fresh_ocr || !fresh_yolo || observation.evidence_stale || observation.mostly_black {
             return None;
         }
+        let frame = frame.take()?;
         let page = classify(&observation);
         Some(Self { frame, observation, page })
     }
@@ -2062,6 +2078,16 @@ impl BotEngine {
         vision: &mut Vision,
         force_ocr: bool,
     ) -> Result<ObservedFrame, EngineError> {
+        self.observe_with_quality(frame, vision, force_ocr, None)
+    }
+
+    fn observe_with_quality(
+        &mut self,
+        frame: &Frame,
+        vision: &mut Vision,
+        force_ocr: bool,
+        captured_black: Option<bool>,
+    ) -> Result<ObservedFrame, EngineError> {
         let base_interval = self.cfg.timing.ocr_interval_ms.max(0) as u128;
         self.steady_observation_skipped = false;
         self.last_ocr_cost = None;
@@ -2120,7 +2146,7 @@ impl BotEngine {
         }
 
         let frame_key = Self::evidence_frame_key(frame);
-        let mostly_black = frame.mostly_black();
+        let mostly_black = captured_black.unwrap_or_else(|| frame.mostly_black());
         let detect_enabled = self.cfg.yolo.enabled && vision.yolo.is_some();
         let ocr_changed = self.last_ocr_frame != Some(frame_key);
         let popup_or_transition = quick.is_some_and(|q| {
@@ -2703,9 +2729,11 @@ impl BotEngine {
         self.phase_probe.mark(EnginePhase::Capture);
         let frame = capture_with_released_input(capturer, pad)?;
         let cap_ms = t_cap.elapsed().as_millis();
-        let Some(frame) = frame else {
+        let Some((frame, mostly_black)) = frame else {
             return Ok(BotAction::Nothing);
         };
+        let mut captured = RecyclableCapture { source: capturer, frame: Some(frame) };
+        let frame = captured.frame.as_ref().expect("captured frame is still owned");
         // P1-5：停机信号已置位时跳过本拍的感知与执行——OCR 约 771ms
         //（真机实测）不可打断，刚置位就又花一拍做 OCR 才退出，是 2s
         // join 超时吃紧的原因之一；上一拍结束时手柄已是中性状态，
@@ -2717,9 +2745,9 @@ impl BotEngine {
         let t_obs = Instant::now();
         let force_ocr = (!self.paused || self.step_once)
             && self.active.is_some_and(|i| self.scenarios[i].wants_fresh_ocr())
-            && !frame.mostly_black();
+            && !mostly_black;
         let ObservedFrame { observation: obs, fresh_ocr, fresh_yolo } =
-            self.observe_with_request(&frame, vision, force_ocr)?;
+            self.observe_with_quality(frame, vision, force_ocr, Some(mostly_black))?;
         let obs_ms = t_obs.elapsed().as_millis();
         // Native inference cannot be cancelled; do not decide an action after
         // returning from a blocked call if pause or stop arrived meanwhile.
@@ -2746,7 +2774,7 @@ impl BotEngine {
             self.stop_note = Some(note.into());
             if let Some(consume) = sample {
                 if let Some(paired) = TrainingFrame::from_fresh(
-                    frame, obs, |obs| self.match_brain.classify_with_probes(obs, &obs.probes),
+                    &mut captured.frame, obs, |obs| self.match_brain.classify_with_probes(obs, &obs.probes),
                     fresh_ocr, fresh_yolo,
                 ) {
                     consume(paired);
@@ -2763,7 +2791,7 @@ impl BotEngine {
                 return None;
             }
             let words = vision.reread_fragments(&frame.as_bgra(), &base.words)?;
-            Some(Self::enrich_fragment_ocr(base, &frame, words))
+            Some(Self::enrich_fragment_ocr(base, frame, words))
         };
         let action = self.tick_with_fragment_reread(&obs, &mut reread);
         let tick_ms = t_tick.elapsed().as_millis();
@@ -2784,7 +2812,7 @@ impl BotEngine {
                     | BotAction::Confirm | BotAction::Back
             );
         if navigation_input {
-            capturer.discard_frames_before(t_exec);
+            captured.source.discard_frames_before(t_exec);
         }
         if !matches!(action.inner(), BotAction::Nothing | BotAction::Wait(_) | BotAction::IdleTap) {
             self.pending_ui_refresh = true;
@@ -2797,7 +2825,7 @@ impl BotEngine {
             let page = self.last_page.describe();
             self.emit_perf_trace(&format!("[决策] 界面：{page} / {action:?} / 执行 {exec_ms}ms"));
             if self.last_page == PageKind::MatchHub {
-                let (_, focus_diag) = crate::probes::find_focused_slot_with_diag(&frame);
+                let (_, focus_diag) = crate::probes::find_focused_slot_with_diag(frame);
                 let titles = crate::hub_tiles::collect_tiles_for_focus(&obs);
                 self.emit_perf_trace(&format!(
                     "[比赛页定位] {} · 焦点={:?} {focus_diag} · 标题={titles:?}",
@@ -2817,7 +2845,7 @@ impl BotEngine {
         }
         if let Some(consume) = sample {
             if let Some(paired) = TrainingFrame::from_fresh(
-                frame,
+                &mut captured.frame,
                 obs,
                 |obs| self.match_brain.classify_with_probes(obs, &obs.probes),
                 fresh_ocr,
@@ -3466,6 +3494,51 @@ mod tests {
     }
 
     #[test]
+    fn capture_storage_returns_on_inference_failure_and_after_capture_stop() {
+        struct Fixture {
+            frame: Option<Frame>,
+            released: Vec<Vec<u8>>,
+            stop_on_capture: Option<Arc<AtomicBool>>,
+        }
+        impl Capturer for Fixture {
+            fn next_frame(&mut self, _: u32) -> io::Result<Option<Frame>> {
+                if let Some(stop) = &self.stop_on_capture {
+                    stop.store(true, Ordering::Release);
+                }
+                Ok(self.frame.take())
+            }
+            fn backend_name(&self) -> &'static str { "fixture" }
+            fn recycle(&mut self, buf: Vec<u8>) { self.released.push(buf); }
+        }
+        struct NoInput;
+        impl PadSink for NoInput {
+            fn publish(&mut self, state: &PadState) { assert_eq!(*state, PadState::neutral()); }
+            fn heartbeat(&mut self, _: u64) {}
+            fn panic_release(&mut self) {}
+        }
+        let mut vision = yolo_only_vision();
+        for stop_on_capture in [false, true] {
+            let mut engine = test_engine();
+            let stop = Arc::new(AtomicBool::new(false));
+            engine.set_stop_flag(stop.clone());
+            let frame = gray_frame();
+            let pixels = frame.bgra.clone();
+            let mut capture = Fixture {
+                frame: Some(frame),
+                released: Vec::new(),
+                stop_on_capture: stop_on_capture.then_some(stop),
+            };
+            let res = engine.run_step_inner(&mut capture, &mut vision, &mut NoInput, None::<fn(TrainingFrame)>);
+            if stop_on_capture {
+                assert!(matches!(res, Ok(BotAction::Nothing)));
+            } else {
+                assert!(matches!(res, Err(EngineError::Inference(_))));
+            }
+            assert_eq!(capture.released, vec![pixels]);
+        }
+    }
+
+    #[test]
     fn training_frame_never_pairs_cached_or_black_evidence() {
         for (fresh_ocr, fresh_yolo, stale, black, accepted) in [
             (true, true, false, false, true),
@@ -3479,10 +3552,12 @@ mod tests {
             let mut observation = words_obs(&["当前帧"]);
             observation.evidence_stale = stale;
             observation.mostly_black = black;
+            let mut owned = Some(frame);
             let sample = TrainingFrame::from_fresh(
-                frame, observation, |_| PageKind::MatchHub, fresh_ocr, fresh_yolo,
+                &mut owned, observation, |_| PageKind::MatchHub, fresh_ocr, fresh_yolo,
             );
             assert_eq!(sample.is_some(), accepted);
+            assert_eq!(owned.is_none(), accepted);
             if let Some(sample) = sample {
                 let (frame, observation, page) = sample.into_parts();
                 assert_eq!(frame.bgra[0], 77);
