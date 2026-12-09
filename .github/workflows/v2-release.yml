@@ -133,20 +133,36 @@ jobs:
           $cur = $tag.TrimStart('v')
           $prevTag = $null
           try {
-            $rels = gh release list --limit 30 --json tagName | ConvertFrom-Json
-            $prevTag = ($rels | Where-Object { $_.tagName -ne $tag -and $_.tagName -like 'v2.*' } | Select-Object -First 1).tagName
+            $prevTag = gh release list --limit 30 --json tagName,isDraft,isPrerelease |
+              python -c "import json,sys; sys.path.insert(0,'tools'); from publish_v2_release import previous_release_tag; print(previous_release_tag(sys.argv[1], json.load(sys.stdin)))" $cur
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to resolve previous V2 release' }
           } catch { Write-Host "list v2 releases failed: $_" }
           if (-not $prevTag) { Write-Host '没有上一个 v2 Release，跳过差量补丁'; exit 0 }
           $prev = $prevTag.TrimStart('v')
           Write-Host "v2 delta: prev=$prev cur=$cur"
-          New-Item -ItemType Directory -Force prev-v2 | Out-Null
-          gh release download $prevTag --pattern "EfootballBot-$prev.exe" --dir prev-v2 --clobber
-          if (-not (Test-Path "prev-v2/EfootballBot-$prev.exe")) {
-            Write-Host "上一版 $prevTag 未找到 EfootballBot-$prev.exe，跳过差量补丁"
+          $portable = "EfootballBot-$prev.exe"
+          $previous = gh release view $prevTag --json assets | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read previous portable asset metadata' }
+          $asset = $previous.assets | Where-Object name -eq $portable | Select-Object -First 1
+          if (-not $asset -or $asset.digest -notmatch '^sha256:[0-9a-f]{64}$') {
+            Write-Host "上一版没有可校验的便携包，跳过差量补丁"
             exit 0
           }
+          New-Item -ItemType Directory -Force prev-v2 | Out-Null
+          gh release download $prevTag --pattern $portable --dir prev-v2 --clobber
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download previous portable asset' }
+          $basePath = Join-Path prev-v2 $portable
+          $baseHash = (Get-FileHash -LiteralPath $basePath -Algorithm SHA256).Hash
+          if ((Get-Item -LiteralPath $basePath).Length -ne $asset.size -or "sha256:$baseHash" -ne $asset.digest) {
+            throw 'Previous portable asset failed verification'
+          }
           $patchName = "patch-$prev-to-$cur.bin"
-          dotnet run --project tools/PatchGen -c Release -- "prev-v2/EfootballBot-$prev.exe" "release-v2/EfootballBot-$cur.exe" "release-v2/$patchName"
+          $stagedPatch = Join-Path $env:RUNNER_TEMP $patchName
+          dotnet run --project tools/PatchGen -c Release -- $basePath "release-v2/EfootballBot-$cur.exe" $stagedPatch
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $stagedPatch -PathType Leaf)) {
+            throw 'PatchGen did not produce a complete patch'
+          }
+          Move-Item -LiteralPath $stagedPatch -Destination "release-v2/$patchName"
           Write-Host "v2 delta patch built: release-v2/$patchName"
 
       - name: Read release notes from changelog

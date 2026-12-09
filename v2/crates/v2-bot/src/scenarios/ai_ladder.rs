@@ -679,21 +679,17 @@ impl Scenario for AiLadderScenario {
         }
         if self.phase == AlPhase::Flow && self.hub_try > 0 && self.seq.is_empty() {
             let at_hub = crate::hub_tiles::is_real_match_hub(obs, ml == MenuScreen::MatchHub);
-            if at_hub && !obs.evidence_stale && self.hub_entry_rounds < 2 {
-                self.hub_entry_rounds += 1;
-                return BotAction::Wait(500);
-            }
-            if !obs.evidence_stale && (at_hub || ml == MenuScreen::MainMenu || al != AlScreen::None) {
-                self.hub_entry_rounds = 0;
-            } else {
-                let wrong_page = wk_here
+            let destination = ml == MenuScreen::MainMenu || al != AlScreen::None;
+            let wrong_page = !destination && (wk_here
                     || looks_like_league_home(obs)
                     || super::weekly::is_tournament_page(obs)
                     || matches!(
                         ml,
                         MenuScreen::LeaguePage | MenuScreen::PointsPage | MenuScreen::ItemList
-                    );
-                let action = Seq::unverified_hub_entry(obs, &mut self.hub_entry_rounds, wrong_page);
+                    ));
+            if let Some(action) = Seq::verify_hub_entry(
+                obs, &mut self.hub_entry_rounds, at_hub, destination, wrong_page,
+            ) {
                 if action.is_back() {
                     if let Some(pinned) = self.hub_ocr_pinned.take() {
                         self.hub_next_slot = Some((pinned + 1) % 4);

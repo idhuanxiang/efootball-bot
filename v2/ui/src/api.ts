@@ -35,6 +35,21 @@ export interface BotStatus {
   running: boolean;
   paused: boolean;
   pause_pending?: boolean | null;
+  scenario_pending?: string | null;
+  stop_pending?: boolean;
+  session_phase?: string;
+  session_generation?: number;
+  hotkey_active?: string | null;
+  resume_hotkey_active?: string | null;
+  config_pending?: boolean;
+  capture_active?: string | null;
+  ocr_tier_active?: string | null;
+  config_applied?: {
+    revision: number;
+    applied: string[];
+    needs_restart: string[];
+    error?: string | null;
+  } | null;
   stopped: boolean;
   active_scenario: string | null;
   matches_done: number;
@@ -43,6 +58,11 @@ export interface BotStatus {
   last_action: string | null;
   current_screen?: string | null;
   recent_issue?: LogEntry | null;
+  navigation?: {
+    frame: number;
+    expected: string;
+    observed_frame: number | null;
+  } | null;
   last_error: string | null;
   /** 本次停机的可读原因（用户自己按停止时为 null）。 */
   stop_reason?: string | null;
@@ -415,6 +435,7 @@ export interface FrameDumpConfig {
 
 export interface LearningConfig {
   CollectSuspicious?: boolean;
+  DiagnosticReplay?: boolean;
   ThrottleSeconds?: number;
   MaxFramesPerDay?: number;
   TeachingEnabled?: boolean;

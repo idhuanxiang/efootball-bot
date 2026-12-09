@@ -56,7 +56,7 @@ use std::time::{Duration, Instant, SystemTime};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
-use v2_bot::engine::{BotEngine, EnginePhaseProbe, HotApplyReport, SideChannelOutcome};
+use v2_bot::engine::{BotEngine, EnginePhaseProbe, HotApplyReport, NavigationEvent, SideChannelOutcome};
 #[cfg(target_os = "windows")]
 use v2_bot::pad_rebuild::{PadRebuildAction, ProxySeenVerdict};
 use v2_bot::scenarios::{all_scenarios, find_module, MODULES};
@@ -411,7 +411,7 @@ fn standalone_preview_loop(
                 }
             };
         *lock(&last_error) = None;
-        let mut tapping = frame_ring::TappingCapturer::new(capturer, Arc::clone(&ring));
+        let mut tapping = frame_ring::TappingCapturer::preview(capturer, Arc::clone(&ring));
         let mut consecutive_errors = 0u32;
         while !stop.load(Ordering::Relaxed) {
             match tapping.next_frame(500) {
@@ -506,6 +506,16 @@ pub struct BotStatus {
     pub paused: bool,
     /// Requested mode is not confirmed until the worker reaches a tick boundary.
     pub pause_pending: Option<bool>,
+    pub scenario_pending: Option<String>,
+    pub stop_pending: bool,
+    pub session_phase: &'static str,
+    pub session_generation: u64,
+    pub hotkey_active: Option<String>,
+    pub resume_hotkey_active: Option<String>,
+    pub config_pending: bool,
+    pub config_applied: Option<ConfigApplyStatus>,
+    pub capture_active: Option<&'static str>,
+    pub ocr_tier_active: Option<&'static str>,
     pub stopped: bool,
     pub active_scenario: Option<String>,
     pub matches_done: u32,
@@ -514,6 +524,7 @@ pub struct BotStatus {
     pub last_action: Option<String>,
     pub current_screen: Option<String>,
     pub recent_issue: Option<LogEntry>,
+    pub navigation: Option<NavigationEvent>,
     pub last_error: Option<String>,
     /// 本次停机的可读原因（用户自己按停止时为 `None`）。
     pub stop_reason: Option<String>,
@@ -535,6 +546,14 @@ pub struct BotStatus {
     pub warnings: Vec<String>,
     /// 本次会话启动时刻（Unix 毫秒，仅运行中才有；前端据此算运行时长 hh:mm:ss）。
     pub started_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ConfigApplyStatus {
+    pub revision: u64,
+    pub applied: Vec<String>,
+    pub needs_restart: Vec<String>,
+    pub error: Option<String>,
 }
 
 /// Durable-save receipt. A running worker reports its later application in logs.
@@ -602,6 +621,17 @@ fn status_snapshot(state: &Arc<Mutex<HostState>>) -> BotStatus {
         running: st.running,
         paused: st.paused,
         pause_pending: st.pending_pause,
+        scenario_pending: st.pending_scenario.clone(),
+        stop_pending: st.stopping || (!st.running && st.stop.load(Ordering::Acquire)
+            && st.worker.as_ref().is_some_and(|worker| !worker.is_finished())),
+        session_phase: st.session_phase(),
+        session_generation: st.session_generation,
+        hotkey_active: st.hotkey_active.clone(),
+        resume_hotkey_active: st.resume_hotkey_active.clone(),
+        config_pending: st.config_pending,
+        config_applied: st.config_applied.clone(),
+        capture_active: st.capture_active,
+        ocr_tier_active: st.ocr_tier_active,
         stopped: st.engine_stopped || (st.active_scenario.is_some() && !st.running),
         active_scenario: st.active_scenario.clone(),
         matches_done: st.matches_done,
@@ -609,6 +639,7 @@ fn status_snapshot(state: &Arc<Mutex<HostState>>) -> BotStatus {
         skipped_matches: st.skipped_matches,
         last_action: st.last_action.clone(),
         current_screen: st.last_screen.clone(),
+        navigation: st.navigation.back().cloned(),
         recent_issue: st
             .logs
             .iter()
@@ -641,7 +672,10 @@ fn request_pause_inner(state: &Arc<Mutex<HostState>>, paused: bool) -> BotStatus
         if st.running && !st.stopping && !st.stop.load(Ordering::Acquire) {
             st.pending_pause = (st.paused != paused).then_some(paused);
             st.pending_step = false;
-            st.pause_signal.store(st.pending_pause == Some(true), Ordering::Release);
+            st.pause_signal.store(
+                st.pending_pause == Some(true) || st.pending_scenario.is_some(),
+                Ordering::Release,
+            );
         }
     }
     status_snapshot(state)
@@ -663,7 +697,7 @@ fn step_inner(state: &Arc<Mutex<HostState>>) -> BotStatus {
 /// Only the worker calls this, while it owns the engine between ticks. No native
 /// capture, OCR or config apply runs while the cached-status mutex is held.
 fn apply_pending_controls(engine: &mut BotEngine, state: &Arc<Mutex<HostState>>) {
-    let cfg = {
+    let (cfg, scenario) = {
         let mut st = lock(state);
         if st.stop.load(Ordering::Acquire) {
             return;
@@ -671,7 +705,6 @@ fn apply_pending_controls(engine: &mut BotEngine, state: &Arc<Mutex<HostState>>)
         if let Some(paused) = st.pending_pause.take() {
             engine.set_paused(paused);
             st.paused = paused;
-            st.pause_signal.store(false, Ordering::Release);
             #[cfg(target_os = "windows")]
             if let Some(hk) = st.hotkey.as_mut() {
                 hk.sync_paused(paused);
@@ -693,11 +726,35 @@ fn apply_pending_controls(engine: &mut BotEngine, state: &Arc<Mutex<HostState>>)
             engine.request_step();
             st.push_log("info", "单步执行");
         }
-        st.pending_hot_config.take()
+        (st.pending_hot_config.take(), st.pending_scenario.take())
     };
-    if let Some(cfg) = cfg {
-        let HotApplyReport { applied, needs_restart } = engine.apply_hot_config(&cfg);
+    if let Some(next) = scenario {
+        let from = engine.active_scenario_id().map(str::to_string);
+        let changed = engine.set_active(&next);
         let mut st = lock(state);
+        if changed && !st.stop.load(Ordering::Acquire) {
+            st.confirm_scenario_switch(&next, from.as_deref());
+        }
+    }
+    if let Some(cfg) = cfg {
+        let HotApplyReport { mut applied, mut needs_restart } = engine.apply_hot_config(&cfg);
+        let error = if needs_restart.iter().any(|field| field == "hotkey") {
+            needs_restart.retain(|field| field != "hotkey");
+            match refresh_session_hotkey(state, &cfg.hotkey) {
+                Ok(()) => {
+                    engine.acknowledge_hotkey(cfg.hotkey);
+                    applied.push("hotkey".into());
+                    None
+                }
+                Err(error) => Some(error),
+            }
+        } else {
+            None
+        };
+        let mut st = lock(state);
+        if st.stop.load(Ordering::Acquire) {
+            return;
+        }
         if !applied.is_empty() {
             st.push_log("info", format!("热更新已应用：{}", applied.join("、")));
         }
@@ -707,7 +764,20 @@ fn apply_pending_controls(engine: &mut BotEngine, state: &Arc<Mutex<HostState>>)
                 format!("以下配置需重启挂机才生效：{}", needs_restart.join("、")),
             );
         }
+        if let Some(error) = &error {
+            st.push_log("warn", error.clone());
+        }
+        st.config_revision = st.config_revision.saturating_add(1);
+        st.config_pending = st.pending_hot_config.is_some();
+        st.config_applied = Some(ConfigApplyStatus {
+            revision: st.config_revision, applied, needs_restart, error,
+        });
     }
+    let st = lock(state);
+    st.pause_signal.store(
+        st.pending_pause == Some(true) || st.pending_scenario.is_some(),
+        Ordering::Release,
+    );
 }
 
 fn queue_hot_config(state: &Arc<Mutex<HostState>>, cfg: AppConfig) -> bool {
@@ -717,10 +787,74 @@ fn queue_hot_config(state: &Arc<Mutex<HostState>>, cfg: AppConfig) -> bool {
         && !st.collection.as_ref().is_some_and(|run| run.is_running())
     {
         st.pending_hot_config = Some(cfg);
+        st.config_pending = true;
         true
     } else {
         false
     }
+}
+
+fn input_hotkey_config(
+    cfg: &v2_core::config::HotkeyConfig,
+) -> Result<v2_input::hotkey::HotkeyConfig, String> {
+    let parsed = v2_input::hotkey::HotkeyConfig::from_config_values(
+        cfg.virtual_key, cfg.is_mouse, cfg.modifiers, cfg.enabled,
+        cfg.resume_virtual_key, cfg.resume_is_mouse, cfg.resume_modifiers,
+    ).ok_or("热键键码或修饰键超出范围")?;
+    let valid = |code: u16, mouse: bool| {
+        if mouse { matches!(code, 1 | 2 | 4 | 5 | 6) } else { (1..=0xfe).contains(&code) }
+    };
+    if cfg.enabled && (!valid(parsed.virtual_key, parsed.is_mouse)
+        || parsed.modifiers > 15 || parsed.resume_modifiers > 15
+        || (parsed.has_resume() && !valid(parsed.resume_virtual_key, parsed.resume_is_mouse)))
+    {
+        return Err("主热键或恢复热键无效，当前绑定继续生效".into());
+    }
+    if parsed.has_resume() && (parsed.virtual_key, parsed.is_mouse, parsed.modifiers)
+        == (parsed.resume_virtual_key, parsed.resume_is_mouse, parsed.resume_modifiers)
+    {
+        return Err("主热键和恢复热键不能相同，当前绑定继续生效".into());
+    }
+    Ok(parsed)
+}
+
+#[cfg(target_os = "windows")]
+fn refresh_session_hotkey(
+    state: &Arc<Mutex<HostState>>,
+    cfg: &v2_core::config::HotkeyConfig,
+) -> Result<(), String> {
+    let binding = input_hotkey_config(cfg)?;
+    let mut st = lock(state);
+    if st.stopping || (!st.starting && st.stop.load(Ordering::Acquire)) {
+        return Err("挂机正在退出，热键将于下次启动时重新读取".into());
+    }
+    if let Some(hook) = &mut st.hotkey {
+        hook.reconfigure(binding).map_err(|_| "热键更新失败，当前绑定继续生效")?;
+    } else if binding.enabled {
+        drop(st);
+        let mut hook = v2_input::hotkey::GlobalHotkey::register(binding)
+            .map_err(|_| "全局热键注册失败，请使用界面按钮")?;
+        st = lock(state);
+        if st.stopping || (!st.starting && st.stop.load(Ordering::Acquire)) {
+            drop(st);
+            return Err("挂机正在退出，热键将于下次启动时重新读取".into());
+        }
+        hook.sync_paused(st.paused);
+        st.hotkey = Some(hook);
+    }
+    st.hotkey_available = binding.enabled;
+    st.hotkey_active = binding.enabled.then(|| binding.display());
+    st.resume_hotkey_active = binding.resume_display();
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn refresh_session_hotkey(
+    _state: &Arc<Mutex<HostState>>,
+    cfg: &v2_core::config::HotkeyConfig,
+) -> Result<(), String> {
+    input_hotkey_config(cfg)?;
+    if cfg.enabled { Err("当前系统不支持全局热键".into()) } else { Ok(()) }
 }
 
 /// 停止的自由函数版（GUI 命令与 LAN 服务共用；含通知会话结束 + 取消静音）。
@@ -746,9 +880,13 @@ fn stop_inner_with_timeout(
     st.stopping = true;
     st.stop.store(true, Ordering::Release);
     st.hotkey_available = false;
+    st.hotkey_active = None;
+    st.resume_hotkey_active = None;
     st.pending_pause = None;
     st.pending_step = false;
     st.pending_hot_config = None;
+    st.config_pending = false;
+    st.pending_scenario = None;
     st.pause_signal.store(false, Ordering::Release);
     let handle = st.worker.take();
     drop(st);
@@ -1071,6 +1209,7 @@ pub(crate) struct HostState {
     worker: Option<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
     logs: VecDeque<LogEntry>,
+    navigation: VecDeque<NavigationEvent>,
     last_action: Option<String>,
     /// 上次「动作」日志的时间（动作类型变化时记一条，1.2s 内不重复）。
     last_action_log_at: Option<Instant>,
@@ -1096,6 +1235,14 @@ pub(crate) struct HostState {
     pause_signal: Arc<AtomicBool>,
     pending_step: bool,
     pending_hot_config: Option<AppConfig>,
+    config_pending: bool,
+    config_revision: u64,
+    config_applied: Option<ConfigApplyStatus>,
+    session_generation: u64,
+    worker_activity: WorkerActivity,
+    capture_active: Option<&'static str>,
+    ocr_tier_active: Option<&'static str>,
+    pending_scenario: Option<String>,
     engine_stopped: bool,
     /// G15/G23：满级检出数、AI 天梯组别与评分的缓存（worker 每拍写回，
     /// 与上面计数同口径；`division`/`rating` 是前端要的 number 形态）。
@@ -1115,6 +1262,8 @@ pub(crate) struct HostState {
     collection: Option<Arc<collection::Collector>>,
     /// N17：全局热键是否已注册成功（`GlobalHotkey::register` 的结果）。
     hotkey_available: bool,
+    hotkey_active: Option<String>,
+    resume_hotkey_active: Option<String>,
     /// N17：全局热键实例（仅 Windows）。钩子随实例存活——注册完就丢弃
     /// 实例会立刻反注册（P1-6 根因），所以必须留在这里随会话存活，
     /// 由 worker 循环每拍 `poll_hotkey` 消费；停机/会话结束时取走即注销。
@@ -1136,12 +1285,21 @@ pub(crate) struct HostState {
     emitter: Option<AppHandle>,
 }
 
+#[derive(Clone, Copy)]
+enum WorkerActivity {
+    Waiting,
+    Running,
+    Restarting,
+    Degraded,
+}
+
 impl Default for HostState {
     fn default() -> Self {
         Self {
             worker: None,
             stop: Arc::new(AtomicBool::new(false)),
             logs: VecDeque::new(),
+            navigation: VecDeque::new(),
             last_action: None,
             last_action_log_at: None,
             last_error: None,
@@ -1158,6 +1316,14 @@ impl Default for HostState {
             pause_signal: Arc::new(AtomicBool::new(false)),
             pending_step: false,
             pending_hot_config: None,
+            config_pending: false,
+            config_revision: 0,
+            config_applied: None,
+            session_generation: 0,
+            worker_activity: WorkerActivity::Waiting,
+            capture_active: None,
+            ocr_tier_active: None,
+            pending_scenario: None,
             engine_stopped: false,
             maxed_count: 0,
             division: 0,
@@ -1169,6 +1335,8 @@ impl Default for HostState {
             updating: false,
             collection: None,
             hotkey_available: false,
+            hotkey_active: None,
+            resume_hotkey_active: None,
             #[cfg(target_os = "windows")]
             hotkey: None,
             session_start: None,
@@ -1203,7 +1371,7 @@ fn runtime_log_text<'a>(level: &str, message: &'a str) -> Option<&'a str> {
         .unwrap_or(("", message));
     if matches!(
         tag,
-        "OCR原文" | "决策" | "比赛页定位" | "性能" | "PerfTrace" | "v2-vision"
+        "OCR原文" | "决策" | "比赛页定位" | "性能" | "性能分布" | "PerfTrace" | "v2-vision"
             | "sidecar" | "sidecar 耗时"
     ) || body.starts_with("手柄 ")
         || (body.starts_with("等待 ") && body.ends_with("ms"))
@@ -1224,6 +1392,55 @@ fn runtime_log_text<'a>(level: &str, message: &'a str) -> Option<&'a str> {
 }
 
 impl HostState {
+    fn session_phase(&self) -> &'static str {
+        if self.updating {
+            "updating"
+        } else if self.stopping || (self.stop.load(Ordering::Acquire) && self.worker_live()) {
+            "stopping"
+        } else if self.starting {
+            "starting"
+        } else if self.running && self.paused {
+            "paused"
+        } else if self.running {
+            match self.worker_activity {
+                WorkerActivity::Waiting => "waiting_for_game",
+                WorkerActivity::Running => "running",
+                WorkerActivity::Restarting => "restarting",
+                WorkerActivity::Degraded => "degraded",
+            }
+        } else if self.last_error.is_some() {
+            "failed"
+        } else {
+            "idle"
+        }
+    }
+
+    fn worker_live(&self) -> bool {
+        self.worker.as_ref().is_some_and(|worker| !worker.is_finished())
+    }
+
+    fn confirm_scenario_switch(&mut self, next: &str, from: Option<&str>) {
+        self.active_scenario = Some(next.to_string());
+        self.matches_done = 0;
+        self.key_matches = 0;
+        self.skipped_matches = 0;
+        self.last_action = None;
+        self.last_screen = None;
+        self.current_match_id = None;
+        self.navigation.clear();
+        self.push_log_full(
+            "info",
+            LogFields {
+                module: Some("bot_host"),
+                kind: Some("lifecycle"),
+                action: Some("switch_scenario"),
+                session_id: Some(next.to_string()),
+                ..Default::default()
+            },
+            format!("切换场景：{} → {next}", from.unwrap_or("无")),
+        );
+    }
+
     /// 记一条生命周期日志（启动/停止/暂停/恢复/切场景/错误/边信道动作）。
     /// 每节拍的动作不记，只在 `last_action` 里滚动更新。
     fn push_log(&mut self, level: &str, message: impl Into<String>) {
@@ -1284,6 +1501,7 @@ impl HostState {
 
 /// Bot 宿主：引擎 + 状态 + 数据目录 + 网络层。由 `main.rs` 用 `tauri::Builder::manage` 注册。
 pub struct BotHost {
+    /// Retains the last engine only after its worker returns.
     engine: Arc<Mutex<Option<BotEngine>>>,
     state: Arc<Mutex<HostState>>,
     data_dir: PathBuf,
@@ -1609,6 +1827,10 @@ impl BotHost {
         status_snapshot(&self.state)
     }
 
+    pub(crate) fn navigation_history(&self) -> Vec<NavigationEvent> {
+        lock(&self.state).navigation.iter().cloned().collect()
+    }
+
     /// LAN 服务用的控制句柄（`LanControl` 只带 Arc，不带 `&BotHost`；
     /// LAN 线程据此调同一套自由函数，与 GUI 命令同口径）。
     pub(crate) fn lan_control(&self) -> LanControl {
@@ -1732,6 +1954,13 @@ impl BotHost {
             st.pending_pause = None;
             st.pending_step = false;
             st.pending_hot_config = None;
+            st.config_pending = false;
+            st.config_applied = None;
+            st.session_generation = st.session_generation.saturating_add(1);
+            st.worker_activity = WorkerActivity::Waiting;
+            st.capture_active = None;
+            st.ocr_tier_active = None;
+            st.pending_scenario = None;
             st.starting = true;
         }
         // 先停独立预览再进 start_inner，避免 worker_loop 与预览线程并发抢占游戏窗口捕获器。
@@ -1893,13 +2122,14 @@ impl BotHost {
             }
         }));
         let worker_phase = engine.phase_probe();
-        *lock(&self.engine) = Some(engine);
         {
             let mut st = lock(&self.state);
+            lock(&self.frame_ring).begin_session(
+                st.session_generation, engine.config().learning.diagnostic_replay,
+            );
             st.stop = Arc::clone(&stop);
             st.pause_signal = pause_signal;
             st.worker_phase = worker_phase;
-            st.running = true;
             st.paused = false;
             st.engine_stopped = false;
             st.active_scenario = Some(scenario_id.to_string());
@@ -1912,6 +2142,8 @@ impl BotHost {
             st.hotkey_available = hotkey_available;
             st.last_action = None;
             st.last_screen = None;
+            st.current_match_id = None;
+            st.navigation.clear();
             st.last_error = None;
             st.stop_reason = None;
             st.warnings = warnings;
@@ -1974,7 +2206,9 @@ impl BotHost {
         if !muted_notice {
             self.notify_system("▶ 挂机已启动", &format!("场景 {scenario_id} 已启动"));
         }
-        let engine = Arc::clone(&self.engine);
+        let idle_engine = Arc::clone(&self.engine);
+        let previous_engine = { lock(&idle_engine).take() };
+        drop(previous_engine);
         let state = Arc::clone(&self.state);
         let data_dir = self.data_dir.clone();
         let ring = Arc::clone(&self.frame_ring);
@@ -1983,99 +2217,27 @@ impl BotHost {
         let diagnostics = Arc::clone(self.diagnostics.get_or_init(|| {
             Arc::new(diagnostics::DiagnosticWriter::new(data_dir.clone(), &state))
         }));
-        let handle = thread::spawn(move || {
-            worker_loop(engine, state, stop, data_dir, ring, notify, sampling, diagnostics, run)
-        });
         {
             let mut st = lock(&self.state);
+            st.running = true;
+            let handle = thread::spawn(move || {
+                let owned = Arc::new(Mutex::new(Some(engine)));
+                worker_loop(Arc::clone(&owned), state, stop, data_dir, ring, notify, sampling, diagnostics, run);
+                *lock(&idle_engine) = lock(&owned).take();
+            });
             st.worker = Some(handle);
             st.starting = false;
         }
         Ok(self.status())
     }
 
-    /// 注册全局热键（N17）：成功返回 true 并把实例留在 `state.hotkey` 里
-    /// 随会话存活，每拍由 worker 循环 `poll_hotkey` 消费；失败记 Warn
-    /// 日志并返回 false。Linux 上恒 false（无钩子实现）。
-    ///
-    /// P1-6 根因：旧实现 `match GlobalHotkey::register(..) { Ok(_) => true }`
-    /// 把实例当场丢弃——`Drop` 立即反注册并停泵线程，钩子只活了注册调用
-    /// 这一瞬间，`hotkey_available` 纵使为 true，Ctrl+T 也永远触发不了；
-    /// 且全仓没有任何一处调 `poll_outcome`，即便实例留住了按键也没人消费。
     fn register_hotkey(&self, engine: &BotEngine) -> bool {
-        #[cfg(target_os = "windows")]
-        {
-            use v2_input::hotkey::{GlobalHotkey, HotkeyConfig as InputHotkeyConfig};
-            // 旧实例先注销（上次会话结束时 `stop_inner` / `finish_worker`
-            // 已取走，这里再取一次兜底——否则 `hook_shared` 仍被占着，
-            // 注册必报“已有实例”。
-            let old_hotkey = { lock(&self.state).hotkey.take() };
-            drop(old_hotkey);
-            // 注意：`engine.config().hotkey` 是 v2-core 的 `HotkeyConfig`
-            //（i32 字段），与 v2-input 的 `HotkeyConfig`（u16/u8 字段）
-            // 是两个同名不同类型，需转换后才能注册。
-            let cfg = engine.config().hotkey.clone();
-            // 越界值拒绝并回退默认（`from_config_values` 的契约），不用
-            // clamp+as：clamp 会把 0x10054 静默截成 0xFFFF——一个永远
-            // 匹配不到的键码，热键无声失效且无日志。
-            let input_cfg = match InputHotkeyConfig::from_config_values(
-                cfg.virtual_key,
-                cfg.is_mouse,
-                cfg.modifiers,
-                cfg.enabled,
-                cfg.resume_virtual_key,
-                cfg.resume_is_mouse,
-                cfg.resume_modifiers,
-            ) {
-                Some(c) => c,
-                None => {
-                    self.log(
-                        "warn",
-                        format!(
-                            "全局热键配置越界（VirtualKey={} Modifiers={}），已回退默认 Ctrl+T",
-                            cfg.virtual_key, cfg.modifiers
-                        ),
-                    );
-                    InputHotkeyConfig::default()
-                }
-            };
-            if !input_cfg.enabled {
-                self.log(
-                    "warn",
-                    "全局热键已关闭（配置 Hotkey.Enabled=false），Ctrl+T 不可用，请用界面按钮暂停/停止",
-                );
-                return false;
+        match refresh_session_hotkey(&self.state, &engine.config().hotkey) {
+            Ok(()) => lock(&self.state).hotkey_available,
+            Err(error) => {
+                self.log("warn", error);
+                false
             }
-            match GlobalHotkey::register(input_cfg) {
-                Ok(hk) => {
-                    lock(&self.state).hotkey = Some(hk);
-                    self.log(
-                        "info",
-                        format!("全局热键已注册：{}（暂停/再按停止）", input_cfg.display()),
-                    );
-                    true
-                }
-                Err(_) => {
-                    // `InputError::HotkeyNotReady` 的文案还是 M1 时代的
-                    // “尚未实现”，这里不原样引用；走到这里只剩两种可能：
-                    // 钩子安装失败，或 5s 内泵线程未就绪（已有实例已在
-                    // 上面取走，不会是它）。
-                    self.log(
-                        "warn",
-                        "全局热键注册失败（钩子安装失败或泵线程未就绪），Ctrl+T 不可用，请用界面按钮暂停/停止",
-                    );
-                    false
-                }
-            }
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = engine;
-            self.log(
-                "warn",
-                "全局热键未注册（当前平台不支持），Ctrl+T 不可用，请用界面按钮暂停/停止",
-            );
-            false
         }
     }
 
@@ -2106,7 +2268,7 @@ impl BotHost {
     #[cfg(target_os = "windows")]
     fn collection_worker_busy(&self) -> bool {
         let st = lock(&self.state);
-        st.running || st.stopping || st.starting || st.worker.as_ref().is_some_and(|h| !h.is_finished())
+        st.running || st.stopping || st.starting || st.worker_live()
     }
 
     pub(crate) fn begin_update_quiesce(&self) -> Result<UpdateQuiesce<'_>, String> {
@@ -2123,7 +2285,7 @@ impl BotHost {
     pub(crate) fn quiesced_for_update(&self) -> bool {
         let st = lock(&self.state);
         if !st.updating || st.running || st.starting || st.stopping
-            || st.worker.as_ref().is_some_and(|handle| !handle.is_finished())
+            || st.worker_live()
         {
             return false;
         }
@@ -2184,13 +2346,26 @@ impl BotHost {
 
     /// 切场景（运行中或已停机但引擎还在时均可；未启动过则报错）。
     pub fn switch_scenario(&self, scenario_id: &str) -> Result<BotStatus, String> {
-        if lock(&self.state).collection.as_ref().is_some_and(|run| run.is_running()) {
-            return Err("全流程采集运行中，不能切换场景。".to_string());
-        }
         if find_module(scenario_id).is_none() {
             return Err(format!("未注册的场景 id：{scenario_id}"));
         }
-        let from = {
+        let mut st = lock(&self.state);
+        if st.collection.as_ref().is_some_and(|run| run.is_running()) {
+            return Err("全流程采集运行中，不能切换场景。".to_string());
+        }
+        if st.starting || st.stopping || st.updating
+            || (st.running && st.stop.load(Ordering::Acquire))
+        {
+            return Err("挂机正在切换状态，请稍后再试".to_string());
+        }
+        if st.running {
+            st.pending_scenario = Some(scenario_id.to_string());
+            st.pending_step = false;
+            st.pause_signal.store(true, Ordering::Release);
+        } else {
+            if st.worker_live() {
+                return Err("后台线程仍在退出，请稍后再试".to_string());
+            }
             let mut guard = lock(&self.engine);
             let Some(e) = guard.as_mut() else {
                 return Err("尚未启动，请先启动".to_string());
@@ -2199,27 +2374,9 @@ impl BotHost {
             if !e.set_active(scenario_id) {
                 return Err(format!("场景 {scenario_id} 已注册但切换失败"));
             }
-            from
-        };
-        {
-            // 切场景会重置会话计数，缓存跟着清，别让首页继续显示旧数字。
-            let mut st = lock(&self.state);
-            st.active_scenario = Some(scenario_id.to_string());
-            st.matches_done = 0;
-            st.key_matches = 0;
-            st.skipped_matches = 0;
+            st.confirm_scenario_switch(scenario_id, from.as_deref());
         }
-        self.log_full(
-            "info",
-            "bot_host",
-            "lifecycle",
-            "switch_scenario",
-            Some(scenario_id.to_string()),
-            format!(
-                "切换场景：{} → {scenario_id}",
-                from.as_deref().unwrap_or("无")
-            ),
-        );
+        drop(st);
         Ok(self.status())
     }
 
@@ -2325,6 +2482,9 @@ impl BotHost {
         // 拨动时前端已直接调 `set_config` 落盘；这里对比旧值，翻转才有动作。
         // 旧配置读不到时按默认配置比对（不因此报错）。
         let old = old.unwrap_or_default();
+        if old.hotkey != cfg.hotkey {
+            input_hotkey_config(&cfg.hotkey)?;
+        }
         let old_mute = old.audio.mute_game;
         // Reserve a new port before publishing either the configuration or the
         // listener. config_write serializes LAN start/stop without holding the
@@ -2424,7 +2584,7 @@ impl BotHost {
 
     /// Snapshot the latest frame without holding the ring lock during encoding or I/O.
     pub(crate) fn latest_preview_frame(&self) -> Option<Arc<frame_ring::LatestFrame>> {
-        self.frame_ring.lock().ok().and_then(|ring| ring.clone())
+        self.frame_ring.lock().ok().and_then(|ring| ring.latest.clone())
     }
 
     #[cfg(test)]
@@ -2433,7 +2593,7 @@ impl BotHost {
         frame: Option<Arc<frame_ring::LatestFrame>>,
     ) -> Self {
         let host = Self::with_data_dir(data_dir);
-        *lock(&host.frame_ring) = frame;
+        lock(&host.frame_ring).latest = frame;
         host
     }
 
@@ -2465,7 +2625,7 @@ impl BotHost {
     pub fn preview_frame_if_new(&self, last_at: Option<&str>) -> Option<PreviewFrameDto> {
         let (frame, at) = {
             let ring = self.frame_ring.lock().ok()?;
-            let frame = ring.as_ref()?;
+            let frame = ring.latest.as_ref()?;
             let at = chrono::DateTime::<chrono::Utc>::from(frame.at).to_rfc3339();
             if last_at == Some(at.as_str()) {
                 return None;
@@ -2562,7 +2722,7 @@ impl BotHost {
                     (!stopping, stopping, Some(Arc::clone(&entry.last_error)))
                 }).unwrap_or((false, false, None))
         };
-        let (has_frame, black, stale) = match self.frame_ring.lock().ok().and_then(|g| g.clone()) {
+        let (has_frame, black, stale) = match self.frame_ring.lock().ok().and_then(|g| g.latest.clone()) {
             Some(f) => (
                 true,
                 f.black,
@@ -3105,9 +3265,30 @@ fn weekday_label(date: CalDate) -> &'static str {
 
 /// 把一次 `poll_side_channels` 的结果落到宿主状态（记日志 / 更新 `last_error`）。
 fn apply_side_channel(st: &mut HostState, outcome: &SideChannelOutcome) {
+    for event in &outcome.navigation {
+        if st.navigation.back().is_some_and(|last| last.frame == event.frame) {
+            st.navigation.pop_back();
+        }
+        st.navigation.push_back(event.clone());
+        if st.navigation.len() > 64 {
+            st.navigation.pop_front();
+        }
+    }
     // G15②：场景子流程攒下的日志行（满级换人巡逻逐人日志等）。
     for line in &outcome.logs {
-        st.push_log("info", line.clone());
+        if line.starts_with("[根因告警]") {
+            st.push_log_full(
+                "warn",
+                LogFields {
+                    module: Some("navigation"),
+                    kind: Some("no_progress"),
+                    ..LogFields::default()
+                },
+                line.clone(),
+            );
+        } else {
+            st.push_log("info", line.clone());
+        }
     }
     if outcome.stop_requested && st.stop_reason.is_none() {
         // 有具体停机原因时不再补一条笼统的「场景请求停止」（原因本身已入环）。
@@ -3320,12 +3501,16 @@ fn finish_worker(state: &Arc<Mutex<HostState>>, stop: &Arc<AtomicBool>, reason: 
     st.pending_pause = None;
     st.pending_step = false;
     st.pending_hot_config = None;
+    st.config_pending = false;
+    st.pending_scenario = None;
     st.pause_signal.store(false, Ordering::Release);
     // 热键随会话结束注销（引擎自停/panic 路径不走 `stop_inner`，旧实例
     // 留在这里会占着 `hook_shared`，挡下一次 `register_hotkey`）。
     #[cfg(target_os = "windows")]
     let hotkey = {
         st.hotkey_available = false;
+        st.hotkey_active = None;
+        st.resume_hotkey_active = None;
         st.hotkey.take()
     };
     let terminal = st.session_start.is_some() && !st.session_terminal_written;
@@ -3893,12 +4078,14 @@ mod tests {
         let status = done_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(stop.load(Ordering::Acquire));
         assert!(!status.running);
+        assert!(status.stop_pending);
         assert!(status.stop_reason.as_deref().unwrap().contains("后台仍卡"));
         assert!(state.lock().unwrap().worker.is_some(), "hung worker must remain tracked");
         resume_tx.send(()).unwrap();
         command.join().unwrap();
         let worker = lock(&state).worker.take().unwrap();
         worker.join().unwrap();
+        assert!(!status_snapshot(&state).stop_pending);
     }
 
     #[test]
@@ -3918,6 +4105,45 @@ mod tests {
     }
 
     #[test]
+    fn session_status_distinguishes_wait_restart_and_stop() {
+        let state = Arc::new(Mutex::new(HostState::default()));
+        assert_eq!(status_snapshot(&state).session_phase, "idle");
+        {
+            let mut st = lock(&state);
+            st.starting = true;
+            st.session_generation = 2;
+        }
+        assert_eq!(status_snapshot(&state).session_phase, "starting");
+        {
+            let mut st = lock(&state);
+            st.starting = false;
+            st.running = true;
+        }
+        assert_eq!(status_snapshot(&state).session_phase, "waiting_for_game");
+        lock(&state).worker_activity = WorkerActivity::Restarting;
+        assert_eq!(status_snapshot(&state).session_phase, "restarting");
+        lock(&state).stopping = true;
+        let status = status_snapshot(&state);
+        assert_eq!(status.session_phase, "stopping");
+        assert_eq!(status.session_generation, 2);
+    }
+
+    #[test]
+    fn rejects_colliding_hotkeys_and_keeps_distinct_actions() {
+        use v2_input::hotkey::{match_hotkey, HotkeyAction};
+        let mut cfg = v2_core::config::HotkeyConfig::default();
+        cfg.resume_virtual_key = cfg.virtual_key;
+        cfg.resume_modifiers = cfg.modifiers;
+        assert!(input_hotkey_config(&cfg).is_err());
+        cfg.resume_modifiers |= 4;
+        let binding = input_hotkey_config(&cfg).unwrap();
+        assert_eq!(match_hotkey(&binding, binding.virtual_key, binding.modifiers, false),
+            Some(HotkeyAction::PauseStop));
+        assert_eq!(match_hotkey(&binding, binding.resume_virtual_key, binding.resume_modifiers, false),
+            Some(HotkeyAction::Resume));
+    }
+
+    #[test]
     fn pause_and_hot_config_acknowledge_without_waiting_for_blocked_engine() {
         use std::sync::mpsc;
         let dir = std::env::temp_dir().join(format!(
@@ -3931,7 +4157,12 @@ mod tests {
         host.data_dir = dir.clone();
         let host = Arc::new(host);
         let original = AppConfig::default();
-        *lock(&host.engine) = Some(BotEngine::new(original.clone()));
+        let mut engine = BotEngine::new(original.clone());
+        for scenario in all_scenarios() {
+            engine.register(scenario);
+        }
+        assert!(engine.set_active("intl"));
+        *lock(&host.engine) = Some(engine);
         lock(&host.state).running = true;
 
         let (locked_tx, locked_rx) = mpsc::channel();
@@ -3948,24 +4179,30 @@ mod tests {
         let client = Arc::clone(&host);
         let control = thread::spawn(move || {
             let first = client.pause();
+            let switch = client.switch_scenario("intlladder").unwrap();
             let mut cfg = original;
             cfg.dry_run = !cfg.dry_run;
             let receipt = client.save_config(serde_json::to_value(&cfg).unwrap()).unwrap();
-            result_tx.send((first, receipt, cfg.dry_run)).unwrap();
+            result_tx.send((first, switch, receipt, cfg.dry_run)).unwrap();
         });
         let result = result_rx.recv_timeout(Duration::from_secs(3));
         // Always unblock the simulated native call, even when the assertion is about latency.
         unlock_tx.send(()).unwrap();
         worker.join().unwrap();
         control.join().unwrap();
-        let (first, receipt, dry_run) = result.expect("controls waited for stalled engine");
+        let (first, switch, receipt, dry_run) = result.expect("controls waited for stalled engine");
         assert!(!first.paused);
         assert_eq!(first.pause_pending, Some(true));
+        assert_eq!(switch.scenario_pending.as_deref(), Some("intlladder"));
         assert!(receipt.pending);
         assert!(receipt.applied.is_empty());
         let confirmed = host.status();
         assert!(confirmed.paused);
         assert_eq!(confirmed.pause_pending, None);
+        assert_eq!(confirmed.scenario_pending, None);
+        assert_eq!(confirmed.active_scenario.as_deref(), Some("intlladder"));
+        assert!(!confirmed.config_pending);
+        assert!(confirmed.config_applied.is_some_and(|report| report.applied.contains(&"dry_run".into())));
         assert_eq!(lock(&host.engine).as_ref().unwrap().config().dry_run, dry_run);
         let resume = host.resume();
         assert!(resume.paused);
@@ -4210,8 +4447,12 @@ mod tests {
         assert!(again.running);
         assert_eq!(again.active_scenario.as_deref(), Some("intl"));
         // 切场景（运行中）走 set_active。
-        let switched = host.switch_scenario("intlladder").unwrap();
-        assert_eq!(switched.active_scenario.as_deref(), Some("intlladder"));
+        host.switch_scenario("intlladder").unwrap();
+        let switch_deadline = Instant::now() + Duration::from_secs(4);
+        while host.status().active_scenario.as_deref() != Some("intlladder") {
+            assert!(Instant::now() < switch_deadline, "scenario switch was not confirmed");
+            thread::sleep(Duration::from_millis(20));
+        }
         // Commands may return before the worker confirms the requested state.
         fn wait_for_pause(host: &BotHost, target: bool) {
             let deadline = Instant::now() + Duration::from_secs(4);

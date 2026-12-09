@@ -20,6 +20,7 @@ import type { AppConfig, PadBackendStatus } from "../api";
 import { useTheme } from "../theme";
 import { rememberTheme, THEME_NAME_TO_ID } from "../theme";
 import { useMotion } from "../motion";
+import { useBotStatus } from "../botStatus";
 import { LanPanel } from "../components/LanPanel";
 import { useToast } from "../components/toast";
 import {
@@ -65,9 +66,37 @@ const OCR_INTERVAL_NOTES = [
   "菜单画面完全不变且上次识别成功时，会复用结果；焦点仍按当前画面判断。",
 ];
 
+const SETTING_LABELS: Record<string, string> = {
+  capture_mode: "捕获方式",
+  ocr_tier: "OCR 档位",
+  ocr_perf: "OCR 性能选项",
+  notify: "订阅通知",
+  pad_backend: "手柄后端",
+};
+
 let cachedDraft: AppConfig | null = null;
 let cachedSnapshot: AppConfig | null = null;
 let saveSettled: Promise<void> = Promise.resolve();
+
+function SettingsApplyStatus() {
+  const { status } = useBotStatus();
+  if (!status?.running) return null;
+  return (
+    <div className="text-sm text-sec" role="status">
+      {status.capture_active && <span>当前捕获 {status.capture_active.toUpperCase()} · </span>}
+      {status.ocr_tier_active && <span>OCR {status.ocr_tier_active} · </span>}
+      <span>暂停／停止 {status.hotkey_active ?? "关闭"}</span>
+      {status.resume_hotkey_active && <span> · 继续 {status.resume_hotkey_active}</span>}
+      {status.config_pending ? <span> · 等待后台应用设置</span> : null}
+      {status.config_applied?.error ? <span className="block" style={{ color: "var(--warn)" }}>{status.config_applied.error}</span> : null}
+      {!!status.config_applied?.needs_restart.length && (
+        <span className="block">
+          下次启动挂机生效 · {status.config_applied.needs_restart.map((name) => SETTING_LABELS[name] ?? name).join("、")}
+        </span>
+      )}
+    </div>
+  );
+}
 
 export default function SettingsPage({
   focusSection,
@@ -763,6 +792,7 @@ export default function SettingsPage({
       {
         id: "capture",
         section: "捕获与识别",
+        badge: "下次启动挂机",
         title: "画面捕获后端",
         desc: (
           <>
@@ -793,6 +823,7 @@ export default function SettingsPage({
       {
         id: "ocr-engine",
         section: "捕获与识别",
+        badge: "下次启动挂机",
         title: "瞬读 OCR 模型档位",
         desc: "瞬读 OCR 是 V2 内置的 Rust 离线识别引擎。Tiny 更快、更省资源（默认）；Small 优先保障小字和长文本的识别。保存后，下次开始挂机时生效。",
         keywords: "ocr 瞬读 flashread rust 识别 引擎 模型 离线 tiny small",
@@ -1085,6 +1116,7 @@ export default function SettingsPage({
         id: "hotkey-enabled",
         section: "热键",
         title: "启用全局热键",
+        badge: "保存后生效",
         desc: "主热键：第一次按暂停，暂停中再按彻底停止。",
         keywords: "热键 全局 暂停 停止 hotkey ctrl t",
         paths: ["Hotkey.Enabled"],
@@ -1104,8 +1136,9 @@ export default function SettingsPage({
         id: "hotkey-main",
         section: "热键",
         title: "主热键",
+        badge: "保存后生效",
         stack: true,
-        desc: "输入键名（如 T、F5、Enter），勾选修饰键；或点「点击记录」后按一次键/鼠标键直接录制。运行中第一次按 = 暂停，第二次按 = 终止；恢复挂机请点界面「继续」。支持键盘任意键与鼠标键，全屏也能响应。",
+        desc: "输入键名并勾选修饰键，或用「点击记录」录入键盘和鼠标。挂机时按一次暂停，暂停时再按停止。",
         keywords: "热键 主热键 按键 ctrl shift alt win 录制 鼠标",
         paths: ["Hotkey.VirtualKey", "Hotkey.IsMouse", "Hotkey.Modifiers"],
         render: (d, p) => {
@@ -1192,6 +1225,52 @@ export default function SettingsPage({
                   {captureMsg}
                 </span>
               ) : null}
+            </span>
+          );
+        },
+      },
+      {
+        id: "hotkey-resume",
+        section: "热键",
+        title: "继续挂机热键",
+        badge: "保存后生效",
+        desc: "暂停时按下可继续挂机。留空关闭，需与主热键使用不同组合。",
+        keywords: "热键 恢复 继续",
+        paths: ["Hotkey.ResumeVirtualKey", "Hotkey.ResumeModifiers", "Hotkey.ResumeIsMouse"],
+        render: (d, patch) => {
+          const vk = d.Hotkey?.ResumeVirtualKey ?? 0;
+          const mods = d.Hotkey?.ResumeModifiers ?? 6;
+          return (
+            <span className="flex flex-wrap items-center gap-2">
+              <input
+                key={vk}
+                defaultValue={vk ? keyName(vk) : ""}
+                placeholder="未设置"
+                className="surface-stat w-24 rounded-lg px-2 py-1.5"
+                aria-label="继续挂机热键键名"
+                onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
+                onBlur={(e) => {
+                  const text = e.currentTarget.value.trim();
+                  if (text === (vk ? keyName(vk) : "")) return;
+                  const key = text ? parseKeyText(text) : 0;
+                  if (key === null) {
+                    e.currentTarget.value = vk ? keyName(vk) : "";
+                    setSaveMsg("无法识别继续热键，请输入 T、F9 或 Space 等键名");
+                    return;
+                  }
+                  patch((c) => {
+                    c.Hotkey = { ...c.Hotkey, ResumeVirtualKey: key, ResumeIsMouse: false };
+                  });
+                }}
+              />
+              {([["Ctrl", 2], ["Shift", 4], ["Alt", 1], ["Win", 8]] as const).map(([label, bit]) => (
+                <label key={label} className="flex items-center gap-1">
+                  <Checkbox checked={(mods & bit) !== 0} label={`继续热键 ${label}`} onChange={() => patch((c) => {
+                    c.Hotkey = { ...c.Hotkey, ResumeModifiers: (c.Hotkey?.ResumeModifiers ?? 6) ^ bit };
+                  })} />
+                  {label}
+                </label>
+              ))}
             </span>
           );
         },
@@ -1536,7 +1615,7 @@ export default function SettingsPage({
         stack: true,
         desc: "统一保存为分辨率自适应的无损 PNG 与标准 YOLO/OCR 标注（data\\samples\\日期），自动剔除黑屏过渡、静止重复帧以及过场右下角「跳过」反标 btn_back 样本，未知页自动聚类并生成提示词与路径导航图。手动采样：不接管手柄、不自动点击；随左侧当前服区监听手柄/键盘操作，采样目标界面与跳转路径。",
         keywords: "采样 素材 帧 收集 frame dump 开发者",
-        paths: ["FrameDump.Enabled", "FrameDump.IntervalMs", "Learning.CollectSuspicious", "Learning.ThrottleSeconds"],
+        paths: ["FrameDump.Enabled", "FrameDump.IntervalMs", "Learning.CollectSuspicious", "Learning.ThrottleSeconds", "Learning.DiagnosticReplay"],
         render: (d, p) => (
           <span className="flex min-w-0 max-w-full flex-col items-end gap-2">
             <span className="flex flex-wrap items-center gap-2">
@@ -1575,6 +1654,14 @@ export default function SettingsPage({
                   label="收集可疑帧（可随时热生效）"
                 />
                 收集可疑帧（可随时热生效）
+              </label>
+              <label className="flex cursor-pointer items-center gap-1.5 text-sm" title="在内存中保留最近几帧，发生异常时保存到诊断转储目录">
+                <Checkbox
+                  checked={d.Learning?.DiagnosticReplay ?? false}
+                  onChange={(v) => p((c) => { c.Learning = { ...c.Learning, DiagnosticReplay: v }; })}
+                  label="多帧故障回放"
+                />
+                多帧故障回放
               </label>
               <span className="flex items-center gap-1 text-sm">
                 <span style={{ color: "var(--text-muted)" }}>同类节流</span>
@@ -1866,6 +1953,7 @@ export default function SettingsPage({
 
   return (
     <PageContainer>
+      <SettingsApplyStatus />
       {/* B1：原版是子页签下的通栏搜索行，无“设置”卡片头、无说明文字；
           搜索框通栏 + “仅看已修改”同行右；保存按钮保留在下方行
           （自动保存是 Gap-B 的 T1/T2，不在本任务范围）。 */}

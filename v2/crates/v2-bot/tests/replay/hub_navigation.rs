@@ -242,7 +242,9 @@ fn hub_entry_rejects_tournament_confirm_and_unrecognized_destination_in_all_mode
         let mut stale = tournament.clone();
         stale.evidence_stale = true;
         assert!(matches!(scenario.step(&stale, &cfg), BotAction::Wait(_)));
-        assert!(scenario.step(&tournament, &cfg).is_back());
+        for _ in 0..4 {
+            assert!(scenario.step(&tournament, &cfg).is_back());
+        }
         assert!(!scenario.step(&unknown, &cfg).is_confirm());
     }
 }

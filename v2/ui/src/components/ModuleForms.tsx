@@ -50,14 +50,12 @@ export function hotkeySpecDisplay(
 }
 
 /** D11：模块行热键芯片（读 get_config 的 Hotkey 段）。 */
-export function HotkeyChip({ config }: { config: AppConfig | null }) {
-  if (!config?.Hotkey) return null;
-  const hk = config.Hotkey;
-  const spec = hotkeySpecDisplay(
-    hk.VirtualKey ?? 0x54,
-    hk.Modifiers ?? 2,
-    hk.IsMouse ?? false,
-  );
+export function HotkeyChip({ config, active }: { config: AppConfig | null; active?: string | null }) {
+  if (active === undefined && !config?.Hotkey) return null;
+  const hk = config?.Hotkey;
+  const spec = active === undefined
+    ? hk?.Enabled === false ? null : hotkeySpecDisplay(hk?.VirtualKey ?? 0x54, hk?.Modifiers ?? 2, hk?.IsMouse ?? false)
+    : active;
   return (
     <span
       className="rounded-full px-2.5 py-1 text-xs font-medium"
@@ -66,10 +64,9 @@ export function HotkeyChip({ config }: { config: AppConfig | null }) {
         color: "var(--text-secondary)",
         border: "1px solid var(--border)",
       }}
-      title={hk.Enabled === false ? "全局热键已关闭" : "主热键：第一次按暂停，暂停中再按彻底停止"}
+      title={spec ? "主热键：第一次按暂停，暂停中再按彻底停止" : "全局热键已关闭"}
     >
-      热键 {spec}
-      {hk.Enabled === false ? "（已关闭）" : ""}
+      {spec ? `热键 ${spec}` : "热键已关闭"}
     </span>
   );
 }

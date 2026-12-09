@@ -197,6 +197,7 @@ export const ROW_TAB: Record<string, SettingsTabId> = {
   "virtual-display-park": "anti",
   "hotkey-enabled": "anti",
   "hotkey-main": "anti",
+  "hotkey-resume": "anti",
   "post-match-activity": "anti",
   "idle-tap": "anti",
   capture: "capture",

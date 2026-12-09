@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from publish_v2_release import Publisher, is_preview, seal_archive, verify_archive, version_key
+from publish_v2_release import Publisher, is_preview, previous_release_tag, seal_archive, verify_archive, version_key
 
 
 class ReleaseTests(unittest.TestCase):
@@ -30,6 +30,24 @@ class ReleaseTests(unittest.TestCase):
         self.assertLess(version_key("2.0.3-alpha.10"), version_key("2.0.3"))
         self.assertTrue(is_preview("2.0.3.1"))
         self.assertFalse(is_preview("2.0.3"))
+
+    def test_delta_base_is_older_and_compatible_with_channel(self):
+        releases = [
+            dict(tagName=tag, isDraft=False, isPrerelease="-" in tag)
+            for tag in ("v2.0.5", "v2.0.4-alpha.10", "v2.0.3", "v2.0.4-alpha.9")
+        ]
+        self.assertEqual(previous_release_tag("2.0.4", releases), "v2.0.3")
+        self.assertEqual(previous_release_tag("2.0.4-alpha.10", releases), "v2.0.4-alpha.9")
+
+    def test_public_github_download_rejects_bytes_that_disagree_with_metadata(self):
+        p = self.p
+        assets = [
+            dict(name=name, state="uploaded", size=size, digest=f"sha256:{checksum}")
+            for name, (size, checksum) in p.artifacts.items()
+        ]
+        with patch.object(p, "download_github_asset", side_effect=lambda _, target: target.write_bytes(b"mismatch")):
+            with self.assertRaisesRegex(RuntimeError, "download bytes mismatch"):
+                p.verify_github_assets({"assets": assets}, verify_bytes=True)
 
     def test_permission_failure_prevents_r2_changes(self):
         p = self.p
@@ -128,6 +146,7 @@ class ReleaseTests(unittest.TestCase):
         public = self.github_snapshot(p.artifacts, draft=False)
         with patch.object(p, "verify_tag"), patch.object(p, "plan_pointer", return_value=None), \
              patch.object(p, "stage_object"), patch.object(p, "stage_github", return_value=draft), \
+             patch.object(p, "download_github_asset", side_effect=lambda name, target: shutil.copyfile(p.exe.parent / name, target)), \
              patch.object(p, "get_public_release", side_effect=[None, draft, public]) as readback, \
              patch.object(p, "gh") as gh, patch("publish_v2_release.sleep"):
             p.run()

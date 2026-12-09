@@ -72,12 +72,50 @@ impl LatestFrame {
 }
 
 /// 共享帧环（最新 1 帧；`None` = 尚未收到任何帧）。
-pub type FrameRing = Arc<Mutex<Option<Arc<LatestFrame>>>>;
+pub type FrameRing = Arc<Mutex<FrameBuffer>>;
+
+#[derive(Default)]
+pub struct FrameBuffer {
+    pub latest: Option<Arc<LatestFrame>>,
+    history: std::collections::VecDeque<Arc<LatestFrame>>,
+    pub history_enabled: bool,
+    pub session_generation: u64,
+}
+
+impl FrameBuffer {
+    pub fn begin_session(&mut self, generation: u64, history_enabled: bool) {
+        self.session_generation = generation;
+        self.history.clear();
+        self.latest = None;
+        self.history_enabled = history_enabled;
+    }
+
+    pub fn configure_history(&mut self, enabled: bool) {
+        if enabled != self.history_enabled {
+            self.history.clear();
+            self.history_enabled = enabled;
+        }
+    }
+
+    pub fn record(&mut self, frame: Arc<LatestFrame>) {
+        if self.history_enabled {
+            if self.history.len() == 8 {
+                self.history.pop_front();
+            }
+            self.history.push_back(Arc::clone(&frame));
+        }
+        self.latest = Some(frame);
+    }
+
+    pub fn history(&self) -> Vec<Arc<LatestFrame>> {
+        self.history.iter().cloned().collect()
+    }
+}
 
 /// 新建空帧环。
 #[must_use]
 pub fn new_frame_ring() -> FrameRing {
-    Arc::new(Mutex::new(None))
+    Arc::new(Mutex::new(FrameBuffer::default()))
 }
 
 /// 把一帧 BGRA 下采样到 `max_width` 宽并编码为 PNG（RGB 8-bit）。
@@ -249,6 +287,7 @@ pub struct TappingCapturer {
     stale: Arc<Mutex<StaleTracker>>,
     last_snapshot: Instant,
     fresh_frame_black: Option<bool>,
+    diagnostic_source: bool,
 }
 
 #[cfg(target_os = "windows")]
@@ -258,6 +297,12 @@ impl TappingCapturer {
         let mut stale = StaleTracker::new();
         stale.note_frame(Instant::now());
         Self::with_tracker(inner, ring, Arc::new(Mutex::new(stale)))
+    }
+
+    pub fn preview(inner: Box<dyn v2_vision::Capturer>, ring: FrameRing) -> Self {
+        let mut capture = Self::new(inner, ring);
+        capture.diagnostic_source = false;
+        capture
     }
 
     pub fn with_tracker(
@@ -271,6 +316,7 @@ impl TappingCapturer {
             stale,
             last_snapshot: Instant::now() - ENCODE_MIN_INTERVAL,
             fresh_frame_black: None,
+            diagnostic_source: true,
         }
     }
 
@@ -310,7 +356,12 @@ impl v2_vision::Capturer for TappingCapturer {
                     downsample_rgb(&f.bgra, f.w, f.h, f.stride, PREVIEW_MAX_WIDTH)
                 {
                     if let Ok(mut ring) = self.ring.lock() {
-                        *ring = Some(Arc::new(LatestFrame::new(rgb, w, h, black, SystemTime::now())));
+                        let frame = Arc::new(LatestFrame::new(rgb, w, h, black, SystemTime::now()));
+                        if self.diagnostic_source {
+                            ring.record(frame);
+                        } else {
+                            ring.latest = Some(frame);
+                        }
                     }
                 }
             }

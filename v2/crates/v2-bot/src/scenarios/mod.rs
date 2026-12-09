@@ -641,6 +641,29 @@ impl Seq {
         Some(action)
     }
 
+    /// Await current-frame destination evidence after confirming a match-hub tile.
+    /// An acknowledged destination or a settled hub releases the scenario to replan.
+    fn verify_hub_entry(
+        obs: &Observation,
+        rounds: &mut u8,
+        at_hub: bool,
+        destination: bool,
+        wrong_page: bool,
+    ) -> Option<BotAction> {
+        if obs.evidence_stale {
+            return Some(BotAction::Wait(500));
+        }
+        if at_hub && *rounds < 2 {
+            *rounds += 1;
+            return Some(BotAction::Wait(500));
+        }
+        if at_hub || (destination && !wrong_page) {
+            *rounds = 0;
+            return None;
+        }
+        Some(Self::unverified_hub_entry(obs, rounds, wrong_page))
+    }
+
     /// 进卡后没有本模块证据时，等待新画面。识别到错页或超时就退出。
     fn unverified_hub_entry(
         obs: &Observation,

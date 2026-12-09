@@ -2490,47 +2490,29 @@ fn report_dir(host: &BotHost, stem: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-/// 把 `files` 打成 zip（Linux 用 `zip -j`，Windows 用 PowerShell
-/// `Compress-Archive`；工具缺失时返回 Err）。返回打进包的文件数。
+/// 将报告文件流式写入 ZIP，返回归档的文件数。
 fn zip_files(files: &[PathBuf], out: &Path) -> Result<usize, String> {
     if files.is_empty() {
         return Err("没有可打包的文件".to_string());
     }
-    #[cfg(target_os = "windows")]
-    {
-        let list = files
-            .iter()
-            .map(|p| format!("'{}'", p.to_string_lossy().replace('\'', "''")))
-            .collect::<Vec<_>>()
-            .join(",");
-        let script = format!(
-            "Compress-Archive -Path {list} -DestinationPath '{}' -Force",
-            out.to_string_lossy().replace('\'', "''")
-        );
-        let mut cmd = Command::new("powershell");
-        // powershell.exe 是控制台程序：不加 CREATE_NO_WINDOW 会闪一个黑窗口。
-        v2_core::hide_console_window(&mut cmd);
-        let status = cmd
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .status()
-            .map_err(|e| format!("PowerShell 不可用：{e}"))?;
-        if !status.success() {
-            return Err("Compress-Archive 打包失败".to_string());
+    let output = fs::File::create_new(out).map_err(|e| format!("创建诊断 ZIP 失败：{e}"))?;
+    let result = (|| -> Result<usize, String> {
+        let mut archive = zip::ZipWriter::new(output);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for path in files {
+            let name = path.file_name().ok_or("诊断文件缺少文件名")?.to_string_lossy();
+            let mut file = fs::File::open(path).map_err(|e| format!("读取 {name} 失败：{e}"))?;
+            archive.start_file(name.as_ref(), options).map_err(|e| e.to_string())?;
+            std::io::copy(&mut file, &mut archive).map_err(|e| e.to_string())?;
         }
+        archive.finish().map_err(|e| e.to_string())?;
+        Ok(files.len())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(out);
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let mut cmd = Command::new("zip");
-        cmd.args(["-j", "-q"]).arg(out);
-        for f in files {
-            cmd.arg(f);
-        }
-        let status = cmd.status().map_err(|e| format!("zip 命令不可用：{e}"))?;
-        if !status.success() {
-            return Err("zip 打包失败".to_string());
-        }
-    }
-    Ok(files.len())
+    result
 }
 
 /// 写一份文本报告文件（失败返回 Err）。
@@ -2584,6 +2566,7 @@ fn manual_stop_report_inner(host: &BotHost, note: Option<String>) -> Result<Manu
     let log_path = dir.join("runtime-log.txt");
     write_text(&log_path, &redactor.text(&log_text))?;
     files.push(log_path);
+    files.push(write_navigation_report(host, &dir, &redactor)?);
     let note_path = dir.join("note.txt");
     write_text(&note_path, &redactor.text(note.as_deref().unwrap_or("（无备注）")))?;
     files.push(note_path);
@@ -2646,6 +2629,7 @@ fn write_diag_report(
     let log_path = dir.join("runtime-log.txt");
     write_text(&log_path, &redactor.text(&log_text))?;
     files.push(log_path);
+    files.push(write_navigation_report(host, dir, &redactor)?);
     let env_path = dir.join("env.txt");
     let mut env = env_info();
     if let Some(n) = note.as_deref() {
@@ -2667,6 +2651,20 @@ fn write_diag_report(
         zip_path: zip_path.to_string_lossy().into_owned(),
         file_count: count,
     })
+}
+
+fn write_navigation_report(
+    host: &BotHost,
+    dir: &Path,
+    redactor: &diagnostics::Redactor,
+) -> Result<PathBuf, String> {
+    let navigation = serde_json::to_value(host.navigation_history())
+        .map_err(|err| format!("序列化导航记录失败：{err}"))?;
+    let path = dir.join("navigation.json");
+    let text = serde_json::to_string_pretty(&redactor.config(navigation))
+        .map_err(|err| format!("序列化导航记录失败：{err}"))?;
+    write_text(&path, &text)?;
+    Ok(path)
 }
 
 /// 日志目录里的文件清单（`list_log_files`）：目录不存在返回空数组，不报错。
@@ -3045,7 +3043,7 @@ mod tests {
             let mut archive = zip::ZipArchive::new(fs::File::open(report.zip_path).unwrap())
                 .unwrap();
             assert_eq!(has_shot, !report.shot_path.is_empty());
-            for name in ["runtime-log.txt", "note.txt", "env.txt"] {
+            for name in ["runtime-log.txt", "navigation.json", "note.txt", "env.txt"] {
                 assert!(archive.by_name(name).is_ok(), "{name}");
             }
             if has_shot {

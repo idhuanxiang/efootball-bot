@@ -205,7 +205,7 @@ interface CollapsedLogRow {
 const BotStatsGrid = memo(function BotStatsGrid({
   cells,
 }: {
-  cells: { label: string; value: string }[];
+  cells: { label: string; value: React.ReactNode }[];
 }) {
   return (
     <div className={cells.length === 1 ? "grid" : "grid grid-cols-2 gap-1.5"}>
@@ -226,7 +226,29 @@ const BotStatsGrid = memo(function BotStatsGrid({
   );
 });
 
-function BotRailLog({ tall }: { tall?: boolean }) {
+const SessionElapsed = memo(function SessionElapsed({ startedAt }: { startedAt: number }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [startedAt]);
+  return <>{formatElapsedMs(now - startedAt)}</>;
+});
+
+const RunStepIndicator = memo(function RunStepIndicator({ active, label }: {
+  active: boolean;
+  label: string;
+}) {
+  return (
+    <div className="bot-step" role="status" aria-live="polite">
+      <span className="bot-step-dot" data-activity={active ? "active" : "idle"} />
+      <span>{label}</span>
+    </div>
+  );
+});
+
+const BotRailLog = memo(function BotRailLog({ tall }: { tall?: boolean }) {
   const { connected, events } = useBotEvents();
   const polled = useRuntimeLogHistory(connected, 2000);
   const [filter, setFilter] = useState<RailLogFilter>("Normal");
@@ -574,7 +596,27 @@ function BotRailLog({ tall }: { tall?: boolean }) {
       ) : null}
     </div>
   );
-}
+});
+
+const ModuleSettings = memo(function ModuleSettings({
+  selected, draft, patch, modules, studTab,
+}: {
+  selected: LeftId;
+  draft: AppConfig;
+  patch: (update: (draft: AppConfig) => void) => void;
+  modules: BotModule[];
+  studTab: "buy" | "train";
+}) {
+  if (selected === "intl") return <MyLeagueRunSettings draft={draft} patch={patch} />;
+  if (selected === "intlweekly") return <WeeklyRunSettings draft={draft} patch={patch} modules={modules} />;
+  if (selected === "intlladder") return <LadderRunSettings draft={draft} patch={patch} />;
+  if (selected === "stud") {
+    return studTab === "buy"
+      ? <StudBuySettings draft={draft} patch={patch} />
+      : <StudTrainSettings draft={draft} patch={patch} />;
+  }
+  return null;
+});
 
 async function saveModuleConfig(draft: AppConfig, baseline: string | null) {
   if (baseline === null) throw new Error("模块设置尚未读取");
@@ -968,13 +1010,6 @@ export default function BotPage({
   const running = status?.running === true;
   const paused = status?.paused === true;
   const pausePending = typeof status?.pause_pending === "boolean";
-  // 运行时长本地 1s 滴答（started_at_ms 不变时共享态不触发重渲染，时长会冻住）。
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!status?.running) return;
-    const t = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(t);
-  }, [status?.running]);
   // 右栏宽（拖动调宽，落本地记忆 + 写回配置）与折叠态。
   // 本地记忆负责“立刻可用”（不用等配置读完），配置里的
   // `Appearance.RightPanelWidth` 才是跨机器/清缓存后仍生效的那份。
@@ -1047,6 +1082,8 @@ export default function BotPage({
       )
     : "Ctrl+T";
 
+  const pauseKey = status?.hotkey_active === undefined ? hotkeySpec : status.hotkey_active;
+  const resumeKey = status?.resume_hotkey_active;
   const railTabs: { id: typeof railTab; name: string }[] = [
     { id: "overview", name: "概览" },
     { id: "preview", name: "画面" },
@@ -1111,18 +1148,18 @@ export default function BotPage({
     const started =
       status.running || status.paused || status.matches_done > 0;
     if (!started) return <Muted>{statusError ?? "尚未开始挂机，统计会在开始后出现。"}</Muted>;
-    const elapsedText =
+    const elapsed =
       status.running && status.started_at_ms
-        ? formatElapsedMs(now - status.started_at_ms)
+        ? <SessionElapsed startedAt={status.started_at_ms} />
         : "—";
-    const cells: { label: string; value: string }[] = [
+    const cells: { label: string; value: React.ReactNode }[] = [
       { label: "完成场次", value: String(status.matches_done) },
     ];
     if (selected === "intl" || selected === "stud") {
       cells.push({ label: "关键比赛", value: String(status.key_matches) });
       cells.push({ label: "球员满级", value: unknownNum(status.maxed_count) });
     }
-    cells.push({ label: "运行时长", value: elapsedText });
+    cells.push({ label: "运行时长", value: elapsed });
     if (selected === "intlladder") {
       if (status.division && status.division > 0)
         cells.push({ label: "当前组别", value: String(status.division) });
@@ -1146,7 +1183,7 @@ export default function BotPage({
               </p>
             )}
             <div className="mt-2.5 flex flex-wrap gap-2">
-              <HotkeyChip config={config} />
+              <HotkeyChip config={config} active={status.running ? status.hotkey_active : undefined} />
             </div>
           </>
         ) : null}
@@ -1224,17 +1261,17 @@ export default function BotPage({
                 >
                   {meta.desc}
                 </p>
-                <div className="bot-step" role="status" aria-live="polite">
-                  <span className="bot-step-dot" data-activity={running && !paused && !pausePending ? "active" : "idle"} />
-                  <span>{describeRunStep(status, modules.find((m) => m.id === status?.active_scenario)?.display_name, transition)}</span>
-                </div>
+                <RunStepIndicator
+                  active={running && !paused && !pausePending && !status?.stop_pending}
+                  label={describeRunStep(status, modules.find((m) => m.id === status?.active_scenario)?.display_name, transition)}
+                />
                 <div className="mt-3 flex flex-wrap items-center gap-2">
                   {!running ? (
                     <AccentButton
-                      disabled={busy !== null || !selectedModule}
+                      disabled={busy !== null || !selectedModule || status?.stop_pending}
                       onClick={requestStart}
                     >
-                      {busy === "start" ? "启动中…" : "开始"}
+                      {status?.stop_pending ? "停止中…" : busy === "start" ? "启动中…" : "开始"}
                     </AccentButton>
                   ) : (
                     <AccentButton
@@ -1252,14 +1289,14 @@ export default function BotPage({
                       disabled={busy !== null || pausePending}
                       onClick={() => void run("resume", botResume, "继续")}
                     >
-                      {busy === "resume" || pausePending ? "恢复中…" : `继续（${hotkeySpec}）`}
+                      {busy === "resume" || pausePending ? "恢复中…" : resumeKey ? `继续（${resumeKey}）` : "继续"}
                     </GhostButton>
                   ) : (
                     <GhostButton
                       disabled={busy !== null || !running || pausePending}
                       onClick={() => void run("pause", botPause, "暂停")}
                     >
-                      {busy === "pause" || pausePending ? "暂停中…" : `暂停（${hotkeySpec}）`}
+                      {busy === "pause" || pausePending ? "暂停中…" : pauseKey ? `暂停（${pauseKey}）` : "暂停"}
                     </GhostButton>
                   )}
                   <button
@@ -1299,11 +1336,11 @@ export default function BotPage({
                   status?.active_scenario !== selectedModule.id && (
                     <div className="mt-3">
                       <GhostButton
-                        disabled={busy !== null || switching}
+                        disabled={busy !== null || switching || !!status?.scenario_pending}
                         onClick={() => void onSwitch()}
                         title={`切换到「${selectedModule.display_name}」`}
                       >
-                        {switching
+                        {switching || status?.scenario_pending
                           ? "切换中…"
                           : `切换到「${selectedModule.display_name}」`}
                       </GhostButton>
@@ -1379,21 +1416,13 @@ export default function BotPage({
                   </p>
                 ) : config ? (
                   <div className="mt-1">
-                    {selected === "intl" ? (
-                      <MyLeagueRunSettings draft={config} patch={patch} />
-                    ) : selected === "intlweekly" ? (
-                      <WeeklyRunSettings
-                        draft={config}
-                        patch={patch}
-                        modules={modules}
-                      />
-                    ) : selected === "intlladder" ? (
-                      <LadderRunSettings draft={config} patch={patch} />
-                    ) : selected === "stud" && studTab === "buy" ? (
-                      <StudBuySettings draft={config} patch={patch} />
-                    ) : selected === "stud" ? (
-                      <StudTrainSettings draft={config} patch={patch} />
-                    ) : null}
+                    <ModuleSettings
+                      selected={selected}
+                      draft={config}
+                      patch={patch}
+                      modules={modules}
+                      studTab={studTab}
+                    />
                   </div>
                 ) : (
                   <Muted>正在读取配置…</Muted>

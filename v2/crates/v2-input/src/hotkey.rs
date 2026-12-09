@@ -379,7 +379,7 @@ pub struct GlobalHotkey {
 mod win {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::Sender;
+    use std::sync::mpsc::{Sender, SyncSender};
     use std::sync::{Arc, Mutex, OnceLock};
 
     pub const WH_KEYBOARD_LL: i32 = 13;
@@ -451,7 +451,7 @@ mod win {
 
     pub struct HookShared {
         pub config: HotkeyConfig,
-        pub sender: Sender<HotkeyAction>,
+        pub sender: SyncSender<HotkeyAction>,
         pub kb_hook: isize,
         pub ms_hook: isize,
         pub held_main_vk: u16,
@@ -514,7 +514,7 @@ mod win {
                         if let Some(action) =
                             match_hotkey(&shared.config, vk, current_mods(), false)
                         {
-                            let _ = shared.sender.send(action);
+                            let _ = shared.sender.try_send(action);
                         }
                     }
                 } else if (msg == WM_KEYUP || msg == WM_SYSKEYUP) && vk == shared.held_main_vk {
@@ -547,7 +547,7 @@ mod win {
                             if let Some(action) =
                                 match_hotkey(&shared.config, btn, current_mods(), true)
                             {
-                                let _ = shared.sender.send(action);
+                                let _ = shared.sender.try_send(action);
                             }
                         }
                     }
@@ -567,32 +567,21 @@ mod win {
     /// 钩子必须在带消息循环的线程上安装，低级钩子回调跑在该线程上。
     pub fn pump_loop(
         config: HotkeyConfig,
-        sender: Sender<HotkeyAction>,
+        sender: SyncSender<HotkeyAction>,
         ready: Sender<bool>,
         stop: Arc<AtomicBool>,
     ) {
-        let need_kb =
-            !config.is_mouse || (!config.resume_is_mouse && config.resume_virtual_key != 0);
-        let need_ms = config.is_mouse || (config.resume_is_mouse && config.resume_virtual_key != 0);
         let module = unsafe { GetModuleHandleW(std::ptr::null()) };
-        let mut kb_hook = 0isize;
-        let mut ms_hook = 0isize;
-        if need_kb {
-            kb_hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, keyboard_proc, module, 0) };
-            if kb_hook == 0 {
-                let _ = ready.send(false);
-                return;
-            }
+        let kb_hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, keyboard_proc, module, 0) };
+        if kb_hook == 0 {
+            let _ = ready.send(false);
+            return;
         }
-        if need_ms {
-            ms_hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, mouse_proc, module, 0) };
-            if ms_hook == 0 {
-                if kb_hook != 0 {
-                    unsafe { UnhookWindowsHookEx(kb_hook) };
-                }
-                let _ = ready.send(false);
-                return;
-            }
+        let ms_hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, mouse_proc, module, 0) };
+        if ms_hook == 0 {
+            unsafe { UnhookWindowsHookEx(kb_hook) };
+            let _ = ready.send(false);
+            return;
         }
         {
             let mut guard = hook_shared().lock().unwrap_or_else(|e| e.into_inner());
@@ -656,7 +645,7 @@ impl GlobalHotkey {
                 return Err(InputError::HotkeyNotReady);
             }
         }
-        let (tx, rx) = std::sync::mpsc::channel::<HotkeyAction>();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<HotkeyAction>(16);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<bool>();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_clone = stop.clone();
@@ -685,6 +674,27 @@ impl GlobalHotkey {
     #[must_use]
     pub const fn config(&self) -> HotkeyConfig {
         self.config
+    }
+
+    /// Replace bindings while both hooks stay installed. Pending actions belong
+    /// to the old bindings and are drained while hook callbacks are excluded.
+    pub fn reconfigure(&mut self, config: HotkeyConfig) -> Result<(), InputError> {
+        let mut guard = win::hook_shared().lock().unwrap_or_else(|e| e.into_inner());
+        let shared = guard.as_mut().ok_or(InputError::HotkeyNotReady)?;
+        while self.receiver.try_recv().is_ok() {}
+        for (code, mouse) in [
+            (config.virtual_key, config.is_mouse),
+            (config.resume_virtual_key, config.resume_is_mouse),
+        ] {
+            if code != 0 && mouse && win::mouse_button_down(code) {
+                shared.held_mouse_btn = code;
+            } else if code != 0 && !mouse && win::key_down(code) {
+                shared.held_main_vk = code;
+            }
+        }
+        shared.config = config;
+        self.config = config;
+        Ok(())
     }
 
     /// 是否处于暂停状态（热键状态机侧）。
@@ -743,6 +753,45 @@ impl Drop for GlobalHotkey {
                 unsafe { win::UnhookWindowsHookEx(shared.ms_hook) };
             }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod live_binding_tests {
+    use super::*;
+
+    #[test]
+    fn rebind_drops_queued_input_and_preserves_paused_state() {
+        let initial = HotkeyConfig::default();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(16);
+        sender.try_send(HotkeyAction::PauseStop).unwrap();
+        *win::hook_shared().lock().unwrap() = Some(win::HookShared {
+            config: initial, sender, kb_hook: 0, ms_hook: 0,
+            held_main_vk: 0, held_mouse_btn: 0,
+        });
+        let mut hook = GlobalHotkey {
+            config: initial,
+            receiver,
+            state: HotkeyState::new(),
+            stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pump: None,
+        };
+        hook.sync_paused(true);
+        let updated = HotkeyConfig {
+            virtual_key: 0x74,
+            resume_virtual_key: 0x75,
+            ..initial
+        };
+        hook.reconfigure(updated).unwrap();
+        assert!(hook.poll_outcome().is_none());
+        {
+            let shared = win::hook_shared().lock().unwrap();
+            let live = shared.as_ref().unwrap();
+            assert!(match_hotkey(&live.config, initial.virtual_key, initial.modifiers, false).is_none());
+            let action = match_hotkey(&live.config, updated.resume_virtual_key, updated.resume_modifiers, false).unwrap();
+            live.sender.try_send(action).unwrap();
+        }
+        assert_eq!(hook.poll_outcome(), Some(HotkeyOutcome::Resume));
     }
 }
 

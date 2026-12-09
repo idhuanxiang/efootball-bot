@@ -59,6 +59,12 @@ export function describeRunStep(
   if (transition === "starting") return "正在启动挂机";
   if (transition === "stopping") return "正在停止挂机";
   if (!status) return "正在读取运行状态";
+  if (status.stop_pending) return "正在停止（等待后台退出）";
+  if (status.session_phase === "starting") return "正在启动挂机";
+  if (status.session_phase === "waiting_for_game") return "正在等待游戏就绪";
+  if (status.session_phase === "restarting") return "正在重启游戏";
+  if (status.session_phase === "updating") return "正在安装更新";
+  if (status.scenario_pending) return "正在切换挂机模块";
   if (status.pause_pending === true) return "正在暂停（等待后台确认）";
   if (status.pause_pending === false) return "正在恢复（等待后台确认）";
   if (status.paused) return "已暂停";
@@ -69,6 +75,11 @@ export function describeRunStep(
   if (page === "比赛暂停菜单") return "比赛已暂停";
   if (page === "全场结束") return "正在处理比赛结果";
   if (page === "比赛中" || status.match_id) return "比赛进行中";
+  if (status.navigation && status.navigation.observed_frame === null) {
+    return status.navigation.expected === "模块入口" && moduleName
+      ? `正在核对${moduleName}入口`
+      : `正在核对${status.navigation.expected}`;
+  }
   if (page === "主菜单" || page === "比赛页") {
     return moduleName ? `正在定位${moduleName}` : "正在定位游戏入口";
   }

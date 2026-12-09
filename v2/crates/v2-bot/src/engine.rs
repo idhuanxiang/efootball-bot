@@ -72,6 +72,7 @@ use crate::pad_rebuild::{PadRebuildAction, PadRebuildTracker};
 use crate::popup_brain::{PopupBrain, ReconnectVerdict, ReconnectWatch, MULTI_BUTTON_WAIT_MS};
 use crate::probes::{compute_screen_probes, inspect_hub_focus, probe_match_wake, MatchWakeCue};
 use crate::scheduler::SessionScheduler;
+use crate::step_metrics::{MeasuredPad, StepMetrics};
 use crate::teaching::TeachingController;
 use crate::title_grace::TitleGrace;
 use crate::{BotAction, Detect, Observation, Scenario, Word};
@@ -273,6 +274,82 @@ pub struct SideChannelOutcome {
     pub restart_requested: bool,
     /// 场景子流程攒下的日志行（G15② 巡逻逐人日志等，宿主按 `info` 记环）。
     pub logs: Vec<String>,
+    pub navigation: Vec<NavigationEvent>,
+}
+
+/// Evidence from the decision frame and the next usable observation.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct NavigationEvent {
+    pub frame: u64,
+    pub captured_at_ms: u64,
+    pub scenario: String,
+    pub from: &'static str,
+    pub expected: &'static str,
+    pub action: String,
+    pub focus_before: Option<usize>,
+    pub observed_frame: Option<u64>,
+    pub observed_at_ms: Option<u64>,
+    pub observed: Option<&'static str>,
+    pub focus_after: Option<usize>,
+    pub ocr_words: usize,
+    pub fresh_ocr: bool,
+    pub ignored_frames: u32,
+    pub evidence_before: FrameEvidence,
+    pub evidence_after: Option<FrameEvidence>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum EvidenceOrigin {
+    CurrentFrame,
+    IdenticalFrame,
+    StaleOrUnavailable,
+    Disabled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct FrameEvidence {
+    ocr: EvidenceOrigin,
+    yolo: EvidenceOrigin,
+    visual_focus: bool,
+}
+
+impl FrameEvidence {
+    fn from_observation(
+        obs: &Observation, fresh_ocr: bool, fresh_yolo: bool, yolo_enabled: bool,
+    ) -> Self {
+        let origin = |fresh| {
+            if obs.mostly_black {
+                EvidenceOrigin::StaleOrUnavailable
+            } else if fresh {
+                EvidenceOrigin::CurrentFrame
+            } else if obs.evidence_stale {
+                EvidenceOrigin::StaleOrUnavailable
+            } else {
+                EvidenceOrigin::IdenticalFrame
+            }
+        };
+        Self {
+            ocr: origin(fresh_ocr),
+            yolo: if yolo_enabled { origin(fresh_yolo) } else { EvidenceOrigin::Disabled },
+            visual_focus: obs.focused_hub_slot.is_some(),
+        }
+    }
+}
+
+fn transition_expectation(page: PageKind, action: &BotAction) -> Option<&'static str> {
+    match (page, action.inner()) {
+        (PageKind::MainMenu, BotAction::Confirm) => Some("比赛页"),
+        (PageKind::MatchHub, BotAction::Confirm) => Some("模块入口"),
+        (PageKind::MainMenu | PageKind::MatchHub,
+            BotAction::DpadUp | BotAction::DpadDown | BotAction::DpadLeft | BotAction::DpadRight)
+            => Some("目标焦点"),
+        (PageKind::HasConfirm | PageKind::FullTime | PageKind::MatchStartPage
+            | PageKind::MatchPause | PageKind::KeyMatchDialog | PageKind::DifficultyPage,
+            BotAction::Confirm) => Some("确认后的页面"),
+        (page, BotAction::Back) if page != PageKind::InMatch => Some("上一级页面"),
+        _ => None,
+    }
 }
 /// 一场已结束的对局记录（G-match_id：可信关场时排出，宿主归档 +
 /// 最近对局；超时关场不产生记录）。
@@ -387,6 +464,9 @@ pub struct BotEngine {
     skipped_matches: u32,
     /// 最近一次分类出的游戏画面（H5：预览“当前画面：xxx”芯片的来源）。
     last_page: PageKind,
+    observation_sequence: u64,
+    pending_navigation: Option<NavigationEvent>,
+    navigation_events: Vec<NavigationEvent>,
     /// 上次 OCR 的时间（按 `ocr_interval_ms` 节流）。
     last_ocr_at: Option<Instant>,
     last_ocr_frame: Option<u64>,
@@ -506,6 +586,7 @@ pub struct BotEngine {
     /// PerfTrace 日志宿（任务 7）：宿主接线后，分段耗时经宿主日志通道
     /// 进内存环 + 文件日志；`None` 时仍走 `eprintln!`（单测 / 无宿主不断流）。
     perf_trace_sink: Option<PerfTraceSink>,
+    step_metrics: StepMetrics,
     /// 上次见到 FullTime 的时刻（TitleGrace 赛后链 90s 档用）。
     last_fulltime_at: Option<Instant>,
     /// 上次见到 LeaguePage 的时刻（TitleGrace 3 分钟流程记忆用）。
@@ -563,6 +644,9 @@ impl BotEngine {
             key_matches: 0,
             skipped_matches: 0,
             last_page: PageKind::Unknown,
+            observation_sequence: 0,
+            pending_navigation: None,
+            navigation_events: Vec::new(),
             last_ocr_at: None,
             last_ocr_frame: None,
             static_ocr_pixels: None,
@@ -625,6 +709,7 @@ impl BotEngine {
             last_ocr_cost: None,
             last_yolo_cost: None,
             perf_trace_sink: None,
+            step_metrics: StepMetrics::default(),
             last_fulltime_at: None,
             last_league_at: None,
             teaching,
@@ -673,6 +758,7 @@ impl BotEngine {
         match self.scenarios.iter().position(|s| s.id() == id) {
             Some(i) => {
                 self.active = Some(i);
+                self.pending_navigation = None;
                 self.hub_focus_waited = false;
                 self.scenarios[i].reset();
                 self.popup.reset();
@@ -862,6 +948,8 @@ impl BotEngine {
         self.runtime_stale_since = None;
         self.runtime_stale_reported = false;
         self.last_page = PageKind::Unknown;
+        self.pending_navigation = None;
+        self.navigation_events.clear();
         self.finished_match = None;
         self.stats_matches_baseline = self.matches_done;
         self.stats_key_matches_baseline = self.key_matches;
@@ -1151,9 +1239,6 @@ impl BotEngine {
         self.static_ocr_pixels = None;
         self.cfg.timing = cfg.timing.clone();
         report.applied.push("timing".to_string());
-        if self.cfg.dry_run != cfg.dry_run {
-            report.needs_restart.push("dry_run".to_string());
-        }
         self.cfg.dry_run = cfg.dry_run;
         report.applied.push("dry_run".to_string());
         // N3：静音开关拨动即生效——`save_config` 已直接调 `set_game_muted`
@@ -1163,8 +1248,9 @@ impl BotEngine {
         self.scheduler.apply_config(cfg.schedule.clone());
         self.cfg.schedule = cfg.schedule.clone();
         report.applied.push("schedule".to_string());
-        self.cfg.notify = cfg.notify.clone();
-        report.applied.push("notify".to_string());
+        if self.cfg.notify != cfg.notify {
+            report.needs_restart.push("notify".to_string());
+        }
         self.cfg.post_match_activity = cfg.post_match_activity.clone();
         report.applied.push("post_match_activity".to_string());
         self.cfg.my_league = cfg.my_league.clone();
@@ -1174,6 +1260,7 @@ impl BotEngine {
         self.cfg.weekly = cfg.weekly.clone();
         report.applied.push("weekly".to_string());
         self.cfg.learning.collect_suspicious = cfg.learning.collect_suspicious;
+        self.cfg.learning.diagnostic_replay = cfg.learning.diagnostic_replay;
         self.cfg.learning.throttle_seconds = cfg.learning.throttle_seconds;
         // G-教学：教学配置热更新（模式切换时读盘/开新轨迹，见
         // `TeachingController::apply_config`）。
@@ -1193,10 +1280,24 @@ impl BotEngine {
         if self.cfg.capture_mode != cfg.capture_mode {
             report.needs_restart.push("capture_mode".to_string());
         }
+        if self.cfg.pad.backend != cfg.pad.backend {
+            report.needs_restart.push("pad_backend".to_string());
+        }
+        if self.cfg.ocr_tier != cfg.ocr_tier {
+            report.needs_restart.push("ocr_tier".to_string());
+        }
+        if self.cfg.ocr_perf != cfg.ocr_perf {
+            report.needs_restart.push("ocr_perf".to_string());
+        }
         if self.cfg.hotkey != cfg.hotkey {
             report.needs_restart.push("hotkey".to_string());
         }
         report
+    }
+
+    /// Store the binding only after the host has applied it to the input hook.
+    pub fn acknowledge_hotkey(&mut self, config: v2_core::config::HotkeyConfig) {
+        self.cfg.hotkey = config;
     }
 
     /// 跳过的普通比赛场次。
@@ -1222,6 +1323,7 @@ impl BotEngine {
         // G-教学：教学日志先读（无活跃场景时也排出，不随 early return 丢）。
         let mut out = SideChannelOutcome {
             logs: self.teaching.take_pending_logs(),
+            navigation: std::mem::take(&mut self.navigation_events),
             ..Default::default()
         };
         out.logs.extend(std::mem::take(&mut self.diag_logs));
@@ -2826,8 +2928,77 @@ impl BotEngine {
             let total_ms = total.as_millis();
             let errors = self.consecutive_errors;
             self.emit_perf_trace(&Self::perf_trace_total_line(total_ms, errors));
+            for summary in self.step_metrics.drain_lines() {
+                self.emit_perf_trace(&summary);
+            }
         }
         result
+    }
+
+    /// Bind a decision to the current observation before publishing gamepad input.
+    fn execute_on_observation(
+        &mut self,
+        action: BotAction,
+        obs: &Observation,
+        evidence: FrameEvidence,
+        captured_at_ms: u64,
+        source: &mut dyn Capturer,
+        pad: &mut dyn PadSink,
+    ) -> (BotAction, Duration) {
+        // A back action from a mis-entered page has the same freshness requirement
+        // as a direction or confirmation on the hub.
+        let expected = if obs.evidence_stale || obs.mostly_black {
+            None
+        } else {
+            transition_expectation(self.last_page, &action)
+        };
+        let hub_confirm_without_focus = self.last_page == PageKind::MatchHub
+            && action.is_confirm() && !evidence.visual_focus;
+        let mut measured = MeasuredPad {
+            sink: pad,
+            submit: Duration::ZERO,
+            pressed_at: None,
+        };
+        let action = if hub_confirm_without_focus || ((obs.evidence_stale || obs.mostly_black)
+            && !matches!(action.inner(), BotAction::Nothing | BotAction::Wait(_))
+        ) {
+            BotAction::Nothing
+        } else {
+            action
+        };
+        self.execute(action.clone(), &mut measured);
+        if let (Some(pressed_at), Some(expected)) = (measured.pressed_at, expected) {
+            source.discard_frames_before(pressed_at);
+            let event = NavigationEvent {
+                frame: self.observation_sequence,
+                captured_at_ms,
+                scenario: self.active_scenario_id().unwrap_or_default().to_string(),
+                from: self.last_page.describe(),
+                expected,
+                action: format!("{:?}", action.inner()),
+                focus_before: obs.focused_hub_slot,
+                observed_frame: None,
+                observed_at_ms: None,
+                observed: None,
+                focus_after: None,
+                ocr_words: 0,
+                fresh_ocr: false,
+                ignored_frames: 0,
+                evidence_before: evidence,
+                evidence_after: None,
+            };
+            self.navigation_events.push(event.clone());
+            self.pending_navigation = Some(event);
+        }
+        if measured.pressed_at.is_some() && !matches!(action.inner(), BotAction::IdleTap) {
+            self.pending_ui_refresh = true;
+        }
+        let action = if self.step_interrupted() && measured.pressed_at.is_none() {
+            BotAction::Nothing
+        } else {
+            action
+        };
+        (action, measured.submit)
     }
 
     /// `run_step` 的内层（取帧 → 感知 → 决策 → 执行），带分段计时。
@@ -2845,8 +3016,19 @@ impl BotEngine {
         let _phase_guard = ClearPhase(self.phase_probe.clone());
         self.phase_probe.mark(EnginePhase::Capture);
         let frame = capture_with_released_input(capturer, pad)?;
-        let cap_ms = t_cap.elapsed().as_millis();
+        let capture_cost = t_cap.elapsed();
+        let cap_ms = capture_cost.as_millis();
+        let model = match vision.ocr_tier() {
+            v2_core::config::OcrModelTier::Tiny => "Tiny",
+            v2_core::config::OcrModelTier::Small => "Small",
+            _ => "未知 OCR 档位",
+        };
         let Some((frame, mostly_black)) = frame else {
+            if self.perf_trace_sink.is_some() {
+                self.step_metrics.record(capturer.backend_name(), model, self.last_page, [
+                    Some(capture_cost), None, None, None, None, None,
+                ]);
+            }
             if !self.step_interrupted()
                 && self.ambiguous_popup_deadline_left() == Some(Duration::ZERO)
             {
@@ -2854,6 +3036,7 @@ impl BotEngine {
             }
             return Ok(BotAction::Nothing);
         };
+        let captured_at_ms = now_ms();
         let mut captured = RecyclableCapture { source: capturer, frame: Some(frame) };
         let frame = captured.frame.as_ref().expect("captured frame is still owned");
         // P1-5：停机信号已置位时跳过本拍的感知与执行——OCR 约 771ms
@@ -2879,6 +3062,30 @@ impl BotEngine {
         let force_ocr = scenario_force_ocr || popup_force_ocr;
         let ObservedFrame { observation: obs, fresh_ocr, fresh_yolo } =
             self.observe_with_quality(frame, vision, force_ocr, Some(mostly_black))?;
+        let evidence = FrameEvidence::from_observation(
+            &obs, fresh_ocr, fresh_yolo, self.cfg.yolo.enabled && vision.yolo.is_some(),
+        );
+        self.observation_sequence = self.observation_sequence.saturating_add(1);
+        if let Some(mut event) = self.pending_navigation.take() {
+            if obs.evidence_stale || obs.mostly_black {
+                event.ignored_frames = event.ignored_frames.saturating_add(1);
+                if event.ignored_frames.is_power_of_two() {
+                    self.navigation_events.push(event.clone());
+                }
+                self.pending_navigation = Some(event);
+            } else {
+                event.observed_frame = Some(self.observation_sequence);
+                event.observed_at_ms = Some(captured_at_ms);
+                event.observed = Some(
+                    self.match_brain.classify_with_probes(&obs, &obs.probes).describe(),
+                );
+                event.focus_after = obs.focused_hub_slot;
+                event.ocr_words = obs.word_count();
+                event.fresh_ocr = fresh_ocr;
+                event.evidence_after = Some(evidence);
+                self.navigation_events.push(event);
+            }
+        }
         let obs_ms = t_obs.elapsed().as_millis();
         // Native inference cannot be cancelled; do not decide an action after
         // returning from a blocked call if pause or stop arrived meanwhile.
@@ -2925,7 +3132,8 @@ impl BotEngine {
             Some(Self::enrich_fragment_ocr(base, frame, words))
         };
         let action = self.tick_with_fragment_reread(&obs, fresh_ocr, &mut reread);
-        let tick_ms = t_tick.elapsed().as_millis();
+        let decision_cost = t_tick.elapsed();
+        let tick_ms = decision_cost.as_millis();
         if !self.paused || self.last_page != previous {
             self.log_runtime_observation(previous, &obs, Instant::now());
         }
@@ -2936,20 +3144,16 @@ impl BotEngine {
         }
         self.phase_probe.mark(EnginePhase::Input);
         let t_exec = Instant::now();
-        let navigation_input = matches!(self.last_page, PageKind::MainMenu | PageKind::MatchHub)
-            && matches!(
-                action.inner(),
-                BotAction::DpadUp | BotAction::DpadDown | BotAction::DpadLeft | BotAction::DpadRight
-                    | BotAction::Confirm | BotAction::Back
-            );
-        if navigation_input {
-            captured.source.discard_frames_before(t_exec);
+        let (action, submit_cost) =
+            self.execute_on_observation(action, &obs, evidence, captured_at_ms, captured.source, pad);
+        let execute_cost = t_exec.elapsed();
+        let exec_ms = execute_cost.as_millis();
+        if self.perf_trace_sink.is_some() {
+            self.step_metrics.record(captured.source.backend_name(), model, self.last_page, [
+                Some(capture_cost), self.last_ocr_cost, self.last_yolo_cost,
+                Some(decision_cost), Some(submit_cost), Some(execute_cost),
+            ]);
         }
-        if !matches!(action.inner(), BotAction::Nothing | BotAction::Wait(_) | BotAction::IdleTap) {
-            self.pending_ui_refresh = true;
-        }
-        self.execute(action.clone(), pad);
-        let exec_ms = t_exec.elapsed().as_millis();
         if self.perf_trace_sink.is_some()
             && !matches!(action.inner(), BotAction::Nothing | BotAction::Wait(_) | BotAction::IdleTap)
         {
@@ -2992,6 +3196,14 @@ impl BotEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_transition_policy_tracks_hub_recovery_and_dialogs_but_not_match_input() {
+        assert_eq!(transition_expectation(PageKind::MatchHub, &BotAction::Confirm), Some("模块入口"));
+        assert_eq!(transition_expectation(PageKind::Unknown, &BotAction::Back.with_wait(2200)), Some("上一级页面"));
+        assert_eq!(transition_expectation(PageKind::FullTime, &BotAction::Confirm), Some("确认后的页面"));
+        assert_eq!(transition_expectation(PageKind::InMatch, &BotAction::Back), None);
+    }
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
@@ -3727,6 +3939,43 @@ mod tests {
         engine.enable_collection_guard(false);
         assert!(engine.collection_blocked(&obs));
         assert!(!engine.collection_blocked(&words_obs(&["我的联赛"])));
+    }
+
+    #[test]
+    fn observation_dispatch_rejects_stale_and_cancelled_navigation() {
+        #[derive(Default)]
+        struct CaptureBarrier(Option<Instant>);
+        impl Capturer for CaptureBarrier {
+            fn next_frame(&mut self, _: u32) -> io::Result<Option<Frame>> { Ok(None) }
+            fn backend_name(&self) -> &'static str { "fixture" }
+            fn recycle(&mut self, _: Vec<u8>) {}
+            fn discard_frames_before(&mut self, at: Instant) { self.0 = Some(at); }
+        }
+        let mut engine = test_engine();
+        engine.last_page = PageKind::MatchHub;
+        let stop = Arc::new(AtomicBool::new(false));
+        engine.set_stop_flag(Arc::clone(&stop));
+        let mut source = CaptureBarrier::default();
+        let mut pad = RecordingPad::new();
+        let stale = Observation { evidence_stale: true, ..Observation::default() };
+        let stale_evidence = FrameEvidence::from_observation(&stale, false, false, true);
+        let (action, _) = engine.execute_on_observation(BotAction::Confirm, &stale, stale_evidence, 0, &mut source, &mut pad);
+        assert_eq!(action, BotAction::Nothing);
+        assert!(source.0.is_none() && engine.pending_navigation.is_none());
+
+        stop.store(true, Ordering::Release);
+        let fresh = Observation { focused_hub_slot: Some(0), ..Observation::default() };
+        let evidence = FrameEvidence::from_observation(&fresh, true, false, true);
+        let (action, _) = engine.execute_on_observation(BotAction::Confirm, &fresh, evidence, 0, &mut source, &mut pad);
+        assert_eq!(action, BotAction::Nothing);
+        assert!(source.0.is_none() && engine.pending_navigation.is_none());
+
+        stop.store(false, Ordering::Release);
+        let started = Instant::now();
+        let (action, _) = engine.execute_on_observation(BotAction::Confirm, &fresh, evidence, 0, &mut source, &mut pad);
+        assert_eq!(action, BotAction::Confirm);
+        assert!(source.0.is_some_and(|at| at >= started));
+        assert_eq!(engine.pending_navigation.unwrap().expected, "模块入口");
     }
 
     #[test]

@@ -745,14 +745,14 @@ pub fn save_latest_frame(
     kind: &str,
     detail: &str,
 ) -> Option<PathBuf> {
-    let frame = ring.lock().ok().and_then(|g| g.clone())?;
+    let frame = ring.lock().ok().and_then(|g| g.latest.clone())?;
     save_image(data_dir, &frame, kind, detail, false)
 }
 
 /// Failed inference cannot produce a training sample. Preserve its preview only
 /// as a diagnostic screenshot with no YOLO sidecar.
 pub fn save_unpaired_diagnostic(data_dir: &Path, ring: &FrameRing, detail: &str) -> Option<PathBuf> {
-    let frame = ring.lock().ok().and_then(|g| g.clone())?;
+    let frame = ring.lock().ok().and_then(|g| g.latest.clone())?;
     save_unpaired_frame_at(data_dir, &frame, detail, chrono::Local::now())
 }
 
@@ -1249,7 +1249,7 @@ mod tests {
             save_latest_frame(&dir, &ring, "manual", "x").is_none(),
             "无帧不写盘"
         );
-        *ring.lock().unwrap() = Some(std::sync::Arc::new(LatestFrame::new(
+        ring.lock().unwrap().latest = Some(std::sync::Arc::new(LatestFrame::new(
             vec![0; 640 * 360 * 3], 640, 360, false, std::time::SystemTime::now(),
         )));
         let path = save_latest_frame(&dir, &ring, "manual", "手动采样").unwrap();
@@ -1567,7 +1567,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let image = LatestFrame::new(vec![216, 53, 8], 1, 1, false, std::time::SystemTime::now());
         let ring = new_frame_ring();
-        *ring.lock().unwrap() = Some(std::sync::Arc::new(LatestFrame::new(
+        ring.lock().unwrap().latest = Some(std::sync::Arc::new(LatestFrame::new(
             vec![0, 0, 255], 1, 1, false, std::time::SystemTime::now(),
         )));
         // 过场跳过反标帧 → 整帧丢弃，什么都不写。

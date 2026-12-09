@@ -466,6 +466,8 @@ impl Default for FrameDumpConfig {
 pub struct LearningConfig {
     /// 是否自动收集可疑帧。默认关。
     pub collect_suspicious: bool,
+    /// Keep a short, opt-in history for failure diagnostics.
+    pub diagnostic_replay: bool,
     /// 同一类问题的转储节流秒数，防同一帧刷屏。
     pub throttle_seconds: i32,
     /// 单日样本目录的帧数上限（0 或负数=不限）。默认 4000。
@@ -489,6 +491,7 @@ impl Default for LearningConfig {
     fn default() -> Self {
         Self {
             collect_suspicious: false,
+            diagnostic_replay: false,
             throttle_seconds: 60,
             max_frames_per_day: 4000,
             teaching_enabled: false,

@@ -1910,10 +1910,6 @@ impl Scenario for WeeklyScenario {
         self.maybe_log_diag(wk, ml, obs);
         if self.phase == WkPhase::Flow && self.hub_step > 0 && self.seq.is_empty() {
             let at_hub = crate::hub_tiles::is_real_match_hub(obs, ml == MenuScreen::MatchHub);
-            if at_hub && !obs.evidence_stale && self.hub_entry_rounds < 2 {
-                self.hub_entry_rounds += 1;
-                return BotAction::Wait(500);
-            }
             let wrong_page = !at_hub
                 && (is_tournament_page(obs)
                     || classify_ai_ladder(obs) != AlScreen::None
@@ -1943,14 +1939,11 @@ impl Scenario for WeeklyScenario {
                     return fallback;
                 }
             }
-            if !obs.evidence_stale
-                && (at_hub
-                    || ml == MenuScreen::MainMenu
-                    || (!wrong_page && is_weekly_only(wk) && wk != WkScreen::EntryPopup))
-            {
-                self.hub_entry_rounds = 0;
-            } else {
-                let action = Seq::unverified_hub_entry(obs, &mut self.hub_entry_rounds, wrong_page);
+            let main_menu = ml == MenuScreen::MainMenu;
+            let destination = main_menu || (is_weekly_only(wk) && wk != WkScreen::EntryPopup);
+            if let Some(action) = Seq::verify_hub_entry(
+                obs, &mut self.hub_entry_rounds, at_hub, destination, wrong_page && !main_menu,
+            ) {
                 if action.is_back() {
                     self.logs.push(format!("[周活动] 进卡后未到活动板块（{wk:?}/{ml:?}），按 B 退回重定位"));
                 }

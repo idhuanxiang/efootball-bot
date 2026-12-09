@@ -41,11 +41,13 @@ fn apply_hotkey_outcome(
             false
         }
         HotkeyOutcome::Stop => {
-            if let Some(run) = lock(state).collection.as_ref() {
+            let mut st = lock(state);
+            if let Some(run) = st.collection.as_ref() {
                 run.cancel();
             }
-            stop.store(true, Ordering::Relaxed);
-            lock(state).push_log("info", "热键 Ctrl+T：已停止");
+            stop.store(true, Ordering::Release);
+            let label = st.hotkey_active.clone().unwrap_or_else(|| "全局热键".into());
+            st.push_log("info", format!("{label}：已请求停止"));
             true
         }
     }
@@ -130,7 +132,11 @@ fn worker_loop_degraded(deps: LoopDeps, reason: String) {
         diagnostics,
         collection: _collection,
     } = deps;
-    lock(&state).note_error(reason);
+    {
+        let mut st = lock(&state);
+        st.worker_activity = WorkerActivity::Degraded;
+        st.note_error(reason);
+    }
     let mut watcher = NotifyWatcher::new();
     // G31 心跳：每 30 分钟写一行（只写文件，不进内存环），定位死亡时间。
     let mut last_heartbeat = Instant::now();
@@ -908,6 +914,16 @@ fn worker_loop_windows(deps: LoopDeps) {
     //（代理：拉 PANIC 总闸 + 发布一次中性状态；ViGEm：发一次中性状态），
     // 不让手柄停在半按状态。
     // N3：每拍包 `catch_unwind`，panic 后记日志并退出循环（不再静默死亡）。
+    {
+        let mut st = lock(&state);
+        st.worker_activity = WorkerActivity::Running;
+        st.capture_active = Some(tick_state.capturer.backend_name());
+        st.ocr_tier_active = Some(match vision.ocr_tier() {
+            v2_core::config::OcrModelTier::Tiny => "Tiny",
+            v2_core::config::OcrModelTier::Small => "Small",
+            _ => "未知",
+        });
+    }
     let (engine_stopped, stats_writer) = worker_loop_windows_tick(
         &engine,
         &state,
@@ -1706,6 +1722,7 @@ fn worker_loop_windows_tick(
                 let mut guard = lock(engine);
                 let e = guard.as_mut()?;
                 apply_pending_controls(e, state);
+                lock(&tick.ring).configure_history(e.config().learning.diagnostic_replay);
                 // G-教学：每拍同步游戏窗口是否前台（录制门）。
                 e.set_teaching_foreground(is_game_foreground(tick.hwnd));
                 let manual_ticket = tick.collection.is_none().then(|| {
@@ -1805,6 +1822,7 @@ fn worker_loop_windows_tick(
                 st.rating = counters.7 as i32;
                 st.current_match_id = counters.8;
                 st.last_screen = Some(counters.10.to_string());
+                st.capture_active = Some(tick.capturer.backend_name());
                 st.engine_stopped = stopped;
                 apply_side_channel(&mut st, &outcome);
             }
@@ -1881,7 +1899,9 @@ fn worker_loop_windows_tick(
                         lock(state).note_error("采集期间不自动重启游戏。已停止以保留现场。".into());
                         break StopReason::EngineStop;
                     }
+                    lock(state).worker_activity = WorkerActivity::Restarting;
                     let (ok, _) = do_restart_game(engine, state, tick, stop);
+                    lock(state).worker_activity = WorkerActivity::Running;
                     if !ok {
                         // 杀不干净时继续跑（C# 口径：不因重启失败停机，
                         // 场景保持请求标记、熔断 3 次后停用）；

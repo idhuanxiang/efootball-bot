@@ -31,6 +31,16 @@ export function sameBotStatus(a: BotStatus | null, b: BotStatus | null): boolean
     a.running === b.running &&
     a.paused === b.paused &&
     a.pause_pending === b.pause_pending &&
+    a.scenario_pending === b.scenario_pending &&
+    a.stop_pending === b.stop_pending &&
+    a.session_phase === b.session_phase &&
+    a.session_generation === b.session_generation &&
+    a.hotkey_active === b.hotkey_active &&
+    a.resume_hotkey_active === b.resume_hotkey_active &&
+    a.config_pending === b.config_pending &&
+    a.capture_active === b.capture_active &&
+    a.ocr_tier_active === b.ocr_tier_active &&
+    a.config_applied?.revision === b.config_applied?.revision &&
     a.stopped === b.stopped &&
     a.active_scenario === b.active_scenario &&
     a.matches_done === b.matches_done &&
@@ -38,6 +48,8 @@ export function sameBotStatus(a: BotStatus | null, b: BotStatus | null): boolean
     a.skipped_matches === b.skipped_matches &&
     a.last_action === b.last_action &&
     a.current_screen === b.current_screen &&
+    a.navigation?.frame === b.navigation?.frame &&
+    a.navigation?.observed_frame === b.navigation?.observed_frame &&
     a.match_id === b.match_id &&
     a.recent_issue?.ts === b.recent_issue?.ts &&
     a.recent_issue?.level === b.recent_issue?.level &&

@@ -320,7 +320,7 @@ pub struct MyLeagueScenario {
     hub_force_right: bool,
     hub_wrong_entries: i32,
     entered_from_hub: bool,
-    entry_verify_rounds: i32,
+    entry_verify_rounds: u8,
     entry_loading_rounds: i32,
     entry_dialog_advances: i32,
     wrong_card_backs: i32,
@@ -1233,11 +1233,15 @@ impl MyLeagueScenario {
                 | MenuScreen::MainMenu
         );
         let is_real_hub = crate::hub_tiles::is_real_match_hub(obs, screen == MenuScreen::MatchHub);
-        if is_real_hub && self.entry_verify_rounds < 2 && self.wrong_card_backs == 0 {
-            self.entry_verify_rounds += 1;
-            return Some(BotAction::Wait(500));
-        }
         if is_real_hub || is_my_league_home || (is_league_flow && no_other_module) {
+            if is_real_hub && self.wrong_card_backs > 0 {
+                self.entry_verify_rounds = 2;
+            }
+            if let Some(action) = Seq::verify_hub_entry(
+                obs, &mut self.entry_verify_rounds, is_real_hub, true, false,
+            ) {
+                return Some(action);
+            }
             self.entered_from_hub = false;
             self.wrong_card_backs = 0;
             self.entry_verify_rounds = 0;
@@ -1251,15 +1255,6 @@ impl MyLeagueScenario {
         if tournament_page || other_brain || event_feature {
             self.logs.push(format!("[我的联赛] 比赛页进错板块（{screen:?}），退回重定位"));
             self.wrong_card_backs += 1;
-            let escalate = self.wrong_card_backs >= 3;
-            if escalate {
-                self.seq.push(BotAction::DpadUp);
-                self.seq.push(BotAction::Confirm);
-                self.seq.push(BotAction::Back);
-                self.wrong_card_backs = 0;
-            } else {
-                self.seq.push(BotAction::Back);
-            }
             self.entry_verify_rounds = 0;
             self.entry_loading_rounds = 0;
             self.entry_dialog_advances = 0;
@@ -1267,7 +1262,7 @@ impl MyLeagueScenario {
             if self.wrong_card_backs == 1 {
                 self.hub_wrong_entries += 1;
             }
-            return self.seq.next();
+            return Some(Seq::unverified_hub_entry(obs, &mut self.entry_verify_rounds, true));
         }
         if matches!(
             screen,

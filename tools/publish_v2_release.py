@@ -8,7 +8,7 @@ import re
 import subprocess
 import tempfile
 from time import sleep
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 
 VERSION = re.compile(r"2\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.[0-9]+|-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?")
@@ -39,6 +39,20 @@ def digest(path):
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             result.update(chunk)
         return result.hexdigest()
+
+
+def previous_release_tag(current, releases):
+    candidates = []
+    for release in releases:
+        tag = release["tagName"]
+        if not tag.startswith("v") or release["isDraft"]:
+            continue
+        version = tag[1:]
+        if not VERSION.fullmatch(version) or (not is_preview(current) and release["isPrerelease"]):
+            continue
+        if version_key(version) < version_key(current):
+            candidates.append(tag)
+    return max(candidates, key=lambda tag: version_key(tag[1:]), default="")
 
 
 
@@ -236,7 +250,7 @@ class Publisher:
         self.verify_github_assets(current)
         return current
 
-    def verify_github_assets(self, release, allow_missing=False):
+    def verify_github_assets(self, release, allow_missing=False, verify_bytes=False):
         existing = {a["name"]: a for a in release["assets"]}
         if set(existing) - self.artifacts.keys():
             raise RuntimeError("GitHub release contains unexpected assets")
@@ -246,7 +260,21 @@ class Publisher:
                 continue
             if not a or a["state"] != "uploaded" or a["size"] != size or a.get("digest") != f"sha256:{checksum}":
                 raise RuntimeError(f"GitHub asset missing or hash mismatch: {name}; refusing to overwrite")
+            if verify_bytes:
+                target = self.scratch / "github-download"
+                self.download_github_asset(name, target)
+                if target.stat().st_size != size or digest(target) != checksum:
+                    raise RuntimeError(f"GitHub download bytes mismatch: {name}")
         return existing
+
+    def download_github_asset(self, name, target):
+        url = f"https://github.com/{self.repo}/releases/download/{quote(self.tag)}/{quote(name)}"
+        subprocess.run(
+            ["curl", "--fail", "--silent", "--show-error", "--location",
+             "--proto", "=https", "--proto-redir", "=https", "--retry", "2",
+             "--max-time", "120", "--output", str(target), url],
+            check=True, timeout=390,
+        )
 
     def stage_object(self, asset, key):
         size, checksum = self.artifacts[asset.name]
@@ -306,7 +334,7 @@ class Publisher:
         )
         if public["id"] != release["id"]:
             raise RuntimeError("GitHub public release ID does not match the staged release")
-        self.verify_github_assets(public)
+        self.verify_github_assets(public, False, True)
         data = self.scratch / "new-manifest.json"
         data.write_text(json.dumps(self.manifest, separators=(",", ":")), encoding="utf-8")
         # Each compare-and-swap prevents overwriting an externally advanced feed.
