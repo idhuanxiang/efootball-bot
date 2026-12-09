@@ -54,6 +54,11 @@ import type { RowDef, SettingsTabId } from "./settings/helpers";
 import { DecimalField, Select, TextInput } from "./settings/fields";
 export type { SettingsTabId } from "./settings/helpers";
 
+const OCR_INTERVAL_NOTES = [
+  "此项是常规识别间隔。比赛平稳时至少间隔 4 秒；检测到关键弹窗或过场可提前识别。",
+  "菜单画面完全不变且上次识别成功时，会复用结果；焦点仍按当前画面判断。",
+];
+
 let cachedDraft: AppConfig | null = null;
 let cachedSnapshot: AppConfig | null = null;
 let saveSettled: Promise<void> = Promise.resolve();
@@ -775,14 +780,14 @@ export default function SettingsPage({
       {
         id: "ocr-engine",
         section: "捕获与识别",
-        title: "OCR 模型档位",
-        desc: "Tiny（更快、更省资源，默认）与 Small（精度优先）均已随程序离线内置，共享同一套离线推理、长行重读、YOLO 融合与识屏判定逻辑；切换后下次开始挂机生效。",
-        keywords: "ocr 识别 引擎 模型 离线 tiny small",
+        title: "瞬读 OCR 模型档位",
+        desc: "瞬读 OCR 是 V2 内置的 Rust 离线识别引擎。Tiny 更快、更省资源（默认）；Small 优先保障小字和长文本的识别。保存后，下次开始挂机时生效。",
+        keywords: "ocr 瞬读 flashread rust 识别 引擎 模型 离线 tiny small",
         paths: ["OcrTier", "OcrTierMigrated"],
         render: (d, patch) => (
           <Dropdown
             value={String(d.OcrTier ?? 0)}
-            ariaLabel="OCR 模型档位"
+            ariaLabel="瞬读 OCR 模型档位"
             width={230}
             options={[
               { value: "0", label: "PP-OCRv6 Tiny（更快，默认）" },
@@ -803,16 +808,12 @@ export default function SettingsPage({
         title: "OCR 识别频率",
         desc: (
           <>
-            <span className="block">
-              • 识别频率为最短间隔，实际节奏 = 设定值与引擎单帧耗时取大者（具体耗时见右栏「性能」行，随机器差异很大），换引擎自动跟随
-            </span>
-            <span className="block">
-              • 比赛画面文字为零时自动放宽 3 倍（封顶 5s），弹窗一出现立即恢复
-            </span>
+            {OCR_INTERVAL_NOTES.map((note) => (
+              <span className="block" key={note}>• {note}</span>
+            ))}
           </>
         ),
-        descText:
-          "识别频率为最短间隔，实际节奏 = 设定值与引擎单帧耗时取大者（具体耗时见右栏「性能」行，随机器差异很大），换引擎自动跟随；比赛画面文字为零时自动放宽 3 倍（封顶 5s），弹窗一出现立即恢复",
+        descText: OCR_INTERVAL_NOTES.join(" "),
         keywords: "识别 间隔 ocr 屏幕 帧率",
         paths: ["Timing.OcrIntervalMs"],
         render: (d, p) => (
@@ -834,7 +835,7 @@ export default function SettingsPage({
         id: "ocr-perf",
         section: "捕获与识别",
         title: "OCR 性能档",
-        desc: "提速档只改检测阶段分辨率，识别模型与判定逻辑完全不变；遇到漏读可一键切回默认。侧栏会显示每轮分段耗时（取帧/OCR/YOLO/动作），改完可直接对比。",
+        desc: "默认检测长边上限：Tiny 800、Small 832 像素。640 档只降低文字检测分辨率，不换模型；可能提速，也可能漏读小字。保存后，下次开始挂机时生效。",
         keywords: "ocr 性能 提速 640 检测",
         paths: ["OcrPerf.DetLimitSideLength"],
         render: (d, p) => (
@@ -842,8 +843,8 @@ export default function SettingsPage({
             value={d.OcrPerf?.DetLimitSideLength ?? 0}
             ariaLabel="OCR 性能档"
             options={[
-              { value: 0, label: "默认（精度优先）" },
-              { value: 640, label: "提速（检测 640，快约 1/3）" },
+              { value: 0, label: "默认（随模型）" },
+              { value: 640, label: "提速（检测长边 640）" },
             ]}
             onChange={(v) =>
               p((c) => {
