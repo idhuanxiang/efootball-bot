@@ -313,6 +313,7 @@ function TitleBar({
             borderRadius: 8,
             background: "var(--card)",
             border: "1px solid var(--border)",
+            color: "var(--text-primary)",
           }}
           aria-label="窗口防卡死"
           title="窗口防卡死：游戏窗口不在屏幕上、找不到或被停靠后回不来时，点此一键拉回"
@@ -321,7 +322,7 @@ function TitleBar({
         >
           {rescueBusy ? (
             <svg
-              className="h-4 w-4 motion-safe:animate-spin"
+              className="h-[18px] w-[18px] motion-safe:animate-spin"
               viewBox="0 0 24 24"
               fill="none"
               aria-hidden="true"
@@ -343,12 +344,12 @@ function TitleBar({
             </svg>
           ) : (
             <svg
-              width="16"
-              height="16"
+              width="18"
+              height="18"
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
-              strokeWidth="1.6"
+              strokeWidth="2"
               strokeLinecap="round"
               strokeLinejoin="round"
               aria-hidden="true"
@@ -367,23 +368,27 @@ function TitleBar({
             borderRadius: 8,
             background: "var(--card)",
             border: "1px solid var(--border)",
+            color: "var(--text-primary)",
           }}
           aria-label="主题与外观"
           title="切换 6 套主题与外观风格（黑曜极夜 / 霜银流光 / 玄夜幻紫 / 翡翠绿茵 / 绯焰流火 / 天蓝晴空）"
           onClick={onOpenTheme}
         >
           <svg
-            width="16"
-            height="16"
+            width="18"
+            height="18"
             viewBox="0 0 24 24"
             fill="none"
             stroke="currentColor"
-            strokeWidth="1.6"
+            strokeWidth="2"
             strokeLinecap="round"
             strokeLinejoin="round"
             aria-hidden="true"
           >
             <path d="M12 3a9 9 0 1 0 0 18c.9 0 1.5-.8 1.3-1.6-.2-1 .6-1.9 1.6-1.9h1.5A3.6 3.6 0 0 0 21 13c0-5.2-4-8.8-9-8.8Z" />
+            <circle cx="8" cy="11" r="1" fill="currentColor" stroke="none" />
+            <circle cx="11.2" cy="7.6" r="1" fill="currentColor" stroke="none" />
+            <circle cx="15.5" cy="9" r="1" fill="currentColor" stroke="none" />
           </svg>
         </button>
         </div>

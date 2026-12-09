@@ -8,6 +8,12 @@ pub(crate) fn current() -> &'static str {
     )
 }
 
+/// Runtime build metadata, available offline to every frontend page.
+#[tauri::command]
+pub(crate) fn get_app_version() -> &'static str {
+    current()
+}
+
 fn resolve<'a>(release: Option<&'a str>, cargo: &'a str) -> &'a str {
     release
         .map(|value| value.trim().trim_start_matches(['v', 'V']).trim())
@@ -30,6 +36,11 @@ mod tests {
                 env!("CARGO_PKG_VERSION")
             )
         );
+    }
+
+    #[test]
+    fn frontend_command_reports_the_runtime_version() {
+        assert_eq!(get_app_version(), current());
     }
 
     #[test]

@@ -1,8 +1,7 @@
 import { useEffect, useState } from "react";
-import { getVersion } from "@tauri-apps/api/app";
 import { THEMES, useTheme } from "../theme";
 import { useMotion } from "../motion";
-import { friendlyInvokeError, openUrl } from "../api";
+import { friendlyInvokeError, getAppVersion, openUrl } from "../api";
 import { Card, Muted, PageContainer, SectionTitle } from "../components/ui";
 
 /**
@@ -54,10 +53,10 @@ export default function AboutPage() {
   const { theme } = useTheme();
   const { mode, reduced } = useMotion();
   const currentTheme = THEMES.find((t) => t.id === theme) ?? THEMES[0];
-  const [appVer, setAppVer] = useState("2.0.0");
+  const [appVer, setAppVer] = useState<string | null>(null);
 
   useEffect(() => {
-    void getVersion()
+    void getAppVersion()
       .then((v) => {
         if (v) setAppVer(v);
       })
@@ -74,7 +73,7 @@ export default function AboutPage() {
         <div className="mt-3 flex flex-col gap-2 text-sm">
           <div className="flex justify-between gap-4">
             <span style={{ color: "var(--text-secondary)" }}>应用版本</span>
-            <span className="text-right font-medium">{appVer}</span>
+            <span className="text-right font-medium">{appVer ?? "未读取"}</span>
           </div>
           <div className="flex justify-between gap-4">
             <span style={{ color: "var(--text-secondary)" }}>当前主题</span>

@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
-import { getVersion } from "@tauri-apps/api/app";
-import { friendlyInvokeError, openUrl } from "../api";
+import { friendlyInvokeError, getAppVersion, openUrl } from "../api";
 import { refreshReadiness, useReadiness } from "../readiness";
 import { READINESS_TIMEOUT_MESSAGE } from "../readinessPolling";
 import { useToast } from "./toast";
@@ -27,11 +26,11 @@ export function StatusBar({
 }) {
   const { pushToast } = useToast();
   const { ready, error, refreshing } = useReadiness();
-  const [appVer, setAppVer] = useState("2.0.0");
+  const [appVer, setAppVer] = useState<string | null>(null);
   const timedOut = error === READINESS_TIMEOUT_MESSAGE;
 
   useEffect(() => {
-    void getVersion()
+    void getAppVersion()
       .then((v) => {
         if (v) setAppVer(v);
       })
@@ -161,7 +160,7 @@ export function StatusBar({
           color: "var(--text-primary)",
         }}
       >
-        V{appVer}
+        {appVer ? `V${appVer}` : "版本未读取"}
       </button>
     </footer>
   );

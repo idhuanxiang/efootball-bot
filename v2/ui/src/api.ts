@@ -16,6 +16,11 @@ export function isTauri(): boolean {
   );
 }
 
+/** Local build version, identical to the updater and startup log. No network. */
+export function getAppVersion(): Promise<string> {
+  return call<string>("get_app_version");
+}
+
 export interface BotModule {
   id: string;
   display_name: string;

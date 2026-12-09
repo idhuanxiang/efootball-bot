@@ -1,11 +1,11 @@
 import { Dropdown } from "../components/Dropdown";
 import { useCallback, useEffect, useState } from "react";
-import { getVersion } from "@tauri-apps/api/app";
 import { listen } from "@tauri-apps/api/event";
 import {
   applyUpdate,
   checkUpdate,
   friendlyInvokeError,
+  getAppVersion,
   getChangelog,
   getConfig,
   openUrl,
@@ -45,7 +45,8 @@ export default function UpdatePage({
   view?: "auto" | "log" | "all";
 }) {
   const [info, setInfo] = useState<UpdateInfo | null>(null);
-  const [appVersion, setAppVersion] = useState("...");
+  const [appVersion, setAppVersion] = useState<string | null>(null);
+  const currentVersion = appVersion ?? info?.current_version ?? null;
   const [infoError, setInfoError] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
   const [repo, setRepo] = useState("idhuanxiang/efootball-bot");
@@ -157,20 +158,19 @@ export default function UpdatePage({
   // U1：默认选中当前版本对应的节（有才选，没有回落最新节）；用户手动选过后不再抢。
   useEffect(() => {
     if (!changelog || changelog.versions.length === 0 || version) return;
-    const current = info?.current_version ?? appVersion;
-    const target = changelog.versions.includes(current)
-      ? current
+    const target = currentVersion !== null && changelog.versions.includes(currentVersion)
+      ? currentVersion
       : changelog.versions[0];
     setVersion(target);
     if (target !== changelog.versions[0]) {
       void loadChangelog(target);
     }
-  }, [changelog, info, appVersion, version, loadChangelog]);
+  }, [changelog, currentVersion, version, loadChangelog]);
 
   useEffect(() => {
-    void getVersion()
-      .then((v) => setAppVersion(v))
-      .catch(() => setAppVersion("2.0.0"));
+    void getAppVersion()
+      .then((v) => { if (v) setAppVersion(v); })
+      .catch(() => { /* Browser previews have no desktop backend. */ });
     if (view !== "log") {
       void doCheck();
     }
@@ -208,7 +208,7 @@ export default function UpdatePage({
           >
             <div className="text-xs" style={{ color: "var(--text-muted)" }}>当前版本</div>
             <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums">
-              {info?.current_version ?? appVersion}
+              {currentVersion ?? "未读取"}
             </div>
           </div>
           <div
@@ -399,7 +399,7 @@ export default function UpdatePage({
               className="rounded-lg px-2 py-1.5 text-sm"
               options={changelog.versions.map((v) => ({
                 value: v,
-                label: v === (info?.current_version ?? "2.0.0") ? `${v}（当前版本）` : v,
+                label: v === currentVersion ? `${v}（当前版本）` : v,
               }))}
             />
             {loadingLog ? (
