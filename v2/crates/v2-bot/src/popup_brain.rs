@@ -72,6 +72,8 @@ pub const FOCUSED_BUTTON_LUMA: i32 = 120;
 /// **未在真机帧上标定**）。
 pub const FOCUSED_GAP: i32 = 40;
 
+const LEAGUE_POINTS_AWARD_TITLE: &str = "收到我的联赛积分";
+
 /// 浅色弹窗聚焦青蓝的填充占比阈值（C# `FocusedAccentShare` = 0.35；
 /// **未在真机帧上标定**）。
 pub const FOCUSED_ACCENT_SHARE: f32 = 0.35;
@@ -219,19 +221,26 @@ pub struct PopupBrain {
     reposition_attempts: u32,
     /// While this exact foreground notice owns the screen, never advance the
     /// background scenario or send a second A based on lingering evidence.
-    rating_notice: Option<RatingNotice>,
+    foreground_notice: Option<ForegroundNotice>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoticeKind {
+    RatingUnchanged,
+    LeaguePointsAward,
 }
 
 #[derive(Debug)]
-struct RatingNotice {
+struct ForegroundNotice {
+    kind: NoticeKind,
     since: std::time::Instant,
     confirmed: bool,
     destination_reads: u8,
 }
 
-impl Default for RatingNotice {
-    fn default() -> Self {
-        Self { since: std::time::Instant::now(), confirmed: false, destination_reads: 0 }
+impl ForegroundNotice {
+    fn new(kind: NoticeKind) -> Self {
+        Self { kind, since: std::time::Instant::now(), confirmed: false, destination_reads: 0 }
     }
 }
 
@@ -254,7 +263,7 @@ impl PopupBrain {
     /// 清掉全部内部状态（换局 / 重新开始挂机时调用，别让上一局的证据串场）。
     pub fn reset(&mut self) {
         self.clear_regular_dialog();
-        self.rating_notice = None;
+        self.foreground_notice = None;
     }
 
     /// A recognized non-dialog screen ends an ordinary popup sequence.
@@ -656,52 +665,57 @@ impl PopupBrain {
         BotAction::Wait(MULTI_BUTTON_WAIT_MS)
     }
 
-    pub(crate) fn rating_notice_pending(&self) -> bool {
-        self.rating_notice.is_some()
+    pub(crate) fn foreground_notice_pending(&self) -> bool {
+        self.foreground_notice.is_some()
     }
 
-    pub(crate) fn rating_notice_expired(&self, now: std::time::Instant) -> bool {
-        self.rating_notice.as_ref().is_some_and(|notice|
+    pub(crate) fn foreground_notice_expired(&self, now: std::time::Instant) -> bool {
+        self.foreground_notice.as_ref().is_some_and(|notice|
             now.saturating_duration_since(notice.since) >= std::time::Duration::from_secs(12))
     }
 
-    pub(crate) fn refresh_rating_notice_timeout(&mut self) {
-        if let Some(notice) = &mut self.rating_notice {
+    pub(crate) fn refresh_foreground_notice_timeout(&mut self) {
+        if let Some(notice) = &mut self.foreground_notice {
             notice.since = std::time::Instant::now();
         }
     }
 
-    /// An exact, centered AI rating notice can cover the ladder or league
-    /// home, even if its background words come through clearly. Do not use
-    /// this narrow exception to elevate ordinary or unrelated popups.
-    pub(crate) fn arbitrate_unchanged_rating_notice(
+    /// Exact single-button overlays own input before the background can move.
+    pub(crate) fn arbitrate_foreground_notice(
         &mut self,
         obs: &Observation,
         fresh_ocr: bool,
+        allow_league_points: bool,
     ) -> Option<BotAction> {
         let wait = BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
         if obs.evidence_stale || obs.mostly_black {
-            return self.rating_notice_pending().then_some(wait);
+            return self.foreground_notice_pending().then_some(wait);
         }
-        if !fresh_ocr {
-            // Cached same-frame text may hold arbitration, but can never
-            // authorize A or count as a fresh destination observation.
-            if Self::unchanged_rating_notice_title_y(obs).is_some() {
-                self.rating_notice.get_or_insert_with(RatingNotice::default);
+        let notice = (if allow_league_points {
+            Self::centered_notice_title_y(obs, LEAGUE_POINTS_AWARD_TITLE)
+                .map(|y| (NoticeKind::LeaguePointsAward, y))
+        } else { None }).or_else(|| Self::centered_notice_title_y(obs, "实力评分保持不变")
+            .map(|y| (NoticeKind::RatingUnchanged, y)));
+        if let Some((kind, title_y)) = notice {
+            if self.foreground_notice.as_ref().is_none_or(|notice| fresh_ocr && notice.kind != kind) {
+                self.foreground_notice = Some(ForegroundNotice::new(kind));
             }
-            return self.rating_notice_pending().then_some(wait);
-        }
-        if let Some(title_y) = Self::unchanged_rating_notice_title_y(obs) {
-            let state = self.rating_notice.get_or_insert_with(RatingNotice::default);
+            let state = self.foreground_notice.as_mut().expect("matched or pending notice");
+            if !fresh_ocr {
+                return Some(wait);
+            }
             state.destination_reads = 0;
-            if !state.confirmed
-                && !obs.probes.unlabelled_popup_button
+            if !state.confirmed && !obs.probes.unlabelled_popup_button
                 && matches!(obs.popup_buttons.as_slice(), [ok]
                     if ok.label == "ok" && ok.is_confirm
                         && (0.35..=0.65).contains(&ok.center_x)
                         && (0.025..=0.42).contains(&(ok.center_y - title_y))
-                        && ok.luma >= FOCUSED_BUTTON_LUMA
-                        && ok.accent >= FOCUSED_ACCENT_SHARE)
+                        && match kind {
+                            NoticeKind::RatingUnchanged =>
+                                ok.luma >= FOCUSED_BUTTON_LUMA && ok.accent >= FOCUSED_ACCENT_SHARE,
+                            NoticeKind::LeaguePointsAward =>
+                                (0.70..=0.89).contains(&ok.center_y) && ok.luma >= 220,
+                        })
             {
                 state.confirmed = true;
                 return Some(BotAction::Confirm.with_wait(ORDINARY_CONFIRM_WAIT_MS));
@@ -709,44 +723,46 @@ impl PopupBrain {
             return Some(wait);
         }
 
-        let state = self.rating_notice.as_mut()?;
-        // A single OCR miss or loading frame is not proof that the foreground
-        // disappeared. Look for the underlying page again (never queue B/A).
-        if Self::rating_notice_destination(obs) {
-            state.destination_reads += 1;
-            if state.destination_reads >= 2 {
-                self.rating_notice = None;
-                return None;
+        let state = self.foreground_notice.as_mut()?;
+        if fresh_ocr {
+            // A single OCR miss or loading frame is not proof of dismissal.
+            if Self::foreground_notice_destination(obs) {
+                state.destination_reads += 1;
+                if state.destination_reads >= 2 {
+                    self.foreground_notice = None;
+                    return None;
+                }
+            } else {
+                state.destination_reads = 0;
             }
-        } else {
-            state.destination_reads = 0;
         }
         Some(wait)
     }
 
-    fn unchanged_rating_notice_title_y(obs: &Observation) -> Option<f32> {
-        const TITLE: &str = "实力评分保持不变";
-        if !obs.contains_joined(TITLE) {
+    pub(crate) fn is_league_points_award(obs: &Observation) -> bool {
+        Self::centered_notice_title_y(obs, LEAGUE_POINTS_AWARD_TITLE).is_some()
+    }
+
+    fn centered_notice_title_y(obs: &Observation, title: &str) -> Option<f32> {
+        if !obs.contains_joined(title) {
             return None;
         }
         crate::perception::grouped_lines(&obs.words)
             .iter()
             .find_map(|line| {
-                // Match same-line OCR fragments, never concatenate unrelated
-                // words from different portions of the background page.
                 let central: Vec<_> = line.iter().copied().filter(|word| {
                     let (x, y) = center(word);
                     (0.25..=0.75).contains(&x) && (0.26..=0.68).contains(&y)
                 }).collect();
                 let text: String = central.iter().map(|word| core(&word.text)).collect();
-                if !text.contains(TITLE) {
+                if !text.contains(title) {
                     return None;
                 }
                 central.first().map(|word| center(word).1)
             })
     }
 
-    fn rating_notice_destination(obs: &Observation) -> bool {
+    fn foreground_notice_destination(obs: &Observation) -> bool {
         use crate::scenarios::MenuScreen;
         if !obs.popup_buttons.is_empty()
             || obs.probes.unlabelled_popup_button

@@ -495,6 +495,11 @@ impl MatchBrain {
         {
             return PageKind::DifficultyPage;
         }
+        // A post-match points receipt may list “关键比赛：胜” in its details.
+        // It is a single-confirm overlay, not the next key-match prompt.
+        if crate::popup_brain::PopupBrain::is_league_points_award(obs) {
+            return PageKind::HasConfirm;
+        }
         // 关键比赛弹窗：必须先于 MatchHub 兜底。
         if is_key_match_dialog(obs) {
             return PageKind::KeyMatchDialog;

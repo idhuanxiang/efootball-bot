@@ -678,7 +678,7 @@ pub struct BotEngine {
     last_ocr_cost: Option<Duration>,
     last_full_ocr_cost: Option<Duration>,
     last_roi_ocr_cost: Option<Duration>,
-    rating_notice_confirm_this_tick: bool,
+    foreground_notice_confirm_this_tick: bool,
     timing_frame: Option<FrameTiming>,
     timing_pending: Option<ActionTiming>,
     last_yolo_cost: Option<Duration>,
@@ -813,7 +813,7 @@ impl BotEngine {
             last_ocr_cost: None,
             last_full_ocr_cost: None,
             last_roi_ocr_cost: None,
-            rating_notice_confirm_this_tick: false,
+            foreground_notice_confirm_this_tick: false,
             timing_frame: None,
             timing_pending: None,
             last_yolo_cost: None,
@@ -1715,14 +1715,14 @@ impl BotEngine {
         self.tick_with_fragment_reread(obs, true, &mut |_| None)
     }
 
-    fn rating_notice_ocr_due(&self, mostly_black: bool, now: Instant) -> bool {
-        !self.paused && !mostly_black && self.popup.rating_notice_pending()
+    fn foreground_notice_ocr_due(&self, mostly_black: bool, now: Instant) -> bool {
+        !self.paused && !mostly_black && self.popup.foreground_notice_pending()
             && self.last_ocr_attempt_at.is_none_or(|at|
                 now.saturating_duration_since(at) >= Duration::from_millis(VERIFIED_POPUP_RECHECK_MS))
     }
 
     fn refresh_ambiguous_popup_deadline(&mut self) {
-        self.popup.refresh_rating_notice_timeout();
+        self.popup.refresh_foreground_notice_timeout();
         if let Some(retry) = &mut self.ambiguous_popup_retry {
             retry.since = Instant::now();
         }
@@ -1906,7 +1906,7 @@ impl BotEngine {
     ) -> BotAction {
         let obs = frame_page.obs;
         self.confirm_pacing = ConfirmPacing::Ordinary;
-        self.rating_notice_confirm_this_tick = false;
+        self.foreground_notice_confirm_this_tick = false;
         if self.stopped {
             // G12：停止时每日统计 end_session 落盘（幂等：无会话时只刷盘）。
             self.end_daily_session();
@@ -1915,8 +1915,8 @@ impl BotEngine {
         if self.paused && !self.step_once {
             return BotAction::Nothing;
         }
-        if !self.paused && self.popup.rating_notice_expired(Instant::now()) {
-            let note = "实力评分弹窗未能确认焦点或页面推进，已停止，未重按确认或返回";
+        if !self.paused && self.popup.foreground_notice_expired(Instant::now()) {
+            let note = "前景弹窗未能确认焦点或页面推进，已停止，未重按确认或返回";
             self.stopped = true;
             self.stop_note = Some(note.into());
             self.diag_logs.push(format!("[弹窗保护] {note}"));
@@ -2119,7 +2119,7 @@ impl BotEngine {
         match verdict {
             ReconnectVerdict::Act | ReconnectVerdict::Pending
                 if !text_evidence && (obs.probes.unlabelled_popup_button || self.ambiguous_popup_retry.is_some()
-                    || self.popup.rating_notice_pending()) =>
+                    || self.popup.foreground_notice_pending()) =>
             {
                 // Geometry alone must not steal a guarded popup from its
                 // normal verification and timeout path.
@@ -2169,9 +2169,10 @@ impl BotEngine {
             return action;
         }
 
-        if matches!(self.active_scenario_id(), Some("intl" | "intlladder")) {
-            if let Some(action) = self.popup.arbitrate_unchanged_rating_notice(obs, fresh_ocr) {
-                self.rating_notice_confirm_this_tick = action.is_confirm();
+        let active = self.active_scenario_id();
+        if matches!(active, Some("intl" | "intlladder")) {
+            if let Some(action) = self.popup.arbitrate_foreground_notice(obs, fresh_ocr, active == Some("intl")) {
+                self.foreground_notice_confirm_this_tick = action.is_confirm();
                 self.ambiguous_popup_retry = None;
                 return action;
             }
@@ -3272,7 +3273,7 @@ impl BotEngine {
         pad: &mut dyn PadSink,
     ) -> (BotAction, Duration) {
         let timing = self.timing_frame.take();
-        let rating_notice_confirm = std::mem::take(&mut self.rating_notice_confirm_this_tick)
+        let foreground_notice_confirm = std::mem::take(&mut self.foreground_notice_confirm_this_tick)
             && action.is_confirm() && evidence.ocr == EvidenceOrigin::CurrentFrame;
         // Re-check at the hardware boundary as well as at scenario decision.
         if !matches!(action.inner(), BotAction::Nothing | BotAction::Wait(_))
@@ -3284,13 +3285,13 @@ impl BotEngine {
         }
         // A back action from a mis-entered page has the same freshness requirement
         // as a direction or confirmation on the hub.
-        let expected = if rating_notice_confirm || obs.evidence_stale || obs.mostly_black {
+        let expected = if foreground_notice_confirm || obs.evidence_stale || obs.mostly_black {
             None
         } else {
             transition_expectation(self.last_page, &action)
         };
         let hub_confirm_without_focus = self.last_page == PageKind::MatchHub
-            && action.is_confirm() && !evidence.visual_focus && !rating_notice_confirm;
+            && action.is_confirm() && !evidence.visual_focus && !foreground_notice_confirm;
         let mut measured = MeasuredPad {
             sink: pad,
             submit: Duration::ZERO,
@@ -3430,8 +3431,8 @@ impl BotEngine {
                 retry.forced_reads += 1;
                 true
             });
-        let rating_notice_force_ocr = self.rating_notice_ocr_due(mostly_black, Instant::now());
-        let force_ocr = scenario_force_ocr || popup_force_ocr || rating_notice_force_ocr;
+        let foreground_notice_force_ocr = self.foreground_notice_ocr_due(mostly_black, Instant::now());
+        let force_ocr = scenario_force_ocr || popup_force_ocr || foreground_notice_force_ocr;
         let ObservedFrame { observation: obs, fresh_ocr, fresh_yolo } =
             self.observe_with_quality(frame, vision, force_ocr, Some(mostly_black))?;
         let frame_page = FramePage::new(&obs);
@@ -4721,12 +4722,12 @@ mod tests {
         assert_eq!(engine.tick(&destination), BotAction::Wait(VERIFIED_POPUP_RECHECK_MS));
         let last_read = Instant::now();
         engine.last_ocr_attempt_at = Some(last_read);
-        assert!(!engine.rating_notice_ocr_due(false, last_read));
+        assert!(!engine.foreground_notice_ocr_due(false, last_read));
         let due = last_read + Duration::from_millis(VERIFIED_POPUP_RECHECK_MS);
-        assert!(engine.rating_notice_ocr_due(false, due));
-        assert!(!engine.rating_notice_ocr_due(true, due));
+        assert!(engine.foreground_notice_ocr_due(false, due));
+        assert!(!engine.foreground_notice_ocr_due(true, due));
         engine.tick(&destination);
-        assert!(!engine.rating_notice_ocr_due(false, due), "unrelated static pages keep normal OCR dedup");
+        assert!(!engine.foreground_notice_ocr_due(false, due), "unrelated static pages keep normal OCR dedup");
     }
 
     #[test]

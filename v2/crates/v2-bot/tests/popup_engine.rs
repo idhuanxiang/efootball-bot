@@ -500,6 +500,39 @@ fn ladder_rating_notice_foreground_owns_input_until_fresh_destination() {
 }
 
 #[test]
+fn league_points_award_uses_one_fresh_bright_ok_not_key_match_navigation() {
+    let mut e = engine();
+    e.register(Box::new(MyLeagueScenario::new()));
+    let mut reward = obs(vec![
+        body_word("前往比赛", 0.15, 0.24),
+        body_word("赛程表", 0.14, 0.36),
+        body_word("收到我的联赛积分", 0.50, 0.46),
+        body_word("详情", 0.50, 0.58),
+        body_word("关键比赛:胜", 0.35, 0.64),
+        word("OK", 0.50, 0.80),
+    ]);
+    reward.popup_buttons = PopupBrain::find_buttons(&reward);
+    assert_eq!(reward.popup_buttons.len(), 1);
+    reward.popup_buttons[0].luma = 160;
+    assert_eq!(e.tick(&reward), BotAction::Wait(220));
+    reward.popup_buttons[0].luma = 255;
+    reward.probes.unlabelled_popup_button = true;
+    assert_eq!(e.tick(&reward), BotAction::Wait(220));
+    reward.probes.unlabelled_popup_button = false;
+    let mut stale = reward.clone();
+    stale.evidence_stale = true;
+    assert!(!e.tick(&stale).is_confirm());
+    assert_eq!(e.tick(&reward), BotAction::Confirm.with_wait(2000));
+    assert_eq!(e.tick(&reward), BotAction::Wait(220));
+    let destination = obs(vec![
+        body_word("前往比赛", 0.15, 0.24),
+        body_word("赛程表", 0.14, 0.36),
+    ]);
+    assert_eq!(e.tick(&destination), BotAction::Wait(220));
+    assert_ne!(e.tick(&destination), BotAction::Wait(220));
+}
+
+#[test]
 fn ladder_background_without_the_notice_still_uses_the_existing_guide() {
     let mut e = engine();
     e.register(Box::new(MyLeagueScenario::new()));
