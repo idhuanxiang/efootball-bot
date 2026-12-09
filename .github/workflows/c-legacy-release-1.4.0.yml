@@ -13,11 +13,11 @@ permissions:
   contents: read
 
 env:
-  RELEASE_SHA: '3436cad392056dacf48c5ac240d53ee245cf87ef'
+  RELEASE_SHA: '5cf231995ba56c3464d347a66294ed8ea30d7146'
 
 jobs:
   build:
-    if: ${{ github.repository == 'idhuanxiang/efootball-bot' && github.ref == 'refs/heads/c-legacy' && github.event.before == '17ac2d6490975839a0c3720edafc41b69844b8c9' && github.run_attempt == '1' }}
+    if: ${{ github.repository == 'idhuanxiang/efootball-bot' && github.ref == 'refs/heads/c-legacy' && github.event.before == 'c1dbbd4260fe88a34e0a5238eea5ba33449b4f73' && github.run_attempt == '1' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -82,7 +82,7 @@ jobs:
           retention-days: 30
   publish:
     needs: build
-    if: ${{ always() && !cancelled() && github.repository == 'idhuanxiang/efootball-bot' && github.ref == 'refs/heads/c-legacy' && github.event.before == '17ac2d6490975839a0c3720edafc41b69844b8c9' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    if: ${{ always() && !cancelled() && github.repository == 'idhuanxiang/efootball-bot' && github.ref == 'refs/heads/c-legacy' && github.event.before == 'c1dbbd4260fe88a34e0a5238eea5ba33449b4f73' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     runs-on: ubuntu-latest
     permissions:
       actions: read
