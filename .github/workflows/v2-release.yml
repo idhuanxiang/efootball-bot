@@ -1,4 +1,4 @@
-name: v2 Build & Release 2.0.3
+name: Resume V2 2.0.3 publication
 
 on:
   push:
@@ -12,199 +12,11 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  RELEASE_TAG: 'v2.0.3'
-  RELEASE_SHA: '5a2284c7d00bbbf63a00ff7ed9e9a8f8c40f7e2a'
-
 jobs:
-  build:
-    # Never replace the original byte snapshot when re-running an existing run.
-    if: github.repository == 'idhuanxiang/efootball-bot' && github.ref == 'refs/heads/release-v2.0.3' && github.event.before == '5a2284c7d00bbbf63a00ff7ed9e9a8f8c40f7e2a' && github.run_attempt == '1'
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.RELEASE_SHA }}
-          persist-credentials: false
-
-      - name: Verify release tag format
-        shell: pwsh
-        run: |
-          if ($env:RELEASE_TAG -cnotmatch '^v2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.[0-9]+|-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
-            throw 'Expected a valid v2 release tag'
-          }
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-          cache-dependency-path: v2/ui/package-lock.json
-
-      - name: Install frontend deps
-        run: npm ci
-        working-directory: v2/ui
-
-      - name: Type-check and build frontend
-        run: npm run build
-        working-directory: v2/ui
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: v2
-
-      - name: Test weekly OCR against real screenshots
-        env:
-          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
-        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --test weekly_ocr
-
-      - name: Test in-process Rust OCR
-        env:
-          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
-        run: cargo test --manifest-path v2/Cargo.toml -p v2-vision --lib
-
-      - name: Run v2 test gate
-        env:
-          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
-        run: |
-          cargo test --manifest-path v2/Cargo.toml -p v2-core -p v2-input -p v2-net --lib --tests
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --manifest-path v2/Cargo.toml -p v2-bot --lib -- --skip single_ocr_failure_still_reuses_last_words_once --skip detect_is_throttled_and_cache_reused_between_detect_ticks --skip ocr_failures_reuse_stale_words_only_up_to_cap_then_error
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --manifest-path v2/Cargo.toml -p v2-bot --test match_brain --test popup_engine --test scenario_integration --test side_channels -- --skip load_vision_with_corrupt_model_reports_vision_missing
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --manifest-path v2/Cargo.toml -p v2-bot --test scenarios -- --skip real_frame_
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --manifest-path v2/Cargo.toml -p efootball-bot --bin efootball-bot -- --skip cleanup_expired_only_deletes_old_files --skip cleanup_removes_old_and_excess_files
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Build v2 release binary
-        shell: pwsh
-        run: |
-          $tag = $env:RELEASE_TAG
-          if ($tag -like 'v2.*') {
-            $appVer = $tag.TrimStart('v')
-            $env:EFOOTBALL_APP_VERSION = $appVer
-            if ($env:GITHUB_ENV) {
-              Add-Content -Path $env:GITHUB_ENV -Value "EFOOTBALL_APP_VERSION=$appVer"
-            }
-          }
-          cargo build --manifest-path v2/Cargo.toml --release -p efootball-bot --features embed-resources
-
-      - name: Stage release artifacts
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $tag = $env:RELEASE_TAG
-          $ver = if ($tag -like 'v*') { $tag.TrimStart('v') } else { '2.0.0-manual' }
-          New-Item -ItemType Directory -Force -Path release-v2 | Out-Null
-          $srcExe = 'v2/target/release/efootball-bot.exe'
-          if (-not (Test-Path $srcExe)) { throw "未找到构建产物：$srcExe" }
-          Copy-Item $srcExe "release-v2/EfootballBot-$ver.exe" -Force
-          $bytes = (Get-Item "release-v2/EfootballBot-$ver.exe").Length
-          if ($bytes -lt 31457280) {
-            throw "便携单文件体积异常（仅 $([math]::Round($bytes / 1MB, 1)) MB），疑似未内嵌模型与运行时资源"
-          }
-          Write-Host "Staged release-v2/EfootballBot-$ver.exe ($([math]::Round($bytes / 1MB, 1)) MB)"
-
-      - name: Build NSIS installer
-        working-directory: v2
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $overridePath = Join-Path $env:RUNNER_TEMP 'efootball-tauri-ci.json'
-          @{ build = @{ beforeBuildCommand = $null }; version = $env:EFOOTBALL_APP_VERSION } | ConvertTo-Json -Depth 4 | Set-Content -Path $overridePath -Encoding utf8
-          & ./ui/node_modules/.bin/tauri.cmd build --bundles nsis --config $overridePath
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $installers = @(Get-ChildItem -Path 'target/release/bundle/nsis' -Filter '*-setup.exe' -File -ErrorAction SilentlyContinue)
-          if ($installers.Count -ne 1 -or $installers[0].Length -lt 31457280) { throw 'NSIS installer was not produced' }
-          foreach ($installer in $installers) {
-            Copy-Item $installer.FullName "../release-v2/$($installer.Name)" -Force
-          }
-
-      - name: Build delta patch from previous v2 release
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $tag = $env:RELEASE_TAG
-          $cur = $tag.TrimStart('v')
-          $prevTag = $null
-          try {
-            $rels = gh release list --limit 30 --json tagName | ConvertFrom-Json
-            $prevTag = ($rels | Where-Object { $_.tagName -ne $tag -and $_.tagName -like 'v2.*' } | Select-Object -First 1).tagName
-          } catch { Write-Host "list v2 releases failed: $_" }
-          if (-not $prevTag) { Write-Host '没有上一个 v2 Release，跳过差量补丁'; exit 0 }
-          $prev = $prevTag.TrimStart('v')
-          Write-Host "v2 delta: prev=$prev cur=$cur"
-          New-Item -ItemType Directory -Force prev-v2 | Out-Null
-          gh release download $prevTag --pattern "EfootballBot-$prev.exe" --dir prev-v2 --clobber
-          if (-not (Test-Path "prev-v2/EfootballBot-$prev.exe")) {
-            Write-Host "上一版 $prevTag 未找到 EfootballBot-$prev.exe，跳过差量补丁"
-            exit 0
-          }
-          $patchName = "patch-$prev-to-$cur.bin"
-          dotnet run --project tools/PatchGen -c Release -- "prev-v2/EfootballBot-$prev.exe" "release-v2/EfootballBot-$cur.exe" "release-v2/$patchName"
-          Write-Host "v2 delta patch built: release-v2/$patchName"
-
-      - name: Read release notes from changelog
-        id: notes
-        shell: pwsh
-        run: |
-          $heading = [regex]::Escape("## $env:RELEASE_TAG")
-          $section = [regex]::Match(
-            (Get-Content CHANGELOG.md -Raw),
-            "(?ms)^$heading[ \t]*\r?\n.*?(?=^## |\z)"
-          )
-          if ($section.Success) {
-            $notes = Join-Path $env:RUNNER_TEMP 'v2-release-notes.md'
-            Set-Content -LiteralPath $notes -Value $section.Value.TrimEnd() -Encoding utf8
-            Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "path=$notes"
-          }
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Seal exact release bytes
-        shell: pwsh
-        env:
-          V2_NOTES_PATH: ${{ steps.notes.outputs.path }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Path release-snapshot | Out-Null
-          Move-Item -LiteralPath release-v2 -Destination release-snapshot/assets
-          if ($env:V2_NOTES_PATH) {
-            Copy-Item -LiteralPath $env:V2_NOTES_PATH -Destination release-snapshot/notes.md
-          }
-          if ((git rev-parse HEAD) -cne $env:RELEASE_SHA) { throw 'Wrong checkout' }
-          $env:GITHUB_REF_NAME = $env:RELEASE_TAG
-          $env:GITHUB_SHA = $env:RELEASE_SHA
-          python tools/publish_v2_release.py --archive release-snapshot --seal
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Archive original bytes before any public writes
-        uses: actions/upload-artifact@v4
-        with:
-          name: v2-release-${{ env.RELEASE_TAG }}-${{ github.run_id }}
-          path: release-snapshot/
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 30
-
   publish:
-    needs: build
-    # On retry github.run_id stays the same. A missing archive must fail
-    # at download, never triggering a new build here.
     if: >-
-      ${{ always() && !cancelled() && github.repository == 'idhuanxiang/efootball-bot' && github.ref == 'refs/heads/release-v2.0.3' && github.event.before == '5a2284c7d00bbbf63a00ff7ed9e9a8f8c40f7e2a'
-          && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+      ${{ github.repository == 'idhuanxiang/efootball-bot'
+          && github.event.before == '0cd2fdef44acdc12425ca2a3376591000898a01c' }}
     runs-on: windows-latest
     permissions:
       actions: read
@@ -212,22 +24,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.RELEASE_SHA }}
+          ref: 5a2284c7d00bbbf63a00ff7ed9e9a8f8c40f7e2a
           persist-credentials: false
 
-      - name: Restore original release bytes
+      - name: Restore the original sealed Windows artifacts
         uses: actions/download-artifact@v4
         with:
-          name: v2-release-${{ env.RELEASE_TAG }}-${{ github.run_id }}
+          name: v2-release-v2.0.3-48242449531
           path: release-snapshot
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          run-id: ${{ github.run_id }}
+          run-id: '48242449531'
 
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
-      - name: Verify snapshot, then publish and verify GitHub and R2
+      - name: Verify original bytes against draft assets and resume publication
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -238,24 +50,33 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if ((git rev-parse HEAD) -cne $env:RELEASE_SHA) { throw 'Wrong checkout' }
-          $env:GITHUB_REF_NAME = $env:RELEASE_TAG
-          $env:GITHUB_SHA = $env:RELEASE_SHA
+          $env:GITHUB_SHA = '5a2284c7d00bbbf63a00ff7ed9e9a8f8c40f7e2a'
+          $env:GITHUB_REF_NAME = 'v2.0.3'
+          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Unexpected release checkout' }
+          @'
+          import os
+          import sys
+          import tempfile
+          from pathlib import Path
+          sys.path.insert(0, "tools")
+          from publish_v2_release import Publisher, digest, verify_archive
 
-          # Check the immutable archive before creating any public ref.
-          python -c "import os,sys; from pathlib import Path; sys.path.insert(0,'tools'); from publish_v2_release import verify_archive; verify_archive(Path('release-snapshot'),os.environ,os.environ['GITHUB_RUN_ID'])"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          $repoApi = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY"
-          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
-          $current = Invoke-WebRequest -Uri "$repoApi/git/ref/tags/$env:RELEASE_TAG" -Headers $headers -SkipHttpErrorCheck
-          if ($current.StatusCode -eq 404) {
-            gh api -X POST "repos/$env:GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$env:RELEASE_TAG" -f "sha=$env:RELEASE_SHA" --silent
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } elseif ($current.StatusCode -ne 200) {
-            throw "GitHub tag lookup failed: HTTP $($current.StatusCode)"
-          }
-          # The publisher verifies the new or existing tag points at RELEASE_SHA.
-          # A tag created by GITHUB_TOKEN does not trigger another build.
-          python tools/publish_v2_release.py --archive release-snapshot
+          # Authenticate the original artifact and names before using a staging alias.
+          verified = verify_archive(Path("release-snapshot"), os.environ, "48242449531")
+          original = verified.assets / "eFootball Bot_2.0.3_x64-setup.exe"
+          alias = verified.assets / "eFootball.Bot_2.0.3_x64-setup.exe"
+          if alias.exists() or not original.is_file():
+              raise RuntimeError("Unexpected installer filenames in original archive")
+          if digest(original) != "037c7e09e4c0e18b49a4e44105ba30dfc4a923532abef9f5325b18f047f5e9fe":
+              raise RuntimeError("Draft installer SHA-256 does not match original")
+          original.rename(alias)
+          with tempfile.TemporaryDirectory(prefix="v2-203-resume-") as scratch:
+              publisher = Publisher(os.environ, verified, Path(scratch))
+              publisher.verify_tag()
+              release = publisher.get_release()
+              if not release or release["id"] != 474773917 or release["prerelease"]:
+                  raise RuntimeError("Unexpected GitHub stable release identity")
+              publisher.verify_github_assets(release, allow_missing=False)
+              publisher.run()
+          '@ | python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
