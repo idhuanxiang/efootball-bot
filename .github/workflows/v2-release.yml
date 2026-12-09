@@ -1,8 +1,9 @@
-name: v2 Build & Release
+name: v2 Build & Release 2.0.7
 
 on:
   push:
-    tags: ['v2.*']
+    branches: [release-v2.0.7]
+    paths: ['.github/workflows/v2-release.yml']
 
 concurrency:
   group: v2-release-publish
@@ -11,20 +12,25 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  RELEASE_TAG: 'v2.0.7'
+  RELEASE_SHA: 'ec10464e84dbfc885a02acf96db98fe44f123966'
+
 jobs:
   build:
     # Never replace the original byte snapshot when re-running an existing run.
-    if: startsWith(github.ref, 'refs/tags/v2.') && github.run_attempt == '1'
+    if: ${{ github.repository == 'idhuanxiang/efootball-bot' && github.ref == 'refs/heads/release-v2.0.7' && github.event.before == 'ec10464e84dbfc885a02acf96db98fe44f123966' && github.run_attempt == '1' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ env.RELEASE_SHA }}
           persist-credentials: false
 
       - name: Verify release tag format
         shell: pwsh
         run: |
-          if ($env:GITHUB_REF_NAME -cnotmatch '^v2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.[0-9]+|-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
+          if ($env:RELEASE_TAG -cnotmatch '^v2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.[0-9]+|-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
             throw 'Expected a valid v2 release tag'
           }
 
@@ -67,7 +73,7 @@ jobs:
         run: |
           cargo test --manifest-path v2/Cargo.toml -p v2-core -p v2-input -p v2-net --lib --tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --manifest-path v2/Cargo.toml -p v2-bot --lib -- --skip single_ocr_failure_still_reuses_last_words_once --skip detect_is_throttled_and_cache_reused_between_detect_ticks --skip ocr_failures_reuse_stale_words_only_up_to_cap_then_error
+          cargo test --manifest-path v2/Cargo.toml -p v2-bot --lib -- --skip probe_cost_stays_within_heartbeat_budget --skip single_ocr_failure_still_reuses_last_words_once --skip detect_is_throttled_and_cache_reused_between_detect_ticks --skip ocr_failures_reuse_stale_words_only_up_to_cap_then_error
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --manifest-path v2/Cargo.toml -p v2-bot --test match_brain --test popup_engine --test scenario_integration --test side_channels -- --skip load_vision_with_corrupt_model_reports_vision_missing
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -75,6 +81,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --manifest-path v2/Cargo.toml -p efootball-bot --bin efootball-bot -- --skip cleanup_expired_only_deletes_old_files --skip cleanup_removes_old_and_excess_files
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check capture probe timing in isolation
+        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --lib probes::tests::probe_cost_stays_within_heartbeat_budget -- --exact --test-threads=1
 
       - name: Setup MinGW for the V2 proxy DLL
         uses: msys2/setup-msys2@v2
@@ -109,7 +118,7 @@ jobs:
       - name: Build v2 release binary
         shell: pwsh
         run: |
-          $tag = $env:GITHUB_REF_NAME
+          $tag = $env:RELEASE_TAG
           if ($tag -like 'v2.*') {
             $appVer = $tag.TrimStart('v')
             $env:EFOOTBALL_APP_VERSION = $appVer
@@ -123,7 +132,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = $env:GITHUB_REF_NAME
+          $tag = $env:RELEASE_TAG
           $ver = if ($tag -like 'v*') { $tag.TrimStart('v') } else { '2.0.0-manual' }
           New-Item -ItemType Directory -Force -Path release-v2 | Out-Null
           $srcExe = 'v2/target/release/efootball-bot.exe'
@@ -152,14 +161,13 @@ jobs:
           Copy-Item -LiteralPath $installers[0].FullName -Destination $setup
 
       - name: Build delta patch from previous v2 release
-        if: startsWith(github.ref, 'refs/tags/v2.')
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = $env:GITHUB_REF_NAME
+          $tag = $env:RELEASE_TAG
           $cur = $tag.TrimStart('v')
           $prevTag = $null
           try {
@@ -199,7 +207,7 @@ jobs:
         id: notes
         shell: pwsh
         run: |
-          $heading = [regex]::Escape("## $env:GITHUB_REF_NAME")
+          $heading = [regex]::Escape("## $env:RELEASE_TAG")
           $section = [regex]::Match(
             (Get-Content CHANGELOG.md -Raw),
             "(?ms)^$heading[ \t]*\r?\n.*?(?=^## |\z)"
@@ -225,13 +233,16 @@ jobs:
           if ($env:V2_NOTES_PATH) {
             Copy-Item -LiteralPath $env:V2_NOTES_PATH -Destination release-snapshot/notes.md
           }
+          if ((git rev-parse HEAD) -cne $env:RELEASE_SHA) { throw 'Wrong checkout' }
+          $env:GITHUB_REF_NAME = $env:RELEASE_TAG
+          $env:GITHUB_SHA = $env:RELEASE_SHA
           python tools/publish_v2_release.py --archive release-snapshot --seal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Archive original bytes before any public writes
         uses: actions/upload-artifact@v4
         with:
-          name: v2-release-${{ github.ref_name }}-${{ github.run_id }}
+          name: v2-release-${{ env.RELEASE_TAG }}-${{ github.run_id }}
           path: release-snapshot/
           if-no-files-found: error
           compression-level: 0
@@ -242,7 +253,7 @@ jobs:
     # On retry github.run_id stays the same. A missing archive must fail
     # at download, never triggering a new build here.
     if: >-
-      ${{ always() && !cancelled() && startsWith(github.ref, 'refs/tags/v2.')
+      ${{ always() && !cancelled() && github.repository == 'idhuanxiang/efootball-bot' && github.ref == 'refs/heads/release-v2.0.7' && github.event.before == 'ec10464e84dbfc885a02acf96db98fe44f123966'
           && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     runs-on: ubuntu-latest
     permissions:
@@ -251,12 +262,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ env.RELEASE_SHA }}
           persist-credentials: false
 
       - name: Restore original release bytes
         uses: actions/download-artifact@v4
         with:
-          name: v2-release-${{ github.ref_name }}-${{ github.run_id }}
+          name: v2-release-${{ env.RELEASE_TAG }}-${{ github.run_id }}
           path: release-snapshot
           github-token: ${{ secrets.GITHUB_TOKEN }}
           run-id: ${{ github.run_id }}
@@ -274,4 +286,30 @@ jobs:
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           R2_PUBLIC_BASE: https://pub-e6a361994f044baaaf4850ed7c9f2449.r2.dev
         shell: bash
-        run: python tools/publish_v2_release.py --archive release-snapshot
+        run: |
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          ci_ready=
+          for _ in {1..30}; do
+            dev_ci="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$RELEASE_SHA&event=push&per_page=20")"
+            ci_status="$(jq -r --arg sha "$RELEASE_SHA" '[.workflow_runs[] | select(.name == "v2 CI" and .head_branch == "v2-tauri" and .head_sha == $sha)][0] | if . == null then "pending" elif .status != "completed" then "pending" else .conclusion end' <<< "$dev_ci")"
+            case "$ci_status" in
+              success) ci_ready=yes; break ;;
+              pending) sleep 30 ;;
+              *) echo "Exact-SHA Windows CI blocked publication: $ci_status"; exit 1 ;;
+            esac
+          done
+          test "$ci_ready" = yes
+          export GITHUB_REF_NAME="$RELEASE_TAG"
+          export GITHUB_SHA="$RELEASE_SHA"
+          python -c "import os,sys; from pathlib import Path; sys.path.insert(0,'tools'); from publish_v2_release import verify_archive; verify_archive(Path('release-snapshot'),os.environ,os.environ['GITHUB_RUN_ID'])"
+          tag_list="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$RELEASE_TAG")"
+          current="$(jq -r --arg ref "refs/tags/$RELEASE_TAG" '.[] | select(.ref == $ref) | .object.sha' <<< "$tag_list")"
+          if [ -z "$current" ]; then
+            gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$RELEASE_TAG" -f "sha=$RELEASE_SHA" --silent
+          elif [ "$current" != "$RELEASE_SHA" ]; then
+            echo 'Release tag already points at another commit' >&2
+            exit 1
+          fi
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq '.object.sha')" = "$RELEASE_SHA"
+          python tools/publish_v2_release.py --archive release-snapshot
+
