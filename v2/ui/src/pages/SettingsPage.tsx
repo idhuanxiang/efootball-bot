@@ -986,7 +986,7 @@ export default function SettingsPage({
         keywords: "手柄 后端 代理 vigem xinput pad",
         paths: ["Pad.Backend"],
         render: (d, p) => (
-          <span className="flex min-w-0 max-w-full flex-col items-end gap-2">
+          <span className="flex w-full min-w-0 max-w-[56rem] flex-col items-start gap-2">
             <Select
               value={d.Pad?.Backend ?? 1}
               ariaLabel="手柄后端"
@@ -1002,11 +1002,7 @@ export default function SettingsPage({
             />
             {padStatus ? (
               <span
-                className="max-w-full break-words rounded-lg px-3 py-2 text-left text-xs leading-5"
-                style={{
-                  background: "var(--side-left)",
-                  color: "var(--text-secondary)",
-                }}
+                className="surface-stat text-sec w-full rounded-lg px-3 py-2 text-left text-xs leading-5 [overflow-wrap:anywhere]"
               >
                 <span className="block">
                   当前后端：{padStatus.backend_display}（切换后下次开始挂机生效）
@@ -1028,19 +1024,19 @@ export default function SettingsPage({
               </span>
             ) : (
               <span
-                className="max-w-full break-all text-right text-xs"
+                className="max-w-full break-words text-left text-xs"
                 style={{ color: "var(--text-secondary)" }}
               >
                 正在读取手柄后端状态…
               </span>
             )}
-            <span className="flex flex-wrap items-center gap-2">
+            <span className="flex w-full min-w-0 flex-wrap items-center gap-2">
               <TextInput
                 value={gameDir}
                 onChange={setGameDir}
                 ariaLabel="游戏目录（手动输入）"
                 placeholder="游戏目录（留空自动定位，如 …\Binaries\Win64）"
-                widthClass="w-72"
+                widthClass="w-72 min-w-0 max-w-full"
               />
               <GhostButton
                 disabled={padBusy !== null}
@@ -1082,7 +1078,7 @@ export default function SettingsPage({
             </span>
             {padMsg ? (
               <span
-                className="max-w-full break-all text-right text-xs"
+                className="max-w-full break-words text-left text-xs"
                 style={{ color: "var(--text-secondary)" }}
               >
                 {padMsg}
@@ -1617,8 +1613,8 @@ export default function SettingsPage({
         keywords: "采样 素材 帧 收集 frame dump 开发者",
         paths: ["FrameDump.Enabled", "FrameDump.IntervalMs", "Learning.CollectSuspicious", "Learning.ThrottleSeconds", "Learning.DiagnosticReplay"],
         render: (d, p) => (
-          <span className="flex min-w-0 max-w-full flex-col items-end gap-2">
-            <span className="flex flex-wrap items-center gap-2">
+          <span className="flex w-full min-w-0 max-w-[56rem] flex-col items-start gap-2">
+            <span className="flex w-full min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
               <label className="flex cursor-pointer items-center gap-1.5 text-sm">
                 <Checkbox
                   checked={d.FrameDump?.Enabled ?? false}
@@ -1679,7 +1675,7 @@ export default function SettingsPage({
                 />
               </span>
             </span>
-            <span className="flex items-center gap-2">
+            <span className="flex w-full min-w-0 flex-wrap items-center gap-2">
               <GhostButton
                 disabled={samplingBusy}
                 onClick={() => void onOpenSamplingDir()}
@@ -1734,7 +1730,7 @@ export default function SettingsPage({
           "Learning.TeachingMaxMisses",
         ],
         render: (d, p) => (
-          <span className="flex flex-wrap items-center gap-2">
+          <span className="flex w-full min-w-0 max-w-[56rem] flex-wrap items-center gap-x-3 gap-y-2">
             <Toggle
               label="自学习"
               checked={d.Learning?.TeachingEnabled ?? false}
@@ -2075,7 +2071,7 @@ export default function SettingsPage({
                     {meta.intro}
                   </div>
                 ) : null}
-                <div>
+                <div className={sec.name === "影子模式" ? "max-w-[56rem]" : undefined}>
                   {sec.rows.map((r) =>
                     r.id === "motion" ? (
                       <div
