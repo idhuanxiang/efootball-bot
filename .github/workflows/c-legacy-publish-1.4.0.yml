@@ -1,0 +1,123 @@
+name: C legacy Publish Sealed 1.4.0
+
+on:
+  push:
+    branches: [c-legacy]
+    paths: ['.github/workflows/c-legacy-publish-1.4.0.yml']
+
+concurrency:
+  group: c-legacy-release-publish
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_SHA: '5cf231995ba56c3464d347a66294ed8ea30d7146'
+
+jobs:
+  publish:
+    if: ${{ github.repository == 'idhuanxiang/efootball-bot' && github.ref == 'refs/heads/c-legacy' && github.event.before == '0b5d0187207e418897d29f2f650c9135b3773d4a' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: c140-sealed-48384178067
+          path: c-snapshot
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: 48384178067
+      - name: Publish and verify C artifacts without replacing V2 latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          base=https://pub-e6a361994f044baaaf4850ed7c9f2449.r2.dev
+          tag=v1.4.0
+          version=1.4.0
+          cd c-snapshot
+          jq -e --arg sha "$RELEASE_SHA" '.source == $sha and .tag == "v1.4.0" and (.assets | keys) == ["EfootballBot.exe","efootball-bot-win-x64.zip","patch-1.3.9-to-1.4.0.bin"]' manifest.json >/dev/null
+          cp notes.md release-notes.md
+          for p in EfootballBot.exe efootball-bot-win-x64.zip patch-1.3.9-to-1.4.0.bin; do
+            digest="$(sha256sum "assets/$p" | cut -d' ' -f1)"
+            bytes="$(stat -c '%s' "assets/$p")"
+            jq -e --arg p "$p" --arg d "$digest" --argjson b "$bytes" '.assets[$p].sha256 == $d and .assets[$p].size == $b' manifest.json >/dev/null
+            printf '\nSHA256 %s: %s\n' "$p" "$digest" >> release-notes.md
+          done
+          for p in latest.json latest-pre.json; do
+            curl -fsS --retry 3 "$base/$p" > "before-$p"
+          done
+          ve="$(jq -r .version before-latest.json)"
+          [[ "$ve" == 1.3.9 || "$ve" == 1.4.0 ]]
+          echo 'Checking existing C tag'
+          if gh api "$repo/git/ref/tags/$tag" > tag.json 2> tag-error.txt; then
+            [[ "$(jq -r .object.sha tag.json)" == "$RELEASE_SHA" ]]
+          elif grep -q 'HTTP 404' tag-error.txt; then
+            echo 'Creating C tag at the exact sealed source'
+            gh api -X POST "$repo/git/refs" -f ref="refs/tags/$tag" -f sha="$RELEASE_SHA" --silent
+          else
+            cat tag-error.txt >&2
+            exit 1
+          fi
+          echo 'Checking C Release'
+          if ! gh api "$repo/releases/tags/$tag" > release.json 2> release-error.txt; then
+            grep -q 'HTTP 404' release-error.txt || { cat release-error.txt >&2; exit 1; }
+            gh release create "$tag" --verify-tag --draft --latest=false --title 'C 版 1.4.0' --notes-file release-notes.md
+          fi
+          for p in EfootballBot.exe efootball-bot-win-x64.zip patch-1.3.9-to-1.4.0.bin; do
+            gh api "$repo/releases/tags/$tag" > release.json
+            asset="$(jq -c --arg p "$p" '.assets[] | select(.name == $p)' release.json)"
+            if [[ -z "$asset" ]]; then
+              [[ "$(jq -r .draft release.json)" == true ]]
+              gh release upload "$tag" "assets/$p"
+            fi
+            gh api "$repo/releases/tags/$tag" > release.json
+            jq -e --arg p "$p" --slurpfile m manifest.json '.assets[] | select(.name == $p) | .size == $m[0].assets[$p].size and .digest == ("sha256:" + $m[0].assets[$p].sha256)' release.json >/dev/null
+          done
+          upload_verified() {
+            local file="$1" key="$2" code remote expected
+            expected="$(sha256sum "$file" | cut -d' ' -f1)"
+            code="$(curl -sS -L --retry 2 -o old-object -w '%{http_code}' "$base/$key")"
+            if [[ "$code" == 200 ]]; then
+              [[ "$(sha256sum old-object | cut -d' ' -f1)" == "$expected" ]]
+            elif [[ "$code" == 404 ]]; then
+              aws s3 cp "$file" "s3://$R2_BUCKET/$key" --endpoint-url "$R2_ENDPOINT" --region auto --cache-control 'public,max-age=31536000,immutable' --content-type application/octet-stream --metadata "sha256=$expected" --only-show-errors
+            else
+              echo "Cannot verify existing C object $key (HTTP $code)" >&2; return 1
+            fi
+            remote="$(curl -fLsS --retry 5 "$base/$key" | sha256sum | cut -d' ' -f1)"
+            [[ "$remote" == "$expected" ]]
+          }
+          upload_verified assets/EfootballBot.exe EfootballBot-1.4.0.exe
+          upload_verified assets/patch-1.3.9-to-1.4.0.bin patches/patch-1.3.9-to-1.4.0.bin
+          gh api "$repo/releases/tags/$tag" > release.json
+          if [[ "$(jq -r .draft release.json)" == true ]]; then
+            gh release edit "$tag" --draft=false --latest=false
+          fi
+          gh api "$repo/releases/tags/$tag" | jq -e '.draft == false and .prerelease == false' >/dev/null
+          gh api "$repo/releases/latest" | jq -e '.tag_name | startswith("v2.")' >/dev/null
+          jq -c '{version:"1.4.0",file:"EfootballBot-1.4.0.exe",size:.assets["EfootballBot.exe"].size,sha256:.assets["EfootballBot.exe"].sha256}' manifest.json > next.json
+          for p in latest.json latest-pre.json; do
+            curl -fsS --retry 3 "$base/$p" > current.json
+            [[ "$(jq -cS . current.json)" == "$(jq -cS . "before-$p")" ]]
+            ver="$(jq -r .version current.json)"
+            if [[ "$ver" == 1.4.0 ]]; then
+              [[ "$(jq -cS . next.json)" == "$(jq -cS . current.json)" ]]
+              continue
+            fi
+            if [[ "$p" == latest-pre.json && "$ver" != 1.3.9 ]]; then
+              echo "Preserving separate C preview $ver"
+              continue
+            fi
+            [[ "$ver" == 1.3.9 ]]
+            aws s3 cp next.json "s3://$R2_BUCKET/$p" --endpoint-url "$R2_ENDPOINT" --region auto --cache-control no-cache --content-type application/json --only-show-errors
+            [[ "$(curl -fsS --retry 5 "$base/$p" | jq -cS .)" == "$(jq -cS . next.json)" ]]
+          done
