@@ -29,6 +29,8 @@ mod latest_capture;
 pub mod capture;
 #[cfg(windows)]
 pub use capture::{DxgiCapturer, GdiCapturer, WgcCapturer};
+#[cfg(windows)]
+pub use vision_svc::capture_wgc::wgc_is_supported;
 
 /// YOLO26n 的 9 个类别，与 `models/yolo/classes.txt` 与
 /// `training/dataset/data.yaml` 的顺序一致。

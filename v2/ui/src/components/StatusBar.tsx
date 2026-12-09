@@ -15,8 +15,8 @@ import { FEEDBACK_GROUP_URL } from "../feedback";
  * 与版本胶囊；运行态不进底栏，延迟/最小化提示也不占底栏。
  * 环境区点击 = 重新检测；数据走 get_readiness，3 秒轮询 +
  * 切回窗口时立即补刷（还原游戏窗口后不等下一轮 tick）。
- * 未改成 1 秒：后端每次检测都要枚举窗口并实测建捕获器
- *（tools.rs readiness_inner → open_capturer），高频轮询烧 IPC；
+ * 后台捕获灯只表明 Windows 是否支持 WGC；实际出帧看实时画面。
+ * 状态轮询不创建独立捕获会话；
  * 结果不变时不换引用，避免无意义重渲染。
  */
 export function StatusBar({
@@ -97,7 +97,7 @@ export function StatusBar({
       <button
         type="button"
         onClick={() => void refreshReadiness("refresh")}
-        title="点击重新检测环境"
+        title="点击重新检测环境；后台捕获灯表示 Windows 支持 WGC，实际取帧见实时画面"
         className="-ml-2 flex min-w-0 items-center whitespace-nowrap rounded-lg px-2 py-0.5 outline-none transition-colors hover:bg-white/8"
       >
         {error && !(ready && timedOut) ? (

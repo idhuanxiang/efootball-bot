@@ -27,7 +27,7 @@ use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIResource};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::Win32::System::WinRT::{RoGetActivationFactory, RoInitialize, RO_INIT_MULTITHREADED};
+use windows::Win32::System::WinRT::{RoGetActivationFactory, RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
 
 use crate::capture::{qpc_instant, GrabResult};
@@ -40,6 +40,18 @@ fn ensure_winrt() {
     unsafe {
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
     }
+}
+
+/// System support, independent of any target window or capture session.
+pub fn wgc_is_supported() -> bool {
+    // Readiness runs on a blocking pool thread, not the camera worker.
+    // Balance a successful initialization, including an existing MTA (S_FALSE).
+    let initialized_here = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
+    let supported = GraphicsCaptureSession::IsSupported().unwrap_or(false);
+    if initialized_here {
+        unsafe { RoUninitialize() };
+    }
+    supported
 }
 
 pub struct WgcCapturer {

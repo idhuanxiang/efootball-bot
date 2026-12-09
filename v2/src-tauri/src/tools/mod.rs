@@ -784,8 +784,7 @@ fn readiness_cached(
     }, |(cfg, window)| readiness_inner(host, app, &cfg, window))
 }
 
-/// async：缓存未命中时要真建捕获器（D3D 设备初始化，几十 ms 起），
-/// 放阻塞线程池，不让界面为一次环境检测停顿。
+/// 环境查询仍走阻塞线程池，不在 UI 或捕获线程创建探测会话。
 #[tauri::command(rename_all = "snake_case")]
 pub async fn get_readiness(app: AppHandle, force: Option<bool>) -> Readiness {
     let force = force.unwrap_or(false);
@@ -865,42 +864,19 @@ fn readiness_inner(
         false
     };
 
-    // 捕获：与工作线程同款真实 hwnd 实测（Windows-only）。
-    // 旧实现传 `hwnd=0`：WGC 要求非零窗口句柄（`WgcCapturer::new` 明确
-    // “hwnd = 0 会报错”），GDI 同样要求 hwnd，`hwnd=0` 下只有 DXGI 能测
-    // （整屏）；WGC 配置的用户因此永远拿到“捕获后端检测失败（hwnd=0）”，
-    // 与工作线程“`wgc（hwnd=1838356）` 正常跑”自相矛盾。
-    // 无窗口时不测后端、不报“检测失败”，只记“未定位到游戏窗口”。
-    // Linux 上 `open_capturer` 恒返回 CaptureUnavailable。
+    // C# parity: this lamp reports Windows WGC support only. The game
+    // window has its own indicator; real frame health belongs to the worker/preview.
     #[cfg(target_os = "windows")]
     let capture_ok = {
-        let backend = if cfg.capture_mode.as_i32() == 1 {
-            "wgc"
-        } else {
-            "dxgi"
-        };
-        match game_hwnd {
-            None => {
-                // 最小化时不推这句通用的：下面 `game_not_found_note` 已会推
-                // "游戏窗口已最小化，请先还原窗口"，两句拼在一起是同一件事说两遍
-                //（状态栏曾显示"未定位到游戏窗口，未检测捕获后端；游戏窗口已最小化，请先还原窗口"）。
-                if !minimized {
-                    notes.push("未定位到游戏窗口，未检测捕获后端".to_string());
-                }
-                false
-            }
-            Some(hwnd) => match v2_vision::open_capturer(backend, hwnd) {
-                Ok(_) => true,
-                Err(e) => {
-                    notes.push(format!("捕获后端检测失败：{e}"));
-                    false
-                }
-            },
+        let supported = v2_vision::wgc_is_supported();
+        if !supported {
+            notes.push("当前 Windows 环境不支持 WGC 后台捕获；实际取帧状态请在实时画面查看".to_string());
         }
+        supported
     };
     #[cfg(not(target_os = "windows"))]
     let capture_ok = {
-        notes.push("屏幕捕获检测当前平台不支持（DXGI/WGC 仅 Windows）".to_string());
+        notes.push("后台捕获支持检测仅适用于 Windows".to_string());
         false
     };
 
