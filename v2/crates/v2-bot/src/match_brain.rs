@@ -1174,7 +1174,11 @@ impl MatchBrain {
         // C# 弹窗阶梯：慢档（streak ≥ StuckStreak）5000ms，常速 2000ms；
         // Up+Confirm 之间留 250ms 给游戏刷新焦点。
         let slow = streak >= STUCK_STREAK;
-        let popup_wait = if slow { 5000 } else { 2000 };
+        let popup_wait = if slow {
+            crate::popup_brain::ORDINARY_CONFIRM_RETRY_WAIT_MS
+        } else {
+            crate::popup_brain::ORDINARY_CONFIRM_WAIT_MS
+        };
         if !is_difficulty_choice(obs) && !is_game_settings_dialog(obs) {
             if has_cancel_words(obs) {
                 if streak >= CONFIRM_REPOSITION_ROUNDS {

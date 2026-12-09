@@ -70,7 +70,7 @@ use crate::human_pacer::HumanPacer;
 use crate::match_brain::{MatchBrain, PageClassifierContext, PageKind};
 use crate::own_window_guard::looks_like_own_gui;
 use crate::pad_rebuild::{PadRebuildAction, PadRebuildTracker};
-use crate::popup_brain::{PopupBrain, ReconnectVerdict, ReconnectWatch, MULTI_BUTTON_WAIT_MS, VERIFIED_POPUP_RECHECK_MS};
+use crate::popup_brain::{PopupBrain, ReconnectVerdict, ReconnectWatch, MULTI_BUTTON_WAIT_MS, ORDINARY_CONFIRM_WAIT_MS, VERIFIED_POPUP_RECHECK_MS};
 use crate::probes::{compute_screen_probes, inspect_hub_focus, probe_match_wake, MatchWakeCue};
 use crate::scheduler::SessionScheduler;
 use crate::step_metrics::{MeasuredPad, StepMetrics};
@@ -204,7 +204,6 @@ const RECONNECT_PENDING_WAIT_MS: u64 = 1200;
 const AMBIGUOUS_POPUP_TIMEOUT: Duration = Duration::from_secs(10);
 const AMBIGUOUS_POPUP_RETRIES: u8 = 3;
 const MATCH_POPUP_FAST_RECHECKS: u8 = 2;
-const MATCH_POPUP_CONFIRM_COOLDOWN: Duration = Duration::from_secs(2);
 const CUTSCENE_CONFIRM_WAIT_MS: u64 = 600;
 const CUTSCENE_RECHECK_MS: u64 = 100;
 const AMBIGUOUS_POPUP_NOTE: &str =
@@ -475,6 +474,51 @@ impl<'a> FramePage<'a> {
     }
 }
 
+/// This policy controls only timing after an already authorized A. It does not
+/// select buttons, bypass focus checks, or change ordinary-dialog decisions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ConfirmPacing {
+    #[default]
+    Ordinary,
+    VerifiedReplay,
+    Cutscene,
+}
+
+impl ConfirmPacing {
+    fn deferred(self, action: &BotAction) -> bool {
+        let planned = match self {
+            Self::Ordinary => return false, // Keep the caller's full fixed delay.
+            Self::VerifiedReplay => VERIFIED_POPUP_RECHECK_MS,
+            Self::Cutscene => CUTSCENE_CONFIRM_WAIT_MS,
+        };
+        action.is_confirm() && action.wait_ms() == planned
+    }
+
+    fn begin(self, pressed: Instant, input_ready: Instant) -> Option<ConfirmWatch> {
+        let expires = match self {
+            Self::Ordinary => return None,
+            Self::VerifiedReplay => pressed + Duration::from_millis(ORDINARY_CONFIRM_WAIT_MS),
+            // Preserve the original fallback: key hold, configured gap, then 600 ms.
+            Self::Cutscene => input_ready + Duration::from_millis(CUTSCENE_CONFIRM_WAIT_MS),
+        };
+        Some(ConfirmWatch { policy: self, expires })
+    }
+
+    fn recheck_ms(self) -> u64 {
+        match self {
+            Self::Ordinary => ORDINARY_CONFIRM_WAIT_MS,
+            Self::VerifiedReplay => VERIFIED_POPUP_RECHECK_MS,
+            Self::Cutscene => CUTSCENE_RECHECK_MS,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ConfirmWatch {
+    policy: ConfirmPacing,
+    expires: Instant,
+}
+
 struct AmbiguousPopupRetry {
     since: Instant,
     forced_reads: u8,
@@ -489,10 +533,8 @@ pub struct BotEngine {
     popup: PopupBrain,
     ambiguous_popup_retry: Option<AmbiguousPopupRetry>,
     replay_popup_fast_waits: u8,
-    watch_next_popup_confirm: bool,
-    popup_confirm_at: Option<Instant>,
-    watch_next_cutscene_confirm: bool,
-    cutscene_wait_until: Option<Instant>,
+    confirm_pacing: ConfirmPacing,
+    confirm_watch: Option<ConfirmWatch>,
     // A physical minimum, independent of scenario switches or observation state.
     next_input_at: Option<Instant>,
     confirmed_after_release: Option<u64>,
@@ -685,10 +727,8 @@ impl BotEngine {
             popup: PopupBrain::new(),
             ambiguous_popup_retry: None,
             replay_popup_fast_waits: 0,
-            watch_next_popup_confirm: false,
-            popup_confirm_at: None,
-            watch_next_cutscene_confirm: false,
-            cutscene_wait_until: None,
+            confirm_pacing: ConfirmPacing::Ordinary,
+            confirm_watch: None,
             next_input_at: None,
             confirmed_after_release: None,
             reconnect_watch: ReconnectWatch::new(),
@@ -822,8 +862,8 @@ impl BotEngine {
                 self.scenarios[i].reset();
                 self.popup.reset();
                 self.ambiguous_popup_retry = None;
-                self.popup_confirm_at = None;
-                self.cutscene_wait_until = None;
+                self.confirm_pacing = ConfirmPacing::Ordinary;
+                self.confirm_watch = None;
                 self.confirmed_after_release = None;
                 self.replay_popup_fast_waits = 0;
                 self.match_brain.reset();
@@ -1000,10 +1040,8 @@ impl BotEngine {
         self.static_ocr_pixels = None;
         self.pending_ui_refresh = false;
         self.replay_popup_fast_waits = 0;
-        self.watch_next_popup_confirm = false;
-        self.popup_confirm_at = None;
-        self.watch_next_cutscene_confirm = false;
-        self.cutscene_wait_until = None;
+        self.confirm_pacing = ConfirmPacing::Ordinary;
+        self.confirm_watch = None;
         self.confirmed_after_release = None;
         self.hub_focus_waited = false;
         self.last_ocr_attempt_at = None;
@@ -1736,27 +1774,32 @@ impl BotEngine {
     }
 
     fn watch_verified_popup_confirm(&mut self, action: BotAction) -> BotAction {
-        if action.is_confirm() && action.wait_ms() == MULTI_BUTTON_WAIT_MS {
-            self.watch_next_popup_confirm = true;
+        if action.is_confirm() && action.wait_ms() == ORDINARY_CONFIRM_WAIT_MS {
+            self.confirm_pacing = ConfirmPacing::VerifiedReplay;
             return action.with_wait(VERIFIED_POPUP_RECHECK_MS);
         }
         action
     }
 
+    // Replay modal waits run after reconnect arbitration. The cutscene
+    // wait uses the same evaluator before any scenario/session step.
     fn wait_after_popup_confirm(
         &mut self, page: PageKind, obs: &Observation, fresh_ocr: bool,
     ) -> Option<BotAction> {
-        let pressed = self.popup_confirm_at?;
-        if self.remembered_match_destination(page, obs, fresh_ocr) {
-            self.popup_confirm_at = None;
+        self.confirm_observation_wait(ConfirmPacing::VerifiedReplay, page, obs, fresh_ocr, Instant::now())
+    }
+
+    fn confirm_observation_wait(
+        &mut self, policy: ConfirmPacing, page: PageKind,
+        obs: &Observation, fresh_ocr: bool, now: Instant,
+    ) -> Option<BotAction> {
+        let watch = self.confirm_watch.filter(|watch| watch.policy == policy)?;
+        let remaining = watch.expires.saturating_duration_since(now);
+        if remaining.is_zero() || self.remembered_match_destination(page, obs, fresh_ocr) {
+            self.confirm_watch = None;
             return None;
         }
-        let remaining = MATCH_POPUP_CONFIRM_COOLDOWN.saturating_sub(pressed.elapsed());
-        if remaining.is_zero() {
-            self.popup_confirm_at = None;
-            return None; // Preserve the previous two-second fallback and re-decide.
-        }
-        Some(BotAction::Wait(VERIFIED_POPUP_RECHECK_MS.min(remaining.as_millis() as u64 + 1)))
+        Some(BotAction::Wait(policy.recheck_ms().min(remaining.as_millis() as u64 + 1)))
     }
 
     fn confirmed_match_destination(page: PageKind, obs: &Observation, fresh_ocr: bool) -> bool {
@@ -1798,7 +1841,7 @@ impl BotEngine {
             self.next_input_at = None;
             return None;
         }
-        if self.cutscene_wait_until.is_some() || self.popup_confirm_at.is_some() {
+        if self.confirm_watch.is_some() {
             let obs = frame_page.obs;
             self.remembered_match_destination(frame_page.get(&self.match_brain), obs, fresh_ocr);
         }
@@ -1822,15 +1865,11 @@ impl BotEngine {
     fn cutscene_observation_wait(
         &mut self, frame_page: &FramePage<'_>, fresh_ocr: bool, now: Instant,
     ) -> Option<BotAction> {
-        let remaining = self.cutscene_wait_until?.saturating_duration_since(now);
-        let obs = frame_page.obs;
-        if remaining.is_zero()
-            || self.remembered_match_destination(frame_page.get(&self.match_brain), obs, fresh_ocr)
-        {
-            self.cutscene_wait_until = None;
-            return None;
-        }
-        Some(BotAction::Wait(CUTSCENE_RECHECK_MS.min(remaining.as_millis() as u64 + 1)))
+        // Avoid classifying every tick just to discover no watch is armed.
+        self.confirm_watch.filter(|watch| watch.policy == ConfirmPacing::Cutscene)?;
+        self.confirm_observation_wait(
+            ConfirmPacing::Cutscene, frame_page.get(&self.match_brain), frame_page.obs, fresh_ocr, now,
+        )
     }
 
     fn tick_with_fragment_reread(
@@ -1845,8 +1884,7 @@ impl BotEngine {
         reread: &mut crate::scenario::FragmentReread<'_>,
     ) -> BotAction {
         let obs = frame_page.obs;
-        self.watch_next_popup_confirm = false;
-        self.watch_next_cutscene_confirm = false;
+        self.confirm_pacing = ConfirmPacing::Ordinary;
         if self.stopped {
             // G12：停止时每日统计 end_session 落盘（幂等：无会话时只刷盘）。
             self.end_daily_session();
@@ -2204,8 +2242,9 @@ impl BotEngine {
             if !matches!(match_action.inner(), BotAction::PressX) {
                 self.title_grace.clear();
             }
-            self.watch_next_cutscene_confirm =
-                self.can_watch_cutscene_confirm(current_page, obs, &match_action);
+            if self.can_watch_cutscene_confirm(current_page, obs, &match_action) {
+                self.confirm_pacing = ConfirmPacing::Cutscene;
+            }
             return match_action;
         }
 
@@ -3214,23 +3253,15 @@ impl BotEngine {
         } else {
             action
         };
-        let adaptive_cutscene = std::mem::take(&mut self.watch_next_cutscene_confirm)
-            && action.is_confirm() && action.wait_ms() == CUTSCENE_CONFIRM_WAIT_MS;
-        let adaptive_popup = std::mem::take(&mut self.watch_next_popup_confirm)
-            && action.is_confirm() && action.wait_ms() == VERIFIED_POPUP_RECHECK_MS;
-        let action = if (adaptive_cutscene || adaptive_popup) && !self.cfg.dry_run {
+        let policy = std::mem::take(&mut self.confirm_pacing);
+        let action = if policy.deferred(&action) && !self.cfg.dry_run {
             if let Some((released_at, gap)) = self.press_and_release(&BotAction::Confirm, &mut measured) {
                 let ready = released_at + gap;
                 self.next_input_at = Some(ready);
                 self.confirmed_after_release = None;
                 source.discard_frames_before(released_at);
                 if !self.step_interrupted() {
-                    if adaptive_cutscene {
-                        // The original 600 ms fallback starts after the normal gap.
-                        self.cutscene_wait_until = Some(ready + Duration::from_millis(CUTSCENE_CONFIRM_WAIT_MS));
-                    } else {
-                        self.popup_confirm_at = measured.pressed_at;
-                    }
+                    self.confirm_watch = measured.pressed_at.and_then(|pressed| policy.begin(pressed, ready));
                 }
             }
             BotAction::Confirm
@@ -3405,7 +3436,7 @@ impl BotEngine {
         };
         let action = self.tick_frame(&frame_page, fresh_ocr, &mut reread);
         if action == BotAction::Wait(VERIFIED_POPUP_RECHECK_MS)
-            || self.popup_confirm_at.is_some() || self.cutscene_wait_until.is_some()
+            || self.confirm_watch.is_some()
             || self.next_input_at.is_some()
         {
             // New pixels can trigger an early OCR read without changing the
@@ -3926,7 +3957,7 @@ mod tests {
         assert!(!engine.can_watch_cutscene_confirm(PageKind::MatchPause, &old, &action));
         assert!(!engine.can_watch_cutscene_confirm(PageKind::HasConfirm, &words_obs(&["付款确认"]), &action));
 
-        engine.watch_next_cutscene_confirm = true;
+        engine.confirm_pacing = ConfirmPacing::Cutscene;
         let start = Instant::now();
         let evidence = FrameEvidence::from_observation(&old, true, false, false);
         let (sent, _) = engine.execute_on_observation(action, &old, evidence, 0, &mut source, &mut pad);
@@ -3935,7 +3966,7 @@ mod tests {
         assert!(start.elapsed() >= Duration::from_millis(30), "hold unchanged");
         let released = source.0.unwrap();
         assert_eq!(engine.next_input_at, Some(released + Duration::from_millis(40)));
-        let deadline = engine.cutscene_wait_until.unwrap();
+        let deadline = engine.confirm_watch.unwrap().expires;
         assert_eq!(deadline, released + Duration::from_millis(640));
         let t = deadline - Duration::from_millis(300);
         let no_update = empty_obs();
@@ -3950,7 +3981,7 @@ mod tests {
         engine.execute(poll, &mut pad);
         assert_eq!(pad.0.iter().filter(|p| **p != PadState::neutral()).count(), 1);
         assert!(engine.cutscene_observation_wait(&FramePage::new(&old), true, deadline).is_none());
-        assert!(engine.cutscene_wait_until.is_none());
+        assert!(engine.confirm_watch.is_none());
     }
 
     #[test]
@@ -3967,12 +3998,29 @@ mod tests {
             let replay = test_engine().observe(&match_wake_fixture("inmatch_popup_tr.png"), &mut vision).unwrap();
             let mut engine = test_engine();
             engine.match_brain.observe_page(PageKind::InMatch, &live);
-            engine.cutscene_wait_until = Some(now + Duration::from_millis(600));
+            engine.confirm_watch = ConfirmPacing::Cutscene.begin(now, now);
             let t = now + Duration::from_millis(150);
             assert_eq!(engine.cutscene_observation_wait(&FramePage::new(&replay), true, t), Some(BotAction::Wait(100)), "{tier:?} replay");
             assert_eq!(engine.cutscene_observation_wait(&FramePage::new(&live), false, t), Some(BotAction::Wait(100)), "{tier:?} cached live");
             assert!(engine.cutscene_observation_wait(&FramePage::new(&live), true, t).is_none(), "{tier:?} fresh live");
-            assert!(engine.cutscene_wait_until.is_none());
+            assert!(engine.confirm_watch.is_none());
+        }
+    }
+
+    #[test]
+    fn confirmation_pacing_keeps_ordinary_fixed_and_replay_deadlines_distinct() {
+        let press = Instant::now();
+        let input_ready = press + Duration::from_millis(350);
+        for wait in [ORDINARY_CONFIRM_WAIT_MS, crate::popup_brain::ORDINARY_CONFIRM_RETRY_WAIT_MS] {
+            assert!(!ConfirmPacing::Ordinary.deferred(&BotAction::Confirm.with_wait(wait)));
+        }
+        assert!(ConfirmPacing::Ordinary.begin(press, input_ready).is_none());
+        let replay = ConfirmPacing::VerifiedReplay.begin(press, input_ready).unwrap();
+        assert_eq!(replay.expires, press + Duration::from_millis(2000));
+        let cutscene = ConfirmPacing::Cutscene.begin(press, input_ready).unwrap();
+        assert_eq!(cutscene.expires, input_ready + Duration::from_millis(600));
+        for policy in [ConfirmPacing::VerifiedReplay, ConfirmPacing::Cutscene] {
+            assert!(!policy.deferred(&BotAction::Back.with_wait(policy.recheck_ms())));
         }
     }
 
@@ -3983,7 +4031,7 @@ mod tests {
         let ready = start + Duration::from_secs(1);
         let settlement = words_obs(&["全场结束", "比赛数据"]);
         engine.next_input_at = Some(ready);
-        engine.cutscene_wait_until = Some(ready + Duration::from_millis(600));
+        engine.confirm_watch = ConfirmPacing::Cutscene.begin(start, ready);
         engine.last_ocr_frame = Some(42);
         let frame = FramePage::new(&settlement);
         assert_eq!(engine.gap_observation_wait(&frame, true, start), Some(BotAction::Wait(100)));
@@ -4011,7 +4059,7 @@ mod tests {
         let now = Instant::now();
         let ready = now + Duration::from_millis(220);
         let settlement = words_obs(&["全场结束", "比赛数据"]);
-        engine.popup_confirm_at = Some(now);
+        engine.confirm_watch = ConfirmPacing::VerifiedReplay.begin(now, ready);
         engine.next_input_at = Some(ready);
         engine.last_ocr_frame = Some(100);
         let frame = FramePage::new(&settlement);
@@ -4019,7 +4067,7 @@ mod tests {
         assert_eq!(engine.confirmed_after_release, Some(100));
         assert!(engine.gap_observation_wait(&frame, false, ready).is_none());
         assert!(engine.wait_after_popup_confirm(PageKind::FullTime, &settlement, false).is_none());
-        assert!(engine.popup_confirm_at.is_none());
+        assert!(engine.confirm_watch.is_none());
     }
 
     #[test]
@@ -4357,16 +4405,16 @@ mod tests {
         obs.popup_buttons[0].luma = 80;
         obs.popup_buttons[1].luma = 240;
         assert_eq!(engine.tick(&obs), BotAction::Confirm.with_wait(VERIFIED_POPUP_RECHECK_MS));
-        assert!(engine.watch_next_popup_confirm);
-        engine.popup_confirm_at = Some(Instant::now());
+        assert_eq!(engine.confirm_pacing, ConfirmPacing::VerifiedReplay);
+        engine.confirm_watch = ConfirmPacing::VerifiedReplay.begin(Instant::now(), Instant::now());
         assert_eq!(engine.tick(&obs), BotAction::Wait(VERIFIED_POPUP_RECHECK_MS));
-        assert!(!engine.watch_next_popup_confirm);
+        assert_eq!(engine.confirm_pacing, ConfirmPacing::Ordinary);
         let unreadable = empty_obs();
         assert_eq!(engine.tick(&unreadable), BotAction::Wait(VERIFIED_POPUP_RECHECK_MS));
         let settlement = words_obs(&["全场结束", "比赛结果", "控球率", "射门"]);
         assert!(engine.wait_after_popup_confirm(PageKind::FullTime, &settlement, false).is_some());
         assert!(engine.wait_after_popup_confirm(PageKind::FullTime, &settlement, true).is_none());
-        assert!(engine.popup_confirm_at.is_none());
+        assert!(engine.confirm_watch.is_none());
     }
 
     #[test]
@@ -4403,9 +4451,9 @@ mod tests {
         let confirm = engine.watch_verified_popup_confirm(BotAction::Confirm.with_wait(2000));
         engine.execute_on_observation(confirm, &obs, evidence, 0, &mut source, &mut pad);
         assert!(source.0.is_some());
-        assert!(source.0.unwrap() >= engine.popup_confirm_at.unwrap());
+        assert!(source.0.unwrap() >= (engine.confirm_watch.unwrap().expires - Duration::from_millis(ORDINARY_CONFIRM_WAIT_MS)));
         assert!(engine.wait_after_popup_confirm(PageKind::Unknown, &obs, true).is_some());
-        engine.popup_confirm_at = Some(Instant::now() - MATCH_POPUP_CONFIRM_COOLDOWN);
+        engine.confirm_watch.as_mut().unwrap().expires = Instant::now();
         assert!(engine.wait_after_popup_confirm(PageKind::Unknown, &obs, true).is_none());
     }
 

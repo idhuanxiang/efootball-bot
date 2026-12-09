@@ -49,6 +49,9 @@ pub const CONFIRM_ESCAPE_STREAK: u32 = 30;
 
 /// 多按钮取消类弹窗每轮的等待时长（C# HasConfirm 分支常速 2000ms）。
 pub const MULTI_BUTTON_WAIT_MS: u64 = 2000;
+/// Ordinary, verified confirm buttons keep a fixed post-action dwell.
+pub(crate) const ORDINARY_CONFIRM_WAIT_MS: u64 = 2000;
+pub(crate) const ORDINARY_CONFIRM_RETRY_WAIT_MS: u64 = 5000;
 
 /// Short observation wait for a known dialog whose target is not yet verified.
 pub(crate) const VERIFIED_POPUP_RECHECK_MS: u64 = 220;
@@ -490,7 +493,7 @@ impl PopupBrain {
         let focused =
             Self::accent_focused_button(buttons).or_else(|| Self::focused_button(buttons));
         if focused.is_some_and(|button| button.is_confirm) {
-            return BotAction::Confirm.with_wait(2000);
+            return BotAction::Confirm.with_wait(ORDINARY_CONFIRM_WAIT_MS);
         }
         // 焦点在别的按钮时，先挪格；下一帧重新确认，不排队 A。
         if let Some(from) = focused {
@@ -541,7 +544,7 @@ impl PopupBrain {
                 Pending::TextOnlyMultiUp
                     if !has_pixels && sig == self.multi_sig && !self.multi_sig.is_empty() =>
                 {
-                    return BotAction::Confirm.with_wait(2000);
+                    return BotAction::Confirm.with_wait(ORDINARY_CONFIRM_WAIT_MS);
                 }
                 _ => {}
             }
@@ -567,7 +570,7 @@ impl PopupBrain {
                     // or B until current-frame evidence identifies the choices.
                     return BotAction::Wait(MULTI_BUTTON_WAIT_MS);
                 }
-                return BotAction::Confirm.with_wait(2000);
+                return BotAction::Confirm.with_wait(ORDINARY_CONFIRM_WAIT_MS);
             }
             // 仅识别到非推进键（疑似双按钮漏读推进词），绝不盲按 A。
             return BotAction::Nothing;
@@ -578,7 +581,7 @@ impl PopupBrain {
         if !has_cancel {
             // 全是推进键：没有按错的风险，直接 A。
             self.reset_multi();
-            return BotAction::Confirm.with_wait(2000);
+            return BotAction::Confirm.with_wait(ORDINARY_CONFIRM_WAIT_MS);
         }
         if !has_confirm {
             // 有取消类词、没有推进键：同样走等待节奏，不盲按。
@@ -606,7 +609,7 @@ impl PopupBrain {
                     Self::accent_focused_button(&buttons).or_else(|| Self::focused_button(&buttons));
                 if focused.is_some_and(|button| button.is_confirm) {
                     self.reset_multi();
-                    return BotAction::Confirm.with_wait(2000);
+                    return BotAction::Confirm.with_wait(ORDINARY_CONFIRM_WAIT_MS);
                 }
                 if let (Some(from), Some(target)) = (focused, buttons.iter().find(|b| b.is_confirm)) {
                     let dx = target.center_x - from.center_x;
@@ -905,7 +908,7 @@ mod tests {
             let expected = if dual {
                 BotAction::Wait(MULTI_BUTTON_WAIT_MS)
             } else {
-                BotAction::Confirm.with_wait(2000)
+                BotAction::Confirm.with_wait(ORDINARY_CONFIRM_WAIT_MS)
             };
             assert_eq!(brain.decide(&obs), expected, "{name}");
         }
