@@ -441,6 +441,81 @@ fn key_match_dialog_obs() -> Observation {
     ])
 }
 
+fn ladder_rating_notice_obs() -> Observation {
+    obs(vec![
+        // Real wording from the rating guard. Coordinates reconstructed;
+        // do not claim this is a replay of the user's screenshot.
+        body_word("当前实力评分", 0.71, 0.24),
+        body_word("前往比赛", 0.15, 0.24),
+        body_word("实力评分", 0.45, 0.44),
+        body_word("保持不变", 0.55, 0.445),
+        word("0K", 0.50, 0.69),
+    ])
+}
+
+#[test]
+fn ladder_rating_notice_foreground_owns_input_until_fresh_destination() {
+    let mut e = engine();
+    e.register(Box::new(MyLeagueScenario::new()));
+    let notice = ladder_rating_notice_obs();
+    assert_eq!(e.tick(&notice), BotAction::Wait(220));
+
+    let mut unfocused = notice.clone();
+    unfocused.popup_buttons = PopupBrain::find_buttons(&unfocused);
+    assert_eq!(unfocused.popup_buttons.len(), 1);
+    unfocused.popup_buttons[0].luma = 242;
+    assert_eq!(e.tick(&unfocused), BotAction::Wait(220));
+
+    let mut focused = unfocused.clone();
+    focused.popup_buttons[0].accent = 0.9;
+    let mut has_unread_sibling = focused.clone();
+    has_unread_sibling.probes.unlabelled_popup_button = true;
+    assert_eq!(e.tick(&has_unread_sibling), BotAction::Wait(220));
+    let mut stale = focused.clone();
+    stale.evidence_stale = true;
+    assert!(!e.tick(&stale).is_confirm());
+    assert_eq!(e.tick(&focused), BotAction::Confirm.with_wait(2000));
+    for _ in 0..3 {
+        assert_eq!(e.tick(&focused), BotAction::Wait(220));
+    }
+
+    // A temporary OCR miss exposes the exact AI background that would
+    // otherwise cause the My League guide to press B. One miss isn't enough.
+    let ladder = obs(vec![
+        body_word("前往比赛", 0.15, 0.24),
+        body_word("当前实力评分", 0.71, 0.24),
+    ]);
+    assert_eq!(e.tick(&ladder), BotAction::Wait(220));
+    assert_eq!(e.tick(&focused), BotAction::Wait(220));
+
+    let league = obs(vec![
+        body_word("前往比赛", 0.14, 0.22),
+        body_word("比赛记录", 0.38, 0.22),
+        body_word("赛程表", 0.67, 0.24),
+    ]);
+    assert_eq!(e.tick(&league), BotAction::Wait(220));
+    let resumed = e.tick(&league);
+    assert_ne!(resumed, BotAction::Wait(220));
+    assert!(!resumed.is_back());
+}
+
+#[test]
+fn ladder_background_without_the_notice_still_uses_the_existing_guide() {
+    let mut e = engine();
+    e.register(Box::new(MyLeagueScenario::new()));
+    let mut unrelated = obs(vec![
+        body_word("前往比赛", 0.15, 0.24),
+        body_word("当前实力评分", 0.71, 0.24),
+        body_word("赛后奖励", 0.50, 0.44),
+        word("OK", 0.50, 0.69),
+    ]);
+    unrelated.popup_buttons = PopupBrain::find_buttons(&unrelated);
+    assert_eq!(unrelated.popup_buttons.len(), 1);
+    unrelated.popup_buttons[0].accent = 0.9;
+    unrelated.popup_buttons[0].luma = 145;
+    assert!(e.tick(&unrelated).is_back());
+}
+
 /// 购买确认弹窗：标题 + 取消（焦点默认在取消）。
 fn purchase_dialog_obs() -> Observation {
     obs(vec![

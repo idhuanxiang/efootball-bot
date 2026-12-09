@@ -5,13 +5,16 @@ use std::io;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
 
-use crate::{Capturer, Frame};
+use crate::{Capturer, Frame, FrameCaptureStamp};
+
+type CapturedFrame = (Frame, Option<FrameCaptureStamp>);
 
 pub(crate) struct CaptureWorker {
     requests: SyncSender<(u32, Vec<u8>)>,
-    frames: Receiver<io::Result<Option<Frame>>>,
+    frames: Receiver<io::Result<Option<CapturedFrame>>>,
     pending: Option<Instant>,
     recycle_buf: Vec<u8>,
+    last_capture_stamp: Option<FrameCaptureStamp>,
 }
 
 impl CaptureWorker {
@@ -37,7 +40,10 @@ impl CaptureWorker {
                 }
                 while let Ok((timeout_ms, buffer)) = work.recv() {
                     capturer.recycle(buffer);
-                    if output.send(capturer.next_frame(timeout_ms)).is_err() {
+                    let result = capturer.next_frame(timeout_ms).map(|frame| {
+                        frame.map(|frame| (frame, capturer.last_capture_stamp()))
+                    });
+                    if output.send(result).is_err() {
                         break;
                     }
                 }
@@ -55,10 +61,12 @@ impl CaptureWorker {
             frames,
             pending: None,
             recycle_buf: Vec::new(),
+            last_capture_stamp: None,
         })
     }
 
     pub(crate) fn next_frame(&mut self, timeout_ms: u32) -> io::Result<Option<Frame>> {
+        self.last_capture_stamp = None;
         if self.pending.is_none() {
             self.requests
                 .try_send((timeout_ms, std::mem::take(&mut self.recycle_buf)))
@@ -71,11 +79,20 @@ impl CaptureWorker {
         {
             Ok(frame) => {
                 self.pending = None;
-                frame
+                frame.map(|frame| {
+                    frame.map(|(frame, stamp)| {
+                        self.last_capture_stamp = stamp;
+                        frame
+                    })
+                })
             }
             Err(RecvTimeoutError::Timeout) => Ok(None),
             Err(RecvTimeoutError::Disconnected) => Err(io::Error::other("GDI 抓帧线程已退出")),
         }
+    }
+
+    pub(crate) fn last_capture_stamp(&self) -> Option<FrameCaptureStamp> {
+        self.last_capture_stamp
     }
 
     #[cfg(windows)]
@@ -102,6 +119,7 @@ mod tests {
             frames,
             pending: None,
             recycle_buf: Vec::new(),
+            last_capture_stamp: None,
         };
         assert!(worker.next_frame(1).unwrap().is_none());
         assert!(work.try_recv().is_ok());
@@ -112,6 +130,37 @@ mod tests {
         assert!(worker.pending.is_none());
         assert!(worker.next_frame(1).unwrap().is_none());
         assert!(work.try_recv().is_ok());
+    }
+
+    #[test]
+    fn gdi_poll_preserves_stamp_and_clears_it_when_no_frame_arrives() {
+        let (requests, work) = mpsc::sync_channel(1);
+        let (output, frames) = mpsc::sync_channel(1);
+        let mut worker = CaptureWorker {
+            requests,
+            frames,
+            pending: None,
+            recycle_buf: Vec::new(),
+            last_capture_stamp: None,
+        };
+        assert!(worker.next_frame(0).unwrap().is_none());
+        let _ = work.try_recv().unwrap();
+        let stamp = FrameCaptureStamp {
+            at: Instant::now(),
+            source: crate::FrameCaptureSource::GdiCopyComplete,
+        };
+        let frame = Frame {
+            w: 1,
+            h: 1,
+            stride: 4,
+            bgra: vec![1, 2, 3, 255],
+            dbg: String::new(),
+        };
+        output.send(Ok(Some((frame, Some(stamp))))).unwrap();
+        assert!(worker.next_frame(0).unwrap().is_some());
+        assert_eq!(worker.last_capture_stamp(), Some(stamp));
+        assert!(worker.next_frame(0).unwrap().is_none());
+        assert_eq!(worker.last_capture_stamp(), None);
     }
 
     struct TestCapture {

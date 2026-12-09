@@ -21,7 +21,7 @@ use vision_svc::capture_wgc::WgcCapturer as SvcWgc;
 use crate::backend_memory::{self, CaptureBackendKind};
 use crate::capture_worker::CaptureWorker;
 use crate::latest_capture::LatestCapture;
-use crate::{Capturer, Frame};
+use crate::{Capturer, Frame, FrameCaptureSource, FrameCaptureStamp};
 
 fn to_frame(f: GrabResult) -> Frame {
     Frame {
@@ -36,12 +36,14 @@ fn to_frame(f: GrabResult) -> Frame {
 /// DXGI Desktop Duplication 捕获（整屏或窗口客户区裁剪）。
 pub struct DxgiCapturer {
     inner: LatestCapture,
+    last_capture_stamp: Option<FrameCaptureStamp>,
 }
 
 impl DxgiCapturer {
     /// `hwnd = 0` 表示整块主屏，否则抓该窗口的客户区。
     pub fn new(hwnd: isize) -> io::Result<Self> {
         Ok(Self {
+            last_capture_stamp: None,
             inner: LatestCapture::open("dxgi", move || {
                 let mut capture = vision_svc::capture::DxgiCapturer::new(hwnd)?;
                 Ok(move |timeout, buffer| {
@@ -55,7 +57,18 @@ impl DxgiCapturer {
 
 impl Capturer for DxgiCapturer {
     fn next_frame(&mut self, timeout_ms: u32) -> io::Result<Option<Frame>> {
-        Ok(self.inner.next_frame(timeout_ms)?.map(to_frame))
+        self.last_capture_stamp = None;
+        Ok(self.inner.next_frame(timeout_ms)?.map(|frame| {
+            self.last_capture_stamp = frame.captured_at.map(|at| FrameCaptureStamp {
+                at,
+                source: FrameCaptureSource::Native,
+            });
+            to_frame(frame)
+        }))
+    }
+
+    fn last_capture_stamp(&self) -> Option<FrameCaptureStamp> {
+        self.last_capture_stamp
     }
 
     fn discard_frames_before(&mut self, cutoff: Instant) {
@@ -74,12 +87,14 @@ impl Capturer for DxgiCapturer {
 /// Windows Graphics Capture（窗口级，被遮挡/后台也能出图）。
 pub struct WgcCapturer {
     inner: LatestCapture,
+    last_capture_stamp: Option<FrameCaptureStamp>,
 }
 
 impl WgcCapturer {
     /// 必须给窗口句柄（`hwnd = 0` 会报错，整屏请用 DXGI）。
     pub fn new(hwnd: isize) -> io::Result<Self> {
         Ok(Self {
+            last_capture_stamp: None,
             inner: LatestCapture::open("wgc", move || {
                 let mut capture = SvcWgc::new(hwnd)?;
                 Ok(move |timeout, buffer| {
@@ -93,7 +108,18 @@ impl WgcCapturer {
 
 impl Capturer for WgcCapturer {
     fn next_frame(&mut self, timeout_ms: u32) -> io::Result<Option<Frame>> {
-        Ok(self.inner.next_frame(timeout_ms)?.map(to_frame))
+        self.last_capture_stamp = None;
+        Ok(self.inner.next_frame(timeout_ms)?.map(|frame| {
+            self.last_capture_stamp = frame.captured_at.map(|at| FrameCaptureStamp {
+                at,
+                source: FrameCaptureSource::Native,
+            });
+            to_frame(frame)
+        }))
+    }
+
+    fn last_capture_stamp(&self) -> Option<FrameCaptureStamp> {
+        self.last_capture_stamp
     }
 
     fn discard_frames_before(&mut self, cutoff: Instant) {
@@ -212,6 +238,7 @@ pub struct GdiCapturer {
     bmp_w: i32,
     bmp_h: i32,
     last_produce: Option<Instant>,
+    last_capture_stamp: Option<FrameCaptureStamp>,
     frame_count: u64,
     last_error: Option<String>,
     frame_sig: i64,
@@ -271,6 +298,7 @@ impl GdiCapturer {
             bmp_w: 0,
             bmp_h: 0,
             last_produce: None,
+            last_capture_stamp: None,
             frame_count: 0,
             last_error: None,
             frame_sig: 0,
@@ -299,6 +327,7 @@ impl GdiCapturer {
     }
 
 fn capture_once(&mut self) -> Result<Frame, String> {
+        self.last_capture_stamp = None;
         // 节流：按最小帧间隔产出（与 C# 循环里的节流一致）。
         if let Some(last) = self.last_produce {
             let elapsed = last.elapsed();
@@ -335,6 +364,7 @@ fn capture_once(&mut self) -> Result<Frame, String> {
         unsafe {
             std::ptr::copy_nonoverlapping(self.bits as *const u8, full.as_mut_ptr(), full.len());
         }
+        let mut copied_at = Instant::now();
         // PrintWindow 黑帧（全屏 D3D 交换链下客户区全黑、仅标题栏可见）→
         // 退化为屏幕区域 BitBlt：窗口矩形所对的屏幕内容（全屏游戏即游戏画面）。
         if is_mostly_black(&full, w, h) {
@@ -350,11 +380,16 @@ fn capture_once(&mut self) -> Result<Frame, String> {
                             full.len(),
                         );
                     }
+                    copied_at = Instant::now();
                 }
             }
         }
         self.update_frame_signature(&full);
         let (data, ow, oh) = downscale_if_needed(full, w, h);
+        self.last_capture_stamp = Some(FrameCaptureStamp {
+            at: copied_at,
+            source: FrameCaptureSource::GdiCopyComplete,
+        });
         self.last_produce = Some(Instant::now());
         self.last_error = None;
         self.frame_count += 1;
@@ -488,6 +523,10 @@ impl Capturer for GdiCapturer {
         }
     }
 
+    fn last_capture_stamp(&self) -> Option<FrameCaptureStamp> {
+        self.last_capture_stamp
+    }
+
     fn backend_name(&self) -> &'static str {
         "gdi"
     }
@@ -550,6 +589,10 @@ impl Capturer for GdiWorker {
             Err(err) => Err(game_window_error(self.hwnd).unwrap_or(err)),
             result => result,
         }
+    }
+
+    fn last_capture_stamp(&self) -> Option<FrameCaptureStamp> {
+        self.inner.last_capture_stamp()
     }
 
     fn backend_name(&self) -> &'static str {

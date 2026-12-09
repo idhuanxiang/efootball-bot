@@ -73,7 +73,7 @@ use crate::pad_rebuild::{PadRebuildAction, PadRebuildTracker};
 use crate::popup_brain::{PopupBrain, ReconnectVerdict, ReconnectWatch, MULTI_BUTTON_WAIT_MS, ORDINARY_CONFIRM_WAIT_MS, VERIFIED_POPUP_RECHECK_MS};
 use crate::probes::{compute_screen_probes, inspect_hub_focus, probe_match_wake, MatchWakeCue};
 use crate::scheduler::SessionScheduler;
-use crate::step_metrics::{MeasuredPad, StepMetrics};
+use crate::step_metrics::{ActionTiming, FrameTiming, MeasuredPad, StepMetrics};
 use crate::teaching::TeachingController;
 use crate::title_grace::TitleGrace;
 use crate::{BotAction, Detect, Observation, Scenario, Word};
@@ -676,6 +676,10 @@ pub struct BotEngine {
     runtime_stale_since: Option<Instant>,
     runtime_stale_reported: bool,
     last_ocr_cost: Option<Duration>,
+    last_full_ocr_cost: Option<Duration>,
+    last_roi_ocr_cost: Option<Duration>,
+    timing_frame: Option<FrameTiming>,
+    timing_pending: Option<ActionTiming>,
     last_yolo_cost: Option<Duration>,
     /// PerfTrace 日志宿（任务 7）：宿主接线后，分段耗时经宿主日志通道
     /// 进内存环 + 文件日志；`None` 时仍走 `eprintln!`（单测 / 无宿主不断流）。
@@ -806,6 +810,10 @@ impl BotEngine {
             runtime_stale_since: None,
             runtime_stale_reported: false,
             last_ocr_cost: None,
+            last_full_ocr_cost: None,
+            last_roi_ocr_cost: None,
+            timing_frame: None,
+            timing_pending: None,
             last_yolo_cost: None,
             perf_trace_sink: None,
             step_metrics: StepMetrics::default(),
@@ -865,6 +873,8 @@ impl BotEngine {
                 self.confirm_pacing = ConfirmPacing::Ordinary;
                 self.confirm_watch = None;
                 self.confirmed_after_release = None;
+                self.timing_pending = None;
+                self.timing_frame = None;
                 self.replay_popup_fast_waits = 0;
                 self.match_brain.reset();
                 self.black_streak = 0;
@@ -1039,6 +1049,8 @@ impl BotEngine {
         self.last_ocr_frame = None;
         self.static_ocr_pixels = None;
         self.pending_ui_refresh = false;
+        self.timing_frame = None;
+        self.timing_pending = None;
         self.replay_popup_fast_waits = 0;
         self.confirm_pacing = ConfirmPacing::Ordinary;
         self.confirm_watch = None;
@@ -1702,6 +1714,7 @@ impl BotEngine {
     }
 
     fn refresh_ambiguous_popup_deadline(&mut self) {
+        self.popup.refresh_rating_notice_timeout();
         if let Some(retry) = &mut self.ambiguous_popup_retry {
             retry.since = Instant::now();
         }
@@ -1891,6 +1904,14 @@ impl BotEngine {
             return BotAction::Nothing;
         }
         if self.paused && !self.step_once {
+            return BotAction::Nothing;
+        }
+        if !self.paused && self.popup.rating_notice_expired(Instant::now()) {
+            let note = "实力评分弹窗未能确认焦点或页面推进，已停止，未重按确认或返回";
+            self.stopped = true;
+            self.stop_note = Some(note.into());
+            self.diag_logs.push(format!("[弹窗保护] {note}"));
+            self.failure_dump_requested = true;
             return BotAction::Nothing;
         }
         // During this window the engine may observe, but must not move any
@@ -2088,7 +2109,8 @@ impl BotEngine {
         let (verdict, text_evidence) = self.reconnect_watch.observe_with_probes(obs, &obs.probes);
         match verdict {
             ReconnectVerdict::Act | ReconnectVerdict::Pending
-                if !text_evidence && (obs.probes.unlabelled_popup_button || self.ambiguous_popup_retry.is_some()) =>
+                if !text_evidence && (obs.probes.unlabelled_popup_button || self.ambiguous_popup_retry.is_some()
+                    || self.popup.rating_notice_pending()) =>
             {
                 // Geometry alone must not steal a guarded popup from its
                 // normal verification and timeout path.
@@ -2136,6 +2158,13 @@ impl BotEngine {
         if let Some(action) = self.teaching.tick(obs, pad) {
             self.ambiguous_popup_retry = None;
             return action;
+        }
+
+        if matches!(self.active_scenario_id(), Some("intl" | "intlladder")) {
+            if let Some(action) = self.popup.arbitrate_unchanged_rating_notice(obs, fresh_ocr) {
+                self.ambiguous_popup_retry = None;
+                return action;
+            }
         }
 
         let generic_popup = matches!(page, PageKind::Unknown | PageKind::Black | PageKind::HasConfirm)
@@ -2573,6 +2602,8 @@ impl BotEngine {
         let base_interval = self.cfg.timing.ocr_interval_ms.max(0) as u128;
         self.steady_observation_skipped = false;
         self.last_ocr_cost = None;
+        self.last_full_ocr_cost = None;
+        self.last_roi_ocr_cost = None;
         self.last_yolo_cost = None;
         let was_steady = self.steady_in_match_streak >= STEADY_IN_MATCH_MIN_STREAK;
         // Only apply the faster popup path around active/recent match pages,
@@ -2693,6 +2724,7 @@ impl BotEngine {
             let started = Instant::now();
             let result = vision.recognize(&frame.as_bgra());
             self.last_ocr_cost = Some(started.elapsed());
+            self.last_full_ocr_cost = self.last_ocr_cost;
             match result {
                 Ok(words) => {
                     if self.perf_trace_sink.is_some() {
@@ -2791,7 +2823,7 @@ impl BotEngine {
                 vision.recognize(crop).ok()
             });
             if attempted {
-                self.last_ocr_cost = self.last_ocr_cost.map(|time| time + start.elapsed());
+                self.add_roi_ocr_cost(start.elapsed());
             }
             if !recovered.is_empty() {
                 let mut augmented = Observation {
@@ -2835,7 +2867,7 @@ impl BotEngine {
                 }
             }
             if attempted {
-                self.last_ocr_cost = self.last_ocr_cost.map(|time| time + start.elapsed());
+                self.add_roi_ocr_cost(start.elapsed());
             }
         }
         // The active scenario can ask for one missing UI label. The full frame
@@ -2854,7 +2886,7 @@ impl BotEngine {
                     let recovered = crate::ui_ocr::recover(frame, &obs, request, |crop| {
                         vision.recognize(crop).ok()
                     });
-                    self.last_ocr_cost = Some(self.last_ocr_cost.unwrap_or_default() + start.elapsed());
+                    self.add_roi_ocr_cost(start.elapsed());
                     if let Some(word) = recovered {
                         let mut augmented = Observation {
                             words: obs.words.iter().cloned().chain([word]).collect(),
@@ -2895,6 +2927,11 @@ impl BotEngine {
             && self.last_match_wake_edge.is_none_or(|last| {
                 now.saturating_duration_since(last) >= MATCH_WAKE_EDGE_FLOOR
             })
+    }
+
+    fn add_roi_ocr_cost(&mut self, elapsed: Duration) {
+        self.last_roi_ocr_cost = Some(self.last_roi_ocr_cost.unwrap_or_default() + elapsed);
+        self.last_ocr_cost = Some(self.last_ocr_cost.unwrap_or_default() + elapsed);
     }
 
     fn early_ui_refresh_due(pending: bool, changed: bool, interval: u128, attempted: Option<Instant>) -> bool {
@@ -3224,6 +3261,7 @@ impl BotEngine {
         source: &mut dyn Capturer,
         pad: &mut dyn PadSink,
     ) -> (BotAction, Duration) {
+        let timing = self.timing_frame.take();
         // Re-check at the hardware boundary as well as at scenario decision.
         if !matches!(action.inner(), BotAction::Nothing | BotAction::Wait(_))
             && !self.input_gap_left(Instant::now()).is_zero()
@@ -3254,10 +3292,13 @@ impl BotEngine {
             action
         };
         let policy = std::mem::take(&mut self.confirm_pacing);
-        let action = if policy.deferred(&action) && !self.cfg.dry_run {
+        let is_deferred = policy.deferred(&action) && !self.cfg.dry_run;
+        let mut timing_release = None;
+        let action = if is_deferred {
             if let Some((released_at, gap)) = self.press_and_release(&BotAction::Confirm, &mut measured) {
                 let ready = released_at + gap;
                 self.next_input_at = Some(ready);
+                timing_release = Some(released_at);
                 self.confirmed_after_release = None;
                 source.discard_frames_before(released_at);
                 if !self.step_interrupted() {
@@ -3291,6 +3332,18 @@ impl BotEngine {
             };
             self.navigation_events.push(event.clone());
             self.pending_navigation = Some(event);
+        }
+        if let Some((origin, pressed)) = timing.zip(measured.pressed_at) {
+            if let Some(previous) = self.timing_pending.take() {
+                self.emit_perf_trace(&previous.render(None, "已有下一次输入"));
+            }
+            // Only trace confirmed match destinations where validation is known.
+            // Other UI changes are observations, not evidence a key was consumed.
+            if (is_deferred && timing_release.is_some())
+                || (self.last_page == PageKind::MatchStartPage && action.is_confirm())
+            {
+                self.timing_pending = Some(ActionTiming { origin, pressed, released: timing_release });
+            }
         }
         if measured.pressed_at.is_some() && !matches!(action.inner(), BotAction::IdleTap) {
             self.pending_ui_refresh = true;
@@ -3328,7 +3381,7 @@ impl BotEngine {
         let Some((frame, mostly_black)) = frame else {
             if self.perf_trace_sink.is_some() {
                 self.step_metrics.record(capturer.backend_name(), model, self.last_page, [
-                    Some(capture_cost), None, None, None, None, None,
+                    Some(capture_cost), None, None, None, None, None, None, None, None,
                 ]);
             }
             if !self.step_interrupted()
@@ -3339,6 +3392,10 @@ impl BotEngine {
             return Ok(BotAction::Nothing);
         };
         let captured_at_ms = now_ms();
+        let dequeued_at = Instant::now();
+        let capture_stamp = capturer.last_capture_stamp();
+        let native_capture_at = capture_stamp.map(|stamp| stamp.at);
+        let timestamp_source = capture_stamp.map(|stamp| stamp.source);
         let mut captured = RecyclableCapture { source: capturer, frame: Some(frame) };
         let frame = captured.frame.as_ref().expect("captured frame is still owned");
         // P1-5：停机信号已置位时跳过本拍的感知与执行——OCR 约 771ms
@@ -3389,7 +3446,26 @@ impl BotEngine {
                 self.navigation_events.push(event);
             }
         }
-        let obs_ms = t_obs.elapsed().as_millis();
+        let observation_done = Instant::now();
+        let obs_ms = observation_done.duration_since(t_obs).as_millis();
+        if let Some(trace) = self.timing_pending.as_ref() {
+            let next = FrameTiming {
+                seq: self.observation_sequence, captured: native_capture_at, source: timestamp_source,
+                dequeued: dequeued_at, inferred: observation_done,
+            };
+            let line = if observation_done.saturating_duration_since(trace.pressed) >= Duration::from_secs(8) {
+                Some(trace.render(None, "超时或缺少出帧时间"))
+            } else if trace.is_post_input(next)
+                && fresh_ocr && !obs.mostly_black && !obs.evidence_stale
+                && Self::confirmed_match_destination(frame_page.get(&self.match_brain), &obs, true)
+            {
+                Some(trace.render(Some(next), ""))
+            } else { None };
+            if let Some(line) = line {
+                self.timing_pending = None;
+                self.emit_perf_trace(&line);
+            }
+        }
         // Native inference cannot be cancelled; do not decide an action after
         // returning from a blocked call if pause or stop arrived meanwhile.
         if self.step_interrupted() {
@@ -3426,15 +3502,20 @@ impl BotEngine {
         let previous = self.last_page;
         self.phase_probe.mark(EnginePhase::Decision);
         let t_tick = Instant::now();
+        let mut fragment_cost = None;
         let mut reread = |base: &Observation| {
             // Never combine crops from a different frame with cached OCR or YOLO.
             if base.evidence_stale || base.mostly_black {
                 return None;
             }
-            let words = vision.reread_fragments(&frame.as_bgra(), &base.words)?;
+            let start = Instant::now();
+            let result = vision.reread_fragments(&frame.as_bgra(), &base.words);
+            fragment_cost = Some(fragment_cost.unwrap_or(Duration::ZERO) + start.elapsed());
+            let words = result?;
             Some(Self::enrich_fragment_ocr(base, frame, words))
         };
         let action = self.tick_frame(&frame_page, fresh_ocr, &mut reread);
+        if let Some(cost) = fragment_cost { self.add_roi_ocr_cost(cost); }
         if action == BotAction::Wait(VERIFIED_POPUP_RECHECK_MS)
             || self.confirm_watch.is_some()
             || self.next_input_at.is_some()
@@ -3455,6 +3536,12 @@ impl BotEngine {
         }
         self.phase_probe.mark(EnginePhase::Input);
         let t_exec = Instant::now();
+        if self.perf_trace_sink.is_some() {
+            self.timing_frame = Some(FrameTiming {
+                seq: self.observation_sequence, captured: native_capture_at, source: timestamp_source,
+                dequeued: dequeued_at, inferred: observation_done,
+            });
+        }
         let (action, submit_cost) =
             self.execute_on_observation(action, &obs, evidence, captured_at_ms, captured.source, pad);
         let execute_cost = t_exec.elapsed();
@@ -3463,6 +3550,8 @@ impl BotEngine {
             self.step_metrics.record(captured.source.backend_name(), model, self.last_page, [
                 Some(capture_cost), self.last_ocr_cost, self.last_yolo_cost,
                 Some(decision_cost), Some(submit_cost), Some(execute_cost),
+                native_capture_at.and_then(|at| dequeued_at.checked_duration_since(at)),
+                self.last_full_ocr_cost, self.last_roi_ocr_cost,
             ]);
         }
         if self.perf_trace_sink.is_some()

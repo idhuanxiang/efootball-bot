@@ -224,6 +224,22 @@ impl Frame {
     }
 }
 
+/// When the returned pixels were acquired, not when the caller dequeued them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameCaptureStamp {
+    pub at: std::time::Instant,
+    pub source: FrameCaptureSource,
+}
+
+/// Different capture backends cannot all report compositor presentation time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameCaptureSource {
+    /// WGC system-relative time or DXGI present time, converted to Instant.
+    Native,
+    /// Local time after GDI copied the returned pixels, not presentation time.
+    GdiCopyComplete,
+}
+
 /// 捕获后端统一接口：DXGI（整屏/窗口裁剪）与 WGC（窗口级）都实现它。
 /// Windows-only：Linux 上没有实现，见 [`open_capturer`]。
 pub trait Capturer {
@@ -236,6 +252,15 @@ pub trait Capturer {
             let black = frame.mostly_black();
             (frame, black)
         }))
+    }
+    /// Stamp of the frame returned by the latest successful poll. A poll with
+    /// no frame or with an error must clear it; unknown metadata is not estimated.
+    fn last_capture_stamp(&self) -> Option<FrameCaptureStamp> {
+        None
+    }
+    /// Convenience accessor for age diagnostics, not a proof of input consumption.
+    fn last_frame_captured_at(&self) -> Option<std::time::Instant> {
+        self.last_capture_stamp().map(|stamp| stamp.at)
     }
     /// 后端名：`"dxgi"` 或 `"wgc"`。
     fn backend_name(&self) -> &'static str;

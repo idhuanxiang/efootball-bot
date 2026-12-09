@@ -381,6 +381,10 @@ impl v2_vision::Capturer for TappingCapturer {
         }))
     }
 
+    fn last_capture_stamp(&self) -> Option<v2_vision::FrameCaptureStamp> {
+        self.inner.last_capture_stamp()
+    }
+
     fn backend_name(&self) -> &'static str {
         self.inner.backend_name()
     }
