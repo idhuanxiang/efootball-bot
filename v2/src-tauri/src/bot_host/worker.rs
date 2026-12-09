@@ -319,9 +319,8 @@ struct WindowsTickState {
     /// G32：代理 `proxy_seen` 下次周期检查时刻（首次检查后每 30s 查一次；
     /// `None` = 非代理后端，不查）。
     proxy_seen_next_check: Option<Instant>,
-    /// G32：代理重建已发出、待下次 `proxy_seen` 检查裁决（`reclaim` 无返回值，
-    /// verdict 必须延迟到下次检查：fresh → 重建成，stale → 重建失败）。
-    proxy_rebuild_pending_verdict: bool,
+    /// 重建请求发出后的单调时间；只有晚于它的回报才算新响应。
+    proxy_rebuild_pending_verdict: Option<u64>,
     /// P1-5：上次记“代理 DLL 已加载、游戏尚未轮询，继续等待”日志的时刻
     ///（60s 节流，不刷屏）。
     last_proxy_loaded_wait_log: Option<Instant>,
@@ -370,12 +369,10 @@ enum WorkerPad<'m> {
 
 #[cfg(target_os = "windows")]
 impl WorkerPad<'_> {
-    /// R1-①：XInputProxy 下游戏进程是否真的在读共享内存
-    ///（`proxy_seen_ms` 新鲜，代理每次消费/透传都会回写）；ViGEm 不走共享内存，恒 true。
-    fn proxy_seen(&self, now_ms: u64, within_ms: u64) -> bool {
+    fn proxy_reply(&self) -> Option<v2_input::pad::ProxyReply> {
         match self {
-            Self::Proxy(w) => w.proxy_seen(now_ms, within_ms),
-            Self::Vigem(_) => true,
+            Self::Proxy(w) => Some(w.proxy_reply()),
+            Self::Vigem(_) => None,
         }
     }
 
@@ -901,7 +898,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         proxy_seen_checked: false,
         pad_last_rebuild_attempt: None,
         proxy_seen_next_check: None,
-        proxy_rebuild_pending_verdict: false,
+        proxy_rebuild_pending_verdict: None,
         last_proxy_loaded_wait_log: None,
         hide_physical,
     };
@@ -1337,6 +1334,28 @@ fn apply_finished_match(
     );
 }
 
+#[cfg(target_os = "windows")]
+fn proxy_diagnostic(
+    reply: v2_input::pad::ProxyReply,
+    now_ms: u64,
+    game_pid: Option<u32>,
+    loaded: Option<bool>,
+) -> String {
+    let module = match (game_pid, loaded) {
+        (_, Some(true)) => "已加载",
+        (_, Some(false)) => "未加载",
+        (None, None) => "未定位到游戏进程",
+        (_, None) => "加载状态无法确认",
+    };
+    let age = match (reply.seen_at_ms, reply.age_ms(now_ms)) {
+        (None, _) => "无回报".to_string(),
+        (_, Some(age)) => format!("{age}ms"),
+        _ => "时间戳无效".to_string(),
+    };
+    let game = game_pid.map_or_else(|| "未知".to_string(), |pid| pid.to_string());
+    format!("DLL={module} · 游戏PID={game} · 回报PID={} · 距上次回报={age} · 读取次数={}", reply.pid, reply.calls)
+}
+
 /// G32：每拍的手柄提交失败处理（C# 提交失败分支 `:929` 的宿主侧）。
 ///
 /// 信号源：ViGEm 每拍取走的提交失败计数（已折叠成一拍一次事件）；
@@ -1351,9 +1370,15 @@ fn handle_pad_rebuild(
     tick: &mut WindowsTickState,
     now: Instant,
 ) -> bool {
+    let uses_proxy = matches!(pad, WorkerPad::Proxy(_));
     let give_up = |action: PadRebuildAction, state: &Arc<Mutex<HostState>>| -> bool {
         if action == PadRebuildAction::GiveUp {
-            lock(state).note_error("虚拟手柄重建失败，请检查 ViGEmBus 驱动后重试".to_string());
+            let message = if uses_proxy {
+                "手柄代理重建失败，请查看最近的代理诊断后重试"
+            } else {
+                "虚拟手柄重建失败，请检查 ViGEmBus 驱动后重试"
+            };
+            lock(state).note_error(message.to_string());
             true
         } else {
             false
@@ -1361,38 +1386,38 @@ fn handle_pad_rebuild(
     };
 
     let mut failures = pad.take_pad_submit_failures();
+    let mut proxy_failure = None;
     // 代理周期性检查（每 30s）：待裁决的重建由本次检查判胜负；
     // 无待裁决时 fresh 复位、stale 按加载状态裁决（P1-5）。
     if let Some(next) = tick.proxy_seen_next_check {
         if now >= next {
             tick.proxy_seen_next_check = Some(now + PROXY_SEEN_CHECK_DELAY);
-            let fresh = pad.proxy_seen(v2_input::shm::tick_ms(), PROXY_SEEN_FRESH_MS);
-            // P1-5：陈旧 ≠ 代理没接管——先查代理 DLL 是否已在游戏进程里，
-            // 再按加载状态裁决（`classify_proxy_seen` 纯逻辑，见 pad_rebuild）。
-            let verdict = if fresh {
-                ProxySeenVerdict::Ok
+            let now_ms = v2_input::shm::tick_ms();
+            let reply = pad.proxy_reply().unwrap_or_default();
+            let fresh = reply.fresh(now_ms, PROXY_SEEN_FRESH_MS);
+            let pending = tick.proxy_rebuild_pending_verdict.take();
+            // Normal heartbeat polls need no process enumeration. A failed or
+            // post-rebuild check records the module verdict separately from the heartbeat.
+            let (game_pid, loaded, deployed_after_start) = if !fresh || pending.is_some() {
+                let pid = game_pid_from_window();
+                let (loaded, deployed) = pid.map(probe_proxy_module).unwrap_or((None, false));
+                (pid, loaded, deployed)
             } else {
-                let (loaded, deployed_after_start) = match game_pid_from_window() {
-                    Some(pid) => probe_proxy_module(pid),
-                    None => (None, false),
-                };
-                v2_bot::pad_rebuild::classify_proxy_seen(fresh, loaded, deployed_after_start)
+                (None, None, false)
             };
+            let verdict = v2_bot::pad_rebuild::classify_proxy_seen(fresh, loaded, deployed_after_start);
             // 游戏启动早于代理投放：运行中的进程永远不会加载新 DLL，
             // 立即失败并明说完全退出游戏重开，不进重建循环。
             if verdict == ProxySeenVerdict::FailDeployedAfterStart {
-                tick.proxy_rebuild_pending_verdict = false;
-                lock(state).note_error(
-                    format!(
-                        "游戏启动早于手柄代理投放。请完全退出 eFootball，重启后再开始挂机。{STEAM_INPUT_HELP}"
-                    ),
-                );
+                let detail = proxy_diagnostic(reply, now_ms, game_pid, loaded);
+                lock(state).note_error(format!(
+                    "游戏启动早于手柄代理投放。请完全退出 eFootball，重启后再开始挂机。{STEAM_INPUT_HELP}（{detail}）"
+                ));
                 return true;
             }
-            if tick.proxy_rebuild_pending_verdict {
-                tick.proxy_rebuild_pending_verdict = false;
-                // Ok / 已加载未轮询都算重建成（代理已接管，只是游戏还没读）；
-                // 其余按旧口径裁决。
+            if let Some(marker) = pending {
+                // Preserve the existing recovery policy, but do not claim a
+                // successful input round-trip if only the module was observed.
                 let ok = matches!(
                     verdict,
                     ProxySeenVerdict::Ok | ProxySeenVerdict::WaitLoadedNotPolling
@@ -1401,9 +1426,20 @@ fn handle_pad_rebuild(
                     .as_mut()
                     .map(|e| e.note_pad_rebuilt(ok))
                     .unwrap_or(PadRebuildAction::None);
-                if ok {
-                    lock(state).push_log("info", "虚拟手柄已重建，挂机继续。");
-                }
+                let detail = proxy_diagnostic(reply, now_ms, game_pid, loaded);
+                let response = if reply.observed_after(marker, now_ms) {
+                    if game_pid == Some(reply.pid) {
+                        "收到当前游戏进程的新回报"
+                    } else {
+                        "收到新回报，但未确认来自当前游戏进程"
+                    }
+                } else {
+                    "未收到可确认的重建后新回报"
+                };
+                lock(state).push_log(
+                    if ok { "info" } else { "warn" },
+                    format!("[手柄代理] 重建复查：{response}（{detail}）"),
+                );
                 if give_up(action, state) {
                     return true;
                 }
@@ -1416,6 +1452,7 @@ fn handle_pad_rebuild(
                     }
                     ProxySeenVerdict::Failure => {
                         failures += 1;
+                        proxy_failure = Some(format!("[手柄代理] 未收到近期回报（{}）", proxy_diagnostic(reply, now_ms, game_pid, loaded)));
                     }
                     // 已在上面处理（直接停机）。
                     ProxySeenVerdict::FailDeployedAfterStart => unreachable!(),
@@ -1430,7 +1467,10 @@ fn handle_pad_rebuild(
                     tick.last_proxy_loaded_wait_log = Some(now);
                     lock(state).push_log(
                         "info",
-                        "代理 DLL 已加载，但游戏尚未开始轮询手柄；继续等待首次读取，不计失败",
+                        format!(
+                            "[手柄代理] DLL 已加载，但未收到近期回报；继续等待，不计失败（{}）",
+                            proxy_diagnostic(reply, now_ms, game_pid, loaded)
+                        ),
                     );
                 }
             }
@@ -1454,7 +1494,8 @@ fn handle_pad_rebuild(
         .unwrap_or(0);
     let detail = pad
         .last_pad_submit_error()
-        .unwrap_or_else(|| "代理 DLL 未被游戏加载（proxy_seen 陈旧）".to_string());
+        .or(proxy_failure)
+        .unwrap_or_else(|| "手柄回报状态未知".to_string());
     lock(state).push_log(
         "warn",
         format!("虚拟手柄提交失败（连续第 {streak} 次）：{detail}"),
@@ -1463,7 +1504,7 @@ fn handle_pad_rebuild(
         PadRebuildAction::None => false,
         PadRebuildAction::Rebuild => {
             // 待裁决期间不再重建；2s 节流（C# 重建失败后等 2000ms）。
-            if tick.proxy_rebuild_pending_verdict {
+            if tick.proxy_rebuild_pending_verdict.is_some() {
                 return false;
             }
             if let Some(last) = tick.pad_last_rebuild_attempt {
@@ -1488,7 +1529,7 @@ fn handle_pad_rebuild(
                     give_up(action, state)
                 }
                 PadRebuildOutcome::VerdictPending => {
-                    tick.proxy_rebuild_pending_verdict = true;
+                    tick.proxy_rebuild_pending_verdict = Some(v2_input::shm::tick_ms());
                     false
                 }
             }
@@ -1558,25 +1599,17 @@ fn worker_loop_windows_tick(
                     // G32：首次检查后每 30s 复查一次 `proxy_seen`（周期性信号：
                     // 游戏中途关闭 / 代理 DLL 掉线时，陈旧即一次失败事件）。
                     tick.proxy_seen_next_check = Some(Instant::now() + PROXY_SEEN_CHECK_DELAY);
-                    if crate::tools::find_game_window().is_some()
-                        && !pad.proxy_seen(v2_input::shm::tick_ms(), PROXY_SEEN_FRESH_MS)
-                    {
-                        // P1-5：DLL 已加载只是游戏还没轮询时不报错（标题画面常见），
-                        // 只记一条 info；未加载时才按旧口径记 error（重开游戏可恢复）。
-                        let loaded = game_pid_from_window()
-                            .map(|pid| probe_proxy_module(pid).0)
-                            .unwrap_or(None);
-                        if loaded == Some(true) {
-                            lock(state).push_log(
-                                "info",
-                                "代理 DLL 已加载，但游戏尚未开始轮询手柄；继续等待首次读取",
-                            );
-                        } else {
-                            lock(state).note_error(
-                                format!(
-                                    "当前游戏进程尚未加载手柄代理。请完全退出 eFootball 后重新启动。{STEAM_INPUT_HELP}"
-                                ),
-                            );
+                    let now_ms = v2_input::shm::tick_ms();
+                    if let (Some(pid), Some(reply)) = (game_pid_from_window(), pad.proxy_reply()) {
+                        if !reply.fresh(now_ms, PROXY_SEEN_FRESH_MS) {
+                            let (loaded, _) = probe_proxy_module(pid);
+                            let detail = proxy_diagnostic(reply, now_ms, Some(pid), loaded);
+                            let message = format!("[手柄代理] 启动检查未收到近期回报（{detail}）");
+                            if loaded == Some(false) {
+                                lock(state).note_error(format!("{message}。请完全退出游戏后重启。{STEAM_INPUT_HELP}"));
+                            } else {
+                                lock(state).push_log(if loaded.is_some() { "info" } else { "warn" }, message);
+                            }
                         }
                     }
                 }

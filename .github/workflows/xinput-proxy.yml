@@ -29,6 +29,11 @@ jobs:
           gcc -shared -O2 -Wall -o xinput1_3.dll xinput1_3.c xinput1_3.def -lkernel32 -luser32 -static-libgcc
           gcc -shared -O2 -Wall -o xinput1_4.dll xinput1_3.c xinput1_4.def -lkernel32 -luser32 -static-libgcc
 
+      - name: Run isolated proxy functional self-test
+        shell: msys2 {0}
+        working-directory: tools/xinput-proxy
+        run: pwsh.exe -NoProfile -File ./tests/run-selftest.ps1 -Gcc "$(cygpath -w "$(command -v gcc)")"
+
       - name: Verify export ordinals
         shell: pwsh
         working-directory: tools/xinput-proxy

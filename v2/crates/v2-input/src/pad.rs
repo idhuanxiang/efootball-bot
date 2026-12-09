@@ -439,8 +439,44 @@ impl<'a> PadWriter<'a> {
     /// 游戏进程是否真的在读我们的状态（`proxy_seen_ms > 0` 且新鲜）。
     #[must_use]
     pub fn proxy_seen(&self, now_ms: u64, within_ms: u64) -> bool {
-        let seen = unsafe { read_i64(self.buf.as_ptr(), off::PROXY_SEEN_MS) };
-        seen > 0 && (now_ms as i64).saturating_sub(seen) <= within_ms as i64
+        self.proxy_reply().fresh(now_ms, within_ms)
+    }
+
+    /// Reads diagnostic fields without altering the input payload or the ABI.
+    #[must_use]
+    pub fn proxy_reply(&self) -> ProxyReply {
+        let base = self.buf.as_ptr();
+        unsafe {
+            let seen = read_i64(base, off::PROXY_SEEN_MS);
+            fence(Ordering::Acquire);
+            ProxyReply {
+                seen_at_ms: (seen > 0).then_some(seen as u64),
+                pid: read_u32(base, off::PROXY_PID),
+                calls: read_u32(base, off::PROXY_CALLS),
+            }
+        }
+    }
+}
+
+/// Best-effort diagnostic snapshot of the proxy's existing ABI fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProxyReply {
+    pub seen_at_ms: Option<u64>,
+    pub pid: u32,
+    pub calls: u32,
+}
+
+impl ProxyReply {
+    pub fn age_ms(self, now_ms: u64) -> Option<u64> {
+        now_ms.checked_sub(self.seen_at_ms?)
+    }
+
+    pub fn fresh(self, now_ms: u64, within_ms: u64) -> bool {
+        self.age_ms(now_ms).is_some_and(|age| age <= within_ms)
+    }
+
+    pub fn observed_after(self, marker: u64, now_ms: u64) -> bool {
+        self.seen_at_ms.is_some_and(|seen| marker < seen && seen <= now_ms)
     }
 }
 
@@ -537,6 +573,27 @@ mod tests {
 
     fn fresh_buffer() -> [u8; STRUCT_SIZE] {
         [0u8; STRUCT_SIZE]
+    }
+
+    #[test]
+    fn proxy_reply_age_and_post_rebuild_evidence() {
+        let mut bytes = [0u8; STRUCT_SIZE];
+        PadWriter::new(&mut bytes).unwrap().init(7);
+        let empty = PadWriter::new(&mut bytes).unwrap().proxy_reply();
+        assert!(!empty.fresh(10_000, 5_000));
+        assert!(!empty.observed_after(9_000, 10_000));
+
+        bytes[off::PROXY_SEEN_MS..off::PROXY_SEEN_MS + 8].copy_from_slice(&9_001i64.to_le_bytes());
+        bytes[off::PROXY_PID..off::PROXY_PID + 4].copy_from_slice(&99u32.to_le_bytes());
+        bytes[off::PROXY_CALLS..off::PROXY_CALLS + 4].copy_from_slice(&4u32.to_le_bytes());
+        let reply = PadWriter::new(&mut bytes).unwrap().proxy_reply();
+        assert_eq!((reply.pid, reply.calls), (99, 4));
+        assert_eq!(reply.age_ms(10_000), Some(999));
+        assert!(reply.fresh(10_000, 5_000));
+        assert!(reply.observed_after(9_000, 10_000));
+        assert!(!reply.observed_after(9_001, 10_000));
+        assert!(!reply.fresh(8_999, 5_000));
+        assert!(!reply.fresh(14_002, 5_000));
     }
 
     #[test]

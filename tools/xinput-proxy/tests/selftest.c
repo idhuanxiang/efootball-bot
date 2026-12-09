@@ -146,11 +146,15 @@ int main(int argc, char** argv)
     r = GetKey(0, 0, &ks);
     Check(r == XI_ERROR_EMPTY, "ACTIVE: GetKeystroke = 1168", r, XI_ERROR_EMPTY);
 
-    /* 心跳失效 → 立刻透传 */
+    /* 心跳失效 → 立刻透传，透传不能冒充消费回报。 */
+    const LONG callsBeforePass = g_shm->proxyCalls;
+    const LONG64 seenBeforePass = g_shm->proxySeenMs;
     g_shm->heartbeatMs = 0;
     memset(&st, 0, sizeof(st));
     r = GetState(0, &st);
     Check(!(r == 0 && st.Gamepad.sThumbLX == 12345), "心跳过期: 不再返回合成状态", r, 0);
+    Check(g_shm->proxyCalls == callsBeforePass && g_shm->proxySeenMs == seenBeforePass,
+          "透传不推进消费回报", g_shm->proxyCalls, callsBeforePass);
 
     /* 目标位不匹配 → 透传。用一个真正未分配的位：PAD_TARGET_CN(0x0002) 已标为保留位，
        拿它当负例会让「保留位被复用」这种事故测不出来。 */
@@ -176,7 +180,7 @@ int main(int argc, char** argv)
     Check(r == 0 && st.Gamepad.wButtons == 0 && st.Gamepad.sThumbLX == 0,
           "PANIC: 全零状态（无卡键）", r, 0);
 
-    Check(g_shm->proxyCalls > 0, "代理已回写 proxyCalls", g_shm->proxyCalls, 1);
+    Check(g_shm->proxyCalls == callsBeforePass + 1, "中性状态也只回报一次", g_shm->proxyCalls, callsBeforePass + 1);
     Check(g_shm->proxyPid == GetCurrentProcessId(), "代理回写 proxyPid = 本进程", g_shm->proxyPid, GetCurrentProcessId());
     Check(g_shm->proxySeenMs > 0, "代理回写 proxySeenMs", g_shm->proxySeenMs, 1);
 

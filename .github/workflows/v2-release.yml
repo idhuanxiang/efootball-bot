@@ -76,6 +76,35 @@ jobs:
           cargo test --manifest-path v2/Cargo.toml -p efootball-bot --bin efootball-bot -- --skip cleanup_expired_only_deletes_old_files --skip cleanup_removes_old_and_excess_files
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Setup MinGW for the V2 proxy DLL
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc
+
+      - name: Build and verify the bundled V2 proxy DLLs
+        shell: msys2 {0}
+        working-directory: tools/xinput-proxy
+        run: |
+          set -e
+          gcc -shared -O2 -Wall -o xinput1_3.dll xinput1_3.c xinput1_3.def -lkernel32 -luser32 -static-libgcc
+          gcc -shared -O2 -Wall -o xinput1_4.dll xinput1_3.c xinput1_4.def -lkernel32 -luser32 -static-libgcc
+
+      - name: Verify DLL exports
+        shell: pwsh
+        working-directory: tools/xinput-proxy
+        run: |
+          ./verify-dll.ps1 -Path ./xinput1_3.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./verify-dll.ps1 -Path ./xinput1_4.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test DLL telemetry in an isolated harness
+        shell: msys2 {0}
+        working-directory: tools/xinput-proxy
+        run: pwsh.exe -NoProfile -File ./tests/run-selftest.ps1 -Gcc "$(cygpath -w "$(command -v gcc)")"
+
       - name: Build v2 release binary
         shell: pwsh
         run: |

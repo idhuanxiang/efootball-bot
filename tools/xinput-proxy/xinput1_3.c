@@ -433,15 +433,19 @@ static BOOL BotOwns(DWORD idx, PadSharedV1* snap)
     return TRUE;
 }
 
+/* Record consumption, not DLL load or a pass-through. Preserve the v1
+ * ABI and publish the timestamp last so host diagnostics see the fields
+ * for a reply before the timestamp marking it as new. */
 static void NoteProxyUse(void)
 {
     InterlockedIncrement(&g_syntheticCalls);
-    if (g_shm) {
-        g_shm->proxySeenMs = (LONG64)GetTickCount64();
-        g_shm->proxyPid = GetCurrentProcessId();
-        InterlockedIncrement(&g_shm->proxyCalls);
-        g_shm->proxyFlags |= 1u;
-    }
+    PadSharedV1* mapping = g_shm;
+    if (!mapping) return;
+    mapping->proxyPid = GetCurrentProcessId();
+    InterlockedIncrement(&mapping->proxyCalls);
+    InterlockedOr((volatile LONG*)&mapping->proxyFlags, 1);
+    MemoryBarrier();
+    mapping->proxySeenMs = (LONG64)GetTickCount64();
 }
 
 static DWORD WINAPI FilterGetStateCore(DWORD idx, XINPUT_STATE* st, BOOL isEx)
@@ -450,14 +454,15 @@ static DWORD WINAPI FilterGetStateCore(DWORD idx, XINPUT_STATE* st, BOOL isEx)
     if (st && BotOwns(idx, &snap)) {
         memset(st, 0, sizeof(*st));
         st->dwPacketNumber = (DWORD)InterlockedIncrement(&g_packet);
-        if (snap.flags & PAD_FLAG_PANIC) { NoteProxyUse(); return ERROR_SUCCESS; }
-        st->Gamepad.wButtons       = snap.buttons;
-        st->Gamepad.bLeftTrigger   = snap.leftTrigger;
-        st->Gamepad.bRightTrigger  = snap.rightTrigger;
-        st->Gamepad.sThumbLX       = snap.thumbLX;
-        st->Gamepad.sThumbLY       = snap.thumbLY;
-        st->Gamepad.sThumbRX       = snap.thumbRX;
-        st->Gamepad.sThumbRY       = snap.thumbRY;
+        if (!(snap.flags & PAD_FLAG_PANIC)) {
+            st->Gamepad.wButtons       = snap.buttons;
+            st->Gamepad.bLeftTrigger   = snap.leftTrigger;
+            st->Gamepad.bRightTrigger  = snap.rightTrigger;
+            st->Gamepad.sThumbLX       = snap.thumbLX;
+            st->Gamepad.sThumbLY       = snap.thumbLY;
+            st->Gamepad.sThumbRX       = snap.thumbRX;
+            st->Gamepad.sThumbRY       = snap.thumbRY;
+        }
         NoteProxyUse();
         return ERROR_SUCCESS;
     }
