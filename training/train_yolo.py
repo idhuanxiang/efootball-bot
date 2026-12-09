@@ -49,6 +49,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import shutil
 import sys
@@ -148,24 +149,43 @@ def main() -> None:
 
     if not DATA_YAML.is_file():
         fail(f"缺少 {DATA_YAML}，先跑 prepare_dataset.py")
-    for subset in ("train", "val"):
-        imgs = list((TRAINING / "dataset" / "images" / subset).glob("*.*"))
-        if not imgs:
-            fail(f"dataset/images/{subset} 为空")
+    from dataset_split import manifest_json, split_manifest
+    try:
+        manifest = split_manifest(DATA_YAML.parent)
+    except (OSError, ValueError) as ex:
+        fail(str(ex))
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    # Ultralytics 对 `path: .` 的解析随版本变化（8.4.216 实测把相对路径落到了仓库根，
-    # 报 "images/val not found"）。训练时用一份带绝对路径的临时 yaml，
-    # 原始 dataset/data.yaml 保持 `path: .` 不变（dataset.zip 的 HUB 上传格式不能动）。
+    (OUT_DIR / "split_manifest.json").write_text(manifest_json(manifest), encoding="utf-8")
+    split_lists = {}
+    for subset in ("train", "val"):
+        listing = OUT_DIR / f"split_{subset}.txt"
+        listing.write_text(
+            "".join((DATA_YAML.parent / row["image"]).as_posix() + "\n"
+                    for row in manifest[subset]),
+            encoding="utf-8",
+        )
+        split_lists[subset] = listing.as_posix()
+
+    # Absolute train/val lists select the audited view. Source fixtures remain untouched.
     train_yaml = OUT_DIR / "data_train.yaml"
     rewritten = []
     for line in DATA_YAML.read_text(encoding="utf-8-sig").splitlines():
-        if re.match(r"^\s*path\s*:", line):
-            rewritten.append(f"path: {DATA_YAML.parent.as_posix()}")
-        else:
-            rewritten.append(line)
+        match = re.match(r"^\s*(path|train|val)\s*:", line)
+        if match:
+            key = match[1]
+            value = DATA_YAML.parent.as_posix() if key == "path" else split_lists[key]
+            line = f"{key}: {json.dumps(value, ensure_ascii=False)}"
+        rewritten.append(line)
     train_yaml.write_text("\n".join(rewritten) + "\n", encoding="utf-8")
-    print(f"[OK] 训练用 data.yaml：{train_yaml}（path={DATA_YAML.parent.as_posix()}）")
+    print(f"[OK] 训练用 data.yaml：{train_yaml}；train={len(manifest['train'])} "
+          f"val={len(manifest['val'])} 排除={len(manifest['excluded'])}")
+
+    for subset in ("train", "val"):
+        missing = [name for i, name in enumerate(classes)
+                   if str(i) not in manifest["class_boxes"][subset]]
+        if missing:
+            print(f"[WARN] {subset} 零标注类别：{', '.join(missing)}；这次不能据此声称这些类别有效。")
 
     model = YOLO(args.weights)
     train_kwargs = dict(

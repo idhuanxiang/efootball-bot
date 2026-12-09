@@ -140,6 +140,7 @@ def main() -> None:
     # 不允许带着本机痕迹进入发布流程。清法：python training/scrub_onnx.py <model>
     from scrub_onnx import audit
     privacy_targets = [Path(args.model)]
+    print("[诊断] 指定帧可能与训练集重叠，只报告回归分数，不是独立验证准确率。")
     if args.compare:
         privacy_targets.append(Path(args.compare))
     for raw in privacy_targets:
@@ -168,6 +169,7 @@ def main() -> None:
         inspect(session, np, classes)
         print("[OK] 结构校验通过（未指定 --frames，跳过误检评估）")
         return
+    print("[诊断] 指定帧可能与训练集重叠，只报告回归分数，不是独立验证准确率。")
     if args.compare:
         other = Path(args.compare)
         if not other.is_absolute():

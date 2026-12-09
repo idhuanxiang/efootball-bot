@@ -58,7 +58,9 @@ jobs:
           pip install ultralytics onnx onnxruntime pillow
 
       - name: Validate dataset
-        run: python training/prepare_dataset.py
+        run: |
+          python -m unittest discover -s training/tests
+          python training/prepare_dataset.py
 
       - name: Generate synthetic UI drift samples
         if: ${{ inputs.augment_ui }}
@@ -76,7 +78,7 @@ jobs:
             --device cpu \
             --workers 2
 
-      - name: Verify against hard negatives and compare with official model
+      - name: Run hard-negative diagnostics against candidate and official models
         run: |
           python training/verify_model.py \
             --frames training/negatives/images \
@@ -90,4 +92,5 @@ jobs:
             training/out/yolo26n_candidate.onnx
             training/out/yolo26n_best.pt
             training/out/verify_report.txt
+            training/out/split_manifest.json
           retention-days: 14

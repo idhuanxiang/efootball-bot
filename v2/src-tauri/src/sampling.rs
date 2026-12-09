@@ -1,7 +1,7 @@
 //! 采样与自学习（G25，C# `DatasetSampleWriter` 的落盘口径）。
 //!
 //! - 手动采样：`manual_sample_start` 后 worker 每拍按间隔（`FrameDump.IntervalMs`，
-//!   最小 2000ms）把当前推理所用的原帧存为 PNG 到 `data/captures/<yyyyMMdd>/HHmmss-<n>.png`；
+//!   最小 2000ms）把当前推理所用的原帧移交给有界后台队列，存为 PNG 到 `data/captures/<yyyyMMdd>/`；
 //! - 可疑帧自动收集：`LearningConfig.CollectSuspicious` 开启时，
 //!   出错/陈旧重建/可疑页时按 kind 节流（`ThrottleSeconds`）存到 `data/suspicious/`，
 //!   并追加当日 `prompt.md`（未知页提示，需人工标注）；
@@ -31,7 +31,10 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -40,6 +43,9 @@ use v2_bot::{engine::TrainingFrame, match_brain::PageKind};
 use v2_vision::{Detect, Word, YOLO_CLASSES};
 
 use crate::frame_ring::{FrameRing, LatestFrame};
+
+type CaptureTime = chrono::DateTime<chrono::Local>;
+const MANUAL_QUEUE_CAPACITY: usize = 4;
 
 /// 自动标注接受阈值（C# `AutoLabelGuard.AcceptThreshold` = 0.65）。
 pub const LABEL_ACCEPT_THRESHOLD: f32 = 0.65;
@@ -366,7 +372,11 @@ fn write_classes_txt(dir: &Path) -> std::io::Result<()> {
 pub struct SamplingState {
     pub active: bool,
     pub interval_ms: i64,
-    pub last_saved: Option<Instant>,
+    last_attempt: Option<Instant>,
+    writer: Option<SyncSender<ManualSample>>,
+    pending_by_day: HashMap<String, u32>,
+    dropped_today: u32,
+    epoch: u64,
     pub saved_today: u32,
     pub day: String,
     throttle: HashMap<String, Instant>,
@@ -378,22 +388,34 @@ impl SamplingState {
         Self {
             active: false,
             interval_ms: 5000,
-            last_saved: None,
+            last_attempt: None,
+            writer: None,
+            pending_by_day: HashMap::new(),
+            dropped_today: 0,
+            epoch: 0,
             saved_today: 0,
             day: String::new(),
             throttle: HashMap::new(),
         }
     }
 
-    /// 今天是否已到上限（`max_per_day` 由 `LearningConfig` 传）。
-    fn day_rollover(&mut self, max_per_day: u32) -> bool {
-        let today = chrono::Local::now().format("%Y%m%d").to_string();
+    fn rollover_to(&mut self, today: String) {
         if self.day != today {
             self.day = today;
             self.saved_today = 0;
+            self.dropped_today = 0;
             self.throttle.clear();
         }
-        self.saved_today >= max_per_day
+    }
+
+    fn day_rollover(&mut self, max_per_day: u32) -> bool {
+        self.rollover_to(chrono::Local::now().format("%Y%m%d").to_string());
+        self.at_limit(max_per_day)
+    }
+
+    fn at_limit(&self, max_per_day: u32) -> bool {
+        self.saved_today.saturating_add(*self.pending_by_day.get(&self.day).unwrap_or(&0))
+            >= max_per_day
     }
 
     /// 手动采样是否到点了（未激活 / 未到间隔 / 已到上限 → false）。
@@ -401,12 +423,13 @@ impl SamplingState {
         if !self.active || self.day_rollover(max_per_day) {
             return false;
         }
-        match self.last_saved {
-            Some(t) => {
-                now.duration_since(t) >= Duration::from_millis(self.interval_ms.max(2000) as u64)
-            }
-            None => true,
-        }
+        self.manual_interval_elapsed(now)
+    }
+
+    fn manual_interval_elapsed(&self, now: Instant) -> bool {
+        self.last_attempt.is_none_or(|t| {
+            now.saturating_duration_since(t) >= Duration::from_millis(self.interval_ms.max(2000) as u64)
+        })
     }
 
     /// 可疑帧是否可存（按 kind 节流 `throttle_secs` 秒 + 单日上限）。
@@ -434,10 +457,29 @@ impl SamplingState {
         self.saved_today += 1;
     }
 
-    /// 记一次落盘成功。
-    pub fn note_saved(&mut self, now: Instant) {
-        self.last_saved = Some(now);
-        self.saved_today += 1;
+    pub fn manual_ticket(&mut self, now: Instant, max_per_day: u32) -> Option<(u64, u32)> {
+        self.manual_due(now, max_per_day).then_some((self.epoch, max_per_day))
+    }
+
+    fn settle_manual(&mut self, day: &str, saved: bool) {
+        if let Some(pending) = self.pending_by_day.get_mut(day) {
+            *pending -= 1;
+            if *pending == 0 {
+                self.pending_by_day.remove(day);
+            }
+        }
+        if saved && self.day == day {
+            self.saved_today += 1;
+        }
+    }
+
+    pub fn stop_manual(&mut self) -> String {
+        self.rollover_to(chrono::Local::now().format("%Y%m%d").to_string());
+        self.active = false;
+        let pending: u32 = self.pending_by_day.values().sum();
+        let saved = self.saved_today;
+        let dropped = self.dropped_today;
+        format!("手动采样已停止（今日已存 {saved} 帧，后台待写 {pending} 帧，队列丢弃 {dropped} 帧）")
     }
 }
 
@@ -448,23 +490,78 @@ pub fn new_sampling() -> SharedSampling {
     Arc::new(Mutex::new(SamplingState::new()))
 }
 
-/// Only the engine can produce a paired training sample. The preview ring is
-/// deliberately absent: its newest image often belongs to a different tick.
-pub fn save_training_frame(
-    data_dir: &Path,
-    kind: &str,
-    detail: &str,
-    sample: TrainingFrame,
-) -> Option<PathBuf> {
+struct ManualSample {
+    frame: TrainingFrame,
+    at: CaptureTime,
+    day: String,
+}
+
+pub fn start_manual(state: &SharedSampling, data_dir: &Path, interval_ms: i64) -> Result<(), String> {
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.writer.is_none() {
+        let (send, recv) = mpsc::sync_channel::<ManualSample>(MANUAL_QUEUE_CAPACITY);
+        let state = Arc::downgrade(state);
+        let data_dir = data_dir.to_path_buf();
+        // Dropping the handle detaches the writer. Stop only disables new submissions;
+        // channel ownership stays with the host and submitted samples can finish.
+        std::thread::Builder::new().name("manual-samples".into()).spawn(move || {
+            for ManualSample { frame, at, day } in recv {
+                let saved = save_training_frame(&data_dir, frame, at).is_some();
+                if let Some(state) = state.upgrade() {
+                    state.lock().unwrap_or_else(|e| e.into_inner()).settle_manual(&day, saved);
+                }
+            }
+        }).map_err(|e| format!("无法启动手动采样写盘线程：{e}"))?;
+        guard.writer = Some(send);
+    }
+    if !guard.active {
+        guard.epoch = guard.epoch.wrapping_add(1);
+    }
+    guard.interval_ms = interval_ms.max(2000);
+    guard.active = true;
+    Ok(())
+}
+
+pub fn enqueue_manual(state: &SharedSampling, ticket: (u64, u32), frame: TrainingFrame) {
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.active || guard.epoch != ticket.0 {
+        return;
+    }
+    let now = Instant::now();
+    let at = chrono::Local::now();
+    let day = at.format("%Y%m%d").to_string();
+    guard.rollover_to(day.clone());
+    if guard.at_limit(ticket.1) || !guard.manual_interval_elapsed(now) {
+        return;
+    }
+    guard.last_attempt = Some(now);
+    let Some(writer) = guard.writer.as_ref() else {
+        guard.dropped_today = guard.dropped_today.saturating_add(1);
+        return;
+    };
+    match writer.try_send(ManualSample { frame, at, day: day.clone() }) {
+        Ok(()) => *guard.pending_by_day.entry(day).or_default() += 1,
+        Err(TrySendError::Full(_)) => guard.dropped_today = guard.dropped_today.saturating_add(1),
+        Err(TrySendError::Disconnected(_)) => {
+            guard.dropped_today = guard.dropped_today.saturating_add(1);
+            guard.pending_by_day.clear();
+            guard.writer = None;
+        }
+    }
+}
+
+/// The preview ring is deliberately absent: its newest image can be from another tick.
+fn save_training_frame(data_dir: &Path, sample: TrainingFrame, at: CaptureTime) -> Option<PathBuf> {
     let (frame, obs, screen) = sample.into_parts();
-    save_paired_image(
+    save_paired_image_at(
         data_dir,
         &LatestFrame::from_capture(&frame, obs.mostly_black)?,
-        kind,
-        detail,
+        "manual",
+        "手动采样",
         &obs.detects,
         &obs.words,
         screen,
+        at,
     )
 }
 
@@ -498,10 +595,7 @@ fn save_collection_image(
         "ocr": ocr, "review_boxes": audit.review.len(), "discarded_boxes": audit.rejected.len(),
     });
     if std::fs::write(path.with_extension("ocr.json"), evidence.to_string()).is_err() {
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(path.with_extension("txt"));
-        let _ = std::fs::remove_file(path.with_extension("meta.json"));
-        let _ = std::fs::remove_file(path.with_extension("ocr.json"));
+        remove_sample(&path);
         return None;
     }
     Some(path)
@@ -516,11 +610,25 @@ fn save_paired_image(
     words: &[Word],
     screen: PageKind,
 ) -> Option<PathBuf> {
+    save_paired_image_at(data_dir, frame, kind, detail, detects, words, screen, chrono::Local::now())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_paired_image_at(
+    data_dir: &Path,
+    frame: &LatestFrame,
+    kind: &str,
+    detail: &str,
+    detects: &[Detect],
+    words: &[Word],
+    screen: PageKind,
+    at: CaptureTime,
+) -> Option<PathBuf> {
     let audit = audit_labels(detects, words, screen);
     if audit.drop_frame {
         return None;
     }
-    let path = save_image(data_dir, frame, kind, detail, true)?;
+    let path = save_image_at(data_dir, frame, kind, detail, true, at)?;
     let dir = path.parent().unwrap_or(data_dir).to_path_buf();
     let stem = path
         .file_stem()
@@ -532,8 +640,7 @@ fn save_paired_image(
         Ok(w) => w,
         Err(e) => {
             crate::file_log::write("warn", &format!("采样标签写入失败（样本已丢弃）：{e}"));
-            let _ = std::fs::remove_file(&path);
-            let _ = std::fs::remove_file(path.with_extension("meta.json"));
+            remove_sample(&path);
             return None;
         }
     };
@@ -598,7 +705,27 @@ fn save_image(
     detail: &str,
     same_capture: bool,
 ) -> Option<PathBuf> {
-    let now = chrono::Local::now();
+    save_image_at(data_dir, frame, kind, detail, same_capture, chrono::Local::now())
+}
+
+fn remove_sample(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    for ext in ["meta.json", "txt", "ocr.json"] {
+        let _ = std::fs::remove_file(path.with_extension(ext));
+    }
+    if let Some((dir, name)) = path.parent().zip(path.with_extension("txt").file_name()) {
+        let _ = std::fs::remove_file(dir.join("review").join(name));
+    }
+}
+
+fn save_image_at(
+    data_dir: &Path,
+    frame: &LatestFrame,
+    kind: &str,
+    detail: &str,
+    same_capture: bool,
+    now: CaptureTime,
+) -> Option<PathBuf> {
     let diagnostic = kind == "unpaired-sampling";
     let flow = matches!(kind, "flow-training" | "flow-review");
     let dir = if diagnostic {
@@ -615,16 +742,35 @@ fn save_image(
     if std::fs::create_dir_all(&dir).is_err() {
         return None;
     }
-    let n = now.format("%H%M%S").to_string();
-    let name = if kind == "manual" {
-        format!("{n}.png")
-    } else {
-        format!("{n}-{kind}.png")
+    static SAMPLE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let png = frame.png()?;
+    let clock = now.format("%H%M%S%9f");
+    let pid = std::process::id();
+    let suffix = if kind == "manual" { String::new() } else { format!("-{kind}") };
+    let path = loop {
+        let seq = SAMPLE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("{clock}_{pid}_{seq:016x}{suffix}.png"));
+        let mut file = match std::fs::File::create_new(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        };
+        let label = path.with_extension("txt");
+        if path.with_extension("meta.json").exists() || path.with_extension("ocr.json").exists()
+            || label.exists() || label.file_name().is_some_and(|name| dir.join("review").join(name).exists())
+        {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        let result = file.write_all(png);
+        drop(file);
+        if result.is_err() {
+            remove_sample(&path);
+            return None;
+        }
+        break path;
     };
-    let path = dir.join(name);
-    if std::fs::write(&path, frame.png()?).is_err() {
-        return None;
-    }
     // meta（与 C# `.meta.json` 同口径的最小集：时间/尺寸/是否黑帧/说明）。
     let meta = serde_json::json!({
         "at": now.format("%Y-%m-%d %H:%M:%S").to_string(),
@@ -642,7 +788,7 @@ fn save_image(
             "warn",
             &format!("采样 meta 写入失败（样本已丢弃）：{}：{e}", path.display()),
         );
-        let _ = std::fs::remove_file(&path);
+        remove_sample(&path);
         return None;
     }
     if kind != "manual" && !diagnostic && !flow {
@@ -654,7 +800,6 @@ fn save_image(
             kind,
             detail
         );
-        use std::io::Write as _;
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -766,7 +911,7 @@ fn sample_item_from_path(data_dir: &Path, path: &Path, source: &str, date_dir: &
         .and_then(|t| serde_json::from_str(&t).ok());
 
     // kind：meta 优先；无 meta 时手动采样即 `manual`，可疑帧从
-    // `HHMMSS-<kind>.png` 的横杠后半段取。
+    // 文件名首个横杠后取（兼容旧的 HHMMSS-<kind>.png）。
     let kind = match &meta {
         Some(m) => {
             let k = meta_string(m, "kind");
@@ -939,7 +1084,8 @@ mod tests {
         s.active = true;
         s.interval_ms = 5000;
         assert!(s.manual_due(t0, 4000));
-        s.note_saved(t0);
+        s.last_attempt = Some(t0);
+        s.saved_today += 1;
         assert!(
             !s.manual_due(t0 + Duration::from_secs(4), 4000),
             "间隔未到不采"
@@ -952,6 +1098,55 @@ mod tests {
         // 单日上限。
         s.saved_today = 4000;
         assert!(!s.manual_due(t0 + Duration::from_secs(10), 4000));
+    }
+
+    #[test]
+    fn manual_pending_reserves_daily_slots_and_stop_keeps_queue() {
+        let state = new_sampling();
+        let mut s = state.lock().unwrap();
+        let (tx, rx) = mpsc::sync_channel(1);
+        s.writer = Some(tx);
+        s.active = true;
+        let now = Instant::now();
+        let ticket = s.manual_ticket(now, 1).unwrap();
+        let day = s.day.clone();
+        s.pending_by_day.insert(day.clone(), 1);
+        s.last_attempt = Some(now);
+        assert!(!s.manual_due(now + Duration::from_secs(10), ticket.1));
+        let status = s.stop_manual();
+        assert!(status.contains("后台待写 1 帧"));
+        assert_eq!(rx.try_recv().err(), Some(mpsc::TryRecvError::Empty));
+        assert!(s.manual_ticket(now + Duration::from_secs(10), 2).is_none());
+        s.settle_manual(&day, true);
+        assert_eq!(s.saved_today, 1);
+        assert!(s.pending_by_day.is_empty());
+        s.rollover_to("20990101".into());
+        s.pending_by_day.insert(day.clone(), 1);
+        s.settle_manual(&day, true);
+        assert_eq!(s.saved_today, 0);
+    }
+
+    #[test]
+    fn paired_saves_at_identical_instant_keep_both_images_and_their_labels() {
+        let dir = std::env::temp_dir().join(format!("v2-sample-unique-{}", std::process::id()));
+        let at = chrono::Local::now();
+        let first = LatestFrame::new(vec![255, 0, 0], 1, 1, false, std::time::SystemTime::now());
+        let second = LatestFrame::new(vec![0, 255, 0], 1, 1, false, std::time::SystemTime::now());
+        let a = save_paired_image_at(&dir, &first, "manual", "first",
+            &[detect(4, 0.9, 0.2, 0.1, 0.2, 0.1)], &[], PageKind::MainMenu, at).unwrap();
+        let b = save_paired_image_at(&dir, &second, "manual", "second",
+            &[detect(4, 0.9, 0.6, 0.1, 0.2, 0.1)], &[], PageKind::MainMenu, at).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(std::fs::read(&a).unwrap(), first.png().unwrap());
+        assert_eq!(std::fs::read(&b).unwrap(), second.png().unwrap());
+        assert_ne!(std::fs::read(a.with_extension("txt")).unwrap(),
+                   std::fs::read(b.with_extension("txt")).unwrap());
+        assert!(std::fs::read_to_string(a.with_extension("meta.json")).unwrap().contains("first"));
+        assert!(std::fs::read_to_string(b.with_extension("meta.json")).unwrap().contains("second"));
+        remove_sample(&a);
+        assert!(!a.exists() && !a.with_extension("txt").exists());
+        assert!(b.exists() && b.with_extension("txt").exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

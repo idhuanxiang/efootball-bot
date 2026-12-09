@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { friendlyInvokeError, getConfig, patchConfig } from "../api";
-import { applyAppearance } from "../appearance";
+import { friendlyInvokeError, patchConfig } from "../api";
+import { applyAppearance, getThemeDialogConfig } from "../appearance";
 import { THEMES, THEME_ID_TO_NAME, rememberTheme, useTheme } from "../theme";
 import type { ThemeId } from "../theme";
 import { useToast } from "./toast";
@@ -14,42 +14,61 @@ import { AccentButton, GhostButton, InlineNotice, cardStyle } from "./ui";
  * 全部接到 v2 已有的主题世界（Appearance.World Glass/Fluent、
  * Backdrop Acrylic/Mica、GlassTint 0–100），不新造任何着色器。
  *
- * 点主题卡即预览（立即换肤）；外观风格与浓度只改草稿；
+ * 点主题卡、外观风格与浓度均即时预览，不写配置；
  * [保存应用] 才写回配置（Theme + Appearance），[取消] 恢复原样。
  */
 export function ThemeDialog({ onClose }: { onClose: () => void }) {
   const { theme, setTheme } = useTheme();
   const { pushToast } = useToast();
-  const [world, setWorld] = useState<"Glass" | "Fluent">("Glass");
-  const [backdrop, setBackdrop] = useState("Acrylic");
-  const [tint, setTint] = useState(50);
+  const originalTheme = useRef(theme);
+  const originalAppearance = useRef<{ world: string | undefined; tint: string } | null>(null);
+  const themeEdited = useRef(false);
+  const closed = useRef(false);
+  const [draft, setDraft] = useState<{
+    world: "Glass" | "Fluent";
+    backdrop: string;
+    tint: number;
+  } | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
-  const origRef = useRef({
-    theme,
-    world: "Glass" as "Glass" | "Fluent",
+  const { world, backdrop, tint } = draft ?? {
+    world: document.documentElement.dataset.world === "fluent" ? "Fluent" : "Glass",
     backdrop: "Acrylic",
-    tint: 50,
-  });
+    tint: Number(document.documentElement.style.getPropertyValue("--glass-tint") || 50),
+  };
 
   useEffect(() => {
-    void getConfig()
+    let active = true;
+    void getThemeDialogConfig()
       .then((cfg) => {
-        const w = cfg.Appearance?.World === "Fluent" ? "Fluent" : "Glass";
-        const b = cfg.Appearance?.Backdrop ?? "Acrylic";
-        const t = cfg.Appearance?.GlassTint ?? 50;
-        origRef.current = { theme, world: w, backdrop: b, tint: t };
-        setWorld(w);
-        setBackdrop(b);
-        setTint(t);
+        if (!active || closed.current) return;
+        setDraft({
+          world: cfg.Appearance?.World === "Fluent" ? "Fluent" : "Glass",
+          backdrop: cfg.Appearance?.Backdrop ?? "Acrylic",
+          tint: cfg.Appearance?.GlassTint ?? 50,
+        });
       })
-      .catch(() => {
-        /* 配置读不到时用默认值，不阻塞弹窗 */
+      .catch((err) => {
+        if (active && !closed.current) setMsg(friendlyInvokeError(err));
       });
-    // 只在挂载时读一次初始值。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    return () => { active = false; };
   }, []);
+
+  const onCancel = () => {
+    if (savingRef.current || closed.current) return;
+    closed.current = true;
+    if (themeEdited.current) setTheme(originalTheme.current, { persist: false });
+    if (originalAppearance.current) {
+      const root = document.documentElement;
+      const previous = originalAppearance.current;
+      if (previous.world === undefined) delete root.dataset.world;
+      else root.dataset.world = previous.world;
+      if (previous.tint) root.style.setProperty("--glass-tint", previous.tint);
+      else root.style.removeProperty("--glass-tint");
+    }
+    onClose();
+  };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -60,23 +79,21 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const onCancel = () => {
-    if (savingRef.current) return;
-    // T13：取消只恢复内存（本地主题 + 外观世界/浓度），不写配置——
-    // 原版 CancelThemeOverlay 同款；保存才由 onSave 写回。
-    setTheme(origRef.current.theme, { persist: false });
-    applyAppearance(origRef.current.world, origRef.current.tint);
-    onClose();
+  const previewAppearance = (next: NonNullable<typeof draft>) => {
+    if (!draft || savingRef.current || closed.current) return;
+    if (!originalAppearance.current) {
+      const root = document.documentElement;
+      originalAppearance.current = {
+        world: root.dataset.world,
+        tint: root.style.getPropertyValue("--glass-tint"),
+      };
+    }
+    setDraft(next);
+    applyAppearance(next.world, next.tint);
   };
 
-  // Glass：外观风格/浓度改动即实时预览（只改 <html> 属性与 --glass-tint，
-  // 不写配置；保存才落盘，取消恢复原值）。
-  useEffect(() => {
-    applyAppearance(world, tint);
-  }, [world, tint]);
-
   const onSave = async () => {
-    if (savingRef.current) return;
+    if (!draft || savingRef.current || closed.current) return;
     savingRef.current = true;
     setSaving(true);
     setMsg(null);
@@ -138,7 +155,11 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
                 type="button"
                 // T13：点卡只改草稿预览（persist: false），保存时才写配置——
                 // 原版 BtnThemeConfirm_Click 只在保存时写（已核对原版）。
-                onClick={() => setTheme(t.id as ThemeId, { persist: false })}
+                disabled={!draft || saving}
+                onClick={() => {
+                  themeEdited.current = true;
+                  setTheme(t.id as ThemeId, { persist: false });
+                }}
                 aria-pressed={active}
                 className="rounded-2xl p-2 text-left outline-none"
                 style={{
@@ -216,10 +237,8 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
         <div className="mt-2 grid grid-cols-2 gap-3">
           <button
             type="button"
-            onClick={() => {
-              setWorld("Glass");
-              setBackdrop("Acrylic");
-            }}
+            disabled={!draft || saving}
+            onClick={() => previewAppearance({ world: "Glass", backdrop: "Acrylic", tint })}
             aria-pressed={styleGlass}
             className="rounded-2xl p-3 text-left outline-none"
             style={{
@@ -254,10 +273,8 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
           </button>
           <button
             type="button"
-            onClick={() => {
-              setWorld("Fluent");
-              setBackdrop("Mica");
-            }}
+            disabled={!draft || saving}
+            onClick={() => previewAppearance({ world: "Fluent", backdrop: "Mica", tint })}
             aria-pressed={styleFluent}
             className="rounded-2xl p-3 text-left outline-none"
             style={{
@@ -322,7 +339,8 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
             max={100}
             value={tint}
             aria-label="液态玻璃透明度"
-            onChange={(e) => setTint(Number(e.target.value))}
+            disabled={!draft || saving}
+            onChange={(e) => previewAppearance({ world, backdrop, tint: Number(e.target.value) })}
             className="glass-tint-slider flex-1"
           />
           <span style={{ color: "var(--text-secondary)" }}>色调</span>
@@ -340,7 +358,7 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
         ) : null}
 
         <div className="mt-4 flex justify-center gap-2">
-          <AccentButton onClick={() => void onSave()} disabled={saving}>
+          <AccentButton onClick={() => void onSave()} disabled={!draft || saving}>
             {saving ? "保存中…" : "保存应用"}
           </AccentButton>
           <GhostButton onClick={onCancel}>取消</GhostButton>

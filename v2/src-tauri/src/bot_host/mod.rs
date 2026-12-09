@@ -2563,13 +2563,10 @@ impl BotHost {
         #[cfg(target_os = "windows")]
         {
             let cfg = self.load_config();
-            let mut s = self.sampling.lock().unwrap_or_else(|e| e.into_inner());
-            s.active = true;
-            s.interval_ms = cfg.frame_dump.interval_ms.max(2000) as i64;
-            s.last_saved = None;
+            let interval_ms = cfg.frame_dump.interval_ms.max(2000) as i64;
+            sampling::start_manual(&self.sampling, &self.data_dir, interval_ms)?;
             Ok(format!(
-                "手动采样已开始（每 {}ms 存一帧 → data/captures/<日期>/）",
-                s.interval_ms
+                "手动采样已开始（每 {interval_ms}ms 存一帧 → data/captures/<日期>/）"
             ))
         }
     }
@@ -2577,9 +2574,7 @@ impl BotHost {
     /// G25：停止手动采样，返回本次已存帧数。
     pub fn manual_sample_stop(&self) -> Result<String, String> {
         let mut s = self.sampling.lock().unwrap_or_else(|e| e.into_inner());
-        let n = s.saved_today;
-        s.active = false;
-        Ok(format!("手动采样已停止（今日已存 {n} 帧）"))
+        Ok(s.stop_manual())
     }
 
     // -- M4 网络 -----------------------------------------------------------

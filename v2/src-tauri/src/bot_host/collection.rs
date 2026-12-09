@@ -216,6 +216,11 @@ pub(super) fn session_config(mut cfg: AppConfig) -> AppConfig {
     cfg.notify.webhook_url.clear();
     cfg.notify.system_notifications = false;
     cfg.learning.collect_suspicious = false;
+    // Teaching can return its own action before the audited scenario's tick.
+    // A collection session must use neither replay nor physical-pad recording.
+    cfg.learning.teaching_enabled = false;
+    cfg.learning.teaching_mode = "Off".into();
+    cfg.learning.teaching_trace_name.clear();
     cfg.my_league.buy_exp_boost = false;
     cfg.my_league.buy_coach_boost = false;
     cfg.my_league.buy_condition_boost = false;
@@ -580,6 +585,25 @@ mod tests {
             .0,
             "partial"
         );
+    }
+
+    #[test]
+    fn collection_isolates_teaching_without_changing_saved_preferences() {
+        for mode in ["Record", "Replay"] {
+            let mut cfg = AppConfig::default();
+            cfg.learning.teaching_enabled = true;
+            cfg.learning.teaching_mode = mode.into();
+            cfg.learning.teaching_trace_name = "saved-demo".into();
+
+            let run = session_config(cfg.clone());
+
+            assert!(!run.learning.teaching_enabled);
+            assert_eq!(run.learning.teaching_mode, "Off");
+            assert!(run.learning.teaching_trace_name.is_empty());
+            assert!(cfg.learning.teaching_enabled);
+            assert_eq!(cfg.learning.teaching_mode, mode);
+            assert_eq!(cfg.learning.teaching_trace_name, "saved-demo");
+        }
     }
 
     #[test]

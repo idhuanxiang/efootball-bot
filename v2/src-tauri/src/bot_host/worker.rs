@@ -1678,22 +1678,22 @@ fn worker_loop_windows_tick(
         }
         let tick_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut sample = None;
-            let (action_desc, error_desc, outcome, stopped, counters, park_restore, dump, stop_note) = {
+            let (action_desc, error_desc, outcome, stopped, counters, park_restore, dump, stop_note, manual_ticket) = {
                 let mut guard = lock(engine);
                 let e = guard.as_mut()?;
                 apply_pending_controls(e, state);
                 // G-教学：每拍同步游戏窗口是否前台（录制门）。
                 e.set_teaching_foreground(is_game_foreground(tick.hwnd));
-                let manual_due = tick.collection.is_none() && {
+                let manual_ticket = tick.collection.is_none().then(|| {
                     let mut sampling = tick.sampling.lock().unwrap_or_else(|e| e.into_inner());
                     sampling.interval_ms = e.config().frame_dump.interval_ms as i64;
-                    sampling.manual_due(
+                    sampling.manual_ticket(
                         Instant::now(),
                         e.config().learning.max_frames_per_day.max(1) as u32,
                     )
-                };
+                }).flatten();
                 let flow_due = tick.collection.as_ref().is_some_and(|run| run.wants_sample(Instant::now()));
-                let collect = (manual_due || flow_due).then_some(|paired| sample = Some(paired));
+                let collect = (manual_ticket.is_some() || flow_due).then_some(|paired| sample = Some(paired));
                 let (action_desc, error_desc) = match e.run_step_with_sample(
                     &mut tick.capturer, vision, pad, collect,
                 ) {
@@ -1732,6 +1732,7 @@ fn worker_loop_windows_tick(
                     park_restore,
                     dump,
                     stop_note,
+                    manual_ticket,
                 )
             };
             let had_error = error_desc.is_some();
@@ -1851,16 +1852,8 @@ fn worker_loop_windows_tick(
             if let Some(paired) = sample {
                 if let Some(run) = tick.collection.as_ref() {
                     run.sample(paired, Instant::now());
-                } else {
-                let active = tick.sampling.lock().unwrap_or_else(|e| e.into_inner()).active;
-                if active && sampling::save_training_frame(
-                    &tick.data_dir, "manual", "手动采样", paired,
-                ).is_some() {
-                    tick.sampling
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .note_saved(Instant::now());
-                }
+                } else if let Some(ticket) = manual_ticket {
+                    sampling::enqueue_manual(&tick.sampling, ticket, paired);
                 }
             }
             Some((stopped, had_error, outcome.restart_requested))

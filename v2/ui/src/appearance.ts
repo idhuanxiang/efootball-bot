@@ -25,12 +25,22 @@ export function applyAppearance(world: AppearanceWorld | string, tint: number) {
   );
 }
 
+let startupAppearance: Promise<void> | undefined;
+
 /** 启动时从配置读外观并应用（读不到时保持当前外观，不挡启动）。 */
-export async function applyAppearanceFromConfig(): Promise<void> {
-  try {
-    const cfg = await getConfig();
-    applyAppearance(cfg.Appearance?.World ?? "Glass", cfg.Appearance?.GlassTint ?? 50);
-  } catch {
-    /* 配置读不到时保持当前外观，不挡启动 */
-  }
+export function applyAppearanceFromConfig(): Promise<void> {
+  startupAppearance ??= getConfig()
+    .then((cfg) => {
+      applyAppearance(cfg.Appearance?.World ?? "Glass", cfg.Appearance?.GlassTint ?? 50);
+    })
+    .catch(() => {
+      /* 配置读不到时保持当前外观，不挡启动 */
+    });
+  return startupAppearance;
+}
+
+/** 不让启动配置在弹窗开始预览后覆盖外观。 */
+export async function getThemeDialogConfig() {
+  await startupAppearance;
+  return getConfig();
 }

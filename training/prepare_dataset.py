@@ -13,8 +13,8 @@
      类别 id 错位会让整套界面判定失效。
   3. 标签校验：每行 5 列 class cx cy w h，class 在 0..nc-1，坐标 0..1。
      空文件合法（代表这一帧 6 类目标一个都没有）。
-  4. 划分：新增帧按文件名稳定排序，每 10 张取 1 张进 val，其余进 train；
-     已有 train/val 划分不动。
+  4. 划分：新增困难负样本全部走 train（同一来源不拆成相邻帧放进 val）。
+     已存训练样本和回归截图保持原样，由划分清单筛选有效验证集。
   5. 不修改、不删除原始图片（negatives/ 与 TestData/ 都是只读来源）。
 """
 
@@ -30,6 +30,8 @@ import zipfile
 from collections import Counter
 from pathlib import Path
 
+from dataset_split import manifest_json, split_manifest
+
 ROOT = Path(__file__).resolve().parent.parent
 TRAINING = ROOT / "training"
 DATASET = TRAINING / "dataset"
@@ -38,7 +40,6 @@ CLASSES_FILE = ROOT / "src" / "EfootballBot" / "models" / "yolo" / "classes.txt"
 LABEL_FILE = TRAINING / "label.txt"
 DATA_YAML = TRAINING / "dataset" / "data.yaml"
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
-VAL_EVERY = 10  # 每 10 张新增帧取 1 张进 val
 
 
 def fail(msg: str) -> None:
@@ -139,15 +140,11 @@ def main() -> None:
     if not images:
         fail(f"{img_dir} 里没有图片")
 
-    # 保证增量包再小也有 1 张进 val（否则 val 集看不到新类型，调阈值时容易被误导）
-    val_indexes = {i for i in range(len(images)) if i % VAL_EVERY == VAL_EVERY - 1}
-    val_indexes.add(len(images) - 1)
-
     hashes = existing_image_hashes()
     planned: list[tuple[Path, Path, str, list[int]]] = []
     skipped_dup: list[str] = []
     skipped_exists: list[str] = []
-    for i, img in enumerate(images):
+    for img in images:
         label = lbl_dir / f"{img.stem}.txt"
         if not label.is_file():
             fail(f"图片缺少同名标签：{img.name} -> {label.name}")
@@ -160,8 +157,7 @@ def main() -> None:
         if already:
             skipped_exists.append(img.name)
             continue
-        subset = "val" if i in val_indexes else "train"
-        planned.append((img, label, subset, ids))
+        planned.append((img, label, "train", ids))
         hashes.add(digest)
 
     print(f"[OK] 标签校验通过：{len(images)} 帧；待并入 {len(planned)}，"
@@ -181,6 +177,12 @@ def main() -> None:
     print("[OK] 合并后各类别框数：" + ", ".join(f"{classes[i]}={dist[i]}" for i in range(nc)))
     if dist[classes.index("main_menu")] == 0:
         fail("main_menu 正样本为 0：只补负样本会把这一类训废")
+
+    try:
+        split = split_manifest(DATASET, pending=tuple((img, label, subset)
+                                                     for img, label, subset, _ids in planned))
+    except (OSError, ValueError) as ex:
+        fail(str(ex))
 
     if args.dry_run:
         print("[DRY-RUN] 未写入任何文件")
@@ -205,20 +207,15 @@ def main() -> None:
             fail(f"{subset} 有 {len(missing)} 张图缺标签：" + ", ".join(sorted(missing)[:8]))
 
     if args.pack:
-        # 与 dedupe_pack.ps1 的 Ultralytics HUB 上传格式一致：zip 根目录直接是
-        # data.yaml / images/{train,val} / labels/{train,val}，不套一层 dataset/ 前缀。
-        # ★严格白名单：只放 data.yaml + 图片 + .txt 标签。Ultralytics 训练会在
-        # labels/ 下生成 .cache（pickle 里含 189 条本机绝对路径和用户名），
-        # 还有 .keep 占位文件，这些绝不能随 zip 上传到云端/HUB。
+        # 只打包通过隔离检查的图片和标签；原始帧留在仓库内供回归用。
         out = TRAINING / "dataset.zip"
         with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
             z.write(DATA_YAML, "data.yaml")
+            z.writestr("split_manifest.json", manifest_json(split))
             for subset in ("train", "val"):
-                for p in sorted((DATASET / "images" / subset).iterdir()):
-                    if p.is_file() and p.suffix.lower() in IMAGE_EXTS:
-                        z.write(p, f"images/{subset}/{p.name}")
-                for p in sorted((DATASET / "labels" / subset).glob("*.txt")):
-                    z.write(p, f"labels/{subset}/{p.name}")
+                for row in split[subset]:
+                    for key in ("image", "label"):
+                        z.write(DATASET / row[key], row[key])
         with zipfile.ZipFile(out) as z:
             names = z.namelist()
             assert "data.yaml" in names, "zip 缺 data.yaml"
