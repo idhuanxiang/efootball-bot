@@ -357,7 +357,7 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
           </InlineNotice>
         ) : null}
 
-        <div className="mt-4 flex justify-center gap-2">
+        <div className="mx-auto mt-4 grid w-full max-w-[12.5rem] grid-cols-2 gap-2">
           <AccentButton onClick={() => void onSave()} disabled={!draft || saving}>
             {saving ? "保存中…" : "保存应用"}
           </AccentButton>
