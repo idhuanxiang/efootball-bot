@@ -367,11 +367,47 @@ enum WorkerPad<'m> {
     Vigem(VigemPad),
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn sample_proxy_reply(
+    read: impl FnOnce() -> v2_input::pad::ProxyReply,
+    clock: impl FnOnce() -> u64,
+) -> (v2_input::pad::ProxyReply, u64) {
+    // A game poll may update the heartbeat during the read. Compare it
+    // against a clock sample taken after that read, never against an older one.
+    let reply = read();
+    (reply, clock())
+}
+
+#[cfg(test)]
+mod proxy_heartbeat_sampling_tests {
+    use super::sample_proxy_reply;
+    use std::cell::Cell;
+    use v2_input::pad::ProxyReply;
+
+    #[test]
+    fn concurrent_heartbeat_is_not_compared_to_an_older_clock() {
+        let time = Cell::new(100);
+        let (reply, checked_at) = sample_proxy_reply(
+            || {
+                time.set(101);
+                ProxyReply { seen_at_ms: Some(101), pid: 21528, calls: 103 }
+            },
+            || time.get(),
+        );
+        assert_eq!(reply.age_ms(checked_at), Some(0));
+        assert!(reply.fresh(checked_at, 5_000));
+        assert!(reply.observed_after(100, checked_at));
+        assert!(!reply.fresh(checked_at + 5_001, 5_000));
+        assert!(!reply.fresh(100, 5_000));
+        assert!(!ProxyReply::default().fresh(checked_at, 5_000));
+    }
+}
+
 #[cfg(target_os = "windows")]
 impl WorkerPad<'_> {
-    fn proxy_reply(&self) -> Option<v2_input::pad::ProxyReply> {
+    fn timed_proxy_reply(&self) -> Option<(v2_input::pad::ProxyReply, u64)> {
         match self {
-            Self::Proxy(w) => Some(w.proxy_reply()),
+            Self::Proxy(w) => Some(sample_proxy_reply(|| w.proxy_reply(), v2_input::shm::tick_ms)),
             Self::Vigem(_) => None,
         }
     }
@@ -1392,8 +1428,8 @@ fn handle_pad_rebuild(
     if let Some(next) = tick.proxy_seen_next_check {
         if now >= next {
             tick.proxy_seen_next_check = Some(now + PROXY_SEEN_CHECK_DELAY);
-            let now_ms = v2_input::shm::tick_ms();
-            let reply = pad.proxy_reply().unwrap_or_default();
+            let (reply, now_ms) = pad.timed_proxy_reply()
+                .unwrap_or_else(|| (v2_input::pad::ProxyReply::default(), v2_input::shm::tick_ms()));
             let fresh = reply.fresh(now_ms, PROXY_SEEN_FRESH_MS);
             let pending = tick.proxy_rebuild_pending_verdict.take();
             // Normal heartbeat polls need no process enumeration. A failed or
@@ -1599,8 +1635,9 @@ fn worker_loop_windows_tick(
                     // G32：首次检查后每 30s 复查一次 `proxy_seen`（周期性信号：
                     // 游戏中途关闭 / 代理 DLL 掉线时，陈旧即一次失败事件）。
                     tick.proxy_seen_next_check = Some(Instant::now() + PROXY_SEEN_CHECK_DELAY);
-                    let now_ms = v2_input::shm::tick_ms();
-                    if let (Some(pid), Some(reply)) = (game_pid_from_window(), pad.proxy_reply()) {
+                    if let (Some(pid), Some((reply, now_ms))) =
+                        (game_pid_from_window(), pad.timed_proxy_reply())
+                    {
                         if !reply.fresh(now_ms, PROXY_SEEN_FRESH_MS) {
                             let (loaded, _) = probe_proxy_module(pid);
                             let detail = proxy_diagnostic(reply, now_ms, Some(pid), loaded);
