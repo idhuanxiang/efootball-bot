@@ -1545,6 +1545,16 @@ impl Scenario for MyLeagueScenario {
         if cn_words == 0 && super::needs_nonblank_frame(screen, obs) {
             return BotAction::Wait(600);
         }
+        // C# treats the verified key-match modal as its own page. Do not
+        // let background mode words or old navigation keys cancel it.
+        if screen == MenuScreen::KeyMatchDialog {
+            self.guide.reset();
+            self.seq.clear();
+            self.seq_screen = Some(screen);
+            self.next_match_is_key = true;
+            self.go_match_attempts = 0;
+            return BotAction::Nothing;
+        }
         // G06：赛后活动任务页优先拦截（与 C# `RunOnce` 开头同位置）。
         if let Some(a) = self
             .pm

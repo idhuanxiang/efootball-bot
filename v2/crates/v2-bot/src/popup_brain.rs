@@ -50,6 +50,9 @@ pub const CONFIRM_ESCAPE_STREAK: u32 = 30;
 /// 多按钮取消类弹窗每轮的等待时长（C# HasConfirm 分支常速 2000ms）。
 pub const MULTI_BUTTON_WAIT_MS: u64 = 2000;
 
+/// Short observation wait for a known dialog whose target is not yet verified.
+pub(crate) const VERIFIED_POPUP_RECHECK_MS: u64 = 220;
+
 /// 多按钮取消类弹窗连等这么多轮仍无进展，先试一次上移+A
 ///（C# 旧规则：取消类字眼一律先上移再 A；无像素帧认不出焦点，
 /// 3 轮 Wait 后试一次是折中——盲按 A 之前先挪格，A 落在取消上的概率更低）。
@@ -218,8 +221,6 @@ pub struct PopupBrain {
 enum Pending {
     /// 替换弹窗（按钮常漏读「覆盖」）：按标题是否仍在核对。
     Replace,
-    /// 掉线重连弹窗：按重连标题 + 「重试」是否仍在核对。
-    Reconnect,
     /// 仅文字路径的既有上移兜底，按弹窗签名核对。
     TextOnlyMultiUp,
 }
@@ -239,9 +240,7 @@ impl PopupBrain {
 
     /// A recognized non-dialog screen ends an ordinary popup sequence.
     pub(crate) fn clear_regular_dialog(&mut self) {
-        if self.pending != Some(Pending::Reconnect) {
-            self.pending = None;
-        }
+        self.pending = None;
         self.reset_multi();
     }
 
@@ -268,11 +267,13 @@ impl PopupBrain {
             if w.h < MIN_BUTTON_H {
                 continue;
             }
-            let c = core(&w.text);
+            let mut c = core(&w.text);
+            if c == "0k" { c = "ok".into(); }
             if c.is_empty() || c.chars().count() > MAX_BUTTON_CHARS {
                 continue;
             }
-            let is_confirm = CONFIRM_WORDS.contains(&c.as_str());
+            let is_confirm = CONFIRM_WORDS.contains(&c.as_str())
+                || (c == "重试" && find_title_word(obs).is_some() && in_dialog_band(w));
             let is_cancel = CANCEL_WORDS.contains(&c.as_str());
             if !is_confirm && !is_cancel {
                 continue;
@@ -537,9 +538,6 @@ impl PopupBrain {
                 Pending::Replace if Self::is_replace_dialog(obs) => {
                     return BotAction::Confirm;
                 }
-                Pending::Reconnect if Self::is_reconnect_dialog(obs) => {
-                    self.pending = Some(Pending::Reconnect);
-                }
                 Pending::TextOnlyMultiUp
                     if !has_pixels && sig == self.multi_sig && !self.multi_sig.is_empty() =>
                 {
@@ -639,54 +637,69 @@ impl PopupBrain {
         BotAction::Wait(MULTI_BUTTON_WAIT_MS)
     }
 
-    /// 掉线重连弹窗这一轮按什么（引擎在 [`ReconnectWatch`] 判定 `Act` 后调用）。
-    /// 焦点已在「重试」无法用像素确认：默认焦点在「取消」上，按按钮上下关系
-    /// 挪一格再 A；「重试」读不到也先下移一格再 A（绝不在未知焦点上直接 A）。
-    pub fn decide_reconnect(&mut self, obs: &Observation) -> BotAction {
-        self.decide_watched_reconnect(obs, false)
-    }
-
-    pub(crate) fn clear_pending_reconnect(&mut self) {
-        if self.pending == Some(Pending::Reconnect) {
-            self.pending = None;
-        }
-    }
-
-    pub(crate) fn decide_watched_reconnect(
-        &mut self,
-        obs: &Observation,
-        structural: bool,
+    /// Key-match and reconnect dialogs must prove both button roles and the
+    /// current highlight. A movement never queues a confirmation.
+    fn decide_verified_pair(
+        obs: &Observation, confirm: &str, cancel: &str, after_confirm_ms: u64,
     ) -> BotAction {
-        // 上一轮刚挪过格：弹窗仍在 → 按 A。
-        if self.pending == Some(Pending::Reconnect) {
-            if structural || Self::is_reconnect_dialog(obs) {
-                self.pending = None;
-                return BotAction::Confirm;
-            }
-            self.pending = None;
+        let wait = BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
+        if obs.evidence_stale || obs.mostly_black || obs.probes.unlabelled_popup_button {
+            return wait;
         }
-        // C# `PopupBrain.cs:412-425`：有像素时若「重试」已青蓝高亮，直接按 A 不再挪格。
-        if obs
-            .popup_buttons
-            .iter()
-            .any(|b| b.label == "重试" && b.accent >= FOCUSED_ACCENT_SHARE)
+        let mut relevant = obs.popup_buttons.iter().filter(|b| b.label == confirm || b.label == cancel);
+        let (Some(a), Some(b), None) = (relevant.next(), relevant.next(), relevant.next()) else {
+            return wait;
+        };
+        let (target, other) = if a.label == confirm && b.label == cancel { (a, b) }
+            else if b.label == confirm && a.label == cancel { (b, a) }
+            else { return wait };
+        if target.luma < 0 || other.luma < 0 {
+            return wait;
+        }
+        let pair = [target.clone(), other.clone()];
+        let focused = Self::accent_focused_button(&pair).or_else(|| {
+            // For dark dialogs only. A white non-focused button can be
+            // brighter than a blue button on a light dialog.
+            (target.accent < OTHER_ACCENT_SHARE_MAX && other.accent < OTHER_ACCENT_SHARE_MAX
+                && target.luma.min(other.luma) < FOCUSED_BUTTON_LUMA)
+                .then(|| Self::focused_button(&pair)).flatten()
+        });
+        let Some(focused) = focused else { return wait };
+        if focused.label == confirm {
+            return BotAction::Confirm.with_wait(after_confirm_ms);
+        }
+        let dx = target.center_x - other.center_x;
+        let dy = target.center_y - other.center_y;
+        if dx.abs().max(dy.abs()) < 0.02_f32.max(target.h).max(other.h) {
+            return wait;
+        }
+        let direction = if dx.abs() > dy.abs() {
+            if dx > 0.0 { BotAction::DpadRight } else { BotAction::DpadLeft }
+        } else if dy > 0.0 { BotAction::DpadDown } else { BotAction::DpadUp };
+        direction.with_wait(250)
+    }
+
+    pub(crate) fn decide_key_match_dialog(obs: &Observation) -> BotAction {
+        // The one-button advance notice is a distinct, verified layout.
+        // Never treat the fixed-difficulty dialog as single-button when OCR
+        // drops its Cancel label.
+        if !obs.evidence_stale && !obs.mostly_black && !obs.probes.unlabelled_popup_button
+            && crate::match_brain::has_key_match_announcement_title(obs)
+            && matches!(obs.popup_buttons.as_slice(), [ok] if ok.label == "ok"
+                && ok.luma >= FOCUSED_BUTTON_LUMA && ok.accent >= FOCUSED_ACCENT_SHARE)
         {
-            return BotAction::Confirm;
+            return BotAction::Confirm.with_wait(2500);
         }
-        let retry = find_retry_word(obs);
-        let cancel = find_cancel_word(obs);
-        self.pending = Some(Pending::Reconnect);
-        match (retry, cancel) {
-            (None, _) => BotAction::DpadDown,
-            (Some((_, ry)), Some((_, cy))) => {
-                if ry > cy {
-                    BotAction::DpadDown
-                } else {
-                    BotAction::DpadUp
-                }
-            }
-            (Some(_), None) => BotAction::DpadDown,
+        Self::decide_verified_pair(obs, "ok", "取消", 2500)
+    }
+
+    pub fn decide_reconnect(&mut self, obs: &Observation) -> BotAction {
+        // Geometry alone cannot authorize a retry or movement. The exact
+        // reconnect buttons must both be readable on the current frame.
+        if !Self::is_reconnect_dialog(obs) {
+            return BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
         }
+        Self::decide_verified_pair(obs, "重试", "取消", 1200)
     }
 
     fn reset_multi(&mut self) {
@@ -728,11 +741,6 @@ fn find_title_word(obs: &Observation) -> Option<(crate::Word, f32)> {
 /// 「重试」整词（词尾 OCR 数字残留忽略）：只认整词，长短语里的「重试」不算按钮。
 fn find_retry_word(obs: &Observation) -> Option<(crate::Word, f32)> {
     find_dialog_word(obs, "重试")
-}
-
-/// 「取消」整词（判方向用；读不到不影响决策方向）。
-fn find_cancel_word(obs: &Observation) -> Option<(crate::Word, f32)> {
-    find_dialog_word(obs, "取消")
 }
 
 fn find_dialog_word(obs: &Observation, want: &str) -> Option<(crate::Word, f32)> {

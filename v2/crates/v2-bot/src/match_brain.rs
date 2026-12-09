@@ -454,7 +454,7 @@ impl MatchBrain {
             return PageKind::DifficultyPage;
         }
         // 关键比赛弹窗：必须先于 MatchHub 兜底。
-        if (contains(obs, "关键比赛") || contains(obs, "重要比赛")) && has_ok_button(obs) {
+        if is_key_match_dialog(obs) {
             return PageKind::KeyMatchDialog;
         }
         // 我的联赛·首发站位页：先于 btn_confirm / LeaguePage 兜底。
@@ -841,6 +841,12 @@ impl MatchBrain {
             return BotAction::Nothing;
         }
 
+        if page == PageKind::KeyMatchDialog {
+            self.queue.clear();
+            self.queue_ctx = None;
+            return crate::popup_brain::PopupBrain::decide_key_match_dialog(obs);
+        }
+
         // 排队中的多步动作先打完；页面变了就丢弃队列。
         if let Some(ctx) = self.queue_ctx {
             if ctx == page {
@@ -929,13 +935,7 @@ impl MatchBrain {
             PageKind::FullTime => {
                 BotAction::Confirm.with_wait(if streak >= STUCK_STREAK { 5000 } else { 2000 })
             }
-            PageKind::KeyMatchDialog => self.start_sequence(
-                PageKind::KeyMatchDialog,
-                &[
-                    BotAction::DpadUp.with_wait(250),
-                    BotAction::Confirm.with_wait(if streak >= STUCK_STREAK { 5000 } else { 2500 }),
-                ],
-            ),
+            PageKind::KeyMatchDialog => unreachable!("handled before generic decisions"),
             PageKind::MatchStartPage => {
                 BotAction::Confirm.with_wait(if streak >= STUCK_STREAK { 5000 } else { 3000 })
             }
@@ -1959,6 +1959,27 @@ pub fn is_in_match_advance(obs: &Observation) -> bool {
         return true;
     }
     obs.words.iter().any(|w| norm_is_ok(&w.text))
+}
+
+/// Recognize the exact modal title even during a missing button label.
+pub(crate) fn is_key_match_dialog(obs: &Observation) -> bool {
+    let mentions_key = obs.contains_joined("关键比赛");
+    ((mentions_key || obs.contains_joined("重要比赛")) && has_ok_button(obs))
+        || (mentions_key && (has_centered_key_match_title(obs, "即将进行的是关键比赛")
+            || has_key_match_announcement_title(obs)))
+}
+
+pub(crate) fn has_key_match_announcement_title(obs: &Observation) -> bool {
+    has_centered_key_match_title(obs, "下一场是关键比赛")
+}
+
+fn has_centered_key_match_title(obs: &Observation, title: &str) -> bool {
+    obs.words.iter().chain(&obs.merged_words()).any(|word| {
+        let cx = word.x + word.w / 2.0;
+        let cy = word.y + word.h / 2.0;
+        (0.33..=0.67).contains(&cx) && (0.25..=0.66).contains(&cy)
+            && crate::ocr_norm::normalize_text(&word.text) == title
+    })
 }
 
 /// OK 按钮词证据：拼接文含 OK，或某词做 O/0 归一后恰为 OK。

@@ -648,14 +648,8 @@ fn decide_key_match_and_purchase_dialogs_move_up_first() {
     let mut brain = MatchBrain::new();
     let key = obs(vec![w("关键比赛", 0.50, 0.30), w("OK", 0.50, 0.70)]);
     assert_eq!(brain.classify(&key), PageKind::KeyMatchDialog);
-    assert_eq!(
-        brain.decide(&key),
-        BotAction::WaitAfter(Box::new(BotAction::DpadUp), 250)
-    );
-    assert_eq!(
-        brain.decide(&key),
-        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2500)
-    );
+    assert_eq!(brain.decide(&key), BotAction::Wait(220));
+    assert_eq!(brain.decide(&key), BotAction::Wait(220));
 
     let mut brain2 = MatchBrain::new();
     let buy = obs(vec![w("使用物品", 0.50, 0.30), w("取消", 0.50, 0.70)]);

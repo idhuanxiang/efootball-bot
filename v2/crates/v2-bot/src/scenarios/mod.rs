@@ -357,8 +357,7 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
         return MenuScreen::DifficultyPage;
     }
     // 关键比赛弹窗：含「关键比赛」/「重要比赛」+ OK。
-    if (obs.contains_joined("关键比赛") || obs.contains_joined("重要比赛")) && has_ok_button(obs)
-    {
+    if crate::match_brain::is_key_match_dialog(obs) {
         return MenuScreen::KeyMatchDialog;
     }
     // 首发站位页：侧栏 + 右侧「整体实力」，无「前往比赛」。

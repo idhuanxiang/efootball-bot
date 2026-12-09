@@ -69,7 +69,7 @@ use crate::human_pacer::HumanPacer;
 use crate::match_brain::{MatchBrain, PageKind};
 use crate::own_window_guard::looks_like_own_gui;
 use crate::pad_rebuild::{PadRebuildAction, PadRebuildTracker};
-use crate::popup_brain::{PopupBrain, ReconnectVerdict, ReconnectWatch, MULTI_BUTTON_WAIT_MS};
+use crate::popup_brain::{PopupBrain, ReconnectVerdict, ReconnectWatch, MULTI_BUTTON_WAIT_MS, VERIFIED_POPUP_RECHECK_MS};
 use crate::probes::{compute_screen_probes, inspect_hub_focus, probe_match_wake, MatchWakeCue};
 use crate::scheduler::SessionScheduler;
 use crate::step_metrics::{MeasuredPad, StepMetrics};
@@ -1851,17 +1851,16 @@ impl BotEngine {
             ReconnectVerdict::Act | ReconnectVerdict::Pending
                 if !text_evidence && (obs.probes.unlabelled_popup_button || self.ambiguous_popup_retry.is_some()) =>
             {
-                // Geometry alone must not reinterpret a guarded popup as the
-                // structural reconnect path and queue an unverified A.
+                // Geometry alone must not steal a guarded popup from its
+                // normal verification and timeout path.
                 self.reconnect_watch.reset();
-                self.popup.clear_pending_reconnect();
             }
             ReconnectVerdict::Act => {
                 self.ambiguous_popup_retry = None;
-                return self.popup.decide_watched_reconnect(obs, !text_evidence);
+                return self.popup.decide_reconnect(obs);
             }
             ReconnectVerdict::Pending => return BotAction::Wait(RECONNECT_PENDING_WAIT_MS),
-            ReconnectVerdict::None => self.popup.clear_pending_reconnect(),
+            ReconnectVerdict::None => {},
         }
 
         // 多按钮回放框不能交给场景的排队操作或普通快跳；只认本帧
@@ -3136,6 +3135,11 @@ impl BotEngine {
             Some(Self::enrich_fragment_ocr(base, frame, words))
         };
         let action = self.tick_with_fragment_reread(&obs, fresh_ocr, &mut reread);
+        if action == BotAction::Wait(VERIFIED_POPUP_RECHECK_MS) {
+            // New pixels can trigger an early OCR read without changing the
+            // normal sampling interval or polling an unchanged frame faster.
+            self.pending_ui_refresh = true;
+        }
         let decision_cost = t_tick.elapsed();
         let tick_ms = decision_cost.as_millis();
         if !self.paused || self.last_page != previous {
@@ -3458,14 +3462,14 @@ mod tests {
     }
 
     #[test]
-    fn textless_reconnect_confirms_after_moving_focus() {
+    fn textless_reconnect_never_guesses_a_button() {
         let mut engine = test_engine();
         let mut obs = empty_obs();
         obs.probes.has_pixels = true;
         obs.probes.dialog_panel_on_black = true;
         assert_eq!(engine.tick(&obs), BotAction::Wait(RECONNECT_PENDING_WAIT_MS));
-        assert_eq!(engine.tick(&obs), BotAction::DpadDown);
-        assert_eq!(engine.tick(&obs), BotAction::Confirm);
+        assert_eq!(engine.tick(&obs), BotAction::Wait(VERIFIED_POPUP_RECHECK_MS));
+        assert_eq!(engine.tick(&obs), BotAction::Wait(VERIFIED_POPUP_RECHECK_MS));
     }
 
     #[test]

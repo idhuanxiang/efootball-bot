@@ -334,14 +334,32 @@ fn reconnect_watch_text_evidence_acts_immediately() {
     assert_eq!(verdict, ReconnectVerdict::None);
 }
 
+fn with_popup_focus(mut obs: Observation, active: &str) -> Observation {
+    obs.popup_buttons = PopupBrain::find_buttons(&obs);
+    assert_eq!(obs.popup_buttons.len(), 2);
+    for button in &mut obs.popup_buttons {
+        let focused = button.label == active;
+        button.luma = if focused { 145 } else { 240 };
+        button.accent = if focused { 0.9 } else { 0.0 };
+    }
+    obs
+}
+
 #[test]
-fn reconnect_dialog_moves_down_to_retry_then_confirms() {
-    // 默认焦点在上方「取消」，「重试」在下方 → 下 ×1 再 A。
+fn reconnect_only_confirms_when_retry_focus_is_verified() {
     let mut brain = PopupBrain::new();
-    let o = reconnect_obs();
-    assert!(PopupBrain::is_reconnect_dialog(&o));
-    assert_eq!(brain.decide_reconnect(&o), BotAction::DpadDown);
-    assert_eq!(brain.decide_reconnect(&o), BotAction::Confirm);
+    let unverified = reconnect_obs();
+    let cancelled = with_popup_focus(reconnect_obs(), "取消");
+    let retry = with_popup_focus(reconnect_obs(), "重试");
+    assert!(PopupBrain::is_reconnect_dialog(&unverified));
+    assert_eq!(brain.decide_reconnect(&unverified), BotAction::Wait(220));
+    for _ in 0..3 {
+        assert_eq!(brain.decide_reconnect(&cancelled), BotAction::DpadDown.with_wait(250));
+    }
+    let mut stale = retry.clone();
+    stale.evidence_stale = true;
+    assert_eq!(brain.decide_reconnect(&stale), BotAction::Wait(220));
+    assert!(brain.decide_reconnect(&retry).is_confirm());
 }
 
 // ---- 引擎派发顺序 ----
@@ -406,16 +424,20 @@ fn dispatch_reconnect_beats_everything() {
     // 掉线重连弹窗优先于弹窗/场景：第一轮下移，第二轮 A。
     let mut e = engine();
     e.register(Box::new(StubScenario::new("stub", BotAction::Confirm)));
-    assert_eq!(e.tick(&reconnect_obs()), BotAction::DpadDown);
-    assert_eq!(e.tick(&reconnect_obs()), BotAction::Confirm);
+    assert_eq!(e.tick(&reconnect_obs()), BotAction::Wait(220));
+    assert_eq!(e.tick(&with_popup_focus(reconnect_obs(), "取消")), BotAction::DpadDown.with_wait(250));
+    assert!(e.tick(&with_popup_focus(reconnect_obs(), "重试")).is_confirm());
 }
 
-/// 关键比赛弹窗：标题 + OK 按钮（B6：PopupBrain 的单枚 OK 直接 Confirm
-/// 会抢掉 MatchBrain 的 Up+Confirm，引擎应排除弹窗前置拦截）。
+/// Key match modal with foreground controls and misleading background words.
 fn key_match_dialog_obs() -> Observation {
     obs(vec![
-        body_word("关键比赛", 0.50, 0.40),
-        word("OK", 0.50, 0.79),
+        body_word("即将进行的是关键比赛", 0.50, 0.40),
+        body_word("当前实力评分", 0.75, 0.25),
+        body_word("前往比赛", 0.14, 0.22),
+        body_word("比赛记录", 0.38, 0.22),
+        word("0K", 0.50, 0.60),
+        word("取消", 0.50, 0.70),
     ])
 }
 
@@ -457,15 +479,22 @@ impl Scenario for PauseBackStub {
 }
 
 #[test]
-fn dispatch_key_match_dialog_goes_to_match_brain_not_popup() {
-    // B6：关键比赛弹窗不再被 PopupBrain 直接 Confirm——MatchBrain 的 Up+A
-    // 是唯一关法，引擎首拍应回 DpadUp。
+fn key_match_never_lets_league_background_cancel_the_modal() {
     let mut e = engine();
-    e.register(Box::new(StubScenario::new("stub", BotAction::Nothing)));
-    assert_eq!(
-        e.tick(&key_match_dialog_obs()),
-        BotAction::WaitAfter(Box::new(BotAction::DpadUp), 250)
-    );
+    e.register(Box::new(MyLeagueScenario::new()));
+    let cancel = with_popup_focus(key_match_dialog_obs(), "取消");
+    let confirm = with_popup_focus(key_match_dialog_obs(), "ok");
+    for _ in 0..3 {
+        assert_eq!(e.tick(&cancel), BotAction::DpadUp.with_wait(250));
+    }
+    let mut missing_ok = key_match_dialog_obs();
+    missing_ok.words.retain(|w| w.text != "0K");
+    assert_eq!(e.tick(&missing_ok), BotAction::Wait(220));
+    let mut unknown_focus = confirm.clone();
+    for b in &mut unknown_focus.popup_buttons { b.accent = 0.0; b.luma = 235; }
+    // Bright white alone is not proof on this light panel.
+    assert_eq!(e.tick(&unknown_focus), BotAction::Wait(220));
+    assert_eq!(e.tick(&confirm), BotAction::Confirm.with_wait(2500));
 }
 
 #[test]
@@ -876,4 +905,35 @@ fn offline_real_frame_smoke() {
     // 同一帧立即再 observe：OCR 间隔内复用上次结果，不应重复推理报错。
     let obs2 = e.observe(&frame, &mut vision).expect("observe again");
     assert_eq!(obs2.words.len(), obs.words.len());
+}
+
+#[test]
+fn real_popup_frames_use_current_focus_for_both_ocr_tiers() {
+    use std::path::Path;
+    use v2_core::config::OcrModelTier;
+    use v2_vision::{Ep, VisionOptions};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let mut vision = Vision::from_models_dir(
+            &root.join("src/EfootballBot/models"),
+            Ep::Cpu,
+            VisionOptions { tier, ..Default::default() },
+        ).unwrap();
+        for (file, expected) in [
+            ("keymatch_dialog.png", BotAction::DpadUp.with_wait(250)),
+            ("keymatch_p2.png", BotAction::Confirm.with_wait(2500)),
+            ("keymatch_p3.png", BotAction::DpadUp.with_wait(250)),
+            ("cnmatch/cn_reconnect_popup_20261120.png", BotAction::DpadDown.with_wait(250)),
+        ] {
+            let (bgra, w, h) = load_image_bgra(
+                &root.join("tests/EfootballBot.Tests/TestData").join(file),
+            ).expect(file);
+            let frame = Frame { bgra, w, h, stride: w * 4, dbg: String::new() };
+            let mut e = engine();
+            e.register(Box::new(MyLeagueScenario::new()));
+            let obs = e.observe(&frame, &mut vision).expect(file);
+            assert_eq!(e.tick(&obs), expected, "{tier:?} {file}: {:?}", obs.popup_buttons);
+        }
+    }
 }
