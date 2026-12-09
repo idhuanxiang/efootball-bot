@@ -71,7 +71,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --manifest-path v2/Cargo.toml -p v2-bot --test match_brain --test popup_engine --test scenario_integration --test side_channels -- --skip load_vision_with_corrupt_model_reports_vision_missing
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --manifest-path v2/Cargo.toml -p v2-bot --test scenarios -- --skip real_frame_
+          cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --test scenarios -- --test-threads=2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --manifest-path v2/Cargo.toml -p efootball-bot --bin efootball-bot -- --skip cleanup_expired_only_deletes_old_files --skip cleanup_removes_old_and_excess_files
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -116,9 +116,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $installers = @(Get-ChildItem -Path 'target/release/bundle/nsis' -Filter '*-setup.exe' -File -ErrorAction SilentlyContinue)
           if ($installers.Count -ne 1 -or $installers[0].Length -lt 31457280) { throw 'NSIS installer was not produced' }
-          foreach ($installer in $installers) {
-            Copy-Item $installer.FullName "../release-v2/$($installer.Name)" -Force
-          }
+          # GitHub normalizes spaces in uploaded asset names. Use the canonical
+          # portable version from the tag before sealing the immutable archive.
+          $setup = "../release-v2/EfootballBot-$env:EFOOTBALL_APP_VERSION-x64-setup.exe"
+          Copy-Item -LiteralPath $installers[0].FullName -Destination $setup
 
       - name: Build delta patch from previous v2 release
         if: startsWith(github.ref, 'refs/tags/v2.')
@@ -197,7 +198,7 @@ jobs:
     if: >-
       ${{ always() && !cancelled() && startsWith(github.ref, 'refs/tags/v2.')
           && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     permissions:
       actions: read
       contents: write
@@ -226,7 +227,5 @@ jobs:
           R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           R2_PUBLIC_BASE: https://pub-e6a361994f044baaaf4850ed7c9f2449.r2.dev
-        shell: pwsh
-        run: |
-          python tools/publish_v2_release.py --archive release-snapshot
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        shell: bash
+        run: python tools/publish_v2_release.py --archive release-snapshot

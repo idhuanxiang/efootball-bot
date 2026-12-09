@@ -327,6 +327,15 @@ impl PopupBrain {
         buttons
     }
 
+    /// Refresh OCR button labels and the independent missing-button cue on the same frame.
+    pub(crate) fn observe_buttons(obs: &mut Observation, frame: &v2_vision::Frame) {
+        let buttons = Self::find_buttons_with_frame(obs, frame);
+        obs.probes.unlabelled_popup_button = !obs.evidence_stale && !obs.mostly_black
+            && buttons.len() == 1 && buttons[0].is_confirm
+            && crate::probes::popup_has_unlabelled_button(frame, buttons[0].center_x, buttons[0].center_y);
+        obs.popup_buttons = buttons;
+    }
+
     /// 高光聚焦的那枚按钮（C# `PopupBrain.Focused`）：
     /// 亮度最高的那枚 ≥ [`FOCUSED_BUTTON_LUMA`]（120）且比次高亮
     /// 高 ≥ [`FOCUSED_GAP`]（40）；否则 `None`（高光读不出）。
@@ -544,6 +553,11 @@ impl PopupBrain {
         if buttons.len() == 1 {
             self.reset_multi();
             if buttons[0].is_confirm {
+                if obs.probes.unlabelled_popup_button {
+                    // One OCR label is not proof of one button. Don't enqueue A
+                    // or B until current-frame evidence identifies the choices.
+                    return BotAction::Wait(MULTI_BUTTON_WAIT_MS);
+                }
                 return BotAction::Confirm.with_wait(2000);
             }
             // 仅识别到非推进键（疑似双按钮漏读推进词），绝不盲按 A。
@@ -843,6 +857,64 @@ mod tests {
             h: 0.04,
             score: 0.99,
         }
+    }
+
+    #[test]
+    fn one_readable_label_uses_current_pixels_without_disabling_real_single_buttons() {
+        // Sanely bounded fixture test: run existing game pixels with one supplied
+        // OCR label, reproducing the specific lost-label situation deterministically.
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../tests/EfootballBot.Tests/TestData");
+        for (name, y, dual) in [
+            ("weekly/campaign_popup.png", 0.754, true),
+            ("cnmatch/cn_skip_popup.png", 0.757, true),
+            ("cnmatch/cn_reconnect_popup_20261120.png", 0.544, true),
+            ("intlboot/inbox_popup.png", 0.778, false),
+            ("intlboot/boot_abandoned_popup.png", 0.596, false),
+            ("weekly/weekly_event_home_popup.png", 0.596, false),
+        ] {
+            let (bgra, w, h) = v2_vision::load_image_bgra(&fixture.join(name)).expect(name);
+            let frame = v2_vision::Frame { w, h, stride: w * 4, bgra, dbg: String::new() };
+            let mut obs = Observation {
+                words: vec![word("OK", 0.46, y - 0.02)],
+                ..Default::default()
+            };
+            PopupBrain::observe_buttons(&mut obs, &frame);
+            assert_eq!(obs.popup_buttons.len(), 1, "{name}");
+            assert_eq!(obs.probes.unlabelled_popup_button, dual, "{name}");
+            let mut brain = PopupBrain::default();
+            let expected = if dual {
+                BotAction::Wait(MULTI_BUTTON_WAIT_MS)
+            } else {
+                BotAction::Confirm.with_wait(2000)
+            };
+            assert_eq!(brain.decide(&obs), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn adjacent_horizontal_button_fill_blocks_unverified_a() {
+        let mut frame = v2_vision::Frame {
+            w: 1280, h: 720, stride: 1280 * 4,
+            bgra: vec![219; 1280 * 720 * 4],
+            dbg: String::new(),
+        };
+        // One bright confirm-looking fill and a separate unread button.
+        for (x0, x1, color) in [(332, 588, [228, 155, 14, 255]), (668, 924, [247, 247, 247, 255])] {
+            for y in 420..478 {
+                for x in x0..x1 {
+                    let offset = y * frame.stride as usize + x * 4;
+                    frame.bgra[offset..offset + 4].copy_from_slice(&color);
+                }
+            }
+        }
+        let mut obs = Observation {
+            words: vec![word("OK", 0.32, 0.604)],
+            ..Default::default()
+        };
+        PopupBrain::observe_buttons(&mut obs, &frame);
+        assert!(obs.probes.unlabelled_popup_button);
+        assert_eq!(PopupBrain::default().decide(&obs), BotAction::Wait(MULTI_BUTTON_WAIT_MS));
     }
 
     #[test]

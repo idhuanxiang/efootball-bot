@@ -108,6 +108,8 @@ pub struct ScreenProbes {
     pub skip_banner_green: bool,
     /// 黑底居中浅色面板（掉线重连版式兜底 `IsDialogPanelOnBlack`）。
     pub dialog_panel_on_black: bool,
+    /// Current pixels show a second button beside the only recognized confirm label.
+    pub unlabelled_popup_button: bool,
     /// 右上角非黑占比（0..1）。
     pub corner_content_share: f32,
     /// 中央亮色占比（0..1）。
@@ -237,6 +239,110 @@ impl<'a> BgraView<'a> {
         let yb = ((self.h as f64 * y1).max(0.0) as usize).min(self.h);
         (xa, xb, ya, yb)
     }
+}
+
+/// Confirm an adjacent rectangular button fill, independently of its OCR.
+pub(crate) fn popup_has_unlabelled_button(frame: &Frame, anchor_x: f32, anchor_y: f32) -> bool {
+    let Some(view) = BgraView::from_frame(frame) else { return false };
+    let (x, y) = (f64::from(anchor_x), f64::from(anchor_y));
+    if !(0.16..=0.84).contains(&x) || !(0.36..=0.83).contains(&y) {
+        return false;
+    }
+
+    // Require the recognized label inside one button band, then require a
+    // separate, similarly sized band on the same column (or row). Sample
+    // parallel lines to avoid treating isolated text or a focus glow as a button.
+    for vertical in [true, false] {
+        let (main, cross) = if vertical { (y, x) } else { (x, y) };
+        let bands = popup_button_bands(&view, main, cross, vertical);
+        for anchor in bands.iter().filter(|b| (b.center() - main).abs() <= 0.018) {
+            let anchor_cross = popup_button_bands(&view, cross, anchor.center(), !vertical);
+            for other in bands.iter().filter(|b| {
+                let gap = (b.start - anchor.end).max(anchor.start - b.end);
+                let ratio = b.size() / anchor.size();
+                gap >= 0.008
+                    && (b.center() - anchor.center()).abs() <= if vertical { 0.178 } else { 0.39 }
+                    && (0.65..=1.55).contains(&ratio)
+            }) {
+                let other_cross = popup_button_bands(&view, cross, other.center(), !vertical);
+                if anchor_cross.iter().filter(|b| (b.center() - cross).abs() <= 0.035)
+                    .any(|a| other_cross.iter().any(|b| {
+                        (a.center() - b.center()).abs() <= 0.026
+                            && (0.65..=1.55).contains(&(b.size() / a.size()))
+                    }))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy)]
+struct ButtonBand {
+    start: f64,
+    end: f64,
+}
+
+impl ButtonBand {
+    fn center(self) -> f64 { (self.start + self.end) * 0.5 }
+    fn size(self) -> f64 { self.end - self.start }
+}
+
+fn popup_button_bands(v: &BgraView<'_>, main: f64, cross: f64, vertical: bool) -> Vec<ButtonBand> {
+    let (step, reach, min, max, offset) = if vertical {
+        (0.004, 0.235, 0.034, 0.102, 0.043)
+    } else {
+        (0.006, 0.47, 0.100, 0.400, 0.012)
+    };
+    let first = (main - reach).max(if vertical { 0.29 } else { 0.08 });
+    let last = (main + reach).min(if vertical { 0.89 } else { 0.92 });
+    let mut strips = Vec::with_capacity(((last - first) / step) as usize + 1);
+    let mut pos = first;
+    while pos <= last {
+        let colors = [-1.52, -1.0, 1.0, 1.52].map(|f| {
+            let across = (cross + f * offset).clamp(0.0, 0.999);
+            let (x, y) = if vertical { (across, pos) } else { (pos, across) };
+            v.px((x * v.w as f64) as usize, (y * v.h as f64) as usize)
+        });
+        strips.push(colors);
+        pos += step;
+    }
+    let difference = |a: (u8, u8, u8), b: (u8, u8, u8)| {
+        a.0.abs_diff(b.0).max(a.1.abs_diff(b.1)).max(a.2.abs_diff(b.2))
+    };
+    let edges: Vec<_> = (2..strips.len().saturating_sub(2)).filter(|&i| {
+        (0..4).filter(|&j| difference(strips[i - 2][j], strips[i + 2][j]) >= 16).count() >= 3
+    }).collect();
+    let mut out: Vec<ButtonBand> = Vec::new();
+    for &i in &edges {
+        for &j in &edges {
+            if j <= i { continue; }
+            let size = (j - i) as f64 * step;
+            if size < min { continue; }
+            if size > max { break; }
+            let a = strips[i - 2];
+            let b = strips[j + 2];
+            let inside = [strips[i + (j - i) / 4], strips[(i + j) / 2], strips[j - (j - i) / 4]];
+            // Both sides should return to approximately the same background.
+            // Check interior across a broad region, not a lone boundary line.
+            let strong = (0..4).filter(|&lane| {
+                difference(a[lane], b[lane]) <= 14
+                    && inside.iter().all(|c| difference(a[lane], c[lane]) >= 17)
+                    // Highlighted buttons may use a horizontal gradient.
+                    && difference(inside[0][lane], inside[2][lane]) <= if vertical { 38 } else { 70 }
+            }).count();
+            if strong < 3 {
+                continue;
+            }
+            let hit = ButtonBand { start: first + i as f64 * step, end: first + j as f64 * step };
+            if !out.iter().any(|b| (b.center() - hit.center()).abs() < 0.014) {
+                out.push(hit);
+            }
+        }
+    }
+    out
 }
 
 /// 当前帧相对基准分辨率的面积比（`RegionProbe.AreaFactor`）。
@@ -699,6 +805,7 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         blue_advance_button: blue >= 0.12,
         skip_banner_green: skip_banner_has_check(frame, words),
         dialog_panel_on_black: is_dialog_panel_on_black(frame),
+        unlabelled_popup_button: false,
         corner_content_share: corner,
         light_share: light,
         pitch_share: pitch,

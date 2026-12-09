@@ -7,11 +7,14 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
-from urllib.request import urlopen
+from time import sleep
+from urllib.parse import urlsplit
 
 
 VERSION = re.compile(r"2\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.[0-9]+|-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?")
-MISSING = re.compile(r"\((?:404|NoSuchKey|NotFound)\)")
+MISSING = re.compile(r"\((?:(?:HTTP )?404|NoSuchKey|NotFound)\)")
+READBACK_DELAYS = (0, 1, 2, 4, 8)
+POINTER_ALREADY_CURRENT = object()
 
 
 def version_key(version):
@@ -61,7 +64,7 @@ def inventory(path):
     return {f.name: {"size": f.stat().st_size, "sha256": digest(f)} for f in files}
 
 
-def archive_metadata(root, env, source_run_id):
+def archive_metadata(root, env, source_run_id, *, newly_sealed=False):
     if not re.fullmatch(r"[1-9][0-9]*", source_run_id):
         raise ValueError("Expected a GitHub Actions run ID")
     assets = root / "assets"
@@ -78,6 +81,8 @@ def archive_metadata(root, env, source_run_id):
     if portable not in artifacts or len(installers) != 1:
         raise RuntimeError("Missing portable EXE or exactly one NSIS installer")
     for name, info in artifacts.items():
+        if newly_sealed and " " in name:
+            raise RuntimeError(f"Release asset name must not contain spaces: {name}")
         if (not re.fullmatch(r"[0-9A-Za-z ._-]+", name) or info["size"] <= 0
                 or (name not in {portable, *installers} and not re.fullmatch(
                     rf"patch-[0-9A-Za-z.-]+-to-{re.escape(version)}\.bin", name))):
@@ -90,7 +95,7 @@ def archive_metadata(root, env, source_run_id):
 
 
 def seal_archive(root, env):
-    metadata = archive_metadata(root, env, env["GITHUB_RUN_ID"])
+    metadata = archive_metadata(root, env, env["GITHUB_RUN_ID"], newly_sealed=True)
     # Fail closed instead of changing an existing seal.
     with (root / ARCHIVE_MANIFEST).open("x", encoding="utf-8") as stream:
         stream.write(json.dumps(metadata, ensure_ascii=True, indent=2) + "\n")
@@ -133,6 +138,8 @@ class Publisher:
         self.endpoint = env["R2_ENDPOINT"]
         self.bucket = env["R2_BUCKET"]
         self.public_base = env["R2_PUBLIC_BASE"].rstrip("/")
+        if self.public_base and urlsplit(self.public_base).scheme != "https":
+            raise ValueError("R2 public verification requires HTTPS")
         if (not self.bucket or not self.endpoint or not self.public_base
                 or not env.get("AWS_ACCESS_KEY_ID") or not env.get("AWS_SECRET_ACCESS_KEY")):
             raise RuntimeError("Missing R2 publishing configuration")
@@ -150,8 +157,19 @@ class Publisher:
             "size": self.artifacts[self.exe.name][0],
         }
 
-    def gh(self, *args):
-        return invoke("gh", *args)
+    def gh(self, *args, allow_missing=False):
+        return invoke("gh", *args, allow_missing=allow_missing)
+
+    def fetch_public(self, key, destination, timeout):
+        # Read the same ordinary public HTTPS endpoint as clients do; neither an
+        # authenticated R2 head nor upload success proves what users receive.
+        subprocess.run(
+            ["curl", "--fail", "--silent", "--show-error", "--proto", "=https",
+             "--max-time", str(timeout), "--retry", "2",
+             "--header", "Cache-Control: no-cache", "--output", str(destination),
+             f"{self.public_base}/{key}"],
+            check=True, timeout=3 * timeout + 15,
+        )
 
     def aws(self, op, key, *args, allow_missing=False):
         raw = invoke("aws", "s3api", op, "--bucket", self.bucket, "--key", key,
@@ -172,21 +190,49 @@ class Publisher:
             raise RuntimeError(f"Multiple releases for {self.tag}")
         return matches[0] if matches else None
 
+    def wait_release(self, read, ready, message):
+        # Reads can trail draft creation, asset uploads, and visibility changes.
+        # Do not reissue a create (or upload) just because the read was stale.
+        for delay in READBACK_DELAYS:
+            if delay:
+                sleep(delay)
+            release = read()
+            if release is not None:
+                if release["tag_name"] != self.tag or bool(release["prerelease"]) != self.preview:
+                    raise RuntimeError("GitHub release channel does not match the tag")
+                if ready(release):
+                    return release
+        raise RuntimeError(message)
+
+    def get_release_by_id(self, release_id):
+        raw = self.gh("api", f"repos/{self.repo}/releases/{release_id}", allow_missing=True)
+        return json.loads(raw) if raw is not None else None
+
+    def get_public_release(self):
+        raw = self.gh("api", f"repos/{self.repo}/releases/tags/{self.tag}", allow_missing=True)
+        return json.loads(raw) if raw is not None else None
+
     def stage_github(self):
         current = self.get_release()
         if current is None:
             options = ["--notes-file", self.notes] if self.notes else ["--generate-notes"]
             self.gh("release", "create", self.tag, "--verify-tag", "--draft", "--repo", self.repo,
                     *(["--prerelease"] if self.preview else []), *options)
-            current = self.get_release()
-        if not current or bool(current["prerelease"]) != self.preview:
+            current = self.wait_release(self.get_release, lambda _: True,
+                                        "GitHub draft not visible after creation; resume this run")
+        if current["tag_name"] != self.tag or bool(current["prerelease"]) != self.preview:
             raise RuntimeError("GitHub release channel does not match the tag")
+        release_id = current["id"]
         existing = self.verify_github_assets(current, allow_missing=current["draft"])
         for asset in self.assets:
             if asset.name not in existing:
                 # No --clobber: an existing release asset is never replaced.
                 self.gh("release", "upload", self.tag, str(asset), "--repo", self.repo)
-        current = self.get_release()
+        current = self.wait_release(
+            lambda: self.get_release_by_id(release_id),
+            lambda release: len(release["assets"]) >= len(self.artifacts),
+            "GitHub release assets not visible after upload; resume this run",
+        )
         self.verify_github_assets(current)
         return current
 
@@ -214,9 +260,7 @@ class Publisher:
             raise RuntimeError(f"R2 {key} already exists with different contents; bump the version")
         # Check the served bytes, not just the uploaded object's metadata.
         tmp = self.scratch / "download"
-        with urlopen(f"{self.public_base}/{key}", timeout=60) as response, tmp.open("wb") as out:
-            for chunk in iter(lambda: response.read(1024 * 1024), b""):
-                out.write(chunk)
+        self.fetch_public(key, tmp, 60)
         if tmp.stat().st_size != size or digest(tmp) != checksum:
             raise RuntimeError(f"R2 public asset mismatch: {key}; refusing to advance channel")
 
@@ -235,7 +279,7 @@ class Publisher:
         if old_key == new_key:
             if old != self.manifest:
                 raise RuntimeError(f"{pointer} already advertises a different package for {self.tag}")
-            return None
+            return POINTER_ALREADY_CURRENT
         return ("--if-match", meta["ETag"])
 
     def run(self):
@@ -256,9 +300,12 @@ class Publisher:
         if release["draft"]:
             self.gh("release", "edit", self.tag, "--draft=false", "--repo", self.repo,
                     "--latest=false" if self.preview else "--latest")
-        public = json.loads(self.gh("api", f"repos/{self.repo}/releases/tags/{self.tag}"))
-        if public["draft"] or bool(public["prerelease"]) != self.preview:
-            raise RuntimeError("GitHub release is not visible on the expected channel")
+        public = self.wait_release(
+            self.get_public_release, lambda candidate: not candidate["draft"],
+            "GitHub release is not visible on the expected channel",
+        )
+        if public["id"] != release["id"]:
+            raise RuntimeError("GitHub public release ID does not match the staged release")
         self.verify_github_assets(public)
         data = self.scratch / "new-manifest.json"
         data.write_text(json.dumps(self.manifest, separators=(",", ":")), encoding="utf-8")
@@ -266,11 +313,15 @@ class Publisher:
         # If a transient pointer write fails, GitHub and immutable files remain
         # usable; an identical rerun safely finishes the missing pointer(s).
         for key, params in pointers.items():
-            self.aws("put-object", key, "--body", str(data), *params,
-                     "--content-type", "application/json", "--cache-control", "no-cache")
-            with urlopen(f"{self.public_base}/{key}", timeout=30) as response:
-                if json.load(response) != self.manifest:
-                    raise RuntimeError(f"R2 public pointer verification failed: {key}")
+            if params is not POINTER_ALREADY_CURRENT:
+                self.aws("put-object", key, "--body", str(data), *params,
+                         "--content-type", "application/json", "--cache-control", "no-cache")
+            # A retry after a partial publish still verifies the public copy of
+            # every matching channel, without rewriting any pointer.
+            public_pointer = self.scratch / "public-manifest.json"
+            self.fetch_public(key, public_pointer, 30)
+            if json.loads(public_pointer.read_text(encoding="utf-8-sig")) != self.manifest:
+                raise RuntimeError(f"R2 public pointer verification failed: {key}")
         print(f"Verified GitHub Release and R2 for {self.tag}", flush=True)
 
 

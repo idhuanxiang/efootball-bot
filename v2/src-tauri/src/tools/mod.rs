@@ -27,7 +27,6 @@ use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
@@ -35,6 +34,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use v2_core::AppConfig;
 
 mod diagnostics;
+mod readiness_probe;
 pub mod updates;
 
 use updates::{update_base, update_repo};
@@ -757,50 +757,34 @@ fn bytes_contain_proxy_marker(bytes: &[u8]) -> bool {
 /// “当前平台不支持检测”，不返回编造的 true。
 const READINESS_TTL: Duration = Duration::from_secs(15);
 
-/// 就绪检测缓存 `(指纹, 检测时刻, 结果)`。
-///
-/// `readiness_inner` 在 Windows 上会**真的建一个捕获器**（D3D 设备 +
-/// WGC/DXGI 会话）来验证后端，状态栏每 3 秒轮询就是每 3 秒初始化一次
-/// 设备，既卡界面又可能干扰正在跑的捕获会话。这里按「配置 + 游戏窗口」
-/// 指纹缓存 15 秒：配置没动、游戏窗口没换就复用上次结果；用户点环境区
-/// 手动重测走 `force`，立即重做。
-static READINESS_CACHE: OnceLock<StdMutex<Option<(String, Instant, Readiness)>>> =
-    OnceLock::new();
+/// 同进程只允许一次实际设备探测。15 秒缓存按配置和游戏窗口失效；
+/// 手动检测绕过已有缓存，但可共享尚未完成的同条件探测。
+type ReadinessKey = (PathBuf, Option<isize>, bool, String);
+static READINESS_CACHE: readiness_probe::ProbeCache<ReadinessKey, Readiness> =
+    readiness_probe::ProbeCache::new();
 
-/// 带缓存的就绪检测：命中时只做一次配置序列化 + 窗口枚举，不建捕获器。
-fn readiness_cached(host: &BotHost, app: Option<&AppHandle>, force: bool) -> Readiness {
-    let cfg = host.load_config();
-    let window_key = {
+fn readiness_cached(
+    host: &BotHost,
+    app: Option<&AppHandle>,
+    requested: Instant,
+    force: bool,
+) -> Readiness {
+    READINESS_CACHE.get(requested, force, READINESS_TTL, || {
+        let cfg = host.load_config();
         #[cfg(target_os = "windows")]
-        {
-            find_game_window().map(|h| h.0 as isize).unwrap_or(0)
-        }
+        let hwnd = find_game_window().map(|h| h.0 as isize);
         #[cfg(not(target_os = "windows"))]
-        {
-            0
-        }
-    };
-    let fp = format!(
-        "{}|{}",
-        window_key,
-        serde_json::to_string(&cfg).unwrap_or_default()
-    );
-    let cache = READINESS_CACHE.get_or_init(|| StdMutex::new(None));
-    let now = Instant::now();
-    if !force {
-        if let Ok(guard) = cache.lock() {
-            if let Some((key, at, value)) = guard.as_ref() {
-                if key == &fp && now.duration_since(*at) < READINESS_TTL {
-                    return value.clone();
-                }
-            }
-        }
-    }
-    let value = readiness_inner(host, app);
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((fp, now, value.clone()));
-    }
-    value
+        let hwnd = None;
+        #[cfg(target_os = "windows")]
+        let minimized = hwnd.is_none() && game_window_minimized();
+        #[cfg(not(target_os = "windows"))]
+        let minimized = false;
+        let key = (
+            host.data_dir().to_path_buf(), hwnd, minimized,
+            serde_json::to_string(&cfg).unwrap_or_default(),
+        );
+        (key, (cfg, (hwnd, minimized)))
+    }, |(cfg, window)| readiness_inner(host, app, &cfg, window))
 }
 
 /// async：缓存未命中时要真建捕获器（D3D 设备初始化，几十 ms 起），
@@ -808,12 +792,13 @@ fn readiness_cached(host: &BotHost, app: Option<&AppHandle>, force: bool) -> Rea
 #[tauri::command(rename_all = "snake_case")]
 pub async fn get_readiness(app: AppHandle, force: Option<bool>) -> Readiness {
     let force = force.unwrap_or(false);
+    let requested = Instant::now();
     let app2 = app.clone();
     // P1-7：`run_blocking` 改回 `Result`（阻塞任务 panic 变 Err，不再挂起 invoke）。
     // 本命令对外仍返回 `Readiness`（前端按结构体解析），Err 时给全 false +
     // note 写明原因，不编造“就绪”。
     crate::bot_host::run_blocking(app, move |host| {
-        readiness_cached(host, Some(&app2), force)
+        readiness_cached(host, Some(&app2), requested, force)
     })
     .await
     .unwrap_or_else(|e| Readiness {
@@ -833,13 +818,17 @@ pub async fn get_readiness(app: AppHandle, force: Option<bool>) -> Readiness {
 /// 前端把这一位显示为“游戏窗口”（`StatusBar` / `HomePage` 的“未找到游戏
 /// 窗口”文案也是这个语义）。磁盘 exe 只用于手柄代理 DLL 定位与
 /// “游戏装没装”的区分（见 `game_not_found_note`）。
-fn readiness_inner(host: &BotHost, app: Option<&AppHandle>) -> Readiness {
-    let cfg = host.load_config();
-    let game_exe = locate_game_exe(host);
-    // Windows：运行窗口为准；Linux：`find_game_window` 不存在，沿用 exe
-    // 定位（恒为 `None` → `false`，与旧行为一致）。
+fn readiness_inner(
+    host: &BotHost,
+    app: Option<&AppHandle>,
+    cfg: &AppConfig,
+    window: (Option<isize>, bool),
+) -> Readiness {
+    let game_exe = locate_game_exe_with_cfg(cfg);
     #[cfg(target_os = "windows")]
-    let game_hwnd = find_game_window().map(|h| h.0 as isize);
+    let (game_hwnd, minimized) = window;
+    #[cfg(not(target_os = "windows"))]
+    let _ = window;
     #[cfg(target_os = "windows")]
     let game_found = game_hwnd.is_some();
     #[cfg(not(target_os = "windows"))]
@@ -875,7 +864,6 @@ fn readiness_inner(host: &BotHost, app: Option<&AppHandle>) -> Readiness {
     };
     #[cfg(not(target_os = "windows"))]
     let pad_ok = {
-        let _ = &cfg;
         notes.push("手柄驱动检测当前平台不支持".to_string());
         false
     };
@@ -899,7 +887,7 @@ fn readiness_inner(host: &BotHost, app: Option<&AppHandle>) -> Readiness {
                 // 最小化时不推这句通用的：下面 `game_not_found_note` 已会推
                 // "游戏窗口已最小化，请先还原窗口"，两句拼在一起是同一件事说两遍
                 //（状态栏曾显示"未定位到游戏窗口，未检测捕获后端；游戏窗口已最小化，请先还原窗口"）。
-                if !game_window_minimized() {
+                if !minimized {
                     notes.push("未定位到游戏窗口，未检测捕获后端".to_string());
                 }
                 false
@@ -945,7 +933,7 @@ fn readiness_inner(host: &BotHost, app: Option<&AppHandle>) -> Readiness {
     };
     if !game_found {
         #[cfg(target_os = "windows")]
-        let note = game_not_found_note(game_exe.is_some(), game_window_minimized());
+        let note = game_not_found_note(game_exe.is_some(), minimized);
         #[cfg(not(target_os = "windows"))]
         let note = game_not_found_note(game_exe.is_some(), false);
         notes.push(note.to_string());
@@ -3118,7 +3106,7 @@ mod tests {
     #[test]
     fn readiness_dto_is_snake_case() {
         let host = BotHost::new();
-        let r = readiness_inner(&host, None);
+        let r = readiness_cached(&host, None, Instant::now(), true);
         // 这个用例的目的是**字段名口径**（DTO 必须 snake_case），不是探测结果：
         // 之前顺手断言了「手柄/捕获必为 false」，那只有 Linux 成立——Windows
         // 装了 ViGEm 就是 true，本机跑测试一直红。探测值按平台各说各的，

@@ -36,6 +36,8 @@ pub mod net_cmds;
 
 /// 工作循环（见 `worker.rs`）。
 mod worker;
+mod diagnostic_queue;
+mod diagnostics;
 pub(crate) mod collection;
 mod preview_lifecycle;
 
@@ -1307,6 +1309,7 @@ pub struct BotHost {
     notify: Arc<Feed>,
     /// G25：采样状态（手动采样开关/间隔/当日计数 + 可疑帧节流）。
     sampling: SharedSampling,
+    diagnostics: std::sync::OnceLock<Arc<diagnostics::DiagnosticWriter>>,
     config_write: Mutex<()>,
     /// G29：LAN 监控服务（随应用启停；`bot_stop` 不停它）。
     lan: Arc<Mutex<Option<LanServer>>>,
@@ -1483,6 +1486,7 @@ impl BotHost {
             preview: Arc::new(Mutex::new(None)),
             notify: Arc::new(Feed::new()),
             sampling: sampling::new_sampling(),
+            diagnostics: std::sync::OnceLock::new(),
             config_write: Mutex::new(()),
             lan: Arc::new(Mutex::new(None)),
             data_dir,
@@ -1965,8 +1969,11 @@ impl BotHost {
         let ring = Arc::clone(&self.frame_ring);
         let notify = Arc::clone(&self.notify);
         let sampling = Arc::clone(&self.sampling);
+        let diagnostics = Arc::clone(self.diagnostics.get_or_init(|| {
+            Arc::new(diagnostics::DiagnosticWriter::new(data_dir.clone(), &state))
+        }));
         let handle = thread::spawn(move || {
-            worker_loop(engine, state, stop, data_dir, ring, notify, sampling, run)
+            worker_loop(engine, state, stop, data_dir, ring, notify, sampling, diagnostics, run)
         });
         {
             let mut st = lock(&self.state);
@@ -3164,47 +3171,6 @@ impl NotifyWatcher {
         }
         new_starts
     }
-}
-
-/// G39：异常升级转储（契约 5 触发时）：最新帧 + 状态快照 + 最近日志打包落盘
-/// `data/dumps/<yyyyMMdd-HHmmss>/`（frame.png / status.json / logs.txt）。
-/// 帧环里没帧时只落 status + logs，不报错。
-fn save_failure_dump(data_dir: &Path, ring: &FrameRing, state: &Arc<Mutex<HostState>>) -> String {
-    let now = Local::now();
-    let dir = data_dir
-        .join("dumps")
-        .join(now.format("%Y%m%d-%H%M%S").to_string());
-    if fs::create_dir_all(&dir).is_err() {
-        return "转储失败：创建目录失败".to_string();
-    }
-    let mut saved = Vec::new();
-    if let Some(frame) = ring.lock().ok().and_then(|g| g.clone()) {
-        if frame.png().is_some_and(|png| fs::write(dir.join("frame.png"), png).is_ok()) {
-            saved.push("frame.png");
-        }
-    }
-    let (logs, last_error) = {
-        let st = lock(state);
-        (
-            st.logs
-                .iter()
-                .map(|l| format!("[{}] [{}] {}", l.ts, l.level, l.message))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            st.last_error.clone(),
-        )
-    };
-    let status = serde_json::json!({
-        "at": now.format("%Y-%m-%d %H:%M:%S").to_string(),
-        "last_error": last_error,
-    });
-    if fs::write(dir.join("status.json"), status.to_string()).is_ok() {
-        saved.push("status.json");
-    }
-    if fs::write(dir.join("logs.txt"), logs).is_ok() {
-        saved.push("logs.txt");
-    }
-    format!("异常转储已保存：{}（{}）", dir.display(), saved.join("、"))
 }
 
 /// 会话终态原因（G31：停机原因是一等公民，禁止用自由文本）。

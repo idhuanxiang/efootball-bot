@@ -88,10 +88,10 @@ jobs:
           ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
         run: cargo test --manifest-path v2/Cargo.toml -p v2-bot --lib --test match_brain --test popup_engine --test scenario_integration --test side_channels -- --skip load_vision_with_corrupt_model_reports_vision_missing
 
-      - name: Scenario tests (no real-frame fixtures)
-        # real_frame_* 要本机样本帧 + ORT 动态库，CI 上没有，单独跳过；
-        # 其余场景测试（含停机原因）是纯逻辑，必须跑。
-        run: cargo test --manifest-path v2/Cargo.toml -p v2-bot --test scenarios -- --skip real_frame_
+      - name: Scenario tests including repository real-frame fixtures
+        env:
+          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
+        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --test scenarios -- --test-threads=2
 
       - name: Host unit tests
         env:

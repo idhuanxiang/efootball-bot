@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
-import { friendlyInvokeError, getReadiness, openUrl } from "../api";
-import type { Readiness } from "../api";
+import { friendlyInvokeError, openUrl } from "../api";
+import { refreshReadiness, useReadiness } from "../readiness";
 import { useToast } from "./toast";
 import { FEEDBACK_GROUP_URL } from "../feedback";
 
@@ -25,9 +25,7 @@ export function StatusBar({
   onGoUpdate: () => void;
 }) {
   const { pushToast } = useToast();
-  const [ready, setReady] = useState<Readiness | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
+  const { ready, error, refreshing } = useReadiness();
   const [appVer, setAppVer] = useState("2.0.0");
 
   useEffect(() => {
@@ -38,36 +36,15 @@ export function StatusBar({
       .catch(() => {});
   }, []);
 
-  const load = useCallback(async (force = false) => {
-    if (!force && document.hidden) return;
-    try {
-      const r = await getReadiness(force);
-      // 结果不变时复用旧引用，不触发重渲染。
-      setReady((prev) =>
-        prev &&
-        prev.pad_ok === r.pad_ok &&
-        prev.capture_ok === r.capture_ok &&
-        prev.ocr_ok === r.ocr_ok &&
-        prev.game_found === r.game_found &&
-        prev.note === r.note
-          ? prev
-          : r,
-      );
-      setError(null);
-    } catch (err) {
-      setError(friendlyInvokeError(err));
-    }
-  }, []);
-
   useEffect(() => {
-    void load(false);
-    const t = window.setInterval(() => void load(false), 3000);
-    // 切回本窗口时立即补刷：用户还原游戏窗口后点回应用，
-    // 状态栏当即重测，不必等下一轮 tick。
-    const onFocus = () => void load();
-    const onVisible = () => {
-      if (!document.hidden) void load();
+    const load = () => {
+      if (!document.hidden) void refreshReadiness();
     };
+    load();
+    const t = window.setInterval(load, 3000);
+    // 切回窗口立即发起检测；同一请求未返回时不排新的定时请求。
+    const onFocus = load;
+    const onVisible = load;
     window.addEventListener("focus", onFocus);
     document.addEventListener("visibilitychange", onVisible);
     return () => {
@@ -75,7 +52,7 @@ export function StatusBar({
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [load]);
+  }, []);
 
   // 原版点色：手柄缺失琥珀、捕获/OCR 缺失红、游戏未找到灰。
   const dots: { label: string; color: string; textColor?: string; ok: boolean }[] = ready
@@ -118,10 +95,7 @@ export function StatusBar({
     >
       <button
         type="button"
-        onClick={() => {
-          setRefreshing(true);
-          void load(true).finally(() => setRefreshing(false));
-        }}
+        onClick={() => void refreshReadiness("refresh")}
         title="点击重新检测环境"
         className="-ml-2 flex min-w-0 items-center whitespace-nowrap rounded-lg px-2 py-0.5 outline-none transition-colors hover:bg-white/8"
       >

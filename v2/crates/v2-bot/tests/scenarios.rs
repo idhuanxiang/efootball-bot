@@ -1458,7 +1458,9 @@ fn frame_observation(root: &Path, rel: &str) -> Observation {
     let models = root.join("src/EfootballBot/models");
     let mut vision = v2_vision::Vision::from_models_dir(
         &models,
-        v2_vision::default_ep(),
+        // Comparison uses the same CPU backend on Linux and Windows CI;
+        // it does not change what providers the application selects.
+        v2_vision::Ep::Cpu,
         v2_vision::VisionOptions::default(),
     )
     .expect("模型加载失败");
@@ -1641,6 +1643,55 @@ fn real_frame_stud_sort_popup_navigates_up() {
     assert_eq!(s.step(&st_contract_list(), &c), BotAction::Wait(300));
     assert_eq!(s.step(&st_contract_list(), &c), BotAction::PressX);
     assert_eq!(s.step(&sort, &c), BotAction::DpadUp);
+}
+
+#[test]
+fn real_frame_sort_arrows_distinguish_up_and_down() {
+    let root = repo_root();
+    for (file, expected_class, up) in [
+        ("swap/sort_arrow_up.png", 7, true),
+        ("swap/sort_arrow_down.png", 8, false),
+    ] {
+        let frame = frame_observation(&root, file);
+        assert!(frame.detects.iter().any(|d| d.c == expected_class
+            && d.x + d.w * 0.5 > 0.9 && d.y + d.h * 0.5 < 0.2),
+            "{file}: class {expected_class} must be on the top-right sort control: {:?}", frame.detects);
+        assert_eq!(sort_arrow_up(&frame), Some(up), "{file}");
+    }
+}
+
+#[test]
+fn real_frame_skill_slot_has_blue_plus_before_and_after_training() {
+    let root = repo_root();
+    for file in [
+        "stud/stud_29_skill_training.png",
+        "stud/stud_34_skill_training_after.png",
+    ] {
+        let path = root.join("tests/EfootballBot.Tests/TestData").join(file);
+        let (bgra, w, h) = v2_vision::load_image_bgra(&path).expect("图片读取失败");
+        let pixels = v2_vision::Frame { bgra, w, h, stride: w * 4, dbg: file.to_owned() };
+        let obs = Observation {
+            // No model boxes: exercise the existing five-slot pixel fallback,
+            // with the plus moving from slot one to slot two in the real UI.
+            probes: v2_bot::probes::compute_screen_probes(&pixels, &[]),
+            width: w,
+            height: h,
+            ..Default::default()
+        };
+        assert!(v2_bot::scenarios::stud::has_empty_skill_slot(&obs), "{file}");
+    }
+}
+
+#[test]
+fn real_frame_replay_and_settlement_use_distinct_evidence() {
+    use v2_bot::match_brain::{is_replay_cutscene, MatchBrain, PageKind};
+    let root = repo_root();
+    // Separate real examples, not a recording of one complete match.
+    let replay = frame_observation(&root, "postmatch_popup_2.png");
+    assert!(is_replay_cutscene(&replay), "{}", replay.joined_text());
+    let settlement = frame_observation(&root, "fulltime_user_1.png");
+    assert!(!is_replay_cutscene(&settlement), "{}", settlement.joined_text());
+    assert_eq!(MatchBrain::new().classify(&settlement), PageKind::FullTime);
 }
 
 #[test]

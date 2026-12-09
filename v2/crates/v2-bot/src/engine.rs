@@ -2393,7 +2393,7 @@ impl BotEngine {
                 }
             }
         }
-        obs.popup_buttons = PopupBrain::find_buttons_with_frame(&obs, frame);
+        PopupBrain::observe_buttons(&mut obs, frame);
         // Limit this cache to unambiguous menu frames, and bound retained
         // memory to at most one normal 4K BGRA capture. Focus is never cached.
         if cacheable_menu && obs.popup_buttons.is_empty() && frame.bgra.len() <= 32 * 1024 * 1024 {
@@ -2421,7 +2421,7 @@ impl BotEngine {
             Self::correct_words(words),
         )));
         enriched.probes = compute_screen_probes(frame, &enriched.words);
-        enriched.popup_buttons = PopupBrain::find_buttons_with_frame(&enriched, frame);
+        PopupBrain::observe_buttons(&mut enriched, frame);
         enriched
     }
 

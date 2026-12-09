@@ -7,15 +7,14 @@ import {
   friendlyInvokeError,
   getConfig,
   getDailyStats,
-  getReadiness,
   launchGame,
   listModules,
 } from "../api";
 import { useBotStatus } from "../botStatus";
+import { refreshReadiness, useReadiness } from "../readiness";
 import type {
   BotEvent,
   DailyStats,
-  Readiness,
   UpdateInfo,
   UpdateProgress,
 } from "../api";
@@ -169,9 +168,7 @@ export default function HomePage({
     markTransition,
     clearTransition,
   } = useBotStatus();
-  const [ready, setReady] = useState<Readiness | null>(null);
-  const [readyError, setReadyError] = useState<string | null>(null);
-  const [readyBusy, setReadyBusy] = useState(false);
+  const { ready, error: readyError, refreshing: readyBusy } = useReadiness();
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
   const [modules, setModules] = useState<BotModule[]>([]);
   const [switchModule, setSwitchModule] = useState("");
@@ -196,15 +193,6 @@ export default function HomePage({
     return toRecentRows(merged);
   }, [liveEvents, events]);
 
-  const loadReady = useCallback(async () => {
-    try {
-      setReady(await getReadiness());
-      setReadyError(null);
-    } catch (err) {
-      setReadyError(friendlyInvokeError(err));
-    }
-  }, []);
-
   useEffect(() => pollHomeStats({
     request: async () => sanitizeStats(await getDailyStats(statsDays, statsMode)),
     accept: (data) => setStatsResult((prev) =>
@@ -221,13 +209,12 @@ export default function HomePage({
   }), [queryKey, statsDays, statsMode]);
 
   useEffect(() => {
-    void loadReady();
     void listModules()
       .then(setModules)
       .catch(() => {
         /* 快捷卡失败时只留“继续上次”，不阻塞首页 */
       });
-  }, [loadReady]);
+  }, []);
 
   // A8：新版本横幅只在检查到可用更新时出现；遵守 Update.CheckOnStartup。
   useEffect(() => {
@@ -338,7 +325,7 @@ export default function HomePage({
     try {
       const r = await launchGame();
       setActionMsg(r.message || "已启动游戏");
-      await loadReady();
+      await refreshReadiness("after-change");
     } catch (err) {
       setActionMsg(friendlyInvokeError(err));
     } finally {
@@ -346,14 +333,7 @@ export default function HomePage({
     }
   };
 
-  const onRecheck = async () => {
-    setReadyBusy(true);
-    try {
-      await loadReady();
-    } finally {
-      setReadyBusy(false);
-    }
-  };
+  const onRecheck = () => refreshReadiness("refresh");
 
   // 原版 RunStateViewModel.StateText：停止中…/启动中…/已暂停/运行中/就绪；
   // 暂停·启动中·停止中琥珀，运行中绿，其余默认色；副标题带当前模式名。

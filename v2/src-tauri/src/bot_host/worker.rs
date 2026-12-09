@@ -61,6 +61,7 @@ struct LoopDeps {
     ring: FrameRing,
     notify: Arc<Feed>,
     sampling: SharedSampling,
+    diagnostics: Arc<diagnostics::DiagnosticWriter>,
     collection: Option<Arc<collection::Collector>>,
 }
 
@@ -75,6 +76,7 @@ pub(super) fn worker_loop(
     ring: FrameRing,
     notify: Arc<Feed>,
     sampling: SharedSampling,
+    diagnostics: Arc<diagnostics::DiagnosticWriter>,
     collection: Option<Arc<collection::Collector>>,
 ) {
     let deps = LoopDeps {
@@ -85,10 +87,9 @@ pub(super) fn worker_loop(
         ring,
         notify,
         sampling,
+        diagnostics,
         collection,
     };
-    // Linux 降级循环不需要模型目录（Windows 真机循环才用它找 models），
-    // 但转储（G39）仍需真 data_dir，所以不丢弃，直接传下去。
     #[cfg(target_os = "windows")]
     return worker_loop_windows(deps);
     #[cfg(not(target_os = "windows"))]
@@ -122,10 +123,11 @@ fn worker_loop_degraded(deps: LoopDeps, reason: String) {
         engine,
         state,
         stop,
-        data_dir,
+        data_dir: _data_dir,
         ring,
         notify,
         sampling: _sampling,
+        diagnostics,
         collection: _collection,
     } = deps;
     lock(&state).note_error(reason);
@@ -231,8 +233,7 @@ fn worker_loop_degraded(deps: LoopDeps, reason: String) {
                 );
             }
             if dump {
-                let msg = save_failure_dump(&data_dir, &ring, &state);
-                lock(&state).push_log("warn", msg);
+                diagnostics.dump(&ring, &state);
             }
             Some(stopped)
         }));
@@ -282,6 +283,7 @@ struct WindowsTickState {
     ring: FrameRing,
     notify: Arc<Feed>,
     sampling: SharedSampling,
+    diagnostics: Arc<diagnostics::DiagnosticWriter>,
     collection: Option<Arc<collection::Collector>>,
     data_dir: PathBuf,
     hwnd: isize,
@@ -446,6 +448,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         ring,
         notify,
         sampling,
+        diagnostics,
         collection,
     } = deps;
     // 降级回退时重建依赖（Arc/PathBuf 都是廉价克隆）。
@@ -457,6 +460,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         ring: Arc::clone(&ring),
         notify: Arc::clone(&notify),
         sampling: Arc::clone(&sampling),
+        diagnostics: Arc::clone(&diagnostics),
         collection: collection.clone(),
     };
 
@@ -862,6 +866,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         ring: Arc::clone(&ring),
         notify: Arc::clone(&notify),
         sampling: Arc::clone(&sampling),
+        diagnostics: Arc::clone(&diagnostics),
         collection: collection.clone(),
         data_dir: data_dir.clone(),
         hwnd,
@@ -1809,42 +1814,22 @@ fn worker_loop_windows_tick(
                     lock(state).push_log("info", "停靠盲视：已还原游戏窗口（本会话不再停靠）");
                 }
             }
-            // G39：异常升级转储。
+            // G39 + G25-②: snapshot only. PNG encoding and all disk I/O
+            // occur on the bounded diagnostic writer, even during a fault.
             if dump {
-                let msg = save_failure_dump(&tick.data_dir, &tick.ring, state);
-                lock(state).push_log("warn", msg);
+                tick.diagnostics.dump(&tick.ring, state);
             }
-            // G25-②：可疑帧自动收集（出错时按 kind 节流落盘）。
             if had_error {
                 let cfg = lock(engine).as_ref().map(|e| e.config().learning.clone());
-                if let Some(lc) = cfg {
-                    if lc.collect_suspicious {
-                        let due = {
-                            let mut s = tick.sampling.lock().unwrap_or_else(|e| e.into_inner());
-                            s.suspicious_due(
-                                "error",
-                                Instant::now(),
-                                lc.throttle_seconds.max(1) as u64,
-                                lc.max_frames_per_day.max(1) as u32,
-                            )
-                        };
-                        if due {
-                            if let Some(p) = sampling::save_unpaired_diagnostic(
-                                &tick.data_dir,
-                                &tick.ring,
-                                error_desc.as_deref().unwrap_or_default(),
-                            ) {
-                                lock(state).push_log(
-                                    "info",
-                                    format!("识别失败截图（仅诊断，不用于训练）：{}", p.display()),
-                                );
-                                tick.sampling
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .note_diagnostic_saved();
-                            }
-                        }
-                    }
+                if let Some(lc) = cfg.filter(|cfg| cfg.collect_suspicious) {
+                    tick.diagnostics.unpaired(
+                        &tick.ring,
+                        state,
+                        &tick.sampling,
+                        error_desc.as_deref().unwrap_or_default(),
+                        lc.throttle_seconds.max(1) as u64,
+                        lc.max_frames_per_day.max(1) as u32,
+                    );
                 }
             }
             // A due manual sample retries on later ticks if evidence was

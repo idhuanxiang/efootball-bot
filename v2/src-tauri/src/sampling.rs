@@ -3,8 +3,8 @@
 //! - 手动采样：`manual_sample_start` 后 worker 每拍按间隔（`FrameDump.IntervalMs`，
 //!   最小 2000ms）把当前推理所用的原帧移交给有界后台队列，存为 PNG 到 `data/captures/<yyyyMMdd>/`；
 //! - 可疑帧自动收集：`LearningConfig.CollectSuspicious` 开启时，
-//!   出错/陈旧重建/可疑页时按 kind 节流（`ThrottleSeconds`）存到 `data/suspicious/`，
-//!   并追加当日 `prompt.md`（未知页提示，需人工标注）；
+//!   识别失败快照按 `ThrottleSeconds` 节流，由后台写入 `data/diagnostics/unpaired-sampling/`；
+//!   这类截图只诊断、不导出训练标签。
 //! - 单日上限：`LearningConfig.MaxFramesPerDay`（默认 4000，C# 同款），超限停存并记日志；
 //! - 注意：任务要求存 JPG，但 `jpeg-encoder` 不在本地 registry、离线拉不到，
 //!   这里用 PNG（无损，C# `DatasetSampleWriter` 也是 PNG + YOLO `.txt` +
@@ -375,6 +375,7 @@ pub struct SamplingState {
     last_attempt: Option<Instant>,
     writer: Option<SyncSender<ManualSample>>,
     pending_by_day: HashMap<String, u32>,
+    pending_diagnostics_by_day: HashMap<String, u32>,
     dropped_today: u32,
     epoch: u64,
     pub saved_today: u32,
@@ -391,6 +392,7 @@ impl SamplingState {
             last_attempt: None,
             writer: None,
             pending_by_day: HashMap::new(),
+            pending_diagnostics_by_day: HashMap::new(),
             dropped_today: 0,
             epoch: 0,
             saved_today: 0,
@@ -414,7 +416,9 @@ impl SamplingState {
     }
 
     fn at_limit(&self, max_per_day: u32) -> bool {
-        self.saved_today.saturating_add(*self.pending_by_day.get(&self.day).unwrap_or(&0))
+        self.saved_today
+            .saturating_add(self.pending_by_day.get(&self.day).copied().unwrap_or(0))
+            .saturating_add(self.pending_diagnostics_by_day.get(&self.day).copied().unwrap_or(0))
             >= max_per_day
     }
 
@@ -440,7 +444,19 @@ impl SamplingState {
         throttle_secs: u64,
         max_per_day: u32,
     ) -> bool {
-        if self.day_rollover(max_per_day) {
+        self.suspicious_due_on(kind, now, throttle_secs, max_per_day, chrono::Local::now().format("%Y%m%d").to_string())
+    }
+
+    fn suspicious_due_on(
+        &mut self,
+        kind: &str,
+        now: Instant,
+        throttle_secs: u64,
+        max_per_day: u32,
+        day: String,
+    ) -> bool {
+        self.rollover_to(day);
+        if self.at_limit(max_per_day) {
             return false;
         }
         match self.throttle.get(kind) {
@@ -452,20 +468,20 @@ impl SamplingState {
         }
     }
 
-    /// 诊断截图占用单日额度，但不推迟等待同帧证据的手动采样。
-    pub fn note_diagnostic_saved(&mut self) {
-        self.saved_today += 1;
-    }
-
     pub fn manual_ticket(&mut self, now: Instant, max_per_day: u32) -> Option<(u64, u32)> {
         self.manual_due(now, max_per_day).then_some((self.epoch, max_per_day))
     }
 
-    fn settle_manual(&mut self, day: &str, saved: bool) {
-        if let Some(pending) = self.pending_by_day.get_mut(day) {
+    fn settle_sample(&mut self, day: &str, saved: bool, diagnostic: bool) {
+        let pending_by_day = if diagnostic {
+            &mut self.pending_diagnostics_by_day
+        } else {
+            &mut self.pending_by_day
+        };
+        if let Some(pending) = pending_by_day.get_mut(day) {
             *pending -= 1;
             if *pending == 0 {
-                self.pending_by_day.remove(day);
+                pending_by_day.remove(day);
             }
         }
         if saved && self.day == day {
@@ -484,6 +500,48 @@ impl SamplingState {
 }
 
 pub type SharedSampling = Arc<Mutex<SamplingState>>;
+
+/// A diagnostic awaiting disk shares the daily quota with manual samples,
+/// but not their cadence. Release the reservation on every rejection/failure
+/// (including a disconnected queue), and credit only successful writes.
+pub(crate) struct DiagnosticReservation {
+    state: SharedSampling,
+    day: Option<String>,
+}
+
+impl DiagnosticReservation {
+    pub(crate) fn saved(mut self) {
+        self.settle(true);
+    }
+
+    fn settle(&mut self, saved: bool) {
+        if let Some(day) = self.day.take() {
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).settle_sample(&day, saved, true);
+        }
+    }
+}
+
+impl Drop for DiagnosticReservation {
+    fn drop(&mut self) {
+        self.settle(false);
+    }
+}
+
+pub(crate) fn reserve_diagnostic(
+    state: &SharedSampling,
+    at: &CaptureTime,
+    now: Instant,
+    throttle_secs: u64,
+    max_per_day: u32,
+) -> Option<DiagnosticReservation> {
+    let day = at.format("%Y%m%d").to_string();
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.suspicious_due_on("error", now, throttle_secs, max_per_day, day.clone()) {
+        return None;
+    }
+    *guard.pending_diagnostics_by_day.entry(day.clone()).or_default() += 1;
+    Some(DiagnosticReservation { state: Arc::clone(state), day: Some(day) })
+}
 
 #[must_use]
 pub fn new_sampling() -> SharedSampling {
@@ -508,7 +566,7 @@ pub fn start_manual(state: &SharedSampling, data_dir: &Path, interval_ms: i64) -
             for ManualSample { frame, at, day } in recv {
                 let saved = save_training_frame(&data_dir, frame, at).is_some();
                 if let Some(state) = state.upgrade() {
-                    state.lock().unwrap_or_else(|e| e.into_inner()).settle_manual(&day, saved);
+                    state.lock().unwrap_or_else(|e| e.into_inner()).settle_sample(&day, saved, false);
                 }
             }
         }).map_err(|e| format!("无法启动手动采样写盘线程：{e}"))?;
@@ -695,7 +753,16 @@ pub fn save_latest_frame(
 /// as a diagnostic screenshot with no YOLO sidecar.
 pub fn save_unpaired_diagnostic(data_dir: &Path, ring: &FrameRing, detail: &str) -> Option<PathBuf> {
     let frame = ring.lock().ok().and_then(|g| g.clone())?;
-    save_image(data_dir, &frame, "unpaired-sampling", detail, false)
+    save_unpaired_frame_at(data_dir, &frame, detail, chrono::Local::now())
+}
+
+pub(crate) fn save_unpaired_frame_at(
+    data_dir: &Path,
+    frame: &LatestFrame,
+    detail: &str,
+    at: CaptureTime,
+) -> Option<PathBuf> {
+    save_image_at(data_dir, frame, "unpaired-sampling", detail, false, at)
 }
 
 fn save_image(
@@ -1077,6 +1144,30 @@ mod tests {
     use crate::frame_ring::{new_frame_ring, LatestFrame};
 
     #[test]
+    fn diagnostic_reservation_shares_quota_without_claiming_a_pending_manual_write() {
+        let state = new_sampling();
+        let at = chrono::Local::now();
+        let now = Instant::now();
+        let reserved = reserve_diagnostic(&state, &at, now, 1, 1).unwrap();
+        {
+            let mut guard = state.lock().unwrap();
+            guard.active = true;
+            assert!(guard.at_limit(1));
+            assert!(guard.pending_by_day.is_empty());
+            assert_eq!(guard.saved_today, 0);
+            assert!(!guard.manual_due(now, 1));
+        }
+        drop(reserved); // Full/disconnected queue or failed disk write.
+        assert!(state.lock().unwrap().manual_due(now, 1));
+        reserve_diagnostic(&state, &at, now + Duration::from_secs(2), 1, 1)
+            .unwrap().saved();
+        let guard = state.lock().unwrap();
+        assert!(guard.pending_diagnostics_by_day.is_empty());
+        assert_eq!(guard.saved_today, 1);
+        assert!(guard.at_limit(1));
+    }
+
+    #[test]
     fn sampling_state_throttles_and_caps() {
         let mut s = SamplingState::new();
         let t0 = Instant::now();
@@ -1117,12 +1208,12 @@ mod tests {
         assert!(status.contains("后台待写 1 帧"));
         assert_eq!(rx.try_recv().err(), Some(mpsc::TryRecvError::Empty));
         assert!(s.manual_ticket(now + Duration::from_secs(10), 2).is_none());
-        s.settle_manual(&day, true);
+        s.settle_sample(&day, true, false);
         assert_eq!(s.saved_today, 1);
         assert!(s.pending_by_day.is_empty());
         s.rollover_to("20990101".into());
         s.pending_by_day.insert(day.clone(), 1);
-        s.settle_manual(&day, true);
+        s.settle_sample(&day, true, false);
         assert_eq!(s.saved_today, 0);
     }
 
