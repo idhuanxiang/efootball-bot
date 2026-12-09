@@ -426,7 +426,7 @@ export const PreviewPanel = memo(function PreviewPanel({
         border: dwmState === "on" ? "none" : "1px solid var(--border)",
       }}
     >
-      {dwmState === "on" ? (
+      {dwmState === "on" ? !bare && (
         <span
           className="absolute bottom-1 left-2 text-[10px]"
           style={{ color: "var(--text-muted)", opacity: 0.45 }}
@@ -450,7 +450,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     </div>
   );
 
-  // 画面来源一行：bare 模式下极简单行不折行，为右栏运行日志让出高度。
+  // 来源和手动切换仅保留在完整预览，右栏缩略预览不占一行。
   const sourceLine = (
     <div className="mt-1 flex flex-nowrap items-center justify-between gap-2 text-[11px]" style={{ color: "var(--text-muted)" }}>
       <span className="min-w-0 truncate">
@@ -483,7 +483,6 @@ export const PreviewPanel = memo(function PreviewPanel({
     return (
       <div>
         {screen}
-        {sourceLine}
         {dwmState !== "on" && frame?.black ? (
           <p className="mt-1 text-xs" style={{ color: "var(--warn)" }}>
             当前帧为黑帧（游戏最小化 / 停靠移出屏幕 / 画面未出都可能出黑帧）。

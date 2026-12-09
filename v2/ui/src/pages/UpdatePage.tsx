@@ -1,3 +1,4 @@
+import { Dropdown } from "../components/Dropdown";
 import { useCallback, useEffect, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { listen } from "@tauri-apps/api/event";
@@ -391,25 +392,16 @@ export default function UpdatePage({
             <label className="text-sm" style={{ color: "var(--text-secondary)" }}>
               版本
             </label>
-            <select
+            <Dropdown
               value={version}
-              aria-label="选择版本"
-              onChange={(e) => onVersionChange(e.target.value)}
-              className="rounded-lg px-2 py-1.5 text-sm outline-none"
-              style={{
-                background: "var(--side-left)",
-                color: "var(--text-primary)",
-                border: "1px solid var(--border)",
-              }}
-            >
-              {changelog.versions.map((v) => (
-                <option key={v} value={v}>
-                  {v === (info?.current_version ?? "2.0.0")
-                    ? `${v}（当前版本）`
-                    : v}
-                </option>
-              ))}
-            </select>
+              ariaLabel="选择版本"
+              onChange={onVersionChange}
+              className="rounded-lg px-2 py-1.5 text-sm"
+              options={changelog.versions.map((v) => ({
+                value: v,
+                label: v === (info?.current_version ?? "2.0.0") ? `${v}（当前版本）` : v,
+              }))}
+            />
             {loadingLog ? (
               <span className="text-sm" style={{ color: "var(--text-muted)" }}>
                 读取中…

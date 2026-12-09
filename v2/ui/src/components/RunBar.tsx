@@ -9,7 +9,7 @@ import {
 } from "../api";
 import type { BotModule, BotStatus } from "../api";
 import { useBotStatus } from "../botStatus";
-import { formatLastAction } from "../actionLabels";
+import { formatRunBarAction } from "../actionLabels";
 
 /**
  * A4 全局 RunBar：运行中常驻、任何页面可见可控。
@@ -91,6 +91,7 @@ export function RunBar({ inline = false }: { inline?: boolean }) {
           return `${h}:${m}:${ss}`;
         })();
 
+  const action = formatRunBarAction(status.last_action);
   const activeName =
     modules.find((m) => m.id === status.active_scenario)?.display_name ??
     status.active_scenario ??
@@ -158,8 +159,17 @@ export function RunBar({ inline = false }: { inline?: boolean }) {
         className="runbar-detail hidden shrink-0 text-sm tabular-nums xl:inline"
         style={{ color: "var(--text-muted)" }}
       >
-        {status.matches_done} 场 · 关键 {status.key_matches} 场
+        {status.matches_done} 场
       </span>
+      {action ? (
+        <span
+          className="runbar-detail min-w-0 truncate text-xs"
+          style={{ color: "var(--text-secondary)" }}
+          title={`操作动作：${action}`}
+        >
+          {action}
+        </span>
+      ) : null}
       {elapsedText ? (
         <span
           className="runbar-detail hidden shrink-0 text-sm tabular-nums lg:inline"
@@ -169,16 +179,7 @@ export function RunBar({ inline = false }: { inline?: boolean }) {
           {elapsedText}
         </span>
       ) : null}
-      {status.last_action ? (
-        <span
-          className="runbar-detail min-w-0 flex-1 truncate text-xs"
-          style={{ color: "var(--text-muted)" }}
-        >
-          {formatLastAction(status.last_action)}
-        </span>
-      ) : (
-        <span className="min-w-0 flex-1" />
-      )}
+      <span className="min-w-0 flex-1" />
       {error ? (
         <span className="runbar-detail text-xs" style={{ color: "var(--danger)" }}>
           {error}

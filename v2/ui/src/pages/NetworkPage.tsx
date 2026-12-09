@@ -1,3 +1,4 @@
+import { Dropdown } from "../components/Dropdown";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
   fastgithubApply,
@@ -582,6 +583,17 @@ export default function NetworkPage({
     border: "1px solid var(--border)",
   } as const;
 
+  const showServerTests = view === "all" || view === "ping";
+  const showLiveMonitor = view === "all" || view === "monitor";
+  const measureButton = (
+    <GhostButton onClick={onMeasureAll} disabled={busy !== null}>
+      {busy === "measure" ? "测速中…" : "测速全部"}
+    </GhostButton>
+  );
+  const cancelMeasureButton = busy === "measure" ? (
+    <GhostButton onClick={() => void onMeasureCancel()}>取消测速</GhostButton>
+  ) : null;
+
   return (
     <PageContainer>
       {view === "all" ? (
@@ -593,11 +605,11 @@ export default function NetworkPage({
           </Muted>
         </div>
       ) : null}
-      {view === "all" || view === "ping" || view === "monitor" ? (
+      {showServerTests || showLiveMonitor ? (
       <Card>
         <SectionTitle>{view === "monitor" ? "游戏内连接监控" : "网络状态"}</SectionTitle>
         {/* J1 顶部总览行：游戏服 / GitHub / 更新源三通道状态 + 刷新总览 + GitHub 加速入口（L1）。 */}
-        {status ? (
+        {showServerTests && status ? (
           <div className="mt-3 flex flex-wrap items-center gap-3 text-sm">
             {(
               [
@@ -630,6 +642,8 @@ export default function NetworkPage({
             ) : null}
           </div>
         ) : null}
+        {showLiveMonitor ? (
+        <>
         <div className="mt-4 flex flex-wrap items-center gap-3">
           <span
             className="flex items-center gap-2 rounded-full px-3 py-1.5 text-sm font-semibold"
@@ -657,9 +671,7 @@ export default function NetworkPage({
                 ? "停止监控"
                 : "开始监控"}
           </AccentButton>
-          <GhostButton onClick={onMeasureAll} disabled={busy !== null}>
-            {busy === "measure" ? "测速中…" : "测速全部"}
-          </GhostButton>
+          {showServerTests ? measureButton : null}
           <GhostButton
             disabled={busy !== null}
             onClick={() => void runAction("overlay", async () => {
@@ -669,11 +681,7 @@ export default function NetworkPage({
           >
             {overlayOn ? "关闭悬浮窗" : "游戏内悬浮窗"}
           </GhostButton>
-          {busy === "measure" ? (
-            <GhostButton onClick={() => void onMeasureCancel()}>
-              取消测速
-            </GhostButton>
-          ) : null}
+          {showServerTests ? cancelMeasureButton : null}
         </div>
         {status ? (
           <>
@@ -740,12 +748,26 @@ export default function NetworkPage({
             {error ?? "读取中…"}
           </p>
         )}
+        </>
+        ) : (
+          <div className="mt-3 flex flex-wrap items-center gap-3 text-sm">
+            {measureButton}
+            {cancelMeasureButton}
+            {status ? (
+              <span style={{ color: "var(--text-secondary)" }}>
+                已测节点：{status.servers_tested} / {status.servers_total}
+              </span>
+            ) : (
+              <span style={{ color: "var(--text-secondary)" }}>{error ?? "读取中…"}</span>
+            )}
+          </div>
+        )}
         {error && status ? (
           <p className="mt-3 text-xs" style={{ color: "var(--text-muted)" }}>
             轮询失败：{error}
           </p>
         ) : null}
-        {measureMsg ? (
+        {showServerTests && measureMsg ? (
           <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
             {measureMsg}
           </p>
@@ -758,7 +780,7 @@ export default function NetworkPage({
       </Card>
       ) : null}
 
-      {view === "all" || view === "ping" ? (
+      {showServerTests ? (
       <Card>
         <SectionTitle>目标</SectionTitle>
         <Muted>测速目标：标签 / IP / 端口 / 类型 / 国家·城市 / 最近延迟。</Muted>
@@ -875,18 +897,13 @@ export default function NetworkPage({
           </label>
           <label className="flex flex-col gap-1 text-xs" style={{ color: "var(--text-secondary)" }}>
             类型
-            <select
+            <Dropdown
               value={newKind}
-              onChange={(e) => setNewKind(e.target.value)}
-              className="rounded-lg px-2 py-1.5 text-sm outline-none"
-              style={inputStyle}
-            >
-              {TARGET_KINDS.map((k) => (
-                <option key={k} value={k}>
-                  {k}
-                </option>
-              ))}
-            </select>
+              ariaLabel="类型"
+              onChange={setNewKind}
+              className="rounded-lg px-2 py-1.5 text-sm"
+              options={TARGET_KINDS.map((kind) => ({ value: kind, label: kind }))}
+            />
           </label>
           <label className="flex flex-col gap-1 text-xs" style={{ color: "var(--text-secondary)" }}>
             标签（可选）
@@ -905,7 +922,7 @@ export default function NetworkPage({
       </Card>
       ) : null}
 
-      {view === "all" || view === "monitor" ? (
+      {showLiveMonitor ? (
       <Card>
         <SectionTitle>最近对局</SectionTitle>
         {matchesError ? (

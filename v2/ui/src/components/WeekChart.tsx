@@ -1,3 +1,4 @@
+import { Dropdown } from "./Dropdown";
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import { useMotion } from "../motion";
@@ -612,23 +613,13 @@ export const WeekChart = memo(function WeekChart({
             );
           })}
         </div>
-        <select
+        <Dropdown
           value={mode}
-          aria-label="按模式分段"
-          onChange={(e) => selectMode(e.target.value as ModeId)}
-          className="rounded-lg px-2 py-1 text-sm outline-none"
-          style={{
-            background: "var(--side-left)",
-            color: "var(--text-primary)",
-            border: "1px solid var(--border)",
-          }}
-        >
-          {MODE_OPTIONS.map((o) => (
-            <option key={o.id} value={o.id}>
-              {o.label}
-            </option>
-          ))}
-        </select>
+          ariaLabel="按模式分段"
+          onChange={selectMode}
+          className="rounded-lg px-2 py-1 text-sm"
+          options={MODE_OPTIONS.map((o) => ({ value: o.id, label: o.label }))}
+        />
         <span className="ml-auto flex items-center gap-1">
           <button
             type="button"

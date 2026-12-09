@@ -118,7 +118,6 @@ pub const SESSION_START_MARKER: &str = "=== 会话开始";
 pub const SESSION_END_MARKER: &str = "=== 会话结束";
 
 /// 本程序版本（`src-tauri` 的 `Cargo.toml`，写进会话头与会话开始行）。
-const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const LEVELS: [(&str, u8); 4] = [("debug", 0), ("info", 1), ("warn", 2), ("error", 3)];
 
@@ -330,7 +329,7 @@ impl FileLoggerCore {
                         path.file_name().unwrap_or_default().to_string_lossy(),
                         std::process::id(),
                         chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
-                        APP_VERSION,
+                        crate::app_version::current(),
                         std::env::consts::OS,
                         std::env::consts::ARCH,
                         exe,
@@ -1012,7 +1011,7 @@ mod tests {
         let path = core.current_path().expect("应有当前文件");
         let text = fs::read_to_string(&path).unwrap();
         assert!(
-            text.contains(&format!("version: \"{}\"", env!("CARGO_PKG_VERSION"))),
+            text.contains(&format!("version: \"{}\"", crate::app_version::current())),
             "会话头应有版本"
         );
         assert!(text.contains("os: \""), "会话头应有系统");

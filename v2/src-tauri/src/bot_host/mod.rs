@@ -1677,7 +1677,7 @@ impl BotHost {
             "info",
             format!(
                 "[启动] 应用已就绪：V{}（{}）· 日志目录：{}",
-                env!("CARGO_PKG_VERSION"),
+                crate::app_version::current(),
                 os_version_string(),
                 data_dir.join("logs").display()
             ),
@@ -2178,7 +2178,7 @@ impl BotHost {
                 format!(
                     "{}：场景 {scenario_id} · 版本 {} · pid {} ===",
                     file_log::SESSION_START_MARKER,
-                    env!("CARGO_PKG_VERSION"),
+                    crate::app_version::current(),
                     std::process::id()
                 ),
             );
@@ -4538,7 +4538,7 @@ mod tests {
         assert!(text.contains("=== 会话开始"), "文件应有会话开始行");
         assert!(text.contains("=== 会话结束"), "文件应有会话结束行");
         assert!(
-            text.contains(&format!("version: \"{}\"", env!("CARGO_PKG_VERSION"))),
+            text.contains(&format!("version: \"{}\"", crate::app_version::current())),
             "会话头应有版本"
         );
         assert!(text.contains("os: \""), "会话头应有系统");
@@ -4563,7 +4563,7 @@ mod tests {
         );
         // N14：启动行与原版同款——版本 + 系统 + 日志目录三要素齐全。
         assert!(
-            line.contains(&format!("V{}", env!("CARGO_PKG_VERSION")))
+            line.contains(&format!("V{}", crate::app_version::current()))
                 && line.contains("日志目录："),
             "启动行应含版本与日志目录，实际：{line}"
         );

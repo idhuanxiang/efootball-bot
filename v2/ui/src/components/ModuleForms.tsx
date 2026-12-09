@@ -1,3 +1,4 @@
+import { Dropdown } from "./Dropdown";
 import type { ReactNode } from "react";
 import { useEffect, useState } from "react";
 import { friendlyInvokeError, testSwap } from "../api";
@@ -83,23 +84,13 @@ function StringSelect({
   ariaLabel: string;
 }) {
   return (
-    <select
+    <Dropdown
       value={value}
-      aria-label={ariaLabel}
-      onChange={(e) => onChange(e.target.value)}
-      className="rounded-lg px-2 py-1.5 text-sm outline-none"
-      style={{
-        background: "var(--side-left)",
-        color: "var(--text-primary)",
-        border: "1px solid var(--border)",
-      }}
-    >
-      {options.map((o) => (
-        <option key={o.value} value={o.value}>
-          {o.label}
-        </option>
-      ))}
-    </select>
+      ariaLabel={ariaLabel}
+      onChange={onChange}
+      className="rounded-lg px-2 py-1.5 text-sm"
+      options={options}
+    />
   );
 }
 

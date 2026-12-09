@@ -163,13 +163,6 @@ export default function AboutPage() {
               本项目源于 Dabao#1392 的开源作品；本仓库在移除国服相关功能后，独立面向
               Steam 国际服持续维护与迭代。
             </p>
-            <p className="mt-2 text-sm">
-              原项目仓库：
-              <LinkButton
-                url="https://github.com/abababaaaa/efootball-bot"
-                label="github.com/abababaaaa/efootball-bot"
-              />
-            </p>
           </div>
           <div>
             <div className="text-sm font-semibold">当前维护</div>

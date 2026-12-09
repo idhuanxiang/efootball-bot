@@ -1,3 +1,4 @@
+import { Dropdown } from "../components/Dropdown";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -566,28 +567,18 @@ export default function HomePage({
                     ? `▶ 开始：${lastModeName}`
                     : "▶ 开始：我的联赛"}
               </AccentButton>
-              <select
+              <Dropdown
                 value={switchModule}
-                aria-label="切换模块"
-                onChange={(e) => {
-                  const id = e.target.value;
+                ariaLabel="切换模块"
+                onChange={(id) => {
                   setSwitchModule(id);
                   if (id) onGoBot(id);
                 }}
-                className="rounded-lg px-2 py-2 text-sm outline-none"
-                style={{
-                  background: "var(--side-left)",
-                  color: "var(--text-primary)",
-                  border: "1px solid var(--border)",
-                }}
-              >
-                <option value="">切换模块…</option>
-                {modules.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.display_name}
-                  </option>
-                ))}
-              </select>
+                className="rounded-lg px-2 py-2 text-sm"
+                options={[{ value: "", label: "切换模块…" }, ...modules.map((m) => ({
+                  value: m.id, label: m.display_name,
+                }))]}
+              />
               <GhostButton onClick={() => onGoBot("prematch")}>赛前设置</GhostButton>
             </div>
             {actionMsg ? (
@@ -641,23 +632,13 @@ export default function HomePage({
                     );
                   })}
                 </div>
-                <select
+                <Dropdown
                   value={statsMode}
-                  aria-label="按模式分段"
-                  onChange={(e) => setStatsMode(e.target.value as ModeId)}
-                  className="rounded-lg px-2 py-0.5 text-xs outline-none"
-                  style={{
-                    background: "var(--side-left)",
-                    color: "var(--text-primary)",
-                    border: "1px solid var(--border)",
-                  }}
-                >
-                  {MODE_OPTIONS.map((o) => (
-                    <option key={o.id} value={o.id}>
-                      {o.label}
-                    </option>
-                  ))}
-                </select>
+                  ariaLabel="按模式分段"
+                  onChange={setStatsMode}
+                  className="rounded-lg px-2 py-0.5 text-xs"
+                  options={MODE_OPTIONS.map((o) => ({ value: o.id, label: o.label }))}
+                />
               </div>
             </div>
             <div className="mt-2">

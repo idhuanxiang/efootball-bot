@@ -51,6 +51,14 @@ export function formatLastAction(raw: string | null | undefined): string {
   return BASE_LABELS[raw] ?? raw;
 }
 
+/** The title bar only shows input actions, not the engine's polling/wait cadence. */
+export function formatRunBarAction(raw: string | null | undefined): string {
+  if (!raw) return "";
+  const action = raw.match(/^WaitAfter\(([^,]+),\s*\d+\)$/)?.[1] ?? raw;
+  if (action === "Nothing" || !Object.hasOwn(BASE_LABELS, action)) return "";
+  return BASE_LABELS[action];
+}
+
 export function describeRunStep(
   status: BotStatus | null,
   moduleName?: string,

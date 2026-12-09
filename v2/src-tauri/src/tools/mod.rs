@@ -171,12 +171,9 @@ const CURRENT_LOG_NAME: &str = "efootball-bot.log";
 /// `curl --max-time` 一致）。
 const HTTP_TIMEOUT_SECS: u64 = 15;
 
-/// 当前包版本（`src-tauri/Cargo.toml`，与 `check_update` 的口径一致）。
+/// 当前构建的发布版本（与界面、日志及在线更新一致）。
 pub(crate) fn current_version() -> String {
-    option_env!("EFOOTBALL_APP_VERSION")
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| s.trim().trim_start_matches(['v', 'V']).to_string())
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
+    crate::app_version::current().to_owned()
 }
 
 // ---------------------------------------------------------------------------

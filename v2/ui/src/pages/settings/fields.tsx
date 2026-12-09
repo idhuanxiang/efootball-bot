@@ -1,3 +1,4 @@
+import { Dropdown } from "../../components/Dropdown";
 import { useEffect, useState } from "react";
 
 export function Select({
@@ -12,18 +13,13 @@ export function Select({
   ariaLabel: string;
 }) {
   return (
-    <select
-      value={value}
-      aria-label={ariaLabel}
-      onChange={(e) => onChange(e.target.value)}
-      className="surface-field rounded-lg px-2 py-1.5 text-sm outline-none"
-    >
-      {options.map((o) => (
-        <option key={String(o.value)} value={o.value}>
-          {o.label}
-        </option>
-      ))}
-    </select>
+    <Dropdown
+      value={String(value)}
+      ariaLabel={ariaLabel}
+      onChange={onChange}
+      className="rounded-lg px-2 py-1.5 text-sm"
+      options={options.map((o) => ({ value: String(o.value), label: o.label }))}
+    />
   );
 }
 

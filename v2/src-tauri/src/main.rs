@@ -7,6 +7,7 @@ mod dwm_preview;
 mod elevation;
 mod embedded_assets;
 mod fastgithub;
+mod app_version;
 mod file_log;
 mod frame_ring;
 mod gpu;

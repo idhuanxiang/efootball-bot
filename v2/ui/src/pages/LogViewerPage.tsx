@@ -1,3 +1,4 @@
+import { Dropdown } from "../components/Dropdown";
 import { lineColor, lineRank } from "../logLevel";
 import {
   useCallback,
@@ -309,33 +310,16 @@ export default function LogViewerPage() {
           </p>
         ) : null}
         <div className="mt-3 flex flex-wrap items-center gap-2">
-          <select
+          <Dropdown
             value={selected?.path ?? ""}
-            aria-label="选择日志文件"
+            ariaLabel="选择日志文件"
             disabled={files.length === 0}
-            onChange={(e) => {
-              const f = files.find((x) => x.path === e.target.value) ?? null;
-              setSelected(f);
-            }}
-            className="min-w-0 flex-1 rounded-lg px-2 py-2 text-sm outline-none disabled:opacity-50"
-            style={{
-              background: "var(--side-left)",
-              color: "var(--text-primary)",
-              border: "1px solid var(--border)",
-            }}
-          >
-            {files.length === 0 ? (
-              <option value="">
-                {loadingFiles ? "读取中…" : "暂无日志文件"}
-              </option>
-            ) : (
-              files.map((f) => (
-                <option key={f.path} value={f.path}>
-                  {f.name} ({fmtSize(f.size)})
-                </option>
-              ))
-            )}
-          </select>
+            onChange={(path) => setSelected(files.find((f) => f.path === path) ?? null)}
+            className="min-w-0 flex-1 rounded-lg px-2 py-2 text-sm"
+            options={files.length === 0
+              ? [{ value: "", label: loadingFiles ? "读取中…" : "暂无日志文件" }]
+              : files.map((f) => ({ value: f.path, label: `${f.name} (${fmtSize(f.size)})` }))}
+          />
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
@@ -351,23 +335,13 @@ export default function LogViewerPage() {
               border: "1px solid var(--border)",
             }}
           />
-          <select
+          <Dropdown
             value={filter}
-            aria-label="日志级别过滤"
-            onChange={(e) => setFilter(e.target.value as HistoryFilter)}
-            className="rounded-lg px-2 py-2 text-sm outline-none"
-            style={{
-              background: "var(--side-left)",
-              color: "var(--text-primary)",
-              border: "1px solid var(--border)",
-            }}
-          >
-            {FILTERS.map((f) => (
-              <option key={f.id} value={f.id}>
-                {f.name}
-              </option>
-            ))}
-          </select>
+            ariaLabel="日志级别过滤"
+            onChange={setFilter}
+            className="rounded-lg px-2 py-2 text-sm"
+            options={FILTERS.map((f) => ({ value: f.id, label: f.name }))}
+          />
         </div>
         {linesError ? (
           <p
