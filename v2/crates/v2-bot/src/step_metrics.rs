@@ -76,6 +76,7 @@ pub(crate) struct ActionTiming {
 impl ActionTiming {
     pub(crate) fn is_post_input(&self, next: FrameTiming) -> bool {
         next.seq > self.origin.seq
+            && next.source == Some(FrameCaptureSource::Native)
             && next.captured.is_some_and(|at| at >= self.released.unwrap_or(self.pressed))
     }
 
@@ -150,6 +151,7 @@ mod tests {
         assert!(!action.is_post_input(old));
         assert!(!action.is_post_input(FrameTiming { captured: None, ..old }));
         let valid = FrameTiming { captured: Some(add(160)), ..old };
+        assert!(!action.is_post_input(FrameTiming { source: Some(FrameCaptureSource::GdiCopyComplete), ..valid }));
         assert!(action.is_post_input(valid));
         let line = action.render(Some(valid), "");
         assert!(line.contains("出帧→取到=5.00ms"));
