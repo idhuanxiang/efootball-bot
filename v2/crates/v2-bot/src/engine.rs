@@ -493,6 +493,9 @@ pub struct BotEngine {
     popup_confirm_at: Option<Instant>,
     watch_next_cutscene_confirm: bool,
     cutscene_wait_until: Option<Instant>,
+    // A physical minimum, independent of scenario switches or observation state.
+    next_input_at: Option<Instant>,
+    confirmed_after_release: Option<u64>,
     match_brain: MatchBrain,
     reconnect_watch: ReconnectWatch,
     scenarios: Vec<Box<dyn Scenario>>,
@@ -686,6 +689,8 @@ impl BotEngine {
             popup_confirm_at: None,
             watch_next_cutscene_confirm: false,
             cutscene_wait_until: None,
+            next_input_at: None,
+            confirmed_after_release: None,
             reconnect_watch: ReconnectWatch::new(),
             scenarios: Vec::new(),
             active: None,
@@ -819,6 +824,7 @@ impl BotEngine {
                 self.ambiguous_popup_retry = None;
                 self.popup_confirm_at = None;
                 self.cutscene_wait_until = None;
+                self.confirmed_after_release = None;
                 self.replay_popup_fast_waits = 0;
                 self.match_brain.reset();
                 self.black_streak = 0;
@@ -998,6 +1004,7 @@ impl BotEngine {
         self.popup_confirm_at = None;
         self.watch_next_cutscene_confirm = false;
         self.cutscene_wait_until = None;
+        self.confirmed_after_release = None;
         self.hub_focus_waited = false;
         self.last_ocr_attempt_at = None;
         self.last_match_wake_cue = None;
@@ -1740,7 +1747,7 @@ impl BotEngine {
         &mut self, page: PageKind, obs: &Observation, fresh_ocr: bool,
     ) -> Option<BotAction> {
         let pressed = self.popup_confirm_at?;
-        if Self::confirmed_match_destination(page, obs, fresh_ocr) {
+        if self.remembered_match_destination(page, obs, fresh_ocr) {
             self.popup_confirm_at = None;
             return None;
         }
@@ -1767,6 +1774,37 @@ impl BotEngine {
             && !crate::match_brain::is_skip_overlay(obs)
     }
 
+    fn remembered_match_destination(
+        &mut self, page: PageKind, obs: &Observation, fresh_ocr: bool,
+    ) -> bool {
+        // The same capture key is required even when the text was already read
+        // during the mandatory input gap. Changed/invalid pixels never inherit it.
+        let exact_read = self.confirmed_after_release.is_some()
+            && self.confirmed_after_release == self.last_ocr_frame;
+        let confirmed = Self::confirmed_match_destination(page, obs, fresh_ocr || exact_read);
+        self.confirmed_after_release = if confirmed { self.last_ocr_frame } else { None };
+        confirmed
+    }
+
+    fn input_gap_left(&self, now: Instant) -> Duration {
+        self.next_input_at.map_or(Duration::ZERO, |ready| ready.saturating_duration_since(now))
+    }
+
+    fn gap_observation_wait(
+        &mut self, frame_page: &FramePage<'_>, fresh_ocr: bool, now: Instant,
+    ) -> Option<BotAction> {
+        let gap = self.input_gap_left(now);
+        if gap.is_zero() {
+            self.next_input_at = None;
+            return None;
+        }
+        if self.cutscene_wait_until.is_some() || self.popup_confirm_at.is_some() {
+            let obs = frame_page.obs;
+            self.remembered_match_destination(frame_page.get(&self.match_brain), obs, fresh_ocr);
+        }
+        Some(BotAction::Wait(CUTSCENE_RECHECK_MS.min(gap.as_millis() as u64 + 1)))
+    }
+
     fn can_watch_cutscene_confirm(
         &self, page: PageKind, obs: &Observation, action: &BotAction,
     ) -> bool {
@@ -1787,8 +1825,7 @@ impl BotEngine {
         let remaining = self.cutscene_wait_until?.saturating_duration_since(now);
         let obs = frame_page.obs;
         if remaining.is_zero()
-            || (fresh_ocr && !obs.evidence_stale && !obs.mostly_black
-                && Self::confirmed_match_destination(frame_page.get(&self.match_brain), obs, true))
+            || self.remembered_match_destination(frame_page.get(&self.match_brain), obs, fresh_ocr)
         {
             self.cutscene_wait_until = None;
             return None;
@@ -1820,7 +1857,10 @@ impl BotEngine {
         }
         // During this window the engine may observe, but must not move any
         // scenario/session state or retry A until the new destination is proven.
-        if let Some(wait) = self.cutscene_observation_wait(frame_page, fresh_ocr, Instant::now()) {
+        let now = Instant::now();
+        if let Some(wait) = self.gap_observation_wait(frame_page, fresh_ocr, now)
+            .or_else(|| self.cutscene_observation_wait(frame_page, fresh_ocr, now))
+        {
             if self.paused { self.step_once = false; }
             return wait;
         }
@@ -2268,6 +2308,29 @@ impl BotEngine {
             .is_none_or(|t| t.elapsed().as_millis() >= u128::from(self.idle_tap_next_interval_ms))
     }
 
+    fn press_and_release(
+        &mut self, action: &BotAction, pad: &mut dyn PadSink,
+    ) -> Option<(Instant, Duration)> {
+        if self.step_interrupted() || !self.input_gap_left(Instant::now()).is_zero() {
+            pad.publish(&PadState::neutral());
+            pad.heartbeat(now_ms());
+            return None;
+        }
+        self.liveness_actions += 1;
+        pad.publish(&Self::action_to_pad_state(action.clone()));
+        pad.heartbeat(now_ms());
+        let hold = self.press_hold_ms(action);
+        let interrupted = self.sleep_interruptible(hold);
+        pad.publish(&PadState::neutral());
+        let released_at = Instant::now();
+        // Still retain the minimum gap if a pause interrupts a held key.
+        let gap = Duration::from_millis(self.press_gap_ms(action));
+        if interrupted {
+            pad.heartbeat(now_ms());
+        }
+        Some((released_at, gap))
+    }
+
     /// 执行一个动作：按键类先发布按压态（并刷一次心跳），按
     /// `tap_hold_ms` 后松手，再等 `tap_gap_ms`；`Wait(ms)` 先发一次中性状态
     /// 并刷一次心跳再等；`IdleTap` 按挂机节奏节流按 A（B1：未到随机间隔
@@ -2298,7 +2361,7 @@ impl BotEngine {
                 self.sleep_interruptible(ms);
             }
             BotAction::IdleTap => {
-                if !self.idle_tap_due() {
+                if !self.input_gap_left(Instant::now()).is_zero() || !self.idle_tap_due() {
                     pad.publish(&PadState::neutral());
                     pad.heartbeat(now_ms());
                     return;
@@ -2330,18 +2393,9 @@ impl BotEngine {
                 self.sleep_interruptible(wait_ms);
             }
             _ => {
-                self.liveness_actions += 1;
-                pad.publish(&Self::action_to_pad_state(action.clone()));
-                pad.heartbeat(now_ms());
-                let hold = self.press_hold_ms(&action);
-                let interrupted = self.sleep_interruptible(hold);
-                pad.publish(&PadState::neutral());
-                if interrupted {
-                    pad.heartbeat(now_ms());
-                    return;
+                if let Some((_, gap)) = self.press_and_release(&action, pad) {
+                    self.sleep_interruptible(gap.as_millis() as u64);
                 }
-                let gap = self.press_gap_ms(&action);
-                self.sleep_interruptible(gap);
             }
         }
     }
@@ -3131,6 +3185,14 @@ impl BotEngine {
         source: &mut dyn Capturer,
         pad: &mut dyn PadSink,
     ) -> (BotAction, Duration) {
+        // Re-check at the hardware boundary as well as at scenario decision.
+        if !matches!(action.inner(), BotAction::Nothing | BotAction::Wait(_))
+            && !self.input_gap_left(Instant::now()).is_zero()
+        {
+            pad.publish(&PadState::neutral());
+            pad.heartbeat(now_ms());
+            return (BotAction::Nothing, Duration::ZERO);
+        }
         // A back action from a mis-entered page has the same freshness requirement
         // as a direction or confirmation on the hub.
         let expected = if obs.evidence_stale || obs.mostly_black {
@@ -3153,25 +3215,29 @@ impl BotEngine {
             action
         };
         let adaptive_cutscene = std::mem::take(&mut self.watch_next_cutscene_confirm)
-            && action.is_confirm() && action.wait_ms() == CUTSCENE_CONFIRM_WAIT_MS
-            && !self.cfg.dry_run;
-        // Do not shorten either the physical hold or the configured input gap;
-        // only move the extra post-action wait into an observation-only window.
-        let action = if adaptive_cutscene { BotAction::Confirm } else { action };
-        self.execute(action.clone(), &mut measured);
-        if adaptive_cutscene && !self.step_interrupted() {
-            if let Some(pressed_at) = measured.pressed_at {
-                source.discard_frames_before(pressed_at);
-                // Start at the point where the old 600 ms sleep would begin.
-                self.cutscene_wait_until = Some(Instant::now() + Duration::from_millis(CUTSCENE_CONFIRM_WAIT_MS));
+            && action.is_confirm() && action.wait_ms() == CUTSCENE_CONFIRM_WAIT_MS;
+        let adaptive_popup = std::mem::take(&mut self.watch_next_popup_confirm)
+            && action.is_confirm() && action.wait_ms() == VERIFIED_POPUP_RECHECK_MS;
+        let action = if (adaptive_cutscene || adaptive_popup) && !self.cfg.dry_run {
+            if let Some((released_at, gap)) = self.press_and_release(&BotAction::Confirm, &mut measured) {
+                let ready = released_at + gap;
+                self.next_input_at = Some(ready);
+                self.confirmed_after_release = None;
+                source.discard_frames_before(released_at);
+                if !self.step_interrupted() {
+                    if adaptive_cutscene {
+                        // The original 600 ms fallback starts after the normal gap.
+                        self.cutscene_wait_until = Some(ready + Duration::from_millis(CUTSCENE_CONFIRM_WAIT_MS));
+                    } else {
+                        self.popup_confirm_at = measured.pressed_at;
+                    }
+                }
             }
-        }
-        if std::mem::take(&mut self.watch_next_popup_confirm) && action.is_confirm() {
-            if let Some(pressed_at) = measured.pressed_at {
-                self.popup_confirm_at = Some(pressed_at);
-                source.discard_frames_before(pressed_at);
-            }
-        }
+            BotAction::Confirm
+        } else {
+            self.execute(action.clone(), &mut measured);
+            action
+        };
         if let (Some(pressed_at), Some(expected)) = (measured.pressed_at, expected) {
             source.discard_frames_before(pressed_at);
             let event = NavigationEvent {
@@ -3340,6 +3406,7 @@ impl BotEngine {
         let action = self.tick_frame(&frame_page, fresh_ocr, &mut reread);
         if action == BotAction::Wait(VERIFIED_POPUP_RECHECK_MS)
             || self.popup_confirm_at.is_some() || self.cutscene_wait_until.is_some()
+            || self.next_input_at.is_some()
         {
             // New pixels can trigger an early OCR read without changing the
             // normal sampling interval or polling an unchanged frame faster.
@@ -3865,10 +3932,11 @@ mod tests {
         let (sent, _) = engine.execute_on_observation(action, &old, evidence, 0, &mut source, &mut pad);
         assert_eq!(sent, BotAction::Confirm);
         assert_eq!(pad.0, [PadState::neutral().with_button(buttons::A), PadState::neutral()]);
-        assert!(start.elapsed() >= Duration::from_millis(70), "hold/gap unchanged");
-        assert!(source.0.is_some());
+        assert!(start.elapsed() >= Duration::from_millis(30), "hold unchanged");
+        let released = source.0.unwrap();
+        assert_eq!(engine.next_input_at, Some(released + Duration::from_millis(40)));
         let deadline = engine.cutscene_wait_until.unwrap();
-        assert!(deadline >= source.0.unwrap() + Duration::from_millis(670));
+        assert_eq!(deadline, released + Duration::from_millis(640));
         let t = deadline - Duration::from_millis(300);
         let no_update = empty_obs();
         assert_eq!(engine.cutscene_observation_wait(&FramePage::new(&old), true, t), Some(BotAction::Wait(100)));
@@ -3906,6 +3974,52 @@ mod tests {
             assert!(engine.cutscene_observation_wait(&FramePage::new(&live), true, t).is_none(), "{tier:?} fresh live");
             assert!(engine.cutscene_wait_until.is_none());
         }
+    }
+
+    #[test]
+    fn post_release_gap_checks_new_pixels_but_never_sends_a_second_key_early() {
+        let mut engine = test_engine();
+        let start = Instant::now();
+        let ready = start + Duration::from_secs(1);
+        let settlement = words_obs(&["全场结束", "比赛数据"]);
+        engine.next_input_at = Some(ready);
+        engine.cutscene_wait_until = Some(ready + Duration::from_millis(600));
+        engine.last_ocr_frame = Some(42);
+        let frame = FramePage::new(&settlement);
+        assert_eq!(engine.gap_observation_wait(&frame, true, start), Some(BotAction::Wait(100)));
+        assert_eq!(engine.confirmed_after_release, Some(42));
+        let mut pad = RecordingPad::new();
+        engine.execute(BotAction::Confirm, &mut pad);
+        assert_eq!(engine.liveness_actions, 0, "dispatch did not press during the gap");
+
+        // The capture after the gap may reuse the proof only with identical
+        // pixels and current probes, not a changed or unreadable image.
+        assert!(engine.gap_observation_wait(&frame, false, ready).is_none());
+        engine.last_ocr_frame = Some(43);
+        assert_eq!(engine.cutscene_observation_wait(&frame, false, ready), Some(BotAction::Wait(100)));
+        assert_eq!(engine.confirmed_after_release, None);
+        assert!(engine.cutscene_observation_wait(&frame, true, ready).is_none());
+
+        engine.next_input_at = Some(ready);
+        engine.reset_session();
+        assert_eq!(engine.next_input_at, Some(ready), "switch/reset cannot shorten physical gap");
+    }
+
+    #[test]
+    fn post_release_verified_popup_reuses_identical_proof_after_the_gap() {
+        let mut engine = test_engine();
+        let now = Instant::now();
+        let ready = now + Duration::from_millis(220);
+        let settlement = words_obs(&["全场结束", "比赛数据"]);
+        engine.popup_confirm_at = Some(now);
+        engine.next_input_at = Some(ready);
+        engine.last_ocr_frame = Some(100);
+        let frame = FramePage::new(&settlement);
+        assert!(engine.gap_observation_wait(&frame, true, now).is_some());
+        assert_eq!(engine.confirmed_after_release, Some(100));
+        assert!(engine.gap_observation_wait(&frame, false, ready).is_none());
+        assert!(engine.wait_after_popup_confirm(PageKind::FullTime, &settlement, false).is_none());
+        assert!(engine.popup_confirm_at.is_none());
     }
 
     #[test]
@@ -4289,7 +4403,7 @@ mod tests {
         let confirm = engine.watch_verified_popup_confirm(BotAction::Confirm.with_wait(2000));
         engine.execute_on_observation(confirm, &obs, evidence, 0, &mut source, &mut pad);
         assert!(source.0.is_some());
-        assert_eq!(engine.popup_confirm_at, source.0);
+        assert!(source.0.unwrap() >= engine.popup_confirm_at.unwrap());
         assert!(engine.wait_after_popup_confirm(PageKind::Unknown, &obs, true).is_some());
         engine.popup_confirm_at = Some(Instant::now() - MATCH_POPUP_CONFIRM_COOLDOWN);
         assert!(engine.wait_after_popup_confirm(PageKind::Unknown, &obs, true).is_none());

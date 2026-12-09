@@ -86,7 +86,11 @@ jobs:
         # 损坏模型用例需要更新的 ORT；继续运行同一目标内的弹窗和引擎回归。
         env:
           ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
-        run: cargo test --manifest-path v2/Cargo.toml -p v2-bot --lib --test match_brain --test popup_engine --test scenario_integration --test side_channels -- --skip load_vision_with_corrupt_model_reports_vision_missing
+        run: cargo test --manifest-path v2/Cargo.toml -p v2-bot --lib --test match_brain --test popup_engine --test scenario_integration --test side_channels -- --skip load_vision_with_corrupt_model_reports_vision_missing --skip probe_cost_stays_within_heartbeat_budget
+
+      # Keep the hard wall-clock budget, but do not compete with model inference tests.
+      - name: Check capture probe timing in isolation
+        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --lib probes::tests::probe_cost_stays_within_heartbeat_budget -- --exact --test-threads=1
 
       - name: Scenario tests including repository real-frame fixtures
         env:
