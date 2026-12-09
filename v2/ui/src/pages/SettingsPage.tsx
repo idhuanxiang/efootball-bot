@@ -54,6 +54,12 @@ import type { RowDef, SettingsTabId } from "./settings/helpers";
 import { DecimalField, Select, TextInput } from "./settings/fields";
 export type { SettingsTabId } from "./settings/helpers";
 
+const CAPTURE_NOTES = [
+  "WGC · Windows Graphics Capture（窗口捕获）：直接抓游戏窗口，其他窗口盖在上面时通常仍能抓到。推荐默认使用。",
+  "DXGI · Desktop Duplication（屏幕捕获）：从屏幕取游戏区域，游戏需保持可见；被挡住时也会抓到遮挡内容。",
+  "建议游戏使用无边框窗口。保存后，下次开始挂机时生效。",
+];
+
 const OCR_INTERVAL_NOTES = [
   "此项是常规识别间隔。比赛平稳时至少间隔 4 秒；检测到关键弹窗或过场可提前识别。",
   "菜单画面完全不变且上次识别成功时，会复用结果；焦点仍按当前画面判断。",
@@ -758,16 +764,23 @@ export default function SettingsPage({
         id: "capture",
         section: "捕获与识别",
         title: "画面捕获后端",
-        desc: "WGC：Windows 官方后台捕获（Discord/OBS 同款），游戏被遮挡、操作其他软件时照常挂机；DXGI：速度略快，但窗口必须可见，会被遮挡。游戏建议无边框窗口；更改在下次开始挂机时生效。",
-        keywords: "捕获 后端 dxgi wgc 画面 截图 capture",
+        desc: (
+          <>
+            {CAPTURE_NOTES.map((note) => (
+              <span className="block" key={note}>{note}</span>
+            ))}
+          </>
+        ),
+        descText: CAPTURE_NOTES.join(" "),
+        keywords: "捕获 后端 dxgi wgc 画面 截图 窗口捕获 屏幕捕获 capture desktop duplication",
         paths: ["CaptureMode"],
         render: (d, p) => (
           <Select
             value={d.CaptureMode ?? 1}
             ariaLabel="画面捕获后端"
             options={[
-              { value: 1, label: "WGC（默认）" },
-              { value: 0, label: "DXGI" },
+              { value: 1, label: "窗口捕获 / WGC（默认）" },
+              { value: 0, label: "屏幕捕获 / DXGI" },
             ]}
             onChange={(v) =>
               p((c) => {
