@@ -205,6 +205,8 @@ const AMBIGUOUS_POPUP_TIMEOUT: Duration = Duration::from_secs(10);
 const AMBIGUOUS_POPUP_RETRIES: u8 = 3;
 const MATCH_POPUP_FAST_RECHECKS: u8 = 2;
 const MATCH_POPUP_CONFIRM_COOLDOWN: Duration = Duration::from_secs(2);
+const CUTSCENE_CONFIRM_WAIT_MS: u64 = 600;
+const CUTSCENE_RECHECK_MS: u64 = 100;
 const AMBIGUOUS_POPUP_NOTE: &str =
     "弹窗疑似有多个按钮，但复读后仍无法确认按钮和焦点。为避免误操作已停止挂机；请手动处理弹窗再重新开始。";
 
@@ -489,6 +491,8 @@ pub struct BotEngine {
     replay_popup_fast_waits: u8,
     watch_next_popup_confirm: bool,
     popup_confirm_at: Option<Instant>,
+    watch_next_cutscene_confirm: bool,
+    cutscene_wait_until: Option<Instant>,
     match_brain: MatchBrain,
     reconnect_watch: ReconnectWatch,
     scenarios: Vec<Box<dyn Scenario>>,
@@ -680,6 +684,8 @@ impl BotEngine {
             replay_popup_fast_waits: 0,
             watch_next_popup_confirm: false,
             popup_confirm_at: None,
+            watch_next_cutscene_confirm: false,
+            cutscene_wait_until: None,
             reconnect_watch: ReconnectWatch::new(),
             scenarios: Vec::new(),
             active: None,
@@ -812,6 +818,7 @@ impl BotEngine {
                 self.popup.reset();
                 self.ambiguous_popup_retry = None;
                 self.popup_confirm_at = None;
+                self.cutscene_wait_until = None;
                 self.replay_popup_fast_waits = 0;
                 self.match_brain.reset();
                 self.black_streak = 0;
@@ -989,6 +996,8 @@ impl BotEngine {
         self.replay_popup_fast_waits = 0;
         self.watch_next_popup_confirm = false;
         self.popup_confirm_at = None;
+        self.watch_next_cutscene_confirm = false;
+        self.cutscene_wait_until = None;
         self.hub_focus_waited = false;
         self.last_ocr_attempt_at = None;
         self.last_match_wake_cue = None;
@@ -1731,16 +1740,7 @@ impl BotEngine {
         &mut self, page: PageKind, obs: &Observation, fresh_ocr: bool,
     ) -> Option<BotAction> {
         let pressed = self.popup_confirm_at?;
-        let positive_destination = match page {
-            PageKind::InMatch => obs.probes.pitch_like && crate::match_brain::has_live_match_hud(obs),
-            PageKind::FullTime => crate::match_brain::is_settlement_evidence(obs),
-            _ => false,
-        };
-        if fresh_ocr && !obs.evidence_stale && !obs.mostly_black && positive_destination
-            && !obs.probes.unlabelled_popup_button && obs.popup_buttons.is_empty()
-            && !crate::match_brain::is_replay_cutscene(obs)
-            && !crate::match_brain::is_skip_overlay(obs)
-        {
+        if Self::confirmed_match_destination(page, obs, fresh_ocr) {
             self.popup_confirm_at = None;
             return None;
         }
@@ -1750,6 +1750,50 @@ impl BotEngine {
             return None; // Preserve the previous two-second fallback and re-decide.
         }
         Some(BotAction::Wait(VERIFIED_POPUP_RECHECK_MS.min(remaining.as_millis() as u64 + 1)))
+    }
+
+    fn confirmed_match_destination(page: PageKind, obs: &Observation, fresh_ocr: bool) -> bool {
+        if !fresh_ocr || obs.evidence_stale || obs.mostly_black
+            || obs.probes.unlabelled_popup_button || !obs.popup_buttons.is_empty()
+        {
+            return false;
+        }
+        let positive_destination = match page {
+            PageKind::InMatch => obs.probes.pitch_like && crate::match_brain::has_live_match_hud(obs),
+            PageKind::FullTime => crate::match_brain::is_settlement_evidence(obs),
+            _ => false,
+        };
+        positive_destination && !crate::match_brain::is_replay_cutscene(obs)
+            && !crate::match_brain::is_skip_overlay(obs)
+    }
+
+    fn can_watch_cutscene_confirm(
+        &self, page: PageKind, obs: &Observation, action: &BotAction,
+    ) -> bool {
+        action.is_confirm() && action.wait_ms() == CUTSCENE_CONFIRM_WAIT_MS
+            && matches!(page, PageKind::InMatch | PageKind::HasConfirm | PageKind::Unknown)
+            && self.match_popup_fast_context()
+            && !obs.evidence_stale && !obs.mostly_black
+            && !obs.probes.unlabelled_popup_button && obs.popup_buttons.len() < 2
+            && !crate::match_brain::is_game_settings_dialog(obs)
+            && !crate::match_brain::is_difficulty_choice(obs)
+            && !crate::match_brain::is_login_reward_overlay(obs)
+            && (crate::match_brain::is_replay_cutscene(obs) || crate::match_brain::is_skip_overlay(obs))
+    }
+
+    fn cutscene_observation_wait(
+        &mut self, frame_page: &FramePage<'_>, fresh_ocr: bool, now: Instant,
+    ) -> Option<BotAction> {
+        let remaining = self.cutscene_wait_until?.saturating_duration_since(now);
+        let obs = frame_page.obs;
+        if remaining.is_zero()
+            || (fresh_ocr && !obs.evidence_stale && !obs.mostly_black
+                && Self::confirmed_match_destination(frame_page.get(&self.match_brain), obs, true))
+        {
+            self.cutscene_wait_until = None;
+            return None;
+        }
+        Some(BotAction::Wait(CUTSCENE_RECHECK_MS.min(remaining.as_millis() as u64 + 1)))
     }
 
     fn tick_with_fragment_reread(
@@ -1765,6 +1809,7 @@ impl BotEngine {
     ) -> BotAction {
         let obs = frame_page.obs;
         self.watch_next_popup_confirm = false;
+        self.watch_next_cutscene_confirm = false;
         if self.stopped {
             // G12：停止时每日统计 end_session 落盘（幂等：无会话时只刷盘）。
             self.end_daily_session();
@@ -1772,6 +1817,12 @@ impl BotEngine {
         }
         if self.paused && !self.step_once {
             return BotAction::Nothing;
+        }
+        // During this window the engine may observe, but must not move any
+        // scenario/session state or retry A until the new destination is proven.
+        if let Some(wait) = self.cutscene_observation_wait(frame_page, fresh_ocr, Instant::now()) {
+            if self.paused { self.step_once = false; }
+            return wait;
         }
         // 不把旧词块/检测与新像素混用。等当前帧完成推理后，才让场景推进
         // 状态或消费队列（仅在 execute 丢弃按键会让状态机误认为已执行）。
@@ -2113,6 +2164,8 @@ impl BotEngine {
             if !matches!(match_action.inner(), BotAction::PressX) {
                 self.title_grace.clear();
             }
+            self.watch_next_cutscene_confirm =
+                self.can_watch_cutscene_confirm(current_page, obs, &match_action);
             return match_action;
         }
 
@@ -3099,7 +3152,20 @@ impl BotEngine {
         } else {
             action
         };
+        let adaptive_cutscene = std::mem::take(&mut self.watch_next_cutscene_confirm)
+            && action.is_confirm() && action.wait_ms() == CUTSCENE_CONFIRM_WAIT_MS
+            && !self.cfg.dry_run;
+        // Do not shorten either the physical hold or the configured input gap;
+        // only move the extra post-action wait into an observation-only window.
+        let action = if adaptive_cutscene { BotAction::Confirm } else { action };
         self.execute(action.clone(), &mut measured);
+        if adaptive_cutscene && !self.step_interrupted() {
+            if let Some(pressed_at) = measured.pressed_at {
+                source.discard_frames_before(pressed_at);
+                // Start at the point where the old 600 ms sleep would begin.
+                self.cutscene_wait_until = Some(Instant::now() + Duration::from_millis(CUTSCENE_CONFIRM_WAIT_MS));
+            }
+        }
         if std::mem::take(&mut self.watch_next_popup_confirm) && action.is_confirm() {
             if let Some(pressed_at) = measured.pressed_at {
                 self.popup_confirm_at = Some(pressed_at);
@@ -3272,7 +3338,9 @@ impl BotEngine {
             Some(Self::enrich_fragment_ocr(base, frame, words))
         };
         let action = self.tick_frame(&frame_page, fresh_ocr, &mut reread);
-        if action == BotAction::Wait(VERIFIED_POPUP_RECHECK_MS) || self.popup_confirm_at.is_some() {
+        if action == BotAction::Wait(VERIFIED_POPUP_RECHECK_MS)
+            || self.popup_confirm_at.is_some() || self.cutscene_wait_until.is_some()
+        {
             // New pixels can trigger an early OCR read without changing the
             // normal sampling interval or polling an unchanged frame faster.
             self.pending_ui_refresh = true;
@@ -3756,6 +3824,87 @@ mod tests {
         Observation {
             words,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cutscene_wait_preserves_input_and_original_fallback() {
+        #[derive(Default)]
+        struct Source(Option<Instant>);
+        impl Capturer for Source {
+            fn next_frame(&mut self, _: u32) -> io::Result<Option<Frame>> { Ok(None) }
+            fn backend_name(&self) -> &'static str { "cutscene fixture" }
+            fn recycle(&mut self, _: Vec<u8>) {}
+            fn discard_frames_before(&mut self, at: Instant) { self.0 = Some(at); }
+        }
+        #[derive(Default)]
+        struct Pad(Vec<PadState>);
+        impl PadSink for Pad {
+            fn publish(&mut self, s: &PadState) { self.0.push(*s); }
+            fn heartbeat(&mut self, _: u64) {}
+            fn panic_release(&mut self) {}
+        }
+
+        let mut cfg = AppConfig::default();
+        cfg.timing.human_pacing_enabled = false;
+        cfg.timing.tap_hold_ms = 30;
+        cfg.timing.tap_gap_ms = 40;
+        let mut engine = BotEngine::new(cfg);
+        let mut pad = Pad::default();
+        let mut source = Source::default();
+        let old = words_obs(&["比赛回放"]);
+        engine.match_brain.observe_page(PageKind::InMatch, &old);
+        let action = BotAction::Confirm.with_wait(CUTSCENE_CONFIRM_WAIT_MS);
+        assert!(engine.can_watch_cutscene_confirm(PageKind::HasConfirm, &old, &action));
+        assert!(!engine.can_watch_cutscene_confirm(PageKind::MatchPause, &old, &action));
+        assert!(!engine.can_watch_cutscene_confirm(PageKind::HasConfirm, &words_obs(&["付款确认"]), &action));
+
+        engine.watch_next_cutscene_confirm = true;
+        let start = Instant::now();
+        let evidence = FrameEvidence::from_observation(&old, true, false, false);
+        let (sent, _) = engine.execute_on_observation(action, &old, evidence, 0, &mut source, &mut pad);
+        assert_eq!(sent, BotAction::Confirm);
+        assert_eq!(pad.0, [PadState::neutral().with_button(buttons::A), PadState::neutral()]);
+        assert!(start.elapsed() >= Duration::from_millis(70), "hold/gap unchanged");
+        assert!(source.0.is_some());
+        let deadline = engine.cutscene_wait_until.unwrap();
+        assert!(deadline >= source.0.unwrap() + Duration::from_millis(670));
+        let t = deadline - Duration::from_millis(300);
+        let no_update = empty_obs();
+        assert_eq!(engine.cutscene_observation_wait(&FramePage::new(&old), true, t), Some(BotAction::Wait(100)));
+        assert_eq!(engine.cutscene_observation_wait(&FramePage::new(&no_update), true, t), Some(BotAction::Wait(100)));
+        let stale = Observation { evidence_stale: true, ..words_obs(&["全场结束"]) };
+        assert_eq!(engine.cutscene_observation_wait(&FramePage::new(&stale), true, t), Some(BotAction::Wait(100)));
+        let black = Observation { mostly_black: true, ..Default::default() };
+        assert_eq!(engine.cutscene_observation_wait(&FramePage::new(&black), true, t), Some(BotAction::Wait(100)));
+        let poll = engine.tick(&old);
+        assert!(matches!(poll, BotAction::Wait(_)));
+        engine.execute(poll, &mut pad);
+        assert_eq!(pad.0.iter().filter(|p| **p != PadState::neutral()).count(), 1);
+        assert!(engine.cutscene_observation_wait(&FramePage::new(&old), true, deadline).is_none());
+        assert!(engine.cutscene_wait_until.is_none());
+    }
+
+    #[test]
+    fn cutscene_wait_releases_only_on_fresh_real_destination() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        for tier in [v2_core::config::OcrModelTier::Tiny, v2_core::config::OcrModelTier::Small] {
+            let mut vision = Vision::from_models_dir(
+                &repo.join("src/EfootballBot/models"),
+                v2_vision::Ep::Cpu,
+                v2_vision::VisionOptions { tier, ..Default::default() },
+            ).expect("shipping models");
+            let now = Instant::now();
+            let live = test_engine().observe(&match_wake_fixture("inmatch_user_1.png"), &mut vision).unwrap();
+            let replay = test_engine().observe(&match_wake_fixture("inmatch_popup_tr.png"), &mut vision).unwrap();
+            let mut engine = test_engine();
+            engine.match_brain.observe_page(PageKind::InMatch, &live);
+            engine.cutscene_wait_until = Some(now + Duration::from_millis(600));
+            let t = now + Duration::from_millis(150);
+            assert_eq!(engine.cutscene_observation_wait(&FramePage::new(&replay), true, t), Some(BotAction::Wait(100)), "{tier:?} replay");
+            assert_eq!(engine.cutscene_observation_wait(&FramePage::new(&live), false, t), Some(BotAction::Wait(100)), "{tier:?} cached live");
+            assert!(engine.cutscene_observation_wait(&FramePage::new(&live), true, t).is_none(), "{tier:?} fresh live");
+            assert!(engine.cutscene_wait_until.is_none());
         }
     }
 
