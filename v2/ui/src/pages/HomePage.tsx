@@ -382,7 +382,7 @@ export default function HomePage({
     : readyAllOk
       ? "环境状态 · 全部就绪"
       : !ready.capture_ok
-        ? "环境状态 · 捕获不可用"
+        ? "环境状态 · 未检测到 WGC 支持"
         : !ready.ocr_ok
           ? "环境状态 · OCR 不可用"
           : !ready.pad_ok
@@ -391,7 +391,7 @@ export default function HomePage({
   // 就绪横幅文案（原版 HomeViewModel.Readiness() 口径）：缺项逐条列出。
   const readyProblems = ready
     ? [
-        !ready.capture_ok ? "后台捕获不可用" : "",
+        !ready.capture_ok ? "未检测到 WGC 后台捕获支持" : "",
         !ready.ocr_ok ? "OCR 不可用" : "",
         !ready.pad_ok ? "缺手柄驱动" : "",
         !ready.game_found ? "未找到 eFootball 窗口，请先启动游戏" : "",
