@@ -141,7 +141,7 @@ export const SCHEMA_DEFAULTS: AppConfig = {
   VirtualDisplayPark: { Enabled: false },
   Schedule: { Enabled: false, StartTime: "09:00", EndTime: "23:30", DailyCapHours: 6, DriftMinutes: 20 },
   PostMatchActivity: { AutoAdvanceWeeklyTasks: false },
-  VisionSidecar: { Enabled: false },
+  VisionSidecar: { ModelsDir: "", Ep: "auto" },
   UnlimitedOcr: { Endpoint: "http://127.0.0.1:10000/v1/chat/completions" },
   OcrPerf: { DetLimitSideLength: 0, LineReread: false },
   Pad: { Backend: 1 },

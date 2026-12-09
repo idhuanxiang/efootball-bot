@@ -307,13 +307,13 @@ fn parse_changelog(text: &str) -> Vec<(String, String)> {
     out
 }
 
-/// 模型目录：配置里 `VisionSidecar.ModelsDir` 优先，否则 exe 旁 models
+/// 模型目录：进程内配置里的 `ModelsDir`（历史段名 `VisionSidecar`） 优先，否则 exe 旁 models
 ///（与 `worker_loop_windows` 的口径一致）。
 #[cfg(not(target_os = "windows"))]
 fn models_dir(host: &BotHost) -> PathBuf {
     let cfg = host.load_config();
-    if !cfg.vision_sidecar.models_dir.trim().is_empty() {
-        return PathBuf::from(&cfg.vision_sidecar.models_dir);
+    if !cfg.vision_runtime.models_dir.trim().is_empty() {
+        return PathBuf::from(&cfg.vision_runtime.models_dir);
     }
     let data_dir = host.data_dir();
     data_dir
@@ -921,7 +921,7 @@ fn readiness_inner(host: &BotHost, app: Option<&AppHandle>) -> Readiness {
 
     // OCR：只查模型文件在不在（平台无关的文件检查，不跑推理）。
     #[cfg(target_os = "windows")]
-    let models = crate::bot_host::resolve_models_dir(&cfg.vision_sidecar.models_dir, host.data_dir());
+    let models = crate::bot_host::resolve_models_dir(&cfg.vision_runtime.models_dir, host.data_dir());
     #[cfg(not(target_os = "windows"))]
     let models = models_dir(host);
     let yolo = models.join("yolo").join("yolo26n.onnx");
@@ -1557,15 +1557,15 @@ fn ensure_model_pack_inner(app: AppHandle, host: &BotHost) -> Result<OkMessage, 
     // Linux 上没有 `resolve_models_dir`（Windows-only），保留旧口径。
     #[cfg(target_os = "windows")]
     let models_dir =
-        crate::bot_host::resolve_models_dir(&cfg.vision_sidecar.models_dir, host.data_dir());
+        crate::bot_host::resolve_models_dir(&cfg.vision_runtime.models_dir, host.data_dir());
     #[cfg(not(target_os = "windows"))]
-    let models_dir = if cfg.vision_sidecar.models_dir.trim().is_empty() {
+    let models_dir = if cfg.vision_runtime.models_dir.trim().is_empty() {
         host.data_dir()
             .parent()
             .map(|p| p.join("models"))
             .unwrap_or_else(|| host.data_dir().join("models"))
     } else {
-        PathBuf::from(&cfg.vision_sidecar.models_dir)
+        PathBuf::from(&cfg.vision_runtime.models_dir)
     };
     let yolo = models_dir.join("yolo").join("yolo26n.onnx");
     let yolo_classes = models_dir.join("yolo").join("classes.txt");

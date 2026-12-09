@@ -427,8 +427,9 @@ export interface LearningConfig {
   [key: string]: unknown;
 }
 
-export interface VisionSidecarConfig {
-  Enabled?: boolean;
+export interface VisionRuntimeConfig {
+  ModelsDir?: string;
+  Ep?: string;
   [key: string]: unknown;
 }
 
@@ -500,7 +501,8 @@ export interface AppConfig {
   Monitor?: MonitorConfig;
   FrameDump?: FrameDumpConfig;
   Learning?: LearningConfig;
-  VisionSidecar?: VisionSidecarConfig;
+  /** 历史 JSON 段名，设置实际用于进程内推理。 */
+  VisionSidecar?: VisionRuntimeConfig;
   UnlimitedOcr?: UnlimitedOcrConfig;
   OcrPerf?: OcrPerfConfig;
   Pad?: PadConfig;

@@ -206,7 +206,8 @@ fn pack_embedded_resources(stage: &Path, changelog: Option<&Path>, out_dir: &Pat
 
     let mut entries: Vec<(String, PathBuf)> = Vec::new();
     collect_files_rel(stage, stage, &mut entries);
-    // Exclude legacy files left in the staging directory by older builds.
+    // Defensive filter: the V2 package uses in-process vision. Never embed a
+    // standalone worker left behind when reusing a staging directory.
     entries.retain(|(rel, _)| {
         !rel.starts_with("simd-paddle/")
             && !rel.starts_with("models/v5/")

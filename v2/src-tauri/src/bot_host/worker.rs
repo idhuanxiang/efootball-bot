@@ -479,7 +479,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         ),
     }
 
-    // 模型目录：配置里 `VisionSidecar.ModelsDir` 优先，否则按安装/开发布局找。
+    // 模型目录：进程内配置里的 `ModelsDir`（历史段名 `VisionSidecar`） 优先，否则按安装/开发布局找。
     // 视觉选项一并从 `AppConfig.ocr_perf` 取（C12 接线）；手柄后端与接管开关
     // 也在这里一次读出（W3-B(b)(c)(d)）。
     let (
@@ -495,7 +495,7 @@ fn worker_loop_windows(deps: LoopDeps) {
             return;
         };
         let cfg = e.config();
-        let models = resolve_models_dir(&cfg.vision_sidecar.models_dir, &data_dir);
+        let models = resolve_models_dir(&cfg.vision_runtime.models_dir, &data_dir);
         let options = VisionOptions {
             det_limit: cfg.ocr_perf.det_limit_side_length.max(0) as u32,
             line_reread: cfg.ocr_perf.line_reread,
@@ -512,7 +512,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         let wgc = cfg.capture_mode == v2_core::config::CaptureMode::Wgc;
         (
             models,
-            cfg.vision_sidecar.ep.clone(),
+            cfg.vision_runtime.ep.clone(),
             options,
             wgc,
             cfg.pad.backend,

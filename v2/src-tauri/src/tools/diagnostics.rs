@@ -228,7 +228,7 @@ Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000,1001,1002; StartT
   Where-Object {
     $_.ProviderName -in ('Application Error','Windows Error Reporting','Application Hang') -and
       @($_.Properties | Where-Object {
-        [string]($_.Value) -match '(?i)(?:^|[\\/])(?:EfootballBot(?:-[A-Za-z0-9.-]+)?|efootball-bot|eFootball|vision-svc|SimdPaddleWorker)\.exe$'
+        [string]($_.Value) -match '(?i)(?:^|[\\/])(?:EfootballBot(?:-[A-Za-z0-9.-]+)?|efootball-bot|eFootball|SimdPaddleWorker)\.exe$'
       }).Count -gt 0
   } |
   Select-Object -First 10 |

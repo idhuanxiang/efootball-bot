@@ -1125,44 +1125,34 @@ impl AppearanceConfig {
     }
 }
 
-/// Rust 视觉 sidecar（vision-svc）配置，对应 C# `VisionSidecarConfig`。默认关闭。
+/// 进程内视觉配置。JSON 仍使用历史键 VisionSidecar，避免旧配置丢失模型目录或 EP。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
-pub struct VisionSidecarConfig {
-    /// 总开关。默认关。
-    pub enabled: bool,
-    /// vision-svc.exe 路径；空 = 自动查找。
-    pub exe_path: String,
-    /// models 目录；空 = 自动查找。
+pub struct VisionRuntimeConfig {
+    /// 模型目录；空 = 按当前安装布局查找。
     pub models_dir: String,
-    /// 捕获后端："auto"（默认）/ "dxgi" / "wgc"。
-    pub backend: String,
-    /// 目标抓帧率（Desktop Duplication 有变化才会出帧，这里只是上限）。
-    pub fps: i32,
-    /// 是否用 sidecar 接管画面捕获（关闭则只用它的推理能力）。
-    pub use_for_capture: bool,
-    /// 是否用 sidecar 跑 YOLO 检测。默认关（走进程内 YOLO）。
-    pub use_for_yolo: bool,
-    /// 把 sidecar 的 stdout/stderr 也打进日志（排障用）。
-    pub verbose: bool,
-    /// 推理执行后端："auto"（默认，Windows 上优先 DirectML，不可用时回落 CPU）/ "cpu" / "dml"。
+    /// 进程内推理执行后端，如 auto / cpu / dml / cuda。
     pub ep: String,
-    /// 未知字段，往返保留。
-    #[serde(flatten)]
+    /// 保留真正未知的字段，不再回写独立侧车的过时字段。
+    #[serde(flatten, deserialize_with = "read_vision_runtime_extra")]
     pub extra: Map<String, Value>,
 }
 
-impl Default for VisionSidecarConfig {
+fn read_vision_runtime_extra<'de, D>(deserializer: D) -> Result<Map<String, Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut extra = Map::<String, Value>::deserialize(deserializer)?;
+    for key in ["Enabled", "ExePath", "Backend", "Fps", "UseForCapture", "UseForYolo", "Verbose"] {
+        extra.remove(key);
+    }
+    Ok(extra)
+}
+
+impl Default for VisionRuntimeConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
-            exe_path: String::new(),
             models_dir: String::new(),
-            backend: "auto".to_string(),
-            fps: 30,
-            use_for_capture: true,
-            use_for_yolo: false,
-            verbose: false,
             ep: "auto".to_string(),
             extra: Map::new(),
         }
@@ -1206,9 +1196,9 @@ pub struct AppConfig {
     /// 推理（ONNX Runtime EP 降级 + YOLO 目标检测）。
     #[serde(default, deserialize_with = "null_as_default")]
     pub inference: InferenceConfig,
-    /// Rust 视觉 sidecar（方案 A）：默认关闭时行为与旧版完全一致。
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub vision_sidecar: VisionSidecarConfig,
+    /// 进程内视觉。兼容历史 wire key，避免改变老安装或回滚时的模型路径。
+    #[serde(rename = "VisionSidecar", default, deserialize_with = "null_as_default")]
+    pub vision_runtime: VisionRuntimeConfig,
     #[serde(default, deserialize_with = "null_as_default")]
     pub yolo: YoloConfig,
     /// OCR 性能档（检测降采样 / 行级重读）：默认全关。
@@ -1316,7 +1306,7 @@ impl Default for AppConfig {
             capture_mode: CaptureMode::Wgc,
             timing: TimingConfig::default(),
             inference: InferenceConfig::default(),
-            vision_sidecar: VisionSidecarConfig::default(),
+            vision_runtime: VisionRuntimeConfig::default(),
             yolo: YoloConfig::default(),
             ocr_perf: OcrPerfConfig::default(),
             frame_dump: FrameDumpConfig::default(),
@@ -1827,6 +1817,30 @@ mod tests {
     use std::time::SystemTime;
 
     #[test]
+    fn retired_sidecar_keys_are_discarded_without_losing_in_process_settings() {
+        let cfg = AppConfig::from_json(r#"{
+            "CaptureMode": 1,
+            "VisionSidecar": {
+                "Enabled": true, "ExePath": "old-worker.exe", "Backend": "dxgi",
+                "Fps": 90, "UseForCapture": true, "UseForYolo": true, "Verbose": true,
+                "ModelsDir": "D:/custom-models", "Ep": "cpu", "FutureOption": {"Value": 7}
+            }
+        }"#).unwrap();
+        assert_eq!(cfg.vision_runtime.models_dir, "D:/custom-models");
+        assert_eq!(cfg.vision_runtime.ep, "cpu");
+        let saved = cfg.to_json_pretty().unwrap();
+        let obj: Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(obj["VisionSidecar"], serde_json::json!({
+            "ModelsDir": "D:/custom-models", "Ep": "cpu", "FutureOption": {"Value": 7}
+        }));
+        let reloaded = AppConfig::from_json(&saved).unwrap();
+        assert_eq!(reloaded.vision_runtime, cfg.vision_runtime);
+        assert_eq!(reloaded.capture_mode, cfg.capture_mode);
+        assert_eq!(AppConfig::from_json(r#"{"VisionSidecar": null}"#).unwrap().vision_runtime,
+                   VisionRuntimeConfig::default());
+    }
+
+    #[test]
     fn daily_stats_migration_preserves_independent_writes() {
         let dir = temp_dir("daily-stats-v2");
         let legacy = dir.join("daily-stats.json");
@@ -1883,17 +1897,7 @@ mod tests {
     "HumanPacingEnabled": true
   },
   "Inference": { "PreferredProvider": "Auto" },
-  "VisionSidecar": {
-    "Enabled": false,
-    "ExePath": "",
-    "ModelsDir": "",
-    "Backend": "auto",
-    "Fps": 30,
-    "UseForCapture": true,
-    "UseForYolo": false,
-    "Verbose": false,
-    "Ep": "auto"
-  },
+  "VisionSidecar": { "ModelsDir": "", "Ep": "auto" },
   "Yolo": {
     "Enabled": true,
     "ScoreThreshold": 0.25,
