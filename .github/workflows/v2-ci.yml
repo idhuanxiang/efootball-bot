@@ -55,6 +55,14 @@ jobs:
       - name: Verify release publish order without publishing
         run: python -B -m unittest discover -s tools -p test_publish_v2_release.py
 
+      - name: Setup .NET for the offline differential patch generator
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build the differential patch generator
+        run: dotnet build tools/PatchGen/PatchGen.csproj -c Release --nologo
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
