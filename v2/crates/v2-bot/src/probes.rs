@@ -540,10 +540,23 @@ pub fn skip_banner_has_check(frame: &Frame, words: &[Word]) -> bool {
 
 /// Cheap, wake-only look at a running match. This never authorizes input or
 /// classifies a popup: a positive hint only asks OCR and YOLO for fresh evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MatchWakeCue {
+    Replay,
+    Dialog,
+    Settlement,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct MatchWakeProbe {
     pub ordinary_pitch: bool,
-    pub popup_hint: bool,
+    pub cue: Option<MatchWakeCue>,
+}
+
+impl MatchWakeProbe {
+    pub fn popup_hint(self) -> bool {
+        self.cue.is_some()
+    }
 }
 
 #[must_use]
@@ -576,11 +589,39 @@ pub(crate) fn probe_match_wake(frame: &Frame) -> MatchWakeProbe {
     let pitch_like = central_green * 10 >= central_total * 3
         || lower_greenish * 10 >= lower_total * 6;
     let mostly_light = central_light * 10 >= central_total * 6;
-    let popup_hint = replay_badge_hint(&px) || centered_panel_hint(&px);
+    let cue = if centered_panel_hint(&px) {
+        // A dialog on top of a replay must never authorize a replay crop.
+        Some(MatchWakeCue::Dialog)
+    } else if replay_badge_hint(&px) {
+        Some(MatchWakeCue::Replay)
+    } else if !pitch_like && settlement_navigation_hint(&px) {
+        Some(MatchWakeCue::Settlement)
+    } else {
+        None
+    };
     MatchWakeProbe {
-        ordinary_pitch: pitch_like && !mostly_light && !popup_hint,
-        popup_hint,
+        ordinary_pitch: pitch_like && !mostly_light && cue.is_none(),
+        cue,
     }
+}
+
+/// Full-time statistics layout: a bright left action tile above its dim
+/// companion, and the dark scoreboard on the right. Wake only; the main
+/// classifier still decides which page arrived and what (if anything) to press.
+fn settlement_navigation_hint(px: &impl Fn(usize, usize) -> (u8, u8, u8)) -> bool {
+    let bright_tile = [7, 20, 29, 38].into_iter()
+        .flat_map(|y| [5, 9, 18, 21].map(|x| px(x, y)))
+        .filter(|&(b, g, r)| b.min(g).min(r) >= 178)
+        .count();
+    let dark_canvas = [32, 46, 61, 77].into_iter()
+        .flat_map(|y| [30, 45, 61, 78, 94].map(|x| px(x, y)))
+        .filter(|&(b, g, r)| b.max(g).max(r) <= 100)
+        .count();
+    let lower_tile = [52, 64, 77].into_iter()
+        .flat_map(|y| [6, 10, 18].map(|x| px(x, y)))
+        .filter(|&(b, g, r)| (23..=100).contains(&b.max(g).max(r)))
+        .count();
+    bright_tile >= 13 && dark_canvas >= 16 && lower_tile >= 6
 }
 
 fn pitch_green((b, g, r): (u8, u8, u8)) -> bool {

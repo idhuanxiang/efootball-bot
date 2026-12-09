@@ -13,6 +13,7 @@ import {
 } from "../api";
 import type { PreviewFrameDto, PreviewStatusDto } from "../api";
 import { openStandaloneWindow } from "../openWindow";
+import { createGuardedPolling, createPollLane } from "../guardedPolling";
 import {
   AccentButton,
   Card,
@@ -42,6 +43,9 @@ const POLL_FLOOR_MS = 500;
 /** DWM 摆位同步周期：窗口拖动/右栏拖宽时跟手，又不至于每帧都发 IPC。 */
 const DWM_SYNC_MS = 300;
 const MODE_KEY = "preview.mode";
+const frameLane = createPollLane();
+const dwmLane = createPollLane();
+const standaloneLane = createPollLane();
 
 type Mode = "dwm" | "frames";
 
@@ -49,9 +53,12 @@ export const PreviewPanel = memo(function PreviewPanel({
   intervalMs,
   standalone = false,
   bare = false,
+  captureEpoch,
 }: {
   /** 设置里的 PreviewIntervalMs（默认 50ms）；帧流轮询下限 500ms。 */
   intervalMs?: number;
+  /** 重启/暂停挂机会话时屏蔽上个状态的捕获结果。 */
+  captureEpoch?: string;
   /** 独立预览窗口内渲染时隐藏“独立窗口”按钮。 */
   standalone?: boolean;
   /**
@@ -72,10 +79,8 @@ export const PreviewPanel = memo(function PreviewPanel({
   const [status, setStatus] = useState<PreviewStatusDto | null>(null);
   const statusRef = useRef<PreviewStatusDto | null>(null);
   const [autoStartError, setAutoStartError] = useState<string | null>(null);
-  const pausedRef = useRef(paused);
-  pausedRef.current = paused;
   const lastAtRef = useRef<string | null>(null);
-  const fetchingFrameRef = useRef(false);
+  const [frameReader] = useState(() => createGuardedPolling(frameLane));
 
   // 画面模式：DWM 优先；用户在面板上切过就记住。
   const [mode, setMode] = useState<Mode>(() =>
@@ -89,60 +94,64 @@ export const PreviewPanel = memo(function PreviewPanel({
 
   const useDwm = mode === "dwm" && dwmState === "on";
 
+  useEffect(() => {
+    frameReader.invalidate();
+    lastAtRef.current = null;
+    statusRef.current = null;
+    setStatus(null);
+    setFrame(null);
+    setError(null);
+  }, [captureEpoch, frameReader]);
+
   // ---- 帧流：DWM 生效时不轮询（省 IPC 与 base64 解码）；DWM 失败/未启用时照旧 ----
-  const fetchFrame = useCallback(async () => {
-    if (pausedRef.current || fetchingFrameRef.current) return;
-    // 主窗最小化/切到后台时（挂机时最常见的状态）别再取帧：即便后端
-    // 已做条件去重，status + 帧两次 IPC 仍在后台每拍跑，白烧 CPU。
-    // 切回可见时下面的 visibilitychange 会立刻补一帧。
-    if (typeof document !== "undefined" && document.hidden) return;
-    fetchingFrameRef.current = true;
+  const fetchFrame = useCallback((refresh = false) => frameReader.run(async (isCurrent) => {
+    if (document.hidden) return;
     try {
-      const s = await previewStatus();
+      const next = await previewStatus();
+      if (!isCurrent()) return;
       const prev = statusRef.current;
       if (
         !prev ||
-        prev.running !== s.running ||
-        prev.error !== s.error ||
-        prev.has_frame !== s.has_frame ||
-        prev.black !== s.black ||
-        prev.stale !== s.stale
+        prev.running !== next.running ||
+        prev.error !== next.error ||
+        prev.has_frame !== next.has_frame ||
+        prev.black !== next.black ||
+        prev.stale !== next.stale
       ) {
-        statusRef.current = s;
-        setStatus(s);
+        statusRef.current = next;
+        setStatus(next);
       }
     } catch {
       /* 状态读失败不挡取帧 */
     }
+    if (!isCurrent()) return;
     try {
-      // 去重在后端做：帧没换就只回 null，不会把整张 base64 PNG
-      //（640×360，约 100–300KB）送进 IPC。这里只在真有新帧时 setState，
-      // 否则 React 重渲染 + img 重新解码上屏就是纯浪费。
-      const f = await previewFrameIfNew(lastAtRef.current);
-      if (!f) return;
-      lastAtRef.current = f.at;
-      setFrame(f);
+      const next = await previewFrameIfNew(lastAtRef.current);
+      if (!isCurrent() || !next) return;
+      lastAtRef.current = next.at;
+      setFrame(next);
       setError(null);
     } catch (err) {
-      setError(friendlyInvokeError(err));
-    } finally {
-      fetchingFrameRef.current = false;
+      if (isCurrent()) setError(friendlyInvokeError(err));
     }
-  }, []);
+  }, refresh), [frameReader]);
 
   useEffect(() => {
-    if (useDwm) return;
-    void fetchFrame();
-    const t = window.setInterval(() => void fetchFrame(), effectiveInterval);
+    if (useDwm || paused) return;
+    const dispose = frameReader.connect();
+    void fetchFrame(true);
+    const timer = window.setInterval(() => void fetchFrame(), effectiveInterval);
     const onVisible = () => {
-      if (!document.hidden) void fetchFrame();
+      if (document.hidden) frameReader.invalidate();
+      else void fetchFrame(true);
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => {
-      window.clearInterval(t);
+      dispose();
+      window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [fetchFrame, effectiveInterval, useDwm]);
+  }, [fetchFrame, frameReader, effectiveInterval, mode, paused, useDwm, captureEpoch]);
 
   // ---- DWM 摆位同步：事件驱动（拖动/调宽/滚动/缩放）+ 帧合流 + 每秒健康自检 ----
   useEffect(() => {
@@ -171,7 +180,9 @@ export const PreviewPanel = memo(function PreviewPanel({
       if (hiddenByClip) return;
       hiddenByClip = true;
       lastKey = "";
-      void previewDwmSetVisible(false).catch(() => {});
+      void dwmLane(async () => {
+        if (!cancelled && hiddenByClip) await previewDwmSetVisible(false);
+      }).catch(() => {});
     };
 
     const syncNow = async () => {
@@ -214,18 +225,22 @@ export const PreviewPanel = memo(function PreviewPanel({
         if (key === lastKey && !hiddenByClip) return;
         lastKey = key;
         hiddenByClip = false;
-        try {
-          const msg = await previewDwmSync(x, y, w, h);
-          if (!cancelled) {
-            setDwmState("on");
-            setDwmMsg(msg);
+        await dwmLane(async () => {
+          if (cancelled || dragging || hiddenByClip || key !== lastKey) return;
+          try {
+            const msg = await previewDwmSync(x, y, w, h);
+            if (!cancelled && !dragging && !hiddenByClip && key === lastKey) {
+              frameReader.invalidate();
+              setDwmState("on");
+              setDwmMsg(msg);
+            }
+          } catch (err) {
+            if (!cancelled && !dragging && !hiddenByClip && key === lastKey) {
+              setDwmState("fail");
+              setDwmMsg(friendlyInvokeError(err));
+            }
           }
-        } catch (err) {
-          if (!cancelled) {
-            setDwmState("fail");
-            setDwmMsg(friendlyInvokeError(err));
-          }
-        }
+        });
       } finally {
         syncing = false;
         if (pendingSync && !cancelled && !dragging) {
@@ -289,22 +304,27 @@ export const PreviewPanel = memo(function PreviewPanel({
 
     // 兜底：300ms 轻同步（捕获纯 CSS 布局变化）+ 1s 源表面健康自检
     let lastHealth = 0;
-    const timer = window.setInterval(async () => {
+    let checkingHealth = false;
+    const timer = window.setInterval(() => {
       if (cancelled || dragging) return;
       scheduleSync();
       const now = Date.now();
-      if (now - lastHealth >= 1000) {
-        lastHealth = now;
-        try {
-          const ok = await previewDwmStatus();
-          if (!cancelled && !ok) {
-            setDwmState("fail");
-            setDwmMsg("游戏画面暂时无合成表面（最小化 / 独占全屏 / 停靠到屏幕外）");
-          }
-        } catch {
-          /* 自检失败不切模式，下一拍再试 */
+      if (checkingHealth || hiddenByClip || now - lastHealth < 1000) return;
+      checkingHealth = true;
+      lastHealth = now;
+      const key = lastKey;
+      void dwmLane(async () => {
+        if (cancelled || dragging || hiddenByClip || !key || key !== lastKey) return;
+        const ok = await previewDwmStatus();
+        if (!cancelled && !dragging && !hiddenByClip && key === lastKey && !ok) {
+          setDwmState("fail");
+          setDwmMsg("游戏画面暂时无合成表面（最小化 / 独占全屏 / 停靠到屏幕外）");
         }
-      }
+      }).catch(() => {
+        /* 自检失败不切模式，下一拍再试 */
+      }).finally(() => {
+        checkingHealth = false;
+      });
     }, DWM_SYNC_MS);
 
     scheduleSync();
@@ -319,14 +339,12 @@ export const PreviewPanel = memo(function PreviewPanel({
       unlistenResize?.();
       unlistenMoved?.();
       unlistenScale?.();
-      void previewDwmDetach();
+      // 先等上一次真正完成，再注销；避免晚到的同步把旧缩略图挂回去。
+      void dwmLane(() => previewDwmDetach()).catch(() => {});
     };
     // dwmState 变化不重跑：失败由 catch 里的 return 终止，成功由 lastKey 保持。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, dwmState === "fail"]);
-
-  // 卸载（切页 / 关窗口）时务必注销，否则缩略图会浮在原位置挡住界面。
-  useEffect(() => () => void previewDwmDetach(), []);
+  }, [mode, dwmState === "fail", frameReader]);
 
   // standalone 窗口：打开即自动开独立预览（否则窗口里永远是“未开启”）；
   // 本窗口启动的预览随窗口关闭而停（挂机页开关已开的则不动）。
@@ -334,7 +352,8 @@ export const PreviewPanel = memo(function PreviewPanel({
     if (!standalone) return;
     let owned = false;
     let cancelled = false;
-    void (async () => {
+    void standaloneLane(async () => {
+      if (cancelled) return;
       try {
         const s = await previewStatus();
         if (cancelled) return;
@@ -345,10 +364,12 @@ export const PreviewPanel = memo(function PreviewPanel({
       } catch (err) {
         if (!cancelled) setAutoStartError(friendlyInvokeError(err));
       }
-    })();
+    });
     return () => {
       cancelled = true;
-      if (owned) void previewStop().catch(() => {});
+      void standaloneLane(async () => {
+        if (owned) await previewStop();
+      }).catch(() => {});
     };
   }, [standalone]);
 
@@ -377,6 +398,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   };
 
   const switchMode = (next: Mode) => {
+    frameReader.invalidate();
     setMode(next);
     setDwmState(next === "dwm" ? "probing" : "fail");
     lastAtRef.current = null;
@@ -385,7 +407,6 @@ export const PreviewPanel = memo(function PreviewPanel({
     } catch {
       /* 隐私模式下存不了，本次运行内仍生效 */
     }
-    if (next === "frames") void previewDwmDetach();
   };
 
   // DWM 生效时框里只留一行占位：缩略图会盖在它上面。若哪台机器上 DWM 缩略图
@@ -489,7 +510,10 @@ export const PreviewPanel = memo(function PreviewPanel({
           </Muted>
         </div>
         <div className="flex flex-wrap gap-2">
-          <GhostButton onClick={() => setPaused((v) => !v)}>
+          <GhostButton onClick={() => {
+            frameReader.invalidate();
+            setPaused((v) => !v);
+          }}>
             {paused ? "继续轮询" : "暂停轮询"}
           </GhostButton>
           {!standalone ? (
@@ -522,7 +546,7 @@ export const PreviewPanel = memo(function PreviewPanel({
       </p>
       {!standalone && dwmState !== "on" ? (
         <div className="mt-2">
-          <AccentButton onClick={() => void fetchFrame()} disabled={paused}>
+          <AccentButton onClick={() => void fetchFrame(true)} disabled={paused}>
             立即取一帧
           </AccentButton>
         </div>

@@ -32,5 +32,6 @@ pub use scenario::Scenario;
 pub mod engine;
 pub mod match_brain;
 mod match_numbers;
+mod match_transition_ocr;
 pub mod popup_brain;
 pub mod scenarios;

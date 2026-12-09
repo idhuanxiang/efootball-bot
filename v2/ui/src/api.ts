@@ -727,9 +727,7 @@ export async function getLogs(limit: number): Promise<LogEntry[]> {
   return call<LogEntry[]>("get_logs", { limit });
 }
 
-export async function netStatus(): Promise<NetStatus> {
-  return call<NetStatus>("net_status");
-}
+export const netStatus = singleFlight(() => call<NetStatus>("net_status"));
 
 /** 打开游戏内延迟悬浮窗（贴着游戏画面右上角，边打边看）。 */
 export async function overlayOpen(): Promise<string> {
@@ -751,7 +749,7 @@ export async function netMeasureAll(): Promise<{ id: number; ms: number }[]> {
 }
 
 export async function netTargets(): Promise<TargetDto[]> {
-  return callTimed<TargetDto[]>("net_targets", 15000);
+  return call<TargetDto[]>("net_targets");
 }
 
 export async function netAddTarget(input: AddTargetInput): Promise<TargetDto> {
@@ -779,7 +777,7 @@ export async function netRecentMatches(): Promise<MatchSummaryDto[]> {
 }
 
 export async function netP2pStatus(): Promise<P2pStatus> {
-  return callTimed<P2pStatus>("net_p2p_status", 15000);
+  return call<P2pStatus>("net_p2p_status");
 }
 
 export async function netP2pEnable(
@@ -1029,9 +1027,7 @@ export async function previewStop(): Promise<void> {
 }
 
 /** 独立预览：状态（在跑/最近错误/有无帧/黑帧/陈旧）。 */
-export async function previewStatus(): Promise<PreviewStatusDto> {
-  return call<PreviewStatusDto>("preview_status");
-}
+export const previewStatus = singleFlight(() => call<PreviewStatusDto>("preview_status"));
 
 /**
  * 实时画面：DWM 零拷贝缩略图（对齐 C# `DwmLivePreview`）。

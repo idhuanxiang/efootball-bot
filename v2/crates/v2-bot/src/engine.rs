@@ -70,7 +70,7 @@ use crate::match_brain::{MatchBrain, PageKind};
 use crate::own_window_guard::looks_like_own_gui;
 use crate::pad_rebuild::{PadRebuildAction, PadRebuildTracker};
 use crate::popup_brain::{PopupBrain, ReconnectVerdict, ReconnectWatch};
-use crate::probes::{compute_screen_probes, inspect_hub_focus, probe_match_wake};
+use crate::probes::{compute_screen_probes, inspect_hub_focus, probe_match_wake, MatchWakeCue};
 use crate::scheduler::SessionScheduler;
 use crate::teaching::TeachingController;
 use crate::title_grace::TitleGrace;
@@ -209,6 +209,8 @@ const STEADY_IN_MATCH_OCR_INTERVAL_MS: u128 = 4_000;
 /// Bound repeat OCR attempts on animated popup frames while bypassing the
 /// normal ~900 ms sampling interval for the first visible transition.
 const POPUP_REREAD_MIN_MS: u128 = 180;
+/// Bound the immediate path if visually different overlays alternate rapidly.
+const MATCH_WAKE_EDGE_FLOOR: Duration = Duration::from_millis(80);
 
 /// 比赛会话超时收尾的原因（P2-8）：5 分钟无比赛特征时，两种成因的
 /// 事后定位完全不同，必须分开记。判据是本场“见过比赛画面的跨度”
@@ -364,6 +366,8 @@ pub struct BotEngine {
     pending_ui_refresh: bool,
     hub_focus_waited: bool,
     last_ocr_attempt_at: Option<Instant>,
+    last_match_wake_cue: Option<MatchWakeCue>,
+    last_match_wake_edge: Option<Instant>,
     /// 上次 OCR 的词块（间隔内复用，避免同帧双跑 OCR）。
     last_words: Vec<Word>,
     /// 当前帧 YOLO 检测缓存（也用于采样标注 G-YOLO.txt）。
@@ -534,6 +538,8 @@ impl BotEngine {
             pending_ui_refresh: false,
             hub_focus_waited: false,
             last_ocr_attempt_at: None,
+            last_match_wake_cue: None,
+            last_match_wake_edge: None,
             last_words: Vec::new(),
             last_detects: Vec::new(),
             last_detect_frame: None,
@@ -809,6 +815,8 @@ impl BotEngine {
         self.pending_ui_refresh = false;
         self.hub_focus_waited = false;
         self.last_ocr_attempt_at = None;
+        self.last_match_wake_cue = None;
+        self.last_match_wake_edge = None;
         self.last_words.clear();
         self.last_detect_frame = None;
         self.last_detects.clear();
@@ -2060,9 +2068,17 @@ impl BotEngine {
             || (self.match_brain.in_match_recently()
                 && matches!(
                     self.last_page,
-                    PageKind::InMatch | PageKind::HasConfirm | PageKind::FullTime
-                ));
+                    PageKind::InMatch | PageKind::MatchPause | PageKind::HasConfirm | PageKind::FullTime
+                ))
+            || (self.last_page == PageKind::Unknown
+                && self.match_active()
+                && self.match_brain.in_match_recently());
         let quick = match_popup_context.then(|| probe_match_wake(frame));
+        // Re-arm on a positively ordinary pitch or after leaving match context.
+        // Do not re-arm across a black frame or a flickering ambiguous overlay.
+        if !match_popup_context || quick.is_some_and(|q| q.ordinary_pitch) {
+            self.last_match_wake_cue = None;
+        }
         let steady_match = was_steady
             && quick.is_some_and(|q| q.ordinary_pitch)
             && !force_ocr
@@ -2071,7 +2087,7 @@ impl BotEngine {
         // The first abnormal frame always wakes immediately. Later animated
         // frames can accelerate OCR below, but with a small retry floor.
         let wakeup_now = was_steady && !steady_match;
-        if wakeup_now || quick.is_some_and(|q| q.popup_hint) {
+        if wakeup_now || quick.is_some_and(|q| q.popup_hint()) {
             self.steady_in_match_streak = 0;
         }
         let interval = if steady_match {
@@ -2098,14 +2114,18 @@ impl BotEngine {
         }
 
         let frame_key = Self::evidence_frame_key(frame);
+        let mostly_black = frame.mostly_black();
         let detect_enabled = self.cfg.yolo.enabled && vision.yolo.is_some();
         let ocr_changed = self.last_ocr_frame != Some(frame_key);
         let popup_or_transition = quick.is_some_and(|q| {
-            q.popup_hint || (self.last_page == PageKind::InMatch && !q.ordinary_pitch)
+            q.popup_hint() || (self.last_page == PageKind::InMatch && !q.ordinary_pitch)
         });
+        let now = Instant::now();
+        let cue = quick.and_then(|q| q.cue);
+        let edge_wake = self.match_wake_edge_due(cue, ocr_changed, now);
         let popup_early = ocr_changed
             && popup_or_transition
-            && !frame.mostly_black()
+            && !mostly_black
             && self
                 .last_ocr_attempt_at
                 .is_none_or(|t| t.elapsed().as_millis() >= POPUP_REREAD_MIN_MS);
@@ -2118,12 +2138,19 @@ impl BotEngine {
         let ocr_due = force_ocr
             || self.step_once
             || wakeup_now
+            || (edge_wake && !mostly_black)
             || periodic
             || popup_early
             || (input_due && ocr_changed)
             || early;
         if ocr_due {
-            self.last_ocr_attempt_at = Some(Instant::now());
+            if let Some(cue) = cue.filter(|_| !mostly_black) {
+                self.last_match_wake_cue = Some(cue);
+                if edge_wake {
+                    self.last_match_wake_edge = Some(now);
+                }
+            }
+            self.last_ocr_attempt_at = Some(now);
             if ocr_changed {
                 self.pending_ui_refresh = false;
             }
@@ -2205,7 +2232,7 @@ impl BotEngine {
             words,
             detects,
             evidence_stale,
-            mostly_black: frame.mostly_black(),
+            mostly_black,
             width: frame.w,
             height: frame.h,
             probes,
@@ -2246,8 +2273,36 @@ impl BotEngine {
                 }
             }
         }
+        // A replay title is tiny. Only a same-frame pairing of the title-bar
+        // and replay-control pixels permits one read of the known title box.
+        if fresh_ocr && cue == Some(MatchWakeCue::Replay) && !looks_like_own_gui(&obs) {
+            let page = self.match_brain.classify_with_probes(&obs, &obs.probes);
+            let start = Instant::now();
+            let mut attempted = false;
+            if let Some(word) = crate::match_transition_ocr::recover_replay_title(
+                frame, &obs, page, |crop| {
+                    attempted = true;
+                    vision.recognize(crop).ok()
+                },
+            ) {
+                let mut augmented = obs.clone();
+                augmented.replace_words(obs.words.iter().cloned().chain([word]).collect());
+                let classified = self.match_brain.classify_with_probes(&augmented, &obs.probes);
+                // Two exact replay titles are recognized by the normal classifier
+                // as HasConfirm. No other page reassignment is allowed.
+                if crate::match_brain::is_replay_cutscene(&augmented)
+                    && (classified == page || classified == PageKind::HasConfirm)
+                {
+                    self.last_words = augmented.words.clone();
+                    obs = augmented;
+                }
+            }
+            if attempted {
+                self.last_ocr_cost = self.last_ocr_cost.map(|time| time + start.elapsed());
+            }
+        }
         // The active scenario can ask for one missing UI label. The full frame
-        // must still agree on the page; popup/transition frames never use a crop.
+        // must still agree on the page; popup/transition frames never use this scenario crop.
         if fresh_ocr
             && !obs.evidence_stale && !obs.mostly_black && !obs.probes.dialog_panel_on_black
             && !looks_like_own_gui(&obs)
@@ -2281,6 +2336,15 @@ impl BotEngine {
         }
         obs.popup_buttons = PopupBrain::find_buttons_with_frame(&obs, frame);
         Ok(ObservedFrame { observation: obs, fresh_ocr, fresh_yolo })
+    }
+
+    fn match_wake_edge_due(&self, cue: Option<MatchWakeCue>, changed: bool, now: Instant) -> bool {
+        changed
+            && cue.is_some()
+            && cue != self.last_match_wake_cue
+            && self.last_match_wake_edge.is_none_or(|last| {
+                now.saturating_duration_since(last) >= MATCH_WAKE_EDGE_FLOOR
+            })
     }
 
     fn early_ui_refresh_due(pending: bool, changed: bool, interval: u128, attempted: Option<Instant>) -> bool {
@@ -3632,10 +3696,10 @@ mod tests {
     fn match_wake_samples_distinguish_live_pitch_replays_and_centered_panels() {
         let pitch = match_wake_fixture("inmatch_user_1.png");
         let live = probe_match_wake(&pitch);
-        assert!(live.ordinary_pitch && !live.popup_hint);
+        assert!(live.ordinary_pitch && !live.popup_hint());
         for name in ["inmatch_popup_tr.png", "postmatch_popup_2.png", "cnmatch/cn_skip_popup.png"] {
             let probe = probe_match_wake(&match_wake_fixture(name));
-            assert!(!probe.ordinary_pitch && probe.popup_hint, "{name}: {probe:?}");
+            assert!(!probe.ordinary_pitch && probe.popup_hint(), "{name}: {probe:?}");
         }
         // This sample is the crowd/goal celebration, not the replay control.
         let celebration = probe_match_wake(&match_wake_fixture("postmatch_popup_1.png"));
@@ -3661,7 +3725,7 @@ mod tests {
             let full = compute_screen_probes(&frame, &[]);
             assert!(full.pitch_like && !full.mostly_light_page && !full.dialog_panel_on_black);
             let quick = probe_match_wake(&frame);
-            assert!(!quick.ordinary_pitch && quick.popup_hint, "{panel:?}: {quick:?}");
+            assert!(!quick.ordinary_pitch && quick.popup_hint(), "{panel:?}: {quick:?}");
         }
     }
 
@@ -3699,6 +3763,106 @@ mod tests {
             assert_eq!(engine.last_ocr_frame, key);
             assert_eq!(engine.last_detect_frame, key);
         }
+    }
+
+    #[test]
+    fn positive_transition_wakes_before_repeat_floor_without_touching_login_or_steady_pitch() {
+        let pitch = match_wake_fixture("inmatch_user_1.png");
+        let replay = match_wake_fixture("inmatch_popup_tr.png");
+        let dialog = match_wake_fixture("cnmatch/cn_skip_popup.png");
+        let final_score = match_wake_fixture("fulltime_user_1.png");
+        assert_eq!(probe_match_wake(&replay).cue, Some(MatchWakeCue::Replay));
+        assert_eq!(probe_match_wake(&dialog).cue, Some(MatchWakeCue::Dialog));
+        assert_eq!(probe_match_wake(&final_score).cue, Some(MatchWakeCue::Settlement));
+        let mut vision = yolo_only_vision(); // Intentionally fail OCR: wake never grants input.
+        let mut engine = steady_match_engine(&pitch);
+        engine.cfg.yolo.enabled = false;
+        engine.steady_in_match_streak = 0;
+        engine.last_page = PageKind::MatchPause;
+        engine.last_ocr_attempt_at = Some(Instant::now());
+        let missed_before = engine.observe(&dialog, &mut vision).unwrap();
+        assert!(engine.last_ocr_cost.is_some(), "fresh pause overlay must beat the retry floor");
+        assert!(missed_before.evidence_stale);
+        assert_eq!(engine.tick(&missed_before), BotAction::Wait(100));
+
+        let mut engine = steady_match_engine(&pitch);
+        engine.cfg.yolo.enabled = false;
+        engine.steady_in_match_streak = 0;
+        engine.last_ocr_attempt_at = Some(Instant::now());
+        let obs = engine.observe(&final_score, &mut vision).unwrap();
+        assert!(engine.last_ocr_cost.is_some(), "new settlement tile wakes without steady streak");
+        assert!(obs.evidence_stale);
+        assert_eq!(engine.tick(&obs), BotAction::Wait(100));
+
+        let mut engine = steady_match_engine(&pitch);
+        engine.cfg.yolo.enabled = false;
+        engine.steady_in_match_streak = 0;
+        engine.last_page = PageKind::NotLoggedIn;
+        engine.last_ocr_attempt_at = Some(Instant::now());
+        let obs = engine.observe(&dialog, &mut vision).unwrap();
+        assert!(obs.evidence_stale);
+        assert!(engine.last_ocr_cost.is_none(), "no match wake on login");
+    }
+
+    #[test]
+    fn match_wake_replay_title_rereads_real_crop_and_rejects_unsafe_contexts() {
+        use crate::match_transition_ocr::recover_replay_title;
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let mut vision = Vision::from_models_dir(
+            &repo.join("src/EfootballBot/models"),
+            v2_vision::Ep::Cpu,
+            v2_vision::VisionOptions::default(),
+        )
+        .expect("load Tiny and YOLO");
+        let frame = match_wake_fixture("inmatch_popup_tr.png");
+        let mut obs = words_obs(&["球员甲"]);
+        let title = recover_replay_title(&frame, &obs, PageKind::Unknown, |crop| {
+            assert!(crop.w < frame.w / 5 && crop.h <= frame.h / 16);
+            vision.recognize(crop).ok()
+        })
+        .expect("real replay title from its bounded crop");
+        assert!((0.070..0.253).contains(&title.x));
+        assert!((0.075..0.125).contains(&title.y));
+        let mut augmented = obs.clone();
+        augmented.replace_words(obs.words.iter().cloned().chain([title.clone()]).collect());
+        assert!(crate::match_brain::is_replay_cutscene(&augmented));
+        let engine = test_engine();
+        assert_eq!(engine.match_brain.classify(&obs), PageKind::Unknown);
+        assert_eq!(engine.match_brain.classify(&augmented), PageKind::HasConfirm);
+        assert!(recover_replay_title(&frame, &obs, PageKind::Unknown, |_| {
+            Some(vec![title.clone(), title.clone()])
+        })
+        .is_none());
+        obs.replace_words(words_obs(&["取消"]).words);
+        assert!(recover_replay_title(&frame, &obs, PageKind::Unknown, |_| {
+            panic!("must not crop with competing controls")
+        })
+        .is_none());
+        obs.replace_words(Vec::new());
+        assert!(recover_replay_title(&frame, &obs, PageKind::Unknown, |_| {
+            panic!("must not crop a frame without any readable full-frame OCR")
+        })
+        .is_none());
+        obs.replace_words(words_obs(&["球员甲"]).words);
+        obs.evidence_stale = true;
+        assert!(recover_replay_title(&frame, &obs, PageKind::Unknown, |_| {
+            panic!("must not crop if full-frame OCR is stale")
+        })
+        .is_none());
+    }
+
+    #[test]
+    fn match_wake_edges_deduplicate_and_bound_flicker() {
+        let mut engine = test_engine();
+        let now = Instant::now();
+        assert!(engine.match_wake_edge_due(Some(MatchWakeCue::Replay), true, now));
+        assert!(!engine.match_wake_edge_due(Some(MatchWakeCue::Replay), false, now));
+        assert!(!engine.match_wake_edge_due(None, true, now));
+        engine.last_match_wake_cue = Some(MatchWakeCue::Replay);
+        engine.last_match_wake_edge = Some(now);
+        assert!(!engine.match_wake_edge_due(Some(MatchWakeCue::Dialog), true, now));
+        assert!(engine.match_wake_edge_due(Some(MatchWakeCue::Dialog), true, now + MATCH_WAKE_EDGE_FLOOR));
+        assert!(!engine.match_wake_edge_due(Some(MatchWakeCue::Replay), true, now + MATCH_WAKE_EDGE_FLOOR));
     }
 
     #[test]

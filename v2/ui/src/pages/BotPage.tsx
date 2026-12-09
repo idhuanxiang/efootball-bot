@@ -1076,7 +1076,11 @@ export default function BotPage({
       ) : null}
       <div className="mt-1.5">
         {previewOn ? (
-          <PreviewPanel bare intervalMs={config?.PreviewIntervalMs} />
+          <PreviewPanel
+            bare
+            intervalMs={config?.PreviewIntervalMs}
+            captureEpoch={`${running}:${paused}:${status?.started_at_ms ?? ""}`}
+          />
         ) : (
           <div
             className="flex h-[176px] w-full flex-col items-center justify-center gap-2 rounded-xl"

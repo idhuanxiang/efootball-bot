@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { friendlyInvokeError, netStatus, overlayClose } from "../api";
 import type { NetStatus } from "../api";
+import { createGuardedPolling, createPollLane } from "../guardedPolling";
 
 /**
  * 游戏内延迟悬浮窗（label = `overlay`，由 `App.tsx` 分流渲染）。
@@ -21,25 +22,33 @@ function delayColor(ms: number, connected: boolean): string {
   return "var(--danger, #e5484d)";
 }
 
+const overlayReadLane = createPollLane();
+
 export default function OverlayPage() {
   const [net, setNet] = useState<NetStatus | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
-    try {
-      setNet(await netStatus());
-      setErr(null);
-    } catch (e) {
-      // 监控没开/后端忙时静默保留上一次读数，不要把悬浮窗变成错误条。
-      setErr(friendlyInvokeError(e));
-    }
-  }, []);
-
+  const [reader] = useState(() => createGuardedPolling(overlayReadLane));
   useEffect(() => {
-    void load();
-    const t = window.setInterval(() => void load(), 1000);
-    return () => window.clearInterval(t);
-  }, [load]);
+    const dispose = reader.connect();
+    const load = (refresh = false) => reader.run(async (isCurrent) => {
+      try {
+        const next = await netStatus();
+        if (!isCurrent()) return;
+        setNet(next);
+        setErr(null);
+      } catch (e) {
+        // 监控没开/后端忙时静默保留上一次读数。
+        if (isCurrent()) setErr(friendlyInvokeError(e));
+      }
+    }, refresh);
+    void load(true);
+    const timer = window.setInterval(() => void load(), 1000);
+    return () => {
+      dispose();
+      window.clearInterval(timer);
+    };
+  }, [reader]);
 
   const connected = net?.connected ?? false;
   const delay = net?.delay_ms ?? -1;

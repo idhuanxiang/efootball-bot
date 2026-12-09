@@ -36,6 +36,7 @@ import {
   Toggle,
 } from "../components/ui";
 import { Modal } from "../components/Modal";
+import { createGuardedPolling, createPollLane, waitForPoll } from "../guardedPolling";
 
 /**
  * 网络页（M4）：net_status 真实数据，1 秒轮询；目标表 CRUD、监控启停、
@@ -176,6 +177,13 @@ const TargetRow = memo(function TargetRow({
   );
 });
 
+const lanes = {
+  status: createPollLane(), targets: createPollLane(), matches: createPollLane(),
+  p2p: createPollLane(), fg: createPollLane(), overlay: createPollLane(),
+};
+const READ_DELAY_MS = 15_000;
+const READ_DELAY_ERROR = new Error("请求超时（15 秒无响应），请检查网络后重试");
+
 export default function NetworkPage({
   onGoGithub,
   view = "all",
@@ -222,94 +230,135 @@ export default function NetworkPage({
   // W6：更新服加速状态（fastgithub_status 标记段是否非空）。
   const [fgApplied, setFgApplied] = useState<boolean | null>(null);
 
-  const loadFgApplied = useCallback(async () => {
+  const [readers] = useState(() => ({
+    status: createGuardedPolling(lanes.status),
+    targets: createGuardedPolling(lanes.targets),
+    matches: createGuardedPolling(lanes.matches),
+    p2p: createGuardedPolling(lanes.p2p),
+    fg: createGuardedPolling(lanes.fg),
+    overlay: createGuardedPolling(lanes.overlay),
+  }));
+  const targetsCountRef = useRef(0);
+  const loadFgApplied = useCallback((refresh = true) => readers.fg.run(async (isCurrent) => {
     try {
       const map = await fastgithubStatus();
-      setFgApplied(Object.keys(map).length > 0);
+      if (isCurrent()) setFgApplied(Object.keys(map).length > 0);
     } catch {
-      setFgApplied(null);
+      if (isCurrent()) setFgApplied(null);
     }
-  }, []);
+  }, refresh), [readers]);
 
-  const loadingStatus = useRef(false);
-  const loadStatus = useCallback(async () => {
-    if (document.hidden || loadingStatus.current) return;
-    loadingStatus.current = true;
+  const loadStatus = useCallback((refresh = true) => readers.status.run(async (isCurrent) => {
+    if (document.hidden) return;
     try {
-      const s = await netStatus();
-      // 1s 轮询：监控没跑时快照几乎不变，不换引用、不重渲染 155 行目标表。
-      setStatus((prev) => (sameNetStatus(prev, s) ? prev : s));
+      const next = await netStatus();
+      if (!isCurrent()) return;
+      // 停止监控时保留同一引用，不重渲染整张目标表。
+      setStatus((prev) => (sameNetStatus(prev, next) ? prev : next));
       setError(null);
     } catch (err) {
-      setError(friendlyInvokeError(err));
-    } finally {
-      loadingStatus.current = false;
+      if (isCurrent()) setError(friendlyInvokeError(err));
     }
-  }, []);
+  }, refresh), [readers]);
 
-  const loadTargets = useCallback(async () => {
+  const loadTargets = useCallback((refresh = true) => readers.targets.run(async (isCurrent) => {
     try {
-      setTargets(await netTargets());
+      const next = await waitForPoll(netTargets, READ_DELAY_MS, () => {
+        if (!isCurrent()) return;
+        setTargetsError(friendlyInvokeError(READ_DELAY_ERROR));
+        setTargetsLoading(false);
+      });
+      if (!isCurrent()) return;
+      targetsCountRef.current = next.length;
+      setTargets(next);
       setTargetsError(null);
     } catch (err) {
-      setTargetsError(friendlyInvokeError(err));
+      if (isCurrent()) setTargetsError(friendlyInvokeError(err));
     } finally {
-      setTargetsLoading(false);
+      if (isCurrent()) setTargetsLoading(false);
     }
-  }, []);
+  }, refresh), [readers]);
 
-  const loadMatches = useCallback(async () => {
+  const loadMatches = useCallback((refresh = true) => readers.matches.run(async (isCurrent) => {
     try {
-      setMatches(await netRecentMatches());
+      const next = await netRecentMatches();
+      if (!isCurrent()) return;
+      setMatches(next);
       setMatchesError(null);
     } catch (err) {
-      setMatchesError(friendlyInvokeError(err));
+      if (isCurrent()) setMatchesError(friendlyInvokeError(err));
     }
-  }, []);
+  }, refresh), [readers]);
 
-  const loadP2p = useCallback(async () => {
+  const loadP2p = useCallback((refresh = true) => readers.p2p.run(async (isCurrent) => {
     try {
-      setP2p(await netP2pStatus());
+      const next = await waitForPoll(netP2pStatus, READ_DELAY_MS, () => {
+        if (isCurrent()) setP2pError(friendlyInvokeError(READ_DELAY_ERROR));
+      });
+      if (!isCurrent()) return;
+      setP2p(next);
       setP2pError(null);
     } catch (err) {
-      setP2pError(friendlyInvokeError(err));
+      if (isCurrent()) setP2pError(friendlyInvokeError(err));
     }
-  }, []);
+  }, refresh), [readers]);
 
-  // P1-3：目标表此前只在挂载时拉一次——首次返回空（后端目标表
-  // 懒加载播种中）后页面永远停在“暂无目标”，直到切页重进才刷出
-  // 160 条。列表为空时每 5 秒补拉一次，刷出即停；非空后不再轮询。
-  const targetsCountRef = useRef(0);
-  useEffect(() => {
-    targetsCountRef.current = targets.length;
-  }, [targets]);
+  const loadOverlay = useCallback((refresh = true) => readers.overlay.run(async (isCurrent) => {
+    try {
+      const active = await overlayStatus();
+      if (isCurrent()) setOverlayOn(active);
+    } catch {
+      if (isCurrent()) setOverlayOn(false);
+    }
+  }, refresh), [readers]);
 
-  // 1 秒轮询 net_status；最近对局每 10 秒刷新一次；卸载时清理。
   useEffect(() => {
-    void loadStatus();
-    void loadTargets();
-    void loadMatches();
-    void loadP2p();
-    void loadFgApplied();
-    const statusTimer = window.setInterval(() => void loadStatus(), 1000);
-    const matchesTimer = window.setInterval(() => void loadMatches(), 10000);
-    const targetsTimer = window.setInterval(() => {
-      if (targetsCountRef.current === 0) void loadTargets();
-    }, 5000);
-    return () => {
-      window.clearInterval(statusTimer);
-      window.clearInterval(matchesTimer);
-      window.clearInterval(targetsTimer);
-    };
-  }, [loadStatus, loadTargets, loadMatches, loadP2p, loadFgApplied]);
+    const cleanups: Array<() => void> = [];
+    if (view !== "line") {
+      cleanups.push(readers.status.connect(), readers.targets.connect(), readers.overlay.connect());
+      void loadStatus();
+      void loadTargets();
+      void loadOverlay();
+      const statusTimer = window.setInterval(() => void loadStatus(false), 1000);
+      // 空表可能还在懒加载播种；有结果后不再每 5 秒重复拉。
+      const targetsTimer = window.setInterval(() => {
+        if (!document.hidden && targetsCountRef.current === 0) void loadTargets(false);
+      }, 5000);
+      cleanups.push(() => window.clearInterval(statusTimer), () => window.clearInterval(targetsTimer));
+    }
+    if (view === "all" || view === "monitor") {
+      cleanups.push(readers.matches.connect());
+      void loadMatches();
+      const matchesTimer = window.setInterval(() => {
+        if (!document.hidden) void loadMatches(false);
+      }, 10000);
+      cleanups.push(() => window.clearInterval(matchesTimer));
+    }
+    if (view === "all" || view === "line") {
+      cleanups.push(readers.p2p.connect(), readers.fg.connect());
+      void loadP2p();
+      void loadFgApplied();
+    }
+    return () => cleanups.forEach((dispose) => dispose());
+  }, [view, readers, loadStatus, loadTargets, loadMatches, loadP2p, loadFgApplied, loadOverlay]);
 
   /** 通用动作包装：忙态 + 友好错误，成功后可刷新指定数据。 */
   const runAction = useCallback(
-    async (key: string, fn: () => Promise<void>, after?: () => Promise<void>) => {
+    async (
+      key: string,
+      fn: () => Promise<void>,
+      after?: () => Promise<void>,
+      affected: Array<{ hold: () => () => void }> = [],
+    ) => {
+      const release = affected.map((reader) => reader.hold());
       setBusy(key);
       setActionError(null);
       try {
-        await fn();
+        try {
+          await fn();
+        } finally {
+          release.forEach((resume) => resume());
+        }
         if (after) await after();
       } catch (err) {
         setActionError(friendlyInvokeError(err));
@@ -319,13 +368,6 @@ export default function NetworkPage({
     },
     [],
   );
-
-  // 悬浮窗可能被它自己的 × 关掉，进页面时对一次真实状态。
-  useEffect(() => {
-    void overlayStatus()
-      .then(setOverlayOn)
-      .catch(() => setOverlayOn(false));
-  }, []);
 
   const connected = status?.connected === true;
   const monitoring = status?.monitoring === true;
@@ -358,7 +400,7 @@ export default function NetworkPage({
           ? "测速完成，未返回任何结果"
           : `测速完成，已更新 ${shown} 个目标的延迟`,
       );
-    });
+    }, undefined, [readers.targets]);
 
   const onToggleMonitor = () =>
     runAction(
@@ -368,9 +410,9 @@ export default function NetworkPage({
         else await netStartMonitor(true);
       },
       async () => {
-        await loadStatus();
-        await loadMatches();
+        await Promise.all([loadStatus(), loadMatches()]);
       },
+      [readers.status, readers.matches],
     );
 
   // J2：测速取消（net_measure_cancel 置位，后端提前返回已测部分）。
@@ -450,6 +492,7 @@ export default function NetworkPage({
         setNewPort("");
         setNewLabel("");
       },
+      [readers.targets],
     );
   };
 
@@ -464,15 +507,15 @@ export default function NetworkPage({
     setPendingDelete(null);
     void runAction("remove", async () => {
       await netRemoveTarget(t.id);
-    }, loadTargets);
+    }, loadTargets, [readers.targets]);
   };
 
   const onSetMonitor = useCallback(
     (t: TargetDto, on: boolean) =>
       runAction(`monitor-${t.id}`, async () => {
         await netSetMonitor(t.id, on);
-      }, loadTargets),
-    [runAction, loadTargets],
+      }, loadTargets, [readers.targets]),
+    [runAction, loadTargets, readers],
   );
 
   const onP2pEnable = () => {
@@ -483,7 +526,8 @@ export default function NetworkPage({
     }
     setP2pMsg(null);
     setBusy("p2p-enable");
-    netP2pEnable(path, tcpToo)
+    const resume = readers.p2p.hold();
+    netP2pEnable(path, tcpToo).finally(resume)
       .then((msg) => {
         setP2pMsg(msg || "已开启");
         return loadP2p();
@@ -495,7 +539,8 @@ export default function NetworkPage({
   const onP2pDisable = () => {
     setP2pMsg(null);
     setBusy("p2p-disable");
-    netP2pDisable()
+    const resume = readers.p2p.hold();
+    netP2pDisable().finally(resume)
       .then((msg) => {
         setP2pMsg(msg || "已关闭");
         return loadP2p();
@@ -508,7 +553,8 @@ export default function NetworkPage({
   const onFgApply = () => {
     setP2pMsg(null);
     setBusy("fg-apply");
-    fastgithubApply()
+    const resume = readers.fg.hold();
+    fastgithubApply().finally(resume)
       .then((r) => {
         setP2pMsg(`更新服加速已应用 ${r.count} 条：${r.notes.join("；")}`);
         return loadFgApplied();
@@ -520,7 +566,8 @@ export default function NetworkPage({
   const onFgRestore = () => {
     setP2pMsg(null);
     setBusy("fg-restore");
-    fastgithubRestore()
+    const resume = readers.fg.hold();
+    fastgithubRestore().finally(resume)
       .then((msg) => {
         setP2pMsg(msg);
         return loadFgApplied();
@@ -614,22 +661,11 @@ export default function NetworkPage({
             {busy === "measure" ? "测速中…" : "测速全部"}
           </GhostButton>
           <GhostButton
-            onClick={() => {
-              void (async () => {
-                try {
-                  if (overlayOn) {
-                    await overlayClose();
-                  } else {
-                    // 返回的是成功提示，不是错误：按钮变成「关闭悬浮窗」
-                    // 本身就是反馈，别把它塞进 actionError。
-                    await overlayOpen();
-                  }
-                  setOverlayOn(await overlayStatus());
-                } catch (e) {
-                  setActionError(friendlyInvokeError(e));
-                }
-              })();
-            }}
+            disabled={busy !== null}
+            onClick={() => void runAction("overlay", async () => {
+              if (overlayOn) await overlayClose();
+              else await overlayOpen();
+            }, loadOverlay, [readers.overlay])}
           >
             {overlayOn ? "关闭悬浮窗" : "游戏内悬浮窗"}
           </GhostButton>
