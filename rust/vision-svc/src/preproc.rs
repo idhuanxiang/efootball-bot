@@ -12,9 +12,16 @@ pub struct Bgra<'a> {
 }
 
 impl<'a> Bgra<'a> {
+    fn has_valid_rows(&self) -> bool {
+        let row_bytes = u64::from(self.w) * 4;
+        let stride = u64::from(self.stride);
+        self.w > 0 && self.h > 0 && stride >= row_bytes
+            && u64::from(self.h - 1) * stride + row_bytes <= self.data.len() as u64
+    }
+
     #[inline]
     fn px(&self, x: u32, y: u32) -> [u8; 4] {
-        let off = (y * self.stride + x * 4) as usize;
+        let off = y as usize * self.stride as usize + x as usize * 4;
         let p = &self.data[off..off + 4];
         [p[0], p[1], p[2], p[3]]
     }
@@ -23,8 +30,8 @@ impl<'a> Bgra<'a> {
 /// 双线性缩放到 `dst_w × dst_h`，输出紧密排列的 RGB24（每像素 3 字节）。
 pub fn resize_rgb(src: &Bgra<'_>, dst_w: u32, dst_h: u32, dst: &mut Vec<u8>) {
     dst.clear();
-    dst.resize((dst_w * dst_h * 3) as usize, 0);
-    if src.w == 0 || src.h == 0 || dst_w == 0 || dst_h == 0 {
+    dst.resize(dst_w as usize * dst_h as usize * 3, 0);
+    if !src.has_valid_rows() || dst_w == 0 || dst_h == 0 {
         return;
     }
     let sx = src.w as f32 / dst_w as f32;
@@ -35,7 +42,7 @@ pub fn resize_rgb(src: &Bgra<'_>, dst_w: u32, dst_h: u32, dst: &mut Vec<u8>) {
         let y0 = fy.floor().max(0.0) as u32;
         let y1 = (y0 + 1).min(src.h - 1);
         let wy = (fy - y0 as f32).clamp(0.0, 1.0);
-        let row = (y * dst_w * 3) as usize;
+        let row = y as usize * dst_w as usize * 3;
         for x in 0..dst_w {
             let fx = (x as f32 + 0.5) * sx - 0.5;
             let x0 = fx.floor().max(0.0) as u32;
@@ -53,7 +60,7 @@ pub fn resize_rgb(src: &Bgra<'_>, dst_w: u32, dst_h: u32, dst: &mut Vec<u8>) {
                 let top = p00[sc] as f32 * (1.0 - wx) + p10[sc] as f32 * wx;
                 let bot = p01[sc] as f32 * (1.0 - wx) + p11[sc] as f32 * wx;
                 let v = top * (1.0 - wy) + bot * wy;
-                dst[row + (x * 3) as usize + c] = v.round().clamp(0.0, 255.0) as u8;
+                dst[row + x as usize * 3 + c] = v.round().clamp(0.0, 255.0) as u8;
             }
         }
     }
@@ -69,8 +76,8 @@ pub fn letterbox_rgb(
     dst: &mut Vec<u8>,
 ) -> (f32, u32, u32, u32, u32) {
     dst.clear();
-    dst.resize((out_w * out_h * 3) as usize, pad);
-    if src.w == 0 || src.h == 0 {
+    dst.resize(out_w as usize * out_h as usize * 3, pad);
+    if !src.has_valid_rows() || out_w == 0 || out_h == 0 {
         return (1.0, 0, 0, 0, 0);
     }
     let scale = (out_w as f32 / src.w as f32).min(out_h as f32 / src.h as f32);
@@ -118,6 +125,19 @@ pub fn rgb_to_chw_f32_norm(rgb: &[u8], w: u32, h: u32, mean: [f32; 3], std: [f32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_or_undersized_stride_fills_the_destination_without_reading() {
+        for (bytes, stride) in [(15, 8), (16, 7)] {
+            let data = vec![255; bytes];
+            let src = Bgra { data: &data, w: 2, h: 2, stride };
+            let mut dst = Vec::new();
+            resize_rgb(&src, 2, 2, &mut dst);
+            assert_eq!(dst, vec![0; 12]);
+            assert_eq!(letterbox_rgb(&src, 3, 3, 114, &mut dst), (1.0, 0, 0, 0, 0));
+            assert_eq!(dst, vec![114; 27]);
+        }
+    }
 
     #[test]
     fn letterbox_keeps_aspect_and_pads() {

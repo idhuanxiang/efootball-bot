@@ -1,0 +1,211 @@
+use super::Bgra;
+
+pub(super) const DET_NORM: [(f32, f32); 3] = [(0.485, 0.229), (0.456, 0.224), (0.406, 0.225)];
+pub(super) const REC_NORM: [(f32, f32); 3] = [(0.5, 0.5); 3];
+
+#[derive(Clone, Copy)]
+pub(super) struct Region {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+}
+
+impl Region {
+    pub fn full(img: &Bgra<'_>) -> Self {
+        Self { x: 0, y: 0, w: img.w as usize, h: img.h as usize }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Sample {
+    left: usize,
+    right: usize,
+    weight: f32,
+}
+
+fn sample(out: usize, scale: f32, length: usize) -> Sample {
+    let pos = (out as f32 + 0.5) * scale - 0.5;
+    let left = pos.floor().max(0.0) as usize;
+    Sample { left, right: (left + 1).min(length - 1), weight: (pos - left as f32).clamp(0.0, 1.0) }
+}
+
+#[cfg(target_arch = "x86_64")]
+struct ColumnBlock {
+    left: [i32; 8],
+    right: [i32; 8],
+    weights: [f32; 8],
+}
+pub(super) struct Resampler {
+    columns: Vec<Sample>,
+    padding: [f32; 3],
+    lut: [[f32; 256]; 3],
+    #[cfg(target_arch = "x86_64")]
+    avx2: bool,
+    #[cfg(target_arch = "x86_64")]
+    blocks: Vec<ColumnBlock>,
+}
+
+impl Resampler {
+    pub fn new(norm: [(f32, f32); 3], pad_black: bool) -> Self {
+        let lut = std::array::from_fn(|c| {
+            std::array::from_fn(|v| (v as f32 / 255.0 - norm[c].0) / norm[c].1)
+        });
+        let padding = if pad_black { lut.map(|channel| channel[0]) } else { [0.0; 3] };
+        Self {
+            columns: Vec::new(),
+            padding,
+            lut,
+            #[cfg(target_arch = "x86_64")]
+            avx2: std::is_x86_feature_detected!("avx2"),
+            #[cfg(target_arch = "x86_64")]
+            blocks: Vec::new(),
+        }
+    }
+
+    pub fn write(
+        &mut self,
+        img: &Bgra<'_>,
+        crop: Region,
+        size: (usize, usize),
+        pitch: usize,
+        out: &mut [f32],
+    ) {
+        let (w, h) = size;
+        let plane = out.len() / 3;
+        let (red, rest) = out.split_at_mut(plane);
+        let (green, blue) = rest.split_at_mut(plane);
+        for (channel, pad) in [&mut *red, &mut *green, &mut *blue].into_iter().zip(self.padding) {
+            channel[h * pitch..].fill(pad);
+            if w < pitch {
+                for row in channel[..h * pitch].chunks_exact_mut(pitch) {
+                    row[w..].fill(pad);
+                }
+            }
+        }
+        let sx = crop.w as f32 / w as f32;
+        let sy = crop.h as f32 / h as f32;
+        self.columns.clear();
+        self.columns.extend((0..w).map(|x| {
+            let mut s = sample(x, sx, crop.w);
+            s.left = (crop.x + s.left) * 4;
+            s.right = (crop.x + s.right) * 4;
+            s
+        }));
+        #[cfg(target_arch = "x86_64")]
+        let vectorize = self.avx2 && img.stride <= i32::MAX as u32;
+        #[cfg(target_arch = "x86_64")]
+        if vectorize {
+            self.blocks.clear();
+            self.blocks.extend(self.columns.chunks_exact(8).map(|lane| ColumnBlock {
+                left: std::array::from_fn(|x| lane[x].left as i32),
+                right: std::array::from_fn(|x| lane[x].right as i32),
+                weights: std::array::from_fn(|x| lane[x].weight),
+            }));
+        }
+        let stride = img.stride as usize;
+        for y in 0..h {
+            let s = sample(y, sy, crop.h);
+            let top = &img.data[(crop.y + s.left) * stride..];
+            let bottom = &img.data[(crop.y + s.right) * stride..];
+            let row = y * pitch;
+            #[cfg(target_arch = "x86_64")]
+            let start = if vectorize {
+                // Each horizontal sample reads one complete BGRA pixel in a validated row.
+                unsafe {
+                    avx2_row(&self.blocks, top, bottom, s.weight,
+                        (&mut red[row..row + w], &mut green[row..row + w], &mut blue[row..row + w]),
+                        &self.lut,
+                    )
+                }
+            } else {
+                0
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let start = 0;
+            for (x, &Sample { left, right, weight }) in self.columns.iter().enumerate().skip(start) {
+                let pixel = |channel: usize| {
+                    let a = top[left + channel] as f32 * (1.0 - weight) + top[right + channel] as f32 * weight;
+                    let b = bottom[left + channel] as f32 * (1.0 - weight) + bottom[right + channel] as f32 * weight;
+                    (a * (1.0 - s.weight) + b * s.weight).round().clamp(0.0, 255.0) as usize
+                };
+                red[row + x] = self.lut[0][pixel(2)];
+                green[row + x] = self.lut[1][pixel(1)];
+                blue[row + x] = self.lut[2][pixel(0)];
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn avx2_row(
+    blocks: &[ColumnBlock],
+    top: &[u8],
+    bottom: &[u8],
+    vertical: f32,
+    channels: (&mut [f32], &mut [f32], &mut [f32]),
+    lut: &[[f32; 256]; 3],
+) -> usize {
+    use std::arch::x86_64::*;
+    let (red, green, blue) = channels;
+    let one = _mm256_set1_ps(1.0);
+    let half = _mm256_set1_ps(0.5);
+    let max_byte = _mm256_set1_epi32(255);
+    let y = _mm256_set1_ps(vertical);
+    let one_minus_y = _mm256_sub_ps(one, y);
+    for (i, block) in blocks.iter().enumerate() {
+        let left = _mm256_loadu_si256(block.left.as_ptr().cast());
+        let right = _mm256_loadu_si256(block.right.as_ptr().cast());
+        let x = _mm256_loadu_ps(block.weights.as_ptr());
+        let one_minus_x = _mm256_sub_ps(one, x);
+        let tl = _mm256_i32gather_epi32::<1>(top.as_ptr().cast(), left);
+        let tr = _mm256_i32gather_epi32::<1>(top.as_ptr().cast(), right);
+        let bl = _mm256_i32gather_epi32::<1>(bottom.as_ptr().cast(), left);
+        let br = _mm256_i32gather_epi32::<1>(bottom.as_ptr().cast(), right);
+        for (channel, dst) in [(0, &mut *red), (1, &mut *green), (2, &mut *blue)] {
+            let bits = _mm_set1_epi64x(((2 - channel) * 8) as i64);
+            let unpack = |v| {
+                _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srl_epi32(v, bits), max_byte))
+            };
+            let a = _mm256_add_ps(
+                _mm256_mul_ps(unpack(tl), one_minus_x),
+                _mm256_mul_ps(unpack(tr), x),
+            );
+            let b = _mm256_add_ps(
+                _mm256_mul_ps(unpack(bl), one_minus_x),
+                _mm256_mul_ps(unpack(br), x),
+            );
+            let v = _mm256_add_ps(_mm256_mul_ps(a, one_minus_y), _mm256_mul_ps(b, y));
+            let truncated = _mm256_cvttps_epi32(v);
+            let breakpoint = _mm256_add_ps(_mm256_cvtepi32_ps(truncated), half);
+            let round_up = _mm256_castps_si256(_mm256_cmp_ps::<_CMP_GE_OQ>(v, breakpoint));
+            let indexes = _mm256_min_epi32(_mm256_sub_epi32(truncated, round_up), max_byte);
+            let normalized = _mm256_i32gather_ps::<4>(lut[channel].as_ptr(), indexes);
+            _mm256_storeu_ps(dst.as_mut_ptr().add(i * 8), normalized);
+        }
+    }
+    blocks.len() * 8
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vectorized_resize_matches_scalar_for_a_padded_crop() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let pixels: Vec<u8> = (0..400).map(|n| (n * 173 + 61) as u8).collect();
+        let frame = Bgra { data: &pixels, w: 12, h: 7, stride: 56 };
+        let crop = Region { x: 2, y: 1, w: 8, h: 6 };
+        let mut scalar = Resampler::new(DET_NORM, true);
+        scalar.avx2 = false;
+        let mut vectorized = Resampler::new(DET_NORM, true);
+        let (mut first, mut second) = (vec![0.0; 3 * 16 * 11], vec![0.0; 3 * 16 * 11]);
+        scalar.write(&frame, crop, (13, 9), 16, &mut first);
+        vectorized.write(&frame, crop, (13, 9), 16, &mut second);
+        assert_eq!(first, second);
+    }
+}

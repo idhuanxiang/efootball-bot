@@ -12,8 +12,11 @@ import collections
 import hashlib
 import json
 import pathlib
+import re
 import shutil
 import sys
+
+from dataset_split import capture_batch
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_SRC = pathlib.Path(r"C:\Users\20603\Desktop\新建文件夹\data\samples\20261127")
@@ -21,7 +24,6 @@ DATASET = ROOT / "training" / "dataset"
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 NEGATIVE_PAGES = {"InMatch", "BootSplash", "TitleScreen"}
 NUM_CLASSES = 9
-VAL_EVERY = 10
 
 
 def sha256_file(path: pathlib.Path) -> str:
@@ -118,6 +120,9 @@ def main() -> int:
                     help="Optional directory of false-positive / dump frames to ingest as empty-label hard negatives")
     ap.add_argument("--max-hard-neg", type=int, default=80,
                     help="Max hard negative frames to add (keeps <= ~1:3 negative-to-positive ratio)")
+    ap.add_argument("--capture-batch", help="Stable ID for the real capture session; reuse for the same session")
+    ap.add_argument("--split", choices=("train", "val"), default="train",
+                    help="Put the entire capture batch into one split (default: train)")
     ap.add_argument("--dry-run", action="store_true", help="Print stats without copying files")
     args = ap.parse_args()
 
@@ -125,6 +130,16 @@ def main() -> int:
     if not known_dir.is_dir():
         print(f"[ERROR] Missing known/ directory under {args.src}", file=sys.stderr)
         return 1
+
+    batch = args.capture_batch or re.sub(r"[^a-z0-9]+", "-", args.src.name.lower()).strip("-")
+    if not re.fullmatch(r"[a-z0-9-]+", batch):
+        ap.error("provide a capture batch ID containing only lowercase letters, digits and hyphens")
+    subset = args.split
+    opposite = "train" if subset == "val" else "val"
+    if any(capture_batch(p.name) == batch
+           for p in (DATASET / "images" / opposite).glob("*")
+           if p.suffix.lower() in IMAGE_EXTS):
+        ap.error(f"capture batch {batch} already exists in {opposite}")
 
     existing_hashes = existing_dataset_hashes()
     seen_exact_dhash: set[int] = set()
@@ -199,19 +214,13 @@ def main() -> int:
     added_val = 0
     skipped_existing_name = 0
 
-    date_tag = "".join(ch for ch in args.src.name if ch.isalnum() or ch in ("_", "-")) or "sample"
     for page_id in sorted(by_page):
         items = sorted(by_page[page_id], key=lambda x: x["stem"])
         selected = uniform_cap(items, args.max_per_page)
         stats["capped_out"] += len(items) - len(selected)
 
-        val_indices = {i for i in range(len(selected)) if i % VAL_EVERY == VAL_EVERY - 1}
-        if len(selected) >= 5:
-            val_indices.add(len(selected) - 1)
-
-        for idx, item in enumerate(selected):
-            subset = "val" if idx in val_indices else "train"
-            out_stem = f"s{date_tag}_{page_id}_{item['stem']}"
+        for item in selected:
+            out_stem = f"batch-{batch}__{page_id}_{item['stem']}"
             dst_img = DATASET / "images" / subset / f"{out_stem}{item['img_path'].suffix.lower()}"
             dst_lbl = DATASET / "labels" / subset / f"{out_stem}.txt"
 
@@ -255,6 +264,9 @@ def main() -> int:
             neg_imgs = sorted(
                 p for p in args.hard_negatives.rglob("*")
                 if p.is_file() and p.suffix.lower() in IMAGE_EXTS
+                and not p.name.endswith("-flow-review.png")
+                and "unpaired-sampling" not in p.relative_to(args.hard_negatives).parts
+                and args.hard_negatives.name != "unpaired-sampling"
             )
             neg_candidates: list[pathlib.Path] = []
             for p in neg_imgs:
@@ -268,10 +280,9 @@ def main() -> int:
                 max(0, args.max_hard_neg),
             )
             neg_train, neg_val = 0, 0
-            for idx, item in enumerate(neg_selected):
+            for item in neg_selected:
                 p = item["p"]
-                subset = "val" if (idx % VAL_EVERY == VAL_EVERY - 1) else "train"
-                out_stem = f"hneg_{sha256_file(p)[:10]}_{p.stem}"
+                out_stem = f"batch-{batch}__hneg_{sha256_file(p)[:10]}_{p.stem}"
                 dst_img = DATASET / "images" / subset / f"{out_stem}{p.suffix.lower()}"
                 dst_lbl = DATASET / "labels" / subset / f"{out_stem}.txt"
                 if dst_img.exists() or dst_lbl.exists():

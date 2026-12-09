@@ -1,0 +1,2669 @@
+//! 周活动场景（`intlweekly`）。
+//!
+//! 对应 C# `Scenarios/Weekly/WeeklyEventScenario.cs`（+
+//! `WeeklyEventScenario.Challenge/SingleMatch/SquadPlan.cs`）与
+//! `WeeklyBrain.cs`（+ `WeeklyBrain.Challenge/Entry/Pick/SquadPlan.cs`），
+//! 参考基线 main v1.2.3。菜单侧状态机：
+//!
+//! ```text
+//! 主菜单 → 比赛页（扫格进活动板块）→ 活动列表 → 介绍页/入场弹窗
+//!   → 活动主页（主要奖励复查）→ X 活动设置（赛事等级/自动控制）
+//!   → 前往比赛 → 比赛中（共用流程）→ 赛后回主页循环
+//!   → 全部刷完 → 接力到联赛/天梯（配置 AfterCompleteModule）
+//! ```
+//!
+//! 子流程：挑战清单（逐卡扫描）、阵容挑战 Team Effort（比赛计划失效修复）。
+//!
+//! 移植口径与缺口：
+//! - 界面分类用 [`classify_weekly`]（`WeeklyBrain.Classify` 的 OCR+YOLO
+//!   移植；像素探针——列表绿勾、挑战卡锁/勾、侧边栏/介绍页按钮焦点、
+//!   比赛计划红点、主要奖励绿勾——不在 `Observation` 里，故：
+//!   绿勾完成态只认 OCR「获得的主要奖励」；挑战卡锁/勾读不出，
+//!   清单扫描按卡号顺序进卡、进过即记已尝试；介绍页/侧边栏焦点
+//!   改用固定归位导航）；
+//! - 赛后活动任务页（`PostMatchActivityController`，全屏活动地图）
+//!   是独立状态机，本文件未移植，见遗留说明；
+//! - 比赛内挂机节奏与场次记账只走引擎：比赛中只返回 `IdleTap`，
+//!   停止场次由引擎调 [`WeeklyScenario::check_match_stop`] 判定。
+
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use v2_core::AppConfig;
+
+use crate::home_guide::ReturnToHomeGuide;
+use crate::match_brain::VisualSignature;
+use crate::scenarios::ai_ladder::{classify_ai_ladder, AlScreen};
+use crate::scenarios::my_league::looks_like_league_home;
+use crate::post_match::PostMatchActivityController;
+use crate::scenarios::{
+    classify_menu, count_detect, cx, cy, detect_difficulty_options,
+    has_ocr_ok_button, has_ok_button, norm, word_contains, MenuScreen, Seq, DIFFICULTIES,
+};
+use crate::{BotAction, Observation, Scenario};
+
+/// 周活动菜单侧界面（C# `WkScreen`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WkScreen {
+    /// 非周活动界面，交给通用分类。
+    None,
+    /// 活动列表页（对阵AI / 对阵玩家 两个页签）。
+    EventsList,
+    /// 活动介绍页（巡回活动大图，光标默认在「进入」）。
+    EventIntro,
+    /// 进入活动时的弹窗（「设置专用比赛计划」等）。
+    EntryPopup,
+    /// 活动主页（左上「前往比赛」+ 右栏活动积分/主要奖励进度）。
+    EventHome,
+    /// 活动主页左列「比赛历史」面板点开的赛事列表页。
+    MatchHistory,
+    /// 活动设置浮层（按 X 呼出）。
+    EventSettings,
+    /// 左列「建议」被 A 点开后的建议面板。
+    AdvicePanel,
+    /// 挑战活动「挑战清单」弹窗。
+    ChallengeList,
+    /// 挑战解锁弹窗「挑战N已解锁 / OK」。
+    ChallengeUnlockPopup,
+    /// 单场周活动「选择赛事等级」整页。
+    EventDifficulty,
+    /// 挑战活动「选择地区」页。
+    RegionSelect,
+    /// 挑战活动「选择球队」页。
+    TeamSelect,
+    /// 球队选择后的确认弹窗「要使用<队名>吗？」。
+    TeamConfirm,
+    /// 阵容挑战（Team Effort）主页。
+    TeamEffortHome,
+    /// 阵容挑战入场弹窗「球员卡限制 / OK」。
+    PlayerCardRestrictPopup,
+    /// 赛后「无法进行比赛」弹窗。
+    MatchPlanInvalidPopup,
+    /// 比赛计划编辑页。
+    SquadLineupEdit,
+    /// 「自动配置球员」的选项弹窗。
+    AutoConfigOptions,
+}
+
+/// 该分类是否「只可能出现在周活动板块」。
+///
+/// `classify_weekly` 里有几类界面是所有模块共用的（比赛历史页、选球队/选地区、
+/// 球队确认、阵容编辑、自动配置弹窗）——它们出现在我的联赛/天梯的比赛流程里
+/// 完全正常。场景层拿「周活动分类命中」当「别家残留页」证据时，必须先过这一层，
+/// 否则联赛的选球队页会被误判成周活动页按 B 退出，整个开赛流程直接崩。
+#[must_use]
+pub fn is_weekly_only(wk: WkScreen) -> bool {
+    matches!(
+        wk,
+        WkScreen::EventsList
+            | WkScreen::EventIntro
+            | WkScreen::EntryPopup
+            | WkScreen::EventHome
+            | WkScreen::EventSettings
+            | WkScreen::ChallengeList
+            | WkScreen::ChallengeUnlockPopup
+            | WkScreen::EventDifficulty
+            | WkScreen::TeamEffortHome
+            | WkScreen::PlayerCardRestrictPopup
+    )
+}
+
+/// 阵容挑战是否已完成（C# `WeeklyBrain.IsActivityCompleted`）。
+/// 「活动已完成 / 不要忘记从收件箱领取奖励哦。」+ 全 100 GP 安慰奖
+///（奖励区 ≥2 处独立的「100 GP」；词级近似，见实现注释）。
+#[must_use]
+pub fn is_activity_completed(obs: &Observation) -> bool {
+    if obs.contains_joined("活动已完成") || obs.contains_joined("收件箱领取奖励") {
+        return true;
+    }
+    let merged = obs.merged_words();
+    let hits = obs
+        .words
+        .iter()
+        .chain(merged.iter())
+        .filter(|w| cx(w) > 0.35 && cy(w) > 0.50 && norm(&w.text) == "100GP")
+        .count();
+    hits >= 2
+}
+
+/// 阵容挑战（Team Effort）主页判定（C# `WeeklyBrain.IsTeamEffortHome`）。
+#[must_use]
+pub fn is_team_effort_home(obs: &Observation) -> bool {
+    obs.contains_joined("前往比赛")
+        && obs.contains_joined("赛程")
+        && (obs.contains_joined("下一场比赛")
+            || obs.contains_joined("赛事等级")
+            || is_activity_completed(obs))
+}
+
+/// 活动主页右栏「主要奖励已获得」
+///（C# `WeeklyBrain.IsMainRewardDone`：OCR「获得的主要奖励」或右栏绿勾像素备份）。
+#[must_use]
+pub fn is_main_reward_done(obs: &Observation) -> bool {
+    obs.contains_joined("获得的主要奖励") || obs.probes.weekly_main_reward_green_check
+}
+
+/// 阵容挑战入场弹窗「球员卡限制 / OK」（C# `IsPlayerCardRestrictPopup`）。
+#[must_use]
+pub fn is_player_card_restrict_popup(obs: &Observation) -> bool {
+    obs.contains_joined("球员卡限制")
+        || (obs.contains_joined("将无法在后续比赛中使用") && has_ocr_ok_button(obs))
+}
+
+/// 赛后「无法进行比赛」弹窗（C# `IsMatchPlanInvalidPopup`）。
+#[must_use]
+pub fn is_match_plan_invalid_popup(obs: &Observation) -> bool {
+    obs.contains_joined("无法进行比赛")
+        || (obs.contains_joined("不能在后续比赛中使用") && has_ocr_ok_button(obs))
+}
+
+/// 比赛计划编辑页左列侧边栏是否有「自动配置球员」（`x < 0.30` 限定在侧边栏列）。
+fn has_squad_sidebar(obs: &Observation) -> bool {
+    obs.words
+        .iter()
+        .any(|w| cx(w) < 0.30 && word_contains(w, "自动配置球员"))
+}
+
+/// 比赛计划编辑页（C# `IsSquadLineupEdit`）。
+#[must_use]
+pub fn is_squad_lineup_edit(obs: &Observation) -> bool {
+    has_squad_sidebar(obs)
+        && (obs.contains_joined("实时更新评价") || obs.contains_joined("球员详细数据"))
+}
+
+/// 「自动配置球员」选项弹窗（C# `IsAutoConfigOptionsPopup`）。
+#[must_use]
+pub fn is_auto_config_options_popup(obs: &Observation) -> bool {
+    has_squad_sidebar(obs) && obs.words.iter().any(|w| word_contains(w, "重视"))
+}
+
+/// 挑战解锁弹窗（C# `IsChallengeUnlockPopup`）。
+#[must_use]
+pub fn is_challenge_unlock_popup(obs: &Observation) -> bool {
+    if obs.contains_joined("已解锁")
+        && (has_ocr_ok_button(obs) || obs.contains_joined("测试自己的技巧"))
+    {
+        return true;
+    }
+    // 兜底：盖在挑战清单上的其它单按钮 OK 弹窗。
+    has_ocr_ok_button(obs)
+        && (obs.contains_joined("挑战清单") || has_challenge_list_card_numbers(obs))
+}
+
+/// 挑战清单卡号兜底特征（C# `HasChallengeListCardNumbers`）：
+/// 卡号带（y 0.15~0.40、x<0.72）左右两卡位各一枚 H≥0.08 的两位数字大字 + 底栏「返回」。
+#[must_use]
+pub fn has_challenge_list_card_numbers(obs: &Observation) -> bool {
+    let mut left = false;
+    let mut right = false;
+    for w in &obs.words {
+        if w.h < 0.08 || cy(w) < 0.15 || cy(w) > 0.40 || cx(w) >= 0.72 {
+            continue;
+        }
+        let t: String = norm(&w.text).to_ascii_uppercase().replace('O', "0");
+        if t.len() != 2 || !t.chars().all(|c| c.is_ascii_digit()) || t == "00" {
+            continue;
+        }
+        if cx(w) < 0.33 {
+            left = true;
+        } else {
+            right = true;
+        }
+    }
+    left && right && obs.contains_joined("返回")
+}
+
+/// 建议面板（C# `IsAdvicePanel`）。
+#[must_use]
+pub fn is_advice_panel(obs: &Observation) -> bool {
+    if obs.contains_joined("建议列表") || obs.contains_joined("场比赛的建议") {
+        return true;
+    }
+    let close_header = obs
+        .words
+        .iter()
+        .any(|w| cy(w) < 0.16 && word_contains(w, "关闭"));
+    close_header && (obs.contains_joined("分析师") || obs.contains_joined("建议"))
+}
+
+/// 顶部页签行是否有「对阵AI / 对阵玩家」（C# `HasMatchTabRow`，限 y<0.16）。
+fn has_match_tab_row(obs: &Observation) -> bool {
+    obs.words
+        .iter()
+        .any(|w| {
+            cy(w) < 0.16
+                && ((word_contains(w, "对阵AI") && !word_contains(w, "对阵AI类别"))
+                    || (word_contains(w, "对阵玩家") && !word_contains(w, "对阵玩家类别")))
+        })
+}
+
+/// 单场周活动「选择赛事等级」整页（C# `IsEventDifficultyPage`）。
+#[must_use]
+pub fn is_event_difficulty_page(obs: &Observation) -> bool {
+    let title = obs
+        .words
+        .iter()
+        .any(|w| cy(w) < 0.18 && word_contains(w, "选择赛事等级"));
+    let left_count = DIFFICULTIES
+        .iter()
+        .filter(|d| {
+            obs.words
+                .iter()
+                .any(|w| cx(w) < 0.25 && word_contains(w, d))
+        })
+        .count();
+    title && left_count >= 2
+}
+
+/// 最终确认窗：标题词或中间纵排「进入 / 取消」，默认焦点在下方取消。
+fn is_event_difficulty_confirm_popup(obs: &Observation) -> bool {
+    let button = |label: &str, y_max| {
+        obs.words.iter().any(|w| {
+            (0.4..0.6).contains(&cx(w)) && (0.45..y_max).contains(&cy(w))
+                && word_contains(w, label)
+        })
+    };
+    obs.contains_joined("是否要选择") || (button("进入", 0.62) && button("取消", 0.75))
+}
+
+/// 底栏「Y 随机」胶囊（词「随机」落在屏幕底部 y>0.85）。
+fn has_random_chip(obs: &Observation) -> bool {
+    obs.words
+        .iter()
+        .any(|w| cy(w) > 0.85 && word_contains(w, "随机"))
+}
+
+/// 球队确认弹窗「要使用<队名>吗？」（C# `IsTeamConfirmPopup`）。
+#[must_use]
+pub fn is_team_confirm_popup(obs: &Observation) -> bool {
+    obs.contains_joined("更改选择的球队")
+        || (obs.contains_joined("要使用") && obs.contains_joined("取消"))
+}
+
+/// 「选择地区」页（C# `IsRegionSelectPage`）。
+#[must_use]
+pub fn is_region_select_page(obs: &Observation) -> bool {
+    has_random_chip(obs) && obs.words.iter().any(|w| word_contains(w, "选择地区"))
+}
+
+/// 「选择球队」页（C# `IsTeamSelectPage`）。
+#[must_use]
+pub fn is_team_select_page(obs: &Observation) -> bool {
+    has_random_chip(obs) && obs.words.iter().any(|w| word_contains(w, "选择球队"))
+}
+
+/// 误入锦标赛页（C# `WeeklyBrain.IsTournamentPage`）。
+#[must_use]
+pub fn is_tournament_page(obs: &Observation) -> bool {
+    obs.contains_joined("参加锦标赛")
+        || (obs.contains_joined("自定义锦标赛")
+            && obs
+                .words
+                .iter()
+                .any(|w| cy(w) < 0.25 && word_contains(w, "锦标赛")))
+}
+
+/// 周活动界面分类（C# `WeeklyBrain.Classify` 的 OCR+YOLO 移植；
+/// 判定顺序与原版一致，像素探针分支除外，见模块文档）。
+#[must_use]
+pub fn classify_weekly(obs: &Observation) -> WkScreen {
+    if is_player_card_restrict_popup(obs) {
+        return WkScreen::PlayerCardRestrictPopup;
+    }
+    if is_match_plan_invalid_popup(obs) {
+        return WkScreen::MatchPlanInvalidPopup;
+    }
+    if is_auto_config_options_popup(obs) {
+        return WkScreen::AutoConfigOptions;
+    }
+    if is_squad_lineup_edit(obs) {
+        return WkScreen::SquadLineupEdit;
+    }
+    if is_challenge_unlock_popup(obs) {
+        return WkScreen::ChallengeUnlockPopup;
+    }
+    if crate::match_brain::has_main_menu_top_bar(obs) {
+        return WkScreen::None;
+    }
+    if obs.contains_joined("挑战清单") || has_challenge_list_card_numbers(obs) {
+        return WkScreen::ChallengeList;
+    }
+    if is_advice_panel(obs) {
+        return WkScreen::AdvicePanel;
+    }
+    // 比赛历史页：页首「比赛历史」（y<0.22）+ 底栏「返回」，且无「前往比赛」。
+    if !obs.contains_joined("前往比赛")
+        && obs.contains_joined("返回")
+        && obs
+            .words
+            .iter()
+            .any(|w| cy(w) < 0.22 && word_contains(w, "比赛历史"))
+    {
+        return WkScreen::MatchHistory;
+    }
+    if is_team_confirm_popup(obs) {
+        return WkScreen::TeamConfirm;
+    }
+    if is_region_select_page(obs) {
+        return WkScreen::RegionSelect;
+    }
+    if is_team_select_page(obs) {
+        return WkScreen::TeamSelect;
+    }
+    if is_event_difficulty_page(obs) {
+        return WkScreen::EventDifficulty;
+    }
+    // 盖层弹窗探测：主页词透过暗化背景仍可读，命中推进词/确认按钮即先清弹窗。
+    let ocr_popup_on_top =
+        obs.contains_joined("下一步") || obs.contains_joined("确认") || has_ocr_ok_button(obs);
+    let yolo_confirm_on_top = count_detect(obs, 2) >= 1
+        && obs
+            .detects
+            .iter()
+            .any(|d| d.c == 2 && d.s >= 0.45 && d.y + d.h / 2.0 < 0.85);
+    let settings_title = obs
+        .words
+        .iter()
+        .any(|w| cy(w) < 0.2 && word_contains(w, "活动设置"));
+    let event_home_body = obs.contains_joined("前往比赛")
+        && (obs.contains_joined("总活动积分")
+            || obs.contains_joined("胜场积分")
+            || obs.contains_joined("球员加分")
+            || obs.contains_joined("主要奖励"));
+    let team_effort_home_body = is_team_effort_home(obs);
+    let team_effort_completed = team_effort_home_body && is_activity_completed(obs);
+    let popup_on_top = ocr_popup_on_top || (yolo_confirm_on_top && !team_effort_completed);
+    let events_list_tabs = has_match_tab_row(obs);
+    if popup_on_top
+        && (settings_title || event_home_body || team_effort_home_body || events_list_tabs)
+    {
+        return WkScreen::EntryPopup;
+    }
+    if settings_title {
+        return WkScreen::EventSettings;
+    }
+    if obs.contains_joined("专用比赛计划") {
+        return WkScreen::EntryPopup;
+    }
+    if event_home_body {
+        return WkScreen::EventHome;
+    }
+    if team_effort_home_body {
+        return WkScreen::TeamEffortHome;
+    }
+    if events_list_tabs {
+        return WkScreen::EventsList;
+    }
+    // 活动介绍页：「进入」+「详情」两枚按钮同屏。
+    if obs.contains_joined("进入") && obs.contains_joined("详情") {
+        return WkScreen::EventIntro;
+    }
+    WkScreen::None
+}
+
+/// 活动设置浮层的解析结果（C# `WkActivitySettings`）。
+/// `None` = 该项 OCR 未读出（调用方保守处理，绝不盲按）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WkActivitySettings {
+    /// 赛事等级。
+    pub level: Option<String>,
+    /// 自动控制（开/关）。
+    pub auto_control: Option<bool>,
+    /// 弹性自动控制（开/关）。
+    pub flexible_auto_control: Option<bool>,
+}
+
+/// 解析活动设置浮层当前值（C# `WeeklyBrain.ParseActivitySettings` 的词级移植；
+/// C# 用 OCR 行，本移植用词块几何：值在标签下一行右半屏）。
+#[must_use]
+pub fn parse_activity_settings(obs: &Observation) -> WkActivitySettings {
+    let label_y = |needle: &str, exact: bool| -> Option<f32> {
+        obs.words
+            .iter()
+            .find(|w| {
+                if exact {
+                    norm(&w.text) == needle
+                } else {
+                    word_contains(w, needle)
+                }
+            })
+            .map(cy)
+    };
+    let value_below = |label_y: Option<f32>, is_level: bool| -> Option<String> {
+        let y = label_y?;
+        obs.words
+            .iter()
+            .find(|w| {
+                cx(w) > 0.45 && cy(w) > y + 0.015 && cy(w) < y + 0.13 && {
+                    let t = norm(&w.text);
+                    if is_level {
+                        DIFFICULTIES.iter().any(|d| t.contains(d))
+                    } else {
+                        t == "开" || t == "关"
+                    }
+                }
+            })
+            .map(|w| norm(&w.text))
+    };
+    let level_y = label_y("赛事等级", false);
+    let auto_y = label_y("自动控制", true);
+    let flex_y = label_y("弹性", false);
+    let level = value_below(level_y, true).and_then(|t| {
+        DIFFICULTIES
+            .iter()
+            .find(|d| t.contains(*d))
+            .map(|d| (*d).to_string())
+    });
+    let parse_switch =
+        |y: Option<f32>| -> Option<bool> { value_below(y, false).map(|t| t == "开") };
+    WkActivitySettings {
+        level,
+        auto_control: parse_switch(auto_y),
+        flexible_auto_control: parse_switch(flex_y),
+    }
+}
+
+/// 挑战清单里一张可见卡的解析结果（C# `WkChallengeCard`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WkChallengeCard {
+    /// 卡上大字编号（1 起）。
+    pub index: i32,
+    /// 屏幕卡位（0=左卡，1=右卡）。
+    pub slot: i32,
+    /// 是否锁定（右下角灰锁图标）。
+    pub locked: bool,
+    /// 是否已通关（右上角绿勾）。
+    pub checked: bool,
+}
+
+/// 扫描挑战清单当前可见卡（C# `WeeklyBrain.ScanChallengeCards`）。
+#[must_use]
+pub fn scan_challenge_cards(obs: &Observation) -> Vec<WkChallengeCard> {
+    let mut cards: Vec<WkChallengeCard> = Vec::new();
+    for w in &obs.words {
+        if w.h < 0.08 || cy(w) < 0.15 || cy(w) > 0.40 || cx(w) >= 0.72 {
+            continue;
+        }
+        let t: String = norm(&w.text).to_ascii_uppercase().replace('O', "0");
+        if t.len() != 2 || !t.chars().all(|c| c.is_ascii_digit()) || t == "00" {
+            continue;
+        }
+        if let Ok(n) = t.parse::<i32>() {
+            let slot = if cx(w) < 0.33 { 0 } else { 1 };
+            let idx = slot as usize;
+            cards.push(WkChallengeCard {
+                index: n,
+                slot,
+                locked: obs.probes.weekly_challenge_locks[idx],
+                checked: obs.probes.weekly_challenge_checks[idx],
+            });
+        }
+    }
+    cards.sort_by_key(|c| c.index);
+    cards.dedup_by_key(|c| c.index);
+    cards
+}
+
+/// 挑战卡详情页判定（C# `WeeklyBrain.IsChallengeCardHome`）。
+#[must_use]
+pub fn is_challenge_card_home(obs: &Observation) -> bool {
+    obs.contains_joined("完成的条件")
+}
+
+/// 挑战卡详情页通关判定：右上区 `x > 0.65 && y < 0.35` 出现各位数字全等的 2~4 位非零数字（如 1/1 -> 11）。
+#[must_use]
+pub fn challenge_progress_done(obs: &Observation) -> bool {
+    obs.words.iter().any(|w| {
+        if cx(w) <= 0.65 || cy(w) >= 0.35 {
+            return false;
+        }
+        let n = norm(&w.text);
+        let len = n.len();
+        (2..=4).contains(&len)
+            && n.chars().all(|c| c.is_ascii_digit())
+            && n.chars().next().is_some_and(|first| first != '0' && n.chars().all(|c| c == first))
+    })
+}
+
+/// 介绍页「详情」说明面板判定（C# `WeeklyBrain.IsIntroDetailPanel`）。
+#[must_use]
+pub fn is_intro_detail_panel(obs: &Observation) -> bool {
+    obs.words.len() >= 8
+        && !obs.contains_joined("进入")
+        && obs.words.iter().any(|w| cy(w) < 0.16 && word_contains(w, "关闭"))
+}
+
+/// 菜单侧流程阶段（C# `WeeklyEventScenario.WkPhase`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WkPhase {
+    /// 菜单导航：主菜单→比赛页→活动列表→进入当前槽位活动。
+    Flow,
+    /// 活动介绍页 + 入场弹窗连点推进，直到活动主页。
+    IntroPopups,
+    /// 活动主页：复查主要奖励 → 已完成拉黑返回 / 未完成按 X 开设置。
+    AtHome,
+    /// 活动设置浮层：逐项核验修正，全部就绪 B 返回。
+    Settings,
+    /// 赛事等级下拉已展开：按配置选择。
+    LevelDropdown,
+    /// 设置完成回活动主页：A 前往比赛，之后交给共用比赛流程。
+    LaunchReady,
+    /// 阵容挑战「比赛计划失效」修复。
+    MatchPlanSetup,
+    /// 主要奖励已完成：B 返回活动列表换下一个。
+    Retreating,
+    /// 挑战活动「挑战清单」。
+    ChallengeList,
+    /// 挑战全部完成/异常放弃：B 退介绍页退活动列表。
+    ChallengeRetreat,
+    /// 全部活动刷完且配置了接力模块：先 B 退回中性页后换场景。
+    Handoff,
+}
+
+/// 比赛计划修复子步骤（C# `WeeklyEventScenario.PlanStep`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlanStep {
+    /// 等主页/阵容页出现（弹窗关掉后先看主页红点，不重复按 Y）。
+    Waiting,
+    /// Y 已按：等比赛计划页/弹窗。
+    Open,
+    /// 阵容页：左移到侧边栏，走到「自动配置球员」。
+    Lineup,
+    /// 自动配置选项弹窗：选「重视能力值」。
+    Options,
+    /// 修复完成退出中。
+    Exiting,
+}
+
+/// 周活动场景。
+pub struct WeeklyScenario {
+    seq: Seq,
+    phase: WkPhase,
+    attempts: i32,
+    hub_step: i32,
+    hub_entry_rounds: u8,
+    hub_round: i32,
+    hub_moves: u8,
+    slot_index: i32,
+    done_slots: HashSet<i32>,
+    launch_nudge: i32,
+    focus_miss_at_advice: bool,
+    blacklist_escape: i32,
+    intro_enter_tries: i32,
+    challenge_pending: Option<i32>,
+    challenge_active: Option<i32>,
+    challenge_entry_tries: u8,
+    challenge_entry_waits: u8,
+    challenge_tried: HashSet<i32>,
+    challenge_checked: HashSet<i32>,
+    challenge_highest: i32,
+    challenge_tail_probes: u8,
+    challenge_attempts: i32,
+    pick_random_pressed: bool,
+    pick_same_frames: i32,
+    pick_next_attempts: i32,
+    pick_escapes: i32,
+    plan_step: PlanStep,
+    plan_attempts: i32,
+    plan_fix_attempts: i32,
+    options_tries: i32,
+    completed_retreats: i32,
+    level_attempts: i32,
+    difficulty_active: bool,
+    difficulty_attempts: u8,
+    difficulty_confirm_raised: bool,
+    difficulty_moves: Seq,
+    handoff_target: Option<String>,
+    handoff_done: bool,
+    /// 接力退出受阻（非中性页连 Back 8 次以上仍回不去）：照 C# 做法照样交班，
+    /// 不在未知落点盲按 A（见 `handle_handoff`）。
+    handoff_force: bool,
+    stop_requested: bool,
+    /// 请求停机的原因（人话，引擎停机瞬间取走写日志/前端）。
+    stop_reason: Option<String>,
+    last_screen: MenuScreen,
+    last_wk: WkScreen,
+    streak: i32,
+    /// 上次 streak 计数的界面内容签名（`crate::match_brain::visual_signature`）。
+    last_streak_visual: Option<VisualSignature>,
+    /// 结算看门狗（P2-7）：当前结算页的内容签名。
+    stuck_visual: Option<VisualSignature>,
+    /// 结算看门狗：当前内容首次见到的时间（`None` = 尚未开始计时）。
+    stuck_since: Option<Instant>,
+    /// 结算看门狗：当前内容是否已报过一次错。
+    stuck_warned: bool,
+    /// 场景自定义日志行（经 `Scenario::take_pending_logs` 交给宿主入环）。
+    logs: Vec<String>,
+    /// 赛后活动任务页状态机（G06：step 开头优先拦截）。
+    pm: PostMatchActivityController,
+    /// 启动引导（G07：停在别的模块页时 B 收敛回主菜单/比赛页）。
+    guide: ReturnToHomeGuide,
+    /// 待发动作队列创建时的界面（B8 守卫：排空期间分类变了就清队列交回决策）。
+    seq_screen: Option<(WkScreen, MenuScreen)>,
+    /// 诊断日志节流时间戳与上次状态键（切页或每 3 秒输出一次）。
+    last_diag_at: Option<Instant>,
+    last_diag_key: Option<(WkScreen, MenuScreen, WkPhase)>,
+}
+
+impl WeeklyScenario {
+    /// 新建。
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            seq: Seq::new(),
+            phase: WkPhase::Flow,
+            attempts: 0,
+            hub_step: 0,
+            hub_entry_rounds: 0,
+            hub_round: 0,
+            hub_moves: 0,
+            slot_index: 0,
+            done_slots: HashSet::new(),
+            launch_nudge: 0,
+            focus_miss_at_advice: false,
+            blacklist_escape: 0,
+            intro_enter_tries: 0,
+            challenge_pending: None,
+            challenge_active: None,
+            challenge_entry_tries: 0,
+            challenge_entry_waits: 0,
+            challenge_tried: HashSet::new(),
+            challenge_checked: HashSet::new(),
+            challenge_highest: 0,
+            challenge_tail_probes: 0,
+            challenge_attempts: 0,
+            pick_random_pressed: false,
+            pick_same_frames: 0,
+            pick_next_attempts: 0,
+            pick_escapes: 0,
+            plan_step: PlanStep::Waiting,
+            plan_attempts: 0,
+            plan_fix_attempts: 0,
+            options_tries: 0,
+            completed_retreats: 0,
+            level_attempts: 0,
+            difficulty_active: false,
+            difficulty_attempts: 0,
+            difficulty_confirm_raised: false,
+            difficulty_moves: Seq::new(),
+            handoff_target: None,
+            handoff_done: false,
+            handoff_force: false,
+            stop_requested: false,
+            stop_reason: None,
+            last_screen: MenuScreen::Unknown,
+            last_wk: WkScreen::None,
+            streak: 0,
+            last_streak_visual: None,
+            stuck_visual: None,
+            stuck_since: None,
+            stuck_warned: false,
+            logs: Vec::new(),
+            pm: PostMatchActivityController::new(),
+            guide: ReturnToHomeGuide::new(),
+            seq_screen: None,
+            last_diag_at: None,
+            last_diag_key: None,
+        }
+    }
+
+    /// 节流记录当前周活动界面/阶段/绿勾状态，便于实机排查导航或完成态误判。
+    fn maybe_log_diag(&mut self, wk: WkScreen, ml: MenuScreen, obs: &Observation) {
+        if ml == MenuScreen::InMatch {
+            return;
+        }
+        let now = Instant::now();
+        let key = (wk, ml, self.phase);
+        let key_changed = self.last_diag_key != Some(key);
+        let elapsed_ok = self
+            .last_diag_at
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(3));
+        if !key_changed && !elapsed_ok {
+            return;
+        }
+        self.last_diag_key = Some(key);
+        self.last_diag_at = Some(now);
+        let preview: String = obs
+            .words
+            .iter()
+            .take(12)
+            .map(|w| w.text.trim())
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("|");
+        let focus = obs.focused_hub_slot.map_or_else(|| "未识别".to_owned(), |i| (i + 1).to_string());
+        self.logs.push(format!(
+            "[周活动] 界面：{wk:?}/{ml:?} · 阶段={:?} · 槽位={} · 高亮格={} · 绿勾={:?} · OCR {} 词 / YOLO {} 框：{preview}",
+            self.phase,
+            self.slot_index,
+            focus,
+            obs.probes.weekly_card_green_checks,
+            obs.words.len(),
+            obs.detects.len()
+        ));
+    }
+
+    /// 结算页「按了 A 但画面不动」看门狗（P2-7；C# `NoteSettlementStuck` 同款）。
+    ///
+    /// 结算页（FullTime/HasConfirm）上按 A 且 OCR 内容连续 30 秒不变 → 记一次
+    /// 错误日志。只报警不换招：结算页上按 B 只会退回上一页、下一轮 A 又按回来
+    /// 死循环（P1-1）。过场动画/可跳过横幅不参与（空按是正常行为）。
+    /// `now` 由调用方传 `Instant::now()`，测试可直接传合成时间。
+    fn note_settlement_stuck(
+        &mut self,
+        ml: MenuScreen,
+        action: &BotAction,
+        obs: &Observation,
+        now: Instant,
+    ) {
+        let pressing_a = action.is_confirm()
+            || (ml == MenuScreen::HasConfirm && matches!(action, BotAction::Nothing));
+        let confirm_page = matches!(ml, MenuScreen::FullTime | MenuScreen::HasConfirm);
+        let sig = crate::match_brain::visual_signature(obs);
+        if !confirm_page
+            || !pressing_a
+            || obs.word_count() == 0
+            || crate::match_brain::is_replay_cutscene(obs)
+            || crate::match_brain::is_skip_overlay(obs)
+        {
+            self.stuck_visual = Some(sig);
+            self.stuck_since = None;
+            self.stuck_warned = false;
+            return;
+        }
+        if self.stuck_visual.as_ref() != Some(&sig) {
+            self.stuck_visual = Some(sig);
+            self.stuck_since = Some(now);
+            self.stuck_warned = false;
+            return;
+        }
+        let Some(since) = self.stuck_since else {
+            self.stuck_since = Some(now);
+            return;
+        };
+        let elapsed = now.checked_duration_since(since).unwrap_or(Duration::ZERO);
+        if self.stuck_warned || elapsed < Duration::from_secs(30) {
+            return;
+        }
+        self.stuck_warned = true;
+        self.logs.push(format!(
+            "[周活动] 结算页 {} 秒没有推进（OCR 内容未变化，仍在按 A）：可能游戏画面已卡死，或按键没有进入游戏",
+            elapsed.as_secs()
+        ));
+    }
+
+    /// 是否应停止挂机（全部刷完且无接力配置时）。
+    /// 有接力配置时不由本场景停机——接力目标由引擎切换场景（B2）。
+    #[must_use]
+    pub fn should_stop(&self) -> bool {
+        self.stop_requested
+    }
+
+    /// 取走接力目标（`AfterCompleteModule` 的值，`"intl"` / `"intlladder"`）。
+    /// 引擎在中性页（主菜单/比赛页）读到后切换场景。
+    pub fn take_handoff(&mut self) -> Option<String> {
+        self.handoff_target.take()
+    }
+
+    /// 当前槽位（0 起，按可见卡位计）。
+    #[must_use]
+    pub fn slot_index(&self) -> i32 {
+        self.slot_index
+    }
+
+    /// 已拉黑（完成）的槽位。
+    #[must_use]
+    pub fn done_slots(&self) -> &HashSet<i32> {
+        &self.done_slots
+    }
+
+    /// 场次停止判定（纯判定，记账在引擎）：`StopAfterMatches` 达标即请求停止。
+    pub fn check_match_stop(&mut self, matches_done: i32, cfg: &AppConfig) -> bool {
+        if cfg.weekly.stop_after_matches > 0 && matches_done >= cfg.weekly.stop_after_matches {
+            self.stop_requested = true;
+            self.stop_reason = Some(format!(
+                "已完成 {matches_done} 场，达到设定的 {} 场上限，自动停止挂机",
+                cfg.weekly.stop_after_matches
+            ));
+        }
+        self.stop_requested
+    }
+
+    /// 停机原因（人话）。`None` = 没有需要解释的原因。
+    #[must_use]
+    pub fn stop_reason(&self) -> Option<String> {
+        self.stop_reason.clone()
+    }
+
+    fn set_phase(&mut self, phase: WkPhase) {
+        self.phase = phase;
+        self.attempts = 0;
+        if phase == WkPhase::AtHome {
+            self.level_attempts = 0;
+        }
+    }
+
+    /// 全部活动刷完：有接力配置 → `Handoff`，否则停止挂机
+    ///（C# `FinishAllEventsAsync`）。
+    fn finish_all_events(&mut self, cfg: &AppConfig) -> BotAction {
+        if !cfg.weekly.after_complete_module.trim().is_empty() {
+            self.logs.push(
+                "[周活动] 可见活动槽位已全部刷完（完成或跳过），B 退回比赛页后接力目标模块"
+                    .to_string(),
+            );
+            self.set_phase(WkPhase::Handoff);
+            return BotAction::Back;
+        }
+        self.logs
+            .push("[周活动] 可见活动槽位已全部刷完（完成或跳过），自动停止挂机".to_string());
+        self.stop_requested = true;
+        self.stop_reason = Some("周活动已全部刷完，自动停止挂机".to_string());
+        BotAction::Nothing
+    }
+
+    /// 结合列表卡右上角绿勾探针跳过已完成槽位（C# `ResolveNextEventSlot`）。
+    fn resolve_next_slot_with_obs(&mut self, obs: &Observation) -> i32 {
+        let mut slot = self.slot_index;
+        while slot < 4 {
+            if self.done_slots.contains(&slot) {
+                slot += 1;
+                continue;
+            }
+            if obs.probes.weekly_card_green_checks[slot as usize] {
+                self.done_slots.insert(slot);
+                self.logs.push(format!(
+                    "[周活动] 卡位 {} 右上角绿勾（主要奖励已完成），跳过不进入",
+                    slot + 1
+                ));
+                slot += 1;
+                continue;
+            }
+            break;
+        }
+        slot
+    }
+
+    /// 进入当前槽位活动（C# `EnterNextEventAsync`）：
+    /// 下×1（页签行→卡行）→ 饱和左移 → 跳过绿勾/已拉黑槽位 → 右×槽位 → A。
+    fn enter_next_event(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
+        self.plan_fix_attempts = 0;
+        self.completed_retreats = 0;
+        self.slot_index = self.resolve_next_slot_with_obs(obs);
+        if self.slot_index >= 4 {
+            return self.finish_all_events(cfg);
+        }
+        self.logs
+            .push(format!("[周活动] 活动列表：进入槽位 {}", self.slot_index));
+        self.seq.push(BotAction::DpadDown);
+        self.seq.push_n(BotAction::DpadLeft, 6);
+        if self.slot_index > 0 {
+            self.seq
+                .push_n(BotAction::DpadRight, self.slot_index as usize);
+        }
+        self.seq.push(BotAction::Confirm);
+        self.set_phase(WkPhase::IntroPopups);
+        self.seq.next().unwrap_or(BotAction::Nothing)
+    }
+
+    /// 通用弹窗推进（C# `HandlePopupAsync` 的键序部分）：
+    /// 有「取消/关闭」先上移再 A（防 A 落在取消上），否则直接 A。
+    fn handle_popup(&mut self, obs: &Observation) -> BotAction {
+        if obs.contains_joined("取消") || obs.contains_joined("关闭") {
+            self.seq.push(BotAction::DpadUp);
+            self.seq.push(BotAction::Confirm);
+        } else {
+            self.seq.push(BotAction::Confirm);
+        }
+        self.seq.next().unwrap_or(BotAction::Nothing)
+    }
+
+    /// 介绍页按「进入」（C# `PressIntroEnterAsync`）：
+    /// 像素探针读出焦点在「详情」或连续 4 次未推进 → 上移归位再 A；
+    /// 详情说明面板已打开时当场 B 关闭。
+    fn press_intro_enter(&mut self, obs: &Observation) -> BotAction {
+        if is_intro_detail_panel(obs) || (obs.contains_joined("详情") && obs.contains_joined("关闭")) {
+            return BotAction::Back;
+        }
+        self.intro_enter_tries += 1;
+        if obs.probes.weekly_intro_focus == crate::probes::WeeklyIntroFocus::Detail
+            || self.intro_enter_tries >= 4
+        {
+            self.seq.push(BotAction::DpadUp);
+            self.seq.push(BotAction::Confirm);
+        } else {
+            self.seq.push(BotAction::Confirm);
+        }
+        self.seq.next().unwrap_or(BotAction::Nothing)
+    }
+
+    /// 活动已完成 → 拉黑槽位并返回列表换下一个（C# `RetireCompletedEventAsync`）。
+    fn retire_completed_event(&mut self) -> BotAction {
+        self.done_slots.insert(self.slot_index);
+        self.logs.push(format!(
+            "[周活动] 槽位 {} 主要奖励/活动已完成，B 返回活动列表换下一个",
+            self.slot_index
+        ));
+        self.set_phase(WkPhase::Retreating);
+        BotAction::Back
+    }
+
+    /// 比赛计划失效修复：放弃，回到开赛准备（C# `AbandonPlanFixAsync`）。
+    fn abandon_plan_fix(&mut self) -> BotAction {
+        self.plan_step = PlanStep::Waiting;
+        self.set_phase(WkPhase::LaunchReady);
+        BotAction::Back
+    }
+
+    /// 比赛计划修复总调度（C# `HandleMatchPlanFixAsync` + `PlanStep` 分派）。
+    fn handle_match_plan_fix(&mut self, wk: WkScreen, obs: &Observation) -> BotAction {
+        // 弹窗优先清掉。
+        if matches!(
+            wk,
+            WkScreen::EntryPopup | WkScreen::ChallengeUnlockPopup | WkScreen::MatchPlanInvalidPopup
+        ) {
+            self.plan_attempts += 1;
+            if self.plan_attempts > 8 {
+                return self.abandon_plan_fix();
+            }
+            return self.handle_popup(obs);
+        }
+        match self.plan_step {
+            PlanStep::Waiting => {
+                if wk == WkScreen::SquadLineupEdit {
+                    self.plan_step = PlanStep::Lineup;
+                    self.plan_attempts = 0;
+                    return BotAction::Wait(900);
+                }
+                if wk == WkScreen::AutoConfigOptions {
+                    self.plan_step = PlanStep::Options;
+                    self.plan_attempts = 0;
+                    return BotAction::Wait(900);
+                }
+                if wk == WkScreen::TeamEffortHome {
+                    // 底栏 Y 打开比赛计划（C# BeginMatchPlanFixAsync）。
+                    self.plan_step = PlanStep::Open;
+                    self.plan_attempts = 0;
+                    return BotAction::PressY;
+                }
+                self.plan_attempts += 1;
+                if self.plan_attempts > 8 {
+                    return self.abandon_plan_fix();
+                }
+                BotAction::Wait(1200)
+            }
+            PlanStep::Open => {
+                // Y 已按：等比赛计划页/弹窗出现。
+                self.plan_attempts += 1;
+                if self.plan_attempts > 4 {
+                    return self.abandon_plan_fix();
+                }
+                self.plan_step = PlanStep::Waiting;
+                BotAction::Wait(2000)
+            }
+            PlanStep::Lineup => {
+                if wk == WkScreen::AutoConfigOptions {
+                    self.plan_step = PlanStep::Options;
+                    self.plan_attempts = 0;
+                    return BotAction::Wait(900);
+                }
+                if wk == WkScreen::TeamEffortHome {
+                    self.plan_step = PlanStep::Waiting;
+                    self.plan_attempts = 0;
+                    return BotAction::Wait(900);
+                }
+                if wk != WkScreen::SquadLineupEdit {
+                    self.plan_attempts += 1;
+                    if self.plan_attempts > 8 {
+                        return self.abandon_plan_fix();
+                    }
+                    return BotAction::Wait(1000);
+                }
+                self.plan_attempts += 1;
+                if self.plan_attempts > 16 {
+                    return self.abandon_plan_fix();
+                }
+                match obs.probes.weekly_sidebar_focus {
+                    Some(3) => {
+                        self.seq.push(BotAction::Confirm);
+                    }
+                    Some(idx) if idx < 3 => {
+                        self.seq.push_n(BotAction::DpadDown, (3 - idx) as usize);
+                        self.seq.push(BotAction::Confirm);
+                    }
+                    _ => {
+                        // 侧边栏焦点读不出：固定归位——
+                        // 左×6 到侧边栏 → 上×5 回顶 → 下×4 到「自动配置球员」→ A。
+                        self.seq.push_n(BotAction::DpadLeft, 6);
+                        self.seq.push_n(BotAction::DpadUp, 5);
+                        self.seq.push_n(BotAction::DpadDown, 4);
+                        self.seq.push(BotAction::Confirm);
+                    }
+                }
+                self.plan_step = PlanStep::Options;
+                self.seq.next().unwrap_or(BotAction::Nothing)
+            }
+            PlanStep::Options => {
+                if wk != WkScreen::AutoConfigOptions {
+                    // 选项弹窗已关 → 退出修复。
+                    self.plan_step = PlanStep::Exiting;
+                    self.plan_attempts = 0;
+                    return BotAction::Wait(900);
+                }
+                self.options_tries += 1;
+                if self.options_tries > 5 {
+                    return self.abandon_plan_fix();
+                }
+                // 「重视能力值」选项：下移一格选中后 A（首次），之后直接 A。
+                // 保持在 PlanStep::Options，等下一帧确认弹窗已关闭再切 Exiting，避免 Exiting 误按 B 取消。
+                if self.options_tries == 1 {
+                    self.seq.push(BotAction::DpadDown);
+                    self.seq.push(BotAction::Confirm);
+                } else {
+                    self.seq.push(BotAction::Confirm);
+                }
+                self.seq.next().unwrap_or(BotAction::Nothing)
+            }
+            PlanStep::Exiting => {
+                if wk == WkScreen::TeamEffortHome {
+                    self.plan_step = PlanStep::Waiting;
+                    self.set_phase(WkPhase::LaunchReady);
+                    return BotAction::Wait(900);
+                }
+                self.plan_attempts += 1;
+                if self.plan_attempts > 4 {
+                    return self.abandon_plan_fix();
+                }
+                BotAction::Back
+            }
+        }
+    }
+
+    fn reset_hub_position(&mut self) {
+        self.hub_moves = 0;
+    }
+
+    /// Flow 阶段（菜单导航）。
+    /// 返回 `Some(action)` = 已接管本轮，`None` = 交通用流程。
+    fn handle_flow(
+        &mut self,
+        wk: WkScreen,
+        ml: MenuScreen,
+        obs: &Observation,
+        cfg: &AppConfig,
+    ) -> Option<BotAction> {
+        let wk_handled: Option<BotAction> = match wk {
+            WkScreen::EventsList => {
+                self.hub_step = 0;
+                self.hub_round = 0;
+                self.clear_challenge_scan();
+                Some(self.enter_next_event(obs, cfg))
+            }
+            WkScreen::None if is_intro_detail_panel(obs) => Some(BotAction::Back),
+            WkScreen::EventIntro => {
+                if self.done_slots.contains(&self.slot_index) {
+                    self.blacklist_escape += 1;
+                    if self.blacklist_escape > 3 {
+                        self.slot_index += 1;
+                        self.blacklist_escape = 0;
+                        self.set_phase(WkPhase::Flow);
+                        return Some(BotAction::Wait(800));
+                    }
+                    return Some(BotAction::Back);
+                }
+                self.hub_step = 0;
+                self.blacklist_escape = 0;
+                self.set_phase(WkPhase::IntroPopups);
+                Some(self.press_intro_enter(obs))
+            }
+            WkScreen::EventHome | WkScreen::TeamEffortHome => {
+                self.hub_step = 0;
+                if self.streak < 1 {
+                    return Some(BotAction::Wait(800));
+                }
+                self.set_phase(WkPhase::AtHome);
+                Some(BotAction::Wait(600))
+            }
+            WkScreen::EventSettings => {
+                self.hub_step = 0;
+                self.set_phase(WkPhase::Settings);
+                Some(BotAction::Wait(800))
+            }
+            WkScreen::ChallengeList => {
+                self.set_phase(WkPhase::ChallengeList);
+                Some(BotAction::Wait(800))
+            }
+            WkScreen::EntryPopup
+            | WkScreen::PlayerCardRestrictPopup
+            | WkScreen::ChallengeUnlockPopup => Some(self.handle_popup(obs)),
+            WkScreen::MatchPlanInvalidPopup => {
+                self.set_phase(WkPhase::MatchPlanSetup);
+                self.plan_step = PlanStep::Waiting;
+                self.plan_attempts = 0;
+                Some(self.handle_popup(obs))
+            }
+            // 赛事等级整页在阶段分派前接管。
+            WkScreen::EventDifficulty => None,
+            WkScreen::MatchHistory | WkScreen::AdvicePanel => Some(BotAction::Back),
+            WkScreen::TeamConfirm => {
+                self.seq.push(BotAction::DpadUp);
+                self.seq.push(BotAction::Confirm);
+                Some(self.seq.next().unwrap_or(BotAction::Nothing))
+            }
+            WkScreen::RegionSelect | WkScreen::TeamSelect => {
+                self.set_phase(WkPhase::IntroPopups);
+                Some(BotAction::Wait(400))
+            }
+            WkScreen::SquadLineupEdit | WkScreen::AutoConfigOptions => {
+                self.set_phase(WkPhase::MatchPlanSetup);
+                Some(BotAction::Wait(400))
+            }
+            WkScreen::None => None,
+        };
+        if let Some(a) = wk_handled {
+            return Some(a);
+        }
+        match ml {
+            MenuScreen::MainMenu => {
+                Some(self.seq.enter_match_from_main_menu(obs))
+            }
+            MenuScreen::MatchHub => {
+                // 逐项对应 C# WeeklyEventScenario 的 MatchHub 分支：
+                // 已知焦点时按格位差/标准标题顺序定方向，每次只走一格再观测。
+                let escape = crate::match_brain::NAV_ESCAPE_STREAK as i32;
+                if self.streak >= escape && (self.streak - escape) % 5 == 0 {
+                    self.logs.push("[周活动] 比赛页多轮无进展，B 退回主菜单重导航".to_string());
+                    return Some(BotAction::Back.with_wait(2400));
+                }
+                if self.hub_step > 3 {
+                    self.hub_round += 1;
+                    self.hub_step = 0;
+                    if self.hub_round > 2 {
+                        self.hub_round = 0;
+                        return Some(BotAction::Wait(30000));
+                    }
+                    return Some(BotAction::Back.with_wait(2500));
+                }
+                if self.hub_step == 0 {
+                    if self.streak == 0 {
+                        return Some(BotAction::Wait(500));
+                    }
+                    if let Some(plan) = crate::hub_tiles::plan_c_one_shot_move(
+                        obs, obs.focused_hub_slot, "活动",
+                    ) {
+                        if plan.target_visible && plan.delta == 0 {
+                            self.reset_hub_position();
+                            self.hub_step = 1;
+                            self.logs.push("[周活动] 比赛页：焦点在「活动」磁贴，按 A 后核验页面".into());
+                            return Some(BotAction::Confirm.with_wait(2800));
+                        }
+                        if plan.delta != 0 && self.hub_moves < 4 {
+                            self.hub_moves += 1;
+                            let action = if plan.delta > 0 { BotAction::DpadRight } else { BotAction::DpadLeft };
+                            return Some(action.with_wait(350));
+                        }
+                    }
+                }
+                // C 版兜底：先归左，优先试 OCR 指出的卡位，失败后换下一格。
+                let slot = if self.hub_step == 0 {
+                    crate::hub_tiles::find_tile_offset(obs, "活动").unwrap_or(0)
+                } else {
+                    self.hub_step as usize
+                };
+                self.seq.push_n(BotAction::DpadLeft, 6);
+                self.seq.push_n(BotAction::DpadRight, slot);
+                self.seq.push(BotAction::Confirm.with_wait(2800));
+                self.hub_step = slot as i32 + 1;
+                self.hub_entry_rounds = 0;
+                self.logs.push(format!("[周活动] 比赛页：归左后试第 {} 格，按 A 后核验页面", slot + 1));
+                self.seq.next()
+            }
+            MenuScreen::HasConfirm => None,
+            _ => None,
+        }
+    }
+
+    /// IntroPopups 阶段。
+    fn handle_intro_popups(
+        &mut self,
+        wk: WkScreen,
+        ml: MenuScreen,
+        obs: &Observation,
+    ) -> Option<BotAction> {
+        let wk_handled: Option<BotAction> = match wk {
+            WkScreen::EventIntro => Some(self.press_intro_enter(obs)),
+            WkScreen::EntryPopup
+            | WkScreen::PlayerCardRestrictPopup
+            | WkScreen::ChallengeUnlockPopup => Some(self.handle_popup(obs)),
+            WkScreen::ChallengeList => {
+                self.set_phase(WkPhase::ChallengeList);
+                Some(BotAction::Wait(800))
+            }
+            WkScreen::EventHome | WkScreen::TeamEffortHome => {
+                self.intro_enter_tries = 0;
+                self.set_phase(WkPhase::AtHome);
+                Some(BotAction::Wait(600))
+            }
+            WkScreen::EventsList => {
+                self.set_phase(WkPhase::Flow);
+                Some(BotAction::Wait(800))
+            }
+            WkScreen::RegionSelect | WkScreen::TeamSelect => {
+                // 选择页：各按一次 Y 随机后直接 A 下一步（无确认键、不来回随机）。
+                if !self.pick_random_pressed {
+                    self.pick_random_pressed = true;
+                    self.pick_same_frames = 0;
+                    return Some(BotAction::PressY);
+                }
+                self.pick_same_frames += 1;
+                if self.pick_same_frames < 2 {
+                    return Some(BotAction::Wait(1400));
+                }
+                if self.pick_next_attempts < 3 {
+                    self.pick_next_attempts += 1;
+                    return Some(BotAction::Confirm);
+                }
+                self.pick_escapes += 1;
+                if self.pick_escapes > 3 {
+                    self.stop_requested = true;
+                    self.stop_reason =
+                        Some("周活动选项目录连续 4 次没能选中，已停止挂机".to_string());
+                    return Some(BotAction::Nothing);
+                }
+                self.pick_random_pressed = false;
+                self.pick_next_attempts = 0;
+                Some(BotAction::Back)
+            }
+            WkScreen::TeamConfirm => {
+                // 默认焦点在「取消」：先上×1 再 A。
+                self.seq.push(BotAction::DpadUp);
+                self.seq.push(BotAction::Confirm);
+                Some(self.seq.next().unwrap_or(BotAction::Nothing))
+            }
+            WkScreen::None if is_intro_detail_panel(obs) => Some(BotAction::Back),
+            _ => None,
+        };
+        if let Some(a) = wk_handled {
+            return Some(a);
+        }
+        // 已开赛（开赛链/比赛中/赛后弹窗链）：交通用流程。
+        if matches!(
+            ml,
+            MenuScreen::MatchStartPage | MenuScreen::InMatch | MenuScreen::FullTime
+        ) {
+            return None;
+        }
+        if obs.contains_any(&["下一步", "OK", "确认", "进入"]) {
+            return Some(self.handle_popup(obs));
+        }
+        self.attempts += 1;
+        if self.attempts > 10 {
+            self.set_phase(WkPhase::Flow);
+            return Some(BotAction::Back);
+        }
+        Some(BotAction::Wait(1500))
+    }
+
+    /// AtHome 阶段。
+    fn handle_at_home(&mut self, wk: WkScreen, obs: &Observation) -> Option<BotAction> {
+        match wk {
+            WkScreen::TeamEffortHome => {
+                if is_activity_completed(obs) {
+                    return Some(self.retire_completed_event());
+                }
+                // 阵容挑战主页无积分/主要奖励栏：跳过活动设置核验直接开赛。
+                self.set_phase(WkPhase::LaunchReady);
+                Some(BotAction::Wait(400))
+            }
+            WkScreen::EventHome => {
+                if is_main_reward_done(obs) {
+                    return Some(self.retire_completed_event());
+                }
+                self.set_phase(WkPhase::Settings);
+                Some(BotAction::PressX)
+            }
+            WkScreen::MatchPlanInvalidPopup => {
+                self.set_phase(WkPhase::MatchPlanSetup);
+                self.plan_step = PlanStep::Waiting;
+                self.plan_attempts = 0;
+                Some(self.handle_popup(obs))
+            }
+            WkScreen::ChallengeList => {
+                self.set_phase(WkPhase::ChallengeList);
+                Some(BotAction::Wait(800))
+            }
+            WkScreen::EventSettings => {
+                self.set_phase(WkPhase::Settings);
+                Some(BotAction::Wait(800))
+            }
+            WkScreen::EventsList => {
+                self.set_phase(WkPhase::Flow);
+                Some(BotAction::Wait(800))
+            }
+            _ => None,
+        }
+    }
+
+    /// 单场周活动「选择赛事等级」整页导航，独立于活动设置下拉状态。
+    fn handle_event_difficulty(&mut self, obs: &Observation, wanted: &str) -> BotAction {
+        if has_ocr_ok_button(obs) || obs.merged_words().iter().any(|w| {
+            cy(w) < 0.85 && norm(&w.text).replace('0', "O").eq_ignore_ascii_case("OK")
+        }) {
+            self.difficulty_moves.clear();
+            self.difficulty_confirm_raised = false;
+            self.logs.push("[周活动] 选择赛事等级·说明弹窗 OK".to_string());
+            return BotAction::Confirm.with_wait(2500);
+        }
+        if is_event_difficulty_confirm_popup(obs) {
+            self.difficulty_moves.clear();
+            self.difficulty_attempts = 0;
+            // 下一拍必须仍看到确认框，才发 A；中途切页不发送剩下的确认键。
+            if self.difficulty_confirm_raised {
+                self.difficulty_confirm_raised = false;
+                return BotAction::Confirm.with_wait(2600);
+            }
+            self.difficulty_confirm_raised = true;
+            self.logs.push("[周活动] 难度最终确认弹窗：上×1 → A 进入".to_string());
+            return BotAction::DpadUp.with_wait(250);
+        }
+        self.difficulty_confirm_raised = false;
+
+        let index = |difficulty| DIFFICULTIES.iter().position(|d| *d == difficulty);
+        let Some(wanted_idx) = index(wanted) else {
+            // 无效配置不触发「焦点兜底」，避免擅自开赛。
+            self.difficulty_moves.clear();
+            self.difficulty_attempts = 0;
+            return BotAction::Wait(600);
+        };
+        let focus = obs.probes.weekly_difficulty_focus
+            .and_then(|idx| DIFFICULTIES.get(usize::from(idx)).copied());
+        let row = |difficulty| obs.words.iter().find(|w| cx(w) < 0.25 && word_contains(w, difficulty));
+        let target = row(wanted);
+
+        if focus == Some(wanted) && target.is_some() {
+            self.difficulty_moves.clear();
+            self.difficulty_attempts = 0;
+            self.logs.push(format!("[周活动] 赛事等级已选「{wanted}」，A 确认"));
+            return BotAction::Confirm.with_wait(2400);
+        }
+        if let Some(a) = self.difficulty_moves.next() {
+            return a;
+        }
+        self.difficulty_attempts += 1;
+        if self.difficulty_attempts > 12 {
+            self.difficulty_attempts = 0;
+            self.logs.push(format!("[周活动] 赛事等级多轮未收敛，按当前焦点「{}」兜底（目标「{wanted}」）", focus.unwrap_or("未检出")));
+            return BotAction::Confirm.with_wait(2400);
+        }
+
+        if let (Some(target), Some(focused)) = (target, focus.and_then(row)) {
+            let delta = cy(target) - cy(focused);
+            // 两个难度名若被 OCR 合并到同一行，行距不可信，走下面按顺序单步重读。
+            if delta.abs() >= 0.055 {
+                let steps = (delta.abs() / 0.11).round_ties_even().clamp(1.0, 6.0) as usize;
+                let (direction, label) = if delta > 0.0 {
+                    (BotAction::DpadDown, "下")
+                } else {
+                    (BotAction::DpadUp, "上")
+                };
+                self.logs.push(format!("[周活动] 选择赛事等级：{} → {wanted}（{label}×{steps}）", focus.unwrap_or("未检出")));
+                self.difficulty_moves.push_n(direction.clone(), steps - 1);
+                self.difficulty_moves.push(direction.with_wait(1400));
+                return self.difficulty_moves.next().unwrap_or(BotAction::Nothing);
+            }
+        }
+
+        let (direction, label) = if focus.and_then(index).is_some_and(|from| wanted_idx < from) {
+            (BotAction::DpadUp, "上")
+        } else {
+            (BotAction::DpadDown, "下")
+        };
+        self.logs.push(format!("[周活动] 选择赛事等级：目标「{wanted}」，焦点「{}」，{label}×1 滚动查找", focus.unwrap_or("未检出")));
+        direction.with_wait(1200)
+    }
+
+    /// Settings 阶段：逐项核验修正（每轮最多一个动作），全部就绪 B 返回。
+    /// 设置行顺序：0 赛事等级 / 1 自动控制 / 2 弹性自动控制。
+    fn handle_settings(
+        &mut self,
+        wk: WkScreen,
+        obs: &Observation,
+        cfg: &AppConfig,
+    ) -> Option<BotAction> {
+        if wk == WkScreen::EntryPopup {
+            return Some(self.handle_popup(obs));
+        }
+        if wk != WkScreen::EventSettings {
+            return None;
+        }
+        self.attempts += 1;
+        if self.attempts > 6 {
+            self.set_phase(WkPhase::LaunchReady);
+            return Some(BotAction::Back);
+        }
+        let settings = parse_activity_settings(obs);
+        let wanted_level = &cfg.weekly.event_level;
+        // 赛事等级不对 → 打开下拉选等级（最多改选 2 次）。
+        if let Some(level) = &settings.level {
+            if level != wanted_level && self.level_attempts < 2 {
+                self.level_attempts += 1;
+                self.set_phase(WkPhase::LevelDropdown);
+                // 归位到首行（赛事等级）后 A 展开下拉。
+                self.seq.push_n(BotAction::DpadUp, 9);
+                self.seq.push(BotAction::Confirm);
+                return self.seq.next();
+            }
+        }
+        // 自动控制强制开。
+        if settings.auto_control == Some(false) {
+            self.seq.push_n(BotAction::DpadUp, 9);
+            self.seq.push_n(BotAction::DpadDown, 1);
+            self.seq.push(BotAction::Confirm);
+            return self.seq.next();
+        }
+        // 弹性自动控制强制关。
+        if settings.flexible_auto_control == Some(true) {
+            self.seq.push_n(BotAction::DpadUp, 9);
+            self.seq.push_n(BotAction::DpadDown, 2);
+            self.seq.push(BotAction::Confirm);
+            return self.seq.next();
+        }
+        // 有项读不出：保守等待，不盲按（挑战赛设置页没有「赛事等级」行，仅在页面含该词时才强检）。
+        let has_level_row = obs.contains_joined("赛事等级");
+        if (has_level_row && settings.level.is_none())
+            || settings.auto_control.is_none()
+            || settings.flexible_auto_control.is_none()
+        {
+            return Some(BotAction::Wait(600));
+        }
+        // 全部就绪：B 返回主页开赛。
+        self.set_phase(WkPhase::LaunchReady);
+        Some(BotAction::Back)
+    }
+
+    /// LevelDropdown 阶段：按配置选等级（下拉内焦点默认在首项，见实现注释）。
+    fn handle_level_dropdown(&mut self, obs: &Observation, cfg: &AppConfig) -> Option<BotAction> {
+        let wanted = &cfg.weekly.event_level;
+        let options = detect_difficulty_options(obs);
+        if options.is_empty() {
+            self.set_phase(WkPhase::Settings);
+            return Some(BotAction::Back);
+        }
+        if let Some(idx) = options.iter().position(|o| o == wanted) {
+            self.seq.push_n(BotAction::DpadDown, idx);
+            self.seq.push(BotAction::Confirm);
+            self.set_phase(WkPhase::Settings);
+            return self.seq.next();
+        }
+        self.set_phase(WkPhase::Settings);
+        Some(BotAction::Back)
+    }
+
+    /// LaunchReady 阶段：A 前往比赛（焦点归位档位递增）。
+    fn handle_launch_ready(
+        &mut self,
+        wk: WkScreen,
+        ml: MenuScreen,
+        obs: &Observation,
+    ) -> Option<BotAction> {
+        match wk {
+            WkScreen::MatchPlanInvalidPopup => {
+                self.set_phase(WkPhase::MatchPlanSetup);
+                self.plan_step = PlanStep::Waiting;
+                self.plan_attempts = 0;
+                return Some(self.handle_popup(obs));
+            }
+            WkScreen::MatchHistory => {
+                // A 落在比赛历史页：归位档位递增，B 退回主页再试。
+                self.launch_nudge = (self.launch_nudge + 1).min(3);
+                return Some(BotAction::Back);
+            }
+            WkScreen::AdvicePanel => {
+                // A 落在建议上：归位第一档改用上×2。
+                self.focus_miss_at_advice = true;
+                self.launch_nudge = (self.launch_nudge + 1).min(3);
+                return Some(BotAction::Back);
+            }
+            WkScreen::EventsList => {
+                self.set_phase(WkPhase::Flow);
+                return Some(BotAction::Wait(800));
+            }
+            WkScreen::TeamEffortHome | WkScreen::EventHome => {
+                if wk == WkScreen::TeamEffortHome && obs.probes.weekly_plan_badge {
+                    self.plan_fix_attempts += 1;
+                    if self.plan_fix_attempts > 3 {
+                        self.stop_requested = true;
+                        self.stop_reason =
+                            Some("阵容挑战比赛计划连续 3 次自动修复失败，已停止挂机".to_string());
+                        return Some(BotAction::Nothing);
+                    }
+                    self.set_phase(WkPhase::MatchPlanSetup);
+                    self.plan_step = PlanStep::Waiting;
+                    self.plan_attempts = 0;
+                    return Some(BotAction::PressY);
+                }
+            }
+            _ => return None,
+        }
+        // 已开赛（开赛链/比赛中/赛后弹窗链）：交通用流程，赛后回主页自动循环。
+        if matches!(
+            ml,
+            MenuScreen::MatchStartPage | MenuScreen::InMatch | MenuScreen::FullTime
+        ) {
+            self.set_phase(WkPhase::Flow);
+            self.launch_nudge = 0;
+            return None;
+        }
+        self.attempts += 1;
+        if self.attempts > 5 {
+            self.set_phase(WkPhase::Flow);
+            return Some(BotAction::Back);
+        }
+        // 开赛前的焦点归位档位：0=直接 A；1=上×1；2=左×2+上×2；3=左×4+上×6。
+        // 建议面板实证后第一档改用上×2。
+        match self.launch_nudge {
+            0 => {
+                self.seq.push(BotAction::Confirm);
+            }
+            1 => {
+                let ups = if self.focus_miss_at_advice { 2 } else { 1 };
+                self.seq.push_n(BotAction::DpadUp, ups);
+                self.seq.push(BotAction::Confirm);
+            }
+            2 => {
+                self.seq.push_n(BotAction::DpadLeft, 2);
+                self.seq.push_n(BotAction::DpadUp, 2);
+                self.seq.push(BotAction::Confirm);
+            }
+            _ => {
+                self.seq.push_n(BotAction::DpadLeft, 4);
+                self.seq.push_n(BotAction::DpadUp, 6);
+                self.seq.push(BotAction::Confirm);
+            }
+        }
+        self.seq.next()
+    }
+
+    fn clear_challenge_scan(&mut self) {
+        self.challenge_tried.clear();
+        self.challenge_active = None;
+        self.challenge_checked.clear();
+        self.challenge_highest = 0;
+        self.challenge_tail_probes = 0;
+    }
+
+    /// ChallengeList 阶段：逐卡进卡，确认右侧没有更多卡后再退出。
+    fn handle_challenge_list(&mut self, wk: WkScreen, obs: &Observation) -> Option<BotAction> {
+        if matches!(
+            wk,
+            WkScreen::EventHome
+                | WkScreen::EventSettings
+                | WkScreen::EntryPopup
+                | WkScreen::TeamEffortHome
+                | WkScreen::EventIntro
+                | WkScreen::RegionSelect
+                | WkScreen::TeamSelect
+                | WkScreen::PlayerCardRestrictPopup
+        ) {
+            if let Some(index) = self.challenge_pending.take() {
+                self.challenge_tried.insert(index);
+                self.challenge_active = Some(index);
+            }
+            self.challenge_entry_tries = 0;
+            self.challenge_entry_waits = 0;
+            self.challenge_attempts = 0;
+        }
+        match wk {
+            WkScreen::EventHome => {
+                self.set_phase(WkPhase::AtHome);
+                return Some(BotAction::Wait(600));
+            }
+            WkScreen::EventSettings => {
+                self.set_phase(WkPhase::Settings);
+                return Some(BotAction::Wait(800));
+            }
+            WkScreen::EntryPopup
+            | WkScreen::TeamEffortHome
+            | WkScreen::EventIntro
+            | WkScreen::RegionSelect
+            | WkScreen::TeamSelect
+            | WkScreen::PlayerCardRestrictPopup => {
+                self.set_phase(WkPhase::Flow);
+                return None;
+            }
+            WkScreen::EventsList => {
+                self.challenge_pending = None;
+                self.challenge_entry_tries = 0;
+                self.challenge_entry_waits = 0;
+                self.challenge_attempts = 0;
+                self.clear_challenge_scan();
+                self.set_phase(WkPhase::Flow);
+                return Some(BotAction::Wait(800));
+            }
+            WkScreen::ChallengeUnlockPopup => {
+                self.set_phase(WkPhase::ChallengeList);
+                return Some(self.handle_popup(obs));
+            }
+            WkScreen::ChallengeList => {}
+            _ => {
+                self.challenge_attempts += 1;
+                if self.challenge_attempts > 10 {
+                    if let Some(index) = self.challenge_pending {
+                        return Some(self.stop_unconfirmed_challenge(index));
+                    }
+                    self.set_phase(WkPhase::Flow);
+                    return Some(BotAction::Wait(600));
+                }
+                return Some(BotAction::Wait(1200));
+            }
+        }
+        let cards = scan_challenge_cards(obs);
+        if let Some(last) = cards.last() {
+            if last.index > self.challenge_highest {
+                self.challenge_highest = last.index;
+                self.challenge_tail_probes = 0;
+            }
+        }
+        self.challenge_checked
+            .extend(cards.iter().filter(|card| card.checked).map(|card| card.index));
+        if let Some(index) = self.challenge_pending {
+            if self.challenge_entry_waits < 2 {
+                self.challenge_entry_waits += 1;
+                return Some(BotAction::Wait(800));
+            }
+            if self.challenge_entry_tries >= 3 {
+                return Some(self.stop_unconfirmed_challenge(index));
+            }
+            if !cards.iter().any(|card| card.index == index) {
+                if self.challenge_entry_waits < 4 {
+                    self.challenge_entry_waits += 1;
+                    return Some(BotAction::Wait(800));
+                }
+                return Some(self.stop_unconfirmed_challenge(index));
+            }
+        }
+        if cards.is_empty() && self.challenge_attempts < 3 {
+            self.challenge_attempts += 1;
+            return Some(BotAction::Wait(800));
+        }
+        let next = cards.iter().find(|card| {
+            self.challenge_pending.map_or_else(
+                || !card.locked && !card.checked && !self.challenge_tried.contains(&card.index),
+                |index| card.index == index,
+            )
+        });
+        let Some(card) = next else {
+            if self.challenge_highest == 0 {
+                self.set_phase(WkPhase::ChallengeRetreat);
+                return Some(BotAction::Back);
+            }
+            if !cards.iter().any(|card| card.index == self.challenge_highest) {
+                self.challenge_attempts += 1;
+                if self.challenge_attempts <= 6 {
+                    return Some(BotAction::Wait(800));
+                }
+                self.stop_requested = true;
+                self.stop_reason = Some("挑战清单卡号识别不稳定，无法确认是否已到末尾".into());
+                return Some(BotAction::Nothing);
+            }
+            self.challenge_attempts = 0;
+            if self.challenge_tail_probes < 2 {
+                self.challenge_tail_probes += 1;
+                self.seq.push_n(BotAction::DpadLeft, self.challenge_highest.max(6) as usize);
+                // 从第一张移到已知末卡后，再向右探一格。
+                self.seq.push_n(BotAction::DpadRight, self.challenge_highest as usize);
+                self.seq.push(BotAction::Wait(800));
+                return self.seq.next();
+            }
+            if !(1..=self.challenge_highest).all(|index| self.challenge_checked.contains(&index)) {
+                self.stop_requested = true;
+                self.stop_reason = Some("挑战清单仍有锁定或未核实的卡片，已停止周活动".into());
+                return Some(BotAction::Nothing);
+            }
+            self.done_slots.insert(self.slot_index);
+            self.set_phase(WkPhase::ChallengeRetreat);
+            return Some(BotAction::Back);
+        };
+        self.challenge_pending = Some(card.index);
+        self.challenge_entry_tries += 1;
+        self.challenge_entry_waits = 0;
+        // 卡号是全清单编号，滚屏后也从首卡按编号定位。
+        self.challenge_tail_probes = 0;
+        self.seq.push_n(BotAction::DpadLeft, self.challenge_highest.max(6) as usize);
+        self.seq.push_n(BotAction::DpadRight, (card.index - 1) as usize);
+        self.seq.push(BotAction::Confirm);
+        self.seq.next()
+    }
+
+    fn stop_unconfirmed_challenge(&mut self, index: i32) -> BotAction {
+        self.stop_requested = true;
+        self.stop_reason = Some(format!("未能确认已进入挑战卡 {index:02}，已停止周活动"));
+        BotAction::Nothing
+    }
+
+    /// ChallengeRetreat 阶段。
+    fn handle_challenge_retreat(&mut self, wk: WkScreen) -> Option<BotAction> {
+        match wk {
+            WkScreen::EventsList => {
+                self.clear_challenge_scan();
+                self.challenge_attempts = 0;
+                self.set_phase(WkPhase::Flow);
+                Some(BotAction::Wait(800))
+            }
+            _ => {
+                self.attempts += 1;
+                if self.attempts > 3 {
+                    self.clear_challenge_scan();
+                    self.challenge_attempts = 0;
+                    self.set_phase(WkPhase::Flow);
+                    return Some(BotAction::Wait(600));
+                }
+                Some(BotAction::Back)
+            }
+        }
+    }
+
+    /// Handoff 阶段：到中性页（主菜单/比赛页）后交出接力目标。
+    /// C# `HandleHandoffAsync` 同款：确认框先 B 尝试取消，3 次后按 A（视为
+    /// 确认退出）；其它页只管 B 退，8 次仍回不去也照样交班（目标模块自带 B 逃生）。
+    /// 绝不在未知落点盲按 A——旧实现 3 次 Back 无果后直接 Confirm，落点页未知。
+    fn handle_handoff(&mut self, ml: MenuScreen, obs: &Observation) -> Option<BotAction> {
+        if self.handoff_done {
+            return Some(BotAction::Nothing);
+        }
+        if matches!(ml, MenuScreen::MainMenu | MenuScreen::MatchHub) {
+            // 活动列表的词会干扰目标模块的界面判定，绝不在列表上直接交班。
+            return None;
+        }
+        if ml == MenuScreen::HasConfirm {
+            // 返回途中的确认框：先 B 尝试取消，3 次后按 A（视为确认退出）。
+            self.attempts += 1;
+            if self.attempts <= 3 {
+                return Some(BotAction::Back);
+            }
+            return Some(BotAction::Confirm);
+        }
+        if has_ok_button(obs) {
+            // 盖在已知页上的单键弹窗：按弹窗规则推进（有取消先上移再 A）。
+            return Some(self.handle_popup(obs));
+        }
+        self.attempts += 1;
+        if self.attempts > 8 {
+            // 退出受阻也照样交班：目标模块自带 B 逃生，绝不停在原地。
+            self.handoff_force = true;
+            return Some(BotAction::Nothing);
+        }
+        Some(BotAction::Back)
+    }
+}
+
+impl Default for WeeklyScenario {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Scenario for WeeklyScenario {
+    fn ui_ocr_request(&self, obs: &Observation, cfg: &AppConfig) -> Option<crate::ui_ocr::UiOcrRequest> {
+        use crate::ui_ocr::UiOcrRequest;
+        let page = classify_weekly(obs);
+        if !self.difficulty_confirm_raised
+            && !is_event_difficulty_confirm_popup(obs)
+            && !has_ocr_ok_button(obs)
+            && (page == WkScreen::EventDifficulty
+                || (page == WkScreen::None && self.phase != WkPhase::LevelDropdown
+                    && classify_menu(obs) == MenuScreen::DifficultyPage))
+        {
+            return UiOcrRequest::difficulty(obs, &cfg.weekly.event_level, page != WkScreen::EventDifficulty);
+        }
+        if page == WkScreen::None && classify_menu(obs) == MenuScreen::MatchHub {
+            return UiOcrRequest::hub(obs, "活动");
+        }
+        None
+    }
+
+    fn accepts_ui_ocr(&self, before: &Observation, after: &Observation) -> bool {
+        classify_weekly(before) == classify_weekly(after)
+            && !is_event_difficulty_confirm_popup(after)
+    }
+
+    fn id(&self) -> &'static str {
+        "intlweekly"
+    }
+
+    /// 是否在周活动自己的菜单页（C# `MarkAtMenu` 同款：`isModuleHome` =
+    /// 活动列表 / 活动主页 / 阵容挑战主页 / 挑战清单时调）。
+    fn is_at_menu(&self, obs: &Observation) -> bool {
+        matches!(
+            classify_weekly(obs),
+            WkScreen::EventsList
+                | WkScreen::EventHome
+                | WkScreen::TeamEffortHome
+                | WkScreen::ChallengeList
+        )
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    // M2 遗留边信道：委托给固有方法（`Self::…` 调固有方法，避免递归）。
+    fn should_stop(&self) -> bool {
+        Self::should_stop(self)
+    }
+
+    fn stop_reason(&self) -> Option<String> {
+        Self::stop_reason(self)
+    }
+
+    fn take_handoff(&mut self) -> Option<String> {
+        Self::take_handoff(self)
+    }
+
+    fn take_pending_logs(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.logs)
+    }
+
+    fn check_match_stop(
+        &mut self,
+        matches_done: i32,
+        _key_matches_done: i32,
+        cfg: &AppConfig,
+    ) -> bool {
+        Self::check_match_stop(self, matches_done, cfg)
+    }
+
+    fn wants_fresh_ocr(&self) -> bool {
+        self.seq.wants_main_menu_ocr()
+    }
+
+    fn suppress_popup_brain(&self, obs: &Observation) -> bool {
+        if (self.hub_step > 0 && self.seq.is_empty()) || classify_weekly(obs) != WkScreen::None
+            || (self.difficulty_active && is_event_difficulty_confirm_popup(obs))
+        {
+            return true;
+        }
+        let my_league = looks_like_league_home(obs)
+            || obs.contains_joined("整体实力")
+            || obs.contains_joined("我的联赛物品")
+            || obs.contains_joined("种马")
+            || obs.contains_joined("我的联赛积分");
+        let ai_ladder = crate::scenarios::my_league::has_ai_ladder_evidence(obs)
+            || crate::scenarios::ai_ladder::classify_ai_ladder(obs)
+                != crate::scenarios::ai_ladder::AlScreen::None;
+        my_league || ai_ladder
+    }
+
+    fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
+        if let Some(action) = self.seq.dismiss_startup_overlay(obs) {
+            return action;
+        }
+        let wk = classify_weekly(obs);
+        let ml = if wk == WkScreen::None {
+            classify_menu(obs)
+        } else {
+            MenuScreen::Unknown
+        };
+        self.seq.reset_main_menu_on_exit(ml);
+        if let Some(action) = self.seq.wait_for_match_hub() {
+            return action;
+        }
+        self.maybe_log_diag(wk, ml, obs);
+        if self.phase == WkPhase::Flow && self.hub_step > 0 && self.seq.is_empty() {
+            let at_hub = crate::hub_tiles::is_real_match_hub(obs, ml == MenuScreen::MatchHub);
+            let wrong_page = !at_hub
+                && (is_tournament_page(obs)
+                    || classify_ai_ladder(obs) != AlScreen::None
+                    || looks_like_league_home(obs)
+                    || matches!(ml, MenuScreen::PointsPage | MenuScreen::ItemList));
+            // Closing the setup notice is not proof that the activity list loaded.
+            // Keep entry pending, and share the existing bounded wait/back budget.
+            if !at_hub
+                && !wrong_page
+                && !obs.evidence_stale
+                && !obs.mostly_black
+                && wk == WkScreen::EntryPopup
+                && obs.contains_joined("专用比赛计划")
+                && has_ocr_ok_button(obs)
+            {
+                let buttons = crate::popup_brain::PopupBrain::find_buttons(obs);
+                if matches!(buttons.as_slice(), [ok] if ok.is_confirm && ok.label == "ok")
+                    && !obs.contains_joined("取消")
+                    && !obs.contains_joined("关闭")
+                {
+                    let fallback =
+                        Seq::unverified_hub_entry(obs, &mut self.hub_entry_rounds, false);
+                    if !fallback.is_back() {
+                        return BotAction::Confirm.with_wait(1500);
+                    }
+                    self.logs.push("[周活动] 入场提示反复出现，按 B 退回重定位".into());
+                    return fallback;
+                }
+            }
+            let main_menu = ml == MenuScreen::MainMenu;
+            let destination = main_menu || (is_weekly_only(wk) && wk != WkScreen::EntryPopup);
+            if let Some(action) = Seq::verify_hub_entry(
+                obs, &mut self.hub_entry_rounds, at_hub, destination, wrong_page && !main_menu,
+            ) {
+                if action.is_back() {
+                    self.logs.push(format!("[周活动] 进卡后未到活动板块（{wk:?}/{ml:?}），按 B 退回重定位"));
+                }
+                return action;
+            }
+        }
+        // G06：赛后活动任务页优先拦截（与 C# `RunOnce` 开头同位置）。
+        if let Some(a) = self
+            .pm
+            .step(obs, cfg.post_match_activity.auto_advance_weekly_tasks)
+        {
+            return a;
+        }
+        // G07：启动引导——停在别的模块页时 B 收敛回主菜单/比赛页；
+        // 共用比赛流程界面立即放行。
+        // 注意：`LeagueSquadPage` 不在共用比赛流程里——它是联赛模块的站位页，
+        // 对本场景是“其他模块残留页”，必须进引导（C# `IsSharedMatchFlow` 含它
+        // 是因为联赛模块的换人巡逻用它；联赛模块那边它是本模块页，本就跳过）。
+        let shared_flow = matches!(
+            ml,
+            MenuScreen::MatchStartPage
+                | MenuScreen::InMatch
+                | MenuScreen::FullTime
+                | MenuScreen::DifficultyPage
+                | MenuScreen::HasConfirm
+                | MenuScreen::KeyMatchDialog
+        );
+        // 我的联赛残留页：只有真读到联赛主页专有词才算（C# `LooksLikeLeagueHome`
+        // 同款）。LeaguePage 分类本身不可信——点「前往比赛」后的过渡页也会被
+        // 共享分类兜底成 LeaguePage，按分类判会把过渡页误踢回主页。
+        let my_league_residual = ml == MenuScreen::PointsPage
+            || ml == MenuScreen::ItemList
+            || (ml == MenuScreen::LeaguePage && looks_like_league_home(obs));
+        // 强证据：别的模块页面独有的特征。命中时压过「共用流程放行」——
+        // 否则站在我的联赛主页（带确认按钮，被判 HasConfirm）切到周活动，
+        // 会直接按 A 开错赛，永远轮不到 B 退回。
+        let other_strong = my_league_residual || classify_ai_ladder(obs) != AlScreen::None;
+        if let Some(a) = self.guide.step(
+            ml == MenuScreen::MainMenu,
+            wk != WkScreen::None,
+            // 其他模块残留页的证据（联赛主页/站位/物品页、天梯、种马专有词）。
+            other_strong
+                || ml == MenuScreen::LeagueSquadPage
+                || obs.contains_joined("整体实力")
+                || obs.contains_joined("我的联赛物品")
+                || obs.contains_joined("种马")
+                || obs.contains_joined("天梯"),
+            ml == MenuScreen::MatchHub
+                && (crate::hub_tiles::is_real_match_hub(obs, true)
+                    || crate::hub_tiles::visible_tile_slot(obs, "活动").is_some()),
+            shared_flow && !other_strong,
+        ) {
+            return a;
+        }
+        // 整页在任何阶段接管；只在确认为活动设置下拉时把通用难度分类还给原流程。
+        if wk == WkScreen::EventDifficulty
+            || (self.phase != WkPhase::LevelDropdown && ml == MenuScreen::DifficultyPage)
+            || (self.difficulty_active && is_event_difficulty_confirm_popup(obs))
+        {
+            self.seq.clear();
+            self.seq_screen = None;
+            self.difficulty_active = true;
+            return self.handle_event_difficulty(obs, &cfg.weekly.event_level);
+        }
+        if self.difficulty_active {
+            self.difficulty_active = false;
+            self.difficulty_attempts = 0;
+            self.difficulty_confirm_raised = false;
+            self.difficulty_moves.clear();
+        }
+        // 待发动作队列先排空，但每拍核对分类（B8）：排队期间界面变了
+        // （如已按 A 离开当前页），剩下的键不再属于当前界面，清掉交回决策。
+        if !self.seq.is_empty() {
+            if let Some(prev) = self.seq_screen {
+                // 主菜单 1 帧闪烁成 Unknown 时不清队列（与 MyLeague / AiLadder 同款）。
+                let flicker = prev == (WkScreen::None, MenuScreen::MainMenu)
+                    && (wk, ml) == (WkScreen::None, MenuScreen::Unknown);
+                if prev != (wk, ml) && !flicker {
+                    self.seq.clear();
+                    self.reset_hub_position();
+                }
+            }
+            if let Some(a) = self.seq.next() {
+                return a;
+            }
+        }
+        if ml != MenuScreen::MatchHub {
+            self.reset_hub_position();
+        }
+        self.seq_screen = Some((wk, ml));
+        // P1-2：同名界面但内容变了（结算多页链/活动卡片翻页）也要重置——
+        // 旧实现只比界面名，多页结算全叫「确认/下一步页」，streak 会一直累加
+        // 到 B 逃生阈值，把进度按回去（与 P1-1 叠加成死循环）。
+        // 内容签名走共享层 `crate::match_brain::visual_signature`（排序词 +
+        // 量化中心坐标），不要在本文件里另写一份签名 helper。
+        let visual = crate::match_brain::visual_signature(obs);
+        if wk == self.last_wk
+            && ml == self.last_screen
+            // 比赛入口的卡面广告会变化；连续认出比赛页即可开始定位磁贴。
+            && (ml == MenuScreen::MatchHub || self.last_streak_visual.as_ref() == Some(&visual))
+        {
+            self.streak += 1;
+        } else {
+            self.streak = 0;
+            self.last_wk = wk;
+            self.last_screen = ml;
+            self.last_streak_visual = Some(visual);
+        }
+        // 开赛成功清零（赛后回主页焦点通常已回前往比赛）。
+        if matches!(ml, MenuScreen::MatchStartPage | MenuScreen::InMatch) {
+            self.launch_nudge = 0;
+            self.focus_miss_at_advice = false;
+            self.intro_enter_tries = 0;
+        }
+        // Handoff：到中性页（或退出受阻 8 次以上）即交出目标。
+        // B2：交接力时不置 `stop_requested`——停机信号会盖掉接力，引擎停机；
+        // 无接力配置时才停机。
+        if self.phase == WkPhase::Handoff {
+            if matches!(ml, MenuScreen::MainMenu | MenuScreen::MatchHub) || self.handoff_force {
+                let target = cfg.weekly.after_complete_module.trim().to_string();
+                if !target.is_empty() {
+                    self.handoff_target = Some(target);
+                    self.handoff_done = true;
+                    return BotAction::Nothing;
+                }
+                self.stop_requested = true;
+                return BotAction::Nothing;
+            }
+            if let Some(a) = self.handle_handoff(ml, obs) {
+                return a;
+            }
+        }
+        // 卡片已经完成时，从赛后回主页也能回到挑战清单。
+        if wk == WkScreen::EventHome && is_challenge_card_home(obs) && challenge_progress_done(obs) {
+            if let Some(index) = self.challenge_pending.take().or(self.challenge_active.take()) {
+                self.challenge_checked.insert(index);
+            }
+            self.challenge_entry_tries = 0;
+            self.challenge_entry_waits = 0;
+            self.set_phase(WkPhase::ChallengeList);
+            return BotAction::Back;
+        }
+        let handled = match self.phase {
+            WkPhase::Flow => self.handle_flow(wk, ml, obs, cfg),
+            WkPhase::IntroPopups => self.handle_intro_popups(wk, ml, obs),
+            WkPhase::AtHome => self.handle_at_home(wk, obs),
+            WkPhase::Settings => self.handle_settings(wk, obs, cfg),
+            WkPhase::LevelDropdown => self.handle_level_dropdown(obs, cfg),
+            WkPhase::LaunchReady => self.handle_launch_ready(wk, ml, obs),
+            WkPhase::MatchPlanSetup => Some(self.handle_match_plan_fix(wk, obs)),
+            WkPhase::Retreating => match wk {
+                WkScreen::EventsList => {
+                    self.slot_index += 1;
+                    self.set_phase(WkPhase::Flow);
+                    Some(BotAction::Wait(800))
+                }
+                WkScreen::EntryPopup
+                | WkScreen::PlayerCardRestrictPopup
+                | WkScreen::ChallengeUnlockPopup => Some(self.handle_popup(obs)),
+                _ if ml == MenuScreen::HasConfirm => {
+                    self.attempts += 1;
+                    if self.attempts <= 3 {
+                        Some(BotAction::Back)
+                    } else {
+                        Some(BotAction::Confirm)
+                    }
+                }
+                _ => {
+                    self.completed_retreats += 1;
+                    if self.completed_retreats > 5 {
+                        self.stop_requested = true;
+                        self.stop_reason = Some("周活动已完成但无法退回活动列表，已停止挂机".to_string());
+                        return BotAction::Nothing;
+                    }
+                    self.attempts += 1;
+                    if self.attempts > 3 {
+                        self.set_phase(WkPhase::Flow);
+                        Some(BotAction::Wait(600))
+                    } else {
+                        Some(BotAction::Back)
+                    }
+                }
+            },
+            WkPhase::ChallengeList => self.handle_challenge_list(wk, obs),
+            WkPhase::ChallengeRetreat => self.handle_challenge_retreat(wk),
+            WkPhase::Handoff => None,
+        };
+        if let Some(a) = handled {
+            self.note_settlement_stuck(ml, &a, obs, Instant::now());
+            return a;
+        }
+        // 通用流程（比赛中/终场/弹窗/起始页/标题画面）。
+        let action = match ml {
+            // B1：比赛中不回 IdleTap，交给 MatchBrain（见 MyLeague 同款注释）。
+            MenuScreen::InMatch => BotAction::Nothing,
+            MenuScreen::FullTime => BotAction::Confirm,
+            MenuScreen::HasConfirm => BotAction::Nothing,
+            // B6：关键比赛弹窗与购买确认弹窗交给 MatchBrain 的专属处理
+            //（Up+Confirm），本场景盲按 A 会落在取消上。
+            MenuScreen::KeyMatchDialog | MenuScreen::PurchaseDialog => BotAction::Nothing,
+            MenuScreen::MatchStartPage => BotAction::Confirm,
+            // G04：暂停菜单不无条件按 B——交还 MatchBrain（见 MyLeague B4）。
+            MenuScreen::MatchPause => BotAction::Nothing,
+            MenuScreen::MainMenu => {
+                self.set_phase(WkPhase::Flow);
+                BotAction::Wait(800)
+            }
+            // G16：标题画面宽限改走引擎/共享层统一逻辑（`TitleGrace`）；
+            // 本场景只交还 Nothing。
+            MenuScreen::TitleScreen => BotAction::Nothing,
+            _ => BotAction::Nothing,
+        };
+        // P2-7 结算看门狗：只报警，不换招（结算页按 B 会死循环，见 P1-1）。
+        self.note_settlement_stuck(ml, &action, obs, Instant::now());
+        action
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 单测（P1-2 streak 内容键、P2-7 结算看门狗）
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Word;
+
+    fn w(text: &str, x: f32, y: f32) -> Word {
+        Word {
+            text: text.to_string(),
+            x,
+            y,
+            w: 0.1,
+            h: 0.03,
+            score: 0.9,
+        }
+    }
+
+    fn obs(words: Vec<Word>) -> Observation {
+        Observation {
+            words,
+            ..Default::default()
+        }
+    }
+
+    fn difficulty_obs(rows: &[(&str, f32)], focus: Option<u8>) -> Observation {
+        let mut words = vec![w("选择赛事等级", 0.05, 0.09)];
+        words.extend(rows.iter().map(|(label, y)| w(label, 0.05, *y)));
+        let mut frame = obs(words);
+        frame.probes.weekly_difficulty_focus = focus;
+        frame
+    }
+
+    #[test]
+    fn weekly_difficulty_from_intro_scrolls_towards_offscreen_target_then_confirms() {
+        let mut scenario = WeeklyScenario::new();
+        scenario.phase = WkPhase::IntroPopups;
+        let mut cfg = AppConfig::default();
+        cfg.weekly.event_level = "新手".to_string();
+        let scrolled = difficulty_obs(&[("职业", 0.20), ("顶尖球员", 0.31)], Some(3));
+        assert_eq!(scenario.step(&scrolled, &cfg), BotAction::DpadUp.with_wait(1200));
+        let reached = difficulty_obs(&[("新手", 0.20), ("业余", 0.31)], Some(0));
+        assert_eq!(scenario.step(&reached, &cfg), BotAction::Confirm.with_wait(2400));
+    }
+
+    #[test]
+    fn weekly_difficulty_navigates_visible_rows_then_reads_focus_before_confirming() {
+        let mut scenario = WeeklyScenario::new();
+        let mut cfg = AppConfig::default();
+        cfg.weekly.event_level = "标准".to_string();
+        let rows = [("新手", 0.20), ("业余", 0.31), ("标准", 0.42)];
+        assert_eq!(scenario.step(&difficulty_obs(&rows, Some(0)), &cfg), BotAction::DpadDown);
+        assert_eq!(scenario.step(&difficulty_obs(&rows, Some(1)), &cfg), BotAction::DpadDown.with_wait(1400));
+        assert_eq!(scenario.step(&difficulty_obs(&rows, Some(2)), &cfg), BotAction::Confirm.with_wait(2400));
+    }
+
+    #[test]
+    fn weekly_difficulty_intro_ok_and_final_modal_use_distinct_actions() {
+        let mut scenario = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let rows = [("新手", 0.20), ("业余", 0.31)];
+        let mut with_ok = difficulty_obs(&rows, None);
+        with_ok.words.push(w("OK", 0.45, 0.56));
+        assert_eq!(scenario.step(&with_ok, &cfg), BotAction::Confirm.with_wait(2500));
+        let modal = obs(vec![w("是否要选择传奇？", 0.40, 0.38),
+                              w("进入", 0.45, 0.52), w("取消", 0.45, 0.64)]);
+        assert_eq!(scenario.step(&modal, &cfg), BotAction::DpadUp.with_wait(250));
+        assert_eq!(scenario.step(&modal, &cfg), BotAction::Confirm.with_wait(2600));
+        assert_eq!(scenario.step(&modal, &cfg), BotAction::DpadUp.with_wait(250));
+        assert!(!scenario.step(&obs(vec![]), &cfg).is_confirm());
+    }
+
+    #[test]
+    fn weekly_difficulty_only_falls_back_after_twelve_moves_without_focus() {
+        let mut scenario = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let mut frame = difficulty_obs(&[("职业", 0.20), ("顶尖球员", 0.31)], None);
+        frame.words.push(w("OK", 0.30, 0.91)); // 底栏不是说明弹窗。
+        for _ in 0..12 {
+            assert_eq!(scenario.step(&frame, &cfg), BotAction::DpadDown.with_wait(1200));
+        }
+        assert_eq!(scenario.step(&frame, &cfg), BotAction::Confirm.with_wait(2400));
+    }
+
+    #[test]
+    fn weekly_difficulty_rejects_invalid_config_and_handles_collapsed_rows() {
+        let mut scenario = WeeklyScenario::new();
+        let mut cfg = AppConfig::default();
+        let frame = difficulty_obs(&[("新手业余", 0.20)], Some(0));
+        cfg.weekly.event_level.clear();
+        for _ in 0..14 {
+            assert_eq!(scenario.step(&frame, &cfg), BotAction::Wait(600));
+        }
+        cfg.weekly.event_level = "业余".to_string();
+        assert_eq!(scenario.step(&frame, &cfg), BotAction::DpadDown.with_wait(1200));
+    }
+
+    #[test]
+    fn weekly_difficulty_probe_uses_current_bgra_highlight() {
+        let words = difficulty_obs(&[("新手", 0.20), ("业余", 0.31)], None).words;
+        let mut frame = v2_vision::Frame {
+            w: 640,
+            h: 480,
+            stride: 640 * 4,
+            bgra: vec![0; 640 * 480 * 4],
+            dbg: String::new(),
+        };
+        assert_eq!(crate::probes::compute_screen_probes(&frame, &words).weekly_difficulty_focus, None);
+        for y in 140..170 {
+            frame.bgra[y * 640 * 4..(y * 640 + 140) * 4].fill(255);
+        }
+        assert_eq!(crate::probes::compute_screen_probes(&frame, &words).weekly_difficulty_focus, Some(1));
+    }
+
+    /// 全场结算页：比分 a-b（内容键随比分变）。
+    fn fulltime_obs(a: &str, b: &str) -> Observation {
+        obs(vec![
+            w("全场", 0.45, 0.10),
+            w(a, 0.30, 0.50),
+            w("-", 0.48, 0.50),
+            w(b, 0.60, 0.50),
+        ])
+    }
+
+    #[test]
+    fn weekly_enters_focused_event_despite_changing_hub_artwork() {
+        let mut scenario = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let mut entered = false;
+        for round in 0..5 {
+            let mut frame = obs(vec![
+                w("比赛", 0.08, 0.08),
+                w("锦标赛", 0.10, 0.70),
+                w("活动", 0.40, 0.70),
+                w("eFootball联赛", 0.72, 0.70),
+                w(&format!("Ranking Event {round}"), 0.12, 0.32),
+            ]);
+            frame.focused_hub_slot = Some(1);
+            assert_eq!(classify_menu(&frame), MenuScreen::MatchHub);
+            match scenario.step(&frame, &cfg) {
+                action if action.is_confirm() => { entered = true; break; }
+                BotAction::Wait(_) => {}
+                other => panic!("活动已聚焦，意外动作 {other:?}"),
+            }
+        }
+        assert!(entered, "卡面 OCR 波动时仍应确认活动入口");
+    }
+
+    #[test]
+    fn weekly_guidance_stops_on_hub_with_only_activity_title_read() {
+        let mut scenario = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        assert!(scenario.guide.step(false, false, true, false, false).is_some());
+        let mut frame = obs(vec![w("比赛", 0.08, 0.08), w("活动", 0.40, 0.70)]);
+        frame.focused_hub_slot = Some(1);
+        assert_eq!(scenario.step(&frame, &cfg), BotAction::Wait(500));
+        assert!(!scenario.guide.is_guiding());
+        assert_eq!(scenario.step(&frame, &cfg), BotAction::Confirm.with_wait(2800));
+    }
+
+    fn c_hub(titles: &[(&str, f32)], focus: Option<usize>) -> Observation {
+        let mut words = vec![w("比赛", 0.08, 0.08)];
+        words.extend(titles.iter().map(|(title, x)| w(title, *x, 0.70)));
+        let mut frame = obs(words);
+        frame.focused_hub_slot = focus;
+        frame
+    }
+
+    #[test]
+    fn c_hub_uses_canonical_direction_for_offscreen_target_then_confirms_focus() {
+        let cfg = AppConfig::default();
+        for (start, direction) in [("锦标赛", BotAction::DpadRight), ("我的联赛", BotAction::DpadLeft)] {
+            let mut scenario = WeeklyScenario::new();
+            // 活动在屏外：C# 按当前焦点的标题推方向，左右都可。
+            let hidden = c_hub(&[(start, 0.40)], Some(1));
+            assert_eq!(scenario.step(&hidden, &cfg), BotAction::Wait(500));
+            assert_eq!(scenario.step(&hidden, &cfg), direction.with_wait(350));
+            let visible = c_hub(&[("活动", 0.40)], Some(1));
+            assert_eq!(scenario.step(&visible, &cfg), BotAction::Confirm.with_wait(2800));
+        }
+    }
+
+    #[test]
+    fn c_hub_uses_visible_delta_and_rechecks_until_target_is_focused() {
+        let cfg = AppConfig::default();
+        let mut scenario = WeeklyScenario::new();
+        let titles = [("锦标赛", 0.10), ("活动", 0.40), ("eFootball联赛", 0.73)];
+        let from_right = c_hub(&titles, Some(2));
+        assert_eq!(scenario.step(&from_right, &cfg), BotAction::Wait(500));
+        assert_eq!(scenario.step(&from_right, &cfg), BotAction::DpadLeft.with_wait(350));
+        let focused = c_hub(&titles, Some(1));
+        assert_eq!(scenario.step(&focused, &cfg), BotAction::Confirm.with_wait(2800));
+    }
+
+    fn begin_focused_activity_entry(scenario: &mut WeeklyScenario, cfg: &AppConfig) {
+        let frame = c_hub(&[("锦标赛", 0.10), ("活动", 0.40)], Some(1));
+        assert_eq!(scenario.step(&frame, cfg), BotAction::Wait(500));
+        assert_eq!(scenario.step(&frame, cfg), BotAction::Confirm.with_wait(2800));
+    }
+
+    #[test]
+    fn hub_entry_dismisses_owned_ok_then_resumes_on_weekly_list() {
+        let mut scenario = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        begin_focused_activity_entry(&mut scenario, &cfg);
+        let popup = obs(vec![w("设置专用比赛计划", 0.4, 0.38), w("OK", 0.45, 0.66)]);
+        let mut stale = popup.clone();
+        stale.evidence_stale = true;
+        assert_eq!(scenario.step(&stale, &cfg), BotAction::Wait(500));
+        assert_eq!(scenario.step(&popup, &cfg), BotAction::Confirm.with_wait(1500));
+        assert!(scenario.hub_step > 0);
+        assert_eq!(scenario.phase, WkPhase::Flow);
+        let list = obs(vec![w("对阵AI", 0.2, 0.06), w("对阵玩家", 0.5, 0.06)]);
+        assert_eq!(classify_weekly(&list), WkScreen::EventsList);
+        assert_eq!(scenario.step(&list, &cfg), BotAction::DpadDown);
+        assert_eq!(scenario.hub_step, 0);
+        assert_eq!(scenario.phase, WkPhase::IntroPopups);
+    }
+
+    #[test]
+    fn hub_entry_does_not_confirm_foreign_or_multi_button_popup() {
+        let cfg = AppConfig::default();
+        let mut scenario = WeeklyScenario::new();
+        begin_focused_activity_entry(&mut scenario, &cfg);
+        let foreign = obs(vec![
+            w("对阵AI", 0.2, 0.06),
+            w("其他提示", 0.4, 0.38),
+            w("OK", 0.45, 0.60),
+        ]);
+        assert_eq!(classify_weekly(&foreign), WkScreen::EntryPopup);
+        assert_eq!(scenario.step(&foreign, &cfg), BotAction::Wait(1500));
+        let multi = obs(vec![
+            w("设置专用比赛计划", 0.4, 0.38),
+            w("OK", 0.45, 0.60),
+            w("取消", 0.45, 0.75),
+        ]);
+        assert_eq!(scenario.step(&multi, &cfg), BotAction::Wait(1500));
+        assert_eq!(scenario.step(&multi, &cfg), BotAction::Back.with_wait(2200));
+    }
+
+    #[test]
+    fn hub_entry_bounds_repeated_owned_acknowledgments() {
+        let cfg = AppConfig::default();
+        let mut scenario = WeeklyScenario::new();
+        begin_focused_activity_entry(&mut scenario, &cfg);
+        let popup = obs(vec![w("设置专用比赛计划", 0.4, 0.38), w("OK", 0.45, 0.66)]);
+        assert_eq!(scenario.step(&popup, &cfg), BotAction::Confirm.with_wait(1500));
+        assert_eq!(scenario.step(&popup, &cfg), BotAction::Confirm.with_wait(1500));
+        assert_eq!(scenario.step(&popup, &cfg), BotAction::Back.with_wait(2200));
+    }
+
+    #[test]
+    fn c_hub_limits_relative_moves_then_homes() {
+        let cfg = AppConfig::default();
+        let mut scenario = WeeklyScenario::new();
+        let frame = c_hub(&[("锦标赛", 0.10), ("活动", 0.40)], Some(0));
+        assert_eq!(scenario.step(&frame, &cfg), BotAction::Wait(500));
+        for _ in 0..4 {
+            assert_eq!(scenario.step(&frame, &cfg), BotAction::DpadRight.with_wait(350));
+        }
+        assert_eq!(scenario.step(&frame, &cfg), BotAction::DpadLeft);
+    }
+
+    #[test]
+    fn c_hub_without_focus_tries_ocr_offset_after_homing() {
+        let cfg = AppConfig::default();
+        let mut scenario = WeeklyScenario::new();
+        let frame = c_hub(&[("锦标赛", 0.10), ("活动", 0.73)], None);
+        assert_eq!(scenario.step(&frame, &cfg), BotAction::Wait(500));
+        for _ in 0..6 {
+            assert_eq!(scenario.step(&frame, &cfg), BotAction::DpadLeft);
+        }
+        assert_eq!(scenario.step(&frame, &cfg), BotAction::DpadRight);
+        let focused = c_hub(&[("锦标赛", 0.10), ("活动", 0.73)], Some(2));
+        assert_eq!(scenario.step(&focused, &cfg), BotAction::Confirm.with_wait(2800));
+        assert_eq!(scenario.hub_step, 2);
+    }
+
+    #[test]
+    fn c_hub_without_readable_focus_or_title_pair_uses_original_scan() {
+        let cfg = AppConfig::default();
+        let mut scenario = WeeklyScenario::new();
+        let frame = c_hub(&[("锦标赛", 0.10), ("友谊", 0.40)], None);
+        assert_eq!(scenario.step(&frame, &cfg), BotAction::Wait(500));
+        // C# 没有可靠方向时是左归位，并非固定向右空扫。
+        for _ in 0..6 {
+            assert_eq!(scenario.step(&frame, &cfg), BotAction::DpadLeft);
+        }
+        assert_eq!(scenario.step(&frame, &cfg), BotAction::Confirm.with_wait(2800));
+    }
+
+    #[test]
+    fn streak_resets_when_same_screen_content_changes() {
+        // P1-2：同名界面（FullTime）、内容变了（比分 2-1 → 3-1）→ streak 重置。
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let a = fulltime_obs("2", "1");
+        let b = fulltime_obs("3", "1");
+        assert_eq!(s.step(&a, &cfg), BotAction::Confirm);
+        assert_eq!(s.streak, 0);
+        assert_eq!(s.step(&a, &cfg), BotAction::Confirm);
+        assert_eq!(s.streak, 1);
+        // 内容变了：重置，不再累加。
+        assert_eq!(s.step(&b, &cfg), BotAction::Confirm);
+        assert_eq!(s.streak, 0);
+        // 内容变回去：键又不同，仍重置。
+        assert_eq!(s.step(&a, &cfg), BotAction::Confirm);
+        assert_eq!(s.streak, 0);
+        // 再来一帧相同内容：重新累加。
+        assert_eq!(s.step(&a, &cfg), BotAction::Confirm);
+        assert_eq!(s.streak, 1);
+    }
+
+    #[test]
+    fn settlement_watchdog_warns_once_after_30s() {
+        // P2-7：同一结算页内容 30 秒不变且仍在按 A → 只报一次错。
+        let mut s = WeeklyScenario::new();
+        let t0 = Instant::now();
+        let a = fulltime_obs("2", "1");
+        let b = fulltime_obs("3", "1");
+        let confirm = BotAction::Confirm;
+        // 首帧：记下内容与起点，不报警。
+        s.note_settlement_stuck(MenuScreen::FullTime, &confirm, &a, t0);
+        assert!(s.take_pending_logs().is_empty());
+        // 29 秒后仍不动：不报警。
+        s.note_settlement_stuck(MenuScreen::FullTime, &confirm, &a, t0 + Duration::from_secs(29));
+        assert!(s.take_pending_logs().is_empty());
+        // 31 秒：报一次。
+        s.note_settlement_stuck(MenuScreen::FullTime, &confirm, &a, t0 + Duration::from_secs(31));
+        let logs = s.take_pending_logs();
+        assert_eq!(logs.len(), 1);
+        assert!(logs[0].contains("结算页"));
+        // 再过 30 秒：不再重复报。
+        s.note_settlement_stuck(MenuScreen::FullTime, &confirm, &a, t0 + Duration::from_secs(61));
+        assert!(s.take_pending_logs().is_empty());
+        // 内容变了：重新计时，29 秒内不报警，31 秒再报一次。
+        s.note_settlement_stuck(MenuScreen::FullTime, &confirm, &b, t0 + Duration::from_secs(62));
+        s.note_settlement_stuck(MenuScreen::FullTime, &confirm, &b, t0 + Duration::from_secs(91));
+        assert!(s.take_pending_logs().is_empty());
+        s.note_settlement_stuck(MenuScreen::FullTime, &confirm, &b, t0 + Duration::from_secs(93));
+        assert_eq!(s.take_pending_logs().len(), 1);
+        // 非 A 动作：复位，下一帧重新计时，不报警。
+        s.note_settlement_stuck(
+            MenuScreen::FullTime,
+            &BotAction::Wait(500),
+            &b,
+            t0 + Duration::from_secs(94),
+        );
+        s.note_settlement_stuck(MenuScreen::FullTime, &confirm, &b, t0 + Duration::from_secs(95));
+        assert!(s.take_pending_logs().is_empty());
+        // 非结算页：同样复位。
+        s.note_settlement_stuck(MenuScreen::FullTime, &confirm, &b, t0 + Duration::from_secs(126));
+        assert_eq!(s.take_pending_logs().len(), 1);
+        s.note_settlement_stuck(MenuScreen::MatchHub, &confirm, &b, t0 + Duration::from_secs(127));
+        s.note_settlement_stuck(MenuScreen::FullTime, &confirm, &b, t0 + Duration::from_secs(128));
+        assert!(s.take_pending_logs().is_empty());
+    }
+
+    #[test]
+    fn is_at_menu_on_module_home_pages() {
+        // P1-4：C# `isModuleHome` = 活动列表 / 活动主页 / 阵容挑战主页 / 挑战清单。
+        let s = WeeklyScenario::new();
+        assert!(s.is_at_menu(&obs(vec![w("挑战清单", 0.3, 0.3)])));
+        assert!(!s.is_at_menu(&obs(vec![w("无关词", 0.3, 0.3)])));
+    }
+
+    #[test]
+    fn category_labels_are_not_weekly_tabs() {
+        for text in ["对阵AI类别", "对阵玩家类别"] {
+            assert!(!has_match_tab_row(&obs(vec![w(text, 0.2, 0.06)])));
+        }
+        assert!(has_match_tab_row(&obs(vec![w("对阵AI", 0.2, 0.06)])));
+    }
+
+    #[test]
+    fn challenge_card_is_only_counted_after_entering_it() {
+        let mut scenario = WeeklyScenario::new();
+        let mut card = w("01", 0.2, 0.2);
+        card.h = 0.10;
+        let list = obs(vec![card]);
+        assert_eq!(scenario.handle_challenge_list(WkScreen::ChallengeList, &list), Some(BotAction::DpadLeft));
+        for _ in 0..2 {
+            assert_eq!(scenario.handle_challenge_list(WkScreen::ChallengeList, &list), Some(BotAction::Wait(800)));
+        }
+        assert_eq!(scenario.handle_challenge_list(WkScreen::ChallengeList, &list), Some(BotAction::DpadLeft));
+        assert!(scenario.challenge_tried.is_empty());
+        assert!(scenario.done_slots.is_empty());
+        scenario.handle_challenge_list(WkScreen::EventHome, &list);
+        assert!(scenario.challenge_pending.is_none());
+        assert!(scenario.challenge_tried.contains(&1));
+    }
+
+    #[test]
+    fn challenge_tail_probe_finds_card_on_next_page() {
+        let mut scenario = WeeklyScenario::new();
+        scenario.challenge_tried.extend([1, 2]);
+        let card = |index: &str, x| {
+            let mut card = w(index, x, 0.2);
+            card.h = 0.10;
+            card
+        };
+        let first = obs(vec![card("01", 0.2), card("02", 0.45)]);
+        assert_eq!(scenario.handle_challenge_list(WkScreen::ChallengeList, &first), Some(BotAction::DpadLeft));
+        assert!(scenario.done_slots.is_empty());
+        while scenario.seq.next().is_some() {}
+
+        let next = obs(vec![card("02", 0.2), card("03", 0.45)]);
+        assert_eq!(scenario.handle_challenge_list(WkScreen::ChallengeList, &next), Some(BotAction::DpadLeft));
+        assert_eq!(scenario.challenge_pending, Some(3));
+        let actions: Vec<_> = std::iter::from_fn(|| scenario.seq.next()).collect();
+        assert!(actions.ends_with(&[BotAction::DpadRight, BotAction::DpadRight, BotAction::Confirm]));
+    }
+
+    #[test]
+    fn exhausted_challenge_advances_to_the_next_event_slot() {
+        let mut scenario = WeeklyScenario::new();
+        let mut card = w("01", 0.2, 0.2);
+        card.h = 0.10;
+        scenario.slot_index = 1;
+        scenario.challenge_tried.insert(1);
+        scenario.challenge_checked.insert(1);
+        scenario.challenge_highest = 1;
+        scenario.challenge_tail_probes = 2;
+        assert_eq!(
+            scenario.handle_challenge_list(WkScreen::ChallengeList, &obs(vec![card])),
+            Some(BotAction::Back)
+        );
+        assert_eq!(scenario.handle_challenge_retreat(WkScreen::EventSettings), Some(BotAction::Back));
+        scenario.handle_challenge_retreat(WkScreen::EventsList);
+        assert!(scenario.challenge_tried.is_empty());
+        assert_eq!(scenario.resolve_next_slot_with_obs(&obs(vec![])), 2);
+    }
+
+    #[test]
+    fn unknown_screen_returns_nothing_and_residual_pages_suppress_popup_brain() {
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        assert_eq!(s.step(&obs(vec![w("未知提示", 0.5, 0.5)]), &cfg), BotAction::Nothing);
+        assert!(s.suppress_popup_brain(&obs(vec![w("我的联赛物品", 0.4, 0.3)])));
+        assert!(!s.suppress_popup_brain(&obs(vec![w("活动列表", 0.4, 0.2)])));
+    }
+
+    #[test]
+    fn events_list_all_green_checks_stops_immediately() {
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let mut o = obs(vec![w("对阵AI", 0.2, 0.08), w("对阵玩家", 0.4, 0.08)]);
+        o.probes.weekly_card_green_checks = [true, true, true, true];
+        assert_eq!(s.step(&o, &cfg), BotAction::Nothing);
+        assert!(s.should_stop());
+        assert_eq!(s.done_slots().len(), 4);
+    }
+
+    #[test]
+    fn events_list_all_green_checks_handoffs_when_configured() {
+        let mut s = WeeklyScenario::new();
+        let mut cfg = AppConfig::default();
+        cfg.weekly.after_complete_module = "intl".to_string();
+        let mut o = obs(vec![w("对阵AI", 0.2, 0.08), w("对阵玩家", 0.4, 0.08)]);
+        o.probes.weekly_card_green_checks = [true, true, true, true];
+        assert_eq!(s.step(&o, &cfg), BotAction::Back);
+        assert!(!s.should_stop());
+        let hub = obs(vec![
+            w("比赛", 0.15, 0.08),
+            w("锦标赛", 0.2, 0.6),
+            w("活动", 0.5, 0.6),
+            w("我的联赛", 0.8, 0.6),
+        ]);
+        assert_eq!(s.step(&hub, &cfg), BotAction::Nothing);
+        assert_eq!(s.take_handoff(), Some("intl".to_string()));
+    }
+
+    #[test]
+    fn event_home_green_check_retires_without_ocr_text() {
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let mut o = obs(vec![w("前往比赛", 0.15, 0.2), w("主要奖励", 0.75, 0.6)]);
+        o.probes.weekly_main_reward_green_check = true;
+        // 第 1 帧 streak=0 等待；第 2 帧进入 AtHome；第 3 帧触发 retire → Back。
+        assert_eq!(s.step(&o, &cfg), BotAction::Wait(800));
+        assert_eq!(s.step(&o, &cfg), BotAction::Wait(600));
+        assert_eq!(s.step(&o, &cfg), BotAction::Back);
+        assert!(s.done_slots().contains(&0));
+    }
+
+    #[test]
+    fn weekly_own_screens_suppress_popup_brain() {
+        let s = WeeklyScenario::new();
+        let events_list = obs(vec![
+            w("对阵AI", 0.2, 0.08),
+            w("对阵玩家", 0.4, 0.08),
+            w("进入", 0.2, 0.6),
+            w("返回", 0.1, 0.9),
+        ]);
+        assert!(s.suppress_popup_brain(&events_list));
+
+        let event_intro = obs(vec![w("进入", 0.8, 0.5), w("详情", 0.8, 0.6)]);
+        assert!(s.suppress_popup_brain(&event_intro));
+
+        let generic_popup = obs(vec![w("OK", 0.5, 0.7)]);
+        assert!(!s.suppress_popup_brain(&generic_popup));
+    }
+}

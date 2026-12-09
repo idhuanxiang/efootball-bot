@@ -2,7 +2,8 @@
 # 覆盖：正常 ini / 带 BOM 的 ini（部署脚本常见坑）/ 非白名单进程（不串台）/ ABI 偏移
 param(
     # 不写死路径：默认从 PATH 找 gcc（msys2 的 mingw64\bin / w64devkit 都可），找不到再用 -Gcc 指定
-    [string]$Gcc
+    [string]$Gcc,
+    [string]$HarnessExe
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
@@ -12,18 +13,23 @@ $run = Join-Path $here 'run'
 Remove-Item $run -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $run | Out-Null
 
-if (-not $Gcc) {
-    $cmd = Get-Command gcc -ErrorAction SilentlyContinue
-    if ($cmd) { $Gcc = $cmd.Source }
-}
-if (-not $Gcc -or -not (Test-Path $Gcc)) {
-    Write-Host "缺少 gcc：请把 gcc 放进 PATH（msys2 的 mingw64\bin），或用 -Gcc 指定完整路径。" -ForegroundColor Red
-    exit 2
-}
+if ($HarnessExe) {
+    $built = (Resolve-Path -LiteralPath $HarnessExe).Path
+    Copy-Item -LiteralPath $built -Destination (Join-Path $run 'pad_proxy_selftest.exe')
+} else {
+    if (-not $Gcc) {
+        $cmd = Get-Command gcc -ErrorAction SilentlyContinue
+        if ($cmd) { $Gcc = $cmd.Source }
+    }
+    if (-not $Gcc -or -not (Test-Path $Gcc)) {
+        Write-Host "缺少 gcc：请把 gcc 放进 PATH（msys2 的 mingw64\bin），或用 -Gcc 指定完整路径。" -ForegroundColor Red
+        exit 2
+    }
 
-Write-Host "== 构建 selftest ==" -ForegroundColor Cyan
-& $Gcc -O2 -Wall -o (Join-Path $run 'pad_proxy_selftest.exe') (Join-Path $here 'selftest.c') -lkernel32 -luser32
-if ($LASTEXITCODE -ne 0) { Write-Host "编译失败" -ForegroundColor Red; exit 2 }
+    Write-Host "== 构建 selftest ==" -ForegroundColor Cyan
+    & $Gcc -O2 -Wall -o (Join-Path $run 'pad_proxy_selftest.exe') (Join-Path $here 'selftest.c') -lkernel32 -luser32
+    if ($LASTEXITCODE -ne 0) { Write-Host "编译失败" -ForegroundColor Red; exit 2 }
+}
 
 Copy-Item (Join-Path $root 'xinput1_3.dll') $run
 

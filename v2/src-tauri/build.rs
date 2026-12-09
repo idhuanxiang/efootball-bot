@@ -1,0 +1,360 @@
+//! 构建脚本：DPI 清单 + 打包资源归位。
+//!
+//! 资源归位（2026-12-05）：`tauri.conf.json` 的 `bundle.resources` 原来
+//! 直接指向 `../../src/EfootballBot/models/` 与 `../../tools/xinput-proxy/`，
+//! 也就是**v2 的安装包依赖 C# 工程目录**——v2 单独检出、或者哪天 C# 目录
+//! 挪走/改名，`tauri build` 就在打包阶段报一句语焉不详的“资源不存在”。
+//! 现在改成：构建期把模型与三个 DLL 复制到 `src-tauri/resources/`
+//!（gitignore，产物目录），配置只引用 v2 自己的相对路径。
+//!
+//! 源仍是 C# 工程里那一份（模型只训练/更新一次，不复制两份进版本库）；
+//! 只有路径耦合被收进这一个函数，以后模型搬家只改这里。
+
+use std::path::{Path, PathBuf};
+
+/// `#[cfg(not(test))]`：`#[cfg(test)]` 单测用 `rustc --test build.rs` 跑，
+/// 那时没有 tauri-build 可链接——单测只覆盖纯函数（复制/比对/剪枝），
+/// 不走构建入口。
+#[cfg(not(test))]
+fn main() {
+    stage_resources();
+    if std::env::var_os("CARGO_FEATURE_EMBED_RESOURCES").is_some() {
+        let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+        let stage = manifest.join("resources");
+        let changelog = manifest
+            .parent()
+            .and_then(|v2| v2.parent())
+            .map(|repo| repo.join("CHANGELOG.md"));
+        let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+        pack_embedded_resources(&stage, changelog.as_deref(), &out_dir);
+    }
+    // PerMonitorV2 DPI 清单（`app.manifest`）：嵌进 Windows exe。
+    // 注意：`app_manifest()` 要的是清单内容本身，不是文件路径——传
+    // `"app.manifest"` 只会把这 13 个字符当成清单，是错的；这里用
+    // `include_str!` 读入文件内容（tauri-build 文档的推荐写法）。
+    // `try_build` 内部只在 target 含 windows 时才写清单资源，Linux 目标
+    // 不受影响，不用再包一层 cfg。
+    //
+    // 任务 9（MinGW 双 manifest 告警 `ld.exe: .rsrc merge failure:
+    // multiple non-default manifests`，exe 里 2 份 RT_MANIFEST）：
+    // 逐项排除后，第二份清单不在本仓库——
+    // - tauri.conf.json 没有 windows 清单配置（bundle.windows 只有 nsis）；
+    // - 工作区只有一个 build.rs，没有别的嵌资源代码；依赖树里只有
+    //   tauri-winres 嵌资源（tauri/wry/tao/webview2-com 均无 build.rs
+    //   资源操作），embed-resource 3.0.12 本身不注入默认清单
+    //  （`manifest_required()` 只是 Result 门，不补清单）；
+    // - tauri-build 2.8.0 的 `WindowsAttributes::new()` 自带一份默认清单，
+    //   但 `app_manifest()` 是覆盖式赋值（setter 直接换掉 `Some`），
+    //   不是追加——生成的 resource.rc 里只有一份 `1 24`；
+    //   这里仍用 `new_without_app_manifest()` 起手，明说“只要我们这一份”，
+    //   防以后 tauri-build 改语义时默认清单又悄悄回来。
+    // 实测（2026-12-04，本机真 MinGW 交叉构建）：
+    // `cargo build --target x86_64-pc-windows-gnu` 链接成功，产出 exe
+    // 的 .rsrc 里 Type 24 只有 1 个叶节点（id 1），内容逐字就是
+    // app.manifest（PerMonitorV2 + dpiAware true/pm + asInvoker +
+    // Common-Controls v6 + Win10/11 supportedOS）。
+    // 同一份资源对象被链接两次时 ld 会报出完全相同的报错（已用 windres
+    // + gcc 单独复现），所以历史上的“2 份”最可能是某次构建把资源链了
+    // 两次（例如陈旧 OUT_DIR 的 resource.lib 被重复引用），不是两份
+    // 不同的清单——当前链路只有一次 `cargo:rustc-link-arg`，已无此问题。
+    // 发布构建必须用 MSVC 工具链：MinGW ld 合并 .rsrc 段会失败（见包体评估 §5）；
+    // CI Windows 作业用 MSVC（见 .github/workflows/v2-tauri.yml）。
+    let manifest_raw = include_str!("app.manifest");
+    let manifest_xml = if std::env::var("PROFILE").as_deref() == Ok("release") {
+        manifest_raw.to_string()
+    } else {
+        manifest_raw.replace("level=\"requireAdministrator\"", "level=\"asInvoker\"")
+    };
+    println!("cargo:rerun-if-env-changed=PROFILE");
+    tauri_build::try_build(
+        tauri_build::Attributes::new().windows_attributes(
+            tauri_build::WindowsAttributes::new_without_app_manifest()
+                .app_manifest(manifest_xml),
+        ),
+    )
+    .expect("tauri build failed");
+}
+
+/// 把打包要用的模型与 DLL 复制到 `src-tauri/resources/`。
+///
+/// 只做「内容一致才跳过」：大小相同且逐字节相同才不复制；
+/// 模型/DLL 改版后字节数恰好不变时，旧实现（只比大小）会静默打包旧文件（P1-15）。
+/// 暂存目录里源已删除的残留文件会被剪掉（同上）。
+fn stage_resources() {
+    let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let Some(v2) = manifest.parent() else {
+        return;
+    };
+    let Some(repo) = v2.parent() else {
+        return;
+    };
+    let stage = manifest.join("resources");
+
+    // 模型（C# 工程是唯一真源；这里只搬路径，不产生第二份维护点）。
+    stage_dir(
+        &repo.join("src/EfootballBot/models/v6"),
+        &stage.join("models/v6"),
+    );
+    // P2-3：Tiny 档模型（三件套；缺失时 `Vision::from_models_dir` 回退 Small，
+    // 但打包时源目录缺失即构建失败——见 `stage_dir` 的注释）。
+    stage_dir(
+        &repo.join("src/EfootballBot/models/v6_tiny"),
+        &stage.join("models/v6_tiny"),
+    );
+    stage_dir(
+        &repo.join("src/EfootballBot/models/yolo"),
+        &stage.join("models/yolo"),
+    );
+
+    // 运行时 DLL：ORT / ViGEm 走 v2 自己的 vendor，手柄代理走 tools。
+    stage_file(
+        &v2.join("vendor/onnxruntime.dll"),
+        &stage.join("onnxruntime.dll"),
+    );
+    stage_file(
+        &v2.join("vendor/vigem_client.dll"),
+        &stage.join("vigem_client.dll"),
+    );
+    stage_file(
+        &repo.join("tools/xinput-proxy/xinput1_3.dll"),
+        &stage.join("xinput1_3.dll"),
+    );
+    stage_file(
+        &repo.join("tools/xinput-proxy/xinput1_4.dll"),
+        &stage.join("xinput1_4.dll"),
+    );
+    // P2-6：ViGEmBus 驱动安装包（仓库 `assets/` 里有文件，随包提供；
+    // `tools::vigem_install_driver` 命令用它调 `v2-input::install_driver`）。
+    stage_file(
+        &repo.join("assets/ViGEmBusSetup.exe"),
+        &stage.join("ViGEmBusSetup.exe"),
+    );
+}
+
+/// 暂存一个模型目录。源目录是版本库里的固定内容，`tauri.conf.json` 的
+/// `bundle.resources` 也声明了它——缺了就是检出不完整/路径被改：
+/// 继续构建只会打一个缺模型的包（且打包阶段的报错语焉不详），因此直接
+/// 让构建失败并点名缺哪个目录，而不是只告警。
+fn stage_dir(src: &Path, dst: &Path) {
+    println!("cargo:rerun-if-changed={}", src.display());
+    if !src.is_dir() {
+        panic!(
+            "打包资源源目录不存在：{}（安装包里的模型会缺文件；请确认 C# 工程目录完整，或检查 build.rs 里的源路径）",
+            src.display()
+        );
+    }
+    if let Err(e) = copy_dir_if_needed(src, dst) {
+        panic!("复制模型目录失败 {}：{e}", src.display());
+    }
+}
+
+fn copy_dir_if_needed(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    let mut src_names = std::collections::HashSet::new();
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        src_names.insert(entry.file_name());
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            copy_dir_if_needed(&from, &to)?;
+        } else {
+            copy_file_if_needed(&from, &to)?;
+        }
+    }
+    // 剪掉暂存目录里源已删除的残留文件：否则删掉的模型会继续进安装包。
+    for entry in std::fs::read_dir(dst)? {
+        let entry = entry?;
+        if !src_names.contains(&entry.file_name()) {
+            let p = entry.path();
+            if p.is_dir() {
+                std::fs::remove_dir_all(&p)?;
+            } else {
+                std::fs::remove_file(&p)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 暂存一个 DLL。`v2/vendor/*.dll` 与 `tools/xinput-proxy/*.dll` 都
+/// **不在版本库里**（本地构建/拷入的产物，全新检出里没有），`cargo check`
+/// 必须在没有它们的情况下也能跑——缺了只告警（文案点明安装包会缺这个文件），
+/// 真正打包时 `tauri build` 会在资源阶段再拦一次。
+fn stage_file(src: &Path, dst: &Path) {
+    println!("cargo:rerun-if-changed={}", src.display());
+    if !src.is_file() {
+        println!(
+            "cargo:warning=打包资源不存在：{}（安装包会缺这个文件；DLL 是本地产物，不在版本库里——全新检出需先构建/拷入，见 build.rs 注释）",
+            src.display()
+        );
+        return;
+    }
+    if let Err(e) = copy_file_if_needed(src, dst) {
+        println!("cargo:warning=复制 {} 失败：{e}", src.display());
+    }
+}
+
+/// 将 `src-tauri/resources/` 下全部文件及 `CHANGELOG.md` 打包成确定性 zip，
+/// 供 `embed-resources` feature 通过 `include_bytes!` 内嵌进单文件 exe。
+#[cfg(not(test))]
+fn pack_embedded_resources(stage: &Path, changelog: Option<&Path>, out_dir: &Path) {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+    use zip::write::SimpleFileOptions;
+    use zip::CompressionMethod;
+
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    collect_files_rel(stage, stage, &mut entries);
+    // Defensive filter: the V2 package uses in-process vision. Never embed a
+    // standalone worker left behind when reusing a staging directory.
+    entries.retain(|(rel, _)| {
+        !rel.starts_with("simd-paddle/")
+            && !rel.starts_with("models/v5/")
+            && !rel.eq_ignore_ascii_case("vision-svc.exe")
+    });
+    if let Some(cl) = changelog {
+        println!("cargo:rerun-if-changed={}", cl.display());
+        if cl.is_file() {
+            entries.push(("CHANGELOG.md".to_string(), cl.to_path_buf()));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let zip_path = out_dir.join("embedded_resources.zip");
+    let sha_path = out_dir.join("embedded_resources.sha256");
+
+    let file = std::fs::File::create(&zip_path).expect("create embedded_resources.zip");
+    let mut writer = zip::ZipWriter::new(file);
+    let opts = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .last_modified_time(zip::DateTime::default());
+
+    let mut buf = Vec::new();
+    for (rel, abs) in &entries {
+        writer.start_file(rel, opts).expect("zip start_file");
+        buf.clear();
+        std::fs::File::open(abs)
+            .and_then(|mut f| f.read_to_end(&mut buf))
+            .expect("read staged resource");
+        writer.write_all(&buf).expect("zip write_all");
+    }
+    writer.finish().expect("zip finish");
+
+    let zip_bytes = std::fs::read(&zip_path).expect("read embedded_resources.zip");
+    let digest = Sha256::digest(&zip_bytes);
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    std::fs::write(&sha_path, hex).expect("write embedded_resources.sha256");
+}
+
+#[cfg(not(test))]
+fn collect_files_rel(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_files_rel(root, &p, out);
+        } else if p.is_file() {
+            if let Ok(rel) = p.strip_prefix(root) {
+                let norm = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                out.push((norm, p));
+            }
+        }
+    }
+}
+
+/// 内容一致才跳过复制：大小不同直接复制；大小相同再逐字节比对——
+/// 只比大小会在“同尺寸不同内容”时静默打包旧文件（P1-15：模型/DLL
+/// 改版后字节数恰好不变，安装包与源码不一致且全程无报错）。
+/// 不依赖大小或 mtime；模型 35MB 量级，大小相同时读两遍可接受。
+fn copy_file_if_needed(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if let (Ok(a), Ok(b)) = (std::fs::metadata(src), std::fs::metadata(dst)) {
+        if a.len() == b.len() {
+            let same = std::fs::read(src)
+                .and_then(|sa| std::fs::read(dst).map(|db| sa == db))
+                .unwrap_or(false);
+            if same {
+                return Ok(());
+            }
+        }
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::copy(src, dst).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir()
+            .join(format!("v2-buildrs-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn copy_file_if_needed_copies_same_size_different_content() {
+        let dir = tmpdir("same-size");
+        let src = dir.join("a.bin");
+        let dst = dir.join("b.bin");
+        std::fs::write(&src, b"AAAA").unwrap();
+        std::fs::write(&dst, b"BBBB").unwrap(); // 同尺寸、不同内容
+        copy_file_if_needed(&src, &dst).unwrap();
+        assert_eq!(
+            std::fs::read(&dst).unwrap(),
+            b"AAAA",
+            "同尺寸不同内容必须复制，不能按大小跳过（P1-15）"
+        );
+        // 内容一致后再次调用不再复制（mtime 不变可佐证）。
+        let before = std::fs::metadata(&dst).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        copy_file_if_needed(&src, &dst).unwrap();
+        assert_eq!(
+            std::fs::metadata(&dst).unwrap().modified().unwrap(),
+            before,
+            "内容一致时应跳过复制"
+        );
+        assert_eq!(std::fs::read(&dst).unwrap(), b"AAAA");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn copy_file_if_needed_copies_when_missing_or_size_differs() {
+        let dir = tmpdir("missing");
+        let src = dir.join("a.bin");
+        let dst = dir.join("sub/b.bin");
+        std::fs::write(&src, b"hello").unwrap();
+        copy_file_if_needed(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"hello");
+        std::fs::write(&src, b"hello world!").unwrap(); // 大小变了
+        copy_file_if_needed(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"hello world!");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn copy_dir_prunes_stale_files() {
+        let dir = tmpdir("prune");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("keep.txt"), b"1").unwrap();
+        std::fs::create_dir_all(dst.join("sub")).unwrap();
+        std::fs::write(dst.join("stale.txt"), b"x").unwrap();
+        std::fs::write(dst.join("sub").join("old.txt"), b"y").unwrap();
+        copy_dir_if_needed(&src, &dst).unwrap();
+        assert!(dst.join("keep.txt").is_file());
+        assert!(!dst.join("stale.txt").exists(), "源已删的文件要剪掉");
+        assert!(!dst.join("sub").exists(), "源已删的目录要剪掉");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

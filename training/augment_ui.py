@@ -11,7 +11,6 @@ import argparse
 import collections
 import pathlib
 import random
-import shutil
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -93,8 +92,6 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Generate synthetic UI-drift samples for YOLO training.")
     ap.add_argument("--dataset", type=pathlib.Path, default=DEFAULT_DATASET)
     ap.add_argument("--ratio", type=float, default=0.35, help="Fraction of positive train frames to augment")
-    ap.add_argument("--rare-classes", default="6,7,8", help="Comma-separated class IDs to oversample in train/ (empty disables)")
-    ap.add_argument("--rare-copies", type=int, default=4, help="Extra copies per rare-class training frame")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
 
@@ -114,7 +111,7 @@ def main() -> int:
     for p in sorted(img_dir.iterdir()):
         if not p.is_file() or p.suffix.lower() not in IMAGE_EXTS:
             continue
-        if p.stem.startswith(("aug_", "rare_")):
+        if p.stem.startswith("aug_"):
             continue
         lbl = lbl_dir / f"{p.stem}.txt"
         boxes = parse_labels(lbl)
@@ -142,38 +139,6 @@ def main() -> int:
         counts[vname] += 1
 
     print(f"[OK] UI drift augmentation on {len(positives)} positives (target={target_count}): {dict(counts)}")
-
-    rare_set = {int(x.strip()) for x in args.rare_classes.split(",") if x.strip()}
-    if rare_set and args.rare_copies > 0:
-        rare_frames = [item for item in positives if any(c in rare_set for c, *_ in item[2])]
-        rare_variants = [
-            ("copy", None),
-            ("dimmed", transform_dimmed),
-            ("osd", transform_osd),
-            ("titlebar", transform_titlebar),
-        ]
-        rare_counts = collections.Counter()
-        for img_path, _lbl_path, boxes in rare_frames:
-            for copy_idx in range(args.rare_copies):
-                vname, vfn = rare_variants[copy_idx % len(rare_variants)]
-                out_stem = f"rare_{copy_idx + 1}_{vname}_{img_path.stem}"
-                out_ext = img_path.suffix.lower() if vfn is None else ".jpg"
-                out_img = img_dir / f"{out_stem}{out_ext}"
-                out_lbl = lbl_dir / f"{out_stem}.txt"
-                if out_img.exists():
-                    rare_counts["skipped_existing"] += 1
-                    continue
-                if vfn is None:
-                    shutil.copy2(img_path, out_img)
-                    out_lbl.write_text(format_labels(boxes), encoding="utf-8")
-                else:
-                    with Image.open(img_path) as im:
-                        aug_im, aug_boxes = vfn(im, boxes, rng)
-                        aug_im.save(out_img, format="JPEG", quality=92)
-                    out_lbl.write_text(format_labels(aug_boxes), encoding="utf-8")
-                rare_counts[vname] += 1
-        print(f"[OK] Rare-class oversampling (classes={sorted(rare_set)}, copies={args.rare_copies}) on {len(rare_frames)} frames: {dict(rare_counts)}")
-
     return 0
 
 

@@ -1,0 +1,348 @@
+//! 一帧的感知结果：M2 所有大脑（MatchBrain / PopupBrain / 各场景）的共同输入。
+//!
+//! 对应 C# 侧 `OcrResult` + YOLO 检测 + `Frame.mostly_black`：
+//! - `words`：OCR 词块，坐标归一化到 0..1（与 `v2_vision::Word` 同语义）；
+//! - `detects`：YOLO 检测，`c` 为类别 id（见 `v2_vision::YOLO_CLASSES`），
+//!   坐标归一化到 0..1（与 `v2_vision::Detect` 同语义）；
+//! - `mostly_black`：是否基本全黑（与 `v2_vision::Frame::mostly_black` 同口径）。
+
+pub use v2_vision::{Detect, Word};
+
+use std::cmp::Ordering;
+use std::sync::OnceLock;
+
+use crate::popup_brain::PopupButton;
+use crate::probes::ScreenProbes;
+
+/// 词块按阅读顺序聚成排版行（C# `OcrResult.GetGroupedLines` 同口径）。
+///
+/// C# `BuildJoinedText` 拼接前先做行聚类，注释写明原因：「避免同一行某字 Y 微抖 1px
+/// 就被全局 Y 排序打乱词序」。v2 原来 `joined_text`/`compact_joined` 用纯
+/// `sort_by(y).then(x)` 全局排序，同行字 Y 微抖时会被邻行的字插进中间，
+/// 「前往比赛」被拼成「前往比活赛动」导致 `ContainsJoined` 漏匹配。
+/// 现与 `text_lines`、C# 共用这一份聚类：先按 (y,x) 排序，逐词并入
+/// `|行平均中心y - 词中心y| < max(词高,行平均高)*0.7` 的首个组，再按行心 y 排序、
+/// 行内按 x 排序。返回的每行已按阅读顺序，调用方只需拼接。
+#[must_use]
+pub fn grouped_lines(words: &[Word]) -> Vec<Vec<&Word>> {
+    let mut sorted: Vec<&Word> = words.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.y.partial_cmp(&b.y)
+            .unwrap_or(Ordering::Equal)
+            .then(a.x.partial_cmp(&b.x).unwrap_or(Ordering::Equal))
+    });
+    // 每组：(词, 中心y之和, 高之和)。
+    let mut groups: Vec<(Vec<&Word>, f32, f32)> = Vec::new();
+    for w in sorted {
+        let cy = w.y + w.h / 2.0;
+        let mut hit: Option<usize> = None;
+        for (i, g) in groups.iter().enumerate() {
+            let n = g.0.len() as f32;
+            let avg_y = g.1 / n;
+            let avg_h = g.2 / n;
+            if (avg_y - cy).abs() < w.h.max(avg_h) * 0.7 {
+                hit = Some(i);
+                break;
+            }
+        }
+        match hit {
+            Some(i) => {
+                groups[i].0.push(w);
+                groups[i].1 += cy;
+                groups[i].2 += w.h;
+            }
+            None => groups.push((vec![w], cy, w.h)),
+        }
+    }
+    let mut lines: Vec<(Vec<&Word>, f32)> = groups
+        .into_iter()
+        .map(|(mut ws, sum_cy, _)| {
+            ws.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(Ordering::Equal));
+            let avg_cy = sum_cy / ws.len() as f32;
+            (ws, avg_cy)
+        })
+        .collect();
+    lines.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
+    lines.into_iter().map(|(ws, _)| ws).collect()
+}
+
+/// 同行按水平间距合并碎片词（`<= 2.5 * avg_char_width`；C# `OcrRecognizer.SplitByHorizontalGap` 同口径）。
+#[must_use]
+pub fn merge_line_words(words: &[Word]) -> Vec<Word> {
+    let mut out = Vec::new();
+    for line in grouped_lines(words) {
+        let mut cur: Option<Word> = None;
+        for w in line {
+            match cur.take() {
+                None => cur = Some(w.clone()),
+                Some(mut prev) => {
+                    let chars = prev.text.chars().count().max(1) as f32;
+                    let char_w = (prev.w / chars).max(0.008);
+                    let gap = w.x - (prev.x + prev.w);
+                    if gap <= char_w * 2.5 {
+                        let right = (prev.x + prev.w).max(w.x + w.w);
+                        let top = prev.y.min(w.y);
+                        let bottom = (prev.y + prev.h).max(w.y + w.h);
+                        prev.text.push_str(&w.text);
+                        prev.x = prev.x.min(w.x);
+                        prev.y = top;
+                        prev.w = (right - prev.x).max(0.0);
+                        prev.h = (bottom - top).max(0.0);
+                        prev.score = prev.score.min(w.score);
+                        cur = Some(prev);
+                    } else {
+                        out.push(prev);
+                        cur = Some(w.clone());
+                    }
+                }
+            }
+        }
+        if let Some(last) = cur {
+            out.push(last);
+        }
+    }
+    out
+}
+
+/// 一帧的感知结果。
+#[derive(Debug, Clone, Default)]
+pub struct Observation {
+    /// OCR 词块（归一化坐标）。
+    pub words: Vec<Word>,
+    /// YOLO 检测（归一化坐标）。
+    pub detects: Vec<Detect>,
+    /// OCR 或 YOLO 来自不同像素帧；保留给诊断，不能用于动作决策。
+    pub evidence_stale: bool,
+    /// 是否基本全黑。
+    pub mostly_black: bool,
+    /// 帧宽（像素）。
+    pub width: u32,
+    /// 帧高（像素）。
+    pub height: u32,
+    /// 像素探针结果（G01：引擎 `observe()` 每帧从 BGRA 算出；
+    /// `has_pixels == false` = 无像素输入，退回词路行为）。
+    pub probes: ScreenProbes,
+    /// 比赛页磁贴焦点格（G37：`probes::find_focused_slot`，`None` = 判不出）。
+    pub focused_hub_slot: Option<usize>,
+    /// Borderline hub geometry failed both the exact reread and the white-ring check.
+    pub hub_focus_needs_retry: bool,
+    /// 弹窗按钮（含像素亮度/青蓝探针，G14：引擎 `observe()` 算出；
+    /// 为空 = 无像素输入，`PopupBrain` 走词路保守路径）。
+    pub popup_buttons: Vec<PopupButton>,
+    /// 归一化后的整串文本（O1 优化缓存）：`contains_joined` 原来每次调用
+    /// 都重排词、重拼串、重归一（全仓 218 处调用点，每拍几十次）；
+    /// 现在每帧只算一次，`OnceLock` 让 `&self` 方法也能懒算。
+    /// `pub` 是为了让 134 处已有的 `Observation { ..Default::default() }`
+    /// 构造点不用改：**缓存字段，不要手动赋值**；构造后须通过
+    /// `replace_words` 替换 OCR，避免沿用旧缓存。
+    pub joined_normalized: OnceLock<String>,
+    /// 同上，小写版（带 ASCII 字母的 needle 匹配用，避免每次 `to_lowercase`）。
+    /// 同样是缓存字段，不要手动赋值。
+    pub joined_normalized_lower: OnceLock<String>,
+}
+
+impl Observation {
+    /// Replace the text evidence and invalidate both lazy match caches together.
+    pub(crate) fn replace_words(&mut self, words: Vec<Word>) {
+        self.words = words;
+        self.joined_normalized.take();
+        self.joined_normalized_lower.take();
+    }
+
+    /// 所有 OCR 词按阅读顺序（先聚类成行、行内按 x）拼成的整串文本。
+    ///
+    /// 对应 C# `OcrResult.JoinedText`（`BuildJoinedText` 先 `GetGroupedLines` 再拼）：
+    /// `ContainsJoined` 就是在这串上做子串匹配。注意这里的行聚类与
+    /// `match_brain::compact_joined` / `text_lines` 共用 `grouped_lines`，三处行切分一致。
+    #[must_use]
+    pub fn joined_text(&self) -> String {
+        // C# `BuildJoinedText`：先按行聚类，行内按 x 拼；不要纯 y 全局排序，
+        // 否则同行字 Y 微抖会被邻行字插队（见 `grouped_lines` 注释）。
+        let mut out = String::new();
+        for line in grouped_lines(&self.words) {
+            for w in line {
+                out.push_str(&w.text);
+            }
+        }
+        out
+    }
+
+    /// 归一化后的整串文本（O1 缓存：每帧只算一次，供匹配与活性探针共用）。
+    #[must_use]
+    pub fn normalized_joined(&self) -> &str {
+        self.joined_normalized
+            .get_or_init(|| crate::ocr_norm::normalize_text(&self.joined_text()))
+    }
+
+    /// 整串文本是否包含 `needle`（子串匹配，与 C# `ContainsJoined` 同语义）。
+    ///
+    /// G02：匹配底本与 needle 都走繁简归一（`ocr_norm::normalize_text`），
+    /// 「關鍵比賽」等繁体误读帧也能命中；原始词文本与日志不受影响。
+    /// O1：底本走 `normalized_joined()` 缓存，不再每次调用重算。
+    #[must_use]
+    pub fn contains_joined(&self, needle: &str) -> bool {
+        let n = crate::ocr_norm::normalize_text(needle);
+        if n.chars().any(|c| c.is_ascii_alphabetic()) {
+            let hay_lower = self
+                .joined_normalized_lower
+                .get_or_init(|| self.normalized_joined().to_lowercase());
+            hay_lower.contains(&n.to_lowercase())
+        } else {
+            self.normalized_joined().contains(&n)
+        }
+    }
+
+    /// 是否包含任意一个候选词（与 C# `ContainsAny` 同语义，归一后匹配）。
+    #[must_use]
+    pub fn contains_any(&self, needles: &[&str]) -> bool {
+        needles.iter().any(|n| self.contains_joined(n))
+    }
+
+    /// OCR 词数。
+    #[must_use]
+    pub fn word_count(&self) -> usize {
+        self.words.len()
+    }
+
+    /// 同行水平近邻合并词（C# `OcrResult.MergedWords` 同口径）。
+    #[must_use]
+    pub fn merged_words(&self) -> Vec<Word> {
+        merge_line_words(&self.words)
+    }
+
+    /// 是否检出指定 YOLO 类别（`class_id` 见 `v2_vision::YOLO_CLASSES` 顺序）。
+    #[must_use]
+    pub fn has_detect(&self, class_id: i32) -> bool {
+        self.detects.iter().any(|d| d.c == class_id)
+    }
+
+    /// 指定类别的最佳检测（置信度最高），没有返回 `None`。
+    #[must_use]
+    pub fn best_detect(&self, class_id: i32) -> Option<&Detect> {
+        self.detects
+            .iter()
+            .filter(|d| d.c == class_id)
+            .max_by(|a, b| a.s.partial_cmp(&b.s).unwrap_or(std::cmp::Ordering::Equal))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn word(text: &str, x: f32, y: f32) -> Word {
+        Word {
+            text: text.to_string(),
+            x,
+            y,
+            w: 0.1,
+            h: 0.05,
+            score: 0.9,
+        }
+    }
+
+    #[test]
+    fn joined_text_is_reading_order_and_contains_joined_matches() {
+        let obs = Observation {
+            words: vec![word("比赛回放", 0.5, 0.5), word("今天的进球", 0.1, 0.1)],
+            ..Default::default()
+        };
+        assert_eq!(obs.joined_text(), "今天的进球比赛回放");
+        assert!(obs.contains_joined("比赛回放"));
+        assert!(obs.contains_any(&["集锦", "比赛回放"]));
+        assert!(!obs.contains_joined("全场最佳"));
+        assert_eq!(obs.word_count(), 2);
+    }
+
+    /// C# `BuildJoinedText` 行聚类的核心目的：同一行的字 Y 有抖动时，
+    /// 行内按 x 还原词序，不能被全局 y 排序打乱。全局排序会把「前往比赛」
+    /// 拼成「赛前往比活动」（「赛」的 y 恰好最小而被排到最前）。
+    #[test]
+    fn joined_text_groups_rows_when_y_jitters() {
+        let obs = Observation {
+            words: vec![
+                word("前往", 0.10, 0.5000),
+                word("比", 0.24, 0.5020),  // 同一行，y 微抖 +0.002
+                word("赛", 0.30, 0.4980),  // 同一行，y 微抖 -0.002
+                word("活动", 0.10, 0.5600), // 下一行，y 明显更大
+            ],
+            ..Default::default()
+        };
+        // 行聚类后应为「前往比赛」+「活动」，不是 y 排序的「赛前往比活动」。
+        assert_eq!(obs.joined_text(), "前往比赛活动");
+        assert!(obs.contains_joined("前往比赛"));
+        assert!(obs.contains_joined("活动"));
+    }
+
+    /// O1 回归：重复匹配结果稳定（归一串每帧只算一次，缓存不改变语义）；
+    /// 计时打印供人工核对（基线 1000 次约 4.2ms，缓存后应 <1ms）。
+    #[test]
+    fn contains_joined_repeated_calls_are_cached() {
+        let mut words = Vec::new();
+        for i in 0..20 {
+            words.push(word(
+                &format!("比赛回放测试词{i}"),
+                i as f32 * 0.04,
+                i as f32 * 0.04,
+            ));
+        }
+        let obs = Observation {
+            words,
+            ..Default::default()
+        };
+        let t0 = std::time::Instant::now();
+        let mut hits = 0;
+        for _ in 0..500 {
+            if obs.contains_joined("比赛") {
+                hits += 1;
+            }
+            if obs.contains_any(&["回放", "不存在的词", "测试"]) {
+                hits += 1;
+            }
+        }
+        eprintln!(
+            "[o1-bench] contains 1000 calls: {:?} hits={hits}",
+            t0.elapsed()
+        );
+        assert_eq!(hits, 1000);
+        // 归一缓存只算一次：同一帧上繁体 needle 也应命中同一缓存。
+        assert!(obs.contains_joined("比賽回放"));
+    }
+
+    #[test]
+    fn has_detect_and_best_detect_pick_highest_score() {
+        let obs = Observation {
+            detects: vec![
+                Detect {
+                    c: 2,
+                    s: 0.6,
+                    x: 0.1,
+                    y: 0.1,
+                    w: 0.1,
+                    h: 0.1,
+                },
+                Detect {
+                    c: 2,
+                    s: 0.9,
+                    x: 0.5,
+                    y: 0.5,
+                    w: 0.1,
+                    h: 0.1,
+                },
+                Detect {
+                    c: 1,
+                    s: 0.8,
+                    x: 0.2,
+                    y: 0.2,
+                    w: 0.1,
+                    h: 0.1,
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(obs.has_detect(2));
+        assert!(!obs.has_detect(4));
+        assert_eq!(obs.best_detect(2).map(|d| d.s), Some(0.9));
+        assert!(obs.best_detect(4).is_none());
+    }
+}

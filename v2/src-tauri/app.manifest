@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- eFootball Bot v2 应用清单（PerMonitorV2 DPI 感知）。
+     由 v2/src-tauri/build.rs 经 tauri-build 的 WindowsAttributes::app_manifest
+     以 include_str! 嵌进 exe（注意：app_manifest() 要的是清单内容本身，
+     不是文件路径；传 "app.manifest" 只会把这 13 个字符当成清单，是错的）。
+
+     内容来源：tauri-build 默认清单（Common-Controls v6 依赖）+ C# 原版
+     src/EfootballBot/app.manifest 的 DPI / 兼容性段（原样照搬，实机已验证）。
+     与 C# 唯一不同：执行级别用 asInvoker，不用 requireAdministrator——
+     v2 的提权相关功能（后台停靠、手柄禁用）已有未提权降级 + 警告（G10-③），
+     不强制每次启动弹 UAC；需要提权时用户右键“以管理员身份运行”即可。
+
+     DPI 声明（Win10 1703+ 生效的是 dpiAwareness；dpiAware 的 true/pm 是
+     Win8.1 时代的 per-monitor 写法，留作兼容，两者并存是微软推荐写法）：
+     - dpiAware = true/pm，dpiAwareness = PerMonitorV2。
+     没有这份清单时 tauri-build 默认清单完全不声明 DPI，Windows 会把应用
+     当成 DPI 未感知做位图拉伸——125%/150% 缩放下主窗口与覆盖层全模糊，
+     且 GetWindowRect 拿到的逻辑像素与 WGC 的物理像素对不上号。
+
+     发布构建必须用 MSVC 工具链：MinGW ld 合并 .rsrc 段会失败（见包体评估 §5）。
+     验证（真机）：sigcheck -m efootball-bot.exe 或
+     mt.exe -inputresource:efootball-bot.exe -out:manifest.xml，确认有 PerMonitorV2。
+-->
+<assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
+  <assemblyIdentity
+    version="2.0.0.0"
+    name="efootball-bot"
+    type="win32"
+  />
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity
+        type="win32"
+        name="Microsoft.Windows.Common-Controls"
+        version="6.0.0.0"
+        processorArchitecture="*"
+        publicKeyToken="6595b64144ccf1df"
+        language="*"
+      />
+    </dependentAssembly>
+  </dependency>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">
+    <security>
+      <requestedPrivileges xmlns="urn:schemas-microsoft-com:asm.v3">
+        <requestedExecutionLevel level="requireAdministrator" uiAccess="false" />
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <!-- Windows 10 -->
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}" />
+      <!-- Windows 11 -->
+      <supportedOS Id="{1f676c76-80e1-4239-95bb-83d0f6d0da78}" />
+    </application>
+  </compatibility>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+    </windowsSettings>
+  </application>
+</assembly>

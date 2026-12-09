@@ -1,0 +1,111 @@
+name: v2 CI
+
+# v2 之前没有任何 PR 守卫：主 workflow 只构建 C# 与 vision-svc，
+# Tauri 侧的 Rust / 前端改动全靠本地跑一遍就算数。这里只做便宜的门禁
+# （编译 + 前端构建 + 单测），不打安装包——打包交给本地/发版流程。
+# 用 windows-latest：v2-vision 的捕获层、热键与手柄都是 Windows-only。
+on:
+  push:
+    branches: [main, v2-tauri]
+    paths:
+      - 'v2/**'
+      - '.github/workflows/v2-ci.yml'
+      - '.github/workflows/v2-release.yml'
+      - 'tools/*publish_v2_release.py'
+  pull_request:
+    paths:
+      - 'v2/**'
+      - '.github/workflows/v2-ci.yml'
+      - '.github/workflows/v2-release.yml'
+      - 'tools/*publish_v2_release.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: v2/ui/package-lock.json
+
+      - name: Install frontend deps
+        run: npm ci
+        working-directory: v2/ui
+
+      - name: Type-check and build frontend
+        run: npm run build
+        working-directory: v2/ui
+
+      - name: Test frontend status and log polling
+        run: node --test
+        working-directory: v2/ui
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify release publish order without publishing
+        run: python -B -m unittest discover -s tools -p test_publish_v2_release.py
+
+      - name: Setup .NET for the offline differential patch generator
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build the differential patch generator
+        run: dotnet build tools/PatchGen/PatchGen.csproj -c Release --nologo
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: v2
+
+      - name: Test weekly and league difficulty against real screenshots
+        env:
+          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
+        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --test weekly_ocr --test league_difficulty
+
+      - name: Test in-process Rust OCR
+        env:
+          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
+        run: cargo test --manifest-path v2/Cargo.toml -p v2-vision --lib
+
+      - name: Verify capture recovery and window diagnosis
+        run: cargo test --manifest-path v2/Cargo.toml -p v2-vision --lib capture
+
+      - name: Check Rust workspace
+        run: cargo check --manifest-path v2/Cargo.toml --workspace
+
+      - name: Core and network unit tests
+        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-core -p v2-net --lib
+
+      - name: Bot unit and integration tests
+        # 损坏模型用例需要更新的 ORT；继续运行同一目标内的弹窗和引擎回归。
+        env:
+          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
+        run: cargo test --manifest-path v2/Cargo.toml -p v2-bot --lib --test match_brain --test popup_engine --test scenario_integration --test side_channels -- --skip load_vision_with_corrupt_model_reports_vision_missing --skip probe_cost_stays_within_heartbeat_budget
+
+      # Keep the hard wall-clock budget, but do not compete with model inference tests.
+      - name: Check capture probe timing in isolation
+        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --lib probes::tests::probe_cost_stays_within_heartbeat_budget -- --exact --test-threads=1
+
+      - name: Scenario tests including repository real-frame fixtures
+        env:
+          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
+        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --test scenarios -- --test-threads=2
+
+      - name: Host unit tests
+        env:
+          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
+        run: cargo test --manifest-path v2/Cargo.toml -p efootball-bot --bin efootball-bot

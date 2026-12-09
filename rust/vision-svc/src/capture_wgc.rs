@@ -6,11 +6,12 @@
 //! `GraphicsCaptureItem` → `Direct3D11CaptureFramePool` → 帧表面 → D3D11 纹理 → staging 回读。
 
 use std::io;
+use std::time::{Duration, Instant};
 
 use windows::core::{HSTRING, Interface};
 use windows::Foundation::TimeSpan;
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -29,7 +30,10 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::Win32::System::WinRT::{RoGetActivationFactory, RoInitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
 
-use crate::capture::GrabResult;
+use crate::capture::{qpc_instant, GrabResult};
+
+const FRAME_POOL_SIZE: i32 = 2;
+const MAX_QUEUED_FRAME_AGE_MS: i64 = 150;
 
 /// WinRT 公寓初始化是按线程生效的，每次新线程建 WGC 时调用（已初始化时返回 S_FALSE / RPC_E_CHANGED_MODE，安全幂等）。
 fn ensure_winrt() {
@@ -86,7 +90,6 @@ impl WgcCapturer {
         ensure_winrt();
 
         let (device, ctx) = make_device()?;
-
         unsafe {
             let factory: IGraphicsCaptureItemInterop =
                 RoGetActivationFactory(&HSTRING::from("Windows.Graphics.Capture.GraphicsCaptureItem"))
@@ -111,7 +114,7 @@ impl WgcCapturer {
             let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &winrt_device,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                2,
+                FRAME_POOL_SIZE,
                 size,
             )
             .map_err(|e| io::Error::other(format!("CreateFreeThreaded 失败: {e}")))?;
@@ -119,6 +122,8 @@ impl WgcCapturer {
                 .CreateCaptureSession(&item)
                 .map_err(|e| io::Error::other(format!("CreateCaptureSession 失败: {e}")))?;
             let _ = session.SetIsCursorCaptureEnabled(false);
+            // Win11 下尝试关闭黄色采集边框；受系统授权约束或 Win10 不支持时静默忽略。
+            let _ = session.SetIsBorderRequired(false);
             session
                 .StartCapture()
                 .map_err(|e| io::Error::other(format!("StartCapture 失败: {e}")))?;
@@ -149,25 +154,45 @@ impl WgcCapturer {
         }
     }
 
-    /// 取一帧；超时返回 Ok(None)。
+    /// 取帧池中最新且近期合成的画面；等不到新鲜帧时返回 None。
     pub fn next_frame(&mut self, timeout_ms: u32) -> io::Result<Option<GrabResult>> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
+        let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
         loop {
-            match self.pool.TryGetNextFrame() {
-                Ok(frame) => {
-                    self.last_frame_time = frame.SystemRelativeTime().unwrap_or_default();
+            if let Some(frame) = self.take_latest_queued_frame() {
+                let timestamp = frame.SystemRelativeTime().unwrap_or_default();
+                let captured_at = qpc_instant(timestamp.Duration, 10_000_000);
+                let age_ms = captured_at.map(|at| at.elapsed().as_millis() as i64);
+                if age_ms.is_none_or(|age| age <= MAX_QUEUED_FRAME_AGE_MS) {
+                    self.last_frame_time = timestamp;
                     let result = unsafe { self.copy_frame(&frame) };
                     let _ = frame.Close();
-                    return result;
+                    return result.map(|result| result.map(|mut result| {
+                        result.captured_at = captured_at;
+                        if let Some(age_ms) = age_ms {
+                            result.dbg.push_str(&format!(" age={age_ms}ms"));
+                        }
+                        result
+                    }));
                 }
-                Err(_) => {
-                    if std::time::Instant::now() >= deadline {
-                        return Ok(None);
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                }
+                let _ = frame.Close();
             }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    fn take_latest_queued_frame(&self) -> Option<Direct3D11CaptureFrame> {
+        let mut latest = self.pool.TryGetNextFrame().ok()?;
+        // OCR 和手柄等待期间，帧池会留下早于当前取帧请求的画面。
+        // 先释放积压的旧帧，避免拿手柄动作之前的画面再次做决策。
+        for _ in 1..FRAME_POOL_SIZE {
+            let Ok(next) = self.pool.TryGetNextFrame() else { break };
+            let _ = latest.Close();
+            latest = next;
+        }
+        Some(latest)
     }
 
     unsafe fn copy_frame(&mut self, frame: &windows::Graphics::Capture::Direct3D11CaptureFrame) -> io::Result<Option<GrabResult>> {
@@ -184,7 +209,7 @@ impl WgcCapturer {
             let _ = self.pool.Recreate(
                 &self.winrt_device,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                2,
+                FRAME_POOL_SIZE,
                 windows::Graphics::SizeInt32 { Width: fw as i32, Height: fh as i32 },
             );
         }
@@ -293,6 +318,7 @@ impl WgcCapturer {
 
         let _: Option<IDXGIResource> = None; // 保持 import 使用，避免 cfg 差异
         Ok(Some(GrabResult {
+            captured_at: None,
             w: cw,
             h: ch,
             stride,

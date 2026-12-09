@@ -1,0 +1,13 @@
+[package]
+name = "v2-vision"
+version = "0.1.0"
+edition = "2021"
+description = "efootball-bot v2 视觉层：进程内 Rust OCR、YOLO26n 与 DXGI/WGC 捕获"
+
+[dependencies]
+# 通过 Rust 库复用 YOLO、捕获和图像类型。
+vision-svc = { path = "../../../rust/vision-svc" }
+# OCR 检测和识别会话与 YOLO 共用 ONNX Runtime。
+ort = { version = "2.0.0-rc.15", features = ["load-dynamic", "directml", "cuda"] }
+jpeg-decoder = "0.3"
+v2-core = { path = "../v2-core" }

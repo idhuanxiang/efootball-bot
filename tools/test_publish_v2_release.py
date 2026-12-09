@@ -1,0 +1,288 @@
+import json
+from pathlib import Path
+import shutil
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from publish_v2_release import Publisher, is_preview, previous_release_tag, seal_archive, verify_archive, version_key
+
+
+class ReleaseTests(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        here = Path(td.name)
+        assets = here / "assets"
+        assets.mkdir()
+        (assets / "EfootballBot-2.0.3.exe").write_bytes(b"portable")
+        (assets / "EfootballBot_2.0.3-setup.exe").write_bytes(b"installer")
+        self.p = Publisher({
+            "GITHUB_REPOSITORY": "demo/project", "GITHUB_SHA": "abcdef",
+            "GITHUB_REF_NAME": "v2.0.3", "R2_ENDPOINT": "https://example.org",
+            "R2_BUCKET": "releases", "R2_PUBLIC_BASE": "https://example.org",
+            "AWS_ACCESS_KEY_ID": "test", "AWS_SECRET_ACCESS_KEY": "test",
+        }, SimpleNamespace(assets=assets, notes=None), here)
+
+    def test_previews_are_ordered_numerically(self):
+        self.assertLess(version_key("2.0.3-alpha.9"), version_key("2.0.3-alpha.10"))
+        self.assertLess(version_key("2.0.3-alpha.10"), version_key("2.0.3"))
+        self.assertTrue(is_preview("2.0.3.1"))
+        self.assertFalse(is_preview("2.0.3"))
+
+    def test_delta_base_is_older_and_compatible_with_channel(self):
+        releases = [
+            dict(tagName=tag, isDraft=False, isPrerelease="-" in tag)
+            for tag in ("v2.0.5", "v2.0.4-alpha.10", "v2.0.3", "v2.0.4-alpha.9")
+        ]
+        self.assertEqual(previous_release_tag("2.0.4", releases), "v2.0.3")
+        self.assertEqual(previous_release_tag("2.0.4-alpha.10", releases), "v2.0.4-alpha.9")
+
+    def test_public_github_download_rejects_bytes_that_disagree_with_metadata(self):
+        p = self.p
+        assets = [
+            dict(name=name, state="uploaded", size=size, digest=f"sha256:{checksum}")
+            for name, (size, checksum) in p.artifacts.items()
+        ]
+        with patch.object(p, "download_github_asset", side_effect=lambda _, target: target.write_bytes(b"mismatch")):
+            with self.assertRaisesRegex(RuntimeError, "download bytes mismatch"):
+                p.verify_github_assets({"assets": assets}, verify_bytes=True)
+
+    def test_permission_failure_prevents_r2_changes(self):
+        p = self.p
+        with patch.object(p, "verify_tag"), patch.object(p, "plan_pointer", return_value=("--if-none-match", "*")), \
+             patch.object(p, "stage_github", side_effect=RuntimeError("403")), \
+             patch.object(p, "stage_object") as stage, patch.object(p, "aws") as writes:
+            with self.assertRaisesRegex(RuntimeError, "403"):
+                p.run()
+            stage.assert_not_called()
+            writes.assert_not_called()
+
+    def test_github_publication_failure_preserves_pointers_after_staging(self):
+        p = self.p
+        with patch.object(p, "verify_tag"), patch.object(p, "plan_pointer", return_value=("--if-none-match", "*")), \
+             patch.object(p, "stage_github", return_value={"draft": True, "id": 17}), \
+             patch.object(p, "stage_object") as stage, patch.object(p, "aws") as writes, \
+             patch.object(p, "gh", side_effect=RuntimeError("403")):
+            with self.assertRaisesRegex(RuntimeError, "403"):
+                p.run()
+            stage.assert_called_once()
+            writes.assert_not_called()
+
+    def test_publication_order_and_conditional_pointer_update(self):
+        p = self.p
+        calls = []
+
+        def github(*args, **kwargs):
+            calls.append(args[:2])
+            return json.dumps({"draft": False, "prerelease": False, "tag_name": p.tag, "id": 17})
+
+        with patch.object(p, "verify_tag"), patch.object(p, "plan_pointer", return_value=("--if-match", '"old"')), \
+             patch.object(p, "stage_github", return_value={"draft": True, "id": 17}), \
+             patch.object(p, "stage_object", side_effect=lambda *args: calls.append("stage")), \
+             patch.object(p, "aws", side_effect=lambda *args: calls.append(args)), \
+             patch.object(p, "gh", side_effect=github), \
+             patch.object(p, "verify_github_assets", side_effect=lambda *args: calls.append("verify")), \
+             patch.object(p, "fetch_public", side_effect=lambda key, path, timeout: path.write_text(json.dumps(p.manifest))):
+            p.run()
+        self.assertEqual(calls[:4], ["stage", ("release", "edit"), ("api", "repos/demo/project/releases/tags/v2.0.3"), "verify"])
+        self.assertEqual([entry[:2] for entry in calls[4:]],
+                         [("put-object", "v2/latest.json"), ("put-object", "v2/latest-pre.json")])
+        self.assertTrue(all("--if-match" in entry for entry in calls[4:]))
+
+    def test_immutable_existing_asset_cannot_be_overwritten(self):
+        with patch.object(self.p, "aws", return_value={"ContentLength": 999}) as aws:
+            with self.assertRaisesRegex(RuntimeError, "bump the version"):
+                self.p.stage_object(self.p.exe, self.p.manifest["file"])
+            aws.assert_called_once()
+
+    def test_keep_newer_preview_and_refuse_stable_downgrade(self):
+        def read_old(action, key, file, **kwargs):
+            Path(file).write_text('{"version":"2.0.4-alpha.1"}')
+            return {"ETag": '"old"'}
+
+        with patch.object(self.p, "aws", side_effect=read_old):
+            self.assertIsNone(self.p.plan_pointer("v2/latest-pre.json", allow_newer=True))
+            with self.assertRaisesRegex(RuntimeError, "downgrade"):
+                self.p.plan_pointer("v2/latest.json")
+
+
+    def github_snapshot(self, assets=(), *, draft=True):
+        return {
+            "id": 17, "tag_name": self.p.tag, "draft": draft, "prerelease": False,
+            "assets": [
+                {"name": name, "state": "uploaded", "size": self.p.artifacts[name][0],
+                 "digest": f"sha256:{self.p.artifacts[name][1]}"}
+                for name in assets
+            ],
+        }
+
+    def test_stale_draft_lists_wait_once_create_then_read_assets_by_id(self):
+        p = self.p
+        expected = self.github_snapshot(p.artifacts)
+        empty = self.github_snapshot()
+        with patch.object(p, "get_release", side_effect=[None, None, empty]), \
+             patch.object(p, "get_release_by_id", side_effect=[empty, expected]) as by_id, \
+             patch.object(p, "gh") as gh, patch("publish_v2_release.sleep"):
+            self.assertEqual(p.stage_github(), expected)
+        calls = [c.args[:2] for c in gh.call_args_list]
+        self.assertEqual(calls.count(("release", "create")), 1)
+        self.assertEqual(calls.count(("release", "upload")), 2)
+        self.assertTrue(all(c.args==(17,) for c in by_id.call_args_list))
+
+    def test_missing_draft_readback_fails_without_second_creation(self):
+        p = self.p
+        with patch.object(p, "get_release", return_value=None), \
+             patch.object(p, "gh") as gh, patch("publish_v2_release.sleep"):
+            with self.assertRaisesRegex(RuntimeError, "draft not visible"):
+                p.stage_github()
+        gh.assert_called_once_with("release", "create", p.tag, "--verify-tag",
+                                   "--draft", "--repo", p.repo, "--generate-notes")
+
+    def test_public_tag_endpoint_can_lag_after_promotion(self):
+        p = self.p
+        draft = self.github_snapshot(p.artifacts)
+        public = self.github_snapshot(p.artifacts, draft=False)
+        with patch.object(p, "verify_tag"), patch.object(p, "plan_pointer", return_value=None), \
+             patch.object(p, "stage_object"), patch.object(p, "stage_github", return_value=draft), \
+             patch.object(p, "download_github_asset", side_effect=lambda name, target: shutil.copyfile(p.exe.parent / name, target)), \
+             patch.object(p, "get_public_release", side_effect=[None, draft, public]) as readback, \
+             patch.object(p, "gh") as gh, patch("publish_v2_release.sleep"):
+            p.run()
+        self.assertEqual(readback.call_count, 3)
+        gh.assert_called_once_with("release", "edit", p.tag, "--draft=false", "--repo", p.repo, "--latest")
+
+    def test_public_release_id_mismatch_keeps_updater_pointers_unchanged(self):
+        p = self.p
+        staged = self.github_snapshot(p.artifacts, draft=False)
+        other = {**staged, "id": 18}
+        with patch.object(p, "verify_tag"), patch.object(p, "plan_pointer", return_value=("test",)), \
+             patch.object(p, "stage_object"), patch.object(p, "stage_github", return_value=staged), \
+             patch.object(p, "get_public_release", return_value=other), patch.object(p, "aws") as aws:
+            with self.assertRaisesRegex(RuntimeError, "ID does not match"):
+                p.run()
+        aws.assert_not_called()
+
+    def test_public_object_is_verified_against_content_not_just_metadata(self):
+        p = self.p
+        with patch.object(p, "aws", return_value={"ContentLength": 8}), \
+             patch.object(p, "fetch_public", side_effect=lambda key, path, timeout: path.write_bytes(b"TAMPERED")):
+            with self.assertRaisesRegex(RuntimeError, "public asset mismatch"):
+                p.stage_object(p.exe, p.manifest["file"])
+
+    def test_public_verification_uses_normal_https_and_checks_http_errors(self):
+        with patch("publish_v2_release.subprocess.run") as run:
+            self.p.fetch_public("v2/latest.json", self.p.scratch / "pointer", 30)
+        args = run.call_args.args[0]
+        self.assertEqual(args[0], "curl")
+        self.assertIn("--fail", args)
+        self.assertIn("=https", args)
+        self.assertEqual(args[-1], "https://example.org/v2/latest.json")
+        self.assertTrue(run.call_args.kwargs["check"])
+
+
+class ArchiveTests(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.root = Path(td.name)
+        self.archive = self.root / "original"
+        self.env = {
+            "GITHUB_REPOSITORY": "demo/project", "GITHUB_SHA": "a" * 40,
+            "GITHUB_REF_NAME": "v2.0.3", "GITHUB_RUN_ID": "4250",
+            "R2_ENDPOINT": "https://example.org", "R2_BUCKET": "releases",
+            "R2_PUBLIC_BASE": "https://example.org",
+            "AWS_ACCESS_KEY_ID": "fake", "AWS_SECRET_ACCESS_KEY": "fake",
+        }
+        assets = self.archive / "assets"
+        assets.mkdir(parents=True)
+        (assets / "EfootballBot-2.0.3.exe").write_bytes(b"original portable")
+        (assets / "EfootballBot-2.0.3-x64-setup.exe").write_bytes(b"original setup")
+        (assets / "patch-2.0.2-to-2.0.3.bin").write_bytes(b"original patch")
+        (self.archive / "notes.md").write_text("original notes", encoding="utf-8")
+        seal_archive(self.archive, self.env)
+
+    def test_other_run_can_recover_exact_original_assets(self):
+        downloaded = self.root / "downloaded"
+        shutil.copytree(self.archive, downloaded)
+        recovery = {**self.env, "GITHUB_RUN_ID": "4550"}
+        args = verify_archive(downloaded, recovery, "4250")
+        self.assertEqual(args.notes.read_text(encoding="utf-8"), "original notes")
+        self.assertEqual((args.assets / "patch-2.0.2-to-2.0.3.bin").read_bytes(), b"original patch")
+        with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
+            verify_archive(downloaded, recovery, "4550")
+
+    def test_wrong_tag_commit_and_repository_fail(self):
+        for key, val in (("GITHUB_REF_NAME", "v2.0.4"), ("GITHUB_SHA", "b" * 40),
+                         ("GITHUB_REPOSITORY", "different/project")):
+            with self.subTest(key=key), self.assertRaises(RuntimeError):
+                verify_archive(self.archive, {**self.env, key: val}, "4250")
+
+    def test_tampering_and_missing_archive_fail_before_publisher(self):
+        assets = self.archive / "assets"
+        portable = assets / "EfootballBot-2.0.3.exe"
+        portable.write_bytes(b"ORIGINAL PORTABLE")  # Same length.
+        with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
+            verify_archive(self.archive, self.env, "4250")
+        portable.write_bytes(b"original portable")
+        (self.archive / "notes.md").unlink()
+        with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
+            verify_archive(self.archive, self.env, "4250")
+        with self.assertRaisesRegex(RuntimeError, "missing or unexpected"):
+            (self.archive / "snapshot.json").unlink()
+            verify_archive(self.archive, self.env, "4250")
+
+    def test_new_seal_refuses_the_installer_name_github_would_rewrite(self):
+        assets = self.archive / "assets"
+        (assets / "EfootballBot-2.0.3-x64-setup.exe").rename(assets / "Efootball Bot_2.0.3-setup.exe")
+        with self.assertRaisesRegex(RuntimeError, "must not contain spaces"):
+            seal_archive(self.archive, self.env)
+
+    def test_archive_seal_cannot_be_replaced(self):
+        with self.assertRaises(FileExistsError):
+            seal_archive(self.archive, self.env)
+
+    def test_resume_after_one_pointer_advanced_does_not_rewrite_it(self):
+        args = verify_archive(self.archive, self.env, "4250")
+        p = Publisher(self.env, args, self.root)
+        state = {}
+        writes = []
+        first_fail = True
+        public_reads = []
+
+        def fake_aws(action, key, *args, **kwargs):
+            nonlocal first_fail
+            if action == "get-object":
+                if key not in state:
+                    return None
+                Path(args[0]).write_text(json.dumps(state[key]))
+                return {"ETag": '"present"'}
+            if key == "v2/latest-pre.json" and first_fail:
+                first_fail = False
+                raise RuntimeError("network failure")
+            self.assertEqual(args[0], "--body")
+            self.assertIn("--if-none-match", args)
+            state[key] = json.loads(Path(args[1]).read_text())
+            writes.append(key)
+            return {}
+
+        def fetch_public(key, dest, timeout):
+            public_reads.append(key)
+            dest.write_text(json.dumps(p.manifest))
+
+        with patch.object(p, "verify_tag"), patch.object(p, "stage_github", return_value={"draft": False, "id": 17}), \
+             patch.object(p, "stage_object"), patch.object(p, "verify_github_assets"), \
+             patch.object(p, "gh", return_value='{"draft":false,"prerelease":false,"tag_name":"v2.0.3","id":17}'), \
+             patch.object(p, "aws", side_effect=fake_aws), \
+             patch.object(p, "fetch_public", side_effect=fetch_public):
+            with self.assertRaisesRegex(RuntimeError, "network failure"):
+                p.run()
+            self.assertEqual(writes, ["v2/latest.json"])
+            p.run()
+            self.assertEqual(writes, ["v2/latest.json", "v2/latest-pre.json"])
+            self.assertEqual(public_reads, ["v2/latest.json", "v2/latest.json", "v2/latest-pre.json"])
+
+
+if __name__ == "__main__":
+    unittest.main()

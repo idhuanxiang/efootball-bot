@@ -1,0 +1,9 @@
+# 真机验证原始证据（整屏截图、原始帧、探针输出）体积大且可在本机复现，不入库。
+# 只保留环境信息与验证报告文本。
+*
+!.gitignore
+!00-env.txt
+!v2-verify-report.md
+!v2-reverify-report.md
+!v2-reverify2-report.md
+!v2-reverify3-report.md

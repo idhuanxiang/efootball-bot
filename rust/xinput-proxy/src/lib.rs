@@ -1,5 +1,12 @@
 //! `xinput_proxy` — Rust 版虚拟手柄「进程内代理」DLL（兼容 `tools/xinput-proxy/pad_shared.h` ABI v1）。
 //! 与 `xinput1_3.def` / `xinput1_4.def` 导出序号完全一致；零第三方 crate 依赖。
+//!
+//! 空闲透传（与 C# v1.2.5 修法一致）：bot 快照全空闲且非 PANIC 时，
+//! slot0 交还真实手柄（`GetState`/`SetState` 含振动）；透传时仍更新
+//! `proxySeenMs` 保 `WaitForProxy` 判活（不增 `proxyCalls`、不置 `proxyFlags`）；
+//! PANIC 仍返全零；bot 主动按键时仍喂合成状态。
+//! 开关 `PassthroughWhenIdle`（`xinput_proxy.ini` `[proxy]` 段，默认 1，
+//! 0 = 恢复旧行为：接管中一律喂合成状态，哪怕全零）。
 
 #![allow(non_snake_case, non_camel_case_types, static_mut_refs)]
 
@@ -211,7 +218,7 @@ static WATCHDOG_THREAD: AtomicIsize = AtomicIsize::new(0);
 static SHM_HANDLE: AtomicIsize = AtomicIsize::new(0);
 static SHM_PTR: AtomicPtr<PadSharedV1> = AtomicPtr::new(null_mut());
 
-static mut SELF_MODULE: *mut c_void = null_mut();
+static SELF_MODULE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static mut CAPTURE_FN: Option<PfnRtlCapture> = None;
 static mut DLL_DIR: [u16; MAX_PATH] = [0; MAX_PATH];
 static mut DLL_DIR_LEN: usize = 0;
@@ -221,6 +228,7 @@ static mut TARGETS: [[u16; 64]; 8] = [[0; 64]; 8];
 static mut TARGET_COUNT: usize = 0;
 static mut WHITELISTED: bool = false;
 static mut PROXY_ENABLED: bool = true;
+static mut PASSTHROUGH_WHEN_IDLE: bool = true;
 static mut LOG_ENABLED: bool = true;
 static mut COUNTER_HOOK: bool = true;
 static mut CALLER_SCOPE: bool = true;
@@ -495,7 +503,7 @@ unsafe fn init_once() {
         init_once as *const c_void,
         &mut self_mod,
     );
-    SELF_MODULE = self_mod;
+    SELF_MODULE.store(self_mod, Ordering::Release);
 
     let ntdll = wide_lit::<16>(b"ntdll.dll");
     let h_nt = GetModuleHandleW(ntdll.as_ptr());
@@ -534,6 +542,7 @@ unsafe fn init_once() {
     let k_id = wide_lit::<12>(b"TargetId");
     let k_log = wide_lit::<8>(b"Log");
     let k_en = wide_lit::<8>(b"Enable");
+    let k_pt = wide_lit::<24>(b"PassthroughWhenIdle");
     let k_ch = wide_lit::<16>(b"CounterHook");
     let k_cs = wide_lit::<16>(b"CallerScope");
     let k_hb = wide_lit::<24>(b"HeartbeatTimeoutMs");
@@ -542,6 +551,9 @@ unsafe fn init_once() {
     let target_id = GetPrivateProfileIntW(sec.as_ptr(), k_id.as_ptr(), 1, INI_PATH.as_ptr());
     LOG_ENABLED = GetPrivateProfileIntW(sec.as_ptr(), k_log.as_ptr(), 1, INI_PATH.as_ptr()) != 0;
     PROXY_ENABLED = GetPrivateProfileIntW(sec.as_ptr(), k_en.as_ptr(), 1, INI_PATH.as_ptr()) != 0;
+    // 空闲透传开关（C# v1.2.5 实体手柄修法）：1 = bot 快照全空闲时把 slot0
+    // 交还给真实手柄；0 = 恢复旧行为（接管中一律喂合成状态，哪怕全零）。
+    PASSTHROUGH_WHEN_IDLE = GetPrivateProfileIntW(sec.as_ptr(), k_pt.as_ptr(), 1, INI_PATH.as_ptr()) != 0;
     COUNTER_HOOK = GetPrivateProfileIntW(sec.as_ptr(), k_ch.as_ptr(), 1, INI_PATH.as_ptr()) != 0;
     CALLER_SCOPE = GetPrivateProfileIntW(sec.as_ptr(), k_cs.as_ptr(), 1, INI_PATH.as_ptr()) != 0;
     HEARTBEAT_TIMEOUT = GetPrivateProfileIntW(sec.as_ptr(), k_hb.as_ptr(), PAD_HEARTBEAT_TIMEOUT_MS as i32, INI_PATH.as_ptr()) as u64;
@@ -620,9 +632,10 @@ unsafe fn init_once() {
     let nlen = u16_slice_to_utf8(self_name, &mut name_buf);
     let self_name_str = std::str::from_utf8(&name_buf[..nlen]).unwrap_or("xinput1_3.dll");
     log_utf8(&format!(
-        "Rust 代理({})已加载：Enable={} 白名单={} 共享内存={:p} 真身={:p}",
+        "Rust 代理({})已加载：Enable={} 空闲透传={} 白名单={} 共享内存={:p} 真身={:p}",
         self_name_str,
         PROXY_ENABLED as u8,
+        PASSTHROUGH_WHEN_IDLE as u8,
         WHITELISTED as u8,
         SHM_PTR.load(Ordering::Acquire),
         real
@@ -658,7 +671,7 @@ unsafe fn caller_is_game_module() -> bool {
         {
             continue;
         }
-        if m == SELF_MODULE {
+        if m == SELF_MODULE.load(Ordering::Acquire) {
             continue;
         }
         let mut path = [0u16; MAX_PATH];
@@ -766,39 +779,81 @@ unsafe fn bot_owns(idx: u32, snap: &mut PadSharedV1) -> bool {
     validate_snapshot(snap, GetTickCount64(), HEARTBEAT_TIMEOUT)
 }
 
-unsafe fn note_proxy_use() {
+/// 只更新存活时间戳（`proxySeenMs` + `proxyPid`，Worker 的 `WaitForProxy` 靠它判活）。
+/// 偏移 52（proxy_seen_ms）仅 4 字节对齐，必须走 write_unaligned 避免 UB。
+unsafe fn write_proxy_seen() {
     let shm = SHM_PTR.load(Ordering::Acquire);
     if shm.is_null() {
         return;
     }
     // 偏移 52（proxy_seen_ms）仅 4 字节对齐，必须走 write_unaligned 避免 UB；
     // 偏移 64（proxy_calls）与 68（proxy_flags）为 4 字节对齐，走 AtomicI32/AtomicU32。
-    std::ptr::write_unaligned(std::ptr::addr_of_mut!((*shm).proxy_seen_ms), GetTickCount64() as i64);
-    std::ptr::write_unaligned(std::ptr::addr_of_mut!((*shm).proxy_pid), GetCurrentProcessId());
+    std::ptr::write_unaligned(
+        std::ptr::addr_of_mut!((*shm).proxy_seen_ms),
+        GetTickCount64() as i64,
+    );
+    std::ptr::write_unaligned(
+        std::ptr::addr_of_mut!((*shm).proxy_pid),
+        GetCurrentProcessId(),
+    );
+}
+
+unsafe fn note_proxy_use() {
+    write_proxy_seen();
+    let shm = SHM_PTR.load(Ordering::Acquire);
+    if shm.is_null() {
+        return;
+    }
     let calls_ptr = std::ptr::addr_of!((*shm).proxy_calls) as *const AtomicI32;
     let flags_ptr = std::ptr::addr_of!((*shm).proxy_flags) as *const AtomicU32;
     (*calls_ptr).fetch_add(1, Ordering::Relaxed);
     (*flags_ptr).fetch_or(1, Ordering::Relaxed);
 }
 
+/// 空闲透传时仍更新存活时间戳（Worker 的 WaitForProxy 靠 proxySeenMs 判活），
+/// 但不计入 proxyCalls、不置 proxyFlags：这次没喂合成状态（与 C# `NoteProxyAlive` 一致）。
+unsafe fn note_proxy_alive() {
+    write_proxy_seen();
+}
+
+/// 合成快照是否全空闲（bot 没按任何键/扳机/摇杆）：全空闲时把 slot0 交还给真实手柄，
+/// 否则 bot 一接管、哪怕在发呆写全零，实体手柄在游戏里也永远没反应
+///（与 C# `SnapshotIsIdle` 一致，纯函数可单测）。
+pub fn snapshot_is_idle(snap: &PadSharedV1) -> bool {
+    snap.buttons == 0
+        && snap.left_trigger == 0
+        && snap.right_trigger == 0
+        && snap.thumb_lx == 0
+        && snap.thumb_ly == 0
+        && snap.thumb_rx == 0
+        && snap.thumb_ry == 0
+}
+
 unsafe fn filter_get_state(idx: u32, st: *mut XINPUT_STATE, is_ex: bool) -> u32 {
     let mut snap = std::mem::zeroed::<PadSharedV1>();
     if !st.is_null() && bot_owns(idx, &mut snap) {
-        *st = XINPUT_STATE::default();
-        (*st).dwPacketNumber = (PACKET_SEQ.fetch_add(1, Ordering::Relaxed) + 1) as u32;
-        if (snap.flags & PAD_FLAG_PANIC) != 0 {
+        // 空闲透传（C# v1.2.5 实体手柄修法）：bot 接管中但快照全空闲 → 不回填全零，
+        // 落到下面的真身调用，把 slot0 交还给真实手柄。PANIC 仍按旧行为回全零
+        // （紧急松手，不可透传）；bot 正在按东西时仍喂合成状态，挂机不受干扰。
+        if (snap.flags & PAD_FLAG_PANIC) == 0 && PASSTHROUGH_WHEN_IDLE && snapshot_is_idle(&snap) {
+            note_proxy_alive();
+        } else {
+            *st = XINPUT_STATE::default();
+            (*st).dwPacketNumber = (PACKET_SEQ.fetch_add(1, Ordering::Relaxed) + 1) as u32;
+            if (snap.flags & PAD_FLAG_PANIC) != 0 {
+                note_proxy_use();
+                return ERROR_SUCCESS;
+            }
+            (*st).Gamepad.wButtons = snap.buttons;
+            (*st).Gamepad.bLeftTrigger = snap.left_trigger;
+            (*st).Gamepad.bRightTrigger = snap.right_trigger;
+            (*st).Gamepad.sThumbLX = snap.thumb_lx;
+            (*st).Gamepad.sThumbLY = snap.thumb_ly;
+            (*st).Gamepad.sThumbRX = snap.thumb_rx;
+            (*st).Gamepad.sThumbRY = snap.thumb_ry;
             note_proxy_use();
             return ERROR_SUCCESS;
         }
-        (*st).Gamepad.wButtons = snap.buttons;
-        (*st).Gamepad.bLeftTrigger = snap.left_trigger;
-        (*st).Gamepad.bRightTrigger = snap.right_trigger;
-        (*st).Gamepad.sThumbLX = snap.thumb_lx;
-        (*st).Gamepad.sThumbLY = snap.thumb_ly;
-        (*st).Gamepad.sThumbRX = snap.thumb_rx;
-        (*st).Gamepad.sThumbRY = snap.thumb_ry;
-        note_proxy_use();
-        return ERROR_SUCCESS;
     }
     if is_ex {
         if let Some(f) = REAL_GET_STATE_EX {
@@ -831,8 +886,13 @@ unsafe extern "system" fn XInputSetState(idx: u32, vib: *mut XINPUT_VIBRATION) -
     init_once();
     let mut snap = std::mem::zeroed::<PadSharedV1>();
     if bot_owns(idx, &mut snap) {
-        note_proxy_use();
-        return ERROR_SUCCESS;
+        // 空闲透传：bot 没按东西时震动也交给真实手柄，否则手动玩时没有震动。
+        if (snap.flags & PAD_FLAG_PANIC) == 0 && PASSTHROUGH_WHEN_IDLE && snapshot_is_idle(&snap) {
+            note_proxy_alive();
+        } else {
+            note_proxy_use();
+            return ERROR_SUCCESS; // 震动不落到真实手柄
+        }
     }
     match REAL_SET_STATE {
         Some(f) => f(idx, vib),
@@ -1032,6 +1092,25 @@ mod tests {
 
         src.seq = 5; // odd seq -> writer in progress
         assert!(!unsafe { read_packed_seqlock(&src as *const PadSharedV1, &mut out) });
+    }
+
+    #[test]
+    fn snapshot_is_idle_only_when_all_inputs_zero() {
+        let idle = unsafe { std::mem::zeroed::<PadSharedV1>() };
+        assert!(snapshot_is_idle(&idle));
+        let mut pressed = idle;
+        pressed.buttons = 0x1000;
+        assert!(!snapshot_is_idle(&pressed));
+        let mut trigger = idle;
+        trigger.left_trigger = 1;
+        assert!(!snapshot_is_idle(&trigger));
+        let mut stick = idle;
+        stick.thumb_rx = -1;
+        assert!(!snapshot_is_idle(&stick));
+        // PANIC 与否不影响 idle 判定本身（透传门禁在调用方另查 flags）。
+        let mut panic_idle = idle;
+        panic_idle.flags = PAD_FLAG_PANIC;
+        assert!(snapshot_is_idle(&panic_idle));
     }
 
     #[test]

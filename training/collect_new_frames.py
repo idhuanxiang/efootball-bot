@@ -202,7 +202,14 @@ def main():
     boxes_by_rel = parse_boxes()
     if not boxes_by_rel: raise SystemExit("缺 yolo_batch_boxes.txt（先跑 BatchInspect）")
 
-    files = [p for p in src.rglob("*") if p.suffix.lower() in IMG_EXTS]
+    # Diagnostic captures never enter training, including deduplication groups.
+    files = [
+        p for p in src.rglob("*")
+        if p.suffix.lower() in IMG_EXTS
+        and not p.name.endswith("-flow-review.png")
+        and "unpaired-sampling" not in p.relative_to(src).parts
+        and src.name != "unpaired-sampling"
+    ]
     fps = {p: fingerprint(p) for p in files}
 
     # 1) 真重复分组（差异 < 0.5%），每组只留优先级最高的一张

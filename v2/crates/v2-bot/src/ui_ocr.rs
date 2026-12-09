@@ -1,0 +1,350 @@
+//! Bounded, same-frame OCR for known menu fields. A crop cannot classify a menu.
+use v2_vision::{Bgra, Frame};
+
+use crate::hub_tiles::{self, HUB_SLOT_RANGES};
+use crate::match_numbers::Region;
+use crate::ocr_norm::normalize_text;
+use crate::scenarios::DIFFICULTIES;
+use crate::{Observation, Word};
+
+/// One extra OCR pass, only when the active scenario sees its menu but lacks a field.
+#[derive(Clone, Copy, Debug)]
+pub enum UiOcrRequest {
+    Hub(&'static str),
+    Difficulty(&'static str, bool),
+    Division,
+    AiCategory,
+}
+
+fn cx(w: &Word) -> f32 {
+    w.x + w.w / 2.0
+}
+fn cy(w: &Word) -> f32 {
+    w.y + w.h / 2.0
+}
+fn slot(x: f32) -> Option<usize> {
+    HUB_SLOT_RANGES
+        .iter()
+        .position(|&(lo, hi)| (lo..hi).contains(&x))
+}
+fn difficulty_row(w: &Word, centered: bool) -> bool {
+    if centered {
+        (0.23..0.43).contains(&cx(w)) && (0.26..0.83).contains(&cy(w))
+    } else {
+        cx(w) < 0.25 && (0.20..0.89).contains(&cy(w))
+    }
+}
+
+impl UiOcrRequest {
+    pub(crate) fn hub(obs: &Observation, target: &'static str) -> Option<Self> {
+        (obs.focused_hub_slot.is_some() && hub_tiles::visible_tile_slot(obs, target).is_none())
+            .then_some(Self::Hub(target))
+    }
+
+    pub(crate) fn difficulty(obs: &Observation, target: &str, centered: bool) -> Option<Self> {
+        let &name = DIFFICULTIES.iter().find(|&&name| name == target)?;
+        (!obs
+            .words
+            .iter()
+            .any(|w| difficulty_row(w, centered) && normalize_text(&w.text) == name))
+        .then_some(Self::Difficulty(name, centered))
+    }
+
+    fn region(self) -> Region {
+        let (x0, y0, x1, y1) = match self {
+            Self::Hub("我的联赛") => (0.05, 0.30, 0.95, 0.55),
+            Self::Hub(_) => (0.05, 0.63, 0.95, 0.85),
+            Self::Difficulty(_, true) => (0.23, 0.26, 0.43, 0.83),
+            Self::Difficulty(_, false) => (0.01, 0.20, 0.25, 0.89),
+            Self::Division => (0.06, 0.01, 0.36, 0.22),
+            Self::AiCategory => (0.06, 0.30, 0.35, 0.63),
+        };
+        Region { x0, y0, x1, y1 }
+    }
+
+    fn accept(self, obs: &Observation, word: &Word) -> Option<String> {
+        let norm = normalize_text(&word.text);
+        match self {
+            Self::Hub(title) => {
+                let i = slot(cx(word))?;
+                let matches = if title == "eFootball联赛" {
+                    matches!(
+                        norm.to_ascii_lowercase().as_str(),
+                        "efootball联赛" | "efootballtm联赛" | "efootballr联赛"
+                    )
+                } else {
+                    norm == title
+                };
+                // Do not override a differently identified card.
+                (matches && hub_tiles::title_at_slot(obs, i).is_none()).then(|| title.to_owned())
+            }
+            Self::Difficulty(name, centered) => {
+                let rank = DIFFICULTIES.iter().position(|d| *d == name)?;
+                let compatible = obs
+                    .words
+                    .iter()
+                    .filter(|w| difficulty_row(w, centered))
+                    .all(|w| {
+                        let label = normalize_text(&w.text);
+                        let Some(other) = DIFFICULTIES.iter().position(|d| *d == label) else {
+                            return true;
+                        };
+                        if other == rank {
+                            return false;
+                        }
+                        let distance = cy(word) - cy(w);
+                        distance.abs() >= 0.035 && (rank > other) == (distance > 0.0)
+                    });
+                (norm == name && difficulty_row(word, centered) && compatible)
+                    .then(|| name.to_owned())
+            }
+            Self::Division => {
+                let digits = norm.strip_prefix("组别")?;
+                (digits.bytes().all(|c| c.is_ascii_digit())
+                    && digits.parse::<u8>().is_ok_and(|n| (1..=10).contains(&n)))
+                .then_some(norm)
+            }
+            Self::AiCategory => {
+                let text = norm.to_ascii_lowercase();
+                (text == "对阵ai类别" || text == "ai类别").then(|| "对阵AI类别".to_owned())
+            }
+        }
+    }
+}
+
+pub(crate) fn recover(
+    frame: &Frame,
+    obs: &Observation,
+    request: UiOcrRequest,
+    mut recognize: impl FnMut(&Bgra<'_>) -> Option<Vec<Word>>,
+) -> Option<Word> {
+    if obs.evidence_stale || obs.mostly_black || obs.probes.dialog_panel_on_black {
+        return None;
+    }
+    let (crop, x, y) = request.region().crop(frame)?;
+    let words = recognize(&crop)?;
+    let mut candidates = words.into_iter().filter_map(|mut w| {
+        if ![w.x, w.y, w.w, w.h].iter().all(|v| (0.0..=1.0).contains(v))
+            || !w.score.is_finite()
+            || w.w <= 0.0
+            || w.h <= 0.0
+            || w.x + w.w > 1.001
+            || w.y + w.h > 1.001
+        {
+            return None;
+        }
+        w.x = (x as f32 + w.x * crop.w as f32) / frame.w as f32;
+        w.y = (y as f32 + w.y * crop.h as f32) / frame.h as f32;
+        w.w *= crop.w as f32 / frame.w as f32;
+        w.h *= crop.h as f32 / frame.h as f32;
+        w.text = request.accept(obs, &w)?;
+        Some(w)
+    });
+    let best = candidates.next()?;
+    candidates.next().is_none().then_some(best)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Scenario;
+    use v2_core::AppConfig;
+
+    fn frame() -> Frame {
+        Frame {
+            w: 1280,
+            h: 720,
+            stride: 5120,
+            bgra: vec![125; 1280 * 720 * 4],
+            dbg: String::new(),
+        }
+    }
+    fn word(text: &str, x: f32, y: f32) -> Word {
+        Word {
+            text: text.to_owned(),
+            x,
+            y,
+            w: 0.08,
+            h: 0.035,
+            score: 0.99,
+        }
+    }
+
+    #[test]
+    fn hub_keeps_real_card_coordinates_and_rejects_conflicts() {
+        let frame = frame();
+        let obs = Observation {
+            focused_hub_slot: Some(0),
+            ..Default::default()
+        };
+        let request = UiOcrRequest::hub(&obs, "活动").unwrap();
+        let candidate = word("活动", 0.39, 0.66);
+        let found = recover(&frame, &obs, request, |_| Some(vec![candidate.clone()])).unwrap();
+        assert_eq!(slot(cx(&found)), Some(1));
+        assert!(recover(&frame, &obs, request, |_| Some(vec![
+            candidate.clone(),
+            candidate.clone()
+        ]))
+        .is_none());
+        let conflicting = Observation {
+            words: vec![word("锦标赛", 0.40, 0.74)],
+            ..obs
+        };
+        assert!(recover(&frame, &conflicting, request, |_| Some(vec![
+            candidate.clone()
+        ]))
+        .is_none());
+        assert!(recover(&frame, &conflicting, request, |_| Some(vec![word(
+            "活动已完成",
+            0.11,
+            0.66
+        )]))
+        .is_none());
+    }
+
+    #[test]
+    fn difficulty_checks_row_order_and_skips_when_already_read() {
+        let frame = frame();
+        let first = DIFFICULTIES[0];
+        let target = DIFFICULTIES[1];
+        let mut obs = Observation {
+            words: vec![word(first, 0.1, 0.37)],
+            ..Default::default()
+        };
+        let request = UiOcrRequest::difficulty(&obs, target, false).unwrap();
+        assert!(recover(&frame, &obs, request, |_| Some(vec![word(
+            target, 0.3, 0.03
+        )]))
+        .is_none());
+        let recovered = recover(&frame, &obs, request, |_| {
+            Some(vec![word(target, 0.3, 0.45)])
+        })
+        .unwrap();
+        assert!(cy(&recovered) > 0.45);
+        obs.words.push(recovered);
+        assert!(UiOcrRequest::difficulty(&obs, target, false).is_none());
+    }
+
+    #[test]
+    fn ai_division_requires_a_known_page_and_rejects_ambiguous_or_stale_reads() {
+        let scenario = crate::scenarios::AiLadderScenario::new();
+        let cfg = AppConfig::default();
+        let frame = frame();
+        assert!(scenario
+            .ui_ocr_request(&Observation::default(), &cfg)
+            .is_none());
+        let mut obs = Observation {
+            words: vec![word("前往比赛", 0.10, 0.22), word("组别分布", 0.4, 0.4)],
+            ..Default::default()
+        };
+        let request = scenario.ui_ocr_request(&obs, &cfg).unwrap();
+        assert!(matches!(request, UiOcrRequest::Division));
+        assert!(recover(&frame, &obs, request, |_| Some(vec![word(
+            "组别11", 0.2, 0.2
+        )]))
+        .is_none());
+        assert!(recover(&frame, &obs, request, |_| Some(vec![
+            word("组别3", 0.2, 0.2),
+            word("组别8", 0.2, 0.4)
+        ]))
+        .is_none());
+        let found = recover(&frame, &obs, request, |_| {
+            Some(vec![word("组别3", 0.2, 0.2)])
+        })
+        .unwrap();
+        let mut enriched = obs.clone();
+        enriched.words.push(found);
+        assert!(scenario.accepts_ui_ocr(&obs, &enriched));
+        assert_eq!(
+            crate::scenarios::ai_ladder::parse_division(&enriched),
+            Some(3)
+        );
+        obs.evidence_stale = true;
+        assert!(recover(&frame, &obs, request, |_| panic!("stale frame")).is_none());
+    }
+
+    #[test]
+    fn category_rejects_the_other_card_and_does_not_scan_unknown_pages() {
+        let frame = frame();
+        let scenario = crate::scenarios::AiLadderScenario::new();
+        let cfg = AppConfig::default();
+        let mut obs = Observation {
+            words: vec![word("对阵玩家类别", 0.38, 0.4)],
+            ..Default::default()
+        };
+        let request = scenario.ui_ocr_request(&obs, &cfg).unwrap();
+        assert!(matches!(request, UiOcrRequest::AiCategory));
+        assert!(recover(&frame, &obs, request, |_| Some(vec![word(
+            "对阵玩家类别",
+            0.2,
+            0.2
+        )]))
+        .is_none());
+        assert!(recover(&frame, &obs, request, |_| Some(vec![word(
+            "对阵AI类别",
+            0.2,
+            0.2
+        )]))
+        .is_some());
+        obs.probes.dialog_panel_on_black = true;
+        assert!(recover(&frame, &obs, request, |_| panic!("overlay")).is_none());
+    }
+    #[test]
+    fn real_menu_labels_with_both_local_model_tiers() {
+        use std::path::Path;
+        use v2_core::config::{OcrEngineKind, OcrModelTier};
+        use v2_vision::{Ep, Vision, VisionOptions};
+
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let fixtures = repo.join("tests/EfootballBot.Tests/TestData");
+        for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+            let mut vision = Vision::from_models_dir(
+                &repo.join("src/EfootballBot/models"),
+                Ep::Cpu,
+                VisionOptions {
+                    tier,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(vision.ocr_engine(), OcrEngineKind::RustOcr);
+            for (path, request, expected) in [
+                (
+                    "matchhub_after_category_exit.png",
+                    UiOcrRequest::Hub("活动"),
+                    "活动",
+                ),
+                (
+                    "difficulty_2.png",
+                    UiOcrRequest::Difficulty("标准", true),
+                    "标准",
+                ),
+                (
+                    "weekly/wk_difficulty_focus.png",
+                    UiOcrRequest::Difficulty("传奇", false),
+                    "传奇",
+                ),
+            ] {
+                let (bgra, w, h) = v2_vision::load_image_bgra(&fixtures.join(path)).unwrap();
+                let f = Frame {
+                    bgra,
+                    w,
+                    h,
+                    stride: w * 4,
+                    dbg: String::new(),
+                };
+                // Represent a trusted base frame in which the target alone was missed.
+                let obs = Observation {
+                    focused_hub_slot: Some(2),
+                    ..Default::default()
+                };
+                let found = recover(&f, &obs, request, |crop| vision.recognize(crop).ok());
+                assert_eq!(
+                    found.map(|w| w.text).as_deref(),
+                    Some(expected),
+                    "{tier:?}: {path}"
+                );
+            }
+        }
+    }
+}

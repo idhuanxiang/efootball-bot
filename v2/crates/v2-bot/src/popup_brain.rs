@@ -1,0 +1,1119 @@
+//! 弹窗大脑：移植 C# `PopupBrain`（`Core/Bot/Match/PopupBrain.cs`，基线 main v1.2.3）。
+//!
+//! 决策是纯函数（只读 [`Observation`]，不碰手柄），便于离线单测。
+//!
+//! # 与 C# 版的对照
+//!
+//! 保留的决策点（词表与阈值与 C# 一致）：
+//! - 按钮扫描：纵带 y 0.30~0.92、横带 x 0.10~0.90、字高 ≥ 0.022、
+//!   词芯（去尾部数字残留后）≤ 6 字、按标签去重（只留字高最大的一枚）；
+//! - 推进键词：确认/確定/确定/下一步/进行/进入/继续/领取/获取/覆盖/购买/使用/
+//!   ok/yes/next/confirm；非推进键词：取消/返回/关闭/稍后/否/离开/退出/
+//!   cancel/back/close/no；
+//! - 单确认按钮 → [`BotAction::Confirm`]（2026-11-09 夜间事故帧
+//!   「物品已送到收件箱 / OK」同款）；
+//! - 单枚非推进键（如只读出「取消」）→ [`BotAction::Nothing`]，绝不当成单键
+//!   确认弹窗直接按 A（C# `PopupAction::None`，交由调用方兜底）；
+//! - 替换物品确认弹窗（标题含「覆盖」+ 屏上有「取消」）→ 上 ×1 再 A
+//!   （C# `UpThenConfirm`；两拍由本大脑的待确认状态机拆成连续两轮）；
+//! - 掉线重连弹窗（标题「重新连接/重新连线」+ 「重试」，弹窗带内整词，
+//!   另有它弹窗反向证据与满屏词数闸）→ 挪一格到「重试」再 A；
+//!   文字证据一票通过（[`ReconnectWatch`]）；
+//! - 多按钮含取消类词 → **绝不盲快跳**：走 [`CONFIRM_ESCAPE_STREAK`]
+//!   节奏（见 [`PopupBrain::decide`]）。
+//!
+//! # 像素路径（G14，依赖 G01）
+//!
+//! [`Observation::popup_buttons`] 由引擎每帧从 BGRA 帧算出
+//! （[`PopupBrain::find_buttons_with_frame`]：按钮带亮度中位数
+//! `BandLuma` + 青蓝填充占比 `AccentShare`）；无像素输入时
+//! `popup_buttons` 为空，`decide` 走词路保守路径（多按钮含取消类词
+//! 先 [`BotAction::Wait`]（2000ms），3 轮后试一次上移+A，
+//! 30 轮后每 5 轮 B 逃生——绝不把 A 落在「取消/关闭」上）。
+//!
+//! 有像素时只按当前帧确认的推进焦点：
+//! - 聚焦推进键（白底亮度 ≥120 且比次高亮 ≥40）→ 直接 A；
+//! - 聚焦取消键 → 向推进键挪一格，下一帧重新核对；
+//! - 浅色弹窗聚焦青蓝（`AccentShare` ≥0.35、其余 <0.175）→ 直接 A；
+//! - 高光读不出 → 等待，不降级为盲按 A。
+//!
+//! 掉线弹窗版式兜底（`IsDialogPanelOnBlack`）也已接入：
+//! 只有版式证据时连续 [`STRUCTURAL_CONFIRM_ROUNDS`]（2）轮成立才动手
+//! （[`ReconnectWatch::observe_with_probes`]）。
+
+use crate::{BotAction, Observation};
+
+/// HasConfirm 弹窗连续该轮数仍无进展时周期性按 B 逃生
+/// （C# `MatchBrain.Types.ConfirmEscapeStreak`，正常奖励弹窗链 9+ 页远到不了该值）。
+pub const CONFIRM_ESCAPE_STREAK: u32 = 30;
+
+/// 多按钮取消类弹窗每轮的等待时长（C# HasConfirm 分支常速 2000ms）。
+pub const MULTI_BUTTON_WAIT_MS: u64 = 2000;
+/// Ordinary, verified confirm buttons keep a fixed post-action dwell.
+pub(crate) const ORDINARY_CONFIRM_WAIT_MS: u64 = 2000;
+pub(crate) const ORDINARY_CONFIRM_RETRY_WAIT_MS: u64 = 5000;
+
+/// Short observation wait for a known dialog whose target is not yet verified.
+pub(crate) const VERIFIED_POPUP_RECHECK_MS: u64 = 220;
+
+/// 多按钮取消类弹窗连等这么多轮仍无进展，先试一次上移+A
+///（C# 旧规则：取消类字眼一律先上移再 A；无像素帧认不出焦点，
+/// 3 轮 Wait 后试一次是折中——盲按 A 之前先挪格，A 落在取消上的概率更低）。
+pub const MULTI_BUTTON_TRY_UP_AFTER: u32 = 3;
+
+/// 只有版式证据时要连续几轮都成立才动手（C# `StructuralConfirmRounds`）。
+pub const STRUCTURAL_CONFIRM_ROUNDS: u32 = 2;
+
+/// 聚焦按钮的亮度阈值（C# `FocusedButtonLuma` = 120：聚焦白底 230~255，
+/// 未聚焦深色 <120；**未在真机帧上标定**）。
+pub const FOCUSED_BUTTON_LUMA: i32 = 120;
+
+/// 聚焦按钮与次高亮按钮的最小亮度差（C# `FocusedButtonGap` = 40；
+/// **未在真机帧上标定**）。
+pub const FOCUSED_GAP: i32 = 40;
+
+/// 浅色弹窗聚焦青蓝的填充占比阈值（C# `FocusedAccentShare` = 0.35；
+/// **未在真机帧上标定**）。
+pub const FOCUSED_ACCENT_SHARE: f32 = 0.35;
+
+/// 浅色弹窗其余按钮的青蓝占比上限（C# `OtherAccentShareMax` = 0.175；
+/// **未在真机帧上标定**）。
+pub const OTHER_ACCENT_SHARE_MAX: f32 = 0.175;
+
+/// 掉线弹窗版式兜底的 OCR 词数上限（C# `StructuralMaxOcrWords`）。
+pub const STRUCTURAL_MAX_OCR_WORDS: usize = 6;
+
+/// 推进键词素（规范化 + 去尾部数字后整词比较）。
+const CONFIRM_WORDS: &[&str] = &[
+    "确认",
+    "確定",
+    "确定",
+    "下一步",
+    "进行",
+    "进入",
+    "继续",
+    "领取",
+    "获取",
+    "覆盖",
+    "购买",
+    "使用",
+    "ok",
+    "yes",
+    "next",
+    "confirm",
+];
+
+/// 非推进键词素：命中这些一律视为「不该按的键」。
+const CANCEL_WORDS: &[&str] = &[
+    "取消", "返回", "关闭", "稍后", "否", "离开", "退出", "cancel", "back", "close", "no",
+];
+
+/// 按钮候选纵向带：按钮在屏幕中部偏下（底栏 B/A 提示在 y>0.92，排除掉）。
+const MIN_BUTTON_Y: f32 = 0.30;
+const MAX_BUTTON_Y: f32 = 0.92;
+/// 按钮候选横向带：按钮居中，左右边缘的「奖励/条件」面板词不算。
+const MIN_BUTTON_X: f32 = 0.10;
+const MAX_BUTTON_X: f32 = 0.90;
+/// 按钮字高下限（实机按钮词 H≈0.026~0.05，正文 H≈0.02）。
+const MIN_BUTTON_H: f32 = 0.022;
+/// 按钮词长度上限（「取消比赛」「返回主页」这类正文短语不算按钮）。
+const MAX_BUTTON_CHARS: usize = 6;
+
+/// 弹窗文字所在的纵向带（弹窗盖黑整屏后只剩中央这几行字）。
+const DIALOG_WORD_MIN_Y: f32 = 0.20;
+const DIALOG_WORD_MAX_Y: f32 = 0.85;
+/// 弹窗文字的横向带（面板居中；贴边的页眉/页脚词不算）。
+const DIALOG_WORD_MIN_X: f32 = 0.18;
+const DIALOG_WORD_MAX_X: f32 = 0.82;
+/// 标题词长度上限（「要重新连接吗」7 字；整行页眉拼出来的是几十字，不是标题）。
+const TITLE_MAX_CHARS: usize = 12;
+/// 标题与「重试」之间的最大纵向距离（一枚弹窗的标题/按钮不会跨越半屏）。
+const TITLE_RETRY_MAX_GAP: f32 = 0.45;
+
+/// 别的弹窗的动作词（掉线弹窗只有「取消/返回/重试」，不含这些）。
+const FOREIGN_DIALOG_WORDS: &[&str] = &[
+    "单场",
+    "连续比赛",
+    "确定",
+    "确认",
+    "进入",
+    "继续",
+    "开始",
+    "下一步",
+    "退出",
+    "结束",
+    "领取",
+    "获得",
+    "购买",
+    "关闭",
+    "重来",
+    "重新开始",
+];
+/// 别的弹窗的标题语义（掉线弹窗标题只有「重新连接/重新连线」）。
+const FOREIGN_DIALOG_TITLES: &[&str] = &[
+    "选择",
+    "是否",
+    "提示",
+    "奖励",
+    "失败",
+    "成功",
+    "注意",
+    "请稍候",
+];
+
+/// 弹窗里识别到的一枚按钮（C# `PopupButton`）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PopupButton {
+    /// 规范化后的标签（词芯）。
+    pub label: String,
+    /// 是否推进键。
+    pub is_confirm: bool,
+    /// 中心 x（归一化）。
+    pub center_x: f32,
+    /// 中心 y（归一化）。
+    pub center_y: f32,
+    /// 字宽（归一化，供青蓝/亮带探针使用）。
+    pub w: f32,
+    /// 字高（归一化）。
+    pub h: f32,
+    /// 按钮带亮度中位数（C# `BandLuma`，聚焦白底 230~255、未聚焦深色 <120；
+    /// -1 = 无像素输入，未读出）。
+    pub luma: i32,
+    /// 青蓝填充占比（C# `AccentShare`，浅色弹窗聚焦青蓝 ≥0.35；
+    /// 0.0 = 无像素输入，未读出）。
+    pub accent: f32,
+}
+
+/// 词块的规范化词芯：繁简归一、去空白与标点、去尾部数字残留（OCR 常把图标读进词尾，如「OK7」「确定2」）。
+fn core(text: &str) -> String {
+    let norm = crate::ocr_norm::normalize_text(text).to_lowercase();
+    let end = norm.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    norm[..end].to_string()
+}
+
+/// 词块中心坐标（`Word.x/y` 是左上角，`w/h` 是归一化宽高）。
+fn center(word: &crate::Word) -> (f32, f32) {
+    (word.x + word.w / 2.0, word.y + word.h / 2.0)
+}
+
+/// 词块是否落在弹窗的文字带里（贴边的页眉/页脚、角落提示一律不算）。
+fn in_dialog_band(word: &crate::Word) -> bool {
+    let (cx, cy) = center(word);
+    (DIALOG_WORD_MIN_Y..=DIALOG_WORD_MAX_Y).contains(&cy)
+        && (DIALOG_WORD_MIN_X..=DIALOG_WORD_MAX_X).contains(&cx)
+}
+
+/// 弹窗大脑：有状态（待确认挪格 + 多按钮连轮计数），决策本身不碰手柄。
+#[derive(Debug, Default)]
+pub struct PopupBrain {
+    /// 上一轮刚挪过格、等本轮按 A 的待确认（C# `UpThenConfirm` /
+    /// `DownThenConfirm` 的两拍拆法：单轮只返回一个 [`BotAction`]）。
+    pending: Option<Pending>,
+    /// 多按钮取消类弹窗的当前签名（按钮标签按 y 排序后拼接）。
+    multi_sig: String,
+    /// 同一多按钮弹窗连续出现的轮数。
+    multi_streak: u32,
+    /// 当前多按钮弹窗是否已试过一次上移+A（每枚弹窗只试一次）。
+    multi_tried_up: bool,
+    /// 高光挪格尝试次数；达到上限后等待，保留 B 逃生节奏。
+    reposition_attempts: u32,
+    /// While this exact foreground notice owns the screen, never advance the
+    /// background scenario or send a second A based on lingering evidence.
+    rating_notice: Option<RatingNotice>,
+}
+
+#[derive(Debug)]
+struct RatingNotice {
+    since: std::time::Instant,
+    confirmed: bool,
+    destination_reads: u8,
+}
+
+impl Default for RatingNotice {
+    fn default() -> Self {
+        Self { since: std::time::Instant::now(), confirmed: false, destination_reads: 0 }
+    }
+}
+
+/// 待确认的种类：下一轮同一弹窗仍在就按 A，否则丢弃。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Pending {
+    /// 替换弹窗（按钮常漏读「覆盖」）：按标题是否仍在核对。
+    Replace,
+    /// 仅文字路径的既有上移兜底，按弹窗签名核对。
+    TextOnlyMultiUp,
+}
+
+impl PopupBrain {
+    /// 新建（无状态）。
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 清掉全部内部状态（换局 / 重新开始挂机时调用，别让上一局的证据串场）。
+    pub fn reset(&mut self) {
+        self.clear_regular_dialog();
+        self.rating_notice = None;
+    }
+
+    /// A recognized non-dialog screen ends an ordinary popup sequence.
+    pub(crate) fn clear_regular_dialog(&mut self) {
+        self.pending = None;
+        self.reset_multi();
+    }
+
+    /// 当前多按钮取消类弹窗已连续出现的轮数（测试与日志用）。
+    #[must_use]
+    pub const fn multi_streak(&self) -> u32 {
+        self.multi_streak
+    }
+
+    /// 找弹窗上的按钮：按标签去重，同一标签只留字高最大的一枚
+    /// （OCR 常把同一按钮读成两枚），按 y 排序。
+    #[must_use]
+    pub fn find_buttons(obs: &Observation) -> Vec<PopupButton> {
+        let mut map: Vec<PopupButton> = Vec::new();
+        let merged = obs.merged_words();
+        for w in obs.words.iter().chain(merged.iter()) {
+            let (cx, cy) = center(w);
+            if !(MIN_BUTTON_Y..=MAX_BUTTON_Y).contains(&cy) {
+                continue;
+            }
+            if !(MIN_BUTTON_X..=MAX_BUTTON_X).contains(&cx) {
+                continue;
+            }
+            if w.h < MIN_BUTTON_H {
+                continue;
+            }
+            let mut c = core(&w.text);
+            if c == "0k" { c = "ok".into(); }
+            if c.is_empty() || c.chars().count() > MAX_BUTTON_CHARS {
+                continue;
+            }
+            let is_confirm = CONFIRM_WORDS.contains(&c.as_str())
+                || (c == "重试" && find_title_word(obs).is_some() && in_dialog_band(w));
+            let is_cancel = CANCEL_WORDS.contains(&c.as_str());
+            if !is_confirm && !is_cancel {
+                continue;
+            }
+            let hit = PopupButton {
+                label: c,
+                is_confirm,
+                center_x: cx,
+                center_y: cy,
+                w: w.w,
+                h: w.h,
+                luma: -1,
+                accent: 0.0,
+            };
+            match map.iter_mut().find(|b| b.label == hit.label) {
+                Some(exist) => {
+                    if exist.h < hit.h {
+                        *exist = hit;
+                    }
+                }
+                None => map.push(hit),
+            }
+        }
+        map.sort_by(|a, b| {
+            a.center_y
+                .partial_cmp(&b.center_y)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        map
+    }
+
+    /// 找弹窗上的按钮并用像素帧补亮度/青蓝探针（G14，引擎 `observe()` 调用）。
+    /// 无像素输入时等价于 [`PopupBrain::find_buttons`]（`luma` = -1）。
+    #[must_use]
+    pub fn find_buttons_with_frame(
+        obs: &Observation,
+        frame: &v2_vision::Frame,
+    ) -> Vec<PopupButton> {
+        let mut buttons = Self::find_buttons(obs);
+        for b in &mut buttons {
+            let word = crate::Word {
+                text: b.label.clone(),
+                x: b.center_x - b.w.max(0.02) / 2.0,
+                y: b.center_y - b.h / 2.0,
+                w: b.w.max(0.02),
+                h: b.h,
+                score: 0.0,
+            };
+            b.luma = crate::probes::band_luma(frame, &word);
+            b.accent = crate::probes::accent_share(frame, &word);
+        }
+        buttons
+    }
+
+    /// Refresh OCR button labels and the independent missing-button cue on the same frame.
+    pub(crate) fn observe_buttons(obs: &mut Observation, frame: &v2_vision::Frame) {
+        let buttons = Self::find_buttons_with_frame(obs, frame);
+        obs.probes.unlabelled_popup_button = !obs.evidence_stale && !obs.mostly_black
+            && buttons.len() == 1 && buttons[0].is_confirm
+            && crate::probes::popup_has_unlabelled_button(frame, buttons[0].center_x, buttons[0].center_y);
+        obs.popup_buttons = buttons;
+    }
+
+    /// Exit a missing-label guard only with both roles and a current pixel focus.
+    pub(crate) fn has_verified_choices(obs: &Observation) -> bool {
+        let buttons = &obs.popup_buttons;
+        buttons.iter().any(|b| b.is_confirm)
+            && buttons.iter().any(|b| !b.is_confirm)
+            && buttons.iter().all(|b| b.luma >= 0)
+            && Self::accent_focused_button(buttons)
+                .or_else(|| Self::focused_button(buttons))
+                .is_some()
+    }
+
+    /// 高光聚焦的那枚按钮（C# `PopupBrain.Focused`）：
+    /// 亮度最高的那枚 ≥ [`FOCUSED_BUTTON_LUMA`]（120）且比次高亮
+    /// 高 ≥ [`FOCUSED_GAP`]（40）；否则 `None`（高光读不出）。
+    #[must_use]
+    pub fn focused_button(buttons: &[PopupButton]) -> Option<&PopupButton> {
+        let mut best: Option<&PopupButton> = None;
+        let mut second = -1i32;
+        for b in buttons {
+            if b.luma < 0 {
+                continue;
+            }
+            match best {
+                None => best = Some(b),
+                Some(cur) => {
+                    if b.luma > cur.luma {
+                        second = cur.luma;
+                        best = Some(b);
+                    } else if b.luma > second {
+                        second = b.luma;
+                    }
+                }
+            }
+        }
+        let best = best?;
+        if (best.luma >= FOCUSED_BUTTON_LUMA && second < FOCUSED_BUTTON_LUMA)
+            || (best.luma - second >= FOCUSED_GAP)
+        {
+            Some(best)
+        } else {
+            None
+        }
+    }
+
+    /// 浅色弹窗的青蓝聚焦按钮（C# `FocusedAccent`）：至少 2 枚有效按钮且全员 luma ≥ 120，
+    /// 恰有 1 枚按钮 `accent` ≥ 0.35（可为确认或取消）且其余按钮均 luma ≥ 200 且 `accent` < 0.175。
+    #[must_use]
+    pub fn accent_focused_button(buttons: &[PopupButton]) -> Option<&PopupButton> {
+        if buttons.len() < 2 || !buttons.iter().all(|b| b.luma >= FOCUSED_BUTTON_LUMA) {
+            return None;
+        }
+        let lit: Vec<&PopupButton> = buttons
+            .iter()
+            .filter(|b| b.accent >= FOCUSED_ACCENT_SHARE)
+            .collect();
+        if lit.len() != 1 {
+            return None;
+        }
+        let best = lit[0];
+        let others_ok = buttons
+            .iter()
+            .filter(|b| !std::ptr::eq(*b, best))
+            .all(|b| b.luma >= 200 && b.accent < OTHER_ACCENT_SHARE_MAX);
+        if others_ok {
+            Some(best)
+        } else {
+            None
+        }
+    }
+
+    /// 按钮列表的可读摘要（日志用，与 C# `Describe` 同格式）。
+    #[must_use]
+    pub fn describe(buttons: &[PopupButton]) -> String {
+        buttons
+            .iter()
+            .map(|b| {
+                format!(
+                    "{}{}@y{:.2}",
+                    b.label,
+                    if b.is_confirm { "·推进" } else { "·取消" },
+                    b.center_y
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" / ")
+    }
+
+    /// 是不是「要覆盖目前的物品吗？」这类替换确认弹窗。
+    /// 收紧的三条闸（C# `IsReplaceDialog`）：① 词必须落在弹窗文字带内；
+    /// ② 同屏必须读到「取消」按钮词；③ 词必须是这句标题的说法
+    /// （含 目前/物品/吗）或按钮整词「覆盖」，单看「覆盖」二字不算。
+    #[must_use]
+    pub fn is_replace_dialog(obs: &Observation) -> bool {
+        if !obs.contains_joined("取消") {
+            return false;
+        }
+        let merged = obs.merged_words();
+        for w in obs.words.iter().chain(merged.iter()) {
+            if !in_dialog_band(w) {
+                continue;
+            }
+            let t = core(&w.text);
+            if t.is_empty() || t.chars().count() > TITLE_MAX_CHARS {
+                continue;
+            }
+            if !t.contains("覆盖") {
+                continue;
+            }
+            if t.contains("目前") || t.contains("物品") || t.contains('吗') || t == "覆盖" {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 是不是掉线重连弹窗（文字证据：弹窗带里的标题整词 + 「重试」整词）。
+    #[must_use]
+    pub fn is_reconnect_dialog(obs: &Observation) -> bool {
+        let title = find_title_word(obs);
+        let retry = title.as_ref().and_then(|_| find_retry_word(obs));
+        if let (Some(t), Some(r)) = (title, retry) {
+            if (t.1 - r.1).abs() <= TITLE_RETRY_MAX_GAP {
+                return true;
+            }
+        }
+        // 读到了别的弹窗的字：这是场景层该处理的弹窗，不是掉线弹窗。
+        if looks_like_other_dialog(obs) {
+            return false;
+        }
+        // 满屏字却没读出「标题 + 重试」：画面还完整，不是盖黑整屏的系统弹窗。
+        if obs.word_count() > STRUCTURAL_MAX_OCR_WORDS {
+            return false;
+        }
+        // 无像素帧：版式兜底（黑底居中面板）无法判定。
+        false
+    }
+
+    /// 双按钮回放框只在本帧确认焦点后发 A；模糊时不走通用盲确认兜底。
+    pub(crate) fn decide_verified_replay_dialog(obs: &Observation) -> BotAction {
+        let buttons = &obs.popup_buttons;
+        if buttons.len() < 2 || buttons.iter().any(|button| button.luma < 0) {
+            return BotAction::Wait(MULTI_BUTTON_WAIT_MS);
+        }
+        let mut confirmations = buttons.iter().filter(|button| button.is_confirm);
+        let Some(target) = confirmations.next() else {
+            return BotAction::Wait(MULTI_BUTTON_WAIT_MS);
+        };
+        if confirmations.next().is_some() {
+            return BotAction::Wait(MULTI_BUTTON_WAIT_MS);
+        }
+        let focused =
+            Self::accent_focused_button(buttons).or_else(|| Self::focused_button(buttons));
+        if focused.is_some_and(|button| button.is_confirm) {
+            return BotAction::Confirm.with_wait(ORDINARY_CONFIRM_WAIT_MS);
+        }
+        // 焦点在别的按钮时，先挪格；下一帧重新确认，不排队 A。
+        if let Some(from) = focused {
+            let dx = target.center_x - from.center_x;
+            let dy = target.center_y - from.center_y;
+            if dx.abs().max(dy.abs()) < 0.02 {
+                return BotAction::Wait(MULTI_BUTTON_WAIT_MS);
+            }
+            let direction = if dx.abs() > dy.abs() {
+                if dx > 0.0 {
+                    BotAction::DpadRight
+                } else {
+                    BotAction::DpadLeft
+                }
+            } else if dy > 0.0 {
+                BotAction::DpadDown
+            } else {
+                BotAction::DpadUp
+            };
+            return direction.with_wait(250);
+        }
+        BotAction::Wait(MULTI_BUTTON_WAIT_MS)
+    }
+
+    /// 弹窗决策：单按钮 → A；多按钮含取消类词 → 有像素时走高光判据
+    /// （G14），无像素时走 Wait 节奏（见模块文档）；
+    /// 认不出按钮 → [`BotAction::Nothing`]（调用方按原逻辑处理）。
+    pub fn decide(&mut self, obs: &Observation) -> BotAction {
+        // 引擎已算好像素按钮时用它（带 luma/accent）；否则现算词路版。
+        let buttons = if obs.popup_buttons.is_empty() {
+            Self::find_buttons(obs)
+        } else {
+            obs.popup_buttons.clone()
+        };
+        let sig = buttons
+            .iter()
+            .map(|b| b.label.as_str())
+            .collect::<Vec<_>>()
+            .join("|");
+
+        let has_pixels = obs.probes.has_pixels || buttons.iter().any(|b| b.luma >= 0);
+        // A pixel frame overrides the legacy text-only queue, including unreadable focus.
+        if let Some(pending) = self.pending.take() {
+            match pending {
+                Pending::Replace if Self::is_replace_dialog(obs) => {
+                    return BotAction::Confirm;
+                }
+                Pending::TextOnlyMultiUp
+                    if !has_pixels && sig == self.multi_sig && !self.multi_sig.is_empty() =>
+                {
+                    return BotAction::Confirm.with_wait(ORDINARY_CONFIRM_WAIT_MS);
+                }
+                _ => {}
+            }
+        }
+
+        // 替换物品确认弹窗：版式固定（覆盖在上、取消在下），不靠按钮 OCR，
+        // 只认标题里的「覆盖」→ 上 ×1 再 A。
+        if Self::is_replace_dialog(obs) {
+            self.pending = Some(Pending::Replace);
+            self.reset_multi();
+            return BotAction::DpadUp;
+        }
+
+        if buttons.is_empty() {
+            self.reset_multi();
+            return BotAction::Nothing;
+        }
+        if buttons.len() == 1 {
+            self.reset_multi();
+            if buttons[0].is_confirm {
+                if obs.probes.unlabelled_popup_button {
+                    // One OCR label is not proof of one button. Don't enqueue A
+                    // or B until current-frame evidence identifies the choices.
+                    return BotAction::Wait(MULTI_BUTTON_WAIT_MS);
+                }
+                return BotAction::Confirm.with_wait(ORDINARY_CONFIRM_WAIT_MS);
+            }
+            // 仅识别到非推进键（疑似双按钮漏读推进词），绝不盲按 A。
+            return BotAction::Nothing;
+        }
+
+        let has_cancel = buttons.iter().any(|b| !b.is_confirm);
+        let has_confirm = buttons.iter().any(|b| b.is_confirm);
+        if !has_cancel {
+            // 全是推进键：没有按错的风险，直接 A。
+            self.reset_multi();
+            return BotAction::Confirm.with_wait(ORDINARY_CONFIRM_WAIT_MS);
+        }
+        if !has_confirm {
+            // 有取消类词、没有推进键：同样走等待节奏，不盲按。
+        }
+        // 同一弹窗连轮计数：放到像素分支前累计，保证像素路径卡死时也能触发 30 轮 Back 逃生。
+        if sig == self.multi_sig {
+            self.multi_streak += 1;
+        } else {
+            self.multi_sig = sig;
+            self.multi_streak = 1;
+            self.multi_tried_up = false;
+            self.reposition_attempts = 0;
+        }
+        if self.multi_streak >= CONFIRM_ESCAPE_STREAK
+            && (self.multi_streak - CONFIRM_ESCAPE_STREAK).is_multiple_of(5)
+        {
+            // C# `PeriodicBackAction`：B 逃生后等 2400ms。
+            return BotAction::Back.with_wait(2400);
+        }
+        // A real frame must verify the confirm focus. Repositioning never queues A.
+        if has_pixels {
+            self.multi_tried_up = true;
+            if has_confirm && buttons.iter().all(|button| button.luma >= 0) {
+                let focused =
+                    Self::accent_focused_button(&buttons).or_else(|| Self::focused_button(&buttons));
+                if focused.is_some_and(|button| button.is_confirm) {
+                    self.reset_multi();
+                    return BotAction::Confirm.with_wait(ORDINARY_CONFIRM_WAIT_MS);
+                }
+                if let (Some(from), Some(target)) = (focused, buttons.iter().find(|b| b.is_confirm)) {
+                    let dx = target.center_x - from.center_x;
+                    let dy = target.center_y - from.center_y;
+                    if self.reposition_attempts < 2 && dx.abs().max(dy.abs()) >= 0.02 {
+                        self.reposition_attempts += 1;
+                        let direction = if dx.abs() > dy.abs() {
+                            if dx > 0.0 { BotAction::DpadRight } else { BotAction::DpadLeft }
+                        } else if dy > 0.0 {
+                            BotAction::DpadDown
+                        } else {
+                            BotAction::DpadUp
+                        };
+                        return direction.with_wait(250);
+                    }
+                }
+            }
+            return BotAction::Wait(MULTI_BUTTON_WAIT_MS);
+        }
+        // 多按钮含取消类词：无像素帧认不出焦点，绝不盲快跳。
+        // 先等 `MULTI_BUTTON_TRY_UP_AFTER` 轮，再试一次上移+A；无效则继续等，
+        // 到 CONFIRM_ESCAPE_STREAK 仍无进展 → 每 5 轮 B 逃生（见上方检查）。
+        if !self.multi_tried_up && self.multi_streak > MULTI_BUTTON_TRY_UP_AFTER {
+            self.multi_tried_up = true;
+            self.pending = Some(Pending::TextOnlyMultiUp);
+            return BotAction::DpadUp.with_wait(250);
+        }
+        BotAction::Wait(MULTI_BUTTON_WAIT_MS)
+    }
+
+    pub(crate) fn rating_notice_pending(&self) -> bool {
+        self.rating_notice.is_some()
+    }
+
+    pub(crate) fn rating_notice_expired(&self, now: std::time::Instant) -> bool {
+        self.rating_notice.as_ref().is_some_and(|notice|
+            now.saturating_duration_since(notice.since) >= std::time::Duration::from_secs(12))
+    }
+
+    pub(crate) fn refresh_rating_notice_timeout(&mut self) {
+        if let Some(notice) = &mut self.rating_notice {
+            notice.since = std::time::Instant::now();
+        }
+    }
+
+    /// An exact, centered AI rating notice can cover the ladder or league
+    /// home, even if its background words come through clearly. Do not use
+    /// this narrow exception to elevate ordinary or unrelated popups.
+    pub(crate) fn arbitrate_unchanged_rating_notice(
+        &mut self,
+        obs: &Observation,
+        fresh_ocr: bool,
+    ) -> Option<BotAction> {
+        let wait = BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
+        if obs.evidence_stale || obs.mostly_black {
+            return self.rating_notice_pending().then_some(wait);
+        }
+        if !fresh_ocr {
+            // Cached same-frame text may hold arbitration, but can never
+            // authorize A or count as a fresh destination observation.
+            if Self::unchanged_rating_notice_title_y(obs).is_some() {
+                self.rating_notice.get_or_insert_with(RatingNotice::default);
+            }
+            return self.rating_notice_pending().then_some(wait);
+        }
+        if let Some(title_y) = Self::unchanged_rating_notice_title_y(obs) {
+            let state = self.rating_notice.get_or_insert_with(RatingNotice::default);
+            state.destination_reads = 0;
+            if !state.confirmed
+                && !obs.probes.unlabelled_popup_button
+                && matches!(obs.popup_buttons.as_slice(), [ok]
+                    if ok.label == "ok" && ok.is_confirm
+                        && (0.35..=0.65).contains(&ok.center_x)
+                        && (0.025..=0.42).contains(&(ok.center_y - title_y))
+                        && ok.luma >= FOCUSED_BUTTON_LUMA
+                        && ok.accent >= FOCUSED_ACCENT_SHARE)
+            {
+                state.confirmed = true;
+                return Some(BotAction::Confirm.with_wait(ORDINARY_CONFIRM_WAIT_MS));
+            }
+            return Some(wait);
+        }
+
+        let state = self.rating_notice.as_mut()?;
+        // A single OCR miss or loading frame is not proof that the foreground
+        // disappeared. Look for the underlying page again (never queue B/A).
+        if Self::rating_notice_destination(obs) {
+            state.destination_reads += 1;
+            if state.destination_reads >= 2 {
+                self.rating_notice = None;
+                return None;
+            }
+        } else {
+            state.destination_reads = 0;
+        }
+        Some(wait)
+    }
+
+    fn unchanged_rating_notice_title_y(obs: &Observation) -> Option<f32> {
+        const TITLE: &str = "实力评分保持不变";
+        if !obs.contains_joined(TITLE) {
+            return None;
+        }
+        crate::perception::grouped_lines(&obs.words)
+            .iter()
+            .find_map(|line| {
+                // Match same-line OCR fragments, never concatenate unrelated
+                // words from different portions of the background page.
+                let central: Vec<_> = line.iter().copied().filter(|word| {
+                    let (x, y) = center(word);
+                    (0.25..=0.75).contains(&x) && (0.26..=0.68).contains(&y)
+                }).collect();
+                let text: String = central.iter().map(|word| core(&word.text)).collect();
+                if !text.contains(TITLE) {
+                    return None;
+                }
+                central.first().map(|word| center(word).1)
+            })
+    }
+
+    fn rating_notice_destination(obs: &Observation) -> bool {
+        use crate::scenarios::MenuScreen;
+        if !obs.popup_buttons.is_empty()
+            || obs.probes.unlabelled_popup_button
+            || obs.probes.dialog_panel_on_black
+            || Self::find_buttons(obs).iter().any(|b| b.label == "ok")
+        {
+            return false;
+        }
+        match crate::scenarios::classify_menu(obs) {
+            // 「前往比赛」 alone also appears on transitional pages.
+            MenuScreen::LeaguePage => [
+                "当前实力评分", "组别分布", "比赛历史", "比赛记录", "赛程表", "赛季纪录",
+            ].iter().any(|marker| obs.contains_joined(marker)),
+            MenuScreen::MainMenu | MenuScreen::MatchHub | MenuScreen::LeagueSquadPage
+            | MenuScreen::MatchStartPage | MenuScreen::TitleScreen => true,
+            _ => false,
+        }
+    }
+
+    /// Key-match and reconnect dialogs must prove both button roles and the
+    /// current highlight. A movement never queues a confirmation.
+    fn decide_verified_pair(
+        obs: &Observation, confirm: &str, cancel: &str, after_confirm_ms: u64,
+    ) -> BotAction {
+        let wait = BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
+        if obs.evidence_stale || obs.mostly_black || obs.probes.unlabelled_popup_button {
+            return wait;
+        }
+        let mut relevant = obs.popup_buttons.iter().filter(|b| b.label == confirm || b.label == cancel);
+        let (Some(a), Some(b), None) = (relevant.next(), relevant.next(), relevant.next()) else {
+            return wait;
+        };
+        let (target, other) = if a.label == confirm && b.label == cancel { (a, b) }
+            else if b.label == confirm && a.label == cancel { (b, a) }
+            else { return wait };
+        if target.luma < 0 || other.luma < 0 {
+            return wait;
+        }
+        let pair = [target.clone(), other.clone()];
+        let focused = Self::accent_focused_button(&pair).or_else(|| {
+            // For dark dialogs only. A white non-focused button can be
+            // brighter than a blue button on a light dialog.
+            (target.accent < OTHER_ACCENT_SHARE_MAX && other.accent < OTHER_ACCENT_SHARE_MAX
+                && target.luma.min(other.luma) < FOCUSED_BUTTON_LUMA)
+                .then(|| Self::focused_button(&pair)).flatten()
+        });
+        let Some(focused) = focused else { return wait };
+        if focused.label == confirm {
+            return BotAction::Confirm.with_wait(after_confirm_ms);
+        }
+        let dx = target.center_x - other.center_x;
+        let dy = target.center_y - other.center_y;
+        if dx.abs().max(dy.abs()) < 0.02_f32.max(target.h).max(other.h) {
+            return wait;
+        }
+        let direction = if dx.abs() > dy.abs() {
+            if dx > 0.0 { BotAction::DpadRight } else { BotAction::DpadLeft }
+        } else if dy > 0.0 { BotAction::DpadDown } else { BotAction::DpadUp };
+        direction.with_wait(250)
+    }
+
+    pub(crate) fn decide_key_match_dialog(obs: &Observation) -> BotAction {
+        // The one-button advance notice is a distinct, verified layout.
+        // Never treat the fixed-difficulty dialog as single-button when OCR
+        // drops its Cancel label.
+        if !obs.evidence_stale && !obs.mostly_black && !obs.probes.unlabelled_popup_button
+            && crate::match_brain::has_key_match_announcement_title(obs)
+            && matches!(obs.popup_buttons.as_slice(), [ok] if ok.label == "ok"
+                && ok.luma >= FOCUSED_BUTTON_LUMA && ok.accent >= FOCUSED_ACCENT_SHARE)
+        {
+            return BotAction::Confirm.with_wait(2500);
+        }
+        Self::decide_verified_pair(obs, "ok", "取消", 2500)
+    }
+
+    pub fn decide_reconnect(&mut self, obs: &Observation) -> BotAction {
+        // Geometry alone cannot authorize a retry or movement. The exact
+        // reconnect buttons must both be readable on the current frame.
+        if !Self::is_reconnect_dialog(obs) {
+            return BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
+        }
+        Self::decide_verified_pair(obs, "重试", "取消", 1200)
+    }
+
+    fn reset_multi(&mut self) {
+        self.multi_sig.clear();
+        self.multi_streak = 0;
+        self.multi_tried_up = false;
+        self.reposition_attempts = 0;
+    }
+}
+
+/// 弹窗标题整词：落在弹窗纵带/横带、长度 ≤ 12 字、命中
+/// 「重新连接 / 重新连线」，或同一行里同时有「重新」与「连接/连线」。
+/// 返回 `(词, 中心 y)`；候选多枚取字高最大的一枚。
+fn find_title_word(obs: &Observation) -> Option<(crate::Word, f32)> {
+    let mut best: Option<(crate::Word, f32, f32)> = None;
+    let merged = obs.merged_words();
+    for w in obs.words.iter().chain(merged.iter()) {
+        if !in_dialog_band(w) {
+            continue;
+        }
+        let t = core(&w.text);
+        if t.is_empty() || t.chars().count() > TITLE_MAX_CHARS {
+            continue;
+        }
+        let hit = t.contains("重新连接")
+            || t.contains("重新连线")
+            || (t.contains("重新") && (t.contains("连接") || t.contains("连线")));
+        if !hit {
+            continue;
+        }
+        let (_, cy) = center(w);
+        if best.as_ref().is_none_or(|b| w.h > b.2) {
+            best = Some((w.clone(), cy, w.h));
+        }
+    }
+    best.map(|(w, cy, _)| (w, cy))
+}
+
+/// 「重试」整词（词尾 OCR 数字残留忽略）：只认整词，长短语里的「重试」不算按钮。
+fn find_retry_word(obs: &Observation) -> Option<(crate::Word, f32)> {
+    find_dialog_word(obs, "重试")
+}
+
+fn find_dialog_word(obs: &Observation, want: &str) -> Option<(crate::Word, f32)> {
+    let mut best: Option<(crate::Word, f32, f32)> = None;
+    let merged = obs.merged_words();
+    for w in obs.words.iter().chain(merged.iter()) {
+        if !in_dialog_band(w) {
+            continue;
+        }
+        if core(&w.text) != want {
+            continue;
+        }
+        let (_, cy) = center(w);
+        if best.as_ref().is_none_or(|b| w.h > b.2) {
+            best = Some((w.clone(), cy, w.h));
+        }
+    }
+    best.map(|(w, cy, _)| (w, cy))
+}
+
+/// 弹窗带里是否读到了「别的弹窗」的字：动作词或标题语义。
+/// 命中即说明这一屏是场景层自己的弹窗，不是掉线弹窗。
+/// 掉线弹窗自己的词先被排除，不会自伤。
+fn looks_like_other_dialog(obs: &Observation) -> bool {
+    let merged = obs.merged_words();
+    for w in obs.words.iter().chain(merged.iter()) {
+        if !in_dialog_band(w) {
+            continue;
+        }
+        let t = core(&w.text);
+        if t.is_empty() || t.chars().count() > TITLE_MAX_CHARS {
+            continue;
+        }
+        if t.contains("重试")
+            || t.contains("重新连接")
+            || t.contains("重新连线")
+            || (t.contains("重新") && (t.contains("连接") || t.contains("连线")))
+        {
+            continue;
+        }
+        if FOREIGN_DIALOG_WORDS.iter().any(|k| t.contains(k)) {
+            return true;
+        }
+        if FOREIGN_DIALOG_TITLES.iter().any(|k| t.contains(k)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 掉线弹窗这一轮该做什么（C# `ReconnectVerdict`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconnectVerdict {
+    /// 没看到掉线弹窗（或画面满是别页文字，压根不是盖黑整屏的弹窗）。
+    None,
+    /// 只有版式证据、还没连成两轮：本轮不动手，等下一轮确认。
+    /// 无像素帧时到不了这一档（保留给像素接入后）。
+    Pending,
+    /// 证据够了，该按「重试」。
+    Act,
+}
+
+/// 掉线弹窗的连轮判定（引擎每轮观察一次）：文字证据一票通过；
+/// 只有版式证据时要连续 [`STRUCTURAL_CONFIRM_ROUNDS`] 轮都成立才动手。
+/// 无像素帧时版式路径不启用，`observe` 只认文字证据。
+#[derive(Debug, Default)]
+pub struct ReconnectWatch {
+    structural_hits: u32,
+}
+
+impl ReconnectWatch {
+    /// 新建。
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 看一轮。返回 `(裁决, 文字证据)`：`text_evidence` 为 true 说明本轮
+    /// 是靠画面文字认出来的，false 说明是靠版式兜底。
+    pub fn observe(&mut self, obs: &Observation) -> (ReconnectVerdict, bool) {
+        self.observe_with_probes(obs, &crate::probes::ScreenProbes::default())
+    }
+
+    /// 看一轮（带像素探针，G14）：文字证据一票通过；只有版式证据
+    /// （`dialog_panel_on_black` + 词数 ≤ 6 + 无别的弹窗字）时连续
+    /// [`STRUCTURAL_CONFIRM_ROUNDS`]（2）轮成立才动手。
+    pub fn observe_with_probes(
+        &mut self,
+        obs: &Observation,
+        probes: &crate::probes::ScreenProbes,
+    ) -> (ReconnectVerdict, bool) {
+        if PopupBrain::is_reconnect_dialog(obs) {
+            self.structural_hits = 0;
+            return (ReconnectVerdict::Act, true);
+        }
+        let structural = probes.has_pixels
+            && probes.dialog_panel_on_black
+            && obs.word_count() <= STRUCTURAL_MAX_OCR_WORDS
+            && !looks_like_other_dialog(obs);
+        if structural {
+            self.structural_hits += 1;
+            if self.structural_hits >= STRUCTURAL_CONFIRM_ROUNDS {
+                return (ReconnectVerdict::Act, false);
+            }
+            return (ReconnectVerdict::Pending, false);
+        }
+        self.structural_hits = 0;
+        (ReconnectVerdict::None, false)
+    }
+
+    /// 清零（重新开始挂机 / 换局时调用，别让上一局的版式证据串场）。
+    pub fn reset(&mut self) {
+        self.structural_hits = 0;
+    }
+
+    /// 当前连续版式命中轮数（日志与测试用；无像素帧时恒为 0）。
+    #[must_use]
+    pub const fn structural_hits(&self) -> u32 {
+        self.structural_hits
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn word(text: &str, x: f32, y: f32) -> crate::Word {
+        crate::Word {
+            text: text.to_string(),
+            x,
+            y,
+            w: 0.08,
+            h: 0.04,
+            score: 0.99,
+        }
+    }
+
+    #[test]
+    fn one_readable_label_uses_current_pixels_without_disabling_real_single_buttons() {
+        // Sanely bounded fixture test: run existing game pixels with one supplied
+        // OCR label, reproducing the specific lost-label situation deterministically.
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../tests/EfootballBot.Tests/TestData");
+        for (name, y, dual) in [
+            ("weekly/campaign_popup.png", 0.754, true),
+            ("cnmatch/cn_skip_popup.png", 0.757, true),
+            ("cnmatch/cn_reconnect_popup_20261120.png", 0.544, true),
+            ("intlboot/inbox_popup.png", 0.778, false),
+            ("intlboot/boot_abandoned_popup.png", 0.596, false),
+            ("weekly/weekly_event_home_popup.png", 0.596, false),
+        ] {
+            let (bgra, w, h) = v2_vision::load_image_bgra(&fixture.join(name)).expect(name);
+            let frame = v2_vision::Frame { w, h, stride: w * 4, bgra, dbg: String::new() };
+            let mut obs = Observation {
+                words: vec![word("OK", 0.46, y - 0.02)],
+                ..Default::default()
+            };
+            PopupBrain::observe_buttons(&mut obs, &frame);
+            assert_eq!(obs.popup_buttons.len(), 1, "{name}");
+            assert_eq!(obs.probes.unlabelled_popup_button, dual, "{name}");
+            let mut brain = PopupBrain::default();
+            let expected = if dual {
+                BotAction::Wait(MULTI_BUTTON_WAIT_MS)
+            } else {
+                BotAction::Confirm.with_wait(ORDINARY_CONFIRM_WAIT_MS)
+            };
+            assert_eq!(brain.decide(&obs), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn adjacent_horizontal_button_fill_blocks_unverified_a() {
+        let mut frame = v2_vision::Frame {
+            w: 1280, h: 720, stride: 1280 * 4,
+            bgra: vec![219; 1280 * 720 * 4],
+            dbg: String::new(),
+        };
+        // One bright confirm-looking fill and a separate unread button.
+        for (x0, x1, color) in [(332, 588, [228, 155, 14, 255]), (668, 924, [247, 247, 247, 255])] {
+            for y in 420..478 {
+                for x in x0..x1 {
+                    let offset = y * frame.stride as usize + x * 4;
+                    frame.bgra[offset..offset + 4].copy_from_slice(&color);
+                }
+            }
+        }
+        let mut obs = Observation {
+            words: vec![word("OK", 0.32, 0.604)],
+            ..Default::default()
+        };
+        PopupBrain::observe_buttons(&mut obs, &frame);
+        assert!(obs.probes.unlabelled_popup_button);
+        assert_eq!(PopupBrain::default().decide(&obs), BotAction::Wait(MULTI_BUTTON_WAIT_MS));
+    }
+
+    #[test]
+    fn traditional_chinese_dual_button_is_not_treated_as_single_confirm() {
+        let mut pb = PopupBrain::default();
+        let obs = Observation {
+            words: vec![
+                word("確定", 0.45, 0.50),
+                word("關閉", 0.45, 0.60),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(pb.decide(&obs), BotAction::Wait(MULTI_BUTTON_WAIT_MS));
+    }
+
+    #[test]
+    fn stuck_pixel_multi_button_dialog_escapes_with_back() {
+        let mut pb = PopupBrain::default();
+        let obs = Observation {
+            words: vec![word("确定", 0.45, 0.50), word("取消", 0.45, 0.60)],
+            popup_buttons: vec![
+                PopupButton {
+                    label: "确定".to_string(),
+                    is_confirm: true,
+                    center_x: 0.49,
+                    center_y: 0.52,
+                    w: 0.08,
+                    h: 0.04,
+                    luma: 100,
+                    accent: 0.0,
+                },
+                PopupButton {
+                    label: "取消".to_string(),
+                    is_confirm: false,
+                    center_x: 0.49,
+                    center_y: 0.62,
+                    w: 0.08,
+                    h: 0.04,
+                    luma: 100,
+                    accent: 0.0,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut saw_back = false;
+        for _ in 0..CONFIRM_ESCAPE_STREAK {
+            if pb.decide(&obs).is_back() {
+                saw_back = true;
+                break;
+            }
+        }
+        assert!(saw_back, "卡死的多按钮弹窗应触发 Back 逃生");
+    }
+}

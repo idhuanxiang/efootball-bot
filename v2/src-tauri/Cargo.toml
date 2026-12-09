@@ -1,0 +1,84 @@
+[package]
+name = "efootball-bot"
+version = "2.0.2"
+description = "eFootball Bot v2 — Tauri 2 shell (M0 skeleton)"
+authors = ["idhuanxiang"]
+edition = "2021"
+
+[features]
+# 便携单文件发布用：build.rs 将 src-tauri/resources/ 与 CHANGELOG.md 打包为
+# zip 内嵌进 exe，首次启动自动解出到 exe 目录（不可写时回退 %LOCALAPPDATA%）。
+# NSIS 安装包构建不开此 feature，避免与 bundle.resources 双份体积。
+embed-resources = []
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+sha2 = "0.11"
+
+[dependencies]
+# custom-protocol 必须显式开（f2829e2 白屏根因）：Tauri 2 的 release 要把前端
+# 资源内嵌进 `tauri://localhost`，没有这个 feature 时 WebView 拿不到 asset，
+# 直接 `cargo build --release` 出的 exe 就是白屏；`cargo tauri build` 会自动
+# 注入，但不能让“用哪种命令构建”决定 UI 能不能出来。
+# tray-icon：结束后最小化到托盘（H3/C 组托盘项），opt-in feature（默认不开）。
+tauri = { version = "2", features = ["custom-protocol", "tray-icon"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+# 模型包第二阶段：下载文件的 SHA-256 校验（ensure_model_pack）。
+# 已在 Cargo.lock 里（传递依赖），0.11.3，可离线解析。
+sha2 = "0.11"
+# M3: 宿主接线用。chrono 只为本地时区日期（每日统计的日期键与日志时间戳）；
+# v2-bot / v2-core 为引擎、场景注册表与配置/每日统计。
+chrono = "0.4"
+v2-bot = { path = "../crates/v2-bot" }
+v2-core = { path = "../crates/v2-core" }
+# Windows 真机循环用：v2-vision（Capturer/Vision）、v2-input（手柄共享内存）。
+v2-vision = { path = "../crates/v2-vision" }
+v2-input = { path = "../crates/v2-input" }
+# M4: 网络层（目标表 / 监控 / 测速 / P2P / 抓包解析）。
+v2-net = { path = "../crates/v2-net" }
+# 进程内 HTTP（ureq 3，阻塞式）：替代 curl 子进程（更新检查/通知推送/
+# 模型包下载），不再弹控制台窗口；ort 已依赖同一版本，零新增传递依赖。
+# default-features = false + native-tls 与 ort 的 feature 集一致（ort 用
+# native-tls），不新增任何 crate；Windows 上走系统 SChannel，证书验证
+# 与 curl 一致（默认开 rustls 会多拉 ring 等 crate 且改锁文件）。
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+# W3-C：预览帧/采样/诊断截图的 PNG 编码（frame_ring.rs）。
+png = "0.17"
+tauri-plugin-dialog = "2.9.0"
+# B5 系统通知（C5）：Tauri notification 插件（Windows 走系统通知中心，
+# Linux 走 D-Bus notify；无通知后端时 show() 返回 Err，诚实降级只记日志）。
+# 只用 Rust 侧 NotificationExt，不走 JS API，不需要 capabilities 声明。
+tauri-plugin-notification = "2"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+window-vibrancy = "0.5"
+# C 组：窗口操作命令（rescue_game_window / fix_fullscreen）用的 Win32 API。
+# W3-C 追加：ToolHelp（进程快照/杀进程树）、Security + Threading（提权检测）、
+# Dxgi（HDR/独显检测）、Media_Audio + Com（游戏静音）。
+# R1-② 追加：Win32_Graphics_Gdi（ClientToScreen，覆盖层按游戏客户区定位）。
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Networking_WinSock",
+  "Win32_UI_WindowsAndMessaging",
+  # 提权重启（relaunch_elevated）：ShellExecuteExW 的 runas verb。
+  "Win32_UI_Shell",
+  "Win32_Graphics_Gdi",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_Security",
+  "Win32_System_Threading",
+  "Win32_System_SystemInformation",
+  "Wdk_System_SystemServices",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  # 实时画面：DWM 缩略图零拷贝（对齐 C# DwmLivePreview）。
+  "Win32_Graphics_Dwm",
+  "Win32_Media_Audio",
+  "Win32_System_Com",
+  "Win32_System_Registry",
+  # G-虚拟显示器：SetupDi 找 usbmmidd 适配器实例 ID（停用虚拟显示器用）。
+  "Win32_Devices_DeviceAndDriverInstallation",
+] }

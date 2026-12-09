@@ -20,13 +20,22 @@ mod shm;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc as StdArc;
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use proto::Msg;
 use shm::FrameRing;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// 毒化容忍的锁（P1-8）：任一推理/捕获路径在持锁期间 panic 都会毒化
+/// 对应的 Mutex；旧写法 `lock().unwrap()` 会在下一次加锁时 panic，主
+/// 线程死亡、宿主全部视觉失效。毒化只说明“上次持锁者 panic 了”，锁内
+/// 数据本身仍可用：取回内部值继续服务，调用方按正常错误路径处理。
+#[must_use]
+fn lock_recover<'a, T>(m: &'a Mutex<T>) -> MutexGuard<'a, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 const PROTO_VERSION: u32 = 1;
 
 struct Args {
@@ -166,6 +175,11 @@ fn main() {
 }
 
 fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+    // P1-8：panic 钩子只记日志（默认钩子也打印，但这里要一个带 sidecar
+    // 前缀的确定性落盘行，方便宿主日志里定位是哪条请求炸了）。
+    std::panic::set_hook(Box::new(|info| {
+        eprintln!("[vision-svc] panic: {info}");
+    }));
     if args.list_outputs {
         for line in capture::list_outputs()? {
             println!("{line}");
@@ -420,16 +434,16 @@ fn resolve_snapshot(
     up_seq: Option<u64>,
 ) -> Option<(Vec<u8>, u32, u32, u32)> {
     let from_ring: Option<(Vec<u8>, u32, u32, u32)> = if from_capture {
-        let mut g = shared.ring.lock().unwrap();
+        let mut g = lock_recover(&shared.ring);
         g.as_mut().and_then(|r| r.read_latest())
     } else {
         None
     };
-    let up_name = shared.up.lock().unwrap().clone();
+    let up_name = lock_recover(&shared.up).clone();
     let uploaded: Option<(Vec<u8>, u32, u32, u32)> = if from_capture || up_name.is_empty() {
         None
     } else {
-        let mut guard = shared.up_reader.lock().unwrap();
+        let mut guard = lock_recover(&shared.up_reader);
         if guard.is_none() {
             if let Ok(r) = shm::FrameRingReader::open(&up_name) {
                 *guard = Some(r);
@@ -441,11 +455,7 @@ fn resolve_snapshot(
         uploaded
     } else {
         from_ring.or(uploaded).or_else(|| {
-            shared
-                .last
-                .lock()
-                .unwrap()
-                .clone()
+            lock_recover(&shared.last).clone()
                 .map(|s| (s.bgra.clone(), s.w, s.h, s.stride))
         })
     }
@@ -490,7 +500,7 @@ fn model_info(dir: &str) -> Result<(), Box<dyn std::error::Error>> {
     // 打印 det/rec 的输入输出名与形状，确认输出布局（[1,C,T] 还是 [1,T,C]）
     ensure_ort_dylib();
     {
-        let env = infer::env();
+        let env = infer::env()?;
         for (tag, path) in [("det", &infer::ModelPaths::from_dir(dir).det), ("rec", &infer::ModelPaths::from_dir(dir).rec)] {
             match ort::session::Session::builder(env)?.commit_from_file(path) {
                 Ok(s) => {
@@ -653,7 +663,7 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
 
         let mut shutdown = false;
         let mut next = conn.poll_line()?;
-        while let Some(line) = next {
+        while let Some(line) = next.take() {
             if args.verbose {
                 eprintln!("recv: {line}");
             }
@@ -669,6 +679,12 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
 
             let cmd = msg.cmd.clone().unwrap_or_default();
             let id = msg.id;
+            // P1-8：单条请求包一层 catch_unwind——推理/捕获路径 panic 时
+            // 只丢这一条请求（回一条 err），sidecar 继续服务；不包则 panic
+            // 沿主线程上抛、进程直接死亡。返回 true = 臂里已 poll 到下一条，
+            // 跳过底部的推进；false = 正常推进。
+            let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || -> Result<bool, Box<dyn std::error::Error>> {
             match cmd.as_str() {
                 "ping" => {
                     let mut pong = Msg::ev("pong");
@@ -681,17 +697,17 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
                         .clone()
                         .unwrap_or_else(|| format!("Local\\EfootballVision-v1-{name}"));
                     if let Some(hwnd) = msg.hwnd {
-                        *shared.hwnd.lock().unwrap() = hwnd as isize;
+                        *lock_recover(&shared.hwnd) = hwnd as isize;
                     }
                     if let Some(b) = msg.backend.clone() {
-                        *shared.backend.lock().unwrap() = b;
+                        *lock_recover(&shared.backend) = b;
                     }
                     if let Some(dir) = msg.models.clone() {
-                        *shared.models_dir.lock().unwrap() = dir;
+                        *lock_recover(&shared.models_dir) = dir;
                     }
                     if let Some(up) = msg.up.clone() {
-                        *shared.up.lock().unwrap() = up;
-                        *shared.up_reader.lock().unwrap() = None;
+                        *lock_recover(&shared.up) = up;
+                        *lock_recover(&shared.up_reader) = None;
                     }
                     let slots = msg.slots.unwrap_or(2).max(2);
                     // 槽位按「请求尺寸 ∪ 桌面最大输出」开：DXGI 抓的是整屏，
@@ -705,7 +721,7 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     match FrameRing::create(&shm_name, slot_bytes, slots) {
                         Ok(ring) => {
-                            *shared.ring.lock().unwrap() = Some(ring);
+                            *lock_recover(&shared.ring) = Some(ring);
                             let mut ack = Msg::ack(id, None);
                             ack.version = Some(VERSION.to_string());
                             ack.proto = Some(PROTO_VERSION);
@@ -722,15 +738,15 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 "start" => {
                     if let Some(hwnd) = msg.hwnd {
-                        *shared.hwnd.lock().unwrap() = hwnd as isize;
+                        *lock_recover(&shared.hwnd) = hwnd as isize;
                     }
                     if let Some(b) = msg.backend.clone() {
-                        *shared.backend.lock().unwrap() = b;
+                        *lock_recover(&shared.backend) = b;
                     }
                     if let Some(fps) = msg.fps {
                         shared.fps.store(fps.clamp(1, 120), Ordering::Relaxed);
                     }
-                    if shared.ring.lock().unwrap().is_none() {
+                    if lock_recover(&shared.ring).is_none() {
                         conn.send(&Msg::err(id, "未 init：帧环不存在").to_line())?;
                     } else {
                         if let Some(stop) = cap_stop.take() {
@@ -758,9 +774,9 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
                     let hwnd = msg
                         .hwnd
                         .map(|v| v as isize)
-                        .unwrap_or(*shared.hwnd.lock().unwrap());
+                        .unwrap_or(*lock_recover(&shared.hwnd));
                     let t = Instant::now();
-                    let backend = msg.backend.clone().unwrap_or_else(|| shared.backend.lock().unwrap().clone());
+                    let backend = msg.backend.clone().unwrap_or_else(|| lock_recover(&shared.backend).clone());
                     match capture::Capturer::new(&backend, hwnd) {
                         Ok(mut cap) => {
                             let mut got = None;
@@ -796,7 +812,7 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
                             match got {
                                 Some(f) => {
                                     let (seq, slot) = {
-                                        let mut g = shared.ring.lock().unwrap();
+                                        let mut g = lock_recover(&shared.ring);
                                         match g.as_mut() {
                                             Some(ring) => {
                                                 let s = ring.publish(f.w, f.h, f.stride, &f.bgra);
@@ -833,7 +849,7 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
                     let h = msg.h.unwrap_or(360);
                     let photo = make_pattern(w, h, 1);
                     let (seq, slot) = {
-                        let mut g = shared.ring.lock().unwrap();
+                        let mut g = lock_recover(&shared.ring);
                         match g.as_mut() {
                             Some(ring) => {
                                 let s = ring.publish(w, h, w * 4, &photo);
@@ -855,12 +871,12 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 "ocr" => {
                     let t = Instant::now();
-                    let dir = shared.models_dir.lock().unwrap().clone();
+                    let dir = lock_recover(&shared.models_dir).clone();
                     if dir.is_empty() {
                         conn.send(&Msg::err(id, "未提供 models 目录（init.models）").to_line())?;
                     } else {
                         {
-                            let mut eng = shared.ocr.lock().unwrap();
+                            let mut eng = lock_recover(&shared.ocr);
                             if eng.is_none() {
                                 let paths = infer::ModelPaths::from_dir(&dir);
                                 match infer::OcrEngine::new(&paths, 960, ocr_threads(), infer::Ep::from_name(&args.ep)) {
@@ -868,7 +884,7 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
                                     Err(e) => {
                                         conn.send(&Msg::err(id, format!("模型加载失败: {e}")).to_line())?;
                                         next = conn.poll_line()?;
-                                        continue;
+                                        return Ok(true);
                                     }
                                 }
                             }
@@ -889,8 +905,12 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
                             }
                             Some(s) => {
                                 let img = preproc::Bgra { data: &s.0, w: s.1, h: s.2, stride: s.3 };
-                                let mut eng = shared.ocr.lock().unwrap();
-                                let engine = eng.as_mut().unwrap();
+                                let mut eng = lock_recover(&shared.ocr);
+                                let Some(engine) = eng.as_mut() else {
+                                    conn.send(&Msg::err(id, "OCR 引擎未初始化（先 start）").to_line())?;
+                                    next = conn.poll_line()?;
+                                    return Ok(true);
+                                };
                                 let res = engine.recognize(&img);
                                 let (det_ms, rec_ms) = (engine.last_det_ms, engine.last_rec_ms);
                                 let (prep_ms, infer_ms, post_ms) =
@@ -931,7 +951,7 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 "detect" => {
                     let t = Instant::now();
-                    let dir = shared.models_dir.lock().unwrap().clone();
+                    let dir = lock_recover(&shared.models_dir).clone();
                     let from_capture = msg.src.as_deref() == Some("capture");
                     let snap = resolve_snapshot(&shared, from_capture, msg.up_seq);
                     match (snap, dir.is_empty()) {
@@ -948,7 +968,7 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
                         }
                         (Some(s), false) => {
                             {
-                                let mut y = shared.yolo.lock().unwrap();
+                                let mut y = lock_recover(&shared.yolo);
                                 if y.is_none() {
                                     let paths = infer::ModelPaths::from_dir(&dir);
                                     let model = match paths.yolo.clone() {
@@ -956,7 +976,7 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
                                         None => {
                                             conn.send(&Msg::err(id, "models/yolo/yolo26n.onnx 不存在").to_line())?;
                                             next = conn.poll_line()?;
-                                            continue;
+                                            return Ok(true);
                                         }
                                     };
                                     match infer::YoloEngine::new(&model, paths.classes.as_deref(), yolo_threads(), infer::Ep::from_name(&args.ep)) {
@@ -964,14 +984,18 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
                                         Err(e) => {
                                             conn.send(&Msg::err(id, format!("YOLO 加载失败: {e}")).to_line())?;
                                             next = conn.poll_line()?;
-                                            continue;
+                                            return Ok(true);
                                         }
                                     }
                                 }
                             }
                             let img = preproc::Bgra { data: &s.0, w: s.1, h: s.2, stride: s.3 };
-                            let mut y = shared.yolo.lock().unwrap();
-                            let engine = y.as_mut().unwrap();
+                            let mut y = lock_recover(&shared.yolo);
+                            let Some(engine) = y.as_mut() else {
+                                conn.send(&Msg::err(id, "YOLO 引擎未初始化（先 start）").to_line())?;
+                                next = conn.poll_line()?;
+                                return Ok(true);
+                            };
                             let res = engine.detect(&img, 0.25, 0.45);
                             let ms = engine.last_ms;
                             let (prep_ms, infer_ms, post_ms) =
@@ -1016,7 +1040,7 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
                     // 合并后主进程不必再为「静帧判定」和「检测」各扫/传一次帧；
                     // 帧仍走 src=capture 零拷贝或上传帧环，协议与 ocr/detect 完全一致。
                     let t = Instant::now();
-                    let dir = shared.models_dir.lock().unwrap().clone();
+                    let dir = lock_recover(&shared.models_dir).clone();
                     let want_ocr = msg.ocr.unwrap_or(false);
                     let want_detect = msg.detect.unwrap_or(false);
                     let from_capture = msg.src.as_deref() == Some("capture");
@@ -1062,7 +1086,7 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
                                     fatal = true;
                                 } else {
                                     {
-                                        let mut y = shared.yolo.lock().unwrap();
+                                        let mut y = lock_recover(&shared.yolo);
                                         if y.is_none() {
                                             let paths = infer::ModelPaths::from_dir(&dir);
                                             match paths.yolo.clone() {
@@ -1098,8 +1122,12 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
                                         }
                                     }
                                     if !fatal {
-                                        let mut y = shared.yolo.lock().unwrap();
-                                        let engine = y.as_mut().unwrap();
+                                        let mut y = lock_recover(&shared.yolo);
+                                        let Some(engine) = y.as_mut() else {
+                                            conn.send(&Msg::err(id, "YOLO 引擎未初始化（先 start）").to_line())?;
+                                            next = conn.poll_line()?;
+                                            return Ok(true);
+                                        };
                                         match engine.detect(&img, 0.25, 0.45) {
                                             Ok(dets) => {
                                                 prep_ms = engine.last_prep_ms;
@@ -1143,7 +1171,7 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
                                     fatal = true;
                                 } else {
                                     {
-                                        let mut eng = shared.ocr.lock().unwrap();
+                                        let mut eng = lock_recover(&shared.ocr);
                                         if eng.is_none() {
                                             let paths = infer::ModelPaths::from_dir(&dir);
                                             match infer::OcrEngine::new(
@@ -1167,8 +1195,12 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
                                         }
                                     }
                                     if !fatal {
-                                        let mut eng = shared.ocr.lock().unwrap();
-                                        let engine = eng.as_mut().unwrap();
+                                        let mut eng = lock_recover(&shared.ocr);
+                                        let Some(engine) = eng.as_mut() else {
+                                            conn.send(&Msg::err(id, "OCR 引擎未初始化（先 start）").to_line())?;
+                                            next = conn.poll_line()?;
+                                            return Ok(true);
+                                        };
                                         match engine.recognize(&img) {
                                             Ok(ws) => {
                                                 prep_ms += engine.last_prep_ms;
@@ -1241,11 +1273,29 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
                     )?;
                 }
             }
+            Ok(false)
+            }
+            ));
+            match handled {
+                Ok(Ok(skip_advance)) => {
+                    if !skip_advance {
+                        next = conn.poll_line()?;
+                    }
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    // 请求处理 panic：回一条 err，继续服务（锁已由
+                    // `lock_recover` 容忍毒化，不会连锁死亡）。
+                    let _ = conn.send(
+                        &Msg::err(id, "请求处理 panic，已跳过（sidecar 继续服务）").to_line(),
+                    );
+                    next = conn.poll_line()?;
+                }
+            }
 
             if shutdown {
                 break;
             }
-            next = conn.poll_line()?;
         }
         if shutdown {
             return Ok(());
@@ -1282,8 +1332,8 @@ fn spawn_capture_thread(
     verbose: bool,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let hwnd = *shared.hwnd.lock().unwrap();
-        let requested = shared.backend.lock().unwrap().clone();
+        let hwnd = *lock_recover(&shared.hwnd);
+        let requested = lock_recover(&shared.backend).clone();
 
         let mut cap = match capture::Capturer::new(&requested, hwnd) {
             Ok(c) => c,
@@ -1333,7 +1383,7 @@ fn spawn_capture_thread(
             match cap.next_frame(timeout) {
                 Ok(Some(f)) => {
                     let (seq, slot) = {
-                        let mut g = shared.ring.lock().unwrap();
+                        let mut g = lock_recover(&shared.ring);
                         match g.as_mut() {
                             Some(ring) => {
                                 let s = ring.publish(f.w, f.h, f.stride, &f.bgra);
@@ -1343,8 +1393,8 @@ fn spawn_capture_thread(
                             None => (0, 0),
                         }
                     };
-                    if shared.want_frames.load(Ordering::Relaxed) && shared.ring.lock().unwrap().is_none() {
-                        *shared.last.lock().unwrap() = Some(StdArc::new(Snap {
+                    if shared.want_frames.load(Ordering::Relaxed) && lock_recover(&shared.ring).is_none() {
+                        *lock_recover(&shared.last) = Some(StdArc::new(Snap {
                             bgra: f.bgra.clone(),
                             w: f.w,
                             h: f.h,
@@ -1370,8 +1420,8 @@ fn spawn_capture_thread(
                 Err(e) => {
                     let _ = ev_tx.send(Msg::log("Warn", format!("捕获异常，重建: {e}")));
                     std::thread::sleep(Duration::from_millis(250));
-                    let hwnd2 = *shared.hwnd.lock().unwrap();
-                    let req = shared.backend.lock().unwrap().clone();
+                    let hwnd2 = *lock_recover(&shared.hwnd);
+                    let req = lock_recover(&shared.backend).clone();
                     match capture::Capturer::new(&req, hwnd2) {
                         Ok(c) => cap = c,
                         Err(e2) => {
