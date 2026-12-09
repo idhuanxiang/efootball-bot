@@ -622,8 +622,7 @@ fn status_snapshot(state: &Arc<Mutex<HostState>>) -> BotStatus {
         paused: st.paused,
         pause_pending: st.pending_pause,
         scenario_pending: st.pending_scenario.clone(),
-        stop_pending: st.stopping || (!st.running && st.stop.load(Ordering::Acquire)
-            && st.worker.as_ref().is_some_and(|worker| !worker.is_finished())),
+        stop_pending: st.stop_pending(),
         session_phase: st.session_phase(),
         session_generation: st.session_generation,
         hotkey_active: st.hotkey_active.clone(),
@@ -1395,7 +1394,7 @@ impl HostState {
     fn session_phase(&self) -> &'static str {
         if self.updating {
             "updating"
-        } else if self.stopping || (self.stop.load(Ordering::Acquire) && self.worker_live()) {
+        } else if self.stop_pending() {
             "stopping"
         } else if self.starting {
             "starting"
@@ -1417,6 +1416,10 @@ impl HostState {
 
     fn worker_live(&self) -> bool {
         self.worker.as_ref().is_some_and(|worker| !worker.is_finished())
+    }
+
+    fn stop_pending(&self) -> bool {
+        self.stopping || (self.stop.load(Ordering::Acquire) && self.worker_live())
     }
 
     fn confirm_scenario_switch(&mut self, next: &str, from: Option<&str>) {
@@ -1753,6 +1756,7 @@ impl BotHost {
 
     /// 带结构化字段的日志（B2 事件流：进环 + 发 `bot-event` + 写文件日志，
     /// 文件写盘由 `push_log_full` 内部完成）。
+    #[cfg(test)]
     fn log_full(
         &self,
         level: &str,
