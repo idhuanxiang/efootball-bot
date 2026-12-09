@@ -1,0 +1,25 @@
+name: C legacy upgrade UI validation
+
+on:
+  push:
+    branches: [c-legacy]
+    paths: ['.github/workflows/c-legacy-upgrade-validation.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: ${{ github.repository == 'idhuanxiang/efootball-bot' && github.event.before == '9b7f5b484ca1ae66f5f4f97fd5d0b6fbd7d8d70c' }}
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '9b7f5b484ca1ae66f5f4f97fd5d0b6fbd7d8d70c'
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Test the C legacy WPF project
+        run: dotnet test tests/EfootballBot.Tests/EfootballBot.Tests.csproj -c Release --nologo
