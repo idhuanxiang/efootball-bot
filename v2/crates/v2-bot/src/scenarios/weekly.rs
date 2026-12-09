@@ -42,6 +42,9 @@ use crate::scenarios::{
 };
 use crate::{BotAction, Observation, Scenario};
 
+/// Normal completion, not a recovery failure or an operator interruption.
+pub const WEEKLY_COMPLETED_STOP_REASON: &str = "周活动已全部刷完，自动停止挂机";
+
 /// 周活动菜单侧界面（C# `WkScreen`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WkScreen {
@@ -857,7 +860,7 @@ impl WeeklyScenario {
         self.logs
             .push("[周活动] 可见活动槽位已全部刷完（完成或跳过），自动停止挂机".to_string());
         self.stop_requested = true;
-        self.stop_reason = Some("周活动已全部刷完，自动停止挂机".to_string());
+        self.stop_reason = Some(WEEKLY_COMPLETED_STOP_REASON.to_string());
         BotAction::Nothing
     }
 

@@ -474,7 +474,7 @@ fn run_steps(host: &BotHost, run: &Arc<Collector>, events: &mut Vec<String>) -> 
         );
         if result == "not_verified"
             && step.id == "intlweekly"
-            && status.stop_reason.as_deref() == Some("周活动已全部刷完，自动停止挂机")
+            && status.stop_reason.as_deref() == Some(v2_bot::scenarios::weekly::WEEKLY_COMPLETED_STOP_REASON)
         {
             result = "partial";
             detail = "周活动入口已运行；未发现可继续的活动，本项没有完成一场。".into();

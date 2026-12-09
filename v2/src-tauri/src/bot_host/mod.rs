@@ -1485,12 +1485,16 @@ impl HostState {
 
     /// 记一次错误：更新 `last_error`；只有错误文本变化时才进环形缓冲，
     /// 同一条错误不每 200ms 刷屏。
-    /// 记一次停机原因：写进运行日志（`warn` 级，用户翻得到），并留给
-    /// `bot_status` 的「停止原因」用。同一条原因只记一次。
+    /// 停机原因留在运行日志和状态；正常完成是提醒，不进入「最近异常」。
     fn note_stop_reason(&mut self, message: String) {
         if self.stop_reason.as_deref() != Some(message.as_str()) {
             self.stop_reason = Some(message.clone());
-            self.push_log("warn", format!("停止挂机：{message}"));
+            let level = if message == v2_bot::scenarios::weekly::WEEKLY_COMPLETED_STOP_REASON {
+                "info"
+            } else {
+                "warn"
+            };
+            self.push_log(level, format!("停止挂机：{message}"));
         }
     }
 
@@ -4390,6 +4394,25 @@ mod tests {
         assert_eq!(json["action"], "start");
         assert_eq!(json["session_id"], "intl");
         assert_eq!(json["message"], "启动场景 intl");
+    }
+
+    #[test]
+    fn completed_weekly_stops_are_visible_without_becoming_an_issue() {
+        let state = Arc::new(Mutex::new(HostState::default()));
+        let completed = v2_bot::scenarios::weekly::WEEKLY_COMPLETED_STOP_REASON;
+        lock(&state).note_stop_reason(completed.into());
+        assert_eq!(status_snapshot(&state).stop_reason.as_deref(), Some(completed));
+        assert!(status_snapshot(&state).recent_issue.is_none());
+        assert!(logs_inner(&state, 8).iter().any(|entry|
+            entry.level == "info" && entry.message.contains(completed)));
+
+        let gap = "游戏进程已退出，自动停止挂机";
+        lock(&state).note_stop_reason(gap.into());
+        lock(&state).note_stop_reason(completed.into());
+        let status = status_snapshot(&state);
+        let issue = status.recent_issue.expect("a real failure stays visible");
+        assert_eq!(issue.level, "warn");
+        assert!(issue.message.contains(gap));
     }
 
     #[test]
