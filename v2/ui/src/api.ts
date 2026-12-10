@@ -1163,6 +1163,7 @@ export interface SteamQueueView {
   total_tasks: number;
 }
 export const steamQueueAccounts = () => call<SteamAccountCard[]>("steam_queue_accounts");
+export const steamQueueAvatar = (id: string) => call<string | null>("steam_queue_avatar", { id });
 export const steamQueueStatus = () => call<SteamQueueView>("steam_queue_status");
 export const steamQueueSave = (enabled?: boolean, accounts?: string[], tasks?: string[], manualOrder?: boolean,
   expected?: { ids: string[]; manual: boolean }) => {

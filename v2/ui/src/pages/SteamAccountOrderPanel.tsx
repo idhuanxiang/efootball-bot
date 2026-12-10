@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import SteamAccountAvatar from "../components/SteamAccountAvatar";
 import { friendlyInvokeError, getSteamQueueConfig, steamQueueAccounts, steamQueueSave, type SteamAccountCard } from "../api";
 import { Card, Muted, SectionTitle, Toggle } from "../components/ui";
 import { effectiveAccountOrder, moveQueuedAccount } from "../steamQueuePlan";
@@ -131,8 +132,7 @@ export default function SteamAccountOrderPanel({ running }: { running: boolean }
                   }}
                   onDragEnd={() => { draggedAccount.current = null; setHoverAccount(null); }}>
                   <div className="flex min-w-0 flex-1 items-center gap-2">
-                    <span aria-hidden className="grid size-9 shrink-0 place-items-center rounded-xl font-semibold"
-                      style={{ color: "var(--accent)", background: "var(--surface-elevated)" }}>{Array.from(account.display_name)[0] ?? "S"}</span>
+                    <SteamAccountAvatar id={account.id} name={account.display_name} />
                     <span className="min-w-0 flex-1">
                       <span className="block truncate font-medium" title={account.display_name}>{account.display_name}</span>
                       <span className="block truncate text-xs" style={{ color: "var(--text-secondary)" }}>

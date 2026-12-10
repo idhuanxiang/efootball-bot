@@ -397,6 +397,7 @@ fn main() {
             bot_host::list_modules,
             bot_host::bot_start,
             bot_host::rotation::steam_queue_accounts,
+            bot_host::rotation::steam_queue_avatar,
             bot_host::rotation::steam_queue_save,
             bot_host::rotation::steam_queue_status,
             bot_host::rotation::steam_queue_stop,

@@ -49,6 +49,22 @@ pub(crate) async fn steam_queue_accounts() -> Result<Vec<AccountCard>, String> {
 }
 
 #[tauri::command]
+pub(crate) async fn steam_queue_avatar(id: String) -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    return tauri::async_runtime::spawn_blocking(move || {
+        crate::steam_rotation::cached_avatar(&id)
+            .map(|png| format!("data:image/png;base64,{}", super::base64_encode(&png)))
+    })
+    .await
+    .map_err(|e| format!("读取 Steam 头像失败：{e}"));
+    #[cfg(not(windows))]
+    {
+        let _ = id;
+        Ok(None)
+    }
+}
+
+#[tauri::command]
 pub(crate) fn steam_queue_status(host: State<'_, BotHost>) -> QueueView {
     lock(&host.state).rotation_view.clone()
 }

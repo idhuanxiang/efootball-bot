@@ -345,6 +345,25 @@ fn close_game(stop: &AtomicBool) -> Result<(), String> {
     Ok(())
 }
 
+/// Do not look up public profiles or send Steam IDs to external services.
+pub fn cached_avatar(id: &str) -> Option<Vec<u8>> {
+    if id.len() != 17 || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let numeric = super::account_id(id.parse().ok()?)?;
+    let exe = steam_exe().ok()?;
+    let config = exe.parent()?.join("config");
+    let users = read_users(&config.join("loginusers.vdf")).ok()?;
+    if !parse_users(&users)
+        .ok()?
+        .iter()
+        .any(|user| user.id == numeric)
+    {
+        return None;
+    }
+    super::read_cached_avatar_png(&config.join("avatarcache"), id)
+}
+
 pub fn list_saved() -> Result<Vec<(String, String, bool, bool)>, String> {
     let exe = steam_exe()?;
     let path = exe
@@ -365,7 +384,16 @@ pub fn list_saved() -> Result<Vec<(String, String, bool, bool)>, String> {
                 .take(60)
                 .collect();
             let display = if display.trim().is_empty() {
-                format!("Steam 账号 · {}", &id[id.len() - 4..])
+                user.login
+                    .map(|login| {
+                        login
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .take(60)
+                            .collect::<String>()
+                    })
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| format!("Steam 账号 · {}", &id[id.len() - 4..]))
             } else {
                 display
             };

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import SteamAccountAvatar from "../components/SteamAccountAvatar";
 import {
   friendlyInvokeError, getConfig, steamQueueAccounts, steamQueueSave,
   steamQueueStatus, steamQueueStop, type AppConfig, type SteamAccountCard, type SteamQueueView,
@@ -186,8 +187,7 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
                   <input className="z-10 size-4 shrink-0 accent-[var(--accent)]" type="checkbox"
                     disabled={locked || !account.remembered}
                     checked={checked} onChange={(e) => toggleAccount(account.id, e.target.checked)} aria-label={`选择 ${account.display_name}`} />
-                  <span aria-hidden className="grid size-9 shrink-0 place-items-center rounded-xl font-semibold"
-                    style={{ color: "var(--accent)", background: "var(--surface-elevated)" }}>{Array.from(account.display_name)[0] ?? "S"}</span>
+                  <SteamAccountAvatar id={account.id} name={account.display_name} />
                   <span className="min-w-0 flex-1">
                     <span className="block truncate font-medium" title={account.display_name}>{account.display_name}</span>
                     <span className="block truncate text-xs" style={{ color: "var(--text-secondary)" }}>

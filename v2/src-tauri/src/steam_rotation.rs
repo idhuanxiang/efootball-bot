@@ -260,11 +260,42 @@ pub enum SwitchOutcome {
     LoginNotConfirmed,
 }
 
+#[cfg(any(windows, test))]
+fn read_cached_avatar_png(dir: &std::path::Path, id: &str) -> Option<Vec<u8>> {
+    use std::{fs, io::Read};
+    const MAX_BYTES: u64 = 512 * 1024;
+    if id.len() != 17
+        || !id.bytes().all(|b| b.is_ascii_digit())
+        || account_id(id.parse().ok()?).is_none()
+    {
+        return None;
+    }
+    let root = fs::canonicalize(dir).ok()?;
+    let path = fs::canonicalize(root.join(format!("{id}.png"))).ok()?;
+    if path.parent()? != root || !fs::metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_BYTES || bytes.get(..16)? != b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(bytes.get(16..20)?.try_into().ok()?);
+    let height = u32::from_be_bytes(bytes.get(20..24)?.try_into().ok()?);
+    ((1..=1024).contains(&width) && (1..=1024).contains(&height)).then_some(bytes)
+}
+
 #[cfg(windows)]
 #[path = "steam_rotation/platform.rs"]
 mod platform;
 #[cfg(windows)]
-pub use platform::{active_user, list_saved, prepare_game, remembered_ids, switch_and_launch};
+pub use platform::{
+    active_user, cached_avatar, list_saved, prepare_game, remembered_ids, switch_and_launch,
+};
 
 #[cfg(test)]
 mod tests {
@@ -323,6 +354,29 @@ mod tests {
         assert_eq!(ids, original);
         prioritize_current(&mut ids, false, 1);
         assert_eq!(ids, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn avatar_cache_only_accepts_bounded_png_for_an_exact_steam_id() {
+        let root = std::env::temp_dir().join(format!("efb-avatar-test-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let id = "76561197960265729";
+        let file = root.join(format!("{id}.png"));
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x40\0\0\0\x40";
+        std::fs::write(&file, png).unwrap();
+        assert_eq!(
+            read_cached_avatar_png(&root, id).as_deref(),
+            Some(png.as_slice())
+        );
+        assert!(read_cached_avatar_png(&root, "../76561197960265729").is_none());
+        assert!(read_cached_avatar_png(&root, "76561197960265730").is_none());
+        let mut oversized = png.to_vec();
+        oversized[16..20].copy_from_slice(&4096_u32.to_be_bytes());
+        std::fs::write(&file, oversized).unwrap();
+        assert!(read_cached_avatar_png(&root, id).is_none());
+        std::fs::write(file, b"<svg />").unwrap();
+        assert!(read_cached_avatar_png(&root, id).is_none());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
