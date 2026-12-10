@@ -148,19 +148,6 @@ fn compact_score_regions(frame: &Frame) -> Option<[Region; 2]> {
     })
 }
 
-// Only invoked when rereading an already identified match clock region.
-fn clock_with_letter_zero(text: &str) -> Option<String> {
-    match text.trim().as_bytes() {
-        [b'O', b':', a @ b'0'..=b'5', b @ b'0'..=b'9'] =>
-            Some(format!("0:{}{}", char::from(*a), char::from(*b))),
-        _ => None,
-    }
-}
-
-fn is_clock_candidate(text: &str) -> bool {
-    is_clock_standalone(text) || clock_with_letter_zero(text).is_some()
-}
-
 fn recover_in_region(
     frame: &Frame,
     region: Region,
@@ -177,7 +164,7 @@ fn recover_in_region(
     };
     let merged = merge_line_words(&words);
     let mut recovered = Vec::with_capacity(2);
-    let mut add_unique = |predicate: fn(&str) -> bool, fix_clock: bool| {
+    let mut add_unique = |predicate: fn(&str) -> bool| {
         // Prefer intact tokens: grouping can join a short clock above a large score.
         let mut raw = words.iter().filter(|w| predicate(&w.text));
         let word = if let Some(word) = raw.next() {
@@ -203,11 +190,6 @@ fn recover_in_region(
             return;
         }
         let mut mapped = word.clone();
-        if fix_clock {
-            if let Some(corrected) = clock_with_letter_zero(&mapped.text) {
-                mapped.text = corrected;
-            }
-        }
         mapped.x = (x as f32 + word.x * crop.w as f32) / frame.w as f32;
         mapped.y = (y as f32 + word.y * crop.h as f32) / frame.h as f32;
         mapped.w = word.w.min(1.0 - word.x) * crop.w as f32 / frame.w as f32;
@@ -217,14 +199,14 @@ fn recover_in_region(
         }
     };
     if want_clock {
-        add_unique(is_clock_candidate, true);
+        add_unique(is_clock_standalone);
     }
     if want_score {
         add_unique(if single_score {
             is_single_score
         } else {
             is_score
-        }, false);
+        });
     }
     recovered
 }
@@ -341,23 +323,6 @@ mod tests {
             words: found,
             ..obs
         }));
-    }
-
-    #[test]
-    fn repairs_letter_o_only_in_an_unambiguous_clock_crop() {
-        let mut obs = Observation::default();
-        obs.probes.pitch_like = true;
-        let f = frame();
-        let read = |page, text| recover(&f, &obs, page, |_| Some(vec![word(text, 0.6)]));
-        assert_eq!(read(PageKind::InMatch, "O:31")[0].text, "0:31");
-        assert!(read(PageKind::InMatch, "O:61").is_empty());
-        assert!(read(PageKind::InMatch, "TEAM O:31").is_empty());
-        assert!(read(PageKind::InMatch, "OO:31").is_empty());
-        assert!(read(PageKind::FullTime, "O:31").is_empty());
-        assert!(read(PageKind::MatchHub, "O:31").is_empty());
-        assert!(recover(&f, &obs, PageKind::InMatch, |_| {
-            Some(vec![word("O:31", 0.2), word("1:31", 0.6)])
-        }).is_empty());
     }
 
     #[test]
