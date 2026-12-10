@@ -2368,7 +2368,7 @@ mod tests {
     }
 
     #[test]
-    fn hub_entry_dismisses_owned_ok_then_resumes_on_weekly_list() {
+    fn release_replay_weekly_setup_waits_for_the_activity_list() {
         let mut scenario = WeeklyScenario::new();
         let cfg = AppConfig::default();
         begin_focused_activity_entry(&mut scenario, &cfg);
@@ -2377,6 +2377,8 @@ mod tests {
         stale.evidence_stale = true;
         assert_eq!(scenario.step(&stale, &cfg), BotAction::Wait(500));
         assert_eq!(scenario.step(&popup, &cfg), BotAction::Confirm.with_wait(1500));
+        // The delayed/cached popup frame must not trigger another A.
+        assert_eq!(scenario.step(&stale, &cfg), BotAction::Wait(500));
         assert!(scenario.hub_step > 0);
         assert_eq!(scenario.phase, WkPhase::Flow);
         let list = obs(vec![w("对阵AI", 0.2, 0.06), w("对阵玩家", 0.5, 0.06)]);
@@ -2408,7 +2410,7 @@ mod tests {
     }
 
     #[test]
-    fn hub_entry_bounds_repeated_owned_acknowledgments() {
+    fn release_replay_weekly_retries_are_bounded() {
         let cfg = AppConfig::default();
         let mut scenario = WeeklyScenario::new();
         begin_focused_activity_entry(&mut scenario, &cfg);

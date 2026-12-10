@@ -3911,7 +3911,7 @@ mod tests {
     }
 
     #[test]
-    fn match_id_spans_a_trusted_match() {
+    fn release_replay_settlement_is_recorded_once() {
         let mut engine = test_engine();
         let obs = empty_obs();
         engine.observe_match_session(PageKind::InMatch, &obs);
@@ -3935,7 +3935,10 @@ mod tests {
             "时长应按开赛时刻算：{}",
             done.duration_secs
         );
-        assert_eq!(engine.take_finished_match(), None, "取走后不应重复排出");
+        for _ in 0..3 {
+            engine.observe_match_session(PageKind::FullTime, &obs);
+            assert_eq!(engine.take_finished_match(), None, "重复终场画面不重复归档");
+        }
         // 下一场 seq 递增，id 不同（先复位清掉 90s 重开冷却与须见菜单门，
         // 否则同一拍内重开会被门挡住——门本身是既有行为）。
         engine.reset_match_session();
@@ -4205,7 +4208,7 @@ mod tests {
     }
 
     #[test]
-    fn same_frame_decisions_match_uncached_real_replay() {
+    fn release_replay_real_frames_match_uncached_decisions() {
         use crate::scenarios::{MyLeagueScenario, WeeklyScenario, AiLadderScenario};
         use v2_core::config::OcrModelTier;
 
@@ -4467,7 +4470,7 @@ mod tests {
     }
 
     #[test]
-    fn replay_dialog_moves_then_confirms_only_after_current_focus_is_verified() {
+    fn release_replay_dialog_never_confirms_old_focus_or_repeats_while_waiting() {
         use crate::popup_brain::PopupButton;
 
         let mut engine = test_engine();
@@ -4510,7 +4513,9 @@ mod tests {
         assert_eq!(engine.tick(&obs), BotAction::Confirm.with_wait(VERIFIED_POPUP_RECHECK_MS));
         assert_eq!(engine.confirm_pacing, ConfirmPacing::VerifiedReplay);
         engine.confirm_watch = ConfirmPacing::VerifiedReplay.begin(Instant::now(), Instant::now());
-        assert_eq!(engine.tick(&obs), BotAction::Wait(VERIFIED_POPUP_RECHECK_MS));
+        for _ in 0..3 {
+            assert_eq!(engine.tick(&obs), BotAction::Wait(VERIFIED_POPUP_RECHECK_MS));
+        }
         assert_eq!(engine.confirm_pacing, ConfirmPacing::Ordinary);
         let unreadable = empty_obs();
         assert_eq!(engine.tick(&unreadable), BotAction::Wait(VERIFIED_POPUP_RECHECK_MS));
