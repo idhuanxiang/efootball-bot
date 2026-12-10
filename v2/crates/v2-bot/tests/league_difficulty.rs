@@ -39,3 +39,25 @@ fn league_difficulty_real_frames_separate_cursor_from_check() {
         }
     }
 }
+
+#[test]
+fn league_missing_target_row_moves_once_and_still_requires_fresh_evidence() {
+    use v2_bot::{probes::LeagueDifficultyProbe, Word};
+    use LeagueDifficultyFocus::{Confirm, Row};
+    let w = |text: &str, y| Word { text: text.into(), x: 0.30, y, h: 0.04, w: 0.15, score: 0.99 };
+    let mut obs = Observation { words: vec![
+        w("选择赛事等级", 0.10), w("新手", 0.30), w("业余", 0.38), w("取消", 0.80), w("确定", 0.80),
+    ], ..Default::default() };
+    obs.probes.league_difficulty = LeagueDifficultyProbe { rows: 0b11, checked: Some(0), focus: Some(Row(0)) };
+    let mut cfg = v2_core::AppConfig::default();
+    cfg.my_league.difficulty = "传奇".into();
+    let mut scenario = MyLeagueScenario::new();
+    assert_eq!(scenario.step(&obs, &cfg), BotAction::DpadDown.with_wait(420));
+    assert_eq!(scenario.step(&obs, &cfg), BotAction::Wait(500));
+    obs.probes.league_difficulty.focus = Some(Row(1));
+    assert_eq!(scenario.step(&obs, &cfg), BotAction::DpadDown.with_wait(420));
+    obs.words.push(w("传奇", 0.64));
+    obs.probes.league_difficulty = LeagueDifficultyProbe { rows: 0b1000011, checked: Some(6), focus: Some(Confirm) };
+    assert_eq!(scenario.step(&obs, &cfg), BotAction::Confirm.with_wait(1200));
+    assert_eq!(scenario.step(&obs, &cfg), BotAction::Wait(650));
+}

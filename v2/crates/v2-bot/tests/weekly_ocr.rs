@@ -215,6 +215,7 @@ fn weekly_challenge_unreadable_first_card_replays_visual_focus_and_bounded_recov
     assert!(o.probes.weekly_challenge_first_focused);
     assert!(!o.probes.weekly_challenge_locks[0]);
     assert!(o.probes.weekly_challenge_locks[1]);
+    assert!(o.probes.weekly_challenge_second_visible);
 
     let begin = |obs: &Observation| {
         let mut scenario = WeeklyScenario::new();
@@ -230,8 +231,17 @@ fn weekly_challenge_unreadable_first_card_replays_visual_focus_and_bounded_recov
         scenario
     };
 
-    let mut scenario = begin(&o);
-    assert_eq!(scenario.step(&o, &c), BotAction::Confirm.with_wait(1800));
+    let with_title = |title: &str| {
+        let mut words = o.words.clone();
+        words[0].text = title.into();
+        Observation { words, probes: o.probes.clone(), ..Default::default() }
+    };
+    let partial = with_title("挑战清");
+    assert_eq!(classify_weekly(&partial), WkScreen::ChallengeList);
+    let unrelated = with_title("挑战奖励");
+    assert_ne!(classify_weekly(&unrelated), WkScreen::ChallengeList);
+    let mut scenario = begin(&partial);
+    assert_eq!(scenario.step(&partial, &c), BotAction::Confirm.with_wait(1800));
     assert!(scenario.suppress_popup_brain(&Observation::default()));
     let stale = Observation { evidence_stale: true, ..o.clone() };
     assert_eq!(scenario.step(&stale, &c), BotAction::Wait(300));
@@ -268,6 +278,20 @@ fn weekly_challenge_unreadable_first_card_replays_visual_focus_and_bounded_recov
     assert_eq!(unchanged.step(&o, &c), BotAction::Nothing);
     assert!(unchanged.should_stop());
     assert!(unchanged.done_slots().is_empty());
+
+    // Simulate a real left-complete layout with a missing next-card number.
+    let mut left_done = o.clone();
+    left_done.probes.weekly_challenge_checks = [true, false];
+    left_done.probes.weekly_challenge_locks = [false, false];
+    let mut later = WeeklyScenario::new();
+    assert_eq!(later.step(&left_done, &c), BotAction::Wait(800));
+    assert_eq!(later.step(&left_done, &c), BotAction::DpadRight.with_wait(650));
+    assert_eq!(later.step(&left_done, &c), BotAction::Wait(600));
+    let mut right_focused = left_done.clone();
+    right_focused.probes.weekly_challenge_first_focused = false;
+    right_focused.probes.weekly_challenge_second_focused = true;
+    assert_eq!(later.step(&right_focused, &c), BotAction::Confirm.with_wait(1800));
+    assert!(!later.step(&difficulty, &c).is_back());
 
     // Re-create the two completion badges at the positions observed in the
     // user's finished-screen example. Keep the original white left focus.
@@ -330,4 +354,26 @@ fn weekly_challenge_unreadable_first_card_replays_visual_focus_and_bounded_recov
         assert_eq!(scenario.step(&blocked, &c), BotAction::Nothing);
         assert!(scenario.should_stop());
     }
+}
+
+#[test]
+fn weekly_difficulty_layout_allows_navigation_with_only_the_title() {
+    use v2_bot::{probes::compute_screen_probes, Word};
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../tests/EfootballBot.Tests/TestData/weekly");
+    let words = vec![Word { text: "赛事等级".into(), x: 0.08, y: 0.08,
+        w: 0.20, h: 0.05, score: 0.95 }];
+    let observation = |name| {
+        let (bgra, w, h) = load_image_bgra(&dir.join(name)).unwrap();
+        let frame = Frame { bgra, w, h, stride: w * 4, dbg: String::new() };
+        Observation { words: words.clone(), probes: compute_screen_probes(&frame, &words), ..Default::default() }
+    };
+    let rows = observation("wk_difficulty_list.png");
+    assert!(rows.probes.weekly_difficulty_layout);
+    assert_eq!(classify_weekly(&rows), WkScreen::EventDifficulty);
+    assert!(!observation("wk_difficulty_confirm2.png").probes.weekly_difficulty_layout);
+    let mut s = WeeklyScenario::new();
+    let c = AppConfig::default();
+    assert_eq!(s.step(&rows, &c), BotAction::DpadDown.with_wait(1200));
+    assert!(!s.should_stop());
 }

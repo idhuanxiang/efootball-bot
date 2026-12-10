@@ -2991,6 +2991,9 @@ impl BotEngine {
                             if matches!(request, crate::ui_ocr::UiOcrRequest::Difficulty(_, true)) {
                                 augmented.probes.league_difficulty =
                                     crate::probes::recompute_league_difficulty(frame, &augmented.words);
+                            } else if matches!(request, crate::ui_ocr::UiOcrRequest::Difficulty(_, false)) {
+                                augmented.probes.weekly_difficulty_focus =
+                                    crate::probes::recompute_weekly_difficulty_focus(frame, &augmented.words);
                             }
                             self.last_words = augmented.words.clone();
                             obs = augmented;

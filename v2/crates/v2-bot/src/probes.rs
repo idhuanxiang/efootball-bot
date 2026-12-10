@@ -142,6 +142,12 @@ pub struct ScreenProbes {
     pub weekly_sidebar_focus: Option<u8>,
     /// 周活动「选择赛事等级」白底高亮行（按共享难度顺序编号）。
     pub weekly_difficulty_focus: Option<u8>,
+    /// 左列整页难度列表已由白色行及多条等宽暗行确认，不代表知道当前档位。
+    pub weekly_difficulty_layout: bool,
+    /// 白底焦点落在右卡，与左卡互斥。
+    pub weekly_challenge_second_focused: bool,
+    /// 右边确实有一张暗底或白底卡，而不是空白背景。
+    pub weekly_challenge_second_visible: bool,
     /// 我的联赛居中难度弹窗的行焦点与已勾选项。二者不能混用。
     pub league_difficulty: LeagueDifficultyProbe,
     /// 种马技巧训练页是否有空附加技巧槽（5 格蓝 `+` 像素兜底）。
@@ -777,6 +783,10 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
     let (light, pitch) = central_light_and_pitch_shares(&v);
     let dark = dark_pitch_share(&v);
     let blue = blue_share(&v);
+    let challenge_hint = words.iter().any(|w| {
+        let text = crate::ocr_norm::normalize_text(&w.text);
+        text.contains("挑战") || text.contains("战清单") || text.contains("比赛次数上限")
+    });
     ScreenProbes {
         has_pixels: true,
         top_right_has_content: corner >= 0.10,
@@ -797,12 +807,14 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         not_logged_in_focus: detect_not_logged_in_focus(frame),
         weekly_challenge_locks: weekly_challenge_locks(frame),
         weekly_challenge_checks: weekly_challenge_checks(frame),
-        weekly_challenge_first_focused: words.iter().any(|w| w.text.contains("挑战") || w.text.contains("挑戰"))
-            && weekly_challenge_first_focused(&v),
+        weekly_challenge_first_focused: challenge_hint && weekly_challenge_slot_focused(&v, false),
+        weekly_challenge_second_focused: challenge_hint && weekly_challenge_slot_focused(&v, true),
+        weekly_challenge_second_visible: challenge_hint && weekly_challenge_second_card_present(&v),
         weekly_intro_focus: detect_weekly_intro_focus(frame, words),
         weekly_plan_badge: detect_weekly_plan_badge(frame, words),
         weekly_sidebar_focus: detect_weekly_sidebar_focus(frame, words),
         weekly_difficulty_focus: detect_weekly_difficulty_focus(&v, words),
+        weekly_difficulty_layout: weekly_difficulty_header(words, "赛事等级") && weekly_difficulty_grid(&v),
         league_difficulty: detect_league_difficulty(&v, words),
         stud_empty_skill_slot: stud_has_empty_skill_slot_pixels(frame),
         stud_training_uncompleted_selected: stud_is_uncompleted_training_selected(frame, words),
@@ -909,7 +921,7 @@ pub fn detect_not_logged_in_focus(frame: &Frame) -> LoginButtonFocus {
 const CHALLENGE_SLOT_RIGHTS: [f64; 2] = [0.352, 0.645];
 
 // 首卡内部选两个远离标题、编号及底栏的大白底区域；右卡不得同时亮白。
-fn weekly_challenge_first_focused(v: &BgraView<'_>) -> bool {
+fn weekly_challenge_slot_focused(v: &BgraView<'_>, right: bool) -> bool {
     let white = |x0: f64, x1: f64, y0: f64, y1: f64| {
         let mut count = 0;
         for row in 0..5 {
@@ -924,9 +936,32 @@ fn weekly_challenge_first_focused(v: &BgraView<'_>) -> bool {
         }
         count
     };
-    white(0.09, 0.31, 0.53, 0.66) >= 23
-        && white(0.09, 0.31, 0.69, 0.81) >= 23
-        && white(0.39, 0.61, 0.53, 0.81) <= 2
+    let (x0, x1, other0, other1) = if right {
+        (0.39, 0.61, 0.09, 0.31)
+    } else {
+        (0.09, 0.31, 0.39, 0.61)
+    };
+    white(x0, x1, 0.53, 0.66) >= 23
+        && white(x0, x1, 0.69, 0.81) >= 23
+        && white(other0, other1, 0.53, 0.81) <= 2
+}
+
+fn weekly_challenge_second_card_present(v: &BgraView<'_>) -> bool {
+    // Sample inside the lower body, away from the number, title, lock and check.
+    let mut dark = 0;
+    let mut light = 0;
+    for y in [0.57, 0.64, 0.71, 0.78] {
+        for x in [0.41, 0.46, 0.52, 0.57, 0.61] {
+            let (b, g, r) = v.px((v.w as f64 * x) as usize, (v.h as f64 * y) as usize);
+            let lo = b.min(g).min(r);
+            let hi = b.max(g).max(r);
+            if hi - lo <= 20 {
+                dark += i32::from((26..=105).contains(&lo));
+                light += i32::from(lo >= 215);
+            }
+        }
+    }
+    dark >= 18 || light >= 18
 }
 
 /// 挑战清单左右卡位右下角灰锁图标（C# `WeeklyBrain.DetectChallengeLock`）。
@@ -1052,14 +1087,53 @@ pub fn detect_weekly_sidebar_focus(frame: &Frame, words: &[Word]) -> Option<u8> 
     best
 }
 
+fn weekly_difficulty_header(words: &[Word], label: &str) -> bool {
+    words.iter().any(|w| {
+        w.y + w.h / 2.0 < 0.18
+            && crate::ocr_norm::normalize_text(&w.text).contains(label)
+    })
+}
+
+fn weekly_difficulty_grid(v: &BgraView<'_>) -> bool {
+    // Classify by long, horizontally uniform bands with gaps between rows.
+    // A large white confirmation panel cannot satisfy the single-row shape.
+    let mut runs: Vec<(u8, i32)> = Vec::with_capacity(14);
+    for k in 18..89 {
+        let y = k as f64 / 100.0;
+        let classify = |x: f64| {
+            let (b, g, r) = v.px((v.w as f64 * x) as usize, (v.h as f64 * y) as usize);
+            let lo = b.min(g).min(r);
+            let diff = b.max(g).max(r) - lo;
+            if lo >= 210 && diff <= 22 { 1 }
+            else if (29..=105).contains(&lo) && diff <= 20 { 2 }
+            else { 0 }
+        };
+        let mut colors = [0; 3];
+        for x in [0.26, 0.30, 0.35, 0.39, 0.43] {
+            colors[classify(x) as usize] += 1;
+        }
+        let tone = if colors[1] >= 4 { 1 } else if colors[2] >= 4 { 2 } else { 0 };
+        match runs.last_mut() {
+            Some((last, len)) if *last == tone => *len += 1,
+            _ => runs.push((tone, 1)),
+        }
+    }
+    runs.iter().filter(|&&(t, len)| t == 1 && (7..=13).contains(&len)).count() == 1
+        && !runs.iter().any(|&(t, len)| t == 1 && len > 13)
+        && runs.iter().filter(|&&(t, len)| t == 2 && (6..=13).contains(&len)).count() >= 2
+}
+
+pub(crate) fn recompute_weekly_difficulty_focus(frame: &Frame, words: &[Word]) -> Option<u8> {
+    detect_weekly_difficulty_focus(&BgraView::from_frame(frame)?, words)
+}
+
 /// C# WeeklyBrain.DetectFocusedDifficulty：左列难度词附近的行带中，
 /// 白底高亮的平均亮度 > 200 样本最多，标定下限为 400 个 2px 步进样本。
 fn detect_weekly_difficulty_focus(v: &BgraView<'_>, words: &[Word]) -> Option<u8> {
     // 整页的分类一定需要页首标题；其他场景即使出现难度词，也不扫像素。
-    if !words.iter().any(|w| {
-        w.y + w.h / 2.0 < 0.18
-            && crate::ocr_norm::normalize_text(&w.text).contains("选择赛事等级")
-    }) {
+    if !weekly_difficulty_header(words, "选择赛事等级")
+        && !(weekly_difficulty_header(words, "赛事等级") && weekly_difficulty_grid(v))
+    {
         return None;
     }
     let mut rows = [None; crate::match_brain::DIFFICULTIES.len()];

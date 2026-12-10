@@ -264,7 +264,7 @@ pub fn is_event_difficulty_page(obs: &Observation) -> bool {
                 .any(|w| cx(w) < 0.25 && word_contains(w, d))
         })
         .count();
-    title && left_count >= 2
+    (title && left_count >= 2) || obs.probes.weekly_difficulty_layout
 }
 
 /// 最终确认窗：标题词或中间纵排「进入 / 取消」，默认焦点在下方取消。
@@ -315,6 +315,15 @@ pub fn is_tournament_page(obs: &Observation) -> bool {
                 .any(|w| cy(w) < 0.25 && word_contains(w, "锦标赛")))
 }
 
+fn challenge_list_visual_evidence(obs: &Observation) -> bool {
+    (obs.probes.weekly_challenge_first_focused || obs.probes.weekly_challenge_second_focused)
+        && obs.contains_joined("返回")
+        && (obs.contains_joined("挑战清") || obs.contains_joined("战清单"))
+        && (obs.contains_joined("比赛次数上限") || obs.contains_joined("为目标"))
+        && !is_challenge_card_home(obs)
+        && !has_ocr_ok_button(obs)
+}
+
 /// 周活动界面分类（C# `WeeklyBrain.Classify` 的 OCR+YOLO 移植；
 /// 判定顺序与原版一致，像素探针分支除外，见模块文档）。
 #[must_use]
@@ -337,7 +346,9 @@ pub fn classify_weekly(obs: &Observation) -> WkScreen {
     if crate::match_brain::has_main_menu_top_bar(obs) {
         return WkScreen::None;
     }
-    if obs.contains_joined("挑战清单") || has_challenge_list_card_numbers(obs) {
+    if obs.contains_joined("挑战清单") || has_challenge_list_card_numbers(obs)
+        || challenge_list_visual_evidence(obs)
+    {
         return WkScreen::ChallengeList;
     }
     if is_advice_panel(obs) {
@@ -624,6 +635,8 @@ pub struct WeeklyScenario {
     challenge_tail_probes: u8,
     challenge_attempts: i32,
     challenge_probe: ChallengeProbe,
+    challenge_right_scan_waits: Option<u8>,
+    challenge_right_tried: bool,
     pick_random_pressed: bool,
     pick_same_frames: i32,
     pick_next_attempts: i32,
@@ -637,6 +650,7 @@ pub struct WeeklyScenario {
     difficulty_active: bool,
     difficulty_attempts: u8,
     difficulty_confirm_raised: bool,
+    difficulty_submit_polls: Option<u8>,
     difficulty_moves: Seq,
     handoff_target: Option<String>,
     handoff_done: bool,
@@ -701,6 +715,8 @@ impl WeeklyScenario {
             challenge_tail_probes: 0,
             challenge_attempts: 0,
             challenge_probe: ChallengeProbe::Ready,
+            challenge_right_scan_waits: None,
+            challenge_right_tried: false,
             pick_random_pressed: false,
             pick_same_frames: 0,
             pick_next_attempts: 0,
@@ -714,6 +730,7 @@ impl WeeklyScenario {
             difficulty_active: false,
             difficulty_attempts: 0,
             difficulty_confirm_raised: false,
+            difficulty_submit_polls: None,
             difficulty_moves: Seq::new(),
             handoff_target: None,
             handoff_done: false,
@@ -1426,6 +1443,9 @@ impl WeeklyScenario {
 
     /// 单场周活动「选择赛事等级」整页导航，独立于活动设置下拉状态。
     fn handle_event_difficulty(&mut self, obs: &Observation, wanted: &str) -> BotAction {
+        if obs.evidence_stale || obs.mostly_black {
+            return BotAction::Wait(300);
+        }
         if has_ocr_ok_button(obs) || obs.merged_words().iter().any(|w| {
             cy(w) < 0.85 && norm(&w.text).replace('0', "O").eq_ignore_ascii_case("OK")
         }) {
@@ -1464,6 +1484,7 @@ impl WeeklyScenario {
             self.difficulty_moves.clear();
             self.difficulty_attempts = 0;
             self.logs.push(format!("[周活动] 赛事等级已选「{wanted}」，A 确认"));
+            self.difficulty_submit_polls = Some(0);
             return BotAction::Confirm.with_wait(2400);
         }
         if let Some(a) = self.difficulty_moves.next() {
@@ -1472,8 +1493,9 @@ impl WeeklyScenario {
         self.difficulty_attempts += 1;
         if self.difficulty_attempts > 12 {
             self.difficulty_attempts = 0;
-            self.logs.push(format!("[周活动] 赛事等级多轮未收敛，按当前焦点「{}」兜底（目标「{wanted}」）", focus.unwrap_or("未检出")));
-            return BotAction::Confirm.with_wait(2400);
+            self.stop_requested = true;
+            self.stop_reason = Some(format!("未能核验目标赛事等级「{wanted}」，已停止，未确认其他档位"));
+            return BotAction::Nothing;
         }
 
         if let (Some(target), Some(focused)) = (target, focus.and_then(row)) {
@@ -1493,7 +1515,11 @@ impl WeeklyScenario {
             }
         }
 
-        let (direction, label) = if focus.and_then(index).is_some_and(|from| wanted_idx < from) {
+        let direction_up = focus.and_then(index).map_or_else(
+            || self.difficulty_attempts > 6,
+            |from| wanted_idx < from,
+        );
+        let (direction, label) = if direction_up {
             (BotAction::DpadUp, "上")
         } else {
             (BotAction::DpadDown, "下")
@@ -1671,13 +1697,15 @@ impl WeeklyScenario {
         self.challenge_highest = 0;
         self.challenge_tail_probes = 0;
         self.challenge_probe = ChallengeProbe::Ready;
+        self.challenge_right_scan_waits = None;
+        self.challenge_right_tried = false;
     }
 
     fn challenge_probe_context(obs: &Observation) -> bool {
         !obs.evidence_stale
             && !obs.mostly_black
             && !obs.probes.dialog_panel_on_black
-            && obs.contains_joined("挑战清单")
+            && (obs.contains_joined("挑战清单") || challenge_list_visual_evidence(obs))
             && obs.contains_joined("返回")
             && !has_ocr_ok_button(obs)
     }
@@ -1818,6 +1846,38 @@ impl WeeklyScenario {
             }
         }
         let cards = scan_challenge_cards(obs);
+        // If the completed left card is selected, try one reversible right
+        // move to recover an unreadable second card. Never infer a card ID.
+        let right_unread = !cards.iter().any(|card| card.slot == 1);
+        if self.challenge_pending.is_none() && Self::challenge_probe_context(obs) {
+            if let Some(waits) = self.challenge_right_scan_waits {
+                if right_unread && obs.probes.weekly_challenge_second_focused
+                    && !obs.probes.weekly_challenge_checks[1]
+                    && !obs.probes.weekly_challenge_locks[1]
+                {
+                    self.challenge_right_scan_waits = None;
+                    self.challenge_right_tried = true;
+                    self.challenge_probe = ChallengeProbe::Awaiting { polls: 0, wrong: None };
+                    self.logs.push("[周活动] 挑战卡：右移后确认右卡高亮、无锁无勾，试按一次 A".into());
+                    return Some(BotAction::Confirm.with_wait(1800));
+                }
+                if right_unread && waits < 3 {
+                    self.challenge_right_scan_waits = Some(waits + 1);
+                    return Some(BotAction::Wait(600));
+                }
+                self.challenge_right_scan_waits = None;
+                self.challenge_right_tried = true;
+            } else if !self.challenge_right_tried && right_unread
+                && obs.probes.weekly_challenge_first_focused
+                && obs.probes.weekly_challenge_second_visible
+                && obs.probes.weekly_challenge_checks[0]
+                && !obs.probes.weekly_challenge_checks[1]
+                && !obs.probes.weekly_challenge_locks[1]
+            {
+                self.challenge_right_scan_waits = Some(0);
+                return Some(BotAction::DpadRight.with_wait(650));
+            }
+        }
         if let Some(last) = cards.last() {
             if last.index > self.challenge_highest {
                 self.challenge_highest = last.index;
@@ -2083,11 +2143,14 @@ impl Scenario for WeeklyScenario {
     fn wants_fresh_ocr(&self) -> bool {
         self.seq.wants_main_menu_ocr()
             || matches!(self.challenge_probe, ChallengeProbe::Awaiting { .. })
+            || self.challenge_right_scan_waits.is_some()
+            || self.difficulty_submit_polls.is_some()
             || (self.phase == WkPhase::ChallengeList && self.challenge_attempts != 0)
     }
 
     fn suppress_popup_brain(&self, obs: &Observation) -> bool {
         if matches!(self.challenge_probe, ChallengeProbe::Awaiting { .. } | ChallengeProbe::BackSent)
+            || self.difficulty_submit_polls.is_some()
             || (self.hub_step > 0 && self.seq.is_empty()) || classify_weekly(obs) != WkScreen::None
             || (self.difficulty_active && is_event_difficulty_confirm_popup(obs))
         {
@@ -2129,6 +2192,26 @@ impl Scenario for WeeklyScenario {
         };
         if let Some(action) = self.verify_challenge_probe(wk, ml, obs) {
             return action;
+        }
+        if let Some(polls) = self.difficulty_submit_polls {
+            if obs.evidence_stale || obs.mostly_black {
+                return BotAction::Wait(300);
+            }
+            if is_event_difficulty_confirm_popup(obs)
+                || matches!(wk, WkScreen::EventHome | WkScreen::EventSettings | WkScreen::RegionSelect
+                    | WkScreen::TeamSelect | WkScreen::TeamEffortHome | WkScreen::PlayerCardRestrictPopup)
+                || matches!(ml, MenuScreen::MatchStartPage | MenuScreen::InMatch)
+            {
+                self.difficulty_submit_polls = None;
+            } else if polls >= 5 {
+                self.difficulty_submit_polls = None;
+                self.stop_requested = true;
+                self.stop_reason = Some("赛事等级确认后未识别到下一页，已停止，未重复按 A".into());
+                return BotAction::Nothing;
+            } else {
+                self.difficulty_submit_polls = Some(polls + 1);
+                return BotAction::Wait(650);
+            }
         }
         self.seq.reset_main_menu_on_exit(ml);
         if let Some(action) = self.seq.wait_for_match_hub() {
@@ -2521,15 +2604,31 @@ mod tests {
     }
 
     #[test]
-    fn weekly_difficulty_only_falls_back_after_twelve_moves_without_focus() {
+    fn weekly_difficulty_stops_after_twelve_moves_without_focus() {
         let mut scenario = WeeklyScenario::new();
         let cfg = AppConfig::default();
         let mut frame = difficulty_obs(&[("职业", 0.20), ("顶尖球员", 0.31)], None);
         frame.words.push(w("OK", 0.30, 0.91)); // 底栏不是说明弹窗。
-        for _ in 0..12 {
-            assert_eq!(scenario.step(&frame, &cfg), BotAction::DpadDown.with_wait(1200));
+        for i in 0..12 {
+            let direction = if i < 6 { BotAction::DpadDown } else { BotAction::DpadUp };
+            assert_eq!(scenario.step(&frame, &cfg), direction.with_wait(1200));
         }
-        assert_eq!(scenario.step(&frame, &cfg), BotAction::Confirm.with_wait(2400));
+        assert_eq!(scenario.step(&frame, &cfg), BotAction::Nothing);
+        assert!(scenario.should_stop());
+    }
+
+    #[test]
+    fn weekly_verified_difficulty_waits_for_new_page_and_does_not_repeat_a() {
+        let mut scenario = WeeklyScenario::new();
+        let mut cfg = AppConfig::default();
+        cfg.weekly.event_level = "新手".into();
+        let same = difficulty_obs(&[("新手", 0.20), ("业余", 0.31)], Some(0));
+        assert_eq!(scenario.step(&same, &cfg), BotAction::Confirm.with_wait(2400));
+        for _ in 0..5 {
+            assert_eq!(scenario.step(&same, &cfg), BotAction::Wait(650));
+        }
+        assert_eq!(scenario.step(&same, &cfg), BotAction::Nothing);
+        assert!(scenario.should_stop());
     }
 
     #[test]

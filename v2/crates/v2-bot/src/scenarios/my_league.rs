@@ -329,6 +329,7 @@ pub struct MyLeagueScenario {
     go_match_attempts: i32,
     difficulty_confirm_round: i32,
     difficulty_safe_attempts: u8,
+    difficulty_launch_waits: Option<u8>,
     difficulty_last_probe: Option<crate::probes::LeagueDifficultyProbe>,
     difficulty_same_reads: u8,
     swap_queued: bool,
@@ -420,6 +421,7 @@ impl MyLeagueScenario {
             go_match_attempts: 0,
             difficulty_confirm_round: 0,
             difficulty_safe_attempts: 0,
+            difficulty_launch_waits: None,
             difficulty_last_probe: None,
             difficulty_same_reads: 0,
             swap_queued: false,
@@ -965,12 +967,27 @@ impl MyLeagueScenario {
                 return BotAction::Wait(1200);
             }
             if !menu.shows_row(target) {
+                // Missing target text is not a reason to stand still. Only a
+                // confirmed visual focus on a known row can drive a single step.
+                // The next observation must re-read focus before any confirm.
+                if let Some(Row(from)) = menu.focus {
+                    if from != target && menu.shows_row(from) && !repeated {
+                        return if from < target {
+                            BotAction::DpadDown.with_wait(420)
+                        } else {
+                            BotAction::DpadUp.with_wait(420)
+                        };
+                    }
+                } else if matches!(menu.focus, Some(Confirm | Cancel)) && !repeated {
+                    return BotAction::DpadUp.with_wait(380);
+                }
                 return BotAction::Wait(500);
             }
             if menu.checked == Some(target) {
                 return match menu.focus {
                     Some(Confirm) if !repeated => {
                         self.logs.push(format!("[我的联赛] 已复核「{wanted}」已勾选且确认按钮高亮，开赛"));
+                        self.difficulty_launch_waits = Some(0);
                         BotAction::Confirm.with_wait(1200)
                     }
                     Some(Cancel) => BotAction::DpadRight.with_wait(350),
@@ -1450,11 +1467,12 @@ impl Scenario for MyLeagueScenario {
     // 残留页**——那页的「继续/进入」落在弹窗按钮带内，PopupBrain 当成单键
     // 确认一路静默按 A，本场景的启动引导（B 退回）就永远轮不到。
     fn wants_fresh_ocr(&self) -> bool {
-        self.seq.wants_main_menu_ocr()
+        self.seq.wants_main_menu_ocr() || self.difficulty_launch_waits.is_some()
     }
 
     fn suppress_popup_brain(&self, obs: &Observation) -> bool {
-        self.swap_active || is_weekly_residual(obs) || has_ai_ladder_evidence(obs)
+        self.difficulty_launch_waits.is_some()
+            || self.swap_active || is_weekly_residual(obs) || has_ai_ladder_evidence(obs)
             || (self.entered_from_hub && !crate::match_brain::has_ok_button(obs))
     }
 
@@ -1532,6 +1550,25 @@ impl Scenario for MyLeagueScenario {
                 "[我的联赛] 界面={screen:?} · 词{cn_words}={}",
                 words.join("|")
             ));
+        }
+        if let Some(waits) = self.difficulty_launch_waits {
+            if obs.evidence_stale || obs.mostly_black {
+                return BotAction::Wait(300);
+            }
+            if matches!(screen, MenuScreen::LeagueSquadPage | MenuScreen::MatchStartPage
+                | MenuScreen::InMatch | MenuScreen::KeyMatchDialog)
+                || (screen == MenuScreen::HasConfirm && crate::match_brain::has_ok_button(obs))
+            {
+                self.difficulty_launch_waits = None;
+            } else if waits >= 5 {
+                self.difficulty_launch_waits = None;
+                self.stop_requested = true;
+                self.stop_reason = Some("联赛难度确认后未核验到下一页，已停止，未重复按 A".into());
+                return BotAction::Nothing;
+            } else {
+                self.difficulty_launch_waits = Some(waits + 1);
+                return BotAction::Wait(650);
+            }
         }
         if self.entered_from_hub {
             if let Some(action) = self.handle_entered_from_hub(screen, obs) {
@@ -1991,7 +2028,8 @@ mod league_difficulty_route_tests {
         obs.evidence_stale = true;
         assert_eq!(scenario.handle_difficulty(&obs, &config), BotAction::Wait(450));
         let missing = menu(Some(Focus::Confirm), None, 63);
-        for _ in 0..5 {
+        assert_eq!(scenario.handle_difficulty(&missing, &config), BotAction::DpadUp.with_wait(380));
+        for _ in 0..4 {
             assert_eq!(scenario.handle_difficulty(&missing, &config), BotAction::Wait(500));
         }
         assert_eq!(scenario.handle_difficulty(&missing, &config), BotAction::Wait(1200));
