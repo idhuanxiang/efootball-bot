@@ -1,4 +1,6 @@
-use super::{parse_users, select_saved, steam_id64, verified_login};
+use super::{
+    check_login_progress, parse_users, select_saved, steam_id64, LoginProgress, SwitchOutcome,
+};
 use std::{
     fs,
     io::{Read, Write},
@@ -234,13 +236,13 @@ fn wait(
 }
 
 pub fn switch_and_launch(
-    from: u32,
+    from: Option<u32>,
     target: u32,
     stop: &AtomicBool,
     mut stage: impl FnMut(&str),
-) -> Result<(), String> {
+) -> Result<SwitchOutcome, String> {
     check_cancel(stop)?;
-    if active_user()? != Some(from) {
+    if active_user()? != from {
         return Err("当前 Steam 账号已变化，未自动切换".into());
     }
     let exe = steam_exe()?;
@@ -249,23 +251,29 @@ pub fn switch_and_launch(
         .ok_or("Steam 安装路径不可用")?
         .join("config/loginusers.vdf");
     select_saved(&read_users(&path)?, target)?;
-    stage("正常退出 eFootball；不强制结束进程");
-    close_game(stop)?;
-    if active_user()? != Some(from) {
-        return Err("Steam 账号在退游戏时已变化，未自动切换".into());
+    if from.is_some() {
+        stage("正常退出 eFootball；不强制结束进程");
+        close_game(stop)?;
+    } else if !pids(crate::restart::GAME_EXE)?.is_empty() {
+        return Err("游戏还在运行且 Steam 登录状态不明，未自动切换".into());
     }
-    stage("等待 Steam 正常退出并完成同步");
-    check_cancel(stop)?;
-    Command::new(&exe)
-        .arg("-shutdown")
-        .spawn()
-        .map_err(|e| format!("无法请求 Steam 退出：{e}"))?;
-    wait(
-        stop,
-        60,
-        "Steam 未正常退出；请检查云同步或其他正在运行的 Steam 游戏",
-        || Ok(pids("steam.exe")?.is_empty()),
-    )?;
+    if active_user()? != from {
+        return Err("Steam 账号在退出游戏时已变化，未自动切换".into());
+    }
+    if !pids("steam.exe")?.is_empty() {
+        stage("等待 Steam 正常退出并完成同步");
+        check_cancel(stop)?;
+        Command::new(&exe)
+            .arg("-shutdown")
+            .spawn()
+            .map_err(|e| format!("无法请求 Steam 退出：{e}"))?;
+        wait(
+            stop,
+            60,
+            "Steam 未正常退出；请检查云同步或其他正在运行的 Steam 游戏",
+            || Ok(pids("steam.exe")?.is_empty()),
+        )?;
+    }
     let old = read_users(&path)?;
     let (name, next) = select_saved(&old, target)?;
     let prev = reg_text(LOGIN_PREF)?;
@@ -297,15 +305,27 @@ pub fn switch_and_launch(
             format!("{e}；账号选择未完全恢复，请在 Steam 手动选号")
         });
     }
-    stage("等待 Steam 登录目标账号；如出现 Steam Guard，请在 Steam 内自行验证");
-    wait(
-        stop,
-        120,
-        "未能确认目标账号登录；检查 Steam 登录或 Steam Guard，未启动游戏",
-        || verified_login(active_user()?, target),
-    )?;
+    stage("核对 Steam 登录；45 秒内未确认会报错并跳过");
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        check_cancel(stop)?;
+        let observed = active_user()?;
+        let expired = Instant::now() >= deadline;
+        let steam_running = !expired || !pids("steam.exe")?.is_empty();
+        let game_running =
+            (expired || observed.is_some()) && !pids(crate::restart::GAME_EXE)?.is_empty();
+        match check_login_progress(observed, target, expired, steam_running, game_running)? {
+            LoginProgress::Wait => std::thread::sleep(Duration::from_millis(250)),
+            LoginProgress::NotConfirmed => {
+                check_cancel(stop)?;
+                return Ok(SwitchOutcome::LoginNotConfirmed);
+            }
+            LoginProgress::Confirmed => break,
+        }
+    }
     stage("已核对 Steam 账号，正在启动 eFootball");
-    launch_game(target, stop, &exe)
+    launch_game(target, stop, &exe)?;
+    Ok(SwitchOutcome::GameStarted)
 }
 
 fn close_game(stop: &AtomicBool) -> Result<(), String> {

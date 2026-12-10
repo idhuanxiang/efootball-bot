@@ -1157,6 +1157,7 @@ export interface SteamQueueView {
   task_id: string | null;
   completed_accounts: string[];
   skipped_accounts?: string[];
+  login_unconfirmed_accounts?: string[];
   completed_tasks: string[];
   total_accounts: number;
   total_tasks: number;

@@ -13,6 +13,7 @@ pub(crate) struct QueueView {
     pub task_id: Option<String>,
     pub completed_accounts: Vec<String>,
     pub skipped_accounts: Vec<String>,
+    pub login_unconfirmed_accounts: Vec<String>,
     pub completed_tasks: Vec<String>,
     pub total_accounts: usize,
     pub total_tasks: usize,
@@ -150,6 +151,21 @@ fn set_account(view: &mut QueueView, account_id: &str) {
 }
 
 #[cfg(any(windows, test))]
+fn skip_account(view: &mut QueueView, id: &str, login_unconfirmed: bool) {
+    view.skipped_accounts.push(id.to_owned());
+    if login_unconfirmed {
+        view.login_unconfirmed_accounts.push(id.to_owned());
+    }
+    view.account_order.retain(|account| account != id);
+    view.total_accounts = view.account_order.len();
+    if view.account_id.as_deref() == Some(id) {
+        view.account_id = None;
+        view.task_id = None;
+        view.completed_tasks.clear();
+    }
+}
+
+#[cfg(any(windows, test))]
 fn task_finished(view: &mut QueueView, task: &str) {
     view.completed_tasks.push(task.to_owned());
     if view.completed_tasks.len() == view.total_tasks {
@@ -258,8 +274,10 @@ mod runner {
                 }
                 return Err("所选账号已全部失效，请在 Steam 重新登录并记住账号".into());
             }
-            let current = steam::active_user()?.ok_or("请先在 Steam 登录一个账号")?;
-            steam::prioritize_current(&mut ids, cfg.steam_rotation_manual_order, current);
+            let current = steam::active_user()?;
+            if let Some(current) = current {
+                steam::prioritize_current(&mut ids, cfg.steam_rotation_manual_order, current);
+            }
             let canonical_ids: Vec<String> = ids.iter().map(|id| steam::steam_id64(*id)).collect();
             let token = Arc::new(AtomicBool::new(false));
             let (app, view) = {
@@ -319,7 +337,7 @@ mod runner {
                                 Ok(()) => (
                                     "complete",
                                     format!(
-                                        "挂机已停止：完成 {} 个账号，跳过 {} 个失效账号。",
+                                        "挂机已停止：完成 {} 个账号，跳过 {} 个不可运行的账号。",
                                         st.rotation_view.completed_accounts.len(),
                                         st.rotation_view.skipped_accounts.len()
                                     ),
@@ -355,7 +373,7 @@ mod runner {
 
         fn run_queue(
             &self,
-            mut current: u32,
+            mut current: Option<u32>,
             ids: &[u32],
             labels: &[String],
             tasks: &[String],
@@ -366,13 +384,10 @@ mod runner {
                     return Ok(());
                 }
                 // A known unusable entry can be skipped before closing anything.
-                // A read error, Steam Guard prompt, or unconfirmed identity still stops.
+                // A read error or a login as a different identity is still a hard stop.
                 if !steam::remembered_ids()?.contains(&target) {
                     let mut st = lock(&self.state);
-                    let view = &mut st.rotation_view;
-                    view.skipped_accounts.push(labels[idx].clone());
-                    view.account_order.retain(|id| id != &labels[idx]);
-                    view.total_accounts = view.account_order.len();
+                    skip_account(&mut st.rotation_view, &labels[idx], false);
                     st.push_log(
                         "warn",
                         "[Steam 换号] 跳过一个 Steam 不再记住的账号，继续后续队列",
@@ -381,14 +396,25 @@ mod runner {
                 }
                 set_account(&mut lock(&self.state).rotation_view, &labels[idx]);
                 let mut game_ready = false;
-                if current != target {
+                if current != Some(target) {
                     self.queue_message("switching", &format!("正在切换到第 {} 个账号", idx + 1));
-                    steam::switch_and_launch(current, target, cancel, |stage| {
+                    match steam::switch_and_launch(current, target, cancel, |stage| {
                         self.queue_message("switching", stage)
-                    })?;
-                    game_ready = true;
+                    })? {
+                        steam::SwitchOutcome::GameStarted => game_ready = true,
+                        steam::SwitchOutcome::LoginNotConfirmed => {
+                            let mut st = lock(&self.state);
+                            skip_account(&mut st.rotation_view, &labels[idx], true);
+                            st.push_log("error", format!(
+                                "[Steam 换号] 第 {} 个账号未确认登录（可能需要 Steam Guard 或重新登录），已跳过；未启动游戏",
+                                idx + 1
+                            ));
+                            current = None;
+                            continue;
+                        }
+                    }
                 }
-                current = target;
+                current = Some(target);
                 for (task_idx, task) in tasks.iter().enumerate() {
                     if cancel.load(Ordering::Acquire) {
                         return Ok(());
@@ -453,6 +479,24 @@ mod runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_skip_removes_only_that_account_and_preserves_the_next_one() {
+        let mut view = QueueView {
+            account_order: ["a", "b", "c"].into_iter().map(str::to_owned).collect(),
+            completed_accounts: vec!["a".to_owned()],
+            total_accounts: 3,
+            ..QueueView::default()
+        };
+        set_account(&mut view, "b");
+        skip_account(&mut view, "b", true);
+        assert_eq!(view.account_order, ["a", "c"]);
+        assert_eq!(view.completed_accounts, ["a"]);
+        assert_eq!(view.login_unconfirmed_accounts, ["b"]);
+        assert_eq!(view.skipped_accounts, ["b"]);
+        assert_eq!(view.total_accounts, 2);
+        assert_eq!(view.account_id, None);
+    }
 
     #[test]
     fn card_completion_waits_for_all_selected_tasks() {

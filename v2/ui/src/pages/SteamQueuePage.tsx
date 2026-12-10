@@ -174,6 +174,7 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
               const position = displayedIds.indexOf(account.id);
               const done = view?.completed_accounts.includes(account.id);
               const wasSkipped = skipped.includes(account.id);
+              const needsLogin = view?.login_unconfirmed_accounts?.includes(account.id);
               const checked = account.remembered && accountIds.includes(account.id);
               const current = active && view?.account_id === account.id;
               const badge = current ? "处理中" : (!active && account.current ? "当前登录" : account.remembered ? "Steam 已记住" : "需先记住登录");
@@ -192,6 +193,7 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
                     <span className="block truncate text-xs" style={{ color: "var(--text-secondary)" }}>
                       {position >= 0 && checked ? `${position + 1} · ` : ""}{badge} · {account.id.slice(-4)}
                     </span>
+                    {needsLogin && <span className="block text-xs" style={{ color: "var(--warn)" }}>未确认登录，可能需要验证</span>}
                   </span>
                   {(done || wasSkipped) && <span className="pointer-events-none absolute right-1 top-4 -rotate-12 rounded-md border px-2 py-0.5 text-sm font-bold"
                     style={{ color: wasSkipped ? "var(--warn)" : "var(--accent)", background: "var(--surface-elevated)" }}>

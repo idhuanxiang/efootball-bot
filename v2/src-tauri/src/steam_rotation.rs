@@ -220,6 +220,46 @@ fn verified_login(observed: Option<u32>, expected: u32) -> Result<bool, String> 
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginProgress {
+    Wait,
+    Confirmed,
+    NotConfirmed,
+}
+
+/// Only a running Steam client without a verified login can be skipped.
+/// A wrong identity, a dead client or a surprise game are hard stops.
+fn check_login_progress(
+    observed: Option<u32>,
+    target: u32,
+    deadline: bool,
+    steam_running: bool,
+    game_running: bool,
+) -> Result<LoginProgress, String> {
+    if verified_login(observed, target)? {
+        if game_running {
+            return Err("游戏在登录核验前已自行启动，未恢复任务".into());
+        }
+        return Ok(LoginProgress::Confirmed);
+    }
+    if !deadline {
+        return Ok(LoginProgress::Wait);
+    }
+    if !steam_running {
+        return Err("Steam 客户端未成功启动，停止换号".into());
+    }
+    if game_running {
+        return Err("Steam 登录未核验但游戏正在运行，停止换号".into());
+    }
+    Ok(LoginProgress::NotConfirmed)
+}
+
+#[cfg(windows)]
+pub enum SwitchOutcome {
+    GameStarted,
+    LoginNotConfirmed,
+}
+
 #[cfg(windows)]
 #[path = "steam_rotation/platform.rs"]
 mod platform;
@@ -283,6 +323,24 @@ mod tests {
         assert_eq!(ids, original);
         prioritize_current(&mut ids, false, 1);
         assert_eq!(ids, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn unverified_login_skips_only_after_deadline_and_wrong_account_stops() {
+        use LoginProgress::*;
+        assert_eq!(check_login_progress(None, 2, false, true, false), Ok(Wait));
+        assert_eq!(
+            check_login_progress(None, 2, true, true, false),
+            Ok(NotConfirmed)
+        );
+        assert!(check_login_progress(Some(1), 2, true, true, false).is_err());
+        assert!(check_login_progress(None, 2, true, false, false).is_err());
+        assert!(check_login_progress(None, 2, true, true, true).is_err());
+        assert!(check_login_progress(Some(2), 2, true, true, true).is_err());
+        assert_eq!(
+            check_login_progress(Some(2), 2, false, true, false),
+            Ok(Confirmed)
+        );
     }
 
     #[test]
