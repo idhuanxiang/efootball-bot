@@ -14,6 +14,7 @@ pub enum UiOcrRequest {
     Difficulty(&'static str, bool),
     Division,
     AiCategory,
+    WeeklyFirstChallenge,
 }
 
 fn cx(w: &Word) -> f32 {
@@ -58,6 +59,7 @@ impl UiOcrRequest {
             Self::Difficulty(_, false) => (0.01, 0.20, 0.25, 0.89),
             Self::Division => (0.06, 0.01, 0.36, 0.22),
             Self::AiCategory => (0.06, 0.30, 0.35, 0.63),
+            Self::WeeklyFirstChallenge => (0.070, 0.185, 0.195, 0.375),
         };
         Region { x0, y0, x1, y1 }
     }
@@ -103,6 +105,11 @@ impl UiOcrRequest {
                 (digits.bytes().all(|c| c.is_ascii_digit())
                     && digits.parse::<u8>().is_ok_and(|n| (1..=10).contains(&n)))
                 .then_some(norm)
+            }
+            Self::WeeklyFirstChallenge => {
+                // 只接受完整 01；残字不补成编号，交由焦点兜底。
+                (norm.eq_ignore_ascii_case("o1") || norm == "01")
+                    .then(|| "01".to_owned())
             }
             Self::AiCategory => {
                 let text = norm.to_ascii_lowercase();
@@ -200,6 +207,30 @@ mod tests {
             0.66
         )]))
         .is_none());
+    }
+
+    #[test]
+    fn weekly_first_challenge_crop_recovers_only_the_complete_number() {
+        let frame = frame();
+        let obs = Observation::default();
+        for label in ["0", "1C", "02"] {
+            assert!(recover(&frame, &obs, UiOcrRequest::WeeklyFirstChallenge, |_| {
+                Some(vec![word(label, 0.22, 0.15)])
+            })
+            .is_none());
+        }
+        let recovered = recover(&frame, &obs, UiOcrRequest::WeeklyFirstChallenge, |crop| {
+            assert!(crop.w < frame.w / 5 && crop.h < frame.h / 4);
+            let mut w = word("O1", 0.18, 0.13);
+            w.h = 0.55;
+            Some(vec![w])
+        }).unwrap();
+        assert_eq!(recovered.text, "01");
+        let cards = crate::scenarios::weekly::scan_challenge_cards(&Observation {
+            words: vec![recovered],
+            ..obs
+        });
+        assert_eq!(cards.first().map(|c| c.index), Some(1));
     }
 
     #[test]

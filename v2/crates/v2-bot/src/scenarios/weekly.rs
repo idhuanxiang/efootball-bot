@@ -45,6 +45,15 @@ use crate::{BotAction, Observation, Scenario};
 /// Normal completion, not a recovery failure or an operator interruption.
 pub const WEEKLY_COMPLETED_STOP_REASON: &str = "周活动已全部刷完，自动停止挂机";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChallengeProbe {
+    Ready,
+    Homed(u8),
+    Awaiting { polls: u8, wrong: Option<(WkScreen, MenuScreen)> },
+    Consumed,
+    BackSent,
+}
+
 /// 周活动菜单侧界面（C# `WkScreen`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WkScreen {
@@ -614,6 +623,7 @@ pub struct WeeklyScenario {
     challenge_highest: i32,
     challenge_tail_probes: u8,
     challenge_attempts: i32,
+    challenge_probe: ChallengeProbe,
     pick_random_pressed: bool,
     pick_same_frames: i32,
     pick_next_attempts: i32,
@@ -690,6 +700,7 @@ impl WeeklyScenario {
             challenge_highest: 0,
             challenge_tail_probes: 0,
             challenge_attempts: 0,
+            challenge_probe: ChallengeProbe::Ready,
             pick_random_pressed: false,
             pick_same_frames: 0,
             pick_next_attempts: 0,
@@ -1659,6 +1670,86 @@ impl WeeklyScenario {
         self.challenge_checked.clear();
         self.challenge_highest = 0;
         self.challenge_tail_probes = 0;
+        self.challenge_probe = ChallengeProbe::Ready;
+    }
+
+    fn challenge_probe_context(obs: &Observation) -> bool {
+        !obs.evidence_stale
+            && !obs.mostly_black
+            && !obs.probes.dialog_panel_on_black
+            && obs.contains_joined("挑战清单")
+            && obs.contains_joined("返回")
+            && !has_ocr_ok_button(obs)
+    }
+
+    fn challenge_first_focus(obs: &Observation) -> bool {
+        Self::challenge_probe_context(obs)
+            && obs.probes.weekly_challenge_first_focused
+            && !obs.probes.weekly_challenge_locks[0]
+            && !obs.probes.weekly_challenge_checks[0]
+    }
+
+    fn stop_challenge_probe(&mut self, reason: &str) -> BotAction {
+        self.challenge_probe = ChallengeProbe::Consumed;
+        self.stop_requested = true;
+        self.stop_reason = Some(reason.into());
+        BotAction::Nothing
+    }
+
+    // Hold the action until a fresh page establishes the result. A generic
+    // HasConfirm/LeaguePage classification is not evidence of a wrong page.
+    fn verify_challenge_probe(
+        &mut self, wk: WkScreen, ml: MenuScreen, obs: &Observation,
+    ) -> Option<BotAction> {
+        if self.challenge_probe == ChallengeProbe::BackSent {
+            return Some(self.stop_challenge_probe("挑战卡试按 A 后进入了错误页面，已按 B 返回并停止周活动"));
+        }
+        let ChallengeProbe::Awaiting { polls, wrong: previous_wrong } = self.challenge_probe else {
+            return None;
+        };
+        if obs.evidence_stale || obs.mostly_black {
+            return Some(BotAction::Wait(300));
+        }
+        if wk == WkScreen::EventsList || ml == MenuScreen::MainMenu
+            || (wk == WkScreen::EntryPopup && has_match_tab_row(obs))
+        {
+            return Some(self.stop_challenge_probe("挑战卡试按 A 后已离开挑战流程，已停止周活动，未重进同一活动"));
+        }
+        // Prioritize positive evidence of the actual destination. In particular
+        // a card home can look like the list to the generic classifier.
+        if is_challenge_card_home(obs) || matches!(wk,
+            WkScreen::EventHome | WkScreen::EventSettings | WkScreen::EventDifficulty
+            | WkScreen::RegionSelect | WkScreen::TeamSelect | WkScreen::TeamConfirm
+            | WkScreen::TeamEffortHome | WkScreen::EntryPopup
+            | WkScreen::PlayerCardRestrictPopup | WkScreen::ChallengeUnlockPopup)
+            || (wk == WkScreen::None && ml == MenuScreen::DifficultyPage)
+        {
+            self.challenge_probe = ChallengeProbe::Consumed;
+            self.challenge_attempts = 0;
+            self.logs.push("[周活动] 挑战卡：试按 A 后已确认进入挑战流程".into());
+            if wk != WkScreen::EventDifficulty && ml != MenuScreen::DifficultyPage {
+                // Let the normal flow route settings, challenge home, or a
+                // confirmed popup/selection page. Don't synthesize a card ID.
+                self.set_phase(WkPhase::Flow);
+            }
+            return None;
+        }
+        let wrong = (matches!(wk, WkScreen::EventIntro | WkScreen::AdvicePanel | WkScreen::MatchHistory)
+            || (wk == WkScreen::None
+                && (is_intro_detail_panel(obs) || looks_like_league_home(obs) || is_tournament_page(obs)
+                    || classify_ai_ladder(obs) != AlScreen::None
+                    || matches!(ml, MenuScreen::PointsPage | MenuScreen::ItemList))))
+            .then_some((wk, ml));
+        if wrong.is_some() && wrong == previous_wrong {
+            self.challenge_probe = ChallengeProbe::BackSent;
+            self.logs.push(format!("[周活动] 挑战卡：试按 A 后确认进入错误页面（{wk:?}/{ml:?}），按 B 返回"));
+            return Some(BotAction::Back.with_wait(1200));
+        }
+        if polls >= 5 {
+            return Some(self.stop_challenge_probe("挑战卡试按 A 后未确认进入，已停止周活动，未按 B 退回"));
+        }
+        self.challenge_probe = ChallengeProbe::Awaiting { polls: polls + 1, wrong };
+        Some(BotAction::Wait(650))
     }
 
     /// ChallengeList 阶段：逐卡进卡，确认右侧没有更多卡后再退出。
@@ -1751,9 +1842,45 @@ impl WeeklyScenario {
                 return Some(self.stop_unconfirmed_challenge(index));
             }
         }
-        if cards.is_empty() && self.challenge_attempts < 3 {
-            self.challenge_attempts += 1;
-            return Some(BotAction::Wait(800));
+        // A missing first card is not the tail of the list. Card 02 may
+        // still be readable and locked, as in the reported Tiny frames.
+        let missing_first = self.challenge_pending.is_none()
+            && self.challenge_tried.is_empty()
+            && self.challenge_checked.is_empty()
+            && !cards.iter().any(|card| card.index == 1)
+            && (Self::challenge_first_focus(obs)
+                || matches!(self.challenge_probe, ChallengeProbe::Homed(_))
+                || !cards.iter().any(|card| !card.locked && !card.checked));
+        if missing_first || cards.is_empty() {
+            if obs.evidence_stale || obs.mostly_black {
+                return Some(BotAction::Wait(300));
+            }
+            if self.challenge_attempts < 3 {
+                self.challenge_attempts += 1;
+                return Some(BotAction::Wait(800));
+            }
+            if missing_first {
+                match self.challenge_probe {
+                    ChallengeProbe::Ready if Self::challenge_probe_context(obs) => {
+                        self.challenge_probe = ChallengeProbe::Homed(0);
+                        self.logs.push("[周活动] 挑战卡：编号未读全，左移归位后重新核验首卡".into());
+                        self.seq.push_n(BotAction::DpadLeft, 6);
+                        self.seq.push(BotAction::Wait(650));
+                        return self.seq.next();
+                    }
+                    ChallengeProbe::Homed(_) if Self::challenge_first_focus(obs) => {
+                        self.challenge_probe = ChallengeProbe::Awaiting { polls: 0, wrong: None };
+                        self.logs.push("[周活动] 挑战卡：首卡白底高亮且无锁无勾，试按一次 A 并核验新页面".into());
+                        return Some(BotAction::Confirm.with_wait(1800));
+                    }
+                    ChallengeProbe::Homed(polls) if polls < 2 => {
+                        self.challenge_probe = ChallengeProbe::Homed(polls + 1);
+                        return Some(BotAction::Wait(650));
+                    }
+                    _ => {}
+                }
+                return Some(self.stop_challenge_probe("挑战卡编号未读全，无法确认可进入的卡，已停止周活动，未退出重进"));
+            }
         }
         let next = cards.iter().find(|card| {
             self.challenge_pending.map_or_else(
@@ -1763,8 +1890,7 @@ impl WeeklyScenario {
         });
         let Some(card) = next else {
             if self.challenge_highest == 0 {
-                self.set_phase(WkPhase::ChallengeRetreat);
-                return Some(BotAction::Back);
+                return Some(self.stop_challenge_probe("挑战清单未取得可靠卡号，已停止周活动"));
             }
             if !cards.iter().any(|card| card.index == self.challenge_highest) {
                 self.challenge_attempts += 1;
@@ -1876,6 +2002,18 @@ impl Scenario for WeeklyScenario {
     fn ui_ocr_request(&self, obs: &Observation, cfg: &AppConfig) -> Option<crate::ui_ocr::UiOcrRequest> {
         use crate::ui_ocr::UiOcrRequest;
         let page = classify_weekly(obs);
+        if self.phase == WkPhase::ChallengeList
+            && page == WkScreen::ChallengeList
+            && ((self.challenge_probe == ChallengeProbe::Ready && self.challenge_attempts < 3)
+                || (matches!(self.challenge_probe, ChallengeProbe::Homed(_)) && self.seq.is_empty()))
+            && self.challenge_pending.is_none()
+            && self.challenge_tried.is_empty()
+            && self.challenge_checked.is_empty()
+            && Self::challenge_first_focus(obs)
+            && !scan_challenge_cards(obs).iter().any(|c| c.index == 1)
+        {
+            return Some(UiOcrRequest::WeeklyFirstChallenge);
+        }
         if !self.difficulty_confirm_raised
             && !is_event_difficulty_confirm_popup(obs)
             && !has_ocr_ok_button(obs)
@@ -1944,10 +2082,13 @@ impl Scenario for WeeklyScenario {
 
     fn wants_fresh_ocr(&self) -> bool {
         self.seq.wants_main_menu_ocr()
+            || matches!(self.challenge_probe, ChallengeProbe::Awaiting { .. })
+            || (self.phase == WkPhase::ChallengeList && self.challenge_attempts != 0)
     }
 
     fn suppress_popup_brain(&self, obs: &Observation) -> bool {
-        if (self.hub_step > 0 && self.seq.is_empty()) || classify_weekly(obs) != WkScreen::None
+        if matches!(self.challenge_probe, ChallengeProbe::Awaiting { .. } | ChallengeProbe::BackSent)
+            || (self.hub_step > 0 && self.seq.is_empty()) || classify_weekly(obs) != WkScreen::None
             || (self.difficulty_active && is_event_difficulty_confirm_popup(obs))
         {
             return true;
@@ -1967,7 +2108,13 @@ impl Scenario for WeeklyScenario {
         if let Some(action) = self.seq.dismiss_startup_overlay(obs) {
             return action;
         }
-        let wk = classify_weekly(obs);
+        let mut wk = classify_weekly(obs);
+        if wk == WkScreen::ChallengeList
+            && matches!(self.challenge_probe, ChallengeProbe::Awaiting { .. } | ChallengeProbe::Consumed)
+            && is_challenge_card_home(obs)
+        {
+            wk = WkScreen::EventHome;
+        }
         if matches!(wk, WkScreen::ChallengeList | WkScreen::EventHome | WkScreen::TeamEffortHome
             | WkScreen::EventSettings | WkScreen::EventDifficulty
             | WkScreen::RegionSelect | WkScreen::TeamSelect)
@@ -1980,6 +2127,9 @@ impl Scenario for WeeklyScenario {
         } else {
             MenuScreen::Unknown
         };
+        if let Some(action) = self.verify_challenge_probe(wk, ml, obs) {
+            return action;
+        }
         self.seq.reset_main_menu_on_exit(ml);
         if let Some(action) = self.seq.wait_for_match_hub() {
             return action;

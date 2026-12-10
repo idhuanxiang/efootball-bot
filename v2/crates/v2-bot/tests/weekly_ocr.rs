@@ -182,3 +182,152 @@ fn sampling_consumer_gets_exact_capture_and_rejects_cached_evidence() {
     engine.run_step(&mut capture, &mut vision, &mut NoInput).unwrap();
     assert_eq!(capture.returned, vec![bgra]);
 }
+
+#[test]
+fn weekly_challenge_unreadable_first_card_replays_visual_focus_and_bounded_recovery() {
+    use v2_bot::probes::compute_screen_probes;
+    use v2_bot::Word;
+
+    fn word(text: &str, x: f32, y: f32, h: f32) -> Word {
+        Word { text: text.into(), x, y, h, w: 0.12, score: 0.9 }
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let dir = root.join("tests/EfootballBot.Tests/TestData/weekly");
+    let read_frame = |name: &str| {
+        let (bgra, w, h) = load_image_bgra(&dir.join(name)).unwrap();
+        Frame { w, h, stride: w * 4, bgra, dbg: String::new() }
+    };
+    // Use the real game screenshot; inject the incomplete words from the
+    // feedback instead of assuming our local OCR will reproduce the miss.
+    let words = vec![
+        word("挑战清单", 0.06, 0.08, 0.06),
+        word("0", 0.08, 0.22, 0.11),
+        word("1C", 0.11, 0.22, 0.11),
+        word("以1胜为目标", 0.09, 0.38, 0.05),
+        word("返回", 0.06, 0.93, 0.04),
+    ];
+    let o = Observation {
+        probes: compute_screen_probes(&read_frame("challenge_list.png"), &words),
+        words,
+        ..Default::default()
+    };
+    let c = AppConfig::default();
+    assert!(o.probes.weekly_challenge_first_focused);
+    assert!(!o.probes.weekly_challenge_locks[0]);
+    assert!(o.probes.weekly_challenge_locks[1]);
+
+    let begin = |obs: &Observation| {
+        let mut scenario = WeeklyScenario::new();
+        assert_eq!(scenario.step(obs, &c), BotAction::Wait(800));
+        assert!(scenario.ui_ocr_request(obs, &c).is_some());
+        for _ in 0..3 {
+            assert_eq!(scenario.step(obs, &c), BotAction::Wait(800));
+        }
+        for _ in 0..6 {
+            assert_eq!(scenario.step(obs, &c), BotAction::DpadLeft);
+        }
+        assert_eq!(scenario.step(obs, &c), BotAction::Wait(650));
+        scenario
+    };
+
+    let mut scenario = begin(&o);
+    assert_eq!(scenario.step(&o, &c), BotAction::Confirm.with_wait(1800));
+    assert!(scenario.suppress_popup_brain(&Observation::default()));
+    let stale = Observation { evidence_stale: true, ..o.clone() };
+    assert_eq!(scenario.step(&stale, &c), BotAction::Wait(300));
+    // One genuinely wrong frame amid transition noise is insufficient.
+    let wrong = Observation { words: vec![word("参加锦标赛", 0.09, 0.13, 0.05)], ..Default::default() };
+    assert_eq!(scenario.step(&wrong, &c), BotAction::Wait(650));
+    assert_eq!(scenario.step(&Observation::default(), &c), BotAction::Wait(650));
+    let difficulty = Observation {
+        words: vec![
+            word("选择赛事等级", 0.08, 0.10, 0.05),
+            word("新手", 0.08, 0.26, 0.04),
+            word("业余", 0.08, 0.38, 0.04),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(classify_weekly(&difficulty), WkScreen::EventDifficulty);
+    assert!(!scenario.step(&difficulty, &c).is_back());
+    assert!(scenario.take_pending_logs().iter().any(|l| l.contains("已确认进入挑战流程")));
+    assert!(!scenario.should_stop());
+
+    let mut wrong_scenario = begin(&o);
+    assert!(wrong_scenario.step(&o, &c).is_confirm());
+    assert_eq!(wrong_scenario.step(&wrong, &c), BotAction::Wait(650));
+    assert_eq!(wrong_scenario.step(&wrong, &c), BotAction::Back.with_wait(1200));
+    assert_eq!(wrong_scenario.step(&o, &c), BotAction::Nothing);
+    assert!(wrong_scenario.should_stop());
+    assert!(wrong_scenario.done_slots().is_empty());
+
+    let mut unchanged = begin(&o);
+    assert!(unchanged.step(&o, &c).is_confirm());
+    for _ in 0..5 {
+        assert_eq!(unchanged.step(&o, &c), BotAction::Wait(650));
+    }
+    assert_eq!(unchanged.step(&o, &c), BotAction::Nothing);
+    assert!(unchanged.should_stop());
+    assert!(unchanged.done_slots().is_empty());
+
+    // Re-create the two completion badges at the positions observed in the
+    // user's finished-screen example. Keep the original white left focus.
+    let mut completed_frame = read_frame("challenge_list.png");
+    for (cx, cy) in [(0.334, 0.189), (0.628, 0.205)] {
+        let cx = (cx * f64::from(completed_frame.w)) as i32;
+        let cy = (cy * f64::from(completed_frame.h)) as i32;
+        let r = (0.013 * f64::from(completed_frame.w)) as i32;
+        for y in cy - r..=cy + r {
+            for x in cx - r..=cx + r {
+                if (x - cx).pow(2) + (y - cy).pow(2) <= r.pow(2) {
+                    let i = y as usize * completed_frame.stride as usize + x as usize * 4;
+                    completed_frame.bgra[i..i + 4].copy_from_slice(&[80, 218, 24, 255]);
+                }
+            }
+        }
+    }
+    let completed = Observation {
+        probes: compute_screen_probes(&completed_frame, &o.words),
+        words: o.words.clone(),
+        ..Default::default()
+    };
+    assert!(completed.probes.weekly_challenge_first_focused);
+    assert_eq!(completed.probes.weekly_challenge_checks, [true, true]);
+    let mut no_ocr = WeeklyScenario::new();
+    for _ in 0..20 {
+        let action = no_ocr.step(&completed, &c);
+        assert!(!action.is_confirm() && !action.is_back());
+        if no_ocr.should_stop() { break; }
+    }
+    assert!(no_ocr.should_stop());
+    assert!(no_ocr.done_slots().is_empty(), "don't guess the end of an unreadable list");
+
+    let mut readable_completed = completed.clone();
+    readable_completed.words.extend([
+        word("01", 0.09, 0.22, 0.11),
+        word("02", 0.39, 0.22, 0.11),
+    ]);
+    let mut finished = WeeklyScenario::new();
+    let actions: Vec<_> = (0..24).map(|_| finished.step(&readable_completed, &c)).collect();
+    assert!(!actions.iter().any(BotAction::is_confirm));
+    assert!(actions.iter().any(BotAction::is_back));
+    assert!(finished.done_slots().contains(&finished.slot_index()));
+
+    // A visible locked 02 does not prevent the independent left-card trial.
+    let mut right_number = o.clone();
+    let mut words = o.words.clone();
+    words.push(word("02", 0.39, 0.22, 0.11));
+    right_number.words = words;
+    assert!(begin(&right_number).step(&right_number, &c).is_confirm());
+    for (locked, checked, no_focus) in [(true, false, false), (false, true, false), (false, false, true)] {
+        let mut blocked = o.clone();
+        blocked.probes.weekly_challenge_locks[0] = locked;
+        blocked.probes.weekly_challenge_checks[0] = checked;
+        blocked.probes.weekly_challenge_first_focused = !no_focus;
+        let mut scenario = WeeklyScenario::new();
+        for _ in 0..4 { assert_eq!(scenario.step(&blocked, &c), BotAction::Wait(800)); }
+        for _ in 0..6 { assert_eq!(scenario.step(&blocked, &c), BotAction::DpadLeft); }
+        for _ in 0..3 { assert_eq!(scenario.step(&blocked, &c), BotAction::Wait(650)); }
+        assert_eq!(scenario.step(&blocked, &c), BotAction::Nothing);
+        assert!(scenario.should_stop());
+    }
+}

@@ -132,6 +132,8 @@ pub struct ScreenProbes {
     pub weekly_challenge_locks: [bool; 2],
     /// 挑战清单左右卡位绿勾探针（C# `WeeklyBrain.DetectChallengeCheck`）。
     pub weekly_challenge_checks: [bool; 2],
+    /// 挑战清单首卡白底焦点（仅供缺卡号的周活动分支使用）。
+    pub weekly_challenge_first_focused: bool,
     /// 周活动介绍页「进入 / 详情」按钮聚焦（C# `WeeklyBrain.DetectFocusedIntroButton`）。
     pub weekly_intro_focus: WeeklyIntroFocus,
     /// 阵容挑战底栏「Y 比赛计划」红色叹号徽章（C# `WeeklyBrain.DetectPlanBadge`）。
@@ -795,6 +797,8 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         not_logged_in_focus: detect_not_logged_in_focus(frame),
         weekly_challenge_locks: weekly_challenge_locks(frame),
         weekly_challenge_checks: weekly_challenge_checks(frame),
+        weekly_challenge_first_focused: words.iter().any(|w| w.text.contains("挑战") || w.text.contains("挑戰"))
+            && weekly_challenge_first_focused(&v),
         weekly_intro_focus: detect_weekly_intro_focus(frame, words),
         weekly_plan_badge: detect_weekly_plan_badge(frame, words),
         weekly_sidebar_focus: detect_weekly_sidebar_focus(frame, words),
@@ -903,6 +907,27 @@ pub fn detect_not_logged_in_focus(frame: &Frame) -> LoginButtonFocus {
 }
 
 const CHALLENGE_SLOT_RIGHTS: [f64; 2] = [0.352, 0.645];
+
+// 首卡内部选两个远离标题、编号及底栏的大白底区域；右卡不得同时亮白。
+fn weekly_challenge_first_focused(v: &BgraView<'_>) -> bool {
+    let white = |x0: f64, x1: f64, y0: f64, y1: f64| {
+        let mut count = 0;
+        for row in 0..5 {
+            for col in 0..5 {
+                let x = x0 + (x1 - x0) * (f64::from(col) + 0.5) / 5.0;
+                let y = y0 + (y1 - y0) * (f64::from(row) + 0.5) / 5.0;
+                let (b, g, r) = v.px((x * v.w as f64) as usize, (y * v.h as f64) as usize);
+                let lo = b.min(g).min(r);
+                let hi = b.max(g).max(r);
+                count += i32::from(lo >= 220 && hi - lo <= 22);
+            }
+        }
+        count
+    };
+    white(0.09, 0.31, 0.53, 0.66) >= 23
+        && white(0.09, 0.31, 0.69, 0.81) >= 23
+        && white(0.39, 0.61, 0.53, 0.81) <= 2
+}
 
 /// 挑战清单左右卡位右下角灰锁图标（C# `WeeklyBrain.DetectChallengeLock`）。
 #[must_use]
