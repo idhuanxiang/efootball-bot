@@ -133,7 +133,7 @@ export default function FeedbackPage({
         <Muted>
           遇到 Bug、流程卡住或有新功能想法，欢迎前往 GitHub Issue 反馈，顺手附上方生成的反馈包（zip）排查更快。简单说明「卡在哪个界面、当时在跑什么模块、大概什么时候发生的」，比单独发压缩包更容易一次定位。
         </Muted>
-        <div className="mt-3 flex flex-wrap items-center gap-3">
+        <div className="mt-3 flex flex-wrap items-center gap-3 [&>button]:h-10 [&>button]:w-28 [&>button]:shrink-0">
           <AccentButton onClick={() => void openFeedbackLink(ISSUES_URL, "已在浏览器中打开 Issues 页")}>
             提交 Issue
           </AccentButton>
@@ -141,7 +141,7 @@ export default function FeedbackPage({
             {ISSUES_URL}
           </span>
         </div>
-        <div className="mt-3 flex flex-wrap items-center gap-3">
+        <div className="mt-3 flex flex-wrap items-center gap-3 [&>button]:h-10 [&>button]:w-28 [&>button]:shrink-0">
           <GhostButton onClick={() => void openFeedbackLink(FEEDBACK_GROUP_URL, "已在浏览器中打开反馈Q群")}>
             反馈Q群
           </GhostButton>

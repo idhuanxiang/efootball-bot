@@ -81,14 +81,14 @@ const FALLBACK_MODULES: BotModule[] = [
   },
   {
     id: "intlweekly",
-    display_name: "周活动",
-    summary: "周活动：活动列表/介绍页/挑战清单/阵容挑战/赛后活动地图",
+    display_name: "每周活动",
+    summary: "每周活动：活动列表/介绍页/挑战清单/阵容挑战/赛后活动地图",
     handoff_eligible: false,
   },
   {
     id: "intlladder",
-    display_name: "AI天梯联赛",
-    summary: "AI 天梯联赛：组别主页→比赛循环",
+    display_name: "AI排位",
+    summary: "AI排位：组别主页→比赛循环",
     handoff_eligible: true,
   },
   {
@@ -117,15 +117,14 @@ function formatElapsedMs(ms: number): string {
 const START_CONFIRMED_KEY = "efootball-bot.start-confirmed";
 const RAIL_WIDTH_KEY = "efootball-bot.rail-width";
 
-type LeftId = "prematch" | "intl" | "intlweekly" | "intlladder" | "stud" | "task-queue";
+type LeftId = "prematch" | "intl" | "intlweekly" | "intlladder" | "stud";
 
 const LEFT_ITEMS: { id: LeftId; name: string; icon: string }[] = [
   { id: "prematch", name: "赛前快捷设置", icon: "sliders" },
   { id: "intl", name: "我的联赛", icon: "trophy" },
-  { id: "intlweekly", name: "周活动", icon: "calendar" },
-  { id: "intlladder", name: "AI 天梯联赛", icon: "trend" },
+  { id: "intlweekly", name: "每周活动", icon: "calendar" },
+  { id: "intlladder", name: "AI排位", icon: "trend" },
   { id: "stud", name: "种马培训", icon: "user" },
-  { id: "task-queue", name: "自动切换", icon: "sliders" },
 ];
 
 const MODULE_META: Record<
@@ -133,15 +132,15 @@ const MODULE_META: Record<
   { title: string; desc: string }
 > = {
   intl: {
-    title: "我的联赛挂机",
+    title: "我的联赛",
     desc: "自动核对难度、按需购买加成道具，全程打完「我的联赛」并支持满级换人",
   },
   intlweekly: {
-    title: "周活动挂机",
-    desc: "自动刷完各类周活动，拿满主要奖励后继续下一项活动",
+    title: "每周活动",
+    desc: "自动刷完各类每周活动，拿满主要奖励后继续下一项活动",
   },
   intlladder: {
-    title: "AI天梯联赛挂机",
+    title: "AI排位",
     desc: "自动进行「eFootball™联赛·对阵 AI」循环冲分，达到目标组别自动停止",
   },
   intlstudbuy: {
@@ -601,14 +600,15 @@ const BotRailLog = memo(function BotRailLog({ tall }: { tall?: boolean }) {
 });
 
 const ModuleSettings = memo(function ModuleSettings({
-  selected, draft, patch, studTab,
+  selected, draft, patch, studTab, onSwapTutorial,
 }: {
   selected: LeftId;
   draft: AppConfig;
   patch: (update: (draft: AppConfig) => void) => void;
   studTab: "buy" | "train";
+  onSwapTutorial: () => void;
 }) {
-  if (selected === "intl") return <MyLeagueRunSettings draft={draft} patch={patch} />;
+  if (selected === "intl") return <MyLeagueRunSettings draft={draft} patch={patch} onSwapTutorial={onSwapTutorial} />;
   if (selected === "intlweekly") return <WeeklyRunSettings draft={draft} patch={patch} />;
   if (selected === "intlladder") return <LadderRunSettings draft={draft} patch={patch} />;
   if (selected === "stud") {
@@ -628,11 +628,13 @@ async function saveModuleConfig(draft: AppConfig, baseline: string | null) {
 export default function BotPage({
   initialModule,
   onSelectedChange,
+  onSwapTutorial,
 }: {
   initialModule?: string | null;
   /** 外壳已渲染全局左导航轨道时置 true，页内不再重复一份模块列表。 */
   /** 上报当前选中的模块，供全局左栏高亮（页内切模块时也要同步）。 */
   onSelectedChange?: (id: string) => void;
+  onSwapTutorial: () => void;
 }) {
   const [modules, setModules] = useState<BotModule[]>([]);
   // 模块清单来源/加载态只用于内部判定，左栏按原版不再显示加载提示。
@@ -766,7 +768,7 @@ export default function BotPage({
   // 首页快捷卡 / 上次模块切换跳过来时选中对应模块；"prematch" 为赛前设置。
   useEffect(() => {
     if (!initialModule) return;
-    if (initialModule === "prematch" || initialModule === "task-queue") pickModule(initialModule);
+    if (initialModule === "prematch" || initialModule === "task-queue") pickModule("prematch");
     else if (initialModule === "intlstudbuy") {
       setStudTab("buy");
       pickModule("stud");
@@ -804,7 +806,7 @@ export default function BotPage({
     prevRunningRef.current = status.running;
     const pickedRecently = Date.now() - lastUserPickRef.current < 5000;
     if (
-      selected !== "task-queue" && status.active_scenario &&
+      selected !== "prematch" && status.active_scenario &&
       !pickedRecently &&
       (scenarioChanged || runningChanged)
     ) {
@@ -915,7 +917,7 @@ export default function BotPage({
 
   /** 左栏选中项对应的实际启动场景 id（种马按页签分购买/培训两个入口）。 */
   const effectiveModuleId =
-    selected === "prematch" || selected === "task-queue"
+    selected === "prematch"
       ? null
       : selected === "stud"
         ? studTab === "buy"
@@ -1202,7 +1204,7 @@ export default function BotPage({
   return (
     <>
     <div className="bot-layout">
-        {/* 左栏：赛前设置、四个模块，最后是任务编排 */}
+        {/* 左栏：赛前快捷设置与四个功能模块 */}
         <SideList
           title="游戏模块"
           responsive
@@ -1220,26 +1222,27 @@ export default function BotPage({
               id: item.id,
               name: item.name,
               icon: <ModuleIcon icon={item.icon} />,
-              badge: itemRunning || (item.id === "task-queue" && status?.steam_rotation_active) ? "运行中" : undefined,
+              badge: itemRunning ? "运行中" : undefined,
             };
           })}
         />
         {/* 中栏：模块内容（独立纵向滚动） */}
         <div className="bot-content">
           {selected === "prematch" ? (
-            <Card>
-              <SectionTitle>赛前快捷设置</SectionTitle>
-              <Muted>
-                挂机前快速启动游戏或打开官方 Settings 工具，调好 720p 窗口化与键位
-              </Muted>
-              <div className="mt-3">
-                <PreMatch />
-              </div>
-            </Card>
-          ) : selected === "task-queue" ? (
-            <>
-              <TaskQueuePanel settings={config} running={Boolean(status?.steam_rotation_active)} />
-            </>
+            <div className="flex min-w-0 flex-col gap-3">
+              <Card>
+                <SectionTitle>赛前快捷设置</SectionTitle>
+                <Muted>挂机前快速启动游戏或打开官方 Settings 工具，调好 720p 窗口化与键位</Muted>
+                <div className="mt-3">
+                  <PreMatch />
+                </div>
+              </Card>
+              <TaskQueuePanel
+                settings={config}
+                running={Boolean(status?.steam_rotation_active)}
+                botBusy={Boolean(busy || status?.running || status?.session_phase === "starting" || status?.stop_pending)}
+              />
+            </div>
           ) : meta && selectedModule ? (
             <>
               <Card>
@@ -1410,6 +1413,7 @@ export default function BotPage({
                       draft={config}
                       patch={patch}
                       studTab={studTab}
+                      onSwapTutorial={onSwapTutorial}
                     />
                   </div>
                 ) : (

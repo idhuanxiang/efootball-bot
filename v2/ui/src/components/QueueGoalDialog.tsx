@@ -10,10 +10,10 @@ export function queueGoalIssue(error: string): QueueGoalIssue | null {
   if (start === -1) return null;
   const messages = error.slice(start + prefix.length).trim().split("；").filter(Boolean);
   const first = messages[0] ?? "";
-  const target = first.includes("AI 天梯联赛") ? "intlladder"
+  const target = /AI\s*天梯联赛|AI\s*排位/.test(first) ? "intlladder"
     : first.includes("购买") ? "intlstudbuy"
     : first.includes("种马") ? "intlstudtrain" : "intl";
-  return { messages, target };
+  return { messages: messages.map((message) => message.replace(/AI\s*天梯联赛/g, "AI排位")), target };
 }
 
 export default function QueueGoalDialog({ issue, onClose, onGo }: {

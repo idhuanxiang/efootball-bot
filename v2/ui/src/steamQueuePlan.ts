@@ -2,8 +2,8 @@ import type { AppConfig } from "./api";
 
 export const CORE_TASKS = [
   { key: "intl", title: "我的联赛", icon: "trophy" },
-  { key: "intlweekly", title: "周活动", icon: "calendar" },
-  { key: "intlladder", title: "AI 天梯联赛", icon: "trend" },
+  { key: "intlweekly", title: "每周活动", icon: "calendar" },
+  { key: "intlladder", title: "AI排位", icon: "trend" },
   { key: "stud", title: "种马培训", icon: "user" },
 ] as const;
 
@@ -33,7 +33,7 @@ export function taskSummary(cfg: AppConfig, key: CoreTask, stud: StudTask): stri
     ].filter(Boolean).join(" 或 ");
   }
   if (key === "intlweekly") {
-    return positive(cfg.Weekly?.StopAfterMatches) ? `完成 ${cfg.Weekly?.StopAfterMatches} 场或刷完活动` : "刷完周活动";
+    return positive(cfg.Weekly?.StopAfterMatches) ? `完成 ${cfg.Weekly?.StopAfterMatches} 场或刷完活动` : "刷完每周活动";
   }
   if (key === "intlladder") {
     const c = cfg.AiLadder;

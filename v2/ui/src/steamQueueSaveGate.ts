@@ -1,6 +1,6 @@
 /** Serialize queue writes across page navigation. Starting waits for the most
  * recent write and doesn't silently use stale values after a failed save. */
-type QueueField = "enabled" | "accounts" | "tasks" | "manualOrder";
+type QueueField = "enabled" | "accounts" | "tasks" | "manualOrder" | "taskQueueEnabled";
 
 export function createSteamQueueSaveGate() {
   let tail: Promise<void> = Promise.resolve();
@@ -25,4 +25,12 @@ export function createSteamQueueSaveGate() {
   }
 
   return { write, wait };
+}
+
+export function hasBlockingQueueSaveFailure(
+  failed: ReadonlySet<QueueField>, switchAccounts: boolean, switchTasks: boolean,
+): boolean {
+  return failed.has("enabled") || failed.has("taskQueueEnabled")
+    || (switchAccounts && (failed.has("accounts") || failed.has("manualOrder")))
+    || (switchTasks && failed.has("tasks"));
 }

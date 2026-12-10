@@ -118,7 +118,7 @@ export function LanPanel({
   const token = monitor?.Token ?? "";
 
   return (
-    <span className="flex max-w-[680px] flex-col items-start gap-2">
+    <div className="flex w-full min-w-0 max-w-[680px] flex-col items-start gap-2">
       <span className="flex flex-wrap items-end gap-2 text-sm">
         <Toggle
           label="局域网监控"
@@ -136,10 +136,6 @@ export function LanPanel({
           onChange={(v) => onPatch((m) => ({ ...m, Port: v }))}
         />
       </span>
-      <Muted>
-        同一 WiFi 下手机访问 http://本机IP:{port}/?t=token
-        可看实时日志、对局动态并远程暂停/继续/单步（仅监听局域网，不上传任何数据）。
-      </Muted>
       <label
         className="flex flex-col items-start gap-1 text-xs"
         style={{ color: "var(--text-muted)" }}
@@ -148,17 +144,18 @@ export function LanPanel({
         <input
           value={token}
           aria-label="局域网监控 Token"
-          placeholder="Token（留空 = 只允许查看、禁止操作）"
+          placeholder="选填"
           onChange={(e) =>
             onPatch((m) => ({ ...m, Token: e.target.value }))
           }
-          className="w-72 rounded-lg px-3 py-2 text-sm outline-none"
+          className="w-72 max-w-full rounded-lg px-3 py-2 text-sm outline-none"
           style={{
             background: "var(--side-left)",
             color: "var(--text-primary)",
             border: "1px solid var(--border)",
           }}
         />
+        <span>留空只能查看；设置后可用 Token 暂停、继续或单步。</span>
       </label>
       <span className="flex flex-wrap items-center gap-2">
         {status?.running ? (
@@ -198,11 +195,16 @@ export function LanPanel({
           {msg}
         </span>
       ) : null}
+      <details className="w-full rounded-lg border border-[var(--border)] px-3 py-2 text-xs leading-5"
+        style={{ color: "var(--text-secondary)" }}>
+        <summary className="cursor-pointer font-medium">手机怎么打开？</summary>
+        <p className="mt-2">启动后点「复制地址」，用同一网络下手机的浏览器打开。监控仅在局域网内提供，不会上传日志或对局数据。</p>
+      </details>
       {!enabled ? (
         <Muted>
           服务未启用：先打开上方开关并保存设置，再点“启动服务”（挂机启动时也会自动尝试启动）。
         </Muted>
       ) : null}
-    </span>
+    </div>
   );
 }

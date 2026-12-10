@@ -29,6 +29,7 @@ import BotPage from "./pages/BotPage";
 import LogsPage from "./pages/LogsPage";
 import OverlayPage from "./pages/OverlayPage";
 import AboutPage from "./pages/AboutPage";
+import TutorialPage from "./pages/TutorialPage";
 import LegalPage from "./pages/LegalPage";
 import ToolsPage from "./pages/ToolsPage";
 import type {
@@ -493,7 +494,8 @@ function StartupUpdateWatcher({ onGoUpdate }: { onGoUpdate: () => void }) {
 function Shell() {
   const [page, setPage] = useState<PageId>("home");
   const [botModule, setBotModule] = useState<string | null>(null);
-  const [aboutTab, setAboutTab] = useState<"about" | "legal">("about");
+  const [aboutTab, setAboutTab] = useState<"about" | "tutorial" | "legal">("about");
+  const [focusSwapTutorial, setFocusSwapTutorial] = useState(false);
   const [toolItem, setToolItem] = useState<ToolItem>("settings");
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("anti");
   const [updateTab, setUpdateTab] = useState<UpdateTab>("auto");
@@ -580,6 +582,7 @@ function Shell() {
                   <BotPage
                     initialModule={botModule}
                     onSelectedChange={setBotModule}
+                    onSwapTutorial={() => { setFocusSwapTutorial(true); setAboutTab("tutorial"); setPage("about"); }}
                   />
                 </ErrorBoundary>
               )}
@@ -614,7 +617,7 @@ function Shell() {
                       title="关于"
                       compact
                       active={aboutTab}
-                      onSelect={(id) => setAboutTab(id as "about" | "legal")}
+                      onSelect={(id) => { setFocusSwapTutorial(false); setAboutTab(id as "about" | "tutorial" | "legal"); }}
                       items={[
                         {
                           id: "about",
@@ -632,6 +635,16 @@ function Shell() {
                               aria-hidden="true"
                             >
                               <path d="M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z M12 11.2v5 M12 7.4v.4" />
+                            </svg>
+                          ),
+                        },
+                        {
+                          id: "tutorial",
+                          name: "使用教程",
+                          icon: (
+                            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                              strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                              <path d="M12 6c-3-2-6-2-9-1v14c3-1 6-1 9 1 3-2 6-2 9-1V5c-3-1-6-1-9 1Zm0 0v14" />
                             </svg>
                           ),
                         },
@@ -657,7 +670,7 @@ function Shell() {
                       ]}
                     />
                     <div className="h-full min-h-0 min-w-0 flex-1 overflow-y-auto px-5 py-[18px]">
-                      {aboutTab === "about" ? <AboutPage /> : <LegalPage />}
+                      {aboutTab === "about" ? <AboutPage /> : aboutTab === "tutorial" ? <TutorialPage focusSwap={focusSwapTutorial} onViewLegal={() => { setFocusSwapTutorial(false); setAboutTab("legal"); }} /> : <LegalPage />}
                     </div>
                   </div>
                 </ErrorBoundary>

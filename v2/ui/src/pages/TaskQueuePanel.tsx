@@ -1,18 +1,19 @@
 import { useEffect, useRef, useState } from "react";
-import { friendlyInvokeError, getConfig, steamQueueSave, steamQueueStatus, type AppConfig, type SteamQueueView } from "../api";
+import { friendlyInvokeError, getSteamQueueConfig, steamQueueSave, steamQueueStatus, type AppConfig, type SteamQueueView } from "../api";
 import { ModuleIcon } from "../components/ModuleIcon";
-import { AccentButton, Card, Muted, SectionTitle } from "../components/ui";
+import { AccentButton, Card, Muted, SectionTitle, Toggle } from "../components/ui";
 import { CORE_TASKS, coreKey, moveCard, taskSummary, type CoreTask, type QueueTask, type StudTask } from "../steamQueuePlan";
 
 const initialOrder = CORE_TASKS.map(({ key }) => key);
 const panelBorder = "1px solid var(--border)";
 
-export default function TaskQueuePanel({ settings, running }: { settings: AppConfig | null; running: boolean }) {
+export default function TaskQueuePanel({ settings, running, botBusy }: { settings: AppConfig | null; running: boolean; botBusy: boolean }) {
   const [cfg, setCfg] = useState<AppConfig>();
   const [order, setOrder] = useState<CoreTask[]>(initialOrder);
   const [selected, setSelected] = useState<CoreTask[]>([]);
   const [stud, setStud] = useState<StudTask>("intlstudtrain");
   const [view, setView] = useState<SteamQueueView>();
+  const [enabled, setEnabled] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -20,18 +21,19 @@ export default function TaskQueuePanel({ settings, running }: { settings: AppCon
   const savedPlan = useRef("");
   const [dragOver, setDragOver] = useState<CoreTask | null>(null);
   const active = ["preparing", "switching", "running"].includes(view?.phase ?? "");
-  const locked = active || busy || !cfg;
+  const locked = active || running || botBusy || busy || !cfg;
   const orderedTasks = order.filter((key) => selected.includes(key));
   const queueTasks: QueueTask[] = orderedTasks.map((key) => key === "stud" ? stud : key);
 
   useEffect(() => {
     let gone = false;
-    void getConfig().then((data) => {
+    void getSteamQueueConfig().then((data) => {
       if (gone) return;
       const tasks = data.SteamRotationTasks ?? [];
       const selections = Array.from(new Set(tasks.map(coreKey).filter((k): k is CoreTask => !!k)));
       savedPlan.current = JSON.stringify(tasks);
       setCfg(data);
+      setEnabled(data.TaskQueueEnabled ?? false);
       setSelected(selections);
       setOrder([...selections, ...initialOrder.filter((key) => !selections.includes(key))]);
       setStud(tasks.includes("intlstudbuy") ? "intlstudbuy" : "intlstudtrain");
@@ -75,6 +77,17 @@ export default function TaskQueuePanel({ settings, running }: { settings: AppCon
     finally { setBusy(false); }
   };
 
+  const switchEnabled = async (next: boolean) => {
+    if (locked) return;
+    setBusy(true); setError(""); setNotice("");
+    try {
+      setView(await steamQueueSave(undefined, undefined, queueTasks, undefined, undefined, next));
+      savedPlan.current = planKey;
+      setEnabled(next);
+    } catch (e) { setError(friendlyInvokeError(e)); }
+    finally { setBusy(false); }
+  };
+
   const toggleTask = (key: CoreTask, checked: boolean) => {
     setNotice("");
     setSelected((list) => checked ? list.includes(key) ? list : [...list, key] : list.filter((x) => x !== key));
@@ -82,8 +95,12 @@ export default function TaskQueuePanel({ settings, running }: { settings: AppCon
   const goals = settings ?? cfg;
   return (
         <Card>
-          <SectionTitle>自动切换任务</SectionTitle>
-          <Muted>只有勾选的任务会执行，并按卡片从上到下的顺序运行。拖动卡片右侧把手，或用上下箭头排序。具体参数沿用左栏各功能页。种马会按现有设定购买球员或使用技巧训练道具。</Muted>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <SectionTitle bar={false}><ModuleIcon icon="arrows-right-left" size={18} />自动切换任务</SectionTitle>
+            <Toggle label="启用自动切换任务" checked={enabled} disabled={locked} onChange={(value) => void switchEnabled(value)} />
+          </div>
+          <Muted>开启：点「开始」后，按勾选顺序执行。关闭：在哪个功能页点「开始」，就只跑那个功能。关掉也会保留勾选和排序，不影响「换号」开关。</Muted>
+          <Muted>拖动卡片或用上下箭头排序。具体参数沿用左栏各功能页。</Muted>
           <div className="mt-3 flex flex-col gap-2">
             {order.map((key, idx) => {
               const meta = CORE_TASKS.find((task) => task.key === key)!;
@@ -140,7 +157,7 @@ export default function TaskQueuePanel({ settings, running }: { settings: AppCon
           </div>
           <div className="mt-3 flex flex-wrap items-center gap-2">
             <AccentButton disabled={locked} onClick={() => void save()}>保存任务顺序</AccentButton>
-            {active && <Muted>自动换号正在执行，停止后可修改顺序。</Muted>}
+            {active && <Muted>任务队列正在执行，停止后可修改。</Muted>}
             {error && <p role="alert" className="text-sm" style={{ color: "var(--danger)" }}>{error}</p>}
             {notice && <Muted>{notice}</Muted>}
           </div>

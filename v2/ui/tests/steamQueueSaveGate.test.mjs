@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import ts from "typescript";
 const source = await readFile(new URL("../src/steamQueueSaveGate.ts", import.meta.url), "utf8");
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext } });
-const { createSteamQueueSaveGate } = await import(
+const { createSteamQueueSaveGate, hasBlockingQueueSaveFailure } = await import(
   `data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`
 );
 
@@ -30,4 +30,14 @@ test("an unrelated successful save does not hide a failed ordering change", asyn
   assert.deepEqual([...await gate.wait()], ["manualOrder"]);
   await gate.write(["manualOrder"], async () => {});
   assert.equal((await gate.wait()).size, 0);
+});
+
+test("only settings for active queues can block a start; an unsaved switch always blocks", () => {
+  const tasks = new Set(["tasks"]);
+  const accounts = new Set(["accounts", "manualOrder"]);
+  assert.equal(hasBlockingQueueSaveFailure(tasks, true, false), false);
+  assert.equal(hasBlockingQueueSaveFailure(tasks, false, true), true);
+  assert.equal(hasBlockingQueueSaveFailure(accounts, false, true), false);
+  assert.equal(hasBlockingQueueSaveFailure(accounts, true, false), true);
+  assert.equal(hasBlockingQueueSaveFailure(new Set(["taskQueueEnabled"]), false, false), true);
 });

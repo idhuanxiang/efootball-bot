@@ -2050,8 +2050,8 @@ impl BotHost {
     ) -> Result<BotStatus, String> {
         let mut cfg = self.load_config();
         if lock(&self.state).rotation_owner.is_some() {
-            if cfg.load_failed || cfg.dry_run || !cfg.steam_rotation_enabled {
-                return Err("自动换号已关闭，或影子模式／配置错误阻止了启动".into());
+            if cfg.load_failed || cfg.dry_run || !(cfg.steam_rotation_enabled || cfg.task_queue_enabled) {
+                return Err("任务队列已关闭，或影子模式／配置错误阻止了启动".into());
             }
         }
         // Ignore already saved legacy handoff without deleting it from older configs.
@@ -2600,13 +2600,14 @@ impl BotHost {
         }
         if lock(&self.state).rotation_owner.is_some() && (
             cfg.steam_rotation_accounts != old.steam_rotation_accounts
+            || cfg.task_queue_enabled != old.task_queue_enabled
             || cfg.steam_rotation_tasks != old.steam_rotation_tasks
             || cfg.steam_rotation_manual_order != old.steam_rotation_manual_order
             || cfg.weekly != old.weekly || cfg.my_league != old.my_league
             || cfg.ai_ladder != old.ai_ladder || cfg.stud_training != old.stud_training
             || cfg.dry_run != old.dry_run
         ) {
-            return Err("自动换号运行中，请先停止再修改任务参数或顺序".into());
+            return Err("队列运行中，请先停止再修改任务开关、参数或顺序".into());
         }
         if old.hotkey != cfg.hotkey {
             input_hotkey_config(&cfg.hotkey)?;

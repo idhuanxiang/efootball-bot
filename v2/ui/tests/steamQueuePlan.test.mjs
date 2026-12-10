@@ -25,7 +25,7 @@ test("both unlimited leagues have no usable finish condition", () => {
   assert.equal(taskSummary(config, "intlladder", "intlstudtrain"), "");
   assert.equal(taskSummary({ MyLeague: { StopAfterKeyMatches: 2 } }, "intl", "intlstudtrain"), "完成 2 场关键比赛");
   assert.equal(taskSummary({ AiLadder: { StopAtRating: 1600 } }, "intlladder", "intlstudtrain"), "实力评分达到 1600");
-  assert.equal(taskSummary({}, "intlweekly", "intlstudtrain"), "刷完周活动");
+  assert.equal(taskSummary({}, "intlweekly", "intlstudtrain"), "刷完每周活动");
 });
 
 test("current-first mode does not enroll unchecked accounts or overwrite manual order", () => {

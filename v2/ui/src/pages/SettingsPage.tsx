@@ -1084,6 +1084,16 @@ export default function SettingsPage({
                 {padMsg}
               </span>
             ) : null}
+            <span className="text-sec max-w-full text-left text-xs leading-5">
+              <span className="block font-medium">投放代理失败或手柄没反应？</span>
+              <span className="block">
+                如果提示找不到目录或无法写入，先检查游戏目录和写入权限。
+              </span>
+              <span className="block">
+                如果已投放但游戏没反应，可在 Steam 库右键 eFootball，打开「属性 → 控制器」，
+                选「禁用 Steam 输入」，然后重启游戏再试。只改 eFootball，不用关闭全局 Steam 输入。
+              </span>
+            </span>
           </span>
         ),
       },
@@ -1277,27 +1287,8 @@ export default function SettingsPage({
         section: "通知与远程监控",
         title: "Webhook 通知",
         stack: true,
-        desc: (
-          <>
-            挂机事件（完赛 / 满级 / 异常 / 警告 / 摘要）可实时推送到微信或群机器人；留空不发送，改动下次开始挂机生效。
-            <span className="block">
-              • 系统通知开关开时同时弹 OS 级通知（Windows 通知中心 / Linux D-Bus），不配 Webhook 也能提醒；开始事件每会话只弹一次
-            </span>
-            <span className="block">
-              • 支持 GET 占位（如 {"{msg}"} 或 {"{title}"}/{"{body}"}/{"{instance}"}
-              ，适配 Server酱/PushPlus），无占位符时默认 POST JSON（飞书/钉钉）
-            </span>
-            <span className="block">
-              • 填写企微机器人地址（qyapi.weixin.qq.com）自动转为企微格式；微信免安装可在个人微信绑企微消息
-            </span>
-            <span className="block">
-              • 免费通道有条数上限（如 Server酱免费版 5 条/天），可通过下方「合并分钟」与「每日上限」控量
-            </span>
-          </>
-        ),
-        descText:
-          "挂机事件（完赛 / 满级 / 异常 / 警告 / 摘要）可实时推送到微信或群机器人；留空不发送，改动下次开始挂机生效。系统通知开关开时同时弹 OS 级通知（Windows 通知中心 / Linux D-Bus），不配 Webhook 也能提醒；开始事件每会话只弹一次。支持 GET 占位（如 {msg} 或 {title}/{body}/{instance}，适配 Server酱/PushPlus），无占位符时默认 POST JSON（飞书/钉钉）；填写企微机器人地址（qyapi.weixin.qq.com）自动转为企微格式；微信免安装可在个人微信绑企微消息；免费通道有条数上限（如 Server酱免费版 5 条/天），可通过下方「合并分钟」与「每日上限」控量",
-        keywords: "通知 webhook 推送 远程 监控 notify",
+        desc: "把选中的挂机事件推送到聊天工具。地址留空就不发送 Webhook；改动在下次开始挂机时生效。",
+        keywords: "通知 webhook 推送 远程 监控 notify Server酱 PushPlus 企微 飞书 钉钉 GET POST JSON 系统通知 每日上限",
         paths: [
           "Notify.WebhookUrl", "Notify.InstanceName", "Notify.OnStop", "Notify.OnError",
           "Notify.OnMatchDone", "Notify.OnMaxLevel", "Notify.OnWarnLog",
@@ -1324,7 +1315,7 @@ export default function SettingsPage({
             </label>
           );
           return (
-            <span className="flex min-w-0 max-w-[680px] flex-col items-start gap-2">
+            <div className="flex w-full min-w-0 max-w-[680px] flex-col items-start gap-3">
               <span className="flex flex-wrap items-end gap-2">
                 <label
                   className="flex flex-col gap-1 text-xs"
@@ -1335,7 +1326,7 @@ export default function SettingsPage({
                     value={n.WebhookUrl ?? ""}
                     ariaLabel="Webhook URL"
                     placeholder="Webhook URL（留空不发送）"
-                    widthClass="w-72"
+                    widthClass="w-72 max-w-full"
                     onChange={(v) =>
                       p((c) => {
                         c.Notify = { ...(c.Notify ?? {}), WebhookUrl: v };
@@ -1351,8 +1342,8 @@ export default function SettingsPage({
                   <TextInput
                     value={n.InstanceName ?? ""}
                     ariaLabel="实例名"
-                    placeholder="实例名（多开时区分是哪个号）"
-                    widthClass="w-36"
+                    placeholder="用于区分多个实例"
+                    widthClass="w-44 max-w-full"
                     onChange={(v) =>
                       p((c) => {
                         c.Notify = { ...(c.Notify ?? {}), InstanceName: v };
@@ -1361,13 +1352,16 @@ export default function SettingsPage({
                   />
                 </label>
               </span>
-              <span className="flex flex-wrap justify-start gap-x-3 gap-y-2">
-                {sw("OnStop", "停止时推送")}
-                {sw("OnError", "异常时推送")}
-                {sw("OnMatchDone", "每场完成推送")}
-                {sw("OnMaxLevel", "满级检出推送")}
-                {sw("OnWarnLog", "警告日志推送")}
-                {sw("OnRunningSummary", "运行摘要推送")}
+              <div className="space-y-2">
+                <div className="text-xs font-medium">推送事件</div>
+                <div className="flex flex-wrap gap-x-3 gap-y-2">
+                  {sw("OnStop", "停止时推送")}
+                  {sw("OnError", "异常时推送")}
+                  {sw("OnMatchDone", "每场完成推送")}
+                  {sw("OnMaxLevel", "满级检出推送")}
+                  {sw("OnWarnLog", "警告日志推送")}
+                  {sw("OnRunningSummary", "运行摘要推送")}
+                </div>
                 <label className="flex cursor-pointer items-center gap-1.5 text-sm">
                   <Checkbox
                     checked={n.SystemNotifications ?? true}
@@ -1378,9 +1372,10 @@ export default function SettingsPage({
                     }
                     label="系统通知"
                   />
-                  系统通知（开始/停止/异常/场次/满级弹 OS 通知，不配 Webhook 也能提醒）
+                  系统通知
+                  <span className="text-xs" style={{ color: "var(--text-muted)" }}>不填 Webhook 也能提醒</span>
                 </label>
-              </span>
+              </div>
               <span className="flex flex-wrap items-center gap-2 text-sm" style={{ color: "var(--text-secondary)" }}>
                 合并
                 <NumberField
@@ -1422,7 +1417,7 @@ export default function SettingsPage({
                   }
                 />
               </span>
-              <span className="flex items-center gap-2">
+              <span className="flex flex-wrap items-center gap-2">
                 <GhostButton
                   disabled={notifyBusy}
                   onClick={() => void onNotifyTest(d)}
@@ -1435,17 +1430,27 @@ export default function SettingsPage({
                 >
                   {notifyBusy ? "发送中…" : "测试系统通知"}
                 </GhostButton>
-                {notifyMsg ? (
+              </span>
+              {notifyMsg ? (
                   <span className="min-w-0 max-w-full break-words text-xs" style={{ color: "var(--text-secondary)" }}>
                     {notifyMsg}
                   </span>
                 ) : (
                   <span className="min-w-0 max-w-full break-words text-xs" style={{ color: "var(--text-muted)" }}>
-                    用当前输入的草稿值测试，不脏写配置；系统通知按已保存的配置发送
+                    Webhook 按当前输入测试，不会保存设置。系统通知按已保存的配置测试。
                   </span>
                 )}
-              </span>
-            </span>
+              <details className="w-full rounded-lg border border-[var(--border)] px-3 py-2 text-xs leading-5"
+                style={{ color: "var(--text-secondary)" }}>
+                <summary className="cursor-pointer font-medium">支持的平台与发送规则</summary>
+                <ul className="mt-2 list-disc space-y-1 pl-4">
+                  <li>Server酱、PushPlus：可用 GET 占位符，例如 <code>{"{msg}"}</code> 或 <code>{"{title}/{body}/{instance}"}</code>。</li>
+                  <li>飞书、钉钉：没有占位符时默认发送 POST JSON。企业微信机器人地址会自动使用企微格式。</li>
+                  <li>免费通道可能限制发送次数，可用「合并」和「每日上限」控制频率。</li>
+                  <li>系统通知使用系统原生提醒，包含开始、停止、异常、完赛和满级；开始提醒每次运行只发一次。</li>
+                </ul>
+              </details>
+            </div>
           );
         },
       },
@@ -1455,7 +1460,7 @@ export default function SettingsPage({
         section: "通知与远程监控",
         title: "局域网监控",
         stack: true,
-        desc: "手机同 WiFi 打开地址查看运行状态与日志、远程暂停/继续；Token 为空时只允许查看、禁止操作。服务随挂机启动自动开启（需先保存开启）。",
+        desc: "手机和电脑连同一网络，即可查看运行状态、对局和日志。开启并保存后，下次挂机会自动启动监控。",
         keywords: "局域网 LAN 监控 手机 远程 monitor",
         paths: ["Monitor.Enabled", "Monitor.Port", "Monitor.Token"],
         render: (d, p) => (
@@ -1592,8 +1597,13 @@ export default function SettingsPage({
         id: "dry-run",
         section: "影子模式",
         title: "影子模式（干跑验证）",
-        desc: "启用：不实际按键，只记录「本来会按什么」。感知与判定照常运行，仅拦截虚拟手柄输出并记录日志，用于版本更新后零风险验证决策（下次开始挂机生效）。",
-        keywords: "影子 dry run 干跑 测试",
+        desc: (
+          <span className="block space-y-1">
+            <span className="block">识别和判断照常运行，只记录「本来会按什么」，不实际发送虚拟手柄按键。</span>
+            <span className="block">保存后，下次开始挂机时生效。适合更新后先检查识别和动作。</span>
+          </span>
+        ),
+        keywords: "影子 dry run 干跑 测试 虚拟手柄",
         paths: ["DryRun"],
         render: (d, p) => (
           <Toggle
@@ -1609,8 +1619,14 @@ export default function SettingsPage({
         section: "开发者",
         title: "智能素材与路径采样",
         stack: true,
-        desc: "统一保存为分辨率自适应的无损 PNG 与标准 YOLO/OCR 标注（data\\samples\\日期），自动剔除黑屏过渡、静止重复帧以及过场右下角「跳过」反标 btn_back 样本，未知页自动聚类并生成提示词与路径导航图。手动采样：不接管手柄、不自动点击；随左侧当前服区监听手柄/键盘操作，采样目标界面与跳转路径。",
-        keywords: "采样 素材 帧 收集 frame dump 开发者",
+        desc: (
+          <span className="block space-y-1">
+            <span className="block"><strong>保存内容：</strong>无损 PNG 和 YOLO/OCR 标注，按日期放到 <code>data\samples</code>。</span>
+            <span className="block"><strong>自动整理：</strong>过滤黑屏过渡、静止重复帧和误标为返回的「跳过」。未知页面归类后生成识别提示和路径图。</span>
+            <span className="block"><strong>手动采样：</strong>由你操作手柄或键盘，只记录目标画面和跳转路径，不接管手柄，也不自动点击。</span>
+          </span>
+        ),
+        keywords: "采样 素材 帧 收集 frame dump 开发者 YOLO OCR PNG 路径 黑屏",
         paths: ["FrameDump.Enabled", "FrameDump.IntervalMs", "Learning.CollectSuspicious", "Learning.ThrottleSeconds", "Learning.DiagnosticReplay"],
         render: (d, p) => (
           <span className="flex w-full min-w-0 max-w-[56rem] flex-col items-start gap-2">
@@ -1720,8 +1736,14 @@ export default function SettingsPage({
         section: "开发者",
         title: "自学习",
         stack: true,
-        desc: "录制只监听物理手柄白名单按键与 RT，仅游戏窗口前台生效；轨迹只存 OCR 词 + 检测计数 + 按键到 data\\traces\\，不存截图、不联网。复现时画面不匹配就停手，连续 3 次不匹配自动交回正常挂机。",
-        keywords: "自学习 轨迹 录制 复现 teaching 开发者",
+        desc: (
+          <span className="block space-y-1">
+            <span className="block"><strong>录制：</strong>仅游戏在前台时记录支持的实体手柄按键（含 RT）。</span>
+            <span className="block"><strong>保存：</strong>在 <code>data\traces</code> 保存识别文字、检测数量和按键，不保存截图、不上传。</span>
+            <span className="block"><strong>复现：</strong>画面不匹配就停手；达到下方设定的连续失配次数后，交回正常挂机。</span>
+          </span>
+        ),
+        keywords: "自学习 轨迹 录制 复现 teaching 开发者 手柄 失配",
         paths: [
           "Learning.TeachingEnabled",
           "Learning.TeachingMode",

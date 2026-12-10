@@ -100,3 +100,75 @@ export function detailedRuntimeLogMarker(tag: string, body: string): string {
   if (/^鼠标[\s：:]/.test(body)) return "🖱 ";
   return "";
 }
+
+type RecentEvent = { ts: string; level: string; message: string; module?: string };
+type RecentRow = RecentEvent & { key: string; tag: string; count: number };
+
+const recentModuleNames: Record<string, string> = {
+  intl: "我的联赛",
+  intlweekly: "每周活动",
+  intlladder: "AI排位",
+  intlstudbuy: "种马购买",
+  intlstudtrain: "种马培训",
+};
+
+export function formatRecentTime(ts: string, now = new Date()): string {
+  const date = new Date(ts);
+  if (Number.isNaN(date.getTime())) {
+    return /\b\d{2}:\d{2}:\d{2}\b/.exec(ts)?.[0] ?? "—";
+  }
+  const two = (part: number) => String(part).padStart(2, "0");
+  const day = (d: Date) => `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
+  const time = `${two(date.getHours())}:${two(date.getMinutes())}:${two(date.getSeconds())}`;
+  return day(date) === day(now) ? time : `${day(date)} ${time}`;
+}
+
+function summarizeRecent(event: RecentEvent): { tag: string; body: string } | null {
+  if (!passesStandardRuntimeLog(event)) return null;
+  const { tag, body } = splitLogTag(formatStandardRuntimeLog(event));
+  const module = event.module ? recentModuleNames[event.module] ?? event.module : "";
+  const withModule = tag || (module ? `[${module}]` : "");
+  // Home shows milestones rather than continuous recognition, per-key input or
+  // controller restoration internals. Real errors/warnings are never filtered out.
+  if (levelRank(event.level) < 3) {
+    if (/^(?:界面：(?:识别中|等待)|当前画面：识别中|检测到仍被禁用的真实手柄|热更新已应用：)/.test(body)) return null;
+    const restored = /^已恢复 (\d+) 个手柄节点/.exec(body);
+    if (restored) return { tag: "[手柄]", body: `已恢复 ${restored[1]} 个手柄` };
+    const started = /^启动场景 (\S+)$/.exec(body);
+    if (started && recentModuleNames[started[1]]) {
+      return { tag: `[${recentModuleNames[started[1]]}]`, body: "开始挂机" };
+    }
+    if (/^捕获已恢复：/.test(body)) return { tag: withModule || "[画面捕获]", body };
+    if (/^=== 会话结束：/.test(body)) {
+      return { tag: "[停止]", body: body.replace(/^=== 会话结束：原因=/, "").replace(/ ===$/, "") };
+    }
+  }
+  return { tag: withModule, body };
+}
+
+export function recentRuntimeRows(input: RecentEvent[]): RecentRow[] {
+  const sorted = [...input].sort((a, b) => (Date.parse(b.ts) - Date.parse(a.ts)) || b.ts.localeCompare(a.ts));
+  const rows: RecentRow[] = [];
+  const seen = new Set<string>();
+  let prevTime = NaN;
+  for (const event of sorted) {
+    const key = JSON.stringify([event.ts, event.level, event.message]);
+    if (seen.has(key)) continue; // Available both from the stream and from backfill.
+    seen.add(key);
+    const item = summarizeRecent(event);
+    if (!item) continue;
+    const time = Date.parse(event.ts);
+    const prev = rows.at(-1);
+    // Same four-second window as the C runtime log. Don't merge separate
+    // actions, at different levels or with another visible event between them.
+    if (prev && prev.level === event.level && prev.tag === item.tag && prev.message === item.body &&
+      prevTime - time >= 0 && prevTime - time <= 4000) {
+      prev.count++;
+    } else {
+      if (rows.length === 8) break;
+      rows.push({ ...event, key, tag: item.tag, message: item.body, count: 1 });
+    }
+    prevTime = time;
+  }
+  return rows;
+}

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import SteamAccountOrderPanel from "./SteamAccountOrderPanel";
 import SteamAccountAvatar from "../components/SteamAccountAvatar";
 import {
-  friendlyInvokeError, getConfig, steamQueueAccounts, steamQueueSave,
+  friendlyInvokeError, getSteamQueueConfig, steamQueueAccounts, steamQueueSave,
   steamQueueStatus, steamQueueStop, type AppConfig, type SteamAccountCard, type SteamQueueView,
 } from "../api";
 import { AccentButton, Card, GhostButton, Muted, PageContainer, SectionTitle, Toggle } from "../components/ui";
@@ -47,7 +47,7 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
   useEffect(() => {
     let gone = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    void getConfig().then((data) => {
+    void getSteamQueueConfig().then((data) => {
       if (gone) return;
       setCfg(data);
       setEnabled(data.SteamRotationEnabled ?? false);
@@ -153,19 +153,19 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0">
               <SectionTitle>换号</SectionTitle>
-              <Muted>开关开启时，从原来的「开始挂机」启动此队列。最后一个号跑完只停止挂机，不关闭软件。</Muted>
+              <Muted>开启后，按账号顺序执行。若「自动切换任务」关闭，每个账号只跑启动页的功能。最后一个号跑完只停止挂机，不关闭软件。</Muted>
             </div>
             <Toggle label="启用自动换号" checked={enabled} onChange={(value) => void switchEnabled(value)} disabled={busy || saving || !cfg || (!enabled && (!canEnable || saveFailed))} />
           </div>
           <div className="mt-4 flex flex-wrap items-center gap-2">
-            {!active && <AccentButton disabled={locked || saveFailed} onClick={() => onGoBot("task-queue")}>设置任务顺序</AccentButton>}
+            {!active && <AccentButton disabled={locked || saveFailed} onClick={() => onGoBot("prematch")}>设置任务顺序</AccentButton>}
             {active && <GhostButton disabled={busy} onClick={() => void stop()}>停止队列</GhostButton>}
             <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
               {view?.total_accounts ? `已完成 ${view.completed_accounts.length}/${view.total_accounts} 个账号` : `已选 ${validSelected.length} 个账号 · ${taskNames.length} 项任务`}
               {skipped.length > 0 ? ` · 已跳过 ${skipped.length}` : ""}
             </span>
           </div>
-          <Muted>{taskNames.length ? taskNames.join(" → ") : "还没有选择任务。到「挂机 → 自动切换」设置。"} </Muted>
+          <Muted>{!cfg ? "正在读取任务设置…" : !cfg.TaskQueueEnabled ? "任务自动切换已关闭，只执行启动页的功能。" : taskNames.length ? taskNames.join(" → ") : "还没有选择任务。到「挂机 → 赛前快捷设置」设置。"} </Muted>
           {view?.message && <p className="mt-2 text-sm" role="status" style={{ color: view.phase === "failed" ? "var(--danger)" : "var(--text-secondary)" }}>{view.message}</p>}
           {error && <p className="mt-2 text-sm" role="alert" style={{ color: "var(--danger)" }}>{error}</p>}
         </Card>

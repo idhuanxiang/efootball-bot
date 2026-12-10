@@ -5,7 +5,7 @@ import {
   botStop,
   botSwitchScenario,
   friendlyInvokeError,
-  listModules,
+  listSwitchableModules,
 } from "../api";
 import type { BotModule, BotStatus } from "../api";
 import { useBotStatus } from "../botStatus";
@@ -38,7 +38,7 @@ export function RunBar({ inline = false }: { inline?: boolean }) {
   }, [status?.running]);
 
   useEffect(() => {
-    void listModules()
+    void listSwitchableModules()
       .then(setModules)
       .catch(() => {
         /* 模块清单失败时切换菜单为空，RunBar 其余功能照常 */

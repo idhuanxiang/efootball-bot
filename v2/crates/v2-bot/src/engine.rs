@@ -2117,13 +2117,13 @@ impl BotEngine {
                             let scenario = self.active.map(|i| self.scenarios[i].id()).unwrap_or("-");
                             if self.liveness_visual_changed {
                                 self.diag_logs.push(format!(
-                                    "[根因告警] 同页（{page:?}）已操作 {} 次超过 {}s 画面有变化但界面未推进，疑似焦点未移动或按键未生效（模块={scenario}）",
+                                    "[根因告警] 同页（{page:?}）已操作 {} 次超过 {}s 画面有变化但界面未推进；尚不能确认焦点是否移动、游戏是否接受按键（模块={scenario}）",
                                     self.liveness_actions,
                                     elapsed.as_secs()
                                 ));
                             } else {
                                 self.diag_logs.push(format!(
-                                    "[根因告警] 同页（{page:?}）已操作 {} 次超过 {}s 画面未更新，疑似游戏卡顿或捕获停滞（模块={scenario}）",
+                                    "[根因告警] 同页（{page:?}）已操作 {} 次超过 {}s 画面未更新；尚不能区分游戏卡顿与画面捕获停滞（模块={scenario}）",
                                     self.liveness_actions,
                                     elapsed.as_secs()
                                 ));

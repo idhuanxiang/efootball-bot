@@ -117,11 +117,10 @@ function DelayCurve({ curve }: { curve: number[] }) {
 
 function Stat({ label, value }: { label: string; value: string }) {
   return (
-    <div className="min-w-0">
-      <div className="break-words text-xl font-bold">{value}</div>
-      <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
-        {label}
-      </div>
+    <div className="min-w-0 rounded-xl border border-[var(--border)] bg-[var(--side-left)] px-3 py-3 sm:px-4">
+      <div className="text-xs" style={{ color: "var(--text-secondary)" }}>{label}</div>
+      <div className="mt-1 break-words text-xl font-semibold tabular-nums sm:text-2xl"
+        style={{ color: value === "—" ? "var(--text-muted)" : undefined }}>{value}</div>
     </div>
   );
 }
@@ -207,6 +206,7 @@ export default function NetworkPage({
   const [p2p, setP2p] = useState<P2pStatus | null>(null);
   const [p2pError, setP2pError] = useState<string | null>(null);
   const [p2pMsg, setP2pMsg] = useState<string | null>(null);
+  const [fgMsg, setFgMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   // 游戏内延迟悬浮窗（贴游戏画面右上角；开着时按钮变「关闭悬浮窗」）。
@@ -550,30 +550,30 @@ export default function NetworkPage({
       .finally(() => setBusy(null));
   };
 
-  // W4：更新服测速加速 / 还原 hosts（接 fastgithub_apply / restore，结果进 p2pMsg）。
+  // W4：更新服测速加速 / 还原 hosts（接 fastgithub_apply / restore，反馈显示在更新服加速卡片）。
   const onFgApply = () => {
-    setP2pMsg(null);
+    setFgMsg(null);
     setBusy("fg-apply");
     const resume = readers.fg.hold();
     fastgithubApply().finally(resume)
       .then((r) => {
-        setP2pMsg(`更新服加速已应用 ${r.count} 条：${r.notes.join("；")}`);
+        setFgMsg(`更新服加速已应用 ${r.count} 条：${r.notes.join("；")}`);
         return loadFgApplied();
       })
-      .catch((err: unknown) => setP2pMsg(friendlyInvokeError(err)))
+      .catch((err: unknown) => setFgMsg(friendlyInvokeError(err)))
       .finally(() => setBusy(null));
   };
 
   const onFgRestore = () => {
-    setP2pMsg(null);
+    setFgMsg(null);
     setBusy("fg-restore");
     const resume = readers.fg.hold();
     fastgithubRestore().finally(resume)
       .then((msg) => {
-        setP2pMsg(msg);
+        setFgMsg(msg);
         return loadFgApplied();
       })
-      .catch((err: unknown) => setP2pMsg(friendlyInvokeError(err)))
+      .catch((err: unknown) => setFgMsg(friendlyInvokeError(err)))
       .finally(() => setBusy(null));
   };
 
@@ -585,6 +585,8 @@ export default function NetworkPage({
 
   const showServerTests = view === "all" || view === "ping";
   const showLiveMonitor = view === "all" || view === "monitor";
+  const p2pLines = (p2p?.diagnose ?? "").split("\n").filter(Boolean);
+  const acceleratorWarning = p2pLines.find((line) => line.startsWith("加速器：") && line.includes("正在运行"));
   const measureButton = (
     <GhostButton onClick={onMeasureAll} disabled={busy !== null}>
       {busy === "measure" ? "测速中…" : "测速全部"}
@@ -659,7 +661,7 @@ export default function NetworkPage({
                 background: connected ? "var(--toggle)" : "var(--text-muted)",
               }}
             />
-            {connected ? "已连接" : "未连接"}
+            {connected ? "已连接" : monitoring ? "等待对局" : status ? "监控未启动" : "读取中"}
           </span>
           <AccentButton
             onClick={() => void onToggleMonitor()}
@@ -685,63 +687,49 @@ export default function NetworkPage({
         </div>
         {status ? (
           <>
-            <div className="mt-4 grid grid-cols-3 gap-3 text-center">
-              <Stat label={`延迟（${text(status.delay_source)}）`} value={ms(status.delay_ms)} />
-              <Stat label="丢包" value={loss(status.loss_pct)} />
-              <Stat label="抖动" value={ms(status.jitter_ms)} />
-              <Stat label="远端" value={text(status.remote)} />
-              <Stat label="地区" value={text(status.region)} />
-              <Stat label="模式" value={text(status.mode)} />
-              <Stat label="上行" value={`${status.up_pps} pps · ${status.up_kbps} kbps`} />
-              <Stat label="下行" value={`${status.down_pps} pps · ${status.down_kbps} kbps`} />
-              <Stat label="对端数" value={`${status.peers}`} />
-              <Stat label="STUN RTT" value={ms(status.stun_rtt_ms)} />
-              <Stat
-                label={`服务器 RTT（${text(status.server_label)}）`}
-                value={ms(status.server_rtt_ms)}
-              />
-              <Stat label="信号格数" value={bars(status.bars)} />
+            <div className="mt-4 grid grid-cols-3 gap-2 sm:gap-3" aria-label="实时网络指标">
+              <Stat label={connected && status.delay_source ? `延迟 · ${status.delay_source}` : "延迟"}
+                value={connected ? ms(status.delay_ms) : "—"} />
+              <Stat label="丢包" value={connected ? loss(status.loss_pct) : "—"} />
+              <Stat label="抖动" value={connected ? ms(status.jitter_ms) : "—"} />
             </div>
-            <div
-              className="mt-4 grid grid-cols-2 gap-3 text-sm"
-              style={{ color: "var(--text-secondary)" }}
-            >
-              <div>
-                <span style={{ color: "var(--text-muted)" }}>测速：</span>
-                {text(status.speed_tests)}
-              </div>
-              <div>
-                <span style={{ color: "var(--text-muted)" }}>Ping：</span>
-                {text(status.ping_status)}
-                {status.tcping_ms >= 0 ? ` · TCPing ${ms(status.tcping_ms)}` : ""}
-              </div>
-              <div>
-                <span style={{ color: "var(--text-muted)" }}>方向：</span>
-                {text(status.direction)}
-              </div>
-              <div>
-                <span style={{ color: "var(--text-muted)" }}>中继：</span>
-                {status.via_relay ? "经中继" : "直连"}
-              </div>
-              <div className="col-span-2">
-                <span style={{ color: "var(--text-muted)" }}>原因：</span>
-                {text(status.reason)}
-              </div>
-              {status.note ? (
-                <div className="col-span-2">
-                  <span style={{ color: "var(--text-muted)" }}>备注：</span>
-                  {status.note}
-                </div>
-              ) : null}
-              <div className="col-span-2">
-                <span style={{ color: "var(--text-muted)" }}>已测节点：</span>
-                {status.servers_tested} / {status.servers_total}
-              </div>
-            </div>
-            <div className="mt-4">
+            <section className="mt-3 rounded-xl border border-[var(--border)] bg-[var(--side-left)] px-3 py-3 sm:px-4">
               <div className="text-sm font-medium">延迟曲线（最近 60 点）</div>
-              <DelayCurve curve={status.curve ?? []} />
-            </div>
+              {connected ? <DelayCurve curve={status.curve ?? []} /> : (
+                <p className="mt-2 text-sm" style={{ color: "var(--text-muted)" }}>
+                  {monitoring ? "检测到对局连接后显示曲线" : "点击「开始监控」后，在对局中采集数据"}
+                </p>
+              )}
+            </section>
+            <details className="mt-3 rounded-xl border border-[var(--border)] px-3 py-2.5 sm:px-4"
+              style={{ color: "var(--text-secondary)" }}>
+              <summary className="cursor-pointer select-none text-sm font-medium">连接详情</summary>
+              <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 text-sm lg:grid-cols-3">
+                {[
+                  ["远端", connected ? text(status.remote) : "—"],
+                  ["地区", connected ? text(status.region) : "—"],
+                  ["模式", connected ? text(status.mode) : "—"],
+                  ["上行", connected ? `${status.up_pps} pps · ${status.up_kbps} kbps` : "—"],
+                  ["下行", connected ? `${status.down_pps} pps · ${status.down_kbps} kbps` : "—"],
+                  ["对端数", connected ? String(status.peers) : "—"],
+                  ["STUN RTT", connected ? ms(status.stun_rtt_ms) : "—"],
+                  [`服务器 RTT${status.server_label ? ` · ${status.server_label}` : ""}`, connected ? ms(status.server_rtt_ms) : "—"],
+                  ["信号格数", connected ? bars(status.bars) : "—"],
+                  ["测速", connected ? text(status.speed_tests) : "—"],
+                  ["Ping", connected ? `${text(status.ping_status)}${status.tcping_ms >= 0 ? ` · TCPing ${ms(status.tcping_ms)}` : ""}` : "—"],
+                  ["方向", connected ? text(status.direction) : "—"],
+                  ["中继", connected ? (status.via_relay ? "经中继" : "直连") : "—"],
+                  ["已测节点", `${status.servers_tested} / ${status.servers_total}`],
+                  ["原因", text(status.reason)],
+                  ...(status.note ? [["备注", status.note]] : []),
+                ].map(([label, value]) => (
+                  <div className="min-w-0" key={label}>
+                    <dt className="text-xs" style={{ color: "var(--text-muted)" }}>{label}</dt>
+                    <dd className="break-words tabular-nums">{value}</dd>
+                  </div>
+                ))}
+              </dl>
+            </details>
           </>
         ) : (
           <p className="mt-4 text-sm" style={{ color: "var(--text-secondary)" }}>
@@ -968,102 +956,98 @@ export default function NetworkPage({
       ) : null}
 
       {view === "all" || view === "line" ? (
-      <Card>
-        <SectionTitle>强制 P2P</SectionTitle>
-        <Muted>直连失败时强制走 P2P；仅 Windows 可用。</Muted>
-        {/* W2：对战线路三条 bullet（原版全文）。 */}
-        <div
-          className="mt-1 space-y-1 text-xs leading-5"
-          style={{ color: "var(--text-secondary)" }}
-        >
-          <p>
-            • 强制 P2P：屏蔽测速服 UDP 端口（5521/10000/30000/50000），规则绑定
-            eFootball.exe 写入防火墙；随时可关闭还原
-          </p>
-          <p>
-            • 注意事项：匹配等待时间会变长；开启 UU/迅游等加速器期间请勿启用，避免屏蔽加速通道（需管理员运行）
-          </p>
-          <p>
-            • 更新服加速：自动优选科乐美更新 CDN 最快边缘 IP 写入 hosts（可一键还原）
-          </p>
-        </div>
-        {p2pError ? (
-          <>
-            <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
-              {p2pError}
-            </p>
-            <div className="mt-2">
-              <GhostButton onClick={() => void loadP2p()}>重试</GhostButton>
-            </div>
-          </>
-        ) : p2p ? (
-          <div className="mt-3 flex flex-col gap-2 text-sm">
-            <div className="flex justify-between gap-4">
-              <span style={{ color: "var(--text-secondary)" }}>P2P</span>
-              <span className="text-right font-medium">{p2p.enabled ? "已开启" : "未开启"}</span>
-            </div>
-            <div className="flex justify-between gap-4">
-              <span style={{ color: "var(--text-secondary)" }}>TCP</span>
-              <span className="text-right font-medium">{p2p.tcp_enabled ? "已开启" : "未开启"}</span>
-            </div>
-            {p2p.diagnose ? (
-              <div className="flex flex-col gap-0.5" style={{ color: "var(--text-secondary)" }}>
-                {p2p.diagnose.split("\n").map((line, i) => (
-                  <span key={i}>
-                    {line.startsWith("游戏本体：")
-                      ? `游戏本体：${exePath.trim() || p2p.exe_path || "没定位到 eFootball.exe"}${line.includes("正在运行") ? "（正在运行）" : ""}`
-                      : line}
-                  </span>
-                ))}
-                {fgApplied !== null ? (
-                  <span>更新服加速：{fgApplied ? "已应用。" : "未应用。"}</span>
-                ) : null}
+        <>
+          <Card>
+            <SectionTitle>强制 P2P</SectionTitle>
+            <Muted>用于调整 eFootball 对战线路。仅限 Windows，需要管理员权限，开启后可能延长匹配时间。</Muted>
+
+            {p2pError ? (
+              <div className="mt-3 flex flex-wrap items-center gap-2 text-sm" style={{ color: "var(--text-secondary)" }}>
+                <span>{p2pError}</span>
+                <GhostButton onClick={() => void loadP2p()}>重试</GhostButton>
               </div>
-            ) : null}
-          </div>
-        ) : (
-          <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
-            读取中…
-          </p>
-        )}
-        <label className="mt-4 flex flex-col gap-1 text-xs" style={{ color: "var(--text-secondary)" }}>
-          eFootball.exe 完整路径
-          <input
-            value={exePath}
-            onChange={(e) => setExePath(e.target.value)}
-            placeholder="如 C:\Program Files\eFootball\eFootball.exe"
-            className="w-full rounded-lg px-2 py-1.5 text-sm outline-none"
-            style={inputStyle}
-          />
-        </label>
-        <div className="mt-3 flex flex-wrap items-center gap-3">
-          <label className="flex items-center gap-2 text-sm">
-            <Checkbox
-              checked={tcpToo}
-              onChange={setTcpToo}
-              label="同时开启 TCP"
-            />
-            同时开启 TCP
-          </label>
-          <AccentButton onClick={onP2pEnable} disabled={busy !== null}>
-            {busy === "p2p-enable" ? "开启中…" : "开启 P2P"}
-          </AccentButton>
-          <GhostButton onClick={onP2pDisable} disabled={busy !== null}>
-            {busy === "p2p-disable" ? "关闭中…" : "关闭 P2P"}
-          </GhostButton>
-          <GhostButton onClick={onFgApply} disabled={busy !== null}>
-            {busy === "fg-apply" ? "加速中…" : "更新服测速加速"}
-          </GhostButton>
-          <GhostButton onClick={onFgRestore} disabled={busy !== null}>
-            {busy === "fg-restore" ? "还原中…" : "还原 hosts"}
-          </GhostButton>
-        </div>
-        {p2pMsg ? (
-          <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
-            {p2pMsg}
-          </p>
-        ) : null}
-      </Card>
+            ) : p2p ? (
+              <div className="mt-3 grid max-w-lg grid-cols-2 gap-2" aria-label="对战线路状态">
+                <Stat label="P2P" value={p2p.enabled ? "已开启" : "未开启"} />
+                <Stat label="TCP" value={p2p.tcp_enabled ? "已开启" : "未开启"} />
+              </div>
+            ) : (
+              <Muted>正在读取线路状态…</Muted>
+            )}
+
+            <div className="mt-3 rounded-xl border border-[var(--border)] px-3 py-2.5 text-sm">
+              <p className="font-medium" style={{ color: "var(--warn)" }}>
+                {acceleratorWarning ? "检测到加速器正在运行" : "使用加速器时请勿开启强制 P2P"}
+              </p>
+              <p className="mt-1 text-xs leading-5 [overflow-wrap:anywhere]" style={{ color: "var(--text-secondary)" }}>
+                {acceleratorWarning
+                  ? `${acceleratorWarning.split("——")[0]}。请先退出加速器，再开启强制 P2P。`
+                  : "UU、迅游等加速器的线路可能与 P2P 规则冲突。"}
+              </p>
+            </div>
+
+            <label className="mt-4 flex max-w-3xl flex-col gap-1 text-xs" style={{ color: "var(--text-secondary)" }}>
+              eFootball.exe 完整路径
+              <input
+                value={exePath}
+                onChange={(e) => setExePath(e.target.value)}
+                placeholder={p2p?.exe_path || "留空时使用自动检测到的路径"}
+                className="w-full min-w-0 rounded-lg px-2 py-1.5 text-sm outline-none"
+                style={inputStyle}
+              />
+            </label>
+            <div className="mt-3 flex flex-wrap items-center gap-3">
+              <label className="flex items-center gap-2 text-sm">
+                <Checkbox checked={tcpToo} onChange={setTcpToo} label="同时开启 TCP" />
+                同时开启 TCP
+              </label>
+              <AccentButton onClick={onP2pEnable} disabled={busy !== null}>
+                {busy === "p2p-enable" ? "开启中…" : "开启 P2P"}
+              </AccentButton>
+              <GhostButton onClick={onP2pDisable} disabled={busy !== null}>
+                {busy === "p2p-disable" ? "关闭中…" : "关闭 P2P"}
+              </GhostButton>
+            </div>
+            {p2pMsg && <p className="mt-3 text-sm [overflow-wrap:anywhere]" role="status">{p2pMsg}</p>}
+
+            <details className="mt-3 rounded-xl border border-[var(--border)] px-3 py-2.5 text-sm"
+              style={{ color: "var(--text-secondary)" }}>
+              <summary className="cursor-pointer font-medium">线路诊断与规则说明</summary>
+              <p className="mt-2 text-xs leading-5">
+                规则只绑定 eFootball.exe，屏蔽指定测速服 UDP 端口（5521、10000、30000、50000）。可通过「关闭 P2P」还原。
+              </p>
+              <ul className="mt-2 space-y-1 text-xs leading-5 [overflow-wrap:anywhere]">
+                {p2pLines.map((line, i) => (
+                  <li key={i}>
+                    {line.startsWith("游戏本体：")
+                      ? `游戏本体：${exePath.trim() || p2p?.exe_path || "没定位到 eFootball.exe"}${line.includes("正在运行") ? "（正在运行）" : ""}`
+                      : line}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          </Card>
+
+          <Card>
+            <div className="flex flex-wrap items-center gap-2">
+              <SectionTitle>更新服加速</SectionTitle>
+              <span className="rounded-full border border-[var(--border)] px-2 py-0.5 text-xs font-medium"
+                style={{ color: fgApplied ? "var(--toggle)" : "var(--text-secondary)" }}>
+                {fgApplied === null ? "状态未确认" : fgApplied ? "已应用" : "未应用"}
+              </span>
+            </div>
+            <Muted>测速后将可用节点写入 hosts，与「GitHub → 访问加速」共用配置，可随时还原。</Muted>
+            <div className="mt-3 flex flex-wrap items-center gap-3">
+              <GhostButton onClick={onFgApply} disabled={busy !== null}>
+                {busy === "fg-apply" ? "加速中…" : "更新服测速加速"}
+              </GhostButton>
+              <GhostButton onClick={onFgRestore} disabled={busy !== null}>
+                {busy === "fg-restore" ? "还原中…" : "还原 hosts"}
+              </GhostButton>
+            </div>
+            {fgMsg && <p className="mt-3 text-sm [overflow-wrap:anywhere]" role="status">{fgMsg}</p>}
+          </Card>
+        </>
       ) : null}
 
       {view === "all" || view === "monitor" ? (

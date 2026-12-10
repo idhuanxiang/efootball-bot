@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { singleFlight } from "./statusPolling";
-import { createSteamQueueSaveGate } from "./steamQueueSaveGate";
+import { createSteamQueueSaveGate, hasBlockingQueueSaveFailure } from "./steamQueueSaveGate";
 
 /**
  * v2 M3 — 全部 Tauri 命令集中在这里，页面只调 api.ts，不直接散写 invoke。
@@ -516,6 +516,7 @@ export interface AppConfig {
   SteamRotationManualOrder?: boolean;
   SteamRotationAccounts?: string;
   SteamRotationTasks?: string[];
+  TaskQueueEnabled?: boolean;
   AiLadder?: AiLadderConfig;
   StudTraining?: StudTrainingConfig;
   Audio?: AudioConfig;
@@ -664,7 +665,17 @@ async function callTimed<T>(
 }
 
 export async function listModules(): Promise<BotModule[]> {
-  return call<BotModule[]>("list_modules");
+  const modules = await call<BotModule[]>("list_modules");
+  return modules.map((module) => {
+    if (module.id === "intlweekly") return { ...module, display_name: "每周活动" };
+    if (module.id === "intlladder") return { ...module, display_name: "AI排位" };
+    return module;
+  });
+}
+
+/** Specialized tools have their own entry points; keep them out of the general picker. */
+export async function listSwitchableModules(): Promise<BotModule[]> {
+  return (await listModules()).filter((module) => module.id !== "intlmanualsample" && module.id !== "intlswaptest");
 }
 
 export const botStatus = singleFlight(() => call<BotStatus>("bot_status"));
@@ -678,8 +689,11 @@ export async function getSteamQueueConfig(): Promise<AppConfig> {
 
 export async function botStart(scenarioId: string): Promise<BotStatus> {
   const failed = await steamQueueSaveGate.wait();
-  if (failed.has("enabled") || (failed.size > 0 && (await getConfig()).SteamRotationEnabled)) {
-    throw new Error("自动换号设置未保存成功；请返回检查并保存后再开始。");
+  if (failed.size > 0) {
+    const cfg = await getConfig();
+    if (hasBlockingQueueSaveFailure(failed, cfg.SteamRotationEnabled ?? false, cfg.TaskQueueEnabled ?? false)) {
+      throw new Error("自动切换或换号设置未保存成功，请检查后再开始。");
+    }
   }
   return call<BotStatus>("bot_start", { scenario_id: scenarioId });
 }
@@ -1166,8 +1180,8 @@ export const steamQueueAccounts = () => call<SteamAccountCard[]>("steam_queue_ac
 export const steamQueueAvatar = (id: string) => call<string | null>("steam_queue_avatar", { id });
 export const steamQueueStatus = () => call<SteamQueueView>("steam_queue_status");
 export const steamQueueSave = (enabled?: boolean, accounts?: string[], tasks?: string[], manualOrder?: boolean,
-  expected?: { ids: string[]; manual: boolean }) => {
-  const args = { enabled, accounts, tasks, manualOrder };
+  expected?: { ids: string[]; manual: boolean }, taskQueueEnabled?: boolean) => {
+  const args = { enabled, accounts, tasks, manualOrder, taskQueueEnabled };
   const fields = (Object.keys(args) as (keyof typeof args)[]).filter((key) => args[key] !== undefined);
   return steamQueueSaveGate.write(fields, async () => {
     if (expected) {

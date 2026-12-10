@@ -3,6 +3,7 @@ use super::{lock, run_blocking, BotHost};
 use serde::Serialize;
 use std::sync::atomic::Ordering;
 use tauri::{AppHandle, State};
+use v2_core::config::AppConfig;
 
 #[derive(Clone, Default, Serialize)]
 pub(crate) struct QueueView {
@@ -76,9 +77,13 @@ pub(crate) async fn steam_queue_save(
     accounts: Option<Vec<String>>,
     tasks: Option<Vec<String>>,
     manual_order: Option<bool>,
+    task_queue_enabled: Option<bool>,
 ) -> Result<QueueView, String> {
     run_blocking(app, move |host| {
         let mut patch = serde_json::json!({});
+        if let Some(value) = task_queue_enabled {
+            patch["TaskQueueEnabled"] = serde_json::json!(value);
+        }
         if let Some(manual_order) = manual_order {
             patch["SteamRotationManualOrder"] = serde_json::json!(manual_order);
         }
@@ -117,14 +122,15 @@ pub(super) fn start_from_button(
     host: &BotHost,
     scenario: &str,
 ) -> Result<super::BotStatus, String> {
-    if host.load_config().steam_rotation_enabled {
+    let cfg = host.load_config();
+    if cfg.steam_rotation_enabled || cfg.task_queue_enabled {
         #[cfg(windows)]
         {
-            host.start_queue()?;
+            host.start_queue(scenario)?;
             return Ok(host.status());
         }
         #[cfg(not(windows))]
-        return Err("Steam 自动换号仅支持 Windows".into());
+        return Err("自动换号与任务队列仅支持 Windows".into());
     }
     host.start(scenario)
 }
@@ -138,6 +144,17 @@ pub(crate) async fn steam_queue_stop(app: AppHandle) -> Result<QueueView, String
         lock(&host.state).rotation_view.clone()
     })
     .await
+}
+
+#[cfg(any(windows, test))]
+fn planned_tasks(cfg: &AppConfig, scenario: &str) -> Option<Vec<String>> {
+    if cfg.task_queue_enabled {
+        Some(cfg.steam_rotation_tasks.clone())
+    } else if cfg.steam_rotation_enabled {
+        Some(vec![scenario.to_owned()])
+    } else {
+        None
+    }
 }
 
 fn task_key(task: &str) -> Option<&'static str> {
@@ -207,7 +224,6 @@ mod runner {
         time::Duration,
     };
     use tauri::Manager;
-    use v2_core::config::AppConfig;
 
     fn has_goal(cfg: &AppConfig, task: &str) -> Result<(), String> {
         let error = match task {
@@ -261,46 +277,53 @@ mod runner {
     }
 
     impl BotHost {
-        pub(super) fn start_queue(&self) -> Result<QueueView, String> {
+        pub(super) fn start_queue(&self, scenario: &str) -> Result<QueueView, String> {
             // Match write_config lock order; the saved plan cannot change under reservation.
             let _write = lock(&self.config_write);
             let cfg = self.load_config();
-            if !cfg.steam_rotation_enabled {
-                return Err("请先开启自动换号总开关".into());
-            }
+            let tasks = planned_tasks(&cfg, scenario).ok_or("任务队列已关闭")?;
+            let switch_accounts = cfg.steam_rotation_enabled;
             if cfg.load_failed || cfg.dry_run {
-                return Err("自动换号需要有效配置，且不能在影子模式运行".into());
+                return Err("任务队列需要有效配置，且不能在影子模式运行".into());
             }
-            validate_tasks(&cfg.steam_rotation_tasks)?;
-            let missing: Vec<_> = cfg
-                .steam_rotation_tasks
+            validate_tasks(&tasks)?;
+            let missing: Vec<_> = tasks
                 .iter()
                 .filter_map(|task| has_goal(&cfg, task).err())
                 .collect();
             if !missing.is_empty() {
                 return Err(format!("[自动换号/结束条件] {}", missing.join("；")));
             }
-            let selected = steam::account_order(&cfg.steam_rotation_accounts)?;
-            steam::validate_start_account_count(selected.len())?;
-            let (mut ids, skipped) = steam::retain_remembered(selected, &steam::remembered_ids()?);
-            let skipped_accounts: Vec<String> =
-                skipped.into_iter().map(steam::steam_id64).collect();
-            if let Err(message) = steam::validate_start_account_count(ids.len()) {
-                let mut st = lock(&self.state);
-                if st.rotation_owner.is_none() && !st.running && !st.starting {
-                    st.rotation_view = QueueView {
-                        phase: "failed",
-                        message: message.clone(),
-                        skipped_accounts,
-                        ..QueueView::default()
-                    };
-                }
-                return Err(message);
-            }
             let current = steam::active_user()?;
-            if let Some(current) = current {
-                steam::prioritize_current(&mut ids, cfg.steam_rotation_manual_order, current);
-            }
+            let (ids, skipped_accounts) = if switch_accounts {
+                let selected = steam::account_order(&cfg.steam_rotation_accounts)?;
+                steam::validate_start_account_count(selected.len())?;
+                let (mut ids, skipped) =
+                    steam::retain_remembered(selected, &steam::remembered_ids()?);
+                let skipped_accounts: Vec<String> =
+                    skipped.into_iter().map(steam::steam_id64).collect();
+                if let Err(message) = steam::validate_start_account_count(ids.len()) {
+                    let mut st = lock(&self.state);
+                    if st.rotation_owner.is_none() && !st.running && !st.starting {
+                        st.rotation_view = QueueView {
+                            phase: "failed",
+                            message: message.clone(),
+                            skipped_accounts,
+                            ..QueueView::default()
+                        };
+                    }
+                    return Err(message);
+                }
+                if let Some(current) = current {
+                    steam::prioritize_current(&mut ids, cfg.steam_rotation_manual_order, current);
+                }
+                (ids, skipped_accounts)
+            } else {
+                (
+                    vec![current.ok_or("请先登录 Steam，任务将只在当前账号运行")?],
+                    Vec::new(),
+                )
+            };
             let canonical_ids: Vec<String> = ids.iter().map(|id| steam::steam_id64(*id)).collect();
             let token = Arc::new(AtomicBool::new(false));
             let (app, view) = {
@@ -319,11 +342,16 @@ mod runner {
                 st.rotation_owner = Some(Arc::clone(&token));
                 st.rotation_view = QueueView {
                     phase: "preparing",
-                    message: "正在准备第一个账号".into(),
+                    message: if switch_accounts {
+                        "正在准备第一个账号"
+                    } else {
+                        "正在准备当前账号的任务"
+                    }
+                    .into(),
                     account_order: canonical_ids.clone(),
                     skipped_accounts,
                     total_accounts: ids.len(),
-                    total_tasks: cfg.steam_rotation_tasks.len(),
+                    total_tasks: tasks.len(),
                     ..QueueView::default()
                 };
                 (app, st.rotation_view.clone())
@@ -337,7 +365,8 @@ mod runner {
                             current,
                             &ids,
                             &canonical_ids,
-                            &cfg.steam_rotation_tasks,
+                            &tasks,
+                            switch_accounts,
                             &token,
                         )
                     }))
@@ -352,9 +381,19 @@ mod runner {
                         st.rotation_owner = None;
                         st.rotation_game_account = None;
                         let (phase, message) = if token.load(Ordering::Acquire) {
-                            ("stopped", "队列已停止，已完成的账号仍保留".to_owned())
+                            (
+                                "stopped",
+                                format!(
+                                    "队列收到停止请求：已完成 {} 个账号，已跳过 {} 个账号",
+                                    st.rotation_view.completed_accounts.len(),
+                                    st.rotation_view.skipped_accounts.len()
+                                ),
+                            )
                         } else {
                             match result {
+                                Ok(()) if !switch_accounts => {
+                                    ("complete", "当前账号的任务已全部完成，挂机已停止".into())
+                                }
                                 Ok(()) if st.rotation_view.skipped_accounts.is_empty() => {
                                     ("complete", "所有账号的任务已完成，挂机已停止".into())
                                 }
@@ -401,6 +440,7 @@ mod runner {
             ids: &[u32],
             labels: &[String],
             tasks: &[String],
+            switch_accounts: bool,
             cancel: &Arc<AtomicBool>,
         ) -> Result<(), String> {
             for (idx, target) in ids.iter().copied().enumerate() {
@@ -409,19 +449,29 @@ mod runner {
                 }
                 // A known unusable entry can be skipped before closing anything.
                 // A read error or a login as a different identity is still a hard stop.
-                if !steam::remembered_ids()?.contains(&target) {
+                if switch_accounts && !steam::remembered_ids()?.contains(&target) {
                     let mut st = lock(&self.state);
                     skip_account(&mut st.rotation_view, &labels[idx], false);
                     st.push_log(
                         "warn",
-                        "[Steam 换号] 跳过一个 Steam 不再记住的账号，继续后续队列",
+                        format!(
+                            "[Steam 换号] 第 {}/{} 个账号已跳过：Steam 不再记住该账号",
+                            idx + 1,
+                            ids.len()
+                        ),
                     );
                     continue;
                 }
                 set_account(&mut lock(&self.state).rotation_view, &labels[idx]);
                 let mut game_ready = false;
                 if current != Some(target) {
-                    self.queue_message("switching", &format!("正在切换到第 {} 个账号", idx + 1));
+                    if !switch_accounts {
+                        return Err("当前 Steam 账号已变化，未启动任务".into());
+                    }
+                    self.queue_message(
+                        "switching",
+                        &format!("正在切换到第 {}/{} 个账号", idx + 1, ids.len()),
+                    );
                     match steam::switch_and_launch(current, target, cancel, |stage| {
                         self.queue_message("switching", stage)
                     })? {
@@ -429,10 +479,13 @@ mod runner {
                         steam::SwitchOutcome::LoginNotConfirmed => {
                             let mut st = lock(&self.state);
                             skip_account(&mut st.rotation_view, &labels[idx], true);
-                            st.push_log("error", format!(
-                                "[Steam 换号] 第 {} 个账号未确认登录（可能需要 Steam Guard 或重新登录），已跳过；未启动游戏",
-                                idx + 1
-                            ));
+                            st.push_log(
+                                "error",
+                                format!(
+                                "[Steam 换号] 第 {}/{} 个账号已跳过：未确认 Steam 登录，未启动游戏",
+                                idx + 1, ids.len()
+                            ),
+                            );
                             current = None;
                             continue;
                         }
@@ -463,7 +516,22 @@ mod runner {
                     }
                     let title =
                         super::super::find_module(task).map_or(task.as_str(), |m| m.display_name);
-                    self.queue_message("running", &format!("第 {} 个账号 · {title}", idx + 1));
+                    let account = if switch_accounts {
+                        format!("第 {}/{} 个账号", idx + 1, ids.len())
+                    } else {
+                        "当前账号".into()
+                    };
+                    let task_label = if task == "intlweekly" {
+                        "每周活动"
+                    } else {
+                        title
+                    };
+                    let progress = format!(
+                        "{account} · 第 {}/{} 项：{task_label}",
+                        task_idx + 1,
+                        tasks.len()
+                    );
+                    self.queue_message("running", &progress);
                     lock(&self.state).rotation_game_account = Some(target);
                     self.start_impl(task, None, Some(cancel))?;
                     loop {
@@ -488,6 +556,14 @@ mod runner {
                                     ));
                                 }
                                 task_finished(&mut st.rotation_view, task);
+                                let (done, total) = (
+                                    st.rotation_view.completed_tasks.len(),
+                                    st.rotation_view.total_tasks,
+                                );
+                                st.push_log(
+                                    "info",
+                                    format!("[任务接力] {progress}已完成（{done}/{total}）"),
+                                );
                                 break;
                             }
                         }
@@ -540,6 +616,29 @@ mod tests {
         assert_eq!(view.completed_accounts, ["one"]);
         task_finished(&mut view, "intl");
         assert_eq!(view.completed_accounts, ["one", "two"]);
+    }
+
+    #[test]
+    fn task_and_account_switches_are_independent() {
+        let mut cfg =
+            AppConfig::from_json(r#"{"SteamRotationTasks":["intlweekly","intl"]}"#).unwrap();
+        assert!(!cfg.task_queue_enabled);
+        assert_eq!(planned_tasks(&cfg, "intlladder"), None);
+        cfg.steam_rotation_enabled = true;
+        assert_eq!(planned_tasks(&cfg, "intlstudbuy").unwrap(), ["intlstudbuy"]);
+        cfg.task_queue_enabled = true;
+        assert_eq!(
+            planned_tasks(&cfg, "intlladder").unwrap(),
+            ["intlweekly", "intl"]
+        );
+        cfg.steam_rotation_enabled = false;
+        assert_eq!(
+            planned_tasks(&cfg, "intlladder").unwrap(),
+            ["intlweekly", "intl"]
+        );
+        let restored = AppConfig::from_json(&cfg.to_json_pretty().unwrap()).unwrap();
+        assert!(restored.task_queue_enabled);
+        assert_eq!(restored.steam_rotation_tasks, ["intlweekly", "intl"]);
     }
 
     #[test]

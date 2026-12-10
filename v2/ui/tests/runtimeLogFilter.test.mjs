@@ -5,7 +5,7 @@ import ts from "typescript";
 
 const source = await readFile(new URL("../src/runtimeLogFilter.ts", import.meta.url), "utf8");
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext } });
-const { passesStandardRuntimeLog: show, formatStandardRuntimeLog: format, passesQuietRuntimeLog: quiet, formatQuietRuntimeLog: formatQuiet, detailedRuntimeLogMarker: marker } = await import(
+const { passesStandardRuntimeLog: show, formatStandardRuntimeLog: format, passesQuietRuntimeLog: quiet, formatQuietRuntimeLog: formatQuiet, detailedRuntimeLogMarker: marker, formatRecentTime, recentRuntimeRows } = await import(
   `data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`
 );
 
@@ -74,4 +74,38 @@ test("detailed markers identify the source rather than incidental words", () => 
   assert.equal(marker("[OCR原文]", "键盘：Enter"), "🔎 ");
   assert.equal(marker("", "正在检测鼠标设置"), "");
   assert.equal(show({ level: "info", message: "等待" }), false);
+});
+
+test("homepage shows compact local time, includes a date only across days", () => {
+  const sameDay = new Date(2026, 11, 10, 23, 0, 0);
+  const iso = new Date(2026, 11, 10, 22, 7, 36, 123).toISOString();
+  assert.equal(formatRecentTime(iso, sameDay), "22:07:36");
+  assert.equal(formatRecentTime(iso, new Date(2026, 11, 11)), "2026-12-10 22:07:36");
+  assert.equal(formatRecentTime("22:07:36", sameDay), "22:07:36");
+  assert.equal(formatRecentTime("bad timestamp", sameDay), "—");
+});
+
+test("homepage shows C-style milestones and V2 events, with short-window dedup", () => {
+  const event = (sec, message, level = "info") => ({
+    ts: `2026-12-10T22:07:${sec}.088997+08:00`, message, level,
+  });
+  const finished = event(39, "[任务接力] 周活动已完成（1/2）");
+  const rows = recentRuntimeRows([
+    finished, finished, event(38, "界面：识别中"),
+    event(36, "已恢复 1 个手柄节点（记录 1 + 扫描 0）"),
+    event(35, "检测到仍被禁用的真实手柄，正在恢复（Worker 断开时）…"),
+    event(34, "已恢复 1 个手柄节点（记录 1 + 扫描 0）"),
+    event(33, "界面：识别中", "warn"),
+    event(30, "捕获已恢复：WGC 已收到可用画面"),
+    event(28, "[Steam 换号] 正在切换到第 2 个账号"),
+    event(18, "已恢复 1 个手柄节点（记录 1 + 扫描 0）"),
+    event(16, "启动场景 intlladder"),
+  ]);
+  assert.deepEqual(rows.map(({ tag, count }) => [tag, count]), [
+    ["[任务接力]", 1], ["[手柄]", 2], ["", 1], ["[画面捕获]", 1],
+    ["[Steam 换号]", 1], ["[手柄]", 1], ["[AI排位]", 1],
+  ]);
+  assert.equal(rows[1].message, "已恢复 1 个手柄");
+  assert.equal(rows[2].message, "界面：识别中"); // warnings are not suppressed
+  assert.equal(rows.at(-1).message, "开始挂机");
 });

@@ -156,8 +156,8 @@ export type ModeId =
 export const MODE_OPTIONS: { id: ModeId; label: string }[] = [
   { id: "all", label: "全部模式" },
   { id: "intl", label: "我的联赛" },
-  { id: "intlweekly", label: "周活动" },
-  { id: "intlladder", label: "AI天梯" },
+  { id: "intlweekly", label: "每周活动" },
+  { id: "intlladder", label: "AI排位" },
   { id: "intlstudbuy", label: "种马购买" },
   { id: "intlstudtrain", label: "种马培训" },
 ];

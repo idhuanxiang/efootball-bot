@@ -10,12 +10,11 @@ import {
   getConfig,
   getDailyStats,
   launchGame,
-  listModules,
+  listSwitchableModules,
 } from "../api";
 import { useBotStatus } from "../botStatus";
 import { refreshReadiness, useReadiness } from "../readiness";
 import type {
-  BotEvent,
   DailyStats,
   UpdateInfo,
   UpdateProgress,
@@ -24,9 +23,9 @@ import { useBotEvents } from "../events";
 import { useRuntimeLogHistory } from "../runtimeLogHistory";
 import { createSerialPolling } from "../serialPolling";
 import {
-  formatStandardRuntimeLog,
+  formatRecentTime,
   levelRank,
-  passesStandardRuntimeLog,
+  recentRuntimeRows,
 } from "../runtimeLogFilter";
 import type { BotModule } from "../api";
 import {
@@ -80,45 +79,6 @@ function sameDailyStats(a: DailyStats | null, b: DailyStats): boolean {
         d.minutes === b.days[i].minutes,
     )
   );
-}
-
-interface RecentEventRow {
-  key: string;
-  ts: string;
-  level: string;
-  message: string;
-  kind?: string;
-  module?: string;
-  count: number;
-}
-
-/**
- * B8：最近事件去重 + 最多 8 行（C# HomeEvents.cs 同款口径）——
- * 同 kind + 同文案合并计数（×N），最新在前；error 级不单独置顶，
- * 用红色状态点区分（C# 去重口径如此，置顶是日志页 Warn 档的事）。
- */
-function toRecentRows(list: BotEvent[]): RecentEventRow[] {
-  const map = new Map<string, RecentEventRow>();
-  for (const e of list) {
-    if (!passesStandardRuntimeLog(e)) continue;
-    const message = formatStandardRuntimeLog(e);
-    const k = `${e.kind ?? ""}|${message}`;
-    const ex = map.get(k);
-    if (ex) {
-      ex.count += 1;
-    } else {
-      map.set(k, {
-        key: k,
-        ts: e.ts,
-        level: e.level,
-        message,
-        kind: e.kind,
-        module: e.module,
-        count: 1,
-      });
-    }
-  }
-  return [...map.values()].slice(0, 8);
 }
 
 function levelDotColor(level: string): string {
@@ -185,17 +145,7 @@ export default function HomePage({
   // B8：事件流连上后用 bot-event（结构化），未连上时回退 get_logs 轮询。
   const { events: liveEvents, connected: eventsConnected } = useBotEvents();
   const events = useRuntimeLogHistory(eventsConnected, 5000);
-  const recentRows = useMemo(() => {
-    const seen = new Set<string>();
-    const merged = [...liveEvents, ...events].filter((event) => {
-      const key = JSON.stringify([event.ts, event.level, event.message]);
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    });
-    merged.sort((a, b) => b.ts.localeCompare(a.ts));
-    return toRecentRows(merged);
-  }, [liveEvents, events]);
+  const recentRows = useMemo(() => recentRuntimeRows([...liveEvents, ...events]), [liveEvents, events]);
 
   useEffect(() => pollHomeStats({
     request: async () => sanitizeStats(await getDailyStats(statsDays, statsMode)),
@@ -213,7 +163,7 @@ export default function HomePage({
   }), [queryKey, statsDays, statsMode]);
 
   useEffect(() => {
-    void listModules()
+    void listSwitchableModules()
       .then(setModules)
       .catch(() => {
         /* 快捷卡失败时只留“继续上次”，不阻塞首页 */
@@ -417,8 +367,8 @@ export default function HomePage({
 
   const moduleRows: { id: string; name: string; desc: string; icon: string }[] = [
     { id: "intl", name: "我的联赛", desc: "核对难度 → 开赛 → 满级自动换人", icon: "trophy" },
-    { id: "intlweekly", name: "周活动", desc: "按活动地图推进，刷满自动换活动", icon: "calendar" },
-    { id: "intlladder", name: "AI 天梯联赛", desc: "组别循环冲级，可设达到组别停止", icon: "trend" },
+    { id: "intlweekly", name: "每周活动", desc: "按活动地图推进，刷满自动换活动", icon: "calendar" },
+    { id: "intlladder", name: "AI排位", desc: "组别循环冲级，可设达到组别停止", icon: "trend" },
     { id: "stud", name: "种马培训", desc: "批量买入 0GP 种马或筛人练技巧", icon: "user" },
   ];
 
@@ -673,7 +623,7 @@ export default function HomePage({
             </div>
           </Card>
 
-          {/* 模块入口：我的联赛 / 周活动 / AI 天梯联赛 / 种马培训 */}
+          {/* 模块入口：我的联赛 / 周活动 / AI排位 / 种马培训 */}
           <Card className="min-w-0 !px-[14px] !py-3 lg:col-start-1 lg:row-start-2">
             <div className="flex flex-col gap-1.5">
               {moduleRows.map((m) => (
@@ -785,7 +735,10 @@ export default function HomePage({
               <Muted>暂无事件</Muted>
             ) : (
               <div className="mt-3 flex max-h-[208px] flex-col gap-1.5 overflow-y-auto pr-1">
-                {recentRows.map((e) => (
+                {recentRows.map((e) => {
+                  const stamp = formatRecentTime(e.ts);
+                  const [date, time] = stamp.includes(" ") ? stamp.split(" ") : ["", stamp];
+                  return (
                   <div
                     key={e.key}
                     className="flex items-start gap-2 text-sm"
@@ -795,19 +748,19 @@ export default function HomePage({
                       className="mt-1.5 block h-2 w-2 shrink-0 rounded-full"
                       style={{ background: levelDotColor(e.level) }}
                     />
-                    <span
-                      className="shrink-0"
-                      style={{ color: "var(--text-muted)" }}
-                    >
-                      {e.ts}
-                    </span>
-                    <span className="min-w-0 break-words">
-                      {e.module ? `[${e.module}] ` : ""}
+                    <time dateTime={e.ts} title={e.ts} className="w-[4.25rem] shrink-0 pt-0.5 whitespace-nowrap text-xs tabular-nums"
+                      style={{ color: "var(--text-muted)" }}>
+                      <span className="block">{time}</span>
+                      {date && <span className="block text-[10px]">{date}</span>}
+                    </time>
+                    <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                      {e.tag && <span className="mr-1 font-medium" style={{ color: "var(--text-primary)" }}>{e.tag}</span>}
                       {e.message}
-                      {e.count > 1 ? ` ×${e.count}` : ""}
-                    </span>
+                      {e.count > 1 && <span className="ml-1 whitespace-nowrap text-xs" style={{ color: "var(--text-muted)" }}>×{e.count}</span>}
+                    </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </Card>

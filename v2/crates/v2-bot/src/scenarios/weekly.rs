@@ -578,6 +578,15 @@ enum PlanStep {
     Exiting,
 }
 
+/// 只用于日志去重，不参与入场决策。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryLogState {
+    EnterFocused,
+    DetailsFocused,
+    FocusUnclear,
+    WaitingForPage,
+}
+
 /// 周活动场景。
 pub struct WeeklyScenario {
     seq: Seq,
@@ -595,6 +604,7 @@ pub struct WeeklyScenario {
     intro_enter_tries: i32,
     entry_retry_slot: Option<i32>,
     entry_list_returns: u8,
+    entry_log_state: Option<EntryLogState>,
     challenge_pending: Option<i32>,
     challenge_active: Option<i32>,
     challenge_entry_tries: u8,
@@ -670,6 +680,7 @@ impl WeeklyScenario {
             intro_enter_tries: 0,
             entry_retry_slot: None,
             entry_list_returns: 0,
+            entry_log_state: None,
             challenge_pending: None,
             challenge_active: None,
             challenge_entry_tries: 0,
@@ -845,6 +856,7 @@ impl WeeklyScenario {
     fn set_phase(&mut self, phase: WkPhase) {
         self.phase = phase;
         self.attempts = 0;
+        self.entry_log_state = None;
         if phase == WkPhase::AtHome {
             self.level_attempts = 0;
         }
@@ -904,8 +916,10 @@ impl WeeklyScenario {
             self.entry_list_returns = 0;
         }
         self.intro_enter_tries = 0;
-        self.logs
-            .push(format!("[周活动] 活动列表：进入槽位 {}", self.slot_index));
+        self.logs.push(format!(
+            "[每周活动] 活动列表：准备进入第 {} 张活动卡，等待入场页面",
+            self.slot_index + 1
+        ));
         self.seq.push(BotAction::DpadDown);
         self.seq.push_n(BotAction::DpadLeft, 6);
         if self.slot_index > 0 {
@@ -929,6 +943,13 @@ impl WeeklyScenario {
         self.seq.next().unwrap_or(BotAction::Nothing)
     }
 
+    fn note_entry_state(&mut self, state: EntryLogState, message: &str) {
+        if self.entry_log_state != Some(state) {
+            self.logs.push(format!("[每周活动] 活动介绍页：{message}"));
+            self.entry_log_state = Some(state);
+        }
+    }
+
     /// 对齐 C 版入场节奏。确认是介绍页后，不用全屏的「关闭」字样触发 B。
     fn press_intro_enter(&mut self, obs: &Observation) -> BotAction {
         use crate::probes::WeeklyIntroFocus;
@@ -936,11 +957,20 @@ impl WeeklyScenario {
         let move_up = focus == WeeklyIntroFocus::Detail
             || (focus == WeeklyIntroFocus::Unknown && self.intro_enter_tries >= 4);
         self.intro_enter_tries += 1;
-        self.logs.push(format!(
-            "[周活动] 活动介绍页：{}（第 {} 次）",
-            if move_up { "先上移到「进入」，再按 A" } else { "按 A 进入，等待页面切换" },
-            self.intro_enter_tries,
-        ));
+        match focus {
+            WeeklyIntroFocus::Enter => self.note_entry_state(
+                EntryLogState::EnterFocused,
+                "已识别「进入」高亮，按 A 确认，等待下一页",
+            ),
+            WeeklyIntroFocus::Detail => self.note_entry_state(
+                EntryLogState::DetailsFocused,
+                "焦点在「详情」，先上移，再确认进入",
+            ),
+            WeeklyIntroFocus::Unknown => self.note_entry_state(
+                EntryLogState::FocusUnclear,
+                "已识别介绍页，暂未确认按钮焦点，将继续尝试进入",
+            ),
+        }
         if move_up {
             self.seq.push(BotAction::DpadUp);
             self.seq.push(BotAction::Confirm.with_wait(2600));
@@ -1255,10 +1285,12 @@ impl WeeklyScenario {
             | WkScreen::PlayerCardRestrictPopup
             | WkScreen::ChallengeUnlockPopup => Some(self.handle_popup(obs)),
             WkScreen::ChallengeList => {
+                self.logs.push("[每周活动] 入场成功：已识别挑战清单".into());
                 self.set_phase(WkPhase::ChallengeList);
                 Some(BotAction::Wait(800))
             }
             WkScreen::EventHome | WkScreen::TeamEffortHome => {
+                self.logs.push("[每周活动] 入场成功：已识别活动主页".into());
                 self.intro_enter_tries = 0;
                 self.set_phase(WkPhase::AtHome);
                 Some(BotAction::Wait(600))
@@ -1266,8 +1298,6 @@ impl WeeklyScenario {
             WkScreen::EventsList => {
                 if self.entry_retry_slot == Some(self.slot_index) {
                     self.entry_list_returns = self.entry_list_returns.saturating_add(1);
-                    self.logs.push(format!("[周活动] 槽位 {} 入场未推进，退回列表（第 {} 次）",
-                        self.slot_index, self.entry_list_returns));
                     if self.entry_list_returns >= 3 {
                         let note = format!("周活动槽位 {} 连续 3 次入场未推进，已停止，避免反复进入同一活动", self.slot_index);
                         self.logs.push(format!("[周活动] {note}"));
@@ -1275,6 +1305,10 @@ impl WeeklyScenario {
                         self.stop_reason = Some(note);
                         return Some(BotAction::Nothing);
                     }
+                    self.logs.push(format!(
+                        "[每周活动] 入场后仍返回活动列表：第 {} 张卡，准备重试（{}/3）",
+                        self.slot_index + 1, self.entry_list_returns,
+                    ));
                 }
                 self.set_phase(WkPhase::Flow);
                 Some(BotAction::Wait(800))
@@ -1329,11 +1363,13 @@ impl WeeklyScenario {
         }
         self.attempts += 1;
         if self.attempts > 10 {
-            self.logs.push(format!("[周活动] 入场等待超时（{wk:?}/{ml:?}），按 B 返回列表核验"));
+            self.logs.push("[每周活动] 等待入场超时：仍未识别到下一页，按 B 返回列表核验".into());
+            self.entry_log_state = None;
             // Keep the pending-entry phase so an observed return counts toward its retry budget.
             self.attempts = 0;
             return Some(BotAction::Back.with_wait(2200));
         }
+        self.note_entry_state(EntryLogState::WaitingForPage, "尚未识别到下一页，继续观察");
         Some(BotAction::Wait(1500))
     }
 
@@ -2227,6 +2263,26 @@ mod tests {
     }
 
     #[test]
+    fn entry_logs_only_on_state_change_and_reports_observed_progress() {
+        use crate::probes::WeeklyIntroFocus;
+        let mut scenario = WeeklyScenario::new();
+        scenario.set_phase(WkPhase::IntroPopups);
+        let mut frame = obs(vec![w("进入", 0.24, 0.73), w("详情", 0.25, 0.83)]);
+        frame.probes.weekly_intro_focus = WeeklyIntroFocus::Unknown;
+        assert_eq!(scenario.press_intro_enter(&frame), BotAction::Confirm.with_wait(2500));
+        assert_eq!(scenario.press_intro_enter(&frame), BotAction::Confirm.with_wait(2500));
+        assert_eq!(scenario.take_pending_logs().len(), 1);
+        frame.probes.weekly_intro_focus = WeeklyIntroFocus::Enter;
+        assert_eq!(scenario.press_intro_enter(&frame), BotAction::Confirm.with_wait(2500));
+        assert!(scenario.take_pending_logs()[0].contains("已识别「进入」高亮"));
+        assert_eq!(
+            scenario.handle_intro_popups(WkScreen::ChallengeList, MenuScreen::Unknown, &frame),
+            Some(BotAction::Wait(800))
+        );
+        assert!(scenario.take_pending_logs()[0].contains("已识别挑战清单"));
+    }
+
+    #[test]
     fn weekly_entry_waits_after_list_confirm_and_bounds_same_slot_returns() {
         let mut scenario = WeeklyScenario::new();
         let frame = obs(vec![w("对阵AI", 0.38, 0.08), w("对阵玩家", 0.59, 0.08)]);
@@ -2237,6 +2293,13 @@ mod tests {
             assert_eq!(scenario.seq.next(), Some(BotAction::Confirm.with_wait(2800)));
             let result = scenario.handle_intro_popups(WkScreen::EventsList, MenuScreen::Unknown, &frame);
             assert_eq!(result, Some(if attempt == 3 { BotAction::Nothing } else { BotAction::Wait(800) }));
+            let logs = scenario.take_pending_logs();
+            if attempt < 3 {
+                assert!(logs.iter().any(|line| line.contains(&format!("准备重试（{attempt}/3）"))));
+            } else {
+                assert!(logs.iter().any(|line| line.contains("连续 3 次入场未推进")));
+                assert!(!logs.iter().any(|line| line.contains("准备重试")));
+            }
         }
         assert!(scenario.should_stop());
         assert!(scenario.done_slots().is_empty(), "a failed entry isn't a completed event");

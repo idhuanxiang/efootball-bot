@@ -57,7 +57,7 @@ export default function FlowCollectionCard() {
       <div className="flex min-w-0 flex-col gap-3 p-4">
         <SectionTitle>全流程采集与评估</SectionTitle>
         <Muted>从游戏主菜单开始，自动跑主要模式，保存截图、同帧标注和运行记录，再汇总覆盖情况。请先停止挂机；运行期间不要操作游戏手柄。</Muted>
-        <Muted>参赛模式每项最多一场，可能影响该模式的游戏进度或 AI 天梯组别。种马只走导航和筛选，不购买、不用卡；不换阵容、不自动训练模型。</Muted>
+        <Muted>参赛模式每项最多一场，可能影响该模式的游戏进度或 AI排位组别。种马只走导航和筛选，不购买、不用卡；不换阵容、不自动训练模型。</Muted>
         <div className="flex flex-wrap items-center gap-2">
           <AccentButton disabled={busy || state?.running} onClick={() => void start()}>
             全流程采集与评估

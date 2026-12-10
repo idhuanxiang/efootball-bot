@@ -180,13 +180,13 @@ function SwapTestButton() {
   };
 
   return (
-    <span className="flex flex-col items-end gap-1">
+    <span className="flex flex-col items-start gap-1">
       <GhostButton onClick={() => void onTest()} disabled={busy}>
-        {busy ? "启动中…" : "测试换人（一次性）"}
+        {busy ? "启动中…" : "一键测试换人"}
       </GhostButton>
       {msg ? (
         <span
-          className="max-w-64 text-right text-xs"
+          className="max-w-64 text-left text-xs"
           style={{ color: "var(--text-secondary)" }}
         >
           {msg}
@@ -213,9 +213,11 @@ function AdvancedSettings({ children }: { children: ReactNode }) {
 export function MyLeagueRunSettings({
   draft,
   patch,
+  onSwapTutorial,
 }: {
   draft: AppConfig;
   patch: Patch;
+  onSwapTutorial: () => void;
 }) {
   const ml = draft.MyLeague ?? {};
   return (
@@ -358,40 +360,50 @@ export function MyLeagueRunSettings({
             />
           </span>
         </SettingRow>
-        <h4 className="mt-4 text-sm font-semibold">满级换人</h4>
-        <MyLeagueSwapSection draft={draft} patch={patch} />
+        <MyLeagueSwapSection draft={draft} patch={patch} onSwapTutorial={onSwapTutorial} />
       </AdvancedSettings>
     </div>
   );
 }
 
 /** 原版「满级换人」卡：有风险徽标由卡片标题带；间隔用“每 N 场”下拉。 */
-export function MyLeagueSwapSection({
+function MyLeagueSwapSection({
   draft,
   patch,
+  onSwapTutorial,
 }: {
   draft: AppConfig;
   patch: Patch;
+  onSwapTutorial: () => void;
 }) {
   const ml = draft.MyLeague ?? {};
+  const [showConfirm, setShowConfirm] = useState(false);
+  const setSwapEnabled = (enabled: boolean) => patch((c) => {
+    c.MyLeague = { ...(c.MyLeague ?? {}), AutoSwapMaxLevel: enabled };
+  });
   const every = ml.AutoSwapEveryMatches ?? 5;
   // 原版档位：每1/2/3/5/10场（无每20场）。
   const everyOptions = [...new Set([1, 2, 3, 5, 10, every])]
     .sort((a, b) => a - b)
     .map((v) => ({ value: String(v), label: `每${v}场` }));
   return (
-    <div>
-      <SettingRow title="满级自动换人" desc="每 N 场结束后巡检一次，把满级球员换下。">
-        <span className="flex items-center gap-2">
+    <section aria-label="满级换人" className="mt-4 rounded-xl border border-[var(--border)] px-3 py-3 sm:px-4">
+      <h4 className="flex items-center gap-2 text-sm font-semibold">
+        满级换人
+        <span className="rounded-md border border-[var(--warn)] px-1.5 py-0.5 text-xs font-normal"
+          style={{ color: "var(--warn)" }}>有风险</span>
+      </h4>
+      <p className="mt-1 text-xs leading-5" style={{ color: "var(--text-secondary)" }}>
+        每到设定场次，回到联赛主页时检查首发 11 人。开启前先手动验证路线。
+      </p>
+      <div className="mt-3 flex flex-wrap items-start gap-2.5">
+        <div className="flex min-h-9 flex-wrap items-center gap-2 text-sm">
           <Toggle
             label="满级自动换人"
             checked={ml.AutoSwapMaxLevel ?? false}
-            onChange={(v) =>
-              patch((c) => {
-                c.MyLeague = { ...(c.MyLeague ?? {}), AutoSwapMaxLevel: v };
-              })
-            }
+            onChange={(enabled) => enabled ? setShowConfirm(true) : setSwapEnabled(false)}
           />
+          <span>满级自动换人</span>
           <StringSelect
             value={String(every)}
             ariaLabel="满级换人间隔场次"
@@ -405,15 +417,22 @@ export function MyLeagueSwapSection({
               })
             }
           />
-        </span>
-      </SettingRow>
-      <SettingRow
-        title="一键测试换人"
-        desc="一次性测试：启动换人测试场景做一次满级换人巡检（不改配置）。会切换当前运行场景，挂机运行时请先停止。"
-      >
+        </div>
         <SwapTestButton />
-      </SettingRow>
-    </div>
+        <GhostButton onClick={onSwapTutorial}>查看教程</GhostButton>
+      </div>
+      <p className="mt-2 text-xs leading-5" style={{ color: "var(--text-muted)" }}>一键测试可能实际换人。请先停止当前挂机，再测试。</p>
+      {showConfirm && (
+        <Modal title="开启满级自动换人" confirmLabel="我已验证路径，开启"
+          onClose={() => setShowConfirm(false)}
+          onConfirm={() => { setSwapEnabled(true); setShowConfirm(false); }}>
+          <p className="leading-6">请在游戏「比赛计划」里从门将开始走完巡检路线，确认能依次选到全部 11 名首发。走不完就不要开启。</p>
+          <div className="mt-2">
+            <GhostButton onClick={() => { setShowConfirm(false); onSwapTutorial(); }}>查看教程</GhostButton>
+          </div>
+        </Modal>
+      )}
+    </section>
   );
 }
 

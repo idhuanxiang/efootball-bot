@@ -26,6 +26,12 @@ export function ModuleIcon({
           <path d="M7 4v4m10 2v4M7 16v4" />
         </svg>
       );
+    case "arrows-right-left":
+      return (
+        <svg {...common}>
+          <path d="M3 7h17m-4-4 4 4-4 4M21 17H4m4-4-4 4 4 4" />
+        </svg>
+      );
     case "trophy":
       return (
         <svg {...common}>
