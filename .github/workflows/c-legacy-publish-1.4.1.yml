@@ -17,7 +17,7 @@ env:
 
 jobs:
   publish:
-    if: ${{ github.repository == 'idhuanxiang/efootball-bot' && github.ref == 'refs/heads/c-legacy' && github.event.before == '5dfc8e2c0f797e504d4fd40e44b8cce10f16feef' }}
+    if: ${{ github.repository == 'idhuanxiang/efootball-bot' && github.ref == 'refs/heads/c-legacy' && github.event.before == 'c19c23fba494ef1c3ab500c150a8c3273d995d63' }}
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -78,7 +78,7 @@ jobs:
               [[ "$(jq -r .draft release.json)" == true ]]
               curl -fsS -X POST -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' \
                 --data-binary "@assets/$p" \
-                "https://uploads.github.com/$GITHUB_REPOSITORY/releases/$release_id/assets?name=$p" >/dev/null
+                "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$release_id/assets?name=$p" >/dev/null
             fi
             gh api "$repo/releases/$release_id" > release.json
             jq -e --arg p "$p" --slurpfile m manifest.json '.assets[] | select(.name == $p) | .size == $m[0].assets[$p].size and .digest == ("sha256:" + $m[0].assets[$p].sha256)' release.json >/dev/null
