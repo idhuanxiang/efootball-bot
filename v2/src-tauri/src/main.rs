@@ -306,6 +306,9 @@ fn main() {
         .manage(host)
         // 主窗口关闭 = 退出应用（不再留进程）：见 `shutdown_and_exit`。
         .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                dwm_preview::detach(window.label());
+            }
             if window.label() != "main" {
                 return;
             }
