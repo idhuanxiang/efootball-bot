@@ -649,7 +649,8 @@ pub struct WeeklyScenario {
     level_attempts: i32,
     difficulty_active: bool,
     difficulty_attempts: u8,
-    difficulty_confirm_raised: bool,
+    difficulty_modal_polls: u8,
+    difficulty_modal_submitted: bool,
     difficulty_submit_polls: Option<u8>,
     difficulty_moves: Seq,
     handoff_target: Option<String>,
@@ -729,7 +730,8 @@ impl WeeklyScenario {
             level_attempts: 0,
             difficulty_active: false,
             difficulty_attempts: 0,
-            difficulty_confirm_raised: false,
+            difficulty_modal_polls: 0,
+            difficulty_modal_submitted: false,
             difficulty_submit_polls: None,
             difficulty_moves: Seq::new(),
             handoff_target: None,
@@ -1450,23 +1452,39 @@ impl WeeklyScenario {
             cy(w) < 0.85 && norm(&w.text).replace('0', "O").eq_ignore_ascii_case("OK")
         }) {
             self.difficulty_moves.clear();
-            self.difficulty_confirm_raised = false;
+            self.difficulty_modal_polls = 0;
+            self.difficulty_modal_submitted = false;
             self.logs.push("[周活动] 选择赛事等级·说明弹窗 OK".to_string());
             return BotAction::Confirm.with_wait(2500);
         }
         if is_event_difficulty_confirm_popup(obs) {
             self.difficulty_moves.clear();
             self.difficulty_attempts = 0;
-            // 下一拍必须仍看到确认框，才发 A；中途切页不发送剩下的确认键。
-            if self.difficulty_confirm_raised {
-                self.difficulty_confirm_raised = false;
-                return BotAction::Confirm.with_wait(2600);
+            let action = crate::popup_brain::PopupBrain::decide_verified_pair(obs, "进入", "取消", 2600);
+            if action.is_confirm() && !self.difficulty_modal_submitted {
+                self.difficulty_modal_submitted = true;
+                self.difficulty_modal_polls = 0;
+                self.logs.push("[周活动] 难度最终确认弹窗：「进入」高亮，按 A".into());
+                return action;
             }
-            self.difficulty_confirm_raised = true;
-            self.logs.push("[周活动] 难度最终确认弹窗：上×1 → A 进入".to_string());
-            return BotAction::DpadUp.with_wait(250);
+            if self.difficulty_modal_polls >= 6 {
+                self.stop_requested = true;
+                self.stop_reason = Some(if self.difficulty_modal_submitted {
+                    "赛事等级最终确认后未离开弹窗，已停止，未重复按 A".into()
+                } else {
+                    "未能确认赛事等级弹窗的「进入」焦点，已停止，未按 A".into()
+                });
+                return BotAction::Nothing;
+            }
+            self.difficulty_modal_polls += 1;
+            return if self.difficulty_modal_submitted || self.difficulty_modal_polls % 2 == 0 {
+                BotAction::Wait(450)
+            } else {
+                action
+            };
         }
-        self.difficulty_confirm_raised = false;
+        self.difficulty_modal_polls = 0;
+        self.difficulty_modal_submitted = false;
 
         let index = |difficulty| DIFFICULTIES.iter().position(|d| *d == difficulty);
         let Some(wanted_idx) = index(wanted) else {
@@ -1868,6 +1886,16 @@ impl WeeklyScenario {
                 self.challenge_right_scan_waits = None;
                 self.challenge_right_tried = true;
             } else if !self.challenge_right_tried && right_unread
+                && obs.probes.weekly_challenge_second_focused
+                && obs.probes.weekly_challenge_checks[0]
+                && !obs.probes.weekly_challenge_checks[1]
+                && !obs.probes.weekly_challenge_locks[1]
+            {
+                self.challenge_right_tried = true;
+                self.challenge_probe = ChallengeProbe::Awaiting { polls: 0, wrong: None };
+                self.logs.push("[周活动] 挑战卡：已完成左卡，右卡高亮、无锁无勾，试按一次 A".into());
+                return Some(BotAction::Confirm.with_wait(1800));
+            } else if !self.challenge_right_tried && right_unread
                 && obs.probes.weekly_challenge_first_focused
                 && obs.probes.weekly_challenge_second_visible
                 && obs.probes.weekly_challenge_checks[0]
@@ -1975,6 +2003,22 @@ impl WeeklyScenario {
                 self.stop_reason = Some("挑战清单仍有锁定或未核实的卡片，已停止周活动".into());
                 return Some(BotAction::Nothing);
             }
+            if obs.evidence_stale || obs.mostly_black || obs.probes.dialog_panel_on_black
+                || has_ocr_ok_button(obs)
+            {
+                self.stop_requested = true;
+                self.stop_reason = Some("挑战清单未取得可靠的新画面，无法确认完成".into());
+                return Some(BotAction::Nothing);
+            }
+            if right_unread && (obs.probes.weekly_challenge_second_visible
+                || obs.probes.weekly_challenge_second_focused
+                || obs.probes.weekly_challenge_locks[1])
+                && !obs.probes.weekly_challenge_checks[1]
+            {
+                self.stop_requested = true;
+                self.stop_reason = Some("仍有可见挑战卡未核验，未标记活动完成".into());
+                return Some(BotAction::Nothing);
+            }
             self.done_slots.insert(self.slot_index);
             self.set_phase(WkPhase::ChallengeRetreat);
             return Some(BotAction::Back);
@@ -2074,8 +2118,7 @@ impl Scenario for WeeklyScenario {
         {
             return Some(UiOcrRequest::WeeklyFirstChallenge);
         }
-        if !self.difficulty_confirm_raised
-            && !is_event_difficulty_confirm_popup(obs)
+        if !is_event_difficulty_confirm_popup(obs)
             && !has_ocr_ok_button(obs)
             && (page == WkScreen::EventDifficulty
                 || (page == WkScreen::None && self.phase != WkPhase::LevelDropdown
@@ -2145,12 +2188,15 @@ impl Scenario for WeeklyScenario {
             || matches!(self.challenge_probe, ChallengeProbe::Awaiting { .. })
             || self.challenge_right_scan_waits.is_some()
             || self.difficulty_submit_polls.is_some()
+            || self.difficulty_modal_polls != 0
+            || self.difficulty_modal_submitted
             || (self.phase == WkPhase::ChallengeList && self.challenge_attempts != 0)
     }
 
     fn suppress_popup_brain(&self, obs: &Observation) -> bool {
         if matches!(self.challenge_probe, ChallengeProbe::Awaiting { .. } | ChallengeProbe::BackSent)
             || self.difficulty_submit_polls.is_some()
+            || self.difficulty_modal_submitted
             || (self.hub_step > 0 && self.seq.is_empty()) || classify_weekly(obs) != WkScreen::None
             || (self.difficulty_active && is_event_difficulty_confirm_popup(obs))
         {
@@ -2192,6 +2238,27 @@ impl Scenario for WeeklyScenario {
         };
         if let Some(action) = self.verify_challenge_probe(wk, ml, obs) {
             return action;
+        }
+        // An OCR flicker is not proof that the final modal closed. Keep the
+        // one-shot lock until a recognized continuation, even if both labels drop.
+        if self.difficulty_modal_submitted && !is_event_difficulty_confirm_popup(obs) {
+            if obs.evidence_stale || obs.mostly_black {
+                return BotAction::Wait(300);
+            }
+            if matches!(wk, WkScreen::EventHome | WkScreen::EventSettings | WkScreen::RegionSelect
+                | WkScreen::TeamSelect | WkScreen::TeamEffortHome | WkScreen::PlayerCardRestrictPopup)
+                || matches!(ml, MenuScreen::MatchStartPage | MenuScreen::InMatch)
+            {
+                self.difficulty_modal_submitted = false;
+                self.difficulty_modal_polls = 0;
+            } else if self.difficulty_modal_polls >= 6 {
+                self.stop_requested = true;
+                self.stop_reason = Some("赛事等级最终确认后未核验到下一页，已停止，未重复按 A".into());
+                return BotAction::Nothing;
+            } else {
+                self.difficulty_modal_polls += 1;
+                return BotAction::Wait(450);
+            }
         }
         if let Some(polls) = self.difficulty_submit_polls {
             if obs.evidence_stale || obs.mostly_black {
@@ -2321,7 +2388,8 @@ impl Scenario for WeeklyScenario {
         if self.difficulty_active {
             self.difficulty_active = false;
             self.difficulty_attempts = 0;
-            self.difficulty_confirm_raised = false;
+            self.difficulty_modal_polls = 0;
+            self.difficulty_modal_submitted = false;
             self.difficulty_moves.clear();
         }
         // 待发动作队列先排空，但每拍核对分类（B8）：排队期间界面变了
@@ -2595,12 +2663,22 @@ mod tests {
         let mut with_ok = difficulty_obs(&rows, None);
         with_ok.words.push(w("OK", 0.45, 0.56));
         assert_eq!(scenario.step(&with_ok, &cfg), BotAction::Confirm.with_wait(2500));
-        let modal = obs(vec![w("是否要选择传奇？", 0.40, 0.38),
-                              w("进入", 0.45, 0.52), w("取消", 0.45, 0.64)]);
+        let mut modal = obs(vec![w("是否要选择传奇？", 0.40, 0.38),
+                                  w("进入", 0.45, 0.52), w("取消", 0.45, 0.64)]);
+        modal.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&modal);
+        for b in &mut modal.popup_buttons {
+            b.luma = 230;
+            b.accent = if b.label == "取消" { 0.9 } else { 0.0 };
+        }
         assert_eq!(scenario.step(&modal, &cfg), BotAction::DpadUp.with_wait(250));
+        assert!(!scenario.step(&modal, &cfg).is_confirm());
+        for b in &mut modal.popup_buttons {
+            b.accent = if b.label == "进入" { 0.9 } else { 0.0 };
+        }
         assert_eq!(scenario.step(&modal, &cfg), BotAction::Confirm.with_wait(2600));
-        assert_eq!(scenario.step(&modal, &cfg), BotAction::DpadUp.with_wait(250));
-        assert!(!scenario.step(&obs(vec![]), &cfg).is_confirm());
+        assert_eq!(scenario.step(&modal, &cfg), BotAction::Wait(450));
+        assert_eq!(scenario.step(&obs(vec![]), &cfg), BotAction::Wait(450));
+        assert_eq!(scenario.step(&modal, &cfg), BotAction::Wait(450));
     }
 
     #[test]

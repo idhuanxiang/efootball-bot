@@ -784,7 +784,7 @@ impl PopupBrain {
 
     /// Key-match and reconnect dialogs must prove both button roles and the
     /// current highlight. A movement never queues a confirmation.
-    fn decide_verified_pair(
+    pub(crate) fn decide_verified_pair(
         obs: &Observation, confirm: &str, cancel: &str, after_confirm_ms: u64,
     ) -> BotAction {
         let wait = BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);

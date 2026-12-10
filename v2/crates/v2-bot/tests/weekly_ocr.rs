@@ -293,6 +293,26 @@ fn weekly_challenge_unreadable_first_card_replays_visual_focus_and_bounded_recov
     assert_eq!(later.step(&right_focused, &c), BotAction::Confirm.with_wait(1800));
     assert!(!later.step(&difficulty, &c).is_back());
 
+    let mut starts_on_right = WeeklyScenario::new();
+    let mut known_left = right_focused.clone();
+    known_left.words.push(word("01", 0.09, 0.22, 0.11));
+    assert_eq!(starts_on_right.step(&known_left, &c), BotAction::Wait(800));
+    assert_eq!(starts_on_right.step(&known_left, &c), BotAction::Confirm.with_wait(1800));
+    assert_eq!(starts_on_right.step(&known_left, &c), BotAction::Wait(650));
+    assert!(starts_on_right.done_slots().is_empty());
+
+    // Persistent unreadable locked card is not evidence that the list ended.
+    let mut locked_right = known_left.clone();
+    locked_right.probes.weekly_challenge_locks[1] = true;
+    let mut locked = WeeklyScenario::new();
+    for _ in 0..35 {
+        let action = locked.step(&locked_right, &c);
+        assert!(!action.is_confirm() && !action.is_back());
+        if locked.should_stop() { break; }
+    }
+    assert!(locked.should_stop());
+    assert!(locked.done_slots().is_empty());
+
     // Re-create the two completion badges at the positions observed in the
     // user's finished-screen example. Keep the original white left focus.
     let mut completed_frame = read_frame("challenge_list.png");
@@ -376,4 +396,27 @@ fn weekly_difficulty_layout_allows_navigation_with_only_the_title() {
     let c = AppConfig::default();
     assert_eq!(s.step(&rows, &c), BotAction::DpadDown.with_wait(1200));
     assert!(!s.should_stop());
+}
+
+
+#[test]
+fn weekly_difficulty_modal_follows_real_highlight_in_both_tiers() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let models = root.join("src/EfootballBot/models");
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let mut cfg = AppConfig::default();
+        cfg.ocr_tier = tier;
+        let mut vis = Vision::from_models_dir(&models, default_ep(), VisionOptions { tier, ..Default::default() })
+            .expect("load bundled OCR");
+        assert_eq!(vis.ocr_tier(), tier);
+        let list = observe(&mut vis, &cfg, &root, "wk_difficulty_list.png");
+        let cancel = observe(&mut vis, &cfg, &root, "wk_difficulty_confirm.png");
+        let enter = observe(&mut vis, &cfg, &root, "wk_difficulty_confirm2.png");
+        let mut scenario = WeeklyScenario::new();
+        let _ = scenario.step(&list, &cfg);
+        assert_eq!(scenario.step(&cancel, &cfg), BotAction::DpadUp.with_wait(250), "{tier:?} {:?}", cancel.popup_buttons);
+        assert!(!scenario.step(&cancel, &cfg).is_confirm());
+        assert_eq!(scenario.step(&enter, &cfg), BotAction::Confirm.with_wait(2600), "{tier:?} {:?}", enter.popup_buttons);
+        assert!(!scenario.step(&enter, &cfg).is_confirm());
+    }
 }
