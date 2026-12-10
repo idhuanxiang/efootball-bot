@@ -343,6 +343,7 @@ mod runner {
                         .is_some_and(|x| Arc::ptr_eq(x, &token))
                     {
                         st.rotation_owner = None;
+                        st.rotation_game_account = None;
                         let (phase, message) = if token.load(Ordering::Acquire) {
                             ("stopped", "队列已停止，已完成的账号仍保留".to_owned())
                         } else {
@@ -456,6 +457,7 @@ mod runner {
                     let title =
                         super::super::find_module(task).map_or(task.as_str(), |m| m.display_name);
                     self.queue_message("running", &format!("第 {} 个账号 · {title}", idx + 1));
+                    lock(&self.state).rotation_game_account = Some(target);
                     self.start_impl(task, None, Some(cancel))?;
                     loop {
                         if cancel.load(Ordering::Acquire) {

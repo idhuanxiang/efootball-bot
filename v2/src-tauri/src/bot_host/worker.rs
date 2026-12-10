@@ -284,6 +284,7 @@ fn wait_for_daily_stats(writer: Option<DailyStatsWriter>, state: &Arc<Mutex<Host
 /// Windows 真机循环的每拍状态（G09/G11/G24/G25/G30 共用的可变状态）。
 #[cfg(target_os = "windows")]
 struct WindowsTickState {
+    steam_input: Option<crate::steam_rotation::SteamInputSession>,
     capturer: frame_ring::TappingCapturer,
     stale: Arc<Mutex<StaleTracker>>,
     /// 上次尝试重建捕获器的时刻（节流：失败后 5s 内不重复尝试，避免每拍重建）。
@@ -464,6 +465,71 @@ impl PadSink for WorkerPad<'_> {
     }
 }
 
+#[cfg(any(windows, test))]
+struct SteamGuardedPad<'a> {
+    inner: &'a mut dyn PadSink,
+    verified: &'a dyn Fn() -> bool,
+    stop: &'a AtomicBool,
+    blocked: bool,
+}
+
+#[cfg(any(windows, test))]
+impl PadSink for SteamGuardedPad<'_> {
+    fn publish(&mut self, pad: &v2_input::PadState) {
+        if *pad == v2_input::PadState::neutral() {
+            self.inner.publish(pad);
+        } else if !self.blocked && !self.stop.load(Ordering::Acquire) {
+            if (self.verified)() {
+                self.inner.publish(pad);
+            } else {
+                self.blocked = true;
+                self.stop.store(true, Ordering::Release);
+                self.inner.panic_release();
+            }
+        }
+    }
+    fn heartbeat(&mut self, now_ms: u64) { self.inner.heartbeat(now_ms); }
+    fn panic_release(&mut self) { self.inner.panic_release(); }
+}
+
+#[cfg(test)]
+mod steam_input_gate_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn account_change_releases_controller_and_blocks_all_following_buttons() {
+        #[derive(Default)]
+        struct Pad(Vec<v2_input::PadState>);
+        impl PadSink for Pad {
+            fn publish(&mut self, state: &v2_input::PadState) { self.0.push(*state); }
+            fn heartbeat(&mut self, _: u64) {}
+            fn panic_release(&mut self) { self.0.push(v2_input::PadState::neutral()); }
+        }
+        let valid = Cell::new(true);
+        let stop = AtomicBool::new(false);
+        let mut pad = Pad::default();
+        let down = v2_input::PadState::neutral().with_button(1);
+        let verify = || valid.get();
+        let mut gate = SteamGuardedPad { inner: &mut pad, verified: &verify, stop: &stop, blocked: false };
+        gate.publish(&down);
+        valid.set(false);
+        gate.publish(&down);
+        assert!(gate.blocked);
+        assert!(stop.load(Ordering::Acquire));
+        valid.set(true);
+        gate.publish(&down);
+        assert_eq!(pad.0, [down, v2_input::PadState::neutral()]);
+    }
+}
+
+#[cfg(windows)]
+fn stop_for_changed_steam_account(state: &Arc<Mutex<HostState>>, stop: &AtomicBool) {
+    let message = "Steam 登录会话与目标账号不一致或已失效，已停止队列，不再发送按键。";
+    stop.store(true, Ordering::Release);
+    lock(state).note_error(message.into());
+}
+
 /// 恢复真实手柄禁用记录并记日志（G10-③；`BotHost::restore_pending_pads`
 /// 与工作循环共用同一份实现）。触发条件与原版一致（`MainWindow.Navigation.cs`
 /// `EnsurePadEnvironmentAsync` / `MainWindow.xaml.cs:566`
@@ -513,6 +579,24 @@ fn worker_loop_windows(deps: LoopDeps) {
         collection,
         archive,
     } = deps;
+    let steam_target = {
+        let st = lock(&state);
+        st.rotation_owner.as_ref().map(|_| st.rotation_game_account)
+    };
+    let steam_input = match steam_target {
+        None => None,
+        Some(expected) => match expected.ok_or_else(|| "Steam 队列没有指定目标账号".to_owned())
+            .and_then(crate::steam_rotation::SteamInputSession::bind)
+        {
+            Ok(session) => Some(session),
+            Err(error) => {
+                lock(&state).note_error(format!("Steam 输入校验未通过：{error}；未接管手柄。"));
+                stop.store(true, Ordering::Release);
+                finish_worker(&state, &stop, StopReason::SteamAccountChanged);
+                return;
+            }
+        },
+    };
     // 降级回退时重建依赖（Arc/PathBuf 都是廉价克隆）。
     let deps_for_degraded = || LoopDeps {
         engine: Arc::clone(&engine),
@@ -771,7 +855,42 @@ fn worker_loop_windows(deps: LoopDeps) {
         PadBackendKind::Vigem => match VigemPad::connect() {
             Ok(mut vigem_pad) => {
                 // G10-②：连接后立刻做微码见证：虚拟手柄落在 slot0，游戏才会响应。
-                let witness = witness_with_pad(&mut vigem_pad, IDENTITY_CODE);
+                let mut witness_blocked = false;
+                let witness = if let Some(session) = steam_input.as_ref() {
+                    let pad_ref = std::cell::RefCell::new(&mut vigem_pad);
+                    v2_input::pad_probe::witness(
+                        IDENTITY_CODE,
+                        |lx, ly| {
+                            if stop.load(Ordering::Acquire) { return; }
+                            if session.verified() {
+                                let mut sample = v2_input::PadState::neutral();
+                                sample.thumb_lx = lx;
+                                sample.thumb_ly = ly;
+                                let _ = pad_ref.borrow_mut().submit(&sample);
+                            } else {
+                                witness_blocked = true;
+                            }
+                        },
+                        || { let _ = pad_ref.borrow_mut().submit(&v2_input::PadState::neutral()); },
+                        || v2_input::pad_probe::try_read_slot(0),
+                    )
+                } else {
+                    witness_with_pad(&mut vigem_pad, IDENTITY_CODE)
+                };
+                let cancelled = stop.load(Ordering::Acquire);
+                if cancelled || witness_blocked || steam_input.as_ref().is_some_and(|session| !session.verified()) {
+                    vigem_pad.panic_release();
+                    drop(vigem_pad);
+                    restore_pads_logged(&state, &data_dir, "启动中止时");
+                    let reason = if cancelled && !witness_blocked {
+                        StopReason::UserStop
+                    } else {
+                        stop_for_changed_steam_account(&state, &stop);
+                        StopReason::SteamAccountChanged
+                    };
+                    finish_worker(&state, &stop, reason);
+                    return;
+                }
                 let desc = describe_slot(
                     witness.slot0_occupied,
                     witness.virtual_in_slot0,
@@ -914,6 +1033,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         }
     }
     let mut tick_state = WindowsTickState {
+        steam_input,
         capturer: tapping,
         stale,
         last_rebuild_attempt: None,
@@ -1143,8 +1263,13 @@ fn do_restart_game(
     // 旧进程已杀干净：立即清除旧停靠实例，防止后续步骤失败时 Parker::drop 对死/复用 HWND 调 SetWindowPos。
     let _ = tick.parker.take();
     // ③ 拉起：Steam 链路优先，等 8s 见进程才报成功，否则回退 exe 直启。
-    let launch_cfg = AppConfig::load_from(&config_path(&tick.data_dir), false).unwrap_or_default();
-    match crate::tools::try_launch_game(&launch_cfg) {
+    let launch = if let Some(session) = tick.steam_input.as_ref() {
+        session.restart_game_client(stop).map(|()| "已用核对过的 Steam 会话启动游戏。".into())
+    } else {
+        let cfg = AppConfig::load_from(&config_path(&tick.data_dir), false).unwrap_or_default();
+        crate::tools::try_launch_game(&cfg)
+    };
+    match launch {
         Ok(msg) => log(state, "info", format!("重启游戏：{msg}")),
         Err(e) => {
             log(state, "error", format!("重启游戏拉起失败：{e}"));
@@ -1613,6 +1738,10 @@ fn worker_loop_windows_tick(
         if stop.load(Ordering::Relaxed) {
             break StopReason::UserStop;
         }
+        if tick.steam_input.as_ref().is_some_and(|session| !session.verified()) {
+            stop_for_changed_steam_account(state, stop);
+            break StopReason::SteamAccountChanged;
+        }
         // N17：热键每拍轮询一次（见 `poll_hotkey`）。
         #[cfg(target_os = "windows")]
         if let Some(outcome) = poll_hotkey(state) {
@@ -1786,6 +1915,7 @@ fn worker_loop_windows_tick(
         if tick.collection.as_ref().is_some_and(|run| run.is_cancelled()) {
             break StopReason::UserStop;
         }
+        let mut steam_blocked = false;
         let tick_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut sample = None;
             let (action_desc, error_desc, outcome, stopped, counters, park_restore, dump, stop_note, manual_ticket) = {
@@ -1805,9 +1935,16 @@ fn worker_loop_windows_tick(
                 }).flatten();
                 let flow_due = tick.collection.as_ref().is_some_and(|run| run.wants_sample(Instant::now()));
                 let collect = (manual_ticket.is_some() || flow_due).then_some(|paired| sample = Some(paired));
-                let (action_desc, error_desc) = match e.run_step_with_sample(
-                    &mut tick.capturer, vision, pad, collect,
-                ) {
+                let step = if let Some(session) = tick.steam_input.as_ref() {
+                    let check = || session.verified();
+                    let mut guarded = SteamGuardedPad { inner: &mut *pad, verified: &check, stop, blocked: false };
+                    let result = e.run_step_with_sample(&mut tick.capturer, vision, &mut guarded, collect);
+                    steam_blocked = guarded.blocked;
+                    result
+                } else {
+                    e.run_step_with_sample(&mut tick.capturer, vision, pad, collect)
+                };
+                let (action_desc, error_desc) = match step {
                     Ok(action) => (Some(format!("{action:?}")), None),
                     Err(err) => (None, Some(err.to_string())),
                 };
@@ -1950,6 +2087,10 @@ fn worker_loop_windows_tick(
             }
             Some((stopped, had_error, outcome.restart_requested))
         }));
+        if steam_blocked || tick.steam_input.as_ref().is_some_and(|session| !session.verified()) {
+            stop_for_changed_steam_account(state, stop);
+            break StopReason::SteamAccountChanged;
+        }
         match tick_result {
             Ok(None) => break StopReason::EngineStop,
             Ok(Some((stopped, had_error, restart_requested))) => {

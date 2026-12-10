@@ -1275,6 +1275,8 @@ pub(crate) struct HostState {
     updating: bool,
     collection: Option<Arc<collection::Collector>>,
     rotation_owner: Option<Arc<AtomicBool>>,
+    #[cfg(windows)]
+    rotation_game_account: Option<u32>,
     rotation_view: rotation::QueueView,
     #[cfg(windows)]
     rotation_completed: bool,
@@ -1353,6 +1355,8 @@ impl Default for HostState {
             updating: false,
             collection: None,
             rotation_owner: None,
+            #[cfg(windows)]
+            rotation_game_account: None,
             rotation_view: rotation::QueueView::default(),
             #[cfg(windows)]
             rotation_completed: false,
@@ -2086,7 +2090,8 @@ impl BotHost {
         // start_inner（UI 线程）里做——安装/激活最长等 35s+，不能卡界面。
         // 工作循环的 G24 停靠块里按配置决定虚拟屏还是屏外停靠。
         // G35：AutoLaunchGame——启动时自动拉起游戏（失败只记 warn，不挡启动）。
-        if cfg.auto_launch_game {
+        // Rotation already prepared a game under the verified target session.
+        if cfg.auto_launch_game && lock(&self.state).rotation_owner.is_none() {
             match crate::tools::try_launch_game(&cfg) {
                 Ok(msg) => self.log("info", format!("自动拉起游戏：{msg}")),
                 Err(e) => self.log("warn", format!("自动拉起游戏失败（挂机继续）：{e}")),
@@ -3512,6 +3517,8 @@ enum StopReason {
     /// `#[allow(dead_code)]` 压住跨平台死代码警告。
     #[allow(dead_code)]
     PadBindFailed,
+    #[cfg(windows)]
+    SteamAccountChanged,
     /// 应用退出（`BotHost::drop`，挂机仍在跑时）。
     AppExit,
 }
@@ -3525,6 +3532,8 @@ impl StopReason {
             Self::WorkerPanic => "后台线程 panic（已捕获）",
             Self::DegradedExit => "降级退出",
             Self::PadBindFailed => "手柄绑定失败",
+            #[cfg(windows)]
+            Self::SteamAccountChanged => "Steam 账号核验失败",
             Self::AppExit => "应用退出",
         }
     }
@@ -3533,6 +3542,8 @@ impl StopReason {
     fn level(self, st: &HostState) -> &'static str {
         match self {
             Self::WorkerPanic | Self::PadBindFailed => "error",
+            #[cfg(windows)]
+            Self::SteamAccountChanged => "error",
             Self::DegradedExit | Self::GameWindowGone => "warn",
             Self::EngineStop if st.last_error.as_deref().is_some_and(|e| e.contains("熔断")) => {
                 "warn"

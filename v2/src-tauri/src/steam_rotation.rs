@@ -295,6 +295,7 @@ mod platform;
 #[cfg(windows)]
 pub use platform::{
     active_user, cached_avatar, list_saved, prepare_game, remembered_ids, switch_and_launch,
+    SteamInputSession,
 };
 
 #[cfg(test)]

@@ -163,6 +163,75 @@ pub fn active_user() -> Result<Option<u32>, String> {
     .then_some(user))
 }
 
+/// Pin the Steam process object, not just its reusable numeric PID.
+pub struct SteamInputSession {
+    pid: u32,
+    account: u32,
+    process: HANDLE,
+    lost: std::cell::Cell<bool>,
+}
+
+impl SteamInputSession {
+    pub fn bind(account: u32) -> Result<Self, String> {
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+        let pid = reg_dword(w!("pid")).ok_or("未找到 Steam 登录进程")?;
+        if active_user()? != Some(account) || reg_dword(w!("pid")) != Some(pid) {
+            return Err("Steam 当前登录账号不等于队列目标".into());
+        }
+        let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }
+            .map_err(|e| format!("无法监测 Steam 登录进程：{e}"))?;
+        let session = Self {
+            pid,
+            account,
+            process,
+            lost: std::cell::Cell::new(false),
+        };
+        if active_user()? != Some(account) || !session.verified() {
+            return Err("Steam 登录会话在绑定时发生变化".into());
+        }
+        Ok(session)
+    }
+
+    /// Registry reads + polling a pinned process handle; no process enumeration per input.
+    pub fn verified(&self) -> bool {
+        use windows::Win32::{Foundation::WAIT_TIMEOUT, System::Threading::WaitForSingleObject};
+        if self.lost.get() {
+            return false;
+        }
+        let correct = reg_dword(w!("pid")) == Some(self.pid)
+            && reg_dword(w!("ActiveUser")) == Some(self.account)
+            && unsafe { WaitForSingleObject(self.process, 0) } == WAIT_TIMEOUT
+            && reg_dword(w!("pid")) == Some(self.pid)
+            && reg_dword(w!("ActiveUser")) == Some(self.account);
+        if !correct {
+            self.lost.set(true);
+        }
+        correct
+    }
+
+    pub fn request_game_launch(&self, stop: &AtomicBool, exe: &Path) -> Result<(), String> {
+        check_cancel(stop)?;
+        if !self.verified() {
+            return Err("Steam 登录账号已变化，未启动游戏".into());
+        }
+        Command::new(exe)
+            .args(["-applaunch", crate::tools::STEAM_APP_ID])
+            .spawn()
+            .map_err(|e| format!("启动 eFootball 失败：{e}"))?;
+        Ok(())
+    }
+
+    pub fn restart_game_client(&self, stop: &AtomicBool) -> Result<(), String> {
+        self.request_game_launch(stop, &steam_exe()?)
+    }
+}
+
+impl Drop for SteamInputSession {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.process) };
+    }
+}
+
 fn read_users(path: &Path) -> Result<String, String> {
     let mut content = String::new();
     fs::File::open(path)
@@ -422,20 +491,17 @@ pub fn prepare_game(target: u32, restart: bool, stop: &AtomicBool) -> Result<(),
 }
 
 fn launch_game(target: u32, stop: &AtomicBool, exe: &Path) -> Result<(), String> {
-    if !pids(crate::restart::GAME_EXE)?.is_empty() || active_user()? != Some(target) {
-        return Err("开游戏前账号或进程发生变化，已停止换号".into());
+    if !pids(crate::restart::GAME_EXE)?.is_empty() {
+        return Err("开游戏前发现游戏已运行，已停止换号".into());
     }
-    check_cancel(stop)?;
-    Command::new(&exe)
-        .args(["-applaunch", crate::tools::STEAM_APP_ID])
-        .spawn()
-        .map_err(|e| format!("启动 eFootball 失败：{e}"))?;
+    let session = SteamInputSession::bind(target)?;
+    session.request_game_launch(stop, exe)?;
     wait(
         stop,
         120,
         "未等到游戏窗口；请检查 Steam 下载、许可或游戏更新",
         || {
-            if active_user()? != Some(target) {
+            if !session.verified() {
                 return Err("游戏启动期间 Steam 账号变化，未恢复任务".into());
             }
             Ok(crate::tools::find_game_window().is_some_and(|hwnd| {
