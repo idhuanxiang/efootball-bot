@@ -405,6 +405,32 @@ fn wk_main_menu() -> Observation {
 }
 
 #[test]
+fn weekly_intro_recovers_from_one_unread_button_without_sending_back() {
+    use v2_bot::probes::WeeklyIntroFocus;
+
+    let mut engine = BotEngine::new(cfg());
+    engine.register(Box::new(WeeklyScenario::new()));
+    assert!(engine.set_active("intlweekly"));
+    assert_eq!(tick_pump(&mut engine, &wk_events_list(), 8), BotAction::Confirm.with_wait(2800));
+
+    let mut incomplete = obs_d(
+        vec![w("挑战活动", 0.06, 0.05), w("进入", 0.25, 0.74)],
+        vec![det(2, 0.90, 0.25, 0.74)],
+    );
+    incomplete.probes.unlabelled_popup_button = true;
+    assert!(matches!(engine.tick(&incomplete), BotAction::Wait(_)));
+
+    let mut intro = wk_intro();
+    intro.words.push(w("关闭", 0.85, 0.08));
+    intro.probes.weekly_intro_focus = WeeklyIntroFocus::Enter;
+    assert_eq!(engine.tick(&intro), BotAction::Confirm.with_wait(2500));
+    assert_eq!(engine.tick(&wk_challenge_list()), BotAction::Wait(800));
+    let actions: Vec<_> = (0..7).map(|_| engine.tick(&wk_challenge_list())).collect();
+    assert!(actions.iter().any(BotAction::is_confirm), "{actions:?}");
+    assert!(!actions.iter().any(BotAction::is_back), "{actions:?}");
+}
+
+#[test]
 fn weekly_full_match_two_rounds_then_stop_after_matches() {
     let mut s = WeeklyScenario::new();
     let mut c = cfg();
