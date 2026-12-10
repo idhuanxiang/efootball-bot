@@ -204,13 +204,12 @@ pub const PAD_CONTROL_LOG_FILE: &str = "pad-control.log";
 #[must_use]
 pub fn build_register_task_args(task_name: &str, exe_path: &Path, mode: &str) -> Vec<String> {
     let action = format!("\"{}\" --pad-config {mode}", exe_path.display());
-    let tr = format!("\"{}\"", action.replace('"', "\\\""));
     vec![
         "/Create".to_string(),
         "/TN".to_string(),
         task_name.to_string(),
         "/TR".to_string(),
-        tr,
+        action,
         "/SC".to_string(),
         "ONLOGON".to_string(),
         "/RL".to_string(),
@@ -242,10 +241,14 @@ fn run_schtasks(args: &[String], timeout: Duration) -> bool {
     let mut cmd = std::process::Command::new("schtasks");
     cmd.args(args);
     v2_core::hide_console_window(&mut cmd);
-    let mut child = match cmd.spawn() {
+    let child = match cmd.spawn() {
         Ok(c) => c,
         Err(_) => return false, // 非 Windows 或 schtasks 不可用
     };
+    wait_schtasks(child, timeout)
+}
+
+fn wait_schtasks(mut child: std::process::Child, timeout: Duration) -> bool {
     let start = Instant::now();
     loop {
         match child.try_wait() {
@@ -266,7 +269,59 @@ fn run_schtasks(args: &[String], timeout: Duration) -> bool {
 /// 指定提权任务是否已注册。非 Windows 上恒为 false（无 schtasks）。
 #[must_use]
 pub fn task_registered(task_name: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    if let Some(mode) = match task_name {
+        PAD_HIDE_TASK_NAME => Some("pad-hide"),
+        PAD_RESTORE_TASK_NAME => Some("pad-restore"),
+        _ => None,
+    } {
+        return std::env::current_exe().is_ok_and(|exe| registered_action_matches(task_name, &exe, mode));
+    }
     run_schtasks(&build_query_task_args(task_name), Duration::from_secs(10))
+}
+
+#[cfg(target_os = "windows")]
+fn registered_action_matches(task_name: &str, exe: &Path, mode: &str) -> bool {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut cmd = std::process::Command::new("schtasks");
+    cmd.args(["/Query", "/TN", task_name, "/XML"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    v2_core::hide_console_window(&mut cmd);
+    let Ok(mut child) = cmd.spawn() else { return false; };
+    let Some(mut stdout) = child.stdout.take() else { return false; };
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let success = wait_schtasks(child, Duration::from_secs(10));
+    let Ok(Ok(bytes)) = reader.join() else { return false; };
+    if !success { return false; }
+    let xml = if bytes.starts_with(&[0xff, 0xfe]) || bytes.get(1) == Some(&0) {
+        String::from_utf16_lossy(&bytes.chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>())
+    } else {
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    task_xml_matches(&xml, exe, mode)
+}
+
+#[cfg(any(windows, test))]
+fn task_xml_matches(xml: &str, exe: &Path, mode: &str) -> bool {
+    let field = |open, close| {
+        xml.split_once(open)
+            .and_then(|(_, tail)| tail.split_once(close))
+            .map(|(value, _)| value.trim())
+    };
+    let Some(command) = field("<Command>", "</Command>") else { return false; };
+    let expected = exe.to_string_lossy().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let command = command.trim_matches('"').trim_start_matches("&quot;").trim_end_matches("&quot;");
+    xml.matches("<Command>").count() == 1
+        && command.eq_ignore_ascii_case(&expected)
+        && field("<Arguments>", "</Arguments>") == Some(format!("--pad-config {mode}").as_str())
 }
 
 /// 两个提权任务是否都已注册（任一缺失都按“未授权”处理，
@@ -297,7 +352,7 @@ pub fn ensure_pad_tasks_registered() -> bool {
         &build_register_task_args(PAD_RESTORE_TASK_NAME, &exe, "pad-restore"),
         Duration::from_secs(15),
     );
-    hide_ok && restore_ok
+    hide_ok && restore_ok && pad_takeover_tasks_registered()
 }
 
 /// 提权助手（`--pad-config tasks`）的启动参数（纯函数，可单测）：
@@ -1422,7 +1477,7 @@ mod tests {
     }
 
     #[test]
-    fn register_task_args_match_csharp_quoting() {
+    fn register_task_args_keep_the_action_as_one_argument() {
         let args = build_register_task_args(
             PAD_HIDE_TASK_NAME,
             Path::new("C:\\Program Files\\eFootball Bot\\efootball-bot.exe"),
@@ -1435,8 +1490,7 @@ mod tests {
                 "/TN",
                 "EfootballBotV2PadHide",
                 "/TR",
-                // /TR 值整体加引号、内部路径引号用 \" 转义（与 C# RegisterTask 同款）。
-                "\"\\\"C:\\Program Files\\eFootball Bot\\efootball-bot.exe\\\" --pad-config pad-hide\"",
+                "\"C:\\Program Files\\eFootball Bot\\efootball-bot.exe\" --pad-config pad-hide",
                 "/SC",
                 "ONLOGON",
                 "/RL",
@@ -1452,8 +1506,19 @@ mod tests {
         assert_eq!(args[3], "/TR");
         assert_eq!(
             args[4],
-            "\"\\\"D:\\x\\efootball-bot.exe\\\" --pad-config pad-restore\""
+            "\"D:\\x\\efootball-bot.exe\" --pad-config pad-restore"
         );
+    }
+
+    #[test]
+    fn registered_task_rejects_the_malformed_action_and_old_program_paths() {
+        let exe = Path::new(r"C:\Games & Tools\efootball-bot.exe");
+        let valid = r#"<Exec><Command>"C:\Games &amp; Tools\efootball-bot.exe"</Command><Arguments>--pad-config pad-hide</Arguments></Exec>"#;
+        let broken = r#"<Exec><Command>"\"</Command><Arguments>C:\Games &amp; Tools\efootball-bot.exe\" --pad-config pad-hide"</Arguments></Exec>"#;
+        assert!(task_xml_matches(valid, exe, "pad-hide"));
+        assert!(!task_xml_matches(valid, exe, "pad-restore"));
+        assert!(!task_xml_matches(valid, Path::new(r"C:\Elsewhere\efootball-bot.exe"), "pad-hide"));
+        assert!(!task_xml_matches(broken, exe, "pad-hide"));
     }
 
     #[test]
