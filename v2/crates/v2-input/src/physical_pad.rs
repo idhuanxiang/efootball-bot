@@ -276,73 +276,6 @@ pub fn pad_takeover_tasks_registered() -> bool {
     task_registered(PAD_HIDE_TASK_NAME) && task_registered(PAD_RESTORE_TASK_NAME)
 }
 
-/// Remove only the logon trigger from a recognized legacy task with an invalid executable.
-#[cfg(target_os = "windows")]
-pub fn repair_stale_legacy_pad_logon_tasks(data_dir: &Path) {
-    use std::os::windows::ffi::OsStringExt;
-    use std::process::Stdio;
-    // Fast path on clean installs; the PowerShell script verifies ownership and exact task actions.
-    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
-        return;
-    };
-    let old = PathBuf::from(local).join("EfootballBot");
-    if !["pad-pad-hide.vbs", "pad-pad-restore.vbs"]
-        .iter()
-        .any(|name| old.join(name).is_file())
-    {
-        return;
-    }
-    let mut sys = [0u16; 32768];
-    let len = unsafe { win::GetSystemDirectoryW(sys.as_mut_ptr(), sys.len() as u32) } as usize;
-    if len == 0 || len >= sys.len() {
-        return;
-    }
-    let powershell = PathBuf::from(std::ffi::OsString::from_wide(&sys[..len]))
-        .join(r"WindowsPowerShell\v1.0\powershell.exe");
-    let mut cmd = std::process::Command::new(powershell);
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        include_str!("legacy_pad_repair.ps1"),
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
-    v2_core::hide_console_window(&mut cmd);
-    let code = cmd.spawn().ok().and_then(|mut child| {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status.code(),
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-            }
-        }
-    });
-    match code {
-        Some(0) => {}
-        Some(10) => append_pad_control_log(
-            data_dir,
-            "legacy-pad-logon",
-            true,
-            "已关闭失效的旧手柄任务登录触发器",
-        ),
-        _ => append_pad_control_log(
-            data_dir,
-            "legacy-pad-logon",
-            false,
-            "未能关闭旧任务登录触发器；需要时可用管理员身份运行 V2 一次",
-        ),
-    }
-}
-
 /// 注册提权计划任务（首次授权）。必须在提权进程里调，未提权直接返回 false；
 /// 已注册时跳过，不重复调 `schtasks /Create`。
 /// 失败返回 false（调用方不阻塞挂机，下次提权运行再试）。
@@ -772,7 +705,6 @@ mod win {
         pub fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
         pub fn GetExitCodeProcess(h_process: isize, lp_exit_code: *mut u32) -> i32;
         pub fn GetLastError() -> u32;
-        pub fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
     }
 
     /// `SHELLEXECUTEINFOW`（64 位布局 112 字节；`runas` 提权重起用）。

@@ -137,9 +137,6 @@ fn run_pad_config_mode() -> Option<i32> {
             //（只写“注册失败”排障时还得再查一遍 schtasks；复验 3 任务 4
             // 要求注册失败明说，不许静默当成功）。
             let ok = v2_input::ensure_pad_tasks_registered();
-            if v2_input::is_elevated() {
-                v2_input::repair_stale_legacy_pad_logon_tasks(&data_dir);
-            }
             let detail = if ok {
                 "提权计划任务注册成功（EfootballBotV2PadHide / EfootballBotV2PadRestore）"
                     .to_string()
@@ -361,13 +358,6 @@ fn main() {
                 }));
             }
             host.restore_pending_pads("启动时");
-            #[cfg(target_os = "windows")]
-            {
-                let data_dir = bot_host::resolve_data_dir();
-                let _ = std::thread::Builder::new()
-                    .name("legacy-pad-logon-repair".into())
-                    .spawn(move || v2_input::repair_stale_legacy_pad_logon_tasks(&data_dir));
-            }
             // (3)：onnxruntime.dll 路径在第一次建 ort 会话之前定好；
             // 工作循环开头还会再调一次（幂等），这里先定是给将来其它
             // 可能建 Vision 的命令留的（目前只有工作循环建 Vision）。
