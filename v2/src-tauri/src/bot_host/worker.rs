@@ -65,6 +65,8 @@ struct LoopDeps {
     sampling: SharedSampling,
     diagnostics: Arc<diagnostics::DiagnosticWriter>,
     collection: Option<Arc<collection::Collector>>,
+    #[cfg(windows)]
+    archive: Option<match_archive::MatchArchive>,
 }
 
 /// 后台线程入口：Windows 走真机循环，Linux 走降级循环。
@@ -80,6 +82,7 @@ pub(super) fn worker_loop(
     sampling: SharedSampling,
     diagnostics: Arc<diagnostics::DiagnosticWriter>,
     collection: Option<Arc<collection::Collector>>,
+    #[cfg(windows)] archive: Option<match_archive::MatchArchive>,
 ) {
     let deps = LoopDeps {
         engine,
@@ -91,6 +94,8 @@ pub(super) fn worker_loop(
         sampling,
         diagnostics,
         collection,
+        #[cfg(windows)]
+        archive,
     };
     #[cfg(target_os = "windows")]
     return worker_loop_windows(deps);
@@ -131,6 +136,7 @@ fn worker_loop_degraded(deps: LoopDeps, reason: String) {
         sampling: _sampling,
         diagnostics,
         collection: _collection,
+        ..
     } = deps;
     {
         let mut st = lock(&state);
@@ -304,6 +310,7 @@ struct WindowsTickState {
     sampling: SharedSampling,
     diagnostics: Arc<diagnostics::DiagnosticWriter>,
     collection: Option<Arc<collection::Collector>>,
+    archive: Option<match_archive::MatchArchive>,
     data_dir: PathBuf,
     hwnd: isize,
     /// 捕获后端是否为进程内 WGC（停靠后仍能取到屏外窗口画面；DXGI 整屏不行）。
@@ -502,6 +509,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         sampling,
         diagnostics,
         collection,
+        archive,
     } = deps;
     // 降级回退时重建依赖（Arc/PathBuf 都是廉价克隆）。
     let deps_for_degraded = || LoopDeps {
@@ -514,6 +522,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         sampling: Arc::clone(&sampling),
         diagnostics: Arc::clone(&diagnostics),
         collection: collection.clone(),
+        archive: archive.clone(),
     };
 
     // onnxruntime.dll 必须在第一次建 ort 会话前定好路径（load-dynamic）。
@@ -920,6 +929,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         sampling: Arc::clone(&sampling),
         diagnostics: Arc::clone(&diagnostics),
         collection: collection.clone(),
+        archive: archive.clone(),
         data_dir: data_dir.clone(),
         hwnd,
         backend_wgc,
@@ -1308,7 +1318,7 @@ fn is_game_foreground(hwnd: isize) -> bool {
 fn apply_finished_match(
     engine: &Arc<Mutex<Option<BotEngine>>>,
     state: &Arc<Mutex<HostState>>,
-    data_dir: &Path,
+    archive: Option<&match_archive::MatchArchive>,
 ) {
     let Some(finished) = lock(engine).as_mut().and_then(|e| e.take_finished_match()) else {
         return;
@@ -1320,21 +1330,12 @@ fn apply_finished_match(
         duration_secs: finished.duration_secs,
         key_match: finished.key_match,
     };
-    if let Ok(line) = serde_json::to_string(&record) {
-        use std::io::Write as _;
-        let path = data_dir.join("matches.jsonl");
-        match std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-        {
-            Ok(mut f) => {
-                let _ = writeln!(f, "{line}");
-            }
-            Err(e) => {
-                lock(state).push_log("warn", format!("对局归档失败（{}）：{e}", path.display()));
-            }
-        }
+    let archived = archive.ok_or("归档线程不可用").and_then(|archive| {
+        let line = serde_json::to_string(&record).map_err(|_| "记录序列化失败")?;
+        archive.enqueue(&record.match_id, line)
+    });
+    if let Err(err) = archived {
+        lock(state).push_log("warn", format!("对局未归档（{}）：{err}", record.match_id));
     }
     let scenario = if record.scenario.is_empty() {
         "未知场景"
@@ -1953,7 +1954,7 @@ fn worker_loop_windows_tick(
         match tick_result {
             Ok(None) => break StopReason::EngineStop,
             Ok(Some((stopped, had_error, restart_requested))) => {
-                apply_finished_match(engine, state, &tick.data_dir);
+                apply_finished_match(engine, state, tick.archive.as_ref());
                 if stopped {
                     engine_stopped = true;
                     break StopReason::EngineStop;

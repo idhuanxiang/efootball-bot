@@ -40,6 +40,9 @@ mod diagnostic_queue;
 mod diagnostics;
 pub(crate) mod collection;
 mod preview_lifecycle;
+mod preview_read;
+#[cfg(any(windows, test))]
+mod match_archive;
 
 use preview_lifecycle::StandalonePreview;
 
@@ -1530,6 +1533,8 @@ pub struct BotHost {
     /// 独立预览（表五“预览（用户已报）”）：不依赖挂机会话的取帧线程；
     /// 会话启动后 `start` 先停掉它，worker 复用同一帧环，不双开捕获器。
     preview: Arc<Mutex<Option<StandalonePreview>>>,
+    preview_frame_read: preview_read::PreviewRead,
+    preview_status_read: preview_read::PreviewRead,
     /// G23：通知推送层（合并节流 + 每日配额 + 运行摘要 + 生命周期）。
     notify: Arc<Feed>,
     /// G25：采样状态（手动采样开关/间隔/当日计数 + 可疑帧节流）。
@@ -1537,6 +1542,8 @@ pub struct BotHost {
     diagnostics: std::sync::OnceLock<Arc<diagnostics::DiagnosticWriter>>,
     // Same writer and latest totals across every stop/start.
     stats_writer: std::sync::OnceLock<Option<DailyStatsWriter>>,
+    #[cfg(windows)]
+    match_archive: std::sync::OnceLock<Option<match_archive::MatchArchive>>,
     config_write: Mutex<()>,
     /// G29：LAN 监控服务（随应用启停；`bot_stop` 不停它）。
     lan: Arc<Mutex<Option<LanServer>>>,
@@ -1711,10 +1718,14 @@ impl BotHost {
             measure_cancel: Arc::new(AtomicBool::new(false)),
             frame_ring: frame_ring::new_frame_ring(),
             preview: Arc::new(Mutex::new(None)),
+            preview_frame_read: preview_read::PreviewRead::default(),
+            preview_status_read: preview_read::PreviewRead::default(),
             notify: Arc::new(Feed::new()),
             sampling: sampling::new_sampling(),
             diagnostics: std::sync::OnceLock::new(),
             stats_writer: std::sync::OnceLock::new(),
+            #[cfg(windows)]
+            match_archive: std::sync::OnceLock::new(),
             config_write: Mutex::new(()),
             lan: Arc::new(Mutex::new(None)),
             data_dir,
@@ -2225,12 +2236,34 @@ impl BotHost {
         let diagnostics = Arc::clone(self.diagnostics.get_or_init(|| {
             Arc::new(diagnostics::DiagnosticWriter::new(data_dir.clone(), &state))
         }));
+        #[cfg(windows)]
+        let archive = self.match_archive.get_or_init(|| {
+            let status = Arc::downgrade(&state);
+            match match_archive::MatchArchive::start(data_dir.join("matches.jsonl"), move |msg| {
+                if let Some(status) = status.upgrade() {
+                    lock(&status).push_log("warn", msg);
+                } else {
+                    file_log::write("warn", &msg);
+                }
+            }) {
+                Ok(writer) => Some(writer),
+                Err(err) => {
+                    self.log("warn", format!("无法启动对局归档线程：{err}"));
+                    None
+                }
+            }
+        }).clone();
         {
             let mut st = lock(&self.state);
             st.running = true;
             let handle = thread::spawn(move || {
                 let owned = Arc::new(Mutex::new(Some(engine)));
-                worker_loop(Arc::clone(&owned), state, stop, data_dir, ring, notify, sampling, diagnostics, run);
+                worker_loop(
+                    Arc::clone(&owned), state, stop, data_dir, ring, notify, sampling,
+                    diagnostics, run,
+                    #[cfg(windows)]
+                    archive,
+                );
                 *lock(&idle_engine) = lock(&owned).take();
             });
             st.worker = Some(handle);
@@ -2304,6 +2337,12 @@ impl BotHost {
     /// Check after the gameplay worker has exited, while the update quiesce
     /// guard prevents new sessions. Never wait under a host lock.
     pub(crate) fn stats_write_pending(&self) -> bool {
+        #[cfg(windows)]
+        if self.match_archive.get().and_then(Option::as_ref)
+            .is_some_and(|archive| !archive.wait_until_empty(Duration::ZERO))
+        {
+            return true;
+        }
         self.stats_writer.get().and_then(Option::as_ref)
             .is_some_and(|writer| !writer.wait_until_saved(Duration::ZERO))
     }
@@ -2322,6 +2361,12 @@ impl BotHost {
         if let Some(Some(writer)) = self.stats_writer.get() {
             if !writer.wait_until_saved(Duration::from_millis(300)) {
                 self.log("warn", "关闭前等待每日统计写盘超时");
+            }
+        }
+        #[cfg(windows)]
+        if let Some(Some(archive)) = self.match_archive.get() {
+            if !archive.wait_until_empty(Duration::from_millis(300)) {
+                self.log("warn", "关闭前等待对局归档写盘超时");
             }
         }
         // 独立预览线程自己持着捕获器，不停会一直抓帧。
@@ -3973,7 +4018,9 @@ pub async fn set_config(
 /// G30：预览帧（帧环里的最新 1 帧 PNG，base64；无帧返回 Err）。
 #[tauri::command(rename_all = "snake_case")]
 pub async fn preview_frame(app: AppHandle) -> Result<PreviewFrameDto, String> {
-    run_blocking(app, BotHost::preview_frame).await?
+    let host = app.state::<BotHost>();
+    let app = app.clone();
+    host.preview_frame_read.run(move || app.state::<BotHost>().preview_frame()).await?
 }
 
 /// 条件取帧：帧时间戳与前端带来的一致时返回 `None`，不编码、不传大对象。
@@ -3982,7 +4029,11 @@ pub async fn preview_frame_if_new(
     app: AppHandle,
     last_at: Option<String>,
 ) -> Result<Option<PreviewFrameDto>, String> {
-    run_blocking(app, move |host| host.preview_frame_if_new(last_at.as_deref())).await
+    let host = app.state::<BotHost>();
+    let app = app.clone();
+    host.preview_frame_read.run(move || {
+        app.state::<BotHost>().preview_frame_if_new(last_at.as_deref())
+    }).await
 }
 
 /// 独立预览：开启（不依赖挂机会话；会话在跑时复用会话帧环，只回提示）。
@@ -3999,8 +4050,10 @@ pub async fn preview_stop(app: AppHandle) -> Result<(), String> {
 
 /// 独立预览：状态（在跑/最近错误/有无帧/黑帧/陈旧；面板分态显示的依据）。
 #[tauri::command(rename_all = "snake_case")]
-pub fn preview_status(host: State<'_, BotHost>) -> PreviewStatusDto {
-    host.preview_status()
+pub async fn preview_status(app: AppHandle) -> Result<PreviewStatusDto, String> {
+    let host = app.state::<BotHost>();
+    let app = app.clone();
+    host.preview_status_read.run(move || app.state::<BotHost>().preview_status()).await
 }
 
 /// G36：满级换人一次性测试（启动 `intlswaptest` 模块；未注册返回 Err）。

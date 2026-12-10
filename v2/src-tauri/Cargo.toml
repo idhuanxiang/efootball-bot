@@ -48,6 +48,8 @@ ureq = { version = "3", default-features = false, features = ["native-tls"] }
 # W3-C：预览帧/采样/诊断截图的 PNG 编码（frame_ring.rs）。
 png = "0.17"
 tauri-plugin-dialog = "2.9.0"
+# Use the same locked Tokio runtime as Tauri for preview IPC deadlines.
+tokio = { version = "1", features = ["time"] }
 # B5 系统通知（C5）：Tauri notification 插件（Windows 走系统通知中心，
 # Linux 走 D-Bus notify；无通知后端时 show() 返回 Err，诚实降级只记日志）。
 # 只用 Rust 侧 NotificationExt，不走 JS API，不需要 capabilities 声明。

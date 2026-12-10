@@ -106,6 +106,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   // ---- 帧流：DWM 生效时不轮询（省 IPC 与 base64 解码）；DWM 失败/未启用时照旧 ----
   const fetchFrame = useCallback((refresh = false) => frameReader.run(async (isCurrent) => {
     if (document.hidden) return;
+    let statusError: string | null = null;
     try {
       const next = await previewStatus();
       if (!isCurrent()) return;
@@ -121,16 +122,19 @@ export const PreviewPanel = memo(function PreviewPanel({
         statusRef.current = next;
         setStatus(next);
       }
-    } catch {
-      /* 状态读失败不挡取帧 */
+    } catch (err) {
+      // 状态读失败不挡取帧，保留上次画面。
+      statusError = friendlyInvokeError(err);
     }
     if (!isCurrent()) return;
     try {
       const next = await previewFrameIfNew(lastAtRef.current);
-      if (!isCurrent() || !next) return;
-      lastAtRef.current = next.at;
-      setFrame(next);
-      setError(null);
+      if (!isCurrent()) return;
+      if (next) {
+        lastAtRef.current = next.at;
+        setFrame(next);
+      }
+      setError(next ? null : statusError);
     } catch (err) {
       if (isCurrent()) setError(friendlyInvokeError(err));
     }
@@ -376,8 +380,10 @@ export const PreviewPanel = memo(function PreviewPanel({
   const emptyText = !frame
     ? status?.error
       ? `预览捕获失败：${status.error}`
-      : !status
-        ? error ?? "暂无预览帧（挂机未启动或尚未收到第一帧）"
+      : error
+        ? error
+        : !status
+        ? "暂无预览帧（挂机未启动或尚未收到第一帧）"
         : !status.running
           ? standalone
             ? autoStartError
@@ -386,7 +392,14 @@ export const PreviewPanel = memo(function PreviewPanel({
             : "预览未开启：点「开启预览」，或开始挂机后自动取帧"
           : "正在取帧，请稍候（已定位到游戏窗口，等待第一帧）"
     : null;
-  const emptyDanger = Boolean(status?.error) || Boolean(autoStartError);
+  const emptyDanger = Boolean(status?.error) || Boolean(autoStartError) || Boolean(error);
+  const staleNote = !useDwm && !paused && frame
+    ? status?.stale
+      ? "预览帧已陈旧（超过 10 秒无新帧，捕获可能已断开）。"
+      : error
+        ? `预览暂未刷新，保留最后一帧（${error}）。`
+        : null
+    : null;
 
   const onOpenWindow = async () => {
     setWindowMsg(null);
@@ -488,9 +501,9 @@ export const PreviewPanel = memo(function PreviewPanel({
             当前帧为黑帧（游戏最小化 / 停靠移出屏幕 / 画面未出都可能出黑帧）。
           </p>
         ) : null}
-        {dwmState !== "on" && status?.stale && frame ? (
+        {staleNote ? (
           <p className="mt-1 text-xs" style={{ color: "var(--warn)" }}>
-            预览帧已陈旧（超过 10 秒无新帧，捕获可能已断开）。
+            {staleNote}
           </p>
         ) : null}
       </div>
@@ -530,9 +543,9 @@ export const PreviewPanel = memo(function PreviewPanel({
           当前帧为黑帧（游戏最小化 / 停靠移出屏幕 / 画面未出都可能出黑帧）。
         </p>
       ) : null}
-      {dwmState !== "on" && status?.stale && frame ? (
+      {staleNote ? (
         <p className="mt-2 text-sm" style={{ color: "var(--warn)" }}>
-          预览帧已陈旧（超过 10 秒无新帧，捕获可能已断开）。
+          {staleNote}
         </p>
       ) : null}
       {windowMsg ? (

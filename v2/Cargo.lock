@@ -904,6 +904,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-notification",
+ "tokio",
  "ureq",
  "v2-bot",
  "v2-core",
