@@ -593,6 +593,8 @@ pub struct WeeklyScenario {
     focus_miss_at_advice: bool,
     blacklist_escape: i32,
     intro_enter_tries: i32,
+    entry_retry_slot: Option<i32>,
+    entry_list_returns: u8,
     challenge_pending: Option<i32>,
     challenge_active: Option<i32>,
     challenge_entry_tries: u8,
@@ -666,6 +668,8 @@ impl WeeklyScenario {
             focus_miss_at_advice: false,
             blacklist_escape: 0,
             intro_enter_tries: 0,
+            entry_retry_slot: None,
+            entry_list_returns: 0,
             challenge_pending: None,
             challenge_active: None,
             challenge_entry_tries: 0,
@@ -895,6 +899,11 @@ impl WeeklyScenario {
         if self.slot_index >= 4 {
             return self.finish_all_events(cfg);
         }
+        if self.entry_retry_slot != Some(self.slot_index) {
+            self.entry_retry_slot = Some(self.slot_index);
+            self.entry_list_returns = 0;
+        }
+        self.intro_enter_tries = 0;
         self.logs
             .push(format!("[周活动] 活动列表：进入槽位 {}", self.slot_index));
         self.seq.push(BotAction::DpadDown);
@@ -903,7 +912,7 @@ impl WeeklyScenario {
             self.seq
                 .push_n(BotAction::DpadRight, self.slot_index as usize);
         }
-        self.seq.push(BotAction::Confirm);
+        self.seq.push(BotAction::Confirm.with_wait(2800));
         self.set_phase(WkPhase::IntroPopups);
         self.seq.next().unwrap_or(BotAction::Nothing)
     }
@@ -920,23 +929,31 @@ impl WeeklyScenario {
         self.seq.next().unwrap_or(BotAction::Nothing)
     }
 
-    /// 介绍页按「进入」（C# `PressIntroEnterAsync`）：
-    /// 像素探针读出焦点在「详情」或连续 4 次未推进 → 上移归位再 A；
-    /// 详情说明面板已打开时当场 B 关闭。
+    /// 对齐 C 版入场节奏。确认是介绍页后，不用全屏的「关闭」字样触发 B。
     fn press_intro_enter(&mut self, obs: &Observation) -> BotAction {
-        if is_intro_detail_panel(obs) || (obs.contains_joined("详情") && obs.contains_joined("关闭")) {
-            return BotAction::Back;
-        }
+        use crate::probes::WeeklyIntroFocus;
+        let focus = obs.probes.weekly_intro_focus;
+        let move_up = focus == WeeklyIntroFocus::Detail
+            || (focus == WeeklyIntroFocus::Unknown && self.intro_enter_tries >= 4);
         self.intro_enter_tries += 1;
-        if obs.probes.weekly_intro_focus == crate::probes::WeeklyIntroFocus::Detail
-            || self.intro_enter_tries >= 4
-        {
+        self.logs.push(format!(
+            "[周活动] 活动介绍页：{}（第 {} 次）",
+            if move_up { "先上移到「进入」，再按 A" } else { "按 A 进入，等待页面切换" },
+            self.intro_enter_tries,
+        ));
+        if move_up {
             self.seq.push(BotAction::DpadUp);
-            self.seq.push(BotAction::Confirm);
+            self.seq.push(BotAction::Confirm.with_wait(2600));
         } else {
-            self.seq.push(BotAction::Confirm);
+            self.seq.push(BotAction::Confirm.with_wait(2500));
         }
         self.seq.next().unwrap_or(BotAction::Nothing)
+    }
+
+    fn close_intro_details(&mut self) -> BotAction {
+        self.intro_enter_tries = self.intro_enter_tries.max(4);
+        self.logs.push("[周活动] 确认是活动说明页，按 B 关闭并重新确认「进入」焦点".into());
+        BotAction::Back.with_wait(2200)
     }
 
     /// 活动已完成 → 拉黑槽位并返回列表换下一个（C# `RetireCompletedEventAsync`）。
@@ -1101,7 +1118,7 @@ impl WeeklyScenario {
                 self.clear_challenge_scan();
                 Some(self.enter_next_event(obs, cfg))
             }
-            WkScreen::None if is_intro_detail_panel(obs) => Some(BotAction::Back),
+            WkScreen::None if is_intro_detail_panel(obs) => Some(self.close_intro_details()),
             WkScreen::EventIntro => {
                 if self.done_slots.contains(&self.slot_index) {
                     self.blacklist_escape += 1;
@@ -1247,6 +1264,18 @@ impl WeeklyScenario {
                 Some(BotAction::Wait(600))
             }
             WkScreen::EventsList => {
+                if self.entry_retry_slot == Some(self.slot_index) {
+                    self.entry_list_returns = self.entry_list_returns.saturating_add(1);
+                    self.logs.push(format!("[周活动] 槽位 {} 入场未推进，退回列表（第 {} 次）",
+                        self.slot_index, self.entry_list_returns));
+                    if self.entry_list_returns >= 3 {
+                        let note = format!("周活动槽位 {} 连续 3 次入场未推进，已停止，避免反复进入同一活动", self.slot_index);
+                        self.logs.push(format!("[周活动] {note}"));
+                        self.stop_requested = true;
+                        self.stop_reason = Some(note);
+                        return Some(BotAction::Nothing);
+                    }
+                }
                 self.set_phase(WkPhase::Flow);
                 Some(BotAction::Wait(800))
             }
@@ -1282,7 +1311,7 @@ impl WeeklyScenario {
                 self.seq.push(BotAction::Confirm);
                 Some(self.seq.next().unwrap_or(BotAction::Nothing))
             }
-            WkScreen::None if is_intro_detail_panel(obs) => Some(BotAction::Back),
+            WkScreen::None if is_intro_detail_panel(obs) => Some(self.close_intro_details()),
             _ => None,
         };
         if let Some(a) = wk_handled {
@@ -1300,8 +1329,10 @@ impl WeeklyScenario {
         }
         self.attempts += 1;
         if self.attempts > 10 {
-            self.set_phase(WkPhase::Flow);
-            return Some(BotAction::Back);
+            self.logs.push(format!("[周活动] 入场等待超时（{wk:?}/{ml:?}），按 B 返回列表核验"));
+            // Keep the pending-entry phase so an observed return counts toward its retry budget.
+            self.attempts = 0;
+            return Some(BotAction::Back.with_wait(2200));
         }
         Some(BotAction::Wait(1500))
     }
@@ -1901,6 +1932,13 @@ impl Scenario for WeeklyScenario {
             return action;
         }
         let wk = classify_weekly(obs);
+        if matches!(wk, WkScreen::ChallengeList | WkScreen::EventHome | WkScreen::TeamEffortHome
+            | WkScreen::EventSettings | WkScreen::EventDifficulty
+            | WkScreen::RegionSelect | WkScreen::TeamSelect)
+        {
+            self.entry_retry_slot = None;
+            self.entry_list_returns = 0;
+        }
         let ml = if wk == WkScreen::None {
             classify_menu(obs)
         } else {
@@ -2173,6 +2211,36 @@ impl Scenario for WeeklyScenario {
 mod tests {
     use super::*;
     use crate::Word;
+
+    #[test]
+    fn weekly_intro_enters_highlighted_button_even_with_unrelated_close_text() {
+        use crate::probes::WeeklyIntroFocus;
+        let mut scenario = WeeklyScenario::new();
+        scenario.intro_enter_tries = 5;
+        let mut frame = obs(vec![w("进入", 0.24, 0.73), w("详情", 0.25, 0.83), w("关闭", 0.85, 0.11)]);
+        frame.probes.weekly_intro_focus = WeeklyIntroFocus::Enter;
+        assert_eq!(classify_weekly(&frame), WkScreen::EventIntro);
+        assert_eq!(scenario.press_intro_enter(&frame), BotAction::Confirm.with_wait(2500));
+        frame.probes.weekly_intro_focus = WeeklyIntroFocus::Detail;
+        assert_eq!(scenario.press_intro_enter(&frame), BotAction::DpadUp);
+        assert_eq!(scenario.seq.next(), Some(BotAction::Confirm.with_wait(2600)));
+    }
+
+    #[test]
+    fn weekly_entry_waits_after_list_confirm_and_bounds_same_slot_returns() {
+        let mut scenario = WeeklyScenario::new();
+        let frame = obs(vec![w("对阵AI", 0.38, 0.08), w("对阵玩家", 0.59, 0.08)]);
+        let config = AppConfig::default();
+        for attempt in 1..=3 {
+            assert_eq!(scenario.enter_next_event(&frame, &config), BotAction::DpadDown);
+            for _ in 0..6 { assert_eq!(scenario.seq.next(), Some(BotAction::DpadLeft)); }
+            assert_eq!(scenario.seq.next(), Some(BotAction::Confirm.with_wait(2800)));
+            let result = scenario.handle_intro_popups(WkScreen::EventsList, MenuScreen::Unknown, &frame);
+            assert_eq!(result, Some(if attempt == 3 { BotAction::Nothing } else { BotAction::Wait(800) }));
+        }
+        assert!(scenario.should_stop());
+        assert!(scenario.done_slots().is_empty(), "a failed entry isn't a completed event");
+    }
 
     fn w(text: &str, x: f32, y: f32) -> Word {
         Word {

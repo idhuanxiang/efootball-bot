@@ -621,8 +621,8 @@ fn wk_events_list() -> Observation {
 fn wk_intro() -> Observation {
     obs(vec![
         w("活动介绍", 0.50, 0.10),
-        w("参加活动", 0.50, 0.50),
-        w("下一步", 0.50, 0.90),
+        w("进入", 0.25, 0.74),
+        w("详情", 0.25, 0.84),
     ])
 }
 
@@ -701,7 +701,7 @@ fn weekly_intro_presses_enter() {
     // 列表进卡后到介绍页：介绍页首轮按 A 进入。
     assert_eq!(s.step(&wk_events_list(), &c), BotAction::DpadDown);
     let _ = pump(&mut s, &wk_events_list(), &c, 7);
-    assert_eq!(s.step(&wk_intro(), &c), BotAction::Confirm);
+    assert_eq!(s.step(&wk_intro(), &c), BotAction::Confirm.with_wait(2500));
 }
 
 #[test]
@@ -774,9 +774,9 @@ fn weekly_handoff_after_all_four_slots_done() {
     for slot in 0..4 {
         // 列表进卡：下×1 + 左×6 + 右×slot + A。
         let n = 8 + slot as usize;
-        assert_eq!(pump(&mut s, &wk_events_list(), &c, n), BotAction::Confirm);
+        assert_eq!(pump(&mut s, &wk_events_list(), &c, n), BotAction::Confirm.with_wait(2800));
         // 介绍页按 A。
-        assert_eq!(s.step(&wk_intro(), &c), BotAction::Confirm);
+        assert_eq!(s.step(&wk_intro(), &c), BotAction::Confirm.with_wait(2500));
         // 团队努力主页（已完成）：IntroPopups 阶段直接进 AtHome（等 600ms），
         // 再一拍拉黑退列表。
         assert_eq!(s.step(&wk_team_effort_home(true), &c), BotAction::Wait(600));
@@ -804,8 +804,8 @@ fn weekly_handoff_blocked_exits_anyway_after_eight_backs() {
     c.weekly.after_complete_module = "intl".to_string();
     for slot in 0..4 {
         let n = 8 + slot as usize;
-        assert_eq!(pump(&mut s, &wk_events_list(), &c, n), BotAction::Confirm);
-        assert_eq!(s.step(&wk_intro(), &c), BotAction::Confirm);
+        assert_eq!(pump(&mut s, &wk_events_list(), &c, n), BotAction::Confirm.with_wait(2800));
+        assert_eq!(s.step(&wk_intro(), &c), BotAction::Confirm.with_wait(2500));
         assert_eq!(s.step(&wk_team_effort_home(true), &c), BotAction::Wait(600));
         assert_eq!(s.step(&wk_team_effort_home(true), &c), BotAction::Back);
         assert_eq!(s.step(&wk_events_list(), &c), BotAction::Wait(800));
@@ -1552,10 +1552,8 @@ fn real_frame_weekly_event_settings_back_when_ready() {
 }
 
 #[test]
-fn real_frame_weekly_event_intro_closes_detail_panel() {
-    // C# WeeklyRealFrameTests：weekly_event_intro.png → EventIntro。
-    // 该帧 OCR 同时读出「详情」与「关闭」，按移植的 PressIntroEnter 逻辑
-    // 视为详情说明面板已打开 → 当场 B 关闭（与 C# 同口径）。
+fn real_frame_weekly_event_intro_does_not_back_out_on_close_text() {
+    // Both intro buttons are present: stray close text must not send B.
     let root = repo_root();
     let frame = frame_observation(&root, "weekly/weekly_event_intro.png");
     assert_eq!(
@@ -1564,7 +1562,7 @@ fn real_frame_weekly_event_intro_closes_detail_panel() {
     );
     let mut s = WeeklyScenario::new();
     let c = cfg();
-    assert_eq!(s.step(&frame, &c), BotAction::Back);
+    assert_eq!(s.step(&frame, &c), BotAction::Confirm.with_wait(2500));
 }
 
 #[test]
