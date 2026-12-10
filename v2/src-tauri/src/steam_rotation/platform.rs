@@ -172,17 +172,18 @@ fn read_users(path: &Path) -> Result<String, String> {
     Ok(content)
 }
 
-pub fn validate_saved(ids: &[u32]) -> Result<(), String> {
+pub fn remembered_ids() -> Result<Vec<u32>, String> {
     let exe = steam_exe()?;
     let path = exe
         .parent()
         .ok_or("Steam 安装路径不可用")?
         .join("config/loginusers.vdf");
     let text = read_users(&path)?;
-    for (i, id) in ids.iter().enumerate() {
-        select_saved(&text, *id).map_err(|e| format!("第 {} 个账号：{e}", i + 1))?;
-    }
-    Ok(())
+    Ok(parse_users(&text)?
+        .into_iter()
+        .filter(|user| user.usable_login().is_some())
+        .map(|user| user.id)
+        .collect())
 }
 
 fn replace_file(path: &Path, content: &str) -> Result<(), String> {

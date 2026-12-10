@@ -50,6 +50,7 @@ import QueueGoalDialog, { queueGoalIssue, type QueueGoalIssue } from "../compone
 import { describeRunStep, formatLastAction } from "../actionLabels";
 import { ModuleIcon } from "../components/ModuleIcon";
 import TaskQueuePanel from "./TaskQueuePanel";
+import SteamAccountOrderPanel from "./SteamAccountOrderPanel";
 import { PreMatch } from "../components/PreMatch";
 import { PreviewPanel } from "../components/PreviewPanel";
 import { SideList } from "../components/SideList";
@@ -1237,7 +1238,10 @@ export default function BotPage({
               </div>
             </Card>
           ) : selected === "task-queue" ? (
-            <TaskQueuePanel settings={config} running={Boolean(status?.steam_rotation_active)} />
+            <>
+              <SteamAccountOrderPanel running={Boolean(status?.steam_rotation_active)} />
+              <TaskQueuePanel settings={config} running={Boolean(status?.steam_rotation_active)} />
+            </>
           ) : meta && selectedModule ? (
             <>
               <Card>

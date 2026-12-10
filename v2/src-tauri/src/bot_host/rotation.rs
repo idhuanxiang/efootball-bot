@@ -12,6 +12,7 @@ pub(crate) struct QueueView {
     pub account_order: Vec<String>,
     pub task_id: Option<String>,
     pub completed_accounts: Vec<String>,
+    pub skipped_accounts: Vec<String>,
     pub completed_tasks: Vec<String>,
     pub total_accounts: usize,
     pub total_tasks: usize,
@@ -241,8 +242,22 @@ mod runner {
             if !missing.is_empty() {
                 return Err(format!("[自动换号/结束条件] {}", missing.join("；")));
             }
-            let mut ids = steam::account_order(&cfg.steam_rotation_accounts)?;
-            steam::validate_saved(&ids)?;
+            let selected = steam::account_order(&cfg.steam_rotation_accounts)?;
+            let (mut ids, skipped) = steam::retain_remembered(selected, &steam::remembered_ids()?);
+            let skipped_accounts: Vec<String> =
+                skipped.into_iter().map(steam::steam_id64).collect();
+            if ids.is_empty() {
+                let mut st = lock(&self.state);
+                if st.rotation_owner.is_none() && !st.running && !st.starting {
+                    st.rotation_view = QueueView {
+                        phase: "failed",
+                        message: "没有可运行的账号，已跳过所有失效账号。".into(),
+                        skipped_accounts,
+                        ..QueueView::default()
+                    };
+                }
+                return Err("所选账号已全部失效，请在 Steam 重新登录并记住账号".into());
+            }
             let current = steam::active_user()?.ok_or("请先在 Steam 登录一个账号")?;
             steam::prioritize_current(&mut ids, cfg.steam_rotation_manual_order, current);
             let canonical_ids: Vec<String> = ids.iter().map(|id| steam::steam_id64(*id)).collect();
@@ -265,6 +280,7 @@ mod runner {
                     phase: "preparing",
                     message: "正在准备第一个账号".into(),
                     account_order: canonical_ids.clone(),
+                    skipped_accounts,
                     total_accounts: ids.len(),
                     total_tasks: cfg.steam_rotation_tasks.len(),
                     ..QueueView::default()
@@ -297,7 +313,17 @@ mod runner {
                             ("stopped", "队列已停止，已完成的账号仍保留".to_owned())
                         } else {
                             match result {
-                                Ok(()) => ("complete", "所有账号的任务已完成，挂机已停止".into()),
+                                Ok(()) if st.rotation_view.skipped_accounts.is_empty() => {
+                                    ("complete", "所有账号的任务已完成，挂机已停止".into())
+                                }
+                                Ok(()) => (
+                                    "complete",
+                                    format!(
+                                        "挂机已停止：完成 {} 个账号，跳过 {} 个失效账号。",
+                                        st.rotation_view.completed_accounts.len(),
+                                        st.rotation_view.skipped_accounts.len()
+                                    ),
+                                ),
                                 Err(e) => ("failed", format!("队列已停止：{e}")),
                             }
                         };
@@ -338,6 +364,20 @@ mod runner {
             for (idx, target) in ids.iter().copied().enumerate() {
                 if cancel.load(Ordering::Acquire) {
                     return Ok(());
+                }
+                // A known unusable entry can be skipped before closing anything.
+                // A read error, Steam Guard prompt, or unconfirmed identity still stops.
+                if !steam::remembered_ids()?.contains(&target) {
+                    let mut st = lock(&self.state);
+                    let view = &mut st.rotation_view;
+                    view.skipped_accounts.push(labels[idx].clone());
+                    view.account_order.retain(|id| id != &labels[idx]);
+                    view.total_accounts = view.account_order.len();
+                    st.push_log(
+                        "warn",
+                        "[Steam 换号] 跳过一个 Steam 不再记住的账号，继续后续队列",
+                    );
+                    continue;
                 }
                 set_account(&mut lock(&self.state).rotation_view, &labels[idx]);
                 let mut game_ready = false;

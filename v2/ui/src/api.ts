@@ -671,6 +671,11 @@ export const botStatus = singleFlight(() => call<BotStatus>("bot_status"));
 
 const steamQueueSaveGate = createSteamQueueSaveGate();
 
+export async function getSteamQueueConfig(): Promise<AppConfig> {
+  await steamQueueSaveGate.wait();
+  return getConfig();
+}
+
 export async function botStart(scenarioId: string): Promise<BotStatus> {
   const failed = await steamQueueSaveGate.wait();
   if (failed.has("enabled") || (failed.size > 0 && (await getConfig()).SteamRotationEnabled)) {
@@ -1151,15 +1156,26 @@ export interface SteamQueueView {
   account_id: string | null;
   task_id: string | null;
   completed_accounts: string[];
+  skipped_accounts?: string[];
   completed_tasks: string[];
   total_accounts: number;
   total_tasks: number;
 }
 export const steamQueueAccounts = () => call<SteamAccountCard[]>("steam_queue_accounts");
 export const steamQueueStatus = () => call<SteamQueueView>("steam_queue_status");
-export const steamQueueSave = (enabled?: boolean, accounts?: string[], tasks?: string[], manualOrder?: boolean) => {
+export const steamQueueSave = (enabled?: boolean, accounts?: string[], tasks?: string[], manualOrder?: boolean,
+  expected?: { ids: string[]; manual: boolean }) => {
   const args = { enabled, accounts, tasks, manualOrder };
   const fields = (Object.keys(args) as (keyof typeof args)[]).filter((key) => args[key] !== undefined);
-  return steamQueueSaveGate.write(fields, () => call<SteamQueueView>("steam_queue_save", args));
+  return steamQueueSaveGate.write(fields, async () => {
+    if (expected) {
+      const cfg = await getConfig();
+      const ids = (cfg.SteamRotationAccounts ?? "").split(/[\s,，]+/).filter(Boolean);
+      if (JSON.stringify(ids) !== JSON.stringify(expected.ids) || (cfg.SteamRotationManualOrder ?? true) !== expected.manual) {
+        throw new Error("账号选择或顺序已在别处变更，未覆盖。请重新打开此页再排序。");
+      }
+    }
+    return call<SteamQueueView>("steam_queue_save", args);
+  });
 };
 export const steamQueueStop = () => call<SteamQueueView>("steam_queue_stop");

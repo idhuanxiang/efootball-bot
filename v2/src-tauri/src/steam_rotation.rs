@@ -12,6 +12,11 @@ pub fn prioritize_current(ids: &mut [u32], manual_order: bool, current: u32) {
     }
 }
 
+/// Stable separation of selected accounts; never enroll an unselected identity.
+pub fn retain_remembered(ids: Vec<u32>, remembered: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    ids.into_iter().partition(|id| remembered.contains(id))
+}
+
 pub fn account_order(text: &str) -> Result<Vec<u32>, String> {
     let mut ids = Vec::new();
     for item in text.split(|c: char| c.is_whitespace() || c == ',' || c == '，') {
@@ -105,13 +110,14 @@ struct SavedUser<'a> {
     persona: Option<&'a str>,
     remember: bool,
     markers: Vec<Range<usize>>,
+    has_auto_login_field: bool,
+    close_at: usize,
 }
 
 impl SavedUser<'_> {
     fn usable_login(&self) -> Option<&str> {
         self.login.filter(|n| {
             self.remember
-                && !self.markers.is_empty()
                 && !n.is_empty()
                 && n.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
@@ -146,10 +152,13 @@ fn parse_users(text: &str) -> Result<Vec<SavedUser<'_>>, String> {
             persona: None,
             remember: false,
             markers: Vec::new(),
+            has_auto_login_field: false,
+            close_at: 0,
         };
         loop {
             let key = kv.token().ok_or(INVALID)?;
             if key.value == "}" {
+                user.close_at = key.span.start;
                 break;
             }
             let value = kv.token().ok_or(INVALID)?;
@@ -164,10 +173,12 @@ fn parse_users(text: &str) -> Result<Vec<SavedUser<'_>>, String> {
                 user.remember = value.value == "1";
             } else if key.value.eq_ignore_ascii_case("MostRecent")
                 || key.value.eq_ignore_ascii_case("AutoLogin")
+                || key.value.eq_ignore_ascii_case("AllowAutoLogin")
             {
                 if !matches!(value.value, "0" | "1") {
                     return Err(INVALID.into());
                 }
+                user.has_auto_login_field |= !key.value.eq_ignore_ascii_case("MostRecent");
                 user.markers.push(value.span);
             }
         }
@@ -191,6 +202,9 @@ fn select_saved(text: &str, target: u32) -> Result<(String, String), String> {
     let mut edited = text.to_string();
     for user in users.into_iter().rev() {
         let mark = if user.id == target { "1" } else { "0" };
+        if !user.has_auto_login_field && user.id == target {
+            edited.insert_str(user.close_at, "\n\t\t\"AutoLogin\"\t\"1\"\n\t");
+        }
         for range in user.markers.into_iter().rev() {
             edited.replace_range(range, mark);
         }
@@ -210,7 +224,7 @@ fn verified_login(observed: Option<u32>, expected: u32) -> Result<bool, String> 
 #[path = "steam_rotation/platform.rs"]
 mod platform;
 #[cfg(windows)]
-pub use platform::{active_user, list_saved, prepare_game, switch_and_launch, validate_saved};
+pub use platform::{active_user, list_saved, prepare_game, remembered_ids, switch_and_launch};
 
 #[cfg(test)]
 mod tests {
@@ -237,6 +251,28 @@ mod tests {
                 )
         );
     }
+    #[test]
+    fn remember_state_is_independent_of_autologin_and_most_recent() {
+        let legacy = VDF.replace("AutoLogin", "AllowAutoLogin");
+        let (_, switched) = select_saved(&legacy, 2).unwrap();
+        assert!(switched.contains("\"AllowAutoLogin\" \"1\""));
+        let stale = VDF.replace("\"RememberPassword\" \"1\"", "\"RememberPassword\" \"0\"");
+        assert!(select_saved(&stale, 1).is_err());
+        let no_auto = VDF.replace(" \"AutoLogin\" \"0\"", "");
+        let (_, regenerated) = select_saved(&no_auto, 2).unwrap();
+        let users = parse_users(&regenerated).unwrap();
+        assert!(users[1].has_auto_login_field);
+    }
+
+    #[test]
+    fn dropping_unremembered_accounts_keeps_relative_order() {
+        assert_eq!(
+            retain_remembered(vec![9, 2, 7, 3], &[3, 2, 8]),
+            (vec![2, 3], vec![9, 7])
+        );
+        assert_eq!(retain_remembered(vec![3, 9], &[]), (vec![], vec![3, 9]));
+    }
+
     #[test]
     fn optional_priority_is_stable_and_never_adds_an_unselected_id() {
         let original = [2, 3, 1, 4];
