@@ -1,0 +1,26 @@
+name: C legacy OCR 2.2 validation
+on:
+  push:
+    branches: [c-legacy]
+    paths:
+      - 'src/EfootballBot/EfootballBot.csproj'
+      - 'tests/EfootballBot.Tests/SimdPaddle220TierTests.cs'
+      - '.github/workflows/c-legacy-ocr-validation.yml'
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: ${{ github.repository == 'idhuanxiang/efootball-bot' }}
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Verify Tiny and Small load and recognize through Sdcb 2.2
+        run: dotnet test tests/EfootballBot.Tests/EfootballBot.Tests.csproj -c Release --nologo --filter FullyQualifiedName~SimdPaddle220TierTests
+      - name: Run C legacy regression suite
+        run: dotnet test tests/EfootballBot.Tests/EfootballBot.Tests.csproj -c Release --nologo --no-build
