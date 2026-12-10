@@ -4,7 +4,7 @@ import {
   steamQueueStatus, steamQueueStop, type AppConfig, type SteamAccountCard, type SteamQueueView,
 } from "../api";
 import { AccentButton, Card, GhostButton, Muted, PageContainer, SectionTitle, Toggle } from "../components/ui";
-import { CORE_TASKS, coreKey } from "../steamQueuePlan";
+import { CORE_TASKS, coreKey, moveCard } from "../steamQueuePlan";
 
 const ACTIVE = new Set(["preparing", "switching", "running"]);
 const panelBorder = "1px solid var(--border)";
@@ -22,8 +22,15 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
   const [notice, setNotice] = useState("");
   const savedPlan = useRef("");
   const writing = useRef<Promise<unknown>>(Promise.resolve());
+  const draggedAccount = useRef<string | null>(null);
+  const [hoverAccount, setHoverAccount] = useState<string | null>(null);
   const active = ACTIVE.has(view?.phase ?? "");
   const locked = active || busy || !cfg;
+  const accountsById = new Map(accounts.map((a) => [a.id, a]));
+  const visibleAccounts = [
+    ...accountIds.flatMap((id) => { const a = accountsById.get(id); return a ? [a] : []; }),
+    ...accounts.filter((a) => !accountIds.includes(a.id)),
+  ];
   const taskNames = (cfg?.SteamRotationTasks ?? []).map((id) => CORE_TASKS.find((t) => t.key === coreKey(id))?.title).filter(Boolean);
 
   useEffect(() => {
@@ -110,6 +117,12 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
 
   const toggleAccount = (id: string, checked: boolean) =>
     setAccountIds((list) => checked ? list.includes(id) ? list : [...list, id] : list.filter((x) => x !== id));
+  const moveAccount = (from: string, to: string) => {
+    if (locked || !accountsById.get(from)?.remembered || !accountsById.get(to)?.remembered) return;
+    setNotice("");
+    setAccountIds((list) => moveCard(list, from, to));
+  };
+
   return (
     <div className="h-full overflow-x-hidden overflow-y-auto px-4 py-4 sm:px-5" data-testid="steam-queue-page">
       <PageContainer>
@@ -137,30 +150,77 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
 
         <Card>
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div><SectionTitle>Steam 账号</SectionTitle><Muted>只列本机已知账号，按勾选先后执行。登录验证仍在 Steam 里完成。</Muted></div>
+            <div><SectionTitle>Steam 账号</SectionTitle><Muted>先勾选本机已记住的账号，再拖动卡片排先后。按编号执行，当前登录的账号不会插队。</Muted></div>
             <GhostButton disabled={accountLoading || active} onClick={() => void refreshAccounts()}>刷新账号</GhostButton>
           </div>
           {loadError && <p className="mt-2 text-sm" role="status" style={{ color: "var(--warn)" }}>{loadError}</p>}
           {!accountLoading && !loadError && accounts.length === 0 && <Muted>还没读到 Steam 账号。先在 Steam 登录并勾选记住我，再刷新。</Muted>}
           {accountLoading && <Muted>正在读取本机账号…</Muted>}
           <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">
-            {accounts.map((account) => {
+            {visibleAccounts.map((account) => {
               const position = accountIds.indexOf(account.id);
               const done = view?.completed_accounts.includes(account.id);
               const current = active && view?.account_id === account.id;
               const badge = current ? "处理中" : (!active && account.current ? "当前登录" : account.remembered ? "Steam 已记住" : "需先记住登录");
+              const sortable = !locked && position >= 0 && account.remembered;
+              const neighbor = (offset: number) => {
+                const visibleSelected = accountIds.filter((id) => accountsById.get(id)?.remembered);
+                const index = visibleSelected.indexOf(account.id);
+                return index < 0 ? undefined : visibleSelected[index + offset];
+              };
+              const up = neighbor(-1), down = neighbor(1);
               return (
-                <label key={account.id} className="relative flex min-w-0 cursor-pointer items-center gap-3 overflow-hidden rounded-xl p-3"
-                  style={{ border: position >= 0 || current ? "1px solid var(--accent)" : panelBorder, background: "var(--side-left)" }}>
-                  <input className="z-10 size-4 shrink-0 accent-[var(--accent)]" type="checkbox" disabled={locked || (!account.remembered && position < 0)}
-                    checked={position >= 0} onChange={(e) => toggleAccount(account.id, e.target.checked)} aria-label={`选择 ${account.display_name}`} />
-                  <span aria-hidden className="grid size-10 shrink-0 place-items-center rounded-xl text-lg font-semibold"
-                    style={{ color: "var(--accent)", background: "var(--surface-elevated)" }}>{Array.from(account.display_name)[0] ?? "S"}</span>
-                  <span className="min-w-0 flex-1"><span className="block truncate font-medium" title={account.display_name}>{account.display_name}</span>
-                    <span className="block truncate text-xs" style={{ color: "var(--text-secondary)" }}>{position >= 0 ? `第 ${position + 1} 个 · ` : ""}{badge} · {account.id.slice(-4)}</span></span>
+                <div key={account.id} data-testid={`steam-account-${account.id}`}
+                  className={`relative flex min-w-0 items-center gap-2 overflow-hidden rounded-xl p-3 ${sortable ? "cursor-grab select-none active:cursor-grabbing" : ""}`}
+                  style={{ border: position >= 0 || current ? "1px solid var(--accent)" : panelBorder,
+                    outline: hoverAccount === account.id ? "2px solid var(--accent)" : undefined,
+                    outlineOffset: 1, background: "var(--side-left)" }} draggable={sortable}
+                  onDragStart={(event) => {
+                    if (!sortable || (event.target as Element).closest("input, button")) { event.preventDefault(); return; }
+                    draggedAccount.current = account.id;
+                    event.dataTransfer.setData("text/plain", account.id);
+                    event.dataTransfer.effectAllowed = "move";
+                  }}
+                  onDragOver={(event) => {
+                    if (!sortable || !draggedAccount.current || draggedAccount.current === account.id) return;
+                    event.preventDefault();
+                    event.dataTransfer.dropEffect = "move";
+                    setHoverAccount(account.id);
+                  }}
+                  onDrop={(event) => {
+                    const source = draggedAccount.current;
+                    draggedAccount.current = null;
+                    setHoverAccount(null);
+                    if (!sortable || !source) return;
+                    event.preventDefault();
+                    moveAccount(source, account.id);
+                  }}
+                  onDragEnd={() => { draggedAccount.current = null; setHoverAccount(null); }}>
+                  <label className="flex min-w-0 flex-1 items-center gap-2">
+                    <input className="z-10 size-4 shrink-0 accent-[var(--accent)]" type="checkbox"
+                      disabled={locked || (!account.remembered && position < 0)}
+                      checked={position >= 0} onChange={(e) => toggleAccount(account.id, e.target.checked)} aria-label={`选择 ${account.display_name}`} />
+                    <span aria-hidden className="grid size-9 shrink-0 place-items-center rounded-xl font-semibold"
+                      style={{ color: "var(--accent)", background: "var(--surface-elevated)" }}>{Array.from(account.display_name)[0] ?? "S"}</span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate font-medium" title={account.display_name}>{account.display_name}</span>
+                      <span className="block truncate text-xs" style={{ color: "var(--text-secondary)" }}>
+                        {position >= 0 && <span data-testid="account-rank">{position + 1} · </span>}
+                        {badge} · {account.id.slice(-4)}
+                      </span>
+                    </span>
+                  </label>
+                  {sortable && accountIds.length > 1 && (
+                    <div className="flex shrink-0 flex-col gap-1">
+                      <button type="button" draggable={false} disabled={!up} className="px-1 text-xs disabled:opacity-30"
+                        aria-label={`提前 ${account.display_name}`} onClick={() => { if (up) moveAccount(account.id, up); }}>↑</button>
+                      <button type="button" draggable={false} disabled={!down} className="px-1 text-xs disabled:opacity-30"
+                        aria-label={`延后 ${account.display_name}`} onClick={() => { if (down) moveAccount(account.id, down); }}>↓</button>
+                    </div>
+                  )}
                   {done && <span className="pointer-events-none absolute right-1 top-4 -rotate-12 rounded-md border px-2 py-0.5 text-sm font-bold"
                     style={{ color: "var(--accent)", background: "var(--surface-elevated)" }}>已完成</span>}
-                </label>
+                </div>
               );
             })}
           </div>
