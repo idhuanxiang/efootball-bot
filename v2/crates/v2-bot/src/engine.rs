@@ -4473,7 +4473,29 @@ mod tests {
     fn release_replay_dialog_never_confirms_old_focus_or_repeats_while_waiting() {
         use crate::popup_brain::PopupButton;
 
-        let mut engine = test_engine();
+        #[derive(Default)]
+        struct Source(Vec<Instant>);
+        impl Capturer for Source {
+            fn next_frame(&mut self, _: u32) -> io::Result<Option<Frame>> { Ok(None) }
+            fn backend_name(&self) -> &'static str { "replay fixture" }
+            fn recycle(&mut self, _: Vec<u8>) {}
+            fn discard_frames_before(&mut self, at: Instant) { self.0.push(at); }
+        }
+
+        #[derive(Default)]
+        struct Pad(Vec<(PadState, Instant)>);
+        impl PadSink for Pad {
+            fn publish(&mut self, state: &PadState) { self.0.push((*state, Instant::now())); }
+            fn heartbeat(&mut self, _: u64) {}
+            fn panic_release(&mut self) {}
+        }
+
+        let mut cfg = AppConfig::default();
+        cfg.dry_run = false;
+        cfg.timing.human_pacing_enabled = false;
+        cfg.timing.tap_hold_ms = 30;
+        cfg.timing.tap_gap_ms = 40;
+        let mut engine = BotEngine::new(cfg);
         let mut obs = words_obs(&["精彩回放"]);
         engine.match_brain.observe_page(PageKind::InMatch, &obs);
         obs.detects = [0.4, 0.6]
@@ -4510,18 +4532,38 @@ mod tests {
         assert_eq!(engine.tick(&obs), BotAction::DpadRight.with_wait(250));
         obs.popup_buttons[0].luma = 80;
         obs.popup_buttons[1].luma = 240;
-        assert_eq!(engine.tick(&obs), BotAction::Confirm.with_wait(VERIFIED_POPUP_RECHECK_MS));
+        let action = engine.tick(&obs);
+        assert_eq!(action, BotAction::Confirm.with_wait(VERIFIED_POPUP_RECHECK_MS));
         assert_eq!(engine.confirm_pacing, ConfirmPacing::VerifiedReplay);
-        engine.confirm_watch = ConfirmPacing::VerifiedReplay.begin(Instant::now(), Instant::now());
-        for _ in 0..3 {
-            assert_eq!(engine.tick(&obs), BotAction::Wait(VERIFIED_POPUP_RECHECK_MS));
-        }
+        let mut source = Source::default();
+        let mut pad = Pad::default();
+        let evidence = FrameEvidence::from_observation(&obs, true, false, false);
+        let (sent, _) = engine.execute_on_observation(action, &obs, evidence, 0, &mut source, &mut pad);
+        assert_eq!(sent, BotAction::Confirm);
+        assert_eq!(pad.0.len(), 2, "one press and one release");
+        assert_eq!(pad.0[0].0, PadState::neutral().with_button(buttons::A));
+        assert_eq!(pad.0[1].0, PadState::neutral());
+        let cutoff = *source.0.iter().max().expect("old captures must be discarded");
+        assert!(cutoff >= pad.0[1].1, "discard through A release, not only key down");
+        let ready = engine.next_input_at.expect("minimum input gap");
+        assert_eq!(ready, cutoff + Duration::from_millis(40));
+        let watch = engine.confirm_watch.expect("executor must arm the replay watch");
+        assert_eq!(watch.policy, ConfirmPacing::VerifiedReplay);
         assert_eq!(engine.confirm_pacing, ConfirmPacing::Ordinary);
-        let unreadable = empty_obs();
-        assert_eq!(engine.tick(&unreadable), BotAction::Wait(VERIFIED_POPUP_RECHECK_MS));
+
+        // Script observation timestamps rather than sleeping through the watch.
+        // Keep the waiting assertion away from expiry, even on a slow CI runner.
+        let t = watch.expires - Duration::from_millis(500);
         let settlement = words_obs(&["全场结束", "比赛结果", "控球率", "射门"]);
-        assert!(engine.wait_after_popup_confirm(PageKind::FullTime, &settlement, false).is_some());
-        assert!(engine.wait_after_popup_confirm(PageKind::FullTime, &settlement, true).is_none());
+        for (page, frame, fresh) in [
+            (PageKind::HasConfirm, &obs, true),
+            (PageKind::Unknown, &empty_obs(), true),
+            (PageKind::FullTime, &settlement, false),
+        ] {
+            let wait = engine.confirm_observation_wait(ConfirmPacing::VerifiedReplay, page, frame, fresh, t);
+            assert_eq!(wait, Some(BotAction::Wait(VERIFIED_POPUP_RECHECK_MS)));
+        }
+        assert!(engine.confirm_observation_wait(ConfirmPacing::VerifiedReplay, PageKind::FullTime, &settlement, true, t).is_none());
         assert!(engine.confirm_watch.is_none());
     }
 
