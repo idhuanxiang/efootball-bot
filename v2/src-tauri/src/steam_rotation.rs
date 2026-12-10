@@ -1,6 +1,39 @@
 //! Windows saved-account rotation. Steam owns authentication throughout.
 use std::ops::Range;
 
+pub const MIN_QUEUE_ACCOUNTS: usize = 2;
+pub const MAX_QUEUE_ACCOUNTS: usize = 4;
+
+pub fn validate_saved_account_count(count: usize) -> Result<(), String> {
+    if count > MAX_QUEUE_ACCOUNTS {
+        return Err(format!("自动换号：最多勾选 {MAX_QUEUE_ACCOUNTS} 个 Steam 账号"));
+    }
+    Ok(())
+}
+
+pub fn validate_start_account_count(count: usize) -> Result<(), String> {
+    validate_saved_account_count(count)?;
+    if count < MIN_QUEUE_ACCOUNTS {
+        return Err(format!("自动换号：至少需要 {MIN_QUEUE_ACCOUNTS} 个有效 Steam 账号（当前 {count} 个）"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn queue_account_count_boundaries() {
+    for count in 0..=6 {
+        assert_eq!(validate_saved_account_count(count).is_ok(), count <= 4);
+        assert_eq!(validate_start_account_count(count).is_ok(), (2..=4).contains(&count));
+    }
+    let (valid, skipped) = retain_remembered(vec![9, 2], &[2]);
+    assert_eq!(skipped, vec![9]);
+    assert!(validate_start_account_count(valid.len()).is_err());
+    let (valid, _) = retain_remembered(vec![9, 2, 3, 4, 5], &[2, 3, 4, 5]);
+    assert_eq!(valid, vec![2, 3, 4, 5]);
+    assert!(validate_start_account_count(valid.len()).is_ok());
+}
+
 const STEAM_ID_BASE: u64 = 76561197960265728;
 
 /// Effective run order. Never add an account that wasn't selected.

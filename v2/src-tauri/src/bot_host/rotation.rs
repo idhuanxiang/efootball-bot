@@ -86,11 +86,18 @@ pub(crate) async fn steam_queue_save(
             patch["SteamRotationEnabled"] = serde_json::json!(enabled);
         }
         if let Some(accounts) = accounts {
+            let joined = accounts.join(",");
             #[cfg(windows)]
-            if !accounts.is_empty() {
-                crate::steam_rotation::account_order(&accounts.join(","))?;
+            {
+                crate::steam_rotation::validate_saved_account_count(accounts.len())?;
+                if !accounts.is_empty() {
+                    let ids = crate::steam_rotation::account_order(&joined)?;
+                    if ids.len() != accounts.len() {
+                        return Err("自动换号：每项只能填写一个 Steam 账号".into());
+                    }
+                }
             }
-            patch["SteamRotationAccounts"] = serde_json::json!(accounts.join(","));
+            patch["SteamRotationAccounts"] = serde_json::json!(joined);
         }
         if let Some(tasks) = tasks {
             if !tasks.is_empty() {
@@ -274,21 +281,25 @@ mod runner {
             if !missing.is_empty() {
                 return Err(format!("[自动换号/结束条件] {}", missing.join("；")));
             }
-            let selected = steam::account_order(&cfg.steam_rotation_accounts)?;
+            let selected = if cfg.steam_rotation_accounts.trim().is_empty() {
+                Vec::new()
+            } else {
+                steam::account_order(&cfg.steam_rotation_accounts)?
+            };
             let (mut ids, skipped) = steam::retain_remembered(selected, &steam::remembered_ids()?);
             let skipped_accounts: Vec<String> =
                 skipped.into_iter().map(steam::steam_id64).collect();
-            if ids.is_empty() {
+            if let Err(message) = steam::validate_start_account_count(ids.len()) {
                 let mut st = lock(&self.state);
                 if st.rotation_owner.is_none() && !st.running && !st.starting {
                     st.rotation_view = QueueView {
                         phase: "failed",
-                        message: "没有可运行的账号，已跳过所有失效账号。".into(),
+                        message: message.clone(),
                         skipped_accounts,
                         ..QueueView::default()
                     };
                 }
-                return Err("所选账号已全部失效，请在 Steam 重新登录并记住账号".into());
+                return Err(message);
             }
             let current = steam::active_user()?;
             if let Some(current) = current {

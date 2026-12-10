@@ -2588,6 +2588,20 @@ impl BotHost {
         // 拨动时前端已直接调 `set_config` 落盘；这里对比旧值，翻转才有动作。
         // 旧配置读不到时按默认配置比对（不因此报错）。
         let old = old.unwrap_or_default();
+        #[cfg(windows)]
+        if cfg.steam_rotation_enabled && !old.steam_rotation_enabled {
+            let selected = if cfg.steam_rotation_accounts.trim().is_empty() {
+                Vec::new()
+            } else {
+                crate::steam_rotation::account_order(&cfg.steam_rotation_accounts)?
+            };
+            crate::steam_rotation::validate_start_account_count(selected.len())?;
+            let (eligible, _) = crate::steam_rotation::retain_remembered(
+                selected,
+                &crate::steam_rotation::remembered_ids()?,
+            );
+            crate::steam_rotation::validate_start_account_count(eligible.len())?;
+        }
         if lock(&self.state).rotation_owner.is_some() && (
             cfg.steam_rotation_accounts != old.steam_rotation_accounts
             || cfg.steam_rotation_tasks != old.steam_rotation_tasks

@@ -1,5 +1,15 @@
 import type { AppConfig } from "./api";
 
+export const MIN_QUEUE_ACCOUNTS = 2;
+export const MAX_QUEUE_ACCOUNTS = 4;
+
+export function toggleQueuedAccount(ids: readonly string[], id: string, checked: boolean, remembered: ReadonlySet<string>): string[] {
+  if (!checked) return ids.filter((item) => item !== id);
+  const valid = ids.filter((item) => remembered.has(item));
+  if (!remembered.has(id) || ids.includes(id) || valid.length >= MAX_QUEUE_ACCOUNTS) return [...ids];
+  return [...valid, id];
+}
+
 export const CORE_TASKS = [
   { key: "intl", title: "我的联赛", icon: "联" },
   { key: "intlweekly", title: "周活动", icon: "周" },

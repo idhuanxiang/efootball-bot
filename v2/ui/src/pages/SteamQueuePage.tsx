@@ -5,7 +5,7 @@ import {
   steamQueueStatus, steamQueueStop, type AppConfig, type SteamAccountCard, type SteamQueueView,
 } from "../api";
 import { AccentButton, Card, GhostButton, Muted, PageContainer, SectionTitle, Toggle } from "../components/ui";
-import { CORE_TASKS, coreKey, effectiveAccountOrder } from "../steamQueuePlan";
+import { CORE_TASKS, coreKey, effectiveAccountOrder, MIN_QUEUE_ACCOUNTS, MAX_QUEUE_ACCOUNTS, toggleQueuedAccount } from "../steamQueuePlan";
 
 const ACTIVE = new Set(["preparing", "switching", "running"]);
 const panelBorder = "1px solid var(--border)";
@@ -25,7 +25,12 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
   const active = ACTIVE.has(view?.phase ?? "");
   const locked = active || busy || !cfg;
   const accountsById = new Map(accounts.map((a) => [a.id, a]));
-  const validSelected = accountIds.filter((id) => accountsById.get(id)?.remembered);
+  const remembered = new Set(accounts.filter((account) => account.remembered).map((account) => account.id));
+  const validSelected = accountIds.filter((id) => remembered.has(id));
+  const atAccountLimit = validSelected.length >= MAX_QUEUE_ACCOUNTS;
+  const overSavedLimit = accountIds.length > MAX_QUEUE_ACCOUNTS;
+  const canEnable = !accountLoading && !loadError && !overSavedLimit
+    && validSelected.length >= MIN_QUEUE_ACCOUNTS && validSelected.length <= MAX_QUEUE_ACCOUNTS;
   const pinned = manualOrder ? undefined : accounts.find((a) => a.current && validSelected.includes(a.id))?.id;
   const skipped = view?.skipped_accounts ?? [];
   const displayedIds = active && view?.account_order
@@ -92,7 +97,7 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
 
   const planKey = JSON.stringify(accountIds);
   useEffect(() => {
-    if (!cfg || active || savedPlan.current === planKey) return;
+    if (!cfg || active || overSavedLimit || savedPlan.current === planKey) return;
     const ids = JSON.parse(planKey) as string[];
     savedPlan.current = planKey;
     const pending = steamQueueSave(undefined, ids);
@@ -100,7 +105,7 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
       if (savedPlan.current === planKey) savedPlan.current = "";
       setError(friendlyInvokeError(e));
     });
-  }, [cfg, active, planKey]);
+  }, [cfg, active, overSavedLimit, planKey]);
 
   const refreshAccounts = async () => {
     setAccountLoading(true); setLoadError("");
@@ -110,9 +115,10 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
   };
 
   const switchEnabled = async (value: boolean) => {
+    if (value && !canEnable) return;
     setBusy(true); setError("");
     try {
-      const result = await steamQueueSave(value, value && !active ? accountIds : undefined);
+      const result = await steamQueueSave(value, value && !active && !overSavedLimit ? accountIds : undefined);
       setEnabled(value); setView(result);
     } catch (e) { setError(friendlyInvokeError(e)); }
     finally { setBusy(false); }
@@ -136,7 +142,7 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
   };
 
   const toggleAccount = (id: string, checked: boolean) =>
-    (!checked || accountsById.get(id)?.remembered) && setAccountIds((list) => checked ? list.includes(id) ? list : [...list, id] : list.filter((x) => x !== id));
+    setAccountIds((list) => toggleQueuedAccount(list, id, checked, remembered));
 
   return (
     <div className="h-full overflow-x-hidden overflow-y-auto px-4 py-4 sm:px-5" data-testid="steam-queue-page">
@@ -147,10 +153,10 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
               <SectionTitle>自动换号</SectionTitle>
               <Muted>开关开启时，从原来的「开始挂机」启动此队列。最后一个号跑完只停止挂机，不关闭软件。</Muted>
             </div>
-            <Toggle label="启用自动换号" checked={enabled} onChange={(value) => void switchEnabled(value)} disabled={busy || !cfg} />
+            <Toggle label="启用自动换号" checked={enabled} onChange={(value) => void switchEnabled(value)} disabled={busy || !cfg || (!enabled && !canEnable)} />
           </div>
           <div className="mt-4 flex flex-wrap items-center gap-2">
-            {!active && <AccentButton disabled={locked || accountLoading} onClick={() => void goToOrdering()}>设置账号和任务顺序</AccentButton>}
+            {!active && <AccentButton disabled={locked || accountLoading || overSavedLimit} onClick={() => void goToOrdering()}>设置账号和任务顺序</AccentButton>}
             {active && <GhostButton disabled={busy} onClick={() => void stop()}>停止队列</GhostButton>}
             <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
               {view?.total_accounts ? `已完成 ${view.completed_accounts.length}/${view.total_accounts} 个账号` : `已选 ${validSelected.length} 个账号 · ${taskNames.length} 项任务`}
@@ -164,9 +170,15 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
 
         <Card>
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div><SectionTitle>Steam 账号</SectionTitle><Muted>在这里勾选账号。到「挂机 → 自动切换」调整并保存顺序。</Muted></div>
+            <div><SectionTitle>Steam 账号</SectionTitle><Muted>勾选 {MIN_QUEUE_ACCOUNTS} 至 {MAX_QUEUE_ACCOUNTS} 个有效账号。到「挂机 → 自动切换」调整顺序。</Muted></div>
             <GhostButton disabled={accountLoading || active} onClick={() => void refreshAccounts()}>刷新账号</GhostButton>
           </div>
+          {!accountLoading && !loadError && <p className="mt-2 text-sm" style={{ color: "var(--text-secondary)" }}>
+            已选 {validSelected.length} / {MAX_QUEUE_ACCOUNTS} 个有效账号
+            {overSavedLimit ? ` · 请取消多余选项或移除失效账号，保留最多 ${MAX_QUEUE_ACCOUNTS} 个`
+              : atAccountLimit ? " · 最多可选 4 个账号，不能再勾选；取消一个后可换选"
+                : validSelected.length < MIN_QUEUE_ACCOUNTS ? ` · 还差 ${MIN_QUEUE_ACCOUNTS - validSelected.length} 个有效账号，至少选 ${MIN_QUEUE_ACCOUNTS} 个才能开启` : ""}
+          </p>}
           {loadError && <p className="mt-2 text-sm" role="status" style={{ color: "var(--warn)" }}>{loadError}</p>}
           {!accountLoading && !loadError && accounts.length === 0 && <Muted>还没读到 Steam 账号。先在 Steam 登录并勾选记住我，再刷新。</Muted>}
           {accountLoading && <Muted>正在读取本机账号…</Muted>}
@@ -185,7 +197,7 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
                   style={{ border: position >= 0 || current ? "1px solid var(--accent)" : panelBorder,
                     background: "var(--side-left)" }}>
                   <input className="z-10 size-4 shrink-0 accent-[var(--accent)]" type="checkbox"
-                    disabled={locked || !account.remembered}
+                    disabled={locked || !account.remembered || (!checked && atAccountLimit)}
                     checked={checked} onChange={(e) => toggleAccount(account.id, e.target.checked)} aria-label={`选择 ${account.display_name}`} />
                   <SteamAccountAvatar id={account.id} name={account.display_name} />
                   <span className="min-w-0 flex-1">

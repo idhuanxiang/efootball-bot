@@ -5,7 +5,7 @@ import ts from "typescript";
 
 const source = await readFile(new URL("../src/steamQueuePlan.ts", import.meta.url), "utf8");
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext } });
-const { CORE_TASKS, coreKey, moveCard, taskSummary, effectiveAccountOrder, moveQueuedAccount } = await import(
+const { CORE_TASKS, coreKey, moveCard, taskSummary, effectiveAccountOrder, moveQueuedAccount, toggleQueuedAccount } = await import(
   `data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`
 );
 
@@ -36,4 +36,14 @@ test("current-first mode does not enroll unchecked accounts or overwrite manual 
   assert.deepEqual(moveQueuedAccount(raw, "C", "A", "A"), raw);
   assert.deepEqual(moveQueuedAccount(raw, "C", "B", "A"), ["C", "A", "B"]);
   assert.deepEqual(effectiveAccountOrder(raw), raw);
+});
+
+
+test("selecting a fifth account is rejected, but a full queue remains editable", () => {
+  const remembered = new Set(["A", "B", "C", "D", "E"]);
+  const full = ["A", "B", "C", "D"];
+  assert.deepEqual(toggleQueuedAccount(full, "E", true, remembered), full);
+  assert.deepEqual(toggleQueuedAccount(full, "B", false, remembered), ["A", "C", "D"]);
+  assert.deepEqual(toggleQueuedAccount(["A", "lost", "C", "D"], "E", true, remembered), ["A", "C", "D", "E"]);
+  assert.deepEqual(toggleQueuedAccount(["A"], "unknown", true, remembered), ["A"]);
 });
