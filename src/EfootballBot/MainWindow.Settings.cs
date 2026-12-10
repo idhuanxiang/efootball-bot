@@ -1366,26 +1366,32 @@ public partial class MainWindow
 
     private bool _v2UpgradeNoticeShown;
     private static string V2ReleasePage => $"https://github.com/{Updater.DefaultRepository}/releases/latest";
+    private const string FinalVersionQqInvite =
+        "https://qun.qq.com/universal-share/share?ac=1&authKey=hH64yvUJJdViFALh6QJf17CMnEHYk%2B5JlzUCSL30NeorAbpj1tslTkXCR1gxLz5x&busi_data=eyJncm91cENvZGUiOiI3MDIyOTU1NjAiLCJ0b2tlbiI6Im56dHY1UUZReGFCeCtFUk40U3FubXByamUxeDZscTA2UzErS3VyRzI0NzgzK29LMTBIc1hHcm15RU0rb3RocEIiLCJ1aW4iOiIyMDYwMzM5OTA1In0%3D&data=-pKftzACSAyyl0oZDAwVGP8ThZ0rajGAZmEho89X94XtBlfAqKdGSrwQR5NIzEXwA4EW43P9B_46lAmP7g4QpA&svctype=4&tempid=h5_group_info";
 
     private void QueueV2UpgradeNotice()
     {
         if (_v2UpgradeNoticeShown) return;
         Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, new Action(() =>
         {
-            if (_v2UpgradeNoticeShown || !IsLoaded || _currentNav != NavMode.Update || UpTabAuto.IsChecked != true)
-                return;
+            if (_v2UpgradeNoticeShown || !IsLoaded || IsWindowClosing) return;
             _v2UpgradeNoticeShown = true;
-            if (EfootballBot.Views.AppDialog.Confirm(this, "V2 已发布",
-                "想体验新版？可以前往正式版页面下载 V2。打开下载页不会替换当前 C 版，也不会改动 C 版配置。",
-                okText: "去下载", cancelText: "继续使用 C 版"))
-                _ = OpenV2DownloadAsync();
+            EfootballBot.Views.AppDialog.InfoWithLinks(this, "V1 最终版提醒",
+                "这是 eFootball Bot V1（C 版）的最后一个版本，请尽快升级到 V2。点「确定」可关闭提醒并继续使用；打开下载页不会自动安装或替换 C 版。",
+                ("下载 V2 正式版", () => { _ = OpenV2DownloadAsync(); }),
+                ("加入 QQ 群：eFootball2026PC国际服", () => { _ = OpenFinalVersionQqGroupAsync(); }));
         }));
     }
 
     private async void BtnGetV2_Click(object sender, RoutedEventArgs e)
+        => await OpenV2DownloadAsync();
+
+    private async Task OpenFinalVersionQqGroupAsync()
     {
-        _v2UpgradeNoticeShown = true;
-        await OpenV2DownloadAsync();
+        var result = await OpenUrlAsync(FinalVersionQqInvite);
+        if (!result.Ok)
+            EfootballBot.Views.AppDialog.Warn(this, "未能打开 QQ 群邀请",
+                "可在 QQ 中搜索群号 702295560，加入「eFootball2026PC国际服」。");
     }
 
     private async Task OpenV2DownloadAsync()

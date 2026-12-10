@@ -199,6 +199,7 @@ public partial class MainWindow
             RefreshHotkeyUi();
 
             StartMonitorIfEnabled();
+            QueueV2UpgradeNotice();
         };
 
         // 环境检测在 Loaded 事件里跑：构造到此结束即界面可用（v1.1.19 远程排障心跳，

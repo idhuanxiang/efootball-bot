@@ -1,4 +1,5 @@
 using System.Windows;
+using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
 using EfootballBot.Core.Config;
@@ -29,6 +30,10 @@ public partial class AppDialog : Window
     public static void Info(Window? owner, string title, string message, string okText = "确定")
         => ShowCore(owner, title, message, okText, cancelText: null, isWarn: false, danger: false);
 
+    public static void InfoWithLinks(Window owner, string title, string message,
+        params (string Label, Action Open)[] links)
+        => ShowCore(owner, title, message, "确定", cancelText: null, isWarn: false, danger: false, links: links);
+
     public static void Warn(Window? owner, string title, string message, string okText = "确定")
         => ShowCore(owner, title, message, okText, cancelText: null, isWarn: true, danger: false);
 
@@ -56,7 +61,8 @@ public partial class AppDialog : Window
         string okText,
         string? cancelText,
         bool isWarn,
-        bool danger)
+        bool danger,
+        (string Label, Action Open)[]? links = null)
     {
         var dlg = new AppDialog
         {
@@ -69,6 +75,18 @@ public partial class AppDialog : Window
 
         dlg.TxtTitle.Text = title;
         dlg.TxtMessage.Text = message;
+        if (links is { Length: > 0 })
+        {
+            dlg.TxtMessage.Inlines.Add(new LineBreak());
+            foreach (var (label, open) in links)
+            {
+                dlg.TxtMessage.Inlines.Add(new LineBreak());
+                var hyperlink = new Hyperlink(new Run(label));
+                hyperlink.SetResourceReference(TextElement.ForegroundProperty, "AccentGlow");
+                hyperlink.Click += (_, _) => open();
+                dlg.TxtMessage.Inlines.Add(hyperlink);
+            }
+        }
         dlg.OkBtn.Content = okText;
         // Enter = 确认（含危险确认框）：以前这里是 IsDefault = !danger，危险框按 Enter
         // 毫无反应。查过注释与提交历史，!danger 没有任何防误触的设计说明（随初始
