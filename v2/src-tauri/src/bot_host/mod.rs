@@ -36,8 +36,7 @@ pub mod net_cmds;
 
 /// 工作循环（见 `worker.rs`）。
 mod worker;
-#[cfg(windows)]
-mod rotation;
+pub(crate) mod rotation;
 mod diagnostic_queue;
 mod diagnostics;
 pub(crate) mod collection;
@@ -509,6 +508,7 @@ pub struct MatchRecord {
 /// 挂机状态（`bot_status` / `bot_start` / `bot_stop` 等的返回值）。
 #[derive(Debug, Clone, Serialize)]
 pub struct BotStatus {
+    pub steam_rotation_active: bool,
     pub running: bool,
     pub paused: bool,
     /// Requested mode is not confirmed until the worker reaches a tick boundary.
@@ -625,6 +625,7 @@ pub(crate) struct LanControl {
 fn status_snapshot(state: &Arc<Mutex<HostState>>) -> BotStatus {
     let st = lock(state);
     BotStatus {
+        steam_rotation_active: st.rotation_owner.is_some(),
         running: st.running || st.rotation_owner.is_some(),
         paused: st.paused,
         pause_pending: st.pending_pause,
@@ -743,7 +744,10 @@ fn apply_pending_controls(engine: &mut BotEngine, state: &Arc<Mutex<HostState>>)
             st.confirm_scenario_switch(&next, from.as_deref());
         }
     }
-    if let Some(cfg) = cfg {
+    if let Some(mut cfg) = cfg {
+        if lock(state).rotation_owner.is_some() {
+            cfg.weekly.after_complete_module.clear();
+        }
         let HotApplyReport { mut applied, mut needs_restart } = engine.apply_hot_config(&cfg);
         let error = if needs_restart.iter().any(|field| field == "hotkey") {
             needs_restart.retain(|field| field != "hotkey");
@@ -1272,6 +1276,7 @@ pub(crate) struct HostState {
     updating: bool,
     collection: Option<Arc<collection::Collector>>,
     rotation_owner: Option<Arc<AtomicBool>>,
+    rotation_view: rotation::QueueView,
     #[cfg(windows)]
     rotation_completed: bool,
     /// N17：全局热键是否已注册成功（`GlobalHotkey::register` 的结果）。
@@ -1349,6 +1354,7 @@ impl Default for HostState {
             updating: false,
             collection: None,
             rotation_owner: None,
+            rotation_view: rotation::QueueView::default(),
             #[cfg(windows)]
             rotation_completed: false,
             hotkey_available: false,
@@ -2040,8 +2046,12 @@ impl BotHost {
         run: Option<Arc<collection::Collector>>,
     ) -> Result<BotStatus, String> {
         let mut cfg = self.load_config();
-        if lock(&self.state).rotation_owner.is_some() && (cfg.load_failed || cfg.dry_run) {
-            return Err("自动换号不能在配置读取失败或影子模式下启动".into());
+        if lock(&self.state).rotation_owner.is_some() {
+            if cfg.load_failed || cfg.dry_run || !cfg.steam_rotation_enabled {
+                return Err("自动换号已关闭，或影子模式／配置错误阻止了启动".into());
+            }
+            // The queue is the sole owner of the order. Never also hand off to a different worker mode.
+            cfg.weekly.after_complete_module.clear();
         }
         if let Some(run) = run.as_ref() {
             if run.is_cancelled() {
@@ -2574,6 +2584,15 @@ impl BotHost {
         // 拨动时前端已直接调 `set_config` 落盘；这里对比旧值，翻转才有动作。
         // 旧配置读不到时按默认配置比对（不因此报错）。
         let old = old.unwrap_or_default();
+        if lock(&self.state).rotation_owner.is_some() && (
+            cfg.steam_rotation_accounts != old.steam_rotation_accounts
+            || cfg.steam_rotation_tasks != old.steam_rotation_tasks
+            || cfg.weekly != old.weekly || cfg.my_league != old.my_league
+            || cfg.ai_ladder != old.ai_ladder || cfg.stud_training != old.stud_training
+            || cfg.dry_run != old.dry_run
+        ) {
+            return Err("自动换号运行中，请先停止再修改任务参数或顺序".into());
+        }
         if old.hotkey != cfg.hotkey {
             input_hotkey_config(&cfg.hotkey)?;
         }
@@ -3884,10 +3903,7 @@ pub fn list_modules() -> Vec<ModuleDto> {
 #[tauri::command(rename_all = "snake_case")]
 pub async fn bot_start(app: AppHandle, scenario_id: String) -> Result<BotStatus, String> {
     run_blocking(app, move |host| {
-        #[cfg(windows)]
-        let status = host.start_with_rotation(&scenario_id)?;
-        #[cfg(not(windows))]
-        let status = host.start(&scenario_id)?;
+        let status = rotation::start_from_button(host, &scenario_id)?;
         if status.running {
             if let Err(e) = host.ensure_lan_server() {
                 // 未启用 LAN 时 `ensure_lan_server` 返回 Err 是正常情况，不记日志。

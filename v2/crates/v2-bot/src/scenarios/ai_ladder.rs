@@ -630,6 +630,11 @@ impl Scenario for AiLadderScenario {
         Self::stop_reason(self)
     }
 
+    fn goal_completed(&self) -> bool {
+        // This scenario sets stop_requested only for verified division, rating or match goals.
+        self.stop_requested
+    }
+
     fn check_match_stop(
         &mut self,
         matches_done: i32,

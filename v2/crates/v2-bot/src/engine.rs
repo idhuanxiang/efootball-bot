@@ -1481,7 +1481,8 @@ impl BotEngine {
         }
         if stop {
             self.stopped = true;
-            self.task_completed |= self.scenarios[i].stop_reason().as_deref()
+            self.task_completed |= self.scenarios[i].goal_completed()
+                || self.scenarios[i].stop_reason().as_deref()
                 == Some(crate::scenarios::weekly::WEEKLY_COMPLETED_STOP_REASON);
             out.stop_requested = true;
             self.stop_note = Some(

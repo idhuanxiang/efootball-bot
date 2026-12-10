@@ -37,6 +37,7 @@ export interface MatchRecord {
 }
 
 export interface BotStatus {
+  steam_rotation_active?: boolean;
   running: boolean;
   paused: boolean;
   pause_pending?: boolean | null;
@@ -512,6 +513,7 @@ export interface AppConfig {
   Weekly?: WeeklyConfig;
   SteamRotationEnabled?: boolean;
   SteamRotationAccounts?: string;
+  SteamRotationTasks?: string[];
   AiLadder?: AiLadderConfig;
   StudTraining?: StudTrainingConfig;
   Audio?: AudioConfig;
@@ -1127,3 +1129,25 @@ export function cancelFlowCollection() {
 export function flowCollectionStatus() {
   return callTimed<FlowCollectionStatus>("collection_status", 5000);
 }
+
+export interface SteamAccountCard {
+  id: string;
+  display_name: string;
+  remembered: boolean;
+  current: boolean;
+}
+export interface SteamQueueView {
+  phase: "" | "preparing" | "switching" | "running" | "complete" | "failed" | "stopped";
+  message: string;
+  account_id: string | null;
+  task_id: string | null;
+  completed_accounts: string[];
+  completed_tasks: string[];
+  total_accounts: number;
+  total_tasks: number;
+}
+export const steamQueueAccounts = () => call<SteamAccountCard[]>("steam_queue_accounts");
+export const steamQueueStatus = () => call<SteamQueueView>("steam_queue_status");
+export const steamQueueSave = (enabled?: boolean, accounts?: string[], tasks?: string[]) =>
+  call<SteamQueueView>("steam_queue_save", { enabled, accounts, tasks });
+export const steamQueueStop = () => call<SteamQueueView>("steam_queue_stop");

@@ -46,6 +46,7 @@ import {
   Toggle,
 } from "../components/ui";
 import { TextInputModal } from "../components/Modal";
+import QueueGoalDialog, { queueGoalIssue, type QueueGoalIssue } from "../components/QueueGoalDialog";
 import { describeRunStep, formatLastAction } from "../actionLabels";
 import { ModuleIcon } from "../components/ModuleIcon";
 import { PreMatch } from "../components/PreMatch";
@@ -888,6 +889,8 @@ export default function BotPage({
     [loadConfig],
   );
 
+  const [queueIssue, setQueueIssue] = useState<QueueGoalIssue | null>(null);
+
   const run = async (
     key: string,
     fn: () => Promise<BotStatus>,
@@ -900,7 +903,10 @@ export default function BotPage({
       updateStatus(s);
     } catch (err) {
       clearTransition();
-      setError(`${label}失败：${friendlyInvokeError(err)}`);
+      const reason = friendlyInvokeError(err);
+      const goal = key === "start" ? queueGoalIssue(reason) : null;
+      if (goal) setQueueIssue(goal);
+      else setError(`${label}失败：${reason}`);
     } finally {
       setBusy(null);
     }
@@ -1249,7 +1255,7 @@ export default function BotPage({
                       disabled={busy !== null || !selectedModule || status?.stop_pending}
                       onClick={requestStart}
                     >
-                      {status?.stop_pending ? "停止中…" : busy === "start" ? "启动中…" : "开始"}
+                      {status?.stop_pending ? "停止中…" : busy === "start" ? "启动中…" : config?.SteamRotationEnabled ? "开始挂机 · 自动换号" : "开始"}
                     </AccentButton>
                   ) : (
                     <AccentButton
@@ -1540,6 +1546,14 @@ export default function BotPage({
         </aside>
       </div>
 
+      {queueIssue && <QueueGoalDialog issue={queueIssue} onClose={() => setQueueIssue(null)}
+        onGo={(target) => {
+          setQueueIssue(null);
+          if (target === "intlstudbuy" || target === "intlstudtrain") {
+            setSelected("stud");
+            setStudTab(target === "intlstudbuy" ? "buy" : "train");
+          } else setSelected(target);
+        }} />}
       {showConfirm && selectedModule ? (
         <StartConfirmDialog
           firstTime={firstTime}

@@ -1,4 +1,4 @@
-use super::{select_saved, verified_login};
+use super::{parse_users, select_saved, steam_id64, verified_login};
 use std::{
     fs,
     io::{Read, Write},
@@ -249,19 +249,7 @@ pub fn switch_and_launch(
         .join("config/loginusers.vdf");
     select_saved(&read_users(&path)?, target)?;
     stage("正常退出 eFootball；不强制结束进程");
-    if !pids(crate::restart::GAME_EXE)?.is_empty() {
-        let hwnd =
-            crate::tools::find_game_window().ok_or("游戏仍在运行，但找不到可正常关闭的窗口")?;
-        check_cancel(stop)?;
-        unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }
-            .map_err(|e| format!("无法正常关闭游戏窗口：{e}"))?;
-        wait(
-            stop,
-            45,
-            "游戏未退出；请检查游戏退出确认",
-            || Ok(pids(crate::restart::GAME_EXE)?.is_empty()),
-        )?;
-    }
+    close_game(stop)?;
     if active_user()? != Some(from) {
         return Err("Steam 账号在退游戏时已变化，未自动切换".into());
     }
@@ -315,10 +303,79 @@ pub fn switch_and_launch(
         "未能确认目标账号登录；检查 Steam 登录或 Steam Guard，未启动游戏",
         || verified_login(active_user()?, target),
     )?;
+    stage("已核对 Steam 账号，正在启动 eFootball");
+    launch_game(target, stop, &exe)
+}
+
+fn close_game(stop: &AtomicBool) -> Result<(), String> {
+    if !pids(crate::restart::GAME_EXE)?.is_empty() {
+        let hwnd =
+            crate::tools::find_game_window().ok_or("游戏仍在运行，但找不到可正常关闭的窗口")?;
+        check_cancel(stop)?;
+        unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }
+            .map_err(|e| format!("无法正常关闭游戏窗口：{e}"))?;
+        wait(
+            stop,
+            45,
+            "游戏未退出；请检查游戏退出确认",
+            || Ok(pids(crate::restart::GAME_EXE)?.is_empty()),
+        )?;
+    }
+    Ok(())
+}
+
+pub fn list_saved() -> Result<Vec<(String, String, bool, bool)>, String> {
+    let exe = steam_exe()?;
+    let path = exe
+        .parent()
+        .ok_or("Steam 安装路径不可用")?
+        .join("config/loginusers.vdf");
+    let text = read_users(&path)?;
+    let current = active_user()?;
+    Ok(parse_users(&text)?
+        .into_iter()
+        .map(|user| {
+            let id = steam_id64(user.id);
+            let display: String = user
+                .persona
+                .unwrap_or_default()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(60)
+                .collect();
+            let display = if display.trim().is_empty() {
+                format!("Steam 账号 · {}", &id[id.len() - 4..])
+            } else {
+                display
+            };
+            (
+                id,
+                display,
+                user.usable_login().is_some(),
+                current == Some(user.id),
+            )
+        })
+        .collect())
+}
+
+pub fn prepare_game(target: u32, restart: bool, stop: &AtomicBool) -> Result<(), String> {
+    check_cancel(stop)?;
+    if active_user()? != Some(target) {
+        return Err("Steam 账号已变化，未启动任务".into());
+    }
+    if !restart && crate::tools::find_game_window().is_some() {
+        return Ok(());
+    }
+    if restart {
+        close_game(stop)?;
+    }
+    launch_game(target, stop, &steam_exe()?)
+}
+
+fn launch_game(target: u32, stop: &AtomicBool, exe: &Path) -> Result<(), String> {
     if !pids(crate::restart::GAME_EXE)?.is_empty() || active_user()? != Some(target) {
         return Err("开游戏前账号或进程发生变化，已停止换号".into());
     }
-    stage("已核对 Steam 账号，正在启动 eFootball");
     check_cancel(stop)?;
     Command::new(&exe)
         .args(["-applaunch", crate::tools::STEAM_APP_ID])

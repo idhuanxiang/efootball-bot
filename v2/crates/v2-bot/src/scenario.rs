@@ -79,6 +79,9 @@ pub trait Scenario: Send {
         None
     }
 
+    /// True only after a scenario positively verifies its goal.
+    fn goal_completed(&self) -> bool { false }
+
     /// 场景子流程攒下的日志行（消费一次）。引擎每轮 `run_step` 后调
     /// `BotEngine::poll_side_channels` 读走，宿主记环；默认无日志。
     fn take_pending_logs(&mut self) -> Vec<String> {

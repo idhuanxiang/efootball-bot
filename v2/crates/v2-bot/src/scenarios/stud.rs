@@ -1505,6 +1505,16 @@ impl Scenario for StudScenario {
         Self::stop_reason(self)
     }
 
+    fn goal_completed(&self) -> bool {
+        self.aborted.is_none() && match self.phase {
+            Phase::BuyDone => self.gk_left <= 0 && self.outfield_left <= 0,
+            // The unknown-count consecutive-skip fallback is not confirmation.
+            Phase::TrainStopped => self.train_remaining <= 0
+                || (self.list_count_exact && self.player_index >= self.list_player_count),
+            _ => false,
+        }
+    }
+
     fn suppress_popup_brain(&self, obs: &Observation) -> bool {
         matches!(
             classify_stud(obs),

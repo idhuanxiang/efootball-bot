@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import type { MouseEvent as ReactMouseEvent } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -54,11 +54,14 @@ import type {
  * B7 独立日志/预览窗口分流。
  */
 
-type PageId = "home" | "bot" | "tools" | "about";
+const SteamQueuePage = lazy(() => import("./pages/SteamQueuePage"));
+
+type PageId = "home" | "bot" | "steam-queue" | "tools" | "about";
 
 const TOP_TABS: { id: PageId; name: string }[] = [
   { id: "home", name: "首页" },
   { id: "bot", name: "挂机" },
+  { id: "steam-queue", name: "自动换号" },
   { id: "tools", name: "工具" },
   { id: "about", name: "关于" },
 ];
@@ -578,6 +581,13 @@ function Shell() {
                     initialModule={botModule}
                     onSelectedChange={setBotModule}
                   />
+                </ErrorBoundary>
+              )}
+              {page === "steam-queue" && (
+                <ErrorBoundary resetKey={page} onGoHome={() => setPage("home")}>
+                  <Suspense fallback={<div className="p-5 text-sm">正在打开自动换号…</div>}>
+                    <SteamQueuePage onGoBot={goBot} />
+                  </Suspense>
                 </ErrorBoundary>
               )}
               {page === "tools" && (

@@ -1,4 +1,5 @@
 import { Dropdown } from "../components/Dropdown";
+import QueueGoalDialog, { queueGoalIssue, type QueueGoalIssue } from "../components/QueueGoalDialog";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -174,6 +175,8 @@ export default function HomePage({
   const [modules, setModules] = useState<BotModule[]>([]);
   const [switchModule, setSwitchModule] = useState("");
   const [actionMsg, setActionMsg] = useState<string | null>(null);
+  const [rotationEnabled, setRotationEnabled] = useState(false);
+  const [queueIssue, setQueueIssue] = useState<QueueGoalIssue | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
   const [applying, setApplying] = useState(false);
   const [applyProgress, setApplyProgress] = useState<UpdateProgress | null>(
@@ -300,6 +303,12 @@ export default function HomePage({
     stats?.last_mode ??
     "";
 
+  useEffect(() => {
+    let alive = true;
+    void getConfig().then((cfg) => { if (alive) setRotationEnabled(cfg.SteamRotationEnabled ?? false); }).catch(() => undefined);
+    return () => { alive = false; };
+  }, []);
+
   const onContinue = async () => {
     if (actionBusy) return;
     setActionBusy(true);
@@ -311,10 +320,13 @@ export default function HomePage({
       markTransition("starting");
       const s = await botStart(target);
       updateStatus(s);
-      setActionMsg(`已继续「${targetName}」`);
+      setActionMsg(s.steam_rotation_active ? "已启动自动换号队列" : `已继续「${targetName}」`);
     } catch (err) {
       clearTransition();
-      setActionMsg(friendlyInvokeError(err));
+      const reason = friendlyInvokeError(err);
+      const goal = queueGoalIssue(reason);
+      if (goal) setQueueIssue(goal);
+      else setActionMsg(reason);
     } finally {
       setActionBusy(false);
     }
@@ -544,6 +556,9 @@ export default function HomePage({
         </p>
       ) : null}
 
+      {queueIssue && <QueueGoalDialog issue={queueIssue} onClose={() => setQueueIssue(null)}
+        onGo={(target) => { setQueueIssue(null); onGoBot(target); }} />}
+
       {/* 2×2 统一网格：4 张卡直接做 grid 子项，同行等高、底边对齐
           （原版 MainWindow.xaml 同款：行高共享，左右上下严丝合缝齐平；
           最近事件卡 max-height 与模块卡绑定，超出的事件行内滚动）。 */}
@@ -563,6 +578,7 @@ export default function HomePage({
               >
                 {actionBusy
                   ? "执行中…"
+                  : rotationEnabled ? "▶ 开始挂机 · 自动换号"
                   : stats?.last_mode
                     ? `▶ 开始：${lastModeName}`
                     : "▶ 开始：我的联赛"}

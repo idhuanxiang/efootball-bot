@@ -1282,6 +1282,7 @@ pub struct AppConfig {
     /// Only Steam IDs, never login secrets. Applied by the next start.
     pub steam_rotation_enabled: bool,
     pub steam_rotation_accounts: String,
+    pub steam_rotation_tasks: Vec<String>,
     /// 完成/异常通知与局域网监控。
     #[serde(default, deserialize_with = "null_as_default")]
     pub notify: NotifyConfig,
@@ -1347,6 +1348,7 @@ impl Default for AppConfig {
             dry_run: false,
             steam_rotation_enabled: false,
             steam_rotation_accounts: String::new(),
+            steam_rotation_tasks: Vec::new(),
             notify: NotifyConfig::default(),
             monitor: MonitorConfig::default(),
             audio: AudioConfig::default(),
