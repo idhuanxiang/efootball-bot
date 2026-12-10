@@ -49,6 +49,7 @@ import { TextInputModal } from "../components/Modal";
 import QueueGoalDialog, { queueGoalIssue, type QueueGoalIssue } from "../components/QueueGoalDialog";
 import { describeRunStep, formatLastAction } from "../actionLabels";
 import { ModuleIcon } from "../components/ModuleIcon";
+import TaskQueuePanel from "./TaskQueuePanel";
 import { PreMatch } from "../components/PreMatch";
 import { PreviewPanel } from "../components/PreviewPanel";
 import { SideList } from "../components/SideList";
@@ -116,7 +117,7 @@ function formatElapsedMs(ms: number): string {
 const START_CONFIRMED_KEY = "efootball-bot.start-confirmed";
 const RAIL_WIDTH_KEY = "efootball-bot.rail-width";
 
-type LeftId = "prematch" | "intl" | "intlweekly" | "intlladder" | "stud";
+type LeftId = "prematch" | "intl" | "intlweekly" | "intlladder" | "stud" | "task-queue";
 
 const LEFT_ITEMS: { id: LeftId; name: string; icon: string }[] = [
   { id: "prematch", name: "赛前快捷设置", icon: "sliders" },
@@ -124,6 +125,7 @@ const LEFT_ITEMS: { id: LeftId; name: string; icon: string }[] = [
   { id: "intlweekly", name: "周活动", icon: "calendar" },
   { id: "intlladder", name: "AI 天梯联赛", icon: "trend" },
   { id: "stud", name: "种马培训", icon: "user" },
+  { id: "task-queue", name: "自动切换", icon: "sliders" },
 ];
 
 const MODULE_META: Record<
@@ -136,7 +138,7 @@ const MODULE_META: Record<
   },
   intlweekly: {
     title: "周活动挂机",
-    desc: "自动刷完各类周活动，拿满主要奖励后无缝切换到下一活动或接力其他模块",
+    desc: "自动刷完各类周活动，拿满主要奖励后继续下一项活动",
   },
   intlladder: {
     title: "AI天梯联赛挂机",
@@ -599,16 +601,15 @@ const BotRailLog = memo(function BotRailLog({ tall }: { tall?: boolean }) {
 });
 
 const ModuleSettings = memo(function ModuleSettings({
-  selected, draft, patch, modules, studTab,
+  selected, draft, patch, studTab,
 }: {
   selected: LeftId;
   draft: AppConfig;
   patch: (update: (draft: AppConfig) => void) => void;
-  modules: BotModule[];
   studTab: "buy" | "train";
 }) {
   if (selected === "intl") return <MyLeagueRunSettings draft={draft} patch={patch} />;
-  if (selected === "intlweekly") return <WeeklyRunSettings draft={draft} patch={patch} modules={modules} />;
+  if (selected === "intlweekly") return <WeeklyRunSettings draft={draft} patch={patch} />;
   if (selected === "intlladder") return <LadderRunSettings draft={draft} patch={patch} />;
   if (selected === "stud") {
     return studTab === "buy"
@@ -765,7 +766,7 @@ export default function BotPage({
   // 首页快捷卡 / 上次模块切换跳过来时选中对应模块；"prematch" 为赛前设置。
   useEffect(() => {
     if (!initialModule) return;
-    if (initialModule === "prematch") pickModule("prematch");
+    if (initialModule === "prematch" || initialModule === "task-queue") pickModule(initialModule);
     else if (initialModule === "intlstudbuy") {
       setStudTab("buy");
       pickModule("stud");
@@ -803,7 +804,7 @@ export default function BotPage({
     prevRunningRef.current = status.running;
     const pickedRecently = Date.now() - lastUserPickRef.current < 5000;
     if (
-      status.active_scenario &&
+      selected !== "task-queue" && status.active_scenario &&
       !pickedRecently &&
       (scenarioChanged || runningChanged)
     ) {
@@ -821,7 +822,7 @@ export default function BotPage({
         setSelected(status.active_scenario);
       }
     }
-  }, [status]);
+  }, [selected, status]);
 
   const loadConfig = useCallback(async () => {
     try {
@@ -914,7 +915,7 @@ export default function BotPage({
 
   /** 左栏选中项对应的实际启动场景 id（种马按页签分购买/培训两个入口）。 */
   const effectiveModuleId =
-    selected === "prematch"
+    selected === "prematch" || selected === "task-queue"
       ? null
       : selected === "stud"
         ? studTab === "buy"
@@ -1201,7 +1202,7 @@ export default function BotPage({
   return (
     <>
     <div className="bot-layout">
-        {/* 左栏：游戏模块（196px 全高停靠，只列本页 5 项；选中为淡底+左竖条） */}
+        {/* 左栏：赛前设置、四个模块，最后是任务编排 */}
         <SideList
           title="游戏模块"
           responsive
@@ -1219,7 +1220,7 @@ export default function BotPage({
               id: item.id,
               name: item.name,
               icon: <ModuleIcon icon={item.icon} />,
-              badge: itemRunning ? "运行中" : undefined,
+              badge: itemRunning || (item.id === "task-queue" && status?.steam_rotation_active) ? "运行中" : undefined,
             };
           })}
         />
@@ -1235,6 +1236,8 @@ export default function BotPage({
                 <PreMatch />
               </div>
             </Card>
+          ) : selected === "task-queue" ? (
+            <TaskQueuePanel settings={config} running={Boolean(status?.steam_rotation_active)} />
           ) : meta && selectedModule ? (
             <>
               <Card>
@@ -1404,7 +1407,6 @@ export default function BotPage({
                       selected={selected}
                       draft={config}
                       patch={patch}
-                      modules={modules}
                       studTab={studTab}
                     />
                   </div>

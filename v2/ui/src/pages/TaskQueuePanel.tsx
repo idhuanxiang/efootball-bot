@@ -1,0 +1,140 @@
+import { useEffect, useRef, useState } from "react";
+import { friendlyInvokeError, getConfig, steamQueueSave, steamQueueStatus, type AppConfig, type SteamQueueView } from "../api";
+import { AccentButton, Card, Muted, SectionTitle } from "../components/ui";
+import { CORE_TASKS, coreKey, moveCard, taskSummary, type CoreTask, type QueueTask, type StudTask } from "../steamQueuePlan";
+
+const initialOrder = CORE_TASKS.map(({ key }) => key);
+const panelBorder = "1px solid var(--border)";
+
+export default function TaskQueuePanel({ settings, running }: { settings: AppConfig | null; running: boolean }) {
+  const [cfg, setCfg] = useState<AppConfig>();
+  const [order, setOrder] = useState<CoreTask[]>(initialOrder);
+  const [selected, setSelected] = useState<CoreTask[]>([]);
+  const [stud, setStud] = useState<StudTask>("intlstudtrain");
+  const [view, setView] = useState<SteamQueueView>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const dragged = useRef<CoreTask | null>(null);
+  const savedPlan = useRef("");
+  const writing = useRef<Promise<unknown>>(Promise.resolve());
+  const [dragOver, setDragOver] = useState<CoreTask | null>(null);
+  const active = ["preparing", "switching", "running"].includes(view?.phase ?? "");
+  const locked = active || busy || !cfg;
+  const orderedTasks = order.filter((key) => selected.includes(key));
+  const queueTasks: QueueTask[] = orderedTasks.map((key) => key === "stud" ? stud : key);
+
+  useEffect(() => {
+    let gone = false;
+    void getConfig().then((data) => {
+      if (gone) return;
+      const tasks = data.SteamRotationTasks ?? [];
+      const selections = Array.from(new Set(tasks.map(coreKey).filter((k): k is CoreTask => !!k)));
+      savedPlan.current = JSON.stringify(tasks);
+      setCfg(data);
+      setSelected(selections);
+      setOrder([...selections, ...initialOrder.filter((key) => !selections.includes(key))]);
+      setStud(tasks.includes("intlstudbuy") ? "intlstudbuy" : "intlstudtrain");
+    }).catch((e) => { if (!gone) setError(friendlyInvokeError(e)); });
+    return () => { gone = true; };
+  }, []);
+
+  useEffect(() => {
+    let gone = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const poll = async () => {
+      try {
+        const data = await steamQueueStatus();
+        if (!gone) setView(data);
+      } catch { /* keep the last confirmed progress */ }
+      finally { if (!gone && running) timer = setTimeout(poll, document.hidden ? 2000 : 650); }
+    };
+    void poll();
+    return () => { gone = true; clearTimeout(timer); };
+  }, [running]);
+
+  const planKey = JSON.stringify(queueTasks);
+  useEffect(() => {
+    if (!cfg || active || savedPlan.current === planKey) return;
+    const tasks = JSON.parse(planKey) as QueueTask[];
+    savedPlan.current = planKey;
+    const pending = writing.current.catch(() => undefined).then(() => steamQueueSave(undefined, undefined, tasks));
+    writing.current = pending;
+    void pending.catch((e) => {
+      if (savedPlan.current === planKey) savedPlan.current = "";
+      setError(friendlyInvokeError(e));
+    });
+  }, [cfg, active, planKey]);
+
+  const save = async () => {
+    setBusy(true); setError(""); setNotice("");
+    try {
+      await writing.current.catch(() => undefined);
+      setView(await steamQueueSave(undefined, undefined, queueTasks));
+      savedPlan.current = planKey;
+      setNotice("任务顺序已保存");
+    } catch (e) { setError(friendlyInvokeError(e)); }
+    finally { setBusy(false); }
+  };
+
+  const toggleTask = (key: CoreTask, checked: boolean) => {
+    setNotice("");
+    setSelected((list) => checked ? list.includes(key) ? list : [...list, key] : list.filter((x) => x !== key));
+  };
+  const goals = settings ?? cfg;
+  return (
+        <Card>
+          <SectionTitle>自动切换任务</SectionTitle>
+          <Muted>勾选才执行。拖动卡片或用上下箭头排序；具体参数沿用左栏各功能页。种马会按现有设定购买球员或使用技巧训练道具。</Muted>
+          <div className="mt-3 flex flex-col gap-2">
+            {order.map((key, idx) => {
+              const meta = CORE_TASKS.find((task) => task.key === key)!;
+              const position = orderedTasks.indexOf(key);
+              const id = key === "stud" ? stud : key;
+              const complete = active && view?.completed_tasks.includes(id);
+              const current = active && view?.task_id === id && !complete;
+              return (
+                <div key={key} className="flex flex-wrap items-center gap-2 rounded-xl px-3 py-2.5"
+                  data-testid={`steam-task-${key}`} draggable={!locked}
+                  style={{ cursor: locked ? undefined : "grab", background: "var(--side-left)",
+                    border: dragOver === key || current ? "1px solid var(--accent)" : panelBorder }}
+                  onDragStart={(e) => { dragged.current = key; e.dataTransfer.setData("text/plain", key); e.dataTransfer.effectAllowed = "move"; }}
+                  onDragOver={(e) => { if (!locked && dragged.current) { e.preventDefault(); setDragOver(key); } }}
+                  onDrop={(e) => { e.preventDefault(); const source = dragged.current;
+                    if (source && !locked) setOrder((list) => moveCard(list, source, key));
+                    dragged.current = null; setDragOver(null); }}
+                  onDragEnd={() => { dragged.current = null; setDragOver(null); }}>
+                  <label className="flex min-w-40 flex-1 items-center gap-2">
+                    <input className="size-4 accent-[var(--accent)]" type="checkbox" disabled={locked}
+                      checked={position >= 0} onChange={(e) => toggleTask(key, e.target.checked)} />
+                    <span aria-hidden style={{ color: "var(--accent)" }}>{position >= 0 ? String(position + 1).padStart(2, "0") : meta.icon}</span>
+                    <span className="min-w-0"><span className="block font-medium">{meta.title}</span>
+                      <span className="block truncate text-xs" style={{ color: "var(--text-secondary)" }}>
+                        {complete ? "已完成" : current ? "正在处理" : goals ? taskSummary(goals, key, stud) || "需到功能页设定目标" : "读取设定中"}
+                      </span>
+                    </span>
+                  </label>
+                  {key === "stud" && <select aria-label="种马任务方式" disabled={locked} value={stud}
+                    onChange={(e) => setStud(e.currentTarget.value as StudTask)} draggable={false}
+                    className="rounded-md p-1.5 text-xs" style={{ border: panelBorder, background: "var(--surface-elevated)", color: "var(--text-primary)" }}>
+                    <option value="intlstudtrain">培训</option><option value="intlstudbuy">购买</option>
+                  </select>}
+                  <div className="flex gap-1">
+                    <button type="button" draggable={false} className="px-1 text-sm disabled:opacity-30" aria-label={`上移${meta.title}`}
+                      disabled={locked || idx === 0} onClick={() => setOrder((list) => moveCard(list, key, list[idx - 1]))}>↑</button>
+                    <button type="button" draggable={false} className="px-1 text-sm disabled:opacity-30" aria-label={`下移${meta.title}`}
+                      disabled={locked || idx + 1 === order.length} onClick={() => setOrder((list) => moveCard(list, key, list[idx + 1]))}>↓</button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <AccentButton disabled={locked} onClick={() => void save()}>保存任务顺序</AccentButton>
+            {active && <Muted>自动换号正在执行，停止后可修改顺序。</Muted>}
+            {error && <p role="alert" className="text-sm" style={{ color: "var(--danger)" }}>{error}</p>}
+            {notice && <Muted>{notice}</Muted>}
+          </div>
+        </Card>
+  );
+}

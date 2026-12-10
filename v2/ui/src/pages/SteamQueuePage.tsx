@@ -4,10 +4,9 @@ import {
   steamQueueStatus, steamQueueStop, type AppConfig, type SteamAccountCard, type SteamQueueView,
 } from "../api";
 import { AccentButton, Card, GhostButton, Muted, PageContainer, SectionTitle, Toggle } from "../components/ui";
-import { CORE_TASKS, coreKey, moveCard, taskSummary, type CoreTask, type QueueTask, type StudTask } from "../steamQueuePlan";
+import { CORE_TASKS, coreKey } from "../steamQueuePlan";
 
 const ACTIVE = new Set(["preparing", "switching", "running"]);
-const initialOrder = CORE_TASKS.map(({ key }) => key);
 const panelBorder = "1px solid var(--border)";
 
 export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => void }) {
@@ -15,39 +14,28 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
   const [enabled, setEnabled] = useState(false);
   const [accounts, setAccounts] = useState<SteamAccountCard[]>([]);
   const [accountIds, setAccountIds] = useState<string[]>([]);
-  const [order, setOrder] = useState<CoreTask[]>(initialOrder);
-  const [selected, setSelected] = useState<CoreTask[]>([]);
-  const [stud, setStud] = useState<StudTask>("intlstudtrain");
   const [view, setView] = useState<SteamQueueView>();
   const [busy, setBusy] = useState(false);
   const [accountLoading, setAccountLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const dragged = useRef<CoreTask | null>(null);
   const savedPlan = useRef("");
   const writing = useRef<Promise<unknown>>(Promise.resolve());
-  const [dragOver, setDragOver] = useState<CoreTask | null>(null);
   const active = ACTIVE.has(view?.phase ?? "");
   const locked = active || busy || !cfg;
-  const orderedTasks = order.filter((key) => selected.includes(key));
-  const queueTasks: QueueTask[] = orderedTasks.map((key) => key === "stud" ? stud : key);
+  const taskNames = (cfg?.SteamRotationTasks ?? []).map((id) => CORE_TASKS.find((t) => t.key === coreKey(id))?.title).filter(Boolean);
 
   useEffect(() => {
     let gone = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     void getConfig().then((data) => {
       if (gone) return;
-      const tasks = data.SteamRotationTasks ?? [];
-      const selections = Array.from(new Set(tasks.map(coreKey).filter((key): key is CoreTask => !!key)));
       setCfg(data);
       setEnabled(data.SteamRotationEnabled ?? false);
       const savedIds = (data.SteamRotationAccounts ?? "").split(/[\s,，]+/).filter(Boolean);
-      savedPlan.current = JSON.stringify([savedIds, tasks]);
+      savedPlan.current = JSON.stringify(savedIds);
       setAccountIds(savedIds);
-      setOrder([...selections, ...initialOrder.filter((key) => !selections.includes(key))]);
-      setSelected(selections);
-      setStud(tasks.includes("intlstudbuy") ? "intlstudbuy" : "intlstudtrain");
     }).catch((e) => { if (!gone) setError(friendlyInvokeError(e)); });
     void steamQueueAccounts().then((data) => {
       if (!gone) setAccounts(data);
@@ -71,12 +59,12 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
     return () => { gone = true; };
   }, [view?.phase, view?.account_id]);
 
-  const planKey = JSON.stringify([accountIds, queueTasks]);
+  const planKey = JSON.stringify(accountIds);
   useEffect(() => {
     if (!cfg || active || savedPlan.current === planKey) return;
-    const [ids, tasks] = JSON.parse(planKey) as [string[], QueueTask[]];
+    const ids = JSON.parse(planKey) as string[];
     savedPlan.current = planKey;
-    const pending = writing.current.catch(() => undefined).then(() => steamQueueSave(undefined, ids, tasks));
+    const pending = writing.current.catch(() => undefined).then(() => steamQueueSave(undefined, ids));
     writing.current = pending;
     void pending.catch((e) => {
       if (savedPlan.current === planKey) savedPlan.current = "";
@@ -95,8 +83,7 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
     setBusy(true); setError(""); setNotice("");
     try {
       await writing.current.catch(() => undefined);
-      const result = await steamQueueSave(value, value && !active ? accountIds : undefined,
-        value && !active ? queueTasks : undefined);
+      const result = await steamQueueSave(value, value && !active ? accountIds : undefined);
       setEnabled(value); setView(result);
     } catch (e) { setError(friendlyInvokeError(e)); }
     finally { setBusy(false); }
@@ -106,10 +93,10 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
     setBusy(true); setError(""); setNotice("");
     try {
       await writing.current.catch(() => undefined);
-      setView(await steamQueueSave(undefined, accountIds, queueTasks));
+      setView(await steamQueueSave(undefined, accountIds));
       savedPlan.current = planKey;
-      if (goToBot) onGoBot();
-      else setNotice("账号和任务顺序已保存");
+      if (goToBot) onGoBot("task-queue");
+      else setNotice("已保存账号顺序");
     } catch (e) { setError(friendlyInvokeError(e)); }
     finally { setBusy(false); }
   };
@@ -123,9 +110,6 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
 
   const toggleAccount = (id: string, checked: boolean) =>
     setAccountIds((list) => checked ? list.includes(id) ? list : [...list, id] : list.filter((x) => x !== id));
-  const toggleTask = (key: CoreTask, checked: boolean) =>
-    setSelected((list) => checked ? list.includes(key) ? list : [...list, key] : list.filter((x) => x !== key));
-
   return (
     <div className="h-full overflow-x-hidden overflow-y-auto px-4 py-4 sm:px-5" data-testid="steam-queue-page">
       <PageContainer>
@@ -138,13 +122,14 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
             <Toggle label="启用自动换号" checked={enabled} onChange={(value) => void switchEnabled(value)} disabled={busy || !cfg} />
           </div>
           <div className="mt-4 flex flex-wrap items-center gap-2">
-            {!active && <AccentButton disabled={locked || accountLoading} onClick={() => void save(true)}>保存并去挂机</AccentButton>}
+            {!active && <AccentButton disabled={locked || accountLoading} onClick={() => void save(true)}>设置任务顺序</AccentButton>}
             {active && <GhostButton disabled={busy} onClick={() => void stop()}>停止队列</GhostButton>}
-            <GhostButton disabled={locked} onClick={() => void save()}>保存顺序</GhostButton>
+            <GhostButton disabled={locked} onClick={() => void save()}>保存账号</GhostButton>
             <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
-              {view?.total_accounts ? `已完成 ${view.completed_accounts.length}/${view.total_accounts} 个账号` : `已选 ${accountIds.length} 个账号 · ${orderedTasks.length} 项任务`}
+              {view?.total_accounts ? `已完成 ${view.completed_accounts.length}/${view.total_accounts} 个账号` : `已选 ${accountIds.length} 个账号 · ${taskNames.length} 项任务`}
             </span>
           </div>
+          <Muted>{taskNames.length ? taskNames.join(" → ") : "还没有选择任务。到「挂机 → 自动切换」设置。"} </Muted>
           {view?.message && <p className="mt-2 text-sm" role="status" style={{ color: view.phase === "failed" ? "var(--danger)" : "var(--text-secondary)" }}>{view.message}</p>}
           {error && <p className="mt-2 text-sm" role="alert" style={{ color: "var(--danger)" }}>{error}</p>}
           {notice && <Muted>{notice}</Muted>}
@@ -183,53 +168,6 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
             <GhostButton disabled={locked} onClick={() => setAccountIds((ids) => ids.filter((id) => accounts.some((a) => a.id === id)))}>移除不在本机的已选账号</GhostButton>}
         </Card>
 
-        <Card>
-          <SectionTitle>任务顺序</SectionTitle>
-          <Muted>勾选才执行。拖动卡片或用上下箭头排序；具体参数沿用「挂机」页。种马会按现有设定购买球员或使用技巧训练道具。</Muted>
-          <div className="mt-3 flex flex-col gap-2">
-            {order.map((key, idx) => {
-              const meta = CORE_TASKS.find((task) => task.key === key)!;
-              const position = orderedTasks.indexOf(key);
-              const id = key === "stud" ? stud : key;
-              const complete = active && view?.completed_tasks.includes(id);
-              const current = active && view?.task_id === id && !complete;
-              return (
-                <div key={key} className="flex flex-wrap items-center gap-2 rounded-xl px-3 py-2.5"
-                  data-testid={`steam-task-${key}`} draggable={!locked}
-                  style={{ cursor: locked ? undefined : "grab", background: "var(--side-left)",
-                    border: dragOver === key || current ? "1px solid var(--accent)" : panelBorder }}
-                  onDragStart={(e) => { dragged.current = key; e.dataTransfer.setData("text/plain", key); e.dataTransfer.effectAllowed = "move"; }}
-                  onDragOver={(e) => { if (!locked && dragged.current) { e.preventDefault(); setDragOver(key); } }}
-                  onDrop={(e) => { e.preventDefault(); const source = dragged.current;
-                    if (source && !locked) setOrder((list) => moveCard(list, source, key));
-                    dragged.current = null; setDragOver(null); }}
-                  onDragEnd={() => { dragged.current = null; setDragOver(null); }}>
-                  <label className="flex min-w-40 flex-1 items-center gap-2">
-                    <input className="size-4 accent-[var(--accent)]" type="checkbox" disabled={locked}
-                      checked={position >= 0} onChange={(e) => toggleTask(key, e.target.checked)} />
-                    <span aria-hidden style={{ color: "var(--accent)" }}>{position >= 0 ? String(position + 1).padStart(2, "0") : meta.icon}</span>
-                    <span className="min-w-0"><span className="block font-medium">{meta.title}</span>
-                      <span className="block truncate text-xs" style={{ color: "var(--text-secondary)" }}>
-                        {complete ? "已完成" : current ? "正在处理" : cfg ? taskSummary(cfg, key, stud) || "需到功能页设定目标" : "读取设定中"}
-                      </span>
-                    </span>
-                  </label>
-                  {key === "stud" && <select aria-label="种马任务方式" disabled={locked} value={stud}
-                    onChange={(e) => setStud(e.currentTarget.value as StudTask)} draggable={false}
-                    className="rounded-md p-1.5 text-xs" style={{ border: panelBorder, background: "var(--surface-elevated)", color: "var(--text-primary)" }}>
-                    <option value="intlstudtrain">培训</option><option value="intlstudbuy">购买</option>
-                  </select>}
-                  <div className="flex gap-1">
-                    <button type="button" draggable={false} className="px-1 text-sm disabled:opacity-30" aria-label={`上移${meta.title}`}
-                      disabled={locked || idx === 0} onClick={() => setOrder((list) => moveCard(list, key, list[idx - 1]))}>↑</button>
-                    <button type="button" draggable={false} className="px-1 text-sm disabled:opacity-30" aria-label={`下移${meta.title}`}
-                      disabled={locked || idx + 1 === order.length} onClick={() => setOrder((list) => moveCard(list, key, list[idx + 1]))}>↓</button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </Card>
       </PageContainer>
     </div>
   );

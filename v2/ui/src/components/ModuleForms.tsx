@@ -2,7 +2,7 @@ import { Dropdown } from "./Dropdown";
 import type { ReactNode } from "react";
 import { useEffect, useState } from "react";
 import { friendlyInvokeError, testSwap } from "../api";
-import type { AppConfig, BotModule } from "../api";
+import type { AppConfig } from "../api";
 import { GhostButton, NumberField, SettingRow, Toggle } from "./ui";
 import { Modal } from "./Modal";
 
@@ -420,19 +420,11 @@ export function MyLeagueSwapSection({
 export function WeeklyRunSettings({
   draft,
   patch,
-  modules,
 }: {
   draft: AppConfig;
   patch: Patch;
-  modules: BotModule[];
 }) {
   const w = draft.Weekly ?? {};
-  const handoffOptions = [
-    { value: "", label: "不跳转（停止）" },
-    ...modules
-      .filter((m) => m.handoff_eligible)
-      .map((m) => ({ value: m.id, label: m.display_name })),
-  ];
   return (
     <div>
       <SettingRow title="赛事等级" desc="与游戏内活动设置下拉一致的 7 档。">
@@ -458,20 +450,6 @@ export function WeeklyRunSettings({
           }
         />
       </SettingRow>
-      <AdvancedSettings>
-        <SettingRow title="全部完成后" desc="周活动刷完后自动接力到另一模块；不选则停止。">
-          <StringSelect
-            value={w.AfterCompleteModule ?? ""}
-            ariaLabel="全部完成后接力"
-            options={handoffOptions}
-            onChange={(v) =>
-              patch((c) => {
-                c.Weekly = { ...(c.Weekly ?? {}), AfterCompleteModule: v };
-              })
-            }
-          />
-        </SettingRow>
-      </AdvancedSettings>
     </div>
   );
 }

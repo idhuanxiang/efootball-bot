@@ -745,9 +745,8 @@ fn apply_pending_controls(engine: &mut BotEngine, state: &Arc<Mutex<HostState>>)
         }
     }
     if let Some(mut cfg) = cfg {
-        if lock(state).rotation_owner.is_some() {
-            cfg.weekly.after_complete_module.clear();
-        }
+        // Legacy weekly-only handoff is no longer a user setting.
+        cfg.weekly.after_complete_module.clear();
         let HotApplyReport { mut applied, mut needs_restart } = engine.apply_hot_config(&cfg);
         let error = if needs_restart.iter().any(|field| field == "hotkey") {
             needs_restart.retain(|field| field != "hotkey");
@@ -2050,9 +2049,9 @@ impl BotHost {
             if cfg.load_failed || cfg.dry_run || !cfg.steam_rotation_enabled {
                 return Err("自动换号已关闭，或影子模式／配置错误阻止了启动".into());
             }
-            // The queue is the sole owner of the order. Never also hand off to a different worker mode.
-            cfg.weekly.after_complete_module.clear();
         }
+        // Ignore already saved legacy handoff without deleting it from older configs.
+        cfg.weekly.after_complete_module.clear();
         if let Some(run) = run.as_ref() {
             if run.is_cancelled() {
                 return Err("采集已取消。".into());
