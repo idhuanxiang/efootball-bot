@@ -20,6 +20,8 @@ mod notifier;
 mod overlay;
 mod parker;
 mod restart;
+#[cfg(any(windows, test))]
+mod steam_rotation;
 mod sampling;
 mod single_instance;
 mod tools;

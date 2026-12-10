@@ -1279,6 +1279,9 @@ pub struct AppConfig {
     pub schedule: ScheduleConfig,
     /// 影子模式（dry-run）：感知/判定照常跑，手柄输出被吞掉并记日志。
     pub dry_run: bool,
+    /// Only Steam IDs, never login secrets. Applied by the next start.
+    pub steam_rotation_enabled: bool,
+    pub steam_rotation_accounts: String,
     /// 完成/异常通知与局域网监控。
     #[serde(default, deserialize_with = "null_as_default")]
     pub notify: NotifyConfig,
@@ -1342,6 +1345,8 @@ impl Default for AppConfig {
             virtual_display_park: VirtualDisplayParkConfig::default(),
             schedule: ScheduleConfig::default(),
             dry_run: false,
+            steam_rotation_enabled: false,
+            steam_rotation_accounts: String::new(),
             notify: NotifyConfig::default(),
             monitor: MonitorConfig::default(),
             audio: AudioConfig::default(),

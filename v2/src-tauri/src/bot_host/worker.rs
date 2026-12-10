@@ -1004,6 +1004,17 @@ fn worker_loop_windows(deps: LoopDeps) {
     let stats_saved = wait_for_daily_stats(stats_writer, &state);
     // G35：AutoCloseWhenDone——引擎自停（非用户点停止）且配置开启时，
     // 停靠已还原（Parker::drop），通知已推，退出应用。
+    let completed = engine_stopped && stats_saved && !stop.load(Ordering::Acquire)
+        && lock(&engine).as_ref().is_some_and(|engine| engine.task_completed() && !engine.config().dry_run);
+    {
+        let mut st = lock(&state);
+        st.rotation_completed = completed;
+        // The rotation supervisor owns the transition. No process exit or tray
+        // hide until the user can see any switch/login failure.
+        if st.rotation_owner.is_some() {
+            return;
+        }
+    }
     if engine_stopped && !stop.load(Ordering::Relaxed) {
         let auto_close = lock(&engine)
             .as_ref()

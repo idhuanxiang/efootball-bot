@@ -510,6 +510,8 @@ export interface AppConfig {
   Appearance?: AppearanceConfig;
   MyLeague?: MyLeagueConfig;
   Weekly?: WeeklyConfig;
+  SteamRotationEnabled?: boolean;
+  SteamRotationAccounts?: string;
   AiLadder?: AiLadderConfig;
   StudTraining?: StudTrainingConfig;
   Audio?: AudioConfig;

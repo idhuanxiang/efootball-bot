@@ -36,6 +36,8 @@ pub mod net_cmds;
 
 /// 工作循环（见 `worker.rs`）。
 mod worker;
+#[cfg(windows)]
+mod rotation;
 mod diagnostic_queue;
 mod diagnostics;
 pub(crate) mod collection;
@@ -623,7 +625,7 @@ pub(crate) struct LanControl {
 fn status_snapshot(state: &Arc<Mutex<HostState>>) -> BotStatus {
     let st = lock(state);
     BotStatus {
-        running: st.running,
+        running: st.running || st.rotation_owner.is_some(),
         paused: st.paused,
         pause_pending: st.pending_pause,
         scenario_pending: st.pending_scenario.clone(),
@@ -636,7 +638,8 @@ fn status_snapshot(state: &Arc<Mutex<HostState>>) -> BotStatus {
         config_applied: st.config_applied.clone(),
         capture_active: st.capture_active,
         ocr_tier_active: st.ocr_tier_active,
-        stopped: st.engine_stopped || (st.active_scenario.is_some() && !st.running),
+        stopped: st.rotation_owner.is_none()
+            && (st.engine_stopped || (st.active_scenario.is_some() && !st.running)),
         active_scenario: st.active_scenario.clone(),
         matches_done: st.matches_done,
         key_matches: st.key_matches,
@@ -877,6 +880,10 @@ fn stop_inner_with_timeout(
     timeout: Duration,
 ) -> BotStatus {
     let mut st = lock(state);
+    if let Some(cancel) = st.rotation_owner.as_ref() {
+        cancel.store(true, Ordering::Release);
+        st.stop.store(true, Ordering::Release);
+    }
     if !st.running || st.stopping {
         drop(st);
         return status_snapshot(state);
@@ -1264,6 +1271,9 @@ pub(crate) struct HostState {
     stopping: bool,
     updating: bool,
     collection: Option<Arc<collection::Collector>>,
+    rotation_owner: Option<Arc<AtomicBool>>,
+    #[cfg(windows)]
+    rotation_completed: bool,
     /// N17：全局热键是否已注册成功（`GlobalHotkey::register` 的结果）。
     hotkey_available: bool,
     hotkey_active: Option<String>,
@@ -1338,6 +1348,9 @@ impl Default for HostState {
             stopping: false,
             updating: false,
             collection: None,
+            rotation_owner: None,
+            #[cfg(windows)]
+            rotation_completed: false,
             hotkey_available: false,
             hotkey_active: None,
             resume_hotkey_active: None,
@@ -1412,6 +1425,8 @@ impl HostState {
                 WorkerActivity::Restarting => "restarting",
                 WorkerActivity::Degraded => "degraded",
             }
+        } else if self.rotation_owner.is_some() {
+            "restarting"
         } else if self.last_error.is_some() {
             "failed"
         } else {
@@ -1425,6 +1440,7 @@ impl HostState {
 
     fn stop_pending(&self) -> bool {
         self.stopping || (self.stop.load(Ordering::Acquire) && self.worker_live())
+            || self.rotation_owner.as_ref().is_some_and(|cancel| cancel.load(Ordering::Acquire))
     }
 
     fn confirm_scenario_switch(&mut self, next: &str, from: Option<&str>) {
@@ -1923,7 +1939,7 @@ impl BotHost {
     /// 两次并发 `start` 只有第一次能置起 `starting` 并继续，第二
     /// 次直接返回当前状态，不会起两个 worker 线程跑同一个 engine。
     pub fn start(&self, scenario_id: &str) -> Result<BotStatus, String> {
-        self.start_impl(scenario_id, None)
+        self.start_impl(scenario_id, None, None)
     }
 
     #[cfg(target_os = "windows")]
@@ -1932,13 +1948,14 @@ impl BotHost {
         scenario_id: &str,
         run: Arc<collection::Collector>,
     ) -> Result<BotStatus, String> {
-        self.start_impl(scenario_id, Some(run))
+        self.start_impl(scenario_id, Some(run), None)
     }
 
     fn start_impl(
         &self,
         scenario_id: &str,
         run: Option<Arc<collection::Collector>>,
+        rotation_owner: Option<&Arc<AtomicBool>>,
     ) -> Result<BotStatus, String> {
         if find_module(scenario_id).is_none() {
             return Err(format!("未注册的场景 id：{scenario_id}"));
@@ -1947,6 +1964,12 @@ impl BotHost {
             let mut st = lock(&self.state);
             if st.updating {
                 return Err("正在安装更新，暂不能启动挂机".to_string());
+            }
+            match (st.rotation_owner.as_ref(), rotation_owner) {
+                (None, None) => (),
+                (Some(owned), Some(token))
+                    if Arc::ptr_eq(owned, token) && !token.load(Ordering::Acquire) => (),
+                _ => return Err("Steam 自动换号正在运行或已取消".into()),
             }
             let owner = st.collection.as_ref().filter(|r| r.is_running());
             match (owner, run.as_ref()) {
@@ -2017,6 +2040,9 @@ impl BotHost {
         run: Option<Arc<collection::Collector>>,
     ) -> Result<BotStatus, String> {
         let mut cfg = self.load_config();
+        if lock(&self.state).rotation_owner.is_some() && (cfg.load_failed || cfg.dry_run) {
+            return Err("自动换号不能在配置读取失败或影子模式下启动".into());
+        }
         if let Some(run) = run.as_ref() {
             if run.is_cancelled() {
                 return Err("采集已取消。".into());
@@ -2153,6 +2179,8 @@ impl BotHost {
             st.worker_phase = worker_phase;
             st.paused = false;
             st.engine_stopped = false;
+            #[cfg(windows)]
+            { st.rotation_completed = false; }
             st.active_scenario = Some(scenario_id.to_string());
             st.matches_done = 0;
             st.key_matches = 0;
@@ -2257,6 +2285,12 @@ impl BotHost {
         }).clone();
         {
             let mut st = lock(&self.state);
+            if st.rotation_owner.as_ref().is_some_and(|owner| owner.load(Ordering::Acquire)) {
+                drop(st);
+                self.notify.session_stop();
+                finish_worker(&state, &stop, StopReason::UserStop);
+                return Err("Steam 自动换号已取消".into());
+            }
             st.running = true;
             let handle = thread::spawn(move || {
                 let owned = Arc::new(Mutex::new(Some(engine)));
@@ -2311,12 +2345,12 @@ impl BotHost {
     #[cfg(target_os = "windows")]
     fn collection_worker_busy(&self) -> bool {
         let st = lock(&self.state);
-        st.running || st.stopping || st.starting || st.worker_live()
+        st.running || st.stopping || st.starting || st.worker_live() || st.rotation_owner.is_some()
     }
 
     pub(crate) fn begin_update_quiesce(&self) -> Result<UpdateQuiesce<'_>, String> {
         let mut st = lock(&self.state);
-        if st.updating || st.starting || st.stopping
+        if st.updating || st.starting || st.stopping || st.rotation_owner.is_some()
             || st.collection.as_ref().is_some_and(|r| r.is_running())
         {
             return Err("挂机或采集正在运行，请稍后再安装更新".to_string());
@@ -2405,6 +2439,9 @@ impl BotHost {
             return Err(format!("未注册的场景 id：{scenario_id}"));
         }
         let mut st = lock(&self.state);
+        if st.rotation_owner.is_some() {
+            return Err("自动换号期间请先停止，再切换场景。".into());
+        }
         if st.collection.as_ref().is_some_and(|run| run.is_running()) {
             return Err("全流程采集运行中，不能切换场景。".to_string());
         }
@@ -3847,6 +3884,9 @@ pub fn list_modules() -> Vec<ModuleDto> {
 #[tauri::command(rename_all = "snake_case")]
 pub async fn bot_start(app: AppHandle, scenario_id: String) -> Result<BotStatus, String> {
     run_blocking(app, move |host| {
+        #[cfg(windows)]
+        let status = host.start_with_rotation(&scenario_id)?;
+        #[cfg(not(windows))]
         let status = host.start(&scenario_id)?;
         if status.running {
             if let Err(e) = host.ensure_lan_server() {

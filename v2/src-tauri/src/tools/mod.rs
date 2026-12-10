@@ -146,7 +146,7 @@ pub struct LogLines {
 
 /// eFootball 国际服 Steam 应用 ID（与 C# `GameSettingsLocator` 一致）。
 #[cfg(target_os = "windows")]
-const STEAM_APP_ID: &str = "1665460";
+pub(crate) const STEAM_APP_ID: &str = "1665460";
 /// 游戏本体 exe 名。
 #[cfg(target_os = "windows")]
 pub(crate) const GAME_EXE: &str = "eFootball.exe";

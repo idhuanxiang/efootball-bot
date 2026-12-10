@@ -649,6 +649,7 @@ pub struct BotEngine {
     /// `InputNotRespondingException` + `Stats.LastError`，这里补回来：
     /// 三条停机路径（输入链路死 / 场次达标 / 场景判定完成）都留一句原因。
     stop_note: Option<String>,
+    task_completed: bool,
     /// 连续异常次数（G32：指数退避 1s→8s；10 次升级触发 failure-dump 信号）。
     consecutive_errors: u32,
     /// 虚拟手柄提交失败计数与重建决策（G32：3 次失败重建，2 次重建失败放弃）。
@@ -794,6 +795,7 @@ impl BotEngine {
             liveness_actions: 0,
             input_not_responding: false,
             stop_note: None,
+            task_completed: false,
             consecutive_errors: 0,
             pad_rebuild: PadRebuildTracker::new(),
             failure_dump_requested: false,
@@ -1077,6 +1079,7 @@ impl BotEngine {
         self.hotkey = HotkeyState::new();
         self.paused = false;
         self.stopped = false;
+        self.task_completed = false;
         self.step_once = false;
         self.black_streak = 0;
         self.popup.reset();
@@ -1141,6 +1144,7 @@ impl BotEngine {
             let cfg = self.cfg.clone();
             if self.scenarios[i].check_match_stop(m, k, &cfg) {
                 self.stopped = true;
+                self.task_completed = true;
                 // 场次达标：优先用场景给的详细原因（几场 / 哪一项达标），
                 // 场景没给就报一句带数字的通用原因，不再静默停机。
                 self.stop_note = Some(
@@ -1330,6 +1334,11 @@ impl BotEngine {
     /// 取走本次停机的原因（消费一次）。宿主在观察到 `is_stopped()` 变真时
     /// 读一次，写进运行日志与前端「停止原因」。`None` = 用户自己按了停止，
     /// 或没有任何需要解释的原因。
+    pub fn task_completed(&self) -> bool {
+        self.task_completed
+    }
+
+    /// 取走本次停机原因（仅消费一次）。
     pub fn take_stop_note(&mut self) -> Option<String> {
         self.stop_note.take()
     }
@@ -1472,6 +1481,8 @@ impl BotEngine {
         }
         if stop {
             self.stopped = true;
+            self.task_completed |= self.scenarios[i].stop_reason().as_deref()
+                == Some(crate::scenarios::weekly::WEEKLY_COMPLETED_STOP_REASON);
             out.stop_requested = true;
             self.stop_note = Some(
                 self.scenarios[i]
@@ -3810,6 +3821,25 @@ mod tests {
 
     fn test_engine() -> BotEngine {
         BotEngine::new(AppConfig::default())
+    }
+
+    #[test]
+    fn account_rotation_requires_real_completion_and_survives_side_channel_poll() {
+        let mut cfg = AppConfig::default();
+        cfg.weekly.stop_after_matches = 1;
+        let mut engine = BotEngine::new(cfg);
+        engine.register(Box::new(crate::scenarios::weekly::WeeklyScenario::new()));
+        assert!(engine.set_active("intlweekly"));
+        assert!(!engine.task_completed());
+        engine.note_match_done(false);
+        assert!(engine.is_stopped());
+        assert!(engine.task_completed());
+        let _ = engine.poll_side_channels();
+        assert!(engine.task_completed());
+        engine.reset_session();
+        assert!(!engine.task_completed());
+        engine.stopped = true;
+        assert!(!engine.task_completed());
     }
 
     /// 任务 5 的算术证据：`Wait(1500)` 执行耗时 ≈1500ms（复验 3 采到的

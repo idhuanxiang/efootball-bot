@@ -1,0 +1,343 @@
+use super::{select_saved, verified_login};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
+use windows::{
+    core::{w, PCWSTR},
+    Win32::{
+        Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, HANDLE, LPARAM, WPARAM},
+        System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+                TH32CS_SNAPPROCESS,
+            },
+            Registry::{
+                RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ,
+                RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+            },
+        },
+        UI::WindowsAndMessaging::{GetClientRect, PostMessageW, WM_CLOSE},
+    },
+};
+
+const STEAM_KEY: PCWSTR = w!("Software\\Valve\\Steam");
+const ACTIVE_KEY: PCWSTR = w!("Software\\Valve\\Steam\\ActiveProcess");
+const LOGIN_PREF: PCWSTR = w!("AutoLoginUser");
+const MAX_VDF: u64 = 1024 * 1024;
+
+fn reg_text(value: PCWSTR) -> Result<Option<String>, String> {
+    let mut chars = [0_u16; 1024];
+    let mut bytes = std::mem::size_of_val(&chars) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            STEAM_KEY,
+            value,
+            RRF_RT_REG_SZ,
+            None,
+            Some(chars.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    status
+        .ok()
+        .map_err(|e| format!("读取 Steam 本机设置失败：{e}"))?;
+    let end = chars.iter().position(|&c| c == 0).unwrap_or(chars.len());
+    String::from_utf16(&chars[..end])
+        .map(Some)
+        .map_err(|_| "Steam 本机设置编码无效".into())
+}
+
+fn reg_dword(value: PCWSTR) -> Option<u32> {
+    let mut data = 0_u32;
+    let mut bytes = 4_u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            ACTIVE_KEY,
+            value,
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut data as *mut u32).cast()),
+            Some(&mut bytes),
+        )
+    }
+    .ok()
+    .ok()?;
+    (data != 0).then_some(data)
+}
+
+fn set_login_pref(name: Option<&str>) -> Result<(), String> {
+    let status = match name {
+        Some(name) => {
+            let text: Vec<_> = name.encode_utf16().chain(Some(0)).collect();
+            unsafe {
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    STEAM_KEY,
+                    LOGIN_PREF,
+                    REG_SZ.0,
+                    Some(text.as_ptr().cast()),
+                    (text.len() * 2) as u32,
+                )
+            }
+        }
+        None => unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, STEAM_KEY, LOGIN_PREF) },
+    };
+    if name.is_none() && status == ERROR_FILE_NOT_FOUND {
+        return Ok(());
+    }
+    status
+        .ok()
+        .map_err(|e| format!("写入 Steam 账号选择失败：{e}"))
+}
+
+fn steam_exe() -> Result<PathBuf, String> {
+    let exe = PathBuf::from(reg_text(w!("SteamExe"))?.ok_or("没有找到 Steam 安装路径")?);
+    if !exe.is_absolute()
+        || !exe
+            .file_name()
+            .and_then(|x| x.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("steam.exe"))
+        || !exe.is_file()
+    {
+        return Err("Steam 安装路径不可用".into());
+    }
+    Ok(exe)
+}
+
+fn pids(name: &str) -> Result<Vec<u32>, String> {
+    struct Snapshot(HANDLE);
+    impl Drop for Snapshot {
+        fn drop(&mut self) {
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+    let snap = Snapshot(
+        unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
+            .map_err(|e| format!("无法核对 Windows 进程：{e}"))?,
+    );
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    unsafe { Process32FirstW(snap.0, &mut entry) }
+        .map_err(|e| format!("无法读取 Windows 进程：{e}"))?;
+    let mut pids = Vec::new();
+    loop {
+        let end = entry
+            .szExeFile
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.szExeFile.len());
+        if String::from_utf16_lossy(&entry.szExeFile[..end]).eq_ignore_ascii_case(name) {
+            pids.push(entry.th32ProcessID);
+        }
+        if unsafe { Process32NextW(snap.0, &mut entry) }.is_err() {
+            break;
+        }
+    }
+    Ok(pids)
+}
+
+pub fn active_user() -> Result<Option<u32>, String> {
+    let Some(pid) = reg_dword(w!("pid")) else {
+        return Ok(None);
+    };
+    let Some(user) = reg_dword(w!("ActiveUser")) else {
+        return Ok(None);
+    };
+    Ok((pids("steam.exe")?.contains(&pid)
+        && reg_dword(w!("pid")) == Some(pid)
+        && reg_dword(w!("ActiveUser")) == Some(user))
+    .then_some(user))
+}
+
+fn read_users(path: &Path) -> Result<String, String> {
+    let mut content = String::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(MAX_VDF + 1).read_to_string(&mut content))
+        .map_err(|e| format!("读取 Steam 已记住账号失败：{e}"))?;
+    if content.len() as u64 > MAX_VDF {
+        return Err("Steam 账号列表过大".into());
+    }
+    Ok(content)
+}
+
+pub fn validate_saved(ids: &[u32]) -> Result<(), String> {
+    let exe = steam_exe()?;
+    let path = exe
+        .parent()
+        .ok_or("Steam 安装路径不可用")?
+        .join("config/loginusers.vdf");
+    let text = read_users(&path)?;
+    for (i, id) in ids.iter().enumerate() {
+        select_saved(&text, *id).map_err(|e| format!("第 {} 个账号：{e}", i + 1))?;
+    }
+    Ok(())
+}
+
+fn replace_file(path: &Path, content: &str) -> Result<(), String> {
+    let tmp = path.with_extension(format!("vdf.efb-{}.tmp", std::process::id()));
+    let file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp)
+        .map_err(|e| format!("无法创建 Steam 选择临时文件：{e}"))?;
+    let result = (|| {
+        let mut file = file;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.map_err(|e| format!("无法保存 Steam 账号选择：{e}"))
+}
+
+fn check_cancel(stop: &AtomicBool) -> Result<(), String> {
+    if stop.load(Ordering::Acquire) {
+        Err("用户已取消".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn wait(
+    stop: &AtomicBool,
+    secs: u64,
+    timeout: &str,
+    mut ready: impl FnMut() -> Result<bool, String>,
+) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        check_cancel(stop)?;
+        if ready()? {
+            return check_cancel(stop);
+        }
+        if Instant::now() >= deadline {
+            return Err(timeout.into());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+pub fn switch_and_launch(
+    from: u32,
+    target: u32,
+    stop: &AtomicBool,
+    mut stage: impl FnMut(&str),
+) -> Result<(), String> {
+    check_cancel(stop)?;
+    if active_user()? != Some(from) {
+        return Err("当前 Steam 账号已变化，未自动切换".into());
+    }
+    let exe = steam_exe()?;
+    let path = exe
+        .parent()
+        .ok_or("Steam 安装路径不可用")?
+        .join("config/loginusers.vdf");
+    select_saved(&read_users(&path)?, target)?;
+    stage("正常退出 eFootball；不强制结束进程");
+    if !pids(crate::restart::GAME_EXE)?.is_empty() {
+        let hwnd =
+            crate::tools::find_game_window().ok_or("游戏仍在运行，但找不到可正常关闭的窗口")?;
+        check_cancel(stop)?;
+        unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }
+            .map_err(|e| format!("无法正常关闭游戏窗口：{e}"))?;
+        wait(
+            stop,
+            45,
+            "游戏未退出；请检查游戏退出确认",
+            || Ok(pids(crate::restart::GAME_EXE)?.is_empty()),
+        )?;
+    }
+    if active_user()? != Some(from) {
+        return Err("Steam 账号在退游戏时已变化，未自动切换".into());
+    }
+    stage("等待 Steam 正常退出并完成同步");
+    check_cancel(stop)?;
+    Command::new(&exe)
+        .arg("-shutdown")
+        .spawn()
+        .map_err(|e| format!("无法请求 Steam 退出：{e}"))?;
+    wait(
+        stop,
+        60,
+        "Steam 未正常退出；请检查云同步或其他正在运行的 Steam 游戏",
+        || Ok(pids("steam.exe")?.is_empty()),
+    )?;
+    let old = read_users(&path)?;
+    let (name, next) = select_saved(&old, target)?;
+    let prev = reg_text(LOGIN_PREF)?;
+    check_cancel(stop)?;
+    if !pids("steam.exe")?.is_empty() || !pids(crate::restart::GAME_EXE)?.is_empty() {
+        return Err("Steam 或游戏已被重新打开，未改动账号选择".into());
+    }
+    replace_file(&path, &next)?;
+    let launch = (|| {
+        check_cancel(stop)?;
+        set_login_pref(Some(&name))?;
+        check_cancel(stop)?;
+        Command::new(&exe)
+            .spawn()
+            .map_err(|e| format!("Steam 启动失败：{e}"))?;
+        Ok::<_, String>(())
+    })();
+    if let Err(e) = launch {
+        let file_restored = read_users(&path).ok().as_deref() == Some(next.as_str())
+            && replace_file(&path, &old).is_ok();
+        let reg_restored = if reg_text(LOGIN_PREF).ok().flatten().as_deref() == Some(&name) {
+            set_login_pref(prev.as_deref()).is_ok()
+        } else {
+            true
+        };
+        return Err(if file_restored && reg_restored {
+            e
+        } else {
+            format!("{e}；账号选择未完全恢复，请在 Steam 手动选号")
+        });
+    }
+    stage("等待 Steam 登录目标账号；如出现 Steam Guard，请在 Steam 内自行验证");
+    wait(
+        stop,
+        120,
+        "未能确认目标账号登录；检查 Steam 登录或 Steam Guard，未启动游戏",
+        || verified_login(active_user()?, target),
+    )?;
+    if !pids(crate::restart::GAME_EXE)?.is_empty() || active_user()? != Some(target) {
+        return Err("开游戏前账号或进程发生变化，已停止换号".into());
+    }
+    stage("已核对 Steam 账号，正在启动 eFootball");
+    check_cancel(stop)?;
+    Command::new(&exe)
+        .args(["-applaunch", crate::tools::STEAM_APP_ID])
+        .spawn()
+        .map_err(|e| format!("启动 eFootball 失败：{e}"))?;
+    wait(
+        stop,
+        120,
+        "未等到游戏窗口；请检查 Steam 下载、许可或游戏更新",
+        || {
+            if active_user()? != Some(target) {
+                return Err("游戏启动期间 Steam 账号变化，未恢复任务".into());
+            }
+            Ok(crate::tools::find_game_window().is_some_and(|hwnd| {
+                let mut rect = windows::Win32::Foundation::RECT::default();
+                unsafe { GetClientRect(hwnd, &mut rect) }.is_ok()
+                    && rect.right > 100
+                    && rect.bottom > 100
+            }))
+        },
+    )
+}

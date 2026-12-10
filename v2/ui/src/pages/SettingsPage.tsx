@@ -601,6 +601,27 @@ export default function SettingsPage({
         ),
       },
       {
+        id: "steam-rotation",
+        section: "重要设定",
+        title: "任务完成后自动换 Steam 账号",
+        desc: "按填写顺序运行，每次使用相同模式，从第一号开始，最后一号做完即停，应用保持开启。支持周活动完成或已设的场次上限。请先在 Steam 登录并记住这些账号，启动前切到第一号。遇到 Steam Guard，请在 Steam 中确认。不保存密码或验证码；设置下次开始生效。",
+        keywords: "Steam 账号 换号 轮换",
+        paths: ["SteamRotationEnabled", "SteamRotationAccounts"],
+        render: (d, p) => (
+          <span className="flex min-w-0 max-w-full flex-col items-end gap-2">
+            <Toggle label="自动换号" checked={d.SteamRotationEnabled ?? false}
+              onChange={(v) => p((c) => { c.SteamRotationEnabled = v; })} />
+            {d.SteamRotationEnabled && (
+              <TextInput value={d.SteamRotationAccounts ?? ""}
+                ariaLabel="SteamID64 顺序，逗号分隔"
+                placeholder="SteamID64，逗号分隔"
+                widthClass="w-72 min-w-0 max-w-full"
+                onChange={(v) => p((c) => { c.SteamRotationAccounts = v; })} />
+            )}
+          </span>
+        ),
+      },
+      {
         id: "human-pacing",
         section: "重要设定",
         title: "拟人节奏：按键时长/间隔对数正态随机化",
