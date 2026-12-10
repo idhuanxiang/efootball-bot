@@ -450,10 +450,10 @@ mod runner {
                             if task_idx > 0 {
                                 "上一项已完成，正常重开游戏以从干净页面启动下一项"
                             } else {
-                                "正在核对 Steam 账号和游戏窗口"
+                                "正在核对 Steam 账号并重新启动游戏"
                             },
                         );
-                        steam::prepare_game(target, task_idx > 0, cancel)?;
+                        steam::prepare_game(target, cancel)?;
                     }
                     if steam::active_user()? != Some(target) {
                         return Err("账号核对失败，未启动下一项任务".into());

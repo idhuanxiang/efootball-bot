@@ -1,5 +1,6 @@
 use super::{
-    check_login_progress, parse_users, select_saved, steam_id64, LoginProgress, SwitchOutcome,
+    check_login_progress, parse_users, prepare_fresh_game, select_saved, steam_id64, LoginProgress,
+    SwitchOutcome,
 };
 use std::{
     fs,
@@ -476,25 +477,36 @@ pub fn list_saved() -> Result<Vec<(String, String, bool, bool)>, String> {
         .collect())
 }
 
-pub fn prepare_game(target: u32, restart: bool, stop: &AtomicBool) -> Result<(), String> {
+pub fn prepare_game(target: u32, stop: &AtomicBool) -> Result<(), String> {
     check_cancel(stop)?;
-    if active_user()? != Some(target) {
-        return Err("Steam 账号已变化，未启动任务".into());
-    }
-    if !restart && crate::tools::find_game_window().is_some() {
-        return Ok(());
-    }
-    if restart {
-        close_game(stop)?;
-    }
-    launch_game(target, stop, &steam_exe()?)
+    let exe = steam_exe()?;
+    let session = SteamInputSession::bind(target)?;
+    prepare_fresh_game(
+        || {
+            check_cancel(stop)?;
+            if !session.verified() {
+                return Err("Steam 登录会话已变化，未启动任务".into());
+            }
+            Ok(())
+        },
+        || close_game(stop),
+        || launch_game_in_session(&session, stop, &exe),
+    )
 }
 
 fn launch_game(target: u32, stop: &AtomicBool, exe: &Path) -> Result<(), String> {
+    let session = SteamInputSession::bind(target)?;
+    launch_game_in_session(&session, stop, exe)
+}
+
+fn launch_game_in_session(
+    session: &SteamInputSession,
+    stop: &AtomicBool,
+    exe: &Path,
+) -> Result<(), String> {
     if !pids(crate::restart::GAME_EXE)?.is_empty() {
         return Err("开游戏前发现游戏已运行，已停止换号".into());
     }
-    let session = SteamInputSession::bind(target)?;
     session.request_game_launch(stop, exe)?;
     wait(
         stop,

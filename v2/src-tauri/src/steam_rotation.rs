@@ -25,6 +25,42 @@ fn queue_account_count_boundaries() {
     assert!(validate_start_account_count(valid.len()).is_ok());
 }
 
+/// An existing game window does not establish account ownership.
+#[cfg(any(windows, test))]
+fn prepare_fresh_game(
+    mut verify: impl FnMut() -> Result<(), String>,
+    close_existing: impl FnOnce() -> Result<(), String>,
+    launch: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    verify()?;
+    close_existing()?;
+    verify()?;
+    launch()
+}
+
+#[cfg(test)]
+#[test]
+fn fresh_game_never_reuses_old_window_or_launches_after_failed_close_or_identity_change() {
+    use std::cell::{Cell, RefCell};
+    for fail_at in [None, Some("first verification"), Some("close"), Some("second verification")] {
+        let steps = RefCell::new(Vec::new());
+        let previously_verified = Cell::new(false);
+        let step = |stage: &'static str| {
+            steps.borrow_mut().push(stage);
+            if Some(stage) == fail_at { Err(stage.to_owned()) } else { Ok(()) }
+        };
+        let outcome = prepare_fresh_game(
+            || step(if previously_verified.replace(true) { "second verification" } else { "first verification" }),
+            || step("close"),
+            || step("launch"),
+        );
+        let all = ["first verification", "close", "second verification", "launch"];
+        let expected = fail_at.and_then(|fail| all.iter().position(|s| *s == fail)).map_or(all.len(), |i| i + 1);
+        assert_eq!(steps.into_inner(), all[..expected]);
+        assert_eq!(outcome.err().as_deref(), fail_at);
+    }
+}
+
 const STEAM_ID_BASE: u64 = 76561197960265728;
 
 /// Effective run order. Never add an account that wasn't selected.
