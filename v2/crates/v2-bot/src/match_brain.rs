@@ -849,12 +849,17 @@ impl MatchBrain {
         }
     }
 
+    /// Count the larger of the current OCR and detector button sets.
+    pub(crate) fn replay_button_count(&self, obs: &Observation) -> usize {
+        popup_button_count(obs, self.min_score).max(obs.popup_buttons.len())
+    }
+
     /// 回放语境里至少两枚按钮：清掉已排队的按键，交给引擎的专用弹窗仲裁。
     pub(crate) fn defer_replay_dialog(&mut self, page: PageKind, obs: &Observation) -> bool {
         let intercepted = matches!(page, PageKind::HasConfirm | PageKind::InMatch | PageKind::Unknown)
             && self.in_match_recently()
             && (is_replay_cutscene(obs) || is_skip_overlay(obs))
-            && (popup_button_count(obs, self.min_score) >= 2 || obs.popup_buttons.len() >= 2);
+            && self.replay_button_count(obs) >= 2;
         if intercepted {
             self.queue.clear();
             self.queue_ctx = None;

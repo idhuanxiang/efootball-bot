@@ -1883,6 +1883,67 @@ impl BotEngine {
             && (crate::match_brain::is_replay_cutscene(obs) || crate::match_brain::is_skip_overlay(obs))
     }
 
+    /// In an already active match, a clear skip/continue needs only the current
+    /// frame. An unclassified pitch transition may try A through the same
+    /// existing post-release watch, never through a queued series of presses.
+    fn fast_match_transition_confirm(
+        &mut self, page: PageKind, obs: &Observation, fresh_ocr: bool,
+    ) -> Option<BotAction> {
+        use crate::match_brain::{
+            has_live_match_hud, is_difficulty_choice, is_game_settings_dialog,
+            is_login_reward_overlay, is_settlement_evidence,
+            UNKNOWN_CUTSCENE_MAX_WORDS,
+        };
+
+        if !fresh_ocr
+            || !self.match_active()
+            || !self.match_brain.in_match_recently()
+            || self.match_brain.in_settlement_chain()
+            || self.match_brain.login_recovery()
+            || !matches!(page, PageKind::InMatch | PageKind::Unknown | PageKind::HasConfirm)
+            || obs.evidence_stale || obs.mostly_black
+            || obs.probes.unlabelled_popup_button
+            || has_live_match_hud(obs)
+            || self.ambiguous_popup_retry.is_some()
+            || self.match_brain.replay_button_count(obs) >= 2
+            || obs.popup_buttons.iter().any(|button| !button.is_confirm)
+            || is_difficulty_choice(obs) || is_game_settings_dialog(obs)
+            || is_login_reward_overlay(obs) || is_settlement_evidence(obs)
+            || obs.contains_any(&[
+                "跳过比赛", "取消", "退出", "放弃", "重新开始", "付款", "购买", "领取",
+                "skip match", "cancel", "quit match", "restart match",
+            ])
+        {
+            return None;
+        }
+
+        let replay_title = obs.contains_any(&["进球回放", "精彩回放", "比赛回放"]);
+        let clear_prompt = obs.words.iter().chain(obs.merged_words().iter()).any(|word| {
+            if word.y + word.h * 0.5 < 0.68 {
+                return false;
+            }
+            let token = crate::ocr_norm::normalize_text(&word.text).to_ascii_lowercase();
+            matches!(token.as_str(), "跳过" | "skip" | "按任意键")
+                || ((replay_title || obs.probes.pitch_like) && matches!(
+                    token.as_str(), "继续" | "继续比赛" | "点击继续" | "continue"
+                ))
+        }) || (replay_title && obs.popup_buttons.iter().any(|button| {
+            matches!(button.label.as_str(), "继续" | "确认" | "确定" | "確定" | "ok" | "confirm")
+        }));
+        let unknown_pitch_transition = page == PageKind::Unknown
+            && obs.probes.pitch_like && !obs.probes.mostly_light_page
+            && !obs.probes.dialog_panel_on_black
+            && self.match_brain.replay_button_count(obs) == 0
+            && (1..=UNKNOWN_CUTSCENE_MAX_WORDS).contains(&obs.word_count());
+        if !clear_prompt && !unknown_pitch_transition {
+            return None;
+        }
+
+        self.title_grace.clear();
+        self.confirm_pacing = ConfirmPacing::Cutscene;
+        Some(BotAction::Confirm.with_wait(CUTSCENE_CONFIRM_WAIT_MS))
+    }
+
     fn cutscene_observation_wait(
         &mut self, frame_page: &FramePage<'_>, fresh_ocr: bool, now: Instant,
     ) -> Option<BotAction> {
@@ -2176,6 +2237,10 @@ impl BotEngine {
                 self.ambiguous_popup_retry = None;
                 return action;
             }
+        }
+
+        if let Some(action) = self.fast_match_transition_confirm(page, obs, fresh_ocr) {
+            return action;
         }
 
         let generic_popup = matches!(page, PageKind::Unknown | PageKind::Black | PageKind::HasConfirm)
@@ -4032,6 +4097,45 @@ mod tests {
     }
 
     #[test]
+    fn active_match_fast_confirm_handles_clear_and_unknown_transitions() {
+        let mut engine = test_engine();
+        let mut skip = words_obs(&["跳过"]);
+        skip.words[0].y = 0.85;
+        assert!(engine.fast_match_transition_confirm(PageKind::Unknown, &skip, true).is_none());
+
+        engine.force_match_started_secs_ago(60);
+        engine.match_brain.observe_page(PageKind::InMatch, &empty_obs());
+        let expected = Some(BotAction::Confirm.with_wait(CUTSCENE_CONFIRM_WAIT_MS));
+        assert_eq!(engine.fast_match_transition_confirm(PageKind::Unknown, &skip, true), expected);
+        assert_eq!(engine.confirm_pacing, ConfirmPacing::Cutscene);
+
+        let mut unknown = words_obs(&["下半场"]);
+        unknown.probes.pitch_like = true;
+        assert_eq!(engine.fast_match_transition_confirm(PageKind::Unknown, &unknown, true), expected);
+        assert!(engine.fast_match_transition_confirm(PageKind::Unknown, &unknown, false).is_none());
+        unknown.probes.dialog_panel_on_black = true;
+        assert!(engine.fast_match_transition_confirm(PageKind::Unknown, &unknown, true).is_none());
+
+        let no_old_frame = Observation { evidence_stale: true, ..skip.clone() };
+        assert!(engine.fast_match_transition_confirm(PageKind::Unknown, &no_old_frame, true).is_none());
+        for page in [PageKind::KeyMatchDialog, PageKind::DifficultyPage, PageKind::FullTime, PageKind::MatchPause] {
+            assert!(engine.fast_match_transition_confirm(page, &skip, true).is_none());
+        }
+        let risky = words_obs(&["退出", "跳过"]);
+        assert!(engine.fast_match_transition_confirm(PageKind::HasConfirm, &risky, true).is_none());
+        let mut incomplete = skip.clone();
+        incomplete.probes.unlabelled_popup_button = true;
+        assert!(engine.fast_match_transition_confirm(PageKind::HasConfirm, &incomplete, true).is_none());
+        let mut dual = skip.clone();
+        dual.detects = [0.4, 0.6].into_iter().map(|x| Detect {
+            c: 2, s: 0.9, x, y: 0.70, w: 0.05, h: 0.05,
+        }).collect();
+        assert!(engine.fast_match_transition_confirm(PageKind::HasConfirm, &dual, true).is_none());
+        engine.match_brain.observe_page(PageKind::FullTime, &words_obs(&["全场结束"]));
+        assert!(engine.fast_match_transition_confirm(PageKind::HasConfirm, &skip, true).is_none());
+    }
+
+    #[test]
     fn cutscene_wait_preserves_input_and_original_fallback() {
         #[derive(Default)]
         struct Source(Option<Instant>);
@@ -4056,14 +4160,16 @@ mod tests {
         let mut engine = BotEngine::new(cfg);
         let mut pad = Pad::default();
         let mut source = Source::default();
-        let old = words_obs(&["比赛回放"]);
+        let mut old = words_obs(&["比赛回放", "跳过"]);
+        old.words[1].y = 0.85;
+        engine.force_match_started_secs_ago(60);
         engine.match_brain.observe_page(PageKind::InMatch, &old);
         let action = BotAction::Confirm.with_wait(CUTSCENE_CONFIRM_WAIT_MS);
         assert!(engine.can_watch_cutscene_confirm(PageKind::HasConfirm, &old, &action));
         assert!(!engine.can_watch_cutscene_confirm(PageKind::MatchPause, &old, &action));
         assert!(!engine.can_watch_cutscene_confirm(PageKind::HasConfirm, &words_obs(&["付款确认"]), &action));
 
-        engine.confirm_pacing = ConfirmPacing::Cutscene;
+        assert_eq!(engine.fast_match_transition_confirm(PageKind::HasConfirm, &old, true), Some(action.clone()));
         let start = Instant::now();
         let evidence = FrameEvidence::from_observation(&old, true, false, false);
         let (sent, _) = engine.execute_on_observation(action, &old, evidence, 0, &mut source, &mut pad);
