@@ -1281,6 +1281,7 @@ pub struct AppConfig {
     pub dry_run: bool,
     /// Only Steam IDs, never login secrets. Applied by the next start.
     pub steam_rotation_enabled: bool,
+    pub steam_rotation_manual_order: bool,
     pub steam_rotation_accounts: String,
     pub steam_rotation_tasks: Vec<String>,
     /// 完成/异常通知与局域网监控。
@@ -1347,6 +1348,7 @@ impl Default for AppConfig {
             schedule: ScheduleConfig::default(),
             dry_run: false,
             steam_rotation_enabled: false,
+            steam_rotation_manual_order: true,
             steam_rotation_accounts: String::new(),
             steam_rotation_tasks: Vec::new(),
             notify: NotifyConfig::default(),

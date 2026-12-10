@@ -512,6 +512,7 @@ export interface AppConfig {
   MyLeague?: MyLeagueConfig;
   Weekly?: WeeklyConfig;
   SteamRotationEnabled?: boolean;
+  SteamRotationManualOrder?: boolean;
   SteamRotationAccounts?: string;
   SteamRotationTasks?: string[];
   AiLadder?: AiLadderConfig;
@@ -1137,6 +1138,7 @@ export interface SteamAccountCard {
   current: boolean;
 }
 export interface SteamQueueView {
+  account_order?: string[];
   phase: "" | "preparing" | "switching" | "running" | "complete" | "failed" | "stopped";
   message: string;
   account_id: string | null;
@@ -1148,6 +1150,6 @@ export interface SteamQueueView {
 }
 export const steamQueueAccounts = () => call<SteamAccountCard[]>("steam_queue_accounts");
 export const steamQueueStatus = () => call<SteamQueueView>("steam_queue_status");
-export const steamQueueSave = (enabled?: boolean, accounts?: string[], tasks?: string[]) =>
-  call<SteamQueueView>("steam_queue_save", { enabled, accounts, tasks });
+export const steamQueueSave = (enabled?: boolean, accounts?: string[], tasks?: string[], manualOrder?: boolean) =>
+  call<SteamQueueView>("steam_queue_save", { enabled, accounts, tasks, manualOrder });
 export const steamQueueStop = () => call<SteamQueueView>("steam_queue_stop");

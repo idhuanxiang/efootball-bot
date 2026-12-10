@@ -5,7 +5,7 @@ import ts from "typescript";
 
 const source = await readFile(new URL("../src/steamQueuePlan.ts", import.meta.url), "utf8");
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext } });
-const { CORE_TASKS, coreKey, moveCard, taskSummary } = await import(
+const { CORE_TASKS, coreKey, moveCard, taskSummary, effectiveAccountOrder, moveQueuedAccount } = await import(
   `data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`
 );
 
@@ -26,4 +26,14 @@ test("both unlimited leagues have no usable finish condition", () => {
   assert.equal(taskSummary({ MyLeague: { StopAfterKeyMatches: 2 } }, "intl", "intlstudtrain"), "完成 2 场关键比赛");
   assert.equal(taskSummary({ AiLadder: { StopAtRating: 1600 } }, "intlladder", "intlstudtrain"), "实力评分达到 1600");
   assert.equal(taskSummary({}, "intlweekly", "intlstudtrain"), "刷完周活动");
+});
+
+test("current-first mode does not enroll unchecked accounts or overwrite manual order", () => {
+  const raw = ["B", "A", "C"];
+  assert.deepEqual(effectiveAccountOrder(raw, "A"), ["A", "B", "C"]);
+  assert.deepEqual(effectiveAccountOrder(raw, "D"), raw);
+  assert.deepEqual(moveQueuedAccount(raw, "A", "B", "A"), raw);
+  assert.deepEqual(moveQueuedAccount(raw, "C", "A", "A"), raw);
+  assert.deepEqual(moveQueuedAccount(raw, "C", "B", "A"), ["C", "A", "B"]);
+  assert.deepEqual(effectiveAccountOrder(raw), raw);
 });

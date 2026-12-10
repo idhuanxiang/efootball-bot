@@ -3,6 +3,15 @@ use std::ops::Range;
 
 const STEAM_ID_BASE: u64 = 76561197960265728;
 
+/// Effective run order. Never add an account that wasn't selected.
+pub fn prioritize_current(ids: &mut [u32], manual_order: bool, current: u32) {
+    if !manual_order {
+        if let Some(index) = ids.iter().position(|id| *id == current) {
+            ids[..=index].rotate_right(1);
+        }
+    }
+}
+
 pub fn account_order(text: &str) -> Result<Vec<u32>, String> {
     let mut ids = Vec::new();
     for item in text.split(|c: char| c.is_whitespace() || c == ',' || c == '，') {
@@ -228,6 +237,18 @@ mod tests {
                 )
         );
     }
+    #[test]
+    fn optional_priority_is_stable_and_never_adds_an_unselected_id() {
+        let original = [2, 3, 1, 4];
+        let mut ids = original;
+        prioritize_current(&mut ids, true, 1);
+        assert_eq!(ids, original);
+        prioritize_current(&mut ids, false, 8);
+        assert_eq!(ids, original);
+        prioritize_current(&mut ids, false, 1);
+        assert_eq!(ids, [1, 2, 3, 4]);
+    }
+
     #[test]
     fn only_confirmed_target_can_start_the_game() {
         assert_eq!(verified_login(None, 2), Ok(false));

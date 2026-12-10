@@ -9,6 +9,7 @@ pub(crate) struct QueueView {
     pub phase: &'static str,
     pub message: String,
     pub account_id: Option<String>,
+    pub account_order: Vec<String>,
     pub task_id: Option<String>,
     pub completed_accounts: Vec<String>,
     pub completed_tasks: Vec<String>,
@@ -56,9 +57,13 @@ pub(crate) async fn steam_queue_save(
     enabled: Option<bool>,
     accounts: Option<Vec<String>>,
     tasks: Option<Vec<String>>,
+    manual_order: Option<bool>,
 ) -> Result<QueueView, String> {
     run_blocking(app, move |host| {
         let mut patch = serde_json::json!({});
+        if let Some(manual_order) = manual_order {
+            patch["SteamRotationManualOrder"] = serde_json::json!(manual_order);
+        }
         if let Some(enabled) = enabled {
             patch["SteamRotationEnabled"] = serde_json::json!(enabled);
         }
@@ -206,6 +211,7 @@ mod runner {
     fn league_queue_preflight_defaults_to_disabled_and_requires_existing_goals() {
         let mut cfg = AppConfig::default();
         assert!(!cfg.steam_rotation_enabled);
+        assert!(cfg.steam_rotation_manual_order);
         assert!(has_goal(&cfg, "intl").is_err());
         assert!(has_goal(&cfg, "intlladder").is_err());
         assert!(has_goal(&cfg, "intlweekly").is_ok());
@@ -235,9 +241,11 @@ mod runner {
             if !missing.is_empty() {
                 return Err(format!("[自动换号/结束条件] {}", missing.join("；")));
             }
-            let ids = steam::account_order(&cfg.steam_rotation_accounts)?;
+            let mut ids = steam::account_order(&cfg.steam_rotation_accounts)?;
             steam::validate_saved(&ids)?;
             let current = steam::active_user()?.ok_or("请先在 Steam 登录一个账号")?;
+            steam::prioritize_current(&mut ids, cfg.steam_rotation_manual_order, current);
+            let canonical_ids: Vec<String> = ids.iter().map(|id| steam::steam_id64(*id)).collect();
             let token = Arc::new(AtomicBool::new(false));
             let (app, view) = {
                 let mut st = lock(&self.state);
@@ -256,13 +264,13 @@ mod runner {
                 st.rotation_view = QueueView {
                     phase: "preparing",
                     message: "正在准备第一个账号".into(),
+                    account_order: canonical_ids.clone(),
                     total_accounts: ids.len(),
                     total_tasks: cfg.steam_rotation_tasks.len(),
                     ..QueueView::default()
                 };
                 (app, st.rotation_view.clone())
             };
-            let canonical_ids: Vec<String> = ids.iter().map(|id| steam::steam_id64(*id)).collect();
             let spawned = thread::Builder::new()
                 .name("steam-queue".into())
                 .spawn(move || {

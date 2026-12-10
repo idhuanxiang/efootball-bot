@@ -52,3 +52,16 @@ export function taskSummary(cfg: AppConfig, key: CoreTask, stud: StudTask): stri
   return c?.SkillCardAll ? "培训：使用全部可用技巧训练道具"
     : positive(c?.SkillCardCount) ? `培训：最多使用 ${c?.SkillCardCount} 张训练卡` : "";
 }
+
+// A selected current account is pinned only in the visible/effective queue.
+export function effectiveAccountOrder(ids: readonly string[], pinned?: string): string[] {
+  return pinned && ids.includes(pinned) ? [pinned, ...ids.filter((id) => id !== pinned)] : [...ids];
+}
+
+export function moveQueuedAccount(ids: readonly string[], from: string, to: string, pinned?: string): string[] {
+  if (from === pinned || to === pinned) return [...ids];
+  const movable = moveCard(ids.filter((id) => id !== pinned), from, to);
+  // Don't lose the pinned account's former manual position when switching back.
+  let index = 0;
+  return ids.map((id) => id === pinned ? id : movable[index++]);
+}

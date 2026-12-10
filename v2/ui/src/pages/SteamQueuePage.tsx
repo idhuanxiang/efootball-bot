@@ -4,7 +4,7 @@ import {
   steamQueueStatus, steamQueueStop, type AppConfig, type SteamAccountCard, type SteamQueueView,
 } from "../api";
 import { AccentButton, Card, GhostButton, Muted, PageContainer, SectionTitle, Toggle } from "../components/ui";
-import { CORE_TASKS, coreKey, moveCard } from "../steamQueuePlan";
+import { CORE_TASKS, coreKey, effectiveAccountOrder, moveQueuedAccount } from "../steamQueuePlan";
 
 const ACTIVE = new Set(["preparing", "switching", "running"]);
 const panelBorder = "1px solid var(--border)";
@@ -12,6 +12,7 @@ const panelBorder = "1px solid var(--border)";
 export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => void }) {
   const [cfg, setCfg] = useState<AppConfig>();
   const [enabled, setEnabled] = useState(false);
+  const [manualOrder, setManualOrder] = useState(true);
   const [accounts, setAccounts] = useState<SteamAccountCard[]>([]);
   const [accountIds, setAccountIds] = useState<string[]>([]);
   const [view, setView] = useState<SteamQueueView>();
@@ -27,8 +28,11 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
   const active = ACTIVE.has(view?.phase ?? "");
   const locked = active || busy || !cfg;
   const accountsById = new Map(accounts.map((a) => [a.id, a]));
+  const pinned = manualOrder ? undefined : accounts.find((a) => a.current && accountIds.includes(a.id))?.id;
+  const displayedIds = active && view?.account_order?.length
+    ? view.account_order : effectiveAccountOrder(accountIds, pinned);
   const visibleAccounts = [
-    ...accountIds.flatMap((id) => { const a = accountsById.get(id); return a ? [a] : []; }),
+    ...displayedIds.flatMap((id) => { const a = accountsById.get(id); return a ? [a] : []; }),
     ...accounts.filter((a) => !accountIds.includes(a.id)),
   ];
   const taskNames = (cfg?.SteamRotationTasks ?? []).map((id) => CORE_TASKS.find((t) => t.key === coreKey(id))?.title).filter(Boolean);
@@ -40,6 +44,7 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
       if (gone) return;
       setCfg(data);
       setEnabled(data.SteamRotationEnabled ?? false);
+      setManualOrder(data.SteamRotationManualOrder ?? true);
       const savedIds = (data.SteamRotationAccounts ?? "").split(/[\s,，]+/).filter(Boolean);
       savedPlan.current = JSON.stringify(savedIds);
       setAccountIds(savedIds);
@@ -65,6 +70,23 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
     void steamQueueAccounts().then((data) => { if (!gone) setAccounts(data); }).catch(() => undefined);
     return () => { gone = true; };
   }, [view?.phase, view?.account_id]);
+
+  useEffect(() => {
+    if (manualOrder || active) return;
+    let gone = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const updateCurrent = async () => {
+      try {
+        if (!document.hidden) {
+          const data = await steamQueueAccounts();
+          if (!gone) setAccounts(data);
+        }
+      } catch { /* explicit refresh remains available */ }
+      finally { if (!gone) timer = setTimeout(updateCurrent, 4000); }
+    };
+    void updateCurrent();
+    return () => { gone = true; clearTimeout(timer); };
+  }, [manualOrder, active]);
 
   const planKey = JSON.stringify(accountIds);
   useEffect(() => {
@@ -96,6 +118,17 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
     finally { setBusy(false); }
   };
 
+  const switchOrdering = async (value: boolean) => {
+    if (locked) return;
+    setBusy(true); setError(""); setNotice("");
+    try {
+      await writing.current.catch(() => undefined);
+      setView(await steamQueueSave(undefined, undefined, undefined, value));
+      setManualOrder(value);
+    } catch (e) { setError(friendlyInvokeError(e)); }
+    finally { setBusy(false); }
+  };
+
   const save = async (goToBot = false) => {
     setBusy(true); setError(""); setNotice("");
     try {
@@ -120,7 +153,7 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
   const moveAccount = (from: string, to: string) => {
     if (locked || !accountsById.get(from)?.remembered || !accountsById.get(to)?.remembered) return;
     setNotice("");
-    setAccountIds((list) => moveCard(list, from, to));
+    setAccountIds((list) => moveQueuedAccount(list, from, to, pinned));
   };
 
   return (
@@ -150,21 +183,30 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
 
         <Card>
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div><SectionTitle>Steam 账号</SectionTitle><Muted>先勾选本机已记住的账号，再拖动卡片排先后。按编号执行，当前登录的账号不会插队。</Muted></div>
+            <div><SectionTitle>Steam 账号</SectionTitle><Muted>只执行已勾选的账号。开始后本轮账号顺序锁定。</Muted></div>
             <GhostButton disabled={accountLoading || active} onClick={() => void refreshAccounts()}>刷新账号</GhostButton>
+          </div>
+          <div className="my-3 flex flex-wrap items-start gap-2">
+            <Toggle label="完全按拖动顺序" checked={manualOrder} disabled={locked} onChange={(value) => void switchOrdering(value)} />
+            <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
+              <p>开：完全按卡片拖动顺序执行，已勾选的账号都能拖。</p>
+              <p>关：当前登录的账号若已勾选，就固定在第一且不能拖；其余已勾选账号仍可拖动。</p>
+              <p>只影响账号顺序，不启停自动换号。</p>
+            </div>
           </div>
           {loadError && <p className="mt-2 text-sm" role="status" style={{ color: "var(--warn)" }}>{loadError}</p>}
           {!accountLoading && !loadError && accounts.length === 0 && <Muted>还没读到 Steam 账号。先在 Steam 登录并勾选记住我，再刷新。</Muted>}
           {accountLoading && <Muted>正在读取本机账号…</Muted>}
           <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">
             {visibleAccounts.map((account) => {
-              const position = accountIds.indexOf(account.id);
+              const position = displayedIds.indexOf(account.id);
+              const fixedFirst = !active && account.id === pinned;
               const done = view?.completed_accounts.includes(account.id);
               const current = active && view?.account_id === account.id;
-              const badge = current ? "处理中" : (!active && account.current ? "当前登录" : account.remembered ? "Steam 已记住" : "需先记住登录");
-              const sortable = !locked && position >= 0 && account.remembered;
+              const badge = current ? "处理中" : fixedFirst ? "当前登录 · 固定第 1" : (!active && account.current ? "当前登录" : account.remembered ? "Steam 已记住" : "需先记住登录");
+              const sortable = !locked && !fixedFirst && position >= 0 && account.remembered;
               const neighbor = (offset: number) => {
-                const visibleSelected = accountIds.filter((id) => accountsById.get(id)?.remembered);
+                const visibleSelected = displayedIds.filter((id) => id !== pinned && accountsById.get(id)?.remembered);
                 const index = visibleSelected.indexOf(account.id);
                 return index < 0 ? undefined : visibleSelected[index + offset];
               };

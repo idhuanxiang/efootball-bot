@@ -2586,6 +2586,7 @@ impl BotHost {
         if lock(&self.state).rotation_owner.is_some() && (
             cfg.steam_rotation_accounts != old.steam_rotation_accounts
             || cfg.steam_rotation_tasks != old.steam_rotation_tasks
+            || cfg.steam_rotation_manual_order != old.steam_rotation_manual_order
             || cfg.weekly != old.weekly || cfg.my_league != old.my_league
             || cfg.ai_ladder != old.ai_ladder || cfg.stud_training != old.stud_training
             || cfg.dry_run != old.dry_run
