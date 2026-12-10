@@ -23,8 +23,9 @@ export default function SteamAccountOrderPanel({ running }: { running: boolean }
   const validIds = accountIds.filter((id) => accountsById.get(id)?.remembered);
   const pinned = manualOrder ? undefined : accounts.find((a) => a.current && validIds.includes(a.id))?.id;
   const displayedIds = effectiveAccountOrder(validIds, pinned);
-  const selectedAccounts = [...displayedIds, ...accountIds.filter((id) => !validIds.includes(id))].map((id) => accountsById.get(id) ?? {
-    id, display_name: `账号 · ${id.slice(-4)}`, remembered: false, current: false,
+  const selectedAccounts = displayedIds.flatMap((id) => {
+    const account = accountsById.get(id);
+    return account?.remembered ? [account] : [];
   });
   const changed = !!baseline && (manualOrder !== baseline.manual || JSON.stringify(accountIds) !== JSON.stringify(baseline.ids));
 
@@ -40,7 +41,7 @@ export default function SteamAccountOrderPanel({ running }: { running: boolean }
   }, []);
 
   useEffect(() => {
-    if (manualOrder || running || !baseline) return;
+    if (running || !baseline) return;
     let gone = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const refresh = async () => {
@@ -54,7 +55,7 @@ export default function SteamAccountOrderPanel({ running }: { running: boolean }
     };
     void refresh();
     return () => { gone = true; clearTimeout(timer); };
-  }, [manualOrder, running, baseline]);
+  }, [running, baseline]);
 
   const moveAccount = (from: string, to: string) => {
     if (locked || !accountsById.get(from)?.remembered || !accountsById.get(to)?.remembered) return;
@@ -80,7 +81,7 @@ export default function SteamAccountOrderPanel({ running }: { running: boolean }
   return (
     <Card>
       <SectionTitle>账号顺序</SectionTitle>
-      <Muted>仅显示在「自动换号」勾选的账号。拖动或用箭头排序，改动会自动保存，用于下一轮。</Muted>
+      <Muted>仅显示在「自动换号」已勾选且有效的账号。拖动或用箭头排序，改动会自动保存，用于下一轮。</Muted>
       <div className="my-3 flex flex-wrap items-start gap-2">
         <Toggle label="完全按拖动顺序" checked={manualOrder} disabled={locked}
           onChange={(value) => { setManualOrder(value); setNotice(""); }} />
@@ -90,7 +91,7 @@ export default function SteamAccountOrderPanel({ running }: { running: boolean }
           <p>只影响账号顺序，不启停自动换号。</p>
         </div>
       </div>
-      {baseline && selectedAccounts.length === 0 && <Muted>还没有勾选账号。请在「自动换号」勾选后再排序。</Muted>}
+      {baseline && selectedAccounts.length === 0 && <Muted>没有已勾选的有效账号。请在「自动换号」选择后再排序。</Muted>}
       {selectedAccounts.length > 0 && <div className="grid grid-cols-1 gap-2 xl:grid-cols-2">
             {selectedAccounts.map((account) => {
               const position = displayedIds.indexOf(account.id);
@@ -141,7 +142,7 @@ export default function SteamAccountOrderPanel({ running }: { running: boolean }
                       </span>
                     </span>
                   </div>
-                  {sortable && accountIds.length > 1 && (
+                  {sortable && selectedAccounts.length > 1 && (
                     <div className="flex shrink-0 flex-col gap-1">
                       <button type="button" draggable={false} disabled={!up} className="px-1 text-xs disabled:opacity-30"
                         aria-label={`提前 ${account.display_name}`} onClick={() => { if (up) moveAccount(account.id, up); }}>↑</button>
