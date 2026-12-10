@@ -2590,11 +2590,7 @@ impl BotHost {
         let old = old.unwrap_or_default();
         #[cfg(windows)]
         if cfg.steam_rotation_enabled && !old.steam_rotation_enabled {
-            let selected = if cfg.steam_rotation_accounts.trim().is_empty() {
-                Vec::new()
-            } else {
-                crate::steam_rotation::account_order(&cfg.steam_rotation_accounts)?
-            };
+            let selected = crate::steam_rotation::account_order(&cfg.steam_rotation_accounts)?;
             crate::steam_rotation::validate_start_account_count(selected.len())?;
             let (eligible, _) = crate::steam_rotation::retain_remembered(
                 selected,

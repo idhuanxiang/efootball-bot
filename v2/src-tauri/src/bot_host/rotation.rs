@@ -89,7 +89,6 @@ pub(crate) async fn steam_queue_save(
             let joined = accounts.join(",");
             #[cfg(windows)]
             {
-                crate::steam_rotation::validate_saved_account_count(accounts.len())?;
                 if !accounts.is_empty() {
                     let ids = crate::steam_rotation::account_order(&joined)?;
                     if ids.len() != accounts.len() {
@@ -281,11 +280,8 @@ mod runner {
             if !missing.is_empty() {
                 return Err(format!("[自动换号/结束条件] {}", missing.join("；")));
             }
-            let selected = if cfg.steam_rotation_accounts.trim().is_empty() {
-                Vec::new()
-            } else {
-                steam::account_order(&cfg.steam_rotation_accounts)?
-            };
+            let selected = steam::account_order(&cfg.steam_rotation_accounts)?;
+            steam::validate_start_account_count(selected.len())?;
             let (mut ids, skipped) = steam::retain_remembered(selected, &steam::remembered_ids()?);
             let skipped_accounts: Vec<String> =
                 skipped.into_iter().map(steam::steam_id64).collect();

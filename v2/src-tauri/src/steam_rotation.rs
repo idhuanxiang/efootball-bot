@@ -1,18 +1,8 @@
 //! Windows saved-account rotation. Steam owns authentication throughout.
-use std::ops::Range;
+use std::{collections::HashSet, ops::Range};
 
 pub const MIN_QUEUE_ACCOUNTS: usize = 2;
-pub const MAX_QUEUE_ACCOUNTS: usize = 4;
-
-pub fn validate_saved_account_count(count: usize) -> Result<(), String> {
-    if count > MAX_QUEUE_ACCOUNTS {
-        return Err(format!("自动换号：最多勾选 {MAX_QUEUE_ACCOUNTS} 个 Steam 账号"));
-    }
-    Ok(())
-}
-
 pub fn validate_start_account_count(count: usize) -> Result<(), String> {
-    validate_saved_account_count(count)?;
     if count < MIN_QUEUE_ACCOUNTS {
         return Err(format!("自动换号：至少需要 {MIN_QUEUE_ACCOUNTS} 个有效 Steam 账号（当前 {count} 个）"));
     }
@@ -22,10 +12,11 @@ pub fn validate_start_account_count(count: usize) -> Result<(), String> {
 #[cfg(test)]
 #[test]
 fn queue_account_count_boundaries() {
-    for count in 0..=6 {
-        assert_eq!(validate_saved_account_count(count).is_ok(), count <= 4);
-        assert_eq!(validate_start_account_count(count).is_ok(), (2..=4).contains(&count));
+    for count in [0, 1, 2, 4, 5, 20, 25] {
+        assert_eq!(validate_start_account_count(count).is_ok(), count >= 2);
     }
+    let keys = (1..=25).map(|id| (STEAM_ID_BASE + id).to_string()).collect::<Vec<_>>();
+    assert_eq!(account_order(&keys.join(",")).unwrap(), (1..=25).collect::<Vec<_>>());
     let (valid, skipped) = retain_remembered(vec![9, 2], &[2]);
     assert_eq!(skipped, vec![9]);
     assert!(validate_start_account_count(valid.len()).is_err());
@@ -52,6 +43,7 @@ pub fn retain_remembered(ids: Vec<u32>, remembered: &[u32]) -> (Vec<u32>, Vec<u3
 
 pub fn account_order(text: &str) -> Result<Vec<u32>, String> {
     let mut ids = Vec::new();
+    let mut seen = HashSet::new();
     for item in text.split(|c: char| c.is_whitespace() || c == ',' || c == '，') {
         if item.is_empty() {
             continue;
@@ -61,13 +53,10 @@ pub fn account_order(text: &str) -> Result<Vec<u32>, String> {
             .ok()
             .and_then(account_id)
             .ok_or("自动换号：请输入有效的 17 位 SteamID64")?;
-        if ids.contains(&id) {
+        if !seen.insert(id) {
             return Err("自动换号：账号不能重复".into());
         }
         ids.push(id);
-    }
-    if !(1..=20).contains(&ids.len()) {
-        return Err("自动换号：请按顺序填写 1–20 个 SteamID64".into());
     }
     Ok(ids)
 }
