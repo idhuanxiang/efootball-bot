@@ -61,7 +61,7 @@ type PageId = "home" | "bot" | "steam-queue" | "tools" | "about";
 const TOP_TABS: { id: PageId; name: string }[] = [
   { id: "home", name: "首页" },
   { id: "bot", name: "挂机" },
-  { id: "steam-queue", name: "自动换号" },
+  { id: "steam-queue", name: "换号" },
   { id: "tools", name: "工具" },
   { id: "about", name: "关于" },
 ];
@@ -585,7 +585,7 @@ function Shell() {
               )}
               {page === "steam-queue" && (
                 <ErrorBoundary resetKey={page} onGoHome={() => setPage("home")}>
-                  <Suspense fallback={<div className="p-5 text-sm">正在打开自动换号…</div>}>
+                  <Suspense fallback={<div className="p-5 text-sm">正在打开换号…</div>}>
                     <SteamQueuePage onGoBot={goBot} />
                   </Suspense>
                 </ErrorBoundary>

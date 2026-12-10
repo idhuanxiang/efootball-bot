@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
+import SteamAccountOrderPanel from "./SteamAccountOrderPanel";
 import SteamAccountAvatar from "../components/SteamAccountAvatar";
 import {
   friendlyInvokeError, getConfig, steamQueueAccounts, steamQueueSave,
   steamQueueStatus, steamQueueStop, type AppConfig, type SteamAccountCard, type SteamQueueView,
 } from "../api";
 import { AccentButton, Card, GhostButton, Muted, PageContainer, SectionTitle, Toggle } from "../components/ui";
-import { CORE_TASKS, coreKey, effectiveAccountOrder } from "../steamQueuePlan";
+import { CORE_TASKS, coreKey, effectiveAccountOrder, moveQueuedAccount } from "../steamQueuePlan";
 
 const MIN_QUEUE_ACCOUNTS = 2;
 const ACTIVE = new Set(["preparing", "switching", "running"]);
@@ -22,9 +23,11 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
   const [accountLoading, setAccountLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
   const [error, setError] = useState("");
-  const savedPlan = useRef("");
+  const [saving, setSaving] = useState(false);
+  const [saveFailed, setSaveFailed] = useState(false);
+  const savedPlan = useRef<{ ids: string[]; manual: boolean } | null>(null);
   const active = ACTIVE.has(view?.phase ?? "");
-  const locked = active || busy || !cfg;
+  const locked = active || busy || saving || !cfg;
   const accountsById = new Map(accounts.map((a) => [a.id, a]));
   const validSelected = accountIds.filter((id) => accountsById.get(id)?.remembered);
   const canEnable = !accountLoading && !loadError && validSelected.length >= MIN_QUEUE_ACCOUNTS;
@@ -50,7 +53,7 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
       setEnabled(data.SteamRotationEnabled ?? false);
       setManualOrder(data.SteamRotationManualOrder ?? true);
       const savedIds = (data.SteamRotationAccounts ?? "").split(/[\s,，]+/).filter(Boolean);
-      savedPlan.current = JSON.stringify(savedIds);
+      savedPlan.current = { ids: savedIds, manual: data.SteamRotationManualOrder ?? true };
       setAccountIds(savedIds);
     }).catch((e) => { if (!gone) setError(friendlyInvokeError(e)); });
     void steamQueueAccounts().then((data) => {
@@ -92,17 +95,20 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
     return () => { gone = true; clearTimeout(timer); };
   }, [manualOrder, active]);
 
-  const planKey = JSON.stringify(accountIds);
   useEffect(() => {
-    if (!cfg || active || savedPlan.current === planKey) return;
-    const ids = JSON.parse(planKey) as string[];
-    savedPlan.current = planKey;
-    const pending = steamQueueSave(undefined, ids);
-    void pending.catch((e) => {
-      if (savedPlan.current === planKey) savedPlan.current = "";
-      setError(friendlyInvokeError(e));
-    });
-  }, [cfg, active, planKey]);
+    const baseline = savedPlan.current;
+    if (!baseline || active || saving || saveFailed) return;
+    const idsChanged = JSON.stringify(baseline.ids) !== JSON.stringify(accountIds);
+    const manualChanged = baseline.manual !== manualOrder;
+    if (!idsChanged && !manualChanged) return;
+    setSaving(true);
+    setError("");
+    void steamQueueSave(undefined, idsChanged ? accountIds : undefined, undefined,
+      manualChanged ? manualOrder : undefined, baseline)
+      .then(() => { savedPlan.current = { ids: accountIds, manual: manualOrder }; })
+      .catch((e) => { setSaveFailed(true); setError(friendlyInvokeError(e)); })
+      .finally(() => setSaving(false));
+  }, [accountIds, manualOrder, active, saving, saveFailed]);
 
   const refreshAccounts = async () => {
     setAccountLoading(true); setLoadError("");
@@ -112,21 +118,11 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
   };
 
   const switchEnabled = async (value: boolean) => {
-    if (value && !canEnable) return;
+    if (busy || saving || (value && (!canEnable || saveFailed))) return;
     setBusy(true); setError("");
     try {
-      const result = await steamQueueSave(value, value && !active ? accountIds : undefined);
+      const result = await steamQueueSave(value);
       setEnabled(value); setView(result);
-    } catch (e) { setError(friendlyInvokeError(e)); }
-    finally { setBusy(false); }
-  };
-
-  const goToOrdering = async () => {
-    setBusy(true); setError("");
-    try {
-      setView(await steamQueueSave(undefined, accountIds));
-      savedPlan.current = planKey;
-      onGoBot("task-queue");
     } catch (e) { setError(friendlyInvokeError(e)); }
     finally { setBusy(false); }
   };
@@ -138,8 +134,17 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
     finally { setBusy(false); }
   };
 
-  const toggleAccount = (id: string, checked: boolean) =>
-    (!checked || accountsById.get(id)?.remembered) && setAccountIds((list) => checked ? list.includes(id) ? list : [...list, id] : list.filter((x) => x !== id));
+  const toggleAccount = (id: string, checked: boolean) => {
+    if (locked || (checked && !accountsById.get(id)?.remembered)) return;
+    setSaveFailed(false);
+    setAccountIds((list) => checked ? list.includes(id) ? list : [...list, id] : list.filter((x) => x !== id));
+  };
+
+  const moveAccount = (from: string, to: string) => {
+    if (locked || !validSelected.includes(from) || !validSelected.includes(to)) return;
+    setSaveFailed(false);
+    setAccountIds((list) => moveQueuedAccount(list, from, to, pinned));
+  };
 
   return (
     <div className="h-full overflow-x-hidden overflow-y-auto px-4 py-4 sm:px-5" data-testid="steam-queue-page">
@@ -147,13 +152,13 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
         <Card>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0">
-              <SectionTitle>自动换号</SectionTitle>
+              <SectionTitle>换号</SectionTitle>
               <Muted>开关开启时，从原来的「开始挂机」启动此队列。最后一个号跑完只停止挂机，不关闭软件。</Muted>
             </div>
-            <Toggle label="启用自动换号" checked={enabled} onChange={(value) => void switchEnabled(value)} disabled={busy || !cfg || (!enabled && !canEnable)} />
+            <Toggle label="启用自动换号" checked={enabled} onChange={(value) => void switchEnabled(value)} disabled={busy || saving || !cfg || (!enabled && (!canEnable || saveFailed))} />
           </div>
           <div className="mt-4 flex flex-wrap items-center gap-2">
-            {!active && <AccentButton disabled={locked || accountLoading} onClick={() => void goToOrdering()}>设置账号和任务顺序</AccentButton>}
+            {!active && <AccentButton disabled={locked || saveFailed} onClick={() => onGoBot("task-queue")}>设置任务顺序</AccentButton>}
             {active && <GhostButton disabled={busy} onClick={() => void stop()}>停止队列</GhostButton>}
             <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
               {view?.total_accounts ? `已完成 ${view.completed_accounts.length}/${view.total_accounts} 个账号` : `已选 ${validSelected.length} 个账号 · ${taskNames.length} 项任务`}
@@ -167,7 +172,7 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
 
         <Card>
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div><SectionTitle>Steam 账号</SectionTitle><Muted>至少勾选 {MIN_QUEUE_ACCOUNTS} 个有效账号。到「挂机 → 自动切换」调整顺序。</Muted></div>
+            <div><SectionTitle>Steam 账号</SectionTitle><Muted>至少勾选 {MIN_QUEUE_ACCOUNTS} 个有效账号。在下方调整账号顺序。</Muted></div>
             <GhostButton disabled={accountLoading || active} onClick={() => void refreshAccounts()}>刷新账号</GhostButton>
           </div>
           {!accountLoading && !loadError && <p className="mt-2 text-sm" style={{ color: "var(--text-secondary)" }}>
@@ -211,9 +216,22 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
             })}
           </div>
           {accountIds.some((id) => !accounts.some((account) => account.id === id && account.remembered)) && !accountLoading && !loadError &&
-            <GhostButton disabled={locked} onClick={() => setAccountIds((ids) => ids.filter((id) => accounts.some((a) => a.id === id && a.remembered)))}>移除失效账号</GhostButton>}
+            <GhostButton disabled={locked} onClick={() => { setSaveFailed(false); setAccountIds((ids) => ids.filter((id) => accountsById.get(id)?.remembered)); }}>移除失效账号</GhostButton>}
         </Card>
 
+        <SteamAccountOrderPanel
+          accounts={accounts}
+          displayedIds={displayedIds}
+          pinned={pinned}
+          manualOrder={manualOrder}
+          locked={locked || accountLoading || Boolean(loadError)}
+          running={active}
+          loading={accountLoading}
+          saving={saving}
+          onManualOrderChange={(value) => { setSaveFailed(false); setManualOrder(value); }}
+          onMove={moveAccount}
+        />
+        {saveFailed && <GhostButton disabled={locked} onClick={() => setSaveFailed(false)}>重试保存账号设置</GhostButton>}
       </PageContainer>
     </div>
   );

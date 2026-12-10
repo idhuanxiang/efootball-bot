@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { friendlyInvokeError, getConfig, steamQueueSave, steamQueueStatus, type AppConfig, type SteamQueueView } from "../api";
+import { ModuleIcon } from "../components/ModuleIcon";
 import { AccentButton, Card, Muted, SectionTitle } from "../components/ui";
 import { CORE_TASKS, coreKey, moveCard, taskSummary, type CoreTask, type QueueTask, type StudTask } from "../steamQueuePlan";
 
@@ -82,7 +83,7 @@ export default function TaskQueuePanel({ settings, running }: { settings: AppCon
   return (
         <Card>
           <SectionTitle>自动切换任务</SectionTitle>
-          <Muted>勾选才执行。拖动卡片或用上下箭头排序；具体参数沿用左栏各功能页。种马会按现有设定购买球员或使用技巧训练道具。</Muted>
+          <Muted>只有勾选的任务会执行，并按卡片从上到下的顺序运行。拖动卡片右侧把手，或用上下箭头排序。具体参数沿用左栏各功能页。种马会按现有设定购买球员或使用技巧训练道具。</Muted>
           <div className="mt-3 flex flex-col gap-2">
             {order.map((key, idx) => {
               const meta = CORE_TASKS.find((task) => task.key === key)!;
@@ -104,7 +105,9 @@ export default function TaskQueuePanel({ settings, running }: { settings: AppCon
                   <label className="flex min-w-40 flex-1 items-center gap-2">
                     <input className="size-4 accent-[var(--accent)]" type="checkbox" disabled={locked}
                       checked={position >= 0} onChange={(e) => toggleTask(key, e.target.checked)} />
-                    <span aria-hidden style={{ color: "var(--accent)" }}>{position >= 0 ? String(position + 1).padStart(2, "0") : meta.icon}</span>
+                    <span aria-hidden="true" className="flex w-5 shrink-0 items-center justify-center tabular-nums" style={{ color: "var(--accent)" }}>
+                      {position >= 0 ? String(position + 1).padStart(2, "0") : <ModuleIcon icon={meta.icon} size={18} />}
+                    </span>
                     <span className="min-w-0"><span className="block font-medium">{meta.title}</span>
                       <span className="block truncate text-xs" style={{ color: "var(--text-secondary)" }}>
                         {complete ? "已完成" : current ? "正在处理" : goals ? taskSummary(goals, key, stud) || "需到功能页设定目标" : "读取设定中"}
@@ -116,6 +119,15 @@ export default function TaskQueuePanel({ settings, running }: { settings: AppCon
                     className="rounded-md p-1.5 text-xs" style={{ border: panelBorder, background: "var(--surface-elevated)", color: "var(--text-primary)" }}>
                     <option value="intlstudtrain">培训</option><option value="intlstudbuy">购买</option>
                   </select>}
+                  <span aria-hidden="true" data-testid="task-drag-grip" title={locked ? undefined : "按住拖动排序"}
+                    className={`inline-flex size-6 shrink-0 items-center justify-center ${locked ? "opacity-35" : "cursor-grab active:cursor-grabbing"}`}
+                    style={{ color: "var(--text-secondary)" }}>
+                    <svg width="14" height="18" viewBox="0 0 14 18" fill="currentColor" focusable="false">
+                      <circle cx="5" cy="4" r="1.2" /><circle cx="9" cy="4" r="1.2" />
+                      <circle cx="5" cy="9" r="1.2" /><circle cx="9" cy="9" r="1.2" />
+                      <circle cx="5" cy="14" r="1.2" /><circle cx="9" cy="14" r="1.2" />
+                    </svg>
+                  </span>
                   <div className="flex gap-1">
                     <button type="button" draggable={false} className="px-1 text-sm disabled:opacity-30" aria-label={`上移${meta.title}`}
                       disabled={locked || idx === 0} onClick={() => setOrder((list) => moveCard(list, key, list[idx - 1]))}>↑</button>

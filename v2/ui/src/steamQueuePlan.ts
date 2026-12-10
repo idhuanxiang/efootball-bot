@@ -1,10 +1,10 @@
 import type { AppConfig } from "./api";
 
 export const CORE_TASKS = [
-  { key: "intl", title: "我的联赛", icon: "联" },
-  { key: "intlweekly", title: "周活动", icon: "周" },
-  { key: "intlladder", title: "AI 天梯联赛", icon: "梯" },
-  { key: "stud", title: "种马培训", icon: "训" },
+  { key: "intl", title: "我的联赛", icon: "trophy" },
+  { key: "intlweekly", title: "周活动", icon: "calendar" },
+  { key: "intlladder", title: "AI 天梯联赛", icon: "trend" },
+  { key: "stud", title: "种马培训", icon: "user" },
 ] as const;
 
 export type CoreTask = (typeof CORE_TASKS)[number]["key"];
