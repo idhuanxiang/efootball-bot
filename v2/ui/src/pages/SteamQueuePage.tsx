@@ -22,7 +22,6 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const savedPlan = useRef("");
-  const writing = useRef<Promise<unknown>>(Promise.resolve());
   const draggedAccount = useRef<string | null>(null);
   const [hoverAccount, setHoverAccount] = useState<string | null>(null);
   const active = ACTIVE.has(view?.phase ?? "");
@@ -93,8 +92,7 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
     if (!cfg || active || savedPlan.current === planKey) return;
     const ids = JSON.parse(planKey) as string[];
     savedPlan.current = planKey;
-    const pending = writing.current.catch(() => undefined).then(() => steamQueueSave(undefined, ids));
-    writing.current = pending;
+    const pending = steamQueueSave(undefined, ids);
     void pending.catch((e) => {
       if (savedPlan.current === planKey) savedPlan.current = "";
       setError(friendlyInvokeError(e));
@@ -111,7 +109,6 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
   const switchEnabled = async (value: boolean) => {
     setBusy(true); setError(""); setNotice("");
     try {
-      await writing.current.catch(() => undefined);
       const result = await steamQueueSave(value, value && !active ? accountIds : undefined);
       setEnabled(value); setView(result);
     } catch (e) { setError(friendlyInvokeError(e)); }
@@ -122,7 +119,6 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
     if (locked) return;
     setBusy(true); setError(""); setNotice("");
     try {
-      await writing.current.catch(() => undefined);
       setView(await steamQueueSave(undefined, undefined, undefined, value));
       setManualOrder(value);
     } catch (e) { setError(friendlyInvokeError(e)); }
@@ -132,7 +128,6 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
   const save = async (goToBot = false) => {
     setBusy(true); setError(""); setNotice("");
     try {
-      await writing.current.catch(() => undefined);
       setView(await steamQueueSave(undefined, accountIds));
       savedPlan.current = planKey;
       if (goToBot) onGoBot("task-queue");

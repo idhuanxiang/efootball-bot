@@ -17,7 +17,6 @@ export default function TaskQueuePanel({ settings, running }: { settings: AppCon
   const [notice, setNotice] = useState("");
   const dragged = useRef<CoreTask | null>(null);
   const savedPlan = useRef("");
-  const writing = useRef<Promise<unknown>>(Promise.resolve());
   const [dragOver, setDragOver] = useState<CoreTask | null>(null);
   const active = ["preparing", "switching", "running"].includes(view?.phase ?? "");
   const locked = active || busy || !cfg;
@@ -58,8 +57,7 @@ export default function TaskQueuePanel({ settings, running }: { settings: AppCon
     if (!cfg || active || savedPlan.current === planKey) return;
     const tasks = JSON.parse(planKey) as QueueTask[];
     savedPlan.current = planKey;
-    const pending = writing.current.catch(() => undefined).then(() => steamQueueSave(undefined, undefined, tasks));
-    writing.current = pending;
+    const pending = steamQueueSave(undefined, undefined, tasks);
     void pending.catch((e) => {
       if (savedPlan.current === planKey) savedPlan.current = "";
       setError(friendlyInvokeError(e));
@@ -69,7 +67,6 @@ export default function TaskQueuePanel({ settings, running }: { settings: AppCon
   const save = async () => {
     setBusy(true); setError(""); setNotice("");
     try {
-      await writing.current.catch(() => undefined);
       setView(await steamQueueSave(undefined, undefined, queueTasks));
       savedPlan.current = planKey;
       setNotice("任务顺序已保存");

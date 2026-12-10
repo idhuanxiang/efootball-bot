@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { singleFlight } from "./statusPolling";
+import { createSteamQueueSaveGate } from "./steamQueueSaveGate";
 
 /**
  * v2 M3 — 全部 Tauri 命令集中在这里，页面只调 api.ts，不直接散写 invoke。
@@ -668,7 +669,13 @@ export async function listModules(): Promise<BotModule[]> {
 
 export const botStatus = singleFlight(() => call<BotStatus>("bot_status"));
 
+const steamQueueSaveGate = createSteamQueueSaveGate();
+
 export async function botStart(scenarioId: string): Promise<BotStatus> {
+  const failed = await steamQueueSaveGate.wait();
+  if (failed.has("enabled") || (failed.size > 0 && (await getConfig()).SteamRotationEnabled)) {
+    throw new Error("自动换号设置未保存成功；请返回检查并保存后再开始。");
+  }
   return call<BotStatus>("bot_start", { scenario_id: scenarioId });
 }
 
@@ -1150,6 +1157,9 @@ export interface SteamQueueView {
 }
 export const steamQueueAccounts = () => call<SteamAccountCard[]>("steam_queue_accounts");
 export const steamQueueStatus = () => call<SteamQueueView>("steam_queue_status");
-export const steamQueueSave = (enabled?: boolean, accounts?: string[], tasks?: string[], manualOrder?: boolean) =>
-  call<SteamQueueView>("steam_queue_save", { enabled, accounts, tasks, manualOrder });
+export const steamQueueSave = (enabled?: boolean, accounts?: string[], tasks?: string[], manualOrder?: boolean) => {
+  const args = { enabled, accounts, tasks, manualOrder };
+  const fields = (Object.keys(args) as (keyof typeof args)[]).filter((key) => args[key] !== undefined);
+  return steamQueueSaveGate.write(fields, () => call<SteamQueueView>("steam_queue_save", args));
+};
 export const steamQueueStop = () => call<SteamQueueView>("steam_queue_stop");
