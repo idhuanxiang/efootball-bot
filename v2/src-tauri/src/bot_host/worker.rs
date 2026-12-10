@@ -288,6 +288,8 @@ struct WindowsTickState {
     stale: Arc<Mutex<StaleTracker>>,
     /// 上次尝试重建捕获器的时刻（节流：失败后 5s 内不重复尝试，避免每拍重建）。
     last_rebuild_attempt: Option<Instant>,
+    capture_recovery_failures: usize,
+    capture_recovery_black: bool,
     /// 上次提示「重建时找不到游戏窗口」的时刻（每 60s 一条，不刷屏）。
     last_hwnd_gone: Option<Instant>,
     /// 游戏进程连续消失的起点（`None` = 在跑）。用进程表判存活，不用
@@ -915,6 +917,8 @@ fn worker_loop_windows(deps: LoopDeps) {
         capturer: tapping,
         stale,
         last_rebuild_attempt: None,
+        capture_recovery_failures: 0,
+        capture_recovery_black: false,
         last_hwnd_gone: None,
         game_gone_since: None,
         last_game_check: None,
@@ -1673,67 +1677,43 @@ fn worker_loop_windows_tick(
                 .unwrap_or(true)
         {
             tick.last_rebuild_attempt = Some(now);
-            // If frame delivery has also stopped, prefer the existing no-frame recovery.
             let recover_black = persistent_black && !no_frames;
-            // W3-B(a)：重建也走真实数据目录的偏好文件（与首选打开同口径），
-            // GDI 兜底同样如此——旧版两处都调默认目录版，AppData 兜底后
-            // 偏好文件会在两处目录各写一份、互相看不见。
-            let data_dir = tick.data_dir.clone();
-            // 先按进程重新定位窗口：游戏重启/重开后缓存的 `tick.hwnd` 已失效，
-            // 拿旧句柄重建只会连失败 3 次直接熔断停机（旧版即如此，15s 后停手，
-            // 日志表现为 `GetWindowRect 失败（窗口句柄可能已失效）`×3）。
-            // 找不到窗口时**不算失败**（不烧熔断额度、不刷屏）：游戏可能正在重启，
-            // 本拍照常走引擎逻辑（游戏退出/重启由引擎侧处理），5s 后再试。
             let rebuilt = match crate::tools::find_game_window() {
                 Some(h) => {
                     let hwnd = h.0 as isize;
-                    if hwnd != tick.hwnd {
-                        tick.hwnd = hwnd;
-                        tick.last_hwnd_gone = None;
-                        lock(state).push_log(
-                            "info",
-                            "捕获重建：游戏窗口已更换句柄，按新窗口重建捕获器".to_string(),
-                        );
+                    tick.last_hwnd_gone = None;
+                    if tick.capture_recovery_failures == 0 {
+                        tick.capture_recovery_black = recover_black;
                     }
-                    let alternate = if recover_black {
-                        let backend = if tick.backend_wgc { "gdi" } else { "wgc" };
-                        lock(state).push_log(
-                            "warn",
-                            format!("捕获持续黑屏：尝试切换到 {backend} 后端"),
-                        );
-                        // GDI needs a visible window. Return an off-screen game
-                        // window before trying it, and do not park it again this run.
-                        if backend == "gdi" && tick.parker.take().is_some() {
-                            tick.blind_unparked = true;
-                        }
-                        match v2_vision::open_capturer_with_data_dir(backend, hwnd, data_dir.clone())
-                        {
-                            Ok(c) => Some(c),
-                            Err(e) => {
-                                lock(state).push_log(
-                                    "warn",
-                                    format!("切换捕获后端失败：{e}；尝试常规重建"),
-                                );
-                                None
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    let opened = if let Some(c) = alternate {
-                        Ok(c)
-                    } else {
-                        let guard = lock(engine);
-                        match guard.as_ref() {
-                            Some(e) => e.open_capturer_with_data_dir(hwnd, &data_dir),
-                            None => break StopReason::EngineStop,
-                        }
-                    };
-                    Some(match opened {
-                        Ok(c) => Ok(c),
-                        // 回退链：GDI 后端（v2-vision agent 实现；失败时原样返回 Err）。
-                        Err(_) => v2_vision::open_capturer_with_data_dir("gdi", hwnd, data_dir),
-                    })
+                    let backend = capture_recovery::candidate(
+                        tick.capturer.backend_name(),
+                        tick.capture_recovery_black,
+                        tick.capture_recovery_failures,
+                    );
+                    let cause = if recover_black { "持续黑屏" } else { "无新帧" };
+                    lock(state).push_log("warn", format!("捕获{cause}：尝试 {backend}，等待首张可用画面"));
+                    // A screen-based backend should not probe an off-screen game.
+                    if backend != "wgc" && tick.parker.take().is_some() {
+                        tick.blind_unparked = true;
+                    }
+                    let result = v2_vision::open_capturer_with_data_dir(backend, hwnd, tick.data_dir.clone())
+                        .and_then(|mut capturer| {
+                            capture_recovery::require_usable_frame(
+                                Duration::from_millis(1500),
+                                || stop.load(Ordering::Acquire)
+                                    || tick.collection.as_ref().is_some_and(|run| run.is_cancelled()),
+                                |timeout| {
+                                    let Some((frame, black)) = capturer.next_frame_with_quality(timeout)? else {
+                                        return Ok(None);
+                                    };
+                                    let usable = !black && frame.w > 0 && frame.h > 0 && !frame.bgra.is_empty();
+                                    capturer.recycle(frame.bgra);
+                                    Ok(Some(usable))
+                                },
+                            )?;
+                            Ok((capturer, hwnd))
+                        });
+                    Some(result)
                 }
                 None => {
                     // 60s 一次提示（每 5s 一条会刷屏），继续等窗口回来。
@@ -1755,7 +1735,10 @@ fn worker_loop_windows_tick(
                 }
             };
             let outcome = match rebuilt {
-                Some(Ok(c)) => {
+                Some(Ok((c, hwnd))) => {
+                    tick.hwnd = hwnd;
+                    tick.capture_recovery_failures = 0;
+                    lock(state).push_log("info", format!("捕获已恢复：{} 已收到可用画面", c.backend_name()));
                     tick.backend_wgc = c.backend_name() == "wgc";
                     if !matches!(c.backend_name(), "wgc" | "gdi") {
                         let _ = tick.parker.take();
@@ -1767,11 +1750,16 @@ fn worker_loop_windows_tick(
                     );
                     tick.stale
                         .lock()
-                        .map(|mut s| s.note_rebuild(true, now))
+                        .map(|mut s| s.note_rebuild(true, Instant::now()))
                         .unwrap_or(frame_ring::RebuildOutcome::Ok)
                 }
+                Some(Err(_)) if stop.load(Ordering::Acquire)
+                    || tick.collection.as_ref().is_some_and(|run| run.is_cancelled()) => {
+                    break StopReason::UserStop;
+                }
                 Some(Err(e)) => {
-                    lock(state).push_log("warn", format!("捕获重建失败：{e}"));
+                    tick.capture_recovery_failures = tick.capture_recovery_failures.saturating_add(1);
+                    lock(state).push_log("warn", format!("捕获重建未通过首帧验证：{e}"));
                     tick.stale
                         .lock()
                         .map(|mut s| s.note_rebuild(false, now))
@@ -1985,6 +1973,9 @@ fn worker_loop_windows_tick(
                 }
                 // G24：停靠盲视看门狗（每拍检查，间隔 ≥1s 才计一次）。
                 let fresh_frame_black = tick.capturer.take_frame_black();
+                if fresh_frame_black == Some(false) {
+                    tick.capture_recovery_failures = 0;
+                }
                 if tick.parker.is_some()
                     && !tick.backend_wgc
                     && !tick.blind_unparked

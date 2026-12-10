@@ -219,6 +219,8 @@ impl StaleTracker {
     /// 同一帧既更新取帧活性，也更新画面质量；一张正常帧即清除黑帧证据。
     pub fn note_frame_quality(&mut self, now: Instant, black: bool) {
         if !black {
+            // A real healthy frame ends a failed recovery episode.
+            self.failures = 0;
             self.note_frame(now);
             return;
         }
@@ -250,7 +252,7 @@ impl StaleTracker {
 
     /// 记一次重建结果，返回是否熔断。
     /// - 成功：失败计数清零；3 分钟窗口内重建 ≥3 次 → 熔断；
-    /// - 失败：连续失败 ≥3 次 → 熔断。
+    /// - 失败：同一次无可用帧期间连续失败 ≥3 次 → 熔断。
     pub fn note_rebuild(&mut self, ok: bool, now: Instant) -> RebuildOutcome {
         if ok {
             self.failures = 0;

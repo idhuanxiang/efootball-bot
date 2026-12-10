@@ -34,6 +34,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use v2_core::AppConfig;
 
 mod diagnostics;
+mod stall_summary;
 mod readiness_probe;
 pub mod updates;
 
@@ -2603,6 +2604,38 @@ fn write_diag_report(
     write_text(&log_path, &redactor.text(&log_text))?;
     files.push(log_path);
     files.push(write_navigation_report(host, dir, &redactor)?);
+    let status = host.status();
+    let preview = host.latest_preview_frame();
+    let frame = match preview.as_ref() {
+        Some(frame) => {
+            let how = if frame.black { "黑帧" } else { "非黑帧" };
+            match frame.at.elapsed() {
+                Ok(age) if age >= std::time::Duration::from_secs(10) =>
+                    format!("{how}，已陈旧（{} 秒前）", age.as_secs()),
+                Ok(age) => format!("{how}，{} 毫秒前", age.as_millis()),
+                Err(_) => format!("{how}，系统时钟变化，帧龄未知"),
+            }
+        }
+        None => "没有可用的预览快照".to_string(),
+    };
+    let summary = stall_summary::render(stall_summary::Snapshot {
+        phase: status.session_phase,
+        screen: status.current_screen.as_deref(),
+        action: status.last_action.as_deref(),
+        navigation: status.navigation.as_ref().map(|n| stall_summary::Navigation {
+            expected: n.expected,
+            observed: n.observed,
+            from: n.from,
+            focus_before: n.focus_before,
+            focus_after: n.focus_after,
+        }),
+        frame: &frame,
+        issue: status.last_error.as_deref()
+            .or_else(|| status.recent_issue.as_ref().map(|entry| entry.message.as_str())),
+    });
+    let summary_path = dir.join("stall-summary.txt");
+    write_text(&summary_path, &redactor.text(&summary))?;
+    files.push(summary_path);
     let env_path = dir.join("env.txt");
     let mut env = env_info();
     if let Some(n) = note.as_deref() {

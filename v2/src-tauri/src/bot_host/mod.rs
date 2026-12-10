@@ -40,6 +40,8 @@ mod diagnostic_queue;
 mod diagnostics;
 pub(crate) mod collection;
 mod preview_lifecycle;
+#[cfg(any(windows, test))]
+mod capture_recovery;
 mod preview_read;
 #[cfg(any(windows, test))]
 mod match_archive;
