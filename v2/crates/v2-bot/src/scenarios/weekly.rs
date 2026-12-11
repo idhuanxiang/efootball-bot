@@ -2014,7 +2014,13 @@ impl WeeklyScenario {
             if obs.evidence_stale || obs.mostly_black {
                 return Some(BotAction::Wait(300));
             }
-            if self.challenge_attempts < 3 {
+            // A clearly highlighted, unlocked first visible card gives us
+            // enough evidence to start returning left. Waiting for 01 here
+            // does not change that safe move. Uncertain layouts keep the wait.
+            if self.challenge_attempts < 3
+                && self.challenge_probe == ChallengeProbe::Ready
+                && !Self::challenge_first_focus(obs)
+            {
                 self.challenge_attempts += 1;
                 return Some(BotAction::Wait(800));
             }
@@ -2097,8 +2103,16 @@ impl WeeklyScenario {
         self.challenge_pending = Some(card.index);
         self.challenge_entry_tries += 1;
         self.challenge_entry_waits = 0;
-        // 卡号是全清单编号，滚屏后也从首卡按编号定位。
+        // 局部补读若在归位后认出 01，焦点仍在首卡时不用再左移六次。
         self.challenge_tail_probes = 0;
+        if card.index == 1 && card.slot == 0
+            && matches!(self.challenge_probe, ChallengeProbe::Homed(_))
+            && Self::challenge_first_focus(obs)
+        {
+            self.challenge_probe = ChallengeProbe::Consumed;
+            return Some(BotAction::Confirm);
+        }
+        // 卡号是全清单编号，滚屏后也从首卡按编号定位。
         self.seq.push_n(BotAction::DpadLeft, self.challenge_highest.max(6) as usize);
         self.seq.push_n(BotAction::DpadRight, (card.index - 1) as usize);
         self.seq.push(BotAction::Confirm);
@@ -2179,8 +2193,10 @@ impl Scenario for WeeklyScenario {
         let page = classify_weekly(obs);
         if self.phase == WkPhase::ChallengeList
             && page == WkScreen::ChallengeList
-            && ((self.challenge_probe == ChallengeProbe::Ready && self.challenge_attempts < 3)
-                || (matches!(self.challenge_probe, ChallengeProbe::Homed(_)) && self.seq.is_empty()))
+            // Only reread once the left-alignment sequence has finished;
+            // when this request is allowed, the next step acts on the result.
+            && matches!(self.challenge_probe, ChallengeProbe::Homed(_))
+            && self.seq.is_empty()
             && self.challenge_pending.is_none()
             && self.challenge_tried.is_empty()
             && self.challenge_checked.is_empty()

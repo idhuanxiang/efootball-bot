@@ -220,14 +220,13 @@ fn weekly_challenge_unreadable_first_card_replays_visual_focus_and_bounded_recov
     let begin = |obs: &Observation| {
         let mut scenario = WeeklyScenario::new();
         assert_eq!(scenario.step(obs, &c), BotAction::Wait(800));
-        assert!(scenario.ui_ocr_request(obs, &c).is_some());
-        for _ in 0..3 {
-            assert_eq!(scenario.step(obs, &c), BotAction::Wait(800));
-        }
+        assert!(scenario.ui_ocr_request(obs, &c).is_none(), "no crop before left alignment");
         for _ in 0..6 {
             assert_eq!(scenario.step(obs, &c), BotAction::DpadLeft);
+            assert!(scenario.ui_ocr_request(obs, &c).is_none(), "do not crop while moving");
         }
         assert_eq!(scenario.step(obs, &c), BotAction::Wait(650));
+        assert!(scenario.ui_ocr_request(obs, &c).is_some(), "one opportunity after alignment");
         scenario
     };
 
@@ -243,6 +242,22 @@ fn weekly_challenge_unreadable_first_card_replays_visual_focus_and_bounded_recov
     let mut scenario = begin(&partial);
     assert_eq!(scenario.step(&partial, &c), BotAction::Confirm.with_wait(1800));
     assert!(scenario.suppress_popup_brain(&Observation::default()));
+    assert!(scenario.ui_ocr_request(&partial, &c).is_none(), "no crop after trial A");
+
+    let mut recovered = begin(&o);
+    let mut words = o.words.clone();
+    words.drain(1..3);
+    words.push(word("01", 0.10, 0.22, 0.11));
+    // Build a new observation so cached joined text cannot influence the fixture.
+    let known = Observation { words, probes: o.probes.clone(), ..Default::default() };
+    assert_eq!(recovered.step(&known, &c), BotAction::Confirm, "already aligned: no second six-left sequence");
+
+    let mut locked = begin(&o);
+    let mut locked_frame = o.clone();
+    locked_frame.probes.weekly_challenge_locks[0] = true;
+    assert!(locked.ui_ocr_request(&locked_frame, &c).is_none());
+    assert_eq!(locked.step(&locked_frame, &c), BotAction::Wait(650));
+
     let stale = Observation { evidence_stale: true, ..o.clone() };
     assert_eq!(scenario.step(&stale, &c), BotAction::Wait(300));
     // One genuinely wrong frame amid transition noise is insufficient.
