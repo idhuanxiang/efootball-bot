@@ -185,15 +185,20 @@ fn now_ms() -> u64 {
 /// `Wait` 表达同一节奏，告警日志归调用方）。
 const BLACK_STREAK_SUSTAINED: u32 = 3;
 
-/// 输入链路已死时的停机原因（C# `InputLivenessProbe.DeadMessage` 同款文案）。
-///
-/// 只说人话与处理办法，不带堆栈：这不是程序 bug，是系统输入转发层卡死。
-/// 2026-12-05 之前这里什么都没有，用户只看到「已停止」以为程序坏了。
-pub const INPUT_DEAD_NOTE: &str = "游戏没有收到任何手柄输入：同一页面文字卡住超过 45 秒，\
-期间按方向键 / A / B 都没有反应。挂机已停止，避免继续盲按。\
-常见原因：掌机/笔记本睡眠唤醒后 Steam Input 转发层卡死。\
-处理办法：完全退出 Steam（托盘右键→退出）后重新打开游戏再试，必要时重启电脑；\
-也可在 Steam 库右键 eFootball → 属性 → 控制器，停用 Steam Input。";
+/// 进度保护停机的触发条件，不是手柄、游戏或捕获链路的根因诊断。
+pub const INPUT_DEAD_NOTE: &str = "进度保护已停止挂机：持续未确认页面推进。原因未确认。";
+
+fn stall_observation(page: PageKind, actions: u32, elapsed: Duration, visual_changed: bool) -> String {
+    let visual = if visual_changed {
+        "观测到部分画面特征或焦点提示变化"
+    } else {
+        "采样的画面特征与焦点提示未观察到变化"
+    };
+    format!(
+        "连续 {} 秒识别文字未变，期间记录 {actions} 次操作（界面={page:?}）；{visual}。无法据此确认游戏是否收到输入。",
+        elapsed.as_secs()
+    )
+}
 
 /// 引擎主循环的节拍：捕获取帧超时（毫秒）。心跳 200ms 的节拍锚点。
 const CAPTURE_TIMEOUT_MS: u32 = 200;
@@ -1535,7 +1540,11 @@ impl BotEngine {
             self.stop_note = Some(
                 self.scenarios[i]
                     .stop_reason()
-                    .unwrap_or_else(|| "场景判定任务已完成，自动停止挂机".to_string()),
+                    .unwrap_or_else(|| if self.task_completed {
+                        "已确认达成场景目标，自动停止挂机".to_string()
+                    } else {
+                        "场景请求停止，未提供具体原因；任务完成状态未确认".to_string()
+                    }),
             );
             if restart {
                 out.restart_requested = true;
@@ -2162,25 +2171,17 @@ impl BotEngine {
                         {
                             self.last_stall_diag_at = Some(Instant::now());
                             let scenario = self.active.map(|i| self.scenarios[i].id()).unwrap_or("-");
-                            if self.liveness_visual_changed {
-                                self.diag_logs.push(format!(
-                                    "[根因告警] 同页（{page:?}）已操作 {} 次超过 {}s 画面有变化但界面未推进；尚不能确认焦点是否移动、游戏是否接受按键（模块={scenario}）",
-                                    self.liveness_actions,
-                                    elapsed.as_secs()
-                                ));
-                            } else {
-                                self.diag_logs.push(format!(
-                                    "[根因告警] 同页（{page:?}）已操作 {} 次超过 {}s 画面未更新；尚不能区分游戏卡顿与画面捕获停滞（模块={scenario}）",
-                                    self.liveness_actions,
-                                    elapsed.as_secs()
-                                ));
-                            }
+                            let evidence = stall_observation(page, self.liveness_actions, elapsed, self.liveness_visual_changed);
+                            self.diag_logs.push(format!(
+                                "[进度告警] {evidence} 原因未确认（模块={scenario}）"
+                            ));
                         }
                         if elapsed >= Duration::from_secs(45) && self.liveness_actions >= 3
                         {
                             self.input_not_responding = true;
                             self.stopped = true;
-                            self.stop_note = Some(INPUT_DEAD_NOTE.to_string());
+                            let evidence = stall_observation(page, self.liveness_actions, elapsed, self.liveness_visual_changed);
+                            self.stop_note = Some(format!("{INPUT_DEAD_NOTE} 观测：{evidence}"));
                             return BotAction::Nothing;
                         }
                     }
@@ -3122,7 +3123,7 @@ impl BotEngine {
             self.last_loop_diag_at = Some(now);
             let scenario = self.active.map(|i| self.scenarios[i].id()).unwrap_or("-");
             self.diag_logs.push(format!(
-                "[根因告警] 检测到跨页循环（{p0:?} ↔ {p1:?} 连续往返），当前模块={scenario}，疑似误入或退回死循环"
+                "[进度告警] 跨页循环：界面识别结果在 {p0:?} ↔ {p1:?} 之间多次交替；无法仅凭记录区分实际切页与识别波动（模块={scenario}）。原因未确认。"
             ));
         }
     }
@@ -3782,6 +3783,17 @@ impl BotEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stagnation_diagnostic_records_evidence_without_guessing_the_cause() {
+        let stable = stall_observation(PageKind::HasConfirm, 3, Duration::from_secs(45), false);
+        assert!(stable.contains("45 秒") && stable.contains("3 次操作"));
+        assert!(stable.contains("采样的画面特征与焦点提示未观察到变化"));
+        let changed = stall_observation(PageKind::HasConfirm, 4, Duration::from_secs(46), true);
+        assert!(changed.contains("观测到部分画面特征或焦点提示变化"));
+        assert!(changed.contains("无法据此确认游戏是否收到输入"));
+        assert!(INPUT_DEAD_NOTE.contains("原因未确认"));
+    }
 
     #[test]
     fn frame_transition_policy_tracks_hub_recovery_and_dialogs_but_not_match_input() {
@@ -5688,7 +5700,7 @@ mod tests {
             outcome
                 .logs
                 .iter()
-                .any(|l| l.contains("[根因告警]") && l.contains("跨页循环")),
+                .any(|l| l.contains("[进度告警]") && l.contains("跨页循环") && l.contains("原因未确认")),
             "expected cross-page loop warning, got {:?}",
             outcome.logs
         );
@@ -5713,7 +5725,7 @@ mod tests {
         let _ = engine.tick(&obs);
         let first = engine.poll_side_channels();
         assert!(
-            first.logs.iter().any(|l| l.contains("画面未更新")),
+            first.logs.iter().any(|l| l.contains("画面特征与焦点提示未观察到变化") && l.contains("原因未确认")),
             "expected static frame attribution, got {:?}",
             first.logs
         );
@@ -5723,9 +5735,16 @@ mod tests {
         let _ = engine.tick(&obs);
         let second = engine.poll_side_channels();
         assert!(
-            second.logs.iter().any(|l| l.contains("画面有变化但界面未推进")),
+            second.logs.iter().any(|l| l.contains("部分画面特征或焦点提示变化") && l.contains("原因未确认")),
             "expected visual-changed attribution, got {:?}",
             second.logs
         );
+
+        engine.liveness_since = Some(Instant::now() - Duration::from_secs(45));
+        assert_eq!(engine.tick(&obs), BotAction::Nothing);
+        assert!(engine.is_stopped());
+        let note = engine.take_stop_note().expect("progress stop records its trigger");
+        assert!(note.contains("原因未确认") && note.contains("3 次操作"));
+        assert!(!note.contains("Steam Input") && !note.contains("没有收到任何"));
     }
 }

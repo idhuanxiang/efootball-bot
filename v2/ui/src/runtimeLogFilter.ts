@@ -79,7 +79,7 @@ export function passesQuietRuntimeLog(entry: { level: string; message: string })
   const rank = levelRank(entry.level);
   if (rank >= 4 || isSuccessLevel(entry.level)) return true;
   const { tag, body } = splitLogTag(entry.message);
-  if (rank >= 3 && tag === "[根因告警]") return true;
+  if (rank >= 3 && (tag === "[进度告警]" || tag === "[根因告警]")) return true;
   return !isTechnicalLogTag(tag) && !isRoutineLogBody(body) && QUIET_MILESTONE_RE.test(entry.message);
 }
 

@@ -3444,7 +3444,7 @@ fn apply_side_channel(st: &mut HostState, outcome: &SideChannelOutcome) {
     }
     // G15②：场景子流程攒下的日志行（满级换人巡逻逐人日志等）。
     for line in &outcome.logs {
-        if line.starts_with("[根因告警]") {
+        if line.starts_with("[进度告警]") || line.starts_with("[根因告警]") {
             st.push_log_full(
                 "warn",
                 LogFields {
@@ -3647,6 +3647,10 @@ fn session_terminal_line(st: &HostState, reason: StopReason) -> (&'static str, S
         if let Some(e) = &st.last_error {
             msg.push_str(&format!(" · 最后错误：{e}"));
         }
+    }
+    if reason == StopReason::EngineStop {
+        let detail = st.stop_reason.as_deref().unwrap_or("未记录具体触发条件");
+        msg.push_str(&format!(" · 停机触发条件：{detail}"));
     }
     (reason.level(st), msg)
 }
@@ -4701,6 +4705,22 @@ mod tests {
             "生命周期日志不应刷屏，实际 {} 条",
             logs.len()
         );
+    }
+
+    #[test]
+    fn session_terminal_reports_the_engine_trigger_without_reusing_an_old_error() {
+        let mut st = HostState::default();
+        st.last_error = Some("较早的捕获失败".into());
+        let (_, unknown) = session_terminal_line(&st, StopReason::EngineStop);
+        assert!(unknown.contains("停机触发条件：未记录具体触发条件"));
+        assert!(!unknown.contains("较早的捕获失败"));
+
+        st.stop_reason = Some("进度保护已停止挂机：原因未确认".into());
+        let (_, known) = session_terminal_line(&st, StopReason::EngineStop);
+        assert!(known.contains("停机触发条件：进度保护已停止挂机：原因未确认"));
+        let (_, manual) = session_terminal_line(&st, StopReason::UserStop);
+        assert!(manual.contains("原因=用户停止"));
+        assert!(!manual.contains("进度保护"));
     }
 
     /// G31：一次启停在文件里留下配对的会话开始/终态行（Linux 走降级循环，

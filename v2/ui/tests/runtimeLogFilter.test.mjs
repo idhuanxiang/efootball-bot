@@ -61,6 +61,9 @@ test("quiet keeps milestones and actionable faults without per-frame output", ()
   assert.equal(quiet(started), true);
   assert.equal(formatQuiet(started), "[比赛] 第 5 场开始");
   assert.equal(quiet({ level: "warn", message: "[根因告警] 页面没有推进" }), true);
+  const observed = { level: "warn", message: "[进度告警] 界面识别结果交替，原因未确认" };
+  assert.equal(quiet(observed), true);
+  assert.equal(formatQuiet(observed), observed.message);
   assert.equal(quiet({ level: "error", message: "识别失败" }), true);
   assert.equal(quiet({ level: "info", message: "[OCR原文] 比赛开始" }), false);
   assert.equal(quiet({ level: "debug", message: "比赛开始" }), false);
