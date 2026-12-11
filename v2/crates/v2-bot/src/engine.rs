@@ -3376,6 +3376,7 @@ impl BotEngine {
             sink: pad,
             submit: Duration::ZERO,
             pressed_at: None,
+            released_at: None,
         };
         let action = if hub_confirm_without_focus || ((obs.evidence_stale || obs.mostly_black)
             && !matches!(action.inner(), BotAction::Nothing | BotAction::Wait(_))
@@ -3384,6 +3385,8 @@ impl BotEngine {
         } else {
             action
         };
+        let scenario_transition = self.active.filter(|_| action.is_confirm())
+            .and_then(|i| self.scenarios[i].pending_ui_transition());
         let policy = std::mem::take(&mut self.confirm_pacing);
         let is_deferred = policy.deferred(&action) && !self.cfg.dry_run;
         let mut timing_release = None;
@@ -3403,8 +3406,13 @@ impl BotEngine {
             self.execute(action.clone(), &mut measured);
             action
         };
+        if let Some(released_at) = measured.released_at.filter(|_| scenario_transition.is_some()) {
+            source.discard_frames_before(released_at);
+        }
         if let (Some(pressed_at), Some(expected)) = (measured.pressed_at, expected) {
-            source.discard_frames_before(pressed_at);
+            if scenario_transition.is_none() || measured.released_at.is_none() {
+                source.discard_frames_before(pressed_at);
+            }
             let event = NavigationEvent {
                 frame: self.observation_sequence,
                 captured_at_ms,
@@ -3433,9 +3441,12 @@ impl BotEngine {
             // Only trace confirmed match destinations where validation is known.
             // Other UI changes are observations, not evidence a key was consumed.
             if (is_deferred && timing_release.is_some())
+                || scenario_transition.is_some()
                 || (self.last_page == PageKind::MatchStartPage && action.is_confirm())
             {
-                self.timing_pending = Some(ActionTiming { origin, pressed, released: timing_release });
+                self.timing_pending = Some(ActionTiming {
+                    origin, pressed, released: timing_release.or(measured.released_at), scenario_transition,
+                });
             }
         }
         if measured.pressed_at.is_some() && !matches!(action.inner(), BotAction::IdleTap) {
@@ -3551,7 +3562,15 @@ impl BotEngine {
                 Some(trace.render(None, "超时或缺少出帧时间"))
             } else if trace.is_post_input(next)
                 && fresh_ocr && !obs.mostly_black && !obs.evidence_stale
-                && Self::confirmed_match_destination(frame_page.get(&self.match_brain), &obs, true)
+                && (if let Some(label) = trace.scenario_transition {
+                    self.active.is_some_and(|i| {
+                        let scenario = &self.scenarios[i];
+                        scenario.pending_ui_transition() == Some(label)
+                            && scenario.ui_transition_reached(&obs)
+                    })
+                } else {
+                    Self::confirmed_match_destination(frame_page.get(&self.match_brain), &obs, true)
+                })
             {
                 Some(trace.render(Some(next), ""))
             } else { None };
@@ -3613,6 +3632,8 @@ impl BotEngine {
         if action == BotAction::Wait(VERIFIED_POPUP_RECHECK_MS)
             || self.confirm_watch.is_some()
             || self.next_input_at.is_some()
+            || (matches!(action, BotAction::Wait(_))
+                && self.active.is_some_and(|i| self.scenarios[i].pending_ui_transition().is_some()))
         {
             // New pixels can trigger an early OCR read without changing the
             // normal sampling interval or polling an unchanged frame faster.

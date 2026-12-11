@@ -420,3 +420,33 @@ fn weekly_difficulty_modal_follows_real_highlight_in_both_tiers() {
         assert!(!scenario.step(&enter, &cfg).is_confirm());
     }
 }
+
+#[test]
+fn weekly_intro_and_next_screen_replay_without_back_or_second_confirm() {
+    // Independently reviewed game screenshots. This order defines a controlled
+    // test, not a claim that they were captured in the same live session.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let cfg = AppConfig { ocr_tier: tier, ..AppConfig::default() };
+        let mut vision = Vision::from_models_dir(
+            &root.join("src/EfootballBot/models"),
+            default_ep(),
+            VisionOptions { tier, line_reread: false, ..VisionOptions::default() },
+        ).unwrap();
+        assert_eq!(vision.ocr_tier(), tier);
+        let intro = observe(&mut vision, &cfg, &root, "challenge_intro.png");
+        let next = observe(&mut vision, &cfg, &root, "challenge_list.png");
+        assert_eq!(classify_weekly(&intro), WkScreen::EventIntro, "{tier:?}");
+        assert_eq!(classify_weekly(&next), WkScreen::ChallengeList, "{tier:?}");
+        let mut scenario = WeeklyScenario::new();
+        assert_eq!(scenario.step(&intro, &cfg), BotAction::Confirm.with_wait(180));
+        // One incomplete/black observation must not repeat A or cause a B.
+        assert_eq!(
+            scenario.step(&Observation { mostly_black: true, ..Default::default() }, &cfg),
+            BotAction::Wait(250),
+        );
+        assert_eq!(scenario.step(&intro, &cfg), BotAction::Wait(250));
+        assert_eq!(scenario.step(&next, &cfg), BotAction::Wait(800));
+        assert!(scenario.take_pending_logs().iter().any(|line| line.contains("入场成功")));
+    }
+}

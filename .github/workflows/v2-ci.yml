@@ -55,6 +55,9 @@ jobs:
       - name: Verify release publish order without publishing
         run: python -B -m unittest discover -s tools -p test_publish_v2_release.py
 
+      - name: Test offline feedback archive triage
+        run: python -B -m unittest discover -s tools -p test_triage_v2_feedback.py
+
       - name: Setup .NET for the offline differential patch generator
         uses: actions/setup-dotnet@v4
         with:

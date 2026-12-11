@@ -64,6 +64,12 @@ pub trait Scenario: Send {
         false
     }
 
+    /// Label of a pending UI transition following a scenario-owned confirm.
+    fn pending_ui_transition(&self) -> Option<&'static str> { None }
+
+    /// A current observation independently identifies a destination for that transition.
+    fn ui_transition_reached(&self, _obs: &Observation) -> bool { false }
+
     /// 是否请求停机（买完/训完/刷完/熔断/场次达标）。
     fn should_stop(&self) -> bool {
         false

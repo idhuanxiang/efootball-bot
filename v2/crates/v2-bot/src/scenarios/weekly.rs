@@ -97,6 +97,14 @@ pub enum WkScreen {
     AutoConfigOptions,
 }
 
+const INTRO_RECHECK_MS: u64 = 180;
+
+fn is_intro_destination(wk: WkScreen) -> bool {
+    matches!(wk, WkScreen::ChallengeList | WkScreen::EventDifficulty | WkScreen::EventHome
+        | WkScreen::TeamEffortHome | WkScreen::EntryPopup | WkScreen::ChallengeUnlockPopup
+        | WkScreen::PlayerCardRestrictPopup | WkScreen::RegionSelect | WkScreen::TeamSelect)
+}
+
 /// 该分类是否「只可能出现在周活动板块」。
 ///
 /// `classify_weekly` 里有几类界面是所有模块共用的（比赛历史页、选球队/选地区、
@@ -621,7 +629,10 @@ pub struct WeeklyScenario {
     launch_nudge: i32,
     focus_miss_at_advice: bool,
     blacklist_escape: i32,
-    intro_enter_tries: i32,
+    intro_moves: u8,
+    intro_submissions: u8,
+    intro_pending: Option<(Instant, bool)>,
+    intro_back_pending: Option<Instant>,
     entry_retry_slot: Option<i32>,
     entry_list_returns: u8,
     entry_log_state: Option<EntryLogState>,
@@ -702,7 +713,10 @@ impl WeeklyScenario {
             launch_nudge: 0,
             focus_miss_at_advice: false,
             blacklist_escape: 0,
-            intro_enter_tries: 0,
+            intro_moves: 0,
+            intro_submissions: 0,
+            intro_pending: None,
+            intro_back_pending: None,
             entry_retry_slot: None,
             entry_list_returns: 0,
             entry_log_state: None,
@@ -945,7 +959,7 @@ impl WeeklyScenario {
             self.entry_retry_slot = Some(self.slot_index);
             self.entry_list_returns = 0;
         }
-        self.intro_enter_tries = 0;
+        self.reset_intro_entry();
         self.logs.push(format!(
             "[每周活动] 活动列表：准备进入第 {} 张活动卡，等待入场页面",
             self.slot_index + 1
@@ -980,38 +994,95 @@ impl WeeklyScenario {
         }
     }
 
-    /// 对齐 C 版入场节奏。确认是介绍页后，不用全屏的「关闭」字样触发 B。
+    fn reset_intro_entry(&mut self) {
+        self.intro_moves = 0;
+        self.intro_submissions = 0;
+        self.intro_pending = None;
+        self.intro_back_pending = None;
+    }
+
+    fn stop_intro_entry(&mut self, reason: &str) -> BotAction {
+        self.stop_requested = true;
+        let note = format!("每周活动介绍页：{reason}，已停止，未继续按键");
+        self.logs.push(format!("[每周活动] {note}"));
+        self.stop_reason = Some(note);
+        self.intro_pending = None;
+        self.intro_back_pending = None;
+        BotAction::Nothing
+    }
+
     fn press_intro_enter(&mut self, obs: &Observation) -> BotAction {
         use crate::probes::WeeklyIntroFocus;
+        if obs.evidence_stale || obs.mostly_black {
+            return BotAction::Wait(250);
+        }
         let focus = obs.probes.weekly_intro_focus;
-        let move_up = focus == WeeklyIntroFocus::Detail
-            || (focus == WeeklyIntroFocus::Unknown && self.intro_enter_tries >= 4);
-        self.intro_enter_tries += 1;
-        match focus {
-            WeeklyIntroFocus::Enter => self.note_entry_state(
-                EntryLogState::EnterFocused,
-                "已识别「进入」高亮，按 A 确认，等待下一页",
-            ),
-            WeeklyIntroFocus::Detail => self.note_entry_state(
-                EntryLogState::DetailsFocused,
-                "焦点在「详情」，先上移，再确认进入",
-            ),
-            WeeklyIntroFocus::Unknown => self.note_entry_state(
-                EntryLogState::FocusUnclear,
-                "已识别介绍页，暂未确认按钮焦点，将继续尝试进入",
-            ),
+        if focus == WeeklyIntroFocus::Detail {
+            if self.intro_moves >= 2 {
+                return self.stop_intro_entry("焦点仍在「详情」");
+            }
+            self.intro_moves += 1;
+            self.note_entry_state(EntryLogState::DetailsFocused, "焦点在「详情」，先上移，再看焦点");
+            return BotAction::DpadUp;
         }
-        if move_up {
-            self.seq.push(BotAction::DpadUp);
-            self.seq.push(BotAction::Confirm.with_wait(2600));
+        if self.intro_submissions >= 2
+            || (self.intro_submissions > 0 && focus != WeeklyIntroFocus::Enter)
+        {
+            return self.stop_intro_entry("按 A 后未识别到下一页");
+        }
+        self.intro_submissions += 1;
+        self.intro_pending = Some((Instant::now(), false));
+        if focus == WeeklyIntroFocus::Enter {
+            self.note_entry_state(EntryLogState::EnterFocused, "已识别「进入」高亮，按 A 后观察下一页");
         } else {
-            self.seq.push(BotAction::Confirm.with_wait(2500));
+            self.note_entry_state(EntryLogState::FocusUnclear, "介绍页已识别，焦点不明确，试按一次 A");
         }
-        self.seq.next().unwrap_or(BotAction::Nothing)
+        BotAction::Confirm.with_wait(INTRO_RECHECK_MS)
+    }
+
+    // Known destinations can proceed immediately. A weak/blank frame is not a
+    // wrong destination. Keep the old settling budget before retrying.
+    fn verify_intro_entry(&mut self, wk: WkScreen, obs: &Observation) -> Option<BotAction> {
+        let fresh = !obs.evidence_stale && !obs.mostly_black;
+        if let Some(started) = self.intro_back_pending {
+            if fresh && matches!(wk, WkScreen::EventIntro | WkScreen::EventsList) {
+                self.intro_back_pending = None;
+                return None;
+            }
+            if started.elapsed() >= Duration::from_secs(6) {
+                return Some(self.stop_intro_entry("按 B 后未确认返回"));
+            }
+            return Some(BotAction::Wait(250));
+        }
+        let (started, detail_seen) = self.intro_pending?;
+        let age = started.elapsed();
+        if fresh && is_intro_destination(wk) {
+            self.reset_intro_entry();
+            return None;
+        }
+        if fresh && wk == WkScreen::None && is_intro_detail_panel(obs) {
+            if detail_seen && age >= Duration::from_millis(650) {
+                self.intro_pending = None;
+                self.intro_back_pending = Some(Instant::now());
+                return Some(self.close_intro_details());
+            }
+            self.intro_pending = Some((started, true));
+        } else {
+            self.intro_pending = Some((started, false));
+        }
+        if fresh && age >= Duration::from_millis(2500)
+            && matches!(wk, WkScreen::EventIntro | WkScreen::EventsList)
+        {
+            self.intro_pending = None;
+            return None;
+        }
+        if age >= Duration::from_secs(8) {
+            return Some(self.stop_intro_entry("按 A 后未确认到达下一页"));
+        }
+        Some(BotAction::Wait(250))
     }
 
     fn close_intro_details(&mut self) -> BotAction {
-        self.intro_enter_tries = self.intro_enter_tries.max(4);
         self.logs.push("[周活动] 确认是活动说明页，按 B 关闭并重新确认「进入」焦点".into());
         BotAction::Back.with_wait(2200)
     }
@@ -1321,7 +1392,7 @@ impl WeeklyScenario {
             }
             WkScreen::EventHome | WkScreen::TeamEffortHome => {
                 self.logs.push("[每周活动] 入场成功：已识别活动主页".into());
-                self.intro_enter_tries = 0;
+                self.reset_intro_entry();
                 self.set_phase(WkPhase::AtHome);
                 Some(BotAction::Wait(600))
             }
@@ -2193,8 +2264,18 @@ impl Scenario for WeeklyScenario {
             || (self.phase == WkPhase::ChallengeList && self.challenge_attempts != 0)
     }
 
+    fn pending_ui_transition(&self) -> Option<&'static str> {
+        self.intro_pending.map(|_| "每周活动介绍页 → 入场")
+    }
+
+    fn ui_transition_reached(&self, obs: &Observation) -> bool {
+        self.intro_pending.is_some() && is_intro_destination(classify_weekly(obs))
+    }
+
     fn suppress_popup_brain(&self, obs: &Observation) -> bool {
-        if matches!(self.challenge_probe, ChallengeProbe::Awaiting { .. } | ChallengeProbe::BackSent)
+        if self.intro_pending.is_some()
+            || self.intro_back_pending.is_some()
+            || matches!(self.challenge_probe, ChallengeProbe::Awaiting { .. } | ChallengeProbe::BackSent)
             || self.difficulty_submit_polls.is_some()
             || self.difficulty_modal_submitted
             || (self.hub_step > 0 && self.seq.is_empty()) || classify_weekly(obs) != WkScreen::None
@@ -2236,6 +2317,9 @@ impl Scenario for WeeklyScenario {
         } else {
             MenuScreen::Unknown
         };
+        if let Some(action) = self.verify_intro_entry(wk, obs) {
+            return action;
+        }
         if let Some(action) = self.verify_challenge_probe(wk, ml, obs) {
             return action;
         }
@@ -2434,7 +2518,7 @@ impl Scenario for WeeklyScenario {
         if matches!(ml, MenuScreen::MatchStartPage | MenuScreen::InMatch) {
             self.launch_nudge = 0;
             self.focus_miss_at_advice = false;
-            self.intro_enter_tries = 0;
+            self.reset_intro_entry();
         }
         // Handoff：到中性页（或退出受阻 8 次以上）即交出目标。
         // B2：交接力时不置 `stop_requested`——停机信号会盖掉接力，引擎停机；
@@ -2553,14 +2637,51 @@ mod tests {
     fn weekly_intro_enters_highlighted_button_even_with_unrelated_close_text() {
         use crate::probes::WeeklyIntroFocus;
         let mut scenario = WeeklyScenario::new();
-        scenario.intro_enter_tries = 5;
         let mut frame = obs(vec![w("进入", 0.24, 0.73), w("详情", 0.25, 0.83), w("关闭", 0.85, 0.11)]);
         frame.probes.weekly_intro_focus = WeeklyIntroFocus::Enter;
         assert_eq!(classify_weekly(&frame), WkScreen::EventIntro);
-        assert_eq!(scenario.press_intro_enter(&frame), BotAction::Confirm.with_wait(2500));
+        assert_eq!(scenario.press_intro_enter(&frame), BotAction::Confirm.with_wait(INTRO_RECHECK_MS));
         frame.probes.weekly_intro_focus = WeeklyIntroFocus::Detail;
         assert_eq!(scenario.press_intro_enter(&frame), BotAction::DpadUp);
-        assert_eq!(scenario.seq.next(), Some(BotAction::Confirm.with_wait(2600)));
+        assert!(scenario.seq.is_empty(), "recheck focus instead of queuing A");
+    }
+
+    #[test]
+    fn weekly_intro_backs_once_only_after_confirmed_details() {
+        let mut scenario = WeeklyScenario::new();
+        let mut frame = obs(vec![w("进入", 0.24, 0.73), w("详情", 0.25, 0.83)]);
+        assert!(scenario.press_intro_enter(&frame).is_confirm());
+        let start = Instant::now() - Duration::from_millis(800);
+        scenario.intro_pending = Some((start, false));
+        let mut details = obs(vec![w("关闭", 0.10, 0.05); 8]);
+        assert!(is_intro_detail_panel(&details));
+        assert_eq!(scenario.verify_intro_entry(WkScreen::None, &details), Some(BotAction::Wait(250)));
+        details.evidence_stale = true;
+        assert_eq!(scenario.verify_intro_entry(WkScreen::None, &details), Some(BotAction::Wait(250)));
+        details.evidence_stale = false;
+        assert_eq!(scenario.verify_intro_entry(WkScreen::None, &details), Some(BotAction::Wait(250)));
+        assert_eq!(scenario.verify_intro_entry(WkScreen::None, &details), Some(BotAction::Back.with_wait(2200)));
+        assert_eq!(scenario.verify_intro_entry(WkScreen::None, &details), Some(BotAction::Wait(250)));
+        assert_eq!(scenario.verify_intro_entry(WkScreen::EventIntro, &frame), None);
+        frame.probes.weekly_intro_focus = crate::probes::WeeklyIntroFocus::Enter;
+        assert!(scenario.press_intro_enter(&frame).is_confirm());
+    }
+
+    #[test]
+    fn weekly_intro_times_out_without_guessing_or_repeat_confirm() {
+        let mut scenario = WeeklyScenario::new();
+        let intro = obs(vec![w("进入", 0.24, 0.73), w("详情", 0.25, 0.83)]);
+        assert!(scenario.press_intro_enter(&intro).is_confirm());
+        scenario.intro_pending = Some((Instant::now() - Duration::from_secs(3), false));
+        assert_eq!(scenario.verify_intro_entry(WkScreen::EventIntro, &intro), None);
+        assert_eq!(scenario.press_intro_enter(&intro), BotAction::Nothing);
+        assert!(scenario.stop_requested);
+
+        let mut scenario = WeeklyScenario::new();
+        assert!(scenario.press_intro_enter(&intro).is_confirm());
+        scenario.intro_pending = Some((Instant::now() - Duration::from_secs(9), false));
+        assert_eq!(scenario.verify_intro_entry(WkScreen::None, &Observation::default()), Some(BotAction::Nothing));
+        assert!(scenario.stop_requested);
     }
 
     #[test]
@@ -2570,11 +2691,11 @@ mod tests {
         scenario.set_phase(WkPhase::IntroPopups);
         let mut frame = obs(vec![w("进入", 0.24, 0.73), w("详情", 0.25, 0.83)]);
         frame.probes.weekly_intro_focus = WeeklyIntroFocus::Unknown;
-        assert_eq!(scenario.press_intro_enter(&frame), BotAction::Confirm.with_wait(2500));
-        assert_eq!(scenario.press_intro_enter(&frame), BotAction::Confirm.with_wait(2500));
+        assert_eq!(scenario.press_intro_enter(&frame), BotAction::Confirm.with_wait(INTRO_RECHECK_MS));
+        assert_eq!(scenario.verify_intro_entry(WkScreen::EventIntro, &frame), Some(BotAction::Wait(250)));
         assert_eq!(scenario.take_pending_logs().len(), 1);
         frame.probes.weekly_intro_focus = WeeklyIntroFocus::Enter;
-        assert_eq!(scenario.press_intro_enter(&frame), BotAction::Confirm.with_wait(2500));
+        assert_eq!(scenario.press_intro_enter(&frame), BotAction::Confirm.with_wait(INTRO_RECHECK_MS));
         assert!(scenario.take_pending_logs()[0].contains("已识别「进入」高亮"));
         assert_eq!(
             scenario.handle_intro_popups(WkScreen::ChallengeList, MenuScreen::Unknown, &frame),

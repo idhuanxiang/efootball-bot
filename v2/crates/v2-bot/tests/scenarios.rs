@@ -701,7 +701,7 @@ fn weekly_intro_presses_enter() {
     // 列表进卡后到介绍页：介绍页首轮按 A 进入。
     assert_eq!(s.step(&wk_events_list(), &c), BotAction::DpadDown);
     let _ = pump(&mut s, &wk_events_list(), &c, 7);
-    assert_eq!(s.step(&wk_intro(), &c), BotAction::Confirm.with_wait(2500));
+    assert_eq!(s.step(&wk_intro(), &c), BotAction::Confirm.with_wait(180));
 }
 
 #[test]
@@ -776,7 +776,7 @@ fn weekly_handoff_after_all_four_slots_done() {
         let n = 8 + slot as usize;
         assert_eq!(pump(&mut s, &wk_events_list(), &c, n), BotAction::Confirm.with_wait(2800));
         // 介绍页按 A。
-        assert_eq!(s.step(&wk_intro(), &c), BotAction::Confirm.with_wait(2500));
+        assert_eq!(s.step(&wk_intro(), &c), BotAction::Confirm.with_wait(180));
         // 团队努力主页（已完成）：IntroPopups 阶段直接进 AtHome（等 600ms），
         // 再一拍拉黑退列表。
         assert_eq!(s.step(&wk_team_effort_home(true), &c), BotAction::Wait(600));
@@ -805,7 +805,7 @@ fn weekly_handoff_blocked_exits_anyway_after_eight_backs() {
     for slot in 0..4 {
         let n = 8 + slot as usize;
         assert_eq!(pump(&mut s, &wk_events_list(), &c, n), BotAction::Confirm.with_wait(2800));
-        assert_eq!(s.step(&wk_intro(), &c), BotAction::Confirm.with_wait(2500));
+        assert_eq!(s.step(&wk_intro(), &c), BotAction::Confirm.with_wait(180));
         assert_eq!(s.step(&wk_team_effort_home(true), &c), BotAction::Wait(600));
         assert_eq!(s.step(&wk_team_effort_home(true), &c), BotAction::Back);
         assert_eq!(s.step(&wk_events_list(), &c), BotAction::Wait(800));
@@ -1562,7 +1562,7 @@ fn real_frame_weekly_event_intro_does_not_back_out_on_close_text() {
     );
     let mut s = WeeklyScenario::new();
     let c = cfg();
-    assert_eq!(s.step(&frame, &c), BotAction::Confirm.with_wait(2500));
+    assert_eq!(s.step(&frame, &c), BotAction::Confirm.with_wait(180));
 }
 
 #[test]

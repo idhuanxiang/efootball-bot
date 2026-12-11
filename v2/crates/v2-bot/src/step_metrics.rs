@@ -71,6 +71,7 @@ pub(crate) struct ActionTiming {
     pub(crate) origin: FrameTiming,
     pub(crate) pressed: Instant,
     pub(crate) released: Option<Instant>,
+    pub(crate) scenario_transition: Option<&'static str>,
 }
 
 impl ActionTiming {
@@ -99,8 +100,18 @@ impl ActionTiming {
             ms(self.origin.inferred, Some(self.origin.dequeued)),
             ms(self.pressed, Some(self.origin.inferred)),
         );
+        if let Some(label) = self.scenario_transition {
+            line.push_str(&format!(" · 路径={label}"));
+        }
         if let Some(next) = next.filter(|&next| self.is_post_input(next)) {
             let at = next.captured.expect("verified source timestamp");
+            if self.scenario_transition.is_some() {
+                line.push_str(&format!(
+                    " · 松键→首个已验证目标出帧={} · 目标出帧→取帧={} · 目标取帧→识别={}",
+                    ms(at, self.released), ms(next.dequeued, Some(at)),
+                    ms(next.inferred, Some(next.dequeued)),
+                ));
+            }
             line.push_str(&format!(
                 " · 确认推进帧 #{} · 提交→推进出帧={} · 提交→识别到推进={}",
                 next.seq, ms(at, Some(self.pressed)), ms(next.inferred, Some(self.pressed)),
@@ -116,6 +127,7 @@ pub(crate) struct MeasuredPad<'a> {
     pub(crate) sink: &'a mut dyn PadSink,
     pub(crate) submit: Duration,
     pub(crate) pressed_at: Option<Instant>,
+    pub(crate) released_at: Option<Instant>,
 }
 
 impl PadSink for MeasuredPad<'_> {
@@ -125,6 +137,9 @@ impl PadSink for MeasuredPad<'_> {
         self.submit += start.elapsed();
         if *state != PadState::neutral() {
             self.pressed_at = Some(Instant::now());
+            self.released_at = None;
+        } else if self.pressed_at.is_some() && self.released_at.is_none() {
+            self.released_at = Some(Instant::now());
         }
     }
 
@@ -146,7 +161,7 @@ mod tests {
         let base = Instant::now();
         let add = |ms| base + Duration::from_millis(ms);
         let origin = FrameTiming { seq: 6, captured: Some(base), source: Some(FrameCaptureSource::Native), dequeued: add(5), inferred: add(30) };
-        let action = ActionTiming { origin, pressed: add(32), released: Some(add(155)) };
+        let action = ActionTiming { origin, pressed: add(32), released: Some(add(155)), scenario_transition: Some("每周活动介绍页 → 入场") };
         let old = FrameTiming { seq: 7, captured: Some(add(100)), source: Some(FrameCaptureSource::Native), dequeued: add(160), inferred: add(180) };
         assert!(!action.is_post_input(old));
         assert!(!action.is_post_input(FrameTiming { captured: None, ..old }));
@@ -156,6 +171,10 @@ mod tests {
         let line = action.render(Some(valid), "");
         assert!(line.contains("出帧→取到=5.00ms"));
         assert!(line.contains("提交→识别到推进=148.00ms"));
+        assert!(line.contains("路径=每周活动介绍页 → 入场"));
+        assert!(line.contains("松键→首个已验证目标出帧=5.00ms"));
+        assert!(line.contains("目标出帧→取帧=0.00ms"));
+        assert!(line.contains("目标取帧→识别=20.00ms"));
         assert!(line.contains("游戏消费=未测"));
         assert!(action.render(Some(old), "旧帧").contains("推进未证实"));
     }

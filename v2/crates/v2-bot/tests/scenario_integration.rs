@@ -423,7 +423,7 @@ fn weekly_intro_recovers_from_one_unread_button_without_sending_back() {
     let mut intro = wk_intro();
     intro.words.push(w("关闭", 0.85, 0.08));
     intro.probes.weekly_intro_focus = WeeklyIntroFocus::Enter;
-    assert_eq!(engine.tick(&intro), BotAction::Confirm.with_wait(2500));
+    assert_eq!(engine.tick(&intro), BotAction::Confirm.with_wait(180));
     assert_eq!(engine.tick(&wk_challenge_list()), BotAction::Wait(800));
     let actions: Vec<_> = (0..7).map(|_| engine.tick(&wk_challenge_list())).collect();
     assert!(actions.iter().any(BotAction::is_confirm), "{actions:?}");
@@ -438,7 +438,7 @@ fn weekly_full_match_two_rounds_then_stop_after_matches() {
     // 第 1 场：列表 → 介绍页 → 阵容挑战主页 → 开赛 → 比赛中 → 终场。
     assert_eq!(s.step(&wk_events_list(), &c), BotAction::DpadDown);
     assert_eq!(pump(&mut s, &wk_events_list(), &c, 7), BotAction::Confirm.with_wait(2800));
-    assert_eq!(s.step(&wk_intro(), &c), BotAction::Confirm.with_wait(2500));
+    assert_eq!(s.step(&wk_intro(), &c), BotAction::Confirm.with_wait(180));
     assert_eq!(
         s.step(&wk_team_effort_home(false), &c),
         BotAction::Wait(600)
@@ -964,7 +964,7 @@ fn weekly_handoff_switches_engine_to_league_and_league_finishes_match() {
             "槽位 {slot} 进卡"
         );
         // 介绍页由周活动场景接管，不交给通用弹窗确认路径。
-        assert_eq!(engine.tick(&wk_intro()), BotAction::Confirm.with_wait(2500));
+        assert_eq!(engine.tick(&wk_intro()), BotAction::Confirm.with_wait(180));
         assert_eq!(
             engine.tick(&wk_team_effort_home(true)),
             BotAction::Wait(600)
