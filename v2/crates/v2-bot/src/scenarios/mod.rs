@@ -504,11 +504,15 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
     {
         return MenuScreen::InMatch;
     }
-    // 兑换积分页。
+    // 联赛主页可能同时出现「兑换积分」入口、积分余额和带
+    // 「租借球员」的挑战描述。优先识别真实的主页结构，而非关键词碰撞。
     if (obs.contains_joined("兑换积分") || obs.contains_joined("我的联赛积分"))
         && obs.contains_joined("租借球员")
     {
-        return MenuScreen::PointsPage;
+        let league_home = !obs.probes.pitch_like
+            && obs.contains_any(&["前往比赛", "下个赛季"])
+            && obs.contains_any(&["赛程表", "最近5场比赛", "赛季纪录", "赛季记录", "赛事信息"]);
+        return if league_home { MenuScreen::LeaguePage } else { MenuScreen::PointsPage };
     }
     // 我的联赛说明页（亮色整页 + 至少 5 词，对齐 C# IsMostlyLightPage 守卫）。
     if obs.contains_joined("联赛介绍")

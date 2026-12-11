@@ -1759,3 +1759,46 @@ fn weekly_only_excludes_shared_match_pages() {
     assert!(is_weekly_only(WkScreen::EventsList));
     assert!(is_weekly_only(WkScreen::TeamEffortHome));
 }
+
+
+#[test]
+fn league_home_with_points_entry_and_loan_challenge_never_backs_out() {
+    use v2_bot::scenarios::{classify_menu, MenuScreen};
+    let home = obs(vec![
+        w("前往比赛", 0.26, 0.23),
+        w("最近5场比赛", 0.8, 0.22),
+        w("赛程表", 0.22, 0.40),
+        w("兑换积分", 0.67, 0.50),
+        w("使用租借球员赢得1场比赛", 0.55, 0.43),
+        w("我的联赛积分", 0.61, 0.62),
+    ]);
+    assert_eq!(classify_menu(&home), MenuScreen::LeaguePage);
+    let mut scenario = MyLeagueScenario::new();
+    let config = AppConfig::default();
+    let mut advanced = false;
+    for _ in 0..12 {
+        let action = scenario.step(&home, &config);
+        assert!(!action.is_back(), "{action:?}");
+        if action.is_confirm() {
+            advanced = true;
+            break;
+        }
+    }
+    assert!(advanced, "the usual home alignment must lead to entering the match");
+    let redeem = obs(vec![
+        w("兑换积分", 0.3, 0.15),
+        w("租借球员", 0.35, 0.44),
+        w("我的联赛积分", 0.68, 0.22),
+    ]);
+    assert_eq!(classify_menu(&redeem), MenuScreen::PointsPage);
+}
+
+#[test]
+fn my_league_does_not_confirm_unexpected_player_payment_dialog() {
+    let payment = obs(vec![
+        w("付款确认", 0.50, 0.30),
+        w("确定", 0.50, 0.58),
+        w("取消", 0.50, 0.71),
+    ]);
+    assert!(MyLeagueScenario::new().step(&payment, &AppConfig::default()).is_back());
+}

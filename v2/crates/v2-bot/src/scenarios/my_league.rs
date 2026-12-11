@@ -1489,6 +1489,16 @@ impl Scenario for MyLeagueScenario {
         &mut self, base: &Observation, cfg: &AppConfig,
         reread: &mut crate::scenario::FragmentReread<'_>,
     ) -> BotAction {
+        // Only the explicit player-buying scenario can accept a payment dialog.
+        // Do not let any earlier league navigation queue supply a stray confirm.
+        if base.contains_joined("付款确认") {
+            self.seq.clear();
+            return if base.evidence_stale || base.mostly_black {
+                BotAction::Wait(200)
+            } else {
+                BotAction::Back.with_wait(2600)
+            };
+        }
         if let Some(action) = self.seq.dismiss_startup_overlay(base) {
             self.reset_hub_navigation();
             if self.entered_from_hub && action.is_back() {
@@ -1781,7 +1791,7 @@ impl Scenario for MyLeagueScenario {
             // G16：标题画面宽限改走引擎/共享层统一逻辑（`TitleGrace`，
             // 3 分钟流程记忆 + 30s/90s 两档）；本场景只交还 Nothing。
             MenuScreen::TitleScreen => BotAction::Nothing,
-            MenuScreen::PaymentConfirm => BotAction::Confirm,
+            MenuScreen::PaymentConfirm => BotAction::Back.with_wait(2600),
             // DifficultyPage 在上面已提前返回，这里不可达。
             MenuScreen::DifficultyPage => BotAction::Wait(1500),
             // 认不出的界面**不接管**：返回 Nothing 让引擎落到共享决策
