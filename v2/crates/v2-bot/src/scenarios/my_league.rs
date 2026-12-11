@@ -36,11 +36,31 @@ use crate::home_guide::ReturnToHomeGuide;
 use crate::post_match::PostMatchActivityController;
 use crate::scenarios::ai_ladder::{classify_ai_ladder, AlScreen};
 use crate::scenarios::{
-    classify_menu, cy, has_ok_button, norm, word_contains,
+    classify_menu, cx, cy, has_ok_button, norm, word_contains,
     MenuScreen, Seq, DIFFICULTIES,
 };
 use crate::swap_controller::SwapController;
 use crate::{BotAction, Observation, Scenario};
+
+/// Accept the pre-match stadium screen only after the difficulty confirmation,
+/// when Tiny can read the footer's Settings but truncates the blue Next label.
+fn league_stadium_after_difficulty(obs: &Observation, screen: MenuScreen) -> bool {
+    matches!(screen, MenuScreen::Unknown | MenuScreen::HasConfirm)
+        && !obs.evidence_stale
+        && !obs.mostly_black
+        && obs.probes.has_pixels
+        && obs.probes.blue_advance_button
+        && !obs.probes.dialog_panel_on_black
+        && !obs.probes.unlabelled_popup_button
+        && !crate::match_brain::has_live_match_hud(obs)
+        && !crate::match_brain::is_game_settings_dialog(obs)
+        && !crate::match_brain::has_ok_button(obs)
+        && !obs.contains_any(&["取消", "关闭", "付款", "选择赛事等级", "比赛回放", "比赛数据", "本场最佳"])
+        && obs.words.iter().any(|w| cy(w) > 0.84 && (0.23..=0.50).contains(&cx(w))
+            && word_contains(w, "设置"))
+        && obs.words.iter().any(|w| cy(w) > 0.84 && cx(w) >= 0.78
+            && norm(&w.text).starts_with('下'))
+}
 
 /// 道具类别（与游戏内「我的联赛物品」页一一对应）。
 /// 对应 C# `MyLeagueBrain.MlItemKind`。
@@ -1617,6 +1637,10 @@ impl Scenario for MyLeagueScenario {
                 screen = preferred;
             }
         }
+        if self.difficulty_launch_waits.is_some() && league_stadium_after_difficulty(obs, screen) {
+            screen = MenuScreen::MatchStartPage;
+            self.logs.push("[我的联赛] 按底栏设置和蓝色下一步核验赛前球场页".into());
+        }
         if screen == MenuScreen::Unknown && weekly_here && classify_menu(obs) == MenuScreen::MainMenu {
             self.logs.push(
                 "[我的联赛] 界面纠正：周活动页被误判成主菜单 → 按未知页 B 退回".to_string(),
@@ -2079,6 +2103,51 @@ mod league_difficulty_route_tests {
         let mut obs = Observation::default();
         obs.probes.league_difficulty = LeagueDifficultyProbe { rows, checked: selected, focus };
         obs
+    }
+
+    fn clipped_stadium_footer() -> Observation {
+        let word = |text: &str, x: f32, y: f32| crate::Word {
+            text: text.into(), x, y, w: 0.05, h: 0.02, score: 0.9,
+        };
+        let mut obs = Observation::default();
+        obs.words = vec![word("Club A", 0.28, 0.10), word("Club B", 0.28, 0.18),
+            word("Estadio", 0.28, 0.24), word("设置", 0.28, 0.92), word("下-", 0.88, 0.92)];
+        obs.probes.has_pixels = true;
+        obs.probes.blue_advance_button = true;
+        obs
+    }
+
+    #[test]
+    fn difficulty_progress_accepts_the_next_screen_with_clipped_footer_ocr() {
+        let mut s = MyLeagueScenario::new();
+        s.difficulty_launch_waits = Some(5);
+        let obs = clipped_stadium_footer();
+        assert_eq!(classify_menu(&obs), MenuScreen::Unknown);
+        assert_eq!(s.step(&obs, &AppConfig::default()), BotAction::Confirm);
+        assert!(s.difficulty_launch_waits.is_none());
+        assert!(!s.stop_requested);
+    }
+
+    #[test]
+    fn difficulty_progress_does_not_accept_popup_stale_or_only_a_blue_button() {
+        let obs = clipped_stadium_footer();
+        assert!(league_stadium_after_difficulty(&obs, MenuScreen::HasConfirm));
+        assert!(!league_stadium_after_difficulty(&obs, MenuScreen::DifficultyPage));
+        for mut candidate in [obs.clone(), obs.clone(), obs.clone(), obs.clone()].into_iter()
+            .enumerate().map(|(index, mut candidate)| {
+                match index {
+                    0 => candidate.probes.dialog_panel_on_black = true,
+                    1 => candidate.evidence_stale = true,
+                    2 => candidate.words.pop().map(|_| ()).unwrap(),
+                    _ => candidate.probes.blue_advance_button = false,
+                }
+                candidate
+            })
+        {
+            assert!(!league_stadium_after_difficulty(&candidate, MenuScreen::HasConfirm));
+            candidate.probes.unlabelled_popup_button = true;
+            assert!(!league_stadium_after_difficulty(&candidate, MenuScreen::HasConfirm));
+        }
     }
 
     #[test]

@@ -256,6 +256,7 @@ pub struct MatchBrain {
     last_page: Option<PageKind>,
     /// 连续同界面帧数（首见为 0，对应 C# `screenStreak`）。
     screen_streak: u32,
+    unknown_early_confirm_used: bool,
     /// 最近一次见到 `InMatch` 的时刻。
     last_in_match_at: Option<Instant>,
     /// 最近一次见到 `MatchStartPage` 的时刻。
@@ -310,6 +311,7 @@ impl MatchBrain {
         Self {
             last_page: None,
             screen_streak: 0,
+            unknown_early_confirm_used: false,
             last_in_match_at: None,
             last_match_start_at: None,
             last_boot_splash_at: None,
@@ -898,6 +900,7 @@ impl MatchBrain {
             self.screen_streak += 1;
         } else {
             self.screen_streak = 0;
+            self.unknown_early_confirm_used = false;
             self.last_page = Some(page);
             self.last_visual_signature = Some(signature);
             // 新一页：墙钟逃生的计时与 B 计数从头算。
@@ -1446,7 +1449,28 @@ impl MatchBrain {
         {
             return BotAction::Confirm.with_wait(400);
         }
-        // 认不出的普通界面（非比赛上下文）：等 3 轮还认不出，就按一次 A 试探。
+        // A visible ordinary Next button can be tried after the first repeated
+        // frame, before the generic unknown-page fallback or Back recovery.
+        if !in_match && page == PageKind::Unknown && streak < escape_at {
+            if self.unknown_early_confirm_used {
+                return BotAction::Wait(650);
+            }
+            if streak >= 1
+                && !obs.evidence_stale && !obs.mostly_black
+                && probes.has_pixels && probes.blue_advance_button
+                && !probes.dialog_panel_on_black && !probes.unlabelled_popup_button
+                && !is_difficulty_choice(obs) && !is_game_settings_dialog(obs)
+                && !is_settlement_evidence(obs) && !has_live_match_hud(obs)
+                && !has_cancel_words(obs) && !has_ok_button(obs)
+                && !obs.contains_any(&["付款", "购买", "兑换", "使用物品", "选择要使用的物品"])
+                && obs.words.iter().any(|w| word_cx(w) >= 0.78 && word_cy(w) > 0.84
+                    && matches!(crate::ocr_norm::normalize_text(&w.text).as_str(), "下一步" | "继续"))
+            {
+                self.unknown_early_confirm_used = true;
+                return BotAction::Confirm.with_wait(350);
+            }
+        }
+        // 认不出的普通界面（非比赛上下文）：等 3 轮还认不出，再按原逻辑试探。
         if !in_match
             && streak >= UNKNOWN_PROBE_A_STREAK
             && streak < escape_at
@@ -2236,6 +2260,28 @@ mod tests {
         Observation {
             words,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn unknown_next_button_gets_one_earlier_attempt_not_a_popup_retry() {
+        let screen = PageKind::Unknown;
+        let footer = obs(vec![w("下一步", 0.88, 0.93)]);
+        let visual = ScreenProbes { has_pixels: true, blue_advance_button: true, ..Default::default() };
+        let mut brain = MatchBrain::new();
+        assert_eq!(brain.decide_classified(&footer, &visual, screen), BotAction::Wait(4000));
+        assert_eq!(brain.decide_classified(&footer, &visual, screen), BotAction::Confirm.with_wait(350));
+        for _ in 2..UNKNOWN_ESCAPE_STREAK {
+            assert_eq!(brain.decide_classified(&footer, &visual, screen), BotAction::Wait(650));
+        }
+        for unsafe_frame in [
+            obs(vec![w("付款确认", 0.5, 0.35), w("下一步", 0.88, 0.93)]),
+            obs(vec![w("取消", 0.54, 0.55), w("下一步", 0.88, 0.93)]),
+            Observation { evidence_stale: true, ..footer.clone() },
+        ] {
+            let mut brain = MatchBrain::new();
+            brain.decide_classified(&unsafe_frame, &visual, screen);
+            assert_ne!(brain.decide_classified(&unsafe_frame, &visual, screen), BotAction::Confirm.with_wait(350));
         }
     }
 
