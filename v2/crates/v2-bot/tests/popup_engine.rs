@@ -454,7 +454,7 @@ fn ladder_rating_notice_obs() -> Observation {
 }
 
 #[test]
-fn ladder_rating_notice_foreground_owns_input_until_fresh_destination() {
+fn ladder_rating_notice_only_handles_the_current_frame() {
     let mut e = engine();
     e.register(Box::new(MyLeagueScenario::new()));
     let notice = ladder_rating_notice_obs();
@@ -479,21 +479,11 @@ fn ladder_rating_notice_foreground_owns_input_until_fresh_destination() {
         assert_eq!(e.tick(&focused), BotAction::Wait(220));
     }
 
-    // A temporary OCR miss exposes the exact AI background that would
-    // otherwise cause the My League guide to press B. One miss isn't enough.
-    let ladder = obs(vec![
-        body_word("前往比赛", 0.15, 0.24),
-        body_word("当前实力评分", 0.71, 0.24),
-    ]);
-    assert_eq!(e.tick(&ladder), BotAction::Wait(220));
-    assert_eq!(e.tick(&focused), BotAction::Wait(220));
-
     let league = obs(vec![
         body_word("前往比赛", 0.14, 0.22),
         body_word("比赛记录", 0.38, 0.22),
         body_word("赛程表", 0.67, 0.24),
     ]);
-    assert_eq!(e.tick(&league), BotAction::Wait(220));
     let resumed = e.tick(&league);
     assert_ne!(resumed, BotAction::Wait(220));
     assert!(!resumed.is_back());
@@ -528,7 +518,6 @@ fn league_points_award_uses_one_fresh_bright_ok_not_key_match_navigation() {
         body_word("前往比赛", 0.15, 0.24),
         body_word("赛程表", 0.14, 0.36),
     ]);
-    assert_eq!(e.tick(&destination), BotAction::Wait(220));
     assert_ne!(e.tick(&destination), BotAction::Wait(220));
 }
 

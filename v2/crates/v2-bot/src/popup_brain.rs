@@ -219,8 +219,7 @@ pub struct PopupBrain {
     multi_tried_up: bool,
     /// 高光挪格尝试次数；达到上限后等待，保留 B 逃生节奏。
     reposition_attempts: u32,
-    /// While this exact foreground notice owns the screen, never advance the
-    /// background scenario or repeat A without fresh, verified evidence.
+    /// Confirmation budget for the current known foreground notice only.
     foreground_notice: Option<ForegroundNotice>,
 }
 
@@ -234,19 +233,13 @@ enum NoticeKind {
 #[derive(Debug)]
 struct ForegroundNotice {
     kind: NoticeKind,
-    since: std::time::Instant,
     confirmed_at: Option<std::time::Instant>,
     confirm_retried: bool,
-    destination_reads: u8,
-    progress_grace_until: Option<std::time::Instant>,
 }
 
 impl ForegroundNotice {
     fn new(kind: NoticeKind) -> Self {
-        Self {
-            kind, since: std::time::Instant::now(), confirmed_at: None,
-            confirm_retried: false, destination_reads: 0, progress_grace_until: None,
-        }
+        Self { kind, confirmed_at: None, confirm_retried: false }
     }
 }
 
@@ -683,42 +676,6 @@ impl PopupBrain {
         self.foreground_notice.is_some()
     }
 
-    pub(crate) fn foreground_notice_expired(&self, now: std::time::Instant) -> bool {
-        self.foreground_notice.as_ref().is_some_and(|notice|
-            now.saturating_duration_since(notice.since) >= std::time::Duration::from_secs(12)
-                && notice.progress_grace_until.is_none_or(|until| now >= until))
-    }
-
-    /// At the deadline, give proven progress one bounded opportunity to be
-    /// processed. Unknown, black, and stale frames never extend the guard.
-    pub(crate) fn give_foreground_progress_a_final_observation(
-        &mut self, obs: &Observation, fresh_ocr: bool, now: std::time::Instant,
-    ) -> bool {
-        if !fresh_ocr || obs.evidence_stale || obs.mostly_black {
-            return false;
-        }
-        let Some(state) = self.foreground_notice.as_ref() else { return false; };
-        if state.progress_grace_until.is_some() {
-            return false;
-        }
-        let my_league = matches!(state.kind, NoticeKind::LeaguePointsAward | NoticeKind::ItemExpired);
-        let known_successor = state.kind == NoticeKind::LeaguePointsAward
-            && Self::verified_item_expiry_title_y(obs).is_some();
-        if !known_successor && !Self::foreground_notice_destination(obs, my_league) {
-            return false;
-        }
-        self.foreground_notice.as_mut().unwrap().progress_grace_until =
-            Some(now + std::time::Duration::from_millis(1_500));
-        true
-    }
-
-    pub(crate) fn refresh_foreground_notice_timeout(&mut self) {
-        if let Some(notice) = &mut self.foreground_notice {
-            notice.since = std::time::Instant::now();
-            notice.progress_grace_until = None;
-        }
-    }
-
     /// Exact single-button overlays own input before the background can move.
     pub(crate) fn arbitrate_foreground_notice(
         &mut self,
@@ -727,84 +684,69 @@ impl PopupBrain {
         allow_league_points: bool,
     ) -> Option<BotAction> {
         let wait = BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
-        if obs.evidence_stale || obs.mostly_black {
+        if obs.evidence_stale || obs.mostly_black || !fresh_ocr {
             return self.foreground_notice_pending().then_some(wait);
         }
-        // A known benign single-button notice may own the current frame
-        // immediately. A bare OK, stale OCR, or an unverified alternate button
-        // is not enough to take over from a previous notice.
-        let item_expiry = if allow_league_points && fresh_ocr {
-            Self::verified_item_expiry_title_y(obs).map(|y| (NoticeKind::ItemExpired, y))
-        } else { None };
-        let notice = item_expiry.or_else(|| (if allow_league_points {
-            Self::centered_notice_title_y(obs, LEAGUE_POINTS_AWARD_TITLE)
-                .map(|y| (NoticeKind::LeaguePointsAward, y))
-        } else { None }).or_else(|| Self::centered_notice_title_y(obs, "实力评分保持不变")
-            .map(|y| (NoticeKind::RatingUnchanged, y))));
-        if let Some((kind, title_y)) = notice {
-            if self.foreground_notice.as_ref().is_none_or(|notice| fresh_ocr && notice.kind != kind) {
-                self.foreground_notice = Some(ForegroundNotice::new(kind));
-            }
-            let state = self.foreground_notice.as_mut().expect("matched or pending notice");
-            if !fresh_ocr {
-                return Some(wait);
-            }
-            state.destination_reads = 0;
-            let now = std::time::Instant::now();
-            let retry = kind == NoticeKind::ItemExpired && !state.confirm_retried
-                && state.confirmed_at.is_some_and(|at|
-                    now.saturating_duration_since(at) >= std::time::Duration::from_millis(ORDINARY_CONFIRM_WAIT_MS));
-            if (state.confirmed_at.is_none() || retry) && !obs.probes.unlabelled_popup_button
-                && matches!(obs.popup_buttons.as_slice(), [ok]
-                    if ok.label == "ok" && ok.is_confirm
-                        && (0.35..=0.65).contains(&ok.center_x)
-                        && (0.025..=0.42).contains(&(ok.center_y - title_y))
-                        && match kind {
-                            NoticeKind::RatingUnchanged | NoticeKind::ItemExpired =>
-                                ok.luma >= FOCUSED_BUTTON_LUMA && ok.accent >= FOCUSED_ACCENT_SHARE,
-                            NoticeKind::LeaguePointsAward =>
-                                (0.70..=0.89).contains(&ok.center_y) && ok.luma >= 220,
-                        })
-            {
+        let Some((kind, title_y)) = Self::current_known_notice(obs, allow_league_points) else {
+            // A new frame belongs to its current page, not to the previous dialog.
+            self.foreground_notice = None;
+            return None;
+        };
+        if self.foreground_notice.as_ref().is_none_or(|notice| notice.kind != kind) {
+            self.foreground_notice = Some(ForegroundNotice::new(kind));
+        }
+        let state = self.foreground_notice.as_mut().expect("current notice");
+        let now = std::time::Instant::now();
+        let retry = kind == NoticeKind::ItemExpired && !state.confirm_retried
+            && state.confirmed_at.is_some_and(|at|
+                now.saturating_duration_since(at) >= std::time::Duration::from_millis(ORDINARY_CONFIRM_WAIT_MS));
+        if obs.popup_buttons.len() == 2 && obs.probes.has_pixels && Self::has_verified_choices(obs)
+            && (state.confirmed_at.is_none() || retry)
+        {
+            let yes = obs.popup_buttons.iter().find(|b| b.is_confirm).unwrap();
+            let no = obs.popup_buttons.iter().find(|b| !b.is_confirm).unwrap();
+            let action = Self::decide_verified_pair(obs, &yes.label, &no.label, ORDINARY_CONFIRM_WAIT_MS);
+            if action.is_confirm() {
                 state.confirmed_at = Some(now);
                 state.confirm_retried = retry;
-                return Some(BotAction::Confirm.with_wait(ORDINARY_CONFIRM_WAIT_MS));
             }
-            return Some(wait);
+            return Some(action);
         }
-
-        let state = self.foreground_notice.as_mut()?;
-        if fresh_ocr {
-            // A single OCR miss or loading frame is not proof of dismissal.
-            if Self::foreground_notice_destination(obs, allow_league_points) {
-                state.destination_reads += 1;
-                if state.destination_reads >= 2 {
-                    self.foreground_notice = None;
-                    return None;
-                }
-            } else {
-                state.destination_reads = 0;
-            }
+        if (state.confirmed_at.is_none() || retry) && !obs.probes.unlabelled_popup_button
+            && matches!(obs.popup_buttons.as_slice(), [ok]
+                if ok.label == "ok" && ok.is_confirm
+                    && (0.35..=0.65).contains(&ok.center_x)
+                    && (0.025..=0.42).contains(&(ok.center_y - title_y))
+                    && match kind {
+                        NoticeKind::RatingUnchanged =>
+                            ok.luma >= FOCUSED_BUTTON_LUMA && ok.accent >= FOCUSED_ACCENT_SHARE,
+                        NoticeKind::LeaguePointsAward =>
+                            (0.70..=0.89).contains(&ok.center_y) && ok.luma >= 220,
+                        NoticeKind::ItemExpired =>
+                            obs.probes.has_pixels && ok.luma >= FOCUSED_BUTTON_LUMA
+                                && ok.accent >= FOCUSED_ACCENT_SHARE
+                                && Self::centered_notice_title_y(obs, "获取新物品并进行比赛")
+                                    .is_some_and(|body| title_y < body && body < ok.center_y),
+                    })
+        {
+            state.confirmed_at = Some(now);
+            state.confirm_retried = retry;
+            return Some(BotAction::Confirm.with_wait(ORDINARY_CONFIRM_WAIT_MS));
         }
         Some(wait)
     }
 
-    fn verified_item_expiry_title_y(obs: &Observation) -> Option<f32> {
-        if !obs.probes.has_pixels || obs.probes.unlabelled_popup_button {
-            return None;
-        }
-        let title_y = Self::centered_notice_title_y(obs, "物品已过期")?;
-        let body_y = Self::centered_notice_title_y(obs, "获取新物品并进行比赛")?;
-        if !matches!(obs.popup_buttons.as_slice(), [ok]
-            if ok.label == "ok" && ok.is_confirm
-                && (0.35..=0.65).contains(&ok.center_x)
-                && (0.025..=0.42).contains(&(ok.center_y - title_y))
-                && title_y < body_y && body_y < ok.center_y
-                && ok.luma >= FOCUSED_BUTTON_LUMA && ok.accent >= FOCUSED_ACCENT_SHARE)
-        {
-            return None;
-        }
-        Some(title_y)
+    fn current_known_notice(obs: &Observation, allow_league_points: bool) -> Option<(NoticeKind, f32)> {
+        (if allow_league_points {
+            Self::centered_notice_title_y(obs, "物品已过期").map(|y| (NoticeKind::ItemExpired, y))
+                .or_else(|| Self::centered_notice_title_y(obs, LEAGUE_POINTS_AWARD_TITLE)
+                    .map(|y| (NoticeKind::LeaguePointsAward, y)))
+        } else { None }).or_else(|| Self::centered_notice_title_y(obs, "实力评分保持不变")
+            .map(|y| (NoticeKind::RatingUnchanged, y)))
+    }
+
+    pub(crate) fn is_current_known_notice(obs: &Observation, allow_league_points: bool) -> bool {
+        Self::current_known_notice(obs, allow_league_points).is_some()
     }
 
     pub(crate) fn is_league_points_award(obs: &Observation) -> bool {
@@ -828,34 +770,6 @@ impl PopupBrain {
                 }
                 central.first().map(|word| center(word).1)
             })
-    }
-
-    fn foreground_notice_destination(obs: &Observation, allow_league_standings: bool) -> bool {
-        use crate::scenarios::MenuScreen;
-        if !obs.popup_buttons.is_empty()
-            || obs.probes.unlabelled_popup_button
-            || obs.probes.dialog_panel_on_black
-            || Self::find_buttons(obs).iter().any(|b| b.label == "ok")
-        {
-            return false;
-        }
-        // A full standings header is a real league destination even when
-        // the generic menu classifier hasn't returned LeaguePage yet.
-        if allow_league_standings && obs.probes.has_pixels
-            && ["排名", "球队", "场数", "净胜球", "积分"].iter()
-                .all(|word| obs.words.iter().any(|w| core(&w.text) == *word))
-        {
-            return true;
-        }
-        match crate::scenarios::classify_menu(obs) {
-            // 「前往比赛」 alone also appears on transitional pages.
-            MenuScreen::LeaguePage => [
-                "当前实力评分", "组别分布", "比赛历史", "比赛记录", "赛程表", "赛季纪录",
-            ].iter().any(|marker| obs.contains_joined(marker)),
-            MenuScreen::MainMenu | MenuScreen::MatchHub | MenuScreen::LeagueSquadPage
-            | MenuScreen::MatchStartPage | MenuScreen::TitleScreen => true,
-            _ => false,
-        }
     }
 
     /// Key-match and reconnect dialogs must prove both button roles and the
@@ -1172,13 +1086,22 @@ mod tests {
     }
 
     #[test]
-    fn unknown_or_ambiguous_successor_cannot_clear_foreground_guard() {
+    fn fresh_unrelated_screen_does_not_wait_for_the_previous_notice() {
         let wait = Some(BotAction::Wait(VERIFIED_POPUP_RECHECK_MS));
         let mut brain = PopupBrain::new();
-        assert_eq!(brain.arbitrate_foreground_notice(&league_points_word_only(), true, true), wait);
-        let item = verified_item_expiry();
-        let mut unknown = item.clone();
+        let old = league_points_word_only();
+        let mut unknown = verified_item_expiry();
         unknown.words[0].text = "其他弹窗".into();
+        assert_eq!(brain.arbitrate_foreground_notice(&old, true, true), wait);
+        assert_eq!(brain.arbitrate_foreground_notice(&unknown, false, true), wait);
+        assert_eq!(brain.arbitrate_foreground_notice(&unknown, true, true), None);
+        assert!(!brain.foreground_notice_pending());
+    }
+
+    #[test]
+    fn current_known_notice_never_confirms_unverified_or_multiple_buttons() {
+        let wait = Some(BotAction::Wait(VERIFIED_POPUP_RECHECK_MS));
+        let item = verified_item_expiry();
         let mut hidden = item.clone();
         hidden.probes.unlabelled_popup_button = true;
         let mut two = item.clone();
@@ -1187,50 +1110,12 @@ mod tests {
         });
         let mut no_pixels = item.clone();
         no_pixels.probes.has_pixels = false;
-        let mut stale = item.clone();
-        stale.evidence_stale = true;
-        for obs in [unknown, hidden, two, no_pixels, stale] {
-            assert_eq!(brain.arbitrate_foreground_notice(&obs, true, true), wait);
-            assert_eq!(brain.foreground_notice.as_ref().unwrap().kind, NoticeKind::LeaguePointsAward);
+        let mut no_subtitle = item.clone();
+        no_subtitle.words.pop();
+        two.popup_buttons[1].accent = two.popup_buttons[0].accent;
+        for obs in [hidden, two, no_pixels, no_subtitle] {
+            assert_eq!(PopupBrain::new().arbitrate_foreground_notice(&obs, true, true), wait);
         }
-    }
-
-    #[test]
-    fn clean_league_standings_releases_after_two_reads_but_not_with_an_overlay() {
-        let wait = Some(BotAction::Wait(VERIFIED_POPUP_RECHECK_MS));
-        let mut brain = PopupBrain::new();
-        assert_eq!(brain.arbitrate_foreground_notice(&league_points_word_only(), true, true), wait);
-        let mut result = Observation {
-            words: ["排名", "球队", "场数", "净胜球", "积分"].iter().enumerate()
-                .map(|(i, t)| word(t, 0.12 + 0.15 * i as f32, 0.25)).collect(),
-            ..Default::default()
-        };
-        result.probes.has_pixels = true;
-        result.probes.unlabelled_popup_button = true;
-        assert_eq!(brain.arbitrate_foreground_notice(&result, true, true), wait);
-        result.probes.unlabelled_popup_button = false;
-        assert_eq!(brain.arbitrate_foreground_notice(&result, true, true), wait);
-        assert_eq!(brain.arbitrate_foreground_notice(&result, false, true), wait);
-        assert_eq!(brain.arbitrate_foreground_notice(&result, true, true), None);
-        assert!(!brain.foreground_notice_pending());
-    }
-
-    #[test]
-    fn deadline_allows_proven_progress_only_once() {
-        use std::time::{Duration, Instant};
-        let mut brain = PopupBrain::new();
-        brain.arbitrate_foreground_notice(&league_points_word_only(), true, true);
-        let at = brain.foreground_notice.as_ref().unwrap().since + Duration::from_secs(12);
-        let unknown = Observation::default();
-        let item = verified_item_expiry();
-        assert!(brain.foreground_notice_expired(at));
-        assert!(!brain.give_foreground_progress_a_final_observation(&unknown, true, at));
-        assert!(!brain.give_foreground_progress_a_final_observation(&item, false, at));
-        assert!(brain.give_foreground_progress_a_final_observation(&item, true, at));
-        assert!(!brain.foreground_notice_expired(at));
-        let later = at + Duration::from_secs(2);
-        assert!(brain.foreground_notice_expired(later));
-        assert!(!brain.give_foreground_progress_a_final_observation(&item, true, later));
     }
 
     #[test]

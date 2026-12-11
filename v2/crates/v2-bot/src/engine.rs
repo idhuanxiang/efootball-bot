@@ -206,13 +206,9 @@ const CAPTURE_TIMEOUT_MS: u32 = 200;
 /// 掉线重连只有版式证据时的观察等待（C# 主循环 `1200ms`）。
 const RECONNECT_PENDING_WAIT_MS: u64 = 1200;
 
-const AMBIGUOUS_POPUP_TIMEOUT: Duration = Duration::from_secs(10);
-const AMBIGUOUS_POPUP_RETRIES: u8 = 3;
 const MATCH_POPUP_FAST_RECHECKS: u8 = 2;
 const CUTSCENE_CONFIRM_WAIT_MS: u64 = 600;
 const CUTSCENE_RECHECK_MS: u64 = 100;
-const AMBIGUOUS_POPUP_NOTE: &str =
-    "弹窗疑似有多个按钮，但复读后仍无法确认按钮和焦点。为避免误操作已停止挂机；请手动处理弹窗再重新开始。";
 
 /// 主循环一轮的默认延时（C# 主循环场景返回后的 `300ms` 档）。
 pub const DEFAULT_TICK_DELAY_MS: u64 = 300;
@@ -570,19 +566,11 @@ struct ConfirmWatch {
     expires: Instant,
 }
 
-struct AmbiguousPopupRetry {
-    since: Instant,
-    forced_reads: u8,
-    fresh_reads: u8,
-    fast_waits: u8,
-}
-
 pub struct BotEngine {
     cfg: AppConfig,
     collection_guard: bool,
     collection_needs_main_menu: bool,
     popup: PopupBrain,
-    ambiguous_popup_retry: Option<AmbiguousPopupRetry>,
     replay_popup_fast_waits: u8,
     confirm_pacing: ConfirmPacing,
     confirm_watch: Option<ConfirmWatch>,
@@ -782,7 +770,6 @@ impl BotEngine {
             collection_needs_main_menu: false,
             match_brain,
             popup: PopupBrain::new(),
-            ambiguous_popup_retry: None,
             replay_popup_fast_waits: 0,
             confirm_pacing: ConfirmPacing::Ordinary,
             confirm_watch: None,
@@ -924,7 +911,6 @@ impl BotEngine {
                 self.hub_focus_waited = false;
                 self.scenarios[i].reset();
                 self.popup.reset();
-                self.ambiguous_popup_retry = None;
                 self.confirm_pacing = ConfirmPacing::Ordinary;
                 self.confirm_watch = None;
                 self.confirmed_after_release = None;
@@ -1038,7 +1024,6 @@ impl BotEngine {
         match self.hotkey.on_main_press() {
             MainPressOutcome::Pause => {
                 self.paused = true;
-                self.refresh_ambiguous_popup_deadline();
                 self.clear_liveness();
                 MainPressOutcome::Pause
             }
@@ -1053,7 +1038,6 @@ impl BotEngine {
     pub fn on_resume_hotkey(&mut self) -> bool {
         if self.hotkey.on_resume_press() {
             self.paused = false;
-            self.refresh_ambiguous_popup_deadline();
             self.clear_liveness();
             true
         } else {
@@ -1063,9 +1047,6 @@ impl BotEngine {
 
     /// 直接置暂停/恢复（GUI 按钮等非热键入口用）。
     pub fn set_paused(&mut self, on: bool) {
-        if self.paused != on {
-            self.refresh_ambiguous_popup_deadline();
-        }
         self.paused = on;
         // N17/C20：同步热键状态机，否则 GUI 恢复后下一次 Ctrl+T 会直接 Stop 而非 Pause。
         self.hotkey.sync_paused(on);
@@ -1135,7 +1116,6 @@ impl BotEngine {
         self.step_once = false;
         self.black_streak = 0;
         self.popup.reset();
-        self.ambiguous_popup_retry = None;
         self.match_brain.reset();
         self.reconnect_watch.reset();
         self.reset_match_session();
@@ -1361,7 +1341,6 @@ impl BotEngine {
             self.reset_match_session();
             self.match_brain.reset();
             self.popup.reset();
-            self.ambiguous_popup_retry = None;
             self.reconnect_watch.reset();
             self.title_grace.reset();
             self.last_fulltime_at = None;
@@ -1789,73 +1768,6 @@ impl BotEngine {
                 now.saturating_duration_since(at) >= Duration::from_millis(VERIFIED_POPUP_RECHECK_MS))
     }
 
-    fn refresh_ambiguous_popup_deadline(&mut self) {
-        self.popup.refresh_foreground_notice_timeout();
-        if let Some(retry) = &mut self.ambiguous_popup_retry {
-            retry.since = Instant::now();
-        }
-    }
-
-    fn stop_for_ambiguous_popup(&mut self) -> BotAction {
-        self.ambiguous_popup_retry = None;
-        self.stopped = true;
-        self.stop_note = Some(AMBIGUOUS_POPUP_NOTE.into());
-        self.diag_logs.push(format!("[弹窗保护] {AMBIGUOUS_POPUP_NOTE}"));
-        self.failure_dump_requested = true;
-        BotAction::Nothing
-    }
-
-    fn ambiguous_popup_deadline_left(&self) -> Option<Duration> {
-        if self.paused {
-            return None;
-        }
-        self.ambiguous_popup_retry.as_ref().map(|retry| {
-            AMBIGUOUS_POPUP_TIMEOUT.saturating_sub(retry.since.elapsed())
-        })
-    }
-
-    fn unresolved_popup_wait(&mut self) -> BotAction {
-        if !self.paused && self.ambiguous_popup_retry.as_ref().is_some_and(|retry| {
-            retry.since.elapsed() >= AMBIGUOUS_POPUP_TIMEOUT
-                || retry.fresh_reads > AMBIGUOUS_POPUP_RETRIES
-        }) {
-            return self.stop_for_ambiguous_popup();
-        }
-        BotAction::Wait(MULTI_BUTTON_WAIT_MS)
-    }
-
-    fn guard_ambiguous_popup(&mut self, obs: &Observation, fresh_ocr: bool) -> Option<BotAction> {
-        if self.ambiguous_popup_retry.is_none() {
-            if !obs.probes.unlabelled_popup_button {
-                return None;
-            }
-            self.popup.clear_regular_dialog();
-            self.ambiguous_popup_retry = Some(AmbiguousPopupRetry {
-                since: Instant::now(), forced_reads: 0, fresh_reads: 0, fast_waits: 0,
-            });
-        } else if fresh_ocr && PopupBrain::has_verified_choices(obs) {
-            self.ambiguous_popup_retry = None;
-            return Some(self.popup.decide(obs));
-        }
-        // A frame that temporarily loses the whole button row (or stops
-        // showing its sibling highlight) is not proof of a true single button.
-        if let Some(retry) = &mut self.ambiguous_popup_retry {
-            if fresh_ocr && !self.paused {
-                retry.fresh_reads += 1;
-            }
-        }
-        let wait = self.unresolved_popup_wait();
-        if wait == BotAction::Wait(MULTI_BUTTON_WAIT_MS) && self.match_popup_fast_context() {
-            if let Some(retry) = &mut self.ambiguous_popup_retry {
-                if retry.fast_waits < MATCH_POPUP_FAST_RECHECKS {
-                    retry.fast_waits += 1;
-                    return Some(BotAction::Wait(VERIFIED_POPUP_RECHECK_MS));
-                }
-            }
-        }
-        Some(wait)
-    }
-
     fn match_popup_fast_context(&self) -> bool {
         !self.match_brain.login_recovery()
             && (self.match_active() || self.match_brain.in_settlement_chain()
@@ -1972,7 +1884,6 @@ impl BotEngine {
             || obs.evidence_stale || obs.mostly_black
             || obs.probes.unlabelled_popup_button
             || has_live_match_hud(obs)
-            || self.ambiguous_popup_retry.is_some()
             || self.match_brain.replay_button_count(obs) >= 2
             || obs.popup_buttons.iter().any(|button| !button.is_confirm)
             || is_difficulty_choice(obs) || is_game_settings_dialog(obs)
@@ -2044,17 +1955,6 @@ impl BotEngine {
         if self.paused && !self.step_once {
             return BotAction::Nothing;
         }
-        let notice_now = Instant::now();
-        if !self.paused && self.popup.foreground_notice_expired(notice_now)
-            && !self.popup.give_foreground_progress_a_final_observation(obs, fresh_ocr, notice_now)
-        {
-            let note = "前景弹窗在保护时限内未能确认已关闭或换页，已停止；未继续盲按确认或返回";
-            self.stopped = true;
-            self.stop_note = Some(note.into());
-            self.diag_logs.push(format!("[弹窗保护] {note}"));
-            self.failure_dump_requested = true;
-            return BotAction::Nothing;
-        }
         // During this window the engine may observe, but must not move any
         // scenario/session state or retry A until the new destination is proven.
         let now = Instant::now();
@@ -2067,9 +1967,6 @@ impl BotEngine {
         // 不把旧词块/检测与新像素混用。等当前帧完成推理后，才让场景推进
         // 状态或消费队列（仅在 execute 丢弃按键会让状态机误认为已执行）。
         if obs.evidence_stale && !obs.mostly_black {
-            if self.ambiguous_popup_retry.is_some() {
-                return self.unresolved_popup_wait();
-            }
             return BotAction::Wait(100);
         }
         if self.paused {
@@ -2081,7 +1978,6 @@ impl BotEngine {
         if obs.mostly_black {
             // An actual black transition belongs to the capture recovery
             // path; it doesn't consume any ambiguity retries.
-            self.refresh_ambiguous_popup_deadline();
             self.black_streak += 1;
             // 契约 4 ParkedBlindWatch：连续 3 帧全黑且每次观察间隔 ≥1s
             // → 置恢复请求（宿主消费后恢复游戏窗口）；200ms 常态节拍下
@@ -2112,7 +2008,6 @@ impl BotEngine {
 
         // G08：自家窗口遮挡游戏画面时整帧丢弃，本拍什么都不做。
         if looks_like_own_gui(obs) {
-            self.refresh_ambiguous_popup_deadline();
             return BotAction::Nothing;
         }
 
@@ -2242,15 +2137,13 @@ impl BotEngine {
         let (verdict, text_evidence) = self.reconnect_watch.observe_with_probes(obs, &obs.probes);
         match verdict {
             ReconnectVerdict::Act | ReconnectVerdict::Pending
-                if !text_evidence && (obs.probes.unlabelled_popup_button || self.ambiguous_popup_retry.is_some()
-                    || self.popup.foreground_notice_pending()) =>
+                if !text_evidence && (obs.probes.unlabelled_popup_button
+                    || PopupBrain::is_current_known_notice(obs, self.active_scenario_id() == Some("intl"))) =>
             {
-                // Geometry alone must not steal a guarded popup from its
-                // normal verification and timeout path.
+                // Geometry alone must not steal a currently identified dialog.
                 self.reconnect_watch.reset();
             }
             ReconnectVerdict::Act => {
-                self.ambiguous_popup_retry = None;
                 return self.popup.decide_reconnect(obs);
             }
             ReconnectVerdict::Pending => return BotAction::Wait(RECONNECT_PENDING_WAIT_MS),
@@ -2265,7 +2158,6 @@ impl BotEngine {
         // 已验证的按钮焦点。一般弹窗与画面设置仍用原有仲裁顺序。
         if self.match_brain.defer_replay_dialog(page, obs) {
             self.popup.reset();
-            self.ambiguous_popup_retry = None;
             let action = PopupBrain::decide_verified_replay_dialog(obs);
             if self.match_popup_fast_context() {
                 if action.is_confirm() {
@@ -2289,7 +2181,6 @@ impl BotEngine {
             None
         };
         if let Some(action) = self.teaching.tick(obs, pad) {
-            self.ambiguous_popup_retry = None;
             return action;
         }
 
@@ -2297,7 +2188,6 @@ impl BotEngine {
         if matches!(active, Some("intl" | "intlladder")) {
             if let Some(action) = self.popup.arbitrate_foreground_notice(obs, fresh_ocr, active == Some("intl")) {
                 self.foreground_notice_confirm_this_tick = action.is_confirm();
-                self.ambiguous_popup_retry = None;
                 return action;
             }
         }
@@ -2312,14 +2202,17 @@ impl BotEngine {
             && !self.active.is_some_and(|i| self.scenarios[i].suppress_popup_on_frame(&frame_page.scenario))
             && !crate::match_brain::is_difficulty_choice(obs)
             && !crate::match_brain::is_game_settings_dialog(obs);
-        if pre_scenario_popup && !PopupBrain::is_replace_dialog(obs) {
-            if let Some(action) = self.guard_ambiguous_popup(obs, fresh_ocr) {
-                return action;
-            }
-        } else if fresh_ocr {
-            self.ambiguous_popup_retry = None;
-        } else if self.ambiguous_popup_retry.is_some() {
-            return self.unresolved_popup_wait();
+        if pre_scenario_popup && obs.probes.unlabelled_popup_button
+            && !PopupBrain::is_replace_dialog(obs)
+        {
+            // Only this frame has an unread option. Re-evaluate the next
+            // frame normally, without remembering a lock or stopping.
+            self.popup.clear_regular_dialog();
+            return BotAction::Wait(if self.match_popup_fast_context() {
+                VERIFIED_POPUP_RECHECK_MS
+            } else {
+                MULTI_BUTTON_WAIT_MS
+            });
         }
 
         // YOLO 可能漏掉弹窗，仅凭明确的按钮组合接管。
@@ -3349,7 +3242,6 @@ impl BotEngine {
         // G13：作息调度门控（非活跃时中性状态 + 慢轮询 2500ms）。
         if !self.scheduler.should_run_now() {
             self.clear_liveness();
-            self.refresh_ambiguous_popup_deadline();
             pad.publish(&PadState::neutral());
             pad.heartbeat(now_ms());
             self.sleep_interruptible(2500);
@@ -3369,14 +3261,7 @@ impl BotEngine {
                     self.failure_dump_requested = true;
                 }
                 let backoff_ms = 1000u64 << (self.consecutive_errors - 1).min(3);
-                let backoff_ms = backoff_ms.min(
-                    self.ambiguous_popup_deadline_left().map_or(u64::MAX, |left| left.as_millis() as u64 + 1)
-                );
-                if !self.sleep_interruptible(backoff_ms)
-                    && self.ambiguous_popup_deadline_left() == Some(Duration::ZERO)
-                {
-                    return Ok(self.stop_for_ambiguous_popup());
-                }
+                self.sleep_interruptible(backoff_ms);
             }
         }
         // G32：PerfTrace 每 60s 一条（总耗时；分段耗时见 `run_step_inner` 内计时）。
@@ -3560,11 +3445,6 @@ impl BotEngine {
                     Some(capture_cost), None, None, None, None, None, None, None, None,
                 ]);
             }
-            if !self.step_interrupted()
-                && self.ambiguous_popup_deadline_left() == Some(Duration::ZERO)
-            {
-                return Ok(self.stop_for_ambiguous_popup());
-            }
             return Ok(BotAction::Nothing);
         };
         let captured_at_ms = now_ms();
@@ -3586,16 +3466,8 @@ impl BotEngine {
         let scenario_force_ocr = (!self.paused || self.step_once)
             && self.active.is_some_and(|i| self.scenarios[i].wants_fresh_ocr())
             && !mostly_black;
-        let popup_force_ocr = !self.paused && !mostly_black
-            && self.ambiguous_popup_retry.as_mut().is_some_and(|retry| {
-                if retry.forced_reads >= AMBIGUOUS_POPUP_RETRIES {
-                    return false;
-                }
-                retry.forced_reads += 1;
-                true
-            });
         let foreground_notice_force_ocr = self.foreground_notice_ocr_due(mostly_black, Instant::now());
-        let force_ocr = scenario_force_ocr || popup_force_ocr || foreground_notice_force_ocr;
+        let force_ocr = scenario_force_ocr || foreground_notice_force_ocr;
         let ObservedFrame { observation: obs, fresh_ocr, fresh_yolo } =
             self.observe_with_quality(frame, vision, force_ocr, Some(mostly_black))?;
         let frame_page = FramePage::new(&obs);
@@ -4619,91 +4491,35 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_popup_stops_after_fresh_rereads_not_cached_ticks() {
-        let mut engine = test_engine();
-        let obs = generic_popup_observation(true);
-        assert_eq!(engine.tick(&obs), BotAction::Wait(MULTI_BUTTON_WAIT_MS));
-        for _ in 0..150 {
-            assert_eq!(
-                engine.tick_with_fragment_reread(&obs, false, &mut |_| None),
-                BotAction::Wait(MULTI_BUTTON_WAIT_MS)
-            );
-        }
-        for _ in 1..AMBIGUOUS_POPUP_RETRIES {
-            assert_eq!(engine.tick(&obs), BotAction::Wait(MULTI_BUTTON_WAIT_MS));
-        }
-        assert_eq!(engine.tick(&obs), BotAction::Nothing);
-        assert!(engine.is_stopped());
-        assert_eq!(engine.take_stop_note().as_deref(), Some(AMBIGUOUS_POPUP_NOTE));
-        assert!(engine.take_failure_dump_request());
-        assert_eq!(engine.tick(&generic_popup_observation(false)), BotAction::Nothing);
-    }
-
-    #[test]
-    fn ambiguous_popup_timeout_handles_stale_frames_but_excludes_paused_time() {
-        let mut engine = test_engine();
-        let obs = generic_popup_observation(true);
-        assert_eq!(engine.tick(&obs), BotAction::Wait(MULTI_BUTTON_WAIT_MS));
-        engine.set_paused(true);
-        engine.ambiguous_popup_retry.as_mut().unwrap().since -= AMBIGUOUS_POPUP_TIMEOUT;
-        let stale = Observation { evidence_stale: true, ..obs.clone() };
-        assert_eq!(engine.tick(&stale), BotAction::Nothing);
-        assert!(!engine.is_stopped());
-        engine.set_paused(false);
-        assert_eq!(engine.tick(&stale), BotAction::Wait(MULTI_BUTTON_WAIT_MS));
-        engine.ambiguous_popup_retry.as_mut().unwrap().since -= AMBIGUOUS_POPUP_TIMEOUT;
-        assert_eq!(engine.tick(&stale), BotAction::Nothing);
-        assert_eq!(engine.take_stop_note().as_deref(), Some(AMBIGUOUS_POPUP_NOTE));
-    }
-
-    #[test]
-    fn ambiguous_popup_verifies_focus_then_rearms_on_reentry() {
+    fn unread_extra_button_only_blocks_current_frame_without_stopping() {
         let mut engine = test_engine();
         let ambiguous = generic_popup_observation(true);
-        let single = generic_popup_observation(false);
-        assert_eq!(engine.tick(&single), BotAction::Confirm.with_wait(2000));
-        assert_eq!(engine.tick(&ambiguous), BotAction::Wait(MULTI_BUTTON_WAIT_MS));
-        // A disappearing shape is not enough to prove that the obscured button is gone.
-        assert_eq!(engine.tick(&single), BotAction::Wait(MULTI_BUTTON_WAIT_MS));
+        for _ in 0..8 {
+            assert_eq!(engine.tick(&ambiguous), BotAction::Wait(MULTI_BUTTON_WAIT_MS));
+        }
+        assert!(!engine.is_stopped());
+        assert!(!engine.take_failure_dump_request());
+        let stale = Observation { evidence_stale: true, ..generic_popup_observation(false) };
+        assert!(!engine.tick(&stale).is_confirm());
+        assert_eq!(engine.tick(&generic_popup_observation(false)), BotAction::Confirm.with_wait(2000));
+    }
 
-        let mut both = single.clone();
+    #[test]
+    fn regular_two_button_popup_confirms_only_after_focus_moves() {
+        let mut engine = test_engine();
+        let mut both = generic_popup_observation(false);
         both.words.push(Word {
             text: "取消".into(), x: 0.47, y: 0.65, w: 0.06, h: 0.035, score: 0.99,
         });
         both.popup_buttons = PopupBrain::find_buttons(&both);
         for button in &mut both.popup_buttons {
-            button.luma = if button.is_confirm { 235 } else { 90 };
+            button.luma = if button.is_confirm { 70 } else { 235 };
         }
-        let stale = Observation { evidence_stale: true, ..both.clone() };
-        assert_eq!(engine.tick(&stale), BotAction::Wait(MULTI_BUTTON_WAIT_MS));
+        assert_eq!(engine.tick(&both), BotAction::DpadUp.with_wait(250));
+        for button in &mut both.popup_buttons {
+            button.luma = if button.is_confirm { 235 } else { 70 };
+        }
         assert_eq!(engine.tick(&both), BotAction::Confirm.with_wait(2000));
-        assert!(engine.ambiguous_popup_retry.is_none());
-        assert_eq!(engine.tick(&ambiguous), BotAction::Wait(MULTI_BUTTON_WAIT_MS));
-        assert_eq!(engine.ambiguous_popup_retry.as_ref().unwrap().fresh_reads, 1);
-    }
-
-    #[test]
-    fn ambiguous_popup_clears_only_after_a_fresh_main_menu_observation() {
-        let mut engine = test_engine();
-        let obs = generic_popup_observation(true);
-        assert_eq!(engine.tick(&obs), BotAction::Wait(MULTI_BUTTON_WAIT_MS));
-        let menu = Observation {
-            detects: vec![Detect { c: 4, s: 0.99, x: 0.1, y: 0.1, w: 0.3, h: 0.1 }],
-            ..Default::default()
-        };
-        assert_eq!(
-            engine.match_brain.classify_with_probes(&menu, &menu.probes), PageKind::MainMenu
-        );
-        assert_eq!(
-            engine.tick_with_fragment_reread(&menu, false, &mut |_| None),
-            BotAction::Wait(MULTI_BUTTON_WAIT_MS)
-        );
-        assert!(engine.ambiguous_popup_retry.is_some());
-        let _ = engine.tick(&menu);
-        assert!(engine.ambiguous_popup_retry.is_none());
-        assert_eq!(
-            engine.tick(&generic_popup_observation(false)), BotAction::Confirm.with_wait(2000)
-        );
     }
 
     #[test]
@@ -4825,22 +4641,6 @@ mod tests {
         }
         assert!(engine.confirm_observation_wait(ConfirmPacing::VerifiedReplay, PageKind::FullTime, &settlement, true, t).is_none());
         assert!(engine.confirm_watch.is_none());
-    }
-
-    #[test]
-    fn match_popup_fallback_is_bounded_and_never_accelerates_login() {
-        let mut engine = test_engine();
-        let mut obs = words_obs(&["比赛结束"]);
-        obs.probes.unlabelled_popup_button = true;
-        engine.match_brain.observe_page(PageKind::FullTime, &obs);
-        assert_eq!(engine.guard_ambiguous_popup(&obs, true), Some(BotAction::Wait(VERIFIED_POPUP_RECHECK_MS)));
-        assert_eq!(engine.guard_ambiguous_popup(&obs, true), Some(BotAction::Wait(VERIFIED_POPUP_RECHECK_MS)));
-        assert_eq!(engine.guard_ambiguous_popup(&obs, true), Some(BotAction::Wait(MULTI_BUTTON_WAIT_MS)));
-
-        let mut boot = test_engine();
-        boot.match_brain.observe_page(PageKind::BootSplash, &obs);
-        boot.match_brain.observe_page(PageKind::FullTime, &obs);
-        assert_eq!(boot.guard_ambiguous_popup(&obs, true), Some(BotAction::Wait(MULTI_BUTTON_WAIT_MS)));
     }
 
     #[test]
@@ -5026,7 +4826,6 @@ mod tests {
         assert!(engine.page_transition.observation.is_none());
         assert_eq!(engine.tick(&obs), BotAction::Wait(VERIFIED_POPUP_RECHECK_MS));
         let destination = words_obs(&["前往比赛", "比赛记录", "赛程表"]);
-        assert_eq!(engine.tick(&destination), BotAction::Wait(VERIFIED_POPUP_RECHECK_MS));
         let last_read = Instant::now();
         engine.last_ocr_attempt_at = Some(last_read);
         assert!(!engine.foreground_notice_ocr_due(false, last_read));
@@ -5034,7 +4833,7 @@ mod tests {
         assert!(engine.foreground_notice_ocr_due(false, due));
         assert!(!engine.foreground_notice_ocr_due(true, due));
         engine.tick(&destination);
-        assert!(!engine.foreground_notice_ocr_due(false, due), "unrelated static pages keep normal OCR dedup");
+        assert!(!engine.foreground_notice_ocr_due(false, due), "one fresh new page releases the previous notice");
     }
 
     #[test]
