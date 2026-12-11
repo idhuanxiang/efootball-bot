@@ -657,7 +657,7 @@ impl Vision {
     }
 
     pub fn ocr_engine_line(&self) -> String {
-        let state = if self.ocr.is_some() { "RustOcr（进程内 CPU）" } else { "RustOcr（未加载）" };
+        let state = if self.ocr.is_some() { "GoRustOcr（进程内 CPU）" } else { "GoRustOcr（未加载）" };
         format!("[v2-vision] OCR 引擎：{state}")
     }
 

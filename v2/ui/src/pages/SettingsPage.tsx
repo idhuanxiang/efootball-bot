@@ -824,14 +824,14 @@ export default function SettingsPage({
         id: "ocr-engine",
         section: "捕获与识别",
         badge: "下次启动挂机",
-        title: "瞬读 OCR 模型档位",
-        desc: "瞬读 OCR 是 V2 内置的 Rust 离线识别引擎。Tiny 更快、更省资源（默认）；Small 优先保障小字和长文本的识别。保存后，下次开始挂机时生效。",
+        title: "GoRustOcr 模型档位",
+        desc: "GoRustOcr 是 V2 内置的 Rust 离线识别引擎。Tiny 更快、更省资源（默认）；Small 优先保障小字和长文本的识别。保存后，下次开始挂机时生效。",
         keywords: "ocr 瞬读 flashread rust 识别 引擎 模型 离线 tiny small",
         paths: ["OcrTier", "OcrTierMigrated"],
         render: (d, patch) => (
           <Dropdown
             value={String(d.OcrTier ?? 0)}
-            ariaLabel="瞬读 OCR 模型档位"
+            ariaLabel="GoRustOcr 模型档位"
             width={230}
             options={[
               { value: "0", label: "PP-OCRv6 Tiny（更快，默认）" },
