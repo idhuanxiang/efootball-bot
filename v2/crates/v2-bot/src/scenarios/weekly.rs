@@ -564,6 +564,13 @@ pub fn is_intro_detail_panel(obs: &Observation) -> bool {
         && obs.words.iter().any(|w| cy(w) < 0.16 && word_contains(w, "关闭"))
 }
 
+struct PopupFocusWait {
+    since: Instant,
+    requires_multiple: bool,
+    moves: u8,
+    last_move: Option<Instant>,
+}
+
 /// 菜单侧流程阶段（C# `WeeklyEventScenario.WkPhase`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WkPhase {
@@ -633,6 +640,7 @@ pub struct WeeklyScenario {
     intro_submissions: u8,
     intro_pending: Option<(Instant, bool)>,
     intro_back_pending: Option<Instant>,
+    popup_focus_wait: Option<PopupFocusWait>,
     entry_retry_slot: Option<i32>,
     entry_list_returns: u8,
     entry_log_state: Option<EntryLogState>,
@@ -717,6 +725,7 @@ impl WeeklyScenario {
             intro_submissions: 0,
             intro_pending: None,
             intro_back_pending: None,
+            popup_focus_wait: None,
             entry_retry_slot: None,
             entry_list_returns: 0,
             entry_log_state: None,
@@ -975,16 +984,66 @@ impl WeeklyScenario {
         self.seq.next().unwrap_or(BotAction::Nothing)
     }
 
-    /// 通用弹窗推进（C# `HandlePopupAsync` 的键序部分）：
-    /// 有「取消/关闭」先上移再 A（防 A 落在取消上），否则直接 A。
+    // Match the shared focus rules instead of queuing Up+A from any OCR
+    // occurrence of “取消”. Once a multi-button dialog is suspected, losing
+    // one OCR label cannot turn it back into a single-button dialog.
     fn handle_popup(&mut self, obs: &Observation) -> BotAction {
-        if obs.contains_joined("取消") || obs.contains_joined("关闭") {
-            self.seq.push(BotAction::DpadUp);
-            self.seq.push(BotAction::Confirm);
-        } else {
-            self.seq.push(BotAction::Confirm);
+        use crate::popup_brain::{PopupBrain, VERIFIED_POPUP_RECHECK_MS};
+        if self.popup_focus_wait.as_ref().is_some_and(|state| state.since.elapsed() >= Duration::from_secs(8)) {
+            self.popup_focus_wait = None;
+            self.stop_requested = true;
+            let note = "每周活动：弹窗焦点未确认，已停止，未继续按键";
+            self.stop_reason = Some(note.into());
+            self.logs.push(note.into());
+            return BotAction::Nothing;
         }
-        self.seq.next().unwrap_or(BotAction::Nothing)
+        let wait = BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
+        if obs.evidence_stale || obs.mostly_black {
+            return BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
+        }
+        let inferred;
+        let buttons = if obs.popup_buttons.is_empty() {
+            inferred = PopupBrain::find_buttons(obs);
+            inferred.as_slice()
+        } else {
+            obs.popup_buttons.as_slice()
+        };
+        let requires_multiple = obs.probes.unlabelled_popup_button
+            || buttons.len() > 1 || buttons.iter().any(|b| !b.is_confirm);
+        let action = if obs.probes.unlabelled_popup_button {
+            wait
+        } else {
+            match buttons {
+                [only] if only.is_confirm
+                    && !self.popup_focus_wait.as_ref().is_some_and(|state| state.requires_multiple)
+                    => BotAction::Confirm,
+                [a, b] if a.is_confirm != b.is_confirm => {
+                    let (confirm, cancel) = if a.is_confirm { (a, b) } else { (b, a) };
+                    PopupBrain::decide_verified_pair(obs, &confirm.label, &cancel.label, 0)
+                }
+                [_, _, ..] if buttons.iter().all(|b| b.luma >= 0)
+                    && PopupBrain::accent_focused_button(buttons)
+                        .or_else(|| PopupBrain::focused_button(buttons))
+                        .is_some_and(|b| b.is_confirm) => BotAction::Confirm,
+                _ => wait,
+            }
+        };
+        if action.is_confirm() {
+            self.popup_focus_wait = None;
+        } else {
+            let state = self.popup_focus_wait.get_or_insert_with(|| PopupFocusWait {
+                since: Instant::now(), requires_multiple: false, moves: 0, last_move: None,
+            });
+            state.requires_multiple |= requires_multiple;
+            if matches!(action.inner(), BotAction::DpadUp | BotAction::DpadDown | BotAction::DpadLeft | BotAction::DpadRight) {
+                if state.moves >= 2 || state.last_move.is_some_and(|at| at.elapsed() < Duration::from_millis(700)) {
+                    return BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
+                }
+                state.moves += 1;
+                state.last_move = Some(Instant::now());
+            }
+        }
+        action
     }
 
     fn note_entry_state(&mut self, state: EntryLogState, message: &str) {
@@ -2291,6 +2350,7 @@ impl Scenario for WeeklyScenario {
     fn suppress_popup_brain(&self, obs: &Observation) -> bool {
         if self.intro_pending.is_some()
             || self.intro_back_pending.is_some()
+            || self.popup_focus_wait.is_some()
             || matches!(self.challenge_probe, ChallengeProbe::Awaiting { .. } | ChallengeProbe::BackSent)
             || self.difficulty_submit_polls.is_some()
             || self.difficulty_modal_submitted
@@ -2338,6 +2398,20 @@ impl Scenario for WeeklyScenario {
         }
         if let Some(action) = self.verify_challenge_probe(wk, ml, obs) {
             return action;
+        }
+        if self.popup_focus_wait.is_some() {
+            let still_popup = matches!(wk, WkScreen::EntryPopup | WkScreen::PlayerCardRestrictPopup
+                | WkScreen::ChallengeUnlockPopup | WkScreen::MatchPlanInvalidPopup);
+            let known_exit = !still_popup && (wk != WkScreen::None || matches!(ml,
+                MenuScreen::MainMenu | MenuScreen::MatchHub | MenuScreen::MatchStartPage
+                | MenuScreen::InMatch | MenuScreen::FullTime));
+            if known_exit && !obs.evidence_stale && !obs.mostly_black
+                && !obs.probes.unlabelled_popup_button && obs.popup_buttons.is_empty()
+            {
+                self.popup_focus_wait = None;
+            } else {
+                return self.handle_popup(obs);
+            }
         }
         // An OCR flicker is not proof that the final modal closed. Keep the
         // one-shot lock until a recognized continuation, even if both labels drop.
@@ -2648,6 +2722,47 @@ impl Scenario for WeeklyScenario {
 mod tests {
     use super::*;
     use crate::Word;
+
+    #[test]
+    fn ordinary_popup_direct_confirm_requires_a_single_choice_or_verified_focus() {
+        let mut scenario = WeeklyScenario::new();
+        let ok = obs(vec![w("确定", 0.44, 0.58)]);
+        assert_eq!(scenario.handle_popup(&ok), BotAction::Confirm);
+
+        for (confirm_y, cancel_y, direction) in [
+            (0.50, 0.68, BotAction::DpadUp),
+            (0.68, 0.50, BotAction::DpadDown),
+        ] {
+            let mut pair = obs(vec![w("确定", 0.44, confirm_y), w("取消", 0.44, cancel_y)]);
+            pair.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&pair);
+            for button in &mut pair.popup_buttons {
+                button.luma = if button.is_confirm { 50 } else { 235 };
+            }
+            assert_eq!(scenario.handle_popup(&pair), direction.with_wait(250));
+            assert!(matches!(scenario.handle_popup(&pair), BotAction::Wait(_)));
+            assert!(matches!(scenario.handle_popup(&ok), BotAction::Wait(_)), "lost cancel label");
+            assert!(scenario.seq.is_empty(), "never queue A after movement");
+            for button in &mut pair.popup_buttons {
+                button.luma = if button.is_confirm { 235 } else { 50 };
+            }
+            let mut already_focused = WeeklyScenario::new();
+            assert_eq!(already_focused.handle_popup(&pair), BotAction::Confirm);
+            assert_eq!(scenario.handle_popup(&pair), BotAction::Confirm);
+        }
+    }
+
+    #[test]
+    fn ordinary_popup_does_not_guess_from_cancel_or_an_unlabelled_sibling() {
+        let mut scenario = WeeklyScenario::new();
+        let cancel = obs(vec![w("取消", 0.44, 0.64)]);
+        assert!(matches!(scenario.handle_popup(&cancel), BotAction::Wait(_)));
+        let mut possible_pair = obs(vec![w("OK", 0.44, 0.55)]);
+        possible_pair.probes.unlabelled_popup_button = true;
+        assert!(matches!(WeeklyScenario::new().handle_popup(&possible_pair), BotAction::Wait(_)));
+        scenario.popup_focus_wait.as_mut().unwrap().since -= Duration::from_secs(9);
+        assert_eq!(scenario.handle_popup(&cancel), BotAction::Nothing);
+        assert!(scenario.should_stop());
+    }
 
     #[test]
     fn weekly_intro_enters_highlighted_button_even_with_unrelated_close_text() {
