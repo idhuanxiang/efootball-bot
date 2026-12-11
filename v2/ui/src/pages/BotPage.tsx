@@ -664,8 +664,6 @@ export default function BotPage({
   const previewOnRef = useRef(previewOn);
   const previewPreference = useRef<boolean | null>(null);
   previewOnRef.current = previewOn;
-  const runningRef = useRef(false);
-  runningRef.current = Boolean(status?.running);
 
   useEffect(() => {
     let cancelled = false;
@@ -676,7 +674,7 @@ export default function BotPage({
       .catch(() => {});
     return () => {
       cancelled = true;
-      if (previewOnRef.current && !runningRef.current) {
+      if (previewOnRef.current) {
         void previewStop().catch(() => {});
       }
     };
@@ -712,6 +710,7 @@ export default function BotPage({
     prevRunningForPreviewRef.current = status?.running;
     if (status?.running === true && was !== true && previewPreference.current === null) {
       setPreviewOn(true);
+      void previewStart().catch(() => {});
     }
     if (was === true && status?.running === false && previewPreference.current === null) {
       setPreviewOn(false);

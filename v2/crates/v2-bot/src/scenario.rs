@@ -16,6 +16,22 @@ use crate::{BotAction, Observation};
 /// Optional extra OCR on the exact frame supplying this observation.
 pub type FragmentReread<'a> = dyn FnMut(&Observation) -> Option<Observation> + 'a;
 
+/// Recognition memo bound to one immutable observation, never shared with OCR enrichment.
+pub struct ScenarioFrame<'a> {
+    pub observation: &'a Observation,
+    weekly_page: std::cell::OnceCell<crate::scenarios::weekly::WkScreen>,
+}
+
+impl<'a> ScenarioFrame<'a> {
+    pub(crate) fn new(observation: &'a Observation) -> Self {
+        Self { observation, weekly_page: std::cell::OnceCell::new() }
+    }
+
+    pub(crate) fn weekly_page(&self) -> crate::scenarios::weekly::WkScreen {
+        *self.weekly_page.get_or_init(|| crate::scenarios::weekly::classify_weekly(self.observation))
+    }
+}
+
 /// 一个可挂机场景。
 ///
 /// `Send` 界是 M3 宿主的要求：引擎要进 `Mutex<BotEngine>` 交给后台线程，
@@ -48,6 +64,20 @@ pub trait Scenario: Send {
         _reread: &mut FragmentReread<'_>,
     ) -> BotAction {
         self.step(obs, cfg)
+    }
+
+    fn step_on_frame(
+        &mut self, frame: &ScenarioFrame<'_>, cfg: &AppConfig, reread: &mut FragmentReread<'_>,
+    ) -> BotAction {
+        self.step_with_fragment_reread(frame.observation, cfg, reread)
+    }
+
+    fn transition_reached_on_frame(&self, frame: &ScenarioFrame<'_>) -> bool {
+        self.ui_transition_reached(frame.observation)
+    }
+
+    fn suppress_popup_on_frame(&self, frame: &ScenarioFrame<'_>) -> bool {
+        self.suppress_popup_brain(frame.observation)
     }
 
     // ---- M2 遗留边信道（M3 接线，全部带默认实现 = 无动作）----

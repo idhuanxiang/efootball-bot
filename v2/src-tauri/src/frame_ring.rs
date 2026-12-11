@@ -74,17 +74,27 @@ impl LatestFrame {
 /// 共享帧环（最新 1 帧；`None` = 尚未收到任何帧）。
 pub type FrameRing = Arc<Mutex<FrameBuffer>>;
 
+const PREVIEW_CAPTURE_INTERVAL: Duration = Duration::from_millis(50);
+const HEADLESS_CAPTURE_INTERVAL: Duration = Duration::from_millis(200);
+
+fn session_capture_interval(preview_requested: bool) -> Duration {
+    if preview_requested { PREVIEW_CAPTURE_INTERVAL } else { HEADLESS_CAPTURE_INTERVAL }
+}
+
 #[derive(Default)]
 pub struct FrameBuffer {
     pub latest: Option<Arc<LatestFrame>>,
     history: std::collections::VecDeque<Arc<LatestFrame>>,
     pub history_enabled: bool,
+    pub preview_requested: bool,
+    pub performance: Option<Arc<v2_bot::session_perf::SessionPerformance>>,
     pub session_generation: u64,
 }
 
 impl FrameBuffer {
     pub fn begin_session(&mut self, generation: u64, history_enabled: bool) {
         self.session_generation = generation;
+        self.performance = Some(Arc::default());
         self.history.clear();
         self.latest = None;
         self.history_enabled = history_enabled;
@@ -290,6 +300,8 @@ pub struct TappingCapturer {
     last_snapshot: Instant,
     fresh_frame_black: Option<bool>,
     diagnostic_source: bool,
+    last_gdi_poll: Option<Instant>,
+    synchronous_readbacks: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 #[cfg(target_os = "windows")]
@@ -302,9 +314,9 @@ impl TappingCapturer {
     }
 
     pub fn preview(inner: Box<dyn v2_vision::Capturer>, ring: FrameRing) -> Self {
-        let mut capture = Self::new(inner, ring);
-        capture.diagnostic_source = false;
-        capture
+        let mut stale = StaleTracker::new();
+        stale.note_frame(Instant::now());
+        Self::build(inner, ring, Arc::new(Mutex::new(stale)), false)
     }
 
     pub fn with_tracker(
@@ -312,13 +324,27 @@ impl TappingCapturer {
         ring: FrameRing,
         stale: Arc<Mutex<StaleTracker>>,
     ) -> Self {
+        Self::build(inner, ring, stale, true)
+    }
+
+    fn build(
+        mut inner: Box<dyn v2_vision::Capturer>, ring: FrameRing,
+        stale: Arc<Mutex<StaleTracker>>, diagnostic_source: bool,
+    ) -> Self {
+        let synchronous_readbacks = if diagnostic_source {
+            let counter = ring.lock().unwrap_or_else(|e| e.into_inner())
+                .performance.as_ref().map(|p| Arc::clone(&p.native_readbacks));
+            counter.filter(|count| !inner.set_readback_counter(Arc::clone(count)))
+        } else { None };
         Self {
             inner,
             ring,
             stale,
             last_snapshot: Instant::now() - ENCODE_MIN_INTERVAL,
             fresh_frame_black: None,
-            diagnostic_source: true,
+            diagnostic_source,
+            last_gdi_poll: None,
+            synchronous_readbacks,
         }
     }
 
@@ -343,9 +369,31 @@ impl TappingCapturer {
 impl v2_vision::Capturer for TappingCapturer {
     fn next_frame(&mut self, timeout_ms: u32) -> std::io::Result<Option<v2_vision::Frame>> {
         self.fresh_frame_black = None;
+        if self.diagnostic_source {
+            let preview = self.ring.lock().unwrap_or_else(|e| e.into_inner()).preview_requested;
+            let interval = session_capture_interval(preview);
+            self.inner.set_min_frame_interval(interval);
+            // GDI is a synchronous pull backend, not a LatestCapture worker.
+            if self.inner.backend_name() == "gdi" {
+                if let Some(ready) = self.last_gdi_poll.map(|at| at + interval) {
+                    let left = ready.saturating_duration_since(Instant::now());
+                    if !left.is_zero() {
+                        if left >= Duration::from_millis(u64::from(timeout_ms)) {
+                            std::thread::sleep(Duration::from_millis(u64::from(timeout_ms)));
+                            return Ok(None);
+                        }
+                        std::thread::sleep(left);
+                    }
+                }
+                self.last_gdi_poll = Some(Instant::now());
+            }
+        }
         let frame = self.inner.next_frame(timeout_ms)?;
         let now = Instant::now();
         if let Some(f) = frame.as_ref() {
+            if let Some(count) = &self.synchronous_readbacks {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             let black = f.mostly_black();
             self.fresh_frame_black = Some(black);
             if let Ok(mut stale) = self.stale.lock() {
@@ -403,6 +451,17 @@ impl v2_vision::Capturer for TappingCapturer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_cadence_follows_preview_switch_across_session_start() {
+        let mut frames = FrameBuffer::default();
+        assert_eq!(session_capture_interval(frames.preview_requested), Duration::from_millis(200));
+        frames.preview_requested = true;
+        frames.begin_session(1, false);
+        assert_eq!(session_capture_interval(frames.preview_requested), Duration::from_millis(50));
+        frames.preview_requested = false;
+        assert_eq!(session_capture_interval(frames.preview_requested), Duration::from_millis(200));
+    }
 
     #[test]
     fn preview_snapshot_encodes_once_on_demand() {

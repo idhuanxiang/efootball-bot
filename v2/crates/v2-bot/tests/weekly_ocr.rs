@@ -7,10 +7,12 @@ use v2_core::{config::OcrModelTier, AppConfig};
 use v2_vision::{default_ep, load_image_bgra, Frame, Vision, VisionOptions};
 
 fn observe(vision: &mut Vision, config: &AppConfig, root: &Path, name: &str) -> Observation {
-    let path = root
-        .join("tests/EfootballBot.Tests/TestData/weekly")
-        .join(name);
-    let (bgra, w, h) = load_image_bgra(&path).expect("weekly screenshot fixture");
+    observe_game_frame(vision, config, root, &format!("weekly/{name}"))
+}
+
+fn observe_game_frame(vision: &mut Vision, config: &AppConfig, root: &Path, relative: &str) -> Observation {
+    let path = root.join("tests/EfootballBot.Tests/TestData").join(relative);
+    let (bgra, w, h) = load_image_bgra(&path).unwrap_or_else(|err| panic!("{relative}: {err}"));
     BotEngine::new(config.clone())
         .observe(
             &Frame {
@@ -430,9 +432,15 @@ fn weekly_difficulty_modal_follows_real_highlight_in_both_tiers() {
         let mut scenario = WeeklyScenario::new();
         let _ = scenario.step(&list, &cfg);
         assert_eq!(scenario.step(&cancel, &cfg), BotAction::DpadUp.with_wait(250), "{tier:?} {:?}", cancel.popup_buttons);
-        assert!(!scenario.step(&cancel, &cfg).is_confirm());
+        assert_eq!(scenario.step(&cancel, &cfg), BotAction::Wait(450), "{tier:?}: unchanged Cancel focus");
+        let stale_enter = Observation { evidence_stale: true, ..enter.clone() };
+        assert_eq!(scenario.step(&stale_enter, &cfg), BotAction::Wait(300), "{tier:?}: stale Enter evidence");
         assert_eq!(scenario.step(&enter, &cfg), BotAction::Confirm.with_wait(2600), "{tier:?} {:?}", enter.popup_buttons);
-        assert!(!scenario.step(&enter, &cfg).is_confirm());
+        for _ in 0..6 {
+            assert_eq!(scenario.step(&enter, &cfg), BotAction::Wait(450), "{tier:?}: no extra A/B");
+        }
+        assert_eq!(scenario.step(&enter, &cfg), BotAction::Nothing, "{tier:?}: bounded stop");
+        assert!(scenario.should_stop());
     }
 }
 
@@ -461,6 +469,8 @@ fn weekly_intro_and_next_screen_replay_without_back_or_second_confirm() {
             BotAction::Wait(250),
         );
         assert_eq!(scenario.step(&intro, &cfg), BotAction::Wait(250));
+        let stale_next = Observation { evidence_stale: true, ..next.clone() };
+        assert_eq!(scenario.step(&stale_next, &cfg), BotAction::Wait(250));
         assert_eq!(scenario.step(&next, &cfg), BotAction::Wait(800));
         assert!(scenario.take_pending_logs().iter().any(|line| line.contains("入场成功")));
     }
@@ -490,5 +500,48 @@ fn weekly_team_confirmation_rechecks_real_dialog_focus_in_both_tiers() {
         assert_eq!(scenario.step(&enter, &cfg), BotAction::Confirm);
         assert!(matches!(scenario.step(&enter, &cfg), BotAction::Wait(_)));
         assert_eq!(WeeklyScenario::new().step(&enter, &cfg), BotAction::Confirm);
+    }
+}
+
+
+#[test]
+fn real_fulltime_with_missing_score_advances_only_on_current_evidence() {
+    use v2_bot::match_brain::{MatchBrain, PageKind};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let cfg = AppConfig { ocr_tier: tier, ..AppConfig::default() };
+        let mut vision = Vision::from_models_dir(
+            &root.join("src/EfootballBot/models"), v2_vision::Ep::Cpu,
+            VisionOptions { tier, ..Default::default() },
+        ).expect("load shipped model tier");
+        assert_eq!(vision.ocr_tier(), tier);
+        let original = observe_game_frame(&mut vision, &cfg, &root, "fulltime_user_1.png");
+        assert_eq!(MatchBrain::new().classify(&original), PageKind::FullTime, "{tier:?}");
+        // Real screenshot, with deliberately withheld numeric text. Rebuild the
+        // observation so the full-text caches cannot reintroduce the original score.
+        let words = original.words.iter().cloned().map(|mut word| {
+            word.text.retain(|c| !c.is_ascii_digit() && !('０'..='９').contains(&c));
+            word
+        }).filter(|w| w.text.chars().any(char::is_alphabetic)).collect();
+        let no_score = Observation {
+            words,
+            joined_normalized: Default::default(),
+            joined_normalized_lower: Default::default(),
+            ..original
+        };
+        assert_eq!(MatchBrain::new().classify(&no_score), PageKind::FullTime, "{tier:?}");
+        let stale = Observation { evidence_stale: true, ..no_score.clone() };
+        let mut engine = BotEngine::new(cfg);
+        engine.force_match_started_secs_ago(120);
+        assert_eq!(engine.tick(&stale), BotAction::Wait(100), "{tier:?}: pre-settlement stale");
+        assert_eq!(engine.matches_done(), 0);
+        assert!(engine.tick(&no_score).is_confirm(), "{tier:?}: valid FullTime");
+        assert_eq!(engine.matches_done(), 1);
+        assert_eq!(engine.tick(&stale), BotAction::Wait(100), "{tier:?}: no extra A/B");
+        // V2.2.4 can retry A if a *fresh*, verified FullTime page really stays up.
+        // What must remain invariant is never B and never counting that match twice.
+        assert!(!engine.tick(&no_score).is_back(), "{tier:?}: still in settlement");
+        assert_eq!(engine.matches_done(), 1);
     }
 }

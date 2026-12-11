@@ -75,6 +75,15 @@ impl Capturer for DxgiCapturer {
         self.inner.discard_frames_before(cutoff);
     }
 
+    fn set_min_frame_interval(&mut self, interval: Duration) {
+        self.inner.set_min_frame_interval(interval);
+    }
+
+    fn set_readback_counter(&mut self, counter: std::sync::Arc<std::sync::atomic::AtomicU64>) -> bool {
+        self.inner.set_readback_counter(counter);
+        true
+    }
+
     fn backend_name(&self) -> &'static str {
         "dxgi"
     }
@@ -95,11 +104,11 @@ impl WgcCapturer {
     pub fn new(hwnd: isize) -> io::Result<Self> {
         Ok(Self {
             last_capture_stamp: None,
-            inner: LatestCapture::open("wgc", move || {
+            inner: LatestCapture::open_on_demand("wgc", move || {
                 let mut capture = SvcWgc::new(hwnd)?;
-                Ok(move |timeout, buffer| {
+                Ok(move |timeout, buffer, cutoff| {
                     capture.recycle(buffer);
-                    capture.next_frame(timeout)
+                    capture.next_frame_after(timeout, cutoff)
                 })
             })?,
         })
@@ -124,6 +133,15 @@ impl Capturer for WgcCapturer {
 
     fn discard_frames_before(&mut self, cutoff: Instant) {
         self.inner.discard_frames_before(cutoff);
+    }
+
+    fn set_min_frame_interval(&mut self, interval: Duration) {
+        self.inner.set_min_frame_interval(interval);
+    }
+
+    fn set_readback_counter(&mut self, counter: std::sync::Arc<std::sync::atomic::AtomicU64>) -> bool {
+        self.inner.set_readback_counter(counter);
+        true
     }
 
     fn backend_name(&self) -> &'static str {

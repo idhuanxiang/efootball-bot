@@ -355,6 +355,50 @@ fn transition_expectation(page: PageKind, action: &BotAction) -> Option<&'static
         _ => None,
     }
 }
+/// Owns one engine-side navigation window. Scenarios still own success/retry predicates.
+#[derive(Default)]
+struct PageTransition {
+    observation: Option<NavigationEvent>,
+    trace: Option<ActionTiming>,
+    capture_not_before: Option<Instant>,
+}
+
+impl PageTransition {
+    fn settle_after(&mut self, released: Instant) {
+        self.capture_not_before = Some(released + PAGE_CAPTURE_SETTLE);
+    }
+
+    fn prepare_capture(
+        &mut self, capture: &mut dyn Capturer, wait_interrupted: impl FnOnce(u64) -> bool,
+    ) -> bool {
+        let Some(ready) = self.capture_not_before.take() else { return true };
+        let left = ready.saturating_duration_since(Instant::now());
+        if !left.is_zero() && wait_interrupted(left.as_millis() as u64 + 1) {
+            self.capture_not_before = Some(ready);
+            return false;
+        }
+        capture.discard_frames_before(ready);
+        true
+    }
+}
+
+const PAGE_CAPTURE_SETTLE: Duration = Duration::from_secs(1);
+
+fn wait_for_page_capture(page: PageKind, action: &BotAction, scenario_transition: bool) -> bool {
+    match action.inner() {
+        BotAction::Confirm => scenario_transition || matches!(
+            page, PageKind::MainMenu | PageKind::MatchHub | PageKind::MatchStartPage
+                | PageKind::FullTime | PageKind::DifficultyPage
+        ),
+        BotAction::Back => matches!(
+            page, PageKind::MatchHub | PageKind::LeaguePage | PageKind::ItemList
+                | PageKind::PointsPage | PageKind::DifficultyPage | PageKind::LeagueSquadPage
+                | PageKind::LeagueInfoPage
+        ),
+        _ => false,
+    }
+}
+
 /// 一场已结束的对局记录（G-match_id：可信关场时排出，宿主归档 +
 /// 最近对局；超时关场不产生记录）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -440,6 +484,7 @@ struct ObservedFrame {
 /// new frame cannot reuse this value because it borrows the original evidence.
 struct FramePage<'a> {
     obs: &'a Observation,
+    scenario: crate::scenario::ScenarioFrame<'a>,
     known: Cell<Option<(PageClassifierContext, PageKind)>>,
     #[cfg(test)]
     bypass: bool,
@@ -449,6 +494,7 @@ impl<'a> FramePage<'a> {
     fn new(obs: &'a Observation) -> Self {
         Self {
             obs,
+            scenario: crate::scenario::ScenarioFrame::new(obs),
             known: Cell::new(None),
             #[cfg(test)]
             bypass: false,
@@ -559,7 +605,7 @@ pub struct BotEngine {
     /// 最近一次分类出的游戏画面（H5：预览“当前画面：xxx”芯片的来源）。
     last_page: PageKind,
     observation_sequence: u64,
-    pending_navigation: Option<NavigationEvent>,
+    page_transition: PageTransition,
     navigation_events: Vec<NavigationEvent>,
     /// 上次 OCR 的时间（按 `ocr_interval_ms` 节流）。
     last_ocr_at: Option<Instant>,
@@ -681,12 +727,12 @@ pub struct BotEngine {
     last_roi_ocr_cost: Option<Duration>,
     foreground_notice_confirm_this_tick: bool,
     timing_frame: Option<FrameTiming>,
-    timing_pending: Option<ActionTiming>,
     last_yolo_cost: Option<Duration>,
     /// PerfTrace 日志宿（任务 7）：宿主接线后，分段耗时经宿主日志通道
     /// 进内存环 + 文件日志；`None` 时仍走 `eprintln!`（单测 / 无宿主不断流）。
     perf_trace_sink: Option<PerfTraceSink>,
     step_metrics: StepMetrics,
+    session_performance: Option<Arc<crate::session_perf::SessionPerformance>>,
     /// 上次见到 FullTime 的时刻（TitleGrace 赛后链 90s 档用）。
     last_fulltime_at: Option<Instant>,
     /// 上次见到 LeaguePage 的时刻（TitleGrace 3 分钟流程记忆用）。
@@ -750,7 +796,7 @@ impl BotEngine {
             skipped_matches: 0,
             last_page: PageKind::Unknown,
             observation_sequence: 0,
-            pending_navigation: None,
+            page_transition: PageTransition::default(),
             navigation_events: Vec::new(),
             last_ocr_at: None,
             last_ocr_frame: None,
@@ -817,10 +863,10 @@ impl BotEngine {
             last_roi_ocr_cost: None,
             foreground_notice_confirm_this_tick: false,
             timing_frame: None,
-            timing_pending: None,
             last_yolo_cost: None,
             perf_trace_sink: None,
             step_metrics: StepMetrics::default(),
+            session_performance: None,
             last_fulltime_at: None,
             last_league_at: None,
             teaching,
@@ -869,7 +915,7 @@ impl BotEngine {
         match self.scenarios.iter().position(|s| s.id() == id) {
             Some(i) => {
                 self.active = Some(i);
-                self.pending_navigation = None;
+                self.page_transition.observation = None;
                 self.hub_focus_waited = false;
                 self.scenarios[i].reset();
                 self.popup.reset();
@@ -877,7 +923,7 @@ impl BotEngine {
                 self.confirm_pacing = ConfirmPacing::Ordinary;
                 self.confirm_watch = None;
                 self.confirmed_after_release = None;
-                self.timing_pending = None;
+                self.page_transition.trace = None;
                 self.timing_frame = None;
                 self.replay_popup_fast_waits = 0;
                 self.match_brain.reset();
@@ -1048,13 +1094,14 @@ impl BotEngine {
     /// 与 IdleTap 节流状态；场次计数不清零（会话统计由调用方在新建引擎时起算）。
     /// 外部停机信号（`set_stop_flag`）不清除——那是宿主的句柄，不是会话状态。
     pub fn reset_session(&mut self) {
+        self.page_transition.capture_not_before = None;
         self.end_daily_session();
         self.last_ocr_at = None;
         self.last_ocr_frame = None;
         self.static_ocr_pixels = None;
         self.pending_ui_refresh = false;
         self.timing_frame = None;
-        self.timing_pending = None;
+        self.page_transition.trace = None;
         self.replay_popup_fast_waits = 0;
         self.confirm_pacing = ConfirmPacing::Ordinary;
         self.confirm_watch = None;
@@ -1071,7 +1118,7 @@ impl BotEngine {
         self.runtime_stale_since = None;
         self.runtime_stale_reported = false;
         self.last_page = PageKind::Unknown;
-        self.pending_navigation = None;
+        self.page_transition.observation = None;
         self.navigation_events.clear();
         self.finished_match = None;
         self.stats_matches_baseline = self.matches_done;
@@ -2256,7 +2303,7 @@ impl BotEngine {
         }
 
         let generic_popup = matches!(page, PageKind::Unknown | PageKind::Black | PageKind::HasConfirm)
-            && !self.active.is_some_and(|i| self.scenarios[i].suppress_popup_brain(obs))
+            && !self.active.is_some_and(|i| self.scenarios[i].suppress_popup_on_frame(&frame_page.scenario))
             && !crate::match_brain::is_difficulty_choice(obs)
             && !crate::match_brain::is_game_settings_dialog(obs)
             && !PopupBrain::is_replace_dialog(obs);
@@ -2272,7 +2319,7 @@ impl BotEngine {
 
         // YOLO 可能漏掉弹窗，仅凭明确的按钮组合接管。
         if matches!(page, PageKind::Unknown | PageKind::Black | PageKind::HasConfirm)
-            && !self.active.is_some_and(|i| self.scenarios[i].suppress_popup_brain(obs))
+            && !self.active.is_some_and(|i| self.scenarios[i].suppress_popup_on_frame(&frame_page.scenario))
             && !crate::match_brain::is_difficulty_choice(obs)
             && !crate::match_brain::is_game_settings_dialog(obs)
         {
@@ -2304,7 +2351,7 @@ impl BotEngine {
         // ① 当前场景优先（C# `BotEngine.cs` + `MatchBrain.Decide.cs`：场景未接管且为
         // `HasConfirm`（排除难度选择页/画面设置弹窗/专属拦截）时再交给 `PopupBrain`）。
         if let Some(i) = self.active {
-            let action = self.scenarios[i].step_with_fragment_reread(obs, &self.cfg, reread);
+            let action = self.scenarios[i].step_on_frame(&frame_page.scenario, &self.cfg, reread);
             if action == BotAction::Nothing && self.scenarios[i].should_stop() {
                 return BotAction::Nothing;
             }
@@ -2323,7 +2370,7 @@ impl BotEngine {
             PageKind::KeyMatchDialog | PageKind::MatchPause | PageKind::PurchaseDialog
         ) || self
             .active
-            .is_some_and(|i| self.scenarios[i].suppress_popup_brain(obs));
+            .is_some_and(|i| self.scenarios[i].suppress_popup_on_frame(&frame_page.scenario));
         if page == PageKind::HasConfirm
             && !popup_excluded
             && !crate::match_brain::is_difficulty_choice(obs)
@@ -3256,6 +3303,10 @@ impl BotEngine {
     ///
     /// # Errors
     /// - 捕获 I/O 错误或推理失败时返回 `EngineError`，调用方按退避处理。
+    pub fn set_session_performance(&mut self, perf: Arc<crate::session_perf::SessionPerformance>) {
+        self.session_performance = Some(perf);
+    }
+
     pub fn run_step(
         &mut self,
         capturer: &mut dyn Capturer,
@@ -3432,10 +3483,17 @@ impl BotEngine {
                 evidence_after: None,
             };
             self.navigation_events.push(event.clone());
-            self.pending_navigation = Some(event);
+            self.page_transition.observation = Some(event);
+        }
+        if !foreground_notice_confirm && (!is_deferred || scenario_transition.is_some())
+            && wait_for_page_capture(self.last_page, &action, scenario_transition.is_some())
+        {
+            if let Some(released) = measured.released_at {
+                self.page_transition.settle_after(released);
+            }
         }
         if let Some((origin, pressed)) = timing.zip(measured.pressed_at) {
-            if let Some(previous) = self.timing_pending.take() {
+            if let Some(previous) = self.page_transition.trace.take() {
                 self.emit_perf_trace(&previous.render(None, "已有下一次输入"));
             }
             // Only trace confirmed match destinations where validation is known.
@@ -3444,7 +3502,7 @@ impl BotEngine {
                 || scenario_transition.is_some()
                 || (self.last_page == PageKind::MatchStartPage && action.is_confirm())
             {
-                self.timing_pending = Some(ActionTiming {
+                self.page_transition.trace = Some(ActionTiming {
                     origin, pressed, released: timing_release.or(measured.released_at), scenario_transition,
                 });
             }
@@ -3471,11 +3529,26 @@ impl BotEngine {
         if self.stopped {
             return Ok(BotAction::Nothing);
         }
+        // Keep the existing interruptible wait without borrowing the engine and
+        // its transition state simultaneously.
+        if self.page_transition.capture_not_before.is_some() {
+            let mut transition = std::mem::take(&mut self.page_transition);
+            let ready = transition.prepare_capture(capturer, |ms| self.sleep_interruptible(ms));
+            self.page_transition = transition;
+            if !ready {
+                return Ok(BotAction::Nothing);
+            }
+        }
         let t_cap = Instant::now();
         let _phase_guard = ClearPhase(self.phase_probe.clone());
         self.phase_probe.mark(EnginePhase::Capture);
-        let frame = capture_with_released_input(capturer, pad)?;
+        let frame = capture_with_released_input(capturer, pad);
         let capture_cost = t_cap.elapsed();
+        if let Some(perf) = &self.session_performance {
+            perf.set_provider_once(|| vision.ep_diagnostic());
+            perf.capture(capture_cost, matches!(&frame, Ok(Some(_))));
+        }
+        let frame = frame?;
         let cap_ms = capture_cost.as_millis();
         let model = match vision.ocr_tier() {
             v2_core::config::OcrModelTier::Tiny => "Tiny",
@@ -3531,13 +3604,13 @@ impl BotEngine {
             &obs, fresh_ocr, fresh_yolo, self.cfg.yolo.enabled && vision.yolo.is_some(),
         );
         self.observation_sequence = self.observation_sequence.saturating_add(1);
-        if let Some(mut event) = self.pending_navigation.take() {
+        if let Some(mut event) = self.page_transition.observation.take() {
             if obs.evidence_stale || obs.mostly_black {
                 event.ignored_frames = event.ignored_frames.saturating_add(1);
                 if event.ignored_frames.is_power_of_two() {
                     self.navigation_events.push(event.clone());
                 }
-                self.pending_navigation = Some(event);
+                self.page_transition.observation = Some(event);
             } else {
                 event.observed_frame = Some(self.observation_sequence);
                 event.observed_at_ms = Some(captured_at_ms);
@@ -3553,7 +3626,7 @@ impl BotEngine {
         }
         let observation_done = Instant::now();
         let obs_ms = observation_done.duration_since(t_obs).as_millis();
-        if let Some(trace) = self.timing_pending.as_ref() {
+        if let Some(trace) = self.page_transition.trace.as_ref() {
             let next = FrameTiming {
                 seq: self.observation_sequence, captured: native_capture_at, source: timestamp_source,
                 dequeued: dequeued_at, inferred: observation_done,
@@ -3566,7 +3639,7 @@ impl BotEngine {
                     self.active.is_some_and(|i| {
                         let scenario = &self.scenarios[i];
                         scenario.pending_ui_transition() == Some(label)
-                            && scenario.ui_transition_reached(&obs)
+                            && scenario.transition_reached_on_frame(&frame_page.scenario)
                     })
                 } else {
                     Self::confirmed_match_destination(frame_page.get(&self.match_brain), &obs, true)
@@ -3575,7 +3648,7 @@ impl BotEngine {
                 Some(trace.render(Some(next), ""))
             } else { None };
             if let Some(line) = line {
-                self.timing_pending = None;
+                self.page_transition.trace = None;
                 self.emit_perf_trace(&line);
             }
         }
@@ -3629,6 +3702,9 @@ impl BotEngine {
         };
         let action = self.tick_frame(&frame_page, fresh_ocr, &mut reread);
         if let Some(cost) = fragment_cost { self.add_roi_ocr_cost(cost); }
+        if let Some(perf) = &self.session_performance {
+            perf.evaluated(self.last_ocr_cost, self.last_yolo_cost);
+        }
         if action == BotAction::Wait(VERIFIED_POPUP_RECHECK_MS)
             || self.confirm_watch.is_some()
             || self.next_input_at.is_some()
@@ -4272,6 +4348,19 @@ mod tests {
             assert!(engine.cutscene_observation_wait(&FramePage::new(&live), true, t).is_none(), "{tier:?} fresh live");
             assert!(engine.confirm_watch.is_none());
         }
+    }
+
+    #[test]
+    fn page_capture_settle_does_not_delay_navigation_focus_or_live_skips() {
+        assert_eq!(PAGE_CAPTURE_SETTLE, Duration::from_secs(1));
+        for action in [BotAction::DpadRight, BotAction::DpadUp] {
+            assert!(!wait_for_page_capture(PageKind::MatchHub, &action, false));
+        }
+        assert!(wait_for_page_capture(PageKind::MatchHub, &BotAction::Confirm, false));
+        assert!(wait_for_page_capture(PageKind::Unknown, &BotAction::Confirm, true));
+        assert!(!wait_for_page_capture(PageKind::InMatch, &BotAction::Confirm, false));
+        assert!(!wait_for_page_capture(PageKind::HasConfirm, &BotAction::Confirm, false));
+        assert!(!wait_for_page_capture(PageKind::InMatch, &BotAction::Back, false));
     }
 
     #[test]
@@ -4924,7 +5013,7 @@ mod tests {
         let (sent, _) = engine.execute_on_observation(action, &obs, evidence, 0, &mut Fixture, &mut pad);
         assert!(sent.is_confirm());
         assert_eq!(pad.0.iter().filter(|state| **state != PadState::neutral()).count(), 1);
-        assert!(engine.pending_navigation.is_none());
+        assert!(engine.page_transition.observation.is_none());
         assert_eq!(engine.tick(&obs), BotAction::Wait(VERIFIED_POPUP_RECHECK_MS));
         let destination = words_obs(&["前往比赛", "比赛记录", "赛程表"]);
         assert_eq!(engine.tick(&destination), BotAction::Wait(VERIFIED_POPUP_RECHECK_MS));
@@ -4958,21 +5047,22 @@ mod tests {
         let stale_evidence = FrameEvidence::from_observation(&stale, false, false, true);
         let (action, _) = engine.execute_on_observation(BotAction::Confirm, &stale, stale_evidence, 0, &mut source, &mut pad);
         assert_eq!(action, BotAction::Nothing);
-        assert!(source.0.is_none() && engine.pending_navigation.is_none());
+        assert!(source.0.is_none() && engine.page_transition.observation.is_none());
 
         stop.store(true, Ordering::Release);
         let fresh = Observation { focused_hub_slot: Some(0), ..Observation::default() };
         let evidence = FrameEvidence::from_observation(&fresh, true, false, true);
         let (action, _) = engine.execute_on_observation(BotAction::Confirm, &fresh, evidence, 0, &mut source, &mut pad);
         assert_eq!(action, BotAction::Nothing);
-        assert!(source.0.is_none() && engine.pending_navigation.is_none());
+        assert!(source.0.is_none() && engine.page_transition.observation.is_none());
 
         stop.store(false, Ordering::Release);
         let started = Instant::now();
         let (action, _) = engine.execute_on_observation(BotAction::Confirm, &fresh, evidence, 0, &mut source, &mut pad);
         assert_eq!(action, BotAction::Confirm);
         assert!(source.0.is_some_and(|at| at >= started));
-        assert_eq!(engine.pending_navigation.unwrap().expected, "模块入口");
+        assert!(engine.page_transition.capture_not_before.is_some_and(|ready| ready >= started + PAGE_CAPTURE_SETTLE));
+        assert_eq!(engine.page_transition.observation.unwrap().expected, "模块入口");
     }
 
     #[test]

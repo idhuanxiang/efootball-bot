@@ -35,19 +35,14 @@ import {
  *   游戏窗口没有合成表面）时退回帧环 PNG 轮询。这条路的帧率上限就是轮询
  *   频率，观感明显比 DWM 卡，所以 DWM 一生效就停掉轮询，不白烧 IPC 与解码。
  *
- * 用户可强制切回帧流（存在 localStorage）：DWM 缩略图是硬边矩形、直接合成在
- * 窗口表面之上，个别机器/显卡组合下可能被 WebView 内容遮住——那时框里只显示
- * 一行「实时画面（DWM 零拷贝）」，一眼就能看出没出来，切一下即可。
  */
 const POLL_FLOOR_MS = 500;
 /** DWM 摆位同步周期：窗口拖动/右栏拖宽时跟手，又不至于每帧都发 IPC。 */
 const DWM_SYNC_MS = 300;
-const MODE_KEY = "preview.mode";
+const STATUS_POLL_MS = 1000;
 const frameLane = createPollLane();
 const dwmLane = createPollLane();
 const standaloneLane = createPollLane();
-
-type Mode = "dwm" | "frames";
 
 export const PreviewPanel = memo(function PreviewPanel({
   intervalMs,
@@ -82,22 +77,19 @@ export const PreviewPanel = memo(function PreviewPanel({
   const lastAtRef = useRef<string | null>(null);
   const [frameReader] = useState(() => createGuardedPolling(frameLane));
 
-  // 画面模式：DWM 优先；用户在面板上切过就记住。
-  const [mode, setMode] = useState<Mode>(() =>
-    typeof localStorage !== "undefined" && localStorage.getItem(MODE_KEY) === "frames"
-      ? "frames"
-      : "dwm",
-  );
   const [dwmState, setDwmState] = useState<"probing" | "on" | "fail">("probing");
   const [dwmMsg, setDwmMsg] = useState<string | null>(null);
   const boxRef = useRef<HTMLDivElement | null>(null);
 
-  const useDwm = mode === "dwm" && dwmState === "on";
+  const useDwm = dwmState === "on";
+  const frameFallback = dwmState === "fail";
+  const statusReadAt = useRef<number | null>(null);
 
   useEffect(() => {
     frameReader.invalidate();
     lastAtRef.current = null;
     statusRef.current = null;
+    statusReadAt.current = null;
     setStatus(null);
     setFrame(null);
     setError(null);
@@ -107,24 +99,28 @@ export const PreviewPanel = memo(function PreviewPanel({
   const fetchFrame = useCallback((refresh = false) => frameReader.run(async (isCurrent) => {
     if (document.hidden) return;
     let statusError: string | null = null;
-    try {
-      const next = await previewStatus();
-      if (!isCurrent()) return;
-      const prev = statusRef.current;
-      if (
-        !prev ||
-        prev.running !== next.running ||
-        prev.error !== next.error ||
-        prev.has_frame !== next.has_frame ||
-        prev.black !== next.black ||
-        prev.stale !== next.stale
-      ) {
-        statusRef.current = next;
-        setStatus(next);
+    const now = performance.now();
+    if (refresh || statusReadAt.current === null || now - statusReadAt.current >= STATUS_POLL_MS) {
+      statusReadAt.current = now;
+      try {
+        const next = await previewStatus();
+        if (!isCurrent()) return;
+        const prev = statusRef.current;
+        if (
+          !prev ||
+          prev.running !== next.running ||
+          prev.error !== next.error ||
+          prev.has_frame !== next.has_frame ||
+          prev.black !== next.black ||
+          prev.stale !== next.stale
+        ) {
+          statusRef.current = next;
+          setStatus(next);
+        }
+      } catch (err) {
+        // 状态读失败不挡取帧，保留上次画面。
+        statusError = friendlyInvokeError(err);
       }
-    } catch (err) {
-      // 状态读失败不挡取帧，保留上次画面。
-      statusError = friendlyInvokeError(err);
     }
     if (!isCurrent()) return;
     try {
@@ -141,25 +137,40 @@ export const PreviewPanel = memo(function PreviewPanel({
   }, refresh), [frameReader]);
 
   useEffect(() => {
-    if (useDwm || paused) return;
+    if (!frameFallback || paused) return;
     const dispose = frameReader.connect();
     void fetchFrame(true);
-    const timer = window.setInterval(() => void fetchFrame(), effectiveInterval);
+    let timer: number | undefined;
+    const stopTimer = () => {
+      if (timer !== undefined) window.clearInterval(timer);
+      timer = undefined;
+    };
+    const startTimer = () => {
+      if (!document.hidden && timer === undefined) {
+        timer = window.setInterval(() => void fetchFrame(), effectiveInterval);
+      }
+    };
+    startTimer();
     const onVisible = () => {
-      if (document.hidden) frameReader.invalidate();
-      else void fetchFrame(true);
+      if (document.hidden) {
+        stopTimer();
+        frameReader.invalidate();
+      } else {
+        void fetchFrame(true);
+        startTimer();
+      }
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => {
       dispose();
-      window.clearInterval(timer);
+      stopTimer();
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [fetchFrame, frameReader, effectiveInterval, mode, paused, useDwm, captureEpoch]);
+  }, [fetchFrame, frameReader, effectiveInterval, frameFallback, paused, captureEpoch]);
 
   // ---- DWM 摆位同步：事件驱动（拖动/调宽/滚动/缩放）+ 帧合流 + 每秒健康自检 ----
   useEffect(() => {
-    if (mode !== "dwm" || dwmState === "fail") return;
+    if (frameFallback) return;
     let cancelled = false;
     let raf = 0;
     let lastKey = "";
@@ -348,7 +359,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     };
     // dwmState 变化不重跑：失败由 catch 里的 return 终止，成功由 lastKey 保持。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, dwmState === "fail", frameReader]);
+  }, [frameFallback, frameReader]);
 
   // standalone 窗口：打开即自动开独立预览（否则窗口里永远是“未开启”）；
   // 本窗口启动的预览随窗口关闭而停（挂机页开关已开的则不动）。
@@ -410,20 +421,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     }
   };
 
-  const switchMode = (next: Mode) => {
-    frameReader.invalidate();
-    setMode(next);
-    setDwmState(next === "dwm" ? "probing" : "fail");
-    lastAtRef.current = null;
-    try {
-      localStorage.setItem(MODE_KEY, next);
-    } catch {
-      /* 隐私模式下存不了，本次运行内仍生效 */
-    }
-  };
-
-  // DWM 生效时框里只留一行占位：缩略图会盖在它上面。若哪台机器上 DWM 缩略图
-  // 被 WebView 内容遮住，这一行就是"没出来"的提示，用户切帧流即可。
+  // 正常显示 DWM；合成不可用时由帧流自动接替。
   const screen = (
     <div
       ref={boxRef}
@@ -463,7 +461,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     </div>
   );
 
-  // 来源和手动切换仅保留在完整预览，右栏缩略预览不占一行。
+  // 来源说明仅保留在完整预览，右栏缩略预览不占一行。
   const sourceLine = (
     <div className="mt-1 flex flex-nowrap items-center justify-between gap-2 text-[11px]" style={{ color: "var(--text-muted)" }}>
       <span className="min-w-0 truncate">
@@ -482,13 +480,6 @@ export const PreviewPanel = memo(function PreviewPanel({
           <span> · {frame.width}×{frame.height}</span>
         ) : null}
       </span>
-      <button
-        type="button"
-        className="shrink-0 whitespace-nowrap underline-offset-2 hover:underline"
-        onClick={() => switchMode(mode === "dwm" ? "frames" : "dwm")}
-      >
-        {mode === "dwm" ? "改用帧流" : "改用 DWM"}
-      </button>
     </div>
   );
 

@@ -2541,6 +2541,7 @@ fn manual_stop_report_inner(host: &BotHost, note: Option<String>) -> Result<Manu
     write_text(&log_path, &redactor.text(&log_text))?;
     files.push(log_path);
     files.push(write_navigation_report(host, &dir, &redactor)?);
+    files.extend(write_performance_report(host, &dir));
     let note_path = dir.join("note.txt");
     write_text(&note_path, &redactor.text(note.as_deref().unwrap_or("（无备注）")))?;
     files.push(note_path);
@@ -2604,6 +2605,7 @@ fn write_diag_report(
     write_text(&log_path, &redactor.text(&log_text))?;
     files.push(log_path);
     files.push(write_navigation_report(host, dir, &redactor)?);
+    files.extend(write_performance_report(host, dir));
     let status = host.status();
     let preview = host.latest_preview_frame();
     let frame = match preview.as_ref() {
@@ -2657,6 +2659,13 @@ fn write_diag_report(
         zip_path: zip_path.to_string_lossy().into_owned(),
         file_count: count,
     })
+}
+
+fn write_performance_report(host: &BotHost, dir: &Path) -> Option<PathBuf> {
+    let summary = host.performance_summary()?;
+    let path = dir.join("performance.txt");
+    write_text(&path, &summary).ok()?;
+    Some(path)
 }
 
 fn write_navigation_report(

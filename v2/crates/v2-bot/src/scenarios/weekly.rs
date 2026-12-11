@@ -1092,6 +1092,10 @@ impl WeeklyScenario {
     }
 
     fn handle_popup(&mut self, obs: &Observation) -> BotAction {
+        self.handle_popup_with_page(obs, None)
+    }
+
+    fn handle_popup_with_page(&mut self, obs: &Observation, raw_page: Option<WkScreen>) -> BotAction {
         use crate::popup_brain::VERIFIED_POPUP_RECHECK_MS;
         if self.popup_focus_wait.as_ref().is_some_and(|state| state.since.elapsed() >= Duration::from_secs(8)) {
             self.popup_focus_wait = None;
@@ -1106,7 +1110,7 @@ impl WeeklyScenario {
         if action.is_confirm() {
             self.popup_focus_wait = None;
             self.popup_submitted = Some(WeeklyPopupSubmission {
-                id: WeeklyPopupId::classify(classify_weekly(obs), obs),
+                id: WeeklyPopupId::classify(raw_page.unwrap_or_else(|| classify_weekly(obs)), obs),
                 title: Self::popup_title_fingerprint(obs),
                 requires_multiple,
                 since: Instant::now(),
@@ -2439,15 +2443,20 @@ impl Scenario for WeeklyScenario {
         {
             return Some(UiOcrRequest::WeeklyFirstChallenge);
         }
-        if !is_event_difficulty_confirm_popup(obs)
+        let menu = if page == WkScreen::None {
+            classify_menu(obs)
+        } else {
+            MenuScreen::Unknown
+        };
+        let weekly_difficulty = page == WkScreen::EventDifficulty;
+        let menu_difficulty = menu == MenuScreen::DifficultyPage && self.phase != WkPhase::LevelDropdown;
+        if (weekly_difficulty || menu_difficulty)
+            && !is_event_difficulty_confirm_popup(obs)
             && !has_ocr_ok_button(obs)
-            && (page == WkScreen::EventDifficulty
-                || (page == WkScreen::None && self.phase != WkPhase::LevelDropdown
-                    && classify_menu(obs) == MenuScreen::DifficultyPage))
         {
-            return UiOcrRequest::difficulty(obs, &cfg.weekly.event_level, page != WkScreen::EventDifficulty);
+            return UiOcrRequest::difficulty(obs, &cfg.weekly.event_level, !weekly_difficulty);
         }
-        if page == WkScreen::None && classify_menu(obs) == MenuScreen::MatchHub {
+        if menu == MenuScreen::MatchHub {
             return UiOcrRequest::hub(obs, "活动");
         }
         None
@@ -2523,7 +2532,12 @@ impl Scenario for WeeklyScenario {
     }
 
     fn ui_transition_reached(&self, obs: &Observation) -> bool {
-        let wk = classify_weekly(obs);
+        self.transition_reached_on_frame(&crate::scenario::ScenarioFrame::new(obs))
+    }
+
+    fn transition_reached_on_frame(&self, frame: &crate::scenario::ScenarioFrame<'_>) -> bool {
+        let obs = frame.observation;
+        let wk = frame.weekly_page();
         let ml = if wk == WkScreen::None { classify_menu(obs) } else { MenuScreen::Unknown };
         if let Some(previous) = self.popup_submitted {
             Self::popup_destination(previous.id, wk, ml, obs)
@@ -2539,13 +2553,18 @@ impl Scenario for WeeklyScenario {
     }
 
     fn suppress_popup_brain(&self, obs: &Observation) -> bool {
+        self.suppress_popup_on_frame(&crate::scenario::ScenarioFrame::new(obs))
+    }
+
+    fn suppress_popup_on_frame(&self, frame: &crate::scenario::ScenarioFrame<'_>) -> bool {
+        let obs = frame.observation;
         if self.pending_ui_transition().is_some()
             || self.intro_back_pending.is_some()
             || self.popup_focus_wait.is_some()
             || matches!(self.challenge_probe, ChallengeProbe::Awaiting { .. } | ChallengeProbe::BackSent)
             || self.difficulty_submit_polls.is_some()
             || self.difficulty_modal_submitted
-            || (self.hub_step > 0 && self.seq.is_empty()) || classify_weekly(obs) != WkScreen::None
+            || (self.hub_step > 0 && self.seq.is_empty()) || frame.weekly_page() != WkScreen::None
             || (self.difficulty_active && is_event_difficulty_confirm_popup(obs))
         {
             return true;
@@ -2565,6 +2584,14 @@ impl Scenario for WeeklyScenario {
     }
 
     fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
+        self.step_on_frame(&crate::scenario::ScenarioFrame::new(obs), cfg, &mut |_| None)
+    }
+
+    fn step_on_frame(
+        &mut self, frame: &crate::scenario::ScenarioFrame<'_>, cfg: &AppConfig,
+        _reread: &mut crate::scenario::FragmentReread<'_>,
+    ) -> BotAction {
+        let obs = frame.observation;
         if let Some(action) = self.seq.dismiss_startup_overlay(obs) {
             return action;
         }
@@ -2573,7 +2600,8 @@ impl Scenario for WeeklyScenario {
             self.stop_reason = Some("每周活动：当前是物品选择弹窗，不是选队页，未按键".into());
             return BotAction::Nothing;
         }
-        let mut wk = classify_weekly(obs);
+        let raw_wk = frame.weekly_page();
+        let mut wk = raw_wk;
         if wk == WkScreen::ChallengeList
             && matches!(self.challenge_probe, ChallengeProbe::Awaiting { .. } | ChallengeProbe::Consumed)
             && is_challenge_card_home(obs)
@@ -2613,7 +2641,7 @@ impl Scenario for WeeklyScenario {
             {
                 self.popup_focus_wait = None;
             } else {
-                return self.handle_popup(obs);
+                return self.handle_popup_with_page(obs, Some(raw_wk));
             }
         }
         // An OCR flicker is not proof that the final modal closed. Keep the
@@ -2687,7 +2715,7 @@ impl Scenario for WeeklyScenario {
                     let fallback =
                         Seq::unverified_hub_entry(obs, &mut self.hub_entry_rounds, false);
                     if !fallback.is_back() {
-                        return self.handle_popup(obs);
+                        return self.handle_popup_with_page(obs, Some(raw_wk));
                     }
                     self.logs.push("[周活动] 入场提示反复出现，按 B 退回重定位".into());
                     return fallback;
@@ -3023,6 +3051,37 @@ mod tests {
         intro.probes.weekly_intro_focus = crate::probes::WeeklyIntroFocus::Enter;
         assert_eq!(scenario.step(&intro, &cfg), BotAction::Confirm.with_wait(INTRO_RECHECK_MS));
         assert!(scenario.slot_submitted.is_none());
+    }
+
+    #[test]
+    fn shared_weekly_frame_keeps_the_same_decision_without_cross_frame_cache() {
+        let cfg = AppConfig::default();
+        let list = obs(vec![w("对阵AI", 0.2, 0.06), w("对阵玩家", 0.5, 0.06)]);
+        let blank = Observation::default();
+        let frame = crate::scenario::ScenarioFrame::new(&list);
+        let mut prior = WeeklyScenario::new();
+        let mut shared = WeeklyScenario::new();
+        assert!(shared.suppress_popup_on_frame(&frame));
+        assert_eq!(frame.weekly_page(), classify_weekly(&list));
+        assert_eq!(prior.step(&list, &cfg), shared.step_on_frame(&frame, &cfg, &mut |_| None));
+        let new_frame = crate::scenario::ScenarioFrame::new(&blank);
+        assert_eq!(new_frame.weekly_page(), WkScreen::None);
+    }
+
+    #[test]
+    fn popup_cached_page_matches_reclassification() {
+        for text in ["确定", "取消", "进入", "对阵AI", "挑战清单"] {
+            let frame = obs(vec![w(text, 0.44, 0.58)]);
+            let mut old = WeeklyScenario::new();
+            let mut cached = WeeklyScenario::new();
+            assert_eq!(
+                old.handle_popup(&frame),
+                cached.handle_popup_with_page(&frame, Some(classify_weekly(&frame)))
+            );
+            let signature = |s: &WeeklyScenario| s.popup_submitted.as_ref()
+                .map(|p| (p.id, p.title, p.requires_multiple, p.stage));
+            assert!(signature(&old) == signature(&cached), "popup state differs for {text}");
+        }
     }
 
     #[test]

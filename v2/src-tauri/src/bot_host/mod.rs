@@ -2185,9 +2185,13 @@ impl BotHost {
         let worker_phase = engine.phase_probe();
         {
             let mut st = lock(&self.state);
-            lock(&self.frame_ring).begin_session(
-                st.session_generation, engine.config().learning.diagnostic_replay,
-            );
+            {
+                let mut ring = lock(&self.frame_ring);
+                ring.begin_session(st.session_generation, engine.config().learning.diagnostic_replay);
+                if let Some(perf) = &ring.performance {
+                    engine.set_session_performance(Arc::clone(perf));
+                }
+            }
             st.stop = Arc::clone(&stop);
             st.pause_signal = pause_signal;
             st.worker_phase = worker_phase;
@@ -2709,6 +2713,11 @@ impl BotHost {
         logs_inner(&self.state, limit)
     }
 
+    pub(crate) fn performance_summary(&self) -> Option<String> {
+        let performance = lock(&self.frame_ring).performance.clone()?;
+        performance.render()
+    }
+
     /// Snapshot the latest frame without holding the ring lock during encoding or I/O.
     pub(crate) fn latest_preview_frame(&self) -> Option<Arc<frame_ring::LatestFrame>> {
         self.frame_ring.lock().ok().and_then(|ring| ring.latest.clone())
@@ -2789,6 +2798,7 @@ impl BotHost {
                 return Err("正在安装更新，暂不能开启预览".to_string());
             }
             if state.running {
+                lock(&self.frame_ring).preview_requested = true;
                 return Ok("会话运行中，预览复用会话帧环".to_string());
             }
             if state.starting || state.stopping {
@@ -2800,6 +2810,7 @@ impl BotHost {
                 return if entry.stop.load(Ordering::Acquire) {
                     Err(preview_lifecycle::STOP_TIMEOUT_MESSAGE.to_string())
                 } else {
+                    lock(&self.frame_ring).preview_requested = true;
                     Ok("预览已在运行".to_string())
                 };
             }
@@ -2818,6 +2829,7 @@ impl BotHost {
                 })
                 .map_err(|e| format!("独立预览线程启动失败：{e}"))?;
             *slot = Some(StandalonePreview { stop, handle, last_error });
+            lock(&self.frame_ring).preview_requested = true;
             drop(slot);
             drop(state);
             self.log("info", "独立预览已开启（未启动挂机，按游戏窗口取帧）");
@@ -2827,6 +2839,7 @@ impl BotHost {
 
     /// 请求停止，至多等 1.5 秒。未退的原生线程仍占槽，等它真的退出后才能重开。
     pub fn preview_stop(&self) -> Result<(), String> {
+        lock(&self.frame_ring).preview_requested = false;
         self.stop_standalone_preview()
     }
 

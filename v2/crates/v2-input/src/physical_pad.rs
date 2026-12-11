@@ -1271,6 +1271,17 @@ pub fn hide_physical_pads(data_dir: &Path) -> Result<HideResult, InputError> {
     }
 }
 
+#[cfg(any(windows, test))]
+fn retain_retry_records(
+    failures_in_restore_order: &mut Vec<(String, &'static str, u32)>,
+    sweep_successes: &[String],
+) {
+    failures_in_restore_order.reverse();
+    failures_in_restore_order.retain(|(instance, _, _)| {
+        !sweep_successes.iter().any(|restored| instance.eq_ignore_ascii_case(restored))
+    });
+}
+
 /// 恢复全部被禁用的手柄设备节点（与 C# `RestoreAll` 同流程）：
 /// 按记录逆序启用（父设备先于叶子）并只清除真正恢复成功的记录；
 /// 再兜底扫描所有处于“已禁用”状态的 XInput 手柄节点
@@ -1333,40 +1344,48 @@ pub fn restore_physical_pads(data_dir: &Path) -> Result<RestoreResult, InputErro
         }
         let record = read_disabled_record(data_dir);
         let mut restored = 0usize;
-        let mut failed: Vec<String> = Vec::new();
-        for i in (0..record.len()).rev() {
-            let path: Vec<u16> = record[i].encode_utf16().chain(std::iter::once(0)).collect();
+        let mut failures = Vec::new();
+        for instance in record.iter().rev() {
+            let path: Vec<u16> = instance.encode_utf16().chain(std::iter::once(0)).collect();
             let mut dev_inst = 0u32;
-            let ok = unsafe { CM_Locate_DevNodeW(&mut dev_inst, path.as_ptr(), 0) } == CR_SUCCESS
-                && unsafe { CM_Enable_DevNode(dev_inst, 0) } == CR_SUCCESS;
-            if ok {
+            let locate = unsafe { CM_Locate_DevNodeW(&mut dev_inst, path.as_ptr(), 0) };
+            if locate != CR_SUCCESS {
+                failures.push((instance.clone(), "定位", locate));
+                continue;
+            }
+            let enable = unsafe { CM_Enable_DevNode(dev_inst, 0) };
+            if enable == CR_SUCCESS {
                 restored += 1;
             } else {
-                failed.push(record[i].clone());
+                failures.push((instance.clone(), "启用", enable));
             }
         }
-        if !record.is_empty() {
-            write_disabled_record(data_dir, &failed);
-        }
-        // 兜底扫描：记录之外的已禁用手柄节点。
-        let mut swept = 0usize;
-        for node in enumerate_all_instances()? {
-            if !is_physical_gamepad_instance(&node.instance_path) {
-                continue;
-            }
-            if is_virtual_bus_child(node.dev_inst) {
-                continue;
-            }
-            if !is_disabled(node.dev_inst) {
-                continue;
-            }
-            if unsafe { CM_Enable_DevNode(node.dev_inst, 0) } == CR_SUCCESS {
-                swept += 1;
+        // 保存仍用原禁用顺序；不能把失败项倒着写回，否则重试会颠倒父子顺序。
+        // 扫描成功后再写记录：同一个设备可能在记录恢复后才重新出现在枚举中。
+        let mut sweep_successes = Vec::new();
+        let enumeration = enumerate_all_instances();
+        if let Ok(nodes) = &enumeration {
+            for node in nodes {
+                if !is_physical_gamepad_instance(&node.instance_path)
+                    || is_virtual_bus_child(node.dev_inst)
+                    || !is_disabled(node.dev_inst)
+                {
+                    continue;
+                }
+                if unsafe { CM_Enable_DevNode(node.dev_inst, 0) } == CR_SUCCESS {
+                    sweep_successes.push(node.instance_path.clone());
+                }
             }
         }
+        let swept = sweep_successes.len();
+        retain_retry_records(&mut failures, &sweep_successes);
+        let failed: Vec<String> = failures.iter().map(|(instance, _, _)| instance.clone()).collect();
+        let record_written = record.is_empty() || failed == record || write_disabled_record(data_dir, &failed);
+        // A scan error must not discard confirmed record updates or mask the enumeration error.
+        enumeration?;
         let total = restored + swept;
-        let success = failed.is_empty();
-        let message = if total == 0 {
+        let success = failed.is_empty() && record_written;
+        let mut message = if total == 0 {
             if record.is_empty() {
                 "无需恢复（无禁用记录）".to_string()
             } else {
@@ -1382,6 +1401,20 @@ pub fn restore_physical_pads(data_dir: &Path) -> Result<RestoreResult, InputErro
             }
             m
         };
+        if !failures.is_empty() {
+            // Report the underlying CONFIGRET without leaking device instance IDs.
+            let mut causes = std::collections::BTreeMap::new();
+            for (_, op, code) in failures {
+                *causes.entry((op, code)).or_insert(0usize) += 1;
+            }
+            let causes = causes.into_iter().map(|((op, code), count)| {
+                format!("{op} 0x{code:02X} ×{count}")
+            }).collect::<Vec<_>>().join("，");
+            message.push_str(&format!("（Windows 配置管理器：{causes}）"));
+        }
+        if !record_written {
+            message.push_str("；禁用记录更新失败，原记录已保留");
+        }
         Ok(RestoreResult {
             success,
             restored: total,
@@ -1394,6 +1427,20 @@ pub fn restore_physical_pads(data_dir: &Path) -> Result<RestoreResult, InputErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_retries_preserve_disable_order_and_clear_only_confirmed_sweep_matches() {
+        let mut failures = vec![
+            ("parent".to_string(), "定位", 13),
+            ("mid".to_string(), "启用", 17),
+            ("child".to_string(), "定位", 13),
+        ];
+        retain_retry_records(&mut failures, &["MID".to_string(), "unrelated".to_string()]);
+        assert_eq!(failures, vec![
+            ("child".to_string(), "定位", 13),
+            ("parent".to_string(), "定位", 13),
+        ]);
+    }
 
     #[test]
     fn xinput_style_instance_matches_ig_segments() {

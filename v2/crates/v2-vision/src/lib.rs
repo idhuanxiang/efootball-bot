@@ -268,6 +268,8 @@ pub trait Capturer {
     fn backend_name(&self) -> &'static str;
     /// 当导航已发键时，等待该动作之后采集的画面。
     fn discard_frames_before(&mut self, _cutoff: std::time::Instant) {}
+    fn set_min_frame_interval(&mut self, _interval: std::time::Duration) {}
+    fn set_readback_counter(&mut self, _counter: std::sync::Arc<std::sync::atomic::AtomicU64>) -> bool { false }
     /// 归还一帧缓冲复用（与 vision-svc 的 `recycle` 同语义）。
     fn recycle(&mut self, buf: Vec<u8>);
 }
@@ -591,7 +593,7 @@ impl Vision {
         let threads = inference_threads();
         let yolo = match &paths.yolo {
             Some(model) => match YoloEngine::new(model, paths.classes.as_deref(), threads, ep) {
-                Ok(engine) => Some(engine),
+                Ok(engine) => Some(engine.without_output_diagnostics()),
                 Err(e) => {
                     eprintln!("[v2-vision] YOLO 模型加载失败（{e}），YOLO 降级为不可用");
                     None

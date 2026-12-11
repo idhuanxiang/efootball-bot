@@ -20,6 +20,7 @@ pub mod perception;
 pub mod post_match;
 pub mod probes;
 pub mod scenario;
+pub mod session_perf;
 pub mod scheduler;
 pub mod swap_controller;
 pub mod teaching;

@@ -122,9 +122,118 @@ pub fn rgb_to_chw_f32_norm(rgb: &[u8], w: u32, h: u32, mean: [f32; 3], std: [f32
     }
 }
 
+/// YOLO letterbox directly into CHW, keeping RGB8 rounding before normalization.
+#[derive(Default)]
+pub(crate) struct YoloPreprocess {
+    x: Vec<(u32, u32, f32)>,
+    x_shape: (u32, u32),
+}
+
+impl YoloPreprocess {
+    pub(crate) fn run(
+        &mut self, src: &Bgra<'_>, out_w: u32, out_h: u32, pad: u8, out: &mut Vec<f32>,
+    ) -> (f32, u32, u32, u32, u32) {
+        let n = out_w as usize * out_h as usize;
+        let pad = pad as f32 / 255.0;
+        out.resize(3 * n, 0.0);
+        if !src.has_valid_rows() || out_w == 0 || out_h == 0 {
+            out.fill(pad);
+            return (1.0, 0, 0, 0, 0);
+        }
+        let scale = (out_w as f32 / src.w as f32).min(out_h as f32 / src.h as f32);
+        let nw = ((src.w as f32 * scale).round() as u32).max(1).min(out_w);
+        let nh = ((src.h as f32 * scale).round() as u32).max(1).min(out_h);
+        let ox = (out_w - nw) / 2;
+        let oy = (out_h - nh) / 2;
+        if self.x_shape != (src.w, nw) {
+            let sx = src.w as f32 / nw as f32;
+            self.x.clear();
+            self.x.extend((0..nw).map(|x| axis_sample(x, sx, src.w)));
+            self.x_shape = (src.w, nw);
+        }
+        let sy = src.h as f32 / nh as f32;
+        let width = out_w as usize;
+        let (r, rest) = out.split_at_mut(n);
+        let (g, b) = rest.split_at_mut(n);
+        for c in [&mut *r, &mut *g, &mut *b] {
+            c[..oy as usize * width].fill(pad);
+            c[(oy + nh) as usize * width..].fill(pad);
+        }
+        for y in 0..nh {
+            let (y0, y1, wy) = axis_sample(y, sy, src.h);
+            let line0 = y0 as usize * src.stride as usize;
+            let line1 = y1 as usize * src.stride as usize;
+            let start = (oy + y) as usize * width;
+            let rr = &mut r[start..start + width];
+            let gg = &mut g[start..start + width];
+            let bb = &mut b[start..start + width];
+            let left = ox as usize;
+            let right = (ox + nw) as usize;
+            for row in [&mut *rr, &mut *gg, &mut *bb] {
+                row[..left].fill(pad);
+                row[right..].fill(pad);
+            }
+            for (i, &(x0, x1, wx)) in self.x.iter().enumerate() {
+                let x0 = x0 as usize * 4;
+                let x1 = x1 as usize * 4;
+                let p00 = &src.data[line0 + x0..line0 + x0 + 3];
+                let p10 = &src.data[line0 + x1..line0 + x1 + 3];
+                let p01 = &src.data[line1 + x0..line1 + x0 + 3];
+                let p11 = &src.data[line1 + x1..line1 + x1 + 3];
+                let sample = |c: usize| {
+                    let top = p00[c] as f32 * (1.0 - wx) + p10[c] as f32 * wx;
+                    let bot = p01[c] as f32 * (1.0 - wx) + p11[c] as f32 * wx;
+                    let v = top * (1.0 - wy) + bot * wy;
+                    (v.round().clamp(0.0, 255.0) as u8) as f32 / 255.0
+                };
+                rr[left + i] = sample(2);
+                gg[left + i] = sample(1);
+                bb[left + i] = sample(0);
+            }
+        }
+        (scale, ox, oy, nw, nh)
+    }
+}
+
+#[inline]
+fn axis_sample(i: u32, scale: f32, limit: u32) -> (u32, u32, f32) {
+    let f = (i as f32 + 0.5) * scale - 0.5;
+    let lo = f.floor().max(0.0) as u32;
+    (lo, (lo + 1).min(limit - 1), (f - lo as f32).clamp(0.0, 1.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn yolo_fused_matches_legacy_tensor_bit_for_bit() {
+        let mut fused = YoloPreprocess::default();
+        let mut chw = Vec::new();
+        let mut rgb = Vec::new();
+        let mut rng = 1701u32;
+        for (w,h,ow,oh,padding,shorten) in [
+            (1280,720,640,640,0,0), (1920,1080,640,640,64,0),
+            (721,1281,640,640,12,0), (801,601,640,480,8,0),
+            (4,5,8,11,16,16), (4,5,8,11,16,17),
+            (1,1,17,13,0,0), (1,15,11,7,0,0), (5,4,0,8,0,0),
+            (640,640,640,640,0,0), (1920,1080,640,640,64,0),
+        ] {
+            let stride = w * 4 + padding;
+            let data: Vec<u8> = (0..stride * h - shorten).map(|_| {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                (rng >> 24) as u8
+            }).collect();
+            let src = Bgra { data: &data, w, h, stride };
+            let meta = letterbox_rgb(&src, ow, oh, 114, &mut rgb);
+            let mut expected = vec![0.0; (ow * oh * 3) as usize];
+            rgb_to_chw_f32(&rgb, ow, oh, &mut expected);
+            assert_eq!(fused.run(&src, ow, oh, 114, &mut chw), meta);
+            assert_eq!(chw.len(), expected.len());
+            assert!(chw.iter().zip(&expected).all(|(a,b)| a.to_bits() == b.to_bits()),
+                "{w}x{h} to {ow}x{oh}, stride {stride}, shortened {shorten}");
+        }
+    }
 
     #[test]
     fn short_or_undersized_stride_fills_the_destination_without_reading() {

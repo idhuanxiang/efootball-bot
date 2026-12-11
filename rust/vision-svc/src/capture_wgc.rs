@@ -9,7 +9,6 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use windows::core::{HSTRING, Interface};
-use windows::Foundation::TimeSpan;
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
@@ -64,7 +63,6 @@ pub struct WgcCapturer {
     staging: Option<(ID3D11Texture2D, D3D11_TEXTURE2D_DESC)>,
     frame_size: (u32, u32),
     buf: Vec<u8>,
-    pub last_frame_time: TimeSpan,
 }
 
 fn make_device() -> io::Result<(ID3D11Device, ID3D11DeviceContext)> {
@@ -150,7 +148,6 @@ impl WgcCapturer {
                 staging: None,
                 frame_size: (size.Width.max(1) as u32, size.Height.max(1) as u32),
                 buf: Vec::new(),
-                last_frame_time: TimeSpan::default(),
             })
         }
     }
@@ -168,14 +165,22 @@ impl WgcCapturer {
 
     /// 取帧池中最新且近期合成的画面；等不到新鲜帧时返回 None。
     pub fn next_frame(&mut self, timeout_ms: u32) -> io::Result<Option<GrabResult>> {
+        self.next_frame_after(timeout_ms, None)
+    }
+
+    /// A frame already too early for the current decision cannot benefit from GPU readback.
+    /// The caller rechecks timestamps after copy to catch cutoffs raised in flight.
+    pub fn next_frame_after(
+        &mut self, timeout_ms: u32, cutoff: Option<Instant>,
+    ) -> io::Result<Option<GrabResult>> {
         let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
         loop {
             if let Some(frame) = self.take_latest_queued_frame() {
                 let timestamp = frame.SystemRelativeTime().unwrap_or_default();
                 let captured_at = qpc_instant(timestamp.Duration, 10_000_000);
                 let age_ms = captured_at.map(|at| at.elapsed().as_millis() as i64);
-                if age_ms.is_none_or(|age| age <= MAX_QUEUED_FRAME_AGE_MS) {
-                    self.last_frame_time = timestamp;
+                let before_cutoff = captured_at.zip(cutoff).is_some_and(|(at, min)| at < min);
+                if !before_cutoff && age_ms.is_none_or(|age| age <= MAX_QUEUED_FRAME_AGE_MS) {
                     let result = unsafe { self.copy_frame(&frame) };
                     let _ = frame.Close();
                     return result.map(|result| result.map(|mut result| {

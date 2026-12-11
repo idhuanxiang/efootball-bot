@@ -9,7 +9,7 @@ use ort::session::Session;
 use ort::value::{Tensor, TensorRef};
 
 use crate::ocr::{ctc_decode, db_postprocess, det_preprocess, load_dict, rec_preprocess, DetBox, Word};
-use crate::preproc::{letterbox_rgb, rgb_to_chw_f32, Bgra};
+use crate::preproc::{Bgra, YoloPreprocess};
 
 /// 一个检测框（坐标归一化到 0..1，与 C# YoloDetection 同语义）。
 #[derive(Debug, Clone)]
@@ -32,14 +32,14 @@ pub struct YoloEngine {
     pub classes: Vec<String>,
     input_w: u32,
     input_h: u32,
-    /// 预处理缓冲逐帧复用：省掉每帧重建 1.2MB(RGB24) + 4.9MB(CHW) 的分配/清零
-    rgb: Vec<u8>,
+    preprocess: YoloPreprocess,
     chw: Vec<f32>,
     pub last_ms: f64,
     /// 三阶段耗时（毫秒）：预处理 / 推理 / 后处理（解析 + NMS）
     pub last_prep_ms: f64,
     pub last_infer_ms: f64,
     pub last_post_ms: f64,
+    collect_output_diagnostics: bool,
     pub last_dims: Vec<usize>,
     pub last_max_score: f32,
 }
@@ -58,29 +58,30 @@ impl YoloEngine {
             classes,
             input_w,
             input_h,
-            rgb: Vec::new(),
+            preprocess: YoloPreprocess::default(),
             chw: Vec::new(),
             last_ms: 0.0,
             last_prep_ms: 0.0,
             last_infer_ms: 0.0,
             last_post_ms: 0.0,
+            collect_output_diagnostics: true,
             last_dims: Vec::new(),
             last_max_score: 0.0,
         })
+    }
+
+    /// The V2 hot path reads timing and detections, not sidecar tensor diagnostics.
+    pub fn without_output_diagnostics(mut self) -> Self {
+        self.collect_output_diagnostics = false;
+        self
     }
 
 pub fn detect(&mut self, img: &Bgra<'_>, score_thresh: f32, iou_thresh: f32) -> Result<Vec<Detect>, Box<dyn std::error::Error>> {
         let t0 = Instant::now();
         let (iw, ih) = (self.input_w, self.input_h);
         let t_prep = Instant::now();
-        let mut rgb = std::mem::take(&mut self.rgb);
-        let (scale, ox, oy, nw, nh) = letterbox_rgb(img, iw, ih, 114, &mut rgb);
         let mut chw = std::mem::take(&mut self.chw);
-        let chw_len = (iw * ih * 3) as usize;
-        if chw.len() != chw_len {
-            chw.resize(chw_len, 0.0);
-        }
-        rgb_to_chw_f32(&rgb, iw, ih, &mut chw);
+        let (scale, ox, oy, nw, nh) = self.preprocess.run(img, iw, ih, 114, &mut chw);
         self.last_prep_ms = t_prep.elapsed().as_secs_f64() * 1000.0;
 
         let t_infer = Instant::now();
@@ -93,15 +94,26 @@ pub fn detect(&mut self, img: &Bgra<'_>, score_thresh: f32, iou_thresh: f32) -> 
             return Err("YOLO 会话未返回任何输出".into());
         }
         let (shape, data) = outputs[0].try_extract_tensor::<f32>()?;
-        let dims: Vec<usize> = shape.iter().map(|d| *d as usize).collect();
+        // The decoder only accepts rank 3; all other ranks still produce zero detections.
+        let dims: [usize; 3];
+        let decoder_dims: &[usize] = match &shape[..] {
+            [a, b, c] => {
+                dims = [*a as usize, *b as usize, *c as usize];
+                &dims
+            }
+            _ => &[],
+        };
         self.last_infer_ms = t_infer.elapsed().as_secs_f64() * 1000.0;
         let t_post = Instant::now();
 
-        self.last_dims = dims.clone();
-        self.last_max_score = data.iter().copied().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
+        if self.collect_output_diagnostics {
+            self.last_dims.clear();
+            self.last_dims.extend(shape.iter().map(|d| *d as usize));
+            self.last_max_score = data.iter().copied().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
+        }
         // 两种布局：[1, N, 4+nc] / [1, 4+nc, N] / 端到端 [1, N, 6]
         let dets = decode_yolo_head(
-            &dims,
+            decoder_dims,
             data,
             score_thresh,
             iou_thresh,
@@ -114,7 +126,6 @@ pub fn detect(&mut self, img: &Bgra<'_>, score_thresh: f32, iou_thresh: f32) -> 
             self.classes.len(),
         );
         let _ = (nw, nh);
-        self.rgb = rgb;
         self.chw = chw;
         self.last_post_ms = t_post.elapsed().as_secs_f64() * 1000.0;
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
