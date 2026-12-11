@@ -1,0 +1,333 @@
+name: v2 Build & Release 2.2.8
+
+on:
+  push:
+    branches: [release/v2.2.8]
+    paths: ['.github/workflows/v2-release-2.2.7.yml']
+
+concurrency:
+  group: v2-release-publish
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: 'v2.2.8'
+  RELEASE_SHA: 'e7dbe38d4d782972edc1b32979df0d4d7dd1464a'
+
+jobs:
+  build:
+    # Never replace the original byte snapshot when re-running an existing run.
+    if: github.repository == 'idhuanxiang/efootball-bot' && github.ref == 'refs/heads/release/v2.2.8' && github.run_attempt == '1'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_SHA }}
+          persist-credentials: false
+
+      - name: Verify release tag format
+        shell: pwsh
+        run: |
+          if ($env:RELEASE_TAG -cnotmatch '^v2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.[0-9]+|-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
+            throw 'Expected a valid v2 release tag'
+          }
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: v2/ui/package-lock.json
+
+      - name: Install frontend deps
+        run: npm ci
+        working-directory: v2/ui
+
+      - name: Type-check and build frontend
+        run: npm run build
+        working-directory: v2/ui
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: v2
+
+      - name: Test weekly and league difficulty against real screenshots
+        env:
+          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
+        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --test weekly_ocr --test league_difficulty
+
+      - name: Test in-process Rust OCR
+        env:
+          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
+        run: cargo test --manifest-path v2/Cargo.toml -p v2-vision --lib
+
+      - name: Offline match action replay gate
+        env:
+          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
+        run: ./tools/run_v2_replay_gate.ps1
+
+      - name: Run v2 test gate
+        env:
+          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
+        run: |
+          cargo test --manifest-path v2/Cargo.toml -p v2-core -p v2-input -p v2-net --lib --tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --manifest-path v2/Cargo.toml -p v2-bot --lib -- --skip single_ocr_failure_still_reuses_last_words_once --skip detect_is_throttled_and_cache_reused_between_detect_ticks --skip ocr_failures_reuse_stale_words_only_up_to_cap_then_error --skip release_replay_
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --manifest-path v2/Cargo.toml -p v2-bot --test match_brain --test popup_engine --test scenario_integration --test side_channels -- --skip load_vision_with_corrupt_model_reports_vision_missing
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --test scenarios -- --test-threads=2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --manifest-path v2/Cargo.toml -p efootball-bot --bin efootball-bot -- --skip cleanup_expired_only_deletes_old_files --skip cleanup_removes_old_and_excess_files
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Setup MinGW for the V2 proxy DLL
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc
+
+      - name: Build and verify the bundled V2 proxy DLLs
+        shell: msys2 {0}
+        working-directory: tools/xinput-proxy
+        run: |
+          set -e
+          gcc -shared -O2 -Wall -o xinput1_3.dll xinput1_3.c xinput1_3.def -lkernel32 -luser32 -static-libgcc
+          gcc -shared -O2 -Wall -o xinput1_4.dll xinput1_3.c xinput1_4.def -lkernel32 -luser32 -static-libgcc
+          gcc -O2 -Wall -static-libgcc -o pad-proxy-ci-selftest.exe tests/selftest.c -lkernel32 -luser32
+
+      - name: Verify DLL exports
+        shell: pwsh
+        working-directory: tools/xinput-proxy
+        run: |
+          ./verify-dll.ps1 -Path ./xinput1_3.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./verify-dll.ps1 -Path ./xinput1_4.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test DLL telemetry in an isolated harness
+        shell: pwsh
+        working-directory: tools/xinput-proxy
+        run: ./tests/run-selftest.ps1 -HarnessExe ./pad-proxy-ci-selftest.exe
+
+      - name: Build v2 release binary
+        shell: pwsh
+        run: |
+          $tag = $env:RELEASE_TAG
+          if ($tag -like 'v2.*') {
+            $appVer = $tag.TrimStart('v')
+            $env:EFOOTBALL_APP_VERSION = $appVer
+            if ($env:GITHUB_ENV) {
+              Add-Content -Path $env:GITHUB_ENV -Value "EFOOTBALL_APP_VERSION=$appVer"
+            }
+          }
+          cargo build --manifest-path v2/Cargo.toml --release -p efootball-bot --features embed-resources
+
+      - name: Stage release artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:RELEASE_TAG
+          $ver = if ($tag -like 'v*') { $tag.TrimStart('v') } else { '2.0.0-manual' }
+          New-Item -ItemType Directory -Force -Path release-v2 | Out-Null
+          $srcExe = 'v2/target/release/efootball-bot.exe'
+          if (-not (Test-Path $srcExe)) { throw "未找到构建产物：$srcExe" }
+          Copy-Item $srcExe "release-v2/EfootballBot-$ver.exe" -Force
+          $bytes = (Get-Item "release-v2/EfootballBot-$ver.exe").Length
+          if ($bytes -lt 31457280) {
+            throw "便携单文件体积异常（仅 $([math]::Round($bytes / 1MB, 1)) MB），疑似未内嵌模型与运行时资源"
+          }
+          Write-Host "Staged release-v2/EfootballBot-$ver.exe ($([math]::Round($bytes / 1MB, 1)) MB)"
+
+      - name: Build NSIS installer
+        working-directory: v2
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $overridePath = Join-Path $env:RUNNER_TEMP 'efootball-tauri-ci.json'
+          @{ build = @{ beforeBuildCommand = $null }; version = $env:EFOOTBALL_APP_VERSION } | ConvertTo-Json -Depth 4 | Set-Content -Path $overridePath -Encoding utf8
+          & ./ui/node_modules/.bin/tauri.cmd build --bundles nsis --config $overridePath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installers = @(Get-ChildItem -Path 'target/release/bundle/nsis' -Filter '*-setup.exe' -File -ErrorAction SilentlyContinue)
+          if ($installers.Count -ne 1 -or $installers[0].Length -lt 31457280) { throw 'NSIS installer was not produced' }
+          # GitHub normalizes spaces in uploaded asset names. Use the canonical
+          # portable version from the tag before sealing the immutable archive.
+          $setup = "../release-v2/EfootballBot-$env:EFOOTBALL_APP_VERSION-x64-setup.exe"
+          Copy-Item -LiteralPath $installers[0].FullName -Destination $setup
+
+      - name: Build delta patch from previous v2 release
+        id: delta
+        timeout-minutes: 5
+        if: github.repository == 'idhuanxiang/efootball-bot' && github.ref == 'refs/heads/release/v2.2.8'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Invoke-ReleaseRead([string[]]$Argv) {
+            $PSNativeCommandUseErrorActionPreference = $false
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              $output = & gh @Argv
+              if ($LASTEXITCODE -eq 0) { return $output }
+              if ($attempt -lt 3) { Start-Sleep -Seconds ($attempt * 2) }
+            }
+            throw "GitHub release read failed after 3 attempts"
+          }
+          $tag = $env:RELEASE_TAG
+          $cur = $tag.TrimStart('v')
+          $prevTag = $null
+          try {
+            $prevTag = Invoke-ReleaseRead @("release", "list", "--limit", "30", "--json", "tagName,isDraft,isPrerelease") |
+              python -c "import json,sys; sys.path.insert(0,'tools'); from publish_v2_release import previous_release_tag; print(previous_release_tag(sys.argv[1], json.load(sys.stdin)))" $cur
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to resolve previous V2 release' }
+          } catch { throw "Cannot resolve the differential base: $_" }
+          if (-not $prevTag) { Write-Host '没有上一个 v2 Release，跳过差量补丁'; exit 0 }
+          $prev = $prevTag.TrimStart('v')
+          Write-Host "v2 delta: prev=$prev cur=$cur"
+          $portable = "EfootballBot-$prev.exe"
+          $previous = Invoke-ReleaseRead @("release", "view", $prevTag, "--json", "assets") | ConvertFrom-Json
+          $asset = $previous.assets | Where-Object name -eq $portable | Select-Object -First 1
+          if (-not $asset -or $asset.digest -notmatch '^sha256:[0-9a-f]{64}$') {
+            Write-Host "上一版没有可校验的便携包，跳过差量补丁"
+            exit 0
+          }
+          New-Item -ItemType Directory -Force prev-v2 | Out-Null
+          Invoke-ReleaseRead @("release", "download", $prevTag, "--pattern", $portable, "--dir", "prev-v2", "--clobber") | Out-Null
+          $basePath = Join-Path prev-v2 $portable
+          $baseHash = (Get-FileHash -LiteralPath $basePath -Algorithm SHA256).Hash
+          if ((Get-Item -LiteralPath $basePath).Length -ne $asset.size -or "sha256:$baseHash" -ne $asset.digest) {
+            throw 'Previous portable asset failed verification'
+          }
+          $patchName = "patch-$prev-to-$cur.bin"
+          $stagedPatch = Join-Path $env:RUNNER_TEMP $patchName
+          dotnet run --project tools/PatchGen -c Release -- $basePath "release-v2/EfootballBot-$cur.exe" $stagedPatch
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $stagedPatch -PathType Leaf)) {
+            throw 'PatchGen did not produce a complete patch'
+          }
+          Move-Item -LiteralPath $stagedPatch -Destination "release-v2/$patchName"
+          Write-Host "v2 delta patch built: release-v2/$patchName"
+
+      - name: Report full-package fallback
+        if: steps.delta.outcome == 'failure'
+        shell: pwsh
+        run: Write-Output "::warning::Differential build failed; update will download the full package."
+
+      - name: Read release notes from changelog
+        id: notes
+        shell: pwsh
+        run: |
+          $heading = [regex]::Escape("## $env:RELEASE_TAG")
+          $section = [regex]::Match((Get-Content CHANGELOG.md -Raw),
+            "(?ms)^$heading[ \t]*\r?\n.*?(?=^## |\z)")
+          if (!$section.Success) { throw 'Missing exact V2 release notes in CHANGELOG.md' }
+          $notes = Join-Path $env:RUNNER_TEMP 'v2-release-notes.md'
+          Set-Content -LiteralPath $notes -Value $section.Value.TrimEnd() -Encoding utf8
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "path=$notes"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Seal exact release bytes
+        shell: pwsh
+        env:
+          V2_NOTES_PATH: ${{ steps.notes.outputs.path }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path release-snapshot | Out-Null
+          Move-Item -LiteralPath release-v2 -Destination release-snapshot/assets
+          if ($env:V2_NOTES_PATH) {
+            Copy-Item -LiteralPath $env:V2_NOTES_PATH -Destination release-snapshot/notes.md
+          }
+          if ((git rev-parse HEAD) -cne $env:RELEASE_SHA) { throw 'Wrong checkout' }
+          $env:GITHUB_REF_NAME = $env:RELEASE_TAG
+          $env:GITHUB_SHA = $env:RELEASE_SHA
+          python tools/publish_v2_release.py --archive release-snapshot --seal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Archive original bytes before any public writes
+        uses: actions/upload-artifact@v4
+        with:
+          name: v2-release-${{ env.RELEASE_TAG }}-${{ github.run_id }}
+          path: release-snapshot/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+  publish:
+    needs: build
+    # On retry github.run_id stays the same. A missing archive must fail
+    # at download, never triggering a new build here.
+    if: >-
+      ${{ always() && !cancelled() && github.repository == 'idhuanxiang/efootball-bot' && github.ref == 'refs/heads/release/v2.2.8'
+          && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_SHA }}
+          persist-credentials: false
+
+      - name: Restore original release bytes
+        uses: actions/download-artifact@v4
+        with:
+          name: v2-release-${{ env.RELEASE_TAG }}-${{ github.run_id }}
+          path: release-snapshot
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ github.run_id }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify snapshot, then publish and verify GitHub and R2
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_PUBLIC_BASE: https://pub-e6a361994f044baaaf4850ed7c9f2449.r2.dev
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          # Wait for v2 CI on exactly the source archived by the Windows build.
+          passed=false
+          for attempt in {1..60}; do
+            code_ci="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/v2-ci.yml/runs?head_sha=$RELEASE_SHA&branch=main&event=push&per_page=10")"
+            result="$(jq -r --arg sha "$RELEASE_SHA" '[.workflow_runs[] | select(.head_sha == $sha)] | first | .conclusion // empty' <<< "$code_ci")"
+            case "$result" in
+              success) passed=true; break ;;
+              '') sleep 15 ;;
+              *) echo "Source CI did not pass: $result" >&2; exit 1 ;;
+            esac
+          done
+          test "$passed" = true
+          stable_before="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')"
+          case "$stable_before" in v2.2.7|v2.2.8) ;; *) echo "Unexpected stable release: $stable_before" >&2; exit 1 ;; esac
+          export GITHUB_REF_NAME="$RELEASE_TAG"
+          export GITHUB_SHA="$RELEASE_SHA"
+          python -c "import os,sys; from pathlib import Path; sys.path.insert(0,'tools'); from publish_v2_release import verify_archive; verify_archive(Path('release-snapshot'),os.environ,os.environ['GITHUB_RUN_ID'])"
+          refs="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$RELEASE_TAG")"
+          current="$(jq -r --arg ref "refs/tags/$RELEASE_TAG" '.[] | select(.ref == $ref) | .object.sha' <<< "$refs")"
+          if [ -z "$current" ]; then
+            gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$RELEASE_TAG" -f "sha=$RELEASE_SHA" --silent
+          elif [ "$current" != "$RELEASE_SHA" ]; then
+            echo 'Release tag already points at another commit' >&2
+            exit 1
+          fi
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq '.object.sha')" = "$RELEASE_SHA"
+          python tools/publish_v2_release.py --archive release-snapshot
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" | jq -e --arg tag "$RELEASE_TAG" '.tag_name == $tag and .draft == false and .prerelease == false' >/dev/null
