@@ -2044,8 +2044,11 @@ impl BotEngine {
         if self.paused && !self.step_once {
             return BotAction::Nothing;
         }
-        if !self.paused && self.popup.foreground_notice_expired(Instant::now()) {
-            let note = "前景弹窗未能确认焦点或页面推进，已停止，未重按确认或返回";
+        let notice_now = Instant::now();
+        if !self.paused && self.popup.foreground_notice_expired(notice_now)
+            && !self.popup.give_foreground_progress_a_final_observation(obs, fresh_ocr, notice_now)
+        {
+            let note = "前景弹窗在保护时限内未能确认已关闭或换页，已停止；未继续盲按确认或返回";
             self.stopped = true;
             self.stop_note = Some(note.into());
             self.diag_logs.push(format!("[弹窗保护] {note}"));
