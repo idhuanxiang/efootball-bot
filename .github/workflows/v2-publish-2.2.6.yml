@@ -1,0 +1,80 @@
+name: v2 Publish Original 2.2.6
+on:
+  push:
+    branches: [release/v2.2.6]
+    paths: ['.github/workflows/v2-publish-2.2.6.yml']
+concurrency:
+  group: v2-release-publish
+  cancel-in-progress: false
+permissions:
+  contents: read
+env:
+  RELEASE_TAG: 'v2.2.6'
+  RELEASE_SHA: '00168758aedc231e8ae9a88f8501bac5d3610f84'
+  ORIGINAL_RUN_ID: '48816760876'
+jobs:
+  publish:
+    if: github.repository == 'idhuanxiang/efootball-bot' && github.ref == 'refs/heads/release/v2.2.6' && github.event.before == '8eaa6a15a5778c8322552297ef24c6fd32f64955'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_SHA }}
+          persist-credentials: false
+
+      - name: Restore original release bytes
+        uses: actions/download-artifact@v4
+        with:
+          name: v2-release-${{ env.RELEASE_TAG }}-${{ env.ORIGINAL_RUN_ID }}
+          path: release-snapshot
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ env.ORIGINAL_RUN_ID }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify snapshot, then publish and verify GitHub and R2
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_PUBLIC_BASE: https://pub-e6a361994f044baaaf4850ed7c9f2449.r2.dev
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16540389162" | jq -e --arg id "$ORIGINAL_RUN_ID" '.expired == false and .name == ("v2-release-v2.2.6-" + $id) and (.workflow_run.id | tostring) == $id and .digest == "sha256:a0e112770d11abe687ade782dd2ca1b5ad41cd297fb6131056add64aa77c4919"' >/dev/null
+          # Wait for v2 CI on exactly the source archived by the Windows build.
+          passed=false
+          for attempt in {1..60}; do
+            code_ci="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/v2-ci.yml/runs?head_sha=$RELEASE_SHA&branch=main&event=push&per_page=10")"
+            result="$(jq -r --arg sha "$RELEASE_SHA" '[.workflow_runs[] | select(.head_sha == $sha)] | first | .conclusion // empty' <<< "$code_ci")"
+            case "$result" in
+              success) passed=true; break ;;
+              '') sleep 15 ;;
+              *) echo "Source CI did not pass: $result" >&2; exit 1 ;;
+            esac
+          done
+          test "$passed" = true
+          stable_before="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')"
+          case "$stable_before" in v2.2.5|v2.2.6) ;; *) echo "Unexpected stable release: $stable_before" >&2; exit 1 ;; esac
+          export GITHUB_REF_NAME="$RELEASE_TAG"
+          export GITHUB_SHA="$RELEASE_SHA"
+          python -c "import os,sys; from pathlib import Path; sys.path.insert(0,'tools'); from publish_v2_release import verify_archive; verify_archive(Path('release-snapshot'),os.environ,os.environ['ORIGINAL_RUN_ID'])"
+          refs="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$RELEASE_TAG")"
+          current="$(jq -r --arg ref "refs/tags/$RELEASE_TAG" '.[] | select(.ref == $ref) | .object.sha' <<< "$refs")"
+          if [ -z "$current" ]; then
+            gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$RELEASE_TAG" -f "sha=$RELEASE_SHA" --silent
+          elif [ "$current" != "$RELEASE_SHA" ]; then
+            echo 'Release tag already points at another commit' >&2
+            exit 1
+          fi
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq '.object.sha')" = "$RELEASE_SHA"
+          python tools/publish_v2_release.py --archive release-snapshot --source-run-id "$ORIGINAL_RUN_ID"
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" | jq -e --arg tag "$RELEASE_TAG" '.tag_name == $tag and .draft == false and .prerelease == false' >/dev/null
