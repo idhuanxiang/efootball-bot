@@ -6,7 +6,7 @@ name: v2 CI
 # 用 windows-latest：v2-vision 的捕获层、热键与手柄都是 Windows-only。
 on:
   push:
-    branches: [main, v2-tauri]
+    branches: [main, v2-tauri, verify/v2-backend-dec12]
     paths:
       - 'v2/**'
       - 'CHANGELOG.md'
