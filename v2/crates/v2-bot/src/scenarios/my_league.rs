@@ -42,20 +42,25 @@ use crate::scenarios::{
 use crate::swap_controller::SwapController;
 use crate::{BotAction, Observation, Scenario};
 
-/// Accept the pre-match stadium screen only after the difficulty confirmation,
-/// when Tiny can read the footer's Settings but truncates the blue Next label.
-fn league_stadium_after_difficulty(obs: &Observation, screen: MenuScreen) -> bool {
+/// Layout is a fallback for ordinary pre-match navigation, not a popup decision.
+fn can_use_pre_match_layout(obs: &Observation, screen: MenuScreen) -> bool {
     matches!(screen, MenuScreen::Unknown | MenuScreen::HasConfirm)
         && !obs.evidence_stale
         && !obs.mostly_black
-        && obs.probes.has_pixels
-        && obs.probes.blue_advance_button
         && !obs.probes.dialog_panel_on_black
         && !obs.probes.unlabelled_popup_button
         && !crate::match_brain::has_live_match_hud(obs)
-        && !crate::match_brain::is_game_settings_dialog(obs)
         && !crate::match_brain::has_ok_button(obs)
-        && !obs.contains_any(&["取消", "关闭", "付款", "选择赛事等级", "比赛回放", "比赛数据", "本场最佳"])
+        && !obs.contains_any(&["取消", "关闭", "付款"])
+}
+
+/// Only used in the transition immediately after a confirmed difficulty.
+fn league_stadium_after_difficulty(obs: &Observation, screen: MenuScreen) -> bool {
+    can_use_pre_match_layout(obs, screen)
+        && obs.probes.has_pixels
+        && obs.probes.blue_advance_button
+        && !crate::match_brain::is_game_settings_dialog(obs)
+        && !obs.contains_any(&["选择赛事等级", "比赛回放", "比赛数据", "本场最佳"])
         && {
             let settings = obs.words.iter().any(|w| cy(w) > 0.84 && (0.23..=0.50).contains(&cx(w))
                 && word_contains(w, "设置"));
@@ -82,15 +87,9 @@ fn league_stadium_after_difficulty(obs: &Observation, screen: MenuScreen) -> boo
 
 /// Backup for the pre-match starting XI, not the separate formation editor.
 fn league_roster_before_kickoff(obs: &Observation, screen: MenuScreen) -> bool {
-    matches!(screen, MenuScreen::Unknown | MenuScreen::HasConfirm)
-        && obs.probes.pre_match_roster_layout
-        && !obs.evidence_stale
-        && !obs.mostly_black
-        && !obs.probes.dialog_panel_on_black
-        && !obs.probes.unlabelled_popup_button
-        && !crate::match_brain::has_live_match_hud(obs)
-        && !crate::match_brain::has_ok_button(obs)
-        && !obs.contains_any(&["整体实力", "赛程表", "活动设置", "取消", "关闭", "付款", "购买"])
+    obs.probes.pre_match_roster_layout
+        && can_use_pre_match_layout(obs, screen)
+        && !obs.contains_any(&["整体实力", "赛程表", "活动设置", "购买"])
         && obs.words.iter().any(|w| {
             (cx(w) < 0.28 && (0.10..0.24).contains(&cy(w)) && word_contains(w, "首发阵容"))
                 || ((0.36..0.65).contains(&cx(w)) && cy(w) > 0.85 && word_contains(w, "比赛计划"))
@@ -1648,7 +1647,21 @@ impl Scenario for MyLeagueScenario {
                 screen
             }
         };
+        let after_difficulty = self.difficulty_launch_waits.is_some();
+        let ordinary_navigation = self.mode_id == "intl"
+            && self.phase == PurchasePhase::Idle
+            && !self.swap_active && !self.swap_test_only && !self.pm.is_active()
+            && !self.entered_from_hub;
+        let layout_matches = |obs: &Observation, screen| {
+            (after_difficulty && league_stadium_after_difficulty(obs, screen))
+                || (ordinary_navigation && league_roster_before_kickoff(obs, screen)
+                    && !is_weekly_residual(obs))
+        };
         let mut screen = classify(base);
+        let from_layout = layout_matches(base, screen);
+        if from_layout {
+            screen = MenuScreen::MatchStartPage;
+        }
         let next_unknown = self.unknown_streak.saturating_add(1);
         let should_reread = screen == MenuScreen::Unknown
             && !base.evidence_stale
@@ -1659,9 +1672,15 @@ impl Scenario for MyLeagueScenario {
         let obs = enriched.as_ref().unwrap_or(base);
         if enriched.is_some() {
             screen = classify(obs);
+            if layout_matches(obs, screen) {
+                screen = MenuScreen::MatchStartPage;
+            }
             if screen != MenuScreen::Unknown {
                 self.logs.push(format!("[我的联赛] 碎词重读后重分类：{screen:?}"));
             }
+        }
+        if from_layout {
+            self.logs.push("[我的联赛] 按当前布局核验开赛页".into());
         }
         let weekly_here = is_weekly_residual(obs);
         if allow_page_refinement && !weekly_here {
@@ -1671,19 +1690,6 @@ impl Scenario for MyLeagueScenario {
             {
                 screen = preferred;
             }
-        }
-        if self.mode_id == "intl"
-            && self.phase == PurchasePhase::Idle
-            && !self.swap_active && !self.swap_test_only && !self.pm.is_active()
-            && !self.entered_from_hub && !weekly_here
-            && league_roster_before_kickoff(obs, screen)
-        {
-            screen = MenuScreen::MatchStartPage;
-            self.logs.push("[我的联赛] 按首发名单和底栏布局核验开赛页".into());
-        }
-        if self.difficulty_launch_waits.is_some() && league_stadium_after_difficulty(obs, screen) {
-            screen = MenuScreen::MatchStartPage;
-            self.logs.push("[我的联赛] 按底栏文字与布局核验赛前球场页".into());
         }
         if screen == MenuScreen::Unknown && weekly_here && classify_menu(obs) == MenuScreen::MainMenu {
             self.logs.push(
@@ -2171,7 +2177,15 @@ mod league_difficulty_route_tests {
         };
         obs.probes.pre_match_roster_layout = true;
         assert!(league_roster_before_kickoff(&obs, MenuScreen::Unknown));
-        assert_eq!(MyLeagueScenario::new().step(&obs, &AppConfig::default()), BotAction::Confirm);
+        let mut scenario = MyLeagueScenario::new();
+        scenario.unknown_streak = 1;
+        let mut rereads = 0;
+        let result = scenario.step_with_fragment_reread(&obs, &AppConfig::default(), &mut |_| {
+            rereads += 1;
+            None
+        });
+        assert_eq!(result, BotAction::Confirm);
+        assert_eq!(rereads, 0, "confirmed layout must not trigger another OCR pass");
         assert!(!league_roster_before_kickoff(&obs, MenuScreen::PaymentConfirm));
         obs.probes.dialog_panel_on_black = true;
         assert!(!league_roster_before_kickoff(&obs, MenuScreen::HasConfirm));
