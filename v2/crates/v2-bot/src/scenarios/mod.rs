@@ -368,39 +368,7 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
     {
         return MenuScreen::LeagueSquadPage;
     }
-    // 比赛起始页：球场 + 底栏推进词 / 设置+球场 + 底栏词。
-    let stadium = obs.contains_joined("球场")
-        || obs.contains_joined("Stadium")
-        || obs.contains_joined("体育场");
-    let bottom_next = obs
-        .words
-        .iter()
-        .any(|w| cy(w) > 0.80 && word_contains(w, "下一步"));
-    let bottom_word = obs.words.iter().any(|w| cy(w) > 0.78);
-    if stadium
-        && (bottom_next
-            || (!obs.contains_joined("取消")
-                && !obs.contains_joined("关闭")
-                && obs.contains_joined("设置")
-                && bottom_word))
-    {
-        return MenuScreen::MatchStartPage;
-    }
-    // 暖身/替补名单形态的起始页：替补/首发名单 + 前往比赛，或比赛计划 +
-    // 底栏前往比赛（与 MatchBrain::classify 的暖身形态同款）。
-    if !obs.contains_joined("整体实力")
-        && !obs.contains_joined("赛程表")
-        && !obs.contains_joined("活动设置")
-        && (((obs.contains_joined("替补球员")
-            || obs.contains_joined("首发球员")
-            || obs.contains_joined("首发阵容"))
-            && obs.contains_joined("前往比赛"))
-            || (obs.contains_joined("比赛计划")
-                && obs
-                    .words
-                    .iter()
-                    .any(|w| cy(w) > 0.80 && word_contains(w, "前往比赛"))))
-    {
+    if crate::match_brain::has_match_start_text(obs) {
         return MenuScreen::MatchStartPage;
     }
     // 付款确认弹窗（最先判：底下抽取页含「取消」，落 HasConfirm 会误操作）。

@@ -56,10 +56,45 @@ fn league_stadium_after_difficulty(obs: &Observation, screen: MenuScreen) -> boo
         && !crate::match_brain::is_game_settings_dialog(obs)
         && !crate::match_brain::has_ok_button(obs)
         && !obs.contains_any(&["取消", "关闭", "付款", "选择赛事等级", "比赛回放", "比赛数据", "本场最佳"])
-        && obs.words.iter().any(|w| cy(w) > 0.84 && (0.23..=0.50).contains(&cx(w))
-            && word_contains(w, "设置"))
-        && obs.words.iter().any(|w| cy(w) > 0.84 && cx(w) >= 0.78
-            && norm(&w.text).starts_with('下'))
+        && {
+            let settings = obs.words.iter().any(|w| cy(w) > 0.84 && (0.23..=0.50).contains(&cx(w))
+                && word_contains(w, "设置"));
+            let partial_next = obs.words.iter().any(|w| cy(w) > 0.84 && cx(w) >= 0.78
+                && (norm(&w.text).starts_with('下') || norm(&w.text) == "步"));
+            // When both small labels disappear, require the three aligned
+            // team/team/venue rows as well as the complete footer layout.
+            let mut title_rows = [false; 3];
+            for w in &obs.words {
+                if !(0.20..0.33).contains(&w.x) || w.w < 0.065
+                    || w.text.chars().filter(|c| c.is_alphabetic()).count() < 4
+                {
+                    continue;
+                }
+                for (i, (top, bottom)) in [(0.065, 0.123), (0.135, 0.194), (0.207, 0.260)].into_iter().enumerate() {
+                    title_rows[i] |= (top..bottom).contains(&cy(w));
+                }
+            }
+            (settings && partial_next)
+                || (obs.probes.pre_match_stadium_layout
+                    && (settings || partial_next || title_rows.into_iter().all(|seen| seen)))
+        }
+}
+
+/// Backup for the pre-match starting XI, not the separate formation editor.
+fn league_roster_before_kickoff(obs: &Observation, screen: MenuScreen) -> bool {
+    matches!(screen, MenuScreen::Unknown | MenuScreen::HasConfirm)
+        && obs.probes.pre_match_roster_layout
+        && !obs.evidence_stale
+        && !obs.mostly_black
+        && !obs.probes.dialog_panel_on_black
+        && !obs.probes.unlabelled_popup_button
+        && !crate::match_brain::has_live_match_hud(obs)
+        && !crate::match_brain::has_ok_button(obs)
+        && !obs.contains_any(&["整体实力", "赛程表", "活动设置", "取消", "关闭", "付款", "购买"])
+        && obs.words.iter().any(|w| {
+            (cx(w) < 0.28 && (0.10..0.24).contains(&cy(w)) && word_contains(w, "首发阵容"))
+                || ((0.36..0.65).contains(&cx(w)) && cy(w) > 0.85 && word_contains(w, "比赛计划"))
+        })
 }
 
 /// 道具类别（与游戏内「我的联赛物品」页一一对应）。
@@ -1637,9 +1672,18 @@ impl Scenario for MyLeagueScenario {
                 screen = preferred;
             }
         }
+        if self.mode_id == "intl"
+            && self.phase == PurchasePhase::Idle
+            && !self.swap_active && !self.swap_test_only && !self.pm.is_active()
+            && !self.entered_from_hub && !weekly_here
+            && league_roster_before_kickoff(obs, screen)
+        {
+            screen = MenuScreen::MatchStartPage;
+            self.logs.push("[我的联赛] 按首发名单和底栏布局核验开赛页".into());
+        }
         if self.difficulty_launch_waits.is_some() && league_stadium_after_difficulty(obs, screen) {
             screen = MenuScreen::MatchStartPage;
-            self.logs.push("[我的联赛] 按底栏设置和蓝色下一步核验赛前球场页".into());
+            self.logs.push("[我的联赛] 按底栏文字与布局核验赛前球场页".into());
         }
         if screen == MenuScreen::Unknown && weekly_here && classify_menu(obs) == MenuScreen::MainMenu {
             self.logs.push(
@@ -2118,6 +2162,28 @@ mod league_difficulty_route_tests {
     }
 
     #[test]
+    fn league_roster_layout_only_fills_a_missing_ordinary_advance_label() {
+        let mut obs = Observation {
+            words: vec![crate::Word {
+                text: "比赛计划".into(), x: 0.43, y: 0.91, w: 0.08, h: 0.025, score: 0.9,
+            }],
+            ..Default::default()
+        };
+        obs.probes.pre_match_roster_layout = true;
+        assert!(league_roster_before_kickoff(&obs, MenuScreen::Unknown));
+        assert_eq!(MyLeagueScenario::new().step(&obs, &AppConfig::default()), BotAction::Confirm);
+        assert!(!league_roster_before_kickoff(&obs, MenuScreen::PaymentConfirm));
+        obs.probes.dialog_panel_on_black = true;
+        assert!(!league_roster_before_kickoff(&obs, MenuScreen::HasConfirm));
+        obs.probes.dialog_panel_on_black = false;
+        obs.evidence_stale = true;
+        assert!(!league_roster_before_kickoff(&obs, MenuScreen::HasConfirm));
+        obs.evidence_stale = false;
+        obs.probes.pre_match_roster_layout = false;
+        assert!(!league_roster_before_kickoff(&obs, MenuScreen::Unknown));
+    }
+
+    #[test]
     fn difficulty_progress_accepts_the_next_screen_with_clipped_footer_ocr() {
         let mut s = MyLeagueScenario::new();
         s.difficulty_launch_waits = Some(5);
@@ -2126,6 +2192,22 @@ mod league_difficulty_route_tests {
         assert_eq!(s.step(&obs, &AppConfig::default()), BotAction::Confirm);
         assert!(s.difficulty_launch_waits.is_none());
         assert!(!s.stop_requested);
+    }
+
+    #[test]
+    fn stadium_layout_recovers_when_tiny_only_reads_the_last_character() {
+        let mut obs = clipped_stadium_footer();
+        obs.replace_words(vec![crate::Word {
+            text: "步".into(), x: 0.89, y: 0.92, w: 0.02, h: 0.025, score: 0.9,
+        }]);
+        assert!(!league_stadium_after_difficulty(&obs, MenuScreen::Unknown));
+        obs.probes.pre_match_stadium_layout = true;
+        let mut s = MyLeagueScenario::new();
+        s.difficulty_launch_waits = Some(5);
+        assert_eq!(s.step(&obs, &AppConfig::default()), BotAction::Confirm);
+        assert!(!s.stop_requested);
+        obs.replace_words(Vec::new());
+        assert!(!league_stadium_after_difficulty(&obs, MenuScreen::Unknown));
     }
 
     #[test]

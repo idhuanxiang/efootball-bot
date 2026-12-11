@@ -104,6 +104,10 @@ pub struct ScreenProbes {
     pub mostly_light_page: bool,
     /// 右下蓝推进键（`HasBlueAdvanceButton`，蓝像素 ≥12%）。
     pub blue_advance_button: bool,
+    /// Pre-match roster: dense left-column shirt numbers plus blue/dark/blue footer.
+    pub pre_match_roster_layout: bool,
+    /// Stadium overview: grass, two dark footer tiles and one blue right tile.
+    pub pre_match_stadium_layout: bool,
     /// 「跳过比赛」横幅绿勾核验通过（`SkipBannerHasCheck`）。
     pub skip_banner_green: bool,
     /// 黑底居中浅色面板（掉线重连版式兜底 `IsDialogPanelOnBlack`）。
@@ -594,6 +598,43 @@ fn blue_share(v: &BgraView) -> f32 {
     }
 }
 
+fn pre_match_roster_layout(v: &BgraView<'_>, words: &[Word]) -> bool {
+    let mut rows = 0_u64;
+    for w in words {
+        let (x, y) = (w.x + w.w * 0.5, w.y + w.h * 0.5);
+        let number = w.text.trim();
+        if (0.02..0.09).contains(&x) && (0.18..0.69).contains(&y)
+            && !number.is_empty() && number.len() <= 2 && number.bytes().all(|b| b.is_ascii_digit())
+        {
+            rows |= 1 << (y * 48.0) as u32;
+        }
+    }
+    if rows.count_ones() < 5 {
+        return false;
+    }
+    footer_tile_votes(v, [0.09, 0.13, 0.17], true) >= 6
+        && footer_tile_votes(v, [0.405, 0.50, 0.58], false) >= 6
+        && footer_tile_votes(v, [0.82, 0.91, 0.95], true) >= 6
+}
+
+fn footer_tile_votes(v: &BgraView<'_>, xs: [f64; 3], blue: bool) -> usize {
+    xs.into_iter().flat_map(|x| [0.915, 0.936, 0.951].map(|y| (x, y)))
+        .filter(|&(x, y)| {
+            let (b, g, r) = v.px((x * v.w as f64) as usize, (y * v.h as f64) as usize);
+            if blue {
+                b > 120 && f32::from(b) > f32::from(r) * 1.6 && f32::from(b) > f32::from(g) * 1.4
+            } else {
+                b.max(g).max(r) < 65
+            }
+        }).count()
+}
+
+fn pre_match_stadium_layout(v: &BgraView<'_>) -> bool {
+    footer_tile_votes(v, [0.255, 0.36, 0.46], false) >= 6
+        && footer_tile_votes(v, [0.52, 0.60, 0.70], false) >= 6
+        && footer_tile_votes(v, [0.82, 0.91, 0.95], true) >= 6
+}
+
 /// 「跳过比赛」横幅绿勾核验（C# `SkipBannerHasCheck`）：
 /// 固定窗（x0.930~0.990 / y0.015~0.095）基准换算绿计数 ≥30，或
 /// 「跳过比赛」词框右端自适应窗 ≥15。计数阈值照搬 C#，
@@ -894,6 +935,8 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         pitch_like: pitch >= 0.30 || dark >= 0.60,
         mostly_light_page: light >= 0.60,
         blue_advance_button: blue >= 0.12,
+        pre_match_roster_layout: blue >= 0.12 && pre_match_roster_layout(&v, words),
+        pre_match_stadium_layout: blue >= 0.12 && pitch >= 0.12 && pre_match_stadium_layout(&v),
         skip_banner_green: skip_banner_has_check(frame, words),
         dialog_panel_on_black: is_dialog_panel_on_black(frame),
         unlabelled_popup_button: false,

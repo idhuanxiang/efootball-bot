@@ -479,7 +479,7 @@ impl MatchBrain {
         // and order as compact_joined. Only build this lookup for this call.
         let joined = OnceCell::<String>::new();
         let lower = OnceCell::<String>::new();
-        let contains_text = |needle| {
+        let contains_text = |needle: &str| {
             if reuse_text {
                 let text = joined.get_or_init(|| lines.iter().map(|line| line.text.as_str()).collect());
                 contains_compact(text, needle, Some(&lower))
@@ -517,32 +517,9 @@ impl MatchBrain {
         {
             return PageKind::LeagueSquadPage;
         }
-        // 比赛起始页：三种形态，先于通用 btn_confirm。
-        let stadium_start_page =
-            (contains_text("球场") || contains_text("Stadium") || contains_text("体育场"))
-                && (find_bottom_push_word(obs, 0.80).is_some()
-                    || lines
-                        .iter()
-                        .any(|l| l.center_y > 0.80 && l.text.contains("下一步")));
-        let bottom_buttons_start_page = !contains_text("取消")
-            && !contains_text("关闭")
-            && contains_text("球场")
-            && contains_text("设置")
-            && obs.words.iter().any(|w| word_cy(w) > 0.78);
-        let warmup_start_page = !contains_text("整体实力")
-            && !contains_text("赛程表")
-            && !contains_text("活动设置")
-            && (((contains_text("替补球员")
-                || contains_text("首发球员")
-                || contains_text("首发阵容"))
-                && contains_text("前往比赛"))
-                || (contains_text("比赛计划")
-                    && (obs.words.iter().any(|w| {
-                        word_cy(w) > 0.80 && strip_spaces(&w.text).contains("前往比赛")
-                    }) || lines.iter().any(|l| {
-                        l.center_y > 0.80 && strip_spaces(&l.text).contains("前往比赛")
-                    }))));
-        if stadium_start_page || bottom_buttons_start_page || warmup_start_page {
+        if match_start_from_text(obs, &contains_text, |label| {
+            lines.iter().any(|line| line.center_y > 0.80 && line.text.contains(label))
+        }) {
             return PageKind::MatchStartPage;
         }
         // ---- 防掉线重登链 ----
@@ -2183,6 +2160,39 @@ pub fn is_replay_cutscene(obs: &Observation) -> bool {
         || contains(obs, "精彩回放")
         || contains(obs, "集锦")
         || contains(obs, "全场最佳")
+}
+
+/// Shared C-style pre-match classification. The scenario and match brain must
+/// agree on the same text, independent of which one owns the next input.
+fn match_start_from_text(
+    obs: &Observation,
+    contains_text: impl Fn(&str) -> bool,
+    bottom_line: impl Fn(&str) -> bool,
+) -> bool {
+    if ["付款确认", "选择赛事等级", "取消", "关闭"].into_iter().any(&contains_text) {
+        return false;
+    }
+    let stadium = ["球场", "Stadium", "体育场"].into_iter().any(&contains_text);
+    let bottom_word = |label: &str| obs.words.iter().any(|w| {
+        word_cy(w) > 0.80 && crate::ocr_norm::normalize_text(&w.text).contains(label)
+    }) || bottom_line(label);
+    if stadium && (bottom_word("下一步") || find_bottom_push_word(obs, 0.80).is_some()
+        || (contains_text("设置") && obs.words.iter().any(|w| word_cy(w) > 0.78)))
+    {
+        return true;
+    }
+    !["整体实力", "赛程表", "活动设置"].into_iter().any(&contains_text)
+        && ((["替补球员", "首发球员", "首发阵容"].into_iter().any(&contains_text)
+            && contains_text("前往比赛"))
+            || (contains_text("比赛计划") && bottom_word("前往比赛")))
+}
+
+pub(crate) fn has_match_start_text(obs: &Observation) -> bool {
+    let lines = OnceCell::new();
+    match_start_from_text(obs, |label| obs.contains_joined(label), |label| {
+        lines.get_or_init(|| text_lines(obs)).iter()
+            .any(|line| line.center_y > 0.80 && line.text.contains(label))
+    })
 }
 
 /// 底栏（y ≥ `y_min`）里命中的第一枚推进键，没有则 `None`（C# `FindBottomPushWord`）。
