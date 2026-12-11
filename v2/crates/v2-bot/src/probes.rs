@@ -150,6 +150,10 @@ pub struct ScreenProbes {
     pub weekly_challenge_second_visible: bool,
     /// 我的联赛居中难度弹窗的行焦点与已勾选项。二者不能混用。
     pub league_difficulty: LeagueDifficultyProbe,
+    /// Both visually distinct league points tiles were verified on this frame.
+    pub league_points_focus: Option<LeaguePointsFocus>,
+    /// One uniquely highlighted, semantically identified store row.
+    pub league_item_focus: Option<LeagueItemFocus>,
     /// 种马技巧训练页是否有空附加技巧槽（5 格蓝 `+` 像素兜底）。
     pub stud_empty_skill_slot: bool,
     /// 种马培育筛选页是否已高亮选中「未完成培育」行。
@@ -167,6 +171,17 @@ pub enum LoginButtonFocus {
     /// 焦点在「退出游戏」。
     ExitGame,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaguePointsFocus { Loan, Items }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeagueItemFocus {
+    // Absolute order in the store, not screen row after scrolling.
+    pub row: i32,
+    pub in_use: bool,
+}
+
 
 /// 周活动介绍页聚焦按钮（C# `WkIntroFocus`）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -770,6 +785,92 @@ fn centered_panel_hint(px: &impl Fn(usize, usize) -> (u8, u8, u8)) -> bool {
     false
 }
 
+/// Recognize both tile labels and compare the white/gray card fills beneath
+/// them. Sample relative to this frame's OCR geometry, never fixed pixels.
+fn league_points_focus(v: &BgraView<'_>, words: &[Word]) -> Option<LeaguePointsFocus> {
+    let cy = |w: &Word| f64::from(w.y + w.h * 0.5);
+    let cx = |w: &Word| f64::from(w.x + w.w * 0.5);
+    if !words.iter().any(|w| cy(w) < 0.27 && w.text.contains("我的联赛积分")) {
+        return None;
+    }
+    let tile = |label: &str| {
+        let mut hits = words.iter().filter(|w| (0.27..=0.64).contains(&cy(w))
+            && (0.08..=0.84).contains(&cx(w)) && w.text.trim() == label);
+        let only = hits.next()?;
+        hits.next().is_none().then_some(only)
+    };
+    let loan = tile("租借球员")?;
+    let items = tile("我的联赛物品")?;
+    if (cy(loan) - cy(items)).abs() > 0.052
+        || !(0.17..=0.49).contains(&(cx(items) - cx(loan)))
+    {
+        return None;
+    }
+    let fill = |w: &Word| {
+        let mut white = 0;
+        let mut gray = 0;
+        for dy in [0.105, 0.147, 0.189] {
+            for dx in [-0.034, 0.0, 0.034] {
+                let (x, y) = (cx(w) + dx, cy(w) + dy);
+                let (b, g, r) = v.px((x * v.w as f64) as usize, (y * v.h as f64) as usize);
+                let hi = b.max(g).max(r);
+                let lo = b.min(g).min(r);
+                white += usize::from(lo >= 205 && hi - lo <= 32);
+                gray += usize::from(lo >= 19 && hi <= 118 && hi - lo <= 32);
+            }
+        }
+        (white >= 8, gray >= 8)
+    };
+    match (fill(loan), fill(items)) {
+        ((true, false), (false, true)) => Some(LeaguePointsFocus::Loan),
+        ((false, true), (true, false)) => Some(LeaguePointsFocus::Items),
+        _ => None,
+    }
+}
+
+fn league_item_focus(v: &BgraView<'_>, words: &[Word]) -> Option<LeagueItemFocus> {
+    let cy = |w: &Word| f64::from(w.y+w.h*0.5);
+    if !words.iter().any(|w| cy(w)<0.25 && w.text.contains("我的联赛物品"))
+        || words.iter().any(|w| w.text.contains("选择要使用的物品")
+            || w.text.trim()=="使用物品" || w.text.contains("付款确认"))
+    { return None; }
+    let mut found = None;
+    for line in crate::perception::grouped_lines(words) {
+        let Some(anchor) = line.iter().copied().find(|w| {
+            (0.18..=0.82).contains(&cy(w)) && (0.13..=0.48).contains(&w.x)
+        }) else { continue; };
+        let text: String = line.iter().filter(|w| w.x < 0.61)
+            .map(|w| crate::ocr_norm::normalize_text(&w.text)).collect();
+        let text = text.to_ascii_lowercase();
+        let variants = [
+            ("状态普通",1), ("状态好",2), ("状态杰出",3),
+            ("经验值2x",4), ("经验值3x",5), ("经验值4x",6),
+            ("经验值×2",4), ("经验值×3",5), ("经验值×4",6),
+            ("经验值2倍",4), ("经验值3倍",5), ("经验值4倍",6),
+            ("教练强化",13), ("教练加成",13),
+        ];
+        let Some((_,row)) = variants.iter().find(|(stem,_)| text.starts_with(stem)) else { continue; };
+        let mut whites = 0;
+        for dx in [0.17,0.24,0.31] {
+            for dy in [-0.018,0.012,0.035] {
+                let (x,y)=(f64::from(anchor.x)+dx, cy(anchor)+dy);
+                let (b,g,r)=v.px((x*v.w as f64) as usize,(y*v.h as f64) as usize);
+                let lo=b.min(g).min(r);
+                let hi=b.max(g).max(r);
+                whites += usize::from(lo>=208 && hi-lo<=30);
+            }
+        }
+        if whites >= 8 {
+            if found.is_some() { return None; }
+            let in_use = words.iter().any(|w| {
+                (cy(w)-cy(anchor)).abs()<0.05 && w.text.contains("使用中")
+            });
+            found=Some(LeagueItemFocus{row:*row,in_use});
+        }
+    }
+    found
+}
+
 /// 对一帧算出全部探针（引擎 `observe()` 每帧调用）。
 ///
 /// 判定阈值（内容角 0.10、草地绿 0.30、暗场兜底 0.60、亮色页 0.60、
@@ -816,6 +917,8 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         weekly_difficulty_focus: detect_weekly_difficulty_focus(&v, words),
         weekly_difficulty_layout: weekly_difficulty_header(words, "赛事等级") && weekly_difficulty_grid(&v),
         league_difficulty: detect_league_difficulty(&v, words),
+        league_points_focus: league_points_focus(&v, words),
+        league_item_focus: league_item_focus(&v, words),
         stud_empty_skill_slot: stud_has_empty_skill_slot_pixels(frame),
         stud_training_uncompleted_selected: stud_is_uncompleted_training_selected(frame, words),
     }
@@ -2282,6 +2385,46 @@ mod tests {
                 frame.bgra[i + 2] = r;
             }
         }
+    }
+
+    #[test]
+    fn league_points_highlight_is_relative_to_the_two_cards() {
+        use LeaguePointsFocus::*;
+        let w = |text: &str, x: f32, y: f32| Word {
+            text: text.to_string(), x, y, w: 0.12, h: 0.04, score: 0.9
+        };
+        let words = [w("我的联赛积分",0.09,0.11),w("租借球员",0.09,0.42),
+            w("我的联赛物品",0.40,0.42)];
+        for (width,height) in [(1280,720),(640,360)] {
+            let mut f=solid_frame(width,height,0,0,0);
+            paint_rect(&mut f,0.07,0.35,0.27,0.88,250,250,250);
+            paint_rect(&mut f,0.38,0.67,0.27,0.88,48,48,48);
+            assert_eq!(league_points_focus(&BgraView::from_frame(&f).unwrap(),&words),Some(Loan));
+            paint_rect(&mut f,0.07,0.35,0.27,0.88,48,48,48);
+            paint_rect(&mut f,0.38,0.67,0.27,0.88,250,250,250);
+            assert_eq!(league_points_focus(&BgraView::from_frame(&f).unwrap(),&words),Some(Items));
+            assert_eq!(league_points_focus(&BgraView::from_frame(&f).unwrap(),&words[1..]),None);
+            paint_rect(&mut f,0.07,0.35,0.27,0.88,245,245,245);
+            assert_eq!(league_points_focus(&BgraView::from_frame(&f).unwrap(),&words),None);
+        }
+    }
+
+    #[test]
+    fn league_item_focus_distinguishes_label_from_highlight_and_checks_in_use() {
+        let mut f=solid_frame(1280,720,0,0,0);
+        let w=|text:&str,x:f32,y:f32|Word{text:text.into(),x,y,w:0.11,h:0.031,score:0.9};
+        let mut words=vec![w("我的联赛物品",0.14,0.09),w("状态:普通+",0.22,0.26),
+            w("经验值:3x",0.22,0.52),w("经验值:4x",0.22,0.68)];
+        paint_rect(&mut f,0.12,0.87,0.49,0.62,254,254,254);
+        assert_eq!(league_item_focus(&BgraView::from_frame(&f).unwrap(),&words),
+            Some(LeagueItemFocus { row:5,in_use:false }));
+        paint_rect(&mut f,0.12,0.87,0.49,0.62,48,48,48);
+        paint_rect(&mut f,0.12,0.87,0.65,0.78,254,254,254);
+        words.push(w("使用中",0.76,0.69));
+        assert_eq!(league_item_focus(&BgraView::from_frame(&f).unwrap(),&words),
+            Some(LeagueItemFocus { row:6,in_use:true }));
+        paint_rect(&mut f,0.12,0.87,0.49,0.62,254,254,254);
+        assert_eq!(league_item_focus(&BgraView::from_frame(&f).unwrap(),&words),None);
     }
 
     #[test]

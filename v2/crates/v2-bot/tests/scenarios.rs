@@ -1802,3 +1802,27 @@ fn my_league_does_not_confirm_unexpected_player_payment_dialog() {
     ]);
     assert!(MyLeagueScenario::new().step(&payment, &AppConfig::default()).is_back());
 }
+
+
+#[test]
+fn real_league_points_first_card_highlight_keeps_purchase_out_of_probe() {
+    use v2_bot::probes::{compute_screen_probes, LeaguePointsFocus};
+    use v2_core::config::OcrModelTier;
+    use v2_vision::{load_image_bgra, Ep, Frame, Vision, VisionOptions};
+    ensure_ort_dylib();
+    let root=repo_root();
+    let (bgra,w,h)=load_image_bgra(&root.join("tests/EfootballBot.Tests/TestData/purchase_flow_5.png")).unwrap();
+    let frame=Frame { bgra,w,h,stride:w*4,dbg:String::new() };
+    for tier in [OcrModelTier::Tiny,OcrModelTier::Small] {
+        let mut v = Vision::from_models_dir(root.join("src/EfootballBot/models"),Ep::Cpu, VisionOptions { tier,..Default::default() }).unwrap();
+        let words=v.recognize(&frame.as_bgra()).unwrap();
+        let focus=compute_screen_probes(&frame,&words).league_points_focus;
+        assert_eq!(focus,Some(LeaguePointsFocus::Loan),"{tier:?}: {:?}", words.iter().map(|w|&w.text).collect::<Vec<_>>());
+        let (bgra,w,h)=load_image_bgra(&root.join("tests/EfootballBot.Tests/TestData/purchase_flow_6.png")).unwrap();
+        let list=Frame { bgra,w,h,stride:w*4,dbg:String::new() };
+        let words=v.recognize(&list.as_bgra()).unwrap();
+        let focus=compute_screen_probes(&list,&words).league_item_focus;
+        assert_eq!(focus,Some(v2_bot::probes::LeagueItemFocus { row:1,in_use:false }),
+            "{tier:?}: {:?}", words.iter().map(|w|&w.text).collect::<Vec<_>>());
+    }
+}

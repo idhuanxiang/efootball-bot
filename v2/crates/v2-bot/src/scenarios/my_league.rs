@@ -299,6 +299,75 @@ enum PurchasePhase {
     Returning,
 }
 
+/// Locate both cards on one frame. No blind re-anchoring, and at most
+/// one confirmed entry request per visit.
+#[derive(Default)]
+struct PointsEntry {
+    moved: bool,
+    submitted: bool,
+    polls: u8,
+}
+
+impl PointsEntry {
+    fn step(&mut self, obs: &Observation) -> Option<BotAction> {
+        use crate::probes::LeaguePointsFocus;
+        if obs.evidence_stale || obs.mostly_black {
+            return Some(BotAction::Wait(220));
+        }
+        let focus = if obs.probes.has_pixels && !obs.probes.dialog_panel_on_black
+            && !obs.probes.unlabelled_popup_button
+        { obs.probes.league_points_focus } else { None };
+        if !self.submitted {
+            match focus {
+                Some(LeaguePointsFocus::Items) => {
+                    self.submitted = true;
+                    self.polls = 0;
+                    return Some(BotAction::Confirm);
+                }
+                Some(LeaguePointsFocus::Loan) if !self.moved => {
+                    self.moved = true;
+                    self.polls = 0;
+                    return Some(BotAction::DpadRight);
+                }
+                _ => {}
+            }
+        }
+        self.polls = self.polls.saturating_add(1);
+        let limit = if self.submitted { 4 } else { 3 };
+        (self.polls <= limit).then_some(BotAction::Wait(250))
+    }
+}
+
+#[derive(Default)]
+struct ItemAim { last_moved_from: Option<i32>, polls: u8 }
+
+#[derive(Debug, Eq, PartialEq)]
+enum ItemStep { Up, Down, Confirm, Wait, Skip }
+
+impl ItemAim {
+    fn step(&mut self, obs: &Observation, want: i32) -> ItemStep {
+        if obs.evidence_stale || obs.mostly_black { return ItemStep::Wait; }
+        if obs.probes.has_pixels && !obs.probes.dialog_panel_on_black
+            && !obs.probes.unlabelled_popup_button
+        {
+            if let Some(pick) = obs.probes.league_item_focus {
+                if pick.row == want {
+                    return if pick.in_use { ItemStep::Skip } else { ItemStep::Confirm };
+                }
+                if self.last_moved_from.is_none_or(|from| {
+                    pick.row != from && pick.row.abs_diff(want) < from.abs_diff(want)
+                }) {
+                    self.last_moved_from = Some(pick.row);
+                    self.polls = 0;
+                    return if pick.row < want { ItemStep::Down } else { ItemStep::Up };
+                }
+            }
+        }
+        self.polls = self.polls.saturating_add(1);
+        if self.polls <= 4 { ItemStep::Wait } else { ItemStep::Skip }
+    }
+}
+
 /// 我的联赛场景。
 pub struct MyLeagueScenario {
     /// 场景 id（`"intl"`；`swap_test()` 造的是 `"intlswaptest"`，G36）。
@@ -306,9 +375,10 @@ pub struct MyLeagueScenario {
     seq: Seq,
     phase: PurchasePhase,
     nav_attempts: i32,
+    points_entry: PointsEntry,
     attempted_items: HashSet<MlItemTarget>,
-    /// 物品页当前光标所在行（1 起；0 = 未知需锚定）。
-    item_row: i32,
+    /// Per-item one-shot plan; final A still requires current row evidence.
+    item_aim: ItemAim,
     /// 本轮尝试定位的目标；仅返回列表不能证明购买成功。
     pending_target: Option<MlItemTarget>,
     purchase_satisfied: bool,
@@ -400,8 +470,9 @@ impl MyLeagueScenario {
             seq: Seq::new(),
             phase: PurchasePhase::Idle,
             nav_attempts: 0,
+            points_entry: PointsEntry::default(),
             attempted_items: HashSet::new(),
-            item_row: 0,
+            item_aim: ItemAim::default(),
             pending_target: None,
             purchase_satisfied: false,
             insufficient_points: false,
@@ -549,7 +620,7 @@ impl MyLeagueScenario {
         self.go_match_attempts = 0;
         self.next_match_is_key = false;
         self.pending_target = None;
-        self.item_row = 0;
+        self.item_aim = ItemAim::default();
         self.panel_switch_attempts = 0;
         self.skip_blocked_this_match = false;
         self.in_match_since = None;
@@ -791,7 +862,8 @@ impl MyLeagueScenario {
                 if screen == MenuScreen::PointsPage {
                     self.phase = PurchasePhase::GoingItems;
                     self.nav_attempts = 0;
-                    return Some(BotAction::Wait(300));
+                    self.points_entry = PointsEntry::default();
+                    return self.points_entry.step(obs).or(Some(BotAction::Wait(300)));
                 }
                 if screen != MenuScreen::LeaguePage {
                     self.nav_attempts += 1;
@@ -821,7 +893,7 @@ impl MyLeagueScenario {
                 if screen == MenuScreen::ItemList {
                     self.phase = PurchasePhase::Buying;
                     self.nav_attempts = 0;
-                    self.item_row = 0;
+                    self.item_aim = ItemAim::default();
                     return Some(BotAction::Wait(300));
                 }
                 if screen != MenuScreen::PointsPage {
@@ -833,23 +905,12 @@ impl MyLeagueScenario {
                     }
                     return None;
                 }
-                if self.nav_attempts >= 3 {
-                    self.phase = PurchasePhase::Returning;
-                    self.purchase_satisfied = true;
-                    self.nav_attempts = 0;
-                    return Some(BotAction::Back);
-                }
-                // 积分页：锚定顶部后右移选「我的联赛物品」再 A。
-                // 第 1 次右×1，第 2 次右×2（C# 原样）。
-                self.nav_attempts += 1;
-                self.seq.push_n(BotAction::DpadUp, 16);
-                if self.nav_attempts == 1 {
-                    self.seq.push(BotAction::DpadRight);
-                } else if self.nav_attempts == 2 {
-                    self.seq.push_n(BotAction::DpadRight, 2);
-                }
-                self.seq.push(BotAction::Confirm);
-                self.seq.next()
+                if let Some(action) = self.points_entry.step(obs) { return Some(action); }
+                self.logs.push("[我的联赛] 未确认物品入口或进页结果，跳过本场道具购买".into());
+                self.phase = PurchasePhase::Returning;
+                self.purchase_satisfied = true;
+                self.nav_attempts = 0;
+                Some(BotAction::Back)
             }
             PurchasePhase::Buying => {
                 // 「积分不足」弹窗：本场关弹窗回主页后跳过核验直接开赛，
@@ -900,25 +961,26 @@ impl MyLeagueScenario {
                 });
                 if in_use_same_line {
                     self.attempted_items.insert(target);
+                    self.item_aim = ItemAim::default();
                     return Some(BotAction::Wait(300));
                 }
                 let want_row = expected_item_row(&target);
-                if self.item_row == 0 {
-                    // 锚定列表顶部作为扫描起点。
-                    self.seq.push_n(BotAction::DpadUp, 16);
-                    self.item_row = 1;
-                    return self.seq.next();
+                match self.item_aim.step(obs, want_row) {
+                    ItemStep::Up => Some(BotAction::DpadUp),
+                    ItemStep::Down => Some(BotAction::DpadDown),
+                    ItemStep::Confirm => {
+                        self.pending_target = Some(target);
+                        self.item_aim = ItemAim::default();
+                        Some(BotAction::Confirm)
+                    }
+                    ItemStep::Wait => Some(BotAction::Wait(250)),
+                    ItemStep::Skip => {
+                        self.logs.push("[我的联赛] 道具已在用或未核验焦点，跳过本项，未按 A".into());
+                        self.attempted_items.insert(target);
+                        self.item_aim = ItemAim::default();
+                        Some(BotAction::Wait(250))
+                    }
                 }
-                let delta = want_row - self.item_row;
-                if delta > 0 {
-                    self.seq.push_n(BotAction::DpadDown, delta as usize);
-                } else if delta < 0 {
-                    self.seq.push_n(BotAction::DpadUp, (-delta) as usize);
-                }
-                self.seq.push(BotAction::Confirm);
-                self.item_row = want_row;
-                self.pending_target = Some(target);
-                self.seq.next()
             }
             PurchasePhase::Returning => {
                 if screen == MenuScreen::LeaguePage && obs.contains_joined("前往比赛") {
@@ -1473,6 +1535,10 @@ impl Scenario for MyLeagueScenario {
     // 确认一路静默按 A，本场景的启动引导（B 退回）就永远轮不到。
     fn wants_fresh_ocr(&self) -> bool {
         self.seq.wants_main_menu_ocr() || self.difficulty_launch_waits.is_some()
+            || (self.phase == PurchasePhase::GoingItems && self.points_entry.moved
+                && !self.points_entry.submitted && self.points_entry.polls == 0)
+            || (self.phase == PurchasePhase::Buying && self.item_aim.last_moved_from.is_some()
+                && self.item_aim.polls == 0)
     }
 
     fn suppress_popup_brain(&self, obs: &Observation) -> bool {
@@ -1508,7 +1574,17 @@ impl Scenario for MyLeagueScenario {
             }
             return action;
         }
-        // 周活动的主菜单样式是假阳性，重读前后都使用同一份界面纠正规则。
+        // Route only previously uncertain ordinary navigation through the
+        // optional vote. Normal OCR, training and purchase paths are unchanged.
+        let allow_page_refinement = self.mode_id == "intl"
+            && self.phase == PurchasePhase::Idle
+            && !self.swap_active && !self.swap_test_only && !self.pm.is_active()
+            && self.difficulty_launch_waits.is_none()
+            && !self.entered_from_hub
+            && (self.seq.wants_main_menu_ocr() || self.last_screen == MenuScreen::MainMenu
+                || self.last_screen == MenuScreen::MatchHub)
+            && !cfg.my_league.buy_exp_boost && !cfg.my_league.buy_coach_boost
+            && !cfg.my_league.buy_condition_boost;
         let classify = |obs: &Observation| {
             let screen = classify_menu(obs);
             if screen == MenuScreen::MainMenu && is_weekly_residual(obs) {
@@ -1533,6 +1609,14 @@ impl Scenario for MyLeagueScenario {
             }
         }
         let weekly_here = is_weekly_residual(obs);
+        if allow_page_refinement && !weekly_here {
+            let preferred = crate::page_lite::refine_my_league_navigation(obs, screen);
+            if preferred != screen && !has_ai_ladder_evidence(obs)
+                && classify_ai_ladder(obs) == AlScreen::None
+            {
+                screen = preferred;
+            }
+        }
         if screen == MenuScreen::Unknown && weekly_here && classify_menu(obs) == MenuScreen::MainMenu {
             self.logs.push(
                 "[我的联赛] 界面纠正：周活动页被误判成主菜单 → 按未知页 B 退回".to_string(),
@@ -2061,4 +2145,71 @@ mod league_difficulty_route_tests {
         assert_eq!(scenario.handle_difficulty(&obs, &config), BotAction::Confirm);
         assert!(scenario.seq.is_empty());
     }
+}
+
+
+#[cfg(test)]
+mod points_entry_tests {
+    use super::*;
+    use crate::probes::LeaguePointsFocus::*;
+    fn frame(focus: Option<crate::probes::LeaguePointsFocus>) -> Observation {
+        let mut obs = Observation::default();
+        obs.probes.has_pixels = true;
+        obs.probes.league_points_focus = focus;
+        obs
+    }
+
+    #[test]
+    fn points_entry_moves_right_once_and_never_confirms_rental() {
+        let mut entry=PointsEntry::default();
+        assert_eq!(entry.step(&frame(Some(Loan))),Some(BotAction::DpadRight));
+        assert_eq!(entry.step(&frame(Some(Loan))),Some(BotAction::Wait(250)));
+        assert_eq!(entry.step(&frame(Some(Items))),Some(BotAction::Confirm));
+        assert_eq!(entry.step(&frame(Some(Items))),Some(BotAction::Wait(250)));
+        for _ in 0..4 { assert_ne!(entry.step(&frame(Some(Items))),Some(BotAction::Confirm)); }
+        assert_eq!(entry.step(&frame(Some(Items))),None);
+    }
+
+    #[test]
+    fn points_entry_already_selected_or_uncertain() {
+        let mut ready=PointsEntry::default();
+        assert_eq!(ready.step(&frame(Some(Items))),Some(BotAction::Confirm));
+        let mut fallback=PointsEntry::default();
+        for _ in 0..3 { assert_eq!(fallback.step(&frame(None)),Some(BotAction::Wait(250))); }
+        assert_eq!(fallback.step(&frame(None)),None);
+        let mut stale=PointsEntry::default();
+        let mut old=frame(Some(Items)); old.evidence_stale=true;
+        assert_eq!(stale.step(&old),Some(BotAction::Wait(220)));
+    }
+
+    #[test]
+    fn item_aim_moves_once_and_proves_the_actual_row_before_a() {
+        use crate::probes::LeagueItemFocus;
+        let row = |number, in_use| {
+            let mut frame = Observation::default();
+            frame.probes.has_pixels = true;
+            frame.probes.league_item_focus = Some(LeagueItemFocus { row: number, in_use });
+            frame
+        };
+        let mut aim=ItemAim::default();
+        assert_eq!(aim.step(&row(1,false),6), ItemStep::Down);
+        assert_eq!(aim.step(&row(1,false),6), ItemStep::Wait);
+        assert_eq!(aim.step(&row(5,false),6), ItemStep::Down);
+        assert_eq!(aim.step(&row(5,false),6), ItemStep::Wait);
+        assert_eq!(aim.step(&row(6,false),6), ItemStep::Confirm);
+        assert_eq!(ItemAim::default().step(&row(5,false),6), ItemStep::Down);
+        for want in [4,5,6] {
+            assert_eq!(ItemAim::default().step(&row(want,false),want), ItemStep::Confirm);
+        }
+        let mut aiming_up = ItemAim::default();
+        assert_eq!(aiming_up.step(&row(6,false),4), ItemStep::Up);
+        assert_eq!(aiming_up.step(&row(5,false),4), ItemStep::Up);
+        assert_eq!(aiming_up.step(&row(5,false),4), ItemStep::Wait);
+        assert_eq!(aiming_up.step(&row(4,false),4), ItemStep::Confirm);
+        assert_eq!(ItemAim::default().step(&row(6,true),6), ItemStep::Skip);
+        let mut uncertain=ItemAim::default();
+        for _ in 0..4 { assert_eq!(uncertain.step(&Observation::default(),6),ItemStep::Wait); }
+        assert_eq!(uncertain.step(&Observation::default(),6),ItemStep::Skip);
+    }
+
 }
