@@ -14,7 +14,7 @@ permissions:
 
 env:
   RELEASE_TAG: 'v2.2.9'
-  RELEASE_SHA: '267019eb8f95e3e6a97cea2ee56f6c7ef04e99ca'
+  RELEASE_SHA: '5093423c34d85b2b6609977810cc4c597675cfa1'
 
 jobs:
   build:
