@@ -296,8 +296,15 @@ fn has_random_chip(obs: &Observation) -> bool {
 /// 球队确认弹窗「要使用<队名>吗？」（C# `IsTeamConfirmPopup`）。
 #[must_use]
 pub fn is_team_confirm_popup(obs: &Observation) -> bool {
-    obs.contains_joined("更改选择的球队")
-        || (obs.contains_joined("要使用") && obs.contains_joined("取消"))
+    if obs.contains_joined("选择要使用的物品") {
+        return false;
+    }
+    obs.contains_joined("更改选择的球队") || obs.words.iter().chain(&obs.merged_words()).any(|w| {
+        let title = norm(&w.text);
+        (0.18..=0.55).contains(&cy(w)) && (0.25..=0.75).contains(&cx(w))
+            && title.starts_with("要使用")
+            && title.trim_end_matches(['?', '？']).ends_with(['吗', '嗎'])
+    })
 }
 
 /// 「选择地区」页（C# `IsRegionSelectPage`）。
@@ -564,6 +571,41 @@ pub fn is_intro_detail_panel(obs: &Observation) -> bool {
         && obs.words.iter().any(|w| cy(w) < 0.16 && word_contains(w, "关闭"))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WeeklyPopupId {
+    screen: WkScreen,
+    setup_notice: bool,
+}
+
+impl WeeklyPopupId {
+    fn classify(screen: WkScreen, obs: &Observation) -> Self {
+        Self { screen, setup_notice: screen == WkScreen::EntryPopup && obs.contains_joined("专用比赛计划") }
+    }
+
+    fn is_known(self) -> bool {
+        matches!(self.screen, WkScreen::EntryPopup | WkScreen::PlayerCardRestrictPopup
+            | WkScreen::ChallengeUnlockPopup | WkScreen::MatchPlanInvalidPopup | WkScreen::TeamConfirm)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PopupRetryStage {
+    FirstA,
+    SecondA,
+    AfterMove { corrected: bool },
+    ThirdA,
+    Returned,
+}
+
+#[derive(Clone, Copy)]
+struct WeeklyPopupSubmission {
+    id: WeeklyPopupId,
+    title: Option<u64>,
+    requires_multiple: bool,
+    since: Instant,
+    stage: PopupRetryStage,
+}
+
 struct PopupFocusWait {
     since: Instant,
     requires_multiple: bool,
@@ -641,6 +683,10 @@ pub struct WeeklyScenario {
     intro_pending: Option<(Instant, bool)>,
     intro_back_pending: Option<Instant>,
     popup_focus_wait: Option<PopupFocusWait>,
+    popup_submitted: Option<WeeklyPopupSubmission>,
+    slot_press_queued: bool,
+    slot_submitted: Option<Instant>,
+    hub_submitted: Option<Instant>,
     entry_retry_slot: Option<i32>,
     entry_list_returns: u8,
     entry_log_state: Option<EntryLogState>,
@@ -726,6 +772,10 @@ impl WeeklyScenario {
             intro_pending: None,
             intro_back_pending: None,
             popup_focus_wait: None,
+            popup_submitted: None,
+            slot_press_queued: false,
+            slot_submitted: None,
+            hub_submitted: None,
             entry_retry_slot: None,
             entry_list_returns: 0,
             entry_log_state: None,
@@ -979,27 +1029,17 @@ impl WeeklyScenario {
             self.seq
                 .push_n(BotAction::DpadRight, self.slot_index as usize);
         }
-        self.seq.push(BotAction::Confirm.with_wait(2800));
+        self.seq.push(BotAction::Confirm);
+        self.slot_press_queued = true;
         self.set_phase(WkPhase::IntroPopups);
         self.seq.next().unwrap_or(BotAction::Nothing)
     }
 
-    // Match the shared focus rules instead of queuing Up+A from any OCR
-    // occurrence of “取消”. Once a multi-button dialog is suspected, losing
-    // one OCR label cannot turn it back into a single-button dialog.
-    fn handle_popup(&mut self, obs: &Observation) -> BotAction {
+    fn ordinary_popup_choice(obs: &Observation, require_pair: bool) -> (BotAction, bool) {
         use crate::popup_brain::{PopupBrain, VERIFIED_POPUP_RECHECK_MS};
-        if self.popup_focus_wait.as_ref().is_some_and(|state| state.since.elapsed() >= Duration::from_secs(8)) {
-            self.popup_focus_wait = None;
-            self.stop_requested = true;
-            let note = "每周活动：弹窗焦点未确认，已停止，未继续按键";
-            self.stop_reason = Some(note.into());
-            self.logs.push(note.into());
-            return BotAction::Nothing;
-        }
         let wait = BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
         if obs.evidence_stale || obs.mostly_black {
-            return BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
+            return (wait, require_pair);
         }
         let inferred;
         let buttons = if obs.popup_buttons.is_empty() {
@@ -1008,15 +1048,14 @@ impl WeeklyScenario {
         } else {
             obs.popup_buttons.as_slice()
         };
-        let requires_multiple = obs.probes.unlabelled_popup_button
-            || buttons.len() > 1 || buttons.iter().any(|b| !b.is_confirm);
+        let requires_multiple = require_pair || is_team_confirm_popup(obs)
+            || obs.probes.unlabelled_popup_button || buttons.len() > 1
+            || buttons.iter().any(|b| !b.is_confirm);
         let action = if obs.probes.unlabelled_popup_button {
             wait
         } else {
             match buttons {
-                [only] if only.is_confirm
-                    && !self.popup_focus_wait.as_ref().is_some_and(|state| state.requires_multiple)
-                    => BotAction::Confirm,
+                [only] if only.is_confirm && !requires_multiple => BotAction::Confirm,
                 [a, b] if a.is_confirm != b.is_confirm => {
                     let (confirm, cancel) = if a.is_confirm { (a, b) } else { (b, a) };
                     PopupBrain::decide_verified_pair(obs, &confirm.label, &cancel.label, 0)
@@ -1028,14 +1067,57 @@ impl WeeklyScenario {
                 _ => wait,
             }
         };
+        (action, requires_multiple)
+    }
+
+    fn popup_title_fingerprint(obs: &Observation) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        // Only use stable central title text above the buttons. Changing
+        // highlight or a missing button word cannot identify a new popup.
+        let mut words: Vec<_> = obs.words.iter()
+            .filter(|w| (0.22..=0.49).contains(&cy(w)) && (0.32..=0.68).contains(&cx(w)))
+            .map(|w| crate::ocr_norm::normalize_text(&w.text))
+            .filter(|word| word.chars().count() >= 4)
+            .collect();
+        words.sort_unstable();
+        words.dedup();
+        if words.is_empty() { return None; }
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        words.hash(&mut hasher);
+        Some(hasher.finish())
+    }
+
+    fn popup_direction(action: &BotAction) -> bool {
+        matches!(action.inner(), BotAction::DpadUp | BotAction::DpadDown | BotAction::DpadLeft | BotAction::DpadRight)
+    }
+
+    fn handle_popup(&mut self, obs: &Observation) -> BotAction {
+        use crate::popup_brain::VERIFIED_POPUP_RECHECK_MS;
+        if self.popup_focus_wait.as_ref().is_some_and(|state| state.since.elapsed() >= Duration::from_secs(8)) {
+            self.popup_focus_wait = None;
+            self.stop_requested = true;
+            let note = "每周活动：弹窗焦点未确认，已停止，未继续按键";
+            self.stop_reason = Some(note.into());
+            self.logs.push(note.into());
+            return BotAction::Nothing;
+        }
+        let (action, requires_multiple) = Self::ordinary_popup_choice(obs,
+            self.popup_focus_wait.as_ref().is_some_and(|state| state.requires_multiple));
         if action.is_confirm() {
             self.popup_focus_wait = None;
-        } else {
+            self.popup_submitted = Some(WeeklyPopupSubmission {
+                id: WeeklyPopupId::classify(classify_weekly(obs), obs),
+                title: Self::popup_title_fingerprint(obs),
+                requires_multiple,
+                since: Instant::now(),
+                stage: PopupRetryStage::FirstA,
+            });
+        } else if !obs.evidence_stale && !obs.mostly_black {
             let state = self.popup_focus_wait.get_or_insert_with(|| PopupFocusWait {
                 since: Instant::now(), requires_multiple: false, moves: 0, last_move: None,
             });
             state.requires_multiple |= requires_multiple;
-            if matches!(action.inner(), BotAction::DpadUp | BotAction::DpadDown | BotAction::DpadLeft | BotAction::DpadRight) {
+            if Self::popup_direction(&action) {
                 if state.moves >= 2 || state.last_move.is_some_and(|at| at.elapsed() < Duration::from_millis(700)) {
                     return BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
                 }
@@ -1044,6 +1126,98 @@ impl WeeklyScenario {
             }
         }
         action
+    }
+
+    fn verify_slot_entry(&mut self, wk: WkScreen, obs: &Observation) -> Option<BotAction> {
+        let started = self.slot_submitted?;
+        let fresh = !obs.evidence_stale && !obs.mostly_black;
+        if fresh && (wk == WkScreen::EventIntro || is_intro_destination(wk)) {
+            self.slot_submitted = None;
+            return None;
+        }
+        if fresh && wk == WkScreen::EventsList && started.elapsed() >= Duration::from_millis(2800) {
+            // The existing same-slot return counter owns recovery.
+            self.slot_submitted = None;
+            return None;
+        }
+        if started.elapsed() >= Duration::from_secs(8) {
+            self.slot_submitted = None;
+            self.stop_requested = true;
+            self.stop_reason = Some("每周活动：进卡后没有确认到下一页，未重按 A/B".into());
+            return Some(BotAction::Nothing);
+        }
+        Some(BotAction::Wait(crate::popup_brain::VERIFIED_POPUP_RECHECK_MS))
+    }
+
+    fn popup_destination(previous: WeeklyPopupId, wk: WkScreen, ml: MenuScreen, obs: &Observation) -> bool {
+        let now = WeeklyPopupId::classify(wk, obs);
+        let consistent_change = now.is_known()
+            && if wk == WkScreen::EntryPopup {
+                // This catch-all classification also occurs when a modal loses its title.
+                now.setup_notice && !previous.setup_notice
+            } else {
+                now.screen != previous.screen
+            };
+        let main_page = matches!(wk, WkScreen::EventsList | WkScreen::EventIntro | WkScreen::ChallengeList
+            | WkScreen::EventHome | WkScreen::EventSettings | WkScreen::EventDifficulty
+            | WkScreen::RegionSelect | WkScreen::TeamSelect | WkScreen::TeamEffortHome
+            | WkScreen::SquadLineupEdit | WkScreen::AutoConfigOptions)
+            || matches!(ml, MenuScreen::MainMenu | MenuScreen::MatchHub | MenuScreen::MatchStartPage
+                | MenuScreen::InMatch | MenuScreen::FullTime);
+        let still_overlay = obs.probes.unlabelled_popup_button || obs.probes.dialog_panel_on_black
+            || obs.popup_buttons.iter().any(|b| b.is_confirm
+                && (0.32..=0.68).contains(&b.center_x) && (0.32..=0.80).contains(&b.center_y));
+        consistent_change || (main_page && (!still_overlay || is_event_difficulty_confirm_popup(obs)))
+    }
+
+    fn verify_popup_submission(
+        &mut self, wk: WkScreen, ml: MenuScreen, obs: &Observation,
+    ) -> Option<BotAction> {
+        use crate::popup_brain::VERIFIED_POPUP_RECHECK_MS;
+        let previous = self.popup_submitted?;
+        let fresh = !obs.evidence_stale && !obs.mostly_black;
+        if fresh && Self::popup_destination(previous.id, wk, ml, obs) {
+            self.popup_submitted = None;
+            return None;
+        }
+        let age = previous.since.elapsed();
+        if age >= Duration::from_secs(8) {
+            self.popup_submitted = None;
+            self.stop_requested = true;
+            self.stop_reason = Some("每周活动：弹窗未核验到下一页，已停止继续按键".into());
+            return Some(BotAction::Nothing);
+        }
+        let wait = BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
+        let settle = if matches!(previous.stage, PopupRetryStage::AfterMove { .. }) { 250 } else { 1300 };
+        if !fresh || age < Duration::from_millis(settle) || !previous.id.is_known()
+            || previous.title.is_none() || previous.title != Self::popup_title_fingerprint(obs)
+            || previous.id != WeeklyPopupId::classify(wk, obs)
+        {
+            return Some(wait);
+        }
+        let (choice, _) = Self::ordinary_popup_choice(obs, previous.requires_multiple);
+        let confirm = choice.is_confirm();
+        let direction = Self::popup_direction(&choice);
+        let (stage, action) = match previous.stage {
+            PopupRetryStage::FirstA if confirm => (PopupRetryStage::SecondA, choice),
+            PopupRetryStage::FirstA | PopupRetryStage::SecondA if direction => {
+                (PopupRetryStage::AfterMove { corrected: false }, choice)
+            }
+            PopupRetryStage::SecondA if confirm => {
+                // A harmless directional probe on this verified popup, never
+                // queue A on the old focus. Correct only once if it moves.
+                (PopupRetryStage::AfterMove { corrected: false }, BotAction::DpadUp)
+            }
+            PopupRetryStage::AfterMove { .. } if confirm => (PopupRetryStage::ThirdA, choice),
+            PopupRetryStage::AfterMove { corrected: false } if direction => {
+                (PopupRetryStage::AfterMove { corrected: true }, choice)
+            }
+            PopupRetryStage::ThirdA if confirm || direction => (PopupRetryStage::Returned, BotAction::Back),
+            _ => return Some(wait),
+        };
+        self.popup_submitted = Some(WeeklyPopupSubmission { stage, since: Instant::now(), ..previous });
+        self.logs.push(format!("[周活动] 同一弹窗未推进，执行有限恢复动作：{action:?}"));
+        Some(action)
     }
 
     fn note_entry_state(&mut self, state: EntryLogState, message: &str) {
@@ -1354,11 +1528,7 @@ impl WeeklyScenario {
             // 赛事等级整页在阶段分派前接管。
             WkScreen::EventDifficulty => None,
             WkScreen::MatchHistory | WkScreen::AdvicePanel => Some(BotAction::Back),
-            WkScreen::TeamConfirm => {
-                self.seq.push(BotAction::DpadUp);
-                self.seq.push(BotAction::Confirm);
-                Some(self.seq.next().unwrap_or(BotAction::Nothing))
-            }
+            WkScreen::TeamConfirm => Some(self.handle_popup(obs)),
             WkScreen::RegionSelect | WkScreen::TeamSelect => {
                 self.set_phase(WkPhase::IntroPopups);
                 Some(BotAction::Wait(400))
@@ -1404,7 +1574,8 @@ impl WeeklyScenario {
                             self.reset_hub_position();
                             self.hub_step = 1;
                             self.logs.push("[周活动] 比赛页：焦点在「活动」磁贴，按 A 后核验页面".into());
-                            return Some(BotAction::Confirm.with_wait(2800));
+                            self.hub_submitted = Some(Instant::now());
+                            return Some(BotAction::Confirm);
                         }
                         if plan.delta != 0 && self.hub_moves < 4 {
                             self.hub_moves += 1;
@@ -1421,7 +1592,7 @@ impl WeeklyScenario {
                 };
                 self.seq.push_n(BotAction::DpadLeft, 6);
                 self.seq.push_n(BotAction::DpadRight, slot);
-                self.seq.push(BotAction::Confirm.with_wait(2800));
+                self.seq.push(BotAction::Confirm);
                 self.hub_step = slot as i32 + 1;
                 self.hub_entry_rounds = 0;
                 self.logs.push(format!("[周活动] 比赛页：归左后试第 {} 格，按 A 后核验页面", slot + 1));
@@ -1499,12 +1670,7 @@ impl WeeklyScenario {
                 self.pick_next_attempts = 0;
                 Some(BotAction::Back)
             }
-            WkScreen::TeamConfirm => {
-                // 默认焦点在「取消」：先上×1 再 A。
-                self.seq.push(BotAction::DpadUp);
-                self.seq.push(BotAction::Confirm);
-                Some(self.seq.next().unwrap_or(BotAction::Nothing))
-            }
+            WkScreen::TeamConfirm => Some(self.handle_popup(obs)),
             WkScreen::None if is_intro_detail_panel(obs) => Some(self.close_intro_details()),
             _ => None,
         };
@@ -1872,6 +2038,20 @@ impl WeeklyScenario {
         BotAction::Nothing
     }
 
+    fn challenge_destination(wk: WkScreen, ml: MenuScreen, obs: &Observation) -> bool {
+        if wk == WkScreen::EventsList || ml == MenuScreen::MainMenu
+            || (wk == WkScreen::EntryPopup && has_match_tab_row(obs))
+        {
+            return false;
+        }
+        is_challenge_card_home(obs) || matches!(wk,
+            WkScreen::EventHome | WkScreen::EventSettings | WkScreen::EventDifficulty
+            | WkScreen::RegionSelect | WkScreen::TeamSelect | WkScreen::TeamConfirm
+            | WkScreen::TeamEffortHome | WkScreen::EntryPopup
+            | WkScreen::PlayerCardRestrictPopup | WkScreen::ChallengeUnlockPopup)
+            || (wk == WkScreen::None && ml == MenuScreen::DifficultyPage)
+    }
+
     // Hold the action until a fresh page establishes the result. A generic
     // HasConfirm/LeaguePage classification is not evidence of a wrong page.
     fn verify_challenge_probe(
@@ -1893,12 +2073,7 @@ impl WeeklyScenario {
         }
         // Prioritize positive evidence of the actual destination. In particular
         // a card home can look like the list to the generic classifier.
-        if is_challenge_card_home(obs) || matches!(wk,
-            WkScreen::EventHome | WkScreen::EventSettings | WkScreen::EventDifficulty
-            | WkScreen::RegionSelect | WkScreen::TeamSelect | WkScreen::TeamConfirm
-            | WkScreen::TeamEffortHome | WkScreen::EntryPopup
-            | WkScreen::PlayerCardRestrictPopup | WkScreen::ChallengeUnlockPopup)
-            || (wk == WkScreen::None && ml == MenuScreen::DifficultyPage)
+        if Self::challenge_destination(wk, ml, obs)
         {
             self.challenge_probe = ChallengeProbe::Consumed;
             self.challenge_attempts = 0;
@@ -1921,7 +2096,7 @@ impl WeeklyScenario {
             self.logs.push(format!("[周活动] 挑战卡：试按 A 后确认进入错误页面（{wk:?}/{ml:?}），按 B 返回"));
             return Some(BotAction::Back.with_wait(1200));
         }
-        if polls >= 5 {
+        if polls >= 8 {
             return Some(self.stop_challenge_probe("挑战卡试按 A 后未确认进入，已停止周活动，未按 B 退回"));
         }
         self.challenge_probe = ChallengeProbe::Awaiting { polls: polls + 1, wrong };
@@ -2007,7 +2182,7 @@ impl WeeklyScenario {
                     self.challenge_right_tried = true;
                     self.challenge_probe = ChallengeProbe::Awaiting { polls: 0, wrong: None };
                     self.logs.push("[周活动] 挑战卡：右移后确认右卡高亮、无锁无勾，试按一次 A".into());
-                    return Some(BotAction::Confirm.with_wait(1800));
+                    return Some(BotAction::Confirm);
                 }
                 if right_unread && waits < 3 {
                     self.challenge_right_scan_waits = Some(waits + 1);
@@ -2024,7 +2199,7 @@ impl WeeklyScenario {
                 self.challenge_right_tried = true;
                 self.challenge_probe = ChallengeProbe::Awaiting { polls: 0, wrong: None };
                 self.logs.push("[周活动] 挑战卡：已完成左卡，右卡高亮、无锁无勾，试按一次 A".into());
-                return Some(BotAction::Confirm.with_wait(1800));
+                return Some(BotAction::Confirm);
             } else if !self.challenge_right_tried && right_unread
                 && obs.probes.weekly_challenge_first_focused
                 && obs.probes.weekly_challenge_second_visible
@@ -2095,7 +2270,7 @@ impl WeeklyScenario {
                     ChallengeProbe::Homed(_) if Self::challenge_first_focus(obs) => {
                         self.challenge_probe = ChallengeProbe::Awaiting { polls: 0, wrong: None };
                         self.logs.push("[周活动] 挑战卡：首卡白底高亮且无锁无勾，试按一次 A 并核验新页面".into());
-                        return Some(BotAction::Confirm.with_wait(1800));
+                        return Some(BotAction::Confirm);
                     }
                     ChallengeProbe::Homed(polls) if polls < 2 => {
                         self.challenge_probe = ChallengeProbe::Homed(polls + 1);
@@ -2340,15 +2515,31 @@ impl Scenario for WeeklyScenario {
     }
 
     fn pending_ui_transition(&self) -> Option<&'static str> {
-        self.intro_pending.map(|_| "每周活动介绍页 → 入场")
+        if self.popup_submitted.is_some() { Some("每周活动弹窗 → 下一页") }
+        else if self.slot_submitted.is_some() { Some("每周活动卡 → 入场") }
+        else if self.hub_submitted.is_some() { Some("比赛页 → 每周活动") }
+        else if matches!(self.challenge_probe, ChallengeProbe::Awaiting { .. }) { Some("挑战卡 → 入场") }
+        else { self.intro_pending.map(|_| "每周活动介绍页 → 入场") }
     }
 
     fn ui_transition_reached(&self, obs: &Observation) -> bool {
-        self.intro_pending.is_some() && is_intro_destination(classify_weekly(obs))
+        let wk = classify_weekly(obs);
+        let ml = if wk == WkScreen::None { classify_menu(obs) } else { MenuScreen::Unknown };
+        if let Some(previous) = self.popup_submitted {
+            Self::popup_destination(previous.id, wk, ml, obs)
+        } else if self.slot_submitted.is_some() {
+            wk == WkScreen::EventIntro || is_intro_destination(wk)
+        } else if self.hub_submitted.is_some() {
+            is_weekly_only(wk) && wk != WkScreen::EntryPopup
+        } else if matches!(self.challenge_probe, ChallengeProbe::Awaiting { .. }) {
+            Self::challenge_destination(wk, ml, obs)
+        } else {
+            self.intro_pending.is_some() && is_intro_destination(wk)
+        }
     }
 
     fn suppress_popup_brain(&self, obs: &Observation) -> bool {
-        if self.intro_pending.is_some()
+        if self.pending_ui_transition().is_some()
             || self.intro_back_pending.is_some()
             || self.popup_focus_wait.is_some()
             || matches!(self.challenge_probe, ChallengeProbe::Awaiting { .. } | ChallengeProbe::BackSent)
@@ -2357,6 +2548,9 @@ impl Scenario for WeeklyScenario {
             || (self.hub_step > 0 && self.seq.is_empty()) || classify_weekly(obs) != WkScreen::None
             || (self.difficulty_active && is_event_difficulty_confirm_popup(obs))
         {
+            return true;
+        }
+        if obs.contains_joined("选择要使用的物品") {
             return true;
         }
         let my_league = looks_like_league_home(obs)
@@ -2373,6 +2567,11 @@ impl Scenario for WeeklyScenario {
     fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
         if let Some(action) = self.seq.dismiss_startup_overlay(obs) {
             return action;
+        }
+        if !obs.evidence_stale && !obs.mostly_black && obs.contains_joined("选择要使用的物品") {
+            self.stop_requested = true;
+            self.stop_reason = Some("每周活动：当前是物品选择弹窗，不是选队页，未按键".into());
+            return BotAction::Nothing;
         }
         let mut wk = classify_weekly(obs);
         if wk == WkScreen::ChallengeList
@@ -2393,6 +2592,11 @@ impl Scenario for WeeklyScenario {
         } else {
             MenuScreen::Unknown
         };
+        if let Some(action) = self.verify_popup_submission(wk, ml, obs)
+            .or_else(|| self.verify_slot_entry(wk, obs))
+        {
+            return action;
+        }
         if let Some(action) = self.verify_intro_entry(wk, obs) {
             return action;
         }
@@ -2400,8 +2604,7 @@ impl Scenario for WeeklyScenario {
             return action;
         }
         if self.popup_focus_wait.is_some() {
-            let still_popup = matches!(wk, WkScreen::EntryPopup | WkScreen::PlayerCardRestrictPopup
-                | WkScreen::ChallengeUnlockPopup | WkScreen::MatchPlanInvalidPopup);
+            let still_popup = WeeklyPopupId::classify(wk, obs).is_known();
             let known_exit = !still_popup && (wk != WkScreen::None || matches!(ml,
                 MenuScreen::MainMenu | MenuScreen::MatchHub | MenuScreen::MatchStartPage
                 | MenuScreen::InMatch | MenuScreen::FullTime));
@@ -2484,7 +2687,7 @@ impl Scenario for WeeklyScenario {
                     let fallback =
                         Seq::unverified_hub_entry(obs, &mut self.hub_entry_rounds, false);
                     if !fallback.is_back() {
-                        return BotAction::Confirm.with_wait(1500);
+                        return self.handle_popup(obs);
                     }
                     self.logs.push("[周活动] 入场提示反复出现，按 B 退回重定位".into());
                     return fallback;
@@ -2492,6 +2695,12 @@ impl Scenario for WeeklyScenario {
             }
             let main_menu = ml == MenuScreen::MainMenu;
             let destination = main_menu || (is_weekly_only(wk) && wk != WkScreen::EntryPopup);
+            if let Some(started) = self.hub_submitted {
+                if !destination && !wrong_page && started.elapsed() < Duration::from_millis(2800) {
+                    return BotAction::Wait(crate::popup_brain::VERIFIED_POPUP_RECHECK_MS);
+                }
+                self.hub_submitted = None;
+            }
             if let Some(action) = Seq::verify_hub_entry(
                 obs, &mut self.hub_entry_rounds, at_hub, destination, wrong_page && !main_menu,
             ) {
@@ -2555,6 +2764,7 @@ impl Scenario for WeeklyScenario {
             || (self.difficulty_active && is_event_difficulty_confirm_popup(obs))
         {
             self.seq.clear();
+            self.slot_press_queued = false;
             self.seq_screen = None;
             self.difficulty_active = true;
             return self.handle_event_difficulty(obs, &cfg.weekly.event_level);
@@ -2575,10 +2785,18 @@ impl Scenario for WeeklyScenario {
                     && (wk, ml) == (WkScreen::None, MenuScreen::Unknown);
                 if prev != (wk, ml) && !flicker {
                     self.seq.clear();
+                    self.slot_press_queued = false;
                     self.reset_hub_position();
                 }
             }
             if let Some(a) = self.seq.next() {
+                if a.is_confirm() {
+                    if std::mem::take(&mut self.slot_press_queued) {
+                        self.slot_submitted = Some(Instant::now());
+                    } else if self.phase == WkPhase::Flow && self.hub_step > 0 && ml == MenuScreen::MatchHub {
+                        self.hub_submitted = Some(Instant::now());
+                    }
+                }
                 return a;
             }
         }
@@ -2724,6 +2942,90 @@ mod tests {
     use crate::Word;
 
     #[test]
+    fn foreign_skill_dialog_never_enters_the_team_confirmation_route() {
+        let item = obs(vec![w("选择要使用的物品", 0.42, 0.32),
+            w("选择", 0.40, 0.55), w("取消", 0.45, 0.66)]);
+        assert!(!is_team_confirm_popup(&item));
+        let mut scenario = WeeklyScenario::new();
+        scenario.set_phase(WkPhase::IntroPopups);
+        assert_eq!(scenario.step(&item, &AppConfig::default()), BotAction::Nothing);
+        assert!(scenario.should_stop());
+    }
+
+    #[test]
+    fn weekly_confirmation_ignores_same_and_unreadable_frames_then_proceeds_on_known_destination() {
+        let mut scenario = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        scenario.set_phase(WkPhase::IntroPopups);
+        let modal = obs(vec![w("球员卡限制", 0.42, 0.33), w("OK", 0.45, 0.66)]);
+        assert_eq!(scenario.step(&modal, &cfg), BotAction::Confirm);
+        assert!(matches!(scenario.step(&modal, &cfg), BotAction::Wait(_)));
+        assert!(matches!(scenario.step(&Observation::default(), &cfg), BotAction::Wait(_)));
+        let mut next = obs(vec![w("进入", 0.24, 0.73), w("详情", 0.25, 0.83)]);
+        next.probes.weekly_intro_focus = crate::probes::WeeklyIntroFocus::Enter;
+        assert_eq!(scenario.step(&next, &cfg), BotAction::Confirm.with_wait(INTRO_RECHECK_MS));
+        assert!(scenario.popup_submitted.is_none());
+    }
+
+    #[test]
+    fn same_weekly_popup_has_one_retry_one_reposition_and_one_back() {
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let modal = obs(vec![w("球员卡限制", 0.42, 0.33), w("OK", 0.45, 0.66)]);
+        assert_eq!(s.step(&modal, &cfg), BotAction::Confirm);
+        for (age, action) in [
+            (1400, BotAction::Confirm), (1400, BotAction::DpadUp),
+            (300, BotAction::Confirm), (1400, BotAction::Back),
+        ] {
+            assert!(matches!(s.step(&modal, &cfg), BotAction::Wait(_)));
+            s.popup_submitted.as_mut().unwrap().since -= Duration::from_millis(age);
+            assert_eq!(s.step(&modal, &cfg), action);
+        }
+        s.popup_submitted.as_mut().unwrap().since -= Duration::from_secs(2);
+        assert!(matches!(s.step(&modal, &cfg), BotAction::Wait(_)), "never repeat B");
+        s.popup_submitted.as_mut().unwrap().since -= Duration::from_secs(7);
+        assert_eq!(s.step(&modal, &cfg), BotAction::Nothing);
+        assert!(s.should_stop());
+    }
+
+    #[test]
+    fn same_weekly_popup_does_not_retry_a_when_cancel_is_focused_or_unread() {
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let mut modal = obs(vec![w("要使用Mozambique吗？", 0.42, 0.33),
+            w("进入", 0.44, 0.53), w("取消", 0.45, 0.67)]);
+        modal.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&modal);
+        for b in &mut modal.popup_buttons { b.luma = if b.is_confirm { 235 } else { 50 }; }
+        assert_eq!(s.step(&modal, &cfg), BotAction::Confirm);
+        s.popup_submitted.as_mut().unwrap().since -= Duration::from_secs(2);
+        let mut unread = modal.clone();
+        unread.popup_buttons.retain(|b| b.is_confirm);
+        assert!(matches!(s.step(&unread, &cfg), BotAction::Wait(_)));
+        for b in &mut modal.popup_buttons { b.luma = if b.is_confirm { 50 } else { 235 }; }
+        assert_eq!(s.step(&modal, &cfg), BotAction::DpadUp.with_wait(250));
+        assert!(matches!(s.step(&modal, &cfg), BotAction::Wait(_)));
+    }
+
+    #[test]
+    fn weekly_slot_pending_does_not_consume_a_return_before_settling() {
+        let mut scenario = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let list = obs(vec![w("对阵AI", 0.2, 0.06), w("对阵玩家", 0.5, 0.06)]);
+        assert_eq!(scenario.step(&list, &cfg), BotAction::DpadDown);
+        for _ in 0..6 {
+            assert_eq!(scenario.step(&list, &cfg), BotAction::DpadLeft);
+        }
+        assert_eq!(scenario.step(&list, &cfg), BotAction::Confirm);
+        assert!(scenario.slot_submitted.is_some());
+        assert!(matches!(scenario.step(&list, &cfg), BotAction::Wait(_)));
+        assert_eq!(scenario.entry_list_returns, 0);
+        let mut intro = obs(vec![w("进入", 0.24, 0.73), w("详情", 0.25, 0.83)]);
+        intro.probes.weekly_intro_focus = crate::probes::WeeklyIntroFocus::Enter;
+        assert_eq!(scenario.step(&intro, &cfg), BotAction::Confirm.with_wait(INTRO_RECHECK_MS));
+        assert!(scenario.slot_submitted.is_none());
+    }
+
+    #[test]
     fn ordinary_popup_direct_confirm_requires_a_single_choice_or_verified_focus() {
         let mut scenario = WeeklyScenario::new();
         let ok = obs(vec![w("确定", 0.44, 0.58)]);
@@ -2843,7 +3145,7 @@ mod tests {
         for attempt in 1..=3 {
             assert_eq!(scenario.enter_next_event(&frame, &config), BotAction::DpadDown);
             for _ in 0..6 { assert_eq!(scenario.seq.next(), Some(BotAction::DpadLeft)); }
-            assert_eq!(scenario.seq.next(), Some(BotAction::Confirm.with_wait(2800)));
+            assert_eq!(scenario.seq.next(), Some(BotAction::Confirm));
             let result = scenario.handle_intro_popups(WkScreen::EventsList, MenuScreen::Unknown, &frame);
             assert_eq!(result, Some(if attempt == 3 { BotAction::Nothing } else { BotAction::Wait(800) }));
             let logs = scenario.take_pending_logs();
@@ -3034,7 +3336,7 @@ mod tests {
         frame.focused_hub_slot = Some(1);
         assert_eq!(scenario.step(&frame, &cfg), BotAction::Wait(500));
         assert!(!scenario.guide.is_guiding());
-        assert_eq!(scenario.step(&frame, &cfg), BotAction::Confirm.with_wait(2800));
+        assert_eq!(scenario.step(&frame, &cfg), BotAction::Confirm);
     }
 
     fn c_hub(titles: &[(&str, f32)], focus: Option<usize>) -> Observation {
@@ -3055,7 +3357,7 @@ mod tests {
             assert_eq!(scenario.step(&hidden, &cfg), BotAction::Wait(500));
             assert_eq!(scenario.step(&hidden, &cfg), direction.with_wait(350));
             let visible = c_hub(&[("活动", 0.40)], Some(1));
-            assert_eq!(scenario.step(&visible, &cfg), BotAction::Confirm.with_wait(2800));
+            assert_eq!(scenario.step(&visible, &cfg), BotAction::Confirm);
         }
     }
 
@@ -3068,13 +3370,13 @@ mod tests {
         assert_eq!(scenario.step(&from_right, &cfg), BotAction::Wait(500));
         assert_eq!(scenario.step(&from_right, &cfg), BotAction::DpadLeft.with_wait(350));
         let focused = c_hub(&titles, Some(1));
-        assert_eq!(scenario.step(&focused, &cfg), BotAction::Confirm.with_wait(2800));
+        assert_eq!(scenario.step(&focused, &cfg), BotAction::Confirm);
     }
 
     fn begin_focused_activity_entry(scenario: &mut WeeklyScenario, cfg: &AppConfig) {
         let frame = c_hub(&[("锦标赛", 0.10), ("活动", 0.40)], Some(1));
         assert_eq!(scenario.step(&frame, cfg), BotAction::Wait(500));
-        assert_eq!(scenario.step(&frame, cfg), BotAction::Confirm.with_wait(2800));
+        assert_eq!(scenario.step(&frame, cfg), BotAction::Confirm);
     }
 
     #[test]
@@ -3085,10 +3387,10 @@ mod tests {
         let popup = obs(vec![w("设置专用比赛计划", 0.4, 0.38), w("OK", 0.45, 0.66)]);
         let mut stale = popup.clone();
         stale.evidence_stale = true;
-        assert_eq!(scenario.step(&stale, &cfg), BotAction::Wait(500));
-        assert_eq!(scenario.step(&popup, &cfg), BotAction::Confirm.with_wait(1500));
+        assert!(matches!(scenario.step(&stale, &cfg), BotAction::Wait(_)));
+        assert_eq!(scenario.step(&popup, &cfg), BotAction::Confirm);
         // The delayed/cached popup frame must not trigger another A.
-        assert_eq!(scenario.step(&stale, &cfg), BotAction::Wait(500));
+        assert!(matches!(scenario.step(&stale, &cfg), BotAction::Wait(_)));
         assert!(scenario.hub_step > 0);
         assert_eq!(scenario.phase, WkPhase::Flow);
         let list = obs(vec![w("对阵AI", 0.2, 0.06), w("对阵玩家", 0.5, 0.06)]);
@@ -3109,6 +3411,9 @@ mod tests {
             w("OK", 0.45, 0.60),
         ]);
         assert_eq!(classify_weekly(&foreign), WkScreen::EntryPopup);
+        assert!(matches!(scenario.step(&foreign, &cfg), BotAction::Wait(_)));
+        // Only after the old settling budget do foreign screens consume recovery attempts.
+        scenario.hub_submitted = Some(Instant::now() - Duration::from_secs(3));
         assert_eq!(scenario.step(&foreign, &cfg), BotAction::Wait(1500));
         let multi = obs(vec![
             w("设置专用比赛计划", 0.4, 0.38),
@@ -3125,9 +3430,27 @@ mod tests {
         let mut scenario = WeeklyScenario::new();
         begin_focused_activity_entry(&mut scenario, &cfg);
         let popup = obs(vec![w("设置专用比赛计划", 0.4, 0.38), w("OK", 0.45, 0.66)]);
-        assert_eq!(scenario.step(&popup, &cfg), BotAction::Confirm.with_wait(1500));
-        assert_eq!(scenario.step(&popup, &cfg), BotAction::Confirm.with_wait(1500));
-        assert_eq!(scenario.step(&popup, &cfg), BotAction::Back.with_wait(2200));
+        assert_eq!(scenario.step(&popup, &cfg), BotAction::Confirm);
+        assert!(matches!(scenario.step(&popup, &cfg), BotAction::Wait(_)));
+        scenario.popup_submitted.as_mut().unwrap().since -= Duration::from_secs(9);
+        assert_eq!(scenario.step(&popup, &cfg), BotAction::Nothing);
+        assert!(scenario.should_stop());
+    }
+
+    #[test]
+    fn weekly_hub_recovery_remains_bounded_after_the_settling_window() {
+        let cfg = AppConfig::default();
+        let mut scenario = WeeklyScenario::new();
+        begin_focused_activity_entry(&mut scenario, &cfg);
+        let unknown = obs(vec![w("苏格兰足球超级联赛", 0.40, 0.50), w("返回", 0.10, 0.90)]);
+        for _ in 0..4 {
+            assert!(matches!(scenario.step(&unknown, &cfg), BotAction::Wait(_)));
+        }
+        assert_eq!(scenario.hub_entry_rounds, 0);
+        scenario.hub_submitted = Some(Instant::now() - Duration::from_secs(3));
+        assert_eq!(scenario.step(&unknown, &cfg), BotAction::Wait(1500));
+        assert_eq!(scenario.step(&unknown, &cfg), BotAction::Wait(1500));
+        assert_eq!(scenario.step(&unknown, &cfg), BotAction::Back.with_wait(2200));
     }
 
     #[test]
@@ -3153,7 +3476,7 @@ mod tests {
         }
         assert_eq!(scenario.step(&frame, &cfg), BotAction::DpadRight);
         let focused = c_hub(&[("锦标赛", 0.10), ("活动", 0.73)], Some(2));
-        assert_eq!(scenario.step(&focused, &cfg), BotAction::Confirm.with_wait(2800));
+        assert_eq!(scenario.step(&focused, &cfg), BotAction::Confirm);
         assert_eq!(scenario.hub_step, 2);
     }
 
@@ -3167,7 +3490,7 @@ mod tests {
         for _ in 0..6 {
             assert_eq!(scenario.step(&frame, &cfg), BotAction::DpadLeft);
         }
-        assert_eq!(scenario.step(&frame, &cfg), BotAction::Confirm.with_wait(2800));
+        assert_eq!(scenario.step(&frame, &cfg), BotAction::Confirm);
     }
 
     #[test]

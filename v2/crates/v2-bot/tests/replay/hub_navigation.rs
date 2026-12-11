@@ -142,7 +142,7 @@ fn weekly_returns_from_other_modes_and_relocates_when_the_left_card_disappears()
         assert_card(&focused, ACTIVITY, Some(0), ACTIVITY);
         assert_eq!(
             weekly.step(&focused, &cfg),
-            BotAction::Confirm.with_wait(2800)
+            BotAction::Confirm
         );
         let events = page(&[
             (ACTIVITY, 0.50, 0.03),
@@ -260,6 +260,13 @@ fn unknown_destination_waits_then_backs_out_before_shared_confirmation() {
     ] {
         assert_eq!(scenario.step(&focused, &cfg), BotAction::Wait(500));
         assert!(scenario.step(&focused, &cfg).is_confirm());
+        if scenario.id() == "intlweekly" {
+            // Weekly keeps observing early, but does not start fallback during the settling window.
+            for _ in 0..4 {
+                assert!(matches!(scenario.step(&unknown, &cfg), BotAction::Wait(_)));
+            }
+            continue;
+        }
         assert_eq!(scenario.step(&unknown, &cfg), BotAction::Wait(1500));
         assert_eq!(scenario.step(&unknown, &cfg), BotAction::Wait(1500));
         assert!(scenario.step(&unknown, &cfg).is_back());
@@ -302,8 +309,9 @@ fn remaining_on_hub_after_confirm_waits_before_moving_again() {
     ] {
         assert_eq!(scenario.step(&focused, &cfg), BotAction::Wait(500));
         assert!(scenario.step(&focused, &cfg).is_confirm());
-        assert_eq!(scenario.step(&focused, &cfg), BotAction::Wait(500));
-        assert_eq!(scenario.step(&focused, &cfg), BotAction::Wait(500));
+        for _ in 0..2 {
+            assert!(matches!(scenario.step(&focused, &cfg), BotAction::Wait(_)));
+        }
     }
 }
 

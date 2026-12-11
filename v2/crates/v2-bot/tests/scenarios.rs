@@ -774,7 +774,7 @@ fn weekly_handoff_after_all_four_slots_done() {
     for slot in 0..4 {
         // 列表进卡：下×1 + 左×6 + 右×slot + A。
         let n = 8 + slot as usize;
-        assert_eq!(pump(&mut s, &wk_events_list(), &c, n), BotAction::Confirm.with_wait(2800));
+        assert_eq!(pump(&mut s, &wk_events_list(), &c, n), BotAction::Confirm);
         // 介绍页按 A。
         assert_eq!(s.step(&wk_intro(), &c), BotAction::Confirm.with_wait(180));
         // 团队努力主页（已完成）：IntroPopups 阶段直接进 AtHome（等 600ms），
@@ -804,7 +804,7 @@ fn weekly_handoff_blocked_exits_anyway_after_eight_backs() {
     c.weekly.after_complete_module = "intl".to_string();
     for slot in 0..4 {
         let n = 8 + slot as usize;
-        assert_eq!(pump(&mut s, &wk_events_list(), &c, n), BotAction::Confirm.with_wait(2800));
+        assert_eq!(pump(&mut s, &wk_events_list(), &c, n), BotAction::Confirm);
         assert_eq!(s.step(&wk_intro(), &c), BotAction::Confirm.with_wait(180));
         assert_eq!(s.step(&wk_team_effort_home(true), &c), BotAction::Wait(600));
         assert_eq!(s.step(&wk_team_effort_home(true), &c), BotAction::Back);

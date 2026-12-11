@@ -153,7 +153,7 @@ fn match_modules_enter_from_main_menu_without_yolo_and_read_fresh_bottom_row() {
         ]);
         hub.focused_hub_slot = focus;
         assert_eq!(scenario.step(&hub, &cfg), BotAction::Wait(500), "{}", scenario.id());
-        let enter = BotAction::Confirm.with_wait(2800);
+        let enter = if scenario.id() == "intlweekly" { BotAction::Confirm } else { BotAction::Confirm.with_wait(2800) };
         assert_eq!(scenario.step(&hub, &cfg), enter, "{}", scenario.id());
     }
 }
@@ -411,7 +411,7 @@ fn weekly_intro_recovers_from_one_unread_button_without_sending_back() {
     let mut engine = BotEngine::new(cfg());
     engine.register(Box::new(WeeklyScenario::new()));
     assert!(engine.set_active("intlweekly"));
-    assert_eq!(tick_pump(&mut engine, &wk_events_list(), 8), BotAction::Confirm.with_wait(2800));
+    assert_eq!(tick_pump(&mut engine, &wk_events_list(), 8), BotAction::Confirm);
 
     let mut incomplete = obs_d(
         vec![w("挑战活动", 0.06, 0.05), w("进入", 0.25, 0.74)],
@@ -437,7 +437,7 @@ fn weekly_full_match_two_rounds_then_stop_after_matches() {
     c.weekly.stop_after_matches = 2;
     // 第 1 场：列表 → 介绍页 → 阵容挑战主页 → 开赛 → 比赛中 → 终场。
     assert_eq!(s.step(&wk_events_list(), &c), BotAction::DpadDown);
-    assert_eq!(pump(&mut s, &wk_events_list(), &c, 7), BotAction::Confirm.with_wait(2800));
+    assert_eq!(pump(&mut s, &wk_events_list(), &c, 7), BotAction::Confirm);
     assert_eq!(s.step(&wk_intro(), &c), BotAction::Confirm.with_wait(180));
     assert_eq!(
         s.step(&wk_team_effort_home(false), &c),
@@ -960,7 +960,7 @@ fn weekly_handoff_switches_engine_to_league_and_league_finishes_match() {
         let n = 8 + slot as usize;
         assert_eq!(
             tick_pump(&mut engine, &wk_events_list(), n),
-            BotAction::Confirm.with_wait(2800),
+            BotAction::Confirm,
             "槽位 {slot} 进卡"
         );
         // 介绍页由周活动场景接管，不交给通用弹窗确认路径。

@@ -240,7 +240,7 @@ fn weekly_challenge_unreadable_first_card_replays_visual_focus_and_bounded_recov
     let unrelated = with_title("挑战奖励");
     assert_ne!(classify_weekly(&unrelated), WkScreen::ChallengeList);
     let mut scenario = begin(&partial);
-    assert_eq!(scenario.step(&partial, &c), BotAction::Confirm.with_wait(1800));
+    assert_eq!(scenario.step(&partial, &c), BotAction::Confirm);
     assert!(scenario.suppress_popup_brain(&Observation::default()));
     assert!(scenario.ui_ocr_request(&partial, &c).is_none(), "no crop after trial A");
 
@@ -287,7 +287,7 @@ fn weekly_challenge_unreadable_first_card_replays_visual_focus_and_bounded_recov
 
     let mut unchanged = begin(&o);
     assert!(unchanged.step(&o, &c).is_confirm());
-    for _ in 0..5 {
+    for _ in 0..8 {
         assert_eq!(unchanged.step(&o, &c), BotAction::Wait(650));
     }
     assert_eq!(unchanged.step(&o, &c), BotAction::Nothing);
@@ -305,14 +305,14 @@ fn weekly_challenge_unreadable_first_card_replays_visual_focus_and_bounded_recov
     let mut right_focused = left_done.clone();
     right_focused.probes.weekly_challenge_first_focused = false;
     right_focused.probes.weekly_challenge_second_focused = true;
-    assert_eq!(later.step(&right_focused, &c), BotAction::Confirm.with_wait(1800));
+    assert_eq!(later.step(&right_focused, &c), BotAction::Confirm);
     assert!(!later.step(&difficulty, &c).is_back());
 
     let mut starts_on_right = WeeklyScenario::new();
     let mut known_left = right_focused.clone();
     known_left.words.push(word("01", 0.09, 0.22, 0.11));
     assert_eq!(starts_on_right.step(&known_left, &c), BotAction::Wait(800));
-    assert_eq!(starts_on_right.step(&known_left, &c), BotAction::Confirm.with_wait(1800));
+    assert_eq!(starts_on_right.step(&known_left, &c), BotAction::Confirm);
     assert_eq!(starts_on_right.step(&known_left, &c), BotAction::Wait(650));
     assert!(starts_on_right.done_slots().is_empty());
 
@@ -463,5 +463,32 @@ fn weekly_intro_and_next_screen_replay_without_back_or_second_confirm() {
         assert_eq!(scenario.step(&intro, &cfg), BotAction::Wait(250));
         assert_eq!(scenario.step(&next, &cfg), BotAction::Wait(800));
         assert!(scenario.take_pending_logs().iter().any(|line| line.contains("入场成功")));
+    }
+}
+
+#[test]
+fn weekly_team_confirmation_rechecks_real_dialog_focus_in_both_tiers() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let cfg = AppConfig { ocr_tier: tier, ..AppConfig::default() };
+        let mut vision = Vision::from_models_dir(
+            &root.join("src/EfootballBot/models"), default_ep(),
+            VisionOptions { tier, ..VisionOptions::default() },
+        ).unwrap();
+        let source = observe(&mut vision, &cfg, &root, "wk_teampick_confirm.png");
+        assert_eq!(classify_weekly(&source), WkScreen::TeamConfirm, "{tier:?}: {:?}", source.popup_buttons);
+        let mut scenario = WeeklyScenario::new();
+        assert_eq!(scenario.step(&source, &cfg), BotAction::DpadUp.with_wait(250),
+            "{tier:?}: {:?}", source.popup_buttons);
+        assert!(matches!(scenario.step(&source, &cfg), BotAction::Wait(_)));
+        let mut enter = source;
+        // The original screenshot shows Cancel highlighted. Swap only the
+        // measured focus values to exercise the already-on-Enter path.
+        for button in &mut enter.popup_buttons {
+            (button.luma, button.accent) = if button.is_confirm { (145, 0.9) } else { (245, 0.0) };
+        }
+        assert_eq!(scenario.step(&enter, &cfg), BotAction::Confirm);
+        assert!(matches!(scenario.step(&enter, &cfg), BotAction::Wait(_)));
+        assert_eq!(WeeklyScenario::new().step(&enter, &cfg), BotAction::Confirm);
     }
 }
