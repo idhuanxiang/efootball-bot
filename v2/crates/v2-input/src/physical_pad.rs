@@ -1417,6 +1417,7 @@ pub fn restore_physical_pads(data_dir: &Path) -> Result<RestoreResult, InputErro
             }
             m
         };
+        let deferred_missing_devices = restore_deferred_missing_devices(&failures, record_written);
         if !failures.is_empty() {
             // Report the underlying CONFIGRET without leaking device instance IDs.
             let mut causes = std::collections::BTreeMap::new();
@@ -1435,7 +1436,7 @@ pub fn restore_physical_pads(data_dir: &Path) -> Result<RestoreResult, InputErro
             success,
             restored: total,
             failed,
-            deferred_missing_devices: restore_deferred_missing_devices(&failures, record_written),
+            deferred_missing_devices,
             message,
         })
     }
