@@ -533,8 +533,25 @@ fn load_ocr_with_int8_ladder(
             }
         }
     }
-    eprintln!("[v2-vision] OCR 全部模型组合均加载失败（{last_err}），OCR 降级为不可用");
+    eprintln!("[v2-vision] OCR {tier:?} 的模型组合均加载失败（{last_err}）");
     (None, false)
+}
+
+// Runtime tier policy: successful Tiny never pays for a Small check or session.
+fn load_ocr_tier<T>(
+    requested: OcrModelTier,
+    small_installed: impl FnOnce() -> bool,
+    mut initialize: impl FnMut(OcrModelTier) -> Option<T>,
+) -> (OcrModelTier, Option<T>) {
+    if let Some(engine) = initialize(requested) {
+        return (requested, Some(engine));
+    }
+    if requested == OcrModelTier::Tiny && small_installed() {
+        if let Some(engine) = initialize(OcrModelTier::Small) {
+            return (OcrModelTier::Small, Some(engine));
+        }
+    }
+    (requested, None)
 }
 
 impl Vision {
@@ -554,36 +571,21 @@ impl Vision {
         options: VisionOptions,
     ) -> Result<Self, Box<dyn Error>> {
         let dir = dir.as_ref().to_path_buf();
-        let mut paths = ModelPaths::from_dir(dir.to_str().ok_or("模型目录路径不是合法 UTF-8")?);
-        // P2-3：档位 Tiny 且 `v6_tiny/` 三件套齐全时用 tiny 模型，否则回退 Small
-        //（与 C# `OcrModelPaths.Resolve` 同款：`TinyAvailable` 才走 tiny；
-        // 缺失只打日志，不启动失败；int8 阶梯只对 Small 生效）。
-        let mut ocr_tier = options.tier;
-        if ocr_tier == OcrModelTier::Tiny {
-            let det = dir.join("v6_tiny").join("PP-OCRv6_det_tiny.onnx");
-            let rec = dir.join("v6_tiny").join("PP-OCRv6_rec_tiny.onnx");
-            let dict = dir.join("v6_tiny").join("ppocrv6_tiny_dict.txt");
-            if det.exists() && rec.exists() && dict.exists() {
-                paths.det = det.to_string_lossy().into_owned();
-                paths.rec = rec.to_string_lossy().into_owned();
-                paths.dict = dict.to_string_lossy().into_owned();
-            } else {
-                eprintln!("[v2-vision] Tiny 模型不完整，回退 PP-OCRv6 Small");
-                ocr_tier = OcrModelTier::Small;
-            }
-        }
+        let paths = ModelPaths::from_dir(dir.to_str().ok_or("模型目录路径不是合法 UTF-8")?);
         let classes = paths
             .classes
             .as_deref()
             .and_then(|p| load_class_names(Path::new(p)).ok())
             .filter(|c| c.len() == YOLO_CLASSES.len())
             .unwrap_or_else(|| YOLO_CLASSES.iter().map(|s| (*s).to_string()).collect());
-        let det_limit = if options.det_limit > 0 {
-            options.det_limit.max(320)
-        } else if ocr_tier == OcrModelTier::Tiny {
-            TINY_DEFAULT_DET_LIMIT
-        } else {
-            OCR_DEFAULT_DET_LIMIT
+        let det_limit_for = |tier| {
+            if options.det_limit > 0 {
+                options.det_limit.max(320)
+            } else if tier == OcrModelTier::Tiny {
+                TINY_DEFAULT_DET_LIMIT
+            } else {
+                OCR_DEFAULT_DET_LIMIT
+            }
         };
         // YOLO 与 OCR 共用同一线程数（核数/2 夹 2~8）：旧版 OCR 硬编码 8，
         // 核少的机器上超配反拖慢（4 核共享 VM 实测：8 线程 OCR 中位 7.0s，
@@ -601,9 +603,40 @@ impl Vision {
             },
             None => None,
         };
-        let (ocr, ocr_int8) = load_ocr_with_int8_ladder(
-            &paths, &dir, det_limit, threads, options.prefer_int8, ocr_tier,
+        let (ocr_tier, loaded) = load_ocr_tier(
+            options.tier,
+            || [&paths.det, &paths.rec, &paths.dict].iter().all(|p| Path::new(p.as_str()).is_file()),
+            |tier| {
+                let tiny;
+                let selected = if tier == OcrModelTier::Tiny {
+                    let (det, rec, _, _) = select_ocr_model_paths(&dir, tier, false);
+                    let dict = dir.join("v6_tiny").join("ppocrv6_tiny_dict.txt");
+                    if !det.is_file() || !rec.is_file() || !dict.is_file() {
+                        eprintln!("[v2-vision] Tiny 模型不完整");
+                        return None;
+                    }
+                    tiny = ModelPaths {
+                        det: det.to_string_lossy().into_owned(),
+                        rec: rec.to_string_lossy().into_owned(),
+                        dict: dict.to_string_lossy().into_owned(),
+                        yolo: None,
+                        classes: None,
+                    };
+                    &tiny
+                } else {
+                    &paths
+                };
+                let (engine, int8) = load_ocr_with_int8_ladder(
+                    selected, &dir, det_limit_for(tier), threads, options.prefer_int8, tier,
+                );
+                engine.map(|engine| (engine, int8))
+            },
         );
+        if ocr_tier != options.tier {
+            eprintln!("[v2-vision] Tiny 未能启动，已启用本地 PP-OCRv6 Small");
+        }
+        let (ocr, ocr_int8) = loaded.map_or((None, false), |(engine, int8)| (Some(engine), int8));
+        let det_limit = det_limit_for(ocr_tier);
         if yolo.is_none() && ocr.is_none() {
             return Err("YOLO 与 OCR 模型均未加载（模型缺失、损坏或推理库不可用）".into());
         }
@@ -924,6 +957,31 @@ mod tests {
         assert_eq!(resolve_ep("auto"), Ep::Cpu);
         #[cfg(windows)]
         assert_eq!(resolve_ep("dml"), Ep::Dml);
+    }
+
+    #[test]
+    fn ocr_tier_fallback_only_loads_an_installed_small_after_tiny_failure() {
+        use OcrModelTier::{Small, Tiny};
+        let (tier, got) = load_ocr_tier(Tiny, || panic!("successful Tiny cannot check Small"), |t| Some(t));
+        assert_eq!((tier, got), (Tiny, Some(Tiny)));
+
+        let mut attempts = Vec::new();
+        let (tier, got) = load_ocr_tier(Tiny, || true, |t| {
+            attempts.push(t);
+            (t == Small).then_some(t)
+        });
+        assert_eq!(attempts, [Tiny, Small]);
+        assert_eq!((tier, got), (Small, Some(Small)));
+
+        assert_eq!(load_ocr_tier::<()>(Tiny, || false, |t| {
+            assert_eq!(t, Tiny);
+            None
+        }), (Tiny, None));
+        assert_eq!(load_ocr_tier::<()>(Tiny, || true, |_| None), (Tiny, None));
+        assert_eq!(load_ocr_tier::<()>(Small, || panic!("Small never falls back"), |t| {
+            assert_eq!(t, Small);
+            None
+        }), (Small, None));
     }
 
     #[test]

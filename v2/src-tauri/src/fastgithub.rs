@@ -209,7 +209,7 @@ pub fn parse_block(text: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let mut inside = false;
     for line in text.lines() {
-        let t = line.trim();
+        let t = line.trim_start_matches('\u{feff}').trim();
         if t == MARK_BEGIN {
             inside = true;
             continue;
@@ -228,35 +228,55 @@ pub fn parse_block(text: &str) -> HashMap<String, String> {
     map
 }
 
-/// 剥掉标记段与旧版段（保留其余所有内容；行尾换行归一化为 LF）。
-#[must_use]
-pub fn strip_block(text: &str) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    let mut inside = false;
-    for line in text.lines() {
-        let t = line.trim();
-        if t == MARK_BEGIN || t == LEGACY_BEGIN {
-            inside = true;
-            continue;
+/// 剥掉完整的受管段，不改变其他行、换行或 UTF-8 BOM。
+/// 不成对、串用或嵌套的标记都拒绝修改，绝不猜测受管范围。
+pub fn strip_block(text: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(text.len());
+    let mut expected_end = None;
+    for line in text.split_inclusive('\n') {
+        let t = line.trim_start_matches('\u{feff}').trim();
+        match t {
+            MARK_BEGIN | LEGACY_BEGIN if expected_end.is_none() => {
+                if line.starts_with('\u{feff}') {
+                    out.push('\u{feff}');
+                }
+                expected_end = Some(if t == MARK_BEGIN { MARK_END } else { LEGACY_END });
+            }
+            MARK_END | LEGACY_END if expected_end == Some(t) => expected_end = None,
+            MARK_BEGIN | LEGACY_BEGIN | MARK_END | LEGACY_END => {
+                return Err("hosts 受管标记不成对或嵌套，已保留原文件".into());
+            }
+            _ if expected_end.is_none() && !t.starts_with("#FG#") => out.push_str(line),
+            _ => {}
         }
-        if t == MARK_END || t == LEGACY_END {
-            inside = false;
-            continue;
-        }
-        if inside {
-            continue;
-        }
-        // 旧版段里的 #FG# 行在段外也清掉（C# `StripLegacyGithubSection` 同款）。
-        if t.starts_with("#FG#") {
-            continue;
-        }
-        out.push(line);
     }
-    let mut text = out.join("\n");
-    if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
+    if expected_end.is_some() {
+        return Err("hosts 受管段缺少结束标记，已保留原文件".into());
     }
-    text
+    Ok(out)
+}
+
+fn read_hosts_for_change(path: &std::path::Path) -> Result<String, String> {
+    std::fs::read_to_string(path)
+        .map_err(|e| format!("无法读取或解码 hosts（{}），未改动原文件：{e}", path.display()))
+}
+
+fn replace_hosts(path: &std::path::Path, contents: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_extension(format!("tmp-fg-{}-{id}", std::process::id()));
+    let mut file = std::fs::OpenOptions::new().create_new(true).write(true).open(&temp)
+        .map_err(|e| format!("无法创建 hosts 临时文件（{}）：{e}", temp.display()))?;
+    let prepared = file.write_all(contents.as_bytes()).and_then(|()| file.sync_all());
+    drop(file); // Windows 应先关闭句柄再替换
+    let result = prepared.and_then(|()| std::fs::rename(&temp, path));
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("写入或替换 hosts 失败（{}）：{e}", path.display()));
+    }
+    Ok(())
 }
 
 /// 生成标记段文本（域名按字母序，稳定可 diff）。
@@ -429,30 +449,21 @@ pub fn check_host(host: &str, ip: &str, path: &str) -> (bool, String) {
 pub fn write_block(map: &HashMap<String, String>) -> Result<String, String> {
     let path = hosts_path()
         .ok_or_else(|| "无法确定 Windows 目录（SystemRoot 未设置），写 hosts 失败".to_string())?;
-    let old = std::fs::read_to_string(&path).unwrap_or_default();
-    let old_map = parse_block(&old);
-    if &old_map == map {
+    let old = read_hosts_for_change(&path)?;
+    let mut text = strip_block(&old)?;
+    if &parse_block(&old) == map {
         return Ok("hosts 已是最新，无需写入".to_string());
     }
-    let mut text = strip_block(&old);
-    text.push_str(&build_block(map));
-    // 同目录 tmp + rename：写一半崩了也不留损坏的 hosts。
-    let tmp = path.with_extension("tmp-fg");
-    std::fs::write(&tmp, &text).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::PermissionDenied {
-            "写 hosts 被拒绝：请以管理员身份运行本程序（Windows）或用 root（Linux）".to_string()
-        } else {
-            format!("写 hosts 临时文件失败（{}）：{e}", tmp.display())
-        }
-    })?;
-    std::fs::rename(&tmp, &path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        if e.kind() == std::io::ErrorKind::PermissionDenied {
-            "写 hosts 被拒绝：请以管理员身份运行本程序（Windows）或用 root（Linux）".to_string()
-        } else {
-            format!("替换 hosts 失败（{}）：{e}", path.display())
-        }
-    })?;
+    if !text.is_empty() && text != "\u{feff}" && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    let block = build_block(map);
+    if old.contains("\r\n") {
+        text.push_str(&block.replace('\n', "\r\n"));
+    } else {
+        text.push_str(&block);
+    }
+    replace_hosts(&path, &text)?;
     flush_dns();
     Ok(format!(
         "已写入 {} 条 hosts 映射（{}）",
@@ -513,7 +524,8 @@ pub fn apply() -> Result<(usize, Vec<String>), String> {
 pub fn verify_and_repair() -> Result<(usize, Vec<String>), String> {
     let path = hosts_path()
         .ok_or_else(|| "无法确定 Windows 目录（SystemRoot 未设置），校验 hosts 失败".to_string())?;
-    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let old = read_hosts_for_change(&path)?;
+    strip_block(&old)?;
     let mut map = parse_block(&old);
     if map.is_empty() {
         return Err("hosts 里没有 FastGithub 标记段，先点“应用优化”".to_string());
@@ -579,20 +591,12 @@ pub fn verify_and_repair() -> Result<(usize, Vec<String>), String> {
 pub fn restore() -> Result<String, String> {
     let path = hosts_path()
         .ok_or_else(|| "无法确定 Windows 目录（SystemRoot 未设置），还原 hosts 失败".to_string())?;
-    let old = std::fs::read_to_string(&path).unwrap_or_default();
-    if parse_block(&old).is_empty() && !old.contains(LEGACY_BEGIN) {
+    let old = read_hosts_for_change(&path)?;
+    let text = strip_block(&old)?;
+    if text == old {
         return Ok("hosts 里没有 FastGithub 标记段，无需还原".to_string());
     }
-    let text = strip_block(&old);
-    let tmp = path.with_extension("tmp-fg");
-    std::fs::write(&tmp, &text).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::PermissionDenied {
-            "还原 hosts 被拒绝：请以管理员身份运行本程序（Windows）或用 root（Linux）".to_string()
-        } else {
-            format!("写 hosts 临时文件失败：{e}")
-        }
-    })?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("替换 hosts 失败：{e}"))?;
+    replace_hosts(&path, &text)?;
     flush_dns();
     Ok("已清除 FastGithub hosts 标记段并刷新 DNS".to_string())
 }
@@ -818,12 +822,25 @@ mod tests {
         map.insert("api.github.com".to_string(), "20.26.156.215".to_string());
         let text = "127.0.0.1 localhost\n".to_string() + &build_block(&map);
         assert_eq!(parse_block(&text), map);
-        let stripped = strip_block(&text);
+        let stripped = strip_block(&text).unwrap();
         assert_eq!(stripped, "127.0.0.1 localhost\n");
         assert!(
-            strip_block("127.0.0.1 localhost\n#FG# 1.2.3.4 github.com\n").contains("127.0.0.1")
+            strip_block("127.0.0.1 localhost\n#FG# 1.2.3.4 github.com\n").unwrap().contains("127.0.0.1")
         );
-        assert!(!strip_block("127.0.0.1 localhost\n#FG# 1.2.3.4 github.com\n").contains("#FG#"));
+        assert!(!strip_block("127.0.0.1 localhost\n#FG# 1.2.3.4 github.com\n").unwrap().contains("#FG#"));
+    }
+
+    #[test]
+    fn malformed_hosts_markers_are_rejected_and_unrelated_content_keeps_bytes() {
+        for broken in [
+            format!("localhost\n{MARK_BEGIN}\nkeep this block"),
+            format!("{MARK_BEGIN}\n{LEGACY_END}"),
+            format!("{MARK_END}\nlocalhost"),
+        ] {
+            assert!(strip_block(&broken).is_err());
+        }
+        let mixed = format!("\u{feff}first\r\n{MARK_BEGIN}\r\n{MARK_END}\r\nlast");
+        assert_eq!(strip_block(&mixed).unwrap(), "\u{feff}first\r\nlast");
     }
 
     #[test]

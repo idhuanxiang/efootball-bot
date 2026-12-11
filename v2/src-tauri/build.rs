@@ -75,6 +75,109 @@ fn main() {
     .expect("tauri build failed");
 }
 
+const REQUIRED_RESOURCES: &[(&str, &str)] = &[
+    ("src/EfootballBot/models/v6/PP-OCRv6_det_small.onnx", "models/v6/PP-OCRv6_det_small.onnx"),
+    ("src/EfootballBot/models/v6/PP-OCRv6_rec_small.onnx", "models/v6/PP-OCRv6_rec_small.onnx"),
+    ("src/EfootballBot/models/v6/ppocrv6_small_dict.txt", "models/v6/ppocrv6_small_dict.txt"),
+    ("src/EfootballBot/models/v6_tiny/PP-OCRv6_det_tiny.onnx", "models/v6_tiny/PP-OCRv6_det_tiny.onnx"),
+    ("src/EfootballBot/models/v6_tiny/PP-OCRv6_rec_tiny.onnx", "models/v6_tiny/PP-OCRv6_rec_tiny.onnx"),
+    ("src/EfootballBot/models/v6_tiny/ppocrv6_tiny_dict.txt", "models/v6_tiny/ppocrv6_tiny_dict.txt"),
+    ("src/EfootballBot/models/yolo/yolo26n.onnx", "models/yolo/yolo26n.onnx"),
+    ("src/EfootballBot/models/yolo/classes.txt", "models/yolo/classes.txt"),
+    ("v2/vendor/onnxruntime.dll", "onnxruntime.dll"),
+    ("v2/vendor/vigem_client.dll", "vigem_client.dll"),
+    ("tools/xinput-proxy/xinput1_3.dll", "xinput1_3.dll"),
+    ("tools/xinput-proxy/xinput1_4.dll", "xinput1_4.dll"),
+    ("assets/ViGEmBusSetup.exe", "ViGEmBusSetup.exe"),
+];
+const INT8_RESOURCES: &[(&str, &str)] = &[
+    ("src/EfootballBot/models/v6/int8/PP-OCRv6_det_small_int8.onnx", "models/v6/int8/PP-OCRv6_det_small_int8.onnx"),
+    ("src/EfootballBot/models/v6/int8/PP-OCRv6_rec_small_int8.onnx", "models/v6/int8/PP-OCRv6_rec_small_int8.onnx"),
+];
+
+fn validate_release_input(path: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Read};
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file() || meta.len() == 0 {
+        return Err(Error::new(ErrorKind::InvalidData, "must be a nonempty regular file"));
+    }
+    let mut header = [0u8; 64];
+    let mut file = std::fs::File::open(path)?;
+    let read = file.read(&mut header)?;
+    if header[..read].starts_with(b"version https://git-lfs.github.com/spec/v1") {
+        return Err(Error::new(ErrorKind::InvalidData, "not hydrated: Git LFS pointer"));
+    }
+    if path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| matches!(ext, "dll" | "exe"))
+        && !header[..read].starts_with(b"MZ")
+    {
+        return Err(Error::new(ErrorKind::InvalidData, "expected a Windows binary"));
+    }
+    Ok(())
+}
+
+/// Prune only build-owned staging, without following directory links. Leave only the
+/// explicit manifest so old workers or unrelated files cannot enter either package.
+fn prune_release_stage(
+    dir: &Path, root: &Path, expected: &[PathBuf],
+) -> std::io::Result<()> {
+    if dir == root {
+        if let Ok(meta) = std::fs::symlink_metadata(dir) {
+            if !meta.file_type().is_dir() {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "staging root must be a real directory"));
+            }
+        }
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let abs = entry.path();
+        let rel = abs.strip_prefix(root).expect("stage traversal");
+        let kind = entry.file_type()?;
+        if kind.is_dir() && expected.iter().any(|p| p != rel && p.starts_with(rel)) {
+            prune_release_stage(&abs, root, expected)?;
+        } else if kind.is_file() && expected.iter().any(|p| p == rel) {
+            // Expected files will be copied and verified below.
+        } else if kind.is_dir() {
+            std::fs::remove_dir_all(&abs)?;
+        } else {
+            // directory symlinks require remove_dir on Windows; never recurse into them.
+            std::fs::remove_file(&abs).or_else(|err| {
+                if kind.is_symlink() && cfg!(windows) { std::fs::remove_dir(&abs) } else { Err(err) }
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn stage_release_resources(repo: &Path, stage: &Path) -> Result<(), String> {
+    let mut mapping = REQUIRED_RESOURCES.to_vec();
+    if INT8_RESOURCES.iter().any(|(src, _)| std::fs::symlink_metadata(repo.join(src)).is_ok()) {
+        mapping.extend_from_slice(INT8_RESOURCES);
+    }
+    for (src, _) in REQUIRED_RESOURCES.iter().chain(INT8_RESOURCES) {
+        println!("cargo:rerun-if-changed={}", repo.join(src).display());
+    }
+    let changelog = repo.join("CHANGELOG.md");
+    println!("cargo:rerun-if-changed={}", changelog.display());
+    validate_release_input(&changelog).map_err(|e| format!("CHANGELOG.md: {e}"))?;
+    for (src, _) in &mapping {
+        validate_release_input(&repo.join(src)).map_err(|e| format!("{src}: {e}"))?;
+    }
+    std::fs::create_dir_all(stage).map_err(|e| format!("create resource staging: {e}"))?;
+    let expected: Vec<_> = mapping.iter().map(|(_, dst)| PathBuf::from(dst)).collect();
+    prune_release_stage(stage, stage, &expected).map_err(|e| format!("clean resource staging: {e}"))?;
+    for (src, dst) in mapping {
+        let source = repo.join(src);
+        let target = stage.join(dst);
+        copy_file_if_needed(&source, &target).map_err(|e| format!("copy {src}: {e}"))?;
+        let source_bytes = std::fs::read(&source).map_err(|e| format!("verify {src}: {e}"))?;
+        let staged_bytes = std::fs::read(&target).map_err(|e| format!("verify {dst}: {e}"))?;
+        if source_bytes != staged_bytes {
+            return Err(format!("staged bytes do not match {src}"));
+        }
+    }
+    Ok(())
+}
+
 /// 把打包要用的模型与 DLL 复制到 `src-tauri/resources/`。
 ///
 /// 只做「内容一致才跳过」：大小相同且逐字节相同才不复制；
@@ -89,6 +192,13 @@ fn stage_resources() {
         return;
     };
     let stage = manifest.join("resources");
+
+    let windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
+    let release = std::env::var("PROFILE").as_deref() == Ok("release");
+    if windows && release {
+        stage_release_resources(repo, &stage).unwrap_or_else(|why| panic!("发布打包资源不完整或校验失败：{why}"));
+        return;
+    }
 
     // 模型（C# 工程是唯一真源；这里只搬路径，不产生第二份维护点）。
     stage_dir(
@@ -357,4 +467,49 @@ mod tests {
         assert!(!dst.join("sub").exists(), "源已删的目录要剪掉");
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    fn mock_release_sources(root: &Path) {
+        for (src, _) in REQUIRED_RESOURCES {
+            let path = root.join(src);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"MZ-synthetic-fixture").unwrap();
+        }
+        std::fs::write(root.join("CHANGELOG.md"), b"synthetic notes").unwrap();
+    }
+
+    #[test]
+    fn release_never_substitutes_stale_files_for_missing_sources() {
+        let root = tmpdir("release-missing");
+        let stage = root.join("stage");
+        mock_release_sources(&root);
+        std::fs::create_dir(&stage).unwrap();
+        let (src, dst) = REQUIRED_RESOURCES[0];
+        std::fs::remove_file(root.join(src)).unwrap();
+        let stale = stage.join(dst);
+        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        std::fs::write(&stale, b"old file").unwrap();
+        assert!(stage_release_resources(&root, &stage).unwrap_err().contains(src));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn release_staging_prunes_unlisted_files_and_verifies_copy() {
+        let root = tmpdir("release-allowlist");
+        let stage = root.join("stage");
+        mock_release_sources(&root);
+        std::fs::create_dir_all(stage.join("models/v6")).unwrap();
+        std::fs::write(stage.join("vision-svc.exe"), b"old").unwrap();
+        std::fs::write(stage.join("models/v6/unrelated"), b"old").unwrap();
+        stage_release_resources(&root, &stage).unwrap();
+        assert!(!stage.join("vision-svc.exe").exists());
+        assert!(!stage.join("models/v6/unrelated").exists());
+        for (src, dst) in REQUIRED_RESOURCES {
+            assert_eq!(std::fs::read(root.join(src)).unwrap(), std::fs::read(stage.join(dst)).unwrap());
+        }
+        let (binary, _) = REQUIRED_RESOURCES.iter().find(|(_, dst)| dst.ends_with(".dll")).unwrap();
+        std::fs::write(root.join(binary), b"version https://git-lfs.github.com/spec/v1").unwrap();
+        assert!(stage_release_resources(&root, &stage).unwrap_err().contains("Git LFS pointer"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
 }

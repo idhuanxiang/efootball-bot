@@ -63,11 +63,11 @@ pub fn accelerator_ports() -> HashSet<u16> {
 /// 当前在跑的游戏 PID 列表（0 个 = 游戏没开）。
 #[cfg(windows)]
 pub fn game_pids() -> Vec<u32> {
-    let mut out = Vec::new();
-    for name in GAME_PROCESS_NAMES {
-        out.extend(process_ids_by_name(name));
-    }
-    out
+    let snapshot = process_snapshot();
+    GAME_PROCESS_NAMES
+        .into_iter()
+        .flat_map(|name| matching_pids(&snapshot, name))
+        .collect()
 }
 
 /// 正在运行的加速器/代理进程名（空 = 没有）。命中 5 秒缓存。
@@ -84,12 +84,13 @@ pub fn running_accelerators() -> Vec<String> {
             }
         }
     }
-    let mut hit = Vec::new();
-    for name in ACCELERATOR_PROCESS_NAMES {
-        if !process_ids_by_name(name).is_empty() {
-            hit.push(name.to_string());
-        }
-    }
+    let snapshot = process_snapshot();
+    // Preserve configured display ordering and aliases.
+    let hit: Vec<String> = ACCELERATOR_PROCESS_NAMES
+        .into_iter()
+        .filter(|name| matching_pids(&snapshot, name).next().is_some())
+        .map(str::to_string)
+        .collect();
     if let Ok(mut guard) = CACHE.lock() {
         *guard = Some((now, hit.clone()));
     }
@@ -149,12 +150,24 @@ pub fn process_name_of_pid(pid: u32) -> Option<String> {
 /// 按进程名（不含 `.exe`，大小写不敏感）查 PID 列表。`game_ping` 也用它。
 #[cfg(windows)]
 pub(crate) fn process_ids_by_name(name: &str) -> Vec<u32> {
+    matching_pids(&process_snapshot(), name).collect()
+}
+
+#[cfg(any(windows, test))]
+fn matching_pids<'a>(snapshot: &'a [(u32, String)], name: &str) -> impl Iterator<Item = u32> + 'a {
+    let want = name.strip_suffix(".exe").unwrap_or(name).to_lowercase();
+    snapshot
+        .iter()
+        .filter_map(move |(pid, base)| (base == &want).then_some(*pid))
+}
+
+#[cfg(windows)]
+fn process_snapshot() -> Vec<(u32, String)> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
-    let want = name.strip_suffix(".exe").unwrap_or(name).to_lowercase();
     let mut out = Vec::new();
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
@@ -172,9 +185,7 @@ pub(crate) fn process_ids_by_name(name: &str) -> Vec<u32> {
                     .or_else(|| exe.strip_suffix(".EXE"))
                     .unwrap_or(&exe)
                     .to_lowercase();
-                if base == want {
-                    out.push(entry.th32ProcessID);
-                }
+                out.push((entry.th32ProcessID, base));
                 if Process32NextW(snap, &mut entry).is_err() {
                     break;
                 }
@@ -226,13 +237,14 @@ fn cached_ports() -> (HashSet<u16>, HashSet<u16>) {
         }
     }
     let port_to_pid = port_to_pid();
+    let snapshot = process_snapshot();
     let game_pids: HashSet<u32> = GAME_PROCESS_NAMES
         .iter()
-        .flat_map(|n| process_ids_by_name(n))
+        .flat_map(|n| matching_pids(&snapshot, n))
         .collect();
     let accel_pids: HashSet<u32> = ACCELERATOR_PROCESS_NAMES
         .iter()
-        .flat_map(|n| process_ids_by_name(n))
+        .flat_map(|n| matching_pids(&snapshot, n))
         .collect();
     let mut game = HashSet::new();
     let mut relay = HashSet::new();
@@ -430,4 +442,27 @@ pub fn local_ipv4() -> HashSet<IpAddr> {
 #[must_use]
 pub fn process_name_of_pid(_pid: u32) -> Option<String> {
     None
+}
+
+#[cfg(test)]
+mod process_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn matching_preserves_order_and_case_insensitive_aliases() {
+        let snapshot = vec![
+            (2, "uu".to_string()),
+            (5, "netch".to_string()),
+            (7, "uu".to_string()),
+        ];
+        assert_eq!(
+            matching_pids(&snapshot, "UU.exe").collect::<Vec<_>>(),
+            vec![2, 7]
+        );
+        assert_eq!(
+            matching_pids(&snapshot, "Netch").collect::<Vec<_>>(),
+            vec![5]
+        );
+        assert!(matching_pids(&snapshot, "unlisted").next().is_none());
+    }
 }

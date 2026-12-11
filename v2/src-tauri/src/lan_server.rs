@@ -210,7 +210,6 @@ fn server_url(port: u16, ip_host: Option<std::net::IpAddr>, token: &str) -> Stri
         if let Some(ip) = ip_host {
             url.set_ip_host(ip).expect("IPv4 host for an HTTP URL");
         }
-        url.query_pairs_mut().append_pair("t", token);
     }
     url.into()
 }
@@ -376,7 +375,7 @@ fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &str) 
         _ => "OK",
     };
     let resp = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(resp.as_bytes());
@@ -391,15 +390,17 @@ fn lan_ipv4() -> Option<std::net::IpAddr> {
 }
 
 fn token_of(req: &Request) -> String {
-    // 查询串 ?t=xxx 或 X-Token 头。
-    let mut url = tauri::Url::parse("http://localhost/").expect("fixed HTTP URL");
-    url.set_query(Some(&req.query));
-    if let Some((_, value)) = url.query_pairs().find(|(key, _)| key == "t") {
-        return value.into_owned();
-    }
+    // 浏览器用转义头支持中文等字符；不再从 URL 取控制令牌。
     for (k, v) in &req.headers {
         if k == "x-token" {
             return v.clone();
+        }
+        if k == "x-token-encoded" {
+            let mut url = tauri::Url::parse("http://localhost/").expect("fixed HTTP URL");
+            url.set_query(Some(&format!("token={v}")));
+            if let Some((_, value)) = url.query_pairs().find(|(key, _)| key == "token") {
+                return value.into_owned();
+            };
         }
     }
     String::new()
@@ -451,11 +452,9 @@ fn handle_connection(
     let token = token.as_str();
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => {
-            if let Some((code, msg)) = authorize(&req, token, false) {
-                respond(&mut stream, code, "text/plain", &msg);
-                return;
-            }
-            respond(&mut stream, 200, "text/html", &status_page(ctrl));
+            // Only a static login/control shell is public; every status, log and
+            // command request still passes its existing authorization gate.
+            respond(&mut stream, 200, "text/html", status_page());
         }
         ("GET", "/api/status") => {
             if let Some((code, msg)) = authorize(&req, token, false) {
@@ -517,37 +516,31 @@ fn json_err(msg: &str) -> String {
     serde_json::json!({ "error": msg }).to_string()
 }
 
-fn escape_html(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
-
-fn status_page(ctrl: &Arc<LanControl>) -> String {
-    let s = ctl_status(ctrl);
-    format!(
-        r#"<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8"><title>eFootball Bot v2 · LAN 监控</title></head>
+fn status_page() -> &'static str {
+    r#"<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8"><title>eFootball Bot v2 · LAN 监控</title></head>
 <body><h1>eFootball Bot v2</h1>
-<p>状态：{} · 模式：{} · 场次：{}（关键 {}）· 满级：{} · 段位：{}</p>
-<p>{}</p>
+<p>局域网访问请单独输入监控令牌，不要在公共网络使用。</p>
+<p><input id="token" type="password" autocomplete="off" aria-label="监控令牌"><button id="connect">连接</button></p>
 <p><button onclick="cmd('pause')">暂停</button> <button onclick="cmd('resume')">继续</button> <button onclick="cmd('stop')">停止</button> <button onclick="cmd('step')">单步</button></p>
 <pre id="log"></pre>
 <script>
-const q = new URLSearchParams(location.search); const t = q.get('t') || '';
-async function cmd(a) {{ const r = await fetch('/api/command?t=' + encodeURIComponent(t), {{method:'POST', headers:{{'Content-Type':'application/json'}}, body: JSON.stringify({{action:a}})}}); document.getElementById('log').textContent = await r.text(); }}
-async function refresh() {{ const r = await fetch('/api/status?t=' + encodeURIComponent(t)); document.getElementById('log').textContent = await r.text(); }}
+let token = '';
+function headers() { return token ? {'X-Token-Encoded': encodeURIComponent(token)} : {}; }
+async function show(path, options) {
+    try {
+        const r = await fetch(path, {...options, cache:'no-store'});
+        document.getElementById('log').textContent = await r.text();
+    } catch (_) { document.getElementById('log').textContent = '连接失败'; }
+}
+async function cmd(a) {
+    await show('/api/command', {method:'POST',headers:{...headers(),'Content-Type':'application/json'},body:JSON.stringify({action:a})});
+}
+async function refresh() { await show('/api/status', {headers:headers()}); }
+document.getElementById('connect').onclick = () => {
+    const field = document.getElementById('token'); token = field.value; field.value = ''; refresh();
+};
 setInterval(refresh, 2000); refresh();
-</script></body></html>"#,
-        if s.running { "运行中" } else { "未运行" },
-        escape_html(s.active_scenario.as_deref().unwrap_or("—")),
-        s.matches_done,
-        s.key_matches,
-        s.maxed_count,
-        s.division,
-        escape_html(s.last_error.as_deref().unwrap_or("无错误")),
-    )
+</script></body></html>"#
 }
 
 #[cfg(test)]
@@ -559,11 +552,8 @@ mod tests {
 
     fn get(port: u16, path: &str, token: Option<&str>) -> (u16, String) {
         let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        let target = match token {
-            Some(t) => format!("{path}?t={t}"),
-            None => path.to_string(),
-        };
-        let req = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        let header = token.map(|value| format!("X-Token-Encoded: {value}\r\n")).unwrap_or_default();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{header}Connection: close\r\n\r\n");
         s.write_all(req.as_bytes()).unwrap();
         let mut out = String::new();
         let _ = s.read_to_string(&mut out);
@@ -578,13 +568,10 @@ mod tests {
 
     fn post(port: u16, action: &str, token: Option<&str>) -> (u16, String) {
         let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        let body = format!("{{\"action\":\"{action}\"}}");
-        let target = match token {
-            Some(t) => format!("/api/command?t={t}"),
-            None => "/api/command".to_string(),
-        };
+        let header = token.map(|value| format!("X-Token-Encoded: {value}\r\n")).unwrap_or_default();
+        let body = format!(r#"{{"action":"{action}"}}"#);
         let req = format!(
-            "POST {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST /api/command HTTP/1.1\r\nHost: 127.0.0.1\r\n{header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         s.write_all(req.as_bytes()).unwrap();
@@ -646,12 +633,14 @@ mod tests {
     }
 
     #[test]
-    fn lan_status_url_round_trips_reserved_token_characters() {
+    fn lan_share_url_is_credential_free_and_header_handles_reserved_characters() {
         let host = BotHost::new();
         let server = LanServer::start(host.lan_control(), 0, " a+b&?# 汉 ".into()).unwrap();
         let url = tauri::Url::parse(server.url()).unwrap();
-        let encoded = url.query().unwrap().strip_prefix("t=").unwrap();
-        assert_eq!(post(server.port(), "pause", Some(encoded)).0, 200);
+        assert!(url.query().is_none() && url.fragment().is_none());
+        let (_, landing) = get(server.port(), "/", None);
+        assert!(landing.contains("监控令牌") && !landing.contains("汉"));
+        assert_eq!(post(server.port(), "pause", Some("%20a%2Bb%26%3F%23%20%E6%B1%89%20")).0, 200);
     }
 
     #[test]
@@ -661,11 +650,6 @@ mod tests {
         assert!(tauri::Url::parse(server.url()).unwrap().query().is_none());
         assert_eq!(get(server.port(), "/api/status", None).0, 200);
         assert_eq!(post(server.port(), "pause", None).0, 403);
-    }
-
-    #[test]
-    fn status_text_escapes_html() {
-        assert_eq!(escape_html("<b>&\"'</b>"), "&lt;b&gt;&amp;&quot;&#39;&lt;/b&gt;");
     }
 
     #[test]
@@ -688,7 +672,7 @@ mod tests {
         let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let body = r#"{"action":"pause"}"#;
         let head = format!(
-            "POST /api/command?t=secret HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "POST /api/command HTTP/1.1\r\nX-Token: secret\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
         s.write_all(head.as_bytes()).unwrap();

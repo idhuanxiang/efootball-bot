@@ -270,6 +270,8 @@ pub struct MatchBrain {
     queue: VecDeque<BotAction>,
     /// 队列所属的界面；页面变了就丢弃队列。
     queue_ctx: Option<PageKind>,
+    /// Position-independent OCR identity for a popup-owned sequence.
+    queue_dialog_text: Option<Vec<String>>,
     main_menu_lowered: bool,
     /// 当前同页 streak 的起始时刻（墙钟逃生用：B9）。
     streak_since: Option<Instant>,
@@ -315,6 +317,7 @@ impl MatchBrain {
             allow_match_skip: true,
             queue: VecDeque::new(),
             queue_ctx: None,
+            queue_dialog_text: None,
             main_menu_lowered: false,
             streak_since: None,
             escape_back_at: None,
@@ -820,6 +823,15 @@ impl MatchBrain {
     /// 仅同步界面流程状态（`last_*_at`、`in_settlement_chain`），供引擎每拍无条件调用。
     /// 不递增 `screen_streak`（由 `decide_with_probes` 独占更新）。
     pub fn observe_page(&mut self, page: PageKind, obs: &Observation) {
+        if let Some(before) = &self.queue_dialog_text {
+            // Intervening pages can be handled by another arbiter without ever
+            // reaching decide_classified. Invalidate popup input here too.
+            if obs.evidence_stale || obs.mostly_black || self.queue_ctx != Some(page)
+                || *before != Self::dialog_sequence_text(obs)
+            {
+                self.clear_sequence();
+            }
+        }
         if page != PageKind::MainMenu {
             self.main_menu_lowered = false;
         }
@@ -861,8 +873,7 @@ impl MatchBrain {
             && (is_replay_cutscene(obs) || is_skip_overlay(obs))
             && self.replay_button_count(obs) >= 2;
         if intercepted {
-            self.queue.clear();
-            self.queue_ctx = None;
+            self.clear_sequence();
         }
         intercepted
     }
@@ -900,27 +911,24 @@ impl MatchBrain {
         }
 
         if page == PageKind::KeyMatchDialog {
-            self.queue.clear();
-            self.queue_ctx = None;
+            self.clear_sequence();
             return crate::popup_brain::PopupBrain::decide_key_match_dialog(obs);
         }
 
-        // 排队中的多步动作先打完；页面变了就丢弃队列。
+        // Popup sequences have also been checked against the current dialog text.
         if let Some(ctx) = self.queue_ctx {
             if ctx == page {
                 if let Some(action) = self.queue.pop_front() {
                     if self.queue.is_empty() {
-                        self.queue_ctx = None;
+                        self.clear_sequence();
                     }
                     return action;
                 }
-                self.queue_ctx = None;
-            } else {
-                self.queue.clear();
-                self.queue_ctx = None;
             }
+            self.clear_sequence();
         }
 
+        let text = DecisionText::new(obs);
         let in_match = self.in_match_recently();
         // ★比赛中过场快跳（C# `Decide` 开头的 `cutsceneWaiting`，2026-12-05 新规则）：
         // 比赛上下文里、无推进词、非结算页、非水印页、（无草地绿 或 无比赛 HUD）
@@ -941,11 +949,11 @@ impl MatchBrain {
             && obs.word_count() > 0
             && !is_settlement_evidence(obs)
             && !is_watermark_page(obs)
-            && !contains(obs, "下一步")
-            && !contains(obs, "继续")
-            && !contains(obs, "确定")
-            && !contains(obs, "确认")
-            && !contains(obs, "跳过比赛")
+            && !text.contains("下一步")
+            && !text.contains("继续")
+            && !text.contains("确定")
+            && !text.contains("确认")
+            && !text.contains("跳过比赛")
             && (!probes.pitch_like || !has_live_match_hud(obs))
         {
             return BotAction::Confirm.with_wait(600);
@@ -955,7 +963,7 @@ impl MatchBrain {
         // 优先级：弹窗 > 设置/难度面板 > 右下角下一步。
         // “确定/确认/OK”只在不是弹窗时才当快通道，否则交回 HasConfirm 分支走弹窗阶梯。
         {
-            let next_step_word = contains(obs, "下一步") || contains(obs, "继续");
+            let next_step_word = text.contains("下一步") || text.contains("继续");
             let popup_buttons = popup_button_count(obs, self.min_score);
             let popup_has_cancel = has_cancel_words(obs) || popup_buttons >= 2;
             let dialog_buttons = popup_buttons > 0;
@@ -987,8 +995,8 @@ impl MatchBrain {
             PageKind::MainMenu => self.decide_main_menu(obs, streak),
             PageKind::MatchHub => self.decide_match_hub(obs, streak),
             PageKind::ItemList => self.decide_item_list(streak),
-            PageKind::HasConfirm => self.decide_has_confirm(obs, streak),
-            PageKind::LeaguePage => self.decide_league_page(obs, streak),
+            PageKind::HasConfirm => self.decide_has_confirm(obs, &text, streak),
+            PageKind::LeaguePage => self.decide_league_page(obs, &text, streak),
             PageKind::LeagueSquadPage => BotAction::Back.with_wait(2500),
             PageKind::FullTime => {
                 BotAction::Confirm.with_wait(if streak >= STUCK_STREAK { 5000 } else { 2000 })
@@ -1015,10 +1023,10 @@ impl MatchBrain {
                     BotAction::Back.with_wait(2500)
                 }
             }
-            PageKind::PurchaseDialog => self.decide_purchase_dialog(streak),
+            PageKind::PurchaseDialog => self.decide_purchase_dialog(obs, streak),
             PageKind::PointsPage => self.decide_points_page(streak),
             PageKind::InMatch => self.decide_in_match(obs, probes, streak),
-            PageKind::MatchPause => self.decide_match_pause(obs),
+            PageKind::MatchPause => self.decide_match_pause(obs, &text),
             PageKind::BootSplash => {
                 if streak < BOOT_LOGIN_NAV_ROUNDS {
                     self.start_sequence(
@@ -1036,8 +1044,11 @@ impl MatchBrain {
             PageKind::GachaPage => {
                 BotAction::Back.with_wait(if streak >= STUCK_STREAK { 5000 } else { 2600 })
             }
-            PageKind::PaymentConfirmDialog => BotAction::Confirm.with_wait(2600),
-            PageKind::CampaignGridPage => self.decide_campaign_grid_page(streak),
+            // The shared fallback is here to dismiss an unclaimed payment
+            // dialog, not to buy. Never assume its default focus is Cancel.
+            // An explicitly active purchase scenario owns its confirmation.
+            PageKind::PaymentConfirmDialog => BotAction::Back.with_wait(2600),
+            PageKind::CampaignGridPage => self.decide_campaign_grid_page(obs, streak),
             PageKind::NotLoggedIn => {
                 let wait_ms = if streak >= STUCK_STREAK { 5000 } else { 3500 };
                 match probes.not_logged_in_focus {
@@ -1062,7 +1073,7 @@ impl MatchBrain {
             // C# Decide 没有 DifficultyPage 专支，落 default（Unknown 逻辑）；
             // 难度页本身由场景层先行拦截，这里只保留兜底。
             PageKind::Unknown | PageKind::DifficultyPage | PageKind::Watermark => {
-                self.decide_unknown(obs, probes, page, streak)
+                self.decide_unknown(obs, &text, probes, page, streak)
             }
             // 0 词界面一律 Wait（不盲按 B）：黑屏 / 捕获退化时按键只会雪上加霜。
             PageKind::Black => BotAction::Wait(4000),
@@ -1126,7 +1137,7 @@ impl MatchBrain {
     ///
     /// 比赛内这条链只做一件事：0.6s 一拍连按 A，直到弹窗消失；绝不挪格、绝不 B。
     /// 多按钮弹窗（btn_confirm ≥ 2）返回 `Nothing`，交给 PopupBrain 处理。
-    fn decide_has_confirm(&mut self, obs: &Observation, streak: u32) -> BotAction {
+    fn decide_has_confirm(&mut self, obs: &Observation, text: &DecisionText<'_>, streak: u32) -> BotAction {
         if is_login_reward_overlay(obs) {
             return BotAction::Confirm.with_wait(2000);
         }
@@ -1150,11 +1161,11 @@ impl MatchBrain {
         // 2026-12-05：停在周活动页，全程只有 WaitAfter(Confirm, 2000)，
         // 20 秒一步没动）。有其它模块证据时直接 B 退回。
         if has_other_module_evidence(obs)
-            && !contains(obs, "取消")
-            && !contains(obs, "关闭")
-            && !contains(obs, "确定")
-            && !contains(obs, "确认")
-            && !contains(obs, "下一步")
+            && !text.contains("取消")
+            && !text.contains("关闭")
+            && !text.contains("确定")
+            && !text.contains("确认")
+            && !text.contains("下一步")
         {
             return BotAction::Back.with_wait(2400);
         }
@@ -1162,9 +1173,9 @@ impl MatchBrain {
         if in_match
             && streak < CONFIRM_ESCAPE_STREAK
             && !has_cancel_words(obs)
-            && !contains(obs, "返回")
-            && (contains(obs, "今天的进球")
-                || contains(obs, "比赛回放")
+            && !text.contains("返回")
+            && (text.contains("今天的进球")
+                || text.contains("比赛回放")
                 || is_replay_cutscene(obs)
                 || is_skip_overlay(obs))
         {
@@ -1177,7 +1188,7 @@ impl MatchBrain {
             && streak >= CONFIRM_ESCAPE_STREAK
             && (streak - CONFIRM_ESCAPE_STREAK).is_multiple_of(5)
         {
-            return self.periodic_back(PageKind::HasConfirm, streak, CONFIRM_ESCAPE_STREAK, 5);
+            return self.periodic_back(PageKind::HasConfirm, obs, streak, CONFIRM_ESCAPE_STREAK, 5);
         }
         // 弹窗按键规则（PopupBrain 未落地前的近似：取消类字眼一律先上移再 A；
         // 挪格多轮画面未变改直接 A。难度选择页 / 启动设定窗不挪格。）
@@ -1194,8 +1205,9 @@ impl MatchBrain {
                 if streak >= CONFIRM_REPOSITION_ROUNDS {
                     return BotAction::Confirm.with_wait(popup_wait);
                 }
-                return self.start_sequence(
+                return self.start_dialog_sequence(
                     PageKind::HasConfirm,
+                    obs,
                     &[
                         BotAction::DpadUp.with_wait(250),
                         BotAction::Confirm.with_wait(popup_wait),
@@ -1208,23 +1220,23 @@ impl MatchBrain {
     }
 
     /// 联赛主页：有其它模块证据且无联赛上下文时不盲按 A。
-    fn decide_league_page(&mut self, obs: &Observation, streak: u32) -> BotAction {
-        let league_context = contains(obs, "我的联赛")
-            || contains(obs, "前往比赛")
-            || contains(obs, "下个赛季")
-            || contains(obs, "赛程表")
-            || contains(obs, "比赛记录")
-            || contains(obs, "排名")
-            || contains(obs, "兑换积分")
-            || contains(obs, "赛季纪")
-            || contains(obs, "对阵AI类别")
-            || contains(obs, "对阵玩家类别")
-            || contains(obs, "AI类别")
-            || contains(obs, "玩家类别")
-            || contains(obs, "下一步")
-            || contains(obs, "开始比赛")
-            || contains(obs, "开赛")
-            || contains(obs, "进入比赛");
+    fn decide_league_page(&mut self, obs: &Observation, text: &DecisionText<'_>, streak: u32) -> BotAction {
+        let league_context = text.contains("我的联赛")
+            || text.contains("前往比赛")
+            || text.contains("下个赛季")
+            || text.contains("赛程表")
+            || text.contains("比赛记录")
+            || text.contains("排名")
+            || text.contains("兑换积分")
+            || text.contains("赛季纪")
+            || text.contains("对阵AI类别")
+            || text.contains("对阵玩家类别")
+            || text.contains("AI类别")
+            || text.contains("玩家类别")
+            || text.contains("下一步")
+            || text.contains("开始比赛")
+            || text.contains("开赛")
+            || text.contains("进入比赛");
         if !league_context && has_other_module_evidence(obs) {
             return if streak >= STUCK_STREAK {
                 BotAction::Back.with_wait(3000)
@@ -1264,12 +1276,13 @@ impl MatchBrain {
     }
 
     /// 购买弹窗：焦点默认在取消 → 上移一格点上方带数字的确认按钮。
-    fn decide_purchase_dialog(&mut self, streak: u32) -> BotAction {
+    fn decide_purchase_dialog(&mut self, obs: &Observation, streak: u32) -> BotAction {
         if streak >= CONFIRM_ESCAPE_STREAK && (streak - CONFIRM_ESCAPE_STREAK).is_multiple_of(5) {
-            return self.periodic_back(PageKind::PurchaseDialog, streak, CONFIRM_ESCAPE_STREAK, 5);
+            return self.periodic_back(PageKind::PurchaseDialog, obs, streak, CONFIRM_ESCAPE_STREAK, 5);
         }
-        self.start_sequence(
+        self.start_dialog_sequence(
             PageKind::PurchaseDialog,
+            obs,
             &[
                 BotAction::DpadUp.with_wait(250),
                 BotAction::Confirm.with_wait(if streak >= STUCK_STREAK { 5000 } else { 2500 }),
@@ -1345,11 +1358,12 @@ impl MatchBrain {
     }
 
     /// 暂停菜单：跳过确认弹窗先于对局获胜判定；无“对局获胜”小字就 B 回比赛。
-    fn decide_match_pause(&mut self, obs: &Observation) -> BotAction {
-        if contains(obs, "确认跳过") {
+    fn decide_match_pause(&mut self, obs: &Observation, text: &DecisionText<'_>) -> BotAction {
+        if text.contains("确认跳过") {
             return if self.allow_match_skip {
-                self.start_sequence(
+                self.start_dialog_sequence(
                     PageKind::MatchPause,
+                    obs,
                     &[
                         BotAction::DpadUp.with_wait(250),
                         BotAction::Confirm.with_wait(2600),
@@ -1359,17 +1373,18 @@ impl MatchBrain {
                 BotAction::Back.with_wait(2600)
             };
         }
-        if self.allow_match_skip && contains(obs, "对局获胜") {
+        if self.allow_match_skip && text.contains("对局获胜") {
             return BotAction::Confirm.with_wait(2600);
         }
         BotAction::Back.with_wait(2600)
     }
 
     /// 活动奖励网格页：底部「继续」即默认焦点，直接 A 推进。
-    fn decide_campaign_grid_page(&mut self, streak: u32) -> BotAction {
+    fn decide_campaign_grid_page(&mut self, obs: &Observation, streak: u32) -> BotAction {
         if streak >= CONFIRM_ESCAPE_STREAK && (streak - CONFIRM_ESCAPE_STREAK).is_multiple_of(5) {
             return self.periodic_back(
                 PageKind::CampaignGridPage,
+                obs,
                 streak,
                 CONFIRM_ESCAPE_STREAK,
                 5,
@@ -1384,7 +1399,7 @@ impl MatchBrain {
     /// 先连看 3 拍（`UNKNOWN_PROBE_A_STREAK`）再动手。
     fn decide_unknown(
         &mut self,
-        obs: &Observation,
+        obs: &Observation, text: &DecisionText<'_>,
         probes: &ScreenProbes,
         page: PageKind,
         streak: u32,
@@ -1451,7 +1466,7 @@ impl MatchBrain {
             if !(streak - escape_at).is_multiple_of(5) {
                 return BotAction::Wait(1200);
             }
-            return self.periodic_back(page, streak, escape_at, 2);
+            return self.periodic_back(page, obs, streak, escape_at, 2);
         }
         // 比赛上下文里认不出、但画面确实有字：当过场处理快按 A，
         // 绝不掉进 Wait(4000) 干等 4 秒（668de24 新增兜底）。
@@ -1481,10 +1496,40 @@ impl MatchBrain {
             && (!probes.has_pixels || probes.skip_banner_green)
     }
 
+    fn clear_sequence(&mut self) {
+        self.queue.clear();
+        self.queue_ctx = None;
+        self.queue_dialog_text = None;
+    }
+
+    pub(crate) fn dialog_sequence_text(obs: &Observation) -> Vec<String> {
+        let mut text: Vec<_> = obs.words.iter()
+            .map(|word| crate::ocr_norm::normalize_text(&word.text))
+            .filter(|word| !word.is_empty())
+            .collect();
+        text.sort_unstable();
+        text.dedup();
+        text
+    }
+
+    fn start_dialog_sequence(&mut self, ctx: PageKind, obs: &Observation, seq: &[BotAction]) -> BotAction {
+        let action = self.start_sequence(ctx, seq);
+        if self.queue_ctx.is_some() {
+            let text = Self::dialog_sequence_text(obs);
+            if text.is_empty() {
+                self.clear_sequence();
+            } else {
+                self.queue_dialog_text = Some(text);
+            }
+        }
+        action
+    }
+
     /// 开始一个多步动作序列，返回第一拍，其余排进队列。
     /// 空序列是调用方 bug：正式守卫直接返回 `Nothing`（release 下
     /// `seq[1..]` 会 panic，`debug_assert!` 拦不住）。
     fn start_sequence(&mut self, ctx: PageKind, seq: &[BotAction]) -> BotAction {
+        self.clear_sequence();
         if seq.is_empty() {
             return BotAction::Nothing;
         }
@@ -1503,6 +1548,7 @@ impl MatchBrain {
     fn periodic_back(
         &mut self,
         ctx: PageKind,
+        obs: &Observation,
         streak: u32,
         threshold: u32,
         period: u32,
@@ -1512,14 +1558,16 @@ impl MatchBrain {
             && (k - (BACK_FAIL_ESCALATIONS - 1)).is_multiple_of(BACK_FAIL_ESCALATIONS);
         if escalate {
             // C# `GamepadBackAfterConfirm, 3000`（Up 250ms 间隔同 `PadUpConfirm` 口径）。
-            self.start_sequence(
-                ctx,
-                &[
-                    BotAction::DpadUp.with_wait(250),
-                    BotAction::Confirm,
-                    BotAction::Back.with_wait(3000),
-                ],
-            )
+            let sequence = [
+                BotAction::DpadUp.with_wait(250),
+                BotAction::Confirm,
+                BotAction::Back.with_wait(3000),
+            ];
+            if matches!(ctx, PageKind::HasConfirm | PageKind::PurchaseDialog) {
+                self.start_dialog_sequence(ctx, obs, &sequence)
+            } else {
+                self.start_sequence(ctx, &sequence)
+            }
         } else {
             // C# `GamepadBack, 2400`。
             BotAction::Back.with_wait(2400)
@@ -1586,6 +1634,26 @@ fn text_lines(obs: &Observation) -> Vec<TextLine> {
             }
         })
         .collect()
+}
+
+/// Read-only cache scoped to a single decision. Reuse the exact per-word
+/// normalization used by the old matcher, not Observation's distinct
+/// whole-string normalization. Never share it across frames or rereads.
+struct DecisionText<'a> {
+    obs: &'a Observation,
+    joined: OnceCell<String>,
+    lower: OnceCell<String>,
+}
+
+impl<'a> DecisionText<'a> {
+    fn new(obs: &'a Observation) -> Self {
+        Self { obs, joined: OnceCell::new(), lower: OnceCell::new() }
+    }
+
+    fn contains(&self, needle: &str) -> bool {
+        let joined = self.joined.get_or_init(|| compact_joined(self.obs));
+        contains_compact(joined, needle, Some(&self.lower))
+    }
 }
 
 /// 阅读顺序拼接（先 y 后 x），每个词走与 C# `OcrText::Norm` 同款归一化
@@ -2168,6 +2236,20 @@ mod tests {
         Observation {
             words,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn decision_text_has_exact_parity_with_uncached_matching() {
+        let o = obs(vec![
+            w("劇情", 0.10, 0.13), w("關鍵", 0.35, 0.13), w("比賽", 0.5, 0.13),
+            w("0K", 0.43, 0.6), w("TEAM Effort", 0.7, 0.65), w("Ｎｅｘｔ", 0.5, 0.76),
+            w("跳过比赛！", 0.5, 0.88),
+        ]);
+        let cache = DecisionText::new(&o);
+        for needle in ["剧情", "关键比赛", "關鍵比賽", "0k", "TEAMEFFORT", "next", "跳过比赛",
+            "不相关", "NEXT STEP", "A", ""] {
+            assert_eq!(cache.contains(needle), contains(&o, needle), "{needle}");
         }
     }
 

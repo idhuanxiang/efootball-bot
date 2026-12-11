@@ -111,8 +111,9 @@ pub struct PickDir {
 /// 手动停止反馈包（`manual_stop_report`）。
 #[derive(Debug, Clone, Serialize)]
 pub struct ManualStopReport {
-    /// 截图路径；无可用画面帧时为空字符串（见 `message`）。
+    /// Legacy field: the screenshot exists only inside the feedback archive.
     pub shot_path: String,
+    pub has_screenshot: bool,
     pub zip_path: String,
     pub message: String,
 }
@@ -2163,6 +2164,106 @@ pub fn pad_backend_status(host: State<'_, BotHost>, app: AppHandle) -> PadBacken
     }
 }
 
+#[cfg(any(test, target_os = "windows"))]
+static PROXY_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A closed-file transaction in the destination volume. Keep the scratch directory
+/// if recovery fails, so the error can name the original files' recovery location.
+#[cfg(any(test, target_os = "windows"))]
+struct ProxyFileTransaction {
+    scratch: PathBuf,
+    changes: Vec<(PathBuf, Option<PathBuf>)>,
+    retain: bool,
+}
+
+#[cfg(any(test, target_os = "windows"))]
+impl ProxyFileTransaction {
+    fn new(bin: &Path) -> Result<Self, String> {
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?.as_nanos();
+        let scratch = bin.join(format!(".eb-proxy-{}-{nonce}", std::process::id()));
+        fs::create_dir(&scratch).map_err(|e| format!("创建代理暂存目录失败：{e}"))?;
+        Ok(Self { scratch, changes: vec![], retain: false })
+    }
+
+    /// `staged` has already been written/verified. Nothing is written directly
+    /// to the destination, and the previous file survives until commit.
+    fn replace(&mut self, dst: &Path, staged: Option<&Path>) -> Result<(), String> {
+        let old = if proxy_regular_file(dst)? {
+            let old = self.scratch.join(format!("previous-{}", self.changes.len()));
+            fs::rename(dst, &old).map_err(|e| format!("移动原文件 {} 失败：{e}", dst.display()))?;
+            Some(old)
+        } else {
+            None
+        };
+        self.changes.push((dst.to_path_buf(), old));
+        if let Some(staged) = staged {
+            fs::rename(staged, dst).map_err(|e| format!("写入 {} 失败：{e}", dst.display()))?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, result: Result<(), String>) -> Result<(), String> {
+        let Err(error) = result else { return Ok(()) };
+        let mut failures = Vec::new();
+        for (dst, old) in self.changes.iter().rev() {
+            let restored = (|| -> Result<(), String> {
+                if proxy_regular_file(dst)? {
+                    fs::remove_file(dst).map_err(|e| e.to_string())?;
+                }
+                if let Some(old) = old {
+                    fs::rename(old, dst).map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = restored {
+                failures.push(format!("{}: {err}", dst.display()));
+            }
+        }
+        if failures.is_empty() {
+            Err(format!("{error}；未完成的代理操作已回滚"))
+        } else {
+            self.retain = true;
+            Err(format!("{error}；部分文件无法回滚：{}；请保留恢复目录 {}", failures.join("；"), self.scratch.display()))
+        }
+    }
+}
+
+#[cfg(any(test, target_os = "windows"))]
+impl Drop for ProxyFileTransaction {
+    fn drop(&mut self) {
+        if !self.retain {
+            let _ = fs::remove_dir_all(&self.scratch);
+        }
+    }
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn proxy_regular_file(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => Ok(true),
+        Ok(_) => Err(format!("不是普通文件，未修改：{}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("检查 {} 失败：{e}", path.display())),
+    }
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn proxy_owned(path: &Path, receipt: &Path, bundled: Option<&Path>) -> Result<bool, String> {
+    if !proxy_regular_file(path)? {
+        return Ok(false);
+    }
+    let actual = sha256_file(path)?;
+    if proxy_regular_file(receipt)? {
+        let expected = fs::read_to_string(receipt).map_err(|e| format!("读取代理安装记录失败：{e}"))?;
+        return Ok(expected.trim() == actual);
+    }
+    // Compatibility: an older install without an ownership record is accepted
+    // only if its bytes exactly match the current packaged proxy.
+    Ok(bundled.and_then(|src| sha256_file(src).ok()).is_some_and(|digest| digest == actual))
+}
+
 /// 投放 xinput 代理 DLL（`proxy_install`）：源优先取随包 Resources
 /// （`xinput1_3.dll` / `xinput1_4.dll`，安装完即可用），再回退 exe 同级；
 /// 两处都没有时返回明确的 Err，不静默成功。
@@ -2218,43 +2319,43 @@ dir = dir.display()
         if let Some(s14) = src14 {
             sources.push((s14, PROXY_DLLS[1]));
         }
-        for (src, name) in sources {
-            let dst = bin.join(name);
-            let bak = PathBuf::from(format!("{}.bak", dst.display()));
-            if dst.is_file() && !bak.exists() && !is_own_proxy_dll(&dst) {
-                fs::copy(&dst, &bak).map_err(|e| format!("备份原 {name} 失败：{e}"))?;
-            }
-            if let Err(e) = fs::copy(&src, &dst) {
-                // 游戏正在运行时 DLL 被映射，直接覆盖会失败：改名让位再写。
-                if dst.is_file() {
-                    let moved = if bak.exists() || is_own_proxy_dll(&dst) {
-                        bin.join(format!(
-                            "{}.old.{}",
-                            name,
-                            SystemTime::now()
-                                .duration_since(SystemTime::UNIX_EPOCH)
-                                .map_or(0, |d| d.as_secs())
-                        ))
-                    } else {
-                        bak
-                    };
-                    fs::rename(&dst, &moved).map_err(|e2| {
-                        format!("投放 {name} 失败（原文件让位失败：{e2}，复制错误：{e}）")
-                    })?;
-                    fs::copy(&src, &dst).map_err(|e2| format!("投放 {name} 失败：{e2}"))?;
-                } else {
-                    return Err(format!("投放 {name} 失败：{e}"));
+        let _guard = PROXY_FILE_LOCK.lock().map_err(|_| "代理文件锁异常")?;
+        let mut txn = ProxyFileTransaction::new(&bin)?;
+        let result = (|| -> Result<(), String> {
+            for (src, name) in sources {
+                let dst = bin.join(name);
+                let bak = bin.join(format!("{name}.bak"));
+                let receipt = bin.join(format!("{name}.eb-installed"));
+                let staged = txn.scratch.join(name);
+                fs::copy(&src, &staged).map_err(|e| format!("暂存 {name} 失败：{e}"))?;
+                let digest = sha256_file(&src)?;
+                verify_sha256(&staged, &digest, name)?;
+                if proxy_regular_file(&dst)? && !proxy_owned(&dst, &receipt, Some(&src))? {
+                    if proxy_regular_file(&bak)? {
+                        return Err(format!("{name} 不属于当前代理且已有备份；未覆盖，请检查游戏目录"));
+                    }
+                    let pending_backup = txn.scratch.join(format!("{name}.backup"));
+                    fs::copy(&dst, &pending_backup).map_err(|e| format!("备份 {name} 失败：{e}"))?;
+                    verify_sha256(&pending_backup, &sha256_file(&dst)?, name)?;
+                    txn.replace(&bak, Some(&pending_backup))?;
                 }
+                let pending_receipt = txn.scratch.join(format!("{name}.receipt"));
+                fs::write(&pending_receipt, digest).map_err(|e| format!("暂存代理安装记录失败：{e}"))?;
+                txn.replace(&dst, Some(&staged))?;
+                txn.replace(&receipt, Some(&pending_receipt))?;
             }
-        }
-        // 必须带 .exe：代理侧 `ProcessIsTarget` 用 GetModuleFileNameW 取到的
-        // 文件名（含扩展名）做 _wcsicmp 精确比对，写成 "eFootball" 永远不相等，
-        // 表现为「DLL 已加载但进程=非目标」：不接管、不写心跳，游戏里按键全无反应。
-        // C# 版这里写的是 "eFootball.exe"（MainWindow.Settings.cs 的 exeName）。
-        let ini = format!(
-"[proxy]\nTargetProcess={PROXY_TARGET_PROCESS}\nTargetId=1\nSharedName={PAD_SHARED_NAME}\nEnable=1\nLog=1\nCounterHook=1\nHeartbeatTimeoutMs=1500\n"
-);
-        fs::write(bin.join(PROXY_INI), ini).map_err(|e| format!("写 {PROXY_INI} 失败：{e}"))?;
+            let ini_path = bin.join(PROXY_INI);
+            if !proxy_regular_file(&ini_path)? {
+                let ini = format!(
+                    "[proxy]\nTargetProcess={PROXY_TARGET_PROCESS}\nTargetId=1\nSharedName={PAD_SHARED_NAME}\nEnable=1\nLog=1\nCounterHook=1\nHeartbeatTimeoutMs=1500\n"
+                );
+                let staged = txn.scratch.join(PROXY_INI);
+                fs::write(&staged, ini).map_err(|e| format!("暂存 {PROXY_INI} 失败：{e}"))?;
+                txn.replace(&ini_path, Some(&staged))?;
+            }
+            Ok(())
+        })();
+        txn.finish(result)?;
         Ok(OkMessage {
             ok: true,
             message: format!(
@@ -2322,14 +2423,14 @@ fn vigem_install_driver_inner(host: &BotHost, app: &AppHandle) -> Result<OkMessa
     }
 }
 
-/// 撤回 xinput 代理 DLL（`proxy_remove`）：删代理 DLL + ini + 日志；
+/// 撤回 xinput 代理 DLL（`proxy_remove`）：只操作确认归属的 DLL；保留 INI 与日志。
 /// 只有非本程序代理的原始 `.bak` 才还原（与 C# `BtnProxyRemove_Click` 同款）。
 /// 目录里本来就没有代理时返回 ok=false 说明，不报错。
 #[tauri::command(rename_all = "snake_case")]
-pub fn proxy_remove(host: State<'_, BotHost>) -> Result<OkMessage, String> {
+pub fn proxy_remove(host: State<'_, BotHost>, app: AppHandle) -> Result<OkMessage, String> {
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = host;
+        let _ = (host, app);
         Err("撤回代理 DLL 仅支持 Windows".to_string())
     }
     #[cfg(target_os = "windows")]
@@ -2337,33 +2438,53 @@ pub fn proxy_remove(host: State<'_, BotHost>) -> Result<OkMessage, String> {
         let Some(bin) = locate_game_bin_dir(&host) else {
             return Err("未定位到游戏目录：请先启动一次游戏".to_string());
         };
+        let _guard = PROXY_FILE_LOCK.lock().map_err(|_| "代理文件锁异常")?;
         let mut removed = Vec::new();
-        for name in [PROXY_DLLS[0], PROXY_DLLS[1], PROXY_INI, "xinput_proxy.log"] {
-            let p = bin.join(name);
-            if p.is_file() {
-                fs::remove_file(&p).map_err(|e| format!("删除 {name} 失败：{e}"))?;
+        let mut retained = Vec::new();
+        let mut txn = ProxyFileTransaction::new(&bin)?;
+        let result = (|| -> Result<(), String> {
+            for name in PROXY_DLLS {
+                let dst = bin.join(name);
+                let bak = bin.join(format!("{name}.bak"));
+                let receipt = bin.join(format!("{name}.eb-installed"));
+                let source = proxy_source(name, Some(&app));
+                if !proxy_owned(&dst, &receipt, source.as_deref())? {
+                    if proxy_regular_file(&dst)? {
+                        retained.push(name);
+                    }
+                    continue;
+                }
+                let pending_restore = if proxy_regular_file(&bak)? && !is_own_proxy_dll(&bak) {
+                    let staged = txn.scratch.join(format!("{name}.restore"));
+                    fs::copy(&bak, &staged).map_err(|e| format!("暂存 {name} 原始备份失败：{e}"))?;
+                    verify_sha256(&staged, &sha256_file(&bak)?, name)?;
+                    Some(staged)
+                } else {
+                    None
+                };
+                txn.replace(&dst, pending_restore.as_deref())?;
+                if pending_restore.is_some() {
+                    txn.replace(&bak, None)?;
+                }
+                txn.replace(&receipt, None)?;
                 removed.push(name);
             }
-        }
-        // 还原原始.bak（只还原“非本程序代理”的备份；本程序自己的.bak 不存在，
-        // 因为投放时 IsOwnProxyDll 的文件不会被备份）。
-        for name in PROXY_DLLS {
-            let dll = bin.join(name);
-            let bak = PathBuf::from(format!("{}.bak", dll.display()));
-            if !dll.exists() && bak.is_file() && !is_own_proxy_dll(&bak) {
-                fs::rename(&bak, &dll).map_err(|e| format!("还原 {name}.bak 失败：{e}"))?;
-                removed.push("(已还原原始 DLL)");
-            }
-        }
+            Ok(())
+        })();
+        txn.finish(result)?;
+        // INI and log may have predated this installation; leave them intact.
+        let retained_note = if retained.is_empty() { String::new() } else {
+            format!("；未动无法确认归属的 {}", retained.join("、"))
+        };
         if removed.is_empty() {
             Ok(OkMessage {
                 ok: false,
-                message: "游戏目录里没有代理 DLL，无需撤回".to_string(),
+                message: format!("没有可确认由本程序投放的代理 DLL{retained_note}"),
             })
         } else {
             Ok(OkMessage {
                 ok: true,
-                message: format!("已撤回代理：{}（{}）", removed.join("、"), bin.display()),
+                message: format!("已撤回代理：{}（{}）{retained_note}", removed.join("、"), bin.display()),
             })
         }
     }
@@ -2505,7 +2626,7 @@ fn env_info() -> String {
 }
 
 /// 手动停止并生成反馈包（`manual_stop_report`）：截图 + 停止 + 生成包合一。
-/// G30：截图从帧环取最新帧（挂机未启动 / 尚未收到帧时 `shot_path` 为空并注明）。
+/// 截图复用帧环中的快照；报告标明缓存帧的时间与日志导出时间，不把它们当成已配对回放。
 #[tauri::command(rename_all = "snake_case")]
 pub async fn manual_stop_report(app: AppHandle, note: Option<String>) -> Result<ManualStopReport, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -2521,17 +2642,31 @@ fn manual_stop_report_inner(host: &BotHost, note: Option<String>) -> Result<Manu
     let shot = host.latest_preview_frame();
     host.stop();
     let dir = report_dir(host, "manual-stop")?;
+    struct ReportStage(PathBuf);
+    impl Drop for ReportStage {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _stage = ReportStage(dir.clone());
     let redactor = diagnostics::Redactor::new(&host.config_json());
     let mut files: Vec<PathBuf> = Vec::new();
-    let mut shot_path = String::new();
-    if let Some(bytes) = shot.as_ref().and_then(|frame| frame.png()) {
-        let path = dir.join("screenshot.png");
-        if !bytes.is_empty() && fs::write(&path, bytes).is_ok() {
-            shot_path = path.to_string_lossy().into_owned();
+    let mut screenshot = None;
+    if let Some(frame) = shot.as_ref() {
+        if let Some(bytes) = frame.png().filter(|bytes| !bytes.is_empty()) {
+            let path = dir.join("screenshot.png");
+            fs::write(&path, bytes).map_err(|e| format!("写反馈截图失败：{e}"))?;
+            screenshot = Some(serde_json::json!({
+                "member": "screenshot.png",
+                "source": "cached_preview",
+                "preview_frame_at": chrono::DateTime::<chrono::Utc>::from(frame.at).to_rfc3339(),
+                "capture_time_source": "preview_frame_timestamp"
+            }));
             files.push(path);
         }
     }
     let logs = host.logs(500);
+    let logs_read_at = chrono::Utc::now();
     let log_text = logs
         .iter()
         .map(|l| format!("[{}] [{}] {}", l.ts, l.level, l.message))
@@ -2548,16 +2683,27 @@ fn manual_stop_report_inner(host: &BotHost, note: Option<String>) -> Result<Manu
     let env_path = dir.join("env.txt");
     write_text(&env_path, &env_info())?;
     files.push(env_path);
+    let evidence_path = dir.join("evidence.json");
+    let has_screenshot = screenshot.is_some();
+    let evidence = serde_json::json!({
+        "screenshot": screenshot,
+        "logs_read_at": logs_read_at.to_rfc3339(),
+        "exported_at": chrono::Utc::now().to_rfc3339(),
+        "screenshot_log_pairing_verified": false
+    });
+    let metadata = serde_json::to_string_pretty(&evidence).map_err(|e| format!("序列化反馈时间信息失败：{e}"))?;
+    write_text(&evidence_path, &metadata)?;
+    files.push(evidence_path);
     let zip_path = dir.with_extension("zip");
     zip_files(&files, &zip_path)?;
-    let _ = fs::remove_dir_all(&dir);
-    let message = if shot_path.is_empty() {
-        "已停止并生成反馈包；无可用画面帧（挂机未启动或尚未收到第一帧），未附截图".to_string()
+    let message = if has_screenshot {
+        "已停止并生成反馈包（包内附缓存预览截图，截图和日志未校验为同一时刻）".to_string()
     } else {
-        "已停止并生成反馈包（已附最新帧截图）".to_string()
+        "已停止并生成反馈包；没有可用的预览截图".to_string()
     };
     Ok(ManualStopReport {
-        shot_path,
+        shot_path: String::new(),
+        has_screenshot,
         zip_path: zip_path.to_string_lossy().into_owned(),
         message,
     })
@@ -3057,7 +3203,19 @@ mod tests {
             let report = manual_stop_report_inner(&host, Some("test".to_string())).unwrap();
             let mut archive = zip::ZipArchive::new(fs::File::open(report.zip_path).unwrap())
                 .unwrap();
-            assert_eq!(has_shot, !report.shot_path.is_empty());
+            assert!(report.shot_path.is_empty());
+            assert_eq!(has_shot, report.has_screenshot);
+            let evidence: serde_json::Value =
+                serde_json::from_reader(archive.by_name("evidence.json").unwrap()).unwrap();
+            assert_eq!(evidence["screenshot_log_pairing_verified"], false);
+            assert!(evidence["logs_read_at"].as_str().is_some());
+            assert!(evidence["exported_at"].as_str().is_some());
+            if has_shot {
+                assert_eq!(evidence["screenshot"]["source"], "cached_preview");
+                assert!(evidence["screenshot"]["preview_frame_at"].as_str().is_some());
+            } else {
+                assert!(evidence["screenshot"].is_null());
+            }
             for name in ["runtime-log.txt", "navigation.json", "note.txt", "env.txt"] {
                 assert!(archive.by_name(name).is_ok(), "{name}");
             }
@@ -3153,4 +3311,45 @@ mod tests {
         assert!(is_non_game_window("eFootball 挂机助手", ""));
         assert!(is_non_game_window("efootball-bot - VS Code", ""));
     }
+
+    #[test]
+    fn proxy_transaction_restores_originals_when_later_replace_fails() {
+        let dir = std::env::temp_dir().join(format!("eb-proxy-rollback-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let first = dir.join("first.dll");
+        let second = dir.join("second.dll");
+        fs::write(&first, b"stock one").unwrap();
+        fs::write(&second, b"stock two").unwrap();
+        let mut txn = ProxyFileTransaction::new(&dir).unwrap();
+        let staged = txn.scratch.join("pending");
+        fs::write(&staged, b"new").unwrap();
+        txn.replace(&first, Some(&staged)).unwrap();
+        let result = txn.replace(&second, Some(&staged));
+        assert!(result.is_err());
+        assert!(txn.finish(result).unwrap_err().contains("已回滚"));
+        assert_eq!(fs::read(&first).unwrap(), b"stock one");
+        assert_eq!(fs::read(&second).unwrap(), b"stock two");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn proxy_ownership_checks_full_bytes_without_trusting_filename_or_marker() {
+        let dir = std::env::temp_dir().join(format!("eb-proxy-owner-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let installed = dir.join("xinput1_3.dll");
+        let receipt = dir.join("receipt");
+        let bundled = dir.join("bundled");
+        fs::write(&installed, b"non-owned xinput_proxy.ini").unwrap();
+        fs::write(&bundled, b"known version").unwrap();
+        assert!(!proxy_owned(&installed, &receipt, Some(&bundled)).unwrap());
+        fs::copy(&bundled, &installed).unwrap();
+        assert!(proxy_owned(&installed, &receipt, Some(&bundled)).unwrap());
+        fs::write(&receipt, sha256_file(&installed).unwrap()).unwrap();
+        fs::write(&bundled, b"newer version").unwrap();
+        assert!(proxy_owned(&installed, &receipt, Some(&bundled)).unwrap());
+        fs::write(&installed, b"unknown bytes").unwrap();
+        assert!(!proxy_owned(&installed, &receipt, Some(&bundled)).unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
 }

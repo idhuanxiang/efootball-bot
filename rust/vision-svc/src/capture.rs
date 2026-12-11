@@ -301,22 +301,18 @@ impl DxgiCapturer {
 
     #[allow(dead_code)]
     pub fn set_crop_from_window(&mut self, hwnd: isize) -> io::Result<()> {
-        self.hwnd = hwnd;
-        self.crop = if hwnd != 0 {
+        let crop = if hwnd != 0 {
             Some(client_rect_of(HWND(hwnd as *mut _))?)
         } else {
             None
         };
+        self.hwnd = hwnd;
+        self.crop = crop;
         Ok(())
     }
 
     /// 取一帧。超时/无新帧返回 Ok(None)，调用方可直接睡一下再来。
     pub fn next_frame(&mut self, timeout_ms: u32) -> io::Result<Option<GrabResult>> {
-        if self.hwnd != 0 {
-            if let Ok(c) = client_rect_of(HWND(self.hwnd as *mut _)) {
-                self.crop = Some(c);
-            }
-        }
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource: Option<IDXGIResource> = None;
@@ -331,7 +327,16 @@ impl DxgiCapturer {
             if info.LastPresentTime != 0 {
                 self.last_present_at = qpc_instant(info.LastPresentTime, self.qpc_frequency);
             }
-            let result = self.copy_from_resource(resource);
+            // Resolve the window crop after AcquireNextFrame returns: the window
+            // may have moved or disappeared during that wait. Never publish an
+            // old crop (or the desktop) if the current window lookup fails.
+            let result = (|| {
+                if self.hwnd != 0 {
+                    self.crop = None;
+                    self.crop = Some(client_rect_of(HWND(self.hwnd as *mut _))?);
+                }
+                self.copy_from_resource(resource)
+            })();
             let _ = self.dupl.ReleaseFrame();
             result
         }

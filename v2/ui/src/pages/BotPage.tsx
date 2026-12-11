@@ -1003,8 +1003,8 @@ export default function BotPage({
     try {
       const r = await manualStopReport(note);
       setManualStopMsg(
-        r.shot_path
-          ? `已停止并生成反馈包：${r.zip_path}（截图：${r.shot_path}）`
+        (r.has_screenshot ?? Boolean(r.shot_path))
+          ? `已停止并生成反馈包：${r.zip_path}（包内附预览截图）`
           : `已停止并生成反馈包：${r.zip_path}（无可用画面帧，未附截图）`,
       );
     } catch (err) {

@@ -605,7 +605,9 @@ export interface PadBackendStatus {
 }
 
 export interface ManualStopReport {
+  /** Legacy field; new feedback packages keep the PNG inside the ZIP. */
   shot_path: string;
+  has_screenshot?: boolean;
   zip_path: string;
   message: string;
 }

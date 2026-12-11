@@ -29,8 +29,6 @@ use crate::servers::{localize_label, ProbeMethod};
 use crate::snapshot::{bars_from_ms, grade_of, ConnSnapshot, MatchSummary};
 use crate::store::ProbeTarget;
 
-#[cfg(windows)]
-use crate::parse::parse_udp_packet;
 use crate::socket_map::{accelerator_ports, game_ports, local_ipv4};
 
 /// 样本环形缓冲上限（与 C# `MonitorStats.Samples` 一致）。
@@ -742,10 +740,7 @@ impl NetMonitor {
                 st.capture_attached = true;
             }
             let shared = Arc::clone(&self.shared);
-            cap.start(move |frame| {
-                let Some(pkt) = parse_udp_packet(frame) else {
-                    return;
-                };
+            cap.start(move |pkt| {
                 let now = now_ms();
                 let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
                 let s = &mut *shared;
@@ -753,7 +748,7 @@ impl NetMonitor {
                     return;
                 }
                 s.flows
-                    .on_packet(&pkt, &s.local_ips, &s.game_ports, &s.relay_ports, now);
+                    .on_packet(pkt, &s.local_ips, &s.game_ports, &s.relay_ports, now);
             });
             self.capture = Some(cap);
             Ok(())

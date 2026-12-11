@@ -518,7 +518,7 @@ impl AiLadderScenario {
             }
         }
         // 组别检测：达到设定组别（含更高组别）即停。
-        if let Some(div) = division {
+        if let Some(div) = division.filter(|_| on_home && !obs.evidence_stale) {
             if div != self.division_logged {
                 self.division_logged = div;
                 self.last_division = Some(div);
@@ -875,6 +875,18 @@ mod tests {
             detects,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn generic_league_page_does_not_stop_on_division_like_text() {
+        let mut scenario = AiLadderScenario::new();
+        scenario.streak = 1;
+        let mut cfg = AppConfig::default();
+        cfg.ai_ladder.stop_at_division = 3;
+        let frame = obs(vec![w("组别3", 0.12, 0.12)], vec![]);
+        assert_eq!(scenario.handle_home(AlScreen::None, MenuScreen::LeaguePage, &frame, &cfg), Some(BotAction::Confirm));
+        assert!(!scenario.stop_requested);
+        assert_eq!(scenario.last_division, None);
     }
 
     #[test]

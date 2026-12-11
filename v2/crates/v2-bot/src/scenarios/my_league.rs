@@ -306,10 +306,10 @@ pub struct MyLeagueScenario {
     seq: Seq,
     phase: PurchasePhase,
     nav_attempts: i32,
-    bought: HashSet<MlItemTarget>,
+    attempted_items: HashSet<MlItemTarget>,
     /// 物品页当前光标所在行（1 起；0 = 未知需锚定）。
     item_row: i32,
-    /// 本轮待购目标（已按 A 买下、等弹窗链回列表后记账）。
+    /// 本轮尝试定位的目标；仅返回列表不能证明购买成功。
     pending_target: Option<MlItemTarget>,
     purchase_satisfied: bool,
     insufficient_points: bool,
@@ -400,7 +400,7 @@ impl MyLeagueScenario {
             seq: Seq::new(),
             phase: PurchasePhase::Idle,
             nav_attempts: 0,
-            bought: HashSet::new(),
+            attempted_items: HashSet::new(),
             item_row: 0,
             pending_target: None,
             purchase_satisfied: false,
@@ -540,7 +540,7 @@ impl MyLeagueScenario {
     /// 换人巡检间隔计数与购买状态复位）。
     /// 对应 C# `RunOnceAsync` 里 `tick.Ended && tick.EndedTrusted` 的分支。
     pub fn on_match_ended(&mut self, cfg: &AppConfig) {
-        self.bought.clear();
+        self.attempted_items.clear();
         self.verify_retries = 0;
         self.purchase_satisfied = false;
         self.insufficient_points = false;
@@ -550,6 +550,7 @@ impl MyLeagueScenario {
         self.next_match_is_key = false;
         self.pending_target = None;
         self.item_row = 0;
+        self.panel_switch_attempts = 0;
         self.skip_blocked_this_match = false;
         self.in_match_since = None;
         self.clear_safe_difficulty();
@@ -615,7 +616,7 @@ impl MyLeagueScenario {
         self.go_match_attempts = 0;
         self.next_match_is_key = false;
         self.key_match_announced = false;
-        self.bought.clear();
+        self.attempted_items.clear();
         self.verify_retries = 0;
         self.purchase_satisfied = false;
         self.insufficient_points = false;
@@ -738,7 +739,7 @@ impl MyLeagueScenario {
             return Some(BotAction::Wait(300));
         }
         self.verify_retries += 1;
-        self.bought.clear();
+        self.attempted_items.clear();
         self.phase = PurchasePhase::GoingPoints;
         self.nav_attempts = 0;
         Some(BotAction::Wait(1200))
@@ -780,7 +781,7 @@ impl MyLeagueScenario {
                         self.panel_switch_attempts += 1;
                         return Some(BotAction::RsFlickRight);
                     }
-                    self.panel_switch_attempts = 0;
+                    self.purchase_satisfied = true; // Optional panel check exhausted for this match.
                     return Some(BotAction::RsFlickLeft);
                 }
                 // 面板读不出：不介入，正常开赛（下场回主页再试）。
@@ -868,11 +869,11 @@ impl MyLeagueScenario {
                 if screen != MenuScreen::ItemList {
                     return None;
                 }
-                // 回到列表：上一单已按 A，若弹窗链已走完就记账。
+                // 本轮不立即重复尝试同一项；回主页的原有面板核验判断实际拥有状态。
                 if let Some(done) = self.pending_target.take() {
-                    self.bought.insert(done);
+                    self.attempted_items.insert(done);
                 }
-                let next = targets.iter().find(|t| !self.bought.contains(t)).cloned();
+                let next = targets.iter().find(|t| !self.attempted_items.contains(t)).cloned();
                 let Some(target) = next else {
                     self.phase = PurchasePhase::Returning;
                     return Some(BotAction::Back);
@@ -898,7 +899,7 @@ impl MyLeagueScenario {
                         })
                 });
                 if in_use_same_line {
-                    self.bought.insert(target);
+                    self.attempted_items.insert(target);
                     return Some(BotAction::Wait(300));
                 }
                 let want_row = expected_item_row(&target);
@@ -1108,7 +1109,11 @@ impl MyLeagueScenario {
                 self.swap_seen = true;
                 if self.swap_test_only {
                     self.stop_requested = true;
-                    self.stop_reason = Some("满级换人路径自检已跑完一轮，停止挂机（仅验证路径）".to_string());
+                    self.stop_reason = Some(if self.swap_controller.completed() {
+                    "满级换人路径自检已跑完一轮，停止挂机（仅验证路径）"
+                } else {
+                    "满级换人路径自检未确认完成，已停止挂机（仅验证路径）"
+                }.into());
                     return Some(BotAction::Nothing);
                 }
             }

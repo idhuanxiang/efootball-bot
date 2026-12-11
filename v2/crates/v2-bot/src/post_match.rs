@@ -185,6 +185,7 @@ pub struct PostMatchActivityController {
     advance_up_done: bool,
     /// AwaitPopup 子状态：弹窗 ↑ 已按出，下一拍按 A。
     popup_up_done: bool,
+    popup_settle_polls: u8,
     /// Exit 子状态：→ 已按出，下一拍按 A。
     exit_up_done: bool,
     /// 是否正在处理该界面（供调用方日志/统计用）。
@@ -199,6 +200,8 @@ enum Phase {
     Advance,
     /// 已按 ↑+下一步，等待「机会交易」弹窗出现。
     AwaitPopup,
+    /// A was proposed; keep map navigation paused until the popup actually leaves.
+    AwaitPopupExit,
     /// 退出序列（→ 然后 下一步）尚待执行。
     Exit,
     /// 本轮退出动作已发出，等待离屏。
@@ -308,9 +311,8 @@ impl PostMatchActivityController {
                         return Some(BotAction::WaitAfter(Box::new(BotAction::DpadUp), 250));
                     }
                     self.popup_up_done = false;
-                    self.remaining = self.remaining.saturating_sub(1);
-                    self.phase = Phase::Advance;
-                    self.advance_up_done = false;
+                    self.phase = Phase::AwaitPopupExit;
+                    self.popup_settle_polls = 0;
                     return Some(BotAction::WaitAfter(Box::new(BotAction::Confirm), 2200));
                 }
                 // 按了下一步却没等到弹窗（次数读多/该格无交易）：短暂重试后视为本步已消费。
@@ -322,6 +324,28 @@ impl PostMatchActivityController {
                 self.phase = Phase::Advance;
                 self.advance_up_done = false;
                 Some(BotAction::Wait(1000))
+            }
+            Phase::AwaitPopupExit => {
+                if obs.evidence_stale || obs.mostly_black {
+                    return Some(BotAction::Wait(500));
+                }
+                if screen == PmScreen::Popup {
+                    self.popup_settle_polls = self.popup_settle_polls.saturating_add(1);
+                    if self.popup_settle_polls == 4 {
+                        return Some(BotAction::Back.with_wait(1200));
+                    }
+                    return Some(BotAction::Wait(500));
+                }
+                if self.popup_settle_polls >= 4 {
+                    // Returning after the one-shot B does not prove advancement.
+                    self.phase = Phase::Exit;
+                    self.exit_up_done = false;
+                } else {
+                    self.remaining = self.remaining.saturating_sub(1);
+                    self.phase = Phase::Advance;
+                    self.advance_up_done = false;
+                }
+                self.step(obs, auto_advance)
             }
             Phase::Exit => self.exit_step(),
             Phase::Done => {
@@ -489,12 +513,17 @@ mod tests {
             c.step(&popup_obs(), true),
             Some(BotAction::WaitAfter(Box::new(BotAction::Confirm), 2200))
         );
-        assert_eq!(c.remaining(), 1);
+        assert_eq!(c.remaining(), 2, "a proposed A is not evidence of advancement");
+        for _ in 0..3 {
+            assert_eq!(c.step(&popup_obs(), true), Some(BotAction::Wait(500)));
+        }
+        assert_eq!(c.remaining(), 2);
         // 第二轮：Y 不再按（仅一次），↑，A → 等弹窗；两次无弹窗 → 本步消费。
         assert_eq!(
             c.step(&map, true),
             Some(BotAction::WaitAfter(Box::new(BotAction::DpadUp), 250))
         );
+        assert_eq!(c.remaining(), 1);
         assert_eq!(
             c.step(&map, true),
             Some(BotAction::WaitAfter(Box::new(BotAction::Confirm), 2200))

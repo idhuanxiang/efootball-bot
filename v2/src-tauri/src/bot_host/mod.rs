@@ -790,6 +790,19 @@ fn apply_pending_controls(engine: &mut BotEngine, state: &Arc<Mutex<HostState>>)
     );
 }
 
+fn startup_result(st: &HostState, stop: &Arc<AtomicBool>, collection_cancelled: bool) -> Result<(), String> {
+    if st.rotation_owner.as_ref().is_some_and(|owner| owner.load(Ordering::Acquire)) {
+        return Err("Steam 自动换号已取消".into());
+    }
+    if collection_cancelled {
+        return Err("采集已取消。".into());
+    }
+    if !Arc::ptr_eq(&st.stop, stop) || stop.load(Ordering::Acquire) {
+        return Err("启动已取消".into());
+    }
+    Ok(())
+}
+
 fn queue_hot_config(state: &Arc<Mutex<HostState>>, cfg: AppConfig) -> bool {
     let mut st = lock(state);
     if (st.starting || (st.running && !st.stop.load(Ordering::Acquire)))
@@ -886,6 +899,13 @@ fn stop_inner_with_timeout(
     if let Some(cancel) = st.rotation_owner.as_ref() {
         cancel.store(true, Ordering::Release);
         st.stop.store(true, Ordering::Release);
+    }
+    if st.starting {
+        // Startup owns rollback of anything it has already prepared. Latch a
+        // stop for the admitted generation; do not wait on native startup work.
+        st.stop.store(true, Ordering::Release);
+        drop(st);
+        return status_snapshot(state);
     }
     if !st.running || st.stopping {
         drop(st);
@@ -1477,7 +1497,7 @@ impl HostState {
     }
 
     fn stop_pending(&self) -> bool {
-        self.stopping || (self.stop.load(Ordering::Acquire) && self.worker_live())
+        self.stopping || (self.stop.load(Ordering::Acquire) && (self.starting || self.worker_live()))
             || self.rotation_owner.as_ref().is_some_and(|cancel| cancel.load(Ordering::Acquire))
     }
 
@@ -1997,7 +2017,7 @@ impl BotHost {
         if find_module(scenario_id).is_none() {
             return Err(format!("未注册的场景 id：{scenario_id}"));
         }
-        {
+        let stop = {
             let mut st = lock(&self.state);
             if st.updating {
                 return Err("正在安装更新，暂不能启动挂机".to_string());
@@ -2043,11 +2063,17 @@ impl BotHost {
             st.ocr_tier_active = None;
             st.pending_scenario = None;
             st.starting = true;
-        }
+            st.stop = Arc::new(AtomicBool::new(false));
+            Arc::clone(&st.stop)
+        };
         // 先停独立预览再进 start_inner，避免 worker_loop 与预览线程并发抢占游戏窗口捕获器。
-        let outcome = self.stop_standalone_preview().and_then(|()| self.start_inner(scenario_id, run));
+        let outcome = self.stop_standalone_preview()
+            .and_then(|()| self.start_inner(scenario_id, run, &stop));
         if outcome.is_err() {
-            lock(&self.state).starting = false;
+            let mut st = lock(&self.state);
+            st.starting = false;
+            st.pending_hot_config = None;
+            st.config_pending = false;
         }
         outcome
     }
@@ -2075,7 +2101,12 @@ impl BotHost {
         &self,
         scenario_id: &str,
         run: Option<Arc<collection::Collector>>,
+        stop: &Arc<AtomicBool>,
     ) -> Result<BotStatus, String> {
+        let check_cancel = |st: &HostState| {
+            startup_result(st, stop, run.as_deref().is_some_and(collection::Collector::is_cancelled))
+        };
+        check_cancel(&lock(&self.state))?;
         let mut cfg = self.load_config();
         if lock(&self.state).rotation_owner.is_some() {
             if cfg.load_failed || cfg.dry_run || !(cfg.steam_rotation_enabled || cfg.task_queue_enabled) {
@@ -2119,6 +2150,7 @@ impl BotHost {
         // 工作循环的 G24 停靠块里按配置决定虚拟屏还是屏外停靠。
         // G35：AutoLaunchGame——启动时自动拉起游戏（失败只记 warn，不挡启动）。
         // Rotation already prepared a game under the verified target session.
+        check_cancel(&lock(&self.state))?;
         if cfg.auto_launch_game && lock(&self.state).rotation_owner.is_none() {
             match crate::tools::try_launch_game(&cfg) {
                 Ok(msg) => self.log("info", format!("自动拉起游戏：{msg}")),
@@ -2159,7 +2191,6 @@ impl BotHost {
         // 会话存活，worker 循环每拍 `poll_hotkey` 消费；失败记 Warn 日志
         // 并 `hotkey_available=false` 供前端显示提示芯片。
         // Linux 上没有全局热键钩子，同样 false。
-        let hotkey_available = self.register_hotkey(&engine);
         // G35：HDR/独显检测（Windows DXGI，一次；检测不到保持空数组并注明）。
         // G35：GameAudioMute（挂机静音游戏；失败只记 warn，不挡启动）。
         let (warnings, gpu_note) = {
@@ -2185,16 +2216,11 @@ impl BotHost {
         for w in &warnings {
             self.log("warn", w.clone());
         }
-        if engine.config().audio.mute_game {
-            let (ok, msg) = audio::set_game_muted(true);
-            self.log(if ok { "info" } else { "warn" }, msg);
-        }
         // N5：与 v2-bot 约定的接口已落地——把 `execute` 里的长 Wait
         // 切成 ≤50ms 小片检查同一份 stop flag：`bot_stop` 置位后，
         // 当前动作最晚 50ms 内中断并先发中性状态，线程不再被最长 4s
         // 的 Wait 拖住；worker 循环的退出条件也用同一份 flag。
-        let stop = Arc::new(AtomicBool::new(false));
-        engine.set_stop_flag(Arc::clone(&stop));
+        engine.set_stop_flag(Arc::clone(stop));
         let pause_signal = Arc::new(AtomicBool::new(false));
         engine.set_pause_requested_flag(Arc::clone(&pause_signal));
         // 任务 7：PerfTrace 接线——引擎每 60s 的分段耗时经宿主日志通道
@@ -2213,6 +2239,7 @@ impl BotHost {
         let worker_phase = engine.phase_probe();
         {
             let mut st = lock(&self.state);
+            check_cancel(&st)?;
             {
                 let mut ring = lock(&self.frame_ring);
                 ring.begin_session(st.session_generation, engine.config().learning.diagnostic_replay);
@@ -2220,7 +2247,6 @@ impl BotHost {
                     engine.set_session_performance(Arc::clone(perf));
                 }
             }
-            st.stop = Arc::clone(&stop);
             st.pause_signal = pause_signal;
             st.worker_phase = worker_phase;
             st.paused = false;
@@ -2234,7 +2260,6 @@ impl BotHost {
             st.maxed_count = 0;
             st.division = 0;
             st.rating = 0;
-            st.hotkey_available = hotkey_available;
             st.last_action = None;
             st.last_screen = None;
             st.current_match_id = None;
@@ -2294,16 +2319,7 @@ impl BotHost {
                 file_log::write(level, msg);
             }),
         );
-        self.notify
-            .session_started(&format!("场景 {scenario_id} 已启动"));
-        // B5：开始事件直发一条系统通知（用户主动操作、每会话一次，
-        // 不走 Feed 的合并/配额；只受 SystemNotifications 总开关管辖）。
-        if !muted_notice {
-            self.notify_system("▶ 挂机已启动", &format!("场景 {scenario_id} 已启动"));
-        }
         let idle_engine = Arc::clone(&self.engine);
-        let previous_engine = { lock(&idle_engine).take() };
-        drop(previous_engine);
         let state = Arc::clone(&self.state);
         let data_dir = self.data_dir.clone();
         let ring = Arc::clone(&self.frame_ring);
@@ -2329,27 +2345,70 @@ impl BotHost {
                 }
             }
         }).clone();
-        {
-            let mut st = lock(&self.state);
-            if st.rotation_owner.as_ref().is_some_and(|owner| owner.load(Ordering::Acquire)) {
-                drop(st);
-                self.notify.session_stop();
-                finish_worker(&state, &stop, StopReason::UserStop);
-                return Err("Steam 自动换号已取消".into());
+        let mute_game = engine.config().audio.mute_game;
+        let (registered, muted) = if check_cancel(&lock(&self.state)).is_ok() {
+            let registered = self.register_hotkey(&engine);
+            let muted = mute_game && check_cancel(&lock(&self.state)).is_ok();
+            if muted {
+                let (ok, msg) = audio::set_game_muted(true);
+                self.log(if ok { "info" } else { "warn" }, msg);
             }
-            st.running = true;
-            let handle = thread::spawn(move || {
-                let owned = Arc::new(Mutex::new(Some(engine)));
-                worker_loop(
-                    Arc::clone(&owned), state, stop, data_dir, ring, notify, sampling,
-                    diagnostics, run,
-                    #[cfg(windows)]
-                    archive,
-                );
-                *lock(&idle_engine) = lock(&owned).take();
-            });
-            st.worker = Some(handle);
-            st.starting = false;
+            (registered, muted)
+        } else {
+            (false, false)
+        };
+        let spawned = {
+            let mut st = lock(&self.state);
+            // The final check and publication use the same mutex as stop.
+            let admission = check_cancel(&st);
+            admission.and_then(|()| {
+                let worker_state = Arc::clone(&state);
+                let worker_stop = Arc::clone(stop);
+                let handle = thread::Builder::new()
+                    .name("v2-bot-worker".into())
+                    .spawn(move || {
+                        let previous_engine = { lock(&idle_engine).take() };
+                        drop(previous_engine);
+                        let owned = Arc::new(Mutex::new(Some(engine)));
+                        worker_loop(
+                            Arc::clone(&owned), worker_state, worker_stop, data_dir, ring, notify,
+                            sampling, diagnostics, run,
+                            #[cfg(windows)]
+                            archive,
+                        );
+                        *lock(&idle_engine) = lock(&owned).take();
+                    })
+                    .map_err(|e| format!("无法启动挂机线程：{e}"))?;
+                st.running = true;
+                st.hotkey_available = registered;
+                st.worker = Some(handle);
+                st.starting = false;
+                Ok(())
+            })
+        };
+        if let Err(error) = spawned {
+            if muted {
+                let (ok, msg) = audio::set_game_muted(false);
+                self.log(if ok { "info" } else { "warn" }, msg);
+            }
+            self.notify.session_stop();
+            let cancelled = stop.load(Ordering::Acquire)
+                || lock(&self.state).rotation_owner.as_ref()
+                    .is_some_and(|owner| owner.load(Ordering::Acquire))
+                || error == "采集已取消。";
+            if !cancelled {
+                lock(&self.state).note_error(error.clone());
+            }
+            let reason = if cancelled { StopReason::UserStop } else { StopReason::WorkerStartFailed };
+            finish_worker(&state, stop, reason);
+            return Err(error);
+        }
+        self.notify
+            .session_started(&format!("场景 {scenario_id} 已启动"));
+        // B5：开始事件直发一条系统通知（用户主动操作、每会话一次，
+        // 不走 Feed 的合并/配额；只受 SystemNotifications 总开关管辖）。
+        if !muted_notice {
+            self.notify_system("▶ 挂机已启动", &format!("场景 {scenario_id} 已启动"));
         }
         Ok(self.status())
     }
@@ -2381,6 +2440,11 @@ impl BotHost {
 
     fn stop_game_session(&self) -> BotStatus {
         let status = stop_inner(&self.state, &self.notify);
+        // The active startup/worker still owns resources. Do not restore
+        // physical devices from a stop request that has not finished.
+        if status.stop_pending {
+            return status;
+        }
         // 终态行由 `finish_worker` 按原因写，这里不再事后补孤零零的“已停止”。
         // G10-③：工作循环结束时也会恢复一次（引擎自停路径）；这里再调一次
         // 是幂等的（无记录直接返回），覆盖降级循环 / 循环已提前退出的路径。
@@ -2829,7 +2893,7 @@ impl BotHost {
                 lock(&self.frame_ring).preview_requested = true;
                 return Ok("会话运行中，预览复用会话帧环".to_string());
             }
-            if state.starting || state.stopping {
+            if state.starting || state.stopping || state.worker_live() {
                 return Err("挂机正在启动或退出，请稍后开启独立预览".to_string());
             }
             let mut slot = lock(&self.preview);
@@ -3554,6 +3618,8 @@ impl NotifyWatcher {
 enum StopReason {
     /// 用户点停止（GUI / LAN / 热键）。
     UserStop,
+    /// 已记录启动会话，但系统无法创建后台线程。
+    WorkerStartFailed,
     /// 引擎自停（`is_stopped`，含熔断、场景完成）。
     EngineStop,
     /// 游戏进程连续消失超过宽限（整屏捕获下避免对着桌面按键）。
@@ -3579,6 +3645,7 @@ impl StopReason {
     fn label(self) -> &'static str {
         match self {
             Self::UserStop => "用户停止",
+            Self::WorkerStartFailed => "后台线程启动失败",
             Self::EngineStop => "引擎自停",
             Self::GameWindowGone => "游戏进程已退出",
             Self::WorkerPanic => "后台线程 panic（已捕获）",
@@ -3593,7 +3660,7 @@ impl StopReason {
     /// 终态行级别：熔断自停为 warn（`last_error` 含“熔断”时），其余按原因。
     fn level(self, st: &HostState) -> &'static str {
         match self {
-            Self::WorkerPanic | Self::PadBindFailed => "error",
+            Self::WorkerStartFailed | Self::WorkerPanic | Self::PadBindFailed => "error",
             #[cfg(windows)]
             Self::SteamAccountChanged => "error",
             Self::DegradedExit | Self::GameWindowGone => "warn",
@@ -3642,7 +3709,7 @@ fn session_terminal_line(st: &HostState, reason: StopReason) -> (&'static str, S
     );
     if matches!(
         reason,
-        StopReason::WorkerPanic | StopReason::DegradedExit | StopReason::PadBindFailed
+        StopReason::WorkerStartFailed | StopReason::WorkerPanic | StopReason::DegradedExit | StopReason::PadBindFailed
     ) {
         if let Some(e) = &st.last_error {
             msg.push_str(&format!(" · 最后错误：{e}"));
@@ -4242,6 +4309,26 @@ mod tests {
         ));
         let err = result.expect_err("panic 的阻塞任务应返回 Err");
         assert!(err.contains("阻塞任务失败"), "错误应说明阻塞任务失败：{err}");
+    }
+
+    #[test]
+    fn stop_during_startup_cancels_only_the_admitted_generation() {
+        let state = Arc::new(Mutex::new(HostState {
+            starting: true,
+            ..HostState::default()
+        }));
+        let first = Arc::clone(&lock(&state).stop);
+        assert!(startup_result(&lock(&state), &first, false).is_ok());
+        let status = stop_inner_with_timeout(&state, &Arc::new(Feed::new()), Duration::ZERO);
+        assert!(status.stop_pending);
+        assert_eq!(status.session_phase, "stopping");
+        assert!(!status.running);
+        assert!(first.load(Ordering::Acquire));
+        assert_eq!(startup_result(&lock(&state), &first, false).unwrap_err(), "启动已取消");
+        let second = Arc::new(AtomicBool::new(false));
+        lock(&state).stop = Arc::clone(&second);
+        assert!(startup_result(&lock(&state), &first, false).is_err());
+        assert!(startup_result(&lock(&state), &second, false).is_ok());
     }
 
     #[test]
@@ -4968,7 +5055,7 @@ mod tests {
             let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             let body = r#"{"action":"pause"}"#;
-            write!(stream, "POST /api/command?t={token} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            write!(stream, "POST /api/command HTTP/1.1\r\nHost: localhost\r\nX-Token: {token}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
             let mut response = String::new();
             stream.read_to_string(&mut response).unwrap();
             response

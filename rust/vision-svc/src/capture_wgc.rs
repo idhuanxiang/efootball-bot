@@ -181,6 +181,36 @@ impl WgcCapturer {
                 let age_ms = captured_at.map(|at| at.elapsed().as_millis() as i64);
                 let before_cutoff = captured_at.zip(cutoff).is_some_and(|(at, min)| at < min);
                 if !before_cutoff && age_ms.is_none_or(|age| age <= MAX_QUEUED_FRAME_AGE_MS) {
+                    let size = frame.ContentSize().map_err(|e| {
+                        io::Error::other(format!("读取 WGC 当前帧尺寸失败: {e}"))
+                    });
+                    let size = match size {
+                        Ok(size) if size.Width > 0 && size.Height > 0 => size,
+                        Ok(_) => {
+                            let _ = frame.Close();
+                            return Ok(None);
+                        }
+                        Err(e) => {
+                            let _ = frame.Close();
+                            return Err(e);
+                        }
+                    };
+                    let dimensions = (size.Width as u32, size.Height as u32);
+                    if dimensions != self.frame_size {
+                        // Release the old-size frame before recreating its pool.
+                        let _ = frame.Close();
+                        self.pool.Recreate(
+                            &self.winrt_device,
+                            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                            FRAME_POOL_SIZE,
+                            size,
+                        ).map_err(|e| io::Error::other(format!("重建 WGC 帧池失败: {e}")))?;
+                        // On error both fields remain unchanged so the next new-size
+                        // observation retries instead of using the old pool geometry.
+                        self.frame_size = dimensions;
+                        self.staging = None;
+                        return Ok(None);
+                    }
                     let result = unsafe { self.copy_frame(&frame) };
                     let _ = frame.Close();
                     return result.map(|result| result.map(|mut result| {
@@ -213,23 +243,7 @@ impl WgcCapturer {
     }
 
     unsafe fn copy_frame(&mut self, frame: &windows::Graphics::Capture::Direct3D11CaptureFrame) -> io::Result<Option<GrabResult>> {
-        let size = frame.ContentSize().unwrap_or(windows::Graphics::SizeInt32 {
-            Width: self.frame_size.0 as i32,
-            Height: self.frame_size.1 as i32,
-        });
-        let (fw, fh) = (size.Width.max(1) as u32, size.Height.max(1) as u32);
-
-        if (fw, fh) != self.frame_size {
-            // 窗口尺寸变化：重建帧池与 staging
-            self.frame_size = (fw, fh);
-            self.staging = None;
-            let _ = self.pool.Recreate(
-                &self.winrt_device,
-                DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                FRAME_POOL_SIZE,
-                windows::Graphics::SizeInt32 { Width: fw as i32, Height: fh as i32 },
-            );
-        }
+        let (fw, fh) = self.frame_size;
 
         let surface = frame
             .Surface()

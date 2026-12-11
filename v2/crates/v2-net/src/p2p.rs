@@ -36,14 +36,35 @@ pub fn tcp_enabled() -> bool {
 
 #[cfg(windows)]
 fn rule_exists(name: &str) -> bool {
-    let (code, _) = run_netsh(&[
-        "advfirewall",
-        "firewall",
-        "show",
-        "rule",
-        &format!("name={name}"),
-    ]);
-    code == 0
+    matches!(query_owned_rules(), Ok(rules) if rules.contains(&name))
+}
+
+#[cfg(any(windows, test))]
+fn parse_owned_rules(output: &str) -> Vec<&'static str> {
+    [UDP_RULE_NAME, TCP_RULE_NAME]
+        .into_iter()
+        .filter(|name| {
+            output.lines().any(|line| {
+                line.split_once([':', '：'])
+                    .is_some_and(|(_, value)| value.trim().eq_ignore_ascii_case(name))
+            })
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn query_owned_rules() -> Result<Vec<&'static str>, NetError> {
+    // Enumerating all rules returns success even when our rules don't exist;
+    // a failed targeted lookup alone cannot distinguish absent from unknown.
+    let (code, output) = run_netsh(&["advfirewall", "firewall", "show", "rule", "name=all"]);
+    if code == 0 {
+        Ok(parse_owned_rules(&output))
+    } else {
+        Err(NetError::Unavailable(format!(
+            "无法核实防火墙规则状态：{}",
+            trim_output(&output)
+        )))
+    }
 }
 
 /// 启用强制 P2P。返回成功说明。
@@ -129,7 +150,7 @@ pub fn disable() -> Result<String, NetError> {
         ));
     }
     delete_rules();
-    if is_enabled() || tcp_enabled() {
+    if !query_owned_rules()?.is_empty() {
         Err(NetError::Unavailable(
             "规则删除后仍检测到残留，请到防火墙高级设置手工删除。".to_string(),
         ))
@@ -163,13 +184,17 @@ fn delete_rules() {
 #[must_use]
 pub fn diagnose() -> String {
     let mut s = String::new();
-    let on = is_enabled();
+    let status = query_owned_rules();
+    let on = matches!(&status, Ok(rules) if rules.contains(&UDP_RULE_NAME));
     if on {
         s.push_str(&format!(
             "强制 P2P 规则：已生效（UDP {UDP_PORTS} 出站已屏蔽）。"
         ));
     } else {
-        s.push_str("强制 P2P 规则：未启用。");
+        match status {
+            Ok(_) => s.push_str("强制 P2P 规则：未启用。"),
+            Err(error) => s.push_str(&error.to_string()),
+        }
     }
     let running = !crate::socket_map::game_pids().is_empty();
     if running {
@@ -255,20 +280,30 @@ fn run_netsh(args: &[&str]) -> (i32, String) {
         Ok(c) => c,
         Err(e) => return (-1, e.to_string()),
     };
+    fn collect_pipe(mut pipe: impl Read + Send + 'static) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if pipe.read_to_end(&mut bytes).is_ok() {
+                let _ = send.send(bytes);
+            }
+        });
+        receive
+    }
+    let stdout = collect_pipe(child.stdout.take().expect("stdout configured as pipe"));
+    let stderr = collect_pipe(child.stderr.take().expect("stderr configured as pipe"));
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let mut out_bytes = Vec::new();
-                if let Some(mut stdout) = child.stdout.take() {
-                    let _ = stdout.read_to_end(&mut out_bytes);
-                }
-                let mut out = String::from_utf8_lossy(&out_bytes).into_owned();
-                if let Some(mut stderr) = child.stderr.take() {
-                    let mut err_bytes = Vec::new();
-                    let _ = stderr.read_to_end(&mut err_bytes);
-                    out.push_str(&String::from_utf8_lossy(&err_bytes));
-                }
+                let collect = |pipe: std::sync::mpsc::Receiver<Vec<u8>>| {
+                    pipe.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                };
+                let (Ok(stdout), Ok(stderr)) = (collect(stdout), collect(stderr)) else {
+                    return (-1, "未能完整读取 netsh 输出".into());
+                };
+                let mut out = String::from_utf8_lossy(&stdout).into_owned();
+                out.push_str(&String::from_utf8_lossy(&stderr));
                 return (status.code().unwrap_or(-1), out);
             }
             Ok(None) => {
@@ -329,4 +364,18 @@ pub fn disable() -> Result<String, NetError> {
 #[must_use]
 pub fn diagnose() -> String {
     "强制 P2P 仅 Windows（netsh 防火墙规则）。".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_exact_owned_rule_names_in_localized_output() {
+        let output = "显示名称: unrelated rule
+规则名称：efootball-bot-p2p-udp
+Rule Name: efootball-bot-p2p-tcp-extra
+";
+        assert_eq!(parse_owned_rules(output), vec![UDP_RULE_NAME]);
+    }
 }

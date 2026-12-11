@@ -684,7 +684,7 @@ fn decide_match_pause_win_or_back() {
 
 #[test]
 fn decide_menu_pages() {
-    // 联赛主页 → Confirm；抽取页 → Back（绝不消费）；付款确认 → Confirm（= 取消付款）。
+    // 联赛主页 → Confirm；抽取页和未被购买场景接管的付款确认 → Back。
     let mut brain = MatchBrain::new();
     let league = obs(vec![w("前往比赛", 0.50, 0.50)]);
     assert_eq!(brain.classify(&league), PageKind::LeaguePage);
@@ -706,7 +706,7 @@ fn decide_menu_pages() {
     assert_eq!(brain3.classify(&pay), PageKind::PaymentConfirmDialog);
     assert_eq!(
         brain3.decide(&pay),
-        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2600)
+        BotAction::WaitAfter(Box::new(BotAction::Back), 2600)
     );
 }
 
@@ -854,4 +854,82 @@ fn real_confirm_popup_still_confirms() {
     let mut brain = MatchBrain::new();
     let a = brain.decide(&frame);
     assert!(!a.is_back(), "真弹窗不该 B：{a:?}");
+}
+
+
+#[test]
+fn ordinary_popup_queue_does_not_confirm_a_different_popup_with_the_same_buttons() {
+    let popup = |title| obs_d(
+        vec![
+            w(title, 0.50, 0.35),
+            w("确定", 0.50, 0.60),
+            w("取消", 0.50, 0.72),
+        ],
+        vec![det(2, 0.9, 0.50, 0.60)],
+    );
+    let a = popup("物品选项");
+    let b = popup("网络设置");
+    let mut brain = MatchBrain::new();
+    assert_eq!(brain.classify(&a), PageKind::HasConfirm);
+    assert_eq!(brain.classify(&b), PageKind::HasConfirm);
+    assert_eq!(brain.decide(&a), BotAction::DpadUp.with_wait(250));
+    // B is observed before another arbiter decides what to do with it.
+    brain.observe_page(PageKind::HasConfirm, &b);
+    assert_eq!(brain.decide(&a), BotAction::DpadUp.with_wait(250));
+    assert_eq!(brain.decide(&b), BotAction::DpadUp.with_wait(250));
+
+    // Ordinary changes in OCR order or box coordinates are not a new dialog.
+    let mut same_dialog = b.clone();
+    same_dialog.words.reverse();
+    same_dialog.words[0].x += 0.01;
+    assert!(brain.decide(&same_dialog).is_confirm());
+}
+
+#[test]
+fn pending_skip_confirmation_does_not_confirm_another_pause_screen() {
+    let mut brain = brain_in_match();
+    let skip = obs(vec![
+        w("跳过比赛", 0.14, 0.13),
+        w("比赛回放", 0.14, 0.35),
+        w("确认跳过", 0.50, 0.50),
+    ]);
+    let pause = obs(vec![w("跳过比赛", 0.14, 0.13), w("比赛回放", 0.14, 0.35)]);
+    assert_eq!(brain.classify(&skip), PageKind::MatchPause);
+    assert_eq!(brain.classify(&pause), PageKind::MatchPause);
+    assert_eq!(brain.decide(&skip), BotAction::DpadUp.with_wait(250));
+    assert_eq!(brain.decide(&pause), BotAction::Back.with_wait(2600));
+}
+
+#[test]
+fn unclaimed_payment_dialog_uses_back_even_if_pay_is_highlighted() {
+    use v2_bot::popup_brain::PopupBrain;
+    let engine = |active_purchase| {
+        struct PurchaseScenario;
+        impl v2_bot::Scenario for PurchaseScenario {
+            fn id(&self) -> &'static str { "purchase-fixture" }
+            fn reset(&mut self) {}
+            fn step(&mut self, _: &Observation, _: &v2_core::AppConfig) -> BotAction {
+                BotAction::Confirm
+            }
+        }
+        let mut engine = v2_bot::engine::BotEngine::new(v2_core::AppConfig::default());
+        if active_purchase {
+            engine.register(Box::new(PurchaseScenario));
+        }
+        engine
+    };
+    for focus in ["购买", "取消"] {
+        let mut payment = obs(vec![
+            w("付款确认", 0.50, 0.35),
+            w("购买", 0.50, 0.60),
+            w("取消", 0.50, 0.72),
+        ]);
+        payment.popup_buttons = PopupBrain::find_buttons(&payment);
+        assert_eq!(payment.popup_buttons.len(), 2);
+        for b in &mut payment.popup_buttons {
+            b.luma = if b.label == focus { 245 } else { 50 };
+        }
+        assert_eq!(engine(false).tick(&payment), BotAction::Back.with_wait(2600));
+        assert!(engine(true).tick(&payment).is_confirm());
+    }
 }

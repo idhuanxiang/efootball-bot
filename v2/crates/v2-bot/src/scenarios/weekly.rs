@@ -43,7 +43,7 @@ use crate::scenarios::{
 use crate::{BotAction, Observation, Scenario};
 
 /// Normal completion, not a recovery failure or an operator interruption.
-pub const WEEKLY_COMPLETED_STOP_REASON: &str = "周活动已全部刷完，自动停止挂机";
+pub const WEEKLY_COMPLETED_STOP_REASON: &str = "周活动已核验的 4 个卡位均已完成，自动停止挂机";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChallengeProbe {
@@ -877,12 +877,12 @@ impl WeeklyScenario {
         obs: &Observation,
         now: Instant,
     ) {
-        let pressing_a = action.is_confirm()
+        let stalled_settlement = action.is_confirm()
             || (ml == MenuScreen::HasConfirm && matches!(action, BotAction::Nothing));
         let confirm_page = matches!(ml, MenuScreen::FullTime | MenuScreen::HasConfirm);
         let sig = crate::match_brain::visual_signature(obs);
         if !confirm_page
-            || !pressing_a
+            || !stalled_settlement
             || obs.word_count() == 0
             || crate::match_brain::is_replay_cutscene(obs)
             || crate::match_brain::is_skip_overlay(obs)
@@ -908,7 +908,7 @@ impl WeeklyScenario {
         }
         self.stuck_warned = true;
         self.logs.push(format!(
-            "[周活动] 结算页 {} 秒没有推进（OCR 内容未变化，仍在按 A）：可能游戏画面已卡死，或按键没有进入游戏",
+            "[周活动] 结算页 {} 秒未观察到推进（OCR 内容未变化），请检查游戏画面与输入状态",
             elapsed.as_secs()
         ));
     }
@@ -970,14 +970,14 @@ impl WeeklyScenario {
     fn finish_all_events(&mut self, cfg: &AppConfig) -> BotAction {
         if !cfg.weekly.after_complete_module.trim().is_empty() {
             self.logs.push(
-                "[周活动] 可见活动槽位已全部刷完（完成或跳过），B 退回比赛页后接力目标模块"
+                "[周活动] 已核验的 4 个周活动卡位均已完成，B 退回比赛页后接力目标模块"
                     .to_string(),
             );
             self.set_phase(WkPhase::Handoff);
             return BotAction::Back;
         }
         self.logs
-            .push("[周活动] 可见活动槽位已全部刷完（完成或跳过），自动停止挂机".to_string());
+            .push("[周活动] 已核验的 4 个周活动卡位均已完成，自动停止挂机".to_string());
         self.stop_requested = true;
         self.stop_reason = Some(WEEKLY_COMPLETED_STOP_REASON.to_string());
         BotAction::Nothing
@@ -1900,6 +1900,11 @@ impl WeeklyScenario {
         {
             return Some(BotAction::Wait(600));
         }
+        if settings.level.as_ref().is_some_and(|level| level != wanted_level) {
+            self.stop_requested = true;
+            self.stop_reason = Some(format!("活动设置未能选中「{wanted_level}」，未继续开赛"));
+            return Some(BotAction::Nothing);
+        }
         // 全部就绪：B 返回主页开赛。
         self.set_phase(WkPhase::LaunchReady);
         Some(BotAction::Back)
@@ -1913,7 +1918,10 @@ impl WeeklyScenario {
             self.set_phase(WkPhase::Settings);
             return Some(BotAction::Back);
         }
-        if let Some(idx) = options.iter().position(|o| o == wanted) {
+        // OCR may omit an earlier option. Its observed rank is not the physical row.
+        if let Some(idx) = DIFFICULTIES.iter().position(|d| *d == wanted.as_str())
+            .filter(|_| options.iter().any(|option| option == wanted))
+        {
             self.seq.push_n(BotAction::DpadDown, idx);
             self.seq.push(BotAction::Confirm);
             self.set_phase(WkPhase::Settings);
@@ -2062,7 +2070,7 @@ impl WeeklyScenario {
         &mut self, wk: WkScreen, ml: MenuScreen, obs: &Observation,
     ) -> Option<BotAction> {
         if self.challenge_probe == ChallengeProbe::BackSent {
-            return Some(self.stop_challenge_probe("挑战卡试按 A 后进入了错误页面，已按 B 返回并停止周活动"));
+            return Some(self.stop_challenge_probe("挑战卡试按 A 后进入了错误页面，已尝试按 B 返回，未核验返回结果，已停止周活动"));
         }
         let ChallengeProbe::Awaiting { polls, wrong: previous_wrong } = self.challenge_probe else {
             return None;
@@ -2403,7 +2411,7 @@ impl WeeklyScenario {
             if self.attempts <= 3 {
                 return Some(BotAction::Back);
             }
-            return Some(BotAction::Confirm);
+            return Some(self.handle_popup(obs));
         }
         if has_ok_button(obs) {
             // 盖在已知页上的单键弹窗：按弹窗规则推进（有取消先上移再 A）。
@@ -2906,7 +2914,7 @@ impl Scenario for WeeklyScenario {
                     if self.attempts <= 3 {
                         Some(BotAction::Back)
                     } else {
-                        Some(BotAction::Confirm)
+                        Some(self.handle_popup(obs))
                     }
                 }
                 _ => {
@@ -3243,6 +3251,17 @@ mod tests {
         let mut frame = obs(words);
         frame.probes.weekly_difficulty_focus = focus;
         frame
+    }
+
+    #[test]
+    fn settings_dropdown_uses_physical_row_when_an_earlier_label_is_unread() {
+        let mut scenario = WeeklyScenario::new();
+        let mut cfg = AppConfig::default();
+        cfg.weekly.event_level = "标准".into();
+        let frame = obs(vec![w("新手", 0.4, 0.2), w("标准", 0.4, 0.4)]);
+        assert_eq!(scenario.handle_level_dropdown(&frame, &cfg), Some(BotAction::DpadDown));
+        assert_eq!(scenario.seq.next(), Some(BotAction::DpadDown));
+        assert_eq!(scenario.seq.next(), Some(BotAction::Confirm));
     }
 
     #[test]

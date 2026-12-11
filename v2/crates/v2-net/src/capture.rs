@@ -25,7 +25,7 @@ use windows::Win32::Foundation::HMODULE;
 
 use crate::capture_shutdown::{join_until_finished, CapturePermit};
 use crate::error::NetError;
-use crate::parse::parse_udp_packet;
+use crate::parse::{parse_udp_packet, ParsedUdpPacket};
 
 /// 抓包过滤表达式（与 C# 相同：系统噪音在驱动层就丢掉）。
 pub const CAPTURE_FILTER: &str =
@@ -362,7 +362,7 @@ impl PcapCapture {
     /// 每张网卡独立读取。有效帧串行调用 `on_packet`，回调应尽快返回。
     pub fn start<F>(&mut self, on_packet: F)
     where
-        F: FnMut(&[u8]) + Send + 'static,
+        F: FnMut(&ParsedUdpPacket) + Send + 'static,
     {
         // A stopped capture has permanently handed off its handles. Do not
         // reset the stop bit and accidentally re-enable a detached old worker.
@@ -410,12 +410,12 @@ impl PcapCapture {
                     }
                     // SAFETY：caplen 字节由 pcap 保证可读。
                     let frame = unsafe { std::slice::from_raw_parts(data, caplen) };
-                    if parse_udp_packet(frame).is_some() {
+                    if let Some(packet) = parse_udp_packet(frame) {
                         // N11：回调 panic 不再静默杀死捕获线程——捕获后丢弃该帧继续读。
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             let mut on_packet = callback.lock().unwrap_or_else(|e| e.into_inner());
                             if !stop_flag.load(Ordering::SeqCst) {
-                                on_packet(frame);
+                                on_packet(&packet);
                             }
                         }));
                     }

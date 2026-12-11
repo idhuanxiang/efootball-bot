@@ -247,9 +247,9 @@ impl ForegroundNotice {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Pending {
     /// 替换弹窗（按钮常漏读「覆盖」）：按标题是否仍在核对。
-    Replace,
+    Replace(Vec<String>),
     /// 仅文字路径的既有上移兜底，按弹窗签名核对。
-    TextOnlyMultiUp,
+    TextOnlyMultiUp(Vec<String>),
 }
 
 impl PopupBrain {
@@ -560,6 +560,10 @@ impl PopupBrain {
     }
 
     pub(crate) fn decide_with_buttons(&mut self, obs: &Observation, buttons: &[PopupButton]) -> BotAction {
+        if obs.evidence_stale || obs.mostly_black {
+            self.clear_regular_dialog();
+            return BotAction::Wait(MULTI_BUTTON_WAIT_MS);
+        }
         let sig = buttons
             .iter()
             .map(|b| b.label.as_str())
@@ -567,25 +571,35 @@ impl PopupBrain {
             .join("|");
 
         let has_pixels = obs.probes.has_pixels || buttons.iter().any(|b| b.luma >= 0);
-        // A pixel frame overrides the legacy text-only queue, including unreadable focus.
+        let has_confirm = buttons.iter().any(|b| b.is_confirm);
+        let has_cancel = buttons.iter().any(|b| !b.is_confirm);
+        let replace_dialog = Self::is_replace_dialog(obs);
+        let mut dialog_text = std::cell::OnceCell::new();
+        // A pending confirmation belongs to this modal, not just these labels.
         if let Some(pending) = self.pending.take() {
+            let now = dialog_text.get_or_init(|| crate::match_brain::MatchBrain::dialog_sequence_text(obs));
             match pending {
-                Pending::Replace if Self::is_replace_dialog(obs) => {
+                Pending::Replace(before) if replace_dialog && before == *now => {
                     return BotAction::Confirm;
                 }
-                Pending::TextOnlyMultiUp
-                    if !has_pixels && sig == self.multi_sig && !self.multi_sig.is_empty() =>
+                Pending::TextOnlyMultiUp(before)
+                    if !has_pixels && has_confirm && has_cancel && before == *now
+                        && sig == self.multi_sig && !self.multi_sig.is_empty() =>
                 {
                     return BotAction::Confirm.with_wait(ORDINARY_CONFIRM_WAIT_MS);
                 }
-                _ => {}
+                _ => self.reset_multi(),
             }
         }
 
         // 替换物品确认弹窗：版式固定（覆盖在上、取消在下），不靠按钮 OCR，
         // 只认标题里的「覆盖」→ 上 ×1 再 A。
-        if Self::is_replace_dialog(obs) {
-            self.pending = Some(Pending::Replace);
+        if replace_dialog {
+            let identity = dialog_text.take()
+                .unwrap_or_else(|| crate::match_brain::MatchBrain::dialog_sequence_text(obs));
+            if !identity.is_empty() {
+                self.pending = Some(Pending::Replace(identity));
+            }
             self.reset_multi();
             return BotAction::DpadUp;
         }
@@ -608,15 +622,10 @@ impl PopupBrain {
             return BotAction::Nothing;
         }
 
-        let has_cancel = buttons.iter().any(|b| !b.is_confirm);
-        let has_confirm = buttons.iter().any(|b| b.is_confirm);
         if !has_cancel {
             // 全是推进键：没有按错的风险，直接 A。
             self.reset_multi();
             return BotAction::Confirm.with_wait(ORDINARY_CONFIRM_WAIT_MS);
-        }
-        if !has_confirm {
-            // 有取消类词、没有推进键：同样走等待节奏，不盲按。
         }
         // 同一弹窗连轮计数：放到像素分支前累计，保证像素路径卡死时也能触发 30 轮 Back 逃生。
         if sig == self.multi_sig {
@@ -664,10 +673,14 @@ impl PopupBrain {
         // 多按钮含取消类词：无像素帧认不出焦点，绝不盲快跳。
         // 先等 `MULTI_BUTTON_TRY_UP_AFTER` 轮，再试一次上移+A；无效则继续等，
         // 到 CONFIRM_ESCAPE_STREAK 仍无进展 → 每 5 轮 B 逃生（见上方检查）。
-        if !self.multi_tried_up && self.multi_streak > MULTI_BUTTON_TRY_UP_AFTER {
-            self.multi_tried_up = true;
-            self.pending = Some(Pending::TextOnlyMultiUp);
-            return BotAction::DpadUp.with_wait(250);
+        if has_confirm && !self.multi_tried_up && self.multi_streak > MULTI_BUTTON_TRY_UP_AFTER {
+            let identity = dialog_text.take()
+                .unwrap_or_else(|| crate::match_brain::MatchBrain::dialog_sequence_text(obs));
+            if !identity.is_empty() {
+                self.multi_tried_up = true;
+                self.pending = Some(Pending::TextOnlyMultiUp(identity));
+                return BotAction::DpadUp.with_wait(250);
+            }
         }
         BotAction::Wait(MULTI_BUTTON_WAIT_MS)
     }
@@ -1116,6 +1129,50 @@ mod tests {
         for obs in [hidden, two, no_pixels, no_subtitle] {
             assert_eq!(PopupBrain::new().arbitrate_foreground_notice(&obs, true, true), wait);
         }
+    }
+
+    #[test]
+    fn text_only_pending_confirmation_does_not_cross_dialog_titles() {
+        let dialog = |title| Observation {
+            words: vec![word(title, 0.46, 0.37), word("确定", 0.46, 0.53), word("取消", 0.46, 0.65)],
+            ..Observation::default()
+        };
+        let mut brain = PopupBrain::default();
+        let a = dialog("领取提示");
+        let b = dialog("模式提示");
+        for _ in 0..MULTI_BUTTON_TRY_UP_AFTER {
+            assert_eq!(brain.decide(&a), BotAction::Wait(MULTI_BUTTON_WAIT_MS));
+        }
+        assert_eq!(brain.decide(&a), BotAction::DpadUp.with_wait(250));
+        assert_eq!(brain.decide(&b), BotAction::Wait(MULTI_BUTTON_WAIT_MS));
+    }
+
+    #[test]
+    fn pending_replace_needs_the_same_modal_text() {
+        let dialog = |item| Observation {
+            words: vec![
+                word("要覆盖目前的物品吗", 0.46, 0.37), word(item, 0.46, 0.47),
+                word("覆盖", 0.46, 0.57), word("取消", 0.46, 0.67),
+            ],
+            ..Observation::default()
+        };
+        let mut brain = PopupBrain::default();
+        assert_eq!(brain.decide(&dialog("经验加成")), BotAction::DpadUp);
+        assert_eq!(brain.decide(&dialog("积分加成")), BotAction::DpadUp);
+        assert!(brain.decide(&dialog("积分加成")).is_confirm());
+    }
+
+    #[test]
+    fn cancel_only_multi_button_never_queues_text_only_confirm() {
+        let obs = Observation {
+            words: vec![word("取消", 0.46, 0.53), word("关闭", 0.46, 0.65)],
+            ..Observation::default()
+        };
+        let mut brain = PopupBrain::default();
+        for _ in 0..CONFIRM_ESCAPE_STREAK - 1 {
+            assert_eq!(brain.decide(&obs), BotAction::Wait(MULTI_BUTTON_WAIT_MS));
+        }
+        assert!(brain.decide(&obs).is_back());
     }
 
     #[test]

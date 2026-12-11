@@ -367,6 +367,9 @@ pub const MAX_NO_PROGRESS_DURATION: Duration = Duration::from_secs(90);
 ///（C# `MaxConsecutiveSkipsWhenCountUnknown = 12`）。
 pub const MAX_CONSECUTIVE_SKIPS_WHEN_COUNT_UNKNOWN: i32 = 12;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrainingEnd { QuotaMet, ListExhausted, UnverifiedEnd }
+
 /// 种马场景（购买 `training=false` / 培训 `training=true` 共用一个状态机）。
 pub struct StudScenario {
     training: bool,
@@ -391,6 +394,7 @@ pub struct StudScenario {
     rating_selected: bool,
     train_remaining: i32,
     train_all: bool,
+    training_end: Option<TrainingEnd>,
     trained_runs: i32,
     player_index: i32,
     list_player_count: i32,
@@ -457,6 +461,7 @@ impl StudScenario {
             rating_selected: false,
             train_remaining: 0,
             train_all: false,
+            training_end: None,
             trained_runs: 0,
             player_index: 0,
             list_player_count: 0,
@@ -506,7 +511,11 @@ impl StudScenario {
         }
         match self.phase {
             Phase::BuyDone => Some("球员购买任务已完成，自动停止挂机".to_string()),
-            Phase::TrainStopped => Some("球员培训任务已完成，自动停止挂机".to_string()),
+            Phase::TrainStopped => Some(match self.training_end {
+                Some(TrainingEnd::QuotaMet) => format!("已完成 {} 次球员培训，达到设定数量", self.trained_runs),
+                Some(TrainingEnd::ListExhausted) => format!("已检查可见筛选列表，完成 {} 次培训，未继续处理其他球员", self.trained_runs),
+                _ => format!("未核验筛选列表末尾，完成 {} 次培训后已停止", self.trained_runs),
+            }),
             _ => None,
         }
     }
@@ -596,7 +605,8 @@ impl StudScenario {
     }
 
     /// 培训结束（C# `FinishTrainingAsync`）。
-    fn finish_training(&mut self) -> BotAction {
+    fn finish_training(&mut self, outcome: TrainingEnd) -> BotAction {
+        self.training_end = Some(outcome);
         self.phase = Phase::TrainStopped;
         self.stop_requested = true;
         BotAction::Nothing
@@ -1200,7 +1210,7 @@ impl StudScenario {
             }
             StudScreen::SquadList => {
                 if self.train_remaining == 0 && !self.train_all {
-                    return self.finish_training();
+                    return self.finish_training(TrainingEnd::QuotaMet);
                 }
                 if self.train_all {
                     let visible = read_visible_player_count(obs).unwrap_or(50);
@@ -1208,18 +1218,15 @@ impl StudScenario {
                     self.list_player_count = self.train_remaining;
                     self.list_count_exact = read_visible_player_count(obs).is_some();
                     if self.train_remaining == 0 {
-                        return self.finish_training();
+                        return self.finish_training(TrainingEnd::ListExhausted);
                     }
                 } else {
                     if let Some(v) = read_visible_player_count(obs) {
                         self.list_player_count = v.max(0);
                         self.list_count_exact = true;
-                        if self.list_player_count < self.train_remaining {
-                            self.train_remaining = self.list_player_count;
-                        }
                     }
-                    if self.train_remaining == 0 {
-                        return self.finish_training();
+                    if self.list_count_exact && self.list_player_count == 0 {
+                        return self.finish_training(TrainingEnd::ListExhausted);
                     }
                 }
                 self.phase = Phase::TrainPickPlayer;
@@ -1453,15 +1460,18 @@ impl StudScenario {
                 }
                 self.skill_completed = false;
                 if self.train_remaining <= 0 {
-                    return self.finish_training();
+                    let outcome = if !self.train_all { TrainingEnd::QuotaMet }
+                        else if self.list_count_exact { TrainingEnd::ListExhausted }
+                        else { TrainingEnd::UnverifiedEnd };
+                    return self.finish_training(outcome);
                 }
                 if self.list_player_count > 0 && self.player_index >= self.list_player_count {
-                    return self.finish_training();
+                    return self.finish_training(if self.list_count_exact { TrainingEnd::ListExhausted } else { TrainingEnd::UnverifiedEnd });
                 }
                 if !self.list_count_exact
                     && self.consecutive_skips >= MAX_CONSECUTIVE_SKIPS_WHEN_COUNT_UNKNOWN
                 {
-                    return self.finish_training();
+                    return self.finish_training(TrainingEnd::UnverifiedEnd);
                 }
                 self.phase = Phase::TrainPickPlayer;
                 BotAction::Wait(800)
@@ -1509,8 +1519,8 @@ impl Scenario for StudScenario {
         self.aborted.is_none() && match self.phase {
             Phase::BuyDone => self.gk_left <= 0 && self.outfield_left <= 0,
             // The unknown-count consecutive-skip fallback is not confirmation.
-            Phase::TrainStopped => self.train_remaining <= 0
-                || (self.list_count_exact && self.player_index >= self.list_player_count),
+            Phase::TrainStopped => self.training_end == Some(TrainingEnd::QuotaMet)
+                || (self.train_all && self.training_end == Some(TrainingEnd::ListExhausted)),
             _ => false,
         }
     }
@@ -1828,6 +1838,17 @@ mod is_at_menu_tests {
         engine.tick(&obs(&["球员动作", "切换显示"]));
         engine.tick(&obs(&["储备球员", "数量"]));
         assert!(engine.poll_side_channels().stop_requested);
+    }
+
+    #[test]
+    fn finite_training_quota_is_not_met_when_list_is_exhausted() {
+        let mut s = StudScenario::train();
+        s.train_remaining = 2;
+        s.list_player_count = 1;
+        s.list_count_exact = true;
+        assert_eq!(s.train_skill_back_list(super::StudScreen::SquadList), crate::BotAction::Nothing);
+        assert!(!s.goal_completed());
+        assert!(s.stop_reason().unwrap().contains("完成 0 次"));
     }
 
     #[test]

@@ -3586,7 +3586,9 @@ impl BotEngine {
             // normal sampling interval or polling an unchanged frame faster.
             self.pending_ui_refresh = true;
         }
-        let decision_cost = t_tick.elapsed();
+        // On-demand fragment inference is already included in OCR metrics.
+        // Attribute it once, without discarding decision-side enrichment time.
+        let decision_cost = t_tick.elapsed().saturating_sub(fragment_cost.unwrap_or_default());
         let tick_ms = decision_cost.as_millis();
         if !self.paused || self.last_page != previous {
             self.log_runtime_observation(previous, &obs, Instant::now());

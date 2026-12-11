@@ -25,7 +25,7 @@ pub struct SessionScheduler {
     end: NaiveTime,
     last_date: Option<chrono::NaiveDate>,
     drift_minutes: i64,
-    acc_secs: i64,
+    elapsed_today: chrono::Duration,
     last_tick: Option<DateTime<Local>>,
     running: bool,
     next_break_at: Option<DateTime<Local>>,
@@ -78,7 +78,7 @@ impl SessionScheduler {
             end,
             last_date: None,
             drift_minutes: 0,
-            acc_secs: 0,
+            elapsed_today: chrono::Duration::zero(),
             last_tick: None,
             running: true,
             next_break_at: None,
@@ -114,7 +114,7 @@ impl SessionScheduler {
     /// 今日已累计挂机秒数（测试用）。
     #[must_use]
     pub fn acc_secs(&self) -> i64 {
-        self.acc_secs
+        self.elapsed_today.num_seconds()
     }
 
 fn next_u64(&mut self) -> u64 {
@@ -144,7 +144,7 @@ fn next_u64(&mut self) -> u64 {
             return;
         }
         self.last_date = Some(date);
-        self.acc_secs = 0;
+        self.elapsed_today = chrono::Duration::zero();
         self.break_until = None;
         self.next_break_at = None;
         let drift_cap = self.cfg.drift_minutes.clamp(0, 120);
@@ -163,7 +163,7 @@ fn next_u64(&mut self) -> u64 {
     }
 
     fn cap_reached(&self) -> bool {
-        self.cfg.daily_cap_hours > 0.0 && self.acc_secs as f64 >= self.cfg.daily_cap_hours * 3600.0
+        self.cfg.daily_cap_hours > 0.0 && self.elapsed_today.as_seconds_f64() >= self.cfg.daily_cap_hours * 3600.0
     }
 
     fn normalize_minutes(mins: i64) -> i64 {
@@ -205,6 +205,7 @@ fn next_u64(&mut self) -> u64 {
     /// 同上，时刻可注入（单测用）。
     pub fn should_run_now_at(&mut self, now: DateTime<Local>) -> bool {
         if !self.cfg.enabled {
+            self.last_tick = None;
             self.note = "作息调度未启用".to_string();
             return true;
         }
@@ -215,8 +216,8 @@ fn next_u64(&mut self) -> u64 {
             .is_some_and(|prev| now.signed_duration_since(prev).num_minutes() > 10);
         if self.running {
             if let Some(t) = self.last_tick {
-                if now > t && !time_jump {
-                    self.acc_secs += now.signed_duration_since(t).num_seconds().max(0);
+                if now > t && !time_jump && t.date_naive() == now.date_naive() {
+                    self.elapsed_today += now.signed_duration_since(t);
                 }
             }
         }
@@ -257,7 +258,7 @@ fn next_u64(&mut self) -> u64 {
             self.pause_just_began = false;
         }
 
-        let hours = self.acc_secs as f64 / 3600.0;
+        let hours = self.elapsed_today.as_seconds_f64() / 3600.0;
         self.note = if self.running {
             format!(
                 "运行中（今日已挂机 {hours:.1}/{:.1}h）",
@@ -337,6 +338,31 @@ mod tests {
         assert!(capped, "150 分钟内累计应满 1h 上限");
         // 次日清零恢复。
         assert!(s.should_run_now_at(at(2026, 12, 5, 0, 0)));
+    }
+
+    #[test]
+    fn daily_cap_preserves_subsecond_polling_intervals() {
+        let mut s = SessionScheduler::with_seed(cfg(true, "00:00", "00:00", 0.001, 0, 0), Some(4));
+        let base = at(2026, 12, 4, 0, 0);
+        for step in 0..18 {
+            assert!(s.should_run_now_at(base + chrono::Duration::milliseconds(200 * step)));
+        }
+        assert!(!s.should_run_now_at(base + chrono::Duration::milliseconds(3600)));
+        assert_eq!(s.acc_secs(), 3);
+    }
+
+    #[test]
+    fn disabled_interval_does_not_count_against_daily_cap() {
+        let on = cfg(true, "00:00", "00:00", 1.0, 0, 0);
+        let base = at(2026, 12, 4, 0, 0);
+        let mut s = SessionScheduler::with_seed(on.clone(), Some(4));
+        assert!(s.should_run_now_at(base));
+        assert!(s.should_run_now_at(base + chrono::Duration::seconds(10)));
+        s.apply_config(ScheduleConfig { enabled: false, ..on.clone() });
+        assert!(s.should_run_now_at(base + chrono::Duration::seconds(11)));
+        s.apply_config(on);
+        assert!(s.should_run_now_at(base + chrono::Duration::seconds(30)));
+        assert_eq!(s.acc_secs(), 10);
     }
 
     #[test]

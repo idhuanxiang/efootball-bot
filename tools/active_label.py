@@ -17,6 +17,7 @@
 ----
 data/label_queue/  按序号命名的待标帧（可直接拖进标注工具）
 data/label_queue/queue.csv  清单：序号、来源、与训练集最近距离、选择原因
+已有输出目录时，另建同级目录，绝不覆盖或删除之前的选帧。
 
 用法
 ----
@@ -30,6 +31,7 @@ import csv
 import os
 import shutil
 import sys
+import tempfile
 
 try:
     from PIL import Image
@@ -71,6 +73,20 @@ def walk_images(root):
         for name in files:
             if name.lower().endswith(IMAGE_EXT):
                 yield os.path.join(dirpath, name)
+
+
+def new_output_dir(requested):
+    """Reserve an output directory without reusing or deleting an existing path."""
+    requested = os.path.abspath(requested)
+    parent, name = os.path.split(requested)
+    if not name:
+        raise ValueError("输出不能是磁盘根目录")
+    os.makedirs(parent, exist_ok=True)
+    try:
+        os.mkdir(requested)
+        return requested
+    except FileExistsError:
+        return tempfile.mkdtemp(prefix=name + "-", dir=parent)
 
 
 def main():
@@ -146,9 +162,11 @@ def main():
     chosen = chosen[: args.top]
 
     out_dir = os.path.join(root, args.out) if not os.path.isabs(args.out) else args.out
-    if os.path.isdir(out_dir):
-        shutil.rmtree(out_dir, ignore_errors=True)
-    os.makedirs(out_dir, exist_ok=True)
+    try:
+        out_dir = new_output_dir(out_dir)
+    except (OSError, ValueError) as exc:
+        print(f"不能创建选帧输出目录：{exc}", file=sys.stderr)
+        return 1
 
     rows = []
     for i, (dist, prio, path, reason) in enumerate(chosen, 1):

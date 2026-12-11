@@ -117,8 +117,9 @@ pub struct SwapController {
     escapes: u32,
     /// 本轮巡检总轮数（保险丝）。
     rounds: u32,
-    /// 已换人球员数。
-    swapped: u32,
+    /// 已交给引擎的换人尝试，不代表游戏完成了换人。
+    swap_attempts: u32,
+    pending_swap_press: bool,
     /// 已检出满级球员数。
     maxed: u32,
     /// 本次排序弹窗已按过几次 Y 翻方向（至多 2 次）。
@@ -140,6 +141,8 @@ pub struct SwapController {
     exit_used_a: bool,
     /// `Done` 相位累计轮数。
     done_rounds: u32,
+    finished_patrol: bool,
+    completed: bool,
     /// 待发动作队列（相位逻辑一次推进一批，`step` 每拍只弹队首一键）。
     queue: VecDeque<BotAction>,
     /// 待排出的日志行（场景经 `Scenario::take_pending_logs` 交给宿主）。
@@ -159,7 +162,8 @@ impl SwapController {
             stall: 0,
             escapes: 0,
             rounds: 0,
-            swapped: 0,
+            swap_attempts: 0,
+            pending_swap_press: false,
             maxed: 0,
             sort_flips: 0,
             sort_filter_done: false,
@@ -170,6 +174,8 @@ impl SwapController {
             skip_inspect_move: false,
             exit_used_a: false,
             done_rounds: 0,
+            finished_patrol: false,
+            completed: false,
             queue: VecDeque::new(),
             pending_logs: Vec::new(),
             maxed_delta: 0,
@@ -182,16 +188,19 @@ impl SwapController {
         self.phase != Phase::Idle
     }
 
+    /// True only after the patrol finished and the home page was observed.
+    pub fn completed(&self) -> bool { self.completed }
+
     /// 已检出满级球员数（本轮累计）。
     #[must_use]
     pub fn maxed_count(&self) -> u32 {
         self.maxed
     }
 
-    /// 已换人球员数（本轮累计）。
+    /// 换人动作建议（本轮累计）；无名单变化证据时不报成功数。
     #[must_use]
-    pub fn swapped_count(&self) -> u32 {
-        self.swapped
+    pub fn swap_attempt_count(&self) -> u32 {
+        self.swap_attempts
     }
 
     /// 复位到空闲（清空队列；待排出的日志与满级增量保留——它们由
@@ -248,7 +257,12 @@ impl SwapController {
 
     /// 队首动作（队列空时 `None`，调用方跑相位逻辑）。
     fn next_queued(&mut self) -> Option<BotAction> {
-        self.queue.pop_front()
+        let action = self.queue.pop_front()?;
+        if self.pending_swap_press && action.is_confirm() {
+            self.pending_swap_press = false;
+            self.swap_attempts += 1;
+        }
+        Some(action)
     }
 
     /// 当前位详情页读数（日志补充证据，读不出为空串，不阻塞巡检）。
@@ -273,6 +287,14 @@ impl SwapController {
             self.rounds += 1;
             if self.rounds > MAX_ROUNDS {
                 return self.abort("巡检轮数超限");
+            }
+        }
+        if self.phase == Phase::Done {
+            self.done_rounds += 1;
+            if self.done_rounds > MAX_DONE_ROUNDS {
+                self.log(format!("满级巡检收尾超过 {MAX_DONE_ROUNDS} 轮，未确认回主页"));
+                self.reset();
+                return None;
             }
         }
         // 与 C# 一样先处理错误弹窗。此确认不入队，避免被旧页面的按键挡住，
@@ -337,6 +359,7 @@ impl SwapController {
             "满级巡检放弃：{reason}。按 B 尝试退出，下次比赛结束后重试"
         ));
         self.phase = Phase::Done;
+        self.finished_patrol = false;
         self.rounds = 0;
         self.push(BotAction::Back.with_wait(2000));
         self.next_queued()
@@ -409,10 +432,11 @@ impl SwapController {
             self.stall = 0;
             if self.pos >= CURSOR_MOVES.len() {
                 self.log(format!(
-                    "首发巡检完成（逐位巡检）：满级 {} 名，换人 {} 名",
-                    self.maxed, self.swapped
+                    "首发巡检完成（逐位巡检）：满级 {} 名，换人尝试 {} 次（未核对名单）",
+                    self.maxed, self.swap_attempts
                 ));
                 self.phase = Phase::Done;
+                self.finished_patrol = true;
                 self.push(BotAction::Back.with_wait(1200));
                 return self.next_queued();
             }
@@ -747,12 +771,12 @@ impl SwapController {
                 self.push_n(BotAction::DpadRight, dark_skip as usize);
             }
             self.log(format!(
-                "换人：后备列表第 {} 张亮卡换入第 {} 位，B 完成退出",
+                "换人尝试：从后备列表选第 {} 张亮卡，对应第 {} 位",
                 dark_skip + 1,
                 self.swap_pos + 1
             ));
             self.push(BotAction::Confirm.with_wait(1300)); // A 交换
-            self.swapped += 1;
+            self.pending_swap_press = true;
             self.phase = Phase::SwapExit;
             self.verify_rounds = 0;
             self.exit_used_a = false;
@@ -794,8 +818,9 @@ impl SwapController {
             }
             // 末位（第 11 位）换人后没有下一位：不进阵走位，直接收尾。
             if self.swap_pos + 2 > 11 {
-                self.log("已返回站位页：末位换人完成，结束巡检");
+                self.log("已返回站位页：末位换人操作已结束，未核对结果");
                 self.phase = Phase::Done;
+                self.finished_patrol = true;
                 self.verify_rounds = 0;
                 return Some(BotAction::Wait(1000));
             }
@@ -890,9 +915,10 @@ impl SwapController {
             Phase::Inspect
         };
         if self.phase == Phase::Done {
+            self.finished_patrol = true;
             self.log(format!(
-                "首发巡检完成（换人后回绕）：满级 {} 名，换人 {} 名",
-                self.maxed, self.swapped
+                "首发巡检完成（换人后回绕）：满级 {} 名，换人尝试 {} 次（未核对名单）",
+                self.maxed, self.swap_attempts
             ));
             self.push(BotAction::Back.with_wait(1200));
         } else {
@@ -915,15 +941,9 @@ impl SwapController {
     ) -> Option<BotAction> {
         if home {
             self.log("满级巡检结束，交还正常流程");
+            let completed = self.finished_patrol;
             self.reset();
-            return None;
-        }
-        self.done_rounds += 1;
-        if self.done_rounds > MAX_DONE_ROUNDS {
-            self.log(format!(
-                "满级巡检收尾超过 {MAX_DONE_ROUNDS} 轮仍未回主页，强制结束收尾交还正常流程"
-            ));
-            self.reset();
+            self.completed = completed;
             return None;
         }
         if screen == SwapScreen::Lineup || screen == SwapScreen::Bench {
@@ -1190,7 +1210,7 @@ mod tests {
         // BenchSwap：第一张亮卡（first_bright_card=0）→ A 换入。
         let a = c.step(&bench);
         assert_eq!(a, Some(BotAction::Confirm.with_wait(1300)));
-        assert_eq!(c.swapped_count(), 1);
+        assert_eq!(c.swap_attempt_count(), 1);
         // SwapExit：动画收尾两拍后 → 进阵 → Rewind 到第 2 位。
         let a = c.step(&lineup_obs());
         assert_eq!(a, Some(BotAction::Wait(1100)));
@@ -1227,6 +1247,32 @@ mod tests {
     }
 
     #[test]
+    fn choosing_reserve_position_does_not_record_a_swap_before_the_confirm_action() {
+        let mut c = SwapController::new();
+        c.phase = Phase::BenchSwap;
+        let mut bench = obs(vec![w("后备球员", 0.5, 0.1), w("剩余球员数", 0.2, 0.9)]);
+        bench.probes.swap.first_bright_card = 1;
+        assert_eq!(c.step(&bench), Some(BotAction::DpadRight));
+        assert_eq!(c.swap_attempt_count(), 0);
+        assert_eq!(c.step(&bench), Some(BotAction::Confirm.with_wait(1300)));
+        assert_eq!(c.swap_attempt_count(), 1);
+        assert!(!c.completed());
+    }
+
+    #[test]
+    fn done_error_popup_is_bounded_and_not_a_success() {
+        let mut c = SwapController::new();
+        c.start_on_plan();
+        c.phase = Phase::Done;
+        c.finished_patrol = true;
+        let error = obs(vec![w("错误", 0.4, 0.3), w("功能目前无法使用", 0.4, 0.4), w("OK", 0.4, 0.6)]);
+        assert!(is_game_error_dialog(&error));
+        for _ in 0..MAX_DONE_ROUNDS { assert!(c.step(&error).is_some()); }
+        assert_eq!(c.step(&error), None);
+        assert!(!c.completed());
+    }
+
+    #[test]
     fn done_phase_returns_home_and_resets() {
         let mut c = SwapController::new();
         c.start_on_plan();
@@ -1239,6 +1285,7 @@ mod tests {
         let home = obs(vec![w("前往比赛", 0.5, 0.9)]);
         let a = c.step(&home);
         assert_eq!(a, None);
+        assert!(c.completed());
         assert!(!c.is_active());
     }
 }

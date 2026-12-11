@@ -579,6 +579,10 @@ fn worker_loop_windows(deps: LoopDeps) {
         collection,
         archive,
     } = deps;
+    if stop.load(Ordering::Acquire) {
+        finish_worker(&state, &stop, StopReason::UserStop);
+        return;
+    }
     let steam_target = {
         let st = lock(&state);
         st.rotation_owner.as_ref().map(|_| st.rotation_game_account)
@@ -700,6 +704,10 @@ fn worker_loop_windows(deps: LoopDeps) {
         };
         hwnd
     };
+    if stop.load(Ordering::Acquire) {
+        finish_worker(&state, &stop, StopReason::UserStop);
+        return;
+    }
     lock(&state).push_log("info", format!("定位到游戏窗口 hwnd={hwnd}"));
     // W3-B(a)：按配置 + 真实 hwnd 开捕获器（`open_capturer_with_data_dir`，
     // 偏好文件落真实数据目录）；首选后端打不开时走一次 `"auto"` 完整探测链
@@ -781,6 +789,10 @@ fn worker_loop_windows(deps: LoopDeps) {
     // 提权计划任务），之后非提权启动走任务静默执行（`HideResult.delegated`），
     // 不再进 `warnings`；只有 UAC 被拒 / 注册失败才报 `NeedsElevation`。
     // 无手柄可禁时 `hide_physical_pads` 直接成功，不查提权、不报任何提示。
+    if stop.load(Ordering::Acquire) {
+        finish_worker(&state, &stop, StopReason::UserStop);
+        return;
+    }
     let session = lock(&state).active_scenario.clone();
     if hide_physical {
         match hide_physical_pads(&data_dir) {
@@ -1091,7 +1103,7 @@ fn worker_loop_windows(deps: LoopDeps) {
             _ => "未知",
         });
     }
-    let (engine_stopped, stats_writer) = worker_loop_windows_tick(
+    let (engine_stopped, reason) = worker_loop_windows_tick(
         &engine,
         &state,
         &stop,
@@ -1099,33 +1111,37 @@ fn worker_loop_windows(deps: LoopDeps) {
         &mut vision,
         &mut pad,
     );
-    // G-教学：循环结束落盘脏轨迹（C# BotEngine 停机时 Flush 同款）。
-    if let Some(e) = lock(&engine).as_mut() {
-        e.flush_teaching();
-    }
-    pad.panic_release();
-    if pad.take_pad_submit_failures() != 0 {
-        let detail = pad.last_pad_submit_error().unwrap_or_else(|| "原因未知".into());
-        lock(&state).push_log("warn", format!("停机时虚拟手柄提交失败（仍会断开设备）：{detail}"));
-    }
-    // G10-③：循环结束就恢复真实手柄（`WorkerPad::Vigem` 的 `Drop` 随后断开
-    // 虚拟手柄；`BotHost::stop` 里还会再调一次恢复，是幂等的）。
-    restore_pads_logged(&state, &data_dir, "Worker 断开时");
-    // 停靠器在 tick_state 里：先显式 drop（还原窗口），再判断自动关闭——
-    // 否则 process::exit 会跳过 drop，窗口留在屏外。
-    // G-虚拟显示器：窗口已还原回原位后，再停用本次会话用的虚拟显示器
-    //（C# 挂机结束时 TryDisable 同款；下次挂机自动重新激活）。
-    let virtual_display_enabled = tick_state.virtual_parked;
-    drop(tick_state);
-    if virtual_display_enabled {
-        let state_ref = &state;
-        let mut log = |level: &str, msg: &str| {
-            lock(state_ref).push_log(level, msg.to_string());
-        };
-        virtual_display::try_disable(&mut log);
-    }
-    // Release input and restore the parked window before bounded disk drain.
-    let stats_saved = wait_for_daily_stats(stats_writer, &state);
+    let stats_saved = cleanup_before_terminal_io(
+        || {
+            // Release input before device/window cleanup or writes. A failed
+            // neutral submission is reported but does not bypass restoration.
+            pad.panic_release();
+            let submit_error = (pad.take_pad_submit_failures() != 0)
+                .then(|| pad.last_pad_submit_error().unwrap_or_else(|| "原因未知".into()));
+            // Drop the parker (restoring the window) before any device or
+            // display cleanup which may take longer than a native window move.
+            let virtual_display_enabled = tick_state.virtual_parked;
+            drop(tick_state);
+            if let Some(detail) = submit_error {
+                lock(&state).push_log("warn", format!("停机时虚拟手柄提交失败（仍会断开设备）：{detail}"));
+            }
+            restore_pads_logged(&state, &data_dir, "Worker 断开时");
+            if virtual_display_enabled {
+                let mut log = |level: &str, msg: &str| {
+                    lock(&state).push_log(level, msg.to_string());
+                };
+                virtual_display::try_disable(&mut log);
+            }
+        },
+        || {
+            if let Some(e) = lock(&engine).as_mut() {
+                e.flush_teaching();
+            }
+            let stats_writer = end_daily_stats(&engine);
+            finish_worker(&state, &stop, reason);
+            wait_for_daily_stats(stats_writer, &state)
+        },
+    );
     // G35：AutoCloseWhenDone——引擎自停（非用户点停止）且配置开启时，
     // 停靠已还原（Parker::drop），通知已推，退出应用。
     let completed = engine_stopped && stats_saved && !stop.load(Ordering::Acquire)
@@ -1719,6 +1735,13 @@ fn handle_pad_rebuild(
     }
 }
 
+/// Keep device/window release in a separate phase from terminal file work.
+#[cfg(any(target_os = "windows", test))]
+fn cleanup_before_terminal_io<T>(cleanup: impl FnOnce(), terminal: impl FnOnce() -> T) -> T {
+    cleanup();
+    terminal()
+}
+
 /// Windows 真机循环的每拍部分（`worker_loop_windows` 的循环体抽出，
 /// 以便调用方在循环结束后统一做 `panic_release`）。
 /// 返回 `true` 表示引擎自停（`is_stopped`），调用方据此判断 AutoCloseWhenDone。
@@ -1733,7 +1756,7 @@ fn worker_loop_windows_tick(
     // `WorkerPad::proxy_seen`（`PadSink` trait 里没有这个方法，pad.rs 不在本组可改范围）。
     // 传给引擎 `run_step` 时仍按 `&mut dyn PadSink` 走（自动强转）。
     pad: &mut WorkerPad,
-) -> (bool, Option<DailyStatsWriter>) {
+) -> (bool, StopReason) {
     let mut engine_stopped = false;
     let mut last_step_errored = false;
     // G31 心跳：每 30 分钟写一行（只写文件，不进内存环），定位死亡时间。
@@ -2162,9 +2185,7 @@ fn worker_loop_windows_tick(
             }
         }
     };
-    let stats_writer = end_daily_stats(engine);
-    finish_worker(state, stop, reason);
-    (engine_stopped, stats_writer)
+    (engine_stopped, reason)
 }
 
 // ---------------------------------------------------------------------------
@@ -2239,6 +2260,32 @@ fn format_action_log(action: &str) -> String {
         };
     }
     format!("动作：{trimmed}")
+}
+
+#[cfg(test)]
+#[test]
+fn cleanup_releases_resources_before_a_slow_or_failed_terminal_sink() {
+    use std::sync::mpsc;
+    let (events, read_events) = mpsc::channel();
+    let (release, wait) = mpsc::channel::<()>();
+    let teardown = thread::spawn(move || {
+        cleanup_before_terminal_io(
+            || {
+                events.send("neutral").unwrap();
+                events.send("window restored").unwrap();
+            },
+            || {
+                events.send("terminal entered").unwrap();
+                wait.recv_timeout(Duration::from_secs(3)).unwrap();
+                Err::<(), _>("disk failure")
+            },
+        )
+    });
+    for expected in ["neutral", "window restored", "terminal entered"] {
+        assert_eq!(read_events.recv_timeout(Duration::from_secs(2)).unwrap(), expected);
+    }
+    release.send(()).unwrap();
+    assert_eq!(teardown.join().unwrap(), Err("disk failure"));
 }
 
 #[cfg(all(test, target_os = "windows"))]

@@ -198,7 +198,7 @@ export function LanPanel({
       <details className="w-full rounded-lg border border-[var(--border)] px-3 py-2 text-xs leading-5"
         style={{ color: "var(--text-secondary)" }}>
         <summary className="cursor-pointer font-medium">手机怎么打开？</summary>
-        <p className="mt-2">启动后点「复制地址」，用同一网络下手机的浏览器打开。监控仅在局域网内提供，不会上传日志或对局数据。</p>
+        <p className="mt-2">启动后点「复制地址」，用同一网络下手机的浏览器打开。若已设置令牌，打开后手动输入，地址不含令牌。只在可信局域网使用，不会上传日志或对局数据。</p>
       </details>
       {!enabled ? (
         <Muted>
