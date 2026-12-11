@@ -537,7 +537,7 @@ fn stop_for_changed_steam_account(state: &Arc<Mutex<HostState>>, stop: &AtomicBo
 /// 任一成立即恢复——记录丢失时扫描兜底（`has_disabled_gamepad`）。
 /// 恢复前先推原版检测行（触发点文案与原版一致：启动时 / 停止后 /
 /// Worker 断开时）。无记录且无已禁用节点时直接返回；恢复失败时记录保留、
-/// 记 warn 给出提权方案，绝不静默丢弃。
+/// 缺失节点正常留待重试，只记日志；实际恢复错误继续告警。
 #[cfg(target_os = "windows")]
 pub(super) fn restore_pads_logged(state: &Arc<Mutex<HostState>>, data_dir: &Path, trigger: &str) {
     if !has_pending_restore(data_dir) && !has_disabled_gamepad().unwrap_or(false) {
@@ -548,7 +548,10 @@ pub(super) fn restore_pads_logged(state: &Arc<Mutex<HostState>>, data_dir: &Path
         format!("检测到仍被禁用的真实手柄，正在恢复（{trigger}）…"),
     );
     match restore_physical_pads(data_dir) {
-        Ok(r) => lock(state).push_log(if r.success { "info" } else { "warn" }, r.message),
+        Ok(r) => {
+            let level = if r.success || r.deferred_missing_devices { "info" } else { "warn" };
+            lock(state).push_log(level, r.message);
+        }
         Err(e) => lock(state).push_log(
             "warn",
             format!(

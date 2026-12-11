@@ -67,8 +67,22 @@ pub struct RestoreResult {
     pub restored: usize,
     /// 未能恢复的记录项（仍保留在记录文件里，下次再试）。
     pub failed: Vec<String>,
+    /// 仅因设备节点暂不可用而延期，且重试记录完整。
+    pub deferred_missing_devices: bool,
     /// 给用户的结论。
     pub message: String,
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn restore_deferred_missing_devices(
+    failures: &[(String, &str, u32)],
+    record_written: bool,
+) -> bool {
+    // cfgmgr32.h: CR_NO_SUCH_DEVNODE
+    const CR_NO_SUCH_DEVNODE: u32 = 0x0D;
+    record_written
+        && !failures.is_empty()
+        && failures.iter().all(|(_, op, code)| *op == "定位" && *code == CR_NO_SUCH_DEVNODE)
 }
 
 /// XInput 可见手柄的 HID 集合实例路径特征：XUSB/xinputhid 子设备必带 `&IG_00…IG_03` 段
@@ -1314,6 +1328,7 @@ pub fn restore_physical_pads(data_dir: &Path) -> Result<RestoreResult, InputErro
                     success: true,
                     restored: 0,
                     failed: vec![],
+                    deferred_missing_devices: false,
                     message: "已触发提权计划任务恢复真实手柄（后台执行）".to_string(),
                 });
             }
@@ -1326,6 +1341,7 @@ pub fn restore_physical_pads(data_dir: &Path) -> Result<RestoreResult, InputErro
                             success: true,
                             restored: 0,
                             failed: vec![],
+                            deferred_missing_devices: false,
                             message: "已通过新注册的提权计划任务恢复真实手柄（后台执行）"
                                 .to_string(),
                         })
@@ -1419,6 +1435,7 @@ pub fn restore_physical_pads(data_dir: &Path) -> Result<RestoreResult, InputErro
             success,
             restored: total,
             failed,
+            deferred_missing_devices: restore_deferred_missing_devices(&failures, record_written),
             message,
         })
     }
@@ -1427,6 +1444,16 @@ pub fn restore_physical_pads(data_dir: &Path) -> Result<RestoreResult, InputErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_missing_nodes_with_preserved_retry_records_are_routine() {
+        let missing = ("pad".into(), "定位", 0x0D);
+        assert!(restore_deferred_missing_devices(&[missing.clone()], true));
+        assert!(!restore_deferred_missing_devices(&[missing.clone()], false));
+        assert!(!restore_deferred_missing_devices(&[missing, ("pad2".into(), "启用", 0x0D)], true));
+        assert!(!restore_deferred_missing_devices(&[("pad".into(), "定位", 0x33)], true));
+        assert!(!restore_deferred_missing_devices(&[], true));
+    }
 
     #[test]
     fn restore_retries_preserve_disable_order_and_clear_only_confirmed_sweep_matches() {
