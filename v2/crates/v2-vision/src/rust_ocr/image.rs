@@ -38,6 +38,8 @@ struct ColumnBlock {
 }
 pub(super) struct Resampler {
     columns: Vec<Sample>,
+    // Cache geometry only. Pixels and the output tensor are refreshed on every call.
+    column_layout: Option<(usize, usize, usize, bool)>,
     padding: [f32; 3],
     lut: [[f32; 256]; 3],
     #[cfg(target_arch = "x86_64")]
@@ -54,6 +56,7 @@ impl Resampler {
         let padding = if pad_black { lut.map(|channel| channel[0]) } else { [0.0; 3] };
         Self {
             columns: Vec::new(),
+            column_layout: None,
             padding,
             lut,
             #[cfg(target_arch = "x86_64")]
@@ -83,25 +86,31 @@ impl Resampler {
                 }
             }
         }
-        let sx = crop.w as f32 / w as f32;
         let sy = crop.h as f32 / h as f32;
-        self.columns.clear();
-        self.columns.extend((0..w).map(|x| {
-            let mut s = sample(x, sx, crop.w);
-            s.left = (crop.x + s.left) * 4;
-            s.right = (crop.x + s.right) * 4;
-            s
-        }));
         #[cfg(target_arch = "x86_64")]
         let vectorize = self.avx2 && img.stride <= i32::MAX as u32;
-        #[cfg(target_arch = "x86_64")]
-        if vectorize {
-            self.blocks.clear();
-            self.blocks.extend(self.columns.chunks_exact(8).map(|lane| ColumnBlock {
-                left: std::array::from_fn(|x| lane[x].left as i32),
-                right: std::array::from_fn(|x| lane[x].right as i32),
-                weights: std::array::from_fn(|x| lane[x].weight),
+        #[cfg(not(target_arch = "x86_64"))]
+        let vectorize = false;
+        let column_layout = (crop.x, crop.w, w, vectorize);
+        if self.column_layout != Some(column_layout) {
+            let sx = crop.w as f32 / w as f32;
+            self.columns.clear();
+            self.columns.extend((0..w).map(|x| {
+                let mut s = sample(x, sx, crop.w);
+                s.left = (crop.x + s.left) * 4;
+                s.right = (crop.x + s.right) * 4;
+                s
             }));
+            #[cfg(target_arch = "x86_64")]
+            if vectorize {
+                self.blocks.clear();
+                self.blocks.extend(self.columns.chunks_exact(8).map(|lane| ColumnBlock {
+                    left: std::array::from_fn(|x| lane[x].left as i32),
+                    right: std::array::from_fn(|x| lane[x].right as i32),
+                    weights: std::array::from_fn(|x| lane[x].weight),
+                }));
+            }
+            self.column_layout = Some(column_layout);
         }
         let stride = img.stride as usize;
         for y in 0..h {
@@ -207,5 +216,48 @@ mod tests {
         scalar.write(&frame, crop, (13, 9), 16, &mut first);
         vectorized.write(&frame, crop, (13, 9), 16, &mut second);
         assert_eq!(first, second);
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn cached_layout_preserves_tensor_when_pixels_stride_or_region_change() {
+        let first: Vec<u8> = (0..480).map(|n| (n * 173 + 61) as u8).collect();
+        let second: Vec<u8> = (0..480).map(|n| (n * 53 + 17) as u8).collect();
+        for norm in [DET_NORM, REC_NORM] {
+            for force_scalar in [false, true] {
+                let mut reused = Resampler::new(norm, true);
+                #[cfg(target_arch = "x86_64")]
+                if force_scalar {
+                    reused.avx2 = false;
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                let _ = force_scalar;
+                let base = Region { x: 1, y: 0, w: 10, h: 6 };
+                for (pixels, stride, crop, size) in [
+                    (&first, 56, base, (13, 7)),
+                    (&second, 64, base, (13, 7)),
+                    (&first, 56, Region { y: 1, h: 5, ..base }, (13, 6)),
+                    (&second, 64, Region { x: 2, ..base }, (13, 7)),
+                    (&first, 56, Region { w: 8, ..base }, (13, 7)),
+                    (&second, 64, base, (16, 7)),
+                    (&first, 56, base, (13, 7)),
+                ] {
+                    let frame = Bgra { data: pixels, w: 12, h: 7, stride };
+                    let (mut expected, mut actual) = (vec![f32::NAN; 3 * 16 * 8], vec![f32::NAN; 3 * 16 * 8]);
+                    let mut fresh = Resampler::new(norm, true);
+                    #[cfg(target_arch = "x86_64")]
+                    if force_scalar {
+                        fresh.avx2 = false;
+                    }
+                    fresh.write(&frame, crop, size, 16, &mut expected);
+                    reused.write(&frame, crop, size, 16, &mut actual);
+                    assert!(expected.iter().zip(&actual).all(|(a, b)| a.to_bits() == b.to_bits()));
+                }
+            }
+        }
     }
 }
