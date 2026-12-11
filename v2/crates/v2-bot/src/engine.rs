@@ -2302,12 +2302,13 @@ impl BotEngine {
             return action;
         }
 
-        let generic_popup = matches!(page, PageKind::Unknown | PageKind::Black | PageKind::HasConfirm)
+        // Reuse the pre-scenario eligibility only until the scenario can
+        // advance its state. The later popup branch recomputes its suppression.
+        let pre_scenario_popup = matches!(page, PageKind::Unknown | PageKind::Black | PageKind::HasConfirm)
             && !self.active.is_some_and(|i| self.scenarios[i].suppress_popup_on_frame(&frame_page.scenario))
             && !crate::match_brain::is_difficulty_choice(obs)
-            && !crate::match_brain::is_game_settings_dialog(obs)
-            && !PopupBrain::is_replace_dialog(obs);
-        if generic_popup {
+            && !crate::match_brain::is_game_settings_dialog(obs);
+        if pre_scenario_popup && !PopupBrain::is_replace_dialog(obs) {
             if let Some(action) = self.guard_ambiguous_popup(obs, fresh_ocr) {
                 return action;
             }
@@ -2318,17 +2319,13 @@ impl BotEngine {
         }
 
         // YOLO 可能漏掉弹窗，仅凭明确的按钮组合接管。
-        if matches!(page, PageKind::Unknown | PageKind::Black | PageKind::HasConfirm)
-            && !self.active.is_some_and(|i| self.scenarios[i].suppress_popup_on_frame(&frame_page.scenario))
-            && !crate::match_brain::is_difficulty_choice(obs)
-            && !crate::match_brain::is_game_settings_dialog(obs)
-        {
-            let buttons = PopupBrain::find_buttons(obs);
+        if pre_scenario_popup {
+            let buttons = PopupBrain::button_candidates(obs);
             let single_ok = buttons.len() == 1 && buttons[0].label.eq_ignore_ascii_case("ok");
             let confirm_cancel = buttons.iter().any(|b| b.is_confirm)
                 && buttons.iter().any(|b| b.label == "取消");
             if single_ok || confirm_cancel {
-                let action = self.popup.decide(obs);
+                let action = self.popup.decide_with_buttons(obs, &buttons);
                 if action != BotAction::Nothing {
                     return action;
                 }

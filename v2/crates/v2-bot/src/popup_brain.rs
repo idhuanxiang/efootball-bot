@@ -547,12 +547,20 @@ impl PopupBrain {
     /// （G14），无像素时走 Wait 节奏（见模块文档）；
     /// 认不出按钮 → [`BotAction::Nothing`]（调用方按原逻辑处理）。
     pub fn decide(&mut self, obs: &Observation) -> BotAction {
-        // 引擎已算好像素按钮时用它（带 luma/accent）；否则现算词路版。
-        let buttons = if obs.popup_buttons.is_empty() {
-            Self::find_buttons(obs)
+        self.decide_with_buttons(obs, &Self::button_candidates(obs))
+    }
+
+    /// Use the same-frame pixel-enriched buttons when available. Text-only
+    /// observations still use the same OCR word extraction as before.
+    pub(crate) fn button_candidates(obs: &Observation) -> std::borrow::Cow<'_, [PopupButton]> {
+        if obs.popup_buttons.is_empty() {
+            std::borrow::Cow::Owned(Self::find_buttons(obs))
         } else {
-            obs.popup_buttons.clone()
-        };
+            std::borrow::Cow::Borrowed(&obs.popup_buttons)
+        }
+    }
+
+    pub(crate) fn decide_with_buttons(&mut self, obs: &Observation, buttons: &[PopupButton]) -> BotAction {
         let sig = buttons
             .iter()
             .map(|b| b.label.as_str())
@@ -631,7 +639,7 @@ impl PopupBrain {
             self.multi_tried_up = true;
             if has_confirm && buttons.iter().all(|button| button.luma >= 0) {
                 let focused =
-                    Self::accent_focused_button(&buttons).or_else(|| Self::focused_button(&buttons));
+                    Self::accent_focused_button(buttons).or_else(|| Self::focused_button(buttons));
                 if focused.is_some_and(|button| button.is_confirm) {
                     self.reset_multi();
                     return BotAction::Confirm.with_wait(ORDINARY_CONFIRM_WAIT_MS);
@@ -1011,6 +1019,33 @@ impl ReconnectWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_candidates_reuse_current_focus_and_keep_text_fallback() {
+        let mut obs = Observation {
+            words: vec![
+                crate::Word { text: "进入".into(), x: 0.46, y: 0.52, w: 0.08, h: 0.035, score: 0.99 },
+                crate::Word { text: "取消".into(), x: 0.46, y: 0.63, w: 0.08, h: 0.035, score: 0.99 },
+            ],
+            ..Default::default()
+        };
+        let fallback = PopupBrain::button_candidates(&obs);
+        assert_eq!(fallback.len(), 2);
+        assert!(matches!(fallback, std::borrow::Cow::Owned(_)));
+        assert_eq!(PopupBrain::new().decide_with_buttons(&obs, &fallback), BotAction::Wait(MULTI_BUTTON_WAIT_MS));
+
+        obs.popup_buttons = fallback.into_owned();
+        obs.probes.has_pixels = true;
+        obs.popup_buttons[0].luma = 20;
+        obs.popup_buttons[1].luma = 240;
+        let current = PopupBrain::button_candidates(&obs);
+        assert!(std::ptr::eq(current.as_ref(), obs.popup_buttons.as_slice()));
+        assert_eq!(PopupBrain::new().decide_with_buttons(&obs, &current), BotAction::DpadUp.with_wait(250));
+
+        obs.popup_buttons[0].luma = 240;
+        obs.popup_buttons[1].luma = 20;
+        assert_eq!(PopupBrain::new().decide(&obs), BotAction::Confirm.with_wait(ORDINARY_CONFIRM_WAIT_MS));
+    }
 
     fn word(text: &str, x: f32, y: f32) -> crate::Word {
         crate::Word {
