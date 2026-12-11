@@ -3,7 +3,7 @@ name: v2 Build & Release 2.2.8
 on:
   push:
     branches: [release/v2.2.8]
-    paths: ['.github/workflows/v2-release-2.2.7.yml']
+    paths: ['.github/workflows/v2-release-2.2.8.yml']
 
 concurrency:
   group: v2-release-publish
