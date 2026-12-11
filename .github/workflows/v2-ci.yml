@@ -9,12 +9,14 @@ on:
     branches: [main, v2-tauri]
     paths:
       - 'v2/**'
+      - 'CHANGELOG.md'
       - '.github/workflows/v2-ci.yml'
       - '.github/workflows/v2-release.yml'
       - 'tools/*publish_v2_release.py'
   pull_request:
     paths:
       - 'v2/**'
+      - 'CHANGELOG.md'
       - '.github/workflows/v2-ci.yml'
       - '.github/workflows/v2-release.yml'
       - 'tools/*publish_v2_release.py'
