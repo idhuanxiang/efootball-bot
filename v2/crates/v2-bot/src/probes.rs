@@ -88,6 +88,16 @@ impl SwapProbes {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WeeklyListFocus {
+    #[default]
+    Unknown,
+    AiTab,
+    AiCard,
+    PlayersTab,
+    PlayersCard,
+}
+
 /// `classify` / `decide` 的像素探针输入。
 ///
 /// 由引擎在有帧像素时填；`has_pixels == false` 时全部字段为默认值，
@@ -128,6 +138,8 @@ pub struct ScreenProbes {
     pub swap: SwapProbes,
     /// 周活动列表页 4 张卡右上角绿勾（C# `WeeklyBrain.DetectGreenCheck`）。
     pub weekly_card_green_checks: [bool; 4],
+    /// Match the selected tab fill and distinguish a white card action from tab focus.
+    pub weekly_list_focus: WeeklyListFocus,
     /// 周活动主页右栏主要奖励绿勾（C# `WeeklyBrain.IsMainRewardDone` 像素备份）。
     pub weekly_main_reward_green_check: bool,
     /// 未登录页焦点按钮（C# `MatchBrain.DetectNotLoggedInFocus`）。
@@ -947,6 +959,7 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         blue_share: blue,
         swap: compute_swap_probes(frame, words),
         weekly_card_green_checks: weekly_card_green_checks(frame),
+        weekly_list_focus: weekly_list_focus(&v, frame),
         weekly_main_reward_green_check: weekly_main_reward_green_check(frame),
         not_logged_in_focus: detect_not_logged_in_focus(frame),
         weekly_challenge_locks: weekly_challenge_locks(frame),
@@ -972,6 +985,48 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
 // ---------------------------------------------------------------------------
 
 /// 周活动列表卡右缘 x 坐标（槽位 0..4；C# `WeeklyBrain.CardRightEdges`）。
+fn weekly_list_focus(v: &BgraView<'_>, frame: &Frame) -> WeeklyListFocus {
+    use WeeklyListFocus::*;
+    let (top, height) = client_vertical_bounds(frame);
+    let get = |x: f64, y: f64| v.px((x * v.w as f64) as usize, (top + y * height) as usize);
+    let fill = |x| {
+        let mut samples = [0; 6];
+        for (i, (dx, y)) in [-0.045, 0.055].into_iter()
+            .flat_map(|dx| [0.061, 0.088, 0.099].map(|y| (dx, y))).enumerate()
+        {
+            let (b, g, r) = get(x + dx, y);
+            let lo = b.min(g).min(r);
+            samples[i] = if b.max(g).max(r) - lo < 23 { lo } else { 0 };
+        }
+        samples.sort_unstable();
+        samples[3]
+    };
+    let (left, right) = (fill(0.395), fill(0.602));
+    let ai = if left >= 60 && left.saturating_sub(right) >= 20 {
+        true
+    } else if right >= 60 && right.saturating_sub(left) >= 20 {
+        false
+    } else {
+        return Unknown;
+    };
+    if left.max(right) >= 205 {
+        return if ai { AiTab } else { PlayersTab };
+    }
+    let white_card = [0.20, 0.50, 0.80].into_iter().filter(|x| {
+        [-0.072, -0.048, 0.045, 0.072].into_iter()
+            .flat_map(|dx| [0.790, 0.805, 0.818].map(|y| (dx, y)))
+            .filter(|&(dx, y)| {
+                let (b, g, r) = get(x + dx, y);
+                b.min(g).min(r) >= 205
+            }).count() >= 9
+    }).count() == 1;
+    match (ai, white_card) {
+        (true, true) => AiCard,
+        (false, true) => PlayersCard,
+        _ => Unknown,
+    }
+}
+
 const WEEKLY_CARD_RIGHT_EDGES: [f64; 4] = [0.352, 0.643, 0.946, 1.24];
 
 /// 周活动列表卡右上角绿色勾（该活动主要奖励已完成，不进入；阈值 50，换算到 1280×720 基准）。
@@ -2314,6 +2369,11 @@ pub fn find_focused_slot_with_diag(frame: &Frame) -> (Option<usize>, String) {
     (slot, diag)
 }
 
+fn hub_focus_conflicts(best: usize, peak: i32, gap: i32, ring: Option<usize>) -> bool {
+    peak >= HUB_PROTRUSION_MIN && gap >= HUB_PROTRUSION_GAP - HUB_PROTRUSION_RECHECK_MARGIN
+        && ring.is_some_and(|slot| slot != best)
+}
+
 /// The last flag is true only when a borderline shape was checked at full
 /// resolution and the exact geometry and border still could not establish focus.
 pub(crate) fn inspect_hub_focus(frame: &Frame) -> (Option<usize>, String, bool) {
@@ -2341,6 +2401,11 @@ pub(crate) fn inspect_hub_focus(frame: &Frame) -> (Option<usize>, String, bool) 
     }
     let (slot, ring) = focus_slot_by_ring(frame);
     if rechecked {
+        // A strong border on a different card can be part of the banner art.
+        // Do not let it override a near-threshold geometric signal.
+        if hub_focus_conflicts(best, peak, gap, slot) {
+            return (None, format!("{diag}; {ring}; conflict"), true);
+        }
         let retry = slot.is_none();
         (slot, format!("{diag}; {ring}"), retry)
     } else {
@@ -2569,6 +2634,31 @@ mod tests {
         assert!(accent_share(&f, &w) < 0.05);
         paint_rect(&mut f, 0.4, 0.6, 0.45, 0.55, 243, 150, 33);
         assert!(accent_share(&f, &w) > 0.5);
+    }
+
+    #[test]
+    fn conflicting_border_cannot_override_the_recorded_weekly_geometry() {
+        let (best, peak, gap) = hub_protrusion_candidate([0, 8, 0]);
+        assert!(hub_focus_conflicts(best, peak, gap, Some(0)));
+        assert!(!hub_focus_conflicts(best, peak, gap, Some(1)));
+        assert!(!hub_focus_conflicts(0, 3, 3, Some(1)));
+    }
+
+    #[test]
+    fn weekly_tab_and_card_focus_are_distinct_on_repository_frames() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../tests/EfootballBot.Tests/TestData/weekly");
+        for (file, expected) in [
+            ("weekly_events_list.png", WeeklyListFocus::AiTab),
+            ("weekly_events_list_1029.png", WeeklyListFocus::AiCard),
+            ("weekly_events_list_vsplayers.png", WeeklyListFocus::PlayersCard),
+            ("weekly_list_greencheck.png", WeeklyListFocus::AiCard),
+        ] {
+            let (bgra, w, h) = v2_vision::load_image_bgra(&root.join(file)).unwrap();
+            let frame = Frame { bgra, w, h, stride: w * 4, dbg: String::new() };
+            let v = BgraView::from_frame(&frame).unwrap();
+            assert_eq!(weekly_list_focus(&v, &frame), expected, "{file}");
+        }
     }
 
     #[test]

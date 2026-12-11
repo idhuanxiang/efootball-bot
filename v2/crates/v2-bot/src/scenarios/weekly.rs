@@ -673,6 +673,8 @@ pub struct WeeklyScenario {
     hub_entry_rounds: u8,
     hub_round: i32,
     hub_moves: u8,
+    hub_focus_waits: u8,
+    list_focus_waits: u8,
     slot_index: i32,
     done_slots: HashSet<i32>,
     launch_nudge: i32,
@@ -762,6 +764,8 @@ impl WeeklyScenario {
             hub_entry_rounds: 0,
             hub_round: 0,
             hub_moves: 0,
+            hub_focus_waits: 0,
+            list_focus_waits: 0,
             slot_index: 0,
             done_slots: HashSet::new(),
             launch_nudge: 0,
@@ -1023,7 +1027,10 @@ impl WeeklyScenario {
             "[每周活动] 活动列表：准备进入第 {} 张活动卡，等待入场页面",
             self.slot_index + 1
         ));
-        self.seq.push(BotAction::DpadDown);
+        // The Windows list guard has already verified the highlight is on a card.
+        if !obs.probes.has_pixels {
+            self.seq.push(BotAction::DpadDown);
+        }
         self.seq.push_n(BotAction::DpadLeft, 6);
         if self.slot_index > 0 {
             self.seq
@@ -1551,6 +1558,15 @@ impl WeeklyScenario {
                 Some(self.seq.enter_match_from_main_menu(obs))
             }
             MenuScreen::MatchHub => {
+                if obs.hub_focus_needs_retry && obs.focused_hub_slot.is_none() {
+                    self.hub_focus_waits = self.hub_focus_waits.saturating_add(1);
+                    if self.hub_focus_waits >= 6 {
+                        self.hub_focus_waits = 0;
+                        return Some(BotAction::Back.with_wait(800));
+                    }
+                    return Some(BotAction::Wait(180));
+                }
+                self.hub_focus_waits = 0;
                 // 逐项对应 C# WeeklyEventScenario 的 MatchHub 分支：
                 // 已知焦点时按格位差/标准标题顺序定方向，每次只走一格再观测。
                 let escape = crate::match_brain::NAV_ESCAPE_STREAK as i32;
@@ -2812,6 +2828,50 @@ impl Scenario for WeeklyScenario {
             self.difficulty_modal_submitted = false;
             self.difficulty_moves.clear();
         }
+        // List tabs and cards share the same page class. Validate the row before
+        // sending a queued direction or A, not just the page name.
+        use crate::probes::WeeklyListFocus::*;
+        if matches!(wk, WkScreen::EntryPopup | WkScreen::EventIntro)
+            && obs.contains_joined("对阵玩家合作赛活动")
+        {
+            self.seq.clear();
+            self.slot_press_queued = false;
+            self.slot_submitted = None;
+            self.set_phase(WkPhase::Flow);
+            return BotAction::Back.with_wait(500);
+        }
+        if wk == WkScreen::EventsList && obs.probes.has_pixels
+            && (self.phase == WkPhase::Flow || self.slot_press_queued
+                || matches!(obs.probes.weekly_list_focus, PlayersTab | PlayersCard))
+        {
+            let focus = if obs.evidence_stale || obs.mostly_black {
+                Unknown
+            } else {
+                obs.probes.weekly_list_focus
+            };
+            if focus == AiCard {
+                self.list_focus_waits = 0;
+            } else {
+                if focus != Unknown {
+                    self.seq.clear();
+                    self.slot_press_queued = false;
+                    self.slot_submitted = None;
+                    self.set_phase(WkPhase::Flow);
+                }
+                self.list_focus_waits = self.list_focus_waits.saturating_add(1);
+                if self.list_focus_waits >= 12 {
+                    self.stop_requested = true;
+                    self.stop_reason = Some("周活动未确认对阵 AI 的卡片焦点，已停止，未进入玩家活动".into());
+                    return BotAction::Nothing;
+                }
+                return match focus {
+                    AiTab => BotAction::DpadDown.with_wait(500),
+                    PlayersTab => BotAction::DpadLeft.with_wait(500),
+                    PlayersCard => BotAction::DpadUp.with_wait(500),
+                    _ => BotAction::Wait(220),
+                };
+            }
+        }
         // 待发动作队列先排空，但每拍核对分类（B8）：排队期间界面变了
         // （如已按 A 离开当前页），剩下的键不再属于当前界面，清掉交回决策。
         if !self.seq.is_empty() {
@@ -3379,6 +3439,38 @@ mod tests {
             w("-", 0.48, 0.50),
             w(b, 0.60, 0.50),
         ])
+    }
+
+    #[test]
+    fn weekly_moves_on_cards_only_after_ai_tab_and_card_are_verified() {
+        use crate::probes::WeeklyListFocus::*;
+        let cfg = AppConfig::default();
+        let mut s = WeeklyScenario::new();
+        let mut list = obs(vec![w("对阵AI", 0.38, 0.08), w("对阵玩家", 0.59, 0.08)]);
+        list.probes.has_pixels = true;
+        list.probes.weekly_list_focus = AiTab;
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadDown.with_wait(500));
+        list.probes.weekly_list_focus = Unknown;
+        assert_eq!(s.step(&list, &cfg), BotAction::Wait(220));
+        list.probes.weekly_list_focus = AiCard;
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft);
+        assert!(s.slot_press_queued);
+        list.probes.weekly_list_focus = PlayersCard;
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadUp.with_wait(500));
+        assert!(!s.slot_press_queued);
+        assert!(s.seq.is_empty());
+        list.probes.weekly_list_focus = PlayersTab;
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft.with_wait(500));
+    }
+
+    #[test]
+    fn weekly_conflicting_hub_focus_never_sends_a_direction_to_another_card() {
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let mut o = c_hub(&[("锦标赛", 0.10), ("活动", 0.40), ("eFootball联赛", 0.75)], None);
+        o.hub_focus_needs_retry = true;
+        for _ in 0..5 { assert_eq!(s.step(&o, &cfg), BotAction::Wait(180)); }
+        assert_eq!(s.step(&o, &cfg), BotAction::Back.with_wait(800));
     }
 
     #[test]
