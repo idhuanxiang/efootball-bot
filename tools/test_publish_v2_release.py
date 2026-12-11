@@ -22,7 +22,7 @@ class ReleaseTests(unittest.TestCase):
             "GITHUB_REPOSITORY": "demo/project", "GITHUB_SHA": "abcdef",
             "GITHUB_REF_NAME": "v2.0.3", "R2_ENDPOINT": "https://example.org",
             "R2_BUCKET": "releases", "R2_PUBLIC_BASE": "https://example.org",
-            "AWS_ACCESS_KEY_ID": "test", "AWS_SECRET_ACCESS_KEY": "test",
+            "AWS_ACCESS_KEY_ID": "test", "AWS_SECRET_ACCESS_KEY": "test", "GH_TOKEN": "jwt.opaque-="
         }, SimpleNamespace(assets=assets, notes=None), here)
 
     def test_previews_are_ordered_numerically(self):
@@ -86,7 +86,7 @@ class ReleaseTests(unittest.TestCase):
              patch.object(p, "verify_github_assets", side_effect=lambda *args: calls.append("verify")), \
              patch.object(p, "fetch_public", side_effect=lambda key, path, timeout: path.write_text(json.dumps(p.manifest))):
             p.run()
-        self.assertEqual(calls[:4], ["stage", ("release", "edit"), ("api", "repos/demo/project/releases/tags/v2.0.3"), "verify"])
+        self.assertEqual(calls[:4], ["stage", ("api", "--method"), ("api", "repos/demo/project/releases/tags/v2.0.3"), "verify"])
         self.assertEqual([entry[:2] for entry in calls[4:]],
                          [("put-object", "v2/latest.json"), ("put-object", "v2/latest-pre.json")])
         self.assertTrue(all("--if-match" in entry for entry in calls[4:]))
@@ -124,12 +124,34 @@ class ReleaseTests(unittest.TestCase):
         empty = self.github_snapshot()
         with patch.object(p, "get_release", side_effect=[None, None, empty]), \
              patch.object(p, "get_release_by_id", side_effect=[empty, expected]) as by_id, \
-             patch.object(p, "gh") as gh, patch("publish_v2_release.sleep"):
+             patch.object(p, "gh") as gh, patch.object(p, "upload_draft_asset") as upload, \
+             patch("publish_v2_release.sleep"):
             self.assertEqual(p.stage_github(), expected)
         calls = [c.args[:2] for c in gh.call_args_list]
         self.assertEqual(calls.count(("release", "create")), 1)
-        self.assertEqual(calls.count(("release", "upload")), 2)
+        self.assertEqual([call.args for call in upload.call_args_list], [(empty, asset) for asset in p.assets])
         self.assertTrue(all(c.args==(17,) for c in by_id.call_args_list))
+
+    def test_draft_upload_uses_pinned_id_without_putting_token_in_arguments(self):
+        p = self.p
+        draft = self.github_snapshot()
+        url = "https://uploads.github.com/repos/demo/project/releases/17/assets"
+        draft["upload_url"] = url + "{?name,label}"
+        asset = p.assets[0]
+        response = self.github_snapshot([asset.name])["assets"][0]
+        with patch("publish_v2_release.subprocess.run", return_value=SimpleNamespace(
+                returncode=0, stdout=json.dumps(response))) as run:
+            p.upload_draft_asset(draft, asset)
+            args = run.call_args.args[0]
+            self.assertEqual(args[-1], url + "?name=" + asset.name)
+            self.assertNotIn(p.github_token, " ".join(args))
+            self.assertEqual(run.call_args.kwargs["input"], "Authorization: Bearer jwt.opaque-=\n")
+        for invalid in (url.replace("uploads.github.com", "example.org"), url.replace("/17/", "/18/")):
+            with patch("publish_v2_release.subprocess.run") as run:
+                draft["upload_url"] = invalid + "{?name,label}"
+                with self.assertRaisesRegex(RuntimeError, "Unexpected GitHub draft upload endpoint"):
+                    p.upload_draft_asset(draft, asset)
+                run.assert_not_called()
 
     def test_missing_draft_readback_fails_without_second_creation(self):
         p = self.p
@@ -151,7 +173,8 @@ class ReleaseTests(unittest.TestCase):
              patch.object(p, "gh") as gh, patch("publish_v2_release.sleep"):
             p.run()
         self.assertEqual(readback.call_count, 3)
-        gh.assert_called_once_with("release", "edit", p.tag, "--draft=false", "--repo", p.repo, "--latest")
+        gh.assert_called_once_with("api", "--method", "PATCH", "repos/demo/project/releases/17",
+                                   "-F", "draft=false", "-f", "make_latest=true")
 
     def test_public_release_id_mismatch_keeps_updater_pointers_unchanged(self):
         p = self.p

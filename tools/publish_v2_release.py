@@ -142,6 +142,7 @@ def invoke(*args, allow_missing=False):
 class Publisher:
     def __init__(self, env, args, scratch):
         self.repo = env["GITHUB_REPOSITORY"]
+        self.github_token = env.get("GH_TOKEN", "")
         self.commit = env["GITHUB_SHA"]
         self.tag = env["GITHUB_REF_NAME"]
         self.version = self.tag.removeprefix("v")
@@ -226,6 +227,38 @@ class Publisher:
         raw = self.gh("api", f"repos/{self.repo}/releases/tags/{self.tag}", allow_missing=True)
         return json.loads(raw) if raw is not None else None
 
+    @staticmethod
+    def release_id(release):
+        value = release.get("id")
+        if type(value) is not int or value <= 0:
+            raise RuntimeError("Invalid GitHub release ID")
+        return value
+
+    def upload_draft_asset(self, release, asset):
+        # Drafts can be visible by ID while tag-based CLI uploads find nothing.
+        release_id = self.release_id(release)
+        base = f"https://uploads.github.com/repos/{self.repo}/releases/{release_id}/assets"
+        if not release["draft"] or release.get("upload_url") != base + "{?name,label}":
+            raise RuntimeError("Unexpected GitHub draft upload endpoint")
+        if not re.fullmatch(r"[!-~]+", self.github_token):
+            raise RuntimeError("Missing or invalid GitHub bearer token")
+        result = subprocess.run(
+            ["curl", "-q", "--fail-with-body", "--silent", "--show-error", "--proto", "=https",
+             "--max-time", "180", "--header", "@-", "--header", "Accept: application/vnd.github+json",
+             "--header", "Content-Type: application/octet-stream",
+             "--data-binary", f"@{asset}", base + "?name=" + quote(asset.name, safe="")],
+            input=f"Authorization: Bearer {self.github_token}\n",
+            text=True, encoding="utf-8", capture_output=True, timeout=195, check=False,
+        )
+        if result.returncode:
+            # An ambiguous server response can follow a successful upload. Do
+            # not retry the write or overwrite an existing asset in this run.
+            raise RuntimeError(f"GitHub draft asset upload failed: {asset.name}, curl exit {result.returncode}")
+        uploaded = json.loads(result.stdout)
+        if uploaded.get("name") != asset.name:
+            raise RuntimeError("GitHub returned a different release asset")
+        self.verify_github_assets({"assets": [uploaded]}, allow_missing=True)
+
     def stage_github(self):
         current = self.get_release()
         if current is None:
@@ -236,12 +269,12 @@ class Publisher:
                                         "GitHub draft not visible after creation; resume this run")
         if current["tag_name"] != self.tag or bool(current["prerelease"]) != self.preview:
             raise RuntimeError("GitHub release channel does not match the tag")
-        release_id = current["id"]
+        release_id = self.release_id(current)
         existing = self.verify_github_assets(current, allow_missing=current["draft"])
         for asset in self.assets:
             if asset.name not in existing:
                 # No --clobber: an existing release asset is never replaced.
-                self.gh("release", "upload", self.tag, str(asset), "--repo", self.repo)
+                self.upload_draft_asset(current, asset)
         current = self.wait_release(
             lambda: self.get_release_by_id(release_id),
             lambda release: len(release["assets"]) >= len(self.artifacts),
@@ -326,8 +359,8 @@ class Publisher:
                 self.stage_object(asset, f"v2/patches/{asset.name}")
         self.verify_tag()
         if release["draft"]:
-            self.gh("release", "edit", self.tag, "--draft=false", "--repo", self.repo,
-                    "--latest=false" if self.preview else "--latest")
+            self.gh("api", "--method", "PATCH", f"repos/{self.repo}/releases/{self.release_id(release)}",
+                    "-F", "draft=false", "-f", "make_latest=false" if self.preview else "make_latest=true")
         public = self.wait_release(
             self.get_public_release, lambda candidate: not candidate["draft"],
             "GitHub release is not visible on the expected channel",

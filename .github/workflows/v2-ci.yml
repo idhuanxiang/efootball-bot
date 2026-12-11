@@ -92,8 +92,8 @@ jobs:
       - name: Check Rust workspace
         run: cargo check --manifest-path v2/Cargo.toml --workspace
 
-      - name: Core and network unit tests
-        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-core -p v2-net --lib
+      - name: Core, network and input unit tests
+        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-core -p v2-net -p v2-input --lib
 
       - name: Offline match action replay gate
         env:

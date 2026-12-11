@@ -734,7 +734,9 @@ impl crate::pad::PadSink for VigemPad {
 
     /// 全松手：发一次中性状态，不用断开（断开由宿主在循环结束时调 `disconnect`）。
     fn panic_release(&mut self) {
-        let _ = self.submit(&PadState::neutral());
+        if self.connected {
+            self.publish(&PadState::neutral());
+        }
     }
 }
 
@@ -745,6 +747,26 @@ fn wide(s: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emergency_release_failure_is_available_to_host_diagnostics() {
+        let mut pad = VigemPad {
+            connected: true,
+            client: std::ptr::null_mut(),
+            target: std::ptr::null_mut(),
+            funcs: None,
+            dll: 0,
+            user_index: -1,
+            last_submit_error: None,
+            submit_failures: 0,
+        };
+        crate::pad::PadSink::panic_release(&mut pad);
+        assert_eq!(pad.take_submit_failures(), 1);
+        assert!(pad.last_submit_error_text().is_some());
+        pad.disconnect();
+        crate::pad::PadSink::panic_release(&mut pad);
+        assert_eq!(pad.take_submit_failures(), 0);
+    }
 
     #[test]
     fn driver_missing_guidance_names_what_and_where() {

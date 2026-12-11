@@ -1401,41 +1401,47 @@ impl AppConfig {
     /// 8. 主题名归一化（无条件执行，见 [`canonical_theme_name`]）：中文旧名
     ///    → 规范英文名；未知取值原样保留。
     ///
-    /// 注意：C# 用原始文本子串判断字段"是否存在"，这里同样用子串判断，
-    /// 行为与 C# 一致（包括极端情况下字段名出现在字符串值里的误判）。
+    /// 迁移标记只认对应 JSON 层级，扩展字段内的同名键不算。
     pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
+        Self::from_json_with_migration(text).map(|(cfg, _)| cfg)
+    }
+
+    fn from_json_with_migration(text: &str) -> Result<(Self, bool), serde_json::Error> {
         // UTF-8 BOM：Windows 记事本默认带 BOM 保存；不去掉 serde_json 会报
         // "expected value"，整份配置被当成损坏。UTF-16 BOM 在 load_from 的
         // 字节层已转码，这里只处理已解码文本行首残留的 U+FEFF。
         let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
         // 顶层 null：C# `Deserialize<AppConfig> ?? new AppConfig()` 返回默认配置。
         if text.trim() == "null" {
-            return Ok(Self::default());
+            return Ok((Self::default(), true));
         }
         let mut cfg: Self = serde_json::from_str(text)?;
+        let source: Value = serde_json::from_str(text)?;
+        let missing = |key| source.get(key).is_none();
+        let missing_motion = source.get("Appearance").and_then(|a| a.get("MotionMode")).is_none();
         // 任务 8：主题名归一化（无条件执行，写盘只许用规范英文名）。
         cfg.theme = canonical_theme_name(&cfg.theme).to_string();
-        if !text.contains("\"SchemaVersion\"") {
+        if missing("SchemaVersion") {
             cfg.schema_version = 1;
         }
         let upgraded = cfg.schema_version < CURRENT_SCHEMA_VERSION;
 
-        if !text.contains("\"PreviewIntervalMigrated\"") {
+        if missing("PreviewIntervalMigrated") {
             if cfg.preview_interval_ms == 300 {
                 cfg.preview_interval_ms = 50;
             }
             cfg.preview_interval_migrated = true;
         }
-        if !text.contains("\"OcrEngineMigrated\"") {
+        if missing("OcrEngineMigrated") {
             if cfg.ocr_engine == OcrEngineKind::RapidV6 {
                 cfg.ocr_engine = OcrEngineKind::RustOcr;
             }
             cfg.ocr_engine_migrated = true;
         }
-        if !text.contains("\"OcrTierMigrated\"") {
+        if missing("OcrTierMigrated") {
             cfg.ocr_tier_migrated = true;
         }
-        if !text.contains("\"MotionMode\"") && !cfg.appearance.page_transition {
+        if missing_motion && !cfg.appearance.page_transition {
             cfg.appearance.motion_mode = MotionPreference::ForceOff;
         }
 
@@ -1445,7 +1451,10 @@ impl AppConfig {
             cfg.hid_hide.migrate_defaults();
         }
         cfg.pad.migrate_defaults();
-        Ok(cfg)
+        let needs_save = upgraded || missing_motion ||
+            ["PreviewIntervalMigrated", "OcrEngineMigrated", "OcrTierMigrated"]
+                .into_iter().any(missing);
+        Ok((cfg, needs_save))
     }
 
     /// 旧配置逐级升级到 [`CURRENT_SCHEMA_VERSION`]。
@@ -1493,20 +1502,9 @@ impl AppConfig {
                     // C# File.ReadAllText：非法 UTF-8 字节按替换字符处理，不抛错；
                     // 另处理 Windows 记事本写出的 UTF-8 / UTF-16 BOM（见 decode_json_bytes）。
                     let text = crate::decode_json_bytes(&bytes);
-                    return match Self::from_json(&text) {
-                        Ok(cfg) => {
-                            // 是否发生过迁移：按 C# 的条件重算（from_json 已应用迁移，
-                            // 这里用“文本缺失迁移标记”判断是否需要回写）。
-                            // 另补 C# `AppConfig.cs:928` 的 `upgraded` 分支：SchemaVersion:2
-                            // 但四个标记齐全的文件，C# 也会回写升到 3，只看标记会漏掉。
-                            let needs_save = save_on_upgrade
-                                && (!text.contains("\"SchemaVersion\"")
-                                    || !text.contains("\"PreviewIntervalMigrated\"")
-                                    || !text.contains("\"OcrEngineMigrated\"")
-                                    || !text.contains("\"OcrTierMigrated\"")
-                                    || !text.contains("\"MotionMode\"")
-                                    || raw_schema_version(&text) < CURRENT_SCHEMA_VERSION);
-                            if needs_save {
+                    return match Self::from_json_with_migration(&text) {
+                        Ok((cfg, needs_save)) => {
+                            if save_on_upgrade && needs_save {
                                 let _ = cfg.save_to(path);
                             }
                             Ok(cfg)
@@ -1625,17 +1623,6 @@ impl AppConfig {
             self.save_to_locked(path)
         })
     }
-}
-
-/// 文件里原始的 `SchemaVersion`（缺失/非数字时按 1 计，与 `from_json` 的
-/// 隐式老版本一致）。只在 `load_from` 的回写判断里用：`from_json` 已把版本
-/// 升到当前值，从解析结果里已看不出原文版本。
-fn raw_schema_version(text: &str) -> i32 {
-    serde_json::from_str::<Value>(text)
-        .ok()
-        .and_then(|v| v.get("SchemaVersion")?.as_i64())
-        .map(|v| v.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
-        .unwrap_or(1)
 }
 
 // ---------------------------------------------------------------------------
@@ -2190,6 +2177,29 @@ mod tests {
         assert_eq!(cfg.ocr_engine, OcrEngineKind::RapidV6);
         assert_eq!(cfg.timing.idle_tap_min_ms, 2000);
         assert_eq!(cfg.timing.idle_tap_max_ms, 8000);
+        assert_eq!(cfg.appearance.motion_mode, MotionPreference::ForceOn);
+    }
+
+    #[test]
+    fn migration_keys_are_read_only_at_their_expected_json_level() {
+        let raw = r#"{
+            "SchemaVersion":3, "PreviewIntervalMs":300,
+            "Appearance":{"PageTransition":false},
+            "Extension":{"PreviewIntervalMigrated":true,"MotionMode":0}
+        }"#;
+        let (cfg, needs_save) = AppConfig::from_json_with_migration(raw).unwrap();
+        assert!(needs_save);
+        assert_eq!(cfg.preview_interval_ms, 50);
+        assert_eq!(cfg.appearance.motion_mode, MotionPreference::ForceOff);
+
+        let raw = r#"{
+            "SchemaVersion":3, "PreviewIntervalMs":300,
+            "PreviewIntervalMigrated":true, "OcrEngineMigrated":true,
+            "OcrTierMigrated":true, "Appearance":{"PageTransition":false,"MotionMode":1}
+        }"#;
+        let (cfg, needs_save) = AppConfig::from_json_with_migration(raw).unwrap();
+        assert!(!needs_save);
+        assert_eq!(cfg.preview_interval_ms, 300);
         assert_eq!(cfg.appearance.motion_mode, MotionPreference::ForceOn);
     }
 

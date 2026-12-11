@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use v2_core::AppConfig;
 
@@ -174,7 +174,7 @@ fn curl_post(url: &str, body: &str, timeout_secs: u64) -> Result<String, String>
 #[derive(Default)]
 struct KindState {
     title: String,
-    last_sent: Option<SystemTime>,
+    last_sent: Option<Instant>,
     pending: u32,
     last_detail: Option<String>,
 }
@@ -185,7 +185,7 @@ struct FeedState {
     quota_day: Option<String>,
     sent_today: u32,
     quota_warned: bool,
-    last_summary_at: Option<SystemTime>,
+    last_summary_at: Option<Instant>,
     /// 拦截实际发送的测试钩子（`Some` 时不走 HTTP 发送）。
     send_hook: Option<SendHook>,
     /// 系统通知钩子（`Some` 时 `do_send` 在 Webhook 之外再发一条 OS 通知）。
@@ -251,7 +251,7 @@ impl Feed {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.cfg = Some(cfg);
             st.states.clear();
-            st.last_summary_at = Some(SystemTime::now());
+            st.last_summary_at = Some(Instant::now());
             st.summary_body = Some(summary_body);
             st.log = Some(log);
         }
@@ -285,8 +285,7 @@ impl Feed {
                 {
                     break;
                 }
-                let now = SystemTime::now();
-                flush_due(&state, now);
+                flush_due(&state, NoticeTime::now());
             }
         });
         *self.timer.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
@@ -373,17 +372,17 @@ impl Feed {
 
     fn enqueue(&self, kind: NotifyKind, title: &str, detail: &str, now: SystemTime) {
         let state = Arc::clone(&self.state);
-        enqueue_at(&state, kind, title, detail, now);
+        enqueue_at(&state, kind, title, detail, NoticeTime { wall: now, monotonic: Instant::now() });
     }
 
     fn send_now_kind(&self, kind: NotifyKind, title: &str, detail: &str, now: SystemTime) {
         let state = Arc::clone(&self.state);
-        send_now_at(&state, kind, title, detail, now);
+        send_now_at(&state, kind, title, detail, NoticeTime { wall: now, monotonic: Instant::now() });
     }
 
     /// 供单测：直接触发一次到期检查（含摘要）。
     #[cfg(test)]
-    pub fn flush_due_now(&self, now: SystemTime) {
+    fn flush_due_now(&self, now: NoticeTime) {
         flush_due(&self.state, now);
     }
 }
@@ -400,12 +399,21 @@ fn day_key(now: SystemTime) -> String {
         .to_string()
 }
 
-fn within_window(cfg: &AppConfig, last_sent: SystemTime, now: SystemTime) -> bool {
-    let mins = now
-        .duration_since(last_sent)
-        .map(|d| d.as_secs_f64() / 60.0)
-        .unwrap_or(0.0);
-    mins < f64::from(cfg.notify.merge_minutes.max(0))
+#[derive(Clone, Copy)]
+struct NoticeTime {
+    wall: SystemTime,
+    monotonic: Instant,
+}
+
+impl NoticeTime {
+    fn now() -> Self {
+        Self { wall: SystemTime::now(), monotonic: Instant::now() }
+    }
+}
+
+fn within_window(cfg: &AppConfig, last_sent: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last_sent)
+        < Duration::from_secs(cfg.notify.merge_minutes.max(0) as u64 * 60)
 }
 
 fn try_consume_quota(
@@ -450,17 +458,17 @@ fn do_send(
     kind: NotifyKind,
     title: &str,
     body: &str,
-    now: SystemTime,
+    now: NoticeTime,
     update_state: bool,
 ) {
     let log = st.log.clone();
-    if !try_consume_quota(st, cfg, now, &log) {
+    if !try_consume_quota(st, cfg, now.wall, &log) {
         return;
     }
     if update_state {
         let entry = st.states.entry(kind).or_default();
         entry.title = title.to_string();
-        entry.last_sent = Some(now);
+        entry.last_sent = Some(now.monotonic);
     }
     if let Some(hook) = st.send_hook.clone() {
         hook(kind, title.to_string(), body.to_string());
@@ -494,7 +502,7 @@ fn enqueue_at(
     kind: NotifyKind,
     title: &str,
     detail: &str,
-    now: SystemTime,
+    now: NoticeTime,
 ) {
     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
     let Some(cfg) = st.cfg.clone() else {
@@ -511,7 +519,7 @@ fn enqueue_at(
     let entry = st.states.entry(kind).or_default();
     entry.title = title.to_string();
     if let Some(last) = entry.last_sent {
-        if within_window(&cfg, last, now) {
+        if within_window(&cfg, last, now.monotonic) {
             entry.pending += 1;
             entry.last_detail = Some(detail.to_string());
             return;
@@ -533,7 +541,7 @@ fn send_now_at(
     kind: NotifyKind,
     title: &str,
     detail: &str,
-    now: SystemTime,
+    now: NoticeTime,
 ) {
     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
     let Some(cfg) = st.cfg.clone() else {
@@ -551,7 +559,7 @@ fn send_now_at(
 }
 
 /// 到期检查：把到期的合并积压推出去，并检查运行摘要是否到期。
-fn flush_due(state: &Arc<Mutex<FeedState>>, now: SystemTime) {
+fn flush_due(state: &Arc<Mutex<FeedState>>, now: NoticeTime) {
     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
     let Some(cfg) = st.cfg.clone() else {
         return;
@@ -562,7 +570,7 @@ fn flush_due(state: &Arc<Mutex<FeedState>>, now: SystemTime) {
             continue;
         }
         if let Some(last) = entry.last_sent {
-            if within_window(&cfg, last, now) {
+            if within_window(&cfg, last, now.monotonic) {
                 continue;
             }
         }
@@ -590,13 +598,11 @@ fn flush_due(state: &Arc<Mutex<FeedState>>, now: SystemTime) {
         if let Some(summary_body) = summary_body {
             let due_summary = match st.last_summary_at {
                 None => true,
-                Some(last) => now
-                    .duration_since(last)
-                    .map(|d| d.as_secs() >= (interval as u64) * 60)
-                    .unwrap_or(false),
+                Some(last) => now.monotonic.saturating_duration_since(last)
+                    >= Duration::from_secs(interval as u64 * 60),
             };
             if due_summary {
-                st.last_summary_at = Some(now);
+                st.last_summary_at = Some(now.monotonic);
                 Some(summary_body)
             } else {
                 None
@@ -671,7 +677,7 @@ mod tests {
     fn merge_window_coalesces_same_kind() {
         let (feed, sent) = feed_with_hook();
         start_session(&feed, cfg_with_url());
-        let t0 = SystemTime::now();
+        let t0 = NoticeTime::now();
         feed.match_done("我的联赛", false, 1, 0);
         feed.match_done("我的联赛", false, 2, 0);
         feed.match_done("我的联赛", false, 3, 0);
@@ -679,11 +685,31 @@ mod tests {
         assert_eq!(sent.lock().unwrap().len(), 1);
         assert!(sent.lock().unwrap()[0].2.contains("第 1 场"));
         // 6 分钟后 flush：积压以“最新 + 另有 2 起”推出。
-        feed.flush_due_now(t0 + Duration::from_secs(6 * 60));
+        // Wall time jumped backwards, but elapsed merge time still expires.
+        feed.flush_due_now(NoticeTime {
+            wall: t0.wall - Duration::from_secs(3600),
+            monotonic: t0.monotonic + Duration::from_secs(6 * 60),
+        });
         let sent = sent.lock().unwrap();
         assert_eq!(sent.len(), 2);
         assert!(sent[1].2.contains("另有 2 起"));
         assert!(sent[1].2.contains("第 3 场"));
+        feed.session_stop();
+    }
+
+    #[test]
+    fn summary_uses_elapsed_time_even_when_wall_clock_rolls_back() {
+        let (feed, sent) = feed_with_hook();
+        let mut cfg = cfg_with_url();
+        cfg.notify.on_running_summary = true;
+        cfg.notify.summary_interval_minutes = 1;
+        start_session(&feed, cfg);
+        let t0 = NoticeTime::now();
+        feed.flush_due_now(NoticeTime {
+            wall: t0.wall - Duration::from_secs(3600),
+            monotonic: t0.monotonic + Duration::from_secs(61),
+        });
+        assert_eq!(sent.lock().unwrap()[0].0, NotifyKind::Summary);
         feed.session_stop();
     }
 

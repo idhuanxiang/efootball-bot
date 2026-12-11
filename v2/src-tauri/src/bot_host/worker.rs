@@ -1104,6 +1104,10 @@ fn worker_loop_windows(deps: LoopDeps) {
         e.flush_teaching();
     }
     pad.panic_release();
+    if pad.take_pad_submit_failures() != 0 {
+        let detail = pad.last_pad_submit_error().unwrap_or_else(|| "原因未知".into());
+        lock(&state).push_log("warn", format!("停机时虚拟手柄提交失败（仍会断开设备）：{detail}"));
+    }
     // G10-③：循环结束就恢复真实手柄（`WorkerPad::Vigem` 的 `Drop` 随后断开
     // 虚拟手柄；`BotHost::stop` 里还会再调一次恢复，是幂等的）。
     restore_pads_logged(&state, &data_dir, "Worker 断开时");
