@@ -20,7 +20,7 @@ env:
 
 jobs:
   publish:
-    if: ${{ github.repository == 'idhuanxiang/efootball-bot' && github.ref == 'refs/heads/main' && github.event.before == 'dd000d1144027c1a6f9d2b2e3dd8adee038c31f4' }}
+    if: ${{ github.repository == 'idhuanxiang/efootball-bot' && github.ref == 'refs/heads/main' && github.event.before == '877bb029a579ee214b2eaefb54ff6f4ccb9bba3c' }}
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -120,14 +120,14 @@ jobs:
                   if draft.get("upload_url") != base + "{?name,label}":
                       raise RuntimeError("Unexpected GitHub draft asset endpoint")
                   token = os.environ["GH_TOKEN"]
-                  if not re.fullmatch(r"[A-Za-z0-9_]+", token):
+                  if not re.fullmatch(r"[!-~]+", token):
                       raise RuntimeError("Unexpected token format")
                   response = subprocess.run(
                       ["curl", "-q", "--fail-with-body", "--silent", "--show-error", "--proto", "=https",
-                       "--max-time", "180", "--config", "-", "--header", "Accept: application/vnd.github+json",
+                       "--max-time", "180", "--header", "@-", "--header", "Accept: application/vnd.github+json",
                        "--header", "Content-Type: application/octet-stream",
                        "--data-binary", f"@{asset}", base + "?name=" + quote(asset.name, safe="")],
-                      input=f'header = "Authorization: Bearer {token}"\n', text=True,
+                      input=f"Authorization: Bearer {token}\n", text=True,
                       stdout=subprocess.PIPE, check=True, timeout=195,
                   )
                   uploaded = json.loads(response.stdout)
