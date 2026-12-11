@@ -14,8 +14,10 @@
 //!   时间由调用方传入，便于确定性断言合并/配额行为。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use v2_core::AppConfig;
@@ -179,7 +181,55 @@ struct KindState {
     last_detail: Option<String>,
 }
 
+// A slow webhook must not delay an OS notification, and neither may
+// block the bot or create an unbounded number of threads.
+const DELIVERY_CAPACITY: usize = 32;
+type DeliveryJob = Box<dyn FnOnce() + Send + 'static>;
+
+#[derive(Default)]
+struct DeliveryLane {
+    sender: Option<SyncSender<DeliveryJob>>,
+    overflow_warned: bool,
+}
+
+impl DeliveryLane {
+    fn submit(&mut self, name: &'static str, job: DeliveryJob) {
+        if self.sender.is_none() {
+            let (sender, receiver) = mpsc::sync_channel::<DeliveryJob>(DELIVERY_CAPACITY);
+            match thread::Builder::new().name(format!("notify-{name}")).spawn(move || {
+                while let Ok(job) = receiver.recv() {
+                    job();
+                }
+            }) {
+                Ok(_) => self.sender = Some(sender),
+                Err(err) => {
+                    eprintln!("[notify] 无法启动 {name} 发送线程：{err}");
+                    return;
+                }
+            }
+        }
+        if let Some(sender) = &self.sender {
+            match sender.try_send(job) {
+                Ok(()) => self.overflow_warned = false,
+                Err(TrySendError::Full(_)) => {
+                    if !self.overflow_warned {
+                        self.overflow_warned = true;
+                        eprintln!("[notify] {name} 发送队列已满，跳过新通知");
+                    }
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.sender = None;
+                    eprintln!("[notify] {name} 发送线程已退出，跳过本次通知");
+                }
+            }
+        }
+    }
+}
+
 struct FeedState {
+    session: u64,
+    webhook_lane: DeliveryLane,
+    system_lane: DeliveryLane,
     cfg: Option<AppConfig>,
     states: HashMap<NotifyKind, KindState>,
     quota_day: Option<String>,
@@ -200,11 +250,8 @@ struct FeedState {
 /// 后台 20s 一拍线程只在会话期间存活（`session_start` 建，`session_stop` 停）。
 pub struct Feed {
     state: Arc<Mutex<FeedState>>,
-    timer: Mutex<Option<JoinHandle<()>>>,
-    stop: Arc<std::sync::atomic::AtomicBool>,
-    /// 代次：每次 `session_start` +1；旧定时器线程发现代次变了就自行退出
-    ///（`session_start` 重复调用时不阻塞等旧线程）。
-    gen: Arc<std::sync::atomic::AtomicU64>,
+    /// Start/stop invalidate any previous timer without waiting for callbacks.
+    gen: Arc<AtomicU64>,
 }
 
 impl Feed {
@@ -212,6 +259,9 @@ impl Feed {
     pub fn new() -> Self {
         Self {
             state: Arc::new(Mutex::new(FeedState {
+                session: 0,
+                webhook_lane: DeliveryLane::default(),
+                system_lane: DeliveryLane::default(),
                 cfg: None,
                 states: HashMap::new(),
                 quota_day: None,
@@ -223,9 +273,7 @@ impl Feed {
                 summary_body: None,
                 log: None,
             })),
-            timer: Mutex::new(None),
-            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            gen: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -247,61 +295,49 @@ impl Feed {
 
     /// 会话开始：记配置 + 摘要提供方 + 日志回调，起 20s 定时器。
     pub fn session_start(&self, cfg: AppConfig, summary_body: SummaryFn, log: LogHook) {
-        {
+        let my_gen = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let next = self.gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            st.session = next;
             st.cfg = Some(cfg);
             st.states.clear();
             st.last_summary_at = Some(Instant::now());
             st.summary_body = Some(summary_body);
             st.log = Some(log);
-        }
-        self.stop.store(false, std::sync::atomic::Ordering::SeqCst);
-        // 有测试钩子时不建真实定时器（异步回调会干扰确定性断言；C# 同款做法）。
-        let has_hook = self
-            .state
-            .lock()
-            .map(|st| st.send_hook.is_some())
-            .unwrap_or(false);
-        if has_hook {
-            return;
-        }
+            // Test hooks control time explicitly.
+            if st.send_hook.is_some() {
+                return;
+            }
+            next
+        };
         let state = Arc::clone(&self.state);
-        let stop = Arc::clone(&self.stop);
         let gen = Arc::clone(&self.gen);
-        let my_gen = gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        let handle = thread::spawn(move || {
+        if let Err(err) = thread::Builder::new().name("notify-timer".into()).spawn(move || {
             loop {
-                // 20s 一拍，但以 100ms 切片睡：`session_stop` 的 join 最多等 100ms。
                 for _ in 0..200 {
-                    if stop.load(std::sync::atomic::Ordering::SeqCst)
-                        || gen.load(std::sync::atomic::Ordering::SeqCst) != my_gen
-                    {
+                    if gen.load(Ordering::Acquire) != my_gen {
                         return;
                     }
                     thread::sleep(Duration::from_millis(100));
                 }
-                if stop.load(std::sync::atomic::Ordering::SeqCst)
-                    || gen.load(std::sync::atomic::Ordering::SeqCst) != my_gen
-                {
-                    break;
+                if gen.load(Ordering::Acquire) != my_gen {
+                    return;
                 }
-                flush_due(&state, NoticeTime::now());
+                flush_due(&state, NoticeTime::now(), Some(my_gen));
             }
-        });
-        *self.timer.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        }) {
+            eprintln!("[notify] 无法启动通知计时线程：{err}");
+        }
     }
 
-    /// 会话结束：停定时器、丢弃积压（停止摘要本身已带总场次/满级计数）。
+    /// Invalidate the timer and clear merged events. Already accepted delivery
+    /// jobs (including the stop notification) drain independently.
     pub fn session_stop(&self) {
-        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        if let Some(h) = self.timer.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = h.join();
-        }
-        if let Ok(mut st) = self.state.lock() {
-            st.states.clear();
-            st.cfg = None;
-            st.summary_body = None;
-        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.session = self.gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        st.states.clear();
+        st.cfg = None;
+        st.summary_body = None;
     }
 
     /// 一场比赛完成。
@@ -383,7 +419,13 @@ impl Feed {
     /// 供单测：直接触发一次到期检查（含摘要）。
     #[cfg(test)]
     fn flush_due_now(&self, now: NoticeTime) {
-        flush_due(&self.state, now);
+        flush_due(&self.state, now, None);
+    }
+}
+
+impl Drop for Feed {
+    fn drop(&mut self) {
+        self.gen.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -480,19 +522,21 @@ fn do_send(
         let title_owned = title.to_string();
         let body_owned = body.to_string();
         let log_owned = log.clone();
-        std::thread::spawn(move || {
+        st.webhook_lane.submit("webhook", Box::new(move || {
             let (ok, msg) = send_now(&cfg_owned, kind, &title_owned, &body_owned);
             if !ok {
                 if let Some(log) = &log_owned {
                     log("warn", &msg);
                 }
             }
-        });
+        }));
     }
     // 系统通知通道：总开关开且宿主已注入钩子时发；失败由钩子内记日志。
     if cfg.notify.system_notifications {
         if let Some(sys) = st.system_hook.clone() {
-            sys(kind, title.to_string(), body.to_string());
+            let title = title.to_string();
+            let body = body.to_string();
+            st.system_lane.submit("system", Box::new(move || sys(kind, title, body)));
         }
     }
 }
@@ -559,8 +603,12 @@ fn send_now_at(
 }
 
 /// 到期检查：把到期的合并积压推出去，并检查运行摘要是否到期。
-fn flush_due(state: &Arc<Mutex<FeedState>>, now: NoticeTime) {
+fn flush_due(state: &Arc<Mutex<FeedState>>, now: NoticeTime, expected_session: Option<u64>) {
     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    let session = st.session;
+    if expected_session.is_some_and(|expected| expected != session) {
+        return;
+    }
     let Some(cfg) = st.cfg.clone() else {
         return;
     };
@@ -617,6 +665,9 @@ fn flush_due(state: &Arc<Mutex<FeedState>>, now: NoticeTime) {
     if let Some(summary_body) = due_summary_fn {
         let body = summary_body();
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.session != session || st.cfg.is_none() {
+            return;
+        }
         do_send(
             &mut st,
             &cfg,
@@ -773,12 +824,93 @@ mod tests {
         (feed, sent)
     }
 
+    fn drain_system_lane(feed: &Feed) {
+        let sender = feed.state.lock().unwrap().system_lane.sender.clone();
+        if let Some(sender) = sender {
+            let (done, recv) = mpsc::channel();
+            sender.try_send(Box::new(move || { let _ = done.send(()); })).ok().unwrap();
+            recv.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+    }
+
+    #[test]
+    fn blocked_system_delivery_cannot_hold_feed_or_stop_session() {
+        let feed = Arc::new(Feed::new());
+        let (entered, entered_rx) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        feed.set_system_hook(Arc::new(move |_, _, _| {
+            let _ = entered.send(());
+            let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(3));
+        }));
+        start_session(&feed, AppConfig::default());
+        let worker_feed = Arc::clone(&feed);
+        let (done, done_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            worker_feed.match_done("我的联赛", false, 1, 0);
+            worker_feed.session_stop();
+            let _ = done.send(());
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let stopped = done_rx.recv_timeout(Duration::from_secs(1)).is_ok();
+        let _ = release.send(());
+        worker.join().unwrap();
+        assert!(stopped, "SessionStop must not wait for system notifications");
+    }
+
+    #[test]
+    fn previous_session_summary_cannot_notify_after_restart() {
+        let (feed, sent) = feed_with_hook();
+        let feed = Arc::new(feed);
+        let mut cfg = cfg_with_url();
+        cfg.notify.on_running_summary = true;
+        cfg.notify.summary_interval_minutes = 1;
+        let weak = Arc::downgrade(&feed);
+        feed.session_start(
+            cfg,
+            Arc::new(move || {
+                if let Some(feed) = weak.upgrade() {
+                    feed.session_stop();
+                    start_session(&feed, cfg_with_url());
+                }
+                "旧会话摘要".into()
+            }),
+            Arc::new(|_, _| {}),
+        );
+        let now = NoticeTime::now();
+        feed.flush_due_now(NoticeTime {
+            wall: now.wall,
+            monotonic: now.monotonic + Duration::from_secs(61),
+        });
+        assert!(sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn delivery_lane_is_bounded_even_while_worker_is_blocked() {
+        let mut lane = DeliveryLane::default();
+        let (entered, entered_rx) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        lane.submit("test", Box::new(move || {
+            entered.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(3));
+        }));
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        for _ in 0..DELIVERY_CAPACITY {
+            lane.submit("test", Box::new(|| {}));
+        }
+        assert!(!lane.overflow_warned);
+        lane.submit("test", Box::new(|| {}));
+        assert!(lane.overflow_warned);
+        let _ = release.send(());
+    }
+
     #[test]
     fn system_hook_fires_without_webhook_url() {
         // 默认配置：URL 为空、系统通知开、OnMatchDone 开。
         let (feed, sys) = feed_with_system_hook();
         start_session(&feed, AppConfig::default());
         feed.match_done("我的联赛", false, 1, 0);
+        drain_system_lane(&feed);
         assert_eq!(sys.lock().unwrap().len(), 1);
         assert_eq!(sys.lock().unwrap()[0].0, NotifyKind::MatchDone);
         assert!(sys.lock().unwrap()[0].2.contains("第 1 场"));
@@ -790,6 +922,7 @@ mod tests {
         cfg.notify.system_notifications = false;
         start_session(&feed2, cfg);
         feed2.match_done("我的联赛", false, 1, 0);
+        drain_system_lane(&feed2);
         assert!(sys2.lock().unwrap().is_empty());
         feed2.session_stop();
 
@@ -799,6 +932,7 @@ mod tests {
         cfg3.notify.on_match_done = false;
         start_session(&feed3, cfg3);
         feed3.match_done("我的联赛", false, 1, 0);
+        drain_system_lane(&feed3);
         assert!(sys3.lock().unwrap().is_empty());
         feed3.session_stop();
     }

@@ -27,7 +27,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// 网络/局域网命令层（见 `net_cmds.rs`）。声明为 `pub`：`generate_handler!`
@@ -955,6 +955,35 @@ fn stop_inner_with_timeout(
     status_snapshot(state)
 }
 
+const MEASURE_IDLE: u8 = 0;
+const MEASURE_RUNNING: u8 = 1;
+const MEASURE_CANCELLED: u8 = 2;
+
+struct MeasureRun<'a>(&'a AtomicU8);
+
+impl<'a> MeasureRun<'a> {
+    fn begin(state: &'a AtomicU8) -> Result<Self, String> {
+        state.compare_exchange(MEASURE_IDLE, MEASURE_RUNNING, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| Self(state))
+            .map_err(|_| "已有一轮批量测速正在进行，请等它结束或取消".into())
+    }
+
+    fn cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire) == MEASURE_CANCELLED
+    }
+
+    fn cancel(state: &AtomicU8) {
+        let _ = state.compare_exchange(MEASURE_RUNNING, MEASURE_CANCELLED,
+                                       Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
+impl Drop for MeasureRun<'_> {
+    fn drop(&mut self) {
+        self.0.store(MEASURE_IDLE, Ordering::Release);
+    }
+}
+
 /// 日志的自由函数版（GUI 命令与 LAN 服务共用）。
 fn logs_inner(state: &Arc<Mutex<HostState>>, limit: usize) -> Vec<LogEntry> {
     lock(state).logs.iter().rev().take(limit).cloned().collect()
@@ -1552,9 +1581,8 @@ pub struct BotHost {
     /// 监控跑起来时目标表改用监控的实时值，这份只在监控停着时兜底显示；
     /// `net_status_inner` 也用它现算“已测服务器数”（与监控统计取大者）。
     net_last_ms: Arc<Mutex<HashMap<u32, i32>>>,
-    /// 批量测速的取消标志（`net_measure_cancel` 置位；`measure_all` 每批
-    /// 开始前检查，置位即提前返回已测部分）。
-    measure_cancel: Arc<AtomicBool>,
+    /// 同一时刻只允许一轮批量测速，取消状态归属于当前运行。
+    measure_state: AtomicU8,
     /// G30：预览帧环（最新 1 帧 PNG，worker 线程写、命令侧读）。
     frame_ring: FrameRing,
     /// 独立预览（表五“预览（用户已报）”）：不依赖挂机会话的取帧线程；
@@ -1742,7 +1770,7 @@ impl BotHost {
             net: Arc::new(Mutex::new(NetMonitor::new(data_dir.clone()))),
             net_targets: Arc::new(Mutex::new(None)),
             net_last_ms: Arc::new(Mutex::new(HashMap::new())),
-            measure_cancel: Arc::new(AtomicBool::new(false)),
+            measure_state: AtomicU8::new(MEASURE_IDLE),
             frame_ring: frame_ring::new_frame_ring(),
             preview: Arc::new(Mutex::new(None)),
             preview_frame_read: preview_read::PreviewRead::default(),
@@ -2952,12 +2980,12 @@ impl BotHost {
     /// 每批开始前检查 `net_measure_cancel` 的取消标志，置位即提前返回
     /// 已测部分（`net_measure_cancel` 命令置位）。
     pub fn measure_all(&self) -> Result<Vec<TargetResult>, String> {
+        let run = MeasureRun::begin(&self.measure_state)?;
         let targets = self.ensure_net_targets()?;
-        self.measure_cancel.store(false, Ordering::Relaxed);
         let mut results: Vec<TargetResult> = Vec::with_capacity(targets.len());
         thread::scope(|s| {
             for chunk in targets.chunks(16) {
-                if self.measure_cancel.load(Ordering::Relaxed) {
+                if run.cancelled() {
                     break;
                 }
                 let handles: Vec<_> = chunk
@@ -2991,7 +3019,7 @@ impl BotHost {
 
     /// 取消正在进行的批量测速（无测速在跑时也是 Ok，幂等）。
     pub fn cancel_measure(&self) {
-        self.measure_cancel.store(true, Ordering::Relaxed);
+        MeasureRun::cancel(&self.measure_state);
     }
 
     /// 目标表清单；`last_ms` 优先取监控实时值，监控停着时用最近一次批量测速
@@ -4183,6 +4211,21 @@ pub fn get_logs(host: State<'_, BotHost>, limit: usize) -> Vec<LogEntry> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn overlapping_measurement_cannot_reset_cancellation() {
+        let state = super::AtomicU8::new(super::MEASURE_IDLE);
+        let first = super::MeasureRun::begin(&state).unwrap();
+        assert!(super::MeasureRun::begin(&state).is_err());
+        super::MeasureRun::cancel(&state);
+        assert!(first.cancelled());
+        assert!(super::MeasureRun::begin(&state).is_err());
+        assert!(first.cancelled());
+        drop(first);
+        super::MeasureRun::cancel(&state);
+        let next = super::MeasureRun::begin(&state).unwrap();
+        assert!(!next.cancelled());
+    }
+
     #[cfg(target_os = "windows")]
     use super::worker::wait_for_game_window_stop_aware;
     use super::*;
