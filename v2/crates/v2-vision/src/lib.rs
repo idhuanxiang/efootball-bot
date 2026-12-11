@@ -716,6 +716,16 @@ impl Vision {
         }
         Ok(words)
     }
+    /// Recognize one known text line without rerunning text detection.
+    /// Callers must establish the page and crop bounds from the same frame.
+    pub fn recognize_text_line(&mut self, img: &Bgra<'_>) -> Result<Option<Word>, Box<dyn Error>> {
+        if self.stop_flag.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err("OCR 已停止".into());
+        }
+        let engine = self.ocr.as_mut().ok_or("Rust OCR 模型未加载")?;
+        engine.recognize_line(img, [0.0, 0.0, img.w as f32, img.h as f32])
+    }
+
     /// Retry up to four fragmented lines even when the global per-frame option is off.
     /// The on-demand pass leaves the base result intact unless it reads more characters.
     pub fn reread_fragments(&mut self, img: &Bgra<'_>, words: &[Word]) -> Option<Vec<Word>> {

@@ -1,5 +1,5 @@
 //! Bounded, same-frame OCR for known menu fields. A crop cannot classify a menu.
-use v2_vision::{Bgra, Frame};
+use v2_vision::{Bgra, Frame, Vision};
 
 use crate::hub_tiles::{self, HUB_SLOT_RANGES};
 use crate::match_numbers::Region;
@@ -119,6 +119,27 @@ impl UiOcrRequest {
     }
 }
 
+pub(crate) fn recover_with_vision(
+    frame: &Frame,
+    obs: &Observation,
+    request: UiOcrRequest,
+    vision: &mut Vision,
+) -> Option<Word> {
+    recover(frame, obs, request, |crop| {
+        if matches!(request, UiOcrRequest::WeeklyFirstChallenge)
+            && vision.ocr_tier() == v2_core::config::OcrModelTier::Tiny
+        {
+            // The existing scenario guard has already found and aligned the
+            // challenge list. Read this known line without a second detector pass.
+            vision.recognize_text_line(crop).ok().flatten()
+                .filter(|word| word.score.is_finite() && word.score >= 0.85)
+                .map(|word| vec![word])
+        } else {
+            vision.recognize(crop).ok()
+        }
+    })
+}
+
 pub(crate) fn recover(
     frame: &Frame,
     obs: &Observation,
@@ -231,6 +252,41 @@ mod tests {
             ..obs
         });
         assert_eq!(cards.first().map(|c| c.index), Some(1));
+    }
+
+    #[test]
+    fn weekly_card_crop_is_not_run_on_stale_or_blocked_evidence() {
+        let frame = frame();
+        for mut obs in [Observation { evidence_stale: true, ..Default::default() }, Observation::default()] {
+            if !obs.evidence_stale {
+                obs.probes.dialog_panel_on_black = true;
+            }
+            assert!(recover(&frame, &obs, UiOcrRequest::WeeklyFirstChallenge, |_| {
+                panic!("blocked observations must not call OCR")
+            }).is_none());
+        }
+    }
+
+    #[test]
+    fn weekly_tiny_reads_real_card_crop_without_redetecting() {
+        use v2_vision::{load_image_bgra, Ep, Vision, VisionOptions};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let (bgra, w, h) = load_image_bgra(
+            &root.join("tests/EfootballBot.Tests/TestData/weekly/challenge_list.png"),
+        ).unwrap();
+        let frame = Frame { w, h, stride: w * 4, bgra, dbg: String::new() };
+        let mut vision = Vision::from_models_dir(
+            root.join("src/EfootballBot/models"), Ep::Cpu, VisionOptions::default(),
+        ).unwrap();
+        let obs = Observation::default();
+        let word = recover_with_vision(
+            &frame, &obs, UiOcrRequest::WeeklyFirstChallenge, &mut vision,
+        ).expect("Tiny should read 01 without redetecting the known crop");
+        let cards = crate::scenarios::weekly::scan_challenge_cards(&Observation {
+            words: vec![word],
+            ..obs
+        });
+        assert_eq!(cards.first().map(|card| card.index), Some(1));
     }
 
     #[test]

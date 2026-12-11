@@ -3018,9 +3018,7 @@ impl BotEngine {
                     cacheable_menu = false;
                     self.static_ocr_pixels = None;
                     let start = Instant::now();
-                    let recovered = crate::ui_ocr::recover(frame, &obs, request, |crop| {
-                        vision.recognize(crop).ok()
-                    });
+                    let recovered = crate::ui_ocr::recover_with_vision(frame, &obs, request, vision);
                     self.add_roi_ocr_cost(start.elapsed());
                     if let Some(word) = recovered {
                         let mut augmented = Observation {
