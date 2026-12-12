@@ -1826,3 +1826,70 @@ fn real_league_points_first_card_highlight_keeps_purchase_out_of_probe() {
             "{tier:?}: {:?}", words.iter().map(|w|&w.text).collect::<Vec<_>>());
     }
 }
+
+
+#[test]
+fn season_end_with_split_button_advances_instead_of_waiting_on_match_hub() {
+    let base = vec![
+        w("比赛记录", 0.48, 0.19),
+        w("最近5场比赛", 0.79, 0.19),
+        w("赛程表", 0.08, 0.37),
+        w("赛季结束", 0.16, 0.55),
+        w("赛季纪录", 0.39, 0.56),
+        w("我的联赛积分", 0.45, 0.43),
+    ];
+    for button in [
+        vec![w2("下个赛季", 0.10, 0.23, 0.06, 0.038)],
+        vec![
+            w2("下", 0.10, 0.23, 0.012, 0.035),
+            w2("个赛季", 0.114, 0.23, 0.046, 0.035),
+        ],
+    ] {
+        let frame = obs([base.clone(), button].concat());
+        assert_eq!(classify_menu(&frame), MenuScreen::LeaguePage);
+        let mut season = MyLeagueScenario::new();
+        let steps: Vec<_> = (0..11).map(|_| season.step(&frame, &cfg())).collect();
+        assert!(steps.last().unwrap().is_confirm(), "{steps:?}");
+        assert!(steps.iter().all(|action| !action.is_back()), "{steps:?}");
+
+        // Same OCR, different pixels: only the bright fill should take the shortcut.
+        let mut pixels = v2_vision::Frame {
+            w: 1280,
+            h: 720,
+            stride: 5120,
+            bgra: vec![56; 1280 * 720 * 4],
+            dbg: String::new(),
+        };
+        let mut visual = frame;
+        visual.probes = v2_bot::probes::compute_screen_probes(&pixels, &visual.words);
+        assert!(!visual.probes.league_season_end_focused);
+        for y in 145..205 {
+            for x in 223..280 {
+                let index = (y * 1280 + x) * 4;
+                pixels.bgra[index..index + 3].fill(250);
+            }
+        }
+        visual.probes = v2_bot::probes::compute_screen_probes(&pixels, &visual.words);
+        assert!(visual.probes.league_season_end_focused);
+        let mut season = MyLeagueScenario::new();
+        assert_eq!(season.step(&visual, &cfg()), BotAction::Confirm);
+        assert!(!season.step(&visual, &cfg()).is_confirm(), "no immediate repeated A");
+        visual.evidence_stale = true;
+        assert!(!MyLeagueScenario::new().step(&visual, &cfg()).is_confirm());
+    }
+
+    let schedule_only = obs([base, vec![w("前往下个赛季", 0.16, 0.59)]].concat());
+    let mut season = MyLeagueScenario::new();
+    // An instruction in the schedule card does not establish the season-end button.
+    // This assertion verifies priority (not the legacy loose LeaguePage fallback).
+    assert_eq!(classify_menu(&schedule_only), MenuScreen::MatchHub);
+    assert!(!season.step(&schedule_only, &cfg()).is_confirm());
+
+    let hub = obs(vec![
+        w("比赛", 0.06, 0.09),
+        w("锦标赛", 0.07, 0.70),
+        w("活动", 0.38, 0.70),
+        w("我的联赛", 0.90, 0.70),
+    ]);
+    assert_eq!(classify_menu(&hub), MenuScreen::MatchHub);
+}

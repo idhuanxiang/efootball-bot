@@ -166,6 +166,8 @@ pub struct ScreenProbes {
     pub weekly_challenge_second_visible: bool,
     /// 我的联赛居中难度弹窗的行焦点与已勾选项。二者不能混用。
     pub league_difficulty: LeagueDifficultyProbe,
+    /// White fill on the labeled next-season card.
+    pub league_season_end_focused: bool,
     /// Both visually distinct league points tiles were verified on this frame.
     pub league_points_focus: Option<LeaguePointsFocus>,
     /// One uniquely highlighted, semantically identified store row.
@@ -838,6 +840,58 @@ fn centered_panel_hint(px: &impl Fn(usize, usize) -> (u8, u8, u8)) -> bool {
     false
 }
 
+/// Find the next-season label in the top-left card, including an OCR split.
+pub(crate) fn league_season_end_button(words: &[Word]) -> Option<(f32, f32)> {
+    let in_button = |w: &&Word| {
+        let x = w.x + w.w * 0.5;
+        let y = w.y + w.h * 0.5;
+        (0.06..0.26).contains(&x) && (0.18..0.32).contains(&y)
+    };
+    let mut first_parts = Vec::new();
+    let mut last_parts = Vec::new();
+    for word in words.iter().filter(in_button) {
+        match crate::ocr_norm::normalize_text(&word.text).as_str() {
+            "下个赛季" => return Some((word.x + word.w, word.y + word.h * 0.5)),
+            "下" => first_parts.push(word),
+            "个赛季" => last_parts.push(word),
+            _ => {}
+        }
+    }
+    for last in last_parts {
+        let y = last.y + last.h * 0.5;
+        if first_parts.iter().any(|first| first.x < last.x
+            && (last.x - first.x - first.w).abs() <= 0.025
+            && (first.y + first.h * 0.5 - y).abs() <= 0.016)
+        {
+            return Some((last.x + last.w, y));
+        }
+    }
+    None
+}
+
+fn league_season_end_focused(v: &BgraView<'_>, words: &[Word]) -> bool {
+    let Some((text_right, y)) = league_season_end_button(words) else {
+        return false;
+    };
+    // Sample the flat fill to the right of the text, away from the white outline.
+    if text_right > 0.181 {
+        return false;
+    }
+    let mut white = 0;
+    for dx in [0.021, 0.038, 0.055] {
+        for dy in [-0.027, 0.0, 0.027] {
+            let (b, g, r) = v.px(
+                ((text_right + dx) as f64 * v.w as f64) as usize,
+                ((y + dy) as f64 * v.h as f64) as usize,
+            );
+            let low = b.min(g).min(r);
+            let high = b.max(g).max(r);
+            white += usize::from(low >= 220 && high - low <= 24);
+        }
+    }
+    white >= 8
+}
+
 /// Recognize both tile labels and compare the white/gray card fills beneath
 /// them. Sample relative to this frame's OCR geometry, never fixed pixels.
 fn league_points_focus(v: &BgraView<'_>, words: &[Word]) -> Option<LeaguePointsFocus> {
@@ -973,6 +1027,7 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         weekly_difficulty_focus: detect_weekly_difficulty_focus(&v, words),
         weekly_difficulty_layout: weekly_difficulty_header(words, "赛事等级") && weekly_difficulty_grid(&v),
         league_difficulty: detect_league_difficulty(&v, words),
+        league_season_end_focused: league_season_end_focused(&v, words),
         league_points_focus: league_points_focus(&v, words),
         league_item_focus: league_item_focus(&v, words),
         stud_empty_skill_slot: stud_has_empty_skill_slot_pixels(frame),

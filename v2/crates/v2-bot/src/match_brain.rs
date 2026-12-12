@@ -683,6 +683,10 @@ impl MatchBrain {
         if probes.pitch_like {
             return PageKind::InMatch;
         }
+        // 赛季结束页的「最近5场比赛」不是比赛入口标题。
+        if is_league_season_end(obs) {
+            return PageKind::LeaguePage;
+        }
         // 比赛选择页。
         if is_match_hub(obs) {
             return PageKind::MatchHub;
@@ -1910,6 +1914,19 @@ pub(crate) fn has_main_menu_nav_bar(obs: &Observation) -> bool {
         .any(|l| l.center_y < 0.20 && l.text.contains("游戏主菜单"))
         && contains(obs, "商店")
         && contains(obs, "学院")
+}
+
+/// 赛季结束的联赛主页。按钮可被拆成「下」和「个赛季」；
+/// 只在左上推进卡片内合并，不把赛程表里的提示当作可操作按钮。
+pub(crate) fn is_league_season_end(obs: &Observation) -> bool {
+    if obs.probes.pitch_like
+        || !obs.contains_joined("赛季结束")
+        || !obs.contains_joined("赛程表")
+        || !obs.contains_any(&["赛季纪录", "赛季记录", "兑换积分"])
+    {
+        return false;
+    }
+    crate::probes::league_season_end_button(&obs.words).is_some()
 }
 
 /// 比赛选择页判定（新旧 UI 双形态）。

@@ -1920,7 +1920,15 @@ impl Scenario for MyLeagueScenario {
                 self.seq.enter_match_from_main_menu(obs)
             }
             MenuScreen::LeaguePage => {
-                if obs.contains_joined("前往比赛") || obs.contains_joined("下个赛季") {
+                let season_end = crate::match_brain::is_league_season_end(obs);
+                if season_end && obs.probes.has_pixels && obs.probes.league_season_end_focused
+                    && !obs.evidence_stale && !obs.mostly_black
+                    && self.go_match_attempts == 0
+                {
+                    // One direct attempt; if the page does not advance, use the existing recovery.
+                    self.go_match_attempts += 1;
+                    BotAction::Confirm
+                } else if obs.contains_any(&["前往比赛", "下个赛季"]) || season_end {
                     self.go_match()
                 } else {
                     // 交回 MatchBrain::decide_league_page（合法子页可推进，异常页到阈值 B 自愈），不死等。
