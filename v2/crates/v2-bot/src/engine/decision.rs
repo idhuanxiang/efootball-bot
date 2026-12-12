@@ -268,6 +268,9 @@ impl BotEngine {
         {
             self.popup.clear_regular_dialog();
         }
+        if page != self.last_page && self.last_page != PageKind::Unknown {
+            self.wait_watch = Default::default();
+        }
         self.last_page = page;
         if page == PageKind::InMatch && obs.probes.pitch_like && !obs.probes.mostly_light_page {
             self.steady_in_match_streak = self.steady_in_match_streak.saturating_add(1);
@@ -474,6 +477,8 @@ impl BotEngine {
         // `HasConfirm`（排除难度选择页/画面设置弹窗/专属拦截）时再交给 `PopupBrain`）。
         if let Some(i) = self.active {
             let action = self.scenarios[i].step_on_frame(&frame_page.scenario, &self.cfg, reread);
+            self.review_short_wait(i, page, obs, &action, now);
+            if self.stopped { return BotAction::Nothing; }
             if action == BotAction::Nothing && self.scenarios[i].should_stop() {
                 return BotAction::Nothing;
             }

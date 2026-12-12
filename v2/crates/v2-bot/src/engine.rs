@@ -194,6 +194,7 @@ mod decision;
 mod execution;
 mod observation;
 mod progress;
+mod wait_watch;
 mod recovery;
 mod input_review;
 mod field_review;
@@ -676,6 +677,7 @@ pub struct BotEngine {
     /// 上次满级提示计数的时刻（60s 节流用）。
     last_maxed_at: Option<Instant>,
     progress: progress::Progress,
+    wait_watch: wait_watch::WaitWatch,
     field_review: field_review::FieldReview,
     /// 输入活性探针是否已触发停机（G10①）。
     input_not_responding: bool,
@@ -821,6 +823,7 @@ impl BotEngine {
             maxed_count: 0,
             last_maxed_at: None,
             progress: progress::Progress::default(),
+            wait_watch: Default::default(),
             field_review: field_review::FieldReview::default(),
             input_not_responding: false,
             stop_note: None,
@@ -1004,6 +1007,7 @@ impl BotEngine {
         self.page_transition.focus_review = None;
         self.field_review = field_review::FieldReview::default();
         self.progress = progress::Progress::default();
+        self.wait_watch = Default::default();
     }
 
     pub fn on_main_hotkey(&mut self) -> MainPressOutcome {
@@ -1087,6 +1091,7 @@ impl BotEngine {
         self.idle_tap_next_interval_ms = 0;
         self.title_grace.reset();
         self.progress = progress::Progress::default();
+        self.wait_watch = Default::default();
         self.steady_in_match_streak = 0;
         self.diag_logs.clear();
         self.page_history.clear();
@@ -1757,7 +1762,7 @@ impl BotEngine {
             && !mostly_black;
         let foreground_notice_force_ocr = self.foreground_notice_ocr_due(mostly_black, Instant::now());
         let recovery_review = !self.paused && !self.collection_guard && !mostly_black
-            && self.progress.review_due(Instant::now());
+            && (std::mem::take(&mut self.wait_watch.force_read) || self.progress.review_due(Instant::now()));
         let focus_review = self.page_transition.focus_review.is_some() && !mostly_black;
         let force_ocr = scenario_force_ocr || foreground_notice_force_ocr || recovery_review || focus_review
             || (self.step_faults.count > 0 && !mostly_black);

@@ -4,6 +4,7 @@ param(
     [ValidateRange(1,86400)][int]$Seconds = 86400
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'ocr_resource_guard.ps1')
 $root = Split-Path -Parent $PSScriptRoot
 $exe = Join-Path $root 'v2/target/release/examples/ocr_regression.exe'
 if (!(Test-Path -LiteralPath $exe)) { throw "Build ocr_regression with cargo build --release --locked --manifest-path v2/Cargo.toml -p v2-vision --example ocr_regression" }
@@ -17,7 +18,7 @@ $start = Get-Date
 $proc = Start-Process -FilePath $exe -ArgumentList @('soak', $Seconds) -WindowStyle Hidden -PassThru -RedirectStandardOutput $latency -RedirectStandardError (Join-Path $out 'engine.log')
 "running pid=$($proc.Id) start=$($start.ToString('o')) duration_s=$Seconds" | Set-Content $status
 try {
-    $baseline = $null
+    $guard = @{}
     $lastCpu = 0.0
     $lastTime = $start
     do {
@@ -26,7 +27,7 @@ try {
         $now = Get-Date
         $cpu = $proc.TotalProcessorTime.TotalSeconds
         $interval = ($now - $lastTime).TotalSeconds
-        [pscustomobject]@{
+        $sample = [pscustomobject]@{
             time = $now.ToString('o')
             seconds = [int]($now - $start).TotalSeconds
             private_bytes = $proc.PrivateMemorySize64
@@ -34,11 +35,9 @@ try {
             threads = $proc.Threads.Count
             cpu_seconds = $cpu
             cpu_percent = if ($interval -gt 1) { [math]::Round(100 * ($cpu - $lastCpu) / $interval / [Environment]::ProcessorCount, 2) }
-        } | Export-Csv -Append -Path $resources -NoTypeInformation -WarningAction SilentlyContinue
-        if (($now - $start).TotalSeconds -ge 300 -and !$baseline) { $baseline = $proc.PrivateMemorySize64 }
-        if ($baseline -and $proc.PrivateMemorySize64 -gt $baseline + 512MB) {
-            throw 'Private memory grew over 512 MiB after warmup'
         }
+        $sample | Export-Csv -Append -Path $resources -NoTypeInformation -WarningAction SilentlyContinue
+        Test-OcrResourceSample -State $guard -Sample $sample
         $lastCpu = $cpu
         $lastTime = $now
         if (($now - $start).TotalSeconds -gt $Seconds + 120) { throw 'OCR replay timeout' }

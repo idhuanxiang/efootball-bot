@@ -1,0 +1,62 @@
+name: v2 OCR soak
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: Offline replay duration in minutes (10 to 300)
+        type: number
+        default: 60
+        required: true
+  schedule:
+    - cron: '17 19 * * 6'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/v2-ocr-soak.yml'
+      - 'tools/*ocr_resource_guard.ps1'
+      - 'tools/test_ocr_soak.ps1'
+      - 'v2/crates/v2-vision/examples/ocr_regression.rs'
+  pull_request:
+    paths:
+      - '.github/workflows/v2-ocr-soak.yml'
+      - 'tools/*ocr_resource_guard.ps1'
+      - 'tools/test_ocr_soak.ps1'
+      - 'v2/crates/v2-vision/examples/ocr_regression.rs'
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    runs-on: windows-latest
+    timeout-minutes: 350
+    env:
+      ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
+      SOAK_MINUTES: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.minutes || (github.event_name == 'schedule' && '60' || '10') }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check duration and resource alerts
+        shell: pwsh
+        run: |
+          if ($env:SOAK_MINUTES -notmatch '^[0-9]{2,3}$' -or [int]$env:SOAK_MINUTES -notin (10..300)) {
+            throw 'Expected 10 to 300 minutes'
+          }
+          ./tools/test_ocr_resource_guard.ps1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: v2
+      - name: Build offline OCR replay
+        run: cargo build --locked --release --manifest-path v2/Cargo.toml -p v2-vision --example ocr_regression
+      - name: Compare Tiny and Small results and monitor resources
+        shell: pwsh
+        run: ./tools/test_ocr_soak.ps1 -OutputDirectory ./ocr-soak -Seconds (60 * [int]$env:SOAK_MINUTES)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ocr-soak-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ocr-soak/
+          retention-days: 14
+          if-no-files-found: warn

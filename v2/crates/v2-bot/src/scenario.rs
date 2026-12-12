@@ -47,6 +47,12 @@ pub trait Scenario: Send {
     /// return from a positively identified match hub. Other tasks opt out.
     fn prepare_hub_return(&mut self) -> bool { false }
 
+    /// Opt in only while waiting for navigation, never for scheduled delays.
+    fn navigation_wait_reason(&self) -> Option<&'static str> { None }
+
+    /// Clear optional work without emitting an input. Unsafe screens must decline.
+    fn skip_optional_navigation(&mut self, _obs: &Observation) -> bool { false }
+
     /// Opt in to a same-frame focused-row reread in the league item list.
     fn wants_league_exp_reread(&self, _cfg: &AppConfig) -> bool { false }
 

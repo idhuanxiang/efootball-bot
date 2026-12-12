@@ -361,9 +361,8 @@ struct HomePurchaseEntry {
 }
 
 impl HomePurchaseEntry {
-    fn step(&mut self, obs: &Observation) -> Option<BotAction> {
-        use crate::probes::LeaguePurchaseFocus::*;
-        if obs.evidence_stale || obs.mostly_black || obs.probes.dialog_panel_on_black
+    fn blocked(obs: &Observation) -> bool {
+        obs.evidence_stale || obs.mostly_black || obs.probes.dialog_panel_on_black
             || obs.probes.unlabelled_popup_button
             || obs.contains_any(&["取消", "付款确认", "积分不足", "下个赛季"])
             // The empty inventory hint is visible behind real dialogs too.
@@ -371,7 +370,11 @@ impl HomePurchaseEntry {
             || obs.normalized_joined().match_indices("使用物品").any(|(pos, _)| {
                 !obs.normalized_joined()[pos..].starts_with("使用物品来增强你的球队")
             })
-        {
+    }
+
+    fn step(&mut self, obs: &Observation) -> Option<BotAction> {
+        use crate::probes::LeaguePurchaseFocus::*;
+        if Self::blocked(obs) {
             return Some(BotAction::Wait(250));
         }
         if !obs.probes.has_pixels && self.seen == 0 {
@@ -1602,6 +1605,29 @@ impl Scenario for MyLeagueScenario {
         self.hub_force_right = false;
         self.reset_hub_navigation();
         self.seq.clear();
+        true
+    }
+
+    fn navigation_wait_reason(&self) -> Option<&'static str> {
+        (self.mode_id == "intl" && self.phase == PurchasePhase::GoingPoints
+            && !self.swap_active && !self.pm.is_active() && self.seq.is_empty()
+            && !self.purchase_satisfied).then_some("我的联赛等待兑换积分入口")
+    }
+
+    fn skip_optional_navigation(&mut self, obs: &Observation) -> bool {
+        if self.navigation_wait_reason().is_none() || !obs.probes.has_pixels
+            || HomePurchaseEntry::blocked(obs) || !obs.popup_buttons.is_empty()
+            || self.home_purchase_entry.submitted || self.pending_target.is_some()
+            || classify_menu(obs) != MenuScreen::LeaguePage
+            || !crate::match_brain::has_my_league_home_layout(obs)
+            || !obs.contains_joined("前往比赛")
+        {
+            return false;
+        }
+        self.phase = PurchasePhase::Idle;
+        self.home_purchase_entry = HomePurchaseEntry::default();
+        self.nav_attempts = 0;
+        self.purchase_satisfied = true;
         true
     }
 

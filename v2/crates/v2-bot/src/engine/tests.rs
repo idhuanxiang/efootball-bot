@@ -1946,3 +1946,37 @@ fn same_page_no_response_attributes_static_vs_changed_visual() {
     assert!(!engine.take_failure_dump_request());
     assert!(!note.contains("Steam Input") && !note.contains("没有收到任何"));
 }
+
+#[test]
+fn league_wait_reopens_once_then_skips_only_with_verified_home() {
+    let start = Instant::now();
+    for blocked in [false, true] {
+        let mut cfg = AppConfig::default();
+        cfg.my_league.buy_exp_boost = true;
+        cfg.my_league.exp_boost_level = "4x".into();
+        cfg.dry_run = false;
+        let mut scenario = crate::scenarios::MyLeagueScenario::new();
+        let mut home = words_obs(&["比赛记录", "前往比赛", "赛程表", "赛季纪录", "兑换积分", "使用的物品", "没有正在使用的物品"]);
+        home.probes.has_pixels = true;
+        assert_eq!(scenario.step(&home, &cfg), BotAction::Wait(1200));
+        assert!(scenario.navigation_wait_reason().is_some());
+        let mut engine = BotEngine::new(cfg);
+        engine.register(Box::new(scenario));
+        let mut reopened = 0;
+        for n in 0..=45 {
+            home.probes.dialog_panel_on_black = blocked || n < 30;
+            engine.review_short_wait(0, PageKind::LeaguePage, &home, &BotAction::Wait(250), start + Duration::from_secs(n));
+            if n == 5 || n == 10 {
+                assert!(std::mem::take(&mut engine.wait_watch.force_read));
+            }
+            if engine.take_capture_reopen_request() {
+                reopened += 1;
+                engine.capture_rebound();
+            }
+        }
+        assert_eq!(reopened, 1);
+        assert_eq!(engine.stopped, blocked);
+        assert_eq!(engine.take_failure_dump_request(), blocked);
+        assert_eq!(engine.scenarios[0].navigation_wait_reason().is_some(), blocked);
+    }
+}
