@@ -599,7 +599,7 @@ impl MatchBrain {
         if count(CLASS_MAIN_MENU) >= 1 {
             return PageKind::MainMenu;
         }
-        if count(CLASS_ITEM_ROW) >= 2 && count(CLASS_BTN_BACK) >= 1 {
+        if has_item_list_focus(obs) || (count(CLASS_ITEM_ROW) >= 2 && count(CLASS_BTN_BACK) >= 1) {
             return PageKind::ItemList;
         }
         // 全场结束：优先于一切比赛判定。
@@ -2813,4 +2813,10 @@ mod tests {
         );
         assert!(brain.in_settlement_chain());
     }
+}
+
+pub(crate) fn has_item_list_focus(obs: &Observation) -> bool {
+    obs.probes.has_pixels && obs.probes.league_item_focus.is_some()
+        && !obs.probes.dialog_panel_on_black && !obs.probes.unlabelled_popup_button
+        && !obs.contains_any(&["取消", "积分不足", "付款确认", "使用物品", "要覆盖"])
 }

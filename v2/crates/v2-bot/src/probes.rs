@@ -940,7 +940,9 @@ fn league_item_focus(v: &BgraView<'_>, words: &[Word]) -> Option<LeagueItemFocus
         }) else { continue; };
         let text: String = line.iter().filter(|w| w.x < 0.61)
             .map(|w| crate::ocr_norm::normalize_text(&w.text)).collect();
+        // The green Exp. icon can be a separate OCR word on the same line.
         let text = text.to_ascii_lowercase();
+        let text = text.strip_prefix("exp").filter(|s| s.starts_with("经验值")).unwrap_or(&text);
         let variants = [
             ("状态普通",1), ("状态好",2), ("状态杰出",3),
             ("经验值2x",4), ("经验值3x",5), ("经验值4x",6),
@@ -2572,7 +2574,8 @@ mod tests {
         let mut f=solid_frame(1280,720,0,0,0);
         let w=|text:&str,x:f32,y:f32|Word{text:text.into(),x,y,w:0.11,h:0.031,score:0.9};
         let mut words=vec![w("我的联赛物品",0.14,0.09),w("状态:普通+",0.22,0.26),
-            w("经验值:3x",0.22,0.52),w("经验值:4x",0.22,0.68)];
+            w("Exp.",0.15,0.52),w("经验值:3X",0.22,0.52),
+            w("Exp.",0.15,0.68),w("经验值:4x",0.22,0.68)];
         paint_rect(&mut f,0.12,0.87,0.49,0.62,254,254,254);
         assert_eq!(league_item_focus(&BgraView::from_frame(&f).unwrap(),&words),
             Some(LeagueItemFocus { row:5,in_use:false }));

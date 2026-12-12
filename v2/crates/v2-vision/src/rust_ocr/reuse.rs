@@ -1,5 +1,5 @@
-//! A width batch is only a scheduling unit. A changed neighbour must not
-//! invalidate an unchanged line. Store even blank results to preserve alignment.
+//! Reuse only complete batches with matching shape, line order and pixels.
+//! Store even blank results to preserve alignment.
 use super::{Bgra, Line, Word};
 const LIMIT: usize = 2 * 1024 * 1024;
 const MAX_LINES: usize = 128;
@@ -13,6 +13,7 @@ pub(super) struct MenuCache {
 struct Entry {
     bounds: [u32; 4],
     width: usize,
+    batch: (usize, usize),
     start: usize,
     word: Word,
 }
@@ -31,15 +32,31 @@ fn rows<'a>(frame: &'a Bgra<'_>, line: &Line) -> impl Iterator<Item = &'a [u8]> 
     })
 }
 impl MenuCache {
-    pub(super) fn lookup(&self, frame: &Bgra<'_>, line: &Line) -> Option<Word> {
+    pub(super) fn batch(
+        &self,
+        frame: &Bgra<'_>,
+        start: usize,
+        lines: &[Line],
+    ) -> Option<Vec<Word>> {
+        let entries = self.entries.get(start..start + lines.len())?;
+        entries
+            .iter()
+            .zip(lines)
+            .map(|(entry, line)| {
+                if entry.batch != (start, lines.len()) {
+                    return None;
+                }
+                self.lookup(frame, line, entry)
+            })
+            .collect()
+    }
+    fn lookup(&self, frame: &Bgra<'_>, line: &Line, entry: &Entry) -> Option<Word> {
         if self.shape != (frame.w, frame.h) {
             return None;
         }
-        let key = bounds(line);
-        let entry = self
-            .entries
-            .iter()
-            .find(|e| e.bounds == key && e.width == line.padded_width)?;
+        if entry.bounds != bounds(line) || entry.width != line.padded_width {
+            return None;
+        }
         let mut offset = entry.start;
         for row in rows(frame, line) {
             let end = offset + row.len();
@@ -50,24 +67,40 @@ impl MenuCache {
         }
         Some(entry.word.clone())
     }
-    pub(super) fn store(&mut self, frame: &Bgra<'_>, lines: &[Line], words: &[Word]) {
+    pub(super) fn store(
+        &mut self,
+        frame: &Bgra<'_>,
+        lines: &[Line],
+        words: &[Word],
+        batch_size: usize,
+    ) {
         debug_assert_eq!(lines.len(), words.len());
         self.shape = (frame.w, frame.h);
         self.entries.clear();
         self.bytes.clear();
-        for (line, word) in lines.iter().zip(words).take(MAX_LINES) {
-            let len = line.crop.w * line.crop.h * 4;
-            if len > LIMIT - self.bytes.len() {
-                continue;
+        for batch in lines
+            .chunk_by(|a, b| a.padded_width == b.padded_width)
+            .flat_map(|bucket| bucket.chunks(batch_size))
+        {
+            let start = self.entries.len();
+            if start + batch.len() > MAX_LINES {
+                break;
             }
-            self.entries.push(Entry {
-                bounds: bounds(line),
-                width: line.padded_width,
-                start: self.bytes.len(),
-                word: word.clone(),
-            });
-            for row in rows(frame, line) {
-                self.bytes.extend_from_slice(row);
+            for (line, word) in batch.iter().zip(&words[start..]) {
+                let len = line.crop.w * line.crop.h * 4;
+                if len > LIMIT - self.bytes.len() {
+                    return;
+                }
+                self.entries.push(Entry {
+                    bounds: bounds(line),
+                    width: line.padded_width,
+                    batch: (start, batch.len()),
+                    start: self.bytes.len(),
+                    word: word.clone(),
+                });
+                for row in rows(frame, line) {
+                    self.bytes.extend_from_slice(row);
+                }
             }
         }
     }
@@ -109,21 +142,22 @@ fn changed_neighbour_padding_shape_and_blank_results() {
         score: 0.9,
     };
     let mut cache = MenuCache::default();
-    cache.store(&frame(&data), &lines, &[word(""), word("比赛")]);
+    cache.store(&frame(&data), &lines, &[word(""), word("比赛")], 4);
     let mut changed = data.clone();
     changed[51] = 1;
-    assert_eq!(cache.lookup(&frame(&changed), &lines[0]).unwrap().text, "");
+    let hits = cache.batch(&frame(&changed), 0, &lines).unwrap();
+    assert_eq!(hits[0].text, "");
+    assert_eq!(hits[1].text, "比赛");
+    assert!(cache.batch(&frame(&data), 0, &lines[..1]).is_none());
     changed[2 * 52 + 4] = 1;
-    assert!(cache.lookup(&frame(&changed), &lines[0]).is_none());
-    assert_eq!(
-        cache.lookup(&frame(&changed), &lines[1]).unwrap().text,
-        "比赛"
-    );
+    assert!(cache.batch(&frame(&changed), 0, &lines).is_none());
     let mut resized = frame(&data);
     resized.w = 11;
-    assert!(cache.lookup(&resized, &lines[1]).is_none());
-    assert!(cache.lookup(&frame(&data), &line(7.1)).is_none());
-    let mut wide = line(7.);
-    wide.padded_width += 48;
-    assert!(cache.lookup(&frame(&data), &wide).is_none());
+    assert!(cache.batch(&resized, 0, &lines).is_none());
+    assert!(cache
+        .batch(&frame(&data), 0, &[lines[0], line(7.1)])
+        .is_none());
+    let mut wide = lines;
+    wide[1].padded_width += 48;
+    assert!(cache.batch(&frame(&data), 0, &wide).is_none());
 }

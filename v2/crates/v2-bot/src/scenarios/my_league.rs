@@ -431,6 +431,7 @@ pub struct MyLeagueScenario {
     nav_attempts: i32,
     points_entry: PointsEntry,
     attempted_items: HashSet<MlItemTarget>,
+    unverified_items: HashSet<MlItemTarget>,
     /// Per-item one-shot plan; final A still requires current row evidence.
     item_aim: ItemAim,
     /// 本轮尝试定位的目标；仅返回列表不能证明购买成功。
@@ -527,6 +528,7 @@ impl MyLeagueScenario {
             nav_attempts: 0,
             points_entry: PointsEntry::default(),
             attempted_items: HashSet::new(),
+            unverified_items: HashSet::new(),
             item_aim: ItemAim::default(),
             pending_target: None,
             purchase_satisfied: false,
@@ -668,6 +670,7 @@ impl MyLeagueScenario {
     /// 对应 C# `RunOnceAsync` 里 `tick.Ended && tick.EndedTrusted` 的分支。
     pub fn on_match_ended(&mut self, cfg: &AppConfig) {
         self.attempted_items.clear();
+        self.unverified_items.clear();
         self.verify_retries = 0;
         self.purchase_satisfied = false;
         self.insufficient_points = false;
@@ -748,6 +751,7 @@ impl MyLeagueScenario {
         self.next_match_is_key = false;
         self.key_match_announced = false;
         self.attempted_items.clear();
+        self.unverified_items.clear();
         self.verify_retries = 0;
         self.purchase_satisfied = false;
         self.insufficient_points = false;
@@ -853,7 +857,8 @@ impl MyLeagueScenario {
     /// 重验超 2 次仍缺 → 本场放弃核验（下场自动重试）。
     /// 返回 `Some(action)` = 本轮已处理。
     fn evaluate_panel(&mut self, obs: &Observation, targets: &[MlItemTarget]) -> Option<BotAction> {
-        let missing: Vec<&MlItemTarget> = targets.iter().filter(|t| !is_owned(obs, t)).collect();
+        let missing: Vec<_> = targets.iter()
+            .filter(|t| !self.unverified_items.contains(t) && !is_owned(obs, t)).collect();
         if missing.is_empty() {
             self.purchase_satisfied = true;
             self.phase = PurchasePhase::Idle;
@@ -891,6 +896,16 @@ impl MyLeagueScenario {
         // 「积分不足」弹窗后本场跳过核验直接开赛，不再反复进店空转。
         if self.insufficient_points {
             return None;
+        }
+        // Resume an open shop only with a verified row. Never re-arm while returning.
+        if screen == MenuScreen::ItemList
+            && (self.phase == PurchasePhase::GoingItems
+                || (matches!(self.phase, PurchasePhase::Idle | PurchasePhase::GoingPoints)
+                    && self.mode_id == "intl" && crate::match_brain::has_item_list_focus(obs)))
+        {
+            self.phase = PurchasePhase::Buying;
+            self.nav_attempts = 0;
+            self.item_aim = ItemAim::default();
         }
         match self.phase {
             PurchasePhase::Idle => {
@@ -950,12 +965,6 @@ impl MyLeagueScenario {
                 self.seq.next()
             }
             PurchasePhase::GoingItems => {
-                if screen == MenuScreen::ItemList {
-                    self.phase = PurchasePhase::Buying;
-                    self.nav_attempts = 0;
-                    self.item_aim = ItemAim::default();
-                    return Some(BotAction::Wait(300));
-                }
                 if screen != MenuScreen::PointsPage {
                     self.nav_attempts += 1;
                     if self.nav_attempts > 3 {
@@ -994,7 +1003,8 @@ impl MyLeagueScenario {
                 if let Some(done) = self.pending_target.take() {
                     self.attempted_items.insert(done);
                 }
-                let next = targets.iter().find(|t| !self.attempted_items.contains(t)).cloned();
+                let next = targets.iter().find(|t| !self.attempted_items.contains(t)
+                    && !self.unverified_items.contains(t)).cloned();
                 let Some(target) = next else {
                     self.phase = PurchasePhase::Returning;
                     return Some(BotAction::Back);
@@ -1033,9 +1043,14 @@ impl MyLeagueScenario {
                         self.item_aim = ItemAim::default();
                         Some(BotAction::Confirm)
                     }
-                    ItemStep::Wait => Some(BotAction::Wait(250)),
+                    ItemStep::Wait => Some(BotAction::Wait(120)),
                     ItemStep::Skip => {
-                        self.logs.push("[我的联赛] 道具已在用或未核验焦点，跳过本项，未按 A".into());
+                        if self.item_aim.polls > 4 {
+                            self.logs.push(format!("[我的联赛] 未核验第 {want_row} 行，最后移动起点 {:?}，本场不再重进查找该项", self.item_aim.last_moved_from));
+                            self.unverified_items.insert(target.clone());
+                        } else {
+                            self.logs.push("[我的联赛] 道具已在用，跳过本项".into());
+                        }
                         self.attempted_items.insert(target);
                         self.item_aim = ItemAim::default();
                         Some(BotAction::Wait(250))
@@ -1616,8 +1631,8 @@ impl Scenario for MyLeagueScenario {
             || self.seq.wants_main_menu_ocr() || self.difficulty_launch_waits.is_some()
             || (self.phase == PurchasePhase::GoingItems && self.points_entry.moved
                 && !self.points_entry.submitted && self.points_entry.polls == 0)
-            || (self.phase == PurchasePhase::Buying && self.item_aim.last_moved_from.is_some()
-                && self.item_aim.polls == 0)
+            || (self.phase == PurchasePhase::Buying && (self.item_aim.last_moved_from.is_some()
+                || self.item_aim.polls > 0))
     }
 
     fn suppress_popup_brain(&self, obs: &Observation) -> bool {
@@ -2405,6 +2420,40 @@ mod points_entry_tests {
         let mut stale=PointsEntry::default();
         let mut old=frame(Some(Items)); old.evidence_stale=true;
         assert_eq!(stale.step(&old),Some(BotAction::Wait(220)));
+    }
+
+    #[test]
+    fn scroll_past_two_and_three_without_leaving_or_repeating_the_shop() {
+        use crate::probes::LeagueItemFocus;
+        let mut cfg = AppConfig::default();
+        cfg.my_league.buy_exp_boost = true;
+        cfg.my_league.exp_boost_level = "4x".into();
+        cfg.my_league.buy_condition_boost = false;
+        cfg.my_league.buy_coach_boost = false;
+        let mut s = MyLeagueScenario::new();
+        s.phase = PurchasePhase::GoingItems;
+        let mut frame = Observation::default();
+        frame.words.push(crate::Word { text:"我的联赛物品".into(), x:0.14, y:0.1, w:0.2, h:0.05, score:1.0 });
+        frame.probes.has_pixels = true;
+        for row in 1..=6 {
+            frame.probes.league_item_focus = Some(LeagueItemFocus { row, in_use:false });
+            assert_eq!(s.step(&frame,&cfg), if row == 6 { BotAction::Confirm } else { BotAction::DpadDown });
+            if row == 4 {
+                assert!(matches!(s.step(&frame,&cfg), BotAction::Wait(_)));
+                assert!(s.wants_fresh_ocr());
+            }
+        }
+        let mut stalled = MyLeagueScenario::new();
+        stalled.phase = PurchasePhase::GoingItems;
+        frame.probes.league_item_focus = Some(LeagueItemFocus { row:4, in_use:false });
+        assert_eq!(stalled.step(&frame,&cfg), BotAction::DpadDown);
+        for _ in 0..5 { assert!(matches!(stalled.step(&frame,&cfg), BotAction::Wait(_))); }
+        assert_eq!(stalled.step(&frame,&cfg), BotAction::Back);
+        let targets = MyLeagueScenario::configured_items(&cfg);
+        stalled.evaluate_panel(&Observation::default(), &targets);
+        assert!(stalled.purchase_satisfied);
+        stalled.on_match_ended(&cfg);
+        assert!(stalled.unverified_items.is_empty());
     }
 
     #[test]

@@ -245,23 +245,24 @@ impl RustOcr {
         times.lines = self.lines.len();
         times.boxes = start.elapsed().saturating_sub(times.preprocess + times.detect);
         let recognition_start = Instant::now();
-        let mut hits = Vec::new();
-        let mut missed = Vec::new();
-        let lines = if incremental {
-            hits.reserve(self.lines.len());
-            for line in &self.lines {
-                let hit = self.cache.lookup(frame, line);
-                if hit.is_none() { missed.push(*line); }
-                hits.push(hit);
+        // Keep the full-frame tensor shapes. Compacting misses into shorter batches
+        // can change ORT scores on CPUs with different vector kernels.
+        let mut pending = Vec::new();
+        let mut output = Vec::new();
+        let mut start = 0;
+        for batch in self.lines.chunk_by(|a,b| a.padded_width == b.padded_width)
+            .flat_map(|bucket| bucket.chunks(self.profile.batch_size))
+        {
+            let cached = incremental.then(|| self.cache.batch(frame, start, batch)).flatten();
+            if let Some(words) = cached {
+                times.cached += batch.len();
+                output.push(words);
+            } else {
+                pending.push((output.len(), batch));
+                output.push(Vec::new());
             }
-            times.cached = self.lines.len() - missed.len();
-            &missed
-        } else {
-            &self.lines
-        };
-        let pending: Vec<_> = lines.chunk_by(|a, b| a.padded_width == b.padded_width)
-            .flat_map(|bucket| bucket.chunks(self.profile.batch_size)).enumerate().collect();
-        let mut output = vec![Vec::new(); pending.len()];
+            start += batch.len();
+        }
         if let Some(pool) = self.pool.as_ref().filter(|_| pending.len() > 1) {
             recognize_parallel(pool, frame, image, &mut self.recognizer, &mut self.tensor,
                 &mut self.parallel_recognition, pending, &mut output)?;
@@ -270,17 +271,10 @@ impl RustOcr {
                 self.recognizer.run(frame, image, batch, &mut self.tensor, &mut output[i])?;
             }
         }
-        let mut fresh = output.into_iter().flatten();
-        let mut words = Vec::with_capacity(self.lines.len());
-        if incremental {
-            for hit in hits {
-                words.push(hit.or_else(|| fresh.next()).ok_or("Missing OCR line")?);
-            }
-            if !missed.is_empty() || self.lines.is_empty() {
-                self.cache.store(frame, &self.lines, &words);
-            }
-        } else {
-            words.extend(fresh);
+        let mut words: Vec<_> = output.into_iter().flatten().collect();
+        if words.len() != self.lines.len() { return Err("Missing OCR line".into()); }
+        if incremental && (times.cached != self.lines.len() || self.lines.is_empty()) {
+            self.cache.store(frame, &self.lines, &words, self.profile.batch_size);
         }
         words.retain(|w| !w.text.trim().is_empty());
         reading_order(&mut words);

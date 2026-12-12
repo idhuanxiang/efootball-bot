@@ -455,7 +455,9 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
         return MenuScreen::MainMenu;
     }
     // 物品列表：item_row ≥ 2 + btn_back ≥ 1。
-    if count_detect(obs, 5) >= 2 && count_detect(obs, 1) >= 1 {
+    if crate::match_brain::has_item_list_focus(obs)
+        || (count_detect(obs, 5) >= 2 && count_detect(obs, 1) >= 1)
+    {
         return MenuScreen::ItemList;
     }
     // 通用确认弹窗：确认按钮即判（与共享层 `MatchBrain::classify`
