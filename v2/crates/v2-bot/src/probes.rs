@@ -919,15 +919,23 @@ fn league_purchase_focus(v: &BgraView<'_>, words: &[Word]) -> Option<LeaguePurch
         }
         count >= 8
     };
-    // The illustrated schedule keeps its artwork when selected. Its thin
-    // right border expands outside the unselected card (x < .332).
-    let schedule = [0.43, 0.48, 0.54, 0.59].into_iter().all(|y| {
-        (0..=6).any(|i| {
-            let x = 0.335 + f64::from(i) * 0.0008;
-            let (b, g, r) = v.px((x * v.w as f64) as usize, (y * v.h as f64) as usize);
+    // The schedule card keeps its artwork when selected. Match its two
+    // upright outline edges, allowing a small horizontal viewport offset.
+    let fw = v.w as f64;
+    let fh = v.h as f64;
+    let edge = |x: usize, min: u8| {
+        [0.43, 0.48, 0.54, 0.59].into_iter().filter(|&y| {
+            let (b, g, r) = v.px(x, (y * fh) as usize);
             let lo = r.min(g).min(b);
-            lo >= 70 && r.max(g).max(b) - lo <= 24
-        })
+            lo >= min && r.max(g).max(b) - lo <= 28
+        }).count() >= 3
+    };
+    let schedule = ((0.026 * fw) as usize..=(0.049 * fw) as usize).any(|left| {
+        edge(left, 42) && {
+            let start = (left + (0.297 * fw) as usize).max((0.329 * fw) as usize);
+            let end = (left + (0.309 * fw) as usize).min((0.350 * fw) as usize);
+            (start..=end).any(|right| edge(right, 70))
+        }
     });
     let candidates = [
         (Go, league_home_button_focused(v, league_home_button(words, "前往比赛"))),
@@ -2715,6 +2723,43 @@ mod tests {
                 frame.bgra[i] = b;
                 frame.bgra[i + 1] = g;
                 frame.bgra[i + 2] = r;
+            }
+        }
+    }
+
+    #[test]
+    fn league_purchase_schedule_outline_tolerates_small_viewport_offsets() {
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let fixtures = repo.join("tests/EfootballBot.Tests/TestData");
+        for (name, expected) in [
+            ("user_focus_schedule.png", Some(LeaguePurchaseFocus::Schedule)),
+            ("focus_state_3.png", Some(LeaguePurchaseFocus::Schedule)),
+            ("user_focus_points.png", Some(LeaguePurchaseFocus::Points)),
+            ("focus_state_4.png", Some(LeaguePurchaseFocus::Points)),
+        ] {
+            let (bgra, w, h) = v2_vision::load_image_bgra(&fixtures.join(name)).unwrap();
+            let stride = w * 4;
+            let word = |text: &str, x, y| Word { text: text.into(), x, y, w: 0.04, h: 0.03, score: 0.9 };
+            for shift in [-8_isize, 0, 8] {
+                let mut shifted = vec![0; bgra.len()];
+                for y in 0..h as usize {
+                    for x in 0..w as usize {
+                        let from_x = x as isize - shift;
+                        if (0..w as isize).contains(&from_x) {
+                            let (from, to) = (y * stride as usize + from_x as usize * 4, y * stride as usize + x * 4);
+                            shifted[to..to + 4].copy_from_slice(&bgra[from..from + 4]);
+                        }
+                    }
+                }
+                let dx = shift as f32 / w as f32;
+                let frame = Frame { bgra: shifted, w, h, stride, dbg: String::new() };
+                let words = [
+                    word("前往比赛", 0.10 + dx, 0.23),
+                    word("赛程表", 0.08 + dx, 0.36),
+                    word("兑换积分", 0.39 + dx, 0.37),
+                ];
+                assert_eq!(league_purchase_focus(&BgraView::from_frame(&frame).unwrap(), &words),
+                    expected, "{name} offset {shift}");
             }
         }
     }

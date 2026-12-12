@@ -431,6 +431,25 @@ fn my_league_missing_boost_goes_to_points_shop() {
 }
 
 #[test]
+fn my_league_points_fallback_does_not_restart_after_pressing_a() {
+    let mut s = MyLeagueScenario::new();
+    let mut c = cfg();
+    c.my_league.buy_exp_boost = true;
+    c.my_league.exp_boost_level = "4x".into();
+    let home = ml_league_home_missing_boost();
+    assert_eq!(s.step(&home, &c), BotAction::Wait(1200));
+    let mut confirmed = false;
+    for _ in 0..16 {
+        if s.step(&home, &c) == BotAction::Confirm {
+            confirmed = true;
+            break;
+        }
+    }
+    assert!(confirmed);
+    assert_eq!(s.step(&home, &c), BotAction::Wait(250));
+}
+
+#[test]
 fn my_league_key_match_dialog_marks_key_and_defers_to_match_brain() {
     // B6：关键比赛弹窗回 Nothing 交 MatchBrain（Up+A 是唯一关法），
     // 本场景只置位 `next_match_is_key`，不盲按 A。

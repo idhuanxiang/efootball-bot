@@ -377,7 +377,7 @@ impl HomePurchaseEntry {
         if Self::blocked(obs) {
             return Some(BotAction::Wait(250));
         }
-        if !obs.probes.has_pixels && self.seen == 0 {
+        if !obs.probes.has_pixels && self.seen == 0 && !self.submitted {
             return None;
         }
         let focus = if obs.probes.has_pixels && crate::match_brain::has_my_league_home_layout(obs) {
@@ -2036,6 +2036,16 @@ impl Scenario for MyLeagueScenario {
                 return BotAction::Wait(100);
             }
             if let Some(a) = self.seq.next() {
+                if self.phase == PurchasePhase::GoingPoints && self.nav_attempts > 0
+                    && screen == MenuScreen::LeaguePage && self.seq.is_empty()
+                    && a.is_confirm()
+                {
+                    // The old route also submitted the entry. Reuse the same
+                    // transition handling as a direct press; don't start over
+                    // on the last still-visible home frame.
+                    self.home_purchase_entry.submitted = true;
+                    self.home_purchase_entry.waits = 0;
+                }
                 return a;
             }
         }
@@ -2623,6 +2633,18 @@ mod points_entry_tests {
         assert_eq!(entry.step(&frame(Some(Items))),Some(BotAction::Wait(250)));
         for _ in 0..4 { assert_ne!(entry.step(&frame(Some(Items))),Some(BotAction::Confirm)); }
         assert_eq!(entry.step(&frame(Some(Items))),None);
+    }
+
+    #[test]
+    fn points_entry_proceeds_as_soon_as_the_new_page_is_known() {
+        let mut s = MyLeagueScenario::new();
+        let mut c = AppConfig::default();
+        c.my_league.buy_exp_boost = true;
+        s.phase = PurchasePhase::GoingPoints;
+        s.home_purchase_entry.submitted = true;
+        let obs = frame(Some(Items));
+        assert_eq!(s.handle_purchase(MenuScreen::PointsPage, &obs, &c), Some(BotAction::Confirm));
+        assert_eq!(s.phase, PurchasePhase::GoingItems);
     }
 
     #[test]
