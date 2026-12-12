@@ -1,0 +1,563 @@
+use super::*;
+
+impl BotEngine {
+    // ---- 运行外壳：捕获 + 推理 + 决策 + 执行 ----
+
+    /// 按配置的捕获后端打开捕获器。Linux 上返回
+    /// [`EngineError::CaptureUnavailable`]（DXGI/WGC 是 Windows API）。
+    ///
+    /// 后端映射（W3-B(a)：f2829e2 的降级逻辑已收窄，不再“WGC + hwnd=0 以外
+    /// 一律 DXGI”）：
+    /// - `Wgc` + 真实窗口句柄 → `"wgc"`（窗口级捕获，宿主现已传真实 hwnd）；
+    /// - `Wgc` + `hwnd = 0`（游戏未启动、无窗口可定位）→ `"auto"`，
+    ///   auto 链在无句柄时即 DXGI 整屏兜底；
+    /// - `Dxgi` → `"dxgi"`；未知数值 → `"auto"`（探测链兜底，不硬编码某后端）。
+    ///
+    /// # Errors
+    /// - 捕获后端不受支持（Linux 上恒错）时返回 `CaptureUnavailable`。
+    pub fn open_capturer(&self, hwnd: isize) -> Result<Box<dyn Capturer>, EngineError> {
+        let backend = self.capture_backend_name(hwnd);
+        open_capturer(backend, hwnd).map_err(|e| {
+            EngineError::CaptureUnavailable(format!(
+                "捕获后端 {backend} 打开失败（{e}）；DXGI/WGC 仅支持 Windows"
+            ))
+        })
+    }
+
+    /// 同 [`BotEngine::open_capturer`]，但 auto 链的偏好文件
+    ///（`capture-backend.json`）读写落在这个 `data_dir` 下（宿主侧传
+    /// `BotHost::data_dir()`；G09-③）。不用它时偏好文件走 exe 旁默认
+    /// `data\\`，与宿主解析出的数据目录（可能已兜底到 `%APPDATA%`）不一致，
+    /// GDI 偏好判定会在两处目录各写一份、互相看不见。
+    ///
+    /// # Errors
+    /// - 同 [`BotEngine::open_capturer`]。
+    pub fn open_capturer_with_data_dir(
+        &self,
+        hwnd: isize,
+        data_dir: &std::path::Path,
+    ) -> Result<Box<dyn Capturer>, EngineError> {
+        let backend = self.capture_backend_name(hwnd);
+        open_capturer_with_data_dir(backend, hwnd, data_dir.to_path_buf()).map_err(|e| {
+            EngineError::CaptureUnavailable(format!(
+                "捕获后端 {backend} 打开失败（{e}）；DXGI/WGC 仅支持 Windows"
+            ))
+        })
+    }
+
+    /// 配置 + 窗口句柄 → `v2-vision` 的后端名（见 [`BotEngine::open_capturer`]）。
+    pub(super) fn capture_backend_name(&self, hwnd: isize) -> &'static str {
+        use v2_core::config::CaptureMode;
+        if self.cfg.background_parking.enabled && hwnd != 0 {
+            return "wgc";
+        }
+        match self.cfg.capture_mode {
+            CaptureMode::Wgc if hwnd != 0 => "wgc",
+            CaptureMode::Wgc => "auto",
+            CaptureMode::Dxgi => "dxgi",
+            CaptureMode::Unknown(_) => "auto",
+        }
+    }
+
+    /// 从模型目录装配视觉管线（YOLO + PP-OCR），用默认视觉选项
+    ///（det_limit 0→960、行重读关闭，与 C# 默认一致）。
+    ///
+    /// # Errors
+    /// - 模型目录缺文件或 ONNX 会话建不出时返回 `VisionMissing`。
+    pub fn load_vision(models_dir: &Path, ep_name: &str) -> Result<Vision, EngineError> {
+        Self::load_vision_with_options(models_dir, ep_name, VisionOptions::default())
+    }
+
+    /// 从模型目录装配视觉管线（YOLO + PP-OCR），视觉选项由调用方
+    /// 从 `AppConfig.ocr_perf` 传入（C12 接线：det_limit / line_reread）。
+    ///
+    /// # Errors
+    /// - 模型目录缺文件或 ONNX 会话建不出时返回 `VisionMissing`。
+    pub fn load_vision_with_options(
+        models_dir: &Path,
+        ep_name: &str,
+        options: VisionOptions,
+    ) -> Result<Vision, EngineError> {
+        let ep: Ep = resolve_ep(ep_name);
+        Vision::from_models_dir(models_dir, ep, options).map_err(|e| {
+            EngineError::VisionMissing(format!("模型目录 {} 装配失败：{e}", models_dir.display()))
+        })
+    }
+
+
+    /// 对一帧做感知：OCR（按 `ocr_interval_ms` 节流，间隔内复用上次词块）
+    /// 、YOLO（像素变化时独立检测，同帧复用）+ 像素探针，拼成 [`Observation`]。
+    ///
+    /// YOLO 模型缺失时只跑 OCR（检测为空），与 C#「YOLO 缺失不阻塞启动」一致。
+    /// G02：OCR 词块先走词典纠错（`Word.score` 在 [0,1] 区间内才按 0.85
+    /// 阈值纠错——v2-vision 的 score 是原始 logit 均值，不在区间内时
+    /// 不纠，只归一化匹配用文本；纠错只改匹配用文本，不改原始词显示/日志——
+    /// 这里纠错直接写回 `words` 文本，因为 `Observation` 的词文本本身就是
+    /// 匹配用文本，日志层另有原始帧可查）；
+    /// G01：需要判定的帧从 BGRA 算完整像素探针、磁贴焦点和弹窗按钮。
+    /// 比赛平稳且没有动作到期时只做点阵探测；跳过感知的帧禁止输入。
+    ///
+    /// # Errors
+    /// - OCR 引擎缺失且无可复用的上次结果时返回 `Inference`；
+    /// - OCR 连续失败超过复用上限（`OCR_STALE_MAX_REUSE` 次）时返回 `Inference`；
+    /// - YOLO 已加载但本轮推理失败时返回 `Inference`。
+    pub fn observe(
+        &mut self,
+        frame: &Frame,
+        vision: &mut Vision,
+    ) -> Result<Observation, EngineError> {
+        self.observe_with_request(frame, vision, false).map(|result| result.observation)
+    }
+
+    pub(super) fn observe_with_request(
+        &mut self,
+        frame: &Frame,
+        vision: &mut Vision,
+        force_ocr: bool,
+    ) -> Result<ObservedFrame, EngineError> {
+        self.observe_with_quality(frame, vision, force_ocr, None)
+    }
+
+    pub(super) fn observe_with_quality(
+        &mut self,
+        frame: &Frame,
+        vision: &mut Vision,
+        force_ocr: bool,
+        captured_black: Option<bool>,
+    ) -> Result<ObservedFrame, EngineError> {
+        // Take the previous candidate before any early return or inference
+        // failure. Only consecutive usable captures can corroborate a field.
+        let prior_field = std::mem::take(&mut self.field_review);
+        let force_ocr = force_ocr || prior_field.pending();
+        let base_interval = self.cfg.timing.ocr_interval_ms.max(0) as u128;
+        self.steady_observation_skipped = false;
+        self.last_ocr_cost = None;
+        self.last_full_ocr_cost = None;
+        self.last_roi_ocr_cost = None;
+        self.last_yolo_cost = None;
+        let was_steady = self.steady_in_match_streak >= STEADY_IN_MATCH_MIN_STREAK;
+        // Only apply the faster popup path around active/recent match pages,
+        // never to the game startup/login flow.
+        let match_popup_context = was_steady
+            || self.match_brain.in_settlement_chain()
+            || (self.match_brain.in_match_recently()
+                && matches!(
+                    self.last_page,
+                    PageKind::InMatch | PageKind::MatchPause | PageKind::HasConfirm | PageKind::FullTime
+                ))
+            || (self.last_page == PageKind::Unknown
+                && self.match_active()
+                && self.match_brain.in_match_recently());
+        let quick = match_popup_context.then(|| probe_match_wake(frame));
+        // Re-arm on a positively ordinary pitch or after leaving match context.
+        // Do not re-arm across a black frame or a flickering ambiguous overlay.
+        if !match_popup_context || quick.is_some_and(|q| q.ordinary_pitch) {
+            self.last_match_wake_cue = None;
+        }
+        let steady_match = was_steady
+            && quick.is_some_and(|q| q.ordinary_pitch)
+            && !force_ocr
+            && !self.pending_ui_refresh
+            && !self.step_once;
+        // The first abnormal frame always wakes immediately. Later animated
+        // frames can accelerate OCR below, but with a small retry floor.
+        let wakeup_now = was_steady && !steady_match;
+        if wakeup_now || quick.is_some_and(|q| q.popup_hint()) {
+            self.steady_in_match_streak = 0;
+        }
+        let interval = if steady_match {
+            base_interval.max(STEADY_IN_MATCH_OCR_INTERVAL_MS)
+        } else {
+            base_interval
+        };
+        let periodic = self.last_ocr_at.is_none_or(|t| t.elapsed().as_millis() >= interval);
+        // IdleTap can actually press A. Refresh before a due tap instead of
+        // allowing an old screenshot to authorize input, even on a green pitch.
+        let input_due = steady_match && !self.paused && self.idle_tap_due();
+        if steady_match && !periodic && !input_due {
+            self.steady_observation_skipped = true;
+            return Ok(ObservedFrame {
+                observation: Observation {
+                    evidence_stale: true,
+                    width: frame.w,
+                    height: frame.h,
+                    ..Observation::default()
+                },
+                fresh_ocr: false,
+                fresh_yolo: false,
+            });
+        }
+
+        let exact = self.static_ocr_pixels.as_mut().and_then(|s| s.exact_key(frame));
+        let frame_key = exact.unwrap_or_else(|| Self::evidence_frame_key(frame));
+        let menu_woke = exact.is_none() && self.static_ocr_pixels.as_ref().is_some_and(|s| s.settled());
+        let mostly_black = captured_black.unwrap_or_else(|| frame.mostly_black());
+        let detect_enabled = self.cfg.yolo.enabled && vision.yolo.is_some();
+        let ocr_changed = self.last_ocr_frame != Some(frame_key);
+        let popup_or_transition = quick.is_some_and(|q| {
+            q.popup_hint() || (self.last_page == PageKind::InMatch && !q.ordinary_pitch)
+        });
+        let now = Instant::now();
+        let cue = quick.and_then(|q| q.cue);
+        let edge_wake = self.match_wake_edge_due(cue, ocr_changed, now);
+        let popup_early = ocr_changed
+            && popup_or_transition
+            && !mostly_black
+            && self
+                .last_ocr_attempt_at
+                .is_none_or(|t| t.elapsed().as_millis() >= POPUP_REREAD_MIN_MS);
+        let early = Self::early_ui_refresh_due(
+            self.pending_ui_refresh || (menu_woke && !mostly_black && !self.collection_guard),
+            ocr_changed,
+            interval,
+            self.last_ocr_attempt_at,
+        );
+        let ocr_due = force_ocr
+            || self.step_once
+            || wakeup_now
+            || (edge_wake && !mostly_black)
+            || popup_early
+            || (input_due && ocr_changed)
+            || early;
+        // Never skip a requested refresh, a match transition or a retry.
+        // Leave the real OCR clock untouched on reuse: when even one pixel
+        // moves on this overdue frame, the normal periodic read is due at once.
+        let reuse_static = periodic
+            && !ocr_due
+            && !self.pending_ui_refresh
+            && !self.collection_guard
+            && !self.match_brain.in_settlement_chain()
+            && !popup_or_transition
+            && cue.is_none()
+            && !mostly_black
+            && !input_due
+            && self.ocr_stale_failures == 0
+            && vision.has_ocr()
+            && !ocr_changed
+            && exact.is_some();
+        let retry_menu = reuse_static && self.progress.refresh_due(Instant::now());
+        let ocr_due_for_input = ocr_due || retry_menu || input_due || self.pending_ui_refresh;
+        let reuse_static = reuse_static && !retry_menu;
+        let ocr_due = ocr_due || (periodic && !reuse_static);
+        let mut previous_menu = None;
+        if ocr_due {
+            previous_menu = self.static_ocr_pixels.take();
+            if let Some(cue) = cue.filter(|_| !mostly_black) {
+                self.last_match_wake_cue = Some(cue);
+                if edge_wake {
+                    self.last_match_wake_edge = Some(now);
+                }
+            }
+            self.last_ocr_attempt_at = Some(now);
+            if ocr_changed {
+                self.pending_ui_refresh = false;
+            }
+        }
+        let mut fresh_ocr = false;
+        let words = if ocr_due {
+            let started = Instant::now();
+            let incremental = !ocr_due_for_input && !self.collection_guard && !mostly_black
+                && !popup_or_transition && cue.is_none() && self.ocr_stale_failures == 0
+                && matches!(self.last_page, PageKind::MainMenu | PageKind::MatchHub | PageKind::LeaguePage);
+            let result = vision.recognize_frame(&frame.as_bgra(), incremental);
+            self.last_ocr_cost = Some(started.elapsed());
+            if self.perf_trace_sink.is_some() && result.is_ok() && self.last_ocr_cost.is_some_and(|d| d >= Duration::from_secs(1)) {
+                if let Some(t) = vision.ocr_timings() {
+                    self.emit_perf_trace(&format!("[OCR 慢帧] 预处理 {}ms 检测 {}ms 检测框 {}ms 识别 {}ms 复核 {}ms 复用 {}/{}",
+                        t.preprocess.as_millis(), t.detect.as_millis(), t.boxes.as_millis(),
+                        t.recognize.as_millis(), t.reread.as_millis(), t.cached, t.lines));
+                }
+            }
+            self.last_full_ocr_cost = self.last_ocr_cost;
+            match result {
+                Ok(words) => {
+                    if self.perf_trace_sink.is_some() {
+                        self.runtime_raw_ocr = words.iter().map(|word| word.text.clone()).collect();
+                    }
+                    fresh_ocr = true;
+                    self.last_ocr_at = Some(Instant::now());
+                    self.last_ocr_frame = Some(frame_key);
+                    // P1-9：OCR 一旦成功，清掉连续失败计数。
+                    self.ocr_stale_failures = 0;
+                    // C# `OcrRecognizer.RecognizeAsync` 的 `FilterWindowTitlebar`：
+                    // 先剔窗口标题栏装饰词，再剔 RTSS/Afterburner 性能浮层词。
+                    // 两步都只过滤 OCR 词块，不裁切图像，YOLO/像素探针坐标不变。
+                    let words = Self::filter_titlebar_words(Self::correct_words(words));
+                    let words = Self::filter_perf_osd(words);
+                    self.last_words = words.clone();
+                    words
+                }
+                Err(e) => {
+                    if force_ocr || self.last_words.is_empty() {
+                        return Err(EngineError::Inference(format!("OCR 推理失败：{e}")));
+                    }
+                    // P1-9：陈旧词块只续命有限次——连续失败超过上限即返回
+                    // 错误，让 run_step 的连续错误计数/退避/failure-dump
+                    // 接管，不再拿几分钟前的画面词块继续决策按键。
+                    if self.ocr_stale_failures >= OCR_STALE_MAX_REUSE {
+                        return Err(EngineError::Inference(format!(
+                            "OCR 推理失败（连续 {n} 次失败，复用上限 {OCR_STALE_MAX_REUSE} 次已耗尽）：{e}",
+                            n = self.ocr_stale_failures
+                        )));
+                    }
+                    self.ocr_stale_failures += 1;
+                    // 单轮失败仍保留诊断词块；像素变了则暂停决策。
+                    self.last_words.clone()
+                }
+            }
+        } else {
+            self.last_words.clone()
+        };
+        let fresh_yolo = detect_enabled && self.last_detect_frame != Some(frame_key);
+        let detects = if !detect_enabled {
+            Vec::new()
+        } else if fresh_yolo {
+            let score_thresh = if self.cfg.yolo.score_threshold > 0.0 {
+                self.cfg.yolo.score_threshold as f32
+            } else {
+                YOLO_DEFAULT_SCORE_THRESH
+            };
+            let iou_thresh = if self.cfg.yolo.nms_iou > 0.0 {
+                self.cfg.yolo.nms_iou as f32
+            } else {
+                YOLO_DEFAULT_IOU_THRESH
+            };
+            let started = Instant::now();
+            let result = vision.detect(&frame.as_bgra(), score_thresh, iou_thresh);
+            self.last_yolo_cost = Some(started.elapsed());
+            let detects = result.map_err(|e| EngineError::Inference(format!("YOLO 推理失败：{e}")))?;
+            self.last_detect_frame = Some(frame_key);
+            self.last_detects = detects.clone();
+            detects
+        } else {
+            // 像素未变：复用当前帧的检测，不因 OCR 到期重复推理。
+            self.last_detects.clone()
+        };
+        let evidence_stale = self.evidence_is_stale(frame_key, detect_enabled);
+        // G01：像素探针（2px 步进）+ 磁贴焦点格 + 弹窗按钮探针。
+        let probes = self.static_ocr_pixels.as_ref()
+            .filter(|_| exact.is_some() && !evidence_stale && !mostly_black && !ocr_changed)
+            .map_or_else(|| compute_screen_probes(frame, &words), |s| s.probes);
+        let (focused_hub_slot, _, hub_focus_needs_retry) = inspect_hub_focus(frame);
+        let mut obs = Observation {
+            words,
+            detects,
+            evidence_stale,
+            mostly_black,
+            width: frame.w,
+            height: frame.h,
+            probes,
+            focused_hub_slot,
+            hub_focus_needs_retry,
+            popup_buttons: Vec::new(),
+            ..Default::default()
+        };
+        let mut cacheable_menu = false;
+        // Keep the full OCR for scene/popup recognition. Reread only missing
+        // numeric fields from this exact frame, never on an external backend.
+        if fresh_ocr
+            && !obs.evidence_stale && !obs.mostly_black && !looks_like_own_gui(&obs)
+        {
+            let page = self.match_brain.classify_with_probes(&obs, &obs.probes);
+            cacheable_menu = matches!(page, PageKind::MainMenu | PageKind::MatchHub | PageKind::LeaguePage)
+                && !obs.words.is_empty()
+                && !obs.probes.dialog_panel_on_black;
+            let start = Instant::now();
+            let mut attempted = false;
+            let recovered = crate::match_numbers::recover(frame, &obs, page, |crop| {
+                attempted = true;
+                vision.recognize(crop).ok()
+            });
+            if attempted {
+                self.add_roi_ocr_cost(start.elapsed());
+            }
+            if !recovered.is_empty() {
+                cacheable_menu = false;
+                let mut augmented = Observation {
+                    words: obs.words.iter().cloned().chain(recovered).collect(),
+                    joined_normalized: Default::default(),
+                    joined_normalized_lower: Default::default(),
+                    ..obs.clone()
+                };
+                // The reread must not change which page drives controller actions.
+                if self.match_brain.classify_with_probes(&augmented, &obs.probes) == page {
+                    self.last_words = augmented.words.clone();
+                    // Reset caches for calls that inspect the complete enriched observation.
+                    augmented.joined_normalized = Default::default();
+                    augmented.joined_normalized_lower = Default::default();
+                    obs = augmented;
+                }
+            }
+        }
+        // A replay title is tiny. Only a same-frame pairing of the title-bar
+        // and replay-control pixels permits one read of the known title box.
+        if fresh_ocr && cue == Some(MatchWakeCue::Replay) && !looks_like_own_gui(&obs) {
+            let page = self.match_brain.classify_with_probes(&obs, &obs.probes);
+            let start = Instant::now();
+            let mut attempted = false;
+            if let Some(word) = crate::match_transition_ocr::recover_replay_title(
+                frame, &obs, page, |crop| {
+                    attempted = true;
+                    vision.recognize(crop).ok()
+                },
+            ) {
+                let mut augmented = obs.clone();
+                augmented.replace_words(obs.words.iter().cloned().chain([word]).collect());
+                let classified = self.match_brain.classify_with_probes(&augmented, &obs.probes);
+                // Two exact replay titles are recognized by the normal classifier
+                // as HasConfirm. No other page reassignment is allowed.
+                if crate::match_brain::is_replay_cutscene(&augmented)
+                    && (classified == page || classified == PageKind::HasConfirm)
+                {
+                    self.last_words = augmented.words.clone();
+                    obs = augmented;
+                }
+            }
+            if attempted {
+                self.add_roi_ocr_cost(start.elapsed());
+            }
+        }
+        // The active scenario can ask for one missing UI label. The full frame
+        // must still agree on the page; popup/transition frames never use this scenario crop.
+        if (fresh_ocr || reuse_static)
+            && !obs.evidence_stale && !obs.mostly_black && !obs.probes.dialog_panel_on_black
+            && !looks_like_own_gui(&obs)
+        {
+            if let Some(i) = self.active {
+                if let Some(request) = self.scenarios[i].ui_ocr_request(&obs, &self.cfg) {
+                    // Preserve on-demand rereads and don't carry augmented menu
+                    // words forward as a reusable full-frame result.
+                    cacheable_menu = false;
+                    self.static_ocr_pixels = None;
+                    let start = Instant::now();
+                    let recovered = crate::ui_ocr::recover_with_vision(frame, &obs, request, vision);
+                    self.add_roi_ocr_cost(start.elapsed());
+                    if let Some(word) = recovered.filter(|word| self.field_review.accept(
+                        prior_field, request, self.match_brain.classify_with_probes(&obs, &obs.probes),
+                        &obs, word, Instant::now(),
+                    )) {
+                        let mut augmented = Observation {
+                            words: obs.words.iter().cloned().chain([word]).collect(),
+                            joined_normalized: Default::default(),
+                            joined_normalized_lower: Default::default(),
+                            ..obs.clone()
+                        };
+                        if self.match_brain.classify_with_probes(&augmented, &obs.probes)
+                            == self.match_brain.classify_with_probes(&obs, &obs.probes)
+                            && crate::scenarios::classify_menu(&augmented)
+                                == crate::scenarios::classify_menu(&obs)
+                            && self.scenarios[i].accepts_ui_ocr(&obs, &augmented)
+                        {
+                            if matches!(request, crate::ui_ocr::UiOcrRequest::LeagueGo) {
+                                augmented.probes.league_go_match_focused =
+                                    crate::probes::go_focused(frame, &augmented.words);
+                            } else if matches!(request, crate::ui_ocr::UiOcrRequest::Difficulty(_, true)) {
+                                augmented.probes.league_difficulty =
+                                    crate::probes::recompute_league_difficulty(frame, &augmented.words);
+                            } else if matches!(request, crate::ui_ocr::UiOcrRequest::Difficulty(_, false)) {
+                                augmented.probes.weekly_difficulty_focus =
+                                    crate::probes::recompute_weekly_difficulty_focus(frame, &augmented.words);
+                            }
+                            self.last_words = augmented.words.clone();
+                            obs = augmented;
+                        }
+                    }
+                }
+            }
+        }
+        PopupBrain::observe_buttons(&mut obs, frame);
+        // Limit this cache to unambiguous menu frames, and bound retained
+        // memory to at most one normal 4K BGRA capture. Recheck hub focus on each poll.
+        if cacheable_menu && obs.popup_buttons.is_empty() && frame.bgra.len() <= 32 * 1024 * 1024 {
+            self.static_ocr_pixels = Some(static_menu::Snapshot::capture(frame, frame_key, probes, previous_menu));
+        }
+        Ok(ObservedFrame { observation: obs, fresh_ocr, fresh_yolo })
+    }
+
+    pub(super) fn match_wake_edge_due(&self, cue: Option<MatchWakeCue>, changed: bool, now: Instant) -> bool {
+        changed
+            && cue.is_some()
+            && cue != self.last_match_wake_cue
+            && self.last_match_wake_edge.is_none_or(|last| {
+                now.saturating_duration_since(last) >= MATCH_WAKE_EDGE_FLOOR
+            })
+    }
+
+    pub(super) fn add_roi_ocr_cost(&mut self, elapsed: Duration) {
+        self.last_roi_ocr_cost = Some(self.last_roi_ocr_cost.unwrap_or_default() + elapsed);
+        self.last_ocr_cost = Some(self.last_ocr_cost.unwrap_or_default() + elapsed);
+    }
+
+    pub(super) fn early_ui_refresh_due(pending: bool, changed: bool, interval: u128, attempted: Option<Instant>) -> bool {
+        pending && changed && attempted.is_none_or(|at| at.elapsed().as_millis() >= interval.min(220))
+    }
+
+    pub(super) fn enrich_fragment_ocr(base: &Observation, frame: &Frame, words: Vec<Word>) -> Observation {
+        let mut enriched = base.clone();
+        enriched.replace_words(Self::filter_perf_osd(Self::filter_titlebar_words(
+            Self::correct_words(words),
+        )));
+        enriched.probes = compute_screen_probes(frame, &enriched.words);
+        PopupBrain::observe_buttons(&mut enriched, frame);
+        enriched
+    }
+
+    pub(super) fn evidence_is_stale(&self, frame_key: u64, detect_enabled: bool) -> bool {
+        self.last_ocr_frame != Some(frame_key)
+            || (detect_enabled && self.last_detect_frame != Some(frame_key))
+    }
+
+    pub(super) fn evidence_frame_key(frame: &Frame) -> u64 {
+        let mut hash = DefaultHasher::new();
+        (frame.w, frame.h, frame.stride).hash(&mut hash);
+        frame.bgra.hash(&mut hash);
+        hash.finish()
+    }
+
+    /// G02：OCR 词块的词典纠错（`OcrLexiconCorrector`）。
+    /// `Word.score` 只有落在 [0,1] 区间内才按 0.85 阈值纠错（v2-vision
+    /// 的 score 是原始 logit 均值，区间外不纠）；归一（繁→简）只用于
+    /// 匹配，不在这里改词文本——纠错只改确实误读的词。
+    pub(super) fn correct_words(words: Vec<Word>) -> Vec<Word> {
+        words
+            .into_iter()
+            .map(|mut w| {
+                let s = f64::from(w.score);
+                if (0.0..f64::from(crate::ocr_norm::HIGH_CONFIDENCE_CUTOFF)).contains(&s) {
+                    w.text = crate::ocr_norm::correct_raw(&w.text, s);
+                }
+                w
+            })
+            .collect()
+    }
+
+    /// Windows 窗口标题栏词过滤（C# `IsWindowTitlebarWord` 对齐）。
+    /// 必须早于 OSD 过滤：C# 的 OSD 候选也会先排除标题栏词。
+    pub(super) fn filter_titlebar_words(words: Vec<Word>) -> Vec<Word> {
+        let refs: Vec<(&str, f32, f32, f32, f32)> = words
+            .iter()
+            .map(|w| (w.text.as_str(), w.x, w.y, w.w, w.h))
+            .collect();
+        let keep = crate::ocr_norm::titlebar_keep_mask(&refs);
+        words
+            .into_iter()
+            .zip(keep)
+            .filter_map(|(w, k)| k.then_some(w))
+            .collect()
+    }
+
+    /// 顶部性能监控浮层词过滤（C# `DetectTopBandPerfOsd` 精简移植）。
+    /// 词文本此时已经过 `correct_words` 和标题栏过滤，与 C# 的过滤顺序一致。
+    pub(super) fn filter_perf_osd(words: Vec<Word>) -> Vec<Word> {
+        let refs: Vec<(&str, f32, f32, f32, f32)> = words
+            .iter()
+            .map(|w| (w.text.as_str(), w.x, w.y, w.w, w.h))
+            .collect();
+        let keep = crate::ocr_norm::perf_osd_keep_mask(&refs);
+        words
+            .into_iter()
+            .zip(keep)
+            .filter_map(|(w, k)| k.then_some(w))
+            .collect()
+    }
+}

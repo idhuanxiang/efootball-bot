@@ -1,0 +1,1948 @@
+use super::*;
+
+#[test]
+fn stagnation_diagnostic_records_evidence_without_guessing_the_cause() {
+    let stable = stall_observation(PageKind::HasConfirm, 3, Duration::from_secs(45), false);
+    assert!(stable.contains("45 秒") && stable.contains("3 次操作"));
+    assert!(stable.contains("采样的画面特征与焦点提示未观察到变化"));
+    let changed = stall_observation(PageKind::HasConfirm, 4, Duration::from_secs(46), true);
+    assert!(changed.contains("观测到部分画面特征或焦点提示变化"));
+    assert!(changed.contains("无法据此确认游戏是否收到输入"));
+    assert!(INPUT_DEAD_NOTE.contains("原因未确认"));
+}
+
+#[test]
+fn frame_transition_policy_tracks_hub_recovery_and_dialogs_but_not_match_input() {
+    assert_eq!(transition_expectation(PageKind::MatchHub, &BotAction::Confirm), Some("模块入口"));
+    assert_eq!(transition_expectation(PageKind::Unknown, &BotAction::Back.with_wait(2200)), Some("上一级页面"));
+    assert_eq!(transition_expectation(PageKind::FullTime, &BotAction::Confirm), Some("确认后的页面"));
+    assert_eq!(transition_expectation(PageKind::InMatch, &BotAction::Back), None);
+}
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use v2_vision::{Frame, Vision};
+
+#[test]
+fn runtime_logs_do_not_report_stale_ocr_and_are_throttled() {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let out = Arc::clone(&lines);
+    let mut engine = BotEngine::new(AppConfig::default());
+    engine.set_perf_trace_sink(Box::new(move |s| out.lock().unwrap().push(s.to_owned())));
+    let now = Instant::now();
+    let mut obs = Observation {
+        evidence_stale: true,
+        words: vec![Word { text: "比赛历史".to_owned(), x: 0.2, y: 0.2, w: 0.1, h: 0.03, score: 0.98 }],
+        ..Observation::default()
+    };
+    engine.log_runtime_observation(PageKind::Unknown, &obs, now);
+    assert!(lines.lock().unwrap().is_empty());
+    engine.log_runtime_observation(PageKind::Unknown, &obs, now + Duration::from_millis(1200));
+    assert_eq!(lines.lock().unwrap().len(), 1);
+    obs.evidence_stale = false;
+    engine.last_page = PageKind::MatchHistory;
+    engine.runtime_raw_ocr.push("比賽歷史".to_owned());
+    engine.log_runtime_observation(PageKind::Unknown, &obs, now + Duration::from_secs(2));
+    engine.log_runtime_observation(PageKind::MatchHistory, &obs, now + Duration::from_secs(3));
+    let log = lines.lock().unwrap();
+    assert_eq!(log.len(), 4);
+    assert!(log[1].contains("同帧识别已恢复"));
+    assert!(log[2].contains("界面：比赛历史页"));
+    assert!(log[3].contains("[OCR原文] 比賽歷史"));
+}
+
+/// 只记调用次数与累计时长的 `PadSink`：证明执行段耗时来自动作
+/// 自身的等待，而不是某次 `publish`/`heartbeat` 被拖住。
+struct RecordingPad {
+    publish_calls: u32,
+    publish_total: Duration,
+    heartbeat_calls: u32,
+}
+
+impl RecordingPad {
+    fn new() -> Self {
+        Self {
+            publish_calls: 0,
+            publish_total: Duration::ZERO,
+            heartbeat_calls: 0,
+        }
+    }
+}
+
+impl PadSink for RecordingPad {
+    fn publish(&mut self, _state: &PadState) {
+        let t0 = Instant::now();
+        self.publish_calls += 1;
+        self.publish_total += t0.elapsed();
+    }
+
+    fn heartbeat(&mut self, _now_ms: u64) {
+        self.heartbeat_calls += 1;
+    }
+
+    fn panic_release(&mut self) {}
+}
+
+#[test]
+fn pending_pause_interrupts_wait_and_prevents_later_non_neutral_input() {
+    use std::cell::RefCell;
+    #[derive(Default)]
+    struct InputLog(RefCell<Vec<PadState>>);
+    impl PadSink for InputLog {
+        fn publish(&mut self, state: &PadState) { self.0.borrow_mut().push(*state); }
+        fn heartbeat(&mut self, _: u64) {}
+        fn panic_release(&mut self) {}
+    }
+    let mut engine = BotEngine::new(AppConfig::default());
+    let pause = Arc::new(AtomicBool::new(true));
+    engine.set_pause_requested_flag(Arc::clone(&pause));
+    let mut output = InputLog::default();
+    engine.execute(BotAction::Confirm, &mut output);
+    assert_eq!(&*output.0.borrow(), &[PadState::neutral()]);
+    assert!(engine.sleep_interruptible(5000));
+
+    pause.store(false, Ordering::Release);
+    assert!(!engine.sleep_interruptible(0));
+    assert!(!engine.is_stopped());
+}
+
+#[test]
+fn releases_previous_input_before_native_capture_can_stall() {
+    use std::cell::Cell;
+    struct ProbePad<'a>(&'a Cell<PadState>);
+    impl PadSink for ProbePad<'_> {
+        fn publish(&mut self, state: &PadState) { self.0.set(*state); }
+        fn heartbeat(&mut self, _: u64) {}
+        fn panic_release(&mut self) {}
+    }
+    struct StalledCapture<'a>(&'a Cell<PadState>);
+    impl Capturer for StalledCapture<'_> {
+        fn next_frame(&mut self, _: u32) -> io::Result<Option<Frame>> {
+            assert_eq!(self.0.get(), PadState::neutral());
+            Err(io::Error::new(io::ErrorKind::TimedOut, "simulated capture stall"))
+        }
+        fn backend_name(&self) -> &'static str { "fixture" }
+        fn recycle(&mut self, _: Vec<u8>) {}
+    }
+    let state = Cell::new(BotEngine::action_to_pad_state(BotAction::Confirm));
+    let result = capture_with_released_input(&mut StalledCapture(&state), &mut ProbePad(&state));
+    assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::TimedOut));
+    assert_eq!(state.get(), PadState::neutral());
+}
+
+#[test]
+fn phase_probe_distinguishes_capture_and_inference_and_resets() {
+    let probe = EnginePhaseProbe::default();
+    {
+        let _reset = ClearPhase(probe.clone());
+        probe.mark(EnginePhase::Capture);
+        assert_eq!(probe.label(), Some("抓图"));
+        probe.mark(EnginePhase::Inference);
+        assert_eq!(probe.label(), Some("OCR / YOLO 识别"));
+    }
+    assert_eq!(probe.label(), None);
+}
+
+fn test_engine() -> BotEngine {
+    BotEngine::new(AppConfig::default())
+}
+
+#[test]
+fn account_rotation_requires_real_completion_and_survives_side_channel_poll() {
+    let mut cfg = AppConfig::default();
+    cfg.weekly.stop_after_matches = 1;
+    let mut engine = BotEngine::new(cfg);
+    engine.register(Box::new(crate::scenarios::weekly::WeeklyScenario::new()));
+    assert!(engine.set_active("intlweekly"));
+    assert!(!engine.task_completed());
+    engine.note_match_done(false);
+    assert!(engine.is_stopped());
+    assert!(engine.task_completed());
+    let _ = engine.poll_side_channels();
+    assert!(engine.task_completed());
+    engine.reset_session();
+    assert!(!engine.task_completed());
+    engine.stopped = true;
+    assert!(!engine.task_completed());
+}
+
+/// 任务 5 的算术证据：`Wait(1500)` 执行耗时 ≈1500ms（复验 3 采到的
+/// 执行段 1516ms 就是它 + 约 16ms 线程调度超调），而 `publish`
+/// 本身几乎不耗时——执行段不是代理确认超时。
+#[test]
+fn wait_1500_costs_about_1500ms_and_pad_publish_is_free() {
+    let mut engine = test_engine();
+    let mut pad = RecordingPad::new();
+    let t0 = Instant::now();
+    engine.execute(BotAction::Wait(1500), &mut pad);
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(1400),
+        "Wait(1500) 至少等满 1500ms，实测 {}ms",
+        elapsed.as_millis()
+    );
+    assert!(
+        elapsed < Duration::from_millis(3000),
+        "Wait(1500) 不应远超 1500ms，实测 {}ms",
+        elapsed.as_millis()
+    );
+    assert!(
+        pad.publish_total < Duration::from_millis(100),
+        "publish 累计耗时应可忽略，实测 {}ms",
+        pad.publish_total.as_millis()
+    );
+    assert_eq!(pad.publish_calls, 1, "Wait 只发一次中性状态");
+}
+
+/// 对照：一次普通按键（hold ≤130ms + gap ≤220ms，抖动有上限）远不到
+/// 1516ms，所以复验 3 的执行段不可能是“按键本身慢”。
+#[test]
+fn plain_press_costs_far_less_than_1500ms() {
+    let mut engine = test_engine();
+    let mut pad = RecordingPad::new();
+    let t0 = Instant::now();
+    engine.execute(BotAction::Confirm, &mut pad);
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(1000),
+        "单次按键应 <1000ms，实测 {}ms",
+        elapsed.as_millis()
+    );
+}
+
+/// 任务 7：接了 sink 后 PerfTrace 行走 sink，不再只打 `eprintln!`；
+/// 节流门首条放行、60s 内拦下、60s 后再次放行。
+#[test]
+fn perf_trace_sink_receives_line_and_gate_throttles() {
+    let mut engine = test_engine();
+    let lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let lines2 = Arc::clone(&lines);
+    engine.set_perf_trace_sink(Box::new(move |line: &str| {
+        lines2.lock().unwrap().push(line.to_string());
+    }));
+    assert!(engine.perf_trace_due(), "首条应放行");
+    engine.emit_perf_trace(&BotEngine::perf_trace_segments_line(
+        7,
+        360,
+        16,
+        1516,
+        &BotAction::Wait(1500),
+    ));
+    {
+        let got = lines.lock().unwrap();
+        assert_eq!(got.len(), 1);
+        assert!(got[0].contains("执行 1516ms"), "行里应有执行段：{}", got[0]);
+        assert!(
+            got[0].contains("动作 Wait(1500)"),
+            "行里应标明动作：{}",
+            got[0]
+        );
+    }
+    engine.perf_last_log_at = Some(Instant::now());
+    assert!(!engine.perf_trace_due(), "60s 内第二条应拦下");
+    engine.perf_last_log_at = Some(Instant::now() - Duration::from_secs(61));
+    assert!(engine.perf_trace_due(), "60s 后应再次放行");
+}
+
+/// G-match_id：id 格式 `M{YYYYMMDD}-{HHMMSS}-{seq:03}`。
+#[test]
+fn format_match_id_shape() {
+    let id = format_match_id(
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_765_000_000),
+        7,
+    );
+    assert!(id.starts_with('M'), "id 应以 M 开头：{id}");
+    assert!(id.ends_with("-007"), "seq 应为 3 位：{id}");
+    assert_eq!(
+        id.len(),
+        "M20261205-123045-007".len(),
+        "id 长度应固定：{id}"
+    );
+}
+
+fn empty_obs() -> Observation {
+    Observation {
+        ..Default::default()
+    }
+}
+
+/// G-match_id：开赛生成 id → FullTime 可信关场排出记录（含 id/时长/关键场），
+/// 取走后不再重复排出。
+#[test]
+fn successful_restart_counts_the_active_match_as_skipped_once() {
+    let mut engine = test_engine();
+    let obs = empty_obs();
+    engine.match_brain.observe_page(PageKind::InMatch, &obs);
+    engine.observe_match_session(PageKind::InMatch, &obs);
+    engine.force_match_started_secs_ago(300);
+    engine.note_restart_result(false);
+    assert!(engine.match_active());
+    assert_eq!(engine.skipped_matches(), 0);
+    engine.note_restart_result(true);
+    engine.note_restart_result(true);
+    engine.observe_match_session(PageKind::MatchHub, &obs);
+    assert_eq!(engine.skipped_matches(), 1);
+    assert_eq!(engine.matches_done(), 0);
+    assert!(!engine.match_brain.in_match_recently());
+}
+
+#[test]
+fn textless_reconnect_never_guesses_a_button() {
+    let mut engine = test_engine();
+    let mut obs = empty_obs();
+    obs.probes.has_pixels = true;
+    obs.probes.dialog_panel_on_black = true;
+    assert_eq!(engine.tick(&obs), BotAction::Wait(RECONNECT_PENDING_WAIT_MS));
+    assert_eq!(engine.tick(&obs), BotAction::Wait(VERIFIED_POPUP_RECHECK_MS));
+    assert_eq!(engine.tick(&obs), BotAction::Wait(VERIFIED_POPUP_RECHECK_MS));
+}
+
+#[test]
+fn reaching_target_after_handoff_records_both_matches_and_stops_without_confirm() {
+    let path = std::env::temp_dir().join(format!(
+        "v2-stats-handoff-{}-{}.json",
+        std::process::id(),
+        SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let mut cfg = AppConfig::default();
+    cfg.weekly.stop_after_matches = 1;
+    let mut engine = BotEngine::new(cfg);
+    let writer = DailyStatsWriter::new(&path).unwrap();
+    engine.set_daily_stats_writer(writer.clone(), 0);
+    engine.register(Box::new(PlainScenario));
+    engine.register(Box::new(crate::scenarios::weekly::WeeklyScenario::new()));
+    let mut full_time = words_obs(&["Full Time"]);
+    full_time.words[0].y = 0.10;
+    engine.observe_match_session(PageKind::InMatch, &empty_obs());
+    engine.force_match_started_secs_ago(300);
+    engine.tick(&full_time);
+    assert_eq!(engine.matches_done(), 1);
+
+    assert!(engine.set_active("intlweekly"));
+    engine.observe_match_session(PageKind::InMatch, &empty_obs());
+    engine.force_match_started_secs_ago(300);
+    assert_eq!(engine.tick(&full_time), BotAction::Nothing);
+    assert!(engine.is_stopped());
+    assert!(writer.wait_until_saved(Duration::from_secs(2)));
+    let store = DailyStatsStore::new(&path);
+    assert_eq!(store.data().days.values().map(|day| day.matches).sum::<i32>(), 2);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn release_replay_settlement_is_recorded_once() {
+    let mut engine = test_engine();
+    let obs = empty_obs();
+    engine.observe_match_session(PageKind::InMatch, &obs);
+    let id = engine
+        .current_match_id()
+        .expect("开赛应生成 match_id")
+        .to_string();
+    assert!(id.starts_with('M'));
+    // 关键场证据：本场见过关键比赛文案。
+    engine.observe_match_session(PageKind::KeyMatchDialog, &obs);
+    engine.force_match_started_secs_ago(300);
+    engine.observe_match_session(PageKind::FullTime, &obs);
+    assert_eq!(engine.current_match_id(), None, "关场应清掉当前 id");
+    let done = engine
+        .take_finished_match()
+        .expect("可信关场应排出 FinishedMatch");
+    assert_eq!(done.match_id, id);
+    assert!(done.key_match, "见过关键比赛证据应记关键场");
+    assert!(
+        done.duration_secs >= 300,
+        "时长应按开赛时刻算：{}",
+        done.duration_secs
+    );
+    for _ in 0..3 {
+        engine.observe_match_session(PageKind::FullTime, &obs);
+        assert_eq!(engine.take_finished_match(), None, "重复终场画面不重复归档");
+    }
+    // 下一场 seq 递增，id 不同（先复位清掉 90s 重开冷却与须见菜单门，
+    // 否则同一拍内重开会被门挡住——门本身是既有行为）。
+    engine.reset_match_session();
+    engine.observe_match_session(PageKind::InMatch, &obs);
+    let id2 = engine.current_match_id().expect("第二场应有新 id");
+    assert_ne!(id2, id, "两场 id 不应相同");
+    assert!(id2.ends_with("-002"), "第二场 seq 应为 002：{id2}");
+}
+
+/// G-match_id：超时关场（5 分钟无比赛特征）不清场次也不产生记录，但 id 清掉。
+#[test]
+fn match_id_timeout_closes_without_record() {
+    let mut engine = test_engine();
+    let obs = empty_obs();
+    engine.observe_match_session(PageKind::InMatch, &obs);
+    assert!(engine.current_match_id().is_some());
+    engine.force_match_started_secs_ago(600);
+    // 5 分钟无比赛特征：任意非比赛页即超时收尾。
+    engine.observe_match_session(PageKind::Unknown, &obs);
+    assert_eq!(engine.current_match_id(), None);
+    assert_eq!(engine.take_finished_match(), None, "超时关场不应产生记录");
+    assert_eq!(engine.matches_done(), 0, "超时关场不计场次");
+}
+
+/// 分段行格式：复验 3 的三条采样应原样落进同一行。
+#[test]
+fn perf_trace_lines_format() {
+    let total = BotEngine::perf_trace_total_line(1751, 0);
+    assert_eq!(total, "[PerfTrace] run_step 总耗时 1751ms（连续异常 0 次）");
+    let seg = BotEngine::perf_trace_segments_line(3, 229, 1, 1516, &BotAction::Wait(1500));
+    assert_eq!(
+        seg,
+        "[PerfTrace] 捕获 3ms / 感知 229ms / 决策 1ms / 执行 1516ms / 动作 Wait(1500)"
+    );
+}
+
+// ---- P1-4：LeaguePage 菜单认领走场景 `is_at_menu` ----
+
+/// P1-4 测试桩：认领“含前往比赛的帧”为菜单（组别主页形态），其余帧不认领。
+struct ClaimMenuScenario;
+
+impl Scenario for ClaimMenuScenario {
+    fn id(&self) -> &'static str {
+        "stub-menu"
+    }
+
+    fn reset(&mut self) {}
+
+    fn step(&mut self, _obs: &Observation, _cfg: &AppConfig) -> BotAction {
+        BotAction::Nothing
+    }
+
+    fn is_at_menu(&self, obs: &Observation) -> bool {
+        obs.contains_joined("前往比赛")
+    }
+}
+
+/// P1-4 测试桩：不重写 `is_at_menu`（默认 false，永不认领）。
+struct PlainScenario;
+
+impl Scenario for PlainScenario {
+    fn id(&self) -> &'static str {
+        "stub-plain"
+    }
+
+    fn reset(&mut self) {}
+
+    fn step(&mut self, _obs: &Observation, _cfg: &AppConfig) -> BotAction {
+        BotAction::Nothing
+    }
+}
+
+/// 含给定词块的观测（P1-4：LeaguePage + 前往比赛 = 组别主页形态）。
+fn words_obs(texts: &[&str]) -> Observation {
+    let words = texts
+        .iter()
+        .enumerate()
+        .map(|(i, t)| Word {
+            text: (*t).to_string(),
+            x: 0.1 + i as f32 * 0.1,
+            y: 0.1,
+            w: 0.1,
+            h: 0.05,
+            score: 0.9,
+        })
+        .collect();
+    Observation {
+        words,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn active_match_fast_confirm_handles_clear_and_unknown_transitions() {
+    let mut engine = test_engine();
+    let mut skip = words_obs(&["跳过"]);
+    skip.words[0].y = 0.85;
+    assert!(engine.fast_match_transition_confirm(PageKind::Unknown, &skip, true).is_none());
+
+    engine.force_match_started_secs_ago(60);
+    engine.match_brain.observe_page(PageKind::InMatch, &empty_obs());
+    let expected = Some(BotAction::Confirm.with_wait(CUTSCENE_CONFIRM_WAIT_MS));
+    assert_eq!(engine.fast_match_transition_confirm(PageKind::Unknown, &skip, true), expected);
+    assert_eq!(engine.confirm_pacing, ConfirmPacing::Cutscene);
+
+    let mut unknown = words_obs(&["下半场"]);
+    unknown.probes.pitch_like = true;
+    assert_eq!(engine.fast_match_transition_confirm(PageKind::Unknown, &unknown, true), expected);
+    assert!(engine.fast_match_transition_confirm(PageKind::Unknown, &unknown, false).is_none());
+    unknown.probes.dialog_panel_on_black = true;
+    assert!(engine.fast_match_transition_confirm(PageKind::Unknown, &unknown, true).is_none());
+
+    let no_old_frame = Observation { evidence_stale: true, ..skip.clone() };
+    assert!(engine.fast_match_transition_confirm(PageKind::Unknown, &no_old_frame, true).is_none());
+    for page in [PageKind::KeyMatchDialog, PageKind::DifficultyPage, PageKind::FullTime, PageKind::MatchPause] {
+        assert!(engine.fast_match_transition_confirm(page, &skip, true).is_none());
+    }
+    let risky = words_obs(&["退出", "跳过"]);
+    assert!(engine.fast_match_transition_confirm(PageKind::HasConfirm, &risky, true).is_none());
+    let mut incomplete = skip.clone();
+    incomplete.probes.unlabelled_popup_button = true;
+    assert!(engine.fast_match_transition_confirm(PageKind::HasConfirm, &incomplete, true).is_none());
+    let mut dual = skip.clone();
+    dual.detects = [0.4, 0.6].into_iter().map(|x| Detect {
+        c: 2, s: 0.9, x, y: 0.70, w: 0.05, h: 0.05,
+    }).collect();
+    assert!(engine.fast_match_transition_confirm(PageKind::HasConfirm, &dual, true).is_none());
+    engine.match_brain.observe_page(PageKind::FullTime, &words_obs(&["全场结束"]));
+    assert!(engine.fast_match_transition_confirm(PageKind::HasConfirm, &skip, true).is_none());
+}
+
+#[test]
+fn cutscene_wait_preserves_input_and_original_fallback() {
+    #[derive(Default)]
+    struct Source(Option<Instant>);
+    impl Capturer for Source {
+        fn next_frame(&mut self, _: u32) -> io::Result<Option<Frame>> { Ok(None) }
+        fn backend_name(&self) -> &'static str { "cutscene fixture" }
+        fn recycle(&mut self, _: Vec<u8>) {}
+        fn discard_frames_before(&mut self, at: Instant) { self.0 = Some(at); }
+    }
+    #[derive(Default)]
+    struct Pad(Vec<PadState>);
+    impl PadSink for Pad {
+        fn publish(&mut self, s: &PadState) { self.0.push(*s); }
+        fn heartbeat(&mut self, _: u64) {}
+        fn panic_release(&mut self) {}
+    }
+
+    let mut cfg = AppConfig::default();
+    cfg.timing.human_pacing_enabled = false;
+    cfg.timing.tap_hold_ms = 30;
+    cfg.timing.tap_gap_ms = 40;
+    let mut engine = BotEngine::new(cfg);
+    let mut pad = Pad::default();
+    let mut source = Source::default();
+    let mut old = words_obs(&["比赛回放", "跳过"]);
+    old.words[1].y = 0.85;
+    engine.force_match_started_secs_ago(60);
+    engine.match_brain.observe_page(PageKind::InMatch, &old);
+    let action = BotAction::Confirm.with_wait(CUTSCENE_CONFIRM_WAIT_MS);
+    assert!(engine.can_watch_cutscene_confirm(PageKind::HasConfirm, &old, &action));
+    assert!(!engine.can_watch_cutscene_confirm(PageKind::MatchPause, &old, &action));
+    assert!(!engine.can_watch_cutscene_confirm(PageKind::HasConfirm, &words_obs(&["付款确认"]), &action));
+
+    assert_eq!(engine.fast_match_transition_confirm(PageKind::HasConfirm, &old, true), Some(action.clone()));
+    let start = Instant::now();
+    let evidence = FrameEvidence::from_observation(&old, true, false, false);
+    let (sent, _) = engine.execute_on_observation(action, &old, evidence, 0, &mut source, &mut pad);
+    assert_eq!(sent, BotAction::Confirm);
+    assert_eq!(pad.0, [PadState::neutral().with_button(buttons::A), PadState::neutral()]);
+    assert!(start.elapsed() >= Duration::from_millis(30), "hold unchanged");
+    let released = source.0.unwrap();
+    assert_eq!(engine.next_input_at, Some(released + Duration::from_millis(40)));
+    let deadline = engine.confirm_watch.unwrap().expires;
+    assert_eq!(deadline, released + Duration::from_millis(640));
+    let t = deadline - Duration::from_millis(300);
+    let no_update = empty_obs();
+    assert_eq!(engine.cutscene_observation_wait(&FramePage::new(&old), true, t), Some(BotAction::Wait(100)));
+    assert_eq!(engine.cutscene_observation_wait(&FramePage::new(&no_update), true, t), Some(BotAction::Wait(100)));
+    let stale = Observation { evidence_stale: true, ..words_obs(&["全场结束"]) };
+    assert_eq!(engine.cutscene_observation_wait(&FramePage::new(&stale), true, t), Some(BotAction::Wait(100)));
+    let black = Observation { mostly_black: true, ..Default::default() };
+    assert_eq!(engine.cutscene_observation_wait(&FramePage::new(&black), true, t), Some(BotAction::Wait(100)));
+    let poll = engine.tick(&old);
+    assert!(matches!(poll, BotAction::Wait(_)));
+    engine.execute(poll, &mut pad);
+    assert_eq!(pad.0.iter().filter(|p| **p != PadState::neutral()).count(), 1);
+    assert!(engine.cutscene_observation_wait(&FramePage::new(&old), true, deadline).is_none());
+    assert!(engine.confirm_watch.is_none());
+}
+
+#[test]
+fn cutscene_wait_releases_only_on_fresh_real_destination() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    for tier in [v2_core::config::OcrModelTier::Tiny, v2_core::config::OcrModelTier::Small] {
+        let mut vision = Vision::from_models_dir(
+            &repo.join("src/EfootballBot/models"),
+            v2_vision::Ep::Cpu,
+            v2_vision::VisionOptions { tier, ..Default::default() },
+        ).expect("shipping models");
+        let now = Instant::now();
+        let live = test_engine().observe(&match_wake_fixture("inmatch_user_1.png"), &mut vision).unwrap();
+        let replay = test_engine().observe(&match_wake_fixture("inmatch_popup_tr.png"), &mut vision).unwrap();
+        let mut engine = test_engine();
+        engine.match_brain.observe_page(PageKind::InMatch, &live);
+        engine.confirm_watch = ConfirmPacing::Cutscene.begin(now, now);
+        let t = now + Duration::from_millis(150);
+        assert_eq!(engine.cutscene_observation_wait(&FramePage::new(&replay), true, t), Some(BotAction::Wait(100)), "{tier:?} replay");
+        assert_eq!(engine.cutscene_observation_wait(&FramePage::new(&live), false, t), Some(BotAction::Wait(100)), "{tier:?} cached live");
+        assert!(engine.cutscene_observation_wait(&FramePage::new(&live), true, t).is_none(), "{tier:?} fresh live");
+        assert!(engine.confirm_watch.is_none());
+    }
+}
+
+#[test]
+fn page_capture_settle_does_not_delay_navigation_focus_or_live_skips() {
+    assert_eq!(PAGE_CAPTURE_SETTLE, Duration::from_secs(1));
+    for action in [BotAction::DpadRight, BotAction::DpadUp] {
+        assert!(!wait_for_page_capture(PageKind::MatchHub, &action, false));
+    }
+    assert!(wait_for_page_capture(PageKind::MatchHub, &BotAction::Confirm, false));
+    assert!(wait_for_page_capture(PageKind::Unknown, &BotAction::Confirm, true));
+    assert!(!wait_for_page_capture(PageKind::InMatch, &BotAction::Confirm, false));
+    assert!(!wait_for_page_capture(PageKind::HasConfirm, &BotAction::Confirm, false));
+    assert!(!wait_for_page_capture(PageKind::InMatch, &BotAction::Back, false));
+}
+
+#[test]
+fn confirmation_pacing_keeps_ordinary_fixed_and_replay_deadlines_distinct() {
+    let press = Instant::now();
+    let input_ready = press + Duration::from_millis(350);
+    for wait in [ORDINARY_CONFIRM_WAIT_MS, crate::popup_brain::ORDINARY_CONFIRM_RETRY_WAIT_MS] {
+        assert!(!ConfirmPacing::Ordinary.deferred(&BotAction::Confirm.with_wait(wait)));
+    }
+    assert!(ConfirmPacing::Ordinary.begin(press, input_ready).is_none());
+    let replay = ConfirmPacing::VerifiedReplay.begin(press, input_ready).unwrap();
+    assert_eq!(replay.expires, press + Duration::from_millis(2000));
+    let cutscene = ConfirmPacing::Cutscene.begin(press, input_ready).unwrap();
+    assert_eq!(cutscene.expires, input_ready + Duration::from_millis(600));
+    for policy in [ConfirmPacing::VerifiedReplay, ConfirmPacing::Cutscene] {
+        assert!(!policy.deferred(&BotAction::Back.with_wait(policy.recheck_ms())));
+    }
+}
+
+#[test]
+fn post_release_gap_checks_new_pixels_but_never_sends_a_second_key_early() {
+    let mut engine = test_engine();
+    let start = Instant::now();
+    let ready = start + Duration::from_secs(1);
+    let settlement = words_obs(&["全场结束", "比赛数据"]);
+    engine.next_input_at = Some(ready);
+    engine.confirm_watch = ConfirmPacing::Cutscene.begin(start, ready);
+    engine.last_ocr_frame = Some(42);
+    let frame = FramePage::new(&settlement);
+    assert_eq!(engine.gap_observation_wait(&frame, true, start), Some(BotAction::Wait(100)));
+    assert_eq!(engine.confirmed_after_release, Some(42));
+    let mut pad = RecordingPad::new();
+    engine.execute(BotAction::Confirm, &mut pad);
+    assert_eq!(engine.progress.actions, 0, "dispatch did not press during the gap");
+
+    // The capture after the gap may reuse the proof only with identical
+    // pixels and current probes, not a changed or unreadable image.
+    assert!(engine.gap_observation_wait(&frame, false, ready).is_none());
+    engine.last_ocr_frame = Some(43);
+    assert_eq!(engine.cutscene_observation_wait(&frame, false, ready), Some(BotAction::Wait(100)));
+    assert_eq!(engine.confirmed_after_release, None);
+    assert!(engine.cutscene_observation_wait(&frame, true, ready).is_none());
+
+    engine.next_input_at = Some(ready);
+    engine.reset_session();
+    assert_eq!(engine.next_input_at, Some(ready), "switch/reset cannot shorten physical gap");
+}
+
+#[test]
+fn post_release_verified_popup_reuses_identical_proof_after_the_gap() {
+    let mut engine = test_engine();
+    let now = Instant::now();
+    let ready = now + Duration::from_millis(220);
+    let settlement = words_obs(&["全场结束", "比赛数据"]);
+    engine.confirm_watch = ConfirmPacing::VerifiedReplay.begin(now, ready);
+    engine.next_input_at = Some(ready);
+    engine.last_ocr_frame = Some(100);
+    let frame = FramePage::new(&settlement);
+    assert!(engine.gap_observation_wait(&frame, true, now).is_some());
+    assert_eq!(engine.confirmed_after_release, Some(100));
+    assert!(engine.gap_observation_wait(&frame, false, ready).is_none());
+    assert!(engine.wait_after_popup_confirm(PageKind::FullTime, &settlement, false).is_none());
+    assert!(engine.confirm_watch.is_none());
+}
+
+#[test]
+fn same_frame_page_rechecks_context_and_uses_new_evidence() {
+    let o = words_obs(&["继续"]);
+    let frame = FramePage::new(&o);
+    let mut brain = MatchBrain::new();
+    assert_eq!(frame.get(&brain), PageKind::Unknown);
+    brain.observe_page(PageKind::BootSplash, &o);
+    assert_eq!(frame.get(&brain), PageKind::HasConfirm);
+
+    let mut next = o.clone();
+    next.replace_words(words_obs(&["付款确认"]).words);
+    assert_eq!(FramePage::new(&next).get(&brain), PageKind::PaymentConfirmDialog);
+
+    let mut pitch = empty_obs();
+    pitch.probes.top_right_has_content = true;
+    let memo = FramePage::new(&pitch);
+    assert_eq!(memo.get(&brain), PageKind::Unknown);
+    brain.observe_page(PageKind::InMatch, &pitch);
+    assert_eq!(memo.get(&brain), PageKind::InMatch);
+
+    let scored = Observation {
+        detects: vec![Detect { c: 4, s: 0.6, x: 0.2, y: 0.2, w: 0.1, h: 0.1 }],
+        ..Default::default()
+    };
+    brain.set_min_score(0.5);
+    let memo = FramePage::new(&scored);
+    assert_eq!(memo.get(&brain), PageKind::MainMenu);
+    brain.set_min_score(0.9);
+    assert_eq!(memo.get(&brain), PageKind::Unknown);
+}
+
+#[test]
+fn release_replay_real_frames_match_uncached_decisions() {
+    use crate::scenarios::{MyLeagueScenario, WeeklyScenario, AiLadderScenario};
+    use v2_core::config::OcrModelTier;
+
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    // Keep frames in flow order with both real focus changes and mode switches.
+    let fixtures = [
+        ("intlboot/boot_splash.png", 0),
+        ("intlboot/inbox_popup.png", 0),
+        ("matchhub_user_1.png", 0),
+        ("matchhub_user_2.png", 0),
+        ("user_focus_go.png", 0),
+        ("keymatch_p3.png", 0),
+        ("difficulty_3.png", 0),
+        ("difficulty_2.png", 0),
+        ("match_start_page.png", 0),
+        ("inmatch_user_1.png", 0),
+        ("inmatch_popup_tr.png", 0),
+        ("fulltime_user_1.png", 0),
+        ("postmatch_popup_2.png", 0),
+        ("weekly/weekly_hub.png", 1),
+        ("weekly/weekly_event_home_popup.png", 1),
+        ("weekly/wk_difficulty_focus.png", 1),
+        ("cnmatch/cn_ladder_mode_select_20261120.png", 2),
+        ("rank_progress_20261107.png", 2),
+        ("cnmatch/cn_reconnect_popup_20261120.png", 2),
+    ];
+    let mut prepared = Vec::new();
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let mut vision = Vision::from_models_dir(
+            &repo.join("src/EfootballBot/models"), v2_vision::Ep::Cpu,
+            v2_vision::VisionOptions { tier, ..Default::default() },
+        ).expect("load shipped OCR and YOLO");
+        for (file, mode) in fixtures {
+            let frame = match_wake_fixture(file);
+            let mut observer = test_engine();
+            let observation = observer.observe(&frame, &mut vision).expect(file);
+            assert!(!observation.evidence_stale, "{tier:?} {file}");
+            prepared.push((file, mode, tier, observation));
+        }
+    }
+
+    fn replay(
+        prepared: &[(&str, usize, OcrModelTier, Observation)], bypass: bool,
+    ) -> (Vec<String>, Duration) {
+        let mut engines = [test_engine(), test_engine(), test_engine()];
+        engines[0].register(Box::new(MyLeagueScenario::new()));
+        engines[1].register(Box::new(WeeklyScenario::new()));
+        engines[2].register(Box::new(AiLadderScenario::new()));
+        let mut trace = Vec::new();
+        let mut time = Duration::ZERO;
+        for (i, (file, mode, tier, obs)) in prepared.iter().enumerate() {
+            if i > 0 && tier != &prepared[i - 1].2 {
+                for engine in &mut engines { engine.reset_session(); }
+            }
+            let engine = &mut engines[*mode];
+            let mut page = FramePage::new(obs);
+            page.bypass = bypass;
+            let start = Instant::now();
+            let action = engine.tick_frame(&page, true, &mut |_| None);
+            time += start.elapsed();
+            trace.push(format!("{tier:?} {file} {action:?} {:?} {:?} {:?} {:?} {} {} {}",
+                engine.last_page, page.get(&engine.match_brain), obs.focused_hub_slot,
+                obs.probes.league_difficulty, engine.division_number(), engine.rating(),
+                engine.matches_done()));
+        }
+        (trace, time)
+    }
+    let (old, _) = replay(&prepared, true);
+    let (new, _) = replay(&prepared, false);
+    assert_eq!(new, old);
+
+    if std::env::var_os("V2_SAME_FRAME_BENCH").is_some() {
+        let mut baseline = Vec::new();
+        let mut cached = Vec::new();
+        for i in 0..101 {
+            // Alternate which path runs first to reduce thermal/order effects.
+            let (a, b) = if i % 2 == 0 {
+                (replay(&prepared, true), replay(&prepared, false))
+            } else {
+                let b = replay(&prepared, false);
+                (replay(&prepared, true), b)
+            };
+            assert_eq!(a.0, b.0);
+            if i > 0 {
+                baseline.push(a.1.as_secs_f64() * 1e6 / prepared.len() as f64);
+                cached.push(b.1.as_secs_f64() * 1e6 / prepared.len() as f64);
+            }
+        }
+        baseline.sort_unstable_by(f64::total_cmp);
+        cached.sort_unstable_by(f64::total_cmp);
+        eprintln!("decision only ({} real observations): baseline median {:.2} µs P95 {:.2} µs; same-frame median {:.2} µs P95 {:.2} µs",
+            prepared.len(), baseline[49], baseline[94], cached[49], cached[94]);
+    }
+}
+
+#[test]
+fn borderline_hub_waits_once_for_a_fresh_observation() {
+    let mut engine = test_engine();
+    let hub = Observation {
+        hub_focus_needs_retry: true,
+        ..words_obs(&["比赛", "活动", "我的联赛"])
+    };
+    assert_eq!(engine.tick(&hub), BotAction::Wait(150));
+    let stale = Observation { evidence_stale: true, ..hub.clone() };
+    assert_eq!(engine.tick(&stale), BotAction::Wait(100));
+    assert_ne!(engine.tick(&hub), BotAction::Wait(150));
+    let certain = Observation { hub_focus_needs_retry: false, ..hub.clone() };
+    assert_ne!(engine.tick(&certain), BotAction::Wait(150));
+    assert_eq!(engine.tick(&hub), BotAction::Wait(150));
+}
+
+#[test]
+fn league_fragment_reread_runs_only_after_fresh_observation_reaches_scenario() {
+    let mut engine = test_engine();
+    for scenario in crate::scenarios::all_scenarios() {
+        engine.register(scenario);
+    }
+    assert!(engine.set_active("intl"));
+    let unknown = words_obs(&["a", "b"]);
+    let stale = Observation { evidence_stale: true, ..unknown.clone() };
+    let calls = std::cell::Cell::new(0);
+    let mut reread = |base: &Observation| {
+        assert!(!base.evidence_stale);
+        calls.set(calls.get() + 1);
+        Some(words_obs(&["前往比赛", "比赛记录"]))
+    };
+    engine.tick_with_fragment_reread(&unknown, true, &mut reread);
+    assert_eq!(calls.get(), 0);
+    assert_eq!(engine.tick_with_fragment_reread(&stale, false, &mut reread), BotAction::Wait(100));
+    assert_eq!(calls.get(), 0);
+    assert_ne!(engine.tick_with_fragment_reread(&unknown, true, &mut reread), BotAction::Wait(600));
+    assert_eq!(calls.get(), 1);
+}
+
+fn generic_popup_observation(ambiguous: bool) -> Observation {
+    let mut obs = Observation {
+        words: vec![Word {
+            text: "OK".into(), x: 0.47, y: 0.54, w: 0.06, h: 0.035, score: 0.99,
+        }],
+        ..Default::default()
+    };
+    obs.probes.has_pixels = true;
+    obs.probes.unlabelled_popup_button = ambiguous;
+    obs.popup_buttons = PopupBrain::find_buttons(&obs);
+    obs.popup_buttons[0].luma = 235;
+    obs.popup_buttons[0].accent = 0.8;
+    obs
+}
+
+#[test]
+fn unread_extra_button_only_blocks_current_frame_without_stopping() {
+    let mut engine = test_engine();
+    let ambiguous = generic_popup_observation(true);
+    for _ in 0..8 {
+        assert_eq!(engine.tick(&ambiguous), BotAction::Wait(MULTI_BUTTON_WAIT_MS));
+    }
+    assert!(!engine.is_stopped());
+    assert!(!engine.take_failure_dump_request());
+    let stale = Observation { evidence_stale: true, ..generic_popup_observation(false) };
+    assert!(!engine.tick(&stale).is_confirm());
+    assert_eq!(engine.tick(&generic_popup_observation(false)), BotAction::Confirm.with_wait(2000));
+}
+
+#[test]
+fn regular_two_button_popup_confirms_only_after_focus_moves() {
+    let mut engine = test_engine();
+    let mut both = generic_popup_observation(false);
+    both.words.push(Word {
+        text: "取消".into(), x: 0.47, y: 0.65, w: 0.06, h: 0.035, score: 0.99,
+    });
+    both.popup_buttons = PopupBrain::find_buttons(&both);
+    for button in &mut both.popup_buttons {
+        button.luma = if button.is_confirm { 70 } else { 235 };
+    }
+    assert_eq!(engine.tick(&both), BotAction::DpadUp.with_wait(250));
+    for button in &mut both.popup_buttons {
+        button.luma = if button.is_confirm { 235 } else { 70 };
+    }
+    assert_eq!(engine.tick(&both), BotAction::Confirm.with_wait(2000));
+}
+
+#[test]
+fn fragment_reread_reclassifies_from_new_text_not_cloned_caches() {
+    let base = words_obs(&["旧界面", "UNKNOWN AI"]);
+    assert!(base.contains_joined("旧界面"));
+    assert!(base.contains_joined("unknown ai"));
+    let frame = Frame {
+        w: 160,
+        h: 90,
+        stride: 160 * 4,
+        bgra: vec![64; 160 * 90 * 4],
+        dbg: String::new(),
+    };
+    let words = words_obs(&["前往比赛", "比赛记录", "VS AI"]).words;
+
+    let updated = BotEngine::enrich_fragment_ocr(&base, &frame, words);
+
+    assert!(updated.contains_joined("前往比赛"));
+    assert!(updated.contains_joined("vs ai"));
+    assert!(!updated.contains_joined("旧界面"));
+    assert!(!updated.contains_joined("unknown ai"));
+    assert!(base.contains_joined("unknown ai"));
+}
+
+#[test]
+fn release_replay_dialog_never_confirms_old_focus_or_repeats_while_waiting() {
+    use crate::popup_brain::PopupButton;
+
+    #[derive(Default)]
+    struct Source(Vec<Instant>);
+    impl Capturer for Source {
+        fn next_frame(&mut self, _: u32) -> io::Result<Option<Frame>> { Ok(None) }
+        fn backend_name(&self) -> &'static str { "replay fixture" }
+        fn recycle(&mut self, _: Vec<u8>) {}
+        fn discard_frames_before(&mut self, at: Instant) { self.0.push(at); }
+    }
+
+    #[derive(Default)]
+    struct Pad(Vec<(PadState, Instant)>);
+    impl PadSink for Pad {
+        fn publish(&mut self, state: &PadState) { self.0.push((*state, Instant::now())); }
+        fn heartbeat(&mut self, _: u64) {}
+        fn panic_release(&mut self) {}
+    }
+
+    let mut cfg = AppConfig::default();
+    cfg.dry_run = false;
+    cfg.timing.human_pacing_enabled = false;
+    cfg.timing.tap_hold_ms = 30;
+    cfg.timing.tap_gap_ms = 40;
+    let mut engine = BotEngine::new(cfg);
+    let mut obs = words_obs(&["精彩回放"]);
+    engine.match_brain.observe_page(PageKind::InMatch, &obs);
+    obs.detects = [0.4, 0.6]
+        .into_iter()
+        .map(|x| Detect {
+            c: 2,
+            s: 0.9,
+            x,
+            y: 0.70,
+            w: 0.05,
+            h: 0.05,
+        })
+        .collect();
+    for _ in 0..MATCH_POPUP_FAST_RECHECKS {
+        assert_eq!(engine.tick(&obs), BotAction::Wait(VERIFIED_POPUP_RECHECK_MS));
+    }
+    assert_eq!(engine.tick(&obs), BotAction::Wait(MULTI_BUTTON_WAIT_MS));
+
+    obs.popup_buttons = [(false, 0.4, 240), (true, 0.6, 80)]
+        .into_iter()
+        .map(|(is_confirm, center_x, luma)| PopupButton {
+            label: if is_confirm { "确认" } else { "取消" }.to_owned(),
+            is_confirm,
+            center_x,
+            center_y: 0.73,
+            w: 0.05,
+            h: 0.04,
+            luma,
+            accent: 0.0,
+        })
+        .collect();
+    assert_eq!(engine.tick(&obs), BotAction::DpadRight.with_wait(250));
+    // 移动没生效，不发送已排队的 A。
+    assert_eq!(engine.tick(&obs), BotAction::DpadRight.with_wait(250));
+    obs.popup_buttons[0].luma = 80;
+    obs.popup_buttons[1].luma = 240;
+    let action = engine.tick(&obs);
+    assert_eq!(action, BotAction::Confirm.with_wait(VERIFIED_POPUP_RECHECK_MS));
+    assert_eq!(engine.confirm_pacing, ConfirmPacing::VerifiedReplay);
+    let mut source = Source::default();
+    let mut pad = Pad::default();
+    let evidence = FrameEvidence::from_observation(&obs, true, false, false);
+    let (sent, _) = engine.execute_on_observation(action, &obs, evidence, 0, &mut source, &mut pad);
+    assert_eq!(sent, BotAction::Confirm);
+    assert_eq!(pad.0.len(), 2, "one press and one release");
+    assert_eq!(pad.0[0].0, PadState::neutral().with_button(buttons::A));
+    assert_eq!(pad.0[1].0, PadState::neutral());
+    let cutoff = *source.0.iter().max().expect("old captures must be discarded");
+    assert!(cutoff >= pad.0[1].1, "discard through A release, not only key down");
+    let ready = engine.next_input_at.expect("minimum input gap");
+    assert_eq!(ready, cutoff + Duration::from_millis(40));
+    let watch = engine.confirm_watch.expect("executor must arm the replay watch");
+    assert_eq!(watch.policy, ConfirmPacing::VerifiedReplay);
+    assert_eq!(engine.confirm_pacing, ConfirmPacing::Ordinary);
+
+    // Script observation timestamps rather than sleeping through the watch.
+    // Keep the waiting assertion away from expiry, even on a slow CI runner.
+    let t = watch.expires - Duration::from_millis(500);
+    let settlement = words_obs(&["全场结束", "比赛结果", "控球率", "射门"]);
+    for (page, frame, fresh) in [
+        (PageKind::HasConfirm, &obs, true),
+        (PageKind::Unknown, &empty_obs(), true),
+        (PageKind::FullTime, &settlement, false),
+    ] {
+        let wait = engine.confirm_observation_wait(ConfirmPacing::VerifiedReplay, page, frame, fresh, t);
+        assert_eq!(wait, Some(BotAction::Wait(VERIFIED_POPUP_RECHECK_MS)));
+    }
+    assert!(engine.confirm_observation_wait(ConfirmPacing::VerifiedReplay, PageKind::FullTime, &settlement, true, t).is_none());
+    assert!(engine.confirm_watch.is_none());
+}
+
+#[test]
+fn popup_post_press_watch_discards_old_captures_only_after_real_input() {
+    #[derive(Default)]
+    struct Source(Option<Instant>);
+    impl Capturer for Source {
+        fn next_frame(&mut self, _: u32) -> io::Result<Option<Frame>> { Ok(None) }
+        fn backend_name(&self) -> &'static str { "fixture" }
+        fn recycle(&mut self, _: Vec<u8>) {}
+        fn discard_frames_before(&mut self, at: Instant) { self.0 = Some(at); }
+    }
+    let mut engine = test_engine();
+    let mut source = Source::default();
+    let mut pad = RecordingPad::new();
+    let obs = empty_obs();
+    let evidence = FrameEvidence::from_observation(&obs, true, false, false);
+    let confirm = engine.watch_verified_popup_confirm(BotAction::Confirm.with_wait(2000));
+    engine.execute_on_observation(confirm, &obs, evidence, 0, &mut source, &mut pad);
+    assert!(source.0.is_some());
+    assert!(source.0.unwrap() >= (engine.confirm_watch.unwrap().expires - Duration::from_millis(ORDINARY_CONFIRM_WAIT_MS)));
+    assert!(engine.wait_after_popup_confirm(PageKind::Unknown, &obs, true).is_some());
+    engine.confirm_watch.as_mut().unwrap().expires = Instant::now();
+    assert!(engine.wait_after_popup_confirm(PageKind::Unknown, &obs, true).is_none());
+}
+
+/// P1-4：场景认领的 LeaguePage 主页帧清掉「须见菜单」门；不含主页词的
+/// LeaguePage 帧（钩子不认领）不清门。
+#[test]
+fn league_page_clears_menu_gate_only_when_scenario_claims_menu() {
+    let mut engine = test_engine();
+    engine.register(Box::new(ClaimMenuScenario));
+    engine.observe_match_session(PageKind::InMatch, &empty_obs());
+    assert_eq!(engine.matches_started(), 1, "开赛应计一次");
+    engine.observe_match_session(PageKind::FullTime, &empty_obs());
+    assert_eq!(engine.matches_done(), 1);
+    assert!(engine.match_need_menu, "关场后应立起须见菜单门");
+    // 无主页词的 LeaguePage：钩子不认领，门不清。
+    engine.observe_match_session(PageKind::LeaguePage, &empty_obs());
+    assert!(engine.match_need_menu, "无认领的 LeaguePage 不应清门");
+    // 组别主页帧（LeaguePage + 前往比赛）：场景认领，门清掉。
+    engine.observe_match_session(PageKind::LeaguePage, &words_obs(&["前往比赛"]));
+    assert!(!engine.match_need_menu, "场景认领的菜单帧应清掉须见菜单门");
+}
+
+/// P1-4：场景不重写 `is_at_menu`（默认 false）时，LeaguePage 帧
+/// （哪怕印着前往比赛）不清门、不关场，下一场也被门挡住；
+/// MatchHub 仍是无歧义菜单页，不走钩子也能清门。
+#[test]
+fn league_page_without_menu_claim_keeps_menu_gate() {
+    let mut engine = test_engine();
+    engine.register(Box::new(PlainScenario));
+    engine.observe_match_session(PageKind::InMatch, &empty_obs());
+    engine.observe_match_session(PageKind::FullTime, &empty_obs());
+    assert!(engine.match_need_menu);
+    engine.observe_match_session(PageKind::LeaguePage, &words_obs(&["前往比赛"]));
+    assert!(engine.match_need_menu, "无场景认领时 LeaguePage 不应清门");
+    // 90s 重开冷却已过、门仍在：InMatch 不开新场。
+    engine.match_last_end_at = Some(Instant::now() - Duration::from_secs(120));
+    engine.match_need_menu_since = Some(Instant::now());
+    engine.observe_match_session(PageKind::InMatch, &empty_obs());
+    assert_eq!(engine.matches_started(), 1, "门未清时不应开新场");
+    assert!(!engine.match_active());
+    // MatchHub 不走钩子，直接清门。
+    engine.observe_match_session(PageKind::MatchHub, &empty_obs());
+    assert!(!engine.match_need_menu, "MatchHub 应直接清门");
+}
+
+// ---- P1-9 / P1-14：observe 的 OCR 复用上限与 YOLO 节流 ----
+
+/// 只装 YOLO 的 Vision（OCR 引擎为 None，`recognize` 恒失败；用仓库
+/// 真实 yolo26n.onnx，需 ORT dylib——与 popup_engine 测试同款前置）。
+/// 每个调用方用独立临时目录，避免并行测试同时复制模型文件互相干扰。
+fn yolo_only_vision() -> Vision {
+    static DIR_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = DIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let dylib = match std::env::var_os("ORT_DYLIB_PATH").filter(|v| !v.is_empty()) {
+        Some(v) => std::path::PathBuf::from(v),
+        None => {
+            #[cfg(windows)]
+            {
+                repo.join("v2/vendor/onnxruntime.dll")
+            }
+            #[cfg(not(windows))]
+            {
+                let home = std::env::var_os("HOME")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_default();
+                home.join(".cache/ort-1.31.0-linux-x64/lib/libonnxruntime.so")
+            }
+        }
+    };
+    assert!(
+        dylib.exists(),
+        "找不到 ORT 动态库：请设置 ORT_DYLIB_PATH 或放到 {dylib:?}"
+    );
+    std::env::set_var("ORT_DYLIB_PATH", &dylib);
+    let dir = std::env::temp_dir().join(format!("v2-bot-yolo-only-models-{n}"));
+    let yolo_dir = dir.join("yolo");
+    std::fs::create_dir_all(&yolo_dir).expect("建临时模型目录");
+    let model = repo.join("src/EfootballBot/models/yolo/yolo26n.onnx");
+    assert!(model.exists(), "仓库 YOLO 模型缺失：{model:?}");
+    std::fs::copy(&model, yolo_dir.join("yolo26n.onnx")).expect("复制 YOLO 模型");
+    std::fs::copy(model.with_file_name("classes.txt"), yolo_dir.join("classes.txt"))
+        .expect("复制 YOLO 类别表");
+    Vision::from_models_dir(
+        &dir,
+        v2_vision::Ep::Cpu,
+        v2_vision::VisionOptions::default(),
+    )
+    .expect("YOLO-only Vision 应装配成功")
+}
+
+/// 64×64 中灰帧：`mostly_black=false`，探针/焦点格计算便宜。
+fn gray_frame() -> Frame {
+    Frame {
+        w: 64,
+        h: 64,
+        stride: 64 * 4,
+        bgra: vec![128u8; 64 * 64 * 4],
+        dbg: String::new(),
+    }
+}
+
+/// 一份“上次词块”（模拟首次 OCR 成功后的状态）。
+fn seeded_words() -> Vec<Word> {
+    vec![Word {
+        text: "前往比赛".to_string(),
+        x: 0.4,
+        y: 0.8,
+        w: 0.2,
+        h: 0.05,
+        score: 0.9,
+    }]
+}
+
+#[test]
+fn collection_guard_stops_on_payment_and_never_changes_regular_run() {
+    let mut engine = test_engine();
+    let obs = words_obs(&["付款确认"]);
+    assert!(!engine.collection_blocked(&FramePage::new(&obs)));
+    engine.enable_collection_guard(false);
+    assert!(engine.collection_blocked(&FramePage::new(&obs)));
+    assert!(!engine.collection_blocked(&FramePage::new(&words_obs(&["我的联赛"]))));
+}
+
+#[test]
+fn foreground_rating_confirm_reaches_pad_over_unfocused_match_hub() {
+    struct Fixture;
+    impl Capturer for Fixture {
+        fn next_frame(&mut self, _: u32) -> io::Result<Option<Frame>> { Ok(None) }
+        fn backend_name(&self) -> &'static str { "fixture" }
+        fn recycle(&mut self, _: Vec<u8>) {}
+    }
+    #[derive(Default)]
+    struct Pad(Vec<PadState>);
+    impl PadSink for Pad {
+        fn publish(&mut self, state: &PadState) { self.0.push(*state); }
+        fn heartbeat(&mut self, _: u64) {}
+        fn panic_release(&mut self) {}
+    }
+    let mut engine = test_engine();
+    engine.register(Box::new(crate::scenarios::MyLeagueScenario::new()));
+    let word = |text: &str, x, y| Word { text: text.into(), x, y, w: 0.15, h: 0.03, score: 0.99 };
+    let obs = Observation {
+        words: vec![word("我的联赛", 0.10, 0.18), word("实力评分保持不变", 0.42, 0.43)],
+        popup_buttons: vec![crate::popup_brain::PopupButton {
+            label: "ok".into(), is_confirm: true, center_x: 0.5, center_y: 0.69,
+            w: 0.05, h: 0.03, luma: 242, accent: 0.9,
+        }],
+        ..Observation::default()
+    };
+    let mut pad = Pad::default();
+    let evidence = FrameEvidence::from_observation(&obs, true, false, false);
+    assert!(!evidence.visual_focus);
+    let action = engine.tick(&obs);
+    assert_eq!(engine.last_page, PageKind::MatchHub);
+    assert_eq!(action, BotAction::Confirm.with_wait(2000));
+    let (sent, _) = engine.execute_on_observation(action, &obs, evidence, 0, &mut Fixture, &mut pad);
+    assert!(sent.is_confirm());
+    assert_eq!(pad.0.iter().filter(|state| **state != PadState::neutral()).count(), 1);
+    assert!(engine.page_transition.observation.is_none());
+    assert_eq!(engine.tick(&obs), BotAction::Wait(VERIFIED_POPUP_RECHECK_MS));
+    let destination = words_obs(&["前往比赛", "比赛记录", "赛程表"]);
+    let last_read = Instant::now();
+    engine.last_ocr_attempt_at = Some(last_read);
+    assert!(!engine.foreground_notice_ocr_due(false, last_read));
+    let due = last_read + Duration::from_millis(VERIFIED_POPUP_RECHECK_MS);
+    assert!(engine.foreground_notice_ocr_due(false, due));
+    assert!(!engine.foreground_notice_ocr_due(true, due));
+    engine.tick(&destination);
+    assert!(!engine.foreground_notice_ocr_due(false, due), "one fresh new page releases the previous notice");
+}
+
+#[test]
+fn observation_dispatch_rejects_stale_and_cancelled_navigation() {
+    #[derive(Default)]
+    struct CaptureBarrier(Option<Instant>);
+    impl Capturer for CaptureBarrier {
+        fn next_frame(&mut self, _: u32) -> io::Result<Option<Frame>> { Ok(None) }
+        fn backend_name(&self) -> &'static str { "fixture" }
+        fn recycle(&mut self, _: Vec<u8>) {}
+        fn discard_frames_before(&mut self, at: Instant) { self.0 = Some(at); }
+    }
+    let mut engine = test_engine();
+    engine.last_page = PageKind::MatchHub;
+    let stop = Arc::new(AtomicBool::new(false));
+    engine.set_stop_flag(Arc::clone(&stop));
+    let mut source = CaptureBarrier::default();
+    let mut pad = RecordingPad::new();
+    let stale = Observation { evidence_stale: true, ..Observation::default() };
+    let stale_evidence = FrameEvidence::from_observation(&stale, false, false, true);
+    let (action, _) = engine.execute_on_observation(BotAction::Confirm, &stale, stale_evidence, 0, &mut source, &mut pad);
+    assert_eq!(action, BotAction::Nothing);
+    assert!(source.0.is_none() && engine.page_transition.observation.is_none());
+
+    stop.store(true, Ordering::Release);
+    let fresh = Observation { focused_hub_slot: Some(0), ..Observation::default() };
+    let evidence = FrameEvidence::from_observation(&fresh, true, false, true);
+    let (action, _) = engine.execute_on_observation(BotAction::Confirm, &fresh, evidence, 0, &mut source, &mut pad);
+    assert_eq!(action, BotAction::Nothing);
+    assert!(source.0.is_none() && engine.page_transition.observation.is_none());
+
+    stop.store(false, Ordering::Release);
+    let started = Instant::now();
+    let (action, _) = engine.execute_on_observation(BotAction::Confirm, &fresh, evidence, 0, &mut source, &mut pad);
+    assert_eq!(action, BotAction::Confirm);
+    assert!(source.0.is_some_and(|at| at >= started));
+    assert!(engine.page_transition.capture_not_before.is_some_and(|ready| ready >= started + PAGE_CAPTURE_SETTLE));
+    assert_eq!(engine.page_transition.observation.unwrap().expected, "模块入口");
+}
+
+#[test]
+fn capture_storage_returns_on_inference_failure_and_after_capture_stop() {
+    struct Fixture {
+        frame: Option<Frame>,
+        released: Vec<Vec<u8>>,
+        stop_on_capture: Option<Arc<AtomicBool>>,
+    }
+    impl Capturer for Fixture {
+        fn next_frame(&mut self, _: u32) -> io::Result<Option<Frame>> {
+            if let Some(stop) = &self.stop_on_capture {
+                stop.store(true, Ordering::Release);
+            }
+            Ok(self.frame.take())
+        }
+        fn backend_name(&self) -> &'static str { "fixture" }
+        fn recycle(&mut self, buf: Vec<u8>) { self.released.push(buf); }
+    }
+    struct NoInput;
+    impl PadSink for NoInput {
+        fn publish(&mut self, state: &PadState) { assert_eq!(*state, PadState::neutral()); }
+        fn heartbeat(&mut self, _: u64) {}
+        fn panic_release(&mut self) {}
+    }
+    let mut vision = yolo_only_vision();
+    for stop_on_capture in [false, true] {
+        let mut engine = test_engine();
+        let stop = Arc::new(AtomicBool::new(false));
+        engine.set_stop_flag(stop.clone());
+        let frame = gray_frame();
+        let pixels = frame.bgra.clone();
+        let mut capture = Fixture {
+            frame: Some(frame),
+            released: Vec::new(),
+            stop_on_capture: stop_on_capture.then_some(stop),
+        };
+        let res = engine.run_step_inner(&mut capture, &mut vision, &mut NoInput, None::<fn(TrainingFrame)>);
+        if stop_on_capture {
+            assert!(matches!(res, Ok(BotAction::Nothing)));
+        } else {
+            assert!(matches!(res, Err(EngineError::Inference(_))));
+        }
+        assert_eq!(capture.released, vec![pixels]);
+    }
+}
+
+#[test]
+fn training_frame_never_pairs_cached_or_black_evidence() {
+    for (fresh_ocr, fresh_yolo, stale, black, accepted) in [
+        (true, true, false, false, true),
+        (false, true, false, false, false),
+        (true, false, false, false, false),
+        (true, true, true, false, false),
+        (true, true, false, true, false),
+    ] {
+        let mut frame = gray_frame();
+        frame.bgra[0] = 77;
+        let mut observation = words_obs(&["当前帧"]);
+        observation.evidence_stale = stale;
+        observation.mostly_black = black;
+        let mut owned = Some(frame);
+        let sample = TrainingFrame::from_fresh(
+            &mut owned, observation, |_| PageKind::MatchHub, fresh_ocr, fresh_yolo,
+        );
+        assert_eq!(sample.is_some(), accepted);
+        assert_eq!(owned.is_none(), accepted);
+        if let Some(sample) = sample {
+            let (frame, observation, page) = sample.into_parts();
+            assert_eq!(frame.bgra[0], 77);
+            assert_eq!(observation.words[0].text, "当前帧");
+            assert_eq!(page, PageKind::MatchHub);
+        }
+    }
+}
+
+/// P1-9：OCR 连续失败时，陈旧词块只复用 3 次，第 4 次起 `observe`
+/// 返回错误（让 run_step 的连续错误计数/退避/failure-dump 接管）；
+/// 耗尽后继续失败仍返回错误，不再悄悄复用。
+#[test]
+fn ocr_failures_reuse_stale_words_only_up_to_cap_then_error() {
+    let mut engine = test_engine();
+    let mut vision = yolo_only_vision();
+    let frame = gray_frame();
+    engine.last_words = seeded_words();
+    for i in 1..=3 {
+        let obs = engine
+            .observe(&frame, &mut vision)
+            .expect("3 次内应复用旧词块");
+        assert_eq!(obs.words.len(), 1);
+        assert_eq!(obs.words[0].text, "前往比赛");
+        assert_eq!(engine.ocr_stale_failures, i, "第 {i} 次失败应计 1 次");
+    }
+    let err = engine
+        .observe(&frame, &mut vision)
+        .expect_err("第 4 次连续失败应返回错误");
+    assert!(
+        matches!(err, EngineError::Inference(_)),
+        "应为 Inference 错误：{err}"
+    );
+    assert!(
+        engine.observe(&frame, &mut vision).is_err(),
+        "耗尽后仍应报错"
+    );
+}
+
+/// P1-9：单次偶发 OCR 失败仍复用上次词块一次，不丢整帧。
+#[test]
+fn single_ocr_failure_still_reuses_last_words_once() {
+    let mut engine = test_engine();
+    let mut vision = yolo_only_vision();
+    let frame = gray_frame();
+    engine.last_words = seeded_words();
+    let obs = engine
+        .observe(&frame, &mut vision)
+        .expect("单次 OCR 失败应复用上次词块");
+    assert_eq!(obs.words.len(), 1);
+    assert_eq!(obs.words[0].text, "前往比赛");
+    assert_eq!(engine.ocr_stale_failures, 1);
+}
+
+#[test]
+fn required_ocr_does_not_accept_cached_words_after_a_failed_fresh_read() {
+    let mut engine = test_engine();
+    engine.cfg.yolo.enabled = false;
+    engine.cfg.timing.ocr_interval_ms = 60_000;
+    let mut vision = yolo_only_vision();
+    let frame = gray_frame();
+    engine.last_words = seeded_words();
+    engine.last_ocr_at = Some(Instant::now());
+    engine.last_ocr_frame = Some(BotEngine::evidence_frame_key(&frame));
+    assert!(!engine.observe(&frame, &mut vision).unwrap().evidence_stale);
+    assert!(engine.observe_with_request(&frame, &mut vision, true).is_err());
+}
+
+#[test]
+fn static_ocr_reuses_only_identical_menu_pixels_and_keeps_focus_current() {
+    let mut engine = test_engine();
+    engine.cfg.timing.ocr_interval_ms = 0;
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let mut vision = Vision::from_models_dir(
+        repo.join("src/EfootballBot/models"),
+        v2_vision::Ep::Cpu,
+        v2_vision::VisionOptions::default(),
+    ).unwrap();
+    let mut frame = match_wake_fixture("matchhub_user_1.png");
+    let first = engine.observe_with_request(&frame, &mut vision, false).unwrap();
+    assert!(first.fresh_ocr && first.fresh_yolo);
+    assert_eq!(first.observation.focused_hub_slot, Some(0));
+    assert!(engine.static_ocr_pixels.is_some(), "{:?}",
+        engine.match_brain.classify_with_probes(&first.observation, &first.observation.probes));
+    let ocr_at = engine.last_ocr_at;
+    let attempted_at = engine.last_ocr_attempt_at;
+    let repeated = engine.observe_with_request(&frame, &mut vision, false).unwrap();
+    assert!(!repeated.fresh_ocr && !repeated.fresh_yolo);
+    assert!(!repeated.observation.evidence_stale);
+    assert_eq!(engine.last_ocr_at, ocr_at);
+    assert_eq!(engine.last_ocr_attempt_at, attempted_at);
+    assert!(engine.last_ocr_cost.is_none());
+    assert_eq!(first.observation.joined_text(), repeated.observation.joined_text());
+    assert_eq!(first.observation.probes, repeated.observation.probes);
+    assert_eq!(repeated.observation.focused_hub_slot, Some(0));
+
+    engine.progress.observe(PageKind::MatchHub, &first.observation, Instant::now() - Duration::from_secs(4));
+    assert!(engine.observe_with_request(&frame, &mut vision, false).unwrap().fresh_ocr);
+    assert!(!engine.observe_with_request(&frame, &mut vision, false).unwrap().fresh_ocr);
+
+    // With a long configured interval, a change following two exact
+    // repeats must still wake inference after the short UI cooldown.
+    assert!(!engine.observe_with_request(&frame, &mut vision, false).unwrap().fresh_ocr);
+    engine.cfg.timing.ocr_interval_ms = 30_000;
+    engine.last_ocr_attempt_at = Some(Instant::now() - Duration::from_millis(250));
+    // Repaint only the highlight band of the same real fixture: keep
+    // the underlying tiles and all other pixels, but move the high spot.
+    for y in (frame.h as usize * 14 / 100)..(frame.h as usize * 19 / 100) {
+        for x in (frame.w as usize / 25)..(frame.w as usize * 24 / 25) {
+            let offset = y * frame.stride as usize + x * 4;
+            let value = if (40..60).contains(&(x * 100 / frame.w as usize)) { 225 } else { 25 };
+            frame.bgra[offset..offset + 3].fill(value);
+        }
+    }
+    let changed = engine.observe_with_request(&frame, &mut vision, false).unwrap();
+    assert!(changed.fresh_ocr && changed.fresh_yolo);
+    assert!(!changed.observation.evidence_stale);
+    assert_eq!(changed.observation.focused_hub_slot, Some(1));
+}
+
+#[test]
+fn static_ocr_bypass_keeps_requested_refreshes_and_failure_retries() {
+    let mut engine = test_engine();
+    engine.cfg.timing.ocr_interval_ms = 0;
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let mut vision = Vision::from_models_dir(
+        repo.join("src/EfootballBot/models"),
+        v2_vision::Ep::Cpu,
+        v2_vision::VisionOptions::default(),
+    ).unwrap();
+    let frame = match_wake_fixture("matchhub_user_1.png");
+    assert!(engine.observe_with_request(&frame, &mut vision, false).unwrap().fresh_ocr);
+    assert!(engine.static_ocr_pixels.is_some());
+    engine.pending_ui_refresh = true;
+    assert!(engine.observe_with_request(&frame, &mut vision, false).unwrap().fresh_ocr);
+    engine.pending_ui_refresh = false;
+    assert!(engine.observe_with_request(&frame, &mut vision, true).unwrap().fresh_ocr);
+    // Saturate the simulated error path without touching the OCR model.
+    engine.ocr_stale_failures = 1;
+    assert!(engine.observe_with_request(&frame, &mut vision, false).unwrap().fresh_ocr);
+    assert_eq!(engine.ocr_stale_failures, 0);
+    engine.step_once = true;
+    assert!(engine.observe_with_request(&frame, &mut vision, false).unwrap().fresh_ocr);
+    engine.step_once = false;
+
+    let modal = match_wake_fixture("keymatch_ok_focused.png");
+    assert!(engine.observe_with_request(&modal, &mut vision, false).unwrap().fresh_ocr);
+    assert!(engine.static_ocr_pixels.is_none());
+    let modal_repeat = engine.observe_with_request(&modal, &mut vision, false).unwrap();
+    assert!(modal_repeat.fresh_ocr, "modal must not use full-frame dedup");
+    engine.reset_session();
+    assert!(engine.static_ocr_pixels.is_none());
+}
+
+#[test]
+fn new_frame_refreshes_yolo_without_waiting_for_ocr() {
+    let mut engine = test_engine();
+    // 即使慢速 CI 跑模型也确定仍在 OCR 间隔内。
+    engine.cfg.timing.ocr_interval_ms = 60_000;
+    let mut vision = yolo_only_vision();
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../tests/EfootballBot.Tests/TestData/match_start_page.png");
+    let (bgra, w, h) = v2_vision::load_image_bgra(&fixture).expect("读取仓库开赛截图");
+    let mut frame = Frame { w, h, stride: w * 4, bgra, dbg: String::new() };
+    let original_key = BotEngine::evidence_frame_key(&frame);
+    let ocr_at = Instant::now();
+    engine.last_words = seeded_words();
+    engine.last_ocr_at = Some(ocr_at);
+    engine.last_ocr_frame = Some(original_key);
+
+    let first = engine.observe(&frame, &mut vision).expect("首拍检测");
+    assert!(!first.evidence_stale);
+    assert!(first.detects.iter().any(|d| d.c == 2 && d.s >= 0.45));
+    assert_eq!(engine.last_ocr_at, Some(ocr_at));
+
+    // 相同像素不重跑；消掉缓存后，结果保留为空直到确实换帧。
+    engine.last_detects.clear();
+    assert!(engine.observe(&frame, &mut vision).unwrap().detects.is_empty());
+    frame.bgra[37] ^= 1;
+    let changed_key = BotEngine::evidence_frame_key(&frame);
+    assert_ne!(changed_key, original_key);
+    let changed = engine.observe(&frame, &mut vision).expect("新鲜 YOLO 应独立刷新");
+    assert!(changed.detects.iter().any(|d| d.c == 2 && d.s >= 0.45));
+    assert_eq!(engine.last_detect_frame, Some(changed_key));
+    assert_eq!(engine.last_ocr_at, Some(ocr_at));
+    assert_eq!(engine.last_ocr_frame, Some(original_key));
+    assert_eq!(engine.ocr_stale_failures, 0);
+    assert!(changed.evidence_stale, "旧 OCR 不得配合新 YOLO 执行");
+    assert_eq!(engine.tick(&changed), BotAction::Wait(100));
+}
+
+#[test]
+fn early_refresh_requires_a_navigation_change_and_is_rate_limited() {
+    let now = Instant::now();
+    let prior = Some(now.checked_sub(Duration::from_millis(300)).unwrap());
+    assert!(!BotEngine::early_ui_refresh_due(false, true, 900, prior));
+    assert!(!BotEngine::early_ui_refresh_due(true, false, 900, prior));
+    assert!(!BotEngine::early_ui_refresh_due(true, true, 900, Some(now)));
+    assert!(BotEngine::early_ui_refresh_due(true, true, 900, prior));
+}
+
+#[test]
+fn changed_pixels_invalidate_cached_evidence_before_any_decision() {
+    let mut engine = test_engine();
+    let mut frame = gray_frame();
+    let original_key = BotEngine::evidence_frame_key(&frame);
+    engine.last_ocr_frame = Some(original_key);
+    engine.last_detect_frame = Some(original_key);
+    assert!(!engine.evidence_is_stale(original_key, true));
+
+    frame.bgra[37] ^= 1;
+    let changed_key = BotEngine::evidence_frame_key(&frame);
+    assert!(engine.evidence_is_stale(changed_key, true));
+    engine.last_ocr_frame = Some(changed_key);
+    assert!(engine.evidence_is_stale(changed_key, true));
+    assert!(!engine.evidence_is_stale(changed_key, false));
+
+    let changed = Observation {
+        words: seeded_words(),
+        evidence_stale: engine.evidence_is_stale(changed_key, true),
+        ..Default::default()
+    };
+    assert!(changed.contains_joined("前往比赛"));
+    assert_eq!(engine.tick(&changed), BotAction::Wait(100));
+    assert_eq!(engine.last_page, PageKind::Unknown);
+
+    engine.last_detect_frame = Some(changed_key);
+    assert!(!engine.evidence_is_stale(changed_key, true));
+}
+
+// ---- P2-8：超时收尾分原因 ----
+
+/// P2-8：超时收尾分原因——开赛后整个窗口再无比赛画面 = 卡住/未开赛；
+/// 曾持续见比赛画面后丢失 = 检测丢失；两种都不计场次。
+#[test]
+fn match_timeout_cause_distinguishes_stuck_from_detection_lost() {
+    // 卡住/未开赛：开赛帧之后 600s 再无比赛画面（特征跨度 0s）。
+    let mut engine = test_engine();
+    engine.observe_match_session(PageKind::InMatch, &empty_obs());
+    engine.force_match_started_secs_ago(600);
+    engine.observe_match_session(PageKind::Unknown, &empty_obs());
+    assert_eq!(
+        engine.last_match_timeout_cause(),
+        Some(MatchTimeoutCause::Stuck)
+    );
+    assert_eq!(engine.matches_done(), 0, "超时收尾不计场次");
+    // 检测丢失：曾持续见比赛画面 300s，之后 400s 全无。
+    let mut engine = test_engine();
+    engine.observe_match_session(PageKind::InMatch, &empty_obs());
+    let now = Instant::now();
+    engine.match_started_at = Some(now - Duration::from_secs(700));
+    engine.match_last_in_match_at = Some(now - Duration::from_secs(400));
+    engine.observe_match_session(PageKind::Unknown, &empty_obs());
+    assert_eq!(
+        engine.last_match_timeout_cause(),
+        Some(MatchTimeoutCause::DetectionLost)
+    );
+    assert_eq!(engine.matches_done(), 0, "超时收尾不计场次");
+}
+
+/// P2-8：超时收尾日志行格式（原因 + 特征跨度 + 不计场次）。
+#[test]
+fn match_timeout_lines_format() {
+    let lost = BotEngine::match_timeout_line(
+        MatchTimeoutCause::DetectionLost,
+        "M20261206-120000-001",
+        642,
+    );
+    assert_eq!(
+        lost,
+        "[MatchSession] 超时收尾（5分钟无比赛特征）：M20261206-120000-001 原因=检测丢失，曾持续见比赛画面约 642s 后丢失；不计场次"
+    );
+    let stuck =
+        BotEngine::match_timeout_line(MatchTimeoutCause::Stuck, "M20261206-120000-001", 0);
+    assert_eq!(
+        stuck,
+        "[MatchSession] 超时收尾（5分钟无比赛特征）：M20261206-120000-001 原因=疑似未开赛/卡住，见比赛画面仅约 0s；不计场次"
+    );
+}
+
+// ---- P2-9：开赛计数与日志 ----
+
+/// P2-9：开赛计数恰好每场 +1——同一场内反复 InMatch 不重复计，
+/// 关场再开一场才 +1。
+#[test]
+fn matches_started_counts_exactly_one_per_match_start() {
+    let mut engine = test_engine();
+    assert_eq!(engine.matches_started(), 0);
+    engine.observe_match_session(PageKind::InMatch, &empty_obs());
+    assert_eq!(engine.matches_started(), 1);
+    engine.observe_match_session(PageKind::InMatch, &empty_obs());
+    assert_eq!(engine.matches_started(), 1, "同一场内不应重复计");
+    engine.observe_match_session(PageKind::FullTime, &empty_obs());
+    engine.reset_match_session();
+    engine.observe_match_session(PageKind::InMatch, &empty_obs());
+    assert_eq!(engine.matches_started(), 2);
+}
+
+/// P2-9：开赛日志行格式（对局 id + 累计场次 + 场景）。
+#[test]
+fn match_started_line_format() {
+    let line = BotEngine::match_started_line("M20261206-120000-001", 3, "myleague");
+    assert_eq!(
+        line,
+        "[MatchSession] 比赛开始：M20261206-120000-001（本进程第 3 场，场景 myleague）"
+    );
+}
+
+fn match_wake_fixture(name: &str) -> Frame {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../tests/EfootballBot.Tests/TestData")
+        .join(name);
+    let (bgra, w, h) = v2_vision::load_image_bgra(&path)
+        .unwrap_or_else(|err| panic!("{name}: {err}"));
+    Frame { w, h, stride: w * 4, bgra, dbg: name.to_owned() }
+}
+
+fn steady_match_engine(pitch: &Frame) -> BotEngine {
+    let mut engine = test_engine();
+    // Prove the wake is independent of normal OCR timing.
+    engine.cfg.timing.ocr_interval_ms = 60_000;
+    engine.last_idle_tap_at = Some(Instant::now());
+    engine.idle_tap_next_interval_ms = 60_000;
+    engine.last_page = PageKind::InMatch;
+    engine.match_brain.observe_page(PageKind::InMatch, &Observation::default());
+    engine.steady_in_match_streak = STEADY_IN_MATCH_MIN_STREAK;
+    engine.last_words = words_obs(&["35:10"]).words;
+    engine.last_ocr_at = Some(Instant::now());
+    engine.last_ocr_attempt_at = engine.last_ocr_at;
+    engine.last_ocr_frame = Some(BotEngine::evidence_frame_key(pitch));
+    engine
+}
+
+#[test]
+fn match_wake_samples_distinguish_live_pitch_replays_and_centered_panels() {
+    let pitch = match_wake_fixture("inmatch_user_1.png");
+    let live = probe_match_wake(&pitch);
+    assert!(live.ordinary_pitch && !live.popup_hint());
+    for name in ["inmatch_popup_tr.png", "postmatch_popup_2.png", "cnmatch/cn_skip_popup.png"] {
+        let probe = probe_match_wake(&match_wake_fixture(name));
+        assert!(!probe.ordinary_pitch && probe.popup_hint(), "{name}: {probe:?}");
+    }
+    // This sample is the crowd/goal celebration, not the replay control.
+    let celebration = probe_match_wake(&match_wake_fixture("postmatch_popup_1.png"));
+    assert!(!celebration.ordinary_pitch);
+
+    // Small light or dark centered dialogs still leave abundant green
+    // pixels around them: neither full-screen brightness nor black-base
+    // detection can be relied upon as the sole wake trigger.
+    for panel in [[208, 208, 208, 255], [34, 39, 50, 255]] {
+        let mut frame = Frame {
+            w: 400,
+            h: 300,
+            stride: 1600,
+            bgra: [34, 125, 38, 255].repeat(400 * 300),
+            dbg: String::new(),
+        };
+        for y in 96..171 {
+            for x in 125..275 {
+                let offset = (y * 400 + x) * 4;
+                frame.bgra[offset..offset + 4].copy_from_slice(&panel);
+            }
+        }
+        let full = compute_screen_probes(&frame, &[]);
+        assert!(full.pitch_like && !full.mostly_light_page && !full.dialog_panel_on_black);
+        let quick = probe_match_wake(&frame);
+        assert!(!quick.ordinary_pitch && quick.popup_hint(), "{panel:?}: {quick:?}");
+    }
+}
+
+#[test]
+fn running_match_wakes_real_replay_before_interval_and_rechecks_current_frame() {
+    let live = match_wake_fixture("inmatch_user_1.png");
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let mut vision = Vision::from_models_dir(
+        &repo.join("src/EfootballBot/models"),
+        v2_vision::Ep::Cpu,
+        v2_vision::VisionOptions::default(),
+    )
+    .expect("load Tiny and YOLO");
+    let mut engine = steady_match_engine(&live);
+    let skipped = engine.observe(&live, &mut vision).expect("steady pitch");
+    assert!(engine.steady_observation_skipped && skipped.evidence_stale);
+    assert!(skipped.words.is_empty() && skipped.detects.is_empty());
+    assert_eq!(engine.tick(&skipped), BotAction::Wait(100));
+    assert!(engine.last_ocr_cost.is_none() && engine.last_yolo_cost.is_none());
+
+    for (i, name) in ["inmatch_popup_tr.png", "postmatch_popup_2.png"].into_iter().enumerate() {
+        let frame = match_wake_fixture(name);
+        if i > 0 {
+            // The next replay during settlement bypasses the regular
+            // interval too, without requiring a fresh steady streak.
+            engine.match_brain.observe_page(PageKind::FullTime, &Observation::default());
+            engine.last_page = PageKind::FullTime;
+            engine.last_ocr_attempt_at = Some(Instant::now() - Duration::from_millis(200));
+        }
+        let obs = engine.observe(&frame, &mut vision).expect("fresh replay inference");
+        assert!(crate::match_brain::is_replay_cutscene(&obs), "{name}: {:?}", obs.words);
+        assert!(!obs.evidence_stale);
+        assert!(engine.last_ocr_cost.is_some() && engine.last_yolo_cost.is_some());
+        let key = Some(BotEngine::evidence_frame_key(&frame));
+        assert_eq!(engine.last_ocr_frame, key);
+        assert_eq!(engine.last_detect_frame, key);
+    }
+}
+
+#[test]
+fn positive_transition_wakes_before_repeat_floor_without_touching_login_or_steady_pitch() {
+    let pitch = match_wake_fixture("inmatch_user_1.png");
+    let replay = match_wake_fixture("inmatch_popup_tr.png");
+    let dialog = match_wake_fixture("cnmatch/cn_skip_popup.png");
+    let final_score = match_wake_fixture("fulltime_user_1.png");
+    assert_eq!(probe_match_wake(&replay).cue, Some(MatchWakeCue::Replay));
+    assert_eq!(probe_match_wake(&dialog).cue, Some(MatchWakeCue::Dialog));
+    assert_eq!(probe_match_wake(&final_score).cue, Some(MatchWakeCue::Settlement));
+    let mut vision = yolo_only_vision(); // Intentionally fail OCR: wake never grants input.
+    let mut engine = steady_match_engine(&pitch);
+    engine.cfg.yolo.enabled = false;
+    engine.steady_in_match_streak = 0;
+    engine.last_page = PageKind::MatchPause;
+    engine.last_ocr_attempt_at = Some(Instant::now());
+    let missed_before = engine.observe(&dialog, &mut vision).unwrap();
+    assert!(engine.last_ocr_cost.is_some(), "fresh pause overlay must beat the retry floor");
+    assert!(missed_before.evidence_stale);
+    assert_eq!(engine.tick(&missed_before), BotAction::Wait(100));
+
+    let mut engine = steady_match_engine(&pitch);
+    engine.cfg.yolo.enabled = false;
+    engine.steady_in_match_streak = 0;
+    engine.last_ocr_attempt_at = Some(Instant::now());
+    let obs = engine.observe(&final_score, &mut vision).unwrap();
+    assert!(engine.last_ocr_cost.is_some(), "new settlement tile wakes without steady streak");
+    assert!(obs.evidence_stale);
+    assert_eq!(engine.tick(&obs), BotAction::Wait(100));
+
+    let mut engine = steady_match_engine(&pitch);
+    engine.cfg.yolo.enabled = false;
+    engine.steady_in_match_streak = 0;
+    engine.last_page = PageKind::NotLoggedIn;
+    engine.last_ocr_attempt_at = Some(Instant::now());
+    let obs = engine.observe(&dialog, &mut vision).unwrap();
+    assert!(obs.evidence_stale);
+    assert!(engine.last_ocr_cost.is_none(), "no match wake on login");
+}
+
+#[test]
+fn match_wake_replay_title_rereads_real_crop_and_rejects_unsafe_contexts() {
+    use crate::match_transition_ocr::recover_replay_title;
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let mut vision = Vision::from_models_dir(
+        &repo.join("src/EfootballBot/models"),
+        v2_vision::Ep::Cpu,
+        v2_vision::VisionOptions::default(),
+    )
+    .expect("load Tiny and YOLO");
+    let frame = match_wake_fixture("inmatch_popup_tr.png");
+    let mut obs = words_obs(&["球员甲"]);
+    let title = recover_replay_title(&frame, &obs, PageKind::Unknown, |crop| {
+        assert!(crop.w < frame.w / 5 && crop.h <= frame.h / 16);
+        vision.recognize(crop).ok()
+    })
+    .expect("real replay title from its bounded crop");
+    assert!((0.070..0.253).contains(&title.x));
+    assert!((0.075..0.125).contains(&title.y));
+    let mut augmented = obs.clone();
+    augmented.replace_words(obs.words.iter().cloned().chain([title.clone()]).collect());
+    assert!(crate::match_brain::is_replay_cutscene(&augmented));
+    let engine = test_engine();
+    assert_eq!(engine.match_brain.classify(&obs), PageKind::Unknown);
+    assert_eq!(engine.match_brain.classify(&augmented), PageKind::HasConfirm);
+    assert!(recover_replay_title(&frame, &obs, PageKind::Unknown, |_| {
+        Some(vec![title.clone(), title.clone()])
+    })
+    .is_none());
+    obs.replace_words(words_obs(&["取消"]).words);
+    assert!(recover_replay_title(&frame, &obs, PageKind::Unknown, |_| {
+        panic!("must not crop with competing controls")
+    })
+    .is_none());
+    obs.replace_words(Vec::new());
+    assert!(recover_replay_title(&frame, &obs, PageKind::Unknown, |_| {
+        panic!("must not crop a frame without any readable full-frame OCR")
+    })
+    .is_none());
+    obs.replace_words(words_obs(&["球员甲"]).words);
+    obs.evidence_stale = true;
+    assert!(recover_replay_title(&frame, &obs, PageKind::Unknown, |_| {
+        panic!("must not crop if full-frame OCR is stale")
+    })
+    .is_none());
+}
+
+#[test]
+fn match_wake_edges_deduplicate_and_bound_flicker() {
+    let mut engine = test_engine();
+    let now = Instant::now();
+    assert!(engine.match_wake_edge_due(Some(MatchWakeCue::Replay), true, now));
+    assert!(!engine.match_wake_edge_due(Some(MatchWakeCue::Replay), false, now));
+    assert!(!engine.match_wake_edge_due(None, true, now));
+    engine.last_match_wake_cue = Some(MatchWakeCue::Replay);
+    engine.last_match_wake_edge = Some(now);
+    assert!(!engine.match_wake_edge_due(Some(MatchWakeCue::Dialog), true, now));
+    assert!(engine.match_wake_edge_due(Some(MatchWakeCue::Dialog), true, now + MATCH_WAKE_EDGE_FLOOR));
+    assert!(!engine.match_wake_edge_due(Some(MatchWakeCue::Replay), true, now + MATCH_WAKE_EDGE_FLOOR));
+}
+
+#[test]
+fn match_wake_waits_if_replay_recognition_fails_or_a_tap_would_use_old_pixels() {
+    let live = match_wake_fixture("inmatch_user_1.png");
+    let mut vision = yolo_only_vision(); // Deliberately cannot run OCR.
+    let mut engine = steady_match_engine(&live);
+    engine.cfg.yolo.enabled = false;
+    let replay = match_wake_fixture("inmatch_popup_tr.png");
+    let obs = engine.observe(&replay, &mut vision).expect("cached words for diagnosis only");
+    assert!(engine.last_ocr_cost.is_some() && obs.evidence_stale && !obs.mostly_black);
+    assert_eq!(engine.tick(&obs), BotAction::Wait(100));
+    assert_eq!(engine.last_page, PageKind::InMatch, "stale text must not advance policy");
+
+    let mut engine = steady_match_engine(&live);
+    engine.cfg.yolo.enabled = false;
+    engine.last_idle_tap_at = None; // Tap is due now.
+    engine.last_ocr_frame = None;   // Evidence is not from this screenshot.
+    let obs = engine.observe(&live, &mut vision).expect("no usable fresh OCR");
+    assert!(engine.last_ocr_cost.is_some() && obs.evidence_stale);
+    assert_eq!(engine.tick(&obs), BotAction::Wait(100), "no A on stale pitch");
+}
+
+#[test]
+fn steady_in_match_streak_activates_and_resets_on_non_pitch() {
+    let mut engine = test_engine();
+    let mut pitch_obs = Observation::default();
+    pitch_obs.words = vec![Word {
+        text: "35:10".to_string(),
+        x: 0.05,
+        y: 0.05,
+        w: 0.05,
+        h: 0.03,
+        score: 0.9,
+    }];
+    pitch_obs.probes.has_pixels = true;
+    pitch_obs.probes.pitch_like = true;
+    for _ in 0..STEADY_IN_MATCH_MIN_STREAK {
+        let _ = engine.tick(&pitch_obs);
+    }
+    assert_eq!(engine.steady_in_match_streak, STEADY_IN_MATCH_MIN_STREAK);
+
+    let mut popup_obs = Observation::default();
+    popup_obs.words = vec![Word {
+        text: "确定".to_string(),
+        x: 0.45,
+        y: 0.6,
+        w: 0.1,
+        h: 0.04,
+        score: 0.9,
+    }];
+    popup_obs.probes.has_pixels = true;
+    popup_obs.probes.mostly_light_page = true;
+    let _ = engine.tick(&popup_obs);
+    assert_eq!(engine.steady_in_match_streak, 0);
+}
+
+#[test]
+fn cross_page_ping_pong_emits_root_cause_warning() {
+    let mut engine = test_engine();
+    for _ in 0..3 {
+        engine.record_page_history(PageKind::MatchHub);
+        engine.record_page_history(PageKind::LeaguePage);
+    }
+    let outcome = engine.poll_side_channels();
+    assert!(
+        outcome
+            .logs
+            .iter()
+            .any(|l| l.contains("[进度告警]") && l.contains("跨页循环") && l.contains("原因未确认")),
+        "expected cross-page loop warning, got {:?}",
+        outcome.logs
+    );
+}
+
+#[test]
+fn restored_counts_stop_at_goal_without_recounting_daily_totals() {
+    let mut cfg = AppConfig::default();
+    cfg.weekly.stop_after_matches = 5;
+    let mut e = BotEngine::new(cfg);
+    e.register(Box::new(crate::scenarios::weekly::WeeklyScenario::new()));
+    assert!(e.set_active("intlweekly"));
+    e.reset_session();
+    assert!(!e.restore_completed_matches(2, 3));
+    assert!(e.restore_completed_matches(3, 1));
+    assert!(!e.restore_completed_matches(3, 1));
+    assert_eq!(e.task_counts(), (3, 1));
+    assert_eq!((e.stats_matches_baseline, e.stats_key_matches_baseline), (3, 1));
+    e.note_match_done(false);
+    assert!(!e.is_stopped());
+    e.note_match_done(false);
+    assert!(e.task_completed());
+    assert_eq!(e.matches_done() - e.stats_matches_baseline, 2);
+}
+
+#[test]
+fn rebound_preserves_checkpoint_and_discards_perception() {
+    let mut engine = test_engine();
+    engine.matches_done = 7;
+    engine.key_matches = 2;
+    engine.matches_baseline = 3;
+    engine.last_ocr_frame = Some(123);
+    engine.last_detect_frame = Some(123);
+    engine.last_page = PageKind::LeaguePage;
+    engine.progress.actions = 3;
+    engine.progress.reopen_pending = true;
+    assert!(engine.take_capture_reopen_request());
+    assert!(!engine.take_capture_reopen_request());
+    engine.capture_rebound();
+    assert_eq!((engine.matches_done(), engine.key_matches_done(), engine.matches_baseline), (7, 2, 3));
+    assert_eq!(engine.progress.actions, 3);
+    assert!(engine.last_ocr_frame.is_none() && engine.last_detect_frame.is_none());
+    assert_eq!(engine.last_page, PageKind::Unknown);
+    assert!(engine.pending_ui_refresh);
+    engine.note_restart_result(true);
+    assert_eq!(engine.progress.actions, 0);
+    assert_eq!(engine.matches_done(), 7);
+}
+
+#[test]
+fn same_page_no_response_attributes_static_vs_changed_visual() {
+    let mut engine = test_engine();
+    let mut obs = Observation::default();
+    obs.words = vec![Word {
+        text: "前往比赛设置查看详情当前不可用请重试确认".to_string(),
+        x: 0.3,
+        y: 0.5,
+        w: 0.3,
+        h: 0.04,
+        score: 0.9,
+    }];
+    obs.probes.light_share = 0.2;
+    let _ = engine.tick(&obs);
+    engine.progress.since = Some(Instant::now() - Duration::from_secs(25));
+    engine.progress.actions = 3;
+    let _ = engine.tick(&obs);
+    let first = engine.poll_side_channels();
+    assert!(
+        first.logs.iter().any(|l| l.contains("画面特征与焦点提示未观察到变化") && l.contains("原因未确认")),
+        "expected static frame attribution, got {:?}",
+        first.logs
+    );
+
+    engine.progress.last_warning = None;
+    obs.probes.light_share = 0.45;
+    let _ = engine.tick(&obs);
+    let second = engine.poll_side_channels();
+    assert!(
+        second.logs.iter().any(|l| l.contains("部分画面特征或焦点提示变化") && l.contains("原因未确认")),
+        "expected visual-changed attribution, got {:?}",
+        second.logs
+    );
+
+    engine.progress.since = Some(Instant::now() - Duration::from_secs(45));
+    assert_eq!(engine.tick(&obs), BotAction::Nothing);
+    assert!(engine.is_stopped());
+    let note = engine.take_stop_note().expect("progress stop records its trigger");
+    assert!(note.contains("原因未确认") && note.contains("3 次操作"));
+    assert!(engine.take_failure_dump_request());
+    assert!(!engine.take_failure_dump_request());
+    assert!(!note.contains("Steam Input") && !note.contains("没有收到任何"));
+}

@@ -1,0 +1,194 @@
+use super::*;
+
+impl BotHost {
+    /// Snapshot the latest frame without holding the ring lock during encoding or I/O.
+    pub(crate) fn latest_preview_frame(&self) -> Option<Arc<frame_ring::LatestFrame>> {
+        self.frame_ring.lock().ok().and_then(|ring| ring.latest.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_report_test_frame(
+        data_dir: PathBuf,
+        frame: Option<Arc<frame_ring::LatestFrame>>,
+    ) -> Self {
+        let host = Self::with_data_dir(data_dir);
+        lock(&host.frame_ring).latest = frame;
+        host
+    }
+
+    /// G30：预览帧（帧环里的最新 1 帧 PNG，base64）。无帧时返回 Err，
+    /// 不返回旧帧/空白图。
+    pub fn preview_frame(&self) -> Result<PreviewFrameDto, String> {
+        let screen = lock(&self.state).last_screen.clone();
+        let frame = self.latest_preview_frame();
+        match frame {
+            Some(f) => Ok(PreviewFrameDto {
+                png_base64: base64_encode(f.png().ok_or("预览帧编码失败")?),
+                width: f.width,
+                height: f.height,
+                black: f.black,
+                at: chrono::DateTime::<chrono::Utc>::from(f.at).to_rfc3339(),
+                screen,
+            }),
+            None => Err("暂无预览帧（挂机未启动或尚未收到第一帧）".to_string()),
+        }
+    }
+
+    /// 条件取帧：前端把上一次的 `at` 带回来，帧没换就返回 `None`。
+    ///
+    /// 预览默认 200ms 轮询，但捕获侧的快照节流是 500ms（`frame_ring::
+    /// ENCODE_MIN_INTERVAL`）：一半以上的调用拿的是同一帧。原实现每次都
+    /// 克隆整张 PNG、base64 编码再走 IPC（100–300KB/次），纯界面就为
+    /// 重复传输付 CPU 和带宽。把去重放到只有一份帧数据的后端，帧没变
+    /// 时回一个 `null`，省掉编码与传输。
+    pub fn preview_frame_if_new(&self, last_at: Option<&str>) -> Option<PreviewFrameDto> {
+        let (frame, at) = {
+            let ring = self.frame_ring.lock().ok()?;
+            let frame = ring.latest.as_ref()?;
+            let at = chrono::DateTime::<chrono::Utc>::from(frame.at).to_rfc3339();
+            if last_at == Some(at.as_str()) {
+                return None;
+            }
+            (frame.clone(), at)
+        };
+        Some(PreviewFrameDto {
+            png_base64: base64_encode(frame.png()?),
+            width: frame.width,
+            height: frame.height,
+            black: frame.black,
+            at,
+            screen: lock(&self.state).last_screen.clone(),
+        })
+    }
+
+    /// 独立预览：开启（表五“预览（用户已报）”）。
+    ///
+    /// 会话在跑时不另开线程，复用会话帧环，只回提示；已在跑时直接回提示，
+    /// 不重复起线程；线程意外退出过（panic）时先回收再重起。成功返回一句
+    /// 提示（前端当 transient 消息显示）；Linux 上捕获本身不支持，返回 Err。
+    pub fn preview_start(&self) -> Result<String, String> {
+        #[cfg(not(target_os = "windows"))]
+        {
+            Err("独立预览仅支持 Windows（屏幕捕获 DXGI/WGC 是 Windows API）".to_string())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            // Read config outside the locks; then reserve the preview slot atomically
+            // with the bot's starting/running state (state → preview).
+            let mode = self.load_config().capture_mode;
+            let state = lock(&self.state);
+            if state.updating {
+                return Err("正在安装更新，暂不能开启预览".to_string());
+            }
+            if state.running {
+                lock(&self.frame_ring).preview_requested = true;
+                return Ok("会话运行中，预览复用会话帧环".to_string());
+            }
+            if state.starting || state.stopping || state.worker_live() {
+                return Err("挂机正在启动或退出，请稍后开启独立预览".to_string());
+            }
+            let mut slot = lock(&self.preview);
+            preview_lifecycle::reap_finished(&mut slot);
+            if let Some(entry) = slot.as_ref() {
+                return if entry.stop.load(Ordering::Acquire) {
+                    Err(preview_lifecycle::STOP_TIMEOUT_MESSAGE.to_string())
+                } else {
+                    lock(&self.frame_ring).preview_requested = true;
+                    Ok("预览已在运行".to_string())
+                };
+            }
+            let stop = Arc::new(AtomicBool::new(false));
+            let last_error = Arc::new(Mutex::new(None));
+            let ring = Arc::clone(&self.frame_ring);
+            let data_dir = self.data_dir.clone();
+            let handle = thread::Builder::new()
+                .name("standalone-preview".to_string())
+                .spawn({
+                    let stop = Arc::clone(&stop);
+                    let last_error = Arc::clone(&last_error);
+                    move || {
+                        standalone_preview_loop(stop, last_error, ring, data_dir, mode);
+                    }
+                })
+                .map_err(|e| format!("独立预览线程启动失败：{e}"))?;
+            *slot = Some(StandalonePreview { stop, handle, last_error });
+            lock(&self.frame_ring).preview_requested = true;
+            drop(slot);
+            drop(state);
+            self.log("info", "独立预览已开启（未启动挂机，按游戏窗口取帧）");
+            Ok("独立预览已开启".to_string())
+        }
+    }
+
+    /// 请求停止，至多等 1.5 秒。未退的原生线程仍占槽，等它真的退出后才能重开。
+    pub fn preview_stop(&self) -> Result<(), String> {
+        lock(&self.frame_ring).preview_requested = false;
+        self.stop_standalone_preview()
+    }
+
+    pub(super) fn stop_standalone_preview(&self) -> Result<(), String> {
+        preview_lifecycle::stop_preview(&self.preview, preview_lifecycle::STOP_TIMEOUT)
+            .map_err(|reason| {
+                self.log("warn", reason);
+                reason.to_string()
+            })
+    }
+
+    /// 独立预览：状态（面板按无帧原因分态显示的依据）。
+    #[must_use]
+    pub fn preview_status(&self) -> PreviewStatusDto {
+        let (standalone_running, stopping, error_handle) = {
+            let slot = lock(&self.preview);
+            slot.as_ref().filter(|entry| !entry.handle.is_finished())
+                .map(|entry| {
+                    let stopping = entry.stop.load(Ordering::Acquire);
+                    (!stopping, stopping, Some(Arc::clone(&entry.last_error)))
+                }).unwrap_or((false, false, None))
+        };
+        let (has_frame, black, stale) = match self.frame_ring.lock().ok().and_then(|g| g.latest.clone()) {
+            Some(f) => (
+                true,
+                f.black,
+                f.at.elapsed()
+                    .map(|d| d >= frame_ring::STALE_AFTER)
+                    .unwrap_or(false),
+            ),
+            None => (false, false, false),
+        };
+        PreviewStatusDto {
+            running: standalone_running || lock(&self.state).running,
+            error: if stopping {
+                Some("独立预览正在停止：等待后台抓图退出".to_string())
+            } else {
+                error_handle.and_then(|e| lock(&e).clone())
+            },
+            has_frame,
+            black,
+            stale,
+        }
+    }
+
+    /// G25：开始手动采样（按 `FrameDump.IntervalMs` 落盘到 `captures/<日期>/`）。
+    /// Linux 上无帧可采，返回明确错误。
+    pub fn manual_sample_start(&self) -> Result<String, String> {
+        #[cfg(not(target_os = "windows"))]
+        {
+            Err("手动采样仅支持 Windows（Linux 上没有游戏画面可采）".to_string())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let cfg = self.load_config();
+            let interval_ms = cfg.frame_dump.interval_ms.max(2000) as i64;
+            sampling::start_manual(&self.sampling, &self.data_dir, interval_ms)?;
+            Ok(format!(
+                "手动采样已开始（每 {interval_ms}ms 存一帧 → data/captures/<日期>/）"
+            ))
+        }
+    }
+
+    /// G25：停止手动采样，返回本次已存帧数。
+    pub fn manual_sample_stop(&self) -> Result<String, String> {
+        let mut s = self.sampling.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(s.stop_manual())
+    }
+}

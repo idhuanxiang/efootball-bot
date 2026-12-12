@@ -1,0 +1,904 @@
+#[test]
+fn overlapping_measurement_cannot_reset_cancellation() {
+    let state = super::AtomicU8::new(super::MEASURE_IDLE);
+    let first = super::MeasureRun::begin(&state).unwrap();
+    assert!(super::MeasureRun::begin(&state).is_err());
+    super::MeasureRun::cancel(&state);
+    assert!(first.cancelled());
+    assert!(super::MeasureRun::begin(&state).is_err());
+    assert!(first.cancelled());
+    drop(first);
+    super::MeasureRun::cancel(&state);
+    let next = super::MeasureRun::begin(&state).unwrap();
+    assert!(!next.cancelled());
+}
+
+#[cfg(target_os = "windows")]
+use super::worker::wait_for_game_window_stop_aware;
+use super::*;
+
+#[test]
+fn panicking_blocking_task_yields_err() {
+    // P1-7：阻塞任务 panic 应变成 Err，而不是让调用方 panic/永久挂起。
+    let result: Result<i32, String> = tauri::async_runtime::block_on(join_blocking(
+        tauri::async_runtime::spawn_blocking(|| -> i32 { panic!("boom-panic-test") }),
+    ));
+    let err = result.expect_err("panic 的阻塞任务应返回 Err");
+    assert!(err.contains("阻塞任务失败"), "错误应说明阻塞任务失败：{err}");
+}
+
+#[test]
+fn stop_during_startup_cancels_only_the_admitted_generation() {
+    let state = Arc::new(Mutex::new(HostState {
+        starting: true,
+        ..HostState::default()
+    }));
+    let first = Arc::clone(&lock(&state).stop);
+    assert!(startup_result(&lock(&state), &first, false).is_ok());
+    let status = stop_inner_with_timeout(&state, &Arc::new(Feed::new()), Duration::ZERO);
+    assert!(status.stop_pending);
+    assert_eq!(status.session_phase, "stopping");
+    assert!(!status.running);
+    assert!(first.load(Ordering::Acquire));
+    assert_eq!(startup_result(&lock(&state), &first, false).unwrap_err(), "启动已取消");
+    let second = Arc::new(AtomicBool::new(false));
+    lock(&state).stop = Arc::clone(&second);
+    assert!(startup_result(&lock(&state), &first, false).is_err());
+    assert!(startup_result(&lock(&state), &second, false).is_ok());
+}
+
+#[test]
+fn stalled_capture_or_ocr_does_not_hold_status_or_stop() {
+    use std::sync::mpsc;
+    let state = Arc::new(Mutex::new(HostState::default()));
+    let stop = Arc::clone(&lock(&state).stop);
+    let engine = Arc::new(Mutex::new(()));
+    let worker_engine = Arc::clone(&engine);
+    let worker_stop = Arc::clone(&stop);
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        // Same lock scope as the Windows worker during capture/OCR.
+        let _engine = lock(&worker_engine);
+        ready_tx.send(()).unwrap();
+        resume_rx.recv().unwrap();
+        assert!(worker_stop.load(Ordering::Acquire));
+    });
+    {
+        let mut st = lock(&state);
+        st.running = true;
+        st.active_scenario = Some("weekly".into());
+        st.worker = Some(handle);
+    }
+    ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(engine.try_lock().is_err());
+    assert!(status_snapshot(&state).running);
+    let (done_tx, done_rx) = mpsc::channel();
+    let cmd_state = Arc::clone(&state);
+    let command = thread::spawn(move || {
+        let result = stop_inner_with_timeout(&cmd_state, &Arc::new(Feed::new()), Duration::from_millis(30));
+        done_tx.send(result).unwrap();
+    });
+    let status = done_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(stop.load(Ordering::Acquire));
+    assert!(!status.running);
+    assert!(status.stop_pending);
+    assert!(status.stop_reason.as_deref().unwrap().contains("后台仍卡"));
+    assert!(state.lock().unwrap().worker.is_some(), "hung worker must remain tracked");
+    resume_tx.send(()).unwrap();
+    command.join().unwrap();
+    let worker = lock(&state).worker.take().unwrap();
+    worker.join().unwrap();
+    assert!(!status_snapshot(&state).stop_pending);
+}
+
+#[test]
+fn update_handoff_keeps_start_blocked_and_checks_real_worker_exit() {
+    let host = BotHost::new();
+    let (release, block) = std::sync::mpsc::channel::<()>();
+    lock(&host.state).worker = Some(thread::spawn(move || { let _ = block.recv(); }));
+    let guard = host.begin_update_quiesce().unwrap();
+    assert!(!host.quiesced_for_update(), "running=false alone is not enough");
+    assert!(host.start("intl").unwrap_err().contains("正在安装更新"));
+    release.send(()).unwrap();
+    let handle = lock(&host.state).worker.take().unwrap();
+    handle.join().unwrap();
+    assert!(host.quiesced_for_update());
+    drop(guard);
+    assert!(!lock(&host.state).updating);
+}
+
+#[test]
+fn session_status_distinguishes_wait_restart_and_stop() {
+    let state = Arc::new(Mutex::new(HostState::default()));
+    assert_eq!(status_snapshot(&state).session_phase, "idle");
+    {
+        let mut st = lock(&state);
+        st.starting = true;
+        st.session_generation = 2;
+    }
+    assert_eq!(status_snapshot(&state).session_phase, "starting");
+    {
+        let mut st = lock(&state);
+        st.starting = false;
+        st.running = true;
+    }
+    assert_eq!(status_snapshot(&state).session_phase, "waiting_for_game");
+    lock(&state).worker_activity = WorkerActivity::Restarting;
+    assert_eq!(status_snapshot(&state).session_phase, "restarting");
+    lock(&state).stopping = true;
+    let status = status_snapshot(&state);
+    assert_eq!(status.session_phase, "stopping");
+    assert_eq!(status.session_generation, 2);
+}
+
+#[test]
+fn rejects_colliding_hotkeys_and_keeps_distinct_actions() {
+    use v2_input::hotkey::{match_hotkey, HotkeyAction};
+    let mut cfg = v2_core::config::HotkeyConfig::default();
+    cfg.resume_virtual_key = cfg.virtual_key;
+    cfg.resume_modifiers = cfg.modifiers;
+    assert!(input_hotkey_config(&cfg).is_err());
+    cfg.resume_modifiers |= 4;
+    let binding = input_hotkey_config(&cfg).unwrap();
+    assert_eq!(match_hotkey(&binding, binding.virtual_key, binding.modifiers, false),
+        Some(HotkeyAction::PauseStop));
+    assert_eq!(match_hotkey(&binding, binding.resume_virtual_key, binding.resume_modifiers, false),
+        Some(HotkeyAction::Resume));
+}
+
+#[test]
+fn pause_and_hot_config_acknowledge_without_waiting_for_blocked_engine() {
+    use std::sync::mpsc;
+    let dir = std::env::temp_dir().join(format!(
+        "v2-pending-controls-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    // Keep the process-global log writer on the same path as the other
+    // host tests; only config writes use this test's isolated directory.
+    let mut host = BotHost::new();
+    host.data_dir = dir.clone();
+    let host = Arc::new(host);
+    let original = AppConfig::default();
+    let mut engine = BotEngine::new(original.clone());
+    for scenario in all_scenarios() {
+        engine.register(scenario);
+    }
+    assert!(engine.set_active("intl"));
+    *lock(&host.engine) = Some(engine);
+    lock(&host.state).running = true;
+
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (unlock_tx, unlock_rx) = mpsc::channel();
+    let blocked = Arc::clone(&host);
+    let worker = thread::spawn(move || {
+        let mut engine = lock(&blocked.engine);
+        locked_tx.send(()).unwrap();
+        unlock_rx.recv().unwrap();
+        apply_pending_controls(engine.as_mut().unwrap(), &blocked.state);
+    });
+    locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let (result_tx, result_rx) = mpsc::channel();
+    let client = Arc::clone(&host);
+    let control = thread::spawn(move || {
+        let first = client.pause();
+        let switch = client.switch_scenario("intlladder").unwrap();
+        let mut cfg = original;
+        cfg.dry_run = !cfg.dry_run;
+        let receipt = client.save_config(serde_json::to_value(&cfg).unwrap()).unwrap();
+        result_tx.send((first, switch, receipt, cfg.dry_run)).unwrap();
+    });
+    let result = result_rx.recv_timeout(Duration::from_secs(3));
+    // Always unblock the simulated native call, even when the assertion is about latency.
+    unlock_tx.send(()).unwrap();
+    worker.join().unwrap();
+    control.join().unwrap();
+    let (first, switch, receipt, dry_run) = result.expect("controls waited for stalled engine");
+    assert!(!first.paused);
+    assert_eq!(first.pause_pending, Some(true));
+    assert_eq!(switch.scenario_pending.as_deref(), Some("intlladder"));
+    assert!(receipt.pending);
+    assert!(receipt.applied.is_empty());
+    let confirmed = host.status();
+    assert!(confirmed.paused);
+    assert_eq!(confirmed.pause_pending, None);
+    assert_eq!(confirmed.scenario_pending, None);
+    assert_eq!(confirmed.active_scenario.as_deref(), Some("intlladder"));
+    assert!(!confirmed.config_pending);
+    assert!(confirmed.config_applied.is_some_and(|report| report.applied.contains(&"dry_run".into())));
+    assert_eq!(lock(&host.engine).as_ref().unwrap().config().dry_run, dry_run);
+    let resume = host.resume();
+    assert!(resume.paused);
+    assert_eq!(resume.pause_pending, Some(false));
+    apply_pending_controls(lock(&host.engine).as_mut().unwrap(), &host.state);
+    assert!(!host.status().paused);
+    lock(&host.state).running = false;
+    drop(host);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn notify_watcher_reports_match_starts() {
+    // P2-9：开赛计数上涨时返回新增次数；其余计数不变时返回 0。
+    // Feed 未 session_start 时事件方法为空操作，只验计数逻辑。
+    let feed = Feed::new();
+    let mut w = NotifyWatcher::from_state(&HostState::default());
+    assert_eq!(w.observe(&feed, 0, 0, 0, 0, false, None), 0);
+    assert_eq!(w.observe(&feed, 0, 0, 0, 1, false, None), 1);
+    assert_eq!(w.observe(&feed, 0, 0, 0, 1, false, None), 0);
+    assert_eq!(w.observe(&feed, 0, 0, 0, 3, false, None), 2);
+    // 开赛计数不影响场次/满级 watch：场次上涨仍走 match_done 路径（无 panic 即过）。
+    assert_eq!(w.observe(&feed, 1, 0, 0, 3, false, None), 0);
+}
+
+#[test]
+fn list_modules_matches_registry() {
+    let modules = list_modules();
+    // W3-A 注册了 intlswaptest / intlmanualsample 后总数为 7：
+    // 5 个核心 id 在位 + 总数 ≥5（不要锁死总数，注册表是唯一来源）。
+    assert!(modules.len() >= 5, "模块总数应 ≥5，实际 {}", modules.len());
+    let ids: Vec<&str> = modules.iter().map(|m| m.id).collect();
+    for core in [
+        "intl",
+        "intlweekly",
+        "intlladder",
+        "intlstudbuy",
+        "intlstudtrain",
+    ] {
+        assert!(ids.contains(&core), "核心模块 {core} 应在注册表");
+    }
+    assert!(
+        ids.contains(&"intlswaptest"),
+        "intlswaptest 应已注册（G36）"
+    );
+    assert_eq!(modules[0].id, "intl");
+    assert_eq!(modules[1].id, "intlweekly");
+    assert_eq!(modules[2].id, "intlladder");
+    assert_eq!(modules[3].id, "intlstudbuy");
+    assert_eq!(modules[4].id, "intlstudtrain");
+    assert!(modules[0].handoff_eligible);
+    assert!(!modules[1].handoff_eligible);
+    // snake_case 序列化：display_name / handoff_eligible（与前端一致）。
+    let json = serde_json::to_value(modules[0]).unwrap();
+    assert_eq!(json["display_name"], "我的联赛");
+    assert_eq!(json["handoff_eligible"], true);
+}
+
+#[test]
+fn set_config_returns_hot_apply_receipt() {
+    // 未在跑时：写盘成功，回执 applied/needs_restart 为空，并说明下次启动生效。
+    let host = BotHost::new();
+    let cfg = host.config_json();
+    let result = host.save_config(cfg).expect("写盘应成功");
+    assert!(result.applied.is_empty());
+    assert!(result.needs_restart.is_empty());
+    assert!(result.message.contains("下次启动"));
+    let json = serde_json::to_value(&result).unwrap();
+    assert_eq!(json["applied"], serde_json::Value::Array(vec![]));
+    assert_eq!(json["needs_restart"], serde_json::Value::Array(vec![]));
+}
+
+#[test]
+fn preview_frame_errors_without_frame() {
+    let host = BotHost::new();
+    assert!(host.preview_frame().is_err());
+}
+
+/// 独立预览：闲置时状态如实报未运行、无帧、无错误。
+#[test]
+fn preview_status_idle_reports_not_running() {
+    let host = BotHost::new();
+    let s = host.preview_status();
+    assert!(!s.running);
+    assert!(!s.has_frame);
+    assert!(!s.black);
+    assert!(!s.stale);
+    assert!(s.error.is_none());
+}
+
+/// 独立预览：Linux 上捕获本身不支持，开启即明确拒绝（不是静默无帧）。
+#[test]
+#[cfg(not(target_os = "windows"))]
+fn preview_start_rejected_on_linux() {
+    let host = BotHost::new();
+    let err = host
+        .preview_start()
+        .expect_err("Linux 上应拒绝开启独立预览");
+    assert!(err.contains("仅支持 Windows"), "实际：{err}");
+}
+
+/// 独立预览：停止是幂等的（没开过也安全）。
+#[test]
+fn preview_stop_is_idempotent() {
+    let host = BotHost::new();
+    host.preview_stop().unwrap();
+    host.preview_stop().unwrap();
+    assert!(!host.preview_status().running);
+}
+
+#[test]
+fn weekday_label_known_dates() {
+    // 2026-12-04 是周五（与 v2-core 的 CalDate 单测同一基准）。
+    let friday = CalDate {
+        year: 2026,
+        month: 12,
+        day: 4,
+    };
+    assert_eq!(weekday_label(friday), "周五");
+    assert_eq!(weekday_label(friday.add_days(-1)), "周四");
+    assert_eq!(weekday_label(friday.add_days(2)), "周日");
+    assert_eq!(
+        weekday_label(CalDate {
+            year: 1970,
+            month: 1,
+            day: 1
+        }),
+        "周四"
+    );
+}
+
+#[test]
+fn runtime_log_hides_diagnostics_and_keeps_progress_and_errors() {
+    use super::runtime_log_text;
+    assert_eq!(runtime_log_text("info", "[比赛页定位] backend=wgc age=28ms"), None);
+    assert_eq!(runtime_log_text("info", "[AI天梯] 界面=None/MatchHub · 词10=比赛"), None);
+    assert_eq!(runtime_log_text("info", "手柄 方向右（等待 350ms）"), None);
+    assert_eq!(runtime_log_text("info", "界面：比赛页（OCR 25 词 / YOLO 1 框）"), Some("界面：比赛页"));
+    assert_eq!(runtime_log_text("info", "等待 eFootball 窗口打开并还原"), Some("等待 eFootball 窗口打开并还原"));
+    assert_eq!(runtime_log_text("warn", "[周活动] 识别失败，已停止"), Some("[周活动] 识别失败，已停止"));
+}
+
+#[test]
+fn log_entry_json_keeps_old_shape_and_carries_structured_fields() {
+    // B2：未填结构化字段时 JSON 与原来一字不差（旧前端只读 ts/level/message）。
+    // 注意：`BotHost::new` 会先写一行“应用启动”进环，这里按 message
+    // 找条目，不锁死环内总数。
+    let host = BotHost::new();
+    host.log("info", "hello");
+    let logs = host.logs(10);
+    let hello = logs
+        .iter()
+        .find(|l| l.message == "hello")
+        .expect("hello 应进环");
+    let json = serde_json::to_value(hello).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "ts": hello.ts,
+            "level": "info",
+            "message": "hello",
+        })
+    );
+    // 填了结构化字段时同样进环，`get_logs` 与 `bot-event` 同源。
+    host.log_full(
+        "info",
+        "bot_host",
+        "lifecycle",
+        "start",
+        Some("intl".to_string()),
+        "启动场景 intl",
+    );
+    let logs = host.logs(10);
+    let started = logs
+        .iter()
+        .find(|l| l.message == "启动场景 intl")
+        .expect("启动场景 intl 应进环");
+    let json = serde_json::to_value(started).unwrap();
+    assert_eq!(json["module"], "bot_host");
+    assert_eq!(json["kind"], "lifecycle");
+    assert_eq!(json["action"], "start");
+    assert_eq!(json["session_id"], "intl");
+    assert_eq!(json["message"], "启动场景 intl");
+}
+
+#[test]
+fn completed_weekly_stops_are_visible_without_becoming_an_issue() {
+    let state = Arc::new(Mutex::new(HostState::default()));
+    let completed = v2_bot::scenarios::weekly::WEEKLY_COMPLETED_STOP_REASON;
+    lock(&state).note_stop_reason(completed.into());
+    assert_eq!(status_snapshot(&state).stop_reason.as_deref(), Some(completed));
+    assert!(status_snapshot(&state).recent_issue.is_none());
+    assert!(logs_inner(&state, 8).iter().any(|entry|
+        entry.level == "info" && entry.message.contains(completed)));
+
+    let gap = "游戏进程已退出，自动停止挂机";
+    lock(&state).note_stop_reason(gap.into());
+    lock(&state).note_stop_reason(completed.into());
+    let status = status_snapshot(&state);
+    let issue = status.recent_issue.expect("a real failure stays visible");
+    assert_eq!(issue.level, "warn");
+    assert!(issue.message.contains(gap));
+}
+
+#[test]
+fn bot_status_shape_is_snake_case() {
+    let host = BotHost::new();
+    let status = host.status();
+    assert!(!status.running);
+    assert!(!status.stopped);
+    assert_eq!(status.active_scenario, None);
+    let json = serde_json::to_value(&status).unwrap();
+    assert_eq!(json["active_scenario"], serde_json::Value::Null);
+    assert_eq!(json["matches_done"], 0);
+    assert_eq!(json["last_error"], serde_json::Value::Null);
+    // N17 / BotStatus 扩展：新字段 snake_case、无数据时填 false/0/空数组。
+    assert_eq!(json["hotkey_available"], false);
+    assert_eq!(json["maxed_count"], 0);
+    assert_eq!(json["division"], 0);
+    assert_eq!(json["rating"], 0);
+    assert_eq!(json["warnings"], serde_json::Value::Array(vec![]));
+}
+
+#[test]
+fn start_stop_cycle_updates_state_and_records_events() {
+    // Windows 上游戏窗口最小化时，启动门禁会拒绝启停测试。
+    #[cfg(target_os = "windows")]
+    if crate::tools::game_window_minimized() {
+        eprintln!("跳过：本机游戏窗口最小化，启动门禁按设计拒绝");
+        return;
+    }
+    let host = BotHost::new();
+    // 未知 id 拒绝。
+    assert!(host.start("nope").is_err());
+    // 未启动时 pause/resume/stop 都是无操作，只返回当前状态。
+    assert!(!host.pause().running);
+    assert!(!host.resume().running);
+    assert!(!host.stop().running);
+    assert!(host.switch_scenario("intl").is_err());
+
+    let started = host.start("intl").unwrap();
+    assert!(started.running);
+    assert!(!started.stopped);
+    assert_eq!(started.active_scenario.as_deref(), Some("intl"));
+    // 无游戏窗口时，Windows 等待游戏，Linux 进入捕获不可用的降级循环。
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut status = host.status();
+        for _ in 0..40 {
+            if status.last_error.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+            status = host.status();
+        }
+        assert!(status.running);
+        assert!(status.last_error.is_some(), "降级循环应记录捕获不可用");
+    }
+    // 已在跑时再次 start 返回当前状态，不重启。
+    let again = host.start("intlladder").unwrap();
+    assert!(again.running);
+    assert_eq!(again.active_scenario.as_deref(), Some("intl"));
+    // 切场景（运行中）走 set_active。
+    host.switch_scenario("intlladder").unwrap();
+    let switch_deadline = Instant::now() + Duration::from_secs(4);
+    while host.status().active_scenario.as_deref() != Some("intlladder") {
+        assert!(Instant::now() < switch_deadline, "scenario switch was not confirmed");
+        thread::sleep(Duration::from_millis(20));
+    }
+    // Commands may return before the worker confirms the requested state.
+    fn wait_for_pause(host: &BotHost, target: bool) {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let status = host.status();
+            if status.paused == target && status.pause_pending.is_none() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "pause/resume not confirmed: {status:?}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let _ = host.pause();
+    wait_for_pause(&host, true);
+    assert!(host.step_once().paused);
+    let _ = host.resume();
+    wait_for_pause(&host, false);
+    // 停止后 stopped=true，计数保持。
+    let stopped = host.stop();
+    assert!(!stopped.running);
+    assert!(stopped.stopped);
+    // 日志里有启动/切场景/停止事件，且无每节拍刷屏。
+    let logs = host.logs(500);
+    let messages: Vec<&str> = logs.iter().map(|l| l.message.as_str()).collect();
+    assert!(messages.iter().any(|m| m.contains("启动场景 intl")));
+    assert!(messages.iter().any(|m| m.contains("切换场景")));
+    assert!(messages.iter().any(|m| m.contains("已停止")));
+    assert!(
+        logs.len() < 50,
+        "生命周期日志不应刷屏，实际 {} 条",
+        logs.len()
+    );
+}
+
+#[test]
+fn session_terminal_reports_the_engine_trigger_without_reusing_an_old_error() {
+    let mut st = HostState::default();
+    st.last_error = Some("较早的捕获失败".into());
+    let (_, unknown) = session_terminal_line(&st, StopReason::EngineStop);
+    assert!(unknown.contains("停机触发条件：未记录具体触发条件"));
+    assert!(!unknown.contains("较早的捕获失败"));
+
+    st.stop_reason = Some("进度保护已停止挂机：原因未确认".into());
+    let (_, known) = session_terminal_line(&st, StopReason::EngineStop);
+    assert!(known.contains("停机触发条件：进度保护已停止挂机：原因未确认"));
+    let (_, manual) = session_terminal_line(&st, StopReason::UserStop);
+    assert!(manual.contains("原因=用户停止"));
+    assert!(!manual.contains("进度保护"));
+}
+
+/// G31：一次启停在文件里留下配对的会话开始/终态行（Linux 走降级循环，
+/// 终态原因=降级退出）；会话头带版本/系统/exe。
+#[test]
+fn file_log_session_lines_on_start_stop() {
+    #[cfg(target_os = "windows")]
+    if crate::tools::game_window_minimized() {
+        eprintln!("跳过：本机游戏窗口最小化，启动门禁按设计拒绝");
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    let waiting_for_game = crate::tools::find_game_window().is_none();
+    let host = BotHost::new();
+    let started = host.start("intl").expect("启动应成功");
+    assert!(started.running);
+    let stopped = host.stop();
+    assert!(!stopped.running);
+    // 终态行由 worker 线程的 finish_worker 写：最多等 2 秒让它落环。
+    let mut terminal = None;
+    for _ in 0..40 {
+        let logs = host.logs(500);
+        if let Some(l) = logs.iter().find(|l| l.message.contains("=== 会话结束")) {
+            terminal = Some(l.message.clone());
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let terminal = terminal.expect("终态行应进内存环");
+    #[cfg(not(target_os = "windows"))]
+    assert!(
+        terminal.contains("原因=降级退出"),
+        "Linux 降级循环停机原因应为降级退出，实际：{terminal}"
+    );
+    #[cfg(target_os = "windows")]
+    if waiting_for_game {
+        assert!(
+            terminal.contains("原因=用户停止"),
+            "等待游戏窗口时应可由用户停止，实际：{terminal}"
+        );
+    }
+    assert!(terminal.contains("场次 0"), "终态行应含场次汇总");
+    assert!(terminal.contains("运行时长"), "终态行应含运行时长");
+    // 文件里有配对的会话开始/终态行（当前段；同一进程内各测试共用一段）。
+    let path = file_log::current_path().expect("文件日志应已初始化");
+    let text = fs::read_to_string(&path).expect("日志文件应可读");
+    assert!(text.contains("=== 会话开始"), "文件应有会话开始行");
+    assert!(text.contains("=== 会话结束"), "文件应有会话结束行");
+    assert!(
+        text.contains(&format!("version: \"{}\"", crate::app_version::current())),
+        "会话头应有版本"
+    );
+    assert!(text.contains("os: \""), "会话头应有系统");
+}
+
+/// 启动零日志：`BotHost::new`（应用启动）即写一行应用会话起始行；
+/// 只打开应用、不启动挂机时文件里也不再只有会话头。
+/// 行文刻意不含“=== 会话开始”（那是挂机会话的标记），不干扰
+/// “上次会话未正常结束”检测。
+#[test]
+fn app_start_writes_session_start_line() {
+    let _host = BotHost::new();
+    let path = file_log::current_path().expect("文件日志应已初始化");
+    let text = fs::read_to_string(&path).expect("日志文件应可读");
+    let line = text
+        .lines()
+        .find(|l| l.contains("应用已就绪"))
+        .expect("文件应有应用启动行");
+    assert!(
+        !line.contains(file_log::SESSION_START_MARKER),
+        "应用启动行不应含挂机会话开始标记，实际：{line}"
+    );
+    // N14：启动行与原版同款——版本 + 系统 + 日志目录三要素齐全。
+    assert!(
+        line.contains(&format!("V{}", crate::app_version::current()))
+            && line.contains("日志目录："),
+        "启动行应含版本与日志目录，实际：{line}"
+    );
+}
+
+/// G31：`finish_worker` 按传入原因写终态行，每个会话只写一次。
+#[test]
+fn finish_worker_writes_terminal_line_once() {
+    let state = Arc::new(Mutex::new(HostState::default()));
+    let stop = lock(&state).stop.clone();
+    {
+        let mut st = lock(&state);
+        st.session_start = Some(SystemTime::now());
+        st.matches_done = 12;
+        st.key_matches = 3;
+        st.maxed_count = 1;
+        st.running = true;
+    }
+    finish_worker(&state, &stop, StopReason::UserStop);
+    assert!(!lock(&state).running);
+    let logs = logs_inner(&state, 10);
+    assert_eq!(logs.len(), 1);
+    assert!(
+        logs[0].message.contains("=== 会话结束：原因=用户停止"),
+        "终态行原因应为用户停止，实际：{}",
+        logs[0].message
+    );
+    assert!(logs[0].message.contains("场次 12（关键 3）"));
+    assert!(logs[0].message.contains("满级 1"));
+    assert!(logs[0].message.contains("运行时长"));
+    // 再调一次不重复写。
+    finish_worker(&state, &stop, StopReason::UserStop);
+    assert_eq!(logs_inner(&state, 10).len(), 1);
+    // 旧代线程的 finish_worker 不动新会话的状态。
+    let other_stop = Arc::new(AtomicBool::new(false));
+    finish_worker(&state, &other_stop, StopReason::EngineStop);
+    assert_eq!(logs_inner(&state, 10).len(), 1);
+}
+
+/// P1-5：重启等窗 120s 可打断——stop 置位时立即放弃，不等满超时；
+/// 未置位时窗口立即可见即返回；无窗口时等满短超时才返回 None。
+/// Windows-only（`wait_for_game_window_stop_aware` 只在 Windows 编译）。
+#[test]
+#[cfg(target_os = "windows")]
+fn restart_window_wait_aborts_on_stop() {
+    // stop 已置位：即使窗口立即可见也立即放弃。
+    let stop = Arc::new(AtomicBool::new(true));
+    let found = wait_for_game_window_stop_aware(
+        &|| Some((123, "eFootball".to_string())),
+        &|_| Some((1280, 720)),
+        &stop,
+        Duration::from_secs(120),
+    );
+    assert!(found.is_none(), "stop 已置位时应立即放弃等窗口");
+    // 未置位：窗口立即可见 → 立即返回。
+    let stop = Arc::new(AtomicBool::new(false));
+    let found = wait_for_game_window_stop_aware(
+        &|| Some((123, "eFootball".to_string())),
+        &|_| Some((1280, 720)),
+        &stop,
+        Duration::from_secs(120),
+    );
+    assert_eq!(found, Some((123, "eFootball".to_string())));
+    // 无窗口：等满短超时才返回 None（不等 120s）。
+    let stop = Arc::new(AtomicBool::new(false));
+    let start = Instant::now();
+    let found =
+        wait_for_game_window_stop_aware(&|| None, &|_| None, &stop, Duration::from_millis(600));
+    assert!(found.is_none());
+    assert!(start.elapsed() < Duration::from_secs(5), "短超时应快速返回");
+}
+
+#[test]
+fn daily_stats_missing_file_is_all_zero_week() {
+    let host = BotHost::new();
+    let stats = host.daily_stats(7, "all");
+    assert_eq!(stats.days.len(), 7);
+    assert_eq!(stats.week_total_matches, 0);
+    assert_eq!(stats.week_total_minutes, 0.0);
+    assert_eq!(stats.last_mode, "");
+    // 日期连续 7 天、label 为星期简称。
+    assert!(stats.days.iter().all(|d| d.label.starts_with('周')));
+    assert!(stats.days.iter().all(|d| d.matches == 0));
+    // 区间参数：30 天返回 30 条；超界钳制到 60 天。
+    assert_eq!(host.daily_stats(30, "all").days.len(), 30);
+    assert_eq!(host.daily_stats(0, "all").days.len(), 1);
+    assert_eq!(host.daily_stats(999, "all").days.len(), 60);
+}
+
+/// 批量测速的结果要落到目标表上（真机踩到：测完「已测 160/155」但每行还显示 —），
+/// 且「已测节点」只数服务器行，5 个 GitHub 验证域不计入。
+#[test]
+fn measured_latency_shows_on_target_list_and_counts_servers_only() {
+    let host = BotHost::new();
+    let targets = host.ensure_net_targets().expect("目标表应能加载");
+    let servers: Vec<ProbeTarget> = targets
+        .iter()
+        .filter(|t| t.kind != TargetKind::Domain)
+        .take(2)
+        .cloned()
+        .collect();
+    let domain = targets
+        .iter()
+        .find(|t| t.kind == TargetKind::Domain)
+        .cloned();
+    assert_eq!(servers.len(), 2, "播种后应有服务器行");
+    {
+        let mut map = lock(&host.net_last_ms);
+        map.clear();
+        map.insert(servers[0].id, 42);
+        map.insert(servers[1].id, -1);
+        if let Some(d) = &domain {
+            map.insert(d.id, 300);
+        }
+    }
+    let listed = host.net_target_list().expect("目标表应能加载");
+    assert_eq!(
+        listed
+            .iter()
+            .find(|r| r.id == servers[0].id)
+            .map(|r| r.last_ms),
+        Some(42)
+    );
+    assert_eq!(
+        listed
+            .iter()
+            .find(|r| r.id == servers[1].id)
+            .map(|r| r.last_ms),
+        Some(-1),
+        "失败目标要如实回 -1，不能显示成 0"
+    );
+    let net = net_status_inner(&host);
+    assert_eq!(net.servers_tested, 2, "验证域不计入已测服务器数");
+    assert_eq!(net.servers_total, 155);
+}
+
+#[test]
+fn net_status_defaults_are_honest() {
+    let host = BotHost::new();
+    let net = net_status_inner(&host);
+    assert!(!net.connected);
+    assert!(!net.reason.is_empty());
+    // 播种后目标表为 155 条服务器（+ 5 个验证域不计入 servers_total）。
+    assert_eq!(net.servers_total, 155);
+    assert_eq!(net.servers_tested, 0);
+    assert!(!net.monitoring);
+    assert_eq!(net.delay_ms, -1);
+    assert_eq!(net.server_rtt_ms, -1);
+    assert!(net.recent_matches.is_empty());
+    // snake_case 序列化：前端按此契约消费。
+    let json = serde_json::to_value(&net).unwrap();
+    assert_eq!(json["servers_total"], 155);
+    assert_eq!(json["delay_ms"], -1);
+    assert_eq!(json["servers_tested"], 0);
+    assert_eq!(json["monitoring"], false);
+    // 通道状态：未监控时一律 unknown，不编造。
+    assert_eq!(json["game_channel"], "unknown");
+    assert_eq!(json["github_channel"], "unknown");
+    assert_eq!(json["update_source_channel"], "unknown");
+}
+
+#[test]
+fn config_patch_preserves_saved_fields_and_replaces_lan_credentials() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    fn available_port() -> u16 {
+        TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port()
+    }
+    fn post(port: u16, token: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let body = r#"{"action":"pause"}"#;
+        write!(stream, "POST /api/command HTTP/1.1\r\nHost: localhost\r\nX-Token: {token}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    let nonce = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("v2-config-patch-{}-{nonce}", std::process::id()));
+    let host = BotHost::with_data_dir(dir.clone());
+    let first_port = available_port();
+    host.write_config(serde_json::json!({
+        "Monitor": { "Enabled": true, "Port": first_port, "Token": "old-token" },
+        "Theme": "Sky"
+    }), true).unwrap();
+    host.ensure_lan_server().unwrap();
+    assert!(post(first_port, "old-token").starts_with("HTTP/1.1 200"));
+
+    host.write_config(serde_json::json!({
+        "Monitor": { "Token": "new-token" },
+        "MyLeague": { "StopAfterMatches": 7 }
+    }), true).unwrap();
+    assert!(post(first_port, "old-token").starts_with("HTTP/1.1 401"));
+    assert!(post(first_port, "new-token").starts_with("HTTP/1.1 200"));
+    assert_eq!(host.load_config().theme, "Sky");
+    assert_eq!(host.load_config().my_league.stop_after_matches, 7);
+
+    // Hold a real listening socket to reproduce a failed port switch.
+    let conflict = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let blocked = conflict.local_addr().unwrap().port();
+    let before = fs::read(config_path(&dir)).unwrap();
+    let err = host.write_config(serde_json::json!({
+        "Monitor": {"Port": blocked, "Token": "rejected-token"},
+        "MyLeague": {"StopAfterMatches": 12}
+    }), true).unwrap_err();
+    assert!(err.contains("已被占用"), "{err}");
+    assert_eq!(fs::read(config_path(&dir)).unwrap(), before);
+    assert_eq!(host.lan_status().port, first_port);
+    assert!(post(first_port, "new-token").starts_with("HTTP/1.1 200"));
+    assert!(post(first_port, "rejected-token").starts_with("HTTP/1.1 401"));
+    drop(conflict);
+
+    // A change from all interfaces to loopback on the same port cannot
+    // reserve a second socket. Tell the user to stop it rather than lose it.
+    let err = host.write_config(serde_json::json!({
+        "Monitor": {"Token": ""}
+    }), true).unwrap_err();
+    assert!(err.contains("请先停止 LAN 监控"), "{err}");
+    assert_eq!(fs::read(config_path(&dir)).unwrap(), before);
+    assert!(post(first_port, "new-token").starts_with("HTTP/1.1 200"));
+
+    // If disk work fails after staging a free port, drop the staged socket.
+    let staged_port = available_port();
+    let backup = PathBuf::from(format!("{}.bak", config_path(&dir).display()));
+    fs::remove_file(&backup).unwrap();
+    fs::create_dir(&backup).unwrap();
+    let err = host.write_config(serde_json::json!({
+        "Monitor": {"Port": staged_port}
+    }), true).unwrap_err();
+    assert!(err.contains("备份旧配置失败"), "{err}");
+    assert_eq!(fs::read(config_path(&dir)).unwrap(), before);
+    assert!(post(first_port, "new-token").starts_with("HTTP/1.1 200"));
+    let staged = TcpListener::bind(("127.0.0.1", staged_port)).unwrap();
+    drop(staged);
+    fs::remove_dir(&backup).unwrap();
+
+    let second_port = available_port();
+    host.write_config(serde_json::json!({"Monitor": {"Port": second_port}}), true).unwrap();
+    assert_eq!(host.lan_status().port, second_port);
+    assert!(post(second_port, "new-token").starts_with("HTTP/1.1 200"));
+
+    host.write_config(serde_json::json!({"Monitor": {"Enabled": false}}), true).unwrap();
+    assert!(!host.lan_status().running);
+    assert!(TcpStream::connect(("127.0.0.1", second_port)).is_err());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn net_target_list_returns_result() {
+    // N7：加载成功时 Ok；目标表播种后应有 160 行。
+    let host = BotHost::new();
+    let targets = host.net_target_list().expect("目标表应能加载");
+    assert_eq!(targets.len(), 160);
+}
+
+#[test]
+fn start_net_monitor_with_monitored_target_reports_monitoring() {
+    let host = BotHost::new();
+    let targets = host.net_target_list().unwrap();
+    let first = targets[0].id;
+    host.set_net_monitor_flag(first, true).unwrap();
+    host.start_net_monitor(false).expect("应能启动监控");
+    assert!(net_status_inner(&host).monitoring);
+    // note 里如实标注未接线的抓包/STUN/内存读（N4）。
+    assert!(
+        net_status_inner(&host).note.contains("未接线"),
+        "监控中 note 应标注未接线字段"
+    );
+    host.stop_net_monitor().unwrap();
+    assert!(!net_status_inner(&host).monitoring);
+    // 清理：把 monitor 标志复位，不影响其他单测（共享 data 目录）。
+    host.set_net_monitor_flag(first, false).unwrap();
+}
+
+#[test]
+fn match_summary_dto_converts_from_v2_net() {
+    let m = MatchSummary {
+        started_at: "12:00".to_string(),
+        mode: "服务器".to_string(),
+        remote: "1.2.3.4:5735".to_string(),
+        region: "日本 · 东京".to_string(),
+        min_ms: 30,
+        avg_ms: 42,
+        max_ms: 80,
+        p95_ms: 70,
+        jitter_ms: 5,
+        loss_pct: 0.0,
+        samples: 120,
+        duration_sec: 300,
+        grade: "优秀".to_string(),
+        curve: vec![30, 42],
+        server_rtt_ms: 40,
+        est_bars: 4.5,
+        tcping_ms: 41,
+    };
+    let dto = MatchSummaryDto::from(&m);
+    assert_eq!(dto.samples, 120);
+    assert_eq!(dto.duration_sec, 300);
+    assert_eq!(dto.bars, 4.5);
+    assert_eq!(dto.tcping_ms, 41);
+    assert_eq!(dto.grade, "优秀");
+}

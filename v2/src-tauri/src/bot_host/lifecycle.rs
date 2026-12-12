@@ -1,0 +1,616 @@
+use super::*;
+
+impl BotHost {
+    /// 启动：读 `data/config.json`（损坏时 `load_from` 已改名 `.bad` 留档，
+    /// 本次用默认配置继续跑，不把启动挡死）→ 注册全部场景 →
+    /// `set_active(scenario_id)` → `reset_session` → 起后台线程。
+    /// 已在跑时返回当前状态，不重启。
+    ///
+    /// N2：check→spawn 在同一把 `state` 锁内用 `starting` 标志原子化——
+    /// 两次并发 `start` 只有第一次能置起 `starting` 并继续，第二
+    /// 次直接返回当前状态，不会起两个 worker 线程跑同一个 engine。
+    pub fn start(&self, scenario_id: &str) -> Result<BotStatus, String> {
+        self.start_impl(scenario_id, None, None, false)
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(super) fn start_collecting(
+        &self,
+        scenario_id: &str,
+        run: Arc<collection::Collector>,
+    ) -> Result<BotStatus, String> {
+        self.start_impl(scenario_id, Some(run), None, false)
+    }
+
+    pub(super) fn start_impl(
+        &self,
+        scenario_id: &str,
+        run: Option<Arc<collection::Collector>>,
+        rotation_owner: Option<&Arc<AtomicBool>>,
+        resume: bool,
+    ) -> Result<BotStatus, String> {
+        if find_module(scenario_id).is_none() {
+            return Err(format!("未注册的场景 id：{scenario_id}"));
+        }
+        let stop = {
+            let mut st = lock(&self.state);
+            if st.updating {
+                return Err("正在安装更新，暂不能启动挂机".to_string());
+            }
+            match (st.rotation_owner.as_ref(), rotation_owner) {
+                (None, None) => (),
+                (Some(owned), Some(token))
+                    if Arc::ptr_eq(owned, token) && !token.load(Ordering::Acquire) => (),
+                _ => return Err("Steam 自动换号正在运行或已取消".into()),
+            }
+            let owner = st.collection.as_ref().filter(|r| r.is_running());
+            match (owner, run.as_ref()) {
+                (None, None) => (),
+                (Some(owner), Some(run)) if Arc::ptr_eq(owner, run) && !run.is_cancelled() => (),
+                _ => return Err("全流程采集正在运行或已取消。".to_string()),
+            }
+            if st.running || st.starting || st.stopping {
+                // 注意：先放锁再调 `status()`（它也要拿 `state` 锁）。
+                drop(st);
+                return Ok(self.status());
+            }
+            // 回收上一轮残留的已结束 worker；还在退出的直接报错，不并行起两个线程。
+            if let Some(handle) = st.worker.take() {
+                if handle.is_finished() {
+                    // N3：不要静默丢弃 join 错误——线程 panic 过就记一条日志。
+                    if let Err(e) = handle.join() {
+                        let msg = format!("上一后台线程以 panic 结束：{}", panic_payload(&e));
+                        st.push_log("error", msg);
+                    }
+                } else {
+                    st.worker = Some(handle);
+                    return Err("上一后台线程仍在退出，请稍后再试".to_string());
+                }
+            }
+            st.pending_pause = None;
+            st.pending_step = false;
+            st.pending_hot_config = None;
+            st.config_pending = false;
+            st.config_applied = None;
+            st.session_generation = st.session_generation.saturating_add(1);
+            st.worker_activity = WorkerActivity::Waiting;
+            st.capture_active = None;
+            st.ocr_tier_active = None;
+            st.pending_scenario = None;
+            st.starting = true;
+            st.stop = Arc::new(AtomicBool::new(false));
+            Arc::clone(&st.stop)
+        };
+        // 先停独立预览再进 start_inner，避免 worker_loop 与预览线程并发抢占游戏窗口捕获器。
+        let outcome = self.stop_standalone_preview()
+            .and_then(|()| self.start_inner(scenario_id, run, &stop, resume));
+        if outcome.is_err() {
+            let mut st = lock(&self.state);
+            st.starting = false;
+            st.pending_hot_config = None;
+            st.config_pending = false;
+        }
+        outcome
+    }
+
+    /// R1 启动门禁拒绝：原因同时写进日志与 `last_error`（前端挂机页/首页
+    /// 以“最近错误”展示），再随 `Err` 返回给前端（启动按钮处显示“启动失败：…”）。
+    /// 只写一次：`note_error` 本身已进环（并写文件、发事件），再补一句
+    /// `self.log("error", …)` 会让同一句话在日志里出现两行、前端弹两个
+    /// 一样的 toast（复验 §四-3）。只在 `start_inner` 开头、引擎/工作线程
+    /// 建出来之前调——拒绝后无半启动状态。
+    /// Windows-only（门禁本身只在 Windows 编译），Linux 上无调用方。
+    #[cfg(target_os = "windows")]
+    pub(super) fn refuse_start(&self, msg: &str) -> String {
+        lock(&self.state).note_error(msg.to_string());
+        msg.to_string()
+    }
+
+    /// `start` 的后半段（`starting` 已置起）：建引擎 → 注册热键 →
+    /// 起 worker 线程。成功时在 `state` 锁内落 `running=true` 并清
+    /// `starting`；失败时由调用方清 `starting`。
+    ///
+    /// R1 启动门禁（Windows）：最小化拒绝 + 手柄后端可用性校验都落在这里、
+    /// 引擎与工作线程建出来之前——拒绝后无半启动状态，`running` 仍为 false。
+    pub(super) fn start_inner(
+        &self,
+        scenario_id: &str,
+        run: Option<Arc<collection::Collector>>,
+        stop: &Arc<AtomicBool>,
+        resume: bool,
+    ) -> Result<BotStatus, String> {
+        let check_cancel = |st: &HostState| {
+            startup_result(st, stop, run.as_deref().is_some_and(collection::Collector::is_cancelled))
+        };
+        check_cancel(&lock(&self.state))?;
+        let mut cfg = self.load_config();
+        if lock(&self.state).rotation_owner.is_some() {
+            if cfg.load_failed || cfg.dry_run || !(cfg.steam_rotation_enabled || cfg.task_queue_enabled) {
+                return Err("任务队列已关闭，或影子模式／配置错误阻止了启动".into());
+            }
+        }
+        let saved = if resume {
+            let cp = lock(&self.state).resume_checkpoint.clone();
+            Some(cp.filter(|p| p.valid(&cfg, scenario_id))
+                .ok_or("断点已失效，请核对 Steam 账号和停止场次后重新开始")?)
+        } else { None };
+        // Ignore already saved legacy handoff without deleting it from older configs.
+        cfg.weekly.after_complete_module.clear();
+        if let Some(run) = run.as_ref() {
+            if run.is_cancelled() {
+                return Err("采集已取消。".into());
+            }
+            if cfg.dry_run {
+                return Err("影子模式已开启，关闭后才能开始实机采集。".into());
+            }
+            cfg = collection::session_config(cfg);
+        }
+        // R1 启动门禁（Windows）：最小化拒绝 + 手柄后端可用性校验。
+        #[cfg(target_os = "windows")]
+        {
+            // ① 游戏窗口已最小化：WGC 抓不到最小化窗口，带 hwnd=0 启动
+            // 只会 20s 一次重建失败、运行条却显示“运行中”空转（复验报告 §二附注）。
+            // 游戏根本没启动时不拦（hwnd=0 + auto 探测链是既有容忍行为，
+            // 用户可先启动挂机再拉起游戏）；只拦“已判定最小化”这一态。
+            if crate::tools::find_game_window().is_none() && crate::tools::game_window_minimized() {
+                return Err(self.refuse_start(
+                    "游戏窗口已最小化（WGC 无法捕获最小化窗口），请先还原窗口再启动挂机",
+                ));
+            }
+        }
+        // ② 手柄后端可用性（见 `check_pad_backend_gate` 的核实注释）：
+        // `Err` = 不可用，直接拦启动；`Ok(Some(warn))` = 无法核实（如定位不到
+        // 游戏目录），放行但把警告顶到状态栏（下面与 GPU 警告合并进 `st.warnings`）。
+        #[cfg(target_os = "windows")]
+        let pad_gate_warning = match check_pad_backend_gate(self, cfg.pad.backend) {
+            Ok(warn) => warn,
+            Err(msg) => return Err(self.refuse_start(&msg)),
+        };
+        // G-虚拟显示器：确保显示器在工作循环（后台线程）里做，不在
+        // start_inner（UI 线程）里做——安装/激活最长等 35s+，不能卡界面。
+        // 工作循环的 G24 停靠块里按配置决定虚拟屏还是屏外停靠。
+        // G35：AutoLaunchGame——启动时自动拉起游戏（失败只记 warn，不挡启动）。
+        // Rotation already prepared a game under the verified target session.
+        check_cancel(&lock(&self.state))?;
+        if cfg.auto_launch_game && lock(&self.state).rotation_owner.is_none() {
+            match crate::tools::try_launch_game(&cfg) {
+                Ok(msg) => self.log("info", format!("自动拉起游戏：{msg}")),
+                Err(e) => self.log("warn", format!("自动拉起游戏失败（挂机继续）：{e}")),
+            }
+        }
+        let muted_notice = !cfg.notify.system_notifications;
+        let cfg_for_notify = cfg.clone();
+        let mut engine = BotEngine::new(cfg);
+        if let Some(run) = run.as_ref() {
+            engine.enable_collection_guard(run.is_first_step());
+        }
+        for scenario in all_scenarios() {
+            engine.register(scenario);
+        }
+        if !engine.set_active(scenario_id) {
+            return Err(format!("场景 {scenario_id} 已注册但切换失败"));
+        }
+        engine.reset_session();
+        if let Some(cp) = &saved {
+            if !cp.valid(engine.config(), scenario_id) || !engine.restore_completed_matches(cp.completed, cp.key) {
+                return Err("断点与当前任务不匹配".into());
+            }
+        }
+        // G12: restore pending totals across sessions, not a stale disk copy.
+        // No filesystem writes on the engine thread.
+        if run.is_none() {
+            let writer = self.stats_writer.get_or_init(|| {
+                match DailyStatsWriter::new(&daily_stats_path(&self.data_dir)) {
+                    Ok(writer) => Some(writer),
+                    Err(err) => {
+                        self.log("warn", &format!("无法启动每日统计写盘线程：{err}"));
+                        None
+                    }
+                }
+            });
+            if let Some(writer) = writer {
+                engine.set_daily_stats_writer(writer.clone(), local_utc_offset_secs());
+            }
+        }
+        // N17：热键注册。Windows 上调 `GlobalHotkey::register`
+        //（WH_KEYBOARD_LL + 消息泵线程）；实例留在 `state.hotkey` 里随
+        // 会话存活，worker 循环每拍 `poll_hotkey` 消费；失败记 Warn 日志
+        // 并 `hotkey_available=false` 供前端显示提示芯片。
+        // Linux 上没有全局热键钩子，同样 false。
+        // G35：HDR/独显检测（Windows DXGI，一次；检测不到保持空数组并注明）。
+        // G35：GameAudioMute（挂机静音游戏；失败只记 warn，不挡启动）。
+        let (warnings, gpu_note) = {
+            let exe = std::env::current_exe()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            gpu::detect_warnings(&exe)
+        };
+        if !gpu_note.is_empty() {
+            self.log("info", gpu_note);
+        }
+        // R1-①：门禁无法核实游戏目录时的警告也顶到状态栏（与 GPU 警告同口径；
+        // `mut` 只在 Windows 用得上，写成 cfg 块内 shadowing，避免 Linux 下 unused-mut）。
+        #[cfg(target_os = "windows")]
+        let warnings = match pad_gate_warning {
+            Some(w) => {
+                let mut warnings = warnings;
+                warnings.push(w);
+                warnings
+            }
+            None => warnings,
+        };
+        for w in &warnings {
+            self.log("warn", w.clone());
+        }
+        // N5：与 v2-bot 约定的接口已落地——把 `execute` 里的长 Wait
+        // 切成 ≤50ms 小片检查同一份 stop flag：`bot_stop` 置位后，
+        // 当前动作最晚 50ms 内中断并先发中性状态，线程不再被最长 4s
+        // 的 Wait 拖住；worker 循环的退出条件也用同一份 flag。
+        engine.set_stop_flag(Arc::clone(stop));
+        let pause_signal = Arc::new(AtomicBool::new(false));
+        engine.set_pause_requested_flag(Arc::clone(&pause_signal));
+        // 任务 7：PerfTrace 接线——引擎每 60s 的分段耗时经宿主日志通道
+        // 进内存环（UI 日志页可见）+ 文件日志。锁序与现有代码一致
+        //（引擎 → state，`apply_hot_config` 处同序嵌套）；`push_log` 内
+        // 只做入环 + 事件发射 + 写盘入队，不阻塞 worker 线程。
+        let perf_state = Arc::clone(&self.state);
+        engine.set_perf_trace_sink(Box::new(move |line: &str| {
+            // 与 C 版一样，原文只在 Debug 文件里，实时面板不刷 OCR。
+            if line.starts_with("[OCR原文] ") || line.starts_with("[决策] ") {
+                file_log::write("debug", line);
+            } else {
+                lock(&perf_state).push_log("info", line);
+            }
+        }));
+        let worker_phase = engine.phase_probe();
+        {
+            let mut st = lock(&self.state);
+            check_cancel(&st)?;
+            {
+                let mut ring = lock(&self.frame_ring);
+                ring.begin_session(st.session_generation, engine.config().learning.diagnostic_replay);
+                if let Some(perf) = &ring.performance {
+                    engine.set_session_performance(Arc::clone(perf));
+                }
+            }
+            st.pause_signal = pause_signal;
+            st.worker_phase = worker_phase;
+            st.paused = false;
+            st.engine_stopped = false;
+            #[cfg(windows)]
+            { st.rotation_completed = false; }
+            st.active_scenario = Some(scenario_id.to_string());
+            st.resume_account = saved.as_ref().map(checkpoint::Checkpoint::account_id);
+            st.resume_checkpoint = None;
+            st.matches_done = engine.matches_done();
+            st.key_matches = engine.key_matches_done();
+            if saved.is_some() {
+                st.push_log("info", format!("已恢复 {scenario_id} 场次进度，重新识别当前页面"));
+            }
+            st.skipped_matches = 0;
+            st.maxed_count = 0;
+            st.division = 0;
+            st.rating = 0;
+            st.last_action = None;
+            st.last_screen = None;
+            st.current_match_id = None;
+            st.navigation.clear();
+            st.last_error = None;
+            st.stop_reason = None;
+            st.warnings = warnings;
+            st.session_start = Some(SystemTime::now());
+            st.session_terminal_written = false;
+            st.push_log_full(
+                "info",
+                LogFields {
+                    module: Some("bot_host"),
+                    kind: Some("lifecycle"),
+                    action: Some("start"),
+                    session_id: Some(scenario_id.to_string()),
+                    ..Default::default()
+                },
+                format!("启动场景 {scenario_id}"),
+            );
+            // G31 会话开始行（与终态行配对，检测非正常退出用）：
+            // 进环 + 发事件 + 写文件，随后 fsync（终态锚点不能丢）。
+            st.push_log_full(
+                "info",
+                LogFields {
+                    module: Some("bot_host"),
+                    kind: Some("lifecycle"),
+                    action: Some("start"),
+                    session_id: Some(scenario_id.to_string()),
+                    ..Default::default()
+                },
+                format!(
+                    "{}：场景 {scenario_id} · 版本 {} · pid {} ===",
+                    file_log::SESSION_START_MARKER,
+                    crate::app_version::current(),
+                    std::process::id()
+                ),
+            );
+        }
+        if !resume { checkpoint::clear(&self.data_dir); }
+        file_log::sync();
+        // G23：通知会话开始（摘要正文由宿主拼：当前状态快照）。
+        let state_for_summary = Arc::clone(&self.state);
+        self.notify.session_start(
+            cfg_for_notify,
+            Arc::new(move || {
+                let st = lock(&state_for_summary);
+                format!(
+                    "状态：{} · 场次 {}（关键 {}）· 满级 {}",
+                    if st.running { "运行中" } else { "已停" },
+                    st.matches_done,
+                    st.key_matches,
+                    st.maxed_count
+                )
+            }),
+            Arc::new(|level, msg| {
+                // 推送层的 warn 回落到运行日志（不递归进 Feed）。
+                file_log::write(level, msg);
+            }),
+        );
+        let idle_engine = Arc::clone(&self.engine);
+        let state = Arc::clone(&self.state);
+        let data_dir = self.data_dir.clone();
+        let ring = Arc::clone(&self.frame_ring);
+        let notify = Arc::clone(&self.notify);
+        let sampling = Arc::clone(&self.sampling);
+        let diagnostics = Arc::clone(self.diagnostics.get_or_init(|| {
+            Arc::new(diagnostics::DiagnosticWriter::new(data_dir.clone(), &state))
+        }));
+        #[cfg(windows)]
+        let archive = self.match_archive.get_or_init(|| {
+            let status = Arc::downgrade(&state);
+            match match_archive::MatchArchive::start(data_dir.join("matches.jsonl"), move |msg| {
+                if let Some(status) = status.upgrade() {
+                    lock(&status).push_log("warn", msg);
+                } else {
+                    file_log::write("warn", &msg);
+                }
+            }) {
+                Ok(writer) => Some(writer),
+                Err(err) => {
+                    self.log("warn", format!("无法启动对局归档线程：{err}"));
+                    None
+                }
+            }
+        }).clone();
+        let mute_game = engine.config().audio.mute_game;
+        let (registered, muted) = if check_cancel(&lock(&self.state)).is_ok() {
+            let registered = self.register_hotkey(&engine);
+            let muted = mute_game && check_cancel(&lock(&self.state)).is_ok();
+            if muted {
+                let (ok, msg) = audio::set_game_muted(true);
+                self.log(if ok { "info" } else { "warn" }, msg);
+            }
+            (registered, muted)
+        } else {
+            (false, false)
+        };
+        let spawned = {
+            let mut st = lock(&self.state);
+            // The final check and publication use the same mutex as stop.
+            let admission = check_cancel(&st);
+            admission.and_then(|()| {
+                let worker_state = Arc::clone(&state);
+                let worker_stop = Arc::clone(stop);
+                let handle = thread::Builder::new()
+                    .name("v2-bot-worker".into())
+                    .spawn(move || {
+                        let previous_engine = { lock(&idle_engine).take() };
+                        drop(previous_engine);
+                        let owned = Arc::new(Mutex::new(Some(engine)));
+                        worker_loop(
+                            Arc::clone(&owned), worker_state, worker_stop, data_dir, ring, notify,
+                            sampling, diagnostics, run,
+                            #[cfg(windows)]
+                            archive,
+                        );
+                        *lock(&idle_engine) = lock(&owned).take();
+                    })
+                    .map_err(|e| format!("无法启动挂机线程：{e}"))?;
+                st.running = true;
+                st.hotkey_available = registered;
+                st.worker = Some(handle);
+                st.starting = false;
+                Ok(())
+            })
+        };
+        if let Err(error) = spawned {
+            if muted {
+                let (ok, msg) = audio::set_game_muted(false);
+                self.log(if ok { "info" } else { "warn" }, msg);
+            }
+            self.notify.session_stop();
+            let cancelled = stop.load(Ordering::Acquire)
+                || lock(&self.state).rotation_owner.as_ref()
+                    .is_some_and(|owner| owner.load(Ordering::Acquire))
+                || error == "采集已取消。";
+            if !cancelled {
+                lock(&self.state).note_error(error.clone());
+            }
+            let reason = if cancelled { StopReason::UserStop } else { StopReason::WorkerStartFailed };
+            finish_worker(&state, stop, reason);
+            return Err(error);
+        }
+        self.notify
+            .session_started(&format!("场景 {scenario_id} 已启动"));
+        // B5：开始事件直发一条系统通知（用户主动操作、每会话一次，
+        // 不走 Feed 的合并/配额；只受 SystemNotifications 总开关管辖）。
+        if !muted_notice {
+            self.notify_system("▶ 挂机已启动", &format!("场景 {scenario_id} 已启动"));
+        }
+        Ok(self.status())
+    }
+
+    pub(super) fn register_hotkey(&self, engine: &BotEngine) -> bool {
+        match refresh_session_hotkey(&self.state, &engine.config().hotkey) {
+            Ok(()) => lock(&self.state).hotkey_available,
+            Err(error) => {
+                self.log("warn", error);
+                false
+            }
+        }
+    }
+
+    /// 停止：置停止标志 → 最多等 `STOP_JOIN_TIMEOUT` join 线程（超时则放弃
+    /// join 但标记已停，线程靠停止标志自行退出——N5：`set_stop_flag` 已接线，
+    /// `execute` 里的长 Wait 切成 ≤50ms 小片检查同一份 flag，置位后最晚
+    /// 50ms 内中断；`run_step` 的感知段（OCR+YOLO）在取帧后/执行前各有
+    /// 一次停标志检查，不会刚置位又花一拍才退出；`do_restart_game` 的
+    /// 等窗 120s 也已改为可打断，join 不用再为重启兜底；超时仍未退出的
+    /// 线程靠 flag 自行退出，句柄留待下次 `bot_start` 时回收）。
+    /// 未在跑时直接返回当前状态。另推停机通知 + 结束通知会话 + 取消游戏静音。
+    pub fn stop(&self) -> BotStatus {
+        if let Some(run) = lock(&self.state).collection.as_ref().filter(|r| r.is_running()) {
+            run.cancel();
+        }
+        self.stop_game_session()
+    }
+
+    pub(super) fn stop_game_session(&self) -> BotStatus {
+        let status = stop_inner(&self.state, &self.notify);
+        // The active startup/worker still owns resources. Do not restore
+        // physical devices from a stop request that has not finished.
+        if status.stop_pending {
+            return status;
+        }
+        // 终态行由 `finish_worker` 按原因写，这里不再事后补孤零零的“已停止”。
+        // G10-③：工作循环结束时也会恢复一次（引擎自停路径）；这里再调一次
+        // 是幂等的（无记录直接返回），覆盖降级循环 / 循环已提前退出的路径。
+        self.restore_pending_pads("停止后");
+        status
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(super) fn collection_worker_busy(&self) -> bool {
+        let st = lock(&self.state);
+        st.running || st.stopping || st.starting || st.worker_live() || st.rotation_owner.is_some()
+    }
+
+    pub(crate) fn begin_update_quiesce(&self) -> Result<UpdateQuiesce<'_>, String> {
+        let mut st = lock(&self.state);
+        if st.updating || st.starting || st.stopping || st.rotation_owner.is_some()
+            || st.collection.as_ref().is_some_and(|r| r.is_running())
+        {
+            return Err("挂机或采集正在运行，请稍后再安装更新".to_string());
+        }
+        st.updating = true;
+        Ok(UpdateQuiesce(self))
+    }
+
+    pub(crate) fn quiesced_for_update(&self) -> bool {
+        let st = lock(&self.state);
+        if !st.updating || st.running || st.starting || st.stopping
+            || st.worker_live()
+        {
+            return false;
+        }
+        // Same state → preview order as preview_start.
+        lock(&self.preview).as_ref().is_none_or(|entry| entry.handle.is_finished())
+    }
+
+    /// Check after the gameplay worker has exited, while the update quiesce
+    /// guard prevents new sessions. Never wait under a host lock.
+    pub(crate) fn stats_write_pending(&self) -> bool {
+        #[cfg(windows)]
+        if self.match_archive.get().and_then(Option::as_ref)
+            .is_some_and(|archive| !archive.wait_until_empty(Duration::ZERO))
+        {
+            return true;
+        }
+        self.stats_writer.get().and_then(Option::as_ref)
+            .is_some_and(|writer| !writer.wait_until_saved(Duration::ZERO))
+    }
+
+    /// 关闭应用前的完整收尾（主窗口关闭时由 `main.rs` 调用）。
+    ///
+    /// 之前点关闭后进程还留在任务管理器里：只要还有别的窗口（独立预览 /
+    /// 日志窗口）没关，"最后一个窗口关闭即退出"就不会触发，进程连同后台
+    /// 线程（工作循环 / 独立预览 / LAN 服务 / 网络监控）一起挂在那里，
+    /// 下次安装还会被它占住 exe。这里把该停的都停掉、把停靠在屏外的游戏
+    /// 窗口拉回来，再由调用方 `app.exit(0)` 结束进程。
+    pub fn shutdown(&self) {
+        // 工作循环：置停止位并等它收尾（停靠还原在 worker 退出路径里做，
+        // 单次最长等 5s，超时只记日志不卡死）。
+        let _ = self.stop();
+        if let Some(Some(writer)) = self.stats_writer.get() {
+            if !writer.wait_until_saved(Duration::from_millis(300)) {
+                self.log("warn", "关闭前等待每日统计写盘超时");
+            }
+        }
+        #[cfg(windows)]
+        if let Some(Some(archive)) = self.match_archive.get() {
+            if !archive.wait_until_empty(Duration::from_millis(300)) {
+                self.log("warn", "关闭前等待对局归档写盘超时");
+            }
+        }
+        // 独立预览线程自己持着捕获器，不停会一直抓帧。
+        let _ = self.stop_standalone_preview();
+        // LAN 监控服务 + 网络监控线程。
+        let _ = self.stop_lan_server();
+        let _ = self.stop_net_monitor();
+        // 手柄：把临时禁用的物理手柄恢复回去（未运行过也调一次，幂等）。
+        self.restore_pending_pads("关闭应用时");
+        // 兜底：worker 若在 join 超时内没退，停靠的窗口可能还停在屏外。
+        #[cfg(target_os = "windows")]
+        {
+            let _ = crate::tools::rescue_game_window_inner(self.data_dir(), false);
+        }
+    }
+
+    /// Requests are acknowledged by the worker, never by assuming the engine responded.
+    pub fn pause(&self) -> BotStatus {
+        request_pause_inner(&self.state, true)
+    }
+
+    pub fn resume(&self) -> BotStatus {
+        request_pause_inner(&self.state, false)
+    }
+
+    /// 单步：仅暂停确认后有效，最多保留一个待处理请求。
+    pub fn step_once(&self) -> BotStatus {
+        step_inner(&self.state)
+    }
+
+    /// 切场景（运行中或已停机但引擎还在时均可；未启动过则报错）。
+    pub fn switch_scenario(&self, scenario_id: &str) -> Result<BotStatus, String> {
+        if find_module(scenario_id).is_none() {
+            return Err(format!("未注册的场景 id：{scenario_id}"));
+        }
+        let mut st = lock(&self.state);
+        if st.rotation_owner.is_some() {
+            return Err("自动换号期间请先停止，再切换场景。".into());
+        }
+        if st.collection.as_ref().is_some_and(|run| run.is_running()) {
+            return Err("全流程采集运行中，不能切换场景。".to_string());
+        }
+        if st.starting || st.stopping || st.updating
+            || (st.running && st.stop.load(Ordering::Acquire))
+        {
+            return Err("挂机正在切换状态，请稍后再试".to_string());
+        }
+        if st.running {
+            st.pending_scenario = Some(scenario_id.to_string());
+            st.pending_step = false;
+            st.pause_signal.store(true, Ordering::Release);
+        } else {
+            if st.worker_live() {
+                return Err("后台线程仍在退出，请稍后再试".to_string());
+            }
+            let mut guard = lock(&self.engine);
+            let Some(e) = guard.as_mut() else {
+                return Err("尚未启动，请先启动".to_string());
+            };
+            let from = e.active_scenario_id().map(str::to_string);
+            if !e.set_active(scenario_id) {
+                return Err(format!("场景 {scenario_id} 已注册但切换失败"));
+            }
+            st.confirm_scenario_switch(scenario_id, from.as_deref());
+        }
+        drop(st);
+        Ok(self.status())
+    }
+}

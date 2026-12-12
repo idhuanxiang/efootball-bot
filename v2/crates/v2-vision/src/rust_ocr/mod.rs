@@ -249,11 +249,10 @@ impl RustOcr {
         // can change ORT scores on CPUs with different vector kernels.
         let mut pending = Vec::new();
         let mut output = Vec::new();
-        let mut start = 0;
         for batch in self.lines.chunk_by(|a,b| a.padded_width == b.padded_width)
             .flat_map(|bucket| bucket.chunks(self.profile.batch_size))
         {
-            let cached = incremental.then(|| self.cache.batch(frame, start, batch)).flatten();
+            let cached = incremental.then(|| self.cache.batch(frame, batch)).flatten();
             if let Some(words) = cached {
                 times.cached += batch.len();
                 output.push(words);
@@ -261,7 +260,6 @@ impl RustOcr {
                 pending.push((output.len(), batch));
                 output.push(Vec::new());
             }
-            start += batch.len();
         }
         if let Some(pool) = self.pool.as_ref().filter(|_| pending.len() > 1) {
             recognize_parallel(pool, frame, image, &mut self.recognizer, &mut self.tensor,

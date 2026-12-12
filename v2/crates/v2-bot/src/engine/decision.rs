@@ -1,0 +1,585 @@
+use super::*;
+
+impl BotEngine {
+    // ---- 纯决策：派发 ----
+
+    /// 一轮决策：按「弹窗（专属页除外）> 场景 > MatchBrain > IdleTap」派发。
+    /// 纯函数（不碰手柄、不做 I/O），便于离线单测。
+    /// 每轮先做比赛会话观察（B3）：终场记账不依赖派发走到哪一支。
+    pub fn tick(&mut self, obs: &Observation) -> BotAction {
+        self.tick_with_fragment_reread(obs, true, &mut |_| None)
+    }
+
+    pub(super) fn foreground_notice_ocr_due(&self, mostly_black: bool, now: Instant) -> bool {
+        !self.paused && !mostly_black && self.popup.foreground_notice_pending()
+            && self.last_ocr_attempt_at.is_none_or(|at|
+                now.saturating_duration_since(at) >= Duration::from_millis(VERIFIED_POPUP_RECHECK_MS))
+    }
+
+    pub(super) fn match_popup_fast_context(&self) -> bool {
+        !self.match_brain.login_recovery()
+            && (self.match_active() || self.match_brain.in_settlement_chain()
+                || self.match_brain.in_match_recently())
+    }
+
+    pub(super) fn watch_verified_popup_confirm(&mut self, action: BotAction) -> BotAction {
+        if action.is_confirm() && action.wait_ms() == ORDINARY_CONFIRM_WAIT_MS {
+            self.confirm_pacing = ConfirmPacing::VerifiedReplay;
+            return action.with_wait(VERIFIED_POPUP_RECHECK_MS);
+        }
+        action
+    }
+
+    // Replay modal waits run after reconnect arbitration. The cutscene
+    // wait uses the same evaluator before any scenario/session step.
+    pub(super) fn wait_after_popup_confirm(
+        &mut self, page: PageKind, obs: &Observation, fresh_ocr: bool,
+    ) -> Option<BotAction> {
+        self.confirm_observation_wait(ConfirmPacing::VerifiedReplay, page, obs, fresh_ocr, Instant::now())
+    }
+
+    pub(super) fn confirm_observation_wait(
+        &mut self, policy: ConfirmPacing, page: PageKind,
+        obs: &Observation, fresh_ocr: bool, now: Instant,
+    ) -> Option<BotAction> {
+        let watch = self.confirm_watch.filter(|watch| watch.policy == policy)?;
+        let remaining = watch.expires.saturating_duration_since(now);
+        if remaining.is_zero() || self.remembered_match_destination(page, obs, fresh_ocr) {
+            self.confirm_watch = None;
+            return None;
+        }
+        Some(BotAction::Wait(policy.recheck_ms().min(remaining.as_millis() as u64 + 1)))
+    }
+
+    pub(super) fn confirmed_match_destination(page: PageKind, obs: &Observation, fresh_ocr: bool) -> bool {
+        if !fresh_ocr || obs.evidence_stale || obs.mostly_black
+            || obs.probes.unlabelled_popup_button || !obs.popup_buttons.is_empty()
+        {
+            return false;
+        }
+        let positive_destination = match page {
+            PageKind::InMatch => obs.probes.pitch_like && crate::match_brain::has_live_match_hud(obs),
+            PageKind::FullTime => crate::match_brain::is_settlement_evidence(obs),
+            _ => false,
+        };
+        positive_destination && !crate::match_brain::is_replay_cutscene(obs)
+            && !crate::match_brain::is_skip_overlay(obs)
+    }
+
+    pub(super) fn remembered_match_destination(
+        &mut self, page: PageKind, obs: &Observation, fresh_ocr: bool,
+    ) -> bool {
+        // The same capture key is required even when the text was already read
+        // during the mandatory input gap. Changed/invalid pixels never inherit it.
+        let exact_read = self.confirmed_after_release.is_some()
+            && self.confirmed_after_release == self.last_ocr_frame;
+        let confirmed = Self::confirmed_match_destination(page, obs, fresh_ocr || exact_read);
+        self.confirmed_after_release = if confirmed { self.last_ocr_frame } else { None };
+        confirmed
+    }
+
+    pub(super) fn input_gap_left(&self, now: Instant) -> Duration {
+        self.next_input_at.map_or(Duration::ZERO, |ready| ready.saturating_duration_since(now))
+    }
+
+    pub(super) fn gap_observation_wait(
+        &mut self, frame_page: &FramePage<'_>, fresh_ocr: bool, now: Instant,
+    ) -> Option<BotAction> {
+        let gap = self.input_gap_left(now);
+        if gap.is_zero() {
+            self.next_input_at = None;
+            return None;
+        }
+        if self.confirm_watch.is_some() {
+            let obs = frame_page.obs;
+            self.remembered_match_destination(frame_page.get(&self.match_brain), obs, fresh_ocr);
+        }
+        Some(BotAction::Wait(CUTSCENE_RECHECK_MS.min(gap.as_millis() as u64 + 1)))
+    }
+
+    pub(super) fn can_watch_cutscene_confirm(
+        &self, page: PageKind, obs: &Observation, action: &BotAction,
+    ) -> bool {
+        action.is_confirm() && action.wait_ms() == CUTSCENE_CONFIRM_WAIT_MS
+            && matches!(page, PageKind::InMatch | PageKind::HasConfirm | PageKind::Unknown)
+            && self.match_popup_fast_context()
+            && !obs.evidence_stale && !obs.mostly_black
+            && !obs.probes.unlabelled_popup_button && obs.popup_buttons.len() < 2
+            && !crate::match_brain::is_game_settings_dialog(obs)
+            && !crate::match_brain::is_difficulty_choice(obs)
+            && !crate::match_brain::is_login_reward_overlay(obs)
+            && (crate::match_brain::is_replay_cutscene(obs) || crate::match_brain::is_skip_overlay(obs))
+    }
+
+    /// In an already active match, a clear skip/continue needs only the current
+    /// frame. An unclassified pitch transition may try A through the same
+    /// existing post-release watch, never through a queued series of presses.
+    pub(super) fn fast_match_transition_confirm(
+        &mut self, page: PageKind, obs: &Observation, fresh_ocr: bool,
+    ) -> Option<BotAction> {
+        use crate::match_brain::{
+            has_live_match_hud, is_difficulty_choice, is_game_settings_dialog,
+            is_login_reward_overlay, is_settlement_evidence,
+            UNKNOWN_CUTSCENE_MAX_WORDS,
+        };
+
+        if !fresh_ocr
+            || !self.match_active()
+            || !self.match_brain.in_match_recently()
+            || self.match_brain.in_settlement_chain()
+            || self.match_brain.login_recovery()
+            || !matches!(page, PageKind::InMatch | PageKind::Unknown | PageKind::HasConfirm)
+            || obs.evidence_stale || obs.mostly_black
+            || obs.probes.unlabelled_popup_button
+            || has_live_match_hud(obs)
+            || self.match_brain.replay_button_count(obs) >= 2
+            || obs.popup_buttons.iter().any(|button| !button.is_confirm)
+            || is_difficulty_choice(obs) || is_game_settings_dialog(obs)
+            || is_login_reward_overlay(obs) || is_settlement_evidence(obs)
+            || obs.contains_any(&[
+                "跳过比赛", "取消", "退出", "放弃", "重新开始", "付款", "购买", "领取",
+                "skip match", "cancel", "quit match", "restart match",
+            ])
+        {
+            return None;
+        }
+
+        let replay_title = obs.contains_any(&["进球回放", "精彩回放", "比赛回放"]);
+        let clear_prompt = obs.words.iter().chain(obs.merged_words().iter()).any(|word| {
+            if word.y + word.h * 0.5 < 0.68 {
+                return false;
+            }
+            let token = crate::ocr_norm::normalize_text(&word.text).to_ascii_lowercase();
+            matches!(token.as_str(), "跳过" | "skip" | "按任意键")
+                || ((replay_title || obs.probes.pitch_like) && matches!(
+                    token.as_str(), "继续" | "继续比赛" | "点击继续" | "continue"
+                ))
+        }) || (replay_title && obs.popup_buttons.iter().any(|button| {
+            matches!(button.label.as_str(), "继续" | "确认" | "确定" | "確定" | "ok" | "confirm")
+        }));
+        let unknown_pitch_transition = page == PageKind::Unknown
+            && obs.probes.pitch_like && !obs.probes.mostly_light_page
+            && !obs.probes.dialog_panel_on_black
+            && self.match_brain.replay_button_count(obs) == 0
+            && (1..=UNKNOWN_CUTSCENE_MAX_WORDS).contains(&obs.word_count());
+        if !clear_prompt && !unknown_pitch_transition {
+            return None;
+        }
+
+        self.title_grace.clear();
+        self.confirm_pacing = ConfirmPacing::Cutscene;
+        Some(BotAction::Confirm.with_wait(CUTSCENE_CONFIRM_WAIT_MS))
+    }
+
+    pub(super) fn cutscene_observation_wait(
+        &mut self, frame_page: &FramePage<'_>, fresh_ocr: bool, now: Instant,
+    ) -> Option<BotAction> {
+        // Avoid classifying every tick just to discover no watch is armed.
+        self.confirm_watch.filter(|watch| watch.policy == ConfirmPacing::Cutscene)?;
+        self.confirm_observation_wait(
+            ConfirmPacing::Cutscene, frame_page.get(&self.match_brain), frame_page.obs, fresh_ocr, now,
+        )
+    }
+
+    pub(super) fn tick_with_fragment_reread(
+        &mut self, obs: &Observation, fresh_ocr: bool,
+        reread: &mut crate::scenario::FragmentReread<'_>,
+    ) -> BotAction {
+        self.tick_frame(&FramePage::new(obs), fresh_ocr, reread)
+    }
+
+    pub(super) fn tick_frame(
+        &mut self, frame_page: &FramePage<'_>, fresh_ocr: bool,
+        reread: &mut crate::scenario::FragmentReread<'_>,
+    ) -> BotAction {
+        let obs = frame_page.obs;
+        self.confirm_pacing = ConfirmPacing::Ordinary;
+        self.foreground_notice_confirm_this_tick = false;
+        if self.stopped {
+            // G12：停止时每日统计 end_session 落盘（幂等：无会话时只刷盘）。
+            self.end_daily_session();
+            return BotAction::Nothing;
+        }
+        if self.paused && !self.step_once {
+            return BotAction::Nothing;
+        }
+        // During this window the engine may observe, but must not move any
+        // scenario/session state or retry A until the new destination is proven.
+        let now = Instant::now();
+        if let Some(wait) = self.gap_observation_wait(frame_page, fresh_ocr, now)
+            .or_else(|| self.cutscene_observation_wait(frame_page, fresh_ocr, now))
+        {
+            if self.paused { self.step_once = false; }
+            return wait;
+        }
+        // 不把旧词块/检测与新像素混用。等当前帧完成推理后，才让场景推进
+        // 状态或消费队列（仅在 execute 丢弃按键会让状态机误认为已执行）。
+        if obs.evidence_stale && !obs.mostly_black {
+            return BotAction::Wait(100);
+        }
+        if self.paused {
+            // 单步：消费掉请求，跑一轮决策，本轮结束后仍处于暂停。
+            self.step_once = false;
+        }
+
+        // 黑帧门控：捕获全黑时不识别不按键（单帧黑只是过场闪黑）。
+        if obs.mostly_black {
+            self.clear_liveness();
+            // An actual black transition belongs to the capture recovery
+            // path; it doesn't consume any ambiguity retries.
+            self.black_streak += 1;
+            // 契约 4 ParkedBlindWatch：连续 3 帧全黑且每次观察间隔 ≥1s
+            // → 置恢复请求（宿主消费后恢复游戏窗口）；200ms 常态节拍下
+            // 间隔 <1s，计数恒为 1，不会误触发。
+            let now = Instant::now();
+            let gap_ok = self
+                .park_last_seen_at
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1));
+            self.park_last_seen_at = Some(now);
+            if gap_ok {
+                self.park_blind_count += 1;
+            } else {
+                self.park_blind_count = 1;
+            }
+            if self.park_blind_count >= 3 {
+                self.park_restore_requested = true;
+                self.park_blind_count = 0;
+            }
+            return if self.black_streak >= BLACK_STREAK_SUSTAINED {
+                BotAction::Wait(1000)
+            } else {
+                BotAction::Wait(350)
+            };
+        }
+        self.black_streak = 0;
+        self.park_blind_count = 0;
+        self.park_last_seen_at = None;
+
+        // G08：自家窗口遮挡游戏画面时整帧丢弃，本拍什么都不做。
+        if looks_like_own_gui(obs) {
+            return BotAction::Nothing;
+        }
+
+        // 比赛会话跟踪：开赛/终场/超时判定 + 场次记账（B3），与派发无关。
+        // G01：分类走带探针的入口。
+        let page = frame_page.get(&self.match_brain);
+        if !matches!(page, PageKind::Unknown | PageKind::Black | PageKind::HasConfirm)
+            && !obs.probes.dialog_panel_on_black
+        {
+            self.popup.clear_regular_dialog();
+        }
+        self.last_page = page;
+        if page == PageKind::InMatch && obs.probes.pitch_like && !obs.probes.mostly_light_page {
+            self.steady_in_match_streak = self.steady_in_match_streak.saturating_add(1);
+        } else {
+            self.steady_in_match_streak = 0;
+        }
+        self.record_page_history(page);
+        self.match_brain.observe_page(page, obs);
+        self.observe_match_session(page, obs);
+
+        // G15①：比赛中满级提示（OCR 含“满级”+ 60s 节流 → maxed_count）。
+        if page == PageKind::InMatch && obs.contains_joined("满级") {
+            let now = Instant::now();
+            if self
+                .last_maxed_at
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(60))
+            {
+                self.maxed_count += 1;
+                self.last_maxed_at = Some(now);
+            }
+        }
+
+        if !self.stopped && !self.cfg.dry_run {
+            match self.progress.observe(page, obs, Instant::now()) {
+                progress::Status::Running => {}
+                progress::Status::Reopen(evidence) => {
+                    self.diag_logs.push(format!("[进度告警] {evidence} 请求重建当前捕获会话，原因未确认"));
+                    return BotAction::Nothing;
+                }
+                progress::Status::Warn(evidence) => {
+                    let scenario = self.active.map(|i| self.scenarios[i].id()).unwrap_or("-");
+                    self.diag_logs.push(format!("[进度告警] {evidence} 原因未确认（模块={scenario}）"));
+                }
+                progress::Status::Stop(evidence) => {
+                    self.input_not_responding = true;
+                    self.failure_dump_requested = true;
+                    self.stopped = true;
+                    self.stop_note = Some(format!("{INPUT_DEAD_NOTE} 观测：{evidence}"));
+                    return BotAction::Nothing;
+                }
+            }
+        }
+
+        if !self.stopped && !self.paused && !self.cfg.dry_run && !self.collection_guard
+            && fresh_ocr && self.progress.take_review(Instant::now()) && self.try_hub_return(page, obs)
+        {
+            self.diag_logs.push("[进度恢复] 已复核比赛入口和焦点，返回上级重新定位一次".into());
+            return BotAction::Back.with_wait(1200);
+        }
+        if !self.cfg.dry_run && self.progress.hold_input() {
+            return BotAction::Nothing;
+        }
+
+        // G12：每日统计每拍 observe（5s gap 去重、会话基线与 C# 同口径；
+        // 30s 刷盘由 `DailyStatsStore::observe` 内部到期触发）。
+        if self.daily_stats.is_some() {
+            let now = SystemTime::now();
+            let session_start = *self.stats_session_start.get_or_insert(now);
+            // O1：`id()` 本就是 `&'static str`，直接传，不再每拍 `to_string()`。
+            let mode = self.active.map(|i| self.scenarios[i].id()).unwrap_or("");
+            if let Some(store) = self.daily_stats.as_mut() {
+                store.observe(
+                    now,
+                    Some(session_start),
+                    self.matches_done.saturating_sub(self.stats_matches_baseline) as i32,
+                    self.key_matches.saturating_sub(self.stats_key_matches_baseline) as i32,
+                    self.maxed_count as i32,
+                    mode,
+                );
+            }
+        }
+
+        if self.stopped {
+            self.end_daily_session();
+            return BotAction::Nothing;
+        }
+
+        // G16：标题画面宽限（引擎/共享层统一逻辑）：3 分钟内见过比赛流程
+        // 才等（30s 档；赛后链 FullTime 2 分钟内 90s 档），无近期流程立即按 X。
+        if page == PageKind::TitleScreen {
+            let recent_flow = self.match_brain.in_match_recently()
+                || self
+                    .last_league_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(180));
+            let post_match = self
+                .last_fulltime_at
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(120));
+            if self.title_grace.should_wait(recent_flow, post_match) {
+                return BotAction::Wait(2000);
+            }
+        }
+
+        // 掉线重连弹窗（系统级，盖在任何界面上）：引擎层统一拦截。
+        // G14：版式兜底（`dialog_panel_on_black`）连成 2 轮才 Act。
+        let (verdict, text_evidence) = self.reconnect_watch.observe_with_probes(obs, &obs.probes);
+        match verdict {
+            ReconnectVerdict::Act | ReconnectVerdict::Pending
+                if !text_evidence && (obs.probes.unlabelled_popup_button
+                    || PopupBrain::is_current_known_notice(obs, self.active_scenario_id() == Some("intl"))) =>
+            {
+                // Geometry alone must not steal a currently identified dialog.
+                self.reconnect_watch.reset();
+            }
+            ReconnectVerdict::Act => {
+                return self.popup.decide_reconnect(obs);
+            }
+            ReconnectVerdict::Pending => return BotAction::Wait(RECONNECT_PENDING_WAIT_MS),
+            ReconnectVerdict::None => {},
+        }
+
+        if let Some(wait) = self.wait_after_popup_confirm(page, obs, fresh_ocr) {
+            return wait;
+        }
+
+        // 多按钮回放框不能交给场景的排队操作或普通快跳；只认本帧
+        // 已验证的按钮焦点。一般弹窗与画面设置仍用原有仲裁顺序。
+        if self.match_brain.defer_replay_dialog(page, obs) {
+            self.popup.reset();
+            let action = PopupBrain::decide_verified_replay_dialog(obs);
+            if self.match_popup_fast_context() {
+                if action.is_confirm() {
+                    return self.watch_verified_popup_confirm(action);
+                }
+                if action == BotAction::Wait(MULTI_BUTTON_WAIT_MS)
+                    && self.replay_popup_fast_waits < MATCH_POPUP_FAST_RECHECKS
+                {
+                    self.replay_popup_fast_waits += 1;
+                    return BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
+                }
+            }
+            return action;
+        }
+        self.replay_popup_fast_waits = 0;
+
+        // Preserve explicit teaching takeover before ordinary popup automation.
+        let pad = if self.teaching.needs_pad_poll() {
+            v2_input::pad_probe::try_read_slot(0)
+        } else {
+            None
+        };
+        if let Some(action) = self.teaching.tick(obs, pad) {
+            return action;
+        }
+
+        let active = self.active_scenario_id();
+        if matches!(active, Some("intl" | "intlladder")) {
+            if let Some(action) = self.popup.arbitrate_foreground_notice(obs, fresh_ocr, active == Some("intl")) {
+                self.foreground_notice_confirm_this_tick = action.is_confirm();
+                return action;
+            }
+        }
+
+        if let Some(action) = self.fast_match_transition_confirm(page, obs, fresh_ocr) {
+            return action;
+        }
+
+        // Reuse the pre-scenario eligibility only until the scenario can
+        // advance its state. The later popup branch recomputes its suppression.
+        let pre_scenario_popup = matches!(page, PageKind::Unknown | PageKind::Black | PageKind::HasConfirm)
+            && !self.active.is_some_and(|i| self.scenarios[i].suppress_popup_on_frame(&frame_page.scenario))
+            && !crate::match_brain::is_difficulty_choice(obs)
+            && !crate::match_brain::is_game_settings_dialog(obs);
+        if pre_scenario_popup && obs.probes.unlabelled_popup_button
+            && !PopupBrain::is_replace_dialog(obs)
+        {
+            // Only this frame has an unread option. Re-evaluate the next
+            // frame normally, without remembering a lock or stopping.
+            self.popup.clear_regular_dialog();
+            return BotAction::Wait(if self.match_popup_fast_context() {
+                VERIFIED_POPUP_RECHECK_MS
+            } else {
+                MULTI_BUTTON_WAIT_MS
+            });
+        }
+
+        // YOLO 可能漏掉弹窗，仅凭明确的按钮组合接管。
+        if pre_scenario_popup {
+            let buttons = PopupBrain::button_candidates(obs);
+            let single_ok = buttons.len() == 1 && buttons[0].label.eq_ignore_ascii_case("ok");
+            let confirm_cancel = buttons.iter().any(|b| b.is_confirm)
+                && buttons.iter().any(|b| b.label == "取消");
+            if single_ok || confirm_cancel {
+                let action = self.popup.decide_with_buttons(obs, &buttons);
+                if action != BotAction::Nothing {
+                    return action;
+                }
+            }
+        }
+
+        // Never spend the first ambiguous hub frame on queued navigation.
+        // On a persistently ambiguous layout, the next observation can still
+        // use the existing bounded fallback instead of waiting indefinitely.
+        let hub_focus_retry = obs.hub_focus_needs_retry && obs.focused_hub_slot.is_none()
+            && (page == PageKind::MatchHub
+                || crate::scenarios::classify_menu(obs) == crate::scenarios::MenuScreen::MatchHub);
+        if hub_focus_retry && !std::mem::replace(&mut self.hub_focus_waited, true) {
+            return BotAction::Wait(150);
+        }
+        if !hub_focus_retry {
+            self.hub_focus_waited = false;
+        }
+
+        // ① 当前场景优先（C# `BotEngine.cs` + `MatchBrain.Decide.cs`：场景未接管且为
+        // `HasConfirm`（排除难度选择页/画面设置弹窗/专属拦截）时再交给 `PopupBrain`）。
+        if let Some(i) = self.active {
+            let action = self.scenarios[i].step_on_frame(&frame_page.scenario, &self.cfg, reread);
+            if action == BotAction::Nothing && self.scenarios[i].should_stop() {
+                return BotAction::Nothing;
+            }
+            if action != BotAction::Nothing {
+                // G16：非 X 动作清标题宽限计时。
+                if !matches!(action.inner(), BotAction::PressX) {
+                    self.title_grace.clear();
+                }
+                return action;
+            }
+        }
+
+        // ② 弹窗大脑：仅在场景未接管且界面为 `HasConfirm`（排除难度选择/画面设置/场景屏蔽）时运行。
+        let popup_excluded = matches!(
+            page,
+            PageKind::KeyMatchDialog | PageKind::MatchPause | PageKind::PurchaseDialog
+        ) || self
+            .active
+            .is_some_and(|i| self.scenarios[i].suppress_popup_on_frame(&frame_page.scenario));
+        if page == PageKind::HasConfirm
+            && !popup_excluded
+            && !crate::match_brain::is_difficulty_choice(obs)
+            && !crate::match_brain::is_game_settings_dialog(obs)
+        {
+            let popup_action = self.popup.decide(obs);
+            if popup_action != BotAction::Nothing {
+                if !matches!(popup_action.inner(), BotAction::PressX) {
+                    self.title_grace.clear();
+                }
+                return popup_action;
+            }
+        }
+
+        // ③ 共享决策大脑：先按场景的跳过封锁同步 allow_match_skip（B4：
+        // C# 每轮传 `allowMatchSkip: !_skipBlockedThisMatch`）。
+        if let Some(i) = self.active {
+            let blocked = self.scenarios[i].match_skip_blocked();
+            self.match_brain.set_allow_match_skip(!blocked);
+        }
+        // observe_page above can change login/match context; get checks it.
+        let current_page = frame_page.get(&self.match_brain);
+        let match_action = self.match_brain.decide_classified(obs, &obs.probes, current_page);
+        if match_action != BotAction::Nothing {
+            // MatchBrain 在暂停菜单回了 Back = 本场确认无法跳过，记到场景上（B4）。
+            // G03：Back 可能包在 `WaitAfter` 里，用 `is_back()` 递归判。
+            if page == PageKind::MatchPause && match_action.is_back() {
+                if let Some(i) = self.active {
+                    self.scenarios[i].note_match_pause_back();
+                }
+            }
+            // G16：非 X 动作清标题宽限计时。
+            if !matches!(match_action.inner(), BotAction::PressX) {
+                self.title_grace.clear();
+            }
+            if self.can_watch_cutscene_confirm(current_page, obs, &match_action) {
+                self.confirm_pacing = ConfirmPacing::Cutscene;
+            }
+            return match_action;
+        }
+
+        // ④ 比赛内无事 → 空闲轻点；其它 → 什么都不做。
+        if page == PageKind::InMatch {
+            BotAction::IdleTap
+        } else {
+            BotAction::Nothing
+        }
+    }
+
+    /// 记录非 InMatch/Unknown 界面跳转历史，并在 60s 内出现连续 3 次 A↔B 往返时输出根因告警（30s 节流）。
+    pub(super) fn record_page_history(&mut self, page: PageKind) {
+        if matches!(page, PageKind::InMatch | PageKind::Unknown | PageKind::Black) {
+            return;
+        }
+        let now = Instant::now();
+        if self.page_history.back().is_some_and(|(p, _)| *p == page) {
+            return;
+        }
+        if self.page_history.len() >= 10 {
+            self.page_history.pop_front();
+        }
+        self.page_history.push_back((page, now));
+        if self.page_history.len() < 6 {
+            return;
+        }
+        let n = self.page_history.len();
+        let (p0, t0) = self.page_history[n - 6];
+        let p1 = self.page_history[n - 5].0;
+        let p2 = self.page_history[n - 4].0;
+        let p3 = self.page_history[n - 3].0;
+        let p4 = self.page_history[n - 2].0;
+        let (p5, t5) = self.page_history[n - 1];
+        if p0 != p1
+            && p0 == p2
+            && p2 == p4
+            && p1 == p3
+            && p3 == p5
+            && t5.duration_since(t0) <= Duration::from_secs(60)
+            && self
+                .last_loop_diag_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+        {
+            self.last_loop_diag_at = Some(now);
+            let scenario = self.active.map(|i| self.scenarios[i].id()).unwrap_or("-");
+            self.diag_logs.push(format!(
+                "[进度告警] 跨页循环：界面识别结果在 {p0:?} ↔ {p1:?} 之间多次交替；无法仅凭记录区分实际切页与识别波动（模块={scenario}）。原因未确认。"
+            ));
+        }
+    }
+}

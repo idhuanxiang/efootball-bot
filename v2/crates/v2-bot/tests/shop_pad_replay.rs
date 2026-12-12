@@ -1,0 +1,76 @@
+mod common;
+use v2_input::{PadSink, PadState};
+use v2_vision::Capturer;
+struct Source(Option<Frame>);
+impl Capturer for Source {
+    fn next_frame(&mut self, _: u32) -> std::io::Result<Option<Frame>> {
+        Ok(self.0.take())
+    }
+    fn backend_name(&self) -> &'static str {
+        "offline"
+    }
+    fn recycle(&mut self, _: Vec<u8>) {}
+}
+#[derive(Default)]
+struct MockPad(Vec<PadState>);
+impl PadSink for MockPad {
+    fn publish(&mut self, s: &PadState) {
+        if *s != PadState::neutral() {
+            self.0.push(*s);
+        }
+    }
+    fn heartbeat(&mut self, _: u64) {}
+    fn panic_release(&mut self) {}
+}
+use v2_bot::{engine::BotEngine, scenarios::MyLeagueScenario, BotAction};
+use v2_core::{config::OcrModelTier, AppConfig};
+use v2_vision::{load_image_bgra, Ep, Frame, Vision, VisionOptions};
+
+#[test]
+#[ignore = "Provide ITEM_FRAMES with first.png, three.png and four.png"]
+fn league_item_scroll() {
+    common::ensure_ort_dylib();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let dir = std::path::PathBuf::from(std::env::var_os("ITEM_FRAMES").unwrap());
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let mut cfg = AppConfig::default();
+        cfg.my_league.buy_exp_boost = true;
+        cfg.my_league.exp_boost_level = "4x".into();
+        cfg.my_league.buy_condition_boost = false;
+        cfg.my_league.buy_coach_boost = false;
+        cfg.dry_run = false;
+        let mut e = BotEngine::new(cfg);
+        e.register(Box::new(MyLeagueScenario::new()));
+        let mut vision = Vision::from_models_dir(
+            root.join("src/EfootballBot/models"),
+            Ep::Cpu,
+            VisionOptions {
+                tier,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut actual = Vec::new();
+        for name in ["first", "three", "four"] {
+            let (bgra, w, h) = load_image_bgra(&dir.join(format!("{name}.png"))).unwrap();
+            let frame = Frame {
+                bgra,
+                w,
+                h,
+                stride: w * 4,
+                dbg: String::new(),
+            };
+            let mut pad = MockPad::default();
+            let a = e
+                .run_step(&mut Source(Some(frame)), &mut vision, &mut pad)
+                .unwrap();
+            println!("{tier:?} {name} {a:?} pulses={}", pad.0.len());
+            assert_eq!(pad.0, vec![BotEngine::action_to_pad_state(a.clone())]);
+            actual.push(a);
+        }
+        assert_eq!(
+            actual,
+            [BotAction::DpadDown, BotAction::DpadDown, BotAction::Confirm]
+        );
+    }
+}

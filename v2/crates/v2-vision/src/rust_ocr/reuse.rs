@@ -32,12 +32,17 @@ fn rows<'a>(frame: &'a Bgra<'_>, line: &Line) -> impl Iterator<Item = &'a [u8]> 
     })
 }
 impl MenuCache {
-    pub(super) fn batch(
-        &self,
-        frame: &Bgra<'_>,
-        start: usize,
-        lines: &[Line],
-    ) -> Option<Vec<Word>> {
+    pub(super) fn batch(&self, frame: &Bgra<'_>, lines: &[Line]) -> Option<Vec<Word>> {
+        // Other width buckets can grow or shrink. Only the ordered inputs of
+        // this inference batch must be identical, not its global offset.
+        let first = lines.first()?;
+        let key = bounds(first);
+        let start = self.entries.iter().enumerate().find_map(|(i, entry)| {
+            (entry.batch == (i, lines.len())
+                && entry.width == first.padded_width
+                && entry.bounds == key)
+                .then_some(i)
+        })?;
         let entries = self.entries.get(start..start + lines.len())?;
         entries
             .iter()
@@ -145,19 +150,30 @@ fn changed_neighbour_padding_shape_and_blank_results() {
     cache.store(&frame(&data), &lines, &[word(""), word("比赛")], 4);
     let mut changed = data.clone();
     changed[51] = 1;
-    let hits = cache.batch(&frame(&changed), 0, &lines).unwrap();
+    let hits = cache.batch(&frame(&changed), &lines).unwrap();
     assert_eq!(hits[0].text, "");
     assert_eq!(hits[1].text, "比赛");
-    assert!(cache.batch(&frame(&data), 0, &lines[..1]).is_none());
+    assert!(cache.batch(&frame(&data), &lines[..1]).is_none());
     changed[2 * 52 + 4] = 1;
-    assert!(cache.batch(&frame(&changed), 0, &lines).is_none());
+    assert!(cache.batch(&frame(&changed), &lines).is_none());
     let mut resized = frame(&data);
     resized.w = 11;
-    assert!(cache.batch(&resized, 0, &lines).is_none());
-    assert!(cache
-        .batch(&frame(&data), 0, &[lines[0], line(7.1)])
-        .is_none());
+    assert!(cache.batch(&resized, &lines).is_none());
+    assert!(cache.batch(&frame(&data), &[lines[0], line(7.1)]).is_none());
     let mut wide = lines;
     wide[1].padded_width += 48;
-    assert!(cache.batch(&frame(&data), 0, &wide).is_none());
+    assert!(cache.batch(&frame(&data), &wide).is_none());
+
+    // The first width bucket vanished; the second is still one intact batch.
+    let mut prefix = line(2.);
+    prefix.padded_width = 16;
+    cache.store(
+        &frame(&data),
+        &[prefix, lines[0], lines[1]],
+        &[word("前"), word(""), word("比赛")],
+        4,
+    );
+    assert_eq!(cache.batch(&frame(&data), &lines).unwrap()[1].text, "比赛");
+    assert!(cache.batch(&frame(&data), &[lines[1], lines[0]]).is_none());
+    assert!(cache.batch(&frame(&changed), &lines).is_none());
 }
