@@ -599,7 +599,8 @@ impl MatchBrain {
         if count(CLASS_MAIN_MENU) >= 1 {
             return PageKind::MainMenu;
         }
-        if has_item_list_focus(obs) || (count(CLASS_ITEM_ROW) >= 2 && count(CLASS_BTN_BACK) >= 1) {
+        if has_item_list_focus(obs) || has_league_item_list_layout(obs)
+            || (count(CLASS_ITEM_ROW) >= 2 && count(CLASS_BTN_BACK) >= 1) {
             return PageKind::ItemList;
         }
         // 全场结束：优先于一切比赛判定。
@@ -2813,6 +2814,69 @@ mod tests {
         );
         assert!(brain.in_settlement_chain());
     }
+}
+
+/// Recognize the store page even when no current item is identifiable.
+pub(crate) fn has_league_item_list_layout(obs: &Observation) -> bool {
+    if !obs.probes.has_pixels || obs.probes.dialog_panel_on_black
+        || obs.probes.unlabelled_popup_button
+        || obs.contains_any(&["取消", "积分不足", "付款确认", "使用物品", "要覆盖", "选择要使用的物品"])
+    {
+        return false;
+    }
+    let label = |text, x: std::ops::Range<f32>, y: std::ops::Range<f32>| {
+        crate::perception::find_local_label(&obs.words, text, |w| {
+            x.contains(&(w.x + w.w * 0.5)) && y.contains(&(w.y + w.h * 0.5))
+        }).is_some()
+    };
+    if !label("我的联赛物品", 0.12..0.42, 0.05..0.24)
+        || !label("商品详情", 0.53..0.77, 0.85..0.98)
+        || !label("返回", 0.05..0.22, 0.85..0.98)
+    {
+        return false;
+    }
+    let mut row_y = None;
+    for w in &obs.words {
+        let (x, y) = (w.x + w.w * 0.5, w.y + w.h * 0.5);
+        if !(0.19..0.48).contains(&x) || !(0.17..0.84).contains(&y) {
+            continue;
+        }
+        let s = crate::ocr_norm::normalize_text(&w.text);
+        if !["有效场数", "状态", "经验值", "教练强化", "教练加成"].iter().any(|prefix| s.starts_with(prefix)) {
+            continue;
+        }
+        if row_y.is_some_and(|first: f32| (y - first).abs() > 0.08) {
+            return true;
+        }
+        if row_y.is_none() { row_y = Some(y); }
+    }
+    false
+}
+
+#[cfg(test)]
+#[test]
+fn league_item_list_is_known_without_yolo_or_focus_but_rejects_overlay() {
+    let word = |text: &str, x, y| crate::Word { text: text.into(), x, y, w: 0.06, h: 0.02, score: 0.9 };
+    let mut obs = Observation {
+        words: vec![
+            word("我的联赛物品", 0.13, 0.09), word("状态:普通+", 0.22, 0.24),
+            word("状态:好+", 0.22, 0.41), word("经验值:2x", 0.22, 0.74),
+            word("返回", 0.08, 0.91), word("商品详情", 0.55, 0.91),
+        ],
+        ..Observation::default()
+    };
+    obs.probes.has_pixels = true;
+    assert_eq!(MatchBrain::new().classify_with_probes(&obs, &obs.probes), PageKind::ItemList);
+    assert_eq!(crate::scenarios::classify_menu(&obs), crate::scenarios::MenuScreen::ItemList);
+    let mut words = obs.words.clone();
+    words.push(word("付款确认", 0.46, 0.38));
+    obs.replace_words(words);
+    assert!(!has_league_item_list_layout(&obs));
+    assert_ne!(MatchBrain::new().classify_with_probes(&obs, &obs.probes), PageKind::ItemList);
+    let mut words = obs.words.clone();
+    words.retain(|w| !matches!(w.text.as_str(), "付款确认" | "商品详情"));
+    obs.replace_words(words);
+    assert!(!has_league_item_list_layout(&obs));
 }
 
 pub(crate) fn has_item_list_focus(obs: &Observation) -> bool {

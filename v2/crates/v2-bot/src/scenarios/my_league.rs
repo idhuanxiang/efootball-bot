@@ -464,16 +464,16 @@ impl ItemAim {
         if obs.probes.has_pixels && !obs.probes.dialog_panel_on_black
             && !obs.probes.unlabelled_popup_button
         {
-            if let Some(pick) = obs.probes.league_item_focus {
-                if pick.row == want {
-                    return if pick.in_use { ItemStep::Skip } else { ItemStep::Confirm };
-                }
-                if self.last_moved_from.is_none_or(|from| {
-                    pick.row != from && pick.row.abs_diff(want) < from.abs_diff(want)
-                }) {
-                    self.last_moved_from = Some(pick.row);
+            if let Some(pick) = obs.probes.league_item_focus.filter(|p| p.row == want) {
+                return if pick.in_use { ItemStep::Skip } else { ItemStep::Confirm };
+            }
+            let row = obs.probes.league_item_focus.map(|p| p.row)
+                .or(obs.probes.league_item_directional_row);
+            if let Some(row) = row.filter(|row| *row != want) {
+                if self.last_moved_from.is_none_or(|from| row.abs_diff(want) < from.abs_diff(want)) {
+                    self.last_moved_from = Some(row);
                     self.polls = 0;
-                    return if pick.row < want { ItemStep::Down } else { ItemStep::Up };
+                    return if row < want { ItemStep::Down } else { ItemStep::Up };
                 }
             }
         }
@@ -964,7 +964,9 @@ impl MyLeagueScenario {
         if screen == MenuScreen::ItemList
             && (self.phase == PurchasePhase::GoingItems
                 || (matches!(self.phase, PurchasePhase::Idle | PurchasePhase::GoingPoints)
-                    && self.mode_id == "intl" && crate::match_brain::has_item_list_focus(obs)))
+                    && self.mode_id == "intl"
+                    && (crate::match_brain::has_item_list_focus(obs)
+                        || crate::match_brain::has_league_item_list_layout(obs))))
         {
             self.phase = PurchasePhase::Buying;
             self.nav_attempts = 0;
@@ -2650,6 +2652,22 @@ mod points_entry_tests {
         assert!(stalled.purchase_satisfied);
         stalled.on_match_ended(&cfg);
         assert!(stalled.unverified_items.is_empty());
+    }
+
+    #[test]
+    fn item_aim_can_pass_unpriced_intermediate_but_cannot_confirm_unverified_target() {
+        let mut obs = Observation::default();
+        obs.probes.has_pixels = true;
+        obs.probes.league_item_directional_row = Some(4);
+        let mut aim = ItemAim::default();
+        assert_eq!(aim.step(&obs, 6), ItemStep::Down);
+        assert_eq!(aim.step(&obs, 6), ItemStep::Wait);
+        obs.probes.league_item_directional_row = Some(5);
+        assert_eq!(aim.step(&obs, 6), ItemStep::Down);
+        obs.probes.league_item_directional_row = Some(6);
+        assert_eq!(aim.step(&obs, 6), ItemStep::Wait);
+        obs.probes.league_item_focus = Some(crate::probes::LeagueItemFocus { row: 6, in_use: false });
+        assert_eq!(aim.step(&obs, 6), ItemStep::Confirm);
     }
 
     #[test]

@@ -366,11 +366,18 @@ impl BotEngine {
             {
                 let start = Instant::now();
                 let mut attempted = false;
-                obs.probes.league_item_focus =
+                if let Some((row, in_use)) =
                     crate::probes::recover_league_exp_focus(frame, &obs.words, |crop| {
                         attempted = true;
                         vision.recognize_text_line(crop).ok().flatten()
-                    });
+                    })
+                {
+                    if let Some(in_use) = in_use {
+                        obs.probes.league_item_focus = Some(crate::probes::LeagueItemFocus { row, in_use });
+                    } else {
+                        obs.probes.league_item_directional_row = Some(row);
+                    }
+                }
                 if attempted {
                     self.add_roi_ocr_cost(start.elapsed());
                 }

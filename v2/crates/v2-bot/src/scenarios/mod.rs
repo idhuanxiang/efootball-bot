@@ -456,6 +456,7 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
     }
     // 物品列表：item_row ≥ 2 + btn_back ≥ 1。
     if crate::match_brain::has_item_list_focus(obs)
+        || crate::match_brain::has_league_item_list_layout(obs)
         || (count_detect(obs, 5) >= 2 && count_detect(obs, 1) >= 1)
     {
         return MenuScreen::ItemList;

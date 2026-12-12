@@ -176,6 +176,9 @@ pub struct ScreenProbes {
     pub league_purchase_focus: Option<LeaguePurchaseFocus>,
     /// One uniquely highlighted, semantically identified store row.
     pub league_item_focus: Option<LeagueItemFocus>,
+    /// A same-frame white row whose multiplier is known but status is unreadable.
+    /// Directional navigation only; never an authorization to confirm.
+    pub league_item_directional_row: Option<i32>,
     /// 种马技巧训练页是否有空附加技巧槽（5 格蓝 `+` 像素兜底）。
     pub stud_empty_skill_slot: bool,
     /// 种马培育筛选页是否已高亮选中「未完成培育」行。
@@ -1034,7 +1037,7 @@ pub(crate) fn recover_league_exp_focus(
     frame: &Frame,
     words: &[Word],
     mut read_line: impl FnMut(&v2_vision::Bgra<'_>) -> Option<Word>,
-) -> Option<LeagueItemFocus> {
+) -> Option<(i32, Option<bool>)> {
     let v = BgraView::from_frame(frame)?;
     // Use the empty center of the row, not the variable artwork on the left.
     let sample = |y: usize| {
@@ -1072,37 +1075,60 @@ pub(crate) fn recover_league_exp_focus(
         y0: (top as f32 + height * 0.23) / h,
         y1: (top as f32 + height * 0.53) / h,
     };
-    let (title, _, _) = title.crop(frame)?;
-    let label = read_line(&title)?;
-    let text = crate::ocr_norm::normalize_text(&label.text).to_ascii_lowercase();
-    let row = match text.as_str() {
-        "经验值2x" | "经验值×2" | "经验值2倍" => 4,
-        "经验值3x" | "经验值×3" | "经验值3倍" => 5,
-        "经验值4x" | "经验值×4" | "经验值4倍" => 6,
-        _ => return None,
+    let exp_row = |text: &str| match crate::ocr_norm::normalize_text(text).to_ascii_lowercase().as_str() {
+        "经验值2x" | "经验值×2" | "经验值2倍" => Some(4),
+        "经验值3x" | "经验值×3" | "经验值3倍" => Some(5),
+        "经验值4x" | "经验值×4" | "经验值4倍" => Some(6),
+        _ => None,
     };
-    let already_active = words.iter().any(|w| {
-        let y = (w.y + w.h * 0.5) * h;
-        (top as f32..bottom as f32).contains(&y)
-            && (0.70..=0.85).contains(&w.x)
-            && w.text.contains("使用中")
-    });
-    // A missing price/state does not authorize confirmation. Get one local
-    // read of the status region when the normal OCR didn't identify it.
-    let in_use = if already_active { true } else {
-        let status = crate::match_numbers::Region {
-            x0: 0.735, x1: 0.84,
-            y0: (top as f32 + height * 0.31) / h,
-            y1: (top as f32 + height * 0.68) / h,
-        };
-        let (status, _, _) = status.crop(frame)?;
-        let text = crate::ocr_norm::normalize_text(&read_line(&status)?.text);
-        if text.contains("使用中") { true }
-        else if text.chars().filter(|c| c.is_ascii_digit()).count() >= 3
-            && text.chars().all(|c| c.is_ascii_digit() || matches!(c, 'M' | 'm')) { false }
-        else { return None; }
+    let mut row = None;
+    for w in words.iter().filter(|word| {
+        (title.x0..title.x1).contains(&(word.x + word.w * 0.5))
+            && (title.y0..title.y1).contains(&(word.y + word.h * 0.5))
+    }) {
+        if let Some(value) = exp_row(&w.text) {
+            if row.is_some_and(|previous| previous != value) { return None; }
+            row = Some(value);
+        }
+    }
+    let row = match row {
+        Some(row) => row,
+        None => {
+            let (title, _, _) = title.crop(frame)?;
+            exp_row(&read_line(&title)?.text)?
+        }
     };
-    Some(LeagueItemFocus { row, in_use })
+    let status = crate::match_numbers::Region {
+        x0: 0.735, x1: 0.84,
+        y0: (top as f32 + height * 0.31) / h,
+        y1: (top as f32 + height * 0.68) / h,
+    };
+    let is_price = |text: &str| {
+        let text = crate::ocr_norm::normalize_text(text);
+        text.chars().filter(|c| c.is_ascii_digit()).count() >= 3
+            && text.chars().all(|c| c.is_ascii_digit() || matches!(c, 'M' | 'm'))
+    };
+    let mut active = false;
+    let mut priced = false;
+    for w in words.iter().filter(|word| {
+        (0.70..0.86).contains(&(word.x + word.w * 0.5))
+            && (status.y0..status.y1).contains(&(word.y + word.h * 0.5))
+    }) {
+        active |= w.text.contains("使用中");
+        priced |= is_price(&w.text);
+    }
+    let in_use = if active {
+        Some(true)
+    } else if priced {
+        Some(false)
+    } else {
+        status.crop(frame).and_then(|(crop, _, _)| read_line(&crop)).and_then(|word| {
+            if word.text.contains("使用中") { Some(true) }
+            else if is_price(&word.text) { Some(false) }
+            else { None }
+        })
+    };
+    Some((row, in_use))
 }
 
 /// 对一帧算出全部探针（引擎 `observe()` 每帧调用）。
@@ -1161,6 +1187,7 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         league_points_focus: league_points_focus(&v, words),
         league_purchase_focus: league_purchase_focus(&v, words),
         league_item_focus: league_item_focus(&v, words),
+        league_item_directional_row: None,
         stud_empty_skill_slot: stud_has_empty_skill_slot_pixels(frame),
         stud_training_uncompleted_selected: stud_is_uncompleted_training_selected(frame, words),
     }
@@ -2742,11 +2769,11 @@ mod tests {
                 Some(Word { text: text.into(), x: 0.0, y: 0.0, w: 1.0, h: 1.0, score: 0.0 })
             })
         };
-        assert_eq!(check(&frame, "经验值：４ｘ", "9,000"), Some(LeagueItemFocus { row: 6, in_use: false }));
-        assert_eq!(check(&frame, "经验值：2x", "3,000"), Some(LeagueItemFocus { row: 4, in_use: false }));
-        assert_eq!(check(&frame, "经验值：4x", "使用中"), Some(LeagueItemFocus { row: 6, in_use: true }));
+        assert_eq!(check(&frame, "经验值：４ｘ", "9,000"), Some((6, Some(false))));
+        assert_eq!(check(&frame, "经验值：2x", "3,000"), Some((4, Some(false))));
+        assert_eq!(check(&frame, "经验值：4x", "使用中"), Some((6, Some(true))));
         assert_eq!(check(&frame, "经验值", "9,000"), None);
-        assert_eq!(check(&frame, "经验值：4x", ""), None);
+        assert_eq!(check(&frame, "经验值：4x", ""), Some((6, None)));
         paint_rect(&mut frame, 0.125, 0.875, 0.51, 0.67, 254, 254, 254);
         assert_eq!(check(&frame, "经验值：4x", "9,000"), None);
     }
