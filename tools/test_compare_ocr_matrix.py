@@ -23,6 +23,14 @@ class MatrixTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate(invalid, "tiny", 1)
 
+    def test_switch_only_requires_exact_samples_and_complete_hits(self):
+        modes = {"switch": MODES["switch"]}
+        rows = [r for r in fixtures() if r["mode"] == "switch"]
+        self.assertEqual(len(validate(rows, "tiny", 1, modes)), 20)
+        for invalid in (rows[:-1], fixtures(), [dict(rows[0], hits="0")] + rows[1:]):
+            with self.assertRaises(ValueError):
+                validate(invalid, "tiny", 1, modes)
+
     def test_cross_version_changes_fail_even_within_version_parity(self):
         for edit in ({"digest": "different"}, {"hits": "0"}, {"fixture": "other"}):
             rows = fixtures()

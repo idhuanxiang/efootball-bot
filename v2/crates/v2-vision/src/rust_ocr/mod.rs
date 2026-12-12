@@ -135,7 +135,8 @@ impl RustOcr {
             Ok(Session::builder(env)?
                 .with_intra_threads(threads.max(1))?
                 .with_intra_op_spinning(true)?
-                .with_config_entry("session.intra_op.spin_duration_us", "150")?)
+                .with_config_entry("session.intra_op.spin_duration_us", "150")?
+                .with_config_entry("session.intra_op.spin_backoff_max", "8")?)
         };
         let dict = load_dictionary(dict)?;
         // Share the existing thread budget across independent width groups.

@@ -81,13 +81,13 @@ impl MenuCache {
     ) {
         debug_assert_eq!(lines.len(), words.len());
         self.shape = (frame.w, frame.h);
-        self.entries.clear();
+        let mut used = 0;
         self.bytes.clear();
         for batch in lines
             .chunk_by(|a, b| a.padded_width == b.padded_width)
             .flat_map(|bucket| bucket.chunks(batch_size))
         {
-            let start = self.entries.len();
+            let start = used;
             if start + batch.len() > MAX_LINES {
                 break;
             }
@@ -105,18 +105,30 @@ impl MenuCache {
                 self.bytes.reserve_exact(target - self.bytes.len());
             }
             for (line, word) in batch.iter().zip(&words[start..]) {
-                self.entries.push(Entry {
+                // Reuse storage only. All text, coordinates and scores come from this frame.
+                let mut text = self.entries.get_mut(used)
+                    .map(|e| std::mem::take(&mut e.word.text))
+                    .unwrap_or_default();
+                text.clone_from(&word.text);
+                let entry = Entry {
                     bounds: bounds(line),
                     width: line.padded_width,
                     batch: (start, batch.len()),
                     start: self.bytes.len(),
-                    word: word.clone(),
-                });
+                    word: Word { text, ..*word },
+                };
+                if used == self.entries.len() {
+                    self.entries.push(entry);
+                } else {
+                    self.entries[used] = entry;
+                }
+                used += 1;
                 for row in rows(frame, line) {
                     self.bytes.extend_from_slice(row);
                 }
             }
         }
+        self.entries.truncate(used);
     }
 }
 
@@ -172,6 +184,18 @@ fn changed_neighbour_padding_shape_and_blank_results() {
     let mut wide = lines;
     wide[1].padded_width += 48;
     assert!(cache.batch(&frame(&data), &wide).is_none());
+
+    let ptr = cache.entries[1].word.text.as_ptr();
+    let next = Word { score: 0.72, x: 0.45, ..word("活动") };
+    cache.store(&frame(&data), &lines, &[word("新"), next], 4);
+    assert_eq!(cache.entries[1].word.text.as_ptr(), ptr);
+    let hits = cache.batch(&frame(&data), &lines).unwrap();
+    assert_eq!(hits[1].text, "活动");
+    assert_eq!((hits[1].score, hits[1].x), (0.72, 0.45));
+    cache.store(&frame(&data), &lines[..1], &[word("")], 4);
+    assert_eq!(cache.entries.len(), 1);
+    assert!(cache.batch(&frame(&data), &lines).is_none());
+    assert!(cache.batch(&frame(&data), &lines[..1]).unwrap()[0].text.is_empty());
 
     // An oversized second crop must not leave an unusable first crop behind.
     let mut oversized = lines;
