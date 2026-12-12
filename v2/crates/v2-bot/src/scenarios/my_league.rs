@@ -365,7 +365,12 @@ impl HomePurchaseEntry {
         use crate::probes::LeaguePurchaseFocus::*;
         if obs.evidence_stale || obs.mostly_black || obs.probes.dialog_panel_on_black
             || obs.probes.unlabelled_popup_button
-            || obs.contains_any(&["取消", "付款确认", "积分不足", "使用物品", "下个赛季"])
+            || obs.contains_any(&["取消", "付款确认", "积分不足", "下个赛季"])
+            // The empty inventory hint is visible behind real dialogs too.
+            // Check every occurrence, including labels split across OCR boxes.
+            || obs.normalized_joined().match_indices("使用物品").any(|(pos, _)| {
+                !obs.normalized_joined()[pos..].starts_with("使用物品来增强你的球队")
+            })
         {
             return Some(BotAction::Wait(250));
         }
@@ -2516,6 +2521,27 @@ mod points_entry_tests {
             }
             assert!(scenario.home_purchase_entry.submitted);
         }
+    }
+
+    #[test]
+    fn home_purchase_help_text_is_not_a_use_item_dialog() {
+        let home = |extra: &str| {
+            let mut obs = Observation::default();
+            obs.words = ["前往比赛","比赛记录","赛程表","兑换积分","赛季纪录","使用的物品",
+                "没有正在使用的物品","使用物品","来增强你的球队。",extra]
+                .iter().map(|text| crate::Word {
+                    text: text.to_string(), x:0.25, y:0.4, w:0.15, h:0.03, score:1.0
+                }).collect();
+            obs.probes.has_pixels = true;
+            obs.probes.league_purchase_focus = Some(crate::probes::LeaguePurchaseFocus::Points);
+            obs
+        };
+        let mut entry = HomePurchaseEntry::default();
+        for extra in ["使用物品", "确定要使用物品吗", "取消", "付款确认", "积分不足", "下个赛季"] {
+            assert_eq!(entry.step(&home(extra)), Some(BotAction::Wait(250)));
+        }
+        assert_eq!(entry.step(&home("")), Some(BotAction::Confirm));
+        assert_eq!(entry.step(&home("")), Some(BotAction::Wait(250)));
     }
 
     #[test]
