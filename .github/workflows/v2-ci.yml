@@ -81,6 +81,19 @@ jobs:
           ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
         run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --test weekly_ocr --test league_difficulty
 
+      - name: Verify Tiny and Small OCR against full-frame references
+        timeout-minutes: 12
+        shell: pwsh
+        env:
+          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
+        run: |
+          cargo build --locked --manifest-path v2/Cargo.toml -p v2-vision --example ocr_regression
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($tier in 'tiny', 'small') {
+            & ./v2/target/debug/examples/ocr_regression.exe $tier 3 incremental
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+
       - name: Test in-process Rust OCR
         env:
           ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll

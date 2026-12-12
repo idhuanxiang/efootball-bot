@@ -567,6 +567,19 @@ impl Default for AiLadderScenario {
 }
 
 impl Scenario for AiLadderScenario {
+    fn prepare_hub_return(&mut self) -> bool {
+        if self.phase != AlPhase::Flow {
+            return false;
+        }
+        self.hub_try = 0;
+        self.hub_rechecks = 0;
+        self.hub_entry_rounds = 0;
+        self.hub_next_slot = None;
+        self.hub_ocr_pinned = None;
+        self.seq.clear();
+        true
+    }
+
     fn ui_ocr_request(&self, obs: &Observation, _cfg: &AppConfig) -> Option<crate::ui_ocr::UiOcrRequest> {
         use crate::ui_ocr::UiOcrRequest;
         match classify_ai_ladder(obs) {

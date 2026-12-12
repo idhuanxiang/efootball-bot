@@ -8,7 +8,7 @@ use crate::scenarios::DIFFICULTIES;
 use crate::{Observation, Word};
 
 /// One extra OCR pass, only when the active scenario sees its menu but lacks a field.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiOcrRequest {
     Hub(&'static str),
     Difficulty(&'static str, bool),

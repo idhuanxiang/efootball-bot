@@ -188,7 +188,11 @@ const BLACK_STREAK_SUSTAINED: u32 = 3;
 /// 进度保护停机的触发条件，不是手柄、游戏或捕获链路的根因诊断。
 pub const INPUT_DEAD_NOTE: &str = "进度保护已停止挂机：持续未确认页面推进。原因未确认。";
 
+mod faults;
 mod progress;
+mod recovery;
+mod input_review;
+mod field_review;
 #[cfg(test)]
 use progress::stall_observation;
 
@@ -351,6 +355,7 @@ fn transition_expectation(page: PageKind, action: &BotAction) -> Option<&'static
 /// Owns one engine-side navigation window. Scenarios still own success/retry predicates.
 #[derive(Default)]
 struct PageTransition {
+    focus_review: Option<input_review::FocusReview>,
     observation: Option<NavigationEvent>,
     trace: Option<ActionTiming>,
     capture_not_before: Option<Instant>,
@@ -666,6 +671,7 @@ pub struct BotEngine {
     /// 上次满级提示计数的时刻（60s 节流用）。
     last_maxed_at: Option<Instant>,
     progress: progress::Progress,
+    field_review: field_review::FieldReview,
     /// 输入活性探针是否已触发停机（G10①）。
     input_not_responding: bool,
     /// 本次停机的**原因**（人话，宿主消费一次后写进日志与「停止原因」）。
@@ -677,7 +683,7 @@ pub struct BotEngine {
     stop_note: Option<String>,
     task_completed: bool,
     /// 连续异常次数（G32：指数退避 1s→8s；10 次升级触发 failure-dump 信号）。
-    consecutive_errors: u32,
+    step_faults: faults::StepFaults,
     /// 虚拟手柄提交失败计数与重建决策（G32：3 次失败重建，2 次重建失败放弃）。
     pad_rebuild: PadRebuildTracker,
     /// 连续 10 次异常升级时置位（契约 5，宿主消费后写盘）。
@@ -810,10 +816,11 @@ impl BotEngine {
             maxed_count: 0,
             last_maxed_at: None,
             progress: progress::Progress::default(),
+            field_review: field_review::FieldReview::default(),
             input_not_responding: false,
             stop_note: None,
             task_completed: false,
-            consecutive_errors: 0,
+            step_faults: faults::StepFaults::default(),
             pad_rebuild: PadRebuildTracker::new(),
             failure_dump_requested: false,
             park_blind_count: 0,
@@ -882,6 +889,7 @@ impl BotEngine {
     pub fn set_active(&mut self, id: &str) -> bool {
         match self.scenarios.iter().position(|s| s.id() == id) {
             Some(i) => {
+                self.clear_liveness();
                 self.active = Some(i);
                 self.page_transition.observation = None;
                 self.hub_focus_waited = false;
@@ -988,6 +996,8 @@ impl BotEngine {
     /// 主热键（默认 Ctrl+T）按下：运行中 → 暂停；暂停中 → 彻底停止。
     /// 调用方须先做「同一主键未松开不重复触发」的去抖（见 `HotkeyState` 文档）。
     fn clear_liveness(&mut self) {
+        self.page_transition.focus_review = None;
+        self.field_review = field_review::FieldReview::default();
         self.progress = progress::Progress::default();
     }
 
@@ -1051,31 +1061,9 @@ impl BotEngine {
     /// 与 IdleTap 节流状态；场次计数不清零（会话统计由调用方在新建引擎时起算）。
     /// 外部停机信号（`set_stop_flag`）不清除——那是宿主的句柄，不是会话状态。
     pub fn reset_session(&mut self) {
-        self.page_transition.capture_not_before = None;
         self.end_daily_session();
-        self.last_ocr_at = None;
-        self.last_ocr_frame = None;
-        self.static_ocr_pixels = None;
+        self.capture_rebound();
         self.pending_ui_refresh = false;
-        self.timing_frame = None;
-        self.page_transition.trace = None;
-        self.replay_popup_fast_waits = 0;
-        self.confirm_pacing = ConfirmPacing::Ordinary;
-        self.confirm_watch = None;
-        self.confirmed_after_release = None;
-        self.hub_focus_waited = false;
-        self.last_ocr_attempt_at = None;
-        self.last_match_wake_cue = None;
-        self.last_match_wake_edge = None;
-        self.last_words.clear();
-        self.last_detect_frame = None;
-        self.last_detects.clear();
-        self.runtime_ocr_log_at = None;
-        self.runtime_raw_ocr.clear();
-        self.runtime_stale_since = None;
-        self.runtime_stale_reported = false;
-        self.last_page = PageKind::Unknown;
-        self.page_transition.observation = None;
         self.navigation_events.clear();
         self.finished_match = None;
         self.stats_matches_baseline = self.matches_done;
@@ -1100,7 +1088,7 @@ impl BotEngine {
         self.last_loop_diag_at = None;
         self.input_not_responding = false;
         self.stop_note = None;
-        self.consecutive_errors = 0;
+        self.step_faults = faults::StepFaults::default();
         self.ocr_stale_failures = 0;
         self.failure_dump_requested = false;
         self.park_blind_count = 0;
@@ -1299,7 +1287,8 @@ impl BotEngine {
     pub fn note_restart_result(&mut self, restarted: bool) {
         self.restart_request_pending = false;
         if restarted {
-            self.steady_in_match_streak = 0;
+            self.clear_liveness();
+            self.capture_rebound();
             self.page_history.clear();
             if self.match_active {
                 self.note_match_skipped();
@@ -1942,6 +1931,7 @@ impl BotEngine {
 
         // 黑帧门控：捕获全黑时不识别不按键（单帧黑只是过场闪黑）。
         if obs.mostly_black {
+            self.clear_liveness();
             // An actual black transition belongs to the capture recovery
             // path; it doesn't consume any ambiguity retries.
             self.black_streak += 1;
@@ -2010,6 +2000,10 @@ impl BotEngine {
         if !self.stopped && !self.cfg.dry_run {
             match self.progress.observe(page, obs, Instant::now()) {
                 progress::Status::Running => {}
+                progress::Status::Reopen(evidence) => {
+                    self.diag_logs.push(format!("[进度告警] {evidence} 请求重建当前捕获会话，原因未确认"));
+                    return BotAction::Nothing;
+                }
                 progress::Status::Warn(evidence) => {
                     let scenario = self.active.map(|i| self.scenarios[i].id()).unwrap_or("-");
                     self.diag_logs.push(format!("[进度告警] {evidence} 原因未确认（模块={scenario}）"));
@@ -2022,6 +2016,16 @@ impl BotEngine {
                     return BotAction::Nothing;
                 }
             }
+        }
+
+        if !self.stopped && !self.paused && !self.cfg.dry_run && !self.collection_guard
+            && fresh_ocr && self.progress.take_review(Instant::now()) && self.try_hub_return(page, obs)
+        {
+            self.diag_logs.push("[进度恢复] 已复核比赛入口和焦点，返回上级重新定位一次".into());
+            return BotAction::Back.with_wait(1200);
+        }
+        if !self.cfg.dry_run && self.progress.hold_input() {
+            return BotAction::Nothing;
         }
 
         // G12：每日统计每拍 observe（5s gap 去重、会话基线与 C# 同口径；
@@ -2344,7 +2348,7 @@ impl BotEngine {
             pad.heartbeat(now_ms());
             return None;
         }
-        self.progress.actions += 1;
+        self.progress.note_press(Instant::now());
         pad.publish(&Self::action_to_pad_state(action.clone()));
         pad.heartbeat(now_ms());
         let hold = self.press_hold_ms(action);
@@ -2394,7 +2398,7 @@ impl BotEngine {
                     pad.heartbeat(now_ms());
                     return;
                 }
-                self.progress.actions += 1;
+                self.progress.note_press(Instant::now());
                 pad.publish(&Self::action_to_pad_state(BotAction::Confirm));
                 pad.heartbeat(now_ms());
                 let hold = self.jitter_ms(self.cfg.timing.tap_hold_ms.max(0) as u64);
@@ -2559,6 +2563,10 @@ impl BotEngine {
         force_ocr: bool,
         captured_black: Option<bool>,
     ) -> Result<ObservedFrame, EngineError> {
+        // Take the previous candidate before any early return or inference
+        // failure. Only consecutive usable captures can corroborate a field.
+        let prior_field = std::mem::take(&mut self.field_review);
+        let force_ocr = force_ocr || prior_field.pending();
         let base_interval = self.cfg.timing.ocr_interval_ms.max(0) as u128;
         self.steady_observation_skipped = false;
         self.last_ocr_cost = None;
@@ -2858,7 +2866,10 @@ impl BotEngine {
                     let start = Instant::now();
                     let recovered = crate::ui_ocr::recover_with_vision(frame, &obs, request, vision);
                     self.add_roi_ocr_cost(start.elapsed());
-                    if let Some(word) = recovered {
+                    if let Some(word) = recovered.filter(|word| self.field_review.accept(
+                        prior_field, request, self.match_brain.classify_with_probes(&obs, &obs.probes),
+                        &obs, word, Instant::now(),
+                    )) {
                         let mut augmented = Observation {
                             words: obs.words.iter().cloned().chain([word]).collect(),
                             joined_normalized: Default::default(),
@@ -3197,25 +3208,15 @@ impl BotEngine {
         let t0 = Instant::now();
         let result = self.run_step_inner(capturer, vision, pad, sample);
         let total = t0.elapsed();
-        match &result {
-            Ok(_) => {
-                self.consecutive_errors = 0;
-            }
-            Err(_) => {
-                // G32：异常计数 + 指数退避 1s→8s；10 次升级触发 failure-dump。
-                self.consecutive_errors += 1;
-                if self.consecutive_errors >= 10 {
-                    self.failure_dump_requested = true;
-                }
-                let backoff_ms = 1000u64 << (self.consecutive_errors - 1).min(3);
-                self.sleep_interruptible(backoff_ms);
-            }
+        if let Err(error) = &result {
+            let backoff_ms = self.step_failure(error);
+            self.sleep_interruptible(backoff_ms);
         }
         // G32：PerfTrace 每 60s 一条（总耗时；分段耗时见 `run_step_inner` 内计时）。
         if self.perf_trace_due() {
             self.perf_last_log_at = Some(Instant::now());
             let total_ms = total.as_millis();
-            let errors = self.consecutive_errors;
+            let errors = self.step_faults.count;
             self.emit_perf_trace(&Self::perf_trace_total_line(total_ms, errors));
             for summary in self.step_metrics.drain_lines() {
                 self.emit_perf_trace(&summary);
@@ -3293,8 +3294,12 @@ impl BotEngine {
         }
         if let (Some(pressed_at), Some(expected)) = (measured.pressed_at, expected) {
             if scenario_transition.is_none() || measured.released_at.is_none() {
-                source.discard_frames_before(pressed_at);
+                // The key-down frame may still show the previous focus.
+                source.discard_frames_before(measured.released_at.unwrap_or(pressed_at));
             }
+            self.page_transition.focus_review = measured.released_at.and_then(|released| {
+                input_review::FocusReview::begin(self.last_page, obs, &action, released)
+            });
             let event = NavigationEvent {
                 frame: self.observation_sequence,
                 captured_at_ms,
@@ -3414,9 +3419,14 @@ impl BotEngine {
             && self.active.is_some_and(|i| self.scenarios[i].wants_fresh_ocr())
             && !mostly_black;
         let foreground_notice_force_ocr = self.foreground_notice_ocr_due(mostly_black, Instant::now());
-        let force_ocr = scenario_force_ocr || foreground_notice_force_ocr;
+        let recovery_review = !self.paused && !self.collection_guard && !mostly_black
+            && self.progress.review_due(Instant::now());
+        let focus_review = self.page_transition.focus_review.is_some() && !mostly_black;
+        let force_ocr = scenario_force_ocr || foreground_notice_force_ocr || recovery_review || focus_review
+            || (self.step_faults.count > 0 && !mostly_black);
         let ObservedFrame { observation: obs, fresh_ocr, fresh_yolo } =
             self.observe_with_quality(frame, vision, force_ocr, Some(mostly_black))?;
+        self.observed_live_frame(fresh_ocr, mostly_black);
         let frame_page = FramePage::new(&obs);
         let evidence = FrameEvidence::from_observation(
             &obs, fresh_ocr, fresh_yolo, self.cfg.yolo.enabled && vision.yolo.is_some(),
@@ -3518,7 +3528,22 @@ impl BotEngine {
             let words = result?;
             Some(Self::enrich_fragment_ocr(base, frame, words))
         };
-        let action = self.tick_frame(&frame_page, fresh_ocr, &mut reread);
+        let focus_outcome = if self.page_transition.focus_review.is_some() {
+            input_review::FocusReview::check(&mut self.page_transition.focus_review,
+                frame_page.get(&self.match_brain), &obs, Instant::now())
+        } else { input_review::Outcome::Proceed };
+        let action = match focus_outcome {
+            _ if self.field_review.pending() && !self.paused => BotAction::Wait(120),
+            input_review::Outcome::Wait => BotAction::Wait(120),
+            input_review::Outcome::Proceed => self.tick_frame(&frame_page, fresh_ocr, &mut reread),
+            other => {
+                self.diag_logs.push(match other {
+                    input_review::Outcome::Unchanged => "[输入复核] 比赛页连续两帧焦点未移动，按当前画面重新判断",
+                    _ => "[输入复核] 比赛页焦点与预期不符，按当前画面重新判断",
+                }.into());
+                self.tick_frame(&frame_page, fresh_ocr, &mut reread)
+            }
+        };
         if let Some(cost) = fragment_cost { self.add_roi_ocr_cost(cost); }
         if let Some(perf) = &self.session_performance {
             perf.evaluated(self.last_ocr_cost, self.last_yolo_cost);
@@ -5459,6 +5484,50 @@ mod tests {
             "expected cross-page loop warning, got {:?}",
             outcome.logs
         );
+    }
+
+    #[test]
+    fn restored_counts_stop_at_goal_without_recounting_daily_totals() {
+        let mut cfg = AppConfig::default();
+        cfg.weekly.stop_after_matches = 5;
+        let mut e = BotEngine::new(cfg);
+        e.register(Box::new(crate::scenarios::weekly::WeeklyScenario::new()));
+        assert!(e.set_active("intlweekly"));
+        e.reset_session();
+        assert!(!e.restore_completed_matches(2, 3));
+        assert!(e.restore_completed_matches(3, 1));
+        assert!(!e.restore_completed_matches(3, 1));
+        assert_eq!(e.task_counts(), (3, 1));
+        assert_eq!((e.stats_matches_baseline, e.stats_key_matches_baseline), (3, 1));
+        e.note_match_done(false);
+        assert!(!e.is_stopped());
+        e.note_match_done(false);
+        assert!(e.task_completed());
+        assert_eq!(e.matches_done() - e.stats_matches_baseline, 2);
+    }
+
+    #[test]
+    fn rebound_preserves_checkpoint_and_discards_perception() {
+        let mut engine = test_engine();
+        engine.matches_done = 7;
+        engine.key_matches = 2;
+        engine.matches_baseline = 3;
+        engine.last_ocr_frame = Some(123);
+        engine.last_detect_frame = Some(123);
+        engine.last_page = PageKind::LeaguePage;
+        engine.progress.actions = 3;
+        engine.progress.reopen_pending = true;
+        assert!(engine.take_capture_reopen_request());
+        assert!(!engine.take_capture_reopen_request());
+        engine.capture_rebound();
+        assert_eq!((engine.matches_done(), engine.key_matches_done(), engine.matches_baseline), (7, 2, 3));
+        assert_eq!(engine.progress.actions, 3);
+        assert!(engine.last_ocr_frame.is_none() && engine.last_detect_frame.is_none());
+        assert_eq!(engine.last_page, PageKind::Unknown);
+        assert!(engine.pending_ui_refresh);
+        engine.note_restart_result(true);
+        assert_eq!(engine.progress.actions, 0);
+        assert_eq!(engine.matches_done(), 7);
     }
 
     #[test]

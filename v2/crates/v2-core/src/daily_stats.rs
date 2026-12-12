@@ -374,7 +374,9 @@ impl DailyStatsStore {
             None => true,
             Some(last) => now.duration_since(last).is_ok_and(|d| d >= FLUSH_INTERVAL),
         };
-        if due {
+        // At a match boundary publish the new total before the host records
+        // progress. Background writers never wait for disk on the engine thread.
+        if due || ((dm > 0 || dk > 0) && matches!(self.persistence, Persistence::Background(_))) {
             self.flush(now);
         }
     }

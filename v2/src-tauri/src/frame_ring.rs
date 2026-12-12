@@ -298,6 +298,7 @@ pub struct TappingCapturer {
     ring: FrameRing,
     stale: Arc<Mutex<StaleTracker>>,
     last_snapshot: Instant,
+    polled: bool,
     fresh_frame_black: Option<bool>,
     diagnostic_source: bool,
     last_gdi_poll: Option<Instant>,
@@ -341,6 +342,7 @@ impl TappingCapturer {
             ring,
             stale,
             last_snapshot: Instant::now() - ENCODE_MIN_INTERVAL,
+            polled: false,
             fresh_frame_black: None,
             diagnostic_source,
             last_gdi_poll: None,
@@ -358,6 +360,11 @@ impl TappingCapturer {
         self.fresh_frame_black.take()
     }
 
+    /// No request during a scheduled break is not a lost capture frame.
+    pub fn take_poll_attempt(&mut self) -> bool {
+        std::mem::take(&mut self.polled)
+    }
+
     /// 后端名（诊断用）。
     #[must_use]
     pub fn backend_name(&self) -> &'static str {
@@ -368,6 +375,7 @@ impl TappingCapturer {
 #[cfg(target_os = "windows")]
 impl v2_vision::Capturer for TappingCapturer {
     fn next_frame(&mut self, timeout_ms: u32) -> std::io::Result<Option<v2_vision::Frame>> {
+        self.polled = true;
         self.fresh_frame_black = None;
         if self.diagnostic_source {
             let preview = self.ring.lock().unwrap_or_else(|e| e.into_inner()).preview_requested;

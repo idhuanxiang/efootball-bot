@@ -259,16 +259,17 @@ export default function HomePage({
     return () => { alive = false; };
   }, []);
 
-  const onContinue = async () => {
+  const resume = bot?.resume_offer;
+  const onContinue = async (restore = false) => {
     if (actionBusy) return;
     setActionBusy(true);
     setActionMsg(null);
-    const target = stats?.last_mode || "intl";
+    const target = restore && resume ? resume.scenario : stats?.last_mode || "intl";
     const targetName =
       modules.find((m) => m.id === target)?.display_name ?? "我的联赛";
     try {
       markTransition("starting");
-      const s = await botStart(target);
+      const s = await botStart(target, restore);
       updateStatus(s);
       setActionMsg(s.steam_rotation_active ? "已启动自动换号队列" : `已继续「${targetName}」`);
     } catch (err) {
@@ -516,6 +517,19 @@ export default function HomePage({
           {/* 快速开始 */}
           <Card className="min-w-0 lg:col-start-1 lg:row-start-1">
             <SectionTitle bar={false}>快速开始</SectionTitle>
+            {resume && !botVisible && !rotationEnabled && (
+              <div className="my-2 flex flex-wrap items-center gap-2">
+                <Muted>
+                  上次异常中断 · {modules.find((m) => m.id === resume.scenario)?.display_name ?? resume.scenario}
+                  {" "}已完成 {resume.completed}{resume.limits[0] > 0 ? "/" + resume.limits[0] : ""} 场
+                  {resume.limits[1] > 0 && ("，关键场 " + resume.key + "/" + resume.limits[1])}
+                </Muted>
+                <GhostButton disabled={actionBusy} onClick={() => void onContinue(true)}>
+                  继续剩余场次
+                </GhostButton>
+                <Muted>仅恢复场次计数。直接开始新任务会清除断点。</Muted>
+              </div>
+            )}
             <Muted>
               {stats?.last_mode
                 ? `上次：${lastModeName}`

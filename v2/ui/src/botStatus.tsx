@@ -43,6 +43,11 @@ export function sameBotStatus(a: BotStatus | null, b: BotStatus | null): boolean
     a.config_applied?.revision === b.config_applied?.revision &&
     a.stopped === b.stopped &&
     a.active_scenario === b.active_scenario &&
+    a.resume_offer?.scenario === b.resume_offer?.scenario &&
+    a.resume_offer?.completed === b.resume_offer?.completed &&
+    a.resume_offer?.key === b.resume_offer?.key &&
+    a.resume_offer?.limits[0] === b.resume_offer?.limits[0] &&
+    a.resume_offer?.limits[1] === b.resume_offer?.limits[1] &&
     a.matches_done === b.matches_done &&
     a.key_matches === b.key_matches &&
     a.skipped_matches === b.skipped_matches &&

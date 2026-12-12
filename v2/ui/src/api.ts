@@ -38,6 +38,7 @@ export interface MatchRecord {
 }
 
 export interface BotStatus {
+  resume_offer?: { scenario: string; completed: number; key: number; limits: [number, number] } | null;
   steam_rotation_active?: boolean;
   running: boolean;
   paused: boolean;
@@ -689,7 +690,7 @@ export async function getSteamQueueConfig(): Promise<AppConfig> {
   return getConfig();
 }
 
-export async function botStart(scenarioId: string): Promise<BotStatus> {
+export async function botStart(scenarioId: string, resumeCheckpoint = false): Promise<BotStatus> {
   const failed = await steamQueueSaveGate.wait();
   if (failed.size > 0) {
     const cfg = await getConfig();
@@ -697,7 +698,7 @@ export async function botStart(scenarioId: string): Promise<BotStatus> {
       throw new Error("自动切换或换号设置未保存成功，请检查后再开始。");
     }
   }
-  return call<BotStatus>("bot_start", { scenario_id: scenarioId });
+  return call<BotStatus>("bot_start", { scenario_id: scenarioId, resume_checkpoint: resumeCheckpoint });
 }
 
 export async function botStop(): Promise<BotStatus> {

@@ -43,6 +43,28 @@ use crate::{Detect, Observation, Scenario, Word};
 #[cfg(test)]
 use crate::BotAction;
 
+/// Only tasks with a count-based stopping condition can resume a completed tally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatchGoal {
+    League,
+    Weekly,
+    Ladder,
+    None,
+}
+
+impl ModuleInfo {
+    /// Do not infer support from a name prefix or a task queue position.
+    pub fn resume_limits(&self, cfg: &v2_core::AppConfig) -> Option<(i32, i32)> {
+        let counts = match self.match_goal {
+            MatchGoal::League => (cfg.my_league.stop_after_matches, cfg.my_league.stop_after_key_matches),
+            MatchGoal::Weekly => (cfg.weekly.stop_after_matches, 0),
+            MatchGoal::Ladder => (cfg.ai_ladder.stop_after_matches, 0),
+            MatchGoal::None => return None,
+        };
+        (counts.0 > 0 || counts.1 > 0).then_some(counts)
+    }
+}
+
 /// 一个挂机模块的注册表元数据（与 C# `BotModuleDescriptor` 同口径）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModuleInfo {
@@ -54,6 +76,7 @@ pub struct ModuleInfo {
     pub summary: &'static str,
     /// 是否可作为周活动刷完后的接力目标。
     pub handoff_eligible: bool,
+    match_goal: MatchGoal,
 }
 
 /// 注册表（顺序 = C# `BotModuleCatalog.Registry` 里 GUI 的模块顺序）。
@@ -64,42 +87,49 @@ pub struct ModuleInfo {
 pub const MODULES: &[ModuleInfo] = &[
     ModuleInfo {
         id: "intl",
+        match_goal: MatchGoal::League,
         display_name: "我的联赛",
         summary: "我的联赛：道具核验/难度选择/开赛/满级换人巡检",
         handoff_eligible: true,
     },
     ModuleInfo {
         id: "intlweekly",
+        match_goal: MatchGoal::Weekly,
         display_name: "周活动",
         summary: "周活动：活动列表/介绍页/挑战清单/阵容挑战(Team Effort)/赛后活动地图",
         handoff_eligible: false,
     },
     ModuleInfo {
         id: "intlladder",
+        match_goal: MatchGoal::Ladder,
         display_name: "AI天梯联赛",
         summary: "AI 天梯联赛：组别主页→比赛循环",
         handoff_eligible: true,
     },
     ModuleInfo {
         id: "intlstudbuy",
+        match_goal: MatchGoal::None,
         display_name: "种马购买",
         summary: "种马购买：合同页筛选/购买/到手确认",
         handoff_eligible: false,
     },
     ModuleInfo {
         id: "intlstudtrain",
+        match_goal: MatchGoal::None,
         display_name: "种马培训",
         summary: "种马培训：筛选 + 技巧训练",
         handoff_eligible: false,
     },
     ModuleInfo {
         id: "intlswaptest",
+        match_goal: MatchGoal::None,
         display_name: "满级换人测试",
         summary: "满级换人测试：站位页逐人读数",
         handoff_eligible: false,
     },
     ModuleInfo {
         id: "intlmanualsample",
+        match_goal: MatchGoal::None,
         display_name: "手动采样",
         summary: "手动采样：按间隔保存游戏画面帧",
         handoff_eligible: false,

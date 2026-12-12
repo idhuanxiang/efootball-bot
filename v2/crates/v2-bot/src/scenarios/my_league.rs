@@ -1505,6 +1505,19 @@ impl Default for MyLeagueScenario {
 }
 
 impl Scenario for MyLeagueScenario {
+    fn prepare_hub_return(&mut self) -> bool {
+        if self.phase != PurchasePhase::Idle || self.swap_active || self.pm.is_active()
+            || self.mode_id == "intlswaptest" || self.difficulty_launch_waits.is_some() {
+            return false;
+        }
+        self.entered_from_hub = false;
+        self.entry_verify_rounds = 0;
+        self.hub_force_right = false;
+        self.reset_hub_navigation();
+        self.seq.clear();
+        true
+    }
+
     fn ui_ocr_request(&self, obs: &Observation, cfg: &AppConfig) -> Option<crate::ui_ocr::UiOcrRequest> {
         use crate::ui_ocr::UiOcrRequest;
         if self.mode_id == "intlswaptest" || super::has_ocr_ok_button(obs) {

@@ -15,6 +15,29 @@ pub(super) fn candidate(current: &str, black: bool, failure: usize) -> &'static 
     order[failure % order.len()]
 }
 
+pub(super) fn valid_layout(frame: &v2_vision::Frame) -> bool {
+    frame.w > 0 && frame.h > 0
+        && frame.w.checked_mul(4).is_some_and(|row| row <= frame.stride)
+        && (frame.stride as usize).checked_mul(frame.h as usize)
+            .is_some_and(|size| size <= frame.bgra.len())
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn validate_session(
+    mut session: Box<dyn v2_vision::Capturer>,
+    cancelled: impl FnMut() -> bool,
+) -> io::Result<Box<dyn v2_vision::Capturer>> {
+    require_usable_frame(Duration::from_millis(1500), cancelled, |timeout| {
+        let Some((frame, black)) = session.next_frame_with_quality(timeout)? else {
+            return Ok(None);
+        };
+        let usable = !black && valid_layout(&frame);
+        session.recycle(frame.bgra);
+        Ok(Some(usable))
+    })?;
+    Ok(session)
+}
+
 pub(super) fn require_usable_frame(
     budget: Duration,
     mut cancelled: impl FnMut() -> bool,
@@ -65,6 +88,16 @@ mod tests {
         );
         assert_eq!(candidate("wgc", true, 0), "gdi");
         assert_eq!(candidate("gdi", false, 0), "wgc");
+    }
+
+    #[test]
+    fn reject_truncated_or_overflowing_capture() {
+        let mut f = v2_vision::Frame { w: 2, h: 2, stride: 12, bgra: vec![0; 24], dbg: String::new() };
+        assert!(valid_layout(&f));
+        f.bgra.pop();
+        assert!(!valid_layout(&f));
+        f.w = u32::MAX;
+        assert!(!valid_layout(&f));
     }
 
     #[test]

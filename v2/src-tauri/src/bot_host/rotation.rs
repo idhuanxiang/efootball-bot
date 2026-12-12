@@ -533,7 +533,7 @@ mod runner {
                     );
                     self.queue_message("running", &progress);
                     lock(&self.state).rotation_game_account = Some(target);
-                    self.start_impl(task, None, Some(cancel))?;
+                    self.start_impl(task, None, Some(cancel), false)?;
                     loop {
                         if cancel.load(Ordering::Acquire) {
                             return Ok(());

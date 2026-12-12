@@ -2445,6 +2445,18 @@ impl Default for WeeklyScenario {
 }
 
 impl Scenario for WeeklyScenario {
+    fn prepare_hub_return(&mut self) -> bool {
+        if self.phase != WkPhase::Flow || self.hub_submitted.is_some() {
+            return false;
+        }
+        self.hub_step = 0;
+        self.hub_entry_rounds = 0;
+        self.hub_focus_waits = 0;
+        self.reset_hub_position();
+        self.seq.clear();
+        true
+    }
+
     fn ui_ocr_request(&self, obs: &Observation, cfg: &AppConfig) -> Option<crate::ui_ocr::UiOcrRequest> {
         use crate::ui_ocr::UiOcrRequest;
         let page = classify_weekly(obs);

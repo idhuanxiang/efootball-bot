@@ -14,15 +14,21 @@ pub(super) struct NotifyWatcher {
 }
 
 impl NotifyWatcher {
-    pub(super) fn new() -> Self {
+    // A restore is not a newly completed match. Only changes after attachment
+    // should generate a notification.
+    pub(super) fn from_state(state: &HostState) -> Self {
         Self {
-            prev_matches: 0,
-            prev_key: 0,
+            prev_matches: state.matches_done,
+            prev_key: state.key_matches,
             prev_maxed: 0,
             prev_started: 0,
             prev_error: None,
             stopped_sent: false,
         }
+    }
+
+    fn completed_since_start(&self, matches: u32, key: u32) -> bool {
+        matches > self.prev_matches || key > self.prev_key
     }
 
     /// 观测一拍。`stopped` 为引擎自停标志；`error` 为本拍的 last_error。
@@ -40,7 +46,7 @@ impl NotifyWatcher {
         stopped: bool,
         error: Option<&str>,
     ) -> u32 {
-        if matches > self.prev_matches || key > self.prev_key {
+        if self.completed_since_start(matches, key) {
             let key_match = key > self.prev_key;
             feed.match_done("", key_match, matches, key);
         }
@@ -191,4 +197,18 @@ pub(super) fn heartbeat_line(st: &HostState) -> String {
         st.active_scenario.as_deref().unwrap_or("-"),
         st.last_action.as_deref().unwrap_or("无")
     )
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::*;
+
+    #[test]
+    fn restored_tally_does_not_generate_a_completion_notification() {
+        let state = HostState { matches_done: 4, key_matches: 2, ..HostState::default() };
+        let watcher = NotifyWatcher::from_state(&state);
+        assert!(!watcher.completed_since_start(4, 2));
+        assert!(watcher.completed_since_start(5, 2));
+        assert!(watcher.completed_since_start(5, 3));
+    }
 }

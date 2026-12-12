@@ -43,6 +43,7 @@ mod session_events;
 use session_events::{heartbeat_line, session_terminal_line, NotifyWatcher, StopReason};
 pub(crate) mod collection;
 mod preview_lifecycle;
+mod checkpoint;
 #[cfg(any(windows, test))]
 mod capture_recovery;
 mod preview_read;
@@ -510,6 +511,7 @@ pub struct MatchRecord {
 /// 挂机状态（`bot_status` / `bot_start` / `bot_stop` 等的返回值）。
 #[derive(Debug, Clone, Serialize)]
 pub struct BotStatus {
+    pub resume_offer: Option<checkpoint::Offer>,
     pub steam_rotation_active: bool,
     pub running: bool,
     pub paused: bool,
@@ -627,6 +629,7 @@ pub(crate) struct LanControl {
 fn status_snapshot(state: &Arc<Mutex<HostState>>) -> BotStatus {
     let st = lock(state);
     BotStatus {
+        resume_offer: st.resume_checkpoint.as_ref().map(checkpoint::Checkpoint::offer),
         steam_rotation_active: st.rotation_owner.is_some(),
         running: st.running || st.rotation_owner.is_some(),
         paused: st.paused,
@@ -1271,6 +1274,8 @@ pub struct LogEntry {
 /// 后台线程之外的宿主状态（`state` 锁内）。
 /// `pub(crate)`：`LanControl` 的 `state` 字段需要它（LAN 线程共用同一套自由函数）。
 pub(crate) struct HostState {
+    resume_checkpoint: Option<checkpoint::Checkpoint>,
+    resume_account: Option<u32>,
     worker: Option<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
     logs: VecDeque<LogEntry>,
@@ -1367,6 +1372,8 @@ enum WorkerActivity {
 impl Default for HostState {
     fn default() -> Self {
         Self {
+            resume_checkpoint: None,
+            resume_account: None,
             worker: None,
             stop: Arc::new(AtomicBool::new(false)),
             logs: VecDeque::new(),
@@ -1771,6 +1778,13 @@ impl BotHost {
             ),
         );
         file_log::sync();
+        // A checkpoint is written only for an unfinished task and removed on
+        // normal termination. File logging can be disabled or rotated.
+        if data_dir.join("match-resume.json").is_file() {
+            if let Ok(cfg) = AppConfig::load_from(&config_path(&data_dir), false) {
+                state.resume_checkpoint = checkpoint::Checkpoint::load(&data_dir, &cfg);
+            }
+        }
         // 上次会话未正常结束（进程被杀/崩溃/断电）：写一行 warn，同时进内存环
         //（前端启动后第一眼就能看到）与文件（本次新段首行），不要只躺在文件里。
         if let Some(ab) = file_log::detect_abnormal_exit(
@@ -1998,7 +2012,7 @@ impl BotHost {
     /// 两次并发 `start` 只有第一次能置起 `starting` 并继续，第二
     /// 次直接返回当前状态，不会起两个 worker 线程跑同一个 engine。
     pub fn start(&self, scenario_id: &str) -> Result<BotStatus, String> {
-        self.start_impl(scenario_id, None, None)
+        self.start_impl(scenario_id, None, None, false)
     }
 
     #[cfg(target_os = "windows")]
@@ -2007,7 +2021,7 @@ impl BotHost {
         scenario_id: &str,
         run: Arc<collection::Collector>,
     ) -> Result<BotStatus, String> {
-        self.start_impl(scenario_id, Some(run), None)
+        self.start_impl(scenario_id, Some(run), None, false)
     }
 
     fn start_impl(
@@ -2015,6 +2029,7 @@ impl BotHost {
         scenario_id: &str,
         run: Option<Arc<collection::Collector>>,
         rotation_owner: Option<&Arc<AtomicBool>>,
+        resume: bool,
     ) -> Result<BotStatus, String> {
         if find_module(scenario_id).is_none() {
             return Err(format!("未注册的场景 id：{scenario_id}"));
@@ -2070,7 +2085,7 @@ impl BotHost {
         };
         // 先停独立预览再进 start_inner，避免 worker_loop 与预览线程并发抢占游戏窗口捕获器。
         let outcome = self.stop_standalone_preview()
-            .and_then(|()| self.start_inner(scenario_id, run, &stop));
+            .and_then(|()| self.start_inner(scenario_id, run, &stop, resume));
         if outcome.is_err() {
             let mut st = lock(&self.state);
             st.starting = false;
@@ -2104,6 +2119,7 @@ impl BotHost {
         scenario_id: &str,
         run: Option<Arc<collection::Collector>>,
         stop: &Arc<AtomicBool>,
+        resume: bool,
     ) -> Result<BotStatus, String> {
         let check_cancel = |st: &HostState| {
             startup_result(st, stop, run.as_deref().is_some_and(collection::Collector::is_cancelled))
@@ -2115,6 +2131,11 @@ impl BotHost {
                 return Err("任务队列已关闭，或影子模式／配置错误阻止了启动".into());
             }
         }
+        let saved = if resume {
+            let cp = lock(&self.state).resume_checkpoint.clone();
+            Some(cp.filter(|p| p.valid(&cfg, scenario_id))
+                .ok_or("断点已失效，请核对 Steam 账号和停止场次后重新开始")?)
+        } else { None };
         // Ignore already saved legacy handoff without deleting it from older configs.
         cfg.weekly.after_complete_module.clear();
         if let Some(run) = run.as_ref() {
@@ -2172,6 +2193,11 @@ impl BotHost {
             return Err(format!("场景 {scenario_id} 已注册但切换失败"));
         }
         engine.reset_session();
+        if let Some(cp) = &saved {
+            if !cp.valid(engine.config(), scenario_id) || !engine.restore_completed_matches(cp.completed, cp.key) {
+                return Err("断点与当前任务不匹配".into());
+            }
+        }
         // G12: restore pending totals across sessions, not a stale disk copy.
         // No filesystem writes on the engine thread.
         if run.is_none() {
@@ -2256,8 +2282,13 @@ impl BotHost {
             #[cfg(windows)]
             { st.rotation_completed = false; }
             st.active_scenario = Some(scenario_id.to_string());
-            st.matches_done = 0;
-            st.key_matches = 0;
+            st.resume_account = saved.as_ref().map(checkpoint::Checkpoint::account_id);
+            st.resume_checkpoint = None;
+            st.matches_done = engine.matches_done();
+            st.key_matches = engine.key_matches_done();
+            if saved.is_some() {
+                st.push_log("info", format!("已恢复 {scenario_id} 场次进度，重新识别当前页面"));
+            }
             st.skipped_matches = 0;
             st.maxed_count = 0;
             st.division = 0;
@@ -2301,6 +2332,7 @@ impl BotHost {
                 ),
             );
         }
+        if !resume { checkpoint::clear(&self.data_dir); }
         file_log::sync();
         // G23：通知会话开始（摘要正文由宿主拼：当前状态快照）。
         let state_for_summary = Arc::clone(&self.state);
@@ -3552,6 +3584,7 @@ fn finish_worker(state: &Arc<Mutex<HostState>>, stop: &Arc<AtomicBool>, reason: 
     }
     st.running = false;
     st.paused = false;
+    st.resume_account = None;
     st.pending_pause = None;
     st.pending_step = false;
     st.pending_hot_config = None;
@@ -3844,9 +3877,13 @@ pub fn list_modules() -> Vec<ModuleDto> {
 /// pause/resume/step only enqueue a request for the worker.
 /// G29：启动成功且 `monitor.enabled` 时自动起 LAN 监控服务（失败只记日志，不挡启动）。
 #[tauri::command(rename_all = "snake_case")]
-pub async fn bot_start(app: AppHandle, scenario_id: String) -> Result<BotStatus, String> {
+pub async fn bot_start(app: AppHandle, scenario_id: String, resume_checkpoint: Option<bool>) -> Result<BotStatus, String> {
     run_blocking(app, move |host| {
-        let status = rotation::start_from_button(host, &scenario_id)?;
+        let status = if resume_checkpoint == Some(true) {
+            host.start_impl(&scenario_id, None, None, true)?
+        } else {
+            rotation::start_from_button(host, &scenario_id)?
+        };
         if status.running {
             if let Err(e) = host.ensure_lan_server() {
                 // 未启用 LAN 时 `ensure_lan_server` 返回 Err 是正常情况，不记日志。
@@ -4316,7 +4353,7 @@ mod tests {
         // P2-9：开赛计数上涨时返回新增次数；其余计数不变时返回 0。
         // Feed 未 session_start 时事件方法为空操作，只验计数逻辑。
         let feed = Feed::new();
-        let mut w = NotifyWatcher::new();
+        let mut w = NotifyWatcher::from_state(&HostState::default());
         assert_eq!(w.observe(&feed, 0, 0, 0, 0, false, None), 0);
         assert_eq!(w.observe(&feed, 0, 0, 0, 1, false, None), 1);
         assert_eq!(w.observe(&feed, 0, 0, 0, 1, false, None), 0);

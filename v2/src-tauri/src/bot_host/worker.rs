@@ -143,7 +143,7 @@ fn worker_loop_degraded(deps: LoopDeps, reason: String) {
         st.worker_activity = WorkerActivity::Degraded;
         st.note_error(reason);
     }
-    let mut watcher = NotifyWatcher::new();
+    let mut watcher = NotifyWatcher::from_state(&lock(&state));
     // G31 心跳：每 30 分钟写一行（只写文件，不进内存环），定位死亡时间。
     let mut last_heartbeat = Instant::now();
     let stop_reason = loop {
@@ -289,6 +289,7 @@ struct WindowsTickState {
     stale: Arc<Mutex<StaleTracker>>,
     /// 上次尝试重建捕获器的时刻（节流：失败后 5s 内不重复尝试，避免每拍重建）。
     last_rebuild_attempt: Option<Instant>,
+    rebind_required: bool,
     capture_recovery_failures: usize,
     capture_recovery_black: bool,
     /// 上次提示「重建时找不到游戏窗口」的时刻（每 60s 一条，不刷屏）。
@@ -525,7 +526,7 @@ mod steam_input_gate_tests {
 
 #[cfg(windows)]
 fn stop_for_changed_steam_account(state: &Arc<Mutex<HostState>>, stop: &AtomicBool) {
-    let message = "Steam 登录会话与目标账号不一致或已失效，已停止队列，不再发送按键。";
+    let message = "Steam 登录会话与目标账号不一致或已失效，已停止任务，不再发送按键。";
     stop.store(true, Ordering::Release);
     lock(state).note_error(message.into());
 }
@@ -589,6 +590,7 @@ fn worker_loop_windows(deps: LoopDeps) {
     let steam_target = {
         let st = lock(&state);
         st.rotation_owner.as_ref().map(|_| st.rotation_game_account)
+            .or_else(|| st.resume_account.map(Some))
     };
     let steam_input = match steam_target {
         None => None,
@@ -761,7 +763,7 @@ fn worker_loop_windows(deps: LoopDeps) {
     let mut vision: Vision = match BotEngine::load_vision_with_options(
         &models_dir,
         &ep,
-        vision_options,
+        vision_options.clone(),
     ) {
         Ok(v) => v,
         Err(err) => {
@@ -1052,6 +1054,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         capturer: tapping,
         stale,
         last_rebuild_attempt: None,
+        rebind_required: false,
         capture_recovery_failures: 0,
         capture_recovery_black: false,
         last_hwnd_gone: None,
@@ -1062,7 +1065,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         virtual_parked: virtual_display_enabled,
         blind: parker::ParkedBlindWatch::new(),
         blind_unparked: false,
-        watcher: NotifyWatcher::new(),
+        watcher: NotifyWatcher::from_state(&lock(&state)),
         ring: Arc::clone(&ring),
         notify: Arc::clone(&notify),
         sampling: Arc::clone(&sampling),
@@ -1113,6 +1116,8 @@ fn worker_loop_windows(deps: LoopDeps) {
         &mut tick_state,
         &mut vision,
         &mut pad,
+        || BotEngine::load_vision_with_options(&models_dir, &ep, vision_options.clone())
+            .map_err(|err| err.to_string()),
     );
     let stats_saved = cleanup_before_terminal_io(
         || {
@@ -1140,6 +1145,22 @@ fn worker_loop_windows(deps: LoopDeps) {
             if let Some(e) = lock(&engine).as_mut() {
                 e.flush_teaching();
             }
+            let resume_cfg = lock(&engine).as_ref().and_then(|e| {
+                checkpoint::keep_after(reason, e.task_completed(), stop.load(Ordering::Acquire))
+                    .then(|| e.config().clone())
+            });
+            let offer = if let Some(cfg) = resume_cfg {
+                checkpoint::Checkpoint::load(&data_dir, &cfg)
+            } else {
+                checkpoint::clear(&data_dir);
+                None
+            };
+            {
+                let mut st = lock(&state);
+                if Arc::ptr_eq(&st.stop, &stop) {
+                    st.resume_checkpoint = offer;
+                }
+            }
             let stats_writer = end_daily_stats(&engine);
             finish_worker(&state, &stop, reason);
             wait_for_daily_stats(stats_writer, &state)
@@ -1158,16 +1179,12 @@ fn worker_loop_windows(deps: LoopDeps) {
             return;
         }
     }
-    if engine_stopped && !stop.load(Ordering::Relaxed) {
+    if completed {
         let auto_close = lock(&engine)
             .as_ref()
             .map(|e| e.config().auto_close_when_done)
             .unwrap_or(false);
         if auto_close {
-            if !stats_saved {
-                lock(&state).push_log("warn", "每日统计还在写盘，已跳过本次自动关闭");
-                return;
-            }
             lock(&state).push_log("info", "打完场次，自动关闭应用（AutoCloseWhenDone）");
             std::process::exit(0);
         }
@@ -1336,13 +1353,16 @@ fn do_restart_game(
         let guard = lock(engine);
         match guard.as_ref() {
             Some(e) => e.open_capturer_with_data_dir(new_hwnd, &tick.data_dir),
-            None => {
-                note_restart(engine, false);
-                return (false, tick.hwnd);
-            }
+            None => return (false, tick.hwnd),
         }
-    };
+    }.and_then(|session| {
+        capture_recovery::validate_session(session, || stop.load(Ordering::Acquire))
+            .map_err(Into::into)
+    });
     let capture_rebound = rebuilt.is_ok();
+    tick.rebind_required = !capture_rebound;
+    tick.capture_recovery_failures = 0;
+    tick.last_rebuild_attempt = None;
     match rebuilt {
         Ok(c) => {
             tick.backend_wgc = c.backend_name() == "wgc";
@@ -1759,8 +1779,10 @@ fn worker_loop_windows_tick(
     // `WorkerPad::proxy_seen`（`PadSink` trait 里没有这个方法，pad.rs 不在本组可改范围）。
     // 传给引擎 `run_step` 时仍按 `&mut dyn PadSink` 走（自动强转）。
     pad: &mut WorkerPad,
+    reload_vision: impl Fn() -> Result<v2_vision::Vision, String>,
 ) -> (bool, StopReason) {
     let mut engine_stopped = false;
+    let mut recorder = checkpoint::Recorder::new(tick.collection.is_none() && lock(state).rotation_owner.is_none());
     let mut last_step_errored = false;
     // G31 心跳：每 30 分钟写一行（只写文件，不进内存环），定位死亡时间。
     let mut last_heartbeat = Instant::now();
@@ -1835,17 +1857,22 @@ fn worker_loop_windows_tick(
         }
         // 持续收到黑帧不等于捕获正常。短暂过场仍由引擎安全等待；
         // 超时才走同一套重建节流与熔断，避免一直显示运行中。
+        let polled = tick.capturer.take_poll_attempt();
         let (no_frames, persistent_black) = tick
             .stale
             .lock()
-            .map(|s| (s.is_stale(now), s.has_persistent_black()))
+            .map(|mut s| {
+                if !polled && !tick.rebind_required {
+                    s.note_frame(now);
+                }
+                (s.is_stale(now), s.has_persistent_black())
+            })
             .unwrap_or_default();
-        if (no_frames || persistent_black)
-            && tick
-                .last_rebuild_attempt
-                .map(|t| now.duration_since(t) >= Duration::from_secs(5))
-                .unwrap_or(true)
-        {
+        let ready = tick.last_rebuild_attempt.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5));
+        let menu_stall = ready && tick.collection.is_none()
+            && lock(engine).as_mut().is_some_and(BotEngine::take_capture_reopen_request);
+        let probe_only = menu_stall && !no_frames && !persistent_black && !tick.rebind_required;
+        if ready && (no_frames || persistent_black || tick.rebind_required || menu_stall) {
             tick.last_rebuild_attempt = Some(now);
             let recover_black = persistent_black && !no_frames;
             let rebuilt = match crate::tools::find_game_window() {
@@ -1855,60 +1882,63 @@ fn worker_loop_windows_tick(
                     if tick.capture_recovery_failures == 0 {
                         tick.capture_recovery_black = recover_black;
                     }
-                    let backend = capture_recovery::candidate(
-                        tick.capturer.backend_name(),
-                        tick.capture_recovery_black,
-                        tick.capture_recovery_failures,
-                    );
-                    let cause = if recover_black { "持续黑屏" } else { "无新帧" };
+                    // A stationary menu alone does not justify switching to desktop capture.
+                    let backend = if probe_only {
+                        tick.capturer.backend_name()
+                    } else {
+                        capture_recovery::candidate(
+                            tick.capturer.backend_name(),
+                            tick.capture_recovery_black,
+                            tick.capture_recovery_failures,
+                        )
+                    };
+                    let cause = if tick.rebind_required { "窗口已更换" }
+                        else if probe_only { "菜单停滞" }
+                        else if recover_black { "持续黑屏" } else { "无新帧" };
                     lock(state).push_log("warn", format!("捕获{cause}：尝试 {backend}，等待首张可用画面"));
                     // A screen-based backend should not probe an off-screen game.
-                    if backend != "wgc" && tick.parker.take().is_some() {
+                    if !probe_only && backend != "wgc" && tick.parker.take().is_some() {
                         tick.blind_unparked = true;
                     }
                     let result = v2_vision::open_capturer_with_data_dir(backend, hwnd, tick.data_dir.clone())
-                        .and_then(|mut capturer| {
-                            capture_recovery::require_usable_frame(
-                                Duration::from_millis(1500),
-                                || stop.load(Ordering::Acquire)
-                                    || tick.collection.as_ref().is_some_and(|run| run.is_cancelled()),
-                                |timeout| {
-                                    let Some((frame, black)) = capturer.next_frame_with_quality(timeout)? else {
-                                        return Ok(None);
-                                    };
-                                    let usable = !black && frame.w > 0 && frame.h > 0 && !frame.bgra.is_empty();
-                                    capturer.recycle(frame.bgra);
-                                    Ok(Some(usable))
-                                },
-                            )?;
-                            Ok((capturer, hwnd))
-                        });
+                        .and_then(|session| capture_recovery::validate_session(session, || {
+                            stop.load(Ordering::Acquire)
+                                || tick.collection.as_ref().is_some_and(|run| run.is_cancelled())
+                        }))
+                        .map(|session| (session, hwnd));
                     Some(result)
                 }
+                None if tick.rebind_required => Some(Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound, "重启后未找到可重绑的游戏窗口",
+                ))),
                 None => {
-                    // 60s 一次提示（每 5s 一条会刷屏），继续等窗口回来。
-                    if tick
-                        .last_hwnd_gone
-                        .map(|t| now.duration_since(t) >= Duration::from_secs(60))
-                        .unwrap_or(true)
-                    {
+                    if let Some(first) = tick.last_hwnd_gone {
+                        if now.saturating_duration_since(first) >= restart::WINDOW_WAIT {
+                            let reason = "捕获中断后 120 秒仍未找到游戏窗口，已停止并请求保存诊断";
+                            pad.publish(&v2_input::PadState::neutral());
+                            lock(state).note_error(reason.into());
+                            lock(state).note_stop_reason(reason.into());
+                            tick.diagnostics.dump(&tick.ring, state);
+                            break StopReason::GameWindowGone;
+                        }
+                    } else {
                         tick.last_hwnd_gone = Some(now);
-                        lock(state).push_log(
-                            "warn",
-                            "捕获重建：未找到游戏窗口（游戏可能正在重启），本次不重建，继续等待窗口"
-                                .to_string(),
-                        );
+                        lock(state).push_log("warn", "捕获重建未找到游戏窗口，最多等待 120 秒");
                     }
-                    // 不重建也不判失败：本拍照常走引擎逻辑，游戏真的退出时由引擎
-                    // 侧的错误处理接管（请求重启/熔断），不会把这里等成死循环。
                     None
                 }
             };
             let outcome = match rebuilt {
                 Some(Ok((c, hwnd))) => {
                     tick.hwnd = hwnd;
+                    tick.rebind_required = false;
+                    if let Some(e) = lock(engine).as_mut() { e.capture_rebound(); }
                     tick.capture_recovery_failures = 0;
-                    lock(state).push_log("info", format!("捕获已恢复：{} 已收到可用画面", c.backend_name()));
+                    {
+                        let mut st = lock(state);
+                        st.capture_active = Some(c.backend_name());
+                        st.push_log("info", format!("捕获已恢复：{} 已收到可用画面", c.backend_name()));
+                    }
                     tick.backend_wgc = c.backend_name() == "wgc";
                     if !matches!(c.backend_name(), "wgc" | "gdi") {
                         let _ = tick.parker.take();
@@ -1927,6 +1957,10 @@ fn worker_loop_windows_tick(
                     || tick.collection.as_ref().is_some_and(|run| run.is_cancelled()) => {
                     break StopReason::UserStop;
                 }
+                Some(Err(e)) if probe_only => {
+                    lock(state).push_log("warn", format!("菜单停滞复核失败，保留原捕获会话：{e}"));
+                    frame_ring::RebuildOutcome::Ok
+                }
                 Some(Err(e)) => {
                     tick.capture_recovery_failures = tick.capture_recovery_failures.saturating_add(1);
                     lock(state).push_log("warn", format!("捕获重建未通过首帧验证：{e}"));
@@ -1938,14 +1972,28 @@ fn worker_loop_windows_tick(
                 None => frame_ring::RebuildOutcome::Ok,
             };
             if let frame_ring::RebuildOutcome::Fuse(reason) = outcome {
-                lock(state).note_error(reason.to_string());
+                pad.publish(&v2_input::PadState::neutral());
+                {
+                    let mut st = lock(state);
+                    st.note_error(reason.to_string());
+                    st.note_stop_reason(reason.to_string());
+                }
+                tick.diagnostics.dump(&tick.ring, state);
                 break StopReason::EngineStop;
             }
         }
         if tick.collection.as_ref().is_some_and(|run| run.is_cancelled()) {
             break StopReason::UserStop;
         }
+        // Never feed the old process's images to the new game's input loop.
+        if tick.rebind_required {
+            pad.publish(&v2_input::PadState::neutral());
+            thread::sleep(TICK_INTERVAL);
+            continue;
+        }
         let mut steam_blocked = false;
+        let mut checkpoint_update = None;
+        let mut reload_requested = false;
         let tick_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut sample = None;
             let (action_desc, error_desc, outcome, stopped, counters, park_restore, dump, stop_note, manual_ticket) = {
@@ -1996,6 +2044,8 @@ fn worker_loop_windows_tick(
                     e.matches_started().max(0) as u32,
                     e.last_page_label(),
                 );
+                checkpoint_update = recorder.snapshot(e);
+                reload_requested = e.take_vision_reload_request();
                 let park_restore = e.take_park_restore_request();
                 let dump = e.take_failure_dump_request();
                 // 停机原因（用户可读）。只在真的停机那一拍取一次，
@@ -2125,9 +2175,31 @@ fn worker_loop_windows_tick(
             Ok(None) => break StopReason::EngineStop,
             Ok(Some((stopped, had_error, restart_requested))) => {
                 apply_finished_match(engine, state, tick.archive.as_ref());
+                if let Some(value) = checkpoint_update { checkpoint::persist(&tick.data_dir, value); }
                 if stopped {
                     engine_stopped = true;
                     break StopReason::EngineStop;
+                }
+                if reload_requested && !stop.load(Ordering::Acquire) {
+                    // No held input or engine/state lock while ORT constructs new sessions.
+                    pad.publish(&v2_input::PadState::neutral());
+                    lock(state).push_log("warn", "推理连续失败，按本次任务配置重载视觉模型一次");
+                    let next = reload_vision();
+                    if stop.load(Ordering::Acquire)
+                        || tick.collection.as_ref().is_some_and(|run| run.is_cancelled()) {
+                        break StopReason::UserStop;
+                    }
+                    match next {
+                        Ok(mut replacement) if replacement.has_ocr()
+                            && (vision.yolo.is_none() || replacement.yolo.is_some()) => {
+                            replacement.set_stop_flag(Arc::clone(stop));
+                            *vision = replacement;
+                            if let Some(e) = lock(engine).as_mut() { e.capture_rebound(); }
+                            lock(state).push_log("info", format!("视觉模型已重载，等待有效识别。{}", vision.ep_diagnostic()));
+                        }
+                        Ok(_) => lock(state).push_log("warn", "重载后缺少必要模型，保留原会话并继续有限重试"),
+                        Err(err) => lock(state).push_log("warn", format!("视觉模型重载失败，保留原会话：{err}")),
+                    }
                 }
                 // G32：虚拟手柄提交失败计数与重建（3 次失败重建，
                 // 2 次重建失败记错停机；返回 true = 已放弃）。
@@ -2156,6 +2228,7 @@ fn worker_loop_windows_tick(
                 // G24：停靠盲视看门狗（每拍检查，间隔 ≥1s 才计一次）。
                 let fresh_frame_black = tick.capturer.take_frame_black();
                 if fresh_frame_black == Some(false) {
+                    tick.last_hwnd_gone = None;
                     tick.capture_recovery_failures = 0;
                 }
                 if tick.parker.is_some()
