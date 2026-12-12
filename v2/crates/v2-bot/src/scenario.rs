@@ -47,6 +47,9 @@ pub trait Scenario: Send {
     /// return from a positively identified match hub. Other tasks opt out.
     fn prepare_hub_return(&mut self) -> bool { false }
 
+    /// Opt in to a same-frame focused-row reread in the league item list.
+    fn wants_league_exp_reread(&self, _cfg: &AppConfig) -> bool { false }
+
     /// Optional same-frame OCR request for a known menu and one missing field.
     fn ui_ocr_request(&self, _obs: &Observation, _cfg: &AppConfig) -> Option<crate::ui_ocr::UiOcrRequest> {
         None

@@ -343,7 +343,7 @@ pub fn respect_game_difficulty(next_match_is_key: bool, obs: &Observation) -> bo
 enum PurchasePhase {
     /// 未介入（未配置/已满足）。
     Idle,
-    /// 盲归位导航至兑换积分。
+    /// 先按当前高亮定位兑换积分，认不准才走旧路线。
     GoingPoints,
     /// 积分页进入我的联赛物品。
     GoingItems,
@@ -351,6 +351,58 @@ enum PurchasePhase {
     Buying,
     /// 购完返回主页（重新判断）。
     Returning,
+}
+
+#[derive(Default)]
+struct HomePurchaseEntry {
+    seen: u8,
+    waits: u8,
+    submitted: bool,
+}
+
+impl HomePurchaseEntry {
+    fn step(&mut self, obs: &Observation) -> Option<BotAction> {
+        use crate::probes::LeaguePurchaseFocus::*;
+        if obs.evidence_stale || obs.mostly_black || obs.probes.dialog_panel_on_black
+            || obs.probes.unlabelled_popup_button
+            || obs.contains_any(&["取消", "付款确认", "积分不足", "使用物品", "下个赛季"])
+        {
+            return Some(BotAction::Wait(250));
+        }
+        if !obs.probes.has_pixels && self.seen == 0 {
+            return None;
+        }
+        let focus = if obs.probes.has_pixels && crate::match_brain::has_my_league_home_layout(obs) {
+            obs.probes.league_purchase_focus
+        } else {
+            None
+        };
+        if let Some(focus) = focus.filter(|_| !self.submitted) {
+            let bit = 1_u8 << (focus as u8);
+            if self.seen & bit == 0 {
+                self.seen |= bit;
+                self.waits = 0;
+                return Some(match focus {
+                    Points => {
+                        self.submitted = true;
+                        BotAction::Confirm
+                    }
+                    Go => BotAction::DpadDown,
+                    InfoIcon => BotAction::DpadLeft,
+                    // Right can land on Points or Record depending on the UI.
+                    // Neither is confirmed until its new highlight is read.
+                    Schedule | Info => BotAction::DpadRight,
+                    Record | Advice => BotAction::DpadUp,
+                });
+            }
+        }
+        self.waits = self.waits.saturating_add(1);
+        if self.submitted || self.seen != 0 {
+            (self.waits <= if self.submitted { 6 } else { 4 }).then_some(BotAction::Wait(250))
+        } else {
+            (self.waits <= 1).then_some(BotAction::Wait(250))
+        }
+    }
 }
 
 /// Locate both cards on one frame. No blind re-anchoring, and at most
@@ -430,6 +482,7 @@ pub struct MyLeagueScenario {
     phase: PurchasePhase,
     nav_attempts: i32,
     points_entry: PointsEntry,
+    home_purchase_entry: HomePurchaseEntry,
     attempted_items: HashSet<MlItemTarget>,
     unverified_items: HashSet<MlItemTarget>,
     /// Per-item one-shot plan; final A still requires current row evidence.
@@ -527,6 +580,7 @@ impl MyLeagueScenario {
             phase: PurchasePhase::Idle,
             nav_attempts: 0,
             points_entry: PointsEntry::default(),
+            home_purchase_entry: HomePurchaseEntry::default(),
             attempted_items: HashSet::new(),
             unverified_items: HashSet::new(),
             item_aim: ItemAim::default(),
@@ -877,6 +931,7 @@ impl MyLeagueScenario {
         self.verify_retries += 1;
         self.attempted_items.clear();
         self.phase = PurchasePhase::GoingPoints;
+        self.home_purchase_entry = HomePurchaseEntry::default();
         self.nav_attempts = 0;
         Some(BotAction::Wait(1200))
     }
@@ -948,6 +1003,18 @@ impl MyLeagueScenario {
                         return Some(BotAction::Back);
                     }
                     return None;
+                }
+                if self.nav_attempts == 0 || self.home_purchase_entry.submitted {
+                    if let Some(action) = self.home_purchase_entry.step(obs) {
+                        return Some(action);
+                    }
+                    if self.home_purchase_entry.submitted {
+                        self.logs.push("[我的联赛] 已确认兑换积分高亮，但未核验进页；本轮不重复按 A".into());
+                        self.phase = PurchasePhase::Idle;
+                        self.purchase_satisfied = true;
+                        return Some(BotAction::Wait(250));
+                    }
+                    self.logs.push("[我的联赛] 兑换积分焦点未核验，改走原导航路线".into());
                 }
                 if self.nav_attempts >= 4 {
                     self.phase = PurchasePhase::Idle;
@@ -1531,6 +1598,14 @@ impl Scenario for MyLeagueScenario {
         self.reset_hub_navigation();
         self.seq.clear();
         true
+    }
+
+    fn wants_league_exp_reread(&self, cfg: &AppConfig) -> bool {
+        self.pending_target.is_none()
+            && !self.purchase_satisfied
+            && !self.insufficient_points
+            && cfg.my_league.buy_exp_boost
+            && matches!(self.phase, PurchasePhase::Idle | PurchasePhase::GoingItems | PurchasePhase::Buying)
     }
 
     fn ui_ocr_request(&self, obs: &Observation, cfg: &AppConfig) -> Option<crate::ui_ocr::UiOcrRequest> {
@@ -2397,6 +2472,64 @@ mod points_entry_tests {
         obs.probes.has_pixels = true;
         obs.probes.league_points_focus = focus;
         obs
+    }
+
+
+    #[test]
+    fn home_purchase_follows_current_highlight_on_real_frames() {
+        use crate::probes::{compute_screen_probes, LeaguePurchaseFocus::*};
+        use v2_core::config::OcrModelTier;
+        use v2_vision::{load_image_bgra, Ep, Frame, Vision, VisionOptions};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        #[cfg(windows)]
+        if std::env::var_os("ORT_DYLIB_PATH").is_none() {
+            std::env::set_var("ORT_DYLIB_PATH", root.join("v2/vendor/onnxruntime.dll"));
+        }
+        let mut config = AppConfig::default();
+        config.my_league.buy_exp_boost = true;
+        for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+            let mut vision = Vision::from_models_dir(root.join("src/EfootballBot/models"), Ep::Cpu,
+                VisionOptions { tier, ..Default::default() }).unwrap();
+            let mut scenario = MyLeagueScenario::new();
+            scenario.phase = PurchasePhase::GoingPoints;
+            for (name, expected, action) in [
+                ("i", InfoIcon, BotAction::DpadLeft),
+                ("go", Go, BotAction::DpadDown),
+                ("schedule", Schedule, BotAction::DpadRight),
+                ("info", Info, BotAction::DpadRight),
+                ("advice", Advice, BotAction::DpadUp),
+                ("season", Record, BotAction::DpadUp),
+                ("points", Points, BotAction::Confirm),
+            ] {
+                let f = root.join(format!("tests/EfootballBot.Tests/TestData/user_focus_{name}.png"));
+                let (bgra, w, h) = load_image_bgra(&f).unwrap();
+                let frame = Frame { bgra, w, h, stride: w * 4, dbg: String::new() };
+                let words = vision.recognize(&frame.as_bgra()).unwrap();
+                let mut obs = Observation { probes: compute_screen_probes(&frame, &words), words, ..Default::default() };
+                assert_eq!(obs.probes.league_purchase_focus, Some(expected), "{tier:?} {name}");
+                obs.evidence_stale = true;
+                assert_eq!(scenario.handle_purchase(MenuScreen::LeaguePage, &obs, &config), Some(BotAction::Wait(250)));
+                obs.evidence_stale = false;
+                assert_eq!(scenario.handle_purchase(MenuScreen::LeaguePage, &obs, &config), Some(action), "{tier:?} {name}");
+                assert!(scenario.seq.is_empty());
+                assert_eq!(scenario.handle_purchase(MenuScreen::LeaguePage, &obs, &config), Some(BotAction::Wait(250)));
+            }
+            assert!(scenario.home_purchase_entry.submitted);
+        }
+    }
+
+    #[test]
+    fn home_purchase_unknown_focus_retains_the_old_navigation() {
+        let mut config = AppConfig::default();
+        config.my_league.buy_exp_boost = true;
+        let mut s = MyLeagueScenario::new();
+        s.phase = PurchasePhase::GoingPoints;
+        let mut obs = Observation::default();
+        obs.probes.has_pixels = true;
+        assert_eq!(s.handle_purchase(MenuScreen::LeaguePage, &obs, &config), Some(BotAction::Wait(250)));
+        assert_eq!(s.handle_purchase(MenuScreen::LeaguePage, &obs, &config), Some(BotAction::DpadLeft));
+        assert!(!s.seq.is_empty());
+        assert!(!s.home_purchase_entry.submitted);
     }
 
     #[test]

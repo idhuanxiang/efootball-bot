@@ -172,6 +172,8 @@ pub struct ScreenProbes {
     pub league_go_match_focused: bool,
     /// Both visually distinct league points tiles were verified on this frame.
     pub league_points_focus: Option<LeaguePointsFocus>,
+    /// Unique focus in the league-home purchase route.
+    pub league_purchase_focus: Option<LeaguePurchaseFocus>,
     /// One uniquely highlighted, semantically identified store row.
     pub league_item_focus: Option<LeagueItemFocus>,
     /// 种马技巧训练页是否有空附加技巧槽（5 格蓝 `+` 像素兜底）。
@@ -884,6 +886,60 @@ fn league_home_button_focused(v: &BgraView<'_>, label: Option<(f32, f32)>) -> bo
     white >= 8
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LeaguePurchaseFocus { Go, InfoIcon, Schedule, Points, Record, Info, Advice }
+
+fn league_purchase_focus(v: &BgraView<'_>, words: &[Word]) -> Option<LeaguePurchaseFocus> {
+    use LeaguePurchaseFocus::*;
+    // Coordinates are relative to the game client. Every labeled actionable
+    // tile needs its own local OCR match, not just the surrounding page text.
+    let label = |names: &[&str], center_x: f32, center_y: f32| {
+        names.iter().any(|name| crate::perception::find_local_label(words, name, |w| {
+            (w.x + w.w * 0.5 - center_x).abs() < 0.11
+                && (w.y + w.h * 0.5 - center_y).abs() < 0.042
+        }).is_some())
+    };
+    if league_home_button(words, "前往比赛").is_none()
+        || !label(&["兑换积分"], 0.43, 0.385)
+        || !label(&["赛程表"], 0.10, 0.385)
+    {
+        return None;
+    }
+    let fill = |x: f64, y: f64| {
+        let mut count = 0;
+        for dx in [-0.009, 0.0, 0.009] {
+            for dy in [-0.016, 0.0, 0.016] {
+                let (b, g, r) = v.px(((x + dx) * v.w as f64) as usize, ((y + dy) * v.h as f64) as usize);
+                let lo = r.min(g).min(b);
+                count += usize::from(lo >= 210 && r.max(g).max(b) - lo <= 30);
+            }
+        }
+        count >= 8
+    };
+    // The illustrated schedule keeps its artwork when selected. Its thin
+    // right border expands outside the unselected card (x < .332).
+    let schedule = [0.43, 0.48, 0.54, 0.59].into_iter().all(|y| {
+        (0..=6).any(|i| {
+            let x = 0.335 + f64::from(i) * 0.0008;
+            let (b, g, r) = v.px((x * v.w as f64) as usize, (y * v.h as f64) as usize);
+            let lo = r.min(g).min(b);
+            lo >= 70 && r.max(g).max(b) - lo <= 24
+        })
+    });
+    let candidates = [
+        (Go, league_home_button_focused(v, league_home_button(words, "前往比赛"))),
+        (InfoIcon, fill(0.321, 0.279)),
+        (Schedule, schedule),
+        (Points, fill(0.54, 0.421)),
+        (Record, label(&["赛季纪录", "赛季记录"], 0.43, 0.57) && fill(0.54, 0.621)),
+        (Info, label(&["赛事信息"], 0.11, 0.755) && fill(0.18, 0.796)),
+        (Advice, label(&["建议"], 0.41, 0.755) && fill(0.54, 0.796)),
+    ];
+    let mut found = candidates.into_iter().filter_map(|(focus, selected)| selected.then_some(focus));
+    let unique = found.next()?;
+    found.next().is_none().then_some(unique)
+}
+
 /// Recognize both tile labels and compare the white/gray card fills beneath
 /// them. Sample relative to this frame's OCR geometry, never fixed pixels.
 fn league_points_focus(v: &BgraView<'_>, words: &[Word]) -> Option<LeaguePointsFocus> {
@@ -972,6 +1028,83 @@ fn league_item_focus(v: &BgraView<'_>, words: &[Word]) -> Option<LeagueItemFocus
     found
 }
 
+/// Read only the uniquely white store row when the full-frame OCR failed
+/// to label the focus. Visibility of a multiplier elsewhere never confirms it.
+pub(crate) fn recover_league_exp_focus(
+    frame: &Frame,
+    words: &[Word],
+    mut read_line: impl FnMut(&v2_vision::Bgra<'_>) -> Option<Word>,
+) -> Option<LeagueItemFocus> {
+    let v = BgraView::from_frame(frame)?;
+    // Use the empty center of the row, not the variable artwork on the left.
+    let sample = |y: usize| {
+        let mut white = 0;
+        for x in [0.42, 0.49, 0.56, 0.63, 0.70] {
+            let (b, g, r) = v.px((x * v.w as f64) as usize, y);
+            let lo = r.min(g).min(b);
+            white += usize::from(lo >= 208 && r.max(g).max(b) - lo <= 30);
+        }
+        white >= 4
+    };
+    let start = (v.h as f64 * 0.14) as usize;
+    let end = (v.h as f64 * 0.89) as usize;
+    let mut bands = Vec::new();
+    let mut y = start;
+    while y < end {
+        if !sample(y) {
+            y += 1;
+            continue;
+        }
+        let top = y;
+        while y < end && sample(y) {
+            y += 1;
+        }
+        let height = (y - top) as f64 / v.h as f64;
+        if (0.105..=0.185).contains(&height) {
+            bands.push((top, y));
+        }
+    }
+    let &[(top, bottom)] = bands.as_slice() else { return None; };
+    let height = (bottom - top) as f32;
+    let h = v.h as f32;
+    let title = crate::match_numbers::Region {
+        x0: 0.215, x1: 0.395,
+        y0: (top as f32 + height * 0.23) / h,
+        y1: (top as f32 + height * 0.53) / h,
+    };
+    let (title, _, _) = title.crop(frame)?;
+    let label = read_line(&title)?;
+    let text = crate::ocr_norm::normalize_text(&label.text).to_ascii_lowercase();
+    let row = match text.as_str() {
+        "经验值2x" | "经验值×2" | "经验值2倍" => 4,
+        "经验值3x" | "经验值×3" | "经验值3倍" => 5,
+        "经验值4x" | "经验值×4" | "经验值4倍" => 6,
+        _ => return None,
+    };
+    let already_active = words.iter().any(|w| {
+        let y = (w.y + w.h * 0.5) * h;
+        (top as f32..bottom as f32).contains(&y)
+            && (0.70..=0.85).contains(&w.x)
+            && w.text.contains("使用中")
+    });
+    // A missing price/state does not authorize confirmation. Get one local
+    // read of the status region when the normal OCR didn't identify it.
+    let in_use = if already_active { true } else {
+        let status = crate::match_numbers::Region {
+            x0: 0.735, x1: 0.84,
+            y0: (top as f32 + height * 0.31) / h,
+            y1: (top as f32 + height * 0.68) / h,
+        };
+        let (status, _, _) = status.crop(frame)?;
+        let text = crate::ocr_norm::normalize_text(&read_line(&status)?.text);
+        if text.contains("使用中") { true }
+        else if text.chars().filter(|c| c.is_ascii_digit()).count() >= 3
+            && text.chars().all(|c| c.is_ascii_digit() || matches!(c, 'M' | 'm')) { false }
+        else { return None; }
+    };
+    Some(LeagueItemFocus { row, in_use })
+}
+
 /// 对一帧算出全部探针（引擎 `observe()` 每帧调用）。
 ///
 /// 判定阈值（内容角 0.10、草地绿 0.30、暗场兜底 0.60、亮色页 0.60、
@@ -1026,6 +1159,7 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
             &v, league_home_button(words, "前往比赛"),
         ),
         league_points_focus: league_points_focus(&v, words),
+        league_purchase_focus: league_purchase_focus(&v, words),
         league_item_focus: league_item_focus(&v, words),
         stud_empty_skill_slot: stud_has_empty_skill_slot_pixels(frame),
         stud_training_uncompleted_selected: stud_is_uncompleted_training_selected(frame, words),
@@ -2586,6 +2720,35 @@ mod tests {
             Some(LeagueItemFocus { row:6,in_use:true }));
         paint_rect(&mut f,0.12,0.87,0.49,0.62,254,254,254);
         assert_eq!(league_item_focus(&BgraView::from_frame(&f).unwrap(),&words),None);
+    }
+
+
+    #[test]
+    fn league_exp_reread_requires_a_unique_white_row_and_verified_state() {
+        let mut frame = solid_frame(1280, 720, 0, 0, 0);
+        paint_rect(&mut frame, 0.125, 0.875, 0.68, 0.84, 254, 254, 254);
+        let check = |frame: &Frame, label: &str, state: &str| {
+            let mut calls = 0;
+            recover_league_exp_focus(frame, &[], |crop| {
+                calls += 1;
+                assert!((22..55).contains(&crop.h));
+                let text = if calls == 1 {
+                    assert!((220..240).contains(&crop.w));
+                    label
+                } else {
+                    assert!((130..145).contains(&crop.w));
+                    state
+                };
+                Some(Word { text: text.into(), x: 0.0, y: 0.0, w: 1.0, h: 1.0, score: 0.0 })
+            })
+        };
+        assert_eq!(check(&frame, "经验值：４ｘ", "9,000"), Some(LeagueItemFocus { row: 6, in_use: false }));
+        assert_eq!(check(&frame, "经验值：2x", "3,000"), Some(LeagueItemFocus { row: 4, in_use: false }));
+        assert_eq!(check(&frame, "经验值：4x", "使用中"), Some(LeagueItemFocus { row: 6, in_use: true }));
+        assert_eq!(check(&frame, "经验值", "9,000"), None);
+        assert_eq!(check(&frame, "经验值：4x", ""), None);
+        paint_rect(&mut frame, 0.125, 0.875, 0.51, 0.67, 254, 254, 254);
+        assert_eq!(check(&frame, "经验值：4x", "9,000"), None);
     }
 
     #[test]

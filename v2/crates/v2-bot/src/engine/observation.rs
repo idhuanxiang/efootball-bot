@@ -359,6 +359,22 @@ impl BotEngine {
             && !obs.evidence_stale && !obs.mostly_black && !looks_like_own_gui(&obs)
         {
             let page = self.match_brain.classify_with_probes(&obs, &obs.probes);
+            if page == PageKind::ItemList && obs.probes.league_item_focus.is_none()
+                && !obs.probes.dialog_panel_on_black && !obs.probes.unlabelled_popup_button
+                && self.active.is_some_and(|i| self.scenarios[i].wants_league_exp_reread(&self.cfg))
+                && crate::scenarios::classify_menu(&obs) == crate::scenarios::MenuScreen::ItemList
+            {
+                let start = Instant::now();
+                let mut attempted = false;
+                obs.probes.league_item_focus =
+                    crate::probes::recover_league_exp_focus(frame, &obs.words, |crop| {
+                        attempted = true;
+                        vision.recognize_text_line(crop).ok().flatten()
+                    });
+                if attempted {
+                    self.add_roi_ocr_cost(start.elapsed());
+                }
+            }
             cacheable_menu = matches!(page, PageKind::MainMenu | PageKind::MatchHub | PageKind::LeaguePage)
                 && !obs.words.is_empty()
                 && !obs.probes.dialog_panel_on_black;
