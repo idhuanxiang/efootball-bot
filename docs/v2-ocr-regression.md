@@ -1,6 +1,6 @@
 # Rust OCR 离线回归与长时间测试
 
-从仓库根目录打开 Windows PowerShell。回放只读取仓库中的六张截图，无需启动游戏，也不会发送按键。
+从仓库根目录打开 Windows PowerShell。基础回放只读取仓库中的六张截图，无需启动游戏，也不会发送按键。
 
 ## 对照完整识别与增量识别
 
@@ -38,3 +38,39 @@ Get-Content (Join-Path $out 'status.txt')
 - 若比对失败，保留 `engine.log` 中的帧号、模型和截图名，再针对对应模型运行上面的对照测试。
 
 离线长测不覆盖窗口捕获、手柄输入和真实菜单切换。这些环节需要在游戏中另行验证。
+
+## 场景切换和跨版本对照
+
+`ocr_matrix` 使用 26 张不同的仓库实图。在相同 CPU 后端和相同模型下，先得到每张图的完整识别参考，再预热一轮。只统计推理调用，不把读图、加载模型、校验和 CSV 输出计入单帧耗时。每帧核对完整输出，包含文字、顺序、坐标和得分。出现非预期的关键词缺失、档位回退或增量结果不一致时会失败。
+
+| 模式 | 每轮帧数 | 用途 |
+|---|---:|---|
+| full | 20 | 每帧强制执行检测与识别 |
+| switch | 20 | 增量模式依次切换难度、登录、付款提示、比赛和结算等页面 |
+| focus | 7 | 联赛主页在七个不同焦点之间切换 |
+| static | 1 | 同一张联赛主页反复提交给 OCR，单测引擎缓存 |
+
+`postmatch_popup_2.png` 中 Tiny 可能把「比赛回放」拆成连续的「比赛」和「回放」。精确命中数仍记作缺失。只允许这一已知分词差异，缺少任一半、次序颠倒、与本轮完整识别不一致均失败。游戏端另有结算回放测试。每张图中的选定字段不能代表任意分辨率或所有按钮的准确率。
+
+```powershell
+$env:ORT_DYLIB_PATH = (Resolve-Path ./v2/vendor/onnxruntime.dll).Path
+cargo build --locked --release --manifest-path v2/Cargo.toml -p v2-vision --example ocr_matrix
+if ($LASTEXITCODE) { throw 'OCR matrix build failed' }
+$matrix = './v2/target/release/examples/ocr_matrix.exe'
+foreach ($tier in 'tiny','small') {
+    & $matrix $tier 3 all
+    if ($LASTEXITCODE) { throw "$tier matrix failed" }
+}
+```
+
+对照旧版本时，在两个独立源码目录使用相同的 `ocr_matrix.rs` 分别编译，保持工具链、模型、截图与运行时一致。若旧版本没有这个示例，只需在旧源码的 `v2/crates/v2-vision/examples/` 下添加同一份基准源码。保留两个源码目录，因为程序根据编译时路径读取资源。仅运行自己信任的本机程序。
+
+```powershell
+$baseline = '../baseline/v2/target/release/examples/ocr_matrix.exe'
+$out = Join-Path $env:TEMP ("ocr-matrix-" + (Get-Date -Format yyyyMMdd-HHmmss))
+python tools/compare_ocr_matrix.py $baseline $matrix $out --rounds 4 --passes 4
+if ($LASTEXITCODE) { throw 'Cross-version regression' }
+Import-Csv (Join-Path $out 'summary.csv') | Format-Table
+```
+
+每轮交换两份程序的先后顺序。检查结果摘要、命中数和样本集合，相同输入的识别变化会停止对比，保留原始记录供定位。摘要仅用于发现变化，不能替代人工标注。性能结果按平均值、中位数及 P95 分别汇总，不以单次机器耗时作为 CI 失败条件。以上测试均不启动游戏或操作手柄。

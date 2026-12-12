@@ -1,0 +1,67 @@
+//! A detector hit must never bypass a changed full-resolution text crop.
+use std::{error::Error, path::Path};
+use v2_core::config::OcrModelTier;
+use v2_vision::{load_image_bgra, Bgra, Ep, Vision, VisionOptions};
+
+#[test]
+fn incremental_input_requires_pixel_checks_and_full_reads_invalidate_layout(
+) -> Result<(), Box<dyn Error>> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let (mut pixels, w, h) =
+        load_image_bgra(&root.join("tests/EfootballBot.Tests/TestData/user_focus_go.png"))?;
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let mut v = Vision::from_models_dir(
+            root.join("src/EfootballBot/models"),
+            Ep::Cpu,
+            VisionOptions {
+                tier,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(v.ocr_tier(), tier);
+        let image = Bgra {
+            data: &pixels,
+            w,
+            h,
+            stride: w * 4,
+        };
+        let baseline = format!("{:?}", v.recognize_frame(&image, false)?);
+        assert_eq!(format!("{:?}", v.recognize_frame(&image, true)?), baseline);
+        let first = v.ocr_timings().unwrap();
+        assert!(first.lines > 0 && !first.detect.is_zero() && first.cached == 0);
+        assert_eq!(format!("{:?}", v.recognize_frame(&image, true)?), baseline);
+        let cached = v.ocr_timings().unwrap();
+        assert!(cached.detect.is_zero());
+        assert!(cached.cached > 0);
+        // Alpha is not fed to the RGB detector. Its tensor remains equal,
+        // while the raw crop cache must miss on every line.
+        for pixel in pixels.chunks_exact_mut(4) {
+            pixel[3] ^= 1;
+        }
+        let changed = Bgra {
+            data: &pixels,
+            w,
+            h,
+            stride: w * 4,
+        };
+        assert_eq!(
+            format!("{:?}", v.recognize_frame(&changed, true)?),
+            baseline
+        );
+        let reread = v.ocr_timings().unwrap();
+        assert!(reread.detect.is_zero());
+        assert_eq!(reread.cached, 0);
+        assert_eq!(
+            format!("{:?}", v.recognize_frame(&changed, false)?),
+            baseline
+        );
+        assert_eq!(v.ocr_timings().unwrap().cached, 0);
+        assert!(!v.ocr_timings().unwrap().detect.is_zero());
+        assert_eq!(
+            format!("{:?}", v.recognize_frame(&changed, true)?),
+            baseline
+        );
+        assert!(!v.ocr_timings().unwrap().detect.is_zero());
+    }
+    Ok(())
+}

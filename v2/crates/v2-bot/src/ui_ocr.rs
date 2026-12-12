@@ -1,4 +1,5 @@
 //! Bounded, same-frame OCR for known menu fields. A crop cannot classify a menu.
+mod anchors;
 use v2_vision::{Bgra, Frame, Vision};
 
 use crate::hub_tiles::{self, HUB_SLOT_RANGES};
@@ -139,17 +140,21 @@ pub(crate) fn recover_with_vision(
     request: UiOcrRequest,
     vision: &mut Vision,
 ) -> Option<Word> {
-    if matches!(request, UiOcrRequest::LeagueGo) {
-        let region = Region { x0: 0.090, y0: 0.219, x1: 0.164, y1: 0.268 };
-        if let Some(hit) = recover_region(frame, obs, request, region, |crop| {
-            let first = vision.recognize_text_line(crop).ok().flatten()?;
-            // Never let the second model overturn a confident conflicting label.
-            if first.score.is_finite() && first.score < 0.85 {
-                return vision.review_tiny_line(crop).map(|w| vec![w]);
-            }
-            Some(vec![first])
-        }) {
-            return Some(hit);
+    if obs.evidence_stale || obs.mostly_black || obs.probes.dialog_panel_on_black
+        || obs.probes.unlabelled_popup_button || !obs.popup_buttons.is_empty()
+    {
+        return None;
+    }
+    if let Some((region, target)) = anchors::line(obs, request) {
+        let mut conflict = false;
+        let hit = recover_region(frame, obs, request, region, |crop| {
+            let first = vision.recognize_text_line(crop).ok().flatten();
+            let (word, blocked) = anchors::choose(first, target, || vision.review_tiny_line(crop));
+            conflict = blocked;
+            word.map(|word| vec![word])
+        });
+        if conflict || hit.is_some() {
+            return hit;
         }
     }
     recover(frame, obs, request, |crop| {
@@ -474,6 +479,11 @@ mod tests {
                 ),
                 (
                     "weekly/wk_difficulty_focus.png",
+                    UiOcrRequest::Difficulty("标准", false),
+                    "标准",
+                ),
+                (
+                    "weekly/wk_difficulty_focus.png",
                     UiOcrRequest::Difficulty("传奇", false),
                     "传奇",
                 ),
@@ -491,6 +501,25 @@ mod tests {
                     focused_hub_slot: Some(2),
                     ..Default::default()
                 };
+                if let UiOcrRequest::Difficulty(label, _) = request {
+                    let words = vision.recognize(&f.as_bgra()).unwrap().into_iter()
+                        .filter(|w| normalize_text(&w.text) != label).collect();
+                    let anchored = Observation { words, ..Default::default() };
+                    if label == "传奇" {
+                        assert!(anchors::line(&anchored, request).is_none());
+                        let hit = recover_with_vision(&f, &anchored, request, &mut vision).unwrap();
+                        assert_eq!(hit.text, label);
+                    } else {
+                        let (line, _) = anchors::line(&anchored, request)
+                            .unwrap_or_else(|| panic!("missing neighbours for {tier:?}/{path}/{label}"));
+                        let (crop, _, _) = line.crop(&f).unwrap();
+                        let read = vision.recognize_text_line(&crop).unwrap().unwrap();
+                        assert_eq!(read.text.trim(), label, "{tier:?} {path}");
+                        let hit = recover_with_vision(&f, &anchored, request, &mut vision).unwrap();
+                        assert_eq!(hit.text, label);
+                        assert!((line.y0..line.y1).contains(&cy(&hit)));
+                    }
+                }
                 let found = recover_with_vision(&f, &obs, request, &mut vision);
                 if matches!(request, UiOcrRequest::LeagueGo) {
                     if tier == OcrModelTier::Tiny {

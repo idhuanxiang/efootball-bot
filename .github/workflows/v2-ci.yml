@@ -12,9 +12,11 @@ on:
       - 'CHANGELOG.md'
       - '.github/workflows/v2-ci.yml'
       - '.github/workflows/v2-release.yml'
+      - 'tools/*compare_ocr_matrix.py'
       - 'tools/*publish_v2_release.py'
   pull_request:
     paths:
+      - 'tools/*compare_ocr_matrix.py'
       - 'v2/**'
       - 'CHANGELOG.md'
       - '.github/workflows/v2-ci.yml'
@@ -93,6 +95,22 @@ jobs:
             & ./v2/target/debug/examples/ocr_regression.exe $tier 3 incremental
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
+
+      - name: Check menu cache and replay actual focus and scene changes
+        timeout-minutes: 12
+        shell: pwsh
+        env:
+          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
+        run: |
+          cargo test --locked --manifest-path v2/Cargo.toml -p v2-vision --test menu_cache
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --manifest-path v2/Cargo.toml -p v2-vision --example ocr_matrix
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($tier in 'tiny', 'small') {
+            & ./v2/target/debug/examples/ocr_matrix.exe $tier 1 all
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          python -m unittest discover -s tools -p 'test_compare_ocr_matrix.py'
 
       - name: Test in-process Rust OCR
         env:

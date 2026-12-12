@@ -48,13 +48,13 @@ impl Recognition {
     ) -> Result<(), Box<dyn Error>> {
         let width = batch[0].padded_width;
         let sample = 3 * LINE_HEIGHT * width;
-        tensor.resize(batch.len() * sample, 0.0);
+        let tensor = super::tensor_view(tensor, batch.len() * sample);
         for (row, line) in tensor.chunks_exact_mut(sample).zip(batch) {
             self.resize.write(frame, line.crop, (line.width, LINE_HEIGHT), width, row);
         }
         let input = TensorRef::from_array_view((
             [batch.len(), 3, LINE_HEIGHT, width],
-            tensor.as_slice(),
+            &*tensor,
         ))?;
         let result = self.session.run(ort::inputs![input])?;
         if result.len() == 0 {
@@ -91,7 +91,8 @@ impl Recognition {
             } else {
                 (text, score)
             };
-            if !text.trim().is_empty() {
+            // One output per non-numeric input, including blanks, until menu hits are merged.
+            if !digits || !text.trim().is_empty() {
                 let b = line.bounds;
                 let x0 = b.x0 / image.w as f32;
                 let y0 = b.y0 / image.h as f32;

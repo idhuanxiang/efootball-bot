@@ -193,6 +193,7 @@ mod progress;
 mod recovery;
 mod input_review;
 mod field_review;
+mod static_menu;
 #[cfg(test)]
 use progress::stall_observation;
 
@@ -600,9 +601,9 @@ pub struct BotEngine {
     /// 上次 OCR 的时间（按 `ocr_interval_ms` 节流）。
     last_ocr_at: Option<Instant>,
     last_ocr_frame: Option<u64>,
-    /// Pixels of the last successful, non-modal menu observation. A hash is
-    /// only a prefilter; the periodic OCR bypass requires byte equality.
-    static_ocr_pixels: Option<((u32, u32, u32), Vec<u8>)>,
+    /// Reuse the previous menu key and deterministic probes only after a
+    /// byte-for-byte comparison of the same frame layout.
+    static_ocr_pixels: Option<static_menu::Snapshot>,
     /// One early inference is allowed after our input actually changes the UI.
     pending_ui_refresh: bool,
     hub_focus_waited: bool,
@@ -2626,7 +2627,9 @@ impl BotEngine {
             });
         }
 
-        let frame_key = Self::evidence_frame_key(frame);
+        let exact = self.static_ocr_pixels.as_mut().and_then(|s| s.exact_key(frame));
+        let frame_key = exact.unwrap_or_else(|| Self::evidence_frame_key(frame));
+        let menu_woke = exact.is_none() && self.static_ocr_pixels.as_ref().is_some_and(|s| s.settled());
         let mostly_black = captured_black.unwrap_or_else(|| frame.mostly_black());
         let detect_enabled = self.cfg.yolo.enabled && vision.yolo.is_some();
         let ocr_changed = self.last_ocr_frame != Some(frame_key);
@@ -2643,7 +2646,7 @@ impl BotEngine {
                 .last_ocr_attempt_at
                 .is_none_or(|t| t.elapsed().as_millis() >= POPUP_REREAD_MIN_MS);
         let early = Self::early_ui_refresh_due(
-            self.pending_ui_refresh,
+            self.pending_ui_refresh || (menu_woke && !mostly_black && !self.collection_guard),
             ocr_changed,
             interval,
             self.last_ocr_attempt_at,
@@ -2670,15 +2673,14 @@ impl BotEngine {
             && self.ocr_stale_failures == 0
             && vision.has_ocr()
             && !ocr_changed
-            && self.static_ocr_pixels.as_ref().is_some_and(|(shape, pixels)| {
-                *shape == (frame.w, frame.h, frame.stride) && pixels == &frame.bgra
-            });
+            && exact.is_some();
         let retry_menu = reuse_static && self.progress.refresh_due(Instant::now());
         let ocr_due_for_input = ocr_due || retry_menu || input_due || self.pending_ui_refresh;
         let reuse_static = reuse_static && !retry_menu;
         let ocr_due = ocr_due || (periodic && !reuse_static);
+        let mut previous_menu = None;
         if ocr_due {
-            self.static_ocr_pixels = None;
+            previous_menu = self.static_ocr_pixels.take();
             if let Some(cue) = cue.filter(|_| !mostly_black) {
                 self.last_match_wake_cue = Some(cue);
                 if edge_wake {
@@ -2772,7 +2774,9 @@ impl BotEngine {
         };
         let evidence_stale = self.evidence_is_stale(frame_key, detect_enabled);
         // G01：像素探针（2px 步进）+ 磁贴焦点格 + 弹窗按钮探针。
-        let probes = compute_screen_probes(frame, &words);
+        let probes = self.static_ocr_pixels.as_ref()
+            .filter(|_| exact.is_some() && !evidence_stale && !mostly_black && !ocr_changed)
+            .map_or_else(|| compute_screen_probes(frame, &words), |s| s.probes);
         let (focused_hub_slot, _, hub_focus_needs_retry) = inspect_hub_focus(frame);
         let mut obs = Observation {
             words,
@@ -2807,6 +2811,7 @@ impl BotEngine {
                 self.add_roi_ocr_cost(start.elapsed());
             }
             if !recovered.is_empty() {
+                cacheable_menu = false;
                 let mut augmented = Observation {
                     words: obs.words.iter().cloned().chain(recovered).collect(),
                     joined_normalized: Default::default(),
@@ -2901,9 +2906,9 @@ impl BotEngine {
         }
         PopupBrain::observe_buttons(&mut obs, frame);
         // Limit this cache to unambiguous menu frames, and bound retained
-        // memory to at most one normal 4K BGRA capture. Focus is never cached.
+        // memory to at most one normal 4K BGRA capture. Recheck hub focus on each poll.
         if cacheable_menu && obs.popup_buttons.is_empty() && frame.bgra.len() <= 32 * 1024 * 1024 {
-            self.static_ocr_pixels = Some(((frame.w, frame.h, frame.stride), frame.bgra.clone()));
+            self.static_ocr_pixels = Some(static_menu::Snapshot::capture(frame, frame_key, probes, previous_menu));
         }
         Ok(ObservedFrame { observation: obs, fresh_ocr, fresh_yolo })
     }
@@ -2998,7 +3003,7 @@ impl BotEngine {
             .into_iter()
             .map(|mut w| {
                 let s = f64::from(w.score);
-                if (0.0..=1.0).contains(&s) {
+                if (0.0..f64::from(crate::ocr_norm::HIGH_CONFIDENCE_CUTOFF)).contains(&s) {
                     w.text = crate::ocr_norm::correct_raw(&w.text, s);
                 }
                 w
@@ -5006,12 +5011,18 @@ mod tests {
         assert_eq!(engine.last_ocr_attempt_at, attempted_at);
         assert!(engine.last_ocr_cost.is_none());
         assert_eq!(first.observation.joined_text(), repeated.observation.joined_text());
+        assert_eq!(first.observation.probes, repeated.observation.probes);
         assert_eq!(repeated.observation.focused_hub_slot, Some(0));
 
         engine.progress.observe(PageKind::MatchHub, &first.observation, Instant::now() - Duration::from_secs(4));
         assert!(engine.observe_with_request(&frame, &mut vision, false).unwrap().fresh_ocr);
         assert!(!engine.observe_with_request(&frame, &mut vision, false).unwrap().fresh_ocr);
 
+        // With a long configured interval, a change following two exact
+        // repeats must still wake inference after the short UI cooldown.
+        assert!(!engine.observe_with_request(&frame, &mut vision, false).unwrap().fresh_ocr);
+        engine.cfg.timing.ocr_interval_ms = 30_000;
+        engine.last_ocr_attempt_at = Some(Instant::now() - Duration::from_millis(250));
         // Repaint only the highlight band of the same real fixture: keep
         // the underlying tiles and all other pixels, but move the high spot.
         for y in (frame.h as usize * 14 / 100)..(frame.h as usize * 19 / 100) {

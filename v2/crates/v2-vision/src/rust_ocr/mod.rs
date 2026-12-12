@@ -53,11 +53,19 @@ impl LineProfile {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Line {
     bounds: TextBox,
     crop: Region,
     width: usize,
     padded_width: usize,
+}
+
+// Resampler::write overwrites every active element including all padding.
+// Never shrink between detector and recognition calls, or expose the tail to ORT.
+fn tensor_view(storage: &mut Vec<f32>, len: usize) -> &mut [f32] {
+    if storage.len() < len { storage.resize(len, 0.0); }
+    &mut storage[..len]
 }
 
 pub(crate) struct RustOcr {
@@ -71,6 +79,8 @@ pub(crate) struct RustOcr {
     limit: usize,
     profile: LineProfile,
     det_resize: Resampler,
+    menu_detector_input: Vec<f32>,
+    menu_layout: Option<(u32, u32)>,
     tensor: Vec<f32>,
     components: Components,
     boxes: Vec<TextBox>,
@@ -107,9 +117,9 @@ impl RustOcr {
                 .with_config_entry("session.intra_op.spin_duration_us", "150")?)
         };
         let dict = load_dictionary(dict)?;
-        // Small has a larger vocabulary and benefits from running several line
-        // groups concurrently. Each ORT session gets a share of the CPU budget.
-        let count = if tiny { 1 } else { (threads / 2).clamp(1, 4) };
+        // Share the existing thread budget across independent width groups.
+        // Keep a single Tiny session on machines with a small CPU budget.
+        let count = if tiny && threads < 8 { 1 } else { (threads / 2).clamp(1, 4) };
         let rec_threads = (threads / count).max(1);
         let weights = (count > 1).then(PrepackedWeights::new);
         let open_rec = |threads| -> Result<Recognition, Box<dyn Error>> {
@@ -159,6 +169,8 @@ impl RustOcr {
             limit: limit.max(320) as usize,
             profile: LineProfile::for_tier(tiny),
             det_resize: Resampler::new(DET_NORM, true),
+            menu_detector_input: Vec::new(),
+            menu_layout: None,
             tensor: Vec::new(),
             components: Components::for_tier(tiny),
             boxes: Vec::new(),
@@ -177,11 +189,19 @@ impl RustOcr {
         let h = ((image.h as f32 * scale).round() as usize).clamp(32, self.limit);
         let (iw, ih) = (w.next_multiple_of(32), h.next_multiple_of(32));
 
-        {
-            self.tensor.resize(3 * iw * ih, 0.0);
-            self.det_resize.write(frame, image, (w, h), iw, &mut self.tensor);
-            let input = TensorRef::from_array_view(([1, 3, ih, iw], self.tensor.as_slice()))?;
-            times.preprocess = start.elapsed();
+        // Only the detector is a pure function of these resized pixels.
+        // Recheck the original pixels for every line, including on a hit.
+        let layout = (frame.w, frame.h);
+        let previous = self.menu_layout.take();
+        let len = 3 * iw * ih;
+        let tensor = tensor_view(&mut self.tensor, len);
+        self.det_resize.write(frame, image, (w, h), iw, tensor);
+        let retain = incremental && len <= 3 * 1024 * 1024;
+        let unchanged = retain && previous == Some(layout)
+            && self.menu_detector_input.get(..len) == Some(&*tensor);
+        times.preprocess = start.elapsed();
+        if !unchanged {
+            let input = TensorRef::from_array_view(([1, 3, ih, iw], &*tensor))?;
             let result = self.detector.run(ort::inputs![input])?;
             times.detect = start.elapsed().saturating_sub(times.preprocess);
             if result.len() == 0 {
@@ -206,35 +226,42 @@ impl RustOcr {
                 mode == ReadMode::Field,
                 &mut self.boxes,
             );
-        }
 
-        self.lines.clear();
-        self.lines.extend(self.boxes.iter().filter_map(|&bounds| {
-            if mode == ReadMode::Field {
-                Line::new(bounds, image, REREAD_MAX_W as usize, 16)
-            } else {
-                Line::new(bounds, image, self.profile.max_width, self.profile.bucket_width)
+            self.lines.clear();
+            self.lines.extend(self.boxes.iter().filter_map(|&bounds| {
+                if mode == ReadMode::Field {
+                    Line::new(bounds, image, REREAD_MAX_W as usize, 16)
+                } else {
+                    Line::new(bounds, image, self.profile.max_width, self.profile.bucket_width)
+                }
+            }));
+            self.lines.sort_by_key(|l| l.padded_width);
+            if retain {
+                std::mem::swap(&mut self.menu_detector_input, &mut self.tensor);
             }
-        }));
-        self.lines.sort_by_key(|l| l.padded_width);
+        }
+        if retain { self.menu_layout = Some(layout); }
 
         times.lines = self.lines.len();
         times.boxes = start.elapsed().saturating_sub(times.preprocess + times.detect);
         let recognition_start = Instant::now();
-        let batches: Vec<_> = self.lines.chunk_by(|a, b| a.padded_width == b.padded_width)
-            .flat_map(|bucket| bucket.chunks(self.profile.batch_size)).collect();
-        let mut output = vec![Vec::new(); batches.len()];
-        let mut pending = Vec::with_capacity(batches.len());
-        for (i, &batch) in batches.iter().enumerate() {
-            if incremental {
-                if let Some(hit) = self.cache.lookup(frame, batch) {
-                    times.cached += batch.len();
-                    output[i] = hit;
-                    continue;
-                }
+        let mut hits = Vec::new();
+        let mut missed = Vec::new();
+        let lines = if incremental {
+            hits.reserve(self.lines.len());
+            for line in &self.lines {
+                let hit = self.cache.lookup(frame, line);
+                if hit.is_none() { missed.push(*line); }
+                hits.push(hit);
             }
-            pending.push((i, batch));
-        }
+            times.cached = self.lines.len() - missed.len();
+            &missed
+        } else {
+            &self.lines
+        };
+        let pending: Vec<_> = lines.chunk_by(|a, b| a.padded_width == b.padded_width)
+            .flat_map(|bucket| bucket.chunks(self.profile.batch_size)).enumerate().collect();
+        let mut output = vec![Vec::new(); pending.len()];
         if let Some(pool) = self.pool.as_ref().filter(|_| pending.len() > 1) {
             recognize_parallel(pool, frame, image, &mut self.recognizer, &mut self.tensor,
                 &mut self.parallel_recognition, pending, &mut output)?;
@@ -243,8 +270,19 @@ impl RustOcr {
                 self.recognizer.run(frame, image, batch, &mut self.tensor, &mut output[i])?;
             }
         }
-        if incremental { self.cache.store(frame, &batches, &output); }
-        let mut words: Vec<_> = output.into_iter().flatten().collect();
+        let mut fresh = output.into_iter().flatten();
+        let mut words = Vec::with_capacity(self.lines.len());
+        if incremental {
+            for hit in hits {
+                words.push(hit.or_else(|| fresh.next()).ok_or("Missing OCR line")?);
+            }
+            if !missed.is_empty() || self.lines.is_empty() {
+                self.cache.store(frame, &self.lines, &words);
+            }
+        } else {
+            words.extend(fresh);
+        }
+        words.retain(|w| !w.text.trim().is_empty());
         reading_order(&mut words);
         times.recognize = recognition_start.elapsed();
         self.timings = times;
@@ -272,7 +310,7 @@ impl RustOcr {
         }).as_mut()?;
         let mut words = Vec::with_capacity(1);
         review.run(frame, image, &[line], &mut self.tensor, &mut words).ok()?;
-        words.pop()
+        words.pop().filter(|w| !w.text.trim().is_empty())
     }
 
     pub(crate) fn recognize_number(&mut self, frame: &Bgra<'_>) -> Result<Option<Word>, Box<dyn Error>> {
@@ -298,7 +336,7 @@ impl RustOcr {
         };
         let mut words = Vec::with_capacity(1);
         self.recognizer.run(frame, image, &[line], &mut self.tensor, &mut words)?;
-        Ok(words.pop())
+        Ok(words.pop().filter(|w| !w.text.trim().is_empty()))
     }
 }
 
@@ -314,6 +352,16 @@ impl Line {
             padded_width: width.next_multiple_of(bucket_width),
         })
     }
+}
+
+#[test]
+fn tensor_reuse_exposes_only_the_required_shape() {
+    let mut data = vec![1.0; 4096];
+    let ptr = data.as_ptr();
+    tensor_view(&mut data, 24).fill(2.0);
+    assert_eq!(tensor_view(&mut data, 120).len(), 120);
+    assert_eq!(data[24], 1.0);
+    assert_eq!(data.as_ptr(), ptr);
 }
 
 fn validate_frame(frame: &Bgra<'_>, image: Region) -> Result<(), Box<dyn Error>> {

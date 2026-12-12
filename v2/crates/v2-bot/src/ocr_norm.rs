@@ -88,6 +88,22 @@ pub fn normalize_char(ch: char) -> char {
         '夢' => '梦',
         '賬' => '账',
         '護' => '护',
+        // Difficulty and league labels. Only exact script variants are
+        // interchangeable. Never infer a short difficulty by edit distance.
+        '業' => '业',
+        '餘' => '余',
+        '標' => '标',
+        '職' => '职',
+        '紀' => '纪',
+        '錄' => '录',
+        '記' => '记',
+        '無' => '无',
+        '兌' => '兑',
+        '換' => '换',
+        '隊' => '队',
+        '陣' => '阵',
+        '類' => '类',
+        '難' => '难',
         _ => ch,
     }
 }
@@ -212,25 +228,15 @@ pub fn correct_word(normalized_text: &str, confidence: f32) -> String {
     if LEXICON.contains(&normalized_text) || NEVER_REWRITE.contains(&normalized_text) {
         return normalized_text.to_string();
     }
-    let chars: Vec<char> = normalized_text.chars().collect();
-    if !chars.iter().all(|&c| is_cjk(c)) {
+    if !normalized_text.chars().all(is_cjk) {
         return normalized_text.to_string();
     }
     let mut matched: Option<&str> = None;
     for cand in LEXICON {
-        let cand_chars: Vec<char> = cand.chars().collect();
-        if cand_chars.len() != len {
-            continue;
-        }
-        let mut diff = 0usize;
-        for i in 0..len {
-            if chars[i] != cand_chars[i] {
-                diff += 1;
-                if diff > 1 {
-                    break;
-                }
-            }
-        }
+        // Both iterators stop after at most eight characters. Avoid allocating
+        // a vector per dictionary entry on weak OCR frames.
+        if cand.chars().count() != len { continue; }
+        let diff = normalized_text.chars().zip(cand.chars()).filter(|(a,b)| a != b).take(2).count();
         if diff == 1 {
             if matched.is_some() {
                 return normalized_text.to_string(); // 歧义：不猜测
@@ -513,6 +519,19 @@ pub fn perf_osd_keep_mask(words: &[(&str, f32, f32, f32, f32)]) -> Vec<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_variants_preserve_negation_and_distinct_ranks() {
+        for (raw, expected) in [
+            ("業餘", "业余"), ("標準", "标准"), ("職業", "职业"),
+            ("頂尖球員", "顶尖球员"), ("超級球星", "超级球星"), ("傳奇", "传奇"),
+            ("賽季紀錄", "赛季纪录"), ("比賽記錄", "比赛记录"), ("兌換積分", "兑换积分"),
+            ("對陣ＡＩ類別", "对阵AI类别"), ("無法進入比賽", "无法进入比赛"),
+        ] { assert_eq!(normalize_text(raw),expected); }
+        for s in ["职亚", "标淮", "取消比赛", "退出比赛", "活动未完成"] {
+            assert_eq!(correct_word(s,0.55),s);
+        }
+    }
 
     #[test]
     fn normalize_traditional_to_simplified() {

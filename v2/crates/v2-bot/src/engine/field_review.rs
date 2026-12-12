@@ -11,10 +11,19 @@ const MAX_AGE: Duration = Duration::from_secs(2);
 #[derive(Default)]
 pub(super) struct FieldReview(Option<Candidate>);
 
+#[derive(PartialEq)]
+enum Focus {
+    Hub(Option<usize>),
+    Weekly(Option<u8>),
+    League(crate::probes::LeagueDifficultyProbe),
+    Go(bool),
+    Other,
+}
+
 struct Candidate {
     request: UiOcrRequest,
     page: PageKind,
-    focus: Option<usize>,
+    focus: Focus,
     dimensions: (u32, u32),
     label: String,
     center: (f32, f32),
@@ -43,12 +52,18 @@ impl FieldReview {
             || !obs.probes.has_pixels
             || obs.probes.dialog_panel_on_black
             || obs.probes.unlabelled_popup_button
+            || !obs.popup_buttons.is_empty()
+            || (matches!(request, UiOcrRequest::Hub(_)) && obs.hub_focus_needs_retry)
         {
             return false;
         }
-        let focus = matches!(request, UiOcrRequest::Hub(_))
-            .then_some(obs.focused_hub_slot)
-            .flatten();
+        let focus = match request {
+            UiOcrRequest::Hub(_) => Focus::Hub(obs.focused_hub_slot),
+            UiOcrRequest::Difficulty(_, true) => Focus::League(obs.probes.league_difficulty),
+            UiOcrRequest::Difficulty(_, false) => Focus::Weekly(obs.probes.weekly_difficulty_focus),
+            UiOcrRequest::LeagueGo => Focus::Go(obs.probes.league_go_match_focused),
+            _ => Focus::Other,
+        };
         let dimensions = (obs.width, obs.height);
         let center = (word.x + word.w * 0.5, word.y + word.h * 0.5);
         if let Some(first) = previous.0 {
@@ -125,6 +140,23 @@ mod tests {
         for score in [0.0, 0.79, f32::NAN, f32::INFINITY] {
             w.score = score;
             assert!(!submit(&mut r, &obs, &w, now));
+            assert!(!r.pending());
+        }
+    }
+
+    #[test]
+    fn moved_difficulty_selection_invalidates_a_weak_read() {
+        for centered in [true, false] {
+            let (mut obs, mut w) = sample();
+            w.text = "标准".into();
+            let mut r = FieldReview::default();
+            let req = UiOcrRequest::Difficulty("标准", centered);
+            let t = Instant::now();
+            assert!(!r.accept(Default::default(), req, PageKind::LeaguePage, &obs, &w, t));
+            obs.probes.weekly_difficulty_focus = Some(2);
+            obs.probes.league_difficulty.checked = Some(1);
+            let previous = std::mem::take(&mut r);
+            assert!(!r.accept(previous, req, PageKind::LeaguePage, &obs, &w, t));
             assert!(!r.pending());
         }
     }
