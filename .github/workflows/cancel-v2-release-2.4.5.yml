@@ -1,0 +1,32 @@
+name: Stop cancelled v2.4.5 release
+on:
+  push:
+    branches: [release/v2.4.5]
+    paths: ['.github/workflows/cancel-v2-release-2.4.5.yml']
+permissions:
+  actions: write
+jobs:
+  cancel:
+    if: github.repository == 'idhuanxiang/efootball-bot' && github.ref == 'refs/heads/release/v2.4.5'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Cancel only the requested release run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          route="repos/$GITHUB_REPOSITORY/actions/runs/48991429840"
+          result="$(gh api "$route")"
+          jq -e '.head_branch == "release/v2.4.5" and .head_sha == "345fccaaa7b0d0502e2c06a1017242f1e5f343d0"' <<< "$result" >/dev/null
+          if [ "$(jq -r .status <<< "$result")" != completed ]; then
+            gh api -X POST "$route/cancel" --silent
+          fi
+          for i in {1..20}; do
+            conclusion="$(gh api "$route" --jq '.conclusion // empty')"
+            case "$conclusion" in
+              cancelled) exit 0 ;;
+              '') sleep 5 ;;
+              *) echo "Unexpected terminal result: $conclusion" >&2; exit 1 ;;
+            esac
+          done
+          exit 1
