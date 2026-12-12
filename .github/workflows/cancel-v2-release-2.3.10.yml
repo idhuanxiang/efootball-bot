@@ -1,0 +1,32 @@
+name: Stop superseded v2.3.10 release
+on:
+  push:
+    branches: [release/v2.3.10]
+    paths: ['.github/workflows/cancel-v2-release-2.3.10.yml']
+permissions:
+  actions: write
+jobs:
+  cancel:
+    if: github.repository == 'idhuanxiang/efootball-bot' && github.ref == 'refs/heads/release/v2.3.10'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Cancel only the superseded release run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          route="repos/$GITHUB_REPOSITORY/actions/runs/48974285408"
+          result="$(gh api "$route")"
+          jq -e '.head_branch == "release/v2.3.10" and .head_sha == "1cd47e0c14a25a86a73b8dc8a2505991a28c0d2a"' <<< "$result" >/dev/null
+          if [ "$(jq -r .status <<< "$result")" != completed ]; then
+            gh api -X POST "$route/cancel" --silent
+          fi
+          for i in {1..20}; do
+            conclusion="$(gh api "$route" --jq '.conclusion // empty')"
+            case "$conclusion" in
+              cancelled) exit 0 ;;
+              '') sleep 5 ;;
+              *) echo "Unexpected terminal result: $conclusion" >&2; exit 1 ;;
+            esac
+          done
+          exit 1
