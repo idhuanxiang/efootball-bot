@@ -683,8 +683,8 @@ impl MatchBrain {
         if probes.pitch_like {
             return PageKind::InMatch;
         }
-        // 赛季结束页的「最近5场比赛」不是比赛入口标题。
-        if is_league_season_end(obs) {
+        // 联赛主页右上角的「最近5场比赛」不是比赛入口标题。
+        if is_league_season_end(obs) || has_my_league_home_layout(obs) {
             return PageKind::LeaguePage;
         }
         // 比赛选择页。
@@ -1916,6 +1916,15 @@ pub(crate) fn has_main_menu_nav_bar(obs: &Observation) -> bool {
         && contains(obs, "学院")
 }
 
+/// The same three sections appear on the My League dashboard, not the card hub.
+pub(crate) fn has_my_league_home_layout(obs: &Observation) -> bool {
+    !obs.probes.pitch_like
+        && !obs.contains_joined("赛季结束")
+        && obs.contains_joined("赛程表")
+        && obs.contains_any(&["赛季纪录", "赛季记录"])
+        && obs.contains_any(&["比赛记录", "最近5场比赛", "兑换积分"])
+}
+
 /// 赛季结束的联赛主页。按钮可被拆成「下」和「个赛季」；
 /// 只在左上推进卡片内合并，不把赛程表里的提示当作可操作按钮。
 pub(crate) fn is_league_season_end(obs: &Observation) -> bool {
@@ -2192,7 +2201,10 @@ fn match_start_from_text(
     let stadium = ["球场", "Stadium", "体育场"].into_iter().any(&contains_text);
     let bottom_word = |label: &str| obs.words.iter().any(|w| {
         word_cy(w) > 0.80 && crate::ocr_norm::normalize_text(&w.text).contains(label)
-    }) || bottom_line(label);
+    }) || bottom_line(label)
+        || crate::perception::find_local_label(&obs.words, label, |w| {
+            word_cy(w) > 0.80 && w.x + w.w * 0.5 > 0.68
+        }).is_some();
     if stadium && (bottom_word("下一步") || find_bottom_push_word(obs, 0.80).is_some()
         || (contains_text("设置") && obs.words.iter().any(|w| word_cy(w) > 0.78)))
     {
@@ -2271,6 +2283,28 @@ fn norm_is_skip(text: &str) -> bool {
 mod tests {
     use super::*;
     use v2_vision::YOLO_CLASSES;
+
+    #[test]
+    fn prematch_footer_fragments_do_not_override_a_modal() {
+        let fragment = |text, x: f32, y: f32| Word { x, y, w: 0.017, h: 0.028, ..w(text, x, y) };
+        let base = vec![
+            w("Stadium", 0.30, 0.22),
+            fragment("下", 0.861, 0.915),
+            fragment("一", 0.879, 0.919),
+            fragment("步", 0.899, 0.913),
+            // A tall OCR block from the row above used to get interleaved with the footer.
+            Word { x: 0.888, y: 0.785, w: 0.022, h: 0.135, ..w("噪", 0.90, 0.85) },
+        ];
+        let footer = obs(base.clone());
+        assert!(!footer.contains_joined("下一步"));
+        assert!(find_bottom_push_word(&footer, 0.80).is_none());
+        assert!(has_match_start_text(&footer));
+        for modal in ["付款确认", "取消", "选择赛事等级"] {
+            let overlay = obs([base.clone(), vec![w(modal, 0.5, 0.4)]].concat());
+            assert!(!has_match_start_text(&overlay));
+            assert_ne!(MatchBrain::new().classify(&overlay), PageKind::MatchStartPage);
+        }
+    }
 
     fn w(text: &str, cx: f32, cy: f32) -> Word {
         Word {

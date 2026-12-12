@@ -168,6 +168,8 @@ pub struct ScreenProbes {
     pub league_difficulty: LeagueDifficultyProbe,
     /// White fill on the labeled next-season card.
     pub league_season_end_focused: bool,
+    /// White fill on the labeled go-to-match card.
+    pub league_go_match_focused: bool,
     /// Both visually distinct league points tiles were verified on this frame.
     pub league_points_focus: Option<LeaguePointsFocus>,
     /// One uniquely highlighted, semantically identified store row.
@@ -842,35 +844,19 @@ fn centered_panel_hint(px: &impl Fn(usize, usize) -> (u8, u8, u8)) -> bool {
 
 /// Find the next-season label in the top-left card, including an OCR split.
 pub(crate) fn league_season_end_button(words: &[Word]) -> Option<(f32, f32)> {
-    let in_button = |w: &&Word| {
+    league_home_button(words, "下个赛季")
+}
+
+fn league_home_button(words: &[Word], label: &str) -> Option<(f32, f32)> {
+    crate::perception::find_local_label(words, label, |w| {
         let x = w.x + w.w * 0.5;
         let y = w.y + w.h * 0.5;
         (0.06..0.26).contains(&x) && (0.18..0.32).contains(&y)
-    };
-    let mut first_parts = Vec::new();
-    let mut last_parts = Vec::new();
-    for word in words.iter().filter(in_button) {
-        match crate::ocr_norm::normalize_text(&word.text).as_str() {
-            "下个赛季" => return Some((word.x + word.w, word.y + word.h * 0.5)),
-            "下" => first_parts.push(word),
-            "个赛季" => last_parts.push(word),
-            _ => {}
-        }
-    }
-    for last in last_parts {
-        let y = last.y + last.h * 0.5;
-        if first_parts.iter().any(|first| first.x < last.x
-            && (last.x - first.x - first.w).abs() <= 0.025
-            && (first.y + first.h * 0.5 - y).abs() <= 0.016)
-        {
-            return Some((last.x + last.w, y));
-        }
-    }
-    None
+    }).map(|hit| (hit.right, hit.center_y))
 }
 
-fn league_season_end_focused(v: &BgraView<'_>, words: &[Word]) -> bool {
-    let Some((text_right, y)) = league_season_end_button(words) else {
+fn league_home_button_focused(v: &BgraView<'_>, label: Option<(f32, f32)>) -> bool {
+    let Some((text_right, y)) = label else {
         return false;
     };
     // Sample the flat fill to the right of the text, away from the white outline.
@@ -1027,7 +1013,10 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         weekly_difficulty_focus: detect_weekly_difficulty_focus(&v, words),
         weekly_difficulty_layout: weekly_difficulty_header(words, "赛事等级") && weekly_difficulty_grid(&v),
         league_difficulty: detect_league_difficulty(&v, words),
-        league_season_end_focused: league_season_end_focused(&v, words),
+        league_season_end_focused: league_home_button_focused(&v, league_season_end_button(words)),
+        league_go_match_focused: league_home_button_focused(
+            &v, league_home_button(words, "前往比赛"),
+        ),
         league_points_focus: league_points_focus(&v, words),
         league_item_focus: league_item_focus(&v, words),
         stud_empty_skill_slot: stud_has_empty_skill_slot_pixels(frame),

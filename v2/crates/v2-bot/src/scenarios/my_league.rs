@@ -1921,7 +1921,9 @@ impl Scenario for MyLeagueScenario {
             }
             MenuScreen::LeaguePage => {
                 let season_end = crate::match_brain::is_league_season_end(obs);
-                if season_end && obs.probes.has_pixels && obs.probes.league_season_end_focused
+                let confirmed_focus = (season_end && obs.probes.league_season_end_focused)
+                    || (crate::match_brain::has_my_league_home_layout(obs) && obs.probes.league_go_match_focused);
+                if confirmed_focus && obs.probes.has_pixels
                     && !obs.evidence_stale && !obs.mostly_black
                     && self.go_match_attempts == 0
                 {

@@ -1893,3 +1893,49 @@ fn season_end_with_split_button_advances_instead_of_waiting_on_match_hub() {
     ]);
     assert_eq!(classify_menu(&hub), MenuScreen::MatchHub);
 }
+
+
+#[test]
+fn league_home_advances_only_when_the_go_card_is_visually_focused() {
+    use v2_bot::match_brain::{MatchBrain, PageKind};
+    use v2_core::config::OcrModelTier;
+    ensure_ort_dylib();
+    let root = repo_root();
+    let fixtures = root.join("tests/EfootballBot.Tests/TestData");
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let mut vision = v2_vision::Vision::from_models_dir(
+            &root.join("src/EfootballBot/models"),
+            v2_vision::Ep::Cpu,
+            v2_vision::VisionOptions { tier, ..Default::default() },
+        ).expect("模型加载失败");
+        for (name, screen, focused) in [
+            ("user_focus_go.png", MenuScreen::LeaguePage, true),
+            ("user_focus_points.png", MenuScreen::LeaguePage, false),
+            ("matchhub_user_1.png", MenuScreen::MatchHub, false),
+        ] {
+            let (bgra, w, h) = v2_vision::load_image_bgra(&fixtures.join(name)).unwrap();
+            let frame = v2_vision::Frame { w, h, stride: w * 4, bgra, dbg: String::new() };
+            let image = frame.as_bgra();
+            let words = vision.recognize(&image).unwrap();
+            let probes = v2_bot::probes::compute_screen_probes(&frame, &words);
+            let detects = vision.detect(&image, 0.45, 0.5).unwrap();
+            let mut observation = Observation { words, detects, probes, width: w, height: h, ..Default::default() };
+            let expected_page = if screen == MenuScreen::LeaguePage { PageKind::LeaguePage } else { PageKind::MatchHub };
+            assert_eq!(classify_menu(&observation), screen, "{tier:?} {name}");
+            assert_eq!(MatchBrain::new().classify(&observation), expected_page, "{tier:?} {name}");
+            assert_eq!(MyLeagueScenario::new().step(&observation, &cfg()).is_confirm(), focused, "{tier:?} {name}");
+            if focused {
+                // Simulate a missing label on the same real dashboard. Structural evidence
+                // preserves the classification but is not sufficient for direct confirmation.
+                observation.words.retain(|w| !w.text.contains("前往比赛"));
+                observation.joined_normalized.take();
+                observation.joined_normalized_lower.take();
+                observation.probes = v2_bot::probes::compute_screen_probes(&frame, &observation.words);
+                assert!(!observation.contains_joined("前往比赛"), "{tier:?} {name}");
+                assert_eq!(classify_menu(&observation), MenuScreen::LeaguePage);
+                assert_eq!(MatchBrain::new().classify(&observation), PageKind::LeaguePage);
+                assert!(!MyLeagueScenario::new().step(&observation, &cfg()).is_confirm());
+            }
+        }
+    }
+}

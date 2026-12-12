@@ -14,6 +14,61 @@ use std::sync::OnceLock;
 use crate::popup_brain::PopupButton;
 use crate::probes::ScreenProbes;
 
+/// Exact label geometry, from one word or from adjacent words on the same UI row.
+#[derive(Debug, PartialEq)]
+pub(crate) struct LocalLabel {
+    pub left: f32,
+    pub right: f32,
+    pub center_y: f32,
+}
+
+/// Match only the selected UI region. Try a single word first, then join exact
+/// fragments across small gaps. This does not change the OCR text or its caches.
+pub(crate) fn find_local_label(
+    words: &[Word],
+    label: &str,
+    in_region: impl Fn(&Word) -> bool,
+) -> Option<LocalLabel> {
+    let cy = |w: &Word| w.y + w.h * 0.5;
+    let span = |first: &Word, last: &Word| LocalLabel {
+        left: first.x,
+        right: last.x + last.w,
+        center_y: (cy(first) + cy(last)) * 0.5,
+    };
+    let mut local = Vec::new();
+    for word in words.iter().filter(|w| in_region(w)) {
+        let text = crate::ocr_norm::normalize_text(&word.text);
+        if text == label {
+            return Some(span(word, word));
+        }
+        if !text.is_empty() {
+            local.push((word, text));
+        }
+    }
+    local.sort_unstable_by(|(a, _), (b, _)| a.x.total_cmp(&b.x));
+    for (i, (first, start)) in local.iter().enumerate() {
+        let Some(mut rest) = label.strip_prefix(start.as_str()) else { continue };
+        let mut previous = *first;
+        for (part, text) in &local[i + 1..] {
+            let row_slop = (first.h.min(part.h) * 0.48).clamp(0.009, 0.019);
+            if (cy(first) - cy(part)).abs() > row_slop {
+                continue;
+            }
+            let gap = part.x - (previous.x + previous.w);
+            if part.x <= previous.x || !(-0.010..=0.025).contains(&gap) {
+                break;
+            }
+            let Some(tail) = rest.strip_prefix(text.as_str()) else { break };
+            if tail.is_empty() {
+                return Some(span(first, part));
+            }
+            rest = tail;
+            previous = part;
+        }
+    }
+    None
+}
+
 /// 词块按阅读顺序聚成排版行（C# `OcrResult.GetGroupedLines` 同口径）。
 ///
 /// C# `BuildJoinedText` 拼接前先做行聚类，注释写明原因：「避免同一行某字 Y 微抖 1px
@@ -239,6 +294,27 @@ mod tests {
             h: 0.05,
             score: 0.9,
         }
+    }
+
+    #[test]
+    fn local_label_joins_adjacent_fragments_but_rejects_other_rows_and_gaps() {
+        let part = |text, x, y| Word { w: 0.015, h: 0.024, ..word(text, x, y) };
+        let lookup = |words: &[Word]| find_local_label(words, "下一步", |w| w.x > 0.68 && w.y > 0.82);
+        let good = vec![part("步", 0.849, 0.910), part("下", 0.812, 0.906), part("一", 0.832, 0.914)];
+        assert!(lookup(&good).is_some());
+        let mut wrong = good.clone();
+        wrong[0].y -= 0.055;
+        assert!(lookup(&wrong).is_none());
+        let mut gap = good.clone();
+        gap[0].x += 0.060;
+        assert!(lookup(&gap).is_none());
+        let mut extra = good.clone();
+        extra.push(part("赛", 0.840, 0.911));
+        assert!(lookup(&extra).is_none());
+        let outside = vec![part("下一", 0.40, 0.905), part("步", 0.42, 0.905)];
+        assert!(lookup(&outside).is_none());
+        let joined = vec![part("下一步", 0.80, 0.90)];
+        assert!(lookup(&joined).is_some());
     }
 
     #[test]

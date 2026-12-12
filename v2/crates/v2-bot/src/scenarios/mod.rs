@@ -489,7 +489,7 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
     {
         return MenuScreen::LeagueInfoPage;
     }
-    if crate::match_brain::is_league_season_end(obs) {
+    if crate::match_brain::is_league_season_end(obs) || crate::match_brain::has_my_league_home_layout(obs) {
         return MenuScreen::LeaguePage;
     }
     // 比赛页磁贴行：顶部含「比赛」的标题行 + 磁贴词，且无「前往比赛」且非球场绿地。

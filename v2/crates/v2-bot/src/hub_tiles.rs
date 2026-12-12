@@ -138,6 +138,24 @@ fn collect_tiles_in(
         }
         tiles.push((word_cx(w), title));
     }
+    // Selected card titles also arrive as two or three OCR blocks. Only look
+    // inside one physical card, and never replace a normal title in that slot.
+    for (left, right) in HUB_SLOT_RANGES {
+        let in_slot = |x| (left..right).contains(&x);
+        if tiles.iter().any(|(x, _)| in_slot(*x)) {
+            continue;
+        }
+        let mut candidates = ["我的联赛", "锦标赛"].into_iter().filter_map(|target| {
+            crate::perception::find_local_label(&obs.words, target, |w| {
+                w.x >= left && w.x + w.w < right && (y_min..=0.90).contains(&word_cy(w))
+            }).map(|hit| ((hit.left + hit.right) * 0.5, target.to_owned()))
+        });
+        if let Some(hit) = candidates.next() {
+            if candidates.next().is_none() {
+                tiles.push(hit);
+            }
+        }
+    }
     tiles
 }
 
@@ -314,6 +332,18 @@ mod tests {
             w("活动", 0.50, 0.60),
             w("我的联赛", 0.80, 0.60),
         ])
+    }
+
+    #[test]
+    fn split_hub_title_stays_in_its_own_card() {
+        let fragment = |text, x| Word { x, w: 0.024, ..w(text, x, 0.72) };
+        let same = obs(vec![fragment("我的", 0.701), fragment("聯", 0.729), fragment("賽", 0.755)]);
+        assert_eq!(visible_tile_slot(&same, "我的联赛"), Some(2));
+        assert_eq!(is_focused_on_target(&same, Some(2), "我的联赛"), Some(true));
+        let other = obs(vec![fragment("我的", 0.610), fragment("联赛", 0.651)]);
+        assert_eq!(visible_tile_slot(&other, "我的联赛"), None);
+        let normal = obs(vec![w("活动", 0.73, 0.60), fragment("我的", 0.70), fragment("联赛", 0.73)]);
+        assert_eq!(title_at_slot(&normal, 2).as_deref(), Some("活动"));
     }
 
     #[test]
