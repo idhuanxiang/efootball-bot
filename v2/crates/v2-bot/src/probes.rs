@@ -986,6 +986,27 @@ fn league_points_focus(v: &BgraView<'_>, words: &[Word]) -> Option<LeaguePointsF
     }
 }
 
+// The shared normalizer strips the multiplication sign. Preserve it only
+// inside item titles; never infer a multiplier from a bare digit or price.
+fn item_label(text: &str) -> String {
+    crate::ocr_norm::normalize_text(&text.replace('×', "x")).to_ascii_lowercase()
+}
+
+fn exp_row(text: &str) -> Option<i32> {
+    let normalized = item_label(text);
+    let label = normalized.strip_prefix("exp").unwrap_or(&normalized);
+    // Grouped OCR sometimes joins the five-match subtitle before or after the title.
+    let label = label.strip_prefix("有效场数5场")
+        .or_else(|| label.strip_suffix("有效场数5场"))
+        .unwrap_or(label);
+    match label.strip_prefix("经验值")? {
+        "2x" | "x2" | "2倍" => Some(4),
+        "3x" | "x3" | "3倍" => Some(5),
+        "4x" | "x4" | "4倍" => Some(6),
+        _ => None,
+    }
+}
+
 fn league_item_focus(v: &BgraView<'_>, words: &[Word]) -> Option<LeagueItemFocus> {
     let cy = |w: &Word| f64::from(w.y+w.h*0.5);
     if !words.iter().any(|w| cy(w)<0.25 && w.text.contains("我的联赛物品"))
@@ -998,18 +1019,14 @@ fn league_item_focus(v: &BgraView<'_>, words: &[Word]) -> Option<LeagueItemFocus
             (0.18..=0.82).contains(&cy(w)) && (0.13..=0.48).contains(&w.x)
         }) else { continue; };
         let text: String = line.iter().filter(|w| w.x < 0.61)
-            .map(|w| crate::ocr_norm::normalize_text(&w.text)).collect();
+            .map(|w| item_label(&w.text)).collect();
         // The green Exp. icon can be a separate OCR word on the same line.
-        let text = text.to_ascii_lowercase();
-        let text = text.strip_prefix("exp").filter(|s| s.starts_with("经验值")).unwrap_or(&text);
         let variants = [
             ("状态普通",1), ("状态好",2), ("状态杰出",3),
-            ("经验值2x",4), ("经验值3x",5), ("经验值4x",6),
-            ("经验值×2",4), ("经验值×3",5), ("经验值×4",6),
-            ("经验值2倍",4), ("经验值3倍",5), ("经验值4倍",6),
             ("教练强化",13), ("教练加成",13),
         ];
-        let Some((_,row)) = variants.iter().find(|(stem,_)| text.starts_with(stem)) else { continue; };
+        let Some(row) = exp_row(&text).or_else(|| variants.iter()
+            .find(|(stem,_)| text.starts_with(stem)).map(|(_, row)| *row)) else { continue; };
         let mut whites = 0;
         for dx in [0.17,0.24,0.31] {
             for dy in [-0.018,0.012,0.035] {
@@ -1025,7 +1042,7 @@ fn league_item_focus(v: &BgraView<'_>, words: &[Word]) -> Option<LeagueItemFocus
             let in_use = words.iter().any(|w| {
                 (cy(w)-cy(anchor)).abs()<0.05 && w.text.contains("使用中")
             });
-            found=Some(LeagueItemFocus{row:*row,in_use});
+            found=Some(LeagueItemFocus{row,in_use});
         }
     }
     found
@@ -1074,12 +1091,6 @@ pub(crate) fn recover_league_exp_focus(
         x0: 0.215, x1: 0.395,
         y0: (top as f32 + height * 0.23) / h,
         y1: (top as f32 + height * 0.53) / h,
-    };
-    let exp_row = |text: &str| match crate::ocr_norm::normalize_text(text).to_ascii_lowercase().as_str() {
-        "经验值2x" | "经验值×2" | "经验值2倍" => Some(4),
-        "经验值3x" | "经验值×3" | "经验值3倍" => Some(5),
-        "经验值4x" | "经验值×4" | "经验值4倍" => Some(6),
-        _ => None,
     };
     let mut row = None;
     for w in words.iter().filter(|word| {
@@ -2727,6 +2738,18 @@ mod tests {
             assert_eq!(league_points_focus(&BgraView::from_frame(&f).unwrap(),&words[1..]),None);
             paint_rect(&mut f,0.07,0.35,0.27,0.88,245,245,245);
             assert_eq!(league_points_focus(&BgraView::from_frame(&f).unwrap(),&words),None);
+        }
+    }
+
+    #[test]
+    fn experience_dictionary_requires_one_explicit_multiplier() {
+        for text in ["经验值×4", "经验值4×", "Exp.经验值：４Ｘ", "经验值4倍"] {
+            assert_eq!(exp_row(text), Some(6), "{text}");
+        }
+        assert_eq!(exp_row("Exp.经验值3x有效场数5场"), Some(5));
+        assert_eq!(exp_row("Exp.有效场数5场经验值4x"), Some(6));
+        for text in ["经验值4x有效场数5场3x", "经验值4", "经验值4x3x", "经验值×40", "经验值", "9,000"] {
+            assert_eq!(exp_row(text), None, "{text}");
         }
     }
 

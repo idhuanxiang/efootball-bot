@@ -3,7 +3,7 @@ mod image;
 mod reuse;
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum ReadMode { Full, Menu, Field }
+pub(super) enum ReadMode { Full, Menu, Field, Card }
 
 mod recognition;
 mod digits;
@@ -101,6 +101,7 @@ pub(crate) struct RustOcr {
     profile: LineProfile,
     det_resize: Resampler,
     menu_detector_input: Vec<f32>,
+    menu_pixels: Vec<u8>,
     menu_layout: Option<(u32, u32)>,
     tensor: Vec<f32>,
     components: Components,
@@ -192,6 +193,7 @@ impl RustOcr {
             profile: LineProfile::for_tier(tiny),
             det_resize: Resampler::new(DET_NORM, true),
             menu_detector_input: Vec::new(),
+            menu_pixels: Vec::new(),
             menu_layout: None,
             tensor: Vec::new(),
             components: Components::for_tier(tiny),
@@ -206,24 +208,37 @@ impl RustOcr {
         let incremental = mode == ReadMode::Menu;
         let start = Instant::now();
         let mut times = OcrTimings::default();
-        let scale = (self.limit as f32 / image.w.max(image.h) as f32).min(1.0);
-        let w = ((image.w as f32 * scale).round() as usize).clamp(32, self.limit);
-        let h = ((image.h as f32 * scale).round() as usize).clamp(32, self.limit);
+        // A single card is only a hint. A miss falls back to the ordinary
+        // band read. Never resize the full page or the menu cache differently.
+        let limit = if mode == ReadMode::Card { self.limit.min(704) } else { self.limit };
+        let scale = (limit as f32 / image.w.max(image.h) as f32).min(1.0);
+        let w = ((image.w as f32 * scale).round() as usize).clamp(32, limit);
+        let h = ((image.h as f32 * scale).round() as usize).clamp(32, limit);
         let (iw, ih) = (w.next_multiple_of(32), h.next_multiple_of(32));
 
         // Only the detector is a pure function of these resized pixels.
         // Recheck the original pixels for every line, including on a hit.
         let layout = (frame.w, frame.h);
         let previous = self.menu_layout.take();
+        // A byte-for-byte match also proves equality of the detector input.
+        // Keep the ordinary tensor comparison for changed or padded captures.
+        // Only cache packed menus up to 1080p, never a borrowed capture buffer.
+        let pixels = incremental.then_some(frame).filter(|f| {
+            f.stride as usize == image.w * 4 && image.w * image.h <= 1920 * 1080
+        }).map(|f| &f.data[..image.w * image.h * 4]);
+        let identical = previous == Some(layout)
+            && pixels.is_some_and(|p| p == self.menu_pixels);
         let len = 3 * iw * ih;
         let tensor = tensor_view(&mut self.tensor, len);
         // Parallel resize reduced preprocessing time on both tiers, but
         // increased end-to-end latency with the heavier Small detector.
         let resize_pool = self.pool.as_ref().filter(|_| self.profile.parallel_resize);
-        self.det_resize.write_with_pool(frame, image, (w, h), iw, tensor, resize_pool);
+        if !identical {
+            self.det_resize.write_with_pool(frame, image, (w, h), iw, tensor, resize_pool);
+        }
         let retain = incremental && len <= 3 * 1024 * 1024;
         let unchanged = retain && previous == Some(layout)
-            && self.menu_detector_input.get(..len).is_some_and(|old| same_input(old, tensor));
+            && (identical || self.menu_detector_input.get(..len).is_some_and(|old| same_input(old, tensor)));
         times.preprocess = start.elapsed();
         if !unchanged {
             let input = TensorRef::from_array_view(([1, 3, ih, iw], &*tensor))?;
@@ -265,7 +280,17 @@ impl RustOcr {
                 std::mem::swap(&mut self.menu_detector_input, &mut self.tensor);
             }
         }
-        if retain { self.menu_layout = Some(layout); }
+        if retain {
+            if !identical {
+                self.menu_pixels.clear();
+                // Only pay for a snapshot after a detector hit.
+                if let Some(bytes) = pixels.filter(|_| unchanged) {
+                    self.menu_pixels.reserve_exact(bytes.len());
+                    self.menu_pixels.extend_from_slice(bytes);
+                }
+            }
+            self.menu_layout = Some(layout);
+        }
 
         times.lines = self.lines.len();
         times.boxes = start.elapsed().saturating_sub(times.preprocess + times.detect);
@@ -312,9 +337,16 @@ impl RustOcr {
     /// remembered for this session so a failed load cannot block every tick.
     pub(super) fn review_line(&mut self, dir: &Path, frame: &Bgra<'_>) -> Option<Word> {
         let image = Region::full(frame);
+        self.review_region(dir, frame, [0., 0., image.w as f32, image.h as f32])
+    }
+
+    pub(super) fn review_region(
+        &mut self, dir: &Path, frame: &Bgra<'_>, bounds: [f32; 4],
+    ) -> Option<Word> {
+        let image = Region::full(frame);
         validate_frame(frame, image).ok()?;
-        let bounds = TextBox { x0: 0., y0: 0., x1: image.w as f32, y1: image.h as f32 };
-        let line = Line::new(bounds, image, REREAD_MAX_W as usize, 16)?;
+        let [x0, y0, x1, y1] = bounds;
+        let line = Line::new(TextBox { x0, y0, x1, y1 }, image, REREAD_MAX_W as usize, 16)?;
         let review = self.reviewer.get_or_insert_with(|| {
             let load = || -> Result<Box<Recognition>, Box<dyn Error>> {
                 let dict = load_dictionary(&dir.join("v6/ppocrv6_small_dict.txt"))?;

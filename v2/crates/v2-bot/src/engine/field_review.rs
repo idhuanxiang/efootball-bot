@@ -13,7 +13,7 @@ pub(super) struct FieldReview(Option<Candidate>);
 
 #[derive(PartialEq)]
 enum Focus {
-    Hub(Option<usize>),
+    Hub(Option<usize>, [Option<String>; 3]),
     Weekly(Option<u8>),
     League(crate::probes::LeagueDifficultyProbe),
     Go(bool),
@@ -58,7 +58,10 @@ impl FieldReview {
             return false;
         }
         let focus = match request {
-            UiOcrRequest::Hub(_) => Focus::Hub(obs.focused_hub_slot),
+            UiOcrRequest::Hub(_) => Focus::Hub(
+                obs.focused_hub_slot,
+                std::array::from_fn(|i| crate::hub_tiles::title_at_slot(obs, i)),
+            ),
             UiOcrRequest::Difficulty(_, true) => Focus::League(obs.probes.league_difficulty),
             UiOcrRequest::Difficulty(_, false) => Focus::Weekly(obs.probes.weekly_difficulty_focus),
             UiOcrRequest::LeagueGo => Focus::Go(obs.probes.league_go_match_focused),
@@ -142,6 +145,18 @@ mod tests {
             assert!(!submit(&mut r, &obs, &w, now));
             assert!(!r.pending());
         }
+    }
+
+    #[test]
+    fn scrolling_cards_invalidate_a_weak_read_even_when_focus_slot_is_fixed() {
+        let (mut obs, w) = sample();
+        let now = Instant::now();
+        let mut r = FieldReview::default();
+        obs.words.push(Word { x: 0.12, text: "锦标赛".into(), ..w.clone() });
+        assert!(!submit(&mut r, &obs, &w, now));
+        obs.words[0].text = "初出茅庐".into();
+        assert!(!submit(&mut r, &obs, &w, now + Duration::from_millis(100)));
+        assert!(!r.pending());
     }
 
     #[test]

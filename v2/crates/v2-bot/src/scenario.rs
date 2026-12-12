@@ -97,6 +97,9 @@ pub trait Scenario: Send {
         self.suppress_popup_brain(frame.observation)
     }
 
+    /// Consume one bounded navigation failure. The host owns opt-in and quotas.
+    fn take_ocr_miss(&mut self) -> Option<&'static str> { None }
+
     // ---- M2 遗留边信道（M3 接线，全部带默认实现 = 无动作）----
     //
     // 引擎每轮 `run_step` 后调 `BotEngine::poll_side_channels` 读这些钩子，

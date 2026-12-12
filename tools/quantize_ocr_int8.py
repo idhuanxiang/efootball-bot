@@ -12,7 +12,7 @@
     --calib-roots ../tests/EfootballBot.Tests/TestData ../training/dataset/images \
     --out-dir ../src/EfootballBot/models/v6/int8
 
-精度把关:量化完成后由 C# 侧全量 RealFrame 测试(默认即加载 int8)+ 关键词对照测试回归。
+精度把关：使用 V2 ocr_matrix 核对实际加载的模型、关键词和完整输出。
 """
 import argparse
 import glob
@@ -37,43 +37,31 @@ def collect_images(roots):
     return sorted(files)
 
 
-def det_preprocess(img_bgr_or_rgb, limit_side_len=736):
-    """对齐 PP-OCR det 预处理:短边限长 736 等比缩放 + 边长取整到 32 的倍数 + /127.5-1 + CHW。
-    边长必须 /32:DBNet 下采样 32x,非对齐尺寸会撞 ORT Resize 节点形状复用 bug
-    ({1,96,184,327} != {1,96,184,328} 形态的 FAIL)。"""
-    h, w = img_bgr_or_rgb.shape[:2]
-    if min(h, w) < limit_side_len:
-        if h < w:
-            ratio = limit_side_len / float(h)
-        else:
-            ratio = limit_side_len / float(w)
-    else:
-        ratio = 1.0
-    nh = max(32, int(np.ceil(h * ratio / 32.0)) * 32)
-    nw = max(32, int(np.ceil(w * ratio / 32.0)) * 32)
-    pil = Image.fromarray(img_bgr_or_rgb).resize((nw, nh), Image.BILINEAR)
-    arr = np.asarray(pil, dtype=np.float32)  # HWC RGB
-    arr = (arr / 127.5) - 1.0
-    chw = arr.transpose(2, 0, 1)[np.newaxis, ...]  # 1,3,H,W
-    return np.ascontiguousarray(chw)
+def det_preprocess(rgb, limit_side_len=832):
+    """按 V2 Small 的长边上限缩放，右侧和底部补黑，再按 RGB 通道归一化。"""
+    h, w = rgb.shape[:2]
+    scale = min(1.0, limit_side_len / max(h, w))
+    nh, nw = (max(32, int(n * scale + 0.5)) for n in (h, w))
+    padded = np.zeros(((nh + 31) // 32 * 32, (nw + 31) // 32 * 32, 3), dtype=np.float32)
+    padded[:nh, :nw] = np.asarray(Image.fromarray(rgb).resize((nw, nh), Image.Resampling.BILINEAR))
+    mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+    std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+    normalized = (padded / 255.0 - mean) / std
+    return np.ascontiguousarray(normalized.transpose(2, 0, 1)[None])
 
 
 class DetCalibReader(CalibrationDataReader):
     def __init__(self, image_files, model_path, limit=200):
         sess = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
         self.input_name = sess.get_inputs()[0].name
-        self.items = [
-            {self.input_name: det_preprocess(np.asarray(Image.open(f).convert("RGB")))}
-            for f in image_files[:limit]
-        ]
-        self.idx = 0
+        self.files = iter(image_files[:limit])
 
     def get_next(self):
-        if self.idx >= len(self.items):
+        path = next(self.files, None)
+        if path is None:
             return None
-        it = self.items[self.idx]
-        self.idx += 1
-        return it
+        with Image.open(path) as img:
+            return {self.input_name: det_preprocess(np.asarray(img.convert("RGB")))}
 
 
 def ctc_greedy(logits, dict_chars, blank=0):

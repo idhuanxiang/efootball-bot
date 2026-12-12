@@ -86,14 +86,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("invalid passes or mode".into());
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let mut vision = Vision::from_models_dir(
-        root.join("src/EfootballBot/models"),
-        Ep::Cpu,
-        VisionOptions {
-            tier,
-            ..Default::default()
-        },
-    )?;
+    let det_limit = args.get(3).map_or(Ok(0u32), |s| s.parse())?;
+    if args.len() > 6 || (det_limit != 0 && !(320..=1536).contains(&det_limit)) {
+        return Err("expected tier passes mode [det_limit [threads [models_dir]]]".into());
+    }
+    let dir = args.get(5).map_or_else(|| root.join("src/EfootballBot/models"), Into::into);
+    let options = VisionOptions { tier, det_limit, ..Default::default() };
+    let mut vision = match args.get(4) {
+        Some(n) => Vision::from_models_dir_with_threads(dir, Ep::Cpu, options, n.parse()?)?,
+        None => Vision::from_models_dir(dir, Ep::Cpu, options)?,
+    };
     if !vision.has_ocr() || vision.ocr_tier() != tier {
         return Err("requested model unavailable".into());
     }

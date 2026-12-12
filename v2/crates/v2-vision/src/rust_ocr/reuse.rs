@@ -44,18 +44,16 @@ impl MenuCache {
                 .then_some(i)
         })?;
         let entries = self.entries.get(start..start + lines.len())?;
-        entries
-            .iter()
-            .zip(lines)
-            .map(|(entry, line)| {
-                if entry.batch != (start, lines.len()) {
-                    return None;
-                }
-                self.lookup(frame, line, entry)
-            })
-            .collect()
+        // A late miss invalidates the entire batch. Clone only after all pixels match.
+        for (entry, line) in entries.iter().zip(lines) {
+            if entry.batch != (start, lines.len()) {
+                return None;
+            }
+            self.lookup(frame, line, entry)?;
+        }
+        Some(entries.iter().map(|entry| entry.word.clone()).collect())
     }
-    fn lookup(&self, frame: &Bgra<'_>, line: &Line, entry: &Entry) -> Option<Word> {
+    fn lookup(&self, frame: &Bgra<'_>, line: &Line, entry: &Entry) -> Option<()> {
         if self.shape != (frame.w, frame.h) {
             return None;
         }
@@ -70,7 +68,7 @@ impl MenuCache {
             }
             offset = end;
         }
-        Some(entry.word.clone())
+        Some(())
     }
     pub(super) fn store(
         &mut self,

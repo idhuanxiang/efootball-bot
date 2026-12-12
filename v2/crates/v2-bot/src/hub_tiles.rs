@@ -79,7 +79,7 @@ fn word_cy(w: &crate::Word) -> f32 {
 /// 「锦标赛」→「锦标褰」），逐字精确比对会让整页磁贴都认不出来，进而
 /// 一直停在“找不到入口”。这里按标题级关键词归并，但先用长度把描述句
 /// 挡在外面——标题都很短，长句里出现「我的…联」不算。
-fn normalize_title(norm: &str) -> Option<String> {
+pub(crate) fn normalize_title(norm: &str) -> Option<String> {
     if norm.contains("自定义") {
         return None;
     }

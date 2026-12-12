@@ -593,6 +593,14 @@ impl Vision {
         ep: Ep,
         options: VisionOptions,
     ) -> Result<Self, Box<dyn Error>> {
+        Self::from_models_dir_with_threads(dir, ep, options, inference_threads())
+    }
+
+    /// Explicit CPU budget for controlled offline comparisons.
+    pub fn from_models_dir_with_threads(
+        dir: impl AsRef<Path>, ep: Ep, options: VisionOptions, threads: usize,
+    ) -> Result<Self, Box<dyn Error>> {
+        if !(1..=8).contains(&threads) { return Err("expected 1..8 threads".into()); }
         let dir = dir.as_ref().to_path_buf();
         let paths = ModelPaths::from_dir(dir.to_str().ok_or("模型目录路径不是合法 UTF-8")?);
         let classes = paths
@@ -615,7 +623,6 @@ impl Vision {
         // 2 线程 2.5s；见 examples/ocr_timing.rs）。注意微软预编译 ORT
         // 用 OpenMP 时 `with_intra_threads` 可能不起作用（见 ort 文档），
         // 线程数只是尽力而为，Windows 上的主杠杆仍是 EP（DML）。
-        let threads = inference_threads();
         let yolo = match &paths.yolo {
             Some(model) => match YoloEngine::new(model, paths.classes.as_deref(), threads, ep) {
                 Ok(engine) => Some(engine.without_output_diagnostics()),
@@ -777,7 +784,8 @@ impl Vision {
         self.reread_long_lines(img, &mut words);
         if !self.stop_flag.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             if let Some(engine) = self.ocr.as_mut() {
-                weekly_text::reread(img, engine, &mut words);
+                let small = (self.ocr_tier == OcrModelTier::Tiny).then_some(self.models_dir.as_path());
+                weekly_text::reread(img, engine, &mut words, small);
             }
         }
         if let Some(engine) = self.ocr.as_mut() {
@@ -788,6 +796,14 @@ impl Vision {
 
     pub fn ocr_timings(&self) -> Option<OcrTimings> {
         self.ocr.as_ref().map(|engine| engine.timings)
+    }
+
+    /// A single missing menu card, never used to classify a page.
+    pub fn recognize_card(&mut self, img: &Bgra<'_>) -> Option<Vec<Word>> {
+        if self.stop_flag.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return None;
+        }
+        self.ocr.as_mut()?.recognize(img, rust_ocr::ReadMode::Card).ok()
     }
 
     /// A known field has less artwork. Allow smaller glyphs and preserve long lines.

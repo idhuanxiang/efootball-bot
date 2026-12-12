@@ -1384,7 +1384,7 @@ fn static_ocr_reuses_only_identical_menu_pixels_and_keeps_focus_current() {
     // repeats must still wake inference after the short UI cooldown.
     assert!(!engine.observe_with_request(&frame, &mut vision, false).unwrap().fresh_ocr);
     engine.cfg.timing.ocr_interval_ms = 30_000;
-    engine.last_ocr_attempt_at = Some(Instant::now() - Duration::from_millis(250));
+    engine.last_ocr_attempt_at = Some(Instant::now() - Duration::from_millis(140));
     // Repaint only the highlight band of the same real fixture: keep
     // the underlying tiles and all other pixels, but move the high spot.
     for y in (frame.h as usize * 14 / 100)..(frame.h as usize * 19 / 100) {

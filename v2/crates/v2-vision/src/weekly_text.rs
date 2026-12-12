@@ -86,7 +86,29 @@ fn retry_candidate(words: &[Word]) -> Option<Retry> {
     corroborated.then_some(retry)
 }
 
-pub(super) fn reread(img: &Bgra<'_>, engine: &mut RustOcr, words: &mut Vec<Word>) {
+// Only promote independently read labels. Never repair a different event type.
+fn verified_line(
+    label: &Label, original: &Word, first: Option<Word>, review: impl FnOnce() -> Option<Word>,
+) -> Option<Word> {
+    let matches = |w: &Word| match label {
+        Label::Reward => w.text.trim() == REWARD_DONE,
+        Label::Intro => w.text.trim().starts_with(AI_INTRO)
+            && w.text.chars().count() >= original.text.chars().count(),
+    };
+    if let Some(w) = first {
+        if !(0.0..=1.0).contains(&w.score) || w.text.contains("对阵玩家") {
+            return None;
+        }
+        if w.score >= 0.85 {
+            return matches(&w).then_some(w);
+        }
+    }
+    review().filter(|w| (0.92..=1.0).contains(&w.score) && matches(w))
+}
+
+pub(super) fn reread(
+    img: &Bgra<'_>, engine: &mut RustOcr, words: &mut Vec<Word>, small: Option<&std::path::Path>,
+) {
     let Some(Retry {
         index,
         bounds,
@@ -102,14 +124,12 @@ pub(super) fn reread(img: &Bgra<'_>, engine: &mut RustOcr, words: &mut Vec<Word>
         x1 * img.w as f32,
         y1 * img.h as f32,
     ];
-    let Ok(Some(verified)) = engine.recognize_line(img, pixels) else {
-        return;
-    };
-    if !verified.score.is_finite() || verified.score < 0.85 {
-        return;
-    }
+    let Ok(first) = engine.recognize_line(img, pixels) else { return };
+    let Some(verified) = verified_line(&label, &words[index], first, || {
+        engine.review_region(small?, img, pixels)
+    }) else { return };
     match label {
-        Label::Reward if verified.text.trim() == REWARD_DONE => {
+        Label::Reward => {
             words[index] = verified;
             // Discard OCR fragments belonging to this same short label. Leave the
             // underlying count, the reward icon, and other rows alone.
@@ -122,13 +142,7 @@ pub(super) fn reread(img: &Bgra<'_>, engine: &mut RustOcr, words: &mut Vec<Word>
                 }
             }
         }
-        Label::Intro
-            if verified.text.trim().starts_with(AI_INTRO)
-                && verified.text.chars().count() >= words[index].text.chars().count() =>
-        {
-            words[index] = verified;
-        }
-        _ => {}
+        Label::Intro => words[index] = verified,
     }
 }
 
@@ -144,6 +158,22 @@ mod tests {
             w,
             h: 0.03,
             score: 0.9,
+        }
+    }
+
+    #[test]
+    fn weak_lines_require_exact_independent_confirmation() {
+        let original = word("获得的主要奖", 0.67, 0.57, 0.1);
+        let strong = |text| Word { score: 0.98, ..word(text, 0.67, 0.57, 0.1) };
+        let weak = Word { score: 0.7, ..original.clone() };
+        let verify = |first, second| verified_line(&Label::Reward, &original, first, || second);
+        assert!(verify(Some(weak.clone()), Some(strong(REWARD_DONE))).is_some());
+        assert!(verify(None, Some(strong("获得的主要奖"))).is_none());
+        assert!(verify(None, Some(word(REWARD_DONE, 0.67, 0.57, 0.1))).is_none());
+        assert!(verify(Some(weak), None).is_none());
+        for text in [REWARD_DONE, "还差100点", "对阵玩家"] {
+            let result = verified_line(&Label::Reward, &original, Some(strong(text)), || panic!());
+            assert_eq!(result.is_some(), text == REWARD_DONE);
         }
     }
 

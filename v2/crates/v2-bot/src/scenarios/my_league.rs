@@ -495,6 +495,7 @@ pub struct MyLeagueScenario {
     unverified_items: HashSet<MlItemTarget>,
     /// Per-item one-shot plan; final A still requires current row evidence.
     item_aim: ItemAim,
+    item_miss: bool,
     /// 本轮尝试定位的目标；仅返回列表不能证明购买成功。
     pending_target: Option<MlItemTarget>,
     purchase_satisfied: bool,
@@ -592,6 +593,7 @@ impl MyLeagueScenario {
             attempted_items: HashSet::new(),
             unverified_items: HashSet::new(),
             item_aim: ItemAim::default(),
+            item_miss: false,
             pending_target: None,
             purchase_satisfied: false,
             insufficient_points: false,
@@ -733,6 +735,7 @@ impl MyLeagueScenario {
     pub fn on_match_ended(&mut self, cfg: &AppConfig) {
         self.attempted_items.clear();
         self.unverified_items.clear();
+        self.item_miss = false;
         self.verify_retries = 0;
         self.purchase_satisfied = false;
         self.insufficient_points = false;
@@ -1120,10 +1123,20 @@ impl MyLeagueScenario {
                         self.item_aim = ItemAim::default();
                         Some(BotAction::Confirm)
                     }
-                    ItemStep::Wait => Some(BotAction::Wait(120)),
+                    ItemStep::Wait => {
+                        // Review the first animation frame promptly, then back off
+                        // on a stationary row. Keep the original four-poll budget.
+                        let delay = match (self.item_aim.last_moved_from, self.item_aim.polls) {
+                            (Some(_), 1) => 80,
+                            (_, 3..) => 160,
+                            _ => 120,
+                        };
+                        Some(BotAction::Wait(delay))
+                    }
                     ItemStep::Skip => {
                         if self.item_aim.polls > 4 {
                             self.logs.push(format!("[我的联赛] 未核验第 {want_row} 行，最后移动起点 {:?}，本场不再重进查找该项", self.item_aim.last_moved_from));
+                            self.item_miss = true;
                             self.unverified_items.insert(target.clone());
                         } else {
                             self.logs.push("[我的联赛] 道具已在用，跳过本项".into());
@@ -1642,6 +1655,10 @@ impl Scenario for MyLeagueScenario {
         self.nav_attempts = 0;
         self.purchase_satisfied = true;
         true
+    }
+
+    fn take_ocr_miss(&mut self) -> Option<&'static str> {
+        std::mem::take(&mut self.item_miss).then_some("联赛物品高亮行连续复核失败")
     }
 
     fn wants_league_exp_reread(&self, cfg: &AppConfig) -> bool {
@@ -2645,7 +2662,11 @@ mod points_entry_tests {
         stalled.phase = PurchasePhase::GoingItems;
         frame.probes.league_item_focus = Some(LeagueItemFocus { row:4, in_use:false });
         assert_eq!(stalled.step(&frame,&cfg), BotAction::DpadDown);
-        for _ in 0..5 { assert!(matches!(stalled.step(&frame,&cfg), BotAction::Wait(_))); }
+        for ms in [80, 120, 160, 160, 250] {
+            assert_eq!(stalled.step(&frame,&cfg), BotAction::Wait(ms));
+        }
+        assert!(stalled.take_ocr_miss().is_some());
+        assert!(stalled.take_ocr_miss().is_none());
         assert_eq!(stalled.step(&frame,&cfg), BotAction::Back);
         let targets = MyLeagueScenario::configured_items(&cfg);
         stalled.evaluate_panel(&Observation::default(), &targets);

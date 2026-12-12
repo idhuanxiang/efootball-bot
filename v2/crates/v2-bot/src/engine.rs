@@ -1327,6 +1327,12 @@ impl BotEngine {
         std::mem::replace(&mut self.park_restore_requested, false)
     }
 
+    pub fn take_ocr_miss(&mut self) -> Option<&'static str> {
+        let reason = self.scenarios[self.active?].take_ocr_miss()?;
+        (self.cfg.learning.collect_suspicious && !self.paused && !self.cfg.dry_run
+            && !self.collection_guard).then_some(reason)
+    }
+
     /// 取走 failure-dump 请求（契约 5）：连续 10 次异常升级时返回 `true` 并消费一次。
     pub fn take_failure_dump_request(&mut self) -> bool {
         std::mem::replace(&mut self.failure_dump_requested, false)

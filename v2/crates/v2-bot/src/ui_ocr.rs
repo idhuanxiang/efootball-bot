@@ -134,6 +134,40 @@ impl UiOcrRequest {
     }
 }
 
+// Narrow only when exactly two distinct cards are known. Never infer a
+// missing label from slot order, or accept an ambiguous crop.
+fn missing_card(obs: &Observation, request: UiOcrRequest) -> Option<Region> {
+    let UiOcrRequest::Hub(target) = request else { return None };
+    if obs.hub_focus_needs_retry || obs.focused_hub_slot? >= 3 { return None; }
+    let mut titles: [Option<String>; 3] = Default::default();
+    for (x, title) in hub_tiles::review_tiles(obs) {
+        let i = slot(x)?;
+        if title == target || titles[i].as_ref().is_some_and(|old| old != &title) {
+            return None;
+        }
+        titles[i] = Some(title);
+    }
+    let mut known = titles.iter().flatten();
+    if known.next()? == known.next()? || known.next().is_some() { return None; }
+    let (x0, x1) = HUB_SLOT_RANGES[titles.iter().position(Option::is_none)?];
+    Some(Region { x0, x1, ..request.region() })
+}
+
+fn recover_card(
+    frame: &Frame, obs: &Observation, request: UiOcrRequest, vision: &mut Vision,
+) -> Option<Word> {
+    let region = missing_card(obs, request)?;
+    recover_region(frame, obs, request, region, |crop| {
+        let words = vision.recognize_card(crop)?;
+        // A card usually has a description under the title. Only a second
+        // title is a conflict. Still require the exact requested label below.
+        let titles = words.iter().filter(|w| {
+            hub_tiles::normalize_title(&normalize_text(&w.text)).is_some()
+        }).count();
+        (titles == 1).then_some(words)
+    }).filter(|w| (0.94..=1.0).contains(&w.score))
+}
+
 pub(crate) fn recover_with_vision(
     frame: &Frame,
     obs: &Observation,
@@ -144,6 +178,9 @@ pub(crate) fn recover_with_vision(
         || obs.probes.unlabelled_popup_button || !obs.popup_buttons.is_empty()
     {
         return None;
+    }
+    if let Some(word) = recover_card(frame, obs, request, vision) {
+        return Some(word);
     }
     if let Some((region, target)) = anchors::line(obs, request) {
         let mut conflict = false;
@@ -240,6 +277,26 @@ mod tests {
             h: 0.035,
             score: 0.99,
         }
+    }
+
+    #[test]
+    fn dynamic_card_needs_two_distinct_unambiguous_neighbours() {
+        let mut obs = Observation {
+            words: vec![word("锦标赛", 0.12, 0.68), word("我的联赛", 0.76, 0.38)],
+            focused_hub_slot: Some(1), ..Default::default()
+        };
+        let request = UiOcrRequest::Hub("活动");
+        let r = missing_card(&obs, request).unwrap();
+        assert_eq!((r.x0, r.x1), HUB_SLOT_RANGES[1]);
+        let hit = recover_region(&frame(), &obs, request, r, |crop| {
+            assert!(crop.w < 400);
+            Some(vec![word("活动", 0.4, 0.4)])
+        }).unwrap();
+        assert_eq!(slot(cx(&hit)), Some(1));
+        obs.words.push(word("初出茅庐", 0.12, 0.68));
+        assert!(missing_card(&obs, request).is_none());
+        obs.words.truncate(1);
+        assert!(missing_card(&obs, request).is_none());
     }
 
     #[test]
@@ -521,6 +578,24 @@ mod tests {
                     }
                 }
                 let found = recover_with_vision(&f, &obs, request, &mut vision);
+                if let UiOcrRequest::Hub("活动") = request {
+                    let actual = slot(cx(found.as_ref().unwrap())).unwrap();
+                    // Simulate the other two cards being read, keeping the actual
+                    // target pixels and the label position from the broad read.
+                    let mut partial = obs.clone();
+                    let mut labels = ["锦标赛", "我的联赛"].into_iter();
+                    for (i, (x, _)) in HUB_SLOT_RANGES.iter().enumerate() {
+                        if i != actual {
+                            partial.words.push(word(labels.next().unwrap(), x + 0.05, 0.68));
+                        }
+                    }
+                    let narrow = missing_card(&partial, request).unwrap();
+                    let (crop, _, _) = narrow.crop(&f).unwrap();
+                    assert!(crop.w * 2 < f.w);
+                    let recovered = recover_card(&f, &partial, request, &mut vision).unwrap();
+                    assert_eq!(recovered.text, expected);
+                    assert_eq!(slot(cx(&recovered)), Some(actual));
+                }
                 if matches!(request, UiOcrRequest::LeagueGo) {
                     if tier == OcrModelTier::Tiny {
                         let region = Region { x0: 0.090, y0: 0.219, x1: 0.164, y1: 0.268 };

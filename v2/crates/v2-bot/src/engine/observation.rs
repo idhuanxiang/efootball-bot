@@ -209,7 +209,9 @@ impl BotEngine {
         let early = Self::early_ui_refresh_due(
             self.pending_ui_refresh || (menu_woke && !mostly_black && !self.collection_guard),
             ocr_changed,
-            interval,
+            // A changed frame after two identical menu captures can wake
+            // earlier. Never shorten the polling interval on an unchanged menu.
+            if menu_woke && !self.collection_guard { interval.min(120) } else { interval },
             self.last_ocr_attempt_at,
         );
         let ocr_due = force_ocr
@@ -382,8 +384,12 @@ impl BotEngine {
                     self.add_roi_ocr_cost(start.elapsed());
                 }
             }
-            cacheable_menu = matches!(page, PageKind::MainMenu | PageKind::MatchHub | PageKind::LeaguePage)
+            let points = page == PageKind::PointsPage
+                && obs.probes.league_points_focus.is_some()
+                && crate::scenarios::classify_menu(&obs) == crate::scenarios::MenuScreen::PointsPage;
+            cacheable_menu = (points || matches!(page, PageKind::MainMenu | PageKind::MatchHub | PageKind::LeaguePage))
                 && !obs.words.is_empty()
+                && !obs.probes.unlabelled_popup_button
                 && !obs.probes.dialog_panel_on_black;
             let start = Instant::now();
             let mut attempted = false;

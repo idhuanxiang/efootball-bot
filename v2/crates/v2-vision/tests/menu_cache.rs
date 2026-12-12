@@ -33,6 +33,8 @@ fn incremental_input_requires_pixel_checks_and_full_reads_invalidate_layout(
         let cached = v.ocr_timings().unwrap();
         assert!(cached.detect.is_zero());
         assert!(cached.cached > 0);
+        assert_eq!(format!("{:?}", v.recognize_frame(&image, true)?), baseline);
+        assert!(v.ocr_timings().unwrap().detect.is_zero());
         // Alpha is not fed to the RGB detector. Its tensor remains equal,
         // while the raw crop cache must miss on every line.
         for pixel in pixels.chunks_exact_mut(4) {
@@ -62,6 +64,25 @@ fn incremental_input_requires_pixel_checks_and_full_reads_invalidate_layout(
             baseline
         );
         assert!(!v.ocr_timings().unwrap().detect.is_zero());
+
+        assert_eq!(format!("{:?}", v.recognize_frame(&changed, true)?), baseline);
+        // A padded capture must invalidate the packed snapshot even when the
+        // following packed frame is byte-identical to the earlier one.
+        let stride = w * 4 + 16;
+        let padded = vec![0; (stride * h) as usize];
+        let black = Bgra { data: &padded, w, h, stride };
+        assert!(v.recognize_frame(&black, true)?.is_empty());
+        assert_eq!(format!("{:?}", v.recognize_frame(&changed, true)?), baseline);
+        assert!(!v.ocr_timings().unwrap().detect.is_zero());
+
+        // A frame with zero batches must not inherit any prior text. When
+        // the menu returns, every slot must be rebuilt in reading order.
+        let blank = vec![0; pixels.len()];
+        let empty = Bgra { data: &blank, w, h, stride: w * 4 };
+        assert!(v.recognize_frame(&empty, true)?.is_empty());
+        assert_eq!(v.ocr_timings().unwrap().cached, 0);
+        assert_eq!(format!("{:?}", v.recognize_frame(&changed, true)?), baseline);
+        assert_eq!(v.ocr_timings().unwrap().cached, 0);
     }
     Ok(())
 }

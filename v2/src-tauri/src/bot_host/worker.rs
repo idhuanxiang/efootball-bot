@@ -1996,6 +1996,7 @@ fn worker_loop_windows_tick(
         let mut reload_requested = false;
         let tick_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut sample = None;
+            let ocr_miss;
             let (action_desc, error_desc, outcome, stopped, counters, park_restore, dump, stop_note, manual_ticket) = {
                 let mut guard = lock(engine);
                 let e = guard.as_mut()?;
@@ -2044,6 +2045,7 @@ fn worker_loop_windows_tick(
                     e.matches_started().max(0) as u32,
                     e.last_page_label(),
                 );
+                ocr_miss = e.take_ocr_miss();
                 checkpoint_update = recorder.snapshot(e);
                 reload_requested = e.take_vision_reload_request();
                 let park_restore = e.take_park_restore_request();
@@ -2143,14 +2145,14 @@ fn worker_loop_windows_tick(
             if dump {
                 tick.diagnostics.dump(&tick.ring, state);
             }
-            if had_error {
+            if had_error || ocr_miss.is_some() {
                 let cfg = lock(engine).as_ref().map(|e| e.config().learning.clone());
                 if let Some(lc) = cfg.filter(|cfg| cfg.collect_suspicious) {
                     tick.diagnostics.unpaired(
                         &tick.ring,
                         state,
                         &tick.sampling,
-                        error_desc.as_deref().unwrap_or_default(),
+                        error_desc.as_deref().or(ocr_miss).unwrap_or_default(),
                         lc.throttle_seconds.max(1) as u64,
                         lc.max_frames_per_day.max(1) as u32,
                     );
