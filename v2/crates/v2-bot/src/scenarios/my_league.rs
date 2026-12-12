@@ -1595,6 +1595,17 @@ impl Default for MyLeagueScenario {
 }
 
 impl Scenario for MyLeagueScenario {
+    fn menu_wait_reason(&self, obs: &Observation) -> Option<&'static str> {
+        if self.mode_id != "intl" || self.swap_active || self.pm.is_active()
+            || self.pending_target.is_some() || !self.seq.is_empty() { return None; }
+        match (self.phase, classify_menu(obs)) {
+            (PurchasePhase::Idle, MenuScreen::MainMenu | MenuScreen::MatchHub | MenuScreen::LeaguePage) => Some("联赛入口定位"),
+            (PurchasePhase::GoingItems, MenuScreen::PointsPage) => Some("联赛积分页定位"),
+            (PurchasePhase::Buying, MenuScreen::ItemList) => Some("联赛物品行定位"),
+            _ => None,
+        }
+    }
+
     fn prepare_hub_return(&mut self) -> bool {
         if self.phase != PurchasePhase::Idle || self.swap_active || self.pm.is_active()
             || self.mode_id == "intlswaptest" || self.difficulty_launch_waits.is_some() {

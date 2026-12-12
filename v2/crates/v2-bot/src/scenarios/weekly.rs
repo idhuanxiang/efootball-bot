@@ -2445,6 +2445,17 @@ impl Default for WeeklyScenario {
 }
 
 impl Scenario for WeeklyScenario {
+    fn menu_wait_reason(&self, obs: &Observation) -> Option<&'static str> {
+        if !self.seq.is_empty() || self.hub_submitted.is_some() { return None; }
+        match (self.phase, classify_weekly(obs)) {
+            (WkPhase::Flow, WkScreen::EventsList) => Some("周活动列表定位"),
+            (WkPhase::Flow, WkScreen::None) if matches!(classify_menu(obs), MenuScreen::MainMenu | MenuScreen::MatchHub) => Some("周活动入口定位"),
+            (WkPhase::AtHome | WkPhase::LaunchReady, WkScreen::EventHome) => Some("周活动主页定位"),
+            (WkPhase::Settings, WkScreen::EventSettings) => Some("周活动设置定位"),
+            _ => None,
+        }
+    }
+
     fn prepare_hub_return(&mut self) -> bool {
         if self.phase != WkPhase::Flow || self.hub_submitted.is_some() {
             return false;

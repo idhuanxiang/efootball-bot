@@ -195,6 +195,7 @@ mod execution;
 mod observation;
 mod progress;
 mod wait_watch;
+mod loop_watch;
 mod recovery;
 mod input_review;
 mod field_review;
@@ -678,6 +679,7 @@ pub struct BotEngine {
     last_maxed_at: Option<Instant>,
     progress: progress::Progress,
     wait_watch: wait_watch::WaitWatch,
+    loop_watch: loop_watch::LoopWatch,
     field_review: field_review::FieldReview,
     /// 输入活性探针是否已触发停机（G10①）。
     input_not_responding: bool,
@@ -824,6 +826,7 @@ impl BotEngine {
             last_maxed_at: None,
             progress: progress::Progress::default(),
             wait_watch: Default::default(),
+            loop_watch: Default::default(),
             field_review: field_review::FieldReview::default(),
             input_not_responding: false,
             stop_note: None,
@@ -1008,6 +1011,7 @@ impl BotEngine {
         self.field_review = field_review::FieldReview::default();
         self.progress = progress::Progress::default();
         self.wait_watch = Default::default();
+        self.loop_watch = Default::default();
     }
 
     pub fn on_main_hotkey(&mut self) -> MainPressOutcome {
@@ -1092,6 +1096,7 @@ impl BotEngine {
         self.title_grace.reset();
         self.progress = progress::Progress::default();
         self.wait_watch = Default::default();
+        self.loop_watch = Default::default();
         self.steady_in_match_streak = 0;
         self.diag_logs.clear();
         self.page_history.clear();

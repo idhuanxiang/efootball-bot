@@ -129,6 +129,105 @@ mod tests {
     }
 
     #[test]
+    fn moving_to_named_card_uses_fresh_evidence_before_the_deadline() {
+        use crate::BotAction::*;
+        use super::super::input_review::{FocusReview, Outcome};
+        let page = PageKind::MatchHub;
+        let mut o = hub();
+        let now = Instant::now();
+        let action = DpadRight.with_wait(1200);
+        let target = FocusReview::destination(page, &o, &action).unwrap();
+        assert!(FocusReview::destination(page, &o, &Confirm.with_wait(1200)).is_none());
+        assert!(FocusReview::destination(PageKind::ItemList, &o, &action).is_none());
+        let mut pending = FocusReview::begin(page, &o, &action, now);
+        pending.as_mut().unwrap().defer(target, now + Duration::from_millis(1200));
+        let mut timeout = pending.clone();
+        assert_eq!(FocusReview::check(&mut pending, page, &o, now), Outcome::Wait);
+        o.focused_hub_slot = Some(2);
+        assert!(FocusReview::destination(page, &o, &action).is_none());
+        o.evidence_stale = true;
+        assert_eq!(FocusReview::check(&mut pending, page, &o, now), Outcome::Wait);
+        o.evidence_stale = false;
+        let mut ambiguous = o.clone();
+        let mut conflicting = o.words[3].clone();
+        conflicting.text = "锦标赛".into();
+        ambiguous.words.push(conflicting);
+        assert_eq!(FocusReview::check(&mut pending, page, &ambiguous, now), Outcome::Wait);
+        let mut wrong = o.clone();
+        wrong.words[3].text = "活动".into();
+        assert_eq!(FocusReview::check(&mut pending, page, &wrong, now), Outcome::Wait);
+        assert_eq!(FocusReview::check(&mut pending, page, &o, now+Duration::from_millis(180)), Outcome::Proceed);
+        assert!(pending.is_none());
+        assert_eq!(FocusReview::check(&mut timeout, PageKind::Unknown, &o, now+Duration::from_millis(1200)), Outcome::Proceed);
+    }
+
+    #[test]
+    fn hub_settle_publishes_one_tap_and_waits_for_proof_without_repeating_input() {
+        use super::super::{Capturer, Frame, FrameEvidence, PadSink, PadState, input_review::{FocusReview, Outcome}};
+        use crate::BotAction;
+        struct Source;
+        impl Capturer for Source {
+            fn next_frame(&mut self, _: u32) -> std::io::Result<Option<Frame>> { Ok(None) }
+            fn backend_name(&self) -> &'static str { "mock" }
+            fn recycle(&mut self, _: Vec<u8>) {}
+        }
+        #[derive(Default)]
+        struct Pad(Vec<PadState>);
+        impl PadSink for Pad {
+            fn publish(&mut self, state: &PadState) { self.0.push(*state); }
+            fn heartbeat(&mut self, _: u64) {}
+            fn panic_release(&mut self) {}
+        }
+        let mut cfg = AppConfig::default();
+        cfg.dry_run = false;
+        cfg.timing.tap_gap_ms = 10;
+        cfg.timing.dpad_hold_ms = 10;
+        let mut e = BotEngine::new(cfg);
+        let mut pad = Pad::default();
+        let mut o = hub();
+        let page = PageKind::MatchHub;
+        e.last_page = page;
+        let evidence = FrameEvidence::from_observation(&o, true, true, true);
+        let action = BotAction::DpadRight.with_wait(1200);
+        let start = Instant::now();
+        e.execute_on_observation(action, &o, evidence, 0, &mut Source, &mut pad);
+        let now = Instant::now();
+        println!("mock hub tap before review: {:?}, original settle 1200 ms", now-start);
+        assert_eq!(pad.0, vec![BotEngine::action_to_pad_state(BotAction::DpadRight), PadState::neutral()]);
+        let pending = &mut e.page_transition.focus_review;
+        for ms in [0, 120, 240] {
+            assert_eq!(FocusReview::check(pending,page,&o,now+Duration::from_millis(ms)),Outcome::Wait);
+        }
+        o.focused_hub_slot=Some(2);
+        assert_eq!(FocusReview::check(pending,page,&o,now+Duration::from_millis(360)), Outcome::Proceed);
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn horizontal_loop_needs_real_moves_and_is_cleared_on_pause() {
+        use crate::BotAction::*;
+        let mut e = BotEngine::new(AppConfig::default());
+        e.cfg.dry_run = false;
+        let mut o = hub();
+        let page = PageKind::MatchHub;
+        let now = Instant::now();
+        for _ in 0..8 { assert_eq!(e.review_loop(page,&o,true,now), None); }
+        for _ in 0..3 {
+            e.loop_watch.pressed(page,&o,&DpadRight,now);
+            o.focused_hub_slot=Some(2);
+            e.loop_watch.pressed(page,&o,&DpadLeft,now);
+            o.focused_hub_slot=Some(1);
+        }
+        assert!(e.loop_watch.needs_review());
+        assert_eq!(e.review_loop(page,&o,true,now),Some(Wait(120)));
+        assert!(e.wait_watch.force_read);
+        e.set_paused(true);
+        e.set_paused(false);
+        assert!(!e.loop_watch.needs_review());
+        assert!(!e.wait_watch.force_read);
+    }
+
+    #[test]
     fn only_known_idle_match_flows_can_return_and_progress_has_a_single_budget() {
         let mut e = BotEngine::new(AppConfig::default());
         for s in all_scenarios() {

@@ -50,6 +50,10 @@ pub trait Scenario: Send {
     /// Opt in only while waiting for navigation, never for scheduled delays.
     fn navigation_wait_reason(&self) -> Option<&'static str> { None }
 
+    /// Non-transactional navigation only. Unknown shared pages require a
+    /// positive scenario-specific menu classification.
+    fn menu_wait_reason(&self, _obs: &Observation) -> Option<&'static str> { None }
+
     /// Clear optional work without emitting an input. Unsafe screens must decline.
     fn skip_optional_navigation(&mut self, _obs: &Observation) -> bool { false }
 

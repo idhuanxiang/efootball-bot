@@ -1980,3 +1980,62 @@ fn league_wait_reopens_once_then_skips_only_with_verified_home() {
         assert_eq!(engine.scenarios[0].navigation_wait_reason().is_some(), blocked);
     }
 }
+
+#[test]
+fn navigation_faults_monitor_only_recognized_non_transactional_menus() {
+    use crate::scenarios::all_scenarios;
+    let mut engine = test_engine();
+    engine.cfg.dry_run = false;
+    for scenario in all_scenarios() { engine.register(scenario); }
+    let start = Instant::now();
+    for (id, words) in [
+        ("intl", vec!["前往比赛", "比赛记录", "赛程表", "赛季纪录"]),
+        ("intlweekly", vec!["对阵AI", "对阵玩家", "活动列表"]),
+        ("intlladder", vec!["前往比赛", "组别分布"]),
+        ("intlstudbuy", vec!["游戏主菜单", "合约", "我的球队"]),
+        ("intlstudtrain", vec!["游戏主菜单", "合约", "我的球队"]),
+    ] {
+        assert!(engine.set_active(id));
+        let i = engine.active.unwrap();
+        let mut o = words_obs(&words);
+        o.probes.has_pixels = true;
+        assert!(engine.scenarios[i].menu_wait_reason(&o).is_some(), "{id}");
+        for n in 0..=20 {
+            engine.review_short_wait(i, PageKind::Unknown, &o, &BotAction::Wait(900), start+Duration::from_secs(n));
+        }
+        assert!(engine.take_capture_reopen_request(), "{id}");
+        assert!(!engine.take_capture_reopen_request());
+        engine.set_paused(true);
+        engine.set_paused(false);
+        for n in 21..=72 {
+            engine.review_short_wait(i, PageKind::PaymentConfirmDialog, &o, &BotAction::Wait(300), start+Duration::from_secs(n));
+        }
+        assert!(!engine.stopped && !engine.take_capture_reopen_request());
+    }
+}
+
+#[test]
+fn navigation_faults_only_escalate_on_verified_repeated_round_trips() {
+    use BotAction::*;
+    use PageKind::*;
+    let mut e = test_engine();
+    e.cfg.dry_run = false;
+    let mut o = words_obs(&["赛程表", "兑换积分", "赛季纪录"]);
+    o.probes.has_pixels = true;
+    let now = Instant::now();
+    for round in 0..2 {
+        for n in 0..3 {
+            let t=now+Duration::from_secs(round*12+n*2);
+            e.loop_watch.pressed(LeaguePage,&o,&Confirm,t);
+            e.loop_watch.pressed(PointsPage,&o,&Back,t+Duration::from_secs(1));
+            assert!(e.review_loop(LeaguePage,&o,false,t+Duration::from_secs(2)).is_none());
+        }
+        let t=now+Duration::from_secs(round*12+6);
+        o.probes.dialog_panel_on_black=true;
+        assert!(e.review_loop(LeaguePage,&o,true,t).is_none());
+        o.probes.dialog_panel_on_black=false;
+        assert_eq!(e.review_loop(LeaguePage,&o,true,t), Some(if round==0 { Wait(120) } else { Nothing }));
+        assert_eq!(e.is_stopped(),round==1);
+    }
+    assert!(e.take_failure_dump_request());
+}

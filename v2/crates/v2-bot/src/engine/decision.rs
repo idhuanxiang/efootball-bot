@@ -473,6 +473,11 @@ impl BotEngine {
             self.hub_focus_waited = false;
         }
 
+        // Give reconnect and foreground notices priority over loop recovery.
+        if let Some(action) = self.review_loop(page, obs, fresh_ocr, now) {
+            return action;
+        }
+
         // ① 当前场景优先（C# `BotEngine.cs` + `MatchBrain.Decide.cs`：场景未接管且为
         // `HasConfirm`（排除难度选择页/画面设置弹窗/专属拦截）时再交给 `PopupBrain`）。
         if let Some(i) = self.active {

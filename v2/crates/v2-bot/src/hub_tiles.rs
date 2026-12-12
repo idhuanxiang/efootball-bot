@@ -109,19 +109,25 @@ fn normalize_title(norm: &str) -> Option<String> {
 /// 常规收集：y 0.40~0.90。
 #[must_use]
 pub fn collect_tiles(obs: &Observation) -> Vec<(f32, String)> {
-    collect_tiles_in(obs, 0.40, normalize_title)
+    collect_tiles_in(obs, 0.40, normalize_title, true)
 }
 
 /// 焦点检测专用标题收集：y 下限放宽到 0.30（聚焦卡滚入后标题大字在卡面中部 y≈0.37）。
 #[must_use]
 pub fn collect_tiles_for_focus(obs: &Observation) -> Vec<(f32, String)> {
-    collect_tiles_in(obs, 0.30, normalize_title)
+    collect_tiles_in(obs, 0.30, normalize_title, true)
+}
+
+/// 输入复核需要保留同一位置的冲突读数，避免凭第一个标题提前放行。
+pub(crate) fn review_tiles(obs: &Observation) -> Vec<(f32, String)> {
+    collect_tiles_in(obs, 0.30, normalize_title, false)
 }
 
 fn collect_tiles_in(
     obs: &Observation,
     y_min: f32,
     normalize: fn(&str) -> Option<String>,
+    deduplicate: bool,
 ) -> Vec<(f32, String)> {
     let mut tiles: Vec<(f32, String)> = Vec::new();
     for w in &obs.words {
@@ -133,7 +139,7 @@ fn collect_tiles_in(
         let Some(title) = normalize(&norm) else {
             continue;
         };
-        if tiles.iter().any(|(x, _)| (x - word_cx(w)).abs() < 0.02) {
+        if deduplicate && tiles.iter().any(|(x, _)| (x - word_cx(w)).abs() < 0.02) {
             continue;
         }
         tiles.push((word_cx(w), title));
@@ -210,7 +216,7 @@ fn normalize_c_title(norm: &str) -> Option<String> {
 /// C# HubTileLocator.FindTileOffset：至少识别到两个标题才取从左到右的序号。
 /// 用在无可靠高亮时的周活动归左兜底，不等同于可见物理格。
 pub(crate) fn find_tile_offset(obs: &Observation, target: &str) -> Option<usize> {
-    let mut tiles = collect_tiles_in(obs, 0.40, normalize_c_title);
+    let mut tiles = collect_tiles_in(obs, 0.40, normalize_c_title, true);
     if tiles.len() < 2 {
         return None;
     }
@@ -266,7 +272,7 @@ pub(crate) fn plan_c_one_shot_move(
 ) -> Option<HubTileMovePlan> {
     let focused = focused_slot?;
     let &(left, right) = HUB_SLOT_RANGES.get(focused)?;
-    let titles = collect_tiles_in(obs, 0.30, normalize_c_title);
+    let titles = collect_tiles_in(obs, 0.30, normalize_c_title, true);
     let focused_title = titles.iter()
         .find(|(x, _)| *x >= left && *x < right)
         .map(|(_, title)| title.as_str())

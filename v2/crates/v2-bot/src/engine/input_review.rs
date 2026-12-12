@@ -11,12 +11,23 @@ pub(super) enum Outcome {
     Unexpected,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct FocusReview {
     before: usize,
     wanted: usize,
     released: Instant,
     waited: bool,
+    settle: Option<(Instant, String)>,
+}
+
+pub(super) fn unique_title(obs: &Observation, slot: usize) -> Option<String> {
+    let &(left, right) = crate::hub_tiles::HUB_SLOT_RANGES.get(slot)?;
+    let mut titles = crate::hub_tiles::review_tiles(obs)
+        .into_iter()
+        .filter(|(x, _)| (left..right).contains(x))
+        .map(|(_, t)| t);
+    let first = titles.next()?;
+    titles.all(|other| other == first).then_some(first)
 }
 
 impl FocusReview {
@@ -41,7 +52,29 @@ impl FocusReview {
             wanted,
             released,
             waited: false,
+            settle: None,
         })
+    }
+
+    /// Replace only the extra post-tap sleep. Keep the configured hold and gap.
+    pub(super) fn destination(
+        page: PageKind,
+        obs: &Observation,
+        action: &BotAction,
+    ) -> Option<String> {
+        if !(250..=1800).contains(&action.wait_ms())
+            || !obs.words.iter().any(|w| !w.text.is_empty())
+        {
+            return None;
+        }
+        let review = Self::begin(page, obs, action, Instant::now())?;
+        let from = unique_title(obs, review.before)?;
+        let target = unique_title(obs, review.wanted)?;
+        (from != target).then_some(target)
+    }
+
+    pub(super) fn defer(&mut self, title: String, until: Instant) {
+        self.settle = Some((until, title));
     }
 
     pub(super) fn check(
@@ -53,6 +86,20 @@ impl FocusReview {
         let Some(mut review) = pending.take() else {
             return Outcome::Proceed;
         };
+        if let Some((until, title)) = &review.settle {
+            if now < *until {
+                if page == PageKind::MatchHub
+                    && usable(obs)
+                    && !obs.hub_focus_needs_retry
+                    && obs.focused_hub_slot == Some(review.wanted)
+                    && unique_title(obs, review.wanted).as_ref() == Some(title)
+                {
+                    return Outcome::Proceed;
+                }
+                *pending = Some(review);
+                return Outcome::Wait;
+            }
+        }
         if now.saturating_duration_since(review.released) > Duration::from_secs(4)
             || !usable(obs)
             || page != PageKind::MatchHub

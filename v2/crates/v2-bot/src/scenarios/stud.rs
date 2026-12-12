@@ -1488,6 +1488,17 @@ impl Default for StudScenario {
 }
 
 impl Scenario for StudScenario {
+    fn menu_wait_reason(&self, obs: &Observation) -> Option<&'static str> {
+        if !self.seq.is_empty() { return None; }
+        match (self.phase, classify_stud(obs)) {
+            (Phase::BuyGoContract | Phase::BuyGoNormal, StudScreen::MainMenu | StudScreen::ContractHome) => Some("合约入口定位"),
+            (Phase::BuySortOpen | Phase::BuyPick, StudScreen::ContractPlayerList) => Some("合约列表定位"),
+            (Phase::TrainGoMyTeam | Phase::TrainGoPlayers, StudScreen::MainMenu | StudScreen::MyTeamHome) => Some("培训入口定位"),
+            (Phase::TrainOpenAction | Phase::TrainOpenFilter | Phase::TrainPickPlayer, StudScreen::SquadList) => Some("培训球员列表定位"),
+            _ => None,
+        }
+    }
+
     fn id(&self) -> &'static str {
         if self.training {
             "intlstudtrain"

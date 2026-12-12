@@ -8,6 +8,8 @@ pub(super) struct WaitWatch {
     last: Option<Instant>,
     page: Option<PageKind>,
     stage: usize,
+    reason: Option<&'static str>,
+    focus: Option<usize>,
     pub(super) force_read: bool,
 }
 
@@ -21,7 +23,7 @@ enum Review {
 
 impl WaitWatch {
     fn sample(&mut self, page: PageKind, action: &BotAction, now: Instant) -> Option<Review> {
-        if !matches!(action, BotAction::Wait(1..=500)) {
+        if !matches!(action, BotAction::Wait(1..=1000)) {
             *self = Self::default();
             return None;
         }
@@ -58,7 +60,6 @@ impl BotEngine {
         action: &BotAction,
         now: Instant,
     ) {
-        let reason = self.scenarios[i].navigation_wait_reason();
         if self.cfg.dry_run
             || self.collection_guard
             || self.paused
@@ -66,13 +67,57 @@ impl BotEngine {
             || obs.mostly_black
             || obs.evidence_stale
             || !obs.probes.has_pixels
-            || page != PageKind::LeaguePage
-            || reason.is_none()
+            || obs.probes.pitch_like
+            || !matches!(action, BotAction::Wait(1..=1000))
+            || !matches!(
+                page,
+                PageKind::MainMenu
+                    | PageKind::MatchHub
+                    | PageKind::LeaguePage
+                    | PageKind::PointsPage
+                    | PageKind::ItemList
+                    | PageKind::Unknown
+            )
         {
             self.wait_watch = WaitWatch::default();
             return;
         }
-        let Some(review) = self.wait_watch.sample(page, action, now) else {
+        let optional = (page == PageKind::LeaguePage)
+            .then(|| self.scenarios[i].navigation_wait_reason())
+            .flatten();
+        if optional.is_none()
+            && (obs.probes.dialog_panel_on_black
+                || obs.probes.unlabelled_popup_button
+                || !obs.popup_buttons.is_empty()
+                || obs.contains_any(&["付款确认", "执行训练课", "选择要使用的物品", "取消"]))
+        {
+            self.wait_watch = WaitWatch::default();
+            return;
+        }
+        let reason = optional.or_else(|| self.scenarios[i].menu_wait_reason(obs));
+        let Some(reason) = reason else {
+            self.wait_watch = WaitWatch::default();
+            return;
+        };
+        let focus = match page {
+            PageKind::MatchHub => obs.focused_hub_slot,
+            PageKind::ItemList => obs.probes.league_item_focus.map(|f| f.row as usize),
+            PageKind::LeaguePage => obs.probes.league_purchase_focus.map(|f| f as usize),
+            _ => None,
+        };
+        if self.wait_watch.reason != Some(reason)
+            || self
+                .wait_watch
+                .focus
+                .zip(focus)
+                .is_some_and(|(a, b)| a != b)
+        {
+            self.wait_watch = WaitWatch::default();
+        }
+        let stage = self.wait_watch.sample(page, action, now);
+        self.wait_watch.reason = Some(reason);
+        self.wait_watch.focus = focus.or(self.wait_watch.focus);
+        let Some(review) = stage else {
             return;
         };
         let elapsed = now
@@ -80,7 +125,7 @@ impl BotEngine {
             .as_secs();
         let detail = format!(
             "{}，连续等待 {elapsed} 秒，页面 {}",
-            reason.unwrap_or_default(),
+            reason,
             page.describe()
         );
         let note = match review {
@@ -94,11 +139,11 @@ impl BotEngine {
             }
             Review::Skip => {
                 self.wait_watch.force_read = true;
-                if self.scenarios[i].skip_optional_navigation(obs) {
+                if optional.is_some() && self.scenarios[i].skip_optional_navigation(obs) {
                     self.wait_watch = WaitWatch::default();
                     "本场跳过可选任务，下一帧重新判断"
                 } else {
-                    "当前页面无法安全跳过，继续等待"
+                    "保留任务并重新核对画面"
                 }
             }
             Review::Stop => {

@@ -567,6 +567,16 @@ impl Default for AiLadderScenario {
 }
 
 impl Scenario for AiLadderScenario {
+    fn menu_wait_reason(&self, obs: &Observation) -> Option<&'static str> {
+        if !self.seq.is_empty() { return None; }
+        match classify_ai_ladder(obs) {
+            AlScreen::CategorySelect => Some("天梯类别定位"),
+            AlScreen::DivisionHome => Some("天梯组别主页定位"),
+            AlScreen::None if self.phase == AlPhase::Flow && matches!(classify_menu(obs), MenuScreen::MainMenu | MenuScreen::MatchHub) => Some("天梯入口定位"),
+            _ => None,
+        }
+    }
+
     fn prepare_hub_return(&mut self) -> bool {
         if self.phase != AlPhase::Flow {
             return false;

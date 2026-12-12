@@ -238,6 +238,11 @@ impl BotEngine {
             .and_then(|i| self.scenarios[i].pending_ui_transition());
         let policy = std::mem::take(&mut self.confirm_pacing);
         let is_deferred = policy.deferred(&action) && !self.cfg.dry_run;
+        let destination = if !self.cfg.dry_run && !self.collection_guard && !self.match_active
+            && evidence.ocr == EvidenceOrigin::CurrentFrame && expected.is_some()
+        {
+            input_review::FocusReview::destination(self.last_page, obs, &action)
+        } else { None };
         let mut timing_release = None;
         let action = if is_deferred {
             if let Some((released_at, gap)) = self.press_and_release(&BotAction::Confirm, &mut measured) {
@@ -252,9 +257,14 @@ impl BotEngine {
             }
             BotAction::Confirm
         } else {
-            self.execute(action.clone(), &mut measured);
+            let tap = if destination.is_some() { action.inner().clone() } else { action.clone() };
+            self.execute(tap, &mut measured);
             action
         };
+        if let Some(pressed) = measured.pressed_at {
+            self.loop_watch.pressed(self.last_page, obs, &action, pressed);
+            self.wait_watch.force_read |= self.loop_watch.needs_review();
+        }
         if let Some(released_at) = measured.released_at.filter(|_| scenario_transition.is_some()) {
             source.discard_frames_before(released_at);
         }
@@ -266,6 +276,9 @@ impl BotEngine {
             self.page_transition.focus_review = measured.released_at.and_then(|released| {
                 input_review::FocusReview::begin(self.last_page, obs, &action, released)
             });
+            if let (Some(review), Some(title)) = (&mut self.page_transition.focus_review, destination) {
+                review.defer(title, Instant::now() + Duration::from_millis(action.wait_ms()));
+            }
             let event = NavigationEvent {
                 frame: self.observation_sequence,
                 captured_at_ms,
