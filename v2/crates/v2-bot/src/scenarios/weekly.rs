@@ -2009,27 +2009,22 @@ impl WeeklyScenario {
         }
         // 开赛前的焦点归位档位：0=直接 A；1=上×1；2=左×2+上×2；3=左×4+上×6。
         // 建议面板实证后第一档改用上×2。
-        match self.launch_nudge {
-            0 => {
-                self.seq.push(BotAction::Confirm);
-            }
-            1 => {
-                let ups = if self.focus_miss_at_advice { 2 } else { 1 };
-                self.seq.push_n(BotAction::DpadUp, ups);
-                self.seq.push(BotAction::Confirm);
-            }
-            2 => {
-                self.seq.push_n(BotAction::DpadLeft, 2);
-                self.seq.push_n(BotAction::DpadUp, 2);
-                self.seq.push(BotAction::Confirm);
-            }
-            _ => {
-                self.seq.push_n(BotAction::DpadLeft, 4);
-                self.seq.push_n(BotAction::DpadUp, 6);
-                self.seq.push(BotAction::Confirm);
-            }
+        if !Seq::current_menu(obs) {
+            return Some(BotAction::Wait(350));
         }
-        self.seq.next()
+        if self.launch_nudge == 0 && Self::launch_target(obs) {
+            return Some(BotAction::Confirm);
+        }
+        let (left, up) = match self.launch_nudge {
+            1 => (0, if self.focus_miss_at_advice { 2 } else { 1 }),
+            2 => (2, 2),
+            _ => (4, 6),
+        };
+        Some(self.seq.align_launch(left, up))
+    }
+
+    fn launch_target(obs: &Observation) -> bool {
+        obs.contains_joined("前往比赛") && (!obs.probes.has_pixels || obs.probes.league_go_match_focused)
     }
 
     fn clear_challenge_scan(&mut self) {
@@ -2538,7 +2533,7 @@ impl Scenario for WeeklyScenario {
     }
 
     fn wants_fresh_ocr(&self) -> bool {
-        self.seq.wants_main_menu_ocr()
+        self.seq.wants_launch_ocr() || self.seq.wants_main_menu_ocr()
             || matches!(self.challenge_probe, ChallengeProbe::Awaiting { .. })
             || self.challenge_right_scan_waits.is_some()
             || self.difficulty_submit_polls.is_some()
@@ -2885,6 +2880,9 @@ impl Scenario for WeeklyScenario {
                     self.reset_hub_position();
                 }
             }
+            if self.seq.reached_launch(obs) {
+                return BotAction::Wait(100);
+            }
             if let Some(a) = self.seq.next() {
                 if a.is_confirm() {
                     if std::mem::take(&mut self.slot_press_queued) {
@@ -2898,6 +2896,13 @@ impl Scenario for WeeklyScenario {
         }
         if ml != MenuScreen::MatchHub {
             self.reset_hub_position();
+        }
+        if let Some(action) = self.seq.finish_launch(obs, || {
+            self.seq_screen == Some((wk, ml)) && self.phase == WkPhase::LaunchReady
+                && matches!(wk, WkScreen::EventHome | WkScreen::TeamEffortHome)
+                && !obs.probes.weekly_plan_badge && Self::launch_target(obs)
+        }) {
+            return action;
         }
         self.seq_screen = Some((wk, ml));
         // P1-2：同名界面但内容变了（结算多页链/活动卡片翻页）也要重置——
@@ -3036,6 +3041,22 @@ impl Scenario for WeeklyScenario {
 mod tests {
     use super::*;
     use crate::Word;
+
+    #[test]
+    fn launch_rechecks_focus_before_confirming_on_the_same_event_home() {
+        let mut scenario = WeeklyScenario::new();
+        let mut home = obs(vec![w("前往比赛", 0.10, 0.23), w("总活动积分", 0.6, 0.54)]);
+        home.probes.has_pixels = true;
+        let cfg = AppConfig::default();
+        scenario.set_phase(WkPhase::LaunchReady);
+        scenario.launch_nudge = 1;
+        assert_eq!(scenario.step(&home, &cfg), BotAction::DpadUp);
+        assert!(scenario.wants_fresh_ocr());
+        assert_eq!(scenario.step(&home, &cfg), BotAction::Wait(350));
+        assert_eq!(scenario.step(&home, &cfg), BotAction::DpadUp);
+        home.probes.league_go_match_focused = true;
+        assert_eq!(scenario.step(&home, &cfg), BotAction::Confirm);
+    }
 
     #[test]
     fn foreign_skill_dialog_never_enters_the_team_confirmation_route() {

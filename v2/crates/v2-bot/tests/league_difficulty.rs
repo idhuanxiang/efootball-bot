@@ -1,3 +1,5 @@
+mod common;
+
 use std::path::Path;
 use v2_bot::probes::{compute_screen_probes, LeagueDifficultyFocus};
 use v2_bot::scenarios::my_league::MyLeagueScenario;
@@ -11,6 +13,7 @@ fn league_difficulty_real_frames_separate_cursor_from_check() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let fixtures = root.join("tests/EfootballBot.Tests/TestData");
     for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        crate::common::ensure_ort_dylib();
         let mut vision = Vision::from_models_dir(
             &root.join("src/EfootballBot/models"), Ep::Cpu,
             VisionOptions { tier, ..Default::default() },

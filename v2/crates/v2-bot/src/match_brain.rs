@@ -1057,7 +1057,7 @@ impl MatchBrain {
             // C# Decide 没有 DifficultyPage 专支，落 default（Unknown 逻辑）；
             // 难度页本身由场景层先行拦截，这里只保留兜底。
             PageKind::Unknown | PageKind::DifficultyPage | PageKind::Watermark => {
-                self.decide_unknown(obs, &text, probes, page, streak)
+                self.decide_unknown(obs, probes, page, streak)
             }
             // 0 词界面一律 Wait（不盲按 B）：黑屏 / 捕获退化时按键只会雪上加霜。
             PageKind::Black => BotAction::Wait(4000),
@@ -1383,7 +1383,7 @@ impl MatchBrain {
     /// 先连看 3 拍（`UNKNOWN_PROBE_A_STREAK`）再动手。
     fn decide_unknown(
         &mut self,
-        obs: &Observation, text: &DecisionText<'_>,
+        obs: &Observation,
         probes: &ScreenProbes,
         page: PageKind,
         streak: u32,

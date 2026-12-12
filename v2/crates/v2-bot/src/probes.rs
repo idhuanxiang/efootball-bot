@@ -847,12 +847,18 @@ pub(crate) fn league_season_end_button(words: &[Word]) -> Option<(f32, f32)> {
     league_home_button(words, "下个赛季")
 }
 
-fn league_home_button(words: &[Word], label: &str) -> Option<(f32, f32)> {
+pub(crate) fn league_home_button(words: &[Word], label: &str) -> Option<(f32, f32)> {
     crate::perception::find_local_label(words, label, |w| {
         let x = w.x + w.w * 0.5;
         let y = w.y + w.h * 0.5;
         (0.06..0.26).contains(&x) && (0.18..0.32).contains(&y)
     }).map(|hit| (hit.right, hit.center_y))
+}
+
+pub(crate) fn go_focused(frame: &Frame, words: &[Word]) -> bool {
+    BgraView::from_frame(frame).is_some_and(|v| {
+        league_home_button_focused(&v, league_home_button(words, "前往比赛"))
+    })
 }
 
 fn league_home_button_focused(v: &BgraView<'_>, label: Option<(f32, f32)>) -> bool {

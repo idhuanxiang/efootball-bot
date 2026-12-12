@@ -3,10 +3,11 @@
 //!
 //! 与 `tests/scenarios.rs`（单测）不同：这里不断言单个分支，而是把
 //! 一整轮对局的观测帧按真实顺序喂给场景，断言状态机在帧与帧之间
-//! 正确推进（进比赛、计场次、回菜单、交接发生）。全部用合成文本
-//! 观测，不需要真实帧/手柄/捕获；ORT 动态库本文件不需要。
+//! 正确推进（进比赛、计场次、回菜单、交接发生）。合成观测测试不连接手柄，截图回放使用 ORT。
 //!
 //! 运行：`cargo test --release -p v2-bot --test scenario_integration`
+
+mod common;
 
 use v2_bot::engine::BotEngine;
 use v2_bot::scenarios::{
@@ -199,6 +200,38 @@ fn ml_league_home() -> Observation {
     ])
 }
 
+fn ml_home_focused() -> Observation {
+    let mut frame = obs(vec![
+        w("前往比赛", 0.10, 0.23), w("赛程表", 0.08, 0.37),
+        w("赛季纪录", 0.39, 0.56), w("比赛记录", 0.79, 0.19),
+    ]);
+    frame.probes.has_pixels = true;
+    frame.probes.league_go_match_focused = true;
+    frame
+}
+
+#[test]
+fn league_reposition_requires_current_pixels_and_layout() {
+    let c = cfg();
+    for invalid in ["stale", "black", "pixels", "layout"] {
+        let mut s = MyLeagueScenario::new();
+        assert_eq!(pump(&mut s, &ml_league_home(), &c, 10), BotAction::DpadUp);
+        assert!(s.wants_fresh_ocr());
+        let mut frame = ml_home_focused();
+        match invalid {
+            "stale" => frame.evidence_stale = true,
+            "black" => frame.mostly_black = true,
+            "pixels" => frame.probes.has_pixels = false,
+            _ => {
+                frame = ml_league_home();
+                frame.probes.has_pixels = true;
+                frame.probes.league_go_match_focused = true;
+            }
+        }
+        assert!(!s.step(&frame, &c).is_confirm(), "{invalid}");
+    }
+}
+
 fn ml_difficulty() -> Observation {
     obs(vec![
         w("选择赛事等级", 0.50, 0.10),
@@ -269,7 +302,9 @@ fn my_league_full_match_two_rounds_then_stop_after_matches() {
     assert_eq!(s.step(&ml_main_menu(), &c), BotAction::DpadDown);
     assert_eq!(pump(&mut s, &ml_main_menu(), &c, 10), BotAction::Confirm.with_wait(3000));
     assert_eq!(s.step(&ml_league_home(), &c), BotAction::DpadLeft);
-    assert_eq!(pump(&mut s, &ml_league_home(), &c, 10), BotAction::Confirm);
+    assert_eq!(pump(&mut s, &ml_league_home(), &c, 9), BotAction::DpadUp);
+    assert!(s.wants_fresh_ocr());
+    assert_eq!(s.step(&ml_home_focused(), &c), BotAction::Confirm);
     assert_eq!(s.step(&ml_difficulty(), &c), BotAction::Wait(500));
     assert_eq!(s.step(&ml_difficulty_verified(), &c), BotAction::Confirm.with_wait(1200));
     assert_eq!(s.step(&ml_match_start(), &c), BotAction::Confirm);
@@ -279,7 +314,9 @@ fn my_league_full_match_two_rounds_then_stop_after_matches() {
     assert!(!s.should_stop());
     // 第 2 场必须使用本场蓝勾与已高亮的确认键。
     assert_eq!(s.step(&ml_league_home(), &c), BotAction::DpadLeft);
-    assert_eq!(pump(&mut s, &ml_league_home(), &c, 10), BotAction::Confirm);
+    assert_eq!(pump(&mut s, &ml_league_home(), &c, 9), BotAction::DpadUp);
+    assert!(s.wants_fresh_ocr());
+    assert_eq!(s.step(&ml_home_focused(), &c), BotAction::Confirm);
     assert_eq!(s.step(&ml_difficulty_verified(), &c), BotAction::Confirm.with_wait(1200));
     assert_eq!(s.step(&ml_match_start(), &c), BotAction::Confirm);
     assert_eq!(s.step(&ml_inmatch(), &c), BotAction::Nothing);
@@ -318,7 +355,9 @@ fn my_league_post_match_map_intercepts_after_full_time() {
     assert_eq!(s.step(&ml_main_menu(), &c), BotAction::DpadDown);
     assert_eq!(pump(&mut s, &ml_main_menu(), &c, 10), BotAction::Confirm.with_wait(3000));
     assert_eq!(s.step(&ml_league_home(), &c), BotAction::DpadLeft);
-    assert_eq!(pump(&mut s, &ml_league_home(), &c, 10), BotAction::Confirm);
+    assert_eq!(pump(&mut s, &ml_league_home(), &c, 9), BotAction::DpadUp);
+    assert!(s.wants_fresh_ocr());
+    assert_eq!(s.step(&ml_home_focused(), &c), BotAction::Confirm);
     assert_eq!(s.step(&ml_difficulty_verified(), &c), BotAction::Confirm.with_wait(1200));
     assert_eq!(s.step(&ml_match_start(), &c), BotAction::Confirm);
     assert_eq!(s.step(&ml_inmatch(), &c), BotAction::Nothing);
@@ -992,8 +1031,10 @@ fn weekly_handoff_switches_engine_to_league_and_league_finishes_match() {
     );
     assert_eq!(engine.tick(&ml_league_home()), BotAction::DpadLeft);
     assert_eq!(
-        tick_pump(&mut engine, &ml_league_home(), 10),
-        BotAction::Confirm
+        tick_pump(&mut engine, &ml_league_home(), 9), BotAction::DpadUp
+    );
+    assert_eq!(
+        engine.tick(&ml_home_focused()), BotAction::Confirm
     );
     assert_eq!(engine.tick(&ml_difficulty()), BotAction::Wait(500));
     assert_eq!(engine.tick(&ml_difficulty_verified()), BotAction::Confirm.with_wait(1200));

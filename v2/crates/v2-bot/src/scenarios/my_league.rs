@@ -451,6 +451,7 @@ pub struct MyLeagueScenario {
     next_match_is_key: bool,
     key_match_announced: bool,
     go_match_attempts: i32,
+    home_label_misses: u8,
     difficulty_confirm_round: i32,
     difficulty_safe_attempts: u8,
     difficulty_launch_waits: Option<u8>,
@@ -544,6 +545,7 @@ impl MyLeagueScenario {
             next_match_is_key: false,
             key_match_announced: false,
             go_match_attempts: 0,
+            home_label_misses: 0,
             difficulty_confirm_round: 0,
             difficulty_safe_attempts: 0,
             difficulty_launch_waits: None,
@@ -672,6 +674,8 @@ impl MyLeagueScenario {
         self.phase = PurchasePhase::Idle;
         self.nav_attempts = 0;
         self.go_match_attempts = 0;
+        self.home_label_misses = 0;
+        self.seq.clear();
         self.next_match_is_key = false;
         self.pending_target = None;
         self.item_aim = ItemAim::default();
@@ -739,6 +743,8 @@ impl MyLeagueScenario {
         self.entry_loading_rounds = 0;
         self.entry_dialog_advances = 0;
         self.go_match_attempts = 0;
+        self.home_label_misses = 0;
+        self.seq.clear();
         self.next_match_is_key = false;
         self.key_match_announced = false;
         self.attempted_items.clear();
@@ -1471,7 +1477,13 @@ impl MyLeagueScenario {
         Some(BotAction::Back.with_wait(2200))
     }
 
-    /// 联赛主页「前往比赛」：盲归位（左×4+上×6）后按 A（C# `HandleHomeGoMatchAsync`）。
+    fn home_target_focused(obs: &Observation) -> bool {
+        obs.probes.has_pixels && Seq::current_menu(obs)
+            && ((obs.probes.league_season_end_focused && crate::match_brain::is_league_season_end(obs))
+                || (obs.probes.league_go_match_focused && crate::match_brain::has_my_league_home_layout(obs)))
+    }
+
+    /// 联赛主页「前往比赛」：归位后用新帧核实焦点，不预排确认键。
     /// 第 3 次先收面板（G17：C# `RsFlick(Left)`，右摇杆向左拨动收回面板）；
     /// 第 6/9/… 次 B 退出重进自愈。
     fn go_match(&mut self) -> BotAction {
@@ -1482,10 +1494,7 @@ impl MyLeagueScenario {
         if self.go_match_attempts >= 6 && (self.go_match_attempts - 6) % 3 == 0 {
             return BotAction::Back;
         }
-        self.seq.push_n(BotAction::DpadLeft, 4);
-        self.seq.push_n(BotAction::DpadUp, 6);
-        self.seq.push(BotAction::Confirm);
-        self.seq.next().unwrap_or(BotAction::Nothing)
+        self.seq.align_launch(4, 6)
     }
 }
 
@@ -1502,6 +1511,8 @@ impl Scenario for MyLeagueScenario {
             return None;
         }
         match classify_menu(obs) {
+            MenuScreen::LeaguePage if self.seq.is_empty() && self.phase == PurchasePhase::Idle
+                && !self.swap_active && !self.pm.is_active() => UiOcrRequest::league_go(obs),
             MenuScreen::DifficultyPage => UiOcrRequest::difficulty(obs, &cfg.my_league.difficulty, true),
             MenuScreen::MatchHub => UiOcrRequest::hub(obs, "我的联赛"),
             _ => None,
@@ -1588,7 +1599,8 @@ impl Scenario for MyLeagueScenario {
     // 残留页**——那页的「继续/进入」落在弹窗按钮带内，PopupBrain 当成单键
     // 确认一路静默按 A，本场景的启动引导（B 退回）就永远轮不到。
     fn wants_fresh_ocr(&self) -> bool {
-        self.seq.wants_main_menu_ocr() || self.difficulty_launch_waits.is_some()
+        self.seq.wants_launch_ocr() || self.home_label_misses > 0
+            || self.seq.wants_main_menu_ocr() || self.difficulty_launch_waits.is_some()
             || (self.phase == PurchasePhase::GoingItems && self.points_entry.moved
                 && !self.points_entry.submitted && self.points_entry.polls == 0)
             || (self.phase == PurchasePhase::Buying && self.item_aim.last_moved_from.is_some()
@@ -1695,6 +1707,11 @@ impl Scenario for MyLeagueScenario {
             self.logs.push(
                 "[我的联赛] 界面纠正：周活动页被误判成主菜单 → 按未知页 B 退回".to_string(),
             );
+        }
+        if screen != MenuScreen::LeaguePage || !crate::match_brain::has_my_league_home_layout(obs)
+            || crate::probes::league_home_button(&obs.words, "前往比赛").is_some()
+        {
+            self.home_label_misses = 0;
         }
         self.seq.reset_main_menu_on_exit(screen);
         if let Some(action) = self.seq.wait_for_match_hub() {
@@ -1851,9 +1868,20 @@ impl Scenario for MyLeagueScenario {
                     self.seq.clear();
                 }
             }
+            if self.seq.reached_launch(obs) {
+                return BotAction::Wait(100);
+            }
             if let Some(a) = self.seq.next() {
                 return a;
             }
+        }
+        if let Some(action) = self.seq.finish_launch(obs, || {
+            screen == MenuScreen::LeaguePage && Self::home_target_focused(obs)
+        }) {
+            if !action.is_confirm() {
+                self.logs.push("[我的联赛] 归位后未核实左上卡片焦点，取消确认并重新定位".into());
+            }
+            return action;
         }
         self.seq_screen = Some(screen);
         if screen == self.last_screen {
@@ -1920,17 +1948,26 @@ impl Scenario for MyLeagueScenario {
                 self.seq.enter_match_from_main_menu(obs)
             }
             MenuScreen::LeaguePage => {
-                let season_end = crate::match_brain::is_league_season_end(obs);
-                let confirmed_focus = (season_end && obs.probes.league_season_end_focused)
-                    || (crate::match_brain::has_my_league_home_layout(obs) && obs.probes.league_go_match_focused);
-                if confirmed_focus && obs.probes.has_pixels
-                    && !obs.evidence_stale && !obs.mostly_black
-                    && self.go_match_attempts == 0
+                // A footer prompt is not evidence that the home card is selected.
+                if obs.probes.has_pixels && crate::match_brain::has_my_league_home_layout(obs)
+                    && crate::probes::league_home_button(&obs.words, "前往比赛").is_none()
                 {
+                    if !Seq::current_menu(obs) {
+                        return BotAction::Wait(350);
+                    }
+                    self.home_label_misses += 1;
+                    if self.home_label_misses >= 3 {
+                        self.home_label_misses = 0;
+                        self.logs.push("[我的联赛] 连续三帧未核实前往比赛按钮，返回上级重新定位".into());
+                        return BotAction::Back.with_wait(2200);
+                    }
+                    return BotAction::Wait(350);
+                }
+                if self.go_match_attempts == 0 && Self::home_target_focused(obs) {
                     // One direct attempt; if the page does not advance, use the existing recovery.
                     self.go_match_attempts += 1;
                     BotAction::Confirm
-                } else if obs.contains_any(&["前往比赛", "下个赛季"]) || season_end {
+                } else if obs.contains_any(&["前往比赛", "下个赛季"]) || crate::match_brain::is_league_season_end(obs) {
                     self.go_match()
                 } else {
                     // 交回 MatchBrain::decide_league_page（合法子页可推进，异常页到阈值 B 自愈），不死等。

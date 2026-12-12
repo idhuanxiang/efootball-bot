@@ -331,6 +331,7 @@ fn assert_hub_frame_navigation(tier: v2_core::config::OcrModelTier) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let models = root.join("src/EfootballBot/models");
     let fixtures = root.join("tests/EfootballBot.Tests/TestData");
+    crate::common::ensure_ort_dylib();
     let mut vision = Vision::from_models_dir(
         &models,
         v2_vision::default_ep(),

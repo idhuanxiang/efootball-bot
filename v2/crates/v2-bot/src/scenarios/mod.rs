@@ -13,7 +13,7 @@
 //! 动作序列：`Scenario::step` 每节拍只返回一个 `BotAction`，而 C#
 //! 场景常在一轮里连发多个方向键 + 确认（如盲归位 左×4+上×6+A）。
 //! [`Seq`] 是各场景私有的待发动作队列：`step` 先排空队列（每调一次
-//! 发一个），再做新决策；多键序列的键序与 C# 完全一致，只是被引擎
+//! 发一个），再做新决策；开赛归位后另取新帧验证，其余按键由引擎
 //! 的 200ms 节拍摊开执行。
 //!
 //! 引擎侧约定（`BotAction` 里没有这些动作，见各场景结构体的文档）：
@@ -36,9 +36,12 @@ pub use my_league::MyLeagueScenario;
 pub use stud::StudScenario;
 pub use weekly::WeeklyScenario;
 
-use std::collections::VecDeque;
+mod navigation;
+use navigation::Seq;
 
-use crate::{BotAction, Detect, Observation, Scenario, Word};
+use crate::{Detect, Observation, Scenario, Word};
+#[cfg(test)]
+use crate::BotAction;
 
 /// 一个挂机模块的注册表元数据（与 C# `BotModuleDescriptor` 同口径）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -519,166 +522,6 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
         return MenuScreen::LeaguePage;
     }
     MenuScreen::Unknown
-}
-
-// ---------------------------------------------------------------------------
-// 待发动作队列
-// ---------------------------------------------------------------------------
-
-/// 待发动作队列：C# 一轮里连发的方向键序列在这里排队，
-/// `step` 每节拍发一个（见模块文档）。
-#[derive(Debug, Default)]
-pub(crate) struct Seq {
-    q: VecDeque<BotAction>,
-    main_menu_lowered: bool,
-    main_menu_confirm_queued: bool,
-    main_menu_wait_frames: u8,
-}
-
-impl Seq {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    pub(crate) fn push(&mut self, a: BotAction) {
-        self.q.push_back(a);
-    }
-
-    /// 同一个动作连发 `n` 次（对应 C# `DpadRepeat`）。
-    pub(crate) fn push_n(&mut self, a: BotAction, n: usize) {
-        for _ in 0..n {
-            self.q.push_back(a.clone());
-        }
-    }
-
-    /// 对应 C# EnterMatchFromMainMenuAsync：下×4，观察底部，再归左与定位。
-    pub(crate) fn enter_match_from_main_menu(&mut self, obs: &Observation) -> BotAction {
-        self.enter_main_menu_tile(obs, "比赛", 0, 3000)
-    }
-
-    /// C# EnterMainMenuTileAsync：下移完成后的新帧定位，之后固定本次偏移。
-    pub(crate) fn enter_main_menu_tile(
-        &mut self, obs: &Observation, target: &str, fallback: usize, settle_ms: u64,
-    ) -> BotAction {
-        if self.main_menu_lowered {
-            self.main_menu_lowered = false;
-            let offset = crate::hub_tiles::main_menu_tile_offset(obs, target).unwrap_or(fallback);
-            self.push_n(BotAction::DpadLeft, 6);
-            self.push_n(BotAction::DpadRight, offset);
-            self.main_menu_confirm_queued = target == "比赛";
-            self.push(BotAction::Confirm.with_wait(settle_ms));
-        } else {
-            self.main_menu_lowered = true;
-            self.push_n(BotAction::DpadDown, 4);
-        }
-        self.next().unwrap_or(BotAction::Nothing)
-    }
-
-    pub(crate) fn reset_main_menu_on_exit(&mut self, screen: MenuScreen) {
-        if !matches!(screen, MenuScreen::MainMenu | MenuScreen::Unknown) {
-            self.clear_main_menu_position();
-            self.main_menu_wait_frames = 0;
-        }
-    }
-
-    fn wants_main_menu_ocr(&self) -> bool {
-        self.q.is_empty() && (self.main_menu_lowered || self.main_menu_wait_frames > 0)
-    }
-
-    fn wait_for_match_hub(&mut self) -> Option<BotAction> {
-        if self.main_menu_wait_frames == 0 {
-            return None;
-        }
-        self.main_menu_wait_frames -= 1;
-        Some(BotAction::Wait(500))
-    }
-
-    pub(crate) fn main_menu_lowered(&self) -> bool {
-        self.main_menu_lowered
-    }
-
-    pub(crate) fn clear_main_menu_position(&mut self) {
-        self.main_menu_lowered = false;
-    }
-
-    pub(crate) fn dismiss_startup_overlay(&mut self, obs: &Observation) -> Option<BotAction> {
-        let action = if crate::match_brain::is_login_reward_overlay(obs) {
-            BotAction::Confirm.with_wait(2000)
-        } else if obs.contains_joined("添加控制器")
-            && (obs.contains_joined("主场") || obs.contains_joined("客场"))
-        {
-            BotAction::Back.with_wait(1800)
-        } else {
-            return None;
-        };
-        self.clear();
-        Some(action)
-    }
-
-    /// Await current-frame destination evidence after confirming a match-hub tile.
-    /// An acknowledged destination or a settled hub releases the scenario to replan.
-    fn verify_hub_entry(
-        obs: &Observation,
-        rounds: &mut u8,
-        at_hub: bool,
-        destination: bool,
-        wrong_page: bool,
-    ) -> Option<BotAction> {
-        if obs.evidence_stale {
-            return Some(BotAction::Wait(500));
-        }
-        if at_hub && *rounds < 2 {
-            *rounds += 1;
-            return Some(BotAction::Wait(500));
-        }
-        if at_hub || (destination && !wrong_page) {
-            *rounds = 0;
-            return None;
-        }
-        Some(Self::unverified_hub_entry(obs, rounds, wrong_page))
-    }
-
-    /// 进卡后没有本模块证据时，等待新画面。识别到错页或超时就退出。
-    fn unverified_hub_entry(
-        obs: &Observation,
-        rounds: &mut u8,
-        wrong_page: bool,
-    ) -> BotAction {
-        if obs.evidence_stale {
-            return BotAction::Wait(500);
-        }
-        *rounds = if wrong_page { 8 } else { rounds.saturating_add(1) };
-        let loading = obs.words.is_empty() && obs.detects.is_empty();
-        let limit = if loading { 8 } else { 3 };
-        if *rounds >= limit {
-            BotAction::Back.with_wait(2200)
-        } else {
-            BotAction::Wait(1500)
-        }
-    }
-
-    /// 下一个待发动作；队空返回 `None`。
-    pub(crate) fn next(&mut self) -> Option<BotAction> {
-        let action = self.q.pop_front()?;
-        if self.main_menu_confirm_queued && action.is_confirm() {
-            self.main_menu_confirm_queued = false;
-            self.main_menu_wait_frames = 2;
-        }
-        Some(action)
-    }
-
-    /// 队列是否为空。
-    pub(crate) fn is_empty(&self) -> bool {
-        self.q.is_empty()
-    }
-
-    /// 清空队列（页面变了：排队的键不再属于当前界面，交回决策）。
-    pub(crate) fn clear(&mut self) {
-        self.q.clear();
-        self.main_menu_lowered = false;
-        self.main_menu_confirm_queued = false;
-        self.main_menu_wait_frames = 0;
-    }
 }
 
 // ---------------------------------------------------------------------------

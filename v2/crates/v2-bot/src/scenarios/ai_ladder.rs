@@ -544,15 +544,19 @@ impl AiLadderScenario {
             self.hub_try = 0;
             return Some(BotAction::Back);
         }
-        if self.attempts == 1 {
-            // 首轮直接 A：刚进组别主页时默认焦点已在「前往比赛」。
+        if !on_home || !Seq::current_menu(obs) {
+            return Some(BotAction::Wait(350));
+        }
+        if self.attempts == 1 && Self::launch_target(obs) {
             return Some(BotAction::Confirm);
         }
-        // 第 2 次起盲归位到「前往比赛」（左×4+上×6）后开赛。
-        self.seq.push_n(BotAction::DpadLeft, 4);
-        self.seq.push_n(BotAction::DpadUp, 6);
-        self.seq.push(BotAction::Confirm);
-        self.seq.next()
+        Some(self.seq.align_launch(4, 6))
+    }
+
+    fn launch_target(obs: &Observation) -> bool {
+        // Only use the white-card probe on layouts with a measured upper-left label.
+        !obs.probes.has_pixels || crate::probes::league_home_button(&obs.words, "前往比赛").is_none()
+            || obs.probes.league_go_match_focused
     }
 }
 
@@ -598,7 +602,7 @@ impl Scenario for AiLadderScenario {
     // 单键确认弹窗一路静默按 A（用户实机 2026-12-05：停在周活动页启动天梯，20 秒
     // 一步没动，日志只有一条 WaitAfter(Confirm, 2000)），启动引导的 B 永远轮不到。
     fn wants_fresh_ocr(&self) -> bool {
-        self.seq.wants_main_menu_ocr()
+        self.seq.wants_launch_ocr() || self.seq.wants_main_menu_ocr()
     }
 
     fn suppress_popup_brain(&self, obs: &Observation) -> bool {
@@ -804,9 +808,18 @@ impl Scenario for AiLadderScenario {
                     self.seq.clear();
                 }
             }
+            if self.seq.reached_launch(obs) {
+                return BotAction::Wait(100);
+            }
             if let Some(a) = self.seq.next() {
                 return a;
             }
+        }
+        if let Some(action) = self.seq.finish_launch(obs, || {
+            self.seq_screen == Some((al, ml)) && al == AlScreen::DivisionHome
+                && !popup_on_top(obs) && Self::launch_target(obs)
+        }) {
+            return action;
         }
         self.seq_screen = Some((al, ml));
         let screen_name = (al, ml);
@@ -878,13 +891,29 @@ mod tests {
     }
 
     #[test]
+    fn ladder_home_needs_verified_focus_on_the_upper_left_card() {
+        let mut scenario = AiLadderScenario::new();
+        scenario.set_phase(AlPhase::Home);
+        let mut frame = obs(vec![w("前往比赛", 0.10, 0.23), w("组别分布", 0.55, 0.6)], vec![]);
+        frame.probes.has_pixels = true;
+        let cfg = AppConfig::default();
+        for _ in 0..13 {
+            assert!(!scenario.step(&frame, &cfg).is_confirm());
+        }
+        frame.probes.league_go_match_focused = true;
+        assert!(matches!(scenario.step(&frame, &cfg), BotAction::Wait(_)));
+        assert!(scenario.wants_fresh_ocr());
+        assert!(scenario.step(&frame, &cfg).is_confirm());
+    }
+
+    #[test]
     fn generic_league_page_does_not_stop_on_division_like_text() {
         let mut scenario = AiLadderScenario::new();
         scenario.streak = 1;
         let mut cfg = AppConfig::default();
         cfg.ai_ladder.stop_at_division = 3;
         let frame = obs(vec![w("组别3", 0.12, 0.12)], vec![]);
-        assert_eq!(scenario.handle_home(AlScreen::None, MenuScreen::LeaguePage, &frame, &cfg), Some(BotAction::Confirm));
+        assert_eq!(scenario.handle_home(AlScreen::None, MenuScreen::LeaguePage, &frame, &cfg), Some(BotAction::Wait(350)));
         assert!(!scenario.stop_requested);
         assert_eq!(scenario.last_division, None);
     }

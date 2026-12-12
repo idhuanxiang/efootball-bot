@@ -1,3 +1,5 @@
+mod common;
+
 use std::path::Path;
 
 use v2_bot::engine::BotEngine;
@@ -34,6 +36,7 @@ fn weekly_reward_and_intro_screen_regression_in_both_shipping_tiers() {
     for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
         let mut config = AppConfig::default();
         config.ocr_tier = tier;
+        crate::common::ensure_ort_dylib();
         let mut vision = Vision::from_models_dir(
             &models,
             default_ep(),
@@ -125,6 +128,7 @@ fn sampling_consumer_gets_exact_capture_and_rejects_cached_evidence() {
     }
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    crate::common::ensure_ort_dylib();
     let mut vision = Vision::from_models_dir(
         &root.join("src/EfootballBot/models"),
         default_ep(),
@@ -423,6 +427,7 @@ fn weekly_difficulty_modal_follows_real_highlight_in_both_tiers() {
     for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
         let mut cfg = AppConfig::default();
         cfg.ocr_tier = tier;
+        crate::common::ensure_ort_dylib();
         let mut vis = Vision::from_models_dir(&models, default_ep(), VisionOptions { tier, ..Default::default() })
             .expect("load bundled OCR");
         assert_eq!(vis.ocr_tier(), tier);
@@ -451,6 +456,7 @@ fn weekly_intro_and_next_screen_replay_without_back_or_second_confirm() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
         let cfg = AppConfig { ocr_tier: tier, ..AppConfig::default() };
+        crate::common::ensure_ort_dylib();
         let mut vision = Vision::from_models_dir(
             &root.join("src/EfootballBot/models"),
             default_ep(),
@@ -481,6 +487,7 @@ fn weekly_team_confirmation_rechecks_real_dialog_focus_in_both_tiers() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
         let cfg = AppConfig { ocr_tier: tier, ..AppConfig::default() };
+        crate::common::ensure_ort_dylib();
         let mut vision = Vision::from_models_dir(
             &root.join("src/EfootballBot/models"), default_ep(),
             VisionOptions { tier, ..VisionOptions::default() },
@@ -511,6 +518,7 @@ fn real_fulltime_with_missing_score_advances_only_on_current_evidence() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
         let cfg = AppConfig { ocr_tier: tier, ..AppConfig::default() };
+        crate::common::ensure_ort_dylib();
         let mut vision = Vision::from_models_dir(
             &root.join("src/EfootballBot/models"), v2_vision::Ep::Cpu,
             VisionOptions { tier, ..Default::default() },

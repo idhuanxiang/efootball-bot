@@ -6,8 +6,10 @@
 //! `AiLadderBrainTests`）与导出在 `/tmp/m2_ref*` 的 C# 原文。
 //!
 //! 运行：`cargo test --release -p v2-bot --test scenarios`（本 crate 内）。
-//! 实机帧测试需要 ORT 动态库：`ORT_DYLIB_PATH=$HOME/.cache/ort-1.31.0-linux-x64/lib/libonnxruntime.so`。
+//! 优先使用 ORT_DYLIB_PATH，Windows 默认加载仓库 v2/vendor/onnxruntime.dll。
 
+mod common;
+use common::ensure_ort_dylib;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -1431,22 +1433,6 @@ fn repo_root() -> PathBuf {
         .expect("仓库根目录解析失败")
 }
 
-fn ensure_ort_dylib() {
-    if std::env::var_os("ORT_DYLIB_PATH").is_some() {
-        return;
-    }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    let candidate = home.join(".cache/ort-1.31.0-linux-x64/lib/libonnxruntime.so");
-    assert!(
-        candidate.exists(),
-        "找不到 ORT 动态库：请设置 ORT_DYLIB_PATH 或放到 {:?}",
-        candidate
-    );
-    std::env::set_var("ORT_DYLIB_PATH", &candidate);
-}
-
 fn frame_observation(root: &Path, rel: &str) -> Observation {
     ensure_ort_dylib();
     let models = root.join("src/EfootballBot/models");
@@ -1775,16 +1761,17 @@ fn league_home_with_points_entry_and_loan_challenge_never_backs_out() {
     assert_eq!(classify_menu(&home), MenuScreen::LeaguePage);
     let mut scenario = MyLeagueScenario::new();
     let config = AppConfig::default();
-    let mut advanced = false;
-    for _ in 0..12 {
+    for _ in 0..10 {
         let action = scenario.step(&home, &config);
         assert!(!action.is_back(), "{action:?}");
-        if action.is_confirm() {
-            advanced = true;
-            break;
-        }
+        assert!(!action.is_confirm(), "{action:?}");
     }
-    assert!(advanced, "the usual home alignment must lead to entering the match");
+    let mut words = home.words.clone();
+    words.push(w("赛季纪录", 0.39, 0.56));
+    let mut focused = obs(words);
+    focused.probes.has_pixels = true;
+    focused.probes.league_go_match_focused = true;
+    assert!(scenario.step(&focused, &config).is_confirm());
     let redeem = obs(vec![
         w("兑换积分", 0.3, 0.15),
         w("租借球员", 0.35, 0.44),
@@ -1849,7 +1836,7 @@ fn season_end_with_split_button_advances_instead_of_waiting_on_match_hub() {
         assert_eq!(classify_menu(&frame), MenuScreen::LeaguePage);
         let mut season = MyLeagueScenario::new();
         let steps: Vec<_> = (0..11).map(|_| season.step(&frame, &cfg())).collect();
-        assert!(steps.last().unwrap().is_confirm(), "{steps:?}");
+        assert!(steps.iter().all(|a| !a.is_confirm()), "{steps:?}");
         assert!(steps.iter().all(|action| !action.is_back()), "{steps:?}");
 
         // Same OCR, different pixels: only the bright fill should take the shortcut.
@@ -1871,6 +1858,10 @@ fn season_end_with_split_button_advances_instead_of_waiting_on_match_hub() {
         }
         visual.probes = v2_bot::probes::compute_screen_probes(&pixels, &visual.words);
         assert!(visual.probes.league_season_end_focused);
+        assert_eq!(season.step(&visual, &cfg()), BotAction::DpadLeft);
+        assert_eq!(season.step(&visual, &cfg()), BotAction::Wait(100));
+        assert!(season.wants_fresh_ocr());
+        assert_eq!(season.step(&visual, &cfg()), BotAction::Confirm);
         let mut season = MyLeagueScenario::new();
         assert_eq!(season.step(&visual, &cfg()), BotAction::Confirm);
         assert!(!season.step(&visual, &cfg()).is_confirm(), "no immediate repeated A");
@@ -1924,6 +1915,12 @@ fn league_home_advances_only_when_the_go_card_is_visually_focused() {
             assert_eq!(classify_menu(&observation), screen, "{tier:?} {name}");
             assert_eq!(MatchBrain::new().classify(&observation), expected_page, "{tier:?} {name}");
             assert_eq!(MyLeagueScenario::new().step(&observation, &cfg()).is_confirm(), focused, "{tier:?} {name}");
+            if name == "user_focus_points.png" {
+                let mut stuck = MyLeagueScenario::new();
+                for step in 1..=50 {
+                    assert!(!stuck.step(&observation, &cfg()).is_confirm(), "{tier:?} step {step}");
+                }
+            }
             if focused {
                 // Simulate a missing label on the same real dashboard. Structural evidence
                 // preserves the classification but is not sufficient for direct confirmation.
@@ -1934,7 +1931,13 @@ fn league_home_advances_only_when_the_go_card_is_visually_focused() {
                 assert!(!observation.contains_joined("前往比赛"), "{tier:?} {name}");
                 assert_eq!(classify_menu(&observation), MenuScreen::LeaguePage);
                 assert_eq!(MatchBrain::new().classify(&observation), PageKind::LeaguePage);
-                assert!(!MyLeagueScenario::new().step(&observation, &cfg()).is_confirm());
+                let mut missing = MyLeagueScenario::new();
+                for _ in 0..2 {
+                    assert_eq!(missing.step(&observation, &cfg()), BotAction::Wait(350));
+                    assert!(missing.wants_fresh_ocr());
+                }
+                assert!(missing.step(&observation, &cfg()).is_back());
+                assert!(!missing.wants_fresh_ocr());
             }
         }
     }

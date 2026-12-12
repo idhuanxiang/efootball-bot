@@ -15,6 +15,7 @@ pub enum UiOcrRequest {
     Division,
     AiCategory,
     WeeklyFirstChallenge,
+    LeagueGo,
 }
 
 fn cx(w: &Word) -> f32 {
@@ -51,12 +52,22 @@ impl UiOcrRequest {
         .then_some(Self::Difficulty(name, centered))
     }
 
+    pub(crate) fn league_go(obs: &Observation) -> Option<Self> {
+        (!obs.evidence_stale && !obs.mostly_black && obs.probes.has_pixels
+            && !obs.probes.dialog_panel_on_black && !obs.probes.unlabelled_popup_button
+            && crate::match_brain::has_my_league_home_layout(obs)
+            && crate::probes::league_home_button(&obs.words, "前往比赛").is_none()
+            && crate::probes::league_season_end_button(&obs.words).is_none())
+            .then_some(Self::LeagueGo)
+    }
+
     fn region(self) -> Region {
         let (x0, y0, x1, y1) = match self {
             Self::Hub("我的联赛") => (0.05, 0.30, 0.95, 0.55),
             Self::Hub(_) => (0.05, 0.63, 0.95, 0.85),
             Self::Difficulty(_, true) => (0.23, 0.26, 0.43, 0.83),
             Self::Difficulty(_, false) => (0.01, 0.20, 0.25, 0.89),
+            Self::LeagueGo => (0.045, 0.16, 0.28, 0.34),
             Self::Division => (0.06, 0.01, 0.36, 0.22),
             Self::AiCategory => (0.06, 0.30, 0.35, 0.63),
             Self::WeeklyFirstChallenge => (0.070, 0.185, 0.195, 0.375),
@@ -100,6 +111,9 @@ impl UiOcrRequest {
                 (norm == name && difficulty_row(word, centered) && compatible)
                     .then(|| name.to_owned())
             }
+            Self::LeagueGo => (norm == "前往比赛" && word.score >= 0.85
+                && (0.06..0.26).contains(&cx(word)) && (0.18..0.32).contains(&cy(word)))
+                .then_some(norm),
             Self::Division => {
                 let digits = norm.strip_prefix("组别")?;
                 (digits.bytes().all(|c| c.is_ascii_digit())
@@ -125,6 +139,14 @@ pub(crate) fn recover_with_vision(
     request: UiOcrRequest,
     vision: &mut Vision,
 ) -> Option<Word> {
+    if matches!(request, UiOcrRequest::LeagueGo) {
+        let region = Region { x0: 0.090, y0: 0.219, x1: 0.164, y1: 0.268 };
+        if let Some(hit) = recover_region(frame, obs, request, region, |crop| {
+            vision.recognize_text_line(crop).ok().flatten().map(|w| vec![w])
+        }) {
+            return Some(hit);
+        }
+    }
     recover(frame, obs, request, |crop| {
         if matches!(request, UiOcrRequest::WeeklyFirstChallenge)
             && vision.ocr_tier() == v2_core::config::OcrModelTier::Tiny
@@ -144,12 +166,22 @@ pub(crate) fn recover(
     frame: &Frame,
     obs: &Observation,
     request: UiOcrRequest,
+    recognize: impl FnMut(&Bgra<'_>) -> Option<Vec<Word>>,
+) -> Option<Word> {
+    recover_region(frame, obs, request, request.region(), recognize)
+}
+
+fn recover_region(
+    frame: &Frame,
+    obs: &Observation,
+    request: UiOcrRequest,
+    region: Region,
     mut recognize: impl FnMut(&Bgra<'_>) -> Option<Vec<Word>>,
 ) -> Option<Word> {
     if obs.evidence_stale || obs.mostly_black || obs.probes.dialog_panel_on_black {
         return None;
     }
-    let (crop, x, y) = request.region().crop(frame)?;
+    let (crop, x, y) = region.crop(frame)?;
     let words = recognize(&crop)?;
     let mut candidates = words.into_iter().filter_map(|mut w| {
         if ![w.x, w.y, w.w, w.h].iter().all(|v| (0.0..=1.0).contains(v))
@@ -196,6 +228,27 @@ mod tests {
             h: 0.035,
             score: 0.99,
         }
+    }
+
+    #[test]
+    fn league_crop_needs_a_known_missing_label_and_strong_unique_read() {
+        let mut base = Observation {
+            words: vec![word("比赛记录", 0.7, 0.3), word("赛程表", 0.1, 0.4), word("赛季纪录", 0.4, 0.5)],
+            ..Default::default()
+        };
+        base.probes.has_pixels = true;
+        let request = UiOcrRequest::league_go(&base).unwrap();
+        let f = frame();
+        let mut label = word("前往比赛", 0.3, 0.4);
+        label.score = 0.6;
+        assert!(recover(&f, &base, request, |_| Some(vec![label.clone()])).is_none());
+        label.score = 0.99;
+        assert!(recover(&f, &base, request, |_| Some(vec![label.clone(), label.clone()])).is_none());
+        base.probes.dialog_panel_on_black = true;
+        assert!(UiOcrRequest::league_go(&base).is_none());
+        base.probes.dialog_panel_on_black = false;
+        base.words.push(word("前往比赛", 0.1, 0.23));
+        assert!(UiOcrRequest::league_go(&base).is_none());
     }
 
     #[test]
@@ -397,6 +450,12 @@ mod tests {
             assert_eq!(vision.ocr_engine(), OcrEngineKind::RustOcr);
             for (path, request, expected) in [
                 (
+                    "user_focus_go.png", UiOcrRequest::LeagueGo, "前往比赛",
+                ),
+                (
+                    "user_focus_points.png", UiOcrRequest::LeagueGo, "前往比赛",
+                ),
+                (
                     "matchhub_after_category_exit.png",
                     UiOcrRequest::Hub("活动"),
                     "活动",
@@ -425,7 +484,11 @@ mod tests {
                     focused_hub_slot: Some(2),
                     ..Default::default()
                 };
-                let found = recover(&f, &obs, request, |crop| vision.recognize(crop).ok());
+                let found = recover_with_vision(&f, &obs, request, &mut vision);
+                if matches!(request, UiOcrRequest::LeagueGo) {
+                    let words = found.iter().cloned().collect::<Vec<_>>();
+                    assert_eq!(crate::probes::go_focused(&f, &words), path == "user_focus_go.png", "{tier:?} {path} {found:?}");
+                }
                 assert_eq!(
                     found.map(|w| w.text).as_deref(),
                     Some(expected),

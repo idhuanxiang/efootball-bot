@@ -188,17 +188,9 @@ const BLACK_STREAK_SUSTAINED: u32 = 3;
 /// 进度保护停机的触发条件，不是手柄、游戏或捕获链路的根因诊断。
 pub const INPUT_DEAD_NOTE: &str = "进度保护已停止挂机：持续未确认页面推进。原因未确认。";
 
-fn stall_observation(page: PageKind, actions: u32, elapsed: Duration, visual_changed: bool) -> String {
-    let visual = if visual_changed {
-        "观测到部分画面特征或焦点提示变化"
-    } else {
-        "采样的画面特征与焦点提示未观察到变化"
-    };
-    format!(
-        "连续 {} 秒识别文字未变，期间记录 {actions} 次操作（界面={page:?}）；{visual}。无法据此确认游戏是否收到输入。",
-        elapsed.as_secs()
-    )
-}
+mod progress;
+#[cfg(test)]
+use progress::stall_observation;
 
 /// 引擎主循环的节拍：捕获取帧超时（毫秒）。心跳 200ms 的节拍锚点。
 const CAPTURE_TIMEOUT_MS: u32 = 200;
@@ -673,12 +665,7 @@ pub struct BotEngine {
     maxed_count: u32,
     /// 上次满级提示计数的时刻（60s 节流用）。
     last_maxed_at: Option<Instant>,
-    /// 输入活性探针（G10①）：上一轮归一化文字指纹。
-    liveness_text: String,
-    /// 同一指纹已持续的起始时刻。
-    liveness_since: Option<Instant>,
-    /// 同一画面期间已按过的键数（≥3 且 45s 一字不差 → 停机）。
-    liveness_actions: u32,
+    progress: progress::Progress,
     /// 输入活性探针是否已触发停机（G10①）。
     input_not_responding: bool,
     /// 本次停机的**原因**（人话，宿主消费一次后写进日志与「停止原因」）。
@@ -743,12 +730,6 @@ pub struct BotEngine {
     page_history: VecDeque<(PageKind, Instant)>,
     /// 上次跨页循环告警时刻（30s 节流）。
     last_loop_diag_at: Option<Instant>,
-    /// 上次同页无响应根因告警时刻（30s 节流）。
-    last_stall_diag_at: Option<Instant>,
-    /// 当前页面指纹起始时的视觉探针签名（区分“画面未更新”与“画面有变化但焦点未移/误点”）。
-    liveness_visual_sig: Option<(u32, u32, u32, Option<usize>)>,
-    /// 同页期间视觉探针是否发生过变化。
-    liveness_visual_changed: bool,
 }
 
 impl BotEngine {
@@ -828,9 +809,7 @@ impl BotEngine {
             stats_session_start: None,
             maxed_count: 0,
             last_maxed_at: None,
-            liveness_text: String::new(),
-            liveness_since: None,
-            liveness_actions: 0,
+            progress: progress::Progress::default(),
             input_not_responding: false,
             stop_note: None,
             task_completed: false,
@@ -867,9 +846,6 @@ impl BotEngine {
             diag_logs: Vec::new(),
             page_history: VecDeque::with_capacity(12),
             last_loop_diag_at: None,
-            last_stall_diag_at: None,
-            liveness_visual_sig: None,
-            liveness_visual_changed: false,
         }
     }
 
@@ -1012,12 +988,7 @@ impl BotEngine {
     /// 主热键（默认 Ctrl+T）按下：运行中 → 暂停；暂停中 → 彻底停止。
     /// 调用方须先做「同一主键未松开不重复触发」的去抖（见 `HotkeyState` 文档）。
     fn clear_liveness(&mut self) {
-        self.liveness_text.clear();
-        self.liveness_since = None;
-        self.liveness_actions = 0;
-        self.liveness_visual_sig = None;
-        self.liveness_visual_changed = false;
-        self.last_stall_diag_at = None;
+        self.progress = progress::Progress::default();
     }
 
     pub fn on_main_hotkey(&mut self) -> MainPressOutcome {
@@ -1122,16 +1093,11 @@ impl BotEngine {
         self.last_idle_tap_at = None;
         self.idle_tap_next_interval_ms = 0;
         self.title_grace.reset();
-        self.liveness_text.clear();
-        self.liveness_since = None;
-        self.liveness_actions = 0;
-        self.liveness_visual_sig = None;
-        self.liveness_visual_changed = false;
+        self.progress = progress::Progress::default();
         self.steady_in_match_streak = 0;
         self.diag_logs.clear();
         self.page_history.clear();
         self.last_loop_diag_at = None;
-        self.last_stall_diag_at = None;
         self.input_not_responding = false;
         self.stop_note = None;
         self.consecutive_errors = 0;
@@ -2041,54 +2007,18 @@ impl BotEngine {
             }
         }
 
-        // G10① 输入活性探针：同一屏文字 45s 一字不差且期间按过 ≥3 次键 →
-        // 停机（`InputNotResponding`）。20s 起先输出根因告警区分「画面未更新」与「焦点未移动」。
-        if page == PageKind::InMatch {
-            self.clear_liveness();
-        } else if !self.stopped && !self.cfg.dry_run {
-            let visual_sig = (
-                obs.probes.corner_content_share.to_bits(),
-                obs.probes.light_share.to_bits(),
-                obs.probes.blue_share.to_bits(),
-                obs.focused_hub_slot,
-            );
-            // O1：归一串走 Observation 的每帧缓存，不再每拍重拼重归一。
-            let fp = obs.normalized_joined();
-            if fp.chars().count() >= 12 {
-                if fp == self.liveness_text {
-                    if self.liveness_visual_sig.is_some_and(|s| s != visual_sig) {
-                        self.liveness_visual_changed = true;
-                    }
-                    if let Some(since) = self.liveness_since {
-                        let elapsed = since.elapsed();
-                        if elapsed >= Duration::from_secs(20)
-                            && self.liveness_actions >= 3
-                            && self
-                                .last_stall_diag_at
-                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
-                        {
-                            self.last_stall_diag_at = Some(Instant::now());
-                            let scenario = self.active.map(|i| self.scenarios[i].id()).unwrap_or("-");
-                            let evidence = stall_observation(page, self.liveness_actions, elapsed, self.liveness_visual_changed);
-                            self.diag_logs.push(format!(
-                                "[进度告警] {evidence} 原因未确认（模块={scenario}）"
-                            ));
-                        }
-                        if elapsed >= Duration::from_secs(45) && self.liveness_actions >= 3
-                        {
-                            self.input_not_responding = true;
-                            self.stopped = true;
-                            let evidence = stall_observation(page, self.liveness_actions, elapsed, self.liveness_visual_changed);
-                            self.stop_note = Some(format!("{INPUT_DEAD_NOTE} 观测：{evidence}"));
-                            return BotAction::Nothing;
-                        }
-                    }
-                } else {
-                    self.liveness_text = fp.to_string();
-                    self.liveness_since = Some(Instant::now());
-                    self.liveness_actions = 0;
-                    self.liveness_visual_sig = Some(visual_sig);
-                    self.liveness_visual_changed = false;
+        if !self.stopped && !self.cfg.dry_run {
+            match self.progress.observe(page, obs, Instant::now()) {
+                progress::Status::Running => {}
+                progress::Status::Warn(evidence) => {
+                    let scenario = self.active.map(|i| self.scenarios[i].id()).unwrap_or("-");
+                    self.diag_logs.push(format!("[进度告警] {evidence} 原因未确认（模块={scenario}）"));
+                }
+                progress::Status::Stop(evidence) => {
+                    self.input_not_responding = true;
+                    self.stopped = true;
+                    self.stop_note = Some(format!("{INPUT_DEAD_NOTE} 观测：{evidence}"));
+                    return BotAction::Nothing;
                 }
             }
         }
@@ -2413,7 +2343,7 @@ impl BotEngine {
             pad.heartbeat(now_ms());
             return None;
         }
-        self.liveness_actions += 1;
+        self.progress.actions += 1;
         pad.publish(&Self::action_to_pad_state(action.clone()));
         pad.heartbeat(now_ms());
         let hold = self.press_hold_ms(action);
@@ -2463,7 +2393,7 @@ impl BotEngine {
                     pad.heartbeat(now_ms());
                     return;
                 }
-                self.liveness_actions += 1;
+                self.progress.actions += 1;
                 pad.publish(&Self::action_to_pad_state(BotAction::Confirm));
                 pad.heartbeat(now_ms());
                 let hold = self.jitter_ms(self.cfg.timing.tap_hold_ms.max(0) as u64);
@@ -2734,6 +2664,7 @@ impl BotEngine {
             && self.static_ocr_pixels.as_ref().is_some_and(|(shape, pixels)| {
                 *shape == (frame.w, frame.h, frame.stride) && pixels == &frame.bgra
             });
+        let reuse_static = reuse_static && !self.progress.refresh_due(Instant::now());
         let ocr_due = ocr_due || (periodic && !reuse_static);
         if ocr_due {
             self.static_ocr_pixels = None;
@@ -2927,7 +2858,10 @@ impl BotEngine {
                                 == crate::scenarios::classify_menu(&obs)
                             && self.scenarios[i].accepts_ui_ocr(&obs, &augmented)
                         {
-                            if matches!(request, crate::ui_ocr::UiOcrRequest::Difficulty(_, true)) {
+                            if matches!(request, crate::ui_ocr::UiOcrRequest::LeagueGo) {
+                                augmented.probes.league_go_match_focused =
+                                    crate::probes::go_focused(frame, &augmented.words);
+                            } else if matches!(request, crate::ui_ocr::UiOcrRequest::Difficulty(_, true)) {
                                 augmented.probes.league_difficulty =
                                     crate::probes::recompute_league_difficulty(frame, &augmented.words);
                             } else if matches!(request, crate::ui_ocr::UiOcrRequest::Difficulty(_, false)) {
@@ -4278,7 +4212,7 @@ mod tests {
         assert_eq!(engine.confirmed_after_release, Some(42));
         let mut pad = RecordingPad::new();
         engine.execute(BotAction::Confirm, &mut pad);
-        assert_eq!(engine.liveness_actions, 0, "dispatch did not press during the gap");
+        assert_eq!(engine.progress.actions, 0, "dispatch did not press during the gap");
 
         // The capture after the gap may reuse the proof only with identical
         // pixels and current probes, not a changed or unreadable image.
@@ -5036,6 +4970,10 @@ mod tests {
         assert_eq!(first.observation.joined_text(), repeated.observation.joined_text());
         assert_eq!(repeated.observation.focused_hub_slot, Some(0));
 
+        engine.progress.observe(PageKind::MatchHub, &first.observation, Instant::now() - Duration::from_secs(4));
+        assert!(engine.observe_with_request(&frame, &mut vision, false).unwrap().fresh_ocr);
+        assert!(!engine.observe_with_request(&frame, &mut vision, false).unwrap().fresh_ocr);
+
         // Repaint only the highlight band of the same real fixture: keep
         // the underlying tiles and all other pixels, but move the high spot.
         for y in (frame.h as usize * 14 / 100)..(frame.h as usize * 19 / 100) {
@@ -5524,8 +5462,8 @@ mod tests {
         }];
         obs.probes.light_share = 0.2;
         let _ = engine.tick(&obs);
-        engine.liveness_since = Some(Instant::now() - Duration::from_secs(25));
-        engine.liveness_actions = 3;
+        engine.progress.since = Some(Instant::now() - Duration::from_secs(25));
+        engine.progress.actions = 3;
         let _ = engine.tick(&obs);
         let first = engine.poll_side_channels();
         assert!(
@@ -5534,7 +5472,7 @@ mod tests {
             first.logs
         );
 
-        engine.last_stall_diag_at = None;
+        engine.progress.last_warning = None;
         obs.probes.light_share = 0.45;
         let _ = engine.tick(&obs);
         let second = engine.poll_side_channels();
@@ -5544,7 +5482,7 @@ mod tests {
             second.logs
         );
 
-        engine.liveness_since = Some(Instant::now() - Duration::from_secs(45));
+        engine.progress.since = Some(Instant::now() - Duration::from_secs(45));
         assert_eq!(engine.tick(&obs), BotAction::Nothing);
         assert!(engine.is_stopped());
         let note = engine.take_stop_note().expect("progress stop records its trigger");

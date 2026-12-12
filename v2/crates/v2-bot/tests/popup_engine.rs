@@ -5,6 +5,8 @@
 //!   单枚非推进键不盲按、替换弹窗、无按钮返回 None；
 //! - `GpRewardPopupRealFrameTests`（1 个）、`PostMatchPopupRealFrameTests`（1 个）。
 
+mod common;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -940,6 +942,7 @@ fn load_vision_with_missing_models_dir_reports_vision_missing() {
     // 并行任务改了 `Vision::from_models_dir` 的降级口径（C8：YOLO 与 OCR
     // 皆无时返回 `Err`，不再装出一个双空 Vision）；缺模型目录现为
     // `VisionMissing`，由宿主在启动时处理。
+    crate::common::ensure_ort_dylib();
     match BotEngine::load_vision(std::path::Path::new("/tmp/no-such-models-dir"), "cpu") {
         Err(EngineError::VisionMissing(_)) => {}
         Ok(v) => panic!(
@@ -958,6 +961,7 @@ fn load_vision_with_corrupt_model_reports_vision_missing() {
     let yolo_dir = dir.join("yolo");
     std::fs::create_dir_all(&yolo_dir).expect("建临时目录");
     std::fs::write(yolo_dir.join("yolo26n.onnx"), b"not an onnx model").expect("写损坏模型");
+    crate::common::ensure_ort_dylib();
     match BotEngine::load_vision(&dir, "cpu") {
         Err(EngineError::VisionMissing(_)) => {}
         Err(other) => panic!("损坏模型应返回 VisionMissing，实际：{other}"),
@@ -988,6 +992,7 @@ fn offline_real_frame_smoke() {
         bgra,
         dbg: String::new(),
     };
+    crate::common::ensure_ort_dylib();
     let mut vision = Vision::from_models_dir(
         &models,
         v2_vision::Ep::Cpu,
@@ -1012,6 +1017,7 @@ fn real_popup_frames_use_current_focus_for_both_ocr_tiers() {
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        crate::common::ensure_ort_dylib();
         let mut vision = Vision::from_models_dir(
             &root.join("src/EfootballBot/models"),
             Ep::Cpu,
