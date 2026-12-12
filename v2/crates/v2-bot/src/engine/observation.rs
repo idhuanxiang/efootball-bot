@@ -384,10 +384,8 @@ impl BotEngine {
                     self.add_roi_ocr_cost(start.elapsed());
                 }
             }
-            let points = page == PageKind::PointsPage
-                && obs.probes.league_points_focus.is_some()
-                && crate::scenarios::classify_menu(&obs) == crate::scenarios::MenuScreen::PointsPage;
-            cacheable_menu = (points || matches!(page, PageKind::MainMenu | PageKind::MatchHub | PageKind::LeaguePage))
+            // Keep league points on the regular read cadence used before v2.4.7.
+            cacheable_menu = matches!(page, PageKind::MainMenu | PageKind::MatchHub | PageKind::LeaguePage)
                 && !obs.words.is_empty()
                 && !obs.probes.unlabelled_popup_button
                 && !obs.probes.dialog_panel_on_black;
