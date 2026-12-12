@@ -2,7 +2,7 @@
 
 # eFootball 挂机助手
 
-**为实况足球（eFootball，Steam 国际服）端游打造的自动化挂机控制台：自动比赛、自动领奖、自动换人、自动切活动，解放双手。**
+面向 Windows 上的 eFootball Steam 国际服。支持我的联赛、周活动、AI 天梯和球员培训，使用本地画面识别推进比赛、领取奖励和切换任务。
 
 [![version](https://img.shields.io/github/v/release/idhuanxiang/efootball-bot?label=version&color=2ea44f)](https://github.com/idhuanxiang/efootball-bot/releases/latest)
 ![platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078d4)
@@ -10,7 +10,9 @@
 [![C 版](https://img.shields.io/badge/C%20版-C%23%20%2F%20WPF-512bd4)](https://github.com/idhuanxiang/efootball-bot/tree/c-legacy)
 ![license](https://img.shields.io/badge/license-%E5%85%8D%E8%B4%B9%E4%B8%AA%E4%BA%BA%E4%BD%BF%E7%94%A8-lightgrey)
 
-[快速开始](#快速开始) · [功能总览](#功能总览) · [挂机模块](#挂机模块) · [工具与增强](#工具与增强) · [后台与稳定性](#后台挂机与稳定性) · [通知与更新](#通知与远程监控) · [常见问题](#常见问题) · [开发者](#开发者指南) · [致谢与免责](#来源与致谢)
+**[下载最新正式版](https://github.com/idhuanxiang/efootball-bot/releases/latest)** · [更新日志](CHANGELOG.md) · [提交问题](https://github.com/idhuanxiang/efootball-bot/issues)
+
+[快速开始](#快速开始) · [功能总览](#功能总览) · [挂机模块](#挂机模块) · [工具与增强](#工具与增强) · [识别设置](#识别设置) · [后台与稳定性](#后台挂机与稳定性) · [通知](#通知与远程监控) · [自动更新](#自动更新) · [常见问题](#常见问题) · [开发者指南](#开发者指南) · [致谢](#来源与致谢)
 
 </div>
 
@@ -20,11 +22,11 @@
 ---
 
 > [!NOTE]
-> **V2 是当前主线。** `main` 放 V2 源码，`v2-tauri` 保留 V2 开发分支，旧 C#/WPF 版归档在 [`c-legacy`](https://github.com/idhuanxiang/efootball-bot/tree/c-legacy)。本文保留原版说明；提到 .NET、旧侧车、C# 工程路径或 `1.x` 更新时，指的是旧 C 版。
+> **当前主线为 V2**，使用 Rust、Tauri 和 React。旧 C# / WPF 版的源码和使用说明保留在 [c-legacy 分支](https://github.com/idhuanxiang/efootball-bot/tree/c-legacy)。
 
 ## 功能总览
 
-### V2 新增与优化
+### V2 核心能力
 
 | 方向 | V2 能力 |
 |---|---|
@@ -33,7 +35,7 @@
 | **回放与诊断** | 回放松键后即可核对新画面；详细日志分开统计帧龄、整图 OCR、局部补读和画面推进 |
 | **界面** | 保留六套主题与 Fluent Mica，提供实时预览、运行统计和精简 / 标准 / 详细日志 |
 
-### 挂机模块
+### 支持的任务
 
 | 模块 | 核心能力 |
 |---|---|
@@ -49,7 +51,7 @@
 |---|---|
 | **首页快速开始** | 首页主按钮随运行态联动（开始上次模块 / 停止 / 恢复），支持弹出菜单热切模块或快捷启动游戏 |
 | **全局运行条 & 状态栏** | 顶栏胶囊实时展示状态、场次与耗时并支持跨页启停切换；底栏常驻 4 项环境灯、作息调度与版本胶囊 |
-| **设置搜索与筛选** | 支持关键字检索、「仅看已修改」筛选与单项恢复默认（即时写盘并热生效） |
+| **设置搜索与筛选** | 支持关键字检索、只看已修改项和单项恢复默认。模型与性能档在下次开始挂机时生效 |
 | **网络监测 & 对战线路** | 内置 155 条服务器延迟测速、Npcap 游戏内连接监控悬浮窗、防火墙强制 P2P 匹配与更新服测速加速 |
 | **GitHub 加速** | 内置 FastGithub 1.2.0 内核，择优写 hosts 实现直连加速，支持域名测速与镜像下载链 |
 | **窗口防卡死 & 诊断反馈** | 一键拉回屏幕外游戏窗口；支持历史日志筛选、一键环境诊断与脱敏崩溃反馈包导出 |
@@ -58,11 +60,18 @@
 
 ## 快速开始
 
-1. **下载运行**：从 [正式版下载](https://github.com/idhuanxiang/efootball-bot/releases/latest) 选择 V2 安装包 `EfootballBot-<版本>-x64-setup.exe` 或便携包 `EfootballBot-<版本>.exe`。旧 C 版单文件见 [v1.3.9](https://github.com/idhuanxiang/efootball-bot/releases/tag/v1.3.9)。
-2. **管理员启动**：游戏本体以提权模式运行，本程序**必须以管理员身份运行**，否则无法向游戏投递手柄输入或捕获部分状态。
-3. **环境自检**：首次启动会自动检测手柄驱动 / 画面捕获 / OCR 引擎 / 游戏窗口，如需虚拟手柄会自动引导安装。
-4. **窗口化 720p**：建议将游戏调为 **1280×720 窗口化**（关闭动态模糊、抗锯齿等后期特效），识别与定位准确率最高。
-5. **一键开挂**：在首页点击「**开始：\<上次模块\>**」或进入左侧模块页点「开始」即可；运行中可随时使用全局热键（默认 `Ctrl+T`：首次暂停，再次终止）接管。
+从 [最新正式版](https://github.com/idhuanxiang/efootball-bot/releases/latest) 的 **Assets** 中选择一个文件。
+
+| 使用场景 | 下载文件 | 使用方法 |
+|---|---|---|
+| 首次安装或希望保留快捷方式 | `EfootballBot-<版本>-x64-setup.exe` | 运行安装向导，按提示检查 WebView2 |
+| 希望直接运行 | `EfootballBot-<版本>.exe` | 放到有写入权限的独立目录后启动 |
+| 已安装 V2 | 无需手动下载补丁 | 在「工具 → 更新」检查版本，`.bin` 文件供更新程序使用 |
+
+1. 启动 Steam 国际服，将游戏设为 **1280×720 窗口化**。首次调试时让游戏窗口保持可见。
+2. 以管理员身份启动助手，检查游戏窗口、画面捕获和输入状态。按需安装虚拟手柄驱动。
+3. 打开目标模块，确认难度、停止条件和任务设置。首次运行建议先观察一次完整的菜单切换。
+4. 点击「开始」。需要接管时使用界面按钮或默认热键 `Ctrl+T`。如果界面提示热键不可用，请用按钮停止。
 
 ### 系统要求
 
@@ -70,15 +79,13 @@
 |---|---|
 | **游戏客户端** | eFootball（Steam 国际服，进程 `eFootball.exe`） |
 | **操作系统** | Windows 10 / 11（x64） |
-| **运行时** | V2 使用 WebView2（安装包按需引导），OCR 模型本地运行；旧 C 版自包含 .NET |
+| **运行时** | WebView2。V2 内置离线 OCR 模型，无需单独安装识别服务 |
 | **运行权限** | 管理员权限（游戏提权运行必需） |
 | **手柄接管** | 默认进程内代理（无需装驱动）；兜底支持 ViGEmBus 虚拟手柄（程序内引导安装） |
 | **抓包（可选）** | Npcap（仅「游戏内连接监控」需要，安装时勾选 WinPcap API 兼容模式） |
 | **推荐分辨率** | 1280×720 窗口化（兼容带 Windows 标题栏整窗与纯客户区捕获） |
 
-> [!NOTE]
-> - **C 版绿色便携**：配置、日志、采样截图与诊断数据全部保存在程序同级 `data\` 目录，不写入 `%APPDATA%`，拷走整个文件夹即可迁移。
-> - **旧版升级说明**：本仓库版本号自 `v1.0.0` 起算。若此前使用的是旧仓（[efootball-bot-legacy](https://github.com/idhuanxiang/efootball-bot-legacy)）的 `9.x`，旧版本内置规则不会自动提示升级，请手动下载新包覆盖 `EfootballBot.exe`（`data\` 会完整保留）；`1.x` 系列之间支持自动差量更新。
+旧版用户可查阅 [旧版使用说明](https://github.com/idhuanxiang/efootball-bot/tree/c-legacy)。升级前请先备份旧版数据。
 
 ---
 
@@ -108,24 +115,36 @@
 
 ## 工具与增强
 
-- **网络监测**：内置 155 条中文名 eFootball 服务器清单（游戏服 ICMP / 更新服 TCP）一键测速与排序筛选；基于 Npcap 捕获本机 UDP 自动识别对战连接（支持 Rust 原生零分配抓包解析 `efootball_net.dll` 与托管自动回退），提供每秒延迟/丢包实时统计、游戏内**置顶悬浮窗**及 `data\network\matchlog.csv` 对战日志记录。
-- **对战线路**：提供「强制 P2P 匹配」（通过 Windows 防火墙绑定 `eFootball.exe` 屏蔽测速端口，**零驱动、不触发杀软误报**，关闭即清理规则还原，可选同时屏蔽 TCP 服务器模式）与「更新服测速加速」（将最快 CDN 边缘 IP 写入独立 hosts 标记块）。
+- **网络监测**：按服务器查看延迟。游戏内连接监控需要 Npcap，可在悬浮窗查看网络状态。
+- **对战线路**：「强制 P2P 匹配」会修改 Windows 防火墙规则，可能延长匹配时间。使用「更新服测速加速」前请确认允许修改 hosts。
 - **GitHub 加速**：内置开源 [FastGithub](https://github.com/Yoolk233/FastGithub) 1.2.0 内核（约 44 MB，首次按需从镜像链下载），通过「候选池 + DoH → TCP 初筛 → HTTPS 复验」择优写入 hosts，不接管系统代理也不安装根证书；同步支持镜像下载加速与 `--selftest` 域名测速。
 - **窗口防卡死**：当游戏窗口被移出屏幕、停靠异常或难以找回时，一键拉回原位或主屏居中。
 
 ---
 
+## 识别设置
+
+打开 **设置 → 捕获与识别**。GoRustOcr 在本机运行，建议先保留默认值，每次只改一项，用同一画面复测。
+
+| 遇到的情况 | 建议设置 | 需要留意 |
+|---|---|---|
+| 日常挂机、希望降低占用 | PP-OCRv6 Tiny ＋ 默认性能档 | 默认检测长边上限为 800 像素 |
+| 小字、长句或难度名称反复漏读 | PP-OCRv6 Small ＋ 默认性能档 | 默认检测长边上限为 832 像素，可能增加耗时 |
+| 文字清晰但识别较慢 | 尝试「提速（检测长边 640）」 | 只降低检测分辨率，小字漏读时恢复默认 |
+| 画面为空或停在上一页 | 先检查窗口捕获 / WGC，再试屏幕捕获 / DXGI | 测试 DXGI 时让游戏窗口保持可见且无遮挡 |
+
+修改模型或性能档并保存后，停止当前任务，再次开始才会生效。**OCR 识别频率**控制常规识别间隔。比赛平稳时会减少识别次数，遇到关键弹窗或过场时可以提前识别。
+
 ## 后台挂机与稳定性
 
 | 能力 | 实现细节 |
 |---|---|
-| **视觉感知与一次定位** | 集成 `SimdPaddle` 离线 OCR 与重训 `yolo26n.onnx`（9 类 UI 目标检测，含空技巧槽与排序箭头）；比赛页 `HubTileLocator` 支持白框焦点 + 几何突出双路判读，自动补偿带 Windows 标题栏帧偏移（并避开 16:10/4:3 误判），实现多场景一次直达 |
-| **三层捕获与 Rust 侧车** | 支持 `WGC → Vortice/DXGI → GDI` 三层自动降级；可选启用实验性 Rust `vision-svc` 侧车（独立进程隔离、`PerMonitorV2` DPI 感知、无锁双缓冲共享内存帧环与断连限次自愈，异常时自动无缝回退进程内） |
+| **菜单识别** | 从 v2.3.5 起，菜单中位置和像素完全相同的文字区域可以复用识别结果。归位后重新读取画面，核对焦点再操作 |
+| **漏读恢复** | 我的联赛漏读「前往比赛」时先局部复核，连续三帧仍无法确认时返回重定位。Tiny 对该入口的识别置信度较低时可调用 Small 补读 |
+| **停滞诊断** | 主菜单、比赛入口及联赛主页长时间不变时会有限次刷新识别。详细日志可用于区分画面未更新、识别耗时过长和焦点未移动 |
 | **窗口停靠后台** | 支持将游戏窗口移出物理屏幕后继续捕获与操作（含停靠后自动缩窗复核），不改动游戏分辨率，方便前台办公娱乐 |
 | **双链路手柄接管** | 默认使用进程内 `XInputProxy` 代理注入（不占系统手柄槽位，急停即刻透传）；兜底支持 ViGEmBus 虚拟手柄与管理员级实体手柄节点自动隐藏/恢复 |
-| **防检测节拍与热键** | 按键时长与间隔支持拟人随机化与「犹豫」停顿，配合每日活跃时段/时长上限与随机漂移的作息调度；全局低级热键在游戏全屏前台下仍稳定响应 |
-| **采样配额与共享预览** | 实时预览优先走零拷贝 DWM 缩略图，仅在 DWM 不可用或后台停靠时开启 Worker 共享内存帧环推流；智能采样支持跨午夜切分日期目录与单日上限（`Learning.MaxFramesPerDay`，默认 4000 帧）前置短路，避免占满磁盘 |
-| **双外观世界与 6 套主题** | 支持 Apple Glass 液态玻璃（含「透明 ↔ 色调」实时浓度调节）与 Windows 11 云母双世界，内置黑曜极夜、霜银流光、玄夜幻紫、翡翠绿茵、绯焰流火、天蓝晴空 6 套暗黑毛玻璃主题，局域网监控页同步跟随主题配色 |
+| **运行控制** | 可在界面暂停、恢复或停止任务。后台运行前先确认热键和预览正常 |
 
 ---
 
@@ -140,19 +159,7 @@
 
 **V2**：到「工具 → 更新」检查，使用独立的 V2 更新通道，R2 主源、GitHub 兜底，下载后校验 SHA256。安装包/便携包见 [Releases](https://github.com/idhuanxiang/efootball-bot/releases/latest)，每版变更见 [CHANGELOG.md](CHANGELOG.md)。
 
-**旧 C 版**：继续使用原来的 1.x 更新通道。
-支持多通道自动选路（**国内直连主源 → 加速镜像链 → GitHub 直连**），下载完成后立即执行 **SHA256 校验**，不匹配自动切换下一通道；常规版本升级优先下载几 MB 大小的**差量补丁**，并通过 rename-swap 安全替换自身（失败自动回滚）。
-
-可在 `data\config.json` 中通过 `Update.PrimaryBaseUrl` 覆盖默认主源，或设置环境变量 `EFOOTBALL_UPDATE_BASE` 临时指定测试源。
-
-<details>
-<summary>维护者说明：Cloudflare R2 主源一次性配置指引</summary>
-
-1. 在 Cloudflare R2 新建存储桶并开启 `r2.dev` 公开访问，创建具备 `Object Read & Write` 权限的 API Token。
-2. 在 GitHub 仓库 Secrets 配置 `R2_ACCOUNT_ID`、`R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY` 与 `R2_BUCKET`。
-3. 将公开访问地址填入 `Updater.BuiltInPrimaryBaseUrl` 后发版。之后每次打 tag，CI 会自动上传安装包、清单（`latest.json` / `latest-pre.json`）与差量补丁，并自动清理旧包（主包保留最近 3 个、补丁保留最近 6 个）。
-
-</details>
+如果自动更新失败，请记录当前版本、目标版本和错误信息，再从正式版页面下载完整安装包或便携版。旧 C# 版使用独立的 1.x 通道。
 
 ---
 
@@ -171,9 +178,11 @@
 </details>
 
 <details>
-<summary><b>Q：识别不准、偶发按错卡？</b></summary>
+<summary><b>Q：画面停住、识别不准或重复操作，怎么定位？</b></summary>
 
-建议将游戏设为 **1280×720 窗口化**，画质设为「低」或「中」并关闭动态模糊、抗锯齿等后期效果。若开启了实验性 Rust 侧车且遇到异常，可先在设置中关闭侧车或关闭 `UseForYolo` 后重试。
+1. 先暂停任务，对照助手预览和游戏窗口。预览没更新时，先检查窗口是否最小化、捕获目标及[画面捕获后端](#识别设置)。
+2. 预览正常但文字漏读时，先恢复默认性能档，再尝试 Small。留意弹窗、字幕和悬浮窗是否遮挡文字。
+3. 文字正确但焦点没有移动时，检查手柄状态和当前选中项。重复操作时先停止任务，保留问题发生前后的截图和详细日志。
 </details>
 
 <details>
@@ -199,7 +208,7 @@
 ## 反馈
 
 - **GitHub Issues**：[idhuanxiang/efootball-bot/issues](https://github.com/idhuanxiang/efootball-bot/issues)
-- **一键诊断反馈包**：推荐直接使用程序内「反馈」页生成反馈包（自动打包脱敏后的配置、日志、最近截图与崩溃转储归因摘要），排查效率远高于纯文字描述。
+- **诊断反馈**：在「反馈」页导出反馈包，附上版本、模块、分辨率、捕获后端、模型档位、出错时间及复现步骤。公开上传前请检查截图和日志，遮挡账号信息并移除令牌与 Webhook 地址。
 
 ---
 
@@ -207,27 +216,14 @@
 
 V2 使用 Rust / Tauri 与 React / TypeScript。入口见 [v2/](v2/)，前端在 [v2/ui/](v2/ui/)，桌面宿主在 [v2/src-tauri/](v2/src-tauri/)，运行引擎和视觉层在 [v2/crates/](v2/crates/)。构建与回归测试见 [V2 CI](.github/workflows/v2-ci.yml)。
 
-<details>
-<summary>旧 C 版：架构分层、设计系统、命令行深链与测试门禁说明（点击展开）</summary>
-
-界面结构与设计系统规范见 [DESIGN.md](DESIGN.md)，模块分层与新增模块配方见 [docs/MODULES.md](docs/MODULES.md)。
-
-| 目录 | 职责说明 |
+| 排查方向 | 源码与验证入口 |
 |---|---|
-| `src/EfootballBot/Themes/` | 样式字典：`Tokens`（色板与材质）/ `Surfaces` / `Controls` / `Templates` |
-| `src/EfootballBot/Views/` | 独立业务页面与外壳组件（`RunBarControl`、`StatusBarControl`、`LogViewerPage` 等） |
-| `src/EfootballBot/Core/Bot/Modules/` | 模块注册表：新增模块只需注册表条目与工厂，引擎和界面自动联动 |
-| `src/EfootballBot/Core/Bot/Match/` | 共享层：页面分类、共享决策、赛中状态 `MatchPlay`、`HubTileLocator` 与像素探针 |
-| `src/EfootballBot/Core/Bot/Scenarios/` | 场景层：各挂机模式私有流程与状态机 |
-| `src/EfootballBot/Core/Tools/` | 工具层：本地工具与 `ToolCatalog` 注册表，与挂机引擎解耦 |
-| `rust/vision-svc/` | Rust 视觉侧车源码（DXGI/WGC 捕获、无锁共享内存帧环、ONNX 推理） |
+| 页面判断、焦点移动、卡住恢复 | [任务引擎](v2/crates/v2-bot/src/) · [场景回放](v2/crates/v2-bot/tests/) |
+| 文字检测、识别与结果复用 | [GoRustOcr](v2/crates/v2-vision/src/rust_ocr/) · [离线回归与长测指南](docs/v2-ocr-regression.md) |
+| 捕获后端与模型选项 | [识别设置](v2/ui/src/pages/settings/recognition.tsx) |
+| 打包、增量更新和发布 | [发布工作流](.github/workflows/v2-release.yml) · [发布脚本](tools/publish_v2_release.py) |
 
-- **深链与自检命令**：
-  - `EfootballBot.exe --page settings:display`：直接打开指定页面/子页签（配合 `tools/ui-shots.ps1` 截图验证）。
-  - `EfootballBot.exe --worker --list-modules`：打印模块注册表与自检结果。
-- **架构护栏**：构建期通过 `tools/arch-guard/arch-guard.ps1` 强制校验 11 条分层规则（禁止跨层反向引用、工具层引用挂机层、UI 层直接起进程等），违反即编译失败。
-
-</details>
+比较 OCR 性能时，请分开记录完整识别和静态菜单复用的耗时，同时检查关键词和输出一致性。离线截图测试无法覆盖游戏窗口捕获、手柄响应或长时间运行。
 
 ---
 
@@ -235,6 +231,8 @@ V2 使用 Rust / Tauri 与 React / TypeScript。入口见 [v2/](v2/)，前端在
 
 本项目的**原始作者是 Dabao#1392**，原始仓库：[https://github.com/abababaaaa/efootball-bot](https://github.com/abababaaaa/efootball-bot)。  
 本仓库由 **Henry** 基于原始项目维护，剥离国服（网易代理版）后专注于 Steam 国际服的稳定性加固、视觉识别优化与现代化界面重构。
+
+[Codex](https://github.com/codex) 协助完成 GoRustOcr 重构、导航稳定性优化、回归测试与文档整理。
 
 原始项目采用「免费个人使用、禁止售卖与付费分发、转载请注明原作者」的授权方式，本仓库完整继承该条款。谨向原作者致谢。
 
