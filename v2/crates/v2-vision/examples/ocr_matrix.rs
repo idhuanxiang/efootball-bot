@@ -142,14 +142,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     .iter()
                     .filter(|&&s| words.iter().any(|w| w.text.trim() == s))
                     .count();
-                // Tiny sometimes splits 比赛回放 into two tokens. Keep this miss visible in
-                // the raw hit count. Never waive parity, and require the complete phrase.
-                let split = *file == "postmatch_popup_2"
-                    && tier == OcrModelTier::Tiny
-                    && words
-                        .windows(2)
-                        .any(|a| a[0].text.trim() == "比赛" && a[1].text.trim() == "回放");
-                if !same || (hits != labels.len() && !split) {
+                if !same || hits != labels.len() {
                     eprintln!(
                         "failed {tier:?}/{kind}/{file} hits={hits}/{} same={same}",
                         labels.len()

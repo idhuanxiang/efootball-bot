@@ -91,11 +91,20 @@ impl MenuCache {
             if start + batch.len() > MAX_LINES {
                 break;
             }
+            // Partial batches can never be reused. Check the whole batch
+            // before cloning text or copying any pixels into the cache.
+            let remaining = LIMIT - self.bytes.len();
+            let Some(size) = batch.iter().try_fold(0usize, |used, line| {
+                let bytes = line.crop.w.checked_mul(line.crop.h)?.checked_mul(4)?;
+                used.checked_add(bytes).filter(|&n| n <= remaining)
+            }) else {
+                break;
+            };
+            if self.bytes.capacity() < self.bytes.len() + size {
+                let target = (self.bytes.len() + size).next_power_of_two().min(LIMIT);
+                self.bytes.reserve_exact(target - self.bytes.len());
+            }
             for (line, word) in batch.iter().zip(&words[start..]) {
-                let len = line.crop.w * line.crop.h * 4;
-                if len > LIMIT - self.bytes.len() {
-                    return;
-                }
                 self.entries.push(Entry {
                     bounds: bounds(line),
                     width: line.padded_width,
@@ -163,6 +172,12 @@ fn changed_neighbour_padding_shape_and_blank_results() {
     let mut wide = lines;
     wide[1].padded_width += 48;
     assert!(cache.batch(&frame(&data), &wide).is_none());
+
+    // An oversized second crop must not leave an unusable first crop behind.
+    let mut oversized = lines;
+    oversized[1].crop.w = LIMIT / 4;
+    cache.store(&frame(&data), &oversized, &[word(""), word("比赛")], 4);
+    assert!(cache.entries.is_empty() && cache.bytes.is_empty());
 
     // The first width bucket vanished; the second is still one intact batch.
     let mut prefix = line(2.);

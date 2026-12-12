@@ -38,6 +38,7 @@ use text::{Components, Decoder, TextBox};
 
 const LINE_HEIGHT: usize = 48;
 struct LineProfile {
+    parallel_resize: bool,
     max_width: usize,
     bucket_width: usize,
     batch_size: usize,
@@ -46,9 +47,9 @@ struct LineProfile {
 impl LineProfile {
     fn for_tier(tiny: bool) -> Self {
         if tiny {
-            Self { max_width: 320, bucket_width: 48, batch_size: 16 }
+            Self { parallel_resize: true, max_width: 320, bucket_width: 48, batch_size: 16 }
         } else {
-            Self { max_width: 640, bucket_width: 32, batch_size: 4 }
+            Self { parallel_resize: false, max_width: 640, bucket_width: 32, batch_size: 4 }
         }
     }
 }
@@ -66,6 +67,26 @@ struct Line {
 fn tensor_view(storage: &mut Vec<f32>, len: usize) -> &mut [f32] {
     if storage.len() < len { storage.resize(len, 0.0); }
     &mut storage[..len]
+}
+
+// Normalized detector pixels are finite. Compare small blocks without a
+// per-element branch, but stop on the first changed block during transitions.
+fn same_input(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.chunks(128).zip(b.chunks(128)).all(|(x, y)| {
+        x.iter().zip(y).fold(true, |same, (u, v)| same & (u == v))
+    })
+}
+
+#[test]
+fn detector_comparison_checks_all_blocks_and_tail() {
+    let a = vec![0.5; 259];
+    assert!(same_input(&a, &a));
+    assert!(!same_input(&a, &a[..258]));
+    for i in [0, 127, 128, 255, 258] {
+        let mut b = a.clone();
+        b[i] = 0.51;
+        assert!(!same_input(&a, &b));
+    }
 }
 
 pub(crate) struct RustOcr {
@@ -195,10 +216,13 @@ impl RustOcr {
         let previous = self.menu_layout.take();
         let len = 3 * iw * ih;
         let tensor = tensor_view(&mut self.tensor, len);
-        self.det_resize.write(frame, image, (w, h), iw, tensor);
+        // Parallel resize reduced preprocessing time on both tiers, but
+        // increased end-to-end latency with the heavier Small detector.
+        let resize_pool = self.pool.as_ref().filter(|_| self.profile.parallel_resize);
+        self.det_resize.write_with_pool(frame, image, (w, h), iw, tensor, resize_pool);
         let retain = incremental && len <= 3 * 1024 * 1024;
         let unchanged = retain && previous == Some(layout)
-            && self.menu_detector_input.get(..len) == Some(&*tensor);
+            && self.menu_detector_input.get(..len).is_some_and(|old| same_input(old, tensor));
         times.preprocess = start.elapsed();
         if !unchanged {
             let input = TensorRef::from_array_view(([1, 3, ih, iw], &*tensor))?;
@@ -269,7 +293,10 @@ impl RustOcr {
                 self.recognizer.run(frame, image, batch, &mut self.tensor, &mut output[i])?;
             }
         }
-        let mut words: Vec<_> = output.into_iter().flatten().collect();
+        let mut words = Vec::with_capacity(self.lines.len());
+        for mut batch in output {
+            words.append(&mut batch);
+        }
         if words.len() != self.lines.len() { return Err("Missing OCR line".into()); }
         if incremental && (times.cached != self.lines.len() || self.lines.is_empty()) {
             self.cache.store(frame, &self.lines, &words, self.profile.batch_size);

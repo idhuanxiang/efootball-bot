@@ -555,6 +555,28 @@ fn load_ocr_tier<T>(
     (requested, None)
 }
 
+// Tiny can split the replay heading into two overlapping boxes. Only join
+// literal, high-confidence neighbours on the same line in the title area.
+fn join_replay_heading(words: &mut Vec<Word>) {
+    let Some(i) = words.windows(2).position(|pair| {
+        let (a, b) = (&pair[0], &pair[1]);
+        a.text.trim() == "比赛" && b.text.trim() == "回放"
+            && a.score >= 0.95 && b.score >= 0.95
+            && a.x < b.x && b.x + b.w <= 0.4 && a.y.max(b.y) <= 0.16
+            && (a.h - b.h).abs() <= a.h * 0.25
+            && (a.y - b.y).abs() <= a.h * 0.2
+            && (b.x - (a.x + a.w)).abs() <= a.w.min(b.w) * 0.25
+    }) else { return };
+    let b = words.remove(i + 1);
+    let a = &mut words[i];
+    let bottom = (a.y + a.h).max(b.y + b.h);
+    a.text = "比赛回放".into();
+    a.w = b.x + b.w - a.x;
+    a.y = a.y.min(b.y);
+    a.h = bottom - a.y;
+    a.score = a.score.min(b.score);
+}
+
 impl Vision {
     /// 从模型目录装配。`ep` 见 [`resolve_ep`]；线程数 YOLO 与 OCR 共用
     /// [`inference_threads`]（物理核数/2 夹到 2~8，核少的机器不超配）。
@@ -749,6 +771,9 @@ impl Vision {
         let mode = if incremental { rust_ocr::ReadMode::Menu } else { rust_ocr::ReadMode::Full };
         let mut words = engine.recognize(img, mode)?;
         let reread = std::time::Instant::now();
+        if self.ocr_tier == OcrModelTier::Tiny {
+            join_replay_heading(&mut words);
+        }
         self.reread_long_lines(img, &mut words);
         if !self.stop_flag.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             if let Some(engine) = self.ocr.as_mut() {
@@ -954,6 +979,28 @@ fn inference_threads() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_heading_requires_adjacent_aligned_confident_fragments() {
+        let a = Word { text: "比赛".into(), x: 0.14, y: 0.08, w: 0.025, h: 0.025, score: 0.99 };
+        let b = Word { text: "回放".into(), x: 0.163, y: 0.081, score: 0.97, ..a.clone() };
+        let mut words = vec![a.clone(), b.clone()];
+        join_replay_heading(&mut words);
+        assert_eq!(words.len(), 1);
+        assert_eq!(words[0].text, "比赛回放");
+        assert_eq!(words[0].score, 0.97);
+        assert!((words[0].w - 0.048).abs() < 1e-6);
+        for other in [
+            Word { x: 0.24, ..b.clone() },
+            Word { y: 0.12, ..b.clone() },
+            Word { score: 0.7, ..b.clone() },
+            Word { text: "回访".into(), ..b.clone() },
+        ] {
+            let mut words = vec![a.clone(), other];
+            join_replay_heading(&mut words);
+            assert_eq!(words.len(), 2);
+        }
+    }
 
     #[test]
     fn ep_diagnostic_line_reports_effective_eps_and_missing_engines() {

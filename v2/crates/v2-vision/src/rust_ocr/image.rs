@@ -74,6 +74,18 @@ impl Resampler {
         pitch: usize,
         out: &mut [f32],
     ) {
+        self.write_with_pool(img, crop, size, pitch, out, None);
+    }
+
+    pub(super) fn write_with_pool(
+        &mut self,
+        img: &Bgra<'_>,
+        crop: Region,
+        size: (usize, usize),
+        pitch: usize,
+        out: &mut [f32],
+        pool: Option<&rayon::ThreadPool>,
+    ) {
         let (w, h) = size;
         let plane = out.len() / 3;
         let (red, rest) = out.split_at_mut(plane);
@@ -113,35 +125,58 @@ impl Resampler {
             self.column_layout = Some(column_layout);
         }
         let stride = img.stride as usize;
-        for y in 0..h {
-            let s = sample(y, sy, crop.h);
-            let top = &img.data[(crop.y + s.left) * stride..];
-            let bottom = &img.data[(crop.y + s.right) * stride..];
-            let row = y * pitch;
-            #[cfg(target_arch = "x86_64")]
-            let start = if vectorize {
-                // Each horizontal sample reads one complete BGRA pixel in a validated row.
-                unsafe {
-                    avx2_row(&self.blocks, top, bottom, s.weight,
-                        (&mut red[row..row + w], &mut green[row..row + w], &mut blue[row..row + w]),
-                        &self.lut,
-                    )
-                }
-            } else {
-                0
-            };
-            #[cfg(not(target_arch = "x86_64"))]
-            let start = 0;
-            for (x, &Sample { left, right, weight }) in self.columns.iter().enumerate().skip(start) {
-                let pixel = |channel: usize| {
-                    let a = top[left + channel] as f32 * (1.0 - weight) + top[right + channel] as f32 * weight;
-                    let b = bottom[left + channel] as f32 * (1.0 - weight) + bottom[right + channel] as f32 * weight;
-                    (a * (1.0 - s.weight) + b * s.weight).round().clamp(0.0, 255.0) as usize
+        // Borrow idle recognition workers only for large detector inputs.
+        // Keep global row coordinates so band edges sample identical pixels.
+        let render = |offset: usize, red: &mut [f32], green: &mut [f32], blue: &mut [f32]| {
+            for y in 0..red.len() / pitch {
+                let s = sample(offset + y, sy, crop.h);
+                let top = &img.data[(crop.y + s.left) * stride..];
+                let bottom = &img.data[(crop.y + s.right) * stride..];
+                let row = y * pitch;
+                #[cfg(target_arch = "x86_64")]
+                let start = if vectorize {
+                    // Each horizontal sample reads one complete BGRA pixel in a validated row.
+                    unsafe {
+                        avx2_row(&self.blocks, top, bottom, s.weight,
+                            (&mut red[row..row + w], &mut green[row..row + w], &mut blue[row..row + w]),
+                            &self.lut,
+                        )
+                    }
+                } else {
+                    0
                 };
-                red[row + x] = self.lut[0][pixel(2)];
-                green[row + x] = self.lut[1][pixel(1)];
-                blue[row + x] = self.lut[2][pixel(0)];
+                #[cfg(not(target_arch = "x86_64"))]
+                let start = 0;
+                for (x, &Sample { left, right, weight }) in self.columns.iter().enumerate().skip(start) {
+                    let pixel = |channel: usize| {
+                        let a = top[left + channel] as f32 * (1.0 - weight) + top[right + channel] as f32 * weight;
+                        let b = bottom[left + channel] as f32 * (1.0 - weight) + bottom[right + channel] as f32 * weight;
+                        (a * (1.0 - s.weight) + b * s.weight).round().clamp(0.0, 255.0) as usize
+                    };
+                    red[row + x] = self.lut[0][pixel(2)];
+                    green[row + x] = self.lut[1][pixel(1)];
+                    blue[row + x] = self.lut[2][pixel(0)];
+                }
             }
+        };
+        let (red, green, blue) = (&mut red[..h * pitch], &mut green[..h * pitch], &mut blue[..h * pitch]);
+        if let Some(pool) = pool.filter(|_| w * h >= 192 * 1024) {
+            let rows = h.div_ceil(pool.current_num_threads() + 1);
+            let band = rows * pitch;
+            pool.in_place_scope(|scope| {
+                let (r0, rs) = red.split_at_mut(band);
+                let (g0, gs) = green.split_at_mut(band);
+                let (b0, bs) = blue.split_at_mut(band);
+                for (i, ((r, g), b)) in rs.chunks_mut(band)
+                    .zip(gs.chunks_mut(band)).zip(bs.chunks_mut(band)).enumerate()
+                {
+                    let task = &render;
+                    scope.spawn(move |_| task((i + 1) * rows, r, g, b));
+                }
+                render(0, r0, g0, b0);
+            });
+        } else {
+            render(0, red, green, blue);
         }
     }
 }
@@ -222,6 +257,20 @@ mod tests {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn parallel_bands_match_serial_with_stride_padding_and_uneven_tail() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let pixels: Vec<u8> = (0..(720 * 510 * 4)).map(|n| (n * 173 + n / 17) as u8).collect();
+        let frame = Bgra { data: &pixels, w: 715, h: 510, stride: 720 * 4 };
+        let crop = Region { x: 3, y: 7, w: 698, h: 499 };
+        let mut serial = vec![f32::NAN; 3 * 544 * 416];
+        let mut parallel = serial.clone();
+        let mut resize = Resampler::new(DET_NORM, true);
+        resize.write(&frame, crop, (517, 397), 544, &mut serial);
+        resize.write_with_pool(&frame, crop, (517, 397), 544, &mut parallel, Some(&pool));
+        assert!(serial.iter().zip(parallel).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
 
     #[test]
     fn cached_layout_preserves_tensor_when_pixels_stride_or_region_change() {
