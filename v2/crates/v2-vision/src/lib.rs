@@ -15,6 +15,7 @@ pub use vision_svc::ocr::Word;
 pub use vision_svc::preproc::Bgra;
 
 mod rust_ocr;
+pub use rust_ocr::OcrTimings;
 mod weekly_text;
 
 /// 捕获后端偏好记录（`capture-backend.json`，C# `CaptureBackendMemory` 的 v2 版）。
@@ -736,19 +737,61 @@ impl Vision {
 
     /// 全帧 OCR，返回归一化坐标的词块。
     pub fn recognize(&mut self, img: &Bgra<'_>) -> Result<Vec<Word>, Box<dyn Error>> {
+        self.recognize_frame(img, false)
+    }
+
+    /// Only ordinary menus may reuse identical crops; forced reads always bypass reuse.
+    pub fn recognize_frame(&mut self, img: &Bgra<'_>, incremental: bool) -> Result<Vec<Word>, Box<dyn Error>> {
         if self.stop_flag.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return Err("OCR 已停止".into());
         }
         let engine = self.ocr.as_mut().ok_or("Rust OCR 模型未加载")?;
-        let mut words = engine.recognize(img)?;
+        let mode = if incremental { rust_ocr::ReadMode::Menu } else { rust_ocr::ReadMode::Full };
+        let mut words = engine.recognize(img, mode)?;
+        let reread = std::time::Instant::now();
         self.reread_long_lines(img, &mut words);
         if !self.stop_flag.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             if let Some(engine) = self.ocr.as_mut() {
                 weekly_text::reread(img, engine, &mut words);
             }
         }
+        if let Some(engine) = self.ocr.as_mut() {
+            engine.timings.reread = reread.elapsed();
+        }
         Ok(words)
     }
+
+    pub fn ocr_timings(&self) -> Option<OcrTimings> {
+        self.ocr.as_ref().map(|engine| engine.timings)
+    }
+
+    /// A known field has less artwork. Allow smaller glyphs and preserve long lines.
+    /// The caller must validate the expected label and its position on this frame.
+    pub fn recognize_field(&mut self, img: &Bgra<'_>) -> Result<Vec<Word>, Box<dyn Error>> {
+        if self.stop_flag.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err("OCR 已停止".into());
+        }
+        self.ocr.as_mut().ok_or("Rust OCR 模型未加载")?.recognize(img, rust_ocr::ReadMode::Field)
+    }
+
+    /// Second opinion only for a weak line on an already identified menu.
+    pub fn review_tiny_line(&mut self, img: &Bgra<'_>) -> Option<Word> {
+        if self.ocr_tier != OcrModelTier::Tiny
+            || self.stop_flag.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            return None;
+        }
+        self.ocr.as_mut()?.review_line(&self.models_dir, img)
+    }
+
+    /// A single short numeric field. Never apply digit restrictions to full images.
+    pub fn recognize_number(&mut self, img: &Bgra<'_>) -> Result<Option<Word>, Box<dyn Error>> {
+        if self.stop_flag.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err("OCR 已停止".into());
+        }
+        self.ocr.as_mut().ok_or("Rust OCR 模型未加载")?.recognize_number(img)
+    }
+
     /// Recognize one known text line without rerunning text detection.
     /// Callers must establish the page and crop bounds from the same frame.
     pub fn recognize_text_line(&mut self, img: &Bgra<'_>) -> Result<Option<Word>, Box<dyn Error>> {

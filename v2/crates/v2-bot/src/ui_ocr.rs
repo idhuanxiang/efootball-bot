@@ -142,7 +142,12 @@ pub(crate) fn recover_with_vision(
     if matches!(request, UiOcrRequest::LeagueGo) {
         let region = Region { x0: 0.090, y0: 0.219, x1: 0.164, y1: 0.268 };
         if let Some(hit) = recover_region(frame, obs, request, region, |crop| {
-            vision.recognize_text_line(crop).ok().flatten().map(|w| vec![w])
+            let first = vision.recognize_text_line(crop).ok().flatten()?;
+            // Never let the second model overturn a confident conflicting label.
+            if first.score.is_finite() && first.score < 0.85 {
+                return vision.review_tiny_line(crop).map(|w| vec![w]);
+            }
+            Some(vec![first])
         }) {
             return Some(hit);
         }
@@ -153,9 +158,11 @@ pub(crate) fn recover_with_vision(
         {
             // The existing scenario guard has already found and aligned the
             // challenge list. Read this known line without a second detector pass.
-            vision.recognize_text_line(crop).ok().flatten()
+            vision.recognize_number(crop).ok().flatten()
                 .filter(|word| word.score.is_finite() && word.score >= 0.85)
                 .map(|word| vec![word])
+        } else if matches!(request, UiOcrRequest::LeagueGo) {
+            vision.recognize_field(crop).ok()
         } else {
             vision.recognize(crop).ok()
         }
@@ -486,6 +493,15 @@ mod tests {
                 };
                 let found = recover_with_vision(&f, &obs, request, &mut vision);
                 if matches!(request, UiOcrRequest::LeagueGo) {
+                    if tier == OcrModelTier::Tiny {
+                        let region = Region { x0: 0.090, y0: 0.219, x1: 0.164, y1: 0.268 };
+                        let (crop, _, _) = region.crop(&f).unwrap();
+                        let review = vision.review_tiny_line(&crop).unwrap();
+                        assert_eq!(review.text.trim(), "前往比赛");
+                        assert_eq!(vision.ocr_tier(), OcrModelTier::Tiny);
+                    }
+                    let via_detector = recover(&f, &obs, request, |crop| vision.recognize_field(crop).ok());
+                    assert_eq!(via_detector.as_ref().map(|w| w.text.as_str()), Some(expected));
                     let words = found.iter().cloned().collect::<Vec<_>>();
                     assert_eq!(crate::probes::go_focused(&f, &words), path == "user_focus_go.png", "{tier:?} {path} {found:?}");
                 }

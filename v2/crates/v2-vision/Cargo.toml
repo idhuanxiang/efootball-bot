@@ -5,6 +5,7 @@ edition = "2021"
 description = "efootball-bot v2 视觉层：进程内 Rust OCR、YOLO26n 与 DXGI/WGC 捕获"
 
 [dependencies]
+rayon = "1.12"
 # 通过 Rust 库复用 YOLO、捕获和图像类型。
 vision-svc = { path = "../../../rust/vision-svc" }
 # OCR 检测和识别会话与 YOLO 共用 ONNX Runtime。

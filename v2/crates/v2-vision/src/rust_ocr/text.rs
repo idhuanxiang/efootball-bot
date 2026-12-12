@@ -33,7 +33,7 @@ impl Components {
         Self { tiny, ..Self::default() }
     }
 
-    pub fn detect(&mut self, values: &[f32], w: usize, h: usize, scale: (f32, f32), out: &mut Vec<TextBox>) {
+    pub fn detect(&mut self, values: &[f32], w: usize, h: usize, scale: (f32, f32), field: bool, out: &mut Vec<TextBox>) {
         let (sx, sy) = scale;
         out.clear();
         self.mask.clear();
@@ -67,7 +67,7 @@ impl Components {
             // Weak components often come from the artwork behind the menus.
             // Use a higher floor for short components before running the recognizer.
             let short = (bottom - top + 1) as f32 * sy < 9.0;
-            let threshold = if short {
+            let threshold = if short && !field {
                 if self.tiny { 0.65 } else { 0.67 }
             } else {
                 0.55
@@ -269,10 +269,15 @@ mod tests {
                 map[y * 8 + x] = 0.9;
             }
         }
-        detector.detect(&map, 8, 8, (2.0, 2.0), &mut boxes);
+        detector.detect(&map, 8, 8, (2.0, 2.0), false, &mut boxes);
         assert_eq!(boxes.len(), 1);
         assert!(boxes[0].x0 < 4.0 && boxes[0].x1 > 8.0);
-        detector.detect(&[0.0; 64], 8, 8, (2.0, 2.0), &mut boxes);
+        for value in &mut map { if *value > 0.0 { *value = 0.60; } }
+        detector.detect(&map, 8, 8, (2., 2.), false, &mut boxes);
+        assert!(boxes.is_empty(), "artwork on a full frame");
+        detector.detect(&map, 8, 8, (2., 2.), true, &mut boxes);
+        assert_eq!(boxes.len(), 1, "small text in a known field");
+        detector.detect(&[0.0; 64], 8, 8, (2.0, 2.0), false, &mut boxes);
         assert!(boxes.is_empty());
     }
 }

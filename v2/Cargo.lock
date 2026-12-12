@@ -4585,6 +4585,7 @@ version = "0.1.0"
 dependencies = [
  "jpeg-decoder",
  "ort",
+ "rayon",
  "v2-core",
  "vision-svc",
 ]

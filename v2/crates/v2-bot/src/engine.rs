@@ -2016,6 +2016,7 @@ impl BotEngine {
                 }
                 progress::Status::Stop(evidence) => {
                     self.input_not_responding = true;
+                    self.failure_dump_requested = true;
                     self.stopped = true;
                     self.stop_note = Some(format!("{INPUT_DEAD_NOTE} 观测：{evidence}"));
                     return BotAction::Nothing;
@@ -2664,7 +2665,9 @@ impl BotEngine {
             && self.static_ocr_pixels.as_ref().is_some_and(|(shape, pixels)| {
                 *shape == (frame.w, frame.h, frame.stride) && pixels == &frame.bgra
             });
-        let reuse_static = reuse_static && !self.progress.refresh_due(Instant::now());
+        let retry_menu = reuse_static && self.progress.refresh_due(Instant::now());
+        let ocr_due_for_input = ocr_due || retry_menu || input_due || self.pending_ui_refresh;
+        let reuse_static = reuse_static && !retry_menu;
         let ocr_due = ocr_due || (periodic && !reuse_static);
         if ocr_due {
             self.static_ocr_pixels = None;
@@ -2682,8 +2685,18 @@ impl BotEngine {
         let mut fresh_ocr = false;
         let words = if ocr_due {
             let started = Instant::now();
-            let result = vision.recognize(&frame.as_bgra());
+            let incremental = !ocr_due_for_input && !self.collection_guard && !mostly_black
+                && !popup_or_transition && cue.is_none() && self.ocr_stale_failures == 0
+                && matches!(self.last_page, PageKind::MainMenu | PageKind::MatchHub | PageKind::LeaguePage);
+            let result = vision.recognize_frame(&frame.as_bgra(), incremental);
             self.last_ocr_cost = Some(started.elapsed());
+            if self.perf_trace_sink.is_some() && result.is_ok() && self.last_ocr_cost.is_some_and(|d| d >= Duration::from_secs(1)) {
+                if let Some(t) = vision.ocr_timings() {
+                    self.emit_perf_trace(&format!("[OCR 慢帧] 预处理 {}ms 检测 {}ms 检测框 {}ms 识别 {}ms 复核 {}ms 复用 {}/{}",
+                        t.preprocess.as_millis(), t.detect.as_millis(), t.boxes.as_millis(),
+                        t.recognize.as_millis(), t.reread.as_millis(), t.cached, t.lines));
+                }
+            }
             self.last_full_ocr_cost = self.last_ocr_cost;
             match result {
                 Ok(words) => {
@@ -5487,6 +5500,8 @@ mod tests {
         assert!(engine.is_stopped());
         let note = engine.take_stop_note().expect("progress stop records its trigger");
         assert!(note.contains("原因未确认") && note.contains("3 次操作"));
+        assert!(engine.take_failure_dump_request());
+        assert!(!engine.take_failure_dump_request());
         assert!(!note.contains("Steam Input") && !note.contains("没有收到任何"));
     }
 }
