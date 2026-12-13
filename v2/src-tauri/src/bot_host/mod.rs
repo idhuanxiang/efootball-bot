@@ -531,6 +531,9 @@ pub struct BotStatus {
     pub config_applied: Option<ConfigApplyStatus>,
     pub capture_active: Option<&'static str>,
     pub ocr_tier_active: Option<&'static str>,
+    pub inference_backend_active: Option<&'static str>,
+    pub inference_threads_active: Option<usize>,
+    pub inference_fallback_cpu: bool,
     pub stopped: bool,
     pub active_scenario: Option<String>,
     pub matches_done: u32,
@@ -621,9 +624,11 @@ pub struct LanStatus {
 }
 
 /// G29：LAN 服务的控制句柄（只带 Arc；与 GUI 命令共用同一套自由函数）。
+#[derive(Clone)]
 pub(crate) struct LanControl {
     pub state: Arc<Mutex<HostState>>,
     pub notify: Arc<Feed>,
+    pub frame_ring: frame_ring::FrameRing,
 }
 
 /// 状态快照的自由函数版（GUI 命令与 LAN 服务共用；见 `BotHost::status`）。
@@ -648,6 +653,9 @@ fn status_snapshot(state: &Arc<Mutex<HostState>>) -> BotStatus {
         config_applied: st.config_applied.clone(),
         capture_active: st.capture_active,
         ocr_tier_active: st.ocr_tier_active,
+        inference_backend_active: st.inference_backend_active,
+        inference_threads_active: st.inference_threads_active,
+        inference_fallback_cpu: st.inference_fallback_cpu,
         stopped: st.rotation_owner.is_none()
             && (st.engine_stopped || (st.active_scenario.is_some() && !st.running)),
         active_scenario: st.active_scenario.clone(),
@@ -930,6 +938,9 @@ fn stop_inner_with_timeout(
     st.pending_hot_config = None;
     st.config_pending = false;
     st.pending_scenario = None;
+    st.inference_backend_active = None;
+    st.inference_threads_active = None;
+    st.inference_fallback_cpu = false;
     st.pause_signal.store(false, Ordering::Release);
     let handle = st.worker.take();
     drop(st);
@@ -1049,6 +1060,26 @@ pub(crate) fn ctl_status(ctrl: &LanControl) -> BotStatus {
 
 pub(crate) fn ctl_logs(ctrl: &LanControl, limit: usize) -> Vec<LogEntry> {
     logs_inner(&ctrl.state, limit)
+}
+
+pub(crate) fn ctl_preview(ctrl: &LanControl) -> Result<PreviewFrameDto, String> {
+    let screen = lock(&ctrl.state).last_screen.clone();
+    let frame = ctrl
+        .frame_ring
+        .lock()
+        .ok()
+        .and_then(|ring| ring.latest.clone());
+    match frame {
+        Some(f) => Ok(PreviewFrameDto {
+            png_base64: base64_encode(f.png().ok_or("预览帧编码失败")?),
+            width: f.width,
+            height: f.height,
+            black: f.black,
+            at: chrono::DateTime::<chrono::Utc>::from(f.at).to_rfc3339(),
+            screen,
+        }),
+        None => Err("暂无预览帧（挂机未启动或尚未收到第一帧）".to_string()),
+    }
 }
 
 /// 模块清单条目（直接取 `v2_bot::scenarios::MODULES`）。
@@ -1321,6 +1352,9 @@ pub(crate) struct HostState {
     worker_activity: WorkerActivity,
     capture_active: Option<&'static str>,
     ocr_tier_active: Option<&'static str>,
+    inference_backend_active: Option<&'static str>,
+    inference_threads_active: Option<usize>,
+    inference_fallback_cpu: bool,
     pending_scenario: Option<String>,
     engine_stopped: bool,
     /// G15/G23：满级检出数、AI 天梯组别与评分的缓存（worker 每拍写回，
@@ -1410,6 +1444,9 @@ impl Default for HostState {
             worker_activity: WorkerActivity::Waiting,
             capture_active: None,
             ocr_tier_active: None,
+            inference_backend_active: None,
+            inference_threads_active: None,
+            inference_fallback_cpu: false,
             pending_scenario: None,
             engine_stopped: false,
             maxed_count: 0,
@@ -1961,6 +1998,7 @@ impl BotHost {
         LanControl {
             state: Arc::clone(&self.state),
             notify: Arc::clone(&self.notify),
+            frame_ring: Arc::clone(&self.frame_ring),
         }
     }
 
@@ -2317,6 +2355,9 @@ fn finish_worker(state: &Arc<Mutex<HostState>>, stop: &Arc<AtomicBool>, reason: 
     st.pending_hot_config = None;
     st.config_pending = false;
     st.pending_scenario = None;
+    st.inference_backend_active = None;
+    st.inference_threads_active = None;
+    st.inference_fallback_cpu = false;
     st.pause_signal.store(false, Ordering::Release);
     // 热键随会话结束注销（引擎自停/panic 路径不走 `stop_inner`，旧实例
     // 留在这里会占着 `hook_shared`，挡下一次 `register_hotkey`）。
@@ -2850,6 +2891,44 @@ pub fn lan_status(host: State<'_, BotHost>) -> LanStatus {
 #[tauri::command(rename_all = "snake_case")]
 pub fn get_logs(host: State<'_, BotHost>, limit: usize) -> Vec<LogEntry> {
     host.logs(limit)
+}
+
+pub(crate) fn ensure_lexicon_override_template(data_dir: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(data_dir).map_err(|e| format!("创建数据目录失败：{e}"))?;
+    let path = data_dir.join("lexicon-overrides.json");
+    if !path.exists() {
+        let template = "{\n  \"phrase_aliases\": {},\n  \"extra_lexicon\": [],\n  \"never_rewrite\": []\n}\n";
+        std::fs::write(&path, template).map_err(|e| format!("创建词典模板失败：{e}"))?;
+    }
+    Ok(path)
+}
+
+/// 打开外部词典覆盖文件（不存在时自动生成空模板）。
+#[tauri::command(rename_all = "snake_case")]
+pub fn lexicon_overrides_open(host: State<'_, BotHost>) -> Result<crate::tools::OkMessage, String> {
+    let path = ensure_lexicon_override_template(&host.data_dir)?;
+    let display = path.display().to_string();
+    crate::tools::open_path(display.clone(), false)?;
+    Ok(crate::tools::OkMessage {
+        ok: true,
+        message: format!("已打开词典覆盖文件：{display}"),
+    })
+}
+
+/// 立即重载外部词典覆盖规则（无需重启）。
+#[tauri::command(rename_all = "snake_case")]
+pub fn lexicon_overrides_reload(host: State<'_, BotHost>) -> Result<crate::tools::OkMessage, String> {
+    let count = v2_bot::ocr_norm::load_lexicon_overrides(&host.data_dir)?;
+    let msg = if count == 0 {
+        "词典覆盖规则已重载（当前 0 条，仅使用内置词典）".to_string()
+    } else {
+        format!("已重载外部词典覆盖规则：{count} 条")
+    };
+    host.log("info", format!("[词典] {msg}"));
+    Ok(crate::tools::OkMessage {
+        ok: true,
+        message: msg,
+    })
 }
 
 

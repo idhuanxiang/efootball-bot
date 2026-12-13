@@ -205,6 +205,7 @@ export const ROW_TAB: Record<string, SettingsTabId> = {
   "ocr-interval": "capture",
   "ocr-perf": "capture",
   "desktop-smooth-mode": "capture",
+  "lexicon-overrides": "capture",
   "preview-interval": "capture",
   motion: "capture",
   "pad-backend": "pad",

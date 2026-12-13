@@ -1126,6 +1126,9 @@ fn worker_loop_windows(deps: LoopDeps) {
             v2_core::config::OcrModelTier::Small => "Small",
             _ => "未知",
         });
+        st.inference_backend_active = Some(vision.effective_backend_label());
+        st.inference_threads_active = Some(vision.inference_threads_active());
+        st.inference_fallback_cpu = vision.fell_back_to_cpu();
     }
     let (engine_stopped, reason) = worker_loop_windows_tick(
         &engine,
@@ -2152,12 +2155,22 @@ fn worker_loop_windows_tick(
                     format!("比赛开始（累计开赛 {} 场）", counters.9),
                 );
             }
-            // G24：契约 4 触发 → 还原停靠（盲视/黑帧），本会话不再重停靠（WGC 进程内可抓屏外窗口，不因过场黑屏误退停靠）。
-            if park_restore && !tick.backend_wgc {
+            // G24：契约 4 触发 → 还原停靠（盲视/黑帧），本会话不再重停靠；
+            // 普通 WGC 屏外停靠允许过场黑屏不误退，但实验性透明穿透停靠出现连续黑帧时自动还原。
+            let transparent_park =
+                matches!(tick.park_target, parker::ParkTarget::TransparentClickThrough);
+            if park_restore && (!tick.backend_wgc || transparent_park) {
                 if let Some(p) = tick.parker.take() {
                     drop(p);
                     tick.blind_unparked = true;
-                    lock(state).push_log("info", "停靠盲视：已还原游戏窗口（本会话不再停靠）");
+                    lock(state).push_log(
+                        if transparent_park { "warn" } else { "info" },
+                        if transparent_park {
+                            "透明穿透停靠出现连续黑帧：已自动还原游戏窗口（本会话不再透明穿透停靠，建议切回普通屏外停靠）"
+                        } else {
+                            "停靠盲视：已还原游戏窗口（本会话不再停靠）"
+                        },
+                    );
                 }
             }
             // G39 + G25-②: snapshot only. PNG encoding and all disk I/O

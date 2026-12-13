@@ -426,6 +426,8 @@ fn main() {
             bot_host::lan_start,
             bot_host::lan_stop,
             bot_host::lan_status,
+            bot_host::lexicon_overrides_open,
+            bot_host::lexicon_overrides_reload,
             fastgithub::fastgithub_apply,
             fastgithub::fastgithub_verify,
             fastgithub::fastgithub_restore,

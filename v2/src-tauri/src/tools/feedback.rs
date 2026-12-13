@@ -22,10 +22,22 @@ pub(super) struct Snapshot {
     logs: Vec<LogEntry>,
     pub logs_read_at: DateTime<Utc>,
     performance: Option<String>,
+    parking_mode: &'static str,
+    desktop_smooth_mode: bool,
 }
 
 impl Snapshot {
     pub fn capture(host: &BotHost) -> Self {
+        let cfg = host.load_config();
+        let parking_mode = if !cfg.background_parking.enabled {
+            "关闭"
+        } else if cfg.virtual_display_park.enabled {
+            "虚拟显示器"
+        } else if cfg.background_parking.transparent_click_through {
+            "透明穿透（实验性）"
+        } else {
+            "屏外停靠"
+        };
         Self {
             at: Utc::now(),
             status: host.status(),
@@ -34,6 +46,8 @@ impl Snapshot {
             logs: host.logs(500),
             logs_read_at: Utc::now(),
             performance: host.performance_summary(),
+            parking_mode,
+            desktop_smooth_mode: cfg.ocr_perf.desktop_smooth_mode,
         }
     }
 
@@ -234,9 +248,10 @@ impl Snapshot {
                 focus(n.focus_before), focus(n.focus_after), n.dequeue_to_pad_ms.map_or("未知".into(), |d| format!("{d} ms")), delta.map_or("未知".into(), |d| format!("{d} ms")), n.ignored_frames,
                 if n.observed.is_some() { n.ocr_words.to_string() } else { "未知".into() })
         }).collect::<Vec<_>>();
-        let guide = format!("{public}\n最近页面或焦点变化：{last_change}\n用户说明：{}\n停止原因：{}\n已完成 {} 场 · 截图 {} · 性能记录 {}\n\n{summary}\n最近导航（新到旧，物品列表焦点为绝对行号，帧间隔不等于按键响应时间）\n{}\n\n最近警告和错误（新到旧，可能跨会话）\n{}\n\n按时间查 timeline.json，按帧号查 navigation.json。预览和日志独立采集，未校验为同一时刻。分享前请检查隐私。",
+        let guide = format!("{public}\n最近页面或焦点变化：{last_change}\n用户说明：{}\n停止原因：{}\n已完成 {} 场 · 截图 {} · 性能记录 {}\n运行配置：停靠 {} · 桌面流畅优先 {}\n\n{summary}\n最近导航（新到旧，物品列表焦点为绝对行号，帧间隔不等于按键响应时间）\n{}\n\n最近警告和错误（新到旧，可能跨会话）\n{}\n\n按时间查 timeline.json，按帧号查 navigation.json。预览和日志独立采集，未校验为同一时刻。分享前请检查隐私。",
             note.unwrap_or("无"), status.stop_reason.as_deref().unwrap_or("无"), status.matches_done,
             if has_screenshot {"有"} else {"无"}, if self.performance.is_some() {"有"} else {"无"},
+            self.parking_mode, if self.desktop_smooth_mode {"开"} else {"关"},
             if recent.is_empty() {"无".into()} else {recent.join("\n")},
             if alerts.is_empty() {"无".into()} else {alerts.join("\n")});
         save("00-start-here.txt", &guide)?;
@@ -247,6 +262,7 @@ impl Snapshot {
                 "width":p.width,"height":p.height,"black":p.black})),
             "scenario":status.active_scenario,"phase":status.session_phase,"started_at_ms":status.started_at_ms,
             "capture":status.capture_active,"ocr":status.ocr_tier_active,"warnings":status.warnings,
+            "parking_mode":self.parking_mode,"desktop_smooth_mode":self.desktop_smooth_mode,
             "match_id":status.match_id,"config_pending":status.config_pending,"stop_reason":status.stop_reason,
             "events":events
         }));
@@ -328,6 +344,10 @@ mod tests {
         assert!(public.contains(group));
         assert!(timeline["last_change_frame"].is_null());
         assert_eq!(timeline["has_screenshot"], false);
+        assert!(timeline["parking_mode"].is_string());
+        assert!(timeline["desktop_smooth_mode"].is_boolean());
+        let guide = fs::read_to_string(base.join("00-start-here.txt")).unwrap();
+        assert!(guide.contains("运行配置：停靠"));
         assert!(!base.join("screenshot.png").exists());
         drop(host);
         let _ = fs::remove_dir_all(base);

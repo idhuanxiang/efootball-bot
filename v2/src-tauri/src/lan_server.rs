@@ -19,7 +19,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::bot_host::{
-    ctl_logs, ctl_pause, ctl_resume, ctl_status, ctl_step, ctl_stop, LanControl,
+    ctl_logs, ctl_pause, ctl_preview, ctl_resume, ctl_status, ctl_step, ctl_stop, LanControl,
 };
 
 /// 默认端口（C# `MonitorServer.DefaultPort = 18321`）。
@@ -223,7 +223,7 @@ struct ConnectionSlot(Arc<AtomicUsize>);
 
 impl ConnectionSlot {
     fn acquire(active: &Arc<AtomicUsize>) -> Option<Self> {
-        active.fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+        active.try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
             (count < MAX_ACTIVE_CONNECTIONS).then_some(count + 1)
         }).ok()?;
         Some(Self(Arc::clone(active)))
@@ -481,6 +481,19 @@ fn handle_connection(
             let body = serde_json::to_string(&logs).unwrap_or_else(|_| "[]".to_string());
             respond(&mut stream, 200, "application/json", &body);
         }
+        ("GET", "/api/preview") => {
+            if let Some((code, msg)) = authorize(&req, token, false) {
+                respond(&mut stream, code, "application/json", &json_err(&msg));
+                return;
+            }
+            match ctl_preview(ctrl) {
+                Ok(dto) => {
+                    let body = serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
+                    respond(&mut stream, 200, "application/json", &body);
+                }
+                Err(msg) => respond(&mut stream, 404, "application/json", &json_err(&msg)),
+            }
+        }
         ("POST", "/api/command") => {
             if let Some((code, msg)) = authorize(&req, token, true) {
                 respond(&mut stream, code, "application/json", &json_err(&msg));
@@ -600,6 +613,15 @@ pre{margin:8px 0 0;padding:10px;border-radius:6px;background:var(--code);overflo
   </div>
 </section>
 
+<section class="card" aria-label="实时画面">
+  <div class="head" style="margin-bottom:8px">
+    <h2 class="section-title" style="margin:0">实时画面（按需刷新）</h2>
+    <button id="btn-preview" type="button" onclick="refreshPreview()">刷新画面</button>
+  </div>
+  <div id="preview-meta" class="hint" style="margin:0 0 8px">点击「刷新画面」获取最新预览帧（不自动轮询）</div>
+  <img id="preview-img" alt="实时画面预览" decoding="async" style="display:none;max-width:100%;border-radius:6px;border:1px solid var(--border)">
+</section>
+
 <section class="card" aria-label="最近异常">
   <h2 class="section-title">最近异常</h2>
   <div id="issue-container" class="issue-box ok">
@@ -697,7 +719,10 @@ function renderStatus(s) {
     setText('v-maxed', String(s.maxed_count || 0));
     const cap = s.capture_active || '-';
     const ocr = s.ocr_tier_active || '-';
-    setText('v-engine', cap + ' / ' + ocr);
+    const inf = s.inference_backend_active
+        ? (' · ' + s.inference_backend_active + (s.inference_threads_active ? '(' + s.inference_threads_active + 'T)' : ''))
+        : '';
+    setText('v-engine', cap + ' / ' + ocr + inf);
     setText('v-screen', s.current_screen || '-');
     setText('v-action', s.last_action || '-');
     const stopWrap = document.getElementById('stop-reason-wrap');
@@ -772,6 +797,25 @@ async function refreshLogs() {
         const logs = await fetchJson('/api/log?limit=40', {headers: headers()});
         renderLogs(logs);
     } catch (_) {}
+}
+async function refreshPreview() {
+    const meta = document.getElementById('preview-meta');
+    const img = document.getElementById('preview-img');
+    if (meta) meta.textContent = '正在获取画面…';
+    try {
+        const p = await fetchJson('/api/preview', {headers: headers()});
+        if (img && p && p.png_base64) {
+            img.src = 'data:image/png;base64,' + p.png_base64;
+            img.style.display = 'block';
+        }
+        if (meta && p) {
+            const scr = p.screen ? (' · 画面：' + p.screen) : '';
+            const blk = p.black ? ' · 黑帧' : '';
+            meta.textContent = (p.width || 0) + '×' + (p.height || 0) + scr + blk + ' · ' + (p.at || '');
+        }
+    } catch (e) {
+        if (meta) meta.textContent = '暂无画面：' + (e && e.message ? e.message : '获取失败');
+    }
 }
 async function refresh() {
     try {
@@ -947,7 +991,8 @@ mod tests {
     #[test]
     fn lan_landing_shell_contains_step_issue_and_log_sections() {
         let host = BotHost::new();
-        let mut srv = LanServer::start(host.lan_control(), 0, "SecretToken99".to_string())
+        let ctrl = host.lan_control();
+        let mut srv = LanServer::start(ctrl.clone(), 0, "SecretToken99".to_string())
             .expect("应能起 LAN 服务");
         let (code, html) = get(srv.port(), "/", None);
         assert_eq!(code, 200);
@@ -960,6 +1005,22 @@ mod tests {
         let (log_code, log_body) = get(srv.port(), "/api/log?limit=10", None);
         assert_eq!(log_code, 200);
         assert!(log_body.trim_start().starts_with('['));
+
+        let (prev_empty_code, prev_empty_body) = get(srv.port(), "/api/preview", None);
+        assert_eq!(prev_empty_code, 404);
+        assert!(prev_empty_body.contains("暂无预览帧"));
+
+        let frame = crate::frame_ring::LatestFrame::new(
+            vec![255, 255, 255],
+            1,
+            1,
+            false,
+            std::time::SystemTime::now(),
+        );
+        ctrl.frame_ring.lock().unwrap().latest = Some(std::sync::Arc::new(frame));
+        let (prev_code, prev_body) = get(srv.port(), "/api/preview", None);
+        assert_eq!(prev_code, 200);
+        assert!(prev_body.contains("png_base64"));
         srv.stop();
     }
 }

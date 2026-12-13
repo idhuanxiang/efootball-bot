@@ -52,6 +52,9 @@ export interface BotStatus {
   config_pending?: boolean;
   capture_active?: string | null;
   ocr_tier_active?: string | null;
+  inference_backend_active?: string | null;
+  inference_threads_active?: number | null;
+  inference_fallback_cpu?: boolean;
   config_applied?: {
     revision: number;
     applied: string[];
@@ -873,6 +876,14 @@ export async function detectGamePath(): Promise<GamePathResult> {
 
 export async function openPath(path: string, reveal: boolean): Promise<OkMessage> {
   return call<OkMessage>("open_path", { path, reveal });
+}
+
+export async function openLexiconOverrides(): Promise<OkMessage> {
+  return call<OkMessage>("lexicon_overrides_open");
+}
+
+export async function reloadLexiconOverrides(): Promise<OkMessage> {
+  return call<OkMessage>("lexicon_overrides_reload");
 }
 
 export async function openUrl(url: string): Promise<OkMessage> {

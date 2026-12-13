@@ -918,3 +918,24 @@ fn match_summary_dto_converts_from_v2_net() {
     assert_eq!(dto.tcping_ms, 41);
     assert_eq!(dto.grade, "优秀");
 }
+
+#[test]
+fn ensure_lexicon_override_template_creates_valid_json_without_overwriting() {
+    let dir = std::env::temp_dir().join(format!("v2-lex-tmpl-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let path = ensure_lexicon_override_template(&dir).unwrap();
+    assert!(path.is_file());
+    let first = fs::read_to_string(&path).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&first).unwrap();
+    assert!(parsed.get("phrase_aliases").is_some());
+    assert!(parsed.get("extra_lexicon").is_some());
+    assert!(parsed.get("never_rewrite").is_some());
+
+    fs::write(&path, "{\"phrase_aliases\":{\"甲\":\"乙\"}}\n").unwrap();
+    let _ = ensure_lexicon_override_template(&dir).unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "{\"phrase_aliases\":{\"甲\":\"乙\"}}\n"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

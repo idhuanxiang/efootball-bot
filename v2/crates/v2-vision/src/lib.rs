@@ -727,6 +727,25 @@ impl Vision {
         )
     }
 
+    #[must_use]
+    pub const fn inference_threads_active(&self) -> usize {
+        self.threads
+    }
+
+    #[must_use]
+    pub const fn effective_backend_label(&self) -> &'static str {
+        match self.yolo_ep {
+            Some(Ep::Dml) => "DirectML",
+            Some(Ep::Cuda) => "CUDA",
+            _ => "CPU",
+        }
+    }
+
+    #[must_use]
+    pub fn fell_back_to_cpu(&self) -> bool {
+        self.requested_ep != Ep::Cpu && self.yolo_ep != Some(self.requested_ep)
+    }
+
     /// 是否已成功加载 OCR 引擎。
     #[must_use]
     pub const fn has_ocr(&self) -> bool {

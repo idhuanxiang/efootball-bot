@@ -91,7 +91,6 @@ export const PreviewPanel = memo(function PreviewPanel({
     statusRef.current = null;
     statusReadAt.current = null;
     setStatus(null);
-    setFrame(null);
     setError(null);
   }, [captureEpoch, frameReader]);
 
@@ -448,6 +447,7 @@ export const PreviewPanel = memo(function PreviewPanel({
         <img
           src={`data:image/png;base64,${frame.png_base64}`}
           alt={`游戏预览帧 ${frame.at}`}
+          decoding="async"
           className="block h-full w-full object-contain"
         />
       ) : (

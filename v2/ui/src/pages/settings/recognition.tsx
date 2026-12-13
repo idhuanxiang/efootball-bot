@@ -1,5 +1,7 @@
+import { useState } from "react";
+import { friendlyInvokeError, openLexiconOverrides, reloadLexiconOverrides } from "../../api";
 import { useBotStatus } from "../../botStatus";
-import { Dropdown, NumberField, Toggle } from "../../components/ui";
+import { Dropdown, GhostButton, NumberField, Toggle } from "../../components/ui";
 import type { RowDef } from "./helpers";
 import { Select } from "./fields";
 
@@ -29,9 +31,21 @@ export function SettingsApplyStatus() {
     <div className="text-sm text-sec" role="status">
       {status.capture_active && <span>当前捕获 {status.capture_active.toUpperCase()} · </span>}
       {status.ocr_tier_active && <span>OCR {status.ocr_tier_active} · </span>}
+      {status.inference_backend_active && (
+        <span>
+          推理 {status.inference_backend_active}
+          {status.inference_threads_active ? `（${status.inference_threads_active} 线程）` : ""}
+          {" · "}
+        </span>
+      )}
       <span>暂停／停止 {status.hotkey_active ?? "关闭"}</span>
       {status.resume_hotkey_active && <span> · 继续 {status.resume_hotkey_active}</span>}
       {status.config_pending ? <span> · 等待后台应用设置</span> : null}
+      {status.inference_fallback_cpu && (
+        <span className="block" style={{ color: "var(--warn)" }}>
+          DirectML 不可用，已回退 CPU 推理；若感觉桌面或鼠标卡顿，建议开启下方「桌面流畅优先」
+        </span>
+      )}
       {status.config_applied?.error ? <span className="block" style={{ color: "var(--warn)" }}>{status.config_applied.error}</span> : null}
       {!!status.config_applied?.needs_restart.length && (
         <span className="block">
@@ -39,6 +53,53 @@ export function SettingsApplyStatus() {
         </span>
       )}
     </div>
+  );
+}
+
+function LexiconOverridesControl() {
+  const [msg, setMsg] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const handleOpen = async () => {
+    setBusy(true);
+    try {
+      const res = await openLexiconOverrides();
+      setMsg(res.message);
+    } catch (err) {
+      setMsg(friendlyInvokeError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReload = async () => {
+    setBusy(true);
+    try {
+      const res = await reloadLexiconOverrides();
+      setMsg(res.message);
+    } catch (err) {
+      setMsg(friendlyInvokeError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <span className="flex min-w-0 max-w-full flex-col items-end gap-1.5">
+      <span className="flex flex-wrap items-center justify-end gap-2">
+        <GhostButton disabled={busy} onClick={() => void handleOpen()}>
+          打开/生成模板
+        </GhostButton>
+        <GhostButton disabled={busy} onClick={() => void handleReload()}>
+          立即重载
+        </GhostButton>
+      </span>
+      {msg && (
+        <span className="max-w-xs break-all text-right text-xs" style={{ color: "var(--text-muted)" }}>
+          {msg}
+        </span>
+      )}
+    </span>
   );
 }
 
@@ -172,5 +233,13 @@ export const recognitionRows: RowDef[] = [
         }
       />
     ),
+  },
+  {
+    id: "lexicon-overrides",
+    section: "捕获与识别",
+    title: "外部词典与纠错覆盖",
+    desc: "在数据目录维护 lexicon-overrides.json（支持 phrase_aliases、extra_lexicon、never_rewrite），游戏微调文案时无需重新编译，修改后点击「立即重载」即时生效。",
+    keywords: "词典 热更 覆盖 lexicon overrides phrase 别名 重载",
+    render: () => <LexiconOverridesControl />,
   },
 ];
