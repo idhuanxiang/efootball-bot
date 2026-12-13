@@ -631,6 +631,61 @@ pub(crate) struct LanControl {
     pub frame_ring: frame_ring::FrameRing,
 }
 
+/// 判断一条日志是否属于真正影响挂机、需要用户关注的「最近异常」。
+/// 屏蔽不影响挂机主流程的辅助/兜底警告（如托盘最小化失败、静音失败、词典同步、
+/// 虚拟显示器回退、对局归档/统计写盘警告、以及正在自愈中的过渡提示），并由
+/// `latest_recent_issue` 限定在当前会话边界内，避免旧会话告警跨局残留。
+pub(crate) fn is_actionable_recent_issue(entry: &LogEntry) -> bool {
+    match entry.level.as_str() {
+        "error" => true,
+        "warn" => {
+            let m = entry.message.as_str();
+            const IGNORED_PATTERNS: &[&str] = &[
+                "静音",
+                "取消静音",
+                "音频",
+                "异常转储已保存",
+                "诊断已跳过",
+                "诊断写盘失败",
+                "对局未归档",
+                "每日统计",
+                "对局归档",
+                "清理场次记录",
+                "保存场次记录",
+                "旧版统计迁移",
+                "最小化到托盘失败",
+                "LAN 监控",
+                "[词典]",
+                "停机时虚拟手柄提交失败",
+                "虚拟显示器不可用，已回退",
+                "停靠失败（继续前台挂机）",
+                "自动拉起游戏失败（挂机继续）",
+                "重启放弃后重新停靠失败",
+                "重启后重新停靠失败",
+                "菜单停滞复核失败，保留原捕获会话",
+                "等待首张可用画面",
+                "本周巡回活动已完成",
+                "已达到目标",
+                "用户手动停止",
+            ];
+            !IGNORED_PATTERNS.iter().any(|pat| m.contains(pat))
+        }
+        _ => false,
+    }
+}
+
+fn latest_recent_issue(logs: &VecDeque<LogEntry>) -> Option<LogEntry> {
+    for entry in logs.iter().rev() {
+        if entry.kind.as_deref() == Some("lifecycle") && entry.action.as_deref() == Some("start") {
+            break;
+        }
+        if is_actionable_recent_issue(entry) {
+            return Some(entry.clone());
+        }
+    }
+    None
+}
+
 /// 状态快照的自由函数版（GUI 命令与 LAN 服务共用；见 `BotHost::status`）。
 /// 只读缓存，不碰引擎锁——worker 每拍把计数/暂停/停机写回 `HostState`；
 /// 合入修正：旧版这里读引擎锁，与 `bot_status` 缓存读的目标相悖
@@ -665,12 +720,7 @@ fn status_snapshot(state: &Arc<Mutex<HostState>>) -> BotStatus {
         last_action: st.last_action.clone(),
         current_screen: st.last_screen.clone(),
         navigation: st.navigation.back().cloned(),
-        recent_issue: st
-            .logs
-            .iter()
-            .rev()
-            .find(|entry| matches!(entry.level.as_str(), "warn" | "error"))
-            .cloned(),
+        recent_issue: latest_recent_issue(&st.logs),
         last_error: st.last_error.clone(),
         stop_reason: st.stop_reason.clone(),
         match_id: st.current_match_id.clone(),
@@ -1978,6 +2028,31 @@ impl BotHost {
         restore_pads_logged(&self.state, &self.data_dir, trigger);
     }
 
+    /// 若开启了「启动时静默同步词典补丁」，在后台线程拉取远端补丁，不阻塞启动、不弹窗。
+    pub(crate) fn spawn_startup_lexicon_sync(&self) {
+        if !self.load_config().ocr_perf.auto_sync_lexicon {
+            return;
+        }
+        let data_dir = self.data_dir.clone();
+        let state = Arc::clone(&self.state);
+        let _ = thread::Builder::new()
+            .name("lexicon-startup-sync".into())
+            .spawn(move || {
+                let urls = lexicon_sync_urls();
+                match sync_lexicon_overrides_from_urls(&data_dir, &urls) {
+                    Ok((count, _url)) => {
+                        lock(&state).push_log(
+                            "info",
+                            format!("[词典] 启动静默同步成功：已加载 {count} 条规则"),
+                        );
+                    }
+                    Err(e) => {
+                        lock(&state).push_log("warn", format!("[词典] 启动静默同步跳过：{e}"));
+                    }
+                }
+            });
+    }
+
     /// 当前状态快照。`stopped` 的口径：引擎自停，或已有会话但 `running`
     /// 已落（用户点了停止 / 边信道停机）；从未启动过则为 `false`。
     #[must_use]
@@ -2915,6 +2990,62 @@ pub fn lexicon_overrides_open(host: State<'_, BotHost>) -> Result<crate::tools::
     })
 }
 
+const LEXICON_SYNC_URLS: &[&str] = &[
+    "https://raw.githubusercontent.com/idhuanxiang/efootball-bot/main/v2/lexicon-overrides.json",
+    "https://cdn.jsdelivr.net/gh/idhuanxiang/efootball-bot@main/v2/lexicon-overrides.json",
+];
+const LEXICON_SYNC_MAX_BYTES: u64 = 256 * 1024;
+
+pub(crate) fn lexicon_sync_urls() -> Vec<String> {
+    if let Some(custom) = std::env::var("EFOOTBALL_LEXICON_SYNC_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return vec![custom];
+    }
+    LEXICON_SYNC_URLS.iter().map(|s| (*s).to_string()).collect()
+}
+
+pub(crate) fn sync_lexicon_overrides_from_urls(
+    data_dir: &Path,
+    urls: &[String],
+) -> Result<(usize, String), String> {
+    let mut errs = Vec::new();
+    for url in urls {
+        match crate::http_client::http_get_capped(url, 8, LEXICON_SYNC_MAX_BYTES) {
+            Ok(body) => match save_and_reload_lexicon_overrides(data_dir, &body) {
+                Ok(count) => return Ok((count, url.clone())),
+                Err(e) => errs.push(format!("{url}: {e}")),
+            },
+            Err(e) => errs.push(format!("{url}: {e}")),
+        }
+    }
+    Err(format!(
+        "拉取在线词典补丁失败（已尝试 {} 个源）：{}",
+        urls.len(),
+        errs.join("；")
+    ))
+}
+
+pub(crate) fn save_and_reload_lexicon_overrides(data_dir: &Path, raw: &str) -> Result<usize, String> {
+    let _ = v2_bot::ocr_norm::validate_lexicon_overrides_json(raw)?;
+    std::fs::create_dir_all(data_dir).map_err(|e| format!("创建数据目录失败：{e}"))?;
+    let tmp = data_dir.join("lexicon-overrides.json.tmp");
+    let dest = data_dir.join("lexicon-overrides.json");
+    std::fs::write(&tmp, raw).map_err(|e| format!("写入临时词典文件失败：{e}"))?;
+    if let Err(rename_err) = std::fs::rename(&tmp, &dest) {
+        if let Err(copy_err) = std::fs::copy(&tmp, &dest) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!(
+                "替换词典覆盖文件失败（rename: {rename_err}; copy: {copy_err}）"
+            ));
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    v2_bot::ocr_norm::load_lexicon_overrides(data_dir)
+}
+
 /// 立即重载外部词典覆盖规则（无需重启）。
 #[tauri::command(rename_all = "snake_case")]
 pub fn lexicon_overrides_reload(host: State<'_, BotHost>) -> Result<crate::tools::OkMessage, String> {
@@ -2929,6 +3060,32 @@ pub fn lexicon_overrides_reload(host: State<'_, BotHost>) -> Result<crate::tools
         ok: true,
         message: msg,
     })
+}
+
+/// 从远端仓库拉取最新词典覆盖补丁，校验通过后原子替换本地文件并立即热重载。
+#[tauri::command(rename_all = "snake_case")]
+pub async fn lexicon_overrides_sync(app: AppHandle) -> Result<crate::tools::OkMessage, String> {
+    run_blocking(app, move |host| {
+        let urls = lexicon_sync_urls();
+        let (count, _used_url) = sync_lexicon_overrides_from_urls(&host.data_dir, &urls)?;
+        let msg = if count == 0 {
+            "在线词典补丁已同步（当前 0 条，仅使用内置词典）".to_string()
+        } else {
+            format!("已同步并重载在线词典补丁：{count} 条")
+        };
+        host.log("info", format!("[词典] {msg}"));
+        Ok(crate::tools::OkMessage {
+            ok: true,
+            message: msg,
+        })
+    })
+    .await?
+}
+
+/// 返回当前生效的外部词典覆盖规则条数。
+#[tauri::command(rename_all = "snake_case")]
+pub fn lexicon_overrides_status() -> usize {
+    v2_bot::ocr_norm::lexicon_override_count()
 }
 
 

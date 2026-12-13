@@ -939,3 +939,69 @@ fn ensure_lexicon_override_template_creates_valid_json_without_overwriting() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn save_and_reload_lexicon_overrides_validates_before_overwriting() {
+    let dir = std::env::temp_dir().join(format!("v2-lex-sync-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let initial = "{\n  \"version\": 1,\n  \"phrase_aliases\": {\"甲\": \"乙\"},\n  \"extra_lexicon\": [\"赛季巡回\"],\n  \"never_rewrite\": []\n}\n";
+    let count = save_and_reload_lexicon_overrides(&dir, initial).unwrap();
+    assert_eq!(count, 2);
+
+    let dest = dir.join("lexicon-overrides.json");
+    assert_eq!(fs::read_to_string(&dest).unwrap(), initial);
+
+    // Invalid payload must return Err and leave existing file untouched.
+    assert!(save_and_reload_lexicon_overrides(&dir, "{bad json").is_err());
+    assert_eq!(fs::read_to_string(&dest).unwrap(), initial);
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = v2_bot::ocr_norm::load_lexicon_overrides(&dir);
+}
+
+#[test]
+fn lexicon_sync_urls_has_primary_and_cdn_fallback() {
+    assert!(LEXICON_SYNC_URLS.iter().any(|u| u.contains("raw.githubusercontent.com")));
+    assert!(LEXICON_SYNC_URLS.iter().any(|u| u.contains("cdn.jsdelivr.net")));
+}
+
+#[test]
+fn recent_issue_filters_non_impactful_warnings_and_resets_on_new_session() {
+    let state = Arc::new(Mutex::new(HostState::default()));
+
+    // Non-impactful warnings must not pollute recent_issue.
+    {
+        let mut st = lock(&state);
+        st.push_log("warn", "最小化到托盘失败（窗口保持显示）：access denied");
+        st.push_log("warn", "对局未归档（m1）：disk busy");
+        st.push_log("warn", "虚拟显示器不可用，已回退到屏外停靠");
+        st.push_log("warn", "游戏静音失败（不影响挂机）");
+        st.push_log("warn", "[词典] 启动静默同步跳过：network timeout");
+        st.push_log("warn", "捕获停滞：尝试 WGC，等待首张可用画面");
+    }
+    assert!(status_snapshot(&state).recent_issue.is_none());
+
+    // Actionable root-cause or capture verification failure must appear.
+    lock(&state).push_log("warn", "[根因告警] 连续 3 次按键后焦点未移动");
+    let issue = status_snapshot(&state).recent_issue.expect("root cause warning should surface");
+    assert!(issue.message.contains("焦点未移动"));
+
+    // Starting a new session resets stale prior-session issues.
+    lock(&state).push_log_full(
+        "info",
+        LogFields {
+            module: Some("bot_host"),
+            kind: Some("lifecycle"),
+            action: Some("start"),
+            session_id: Some("intl".into()),
+            ..Default::default()
+        },
+        "启动场景 intl",
+    );
+    assert!(status_snapshot(&state).recent_issue.is_none());
+
+    // Errors in the new session always surface.
+    lock(&state).push_log("error", "捕获连续黑帧，请检查游戏窗口");
+    let err_issue = status_snapshot(&state).recent_issue.expect("error should surface");
+    assert_eq!(err_issue.level, "error");
+}

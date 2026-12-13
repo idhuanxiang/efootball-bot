@@ -413,6 +413,8 @@ pub struct OcrPerfConfig {
     pub prefer_int8: bool,
     /// 桌面流畅优先（低占用模式）：限制 CPU 推理线程并关闭 ONNX 忙等自旋。
     pub desktop_smooth_mode: bool,
+    /// 启动时静默同步远端词典补丁（默认关）。
+    pub auto_sync_lexicon: bool,
     /// 未知字段，往返保留。
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -425,6 +427,7 @@ impl Default for OcrPerfConfig {
             line_reread: false,
             prefer_int8: true,
             desktop_smooth_mode: false,
+            auto_sync_lexicon: false,
             extra: Map::new(),
         }
     }
@@ -440,6 +443,7 @@ impl OcrPerfConfig {
             || self.line_reread
             || !self.prefer_int8
             || self.desktop_smooth_mode
+            || self.auto_sync_lexicon
     }
 }
 

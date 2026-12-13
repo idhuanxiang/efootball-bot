@@ -190,16 +190,19 @@ fn normalize_plain(s: &str) -> String {
     out
 }
 
-/// Load optional external lexicon/phrase overrides from `data_dir/lexicon-overrides.json`.
-/// Missing file clears active overrides and returns `Ok(0)`.
-pub fn load_lexicon_overrides(data_dir: &std::path::Path) -> Result<usize, String> {
-    let path = data_dir.join("lexicon-overrides.json");
-    let parsed = match std::fs::read_to_string(&path) {
-        Ok(raw) => serde_json::from_str::<RawLexiconOverrides>(&raw)
-            .map_err(|e| format!("解析词典覆盖文件失败（{}）：{e}", path.display()))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => RawLexiconOverrides::default(),
-        Err(e) => return Err(format!("读取词典覆盖文件失败（{}）：{e}", path.display())),
-    };
+const LEXICON_OVERRIDES_MAX_BYTES: usize = 256 * 1024;
+
+fn parse_lexicon_overrides(raw: &str) -> Result<LexiconOverrides, String> {
+    if raw.len() > LEXICON_OVERRIDES_MAX_BYTES {
+        return Err("词典覆盖文件超过 256 KB 上限".to_string());
+    }
+    let val = serde_json::from_str::<serde_json::Value>(raw)
+        .map_err(|e| format!("解析词典覆盖 JSON 失败：{e}"))?;
+    if !val.is_object() {
+        return Err("词典覆盖文件根节点必须是 JSON 对象".to_string());
+    }
+    let parsed = serde_json::from_value::<RawLexiconOverrides>(val)
+        .map_err(|e| format!("解析词典覆盖字段失败：{e}"))?;
     let mut next = LexiconOverrides::default();
     for item in parsed.extra_lexicon {
         let norm = normalize_plain(&item);
@@ -220,6 +223,35 @@ pub fn load_lexicon_overrides(data_dir: &std::path::Path) -> Result<usize, Strin
             next.phrase_aliases.push((w, r));
         }
     }
+    Ok(next)
+}
+
+/// Validate a lexicon overrides JSON payload without modifying global state.
+/// Returns the total number of normalized rules (`extra_lexicon + never_rewrite + phrase_aliases`).
+pub fn validate_lexicon_overrides_json(raw: &str) -> Result<usize, String> {
+    let parsed = parse_lexicon_overrides(raw)?;
+    Ok(parsed.extra_lexicon.len() + parsed.never_rewrite.len() + parsed.phrase_aliases.len())
+}
+
+/// Return the number of currently active external lexicon override rules.
+#[must_use]
+pub fn lexicon_override_count() -> usize {
+    overrides_store()
+        .read()
+        .map(|g| g.extra_lexicon.len() + g.never_rewrite.len() + g.phrase_aliases.len())
+        .unwrap_or(0)
+}
+
+/// Load optional external lexicon/phrase overrides from `data_dir/lexicon-overrides.json`.
+/// Missing file clears active overrides and returns `Ok(0)`.
+pub fn load_lexicon_overrides(data_dir: &std::path::Path) -> Result<usize, String> {
+    let path = data_dir.join("lexicon-overrides.json");
+    let next = match std::fs::read_to_string(&path) {
+        Ok(raw) => parse_lexicon_overrides(&raw)
+            .map_err(|e| format!("加载词典覆盖文件失败（{}）：{e}", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => LexiconOverrides::default(),
+        Err(e) => return Err(format!("读取词典覆盖文件失败（{}）：{e}", path.display())),
+    };
     let total = next.extra_lexicon.len() + next.never_rewrite.len() + next.phrase_aliases.len();
     *overrides_store().write().unwrap_or_else(|e| e.into_inner()) = next;
     Ok(total)
@@ -791,6 +823,7 @@ mod tests {
 
         // Missing file -> Ok(0)
         assert_eq!(load_lexicon_overrides(&dir).unwrap(), 0);
+        assert_eq!(lexicon_override_count(), 0);
 
         // Invalid JSON -> Err
         std::fs::write(dir.join("lexicon-overrides.json"), "{bad").unwrap();
@@ -807,6 +840,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(load_lexicon_overrides(&dir).unwrap(), 3);
+        assert_eq!(lexicon_override_count(), 3);
         assert_eq!(normalize_text("赛季巡迥"), "赛季巡回");
         assert_eq!(correct_word("赛季巡回", 0.5), "赛季巡回");
         assert_eq!(correct_word("赛季退回", 0.5), "赛季退回");
@@ -815,5 +849,30 @@ mod tests {
         // Clean up global overrides so other tests stay isolated.
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(load_lexicon_overrides(&dir).unwrap(), 0);
+        assert_eq!(lexicon_override_count(), 0);
+    }
+
+    #[test]
+    fn validate_lexicon_overrides_json_checks_schema_and_limits() {
+        let template = r#"{"version": 1, "phrase_aliases": {}, "extra_lexicon": [], "never_rewrite": []}"#;
+        assert_eq!(validate_lexicon_overrides_json(template).unwrap(), 0);
+
+        let valid = r#"{
+          "version": 1,
+          "phrase_aliases": { "赛季巡迥": "赛季巡回" },
+          "extra_lexicon": ["赛季巡回"],
+          "never_rewrite": ["赛季退回"]
+        }"#;
+        assert_eq!(validate_lexicon_overrides_json(valid).unwrap(), 3);
+
+        assert!(validate_lexicon_overrides_json("{bad").is_err());
+        assert!(validate_lexicon_overrides_json(r#"{"phrase_aliases": ["bad"]}"#).is_err());
+        assert!(validate_lexicon_overrides_json("[]").is_err());
+
+        let oversized = format!(
+            "{{\"extra_lexicon\":[\"{}\"]}}",
+            "a".repeat(LEXICON_OVERRIDES_MAX_BYTES + 1)
+        );
+        assert!(validate_lexicon_overrides_json(&oversized).is_err());
     }
 }

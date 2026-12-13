@@ -248,7 +248,20 @@ impl Snapshot {
                 focus(n.focus_before), focus(n.focus_after), n.dequeue_to_pad_ms.map_or("未知".into(), |d| format!("{d} ms")), delta.map_or("未知".into(), |d| format!("{d} ms")), n.ignored_frames,
                 if n.observed.is_some() { n.ocr_words.to_string() } else { "未知".into() })
         }).collect::<Vec<_>>();
-        let guide = format!("{public}\n最近页面或焦点变化：{last_change}\n用户说明：{}\n停止原因：{}\n已完成 {} 场 · 截图 {} · 性能记录 {}\n运行配置：停靠 {} · 桌面流畅优先 {}\n\n{summary}\n最近导航（新到旧，物品列表焦点为绝对行号，帧间隔不等于按键响应时间）\n{}\n\n最近警告和错误（新到旧，可能跨会话）\n{}\n\n按时间查 timeline.json，按帧号查 navigation.json。预览和日志独立采集，未校验为同一时刻。分享前请检查隐私。",
+        let inference_label = match status.inference_backend_active {
+            Some(backend) => {
+                let mut parts = vec![backend.to_string()];
+                if let Some(t) = status.inference_threads_active {
+                    parts.push(format!("{t} 线程"));
+                }
+                if status.inference_fallback_cpu {
+                    parts.push("DirectML 回退".to_string());
+                }
+                parts.join("，")
+            }
+            None => "未运行".to_string(),
+        };
+        let guide = format!("{public}\n最近页面或焦点变化：{last_change}\n用户说明：{}\n停止原因：{}\n已完成 {} 场 · 截图 {} · 性能记录 {}\n运行配置：停靠 {} · 桌面流畅优先 {} · 推理 {inference_label}\n\n{summary}\n最近导航（新到旧，物品列表焦点为绝对行号，帧间隔不等于按键响应时间）\n{}\n\n最近警告和错误（新到旧，可能跨会话）\n{}\n\n按时间查 timeline.json，按帧号查 navigation.json。预览和日志独立采集，未校验为同一时刻。分享前请检查隐私。",
             note.unwrap_or("无"), status.stop_reason.as_deref().unwrap_or("无"), status.matches_done,
             if has_screenshot {"有"} else {"无"}, if self.performance.is_some() {"有"} else {"无"},
             self.parking_mode, if self.desktop_smooth_mode {"开"} else {"关"},
@@ -263,6 +276,8 @@ impl Snapshot {
             "scenario":status.active_scenario,"phase":status.session_phase,"started_at_ms":status.started_at_ms,
             "capture":status.capture_active,"ocr":status.ocr_tier_active,"warnings":status.warnings,
             "parking_mode":self.parking_mode,"desktop_smooth_mode":self.desktop_smooth_mode,
+            "inference_backend":status.inference_backend_active,"inference_threads":status.inference_threads_active,
+            "inference_fallback_cpu":status.inference_fallback_cpu,
             "match_id":status.match_id,"config_pending":status.config_pending,"stop_reason":status.stop_reason,
             "events":events
         }));

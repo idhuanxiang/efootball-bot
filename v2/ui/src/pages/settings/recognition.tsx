@@ -1,5 +1,11 @@
-import { useState } from "react";
-import { friendlyInvokeError, openLexiconOverrides, reloadLexiconOverrides } from "../../api";
+import { useEffect, useState } from "react";
+import {
+  friendlyInvokeError,
+  lexiconOverridesStatus,
+  openLexiconOverrides,
+  reloadLexiconOverrides,
+  syncLexiconOverrides,
+} from "../../api";
 import { useBotStatus } from "../../botStatus";
 import { Dropdown, GhostButton, NumberField, Toggle } from "../../components/ui";
 import type { RowDef } from "./helpers";
@@ -56,9 +62,26 @@ export function SettingsApplyStatus() {
   );
 }
 
-function LexiconOverridesControl() {
+function LexiconOverridesControl({
+  autoSync,
+  onToggleAutoSync,
+}: {
+  autoSync: boolean;
+  onToggleAutoSync: (v: boolean) => void;
+}) {
   const [msg, setMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [count, setCount] = useState<number | null>(null);
+
+  const refreshCount = () => {
+    void lexiconOverridesStatus()
+      .then((n) => setCount(n))
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    refreshCount();
+  }, []);
 
   const handleOpen = async () => {
     setBusy(true);
@@ -77,6 +100,20 @@ function LexiconOverridesControl() {
     try {
       const res = await reloadLexiconOverrides();
       setMsg(res.message);
+      refreshCount();
+    } catch (err) {
+      setMsg(friendlyInvokeError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSync = async () => {
+    setBusy(true);
+    try {
+      const res = await syncLexiconOverrides();
+      setMsg(res.message);
+      refreshCount();
     } catch (err) {
       setMsg(friendlyInvokeError(err));
     } finally {
@@ -85,15 +122,28 @@ function LexiconOverridesControl() {
   };
 
   return (
-    <span className="flex min-w-0 max-w-full flex-col items-end gap-1.5">
+    <span className="flex min-w-0 max-w-full flex-col items-end gap-2">
       <span className="flex flex-wrap items-center justify-end gap-2">
+        {count !== null && (
+          <span className="text-xs" style={{ color: "var(--text-muted)" }}>
+            当前已生效 {count} 条
+          </span>
+        )}
         <GhostButton disabled={busy} onClick={() => void handleOpen()}>
           打开/生成模板
         </GhostButton>
         <GhostButton disabled={busy} onClick={() => void handleReload()}>
           立即重载
         </GhostButton>
+        <GhostButton disabled={busy} onClick={() => void handleSync()}>
+          在线同步补丁
+        </GhostButton>
       </span>
+      <Toggle
+        label="启动时静默同步"
+        checked={autoSync}
+        onChange={onToggleAutoSync}
+      />
       {msg && (
         <span className="max-w-xs break-all text-right text-xs" style={{ color: "var(--text-muted)" }}>
           {msg}
@@ -238,8 +288,18 @@ export const recognitionRows: RowDef[] = [
     id: "lexicon-overrides",
     section: "捕获与识别",
     title: "外部词典与纠错覆盖",
-    desc: "在数据目录维护 lexicon-overrides.json（支持 phrase_aliases、extra_lexicon、never_rewrite），游戏微调文案时无需重新编译，修改后点击「立即重载」即时生效。",
-    keywords: "词典 热更 覆盖 lexicon overrides phrase 别名 重载",
-    render: () => <LexiconOverridesControl />,
+    desc: "在数据目录维护 lexicon-overrides.json（支持 phrase_aliases、extra_lexicon、never_rewrite），游戏微调文案时无需重新编译，支持「在线同步补丁」或手动修改后点击「立即重载」即时生效。",
+    keywords: "词典 热更 覆盖 lexicon overrides phrase 别名 重载 同步 补丁 在线 自动 静默 启动",
+    paths: ["OcrPerf.AutoSyncLexicon"],
+    render: (d, p) => (
+      <LexiconOverridesControl
+        autoSync={d.OcrPerf?.AutoSyncLexicon ?? false}
+        onToggleAutoSync={(v) =>
+          p((c) => {
+            c.OcrPerf = { ...(c.OcrPerf ?? {}), AutoSyncLexicon: v };
+          })
+        }
+      />
+    ),
   },
 ];

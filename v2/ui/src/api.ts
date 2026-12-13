@@ -471,6 +471,7 @@ export interface OcrPerfConfig {
   LineReread?: boolean;
   PreferInt8?: boolean;
   DesktopSmoothMode?: boolean;
+  AutoSyncLexicon?: boolean;
   [key: string]: unknown;
 }
 
@@ -884,6 +885,14 @@ export async function openLexiconOverrides(): Promise<OkMessage> {
 
 export async function reloadLexiconOverrides(): Promise<OkMessage> {
   return call<OkMessage>("lexicon_overrides_reload");
+}
+
+export async function syncLexiconOverrides(): Promise<OkMessage> {
+  return callTimed<OkMessage>("lexicon_overrides_sync", 15000);
+}
+
+export async function lexiconOverridesStatus(): Promise<number> {
+  return call<number>("lexicon_overrides_status");
 }
 
 export async function openUrl(url: string): Promise<OkMessage> {

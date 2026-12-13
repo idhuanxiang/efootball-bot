@@ -580,6 +580,7 @@ pre{margin:8px 0 0;padding:10px;border-radius:6px;background:var(--code);overflo
     <div class="badges">
       <span id="state-badge" class="badge">连接中</span>
       <span id="rotation-badge" class="badge info" style="display:none">换号队列中</span>
+      <span id="fallback-badge" class="badge warn" style="display:none">DirectML 回退 CPU</span>
     </div>
   </div>
   <p class="hint">局域网访问请单独输入监控令牌，不要在公共网络使用。</p>
@@ -677,9 +678,13 @@ function pickIssue(s) {
     }
     return null;
 }
+let lastIssueKey = null;
 function renderIssue(issue) {
     const box = document.getElementById('issue-container');
     if (!box) return;
+    const nextKey = issue ? (issue.level + '|' + issue.text) : '';
+    if (nextKey === lastIssueKey) return;
+    lastIssueKey = nextKey;
     box.replaceChildren();
     if (!issue) {
         box.className = 'issue-box ok';
@@ -714,6 +719,8 @@ function renderStatus(s) {
     badge.className = 'badge' + (cls ? ' ' + cls : '');
     const rot = document.getElementById('rotation-badge');
     rot.style.display = s.steam_rotation_active ? 'inline-flex' : 'none';
+    const fb = document.getElementById('fallback-badge');
+    if (fb) fb.style.display = s.inference_fallback_cpu ? 'inline-flex' : 'none';
     setText('v-scenario', s.active_scenario || '-');
     setText('v-matches', (s.matches_done || 0) + ' / ' + (s.key_matches || 0) + ' / ' + (s.skipped_matches || 0));
     setText('v-maxed', String(s.maxed_count || 0));

@@ -363,6 +363,7 @@ fn main() {
                 }));
             }
             host.restore_pending_pads("启动时");
+            host.spawn_startup_lexicon_sync();
             // (3)：onnxruntime.dll 路径在第一次建 ort 会话之前定好；
             // 工作循环开头还会再调一次（幂等），这里先定是给将来其它
             // 可能建 Vision 的命令留的（目前只有工作循环建 Vision）。
@@ -428,6 +429,8 @@ fn main() {
             bot_host::lan_status,
             bot_host::lexicon_overrides_open,
             bot_host::lexicon_overrides_reload,
+            bot_host::lexicon_overrides_sync,
+            bot_host::lexicon_overrides_status,
             fastgithub::fastgithub_apply,
             fastgithub::fastgithub_verify,
             fastgithub::fastgithub_restore,

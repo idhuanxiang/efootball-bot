@@ -28,3 +28,14 @@ test("extractTriageHint classifies capture, focus/pad, navigation loop, and OCR 
   const ocr = extractTriageHint("错误：VisionMissing，OCR 识别失败");
   assert.ok(ocr?.title.includes("OCR"));
 });
+
+test("extractTriageHint classifies transparent parking recovery, DirectML fallback, and Steam rotation timeout", () => {
+  const park = extractTriageHint("透明穿透停靠连续黑屏已自动恢复窗口");
+  assert.ok(park?.title.includes("透明穿透"));
+
+  const dml = extractTriageHint("DirectML 初始化失败，已回退 CPU 推理");
+  assert.ok(dml?.title.includes("DirectML"));
+
+  const steam = extractTriageHint("Steam 自动换号登录未确认，已超时停止");
+  assert.ok(steam?.title.includes("Steam"));
+});

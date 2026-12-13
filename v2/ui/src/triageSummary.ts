@@ -5,6 +5,30 @@ export interface TriageHint {
 
 const RULES: { match: RegExp; hint: TriageHint }[] = [
   {
+    match: /透明穿透.*黑屏|透明穿透.*恢复|TransparentClickThrough/i,
+    hint: {
+      title: "透明穿透停靠触发黑屏自动恢复",
+      advice:
+        "透明穿透停靠后连续捕获到黑帧，程序已自动恢复窗口显示；若反复触发，建议在「设置 → 常规 → 后台静默停靠」关闭实验性的透明穿透模式。",
+    },
+  },
+  {
+    match: /DirectML.*回退|回退\s*CPU|fallback.*cpu/i,
+    hint: {
+      title: "DirectML 不可用，已回退 CPU 推理",
+      advice:
+        "当前显卡加速不可用，已自动回退到纯 CPU 推理；若感觉鼠标或桌面卡顿，建议开启「设置 → 捕获与识别 → 桌面流畅优先（低占用模式）」并检查显卡驱动。",
+    },
+  },
+  {
+    match: /换号.*超时|登录未确认|login_unconfirmed|Steam.*切换.*失败|账号.*未确认/i,
+    hint: {
+      title: "Steam 自动换号登录未确认或超时",
+      advice:
+        "请确认该 Steam 账号已勾选记住密码、未触发令牌/二次验证弹窗，并在「工具 → Steam 换号」核对账号顺序与状态。",
+    },
+  },
+  {
     match: /黑屏|捕获停滞|无可用画面|捕获不可用|捕获失败|WGC.*失败|DXGI.*失败|GDI.*失败/i,
     hint: {
       title: "画面捕获停滞或黑屏",
