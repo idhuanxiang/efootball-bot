@@ -280,7 +280,7 @@ pub fn detect_difficulty_options(obs: &Observation) -> Vec<String> {
             found.push((cy(w), name.to_string()));
         }
     }
-    found.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
     found.into_iter().map(|(_, n)| n).collect()
 }
 
@@ -302,7 +302,7 @@ pub fn find_tile_offset(obs: &Observation, target: &str, tiles: &[&str]) -> Opti
             }
         }
     }
-    slots.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    slots.sort_by(|a, b| a.0.total_cmp(&b.0));
     slots.iter().position(|(_, s)| s == &target_norm)
 }
 

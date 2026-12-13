@@ -324,11 +324,15 @@ impl PopupBrain {
                 None => map.push(hit),
             }
         }
-        map.sort_by(|a, b| {
-            a.center_y
-                .partial_cmp(&b.center_y)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        if obs.probes.dialog_panel_on_black {
+            let in_centered_modal = |b: &PopupButton| {
+                (0.22..=0.78).contains(&b.center_x) && (0.32..=0.82).contains(&b.center_y)
+            };
+            if map.iter().any(in_centered_modal) {
+                map.retain(|b| b.is_confirm || in_centered_modal(b));
+            }
+        }
+        map.sort_by(|a, b| a.center_y.total_cmp(&b.center_y));
         map
     }
 
@@ -1283,5 +1287,34 @@ mod tests {
             }
         }
         assert!(saw_back, "卡死的多按钮弹窗应触发 Back 逃生");
+    }
+
+    #[test]
+    fn centered_modal_isolates_peripheral_cancel_words_on_dimmed_background() {
+        let mk = |text: &str, cx: f32, cy: f32| crate::Word {
+            text: text.to_string(),
+            x: cx - 0.04,
+            y: cy - 0.02,
+            w: 0.08,
+            h: 0.04,
+            score: 0.9,
+        };
+        let mut obs = Observation {
+            words: vec![mk("确定", 0.50, 0.65), mk("返回", 0.12, 0.88)],
+            ..Default::default()
+        };
+        obs.probes.dialog_panel_on_black = true;
+        let buttons = PopupBrain::find_buttons(&obs);
+        assert_eq!(buttons.len(), 1);
+        assert_eq!(buttons[0].label, "确定");
+        assert!(buttons[0].is_confirm);
+
+        let mut both_obs = Observation {
+            words: vec![mk("确定", 0.50, 0.58), mk("取消", 0.50, 0.68)],
+            ..Default::default()
+        };
+        both_obs.probes.dialog_panel_on_black = true;
+        let both_buttons = PopupBrain::find_buttons(&both_obs);
+        assert_eq!(both_buttons.len(), 2);
     }
 }

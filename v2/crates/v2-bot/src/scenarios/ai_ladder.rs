@@ -831,11 +831,15 @@ impl Scenario for AiLadderScenario {
                     self.seq.clear();
                 }
             }
-            if self.seq.reached_launch(obs) {
-                return BotAction::Wait(100);
-            }
-            if let Some(a) = self.seq.next() {
-                return a;
+            if !self.seq.guard_page(obs, 0) {
+                self.seq_screen = Some((al, ml));
+            } else {
+                if self.seq.reached_launch(obs) {
+                    return BotAction::Wait(100);
+                }
+                if let Some(a) = self.seq.next() {
+                    return a;
+                }
             }
         }
         if let Some(action) = self.seq.finish_launch(obs, || {

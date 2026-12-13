@@ -17,7 +17,16 @@
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "windows")]
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
+
+#[cfg(target_os = "windows")]
+static ACTIVE_TRANSPARENT_HWND: AtomicIsize = AtomicIsize::new(0);
+#[cfg(target_os = "windows")]
+static ACTIVE_TRANSPARENT_ORIG_EX: AtomicIsize = AtomicIsize::new(0);
+#[cfg(target_os = "windows")]
+static ACTIVE_TRANSPARENT_HAS_ORIG: AtomicBool = AtomicBool::new(false);
 
 /// 看门狗间隔（C# `WATCHDOG_MS = 2500`）。
 pub const WATCHDOG_INTERVAL: Duration = Duration::from_millis(2500);
@@ -296,6 +305,9 @@ impl Parker {
                     unsafe { SetWindowLongPtrW(h, GWL_EXSTYLE, prev_ex) };
                     return Err(format!("透明穿透停靠失败（SetWindowPos）：{e}"));
                 }
+                ACTIVE_TRANSPARENT_ORIG_EX.store(prev_ex, Ordering::Relaxed);
+                ACTIVE_TRANSPARENT_HAS_ORIG.store(true, Ordering::Release);
+                ACTIVE_TRANSPARENT_HWND.store(hwnd, Ordering::Release);
                 (orig_left, orig_top, true, Some(prev_ex))
             } else {
                 // 停靠点：屏外 = 虚拟屏幕右边界外 64px，Y 保持原位（C# 同款）；
@@ -664,6 +676,10 @@ fn restore_click_through_window(
     if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
         return;
     }
+    if ACTIVE_TRANSPARENT_HWND.load(Ordering::Acquire) == hwnd.0 as isize {
+        ACTIVE_TRANSPARENT_HWND.store(0, Ordering::Release);
+        ACTIVE_TRANSPARENT_HAS_ORIG.store(false, Ordering::Release);
+    }
     let _ = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) };
     let next_ex = orig_ex_style.unwrap_or_else(|| {
         let cur = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
@@ -681,6 +697,46 @@ fn restore_click_through_window(
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         )
     };
+}
+
+/// 崩溃钩子紧急还原：把当前透明穿透停靠的游戏窗口摘掉透明属性并恢复可见。
+#[cfg(target_os = "windows")]
+pub fn emergency_restore_transparent_window() {
+    use windows::Win32::Foundation::HWND;
+    let h = ACTIVE_TRANSPARENT_HWND.swap(0, Ordering::AcqRel);
+    if h == 0 {
+        return;
+    }
+    let has_orig = ACTIVE_TRANSPARENT_HAS_ORIG.swap(false, Ordering::AcqRel);
+    let orig_ex = has_orig.then(|| ACTIVE_TRANSPARENT_ORIG_EX.load(Ordering::Acquire));
+    restore_click_through_window(HWND(h as _), orig_ex);
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn emergency_restore_transparent_window() {}
+
+/// 启动看门狗：检查游戏窗口是否残留透明穿透属性（上次崩溃/强杀遗留），有则立即还原。
+#[cfg(target_os = "windows")]
+pub fn rescue_ghost_game_window() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    };
+    let Some(hwnd) = crate::tools::find_game_window() else {
+        return false;
+    };
+    let cur = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    let has_layered = (cur & (WS_EX_LAYERED.0 as isize)) != 0;
+    let has_transparent = (cur & (WS_EX_TRANSPARENT.0 as isize)) != 0;
+    if has_layered && has_transparent {
+        restore_click_through_window(hwnd, None);
+        return true;
+    }
+    false
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn rescue_ghost_game_window() -> bool {
+    false
 }
 
 /// 启动兜底：按停靠记录把游戏窗口还原到原位置（C# `TryRestoreFromRecord`）。

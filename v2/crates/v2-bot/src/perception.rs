@@ -8,7 +8,6 @@
 
 pub use v2_vision::{Detect, Word};
 
-use std::cmp::Ordering;
 use std::sync::OnceLock;
 
 use crate::popup_brain::PopupButton;
@@ -78,14 +77,22 @@ pub(crate) fn find_local_label(
 /// 现与 `text_lines`、C# 共用这一份聚类：先按 (y,x) 排序，逐词并入
 /// `|行平均中心y - 词中心y| < max(词高,行平均高)*0.7` 的首个组，再按行心 y 排序、
 /// 行内按 x 排序。返回的每行已按阅读顺序，调用方只需拼接。
+/// 视觉词块坐标与置信度均为有限值（防 NaN 混入排序或几何判定）。
+#[must_use]
+pub fn is_finite_word(w: &Word) -> bool {
+    w.x.is_finite() && w.y.is_finite() && w.w.is_finite() && w.h.is_finite() && w.score.is_finite()
+}
+
+/// 视觉检测框坐标与置信度均为有限值。
+#[must_use]
+pub fn is_finite_detect(d: &Detect) -> bool {
+    d.x.is_finite() && d.y.is_finite() && d.w.is_finite() && d.h.is_finite() && d.s.is_finite()
+}
+
 #[must_use]
 pub fn grouped_lines(words: &[Word]) -> Vec<Vec<&Word>> {
-    let mut sorted: Vec<&Word> = words.iter().collect();
-    sorted.sort_by(|a, b| {
-        a.y.partial_cmp(&b.y)
-            .unwrap_or(Ordering::Equal)
-            .then(a.x.partial_cmp(&b.x).unwrap_or(Ordering::Equal))
-    });
+    let mut sorted: Vec<&Word> = words.iter().filter(|w| is_finite_word(w)).collect();
+    sorted.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
     // 每组：(词, 中心y之和, 高之和)。
     let mut groups: Vec<(Vec<&Word>, f32, f32)> = Vec::new();
     for w in sorted {
@@ -112,12 +119,12 @@ pub fn grouped_lines(words: &[Word]) -> Vec<Vec<&Word>> {
     let mut lines: Vec<(Vec<&Word>, f32)> = groups
         .into_iter()
         .map(|(mut ws, sum_cy, _)| {
-            ws.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(Ordering::Equal));
+            ws.sort_by(|a, b| a.x.total_cmp(&b.x));
             let avg_cy = sum_cy / ws.len() as f32;
             (ws, avg_cy)
         })
         .collect();
-    lines.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
+    lines.sort_by(|a, b| a.1.total_cmp(&b.1));
     lines.into_iter().map(|(ws, _)| ws).collect()
 }
 
@@ -198,7 +205,8 @@ pub struct Observation {
 
 impl Observation {
     /// Replace the text evidence and invalidate both lazy match caches together.
-    pub(crate) fn replace_words(&mut self, words: Vec<Word>) {
+    pub(crate) fn replace_words(&mut self, mut words: Vec<Word>) {
+        words.retain(is_finite_word);
         self.words = words;
         self.joined_normalized.take();
         self.joined_normalized_lower.take();
@@ -276,8 +284,8 @@ impl Observation {
     pub fn best_detect(&self, class_id: i32) -> Option<&Detect> {
         self.detects
             .iter()
-            .filter(|d| d.c == class_id)
-            .max_by(|a, b| a.s.partial_cmp(&b.s).unwrap_or(std::cmp::Ordering::Equal))
+            .filter(|d| d.c == class_id && is_finite_detect(d))
+            .max_by(|a, b| a.s.total_cmp(&b.s))
     }
 }
 
@@ -420,5 +428,26 @@ mod tests {
         assert!(!obs.has_detect(4));
         assert_eq!(obs.best_detect(2).map(|d| d.s), Some(0.9));
         assert!(obs.best_detect(4).is_none());
+    }
+
+    #[test]
+    fn nan_words_and_detects_are_filtered_without_panicking() {
+        let mut obs = Observation::default();
+        obs.replace_words(vec![
+            word("正常", 0.2, 0.3),
+            word("坏词", f32::NAN, 0.4),
+        ]);
+        assert_eq!(obs.words.len(), 1);
+        assert_eq!(obs.words[0].text, "正常");
+
+        obs.detects = vec![
+            Detect { c: 1, s: f32::NAN, x: 0.1, y: 0.1, w: 0.1, h: 0.1 },
+            Detect { c: 1, s: 0.7, x: 0.2, y: 0.2, w: 0.1, h: 0.1 },
+        ];
+        assert_eq!(obs.best_detect(1).map(|d| d.s), Some(0.7));
+        let raw = [word("A", f32::NAN, 0.1), word("B", 0.3, 0.1)];
+        let lines = grouped_lines(&raw);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].len(), 1);
     }
 }

@@ -356,7 +356,8 @@ impl BotEngine {
             let started = Instant::now();
             let result = vision.detect(&frame.as_bgra(), score_thresh, iou_thresh);
             self.last_yolo_cost = Some(started.elapsed());
-            let detects = result.map_err(|e| EngineError::Inference(format!("YOLO 推理失败：{e}")))?;
+            let mut detects = result.map_err(|e| EngineError::Inference(format!("YOLO 推理失败：{e}")))?;
+            detects.retain(crate::perception::is_finite_detect);
             if let (Some(perf), Some(model)) = (&self.session_performance, &vision.yolo) {
                 perf.yolo_stages([model.last_prep_ms, model.last_infer_ms, model.last_post_ms]);
             }
@@ -382,6 +383,8 @@ impl BotEngine {
             let (slot, _, retry) = inspect_hub_focus(frame);
             (slot, retry)
         });
+        let mut words = words;
+        words.retain(crate::perception::is_finite_word);
         let mut obs = Observation {
             words,
             detects,

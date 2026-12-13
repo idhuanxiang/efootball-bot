@@ -620,7 +620,7 @@ pub fn perf_osd_keep_mask(words: &[(&str, f32, f32, f32, f32)]) -> Vec<bool> {
     candidates.sort_by(|a, b| {
         let ca = words[*a].2 + words[*a].4 / 2.0;
         let cb = words[*b].2 + words[*b].4 / 2.0;
-        ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal)
+        ca.total_cmp(&cb)
     });
     let mut lines: Vec<Vec<usize>> = Vec::new();
     for idx in candidates {
@@ -643,7 +643,7 @@ pub fn perf_osd_keep_mask(words: &[(&str, f32, f32, f32, f32)]) -> Vec<bool> {
     }
     let mut keep = keep;
     for mut line in lines {
-        line.sort_by(|a, b| words[*a].1.partial_cmp(&words[*b].1).unwrap_or(std::cmp::Ordering::Equal));
+        line.sort_by(|a, b| words[*a].1.total_cmp(&words[*b].1));
         let mut has_fps = false;
         let mut has_cpu = false;
         let mut has_gpu = false;

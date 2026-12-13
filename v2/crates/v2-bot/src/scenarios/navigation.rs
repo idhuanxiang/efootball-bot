@@ -11,6 +11,7 @@ pub(crate) struct Seq {
     main_menu_lowered: bool,
     main_menu_confirm_queued: bool,
     main_menu_wait_frames: u8,
+    source_tag: Option<u8>,
 }
 
 impl Seq {
@@ -191,6 +192,40 @@ impl Seq {
         self.q.is_empty()
     }
 
+    /// 绑定队列来源页面标识（0 表示未知/占位，不绑定）。
+    #[allow(dead_code)]
+    pub(crate) fn bind_page(&mut self, tag: u8) {
+        self.source_tag = (tag != 0).then_some(tag);
+    }
+
+    /// 检查队列是否仍属于当前页面且未被突发弹窗打断；不满足时清空队列并返回 `false`。
+    pub(crate) fn guard_page(&mut self, obs: &Observation, current_tag: u8) -> bool {
+        if self.q.is_empty() {
+            return true;
+        }
+        if obs.probes.dialog_panel_on_black
+            || obs.probes.unlabelled_popup_button
+            || (current_tag != 0 && self.source_tag.is_some_and(|t| t != current_tag))
+        {
+            self.clear();
+            return false;
+        }
+        true
+    }
+
+    /// 预读队首动作但不消费（两阶段提交第一拍用）。
+    #[allow(dead_code)]
+    #[must_use]
+    pub(crate) fn peek(&self) -> Option<&BotAction> {
+        self.q.front()
+    }
+
+    /// 确认消费并推进队首动作（两阶段提交第二拍用）。
+    #[allow(dead_code)]
+    pub(crate) fn commit_next(&mut self) -> Option<BotAction> {
+        self.next()
+    }
+
     /// 清空队列（页面变了：排队的键不再属于当前界面，交回决策）。
     pub(crate) fn clear(&mut self) {
         self.q.clear();
@@ -198,6 +233,7 @@ impl Seq {
         self.main_menu_lowered = false;
         self.main_menu_confirm_queued = false;
         self.main_menu_wait_frames = 0;
+        self.source_tag = None;
     }
 }
 
@@ -221,5 +257,36 @@ mod tests {
         plan.align_launch(0, 1);
         plan.clear();
         assert_eq!(plan.finish_launch(&obs, || true), None);
+    }
+
+    #[test]
+    fn guard_page_binds_source_tag_and_clears_on_mismatch_or_popup() {
+        let mut seq = Seq::new();
+        seq.push_n(BotAction::DpadRight, 2);
+        seq.bind_page(3);
+        let mut obs = Observation::default();
+
+        // Same page tag and Unknown (0) keep queue intact.
+        assert!(seq.guard_page(&obs, 3));
+        assert!(seq.guard_page(&obs, 0));
+        assert_eq!(seq.peek(), Some(&BotAction::DpadRight));
+
+        // Different known page tag clears queue.
+        assert!(!seq.guard_page(&obs, 4));
+        assert!(seq.is_empty());
+
+        // Popup probes also invalidate queued moves.
+        seq.push(BotAction::Confirm);
+        seq.bind_page(3);
+        obs.probes.dialog_panel_on_black = true;
+        assert!(!seq.guard_page(&obs, 3));
+        assert!(seq.is_empty());
+
+        seq.push(BotAction::Confirm);
+        seq.bind_page(3);
+        obs.probes.dialog_panel_on_black = false;
+        obs.probes.unlabelled_popup_button = true;
+        assert!(!seq.guard_page(&obs, 3));
+        assert!(seq.is_empty());
     }
 }

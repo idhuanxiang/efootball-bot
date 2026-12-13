@@ -2903,18 +2903,23 @@ impl Scenario for WeeklyScenario {
                     self.reset_hub_position();
                 }
             }
-            if self.seq.reached_launch(obs) {
-                return BotAction::Wait(100);
-            }
-            if let Some(a) = self.seq.next() {
-                if a.is_confirm() {
-                    if std::mem::take(&mut self.slot_press_queued) {
-                        self.slot_submitted = Some(Instant::now());
-                    } else if self.phase == WkPhase::Flow && self.hub_step > 0 && ml == MenuScreen::MatchHub {
-                        self.hub_submitted = Some(Instant::now());
-                    }
+            if !self.seq.guard_page(obs, 0) {
+                self.slot_press_queued = false;
+                self.reset_hub_position();
+            } else {
+                if self.seq.reached_launch(obs) {
+                    return BotAction::Wait(100);
                 }
-                return a;
+                if let Some(a) = self.seq.next() {
+                    if a.is_confirm() {
+                        if std::mem::take(&mut self.slot_press_queued) {
+                            self.slot_submitted = Some(Instant::now());
+                        } else if self.phase == WkPhase::Flow && self.hub_step > 0 && ml == MenuScreen::MatchHub {
+                            self.hub_submitted = Some(Instant::now());
+                        }
+                    }
+                    return a;
+                }
             }
         }
         if ml != MenuScreen::MatchHub {

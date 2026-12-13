@@ -1478,13 +1478,11 @@ impl MyLeagueScenario {
         words.sort_by(|a, b| {
             let ay = a.y + a.h / 2.0;
             let by = b.y + b.h / 2.0;
-            ay.partial_cmp(&by)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| {
-                    let ax = a.x + a.w / 2.0;
-                    let bx = b.x + b.w / 2.0;
-                    ax.partial_cmp(&bx).unwrap_or(std::cmp::Ordering::Equal)
-                })
+            ay.total_cmp(&by).then_with(|| {
+                let ax = a.x + a.w / 2.0;
+                let bx = b.x + b.w / 2.0;
+                ax.total_cmp(&bx)
+            })
         });
         let parts: Vec<String> = words
             .iter()
@@ -2053,21 +2051,25 @@ impl Scenario for MyLeagueScenario {
                     self.seq.clear();
                 }
             }
-            if self.seq.reached_launch(obs) {
-                return BotAction::Wait(100);
-            }
-            if let Some(a) = self.seq.next() {
-                if self.phase == PurchasePhase::GoingPoints && self.nav_attempts > 0
-                    && screen == MenuScreen::LeaguePage && self.seq.is_empty()
-                    && a.is_confirm()
-                {
-                    // The old route also submitted the entry. Reuse the same
+            if !self.seq.guard_page(obs, 0) {
+                self.seq_screen = Some(screen);
+            } else {
+                if self.seq.reached_launch(obs) {
+                    return BotAction::Wait(100);
+                }
+                if let Some(a) = self.seq.next() {
+                    if self.phase == PurchasePhase::GoingPoints && self.nav_attempts > 0
+                        && screen == MenuScreen::LeaguePage && self.seq.is_empty()
+                        && a.is_confirm()
+                    {
+                        // The old route also submitted the entry. Reuse the same
                     // transition handling as a direct press; don't start over
                     // on the last still-visible home frame.
                     self.home_purchase_entry.submitted = true;
                     self.home_purchase_entry.waits = 0;
                 }
                 return a;
+            }
             }
         }
         if let Some(action) = self.seq.finish_launch(obs, || {

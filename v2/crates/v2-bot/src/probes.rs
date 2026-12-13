@@ -1873,7 +1873,7 @@ pub fn bench_column_centers(words: &[Word]) -> Vec<f64> {
         })
         .map(|w| f64::from(w.x + w.w / 2.0))
         .collect();
-    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    xs.sort_by(f64::total_cmp);
     let mut groups: Vec<(f64, f64)> = Vec::new();
     for x in xs {
         if let Some(last) = groups.last_mut() {
@@ -2283,7 +2283,7 @@ fn median_f64(mut values: Vec<f64>) -> f64 {
     if values.is_empty() {
         return 0.0;
     }
-    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    values.sort_by(f64::total_cmp);
     values[values.len() / 2]
 }
 

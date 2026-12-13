@@ -267,6 +267,7 @@ fn main() {
     // 那是下一阶段（崩溃转储 / SetUnhandledExceptionFilter）的事。
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        parker::emergency_restore_transparent_window();
         default_hook(info);
         file_log::write("error", &format!("主线程 panic（未捕获）：{info}"));
     }));
@@ -281,6 +282,9 @@ fn main() {
     // 最后停在哪一行，就知道是窗口没建出来、setup 挂了、还是页面
     // 没加载完。file_log 由 BotHost::new 内 init_once，new 之后可用。
     let host = BotHost::new();
+    if parker::rescue_ghost_game_window() {
+        file_log::write("warn", "检测到上次异常退出残留的透明穿透游戏窗口，已自动还原");
+    }
     match embedded_assets::ensure_extracted() {
         Ok(Some(dir)) => file_log::write(
             "info",

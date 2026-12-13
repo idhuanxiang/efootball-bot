@@ -1034,3 +1034,13 @@ fn config_export_strips_secrets_and_import_preserves_local_secrets() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn missing_game_gate_refuses_only_when_no_game_and_no_bypass() {
+    assert!(lifecycle::should_refuse_missing_game(false, false, false, false, false));
+    assert!(!lifecycle::should_refuse_missing_game(true, false, false, false, false));
+    assert!(!lifecycle::should_refuse_missing_game(false, true, false, false, false));
+    assert!(!lifecycle::should_refuse_missing_game(false, false, true, false, false));
+    assert!(!lifecycle::should_refuse_missing_game(false, false, false, true, false));
+    assert!(!lifecycle::should_refuse_missing_game(false, false, false, false, true));
+}

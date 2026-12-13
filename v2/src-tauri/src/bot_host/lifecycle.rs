@@ -1,5 +1,15 @@
 use super::*;
 
+pub(super) fn should_refuse_missing_game(
+    auto_launch_game: bool,
+    in_rotation: bool,
+    dry_run: bool,
+    has_game_window: bool,
+    game_process_running: bool,
+) -> bool {
+    !auto_launch_game && !in_rotation && !dry_run && !has_game_window && !game_process_running
+}
+
 impl BotHost {
     /// 启动：读 `data/config.json`（损坏时 `load_from` 已改名 `.bad` 留档，
     /// 本次用默认配置继续跑，不把启动挡死）→ 注册全部场景 →
@@ -155,6 +165,18 @@ impl BotHost {
             if crate::tools::find_game_window().is_none() && crate::tools::game_window_minimized() {
                 return Err(self.refuse_start(
                     "游戏窗口已最小化（WGC 无法捕获最小化窗口），请先还原窗口再启动挂机",
+                ));
+            }
+            #[cfg(not(test))]
+            if should_refuse_missing_game(
+                cfg.auto_launch_game,
+                lock(&self.state).rotation_owner.is_some(),
+                cfg.dry_run,
+                crate::tools::find_game_window().is_some(),
+                crate::restart::is_game_running(),
+            ) {
+                return Err(self.refuse_start(
+                    "未检测到 eFootball 游戏进程，请先启动游戏（或在设置中开启「自动启动游戏」）",
                 ));
             }
         }

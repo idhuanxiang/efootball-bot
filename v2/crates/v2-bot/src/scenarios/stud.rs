@@ -253,11 +253,7 @@ pub fn read_skill_result_name(obs: &Observation) -> Option<String> {
                 && !word_contains(w, "OK")
                 && !word_contains(w, "技巧列表")
         })
-        .max_by(|a, b| {
-            a.h.partial_cmp(&b.h)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.w.partial_cmp(&b.w).unwrap_or(std::cmp::Ordering::Equal))
-        })
+        .max_by(|a, b| a.h.total_cmp(&b.h).then(a.w.total_cmp(&b.w)))
         .map(|w| norm(&w.text))
 }
 
@@ -1650,8 +1646,10 @@ impl Scenario for StudScenario {
                     self.seq.clear();
                 }
             }
-            if let Some(a) = self.seq.next() {
-                return a;
+            if self.seq.guard_page(obs, 0) {
+                if let Some(a) = self.seq.next() {
+                    return a;
+                }
             }
         }
         self.seq_screen = Some(screen);

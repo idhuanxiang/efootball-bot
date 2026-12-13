@@ -339,11 +339,7 @@ fn find_head<'a>(obs: &'a Observation, head: &str, head_y_min: f32) -> Option<&'
             let t: String = w.text.chars().filter(|c| !c.is_whitespace()).collect();
             t.contains(head) && word_cy(w) >= head_y_min && word_cy(w) <= 0.52
         })
-        .min_by(|a, b| {
-            word_cy(a)
-                .partial_cmp(&word_cy(b))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
+        .min_by(|a, b| word_cy(a).total_cmp(&word_cy(b)))
 }
 
 /// 表头正下方的值文本：与表头横向就近（±0.10 横带内取最靠上的词，
@@ -363,11 +359,7 @@ fn join_below(obs: &Observation, head: &crate::Word, other_head: Option<&crate::
     if let Some(other) = other_head {
         cands.retain(|w| !std::ptr::eq(*w, other));
     }
-    cands.sort_by(|a, b| {
-        word_cy(a)
-            .partial_cmp(&word_cy(b))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    cands.sort_by(|a, b| word_cy(a).total_cmp(&word_cy(b)));
     cands
         .iter()
         .map(|w| w.text.as_str())
@@ -416,11 +408,7 @@ pub fn level_value_words(obs: &Observation) -> Vec<&crate::Word> {
                 && (word_cx(w) - hx).abs() <= 0.06
         })
         .collect();
-    words.sort_by(|a, b| {
-        word_cx(a)
-            .partial_cmp(&word_cx(b))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    words.sort_by(|a, b| word_cx(a).total_cmp(&word_cx(b)));
     words
 }
 
