@@ -2159,3 +2159,57 @@ fn navigation_faults_only_escalate_on_verified_repeated_round_trips() {
     }
     assert!(e.take_failure_dump_request());
 }
+
+#[test]
+fn ai_ladder_stop_after_match_waits_for_post_match_menu_exit() {
+    let mut cfg = AppConfig::default();
+    cfg.ai_ladder.stop_after_matches = 1;
+    let mut engine = BotEngine::new(cfg);
+    engine.register(Box::new(crate::scenarios::ai_ladder::AiLadderScenario::new()));
+    assert!(engine.set_active("intlladder"));
+    engine.enable_collection_guard(false);
+    engine.force_match_started_secs_ago(120);
+
+    let ft_obs = words_obs(&["全场比赛结束"]);
+    engine.match_brain.observe_page(PageKind::FullTime, &ft_obs);
+    engine.observe_match_session(PageKind::FullTime, &ft_obs);
+
+    assert_eq!(engine.matches_done(), 1);
+    assert!(!engine.is_stopped(), "完赛页刚触发记账时不应立即停机，须先退出结算链");
+    assert!(engine.pending_match_stop);
+    assert!(engine.match_brain.in_settlement_chain());
+    assert!(!engine.poll_side_channels().stop_requested);
+
+    let menu_obs = words_obs(&["比赛", "合约", "我的球队"]);
+    engine.match_brain.observe_page(PageKind::MainMenu, &menu_obs);
+    engine.observe_match_session(PageKind::MainMenu, &menu_obs);
+
+    assert!(engine.is_stopped(), "退出完赛页回到菜单后应立即停机");
+    assert!(engine.task_completed());
+    assert!(!engine.pending_match_stop);
+}
+
+#[test]
+fn pending_match_stop_falls_back_after_settlement_timeout() {
+    let mut cfg = AppConfig::default();
+    cfg.ai_ladder.stop_after_matches = 1;
+    let mut engine = BotEngine::new(cfg);
+    engine.register(Box::new(crate::scenarios::ai_ladder::AiLadderScenario::new()));
+    assert!(engine.set_active("intlladder"));
+    engine.enable_collection_guard(false);
+    engine.force_match_started_secs_ago(120);
+
+    let ft_obs = words_obs(&["全场比赛结束"]);
+    engine.match_brain.observe_page(PageKind::FullTime, &ft_obs);
+    engine.observe_match_session(PageKind::FullTime, &ft_obs);
+    assert!(!engine.is_stopped());
+    assert!(engine.pending_match_stop);
+
+    engine.pending_match_stop_since = Instant::now().checked_sub(Duration::from_secs(91));
+    let unknown_obs = Observation::default();
+    engine.observe_match_session(PageKind::Unknown, &unknown_obs);
+
+    assert!(engine.is_stopped(), "超过 90s 仍未见菜单时应兜底停机");
+    assert!(engine.task_completed());
+    assert!(!engine.pending_match_stop);
+}

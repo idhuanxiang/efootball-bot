@@ -173,7 +173,7 @@ export function diagnosticsRows({
       stack: true,
       desc: (
         <span className="block space-y-1">
-          <span className="block"><strong>保存内容：</strong>无损 PNG 和 YOLO/OCR 标注，按日期放到 <code>data\samples</code>。</span>
+          <span className="block"><strong>保存内容：</strong>无损 PNG 和 YOLO/OCR 标注，按日期放到 <code>data\captures\&lt;日期&gt;</code>。</span>
           <span className="block"><strong>自动整理：</strong>过滤黑屏过渡、静止重复帧和误标为返回的「跳过」。未知页面归类后生成识别提示和路径图。</span>
           <span className="block"><strong>手动采样：</strong>由你操作手柄或键盘，只记录目标画面和跳转路径，不接管手柄，也不自动点击。</span>
         </span>

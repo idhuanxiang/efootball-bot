@@ -704,7 +704,7 @@ export default function SettingsPage({
 
   return (
     <PageContainer>
-      <SettingsApplyStatus />
+      {!onlySections && <SettingsApplyStatus />}
       {/* B1：原版是子页签下的通栏搜索行，无“设置”卡片头、无说明文字；
           搜索框通栏 + “仅看已修改”同行右；保存按钮保留在下方行
           （自动保存是 Gap-B 的 T1/T2，不在本任务范围）。 */}

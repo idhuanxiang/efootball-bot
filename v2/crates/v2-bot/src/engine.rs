@@ -223,6 +223,7 @@ pub const DEFAULT_TICK_DELAY_MS: u64 = 300;
 const MATCH_RESTART_COOLDOWN: Duration = Duration::from_secs(90);
 /// 「须见菜单」门的最长等待 5 分钟（C# `MenuGateMaxWait`：结算链一般 1~3 分钟）。
 const MATCH_MENU_GATE_MAX_WAIT: Duration = Duration::from_secs(300);
+const MATCH_STOP_SETTLEMENT_MAX_WAIT: Duration = Duration::from_secs(90);
 /// 「回到菜单」关场的最小本场时长 60s（C# `MenuCloseMinDuration`：
 /// 真比赛不可能 60 秒打完，进球庆祝 CG 骗出的菜单判定一律拦下）。
 const MATCH_MENU_CLOSE_MIN_DURATION: Duration = Duration::from_secs(60);
@@ -666,6 +667,10 @@ pub struct BotEngine {
     match_need_menu: bool,
     /// 「须见菜单」门的起始时间（超 5 分钟自动放行）。
     match_need_menu_since: Option<Instant>,
+    /// 场次已计满、但仍在赛后结算链/等待回菜单，暂缓停机（防止切模式时卡在完赛页）。
+    pending_match_stop: bool,
+    /// `pending_match_stop` 的起始时间（90s 安全超时兜底）。
+    pending_match_stop_since: Option<Instant>,
     /// 上次关场时间（90s 重开冷却用）。
     match_last_end_at: Option<Instant>,
     /// G-match_id：当前对局 id（开赛时生成，关场时清掉；无对局为 `None`）。
@@ -832,6 +837,8 @@ impl BotEngine {
             match_saw_key: false,
             match_need_menu: false,
             match_need_menu_since: None,
+            pending_match_stop: false,
+            pending_match_stop_since: None,
             match_last_end_at: None,
             current_match_id: None,
             match_started_at_wall: None,
@@ -1159,15 +1166,13 @@ impl BotEngine {
 
     // ---- 场次记账（只在引擎里做）----
 
-    /// 一场比赛完成（由 `MatchBrain` 的完赛信号调用，场景不直接改计数）。
-    /// 随后调当前场景的 `check_match_stop` 做场次停止判定：
-    /// 总场次 / 关键场次任一达标，引擎直接停机（与下一轮
-    /// `poll_side_channels` 读 `should_stop` 是同一结果，只是更早一拍）。
-    pub fn note_match_done(&mut self, key_match: bool) {
-        self.matches_done += 1;
-        if key_match {
-            self.key_matches += 1;
-        }
+    pub(super) fn waiting_post_match_exit(&self) -> bool {
+        self.match_need_menu || self.match_brain.in_settlement_chain()
+    }
+
+    pub(super) fn apply_match_stop_check(&mut self) {
+        self.pending_match_stop = false;
+        self.pending_match_stop_since = None;
         if let Some(i) = self.active {
             // G05：接力后用差值比较（基线在 `set_active` / `reset_session` 记）。
             let m = self.matches_done.saturating_sub(self.matches_baseline) as i32;
@@ -1185,6 +1190,23 @@ impl BotEngine {
                 );
             }
         }
+    }
+
+    /// 一场比赛完成（由 `MatchBrain` 的完赛信号调用，场景不直接改计数）。
+    /// 随后调当前场景的 `check_match_stop` 做场次停止判定：
+    /// 若仍在赛后结算链中，先记 `pending_match_stop` 并继续走完结算直到回到菜单，
+    /// 避免全流程采集在完赛页提前停机并切换下一模式。
+    pub fn note_match_done(&mut self, key_match: bool) {
+        self.matches_done += 1;
+        if key_match {
+            self.key_matches += 1;
+        }
+        if self.collection_guard && self.waiting_post_match_exit() {
+            self.pending_match_stop = true;
+            self.pending_match_stop_since = Some(Instant::now());
+            return;
+        }
+        self.apply_match_stop_check();
     }
 
     /// 跳过一场普通比赛（只打关键比赛模式下重启游戏放弃的那场）。

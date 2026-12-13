@@ -51,7 +51,7 @@ export function SettingsApplyStatus() {
       {status.config_pending ? <span> · 等待后台应用设置</span> : null}
       {status.inference_fallback_cpu && (
         <span className="block" style={{ color: "var(--warn)" }}>
-          DirectML 不可用，已回退 CPU 推理；若感觉桌面或鼠标卡顿，建议开启下方「桌面流畅优先」
+          DirectML 不可用，已回退 CPU 推理；若感觉桌面或鼠标卡顿，建议在「设置 → 捕获与识别」开启「桌面流畅优先」
         </span>
       )}
       {status.config_applied?.error ? <span className="block" style={{ color: "var(--warn)" }}>{status.config_applied.error}</span> : null}

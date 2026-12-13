@@ -2097,8 +2097,19 @@ fn worker_loop_windows_tick(
                 lock(&tick.ring).configure_history(e.config().learning.diagnostic_replay);
                 // G-教学：每拍同步游戏窗口是否前台（录制门）。
                 e.set_teaching_foreground(is_game_foreground(tick.hwnd));
+                if tick.collection.is_none() && e.config().frame_dump.enabled {
+                    let already_active = tick.sampling.lock().unwrap_or_else(|e| e.into_inner()).active;
+                    if !already_active {
+                        let _ = sampling::start_manual(
+                            &tick.sampling,
+                            &tick.data_dir,
+                            e.config().frame_dump.interval_ms as i64,
+                        );
+                    }
+                }
                 let manual_ticket = tick.collection.is_none().then(|| {
                     let mut sampling = tick.sampling.lock().unwrap_or_else(|e| e.into_inner());
+                    sampling.set_standalone_stop(None);
                     sampling.interval_ms = e.config().frame_dump.interval_ms as i64;
                     sampling.manual_ticket(
                         Instant::now(),

@@ -179,7 +179,37 @@ impl BotHost {
         {
             let cfg = self.load_config();
             let interval_ms = cfg.frame_dump.interval_ms.max(2000) as i64;
+            let bot_running = {
+                let s = lock(&self.state);
+                s.starting || s.worker_live()
+            };
             sampling::start_manual(&self.sampling, &self.data_dir, interval_ms)?;
+            if !bot_running {
+                let stop = Arc::new(AtomicBool::new(false));
+                lock(&self.sampling).set_standalone_stop(Some(Arc::clone(&stop)));
+                let sampling = Arc::clone(&self.sampling);
+                let data_dir = self.data_dir.clone();
+                let mode = cfg.capture_mode;
+                let max_frames_per_day = cfg.learning.max_frames_per_day.max(1) as u32;
+                let thread_stop = Arc::clone(&stop);
+                if let Err(e) = thread::Builder::new()
+                    .name("manual-sample-capture".to_string())
+                    .spawn(move || {
+                        standalone_manual_sample_loop(
+                            thread_stop,
+                            sampling,
+                            data_dir,
+                            mode,
+                            max_frames_per_day,
+                        );
+                    })
+                {
+                    lock(&self.sampling).set_standalone_stop(None);
+                    return Err(format!("独立手动采样线程启动失败：{e}"));
+                }
+            } else {
+                lock(&self.sampling).set_standalone_stop(None);
+            }
             Ok(format!(
                 "手动采样已开始（每 {interval_ms}ms 存一帧 → data/captures/<日期>/）"
             ))
@@ -190,5 +220,71 @@ impl BotHost {
     pub fn manual_sample_stop(&self) -> Result<String, String> {
         let mut s = self.sampling.lock().unwrap_or_else(|e| e.into_inner());
         Ok(s.stop_manual())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn standalone_manual_sample_loop(
+    stop: Arc<AtomicBool>,
+    sampling: sampling::SharedSampling,
+    data_dir: PathBuf,
+    mode: v2_core::config::CaptureMode,
+    max_frames_per_day: u32,
+) {
+    while !stop.load(Ordering::Acquire) {
+        let Some(hwnd) = crate::tools::find_game_window() else {
+            sleep_or_stop(&stop, Duration::from_secs(2));
+            continue;
+        };
+        let hwnd_isize = hwnd.0 as isize;
+        let backend = capture_backend_name(mode, hwnd_isize);
+        let mut capturer =
+            match v2_vision::open_capturer_with_data_dir(backend, hwnd_isize, data_dir.clone()) {
+                Ok(c) => c,
+                Err(_) => match v2_vision::open_capturer_with_data_dir(
+                    "auto",
+                    hwnd_isize,
+                    data_dir.clone(),
+                ) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        sleep_or_stop(&stop, Duration::from_secs(2));
+                        continue;
+                    }
+                },
+            };
+        let mut consecutive_errors = 0u32;
+        while !stop.load(Ordering::Acquire) {
+            let ticket = {
+                let mut s = lock(&sampling);
+                if !s.active {
+                    return;
+                }
+                s.manual_ticket(Instant::now(), max_frames_per_day)
+            };
+            let Some(ticket) = ticket else {
+                sleep_or_stop(&stop, Duration::from_millis(250));
+                continue;
+            };
+            match capturer.next_frame(500) {
+                Ok(Some(frame)) => {
+                    consecutive_errors = 0;
+                    if !frame.mostly_black() {
+                        sampling::enqueue_raw_manual(&sampling, ticket, frame);
+                    }
+                }
+                Ok(None) => {
+                    consecutive_errors = 0;
+                    sleep_or_stop(&stop, Duration::from_millis(50));
+                }
+                Err(_) => {
+                    consecutive_errors += 1;
+                    if consecutive_errors >= 5 {
+                        break;
+                    }
+                    sleep_or_stop(&stop, Duration::from_millis(250));
+                }
+            }
+        }
     }
 }

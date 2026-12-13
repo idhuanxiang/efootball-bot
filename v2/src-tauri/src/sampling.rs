@@ -33,14 +33,14 @@
 use std::collections::HashMap;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use v2_bot::{engine::TrainingFrame, match_brain::PageKind};
-use v2_vision::{Detect, Word, YOLO_CLASSES};
+use v2_vision::{Detect, Frame, Word, YOLO_CLASSES};
 
 use crate::frame_ring::{FrameRing, LatestFrame};
 
@@ -374,6 +374,7 @@ pub struct SamplingState {
     pub interval_ms: i64,
     last_attempt: Option<Instant>,
     writer: Option<SyncSender<ManualSample>>,
+    standalone_stop: Option<Arc<AtomicBool>>,
     pending_by_day: HashMap<String, u32>,
     pending_diagnostics_by_day: HashMap<String, u32>,
     dropped_today: u32,
@@ -391,6 +392,7 @@ impl SamplingState {
             interval_ms: 5000,
             last_attempt: None,
             writer: None,
+            standalone_stop: None,
             pending_by_day: HashMap::new(),
             pending_diagnostics_by_day: HashMap::new(),
             dropped_today: 0,
@@ -489,9 +491,19 @@ impl SamplingState {
         }
     }
 
+    pub fn set_standalone_stop(&mut self, stop: Option<Arc<AtomicBool>>) {
+        if let Some(prev) = self.standalone_stop.take() {
+            prev.store(true, Ordering::Release);
+        }
+        self.standalone_stop = stop;
+    }
+
     pub fn stop_manual(&mut self) -> String {
         self.rollover_to(chrono::Local::now().format("%Y%m%d").to_string());
         self.active = false;
+        if let Some(stop) = self.standalone_stop.take() {
+            stop.store(true, Ordering::Release);
+        }
         let pending: u32 = self.pending_by_day.values().sum();
         let saved = self.saved_today;
         let dropped = self.dropped_today;
@@ -548,8 +560,13 @@ pub fn new_sampling() -> SharedSampling {
     Arc::new(Mutex::new(SamplingState::new()))
 }
 
+enum ManualSamplePayload {
+    Trained(TrainingFrame),
+    Raw(Frame),
+}
+
 struct ManualSample {
-    frame: TrainingFrame,
+    frame: ManualSamplePayload,
     at: CaptureTime,
     day: String,
 }
@@ -564,7 +581,10 @@ pub fn start_manual(state: &SharedSampling, data_dir: &Path, interval_ms: i64) -
         // channel ownership stays with the host and submitted samples can finish.
         std::thread::Builder::new().name("manual-samples".into()).spawn(move || {
             for ManualSample { frame, at, day } in recv {
-                let saved = save_training_frame(&data_dir, frame, at).is_some();
+                let saved = match frame {
+                    ManualSamplePayload::Trained(frame) => save_training_frame(&data_dir, frame, at).is_some(),
+                    ManualSamplePayload::Raw(frame) => save_raw_manual_frame(&data_dir, frame, at).is_some(),
+                };
                 if let Some(state) = state.upgrade() {
                     state.lock().unwrap_or_else(|e| e.into_inner()).settle_sample(&day, saved, false);
                 }
@@ -581,6 +601,14 @@ pub fn start_manual(state: &SharedSampling, data_dir: &Path, interval_ms: i64) -
 }
 
 pub fn enqueue_manual(state: &SharedSampling, ticket: (u64, u32), frame: TrainingFrame) {
+    enqueue_manual_payload(state, ticket, ManualSamplePayload::Trained(frame));
+}
+
+pub fn enqueue_raw_manual(state: &SharedSampling, ticket: (u64, u32), frame: Frame) {
+    enqueue_manual_payload(state, ticket, ManualSamplePayload::Raw(frame));
+}
+
+fn enqueue_manual_payload(state: &SharedSampling, ticket: (u64, u32), frame: ManualSamplePayload) {
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
     if !guard.active || guard.epoch != ticket.0 {
         return;
@@ -619,6 +647,20 @@ fn save_training_frame(data_dir: &Path, sample: TrainingFrame, at: CaptureTime) 
         &obs.detects,
         &obs.words,
         screen,
+        at,
+    )
+}
+
+fn save_raw_manual_frame(data_dir: &Path, frame: Frame, at: CaptureTime) -> Option<PathBuf> {
+    let mostly_black = frame.mostly_black();
+    save_paired_image_at(
+        data_dir,
+        &LatestFrame::from_capture(&frame, mostly_black)?,
+        "manual",
+        "手动采样",
+        &[],
+        &[],
+        PageKind::Unknown,
         at,
     )
 }
@@ -1264,6 +1306,41 @@ mod tests {
         assert!(!a.exists() && !a.with_extension("txt").exists());
         assert!(b.exists() && b.with_extension("txt").exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn raw_manual_sampling_saves_non_black_frame_and_updates_saved_today() {
+        let dir = std::env::temp_dir().join(format!(
+            "v2-raw-manual-sample-{}-{}",
+            std::process::id(),
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = new_sampling();
+        start_manual(&state, &dir, 2000).unwrap();
+        let ticket = {
+            let mut s = state.lock().unwrap();
+            s.manual_ticket(Instant::now(), 10).unwrap()
+        };
+        let frame = Frame {
+            w: 4,
+            h: 4,
+            stride: 16,
+            bgra: vec![200u8; 64],
+            dbg: String::new(),
+        };
+        enqueue_raw_manual(&state, ticket, frame);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if state.lock().unwrap().saved_today >= 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(state.lock().unwrap().saved_today, 1);
+        let stop_msg = state.lock().unwrap().stop_manual();
+        assert!(stop_msg.contains("今日已存 1 帧"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

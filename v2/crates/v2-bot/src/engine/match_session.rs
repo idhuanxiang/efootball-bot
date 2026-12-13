@@ -37,6 +37,8 @@ impl BotEngine {
         self.match_saw_key = false;
         self.match_need_menu = false;
         self.match_need_menu_since = None;
+        self.pending_match_stop = false;
+        self.pending_match_stop_since = None;
         self.match_last_end_at = None;
         self.current_match_id = None;
         self.match_started_at_wall = None;
@@ -95,6 +97,17 @@ impl BotEngine {
             || (page == PageKind::LeaguePage && scenario_at_menu);
         if at_menu {
             self.match_need_menu = false;
+        }
+        if self.pending_match_stop
+            && (!self.waiting_post_match_exit()
+                || self
+                    .pending_match_stop_since
+                    .is_some_and(|t| now.duration_since(t) >= MATCH_STOP_SETTLEMENT_MAX_WAIT))
+        {
+            self.apply_match_stop_check();
+            if self.stopped {
+                return;
+            }
         }
         if page == PageKind::InMatch {
             if !self.match_active {
