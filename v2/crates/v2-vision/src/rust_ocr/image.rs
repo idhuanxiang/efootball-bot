@@ -38,6 +38,8 @@ struct ColumnBlock {
 }
 pub(super) struct Resampler {
     columns: Vec<Sample>,
+    rows: Vec<Sample>,
+    row_layout: Option<(usize, usize)>,
     // Cache geometry only. Pixels and the output tensor are refreshed on every call.
     column_layout: Option<(usize, usize, usize, bool)>,
     padding: [f32; 3],
@@ -56,6 +58,8 @@ impl Resampler {
         let padding = if pad_black { lut.map(|channel| channel[0]) } else { [0.0; 3] };
         Self {
             columns: Vec::new(),
+            rows: Vec::new(),
+            row_layout: None,
             column_layout: None,
             padding,
             lut,
@@ -98,7 +102,14 @@ impl Resampler {
                 }
             }
         }
-        let sy = crop.h as f32 / h as f32;
+        // Relative coordinates are valid across stride and origin changes.
+        // Both AVX2 and scalar paths still read this frame's pixels.
+        if self.row_layout != Some((crop.h, h)) {
+            let sy = crop.h as f32 / h as f32;
+            self.rows.clear();
+            self.rows.extend((0..h).map(|y| sample(y, sy, crop.h)));
+            self.row_layout = Some((crop.h, h));
+        }
         #[cfg(target_arch = "x86_64")]
         let vectorize = self.avx2 && img.stride <= i32::MAX as u32;
         #[cfg(not(target_arch = "x86_64"))]
@@ -129,7 +140,7 @@ impl Resampler {
         // Keep global row coordinates so band edges sample identical pixels.
         let render = |offset: usize, red: &mut [f32], green: &mut [f32], blue: &mut [f32]| {
             for y in 0..red.len() / pitch {
-                let s = sample(offset + y, sy, crop.h);
+                let s = self.rows[offset + y];
                 let top = &img.data[(crop.y + s.left) * stride..];
                 let bottom = &img.data[(crop.y + s.right) * stride..];
                 let row = y * pitch;

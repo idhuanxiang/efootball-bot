@@ -16,12 +16,14 @@ on:
       - 'tools/*ocr_resource_guard.ps1'
       - 'tools/test_ocr_soak.ps1'
       - 'v2/crates/v2-vision/examples/ocr_regression.rs'
+      - 'v2/crates/v2-vision/src/rust_ocr/**'
   pull_request:
     paths:
       - '.github/workflows/v2-ocr-soak.yml'
       - 'tools/*ocr_resource_guard.ps1'
       - 'tools/test_ocr_soak.ps1'
       - 'v2/crates/v2-vision/examples/ocr_regression.rs'
+      - 'v2/crates/v2-vision/src/rust_ocr/**'
 
 permissions:
   contents: read

@@ -45,6 +45,59 @@ class TriageTests(unittest.TestCase):
         self.assertNotIn("SECRET", str(result))
         self.assertEqual(result["status"], "clue_only")
 
+    def test_timeline_orders_decisions_and_never_exports_payloads(self):
+        events = [{"type": "log", "at_ms": 100, "log": {"level": "warn", "message": "SECRET"}}]
+        for i, (a, b) in enumerate([(1, 5), (5, 5), (5, 5)], 1):
+            events.extend([
+                dict(type="decision_frame", frame=i, at_ms=100*i, focus=a,
+                     action="DpadDown", **{"from": "SECRET"}),
+                dict(type="observation", frame=i+1, decision_frame=i, at_ms=100*i+10,
+                     focus=b, screen="SECRET"),
+            ])
+        timeline = dict(schema=1, events=events[::-1], group_id="ab0123456789")
+        result = self.review(("timeline.json", json.dumps(timeline)), ("performance.txt",
+            "OCR 最近 30 次 P50/P95/P99：18.00/55.00/71.00 ms\n"
+            "YOLO 最近 28 次 P50/P95/P99：10.00/13.00/15.00 ms\nSECRET"))
+        self.assertNotIn("SECRET", str(result))
+        self.assertFalse(result["sequence_verified"])
+        diagnosis = result["diagnosis"]
+        self.assertEqual(diagnosis["signals"], ["repeated_stationary_focus"])
+        self.assertEqual(diagnosis["last_change_decision"], 1)
+        self.assertEqual(diagnosis["warning_count"], 1)
+        self.assertEqual(result["performance"]["largest_sampled_p95"], "OCR")
+        timeline["events"].append(events[1])
+        self.assertTrue(self.review(("timeline.json", json.dumps(timeline)))["diagnosis"]["ambiguous_frames"])
+
+    def test_unpaired_cached_and_bad_metadata_never_prove_ocr_failure(self):
+        def check(events):
+            return self.review(("timeline.json", json.dumps(dict(schema=1, events=events))))["diagnosis"]
+        d = dict(frame=1, type="decision_frame", at_ms=5, **{"from": "menu"})
+        o = dict(type="observation", decision_frame=1, frame=2, at_ms=4, screen="menu", ocr_words=0)
+        self.assertEqual(check([d])["signals"], ["pending"])
+        self.assertEqual(check([d, o])["signals"], ["invalid_order"])
+        o.update(at_ms=10, evidence={"ocr": "identical_frame"})
+        self.assertEqual(check([d, o])["signals"], [])
+        o.update(evidence={"ocr": "current_frame"})
+        self.assertEqual(check([d, o])["signals"], ["empty_ocr"])
+        self.assertFalse(check([{}]*1025)["available"])
+        self.assertFalse(self.review(("timeline.json", b"{"))["diagnosis"]["available"])
+
+    def test_cycle_requires_six_completed_transitions_in_one_minute(self):
+        events = []
+        for i in range(6):
+            events.extend([{"at_ms": i*1000, "type": "decision_frame", "frame": i,
+                            "from": "AB"[i%2], "action": ["Confirm", "Back"][i%2]},
+                           {"at_ms": i*1000+50, "type": "observation", "frame": i+1,
+                            "decision_frame": i, "screen": "BA"[i%2]}])
+        def signals():
+            raw = json.dumps(dict(schema=1, events=events))
+            return self.review(("timeline.json", raw))["diagnosis"]["signals"]
+        self.assertEqual(signals(), ["navigation_cycle"])
+        events[-1]["at_ms"] = 61000
+        self.assertEqual(signals(), [])
+        events.pop()
+        self.assertEqual(signals(), ["pending"])
+
     def test_traversal_duplicate_and_excessive_members_rejected(self):
         for entries in [
             (("../screenshot.png", "x"),),

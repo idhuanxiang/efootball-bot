@@ -27,3 +27,24 @@ foreach ($case in @('CPU','Thread','Private memory')) {
     }
     Write-Output "$case guard passed"
 }
+
+$progressState = @{}
+Test-OcrReplayProgress $progressState 0 ''
+Test-OcrReplayProgress $progressState 60 '59,60,10,20,30,running'
+Test-OcrReplayProgress $progressState 120 '119,120,10,20,30,running'
+Test-OcrReplayProgress $progressState 359 '119,120,10,20,30,running'
+foreach ($case in @(
+    @{row='119,120,10,20,30,running'; duration=0; reason='no progress'},
+    @{row='120,119,10,20,30,running'; duration=0; reason='regressed'},
+    @{row='360,120,10,20,30,running'; duration=360; reason='completion'},
+    @{row='359,120,,,,complete'; duration=360; reason='completion'}
+)) {
+    try {
+        Test-OcrReplayProgress $progressState 360 $case.row $case.duration
+        throw 'Missing expected replay alert'
+    } catch {
+        if (!$_.Exception.Message.Contains($case.reason)) { throw }
+    }
+}
+Test-OcrReplayProgress $progressState 360 '360,360,,,,complete' 360
+Write-Output 'Replay progress and completion guards passed'

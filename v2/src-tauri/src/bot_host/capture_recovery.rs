@@ -60,7 +60,15 @@ pub(super) fn require_usable_frame(
             return Err(io::Error::new(io::ErrorKind::TimedOut, reason));
         }
         match poll(remaining.as_millis().clamp(1, 120) as u32)? {
-            Some(true) if !cancelled() => return Ok(()),
+            Some(true) => {
+                if cancelled() {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "抓屏恢复已取消"));
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "抓屏恢复首帧超时"));
+                }
+                return Ok(());
+            }
             Some(_) => received_unusable = true,
             None => {}
         }
@@ -98,6 +106,19 @@ mod tests {
         assert!(!valid_layout(&f));
         f.w = u32::MAX;
         assert!(!valid_layout(&f));
+    }
+
+    #[test]
+    fn late_or_cancelled_usable_frame_is_not_a_recovery() {
+        let late = require_usable_frame(Duration::from_millis(5), || false, |_| {
+            thread::sleep(Duration::from_millis(12));
+            Ok(Some(true))
+        });
+        assert_eq!(late.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let mut calls = 0;
+        let cancelled = require_usable_frame(Duration::from_secs(1),
+            || { calls += 1; calls > 1 }, |_| Ok(Some(true)));
+        assert_eq!(cancelled.unwrap_err().kind(), io::ErrorKind::Interrupted);
     }
 
     #[test]

@@ -294,7 +294,7 @@ impl BotEngine {
         }
 
         if !self.stopped && !self.cfg.dry_run {
-            match self.progress.observe(page, obs, Instant::now()) {
+            match self.progress.observe_frame(page, obs, Instant::now(), fresh_ocr) {
                 progress::Status::Running => {}
                 progress::Status::Reopen(evidence) => {
                     self.diag_logs.push(format!("[进度告警] {evidence} 请求重建当前捕获会话，原因未确认"));
@@ -314,6 +314,9 @@ impl BotEngine {
             }
         }
 
+        if !self.cfg.dry_run && self.progress.needs_confirmation() {
+            return BotAction::Nothing;
+        }
         if !self.stopped && !self.paused && !self.cfg.dry_run && !self.collection_guard
             && fresh_ocr && self.progress.take_review(Instant::now()) && self.try_hub_return(page, obs)
         {

@@ -164,9 +164,10 @@ impl BotEngine {
         let wakeup_now = was_steady && !steady_match;
         if wakeup_now || quick.is_some_and(|q| q.popup_hint()) {
             self.steady_in_match_streak = 0;
+            self.pitch_pressure = 0;
         }
         let interval = if steady_match {
-            base_interval.max(STEADY_IN_MATCH_OCR_INTERVAL_MS)
+            base_interval.max(STEADY_IN_MATCH_OCR_INTERVAL_MS + if self.pitch_pressure >= 2 { 1000 } else { 0 })
         } else {
             base_interval
         };
@@ -281,6 +282,11 @@ impl BotEngine {
                 Ok(words) => {
                     if self.perf_trace_sink.is_some() {
                         self.runtime_raw_ocr = words.iter().map(|word| word.text.clone()).collect();
+                    }
+                    if steady_match {
+                        self.pitch_pressure = pitch_pressure(self.pitch_pressure, started.elapsed());
+                    } else {
+                        self.pitch_pressure = 0;
                     }
                     fresh_ocr = true;
                     self.last_ocr_at = Some(Instant::now());
@@ -612,4 +618,23 @@ impl BotEngine {
             .filter_map(|(w, k)| k.then_some(w))
             .collect()
     }
+}
+
+// Back off only periodic live-pitch reads. Popup, input and forced reads
+// still use the immediate path and reset pressure.
+fn pitch_pressure(previous: u8, cost: Duration) -> u8 {
+    match cost.as_millis() {
+        150.. => previous.saturating_add(1).min(3),
+        0..=90 => previous.saturating_sub(1),
+        _ => previous,
+    }
+}
+
+#[test]
+fn pitch_backoff_requires_sustained_latency() {
+    let step = |p, ms| pitch_pressure(p, Duration::from_millis(ms));
+    assert_eq!(step(0, 200), 1);
+    assert_eq!(step(1, 150), 2);
+    assert_eq!(step(2, 120), 2);
+    assert_eq!(step(2, 80), 1);
 }

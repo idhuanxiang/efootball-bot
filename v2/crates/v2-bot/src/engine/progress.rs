@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub(super) struct Progress {
     text: String,
+    pending_text: Option<String>,
+    awaiting_read: bool,
     page: Option<PageKind>,
     pub(super) since: Option<Instant>,
     pub(super) actions: u32,
@@ -45,6 +47,10 @@ impl Progress {
 
     pub(super) fn hold_input(&self) -> bool {
         self.hold_input
+    }
+
+    pub(super) fn needs_confirmation(&self) -> bool {
+        self.awaiting_read
     }
 
     pub(super) fn review_due(&self, now: Instant) -> bool {
@@ -88,7 +94,12 @@ impl Progress {
         false
     }
 
+    #[cfg(test)]
     pub(super) fn observe(&mut self, page: PageKind, obs: &Observation, now: Instant) -> Status {
+        self.observe_frame(page, obs, now, true)
+    }
+
+    pub(super) fn observe_frame(&mut self, page: PageKind, obs: &Observation, now: Instant, fresh: bool) -> Status {
         if page == PageKind::InMatch || obs.mostly_black || obs.evidence_stale {
             *self = Self::default();
             return Status::Running;
@@ -112,7 +123,21 @@ impl Progress {
             && self.visual == Some(visual)
             && self.text != text
             && one_glyph_changed(&self.text, text);
-        if self.page != Some(page) || moved || (self.text != text && !jitter) {
+        // A single weak read on an unmoving menu must not erase the recovery
+        // budget. Never substitute old OCR text into a decision.
+        let uncertain = menu && self.page == Some(page) && self.actions >= 3
+            && obs.probes.has_pixels && self.visual == Some(visual) && self.text != text
+            && !moved && !jitter && !obs.probes.dialog_panel_on_black
+            && !obs.probes.unlabelled_popup_button && obs.popup_buttons.is_empty()
+            && (text.is_empty() || obs.words.iter().any(|w| (0.0..f64::from(crate::ocr_norm::HIGH_CONFIDENCE_CUTOFF)).contains(&f64::from(w.score))))
+            && self.text.chars().filter(|c| c.is_numeric()).eq(text.chars().filter(|c| c.is_numeric()));
+        self.awaiting_read = uncertain && !(fresh && self.pending_text.as_deref() == Some(text));
+        if !self.awaiting_read {
+            self.pending_text = None;
+        } else if fresh {
+            self.pending_text = Some(text.to_owned());
+        }
+        if self.page != Some(page) || moved || (self.text != text && !jitter && !self.needs_confirmation()) {
             *self = Self::default();
             self.page = Some(page);
             self.text.push_str(text);
@@ -224,6 +249,36 @@ mod tests {
         ] {
             assert!(!one_glyph_changed(a, b));
         }
+    }
+
+    #[test]
+    fn weak_menu_change_needs_two_reads_and_cached_words_do_not_count() {
+        let menu = |text: &str| {
+            let mut obs = Observation::default();
+            obs.probes.has_pixels = true;
+            obs.words.push(crate::Word { text: text.into(), score: 0.4, x: 0.1, y: 0.1, w: 0.1, h: 0.1 });
+            obs
+        };
+        let mut p = Progress::default();
+        let t = Instant::now();
+        let page = PageKind::LeaguePage;
+        p.observe(page, &menu("我的联赛"), t);
+        p.actions = 3;
+        let weak = menu("联塞");
+        p.observe_frame(page, &weak, t, false);
+        assert!(p.needs_confirmation());
+        p.observe(page, &weak, t);
+        assert!(p.needs_confirmation());
+        p.observe_frame(page, &weak, t, false);
+        assert!(p.needs_confirmation());
+        assert_eq!(p.actions, 3);
+        p.observe(page, &weak, t);
+        assert!(!p.needs_confirmation());
+        assert_eq!(p.actions, 0);
+        p.actions = 3;
+        p.observe(page, &menu("联赛4"), t);
+        assert!(!p.needs_confirmation());
+        assert_eq!(p.actions, 0);
     }
 
     #[test]

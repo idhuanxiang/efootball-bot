@@ -1,4 +1,4 @@
-//! Reuse exact crops only. Small and fallback paths require whole batches.
+//! Reuse exact crops only. Unverified models and fallback paths require whole batches.
 //! Store even blank results to preserve alignment.
 use super::{Bgra, Line, Word};
 const LIMIT: usize = 2 * 1024 * 1024;
@@ -8,7 +8,7 @@ const MAX_LINES: usize = 128;
 pub(super) struct LineReuse(Option<u8>);
 
 impl LineReuse {
-    pub(super) fn new(tiny: bool) -> Self { Self(tiny.then_some(0)) }
+    pub(super) fn new(enabled: bool) -> Self { Self(enabled.then_some(0)) }
     pub(super) fn enabled(&self) -> bool { self.0.is_some() }
     pub(super) fn disable(&mut self) { self.0 = None; }
     pub(super) fn audit_due(&mut self) -> bool {
@@ -53,9 +53,15 @@ fn rows<'a>(frame: &'a Bgra<'_>, line: &Line) -> impl Iterator<Item = &'a [u8]> 
         &frame.data[start..start + r.w * 4]
     })
 }
+#[derive(Clone, Copy, PartialEq)]
+enum Hit {
+    Latest(usize),
+    Prior(usize),
+}
+
 #[derive(Default)]
 pub(super) struct Scratch {
-    slots: Vec<Option<usize>>,
+    slots: Vec<Option<Hit>>,
     pub(super) misses: Vec<Line>,
 }
 
@@ -74,16 +80,51 @@ impl MenuCache {
                 scratch.misses.push(*line);
                 if scratch.misses.len() * 4 > lines.len() * 3 { return false; }
             }
-            scratch.slots.push(hit);
+            scratch.slots.push(hit.map(Hit::Latest));
         }
         !scratch.misses.is_empty()
     }
 
-    pub(super) fn merge(&self, scratch: &Scratch, fresh: Vec<Word>) -> Option<Vec<Word>> {
+    // partial() has already verified every source pixel. Only skip a second
+    // scan when line indices and the original batch boundaries are identical.
+    pub(super) fn complete(&self, lines: &[Line], scratch: &Scratch, size: usize) -> Option<Vec<Word>> {
+        if lines.is_empty() || !scratch.misses.is_empty() || scratch.slots.len() != lines.len()
+            || !scratch.slots.iter().enumerate().all(|(i, slot)| *slot == Some(Hit::Latest(i)))
+        {
+            return None;
+        }
+        let entries = self.entries.get(..lines.len())?;
+        let mut start = 0;
+        for batch in lines.chunk_by(|a, b| a.padded_width == b.padded_width)
+            .flat_map(|bucket| bucket.chunks(size))
+        {
+            if entries[start].batch != (start, batch.len()) { return None; }
+            start += batch.len();
+        }
+        Some(entries.iter().map(|entry| entry.word.clone()).collect())
+    }
+
+    // Only consult the preceding snapshot after a verified overlap with
+    // the latest menu. A newly uncovered row must match its original pixels.
+    pub(super) fn fill_misses(&self, frame: &Bgra<'_>, scratch: &mut Scratch) {
+        if self.shape != (frame.w, frame.h) { return; }
+        let mut slots = scratch.slots.iter_mut().filter(|s| s.is_none());
+        scratch.misses.retain(|line| {
+            let slot = slots.next().expect("one slot per missed line");
+            if let Some(i) = self.entries.iter().position(|e| self.lookup(frame, line, e).is_some()) {
+                *slot = Some(Hit::Prior(i));
+                return false;
+            }
+            true
+        });
+    }
+
+    pub(super) fn merge(&self, prior: &Self, scratch: &Scratch, fresh: Vec<Word>) -> Option<Vec<Word>> {
         if fresh.len() != scratch.misses.len() { return None; }
         let mut fresh = fresh.into_iter();
         scratch.slots.iter().map(|hit| match hit {
-            Some(i) => Some(self.entries.get(*i)?.word.clone()),
+            Some(Hit::Prior(i)) => Some(prior.entries.get(*i)?.word.clone()),
+            Some(Hit::Latest(i)) => Some(self.entries.get(*i)?.word.clone()),
             None => fresh.next(),
         }).collect()
     }
@@ -233,12 +274,27 @@ fn changed_neighbour_padding_shape_and_blank_results() {
     let mut scratch = Scratch::default();
     assert!(cache.partial(&frame(&changed), &lines, &mut scratch));
     assert_eq!(scratch.misses.len(), 1);
-    assert!(cache.merge(&scratch, vec![]).is_none());
-    let merged = cache.merge(&scratch, vec![word("新")]).unwrap();
+    assert!(cache.merge(&cache, &scratch, vec![]).is_none());
+    let merged = cache.merge(&cache, &scratch, vec![word("新")]).unwrap();
     assert_eq!(merged[0].text, "新");
     assert_eq!(merged[1].text, "比赛");
+    let mut prior = MenuCache::default();
+    prior.store(&frame(&changed), &lines, &[word("旧行"), word("不可覆盖")], 4);
+    prior.fill_misses(&frame(&changed), &mut scratch);
+    assert!(scratch.misses.is_empty());
+    let restored = cache.merge(&prior, &scratch, vec![]).unwrap();
+    assert_eq!(restored[0].text, "旧行");
+    assert_eq!(restored[1].text, "比赛");
+    assert!(cache.complete(&lines, &scratch, 4).is_none());
+    let mut other = changed.clone();
+    other[2 * 52 + 4] = 2;
+    assert!(cache.partial(&frame(&other), &lines, &mut scratch));
+    prior.fill_misses(&frame(&other), &mut scratch);
+    assert_eq!(scratch.misses.len(), 1);
     let ptr = scratch.misses.as_ptr();
     assert!(!cache.partial(&frame(&data), &lines, &mut scratch));
+    assert_eq!(cache.complete(&lines, &scratch, 4).unwrap()[1].text, "比赛");
+    assert!(cache.complete(&lines, &scratch, 1).is_none());
     assert!(cache.partial(&frame(&changed), &lines, &mut scratch));
     assert_eq!(ptr, scratch.misses.as_ptr());
     let mut policy = LineReuse::new(true);

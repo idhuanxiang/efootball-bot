@@ -122,6 +122,7 @@ pub fn clear(dir: &Path) {
 #[cfg(windows)]
 pub struct Recorder {
     user: Option<u32>,
+    retry_at: Option<std::time::Instant>,
     previous: (String, u32, u32, Option<(i32, i32)>),
 }
 
@@ -130,6 +131,7 @@ impl Recorder {
     pub fn new(enabled: bool) -> Self {
         Self {
             user: enabled.then(account).flatten(),
+            retry_at: None,
             previous: Default::default(),
         }
     }
@@ -145,9 +147,11 @@ impl Recorder {
             && self.previous.1 == completed
             && self.previous.2 == key
             && self.previous.3 == goals
+            && self.retry_at.is_none_or(|at| std::time::Instant::now() < at)
         {
             return None;
         }
+        self.retry_at = None;
         self.previous = (scenario.to_owned(), completed, key, goals);
         let now = chrono::Utc::now().timestamp();
         Some(goals.and_then(|limits| {
@@ -162,16 +166,23 @@ impl Recorder {
             cp.eligible(cfg, scenario, Some(user), now).then_some(cp)
         }))
     }
-}
 
-#[cfg(windows)]
-pub fn persist(dir: &Path, update: Option<Checkpoint>) {
-    let Some(cp) = update.filter(|c| Some(c.account) == account()) else {
-        return clear(dir);
-    };
-    if let Err(e) = cp.save(dir) {
-        clear(dir);
-        crate::file_log::write("warn", &format!("保存场次记录失败：{e}"));
+    // Retry using a new snapshot, never a cached record for a previous account.
+    // A changed goal or match count bypasses the cooldown immediately.
+    pub fn persist(&mut self, dir: &Path, update: Option<Checkpoint>) {
+        self.persist_for(dir, update, account());
+    }
+
+    fn persist_for(&mut self, dir: &Path, update: Option<Checkpoint>, current: Option<u32>) {
+        self.retry_at = None;
+        let Some(cp) = update.filter(|c| Some(c.account) == current) else {
+            return clear(dir);
+        };
+        if let Err(e) = cp.save(dir) {
+            clear(dir);
+            self.retry_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+            crate::file_log::write("warn", &format!("保存场次记录失败，30 秒后重新核对进度：{e}"));
+        }
     }
 }
 
@@ -204,6 +215,7 @@ mod tests {
         assert!(engine.set_active("intlweekly"));
         let mut recorder = Recorder {
             user: Some(1),
+            retry_at: None,
             previous: Default::default(),
         };
         assert!(recorder.snapshot(&engine).unwrap().is_none());
@@ -211,6 +223,22 @@ mod tests {
         let cp = recorder.snapshot(&engine).unwrap().unwrap();
         assert_eq!(cp.completed, 1);
         assert!(recorder.snapshot(&engine).is_none());
+        let root = std::env::temp_dir().join(format!("resume-retry-{}-{}",
+            std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap()));
+        fs::create_dir(&root).unwrap();
+        let blocked = root.join("file");
+        fs::write(&blocked, b"occupied").unwrap();
+        recorder.persist_for(&blocked, Some(cp), Some(1));
+        assert!(recorder.retry_at.is_some());
+        assert!(recorder.snapshot(&engine).is_none());
+        recorder.retry_at = Some(std::time::Instant::now());
+        let retry = recorder.snapshot(&engine).unwrap();
+        recorder.persist_for(&root, retry, Some(1));
+        assert_eq!(Checkpoint::read(&root).unwrap().completed, 1);
+        assert!(recorder.retry_at.is_none());
+        recorder.persist_for(&root, Checkpoint::read(&root), Some(2));
+        assert!(Checkpoint::read(&root).is_none());
+        fs::remove_dir_all(root).unwrap();
         engine.note_match_done(false);
         assert!(recorder.snapshot(&engine).unwrap().is_none());
     }

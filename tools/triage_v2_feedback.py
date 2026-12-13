@@ -12,6 +12,136 @@ VERSION = re.compile(rb"(?m)^efootball-bot v2 ([0-9]+\.[0-9]+\.[0-9]+(?:[-.][a-z
 PNG = b"\x89PNG\r\n\x1a\n"
 
 
+def _number(value):
+    return type(value) is int and 0 <= value < 2**63
+
+
+def performance(raw):
+    # Never echo diagnostics or accept arbitrary names as output fields.
+    values = {}
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        match = re.fullmatch(
+            r"(取帧等待|OCR|YOLO) 最近 ([0-9]{1,3}) 次 P50/P95/P99："
+            r"([0-9]{1,9}\.[0-9]{2})/([0-9]{1,9}\.[0-9]{2})/([0-9]{1,9}\.[0-9]{2}) ms", line)
+        if match:
+            name, count, *times = match.groups()
+            p50, p95, p99 = map(float, times)
+            if 0 < int(count) <= 256 and p50 <= p95 <= p99:
+                values[name] = dict(samples=int(count), p50=p50, p95=p95, p99=p99)
+    # Windows are independent, so the largest P95 is a lead, not a causal claim.
+    return {"stage_ms": values, "largest_sampled_p95": max(
+        values, key=lambda stage: values[stage]["p95"], default=None)}
+
+
+SUGGESTIONS = {
+    "black_preview": "核对预览时间及窗口状态，单张黑帧不能证明捕获冻结。",
+    "pending": "核对按键释放后的首个有效画面及被忽略帧数。",
+    "empty_ocr": "核对该帧是否应有文字，再检查 OCR 模型与画面。",
+    "invalid_order": "时间或帧号顺序异常，不能据此判断响应速度。",
+    "repeated_stationary_focus": "核对焦点、按键提交和滚动动画，不要直接重发确认。",
+    "navigation_cycle": "连续返回同一页面，请核对入口、返回动作和页面判定。",
+}
+
+
+def diagnose(raw):
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        return {"available": False}
+    if not isinstance(data, dict) or data.get("schema") != 1:
+        return {"available": False}
+    events = data.get("events")
+    if not isinstance(events, list) or len(events) > 1024:
+        return {"available": False}
+    start = data.get("started_at_ms")
+    decisions, observations = {}, {}
+    warnings = 0
+    for event in events:
+        if not isinstance(event, dict) or not _number(event.get("at_ms")):
+            continue
+        if _number(start) and event["at_ms"] < start:
+            continue
+        kind = event.get("type")
+        if kind == "log":
+            log = event.get("log")
+            if isinstance(log, dict) and log.get("level") in ("warn", "error"):
+                warnings += 1
+        elif kind in ("decision_frame", "observation"):
+            decision = kind == "decision_frame"
+            frame = event.get("frame" if decision else "decision_frame")
+            target = decisions if decision else observations
+            if not _number(frame) or frame in target:
+                return {"available": False, "ambiguous_frames": True}
+            target[frame] = event
+
+    trace, last_change = [], None
+    for frame, before in sorted(decisions.items(), key=lambda row: row[1]["at_ms"]):
+        after = observations.get(frame)
+        state = "pending"
+        if after is not None:
+            if (after["at_ms"] < before["at_ms"] or not _number(after.get("frame"))
+                    or after["frame"] <= frame):
+                state = "invalid_order"
+            else:
+                page, screen = before.get("from"), after.get("screen")
+                a, b = before.get("focus"), after.get("focus")
+                known = _number(a) and _number(b)
+                if not (isinstance(page, str) and page and isinstance(screen, str) and screen):
+                    state = "unknown"
+                elif screen != page or (known and a != b):
+                    state, last_change = "changed", frame
+                else:
+                    evidence = after.get("evidence")
+                    if (isinstance(evidence, dict) and evidence.get("ocr") == "current_frame"
+                            and _number(after.get("ocr_words")) and after["ocr_words"] == 0):
+                        state = "empty_ocr"
+                    else:
+                        state = "unchanged" if known else "focus_unknown"
+        action = before.get("action")
+        if action not in ("Confirm", "Back", "DpadUp", "DpadDown", "DpadLeft", "DpadRight"):
+            action = "other"
+        record = dict(frame=frame, action=action, result=state)
+        if _number(before.get("dequeue_to_pad_ms")):
+            record["dequeue_to_pad_ms"] = before["dequeue_to_pad_ms"]
+        if after and state != "invalid_order":
+            record["observation_interval_ms"] = after["at_ms"] - before["at_ms"]
+            for key in ("ignored_frames", "ocr_words"):
+                if _number(after.get(key)):
+                    record[key] = after[key]
+            if before.get("from") == after.get("screen") == "物品列表":
+                for key, row in (("row_before", before), ("row_after", after)):
+                    if _number(row.get("focus")) and 1 <= row["focus"] <= 13:
+                        record[key] = row["focus"]
+        trace.append(record)
+    signals = []
+    preview = data.get("preview")
+    if isinstance(preview, dict) and preview.get("black") is True:
+        signals.append("black_preview")
+    if trace:
+        state = trace[-1]["result"]
+        if state in ("pending", "empty_ocr", "invalid_order"):
+            signals.append(state)
+        if len(trace) >= 2 and all(row["result"] == "unchanged" for row in trace[-2:]):
+            prev, last = (decisions[row["frame"]] for row in trace[-2:])
+            if prev.get("from") == last.get("from") and prev.get("focus") == last.get("focus"):
+                signals.append("repeated_stationary_focus")
+    tail = trace[-6:]
+    if len(tail) == 6 and all(t["result"] == "changed" for t in tail):
+        pages = [decisions[t["frame"]]["from"] for t in tail]
+        keys = [t["action"] for t in tail]
+        if (pages[0] != pages[1] and pages == pages[:2] * 3
+                and keys in (["Confirm", "Back"] * 3, ["Back", "Confirm"] * 3)
+                and all(observations[t["frame"]]["screen"] == pages[(i+1) % 6]
+                        for i, t in enumerate(tail))
+                and observations[tail[-1]["frame"]]["at_ms"] - decisions[tail[0]["frame"]]["at_ms"] <= 60000):
+            signals.append("navigation_cycle")
+    group = data.get("group_id")
+    return dict(available=True, signals=signals, warning_count=warnings,
+                suggestions=[SUGGESTIONS[code] for code in signals],
+                group_id=group if isinstance(group, str) and re.fullmatch("[a-f0-9]{12}", group) else None,
+                last_change_decision=last_change, recent=trace[-8:])
+
+
 def inspect(path: Path) -> dict:
     if path.stat().st_size > 32 * MIB:
         raise ValueError("archive exceeds 32 MiB")
@@ -68,6 +198,8 @@ def inspect(path: Path) -> dict:
             "snapshot_header_size": size,
             "reasons": reasons,
             "sequence_verified": False,
+            "diagnosis": diagnose(read("timeline.json", 4 * MIB) or b""),
+            "performance": performance(read("performance.txt", 128 * 1024) or b""),
         }
 
 

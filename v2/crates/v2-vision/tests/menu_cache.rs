@@ -35,6 +35,15 @@ fn incremental_input_requires_pixel_checks_and_full_reads_invalidate_layout(
         assert!(cached.cached > 0);
         assert_eq!(format!("{:?}", v.recognize_frame(&image, true)?), baseline);
         assert!(v.ocr_timings().unwrap().detect.is_zero());
+        // A long run of full reads retires every menu crop and detector input.
+        for _ in 0..16 {
+            assert_eq!(format!("{:?}", v.recognize_frame(&image, false)?), baseline);
+        }
+        assert_eq!(format!("{:?}", v.recognize_frame(&image, true)?), baseline);
+        let cold = v.ocr_timings().unwrap();
+        assert!(!cold.detect.is_zero() && cold.cached == 0);
+        assert_eq!(format!("{:?}", v.recognize_frame(&image, true)?), baseline);
+        assert!(v.ocr_timings().unwrap().cached > 0);
         // Alpha is not fed to the RGB detector. Its tensor remains equal,
         // while the raw crop cache must miss on every line.
         for pixel in pixels.chunks_exact_mut(4) {
@@ -89,12 +98,24 @@ fn incremental_input_requires_pixel_checks_and_full_reads_invalidate_layout(
 
 #[test]
 fn tiny_focus_transitions_preserve_fresh_words_including_reverse_order() -> Result<(), Box<dyn Error>> {
+    check_focus(OcrModelTier::Tiny)
+}
+
+#[test]
+fn small_focus_transitions_preserve_fresh_words_including_reverse_order() -> Result<(), Box<dyn Error>> {
+    check_focus(OcrModelTier::Small)
+}
+
+fn check_focus(tier: OcrModelTier) -> Result<(), Box<dyn Error>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let mut vision = Vision::from_models_dir(
-        root.join("src/EfootballBot/models"), Ep::Cpu,
-        VisionOptions { tier: OcrModelTier::Tiny, ..Default::default() },
-    )?;
-    assert_eq!(vision.ocr_tier(), OcrModelTier::Tiny);
+    let models = root.join("src/EfootballBot/models");
+    let options = VisionOptions { tier, ..Default::default() };
+    let mut vision = if tier == OcrModelTier::Small {
+        Vision::from_models_dir_with_threads(models, Ep::Cpu, options, 8)?
+    } else {
+        Vision::from_models_dir(models, Ep::Cpu, options)?
+    };
+    assert_eq!(vision.ocr_tier(), tier);
     let mut frames = Vec::new();
     for name in ["go", "points", "schedule", "season", "info", "advice", "i"] {
         let path = root.join("tests/EfootballBot.Tests/TestData")

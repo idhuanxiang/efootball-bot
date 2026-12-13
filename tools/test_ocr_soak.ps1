@@ -19,6 +19,7 @@ $proc = Start-Process -FilePath $exe -ArgumentList @('soak', $Seconds) -WindowSt
 "running pid=$($proc.Id) start=$($start.ToString('o')) duration_s=$Seconds" | Set-Content $status
 try {
     $guard = @{}
+    $progressState = @{}
     $lastCpu = 0.0
     $lastTime = $start
     do {
@@ -38,6 +39,7 @@ try {
         }
         $sample | Export-Csv -Append -Path $resources -NoTypeInformation -WarningAction SilentlyContinue
         Test-OcrResourceSample -State $guard -Sample $sample
+        Test-OcrReplayProgress -State $progressState -Seconds $sample.seconds -LastRow (Get-Content $latency -Tail 1)
         $lastCpu = $cpu
         $lastTime = $now
         if (($now - $start).TotalSeconds -gt $Seconds + 120) { throw 'OCR replay timeout' }
@@ -46,6 +48,7 @@ try {
     if ($proc.ExitCode -ne 0 -or (Get-Content $latency -Tail 1) -notmatch ',complete$') {
         throw "Replay did not complete. Exit code $($proc.ExitCode)"
     }
+    Test-OcrReplayProgress -State $progressState -Seconds $Seconds -LastRow (Get-Content $latency -Tail 1) -RequiredDuration $Seconds
     "completed at $((Get-Date).ToString('o'))" | Add-Content $status
 } catch {
     "failed: $_" | Add-Content $status

@@ -128,6 +128,73 @@ impl FocusReview {
     }
 }
 
+// Only replace the extra post-tap wait. Never advance on a cached row,
+// a changed page, a popup or an unverified selection.
+pub(super) struct DifficultyReview {
+    pub(super) row: u8,
+    pub(super) until: Instant,
+}
+
+impl DifficultyReview {
+    // Never round a short remaining animation budget up to a full 120 ms poll.
+    pub(super) fn poll_ms(&self, now: Instant) -> u64 {
+        self.until.saturating_duration_since(now).as_micros().div_ceil(1000).clamp(1, 120) as u64
+    }
+
+    pub(super) fn target(obs: &Observation, action: &BotAction) -> Option<u8> {
+        use crate::probes::LeagueDifficultyFocus::Row;
+        let menu = obs.probes.league_difficulty;
+        let Row(from) = menu.focus? else { return None };
+        if !usable(obs) || !menu.shows_row(from) || !(350..=420).contains(&action.wait_ms()) {
+            return None;
+        }
+        match action.inner() {
+            BotAction::DpadUp => from.checked_sub(1),
+            BotAction::DpadDown => from.checked_add(1).filter(|&i| i < 7),
+            _ => None,
+        }
+    }
+
+    pub(super) fn check(pending: &mut Option<Self>, page: PageKind, obs: &Observation,
+        fresh: bool, now: Instant) -> Outcome {
+        use crate::probes::LeagueDifficultyFocus::Row;
+        let Some(review) = pending.as_ref() else { return Outcome::Proceed };
+        let menu = obs.probes.league_difficulty;
+        if now < review.until && !(fresh && page == PageKind::DifficultyPage && usable(obs)
+            && menu.shows_row(review.row) && menu.focus == Some(Row(review.row))) {
+            return Outcome::Wait;
+        }
+        *pending = None;
+        Outcome::Proceed
+    }
+}
+
+#[test]
+fn difficulty_review_requires_a_fresh_adjacent_visible_row_before_timeout() {
+    use crate::probes::LeagueDifficultyFocus::Row;
+    let now = Instant::now();
+    let mut obs = Observation::default();
+    obs.probes.has_pixels = true;
+    obs.probes.league_difficulty.rows = 2;
+    obs.probes.league_difficulty.focus = Some(Row(1));
+    let row = DifficultyReview::target(&obs, &BotAction::DpadDown.with_wait(420)).unwrap();
+    assert_eq!(row, 2);
+    assert!(DifficultyReview::target(&obs, &BotAction::Confirm.with_wait(420)).is_none());
+    let mut review = Some(DifficultyReview { row, until: now + Duration::from_millis(420) });
+    assert_eq!(review.as_ref().unwrap().poll_ms(now), 120);
+    assert_eq!(review.as_ref().unwrap().poll_ms(now + Duration::from_millis(400)), 20);
+    let page = PageKind::DifficultyPage;
+    for (focus, rows, fresh, popup) in [(1,6,true,false),(2,2,true,false),(2,6,false,false),(2,6,true,true)] {
+        obs.probes.league_difficulty.focus = Some(Row(focus));
+        obs.probes.league_difficulty.rows = rows;
+        obs.probes.unlabelled_popup_button = popup;
+        assert_eq!(DifficultyReview::check(&mut review, page, &obs, fresh, now), Outcome::Wait);
+    }
+    obs.probes.unlabelled_popup_button = false;
+    assert_eq!(DifficultyReview::check(&mut review, page, &obs, true, now), Outcome::Proceed);
+    assert!(review.is_none());
+}
+
 fn usable(obs: &Observation) -> bool {
     obs.probes.has_pixels
         && !obs.mostly_black

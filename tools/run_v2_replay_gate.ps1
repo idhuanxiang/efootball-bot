@@ -2,6 +2,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $manifest = Join-Path $root 'v2/Cargo.toml'
 $expected = @(
+    'engine::recovery::tests::release_replay_rebind_rejects_old_evidence_in_every_scenario',
     'engine::tests::release_replay_real_frames_match_uncached_decisions',
     'engine::tests::release_replay_dialog_never_confirms_old_focus_or_repeats_while_waiting',
     'engine::tests::release_replay_settlement_is_recorded_once',

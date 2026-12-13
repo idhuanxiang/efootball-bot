@@ -2,8 +2,39 @@
 use std::sync::{atomic::{AtomicU64, Ordering::Relaxed}, Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+// Single engine writer. Snapshots may race one update, but never block input.
+// Encode zero duration as one so unused slots are distinguishable.
+struct Window {
+    cursor: AtomicU64,
+    slots: [AtomicU64; 256],
+}
+
+impl Default for Window {
+    fn default() -> Self {
+        Self { cursor: AtomicU64::new(0), slots: [const { AtomicU64::new(0) }; 256] }
+    }
+}
+
+impl Window {
+    fn record(&self, t: Duration) {
+        let i = self.cursor.fetch_add(1, Relaxed) as usize % self.slots.len();
+        self.slots[i].store((t.as_micros() as u64).saturating_add(1), Relaxed);
+    }
+
+    fn summary(&self) -> String {
+        let mut values: Vec<_> = self.slots.iter()
+            .filter_map(|slot| slot.load(Relaxed).checked_sub(1)).collect();
+        let n = values.len();
+        if n == 0 { return "未采到".into(); }
+        values.sort_unstable();
+        let at = |p: usize| values[(p * n).div_ceil(100) - 1] as f64 / 1000.0;
+        format!("最近 {n} 次 P50/P95/P99：{:.2}/{:.2}/{:.2} ms", at(50), at(95), at(99))
+    }
+}
+
 #[derive(Default)]
 struct Latency {
+    recent: Window,
     samples: AtomicU64,
     total_us: AtomicU64,
     max_us: AtomicU64,
@@ -12,6 +43,7 @@ struct Latency {
 
 impl Latency {
     fn add(&self, duration: Duration) {
+        self.recent.record(duration);
         let us = duration.as_micros() as u64;
         self.total_us.fetch_add(us, Relaxed);
         self.max_us.fetch_max(us, Relaxed);
@@ -26,9 +58,9 @@ impl Latency {
         if count == 0 {
             return "未采到".into();
         }
-        format!("{count} 次，均值 {:.2} ms，峰值 {:.2} ms，超过 250 ms 共 {} 次",
+        format!("{count} 次，均值 {:.2} ms，峰值 {:.2} ms，超过 250 ms 共 {} 次，{}",
             self.total_us.load(Relaxed) as f64 / count as f64 / 1000.0,
-            self.max_us.load(Relaxed) as f64 / 1000.0, self.over_250ms.load(Relaxed))
+            self.max_us.load(Relaxed) as f64 / 1000.0, self.over_250ms.load(Relaxed), self.recent.summary())
     }
 }
 
@@ -36,6 +68,9 @@ pub struct SessionPerformance {
     native_to_pad: Latency,
     dequeue_to_pad: Latency,
     pub native_readbacks: Arc<AtomicU64>,
+    capture_window: Window,
+    ocr_window: Window,
+    yolo_window: Window,
     started_at: Instant,
     provider: OnceLock<String>,
     elapsed_ms: AtomicU64,
@@ -52,6 +87,7 @@ pub struct SessionPerformance {
 impl Default for SessionPerformance {
     fn default() -> Self {
         Self {
+            capture_window: Window::default(), ocr_window: Window::default(), yolo_window: Window::default(),
             native_to_pad: Latency::default(),
             dequeue_to_pad: Latency::default(),
             native_readbacks: Arc::default(), started_at: Instant::now(), provider: OnceLock::new(),
@@ -70,6 +106,7 @@ impl SessionPerformance {
     }
 
     pub(crate) fn capture(&self, took: Duration, delivered: bool) {
+        self.capture_window.record(took);
         self.requests.fetch_add(1, Relaxed);
         if delivered { self.delivered.fetch_add(1, Relaxed); }
         self.elapsed_ms.fetch_max(self.started_at.elapsed().as_millis() as u64, Relaxed);
@@ -79,10 +116,12 @@ impl SessionPerformance {
     pub(crate) fn evaluated(&self, ocr: Option<Duration>, yolo: Option<Duration>) {
         self.observed.fetch_add(1, Relaxed);
         if let Some(t) = ocr {
+            self.ocr_window.record(t);
             self.ocr_runs.fetch_add(1, Relaxed);
             self.ocr_max_us.fetch_max(t.as_micros() as u64, Relaxed);
         }
         if let Some(t) = yolo {
+            self.yolo_window.record(t);
             self.yolo_runs.fetch_add(1, Relaxed);
             self.yolo_max_us.fetch_max(t.as_micros() as u64, Relaxed);
         }
@@ -107,12 +146,13 @@ impl SessionPerformance {
         let ocr_runs = self.ocr_runs.load(Relaxed);
         let yolo_runs = self.yolo_runs.load(Relaxed);
         Some(format!(
-            "{}\n会话起点到最后一次取帧：{:.2} 秒\n取帧请求：{}\n已完成捕获：{}（包含未交给识别的原生读回；同步后端按返回帧计）\n取到的帧：{}\n完成识别流程的帧：{}\n取帧等待峰值：{}\nOCR 峰值：{}（{} 帧有识别计时）\nYOLO 峰值：{}（{} 帧有检测计时）\n原生帧到手柄提交：{}\n取帧返回到手柄提交：{}\n按每次动作最后一次非中立提交计，不代表游戏已响应。\n不含显卡利用率、全系统负载或鼠标输入延迟。\n",
+            "{}\n会话起点到最后一次取帧：{:.2} 秒\n取帧请求：{}\n已完成捕获：{}（包含未交给识别的原生读回；同步后端按返回帧计）\n取到的帧：{}\n完成识别流程的帧：{}\n取帧等待峰值：{}\nOCR 峰值：{}（{} 帧有识别计时）\nYOLO 峰值：{}（{} 帧有检测计时）\n取帧等待 {}\nOCR {}\nYOLO {}\n原生帧到手柄提交：{}\n取帧返回到手柄提交：{}\n按每次动作最后一次非中立提交计，不代表游戏已响应。\n不含显卡利用率、全系统负载或鼠标输入延迟。\n",
             self.provider.get().map(String::as_str).unwrap_or("推理后端：未采到"),
             self.elapsed_ms.load(Relaxed) as f64 / 1000.0, requests,
             self.native_readbacks.load(Relaxed), self.delivered.load(Relaxed),
             self.observed.load(Relaxed), peak(requests, &self.capture_max_us),
             peak(ocr_runs, &self.ocr_max_us), ocr_runs, peak(yolo_runs, &self.yolo_max_us), yolo_runs,
+            self.capture_window.summary(), self.ocr_window.summary(), self.yolo_window.summary(),
             self.native_to_pad.describe(), self.dequeue_to_pad.describe(),
         ))
     }
@@ -121,6 +161,16 @@ impl SessionPerformance {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rolling_latency_preserves_zero_and_evicts_the_oldest_sample() {
+        let w = Window::default();
+        assert_eq!(w.summary(), "未采到");
+        w.record(Duration::ZERO);
+        assert!(w.summary().contains("0.00/0.00/0.00"));
+        for i in 1..=256 { w.record(Duration::from_millis(i)); }
+        assert!(w.summary().contains("128.00/244.00/254.00"));
+    }
+
     #[test]
     fn native_latency_excludes_gdi_missing_and_reversed_clocks() {
         use v2_vision::FrameCaptureSource::{Native, GdiCopyComplete};

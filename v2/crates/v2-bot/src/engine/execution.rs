@@ -243,6 +243,12 @@ impl BotEngine {
         {
             input_review::FocusReview::destination(self.last_page, obs, &action)
         } else { None };
+        let difficulty = if !self.cfg.dry_run && !self.collection_guard && !self.match_active
+            && self.active_scenario_id() == Some("intl") && evidence.ocr == EvidenceOrigin::CurrentFrame
+            && expected.is_some() && self.last_page == PageKind::DifficultyPage
+        {
+            input_review::DifficultyReview::target(obs, &action)
+        } else { None };
         let mut timing_release = None;
         let action = if is_deferred {
             if let Some((released_at, gap)) = self.press_and_release(&BotAction::Confirm, &mut measured) {
@@ -257,7 +263,7 @@ impl BotEngine {
             }
             BotAction::Confirm
         } else {
-            let tap = if destination.is_some() { action.inner().clone() } else { action.clone() };
+            let tap = if destination.is_some() || difficulty.is_some() { action.inner().clone() } else { action.clone() };
             self.execute(tap, &mut measured);
             action
         };
@@ -272,6 +278,11 @@ impl BotEngine {
             if scenario_transition.is_none() || measured.released_at.is_none() {
                 // The key-down frame may still show the previous focus.
                 source.discard_frames_before(measured.released_at.unwrap_or(pressed_at));
+            }
+            if let Some(row) = difficulty.filter(|_| measured.released_at.is_some()) {
+                self.page_transition.difficulty_review = Some(input_review::DifficultyReview {
+                    row, until: Instant::now() + Duration::from_millis(action.wait_ms()),
+                });
             }
             self.page_transition.focus_review = measured.released_at.and_then(|released| {
                 input_review::FocusReview::begin(self.last_page, obs, &action, released)

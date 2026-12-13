@@ -2177,7 +2177,7 @@ fn worker_loop_windows_tick(
             Ok(None) => break StopReason::EngineStop,
             Ok(Some((stopped, had_error, restart_requested))) => {
                 apply_finished_match(engine, state, tick.archive.as_ref());
-                if let Some(value) = checkpoint_update { checkpoint::persist(&tick.data_dir, value); }
+                if let Some(value) = checkpoint_update { recorder.persist(&tick.data_dir, value); }
                 if stopped {
                     engine_stopped = true;
                     break StopReason::EngineStop;

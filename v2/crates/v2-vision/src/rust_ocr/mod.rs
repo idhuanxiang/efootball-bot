@@ -93,6 +93,7 @@ pub(crate) struct RustOcr {
     pub(super) timings: OcrTimings,
     pool: Option<rayon::ThreadPool>,
     cache: reuse::MenuCache,
+    prior: reuse::MenuCache,
     line_reuse: reuse::LineReuse,
     scratch: reuse::Scratch,
     reviewer: Option<Option<Box<Recognition>>>,
@@ -103,6 +104,7 @@ pub(crate) struct RustOcr {
     profile: LineProfile,
     det_resize: Resampler,
     menu_detector_input: Vec<f32>,
+    menu_idle: u8,
     menu_pixels: Vec<u8>,
     menu_layout: Option<(u32, u32)>,
     tensor: Vec<f32>,
@@ -187,7 +189,12 @@ impl RustOcr {
             timings: OcrTimings::default(),
             pool,
             cache: reuse::MenuCache::default(),
-            line_reuse: reuse::LineReuse::new(tiny),
+            prior: reuse::MenuCache::default(),
+            line_reuse: reuse::LineReuse::new(tiny || (
+                rec_threads == 2
+                    && det.file_name().is_some_and(|f| f == "PP-OCRv6_det_small.onnx")
+                    && rec.file_name().is_some_and(|f| f == "PP-OCRv6_rec_small.onnx")
+            )),
             scratch: reuse::Scratch::default(),
             reviewer: None,
             detector,
@@ -197,6 +204,7 @@ impl RustOcr {
             profile: LineProfile::for_tier(tiny),
             det_resize: Resampler::new(DET_NORM, true),
             menu_detector_input: Vec::new(),
+            menu_idle: 0,
             menu_pixels: Vec::new(),
             menu_layout: None,
             tensor: Vec::new(),
@@ -210,6 +218,21 @@ impl RustOcr {
         let image = Region::full(frame);
         validate_frame(frame, image)?;
         let incremental = mode == ReadMode::Menu;
+        if incremental {
+            self.menu_idle = 0;
+        } else if mode == ReadMode::Full && self.menu_idle < 16 {
+            self.menu_idle += 1;
+            if self.menu_idle == 16 {
+                // A sustained switch away from menus releases image storage.
+                // Do not count field/card rereads or drop the active ORT tensor.
+                self.menu_layout = None;
+                self.menu_pixels = Vec::new();
+                self.menu_detector_input = Vec::new();
+                self.cache = reuse::MenuCache::default();
+                self.prior = reuse::MenuCache::default();
+                self.scratch = reuse::Scratch::default();
+            }
+        }
         let start = Instant::now();
         let mut times = OcrTimings::default();
         // A single card is only a hint. A miss falls back to the ordinary
@@ -299,10 +322,13 @@ impl RustOcr {
         times.lines = self.lines.len();
         times.boxes = start.elapsed().saturating_sub(times.preprocess + times.detect);
         let recognition_start = Instant::now();
-        // Tiny may recognize just the changed lines. Preserve the normal path
-        // for forced reads, static menus, Small and unrelated page transitions.
-        let plan = incremental && !identical && self.line_reuse.enabled()
-            && self.cache.partial(frame, &self.lines, &mut self.scratch);
+        // Only compact verified menu overlaps. Forced reads, static menus
+        // and unrelated page transitions retain the original batch shapes.
+        let checked = incremental && !identical && self.line_reuse.enabled();
+        let plan = checked && self.cache.partial(frame, &self.lines, &mut self.scratch);
+        if plan {
+            self.prior.fill_misses(frame, &mut self.scratch);
+        }
         let mut infer = |active: &[Line], allow_batch_hits: bool| -> Result<(Vec<Word>, usize), Box<dyn Error>> {
             let mut cached_count = 0;
             let mut pending = Vec::new();
@@ -337,7 +363,7 @@ impl RustOcr {
         let (mut words, cached) = if plan {
             let misses = &self.scratch.misses;
             let result = infer(misses, false).and_then(|(fresh, _)| {
-                self.cache.merge(&self.scratch, fresh).ok_or_else(|| "Incomplete OCR merge".into())
+                self.cache.merge(&self.prior, &self.scratch, fresh).ok_or_else(|| "Incomplete OCR merge".into())
             });
             match result {
                 Ok(merged) if !self.line_reuse.audit_due() => (merged, self.lines.len() - misses.len()),
@@ -354,11 +380,20 @@ impl RustOcr {
                     infer(&self.lines, false)?
                 }
             }
+        } else if let Some(words) = checked.then(|| {
+            self.cache.complete(&self.lines, &self.scratch, self.profile.batch_size)
+        }).flatten() {
+            (words, self.lines.len())
         } else {
             infer(&self.lines, incremental)?
         };
         times.cached = cached;
         if incremental && (times.cached != self.lines.len() || self.lines.is_empty()) {
+            if plan && self.line_reuse.enabled() {
+                std::mem::swap(&mut self.cache, &mut self.prior);
+            } else {
+                self.prior = reuse::MenuCache::default();
+            }
             self.cache.store(frame, &self.lines, &words, self.profile.batch_size);
         }
         words.retain(|w| !w.text.trim().is_empty());

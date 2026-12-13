@@ -378,6 +378,7 @@ fn transition_expectation(page: PageKind, action: &BotAction) -> Option<&'static
 #[derive(Default)]
 struct PageTransition {
     focus_review: Option<input_review::FocusReview>,
+    difficulty_review: Option<input_review::DifficultyReview>,
     observation: Option<NavigationEvent>,
     trace: Option<ActionTiming>,
     capture_not_before: Option<Instant>,
@@ -750,6 +751,7 @@ pub struct BotEngine {
     /// 教学控制器（G-教学：录制/复现；默认 Off，见 `teaching.rs`）。
     teaching: TeachingController,
     /// 连续平稳处于 InMatch + 球场绿的拍数（≥4 拍跳过 YOLO 并将 OCR 降频至 4s）。
+    pitch_pressure: u8,
     steady_in_match_streak: u32,
     /// This frame intentionally did not enter inference or decision; do not
     /// report routine low-load ticks as a stalled OCR or YOLO backend.
@@ -874,6 +876,7 @@ impl BotEngine {
             last_fulltime_at: None,
             last_league_at: None,
             teaching,
+            pitch_pressure: 0,
             steady_in_match_streak: 0,
             steady_observation_skipped: false,
             diag_logs: Vec::new(),
@@ -1023,6 +1026,7 @@ impl BotEngine {
     /// 调用方须先做「同一主键未松开不重复触发」的去抖（见 `HotkeyState` 文档）。
     fn clear_liveness(&mut self) {
         self.page_transition.focus_review = None;
+        self.page_transition.difficulty_review = None;
         self.field_review = field_review::FieldReview::default();
         self.progress = progress::Progress::default();
         self.wait_watch = Default::default();
@@ -1788,8 +1792,9 @@ impl BotEngine {
             && !mostly_black;
         let foreground_notice_force_ocr = self.foreground_notice_ocr_due(mostly_black, Instant::now());
         let recovery_review = !self.paused && !self.collection_guard && !mostly_black
-            && (std::mem::take(&mut self.wait_watch.force_read) || self.progress.review_due(Instant::now()));
-        let focus_review = self.page_transition.focus_review.is_some() && !mostly_black;
+            && (std::mem::take(&mut self.wait_watch.force_read) || self.progress.needs_confirmation() || self.progress.review_due(Instant::now()));
+        let focus_review = (self.page_transition.focus_review.is_some()
+            || self.page_transition.difficulty_review.is_some()) && !mostly_black;
         let force_ocr = scenario_force_ocr || foreground_notice_force_ocr || recovery_review || focus_review
             || (self.step_faults.count > 0 && !mostly_black);
         let ObservedFrame { observation: obs, fresh_ocr, fresh_yolo } =
@@ -1906,13 +1911,17 @@ impl BotEngine {
             let words = result?;
             Some(Self::enrich_fragment_ocr(base, frame, words))
         };
-        let focus_outcome = if self.page_transition.focus_review.is_some() {
+        let focus_outcome = if self.page_transition.difficulty_review.is_some() {
+            input_review::DifficultyReview::check(&mut self.page_transition.difficulty_review,
+                frame_page.get(&self.match_brain), &obs, fresh_ocr, Instant::now())
+        } else if self.page_transition.focus_review.is_some() {
             input_review::FocusReview::check(&mut self.page_transition.focus_review,
                 frame_page.get(&self.match_brain), &obs, Instant::now())
         } else { input_review::Outcome::Proceed };
         let action = match focus_outcome {
             _ if self.field_review.pending() && !self.paused => BotAction::Wait(120),
-            input_review::Outcome::Wait => BotAction::Wait(120),
+            input_review::Outcome::Wait => BotAction::Wait(self.page_transition.difficulty_review
+                .as_ref().map_or(120, |review| review.poll_ms(Instant::now()))),
             input_review::Outcome::Proceed => self.tick_frame(&frame_page, fresh_ocr, &mut reread),
             other => {
                 self.diag_logs.push(match other {

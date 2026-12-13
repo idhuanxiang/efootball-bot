@@ -68,6 +68,8 @@ impl BotEngine {
     /// Never transfer old pixels or a pending confirmation to a new capture.
     pub fn capture_rebound(&mut self) {
         self.page_transition.focus_review = None;
+        self.page_transition.difficulty_review = None;
+        self.pitch_pressure = 0;
         self.field_review = Default::default();
         self.page_transition.capture_not_before = None;
         self.last_ocr_at = None;
@@ -126,6 +128,41 @@ mod tests {
         })
         .to_vec();
         obs
+    }
+
+    #[test]
+    fn release_replay_rebind_rejects_old_evidence_in_every_scenario() {
+        use super::super::{input_review::DifficultyReview, EngineError};
+        let scenarios = all_scenarios();
+        assert!(!scenarios.is_empty());
+        for scenario in scenarios {
+            let id = scenario.id().to_owned();
+            let mut e = BotEngine::new(AppConfig::default());
+            e.register(scenario);
+            e.last_words = hub().words;
+            e.last_ocr_at = Some(Instant::now());
+            e.last_page = PageKind::DifficultyPage;
+            e.pitch_pressure = 3;
+            e.page_transition.difficulty_review = Some(DifficultyReview {
+                row: 2, until: Instant::now() + Duration::from_millis(420),
+            });
+            for _ in 0..3 {
+                e.step_failure(&EngineError::Inference("simulated".into()));
+            }
+            assert!(e.take_vision_reload_request(), "{id}");
+            assert!(!e.take_vision_reload_request(), "{id}");
+            e.capture_rebound();
+            assert_eq!(e.active_scenario_id(), Some(id.as_str()));
+            assert!(e.last_words.is_empty() && e.last_ocr_at.is_none(), "{id}");
+            assert!(e.page_transition.difficulty_review.is_none(), "{id}");
+            assert_eq!(e.pitch_pressure, 0);
+            assert!(e.pending_ui_refresh && e.last_page == PageKind::Unknown, "{id}");
+            e.observed_live_frame(true, true);
+            e.observed_live_frame(false, false);
+            assert_eq!(e.step_faults.count, 3, "{id}");
+            e.observed_live_frame(true, false);
+            assert_eq!(e.step_faults.count, 0, "{id}");
+        }
     }
 
     #[test]

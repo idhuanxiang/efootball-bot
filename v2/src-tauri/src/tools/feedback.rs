@@ -152,6 +152,38 @@ impl Snapshot {
                     && n.focus_before == n.focus_after
             })
             .count();
+        // A changed screen or focus is evidence of movement, not proof of
+        // success. Limit the search to the last contiguous scenario.
+        let progress = self
+            .navigation
+            .iter()
+            .rev()
+            .take_while(|n| {
+                latest.is_some_and(|last| last.scenario == n.scenario)
+                    && status
+                        .started_at_ms
+                        .is_none_or(|t| n.captured_at_ms >= t.max(0) as u64)
+            })
+            .find(|n| {
+                n.observed.is_some_and(|page| {
+                    page != n.from
+                        || n.focus_before
+                            .zip(n.focus_after)
+                            .is_some_and(|(a, b)| a != b)
+                })
+            });
+        let last_change = progress.map_or_else(
+            || "未观察到".to_string(),
+            |n| {
+                format!(
+                    "决策帧 #{}，{} → {}，后续观测帧 #{}",
+                    n.frame,
+                    n.from,
+                    n.observed.unwrap_or("未知"),
+                    n.observed_frame.unwrap_or_default()
+                )
+            },
+        );
         let hint = match () {
             _ if !status.running => {
                 "当前未运行，先核对停止原因和最近异常，历史记录可能来自上一次运行。"
@@ -178,8 +210,19 @@ impl Snapshot {
             }
             _ => "按时间核对动作前后的画面和最近异常。",
         };
+        // Stable across exports. Only application-defined labels contribute.
+        use sha2::{Digest, Sha256};
+        let signature = format!(
+            "{}|{}|{}|{}",
+            status.active_scenario.as_deref().unwrap_or("-"),
+            latest.map_or("-", |n| n.from),
+            latest.map_or("-", |n| n.expected),
+            hint
+        );
+        let digest = Sha256::digest(signature.as_bytes());
+        let group: String = digest[..6].iter().map(|byte| format!("{byte:02x}")).collect();
         // A deliberately narrow clipboard view. Free-form errors, actions and notes stay local.
-        let public = format!("eFootball Bot {} · {source} · {}\n模块 {} · 状态 {} · 页面 {}\n捕获 {} · OCR {} · 预览 {frame}\n排查建议：{hint}",
+        let public = format!("eFootball Bot {} · {source} · {}\n模块 {} · 状态 {} · 页面 {}\n捕获 {} · OCR {} · 预览 {frame}\n排查建议：{hint}\n线索分组：{group}",
             current_version(), self.at.to_rfc3339(), status.active_scenario.as_deref().unwrap_or("未知"),
             status.session_phase, status.current_screen.as_deref().unwrap_or("未知"),
             status.capture_active.unwrap_or("未知"), status.ocr_tier_active.unwrap_or("未知"));
@@ -191,14 +234,14 @@ impl Snapshot {
                 focus(n.focus_before), focus(n.focus_after), n.dequeue_to_pad_ms.map_or("未知".into(), |d| format!("{d} ms")), delta.map_or("未知".into(), |d| format!("{d} ms")), n.ignored_frames,
                 if n.observed.is_some() { n.ocr_words.to_string() } else { "未知".into() })
         }).collect::<Vec<_>>();
-        let guide = format!("{public}\n用户说明：{}\n停止原因：{}\n已完成 {} 场 · 截图 {} · 性能记录 {}\n\n{summary}\n最近导航（新到旧，物品列表焦点为绝对行号，帧间隔不等于按键响应时间）\n{}\n\n最近警告和错误（新到旧，可能跨会话）\n{}\n\n按时间查 timeline.json，按帧号查 navigation.json。预览和日志独立采集，未校验为同一时刻。分享前请检查隐私。",
+        let guide = format!("{public}\n最近页面或焦点变化：{last_change}\n用户说明：{}\n停止原因：{}\n已完成 {} 场 · 截图 {} · 性能记录 {}\n\n{summary}\n最近导航（新到旧，物品列表焦点为绝对行号，帧间隔不等于按键响应时间）\n{}\n\n最近警告和错误（新到旧，可能跨会话）\n{}\n\n按时间查 timeline.json，按帧号查 navigation.json。预览和日志独立采集，未校验为同一时刻。分享前请检查隐私。",
             note.unwrap_or("无"), status.stop_reason.as_deref().unwrap_or("无"), status.matches_done,
             if has_screenshot {"有"} else {"无"}, if self.performance.is_some() {"有"} else {"无"},
             if recent.is_empty() {"无".into()} else {recent.join("\n")},
             if alerts.is_empty() {"无".into()} else {alerts.join("\n")});
         save("00-start-here.txt", &guide)?;
         let timeline = redactor.config(json!({
-            "schema":1, "source":source, "snapshot_at":self.at.to_rfc3339(),
+            "schema":1, "group_id":group, "last_change_frame":progress.map(|n| n.frame), "source":source, "snapshot_at":self.at.to_rfc3339(),
             "logs_read_at":self.logs_read_at.to_rfc3339(), "has_screenshot":has_screenshot,
             "preview":self.preview.as_ref().map(|p| json!({"at":DateTime::<Utc>::from(p.at).to_rfc3339(),
                 "width":p.width,"height":p.height,"black":p.black})),
@@ -280,6 +323,10 @@ mod tests {
         assert_eq!(events[1]["log"]["module"], "capture");
         assert!(events[2]["at_ms"].is_null());
         assert_eq!(timeline["preview"]["black"], true);
+        let group = timeline["group_id"].as_str().unwrap();
+        assert_eq!(group.len(), 12);
+        assert!(public.contains(group));
+        assert!(timeline["last_change_frame"].is_null());
         assert_eq!(timeline["has_screenshot"], false);
         assert!(!base.join("screenshot.png").exists());
         drop(host);
