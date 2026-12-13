@@ -209,9 +209,11 @@ impl BotEngine {
         let early = Self::early_ui_refresh_due(
             self.pending_ui_refresh || (menu_woke && !mostly_black && !self.collection_guard),
             ocr_changed,
-            // A changed frame after two identical menu captures can wake
-            // earlier. Never shorten the polling interval on an unchanged menu.
-            if menu_woke && !self.collection_guard { interval.min(120) } else { interval },
+            // Only accelerate a requested read on a changed, verified menu.
+            // Forced reads, retries, collection and popup handling stay independent.
+            if !self.collection_guard && !mostly_black && self.ocr_stale_failures == 0 {
+                self.static_ocr_pixels.as_ref().map_or(interval, |s| interval.min(s.refresh_ms()))
+            } else { interval },
             self.last_ocr_attempt_at,
         );
         let ocr_due = force_ocr
@@ -498,7 +500,14 @@ impl BotEngine {
         // Limit this cache to unambiguous menu frames, and bound retained
         // memory to at most one normal 4K BGRA capture. Recheck hub focus on each poll.
         if cacheable_menu && obs.popup_buttons.is_empty() && frame.bgra.len() <= 32 * 1024 * 1024 {
-            self.static_ocr_pixels = Some(static_menu::Snapshot::capture(frame, frame_key, probes, previous_menu));
+            let mut snapshot = match previous_menu {
+                Some(old) if exact.is_some() => old.refreshed(probes),
+                previous => static_menu::Snapshot::capture(frame, frame_key, probes, previous),
+            };
+            if let Some(cost) = self.last_ocr_cost {
+                snapshot.set_cost(cost);
+            }
+            self.static_ocr_pixels = Some(snapshot);
         }
         Ok(ObservedFrame { observation: obs, fresh_ocr, fresh_yolo })
     }

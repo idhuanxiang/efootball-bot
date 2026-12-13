@@ -1401,6 +1401,28 @@ fn static_ocr_reuses_only_identical_menu_pixels_and_keeps_focus_current() {
 }
 
 #[test]
+fn changed_menu_after_input_respects_recent_cost_and_pixel_equality() {
+    let mut engine = test_engine();
+    engine.cfg.timing.ocr_interval_ms = 30_000;
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let mut vision = Vision::from_models_dir(
+        repo.join("src/EfootballBot/models"),
+        v2_vision::Ep::Cpu, v2_vision::VisionOptions::default(),
+    ).unwrap();
+    let mut frame = match_wake_fixture("matchhub_user_1.png");
+    assert!(engine.observe_with_request(&frame, &mut vision, true).unwrap().fresh_ocr);
+    engine.pending_ui_refresh = true;
+    engine.static_ocr_pixels.as_mut().unwrap().set_cost(Duration::from_millis(25));
+    engine.last_ocr_attempt_at = Some(Instant::now() - Duration::from_millis(160));
+    assert!(!engine.observe_with_request(&frame, &mut vision, false).unwrap().fresh_ocr);
+    assert!(engine.pending_ui_refresh);
+    frame.bgra[0] ^= 1;
+    let changed = engine.observe_with_request(&frame, &mut vision, false).unwrap();
+    assert!(changed.fresh_ocr && !changed.observation.evidence_stale);
+    assert!(!engine.pending_ui_refresh);
+}
+
+#[test]
 fn static_ocr_bypass_keeps_requested_refreshes_and_failure_retries() {
     let mut engine = test_engine();
     engine.cfg.timing.ocr_interval_ms = 0;

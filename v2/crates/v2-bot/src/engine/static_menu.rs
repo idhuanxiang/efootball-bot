@@ -9,6 +9,7 @@ pub(super) struct Snapshot {
     pixels: Vec<u8>,
     pub(super) probes: ScreenProbes,
     repeats: u8,
+    refresh_ms: u128,
 }
 
 impl Snapshot {
@@ -28,6 +29,7 @@ impl Snapshot {
             pixels,
             probes,
             repeats: 0,
+            refresh_ms: 220,
         }
     }
     pub(super) fn exact_key(&mut self, frame: &Frame) -> Option<u64> {
@@ -36,6 +38,19 @@ impl Snapshot {
         }
         self.repeats = self.repeats.saturating_add(1);
         Some(self.key)
+    }
+    // A successful refresh of a byte-identical menu already owns the pixels.
+    // Keep the newly computed probes, never the old interpretation.
+    pub(super) fn refreshed(mut self, probes: ScreenProbes) -> Self {
+        self.probes = probes;
+        self.repeats = 0;
+        self
+    }
+    pub(super) fn set_cost(&mut self, cost: std::time::Duration) {
+        self.refresh_ms = (cost.as_millis() * 3).clamp(120, 220);
+    }
+    pub(super) fn refresh_ms(&self) -> u128 {
+        if self.settled() { 120 } else { self.refresh_ms }
     }
     pub(super) fn settled(&self) -> bool {
         self.repeats >= 2
@@ -62,6 +77,18 @@ fn exact_layout_and_pixels_only_and_new_capture_resets_settling() {
     f.bgra[31] = 0;
     assert!(s.exact_key(&f).is_none());
     let mut s = Snapshot::capture(&f, 43, Default::default(), Some(s));
+    assert!(!s.settled());
+    assert_eq!(s.exact_key(&f), Some(43));
+    assert_eq!(s.refresh_ms(), 220);
+    for (ms, expected) in [(20, 120), (55, 165), (150, 220)] {
+        s.set_cost(std::time::Duration::from_millis(ms));
+        assert_eq!(s.refresh_ms(), expected);
+    }
+    assert_eq!(s.exact_key(&f), Some(43));
+    assert_eq!(s.refresh_ms(), 120);
+    let ptr = s.pixels.as_ptr();
+    let mut s = s.refreshed(Default::default());
+    assert_eq!(s.pixels.as_ptr(), ptr);
     assert!(!s.settled());
     assert_eq!(s.exact_key(&f), Some(43));
 }
