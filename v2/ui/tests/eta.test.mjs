@@ -57,3 +57,33 @@ test("progress separates checkpoint history, recovery and key-match limits", () 
     assert.equal(recovering.eta, undefined);
   }
 });
+
+test("computeMatchEta uses lastCompletedAtMs so in-progress match time does not inflate average", () => {
+  const startedAtMs = 1_000_000;
+  const lastCompletedAtMs = startedAtMs + 14 * 60_000;
+  // Even 5 minutes into match 2, average stays 14.0 min/match based on completed match 1.
+  const res = computeMatchEta({
+    matchesDone: 1,
+    targetMatches: 0,
+    startedAtMs,
+    lastCompletedAtMs,
+    nowMs: lastCompletedAtMs + 5 * 60_000,
+  });
+  assert.ok(res);
+  assert.equal(res.summary, "场均约 14.0 分钟/场");
+});
+
+test("computeMatchEta excludes pausedMs from average match duration", () => {
+  const startedAtMs = 1_000_000;
+  const lastCompletedAtMs = startedAtMs + 20 * 60_000;
+  const res = computeMatchEta({
+    matchesDone: 1,
+    targetMatches: 0,
+    startedAtMs,
+    lastCompletedAtMs,
+    pausedMs: 6 * 60_000,
+    nowMs: lastCompletedAtMs + 60_000,
+  });
+  assert.ok(res);
+  assert.equal(res.summary, "场均约 14.0 分钟/场");
+});

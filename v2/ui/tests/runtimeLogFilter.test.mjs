@@ -95,6 +95,8 @@ test("homepage shows C-style milestones and V2 events, with short-window dedup",
   const finished = event(39, "[任务接力] 周活动已完成（1/2）");
   const rows = recentRuntimeRows([
     finished, finished, event(38, "界面：识别中"),
+    event(37, "界面：比赛中"),
+    event(37, "界面：确认/下一步页"),
     event(36, "已恢复 1 个手柄节点（记录 1 + 扫描 0）"),
     event(35, "检测到仍被禁用的真实手柄，正在恢复（Worker 断开时）…"),
     event(34, "已恢复 1 个手柄节点（记录 1 + 扫描 0）"),

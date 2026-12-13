@@ -2,6 +2,8 @@ export interface MatchEtaInput {
   matchesDone: number;
   targetMatches?: number | null;
   startedAtMs?: number | null;
+  lastCompletedAtMs?: number | null;
+  pausedMs?: number | null;
   nowMs?: number;
 }
 
@@ -26,11 +28,12 @@ function formatMinutesLabel(totalMinutes: number): string {
  * (e.g. Weekly Tour Events where progress depends on variable match points).
  */
 export function computeMatchEta(input: MatchEtaInput): MatchEtaResult | null {
-  const { matchesDone, targetMatches, startedAtMs, nowMs = Date.now() } = input;
+  const { matchesDone, targetMatches, startedAtMs, lastCompletedAtMs, pausedMs, nowMs = Date.now() } = input;
   if (!startedAtMs || !Number.isFinite(matchesDone) || matchesDone < 1) {
     return null;
   }
-  const elapsedMs = nowMs - startedAtMs;
+  const endMs = lastCompletedAtMs && lastCompletedAtMs >= startedAtMs ? lastCompletedAtMs : nowMs;
+  const elapsedMs = endMs - startedAtMs - Math.max(0, pausedMs ?? 0);
   if (elapsedMs < 30_000) {
     return null;
   }
@@ -73,6 +76,8 @@ export function taskPresentation(task: Task, paused: boolean, nowMs = Date.now()
     matchesDone: completed - initial_completed,
     targetMatches: target - initial_completed,
     startedAtMs: task.started_ms,
+    lastCompletedAtMs: task.last_completed_ms,
+    pausedMs: task.paused_ms,
     nowMs,
   });
   return { review, counts, key, eta: eta?.summary, percent: target > 0 ? Math.min(100, completed * 100 / target) : null };

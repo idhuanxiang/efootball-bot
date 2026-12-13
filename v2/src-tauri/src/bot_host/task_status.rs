@@ -11,6 +11,10 @@ pub struct TaskStatus {
     pub recovery: Option<(&'static str, u32)>,
     pub initial_completed: u32,
     pub started_ms: Option<u64>,
+    pub last_completed_ms: Option<u64>,
+    pub paused_ms: u64,
+    #[serde(skip)]
+    pause_started_ms: Option<u64>,
     #[serde(skip)]
     scenario: Option<&'static str>,
 }
@@ -46,12 +50,31 @@ impl TaskStatus {
         self.capture_attempts = 0;
     }
 
-    pub(super) fn update(&mut self, sample: TaskSample) {
+    pub(super) fn update(&mut self, sample: TaskSample, paused: bool) {
+        let now_ms = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_millis() as u64);
         if self.started_ms.is_none() || self.scenario != sample.scenario {
             self.scenario = sample.scenario;
             self.initial_completed = sample.counts.0;
-            self.started_ms = SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                .ok().map(|d| d.as_millis() as u64);
+            self.started_ms = now_ms;
+            self.last_completed_ms = None;
+            self.paused_ms = 0;
+            self.pause_started_ms = if paused { now_ms } else { None };
+        } else {
+            if paused && self.pause_started_ms.is_none() {
+                self.pause_started_ms = now_ms;
+            } else if !paused {
+                if let Some(start) = self.pause_started_ms.take() {
+                    if let Some(now) = now_ms {
+                        self.paused_ms = self.paused_ms.saturating_add(now.saturating_sub(start));
+                    }
+                }
+            }
+            if sample.counts.0 > self.completed {
+                self.last_completed_ms = now_ms;
+            }
         }
         (self.completed, self.key_completed) = sample.counts;
         self.target = sample.limits.0.max(0) as u32;
@@ -71,15 +94,19 @@ mod tests {
             scenario: Some("intl"), counts: (done, 2), limits: (12, 4),
             recovery: Some(("menu_review", 3)),
         };
-        task.update(sample(7));
+        task.update(sample(7), false);
+        assert!(task.last_completed_ms.is_none());
         task.begin_capture();
         task.begin_capture();
-        task.update(sample(8));
+        task.update(sample(8), true);
+        assert!(task.last_completed_ms.is_some());
         assert_eq!((task.initial_completed, task.completed, task.capture_attempts), (7, 8, 2));
         task.finish_capture();
         task.update(TaskSample {
             scenario: Some("intlweekly"), counts: (0, 0), limits: (-1, 0), recovery: None,
-        });
+        }, false);
+        assert!(task.last_completed_ms.is_none());
+        assert_eq!(task.paused_ms, 0);
         assert_eq!((task.initial_completed, task.target, task.key_target), (0, 0, 0));
         assert_eq!((task.capture_attempts, task.recovery), (0, None));
     }

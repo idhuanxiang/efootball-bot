@@ -54,6 +54,8 @@ export interface BotStatus {
     key_target: number;
     initial_completed: number;
     started_ms: number | null;
+    last_completed_ms?: number | null;
+    paused_ms?: number;
     capture_attempts: number;
     recovery: ["menu_review" | "step_retry", number] | null;
   } | null;

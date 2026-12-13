@@ -75,6 +75,49 @@ class GateTests(unittest.TestCase):
         self.assertTrue(gate.compare(ok, bad, False))
         self.assertTrue(gate.compare(ok, ok, True))
 
+    def test_compare_tolerances_and_strict_guards(self):
+        base = {
+            "p95_ms": 40.0,
+            "main_fp": [],
+            "main_fn": [],
+            "classes": {
+                "0": {"n": 10, "tp": 10, "fp": 1, "ap": 0.95},
+                "4": {"n": 5, "tp": 5, "fp": 0, "ap": 1.0},
+            },
+        }
+        # Minor AP drift (-0.02), +2 FP on non-main class, and +10% P95 pass.
+        mild = {
+            "p95_ms": 44.0,
+            "main_fp": [],
+            "main_fn": [],
+            "classes": {
+                "0": {"n": 10, "tp": 10, "fp": 3, "ap": 0.93},
+                "4": {"n": 5, "tp": 5, "fp": 0, "ap": 0.98},
+            },
+        }
+        self.assertEqual(gate.compare(base, mild, True), [])
+
+        # Exceeding P95 (+20%), FP (+3), AP (-0.05), TP drop, or main_fp fails.
+        too_slow = {**mild, "p95_ms": 48.0}
+        self.assertTrue(any("P95" in e for e in gate.compare(base, too_slow, True)))
+        too_many_fp = {
+            **mild,
+            "classes": {**mild["classes"], "0": {"n": 10, "tp": 10, "fp": 4, "ap": 0.93}},
+        }
+        self.assertTrue(gate.compare(base, too_many_fp, True))
+        ap_drop = {
+            **mild,
+            "classes": {**mild["classes"], "0": {"n": 10, "tp": 10, "fp": 1, "ap": 0.90}},
+        }
+        self.assertTrue(gate.compare(base, ap_drop, True))
+        tp_drop = {
+            **mild,
+            "classes": {**mild["classes"], "0": {"n": 10, "tp": 9, "fp": 1, "ap": 0.95}},
+        }
+        self.assertTrue(gate.compare(base, tp_drop, True))
+        main_fp = {**mild, "main_fp": ["neg.png"]}
+        self.assertTrue(gate.compare(base, main_fp, True))
+
     def test_gate_blocks_half_interfaces_and_accepts_fixed_float(self):
         from types import SimpleNamespace
         from verify_model import inspect

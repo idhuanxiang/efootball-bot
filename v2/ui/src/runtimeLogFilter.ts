@@ -155,7 +155,7 @@ function summarizeRecent(event: RecentEvent): { tag: string; body: string } | nu
   if (levelRank(event.level) < 3) {
     if (
       tag === "[词典]" ||
-      /^(?:界面：(?:识别中|等待)|当前画面：识别中|检测到仍被禁用的真实手柄|热更新已应用：|=== 会话开始：|已停止$|场景请求停止$|右栏宽度已保存|配置已保存|检测到 \d+ 张显卡|游戏静音|取消静音|LAN 监控|等待 eFootball 窗口打开|以下配置需重启挂机才生效)/.test(body)
+      /^(?:界面：|当前画面：识别中|检测到仍被禁用的真实手柄|热更新已应用：|=== 会话开始：|已停止$|场景请求停止$|右栏宽度已保存|配置已保存|检测到 \d+ 张显卡|游戏静音|取消静音|LAN 监控|等待 eFootball 窗口打开|以下配置需重启挂机才生效)/.test(body)
     ) {
       return null;
     }

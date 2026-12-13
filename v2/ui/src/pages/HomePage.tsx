@@ -42,7 +42,6 @@ import {
 } from "../components/ui";
 import { MODE_OPTIONS, WeekChart, formatDur } from "../components/WeekChart";
 import type { ModeId } from "../components/WeekChart";
-import { formatLastAction } from "../actionLabels";
 import { ModuleIcon } from "../components/ModuleIcon";
 
 function finiteNum(v: unknown): number {
@@ -478,11 +477,6 @@ export default function HomePage({
       {!bot?.running && bot?.stop_reason ? (
         <p className="whitespace-pre-wrap text-sm" style={{ color: "var(--text-secondary)" }}>
           停止原因：{bot.stop_reason}
-        </p>
-      ) : null}
-      {bot?.last_action ? (
-        <p className="text-sm" style={{ color: "var(--text-secondary)" }}>
-          最近动作：{formatLastAction(bot.last_action)}
         </p>
       ) : null}
 

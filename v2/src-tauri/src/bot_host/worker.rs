@@ -1491,6 +1491,16 @@ fn do_restart_game(
             Err(e) => log(state, "warn", format!("重启后重新停靠失败：{e}")),
         }
     }
+    let mute_game = lock(engine)
+        .as_ref()
+        .is_some_and(|e| e.config().audio.mute_game);
+    if mute_game {
+        let (ok, msg) = audio::set_game_muted(true);
+        if ok {
+            lock(state).game_muted_by_bot = true;
+        }
+        log(state, if ok { "info" } else { "warn" }, format!("重启后游戏静音：{msg}"));
+    }
     note_restart(engine, true);
     log(state, "info", "重启游戏成功，继续挂机".to_string());
     (true, new_hwnd)
@@ -2215,7 +2225,7 @@ fn worker_loop_windows_tick(
                 st.rating = counters.7 as i32;
                 st.current_match_id = counters.8;
                 st.last_screen = Some(counters.10.to_string());
-                st.task_status.update(counters.11);
+                st.task_status.update(counters.11, counters.4);
                 capture_pending = st.task_status.capture_attempts > 0;
                 st.capture_active = Some(tick.capturer.backend_name());
                 st.engine_stopped = stopped;

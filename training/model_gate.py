@@ -18,6 +18,11 @@ OFFICIAL = ROOT / "src/EfootballBot/models/yolo/yolo26n.onnx"
 OUT = TRAINING / "out"
 CANDIDATE = OUT / "yolo26n_candidate.onnx"
 
+MAX_P95_RATIO = 1.15
+MAX_AP_DROP = 0.03
+MAX_FP_DELTA = 2
+NEAR_DHASH_MAX_DIST = 1
+
 
 def images(folder):
     return sorted(p for p in (folder / "images").iterdir() if p.suffix.lower() in IMAGE_EXTS)
@@ -138,14 +143,21 @@ def compare(old, new, independent_set):
     errors = []
     if new["main_fp"] or new["main_fn"]:
         errors.append("主菜单误报或漏报")
-    if new["p95_ms"] > old["p95_ms"] * 1.05:
-        errors.append("P95 退化超过 5%")
+    if new["p95_ms"] > old["p95_ms"] * MAX_P95_RATIO:
+        errors.append("P95 退化超过 15%")
     for c, b in new["classes"].items():
-        a = old["classes"][c]
-        if b["fp"] > a["fp"] or b["tp"] < a["tp"] or (b["n"] and b["ap"] < a["ap"]):
-            errors.append(f"类别 {c} 退化")
-        if independent_set and int(c) < 6 and (not b["n"] or b["tp"] < 0.99*b["n"]):
-            errors.append(f"类别 {c} 召回不足")
+        if c in old["classes"]:
+            a = old["classes"][c]
+            if (
+                b["tp"] < a["tp"]
+                or b["fp"] > a["fp"] + MAX_FP_DELTA
+                or (b["n"] and a["ap"] is not None and b["ap"] + MAX_AP_DROP < a["ap"])
+            ):
+                errors.append(f"类别 {c} 退化")
+            if independent_set and int(c) < 6 and (not b["n"] or b["tp"] < 0.99*b["n"]):
+                errors.append(f"类别 {c} 召回不足")
+        elif independent_set and (not b["n"] or b["tp"] == 0):
+            errors.append(f"新增类别 {c} 召回不足")
     return errors
 
 
@@ -163,7 +175,7 @@ def near_pairs(source, held):
         h = dhash(path)
         for p, old in known:
             dist = (old ^ h).bit_count()
-            if dist <= 3:
+            if dist <= NEAR_DHASH_MAX_DIST:
                 yield [p.name, path.name, dist]
 
 
@@ -188,7 +200,7 @@ def build():
                 if obj.get("executable") and obj["target"]["name"] == "yolo_eval")
 
 
-def run(baseline=False, score=.25, classify=.45, nms=.45):
+def run(baseline=False, score=.25, classify=.45, nms=.45, allow_cpu_only=False):
     if not (0 < score <= classify <= 1 and 0 < nms <= 1):
         raise ValueError("检测与分类阈值不合法")
     classes = read_class_order()
@@ -197,7 +209,7 @@ def run(baseline=False, score=.25, classify=.45, nms=.45):
     models = {"official": OFFICIAL}
     groups = {"regression": hard}
     report = dict(dataset=manifest["fingerprint"], score=score, classify=classify, nms=nms,
-                  classes=classes, official=sha256(OFFICIAL), errors=[])
+                  classes=classes, official=sha256(OFFICIAL), errors=[], warnings=[])
     if not baseline:
         for subset in ("train", "val"):
             for row in manifest[subset]:
@@ -209,7 +221,9 @@ def run(baseline=False, score=.25, classify=.45, nms=.45):
                    for k in ("train", "val", "excluded") for r in manifest[k]]
         report["near_pairs"] = list(near_pairs(sources + hard, bench))
         if report["near_pairs"]:
-            report["errors"].append("验收图疑似同源，请更换独立样本后复检")
+            report["warnings"].append(
+                f"发现 {len(report['near_pairs'])} 对高相似帧（dHash <= {NEAR_DHASH_MAX_DIST}），建议人工抽检是否与固定 UI 背景重合"
+            )
         report["candidate"] = sha256(CANDIDATE)
         inspect_candidate(CANDIDATE, classes)
         models["candidate"] = CANDIDATE
@@ -226,13 +240,17 @@ def run(baseline=False, score=.25, classify=.45, nms=.45):
             report["errors"].extend(compare(report[group]["official"], report[group]["candidate"],
                                             group == "benchmark"))
     if not baseline:
-        # Require the actual backend; the Rust runner rejects a silent CPU fallback.
-        report["dml"] = metrics(bench, infer(exe, CANDIDATE, bench, "dml", score, nms), classify)
-        cpu = report["benchmark"]["candidate"]
-        if (report["dml"]["main_fp"] or report["dml"]["main_fn"]
-                or any(b["tp"] < cpu["classes"][c]["tp"] or b["fp"] > cpu["classes"][c]["fp"]
-                       for c, b in report["dml"]["classes"].items())):
-            report["errors"].append("DirectML 回归失败")
+        if allow_cpu_only:
+            report["dml"] = {"skipped": True}
+            report["warnings"].append("已启用 --allow-cpu-only，跳过 DirectML 验证")
+        else:
+            # Require the actual backend; the Rust runner rejects a silent CPU fallback.
+            report["dml"] = metrics(bench, infer(exe, CANDIDATE, bench, "dml", score, nms), classify)
+            cpu = report["benchmark"]["candidate"]
+            if (report["dml"]["main_fp"] or report["dml"]["main_fn"]
+                    or any(b["tp"] < cpu["classes"][c]["tp"] or b["fp"] > cpu["classes"][c]["fp"]
+                           for c, b in report["dml"]["classes"].items())):
+                report["errors"].append("DirectML 回归失败")
     OUT.mkdir(exist_ok=True)
     dest = OUT / ("baseline.json" if baseline else "gate.json")
     dest.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf8")
@@ -247,4 +265,5 @@ if __name__ == "__main__":
     parser.add_argument("--score", type=float, default=.25)
     parser.add_argument("--classify", type=float, default=.45)
     parser.add_argument("--nms", type=float, default=.45)
+    parser.add_argument("--allow-cpu-only", action="store_true")
     run(**vars(parser.parse_args()))

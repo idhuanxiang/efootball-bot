@@ -16,9 +16,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let score = args.next().ok_or("score")?.parse::<f32>()?;
     let iou = args.next().ok_or("iou")?.parse::<f32>()?;
-    let classes = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let default_classes = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../src/EfootballBot/models/yolo/classes.txt");
-    let mut engine = YoloEngine::new(&model, Some(classes.to_str().ok_or("classes")?), 8, ep)?
+    let classes_arg = args.next();
+    let classes_path = classes_arg
+        .as_deref()
+        .map(Path::new)
+        .unwrap_or(default_classes.as_path());
+    let mut engine = YoloEngine::new(&model, Some(classes_path.to_str().ok_or("classes")?), 8, ep)?
         .without_output_diagnostics();
     if !matches!((ep, engine.effective_ep), (Ep::Cpu, Ep::Cpu) | (Ep::Dml, Ep::Dml)) {
         return Err("backend fallback".into());

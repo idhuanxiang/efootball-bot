@@ -92,6 +92,13 @@ export default function AboutPage() {
               {reduced ? "（当前已减弱）" : "（当前完整动态）"}
             </span>
           </div>
+          <div className="mt-1 flex items-center justify-between gap-4 border-t pt-2.5" style={{ borderColor: "var(--border)" }}>
+            <span style={{ color: "var(--text-secondary)" }}>开源支持</span>
+            <LinkButton
+              url="https://github.com/idhuanxiang/efootball-bot"
+              label="★ 支持项目 · GitHub 开源主页"
+            />
+          </div>
         </div>
       </Card>
 

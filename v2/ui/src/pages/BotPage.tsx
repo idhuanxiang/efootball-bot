@@ -1,7 +1,6 @@
 import { botRailStats } from "../botRailStats";
 import type { RailStat } from "../botRailStats";
-import { recoveryText } from "../eta";
-import { TaskProgress } from "../components/TaskProgress";
+import { recoveryText, taskPresentation } from "../eta";
 import { resolveRecentIssue } from "../recentIssue";
 import { createUnreadLogTracker } from "../unreadLogs";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -242,14 +241,22 @@ const SessionElapsed = memo(function SessionElapsed({ startedAt }: { startedAt: 
   return <>{formatElapsedMs(now - startedAt)}</>;
 });
 
-const RunStepIndicator = memo(function RunStepIndicator({ active, label }: {
+const RunStepIndicator = memo(function RunStepIndicator({ active, label, meta }: {
   active: boolean;
   label: string;
+  meta?: string | null;
 }) {
   return (
-    <div className="bot-step" role="status" aria-live="polite">
-      <span className="bot-step-dot" data-activity={active ? "active" : "idle"} />
-      <span>{label}</span>
+    <div className="bot-step justify-between" role="status" aria-live="polite">
+      <span className="flex min-w-0 items-center gap-2">
+        <span className="bot-step-dot" data-activity={active ? "active" : "idle"} />
+        <span className="min-w-0 break-words">{label}</span>
+      </span>
+      {meta ? (
+        <span className="shrink-0 text-xs tabular-nums" style={{ color: "var(--text-secondary)" }}>
+          {meta}
+        </span>
+      ) : null}
     </div>
   );
 });
@@ -1162,7 +1169,6 @@ export default function BotPage({
       <div>
         {/* 2×2 统计格：对齐 C# RightStatsBox（紧凑单行，独立 memo 隔离高频刷新） */}
         <BotStatsGrid cells={statCells} />
-        {!statusError && <TaskProgress status={status} />}
         {railTab === "stats" ? (
           <>
             <p className="mt-2.5 text-xs" style={{ color: "var(--text-secondary)" }}>
@@ -1262,6 +1268,15 @@ export default function BotPage({
                 <RunStepIndicator
                   active={running && !paused && !pausePending && !status?.stop_pending && !recovery && !statusError}
                   label={recovery ?? describeRunStep(status, modules.find((m) => m.id === status?.active_scenario)?.display_name, transition)}
+                  meta={
+                    running &&
+                    !paused &&
+                    !statusError &&
+                    status?.task_status &&
+                    !status.active_scenario?.startsWith("intlstud")
+                      ? (taskPresentation(status.task_status, status.paused).eta ?? null)
+                      : null
+                  }
                 />
                 <div className="mt-3 flex flex-wrap items-center gap-2">
                   {!running ? (
@@ -1525,7 +1540,6 @@ export default function BotPage({
               {(railTab === "overview" || railTab === "preview") && previewBlock}
               {railTab === "overview" && (
                 <>
-                  {status && !statusError && <TaskProgress status={status} />}
                   <BotStatsGrid cells={statCells} />
                   <section className="bot-issue">
                     {(() => {
