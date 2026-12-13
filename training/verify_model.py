@@ -28,7 +28,7 @@ CLASSES_FILE = ROOT / "src" / "EfootballBot" / "models" / "yolo" / "classes.txt"
 CANDIDATE = ROOT / "training" / "out" / "yolo26n_candidate.onnx"
 OFFICIAL = ROOT / "src" / "EfootballBot" / "models" / "yolo" / "yolo26n.onnx"
 DETECTOR_THRESHOLD = 0.25   # AppConfig.Yolo.ScoreThreshold
-CLASSIFY_THRESHOLD = 0.45   # MatchBrain.MinScore（共享层硬编码常量）
+CLASSIFY_THRESHOLD = 0.45   # V2 默认分类阈值，运行时可调
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 
 
@@ -50,14 +50,16 @@ def imports():
 def inspect(session, np, classes: list[str]) -> tuple[int, int, str]:
     inp = session.get_inputs()[0]
     out = session.get_outputs()[0]
+    if inp.type != "tensor(float)" or out.type != "tensor(float)":
+        fail("Rust V2 要求 FP32 输入输出，内部权重可以使用 FP16")
     shape = [d if isinstance(d, int) else -1 for d in inp.shape]
-    if len(shape) != 4 or shape[1] != 3:
+    if len(shape) != 4 or shape[:2] != [1, 3]:
         fail(f"输入应为 NCHW 且 3 通道，实读 {inp.shape}")
     h, w = shape[2], shape[3]
     if h <= 0 or w <= 0:
         fail(f"输入尺寸是动态维（{inp.shape}），C# 侧会回退 640；建议导出时固定 imgsz")
     oshape = [d if isinstance(d, int) else -1 for d in out.shape]
-    if len(oshape) != 3:
+    if len(oshape) != 3 or oshape[0] != 1 or min(oshape) <= 0:
         fail(f"输出应为 3 维，实读 {out.shape}")
     nc = len(classes)
     if oshape[2] == 6 or oshape[1] == 6:
@@ -130,7 +132,13 @@ def main() -> None:
     ap.add_argument("--model", default=str(CANDIDATE), help="待校验的 ONNX")
     ap.add_argument("--compare", default="", help="同时评估另一个模型（一般是现网正式模型）")
     ap.add_argument("--frames", default="", help="要评估的帧目录；不传则只做结构校验")
+    global CLASSIFY_THRESHOLD, DETECTOR_THRESHOLD
+    ap.add_argument("--score", type=float, default=DETECTOR_THRESHOLD)
+    ap.add_argument("--classify", type=float, default=CLASSIFY_THRESHOLD)
     args = ap.parse_args()
+    if not 0 < args.score <= args.classify <= 1:
+        fail("需要 0 < score <= classify <= 1")
+    DETECTOR_THRESHOLD, CLASSIFY_THRESHOLD = args.score, args.classify
 
     np, ort, Image = imports()
     classes = [x.strip() for x in CLASSES_FILE.read_text(encoding="utf-8-sig").splitlines() if x.strip()]

@@ -177,6 +177,9 @@ impl BotEngine {
         let input_due = steady_match && !self.paused && self.idle_tap_due();
         if steady_match && !periodic && !input_due {
             self.steady_observation_skipped = true;
+            if self.cfg.yolo.enabled && vision.yolo.is_some() {
+                if let Some(perf) = &self.session_performance { perf.yolo_skip(false); }
+            }
             return Ok(ObservedFrame {
                 observation: Observation {
                     evidence_stale: true,
@@ -327,10 +330,17 @@ impl BotEngine {
             && !force_ocr
             && !popup_or_transition
             && quick.is_some_and(|q| q.ordinary_pitch);
-        let fresh_yolo = detect_enabled
-            && !skip_pitch_yolo
-            && self.last_detect_frame != Some(frame_key);
+        // Keep exact-frame hits, but never attach old boxes to a changed pitch.
+        // Black transition frames cannot authorize an action. A forced read,
+        // training capture or manual step retains its original inference path.
+        let same_frame = self.last_detect_frame == Some(frame_key);
+        let skip_black = mostly_black && !force_ocr && !self.collection_guard && !self.step_once;
+        let skip = skip_black || (skip_pitch_yolo && !same_frame);
+        let fresh_yolo = detect_enabled && !skip && !same_frame;
         let detects = if !detect_enabled {
+            Vec::new()
+        } else if skip {
+            if let Some(perf) = &self.session_performance { perf.yolo_skip(skip_black); }
             Vec::new()
         } else if fresh_yolo {
             let score_thresh = if self.cfg.yolo.score_threshold > 0.0 {
@@ -347,14 +357,18 @@ impl BotEngine {
             let result = vision.detect(&frame.as_bgra(), score_thresh, iou_thresh);
             self.last_yolo_cost = Some(started.elapsed());
             let detects = result.map_err(|e| EngineError::Inference(format!("YOLO 推理失败：{e}")))?;
+            if let (Some(perf), Some(model)) = (&self.session_performance, &vision.yolo) {
+                perf.yolo_stages([model.last_prep_ms, model.last_infer_ms, model.last_post_ms]);
+            }
             self.last_detect_frame = Some(frame_key);
             self.last_detects = detects.clone();
             detects
         } else {
+            if let Some(perf) = &self.session_performance { perf.yolo_hit(); }
             // 像素未变：复用当前帧的检测，不因 OCR 到期重复推理。
             self.last_detects.clone()
         };
-        let evidence_stale = self.evidence_is_stale(frame_key, detect_enabled);
+        let evidence_stale = (detect_enabled && skip) || self.evidence_is_stale(frame_key, detect_enabled);
         // G01：像素探针（2px 步进）+ 磁贴焦点格 + 弹窗按钮探针。
         let probes = self.static_ocr_pixels.as_ref()
             .filter(|_| exact.is_some() && !evidence_stale && !mostly_black && !ocr_changed)

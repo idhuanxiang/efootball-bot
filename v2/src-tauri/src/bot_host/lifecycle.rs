@@ -293,6 +293,7 @@ impl BotHost {
             st.rating = 0;
             st.last_action = None;
             st.last_screen = None;
+            st.task_status = Default::default();
             st.current_match_id = None;
             st.navigation.clear();
             st.last_error = None;

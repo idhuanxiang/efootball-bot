@@ -8,11 +8,11 @@
 
 设计要点：
   1. 幂等：同名图片/标签已存在就跳过，重复运行不会污染数据集。
-  2. 顺序校验：data.yaml / label.txt / models/yolo/classes.txt 的 6 类顺序必须完全一致。
+  2. 顺序校验：data.yaml / label.txt / models/yolo/classes.txt 的 9 类顺序必须完全一致。
      共享层 MatchBrain 里硬编码了 "main_menu" / "item_row" / "btn_back" / "btn_confirm"，
      类别 id 错位会让整套界面判定失效。
   3. 标签校验：每行 5 列 class cx cy w h，class 在 0..nc-1，坐标 0..1。
-     空文件合法（代表这一帧 6 类目标一个都没有）。
+     空文件合法（代表这一帧 9 类目标一个都没有）。
   4. 划分：新增困难负样本全部走 train（同一来源不拆成相邻帧放进 val）。
      已存训练样本和回归截图保持原样，由划分清单筛选有效验证集。
   5. 不修改、不删除原始图片（negatives/ 与 TestData/ 都是只读来源）。
@@ -55,7 +55,11 @@ def read_class_order() -> list[str]:
     for line in DATA_YAML.read_text(encoding="utf-8-sig").splitlines():
         m = re.match(r"^\s*(\d+)\s*:\s*(\S+)\s*$", line)
         if m:
+            if int(m.group(1)) in yaml_names:
+                fail("data.yaml 重复类别编号")
             yaml_names[int(m.group(1))] = m.group(2)
+    if sorted(yaml_names) != list(range(9)):
+        fail("data.yaml 必须使用连续的 0..8 类别编号")
     yaml_order = [yaml_names[i] for i in sorted(yaml_names)]
 
     orders = {
@@ -71,14 +75,15 @@ def read_class_order() -> list[str]:
         if order != first:
             fail(f"类别顺序不一致：{name}={order}，classes.txt={first}。"
                  "类别 id 必须与训练时一致，否则运行时分类会全错。")
-    if not first:
-        fail("classes.txt 为空")
+    if first != "player_card btn_back btn_confirm coin_bar main_menu item_row skill_slot_empty sort_arrow_up sort_arrow_down".split():
+        fail("类别与 V2 固定的九类顺序不一致")
     print(f"[OK] 类别顺序一致（{len(first)} 类）：{' / '.join(first)}")
     return first
 
 
 def validate_label(p: Path, nc: int) -> list[int]:
     ids: list[int] = []
+    seen = set()
     for lineno, raw in enumerate(p.read_text(encoding="utf-8-sig").splitlines(), 1):
         line = raw.strip()
         if not line:
@@ -97,6 +102,13 @@ def validate_label(p: Path, nc: int) -> list[int]:
             fail(f"{p.name}:{lineno} 坐标必须在 0..1：{line}")
         if vals[2] <= 0 or vals[3] <= 0:
             fail(f"{p.name}:{lineno} 宽高必须 > 0：{line}")
+        x, y, w, h = vals
+        if min(x-w/2, y-h/2, 1-x-w/2, 1-y-h/2) < -1e-6:
+            fail(f"{p.name}:{lineno} 框边缘越界")
+        key = (cls, *vals)
+        if key in seen:
+            fail(f"{p.name}:{lineno} 重复标注框")
+        seen.add(key)
         ids.append(cls)
     return ids
 
@@ -143,7 +155,6 @@ def main() -> None:
     hashes = existing_image_hashes()
     planned: list[tuple[Path, Path, str, list[int]]] = []
     skipped_dup: list[str] = []
-    skipped_exists: list[str] = []
     for img in images:
         label = lbl_dir / f"{img.stem}.txt"
         if not label.is_file():
@@ -155,13 +166,12 @@ def main() -> None:
             continue
         already = any((DATASET / "images" / s / img.name).exists() for s in ("train", "val"))
         if already:
-            skipped_exists.append(img.name)
-            continue
+            fail(f"同名图片内容不同，拒绝覆盖：{img.name}")
         planned.append((img, label, "train", ids))
         hashes.add(digest)
 
     print(f"[OK] 标签校验通过：{len(images)} 帧；待并入 {len(planned)}，"
-          f"内容重复跳过 {len(skipped_dup)}，同名已存在跳过 {len(skipped_exists)}")
+          f"内容重复跳过 {len(skipped_dup)}")
     if skipped_dup:
         print("     内容重复：" + ", ".join(skipped_dup))
     for img, _lbl, subset, _ids in planned:
@@ -184,6 +194,14 @@ def main() -> None:
     except (OSError, ValueError) as ex:
         fail(str(ex))
 
+    print(f"train={len(split['train'])} val={len(split['val'])} excluded={len(split['excluded'])} sha256={split['fingerprint']}")
+    from dataset_split import require_coverage
+    try:
+        require_coverage(split, classes)
+    except ValueError as ex:
+        if args.pack and not args.dry_run:
+            fail(str(ex))
+        print(f"[WARN] {ex}")
     if args.dry_run:
         print("[DRY-RUN] 未写入任何文件")
         return
@@ -215,7 +233,7 @@ def main() -> None:
             for subset in ("train", "val"):
                 for row in split[subset]:
                     for key in ("image", "label"):
-                        z.write(DATASET / row[key], row[key])
+                        z.write(DATASET / row.get("source_" + key, row[key]), row[key])
         with zipfile.ZipFile(out) as z:
             names = z.namelist()
             assert "data.yaml" in names, "zip 缺 data.yaml"
@@ -234,7 +252,7 @@ def main() -> None:
                     leaked.append(n)
             assert not leaked, f"zip 条目含本机痕迹：{leaked[:5]}"
         print(f"[OK] 已打包 {out}（{out.stat().st_size / 1024 / 1024:.1f} MB，{len(names)} 项），"
-              "白名单文件 + 隐私审计通过，可上传 Ultralytics HUB 或云端训练")
+              "白名单文件 + 隐私审计通过，可供云端训练")
 
 
 if __name__ == "__main__":

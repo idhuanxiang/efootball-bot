@@ -48,6 +48,15 @@ export function sameBotStatus(a: BotStatus | null, b: BotStatus | null): boolean
     a.resume_offer?.key === b.resume_offer?.key &&
     a.resume_offer?.limits[0] === b.resume_offer?.limits[0] &&
     a.resume_offer?.limits[1] === b.resume_offer?.limits[1] &&
+    a.task_status?.completed === b.task_status?.completed &&
+    a.task_status?.key_completed === b.task_status?.key_completed &&
+    a.task_status?.target === b.task_status?.target &&
+    a.task_status?.key_target === b.task_status?.key_target &&
+    a.task_status?.initial_completed === b.task_status?.initial_completed &&
+    a.task_status?.started_ms === b.task_status?.started_ms &&
+    a.task_status?.capture_attempts === b.task_status?.capture_attempts &&
+    a.task_status?.recovery?.[0] === b.task_status?.recovery?.[0] &&
+    a.task_status?.recovery?.[1] === b.task_status?.recovery?.[1] &&
     a.matches_done === b.matches_done &&
     a.key_matches === b.key_matches &&
     a.skipped_matches === b.skipped_matches &&

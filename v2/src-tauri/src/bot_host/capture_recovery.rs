@@ -4,7 +4,44 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) fn candidate(current: &str, black: bool, failure: usize) -> &'static str {
+/// Keep throttling and backend rotation independent of the worker's I/O.
+/// A menu-only probe never consumes a failure or changes the fallback order.
+#[derive(Default)]
+pub(super) struct RetryPolicy {
+    last_attempt: Option<Instant>,
+    failures: usize,
+    started_black: bool,
+}
+
+impl RetryPolicy {
+    pub(super) fn ready(&self, now: Instant) -> bool {
+        self.last_attempt.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(5))
+    }
+
+    pub(super) fn begin(&mut self, now: Instant) {
+        self.last_attempt = Some(now);
+    }
+
+    pub(super) fn backend<'a>(&mut self, current: &'a str, black: bool, probe: bool) -> &'a str {
+        if probe {
+            return current;
+        }
+        if self.failures == 0 {
+            self.started_black = black;
+        }
+        candidate(current, self.started_black, self.failures)
+    }
+
+    pub(super) fn failed(&mut self) {
+        self.failures = self.failures.saturating_add(1);
+    }
+
+    pub(super) fn recovered(&mut self) {
+        self.failures = 0;
+    }
+}
+
+fn candidate(current: &str, black: bool, failure: usize) -> &'static str {
     let order = match (current, black) {
         ("wgc", true) => ["gdi", "dxgi", "wgc"],
         ("wgc", false) => ["dxgi", "gdi", "wgc"],
@@ -85,6 +122,25 @@ pub(super) fn require_usable_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_order_survives_cause_changes_and_menu_probes() {
+        let mut policy = RetryPolicy::default();
+        let now = Instant::now();
+        assert!(policy.ready(now));
+        policy.begin(now);
+        assert_eq!(policy.backend("wgc", true, false), "gdi");
+        policy.failed();
+        assert!(!policy.ready(now + Duration::from_millis(4999)));
+        assert!(policy.ready(now + Duration::from_secs(5)));
+        assert_eq!(policy.backend("wgc", false, true), "wgc");
+        assert_eq!(policy.backend("wgc", false, false), "dxgi");
+        policy.failed();
+        assert_eq!(policy.backend("wgc", false, false), "wgc");
+        policy.recovered();
+        assert_eq!(policy.backend("wgc", false, false), "dxgi");
+        assert!(!policy.ready(now), "recovery must not bypass the cooldown");
+    }
 
     #[test]
     fn no_frame_rotates_away_from_the_current_backend() {

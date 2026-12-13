@@ -31,6 +31,12 @@ pub(super) enum Status {
 }
 
 impl Progress {
+    /// A pending weak read belongs to one capture/model session. Keep the
+    /// input hold, reread request and stall budget until fresh observations.
+    pub(super) fn invalidate_read(&mut self) {
+        self.pending_text = None;
+    }
+
     pub(super) fn note_press(&mut self, at: Instant) {
         self.actions = self.actions.saturating_add(1);
         self.first_press.get_or_insert(at);
@@ -272,6 +278,12 @@ mod tests {
         p.observe_frame(page, &weak, t, false);
         assert!(p.needs_confirmation());
         assert_eq!(p.actions, 3);
+        p.invalidate_read();
+        assert!(p.needs_confirmation());
+        p.observe(page, &weak, t);
+        assert!(p.needs_confirmation(), "old session cannot confirm the first new read");
+        assert_eq!(p.actions, 3);
+        assert_eq!(p.since, Some(t));
         p.observe(page, &weak, t);
         assert!(!p.needs_confirmation());
         assert_eq!(p.actions, 0);

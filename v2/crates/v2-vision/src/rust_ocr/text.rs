@@ -28,6 +28,20 @@ pub(super) struct Components {
     tiny: bool,
 }
 
+// Detector maps are sparse. Skip eight background pixels at a time,
+// keeping the exact scalar seed order even for a partial final block.
+fn first_foreground(mask: &[u8]) -> Option<usize> {
+    let mut blocks = mask.chunks_exact(8);
+    for (i, block) in blocks.by_ref().enumerate() {
+        let bits = u64::from_le_bytes(block.try_into().unwrap());
+        if bits != 0 {
+            return Some(i * 8 + bits.trailing_zeros() as usize / 8);
+        }
+    }
+    let tail = blocks.remainder();
+    tail.iter().position(|&v| v != 0).map(|i| mask.len() - tail.len() + i)
+}
+
 impl Components {
     pub fn for_tier(tiny: bool) -> Self {
         Self { tiny, ..Self::default() }
@@ -38,10 +52,10 @@ impl Components {
         out.clear();
         self.mask.clear();
         self.mask.extend(values.iter().map(|&v| u8::from(v > 0.3)));
-        for start in 0..values.len() {
-            if self.mask[start] == 0 {
-                continue;
-            }
+        let mut cursor = 0;
+        while let Some(offset) = first_foreground(&self.mask[cursor..]) {
+            let start = cursor + offset;
+            cursor = start + 1;
             self.mask[start] = 0;
             self.pending.push(start);
             let (mut left, mut right, mut top, mut bottom) = (w, 0, h, 0);
@@ -54,12 +68,23 @@ impl Components {
                 bottom = bottom.max(y);
                 count += 1;
                 sum += values[index];
-                for row in y.saturating_sub(1)..=(y + 1).min(h - 1) {
-                    for col in x.saturating_sub(1)..=(x + 1).min(w - 1) {
-                        let next = row * w + col;
-                        if self.mask[next] != 0 {
-                            self.mask[next] = 0;
-                            self.pending.push(next);
+                let mut visit = |next: usize| {
+                    if self.mask[next] != 0 {
+                        self.mask[next] = 0;
+                        self.pending.push(next);
+                    }
+                };
+                // Preserve row-major neighbour order and thus f32 summation order.
+                if x > 0 && x + 1 < w && y > 0 && y + 1 < h {
+                    for next in [index - w - 1, index - w, index - w + 1,
+                                 index - 1, index + 1,
+                                 index + w - 1, index + w, index + w + 1] {
+                        visit(next);
+                    }
+                } else {
+                    for row in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                        for col in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                            visit(row * w + col);
                         }
                     }
                 }
@@ -259,6 +284,29 @@ mod tests {
         assert_eq!(text, "比赛");
         assert!((score - 0.925).abs() < 0.0001);
     }
+    #[test]
+    fn foreground_scan_covers_unaligned_blocks_and_tails() {
+        for len in 0..=65 {
+            let mut mask = vec![0; len];
+            assert_eq!(super::first_foreground(&mask), None);
+            for i in (0..len).rev() {
+                mask[i] = 1;
+                assert_eq!(super::first_foreground(&mask), Some(i));
+            }
+        }
+    }
+
+    #[test]
+    fn components_keep_diagonals_separate_from_wrapped_rows() {
+        let mut detector = Components::default();
+        let mut boxes = Vec::new();
+        let mut map = [0.0; 45];
+        for i in [6, 7, 8, 9, 19, 29, 42, 43, 44] { map[i] = 1.0; }
+        detector.detect(&map, 9, 5, (4., 4.), false, &mut boxes);
+        assert_eq!(boxes.len(), 3);
+        assert!(boxes[0].x0 > boxes[1].x0 && boxes[2].y0 > boxes[0].y0);
+    }
+
     #[test]
     fn detection_reuses_mask_without_carrying_boxes_to_the_next_frame() {
         let mut detector = Components::default();

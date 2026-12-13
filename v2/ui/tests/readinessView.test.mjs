@@ -55,3 +55,14 @@ test("readiness shows compact message when ready and actionable advice when miss
   assert.equal(noCapture.envHard, true);
   assert.ok(noCapture.suggestion?.includes("捕获"));
 });
+
+test("a failed recheck supersedes both successful and missing cached components", () => {
+  for (const pad_ok of [true, false]) {
+    const cached = { pad_ok, capture_ok: true, ocr_ok: true, game_found: true };
+    const failed = buildReadinessView(cached, "检测超时", false);
+    assert.equal(failed.kind, "error");
+    assert.equal(failed.allOk, false);
+    assert.equal(failed.envHard, false);
+    assert.equal(buildReadinessView(cached, null, false).allOk, pad_ok);
+  }
+});

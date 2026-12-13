@@ -30,16 +30,6 @@ struct Evidence<'a> {
     hub_header_word: bool,
     points_top: bool,
     result_top: bool,
-    #[allow(dead_code)]
-    item_list_top: bool,
-    #[allow(dead_code)]
-    item_list_footer: bool,
-    #[allow(dead_code)]
-    item_list_rows: u8,
-    #[allow(dead_code)]
-    difficulty_top: bool,
-    #[allow(dead_code)]
-    difficulty_rows: u8,
     popup_button_mid: bool,
     veto_popup_word: bool,
     dialog_popup_word: bool,
@@ -84,14 +74,6 @@ fn extract_evidence<'a>(o: &'a Observation) -> Evidence<'a> {
     let mut hub_header_word = false;
     let mut points_top = false;
     let mut result_top = false;
-    let mut item_list_top = false;
-    let mut item_list_footer_back = false;
-    let mut item_list_footer_detail = false;
-    let mut item_row_ys: [f32; 6] = [0.0; 6];
-    let mut item_list_rows: u8 = 0;
-    let mut difficulty_top = false;
-    let mut difficulty_rows: u8 = 0;
-
     // Collect top-row "比" / "赛" positions in the single pass to preserve split-heading check.
     let mut bi_words: [(f32, f32, f32); 4] = [(0.0, 0.0, 0.0); 4];
     let mut bi_count = 0usize;
@@ -99,7 +81,6 @@ fn extract_evidence<'a>(o: &'a Observation) -> Evidence<'a> {
     let mut sai_count = 0usize;
 
     for w in &o.words {
-        let cx = w.x + w.w * 0.5;
         let cy = w.y + w.h * 0.5;
         let trimmed = w.text.trim();
 
@@ -128,44 +109,6 @@ fn extract_evidence<'a>(o: &'a Observation) -> Evidence<'a> {
         {
             result_top = true;
         }
-        if (0.05..0.24).contains(&cy)
-            && (0.12..0.42).contains(&cx)
-            && w.text.contains("我的联赛物品")
-        {
-            item_list_top = true;
-        }
-        if (0.85..0.98).contains(&cy) {
-            if (0.05..0.22).contains(&cx) && w.text.contains("返回") {
-                item_list_footer_back = true;
-            }
-            if (0.53..0.77).contains(&cx) && w.text.contains("商品详情") {
-                item_list_footer_detail = true;
-            }
-        }
-        if (0.19..0.48).contains(&cx) && (0.17..0.84).contains(&cy) {
-            let norm = crate::ocr_norm::normalize_text(&w.text);
-            if ["有效场数", "状态", "经验值", "教练强化", "教练加成"]
-                .iter()
-                .any(|p| norm.starts_with(p))
-                && !item_row_ys[..item_list_rows as usize]
-                    .iter()
-                    .any(|&py| (cy - py).abs() <= 0.08)
-                && (item_list_rows as usize) < item_row_ys.len()
-            {
-                item_row_ys[item_list_rows as usize] = cy;
-                item_list_rows += 1;
-            }
-        }
-        if cy < 0.18 && w.text.contains("选择赛事等级") {
-            difficulty_top = true;
-        }
-        if (0.20..0.82).contains(&cy)
-            && ["新手", "业余", "普通", "职业", "专家", "超级巨星", "传奇"]
-                .iter()
-                .any(|d| w.text.contains(d))
-        {
-            difficulty_rows = difficulty_rows.saturating_add(1);
-        }
     }
 
     if !hub_top_exact && bi_count > 0 && sai_count > 0 {
@@ -192,11 +135,6 @@ fn extract_evidence<'a>(o: &'a Observation) -> Evidence<'a> {
         hub_header_word,
         points_top,
         result_top,
-        item_list_top,
-        item_list_footer: item_list_footer_back && item_list_footer_detail,
-        item_list_rows,
-        difficulty_top,
-        difficulty_rows,
         popup_button_mid,
         veto_popup_word,
         dialog_popup_word,
@@ -244,19 +182,19 @@ pub(crate) fn refine_my_league_navigation(
     {
         return original;
     }
+    let Some(focus) = obs.focused_hub_slot.filter(|_| !obs.hub_focus_needs_retry) else {
+        return original;
+    };
+    let Some(&(lo, hi)) = crate::hub_tiles::HUB_SLOT_RANGES.get(focus) else {
+        return original;
+    };
     let ev = extract_evidence(obs);
     if (original == MenuScreen::LeaguePage && !ev.hub_header_word) || ev.popup_button_mid {
         return original;
     }
-    let Some(focus) = obs.focused_hub_slot.filter(|_| !obs.hub_focus_needs_retry) else {
-        return original;
-    };
     if ev.hub_top_exact || !ev.has_hub_heading() {
         return original;
     }
-    let Some(&(lo, hi)) = crate::hub_tiles::HUB_SLOT_RANGES.get(focus) else {
-        return original;
-    };
     let titles = crate::hub_tiles::collect_tiles_for_focus(obs);
     let Some((_, focused_title)) = titles.iter().find(|(x, _)| (lo..hi).contains(x)) else {
         return original;
@@ -623,9 +561,79 @@ mod tests {
         final_menu: crate::scenarios::MenuScreen,
     }
 
+    // Keep diagnostic-only normalization and row counting out of live navigation.
+    struct OfflineRows {
+        item_list_top: bool,
+        item_list_footer: bool,
+        item_list_rows: u8,
+        difficulty_top: bool,
+        difficulty_rows: u8,
+    }
+
+    fn offline_rows(o: &Observation) -> OfflineRows {
+        let mut item_list_top = false;
+        let mut item_list_footer_back = false;
+        let mut item_list_footer_detail = false;
+        let mut item_row_ys: [f32; 6] = [0.0; 6];
+        let mut item_list_rows: u8 = 0;
+        let mut difficulty_top = false;
+        let mut difficulty_rows: u8 = 0;
+
+        for w in &o.words {
+            let cx = w.x + w.w * 0.5;
+            let cy = w.y + w.h * 0.5;
+            if (0.05..0.24).contains(&cy)
+                && (0.12..0.42).contains(&cx)
+                && w.text.contains("我的联赛物品")
+            {
+                item_list_top = true;
+            }
+            if (0.85..0.98).contains(&cy) {
+                if (0.05..0.22).contains(&cx) && w.text.contains("返回") {
+                    item_list_footer_back = true;
+                }
+                if (0.53..0.77).contains(&cx) && w.text.contains("商品详情") {
+                    item_list_footer_detail = true;
+                }
+            }
+            if (0.19..0.48).contains(&cx) && (0.17..0.84).contains(&cy) {
+                let norm = crate::ocr_norm::normalize_text(&w.text);
+                if ["有效场数", "状态", "经验值", "教练强化", "教练加成"]
+                    .iter()
+                    .any(|p| norm.starts_with(p))
+                    && !item_row_ys[..item_list_rows as usize]
+                        .iter()
+                        .any(|&py| (cy - py).abs() <= 0.08)
+                    && (item_list_rows as usize) < item_row_ys.len()
+                {
+                    item_row_ys[item_list_rows as usize] = cy;
+                    item_list_rows += 1;
+                }
+            }
+            if cy < 0.18 && w.text.contains("选择赛事等级") {
+                difficulty_top = true;
+            }
+            if (0.20..0.82).contains(&cy)
+                && ["新手", "业余", "普通", "职业", "专家", "超级巨星", "传奇"]
+                    .iter()
+                    .any(|d| w.text.contains(d))
+            {
+                difficulty_rows = difficulty_rows.saturating_add(1);
+            }
+        }
+        OfflineRows {
+            item_list_top,
+            item_list_footer: item_list_footer_back && item_list_footer_detail,
+            item_list_rows,
+            difficulty_top,
+            difficulty_rows,
+        }
+    }
+
     fn classify_offline(o: &Observation) -> DiagnosticVote {
         let final_menu = crate::scenarios::classify_menu(o);
         let ev = extract_evidence(o);
+        let rows = offline_rows(o);
         if o.evidence_stale {
             return DiagnosticVote {
                 top: OfflinePage::Unknown,
@@ -700,16 +708,16 @@ mod tests {
 
         // Offline-only candidates (never merged into core 4 runtime ranking).
         let mut item_list: u8 = 0;
-        if !o.probes.pitch_like && !ev.any(&["前往比赛", "下个赛季"]) && ev.item_list_top {
+        if !o.probes.pitch_like && !ev.any(&["前往比赛", "下个赛季"]) && rows.item_list_top {
             item_list = 48
-                + if ev.item_list_footer { 18 } else { 0 }
-                + if ev.item_list_rows >= 2 { 18 } else if ev.item_list_rows == 1 { 8 } else { 0 }
+                + if rows.item_list_footer { 18 } else { 0 }
+                + if rows.item_list_rows >= 2 { 18 } else if rows.item_list_rows == 1 { 8 } else { 0 }
                 + if o.probes.league_item_focus.is_some() { 14 } else { 0 };
         }
         let mut difficulty: u8 = 0;
-        if !o.probes.pitch_like && ev.difficulty_top {
+        if !o.probes.pitch_like && rows.difficulty_top {
             difficulty = 54
-                + if ev.difficulty_rows >= 2 { 24 } else if ev.difficulty_rows == 1 { 12 } else { 0 }
+                + if rows.difficulty_rows >= 2 { 24 } else if rows.difficulty_rows == 1 { 12 } else { 0 }
                 + if o.probes.league_difficulty.rows != 0 || o.probes.league_difficulty.focus.is_some() {
                     18
                 } else {

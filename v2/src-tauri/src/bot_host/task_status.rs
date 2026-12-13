@@ -1,0 +1,86 @@
+//! Status snapshots never acquire the engine lock from a UI polling request.
+use super::*;
+
+#[derive(Debug, Default, Clone, Copy, Serialize)]
+pub struct TaskStatus {
+    pub completed: u32,
+    pub key_completed: u32,
+    pub target: u32,
+    pub key_target: u32,
+    pub capture_attempts: u32,
+    pub recovery: Option<(&'static str, u32)>,
+    pub initial_completed: u32,
+    pub started_ms: Option<u64>,
+    #[serde(skip)]
+    scenario: Option<&'static str>,
+}
+
+#[cfg(any(windows, test))]
+pub(super) struct TaskSample {
+    scenario: Option<&'static str>,
+    counts: (u32, u32),
+    limits: (i32, i32),
+    recovery: Option<(&'static str, u32)>,
+}
+
+#[cfg(windows)]
+impl TaskSample {
+    pub(super) fn read(engine: &BotEngine) -> Self {
+        let module = engine.active_scenario_id().and_then(find_module);
+        Self {
+            scenario: module.map(|m| m.id),
+            counts: engine.task_counts(),
+            limits: module.and_then(|m| m.resume_limits(engine.config())).unwrap_or_default(),
+            recovery: engine.recovery_status(),
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+impl TaskStatus {
+    pub(super) fn begin_capture(&mut self) {
+        self.capture_attempts = self.capture_attempts.saturating_add(1);
+    }
+
+    pub(super) fn finish_capture(&mut self) {
+        self.capture_attempts = 0;
+    }
+
+    pub(super) fn update(&mut self, sample: TaskSample) {
+        if self.started_ms.is_none() || self.scenario != sample.scenario {
+            self.scenario = sample.scenario;
+            self.initial_completed = sample.counts.0;
+            self.started_ms = SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .ok().map(|d| d.as_millis() as u64);
+        }
+        (self.completed, self.key_completed) = sample.counts;
+        self.target = sample.limits.0.max(0) as u32;
+        self.key_target = sample.limits.1.max(0) as u32;
+        self.recovery = sample.recovery;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handoff_does_not_bill_resumed_matches_or_keep_old_review() {
+        let mut task = TaskStatus::default();
+        let sample = |done| TaskSample {
+            scenario: Some("intl"), counts: (done, 2), limits: (12, 4),
+            recovery: Some(("menu_review", 3)),
+        };
+        task.update(sample(7));
+        task.begin_capture();
+        task.begin_capture();
+        task.update(sample(8));
+        assert_eq!((task.initial_completed, task.completed, task.capture_attempts), (7, 8, 2));
+        task.finish_capture();
+        task.update(TaskSample {
+            scenario: Some("intlweekly"), counts: (0, 0), limits: (-1, 0), recovery: None,
+        });
+        assert_eq!((task.initial_completed, task.target, task.key_target), (0, 0, 0));
+        assert_eq!((task.capture_attempts, task.recovery), (0, None));
+    }
+}

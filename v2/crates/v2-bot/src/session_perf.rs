@@ -83,6 +83,10 @@ pub struct SessionPerformance {
     capture_window: Window,
     ocr_window: Window,
     yolo_window: Window,
+    yolo_stages: [Window; 3],
+    yolo_hits: AtomicU64,
+    yolo_pitch: AtomicU64,
+    yolo_black: AtomicU64,
     started_at: Instant,
     provider: OnceLock<String>,
     elapsed_ms: AtomicU64,
@@ -115,6 +119,10 @@ impl Default for SessionPerformance {
             ocr_early_sum_us: AtomicU64::new(0),
             ocr_early_count: AtomicU64::new(0),
             yolo_runs: AtomicU64::new(0),
+            yolo_stages: Default::default(),
+            yolo_hits: AtomicU64::new(0),
+            yolo_pitch: AtomicU64::new(0),
+            yolo_black: AtomicU64::new(0),
             steady_skips: AtomicU64::new(0),
         }
     }
@@ -153,6 +161,21 @@ impl SessionPerformance {
         }
     }
 
+    pub(crate) fn yolo_stages(&self, millis: [f64; 3]) {
+        for (window, ms) in self.yolo_stages.iter().zip(millis) {
+            window.record(Duration::from_secs_f64(ms / 1000.0));
+        }
+    }
+
+    pub(crate) fn yolo_hit(&self) {
+        self.yolo_hits.fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn yolo_skip(&self, black: bool) {
+        let counter = if black { &self.yolo_black } else { &self.yolo_pitch };
+        counter.fetch_add(1, Relaxed);
+    }
+
     pub(crate) fn record_steady_skip(&self) {
         self.steady_skips.fetch_add(1, Relaxed);
     }
@@ -183,6 +206,11 @@ impl SessionPerformance {
         } else {
             0.0
         };
+        let detector = format!(
+            "检测调度：同帧复用 {} 次，草地跳过 {} 次（含稳态），黑屏跳过 {} 次\n检测预处理 {}\n检测推理 {}\n检测后处理 {}",
+            self.yolo_hits.load(Relaxed), self.yolo_pitch.load(Relaxed), self.yolo_black.load(Relaxed),
+            self.yolo_stages[0].summary(), self.yolo_stages[1].summary(), self.yolo_stages[2].summary(),
+        );
         let trend_line = {
             let early_n = self.ocr_early_count.load(Relaxed);
             match (early_n > 0, ocr_runs > 0, self.ocr_window.mean_and_p95_ms()) {
@@ -197,7 +225,7 @@ impl SessionPerformance {
             }
         };
         Some(format!(
-            "{}\n会话起点到最后一次取帧：{:.2} 秒\n取帧请求：{}\n已完成捕获：{}（包含未交给识别的原生读回；同步后端按返回帧计，平均 {:.2} fps）\n取到的帧：{}\n完成识别流程的帧：{}（稳态跳过推理：{} 帧）\n取帧等待峰值：{}\nOCR 峰值：{}（{} 帧有识别计时）\nYOLO 峰值：{}（{} 帧有检测计时）\n{trend_line}\n取帧等待 {}\nOCR {}\nYOLO {}\n原生帧到手柄提交：{}\n取帧返回到手柄提交：{}\n按每次动作最后一次非中立提交计，不代表游戏已响应。\n不含显卡利用率、全系统负载或鼠标输入延迟。\n",
+            "{}\n会话起点到最后一次取帧：{:.2} 秒\n取帧请求：{}\n已完成捕获：{}（包含未交给识别的原生读回；同步后端按返回帧计，平均 {:.2} fps）\n取到的帧：{}\n完成识别流程的帧：{}（稳态跳过推理：{} 帧）\n取帧等待峰值：{}\nOCR 峰值：{}（{} 帧有识别计时）\nYOLO 峰值：{}（{} 帧有检测计时）\n{trend_line}\n取帧等待 {}\nOCR {}\nYOLO {}\n{detector}\n原生帧到手柄提交：{}\n取帧返回到手柄提交：{}\n按每次动作最后一次非中立提交计，不代表游戏已响应。\n不含显卡利用率、全系统负载或鼠标输入延迟。\n",
             self.provider.get().map(String::as_str).unwrap_or("推理后端：未采到"),
             elapsed_ms as f64 / 1000.0, requests,
             readbacks, fps, self.delivered.load(Relaxed),
@@ -243,6 +271,20 @@ mod tests {
         assert_eq!(p.dequeue_to_pad.samples.load(Relaxed), 3);
         assert_eq!(p.dequeue_to_pad.over_250ms.load(Relaxed), 0);
         assert!(p.render().unwrap().contains("峰值 260.00 ms，超过 250 ms 共 1 次"));
+    }
+
+    #[test]
+    fn yolo_report_separates_hits_skips_and_actual_stage_samples() {
+        let p = SessionPerformance::default();
+        p.capture(Duration::from_millis(3), true);
+        p.yolo_hit();
+        p.yolo_skip(false);
+        p.yolo_skip(true);
+        p.yolo_skip(true);
+        p.yolo_stages([0.5, 11.0, 0.1]);
+        let text = p.render().unwrap();
+        assert!(text.contains("同帧复用 1 次，草地跳过 1 次（含稳态），黑屏跳过 2 次"));
+        assert!(text.contains("检测推理 最近 1 次 P50/P95/P99：11.00/11.00/11.00 ms"));
     }
 
     #[test]

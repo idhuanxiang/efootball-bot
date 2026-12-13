@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""训练 6 类 eFootball YOLO 并导出 ONNX（产出候选模型，不自动覆盖正式模型）。
+"""训练 9 类 eFootball YOLO 并导出 ONNX（产出候选模型，不自动覆盖正式模型）。
 
 前置：Python 3.10+ 且已安装 ultralytics（会带 torch / onnx）：
     python -m pip install ultralytics
@@ -38,7 +38,7 @@
     所以导出后必须跑 verify_model.py 重新量基线帧，必要时校准 MinScore。
 
 约束（改错会让运行时整套界面判定失效）：
-  * 类别顺序固定为 models/yolo/classes.txt 的 6 行，data.yaml / label.txt 必须一致
+  * 类别顺序固定为 models/yolo/classes.txt 的 9 行，data.yaml / label.txt 必须一致
     （prepare_dataset.py 会强制校验）。共享层 MatchBrain 硬编码了 "main_menu" 等类名。
   * 导出 ONNX 的输入尺寸由 YoloDetector 从元数据自动读取（动态维回退 640）；
     输出兼容 [1,N,6]（端到端 NMS-free）与 [1,4+nc,N]（常规预测头）两种。
@@ -70,36 +70,36 @@ def fail(msg: str) -> None:
 
 
 def class_order() -> list[str]:
-    classes = [x.strip() for x in CLASSES_FILE.read_text(encoding="utf-8-sig").splitlines() if x.strip()]
-    yaml_names: dict[int, str] = {}
-    for line in DATA_YAML.read_text(encoding="utf-8-sig").splitlines():
-        m = re.match(r"^\s*(\d+)\s*:\s*(\S+)\s*$", line)
-        if m:
-            yaml_names[int(m.group(1))] = m.group(2)
-    yaml_order = [yaml_names[i] for i in sorted(yaml_names)]
-    if yaml_order != classes:
-        fail(f"data.yaml 与 classes.txt 类别顺序不一致：{yaml_order} vs {classes}")
-    if len(classes) < 6:
-        fail(f"类别数至少应为 6，实读 {len(classes)}；运行时 C# 侧依赖前 6 类")
-    return classes
+    from prepare_dataset import read_class_order
+    return read_class_order()
 
 
 def promote() -> None:
     if not CANDIDATE.is_file():
         fail(f"没有候选模型 {CANDIDATE}，请先完成训练与导出")
-    # 上架前再审计一次，避免手工替换/旧候选把带本机路径的元数据带进发布包
-    from scrub_onnx import audit
-    leftovers = audit(CANDIDATE)
-    if leftovers:
-        fail(f"候选模型含本机痕迹，拒绝上架（先跑 python training/scrub_onnx.py {CANDIDATE}）："
-             f"{leftovers[:3]}")
-    if OFFICIAL_MODEL.is_file():
-        backup = OUT_DIR / "yolo26n_backup.onnx"
-        shutil.copy2(OFFICIAL_MODEL, backup)
-        print(f"[OK] 旧模型已备份到 {backup}")
-    shutil.copy2(CANDIDATE, OFFICIAL_MODEL)
-    print(f"[OK] 已替换 {OFFICIAL_MODEL}")
-    print("      下一步必须执行：全量测试 + 实机验证（见 verify_model.py 输出与 README 说明）")
+    import os
+    import tempfile
+    from model_gate import run
+    from prepare_dataset import sha256
+    # Recompute against current bytes. A saved or edited JSON cannot authorize promotion.
+    report = run()
+    backup = OUT_DIR / f"yolo26n_{report['official']}.onnx"
+    if not backup.exists():
+        with backup.open("xb") as dest, OFFICIAL_MODEL.open("rb") as src:
+            shutil.copyfileobj(src, dest)
+    if sha256(backup) != report["official"]:
+        fail("备份校验失败，正式模型未更改")
+    with tempfile.NamedTemporaryFile(dir=OFFICIAL_MODEL.parent, delete=False) as temp:
+        staged = Path(temp.name)
+    try:
+        shutil.copyfile(CANDIDATE, staged)
+        if sha256(staged) != report["candidate"] or sha256(OFFICIAL_MODEL) != report["official"]:
+            fail("验证后模型已改变，请重新检查")
+        os.replace(staged, OFFICIAL_MODEL)
+    finally:
+        staged.unlink(missing_ok=True)
+    print(f"[OK] 已替换 {OFFICIAL_MODEL}，备份 {backup}")
+    print("下一步执行回放、宿主与引擎单测、实机验证")
 
 
 def main() -> None:
@@ -129,6 +129,16 @@ def main() -> None:
     classes = class_order()
     print(f"[OK] 类别顺序：{' / '.join(classes)}")
 
+    from dataset_split import manifest_json, split_manifest, require_coverage
+    from prepare_dataset import validate_label
+    try:
+        manifest = split_manifest(DATA_YAML.parent)
+        for subset in ("train", "val"):
+            for row in manifest[subset]:
+                validate_label(DATA_YAML.parent / row.get("source_label", row["label"]), len(classes))
+        require_coverage(manifest, classes)
+    except (OSError, ValueError) as ex:
+        fail(str(ex))
     if args.promote:
         promote()
         return
@@ -147,21 +157,13 @@ def main() -> None:
     except Exception as ex:
         print(f"[WARN] 关闭遥测失败（不影响训练）：{ex}", file=sys.stderr)
 
-    if not DATA_YAML.is_file():
-        fail(f"缺少 {DATA_YAML}，先跑 prepare_dataset.py")
-    from dataset_split import manifest_json, split_manifest
-    try:
-        manifest = split_manifest(DATA_YAML.parent)
-    except (OSError, ValueError) as ex:
-        fail(str(ex))
-
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     (OUT_DIR / "split_manifest.json").write_text(manifest_json(manifest), encoding="utf-8")
     split_lists = {}
     for subset in ("train", "val"):
         listing = OUT_DIR / f"split_{subset}.txt"
         listing.write_text(
-            "".join((DATA_YAML.parent / row["image"]).as_posix() + "\n"
+            "".join((DATA_YAML.parent / row.get("source_image", row["image"])).as_posix() + "\n"
                     for row in manifest[subset]),
             encoding="utf-8",
         )
@@ -181,12 +183,6 @@ def main() -> None:
     print(f"[OK] 训练用 data.yaml：{train_yaml}；train={len(manifest['train'])} "
           f"val={len(manifest['val'])} 排除={len(manifest['excluded'])}")
 
-    for subset in ("train", "val"):
-        missing = [name for i, name in enumerate(classes)
-                   if str(i) not in manifest["class_boxes"][subset]]
-        if missing:
-            print(f"[WARN] {subset} 零标注类别：{', '.join(missing)}；这次不能据此声称这些类别有效。")
-
     model = YOLO(args.weights)
     train_kwargs = dict(
         data=str(train_yaml),
@@ -203,6 +199,8 @@ def main() -> None:
         fliplr=0.0,
         flipud=0.0,
         degrees=0.0,
+        mosaic=0.0,
+        mixup=0.0,
     )
     if args.freeze > 0:
         train_kwargs["freeze"] = args.freeze
@@ -220,15 +218,25 @@ def main() -> None:
     export_kw = dict(format="onnx", imgsz=args.imgsz, dynamic=False, simplify=False)
     if not args.fp32:
         export_kw["half"] = True
+    def export_checked():
+        import onnx
+        path = model.export(**export_kw)
+        graph = onnx.load(path, load_external_data=False).graph
+        # Rust supplies TensorRef<f32> and extracts f32 detections, even for FP16 weights.
+        if any(node.type.tensor_type.elem_type != onnx.TensorProto.FLOAT
+               for node in [*graph.input, *graph.output]):
+            raise ValueError("V2 需要 FP32 输入输出")
+        return path
+
     try:
-        exported = model.export(**export_kw)
+        exported = export_checked()
     except Exception as ex:
         if "half" not in export_kw:
             raise
         # 个别 CPU-only 环境不支持 half 导出：回退 FP32，保证流程能跑完
         print(f"[WARN] FP16 导出失败，回退 FP32：{ex}", file=sys.stderr)
-        export_kw.pop("half")
-        exported = model.export(**export_kw)
+        export_kw["half"] = False
+        exported = export_checked()
     src = Path(exported)
     if not src.is_file():
         fail(f"导出未产出文件：{src}")
@@ -244,7 +252,7 @@ def main() -> None:
     print(f"[OK] 候选模型：{CANDIDATE}（{CANDIDATE.stat().st_size / 1024 / 1024:.1f} MB）")
     print("[OK] 正式模型未被改动。接下来：")
     print("     python training/verify_model.py --frames training/negatives/images")
-    print("     dotnet test tests/EfootballBot.Tests/EfootballBot.Tests.csproj")
+    print("     python training/model_gate.py")
     print("     确认后再执行：python training/train_yolo.py --promote")
 
 

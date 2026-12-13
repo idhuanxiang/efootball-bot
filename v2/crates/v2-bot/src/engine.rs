@@ -191,6 +191,8 @@ pub const INPUT_DEAD_NOTE: &str = "进度保护已停止挂机：持续未确认
 mod faults;
 mod match_session;
 mod decision;
+mod side_channels;
+mod telemetry;
 mod execution;
 mod observation;
 mod progress;
@@ -713,6 +715,9 @@ pub struct BotEngine {
     pad_rebuild: PadRebuildTracker,
     /// 连续 10 次异常升级时置位（契约 5，宿主消费后写盘）。
     failure_dump_requested: bool,
+    hard_case: Option<String>,
+    unknown_since: Option<Instant>,
+    hard_case_at: Option<Instant>,
     /// ParkedBlindWatch（契约 4）：连续全黑帧计数（每次观察间隔 ≥1s 才算）。
     park_blind_count: u32,
     /// 上次黑帧观察时刻。
@@ -851,6 +856,9 @@ impl BotEngine {
             step_faults: faults::StepFaults::default(),
             pad_rebuild: PadRebuildTracker::new(),
             failure_dump_requested: false,
+            hard_case: None,
+            unknown_since: None,
+            hard_case_at: None,
             park_blind_count: 0,
             park_last_seen_at: None,
             park_restore_requested: false,
@@ -1125,6 +1133,9 @@ impl BotEngine {
         self.step_faults = faults::StepFaults::default();
         self.ocr_stale_failures = 0;
         self.failure_dump_requested = false;
+        self.hard_case = None;
+        self.unknown_since = None;
+        self.hard_case_at = None;
         self.park_blind_count = 0;
         self.park_last_seen_at = None;
         self.park_restore_requested = false;
@@ -1346,6 +1357,11 @@ impl BotEngine {
         std::mem::replace(&mut self.park_restore_requested, false)
     }
 
+    /// Diagnostic context only. Never treat a ring-buffer snapshot as a paired label.
+    pub fn take_hard_case(&mut self) -> Option<String> {
+        self.hard_case.take()
+    }
+
     pub fn take_ocr_miss(&mut self) -> Option<&'static str> {
         let reason = self.scenarios[self.active?].take_ocr_miss()?;
         (self.cfg.learning.collect_suspicious && !self.paused && !self.cfg.dry_run
@@ -1430,6 +1446,14 @@ impl BotEngine {
         self.match_brain
             .set_min_score(cfg.yolo.classify_score as f32);
         self.teaching.set_min_score(cfg.yolo.classify_score as f32);
+        // Same pixels are reusable only under the same detector configuration.
+        if self.cfg.yolo.enabled != cfg.yolo.enabled
+            || self.cfg.yolo.score_threshold != cfg.yolo.score_threshold
+            || self.cfg.yolo.nms_iou != cfg.yolo.nms_iou
+        {
+            self.last_detect_frame = None;
+            self.last_detects.clear();
+        }
         self.cfg.yolo = cfg.yolo.clone();
         report.applied.push("yolo.classify_score".to_string());
         // 不热更新的段：值保持旧的，标 needs_restart。
@@ -1462,188 +1486,6 @@ impl BotEngine {
         self.skipped_matches
     }
 
-    // ---- M2 遗留边信道（M3 接线）----
-
-    /// 每轮 `run_step` 后由宿主调一次：读当前场景的边信道钩子并应用。
-    ///
-    /// 顺序：接力优先（B2：`take_handoff` 有值且目标存在 → `set_active` 切场景，
-    /// 本轮不触发停机——周活动刷完同时置接力与停机时，接力必须先生效；
-    /// 找不到 id 则只报 `handoff_unknown`，不崩，再落到停机处理）；
-    /// 停机（`should_stop` 为真 → `stopped = true`）；重启请求只消费，
-    /// **不回调** `on_restarted(false)`（B5：真重启尚未接入，假失败回调会烧掉
-    /// OnlyKeyMatches 的熔断额度；回调只在真实重启尝试失败时才应发生，
-    /// 由接线真重启的宿主发）。
-    /// 不改 `tick` / `run_step` 的既有派发顺序。
-    #[must_use]
-    pub fn poll_side_channels(&mut self) -> SideChannelOutcome {
-        // G-教学：教学日志先读（无活跃场景时也排出，不随 early return 丢）。
-        let mut out = SideChannelOutcome {
-            logs: self.teaching.take_pending_logs(),
-            navigation: std::mem::take(&mut self.navigation_events),
-            ..Default::default()
-        };
-        out.logs.extend(std::mem::take(&mut self.diag_logs));
-        let Some(i) = self.active else {
-            return out;
-        };
-        // 信号一次性读出来（take_* 会消费），再应用，避免借用冲突。
-        // 日志与满级增量先读：接力/停机分支会提前 return，晚读就丢了。
-        out.logs.extend(self.scenarios[i].take_pending_logs());
-        let maxed_delta = self.scenarios[i].take_maxed_delta();
-        self.maxed_count = self.maxed_count.saturating_add(maxed_delta);
-        let stop = self.scenarios[i].should_stop();
-        let handoff = self.scenarios[i].take_handoff();
-        let restart = self.scenarios[i].take_restart_request();
-        if let Some(target) = handoff {
-            if self.set_active(&target) {
-                out.handoff_switched = Some(target);
-                // 接力成功：停机信号属于旧场景，本轮丢弃；重启请求照常消费。
-                if restart {
-                    out.restart_requested = true;
-                }
-                return out;
-            }
-            out.handoff_unknown = Some(target);
-        }
-        if stop {
-            self.stopped = true;
-            self.task_completed |= self.scenarios[i].goal_completed()
-                || self.scenarios[i].stop_reason().as_deref()
-                == Some(crate::scenarios::weekly::WEEKLY_COMPLETED_STOP_REASON);
-            out.stop_requested = true;
-            self.stop_note = Some(
-                self.scenarios[i]
-                    .stop_reason()
-                    .unwrap_or_else(|| if self.task_completed {
-                        "已确认达成场景目标，自动停止挂机".to_string()
-                    } else {
-                        "场景请求停止，未提供具体原因；任务完成状态未确认".to_string()
-                    }),
-            );
-            if restart {
-                out.restart_requested = true;
-            }
-            return out;
-        }
-        if restart {
-            self.restart_request_pending = true;
-            out.restart_requested = true;
-        }
-        out
-    }
-
-
-
-
-
-    /// 接入 PerfTrace 日志宿（任务 7）：宿主把引擎每 60s 的分段耗时经
-    /// `push_log` 写进内存环 + 文件日志；未接线时仍走 `eprintln!`。
-    pub fn set_perf_trace_sink(&mut self, sink: PerfTraceSink) {
-        self.perf_trace_sink = Some(sink);
-    }
-
-    /// PerfTrace 节流门：首条放行，之后每 60s 放行一条（总耗时与分段共用）。
-    fn perf_trace_due(&self) -> bool {
-        self.perf_last_log_at
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
-    }
-
-    /// 发一条 PerfTrace 行：有宿走宿主日志通道（任务 7），无宿走 `eprintln!`。
-    fn emit_perf_trace(&mut self, line: &str) {
-        if let Some(sink) = self.perf_trace_sink.as_mut() {
-            sink(line);
-        } else {
-            eprintln!("{line}");
-        }
-    }
-
-    /// 运行日志独立于识别/派发，不重复做推理或分类。
-    fn log_runtime_observation(&mut self, previous: PageKind, obs: &Observation, now: Instant) {
-        if self.steady_observation_skipped || self.perf_trace_sink.is_none() {
-            return;
-        }
-        if obs.mostly_black || looks_like_own_gui(obs) {
-            self.runtime_stale_since = None;
-            self.runtime_stale_reported = false;
-            return;
-        }
-        if obs.evidence_stale {
-            let since = *self.runtime_stale_since.get_or_insert(now);
-            if !self.runtime_stale_reported && now.saturating_duration_since(since) >= Duration::from_millis(1200) {
-                self.runtime_stale_reported = true;
-                self.emit_perf_trace("[感知] 持续等待同帧 OCR/YOLO，暂不发送按键");
-            }
-            return;
-        }
-        if let Some(since) = self.runtime_stale_since.take() {
-            if std::mem::take(&mut self.runtime_stale_reported) {
-                let ms = now.saturating_duration_since(since).as_millis();
-                self.emit_perf_trace(&format!("[感知] 同帧识别已恢复（等待 {ms}ms）"));
-            }
-        }
-        if previous != self.last_page {
-            let page = self.last_page.describe();
-            self.emit_perf_trace(&format!(
-                "界面：{page}（OCR {} 词 / YOLO {} 框）", obs.words.len(), obs.detects.len()
-            ));
-        }
-        // 和 C 版用同一节流口径：无检测框 5 秒，有框 30 秒。
-        let every = Duration::from_secs(if obs.detects.is_empty() { 5 } else { 30 });
-        if self.runtime_ocr_log_at.is_none_or(|at| now.saturating_duration_since(at) >= every) {
-            self.runtime_ocr_log_at = Some(now);
-            let body = self.runtime_raw_ocr.join(" | ");
-            self.emit_perf_trace(&format!("[OCR原文] {body}"));
-        }
-    }
-
-    fn inference_cost(cost: Option<Duration>, enabled: bool) -> String {
-        match cost {
-            Some(time) => format!("{}ms", time.as_millis()),
-            None if enabled => "缓存".to_owned(),
-            None => "停用".to_owned(),
-        }
-    }
-
-    /// PerfTrace 总耗时行（纯格式，可单测）。
-    fn perf_trace_total_line(total_ms: u128, consecutive_errors: u32) -> String {
-        format!("[PerfTrace] run_step 总耗时 {total_ms}ms（连续异常 {consecutive_errors} 次）")
-    }
-
-    /// 开赛日志行（纯格式，可单测）：C# `MatchPlay` 的 `[{module}] 比赛开始` 同款。
-    fn match_started_line(match_id: &str, started_count: i32, scenario: &str) -> String {
-        format!(
-            "[MatchSession] 比赛开始：{match_id}（本进程第 {started_count} 场，场景 {scenario}）"
-        )
-    }
-
-    /// 超时收尾日志行（纯格式，可单测）：原因 + 本场见过比赛画面的跨度，
-    /// 不计场次（C# `EndedTrusted=false` 同款）。
-    fn match_timeout_line(cause: MatchTimeoutCause, match_id: &str, seen_span_secs: u64) -> String {
-        match cause {
-            MatchTimeoutCause::DetectionLost => format!(
-                "[MatchSession] 超时收尾（5分钟无比赛特征）：{match_id} 原因=检测丢失，曾持续见比赛画面约 {seen_span_secs}s 后丢失；不计场次"
-            ),
-            MatchTimeoutCause::Stuck => format!(
-                "[MatchSession] 超时收尾（5分钟无比赛特征）：{match_id} 原因=疑似未开赛/卡住，见比赛画面仅约 {seen_span_secs}s；不计场次"
-            ),
-        }
-    }
-
-    /// PerfTrace 分段行（纯格式，可单测）：末尾带本次动作——执行段 1516ms
-    /// 之谜（任务 5）就是 `Wait(1500)` 的合法等待，下次只看日志就能定性，
-    /// 不用再翻代码算。
-    fn perf_trace_segments_line(
-        cap_ms: u128,
-        obs_ms: u128,
-        tick_ms: u128,
-        exec_ms: u128,
-        action: &BotAction,
-    ) -> String {
-        format!(
-            "[PerfTrace] 捕获 {cap_ms}ms / 感知 {obs_ms}ms / 决策 {tick_ms}ms / 执行 {exec_ms}ms / 动作 {action:?}"
-        )
-    }
-
     /// 跑一轮完整节拍：作息门控 → 取帧（200ms 超时）→ 感知 → 决策 → 执行。
     /// 无新帧时返回 [`BotAction::Nothing`]（只刷心跳，不按键）。
     /// G13：非活跃时段只发中性状态 + 慢轮询 2500ms，不捕获、不决策。
@@ -1653,10 +1495,6 @@ impl BotEngine {
     ///
     /// # Errors
     /// - 捕获 I/O 错误或推理失败时返回 `EngineError`，调用方按退避处理。
-    pub fn set_session_performance(&mut self, perf: Arc<crate::session_perf::SessionPerformance>) {
-        self.session_performance = Some(perf);
-    }
-
     pub fn run_step(
         &mut self,
         capturer: &mut dyn Capturer,
@@ -1911,26 +1749,7 @@ impl BotEngine {
             let words = result?;
             Some(Self::enrich_fragment_ocr(base, frame, words))
         };
-        let focus_outcome = if self.page_transition.difficulty_review.is_some() {
-            input_review::DifficultyReview::check(&mut self.page_transition.difficulty_review,
-                frame_page.get(&self.match_brain), &obs, fresh_ocr, Instant::now())
-        } else if self.page_transition.focus_review.is_some() {
-            input_review::FocusReview::check(&mut self.page_transition.focus_review,
-                frame_page.get(&self.match_brain), &obs, Instant::now())
-        } else { input_review::Outcome::Proceed };
-        let action = match focus_outcome {
-            _ if self.field_review.pending() && !self.paused => BotAction::Wait(120),
-            input_review::Outcome::Wait => BotAction::Wait(self.page_transition.difficulty_review
-                .as_ref().map_or(120, |review| review.poll_ms(Instant::now()))),
-            input_review::Outcome::Proceed => self.tick_frame(&frame_page, fresh_ocr, &mut reread),
-            other => {
-                self.diag_logs.push(match other {
-                    input_review::Outcome::Unchanged => "[输入复核] 比赛页连续两帧焦点未移动，按当前画面重新判断",
-                    _ => "[输入复核] 比赛页焦点与预期不符，按当前画面重新判断",
-                }.into());
-                self.tick_frame(&frame_page, fresh_ocr, &mut reread)
-            }
-        };
+        let action = self.reviewed_decision(&frame_page, fresh_ocr, &mut reread);
         if let Some(cost) = fragment_cost { self.add_roi_ocr_cost(cost); }
         if let Some(perf) = &self.session_performance {
             perf.evaluated(self.last_ocr_cost, self.last_yolo_cost);

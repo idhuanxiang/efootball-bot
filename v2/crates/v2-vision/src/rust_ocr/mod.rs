@@ -99,6 +99,7 @@ pub(crate) struct RustOcr {
     reviewer: Option<Option<Box<Recognition>>>,
     detector: Session,
     recognizer: Recognition,
+    batch_outputs: Vec<Vec<Word>>,
     parallel_recognition: Vec<(Recognition, Vec<f32>)>,
     limit: usize,
     profile: LineProfile,
@@ -217,6 +218,7 @@ impl RustOcr {
             reviewer: None,
             detector,
             recognizer,
+            batch_outputs: Vec::new(),
             parallel_recognition,
             limit: limit.max(320) as usize,
             profile: LineProfile::for_tier(tiny),
@@ -349,32 +351,39 @@ impl RustOcr {
         }
         let mut infer = |active: &[Line], allow_batch_hits: bool| -> Result<(Vec<Word>, usize), Box<dyn Error>> {
             let mut cached_count = 0;
-            let mut pending = Vec::new();
-            let mut output = Vec::new();
-            for batch in active.chunk_by(|a,b| a.padded_width == b.padded_width)
-                .flat_map(|bucket| bucket.chunks(self.profile.batch_size))
-            {
-                let cached = allow_batch_hits.then(|| self.cache.batch(frame, batch)).flatten();
-                if let Some(words) = cached {
+            let batches = active.chunk_by(|a,b| a.padded_width == b.padded_width)
+                .flat_map(|bucket| bucket.chunks(self.profile.batch_size));
+            // Count batches without allocating a second job list. Reuse only
+            // vector capacity, never text or partial results from a failed run.
+            let count = batches.clone().count();
+            let output = &mut self.batch_outputs;
+            if output.len() < count {
+                output.resize_with(count, Vec::new);
+            }
+            let mut pending = Vec::with_capacity(count);
+            for (batch, slot) in batches.zip(output.iter_mut()) {
+                slot.clear();
+                if let Some(hit) = allow_batch_hits.then(|| self.cache.batch(frame, batch)).flatten() {
                     cached_count += batch.len();
-                    output.push(words);
+                    slot.extend(hit);
                 } else {
-                    pending.push((output.len(), batch));
-                    output.push(Vec::new());
+                    slot.reserve(batch.len());
+                    pending.push((batch, slot));
                 }
             }
             if let Some(pool) = self.pool.as_ref().filter(|_| pending.len() > 1) {
                 recognize_parallel(pool, frame, image, &mut self.recognizer, &mut self.tensor,
-                    &mut self.parallel_recognition, pending, &mut output)?;
+                    &mut self.parallel_recognition, pending)?;
             } else {
-                for (i, batch) in pending {
-                    self.recognizer.run(frame, image, batch, &mut self.tensor, &mut output[i])?;
+                for (batch, slot) in pending {
+                    self.recognizer.run(frame, image, batch, &mut self.tensor, slot)?;
                 }
             }
             let mut words = Vec::with_capacity(active.len());
-            for mut batch in output {
-                words.append(&mut batch);
+            for batch in &mut output[..count] {
+                words.append(batch);
             }
+            output.truncate(128);
             if words.len() != active.len() { return Err("Missing OCR line".into()); }
             Ok((words, cached_count))
         };

@@ -47,6 +47,16 @@ export interface BotStatus {
   stop_pending?: boolean;
   session_phase?: string;
   session_generation?: number;
+  task_status?: {
+    completed: number;
+    key_completed: number;
+    target: number;
+    key_target: number;
+    initial_completed: number;
+    started_ms: number | null;
+    capture_attempts: number;
+    recovery: ["menu_review" | "step_retry", number] | null;
+  } | null;
   hotkey_active?: string | null;
   resume_hotkey_active?: string | null;
   config_pending?: boolean;

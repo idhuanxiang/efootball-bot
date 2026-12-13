@@ -1485,6 +1485,20 @@ fn new_frame_refreshes_yolo_without_waiting_for_ocr() {
     assert!(first.detects.iter().any(|d| d.c == 2 && d.s >= 0.45));
     assert_eq!(engine.last_ocr_at, Some(ocr_at));
 
+    let mut config = engine.config().clone();
+    engine.apply_hot_config(&config);
+    assert_eq!(engine.last_detect_frame, Some(original_key));
+    config.yolo.score_threshold = 1.0;
+    engine.apply_hot_config(&config);
+    assert!(engine.last_detect_frame.is_none() && engine.last_detects.is_empty());
+    assert!(engine.observe_with_request(&frame, &mut vision, false).unwrap().fresh_yolo);
+    config.yolo.nms_iou = 0.2;
+    engine.apply_hot_config(&config);
+    assert!(engine.last_detect_frame.is_none());
+    config.yolo.score_threshold = 0.25;
+    engine.apply_hot_config(&config);
+    assert!(engine.observe_with_request(&frame, &mut vision, false).unwrap().fresh_yolo);
+
     // 相同像素不重跑；消掉缓存后，结果保留为空直到确实换帧。
     engine.last_detects.clear();
     assert!(engine.observe(&frame, &mut vision).unwrap().detects.is_empty());
@@ -1708,7 +1722,15 @@ fn running_match_wakes_real_replay_before_interval_and_rechecks_current_frame() 
     throttled_engine.last_ocr_at = Some(Instant::now());
     throttled_engine.last_ocr_attempt_at = Some(Instant::now());
     throttled_engine.last_ocr_frame = Some(123);
+    let old = match_wake_fixture("match_start_page.png");
+    throttled_engine.last_detects = vision.detect(&old.as_bgra(), 0.25, 0.45).unwrap();
+    assert!(!throttled_engine.last_detects.is_empty());
+    throttled_engine.last_detect_frame = Some(BotEngine::evidence_frame_key(&old));
     let changed_obs = throttled_engine.observe(&live, &mut vision).expect("throttled pitch frame");
+    assert!(changed_obs.detects.is_empty(), "never return the old menu's confirm button");
+    let black = throttled_engine.observe_with_quality(&old, &mut vision, false, Some(true)).unwrap();
+    assert!(!black.fresh_yolo && black.observation.detects.is_empty());
+    assert!(black.observation.mostly_black && black.observation.evidence_stale);
     assert!(changed_obs.evidence_stale);
     assert!(throttled_engine.last_ocr_cost.is_none());
     assert!(throttled_engine.last_yolo_cost.is_none(), "ordinary pitch YOLO must skip when OCR is throttled");
@@ -1885,6 +1907,32 @@ fn steady_in_match_streak_activates_and_resets_on_non_pitch() {
     popup_obs.probes.mostly_light_page = true;
     let _ = engine.tick(&popup_obs);
     assert_eq!(engine.steady_in_match_streak, 0);
+}
+
+#[test]
+fn suspicious_context_is_opt_in_fresh_and_throttled() {
+    let mut engine = test_engine();
+    engine.cfg.dry_run = false;
+    engine.paused = false;
+    let mut obs = Observation::default();
+    engine.cfg.learning.collect_suspicious = false;
+    engine.note_hard_case(&obs, PageKind::MatchHub, true);
+    assert!(engine.take_hard_case().is_none());
+    engine.cfg.learning.collect_suspicious = true;
+    obs.evidence_stale = true;
+    engine.note_hard_case(&obs, PageKind::MatchHub, true);
+    assert!(engine.take_hard_case().is_none());
+    obs.evidence_stale = false;
+    engine.note_hard_case(&obs, PageKind::Unknown, false);
+    assert!(engine.take_hard_case().is_none());
+    engine.unknown_since = Some(Instant::now() - Duration::from_secs(6));
+    engine.note_hard_case(&obs, PageKind::Unknown, false);
+    assert!(engine.take_hard_case().unwrap().contains("unknown-page"));
+    engine.note_hard_case(&obs, PageKind::MatchHub, true);
+    assert!(engine.take_hard_case().is_none());
+    engine.hard_case_at = None;
+    engine.note_hard_case(&obs, PageKind::MatchHub, true);
+    assert!(engine.take_hard_case().unwrap().contains("navigation-loop"));
 }
 
 #[test]

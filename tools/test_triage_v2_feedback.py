@@ -19,6 +19,19 @@ class TriageTests(unittest.TestCase):
                     archive.writestr(name, content)
             return inspect(path)
 
+    def test_detector_stats_keep_top_level_bottleneck_and_drop_invalid_lines(self):
+        result = self.review(("performance.txt",
+            "YOLO 最近 8 次 P50/P95/P99：10.00/13.00/15.00 ms\n"
+            "检测调度：同帧复用 7 次，草地跳过 20 次（含稳态），黑屏跳过 1 次\n"
+            "检测推理 最近 6 次 P50/P95/P99：11.00/14.00/18.00 ms\n"
+            "检测预处理 最近 257 次 P50/P95/P99：1.00/2.00/3.00 ms\n"
+            "检测后处理 最近 6 次 P50/P95/P99：2.00/1.00/3.00 ms\nSECRET"))
+        perf = result["performance"]
+        self.assertEqual(perf["largest_sampled_p95"], "YOLO")
+        self.assertEqual(perf["detector"]["counts"], dict(reused=7, pitch=20, black=1))
+        self.assertEqual(list(perf["detector"]["stage_ms"]), ["检测推理"])
+        self.assertNotIn("SECRET", str(result))
+
     def test_log_only_is_never_a_replay(self):
         result = self.review(
             ("env.txt", "efootball-bot v2 2.1.5\n"),

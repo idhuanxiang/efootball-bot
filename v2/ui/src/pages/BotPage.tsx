@@ -1,6 +1,7 @@
 import { botRailStats } from "../botRailStats";
 import type { RailStat } from "../botRailStats";
-import { computeMatchEta } from "../eta";
+import { recoveryText } from "../eta";
+import { TaskProgress } from "../components/TaskProgress";
 import { resolveRecentIssue } from "../recentIssue";
 import { createUnreadLogTracker } from "../unreadLogs";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -1150,21 +1151,8 @@ export default function BotPage({
 
   // Both rail views use the same active-session slots.
   const statCells = botRailStats(status);
-  const targetMatches = (() => {
-    const sc = status?.active_scenario;
-    if (!config || !sc) return null;
-    if (sc === "intl") return config.MyLeague?.StopAfterMatches ?? null;
-    if (sc === "intlweekly") return config.Weekly?.StopAfterMatches ?? null;
-    if (sc === "intlladder") return config.AiLadder?.StopAfterMatches ?? null;
-    return null;
-  })();
-  const matchEta = status?.running
-    ? computeMatchEta({
-        matchesDone: status.matches_done,
-        targetMatches,
-        startedAtMs: status.started_at_ms,
-      })
-    : null;
+  const recovery = running && !paused && !pausePending && !status?.stop_pending && !transition &&
+    status?.session_phase === "running" && !statusError ? recoveryText(status.task_status) : null;
   const statsBlock = (() => {
     if (!status) return <Muted>{error ?? statusError ?? "读取中…"}</Muted>;
     if (statCells.length === 0 && !status.stop_reason && !status.last_error && status.matches_done === 0) {
@@ -1174,16 +1162,12 @@ export default function BotPage({
       <div>
         {/* 2×2 统计格：对齐 C# RightStatsBox（紧凑单行，独立 memo 隔离高频刷新） */}
         <BotStatsGrid cells={statCells} />
-        {matchEta && (
-          <p className="mt-2 text-xs" style={{ color: "var(--text-secondary)" }}>
-            {matchEta.summary}
-          </p>
-        )}
+        {!statusError && <TaskProgress status={status} />}
         {railTab === "stats" ? (
           <>
             <p className="mt-2.5 text-xs" style={{ color: "var(--text-secondary)" }}>
               状态：
-              {pausePending ? describeRunStep(status) : status.paused ? "已暂停" : status.running ? "运行中" : "已停止"}
+              {pausePending ? describeRunStep(status) : status.paused ? "已暂停" : recovery ? "恢复中" : status.running ? "运行中" : "已停止"}
               {status.active_scenario ? ` · 当前场景 ${status.active_scenario}` : ""}
             </p>
             {status.last_action && (
@@ -1276,8 +1260,8 @@ export default function BotPage({
                   {meta.desc}
                 </p>
                 <RunStepIndicator
-                  active={running && !paused && !pausePending && !status?.stop_pending}
-                  label={describeRunStep(status, modules.find((m) => m.id === status?.active_scenario)?.display_name, transition)}
+                  active={running && !paused && !pausePending && !status?.stop_pending && !recovery && !statusError}
+                  label={recovery ?? describeRunStep(status, modules.find((m) => m.id === status?.active_scenario)?.display_name, transition)}
                 />
                 <div className="mt-3 flex flex-wrap items-center gap-2">
                   {!running ? (
@@ -1541,6 +1525,7 @@ export default function BotPage({
               {(railTab === "overview" || railTab === "preview") && previewBlock}
               {railTab === "overview" && (
                 <>
+                  {status && !statusError && <TaskProgress status={status} />}
                   <BotStatsGrid cells={statCells} />
                   <section className="bot-issue">
                     {(() => {
@@ -1585,7 +1570,7 @@ export default function BotPage({
                             data-issue={recentIssue.level}
                             title={recentIssue.hasIssue ? recentIssue.text : undefined}
                           >
-                            {expanded ? recentIssue.text : recentIssue.previewText}
+                            {!recentIssue.hasIssue && recovery ? "恢复中，等待新画面验证" : expanded ? recentIssue.text : recentIssue.previewText}
                           </p>
                           {recentIssue.logsDisabledNote && (
                             <p className="mt-1 text-xs" style={{ color: "var(--text-muted)" }}>

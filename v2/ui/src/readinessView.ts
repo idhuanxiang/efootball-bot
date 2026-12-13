@@ -32,7 +32,7 @@ export function buildReadinessView(
   readyError: string | null,
   readyBusy: boolean,
 ): ReadinessView {
-  if (!ready) {
+  if (!ready || readyError) {
     if (readyError) {
       return {
         kind: "error",
@@ -40,7 +40,7 @@ export function buildReadinessView(
         envColor: "var(--warn)",
         envSub: "环境状态 · 获取失败",
         headline: `获取环境状态失败：${readyError}`,
-        suggestion: "请点击「重新检测」重试（未确认驱动或组件缺失）。",
+        suggestion: "请点击「重新检测」重试。",
         allOk: false,
       };
     }

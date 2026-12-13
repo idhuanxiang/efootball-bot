@@ -28,6 +28,9 @@ def capture_batch(name: str) -> str | None:
 def split_manifest(
     dataset: Path, *, legacy: bool = True, pending: tuple[tuple[Path, Path, str], ...] = ()
 ) -> dict:
+    negatives = dataset.parent / "negatives" / "images"
+    reserved = {hashlib.sha256(p.read_bytes()).hexdigest() for p in negatives.glob("*")
+                if p.is_file() and p.suffix.lower() in IMAGE_EXTS}
     train_hashes, train_batches = {}, {}
     manifest = {"format": 1, "train": [], "val": [], "excluded": []}
     manifest["class_boxes"] = {}
@@ -73,9 +76,50 @@ def split_manifest(
             boxes.update(line.split()[0] for line in label_bytes.decode("utf-8-sig").splitlines() if line.strip())
         manifest["class_boxes"][split] = dict(sorted(boxes.items()))
 
+    # Source paths stay read-only. Reassign whole batches in both the local and ZIP views.
+    moved_batches = {r["capture_batch"] for r in manifest["val"]
+                     if r["image_sha256"] in reserved and "capture_batch" in r}
+    retained = []
+    for row in manifest["val"]:
+        if row["image_sha256"] not in reserved and row.get("capture_batch") not in moved_batches:
+            retained.append(row)
+            continue
+        if not legacy:
+            raise ValueError(f"Negative in validation: {row['image']}")
+        if row["image_sha256"] in train_hashes:
+            raise ValueError(f"Duplicate negative: {row['image']}")
+        train_hashes[row["image_sha256"]] = row["image"]
+        for key in ("image", "label"):
+            row["source_" + key] = row[key]
+            row[key] = row[key].replace("/val/", "/train/")
+        if any(r["label"] == row["label"] for r in manifest["train"]):
+            raise ValueError(f"Negative label collision: {row['label']}")
+        manifest["train"].append(row)
+        for line in (dataset / row["source_label"]).read_text(encoding="utf-8-sig").splitlines():
+            if line.strip():
+                cls = line.split()[0]
+                counts = manifest["class_boxes"]
+                counts["train"][cls] = counts["train"].get(cls, 0) + 1
+                counts["val"][cls] -= 1
+    manifest["val"] = retained
     if not manifest["train"] or not manifest["val"]:
         raise ValueError("Guarded train and validation must both be nonempty")
+    for subset in ("train", "val"):
+        expected = {Path(row.get("source_label", row["label"])).name
+                    for key in ("train", "val", "excluded") for row in manifest[key]
+                    if row.get("source_label", row["label"]).startswith(f"labels/{subset}/")}
+        extra = {p.name for p in (dataset / "labels" / subset).glob("*.txt")} - expected
+        if extra:
+            raise ValueError(f"Orphan labels in {subset}: {sorted(extra)[:5]}")
+    manifest["fingerprint"] = hashlib.sha256(manifest_json(manifest).encode()).hexdigest()
     return manifest
+
+
+def require_coverage(manifest, classes):
+    gaps = [f"{subset}/{name}" for subset, counts in manifest["class_boxes"].items()
+            for i, name in enumerate(classes) if not counts.get(str(i))]
+    if gaps:
+        raise ValueError("缺少正样本，禁止训练或上架：" + ", ".join(gaps))
 
 
 def manifest_json(manifest: dict) -> str:

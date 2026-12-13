@@ -5,7 +5,7 @@ import ts from "typescript";
 
 const source = await readFile(new URL("../src/steamQueuePlan.ts", import.meta.url), "utf8");
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext } });
-const { CORE_TASKS, coreKey, moveCard, taskSummary, effectiveAccountOrder, moveQueuedAccount } = await import(
+const { CORE_TASKS, coreKey, moveCard, taskSummary, effectiveAccountOrder, moveQueuedAccount, queueProgress } = await import(
   `data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`
 );
 
@@ -36,4 +36,11 @@ test("current-first mode does not enroll unchecked accounts or overwrite manual 
   assert.deepEqual(moveQueuedAccount(raw, "C", "A", "A"), raw);
   assert.deepEqual(moveQueuedAccount(raw, "C", "B", "A"), ["C", "A", "B"]);
   assert.deepEqual(effectiveAccountOrder(raw), raw);
+});
+
+test("queue progress retains skipped accounts in the original total", () => {
+  assert.equal(queueProgress(0, 0, 0, 0), "");
+  assert.equal(queueProgress(2, 2, 0, 0), "已完成 2/2 个账号");
+  assert.equal(queueProgress(1, 1, 1, 1), "已完成 1/2 个账号 · 已跳过 1 · 其中 1 个登录未确认");
+  assert.equal(queueProgress(0, 0, 2, 0), "已完成 0/2 个账号 · 已跳过 2");
 });

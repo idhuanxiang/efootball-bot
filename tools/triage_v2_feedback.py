@@ -19,17 +19,24 @@ def _number(value):
 def performance(raw):
     # Never echo diagnostics or accept arbitrary names as output fields.
     values = {}
+    detector = {}
     for line in raw.decode("utf-8", errors="replace").splitlines():
+        counts = re.fullmatch(
+            r"检测调度：同帧复用 ([0-9]{1,18}) 次，草地跳过 ([0-9]{1,18}) 次（含稳态），黑屏跳过 ([0-9]{1,18}) 次", line)
+        if counts:
+            detector["counts"] = dict(zip(("reused", "pitch", "black"), map(int, counts.groups())))
+            continue
         match = re.fullmatch(
-            r"(取帧等待|OCR|YOLO) 最近 ([0-9]{1,3}) 次 P50/P95/P99："
+            r"(取帧等待|OCR|YOLO|检测预处理|检测推理|检测后处理) 最近 ([0-9]{1,3}) 次 P50/P95/P99："
             r"([0-9]{1,9}\.[0-9]{2})/([0-9]{1,9}\.[0-9]{2})/([0-9]{1,9}\.[0-9]{2}) ms", line)
         if match:
             name, count, *times = match.groups()
             p50, p95, p99 = map(float, times)
             if 0 < int(count) <= 256 and p50 <= p95 <= p99:
-                values[name] = dict(samples=int(count), p50=p50, p95=p95, p99=p99)
+                target = detector.setdefault("stage_ms", {}) if name.startswith("检测") else values
+                target[name] = dict(samples=int(count), p50=p50, p95=p95, p99=p99)
     # Windows are independent, so the largest P95 is a lead, not a causal claim.
-    return {"stage_ms": values, "largest_sampled_p95": max(
+    return {**({"detector": detector} if detector else {}), "stage_ms": values, "largest_sampled_p95": max(
         values, key=lambda stage: values[stage]["p95"], default=None)}
 
 

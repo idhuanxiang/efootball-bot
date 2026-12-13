@@ -30,6 +30,18 @@ impl BotEngine {
             .is_some_and(|i| self.scenarios[i].prepare_hub_return())
     }
 
+    /// Read-only view. Never consume a pending request from the status path.
+    pub fn recovery_status(&self) -> Option<(&'static str, u32)> {
+        if self.stopped || self.paused { return None; }
+        if self.step_faults.count > 0 {
+            return Some(("step_retry", self.step_faults.count));
+        }
+        if self.progress.needs_confirmation() || self.progress.hold_input() {
+            return Some(("menu_review", self.progress.actions));
+        }
+        None
+    }
+
     pub fn task_counts(&self) -> (u32, u32) {
         (
             self.matches_done.saturating_sub(self.matches_baseline),
@@ -67,6 +79,7 @@ impl BotEngine {
     /// Preserve scenario, counters and the stall deadline across backend changes.
     /// Never transfer old pixels or a pending confirmation to a new capture.
     pub fn capture_rebound(&mut self) {
+        self.progress.invalidate_read();
         self.page_transition.focus_review = None;
         self.page_transition.difficulty_review = None;
         self.pitch_pressure = 0;
@@ -149,6 +162,7 @@ mod tests {
             for _ in 0..3 {
                 e.step_failure(&EngineError::Inference("simulated".into()));
             }
+            assert_eq!(e.recovery_status(), Some(("step_retry", 3)));
             assert!(e.take_vision_reload_request(), "{id}");
             assert!(!e.take_vision_reload_request(), "{id}");
             e.capture_rebound();
@@ -162,6 +176,7 @@ mod tests {
             assert_eq!(e.step_faults.count, 3, "{id}");
             e.observed_live_frame(true, false);
             assert_eq!(e.step_faults.count, 0, "{id}");
+            assert_eq!(e.recovery_status(), None);
         }
     }
 

@@ -283,7 +283,9 @@ impl BotEngine {
         } else {
             self.steady_in_match_streak = 0;
         }
+        let prior_loop = self.last_loop_diag_at;
         self.record_page_history(page);
+        self.note_hard_case(obs, page, prior_loop != self.last_loop_diag_at);
         self.match_brain.observe_page(page, obs);
         self.observe_match_session(page, obs);
 
@@ -484,6 +486,7 @@ impl BotEngine {
 
         // Give reconnect and foreground notices priority over loop recovery.
         if let Some(action) = self.review_loop(page, obs, fresh_ocr, now) {
+            self.note_hard_case(obs, page, true);
             return action;
         }
 
@@ -561,6 +564,46 @@ impl BotEngine {
         }
     }
 
+    pub(super) fn note_hard_case(&mut self, obs: &Observation, page: PageKind, looping: bool) {
+        if !self.cfg.learning.collect_suspicious || self.paused || self.cfg.dry_run
+            || self.collection_guard || obs.mostly_black || page == PageKind::Black
+        {
+            self.unknown_since = None;
+            self.hard_case = None;
+            return;
+        }
+        let now = Instant::now();
+        let unknown = if page == PageKind::Unknown {
+            now.duration_since(*self.unknown_since.get_or_insert(now)) >= Duration::from_secs(5)
+        } else {
+            self.unknown_since = None;
+            false
+        };
+        if obs.evidence_stale || self.hard_case_at.is_some_and(|at| {
+            now.duration_since(at) < Duration::from_secs(self.cfg.learning.throttle_seconds.max(1) as u64)
+        }) {
+            return;
+        }
+        let reason = if looping {
+            "navigation-loop"
+        } else if unknown {
+            "unknown-page"
+        } else if matches!(page, PageKind::MatchHub | PageKind::ItemList | PageKind::LeaguePage)
+            && !obs.words.is_empty()
+            && obs.detects.iter().any(|d| d.c == 4 && d.s >= self.cfg.yolo.classify_score as f32)
+        {
+            "main-menu-disagreement"
+        } else {
+            return;
+        };
+        let boxes: Vec<_> = obs.detects.iter().take(12).map(|d| {
+            format!("{}@{:.3}[{:.3},{:.3},{:.3},{:.3}]", d.c, d.s, d.x, d.y, d.w, d.h)
+        }).collect();
+        let history: Vec<_> = self.page_history.iter().rev().take(6).map(|(p, _)| *p).collect();
+        self.hard_case = Some(format!("{reason} page={page:?} recent_first={history:?} xywh={boxes:?}"));
+        self.hard_case_at = Some(now);
+    }
+
     /// 记录非 InMatch/Unknown 界面跳转历史，并在 60s 内出现连续 3 次 A↔B 往返时输出根因告警（30s 节流）。
     pub(super) fn record_page_history(&mut self, page: PageKind) {
         if matches!(page, PageKind::InMatch | PageKind::Unknown | PageKind::Black) {
@@ -599,6 +642,38 @@ impl BotEngine {
             self.diag_logs.push(format!(
                 "[进度告警] 跨页循环：界面识别结果在 {p0:?} ↔ {p1:?} 之间多次交替；无法仅凭记录区分实际切页与识别波动（模块={scenario}）。原因未确认。"
             ));
+        }
+    }
+}
+
+impl BotEngine {
+    /// Resolve pending input reviews against this frame before dispatching a decision.
+    pub(super) fn reviewed_decision(
+        &mut self,
+        frame_page: &FramePage<'_>,
+        fresh_ocr: bool,
+        reread: &mut crate::scenario::FragmentReread<'_>,
+    ) -> BotAction {
+        let obs = frame_page.obs;
+        let focus_outcome = if self.page_transition.difficulty_review.is_some() {
+            input_review::DifficultyReview::check(&mut self.page_transition.difficulty_review,
+                frame_page.get(&self.match_brain), obs, fresh_ocr, Instant::now())
+        } else if self.page_transition.focus_review.is_some() {
+            input_review::FocusReview::check(&mut self.page_transition.focus_review,
+                frame_page.get(&self.match_brain), obs, Instant::now())
+        } else { input_review::Outcome::Proceed };
+        match focus_outcome {
+            _ if self.field_review.pending() && !self.paused => BotAction::Wait(120),
+            input_review::Outcome::Wait => BotAction::Wait(self.page_transition.difficulty_review
+                .as_ref().map_or(120, |review| review.poll_ms(Instant::now()))),
+            input_review::Outcome::Proceed => self.tick_frame(frame_page, fresh_ocr, reread),
+            other => {
+                self.diag_logs.push(match other {
+                    input_review::Outcome::Unchanged => "[输入复核] 比赛页连续两帧焦点未移动，按当前画面重新判断",
+                    _ => "[输入复核] 比赛页焦点与预期不符，按当前画面重新判断",
+                }.into());
+                self.tick_frame(frame_page, fresh_ocr, reread)
+            }
         }
     }
 }

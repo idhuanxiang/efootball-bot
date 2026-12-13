@@ -127,6 +127,8 @@ pub fn rgb_to_chw_f32_norm(rgb: &[u8], w: u32, h: u32, mean: [f32; 3], std: [f32
 pub(crate) struct YoloPreprocess {
     x: Vec<(u32, u32, f32)>,
     x_shape: (u32, u32),
+    #[cfg(target_arch = "x86_64")]
+    blocks: Vec<SampleBlock>,
 }
 
 impl YoloPreprocess {
@@ -149,6 +151,20 @@ impl YoloPreprocess {
             let sx = src.w as f32 / nw as f32;
             self.x.clear();
             self.x.extend((0..nw).map(|x| axis_sample(x, sx, src.w)));
+            #[cfg(target_arch = "x86_64")]
+            {
+                self.blocks.clear();
+                // Only signed 32-bit gather indices and complete 8-pixel blocks.
+                if src.w <= i32::MAX as u32 && std::is_x86_feature_detected!("avx2")
+                    && self.x.iter().all(|&(a, b, _)| a < src.w && b < src.w)
+                {
+                    self.blocks.extend(self.x.chunks_exact(8).map(|xs| SampleBlock {
+                        left: std::array::from_fn(|i| xs[i].0 as i32),
+                        right: std::array::from_fn(|i| xs[i].1 as i32),
+                        weights: std::array::from_fn(|i| xs[i].2),
+                    }));
+                }
+            }
             self.x_shape = (src.w, nw);
         }
         let sy = src.h as f32 / nh as f32;
@@ -173,7 +189,21 @@ impl YoloPreprocess {
                 row[..left].fill(pad);
                 row[right..].fill(pad);
             }
-            for (i, &(x0, x1, wx)) in self.x.iter().enumerate() {
+            #[cfg(target_arch = "x86_64")]
+            let done = if self.blocks.is_empty() { 0 } else {
+                // SAFETY: block construction checks CPU support and each x index.
+                // Limit both source rows to the verified width, including the last row.
+                let bytes = src.w as usize * 4;
+                unsafe {
+                    sample_blocks(&self.blocks, &src.data[line0..line0 + bytes],
+                        &src.data[line1..line1 + bytes], wy,
+                        &mut rr[left..right], &mut gg[left..right], &mut bb[left..right]);
+                }
+                self.blocks.len() * 8
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let done = 0;
+            for (i, &(x0, x1, wx)) in self.x.iter().enumerate().skip(done) {
                 let x0 = x0 as usize * 4;
                 let x1 = x1 as usize * 4;
                 let p00 = &src.data[line0 + x0..line0 + x0 + 3];
@@ -195,6 +225,60 @@ impl YoloPreprocess {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+struct SampleBlock {
+    left: [i32; 8],
+    right: [i32; 8],
+    weights: [f32; 8],
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sample_blocks(
+    blocks: &[SampleBlock], top: &[u8], bottom: &[u8], wy: f32,
+    r: &mut [f32], g: &mut [f32], b: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(r.len() / 8, blocks.len());
+    debug_assert_eq!(g.len(), r.len());
+    debug_assert_eq!(b.len(), r.len());
+    // Keep the scalar multiply/add order. Round non-negative values by
+    // comparing the fractional part, avoiding a double round at 0.5.
+    unsafe {
+        let one = _mm256_set1_ps(1.0);
+        let y = _mm256_set1_ps(wy);
+        let inv_y = _mm256_sub_ps(one, y);
+        for (i, block) in blocks.iter().enumerate() {
+            let x0 = _mm256_loadu_si256(block.left.as_ptr().cast());
+            let x1 = _mm256_loadu_si256(block.right.as_ptr().cast());
+            let x = _mm256_loadu_ps(block.weights.as_ptr());
+            let inv_x = _mm256_sub_ps(one, x);
+            let tl = _mm256_i32gather_epi32::<4>(top.as_ptr().cast(), x0);
+            let tr = _mm256_i32gather_epi32::<4>(top.as_ptr().cast(), x1);
+            let bl = _mm256_i32gather_epi32::<4>(bottom.as_ptr().cast(), x0);
+            let br = _mm256_i32gather_epi32::<4>(bottom.as_ptr().cast(), x1);
+            macro_rules! channel {
+                ($dest:ident, $shift:literal) => {{
+                    let unpack = |v| _mm256_cvtepi32_ps(_mm256_and_si256(
+                        _mm256_srli_epi32::<$shift>(v), _mm256_set1_epi32(255)));
+                    let row = |a, b| _mm256_add_ps(_mm256_mul_ps(unpack(a), inv_x),
+                        _mm256_mul_ps(unpack(b), x));
+                    let v = _mm256_add_ps(_mm256_mul_ps(row(tl, tr), inv_y),
+                        _mm256_mul_ps(row(bl, br), y));
+                    let lo = _mm256_floor_ps(v);
+                    let up = _mm256_cmp_ps::<_CMP_GE_OQ>(_mm256_sub_ps(v, lo), _mm256_set1_ps(0.5));
+                    let value = _mm256_add_ps(lo, _mm256_and_ps(one, up));
+                    _mm256_storeu_ps($dest.as_mut_ptr().add(i * 8),
+                        _mm256_div_ps(value, _mm256_set1_ps(255.0)));
+                }};
+            }
+            channel!(r, 16);
+            channel!(g, 8);
+            channel!(b, 0);
+        }
+    }
+}
+
 #[inline]
 fn axis_sample(i: u32, scale: f32, limit: u32) -> (u32, u32, f32) {
     let f = (i as f32 + 0.5) * scale - 0.5;
@@ -213,6 +297,8 @@ mod tests {
         let mut rgb = Vec::new();
         let mut rng = 1701u32;
         for (w,h,ow,oh,padding,shorten) in [
+            (1280,759,640,640,0,0), (1153,713,640,640,3,3),
+            (47,29,39,33,1,1), (1,1,9,9,0,0), (31,19,41,32,0,0),
             (1280,720,640,640,0,0), (1920,1080,640,640,64,0),
             (721,1281,640,640,12,0), (801,601,640,480,8,0),
             (4,5,8,11,16,16), (4,5,8,11,16,17),

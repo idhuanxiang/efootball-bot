@@ -81,6 +81,9 @@ tools/_toolchain/
 tools/xinput-proxy/tests/run/
 
 # YOLO 重训产物（本地/云端生成，体积大且可复现，不入库）
+training/benchmark/images/
+training/benchmark/labels/
+training/tests/__pycache__/
 training/dataset.zip
 training/out/
 training/runs/

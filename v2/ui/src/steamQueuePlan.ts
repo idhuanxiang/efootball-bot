@@ -65,3 +65,13 @@ export function moveQueuedAccount(ids: readonly string[], from: string, to: stri
   let index = 0;
   return ids.map((id) => id === pinned ? id : movable[index++]);
 }
+
+// total_accounts is the remaining plan size after skipped accounts are removed.
+export function queueProgress(done: number, eligible: number, skipped: number, unconfirmed: number) {
+  const planned = eligible + skipped;
+  if (!planned) return "";
+  const details = [`已完成 ${done}/${planned} 个账号`];
+  if (skipped) details.push(`已跳过 ${skipped}`);
+  if (unconfirmed) details.push(`其中 ${unconfirmed} 个登录未确认`);
+  return details.join(" · ");
+}

@@ -1,3 +1,5 @@
+import { recoveryText } from "../eta";
+import { TaskProgress } from "../components/TaskProgress";
 import { Dropdown } from "../components/Dropdown";
 import QueueGoalDialog, { queueGoalIssue, type QueueGoalIssue } from "../components/QueueGoalDialog";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -131,7 +133,9 @@ export default function HomePage({
     markTransition,
     clearTransition,
   } = useBotStatus();
-  const { ready, error: readyError, refreshing: readyBusy } = useReadiness();
+  const { ready: snapshot, error: readyError, refreshing: readyBusy } = useReadiness();
+  // The polling store retains the previous snapshot on a failed probe.
+  const ready = readyError ? null : snapshot;
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
   const [modules, setModules] = useState<BotModule[]>([]);
   const [switchModule, setSwitchModule] = useState("");
@@ -300,24 +304,27 @@ export default function HomePage({
 
   const onRecheck = () => refreshReadiness("refresh");
 
-  // 原版 RunStateViewModel.StateText：停止中…/启动中…/已暂停/运行中/就绪；
+  // 任务状态与环境就绪分开显示，避免把轮询失败当作待机。
   // 暂停·启动中·停止中琥珀，运行中绿，其余默认色；副标题带当前模式名。
+  const recovering = bot?.running && !bot.paused && !bot.stop_pending && recoveryText(bot.task_status);
   const botLabel =
     transition === "starting"
       ? "启动中…"
       : transition === "stopping"
         ? "停止中…"
-        : bot?.pause_pending === true
+        : botError ? "状态未知"
+        : !bot ? "读取中…"
+        : bot.pause_pending === true
           ? "暂停中…"
           : bot?.pause_pending === false
             ? "恢复中…"
             : bot?.paused
               ? "已暂停"
               : bot?.running
-                ? "运行中"
-                : "就绪";
+                ? recovering ? "恢复中" : "运行中"
+                : "待机";
   const botColor =
-    transition || bot?.paused || typeof bot?.pause_pending === "boolean"
+    transition || botError || recovering || bot?.paused || typeof bot?.pause_pending === "boolean"
       ? "var(--warn)"
       : bot?.running
         ? "var(--toggle)"
@@ -327,9 +334,11 @@ export default function HomePage({
     bot?.active_scenario ??
     "";
   const botVisible = Boolean(bot?.running || bot?.paused || transition);
-  const botSub = botVisible
+  const botSub = botError && !transition ? "挂机状态 · 获取失败"
+    : !bot && !transition ? "挂机状态 · 正在连接"
+    : botVisible
     ? `挂机状态 · ${activeModeName || "—"}`
-    : "挂机状态 · 待机中";
+    : "挂机状态 · 暂无运行任务";
 
   const readyView = buildReadinessView(ready, readyError, readyBusy);
   const envHard = readyView.envHard;
@@ -395,7 +404,7 @@ export default function HomePage({
             className="flex items-center gap-2 truncate text-[27px] font-semibold leading-8 tracking-tight tabular-nums"
             style={{ color: botColor }}
           >
-            {bot?.running && !bot?.paused && typeof bot?.pause_pending !== "boolean" && !transition ? (
+            {!botError && !recovering && bot?.running && !bot?.paused && typeof bot?.pause_pending !== "boolean" && !transition ? (
               <span
                 className="status-pulse block h-2.5 w-2.5 shrink-0 rounded-full"
                 style={{ background: botColor }}
@@ -486,51 +495,61 @@ export default function HomePage({
       <div className="grid items-stretch gap-3 lg:grid-cols-2">
           {/* 快速开始 */}
           <Card className="min-w-0 lg:col-start-1 lg:row-start-1">
-            <SectionTitle bar={false}>快速开始</SectionTitle>
-            {resume && !botVisible && !rotationEnabled && (
-              <div className="my-2 flex flex-wrap items-center gap-2">
-                <Muted>
-                  上次异常中断 · {modules.find((m) => m.id === resume.scenario)?.display_name ?? resume.scenario}
-                  {" "}已完成 {resume.completed}{resume.limits[0] > 0 ? "/" + resume.limits[0] : ""} 场
-                  {resume.limits[1] > 0 && ("，关键场 " + resume.key + "/" + resume.limits[1])}
-                </Muted>
-                <GhostButton disabled={actionBusy} onClick={() => void onContinue(true)}>
-                  继续剩余场次
-                </GhostButton>
-                <Muted>仅恢复场次计数。直接开始新任务会清除断点。</Muted>
+            {bot?.running && !botError ? (
+              <div className="space-y-3">
+                <SectionTitle bar={false}>{activeModeName || "当前任务"}</SectionTitle>
+                <TaskProgress status={bot} />
+                <GhostButton onClick={() => onGoBot(bot.active_scenario ?? undefined)}>查看挂机详情</GhostButton>
               </div>
+            ) : (
+              <>
+                <SectionTitle bar={false}>快速开始</SectionTitle>
+                {resume && !botVisible && !rotationEnabled && (
+                  <div className="my-2 flex flex-wrap items-center gap-2">
+                    <Muted>
+                      上次异常中断 · {modules.find((m) => m.id === resume.scenario)?.display_name ?? resume.scenario}
+                      {" "}已完成 {resume.completed}{resume.limits[0] > 0 ? "/" + resume.limits[0] : ""} 场
+                      {resume.limits[1] > 0 && ("，关键场 " + resume.key + "/" + resume.limits[1])}
+                    </Muted>
+                    <GhostButton disabled={actionBusy} onClick={() => void onContinue(true)}>
+                      继续剩余场次
+                    </GhostButton>
+                    <Muted>仅恢复场次计数。直接开始新任务会清除断点。</Muted>
+                  </div>
+                )}
+                <Muted>
+                  {stats?.last_mode
+                    ? `上次：${lastModeName}`
+                    : "暂无记录，默认从我的联赛开始"}
+                </Muted>
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <AccentButton
+                    disabled={actionBusy}
+                    onClick={() => void onContinue()}
+                  >
+                    {actionBusy
+                      ? "执行中…"
+                      : rotationEnabled ? "▶ 开始挂机 · 自动换号"
+                      : stats?.last_mode
+                        ? `▶ 开始：${lastModeName}`
+                        : "▶ 开始：我的联赛"}
+                  </AccentButton>
+                  <Dropdown
+                    value={switchModule}
+                    ariaLabel="切换模块"
+                    onChange={(id) => {
+                      setSwitchModule(id);
+                      if (id) onGoBot(id);
+                    }}
+                    className="rounded-lg px-2 py-2 text-sm"
+                    options={[{ value: "", label: "切换模块…" }, ...modules.map((m) => ({
+                      value: m.id, label: m.display_name,
+                    }))]}
+                  />
+                  <GhostButton onClick={() => onGoBot("prematch")}>赛前设置</GhostButton>
+                </div>
+              </>
             )}
-            <Muted>
-              {stats?.last_mode
-                ? `上次：${lastModeName}`
-                : "暂无记录，默认从我的联赛开始"}
-            </Muted>
-            <div className="mt-3 flex flex-wrap items-center gap-2">
-              <AccentButton
-                disabled={actionBusy}
-                onClick={() => void onContinue()}
-              >
-                {actionBusy
-                  ? "执行中…"
-                  : rotationEnabled ? "▶ 开始挂机 · 自动换号"
-                  : stats?.last_mode
-                    ? `▶ 开始：${lastModeName}`
-                    : "▶ 开始：我的联赛"}
-              </AccentButton>
-              <Dropdown
-                value={switchModule}
-                ariaLabel="切换模块"
-                onChange={(id) => {
-                  setSwitchModule(id);
-                  if (id) onGoBot(id);
-                }}
-                className="rounded-lg px-2 py-2 text-sm"
-                options={[{ value: "", label: "切换模块…" }, ...modules.map((m) => ({
-                  value: m.id, label: m.display_name,
-                }))]}
-              />
-              <GhostButton onClick={() => onGoBot("prematch")}>赛前设置</GhostButton>
-            </div>
             {actionMsg ? (
               <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
                 {actionMsg}
@@ -672,7 +691,7 @@ export default function HomePage({
                             : "var(--danger)",
                       }}
                     />
-                    {d.label}
+                    {d.label}{!d.ok && <span className="text-xs">{d.label === "游戏窗口" ? "未找到" : "未就绪"}</span>}
                   </span>
                 ))}
               </div>
@@ -686,7 +705,8 @@ export default function HomePage({
               </Muted>
             )}
             <div
-              className="mt-3 rounded-xl px-3 py-2.5 text-sm"
+              role="status"
+              className="mt-3 break-words rounded-xl px-3 py-2.5 text-sm"
               style={{
                 background: readyAllOk
                   ? "color-mix(in srgb, var(--toggle) 14%, transparent)"

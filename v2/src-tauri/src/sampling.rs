@@ -785,6 +785,17 @@ fn remove_sample(path: &Path) {
     }
 }
 
+// Runs on the diagnostic writer. Stop when full, never prune user samples.
+fn diagnostic_fits(dir: &Path, png_bytes: usize, detail_bytes: usize) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    let mut bytes = (png_bytes as u64).saturating_add(4096).saturating_add(6 * detail_bytes as u64);
+    for entry in entries {
+        let Ok(meta) = entry.and_then(|e| e.metadata()) else { return false };
+        bytes = bytes.saturating_add(meta.len());
+    }
+    bytes <= 256 * 1024 * 1024
+}
+
 fn save_image_at(
     data_dir: &Path,
     frame: &LatestFrame,
@@ -811,6 +822,9 @@ fn save_image_at(
     }
     static SAMPLE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let png = frame.png()?;
+    if diagnostic && !diagnostic_fits(&dir, png.len(), detail.len()) {
+        return None;
+    }
     let clock = now.format("%H%M%S%9f");
     let pid = std::process::id();
     let suffix = if kind == "manual" { String::new() } else { format!("-{kind}") };
@@ -1142,6 +1156,18 @@ pub fn list_samples(data_dir: &Path, filter: &SampleFilter) -> Vec<SampleItem> {
 mod tests {
     use super::*;
     use crate::frame_ring::{new_frame_ring, LatestFrame};
+
+    #[test]
+    fn diagnostic_space_respects_existing_files() {
+        let dir = std::env::temp_dir().join(format!("yolo-budget-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("prior.meta.json");
+        std::fs::write(&path, [0u8; 128]).unwrap();
+        assert!(diagnostic_fits(&dir, 1024, 100));
+        assert!(!diagnostic_fits(&dir, 256 * 1024 * 1024 - 4096, 0));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn diagnostic_reservation_shares_quota_without_claiming_a_pending_manual_write() {

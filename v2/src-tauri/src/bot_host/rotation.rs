@@ -189,6 +189,17 @@ fn set_account(view: &mut QueueView, account_id: &str) {
     view.completed_tasks.clear();
 }
 
+#[cfg(any(windows, test))]
+fn completion_title(view: &QueueView) -> &'static str {
+    if view.skipped_accounts.is_empty() {
+        "■ 队列/换号已完成"
+    } else if view.completed_accounts.is_empty() {
+        "■ 队列已结束，所有账号均已跳过"
+    } else {
+        "■ 队列部分完成，有账号被跳过"
+    }
+}
+
 pub(crate) fn format_rotation_summary(
     completed: &[String],
     skipped: &[String],
@@ -445,7 +456,7 @@ mod runner {
                             } else {
                                 st.push_log("info", format!("[Steam 换号] {message}"));
                                 let title = if phase == "complete" {
-                                    "■ 队列/换号已完成"
+                                    completion_title(&st.rotation_view)
                                 } else {
                                     "■ 队列/换号已停止"
                                 };
@@ -625,6 +636,17 @@ mod runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_title_distinguishes_skips_from_success() {
+        let mut view = QueueView::default();
+        view.completed_accounts.push("a".into());
+        assert_eq!(completion_title(&view), "■ 队列/换号已完成");
+        skip_account(&mut view, "b", true);
+        assert!(completion_title(&view).contains("部分完成"));
+        view.completed_accounts.clear();
+        assert!(completion_title(&view).contains("均已跳过"));
+    }
 
     #[test]
     fn login_skip_removes_only_that_account_and_preserves_the_next_one() {

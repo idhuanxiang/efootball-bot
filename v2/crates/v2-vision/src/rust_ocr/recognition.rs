@@ -8,8 +8,8 @@ pub(super) struct Recognition {
     pub(super) decoder: Decoder,
 }
 
-type RecognitionJob<'a> = (usize, &'a [Line]);
-type RecognizedBatch = (usize, Vec<Word>);
+// Each job owns a disjoint output slot. Completion order cannot change reading order.
+type RecognitionJob<'a> = (&'a [Line], &'a mut Vec<Word>);
 
 impl Recognition {
     fn run_jobs(
@@ -18,13 +18,11 @@ impl Recognition {
         image: Region,
         tensor: &mut Vec<f32>,
         jobs: Vec<RecognitionJob<'_>>,
-    ) -> Result<Vec<RecognizedBatch>, String> {
-        jobs.into_iter().map(|(index, batch)| {
-            let mut words = Vec::with_capacity(batch.len());
-            self.run(frame, image, batch, tensor, &mut words)
-                .map_err(|err| err.to_string())?;
-            Ok((index, words))
-        }).collect()
+    ) -> Result<(), String> {
+        for (batch, words) in jobs {
+            self.run(frame, image, batch, tensor, words).map_err(|err| err.to_string())?;
+        }
+        Ok(())
     }
     pub(super) fn run(
         &mut self,
@@ -120,17 +118,16 @@ pub(super) fn recognize_parallel(
     primary_tensor: &mut Vec<f32>,
     workers: &mut [(Recognition, Vec<f32>)],
     mut ordered: Vec<RecognitionJob<'_>>,
-    words: &mut [Vec<Word>],
 ) -> Result<(), Box<dyn Error>> {
-    ordered.sort_by_key(|(_, batch)| std::cmp::Reverse(batch.len() * batch[0].padded_width));
+    ordered.sort_by_key(|(batch, _)| std::cmp::Reverse(batch.len() * batch[0].padded_width));
     let count = (workers.len() + 1).min(ordered.len());
-    let mut lanes = vec![(0, Vec::new()); count];
-    for (index, batch) in ordered {
+    let mut lanes: Vec<_> = (0..count).map(|_| (0, Vec::new())).collect();
+    for (batch, slot) in ordered {
         let (cost, jobs) = lanes.iter_mut().min_by_key(|(cost, _)| *cost).unwrap();
         *cost += batch.len() * batch[0].padded_width;
-        jobs.push((index, batch));
+        jobs.push((batch, slot));
     }
-    let mut results: Vec<_> = (0..count).map(|_| Ok(Vec::new())).collect();
+    let mut results: Vec<_> = (0..count).map(|_| Ok(())).collect();
     pool.in_place_scope(|scope| {
         let mut lanes = lanes.into_iter();
         let main = lanes.next().unwrap().1;
@@ -143,7 +140,7 @@ pub(super) fn recognize_parallel(
         *first = primary.run_jobs(frame, image, primary_tensor, main);
     });
     for result in results {
-        for (index, batch) in result? { words[index] = batch; }
+        result?;
     }
     Ok(())
 }

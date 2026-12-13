@@ -53,3 +53,27 @@ export function computeMatchEta(input: MatchEtaInput): MatchEtaResult | null {
     summary: avgLabel,
   };
 }
+
+type Task = NonNullable<import("./api").BotStatus["task_status"]>;
+
+export function recoveryText(task?: Task | null) {
+  return !task ? null
+    : task.capture_attempts > 0 ? `正在恢复画面 · 第 ${task.capture_attempts} 次尝试`
+    : task.recovery?.[0] === "step_retry" ? `等待有效识别 · 连续失败 ${task.recovery[1]} 次`
+    : task.recovery?.[0] === "menu_review" ? `正在复核菜单 · 已操作 ${task.recovery[1]} 次`
+    : null;
+}
+
+export function taskPresentation(task: Task, paused: boolean, nowMs = Date.now()) {
+  const { completed, target, key_completed, key_target, initial_completed } = task;
+  const review = paused ? null : recoveryText(task);
+  const counts = target > 0 ? `${completed} / ${target} 场` : `已完成 ${completed} 场`;
+  const key = key_target > 0 ? `关键场 ${key_completed} / ${key_target}` : null;
+  const eta = paused || review || key_target > 0 ? null : computeMatchEta({
+    matchesDone: completed - initial_completed,
+    targetMatches: target - initial_completed,
+    startedAtMs: task.started_ms,
+    nowMs,
+  });
+  return { review, counts, key, eta: eta?.summary, percent: target > 0 ? Math.min(100, completed * 100 / target) : null };
+}

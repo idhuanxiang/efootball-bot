@@ -36,6 +36,7 @@ pub mod net_cmds;
 
 /// 工作循环（见 `worker.rs`）。
 mod worker;
+mod task_status;
 mod lifecycle;
 mod preview;
 mod network;
@@ -525,6 +526,7 @@ pub struct BotStatus {
     pub stop_pending: bool,
     pub session_phase: &'static str,
     pub session_generation: u64,
+    pub task_status: Option<task_status::TaskStatus>,
     pub hotkey_active: Option<String>,
     pub resume_hotkey_active: Option<String>,
     pub config_pending: bool,
@@ -702,6 +704,7 @@ fn status_snapshot(state: &Arc<Mutex<HostState>>) -> BotStatus {
         stop_pending: st.stop_pending(),
         session_phase: st.session_phase(),
         session_generation: st.session_generation,
+        task_status: st.running.then_some(st.task_status),
         hotkey_active: st.hotkey_active.clone(),
         resume_hotkey_active: st.resume_hotkey_active.clone(),
         config_pending: st.config_pending,
@@ -1417,6 +1420,7 @@ pub(crate) struct HostState {
     config_applied: Option<ConfigApplyStatus>,
     session_generation: u64,
     worker_activity: WorkerActivity,
+    task_status: task_status::TaskStatus,
     capture_active: Option<&'static str>,
     ocr_tier_active: Option<&'static str>,
     inference_backend_active: Option<&'static str>,
@@ -1509,6 +1513,7 @@ impl Default for HostState {
             config_applied: None,
             session_generation: 0,
             worker_activity: WorkerActivity::Waiting,
+            task_status: Default::default(),
             capture_active: None,
             ocr_tier_active: None,
             inference_backend_active: None,
@@ -1625,6 +1630,7 @@ impl HostState {
 
     fn confirm_scenario_switch(&mut self, next: &str, from: Option<&str>) {
         self.active_scenario = Some(next.to_string());
+        self.task_status = Default::default();
         self.matches_done = 0;
         self.key_matches = 0;
         self.skipped_matches = 0;

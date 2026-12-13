@@ -6,7 +6,7 @@ import {
   steamQueueStatus, steamQueueStop, type AppConfig, type SteamAccountCard, type SteamQueueView,
 } from "../api";
 import { AccentButton, Card, GhostButton, Muted, PageContainer, SectionTitle, Toggle } from "../components/ui";
-import { CORE_TASKS, coreKey, effectiveAccountOrder, moveQueuedAccount } from "../steamQueuePlan";
+import { CORE_TASKS, coreKey, effectiveAccountOrder, moveQueuedAccount, queueProgress } from "../steamQueuePlan";
 
 const MIN_QUEUE_ACCOUNTS = 2;
 const ACTIVE = new Set(["preparing", "switching", "running"]);
@@ -33,6 +33,9 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
   const canEnable = !accountLoading && !loadError && validSelected.length >= MIN_QUEUE_ACCOUNTS;
   const pinned = manualOrder ? undefined : accounts.find((a) => a.current && validSelected.includes(a.id))?.id;
   const skipped = view?.skipped_accounts ?? [];
+  const progress = view && queueProgress(view.completed_accounts.length, view.total_accounts,
+    skipped.length, view.login_unconfirmed_accounts?.length ?? 0);
+  const partial = view?.phase === "complete" && skipped.length > 0;
   const displayedIds = active && view?.account_order
     ? view.account_order : effectiveAccountOrder(validSelected, pinned);
   const visibleIds = [...displayedIds, ...accountIds.filter((id) => !displayedIds.includes(id))];
@@ -161,12 +164,11 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
             {!active && <AccentButton disabled={locked || saveFailed} onClick={() => onGoBot("prematch")}>设置任务顺序</AccentButton>}
             {active && <GhostButton disabled={busy} onClick={() => void stop()}>停止队列</GhostButton>}
             <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
-              {view?.total_accounts ? `已完成 ${view.completed_accounts.length}/${view.total_accounts} 个账号` : `已选 ${validSelected.length} 个账号 · ${taskNames.length} 项任务`}
-              {skipped.length > 0 ? ` · 已跳过 ${skipped.length}` : ""}
+              {progress || `已选 ${validSelected.length} 个账号 · ${taskNames.length} 项任务`}
             </span>
           </div>
           <Muted>{!cfg ? "正在读取任务设置…" : !cfg.TaskQueueEnabled ? "任务自动切换已关闭，只执行启动页的功能。" : taskNames.length ? taskNames.join(" → ") : "还没有选择任务。到「挂机 → 赛前快捷设置」设置。"} </Muted>
-          {view?.message && <p className="mt-2 text-sm" role="status" style={{ color: view.phase === "failed" ? "var(--danger)" : "var(--text-secondary)" }}>{view.message}</p>}
+          {view?.message && <p className="mt-2 text-sm" role="status" style={{ color: view.phase === "failed" ? "var(--danger)" : partial ? "var(--warn)" : "var(--text-secondary)" }}>{view.message}</p>}
           {error && <p className="mt-2 text-sm" role="alert" style={{ color: "var(--danger)" }}>{error}</p>}
         </Card>
 
@@ -193,7 +195,7 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
               const badge = current ? "处理中" : (!active && account.current ? "当前登录" : account.remembered ? "Steam 已记住" : "需先记住登录");
               return (
                 <label key={account.id} data-testid={`steam-account-${account.id}`}
-                  className="relative flex min-w-0 items-center gap-2 overflow-hidden rounded-xl p-3"
+                  className="flex min-w-0 items-center gap-2 overflow-hidden rounded-xl p-3"
                   style={{ border: position >= 0 || current ? "1px solid var(--accent)" : panelBorder,
                     background: "var(--side-left)" }}>
                   <input className="z-10 size-4 shrink-0 accent-[var(--accent)]" type="checkbox"
@@ -207,7 +209,7 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
                     </span>
                     {needsLogin && <span className="block text-xs" style={{ color: "var(--warn)" }}>未确认登录，可能需要验证</span>}
                   </span>
-                  {(done || wasSkipped) && <span className="pointer-events-none absolute right-1 top-4 -rotate-12 rounded-md border px-2 py-0.5 text-sm font-bold"
+                  {(done || wasSkipped) && <span className="pointer-events-none shrink-0 rounded-md border px-2 py-0.5 text-xs font-semibold"
                     style={{ color: wasSkipped ? "var(--warn)" : "var(--accent)", background: "var(--surface-elevated)" }}>
                     {wasSkipped ? "已跳过" : "已完成"}
                   </span>}
