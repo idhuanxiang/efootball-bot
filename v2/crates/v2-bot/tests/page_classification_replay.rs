@@ -592,3 +592,93 @@ fn synthetic_4x_edge_cases_never_confirm_from_price_popup_insufficient_or_stale(
         "stale transition frame must wait, got {stale_act:?}"
     );
 }
+
+#[test]
+fn synthetic_insufficient_points_and_transition_residual_frames() {
+    let cfg = my_league_4x_cfg();
+    let brain = MatchBrain::new();
+
+    // 1. Insufficient points (`积分不足`) popup over ItemList:
+    //    both without and with `dialog_panel_on_black`, must not classify as ItemList or confirm 4x purchase.
+    let mut no_pts = item_list_frame(
+        &[
+            ("经验值:2x", 0.48),
+            ("经验值:3x", 0.60),
+            ("经验值:4x", 0.72),
+        ],
+        Some(6),
+    );
+    no_pts.words.push(w("积分不足", 0.44, 0.42));
+    no_pts.words.push(w("确定", 0.48, 0.66));
+    assert_ne!(classify_menu(&no_pts), MenuScreen::ItemList);
+    assert_ne!(
+        brain.classify_with_probes(&no_pts, &no_pts.probes),
+        PageKind::ItemList
+    );
+    let mut s_no_pts = MyLeagueScenario::new();
+    let act_no_pts = s_no_pts.step(&no_pts, &cfg);
+    assert_ne!(
+        act_no_pts.inner(),
+        &BotAction::Confirm,
+        "insufficient-points popup must not confirm purchase"
+    );
+
+    let mut no_pts_panel = no_pts.clone();
+    no_pts_panel.probes.dialog_panel_on_black = true;
+    assert_ne!(classify_menu(&no_pts_panel), MenuScreen::ItemList);
+    assert_ne!(
+        brain.classify_with_probes(&no_pts_panel, &no_pts_panel.probes),
+        PageKind::ItemList
+    );
+
+    // 2a. Transition residual: `付款确认` text over ItemList even when dialog_panel_on_black is false.
+    let mut residual_pay = item_list_frame(
+        &[
+            ("经验值:2x", 0.48),
+            ("经验值:3x", 0.60),
+            ("经验值:4x", 0.72),
+        ],
+        Some(6),
+    );
+    residual_pay.words.push(w("付款确认", 0.46, 0.38));
+    residual_pay.words.push(w("取消", 0.38, 0.68));
+    residual_pay.probes.dialog_panel_on_black = false;
+    assert_eq!(classify_menu(&residual_pay), MenuScreen::PaymentConfirm);
+
+    // 2b. Transition residual mixed frame: ItemList header + focus_row=6 + residual hub text,
+    //     missing target 4x multiplier text -> never confirm.
+    let mut residual_mixed = item_list_frame(
+        &[
+            ("教练强化:前锋", 0.24),
+            ("有效场数:5", 0.36),
+            ("经验值:2x", 0.48),
+            ("经验值:3x", 0.60),
+        ],
+        Some(6),
+    );
+    residual_mixed.words.push(w("比赛大厅", 0.14, 0.16));
+    residual_mixed.words.push(w("选择对手", 0.50, 0.52));
+    let mut s_mixed = MyLeagueScenario::new();
+    let act_mixed = s_mixed.step(&residual_mixed, &cfg);
+    assert_ne!(
+        act_mixed.inner(),
+        &BotAction::Confirm,
+        "transition residual frame without 4x text must never confirm"
+    );
+
+    // 3. Blank/dark transition frame (`evidence_stale = true` with empty OCR): must Wait or Nothing.
+    let mut blank_transition = Observation {
+        width: 1280,
+        height: 720,
+        evidence_stale: true,
+        ..Observation::default()
+    };
+    blank_transition.probes.has_pixels = true;
+    let mut engine = BotEngine::new(cfg);
+    engine.register(Box::new(MyLeagueScenario::new()));
+    let blank_act = engine.tick(&blank_transition);
+    assert!(
+        matches!(blank_act, BotAction::Wait(_) | BotAction::Nothing),
+        "blank transition frame must wait, got {blank_act:?}"
+    );
+}

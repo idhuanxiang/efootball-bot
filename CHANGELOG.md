@@ -6,6 +6,14 @@
 > 本仓库自 v1.0.0 起独立维护，仅面向 Steam 国际服。v9.4.7 及更早的历史条目属于原始项目
 > （原作者 Dabao#1392，原始仓库 https://github.com/abababaaaa/efootball-bot），不在本仓库重复记录。
 
+## v2.5.6
+
+- 修复挂机时移动鼠标卡顿问题：默认键盘热键不再挂载全局 `WH_MOUSE_LL` 鼠标钩子，`mouse_proc` 对 `WM_MOUSEMOVE` 等非按键事件零锁放行，消息泵由 `PeekMessageW + sleep(5ms)` 改为阻塞式 `GetMessageW`；比赛稳态跳过推理时轮询等待由 `100ms` 放宽至 `350ms` 以减少 WGC 抓帧读回，并将 Windows 后台工作线程与 OCR 识别线程池降为 `BELOW_NORMAL` 优先级。
+- 「设置 → 捕获与识别」新增「桌面流畅优先（低占用模式）」开关（`OcrPerf.DesktopSmoothMode`），开启后纯 CPU 推理关闭 ONNX 忙等自旋并将推理线程上限压至 4。
+- 升级局域网监控页（`LAN 监控`），同步展示运行状态、当前画面与当前步骤、可折叠展开的最近异常与最近日志，支持系统浅色/深色自适应；停机通知与定期运行摘要补充可读停机原因与当前画面/动作，Steam 换号/任务队列在完成、手动停止或异常退出时主动发送通知。
+- 反馈包结果卡新增内置卡点自诊提示（自动归类捕获停滞、焦点未动/手柄无响应、跨页循环与 OCR/模型异常），并补充 `ROADMAP.md` 版本规划。
+- 将 `page_classification_replay`（含 Tiny/Small 28 帧真实样本与 4× 滚动/积分不足/切页残帧边界回放）纳入 `tools/run_v2_replay_gate.ps1` 与 CI 必跑门禁，并为 `item_scroll`/`shop_pad_replay` 增加仓库内落盘回退路径。
+
 ## v2.5.5
 
 - 「我的联赛」购买经验加成道具（2× / 3× / 4×）时，在物品主体出现 OCR 词块的情况下增加目标倍率文字校验，避免仅凭行号或价格误确认。

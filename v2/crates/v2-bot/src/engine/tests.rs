@@ -1694,7 +1694,10 @@ fn running_match_wakes_real_replay_before_interval_and_rechecks_current_frame() 
     let skipped = engine.observe(&live, &mut vision).expect("steady pitch");
     assert!(engine.steady_observation_skipped && skipped.evidence_stale);
     assert!(skipped.words.is_empty() && skipped.detects.is_empty());
-    assert_eq!(engine.tick(&skipped), BotAction::Wait(100));
+    assert_eq!(
+        engine.tick(&skipped),
+        BotAction::Wait(decision::STEADY_IN_MATCH_SKIP_WAIT_MS)
+    );
     assert!(engine.last_ocr_cost.is_none() && engine.last_yolo_cost.is_none());
 
     for (i, name) in ["inmatch_popup_tr.png", "postmatch_popup_2.png"].into_iter().enumerate() {

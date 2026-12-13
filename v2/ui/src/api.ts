@@ -465,6 +465,8 @@ export interface VisionRuntimeConfig {
 export interface OcrPerfConfig {
   DetLimitSideLength?: number;
   LineReread?: boolean;
+  PreferInt8?: boolean;
+  DesktopSmoothMode?: boolean;
   [key: string]: unknown;
 }
 

@@ -126,7 +126,18 @@ fn load_dictionary(dict: &Path) -> Result<Arc<[String]>, Box<dyn Error>> {
     Ok(dict.into())
 }
 
+fn lower_current_thread_priority() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
 impl RustOcr {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         env: &Environment,
         det: &Path,
@@ -135,13 +146,19 @@ impl RustOcr {
         limit: u32,
         threads: usize,
         tiny: bool,
+        intra_op_spinning: bool,
     ) -> Result<Self, Box<dyn Error>> {
         let session = |threads: usize| -> Result<SessionBuilder, Box<dyn Error>> {
-            Ok(Session::builder(env)?
+            let builder = Session::builder(env)?
                 .with_intra_threads(threads.max(1))?
-                .with_intra_op_spinning(true)?
-                .with_config_entry("session.intra_op.spin_duration_us", "150")?
-                .with_config_entry("session.intra_op.spin_backoff_max", "8")?)
+                .with_intra_op_spinning(intra_op_spinning)?;
+            if intra_op_spinning {
+                Ok(builder
+                    .with_config_entry("session.intra_op.spin_duration_us", "150")?
+                    .with_config_entry("session.intra_op.spin_backoff_max", "8")?)
+            } else {
+                Ok(builder)
+            }
         };
         let dict = load_dictionary(dict)?;
         // Share the existing thread budget across independent width groups.
@@ -180,6 +197,7 @@ impl RustOcr {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(parallel_recognition.len())
                 .thread_name(|i| format!("ocr-rec-{i}"))
+                .start_handler(|_| lower_current_thread_priority())
                 .build().ok()
         };
         if pool.is_none() {

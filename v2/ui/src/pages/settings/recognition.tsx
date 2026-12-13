@@ -1,5 +1,5 @@
 import { useBotStatus } from "../../botStatus";
-import { Dropdown, NumberField } from "../../components/ui";
+import { Dropdown, NumberField, Toggle } from "../../components/ui";
 import type { RowDef } from "./helpers";
 import { Select } from "./fields";
 
@@ -148,6 +148,26 @@ export const recognitionRows: RowDef[] = [
         onChange={(v) =>
           p((c) => {
             c.OcrPerf = { ...(c.OcrPerf ?? {}), DetLimitSideLength: Number(v) };
+          })
+        }
+      />
+    ),
+  },
+  {
+    id: "desktop-smooth-mode",
+    section: "捕获与识别",
+    badge: "下次启动挂机",
+    title: "桌面流畅优先（低占用模式）",
+    desc: "纯 CPU 推理时关闭 ONNX 忙等自旋并将推理线程上限限制为 4，可显著减轻鼠标移动或切窗口时的卡顿感；单次识别耗时可能略增（约 20~40 ms）。保存后，下次开始挂机时生效。",
+    keywords: "桌面 流畅 鼠标 卡顿 低占用 兼容 模式 cpu 自旋 线程 smooth",
+    paths: ["OcrPerf.DesktopSmoothMode"],
+    render: (d, p) => (
+      <Toggle
+        label="桌面流畅优先"
+        checked={d.OcrPerf?.DesktopSmoothMode ?? false}
+        onChange={(v) =>
+          p((c) => {
+            c.OcrPerf = { ...(c.OcrPerf ?? {}), DesktopSmoothMode: v };
           })
         }
       />

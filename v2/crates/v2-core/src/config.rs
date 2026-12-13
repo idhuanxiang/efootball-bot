@@ -411,6 +411,8 @@ pub struct OcrPerfConfig {
     pub line_reread: bool,
     /// 优先加载 int8 量化 OCR 模型（默认 true，与 C# 默认一致）。
     pub prefer_int8: bool,
+    /// 桌面流畅优先（低占用模式）：限制 CPU 推理线程并关闭 ONNX 忙等自旋。
+    pub desktop_smooth_mode: bool,
     /// 未知字段，往返保留。
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -422,6 +424,7 @@ impl Default for OcrPerfConfig {
             det_limit_side_length: 0,
             line_reread: false,
             prefer_int8: true,
+            desktop_smooth_mode: false,
             extra: Map::new(),
         }
     }
@@ -433,7 +436,10 @@ impl OcrPerfConfig {
     /// 这里把它关掉也算一项非默认，便于设置页标出“已修改”）。
     #[must_use]
     pub fn any_enabled(&self) -> bool {
-        self.det_limit_side_length > 0 || self.line_reread || !self.prefer_int8
+        self.det_limit_side_length > 0
+            || self.line_reread
+            || !self.prefer_int8
+            || self.desktop_smooth_mode
     }
 }
 
@@ -2417,8 +2423,10 @@ mod tests {
         // 显式 false 写盘再读回不变。
         let cfg = AppConfig::from_json(r#"{"OcrPerf": {"DetLimitSideLength": 0}}"#).unwrap();
         assert!(cfg.ocr_perf.prefer_int8);
-        let cfg = AppConfig::from_json(r#"{"OcrPerf": {"PreferInt8": false}}"#).unwrap();
+        let cfg = AppConfig::from_json(r#"{"OcrPerf": {"PreferInt8": false, "DesktopSmoothMode": true}}"#).unwrap();
         assert!(!cfg.ocr_perf.prefer_int8);
+        assert!(cfg.ocr_perf.desktop_smooth_mode);
+        assert!(cfg.ocr_perf.any_enabled());
     }
 
     #[test]

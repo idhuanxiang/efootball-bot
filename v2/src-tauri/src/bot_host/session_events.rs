@@ -31,10 +31,23 @@ impl NotifyWatcher {
         matches > self.prev_matches || key > self.prev_key
     }
 
-    /// 观测一拍。`stopped` 为引擎自停标志；`error` 为本拍的 last_error。
+    /// 停机通知正文：有明确原因时前置展示，无原因时保持紧凑计数摘要。
+    pub(super) fn format_stop_notice(
+        reason: Option<&str>,
+        matches: u32,
+        key: u32,
+        maxed: u32,
+    ) -> String {
+        let counts = format!("场次 {matches}（关键 {key}）· 满级 {maxed}");
+        match reason.map(str::trim).filter(|r| !r.is_empty()) {
+            Some(r) => format!("原因：{r} · {counts}"),
+            None => counts,
+        }
+    }
+
+    /// 观测一拍。`stopped` 为引擎自停标志；`error` 为本拍的 last_error；`stop_reason` 为可读停机原因。
     /// 返回本拍新增的开赛次数（P2-9：调用方据此记“比赛开始”日志）。
-    // P2-9 加了 `started` 后 8 个参数过 clippy 阈值（7）：7 个都是同批观测值，
-    // 拆 struct 会牵动两个调用点，无收益；保留原样。
+    // P2-9 加了 `started` 后超过 clippy 阈值：同批观测值拆 struct 无收益；保留原样。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn observe(
         &mut self,
@@ -45,6 +58,7 @@ impl NotifyWatcher {
         started: u32,
         stopped: bool,
         error: Option<&str>,
+        stop_reason: Option<&str>,
     ) -> u32 {
         if self.completed_since_start(matches, key) {
             let key_match = key > self.prev_key;
@@ -72,7 +86,7 @@ impl NotifyWatcher {
         }
         if stopped && !self.stopped_sent {
             self.stopped_sent = true;
-            feed.stopped(&format!("场次 {matches}（关键 {key}）· 满级 {maxed}"));
+            feed.stopped(&Self::format_stop_notice(stop_reason, matches, key, maxed));
         }
         new_starts
     }

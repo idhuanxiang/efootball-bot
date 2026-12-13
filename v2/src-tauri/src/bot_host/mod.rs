@@ -972,7 +972,12 @@ fn stop_inner_with_timeout(
             },
             if timed_out { "停止请求已发送，等待后台退出" } else { "已停止" },
         );
-        format!("场次 {}（关键 {}）· 满级 {}", st.matches_done, st.key_matches, st.maxed_count)
+        session_events::NotifyWatcher::format_stop_notice(
+            st.stop_reason.as_deref().or(Some("用户手动停止")),
+            st.matches_done,
+            st.key_matches,
+            st.maxed_count,
+        )
     };
     notify.stopped(&summary);
     notify.session_stop();

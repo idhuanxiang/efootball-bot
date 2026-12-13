@@ -12,6 +12,7 @@ on:
       - 'CHANGELOG.md'
       - '.github/workflows/v2-ci.yml'
       - '.github/workflows/v2-release.yml'
+      - 'tools/run_v2_replay_gate.ps1'
       - 'tools/*compare_ocr_matrix.py'
       - 'tools/*publish_v2_release.py'
   pull_request:
@@ -21,6 +22,7 @@ on:
       - 'CHANGELOG.md'
       - '.github/workflows/v2-ci.yml'
       - '.github/workflows/v2-release.yml'
+      - 'tools/run_v2_replay_gate.ps1'
       - 'tools/*publish_v2_release.py'
   workflow_dispatch:
 

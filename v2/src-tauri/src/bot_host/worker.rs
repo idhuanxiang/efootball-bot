@@ -229,6 +229,10 @@ fn worker_loop_degraded(deps: LoopDeps, reason: String) {
                     .note_error("重启游戏仅支持 Windows（降级循环无法执行重启）".to_string());
             }
             // P2-9：开赛事件——新增开赛时记一条运行日志（通知通道待 Feed 接线）。
+            let (last_error_snap, stop_reason_snap) = {
+                let st = lock(&state);
+                (st.last_error.clone(), st.stop_reason.clone())
+            };
             let new_starts = watcher.observe(
                 &notify,
                 counters.0,
@@ -236,7 +240,8 @@ fn worker_loop_degraded(deps: LoopDeps, reason: String) {
                 counters.3,
                 counters.9,
                 stopped,
-                lock(&state).last_error.as_deref(),
+                last_error_snap.as_deref(),
+                stop_reason_snap.as_deref(),
             );
             if new_starts > 0 {
                 lock(&state).push_log(
@@ -571,6 +576,13 @@ pub(super) fn restore_pads_logged(state: &Arc<Mutex<HostState>>, data_dir: &Path
 fn worker_loop_windows(deps: LoopDeps) {
     use v2_vision::{Capturer, Vision, VisionOptions};
 
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+
     let LoopDeps {
         engine,
         state,
@@ -667,6 +679,7 @@ fn worker_loop_windows(deps: LoopDeps) {
             // P2-3：PP-OCRv6 模型档位跟配置走（Tiny 走 models/v6_tiny/，
             // 三件套缺失时回退 Small；`..default()` 会永远 Small）。
             tier: cfg.ocr_tier,
+            low_cpu_impact: cfg.ocr_perf.desktop_smooth_mode,
             ..VisionOptions::default()
         };
         let wgc = cfg.capture_mode == v2_core::config::CaptureMode::Wgc;
@@ -2115,6 +2128,7 @@ fn worker_loop_windows_tick(
                 st.engine_stopped = stopped;
                 apply_side_channel(&mut st, &outcome);
             }
+            let stop_reason_snap = stop_note.or_else(|| lock(state).stop_reason.clone());
             // G23：观测状态变迁（场次/满级/停机/错误）。
             // P2-9：开赛事件——新增开赛时记一条运行日志（通知通道待 Feed 接线）。
             let new_starts = tick.watcher.observe(
@@ -2125,6 +2139,7 @@ fn worker_loop_windows_tick(
                 counters.9,
                 stopped,
                 error_desc.as_deref(),
+                stop_reason_snap.as_deref(),
             );
             if new_starts > 0 {
                 lock(state).push_log(

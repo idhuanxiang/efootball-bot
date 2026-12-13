@@ -318,6 +318,18 @@ pub fn should_accept_mouse_down(
 /// `WM_XBUTTONDOWN/UP` 时 `mouse_data` 高字 1→X1、2→X2；其他消息返回 0）。
 /// C# `MouseProc` 的同款映射，纯函数可单测。
 #[must_use]
+pub const fn needs_keyboard_hook(cfg: &HotkeyConfig) -> bool {
+    cfg.enabled
+        && ((cfg.virtual_key != 0 && !cfg.is_mouse) || (cfg.has_resume() && !cfg.resume_is_mouse))
+}
+
+#[must_use]
+pub const fn needs_mouse_hook(cfg: &HotkeyConfig) -> bool {
+    cfg.enabled
+        && ((cfg.virtual_key != 0 && cfg.is_mouse) || (cfg.has_resume() && cfg.resume_is_mouse))
+}
+
+#[must_use]
 pub fn mouse_msg_to_button(msg: u32, mouse_data: u32) -> u16 {
     match msg {
         WM_LBUTTONDOWN | WM_LBUTTONUP => 1,
@@ -372,22 +384,28 @@ pub struct GlobalHotkey {
     receiver: std::sync::mpsc::Receiver<HotkeyAction>,
     state: HotkeyState,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread_id: std::sync::Arc<std::sync::atomic::AtomicU32>,
     pump: Option<std::thread::JoinHandle<()>>,
 }
 
 #[cfg(target_os = "windows")]
 mod win {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::mpsc::{Sender, SyncSender};
     use std::sync::{Arc, Mutex, OnceLock};
 
     pub const WH_KEYBOARD_LL: i32 = 13;
     pub const WH_MOUSE_LL: i32 = 14;
     pub const WM_QUIT: u32 = 0x0012;
-    pub const PM_REMOVE: u32 = 1;
+    pub const WM_APP_RECONFIGURE: u32 = 0x8000 + 1;
 
     pub type HookProc = unsafe extern "system" fn(i32, usize, isize) -> isize;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn GetCurrentThreadId() -> u32;
+    }
 
     #[link(name = "user32")]
     extern "system" {
@@ -401,12 +419,24 @@ mod win {
         pub fn CallNextHookEx(hhk: isize, n_code: i32, w_param: usize, l_param: isize) -> isize;
         pub fn GetAsyncKeyState(v_key: i32) -> i16;
         pub fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
+        pub fn GetMessageW(
+            lp_msg: *mut Msg,
+            hwnd: isize,
+            w_msg_filter_min: u32,
+            w_msg_filter_max: u32,
+        ) -> i32;
         pub fn PeekMessageW(
             lp_msg: *mut Msg,
             hwnd: isize,
             w_msg_filter_min: u32,
             w_msg_filter_max: u32,
             w_remove_msg: u32,
+        ) -> i32;
+        pub fn PostThreadMessageW(
+            id_thread: u32,
+            msg: u32,
+            w_param: usize,
+            l_param: isize,
         ) -> i32;
         pub fn TranslateMessage(lp_msg: *const Msg) -> i32;
         pub fn DispatchMessageW(lp_msg: *const Msg) -> isize;
@@ -526,12 +556,28 @@ mod win {
     }
 
     unsafe extern "system" fn mouse_proc(n_code: i32, w_param: usize, l_param: isize) -> isize {
+        let msg = w_param as u32;
+        // Fast-path WM_MOUSEMOVE / WM_MOUSEWHEEL etc. without touching the mutex.
+        if n_code < 0
+            || l_param == 0
+            || !matches!(
+                msg,
+                WM_LBUTTONDOWN
+                    | WM_RBUTTONDOWN
+                    | WM_MBUTTONDOWN
+                    | WM_XBUTTONDOWN
+                    | WM_LBUTTONUP
+                    | WM_RBUTTONUP
+                    | WM_MBUTTONUP
+                    | WM_XBUTTONUP
+            )
+        {
+            return unsafe { CallNextHookEx(0, n_code, w_param, l_param) };
+        }
         let mut next_hook = 0isize;
-        // P2-22：同键盘钩子，l_param 为空时直接放行。
-        if n_code >= 0 && l_param != 0 {
-            let msg = w_param as u32;
-            let mouse_data = unsafe { *(l_param as *const Msllhookstruct) }.mouse_data;
-            let btn = mouse_msg_to_button(msg, mouse_data);
+        let mouse_data = unsafe { *(l_param as *const Msllhookstruct) }.mouse_data;
+        let btn = mouse_msg_to_button(msg, mouse_data);
+        {
             let mut guard = hook_shared().lock().unwrap_or_else(|e| e.into_inner());
             if let Some(shared) = guard.as_mut() {
                 next_hook = shared.ms_hook;
@@ -563,26 +609,80 @@ mod win {
         unsafe { CallNextHookEx(next_hook, n_code, w_param, l_param) }
     }
 
-    /// 消息泵线程：装钩子 → 发就绪信号 → `PeekMessageW` 循环 → 退出时反注册。
+    fn sync_hooks_on_pump(module: isize) {
+        let (want_kb, want_ms, cur_kb, cur_ms) = {
+            let guard = hook_shared().lock().unwrap_or_else(|e| e.into_inner());
+            let Some(shared) = guard.as_ref() else {
+                return;
+            };
+            (
+                needs_keyboard_hook(&shared.config),
+                needs_mouse_hook(&shared.config),
+                shared.kb_hook,
+                shared.ms_hook,
+            )
+        };
+        let next_kb = match (want_kb, cur_kb) {
+            (true, 0) => unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, keyboard_proc, module, 0) },
+            (false, h) if h != 0 => {
+                unsafe { UnhookWindowsHookEx(h) };
+                0
+            }
+            _ => cur_kb,
+        };
+        let next_ms = match (want_ms, cur_ms) {
+            (true, 0) => unsafe { SetWindowsHookExW(WH_MOUSE_LL, mouse_proc, module, 0) },
+            (false, h) if h != 0 => {
+                unsafe { UnhookWindowsHookEx(h) };
+                0
+            }
+            _ => cur_ms,
+        };
+        let mut guard = hook_shared().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(shared) = guard.as_mut() {
+            shared.kb_hook = next_kb;
+            shared.ms_hook = next_ms;
+        }
+    }
+
+    /// 消息泵线程：按需装钩子 → 发就绪信号 → 阻塞 `GetMessageW` 循环 → 退出时反注册。
     /// 钩子必须在带消息循环的线程上安装，低级钩子回调跑在该线程上。
     pub fn pump_loop(
         config: HotkeyConfig,
         sender: SyncSender<HotkeyAction>,
         ready: Sender<bool>,
         stop: Arc<AtomicBool>,
+        thread_id: Arc<AtomicU32>,
     ) {
         let module = unsafe { GetModuleHandleW(std::ptr::null()) };
-        let kb_hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, keyboard_proc, module, 0) };
-        if kb_hook == 0 {
-            let _ = ready.send(false);
-            return;
-        }
-        let ms_hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, mouse_proc, module, 0) };
-        if ms_hook == 0 {
-            unsafe { UnhookWindowsHookEx(kb_hook) };
-            let _ = ready.send(false);
-            return;
-        }
+        let mut msg = Msg::default();
+        // Force creation of the thread message queue before publishing thread_id / ready.
+        unsafe { PeekMessageW(&mut msg, 0, 0, 0, 0) };
+        thread_id.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
+
+        let kb_hook = if needs_keyboard_hook(&config) {
+            let h = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, keyboard_proc, module, 0) };
+            if h == 0 {
+                let _ = ready.send(false);
+                return;
+            }
+            h
+        } else {
+            0
+        };
+        let ms_hook = if needs_mouse_hook(&config) {
+            let h = unsafe { SetWindowsHookExW(WH_MOUSE_LL, mouse_proc, module, 0) };
+            if h == 0 {
+                if kb_hook != 0 {
+                    unsafe { UnhookWindowsHookEx(kb_hook) };
+                }
+                let _ = ready.send(false);
+                return;
+            }
+            h
+        } else {
+            0
+        };
         {
             let mut guard = hook_shared().lock().unwrap_or_else(|e| e.into_inner());
             *guard = Some(HookShared {
@@ -595,19 +695,18 @@ mod win {
             });
         }
         let _ = ready.send(true);
-        let mut msg = Msg::default();
         while !stop.load(Ordering::Acquire) {
-            let has = unsafe { PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) };
-            if has != 0 {
-                if msg.message == WM_QUIT {
-                    break;
-                }
-                unsafe {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-            } else {
-                std::thread::sleep(std::time::Duration::from_millis(5));
+            let ret = unsafe { GetMessageW(&mut msg, 0, 0, 0) };
+            if ret <= 0 || stop.load(Ordering::Acquire) {
+                break;
+            }
+            if msg.message == WM_APP_RECONFIGURE {
+                sync_hooks_on_pump(module);
+                continue;
+            }
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
         }
         // 退出时反注册（任一失败不报错；`Drop` 里还有一道兜底）。
@@ -648,16 +747,22 @@ impl GlobalHotkey {
         let (tx, rx) = std::sync::mpsc::sync_channel::<HotkeyAction>(16);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<bool>();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_id = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         let stop_clone = stop.clone();
+        let thread_id_clone = thread_id.clone();
         let pump = std::thread::Builder::new()
             .name("v2-hotkey-pump".to_string())
-            .spawn(move || win::pump_loop(config, tx, ready_tx, stop_clone))
+            .spawn(move || win::pump_loop(config, tx, ready_tx, stop_clone, thread_id_clone))
             .map_err(|_| InputError::HotkeyNotReady)?;
         let installed = ready_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap_or(false);
         if !installed {
             stop.store(true, std::sync::atomic::Ordering::Release);
+            let tid = thread_id.load(std::sync::atomic::Ordering::Acquire);
+            if tid != 0 {
+                unsafe { win::PostThreadMessageW(tid, win::WM_QUIT, 0, 0) };
+            }
             let _ = pump.join();
             return Err(InputError::HotkeyNotReady);
         }
@@ -666,6 +771,7 @@ impl GlobalHotkey {
             receiver: rx,
             state: HotkeyState::new(),
             stop,
+            thread_id,
             pump: Some(pump),
         })
     }
@@ -694,6 +800,11 @@ impl GlobalHotkey {
         }
         shared.config = config;
         self.config = config;
+        drop(guard);
+        let tid = self.thread_id.load(std::sync::atomic::Ordering::Acquire);
+        if tid != 0 {
+            unsafe { win::PostThreadMessageW(tid, win::WM_APP_RECONFIGURE, 0, 0) };
+        }
         Ok(())
     }
 
@@ -740,6 +851,10 @@ impl GlobalHotkey {
 impl Drop for GlobalHotkey {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
+        let tid = self.thread_id.load(std::sync::atomic::Ordering::Acquire);
+        if tid != 0 {
+            unsafe { win::PostThreadMessageW(tid, win::WM_QUIT, 0, 0) };
+        }
         if let Some(pump) = self.pump.take() {
             let _ = pump.join();
         }
@@ -774,6 +889,7 @@ mod live_binding_tests {
             receiver,
             state: HotkeyState::new(),
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            thread_id: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
             pump: None,
         };
         hook.sync_paused(true);
@@ -963,5 +1079,36 @@ mod tests {
         assert_eq!(mouse_msg_to_button(WM_XBUTTONDOWN, 2 << 16), 6);
         assert_eq!(mouse_msg_to_button(WM_XBUTTONDOWN, 0), 0);
         assert_eq!(mouse_msg_to_button(WM_KEYDOWN, 0), 0);
+    }
+
+    #[test]
+    fn hook_selection_skips_mouse_hook_for_keyboard_only_config() {
+        let def = HotkeyConfig::default();
+        assert!(needs_keyboard_hook(&def));
+        assert!(!needs_mouse_hook(&def));
+
+        let mouse_main = HotkeyConfig {
+            virtual_key: 5,
+            is_mouse: true,
+            modifiers: 0,
+            ..def
+        };
+        assert!(!needs_keyboard_hook(&mouse_main));
+        assert!(needs_mouse_hook(&mouse_main));
+
+        let mixed_resume = HotkeyConfig {
+            resume_virtual_key: 6,
+            resume_is_mouse: true,
+            ..def
+        };
+        assert!(needs_keyboard_hook(&mixed_resume));
+        assert!(needs_mouse_hook(&mixed_resume));
+
+        let disabled = HotkeyConfig {
+            enabled: false,
+            ..mixed_resume
+        };
+        assert!(!needs_keyboard_hook(&disabled));
+        assert!(!needs_mouse_hook(&disabled));
     }
 }

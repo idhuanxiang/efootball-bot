@@ -12,7 +12,7 @@ use v2_vision::{load_image_bgra, Ep, Frame, Vision, VisionOptions};
 fn league_item_scroll() {
     common::ensure_ort_dylib();
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let dir = std::path::PathBuf::from(std::env::var_os("ITEM_FRAMES").unwrap());
+    let dir = common::resolve_item_frames_dir(&root);
     for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
         let mut cfg = AppConfig::default();
         cfg.my_league.buy_exp_boost = true;

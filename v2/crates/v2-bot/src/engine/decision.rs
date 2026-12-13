@@ -1,5 +1,7 @@
 use super::*;
 
+pub(super) const STEADY_IN_MATCH_SKIP_WAIT_MS: u64 = 350;
+
 impl BotEngine {
     // ---- 纯决策：派发 ----
 
@@ -215,7 +217,11 @@ impl BotEngine {
         // 不把旧词块/检测与新像素混用。等当前帧完成推理后，才让场景推进
         // 状态或消费队列（仅在 execute 丢弃按键会让状态机误认为已执行）。
         if obs.evidence_stale && !obs.mostly_black {
-            return BotAction::Wait(100);
+            return BotAction::Wait(if self.steady_observation_skipped {
+                STEADY_IN_MATCH_SKIP_WAIT_MS
+            } else {
+                100
+            });
         }
         if self.paused {
             // 单步：消费掉请求，跑一轮决策，本轮结束后仍处于暂停。

@@ -141,7 +141,7 @@ export const SCHEMA_DEFAULTS: AppConfig = {
   Schedule: { Enabled: false, StartTime: "09:00", EndTime: "23:30", DailyCapHours: 6, DriftMinutes: 20 },
   PostMatchActivity: { AutoAdvanceWeeklyTasks: false },
   VisionSidecar: { ModelsDir: "", Ep: "auto" },
-  OcrPerf: { DetLimitSideLength: 0, LineReread: false },
+  OcrPerf: { DetLimitSideLength: 0, LineReread: false, DesktopSmoothMode: false },
   Pad: { Backend: 1 },
   HidHide: { HidePhysicalGamepad: true },
   Notify: {
@@ -204,6 +204,7 @@ export const ROW_TAB: Record<string, SettingsTabId> = {
   "ocr-engine": "capture",
   "ocr-interval": "capture",
   "ocr-perf": "capture",
+  "desktop-smooth-mode": "capture",
   "preview-interval": "capture",
   motion: "capture",
   "pad-backend": "pad",

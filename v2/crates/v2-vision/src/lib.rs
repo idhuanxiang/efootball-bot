@@ -344,6 +344,8 @@ pub struct VisionOptions {
     pub prefer_int8: bool,
     /// PP-OCRv6 模型档位（默认 Tiny，与 `AppConfig.ocr_tier` 一致）。
     pub tier: OcrModelTier,
+    /// 桌面流畅优先（低占用模式）：限制 CPU 推理线程上限并关闭 ONNX 忙等自旋。
+    pub low_cpu_impact: bool,
 
 }
 
@@ -355,6 +357,7 @@ impl Default for VisionOptions {
             max_lines: REREAD_DEFAULT_MAX_LINES,
             prefer_int8: true,
             tier: OcrModelTier::Tiny,
+            low_cpu_impact: false,
         }
     }
 }
@@ -468,6 +471,7 @@ fn load_ocr_with_int8_ladder(
     threads: usize,
     prefer_int8: bool,
     tier: OcrModelTier,
+    intra_op_spinning: bool,
 ) -> (Option<rust_ocr::RustOcr>, bool) {
     if !Path::new(&paths.det).exists() || !Path::new(&paths.rec).exists() {
         return (None, false);
@@ -509,6 +513,7 @@ fn load_ocr_with_int8_ladder(
                 det_limit,
                 threads,
                 tier == OcrModelTier::Tiny,
+                intra_op_spinning,
             )
         });
         match result {
@@ -593,7 +598,12 @@ impl Vision {
         ep: Ep,
         options: VisionOptions,
     ) -> Result<Self, Box<dyn Error>> {
-        Self::from_models_dir_with_threads(dir, ep, options, inference_threads())
+        let threads = if options.low_cpu_impact {
+            inference_threads().min(4)
+        } else {
+            inference_threads()
+        };
+        Self::from_models_dir_with_threads(dir, ep, options, threads)
     }
 
     /// Explicit CPU budget for controlled offline comparisons.
@@ -658,6 +668,7 @@ impl Vision {
                 };
                 let (engine, int8) = load_ocr_with_int8_ladder(
                     selected, &dir, det_limit_for(tier), threads, options.prefer_int8, tier,
+                    !options.low_cpu_impact,
                 );
                 engine.map(|engine| (engine, int8))
             },
@@ -672,7 +683,10 @@ impl Vision {
         }
         let yolo_ep = yolo.as_ref().map(|engine| engine.effective_ep);
         let ocr_ep = ocr.as_ref().map(|_| Ep::Cpu);
-        let diagnostic = ep_diagnostic_line(ep, yolo_ep, ocr_ep, det_limit, threads, ocr_int8);
+        let mut diagnostic = ep_diagnostic_line(ep, yolo_ep, ocr_ep, det_limit, threads, ocr_int8);
+        if options.low_cpu_impact {
+            diagnostic.push_str(" smooth=true");
+        }
         eprintln!("{diagnostic}");
         let vision = Self {
             yolo,

@@ -406,6 +406,20 @@ impl Feed {
         );
     }
 
+    /// 会话外直接按当前配置发送一条通知（如 Steam 换号/任务队列终态），
+    /// 仍遵守对应 `On*` 开关、双通道开关与每日配额。
+    #[allow(dead_code)]
+    pub fn notify_with_config(&self, cfg: &AppConfig, kind: NotifyKind, title: &str, detail: &str) {
+        if !kind_enabled(cfg, kind) {
+            return;
+        }
+        if cfg.notify.webhook_url.trim().is_empty() && !cfg.notify.system_notifications {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        do_send(&mut st, cfg, kind, title, detail, NoticeTime::now(), false);
+    }
+
     fn enqueue(&self, kind: NotifyKind, title: &str, detail: &str, now: SystemTime) {
         let state = Arc::clone(&self.state);
         enqueue_at(&state, kind, title, detail, NoticeTime { wall: now, monotonic: Instant::now() });
@@ -975,5 +989,28 @@ mod tests {
         let out = truncate_resp(&long_cn);
         assert!(out.ends_with('…'));
         assert_eq!(out.chars().count(), 81);
+    }
+
+    #[test]
+    fn notify_with_config_respects_toggles_without_active_session() {
+        let feed = Feed::new();
+        let sent = Arc::new(Mutex::new(Vec::<(NotifyKind, String, String)>::new()));
+        let sent2 = Arc::clone(&sent);
+        feed.set_send_hook(Arc::new(move |k, t, b| {
+            sent2.lock().unwrap().push((k, t, b));
+        }));
+
+        let mut cfg = AppConfig::default();
+        cfg.notify.on_stop = false;
+        feed.notify_with_config(&cfg, NotifyKind::Stop, "■ 队列已完成", "全部完成");
+        assert!(sent.lock().unwrap().is_empty(), "on_stop=false 时不应发送");
+
+        cfg.notify.on_stop = true;
+        feed.notify_with_config(&cfg, NotifyKind::Stop, "■ 队列已完成", "全部完成");
+        let got = sent.lock().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, NotifyKind::Stop);
+        assert_eq!(got[0].1, "■ 队列已完成");
+        assert_eq!(got[0].2, "全部完成");
     }
 }

@@ -338,13 +338,23 @@ impl BotHost {
             cfg_for_notify,
             Arc::new(move || {
                 let st = lock(&state_for_summary);
-                format!(
-                    "状态：{} · 场次 {}（关键 {}）· 满级 {}",
-                    if st.running { "运行中" } else { "已停" },
-                    st.matches_done,
-                    st.key_matches,
-                    st.maxed_count
-                )
+                let mut parts = vec![
+                    format!("状态：{}", if st.running { "运行中" } else { "已停" }),
+                    format!("场次 {}（关键 {}）", st.matches_done, st.key_matches),
+                    format!("满级 {}", st.maxed_count),
+                ];
+                if let Some(screen) = st.last_screen.as_deref().filter(|s| !s.is_empty()) {
+                    parts.push(format!("画面：{screen}"));
+                }
+                if let Some(action) = st.last_action.as_deref().filter(|s| !s.is_empty()) {
+                    parts.push(format!("动作：{action}"));
+                }
+                if !st.running {
+                    if let Some(reason) = st.stop_reason.as_deref().filter(|s| !s.is_empty()) {
+                        parts.push(format!("原因：{reason}"));
+                    }
+                }
+                parts.join(" · ")
             }),
             Arc::new(|level, msg| {
                 // 推送层的 warn 回落到运行日志（不递归进 Feed）。

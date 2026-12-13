@@ -16,3 +16,20 @@ pub fn ensure_ort_dylib() {
         }
     });
 }
+
+/// Resolve the 3-frame item scroll directory: `ITEM_FRAMES` env var first, then
+/// the repo-local drop-in folder `tests/EfootballBot.Tests/TestData/replay/item_scroll`.
+#[allow(dead_code)]
+pub fn resolve_item_frames_dir(root: &std::path::Path) -> std::path::PathBuf {
+    if let Some(dir) = std::env::var_os("ITEM_FRAMES").filter(|v| !v.is_empty()) {
+        return std::path::PathBuf::from(dir);
+    }
+    let drop_in = root.join("tests/EfootballBot.Tests/TestData/replay/item_scroll");
+    if drop_in.is_dir() {
+        return drop_in;
+    }
+    panic!(
+        "ITEM_FRAMES is not set and repo-local drop-in directory does not exist: {}",
+        drop_in.display()
+    );
+}

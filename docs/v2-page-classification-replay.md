@@ -97,3 +97,15 @@
    - 在 `v2/crates/v2-bot/src/scenarios/my_league.rs` 的 `ItemAim::step` 中补充 `has_target_multiplier_text(obs, want)`：当画面存在 OCR 词块时，经验加成目标（`4 -> 2x`、`5 -> 3x`、`6 -> 4x`）必须同时见对应倍率文字才允许 `Confirm`，避免仅凭 `row == 6` 或右侧价格误确认。
 2. **`比赛历史` 跨页兜底排除（已修复）**：
    - 在 `scenarios/mod.rs::classify_menu` 与 `match_brain.rs::MatchBrain::classify_with_probes` 的 `btn_back >= 1` 联赛兜底中显式排除 `比赛历史`，消除 `weekly/weekly_match_history.png` 被误判为 `LeaguePage` 的风险；核验 `keymatch_cancel_focused.png` 为单按钮「取消」裁切图后，基线 `classify_menu` 在 Tiny 与 Small 下均达到 **28/28** 全命中。
+
+## 6. CI 门禁接入与实机样本补齐约定
+
+1. **已接入 `tools/run_v2_replay_gate.ps1` 的门禁测试**：
+   - 除既有的 6 条 `release_replay_*` 之外，现已将 `page_classification_replay` 的全部 4 条测试（`baseline_real_testdata_manifest_tiny_and_small`、`synthetic_4x_scroll_separates_page_focus_and_navigation`、`synthetic_4x_edge_cases_never_confirm_from_price_popup_insufficient_or_stale`、`synthetic_insufficient_points_and_transition_residual_frames`）纳入必跑门禁；任意缺失或跳过均会让门禁失败。
+   - `.github/workflows/v2-ci.yml` 的 `push.paths` 与 `pull_request.paths` 已监听 `tools/run_v2_replay_gate.ps1`。
+2. **`ITEM_FRAMES` 仓库内落盘回退路径**：
+   - `item_scroll.rs` 与 `shop_pad_replay.rs` 现通过 `common::resolve_item_frames_dir` 优先读取 `ITEM_FRAMES` 环境变量，未设置时自动回退至 `tests/EfootballBot.Tests/TestData/replay/item_scroll/`。
+3. **待补充的脱敏实机截图清单**（未拿到真实游戏截图前严禁用合成图替代）：
+   - 连续 3 帧物品滚动：`tests/EfootballBot.Tests/TestData/replay/item_scroll/{first,three,four}.png`（对应首屏、高亮 3×、高亮 4×，脱敏要求：裁剪或涂黑左下角用户名/队名/账号 ID 与右上角资产余额敏感信息）。
+   - `积分不足` 弹窗实机帧：`tests/EfootballBot.Tests/TestData/replay/item_scroll/insufficient_points.png`。
+   - 切页残帧实机帧：`tests/EfootballBot.Tests/TestData/replay/item_scroll/transition_residual.png`。

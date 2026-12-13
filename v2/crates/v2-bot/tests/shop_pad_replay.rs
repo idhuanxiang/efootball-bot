@@ -44,7 +44,7 @@ fn delayed_scroll_does_not_repeat_the_direction_or_confirm_3x() {
 fn replay(delayed: bool) {
     common::ensure_ort_dylib();
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let dir = std::path::PathBuf::from(std::env::var_os("ITEM_FRAMES").unwrap());
+    let dir = common::resolve_item_frames_dir(&root);
     for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
         let mut cfg = AppConfig::default();
         cfg.my_league.buy_exp_boost = true;

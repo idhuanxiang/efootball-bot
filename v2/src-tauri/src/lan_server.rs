@@ -517,29 +517,282 @@ fn json_err(msg: &str) -> String {
 }
 
 fn status_page() -> &'static str {
-    r#"<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8"><title>eFootball Bot v2 · LAN 监控</title></head>
-<body><h1>eFootball Bot v2</h1>
-<p>局域网访问请单独输入监控令牌，不要在公共网络使用。</p>
-<p><input id="token" type="password" autocomplete="off" aria-label="监控令牌"><button id="connect">连接</button></p>
-<p><button onclick="cmd('pause')">暂停</button> <button onclick="cmd('resume')">继续</button> <button onclick="cmd('stop')">停止</button> <button onclick="cmd('step')">单步</button></p>
-<pre id="log"></pre>
+    r#"<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>eFootball Bot v2 · LAN 监控</title>
+<style>
+:root{--bg:#0f172a;--card:#1e293b;--border:#334155;--text:#e2e8f0;--muted:#94a3b8;--accent:#38bdf8;--ok:#22c55e;--warn:#f59e0b;--err:#ef4444;--btn:#334155;--btn-hover:#475569;--code:#0b1120}
+@media (prefers-color-scheme: light){:root{--bg:#f8fafc;--card:#ffffff;--border:#cbd5e1;--text:#0f172a;--muted:#64748b;--accent:#0284c7;--ok:#16a34a;--warn:#d97706;--err:#dc2626;--btn:#e2e8f0;--btn-hover:#cbd5e1;--code:#f1f5f9}}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Microsoft YaHei",sans-serif;background:var(--bg);color:var(--text);line-height:1.5}
+.wrap{max-width:960px;margin:0 auto;display:flex;flex-direction:column;gap:12px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:14px 16px}
+.head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px}
+.title{margin:0;font-size:1.15rem;font-weight:600}
+.badges{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.badge{display:inline-flex;align-items:center;padding:2px 10px;border-radius:999px;font-size:.82rem;font-weight:600;border:1px solid var(--border);background:var(--code);color:var(--muted)}
+.badge.ok{color:var(--ok);border-color:var(--ok)}
+.badge.warn{color:var(--warn);border-color:var(--warn)}
+.badge.err{color:var(--err);border-color:var(--err)}
+.badge.info{color:var(--accent);border-color:var(--accent)}
+.hint{margin:6px 0 10px;font-size:.85rem;color:var(--muted)}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+input[type=password]{flex:1;min-width:160px;padding:7px 10px;border-radius:6px;border:1px solid var(--border);background:var(--code);color:var(--text);font-size:.9rem}
+button{padding:7px 13px;border-radius:6px;border:1px solid var(--border);background:var(--btn);color:var(--text);font-size:.88rem;cursor:pointer}
+button:hover{background:var(--btn-hover)}
+.banner{display:none;padding:10px 14px;border-radius:8px;border:1px solid var(--err);background:rgba(239,68,68,.12);color:var(--err);font-size:.9rem}
+.banner.show{display:block}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px}
+.kv{padding:8px 10px;border-radius:8px;background:var(--code);border:1px solid var(--border)}
+.kv .k{font-size:.78rem;color:var(--muted)}
+.kv .v{font-size:.95rem;font-weight:600;margin-top:2px;word-break:break-word}
+.section-title{margin:0 0 10px;font-size:.95rem;font-weight:600;color:var(--muted)}
+.issue-box{border-left:3px solid var(--warn);padding:8px 12px;background:var(--code);border-radius:6px}
+.issue-box.err{border-left-color:var(--err)}
+.issue-box.ok{border-left-color:var(--ok)}
+.issue-summary{cursor:pointer;font-weight:500;word-break:break-word}
+.issue-detail{margin-top:8px;font-size:.86rem;color:var(--muted);white-space:pre-wrap;word-break:break-word}
+.logs{max-height:300px;overflow:auto;display:flex;flex-direction:column;gap:4px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.82rem}
+.log-row{display:flex;gap:8px;align-items:flex-start;padding:4px 6px;border-radius:4px;background:var(--code)}
+.log-ts{color:var(--muted);white-space:nowrap}
+.log-lvl{font-weight:700;min-width:44px;text-transform:uppercase}
+.log-lvl.error{color:var(--err)}
+.log-lvl.warn{color:var(--warn)}
+.log-lvl.info{color:var(--accent)}
+.log-msg{flex:1;word-break:break-word;white-space:pre-wrap}
+pre{margin:8px 0 0;padding:10px;border-radius:6px;background:var(--code);overflow:auto;font-size:.8rem;max-height:260px}
+</style></head>
+<body><div class="wrap">
+<div class="card">
+  <div class="head">
+    <h1 class="title">eFootball Bot v2 · LAN 监控</h1>
+    <div class="badges">
+      <span id="state-badge" class="badge">连接中</span>
+      <span id="rotation-badge" class="badge info" style="display:none">换号队列中</span>
+    </div>
+  </div>
+  <p class="hint">局域网访问请单独输入监控令牌，不要在公共网络使用。</p>
+  <div class="row" style="margin-bottom:8px">
+    <input id="token" type="password" autocomplete="off" aria-label="监控令牌" placeholder="输入监控令牌（本机查看可留空）">
+    <button id="connect" type="button">连接</button>
+  </div>
+  <div class="row">
+    <button type="button" onclick="cmd('pause')">暂停</button>
+    <button type="button" onclick="cmd('resume')">继续</button>
+    <button type="button" onclick="cmd('stop')">停止</button>
+    <button type="button" onclick="cmd('step')">单步</button>
+  </div>
+</div>
+
+<div id="err-banner" class="banner" role="alert"></div>
+
+<section class="card" aria-label="状态与当前步骤">
+  <h2 class="section-title">状态与当前步骤</h2>
+  <div class="grid">
+    <div class="kv"><div class="k">运行模块</div><div id="v-scenario" class="v">-</div></div>
+    <div class="kv"><div class="k">场次 / 关键 / 跳过</div><div id="v-matches" class="v">0 / 0 / 0</div></div>
+    <div class="kv"><div class="k">满级检出</div><div id="v-maxed" class="v">0</div></div>
+    <div class="kv"><div class="k">捕获 / OCR</div><div id="v-engine" class="v">-</div></div>
+    <div class="kv"><div class="k">当前画面</div><div id="v-screen" class="v">-</div></div>
+    <div class="kv"><div class="k">当前步骤</div><div id="v-action" class="v">-</div></div>
+  </div>
+  <div id="stop-reason-wrap" class="kv" style="margin-top:10px;display:none">
+    <div class="k">停机原因</div>
+    <div id="v-stop-reason" class="v"></div>
+  </div>
+</section>
+
+<section class="card" aria-label="最近异常">
+  <h2 class="section-title">最近异常</h2>
+  <div id="issue-container" class="issue-box ok">
+    <span id="issue-empty">暂无异常记录</span>
+  </div>
+</section>
+
+<section class="card" aria-label="最近日志">
+  <h2 class="section-title">最近日志</h2>
+  <div id="log-list" class="logs"><div class="hint">等待加载日志…</div></div>
+</section>
+
+<details class="card">
+  <summary style="cursor:pointer;font-size:.9rem;color:var(--muted)">原始状态 JSON</summary>
+  <pre id="raw">{}</pre>
+</details>
+</div>
 <script>
 let token = '';
 function headers() { return token ? {'X-Token-Encoded': encodeURIComponent(token)} : {}; }
-async function show(path, options) {
-    try {
-        const r = await fetch(path, {...options, cache:'no-store'});
-        document.getElementById('log').textContent = await r.text();
-    } catch (_) { document.getElementById('log').textContent = '连接失败'; }
+function setText(id, val) {
+    const el = document.getElementById(id);
+    if (el) el.textContent = val;
+}
+function showError(msg) {
+    const b = document.getElementById('err-banner');
+    if (!b) return;
+    if (msg) {
+        b.textContent = msg;
+        b.classList.add('show');
+    } else {
+        b.textContent = '';
+        b.classList.remove('show');
+    }
+}
+function statusPhase(s) {
+    if (s.stop_pending) return ['停止中', 'warn'];
+    if (s.paused) return ['已暂停', 'warn'];
+    if (s.running) return [s.session_phase === 'preparing' ? '准备中' : '运行中', 'ok'];
+    if (s.last_error) return ['异常停止', 'err'];
+    return ['已停止', ''];
+}
+function pickIssue(s) {
+    if (s.recent_issue && s.recent_issue.message) {
+        const prefix = s.recent_issue.ts ? '[' + s.recent_issue.ts + '] ' : '';
+        return { level: s.recent_issue.level || 'warn', text: prefix + s.recent_issue.message };
+    }
+    if (s.last_error) {
+        return { level: 'error', text: s.last_error };
+    }
+    if (Array.isArray(s.warnings) && s.warnings.length > 0 && s.warnings[0]) {
+        return { level: 'warn', text: s.warnings[0] };
+    }
+    return null;
+}
+function renderIssue(issue) {
+    const box = document.getElementById('issue-container');
+    if (!box) return;
+    box.replaceChildren();
+    if (!issue) {
+        box.className = 'issue-box ok';
+        const span = document.createElement('span');
+        span.textContent = '暂无异常记录';
+        box.appendChild(span);
+        return;
+    }
+    box.className = 'issue-box ' + (issue.level === 'error' ? 'err' : '');
+    const text = String(issue.text || '');
+    if (text.length > 90 || text.includes('\n')) {
+        const details = document.createElement('details');
+        const summary = document.createElement('summary');
+        summary.className = 'issue-summary';
+        summary.textContent = text.slice(0, 90).replace(/\n+/g, ' ') + '…（点击展开）';
+        const body = document.createElement('div');
+        body.className = 'issue-detail';
+        body.textContent = text;
+        details.appendChild(summary);
+        details.appendChild(body);
+        box.appendChild(details);
+    } else {
+        const span = document.createElement('span');
+        span.textContent = text;
+        box.appendChild(span);
+    }
+}
+function renderStatus(s) {
+    const badge = document.getElementById('state-badge');
+    const [label, cls] = statusPhase(s);
+    badge.textContent = label;
+    badge.className = 'badge' + (cls ? ' ' + cls : '');
+    const rot = document.getElementById('rotation-badge');
+    rot.style.display = s.steam_rotation_active ? 'inline-flex' : 'none';
+    setText('v-scenario', s.active_scenario || '-');
+    setText('v-matches', (s.matches_done || 0) + ' / ' + (s.key_matches || 0) + ' / ' + (s.skipped_matches || 0));
+    setText('v-maxed', String(s.maxed_count || 0));
+    const cap = s.capture_active || '-';
+    const ocr = s.ocr_tier_active || '-';
+    setText('v-engine', cap + ' / ' + ocr);
+    setText('v-screen', s.current_screen || '-');
+    setText('v-action', s.last_action || '-');
+    const stopWrap = document.getElementById('stop-reason-wrap');
+    if (s.stop_reason) {
+        stopWrap.style.display = 'block';
+        setText('v-stop-reason', s.stop_reason);
+    } else {
+        stopWrap.style.display = 'none';
+        setText('v-stop-reason', '');
+    }
+    renderIssue(pickIssue(s));
+    setText('raw', JSON.stringify(s, null, 2));
+}
+function renderLogs(entries) {
+    const list = document.getElementById('log-list');
+    if (!list) return;
+    list.replaceChildren();
+    if (!Array.isArray(entries) || entries.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'hint';
+        empty.textContent = '暂无日志';
+        list.appendChild(empty);
+        return;
+    }
+    for (const entry of entries.slice().reverse()) {
+        const row = document.createElement('div');
+        row.className = 'log-row';
+        const ts = document.createElement('span');
+        ts.className = 'log-ts';
+        const rawTs = String(entry.ts || '');
+        ts.textContent = rawTs.length >= 19 ? rawTs.slice(11, 19) : rawTs;
+        const lvl = document.createElement('span');
+        const levelName = String(entry.level || 'info').toLowerCase();
+        lvl.className = 'log-lvl ' + (levelName === 'error' || levelName === 'warn' ? levelName : 'info');
+        lvl.textContent = levelName;
+        const msg = document.createElement('span');
+        msg.className = 'log-msg';
+        msg.textContent = String(entry.message || '');
+        row.appendChild(ts);
+        row.appendChild(lvl);
+        row.appendChild(msg);
+        list.appendChild(row);
+    }
+}
+async function fetchJson(path, options) {
+    const r = await fetch(path, {...options, cache: 'no-store'});
+    const txt = await r.text();
+    let data = null;
+    try { data = JSON.parse(txt); } catch (_) {}
+    if (!r.ok) {
+        const msg = (data && data.error) ? data.error : ('HTTP ' + r.status);
+        throw new Error(msg);
+    }
+    return data;
 }
 async function cmd(a) {
-    await show('/api/command', {method:'POST',headers:{...headers(),'Content-Type':'application/json'},body:JSON.stringify({action:a})});
+    try {
+        const status = await fetchJson('/api/command', {
+            method: 'POST',
+            headers: {...headers(), 'Content-Type': 'application/json'},
+            body: JSON.stringify({action: a})
+        });
+        showError('');
+        if (status) renderStatus(status);
+        await refreshLogs();
+    } catch (e) {
+        showError('操作失败：' + (e && e.message ? e.message : '连接失败'));
+    }
 }
-async function refresh() { await show('/api/status', {headers:headers()}); }
+async function refreshLogs() {
+    try {
+        const logs = await fetchJson('/api/log?limit=40', {headers: headers()});
+        renderLogs(logs);
+    } catch (_) {}
+}
+async function refresh() {
+    try {
+        const status = await fetchJson('/api/status', {headers: headers()});
+        showError('');
+        if (status) renderStatus(status);
+        await refreshLogs();
+    } catch (e) {
+        setText('state-badge', '未连接');
+        document.getElementById('state-badge').className = 'badge err';
+        showError(e && e.message ? e.message : '连接失败');
+    }
+}
 document.getElementById('connect').onclick = () => {
-    const field = document.getElementById('token'); token = field.value; field.value = ''; refresh();
+    const field = document.getElementById('token');
+    token = field.value;
+    field.value = '';
+    refresh();
 };
-setInterval(refresh, 2000); refresh();
+setInterval(refresh, 2000);
+refresh();
 </script></body></html>"#
 }
 
@@ -688,6 +941,25 @@ mod tests {
             .and_then(|c| c.parse().ok())
             .unwrap_or(0);
         assert_eq!(code, 200, "拆包 POST body 应被完整读取：{out}");
+        srv.stop();
+    }
+
+    #[test]
+    fn lan_landing_shell_contains_step_issue_and_log_sections() {
+        let host = BotHost::new();
+        let mut srv = LanServer::start(host.lan_control(), 0, "SecretToken99".to_string())
+            .expect("应能起 LAN 服务");
+        let (code, html) = get(srv.port(), "/", None);
+        assert_eq!(code, 200);
+        assert!(html.contains("监控令牌"));
+        assert!(html.contains("状态与当前步骤"));
+        assert!(html.contains("最近异常"));
+        assert!(html.contains("最近日志"));
+        assert!(!html.contains("SecretToken99"));
+
+        let (log_code, log_body) = get(srv.port(), "/api/log?limit=10", None);
+        assert_eq!(log_code, 200);
+        assert!(log_body.trim_start().starts_with('['));
         srv.stop();
     }
 }

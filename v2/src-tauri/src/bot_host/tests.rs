@@ -224,12 +224,12 @@ fn notify_watcher_reports_match_starts() {
     // Feed 未 session_start 时事件方法为空操作，只验计数逻辑。
     let feed = Feed::new();
     let mut w = NotifyWatcher::from_state(&HostState::default());
-    assert_eq!(w.observe(&feed, 0, 0, 0, 0, false, None), 0);
-    assert_eq!(w.observe(&feed, 0, 0, 0, 1, false, None), 1);
-    assert_eq!(w.observe(&feed, 0, 0, 0, 1, false, None), 0);
-    assert_eq!(w.observe(&feed, 0, 0, 0, 3, false, None), 2);
+    assert_eq!(w.observe(&feed, 0, 0, 0, 0, false, None, None), 0);
+    assert_eq!(w.observe(&feed, 0, 0, 0, 1, false, None, None), 1);
+    assert_eq!(w.observe(&feed, 0, 0, 0, 1, false, None, None), 0);
+    assert_eq!(w.observe(&feed, 0, 0, 0, 3, false, None, None), 2);
     // 开赛计数不影响场次/满级 watch：场次上涨仍走 match_done 路径（无 panic 即过）。
-    assert_eq!(w.observe(&feed, 1, 0, 0, 3, false, None), 0);
+    assert_eq!(w.observe(&feed, 1, 0, 0, 3, false, None, None), 0);
 }
 
 #[test]
@@ -524,6 +524,22 @@ fn session_terminal_reports_the_engine_trigger_without_reusing_an_old_error() {
     let (_, manual) = session_terminal_line(&st, StopReason::UserStop);
     assert!(manual.contains("原因=用户停止"));
     assert!(!manual.contains("进度保护"));
+}
+
+#[test]
+fn format_stop_notice_includes_reason_only_when_present() {
+    assert_eq!(
+        NotifyWatcher::format_stop_notice(None, 4, 1, 2),
+        "场次 4（关键 1）· 满级 2"
+    );
+    assert_eq!(
+        NotifyWatcher::format_stop_notice(Some("   "), 4, 1, 2),
+        "场次 4（关键 1）· 满级 2"
+    );
+    assert_eq!(
+        NotifyWatcher::format_stop_notice(Some("用户手动停止"), 4, 1, 2),
+        "原因：用户手动停止 · 场次 4（关键 1）· 满级 2"
+    );
 }
 
 /// G31：一次启停在文件里留下配对的会话开始/终态行（Linux 走降级循环，

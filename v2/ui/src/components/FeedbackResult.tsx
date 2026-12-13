@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { friendlyInvokeError, openPath, openUrl, type DiagReport, type ManualStopReport } from "../api";
+import { extractTriageHint } from "../triageSummary";
 import { GhostButton } from "./ui";
 
 export const NEW_ISSUE = "https://github.com/idhuanxiang/efootball-bot/issues/new";
@@ -7,6 +8,7 @@ export const NEW_ISSUE = "https://github.com/idhuanxiang/efootball-bot/issues/ne
 export default function FeedbackResult({ report }: { report: DiagReport | ManualStopReport }) {
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
+  const triageHint = extractTriageHint(report.summary);
   const run = async (action: "copy" | "folder" | "issue") => {
     setBusy(true);
     setMessage("");
@@ -34,6 +36,22 @@ export default function FeedbackResult({ report }: { report: DiagReport | Manual
       {report.summary && (
         <div className="select-text whitespace-pre-wrap break-words rounded-lg p-3" style={{ background: "var(--side-left)" }}>
           {report.summary}
+        </div>
+      )}
+      {triageHint && (
+        <div
+          className="rounded-lg p-3 text-xs leading-5"
+          style={{
+            background: "color-mix(in srgb, var(--accent) 10%, var(--side-left))",
+            border: "1px solid color-mix(in srgb, var(--accent) 35%, transparent)",
+          }}
+        >
+          <p className="font-semibold" style={{ color: "var(--text-primary)" }}>
+            初步排查建议：{triageHint.title}
+          </p>
+          <p className="mt-1" style={{ color: "var(--text-secondary)" }}>
+            {triageHint.advice}
+          </p>
         </div>
       )}
       <p className="select-text break-all">{report.zip_path}</p>

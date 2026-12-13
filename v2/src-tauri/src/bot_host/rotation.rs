@@ -372,49 +372,71 @@ mod runner {
                     }))
                     .unwrap_or_else(|_| Err("队列后台异常退出".into()));
                     host.notify.session_stop();
-                    let mut st = lock(&host.state);
-                    if st
-                        .rotation_owner
-                        .as_ref()
-                        .is_some_and(|x| Arc::ptr_eq(x, &token))
+                    let mut terminal_notice: Option<(crate::notifier::NotifyKind, &'static str, String)> = None;
                     {
-                        st.rotation_owner = None;
-                        st.rotation_game_account = None;
-                        let (phase, message) = if token.load(Ordering::Acquire) {
-                            (
-                                "stopped",
-                                format!(
-                                    "队列收到停止请求：已完成 {} 个账号，已跳过 {} 个账号",
-                                    st.rotation_view.completed_accounts.len(),
-                                    st.rotation_view.skipped_accounts.len()
-                                ),
-                            )
-                        } else {
-                            match result {
-                                Ok(()) if !switch_accounts => {
-                                    ("complete", "当前账号的任务已全部完成，挂机已停止".into())
-                                }
-                                Ok(()) if st.rotation_view.skipped_accounts.is_empty() => {
-                                    ("complete", "所有账号的任务已完成，挂机已停止".into())
-                                }
-                                Ok(()) => (
-                                    "complete",
+                        let mut st = lock(&host.state);
+                        if st
+                            .rotation_owner
+                            .as_ref()
+                            .is_some_and(|x| Arc::ptr_eq(x, &token))
+                        {
+                            st.rotation_owner = None;
+                            st.rotation_game_account = None;
+                            let (phase, message) = if token.load(Ordering::Acquire) {
+                                (
+                                    "stopped",
                                     format!(
-                                        "挂机已停止：完成 {} 个账号，跳过 {} 个不可运行的账号。",
+                                        "队列收到停止请求：已完成 {} 个账号，已跳过 {} 个账号",
                                         st.rotation_view.completed_accounts.len(),
                                         st.rotation_view.skipped_accounts.len()
                                     ),
-                                ),
-                                Err(e) => ("failed", format!("队列已停止：{e}")),
+                                )
+                            } else {
+                                match result {
+                                    Ok(()) if !switch_accounts => {
+                                        ("complete", "当前账号的任务已全部完成，挂机已停止".into())
+                                    }
+                                    Ok(()) if st.rotation_view.skipped_accounts.is_empty() => {
+                                        ("complete", "所有账号的任务已完成，挂机已停止".into())
+                                    }
+                                    Ok(()) => (
+                                        "complete",
+                                        format!(
+                                            "挂机已停止：完成 {} 个账号，跳过 {} 个不可运行的账号。",
+                                            st.rotation_view.completed_accounts.len(),
+                                            st.rotation_view.skipped_accounts.len()
+                                        ),
+                                    ),
+                                    Err(e) => ("failed", format!("队列已停止：{e}")),
+                                }
+                            };
+                            st.rotation_view.phase = phase;
+                            st.rotation_view.message = message.clone();
+                            if phase == "failed" {
+                                st.note_error(format!("[Steam 换号] {message}"));
+                                terminal_notice = Some((
+                                    crate::notifier::NotifyKind::Error,
+                                    "‼ 队列/换号异常停止",
+                                    message,
+                                ));
+                            } else {
+                                st.push_log("info", format!("[Steam 换号] {message}"));
+                                let title = if phase == "complete" {
+                                    "■ 队列/换号已完成"
+                                } else {
+                                    "■ 队列/换号已停止"
+                                };
+                                terminal_notice = Some((
+                                    crate::notifier::NotifyKind::Stop,
+                                    title,
+                                    message,
+                                ));
                             }
-                        };
-                        st.rotation_view.phase = phase;
-                        st.rotation_view.message = message.clone();
-                        if phase == "failed" {
-                            st.note_error(format!("[Steam 换号] {message}"));
-                        } else {
-                            st.push_log("info", format!("[Steam 换号] {message}"));
                         }
+                    }
+                    if let Some((kind, title, message)) = terminal_notice {
+                        let cfg = host.load_config();
+                        host.notify.notify_with_config(&cfg, kind, title, &message);
                     }
                 });
             if let Err(e) = spawned {
