@@ -4,8 +4,10 @@ import {
   friendlyInvokeError,
   getConfig,
   listLogFiles,
+  manualSampleStatus,
   notifyTest,
   openPath,
+  openSamplingDir,
   padBackendStatus,
   proxyInstall,
   proxyRemove,
@@ -13,7 +15,7 @@ import {
   patchConfig,
   systemNotifyTest,
 } from "../api";
-import type { AppConfig, PadBackendStatus } from "../api";
+import type { AppConfig, ManualSampleStatus, PadBackendStatus } from "../api";
 import { useTheme } from "../theme";
 import { rememberTheme, THEME_NAME_TO_ID } from "../theme";
 import { useMotion } from "../motion";
@@ -117,6 +119,7 @@ export default function SettingsPage({
   const [samplingMsg, setSamplingMsg] = useState<string | null>(null);
   const [samplingBusy, setSamplingBusy] = useState(false);
   const [manualSampleBusy, setManualSampleBusy] = useState(false);
+  const [manualSampleState, setManualSampleState] = useState<ManualSampleStatus | null>(null);
   // H9 打开日志文件夹
   const [logFolderMsg, setLogFolderMsg] = useState<string | null>(null);
   const [logFolderBusy, setLogFolderBusy] = useState(false);
@@ -500,30 +503,33 @@ export default function SettingsPage({
     }
   };
 
+  const refreshManualSampleStatus = useCallback(async () => {
+    try {
+      const next = await manualSampleStatus();
+      setManualSampleState(next);
+    } catch {
+      // 非 Tauri 预览或暂不可达时静默忽略，不打断设置页。
+    }
+  }, []);
+
+  const showDeveloperSection =
+    Boolean(onlySections?.includes("开发者")) || focusSection === "开发者";
+
+  useEffect(() => {
+    if (!showDeveloperSection) return;
+    void refreshManualSampleStatus();
+    const timer = window.setInterval(() => {
+      void refreshManualSampleStatus();
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [showDeveloperSection, refreshManualSampleStatus]);
+
   const onOpenSamplingDir = async () => {
     setSamplingBusy(true);
     setSamplingMsg(null);
     try {
-      const files = await listLogFiles();
-      const first = files[0]?.path ?? "";
-      const i = Math.max(first.lastIndexOf("/"), first.lastIndexOf("\\"));
-      // 日志在 data/logs 下；data 目录 = 日志目录的上级。
-      const logsDir = i > 0 ? first.slice(0, i) : "";
-      const j = Math.max(logsDir.lastIndexOf("/"), logsDir.lastIndexOf("\\"));
-      const dataDir = j > 0 ? logsDir.slice(0, j) : "";
-      if (!dataDir) throw new Error("暂无日志文件，无法定位 data 目录");
-      try {
-        const r = await openPath(`${dataDir}/captures`, false);
-        setSamplingMsg(r.message || "已打开采样目录（data/captures）");
-      } catch {
-        try {
-          const r = await openPath(`${dataDir}/suspicious`, false);
-          setSamplingMsg(`captures 不存在，已打开可疑帧目录：${r.message || ""}`);
-        } catch {
-          const r = await openPath(dataDir, false);
-          setSamplingMsg(`采样目录不存在，已打开 data 目录：${r.message || ""}`);
-        }
-      }
+      const r = await openSamplingDir();
+      setSamplingMsg(r.message || "已打开采样目录（data/captures）");
     } catch (err) {
       setSamplingMsg(friendlyInvokeError(err));
     } finally {
@@ -586,10 +592,12 @@ export default function SettingsPage({
         samplingMsg,
         samplingBusy,
         manualSampleBusy,
+        manualSampleStatus: manualSampleState,
         logFolderMsg,
         logFolderBusy,
         onOpenLogFolder,
         onOpenSamplingDir,
+        onRefreshManualSampleStatus: refreshManualSampleStatus,
         setManualSampleBusy,
         setSamplingMsg,
       }),
@@ -599,7 +607,7 @@ export default function SettingsPage({
     [
       hotkeyText, hotkeyInvalid, capturing, captureMsg,
       padStatus, padMsg, padBusy, gameDir,
-      notifyMsg, notifyBusy, samplingMsg, samplingBusy, manualSampleBusy,
+      notifyMsg, notifyBusy, samplingMsg, samplingBusy, manualSampleBusy, manualSampleState,
       logFolderMsg, logFolderBusy,
     ],
   );

@@ -221,6 +221,12 @@ impl BotHost {
         let mut s = self.sampling.lock().unwrap_or_else(|e| e.into_inner());
         Ok(s.stop_manual())
     }
+
+    /// G25：查询当前手动采样状态（是否激活、今日已存与待写帧数）。
+    pub fn manual_sample_status(&self) -> sampling::ManualSampleStatus {
+        let mut s = self.sampling.lock().unwrap_or_else(|e| e.into_inner());
+        s.status()
+    }
 }
 
 #[cfg(target_os = "windows")]

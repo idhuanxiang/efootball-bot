@@ -271,6 +271,7 @@ fn main() {
         default_hook(info);
         file_log::write("error", &format!("主线程 panic（未捕获）：{info}"));
     }));
+    parker::install_crash_rescue_filter();
     // N14：原来末尾是 `.expect("error while running tauri application")`——
     // 标准 Tauri 样板，只在应用构建/运行失败时触发（窗口创建失败等）。
     // 改成温和处理：打印错误后以非零码退出，不再 panic（行为等价，只是
@@ -493,6 +494,8 @@ fn main() {
             bot_host::collection::collection_status,
             bot_host::collection::collection_cancel,
             tools::manual_sample_stop,
+            tools::manual_sample_status,
+            tools::open_sampling_dir,
             tools::list_samples,
             elevation::get_elevation,
             elevation::park_preflight,

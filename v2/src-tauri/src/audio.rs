@@ -124,22 +124,26 @@ pub fn set_game_muted(mute: bool) -> (bool, String) {
 
 /// RAII 的 COM 初始化（`CoInitializeEx` + `CoUninitialize`）。
 #[cfg(target_os = "windows")]
-struct ComGuard;
+struct ComGuard {
+    should_uninit: bool,
+}
 
 #[cfg(target_os = "windows")]
 impl ComGuard {
     fn init() -> Self {
         use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        Self
+        let should_uninit = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+        Self { should_uninit }
     }
 }
 
 #[cfg(target_os = "windows")]
 impl Drop for ComGuard {
     fn drop(&mut self) {
-        use windows::Win32::System::Com::CoUninitialize;
-        unsafe { CoUninitialize() };
+        if self.should_uninit {
+            use windows::Win32::System::Com::CoUninitialize;
+            unsafe { CoUninitialize() };
+        }
     }
 }
 

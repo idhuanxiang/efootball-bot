@@ -654,6 +654,28 @@ fn finish_worker_writes_terminal_line_once() {
     assert_eq!(logs_inner(&state, 10).len(), 1);
 }
 
+#[test]
+fn finish_worker_clears_game_muted_flag_only_for_current_generation() {
+    let state = Arc::new(Mutex::new(HostState::default()));
+    let stop = lock(&state).stop.clone();
+    {
+        let mut st = lock(&state);
+        st.running = true;
+        st.game_muted_by_bot = true;
+    }
+    let other_stop = Arc::new(AtomicBool::new(false));
+    finish_worker(&state, &other_stop, StopReason::EngineStop);
+    assert!(lock(&state).game_muted_by_bot);
+    assert!(logs_inner(&state, 10).is_empty());
+
+    finish_worker(&state, &stop, StopReason::EngineStop);
+    assert!(!lock(&state).game_muted_by_bot);
+    assert!(
+        !logs_inner(&state, 10).is_empty(),
+        "结束工作线程应写入取消游戏静音结果日志"
+    );
+}
+
 /// P1-5：重启等窗 120s 可打断——stop 置位时立即放弃，不等满超时；
 /// 未置位时窗口立即可见即返回；无窗口时等满短超时才返回 None。
 /// Windows-only（`wait_for_game_window_stop_aware` 只在 Windows 编译）。

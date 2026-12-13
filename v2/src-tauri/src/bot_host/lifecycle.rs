@@ -411,14 +411,16 @@ impl BotHost {
             }
         }).clone();
         let mute_game = engine.config().audio.mute_game;
-        let (registered, muted) = if check_cancel(&lock(&self.state)).is_ok() {
+        let (registered, muted_ok) = if check_cancel(&lock(&self.state)).is_ok() {
             let registered = self.register_hotkey(&engine);
-            let muted = mute_game && check_cancel(&lock(&self.state)).is_ok();
-            if muted {
+            let muted_ok = if mute_game && check_cancel(&lock(&self.state)).is_ok() {
                 let (ok, msg) = audio::set_game_muted(true);
                 self.log(if ok { "info" } else { "warn" }, msg);
-            }
-            (registered, muted)
+                ok
+            } else {
+                false
+            };
+            (registered, muted_ok)
         } else {
             (false, false)
         };
@@ -445,6 +447,7 @@ impl BotHost {
                     })
                     .map_err(|e| format!("无法启动挂机线程：{e}"))?;
                 st.running = true;
+                st.game_muted_by_bot = muted_ok;
                 st.hotkey_available = registered;
                 st.worker = Some(handle);
                 st.starting = false;
@@ -452,7 +455,7 @@ impl BotHost {
             })
         };
         if let Err(error) = spawned {
-            if muted {
+            if muted_ok {
                 let (ok, msg) = audio::set_game_muted(false);
                 self.log(if ok { "info" } else { "warn" }, msg);
             }

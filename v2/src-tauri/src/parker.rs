@@ -715,6 +715,30 @@ pub fn emergency_restore_transparent_window() {
 #[cfg(not(target_os = "windows"))]
 pub fn emergency_restore_transparent_window() {}
 
+#[cfg(target_os = "windows")]
+extern "system" fn unhandled_exception_filter(_info: *const core::ffi::c_void) -> i32 {
+    emergency_restore_transparent_window();
+    0 // EXCEPTION_CONTINUE_SEARCH
+}
+
+/// 注册 Windows 原生未捕获异常过滤器（SEH/FFI 崩溃兜底还原透明穿透窗口）。
+#[cfg(target_os = "windows")]
+pub fn install_crash_rescue_filter() {
+    extern "system" {
+        fn SetUnhandledExceptionFilter(
+            lp_top_level_exception_filter: Option<
+                extern "system" fn(*const core::ffi::c_void) -> i32,
+            >,
+        ) -> *const core::ffi::c_void;
+    }
+    unsafe {
+        SetUnhandledExceptionFilter(Some(unhandled_exception_filter));
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn install_crash_rescue_filter() {}
+
 /// 启动看门狗：检查游戏窗口是否残留透明穿透属性（上次崩溃/强杀遗留），有则立即还原。
 #[cfg(target_os = "windows")]
 pub fn rescue_ghost_game_window() -> bool {

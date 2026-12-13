@@ -1,4 +1,5 @@
 import { friendlyInvokeError, manualSampleStart, manualSampleStop } from "../../api";
+import type { ManualSampleStatus } from "../../api";
 import { Checkbox, GhostButton, NumberField, Toggle } from "../../components/ui";
 import type { RowDef } from "./helpers";
 import { DecimalField, Select, TextInput } from "./fields";
@@ -7,10 +8,12 @@ interface Context {
   samplingMsg: string | null;
   samplingBusy: boolean;
   manualSampleBusy: boolean;
+  manualSampleStatus: ManualSampleStatus | null;
   logFolderMsg: string | null;
   logFolderBusy: boolean;
   onOpenLogFolder: () => Promise<void>;
   onOpenSamplingDir: () => Promise<void>;
+  onRefreshManualSampleStatus: () => Promise<void>;
   setManualSampleBusy: (value: boolean) => void;
   setSamplingMsg: (value: string | null) => void;
 }
@@ -19,10 +22,12 @@ export function diagnosticsRows({
   samplingMsg,
   samplingBusy,
   manualSampleBusy,
+  manualSampleStatus,
   logFolderMsg,
   logFolderBusy,
   onOpenLogFolder,
   onOpenSamplingDir,
+  onRefreshManualSampleStatus,
   setManualSampleBusy,
   setSamplingMsg,
 }: Context): RowDef[] {
@@ -251,29 +256,48 @@ export function diagnosticsRows({
               {samplingBusy ? "打开中…" : "打开采样目录"}
             </GhostButton>
             <GhostButton
-              disabled={manualSampleBusy}
+              disabled={manualSampleBusy || Boolean(manualSampleStatus?.active)}
               onClick={() => {
                 setManualSampleBusy(true);
                 void manualSampleStart()
-                  .then((r) => setSamplingMsg(r.message || "手动采样已开始"))
+                  .then(async (r) => {
+                    setSamplingMsg(r.message || "手动采样已开始");
+                    await onRefreshManualSampleStatus();
+                  })
                   .catch((err) => setSamplingMsg(friendlyInvokeError(err)))
                   .finally(() => setManualSampleBusy(false));
               }}
             >
-              {manualSampleBusy ? "开始中…" : "开始手动采样"}
+              {manualSampleBusy ? "开始中…" : manualSampleStatus?.active ? "手动采样中…" : "开始手动采样"}
             </GhostButton>
             <GhostButton
-              disabled={manualSampleBusy}
+              disabled={manualSampleBusy || manualSampleStatus?.active === false}
               onClick={() => {
                 setManualSampleBusy(true);
                 void manualSampleStop()
-                  .then((r) => setSamplingMsg(r.message || "手动采样已停止"))
+                  .then(async (r) => {
+                    setSamplingMsg(r.message || "手动采样已停止");
+                    await onRefreshManualSampleStatus();
+                  })
                   .catch((err) => setSamplingMsg(friendlyInvokeError(err)))
                   .finally(() => setManualSampleBusy(false));
               }}
             >
               停止手动采样
             </GhostButton>
+            {manualSampleStatus && (manualSampleStatus.active || manualSampleStatus.saved_today > 0) ? (
+              <span
+                className="inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium"
+                style={{
+                  border: "1px solid var(--border)",
+                  color: manualSampleStatus.active ? "var(--good)" : "var(--text-secondary)",
+                  background: manualSampleStatus.active ? "color-mix(in srgb, var(--good) 12%, transparent)" : "transparent",
+                }}
+              >
+                {manualSampleStatus.active ? "采样中" : "未采样"} · 今日已存 {manualSampleStatus.saved_today} 帧
+                {manualSampleStatus.pending > 0 ? ` · 待写 ${manualSampleStatus.pending}` : ""}
+              </span>
+            ) : null}
             {samplingMsg ? (
               <span className="min-w-0 max-w-full break-words text-xs" style={{ color: "var(--text-secondary)" }}>
                 {samplingMsg}

@@ -713,8 +713,6 @@ fn worker_loop_windows(deps: LoopDeps) {
             } else {
                 lock(&state).note_error("等待 eFootball 窗口超时，请打开游戏后重试".to_string());
                 notify.session_stop();
-                let (ok, msg) = audio::set_game_muted(false);
-                lock(&state).push_log(if ok { "info" } else { "warn" }, msg);
                 StopReason::GameWindowGone
             };
             finish_worker(&state, &stop, reason);

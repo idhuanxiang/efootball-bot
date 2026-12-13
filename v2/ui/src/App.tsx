@@ -259,7 +259,7 @@ function TitleBar({
                 reduced ? (
                   <span
                     aria-hidden="true"
-                    className="pointer-events-none absolute inset-0 rounded-[18px] shadow-sm"
+                    className="nav-active-pill pointer-events-none absolute inset-0 rounded-[18px] shadow-sm"
                     style={{
                       background:
                         "var(--selection)",
@@ -271,7 +271,7 @@ function TitleBar({
                     layoutId="top-tab-pill"
                     aria-hidden="true"
                     transition={{ type: "spring", stiffness: 420, damping: 34 }}
-                    className="pointer-events-none absolute inset-0 rounded-[18px] shadow-sm"
+                    className="nav-active-pill pointer-events-none absolute inset-0 rounded-[18px] shadow-sm"
                     style={{
                       background:
                         "var(--selection)",

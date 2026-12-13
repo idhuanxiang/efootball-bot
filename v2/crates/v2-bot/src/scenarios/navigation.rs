@@ -289,4 +289,21 @@ mod tests {
         assert!(!seq.guard_page(&obs, 3));
         assert!(seq.is_empty());
     }
+
+    #[test]
+    fn two_phase_peek_retains_action_until_committed() {
+        let mut seq = Seq::new();
+        seq.push(BotAction::Confirm);
+        seq.push(BotAction::DpadRight);
+
+        assert_eq!(seq.peek(), Some(&BotAction::Confirm));
+        // 未提交前重复 peek 仍停留在第一步，不会提前消耗队列。
+        assert_eq!(seq.peek(), Some(&BotAction::Confirm));
+
+        assert_eq!(seq.commit_next(), Some(BotAction::Confirm));
+        assert_eq!(seq.peek(), Some(&BotAction::DpadRight));
+
+        assert_eq!(seq.commit_next(), Some(BotAction::DpadRight));
+        assert_eq!(seq.peek(), None);
+    }
 }

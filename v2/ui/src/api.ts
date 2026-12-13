@@ -891,6 +891,10 @@ export async function openPath(path: string, reveal: boolean): Promise<OkMessage
   return call<OkMessage>("open_path", { path, reveal });
 }
 
+export async function openSamplingDir(): Promise<OkMessage> {
+  return call<OkMessage>("open_sampling_dir");
+}
+
 export async function openLexiconOverrides(): Promise<OkMessage> {
   return call<OkMessage>("lexicon_overrides_open");
 }
@@ -1186,6 +1190,19 @@ export async function manualSampleStart(): Promise<OkMessage> {
 /** G25：停止手动采样，返回本次已存帧数。 */
 export async function manualSampleStop(): Promise<OkMessage> {
   return call<OkMessage>("manual_sample_stop");
+}
+
+export interface ManualSampleStatus {
+  active: boolean;
+  interval_ms: number;
+  saved_today: number;
+  pending: number;
+  dropped_today: number;
+}
+
+/** G25：查询当前手动采样状态。 */
+export async function manualSampleStatus(): Promise<ManualSampleStatus> {
+  return call<ManualSampleStatus>("manual_sample_status");
 }
 
 export interface FlowCollectionStatus {

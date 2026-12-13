@@ -1087,6 +1087,11 @@ pub async fn detect_game_path(app: AppHandle) -> Result<GamePath, String> {
 
 /// 通用打开文件/文件夹（`open_path`）：`reveal=true` 时在文件管理器中
 /// 定位文件（Windows 用 `explorer /select,`；Linux 退到打开父目录）。
+#[cfg(any(target_os = "windows", test))]
+fn normalize_explorer_path(path: &str) -> String {
+    path.replace('/', "\\")
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub fn open_path(path: String, reveal: bool) -> Result<OkMessage, String> {
     let p = PathBuf::from(&path);
@@ -1095,13 +1100,14 @@ pub fn open_path(path: String, reveal: bool) -> Result<OkMessage, String> {
     }
     #[cfg(target_os = "windows")]
     {
+        let normalized = normalize_explorer_path(&path);
         if reveal && p.is_file() {
             Command::new("explorer")
-                .args(["/select,", &path])
+                .args(["/select,", &normalized])
                 .spawn()
                 .map_err(|e| format!("打开失败：{e}"))?;
         } else {
-            open_with_system(&path)?;
+            open_with_system(&normalized)?;
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -2926,6 +2932,26 @@ pub fn manual_sample_stop(host: State<'_, BotHost>) -> Result<OkMessage, String>
         .map(|message| OkMessage { ok: true, message })
 }
 
+#[tauri::command(rename_all = "snake_case")]
+pub fn manual_sample_status(host: State<'_, BotHost>) -> crate::sampling::ManualSampleStatus {
+    host.manual_sample_status()
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn open_sampling_dir(host: State<'_, BotHost>) -> Result<OkMessage, String> {
+    let captures_dir = host.data_dir().join("captures");
+    fs::create_dir_all(&captures_dir)
+        .map_err(|e| format!("创建采样目录失败（{}）：{e}", captures_dir.display()))?;
+    let today = chrono::Local::now().format("%Y%m%d").to_string();
+    let today_dir = captures_dir.join(today);
+    let target = if today_dir.is_dir() {
+        today_dir
+    } else {
+        captures_dir
+    };
+    open_path(target.to_string_lossy().into_owned(), false)
+}
+
 /// 采样文件列表（`list_samples`，B6）：扫描 `data/captures/<日期>/` 与
 /// `data/suspicious/`，按来源/kind/日期过滤，返回元数据（最新在前，
 /// 默认 100 条、上限 1000）。只读目录与 `.meta.json`，不读图片字节；
@@ -3221,6 +3247,14 @@ mod tests {
     #[test]
     fn open_path_missing_errors() {
         assert!(open_path("/definitely/not/here-12345".to_string(), false).is_err());
+    }
+
+    #[test]
+    fn normalize_explorer_path_replaces_forward_slashes() {
+        assert_eq!(
+            normalize_explorer_path("C:/Users/demo/data/captures"),
+            r"C:\Users\demo\data\captures"
+        );
     }
 
     #[test]

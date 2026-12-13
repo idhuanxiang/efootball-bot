@@ -6,6 +6,13 @@
 > 本仓库自 v1.0.0 起独立维护，仅面向 Steam 国际服。v9.4.7 及更早的历史条目属于原始项目
 > （原作者 Dabao#1392，原始仓库 https://github.com/abababaaaa/efootball-bot），不在本仓库重复记录。
 
+## v2.6.5
+
+- 挂机自动停止后自动恢复游戏声音：跟踪会话级游戏静音状态（`game_muted_by_bot`），在达标自停、掉线停止、手动停止及应用退出时统一恢复游戏音量，避免自停后游戏持续静音；同时修正 Windows `ComGuard` 仅在本次初始化 COM 成功时反初始化。
+- 「打开采样目录」路径修复与手动采样实时状态：Windows 路径统一规范为反斜杠并新增 `open_sampling_dir` 命令，直接定位 `data\captures\<日期>`（或 `data\captures`）；开发者页新增 `manual_sample_status` 实时轮询，展示「采样中 · 今日已存 N 帧」状态胶囊并防止重复点击。
+- 透明穿透窗口原生崩溃兜底：新增 Windows `SetUnhandledExceptionFilter` 原生异常过滤器（`install_crash_rescue_filter`），在 SEH/FFI 崩溃时同样触发透明穿透窗口紧急还原；补齐导航队列两阶段 `peek`/`commit_next` 单测。
+- 液态玻璃半透明选中态：顶栏导航选中胶囊（`nav-active-pill`）与页内左栏选中项升级为半透明液态玻璃渐变、背景模糊与顶部高光描边（拖拽窗口时自动关闭模糊保持流畅）。
+
 ## v2.6.4
 
 - 透明穿透停靠崩溃与残留窗口救回：在 `panic` 钩子中接入透明穿透游戏窗口紧急还原，启动时自动检测并修复上次异常退出残留的 `WS_EX_LAYERED | WS_EX_TRANSPARENT` 隐身游戏窗口。

@@ -1045,9 +1045,9 @@ fn stop_inner_with_timeout(
     };
     notify.stopped(&summary);
     notify.session_stop();
-    let (ok, msg) = audio::set_game_muted(false);
-    if !ok {
-        lock(state).push_log("info", msg);
+    if std::mem::take(&mut lock(state).game_muted_by_bot) {
+        let (ok, msg) = audio::set_game_muted(false);
+        lock(state).push_log(if ok { "info" } else { "warn" }, msg);
     }
     lock(state).stopping = false;
     status_snapshot(state)
@@ -1465,6 +1465,8 @@ pub(crate) struct HostState {
     /// G31：本次会话的终态行是否已写（`finish_worker` / `Drop` 二者只写一次；
     /// `start_inner` 每次启动时复位）。
     session_terminal_written: bool,
+    /// G35：本次会话是否由助手主动静音了游戏（停机 / 自停 / 退出时据此恢复）。
+    game_muted_by_bot: bool,
     /// G35：启动时缓存的警告（HDR/独显检测，Windows DXGI；检测不到为空）。
     warnings: Vec<String>,
     /// B2 事件流的发射端（`main.rs` 的 `setup` 里由 `BotHost::set_app_handle`
@@ -1521,6 +1523,7 @@ impl Default for HostState {
             inference_fallback_cpu: false,
             pending_scenario: None,
             engine_stopped: false,
+            game_muted_by_bot: false,
             maxed_count: 0,
             division: 0,
             rating: 0,
@@ -1810,15 +1813,19 @@ impl Drop for BotHost {
     /// 注意：`std::process::exit` 会跳过 `Drop`（AutoCloseWhenDone 路径
     /// 已由 `finish_worker` 写过终态行，不依赖这里）。
     fn drop(&mut self) {
-        let (should_write, msg) = {
-            let st = lock(&self.state);
+        let (should_write, msg, restore_audio) = {
+            let mut st = lock(&self.state);
+            let restore_audio = std::mem::take(&mut st.game_muted_by_bot);
             if st.running && st.session_start.is_some() && !st.session_terminal_written {
                 let (_, msg) = session_terminal_line(&st, StopReason::AppExit);
-                (true, msg)
+                (true, msg, restore_audio)
             } else {
-                (false, String::new())
+                (false, String::new(), restore_audio)
             }
         };
+        if restore_audio {
+            let _ = audio::set_game_muted(false);
+        }
         if should_write {
             file_log::write_sync("info", &msg);
         }
@@ -2350,6 +2357,16 @@ impl BotHost {
                 #[cfg(target_os = "windows")]
                 {
                     let (ok, msg) = audio::set_game_muted(cfg.audio.mute_game);
+                    {
+                        let mut st = lock(&self.state);
+                        if cfg.audio.mute_game {
+                            if ok {
+                                st.game_muted_by_bot = true;
+                            }
+                        } else {
+                            st.game_muted_by_bot = false;
+                        }
+                    }
                     self.log(if ok { "info" } else { "warn" }, msg);
                 }
             } else if cfg.audio.mute_game {
@@ -2468,6 +2485,7 @@ fn finish_worker(state: &Arc<Mutex<HostState>>, stop: &Arc<AtomicBool>, reason: 
         st.resume_hotkey_active = None;
         st.hotkey.take()
     };
+    let restore_audio = std::mem::take(&mut st.game_muted_by_bot);
     let terminal = st.session_start.is_some() && !st.session_terminal_written;
     if terminal {
         st.session_terminal_written = true;
@@ -2477,6 +2495,10 @@ fn finish_worker(state: &Arc<Mutex<HostState>>, stop: &Arc<AtomicBool>, reason: 
     drop(st);
     #[cfg(target_os = "windows")]
     drop(hotkey);
+    if restore_audio {
+        let (ok, msg) = audio::set_game_muted(false);
+        lock(state).push_log(if ok { "info" } else { "warn" }, msg);
+    }
     if terminal {
         file_log::sync();
         file_log::cleanup_expired();

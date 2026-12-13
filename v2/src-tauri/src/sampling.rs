@@ -367,6 +367,15 @@ fn write_classes_txt(dir: &Path) -> std::io::Result<()> {
     std::fs::write(&path, YOLO_CLASSES.join("\n") + "\n")
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ManualSampleStatus {
+    pub active: bool,
+    pub interval_ms: i64,
+    pub saved_today: u32,
+    pub pending: u32,
+    pub dropped_today: u32,
+}
+
 /// 手动采样状态（宿主持有；worker 每拍读它）。
 #[derive(Debug)]
 pub struct SamplingState {
@@ -508,6 +517,17 @@ impl SamplingState {
         let saved = self.saved_today;
         let dropped = self.dropped_today;
         format!("手动采样已停止（今日已存 {saved} 帧，后台待写 {pending} 帧，队列丢弃 {dropped} 帧）")
+    }
+
+    pub fn status(&mut self) -> ManualSampleStatus {
+        self.rollover_to(chrono::Local::now().format("%Y%m%d").to_string());
+        ManualSampleStatus {
+            active: self.active,
+            interval_ms: self.interval_ms,
+            saved_today: self.saved_today,
+            pending: self.pending_by_day.values().sum(),
+            dropped_today: self.dropped_today,
+        }
     }
 }
 
