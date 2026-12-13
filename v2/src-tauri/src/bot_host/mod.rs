@@ -1767,6 +1767,11 @@ impl BotHost {
             eprintln!("{e}");
         }
         let mut state = HostState::default();
+        match v2_bot::ocr_norm::load_lexicon_overrides(&data_dir) {
+            Ok(0) => {}
+            Ok(n) => state.push_log("info", format!("[词典] 已加载外部词典覆盖规则：{n} 条")),
+            Err(e) => state.push_log("warn", format!("[词典] {e}")),
+        }
         if let Err(e) = migrate_daily_stats(&data_dir) {
             state.push_log("warn", format!("[统计] 旧版统计迁移失败，原文件未修改：{e}"));
         }

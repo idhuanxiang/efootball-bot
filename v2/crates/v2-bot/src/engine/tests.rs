@@ -1700,6 +1700,19 @@ fn running_match_wakes_real_replay_before_interval_and_rechecks_current_frame() 
     );
     assert!(engine.last_ocr_cost.is_none() && engine.last_yolo_cost.is_none());
 
+    // When OCR is throttled on an ordinary pitch frame in InMatch, YOLO is also skipped
+    // rather than burning CPU when evidence_stale is guaranteed true.
+    let mut throttled_engine = test_engine();
+    throttled_engine.match_brain.observe_page(PageKind::InMatch, &Observation::default());
+    throttled_engine.last_page = PageKind::InMatch;
+    throttled_engine.last_ocr_at = Some(Instant::now());
+    throttled_engine.last_ocr_attempt_at = Some(Instant::now());
+    throttled_engine.last_ocr_frame = Some(123);
+    let changed_obs = throttled_engine.observe(&live, &mut vision).expect("throttled pitch frame");
+    assert!(changed_obs.evidence_stale);
+    assert!(throttled_engine.last_ocr_cost.is_none());
+    assert!(throttled_engine.last_yolo_cost.is_none(), "ordinary pitch YOLO must skip when OCR is throttled");
+
     for (i, name) in ["inmatch_popup_tr.png", "postmatch_popup_2.png"].into_iter().enumerate() {
         let frame = match_wake_fixture(name);
         if i > 0 {

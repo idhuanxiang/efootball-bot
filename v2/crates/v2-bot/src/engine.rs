@@ -1934,6 +1934,9 @@ impl BotEngine {
         if let Some(cost) = fragment_cost { self.add_roi_ocr_cost(cost); }
         if let Some(perf) = &self.session_performance {
             perf.evaluated(self.last_ocr_cost, self.last_yolo_cost);
+            if self.steady_observation_skipped {
+                perf.record_steady_skip();
+            }
         }
         if action == BotAction::Wait(VERIFIED_POPUP_RECHECK_MS)
             || self.confirm_watch.is_some()

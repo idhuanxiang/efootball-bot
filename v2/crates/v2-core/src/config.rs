@@ -895,6 +895,8 @@ pub struct BackgroundParkingConfig {
     pub enabled: bool,
     /// 看门狗校验间隔毫秒：游戏自行挪回窗口时重新移出屏幕。
     pub watchdog_interval_ms: i32,
+    /// 实验性零位移透明穿透停靠（WS_EX_LAYERED | WS_EX_TRANSPARENT + HWND_BOTTOM，仅 WGC 生效）。
+    pub transparent_click_through: bool,
     /// 未知字段，往返保留。
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -905,6 +907,7 @@ impl Default for BackgroundParkingConfig {
         Self {
             enabled: true,
             watchdog_interval_ms: 2500,
+            transparent_click_through: false,
             extra: Map::new(),
         }
     }

@@ -136,7 +136,7 @@ export const SCHEMA_DEFAULTS: AppConfig = {
   Hotkey: { VirtualKey: 0x54, IsMouse: false, Modifiers: 2, Enabled: true },
   Update: { CheckOnStartup: true, IncludePrerelease: false, AutoDownloadInstall: false },
   Appearance: { World: "Glass", Backdrop: "Acrylic", GlassTint: 50 },
-  BackgroundParking: { Enabled: true },
+  BackgroundParking: { Enabled: true, TransparentClickThrough: false },
   VirtualDisplayPark: { Enabled: false },
   Schedule: { Enabled: false, StartTime: "09:00", EndTime: "23:30", DailyCapHours: 6, DriftMinutes: 20 },
   PostMatchActivity: { AutoAdvanceWeeklyTasks: false },

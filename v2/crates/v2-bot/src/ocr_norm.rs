@@ -143,7 +143,86 @@ pub fn normalize_text(s: &str) -> String {
             normalized = normalized.replace(wrong, right);
         }
     }
+    if let Ok(guard) = overrides_store().read() {
+        for (wrong, right) in &guard.phrase_aliases {
+            if !wrong.is_empty() && normalized.contains(wrong.as_str()) {
+                normalized = normalized.replace(wrong.as_str(), right.as_str());
+            }
+        }
+    }
     normalized
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct RawLexiconOverrides {
+    extra_lexicon: Vec<String>,
+    never_rewrite: Vec<String>,
+    phrase_aliases: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Default)]
+struct LexiconOverrides {
+    extra_lexicon: Vec<String>,
+    never_rewrite: Vec<String>,
+    phrase_aliases: Vec<(String, String)>,
+}
+
+fn overrides_store() -> &'static std::sync::RwLock<LexiconOverrides> {
+    static STORE: std::sync::OnceLock<std::sync::RwLock<LexiconOverrides>> =
+        std::sync::OnceLock::new();
+    STORE.get_or_init(|| std::sync::RwLock::new(LexiconOverrides::default()))
+}
+
+fn normalize_plain(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch.is_whitespace() || ch.is_ascii_punctuation() || !ch.is_alphanumeric() {
+            continue;
+        }
+        out.push(normalize_char(ch));
+    }
+    for (wrong, right) in PHRASE_REPLACEMENTS {
+        if out.contains(wrong) {
+            out = out.replace(wrong, right);
+        }
+    }
+    out
+}
+
+/// Load optional external lexicon/phrase overrides from `data_dir/lexicon-overrides.json`.
+/// Missing file clears active overrides and returns `Ok(0)`.
+pub fn load_lexicon_overrides(data_dir: &std::path::Path) -> Result<usize, String> {
+    let path = data_dir.join("lexicon-overrides.json");
+    let parsed = match std::fs::read_to_string(&path) {
+        Ok(raw) => serde_json::from_str::<RawLexiconOverrides>(&raw)
+            .map_err(|e| format!("解析词典覆盖文件失败（{}）：{e}", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => RawLexiconOverrides::default(),
+        Err(e) => return Err(format!("读取词典覆盖文件失败（{}）：{e}", path.display())),
+    };
+    let mut next = LexiconOverrides::default();
+    for item in parsed.extra_lexicon {
+        let norm = normalize_plain(&item);
+        if !norm.is_empty() && !next.extra_lexicon.contains(&norm) {
+            next.extra_lexicon.push(norm);
+        }
+    }
+    for item in parsed.never_rewrite {
+        let norm = normalize_plain(&item);
+        if !norm.is_empty() && !next.never_rewrite.contains(&norm) {
+            next.never_rewrite.push(norm);
+        }
+    }
+    for (wrong, right) in parsed.phrase_aliases {
+        let w = normalize_plain(&wrong);
+        let r = normalize_plain(&right);
+        if !w.is_empty() && !r.is_empty() {
+            next.phrase_aliases.push((w, r));
+        }
+    }
+    let total = next.extra_lexicon.len() + next.never_rewrite.len() + next.phrase_aliases.len();
+    *overrides_store().write().unwrap_or_else(|e| e.into_inner()) = next;
+    Ok(total)
 }
 
 /// 低置信度容错纠错的高置信度分界（C# `HighConfidenceCutoff`）。
@@ -225,14 +304,29 @@ pub fn correct_word(normalized_text: &str, confidence: f32) -> String {
     if !(4..=8).contains(&len) {
         return normalized_text.to_string();
     }
-    if LEXICON.contains(&normalized_text) || NEVER_REWRITE.contains(&normalized_text) {
+    let guard = overrides_store().read().ok();
+    let in_extra_lex = guard
+        .as_ref()
+        .is_some_and(|g| g.extra_lexicon.iter().any(|w| w == normalized_text));
+    let in_extra_never = guard
+        .as_ref()
+        .is_some_and(|g| g.never_rewrite.iter().any(|w| w == normalized_text));
+    if LEXICON.contains(&normalized_text)
+        || NEVER_REWRITE.contains(&normalized_text)
+        || in_extra_lex
+        || in_extra_never
+    {
         return normalized_text.to_string();
     }
     if !normalized_text.chars().all(is_cjk) {
         return normalized_text.to_string();
     }
-    let mut matched: Option<&str> = None;
-    for cand in LEXICON {
+    let mut matched: Option<String> = None;
+    let extra_iter = guard
+        .as_ref()
+        .into_iter()
+        .flat_map(|g| g.extra_lexicon.iter().map(String::as_str));
+    for cand in LEXICON.iter().copied().chain(extra_iter) {
         // Both iterators stop after at most eight characters. Avoid allocating
         // a vector per dictionary entry on weak OCR frames.
         if cand.chars().count() != len { continue; }
@@ -241,10 +335,10 @@ pub fn correct_word(normalized_text: &str, confidence: f32) -> String {
             if matched.is_some() {
                 return normalized_text.to_string(); // 歧义：不猜测
             }
-            matched = Some(cand);
+            matched = Some(cand.to_string());
         }
     }
-    matched.unwrap_or(normalized_text).to_string()
+    matched.unwrap_or_else(|| normalized_text.to_string())
 }
 
 /// C# `OcrLexiconCorrector.CorrectRaw`：先归一再纠错，无改动时返回原文。
@@ -687,5 +781,39 @@ mod tests {
         ];
         let keep = perf_osd_keep_mask(&words);
         assert_eq!(keep, vec![false, false, true]);
+    }
+
+    #[test]
+    fn external_lexicon_overrides_apply_aliases_and_protect_never_rewrite() {
+        let dir = std::env::temp_dir().join(format!("v2-lexicon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Missing file -> Ok(0)
+        assert_eq!(load_lexicon_overrides(&dir).unwrap(), 0);
+
+        // Invalid JSON -> Err
+        std::fs::write(dir.join("lexicon-overrides.json"), "{bad").unwrap();
+        assert!(load_lexicon_overrides(&dir).is_err());
+
+        // Valid overrides
+        std::fs::write(
+            dir.join("lexicon-overrides.json"),
+            r#"{
+              "phrase_aliases": { "赛季巡迥": "赛季巡回" },
+              "extra_lexicon": ["赛季巡回"],
+              "never_rewrite": ["赛季退回"]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(load_lexicon_overrides(&dir).unwrap(), 3);
+        assert_eq!(normalize_text("赛季巡迥"), "赛季巡回");
+        assert_eq!(correct_word("赛季巡回", 0.5), "赛季巡回");
+        assert_eq!(correct_word("赛季退回", 0.5), "赛季退回");
+        assert_eq!(correct_word("赛季巡口", 0.5), "赛季巡回");
+
+        // Clean up global overrides so other tests stay isolated.
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(load_lexicon_overrides(&dir).unwrap(), 0);
     }
 }

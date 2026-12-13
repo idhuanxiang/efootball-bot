@@ -322,7 +322,14 @@ impl BotEngine {
         } else {
             self.last_words.clone()
         };
-        let fresh_yolo = detect_enabled && self.last_detect_frame != Some(frame_key);
+        let skip_pitch_yolo = self.last_page == PageKind::InMatch
+            && !ocr_due
+            && !force_ocr
+            && !popup_or_transition
+            && quick.is_some_and(|q| q.ordinary_pitch);
+        let fresh_yolo = detect_enabled
+            && !skip_pitch_yolo
+            && self.last_detect_frame != Some(frame_key);
         let detects = if !detect_enabled {
             Vec::new()
         } else if fresh_yolo {

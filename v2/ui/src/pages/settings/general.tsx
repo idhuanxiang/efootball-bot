@@ -12,8 +12,8 @@ export const generalRows: RowDef[] = [
     desc: "挂机时窗口整体移出屏幕，停止时自动还原（异常退出下次启动也会还原）。",
     badge: "建议保持",
     warn: "全屏模式无法移出，请用无边框窗口",
-    keywords: "后台 停靠 移出屏幕 background parking",
-    paths: ["BackgroundParking.Enabled"],
+    keywords: "后台 停靠 移出屏幕 透明穿透 background parking",
+    paths: ["BackgroundParking.Enabled", "BackgroundParking.TransparentClickThrough"],
     render: (d, p) => (
       <span className="flex min-w-0 max-w-full flex-col items-end gap-2">
         <Toggle
@@ -25,6 +25,20 @@ export const generalRows: RowDef[] = [
             })
           }
         />
+        {(d.BackgroundParking?.Enabled ?? true) && (
+          <Toggle
+            label="透明穿透停靠（实验性，不移窗、减少 Win11 恢复白边，需 WGC）"
+            checked={d.BackgroundParking?.TransparentClickThrough ?? false}
+            onChange={(v) =>
+              p((c) => {
+                c.BackgroundParking = {
+                  ...(c.BackgroundParking ?? {}),
+                  TransparentClickThrough: v,
+                };
+              })
+            }
+          />
+        )}
       </span>
     ),
   },

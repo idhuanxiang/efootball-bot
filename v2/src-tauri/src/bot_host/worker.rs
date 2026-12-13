@@ -988,16 +988,17 @@ fn worker_loop_windows(deps: LoopDeps) {
     let mut park_target = parker::ParkTarget::Offscreen;
     let mut virtual_display_enabled = false;
     {
-        let (cfg_enabled, watchdog_ms, vpark) = lock(&engine)
+        let (cfg_enabled, transparent_ct, watchdog_ms, vpark) = lock(&engine)
             .as_ref()
             .map(|e| {
                 (
                     e.config().background_parking.enabled,
+                    e.config().background_parking.transparent_click_through,
                     e.config().background_parking.watchdog_interval_ms,
                     e.config().virtual_display_park.clone(),
                 )
             })
-            .unwrap_or((false, 2500, Default::default()));
+            .unwrap_or((false, false, 2500, Default::default()));
         let can_park_backend = backend_wgc || backend_gdi;
         if cfg_enabled && hwnd != 0 {
             if can_park_backend {
@@ -1028,6 +1029,8 @@ fn worker_loop_windows(deps: LoopDeps) {
                     } else {
                         lock(&state).push_log("warn", "虚拟显示器不可用，已回退到屏外停靠");
                     }
+                } else if transparent_ct && backend_wgc {
+                    park_target = parker::ParkTarget::TransparentClickThrough;
                 }
                 match parker::Parker::start_with_options(
                     hwnd,
@@ -1045,6 +1048,8 @@ fn worker_loop_windows(deps: LoopDeps) {
                         }
                         if matches!(park_target, parker::ParkTarget::Virtual { .. }) {
                             lock(&state).push_log("info", "游戏窗口已停靠到虚拟显示器");
+                        } else if matches!(park_target, parker::ParkTarget::TransparentClickThrough) {
+                            lock(&state).push_log("info", "游戏窗口已启用透明穿透后台停靠");
                         } else {
                             lock(&state).push_log("info", "游戏窗口已停靠到屏幕外");
                         }

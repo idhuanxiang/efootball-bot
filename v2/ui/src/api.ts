@@ -393,6 +393,7 @@ export interface AudioConfig {
 export interface BackgroundParkingConfig {
   Enabled?: boolean;
   WatchdogIntervalMs?: number;
+  TransparentClickThrough?: boolean;
   [key: string]: unknown;
 }
 

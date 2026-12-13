@@ -82,6 +82,7 @@ pub struct SessionPerformance {
     yolo_max_us: AtomicU64,
     ocr_runs: AtomicU64,
     yolo_runs: AtomicU64,
+    steady_skips: AtomicU64,
 }
 
 impl Default for SessionPerformance {
@@ -96,6 +97,7 @@ impl Default for SessionPerformance {
             capture_max_us: AtomicU64::new(0), ocr_max_us: AtomicU64::new(0),
             yolo_max_us: AtomicU64::new(0), ocr_runs: AtomicU64::new(0),
             yolo_runs: AtomicU64::new(0),
+            steady_skips: AtomicU64::new(0),
         }
     }
 }
@@ -127,6 +129,10 @@ impl SessionPerformance {
         }
     }
 
+    pub(crate) fn record_steady_skip(&self) {
+        self.steady_skips.fetch_add(1, Relaxed);
+    }
+
     pub(crate) fn pad_submission(&self, origin: crate::step_metrics::FrameTiming, pressed: Instant) {
         let Some(elapsed) = pressed.checked_duration_since(origin.dequeued) else { return };
         self.dequeue_to_pad.add(elapsed);
@@ -145,12 +151,20 @@ impl SessionPerformance {
         };
         let ocr_runs = self.ocr_runs.load(Relaxed);
         let yolo_runs = self.yolo_runs.load(Relaxed);
+        let steady_skips = self.steady_skips.load(Relaxed);
+        let elapsed_ms = self.elapsed_ms.load(Relaxed);
+        let readbacks = self.native_readbacks.load(Relaxed);
+        let fps = if elapsed_ms > 0 {
+            readbacks as f64 / (elapsed_ms as f64 / 1000.0)
+        } else {
+            0.0
+        };
         Some(format!(
-            "{}\n会话起点到最后一次取帧：{:.2} 秒\n取帧请求：{}\n已完成捕获：{}（包含未交给识别的原生读回；同步后端按返回帧计）\n取到的帧：{}\n完成识别流程的帧：{}\n取帧等待峰值：{}\nOCR 峰值：{}（{} 帧有识别计时）\nYOLO 峰值：{}（{} 帧有检测计时）\n取帧等待 {}\nOCR {}\nYOLO {}\n原生帧到手柄提交：{}\n取帧返回到手柄提交：{}\n按每次动作最后一次非中立提交计，不代表游戏已响应。\n不含显卡利用率、全系统负载或鼠标输入延迟。\n",
+            "{}\n会话起点到最后一次取帧：{:.2} 秒\n取帧请求：{}\n已完成捕获：{}（包含未交给识别的原生读回；同步后端按返回帧计，平均 {:.2} fps）\n取到的帧：{}\n完成识别流程的帧：{}（稳态跳过推理：{} 帧）\n取帧等待峰值：{}\nOCR 峰值：{}（{} 帧有识别计时）\nYOLO 峰值：{}（{} 帧有检测计时）\n取帧等待 {}\nOCR {}\nYOLO {}\n原生帧到手柄提交：{}\n取帧返回到手柄提交：{}\n按每次动作最后一次非中立提交计，不代表游戏已响应。\n不含显卡利用率、全系统负载或鼠标输入延迟。\n",
             self.provider.get().map(String::as_str).unwrap_or("推理后端：未采到"),
-            self.elapsed_ms.load(Relaxed) as f64 / 1000.0, requests,
-            self.native_readbacks.load(Relaxed), self.delivered.load(Relaxed),
-            self.observed.load(Relaxed), peak(requests, &self.capture_max_us),
+            elapsed_ms as f64 / 1000.0, requests,
+            readbacks, fps, self.delivered.load(Relaxed),
+            self.observed.load(Relaxed), steady_skips, peak(requests, &self.capture_max_us),
             peak(ocr_runs, &self.ocr_max_us), ocr_runs, peak(yolo_runs, &self.yolo_max_us), yolo_runs,
             self.capture_window.summary(), self.ocr_window.summary(), self.yolo_window.summary(),
             self.native_to_pad.describe(), self.dequeue_to_pad.describe(),

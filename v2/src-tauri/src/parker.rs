@@ -56,6 +56,8 @@ pub enum ParkTarget {
         /// 虚拟屏左上角 y。
         y: i32,
     },
+    /// 零位移透明穿透停靠（实验性）：原地设为透明穿透并置于窗口底层。
+    TransparentClickThrough,
 }
 
 impl ParkTarget {
@@ -66,6 +68,7 @@ impl ParkTarget {
         match self {
             Self::Offscreen => (park_x(virtual_screen_right), orig_top),
             Self::Virtual { x, y } => (x, y),
+            Self::TransparentClickThrough => (0, orig_top),
         }
     }
 }
@@ -80,6 +83,10 @@ pub struct ParkRecord {
     pub width: i32,
     pub height: i32,
     pub parked_at: String,
+    #[serde(default)]
+    pub transparent_click_through: bool,
+    #[serde(default)]
+    pub orig_ex_style: Option<isize>,
 }
 
 pub fn park_record_path(data_dir: &Path) -> PathBuf {
@@ -173,6 +180,8 @@ pub struct Parker {
     orig_top: i32,
     orig_w: i32,
     orig_h: i32,
+    transparent_click_through: bool,
+    orig_ex_style: Option<isize>,
     data_dir: PathBuf,
     parked: bool,
     corrections: u32,
@@ -256,36 +265,71 @@ impl Parker {
         if orig_w <= 0 || orig_h <= 0 {
             return Err("停靠失败：窗口尺寸异常".to_string());
         }
-        // 停靠点：屏外 = 虚拟屏幕右边界外 64px，Y 保持原位（C# 同款）；
-        // 虚拟屏 = 虚拟屏左上角。
-        let (target_x, target_y) = target.point(vx + vw, orig_top);
-        let ok = unsafe {
-            SetWindowPos(
-                h,
-                Some(HWND_TOP),
-                target_x,
-                target_y,
-                orig_w,
-                orig_h,
-                SWP_NOACTIVATE | SWP_NOZORDER,
-            )
-        };
-        if let Err(e) = ok {
-            let code = e.code().0;
-            // B7：这里原来只比 `code == 5`，但 `windows` crate 交回来的是 HRESULT
-            //（`HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED)` = 0x80070005 = -2147024891），
-            // 永远不等于 5，于是真实的 UIPI 拒绝被降级成“错误码 -2147024891”这种
-            // 看不懂的提示。两个值都认，并按是否已提权给出可执行的处置。
-            if code == 5 || code == -2147024891 {
-                let hint = if crate::restart::is_elevated() {
-                    "本程序已是管理员，仍被拒绝——游戏窗口受反作弊保护，无法从外部移动，请关闭「后台停靠」"
-                } else {
-                    "游戏以管理员身份运行，本程序不是管理员，无法移动该窗口；请以管理员身份重启本程序，或在设置里关闭「后台停靠」"
+        let (target_x, target_y, transparent_click_through, orig_ex_style) =
+            if matches!(target, ParkTarget::TransparentClickThrough) {
+                use windows::Win32::Foundation::COLORREF;
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW,
+                    GWL_EXSTYLE, HWND_BOTTOM, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOMOVE,
+                    SWP_NOSIZE, WS_EX_LAYERED, WS_EX_TRANSPARENT,
                 };
-                return Err(format!("停靠失败：被 UIPI 拒绝（{hint}）"));
-            }
-            return Err(format!("停靠失败：SetWindowPos 错误码 {code}（0x{code:X}）"));
-        }
+                let prev_ex = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) };
+                let next_ex = prev_ex | (WS_EX_LAYERED.0 as isize) | (WS_EX_TRANSPARENT.0 as isize);
+                unsafe { SetWindowLongPtrW(h, GWL_EXSTYLE, next_ex) };
+                if let Err(e) = unsafe { SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA) } {
+                    unsafe { SetWindowLongPtrW(h, GWL_EXSTYLE, prev_ex) };
+                    return Err(format!("透明穿透停靠失败（SetLayeredWindowAttributes）：{e}"));
+                }
+                let ok = unsafe {
+                    SetWindowPos(
+                        h,
+                        Some(HWND_BOTTOM),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    )
+                };
+                if let Err(e) = ok {
+                    let _ = unsafe { SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA) };
+                    unsafe { SetWindowLongPtrW(h, GWL_EXSTYLE, prev_ex) };
+                    return Err(format!("透明穿透停靠失败（SetWindowPos）：{e}"));
+                }
+                (orig_left, orig_top, true, Some(prev_ex))
+            } else {
+                // 停靠点：屏外 = 虚拟屏幕右边界外 64px，Y 保持原位（C# 同款）；
+                // 虚拟屏 = 虚拟屏左上角。
+                let (tx, ty) = target.point(vx + vw, orig_top);
+                let ok = unsafe {
+                    SetWindowPos(
+                        h,
+                        Some(HWND_TOP),
+                        tx,
+                        ty,
+                        orig_w,
+                        orig_h,
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    )
+                };
+                if let Err(e) = ok {
+                    let code = e.code().0;
+                    // B7：这里原来只比 `code == 5`，但 `windows` crate 交回来的是 HRESULT
+                    //（`HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED)` = 0x80070005 = -2147024891），
+                    // 永远不等于 5，于是真实的 UIPI 拒绝被降级成“错误码 -2147024891”这种
+                    // 看不懂的提示。两个值都认，并按是否已提权给出可执行的处置。
+                    if code == 5 || code == -2147024891 {
+                        let hint = if crate::restart::is_elevated() {
+                            "本程序已是管理员，仍被拒绝——游戏窗口受反作弊保护，无法从外部移动，请关闭「后台停靠」"
+                        } else {
+                            "游戏以管理员身份运行，本程序不是管理员，无法移动该窗口；请以管理员身份重启本程序，或在设置里关闭「后台停靠」"
+                        };
+                        return Err(format!("停靠失败：被 UIPI 拒绝（{hint}）"));
+                    }
+                    return Err(format!("停靠失败：SetWindowPos 错误码 {code}（0x{code:X}）"));
+                }
+                (tx, ty, false, None)
+            };
         let record = ParkRecord {
             process_name,
             hwnd: hwnd as i64,
@@ -294,6 +338,8 @@ impl Parker {
             width: orig_w,
             height: orig_h,
             parked_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            transparent_click_through,
+            orig_ex_style,
         };
         // 停靠记录落盘失败不能吞（P2-14）：窗口已经被移走，记录没了崩溃后就
         // 无法还原。这里不因此让 start 失败（回滚反而更乱），错误记在结构里，
@@ -305,6 +351,7 @@ impl Parker {
         let flag2 = std::sync::Arc::clone(&stop_flag);
         let data_dir2 = data_dir.to_path_buf();
         let check_y_drift = matches!(target, ParkTarget::Virtual { .. });
+        let check_x_drift = !transparent_click_through;
         let watchdog = std::thread::spawn(move || {
             let h = HWND(hwnd as *mut core::ffi::c_void);
             // 首检前 600ms 与每拍都按 100ms 切片睡、每片查停止信号：
@@ -321,7 +368,7 @@ impl Parker {
                     orig_left,
                     target_y,
                     target_x,
-                    !first,
+                    !first && check_x_drift,
                     check_y_drift,
                     &data_dir2,
                 );
@@ -337,6 +384,8 @@ impl Parker {
             orig_top,
             orig_w,
             orig_h,
+            transparent_click_through,
+            orig_ex_style,
             data_dir: data_dir.to_path_buf(),
             parked: true,
             corrections: 0,
@@ -393,6 +442,11 @@ impl Parker {
             return;
         }
         self.parked = false;
+        if self.transparent_click_through {
+            restore_click_through_window(self.hwnd, self.orig_ex_style);
+            clear_park_record(&self.data_dir);
+            return;
+        }
         use windows::Win32::UI::WindowsAndMessaging::{
             IsWindow, SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOZORDER,
         };
@@ -596,6 +650,39 @@ impl RestoreOutcome {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn restore_click_through_window(
+    hwnd: windows::Win32::Foundation::HWND,
+    orig_ex_style: Option<isize>,
+) {
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, IsWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+        GWL_EXSTYLE, HWND_TOP, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOACTIVATE, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    };
+    if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        return;
+    }
+    let _ = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) };
+    let next_ex = orig_ex_style.unwrap_or_else(|| {
+        let cur = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+        cur & !(WS_EX_LAYERED.0 as isize) & !(WS_EX_TRANSPARENT.0 as isize)
+    });
+    unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex) };
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(HWND_TOP),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        )
+    };
+}
+
 /// 启动兜底：按停靠记录把游戏窗口还原到原位置（C# `TryRestoreFromRecord`）。
 ///
 /// 正常退出走 `Parker::stop()` 自己还原并清记录；这个入口只在上次是崩溃、
@@ -673,6 +760,11 @@ pub fn restore_from_record(data_dir: &Path) -> RestoreOutcome {
 
     if unsafe { IsIconic(hwnd) }.as_bool() {
         let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+    }
+    if rec.transparent_click_through {
+        restore_click_through_window(hwnd, rec.orig_ex_style);
+        clear_park_record(data_dir);
+        return RestoreOutcome::Restored(rec.left, rec.top);
     }
     // 让开当前焦点（停靠时窗口本来就不该抢前台），并保留尺寸。
     let ok = unsafe {
@@ -841,11 +933,15 @@ mod tests {
             width: 1280,
             height: 720,
             parked_at: "2026-12-04 12:00:00".to_string(),
+            transparent_click_through: true,
+            orig_ex_style: Some(0x0004_0000),
         };
         save_park_record(&dir, &rec).unwrap();
         let back = load_park_record(&dir).unwrap();
         assert_eq!(back.hwnd, 12345);
         assert_eq!(back.width, 1280);
+        assert!(back.transparent_click_through);
+        assert_eq!(back.orig_ex_style, Some(0x0004_0000));
         clear_park_record(&dir);
         assert!(load_park_record(&dir).is_none());
         std::fs::remove_dir_all(&dir).ok();

@@ -6,6 +6,12 @@
 > 本仓库自 v1.0.0 起独立维护，仅面向 Steam 国际服。v9.4.7 及更早的历史条目属于原始项目
 > （原作者 Dabao#1392，原始仓库 https://github.com/abababaaaa/efootball-bot），不在本仓库重复记录。
 
+## v2.5.7
+
+- 优化比赛期间纯 CPU 推理负载：正常草地画面未到 OCR 周期且无弹窗/切页线索时同步跳过 YOLO，减少无效检测；`performance.txt` 补充平均捕获帧率（fps）与稳态跳过推理计数。
+- 「设置 → 重要设定 → 后台停靠」新增实验性「零位移透明穿透停靠」开关（`BackgroundParking.TransparentClickThrough`，仅 WGC 生效），原地透明穿透置底并支持正常停止及崩溃后自动还原窗口样式。
+- 支持在数据目录放置外部词典覆盖文件 `data/lexicon-overrides.json`（支持 `phrase_aliases`、`extra_lexicon`、`never_rewrite`），游戏版本微调文案时可免重编快速适配。
+
 ## v2.5.6
 
 - 修复挂机时移动鼠标卡顿问题：默认键盘热键不再挂载全局 `WH_MOUSE_LL` 鼠标钩子，`mouse_proc` 对 `WM_MOUSEMOVE` 等非按键事件零锁放行，消息泵由 `PeekMessageW + sleep(5ms)` 改为阻塞式 `GetMessageW`；比赛稳态跳过推理时轮询等待由 `100ms` 放宽至 `350ms` 以减少 WGC 抓帧读回，并将 Windows 后台工作线程与 OCR 识别线程池降为 `BELOW_NORMAL` 优先级。
