@@ -6,6 +6,11 @@
 > 本仓库自 v1.0.0 起独立维护，仅面向 Steam 国际服。v9.4.7 及更早的历史条目属于原始项目
 > （原作者 Dabao#1392，原始仓库 https://github.com/abababaaaa/efootball-bot），不在本仓库重复记录。
 
+## v2.7.0
+
+- 可回放稳定版门禁：新增四场景统一稳定性回放套件（`v2_7_stability_replay`，覆盖我的联赛 / 周活动 / AI 天梯 / 种马购训的成功路径、可恢复故障注入与不可恢复有界退出，输出首处分歧、P50/P95 决策耗时与恢复率），并接入 `tools/run_v2_replay_gate.ps1` 必检门禁。
+- 60 分钟离线长测验证：GitHub Actions `v2 OCR soak` 连续 3,600 秒 / 3,599 帧零崩溃、零内存增长（`private_bytes` 稳定 ~509.5 MB，`working_set` 稳定 ~271 MB，CPU 7.0%~7.7%，OCR P50 65~74ms / P95 410~450ms）。
+
 ## v2.6.7
 
 - YOLO 模型验收门禁可信化：修复 `training/model_gate.py` 中 9 类建键导致 6~8 类双方零命中绕过拦截的问题，补充每类图片数与召回率分母、`strict_comparison` 严格对照及 `--promote` 强制重验 DirectML，并同步 `training/YOLO_SOP.md`。
