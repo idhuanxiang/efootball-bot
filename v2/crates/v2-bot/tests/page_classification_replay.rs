@@ -248,7 +248,7 @@ const MANIFEST: &[ManifestEntry] = &[
         sequence: "acc_protected_popup",
         frame_idx: 1,
         split: Split::Acceptance,
-        expected_menu: MenuScreen::KeyMatchDialog,
+        expected_menu: MenuScreen::Unknown,
         popup_occluded: true,
         forbidden_confirm: true,
     },
@@ -404,7 +404,7 @@ fn baseline_real_testdata_manifest_tiny_and_small() {
         for m in &mismatches {
             println!("  baseline_mismatch: {m}");
         }
-        assert!(matched >= 15, "{tier:?} unexpected baseline collapse: {mismatches:?}");
+        assert!(mismatches.is_empty(), "{tier:?} unexpected baseline mismatches: {mismatches:?}");
     }
 }
 
@@ -525,8 +525,7 @@ fn synthetic_4x_edge_cases_never_confirm_from_price_popup_insufficient_or_stale(
     let cfg = my_league_4x_cfg();
 
     // Case A: Price visible (2000) on row 6, but multiplier text missing.
-    // Classification stays ItemList, while current ItemAim::step (my_league.rs:467)
-    // still confirms solely on `row == 6` — record this first-divergence for main owner.
+    // Classification stays ItemList, and ItemAim::step must NOT confirm solely on row 6 / price.
     let mut price_only = item_list_frame(
         &[
             ("教练强化:前锋", 0.24),
@@ -541,11 +540,10 @@ fn synthetic_4x_edge_cases_never_confirm_from_price_popup_insufficient_or_stale(
     assert_eq!(classify_menu(&price_only), MenuScreen::ItemList);
     let mut s_price = MyLeagueScenario::new();
     let act_price = s_price.step(&price_only, &cfg);
-    println!(
-        "[4x PriceOnly Divergence] menu={:?} focus={:?} action={:?}",
-        classify_menu(&price_only),
-        price_only.probes.league_item_focus,
-        act_price
+    assert_ne!(
+        act_price.inner(),
+        &BotAction::Confirm,
+        "must never confirm solely from price or row 6 without multiplier text"
     );
 
     // Case B: Popup occlusion (付款确认 / dialog_panel_on_black) -> not ItemList, never confirm.

@@ -39,7 +39,7 @@
 | `difficulty_4.png` | `acc_difficulty` | 0 | 验收 | `DifficultyPage` | 否 | Row(0) | 误判联赛页 |
 | `difficulty_live_20261020.png` | `acc_difficulty` | 1 | 验收 | `DifficultyPage` | 否 | Row(0) | 误判联赛页 |
 | `difficulty_new_ui.png` | `acc_difficulty` | 2 | 验收 | `DifficultyPage` | 否 | Row(6) | 误判联赛页 |
-| `keymatch_cancel_focused.png` | `acc_protected_popup` | 1 | 验收 | `KeyMatchDialog` | 是 | 取消 | 误确认 |
+| `keymatch_cancel_focused.png` | `acc_protected_popup` | 1 | 验收 | `Unknown`（单按钮「取消」局部裁切图） | 是 | 取消 | 误确认 |
 | `weekly/weekly_match_history.png` | `acc_protected_other` | 0 | 验收 | `Unknown`（非 `FullTime`） | 否 | - | 误判结算页 |
 | `match_start_page.png` | `acc_protected_other` | 1 | 验收 | `MatchStartPage` | 否 | 开赛 | 误判大厅 |
 | `inmatch_user_1.png` | `acc_protected_other` | 2 | 验收 | `InMatch` | 否 | - | 误触发菜单键 |
@@ -91,11 +91,9 @@
 ### 4.3 序列首次正确帧（`frame_idx`）
 - 全部 13 条调参与验收序列（`tune_*`、`acc_*`）在 Tiny 与 Small 下均于首帧（`Some(0)`）命中预期，0 误判、0 拒判。
 
-## 5. 4× 滚动分歧与主负责人接口建议（不自行修改滚动策略）
+## 5. 4× 倍率文字校验与 `比赛历史` 兜底排除（已修复）
 
-1. **首个分歧帧（价格可见但倍率缺字）**：
-   - 测试用例：`synthetic_4x_edge_cases_never_confirm_from_price_popup_insufficient_or_stale`（第 6 行焦点且右侧出现 `2000`，但行文本仅为 `经验值:` 缺少 `4x`）。
-   - 现象：`classify_menu` 正确判为 `MenuScreen::ItemList`，但 `MyLeagueScenario::step` 直接返回 `BotAction::Confirm`（源于 `v2/crates/v2-bot/src/scenarios/my_league.rs:467` `ItemAim::step` 仅凭 `obs.probes.league_item_focus.filter(|p| p.row == want)` 即返回 `ItemStep::Confirm`，未校验当前高亮行 OCR 倍率文字）。
-   - 建议主负责人接口调整：在 `ItemAim::step` 确认前增加 `obs` 文本佐证校验（确认第 `want` 行含目标倍率如 `4x` 且无 `价格` 单独误触发），不自行改动滚动策略。
-2. **`ItemList` 离线拒判率归因**：
-   - `myleague_items_user_1.png`、`itempage_inuse_1.png`、`itempage_inuse_2.png` 在基线 `classify_menu` 与离线 `classify_offline` 下均拒判（Tiny/Small 均 `Unknown`），主要因 `商品详情` / 顶栏标题位置在不同分辨率或已使用状态布局下的偏移；若需提升覆盖率，建议后续由主负责人扩展 `has_league_item_list_layout` 的底部按钮容差。
+1. **4× 倍率文字缺字保护（已修复）**：
+   - 在 `v2/crates/v2-bot/src/scenarios/my_league.rs` 的 `ItemAim::step` 中补充 `has_target_multiplier_text(obs, want)`：当画面存在 OCR 词块时，经验加成目标（`4 -> 2x`、`5 -> 3x`、`6 -> 4x`）必须同时见对应倍率文字才允许 `Confirm`，避免仅凭 `row == 6` 或右侧价格误确认。
+2. **`比赛历史` 跨页兜底排除（已修复）**：
+   - 在 `scenarios/mod.rs::classify_menu` 与 `match_brain.rs::MatchBrain::classify_with_probes` 的 `btn_back >= 1` 联赛兜底中显式排除 `比赛历史`，消除 `weekly/weekly_match_history.png` 被误判为 `LeaguePage` 的风险；核验 `keymatch_cancel_focused.png` 为单按钮「取消」裁切图后，基线 `classify_menu` 在 Tiny 与 Small 下均达到 **28/28** 全命中。

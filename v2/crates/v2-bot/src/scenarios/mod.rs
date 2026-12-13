@@ -550,7 +550,7 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
             .words
             .iter()
             .any(|w| w.text.chars().any(|c| c >= '\u{2E80}'))
-        && !obs.contains_any(&["对阵AI", "对阵玩家", "特殊球员名单", "组合包"])
+        && !obs.contains_any(&["对阵AI", "对阵玩家", "特殊球员名单", "组合包", "比赛历史"])
     {
         return MenuScreen::LeaguePage;
     }

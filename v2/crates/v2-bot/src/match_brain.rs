@@ -715,7 +715,8 @@ impl MatchBrain {
             || contains_text("特殊球员名单")
             || contains_text("组合包")
             || (contains_text("我的球队") && !contains_text("前往比赛"))
-            || contains_text("横幅设置");
+            || contains_text("横幅设置")
+            || contains_text("比赛历史");
         if !other_module_page && count(CLASS_BTN_BACK) >= 1 {
             return PageKind::LeaguePage;
         }

@@ -459,13 +459,34 @@ struct ItemAim { last_moved_from: Option<i32>, polls: u8 }
 enum ItemStep { Up, Down, Confirm, Wait, Skip }
 
 impl ItemAim {
+    fn has_target_multiplier_text(obs: &Observation, want: i32) -> bool {
+        let has_item_body_ocr = obs.words.iter().any(|w| {
+            let cy = w.y + w.h * 0.5;
+            (0.17..0.84).contains(&cy) && (0.19..0.85).contains(&w.x)
+        });
+        if !has_item_body_ocr {
+            return true;
+        }
+        match want {
+            4 => obs.contains_any(&["2x", "2X", "2×"]),
+            5 => obs.contains_any(&["3x", "3X", "3×"]),
+            6 => obs.contains_any(&["4x", "4X", "4×"]),
+            _ => true,
+        }
+    }
+
     fn step(&mut self, obs: &Observation, want: i32) -> ItemStep {
         if obs.evidence_stale || obs.mostly_black { return ItemStep::Wait; }
         if obs.probes.has_pixels && !obs.probes.dialog_panel_on_black
             && !obs.probes.unlabelled_popup_button
         {
             if let Some(pick) = obs.probes.league_item_focus.filter(|p| p.row == want) {
-                return if pick.in_use { ItemStep::Skip } else { ItemStep::Confirm };
+                if pick.in_use {
+                    return ItemStep::Skip;
+                }
+                if Self::has_target_multiplier_text(obs, want) {
+                    return ItemStep::Confirm;
+                }
             }
             let row = obs.probes.league_item_focus.map(|p| p.row)
                 .or(obs.probes.league_item_directional_row);
