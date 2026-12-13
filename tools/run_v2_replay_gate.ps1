@@ -52,3 +52,16 @@ Invoke-ReplaySuite -CargoArgs @(
     'test', '--locked', '--manifest-path', $manifest, '-p', 'v2-bot', '--test', 'page_classification_replay',
     '--', '--test-threads=1', '--format', 'pretty', '--color', 'never'
 ) -ExpectedTests $expectedClassificationReplays
+
+$expectedStabilityReplays = @(
+    'v2_7_my_league_stability_paths',
+    'v2_7_weekly_stability_paths',
+    'v2_7_ai_ladder_stability_paths',
+    'v2_7_stud_stability_paths',
+    'v2_7_stability_summary_report'
+)
+
+Invoke-ReplaySuite -CargoArgs @(
+    'test', '--locked', '--manifest-path', $manifest, '-p', 'v2-bot', '--test', 'v2_7_stability_replay',
+    '--', '--test-threads=1', '--format', 'pretty', '--color', 'never'
+) -ExpectedTests $expectedStabilityReplays
