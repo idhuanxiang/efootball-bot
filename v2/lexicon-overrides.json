@@ -1,6 +1,8 @@
 {
   "version": 1,
+  "updated_at": "2026-12-13",
   "phrase_aliases": {},
+  "popup_aliases": {},
   "extra_lexicon": [],
   "never_rewrite": []
 }

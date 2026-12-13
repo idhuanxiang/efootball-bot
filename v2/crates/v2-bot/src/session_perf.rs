@@ -30,6 +30,18 @@ impl Window {
         let at = |p: usize| values[(p * n).div_ceil(100) - 1] as f64 / 1000.0;
         format!("最近 {n} 次 P50/P95/P99：{:.2}/{:.2}/{:.2} ms", at(50), at(95), at(99))
     }
+
+    fn mean_and_p95_ms(&self) -> Option<(f64, f64)> {
+        let mut values: Vec<_> = self.slots.iter()
+            .filter_map(|slot| slot.load(Relaxed).checked_sub(1)).collect();
+        let n = values.len();
+        if n == 0 { return None; }
+        values.sort_unstable();
+        let sum: u128 = values.iter().map(|&v| u128::from(v)).sum();
+        let mean = (sum as f64 / n as f64) / 1000.0;
+        let p95 = values[(95 * n).div_ceil(100) - 1] as f64 / 1000.0;
+        Some((mean, p95))
+    }
 }
 
 #[derive(Default)]
@@ -81,6 +93,9 @@ pub struct SessionPerformance {
     ocr_max_us: AtomicU64,
     yolo_max_us: AtomicU64,
     ocr_runs: AtomicU64,
+    ocr_total_us: AtomicU64,
+    ocr_early_sum_us: AtomicU64,
+    ocr_early_count: AtomicU64,
     yolo_runs: AtomicU64,
     steady_skips: AtomicU64,
 }
@@ -96,6 +111,9 @@ impl Default for SessionPerformance {
             delivered: AtomicU64::new(0), observed: AtomicU64::new(0),
             capture_max_us: AtomicU64::new(0), ocr_max_us: AtomicU64::new(0),
             yolo_max_us: AtomicU64::new(0), ocr_runs: AtomicU64::new(0),
+            ocr_total_us: AtomicU64::new(0),
+            ocr_early_sum_us: AtomicU64::new(0),
+            ocr_early_count: AtomicU64::new(0),
             yolo_runs: AtomicU64::new(0),
             steady_skips: AtomicU64::new(0),
         }
@@ -118,9 +136,15 @@ impl SessionPerformance {
     pub(crate) fn evaluated(&self, ocr: Option<Duration>, yolo: Option<Duration>) {
         self.observed.fetch_add(1, Relaxed);
         if let Some(t) = ocr {
+            let us = t.as_micros() as u64;
             self.ocr_window.record(t);
             self.ocr_runs.fetch_add(1, Relaxed);
-            self.ocr_max_us.fetch_max(t.as_micros() as u64, Relaxed);
+            self.ocr_total_us.fetch_add(us, Relaxed);
+            if self.ocr_early_count.load(Relaxed) < 32 {
+                self.ocr_early_count.fetch_add(1, Relaxed);
+                self.ocr_early_sum_us.fetch_add(us, Relaxed);
+            }
+            self.ocr_max_us.fetch_max(us, Relaxed);
         }
         if let Some(t) = yolo {
             self.yolo_window.record(t);
@@ -159,8 +183,21 @@ impl SessionPerformance {
         } else {
             0.0
         };
+        let trend_line = {
+            let early_n = self.ocr_early_count.load(Relaxed);
+            match (early_n > 0, ocr_runs > 0, self.ocr_window.mean_and_p95_ms()) {
+                (true, true, Some((recent_mean, recent_p95))) => {
+                    let early_mean = (self.ocr_early_sum_us.load(Relaxed) as f64 / early_n as f64) / 1000.0;
+                    let total_mean = (self.ocr_total_us.load(Relaxed) as f64 / ocr_runs as f64) / 1000.0;
+                    format!(
+                        "长测趋势：初期均值 {early_mean:.2} ms（前 {early_n} 次） vs 最近均值 {recent_mean:.2} ms / P95 {recent_p95:.2} ms（全程均值 {total_mean:.2} ms）"
+                    )
+                }
+                _ => "长测趋势：OCR 样本不足".to_string(),
+            }
+        };
         Some(format!(
-            "{}\n会话起点到最后一次取帧：{:.2} 秒\n取帧请求：{}\n已完成捕获：{}（包含未交给识别的原生读回；同步后端按返回帧计，平均 {:.2} fps）\n取到的帧：{}\n完成识别流程的帧：{}（稳态跳过推理：{} 帧）\n取帧等待峰值：{}\nOCR 峰值：{}（{} 帧有识别计时）\nYOLO 峰值：{}（{} 帧有检测计时）\n取帧等待 {}\nOCR {}\nYOLO {}\n原生帧到手柄提交：{}\n取帧返回到手柄提交：{}\n按每次动作最后一次非中立提交计，不代表游戏已响应。\n不含显卡利用率、全系统负载或鼠标输入延迟。\n",
+            "{}\n会话起点到最后一次取帧：{:.2} 秒\n取帧请求：{}\n已完成捕获：{}（包含未交给识别的原生读回；同步后端按返回帧计，平均 {:.2} fps）\n取到的帧：{}\n完成识别流程的帧：{}（稳态跳过推理：{} 帧）\n取帧等待峰值：{}\nOCR 峰值：{}（{} 帧有识别计时）\nYOLO 峰值：{}（{} 帧有检测计时）\n{trend_line}\n取帧等待 {}\nOCR {}\nYOLO {}\n原生帧到手柄提交：{}\n取帧返回到手柄提交：{}\n按每次动作最后一次非中立提交计，不代表游戏已响应。\n不含显卡利用率、全系统负载或鼠标输入延迟。\n",
             self.provider.get().map(String::as_str).unwrap_or("推理后端：未采到"),
             elapsed_ms as f64 / 1000.0, requests,
             readbacks, fps, self.delivered.load(Relaxed),
@@ -220,5 +257,19 @@ mod tests {
         for phrase in ["已完成捕获：3", "取到的帧：1", "完成识别流程的帧：1", "30.00 ms", "7.00 ms", "YOLO 峰值：未采到"] {
             assert!(txt.contains(phrase), "{phrase}");
         }
+    }
+
+    #[test]
+    fn long_soak_trend_compares_early_and_recent_ocr_latency() {
+        let perf = SessionPerformance::default();
+        perf.capture(Duration::from_millis(5), true);
+        for _ in 0..32 {
+            perf.evaluated(Some(Duration::from_millis(20)), None);
+        }
+        for _ in 0..256 {
+            perf.evaluated(Some(Duration::from_millis(40)), None);
+        }
+        let rendered = perf.render().expect("performance summary should render");
+        assert!(rendered.contains("长测趋势：初期均值 20.00 ms（前 32 次） vs 最近均值 40.00 ms / P95 40.00 ms"));
     }
 }

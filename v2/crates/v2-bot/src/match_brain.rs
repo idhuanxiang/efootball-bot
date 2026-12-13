@@ -496,7 +496,7 @@ impl MatchBrain {
         // 难度选择页标题置顶：覆盖在联赛主页上，不先判会被 LeaguePage 抢走。
         if lines
             .iter()
-            .any(|l| l.center_y < 0.15 && l.text.contains("选择赛事等级"))
+            .any(|l| !probes.dialog_panel_on_black && l.center_y < 0.15 && l.text.contains("选择赛事等级"))
         {
             return PageKind::DifficultyPage;
         }

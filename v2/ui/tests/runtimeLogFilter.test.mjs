@@ -112,3 +112,29 @@ test("homepage shows C-style milestones and V2 events, with short-window dedup",
   assert.equal(rows[2].message, "界面：识别中"); // warnings are not suppressed
   assert.equal(rows.at(-1).message, "开始挂机");
 });
+
+test("homepage translates session end, formats match milestones, and filters plumbing", () => {
+  const event = (sec, message, level = "info") => ({
+    ts: `2026-12-10T22:08:${sec}.000000+08:00`, message, level,
+  });
+  const rows = recentRuntimeRows([
+    event(50, "=== 会话结束：原因=GameWindowGone 场次=3 ==="),
+    event(48, "停止挂机：游戏进程已退出，自动停止挂机", "warn"),
+    event(45, "[词典] 启动静默同步跳过：timeout", "warn"),
+    event(42, "LAN 监控已启动（端口 18321）"),
+    event(40, "检测到 2 张显卡，已为本程序设置独显偏好（高性能）"),
+    event(38, "右栏宽度已保存：320"),
+    event(36, "[MatchSession] 比赛开始：match-1（本进程第 3 场，场景 intl）"),
+    event(34, "接力：切换到场景 intlweekly"),
+    event(30, "=== 会话开始：场景=intl ==="),
+  ]);
+  assert.deepEqual(
+    rows.map(({ tag, message }) => [tag, message]),
+    [
+      ["[停止]", "游戏进程关闭，自动停止（本轮 3 场）"],
+      ["[停止]", "游戏进程已退出，自动停止挂机"],
+      ["[比赛]", "第 3 场开始"],
+      ["[任务接力]", "切换到 每周活动"],
+    ],
+  );
+});

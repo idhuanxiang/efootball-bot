@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   friendlyInvokeError,
+  type LexiconOverrideStatus,
   lexiconOverridesStatus,
   openLexiconOverrides,
   reloadLexiconOverrides,
@@ -71,11 +72,11 @@ function LexiconOverridesControl({
 }) {
   const [msg, setMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [count, setCount] = useState<number | null>(null);
+  const [lexStatus, setLexStatus] = useState<LexiconOverrideStatus | null>(null);
 
   const refreshCount = () => {
     void lexiconOverridesStatus()
-      .then((n) => setCount(n))
+      .then((s) => setLexStatus(s))
       .catch(() => {});
   };
 
@@ -124,9 +125,9 @@ function LexiconOverridesControl({
   return (
     <span className="flex min-w-0 max-w-full flex-col items-end gap-2">
       <span className="flex flex-wrap items-center justify-end gap-2">
-        {count !== null && (
+        {lexStatus !== null && (
           <span className="text-xs" style={{ color: "var(--text-muted)" }}>
-            当前已生效 {count} 条
+            当前已生效 {lexStatus.count} 条{lexStatus.version > 0 ? `（v${lexStatus.version}）` : ""}
           </span>
         )}
         <GhostButton disabled={busy} onClick={() => void handleOpen()}>

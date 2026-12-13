@@ -891,8 +891,14 @@ export async function syncLexiconOverrides(): Promise<OkMessage> {
   return callTimed<OkMessage>("lexicon_overrides_sync", 15000);
 }
 
-export async function lexiconOverridesStatus(): Promise<number> {
-  return call<number>("lexicon_overrides_status");
+export interface LexiconOverrideStatus {
+  count: number;
+  version: number;
+  updated_at?: string | null;
+}
+
+export async function lexiconOverridesStatus(): Promise<LexiconOverrideStatus> {
+  return call<LexiconOverrideStatus>("lexicon_overrides_status");
 }
 
 export async function openUrl(url: string): Promise<OkMessage> {

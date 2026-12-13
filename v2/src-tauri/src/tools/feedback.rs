@@ -186,6 +186,38 @@ impl Snapshot {
                             .is_some_and(|(a, b)| a != b)
                 })
             });
+        let first_divergence = self
+            .navigation
+            .iter()
+            .filter(|n| {
+                latest.is_some_and(|last| last.scenario == n.scenario)
+                    && status
+                        .started_at_ms
+                        .is_none_or(|t| n.captured_at_ms >= t.max(0) as u64)
+            })
+            .find(|n| {
+                (n.observed == Some(n.from)
+                    && n.focus_before.is_some()
+                    && n.focus_before == n.focus_after)
+                    || n.observed.is_some_and(|obs| {
+                        obs != n.expected && n.expected != "任意" && !n.expected.is_empty()
+                    })
+            });
+        let first_divergence_line = first_divergence.map_or_else(
+            || "无".to_string(),
+            |n| {
+                let f_before = n.focus_before.map_or("未知".into(), |v| v.to_string());
+                let f_after = n.focus_after.map_or("未知".into(), |v| v.to_string());
+                format!(
+                    "决策帧 #{}：{} → {}（目标 {}，观测 {}，焦点 {f_before} → {f_after}）",
+                    n.frame,
+                    n.from,
+                    n.action,
+                    n.expected,
+                    n.observed.unwrap_or("待观测"),
+                )
+            },
+        );
         let last_change = progress.map_or_else(
             || "未观察到".to_string(),
             |n| {
@@ -261,7 +293,7 @@ impl Snapshot {
             }
             None => "未运行".to_string(),
         };
-        let guide = format!("{public}\n最近页面或焦点变化：{last_change}\n用户说明：{}\n停止原因：{}\n已完成 {} 场 · 截图 {} · 性能记录 {}\n运行配置：停靠 {} · 桌面流畅优先 {} · 推理 {inference_label}\n\n{summary}\n最近导航（新到旧，物品列表焦点为绝对行号，帧间隔不等于按键响应时间）\n{}\n\n最近警告和错误（新到旧，可能跨会话）\n{}\n\n按时间查 timeline.json，按帧号查 navigation.json。预览和日志独立采集，未校验为同一时刻。分享前请检查隐私。",
+        let guide = format!("{public}\n最近页面或焦点变化：{last_change}\n首个异常分歧帧：{first_divergence_line}\n用户说明：{}\n停止原因：{}\n已完成 {} 场 · 截图 {} · 性能记录 {}\n运行配置：停靠 {} · 桌面流畅优先 {} · 推理 {inference_label}\n\n{summary}\n最近导航（新到旧，物品列表焦点为绝对行号，帧间隔不等于按键响应时间）\n{}\n\n最近警告和错误（新到旧，可能跨会话）\n{}\n\n按时间查 timeline.json，按帧号查 navigation.json。预览和日志独立采集，未校验为同一时刻。分享前请检查隐私。",
             note.unwrap_or("无"), status.stop_reason.as_deref().unwrap_or("无"), status.matches_done,
             if has_screenshot {"有"} else {"无"}, if self.performance.is_some() {"有"} else {"无"},
             self.parking_mode, if self.desktop_smooth_mode {"开"} else {"关"},
@@ -269,7 +301,17 @@ impl Snapshot {
             if alerts.is_empty() {"无".into()} else {alerts.join("\n")});
         save("00-start-here.txt", &guide)?;
         let timeline = redactor.config(json!({
-            "schema":1, "group_id":group, "last_change_frame":progress.map(|n| n.frame), "source":source, "snapshot_at":self.at.to_rfc3339(),
+            "schema":1, "group_id":group, "last_change_frame":progress.map(|n| n.frame),
+            "first_divergence": first_divergence.map(|n| json!({
+                "frame": n.frame,
+                "from": n.from,
+                "action": n.action,
+                "expected": n.expected,
+                "observed": n.observed,
+                "focus_before": n.focus_before,
+                "focus_after": n.focus_after,
+            })),
+            "source":source, "snapshot_at":self.at.to_rfc3339(),
             "logs_read_at":self.logs_read_at.to_rfc3339(), "has_screenshot":has_screenshot,
             "preview":self.preview.as_ref().map(|p| json!({"at":DateTime::<Utc>::from(p.at).to_rfc3339(),
                 "width":p.width,"height":p.height,"black":p.black})),
@@ -363,6 +405,7 @@ mod tests {
         assert!(timeline["desktop_smooth_mode"].is_boolean());
         let guide = fs::read_to_string(base.join("00-start-here.txt")).unwrap();
         assert!(guide.contains("运行配置：停靠"));
+        assert!(guide.contains("首个异常分歧帧："));
         assert!(!base.join("screenshot.png").exists());
         drop(host);
         let _ = fs::remove_dir_all(base);

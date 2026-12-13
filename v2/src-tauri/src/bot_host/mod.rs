@@ -3082,10 +3082,22 @@ pub async fn lexicon_overrides_sync(app: AppHandle) -> Result<crate::tools::OkMe
     .await?
 }
 
-/// 返回当前生效的外部词典覆盖规则条数。
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct LexiconOverrideStatus {
+    pub count: usize,
+    pub version: u32,
+    pub updated_at: Option<String>,
+}
+
+/// 返回当前生效的外部词典覆盖规则条数与版本元数据。
 #[tauri::command(rename_all = "snake_case")]
-pub fn lexicon_overrides_status() -> usize {
-    v2_bot::ocr_norm::lexicon_override_count()
+pub fn lexicon_overrides_status() -> LexiconOverrideStatus {
+    let (count, version, updated_at) = v2_bot::ocr_norm::lexicon_override_meta();
+    LexiconOverrideStatus {
+        count,
+        version,
+        updated_at,
+    }
 }
 
 

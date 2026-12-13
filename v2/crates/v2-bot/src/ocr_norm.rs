@@ -156,13 +156,18 @@ pub fn normalize_text(s: &str) -> String {
 #[derive(Default, serde::Deserialize)]
 #[serde(default)]
 struct RawLexiconOverrides {
+    version: u32,
+    updated_at: Option<String>,
     extra_lexicon: Vec<String>,
     never_rewrite: Vec<String>,
     phrase_aliases: std::collections::BTreeMap<String, String>,
+    popup_aliases: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Default)]
 struct LexiconOverrides {
+    version: u32,
+    updated_at: Option<String>,
     extra_lexicon: Vec<String>,
     never_rewrite: Vec<String>,
     phrase_aliases: Vec<(String, String)>,
@@ -203,7 +208,14 @@ fn parse_lexicon_overrides(raw: &str) -> Result<LexiconOverrides, String> {
     }
     let parsed = serde_json::from_value::<RawLexiconOverrides>(val)
         .map_err(|e| format!("解析词典覆盖字段失败：{e}"))?;
-    let mut next = LexiconOverrides::default();
+    let mut next = LexiconOverrides {
+        version: parsed.version,
+        updated_at: parsed.updated_at.and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }),
+        ..LexiconOverrides::default()
+    };
     for item in parsed.extra_lexicon {
         let norm = normalize_plain(&item);
         if !norm.is_empty() && !next.extra_lexicon.contains(&norm) {
@@ -216,10 +228,10 @@ fn parse_lexicon_overrides(raw: &str) -> Result<LexiconOverrides, String> {
             next.never_rewrite.push(norm);
         }
     }
-    for (wrong, right) in parsed.phrase_aliases {
+    for (wrong, right) in parsed.phrase_aliases.into_iter().chain(parsed.popup_aliases) {
         let w = normalize_plain(&wrong);
         let r = normalize_plain(&right);
-        if !w.is_empty() && !r.is_empty() {
+        if !w.is_empty() && !r.is_empty() && !next.phrase_aliases.iter().any(|(ew, _)| ew == &w) {
             next.phrase_aliases.push((w, r));
         }
     }
@@ -240,6 +252,18 @@ pub fn lexicon_override_count() -> usize {
         .read()
         .map(|g| g.extra_lexicon.len() + g.never_rewrite.len() + g.phrase_aliases.len())
         .unwrap_or(0)
+}
+
+/// Return `(count, version, updated_at)` for the currently loaded lexicon overrides.
+#[must_use]
+pub fn lexicon_override_meta() -> (usize, u32, Option<String>) {
+    overrides_store()
+        .read()
+        .map(|g| {
+            let count = g.extra_lexicon.len() + g.never_rewrite.len() + g.phrase_aliases.len();
+            (count, g.version, g.updated_at.clone())
+        })
+        .unwrap_or((0, 0, None))
 }
 
 /// Load optional external lexicon/phrase overrides from `data_dir/lexicon-overrides.json`.
@@ -859,11 +883,13 @@ mod tests {
 
         let valid = r#"{
           "version": 1,
+          "updated_at": "2026-12-13",
           "phrase_aliases": { "赛季巡迥": "赛季巡回" },
+          "popup_aliases": { "活动巳完成": "活动已完成" },
           "extra_lexicon": ["赛季巡回"],
           "never_rewrite": ["赛季退回"]
         }"#;
-        assert_eq!(validate_lexicon_overrides_json(valid).unwrap(), 3);
+        assert_eq!(validate_lexicon_overrides_json(valid).unwrap(), 4);
 
         assert!(validate_lexicon_overrides_json("{bad").is_err());
         assert!(validate_lexicon_overrides_json(r#"{"phrase_aliases": ["bad"]}"#).is_err());

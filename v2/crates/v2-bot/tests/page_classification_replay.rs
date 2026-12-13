@@ -682,3 +682,62 @@ fn synthetic_insufficient_points_and_transition_residual_frames() {
         "blank transition frame must wait, got {blank_act:?}"
     );
 }
+
+#[test]
+fn synthetic_difficulty_and_weekly_history_boundaries() {
+    let brain = MatchBrain::new();
+
+    // 1. DifficultyPage with clear difficulty entries classifies as DifficultyPage, never LeaguePage/ItemList.
+    let mut diff_obs = Observation {
+        width: 1280,
+        height: 720,
+        words: vec![
+            w("赛事等级", 0.14, 0.14),
+            w("职业", 0.30, 0.36),
+            w("超级球星", 0.30, 0.48),
+            w("传奇", 0.30, 0.60),
+        ],
+        ..Observation::default()
+    };
+    diff_obs.probes.has_pixels = true;
+    assert_eq!(classify_menu(&diff_obs), MenuScreen::DifficultyPage);
+
+    // 2. Occluded DifficultyPage (dialog panel over black) must be rejected.
+    let mut diff_occluded = diff_obs.clone();
+    diff_occluded.probes.dialog_panel_on_black = true;
+    diff_occluded.words.push(w("确认", 0.56, 0.68));
+    diff_occluded.words.push(w("取消", 0.38, 0.68));
+    assert_ne!(classify_menu(&diff_occluded), MenuScreen::DifficultyPage);
+    assert_ne!(
+        brain.classify_with_probes(&diff_occluded, &diff_occluded.probes),
+        PageKind::DifficultyPage
+    );
+
+    // 3. Weekly 比赛历史 with residual 我的联赛 footer text must not misclassify as LeaguePage.
+    let mut history_obs = Observation {
+        width: 1280,
+        height: 720,
+        words: vec![
+            w("比赛历史", 0.14, 0.14),
+            w("我的联赛", 0.24, 0.88),
+            w("返回", 0.10, 0.90),
+        ],
+        ..Observation::default()
+    };
+    history_obs.probes.has_pixels = true;
+    assert_ne!(classify_menu(&history_obs), MenuScreen::LeaguePage);
+    assert_ne!(
+        brain.classify_with_probes(&history_obs, &history_obs.probes),
+        PageKind::LeaguePage
+    );
+
+    // 4. Stale blank frame with stray YOLO boxes must fast-reject to MenuScreen::Unknown.
+    let mut stale_obs = Observation {
+        width: 1280,
+        height: 720,
+        evidence_stale: true,
+        ..Observation::default()
+    };
+    stale_obs.probes.has_pixels = true;
+    assert_eq!(classify_menu(&stale_obs), MenuScreen::Unknown);
+}

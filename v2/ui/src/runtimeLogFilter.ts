@@ -110,7 +110,29 @@ const recentModuleNames: Record<string, string> = {
   intlladder: "AI排位",
   intlstudbuy: "种马购买",
   intlstudtrain: "种马培训",
+  bot_host: "系统",
+  capture: "画面捕获",
+  navigation: "导航",
+  steam: "Steam 换号",
 };
+
+const SESSION_END_REASON_LABELS: Record<string, string> = {
+  UserStop: "手动停止",
+  EngineStop: "任务完成，自动停止",
+  GameWindowGone: "游戏进程关闭，自动停止",
+  SteamAccountChanged: "Steam 账号变更，已停止",
+  WorkerPanic: "后台异常停止",
+};
+
+function formatSessionEndBody(raw: string): string {
+  const reasonMatch = /原因=([^\s=]+)/.exec(raw);
+  const matchesMatch = /场次=(\d+)/.exec(raw);
+  const reasonCode = reasonMatch?.[1] ?? "";
+  const reasonLabel = SESSION_END_REASON_LABELS[reasonCode]
+    ?? (reasonCode ? reasonCode : raw.replace(/^=== 会话结束：/, "").replace(/ ===$/, ""));
+  const matches = matchesMatch ? Number(matchesMatch[1]) : 0;
+  return matches > 0 ? `${reasonLabel}（本轮 ${matches} 场）` : reasonLabel;
+}
 
 export function formatRecentTime(ts: string, now = new Date()): string {
   const date = new Date(ts);
@@ -128,21 +150,42 @@ function summarizeRecent(event: RecentEvent): { tag: string; body: string } | nu
   const { tag, body } = splitLogTag(formatStandardRuntimeLog(event));
   const module = event.module ? recentModuleNames[event.module] ?? event.module : "";
   const withModule = tag || (module ? `[${module}]` : "");
-  // Home shows milestones rather than continuous recognition, per-key input or
-  // controller restoration internals. Real errors/warnings are never filtered out.
+  // Home shows milestones rather than continuous recognition, per-key input,
+  // internal plumbing, or non-impactful housekeeping warnings.
   if (levelRank(event.level) < 3) {
-    if (/^(?:界面：(?:识别中|等待)|当前画面：识别中|检测到仍被禁用的真实手柄|热更新已应用：)/.test(body)) return null;
+    if (
+      tag === "[词典]" ||
+      /^(?:界面：(?:识别中|等待)|当前画面：识别中|检测到仍被禁用的真实手柄|热更新已应用：|=== 会话开始：|已停止$|场景请求停止$|右栏宽度已保存|配置已保存|检测到 \d+ 张显卡|游戏静音|取消静音|LAN 监控|等待 eFootball 窗口打开|以下配置需重启挂机才生效)/.test(body)
+    ) {
+      return null;
+    }
     const restored = /^已恢复 (\d+) 个手柄节点/.exec(body);
     if (restored) return { tag: "[手柄]", body: `已恢复 ${restored[1]} 个手柄` };
     const started = /^启动场景 (\S+)$/.exec(body);
     if (started && recentModuleNames[started[1]]) {
       return { tag: `[${recentModuleNames[started[1]]}]`, body: "开始挂机" };
     }
+    const handoff = /^接力：切换到场景\s+(\S+)$/.exec(body);
+    if (handoff) {
+      const targetName = recentModuleNames[handoff[1]] ?? handoff[1];
+      return { tag: "[任务接力]", body: `切换到 ${targetName}` };
+    }
+    const switched = /^切换场景：(.+)$/.exec(body);
+    if (switched) return { tag: "[切换]", body: switched[1] };
     if (/^捕获已恢复：/.test(body)) return { tag: withModule || "[画面捕获]", body };
     if (/^=== 会话结束：/.test(body)) {
-      return { tag: "[停止]", body: body.replace(/^=== 会话结束：原因=/, "").replace(/ ===$/, "") };
+      return { tag: "[停止]", body: formatSessionEndBody(body) };
     }
+  } else if (
+    (tag === "[词典]" && /启动静默同步跳过/.test(body)) ||
+    /(?:最小化到托盘失败|对局未归档|虚拟显示器不可用，已回退|停靠失败（继续前台挂机）|自动拉起游戏失败（挂机继续）|等待首张可用画面)/.test(body)
+  ) {
+    return null;
   }
+  const matchStarted = /^比赛开始：.*本进程第\s*(\d+)\s*场/.exec(body);
+  if (matchStarted) return { tag: "[比赛]", body: `第 ${matchStarted[1]} 场开始` };
+  const stopReason = /^停止挂机：(.+)$/.exec(body);
+  if (stopReason) return { tag: "[停止]", body: stopReason[1] };
   return { tag: withModule, body };
 }
 

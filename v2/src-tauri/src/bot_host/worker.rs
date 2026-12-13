@@ -350,9 +350,9 @@ const PROXY_SEEN_CHECK_DELAY: Duration = Duration::from_secs(30);
 
 /// 游戏进程存活检查间隔（整屏捕获下唯一可靠的「游戏还在不在」信号）。
 const GAME_CHECK_INTERVAL: Duration = Duration::from_secs(1);
-/// 连续多久查不到游戏进程才停机：重启游戏时进程有几秒空档，别把正常
-/// 重启当成游戏关了；10 秒后仍没起来，停比继续对着桌面按键安全。
-const GAME_GONE_GRACE: Duration = Duration::from_secs(10);
+/// 连续多久查不到游戏进程才停机：正常重启在 `do_restart_game` 同步分支里完成，
+/// 这里保留 3 秒短暂宽限防止进程快照瞬时抖动，确认退出后立即停机。
+const GAME_GONE_GRACE: Duration = Duration::from_secs(3);
 
 /// 进程消失判定（纯函数，便于改宽限时长时单测）。`running=true` 时清零
 /// 计时；否则从第一次查不到开始累计，超过 `grace` 才返回 true。
@@ -1184,6 +1184,19 @@ fn worker_loop_windows(deps: LoopDeps) {
             }
             let stats_writer = end_daily_stats(&engine);
             finish_worker(&state, &stop, reason);
+            if reason == StopReason::GameWindowGone && !stop.load(Ordering::Acquire) {
+                let summary = {
+                    let st = lock(&state);
+                    session_events::NotifyWatcher::format_stop_notice(
+                        st.stop_reason.as_deref().or(Some("游戏进程已退出，自动停止挂机")),
+                        st.matches_done,
+                        st.key_matches,
+                        st.maxed_count,
+                    )
+                };
+                notify.stopped(&summary);
+                notify.session_stop();
+            }
             wait_for_daily_stats(stats_writer, &state)
         },
     );
@@ -1834,11 +1847,19 @@ fn worker_loop_windows_tick(
                 crate::restart::is_game_running(),
                 GAME_GONE_GRACE,
             ) {
+                pad.publish(&v2_input::PadState::neutral());
                 lock(state).note_stop_reason(
-                    "游戏进程已退出，自动停止挂机（避免对着桌面继续按键）".to_string(),
+                    "游戏进程已退出，自动停止挂机".to_string(),
                 );
                 break StopReason::GameWindowGone;
             }
+        }
+        // 游戏进程已消失、正在等待 3 秒确认窗口期间：保持手柄归中，跳过本拍捕获/识别/操作，
+        // 避免触发捕获重建刷屏或误按键。
+        if tick.game_gone_since.is_some() {
+            pad.publish(&v2_input::PadState::neutral());
+            thread::sleep(TICK_INTERVAL);
+            continue;
         }
         // R1-① XInputProxy 看门狗（只查一次）：启动门禁只拦得住“DLL 不在盘上”，
         // 拦不住“DLL 在盘上、但游戏在投放前就已启动”（运行中的游戏不会重载 DLL，
@@ -2250,6 +2271,8 @@ fn worker_loop_windows_tick(
                     lock(state).worker_activity = WorkerActivity::Restarting;
                     let (ok, _) = do_restart_game(engine, state, tick, stop);
                     lock(state).worker_activity = WorkerActivity::Running;
+                    tick.game_gone_since = None;
+                    tick.last_game_check = Some(Instant::now());
                     if !ok {
                         // 杀不干净时继续跑（C# 口径：不因重启失败停机，
                         // 场景保持请求标记、熔断 3 次后停用）；
@@ -2405,7 +2428,7 @@ mod game_watch_tests {
 
     #[test]
     fn game_gone_waits_for_grace_and_resets_when_game_returns() {
-        let grace = Duration::from_secs(10);
+        let grace = GAME_GONE_GRACE;
         let t0 = Instant::now();
         let mut since = None;
 
@@ -2417,17 +2440,17 @@ mod game_watch_tests {
         assert!(!game_process_gone(&mut since, t0, false, grace));
         assert_eq!(since, Some(t0));
 
-        // 重启空档：宽限内不误停。
+        // 宽限期内不误停（2 秒 < 3 秒）。
         assert!(!game_process_gone(
             &mut since,
-            t0 + Duration::from_secs(9),
+            t0 + Duration::from_secs(2),
             false,
             grace
         ));
-        // 十秒仍没起来：停。
+        // 达到 3 秒仍未恢复：停。
         assert!(game_process_gone(
             &mut since,
-            t0 + Duration::from_secs(10),
+            t0 + Duration::from_secs(3),
             false,
             grace
         ));

@@ -765,3 +765,18 @@ html[data-world="glass"] .app-dropdown__menu {
   .app-dropdown__option[aria-selected="true"],
   .app-dropdown__option[data-active="true"] { outline: 1px solid Highlight; outline-offset: -1px; }
 }
+
+/* Windows 125% / 150% DPI 缩放及窄窗适配：防止横向溢出并增强浅灰银玻璃边线对比度 */
+.app-shell {
+  overflow-x: clip;
+}
+
+@media (max-width: 900px) {
+  main .card {
+    padding: 0.875rem 1rem;
+  }
+}
+
+html[data-theme="silver"][data-world="glass"] .card {
+  border-color: rgba(255, 255, 255, 0.24);
+}

@@ -375,6 +375,10 @@ pub(super) fn needs_nonblank_frame(screen: MenuScreen, obs: &Observation) -> boo
 /// 通用菜单界面分类（纯函数，可单测）。
 #[must_use]
 pub fn classify_menu(obs: &Observation) -> MenuScreen {
+    // 稳：过期且无 OCR 词的空白过渡帧直接拒判，避免残留 YOLO 框误触发页面。
+    if obs.evidence_stale && obs.words.is_empty() {
+        return MenuScreen::Unknown;
+    }
     if crate::match_brain::has_boot_splash_prompt(obs) {
         return MenuScreen::TitleScreen;
     }
@@ -382,10 +386,17 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
         return MenuScreen::HasConfirm;
     }
     // 难度选择页置顶：该页盖在联赛主页上，不先判会被 LeaguePage 抢走。
-    if obs
-        .words
-        .iter()
-        .any(|w| cy(w) < 0.15 && word_contains(w, "选择赛事等级"))
+    // 准：弹窗遮挡时不误判为难度页；支持 Tiny OCR 漏掉「选择」只读出「赛事等级」且命中 ≥2 个难度项时兜底。
+    if !obs.probes.dialog_panel_on_black
+        && (obs
+            .words
+            .iter()
+            .any(|w| cy(w) < 0.15 && word_contains(w, "选择赛事等级"))
+            || (obs
+                .words
+                .iter()
+                .any(|w| cy(w) < 0.18 && word_contains(w, "赛事等级"))
+                && detect_difficulty_options(obs).len() >= 2))
     {
         return MenuScreen::DifficultyPage;
     }
@@ -411,13 +422,19 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
     // 全场结束：顶部「全场」或终场标题词；「比赛历史」页里的终场比分不算。
     if !obs.contains_joined("比赛历史")
         && obs.words.iter().any(|w| {
-            (cy(w) < 0.35 && word_contains(w, "全场"))
-                || (cy(w) < 0.45
-                    && (word_contains(w, "比赛结束")
-                        || word_contains(w, "终场")
-                        || word_contains(w, "赛事结束")
-                        || norm(&w.text).to_ascii_uppercase().contains("MATCHEND")
-                        || norm(&w.text).to_ascii_uppercase().contains("FULLTIME")))
+            let y = cy(w);
+            if y >= 0.45 {
+                return false;
+            }
+            let wn = crate::ocr_norm::normalize_text(&w.text);
+            (y < 0.35 && wn.contains("全场"))
+                || wn.contains("比赛结束")
+                || wn.contains("终场")
+                || wn.contains("赛事结束")
+                || {
+                    let up = wn.to_ascii_uppercase();
+                    up.contains("MATCHEND") || up.contains("FULLTIME")
+                }
         })
     {
         return MenuScreen::FullTime;
