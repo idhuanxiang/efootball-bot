@@ -294,7 +294,11 @@ pub struct NavigationEvent {
     pub from: &'static str,
     pub expected: &'static str,
     pub action: String,
+    /// Monotonic interval to the final non-neutral submission, not game acknowledgement.
+    pub dequeue_to_pad_ms: Option<u64>,
     pub focus_before: Option<usize>,
+    /// First unchanged item-list observation while a scroll may still be animating.
+    pub unchanged_at_ms: Option<u64>,
     pub observed_frame: Option<u64>,
     pub observed_at_ms: Option<u64>,
     pub observed: Option<&'static str>,
@@ -343,6 +347,16 @@ impl FrameEvidence {
             visual_focus: obs.focused_hub_slot.is_some(),
         }
     }
+}
+
+// Diagnostic focus only. Never use a direction-only row to authorize a purchase.
+fn navigation_focus(page: PageKind, obs: &Observation) -> Option<usize> {
+    if page == PageKind::ItemList {
+        return obs.probes.league_item_focus.map(|item| item.row)
+            .or(obs.probes.league_item_directional_row)
+            .and_then(|row| usize::try_from(row).ok());
+    }
+    obs.focused_hub_slot
 }
 
 fn transition_expectation(page: PageKind, action: &BotAction) -> Option<&'static str> {
@@ -1796,13 +1810,23 @@ impl BotEngine {
             } else {
                 event.observed_frame = Some(self.observation_sequence);
                 event.observed_at_ms = Some(captured_at_ms);
-                event.observed = Some(
-                    frame_page.get(&self.match_brain).describe(),
-                );
-                event.focus_after = obs.focused_hub_slot;
+                let observed_page = frame_page.get(&self.match_brain);
+                event.observed = Some(observed_page.describe());
+                event.focus_after = navigation_focus(observed_page, &obs);
                 event.ocr_words = obs.word_count();
                 event.fresh_ocr = fresh_ocr;
                 event.evidence_after = Some(evidence);
+                // Keep one more observation for a delayed scroll. This is telemetry
+                // only: no extra capture, OCR request or controller input.
+                if observed_page == PageKind::ItemList && event.from == observed_page.describe()
+                    && event.focus_before.is_some() && event.focus_before == event.focus_after
+                    && event.unchanged_at_ms.is_none()
+                    && matches!(event.action.as_str(), "DpadDown" | "DpadUp")
+                {
+                    let mut follow_up = event.clone();
+                    follow_up.unchanged_at_ms = Some(captured_at_ms);
+                    self.page_transition.observation = Some(follow_up);
+                }
                 self.navigation_events.push(event);
             }
         }
@@ -1926,7 +1950,7 @@ impl BotEngine {
         }
         self.phase_probe.mark(EnginePhase::Input);
         let t_exec = Instant::now();
-        if self.perf_trace_sink.is_some() {
+        if self.perf_trace_sink.is_some() || self.session_performance.is_some() {
             self.timing_frame = Some(FrameTiming {
                 seq: self.observation_sequence, captured: native_capture_at, source: timestamp_source,
                 dequeued: dequeued_at, inferred: observation_done,

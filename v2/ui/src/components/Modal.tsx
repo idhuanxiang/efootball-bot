@@ -82,6 +82,7 @@ export function TextInputModal({
   confirmLabel = "确定",
   cancelLabel = "取消",
   initialValue = "",
+  extra,
   onConfirm,
   onClose,
 }: {
@@ -91,6 +92,7 @@ export function TextInputModal({
   confirmLabel?: string;
   cancelLabel?: string;
   initialValue?: string;
+  extra?: ReactNode;
   onConfirm: (note: string) => void;
   onClose: () => void;
 }) {
@@ -147,6 +149,7 @@ export function TextInputModal({
             border: "1px solid var(--border)",
           }}
         />
+        {extra}
         <div className="mt-4 flex justify-end gap-2">
           <GhostButton onClick={onClose}>{cancelLabel}</GhostButton>
           <AccentButton onClick={() => onConfirm(value)}>

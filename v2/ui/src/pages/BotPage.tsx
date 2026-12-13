@@ -12,6 +12,7 @@ import {
   getConfig,
   listModules,
   manualStopReport,
+  type ManualStopReport,
   previewStart,
   previewStatus,
   previewStop,
@@ -45,6 +46,7 @@ import {
   SectionTitle,
   Toggle,
 } from "../components/ui";
+import FeedbackResult from "../components/FeedbackResult";
 import { TextInputModal } from "../components/Modal";
 import QueueGoalDialog, { queueGoalIssue, type QueueGoalIssue } from "../components/QueueGoalDialog";
 import { describeRunStep, formatLastAction } from "../actionLabels";
@@ -746,6 +748,8 @@ export default function BotPage({
   });
   const [showConfirm, setShowConfirm] = useState(false);
   const [showManualStop, setShowManualStop] = useState(false);
+  const [includeScreenshot, setIncludeScreenshot] = useState(false);
+  const [stopReport, setStopReport] = useState<ManualStopReport | null>(null);
   const [manualStopMsg, setManualStopMsg] = useState<string | null>(null);
 
   // F2：1s 轮询不再每秒覆盖用户选择。只有在后端 active_scenario
@@ -995,18 +999,14 @@ export default function BotPage({
     }
   };
 
-  // D8：发现问题手动停止——先由后端停止并生成反馈包，再补说明。
+  // D8：发现问题手动停止——确认后采集停止前的缓存状态。
   const onManualStop = async (note: string) => {
     setShowManualStop(false);
     setBusy("manual-stop");
     setManualStopMsg(null);
     try {
-      const r = await manualStopReport(note);
-      setManualStopMsg(
-        (r.has_screenshot ?? Boolean(r.shot_path))
-          ? `已停止并生成反馈包：${r.zip_path}（包内附预览截图）`
-          : `已停止并生成反馈包：${r.zip_path}（无可用画面帧，未附截图）`,
-      );
+      setStopReport(await manualStopReport(note, includeScreenshot));
+      setIncludeScreenshot(false);
     } catch (err) {
       setManualStopMsg(friendlyInvokeError(err));
     } finally {
@@ -1342,6 +1342,7 @@ export default function BotPage({
                     {error}
                   </p>
                 )}
+                {stopReport && busy !== "manual-stop" && <FeedbackResult key={stopReport.zip_path} report={stopReport} />}
                 {manualStopMsg ? (
                   <p
                     className="mt-2 break-all text-sm"
@@ -1571,11 +1572,17 @@ export default function BotPage({
       {showManualStop ? (
         <TextInputModal
           title="发现问题，手动停止"
-          intro="将立即停止挂机并生成反馈包（日志 + 环境信息）。可补充一句当时看到的现象，方便定位。"
+          intro="确认时记录当前状态并停止挂机，反馈包只保存在本机。请写下卡住的步骤和预期结果。"
+          extra={
+            <label className="mt-2 flex items-start gap-2 text-sm">
+              <input type="checkbox" checked={includeScreenshot} onChange={(e) => setIncludeScreenshot(e.target.checked)} />
+              附上最近的预览截图（可能含账号信息，画面可能有延迟）
+            </label>
+          }
           placeholder="例如：画面卡在选队界面不动…"
           confirmLabel="停止并生成反馈包"
           onConfirm={(note) => void onManualStop(note)}
-          onClose={() => setShowManualStop(false)}
+          onClose={() => { setShowManualStop(false); setIncludeScreenshot(false); }}
         />
       ) : null}
     </>

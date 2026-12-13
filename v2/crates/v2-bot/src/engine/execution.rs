@@ -286,7 +286,10 @@ impl BotEngine {
                 from: self.last_page.describe(),
                 expected,
                 action: format!("{:?}", action.inner()),
-                focus_before: obs.focused_hub_slot,
+                dequeue_to_pad_ms: timing.and_then(|t| pressed_at.checked_duration_since(t.dequeued))
+                    .map(|d| d.as_millis() as u64),
+                focus_before: super::navigation_focus(self.last_page, obs),
+                unchanged_at_ms: None,
                 observed_frame: None,
                 observed_at_ms: None,
                 observed: None,
@@ -307,7 +310,13 @@ impl BotEngine {
                 self.page_transition.settle_after(released);
             }
         }
-        if let Some((origin, pressed)) = timing.zip(measured.pressed_at) {
+        let submission = timing.zip(measured.pressed_at);
+        if !self.cfg.dry_run {
+            if let (Some(perf), Some((origin, pressed))) = (&self.session_performance, submission) {
+                perf.pad_submission(origin, pressed);
+            }
+        }
+        if let Some((origin, pressed)) = submission.filter(|_| self.perf_trace_sink.is_some()) {
             if let Some(previous) = self.page_transition.trace.take() {
                 self.emit_perf_trace(&previous.render(None, "已有下一次输入"));
             }

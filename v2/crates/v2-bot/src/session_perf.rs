@@ -2,7 +2,39 @@
 use std::sync::{atomic::{AtomicU64, Ordering::Relaxed}, Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+#[derive(Default)]
+struct Latency {
+    samples: AtomicU64,
+    total_us: AtomicU64,
+    max_us: AtomicU64,
+    over_250ms: AtomicU64,
+}
+
+impl Latency {
+    fn add(&self, duration: Duration) {
+        let us = duration.as_micros() as u64;
+        self.total_us.fetch_add(us, Relaxed);
+        self.max_us.fetch_max(us, Relaxed);
+        if duration > Duration::from_millis(250) {
+            self.over_250ms.fetch_add(1, Relaxed);
+        }
+        self.samples.fetch_add(1, Relaxed);
+    }
+
+    fn describe(&self) -> String {
+        let count = self.samples.load(Relaxed);
+        if count == 0 {
+            return "未采到".into();
+        }
+        format!("{count} 次，均值 {:.2} ms，峰值 {:.2} ms，超过 250 ms 共 {} 次",
+            self.total_us.load(Relaxed) as f64 / count as f64 / 1000.0,
+            self.max_us.load(Relaxed) as f64 / 1000.0, self.over_250ms.load(Relaxed))
+    }
+}
+
 pub struct SessionPerformance {
+    native_to_pad: Latency,
+    dequeue_to_pad: Latency,
     pub native_readbacks: Arc<AtomicU64>,
     started_at: Instant,
     provider: OnceLock<String>,
@@ -20,6 +52,8 @@ pub struct SessionPerformance {
 impl Default for SessionPerformance {
     fn default() -> Self {
         Self {
+            native_to_pad: Latency::default(),
+            dequeue_to_pad: Latency::default(),
             native_readbacks: Arc::default(), started_at: Instant::now(), provider: OnceLock::new(),
             elapsed_ms: AtomicU64::new(0), requests: AtomicU64::new(0),
             delivered: AtomicU64::new(0), observed: AtomicU64::new(0),
@@ -54,6 +88,16 @@ impl SessionPerformance {
         }
     }
 
+    pub(crate) fn pad_submission(&self, origin: crate::step_metrics::FrameTiming, pressed: Instant) {
+        let Some(elapsed) = pressed.checked_duration_since(origin.dequeued) else { return };
+        self.dequeue_to_pad.add(elapsed);
+        if origin.source == Some(v2_vision::FrameCaptureSource::Native) {
+            if let Some(start) = origin.captured.filter(|t| *t <= origin.dequeued) {
+                self.native_to_pad.add(pressed.duration_since(start));
+            }
+        }
+    }
+
     pub fn render(&self) -> Option<String> {
         let requests = self.requests.load(Relaxed);
         if requests == 0 { return None; }
@@ -63,12 +107,13 @@ impl SessionPerformance {
         let ocr_runs = self.ocr_runs.load(Relaxed);
         let yolo_runs = self.yolo_runs.load(Relaxed);
         Some(format!(
-            "{}\n会话起点到最后一次取帧：{:.2} 秒\n取帧请求：{}\n已完成捕获：{}（包含未交给识别的原生读回；同步后端按返回帧计）\n取到的帧：{}\n完成识别流程的帧：{}\n取帧等待峰值：{}\nOCR 峰值：{}（{} 帧有识别计时）\nYOLO 峰值：{}（{} 帧有检测计时）\n不含显卡利用率、全系统负载或鼠标输入延迟。\n",
+            "{}\n会话起点到最后一次取帧：{:.2} 秒\n取帧请求：{}\n已完成捕获：{}（包含未交给识别的原生读回；同步后端按返回帧计）\n取到的帧：{}\n完成识别流程的帧：{}\n取帧等待峰值：{}\nOCR 峰值：{}（{} 帧有识别计时）\nYOLO 峰值：{}（{} 帧有检测计时）\n原生帧到手柄提交：{}\n取帧返回到手柄提交：{}\n按每次动作最后一次非中立提交计，不代表游戏已响应。\n不含显卡利用率、全系统负载或鼠标输入延迟。\n",
             self.provider.get().map(String::as_str).unwrap_or("推理后端：未采到"),
             self.elapsed_ms.load(Relaxed) as f64 / 1000.0, requests,
             self.native_readbacks.load(Relaxed), self.delivered.load(Relaxed),
             self.observed.load(Relaxed), peak(requests, &self.capture_max_us),
             peak(ocr_runs, &self.ocr_max_us), ocr_runs, peak(yolo_runs, &self.yolo_max_us), yolo_runs,
+            self.native_to_pad.describe(), self.dequeue_to_pad.describe(),
         ))
     }
 }
@@ -76,6 +121,29 @@ impl SessionPerformance {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_latency_excludes_gdi_missing_and_reversed_clocks() {
+        use v2_vision::FrameCaptureSource::{Native, GdiCopyComplete};
+        let p = SessionPerformance::default();
+        let base = Instant::now();
+        let at = |ms| base + Duration::from_millis(ms);
+        let mut f = crate::step_metrics::FrameTiming {
+            seq: 1, captured: Some(base), source: Some(Native), dequeued: at(10), inferred: at(40),
+        };
+        p.capture(Duration::ZERO, true);
+        p.pad_submission(f, at(260));
+        p.pad_submission(f, base);
+        f.source = Some(GdiCopyComplete);
+        p.pad_submission(f, at(60));
+        f.captured = None;
+        f.source = None;
+        p.pad_submission(f, at(50));
+        assert_eq!(p.native_to_pad.samples.load(Relaxed), 1);
+        assert_eq!(p.dequeue_to_pad.samples.load(Relaxed), 3);
+        assert_eq!(p.dequeue_to_pad.over_250ms.load(Relaxed), 0);
+        assert!(p.render().unwrap().contains("峰值 260.00 ms，超过 250 ms 共 1 次"));
+    }
+
     #[test]
     fn report_distinguishes_readbacks_delivery_and_inference_and_keeps_peak() {
         let p = SessionPerformance::default();

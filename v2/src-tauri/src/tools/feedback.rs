@@ -1,0 +1,288 @@
+//! Capture bounded, cached evidence only. Encode PNGs and write files after requesting stop.
+use super::{
+    current_version, diagnostics::Redactor, stall_summary, write_navigation_report, write_text,
+};
+use crate::{
+    bot_host::{BotHost, BotStatus, LogEntry},
+    frame_ring::LatestFrame,
+};
+use chrono::{DateTime, Utc};
+use serde_json::json;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use v2_bot::engine::NavigationEvent;
+
+pub(super) struct Snapshot {
+    at: DateTime<Utc>,
+    status: BotStatus,
+    pub preview: Option<Arc<LatestFrame>>,
+    navigation: Vec<NavigationEvent>,
+    logs: Vec<LogEntry>,
+    pub logs_read_at: DateTime<Utc>,
+    performance: Option<String>,
+}
+
+impl Snapshot {
+    pub fn capture(host: &BotHost) -> Self {
+        Self {
+            at: Utc::now(),
+            status: host.status(),
+            preview: host.latest_preview_frame(),
+            navigation: host.navigation_history(),
+            logs: host.logs(500),
+            logs_read_at: Utc::now(),
+            performance: host.performance_summary(),
+        }
+    }
+
+    pub fn write(
+        &self,
+        dir: &Path,
+        redactor: &Redactor,
+        files: &mut Vec<PathBuf>,
+        source: &str,
+        has_screenshot: bool,
+        note: Option<&str>,
+    ) -> Result<String, String> {
+        let status = &self.status;
+        let frame = match self.preview.as_ref() {
+            Some(frame) => {
+                let how = if frame.black { "黑帧" } else { "非黑帧" };
+                match self
+                    .at
+                    .signed_duration_since(chrono::DateTime::<chrono::Utc>::from(frame.at))
+                    .to_std()
+                {
+                    Ok(age) if age >= std::time::Duration::from_secs(10) => {
+                        format!("{how}，已陈旧（{} 秒前）", age.as_secs())
+                    }
+                    Ok(age) => format!("{how}，{} 毫秒前", age.as_millis()),
+                    Err(_) => format!("{how}，系统时钟变化，帧龄未知"),
+                }
+            }
+            None => "没有可用的预览快照".to_string(),
+        };
+        let summary = stall_summary::render(stall_summary::Snapshot {
+            phase: status.session_phase,
+            screen: status.current_screen.as_deref(),
+            action: status.last_action.as_deref(),
+            navigation: status
+                .navigation
+                .as_ref()
+                .map(|n| stall_summary::Navigation {
+                    expected: n.expected,
+                    observed: n.observed,
+                    from: n.from,
+                    focus_before: n.focus_before,
+                    focus_after: n.focus_after,
+                }),
+            frame: &frame,
+            issue: status.last_error.as_deref().or_else(|| {
+                status
+                    .recent_issue
+                    .as_ref()
+                    .map(|entry| entry.message.as_str())
+            }),
+        });
+
+        let mut save = |name: &str, text: &str| -> Result<(), String> {
+            let path = dir.join(name);
+            write_text(&path, &redactor.text(text))?;
+            files.push(path);
+            Ok(())
+        };
+        save("stall-summary.txt", &summary)?;
+        if let Some(perf) = &self.performance {
+            save("performance.txt", perf)?;
+        }
+        let mut events = Vec::new();
+        let mut lines = Vec::new();
+        let mut alerts = Vec::new();
+        for log in &self.logs {
+            let line = format!(
+                "[{}] [{}] [{}] {}",
+                log.ts,
+                log.level,
+                log.module.as_deref().unwrap_or("-"),
+                log.message
+            );
+            if matches!(log.level.as_str(), "warn" | "error") && alerts.len() < 5 {
+                alerts.push(line.clone());
+            }
+            lines.push(line);
+            let ms = DateTime::parse_from_rfc3339(&log.ts)
+                .ok()
+                .map(|t| t.timestamp_millis());
+            events.push(json!({"at_ms":ms, "type":"log", "log":log}));
+        }
+        save("runtime-log.txt", &lines.join("\n"))?;
+        for nav in &self.navigation {
+            events.push(json!({"at_ms":nav.captured_at_ms, "type":"decision_frame", "frame":nav.frame, "from":nav.from,
+                "action":nav.action, "dequeue_to_pad_ms":nav.dequeue_to_pad_ms, "expected":nav.expected, "focus":nav.focus_before, "evidence":nav.evidence_before}));
+            if let Some(ms) = nav
+                .unchanged_at_ms
+                .filter(|t| Some(*t) != nav.observed_at_ms)
+            {
+                events.push(
+                    json!({"at_ms":ms, "type":"unchanged_scroll", "decision_frame":nav.frame,
+                    "screen":nav.from, "focus":nav.focus_before}),
+                );
+            }
+            if let Some(ms) = nav.observed_at_ms {
+                events.push(json!({"at_ms":ms, "type":"observation", "decision_frame":nav.frame, "frame":nav.observed_frame,
+                    "screen":nav.observed, "focus":nav.focus_after, "ocr_words":nav.ocr_words,
+                    "ignored_frames":nav.ignored_frames, "evidence":nav.evidence_after}));
+            }
+        }
+        events.sort_by_key(|e| e["at_ms"].as_i64().unwrap_or(i64::MAX));
+        let latest = self.navigation.last();
+        let unchanged = self
+            .navigation
+            .iter()
+            .rev()
+            .take_while(|n| {
+                latest.is_some_and(|last| {
+                    last.scenario == n.scenario
+                        && last.from == n.from
+                        && last.focus_before == n.focus_before
+                }) && n.observed == Some(n.from)
+                    && n.focus_before.is_some()
+                    && n.focus_before == n.focus_after
+            })
+            .count();
+        let hint = match () {
+            _ if !status.running => {
+                "当前未运行，先核对停止原因和最近异常，历史记录可能来自上一次运行。"
+            }
+            _ if status.paused => "当前已暂停，先核对暂停时间。",
+            _ if self.preview.as_ref().is_some_and(|p| p.black) => {
+                "缓存预览为黑帧，核对窗口和捕获日志。"
+            }
+            _ if self.preview.as_ref().is_some_and(|p| {
+                self.at
+                    .signed_duration_since(DateTime::<Utc>::from(p.at))
+                    .num_seconds()
+                    >= 10
+            }) =>
+            {
+                "预览快照已超过 10 秒，先核对捕获和预览更新日志，不能仅凭旧快照判断游戏冻结。"
+            }
+            _ if unchanged >= 2 => "连续多次记录到页面及焦点相同，核对按键、焦点和页面判定。",
+            _ if latest.is_some_and(|n| n.observed.is_none()) => {
+                "最近一次导航尚无后续观测，核对捕获时间和忽略帧数。"
+            }
+            _ if latest.is_some_and(|n| n.ocr_words == 0 && n.fresh_ocr) => {
+                "最近一次导航观测没有文字，核对画面和识别来源。"
+            }
+            _ => "按时间核对动作前后的画面和最近异常。",
+        };
+        // A deliberately narrow clipboard view. Free-form errors, actions and notes stay local.
+        let public = format!("eFootball Bot {} · {source} · {}\n模块 {} · 状态 {} · 页面 {}\n捕获 {} · OCR {} · 预览 {frame}\n排查建议：{hint}",
+            current_version(), self.at.to_rfc3339(), status.active_scenario.as_deref().unwrap_or("未知"),
+            status.session_phase, status.current_screen.as_deref().unwrap_or("未知"),
+            status.capture_active.unwrap_or("未知"), status.ocr_tier_active.unwrap_or("未知"));
+        let recent = self.navigation.iter().rev().take(8).map(|n| {
+            let delta = n.observed_at_ms.and_then(|t| t.checked_sub(n.captured_at_ms));
+            let focus = |slot: Option<usize>| slot.map_or("未知".into(), |v| v.to_string());
+            format!("#{} {} → {} · 目标 {} · 观测 {} · 焦点 {} → {} · 取帧到提交 {} · 两帧间隔 {} · 忽略 {} 帧 · OCR 词数 {}",
+                n.frame, n.from, n.action, n.expected, n.observed.unwrap_or("待观测"),
+                focus(n.focus_before), focus(n.focus_after), n.dequeue_to_pad_ms.map_or("未知".into(), |d| format!("{d} ms")), delta.map_or("未知".into(), |d| format!("{d} ms")), n.ignored_frames,
+                if n.observed.is_some() { n.ocr_words.to_string() } else { "未知".into() })
+        }).collect::<Vec<_>>();
+        let guide = format!("{public}\n用户说明：{}\n停止原因：{}\n已完成 {} 场 · 截图 {} · 性能记录 {}\n\n{summary}\n最近导航（新到旧，物品列表焦点为绝对行号，帧间隔不等于按键响应时间）\n{}\n\n最近警告和错误（新到旧，可能跨会话）\n{}\n\n按时间查 timeline.json，按帧号查 navigation.json。预览和日志独立采集，未校验为同一时刻。分享前请检查隐私。",
+            note.unwrap_or("无"), status.stop_reason.as_deref().unwrap_or("无"), status.matches_done,
+            if has_screenshot {"有"} else {"无"}, if self.performance.is_some() {"有"} else {"无"},
+            if recent.is_empty() {"无".into()} else {recent.join("\n")},
+            if alerts.is_empty() {"无".into()} else {alerts.join("\n")});
+        save("00-start-here.txt", &guide)?;
+        let timeline = redactor.config(json!({
+            "schema":1, "source":source, "snapshot_at":self.at.to_rfc3339(),
+            "logs_read_at":self.logs_read_at.to_rfc3339(), "has_screenshot":has_screenshot,
+            "preview":self.preview.as_ref().map(|p| json!({"at":DateTime::<Utc>::from(p.at).to_rfc3339(),
+                "width":p.width,"height":p.height,"black":p.black})),
+            "scenario":status.active_scenario,"phase":status.session_phase,"started_at_ms":status.started_at_ms,
+            "capture":status.capture_active,"ocr":status.ocr_tier_active,"warnings":status.warnings,
+            "match_id":status.match_id,"config_pending":status.config_pending,"stop_reason":status.stop_reason,
+            "events":events
+        }));
+        let path = dir.join("timeline.json");
+        write_text(
+            &path,
+            &serde_json::to_string_pretty(&timeline).map_err(|e| e.to_string())?,
+        )?;
+        files.push(path);
+        files.push(write_navigation_report(&self.navigation, dir, redactor)?);
+        Ok(redactor.text(&public))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn running_black_frame_keeps_ordered_evidence_and_hides_secrets() {
+        let base = std::env::temp_dir().join(format!(
+            "feedback-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let frame = LatestFrame::new(vec![0; 3], 1, 1, true, std::time::SystemTime::now());
+        let host = BotHost::with_report_test_frame(base.clone(), Some(Arc::new(frame)));
+        let mut snap = Snapshot::capture(&host);
+        snap.status.running = true;
+        snap.status.session_phase = "running";
+        snap.status.last_error = Some("private-error fake-monitor-key".into());
+        snap.logs = [
+            "2026-12-12T22:00:03+08:00",
+            "2026-12-12T14:00:01Z",
+            "unknown",
+        ]
+        .into_iter()
+        .map(|ts| LogEntry {
+            ts: ts.into(),
+            level: "warn".into(),
+            module: Some("capture".into()),
+            kind: None,
+            action: None,
+            session_id: None,
+            match_id: None,
+            message: "private-error fake-monitor-key".into(),
+        })
+        .collect();
+        let mut files = Vec::new();
+        let redactor = Redactor::new(&json!({"token":"fake-monitor-key"}));
+        let public = snap
+            .write(
+                &base,
+                &redactor,
+                &mut files,
+                "普通诊断",
+                false,
+                Some("fake-monitor-key"),
+            )
+            .unwrap();
+        assert!(public.contains("缓存预览为黑帧"));
+        assert!(!public.contains("private-error"));
+        for file in files {
+            assert!(!fs::read_to_string(file)
+                .unwrap()
+                .contains("fake-monitor-key"));
+        }
+        let timeline: serde_json::Value =
+            serde_json::from_slice(&fs::read(base.join("timeline.json")).unwrap()).unwrap();
+        let events = &timeline["events"];
+        assert_eq!(events[0]["log"]["ts"], "2026-12-12T14:00:01Z");
+        assert_eq!(events[1]["log"]["module"], "capture");
+        assert!(events[2]["at_ms"].is_null());
+        assert_eq!(timeline["preview"]["black"], true);
+        assert_eq!(timeline["has_screenshot"], false);
+        assert!(!base.join("screenshot.png").exists());
+        drop(host);
+        let _ = fs::remove_dir_all(base);
+    }
+}

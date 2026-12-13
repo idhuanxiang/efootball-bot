@@ -35,6 +35,7 @@ use v2_core::AppConfig;
 
 mod diagnostics;
 mod stall_summary;
+mod feedback;
 mod readiness_probe;
 pub mod updates;
 
@@ -111,6 +112,7 @@ pub struct PickDir {
 /// 手动停止反馈包（`manual_stop_report`）。
 #[derive(Debug, Clone, Serialize)]
 pub struct ManualStopReport {
+    pub summary: String,
     /// Legacy field: the screenshot exists only inside the feedback archive.
     pub shot_path: String,
     pub has_screenshot: bool,
@@ -121,6 +123,7 @@ pub struct ManualStopReport {
 /// 诊断包（`generate_diag_report`）。
 #[derive(Debug, Clone, Serialize)]
 pub struct DiagReport {
+    pub summary: String,
     pub zip_path: String,
     pub file_count: usize,
 }
@@ -2628,18 +2631,17 @@ fn env_info() -> String {
 /// 手动停止并生成反馈包（`manual_stop_report`）：截图 + 停止 + 生成包合一。
 /// 截图复用帧环中的快照；报告标明缓存帧的时间与日志导出时间，不把它们当成已配对回放。
 #[tauri::command(rename_all = "snake_case")]
-pub async fn manual_stop_report(app: AppHandle, note: Option<String>) -> Result<ManualStopReport, String> {
+pub async fn manual_stop_report(app: AppHandle, note: Option<String>, include_screenshot: Option<bool>) -> Result<ManualStopReport, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let host = app.state::<BotHost>();
-        manual_stop_report_inner(host.inner(), note)
+        manual_stop_report_inner(host.inner(), note, include_screenshot.unwrap_or(true))
     })
     .await
     .map_err(|e| format!("后台任务失败：{e}"))?
 }
 
-fn manual_stop_report_inner(host: &BotHost, note: Option<String>) -> Result<ManualStopReport, String> {
-    // Capture the frame handle before stop, then write its cached PNG directly.
-    let shot = host.latest_preview_frame();
+fn manual_stop_report_inner(host: &BotHost, note: Option<String>, include_screenshot: bool) -> Result<ManualStopReport, String> {
+    let snapshot = feedback::Snapshot::capture(host);
     host.stop();
     let dir = report_dir(host, "manual-stop")?;
     struct ReportStage(PathBuf);
@@ -2652,7 +2654,7 @@ fn manual_stop_report_inner(host: &BotHost, note: Option<String>) -> Result<Manu
     let redactor = diagnostics::Redactor::new(&host.config_json());
     let mut files: Vec<PathBuf> = Vec::new();
     let mut screenshot = None;
-    if let Some(frame) = shot.as_ref() {
+    if let Some(frame) = snapshot.preview.as_ref().filter(|_| include_screenshot) {
         if let Some(bytes) = frame.png().filter(|bytes| !bytes.is_empty()) {
             let path = dir.join("screenshot.png");
             fs::write(&path, bytes).map_err(|e| format!("写反馈截图失败：{e}"))?;
@@ -2665,18 +2667,7 @@ fn manual_stop_report_inner(host: &BotHost, note: Option<String>) -> Result<Manu
             files.push(path);
         }
     }
-    let logs = host.logs(500);
-    let logs_read_at = chrono::Utc::now();
-    let log_text = logs
-        .iter()
-        .map(|l| format!("[{}] [{}] {}", l.ts, l.level, l.message))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let log_path = dir.join("runtime-log.txt");
-    write_text(&log_path, &redactor.text(&log_text))?;
-    files.push(log_path);
-    files.push(write_navigation_report(host, &dir, &redactor)?);
-    files.extend(write_performance_report(host, &dir));
+    let summary = snapshot.write(&dir, &redactor, &mut files, "手动停止前", screenshot.is_some(), note.as_deref())?;
     let note_path = dir.join("note.txt");
     write_text(&note_path, &redactor.text(note.as_deref().unwrap_or("（无备注）")))?;
     files.push(note_path);
@@ -2687,7 +2678,8 @@ fn manual_stop_report_inner(host: &BotHost, note: Option<String>) -> Result<Manu
     let has_screenshot = screenshot.is_some();
     let evidence = serde_json::json!({
         "screenshot": screenshot,
-        "logs_read_at": logs_read_at.to_rfc3339(),
+        "screenshot_requested": include_screenshot,
+        "logs_read_at": snapshot.logs_read_at.to_rfc3339(),
         "exported_at": chrono::Utc::now().to_rfc3339(),
         "screenshot_log_pairing_verified": false
     });
@@ -2698,10 +2690,13 @@ fn manual_stop_report_inner(host: &BotHost, note: Option<String>) -> Result<Manu
     zip_files(&files, &zip_path)?;
     let message = if has_screenshot {
         "已停止并生成反馈包（包内附缓存预览截图，截图和日志未校验为同一时刻）".to_string()
+    } else if !include_screenshot {
+        "已停止并生成反馈包（未选择附图）".to_string()
     } else {
         "已停止并生成反馈包；没有可用的预览截图".to_string()
     };
     Ok(ManualStopReport {
+        summary,
         shot_path: String::new(),
         has_screenshot,
         zip_path: zip_path.to_string_lossy().into_owned(),
@@ -2709,7 +2704,7 @@ fn manual_stop_report_inner(host: &BotHost, note: Option<String>) -> Result<Manu
     })
 }
 
-/// 生成诊断包（`generate_diag_report`）：日志 + 环境 + 崩溃记录 zip。
+/// 生成诊断包（`generate_diag_report`）：日志、导航时间线、环境与配置。
 /// 配置、日志、备注统一脱敏，普通诊断包不包含截图和原始内存转储。
 #[tauri::command(rename_all = "snake_case")]
 pub async fn generate_diag_report(app: AppHandle, note: Option<String>) -> Result<DiagReport, String> {
@@ -2726,9 +2721,8 @@ fn generate_diag_report_inner(host: &BotHost, note: Option<String>) -> Result<Di
     let zip_path = dir.with_extension("zip");
     let result = write_diag_report(host, note, &dir, &zip_path);
     let _ = fs::remove_dir_all(&dir);
-    if result.is_err() {
-        let _ = fs::remove_file(&zip_path);
-    }
+    // zip_files exclusively creates and cleans its own output. A collision
+    // must never delete a pre-existing feedback package.
     result
 }
 
@@ -2741,49 +2735,8 @@ fn write_diag_report(
     let mut files: Vec<PathBuf> = Vec::new();
     let config = host.config_json();
     let redactor = diagnostics::Redactor::new(&config);
-    let logs = host.logs(500);
-    let log_text = logs
-        .iter()
-        .map(|l| format!("[{}] [{}] {}", l.ts, l.level, l.message))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let log_path = dir.join("runtime-log.txt");
-    write_text(&log_path, &redactor.text(&log_text))?;
-    files.push(log_path);
-    files.push(write_navigation_report(host, dir, &redactor)?);
-    files.extend(write_performance_report(host, dir));
-    let status = host.status();
-    let preview = host.latest_preview_frame();
-    let frame = match preview.as_ref() {
-        Some(frame) => {
-            let how = if frame.black { "黑帧" } else { "非黑帧" };
-            match frame.at.elapsed() {
-                Ok(age) if age >= std::time::Duration::from_secs(10) =>
-                    format!("{how}，已陈旧（{} 秒前）", age.as_secs()),
-                Ok(age) => format!("{how}，{} 毫秒前", age.as_millis()),
-                Err(_) => format!("{how}，系统时钟变化，帧龄未知"),
-            }
-        }
-        None => "没有可用的预览快照".to_string(),
-    };
-    let summary = stall_summary::render(stall_summary::Snapshot {
-        phase: status.session_phase,
-        screen: status.current_screen.as_deref(),
-        action: status.last_action.as_deref(),
-        navigation: status.navigation.as_ref().map(|n| stall_summary::Navigation {
-            expected: n.expected,
-            observed: n.observed,
-            from: n.from,
-            focus_before: n.focus_before,
-            focus_after: n.focus_after,
-        }),
-        frame: &frame,
-        issue: status.last_error.as_deref()
-            .or_else(|| status.recent_issue.as_ref().map(|entry| entry.message.as_str())),
-    });
-    let summary_path = dir.join("stall-summary.txt");
-    write_text(&summary_path, &redactor.text(&summary))?;
-    files.push(summary_path);
+    let summary = feedback::Snapshot::capture(host)
+        .write(dir, &redactor, &mut files, "普通诊断", false, note.as_deref())?;
     let env_path = dir.join("env.txt");
     let mut env = env_info();
     if let Some(n) = note.as_deref() {
@@ -2802,24 +2755,18 @@ fn write_diag_report(
     files.extend(diagnostics::export_recent_logs(&host.logs_dir(), dir, &redactor));
     let count = zip_files(&files, zip_path)?;
     Ok(DiagReport {
+        summary,
         zip_path: zip_path.to_string_lossy().into_owned(),
         file_count: count,
     })
 }
 
-fn write_performance_report(host: &BotHost, dir: &Path) -> Option<PathBuf> {
-    let summary = host.performance_summary()?;
-    let path = dir.join("performance.txt");
-    write_text(&path, &summary).ok()?;
-    Some(path)
-}
-
 fn write_navigation_report(
-    host: &BotHost,
+    history: &[v2_bot::engine::NavigationEvent],
     dir: &Path,
     redactor: &diagnostics::Redactor,
 ) -> Result<PathBuf, String> {
-    let navigation = serde_json::to_value(host.navigation_history())
+    let navigation = serde_json::to_value(history)
         .map_err(|err| format!("序列化导航记录失败：{err}"))?;
     let path = dir.join("navigation.json");
     let text = serde_json::to_string_pretty(&redactor.config(navigation))
@@ -3181,6 +3128,31 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_report_excludes_cached_pixels_and_protects_existing_zip() {
+        let root = std::env::temp_dir().join(format!(
+            "diag-{}-{}", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let preview = crate::frame_ring::LatestFrame::new(
+            vec![12, 34, 56], 1, 1, false, std::time::SystemTime::now(),
+        );
+        let host = BotHost::with_report_test_frame(root.clone(), Some(std::sync::Arc::new(preview)));
+        let report = generate_diag_report_inner(&host, Some("local-only".into())).unwrap();
+        assert!(!report.summary.contains("local-only"));
+        let zip = PathBuf::from(report.zip_path);
+        let original = fs::read(&zip).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&original)).unwrap();
+        assert_eq!(report.file_count, archive.len());
+        for name in ["00-start-here.txt", "timeline.json", "navigation.json", "config.json", "env.txt"] {
+            assert!(archive.by_name(name).is_ok(), "{name}");
+        }
+        assert!(archive.by_name("screenshot.png").is_err());
+        assert!(zip_files(std::slice::from_ref(&zip), &zip).is_err());
+        assert_eq!(fs::read(&zip).unwrap(), original);
+        drop(host);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn manual_stop_report_writes_cached_png_and_handles_no_frame() {
         use std::io::Read;
         use std::sync::Arc;
@@ -3196,14 +3168,29 @@ mod tests {
         ));
         let expected = frame.png().unwrap().to_vec();
 
-        for (label, shot) in [("with-frame", Some(frame)), ("no-frame", None)] {
+        for (label, shot, include) in [
+            ("with-frame", Some(frame.clone()), true),
+            ("opt-out", Some(frame), false),
+            ("no-frame", None, true),
+        ] {
             let path = base.join(label);
-            let has_shot = shot.is_some();
+            let has_shot = include && shot.is_some();
             let host = BotHost::with_report_test_frame(path, shot);
-            let report = manual_stop_report_inner(&host, Some("test".to_string())).unwrap();
+            let report = manual_stop_report_inner(&host, Some("private-note".to_string()), include).unwrap();
             let mut archive = zip::ZipArchive::new(fs::File::open(report.zip_path).unwrap())
                 .unwrap();
             assert!(report.shot_path.is_empty());
+            assert!(!report.summary.contains("private-note"));
+            assert!(report.summary.contains("手动停止前"));
+            let mut guide = String::new();
+            archive.by_name("00-start-here.txt").unwrap().read_to_string(&mut guide).unwrap();
+            assert!(guide.contains("private-note"));
+            assert!(guide.contains(&report.summary));
+            assert!(archive.by_name("stall-summary.txt").is_ok());
+            let timeline: serde_json::Value =
+                serde_json::from_reader(archive.by_name("timeline.json").unwrap()).unwrap();
+            assert_eq!(timeline["has_screenshot"], has_shot);
+            assert!(timeline["events"].is_array());
             assert_eq!(has_shot, report.has_screenshot);
             let evidence: serde_json::Value =
                 serde_json::from_reader(archive.by_name("evidence.json").unwrap()).unwrap();

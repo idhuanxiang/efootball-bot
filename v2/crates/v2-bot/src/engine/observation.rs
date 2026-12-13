@@ -346,7 +346,15 @@ impl BotEngine {
         let probes = self.static_ocr_pixels.as_ref()
             .filter(|_| exact.is_some() && !evidence_stale && !mostly_black && !ocr_changed)
             .map_or_else(|| compute_screen_probes(frame, &words), |s| s.probes);
-        let (focused_hub_slot, _, hub_focus_needs_retry) = inspect_hub_focus(frame);
+        // This probe depends only on pixels. A changed stride or a single
+        // changed byte invalidates it, even under sustained OCR pressure.
+        let cached_focus = exact.and_then(|_| {
+            previous_menu.as_ref().or(self.static_ocr_pixels.as_ref())?.hub_focus
+        });
+        let (focused_hub_slot, hub_focus_needs_retry) = cached_focus.unwrap_or_else(|| {
+            let (slot, _, retry) = inspect_hub_focus(frame);
+            (slot, retry)
+        });
         let mut obs = Observation {
             words,
             detects,
@@ -512,6 +520,7 @@ impl BotEngine {
             if let Some(cost) = self.last_ocr_cost {
                 snapshot.set_cost(cost);
             }
+            snapshot.hub_focus = Some((focused_hub_slot, hub_focus_needs_retry));
             self.static_ocr_pixels = Some(snapshot);
         }
         Ok(ObservedFrame { observation: obs, fresh_ocr, fresh_yolo })

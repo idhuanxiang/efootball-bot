@@ -606,6 +606,7 @@ export interface PadBackendStatus {
 }
 
 export interface ManualStopReport {
+  summary?: string;
   /** Legacy field; new feedback packages keep the PNG inside the ZIP. */
   shot_path: string;
   has_screenshot?: boolean;
@@ -614,6 +615,7 @@ export interface ManualStopReport {
 }
 
 export interface DiagReport {
+  summary?: string;
   zip_path: string;
   file_count: number;
 }
@@ -1010,8 +1012,9 @@ export async function systemNotifyTest(): Promise<OkMessage> {
   return call<OkMessage>("system_notify_test");
 }
 
-export async function manualStopReport(note?: string): Promise<ManualStopReport> {
+export async function manualStopReport(note?: string, includeScreenshot = true): Promise<ManualStopReport> {
   return call<ManualStopReport>("manual_stop_report", {
+    include_screenshot: includeScreenshot,
     note: note && note.trim() ? note.trim() : null,
   });
 }
