@@ -19,6 +19,7 @@ OUT = TRAINING / "out"
 CANDIDATE = OUT / "yolo26n_candidate.onnx"
 
 MAX_P95_RATIO = 1.15
+STRICT_P95_RATIO = 1.05
 MAX_AP_DROP = 0.03
 MAX_FP_DELTA = 2
 NEAR_DHASH_MAX_DIST = 1
@@ -95,7 +96,7 @@ def iou(a, b):
     return inter / (w*h+r*t-inter)
 
 
-def metrics(frames, results, threshold):
+def metrics(frames, results, threshold, nc=9):
     truth = [labels(p) for p in frames]
     positives = [any(b[0] == 4 for b in targets) for targets in truth]
     scores = [max((s for s, c, *_ in boxes if c == 4), default=0) for _, boxes in results]
@@ -105,8 +106,9 @@ def metrics(frames, results, threshold):
     for p, expected, s in zip(frames, positives, scores, strict=True):
         if expected != (s >= threshold):
             stats["main_fn" if expected else "main_fp"].append(p.name)
-    for c in range(9):
+    for c in range(nc):
         count = sum(b[0] == c for targets in truth for b in targets)
+        img_count = sum(any(b[0] == c for b in targets) for targets in truth)
         preds = sorted(((s, i, box) for i, (_, boxes) in enumerate(results)
                         for s, *box in boxes if box[0] == c), reverse=True)
         aps = []
@@ -133,32 +135,67 @@ def metrics(frames, results, threshold):
                     precision[j] = max(precision[j], precision[j+1])
                 aps.append(sum(precision[max(0, math.ceil(q*count/100)-1)]
                                for q in range(101) if precision and q*count <= 100*len(precision))/101)
-        stats["classes"][str(c)] = dict(n=count, tp=tp, fp=len(preds)-tp,
-                                        extra_frames=extra_frames, missed_frames=missed_frames,
-                                        ap=sum(aps)/10 if count else None)
+        stats["classes"][str(c)] = dict(
+            images=img_count,
+            n=count,
+            tp=tp,
+            fp=len(preds) - tp,
+            recall=(tp / count) if count else None,
+            extra_frames=extra_frames,
+            missed_frames=missed_frames,
+            ap=sum(aps) / 10 if count else None,
+        )
     return stats
 
 
-def compare(old, new, independent_set):
+def compare(
+    old,
+    new,
+    independent_set,
+    *,
+    max_p95_ratio=MAX_P95_RATIO,
+    max_ap_drop=MAX_AP_DROP,
+    max_fp_delta=MAX_FP_DELTA,
+):
     errors = []
     if new["main_fp"] or new["main_fn"]:
         errors.append("主菜单误报或漏报")
-    if new["p95_ms"] > old["p95_ms"] * MAX_P95_RATIO:
-        errors.append("P95 退化超过 15%")
+    if new["p95_ms"] > old["p95_ms"] * max_p95_ratio:
+        pct = round((max_p95_ratio - 1) * 100)
+        errors.append(f"P95 退化超过 {pct}%")
     for c, b in new["classes"].items():
+        if independent_set:
+            if int(c) < 6 and (not b["n"] or b["tp"] < 0.99 * b["n"]):
+                errors.append(f"类别 {c} 召回不足")
+            elif b["n"] > 0 and b["tp"] == 0:
+                errors.append(f"类别 {c} 零命中（{b['n']} 框全部漏检）")
         if c in old["classes"]:
             a = old["classes"][c]
             if (
                 b["tp"] < a["tp"]
-                or b["fp"] > a["fp"] + MAX_FP_DELTA
-                or (b["n"] and a["ap"] is not None and b["ap"] + MAX_AP_DROP < a["ap"])
+                or b["fp"] > a["fp"] + max_fp_delta
+                or (
+                    a["tp"] > 0
+                    and b["n"]
+                    and a["ap"] is not None
+                    and b["ap"] + max_ap_drop < a["ap"]
+                )
             ):
                 errors.append(f"类别 {c} 退化")
-            if independent_set and int(c) < 6 and (not b["n"] or b["tp"] < 0.99*b["n"]):
-                errors.append(f"类别 {c} 召回不足")
         elif independent_set and (not b["n"] or b["tp"] == 0):
             errors.append(f"新增类别 {c} 召回不足")
     return errors
+
+
+def strict_compare(old, new, independent_set):
+    return compare(
+        old,
+        new,
+        independent_set,
+        max_p95_ratio=STRICT_P95_RATIO,
+        max_ap_drop=0.0,
+        max_fp_delta=0,
+    )
 
 
 def dhash(path):
@@ -209,7 +246,8 @@ def run(baseline=False, score=.25, classify=.45, nms=.45, allow_cpu_only=False):
     models = {"official": OFFICIAL}
     groups = {"regression": hard}
     report = dict(dataset=manifest["fingerprint"], score=score, classify=classify, nms=nms,
-                  classes=classes, official=sha256(OFFICIAL), errors=[], warnings=[])
+                  classes=classes, official=sha256(OFFICIAL), errors=[], warnings=[],
+                  strict_comparison={})
     if not baseline:
         for subset in ("train", "val"):
             for row in manifest[subset]:
@@ -239,6 +277,15 @@ def run(baseline=False, score=.25, classify=.45, nms=.45, allow_cpu_only=False):
         if not baseline:
             report["errors"].extend(compare(report[group]["official"], report[group]["candidate"],
                                             group == "benchmark"))
+            report["strict_comparison"][group] = strict_compare(
+                report[group]["official"], report[group]["candidate"], group == "benchmark"
+            )
+            for cid, cstat in report[group]["candidate"]["classes"].items():
+                rec = f"{cstat['recall'] * 100:.1f}%" if cstat["recall"] is not None else "N/A"
+                print(
+                    f"  {group} class={cid} ({classes[int(cid)]}) "
+                    f"images={cstat['images']} boxes={cstat['n']} tp={cstat['tp']} fp={cstat['fp']} recall={rec}"
+                )
     if not baseline:
         if allow_cpu_only:
             report["dml"] = {"skipped": True}

@@ -1066,3 +1066,26 @@ fn missing_game_gate_refuses_only_when_no_game_and_no_bypass() {
     assert!(!lifecycle::should_refuse_missing_game(false, false, false, true, false));
     assert!(!lifecycle::should_refuse_missing_game(false, false, false, false, true));
 }
+
+#[test]
+fn restart_remute_and_stop_restores_audio_once_and_resets_session_state() {
+    let state = Arc::new(Mutex::new(HostState::default()));
+    let stop = lock(&state).stop.clone();
+    {
+        let mut st = lock(&state);
+        st.running = true;
+        st.paused = true;
+        st.game_muted_by_bot = true;
+        st.resume_account = Some(1);
+    }
+    finish_worker(&state, &stop, StopReason::EngineStop);
+    {
+        let mut st = lock(&state);
+        assert!(!st.running);
+        assert!(!st.paused);
+        assert!(!st.game_muted_by_bot);
+        assert!(st.resume_account.is_none());
+        // Second take must be false so audio is never double-unmuted.
+        assert!(!std::mem::take(&mut st.game_muted_by_bot));
+    }
+}

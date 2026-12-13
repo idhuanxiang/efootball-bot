@@ -1737,4 +1737,49 @@ mod tests {
         );
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn manual_sample_queue_full_and_disconnected_never_block_or_leak_pending() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let today = chrono::Local::now().format("%Y%m%d").to_string();
+        let mut state = SamplingState::new();
+        state.active = true;
+        state.epoch = 1;
+        state.day = today.clone();
+        state.writer = Some(tx);
+        let shared = Arc::new(Mutex::new(state));
+
+        let mk_frame = || Frame {
+            bgra: vec![128; 16],
+            w: 2,
+            h: 2,
+            stride: 8,
+            dbg: String::new(),
+        };
+
+        enqueue_raw_manual(&shared, (1, 100), mk_frame());
+        {
+            let mut g = shared.lock().unwrap();
+            let s = g.status();
+            assert_eq!((s.pending, s.dropped_today), (1, 0));
+            g.last_attempt = None;
+        }
+
+        // Queue full: must drop without blocking and keep pending == 1.
+        enqueue_raw_manual(&shared, (1, 100), mk_frame());
+        {
+            let mut g = shared.lock().unwrap();
+            let s = g.status();
+            assert_eq!((s.pending, s.dropped_today), (1, 1));
+            g.last_attempt = None;
+        }
+
+        // Disconnected writer: drops, clears pending_by_day, and detaches writer.
+        drop(rx);
+        enqueue_raw_manual(&shared, (1, 100), mk_frame());
+        let mut g = shared.lock().unwrap();
+        let s = g.status();
+        assert_eq!((s.pending, s.dropped_today), (0, 2));
+        assert!(g.writer.is_none());
+    }
 }

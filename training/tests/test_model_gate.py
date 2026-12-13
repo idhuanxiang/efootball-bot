@@ -118,6 +118,48 @@ class GateTests(unittest.TestCase):
         main_fp = {**mild, "main_fp": ["neg.png"]}
         self.assertTrue(gate.compare(base, main_fp, True))
 
+    def test_zero_hit_on_trailing_classes_fails_through_metrics_and_compare(self):
+        label_lines = "\n".join(
+            f"{c} 0.5 0.5 0.2 0.2" for c in range(9)
+        )
+        frame = self.add(self.root, "", "all_nine", b"x", label_lines)
+        front_six_hits = [(0.9, c, 0.4, 0.4, 0.2, 0.2) for c in range(6)]
+        old = gate.metrics([frame], [(35.0, front_six_hits)], 0.45, nc=9)
+        new = gate.metrics([frame], [(36.0, front_six_hits)], 0.45, nc=9)
+        self.assertEqual(set(old["classes"].keys()), {str(c) for c in range(9)})
+        self.assertEqual(new["classes"]["6"]["images"], 1)
+        self.assertEqual(new["classes"]["6"]["n"], 1)
+        self.assertEqual(new["classes"]["6"]["tp"], 0)
+        self.assertEqual(new["classes"]["6"]["missed_frames"], ["all_nine.png"])
+        errs = gate.compare(old, new, True)
+        self.assertEqual(
+            errs,
+            [
+                "类别 6 零命中（1 框全部漏检）",
+                "类别 7 零命中（1 框全部漏检）",
+                "类别 8 零命中（1 框全部漏检）",
+            ],
+        )
+
+    def test_compare_handles_missing_old_keys_and_empty_samples(self):
+        frame = self.add(self.root, "", "front6", b"y", "\n".join(f"{c} 0.5 0.5 0.2 0.2" for c in range(6)))
+        old_front6 = gate.metrics([frame], [(30.0, [(0.9, c, 0.4, 0.4, 0.2, 0.2) for c in range(6)])], 0.45, nc=6)
+        new_nine = gate.metrics([frame], [(30.0, [(0.9, c, 0.4, 0.4, 0.2, 0.2) for c in range(6)])], 0.45, nc=9)
+        errs = gate.compare(old_front6, new_nine, True)
+        self.assertEqual(
+            errs,
+            ["新增类别 6 召回不足", "新增类别 7 召回不足", "新增类别 8 召回不足"],
+        )
+
+    def test_promote_blocks_skipped_directml_and_preserves_official_hash(self):
+        old, new = self.train, self.val
+        old_hash = sha256(old)
+        with patch.multiple(train_yolo, CANDIDATE=new, OFFICIAL_MODEL=old, OUT_DIR=self.root):
+            with patch.object(gate, "run", return_value={"official": old_hash, "dml": {"skipped": True}}):
+                with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                    train_yolo.promote()
+            self.assertEqual(sha256(old), old_hash)
+
     def test_gate_blocks_half_interfaces_and_accepts_fixed_float(self):
         from types import SimpleNamespace
         from verify_model import inspect

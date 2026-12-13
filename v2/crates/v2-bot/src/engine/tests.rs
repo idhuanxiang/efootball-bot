@@ -2213,3 +2213,59 @@ fn pending_match_stop_falls_back_after_settlement_timeout() {
     assert!(engine.task_completed());
     assert!(!engine.pending_match_stop);
 }
+
+#[test]
+fn pause_across_match_settlement_counts_match_once_and_emits_no_keys_while_paused() {
+    let mut cfg = AppConfig::default();
+    cfg.my_league.stop_after_matches = 2;
+    let mut engine = BotEngine::new(cfg);
+    engine.register(Box::new(crate::scenarios::my_league::MyLeagueScenario::new()));
+    assert!(engine.set_active("intl"));
+    engine.enable_collection_guard(false);
+    engine.force_match_started_secs_ago(120);
+
+    let ft_obs = words_obs(&["全场比赛结束"]);
+    let menu_obs = words_obs(&["比赛", "合约", "我的球队"]);
+
+    engine.set_paused(true);
+    assert!(matches!(
+        engine.tick(&ft_obs),
+        BotAction::Nothing | BotAction::Wait(_)
+    ));
+    assert!(matches!(
+        engine.tick(&menu_obs),
+        BotAction::Nothing | BotAction::Wait(_)
+    ));
+
+    engine.set_paused(false);
+    let _ = engine.tick(&ft_obs);
+    let _ = engine.tick(&ft_obs);
+    let _ = engine.tick(&menu_obs);
+    assert_eq!(engine.matches_done(), 1);
+}
+
+#[test]
+fn capture_freeze_followed_by_popup_never_confirms_stale_focus() {
+    let mut engine = BotEngine::new(AppConfig::default());
+    engine.register(Box::new(crate::scenarios::my_league::MyLeagueScenario::new()));
+    assert!(engine.set_active("intl"));
+
+    let mut stale_item = words_obs(&["我的联赛物品", "经验值", "4×", "1000"]);
+    stale_item.evidence_stale = true;
+    stale_item.probes.has_pixels = true;
+    stale_item.probes.league_item_focus =
+        Some(crate::probes::LeagueItemFocus { row: 6, in_use: false });
+    for _ in 0..3 {
+        let act = engine.tick(&stale_item);
+        assert_ne!(act, BotAction::Confirm);
+    }
+
+    let mut popup_obs = words_obs(&["确认", "取消"]);
+    popup_obs.probes.has_pixels = true;
+    popup_obs.probes.dialog_panel_on_black = true;
+    popup_obs.probes.unlabelled_popup_button = true;
+    popup_obs.probes.league_item_focus =
+        Some(crate::probes::LeagueItemFocus { row: 6, in_use: false });
+    let act = engine.tick(&popup_obs);
+    assert_ne!(act, BotAction::Confirm);
+}

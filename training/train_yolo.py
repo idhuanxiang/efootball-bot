@@ -82,7 +82,9 @@ def promote() -> None:
     from model_gate import run
     from prepare_dataset import sha256
     # Recompute against current bytes. A saved or edited JSON cannot authorize promotion.
-    report = run()
+    report = run(allow_cpu_only=False)
+    if report.get("dml", {}).get("skipped"):
+        fail("DirectML 未验证，禁止上架")
     backup = OUT_DIR / f"yolo26n_{report['official']}.onnx"
     if not backup.exists():
         with backup.open("xb") as dest, OFFICIAL_MODEL.open("rb") as src:

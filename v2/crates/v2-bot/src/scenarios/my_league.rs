@@ -452,8 +452,36 @@ impl PointsEntry {
     }
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum ItemSkipReason {
+    InUse,
+    InsufficientPoints,
+    PopupBlocked,
+    FocusLost,
+    MultiplierMissing,
+    BoundaryOrNoMove,
+}
+
+impl ItemSkipReason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::InUse => "道具已在用",
+            Self::InsufficientPoints => "积分不足",
+            Self::PopupBlocked => "弹窗遮挡超时",
+            Self::FocusLost => "焦点丢失",
+            Self::MultiplierMissing => "倍率文字未核验",
+            Self::BoundaryOrNoMove => "已到边界或按键无位移",
+        }
+    }
+}
+
 #[derive(Default)]
-struct ItemAim { last_moved_from: Option<i32>, polls: u8 }
+struct ItemAim {
+    last_moved_from: Option<i32>,
+    polls: u8,
+    overshoot_corrections: u8,
+    skip_reason: Option<ItemSkipReason>,
+}
 
 #[derive(Debug, Eq, PartialEq)]
 enum ItemStep { Up, Down, Confirm, Wait, Skip }
@@ -476,30 +504,76 @@ impl ItemAim {
     }
 
     fn step(&mut self, obs: &Observation, want: i32) -> ItemStep {
-        if obs.evidence_stale || obs.mostly_black { return ItemStep::Wait; }
-        if obs.probes.has_pixels && !obs.probes.dialog_panel_on_black
+        if obs.evidence_stale || obs.mostly_black {
+            return ItemStep::Wait;
+        }
+        if obs.contains_joined("积分不足")
+            || obs.contains_joined("点数不足")
+            || obs.contains_joined("余额不足")
+            || obs.contains_joined("insufficient")
+        {
+            self.skip_reason = Some(ItemSkipReason::InsufficientPoints);
+            return ItemStep::Skip;
+        }
+        if obs.probes.has_pixels
+            && !obs.probes.dialog_panel_on_black
             && !obs.probes.unlabelled_popup_button
         {
             if let Some(pick) = obs.probes.league_item_focus.filter(|p| p.row == want) {
                 if pick.in_use {
+                    self.skip_reason = Some(ItemSkipReason::InUse);
                     return ItemStep::Skip;
                 }
                 if Self::has_target_multiplier_text(obs, want) {
                     return ItemStep::Confirm;
                 }
             }
-            let row = obs.probes.league_item_focus.map(|p| p.row)
+            let row = obs
+                .probes
+                .league_item_focus
+                .map(|p| p.row)
                 .or(obs.probes.league_item_directional_row);
             if let Some(row) = row.filter(|row| *row != want) {
-                if self.last_moved_from.is_none_or(|from| row.abs_diff(want) < from.abs_diff(want)) {
+                let closer = self
+                    .last_moved_from
+                    .is_none_or(|from| row.abs_diff(want) < from.abs_diff(want));
+                let overshoot = self.overshoot_corrections < 1
+                    && self
+                        .last_moved_from
+                        .is_some_and(|from| (from < want && row > want) || (from > want && row < want));
+                if closer || overshoot {
+                    if overshoot && !closer {
+                        self.overshoot_corrections += 1;
+                    }
                     self.last_moved_from = Some(row);
                     self.polls = 0;
-                    return if row < want { ItemStep::Down } else { ItemStep::Up };
+                    return if row < want {
+                        ItemStep::Down
+                    } else {
+                        ItemStep::Up
+                    };
                 }
             }
         }
         self.polls = self.polls.saturating_add(1);
-        if self.polls <= 4 { ItemStep::Wait } else { ItemStep::Skip }
+        if self.polls <= 4 {
+            ItemStep::Wait
+        } else {
+            self.skip_reason = Some(
+                if obs.probes.dialog_panel_on_black || obs.probes.unlabelled_popup_button {
+                    ItemSkipReason::PopupBlocked
+                } else if obs.probes.league_item_focus.is_some_and(|p| p.row == want) {
+                    ItemSkipReason::MultiplierMissing
+                } else if obs.probes.league_item_focus.is_none()
+                    && obs.probes.league_item_directional_row.is_none()
+                {
+                    ItemSkipReason::FocusLost
+                } else {
+                    ItemSkipReason::BoundaryOrNoMove
+                },
+            );
+            ItemStep::Skip
+        }
     }
 }
 
@@ -1155,12 +1229,20 @@ impl MyLeagueScenario {
                         Some(BotAction::Wait(delay))
                     }
                     ItemStep::Skip => {
-                        if self.item_aim.polls > 4 {
-                            self.logs.push(format!("[我的联赛] 未核验第 {want_row} 行，最后移动起点 {:?}，本场不再重进查找该项", self.item_aim.last_moved_from));
+                        let reason = self.item_aim.skip_reason;
+                        if reason == Some(ItemSkipReason::InsufficientPoints) {
+                            self.insufficient_points = true;
+                            self.logs.push("[我的联赛] 检测到积分不足，跳过物品购买".into());
+                        } else if reason == Some(ItemSkipReason::InUse) {
+                            self.logs.push("[我的联赛] 道具已在用，跳过本项".into());
+                        } else {
+                            self.logs.push(format!(
+                                "[我的联赛] 未核验第 {want_row} 行（{}），最后移动起点 {:?}，本场不再重进查找该项",
+                                reason.map_or("未知原因", ItemSkipReason::label),
+                                self.item_aim.last_moved_from
+                            ));
                             self.item_miss = true;
                             self.unverified_items.insert(target.clone());
-                        } else {
-                            self.logs.push("[我的联赛] 道具已在用，跳过本项".into());
                         }
                         self.attempted_items.insert(target);
                         self.item_aim = ItemAim::default();
@@ -2764,6 +2846,88 @@ mod points_entry_tests {
         let mut uncertain=ItemAim::default();
         for _ in 0..4 { assert_eq!(uncertain.step(&Observation::default(),6),ItemStep::Wait); }
         assert_eq!(uncertain.step(&Observation::default(),6),ItemStep::Skip);
+    }
+
+    #[test]
+    fn item_aim_recovers_from_overshoot_without_reentry() {
+        use crate::probes::LeagueItemFocus;
+        let row = |number| {
+            let mut frame = Observation::default();
+            frame.probes.has_pixels = true;
+            frame.probes.league_item_focus = Some(LeagueItemFocus { row: number, in_use: false });
+            frame
+        };
+        let mut aim = ItemAim::default();
+        assert_eq!(aim.step(&row(4), 6), ItemStep::Down);
+        assert_eq!(aim.step(&row(5), 6), ItemStep::Down);
+        // 滚过头到第 7 行：触发一次有界回拉。
+        assert_eq!(aim.step(&row(7), 6), ItemStep::Up);
+        assert_eq!(aim.step(&row(6), 6), ItemStep::Confirm);
+
+        // 二次滚过头后仍无更近位移：等待 4 拍后有界退出并归因 BoundaryOrNoMove。
+        let mut bounded = ItemAim::default();
+        assert_eq!(bounded.step(&row(5), 6), ItemStep::Down);
+        assert_eq!(bounded.step(&row(7), 6), ItemStep::Up);
+        for _ in 0..4 {
+            assert_eq!(bounded.step(&row(5), 6), ItemStep::Wait);
+        }
+        assert_eq!(bounded.step(&row(5), 6), ItemStep::Skip);
+        assert_eq!(bounded.skip_reason, Some(ItemSkipReason::BoundaryOrNoMove));
+    }
+
+    #[test]
+    fn item_aim_never_confirms_on_stale_popup_missing_multiplier_or_insufficient_points() {
+        use crate::probes::LeagueItemFocus;
+        let mut stale = Observation::default();
+        stale.evidence_stale = true;
+        stale.probes.has_pixels = true;
+        stale.probes.league_item_focus = Some(LeagueItemFocus { row: 6, in_use: false });
+        let mut aim = ItemAim::default();
+        for _ in 0..6 {
+            assert_eq!(aim.step(&stale, 6), ItemStep::Wait);
+        }
+
+        let mut popup = Observation::default();
+        popup.probes.has_pixels = true;
+        popup.probes.dialog_panel_on_black = true;
+        popup.probes.league_item_focus = Some(LeagueItemFocus { row: 6, in_use: false });
+        let mut pop_aim = ItemAim::default();
+        for _ in 0..4 {
+            assert_eq!(pop_aim.step(&popup, 6), ItemStep::Wait);
+        }
+        assert_eq!(pop_aim.step(&popup, 6), ItemStep::Skip);
+        assert_eq!(pop_aim.skip_reason, Some(ItemSkipReason::PopupBlocked));
+
+        let mut missing_mult = Observation::default();
+        missing_mult.probes.has_pixels = true;
+        missing_mult.probes.league_item_focus = Some(LeagueItemFocus { row: 6, in_use: false });
+        missing_mult.words = vec![
+            v2_vision::Word { text: "3×".into(), x: 0.25, y: 0.40, w: 0.05, h: 0.03, score: 0.9 },
+            v2_vision::Word { text: "1000".into(), x: 0.72, y: 0.55, w: 0.08, h: 0.03, score: 0.9 },
+        ];
+        let mut mult_aim = ItemAim::default();
+        for _ in 0..4 {
+            assert_eq!(mult_aim.step(&missing_mult, 6), ItemStep::Wait);
+        }
+        assert_eq!(mult_aim.step(&missing_mult, 6), ItemStep::Skip);
+        assert_eq!(mult_aim.skip_reason, Some(ItemSkipReason::MultiplierMissing));
+
+        let mut insufficient = Observation::default();
+        insufficient.probes.has_pixels = true;
+        insufficient.probes.league_item_focus = Some(LeagueItemFocus { row: 6, in_use: false });
+        insufficient.words = vec![
+            v2_vision::Word { text: "积分不足".into(), x: 0.4, y: 0.5, w: 0.2, h: 0.04, score: 0.95 },
+        ];
+        let mut ins_aim = ItemAim::default();
+        assert_eq!(ins_aim.step(&insufficient, 6), ItemStep::Skip);
+        assert_eq!(ins_aim.skip_reason, Some(ItemSkipReason::InsufficientPoints));
+
+        let mut lost = ItemAim::default();
+        for _ in 0..4 {
+            assert_eq!(lost.step(&Observation::default(), 6), ItemStep::Wait);
+        }
+        assert_eq!(lost.step(&Observation::default(), 6), ItemStep::Skip);
+        assert_eq!(lost.skip_reason, Some(ItemSkipReason::FocusLost));
     }
 
 }
