@@ -20,6 +20,189 @@ pub struct Vote {
 
 const MIN_SCORE: u8 = 69;
 const MIN_MARGIN: u8 = 14;
+
+/// Single-pass extracted evidence reusing `Observation::normalized_joined()` and
+/// scanning `obs.words` / `obs.popup_buttons` once without allocations or logs.
+struct Evidence<'a> {
+    joined: &'a str,
+    hub_top_exact: bool,
+    hub_top_split: bool,
+    hub_header_word: bool,
+    points_top: bool,
+    result_top: bool,
+    #[allow(dead_code)]
+    item_list_top: bool,
+    #[allow(dead_code)]
+    item_list_footer: bool,
+    #[allow(dead_code)]
+    item_list_rows: u8,
+    #[allow(dead_code)]
+    difficulty_top: bool,
+    #[allow(dead_code)]
+    difficulty_rows: u8,
+    popup_button_mid: bool,
+    veto_popup_word: bool,
+    dialog_popup_word: bool,
+}
+
+impl<'a> Evidence<'a> {
+    #[inline]
+    fn has(&self, s: &str) -> bool {
+        self.joined.contains(s)
+    }
+
+    #[inline]
+    fn any(&self, ss: &[&str]) -> bool {
+        ss.iter().any(|s| self.has(s))
+    }
+
+    #[inline]
+    fn has_hub_heading(&self) -> bool {
+        self.hub_top_exact || self.hub_top_split
+    }
+}
+
+fn extract_evidence<'a>(o: &'a Observation) -> Evidence<'a> {
+    let joined = o.normalized_joined();
+    let any = |ss: &[&str]| ss.iter().any(|s| joined.contains(s));
+    let veto_popup_word = any(&[
+        "付款确认",
+        "物品已过期",
+        "重新连接",
+        "收到我的联赛积分",
+        "联赛积分领取",
+        "添加控制器",
+        "下一场是关键比赛",
+        "获取机会交易",
+        "选择要使用的物品",
+        "积分不足",
+    ]);
+    let dialog_popup_word = any(&["确定", "取消", "关闭", "确认"]);
+
+    let mut hub_top_exact = false;
+    let mut hub_top_split = false;
+    let mut hub_header_word = false;
+    let mut points_top = false;
+    let mut result_top = false;
+    let mut item_list_top = false;
+    let mut item_list_footer_back = false;
+    let mut item_list_footer_detail = false;
+    let mut item_row_ys: [f32; 6] = [0.0; 6];
+    let mut item_list_rows: u8 = 0;
+    let mut difficulty_top = false;
+    let mut difficulty_rows: u8 = 0;
+
+    // Collect top-row "比" / "赛" positions in the single pass to preserve split-heading check.
+    let mut bi_words: [(f32, f32, f32); 4] = [(0.0, 0.0, 0.0); 4];
+    let mut bi_count = 0usize;
+    let mut sai_words: [(f32, f32); 4] = [(0.0, 0.0); 4];
+    let mut sai_count = 0usize;
+
+    for w in &o.words {
+        let cx = w.x + w.w * 0.5;
+        let cy = w.y + w.h * 0.5;
+        let trimmed = w.text.trim();
+
+        if w.y < 0.27 && matches!(trimmed, "比" | "比赛") {
+            hub_header_word = true;
+        }
+        if cy < 0.27 {
+            if trimmed == "比赛" {
+                hub_top_exact = true;
+            } else if trimmed == "比" && bi_count < bi_words.len() {
+                bi_words[bi_count] = (w.x, w.y, w.w);
+                bi_count += 1;
+            } else if trimmed == "赛" && sai_count < sai_words.len() {
+                sai_words[sai_count] = (w.x, w.y);
+                sai_count += 1;
+            }
+        }
+        if cy < 0.33 && (w.text.contains("我的联赛积分") || w.text.contains("兑换积分")) {
+            points_top = true;
+        }
+        if cy < 0.35
+            && (w.text.contains("全场")
+                || w.text.contains("比赛结束")
+                || w.text.contains("终场")
+                || w.text.contains("赛事结束"))
+        {
+            result_top = true;
+        }
+        if (0.05..0.24).contains(&cy)
+            && (0.12..0.42).contains(&cx)
+            && w.text.contains("我的联赛物品")
+        {
+            item_list_top = true;
+        }
+        if (0.85..0.98).contains(&cy) {
+            if (0.05..0.22).contains(&cx) && w.text.contains("返回") {
+                item_list_footer_back = true;
+            }
+            if (0.53..0.77).contains(&cx) && w.text.contains("商品详情") {
+                item_list_footer_detail = true;
+            }
+        }
+        if (0.19..0.48).contains(&cx) && (0.17..0.84).contains(&cy) {
+            let norm = crate::ocr_norm::normalize_text(&w.text);
+            if ["有效场数", "状态", "经验值", "教练强化", "教练加成"]
+                .iter()
+                .any(|p| norm.starts_with(p))
+                && !item_row_ys[..item_list_rows as usize]
+                    .iter()
+                    .any(|&py| (cy - py).abs() <= 0.08)
+                && (item_list_rows as usize) < item_row_ys.len()
+            {
+                item_row_ys[item_list_rows as usize] = cy;
+                item_list_rows += 1;
+            }
+        }
+        if cy < 0.18 && w.text.contains("选择赛事等级") {
+            difficulty_top = true;
+        }
+        if (0.20..0.82).contains(&cy)
+            && ["新手", "业余", "普通", "职业", "专家", "超级巨星", "传奇"]
+                .iter()
+                .any(|d| w.text.contains(d))
+        {
+            difficulty_rows = difficulty_rows.saturating_add(1);
+        }
+    }
+
+    if !hub_top_exact && bi_count > 0 && sai_count > 0 {
+        'pair: for &(lx, ly, lw) in &bi_words[..bi_count] {
+            for &(rx, ry) in &sai_words[..sai_count] {
+                let gap = rx - (lx + lw);
+                if rx > lx && (ry - ly).abs() < 0.023 && (-0.015..=0.04).contains(&gap) {
+                    hub_top_split = true;
+                    break 'pair;
+                }
+            }
+        }
+    }
+
+    let popup_button_mid = o.popup_buttons.iter().any(|b| {
+        (0.30..=0.80).contains(&b.center_y)
+            && (b.is_confirm || matches!(b.label.as_str(), "取消" | "关闭"))
+    });
+
+    Evidence {
+        joined,
+        hub_top_exact,
+        hub_top_split,
+        hub_header_word,
+        points_top,
+        result_top,
+        item_list_top,
+        item_list_footer: item_list_footer_back && item_list_footer_detail,
+        item_list_rows,
+        difficulty_top,
+        difficulty_rows,
+        popup_button_mid,
+        veto_popup_word,
+        dialog_popup_word,
+    }
+}
+
 fn choose(scores: [u8; 4]) -> Vote {
     let labels = [Page::Hub, Page::Home, Page::Points, Page::Result];
     let (mut best, mut second, mut idx) = (0, 0, 0);
@@ -44,31 +227,6 @@ fn choose(scores: [u8; 4]) -> Vote {
     }
 }
 
-fn has_hub_heading(o: &Observation) -> bool {
-    let top = |word: &crate::Word| word.y + word.h * 0.5 < 0.27;
-    let first = o.words.iter().filter(|word| top(word));
-    for l in first {
-        if l.text.trim() == "比赛" {
-            return true;
-        }
-        // Tiny sometimes emits the two characters separately. Only join
-        // neighbouring glyphs on the same top row, not an arbitrary substring.
-        if l.text.trim() == "比"
-            && o.words.iter().any(|r| {
-                let gap = r.x - (l.x + l.w);
-                top(r)
-                    && r.text.trim() == "赛"
-                    && r.x > l.x
-                    && (r.y - l.y).abs() < 0.023
-                    && (-0.015..=0.04).contains(&gap)
-            })
-        {
-            return true;
-        }
-    }
-    false
-}
-
 /// Opt in only at an ordinary navigation seam. Existing specific page and
 /// dialog decisions win; a vote never authorizes a button or completes a match.
 pub(crate) fn refine_my_league_navigation(
@@ -83,26 +241,17 @@ pub(crate) fn refine_my_league_navigation(
         || obs.probes.pitch_like
         || obs.probes.dialog_panel_on_black
         || obs.probes.unlabelled_popup_button
-        || (original == MenuScreen::LeaguePage
-            && !obs
-                .words
-                .iter()
-                .any(|w| w.y < 0.27 && matches!(w.text.trim(), "比" | "比赛")))
-        || obs.popup_buttons.iter().any(|b| {
-            (0.30..=0.80).contains(&b.center_y)
-                && (b.is_confirm || matches!(b.label.as_str(), "取消" | "关闭"))
-        })
     {
         return original;
     }
-    let exact_header = obs
-        .words
-        .iter()
-        .any(|w| w.y + w.h * 0.5 < 0.27 && w.text.trim() == "比赛");
+    let ev = extract_evidence(obs);
+    if (original == MenuScreen::LeaguePage && !ev.hub_header_word) || ev.popup_button_mid {
+        return original;
+    }
     let Some(focus) = obs.focused_hub_slot.filter(|_| !obs.hub_focus_needs_retry) else {
         return original;
     };
-    if exact_header || !has_hub_heading(obs) {
+    if ev.hub_top_exact || !ev.has_hub_heading() {
         return original;
     }
     let Some(&(lo, hi)) = crate::hub_tiles::HUB_SLOT_RANGES.get(focus) else {
@@ -121,7 +270,7 @@ pub(crate) fn refine_my_league_navigation(
     }) {
         return original;
     }
-    let vote = classify(obs);
+    let vote = classify_with_evidence(obs, &ev);
     if vote.page == Page::Hub && vote.score >= 80 && vote.margin >= 20 {
         MenuScreen::MatchHub
     } else {
@@ -130,55 +279,30 @@ pub(crate) fn refine_my_league_navigation(
     }
 }
 
-pub fn classify(o: &Observation) -> Vote {
-    if o.evidence_stale || o.mostly_black || o.words.is_empty() {
-        return choose([0; 4]);
-    }
-    let j = o.normalized_joined();
-    let has = |s: &str| j.contains(s);
-    let any = |ss: &[&str]| ss.iter().any(|s| has(s));
-    if any(&[
-        "付款确认",
-        "物品已过期",
-        "重新连接",
-        "收到我的联赛积分",
-        "联赛积分领取",
-        "添加控制器",
-        "下一场是关键比赛",
-        "获取机会交易",
-        "选择要使用的物品",
-    ]) {
-        return choose([0; 4]);
-    }
-    let zone = |s: &str, lo: f32, hi: f32| {
-        o.words.iter().any(|w| {
-            let y = w.y + w.h * 0.5;
-            y >= lo && y < hi && w.text.contains(s)
-        })
-    };
-    let at_top = has_hub_heading(o);
-    let home_cta = any(&["前往比赛", "下个赛季"]);
+fn score_core_four(o: &Observation, ev: &Evidence<'_>) -> [u8; 4] {
+    let home_cta = ev.any(&["前往比赛", "下个赛季"]);
     let home_sections = [
-        any(&["赛程表", "比赛日"]),
-        any(&["最近5场比赛", "比赛记录"]),
-        any(&["赛季纪录", "赛季记录"]),
-        any(&["赛事信息", "建议"]),
+        ev.any(&["赛程表", "比赛日"]),
+        ev.any(&["最近5场比赛", "比赛记录"]),
+        ev.any(&["赛季纪录", "赛季记录"]),
+        ev.any(&["赛事信息", "建议"]),
     ]
     .into_iter()
     .filter(|&b| b)
     .count() as u8;
     let hub_groups = [
-        has("我的联赛"),
-        any(&["活动", "锦标赛", "eFootball联赛"]),
-        any(&["好友比赛", "友谊赛", "初出茅庐", "自定义"]),
+        ev.has("我的联赛"),
+        ev.any(&["活动", "锦标赛", "eFootball联赛"]),
+        ev.any(&["好友比赛", "友谊赛", "初出茅庐", "自定义"]),
     ]
     .into_iter()
     .filter(|&b| b)
     .count() as u8;
+
     let mut hub = 0;
     if !o.probes.pitch_like
         && !home_cta
-        && at_top
+        && ev.has_hub_heading()
         && (hub_groups >= 2 || o.focused_hub_slot.is_some() && hub_groups >= 1)
     {
         hub = (56
@@ -193,13 +317,14 @@ pub fn classify(o: &Observation) -> Vote {
 
     let mut home = 0;
     let specific_home =
-        any(&["赛程表", "赛季纪录", "赛季记录"]) && any(&["我的联赛积分", "兑换积分"]);
+        ev.any(&["赛程表", "赛季纪录", "赛季记录"]) && ev.any(&["我的联赛积分", "兑换积分"]);
     if !o.probes.pitch_like
-        && (home_cta && (home_sections >= 2 || specific_home) || home_sections >= 3 && has("排名"))
+        && (home_cta && (home_sections >= 2 || specific_home)
+            || home_sections >= 3 && ev.has("排名"))
     {
         home = (if home_cta { 45 } else { 29 })
             + home_sections * 13
-            + if any(&["排名", "我的联赛积分", "兑换积分"]) {
+            + if ev.any(&["排名", "我的联赛积分", "兑换积分"]) {
                 11
             } else {
                 0
@@ -207,39 +332,37 @@ pub fn classify(o: &Observation) -> Vote {
     }
 
     let mut points = 0;
-    let points_top = zone("我的联赛积分", 0.0, 0.33) || zone("兑换积分", 0.0, 0.33);
-    let redeem_groups = has("租借球员") && any(&["我的联赛物品", "联赛物品"]);
+    let redeem_groups = ev.has("租借球员") && ev.any(&["我的联赛物品", "联赛物品"]);
     if !home_cta
         && home_sections == 0
         && !o.probes.pitch_like
-        && (points_top && has("租借球员") || redeem_groups && has("我的联赛积分"))
+        && (ev.points_top && ev.has("租借球员") || redeem_groups && ev.has("我的联赛积分"))
     {
-        points = 52 + if points_top { 20 } else { 0 } + if redeem_groups { 22 } else { 0 };
+        points = 52
+            + if ev.points_top { 20 } else { 0 }
+            + if redeem_groups { 22 } else { 0 };
     }
 
-    let result_header = any(&["全场结束", "比赛结束", "全场", "终场", "赛事结束", "满场"]);
-    let possession = any(&["控球率", "控球时间"]);
+    let result_header = ev.any(&["全场结束", "比赛结束", "全场", "终场", "赛事结束", "满场"]);
+    let possession = ev.any(&["控球率", "控球时间"]);
     let match_stat = [
         possession,
-        any(&["射门", "射正"]),
-        any(&["角球", "犯规"]),
-        any(&["传球", "抢断", "扑救"]),
+        ev.any(&["射门", "射正"]),
+        ev.any(&["角球", "犯规"]),
+        ev.any(&["传球", "抢断", "扑救"]),
     ]
     .into_iter()
     .filter(|&b| b)
     .count() as u8;
     let mut result = 0;
-    let result_title_pos = ["全场", "比赛结束", "终场", "赛事结束"]
-        .iter()
-        .any(|s| zone(s, 0.0, 0.35));
     if result_header
         && (!o.probes.pitch_like || match_stat >= 2)
         && !home_cta
-        && !any(&["比赛历史", "比赛记录", "上半场", "下半场"])
+        && !ev.any(&["比赛历史", "比赛记录", "上半场", "下半场"])
     {
         result = (52
             + match_stat * 10
-            + if has("下一步") || result_title_pos {
+            + if ev.has("下一步") || ev.result_top {
                 20
             } else {
                 0
@@ -249,17 +372,31 @@ pub fn classify(o: &Observation) -> Vote {
         && home_sections == 0
         && possession
         && match_stat >= 3
-        && has("下一步")
-        && !has("比赛历史")
+        && ev.has("下一步")
+        && !ev.has("比赛历史")
     {
         result = (49 + match_stat * 10 + 10).min(100);
     }
-    // A centered popup can leave full background OCR visible. Leave normal
-    // popup/focus handling untouched if its pixel/word evidence is present.
-    if o.probes.dialog_panel_on_black && any(&["确定", "取消", "关闭", "确认"]) {
+
+    [hub, home.min(100), points.min(100), result]
+}
+
+fn classify_with_evidence(o: &Observation, ev: &Evidence<'_>) -> Vote {
+    if o.evidence_stale || o.mostly_black || o.words.is_empty() || ev.veto_popup_word {
         return choose([0; 4]);
     }
-    choose([hub, home.min(100), points.min(100), result])
+    // A centered popup can leave full background OCR visible. Leave normal
+    // popup/focus handling untouched if its pixel/word evidence is present.
+    if o.probes.dialog_panel_on_black && ev.dialog_popup_word {
+        return choose([0; 4]);
+    }
+    choose(score_core_four(o, ev))
+}
+
+#[allow(dead_code)]
+pub fn classify(o: &Observation) -> Vote {
+    let ev = extract_evidence(o);
+    classify_with_evidence(o, &ev)
 }
 
 #[cfg(test)]
@@ -434,5 +571,377 @@ mod tests {
             .page,
             Page::Unknown
         );
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum OfflinePage {
+        Hub,
+        Home,
+        Points,
+        Result,
+        ItemList,
+        Difficulty,
+        Unknown,
+    }
+
+    impl OfflinePage {
+        fn idx(self) -> usize {
+            match self {
+                Self::Hub => 0,
+                Self::Home => 1,
+                Self::Points => 2,
+                Self::Result => 3,
+                Self::ItemList => 4,
+                Self::Difficulty => 5,
+                Self::Unknown => 6,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum RejectReason {
+        None,
+        StaleEvidence,
+        BlackFrame,
+        NoWords,
+        PopupWord,
+        DialogPanel,
+        UnlabelledPopup,
+        LowScore,
+        LowMargin,
+        EvidenceConflict,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct DiagnosticVote {
+        top: OfflinePage,
+        top_score: u8,
+        runner_up: OfflinePage,
+        runner_up_score: u8,
+        margin: u8,
+        reject_reason: RejectReason,
+        final_menu: crate::scenarios::MenuScreen,
+    }
+
+    fn classify_offline(o: &Observation) -> DiagnosticVote {
+        let final_menu = crate::scenarios::classify_menu(o);
+        let ev = extract_evidence(o);
+        if o.evidence_stale {
+            return DiagnosticVote {
+                top: OfflinePage::Unknown,
+                top_score: 0,
+                runner_up: OfflinePage::Unknown,
+                runner_up_score: 0,
+                margin: 0,
+                reject_reason: RejectReason::StaleEvidence,
+                final_menu,
+            };
+        }
+        if o.mostly_black {
+            return DiagnosticVote {
+                top: OfflinePage::Unknown,
+                top_score: 0,
+                runner_up: OfflinePage::Unknown,
+                runner_up_score: 0,
+                margin: 0,
+                reject_reason: RejectReason::BlackFrame,
+                final_menu,
+            };
+        }
+        if o.words.is_empty() {
+            return DiagnosticVote {
+                top: OfflinePage::Unknown,
+                top_score: 0,
+                runner_up: OfflinePage::Unknown,
+                runner_up_score: 0,
+                margin: 0,
+                reject_reason: RejectReason::NoWords,
+                final_menu,
+            };
+        }
+        if ev.veto_popup_word
+            || ev.any(&["使用物品", "消耗我的联赛积分", "覆盖目前的物品", "要覆盖"])
+        {
+            return DiagnosticVote {
+                top: OfflinePage::Unknown,
+                top_score: 0,
+                runner_up: OfflinePage::Unknown,
+                runner_up_score: 0,
+                margin: 0,
+                reject_reason: RejectReason::PopupWord,
+                final_menu,
+            };
+        }
+        if o.probes.dialog_panel_on_black && ev.dialog_popup_word {
+            return DiagnosticVote {
+                top: OfflinePage::Unknown,
+                top_score: 0,
+                runner_up: OfflinePage::Unknown,
+                runner_up_score: 0,
+                margin: 0,
+                reject_reason: RejectReason::DialogPanel,
+                final_menu,
+            };
+        }
+        if o.probes.unlabelled_popup_button || ev.popup_button_mid {
+            return DiagnosticVote {
+                top: OfflinePage::Unknown,
+                top_score: 0,
+                runner_up: OfflinePage::Unknown,
+                runner_up_score: 0,
+                margin: 0,
+                reject_reason: RejectReason::UnlabelledPopup,
+                final_menu,
+            };
+        }
+
+        // Core 4 scores stay identical to runtime `classify()`.
+        let core = score_core_four(o, &ev);
+
+        // Offline-only candidates (never merged into core 4 runtime ranking).
+        let mut item_list: u8 = 0;
+        if !o.probes.pitch_like && !ev.any(&["前往比赛", "下个赛季"]) && ev.item_list_top {
+            item_list = 48
+                + if ev.item_list_footer { 18 } else { 0 }
+                + if ev.item_list_rows >= 2 { 18 } else if ev.item_list_rows == 1 { 8 } else { 0 }
+                + if o.probes.league_item_focus.is_some() { 14 } else { 0 };
+        }
+        let mut difficulty: u8 = 0;
+        if !o.probes.pitch_like && ev.difficulty_top {
+            difficulty = 54
+                + if ev.difficulty_rows >= 2 { 24 } else if ev.difficulty_rows == 1 { 12 } else { 0 }
+                + if o.probes.league_difficulty.rows != 0 || o.probes.league_difficulty.focus.is_some() {
+                    18
+                } else {
+                    0
+                };
+        }
+
+        let candidates = [
+            (OfflinePage::Hub, core[0]),
+            (OfflinePage::Home, core[1]),
+            (OfflinePage::Points, core[2]),
+            (OfflinePage::Result, core[3]),
+            (OfflinePage::ItemList, item_list.min(100)),
+            (OfflinePage::Difficulty, difficulty.min(100)),
+        ];
+        let mut sorted = candidates;
+        sorted.sort_by(|a, b| b.1.cmp(&a.1));
+        let (top_page, top_score) = sorted[0];
+        let (runner_up, runner_up_score) = sorted[1];
+        let margin = top_score.saturating_sub(runner_up_score);
+
+        // Evidence conflict check: e.g. both core Home/Points and ItemList/Difficulty high.
+        let (page, reject_reason) = if top_score < MIN_SCORE {
+            (OfflinePage::Unknown, RejectReason::LowScore)
+        } else if margin < MIN_MARGIN {
+            let reason = if top_score >= MIN_SCORE && runner_up_score >= MIN_SCORE {
+                RejectReason::EvidenceConflict
+            } else {
+                RejectReason::LowMargin
+            };
+            (OfflinePage::Unknown, reason)
+        } else {
+            (top_page, RejectReason::None)
+        };
+
+        DiagnosticVote {
+            top: page,
+            top_score,
+            runner_up,
+            runner_up_score,
+            margin,
+            reject_reason,
+            final_menu,
+        }
+    }
+
+    #[test]
+    fn offline_diagnostics_cover_item_list_difficulty_and_rejections() {
+        let mut item = obs(&[
+            ("我的联赛物品", 0.09),
+            ("返回", 0.91),
+            ("商品详情", 0.91),
+            ("状态:普通+", 0.24),
+            ("经验值:4x", 0.72),
+        ]);
+        item.words[0].x = 0.16;
+        item.words[1].x = 0.09;
+        item.words[2].x = 0.62;
+        item.words[3].x = 0.25;
+        item.words[4].x = 0.25;
+        item.probes.has_pixels = true;
+        item.probes.league_item_focus = Some(crate::probes::LeagueItemFocus { row: 6, in_use: false });
+        let vote = classify_offline(&item);
+        assert_eq!(vote.top, OfflinePage::ItemList);
+        assert_eq!(vote.runner_up_score, 0);
+        assert_ne!(vote.runner_up, OfflinePage::ItemList);
+        assert_eq!(vote.final_menu, crate::scenarios::MenuScreen::ItemList);
+        assert_eq!(vote.reject_reason, RejectReason::None);
+        // Core 4-class runtime classifier must NOT pick up offline ItemList candidate.
+        assert_eq!(classify(&item).page, Page::Unknown);
+
+        // Insufficient points must reject.
+        let mut no_pts = item.clone();
+        let mut words = no_pts.words.clone();
+        words.push(Word {
+            text: "积分不足".into(),
+            x: 0.45,
+            y: 0.45,
+            w: 0.12,
+            h: 0.03,
+            score: 0.95,
+        });
+        no_pts.replace_words(words);
+        assert_eq!(classify_offline(&no_pts).reject_reason, RejectReason::PopupWord);
+
+        // Difficulty candidate.
+        let mut diff = obs(&[
+            ("选择赛事等级", 0.09),
+            ("新手", 0.28),
+            ("业余", 0.36),
+            ("传奇", 0.64),
+        ]);
+        diff.probes.has_pixels = true;
+        diff.probes.league_difficulty.rows = 0b1000011;
+        let dv = classify_offline(&diff);
+        assert_eq!(dv.top, OfflinePage::Difficulty);
+        assert_eq!(dv.reject_reason, RejectReason::None);
+    }
+
+    #[test]
+    fn offline_page_lite_metrics_tiny_and_small() {
+        use std::path::Path;
+        use std::time::Instant;
+        use v2_core::{config::OcrModelTier, AppConfig};
+        use v2_vision::{load_image_bgra, Ep, Frame, Vision, VisionOptions};
+
+        let ort = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/onnxruntime.dll");
+        if std::env::var_os("ORT_DYLIB_PATH").is_none() && ort.is_file() {
+            std::env::set_var("ORT_DYLIB_PATH", ort);
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let fixtures = root.join("tests/EfootballBot.Tests/TestData");
+        let models = root.join("src/EfootballBot/models");
+
+        // Same real TestData manifest sequences (Tuning + Acceptance).
+        let samples: &[(&str, &str, usize, OfflinePage)] = &[
+            ("matchhub_user_1.png", "tune_hub", 0, OfflinePage::Hub),
+            ("matchhub_focus_friends.png", "tune_hub", 1, OfflinePage::Hub),
+            ("user_focus_go.png", "tune_league_home", 0, OfflinePage::Home),
+            ("user_focus_points.png", "tune_league_home", 1, OfflinePage::Home),
+            ("user_focus_schedule.png", "tune_league_home", 2, OfflinePage::Home),
+            ("purchase_flow_5.png", "tune_points", 0, OfflinePage::Points),
+            ("purchase_flow_6.png", "tune_item_list", 0, OfflinePage::ItemList),
+            ("item_scan_miss_20261123.jpg", "tune_item_list", 1, OfflinePage::ItemList),
+            ("difficulty_2.png", "tune_difficulty", 0, OfflinePage::Difficulty),
+            ("difficulty_3.png", "tune_difficulty", 1, OfflinePage::Difficulty),
+            ("fulltime_user_1.png", "tune_result", 0, OfflinePage::Result),
+            ("keymatch_dialog.png", "tune_protected_popup", 0, OfflinePage::Unknown),
+            ("intlboot/payment_confirm.png", "tune_protected_popup", 1, OfflinePage::Unknown),
+            ("matchhub_user_2.png", "acc_hub", 0, OfflinePage::Hub),
+            ("matchhub_after_category_exit.png", "acc_hub", 1, OfflinePage::Hub),
+            ("user_focus_season.png", "acc_league_home", 0, OfflinePage::Home),
+            ("next_season.png", "acc_league_home", 1, OfflinePage::Home),
+            ("purchase_flow_3.png", "acc_league_home", 2, OfflinePage::Home),
+            ("item_scan_4x_visible_focus_other.jpg", "acc_item_list", 0, OfflinePage::ItemList),
+            ("purchase_flow_8.png", "acc_protected_popup", 0, OfflinePage::Unknown),
+            ("difficulty_4.png", "acc_difficulty", 0, OfflinePage::Difficulty),
+            ("difficulty_live_20261020.png", "acc_difficulty", 1, OfflinePage::Difficulty),
+            ("difficulty_new_ui.png", "acc_difficulty", 2, OfflinePage::Difficulty),
+            ("keymatch_cancel_focused.png", "acc_protected_popup", 1, OfflinePage::Unknown),
+            ("weekly/weekly_match_history.png", "acc_protected_other", 0, OfflinePage::Unknown),
+            ("match_start_page.png", "acc_protected_other", 1, OfflinePage::Unknown),
+            ("inmatch_user_1.png", "acc_protected_other", 2, OfflinePage::Unknown),
+            ("myleague_items_user_1.png", "acc_protected_other", 3, OfflinePage::Unknown),
+        ];
+
+        for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+            let mut vision = Vision::from_models_dir(
+                &models,
+                Ep::Cpu,
+                VisionOptions {
+                    tier,
+                    ..Default::default()
+                },
+            )
+            .expect("load vision");
+
+            let mut matrix = [[0usize; 7]; 7];
+            let mut counts = [0usize; 7];
+            let mut misclass = [0usize; 7];
+            let mut rejected = [0usize; 7];
+            let mut seq_first_ok: std::collections::BTreeMap<&str, Option<usize>> =
+                std::collections::BTreeMap::new();
+            let mut cls_us = Vec::with_capacity(samples.len());
+            let mut ocr_ms_total = 0u128;
+
+            for &(src, seq, fidx, exp) in samples {
+                seq_first_ok.entry(seq).or_insert(None);
+                let (bgra, w, h) = load_image_bgra(&fixtures.join(src)).expect("load fixture");
+                let frame = Frame {
+                    bgra,
+                    w,
+                    h,
+                    stride: w * 4,
+                    dbg: String::new(),
+                };
+                let t_ocr = Instant::now();
+                let obs = crate::engine::BotEngine::new(AppConfig::default())
+                    .observe(&frame, &mut vision)
+                    .expect("observe");
+                ocr_ms_total += t_ocr.elapsed().as_millis();
+
+                let t_cls = Instant::now();
+                let vote = classify_offline(&obs);
+                cls_us.push(t_cls.elapsed().as_micros());
+
+                counts[exp.idx()] += 1;
+                matrix[exp.idx()][vote.top.idx()] += 1;
+                if vote.top == exp {
+                    if let Some(slot) = seq_first_ok.get_mut(seq) {
+                        if slot.is_none() {
+                            *slot = Some(fidx);
+                        }
+                    }
+                } else if vote.top == OfflinePage::Unknown {
+                    rejected[exp.idx()] += 1;
+                } else {
+                    misclass[exp.idx()] += 1;
+                }
+
+                // Protected frames must never be misclassified into Hub/Home/Points/Result/ItemList/Difficulty.
+                if exp == OfflinePage::Unknown {
+                    assert_eq!(
+                        vote.top,
+                        OfflinePage::Unknown,
+                        "{tier:?} {src} protected frame misclassified as {:?} (score={} margin={})",
+                        vote.top,
+                        vote.top_score,
+                        vote.margin
+                    );
+                }
+            }
+
+            cls_us.sort_unstable();
+            let p50 = cls_us[cls_us.len() / 2];
+            let p95 = cls_us[(cls_us.len() * 95) / 100];
+            let names = ["Hub", "Home", "Points", "Result", "ItemList", "Difficulty", "Protected/Other"];
+            println!(
+                "[OfflinePageLite {tier:?}] p50={}us p95={}us avg_ocr={}ms",
+                p50,
+                p95,
+                ocr_ms_total / samples.len() as u128
+            );
+            for (i, name) in names.iter().enumerate() {
+                println!(
+                    "  class={name} count={} misclass={} rejected={} row={:?}",
+                    counts[i], misclass[i], rejected[i], matrix[i]
+                );
+            }
+            println!("  seq_first_correct={seq_first_ok:?}");
+            // Zero misclassifications into wrong active class on protected frames.
+            assert_eq!(misclass[OfflinePage::Unknown.idx()], 0);
+        }
     }
 }

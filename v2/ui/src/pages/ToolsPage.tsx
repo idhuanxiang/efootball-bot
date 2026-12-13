@@ -294,6 +294,7 @@ export default function ToolsPage({
   onFeedbackTabChange: (tab: FeedbackTab) => void;
   onGoUpdate: () => void;
 }) {
+  const [focusSettingRowId, setFocusSettingRowId] = useState<string | null>(null);
   const settingsTabDef =
     SETTINGS_TABS.find((t) => t.id === settingsTab) ?? SETTINGS_TABS[0];
 
@@ -408,7 +409,12 @@ export default function ToolsPage({
               onlyRowIds={settingsTabDef.onlyRowIds ?? null}
               excludeRowIds={settingsTabDef.excludeRowIds ?? null}
               cardMeta={SETTINGS_CARD_META[settingsTab]}
-              onJumpToTab={(tab) => onSettingsTabChange(tab)}
+              focusRowId={focusSettingRowId}
+              onFocusRowHandled={() => setFocusSettingRowId(null)}
+              onJumpToTab={(tab, rowId) => {
+                setFocusSettingRowId(rowId ?? null);
+                onSettingsTabChange(tab);
+              }}
             />
           ) : null}
 

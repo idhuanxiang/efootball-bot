@@ -14,6 +14,7 @@ import {
 } from "../api";
 import { useBotStatus } from "../botStatus";
 import { refreshReadiness, useReadiness } from "../readiness";
+import { buildReadinessView } from "../readinessView";
 import type {
   DailyStats,
   UpdateInfo,
@@ -330,41 +331,10 @@ export default function HomePage({
     ? `挂机状态 · ${activeModeName || "—"}`
     : "挂机状态 · 待机中";
 
-  // 原版卡 2：全部就绪绿；捕获/OCR 缺失（硬故障）红；其余缺失琥珀；
-  // 副标题按优先级点名第一项缺失：捕获不可用 > OCR 不可用 > 缺手柄驱动 > 未找到游戏。
-  const envHard = ready ? !ready.capture_ok || !ready.ocr_ok : false;
-  const envColor = !ready
-    ? "var(--text-primary)"
-    : readyAllOk
-      ? "var(--toggle)"
-      : envHard
-        ? "var(--danger)"
-        : "var(--warn)";
-  const envSub = !ready
-    ? "环境状态 · 检测中…"
-    : readyAllOk
-      ? "环境状态 · 全部就绪"
-      : !ready.capture_ok
-        ? "环境状态 · 未检测到 WGC 支持"
-        : !ready.ocr_ok
-          ? "环境状态 · OCR 不可用"
-          : !ready.pad_ok
-            ? "环境状态 · 缺手柄驱动"
-            : "环境状态 · 未找到游戏";
-  // 就绪横幅文案（原版 HomeViewModel.Readiness() 口径）：缺项逐条列出。
-  const readyProblems = ready
-    ? [
-        !ready.capture_ok ? "未检测到 WGC 后台捕获支持" : "",
-        !ready.ocr_ok ? "OCR 不可用" : "",
-        !ready.pad_ok ? "缺手柄驱动" : "",
-        !ready.game_found ? "未找到 eFootball 窗口，请先启动游戏" : "",
-      ].filter(Boolean)
-    : [];
-  const readyMessage = !ready
-    ? "正在检测环境…"
-    : readyAllOk
-      ? "环境就绪，可以开始挂机。"
-      : readyProblems.join(" · ");
+  const readyView = buildReadinessView(ready, readyError, readyBusy);
+  const envHard = readyView.envHard;
+  const envColor = readyView.envColor;
+  const envSub = readyView.envSub;
 
   const moduleRows: { id: string; name: string; desc: string; icon: string }[] = [
     { id: "intl", name: "我的联赛", desc: "核对难度 → 开赛 → 满级自动换人", icon: "trophy" },
@@ -707,7 +677,13 @@ export default function HomePage({
                 ))}
               </div>
             ) : (
-              <Muted>正在检测环境…</Muted>
+              <Muted>
+                {readyView.kind === "detecting"
+                  ? "正在检测环境…"
+                  : readyView.kind === "error"
+                    ? "状态未知（获取失败）"
+                    : "状态未知"}
+              </Muted>
             )}
             <div
               className="mt-3 rounded-xl px-3 py-2.5 text-sm"
@@ -720,7 +696,9 @@ export default function HomePage({
                 color: "var(--text-primary)",
               }}
             >
-              {readyError ?? readyMessage}
+              {readyView.suggestion
+                ? `${readyView.headline} · ${readyView.suggestion}`
+                : readyView.headline}
             </div>
             {ready?.note ? (
               <p className="mt-2 text-xs" style={{ color: "var(--text-muted)" }}>

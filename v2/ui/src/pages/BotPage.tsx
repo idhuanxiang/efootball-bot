@@ -1,5 +1,6 @@
 import { botRailStats } from "../botRailStats";
 import type { RailStat } from "../botRailStats";
+import { resolveRecentIssue } from "../recentIssue";
 import { createUnreadLogTracker } from "../unreadLogs";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -647,6 +648,7 @@ export default function BotPage({
   const [studTab, setStudTab] = useState<"buy" | "train">("buy");
   // 概览展示预览、场次和最近异常。
   const [railTab, setRailTab] = useState<"overview" | "preview" | "stats" | "log">("overview");
+  const [issueExpanded, setIssueExpanded] = useState(false);
   const [previewOn, setPreviewOn] = useState(false);
   const [previewMsg, setPreviewMsg] = useState<string | null>(null);
   // 状态来自共享 BotStatusProvider（全应用唯一的 1s 轮询），本页
@@ -1520,14 +1522,58 @@ export default function BotPage({
                 <>
                   <BotStatsGrid cells={statCells} />
                   <section className="bot-issue">
-                    <h3 className="text-sm font-semibold">最近异常</h3>
-                    <p
-                      className="mt-1 break-words text-sm"
-                      data-issue={status?.recent_issue?.level ?? (status?.last_error ? "error" : undefined)}
-                      title={status?.recent_issue?.message ?? status?.last_error ?? undefined}
-                    >
-                      {status?.recent_issue?.message ?? status?.last_error ?? status?.warnings?.[0] ?? statusError ?? "暂无异常"}
-                    </p>
+                    {(() => {
+                      const recentIssue = resolveRecentIssue({
+                        recent_issue: status?.recent_issue,
+                        last_error: status?.last_error,
+                        warnings: status?.warnings,
+                        statusError,
+                        showRuntimeLog: config?.ShowRuntimeLog ?? true,
+                      });
+                      const expanded = issueExpanded && recentIssue.isLong;
+                      return (
+                        <>
+                          <div className="flex items-center justify-between gap-2">
+                            <h3 className="text-sm font-semibold">最近异常</h3>
+                            <span className="flex items-center gap-2">
+                              {recentIssue.isLong && (
+                                <button
+                                  type="button"
+                                  aria-expanded={expanded}
+                                  onClick={() => setIssueExpanded((v) => !v)}
+                                  className="rounded px-1.5 py-0.5 text-xs outline-none transition-colors hover:bg-white/10 focus-visible:ring-1"
+                                  style={{ color: "var(--accent)" }}
+                                >
+                                  {expanded ? "收起" : "展开"}
+                                </button>
+                              )}
+                              {recentIssue.canJumpToLog && (
+                                <button
+                                  type="button"
+                                  onClick={() => setRailTab("log")}
+                                  className="rounded px-1.5 py-0.5 text-xs outline-none transition-colors hover:bg-white/10 focus-visible:ring-1"
+                                  style={{ color: "var(--accent)" }}
+                                >
+                                  查看日志
+                                </button>
+                              )}
+                            </span>
+                          </div>
+                          <p
+                            className="mt-1 break-words text-sm"
+                            data-issue={recentIssue.level}
+                            title={recentIssue.hasIssue ? recentIssue.text : undefined}
+                          >
+                            {expanded ? recentIssue.text : recentIssue.previewText}
+                          </p>
+                          {recentIssue.logsDisabledNote && (
+                            <p className="mt-1 text-xs" style={{ color: "var(--text-muted)" }}>
+                              {recentIssue.logsDisabledNote}
+                            </p>
+                          )}
+                        </>
+                      );
+                    })()}
                   </section>
                 </>
               )}

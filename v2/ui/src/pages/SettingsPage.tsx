@@ -17,6 +17,11 @@ import type { AppConfig, PadBackendStatus } from "../api";
 import { useTheme } from "../theme";
 import { rememberTheme, THEME_NAME_TO_ID } from "../theme";
 import { useMotion } from "../motion";
+import {
+  decideAutosaveSuccessToast,
+  resolveSearchJump,
+  scrollBehaviorForMotion,
+} from "../settingsJumpAndSave";
 import { SettingsApplyStatus } from "./settings/recognition";
 import { useToast } from "../components/toast";
 import { Card, GhostButton, Muted, PageContainer, SectionTitle, SettingRow, Toggle } from "../components/ui";
@@ -55,6 +60,8 @@ export default function SettingsPage({
   excludeRowIds,
   cardMeta,
   hideSearch,
+  focusRowId,
+  onFocusRowHandled,
   onJumpToTab,
 }: {
   /** 外部导航带入的分组（如底部状态栏作息胶囊 → “重要设定”）；只作初始过滤，可手动清除。 */
@@ -76,7 +83,10 @@ export default function SettingsPage({
   /** J4：开发者/更新页不显示搜索行（保存行保留，页内编辑仍可保存）。 */
   hideSearch?: boolean;
   /** B2：全局搜索命中行的“前往「X」页签”跳转（由 ToolsPage 切页签并清空搜索）。 */
-  onJumpToTab?: (tab: SettingsTabId) => void;
+  onJumpToTab?: (tab: SettingsTabId, rowId?: string | null) => void;
+  /** 单项命中跳转后需要定位并短暂高亮的设置行 id。 */
+  focusRowId?: string | null;
+  onFocusRowHandled?: () => void;
 }) {
   const { theme, setTheme } = useTheme();
   const { mode: motionMode, setMode: setMotionMode } = useMotion();
@@ -91,6 +101,7 @@ export default function SettingsPage({
   const [hotkeyInvalid, setHotkeyInvalid] = useState(false);
   const [showDirtyOnly, setShowDirtyOnly] = useState(false);
   const [sectionOnly, setSectionOnly] = useState<string | null>(null);
+  const [highlightedRowId, setHighlightedRowId] = useState<string | null>(null);
   // F7 捕获式录制
   const [capturing, setCapturing] = useState(false);
   const [captureMsg, setCaptureMsg] = useState<string | null>(null);
@@ -260,6 +271,7 @@ export default function SettingsPage({
   const savingRef = useRef(false);
   const savePendingRef = useRef(false);
   const saveTimerRef = useRef<number | null>(null);
+  const lastSuccessToastAtRef = useRef<number | null>(null);
 
   const save = useCallback(async (): Promise<boolean> => {
     const current = draftRef.current;
@@ -300,7 +312,20 @@ export default function SettingsPage({
       cachedDraft = null;
       cachedSnapshot = null;
       setSaveMsg(null);
-      pushToast({ level: "success", title: "设置已保存", body: receipt?.pending ? receipt.message : undefined });
+      const toastDecision = decideAutosaveSuccessToast(
+        savePendingRef.current,
+        lastSuccessToastAtRef.current,
+        Date.now(),
+        Boolean(receipt?.pending),
+      );
+      lastSuccessToastAtRef.current = toastDecision.nextLastSuccessAt;
+      if (toastDecision.emitSuccessToast) {
+        pushToast({
+          level: "success",
+          title: "设置已保存",
+          body: receipt?.pending ? receipt.message : undefined,
+        });
+      }
       return true;
     } catch (err) {
       const msg = friendlyInvokeError(err);
@@ -654,6 +679,29 @@ export default function SettingsPage({
     return order.map((s) => ({ name: s, rows: map.get(s) ?? [] }));
   }, [visibleRows]);
 
+  useEffect(() => {
+    if (!focusRowId || searching || !draft) return;
+    if (!visibleRows.some((r) => r.id === focusRowId)) return;
+    const el = document.querySelector<HTMLElement>(
+      `[data-setting-row="${CSS.escape(focusRowId)}"]`,
+    );
+    if (!el) return;
+    const prefersReduced =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    el.scrollIntoView({
+      behavior: scrollBehaviorForMotion(motionMode, prefersReduced),
+      block: "center",
+    });
+    setHighlightedRowId(focusRowId);
+    onFocusRowHandled?.();
+    const timer = window.setTimeout(() => {
+      setHighlightedRowId((cur) => (cur === focusRowId ? null : cur));
+    }, 1800);
+    return () => window.clearTimeout(timer);
+  }, [focusRowId, searching, draft, visibleRows, motionMode, onFocusRowHandled]);
+
   return (
     <PageContainer>
       <SettingsApplyStatus />
@@ -757,8 +805,15 @@ export default function SettingsPage({
                           key={t}
                           small
                           onClick={() => {
-                            onJumpToTab(t);
-                            setQuery("");
+                            const plan = resolveSearchJump(
+                              sec.rows.map((r) => r.id),
+                              ROW_TAB,
+                              t,
+                            );
+                            if (plan.tab) {
+                              onJumpToTab(plan.tab, plan.rowId);
+                              setQuery("");
+                            }
                           }}
                         >
                           前往「{TAB_NAMES[t]}」
@@ -779,29 +834,47 @@ export default function SettingsPage({
                   </div>
                 ) : null}
                 <div className={sec.name === "影子模式" ? "max-w-[56rem]" : undefined}>
-                  {sec.rows.map((r) =>
-                    r.id === "motion" ? (
+                  {sec.rows.map((r) => {
+                    const isHighlighted = highlightedRowId === r.id;
+                    const highlightStyle = isHighlighted
+                      ? {
+                          background:
+                            "color-mix(in srgb, var(--accent) 14%, transparent)",
+                          boxShadow:
+                            "inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent)",
+                          borderRadius: "8px",
+                        }
+                      : undefined;
+                    return r.id === "motion" ? (
                       <div
                         key={r.id}
-                        className="border-b py-3 last:border-b-0"
-                        style={{ borderColor: "var(--border)" }}
+                        data-setting-row={r.id}
+                        className="border-b px-1.5 py-3 transition-colors last:border-b-0"
+                        style={{ borderColor: "var(--border)", ...highlightStyle }}
                       >
                         {r.render(draft, patch)}
                       </div>
                     ) : (
-                      <SettingRow key={r.id} title={r.title} desc={r.desc} badge={r.badge} warn={r.warn} stack={r.stack}>
-                        {r.render(draft, patch)}
-                        {isDirty(r) ? (
-                          <GhostButton
-                            onClick={() => resetRow(r)}
-                            title="恢复为默认值"
-                          >
-                            恢复默认
-                          </GhostButton>
-                        ) : null}
-                      </SettingRow>
-                    ),
-                  )}
+                      <div
+                        key={r.id}
+                        data-setting-row={r.id}
+                        className="transition-colors"
+                        style={highlightStyle}
+                      >
+                        <SettingRow title={r.title} desc={r.desc} badge={r.badge} warn={r.warn} stack={r.stack}>
+                          {r.render(draft, patch)}
+                          {isDirty(r) ? (
+                            <GhostButton
+                              onClick={() => resetRow(r)}
+                              title="恢复为默认值"
+                            >
+                              恢复默认
+                            </GhostButton>
+                          ) : null}
+                        </SettingRow>
+                      </div>
+                    );
+                  })}
                 </div>
               </Card>
             );
