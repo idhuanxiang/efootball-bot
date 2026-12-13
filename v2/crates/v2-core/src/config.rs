@@ -1228,6 +1228,10 @@ pub struct AppConfig {
     pub learning: LearningConfig,
     /// 设置面板：结束行为。
     pub auto_close_when_done: bool,
+    /// 设置面板：结束行为——达标停机后自动关闭游戏进程。
+    pub close_game_when_done: bool,
+    /// 设置面板：结束行为——达标停机后电源动作（"" | "sleep" | "shutdown"）。
+    pub power_action_when_done: String,
     /// 设置面板：结束行为——结束后最小化到托盘（H3/C 组托盘项；默认关）。
     pub minimize_to_tray_on_done: bool,
     /// 右侧实时画面的刷新间隔（毫秒）。50ms ≈ 20fps。
@@ -1335,6 +1339,8 @@ impl Default for AppConfig {
             frame_dump: FrameDumpConfig::default(),
             learning: LearningConfig::default(),
             auto_close_when_done: false,
+            close_game_when_done: false,
+            power_action_when_done: String::new(),
             minimize_to_tray_on_done: false,
             preview_interval_ms: 50,
             preview_interval_migrated: false,

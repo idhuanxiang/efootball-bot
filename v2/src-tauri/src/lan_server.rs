@@ -19,7 +19,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::bot_host::{
-    ctl_logs, ctl_pause, ctl_preview, ctl_resume, ctl_status, ctl_step, ctl_stop, LanControl,
+    ctl_diag_report, ctl_logs, ctl_pause, ctl_preview, ctl_resume, ctl_status, ctl_step,
+    ctl_stop, LanControl,
 };
 
 /// 默认端口（C# `MonitorServer.DefaultPort = 18321`）。
@@ -508,12 +509,26 @@ fn handle_connection(
                 "resume" => ctl_resume(ctrl),
                 "stop" => ctl_stop(ctrl),
                 "step" => ctl_step(ctrl),
+                "diag" => {
+                    match ctl_diag_report(ctrl) {
+                        Ok(name) => {
+                            let body = serde_json::json!({
+                                "ok": true,
+                                "message": format!("已生成诊断包：{name}")
+                            })
+                            .to_string();
+                            respond(&mut stream, 200, "application/json", &body);
+                        }
+                        Err(msg) => respond(&mut stream, 500, "application/json", &json_err(&msg)),
+                    }
+                    return;
+                }
                 _ => {
                     respond(
                         &mut stream,
                         400,
                         "application/json",
-                        &json_err("action 只能是 pause/resume/stop/step"),
+                        &json_err("action 只能是 pause/resume/stop/step/diag"),
                     );
                     return;
                 }
@@ -593,6 +608,7 @@ pre{margin:8px 0 0;padding:10px;border-radius:6px;background:var(--code);overflo
     <button type="button" onclick="cmd('resume')">继续</button>
     <button type="button" onclick="cmd('stop')">停止</button>
     <button type="button" onclick="cmd('step')">单步</button>
+    <button type="button" onclick="diag()">生成诊断包</button>
   </div>
 </div>
 
@@ -607,6 +623,7 @@ pre{margin:8px 0 0;padding:10px;border-radius:6px;background:var(--code);overflo
     <div class="kv"><div class="k">捕获 / OCR</div><div id="v-engine" class="v">-</div></div>
     <div class="kv"><div class="k">当前画面</div><div id="v-screen" class="v">-</div></div>
     <div class="kv"><div class="k">当前步骤</div><div id="v-action" class="v">-</div></div>
+    <div class="kv"><div class="k">本轮运行时长</div><div id="v-uptime" class="v">-</div></div>
   </div>
   <div id="stop-reason-wrap" class="kv" style="margin-top:10px;display:none">
     <div class="k">停机原因</div>
@@ -732,6 +749,15 @@ function renderStatus(s) {
     setText('v-engine', cap + ' / ' + ocr + inf);
     setText('v-screen', s.current_screen || '-');
     setText('v-action', s.last_action || '-');
+    if (s.running && s.started_at_ms) {
+        const sec = Math.max(0, Math.floor((Date.now() - s.started_at_ms) / 1000));
+        const h = String(Math.floor(sec / 3600)).padStart(2, '0');
+        const m = String(Math.floor((sec % 3600) / 60)).padStart(2, '0');
+        const r = String(sec % 60).padStart(2, '0');
+        setText('v-uptime', h + ':' + m + ':' + r);
+    } else {
+        setText('v-uptime', '-');
+    }
     const stopWrap = document.getElementById('stop-reason-wrap');
     if (s.stop_reason) {
         stopWrap.style.display = 'block';
@@ -797,6 +823,23 @@ async function cmd(a) {
         await refreshLogs();
     } catch (e) {
         showError('操作失败：' + (e && e.message ? e.message : '连接失败'));
+    }
+}
+async function diag() {
+    try {
+        const res = await fetchJson('/api/command', {
+            method: 'POST',
+            headers: {...headers(), 'Content-Type': 'application/json'},
+            body: JSON.stringify({action: 'diag'})
+        });
+        showError('');
+        if (res && res.message) {
+            const meta = document.getElementById('preview-meta');
+            if (meta) meta.textContent = res.message;
+        }
+        await refreshLogs();
+    } catch (e) {
+        showError('生成诊断包失败：' + (e && e.message ? e.message : '连接失败'));
     }
 }
 async function refreshLogs() {

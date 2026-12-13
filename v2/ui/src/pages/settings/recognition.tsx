@@ -5,6 +5,7 @@ import {
   lexiconOverridesStatus,
   openLexiconOverrides,
   reloadLexiconOverrides,
+  resetLexiconOverrides,
   syncLexiconOverrides,
 } from "../../api";
 import { useBotStatus } from "../../botStatus";
@@ -122,6 +123,19 @@ function LexiconOverridesControl({
     }
   };
 
+  const handleReset = async () => {
+    setBusy(true);
+    try {
+      const res = await resetLexiconOverrides();
+      setMsg(res.message);
+      refreshCount();
+    } catch (err) {
+      setMsg(friendlyInvokeError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <span className="flex min-w-0 max-w-full flex-col items-end gap-2">
       <span className="flex flex-wrap items-center justify-end gap-2">
@@ -139,12 +153,25 @@ function LexiconOverridesControl({
         <GhostButton disabled={busy} onClick={() => void handleSync()}>
           在线同步补丁
         </GhostButton>
+        <GhostButton disabled={busy} onClick={() => void handleReset()}>
+          恢复默认
+        </GhostButton>
       </span>
       <Toggle
         label="启动时静默同步"
         checked={autoSync}
         onChange={onToggleAutoSync}
       />
+      {lexStatus?.preview && lexStatus.preview.length > 0 && (
+        <details className="w-full max-w-xs text-right text-xs" style={{ color: "var(--text-muted)" }}>
+          <summary className="cursor-pointer select-none">查看生效词条（前 {lexStatus.preview.length} 条）</summary>
+          <ul className="mt-1 space-y-0.5 text-left" style={{ color: "var(--text-secondary)" }}>
+            {lexStatus.preview.map((item, idx) => (
+              <li key={idx} className="break-all">{item}</li>
+            ))}
+          </ul>
+        </details>
+      )}
       {msg && (
         <span className="max-w-xs break-all text-right text-xs" style={{ color: "var(--text-muted)" }}>
           {msg}

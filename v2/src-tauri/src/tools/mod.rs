@@ -2716,7 +2716,7 @@ pub async fn generate_diag_report(app: AppHandle, note: Option<String>) -> Resul
     .map_err(|e| format!("后台任务失败：{e}"))?
 }
 
-fn generate_diag_report_inner(host: &BotHost, note: Option<String>) -> Result<DiagReport, String> {
+pub(crate) fn generate_diag_report_inner(host: &BotHost, note: Option<String>) -> Result<DiagReport, String> {
     let dir = report_dir(host, "diag")?;
     let zip_path = dir.with_extension("zip");
     let result = write_diag_report(host, note, &dir, &zip_path);

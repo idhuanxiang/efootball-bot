@@ -1,7 +1,76 @@
+import { useRef, useState } from "react";
+import { exportConfigSanitized, friendlyInvokeError, importConfigJson } from "../../api";
 import { recognitionRows } from "./recognition";
-import { NumberField, Toggle } from "../../components/ui";
+import { GhostButton, NumberField, Toggle } from "../../components/ui";
 import type { RowDef } from "./helpers";
-import { DecimalField, TextInput } from "./fields";
+import { DecimalField, Select, TextInput } from "./fields";
+
+function ConfigBackupControl() {
+  const [msg, setMsg] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  const handleExport = async () => {
+    setBusy(true);
+    try {
+      const json = await exportConfigSanitized();
+      const blob = new Blob([json], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "efootball-bot-config-sanitized.json";
+      a.click();
+      URL.revokeObjectURL(url);
+      setMsg("已导出脱敏配置（Webhook 与 LAN 令牌已自动清除）");
+    } catch (err) {
+      setMsg(friendlyInvokeError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleImport = async (file: File) => {
+    setBusy(true);
+    try {
+      const text = await file.text();
+      const res = await importConfigJson(text);
+      setMsg(res.message);
+    } catch (err) {
+      setMsg(friendlyInvokeError(err));
+    } finally {
+      setBusy(false);
+      if (fileRef.current) fileRef.current.value = "";
+    }
+  };
+
+  return (
+    <span className="flex min-w-0 max-w-full flex-col items-end gap-1.5">
+      <span className="flex flex-wrap items-center justify-end gap-2">
+        <GhostButton disabled={busy} onClick={() => void handleExport()}>
+          导出脱敏配置
+        </GhostButton>
+        <GhostButton disabled={busy} onClick={() => fileRef.current?.click()}>
+          导入配置
+        </GhostButton>
+        <input
+          ref={fileRef}
+          type="file"
+          accept=".json,application/json"
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f) void handleImport(f);
+          }}
+        />
+      </span>
+      {msg && (
+        <span className="max-w-xs break-all text-right text-xs" style={{ color: "var(--text-muted)" }}>
+          {msg}
+        </span>
+      )}
+    </span>
+  );
+}
 
 export const generalRows: RowDef[] = [
   // ---- 重要设定 F1–F5 ----
@@ -308,5 +377,48 @@ export const generalRows: RowDef[] = [
         onChange={(v) => p((c) => { c.MinimizeToTrayOnDone = v; })}
       />
     ),
+  },
+  {
+    id: "close-game-done",
+    section: "结束行为",
+    title: "完成后关闭游戏",
+    desc: "挂机达标自动停止后，顺带关闭 eFootball 游戏进程。",
+    keywords: "关闭 游戏 结束 退出 通宵 game close",
+    paths: ["CloseGameWhenDone"],
+    render: (d, p) => (
+      <Toggle
+        label="完成后关闭游戏"
+        checked={d.CloseGameWhenDone ?? false}
+        onChange={(v) => p((c) => { c.CloseGameWhenDone = v; })}
+      />
+    ),
+  },
+  {
+    id: "power-action-done",
+    section: "结束行为",
+    title: "完成后电源动作",
+    desc: "挂机达标自动停止后执行 60 秒倒计时睡眠或关机（关机倒计时内可用 shutdown /a 取消）。",
+    keywords: "关机 睡眠 电源 通宵 完成 结束 shutdown sleep",
+    paths: ["PowerActionWhenDone"],
+    render: (d, p) => (
+      <Select
+        value={d.PowerActionWhenDone ?? ""}
+        ariaLabel="完成后电源动作"
+        options={[
+          { value: "", label: "不执行" },
+          { value: "sleep", label: "完成后 60 秒进入睡眠" },
+          { value: "shutdown", label: "完成后 60 秒自动关机" },
+        ]}
+        onChange={(v) => p((c) => { c.PowerActionWhenDone = String(v); })}
+      />
+    ),
+  },
+  {
+    id: "config-backup",
+    section: "结束行为",
+    title: "配置导出与导入",
+    desc: "导出配置会自动清除 Webhook 与 LAN 令牌方便换机或分享；导入时会校验格式、备份旧配置并保留本机私密字段。",
+    keywords: "导出 导入 备份 迁移 配置 json backup export import",
+    render: () => <ConfigBackupControl />,
   },
 ];

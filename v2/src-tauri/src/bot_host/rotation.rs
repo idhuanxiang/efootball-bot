@@ -189,6 +189,29 @@ fn set_account(view: &mut QueueView, account_id: &str) {
     view.completed_tasks.clear();
 }
 
+pub(crate) fn format_rotation_summary(
+    completed: &[String],
+    skipped: &[String],
+    login_unconfirmed: &[String],
+) -> String {
+    let mut parts = vec![format!("完成 {} 个账号", completed.len())];
+    if !skipped.is_empty() {
+        parts.push(format!(
+            "跳过 {} 个账号（{}）",
+            skipped.len(),
+            skipped.join("、")
+        ));
+    }
+    if !login_unconfirmed.is_empty() {
+        parts.push(format!(
+            "其中 {} 个登录未确认/超时（{}）",
+            login_unconfirmed.len(),
+            login_unconfirmed.join("、")
+        ));
+    }
+    format!("挂机已停止：{}。", parts.join("；"))
+}
+
 #[cfg(any(windows, test))]
 fn skip_account(view: &mut QueueView, id: &str, login_unconfirmed: bool) {
     view.skipped_accounts.push(id.to_owned());
@@ -401,10 +424,10 @@ mod runner {
                                     }
                                     Ok(()) => (
                                         "complete",
-                                        format!(
-                                            "挂机已停止：完成 {} 个账号，跳过 {} 个不可运行的账号。",
-                                            st.rotation_view.completed_accounts.len(),
-                                            st.rotation_view.skipped_accounts.len()
+                                        format_rotation_summary(
+                                            &st.rotation_view.completed_accounts,
+                                            &st.rotation_view.skipped_accounts,
+                                            &st.rotation_view.login_unconfirmed_accounts,
                                         ),
                                     ),
                                     Err(e) => ("failed", format!("队列已停止：{e}")),
@@ -619,6 +642,14 @@ mod tests {
         assert_eq!(view.skipped_accounts, ["b"]);
         assert_eq!(view.total_accounts, 2);
         assert_eq!(view.account_id, None);
+        let summary = format_rotation_summary(
+            &view.completed_accounts,
+            &view.skipped_accounts,
+            &view.login_unconfirmed_accounts,
+        );
+        assert!(summary.contains("完成 1 个账号"));
+        assert!(summary.contains("跳过 1 个账号（b）"));
+        assert!(summary.contains("登录未确认/超时（b）"));
     }
 
     #[test]

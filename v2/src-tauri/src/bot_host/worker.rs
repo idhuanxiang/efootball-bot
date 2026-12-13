@@ -727,6 +727,24 @@ fn worker_loop_windows(deps: LoopDeps) {
         return;
     }
     lock(&state).push_log("info", format!("定位到游戏窗口 hwnd={hwnd}"));
+    // 开跑前窗口异常自动扶正：若游戏窗口被最小化或客户区异常过小，自动还原一次。
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{IsIconic, ShowWindow, SW_RESTORE};
+        let win = HWND(hwnd as _);
+        let iconic = unsafe { IsIconic(win).as_bool() };
+        let (cw, ch) = client_size_of(hwnd).unwrap_or((0, 0));
+        if iconic || cw < 100 || ch < 100 {
+            unsafe {
+                let _ = ShowWindow(win, SW_RESTORE);
+            }
+            thread::sleep(Duration::from_millis(250));
+            lock(&state).push_log(
+                "info",
+                format!("检测到游戏窗口处于最小化或异常缩窗状态（{cw}×{ch}），已自动还原"),
+            );
+        }
+    }
     // W3-B(a)：按配置 + 真实 hwnd 开捕获器（`open_capturer_with_data_dir`，
     // 偏好文件落真实数据目录）；首选后端打不开时走一次 `"auto"` 完整探测链
     //（WGC → DXGI → GDI，与 C# 熔断降级链同顺序），再失败才退降级循环——
@@ -1214,10 +1232,56 @@ fn worker_loop_windows(deps: LoopDeps) {
         }
     }
     if completed {
-        let auto_close = lock(&engine)
+        let (auto_close, close_game, power_action) = lock(&engine)
             .as_ref()
-            .map(|e| e.config().auto_close_when_done)
-            .unwrap_or(false);
+            .map(|e| {
+                let cfg = e.config();
+                (
+                    cfg.auto_close_when_done,
+                    cfg.close_game_when_done,
+                    cfg.power_action_when_done.trim().to_ascii_lowercase(),
+                )
+            })
+            .unwrap_or((false, false, String::new()));
+        if close_game {
+            let (_ok, msg) = crate::restart::kill_game_tree_stop_aware(|| false);
+            lock(&state).push_log("info", format!("达标完成，已自动关闭游戏：{msg}"));
+        }
+        #[cfg(target_os = "windows")]
+        match power_action.as_str() {
+            "shutdown" => {
+                let mut cmd = std::process::Command::new("shutdown");
+                v2_core::hide_console_window(&mut cmd);
+                match cmd
+                    .args([
+                        "/s",
+                        "/t",
+                        "60",
+                        "/c",
+                        "eFootball Bot 已完成全部挂机目标，60 秒后自动关机（可运行 shutdown /a 取消）",
+                    ])
+                    .spawn()
+                {
+                    Ok(_) => lock(&state).push_log(
+                        "info",
+                        "达标完成，已安排 60 秒后自动关机（可在终端运行 shutdown /a 取消）",
+                    ),
+                    Err(e) => lock(&state).push_log("warn", format!("安排自动关机失败：{e}")),
+                }
+            }
+            "sleep" => {
+                lock(&state).push_log("info", "达标完成，系统将在 60 秒后进入睡眠");
+                let _ = thread::Builder::new()
+                    .name("power-sleep-delay".into())
+                    .spawn(|| {
+                        thread::sleep(Duration::from_secs(60));
+                        let mut cmd = std::process::Command::new("rundll32.exe");
+                        v2_core::hide_console_window(&mut cmd);
+                        let _ = cmd.args(["powrprof.dll,SetSuspendState", "0,1,0"]).spawn();
+                    });
+            }
+            _ => {}
+        }
         if auto_close {
             lock(&state).push_log("info", "打完场次，自动关闭应用（AutoCloseWhenDone）");
             std::process::exit(0);

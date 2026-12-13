@@ -506,6 +506,8 @@ export interface AppConfig {
   OcrTierMigrated?: boolean;
   AutoLaunchGame?: boolean;
   AutoCloseWhenDone?: boolean;
+  CloseGameWhenDone?: boolean;
+  PowerActionWhenDone?: string;
   MinimizeToTrayOnDone?: boolean;
   FileLogEnabled?: boolean;
   MaxLogFiles?: number;
@@ -895,10 +897,23 @@ export interface LexiconOverrideStatus {
   count: number;
   version: number;
   updated_at?: string | null;
+  preview?: string[];
 }
 
 export async function lexiconOverridesStatus(): Promise<LexiconOverrideStatus> {
   return call<LexiconOverrideStatus>("lexicon_overrides_status");
+}
+
+export async function resetLexiconOverrides(): Promise<OkMessage> {
+  return call<OkMessage>("lexicon_overrides_reset");
+}
+
+export async function exportConfigSanitized(): Promise<string> {
+  return call<string>("config_export_sanitized");
+}
+
+export async function importConfigJson(rawJson: string): Promise<OkMessage> {
+  return call<OkMessage>("config_import", { raw_json: rawJson });
 }
 
 export async function openUrl(url: string): Promise<OkMessage> {

@@ -1,5 +1,6 @@
 import { botRailStats } from "../botRailStats";
 import type { RailStat } from "../botRailStats";
+import { computeMatchEta } from "../eta";
 import { resolveRecentIssue } from "../recentIssue";
 import { createUnreadLogTracker } from "../unreadLogs";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -1149,6 +1150,21 @@ export default function BotPage({
 
   // Both rail views use the same active-session slots.
   const statCells = botRailStats(status);
+  const targetMatches = (() => {
+    const sc = status?.active_scenario;
+    if (!config || !sc) return null;
+    if (sc === "intl") return config.MyLeague?.StopAfterMatches ?? null;
+    if (sc === "intlweekly") return config.Weekly?.StopAfterMatches ?? null;
+    if (sc === "intlladder") return config.AiLadder?.StopAfterMatches ?? null;
+    return null;
+  })();
+  const matchEta = status?.running
+    ? computeMatchEta({
+        matchesDone: status.matches_done,
+        targetMatches,
+        startedAtMs: status.started_at_ms,
+      })
+    : null;
   const statsBlock = (() => {
     if (!status) return <Muted>{error ?? statusError ?? "读取中…"}</Muted>;
     if (statCells.length === 0 && !status.stop_reason && !status.last_error && status.matches_done === 0) {
@@ -1158,6 +1174,11 @@ export default function BotPage({
       <div>
         {/* 2×2 统计格：对齐 C# RightStatsBox（紧凑单行，独立 memo 隔离高频刷新） */}
         <BotStatsGrid cells={statCells} />
+        {matchEta && (
+          <p className="mt-2 text-xs" style={{ color: "var(--text-secondary)" }}>
+            {matchEta.summary}
+          </p>
+        )}
         {railTab === "stats" ? (
           <>
             <p className="mt-2.5 text-xs" style={{ color: "var(--text-secondary)" }}>

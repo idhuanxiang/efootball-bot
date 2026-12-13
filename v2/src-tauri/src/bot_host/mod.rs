@@ -1132,6 +1132,23 @@ pub(crate) fn ctl_preview(ctrl: &LanControl) -> Result<PreviewFrameDto, String> 
     }
 }
 
+pub(crate) fn ctl_diag_report(ctrl: &LanControl) -> Result<String, String> {
+    let app = lock(&ctrl.state)
+        .emitter
+        .clone()
+        .ok_or_else(|| "应用句柄未就绪，无法远程生成诊断包".to_string())?;
+    let report = crate::tools::generate_diag_report_inner(
+        app.state::<BotHost>().inner(),
+        Some("LAN 远程触发".to_string()),
+    )?;
+    let name = Path::new(&report.zip_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&report.zip_path)
+        .to_string();
+    Ok(name)
+}
+
 /// 模块清单条目（直接取 `v2_bot::scenarios::MODULES`）。
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct ModuleDto {
@@ -2040,11 +2057,13 @@ impl BotHost {
             .spawn(move || {
                 let urls = lexicon_sync_urls();
                 match sync_lexicon_overrides_from_urls(&data_dir, &urls) {
-                    Ok((count, _url)) => {
-                        lock(&state).push_log(
-                            "info",
-                            format!("[词典] 启动静默同步成功：已加载 {count} 条规则"),
-                        );
+                    Ok((count, _url, changed)) => {
+                        let note = if changed {
+                            format!("[词典] 启动静默同步成功：已加载 {count} 条规则")
+                        } else {
+                            format!("[词典] 启动静默同步：已是最新（{count} 条规则）")
+                        };
+                        lock(&state).push_log("info", note);
                     }
                     Err(e) => {
                         lock(&state).push_log("warn", format!("[词典] 启动静默同步跳过：{e}"));
@@ -3010,12 +3029,12 @@ pub(crate) fn lexicon_sync_urls() -> Vec<String> {
 pub(crate) fn sync_lexicon_overrides_from_urls(
     data_dir: &Path,
     urls: &[String],
-) -> Result<(usize, String), String> {
+) -> Result<(usize, String, bool), String> {
     let mut errs = Vec::new();
     for url in urls {
         match crate::http_client::http_get_capped(url, 8, LEXICON_SYNC_MAX_BYTES) {
-            Ok(body) => match save_and_reload_lexicon_overrides(data_dir, &body) {
-                Ok(count) => return Ok((count, url.clone())),
+            Ok(body) => match save_and_reload_lexicon_overrides_checked(data_dir, &body) {
+                Ok((count, changed)) => return Ok((count, url.clone(), changed)),
                 Err(e) => errs.push(format!("{url}: {e}")),
             },
             Err(e) => errs.push(format!("{url}: {e}")),
@@ -3028,11 +3047,20 @@ pub(crate) fn sync_lexicon_overrides_from_urls(
     ))
 }
 
-pub(crate) fn save_and_reload_lexicon_overrides(data_dir: &Path, raw: &str) -> Result<usize, String> {
+pub(crate) fn save_and_reload_lexicon_overrides_checked(
+    data_dir: &Path,
+    raw: &str,
+) -> Result<(usize, bool), String> {
     let _ = v2_bot::ocr_norm::validate_lexicon_overrides_json(raw)?;
     std::fs::create_dir_all(data_dir).map_err(|e| format!("创建数据目录失败：{e}"))?;
-    let tmp = data_dir.join("lexicon-overrides.json.tmp");
     let dest = data_dir.join("lexicon-overrides.json");
+    if let Ok(existing) = std::fs::read_to_string(&dest) {
+        if existing.trim() == raw.trim() {
+            let count = v2_bot::ocr_norm::load_lexicon_overrides(data_dir)?;
+            return Ok((count, false));
+        }
+    }
+    let tmp = data_dir.join("lexicon-overrides.json.tmp");
     std::fs::write(&tmp, raw).map_err(|e| format!("写入临时词典文件失败：{e}"))?;
     if let Err(rename_err) = std::fs::rename(&tmp, &dest) {
         if let Err(copy_err) = std::fs::copy(&tmp, &dest) {
@@ -3043,7 +3071,13 @@ pub(crate) fn save_and_reload_lexicon_overrides(data_dir: &Path, raw: &str) -> R
         }
         let _ = std::fs::remove_file(&tmp);
     }
-    v2_bot::ocr_norm::load_lexicon_overrides(data_dir)
+    let count = v2_bot::ocr_norm::load_lexicon_overrides(data_dir)?;
+    Ok((count, true))
+}
+
+#[cfg(test)]
+pub(crate) fn save_and_reload_lexicon_overrides(data_dir: &Path, raw: &str) -> Result<usize, String> {
+    save_and_reload_lexicon_overrides_checked(data_dir, raw).map(|(count, _)| count)
 }
 
 /// 立即重载外部词典覆盖规则（无需重启）。
@@ -3067,8 +3101,12 @@ pub fn lexicon_overrides_reload(host: State<'_, BotHost>) -> Result<crate::tools
 pub async fn lexicon_overrides_sync(app: AppHandle) -> Result<crate::tools::OkMessage, String> {
     run_blocking(app, move |host| {
         let urls = lexicon_sync_urls();
-        let (count, _used_url) = sync_lexicon_overrides_from_urls(&host.data_dir, &urls)?;
-        let msg = if count == 0 {
+        let (count, _used_url, changed) = sync_lexicon_overrides_from_urls(&host.data_dir, &urls)?;
+        let (_c, version, _updated_at) = v2_bot::ocr_norm::lexicon_override_meta();
+        let ver_tag = if version > 0 { format!("v{version}，") } else { String::new() };
+        let msg = if !changed {
+            format!("已是最新词典补丁（{ver_tag}当前 {count} 条）")
+        } else if count == 0 {
             "在线词典补丁已同步（当前 0 条，仅使用内置词典）".to_string()
         } else {
             format!("已同步并重载在线词典补丁：{count} 条")
@@ -3082,14 +3120,27 @@ pub async fn lexicon_overrides_sync(app: AppHandle) -> Result<crate::tools::OkMe
     .await?
 }
 
+/// 清空外部词典覆盖文件并恢复仅使用内置词典。
+#[tauri::command(rename_all = "snake_case")]
+pub fn lexicon_overrides_reset(host: State<'_, BotHost>) -> Result<crate::tools::OkMessage, String> {
+    v2_bot::ocr_norm::reset_lexicon_overrides(&host.data_dir)?;
+    let msg = "已恢复默认内置词典（外部覆盖已清空）".to_string();
+    host.log("info", format!("[词典] {msg}"));
+    Ok(crate::tools::OkMessage {
+        ok: true,
+        message: msg,
+    })
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct LexiconOverrideStatus {
     pub count: usize,
     pub version: u32,
     pub updated_at: Option<String>,
+    pub preview: Vec<String>,
 }
 
-/// 返回当前生效的外部词典覆盖规则条数与版本元数据。
+/// 返回当前生效的外部词典覆盖规则条数、版本元数据与预览列表。
 #[tauri::command(rename_all = "snake_case")]
 pub fn lexicon_overrides_status() -> LexiconOverrideStatus {
     let (count, version, updated_at) = v2_bot::ocr_norm::lexicon_override_meta();
@@ -3097,7 +3148,69 @@ pub fn lexicon_overrides_status() -> LexiconOverrideStatus {
         count,
         version,
         updated_at,
+        preview: v2_bot::ocr_norm::lexicon_override_preview(20),
     }
+}
+
+pub(crate) fn sanitize_config_json(raw: &str) -> Result<String, String> {
+    let mut val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("解析配置 JSON 失败：{e}"))?;
+    if let Some(notify) = val.get_mut("Notify").and_then(|v| v.as_object_mut()) {
+        if notify.contains_key("WebhookUrl") {
+            notify.insert("WebhookUrl".into(), serde_json::Value::String(String::new()));
+        }
+    }
+    if let Some(monitor) = val.get_mut("Monitor").and_then(|v| v.as_object_mut()) {
+        if monitor.contains_key("Token") {
+            monitor.insert("Token".into(), serde_json::Value::String(String::new()));
+        }
+    }
+    serde_json::to_string_pretty(&val).map_err(|e| format!("序列化脱敏配置失败：{e}"))
+}
+
+pub(crate) fn import_config_json(data_dir: &Path, raw: &str) -> Result<String, String> {
+    let mut next = AppConfig::from_json(raw).map_err(|e| format!("配置文件格式无效：{e}"))?;
+    let path = config_path(data_dir);
+    if path.exists() {
+        if let Ok(prev) = AppConfig::load_from(&path, false) {
+            if next.notify.webhook_url.trim().is_empty() && !prev.notify.webhook_url.trim().is_empty() {
+                next.notify.webhook_url = prev.notify.webhook_url;
+            }
+            if next.monitor.token.trim().is_empty() && !prev.monitor.token.trim().is_empty() {
+                next.monitor.token = prev.monitor.token;
+            }
+        }
+        let bak = path.with_extension("json.bak");
+        let _ = std::fs::copy(&path, &bak);
+    }
+    next.save_to(&path).map_err(|e| format!("保存导入配置失败：{e}"))?;
+    Ok("配置已导入并自动保留本机密钥（如有），部分设置将在下次启动挂机时生效".to_string())
+}
+
+/// 导出脱敏后的配置 JSON（清除 WebhookUrl 与 LAN 监控 Token）。
+#[tauri::command(rename_all = "snake_case")]
+pub async fn config_export_sanitized(app: AppHandle) -> Result<String, String> {
+    run_blocking(app, move |host| {
+        let val = host.config_json();
+        let raw = serde_json::to_string_pretty(&val).map_err(|e| format!("序列化配置失败：{e}"))?;
+        sanitize_config_json(&raw)
+    })
+    .await?
+}
+
+/// 导入配置 JSON（先校验 schema，自动备份旧配置并保留本机私密字段）。
+#[tauri::command(rename_all = "snake_case")]
+pub async fn config_import(app: AppHandle, raw_json: String) -> Result<crate::tools::OkMessage, String> {
+    run_blocking(app, move |host| {
+        let _write = lock(&host.config_write);
+        let msg = import_config_json(&host.data_dir, &raw_json)?;
+        host.log("info", format!("[配置] {msg}"));
+        Ok(crate::tools::OkMessage {
+            ok: true,
+            message: msg,
+        })
+    })
+    .await?
 }
 
 

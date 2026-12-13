@@ -14,6 +14,61 @@ use std::{
 };
 use v2_bot::engine::NavigationEvent;
 
+/// Return `(working_set_mb, peak_working_set_mb)` for the current process on Windows.
+#[cfg(target_os = "windows")]
+pub(crate) fn process_memory_mb() -> Option<(f64, f64)> {
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        PageFaultCount: u32,
+        PeakWorkingSetSize: usize,
+        WorkingSetSize: usize,
+        QuotaPeakPagedPoolUsage: usize,
+        QuotaPagedPoolUsage: usize,
+        QuotaPeakNonPagedPoolUsage: usize,
+        QuotaNonPagedPoolUsage: usize,
+        PagefileUsage: usize,
+        PeakPagefileUsage: usize,
+    }
+    unsafe extern "system" {
+        fn K32GetProcessMemoryInfo(
+            process: *mut core::ffi::c_void,
+            ppsmem_counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+    let handle = unsafe { windows::Win32::System::Threading::GetCurrentProcess() };
+    let mut counters = ProcessMemoryCounters {
+        cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+        PageFaultCount: 0,
+        PeakWorkingSetSize: 0,
+        WorkingSetSize: 0,
+        QuotaPeakPagedPoolUsage: 0,
+        QuotaPagedPoolUsage: 0,
+        QuotaPeakNonPagedPoolUsage: 0,
+        QuotaNonPagedPoolUsage: 0,
+        PagefileUsage: 0,
+        PeakPagefileUsage: 0,
+    };
+    let ok = unsafe {
+        K32GetProcessMemoryInfo(handle.0, &mut counters, counters.cb)
+    };
+    if ok == 0 {
+        return None;
+    }
+    const MB: f64 = 1024.0 * 1024.0;
+    Some((
+        counters.WorkingSetSize as f64 / MB,
+        counters.PeakWorkingSetSize as f64 / MB,
+    ))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn process_memory_mb() -> Option<(f64, f64)> {
+    None
+}
+
 pub(super) struct Snapshot {
     at: DateTime<Utc>,
     status: BotStatus,
@@ -293,7 +348,12 @@ impl Snapshot {
             }
             None => "未运行".to_string(),
         };
-        let guide = format!("{public}\n最近页面或焦点变化：{last_change}\n首个异常分歧帧：{first_divergence_line}\n用户说明：{}\n停止原因：{}\n已完成 {} 场 · 截图 {} · 性能记录 {}\n运行配置：停靠 {} · 桌面流畅优先 {} · 推理 {inference_label}\n\n{summary}\n最近导航（新到旧，物品列表焦点为绝对行号，帧间隔不等于按键响应时间）\n{}\n\n最近警告和错误（新到旧，可能跨会话）\n{}\n\n按时间查 timeline.json，按帧号查 navigation.json。预览和日志独立采集，未校验为同一时刻。分享前请检查隐私。",
+        let mem = process_memory_mb();
+        let mem_label = mem.map_or_else(
+            || "未采到".to_string(),
+            |(cur, peak)| format!("当前 {cur:.1} MB / 峰值 {peak:.1} MB"),
+        );
+        let guide = format!("{public}\n最近页面或焦点变化：{last_change}\n首个异常分歧帧：{first_divergence_line}\n用户说明：{}\n停止原因：{}\n已完成 {} 场 · 截图 {} · 性能记录 {}\n运行配置：停靠 {} · 桌面流畅优先 {} · 推理 {inference_label} · 内存 {mem_label}\n\n{summary}\n最近导航（新到旧，物品列表焦点为绝对行号，帧间隔不等于按键响应时间）\n{}\n\n最近警告和错误（新到旧，可能跨会话）\n{}\n\n按时间查 timeline.json，按帧号查 navigation.json。预览和日志独立采集，未校验为同一时刻。分享前请检查隐私。",
             note.unwrap_or("无"), status.stop_reason.as_deref().unwrap_or("无"), status.matches_done,
             if has_screenshot {"有"} else {"无"}, if self.performance.is_some() {"有"} else {"无"},
             self.parking_mode, if self.desktop_smooth_mode {"开"} else {"关"},
@@ -320,6 +380,7 @@ impl Snapshot {
             "parking_mode":self.parking_mode,"desktop_smooth_mode":self.desktop_smooth_mode,
             "inference_backend":status.inference_backend_active,"inference_threads":status.inference_threads_active,
             "inference_fallback_cpu":status.inference_fallback_cpu,
+            "memory_mb": mem.map(|(cur, peak)| json!({"working_set": cur, "peak": peak})),
             "match_id":status.match_id,"config_pending":status.config_pending,"stop_reason":status.stop_reason,
             "events":events
         }));

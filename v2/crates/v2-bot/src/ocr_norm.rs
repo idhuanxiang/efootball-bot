@@ -266,6 +266,43 @@ pub fn lexicon_override_meta() -> (usize, u32, Option<String>) {
         .unwrap_or((0, 0, None))
 }
 
+/// Return up to `limit` human-readable preview lines of active external lexicon overrides.
+#[must_use]
+pub fn lexicon_override_preview(limit: usize) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let Ok(g) = overrides_store().read() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (w, r) in &g.phrase_aliases {
+        if out.len() >= limit { break; }
+        out.push(format!("别名：{w} → {r}"));
+    }
+    for item in &g.extra_lexicon {
+        if out.len() >= limit { break; }
+        out.push(format!("词表：{item}"));
+    }
+    for item in &g.never_rewrite {
+        if out.len() >= limit { break; }
+        out.push(format!("保护：{item}"));
+    }
+    out
+}
+
+/// Remove `data_dir/lexicon-overrides.json` (if present) and clear active external overrides.
+pub fn reset_lexicon_overrides(data_dir: &std::path::Path) -> Result<(), String> {
+    let path = data_dir.join("lexicon-overrides.json");
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("删除词典覆盖文件失败（{}）：{e}", path.display())),
+    }
+    *overrides_store().write().unwrap_or_else(|e| e.into_inner()) = LexiconOverrides::default();
+    Ok(())
+}
+
 /// Load optional external lexicon/phrase overrides from `data_dir/lexicon-overrides.json`.
 /// Missing file clears active overrides and returns `Ok(0)`.
 pub fn load_lexicon_overrides(data_dir: &std::path::Path) -> Result<usize, String> {
@@ -865,15 +902,17 @@ mod tests {
         .unwrap();
         assert_eq!(load_lexicon_overrides(&dir).unwrap(), 3);
         assert_eq!(lexicon_override_count(), 3);
+        assert_eq!(lexicon_override_preview(10).len(), 3);
         assert_eq!(normalize_text("赛季巡迥"), "赛季巡回");
         assert_eq!(correct_word("赛季巡回", 0.5), "赛季巡回");
         assert_eq!(correct_word("赛季退回", 0.5), "赛季退回");
         assert_eq!(correct_word("赛季巡口", 0.5), "赛季巡回");
 
-        // Clean up global overrides so other tests stay isolated.
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(load_lexicon_overrides(&dir).unwrap(), 0);
+        // Reset removes the file and clears active overrides.
+        reset_lexicon_overrides(&dir).unwrap();
+        assert!(!dir.join("lexicon-overrides.json").exists());
         assert_eq!(lexicon_override_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

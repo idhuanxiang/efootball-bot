@@ -1005,3 +1005,32 @@ fn recent_issue_filters_non_impactful_warnings_and_resets_on_new_session() {
     let err_issue = status_snapshot(&state).recent_issue.expect("error should surface");
     assert_eq!(err_issue.level, "error");
 }
+
+#[test]
+fn config_export_strips_secrets_and_import_preserves_local_secrets() {
+    let dir = std::env::temp_dir().join(format!("v2-cfg-exp-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut local = AppConfig::default();
+    local.notify.webhook_url = "https://example.com/secret-hook".into();
+    local.monitor.token = "secret-lan-token".into();
+    local.save_to(&config_path(&dir)).unwrap();
+
+    let raw_local = fs::read_to_string(config_path(&dir)).unwrap();
+    let exported = sanitize_config_json(&raw_local).unwrap();
+    assert!(!exported.contains("secret-hook"));
+    assert!(!exported.contains("secret-lan-token"));
+
+    // Import the sanitized config back: local secrets must stay preserved.
+    import_config_json(&dir, &exported).unwrap();
+    let reloaded = AppConfig::load_from(&config_path(&dir), false).unwrap();
+    assert_eq!(reloaded.notify.webhook_url, "https://example.com/secret-hook");
+    assert_eq!(reloaded.monitor.token, "secret-lan-token");
+    assert!(config_path(&dir).with_extension("json.bak").exists());
+
+    // Invalid JSON import is rejected without touching config.json.
+    assert!(import_config_json(&dir, "{bad json").is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
