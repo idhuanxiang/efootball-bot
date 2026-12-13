@@ -86,3 +86,28 @@ fn incremental_input_requires_pixel_checks_and_full_reads_invalidate_layout(
     }
     Ok(())
 }
+
+#[test]
+fn tiny_focus_transitions_preserve_fresh_words_including_reverse_order() -> Result<(), Box<dyn Error>> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let mut vision = Vision::from_models_dir(
+        root.join("src/EfootballBot/models"), Ep::Cpu,
+        VisionOptions { tier: OcrModelTier::Tiny, ..Default::default() },
+    )?;
+    assert_eq!(vision.ocr_tier(), OcrModelTier::Tiny);
+    let mut frames = Vec::new();
+    for name in ["go", "points", "schedule", "season", "info", "advice", "i"] {
+        let path = root.join("tests/EfootballBot.Tests/TestData")
+            .join(format!("user_focus_{name}.png"));
+        let (data, w, h) = load_image_bgra(&path)?;
+        let img = Bgra { data: &data, w, h, stride: w * 4 };
+        let expected = format!("{:?}", vision.recognize_frame(&img, false)?);
+        frames.push((data, w, h, expected));
+    }
+    for (data, w, h, expected) in frames.iter().chain(frames.iter().rev()) {
+        let img = Bgra { data, w: *w, h: *h, stride: *w * 4 };
+        let result = vision.recognize_frame(&img, true)?;
+        assert_eq!(&format!("{result:?}"), expected);
+    }
+    Ok(())
+}

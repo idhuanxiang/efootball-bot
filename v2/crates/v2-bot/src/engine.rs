@@ -349,7 +349,8 @@ fn transition_expectation(page: PageKind, action: &BotAction) -> Option<&'static
     match (page, action.inner()) {
         (PageKind::MainMenu, BotAction::Confirm) => Some("比赛页"),
         (PageKind::MatchHub, BotAction::Confirm) => Some("模块入口"),
-        (PageKind::MainMenu | PageKind::MatchHub,
+        (PageKind::MainMenu | PageKind::MatchHub | PageKind::LeaguePage
+            | PageKind::PointsPage | PageKind::ItemList | PageKind::DifficultyPage,
             BotAction::DpadUp | BotAction::DpadDown | BotAction::DpadLeft | BotAction::DpadRight)
             => Some("目标焦点"),
         (PageKind::HasConfirm | PageKind::FullTime | PageKind::MatchStartPage

@@ -1061,7 +1061,7 @@ fn league_item_focus(v: &BgraView<'_>, words: &[Word]) -> Option<LeagueItemFocus
 pub(crate) fn recover_league_exp_focus(
     frame: &Frame,
     words: &[Word],
-    mut read_line: impl FnMut(&v2_vision::Bgra<'_>) -> Option<Word>,
+    mut read_line: impl FnMut(&v2_vision::Bgra<'_>, bool) -> Option<Word>,
 ) -> Option<(i32, Option<bool>)> {
     let v = BgraView::from_frame(frame)?;
     // Use the empty center of the row, not the variable artwork on the left.
@@ -1114,7 +1114,20 @@ pub(crate) fn recover_league_exp_focus(
         Some(row) => row,
         None => {
             let (title, _, _) = title.crop(frame)?;
-            exp_row(&read_line(&title)?.text)?
+            let first = read_line(&title, false);
+            let parsed = first.as_ref().and_then(|word| exp_row(&word.text));
+            if parsed.is_none() || first.as_ref().is_some_and(|w| w.score > 0.0 && w.score < 0.90) {
+                // A second opinion can guide scrolling, never authorize a purchase
+                // from a label missing in the primary read.
+                if let Some(review) = read_line(&title, true) {
+                    let reviewed = exp_row(&review.text)?;
+                    if parsed.is_some_and(|r| r != reviewed) { return None; }
+                    if parsed.is_none() {
+                        return (0.94..=1.0).contains(&review.score).then_some((reviewed, None));
+                    }
+                }
+            }
+            parsed?
         }
     };
     let status = crate::match_numbers::Region {
@@ -1141,7 +1154,7 @@ pub(crate) fn recover_league_exp_focus(
     } else if priced {
         Some(false)
     } else {
-        status.crop(frame).and_then(|(crop, _, _)| read_line(&crop)).and_then(|word| {
+        status.crop(frame).and_then(|(crop, _, _)| read_line(&crop, false)).and_then(|word| {
             if word.text.contains("使用中") { Some(true) }
             else if is_price(&word.text) { Some(false) }
             else { None }
@@ -2824,7 +2837,8 @@ mod tests {
         paint_rect(&mut frame, 0.125, 0.875, 0.68, 0.84, 254, 254, 254);
         let check = |frame: &Frame, label: &str, state: &str| {
             let mut calls = 0;
-            recover_league_exp_focus(frame, &[], |crop| {
+            recover_league_exp_focus(frame, &[], |crop, review| {
+                if review { return None; }
                 calls += 1;
                 assert!((22..55).contains(&crop.h));
                 let text = if calls == 1 {
@@ -2842,6 +2856,15 @@ mod tests {
         assert_eq!(check(&frame, "经验值：4x", "使用中"), Some((6, Some(true))));
         assert_eq!(check(&frame, "经验值", "9,000"), None);
         assert_eq!(check(&frame, "经验值：4x", ""), Some((6, None)));
+        let second_opinion = |first: &str, score| {
+            recover_league_exp_focus(&frame, &[], |_, review| Some(Word {
+                text: if review { "经验值4x" } else { first }.into(),
+                x: 0., y: 0., w: 1., h: 1., score: if review { score } else { 0.82 },
+            }))
+        };
+        assert_eq!(second_opinion("经验值3x", 0.99), None);
+        assert_eq!(second_opinion("经验值", 0.90), None);
+        assert_eq!(second_opinion("经验值", 0.99), Some((6, None)));
         paint_rect(&mut frame, 0.125, 0.875, 0.51, 0.67, 254, 254, 254);
         assert_eq!(check(&frame, "经验值：4x", "9,000"), None);
     }

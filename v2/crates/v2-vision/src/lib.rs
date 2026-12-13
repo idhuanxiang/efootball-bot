@@ -985,11 +985,38 @@ fn fragment_lines(words: &[Word], max_lines: usize) -> Vec<std::ops::Range<usize
     lines
 }
 
-/// YOLO 与 OCR 共用的推理线程数：物理核数/2，夹到 2~8（核少的机器不超配）。
+/// Preserve the existing budget, but respect a smaller process affinity mask.
+/// This never changes affinity or the explicit offline benchmark override.
 fn inference_threads() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| (n.get() / 2).clamp(2, 8))
-        .unwrap_or(4)
+    let available = std::thread::available_parallelism().ok().map(|n| n.get());
+    #[cfg(windows)]
+    let mask = {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+        let (mut process, mut system) = (0usize, 0usize);
+        // SAFETY: the pseudo-handle belongs to this process and both outputs
+        // point to distinct writable DWORD_PTRs for the duration of the call.
+        let ok = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) };
+        if ok != 0 { process } else { 0 }
+    };
+    #[cfg(not(windows))]
+    let mask = 0;
+    inference_budget(available, mask)
+}
+
+fn inference_budget(available: Option<usize>, mask: usize) -> usize {
+    let budget = available.map_or(4, |n| (n / 2).clamp(2, 8));
+    // A zero mask can also mean multiple processor groups, not zero CPUs.
+    if mask == 0 { budget } else { budget.min(mask.count_ones() as usize) }
+}
+
+#[test]
+fn affinity_caps_only_the_automatic_budget() {
+    assert_eq!(inference_budget(Some(24), 0b1010_0101), 4);
+    assert_eq!(inference_budget(Some(24), 0), 8);
+    assert_eq!(inference_budget(Some(24), usize::MAX), 8);
+    assert_eq!(inference_budget(Some(8), 0xff), 4);
+    assert_eq!(inference_budget(None, 0), 4);
+    assert_eq!(inference_budget(None, 0x10), 1);
 }
 
 #[cfg(test)]

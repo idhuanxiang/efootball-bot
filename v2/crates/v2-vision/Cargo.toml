@@ -12,3 +12,6 @@ vision-svc = { path = "../../../rust/vision-svc" }
 ort = { version = "2.0.0-rc.15", features = ["load-dynamic", "directml", "cuda"] }
 jpeg-decoder = "0.3"
 v2-core = { path = "../v2-core" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }

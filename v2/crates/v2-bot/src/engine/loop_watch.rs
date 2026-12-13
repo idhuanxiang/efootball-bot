@@ -156,6 +156,20 @@ impl BotEngine {
             return Some(BotAction::Nothing);
         }
         self.wait_watch.force_read = true;
+        // Never abandon an in-flight purchase. Only the active scenario can
+        // verify that this is its optional, unsubmitted home navigation.
+        let skipped = page == PageKind::LeaguePage
+            && (pair.0.page == PageKind::PointsPage || pair.1.page == PageKind::PointsPage)
+            && self.active.is_some_and(|i| {
+                self.scenarios[i].navigation_wait_reason().is_some()
+                    && self.scenarios[i].skip_optional_navigation(obs)
+            });
+        if skipped {
+            self.wait_watch = Default::default();
+            self.wait_watch.force_read = true;
+            self.diag_logs.push(format!("[导航保护] {detail}，本场跳过未提交的可选任务"));
+            return Some(BotAction::Wait(120));
+        }
         let reset = page == PageKind::MatchHub
             && self
                 .active

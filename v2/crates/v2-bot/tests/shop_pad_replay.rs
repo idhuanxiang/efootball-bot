@@ -1,7 +1,7 @@
 mod common;
 use v2_input::{PadSink, PadState};
 use v2_vision::Capturer;
-struct Source(Option<Frame>);
+struct Source(Option<Frame>, usize);
 impl Capturer for Source {
     fn next_frame(&mut self, _: u32) -> std::io::Result<Option<Frame>> {
         Ok(self.0.take())
@@ -10,6 +10,9 @@ impl Capturer for Source {
         "offline"
     }
     fn recycle(&mut self, _: Vec<u8>) {}
+    fn discard_frames_before(&mut self, _: std::time::Instant) {
+        self.1 += 1;
+    }
 }
 #[derive(Default)]
 struct MockPad(Vec<PadState>);
@@ -29,6 +32,16 @@ use v2_vision::{load_image_bgra, Ep, Frame, Vision, VisionOptions};
 #[test]
 #[ignore = "Provide ITEM_FRAMES with first.png, three.png and four.png"]
 fn league_item_scroll() {
+    replay(false);
+}
+
+#[test]
+#[ignore = "Provide ITEM_FRAMES with first.png, three.png and four.png"]
+fn delayed_scroll_does_not_repeat_the_direction_or_confirm_3x() {
+    replay(true);
+}
+
+fn replay(delayed: bool) {
     common::ensure_ort_dylib();
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let dir = std::path::PathBuf::from(std::env::var_os("ITEM_FRAMES").unwrap());
@@ -51,7 +64,12 @@ fn league_item_scroll() {
         )
         .unwrap();
         let mut actual = Vec::new();
-        for name in ["first", "three", "four"] {
+        let frames: &[&str] = if delayed {
+            &["first", "three", "three", "four"]
+        } else {
+            &["first", "three", "four"]
+        };
+        for (i, name) in frames.iter().enumerate() {
             let (bgra, w, h) = load_image_bgra(&dir.join(format!("{name}.png"))).unwrap();
             let frame = Frame {
                 bgra,
@@ -61,10 +79,15 @@ fn league_item_scroll() {
                 dbg: String::new(),
             };
             let mut pad = MockPad::default();
-            let a = e
-                .run_step(&mut Source(Some(frame)), &mut vision, &mut pad)
-                .unwrap();
+            let mut source = Source(Some(frame), 0);
+            let a = e.run_step(&mut source, &mut vision, &mut pad).unwrap();
             println!("{tier:?} {name} {a:?} pulses={}", pad.0.len());
+            if delayed && i == 2 {
+                assert!(matches!(a, BotAction::Wait(_)));
+                assert!(pad.0.is_empty());
+                continue;
+            }
+            if i < 2 { assert!(source.1 > 0, "direction must invalidate queued captures"); }
             assert_eq!(pad.0, vec![BotEngine::action_to_pad_state(a.clone())]);
             actual.push(a);
         }

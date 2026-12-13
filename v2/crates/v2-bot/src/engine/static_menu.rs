@@ -10,6 +10,7 @@ pub(super) struct Snapshot {
     pub(super) probes: ScreenProbes,
     repeats: u8,
     refresh_ms: u128,
+    pressure: u8,
 }
 
 impl Snapshot {
@@ -19,7 +20,12 @@ impl Snapshot {
         probes: ScreenProbes,
         previous: Option<Self>,
     ) -> Self {
+        let pressure = previous.as_ref().map_or(0, |s| s.pressure);
         let mut pixels = previous.map(|s| s.pixels).unwrap_or_default();
+        // Release an oversized snapshot after a large resolution drop.
+        if pixels.capacity() > 8 * 1024 * 1024 && pixels.capacity() > frame.bgra.len().saturating_mul(3) {
+            pixels = Vec::new();
+        }
         pixels.clear();
         pixels.reserve_exact(frame.bgra.len());
         pixels.extend_from_slice(&frame.bgra);
@@ -30,6 +36,7 @@ impl Snapshot {
             probes,
             repeats: 0,
             refresh_ms: 220,
+            pressure,
         }
     }
     pub(super) fn exact_key(&mut self, frame: &Frame) -> Option<u64> {
@@ -48,6 +55,15 @@ impl Snapshot {
     }
     pub(super) fn set_cost(&mut self, cost: std::time::Duration) {
         self.refresh_ms = (cost.as_millis() * 3).clamp(120, 220);
+        // Measure actual inference latency instead of changing global CPU settings.
+        self.pressure = match cost.as_millis() {
+            80.. => self.pressure.saturating_add(1).min(3),
+            0..=40 => self.pressure.saturating_sub(1),
+            _ => self.pressure,
+        };
+    }
+    pub(super) fn under_pressure(&self) -> bool {
+        self.pressure >= 2
     }
     pub(super) fn refresh_ms(&self) -> u128 {
         if self.settled() { 120 } else { self.refresh_ms }
@@ -86,6 +102,12 @@ fn exact_layout_and_pixels_only_and_new_capture_resets_settling() {
     }
     assert_eq!(s.exact_key(&f), Some(43));
     assert_eq!(s.refresh_ms(), 120);
+    assert!(!s.under_pressure());
+    s.set_cost(std::time::Duration::from_millis(100));
+    assert!(s.under_pressure());
+    assert_eq!(s.refresh_ms(), 120);
+    s.set_cost(std::time::Duration::from_millis(25));
+    assert!(!s.under_pressure());
     let ptr = s.pixels.as_ptr();
     let mut s = s.refreshed(Default::default());
     assert_eq!(s.pixels.as_ptr(), ptr);

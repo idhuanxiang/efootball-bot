@@ -1,8 +1,30 @@
-//! Reuse only complete batches with matching shape, line order and pixels.
+//! Reuse exact crops only. Small and fallback paths require whole batches.
 //! Store even blank results to preserve alignment.
 use super::{Bgra, Line, Word};
 const LIMIT: usize = 2 * 1024 * 1024;
 const MAX_LINES: usize = 128;
+
+// Audit the first mixed frame and every 64 subsequent mixed frames.
+pub(super) struct LineReuse(Option<u8>);
+
+impl LineReuse {
+    pub(super) fn new(tiny: bool) -> Self { Self(tiny.then_some(0)) }
+    pub(super) fn enabled(&self) -> bool { self.0.is_some() }
+    pub(super) fn disable(&mut self) { self.0 = None; }
+    pub(super) fn audit_due(&mut self) -> bool {
+        let Some(left) = self.0.as_mut() else { return true; };
+        if *left == 0 { return true; }
+        *left -= 1;
+        false
+    }
+    pub(super) fn verify(&mut self, merged: &[Word], full: &[Word]) {
+        let exact = merged.len() == full.len() && merged.iter().zip(full).all(|(a, b)| {
+            a.text == b.text && [a.x, a.y, a.w, a.h, a.score].map(f32::to_bits)
+                == [b.x, b.y, b.w, b.h, b.score].map(f32::to_bits)
+        });
+        self.0 = exact.then_some(63);
+    }
+}
 
 #[derive(Default)]
 pub(super) struct MenuCache {
@@ -31,7 +53,40 @@ fn rows<'a>(frame: &'a Bgra<'_>, line: &Line) -> impl Iterator<Item = &'a [u8]> 
         &frame.data[start..start + r.w * 4]
     })
 }
+#[derive(Default)]
+pub(super) struct Scratch {
+    slots: Vec<Option<usize>>,
+    pub(super) misses: Vec<Line>,
+}
+
 impl MenuCache {
+    // Keep only indices while checking overlap. A rejected plan must not
+    // clone every matching string or allocate another recognition buffer.
+    pub(super) fn partial(&self, frame: &Bgra<'_>, lines: &[Line], scratch: &mut Scratch) -> bool {
+        scratch.slots.clear();
+        scratch.misses.clear();
+        if self.shape != (frame.w, frame.h) || lines.len() > MAX_LINES || self.entries.is_empty() {
+            return false;
+        }
+        for line in lines {
+            let hit = self.entries.iter().position(|e| self.lookup(frame, line, e).is_some());
+            if hit.is_none() {
+                scratch.misses.push(*line);
+                if scratch.misses.len() * 4 > lines.len() * 3 { return false; }
+            }
+            scratch.slots.push(hit);
+        }
+        !scratch.misses.is_empty()
+    }
+
+    pub(super) fn merge(&self, scratch: &Scratch, fresh: Vec<Word>) -> Option<Vec<Word>> {
+        if fresh.len() != scratch.misses.len() { return None; }
+        let mut fresh = fresh.into_iter();
+        scratch.slots.iter().map(|hit| match hit {
+            Some(i) => Some(self.entries.get(*i)?.word.clone()),
+            None => fresh.next(),
+        }).collect()
+    }
     pub(super) fn batch(&self, frame: &Bgra<'_>, lines: &[Line]) -> Option<Vec<Word>> {
         // Other width buckets can grow or shrink. Only the ordered inputs of
         // this inference batch must be identical, not its global offset.
@@ -175,6 +230,27 @@ fn changed_neighbour_padding_shape_and_blank_results() {
     assert!(cache.batch(&frame(&data), &lines[..1]).is_none());
     changed[2 * 52 + 4] = 1;
     assert!(cache.batch(&frame(&changed), &lines).is_none());
+    let mut scratch = Scratch::default();
+    assert!(cache.partial(&frame(&changed), &lines, &mut scratch));
+    assert_eq!(scratch.misses.len(), 1);
+    assert!(cache.merge(&scratch, vec![]).is_none());
+    let merged = cache.merge(&scratch, vec![word("新")]).unwrap();
+    assert_eq!(merged[0].text, "新");
+    assert_eq!(merged[1].text, "比赛");
+    let ptr = scratch.misses.as_ptr();
+    assert!(!cache.partial(&frame(&data), &lines, &mut scratch));
+    assert!(cache.partial(&frame(&changed), &lines, &mut scratch));
+    assert_eq!(ptr, scratch.misses.as_ptr());
+    let mut policy = LineReuse::new(true);
+    assert!(policy.audit_due());
+    policy.verify(&hits, &hits);
+    for _ in 0..63 { assert!(!policy.audit_due()); }
+    assert!(policy.audit_due());
+    let mut different = hits.clone();
+    different[1].score = 0.89;
+    policy.verify(&hits, &different);
+    assert!(!policy.enabled());
+    assert!(!LineReuse::new(false).enabled());
     let mut resized = frame(&data);
     resized.w = 11;
     assert!(cache.batch(&resized, &lines).is_none());

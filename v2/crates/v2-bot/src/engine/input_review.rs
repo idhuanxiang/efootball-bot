@@ -107,7 +107,12 @@ impl FocusReview {
             return Outcome::Proceed;
         }
         let focus = obs.focused_hub_slot.filter(|_| !obs.hub_focus_needs_retry);
-        if focus == Some(review.wanted) {
+        // An animation can leave the right slot highlighted while the carousel
+        // has already replaced its title. A timeout does not prove arrival.
+        let matches_title = review.settle.as_ref().is_none_or(|(_, title)| {
+            unique_title(obs, review.wanted).as_ref() == Some(title)
+        });
+        if focus == Some(review.wanted) && matches_title {
             return Outcome::Proceed;
         }
         if !review.waited {
@@ -164,6 +169,20 @@ mod tests {
         assert!(p.is_none());
         assert!(FocusReview::begin(MatchHub, &obs, &DpadLeft, now).is_none());
         assert!(FocusReview::begin(MatchHub, &obs, &Confirm, now).is_none());
+    }
+
+    #[test]
+    fn expired_delay_cannot_verify_a_missing_target_title() {
+        let now = Instant::now();
+        let mut obs = Observation::default();
+        obs.probes.has_pixels = true;
+        obs.focused_hub_slot = Some(0);
+        let mut watch = FocusReview::begin(MatchHub, &obs, &DpadRight, now);
+        watch.as_mut().unwrap().defer("我的联赛".into(), now);
+        obs.focused_hub_slot = Some(1);
+        assert_eq!(FocusReview::check(&mut watch, MatchHub, &obs, now), Outcome::Wait);
+        assert_eq!(FocusReview::check(&mut watch, MatchHub, &obs, now), Outcome::Unexpected);
+        assert!(watch.is_none());
     }
 
     #[test]

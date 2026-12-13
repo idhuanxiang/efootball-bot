@@ -13,6 +13,7 @@ pub(crate) struct CaptureWorker {
     requests: SyncSender<(u32, Vec<u8>)>,
     frames: Receiver<io::Result<Option<CapturedFrame>>>,
     pending: Option<Instant>,
+    discard_pending: bool,
     recycle_buf: Vec<u8>,
     last_capture_stamp: Option<FrameCaptureStamp>,
 }
@@ -60,9 +61,16 @@ impl CaptureWorker {
             requests,
             frames,
             pending: None,
+            discard_pending: false,
             recycle_buf: Vec::new(),
             last_capture_stamp: None,
         })
+    }
+
+    // A timed-out synchronous copy may finish after the input was released.
+    // Keep its request in flight, but never present its result as a new frame.
+    pub(crate) fn discard_frames_before(&mut self, cutoff: Instant) {
+        self.discard_pending |= self.pending.is_some_and(|start| start < cutoff);
     }
 
     pub(crate) fn next_frame(&mut self, timeout_ms: u32) -> io::Result<Option<Frame>> {
@@ -79,6 +87,12 @@ impl CaptureWorker {
         {
             Ok(frame) => {
                 self.pending = None;
+                if std::mem::take(&mut self.discard_pending) {
+                    if let Some((old, _)) = frame? {
+                        self.recycle_buf = old.bgra;
+                    }
+                    return Ok(None);
+                }
                 frame.map(|frame| {
                     frame.map(|(frame, stamp)| {
                         self.last_capture_stamp = stamp;
@@ -118,6 +132,7 @@ mod tests {
             requests,
             frames,
             pending: None,
+            discard_pending: false,
             recycle_buf: Vec::new(),
             last_capture_stamp: None,
         };
@@ -140,6 +155,7 @@ mod tests {
             requests,
             frames,
             pending: None,
+            discard_pending: false,
             recycle_buf: Vec::new(),
             last_capture_stamp: None,
         };
@@ -161,6 +177,33 @@ mod tests {
         assert_eq!(worker.last_capture_stamp(), Some(stamp));
         assert!(worker.next_frame(0).unwrap().is_none());
         assert_eq!(worker.last_capture_stamp(), None);
+    }
+
+    #[test]
+    fn gdi_late_copy_is_recycled_once_and_errors_still_surface() {
+        let (requests, work) = mpsc::sync_channel(1);
+        let (output, frames) = mpsc::sync_channel(1);
+        let mut worker = CaptureWorker {
+            requests, frames, pending: None, discard_pending: false,
+            recycle_buf: Vec::new(), last_capture_stamp: None,
+        };
+        let late = |id| Frame { w: 1, h: 1, stride: 4, bgra: vec![id; 4], dbg: String::new() };
+        assert!(worker.next_frame(0).unwrap().is_none());
+        work.recv().unwrap();
+        let cutoff = worker.pending.unwrap() + Duration::from_millis(1);
+        worker.discard_frames_before(cutoff);
+        worker.discard_frames_before(cutoff - Duration::from_secs(1));
+        output.send(Ok(Some((late(1), None)))).unwrap();
+        assert!(worker.next_frame(0).unwrap().is_none());
+        assert!(worker.last_capture_stamp().is_none());
+        output.send(Ok(Some((late(2), None)))).unwrap();
+        assert_eq!(worker.next_frame(0).unwrap().unwrap().bgra, vec![2; 4]);
+        assert_eq!(work.recv().unwrap().1, vec![1; 4]);
+        assert!(worker.next_frame(0).unwrap().is_none());
+        work.recv().unwrap();
+        worker.discard_frames_before(worker.pending.unwrap() + Duration::from_millis(1));
+        output.send(Err(io::Error::other("lost"))).unwrap();
+        assert!(worker.next_frame(0).is_err());
     }
 
     struct TestCapture {

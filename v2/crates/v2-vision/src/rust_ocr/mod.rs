@@ -93,6 +93,8 @@ pub(crate) struct RustOcr {
     pub(super) timings: OcrTimings,
     pool: Option<rayon::ThreadPool>,
     cache: reuse::MenuCache,
+    line_reuse: reuse::LineReuse,
+    scratch: reuse::Scratch,
     reviewer: Option<Option<Box<Recognition>>>,
     detector: Session,
     recognizer: Recognition,
@@ -185,6 +187,8 @@ impl RustOcr {
             timings: OcrTimings::default(),
             pool,
             cache: reuse::MenuCache::default(),
+            line_reuse: reuse::LineReuse::new(tiny),
+            scratch: reuse::Scratch::default(),
             reviewer: None,
             detector,
             recognizer,
@@ -295,35 +299,65 @@ impl RustOcr {
         times.lines = self.lines.len();
         times.boxes = start.elapsed().saturating_sub(times.preprocess + times.detect);
         let recognition_start = Instant::now();
-        // Keep the full-frame tensor shapes. Compacting misses into shorter batches
-        // can change ORT scores on CPUs with different vector kernels.
-        let mut pending = Vec::new();
-        let mut output = Vec::new();
-        for batch in self.lines.chunk_by(|a,b| a.padded_width == b.padded_width)
-            .flat_map(|bucket| bucket.chunks(self.profile.batch_size))
-        {
-            let cached = incremental.then(|| self.cache.batch(frame, batch)).flatten();
-            if let Some(words) = cached {
-                times.cached += batch.len();
-                output.push(words);
+        // Tiny may recognize just the changed lines. Preserve the normal path
+        // for forced reads, static menus, Small and unrelated page transitions.
+        let plan = incremental && !identical && self.line_reuse.enabled()
+            && self.cache.partial(frame, &self.lines, &mut self.scratch);
+        let mut infer = |active: &[Line], allow_batch_hits: bool| -> Result<(Vec<Word>, usize), Box<dyn Error>> {
+            let mut cached_count = 0;
+            let mut pending = Vec::new();
+            let mut output = Vec::new();
+            for batch in active.chunk_by(|a,b| a.padded_width == b.padded_width)
+                .flat_map(|bucket| bucket.chunks(self.profile.batch_size))
+            {
+                let cached = allow_batch_hits.then(|| self.cache.batch(frame, batch)).flatten();
+                if let Some(words) = cached {
+                    cached_count += batch.len();
+                    output.push(words);
+                } else {
+                    pending.push((output.len(), batch));
+                    output.push(Vec::new());
+                }
+            }
+            if let Some(pool) = self.pool.as_ref().filter(|_| pending.len() > 1) {
+                recognize_parallel(pool, frame, image, &mut self.recognizer, &mut self.tensor,
+                    &mut self.parallel_recognition, pending, &mut output)?;
             } else {
-                pending.push((output.len(), batch));
-                output.push(Vec::new());
+                for (i, batch) in pending {
+                    self.recognizer.run(frame, image, batch, &mut self.tensor, &mut output[i])?;
+                }
             }
-        }
-        if let Some(pool) = self.pool.as_ref().filter(|_| pending.len() > 1) {
-            recognize_parallel(pool, frame, image, &mut self.recognizer, &mut self.tensor,
-                &mut self.parallel_recognition, pending, &mut output)?;
+            let mut words = Vec::with_capacity(active.len());
+            for mut batch in output {
+                words.append(&mut batch);
+            }
+            if words.len() != active.len() { return Err("Missing OCR line".into()); }
+            Ok((words, cached_count))
+        };
+        let (mut words, cached) = if plan {
+            let misses = &self.scratch.misses;
+            let result = infer(misses, false).and_then(|(fresh, _)| {
+                self.cache.merge(&self.scratch, fresh).ok_or_else(|| "Incomplete OCR merge".into())
+            });
+            match result {
+                Ok(merged) if !self.line_reuse.audit_due() => (merged, self.lines.len() - misses.len()),
+                Ok(merged) => {
+                    // Different ORT batch shapes can change scores on some CPUs.
+                    // Return the control read and lock out compaction on disagreement.
+                    let full = infer(&self.lines, false)?;
+                    self.line_reuse.verify(&merged, &full.0);
+                    full
+                }
+                Err(err) => {
+                    self.line_reuse.disable();
+                    eprintln!("[v2-vision] OCR 增量识别失败，恢复原批次：{err}");
+                    infer(&self.lines, false)?
+                }
+            }
         } else {
-            for (i, batch) in pending {
-                self.recognizer.run(frame, image, batch, &mut self.tensor, &mut output[i])?;
-            }
-        }
-        let mut words = Vec::with_capacity(self.lines.len());
-        for mut batch in output {
-            words.append(&mut batch);
-        }
-        if words.len() != self.lines.len() { return Err("Missing OCR line".into()); }
+            infer(&self.lines, incremental)?
+        };
+        times.cached = cached;
         if incremental && (times.cached != self.lines.len() || self.lines.is_empty()) {
             self.cache.store(frame, &self.lines, &words, self.profile.batch_size);
         }

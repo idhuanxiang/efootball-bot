@@ -613,6 +613,10 @@ impl Capturer for GdiWorker {
         self.inner.last_capture_stamp()
     }
 
+    fn discard_frames_before(&mut self, cutoff: Instant) {
+        self.inner.discard_frames_before(cutoff);
+    }
+
     fn backend_name(&self) -> &'static str {
         "gdi"
     }

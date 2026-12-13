@@ -216,13 +216,13 @@ impl BotEngine {
             } else { interval },
             self.last_ocr_attempt_at,
         );
-        let ocr_due = force_ocr
+        let urgent = force_ocr
             || self.step_once
             || wakeup_now
             || (edge_wake && !mostly_black)
             || popup_early
-            || (input_due && ocr_changed)
-            || early;
+            || (input_due && ocr_changed);
+        let ocr_due = urgent || early;
         // Never skip a requested refresh, a match transition or a retry.
         // Leave the real OCR clock untouched on reuse: when even one pixel
         // moves on this overdue frame, the normal periodic read is due at once.
@@ -240,7 +240,11 @@ impl BotEngine {
             && !ocr_changed
             && exact.is_some();
         let retry_menu = reuse_static && self.progress.refresh_due(Instant::now());
-        let ocr_due_for_input = ocr_due || retry_menu || input_due || self.pending_ui_refresh;
+        // Never delay a changed focus. Only an unsolicited menu repaint can
+        // opt into exact crop reuse under sustained inference pressure.
+        let low_cost_wake = early && menu_woke && !urgent && !self.pending_ui_refresh
+            && self.static_ocr_pixels.as_ref().is_some_and(|s| s.under_pressure());
+        let ocr_due_for_input = (ocr_due && !low_cost_wake) || retry_menu || input_due || self.pending_ui_refresh;
         let reuse_static = reuse_static && !retry_menu;
         let ocr_due = ocr_due || (periodic && !reuse_static);
         let mut previous_menu = None;
@@ -371,9 +375,10 @@ impl BotEngine {
                 let start = Instant::now();
                 let mut attempted = false;
                 if let Some((row, in_use)) =
-                    crate::probes::recover_league_exp_focus(frame, &obs.words, |crop| {
+                    crate::probes::recover_league_exp_focus(frame, &obs.words, |crop, review| {
                         attempted = true;
-                        vision.recognize_text_line(crop).ok().flatten()
+                        if review { vision.review_tiny_line(crop) }
+                        else { vision.recognize_text_line(crop).ok().flatten() }
                     })
                 {
                     if let Some(in_use) = in_use {

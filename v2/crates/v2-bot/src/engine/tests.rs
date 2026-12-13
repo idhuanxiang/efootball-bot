@@ -17,6 +17,10 @@ fn frame_transition_policy_tracks_hub_recovery_and_dialogs_but_not_match_input()
     assert_eq!(transition_expectation(PageKind::Unknown, &BotAction::Back.with_wait(2200)), Some("上一级页面"));
     assert_eq!(transition_expectation(PageKind::FullTime, &BotAction::Confirm), Some("确认后的页面"));
     assert_eq!(transition_expectation(PageKind::InMatch, &BotAction::Back), None);
+    for page in [PageKind::LeaguePage, PageKind::PointsPage, PageKind::ItemList, PageKind::DifficultyPage] {
+        assert_eq!(transition_expectation(page, &BotAction::DpadDown.with_wait(100)), Some("目标焦点"));
+    }
+    assert_eq!(transition_expectation(PageKind::InMatch, &BotAction::DpadDown), None);
 }
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -1385,6 +1389,10 @@ fn static_ocr_reuses_only_identical_menu_pixels_and_keeps_focus_current() {
     assert!(!engine.observe_with_request(&frame, &mut vision, false).unwrap().fresh_ocr);
     engine.cfg.timing.ocr_interval_ms = 30_000;
     engine.last_ocr_attempt_at = Some(Instant::now() - Duration::from_millis(140));
+    for _ in 0..2 {
+        engine.static_ocr_pixels.as_mut().unwrap().set_cost(Duration::from_millis(100));
+    }
+    assert!(engine.static_ocr_pixels.as_ref().unwrap().under_pressure());
     // Repaint only the highlight band of the same real fixture: keep
     // the underlying tiles and all other pixels, but move the high spot.
     for y in (frame.h as usize * 14 / 100)..(frame.h as usize * 19 / 100) {
@@ -2034,6 +2042,32 @@ fn navigation_faults_monitor_only_recognized_non_transactional_menus() {
         }
         assert!(!engine.stopped && !engine.take_capture_reopen_request());
     }
+}
+
+#[test]
+fn verified_points_loop_can_skip_only_an_unsubmitted_optional_task() {
+    use BotAction::*;
+    use PageKind::*;
+    let mut cfg = AppConfig::default();
+    cfg.dry_run = false;
+    cfg.my_league.buy_exp_boost = true;
+    cfg.my_league.exp_boost_level = "4x".into();
+    let mut home = words_obs(&["比赛记录", "前往比赛", "赛程表", "赛季纪录", "兑换积分", "使用的物品", "没有正在使用的物品"]);
+    home.probes.has_pixels = true;
+    let mut engine = BotEngine::new(cfg);
+    engine.register(Box::new(crate::scenarios::MyLeagueScenario::new()));
+    assert!(engine.set_active("intl"));
+    assert_eq!(engine.scenarios[0].step(&home, &engine.cfg), Wait(1200));
+    let now = Instant::now();
+    for _ in 0..3 {
+        engine.loop_watch.pressed(LeaguePage, &home, &Confirm, now);
+        engine.loop_watch.pressed(PointsPage, &home, &Back, now);
+    }
+    assert!(engine.review_loop(LeaguePage, &home, false, now).is_none());
+    assert!(engine.scenarios[0].navigation_wait_reason().is_some());
+    assert_eq!(engine.review_loop(LeaguePage, &home, true, now), Some(Wait(120)));
+    assert!(engine.scenarios[0].navigation_wait_reason().is_none());
+    assert!(engine.wait_watch.force_read && !engine.stopped);
 }
 
 #[test]
