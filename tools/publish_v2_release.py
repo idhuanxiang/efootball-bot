@@ -140,7 +140,8 @@ def invoke(*args, allow_missing=False):
 
 
 class Publisher:
-    def __init__(self, env, args, scratch):
+    def __init__(self, env, args, scratch, *, allow_downgrade=False):
+        self.allow_downgrade = allow_downgrade
         self.repo = env["GITHUB_REPOSITORY"]
         self.github_token = env.get("GH_TOKEN", "")
         self.commit = env["GITHUB_SHA"]
@@ -333,6 +334,9 @@ class Publisher:
         old = json.loads(file.read_text(encoding="utf-8-sig"))
         new_key, old_key = version_key(self.version), version_key(old["version"])
         if old_key > new_key:
+            if self.allow_downgrade:
+                print(f"Downgrading {pointer} from {old['version']} to {self.version} (--allow-downgrade)", flush=True)
+                return ("--if-match", meta["ETag"])
             if allow_newer:
                 print(f"Keeping newer preview {old['version']} on {pointer}", flush=True)
                 return None
@@ -391,6 +395,7 @@ def main():
     parser.add_argument("--archive", type=Path, required=True)
     parser.add_argument("--seal", action="store_true", help="Record immutable asset names and SHA-256 before upload")
     parser.add_argument("--source-run-id", help="Verify the original Actions run (defaults to current run)")
+    parser.add_argument("--allow-downgrade", action="store_true", help="Explicitly allow downgrading R2 channel manifests")
     args = parser.parse_args()
     if args.seal:
         if args.source_run_id:
@@ -400,7 +405,7 @@ def main():
     source_run_id = args.source_run_id or os.environ["GITHUB_RUN_ID"]
     assets = verify_archive(args.archive, os.environ, source_run_id)
     with tempfile.TemporaryDirectory(prefix="v2-release-") as target:
-        Publisher(os.environ, assets, Path(target)).run()
+        Publisher(os.environ, assets, Path(target), allow_downgrade=args.allow_downgrade).run()
 
 
 if __name__ == "__main__":

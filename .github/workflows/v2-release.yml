@@ -3,6 +3,13 @@ name: v2 Build & Release
 on:
   push:
     tags: ['v2.*', 'v3.*']
+  workflow_dispatch:
+    inputs:
+      allow_downgrade:
+        description: 'Allow downgrading R2 channel manifests (one-time recovery only)'
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: v2-release-publish
@@ -306,4 +313,11 @@ jobs:
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           R2_PUBLIC_BASE: https://pub-e6a361994f044baaaf4850ed7c9f2449.r2.dev
         shell: bash
-        run: python tools/publish_v2_release.py --archive release-snapshot
+        env:
+          ALLOW_DOWNGRADE: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_downgrade }}
+        run: |
+          extra=()
+          if [ "${ALLOW_DOWNGRADE}" = "true" ]; then
+            extra+=(--allow-downgrade)
+          fi
+          python tools/publish_v2_release.py --archive release-snapshot "${extra[@]}"

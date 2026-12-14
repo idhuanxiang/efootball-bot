@@ -320,6 +320,46 @@ class ArchiveTests(unittest.TestCase):
         )
         self.assertEqual(prev, "v2.8.1")
 
+    def test_allow_downgrade_is_opt_in_and_uses_etag_cas(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = root / "assets"
+            assets.mkdir()
+            (assets / "EfootballBot-2.0.3.exe").write_bytes(b"exe")
+            (assets / "EfootballBot-2.0.3-x64-setup.exe").write_bytes(b"setup")
+            args = SimpleNamespace(assets=assets, notes=None)
+            env = {
+                "GITHUB_REPOSITORY": "idhuanxiang/efootball-bot",
+                "GITHUB_SHA": "a" * 40,
+                "GITHUB_REF_NAME": "v2.0.3",
+                "R2_ENDPOINT": "https://example.invalid",
+                "R2_BUCKET": "bucket",
+                "R2_PUBLIC_BASE": "https://pub.example.invalid",
+                "AWS_ACCESS_KEY_ID": "ak",
+                "AWS_SECRET_ACCESS_KEY": "sk",
+            }
+            old_feed = json.dumps({"version": "3.0.5", "file": "v2/EfootballBot-3.0.5.exe"})
+
+            def fake_aws(op, key, *cmd_args, allow_missing=False):
+                if op == "get-object":
+                    dest = Path(cmd_args[0])
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_text(old_feed, encoding="utf-8")
+                    return {"ETag": '"etag-305"'}
+                return {}
+
+            # Default refuses downgrade.
+            p_default = Publisher(env, args, root / "s1")
+            with patch.object(p_default, "aws", side_effect=fake_aws):
+                with self.assertRaisesRegex(RuntimeError, "Refusing to downgrade v2/latest.json from 3.0.5 to 2.0.3"):
+                    p_default.plan_pointer("v2/latest.json", False)
+
+            # Opt-in allows downgrade with --if-match ETag on both latest and latest-pre.
+            p_allow = Publisher(env, args, root / "s2", allow_downgrade=True)
+            with patch.object(p_allow, "aws", side_effect=fake_aws):
+                self.assertEqual(p_allow.plan_pointer("v2/latest.json", False), ("--if-match", '"etag-305"'))
+                self.assertEqual(p_allow.plan_pointer("v2/latest-pre.json", True), ("--if-match", '"etag-305"'))
+
 
 if __name__ == "__main__":
     unittest.main()
