@@ -301,6 +301,8 @@ fn status_snapshot(state: &Arc<Mutex<HostState>>) -> BotStatus {
         } else {
             None
         },
+        pending_power_action: st.pending_power_action,
+        pending_power_remaining_secs: st.pending_power_remaining_secs,
     }
 }
 
@@ -1116,6 +1118,20 @@ impl BotHost {
         status_snapshot(&self.state)
     }
 
+    /// 取消达标后待执行的关机/睡眠倒计时。
+    pub fn cancel_power_action(&self) -> BotStatus {
+        {
+            let mut st = lock(&self.state);
+            st.stop.store(true, Ordering::Release);
+            let had_pending = st.pending_power_action.take().is_some();
+            st.pending_power_remaining_secs = None;
+            if had_pending {
+                st.push_log("info", "用户已取消待执行的自动关机/睡眠倒计时");
+            }
+        }
+        status_snapshot(&self.state)
+    }
+
     pub(crate) fn navigation_history(&self) -> Vec<NavigationEvent> {
         lock(&self.state).navigation.iter().cloned().collect()
     }
@@ -1604,6 +1620,12 @@ pub async fn bot_start(app: AppHandle, scenario_id: String, resume_checkpoint: O
 #[tauri::command(rename_all = "snake_case")]
 pub async fn bot_stop(app: AppHandle) -> Result<BotStatus, String> {
     run_blocking(app, BotHost::stop).await
+}
+
+/// 取消达标后待执行的关机/睡眠倒计时。
+#[tauri::command(rename_all = "snake_case")]
+pub async fn bot_cancel_power_action(app: AppHandle) -> Result<BotStatus, String> {
+    run_blocking(app, BotHost::cancel_power_action).await
 }
 
 /// 暂停挂机。

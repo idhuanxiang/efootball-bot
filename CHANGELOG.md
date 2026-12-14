@@ -6,6 +6,11 @@
 > 本仓库自 v1.0.0 起独立维护，仅面向 Steam 国际服。v9.4.7 及更早的历史条目属于原始项目
 > （原作者 Dabao#1392，原始仓库 https://github.com/abababaaaa/efootball-bot），不在本仓库重复记录。
 
+## v2.8.4
+
+- 补齐 R7 应用内关机/睡眠倒计时界面提示与一键取消入口：`HostState` 与 `BotStatus` 新增 `pending_power_action` / `pending_power_remaining_secs`，新增 `bot_cancel_power_action` 命令与前端顶部倒计时横幅（「取消关机」/「取消睡眠」）。
+- 新增下一阶段 A/B/C 专项回放门禁（`v2_8_4_next_plan_gate` 并接入 `tools/run_v2_replay_gate.ps1`）：覆盖赛后重复帧/停机边界弹窗隔离、我的联赛 `2× → 3× → 4×` 滚动定位零误选与耗时钟位、以及过期帧/黑屏/无标签弹窗冲突零误确认。
+
 ## v2.8.3
 
 - 修复旧版手柄代理 DLL 一键升级失败（`不属于当前代理且已有备份`）的问题：早于 `.eb-installed` 收据机制投放的旧版自家代理 DLL（含 PE 头及 `xinput_proxy.ini` + `EfootballBot_Pad_v1` 双重标记）现可安全原地升级并保留原始 `.bak` 备份，同时保持对第三方未知 DLL 的严格保护；同步支持 `proxy_remove` 识别撤回旧版自家代理。

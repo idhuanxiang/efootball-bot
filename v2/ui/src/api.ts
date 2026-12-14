@@ -105,6 +105,8 @@ export interface BotStatus {
   warnings?: string[];
   /** 本次会话启动时刻（Unix 毫秒，仅运行中才有；前端据此算运行时长）。 */
   started_at_ms?: number | null;
+  pending_power_action?: "shutdown" | "sleep" | null;
+  pending_power_remaining_secs?: number | null;
 }
 
 export interface DayStatPoint {
@@ -730,6 +732,10 @@ export async function botStart(scenarioId: string, resumeCheckpoint = false): Pr
 
 export async function botStop(): Promise<BotStatus> {
   return call<BotStatus>("bot_stop");
+}
+
+export async function botCancelPowerAction(): Promise<BotStatus> {
+  return call<BotStatus>("bot_cancel_power_action");
 }
 
 export async function botPause(): Promise<BotStatus> {

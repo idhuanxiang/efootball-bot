@@ -13,19 +13,34 @@ fn owns_completion(st: &HostState, stop: &Arc<AtomicBool>) -> bool {
         && !st.collection.as_ref().is_some_and(|run| run.is_running())
 }
 
+fn clear_pending_power(st: &mut HostState) {
+    st.pending_power_action = None;
+    st.pending_power_remaining_secs = None;
+}
+
 fn wait_cancellable_delay(
     state: &Mutex<HostState>,
     stop: &Arc<AtomicBool>,
+    action_kind: &'static str,
     total_secs: u64,
     sleep_step: impl Fn(Duration),
 ) -> bool {
-    for _ in 0..total_secs {
-        if !owns_completion(&lock(state), stop) {
-            return false;
+    for elapsed in 0..total_secs {
+        let remaining = total_secs - elapsed;
+        {
+            let mut st = lock(state);
+            if !owns_completion(&st, stop) {
+                clear_pending_power(&mut st);
+                return false;
+            }
+            st.pending_power_action = Some(action_kind);
+            st.pending_power_remaining_secs = Some(remaining);
         }
         sleep_step(Duration::from_secs(1));
     }
-    owns_completion(&lock(state), stop)
+    let mut st = lock(state);
+    clear_pending_power(&mut st);
+    owns_completion(&st, stop)
 }
 
 fn after_delay_action(
@@ -64,7 +79,7 @@ pub(super) fn schedule_sleep(state: &Arc<Mutex<HostState>>, stop: &Arc<AtomicBoo
     let host = Arc::clone(state);
     let token = Arc::clone(stop);
     let result = thread::Builder::new().name("power-sleep-delay".into()).spawn(move || {
-        if !wait_cancellable_delay(&host, &token, DELAY_SECS, thread::sleep) {
+        if !wait_cancellable_delay(&host, &token, "sleep", DELAY_SECS, thread::sleep) {
             return;
         }
         if after_delay_action(
@@ -93,7 +108,7 @@ pub(super) fn schedule_shutdown(state: &Arc<Mutex<HostState>>, stop: &Arc<Atomic
     let host = Arc::clone(state);
     let token = Arc::clone(stop);
     let result = thread::Builder::new().name("power-shutdown-delay".into()).spawn(move || {
-        if !wait_cancellable_delay(&host, &token, DELAY_SECS, thread::sleep) {
+        if !wait_cancellable_delay(&host, &token, "shutdown", DELAY_SECS, thread::sleep) {
             return;
         }
         if after_delay_action(
@@ -136,21 +151,26 @@ mod tests {
         let state = Mutex::new(HostState::default());
         let stop = Arc::clone(&lock(&state).stop);
         let calls = AtomicUsize::new(0);
-        assert!(wait_cancellable_delay(&state, &stop, 5, |_| {}));
+        assert!(wait_cancellable_delay(&state, &stop, "shutdown", 5, |_| {}));
+        assert!(lock(&state).pending_power_action.is_none());
+        assert!(lock(&state).pending_power_remaining_secs.is_none());
         assert!(after_delay_action(&state, &stop, true, "fail", || {
             calls.fetch_add(1, Ordering::Relaxed);
             true
         }));
         assert_eq!(calls.load(Ordering::Relaxed), 1);
 
-        // Cancel mid-countdown: action must not run.
+        // Cancel mid-countdown: action must not run and pending countdown is cleared.
         let ticks = AtomicUsize::new(0);
-        let ok = wait_cancellable_delay(&state, &stop, 5, |_| {
+        let ok = wait_cancellable_delay(&state, &stop, "shutdown", 5, |_| {
+            assert_eq!(lock(&state).pending_power_action, Some("shutdown"));
             if ticks.fetch_add(1, Ordering::Relaxed) == 1 {
                 lock(&state).starting = true;
             }
         });
         assert!(!ok);
+        assert!(lock(&state).pending_power_action.is_none());
+        assert!(lock(&state).pending_power_remaining_secs.is_none());
         assert_eq!(ticks.load(Ordering::Relaxed), 2);
         assert!(!after_delay_action(&state, &stop, true, "fail", || {
             calls.fetch_add(1, Ordering::Relaxed);

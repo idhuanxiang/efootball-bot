@@ -118,6 +118,8 @@ pub(crate) struct HostState {
     /// 第二个 worker 线程。
     pub(super) starting: bool,
     pub(super) stopping: bool,
+    pub(super) pending_power_action: Option<&'static str>,
+    pub(super) pending_power_remaining_secs: Option<u64>,
     pub(super) updating: bool,
     pub(super) collection: Option<Arc<collection::Collector>>,
     pub(super) rotation_owner: Option<Arc<AtomicBool>>,
@@ -207,6 +209,8 @@ impl Default for HostState {
             recent_matches: VecDeque::new(),
             starting: false,
             stopping: false,
+            pending_power_action: None,
+            pending_power_remaining_secs: None,
             updating: false,
             collection: None,
             rotation_owner: None,

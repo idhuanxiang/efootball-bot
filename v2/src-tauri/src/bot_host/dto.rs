@@ -66,6 +66,9 @@ pub struct BotStatus {
     pub warnings: Vec<String>,
     /// 本次会话启动时刻（Unix 毫秒，仅运行中才有；前端据此算运行时长 hh:mm:ss）。
     pub started_at_ms: Option<i64>,
+    /// 达标后应用内可取消电源动作（`"shutdown"` / `"sleep"`）及剩余秒数。
+    pub pending_power_action: Option<&'static str>,
+    pub pending_power_remaining_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]

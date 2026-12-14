@@ -1227,3 +1227,25 @@ fn r3_host_startup_upgrades_legacy_config_once_and_guards_readonly_corrupt_and_f
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn r7_cancel_power_action_clears_countdown_and_marks_stop() {
+    let dir = std::env::temp_dir().join(format!("eb-r7-cancel-test-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let host = BotHost::with_data_dir(dir.clone());
+    {
+        let mut st = lock(&host.state);
+        st.stop.store(false, Ordering::Release);
+        st.pending_power_action = Some("shutdown");
+        st.pending_power_remaining_secs = Some(42);
+    }
+    assert_eq!(host.status().pending_power_action, Some("shutdown"));
+    assert_eq!(host.status().pending_power_remaining_secs, Some(42));
+
+    let after = host.cancel_power_action();
+    assert_eq!(after.pending_power_action, None);
+    assert_eq!(after.pending_power_remaining_secs, None);
+    assert!(lock(&host.state).stop.load(Ordering::Acquire));
+    assert!(host.logs(20).into_iter().any(|l| l.message.contains("取消待执行的自动关机/睡眠倒计时")));
+    let _ = fs::remove_dir_all(&dir);
+}

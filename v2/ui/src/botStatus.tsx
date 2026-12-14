@@ -73,6 +73,8 @@ export function sameBotStatus(a: BotStatus | null, b: BotStatus | null): boolean
     a.hotkey_available === b.hotkey_available &&
     a.maxed_count === b.maxed_count &&
     a.division === b.division &&
+    a.pending_power_action === b.pending_power_action &&
+    a.pending_power_remaining_secs === b.pending_power_remaining_secs &&
     a.rating === b.rating &&
     a.started_at_ms === b.started_at_ms &&
     (a.warnings ?? []).length === (b.warnings ?? []).length &&

@@ -5,7 +5,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { MotionProvider, useMotion } from "./motion";
 import { ThemeProvider } from "./theme";
 import { BotEventProvider } from "./events";
-import { BotStatusProvider } from "./botStatus";
+import { BotStatusProvider, useBotStatus } from "./botStatus";
 import {
   EventToastBridge,
   ToastProvider,
@@ -13,6 +13,7 @@ import {
 } from "./components/toast";
 import {
   applyUpdate,
+  botCancelPowerAction,
   friendlyInvokeError,
   padBackendStatus,
   previewDwmSetVisible,
@@ -507,6 +508,8 @@ function Shell() {
   const [proxyUpdatePrompt, setProxyUpdatePrompt] = useState<ProxyUpdatePrompt | null>(null);
   const proxyCheckedRef = useRef(false);
   const { reduced } = useMotion();
+  const { status, updateStatus } = useBotStatus();
+  const [cancellingPower, setCancellingPower] = useState(false);
 
   useEffect(() => {
     if (proxyCheckedRef.current) return;
@@ -579,6 +582,28 @@ function Shell() {
           className={page === "home" ? "" : "flex h-full min-h-0 flex-1 flex-col"}
           style={page === "home" ? { padding: "18px 20px" } : undefined}
         >
+          {status?.pending_power_action ? (
+            <div className="mb-3 flex items-center justify-between gap-3 rounded-lg border border-amber-400/40 bg-amber-500/15 px-3.5 py-2 text-xs text-amber-100">
+              <span>
+                {status.pending_power_action === "shutdown" ? "挂机已达标，将在 " : "挂机已达标，将在 "}
+                <b>{status.pending_power_remaining_secs ?? 0}</b>{" "}
+                {status.pending_power_action === "shutdown" ? "秒后自动关机（非强制）" : "秒后进入睡眠"}
+              </span>
+              <button
+                type="button"
+                disabled={cancellingPower}
+                onClick={() => {
+                  setCancellingPower(true);
+                  void botCancelPowerAction()
+                    .then((next) => updateStatus(next))
+                    .finally(() => setCancellingPower(false));
+                }}
+                className="rounded border border-amber-300/50 bg-amber-500/25 px-2.5 py-1 font-medium text-amber-50 hover:bg-amber-500/40 disabled:opacity-50"
+              >
+                {status.pending_power_action === "shutdown" ? "取消关机" : "取消睡眠"}
+              </button>
+            </div>
+          ) : null}
           <AnimatePresence mode="wait">
             <motion.div
               key={page}
