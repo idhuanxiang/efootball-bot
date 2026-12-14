@@ -299,7 +299,7 @@ pub(super) struct WindowsTickState {
 #[cfg(target_os = "windows")]
 use super::worker_pad::{
     proxy_diagnostic, restore_pads_logged, SteamGuardedPad, WorkerPad, PROXY_SEEN_CHECK_DELAY,
-    PROXY_SEEN_FRESH_MS,
+    PROXY_SEEN_FIRST_CHECK_DELAY, PROXY_SEEN_FRESH_MS,
 };
 
 
@@ -848,7 +848,7 @@ fn worker_loop_windows(deps: LoopDeps) {
             pad_backend,
             PadBackendKind::XInputProxy | PadBackendKind::Unknown(_)
         ) {
-            Some(Instant::now() + PROXY_SEEN_CHECK_DELAY)
+            Some(Instant::now() + PROXY_SEEN_FIRST_CHECK_DELAY)
         } else {
             None
         },
@@ -1068,6 +1068,7 @@ fn worker_loop_windows_tick(
     let mut engine_stopped = false;
     let mut recorder = checkpoint::Recorder::new(tick.collection.is_none() && lock(state).rotation_owner.is_none());
     let mut last_step_errored = false;
+    let mut consecutive_tick_errors: u32 = 0;
     // G31 心跳：每 30 分钟写一行（只写文件，不进内存环），定位死亡时间。
     let mut last_heartbeat = Instant::now();
     let reason = loop {
@@ -1568,12 +1569,23 @@ fn worker_loop_windows_tick(
                     }
                 }
                 // 成功时 `run_step` 自带 200ms 取帧超时做节拍，不再补睡；
-                // 报错时退避一拍再继续。
+                // 连续报错时渐进退避（上限 1s，分段响应停机信号），恢复正常拍立即归零。
                 if had_error {
-                    thread::sleep(TICK_INTERVAL);
+                    consecutive_tick_errors = consecutive_tick_errors.saturating_add(1);
+                    let wait_ms = error_backoff_ms(consecutive_tick_errors);
+                    let mut slept = 0u64;
+                    while slept < wait_ms && !stop.load(Ordering::Acquire) {
+                        let slice = (wait_ms - slept).min(50);
+                        thread::sleep(Duration::from_millis(slice));
+                        slept += slice;
+                    }
+                } else {
+                    consecutive_tick_errors = 0;
                 }
             }
             Err(e) => {
+                pad.panic_release();
+                drop(tick.parker.take());
                 lock(state).note_error(format!(
                     "后台线程 panic（已捕获，挂机停止）：{}",
                     panic_payload(&e)
@@ -1583,6 +1595,31 @@ fn worker_loop_windows_tick(
         }
     };
     (engine_stopped, reason)
+}
+
+fn error_backoff_ms(consecutive_errors: u32) -> u64 {
+    match consecutive_errors {
+        0..=2 => TICK_INTERVAL.as_millis() as u64,
+        3 => 350,
+        4 => 600,
+        _ => 1_000,
+    }
+}
+
+#[cfg(test)]
+mod worker_stability_tests {
+    use super::error_backoff_ms;
+
+    #[test]
+    fn progressive_error_backoff_caps_at_1000ms() {
+        assert_eq!(error_backoff_ms(0), 200);
+        assert_eq!(error_backoff_ms(1), 200);
+        assert_eq!(error_backoff_ms(2), 200);
+        assert_eq!(error_backoff_ms(3), 350);
+        assert_eq!(error_backoff_ms(4), 600);
+        assert_eq!(error_backoff_ms(5), 1_000);
+        assert_eq!(error_backoff_ms(20), 1_000);
+    }
 }
 
 // ---------------------------------------------------------------------------

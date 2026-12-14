@@ -67,6 +67,27 @@ export function formatStandardRuntimeLog(entry: { level: string; message: string
   if (!tag) {
     const page = /^界面：(.+)（OCR \d+ 词 \/ YOLO \d+ 框）$/.exec(body);
     if (page) return `[界面] 当前画面：${page[1]}`;
+    const started = /^启动场景 (\S+)$/.exec(body);
+    if (started && recentModuleNames[started[1]]) {
+      return `[${recentModuleNames[started[1]]}] 开始挂机`;
+    }
+    const handoff = /^接力：切换到场景\s+(\S+)$/.exec(body);
+    if (handoff) {
+      return `[任务接力] 切换到 ${recentModuleNames[handoff[1]] ?? handoff[1]}`;
+    }
+    if (/^=== 会话结束：/.test(body)) {
+      return `[停止] ${formatSessionEndBody(body)}`;
+    }
+    if (/^(?:达标完成，60 秒后|用户已取消待执行的自动关机)/.test(body)) {
+      return `[电源] ${body}`;
+    }
+  }
+  if (tag === "[MatchSession]") {
+    const m = /^比赛开始：.+（本进程第\s*(\d+)\s*场，场景\s+([^）]+)）$/.exec(body);
+    if (m) {
+      const name = recentModuleNames[m[2]] ?? m[2];
+      return `[比赛] 第 ${m[1]} 场开始（${name}）`;
+    }
   }
   return original;
 }
@@ -155,7 +176,7 @@ function summarizeRecent(event: RecentEvent): { tag: string; body: string } | nu
   if (levelRank(event.level) < 3) {
     if (
       tag === "[词典]" ||
-      /^(?:界面：|当前画面：识别中|检测到仍被禁用的真实手柄|热更新已应用：|=== 会话开始：|已停止$|场景请求停止$|右栏宽度已保存|配置已保存|检测到 \d+ 张显卡|游戏静音|取消静音|LAN 监控|等待 eFootball 窗口打开|以下配置需重启挂机才生效)/.test(body)
+      /^(?:界面：|当前画面：识别中|检测到仍被禁用的真实手柄|热更新已应用：|=== 会话开始：|已停止$|场景请求停止$|右栏宽度已保存|配置已保存|检测到 \d+ 张显卡|游戏静音|取消静音|已静音游戏|已恢复游戏音频状态|游戏音频会话原本已静音|无需取消静音|重启后游戏静音：|LAN 监控|等待 eFootball 窗口打开|以下配置需重启挂机才生效)/.test(body)
     ) {
       return null;
     }
@@ -176,6 +197,12 @@ function summarizeRecent(event: RecentEvent): { tag: string; body: string } | nu
     if (/^=== 会话结束：/.test(body)) {
       return { tag: "[停止]", body: formatSessionEndBody(body) };
     }
+    if (tag === "[停止]" && /^(?:UserStop|EngineStop|GameWindowGone|SteamAccountChanged|WorkerPanic)/.test(body)) {
+      return { tag: "[停止]", body };
+    }
+    if (/^(?:达标完成，60 秒后|用户已取消待执行的自动关机)/.test(body)) {
+      return { tag: "[电源]", body };
+    }
   } else if (
     (tag === "[词典]" && /启动静默同步跳过/.test(body)) ||
     /(?:最小化到托盘失败|对局未归档|虚拟显示器不可用，已回退|停靠失败（继续前台挂机）|自动拉起游戏失败（挂机继续）|等待首张可用画面)/.test(body)
@@ -184,6 +211,10 @@ function summarizeRecent(event: RecentEvent): { tag: string; body: string } | nu
   }
   const matchStarted = /^比赛开始：.*本进程第\s*(\d+)\s*场/.exec(body);
   if (matchStarted) return { tag: "[比赛]", body: `第 ${matchStarted[1]} 场开始` };
+  if (tag === "[比赛]") {
+    const simplified = /^(第\s*\d+\s*场开始)/.exec(body);
+    if (simplified) return { tag: "[比赛]", body: simplified[1] };
+  }
   const stopReason = /^停止挂机：(.+)$/.exec(body);
   if (stopReason) return { tag: "[停止]", body: stopReason[1] };
   return { tag: withModule, body };

@@ -4,7 +4,9 @@ use super::*;
 #[cfg(target_os = "windows")]
 use super::worker::WindowsTickState;
 
-/// R1-① XInputProxy 看门狗：会话开始后多久查一次 `proxy_seen`，以及“新鲜”的判定窗口。
+/// R1-① XInputProxy 看门狗：首次检查与后续周期检查 `proxy_seen` 的间隔，以及“新鲜”的判定窗口。
+#[cfg(target_os = "windows")]
+pub(super) const PROXY_SEEN_FIRST_CHECK_DELAY: Duration = Duration::from_secs(10);
 #[cfg(target_os = "windows")]
 pub(super) const PROXY_SEEN_CHECK_DELAY: Duration = Duration::from_secs(30);
 #[cfg(target_os = "windows")]

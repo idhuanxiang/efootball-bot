@@ -140,3 +140,36 @@ test("homepage translates session end, formats match milestones, and filters plu
     ],
   );
 });
+
+test("standard simplifies session/match/power milestones and recent events hide R8 audio noise", () => {
+  assert.equal(
+    format({ level: "info", message: "[MatchSession] 比赛开始：M1（本进程第 2 场，场景 intlweekly）" }),
+    "[比赛] 第 2 场开始（每周活动）",
+  );
+  assert.equal(
+    format({ level: "info", message: "=== 会话结束：原因=EngineStop 场次=5 ===" }),
+    "[停止] 任务完成，自动停止（本轮 5 场）",
+  );
+  assert.equal(
+    format({ level: "info", message: "达标完成，60 秒后执行关机（应用内倒计时）。启动新任务会取消本次关机" }),
+    "[电源] 达标完成，60 秒后执行关机（应用内倒计时）。启动新任务会取消本次关机",
+  );
+
+  const event = (sec, message, level = "info") => ({
+    ts: `2026-12-10T22:09:${sec}.000000+08:00`, message, level,
+  });
+  const rows = recentRuntimeRows([
+    event(40, "用户已取消待执行的自动关机/睡眠倒计时"),
+    event(35, "已恢复游戏音频状态（取消静音 1 个会话）"),
+    event(30, "游戏音频会话原本已静音或状态不可读，未改动"),
+    event(25, "已静音游戏（1 个音频会话）"),
+    event(20, "启动场景 intl"),
+  ]);
+  assert.deepEqual(
+    rows.map(({ tag, message }) => [tag, message]),
+    [
+      ["[电源]", "用户已取消待执行的自动关机/睡眠倒计时"],
+      ["[我的联赛]", "开始挂机"],
+    ],
+  );
+});

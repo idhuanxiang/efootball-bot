@@ -14,8 +14,17 @@ pub(super) struct RetryPolicy {
 }
 
 impl RetryPolicy {
+    pub(super) fn cooldown(&self) -> Duration {
+        match self.failures {
+            0..=2 => Duration::from_secs(5),
+            3 => Duration::from_secs(10),
+            4 => Duration::from_secs(20),
+            _ => Duration::from_secs(30),
+        }
+    }
+
     pub(super) fn ready(&self, now: Instant) -> bool {
-        self.last_attempt.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(5))
+        self.last_attempt.is_none_or(|t| now.saturating_duration_since(t) >= self.cooldown())
     }
 
     pub(super) fn begin(&mut self, now: Instant) {
@@ -206,5 +215,29 @@ mod tests {
             |_| Err(io::Error::other("capture failed")),
         );
         assert_eq!(failed.unwrap_err().to_string(), "capture failed");
+    }
+
+    #[test]
+    fn adaptive_backoff_caps_at_30s_and_resets_after_recovery() {
+        let mut p = RetryPolicy::default();
+        let t0 = Instant::now();
+        p.begin(t0);
+        for _ in 0..3 {
+            assert_eq!(p.cooldown(), Duration::from_secs(5));
+            p.failed();
+        }
+        assert_eq!(p.cooldown(), Duration::from_secs(10));
+        assert!(!p.ready(t0 + Duration::from_secs(9)));
+        assert!(p.ready(t0 + Duration::from_secs(10)));
+
+        p.failed();
+        assert_eq!(p.cooldown(), Duration::from_secs(20));
+        p.failed();
+        assert_eq!(p.cooldown(), Duration::from_secs(30));
+        p.failed();
+        assert_eq!(p.cooldown(), Duration::from_secs(30));
+
+        p.recovered();
+        assert_eq!(p.cooldown(), Duration::from_secs(5));
     }
 }
