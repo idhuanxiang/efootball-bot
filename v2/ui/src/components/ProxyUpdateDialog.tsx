@@ -68,7 +68,7 @@ export function ProxyUpdateDialog({
           {reason}
         </p>
         <p className="mt-2 text-xs leading-relaxed" style={{ color: "var(--text-muted)" }}>
-          新版代理支持「仅在挂机激活期间接管 Steam Input、停机立即原子还原原 hook 字节」，以及完整的 System32 兼容回退链。
+          新版代理仅在挂机期间临时接管手柄输入，停止挂机后立即恢复真实手柄，并支持完整的系统兼容回退。
         </p>
         {gameRunning ? (
           <div className="mt-3">

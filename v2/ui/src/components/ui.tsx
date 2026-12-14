@@ -415,7 +415,10 @@ export function SettingRow({
         ) : null}
       </div>
       {desc ? (
-        <div className="mt-0.5 max-w-[680px] break-words text-xs leading-5" style={{ color: "var(--text-secondary)" }}>
+        <div
+          className={`mt-0.5 break-words text-xs leading-5 ${stack ? "max-w-[56rem]" : "max-w-[680px]"}`}
+          style={{ color: "var(--text-secondary)" }}
+        >
           {desc}
         </div>
       ) : null}

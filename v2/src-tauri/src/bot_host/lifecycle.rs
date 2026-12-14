@@ -323,6 +323,8 @@ impl BotHost {
             st.warnings = warnings;
             st.session_start = Some(SystemTime::now());
             st.session_terminal_written = false;
+            st.pending_power_action = None;
+            st.pending_power_remaining_secs = None;
             st.push_log_full(
                 "info",
                 LogFields {
@@ -415,7 +417,8 @@ impl BotHost {
             let registered = self.register_hotkey(&engine);
             let muted_ok = if mute_game && check_cancel(&lock(&self.state)).is_ok() {
                 let (ok, msg) = audio::set_game_muted(true);
-                self.log(if ok { "info" } else { "warn" }, msg);
+                let level = if ok || msg.contains("原本已静音") { "info" } else { "warn" };
+                self.log(level, msg);
                 ok
             } else {
                 false
@@ -507,6 +510,11 @@ impl BotHost {
     }
 
     pub(super) fn stop_game_session(&self) -> BotStatus {
+        {
+            let mut st = lock(&self.state);
+            st.pending_power_action = None;
+            st.pending_power_remaining_secs = None;
+        }
         let status = stop_inner(&self.state, &self.notify);
         // The active startup/worker still owns resources. Do not restore
         // physical devices from a stop request that has not finished.

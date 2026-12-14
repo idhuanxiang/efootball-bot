@@ -89,7 +89,7 @@ export default function FeedbackPage({
         </div>
         {msg ? (
           <p
-            className="mt-3 break-all text-sm"
+            className="mt-3 break-words text-sm"
             style={{ color: "var(--text-secondary)" }}
           >
             {msg}

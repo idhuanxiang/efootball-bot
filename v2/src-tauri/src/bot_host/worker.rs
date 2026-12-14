@@ -1006,10 +1006,12 @@ fn worker_loop_windows(deps: LoopDeps) {
         // 引擎不会自停到这里）。
         #[cfg(target_os = "windows")]
         {
-            let minimize_to_tray = lock(&engine)
-                .as_ref()
-                .map(|e| e.config().minimize_to_tray_on_done)
-                .unwrap_or(false);
+            let has_pending_power = matches!(power_action.as_str(), "shutdown" | "sleep");
+            let minimize_to_tray = !has_pending_power
+                && lock(&engine)
+                    .as_ref()
+                    .map(|e| e.config().minimize_to_tray_on_done)
+                    .unwrap_or(false);
             if minimize_to_tray {
                 // 先把 AppHandle 克隆出来再 match（match  scrutinee 里的临时
                 // 锁守卫会活到整个 match 结束，臂内再 lock(&state) 会死锁）。

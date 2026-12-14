@@ -36,8 +36,8 @@ import TutorialPage from "./pages/TutorialPage";
 import LegalPage from "./pages/LegalPage";
 import ToolsPage from "./pages/ToolsPage";
 import type {
-  FeedbackTab,
-  GithubTab,
+  DiagnosticsTab,
+  NetworkTab,
   SettingsTab,
   ToolItem,
   UpdateTab,
@@ -501,9 +501,9 @@ function Shell() {
   const [focusSwapTutorial, setFocusSwapTutorial] = useState(false);
   const [toolItem, setToolItem] = useState<ToolItem>("settings");
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("anti");
+  const [networkTab, setNetworkTab] = useState<NetworkTab>("ping");
+  const [diagnosticsTab, setDiagnosticsTab] = useState<DiagnosticsTab>("logs");
   const [updateTab, setUpdateTab] = useState<UpdateTab>("auto");
-  const [githubTab, setGithubTab] = useState<GithubTab>("accel");
-  const [feedbackTab, setFeedbackTab] = useState<FeedbackTab>("diag");
   const [themeOpen, setThemeOpen] = useState(false);
   const [proxyUpdatePrompt, setProxyUpdatePrompt] = useState<ProxyUpdatePrompt | null>(null);
   const proxyCheckedRef = useRef(false);
@@ -535,16 +535,16 @@ function Shell() {
     item: ToolItem,
     opts?: {
       settingsTab?: SettingsTab;
+      networkTab?: NetworkTab;
+      diagnosticsTab?: DiagnosticsTab;
       updateTab?: UpdateTab;
-      githubTab?: GithubTab;
-      feedbackTab?: FeedbackTab;
     },
   ) => {
     setToolItem(item);
     if (opts?.settingsTab) setSettingsTab(opts.settingsTab);
+    if (opts?.networkTab) setNetworkTab(opts.networkTab);
+    if (opts?.diagnosticsTab) setDiagnosticsTab(opts.diagnosticsTab);
     if (opts?.updateTab) setUpdateTab(opts.updateTab);
-    if (opts?.githubTab) setGithubTab(opts.githubTab);
-    if (opts?.feedbackTab) setFeedbackTab(opts.feedbackTab);
     setPage("tools");
   };
 
@@ -552,7 +552,7 @@ function Shell() {
 
   return (
     <ToastProvider>
-      <EventToastBridge onGoLogs={() => goTools("logs")} />
+      <EventToastBridge onGoLogs={() => goTools("diagnostics", { diagnosticsTab: "logs" })} />
       <StartupUpdateWatcher onGoUpdate={goUpdate} />
       <div className="app-shell flex h-full flex-col">
       {/*
@@ -583,9 +583,11 @@ function Shell() {
           style={page === "home" ? { padding: "18px 20px" } : undefined}
         >
           {status?.pending_power_action ? (
-            <div className="mb-3 flex items-center justify-between gap-3 rounded-lg border border-amber-400/40 bg-amber-500/15 px-3.5 py-2 text-xs text-amber-100">
+            <div
+              className={`mb-3 flex items-center justify-between gap-3 rounded-lg border border-amber-400/40 bg-amber-500/15 px-3.5 py-2 text-xs text-amber-100 ${page === "home" ? "" : "mx-4 mt-3"}`}
+            >
               <span>
-                {status.pending_power_action === "shutdown" ? "挂机已达标，将在 " : "挂机已达标，将在 "}
+                挂机已达标，将在{" "}
                 <b>{status.pending_power_remaining_secs ?? 0}</b>{" "}
                 {status.pending_power_action === "shutdown" ? "秒后自动关机（非强制）" : "秒后进入睡眠"}
               </span>
@@ -645,12 +647,12 @@ function Shell() {
                     onItemChange={setToolItem}
                     settingsTab={settingsTab}
                     onSettingsTabChange={setSettingsTab}
+                    networkTab={networkTab}
+                    onNetworkTabChange={setNetworkTab}
+                    diagnosticsTab={diagnosticsTab}
+                    onDiagnosticsTabChange={setDiagnosticsTab}
                     updateTab={updateTab}
                     onUpdateTabChange={setUpdateTab}
-                    githubTab={githubTab}
-                    onGithubTabChange={setGithubTab}
-                    feedbackTab={feedbackTab}
-                    onFeedbackTabChange={setFeedbackTab}
                     onGoUpdate={goUpdate}
                   />
                 </ErrorBoundary>

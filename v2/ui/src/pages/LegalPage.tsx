@@ -27,7 +27,7 @@ export default function LegalPage() {
     <PageContainer maxWidth={760}>
       <Card>
         <SectionTitle>法律与隐私</SectionTitle>
-        <Muted>使用条款、数据说明与第三方许可。最后更新：2026-12-04。</Muted>
+        <Muted>使用条款、数据说明与第三方许可。最后更新：2026-12-14。</Muted>
       </Card>
 
       <Card>
@@ -79,7 +79,7 @@ export default function LegalPage() {
         <SectionTitle>第三方组件与许可</SectionTitle>
         <div className="mt-3 flex flex-col gap-3">
           <Block title="开源组件">
-            本项目使用 ONNX Runtime、PP-OCR、YOLO、ViGEmBus、WPF-UI、Vortice、SharpPcap 等开源组件与模型。其版权与许可归各自项目所有，遵循原始许可协议，完整许可见各上游仓库。
+            本项目使用 Tauri、React、ONNX Runtime、PP-OCR、YOLO、ViGEmBus 等开源组件与模型。其版权与许可归各自项目所有，遵循原始许可协议，完整许可见各上游仓库。
           </Block>
           <Block title="游戏本体">
             本项目不提供、不分发、不修改游戏本体及其资源文件；ViGEmBus 驱动由内置官方安装器按需安装。
@@ -98,9 +98,6 @@ export default function LegalPage() {
           </Block>
           <Block title="问题与反馈">
             github.com/idhuanxiang/efootball-bot/issues
-          </Block>
-          <Block title="维护者">
-            维护者 Henry · 原始作者 Dabao#1392
           </Block>
           <p className="text-xs" style={{ color: "var(--text-muted)" }}>
             本页为风险披露与使用说明，不构成法律意见。

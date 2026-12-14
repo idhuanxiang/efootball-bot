@@ -163,17 +163,17 @@ function LexiconOverridesControl({
         onChange={onToggleAutoSync}
       />
       {lexStatus?.preview && lexStatus.preview.length > 0 && (
-        <details className="w-full max-w-xs text-right text-xs" style={{ color: "var(--text-muted)" }}>
+        <details className="w-full max-w-md text-right text-xs" style={{ color: "var(--text-muted)" }}>
           <summary className="cursor-pointer select-none">查看生效词条（前 {lexStatus.preview.length} 条）</summary>
           <ul className="mt-1 space-y-0.5 text-left" style={{ color: "var(--text-secondary)" }}>
             {lexStatus.preview.map((item, idx) => (
-              <li key={idx} className="break-all">{item}</li>
+              <li key={idx} className="break-words">{item}</li>
             ))}
           </ul>
         </details>
       )}
       {msg && (
-        <span className="max-w-xs break-all text-right text-xs" style={{ color: "var(--text-muted)" }}>
+        <span className="max-w-md break-words text-right text-xs" style={{ color: "var(--text-muted)" }}>
           {msg}
         </span>
       )}

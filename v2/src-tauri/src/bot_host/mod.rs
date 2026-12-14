@@ -1420,7 +1420,12 @@ impl BotHost {
                             st.game_muted_by_bot = false;
                         }
                     }
-                    self.log(if ok { "info" } else { "warn" }, msg);
+                    let level = if ok || msg.contains("原本已静音") || msg.contains("无需取消静音") {
+                        "info"
+                    } else {
+                        "warn"
+                    };
+                    self.log(level, msg);
                 }
             } else if cfg.audio.mute_game {
                 // 未运行时拨开：只记原版日志行，开始挂机后自动生效。

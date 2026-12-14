@@ -1387,7 +1387,7 @@ export default function BotPage({
                 {stopReport && busy !== "manual-stop" && <FeedbackResult key={stopReport.zip_path} report={stopReport} />}
                 {manualStopMsg ? (
                   <p
-                    className="mt-2 break-all text-sm"
+                    className="mt-2 break-words text-sm"
                     style={{ color: "var(--text-secondary)" }}
                   >
                     {manualStopMsg}

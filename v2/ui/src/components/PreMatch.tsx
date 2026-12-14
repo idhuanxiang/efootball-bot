@@ -71,7 +71,7 @@ export const PreMatch = memo(function PreMatch() {
         </GhostButton>
       </div>
       <p
-        className="mt-3 break-all rounded-lg px-3 py-2 text-sm"
+        className="mt-3 break-words rounded-lg px-3 py-2 text-sm"
         style={{
           background: "var(--side-left)",
           border: "1px solid var(--border)",

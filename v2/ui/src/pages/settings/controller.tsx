@@ -36,7 +36,7 @@ export function controllerRows({
       section: "手柄",
       title: "手柄后端",
       stack: true,
-      desc: "进程内代理：不创建设备、不占 XInput 槽位，按键只出现在目标游戏进程里，前台其他应用收不到；需要把 xinput1_3.dll 放到游戏 Binaries\\Win64（下方按钮可直接投放）。ViGEmBus 托管：传统方式，会占用玩家 1，真实手柄需要让位。切换后下次开始挂机生效。",
+      desc: "进程内代理：不占真实手柄槽位，仅向目标游戏进程输入，其他应用不受影响；需将 xinput1_3.dll 投放到游戏 Binaries\\Win64 目录。ViGEmBus 接管：创建虚拟 Xbox 360 手柄并占用玩家 1。切换后下次开始挂机生效。",
       keywords: "手柄 后端 代理 vigem xinput pad",
       paths: ["Pad.Backend"],
       render: (d, p) => (
@@ -90,7 +90,7 @@ export function controllerRows({
               onChange={setGameDir}
               ariaLabel="游戏目录（手动输入）"
               placeholder="游戏目录（留空自动定位，如 …\Binaries\Win64）"
-              widthClass="w-72 min-w-0 max-w-full"
+              widthClass="min-w-[260px] flex-1 max-w-[380px]"
             />
             <GhostButton
               disabled={padBusy !== null}
@@ -143,13 +143,12 @@ export function controllerRows({
             </span>
           ) : null}
           <span className="text-sec max-w-full text-left text-xs leading-5">
-            <span className="block font-medium">投放代理失败或手柄没反应？</span>
+            <span className="block font-medium">常见问题排查</span>
             <span className="block">
-              如果提示找不到目录或无法写入，先检查游戏目录和写入权限。
+              • 找不到目录或无法写入：请检查游戏路径及文件夹写入权限。
             </span>
             <span className="block">
-              如果已投放但游戏没反应，可在 Steam 库右键 eFootball，打开「属性 → 控制器」，
-              选「禁用 Steam 输入」，然后重启游戏再试。只改 eFootball，不用关闭全局 Steam 输入。
+              • 已投放但游戏无反应：在 Steam 库右键 eFootball →「属性 → 控制器」→ 选「禁用 Steam 输入」，重启游戏即可（无需关闭全局设置）。
             </span>
           </span>
         </span>

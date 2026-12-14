@@ -38,30 +38,24 @@ function SubpageFallback() {
  */
 export type ToolItem =
   | "settings"
-  | "developer"
-  | "update"
-  | "github"
   | "network"
-  | "logs"
-  | "feedback";
+  | "diagnostics"
+  | "update";
 
 export type SettingsTab =
   | "anti"
   | "capture"
   | "pad"
   | "log";
+export type NetworkTab = "ping" | "monitor" | "line" | "accel" | "speed";
+export type DiagnosticsTab = "logs" | "diag" | "issues" | "developer";
 export type UpdateTab = "auto" | "log";
-export type GithubTab = "accel" | "speed";
-export type FeedbackTab = "diag" | "issues";
 
 const TOOL_ITEMS: { id: ToolItem; name: string; icon: string }[] = [
   { id: "settings", name: "设置", icon: "sliders" },
-  { id: "developer", name: "开发者", icon: "code" },
+  { id: "network", name: "网络与加速", icon: "globe" },
+  { id: "diagnostics", name: "诊断与日志", icon: "doc" },
   { id: "update", name: "更新", icon: "download" },
-  { id: "github", name: "GitHub", icon: "branch" },
-  { id: "network", name: "网络监测", icon: "globe" },
-  { id: "logs", name: "日志文件", icon: "doc" },
-  { id: "feedback", name: "反馈", icon: "chat" },
 ];
 
 function SubTabs({
@@ -273,12 +267,12 @@ export default function ToolsPage({
   onItemChange,
   settingsTab,
   onSettingsTabChange,
+  networkTab,
+  onNetworkTabChange,
+  diagnosticsTab,
+  onDiagnosticsTabChange,
   updateTab,
   onUpdateTabChange,
-  githubTab,
-  onGithubTabChange,
-  feedbackTab,
-  onFeedbackTabChange,
   onGoUpdate,
 }: {
   item: ToolItem;
@@ -286,12 +280,12 @@ export default function ToolsPage({
   onItemChange: (item: ToolItem) => void;
   settingsTab: SettingsTab;
   onSettingsTabChange: (tab: SettingsTab) => void;
+  networkTab: NetworkTab;
+  onNetworkTabChange: (tab: NetworkTab) => void;
+  diagnosticsTab: DiagnosticsTab;
+  onDiagnosticsTabChange: (tab: DiagnosticsTab) => void;
   updateTab: UpdateTab;
   onUpdateTabChange: (tab: UpdateTab) => void;
-  githubTab: GithubTab;
-  onGithubTabChange: (tab: GithubTab) => void;
-  feedbackTab: FeedbackTab;
-  onFeedbackTabChange: (tab: FeedbackTab) => void;
   onGoUpdate: () => void;
 }) {
   const [focusSettingRowId, setFocusSettingRowId] = useState<string | null>(null);
@@ -301,7 +295,6 @@ export default function ToolsPage({
   // B2：访问加速四按钮（一键加速 / 校验修复 / 还原 hosts / 当前状态）。
   const [fgBusy, setFgBusy] = useState<string | null>(null);
   const [fgMsg, setFgMsg] = useState<string | null>(null);
-  const [networkTab, setNetworkTab] = useState<"ping" | "monitor" | "line">("ping");
   const runFg = async (kind: "apply" | "verify" | "restore" | "status") => {
     setFgBusy(kind);
     setFgMsg(null);
@@ -354,6 +347,33 @@ export default function ToolsPage({
             onChange={(id) => onSettingsTabChange(id as SettingsTab)}
           />
         ) : null}
+        {item === "network" ? (
+          <SubTabs
+            label="网络与加速子页签"
+            tabs={[
+              { id: "ping", name: "服务器测速" },
+              { id: "monitor", name: "游戏内监控" },
+              { id: "line", name: "对战线路" },
+              { id: "accel", name: "GitHub 加速" },
+              { id: "speed", name: "域名测速" },
+            ]}
+            active={networkTab}
+            onChange={(id) => onNetworkTabChange(id as NetworkTab)}
+          />
+        ) : null}
+        {item === "diagnostics" ? (
+          <SubTabs
+            label="诊断与日志子页签"
+            tabs={[
+              { id: "logs", name: "日志文件" },
+              { id: "diag", name: "诊断报告" },
+              { id: "issues", name: "问题反馈" },
+              { id: "developer", name: "开发者工具" },
+            ]}
+            active={diagnosticsTab}
+            onChange={(id) => onDiagnosticsTabChange(id as DiagnosticsTab)}
+          />
+        ) : null}
         {item === "update" ? (
           <SubTabs
             label="更新子页签"
@@ -363,40 +383,6 @@ export default function ToolsPage({
             ]}
             active={updateTab}
             onChange={(id) => onUpdateTabChange(id as UpdateTab)}
-          />
-        ) : null}
-        {item === "github" ? (
-          <SubTabs
-            label="GitHub 子页签"
-            tabs={[
-              { id: "accel", name: "访问加速" },
-              { id: "speed", name: "域名测速" },
-            ]}
-            active={githubTab}
-            onChange={(id) => onGithubTabChange(id as GithubTab)}
-          />
-        ) : null}
-        {item === "network" ? (
-          <SubTabs
-            label="网络监测子页签"
-            tabs={[
-              { id: "ping", name: "服务器测速" },
-              { id: "monitor", name: "游戏内监控" },
-              { id: "line", name: "对战线路" },
-            ]}
-            active={networkTab}
-            onChange={(id) => setNetworkTab(id as "ping" | "monitor" | "line")}
-          />
-        ) : null}
-        {item === "feedback" ? (
-          <SubTabs
-            label="反馈子页签"
-            tabs={[
-              { id: "diag", name: "诊断报告" },
-              { id: "issues", name: "反馈交流" },
-            ]}
-            active={feedbackTab}
-            onChange={(id) => onFeedbackTabChange(id as FeedbackTab)}
           />
         ) : null}
 
@@ -418,14 +404,6 @@ export default function ToolsPage({
             />
           ) : null}
 
-          {item === "developer" ? (
-            <>
-              <StepCard />
-              <FlowCollectionCard />
-              <SettingsPage onlySections={["影子模式", "开发者"]} hideSearch />
-            </>
-          ) : null}
-
           {item === "update" ? (
             updateTab === "auto" ? (
               <UpdatePage view="auto" />
@@ -434,119 +412,110 @@ export default function ToolsPage({
             )
           ) : null}
 
-          {item === "github" ? (
-            githubTab === "accel" ? (
-                <>
-                  <Card>
-                    <SectionTitle>GitHub 访问加速</SectionTitle>
-                    <div
-                      className="mt-2 space-y-1 text-xs leading-5"
-                      style={{ color: "var(--text-secondary)" }}
-                    >
-                      <p>
-                        • 把 github.com、api、raw、codeload 等 21 个域名指向实测最快边缘节点（TCP
-                        初筛 + HTTPS 复验择优）：不改系统代理、不装证书，全程 HTTPS
-                      </p>
-                      <p>
-                        • 内核来自开源项目 FastGithub（单文件 44 MB），首次使用下载一次；每次「一键加速」实测
-                        21 个域名，约 20–60 秒
-                      </p>
-                      <p>
-                        • 只改 hosts 的固定标记段，其它行原样保留；被其它加速器（Steam++ 等）占用的行会临时注释，点「停止还原」一起复原
-                      </p>
-                      <p>
-                        • 镜像前缀套在原始链接前（Release / raw / archive 全适用），不依赖 hosts 是否已加速
-                      </p>
-                      <p>
-                        • 本程序的更新下载与内核下载共用同一条镜像链：默认镜像 → 其余预设 → GitHub
-                        直连兜底，任一通道失败自动换下一个
-                      </p>
-                    </div>
-                    <div className="mt-3 flex flex-wrap items-center gap-2">
-                      <GhostButton
-                        disabled={fgBusy !== null}
-                        onClick={() => void runFg("apply")}
-                      >
-                        {fgBusy === "apply" ? "加速中…" : "一键加速"}
-                      </GhostButton>
-                      <GhostButton
-                        disabled={fgBusy !== null}
-                        onClick={() => void runFg("verify")}
-                      >
-                        {fgBusy === "verify" ? "校验中…" : "校验修复"}
-                      </GhostButton>
-                      <GhostButton
-                        disabled={fgBusy !== null}
-                        onClick={() => void runFg("restore")}
-                      >
-                        {fgBusy === "restore" ? "还原中…" : "还原 hosts"}
-                      </GhostButton>
-                      <GhostButton
-                        disabled={fgBusy !== null}
-                        onClick={() => void runFg("status")}
-                      >
-                        {fgBusy === "status" ? "读取中…" : "当前状态"}
-                      </GhostButton>
-                    </div>
-                    {fgMsg ? (
-                      <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
-                        {fgMsg}
-                      </p>
-                    ) : null}
-                  </Card>
-                  <Card>
-                    <SectionTitle>仓库与下载通道</SectionTitle>
-                    <Muted>仓库 idhuanxiang/efootball-bot · 国际服专线（仅支持 Steam 国际服）</Muted>
-                    <div className="mt-3 flex flex-wrap items-center gap-2">
-                      <GhostButton
-                        onClick={() =>
-                          void openUrl("https://github.com/idhuanxiang/efootball-bot").catch((err) =>
-                            setFgMsg(`打开链接失败：${friendlyInvokeError(err)}`),
-                          )
-                        }
-                      >
-                        打开仓库
-                      </GhostButton>
-                      <GhostButton
-                        onClick={() =>
-                          void openUrl("https://github.com/idhuanxiang/efootball-bot/releases").catch((err) =>
-                            setFgMsg(`打开链接失败：${friendlyInvokeError(err)}`),
-                          )
-                        }
-                      >
-                        发布页
-                      </GhostButton>
-                      <GhostButton
-                        onClick={() =>
-                          void openUrl("https://github.com/idhuanxiang/efootball-bot/issues").catch((err) =>
-                            setFgMsg(`打开链接失败：${friendlyInvokeError(err)}`),
-                          )
-                        }
-                      >
-                        提交 Issue
-                      </GhostButton>
-                      <GhostButton onClick={onGoUpdate}>去更新页</GhostButton>
-                    </div>
-                  </Card>
-                </>
-              ) : (
-                <GithubSpeedPage />
-              )
-          ) : null}
-
           {item === "network" ? (
-            <NetworkPage
-              view={networkTab}
-              onGoGithub={() => {
-                onItemChange("github");
-                onGithubTabChange("accel");
-              }}
-            />
+            networkTab === "accel" ? (
+              <>
+                <Card>
+                  <SectionTitle>GitHub 访问加速</SectionTitle>
+                  <div
+                    className="mt-2 space-y-1 text-xs leading-5"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    <p>• 自动测速并写入 hosts（github.com 等 21 个域名），不改系统代理、不装证书</p>
+                    <p>• 仅修改 hosts 固定标记段，「还原 hosts」可一键恢复原状</p>
+                    <p>• 更新与资源下载默认走镜像链并在失败时自动回退直连，不依赖 hosts 加速</p>
+                  </div>
+                  <div className="mt-3 flex flex-wrap items-center gap-2">
+                    <GhostButton
+                      disabled={fgBusy !== null}
+                      onClick={() => void runFg("apply")}
+                    >
+                      {fgBusy === "apply" ? "加速中…" : "一键加速"}
+                    </GhostButton>
+                    <GhostButton
+                      disabled={fgBusy !== null}
+                      onClick={() => void runFg("verify")}
+                    >
+                      {fgBusy === "verify" ? "校验中…" : "校验修复"}
+                    </GhostButton>
+                    <GhostButton
+                      disabled={fgBusy !== null}
+                      onClick={() => void runFg("restore")}
+                    >
+                      {fgBusy === "restore" ? "还原中…" : "还原 hosts"}
+                    </GhostButton>
+                    <GhostButton
+                      disabled={fgBusy !== null}
+                      onClick={() => void runFg("status")}
+                    >
+                      {fgBusy === "status" ? "读取中…" : "当前状态"}
+                    </GhostButton>
+                  </div>
+                  {fgMsg ? (
+                    <p className="mt-3 break-words text-sm" style={{ color: "var(--text-secondary)" }}>
+                      {fgMsg}
+                    </p>
+                  ) : null}
+                </Card>
+                <Card>
+                  <SectionTitle>仓库与下载通道</SectionTitle>
+                  <Muted>仓库 idhuanxiang/efootball-bot · 国际服专线（仅支持 Steam 国际服）</Muted>
+                  <div className="mt-3 flex flex-wrap items-center gap-2">
+                    <GhostButton
+                      onClick={() =>
+                        void openUrl("https://github.com/idhuanxiang/efootball-bot").catch((err) =>
+                          setFgMsg(`打开链接失败：${friendlyInvokeError(err)}`),
+                        )
+                      }
+                    >
+                      打开仓库
+                    </GhostButton>
+                    <GhostButton
+                      onClick={() =>
+                        void openUrl("https://github.com/idhuanxiang/efootball-bot/releases").catch((err) =>
+                          setFgMsg(`打开链接失败：${friendlyInvokeError(err)}`),
+                        )
+                      }
+                    >
+                      发布页
+                    </GhostButton>
+                    <GhostButton
+                      onClick={() =>
+                        void openUrl("https://github.com/idhuanxiang/efootball-bot/issues").catch((err) =>
+                          setFgMsg(`打开链接失败：${friendlyInvokeError(err)}`),
+                        )
+                      }
+                    >
+                      提交 Issue
+                    </GhostButton>
+                    <GhostButton onClick={onGoUpdate}>去更新页</GhostButton>
+                  </div>
+                </Card>
+              </>
+            ) : networkTab === "speed" ? (
+              <GithubSpeedPage />
+            ) : (
+              <NetworkPage
+                view={networkTab}
+                onGoGithub={() => onNetworkTabChange("accel")}
+              />
+            )
           ) : null}
-          {item === "logs" ? <LogViewerPage /> : null}
 
-          {item === "feedback" ? (
-            <FeedbackPage view={feedbackTab} />
+          {item === "diagnostics" ? (
+            diagnosticsTab === "logs" ? (
+              <LogViewerPage />
+            ) : diagnosticsTab === "diag" ? (
+              <FeedbackPage view="diag" />
+            ) : diagnosticsTab === "issues" ? (
+              <FeedbackPage view="issues" />
+            ) : (
+              <>
+                <StepCard />
+                <FlowCollectionCard />
+                <SettingsPage onlySections={["影子模式", "开发者"]} hideSearch />
+              </>
+            )
           ) : null}
             </div>
           </Suspense>
