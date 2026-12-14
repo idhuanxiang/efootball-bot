@@ -984,25 +984,9 @@ fn worker_loop_windows(deps: LoopDeps) {
         #[cfg(target_os = "windows")]
         match power_action.as_str() {
             "shutdown" => {
-                let mut cmd = std::process::Command::new("shutdown");
-                v2_core::hide_console_window(&mut cmd);
-                match cmd
-                    .args([
-                        "/s",
-                        "/t",
-                        "60",
-                        "/c",
-                        "eFootball Bot 已完成全部挂机目标，60 秒后自动关机（可运行 shutdown /a 取消）",
-                    ])
-                    .status()
-                {
-                    Ok(status) if status.success() => lock(&state).push_log(
-                        "info",
-                        "达标完成，已安排 60 秒后自动关机（可在终端运行 shutdown /a 取消）",
-                    ),
-                    Ok(status) => lock(&state).push_log("warn", format!("安排自动关机失败：{status}")),
-                    Err(e) => lock(&state).push_log("warn", format!("安排自动关机失败：{e}")),
-                }
+                completion::schedule_shutdown(&state, &stop, auto_close);
+                // The timer owns AutoCloseWhenDone until shutdown has been requested.
+                if auto_close { return; }
             }
             "sleep" => {
                 completion::schedule_sleep(&state, &stop, auto_close);

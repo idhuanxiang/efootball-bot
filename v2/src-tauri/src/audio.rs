@@ -1,10 +1,108 @@
 //! 游戏静音（G35 `GameAudioMute`，C# `AudioPolicy.MuteGame` 同口径）。
 //!
 //! Windows Core Audio：按进程名找到 eFootball 进程 → 枚举音频会话 →
-//! 匹配到该进程的会话 → `ISimpleAudioVolume::SetMute(true)`。
+//! 仅记录“原本未静音且由本工具静音”的 `(pid, session_instance_id)` 会话 →
+//! 停止挂机时仅恢复这些会话，绝不误取消用户原本手动静音的会话。
 //! Linux：返回明确说明（无 Core Audio 等价物），不假装静音.
 
-/// 静音/取消静音游戏进程。返回 `(是否真的改了至少一个会话, 说明)`。
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
+
+#[derive(Debug, Default)]
+pub(crate) struct AudioMuteTracker {
+    muted_by_bot: HashSet<(u32, String)>,
+}
+
+impl AudioMuteTracker {
+    /// 静音前检查当前会话状态；仅当 `current_muted == Some(false)` 时调用 `apply_mute(true)` 并记录。
+    pub(crate) fn mute_session<F>(&mut self, key: (u32, String), current_muted: Option<bool>, apply_mute: F) -> bool
+    where
+        F: FnOnce() -> bool,
+    {
+        match current_muted {
+            Some(false) => {
+                if apply_mute() {
+                    self.muted_by_bot.insert(key);
+                    true
+                } else {
+                    false
+                }
+            }
+            // 已静音或无法可靠读取当前状态时，不改动且不纳入接管列表。
+            Some(true) | None => false,
+        }
+    }
+
+    /// 恢复阶段：仅对“本工具曾静音”的会话检查当前状态；若仍为 `Some(true)` 才取消静音。
+    /// 若用户中途已手动取消静音（`Some(false)`）或会话已消失，则清理记录不再重复操作。
+    pub(crate) fn restore_session<F>(
+        &mut self,
+        key: &(u32, String),
+        current_muted: Option<bool>,
+        apply_unmute: F,
+    ) -> bool
+    where
+        F: FnOnce() -> bool,
+    {
+        if !self.muted_by_bot.contains(key) {
+            return false;
+        }
+        match current_muted {
+            Some(true) => {
+                if apply_unmute() {
+                    self.muted_by_bot.remove(key);
+                    true
+                } else {
+                    false
+                }
+            }
+            Some(false) => {
+                self.muted_by_bot.remove(key);
+                false
+            }
+            // 读取当前状态失败时不假定可安全修改，保留安全跳过。
+            None => false,
+        }
+    }
+
+    /// 清理已退出 PID 的陈旧记录，避免重复停止或旧 PID 残留。
+    pub(crate) fn retain_live_pids(&mut self, live_pids: &[u32]) {
+        self.muted_by_bot.retain(|(pid, _)| live_pids.contains(pid));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_len(&self) -> usize {
+        self.muted_by_bot.len()
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn mute_tracker() -> &'static Mutex<AudioMuteTracker> {
+    static TRACKER: OnceLock<Mutex<AudioMuteTracker>> = OnceLock::new();
+    TRACKER.get_or_init(|| Mutex::new(AudioMuteTracker::default()))
+}
+
+#[cfg(target_os = "windows")]
+fn session_instance_key(
+    control2: &windows::Win32::Media::Audio::IAudioSessionControl2,
+    pid: u32,
+    index: i32,
+) -> String {
+    match unsafe { control2.GetSessionInstanceIdentifier() } {
+        Ok(pwstr) => {
+            let s = unsafe { pwstr.to_string() }.unwrap_or_default();
+            unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0 as _)) };
+            if s.is_empty() {
+                format!("pid:{pid}:idx:{index}")
+            } else {
+                s
+            }
+        }
+        Err(_) => format!("pid:{pid}:idx:{index}"),
+    }
+}
+
+/// 静音/恢复游戏进程。返回 `(是否真的改了至少一个会话, 说明)`。
 /// 找不到游戏进程 / 无音频会话时返回 `(false, 说明)`——调用方记 warn 即可，
 /// 不应因此阻塞挂机启动。
 #[cfg(target_os = "windows")]
@@ -57,6 +155,9 @@ pub fn set_game_muted(mute: bool) -> (bool, String) {
         }
     }
     if pids.is_empty() {
+        if let Ok(mut tracker) = mute_tracker().lock() {
+            tracker.retain_live_pids(&[]);
+        }
         return (false, "游戏进程未运行，跳过静音".to_string());
     }
     // 2. COM + 音频会话枚举。
@@ -82,7 +183,11 @@ pub fn set_game_muted(mute: bool) -> (bool, String) {
         Ok(c) => c,
         Err(e) => return (false, format!("静音失败：会话计数失败：{e}")),
     };
-    let mut changed = 0;
+    let mut tracker = mute_tracker().lock().unwrap_or_else(|e| e.into_inner());
+    tracker.retain_live_pids(&pids);
+
+    let mut matched = 0usize;
+    let mut changed = 0usize;
     for i in 0..count {
         let Ok(control) = (unsafe { sessions.GetSession(i) }) else {
             continue;
@@ -99,9 +204,18 @@ pub fn set_game_muted(mute: bool) -> (bool, String) {
         let Ok(volume) = control.cast::<ISimpleAudioVolume>() else {
             continue;
         };
-        // 静音时记下原音量？C# 只做 SetMute，不记原音量——取消静音只是 Unmute，
-        // 不碰音量值，避免“取消静音后音量被改”的意外。
-        if unsafe { volume.SetMute(mute, &windows::core::GUID::zeroed()) }.is_ok() {
+        matched += 1;
+        let current_muted = unsafe { volume.GetMute() }.ok().map(|b| b.as_bool());
+        let key = (pid, session_instance_key(&control2, pid, i));
+        if mute {
+            if tracker.mute_session(key, current_muted, || {
+                unsafe { volume.SetMute(true, &windows::core::GUID::zeroed()) }.is_ok()
+            }) {
+                changed += 1;
+            }
+        } else if tracker.restore_session(&key, current_muted, || {
+            unsafe { volume.SetMute(false, &windows::core::GUID::zeroed()) }.is_ok()
+        }) {
             changed += 1;
         }
     }
@@ -111,7 +225,16 @@ pub fn set_game_muted(mute: bool) -> (bool, String) {
             if mute {
                 format!("已静音游戏（{changed} 个音频会话）")
             } else {
-                format!("已取消游戏静音（{changed} 个音频会话）")
+                format!("已恢复游戏音频状态（取消静音 {changed} 个会话）")
+            },
+        )
+    } else if matched > 0 {
+        (
+            false,
+            if mute {
+                "游戏音频会话原本已静音或状态不可读，未改动".to_string()
+            } else {
+                "无需取消静音（未改动原本已静音的会话）".to_string()
             },
         )
     } else {
@@ -154,7 +277,6 @@ pub fn set_game_muted(_mute: bool) -> (bool, String) {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(not(target_os = "windows"))]
     use super::*;
 
     #[test]
@@ -164,5 +286,52 @@ mod tests {
             assert!(!set_game_muted(true).0);
             assert!(set_game_muted(true).1.contains("仅支持 Windows"));
         }
+    }
+
+    #[test]
+    fn tracker_preserves_already_muted_and_unreadable_sessions() {
+        let mut tracker = AudioMuteTracker::default();
+        let pre_muted = (100, "sess-1".into());
+        let unreadable = (100, "sess-2".into());
+        let unmuted = (100, "sess-3".into());
+
+        assert!(!tracker.mute_session(pre_muted.clone(), Some(true), || panic!("must not touch pre-muted")));
+        assert!(!tracker.mute_session(unreadable.clone(), None, || panic!("must not assume unmuted")));
+        assert!(tracker.mute_session(unmuted.clone(), Some(false), || true));
+        assert_eq!(tracker.tracked_len(), 1);
+
+        // Stop must never unmute pre-muted or unreadable sessions, only unmuted.
+        assert!(!tracker.restore_session(&pre_muted, Some(true), || panic!("must not unmute pre-muted")));
+        assert!(!tracker.restore_session(&unreadable, Some(true), || panic!("must not unmute unreadable")));
+        assert!(tracker.restore_session(&unmuted, Some(true), || true));
+        assert_eq!(tracker.tracked_len(), 0);
+
+        // Duplicate stop is idempotent.
+        assert!(!tracker.restore_session(&unmuted, Some(true), || panic!("duplicate stop")));
+    }
+
+    #[test]
+    fn tracker_respects_mid_session_user_changes_failures_and_new_pids() {
+        let mut tracker = AudioMuteTracker::default();
+        let sess_a = (200, "sess-a".into());
+        let sess_b = (200, "sess-b".into());
+
+        // Set failure must not record.
+        assert!(!tracker.mute_session(sess_a.clone(), Some(false), || false));
+        assert_eq!(tracker.tracked_len(), 0);
+
+        // Both muted by bot.
+        assert!(tracker.mute_session(sess_a.clone(), Some(false), || true));
+        assert!(tracker.mute_session(sess_b.clone(), Some(false), || true));
+        assert_eq!(tracker.tracked_len(), 2);
+
+        // User manually unmuted sess_a mid-session -> restore skips SetMute and clears record.
+        assert!(!tracker.restore_session(&sess_a, Some(false), || panic!("already unmuted by user")));
+        assert_eq!(tracker.tracked_len(), 1);
+
+        // Game restarted with new PID 300 -> old PID 200 record is pruned.
+        tracker.retain_live_pids(&[300]);
+        assert_eq!(tracker.tracked_len(), 0);
+        assert!(!tracker.restore_session(&sess_b, Some(true), || panic!("stale pid pruned")));
     }
 }

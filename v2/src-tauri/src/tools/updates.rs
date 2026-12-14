@@ -108,7 +108,7 @@ fn can_install_r2_update(available: bool, file: &str, sha256: Option<&str>) -> b
         })
 }
 
-/// 发布使用三段数字；可追加第四段数字或字母后缀表示预发布。
+/// 发布使用三段数字；可追加第四段数字或字母后缀表示预发布（支持 2.x 与 3.x）。
 fn published_v2_version(raw: &str) -> Option<(&str, bool)> {
     let raw = raw.trim();
     let version = raw.strip_prefix('v').unwrap_or(raw);
@@ -125,7 +125,7 @@ fn published_v2_version(raw: &str) -> Option<(&str, bool)> {
             && (part.len() == 1 || !part.starts_with('0'))
             && part.parse::<u64>().is_ok()
     };
-    if parts.next() != Some("2")
+    if !matches!(parts.next(), Some("2" | "3"))
         || !parts.next().is_some_and(component)
         || !parts.next().is_some_and(component)
     {
@@ -1810,5 +1810,44 @@ mod installability_tests {
         let info = available_update(true, None);
         assert!(startup_update_result(info.clone(), true).auto_download_install);
         assert!(!startup_update_result(info, false).auto_download_install);
+    }
+
+    #[test]
+    fn published_version_supports_v2_and_v3_and_rejects_other_majors() {
+        assert_eq!(published_v2_version("2.8.1"), Some(("2.8.1", false)));
+        assert_eq!(published_v2_version("v3.0.0"), Some(("3.0.0", false)));
+        assert_eq!(published_v2_version("3.0.5"), Some(("3.0.5", false)));
+        assert_eq!(
+            published_v2_version("3.0.6-beta.1"),
+            Some(("3.0.6-beta.1", true))
+        );
+        assert_eq!(published_v2_version("3.0.6.1"), Some(("3.0.6.1", true)));
+        assert_eq!(published_v2_version("1.3.9"), None);
+        assert_eq!(published_v2_version("4.0.0"), None);
+        assert_eq!(published_v2_version("3.0"), None);
+        assert_eq!(published_v2_version("3.01.0"), None);
+
+        assert!(compare_versions("2.8.1", "3.0.0") < 0);
+        assert!(compare_versions("3.0.5", "3.0.6") < 0);
+        assert!(compare_versions("3.0.6-beta.1", "3.0.6") < 0);
+        assert_eq!(compare_versions("3.0.5", "3.0.5"), 0);
+        assert!(compare_versions("3.0.5", "2.8.1") > 0);
+    }
+
+    #[test]
+    fn pick_release_accepts_v3_and_respects_prerelease_filter() {
+        let releases = serde_json::json!([
+            { "tag_name": "v1.9.9", "draft": false, "prerelease": false, "body": "legacy", "html_url": "https://example.com/1.9.9" },
+            { "tag_name": "v2.8.1", "draft": false, "prerelease": false, "body": "v2", "html_url": "https://example.com/2.8.1" },
+            { "tag_name": "v3.0.5", "draft": false, "prerelease": false, "body": "v3", "html_url": "https://example.com/3.0.5" },
+            { "tag_name": "v3.0.6-beta.1", "draft": false, "prerelease": true, "body": "v3-pre", "html_url": "https://example.com/3.0.6-beta.1" },
+            { "tag_name": "v4.0.0", "draft": false, "prerelease": false, "body": "future", "html_url": "https://example.com/4.0.0" }
+        ]);
+        let stable = pick_v2_release(&releases, false).expect("pick stable v3");
+        assert_eq!(stable.0, "3.0.5");
+        assert!(!stable.3);
+        let pre = pick_v2_release(&releases, true).expect("pick pre v3");
+        assert_eq!(pre.0, "3.0.6-beta.1");
+        assert!(pre.3);
     }
 }

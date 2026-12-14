@@ -15,6 +15,7 @@ import {
   listModules,
   manualStopReport,
   type ManualStopReport,
+  padBackendStatus,
   previewStart,
   previewStatus,
   previewStop,
@@ -23,6 +24,7 @@ import {
   setRightPanelWidth,
 } from "../api";
 import type { AppConfig, BotModule, BotStatus, LogEntry } from "../api";
+import { ProxyUpdateDialog, type ProxyUpdatePrompt } from "../components/ProxyUpdateDialog";
 import { useBotStatus } from "../botStatus";
 import { useBotEvents } from "../events";
 import { useRuntimeLogHistory } from "../runtimeLogHistory";
@@ -758,6 +760,8 @@ export default function BotPage({
     }
   });
   const [showConfirm, setShowConfirm] = useState(false);
+  const [proxyPrompt, setProxyPrompt] = useState<ProxyUpdatePrompt | null>(null);
+  const proxyDismissedRef = useRef(false);
   const [showManualStop, setShowManualStop] = useState(false);
   const [includeScreenshot, setIncludeScreenshot] = useState(false);
   const [stopReport, setStopReport] = useState<ManualStopReport | null>(null);
@@ -948,7 +952,7 @@ export default function BotPage({
   // T1：开始前草稿 dirty（草稿 ≠ 最近一次落盘快照），先自动 set_config
   // 再 bot_start——否则后台读的是落盘旧配置，刚拨的开关（如“只打关键比赛”）
   // 会被静默丢掉；保存失败则不启动（saveConfigNow 已显示错误并重读磁盘）。
-  const doStart = async () => {
+  const doStart = async (skipProxyCheck = false) => {
     if (!selectedModule || busy !== null) return;
     setBusy("start");
     setError(null);
@@ -963,6 +967,22 @@ export default function BotPage({
         return;
       }
       setConfigMsg("设置有未保存的改动，已自动保存，开始挂机");
+    }
+    if (!skipProxyCheck && !proxyDismissedRef.current) {
+      try {
+        const s = await padBackendStatus();
+        if (s.backend === "XInputProxy" && s.proxy_outdated) {
+          setBusy(null);
+          setProxyPrompt({
+            reason: s.proxy_outdated_reason ?? "游戏目录中的代理 DLL 版本较旧，建议更新。",
+            gameRunning: s.game_running,
+            gameDir: s.game_dir,
+          });
+          return;
+        }
+      } catch {
+        /* 探测失败不阻断挂机启动 */
+      }
     }
     markTransition("starting");
     void run("start", () => botStart(selectedModule.id), "启动");
@@ -1633,6 +1653,24 @@ export default function BotPage({
           firstTime={firstTime}
           onConfirm={confirmStart}
           onClose={() => setShowConfirm(false)}
+        />
+      ) : null}
+      {proxyPrompt ? (
+        <ProxyUpdateDialog
+          {...proxyPrompt}
+          allowContinue
+          onClose={() => {
+            proxyDismissedRef.current = true;
+            setProxyPrompt(null);
+          }}
+          onContinue={() => {
+            proxyDismissedRef.current = true;
+            setProxyPrompt(null);
+            void doStart(true);
+          }}
+          onUpdated={() => {
+            setProxyPrompt(null);
+          }}
         />
       ) : null}
       {showManualStop ? (

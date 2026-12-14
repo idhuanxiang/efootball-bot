@@ -624,6 +624,10 @@ export interface PadBackendStatus {
   game_running: boolean;
   /** 定位到的游戏 Binaries\Win64 目录（未定位到为 null，G1 第 4 行）。 */
   game_dir: string | null;
+  /** 游戏目录中已投放的代理 DLL 是否旧于随包自带版本（或缺少 xinput1_4.dll）。 */
+  proxy_outdated?: boolean;
+  /** 旧版代理或缺失原因说明。 */
+  proxy_outdated_reason?: string | null;
 }
 
 export interface ManualStopReport {

@@ -101,6 +101,10 @@ pub struct PadBackendStatus {
     pub game_running: bool,
     /// 定位到的游戏 Binaries\Win64 目录（未定位到为 `None`，G1 第 4 行）。
     pub game_dir: Option<String>,
+    /// 游戏目录中已投放的代理 DLL 是否旧于随包自带版本（或缺少 `xinput1_4.dll`）。
+    pub proxy_outdated: bool,
+    /// 旧版代理或缺失原因说明。
+    pub proxy_outdated_reason: Option<String>,
 }
 
 /// 选目录（`pick_dir`）。
@@ -748,6 +752,57 @@ fn bytes_contain_proxy_marker(bytes: &[u8]) -> bool {
     bytes
         .windows(marker_utf16.len())
         .any(|w| w == marker_utf16.as_slice())
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn file_is_own_proxy(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    !bytes.is_empty() && bytes.len() <= 2 * 1024 * 1024 && bytes_contain_proxy_marker(&bytes)
+}
+
+/// 比对游戏目录已投放的代理 DLL 与随包新版 SHA-256；非本程序代理不误报。
+#[cfg(any(test, target_os = "windows"))]
+fn check_proxy_outdated(
+    bin: &Path,
+    src13: Option<&Path>,
+    src14: Option<&Path>,
+) -> (bool, Option<String>) {
+    let dst13 = bin.join(PROXY_DLLS[0]);
+    if !dst13.is_file() || !file_is_own_proxy(&dst13) {
+        return (false, None);
+    }
+    if let Some(s13) = src13 {
+        if let (Ok(h_dst), Ok(h_src)) = (sha256_file(&dst13), sha256_file(s13)) {
+            if h_dst != h_src {
+                return (
+                    true,
+                    Some("游戏目录中的 xinput1_3.dll 为旧版代理，建议立即更新以启用可逆反 Steam Input Hook 与兼容回退".to_string()),
+                );
+            }
+        }
+    }
+    if let Some(s14) = src14 {
+        let dst14 = bin.join(PROXY_DLLS[1]);
+        if !dst14.is_file() {
+            return (
+                true,
+                Some("游戏目录缺少 xinput1_4.dll，建议立即更新代理文件".to_string()),
+            );
+        }
+        if file_is_own_proxy(&dst14) {
+            if let (Ok(h_dst), Ok(h_src)) = (sha256_file(&dst14), sha256_file(s14)) {
+                if h_dst != h_src {
+                    return (
+                        true,
+                        Some("游戏目录中的 xinput1_4.dll 为旧版代理，建议立即更新".to_string()),
+                    );
+                }
+            }
+        }
+    }
+    (false, None)
 }
 
 // ---------------------------------------------------------------------------
@@ -2161,6 +2216,26 @@ pub fn pad_backend_status(host: State<'_, BotHost>, app: AppHandle) -> PadBacken
         }
     };
     let game_running = !v2_net::socket_map::game_pids().is_empty();
+    let (proxy_outdated, proxy_outdated_reason) = {
+        #[cfg(target_os = "windows")]
+        {
+            if proxy_installed {
+                if let Some(b) = bin.as_ref() {
+                    let s13 = proxy_source(PROXY_DLLS[0], Some(&app));
+                    let s14 = proxy_source(PROXY_DLLS[1], Some(&app));
+                    check_proxy_outdated(b, s13.as_deref(), s14.as_deref())
+                } else {
+                    (false, None)
+                }
+            } else {
+                (false, None)
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            (false, None)
+        }
+    };
     PadBackendStatus {
         backend,
         proxy_installed,
@@ -2170,6 +2245,8 @@ pub fn pad_backend_status(host: State<'_, BotHost>, app: AppHandle) -> PadBacken
         program_proxy,
         game_running,
         game_dir: bin.map(|d| d.to_string_lossy().into_owned()),
+        proxy_outdated,
+        proxy_outdated_reason,
     }
 }
 
@@ -3370,6 +3447,42 @@ mod tests {
         assert!(proxy_owned(&installed, &receipt, Some(&bundled)).unwrap());
         fs::write(&installed, b"unknown bytes").unwrap();
         assert!(!proxy_owned(&installed, &receipt, Some(&bundled)).unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn check_proxy_outdated_detects_legacy_own_dll_and_ignores_third_party() {
+        let dir = std::env::temp_dir().join(format!("eb-proxy-outdated-test-{}", std::process::id()));
+        let bin = dir.join("bin");
+        let src = dir.join("src");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&src).unwrap();
+
+        let src13 = src.join("xinput1_3.dll");
+        let src14 = src.join("xinput1_4.dll");
+        fs::write(&src13, b"v2 xinput_proxy.ini").unwrap();
+        fs::write(&src14, b"v2_14 xinput_proxy.ini").unwrap();
+
+        // 1. 第三方 DLL 不误报旧版代理。
+        fs::write(bin.join("xinput1_3.dll"), b"third-party-dll").unwrap();
+        assert_eq!(check_proxy_outdated(&bin, Some(&src13), Some(&src14)), (false, None));
+
+        // 2. 自家旧版 xinput1_3.dll 触发更新提示。
+        fs::write(bin.join("xinput1_3.dll"), b"v1 xinput_proxy.ini").unwrap();
+        let (outdated, reason) = check_proxy_outdated(&bin, Some(&src13), Some(&src14));
+        assert!(outdated);
+        assert!(reason.unwrap().contains("xinput1_3.dll"));
+
+        // 3. xinput1_3.dll 已是最新但缺失 xinput1_4.dll 触发更新提示。
+        fs::copy(&src13, bin.join("xinput1_3.dll")).unwrap();
+        let (outdated, reason) = check_proxy_outdated(&bin, Some(&src13), Some(&src14));
+        assert!(outdated);
+        assert!(reason.unwrap().contains("xinput1_4.dll"));
+
+        // 4. 两份均与随包新版一致时不再提示。
+        fs::copy(&src14, bin.join("xinput1_4.dll")).unwrap();
+        assert_eq!(check_proxy_outdated(&bin, Some(&src13), Some(&src14)), (false, None));
+
         fs::remove_dir_all(dir).unwrap();
     }
 

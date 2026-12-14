@@ -1096,6 +1096,12 @@ impl BotEngine {
         self.stopped
     }
 
+    /// 引擎累计完成场次（供离线影子对照核验重复计数）。
+    #[must_use]
+    pub fn matches_done_count(&self) -> u32 {
+        self.matches_done
+    }
+
     /// 单步执行一拍（仅暂停状态有效）：下一轮 `tick` 跑一次决策后自动回到暂停。
     pub fn request_step(&mut self) {
         if self.paused {

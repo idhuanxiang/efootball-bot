@@ -14,10 +14,12 @@ import {
 import {
   applyUpdate,
   friendlyInvokeError,
+  padBackendStatus,
   previewDwmSetVisible,
   rescueGameWindow,
   startupUpdateCheck,
 } from "./api";
+import { ProxyUpdateDialog, type ProxyUpdatePrompt } from "./components/ProxyUpdateDialog";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { RunBar } from "./components/RunBar";
 import { StatusBar } from "./components/StatusBar";
@@ -502,7 +504,25 @@ function Shell() {
   const [githubTab, setGithubTab] = useState<GithubTab>("accel");
   const [feedbackTab, setFeedbackTab] = useState<FeedbackTab>("diag");
   const [themeOpen, setThemeOpen] = useState(false);
+  const [proxyUpdatePrompt, setProxyUpdatePrompt] = useState<ProxyUpdatePrompt | null>(null);
+  const proxyCheckedRef = useRef(false);
   const { reduced } = useMotion();
+
+  useEffect(() => {
+    if (proxyCheckedRef.current) return;
+    proxyCheckedRef.current = true;
+    void padBackendStatus()
+      .then((s) => {
+        if (s.backend === "XInputProxy" && s.proxy_outdated) {
+          setProxyUpdatePrompt({
+            reason: s.proxy_outdated_reason ?? "游戏目录中的代理 DLL 版本较旧，建议更新。",
+            gameRunning: s.game_running,
+            gameDir: s.game_dir,
+          });
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   const goBot = (moduleId?: string) => {
     if (moduleId) setBotModule(moduleId);
@@ -683,6 +703,12 @@ function Shell() {
       {/* A7：底部状态栏 */}
       <StatusBar onGoUpdate={goUpdate} />
       {themeOpen ? <ThemeDialog onClose={() => setThemeOpen(false)} /> : null}
+      {!themeOpen && proxyUpdatePrompt ? (
+        <ProxyUpdateDialog
+          {...proxyUpdatePrompt}
+          onClose={() => setProxyUpdatePrompt(null)}
+        />
+      ) : null}
     </div>
     </ToastProvider>
   );

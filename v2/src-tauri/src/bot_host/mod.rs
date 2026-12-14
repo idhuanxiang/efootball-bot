@@ -889,6 +889,30 @@ impl BotHost {
         if let Err(e) = migrate_daily_stats(&data_dir) {
             state.push_log("warn", format!("[统计] 旧版统计迁移失败，原文件未修改：{e}"));
         }
+        let cfg_file = config_path(&data_dir);
+        if cfg_file.is_file() {
+            match v2_core::migration::migrate_config_with_backup(&cfg_file) {
+                Ok(receipt) if receipt.migrated => {
+                    state.push_log(
+                        "info",
+                        format!(
+                            "[配置] 已将配置 SchemaVersion {} 升级至 {}（原字节备份：{}）",
+                            receipt.from_version,
+                            receipt.to_version,
+                            receipt
+                                .backup_path
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|| "无".to_string())
+                        ),
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    state.push_log("warn", format!("[配置] 启动迁移失败，未覆盖原配置：{e}"));
+                }
+            }
+        }
         // 应用会话起始行（启动零日志的缺口）：G31 的“会话开始”行只在用户
         // 点“启动挂机”时写；只打开应用、不启动挂机时文件里原来只有会话头、
         // 零条目，无法证明日志系统在工作。应用启动时写一行，不刷屏；
@@ -1314,6 +1338,22 @@ impl BotHost {
             None
         };
         if path.exists() {
+            let v2_bak = v2_core::migration::backup_path_for(&path);
+            if !v2_bak.exists() {
+                if let Ok(raw_bytes) = fs::read(&path) {
+                    let raw_text = String::from_utf8_lossy(&raw_bytes);
+                    let raw_text = raw_text.trim_start_matches('\u{feff}');
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_text) {
+                        let ver = val
+                            .get("SchemaVersion")
+                            .and_then(serde_json::Value::as_i64)
+                            .unwrap_or(0);
+                        if ver < i64::from(v2_core::config::CURRENT_SCHEMA_VERSION) {
+                            let _ = fs::write(&v2_bak, &raw_bytes);
+                        }
+                    }
+                }
+            }
             let bak = PathBuf::from(format!("{}.bak", path.display()));
             fs::copy(&path, &bak).map_err(|e| format!("备份旧配置失败：{e}"))?;
         }

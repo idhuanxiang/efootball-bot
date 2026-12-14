@@ -6,50 +6,22 @@
 > 本仓库自 v1.0.0 起独立维护，仅面向 Steam 国际服。v9.4.7 及更早的历史条目属于原始项目
 > （原作者 Dabao#1392，原始仓库 https://github.com/abababaaaa/efootball-bot），不在本仓库重复记录。
 
-## v3.0.5
-
-- 修复每周活动刷满主要奖励（如「获得的主要奖励」或右栏绿勾）后仍继续开赛不停机的问题：此前赛后回到活动主页时状态仍停留在 `LaunchReady`（避免每场重复进设置页核验），而 `handle_launch_ready` 与 `seq.finish_launch` 缺少对 `is_main_reward_done` / `is_activity_completed` 的核验，导致直接按 `Confirm` 继续开下一场。现已补齐开赛前核验与立即退槽逻辑（并新增 `launch_ready_retires_event_immediately_when_main_reward_is_done`、`launch_ready_retires_team_effort_when_activity_completed` 单测）。
-
-## v3.0.4
-
-- 修复 `v2-bot` 集成测试中 21 处旧版硬编码等待时长断言（`match_brain`、`popup_engine`、`scenario_integration`、`hub_navigation`、`scenarios`），并将 `ORDINARY_CONFIRM_WAIT_MS` 公开给集成测试引用，确保 `v2 CI` 与 `v2 Build & Release` 门禁全量通过。
-- 本次正式版包含 `v3.0.0`–`v3.0.3` 全部改进：窗口模式居中 `OK` 弹窗识别修复、弹窗 `700ms` 快确认、YOLO 弹窗样本回归门禁、比赛页一次定位与页面切换等待提速、V2→V3 配置备份迁移/回滚、零输入影子对照门禁，以及 `v3.*` 发版流水线支持。
-
-## v3.0.3
-
-- 修复发版工作流（`.github/workflows/v2-release.yml` 与 `tools/publish_v2_release.py`）此前仅匹配 `v2.*` 标签导致 `v3.x` 未触发 `v2 Build & Release` 构建与发布的问题，现已完整支持 `v3.*` 正式版与自动更新清单发布。
-- 本次正式版包含 `v3.0.0`–`v3.0.2` 的全部改进：窗口模式底部居中 `OK` 弹窗识别修复、弹窗 `700ms` 快确认、YOLO 弹窗样本回归门禁、比赛页一次定位与页面切换等待提速、V2→V3 配置备份迁移/回滚及零输入影子对照门禁。
-
-## v3.0.2
-
-- 赛前一次定位与菜单切换提速（不放宽任何安全核验门槛）：
-  - 我的联赛比赛页（`my_league`）：`HUB_SCROLL_SETTLE_MS` 由 `1200ms` 降至 `450ms`（与 `FocusReview` 提前放行窗口衔接），兜底右移扫描等待由 `1800ms` 降至 `HUB_SCAN_SETTLE_MS = 750ms`，匹配后确认进入等待由 `2800ms` 降至 `HUB_CONFIRM_SETTLE_MS = 1500ms`。
-  - AI 天梯比赛页（`ai_ladder`）：`HUB_CONFIRM_SETTLE_MS` 由 `2800ms` 降至 `1500ms`。
-  - 通用页面切换（`match_brain`）：`LeaguePage` 确认进入等待由 `2500ms` 降至 `1500ms`，`FullTime` 正常确认等待由 `2000ms` 降至 `1200ms`（保留 `PAGE_CAPTURE_SETTLE = 1s` 防旧帧核验）。
-  - 周活动弹窗核验（`weekly`）：同步放宽居中确认按钮叠加态纵带至 `0.96`，首轮确认沉降由 `1300ms` 降至 `700ms`。
-- YOLO 训练/基准弹窗样本实测回归（`v3_0_2_yolo_popup_samples_confirm_fast`）：覆盖 `1282x759`、`1280x720` 与 `640x362` 真实弹窗样本，全部稳定识别 `OK` / `继续` 按钮并以 `700ms` 快确认通过。
-
-## v3.0.1
-
-- 修复窗口模式下底部居中 `OK` / `确定` 弹窗按钮被 `MAX_BUTTON_Y = 0.92` 裁掉导致识别慢或漏判的问题：带标题栏窗口下「活动奖励 / 奖励已发送至收件箱」的居中 `OK` 按钮中心落在 `y ≈ 0.93`，现放宽居中（`x ∈ [0.30, 0.70]`）确认按钮纵带上限至 `0.96`（角落 `返回/确认` 底栏提示仍按 `0.92` 严格排除）。
-- 进一步优化弹窗响应节奏：`ORDINARY_CONFIRM_WAIT_MS` 调至 `700ms`、`MULTI_BUTTON_WAIT_MS` 调至 `500ms`（不降低焦点核验门槛，卡住退避仍为 `5000ms`），并用仓库真实弹窗样本集（`myleague_gp_reward_popup`、`popup_inbox_ok_1109`、`inbox_popup`、`login_bonus_popup`、`keymatch_ok_focused`）回归验证通过。
-
-## v3.0.0
-
-- 可替换感知与决策接口（`v2-bot::pipeline`）：新增 `PerceptionBackend`（含 `StaticPerceptionBackend` 离线回放后端）与 `DecisionPolicy`（含 `EngineDecisionPolicy` 包装现有 `BotEngine` 与 `MODULES` 场景注册表），在不破坏 2.x 场景与配置的前提下支持感知/决策策略替换。
-- 我的联赛零输入影子对照（`v2-bot::shadow` + `v3_0_shadow_parity`）：新增 `run_zero_input_shadow` 对照器并在 `tools/run_v2_replay_gate.ps1` 中强制门禁（8 张真实 `TestData` 截图实测推理 + 10 步多故障轨迹），验证页型/动作/停机分歧均为 0。
-- V2 → V3 配置迁移、原字节备份与可验证回滚（`v2-core::migration`）：新增 `migrate_config_with_backup`（先落 `<path>.v2.bak` 原字节备份再升级写盘并回读校验，失败自动还原）与 `rollback_config_from_backup`（校验备份后原子还原）。
-
-## v2.9.0
-
-- 弹窗 `OK` / `确定` 识别与按键响应提速：`PopupBrain` 将未稳定弹窗复查等待 `MULTI_BUTTON_WAIT_MS` 由 2000ms 降至 650ms、普通确认后等待 `ORDINARY_CONFIRM_WAIT_MS` 由 2000ms 降至 900ms（不降低焦点核验门槛，卡住退避仍保持 5000ms）；`observation.rs` 在 `HasConfirm` 连续弹窗链切帧时启用 `POPUP_REREAD_MIN_MS`（180ms）快速重读，显著改善连续弹窗与确认页流畅度。
-- `match_brain` 纯判定逻辑拆分：将 2,887 行的 `match_brain.rs` 拆分为 `match_brain/{mod.rs, predicates.rs, tests.rs}`，保持公开接口与回放行为完全一致。
-- 兼容性与恢复回归加固：新增 `v2_9_lan_dto_and_legacy_config_compatibility`，验证 LAN/UI DTO 契约、旧版 2.x 配置加载与损坏配置导入不破坏现有文件。
-
 ## v2.8.1
 
-- 国际服「关于」页更新开发与维护署名；早期 C 版来源仍保留在仓库文档中。
-- 本次仅更新署名及文档表述，不改动挂机、识别或导航逻辑。
+- 自动更新器跨大版本识别修复（R6）：`published_v2_version` 放开同时识别 `2.x` 与 `3.x` 正式版及预发布版本（如 `2.8.1`、`3.0.0`、`3.0.6-beta.1`），保持 R2 清单与 GitHub 回退校验、SHA-256 完整性检查与降级拦截不变。
+- 手柄代理 v2.0 升级与旧版代理自动更新弹窗：
+  - `xinput1_3.c` 可逆反 Steam Input Hook（仅在挂机激活期间以 8 字节原子写临时接管，停机/心跳过期/卸载瞬间原子恢复原 hook 字节，并钉住模块防卸载竞态），彻底解决停机后手柄无法重占 slot0 问题。
+  - 按变体优先加载 System32 真身并自动回退 `xinput1_4.dll -> xinput1_3.dll -> xinput9_1_0.dll`，补齐 `XInputGetStateEx` / `XInputGetAudioDeviceIds` 透传。
+  - 启动及点击开始挂机前自动检测旧版代理 DLL，弹窗提示并提供「立即更新代理文件」一键升级。
+- 安全与可靠性整改（R1–R9）：
+  - **每周活动判定修复（R1）**：区分普通周活动与阵容挑战，`handle_launch_ready` 与 `seq.finish_launch` 开赛前核验 `is_main_reward_done` / `is_activity_completed`，并对 `100 GP` 词块做空间去重防误停或漏停；真实截图在 Tiny/Small 双档 OCR 回归通过。
+  - **V2→V3 配置备份迁移与启动接入（R2/R3）**：`migration.rs` 原子写入 `.v2.bak` 原字节备份与升级校验，双失败返回真实错误不虚报恢复；`BotHost::with_data_dir` 启动自动迁移，`load_config` 严格只读。
+  - **应用内可取消关机倒计时（R7）**：挂机达标自动关机改由应用内 `schedule_shutdown` 60 秒可取消倒计时管理，启动新任务/停机/切换立即取消，触发时执行非强制 `shutdown /s /t 0`（不带 `/f`）。
+  - **游戏静音原状态恢复（R8）**：`AudioMuteTracker` 按 `(pid, session_instance_id)` 经 `GetMute()` 记录仅由本工具静音的会话，停止挂机时绝不误取消用户原本手动静音的会话。
+  - **工作流与门禁加固（R4/R5/R9）**：修复 `build-vision-svc.yml` 标签过滤排除 `v3.*` 避免重复构建；强化 YOLO 模型验收零命中类防线；完成四大场景零输入影子对照与独立预期校验。
+- 弹窗与导航提速及署名更新：
+  - 窗口模式底部居中 `OK` 弹窗纵带放宽至 `0.96` 防止裁切，`PopupBrain` 响应提速至 `700ms` / `500ms`，`my_league` / `ai_ladder` / `match_brain` 赛前一次定位与页面切换等待提速（不放宽安全核验门槛）。
+  - 国际服「关于」页更新开发与维护署名，早期 C 版来源保留在仓库文档中。
 
 ## v2.8.0
 

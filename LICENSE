@@ -18,9 +18,9 @@
   授权或背书关系。文中提及的「eFootball」「实况足球」等名称与标识，
   其商标与著作权均归各自权利人所有，仅用于说明本工具的适用对象。
 
-  国际服 V2 由 Henry 主导开发与维护。早期 C 版基于 Dabao#1392 的
-  eFootball Bot（github.com/abababaaaa/efootball-bot）；沿用或移植的
-  部分保留原项目来源与署名。本项目不提供、不分发、亦不修改游戏本体及任何
+  本项目的原始作者为 Dabao#1392（github.com/abababaaaa/efootball-bot）。
+  本仓库在其开源代码基础上剥离国服相关逻辑后，仅面向 Steam 国际服
+  进行长期维护与迭代。本项目不提供、不分发、亦不修改游戏本体及任何
   官方资源文件，所有自动化能力均通过屏幕画面识别与输入模拟实现。
 
 
@@ -160,19 +160,18 @@
   项目仓库    github.com/idhuanxiang/efootball-bot
   问题反馈    github.com/idhuanxiang/efootball-bot/issues
   版本发布    github.com/idhuanxiang/efootball-bot/releases
-  V2 开发维护  Henry
-  早期 C 版来源  Dabao#1392（github.com/abababaaaa/efootball-bot）
+  当前维护    Henry
+  原始作者    Dabao#1392（github.com/abababaaaa/efootball-bot）
 
 
 ========================================================================
   English Summary
 ------------------------------------------------------------------------
 
-  Henry leads the development and maintenance of the unofficial, free V2
-  Steam International edition (github.com/idhuanxiang/efootball-bot).
-  The early C edition was based on the work of Dabao#1392
-  (github.com/abababaaaa/efootball-bot). Reused or ported portions retain
-  upstream attribution. The project is not affiliated with,
+  This is an unofficial, free, personal-learning project maintained by
+  Henry (github.com/idhuanxiang/efootball-bot), forked and adapted for
+  the Steam International edition from the original work of Dabao#1392
+  (github.com/abababaaaa/efootball-bot). It is not affiliated with,
   endorsed by, or authorized by KONAMI or any regional publisher of
   eFootball. All trademarks and copyrights belong to their respective
   owners.

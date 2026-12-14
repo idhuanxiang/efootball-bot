@@ -90,11 +90,17 @@ static volatile LONG g_packet;
 static volatile LONG g_userEnabled = 1;
 static volatile LONG g_syntheticCalls;
 static void*        g_steamTarget;
+static LONG64       g_steamOrigBytes;
+static BOOL         g_steamHookSaved;
+static BOOL         g_ownHookActive;
+static CRITICAL_SECTION g_hookCs;
+static volatile LONG g_hookCsReady;
 static HMODULE      g_selfModule;
 static BOOL         g_callerScope = TRUE;
 static ULONGLONG    g_lastScopeLog;
 static ULONGLONG    g_lastShmRetry;
 static volatile LONG g_shmRetryBusy;
+static const char   g_proxyVersionMarker[] = "EFOOTBALL_BOT_PROXY_V2";
 typedef USHORT (WINAPI *PFN_RTL_CAPTURE)(ULONG FramesToSkip, ULONG FramesToCapture, PVOID* BackTrace, PULONG BackTraceHash);
 static PFN_RTL_CAPTURE g_capture;
 
@@ -133,50 +139,109 @@ void __stdcall ProxyOrdinal1(void) { }
 /* 导出函数前置声明（EnsureOwnHook 需要取地址） */
 DWORD WINAPI XInputGetState(DWORD idx, XINPUT_STATE* st);
 
-/* ---------------- 内联 JMP 改写（反 Steam overlay hook，8B 原子 CAS 避免撕裂） ---------------- */
-static void PatchJmp(void* at, void* to)
+/* ---------------- 内联 JMP 改写（可逆反 Steam Input hook，8B 原子 CAS 避免撕裂） ---------------- */
+static BOOL PatchBytes8(void* at, LONG64 desired)
 {
     DWORD old = 0;
-    if (!VirtualProtect(at, 8, PAGE_EXECUTE_READWRITE, &old)) return;
-    volatile LONG64* slot = (volatile LONG64*)at;
-    int32_t rel = (int32_t)((unsigned char*)to - ((unsigned char*)at + 5));
-    for (int i = 0; i < 4; i++) {
-        LONG64 cur = *slot;
-        unsigned char bytes[8];
-        memcpy(bytes, &cur, 8);
-        bytes[0] = 0xE9;
-        memcpy(bytes + 1, &rel, sizeof(rel));
-        LONG64 next;
-        memcpy(&next, bytes, 8);
-        if (InterlockedCompareExchange64(slot, next, cur) == cur) break;
+    if (!VirtualProtect(at, 8, PAGE_EXECUTE_READWRITE, &old)) return FALSE;
+    if ((((uintptr_t)at) & 7u) == 0) {
+        volatile LONG64* slot = (volatile LONG64*)at;
+        for (int i = 0; i < 4; i++) {
+            LONG64 cur = *slot;
+            if (InterlockedCompareExchange64(slot, desired, cur) == cur) break;
+        }
+    } else {
+        memcpy(at, &desired, 8);
     }
     VirtualProtect(at, 8, old, &old);
     FlushInstructionCache(GetCurrentProcess(), at, 8);
+    return TRUE;
+}
+
+static LONG64 MakeJmpBytes8(void* at, void* to, LONG64 cur)
+{
+    int32_t rel = (int32_t)((unsigned char*)to - ((unsigned char*)at + 5));
+    unsigned char bytes[8];
+    memcpy(bytes, &cur, 8);
+    bytes[0] = 0xE9;
+    memcpy(bytes + 1, &rel, sizeof(rel));
+    LONG64 next = 0;
+    memcpy(&next, bytes, 8);
+    return next;
 }
 
 static DWORD WINAPI FilterGetState(DWORD idx, XINPUT_STATE* st);
+static BOOL ReadSnapshot(PadSharedV1* out);
 
-static void EnsureOwnHook(void)
+static BOOL BotIsActiveNow(void)
 {
-    if (!g_counterHook) return;
+    if (!g_proxyEnabled || !g_whitelisted) return FALSE;
+    if (InterlockedCompareExchange(&g_userEnabled, 1, 1) == 0) return FALSE;
+    PadSharedV1 snap;
+    if (!ReadSnapshot(&snap)) return FALSE;
+    if (snap.magic != PAD_SHM_MAGIC || snap.version != PAD_SHM_VERSION) return FALSE;
+    if (!(snap.flags & PAD_FLAG_ACTIVE)) return FALSE;
+    if (!(snap.targetMask & g_targetBit)) return FALSE;
+    if (snap.heartbeatMs <= 0) return FALSE;
+    ULONGLONG now = GetTickCount64();
+    if (now > (ULONGLONG)snap.heartbeatMs &&
+        (now - (ULONGLONG)snap.heartbeatMs) > g_heartbeatTimeout) return FALSE;
+    return TRUE;
+}
+
+static void SyncCounterHook(void)
+{
+    if (!g_counterHook || InterlockedCompareExchange(&g_hookCsReady, 1, 1) == 0) return;
+    EnterCriticalSection(&g_hookCs);
     unsigned char* p = (unsigned char*)&XInputGetState;
-    if (p[0] != 0xE9) return;
-    int32_t rel = 0;
-    memcpy(&rel, p + 1, sizeof(rel));
-    void* target = (void*)(p + 5 + rel);
-    if (target == (void*)&FilterGetState) return;
-    g_steamTarget = target;
-    PatchJmp(p, (void*)&FilterGetState);
-    LogW(L"反 hook：XInputGetState 被改写为 %p，已指回本代理", target);
+    LONG64 cur = 0;
+    memcpy(&cur, p, 8);
+    unsigned char curBytes[8];
+    memcpy(curBytes, &cur, 8);
+
+    if (BotIsActiveNow()) {
+        if (curBytes[0] == 0xE9) {
+            int32_t rel = 0;
+            memcpy(&rel, curBytes + 1, sizeof(rel));
+            void* target = (void*)(p + 5 + rel);
+            if (target != (void*)&FilterGetState) {
+                g_steamOrigBytes = cur;
+                g_steamHookSaved = TRUE;
+                g_steamTarget = target;
+                LONG64 next = MakeJmpBytes8(p, (void*)&FilterGetState, cur);
+                if (PatchBytes8(p, next)) {
+                    g_ownHookActive = TRUE;
+                    LogW(L"反 hook(v2)：Bot 激活，已临时接管 Steam hook (%p)", target);
+                }
+            }
+        }
+    } else if (g_ownHookActive && g_steamHookSaved) {
+        if (curBytes[0] == 0xE9) {
+            int32_t rel = 0;
+            memcpy(&rel, curBytes + 1, sizeof(rel));
+            void* target = (void*)(p + 5 + rel);
+            if (target == (void*)&FilterGetState) {
+                if (PatchBytes8(p, g_steamOrigBytes)) {
+                    g_ownHookActive = FALSE;
+                    LogW(L"反 hook(v2)：Bot 已停机/心跳过期，已原子还原 Steam 原 hook 字节");
+                }
+            } else {
+                g_ownHookActive = FALSE;
+            }
+        } else {
+            g_ownHookActive = FALSE;
+        }
+    }
+    LeaveCriticalSection(&g_hookCs);
 }
 
 static DWORD WINAPI HookWatchdog(LPVOID unused)
 {
     (void)unused;
     while (InterlockedCompareExchange(&g_watchdogStop, 0, 0) == 0) {
-        Sleep(1000);
+        Sleep(250);
         if (InterlockedCompareExchange(&g_watchdogStop, 0, 0) != 0) break;
-        EnsureOwnHook();
+        SyncCounterHook();
     }
     return 0;
 }
@@ -326,17 +391,23 @@ static void InitOnce(void)
     LoadIni();
     g_whitelisted = ProcessIsTarget();
 
-    WCHAR sys[MAX_PATH];
-    GetSystemDirectoryW(sys, MAX_PATH);
-    wcsncat(sys, L"\\", MAX_PATH - wcslen(sys) - 1);
-    wcsncat(sys, selfName, MAX_PATH - wcslen(sys) - 1);
-    HMODULE real = LoadLibraryExW(sys, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-    if (!real) real = LoadLibraryExW(sys, NULL, 0);
-    if (!real && _wcsicmp(selfName, L"xinput1_3.dll") != 0) {
+    const WCHAR* candidates[4] = { selfName, L"xinput1_4.dll", L"xinput1_3.dll", L"xinput9_1_0.dll" };
+    const WCHAR* loadedRealName = L"";
+    HMODULE real = NULL;
+    for (int i = 0; i < 4 && !real; i++) {
+        const WCHAR* cand = candidates[i];
+        BOOL dup = FALSE;
+        for (int j = 0; j < i; j++) {
+            if (_wcsicmp(candidates[j], cand) == 0) { dup = TRUE; break; }
+        }
+        if (dup) continue;
+        WCHAR sys[MAX_PATH];
         GetSystemDirectoryW(sys, MAX_PATH);
-        wcsncat(sys, L"\\xinput1_3.dll", MAX_PATH - wcslen(sys) - 1);
+        wcsncat(sys, L"\\", MAX_PATH - wcslen(sys) - 1);
+        wcsncat(sys, cand, MAX_PATH - wcslen(sys) - 1);
         real = LoadLibraryExW(sys, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
         if (!real) real = LoadLibraryExW(sys, NULL, 0);
+        if (real) loadedRealName = cand;
     }
     g_realMod = real;
     if (real) {
@@ -352,11 +423,19 @@ static void InitOnce(void)
     }
     if (g_proxyEnabled) OpenShared();
 
-    LogW(L"代理(%ls)已加载：Enable=%d 进程=%ls 白名单=%d 目标位=0x%X 共享内存=%p 真身=%p",
-         selfName, g_proxyEnabled, g_whitelisted ? L"命中" : L"非目标", g_whitelisted, g_targetBit, g_shm, real);
+    LogW(L"代理(%ls/%hs)已加载：Enable=%d 进程=%ls 白名单=%d 目标位=0x%X 共享内存=%p 真身=%p(%ls)",
+         selfName, g_proxyVersionMarker, g_proxyEnabled, g_whitelisted ? L"命中" : L"非目标",
+         g_whitelisted, g_targetBit, g_shm, real, loadedRealName[0] ? loadedRealName : L"无");
 
-    if (g_proxyEnabled && g_whitelisted && g_counterHook)
+    if (g_proxyEnabled && g_whitelisted && g_counterHook) {
+        HMODULE pinned = NULL;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           (LPCWSTR)&InitOnce, &pinned);
+        InitializeCriticalSection(&g_hookCs);
+        InterlockedExchange(&g_hookCsReady, 1);
+        SyncCounterHook();
         g_watchdogThread = CreateThread(NULL, 0, HookWatchdog, NULL, 0, NULL);
+    }
 
     InterlockedExchange(&g_initState, 2);
 }
@@ -588,6 +667,17 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         DisableThreadLibraryCalls(inst);
     } else if (reason == DLL_PROCESS_DETACH) {
         InterlockedExchange(&g_watchdogStop, 1);
+        if (g_ownHookActive && g_steamHookSaved) {
+            unsigned char* p = (unsigned char*)&XInputGetState;
+            if (p[0] == 0xE9) {
+                int32_t rel = 0;
+                memcpy(&rel, p + 1, sizeof(rel));
+                if ((void*)(p + 5 + rel) == (void*)&FilterGetState) {
+                    PatchBytes8(p, g_steamOrigBytes);
+                }
+            }
+            g_ownHookActive = FALSE;
+        }
         if (g_watchdogThread) {
             /* DllMain 持 OS Loader Lock，绝不可 WaitForSingleObject 等线程退出或调 FreeLibrary */
             CloseHandle(g_watchdogThread);

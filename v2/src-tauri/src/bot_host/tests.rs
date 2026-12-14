@@ -1151,3 +1151,79 @@ fn v2_9_lan_dto_and_legacy_config_compatibility() {
     assert!(!reloaded.file_log_enabled);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn r3_host_startup_upgrades_legacy_config_once_and_guards_readonly_corrupt_and_future() {
+    let base = std::env::temp_dir().join(format!("efootball-r3-host-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+
+    // 1) 旧版 v2 配置：首次启动升级到 v3 并保留精确 .v2.bak；再次启动幂等且不覆盖 .v2.bak。
+    let legacy_dir = base.join("legacy");
+    fs::create_dir_all(&legacy_dir).unwrap();
+    let legacy_raw = "{\n  \"SchemaVersion\": 2,\n  \"Theme\": \"Ocean\",\n  \"FileLogEnabled\": false\n}\n";
+    let legacy_path = config_path(&legacy_dir);
+    fs::write(&legacy_path, legacy_raw).unwrap();
+
+    let host1 = BotHost::with_data_dir(legacy_dir.clone());
+    let bak = v2_core::migration::backup_path_for(&legacy_path);
+    assert!(bak.is_file(), "startup migration must create .v2.bak");
+    assert_eq!(fs::read_to_string(&bak).unwrap(), legacy_raw);
+    let loaded1 = host1.load_config();
+    assert_eq!(loaded1.schema_version, v2_core::config::CURRENT_SCHEMA_VERSION);
+    assert_eq!(loaded1.theme, "Ocean");
+    assert!(!loaded1.file_log_enabled);
+
+    let after_first = fs::read_to_string(&legacy_path).unwrap();
+    let _host2 = BotHost::with_data_dir(legacy_dir.clone());
+    assert_eq!(fs::read_to_string(&legacy_path).unwrap(), after_first);
+    assert_eq!(fs::read_to_string(&bak).unwrap(), legacy_raw);
+
+    // 2) 当前版 v3 配置：不重写、不建 .v2.bak。
+    let current_dir = base.join("current");
+    fs::create_dir_all(&current_dir).unwrap();
+    let current_raw = format!("{{\"SchemaVersion\":{},\"Theme\":\"Dark\"}}", v2_core::config::CURRENT_SCHEMA_VERSION);
+    let current_path = config_path(&current_dir);
+    fs::write(&current_path, &current_raw).unwrap();
+    let _host_cur = BotHost::with_data_dir(current_dir.clone());
+    assert_eq!(fs::read_to_string(&current_path).unwrap(), current_raw);
+    assert!(!v2_core::migration::backup_path_for(&current_path).exists());
+
+    // 3) 未知未来版本 (99)：不降级、不覆盖。
+    let future_dir = base.join("future");
+    fs::create_dir_all(&future_dir).unwrap();
+    let future_raw = r#"{"SchemaVersion":99,"Theme":"Aurora"}"#;
+    let future_path = config_path(&future_dir);
+    fs::write(&future_path, future_raw).unwrap();
+    let _host_fut = BotHost::with_data_dir(future_dir.clone());
+    assert_eq!(fs::read_to_string(&future_path).unwrap(), future_raw);
+    assert!(!v2_core::migration::backup_path_for(&future_path).exists());
+
+    // 4) 损坏 JSON：不静默写回默认值，且无 .v2.bak（由 load_from 隔离为 .bad 留档）。
+    let corrupt_dir = base.join("corrupt");
+    fs::create_dir_all(&corrupt_dir).unwrap();
+    let corrupt_path = config_path(&corrupt_dir);
+    fs::write(&corrupt_path, "{broken json").unwrap();
+    let host_cor = BotHost::with_data_dir(corrupt_dir.clone());
+    assert!(!corrupt_path.exists(), "corrupt config must not be overwritten with defaults");
+    assert_eq!(fs::read_to_string(corrupt_dir.join("config.json.bad")).unwrap(), "{broken json");
+    assert!(!v2_core::migration::backup_path_for(&corrupt_path).exists());
+    let _ = host_cor.load_config();
+    assert!(!corrupt_path.exists(), "load_config must not write defaults back");
+
+    // 5) 只读旧版配置：迁移失败但不破坏原文件，也不静默写回默认配置。
+    let ro_dir = base.join("readonly");
+    fs::create_dir_all(&ro_dir).unwrap();
+    let ro_path = config_path(&ro_dir);
+    fs::write(&ro_path, legacy_raw).unwrap();
+    let mut perms = fs::metadata(&ro_path).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&ro_path, perms).unwrap();
+    let host_ro = BotHost::with_data_dir(ro_dir.clone());
+    assert_eq!(fs::read_to_string(&ro_path).unwrap(), legacy_raw);
+    assert!(host_ro.logs(100).into_iter().any(|l| l.message.contains("启动迁移失败")));
+    let mut rw = fs::metadata(&ro_path).unwrap().permissions();
+    rw.set_readonly(false);
+    fs::set_permissions(&ro_path, rw).unwrap();
+
+    let _ = fs::remove_dir_all(&base);
+}

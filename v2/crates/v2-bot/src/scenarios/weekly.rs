@@ -130,20 +130,29 @@ pub fn is_weekly_only(wk: WkScreen) -> bool {
 
 /// 阵容挑战是否已完成（C# `WeeklyBrain.IsActivityCompleted`）。
 /// 「活动已完成 / 不要忘记从收件箱领取奖励哦。」+ 全 100 GP 安慰奖
-///（奖励区 ≥2 处独立的「100 GP」；词级近似，见实现注释）。
+///（奖励区 ≥2 处空间独立的「100 GP」；对 `words` 与 `merged_words` 按空间去重）。
 #[must_use]
 pub fn is_activity_completed(obs: &Observation) -> bool {
     if obs.contains_joined("活动已完成") || obs.contains_joined("收件箱领取奖励") {
         return true;
     }
     let merged = obs.merged_words();
-    let hits = obs
-        .words
-        .iter()
-        .chain(merged.iter())
-        .filter(|w| cx(w) > 0.35 && cy(w) > 0.50 && norm(&w.text) == "100GP")
-        .count();
-    hits >= 2
+    let mut unique: Vec<(f32, f32, f32, f32, f32, f32)> = Vec::new();
+    for w in obs.words.iter().chain(merged.iter()) {
+        if cx(w) <= 0.35 || cy(w) <= 0.50 || norm(&w.text) != "100GP" {
+            continue;
+        }
+        let (acx, acy) = (cx(w), cy(w));
+        let (ax0, ax1, ay0, ay1) = (w.x, w.x + w.w, w.y, w.y + w.h);
+        let duplicate = unique.iter().any(|&(bcx, bcy, bx0, bx1, by0, by1)| {
+            ((acx - bcx).abs() < 0.08 && (acy - bcy).abs() < 0.045)
+                || (ax0 < bx1 && ax1 > bx0 && ay0 < by1 && ay1 > by0)
+        });
+        if !duplicate {
+            unique.push((acx, acy, ax0, ax1, ay0, ay1));
+        }
+    }
+    unique.len() >= 2
 }
 
 /// 阵容挑战（Team Effort）主页判定（C# `WeeklyBrain.IsTeamEffortHome`）。
@@ -3966,5 +3975,100 @@ mod tests {
         assert_eq!(s.step(&o, &cfg), BotAction::Back);
         assert_eq!(s.phase, WkPhase::Retreating);
         assert!(s.done_slots().contains(&0));
+    }
+
+    #[test]
+    fn r1_event_home_separates_main_reward_from_remaining_points_and_single_100gp() {
+        let cfg = AppConfig::default();
+        let word_box = |text: &str, x: f32, y: f32, w: f32, h: f32| crate::Word {
+            text: text.to_string(),
+            x,
+            y,
+            w,
+            h,
+            score: 0.96,
+        };
+
+        // 1) 普通周活动仅剩余积分 + 单处 100 GP，无“获得的主要奖励”也无绿勾 -> 未完成。
+        let pending = obs(vec![
+            w("前往比赛", 0.15, 0.2),
+            w("主要奖励", 0.75, 0.6),
+            w("距离下个奖励还差910点积分", 0.75, 0.52),
+            word_box("100 GP", 0.70, 0.58, 0.09, 0.04),
+        ]);
+        assert!(!super::is_main_reward_done(&pending));
+
+        // 2) 文字单独命中“获得的主要奖励”（即使只有一处 100 GP + 剩余 910 分）-> 完成并在 AtHome/LaunchReady/排队中退槽。
+        let text_only = obs(vec![
+            w("前往比赛", 0.15, 0.2),
+            w("距离下个奖励还差910点积分", 0.75, 0.52),
+            word_box("100 GP", 0.70, 0.58, 0.09, 0.04),
+            w("获得的主要奖励", 0.75, 0.66),
+        ]);
+        assert!(super::is_main_reward_done(&text_only));
+
+        let mut s_launch = WeeklyScenario::new();
+        s_launch.set_phase(WkPhase::LaunchReady);
+        let mut text_launch = text_only.clone();
+        text_launch.probes.has_pixels = true;
+        text_launch.probes.league_go_match_focused = true;
+        assert_eq!(s_launch.step(&text_launch, &cfg), BotAction::Back);
+        assert_eq!(s_launch.phase, WkPhase::Retreating);
+        assert!(s_launch.done_slots().contains(&0));
+
+        // 排队里的 Confirm 也不得打在已完成的 EventHome 上。
+        let mut s_queued = WeeklyScenario::new();
+        s_queued.set_phase(WkPhase::LaunchReady);
+        s_queued.seq.push(BotAction::Confirm);
+        s_queued.seq_screen = Some((WkScreen::EventHome, super::classify_menu(&text_launch)));
+        assert_eq!(s_queued.step(&text_launch, &cfg), BotAction::Back);
+        assert_eq!(s_queued.phase, WkPhase::Retreating);
+
+        // 3) 仅绿勾命中（无“获得的主要奖励”文字）-> 完成；非主要奖励区绿勾/单独 100 GP 不算。
+        let mut green_only = pending.clone();
+        green_only.probes.weekly_main_reward_green_check = true;
+        assert!(super::is_main_reward_done(&green_only));
+    }
+
+    #[test]
+    fn r1_team_effort_deduplicates_single_100gp_and_requires_two_distinct_boxes() {
+        let word_box = |text: &str, x: f32, y: f32, w: f32, h: f32| crate::Word {
+            text: text.to_string(),
+            x,
+            y,
+            w,
+            h,
+            score: 0.96,
+        };
+        // 1) 单处 (0.55, 0.60, 0.09, 0.04) 即使与拆分 "100"+"GP" / 重叠框同时出现也不重复计数。
+        let single_with_split = obs(vec![
+            w("前往比赛", 0.15, 0.2),
+            w("赛程表", 0.15, 0.4),
+            word_box("100", 0.55, 0.60, 0.045, 0.04),
+            word_box("GP", 0.595, 0.60, 0.045, 0.04),
+            word_box("100 GP", 0.55, 0.60, 0.09, 0.04),
+        ]);
+        assert!(!super::is_activity_completed(&single_with_split));
+
+        // 2) 区域外干扰 (cx <= 0.35 或 cy <= 0.50) 不计入。
+        let out_of_region = obs(vec![
+            word_box("100 GP", 0.20, 0.60, 0.09, 0.04),
+            word_box("100 GP", 0.55, 0.40, 0.09, 0.04),
+            word_box("100 GP", 0.55, 0.60, 0.09, 0.04),
+        ]);
+        assert!(!super::is_activity_completed(&out_of_region));
+
+        // 3) 两处空间独立框 (y=0.60 与 y=0.72) 触发双框兜底完成。
+        let two_distinct = obs(vec![
+            w("前往比赛", 0.15, 0.2),
+            w("赛程表", 0.15, 0.4),
+            word_box("100 GP", 0.55, 0.60, 0.09, 0.04),
+            word_box("100 GP", 0.55, 0.72, 0.09, 0.04),
+        ]);
+        assert!(super::is_activity_completed(&two_distinct));
+
+        // 4) 空白与明确完成文案。
+        assert!(!super::is_activity_completed(&obs(vec![])));
+        assert!(super::is_activity_completed(&obs(vec![w("收件箱领取奖励", 0.6, 0.5)])));
     }
 }
