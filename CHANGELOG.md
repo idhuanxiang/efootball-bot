@@ -6,6 +6,12 @@
 > 本仓库自 v1.0.0 起独立维护，仅面向 Steam 国际服。v9.4.7 及更早的历史条目属于原始项目
 > （原作者 Dabao#1392，原始仓库 https://github.com/abababaaaa/efootball-bot），不在本仓库重复记录。
 
+## v3.0.0
+
+- 可替换感知与决策接口（`v2-bot::pipeline`）：新增 `PerceptionBackend`（含 `StaticPerceptionBackend` 离线回放后端）与 `DecisionPolicy`（含 `EngineDecisionPolicy` 包装现有 `BotEngine` 与 `MODULES` 场景注册表），在不破坏 2.x 场景与配置的前提下支持感知/决策策略替换。
+- 我的联赛零输入影子对照（`v2-bot::shadow` + `v3_0_shadow_parity`）：新增 `run_zero_input_shadow` 对照器并在 `tools/run_v2_replay_gate.ps1` 中强制门禁（8 张真实 `TestData` 截图实测推理 + 10 步多故障轨迹），验证页型/动作/停机分歧均为 0。
+- V2 → V3 配置迁移、原字节备份与可验证回滚（`v2-core::migration`）：新增 `migrate_config_with_backup`（先落 `<path>.v2.bak` 原字节备份再升级写盘并回读校验，失败自动还原）与 `rollback_config_from_backup`（校验备份后原子还原）。
+
 ## v2.9.0
 
 - 弹窗 `OK` / `确定` 识别与按键响应提速：`PopupBrain` 将未稳定弹窗复查等待 `MULTI_BUTTON_WAIT_MS` 由 2000ms 降至 650ms、普通确认后等待 `ORDINARY_CONFIRM_WAIT_MS` 由 2000ms 降至 900ms（不降低焦点核验门槛，卡住退避仍保持 5000ms）；`observation.rs` 在 `HasConfirm` 连续弹窗链切帧时启用 `POPUP_REREAD_MIN_MS`（180ms）快速重读，显著改善连续弹窗与确认页流畅度。

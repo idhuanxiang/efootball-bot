@@ -8,6 +8,7 @@ use serde::Deserialize;
 pub mod config;
 pub mod daily_stats;
 mod daily_stats_writer;
+pub mod migration;
 
 pub use config::AppConfig;
 pub use daily_stats::{CalDate, DailyStatsData, DailyStatsStore, DayStat, ModeStat};

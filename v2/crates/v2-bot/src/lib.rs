@@ -35,6 +35,8 @@ pub mod engine;
 pub mod match_brain;
 mod match_numbers;
 mod match_transition_ocr;
+pub mod pipeline;
 pub mod popup_brain;
 pub mod scenarios;
+pub mod shadow;
 mod step_metrics;

@@ -65,3 +65,13 @@ Invoke-ReplaySuite -CargoArgs @(
     'test', '--locked', '--manifest-path', $manifest, '-p', 'v2-bot', '--test', 'v2_7_stability_replay',
     '--', '--test-threads=1', '--format', 'pretty', '--color', 'never'
 ) -ExpectedTests $expectedStabilityReplays
+
+$expectedShadowReplays = @(
+    'v3_0_myleague_real_fixture_zero_input_shadow_parity',
+    'v3_0_myleague_trajectory_zero_input_shadow_parity'
+)
+
+Invoke-ReplaySuite -CargoArgs @(
+    'test', '--locked', '--manifest-path', $manifest, '-p', 'v2-bot', '--test', 'v3_0_shadow_parity',
+    '--', '--test-threads=1', '--format', 'pretty', '--color', 'never'
+) -ExpectedTests $expectedShadowReplays

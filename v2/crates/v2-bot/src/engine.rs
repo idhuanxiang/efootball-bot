@@ -1402,6 +1402,12 @@ impl BotEngine {
         self.task_completed
     }
 
+    /// 读取本次停机原因（不消费）。
+    #[must_use]
+    pub fn stop_note(&self) -> Option<&str> {
+        self.stop_note.as_deref()
+    }
+
     /// 取走本次停机原因（仅消费一次）。
     pub fn take_stop_note(&mut self) -> Option<String> {
         self.stop_note.take()
