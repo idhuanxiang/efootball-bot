@@ -1977,6 +1977,11 @@ impl WeeklyScenario {
                 return Some(BotAction::Wait(800));
             }
             WkScreen::TeamEffortHome | WkScreen::EventHome => {
+                if (wk == WkScreen::EventHome && is_main_reward_done(obs))
+                    || (wk == WkScreen::TeamEffortHome && is_activity_completed(obs))
+                {
+                    return Some(self.retire_completed_event());
+                }
                 if wk == WkScreen::TeamEffortHome && obs.probes.weekly_plan_badge {
                     self.plan_fix_attempts += 1;
                     if self.plan_fix_attempts > 3 {
@@ -2928,6 +2933,8 @@ impl Scenario for WeeklyScenario {
         if let Some(action) = self.seq.finish_launch(obs, || {
             self.seq_screen == Some((wk, ml)) && self.phase == WkPhase::LaunchReady
                 && matches!(wk, WkScreen::EventHome | WkScreen::TeamEffortHome)
+                && !(wk == WkScreen::EventHome && is_main_reward_done(obs))
+                && !(wk == WkScreen::TeamEffortHome && is_activity_completed(obs))
                 && !obs.probes.weekly_plan_badge && Self::launch_target(obs)
         }) {
             return action;
@@ -3922,5 +3929,42 @@ mod tests {
 
         let generic_popup = obs(vec![w("OK", 0.5, 0.7)]);
         assert!(!s.suppress_popup_brain(&generic_popup));
+    }
+
+    #[test]
+    fn launch_ready_retires_event_immediately_when_main_reward_is_done() {
+        let cfg = AppConfig::default();
+        for use_green_check in [false, true] {
+            let mut s = WeeklyScenario::new();
+            s.set_phase(WkPhase::LaunchReady);
+            let mut words = vec![w("前往比赛", 0.15, 0.2), w("主要奖励", 0.75, 0.6)];
+            if !use_green_check {
+                words.push(w("获得的主要奖励", 0.75, 0.7));
+            }
+            let mut o = obs(words);
+            o.probes.has_pixels = true;
+            o.probes.league_go_match_focused = true;
+            o.probes.weekly_main_reward_green_check = use_green_check;
+            assert_eq!(s.step(&o, &cfg), BotAction::Back);
+            assert_eq!(s.phase, WkPhase::Retreating);
+            assert!(s.done_slots().contains(&0));
+        }
+    }
+
+    #[test]
+    fn launch_ready_retires_team_effort_when_activity_completed() {
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        s.set_phase(WkPhase::LaunchReady);
+        let mut o = obs(vec![
+            w("前往比赛", 0.15, 0.2),
+            w("赛程表", 0.15, 0.4),
+            w("活动已完成", 0.6, 0.5),
+        ]);
+        o.probes.has_pixels = true;
+        o.probes.league_go_match_focused = true;
+        assert_eq!(s.step(&o, &cfg), BotAction::Back);
+        assert_eq!(s.phase, WkPhase::Retreating);
+        assert!(s.done_slots().contains(&0));
     }
 }

@@ -6,6 +6,10 @@
 > 本仓库自 v1.0.0 起独立维护，仅面向 Steam 国际服。v9.4.7 及更早的历史条目属于原始项目
 > （原作者 Dabao#1392，原始仓库 https://github.com/abababaaaa/efootball-bot），不在本仓库重复记录。
 
+## v3.0.5
+
+- 修复每周活动刷满主要奖励（如「获得的主要奖励」或右栏绿勾）后仍继续开赛不停机的问题：此前赛后回到活动主页时状态仍停留在 `LaunchReady`（避免每场重复进设置页核验），而 `handle_launch_ready` 与 `seq.finish_launch` 缺少对 `is_main_reward_done` / `is_activity_completed` 的核验，导致直接按 `Confirm` 继续开下一场。现已补齐开赛前核验与立即退槽逻辑（并新增 `launch_ready_retires_event_immediately_when_main_reward_is_done`、`launch_ready_retires_team_effort_when_activity_completed` 单测）。
+
 ## v3.0.4
 
 - 修复 `v2-bot` 集成测试中 21 处旧版硬编码等待时长断言（`match_brain`、`popup_engine`、`scenario_integration`、`hub_navigation`、`scenarios`），并将 `ORDINARY_CONFIRM_WAIT_MS` 公开给集成测试引用，确保 `v2 CI` 与 `v2 Build & Release` 门禁全量通过。
