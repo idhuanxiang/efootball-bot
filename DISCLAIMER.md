@@ -8,9 +8,9 @@
 
 ## 一、非官方产品
 
-本项目由个人（Henry）独立开发与维护，与 KONAMI 株式会社、eFootball 官方以及任何地区的游戏代理运营方**没有任何隶属、合作、授权或背书关系**。项目中出现的「eFootball」「实况足球」等名称与标识，其商标与著作权归各自权利人所有，仅用于说明本工具的适用对象。
+国际服 V2 由 Henry 主导开发与维护，与 KONAMI 株式会社、eFootball 官方以及任何地区的游戏代理运营方**没有任何隶属、合作、授权或背书关系**。项目中出现的「eFootball」「实况足球」等名称与标识，其商标与著作权归各自权利人所有，仅用于说明本工具的适用对象。
 
-本项目的原始作者为 **Dabao#1392**（原始仓库：[https://github.com/abababaaaa/efootball-bot](https://github.com/abababaaaa/efootball-bot)）；本仓库在其基础上剥离国服（网易代理版）相关功能后进行优化并仅面向 Steam 国际服继续维护。
+早期 C 版基于 **Dabao#1392** 的 [eFootball Bot](https://github.com/abababaaaa/efootball-bot)。沿用或移植的部分保留原项目来源与署名。
 
 本项目不提供、不分发、不修改游戏本体及其任何资源文件，全部功能均通过识别屏幕画面与模拟输入实现。
 
@@ -65,4 +65,4 @@ This is an unofficial, free, personal-learning project. It is **not affiliated w
 
 ---
 
-*问题与反馈：[Issues](https://github.com/idhuanxiang/efootball-bot/issues) · 维护者 [Henry](https://github.com/idhuanxiang) · 原始作者 [Dabao#1392](https://github.com/abababaaaa)*
+*问题与反馈：[Issues](https://github.com/idhuanxiang/efootball-bot/issues) · 维护者 [Henry](https://github.com/idhuanxiang)*

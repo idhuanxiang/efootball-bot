@@ -6,7 +6,7 @@ import { Card, Muted, PageContainer, SectionTitle } from "../components/ui";
 
 /**
  * K1 关于页：按 C# AboutPage.xaml 改写——适配范围 / 画面与运行建议 /
- * 免责 / 来源与致谢 + 外链（走 open_url）。顶部保留可验证的事实行
+ * 免责 / 开发与维护 + 外链（走 open_url）。顶部保留可验证的事实行
  * （应用版本、当前主题、减弱动态、运行环境），M0–M4 诊断阶段说明已移除。
  */
 function LinkButton({ url, label }: { url: string; label: string }) {
@@ -161,19 +161,12 @@ export default function AboutPage() {
       </Card>
 
       <Card>
-        <SectionTitle>来源与致谢</SectionTitle>
+        <SectionTitle>开发与维护</SectionTitle>
         <div className="mt-3 flex flex-col gap-3">
           <div>
-            <div className="text-sm font-semibold">原始项目</div>
+            <div className="text-sm font-semibold">国际服 V2</div>
             <p className="mt-1 text-sm leading-6" style={{ color: "var(--text-secondary)" }}>
-              本项目源于 Dabao#1392 的开源作品；本仓库在移除国服相关功能后，独立面向
-              Steam 国际服持续维护与迭代。
-            </p>
-          </div>
-          <div>
-            <div className="text-sm font-semibold">当前维护</div>
-            <p className="mt-1 text-sm leading-6" style={{ color: "var(--text-secondary)" }}>
-              维护者：Henry
+              主导开发与维护：Henry
             </p>
             <p className="mt-2 text-sm">
               项目主页：
