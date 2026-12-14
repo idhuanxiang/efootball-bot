@@ -6,6 +6,11 @@
 > 本仓库自 v1.0.0 起独立维护，仅面向 Steam 国际服。v9.4.7 及更早的历史条目属于原始项目
 > （原作者 Dabao#1392，原始仓库 https://github.com/abababaaaa/efootball-bot），不在本仓库重复记录。
 
+## v2.8.5
+
+- 补全 `v2_8_4_next_plan_gate` 边界回放（周活动屏外磁贴、吞键、积分不足隔离，以及 `TestData` 实图在 `Tiny/Small` 双档下的 YOLO/过期帧冲突零误确认），并接入 `tools/run_v2_replay_gate.ps1`。
+- 诊断卡点摘要（`stall_summary.rs`）新增「状态分级」字段，明确区分「需要介入」「正在恢复或等待就绪」「等待新帧」与「正常运行中」；补全 `bot_host` 跨模块多故障组合单测（停机幂等、游戏重启后静音隔离与倒计时清理）。
+
 ## v2.8.4
 
 - 补齐 R7 应用内关机/睡眠倒计时界面提示与一键取消入口：`HostState` 与 `BotStatus` 新增 `pending_power_action` / `pending_power_remaining_secs`，新增 `bot_cancel_power_action` 命令与前端顶部倒计时横幅（「取消关机」/「取消睡眠」）。

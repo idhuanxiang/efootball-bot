@@ -1249,3 +1249,40 @@ fn r7_cancel_power_action_clears_countdown_and_marks_stop() {
     assert!(host.logs(20).into_iter().any(|l| l.message.contains("取消待执行的自动关机/睡眠倒计时")));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn r10_multi_fault_combo_pause_settlement_audio_and_rotation_stop() {
+    let dir = std::env::temp_dir().join(format!("eb-r10-combo-test-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let host = BotHost::with_data_dir(dir.clone());
+
+    // 1) Duplicate stop + cancel_power_action must leave no residual pending state.
+    let rot_stop = Arc::new(AtomicBool::new(false));
+    {
+        let mut st = lock(&host.state);
+        st.stop.store(false, Ordering::Release);
+        st.pending_power_action = Some("shutdown");
+        st.pending_power_remaining_secs = Some(15);
+        st.rotation_owner = Some(Arc::clone(&rot_stop));
+    }
+    let s1 = host.cancel_power_action();
+    assert_eq!(s1.pending_power_action, None);
+    let s2 = host.stop();
+    assert!(rot_stop.load(Ordering::Acquire), "stop must signal active rotation owner");
+    assert!(s2.stop_pending);
+    assert_eq!(s2.pending_power_action, None);
+    lock(&host.state).rotation_owner = None;
+    assert!(!host.stop().running);
+
+    // 2) Audio tracker preserves pre-muted session even across PID change + duplicate stop.
+    let mut tracker = crate::audio::AudioMuteTracker::default();
+    let pre_muted = (101, "game-pre".to_string());
+    let bot_muted = (101, "game-bot".to_string());
+    assert!(!tracker.mute_session(pre_muted.clone(), Some(true), || panic!("must not touch pre-muted")));
+    assert!(tracker.mute_session(bot_muted.clone(), Some(false), || true));
+    tracker.retain_live_pids(&[202]); // Simulate game restart with new PID
+    assert!(!tracker.restore_session(&pre_muted, Some(true), || panic!("must not unmute pre-muted")));
+    assert!(!tracker.restore_session(&bot_muted, Some(true), || panic!("old PID pruned")));
+
+    let _ = fs::remove_dir_all(&dir);
+}

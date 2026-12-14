@@ -48,8 +48,19 @@ pub(super) fn render(snapshot: Snapshot<'_>) -> String {
         },
         None => "无可核对的导航记录",
     };
+    let triage = if snapshot.issue.is_some() || matches!(snapshot.phase, "failed" | "degraded") {
+        "需要介入（存在异常或降级）"
+    } else if matches!(snapshot.phase, "restarting" | "waiting_for_game" | "updating" | "stopping") {
+        "正在恢复或等待就绪"
+    } else if nav.is_some_and(|n| n.observed.is_none()) {
+        "等待新帧"
+    } else if snapshot.phase == "idle" {
+        "未运行"
+    } else {
+        "正常运行中"
+    };
     format!(
-        "卡点摘要（生成报告时的缓存状态）\n当前页面：{}\n上次动作：{}\n当前等待：{waiting}\n最近导航：{progress}\n最近预览帧：{}\n最近异常：{}\n",
+        "卡点摘要（生成报告时的缓存状态）\n状态分级：{triage}\n当前页面：{}\n上次动作：{}\n当前等待：{waiting}\n最近导航：{progress}\n最近预览帧：{}\n最近异常：{}\n",
         snapshot.screen.unwrap_or("尚未识别"),
         snapshot.action.unwrap_or("暂无"),
         snapshot.frame,
@@ -98,5 +109,18 @@ mod tests {
         let mut snapshot = with_navigation(None, None);
         snapshot.phase = "paused";
         assert!(render(snapshot).contains("当前等待：已暂停"));
+    }
+
+    #[test]
+    fn triage_distinguishes_waiting_recovering_and_needs_intervention() {
+        assert!(render(with_navigation(None, None)).contains("状态分级：等待新帧"));
+
+        let mut rec = with_navigation(Some("比赛页"), Some(1));
+        rec.phase = "restarting";
+        assert!(render(rec).contains("状态分级：正在恢复或等待就绪"));
+
+        let mut issue = with_navigation(Some("比赛页"), Some(0));
+        issue.issue = Some("捕获超时");
+        assert!(render(issue).contains("状态分级：需要介入"));
     }
 }

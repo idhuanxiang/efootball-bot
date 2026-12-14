@@ -80,7 +80,9 @@ Invoke-ReplaySuite -CargoArgs @(
 $expectedNextPlanReplays = @(
     'gate_a_stop_conditions_duplicate_fulltime_and_popup_at_boundary',
     'gate_b_navigation_2x_to_3x_to_4x_zero_misconfirm_and_metrics',
-    'gate_c_vision_coordination_blocks_stale_black_and_popup_conflict'
+    'gate_b_weekly_offscreen_tile_swallowed_key_and_insufficient_points',
+    'gate_c_vision_coordination_blocks_stale_black_and_popup_conflict',
+    'gate_c_real_testdata_tiny_small_yolo_conflict_bounded_review'
 )
 
 Invoke-ReplaySuite -CargoArgs @(

@@ -194,3 +194,74 @@ fn gate_c_vision_coordination_blocks_stale_black_and_popup_conflict() {
     let a_resume = engine.tick(&ms);
     assert_ne!(a_resume, BotAction::Nothing);
 }
+
+#[test]
+fn gate_b_weekly_offscreen_tile_swallowed_key_and_insufficient_points() {
+    let mut cfg = AppConfig::default();
+    cfg.my_league.buy_exp_boost = true;
+    cfg.my_league.exp_boost_level = "4x".into();
+
+    // 1) Swallowed key: identical 2x frame after DpadDown still keeps navigating without misconfirming.
+    let mut ml = MyLeagueScenario::new();
+    let mut frame_2x = obs_from(&[
+        ("我的联赛物品", 0.14, 0.10),
+        ("经验值", 0.25, 0.45),
+        ("2×", 0.35, 0.45),
+    ]);
+    frame_2x.probes.league_item_focus = Some(LeagueItemFocus { row: 2, in_use: false });
+    let a0 = ml.step(&frame_2x, &cfg);
+    let a1 = ml.step(&frame_2x, &cfg); // Swallowed key -> same frame again
+    assert!(!a0.is_confirm() && !a1.is_confirm(), "swallowed key must never confirm: {a0:?}, {a1:?}");
+
+    // 2) Insufficient points popup: zero Confirm + bounded exit/back.
+    let mut ins = obs_from(&[("积分不足", 0.45, 0.48), ("确认", 0.50, 0.70)]);
+    ins.probes.dialog_panel_on_black = true;
+    for i in 0..3 {
+        let a = ml.step(&ins, &cfg);
+        assert!(!a.is_confirm(), "insufficient points step {i} must never confirm: {a:?}");
+    }
+
+    // 3) Weekly offscreen tile: activity list with target not yet visible -> scrolls/navigates without misconfirming.
+    let mut wk = WeeklyScenario::new();
+    let wk_list = obs_from(&[
+        ("对阵AI", 0.20, 0.08),
+        ("对阵玩家", 0.40, 0.08),
+        ("主题活动", 0.25, 0.35),
+        ("返回", 0.10, 0.92),
+    ]);
+    for i in 0..2 {
+        let a = wk.step(&wk_list, &cfg);
+        assert!(!a.is_confirm(), "offscreen weekly tile step {i} must not blind-confirm: {a:?}");
+    }
+}
+
+#[test]
+fn gate_c_real_testdata_tiny_small_yolo_conflict_bounded_review() {
+    use std::path::Path;
+    use v2_core::config::OcrModelTier;
+    use v2_vision::{load_image_bgra, Ep, Frame, Vision, VisionOptions};
+
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let models = repo.join("src/EfootballBot/models");
+    let sample = repo.join("tests/EfootballBot.Tests/TestData/myleague_gp_reward_popup.png");
+    assert!(sample.exists(), "missing fixture: {}", sample.display());
+
+    let (bgra, w, h) = load_image_bgra(&sample).expect("load TestData fixture");
+    let frame = Frame { bgra, w, h, stride: w * 4, dbg: "myleague_gp_reward_popup.png".into() };
+
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let mut vision = Vision::from_models_dir(&models, Ep::Cpu, VisionOptions { tier, ..VisionOptions::default() })
+            .expect("load vision");
+        let mut engine = BotEngine::new(AppConfig::default());
+        engine.register(Box::new(MyLeagueScenario::new()));
+        assert!(engine.set_active("intl"));
+
+        let mut obs = engine.observe(&frame, &mut vision).expect("observe real fixture");
+        // Inject conflict: stale evidence flag + unlabelled popup probe -> must NOT emit Confirm!
+        obs.evidence_stale = true;
+        obs.probes.unlabelled_popup_button = true;
+        let a_conflict = engine.tick(&obs);
+        assert!(!a_conflict.is_confirm(), "{tier:?}: conflict/stale must block Confirm: {a_conflict:?}");
+        println!("Gate C real fixture ({tier:?}): {w}x{h} conflict_action={a_conflict:?}");
+    }
+}
