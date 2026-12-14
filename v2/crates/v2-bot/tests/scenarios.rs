@@ -994,7 +994,7 @@ fn ai_ladder_hub_locates_league_tile_once() {
     // 左×6 + 右×2 + A（共 9 键）。
     assert_eq!(pump(&mut s, &al_hub(), &c, 6), BotAction::DpadLeft);
     assert_eq!(pump(&mut s, &al_hub(), &c, 2), BotAction::DpadRight);
-    assert_eq!(s.step(&al_hub(), &c), BotAction::Confirm.with_wait(2800));
+    assert_eq!(s.step(&al_hub(), &c), BotAction::Confirm.with_wait(1500));
 }
 
 #[test]

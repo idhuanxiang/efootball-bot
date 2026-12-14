@@ -291,7 +291,7 @@ fn decide_in_match_replay_title_word_taps_fast() {
         ("今天的进球", 600),
         ("精彩回放", 350),
         ("集锦", 350),
-        ("全场最佳", 2000),
+        ("全场最佳", 1200),
     ] {
         let mut brain = brain_in_match();
         let o = obs(vec![w(word, 0.50, 0.12), w("Kylian Mbappe", 0.55, 0.62)]);
@@ -316,7 +316,7 @@ fn decide_has_confirm_replay_popup_many_words_keeps_tapping() {
     ]);
     assert_eq!(
         drive(&mut brain, &o, 4),
-        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000)
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), 1200)
     );
 }
 
@@ -412,7 +412,7 @@ fn decide_has_confirm_cancel_word_moves_up_first() {
     // 下一拍打出队列里的 Confirm（上移+A 序列）。
     assert_eq!(
         brain.decide(&o),
-        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000)
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), v2_bot::popup_brain::ORDINARY_CONFIRM_WAIT_MS)
     );
 }
 
@@ -690,7 +690,7 @@ fn decide_menu_pages() {
     assert_eq!(brain.classify(&league), PageKind::LeaguePage);
     assert_eq!(
         brain.decide(&league),
-        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2500)
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), 1500)
     );
 
     let mut brain2 = MatchBrain::new();
@@ -756,7 +756,7 @@ fn decide_start_fulltime_campaign_and_squad_pages() {
     assert_eq!(brain2.classify(&full), PageKind::FullTime);
     assert_eq!(
         brain2.decide(&full),
-        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000)
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), 1200)
     );
 
     let mut brain3 = MatchBrain::new();

@@ -161,23 +161,23 @@ fn league_scrolls_right_when_target_is_offscreen_and_waits_for_the_correct_card(
     let hidden = left_layout(2);
     assert_card(&hidden, LEAGUE, None, LADDER);
     assert_eq!(league.step(&hidden, &cfg), BotAction::Wait(500));
-    assert_eq!(league.step(&hidden, &cfg), BotAction::DpadRight.with_wait(1200));
+    assert_eq!(league.step(&hidden, &cfg), BotAction::DpadRight.with_wait(450));
     let neighbor = right_layout(1);
     assert_card(&neighbor, LEAGUE, Some(2), STARTER);
     assert_eq!(
         league.step(&neighbor, &cfg),
-        BotAction::DpadRight.with_wait(1200)
+        BotAction::DpadRight.with_wait(450)
     );
     // The first press did not move focus in this replay.
     assert_eq!(
         league.step(&neighbor, &cfg),
-        BotAction::DpadRight.with_wait(1200)
+        BotAction::DpadRight.with_wait(450)
     );
     let focused = right_layout(2);
     assert_card(&focused, LEAGUE, Some(2), LEAGUE);
     assert_eq!(
         league.step(&focused, &cfg),
-        BotAction::Confirm.with_wait(2800)
+        BotAction::Confirm.with_wait(1500)
     );
     assert_eq!(league.step(&league_home(), &cfg), BotAction::DpadLeft);
 }
@@ -208,7 +208,7 @@ fn ladder_rechecks_current_focus_after_tournament_card_is_inserted() {
     assert_card(&focused, LADDER, Some(2), LADDER);
     assert_eq!(
         ladder.step(&focused, &cfg),
-        BotAction::Confirm.with_wait(2800)
+        BotAction::Confirm.with_wait(1500)
     );
     let category = page(&[
         ("对阵AI类别", 0.50, 0.10),

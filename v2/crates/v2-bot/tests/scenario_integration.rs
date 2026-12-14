@@ -154,7 +154,7 @@ fn match_modules_enter_from_main_menu_without_yolo_and_read_fresh_bottom_row() {
         ]);
         hub.focused_hub_slot = focus;
         assert_eq!(scenario.step(&hub, &cfg), BotAction::Wait(500), "{}", scenario.id());
-        let enter = if scenario.id() == "intlweekly" { BotAction::Confirm } else { BotAction::Confirm.with_wait(2800) };
+        let enter = if scenario.id() == "intlweekly" { BotAction::Confirm } else { BotAction::Confirm.with_wait(1500) };
         assert_eq!(scenario.step(&hub, &cfg), enter, "{}", scenario.id());
     }
 }
@@ -594,7 +594,7 @@ fn ai_ladder_full_match_two_rounds_then_stop_after_matches() {
     assert_eq!(s.step(&al_hub(), &c), BotAction::Wait(500));
     assert_eq!(pump(&mut s, &al_hub(), &c, 6), BotAction::DpadLeft);
     assert_eq!(pump(&mut s, &al_hub(), &c, 2), BotAction::DpadRight);
-    assert_eq!(s.step(&al_hub(), &c), BotAction::Confirm.with_wait(2800));
+    assert_eq!(s.step(&al_hub(), &c), BotAction::Confirm.with_wait(1500));
     assert_eq!(s.step(&al_category(), &c), BotAction::Wait(800));
     assert_eq!(s.step(&al_category(), &c), BotAction::DpadLeft);
     assert_eq!(s.step(&al_category(), &c), BotAction::DpadLeft);

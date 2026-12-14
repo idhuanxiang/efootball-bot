@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use v2_bot::engine::{BotEngine, EngineError};
-use v2_bot::popup_brain::{PopupBrain, ReconnectVerdict, ReconnectWatch, MULTI_BUTTON_WAIT_MS};
+use v2_bot::popup_brain::{
+    PopupBrain, ReconnectVerdict, ReconnectWatch, MULTI_BUTTON_WAIT_MS, ORDINARY_CONFIRM_WAIT_MS,
+};
 use v2_bot::scenarios::MyLeagueScenario;
 use v2_bot::{BotAction, Observation, Scenario, Word};
 use v2_core::AppConfig;
@@ -155,7 +157,7 @@ fn single_confirm_popup_confirms() {
     assert!(buttons[0].is_confirm);
     assert_eq!(
         brain.decide(&single_ok_obs()),
-        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000)
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), ORDINARY_CONFIRM_WAIT_MS)
     );
 }
 
@@ -190,7 +192,7 @@ fn multi_button_cancel_popup_never_confirms_and_escapes_on_streak() {
     );
     assert_eq!(
         brain.decide(&o),
-        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000),
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), ORDINARY_CONFIRM_WAIT_MS),
         "第 5 轮同弹窗仍在，按 A"
     );
     for round in 6..=30 {
@@ -232,7 +234,7 @@ fn generic_two_button_dialog_must_observe_confirm_focus_after_move() {
     assert_eq!(brain.decide(&popup), BotAction::Wait(MULTI_BUTTON_WAIT_MS));
     popup.popup_buttons[0].luma = 240;
     popup.popup_buttons[1].luma = 70;
-    assert_eq!(brain.decide(&popup), BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000));
+    assert_eq!(brain.decide(&popup), BotAction::WaitAfter(Box::new(BotAction::Confirm), ORDINARY_CONFIRM_WAIT_MS));
 }
 
 #[test]
@@ -275,7 +277,7 @@ fn all_confirm_buttons_confirm_directly() {
     let o = obs(vec![word("下一步", 0.50, 0.54), word("继续", 0.50, 0.72)]);
     assert_eq!(
         brain.decide(&o),
-        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000)
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), ORDINARY_CONFIRM_WAIT_MS)
     );
 }
 
@@ -373,7 +375,7 @@ fn dispatch_popup_beats_scenario() {
     e.register(Box::new(StubScenario::new("stub", BotAction::DpadDown)));
     assert_eq!(
         e.tick(&single_ok_obs()),
-        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000)
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), ORDINARY_CONFIRM_WAIT_MS)
     );
 }
 
@@ -476,7 +478,7 @@ fn ladder_rating_notice_only_handles_the_current_frame() {
     let mut stale = focused.clone();
     stale.evidence_stale = true;
     assert!(!e.tick(&stale).is_confirm());
-    assert_eq!(e.tick(&focused), BotAction::Confirm.with_wait(2000));
+    assert_eq!(e.tick(&focused), BotAction::Confirm.with_wait(ORDINARY_CONFIRM_WAIT_MS));
     for _ in 0..3 {
         assert_eq!(e.tick(&focused), BotAction::Wait(220));
     }
@@ -514,7 +516,7 @@ fn league_points_award_uses_one_fresh_bright_ok_not_key_match_navigation() {
     let mut stale = reward.clone();
     stale.evidence_stale = true;
     assert!(!e.tick(&stale).is_confirm());
-    assert_eq!(e.tick(&reward), BotAction::Confirm.with_wait(2000));
+    assert_eq!(e.tick(&reward), BotAction::Confirm.with_wait(ORDINARY_CONFIRM_WAIT_MS));
     assert_eq!(e.tick(&reward), BotAction::Wait(220));
     let destination = obs(vec![
         body_word("前往比赛", 0.15, 0.24),
@@ -706,7 +708,7 @@ fn black_frames_never_decide() {
     // 恢复正常帧：streak 清零，决策恢复。
     assert_eq!(
         e.tick(&single_ok_obs()),
-        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000)
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), ORDINARY_CONFIRM_WAIT_MS)
     );
     assert_eq!(e.black_frame_streak(), 0);
 }
@@ -729,7 +731,7 @@ fn hotkey_pause_resume_stop_state_machine() {
     assert!(!e.is_paused());
     assert_eq!(
         e.tick(&single_ok_obs()),
-        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000)
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), ORDINARY_CONFIRM_WAIT_MS)
     );
 
     // 运行中按恢复热键无动作。
@@ -747,7 +749,7 @@ fn hotkey_pause_resume_stop_state_machine() {
     assert!(!e.is_paused());
     assert_eq!(
         e.tick(&single_ok_obs()),
-        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000)
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), ORDINARY_CONFIRM_WAIT_MS)
     );
 }
 
@@ -759,7 +761,7 @@ fn paused_step_once_runs_one_tick_then_pauses_again() {
     e.request_step();
     assert_eq!(
         e.tick(&single_ok_obs()),
-        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000)
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), ORDINARY_CONFIRM_WAIT_MS)
     );
     assert!(e.is_paused(), "单步后应回到暂停");
     assert_eq!(e.tick(&single_ok_obs()), BotAction::Nothing);
@@ -768,7 +770,7 @@ fn paused_step_once_runs_one_tick_then_pauses_again() {
     e.request_step();
     assert_eq!(
         e.tick(&single_ok_obs()),
-        BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000)
+        BotAction::WaitAfter(Box::new(BotAction::Confirm), ORDINARY_CONFIRM_WAIT_MS)
     );
 }
 
@@ -886,7 +888,7 @@ fn match_bookkeeping_lives_only_in_engine() {
     for _ in 0..3 {
         assert_eq!(
             e.tick(&single_ok_obs()),
-            BotAction::WaitAfter(Box::new(BotAction::Confirm), 2000)
+            BotAction::WaitAfter(Box::new(BotAction::Confirm), ORDINARY_CONFIRM_WAIT_MS)
         );
     }
     assert_eq!(e.matches_done(), 0);

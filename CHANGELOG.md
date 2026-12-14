@@ -6,6 +6,11 @@
 > 本仓库自 v1.0.0 起独立维护，仅面向 Steam 国际服。v9.4.7 及更早的历史条目属于原始项目
 > （原作者 Dabao#1392，原始仓库 https://github.com/abababaaaa/efootball-bot），不在本仓库重复记录。
 
+## v3.0.4
+
+- 修复 `v2-bot` 集成测试中 21 处旧版硬编码等待时长断言（`match_brain`、`popup_engine`、`scenario_integration`、`hub_navigation`、`scenarios`），并将 `ORDINARY_CONFIRM_WAIT_MS` 公开给集成测试引用，确保 `v2 CI` 与 `v2 Build & Release` 门禁全量通过。
+- 本次正式版包含 `v3.0.0`–`v3.0.3` 全部改进：窗口模式居中 `OK` 弹窗识别修复、弹窗 `700ms` 快确认、YOLO 弹窗样本回归门禁、比赛页一次定位与页面切换等待提速、V2→V3 配置备份迁移/回滚、零输入影子对照门禁，以及 `v3.*` 发版流水线支持。
+
 ## v3.0.3
 
 - 修复发版工作流（`.github/workflows/v2-release.yml` 与 `tools/publish_v2_release.py`）此前仅匹配 `v2.*` 标签导致 `v3.x` 未触发 `v2 Build & Release` 构建与发布的问题，现已完整支持 `v3.*` 正式版与自动更新清单发布。
