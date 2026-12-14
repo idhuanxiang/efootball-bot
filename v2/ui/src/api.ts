@@ -1005,8 +1005,11 @@ export interface PickDir {
   path: string;
 }
 
-export async function pickDir(): Promise<PickDir> {
-  return call<PickDir>("pick_dir");
+export async function pickDir(initialDir?: string): Promise<PickDir> {
+  return call<PickDir>(
+    "pick_dir",
+    initialDir ? { initial_dir: initialDir } : undefined,
+  );
 }
 
 /** FastGithub 应用/校验结果（`fastgithub_apply` / `fastgithub_verify`）。 */

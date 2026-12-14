@@ -97,12 +97,16 @@ export function controllerRows({
               onClick={() => {
                 setPadBusy("browse");
                 setPadMsg(null);
-                void pickDir()
+                const initial = gameDir.trim() || padStatus?.game_dir || undefined;
+                void pickDir(initial)
                   .then((r) => {
                     setGameDir(r.path);
                     setPadMsg(`已选目录：${r.path}`);
                   })
-                  .catch((err) => setPadMsg(friendlyInvokeError(err)))
+                  .catch((err) => {
+                    const msg = friendlyInvokeError(err);
+                    if (!msg.includes("未选择目录")) setPadMsg(msg);
+                  })
                   .finally(() => setPadBusy(null));
               }}
             >

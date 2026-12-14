@@ -6,6 +6,11 @@
 > 本仓库自 v1.0.0 起独立维护，仅面向 Steam 国际服。v9.4.7 及更早的历史条目属于原始项目
 > （原作者 Dabao#1392，原始仓库 https://github.com/abababaaaa/efootball-bot），不在本仓库重复记录。
 
+## v2.8.6
+
+- 修复实机旧版手柄代理 DLL 无法一键升级的问题：实机旧版 `xinput1_3.dll` / `xinput1_4.dll` 内置的共享内存名为 `Local\EfootballBot-Intl.Pad.v1`（UTF-16LE），`is_legacy_own_proxy_dll` 现同步识别 `EfootballBot-Intl.Pad.v1` 与 `EfootballBot_Pad_v1`，确保保留原始 `.bak` 并安全原地升级。
+- 优化「手柄与输入 → 浏览…」目录选择：支持传入当前输入或已自动定位的游戏目录作为初始路径（`pick_dir` 新增 `initial_dir`），且用户取消选择时不再误显示报错提示。
+
 ## v2.8.5
 
 - 补全 `v2_8_4_next_plan_gate` 边界回放（周活动屏外磁贴、吞键、积分不足隔离，以及 `TestData` 实图在 `Tiny/Small` 双档下的 YOLO/过期帧冲突零误确认），并接入 `tools/run_v2_replay_gate.ps1`。

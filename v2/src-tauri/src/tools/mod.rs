@@ -759,7 +759,7 @@ fn bytes_contain_proxy_marker(bytes: &[u8]) -> bool {
 }
 
 /// 识别早于 `.eb-installed` 收据机制投放的旧版自家代理 DLL（含 PE 头及
-/// `xinput_proxy.ini` + `EfootballBot_Pad_v1` 双重标记），以便安全原地升级而不误覆盖 `.bak`。
+/// `xinput_proxy.ini` + 国际服/旧版共享内存标记），以便安全原地升级而不误覆盖 `.bak`。
 #[cfg(any(test, target_os = "windows"))]
 fn is_legacy_own_proxy_dll(path: &Path) -> bool {
     if !proxy_regular_file(path).unwrap_or(false) {
@@ -772,7 +772,8 @@ fn is_legacy_own_proxy_dll(path: &Path) -> bool {
         && bytes.len() <= 2 * 1024 * 1024
         && bytes.starts_with(b"MZ")
         && bytes_contain_ascii_or_utf16(&bytes, "xinput_proxy.ini")
-        && bytes_contain_ascii_or_utf16(&bytes, "EfootballBot_Pad_v1")
+        && (bytes_contain_ascii_or_utf16(&bytes, "EfootballBot-Intl.Pad.v1")
+            || bytes_contain_ascii_or_utf16(&bytes, "EfootballBot_Pad_v1"))
 }
 
 #[cfg(any(test, target_os = "windows"))]
@@ -2603,10 +2604,21 @@ pub fn proxy_remove(host: State<'_, BotHost>, app: AppHandle) -> Result<OkMessag
 /// async + `spawn_blocking`：`blocking_pick_folder` 会阻塞调用线程，
 /// 不能跑在窗口消息线程上；用户取消返回 Err（前端不填路径）。
 #[tauri::command(rename_all = "snake_case")]
-pub async fn pick_dir(app: AppHandle) -> Result<PickDir, String> {
+pub async fn pick_dir(app: AppHandle, initial_dir: Option<String>) -> Result<PickDir, String> {
     tauri::async_runtime::spawn_blocking(move || {
         use tauri_plugin_dialog::DialogExt;
-        let folder = app.dialog().file().blocking_pick_folder();
+        let mut builder = app.dialog().file();
+        if let Some(dir) = initial_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let p = Path::new(dir);
+            if p.is_dir() {
+                builder = builder.set_directory(p);
+            }
+        }
+        let folder = builder.blocking_pick_folder();
         match folder {
             Some(p) => Ok(PickDir {
                 path: p.to_string(),
@@ -3520,7 +3532,11 @@ mod tests {
 
         let mut utf16 = b"MZ\0".to_vec();
         utf16.extend("xinput_proxy.ini".encode_utf16().flat_map(u16::to_le_bytes));
-        utf16.extend("EfootballBot_Pad_v1".encode_utf16().flat_map(u16::to_le_bytes));
+        utf16.extend(
+            "Local\\EfootballBot-Intl.Pad.v1"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes),
+        );
         let utf16_path = dir.join("utf16.dll");
         fs::write(&utf16_path, utf16).unwrap();
         assert!(is_legacy_own_proxy_dll(&utf16_path));
