@@ -147,12 +147,47 @@ pub(crate) struct HostState {
     pub(super) game_muted_by_bot: bool,
     /// G35：启动时缓存的警告（HDR/独显检测，Windows DXGI；检测不到为空）。
     pub(super) warnings: Vec<String>,
-    /// B2 事件流的发射端（`main.rs` 的 `setup` 里由 `BotHost::set_app_handle`
-    /// 置入；未置入时（单测 / 无窗口）只写环形缓冲，不发事件）。
-    /// 放在 `state` 锁内是刻意的：`push_log` 的全部调用方（工作线程、
-    /// LAN 线程、命令）都只拿得到 `state`，放这里才能保证“进环必发事件”，
-    /// 不会出现某条路只写环不发事件。`emit` 本身不阻塞、不重入本锁。
+    /// 应用句柄（`main.rs` 的 `setup` 里由 `BotHost::set_app_handle` 置入；
+    /// 供 `tray::minimize_to_tray` 等调用）。
     pub(super) emitter: Option<AppHandle>,
+    /// B2 事件流的异步非阻塞发射端：持 `state` 锁期间只做 `try_send`，
+    /// 绝不在锁内同步调用 `app.emit`，避免与主线程 IPC 互相卡死。
+    pub(super) event_emitter: Option<BotEventEmitter>,
+}
+
+#[derive(Clone)]
+pub(super) struct BotEventEmitter {
+    tx: std::sync::mpsc::SyncSender<LogEntry>,
+}
+
+impl BotEventEmitter {
+    const CAPACITY: usize = 512;
+
+    pub(super) fn spawn(app: AppHandle) -> Option<Self> {
+        Self::spawn_with(move |entry| {
+            let _ = app.emit("bot-event", &entry);
+        })
+    }
+
+    fn spawn_with<F>(mut emit: F) -> Option<Self>
+    where
+        F: FnMut(LogEntry) + Send + 'static,
+    {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<LogEntry>(Self::CAPACITY);
+        std::thread::Builder::new()
+            .name("v2-event-emit".into())
+            .spawn(move || {
+                while let Ok(entry) = rx.recv() {
+                    emit(entry);
+                }
+            })
+            .ok()?;
+        Some(Self { tx })
+    }
+
+    pub(super) fn try_emit(&self, entry: LogEntry) -> bool {
+        self.tx.try_send(entry).is_ok()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -228,6 +263,7 @@ impl Default for HostState {
             session_terminal_written: false,
             warnings: Vec::new(),
             emitter: None,
+            event_emitter: None,
         }
     }
 }
@@ -368,8 +404,8 @@ impl HostState {
         while self.logs.len() > LOG_CAP {
             self.logs.pop_front();
         }
-        if let (Some(app), Some(entry)) = (&self.emitter, self.logs.back()) {
-            let _ = app.emit("bot-event", entry);
+        if let (Some(emitter), Some(entry)) = (&self.event_emitter, self.logs.back()) {
+            let _ = emitter.try_emit(entry.clone());
         }
     }
 
@@ -393,5 +429,59 @@ impl HostState {
             self.last_error = Some(message.clone());
             self.push_log("error", message);
         }
+    }
+}
+
+#[cfg(test)]
+mod event_emitter_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn try_emit_is_non_blocking_when_consumer_is_stalled() {
+        let (block_tx, block_rx) = mpsc::channel::<()>();
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let emitter = BotEventEmitter::spawn_with(move |_| {
+            let _ = started_tx.send(());
+            let _ = block_rx.recv();
+        })
+        .expect("spawn event emitter");
+
+        let sample = || LogEntry {
+            ts: "2026-12-15T00:00:00Z".into(),
+            level: "info".into(),
+            module: None,
+            kind: None,
+            action: None,
+            session_id: None,
+            match_id: None,
+            message: "test".into(),
+        };
+
+        assert!(emitter.try_emit(sample()));
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker thread should receive first item");
+
+        // Fill the bounded channel; further emits must drop immediately without blocking.
+        let mut accepted = 0usize;
+        let mut dropped = false;
+        let t0 = Instant::now();
+        for _ in 0..(BotEventEmitter::CAPACITY + 16) {
+            if emitter.try_emit(sample()) {
+                accepted += 1;
+            } else {
+                dropped = true;
+                break;
+            }
+        }
+        assert!(dropped, "bounded emitter should drop once channel is full");
+        assert!(accepted <= BotEventEmitter::CAPACITY);
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "try_emit blocked for {:?}",
+            t0.elapsed()
+        );
+        let _ = block_tx.send(());
     }
 }

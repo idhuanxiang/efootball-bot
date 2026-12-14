@@ -565,7 +565,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         return;
     }
     let session = lock(&state).active_scenario.clone();
-    if hide_physical {
+    if should_hide_physical_pads(hide_physical, pad_backend) {
         match hide_physical_pads(&data_dir) {
             Ok(r) => {
                 let level = if r.success { "info" } else { "warn" };
@@ -946,6 +946,8 @@ fn worker_loop_windows(deps: LoopDeps) {
                     )
                 };
                 notify.stopped(&summary);
+                notify.session_stop();
+            } else if reason != StopReason::UserStop {
                 notify.session_stop();
             }
             wait_for_daily_stats(stats_writer, &state)
@@ -1597,6 +1599,14 @@ fn worker_loop_windows_tick(
     (engine_stopped, reason)
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn should_hide_physical_pads(
+    hide_physical: bool,
+    pad_backend: v2_core::config::PadBackendKind,
+) -> bool {
+    hide_physical && matches!(pad_backend, v2_core::config::PadBackendKind::Vigem)
+}
+
 fn error_backoff_ms(consecutive_errors: u32) -> u64 {
     match consecutive_errors {
         0..=2 => TICK_INTERVAL.as_millis() as u64,
@@ -1608,7 +1618,8 @@ fn error_backoff_ms(consecutive_errors: u32) -> u64 {
 
 #[cfg(test)]
 mod worker_stability_tests {
-    use super::error_backoff_ms;
+    use super::{error_backoff_ms, should_hide_physical_pads};
+    use v2_core::config::PadBackendKind;
 
     #[test]
     fn progressive_error_backoff_caps_at_1000ms() {
@@ -1619,6 +1630,14 @@ mod worker_stability_tests {
         assert_eq!(error_backoff_ms(4), 600);
         assert_eq!(error_backoff_ms(5), 1_000);
         assert_eq!(error_backoff_ms(20), 1_000);
+    }
+
+    #[test]
+    fn hide_physical_pads_only_runs_for_vigem_backend() {
+        assert!(should_hide_physical_pads(true, PadBackendKind::Vigem));
+        assert!(!should_hide_physical_pads(false, PadBackendKind::Vigem));
+        assert!(!should_hide_physical_pads(true, PadBackendKind::XInputProxy));
+        assert!(!should_hide_physical_pads(true, PadBackendKind::Unknown(99)));
     }
 }
 

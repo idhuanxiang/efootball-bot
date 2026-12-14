@@ -499,11 +499,15 @@ fn run_steps(host: &BotHost, run: &Arc<Collector>, events: &mut Vec<String>) -> 
     Ok(())
 }
 
-#[tauri::command(rename_all = "snake_case")]
-pub fn collection_status(host: State<'_, BotHost>) -> CollectionStatus {
+fn collection_status_inner(host: &BotHost) -> CollectionStatus {
     let run = lock(&host.state).collection.clone();
     run.as_ref()
         .map_or_else(CollectionStatus::idle, |run| lock(&run.view).clone())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn collection_status(app: AppHandle) -> Result<CollectionStatus, String> {
+    run_blocking(app, collection_status_inner).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -513,7 +517,7 @@ pub fn collection_cancel(host: State<'_, BotHost>) -> CollectionStatus {
         run.cancel();
         lock(&run.view).message = "正在停止…".into();
     }
-    collection_status(host)
+    collection_status_inner(host.inner())
 }
 
 #[tauri::command(rename_all = "snake_case")]

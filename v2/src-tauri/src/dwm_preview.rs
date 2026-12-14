@@ -237,23 +237,26 @@ fn source_healthy(_window: &str) -> bool {
 /// 注册/更新缩略图。`x/y/w/h` 是预览框在窗口客户区的物理像素矩形。
 #[cfg(target_os = "windows")]
 #[tauri::command]
-pub fn preview_dwm_sync(
+pub async fn preview_dwm_sync(
     window: tauri::WebviewWindow,
     x: i32,
     y: i32,
     w: i32,
     h: i32,
 ) -> Result<String, String> {
+    let label = window.label().to_owned();
     let dest = window
         .hwnd()
         .map(|h| h.0 as isize)
         .map_err(|e| format!("取窗口句柄失败：{e}"))?;
-    sync(window.label(), dest, DwmRect { x, y, w, h })
+    tauri::async_runtime::spawn_blocking(move || sync(&label, dest, DwmRect { x, y, w, h }))
+        .await
+        .map_err(|e| format!("DWM 同步任务失败：{e}"))?
 }
 
 #[cfg(not(target_os = "windows"))]
 #[tauri::command]
-pub fn preview_dwm_sync(
+pub async fn preview_dwm_sync(
     window: tauri::WebviewWindow,
     x: i32,
     y: i32,
@@ -266,21 +269,29 @@ pub fn preview_dwm_sync(
 
 /// 注销缩略图（关预览 / 切页 / 退出时调用）。
 #[tauri::command]
-pub fn preview_dwm_detach(window: tauri::WebviewWindow) {
-    detach(window.label());
+pub async fn preview_dwm_detach(window: tauri::WebviewWindow) -> Result<(), String> {
+    let label = window.label().to_owned();
+    tauri::async_runtime::spawn_blocking(move || detach(&label))
+        .await
+        .map_err(|e| format!("DWM 注销任务失败：{e}"))
 }
 
 /// 当前 DWM 那一路是否还健康（前端每秒问一次，不健康就回退帧流）。
 #[tauri::command]
-#[must_use]
-pub fn preview_dwm_status(window: tauri::WebviewWindow) -> bool {
-    source_healthy(window.label())
+pub async fn preview_dwm_status(window: tauri::WebviewWindow) -> Result<bool, String> {
+    let label = window.label().to_owned();
+    tauri::async_runtime::spawn_blocking(move || source_healthy(&label))
+        .await
+        .map_err(|e| format!("DWM 状态查询失败：{e}"))
 }
 
 /// 临时隐藏/恢复 DWM 缩略图（拖动窗口或预览框滚出可视区时防飘移）。
 #[tauri::command]
-pub fn preview_dwm_set_visible(window: tauri::WebviewWindow, visible: bool) {
-    set_visible(window.label(), visible);
+pub async fn preview_dwm_set_visible(window: tauri::WebviewWindow, visible: bool) -> Result<(), String> {
+    let label = window.label().to_owned();
+    tauri::async_runtime::spawn_blocking(move || set_visible(&label, visible))
+        .await
+        .map_err(|e| format!("DWM 显隐更新失败：{e}"))
 }
 
 #[cfg(test)]

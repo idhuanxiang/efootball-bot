@@ -1041,7 +1041,10 @@ impl BotHost {
 
     /// 置入 B2 事件流的发射端（`main.rs` 的 `setup` 里调一次；重复调则覆盖）。
     pub(crate) fn set_app_handle(&self, app: AppHandle) {
-        lock(&self.state).emitter = Some(app);
+        let event_emitter = host_state::BotEventEmitter::spawn(app.clone());
+        let mut st = lock(&self.state);
+        st.emitter = Some(app);
+        st.event_emitter = event_emitter;
     }
 
     /// B5：注入系统通知钩子（`main.rs` 的 `setup` 里调一次；委托给
@@ -1683,8 +1686,8 @@ where
 
 /// 当前挂机状态。
 #[tauri::command(rename_all = "snake_case")]
-pub fn bot_status(host: State<'_, BotHost>) -> BotStatus {
-    host.status()
+pub async fn bot_status(app: AppHandle) -> Result<BotStatus, String> {
+    run_blocking(app, BotHost::status).await
 }
 
 /// 每日统计（B1：`days` 区间天数省略时默认 7，`mode` 模式 id 省略时
@@ -1833,14 +1836,14 @@ pub async fn lan_stop(app: AppHandle) -> Result<(), String> {
 
 /// G29：LAN 监控服务状态。
 #[tauri::command(rename_all = "snake_case")]
-pub fn lan_status(host: State<'_, BotHost>) -> LanStatus {
-    host.lan_status()
+pub async fn lan_status(app: AppHandle) -> Result<LanStatus, String> {
+    run_blocking(app, BotHost::lan_status).await
 }
 
 /// 运行日志（环形缓冲倒序取 `limit` 条，最新在前）。
 #[tauri::command(rename_all = "snake_case")]
-pub fn get_logs(host: State<'_, BotHost>, limit: usize) -> Vec<LogEntry> {
-    host.logs(limit)
+pub async fn get_logs(app: AppHandle, limit: usize) -> Result<Vec<LogEntry>, String> {
+    run_blocking(app, move |host| host.logs(limit)).await
 }
 
 /// 打开外部词典覆盖文件（不存在时自动生成空模板）。

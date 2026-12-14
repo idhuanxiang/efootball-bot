@@ -2180,7 +2180,16 @@ pub fn get_changelog(app: AppHandle, version: Option<String>) -> Result<Changelo
 
 /// 手柄后端状态（`pad_backend_status`）：当前后端、代理 DLL 是否已投放、路径。
 #[tauri::command(rename_all = "snake_case")]
-pub fn pad_backend_status(host: State<'_, BotHost>, app: AppHandle) -> PadBackendStatus {
+pub async fn pad_backend_status(app: AppHandle) -> Result<PadBackendStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let host = app.state::<BotHost>();
+        pad_backend_status_inner(host.inner(), &app)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败：{e}"))
+}
+
+fn pad_backend_status_inner(host: &BotHost, app: &AppHandle) -> PadBackendStatus {
     let cfg = host.load_config();
     use v2_core::config::PadBackendKind;
     let backend = match cfg.pad.backend {
@@ -2188,7 +2197,7 @@ pub fn pad_backend_status(host: State<'_, BotHost>, app: AppHandle) -> PadBacken
         PadBackendKind::XInputProxy => "XInputProxy".to_string(),
         _ => "Vigem".to_string(),
     };
-    let bin = locate_game_bin_dir(&host);
+    let bin = locate_game_bin_dir(host);
     let proxy_path = bin.as_ref().map(|d| d.join(PROXY_DLLS[0]));
     let proxy_installed = proxy_path.as_ref().is_some_and(|p| p.is_file());
     // 不用 unwrap：proxy_installed 与 bin 的关系只存在于代码阅读者脑中，
@@ -2227,7 +2236,7 @@ pub fn pad_backend_status(host: State<'_, BotHost>, app: AppHandle) -> PadBacken
     let program_proxy = {
         #[cfg(target_os = "windows")]
         {
-            match proxy_source(PROXY_DLLS[0], Some(&app)) {
+            match proxy_source(PROXY_DLLS[0], Some(app)) {
                 Some(_) => "已就绪（随包自带的副本）".to_string(),
                 None => "未找到（安装目录与程序目录都没有 xinput1_3.dll）".to_string(),
             }
@@ -2243,8 +2252,8 @@ pub fn pad_backend_status(host: State<'_, BotHost>, app: AppHandle) -> PadBacken
         {
             if proxy_installed {
                 if let Some(b) = bin.as_ref() {
-                    let s13 = proxy_source(PROXY_DLLS[0], Some(&app));
-                    let s14 = proxy_source(PROXY_DLLS[1], Some(&app));
+                    let s13 = proxy_source(PROXY_DLLS[0], Some(app));
+                    let s14 = proxy_source(PROXY_DLLS[1], Some(app));
                     check_proxy_outdated(b, s13.as_deref(), s14.as_deref())
                 } else {
                     (false, None)
@@ -2379,10 +2388,22 @@ fn proxy_owned(path: &Path, receipt: &Path, bundled: Option<&Path>) -> Result<bo
 /// 目录，自动向下找）或自动定位；原有非代理 DLL 先备份为 `.bak`，
 /// 并写 `xinput_proxy.ini`（与 C# `DeployProxyTo` 同款）。
 #[tauri::command(rename_all = "snake_case")]
-pub fn proxy_install(
-    host: State<'_, BotHost>,
+pub async fn proxy_install(
     app: AppHandle,
     game_dir: Option<String>,
+) -> Result<OkMessage, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let host = app.state::<BotHost>();
+        proxy_install_inner(host.inner(), &app, game_dir.as_deref())
+    })
+    .await
+    .map_err(|e| format!("后台任务失败：{e}"))?
+}
+
+fn proxy_install_inner(
+    host: &BotHost,
+    app: &AppHandle,
+    game_dir: Option<&str>,
 ) -> Result<OkMessage, String> {
     #[cfg(not(target_os = "windows"))]
     {
@@ -2391,14 +2412,14 @@ pub fn proxy_install(
     }
     #[cfg(target_os = "windows")]
     {
-        let src13 = proxy_source(PROXY_DLLS[0], Some(&app)).ok_or(
+        let src13 = proxy_source(PROXY_DLLS[0], Some(app)).ok_or(
             "找不到可投放的代理 DLL：安装目录里没有 xinput1_3.dll。\
 这通常意味着安装包不完整（resources 未解出），请重新安装；\
 临时可用：把 C# 版程序目录下的 xinput1_3.dll / xinput1_4.dll 复制到本程序目录"
                 .to_string(),
         )?;
-        let src14 = proxy_source(PROXY_DLLS[1], Some(&app));
-        let bin = match game_dir.as_deref() {
+        let src14 = proxy_source(PROXY_DLLS[1], Some(app));
+        let bin = match game_dir {
             Some(dir) => {
                 let dir = PathBuf::from(dir);
                 if dir.join(GAME_EXE).is_file() {
@@ -2415,7 +2436,7 @@ dir = dir.display()
 ));
                 }
             }
-            None => locate_game_bin_dir(&host).ok_or(
+            None => locate_game_bin_dir(host).ok_or(
                 "未定位到游戏目录：请先启动一次游戏，或用 game_dir 手动指定 Binaries\\Win64 目录"
                     .to_string(),
             )?,
@@ -2537,7 +2558,16 @@ fn vigem_install_driver_inner(host: &BotHost, app: &AppHandle) -> Result<OkMessa
 /// 只有非本程序代理的原始 `.bak` 才还原（与 C# `BtnProxyRemove_Click` 同款）。
 /// 目录里本来就没有代理时返回 ok=false 说明，不报错。
 #[tauri::command(rename_all = "snake_case")]
-pub fn proxy_remove(host: State<'_, BotHost>, app: AppHandle) -> Result<OkMessage, String> {
+pub async fn proxy_remove(app: AppHandle) -> Result<OkMessage, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let host = app.state::<BotHost>();
+        proxy_remove_inner(host.inner(), &app)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败：{e}"))?
+}
+
+fn proxy_remove_inner(host: &BotHost, app: &AppHandle) -> Result<OkMessage, String> {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (host, app);
@@ -2545,7 +2575,7 @@ pub fn proxy_remove(host: State<'_, BotHost>, app: AppHandle) -> Result<OkMessag
     }
     #[cfg(target_os = "windows")]
     {
-        let Some(bin) = locate_game_bin_dir(&host) else {
+        let Some(bin) = locate_game_bin_dir(host) else {
             return Err("未定位到游戏目录：请先启动一次游戏".to_string());
         };
         let _guard = PROXY_FILE_LOCK.lock().map_err(|_| "代理文件锁异常")?;
@@ -2557,7 +2587,7 @@ pub fn proxy_remove(host: State<'_, BotHost>, app: AppHandle) -> Result<OkMessag
                 let dst = bin.join(name);
                 let bak = bin.join(format!("{name}.bak"));
                 let receipt = bin.join(format!("{name}.eb-installed"));
-                let source = proxy_source(name, Some(&app));
+                let source = proxy_source(name, Some(app));
                 if !proxy_owned(&dst, &receipt, source.as_deref())? && !is_legacy_own_proxy_dll(&dst) {
                     if proxy_regular_file(&dst)? {
                         retained.push(name);

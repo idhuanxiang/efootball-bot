@@ -6,6 +6,14 @@
 > 本仓库自 v1.0.0 起独立维护，仅面向 Steam 国际服。v9.4.7 及更早的历史条目属于原始项目
 > （原作者 Dabao#1392，原始仓库 https://github.com/abababaaaa/efootball-bot），不在本仓库重复记录。
 
+## v2.9.1
+
+- 修复引擎自停（`EngineStop`）后程序界面卡死的问题：
+  - 新增有界异步非阻塞事件分发器 `BotEventEmitter`（独立线程 `v2-event-emit`），`HostState::push_log_full` 持锁期间不再同步调用 `app.emit("bot-event")`，彻底消除与前端 IPC 轮询之间的锁与消息泵互卡。
+  - 将 `bot_status`、`get_logs`、`lan_status`、`collection_status`、`preview_dwm_*`、`pad_backend_status`、`proxy_install`、`proxy_remove` 全部迁出 Windows 主消息线程（改为 `async` + `spawn_blocking`）。
+  - 引擎自停/异常退出路径补全 `notify.session_stop()`，确保通知定时线程随会话立即结束。
+- 修复 `XInputProxy` 进程内代理模式下每次启动等待时间忽长忽短的问题：仅在使用 `Vigem` 后端时执行物理手柄设备节点禁用与 8 秒 `slot0` 轮询，`XInputProxy` 模式直接跳过，启动响应更稳定。
+
 ## v2.9.0
 
 - 长跑稳定性全面加固：
