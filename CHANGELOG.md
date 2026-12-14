@@ -6,6 +6,12 @@
 > 本仓库自 v1.0.0 起独立维护，仅面向 Steam 国际服。v9.4.7 及更早的历史条目属于原始项目
 > （原作者 Dabao#1392，原始仓库 https://github.com/abababaaaa/efootball-bot），不在本仓库重复记录。
 
+## v2.9.0
+
+- 弹窗 `OK` / `确定` 识别与按键响应提速：`PopupBrain` 将未稳定弹窗复查等待 `MULTI_BUTTON_WAIT_MS` 由 2000ms 降至 650ms、普通确认后等待 `ORDINARY_CONFIRM_WAIT_MS` 由 2000ms 降至 900ms（不降低焦点核验门槛，卡住退避仍保持 5000ms）；`observation.rs` 在 `HasConfirm` 连续弹窗链切帧时启用 `POPUP_REREAD_MIN_MS`（180ms）快速重读，显著改善连续弹窗与确认页流畅度。
+- `match_brain` 纯判定逻辑拆分：将 2,887 行的 `match_brain.rs` 拆分为 `match_brain/{mod.rs, predicates.rs, tests.rs}`，保持公开接口与回放行为完全一致。
+- 兼容性与恢复回归加固：新增 `v2_9_lan_dto_and_legacy_config_compatibility`，验证 LAN/UI DTO 契约、旧版 2.x 配置加载与损坏配置导入不破坏现有文件。
+
 ## v2.8.1
 
 - 国际服「关于」页更新开发与维护署名；早期 C 版来源仍保留在仓库文档中。

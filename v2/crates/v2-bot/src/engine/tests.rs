@@ -599,7 +599,7 @@ fn confirmation_pacing_keeps_ordinary_fixed_and_replay_deadlines_distinct() {
     }
     assert!(ConfirmPacing::Ordinary.begin(press, input_ready).is_none());
     let replay = ConfirmPacing::VerifiedReplay.begin(press, input_ready).unwrap();
-    assert_eq!(replay.expires, press + Duration::from_millis(2000));
+    assert_eq!(replay.expires, press + Duration::from_millis(ORDINARY_CONFIRM_WAIT_MS));
     let cutscene = ConfirmPacing::Cutscene.begin(press, input_ready).unwrap();
     assert_eq!(cutscene.expires, input_ready + Duration::from_millis(600));
     for policy in [ConfirmPacing::VerifiedReplay, ConfirmPacing::Cutscene] {
@@ -846,7 +846,7 @@ fn unread_extra_button_only_blocks_current_frame_without_stopping() {
     assert!(!engine.take_failure_dump_request());
     let stale = Observation { evidence_stale: true, ..generic_popup_observation(false) };
     assert!(!engine.tick(&stale).is_confirm());
-    assert_eq!(engine.tick(&generic_popup_observation(false)), BotAction::Confirm.with_wait(2000));
+    assert_eq!(engine.tick(&generic_popup_observation(false)), BotAction::Confirm.with_wait(ORDINARY_CONFIRM_WAIT_MS));
 }
 
 #[test]
@@ -864,7 +864,7 @@ fn regular_two_button_popup_confirms_only_after_focus_moves() {
     for button in &mut both.popup_buttons {
         button.luma = if button.is_confirm { 235 } else { 70 };
     }
-    assert_eq!(engine.tick(&both), BotAction::Confirm.with_wait(2000));
+    assert_eq!(engine.tick(&both), BotAction::Confirm.with_wait(ORDINARY_CONFIRM_WAIT_MS));
 }
 
 #[test]
@@ -1003,7 +1003,7 @@ fn popup_post_press_watch_discards_old_captures_only_after_real_input() {
     let mut pad = RecordingPad::new();
     let obs = empty_obs();
     let evidence = FrameEvidence::from_observation(&obs, true, false, false);
-    let confirm = engine.watch_verified_popup_confirm(BotAction::Confirm.with_wait(2000));
+    let confirm = engine.watch_verified_popup_confirm(BotAction::Confirm.with_wait(ORDINARY_CONFIRM_WAIT_MS));
     engine.execute_on_observation(confirm, &obs, evidence, 0, &mut source, &mut pad);
     assert!(source.0.is_some());
     assert!(source.0.unwrap() >= (engine.confirm_watch.unwrap().expires - Duration::from_millis(ORDINARY_CONFIRM_WAIT_MS)));
@@ -1164,7 +1164,7 @@ fn foreground_rating_confirm_reaches_pad_over_unfocused_match_hub() {
     assert!(!evidence.visual_focus);
     let action = engine.tick(&obs);
     assert_eq!(engine.last_page, PageKind::MatchHub);
-    assert_eq!(action, BotAction::Confirm.with_wait(2000));
+    assert_eq!(action, BotAction::Confirm.with_wait(ORDINARY_CONFIRM_WAIT_MS));
     let (sent, _) = engine.execute_on_observation(action, &obs, evidence, 0, &mut Fixture, &mut pad);
     assert!(sent.is_confirm());
     assert_eq!(pad.0.iter().filter(|state| **state != PadState::neutral()).count(), 1);

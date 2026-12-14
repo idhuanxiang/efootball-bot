@@ -1089,3 +1089,65 @@ fn restart_remute_and_stop_restores_audio_once_and_resets_session_state() {
         assert!(!std::mem::take(&mut st.game_muted_by_bot));
     }
 }
+
+#[test]
+fn v2_9_lan_dto_and_legacy_config_compatibility() {
+    let state = Arc::new(Mutex::new(HostState::default()));
+    let snap = status_snapshot(&state);
+    let snap_json = serde_json::to_value(&snap).expect("serialize BotStatus");
+    for key in [
+        "running",
+        "paused",
+        "session_phase",
+        "active_scenario",
+        "matches_done",
+        "recent_matches",
+        "hotkey_available",
+    ] {
+        assert!(snap_json.get(key).is_some(), "BotStatus missing {key}");
+    }
+
+    let entry = LogEntry {
+        ts: "2026-12-14T08:00:00+08:00".into(),
+        level: "info".into(),
+        module: None,
+        kind: None,
+        action: None,
+        session_id: None,
+        match_id: None,
+        message: "ok".into(),
+    };
+    let entry_json = serde_json::to_value(&entry).expect("serialize LogEntry");
+    assert_eq!(entry_json.get("ts").and_then(|v| v.as_str()), Some("2026-12-14T08:00:00+08:00"));
+    assert_eq!(entry_json.get("level").and_then(|v| v.as_str()), Some("info"));
+    assert_eq!(entry_json.get("message").and_then(|v| v.as_str()), Some("ok"));
+    assert!(entry_json.get("module").is_none());
+
+    let preview = PreviewFrameDto {
+        png_base64: "AAAA".into(),
+        width: 640,
+        height: 360,
+        black: false,
+        at: "2026-12-14T00:00:00Z".into(),
+        screen: Some("主菜单".into()),
+    };
+    let preview_json = serde_json::to_value(&preview).expect("serialize PreviewFrameDto");
+    assert_eq!(preview_json.get("png_base64").and_then(|v| v.as_str()), Some("AAAA"));
+    assert_eq!(preview_json.get("screen").and_then(|v| v.as_str()), Some("主菜单"));
+
+    let legacy_raw = r#"{"SchemaVersion":2,"Theme":"Dark","FileLogEnabled":false}"#;
+    let legacy_cfg = AppConfig::from_json(legacy_raw).expect("legacy 2.x config must load");
+    assert_eq!(legacy_cfg.theme, "Dark");
+    assert!(!legacy_cfg.file_log_enabled);
+
+    let dir = std::env::temp_dir().join(format!("efootball-v29-compat-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let cfg_file = config_path(&dir);
+    legacy_cfg.save_to(&cfg_file).unwrap();
+    assert!(import_config_json(&dir, "{corrupt json").is_err());
+    let reloaded = AppConfig::load_from(&cfg_file, false).unwrap();
+    assert_eq!(reloaded.theme, "Dark");
+    assert!(!reloaded.file_log_enabled);
+    let _ = fs::remove_dir_all(&dir);
+}

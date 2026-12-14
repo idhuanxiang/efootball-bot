@@ -47,10 +47,10 @@ use crate::{BotAction, Observation};
 /// （C# `MatchBrain.Types.ConfirmEscapeStreak`，正常奖励弹窗链 9+ 页远到不了该值）。
 pub const CONFIRM_ESCAPE_STREAK: u32 = 30;
 
-/// 多按钮取消类弹窗每轮的等待时长（C# HasConfirm 分支常速 2000ms）。
-pub const MULTI_BUTTON_WAIT_MS: u64 = 2000;
-/// Ordinary, verified confirm buttons keep a fixed post-action dwell.
-pub(crate) const ORDINARY_CONFIRM_WAIT_MS: u64 = 2000;
+/// 多按钮取消类弹窗每轮的等待时长（未稳定弹窗 650ms 快速复核，不盲按）。
+pub const MULTI_BUTTON_WAIT_MS: u64 = 650;
+/// Ordinary, verified confirm buttons keep a fixed post-action dwell (900ms).
+pub(crate) const ORDINARY_CONFIRM_WAIT_MS: u64 = 900;
 pub(crate) const ORDINARY_CONFIRM_RETRY_WAIT_MS: u64 = 5000;
 
 /// Short observation wait for a known dialog whose target is not yet verified.
