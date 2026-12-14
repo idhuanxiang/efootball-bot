@@ -6,6 +6,11 @@
 > 本仓库自 v1.0.0 起独立维护，仅面向 Steam 国际服。v9.4.7 及更早的历史条目属于原始项目
 > （原作者 Dabao#1392，原始仓库 https://github.com/abababaaaa/efootball-bot），不在本仓库重复记录。
 
+## v2.8.0
+
+- 安全增量 OCR 快路径扩展：新增 `supports_incremental_ocr` 将增量行复用安全覆盖至结算与列表页（`FullTime` / `PointsPage` / `ItemList` / `DifficultyPage` / `MatchStartPage` / `LeagueSquadPage` / `MatchHistory` / `CampaignGridPage`），严格隔离 `InMatch`、各类弹窗与黑屏/过渡帧；`ocr_matrix --release` 实测 90 行 `fulltime_user_1` 在 Small 上由 143.0–158.9ms 降至 1.44–2.65ms（90/90 行复用，100% 文本零漂移）。
+- `bot_host` 全量模块化拆分：将 `worker.rs`（2,563 → 1,607 行）与 `bot_host/mod.rs`（3,251 → 1,883 行）按单边界拆出 `worker_restart`、`worker_pad`、`worker_helpers`、`paths`、`dto`、`proxy_probe`、`lexicon_io`、`host_state` 8 个独立子模块，保持前后端契约、日志与回放行为完全一致，全工作区零警告通过 246 项单测与 16 项回放门禁。
+
 ## v2.7.0
 
 - 可回放稳定版门禁：新增四场景统一稳定性回放套件（`v2_7_stability_replay`，覆盖我的联赛 / 周活动 / AI 天梯 / 种马购训的成功路径、可恢复故障注入与不可恢复有界退出，输出首处分歧、P50/P95 决策耗时与恢复率），并接入 `tools/run_v2_replay_gate.ps1` 必检门禁。

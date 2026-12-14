@@ -64,6 +64,19 @@ const FOCUS: &[Case] = &[
     ("user_focus_advice", LEAGUE),
     ("user_focus_i", LEAGUE),
 ];
+const SETTLE: &[Case] = &[
+    ("fulltime_user_1", &["全场", "球员评价", "建议"]),
+    ("purchase_flow_8", &["我的联赛物品", "使用物品", "取消"]),
+    (
+        "difficulty_2",
+        &["选择赛事等级", "新手", "标准", "超级球星", "传奇"],
+    ),
+    ("match_start_page", &["设置", "球场", "下一步"]),
+    (
+        "myleague_exp_result_page",
+        &["经验值", "查看经验值", "下一步"],
+    ),
+];
 
 fn digest(s: &str) -> u64 {
     s.bytes().fold(0xcbf29ce484222325u64, |h, b| {
@@ -76,12 +89,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let tier = match args.first().map(String::as_str) {
         Some("tiny") => OcrModelTier::Tiny,
         Some("small") => OcrModelTier::Small,
-        _ => return Err("expected tiny|small [passes] [full|switch|focus|static|all]".into()),
+        _ => return Err("expected tiny|small [passes] [full|switch|focus|static|settle|all]".into()),
     };
     let passes: usize = args.get(1).map_or(Ok(3), |s| s.parse())?;
     let mode = args.get(2).map_or("all", String::as_str);
     if !(1..=1000).contains(&passes)
-        || !matches!(mode, "all" | "full" | "switch" | "focus" | "static")
+        || !matches!(mode, "all" | "full" | "switch" | "focus" | "static" | "settle")
     {
         return Err("invalid passes or mode".into());
     }
@@ -101,13 +114,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     println!("tier,mode,fixture,pass,total_us,pre_us,det_us,boxes_us,rec_us,recheck_us,lines,reused,hits,expected,identical,digest");
     let mut failed = false;
-    for (kind, cases) in [
-        ("full", SCENES),
-        ("switch", SCENES),
-        ("focus", FOCUS),
-        ("static", &FOCUS[..1]),
-    ] {
-        if mode != "all" && mode != kind {
+    let matrix: &[(&str, &[Case])] = if mode == "settle" {
+        &[("settle_full", SETTLE), ("settle_inc", SETTLE)]
+    } else {
+        &[
+            ("full", SCENES),
+            ("switch", SCENES),
+            ("focus", FOCUS),
+            ("static", &FOCUS[..1]),
+        ]
+    };
+    for &(kind, cases) in matrix {
+        if mode != "all" && mode != "settle" && mode != kind {
             continue;
         }
         let mut frames = Vec::new();
@@ -134,8 +152,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                     h: *h,
                     stride: w * 4,
                 };
+                if kind == "settle_inc" {
+                    let _ = vision.recognize_frame(&img, true)?;
+                }
                 let start = Instant::now();
-                let words = vision.recognize_frame(&img, kind != "full")?;
+                let words = vision.recognize_frame(&img, kind != "full" && kind != "settle_full")?;
                 let us = start.elapsed().as_micros();
                 let t = vision.ocr_timings().ok_or("missing timings")?;
                 let output = format!("{words:?}");

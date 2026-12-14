@@ -1,0 +1,393 @@
+//! 宿主运行态 `HostState`、异常过滤与结构化日志（从 `bot_host/mod.rs` 拆出，v2.9.0）。
+
+use super::*;
+
+/// 判断一条日志是否属于真正影响挂机、需要用户关注的「最近异常」。
+/// 屏蔽不影响挂机主流程的辅助/兜底警告（如托盘最小化失败、静音失败、词典同步、
+/// 虚拟显示器回退、对局归档/统计写盘警告、以及正在自愈中的过渡提示），并由
+/// `latest_recent_issue` 限定在当前会话边界内，避免旧会话告警跨局残留。
+pub(crate) fn is_actionable_recent_issue(entry: &LogEntry) -> bool {
+    match entry.level.as_str() {
+        "error" => true,
+        "warn" => {
+            let m = entry.message.as_str();
+            const IGNORED_PATTERNS: &[&str] = &[
+                "静音",
+                "取消静音",
+                "音频",
+                "异常转储已保存",
+                "诊断已跳过",
+                "诊断写盘失败",
+                "对局未归档",
+                "每日统计",
+                "对局归档",
+                "清理场次记录",
+                "保存场次记录",
+                "旧版统计迁移",
+                "最小化到托盘失败",
+                "LAN 监控",
+                "[词典]",
+                "停机时虚拟手柄提交失败",
+                "虚拟显示器不可用，已回退",
+                "停靠失败（继续前台挂机）",
+                "自动拉起游戏失败（挂机继续）",
+                "重启放弃后重新停靠失败",
+                "重启后重新停靠失败",
+                "菜单停滞复核失败，保留原捕获会话",
+                "等待首张可用画面",
+                "本周巡回活动已完成",
+                "已达到目标",
+                "用户手动停止",
+            ];
+            !IGNORED_PATTERNS.iter().any(|pat| m.contains(pat))
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn latest_recent_issue(logs: &VecDeque<LogEntry>) -> Option<LogEntry> {
+    for entry in logs.iter().rev() {
+        if entry.kind.as_deref() == Some("lifecycle") && entry.action.as_deref() == Some("start") {
+            break;
+        }
+        if is_actionable_recent_issue(entry) {
+            return Some(entry.clone());
+        }
+    }
+    None
+}
+
+/// 后台线程之外的宿主状态（`state` 锁内）。
+/// `pub(crate)`：`LanControl` 的 `state` 字段需要它（LAN 线程共用同一套自由函数）。
+pub(crate) struct HostState {
+    pub(super) resume_checkpoint: Option<checkpoint::Checkpoint>,
+    pub(super) resume_account: Option<u32>,
+    pub(super) worker: Option<JoinHandle<()>>,
+    pub(super) stop: Arc<AtomicBool>,
+    pub(super) logs: VecDeque<LogEntry>,
+    pub(super) navigation: VecDeque<NavigationEvent>,
+    pub(super) last_action: Option<String>,
+    /// 上次「动作」日志的时间（动作类型变化时记一条，1.2s 内不重复）。
+    pub(super) last_action_log_at: Option<Instant>,
+    pub(super) last_error: Option<String>,
+    /// 本次停机的可读原因（「已完成 20 场…」「输入链路无响应…」）。
+    /// 用户自己按停止时为空。随下一次 `bot_start` 清空。
+    pub(super) stop_reason: Option<String>,
+    pub(super) worker_phase: EnginePhaseProbe,
+    pub(super) running: bool,
+    // ---- 引擎状态的缓存 ----
+    // `bot_status` 只读这里，不去抢引擎锁：worker 在 `run_step` 期间会持锁
+    // 整整一拍（取帧 + YOLO + OCR 加按键节奏，实测常 1 秒以上）。同步命令
+    // 在窗口消息线程上执行，等这把锁就会让整个窗口「未响应」（真机实测：
+    // 挂机一启动，标题栏就变灰，日志页点不动）。计数由 worker 每拍写回。
+    pub(super) matches_done: u32,
+    pub(super) key_matches: u32,
+    pub(super) skipped_matches: u32,
+    pub(super) active_scenario: Option<String>,
+    /// H5：引擎最近一次分类出的游戏画面中文名（worker 每拍写回）。
+    pub(super) last_screen: Option<String>,
+    pub(super) paused: bool,
+    pub(super) pending_pause: Option<bool>,
+    pub(super) pause_signal: Arc<AtomicBool>,
+    pub(super) pending_step: bool,
+    pub(super) pending_hot_config: Option<AppConfig>,
+    pub(super) config_pending: bool,
+    pub(super) config_revision: u64,
+    pub(super) config_applied: Option<ConfigApplyStatus>,
+    pub(super) session_generation: u64,
+    pub(super) worker_activity: WorkerActivity,
+    pub(super) task_status: task_status::TaskStatus,
+    pub(super) capture_active: Option<&'static str>,
+    pub(super) ocr_tier_active: Option<&'static str>,
+    pub(super) inference_backend_active: Option<&'static str>,
+    pub(super) inference_threads_active: Option<usize>,
+    pub(super) inference_fallback_cpu: bool,
+    pub(super) pending_scenario: Option<String>,
+    pub(super) engine_stopped: bool,
+    /// G15/G23：满级检出数、AI 天梯组别与评分的缓存（worker 每拍写回，
+    /// 与上面计数同口径；`division`/`rating` 是前端要的 number 形态）。
+    pub(super) maxed_count: u32,
+    pub(super) division: i32,
+    pub(super) rating: i32,
+    /// G-match_id：当前对局 id（worker 每拍从引擎写回；无对局为 `None`）。
+    pub(super) current_match_id: Option<String>,
+    /// G-match_id：最近对局（上限 20，新的在前；关场时追加）。
+    pub(super) recent_matches: VecDeque<MatchRecord>,
+    /// N2：正在启动中（check→spawn 未完成）。`start` 在同一把锁内
+    /// 置起它，第二次并发 `start` 看到它就直接返回当前状态，不会起
+    /// 第二个 worker 线程。
+    pub(super) starting: bool,
+    pub(super) stopping: bool,
+    pub(super) updating: bool,
+    pub(super) collection: Option<Arc<collection::Collector>>,
+    pub(super) rotation_owner: Option<Arc<AtomicBool>>,
+    #[cfg(windows)]
+    pub(super) rotation_game_account: Option<u32>,
+    pub(super) rotation_view: rotation::QueueView,
+    #[cfg(windows)]
+    pub(super) rotation_completed: bool,
+    /// N17：全局热键是否已注册成功（`GlobalHotkey::register` 的结果）。
+    pub(super) hotkey_available: bool,
+    pub(super) hotkey_active: Option<String>,
+    pub(super) resume_hotkey_active: Option<String>,
+    /// N17：全局热键实例（仅 Windows）。钩子随实例存活——注册完就丢弃
+    /// 实例会立刻反注册（P1-6 根因），所以必须留在这里随会话存活，
+    /// 由 worker 循环每拍 `poll_hotkey` 消费；停机/会话结束时取走即注销。
+    /// Linux 上无钩子实现，字段不存在。
+    #[cfg(target_os = "windows")]
+    pub(super) hotkey: Option<v2_input::hotkey::GlobalHotkey>,
+    /// G31：本次挂机会话的开始时刻（`start_inner` 置起；终态行算运行时长用）。
+    pub(super) session_start: Option<SystemTime>,
+    /// G31：本次会话的终态行是否已写（`finish_worker` / `Drop` 二者只写一次；
+    /// `start_inner` 每次启动时复位）。
+    pub(super) session_terminal_written: bool,
+    /// G35：本次会话是否由助手主动静音了游戏（停机 / 自停 / 退出时据此恢复）。
+    pub(super) game_muted_by_bot: bool,
+    /// G35：启动时缓存的警告（HDR/独显检测，Windows DXGI；检测不到为空）。
+    pub(super) warnings: Vec<String>,
+    /// B2 事件流的发射端（`main.rs` 的 `setup` 里由 `BotHost::set_app_handle`
+    /// 置入；未置入时（单测 / 无窗口）只写环形缓冲，不发事件）。
+    /// 放在 `state` 锁内是刻意的：`push_log` 的全部调用方（工作线程、
+    /// LAN 线程、命令）都只拿得到 `state`，放这里才能保证“进环必发事件”，
+    /// 不会出现某条路只写环不发事件。`emit` 本身不阻塞、不重入本锁。
+    pub(super) emitter: Option<AppHandle>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum WorkerActivity {
+    Waiting,
+    Running,
+    Restarting,
+    Degraded,
+}
+
+impl Default for HostState {
+    fn default() -> Self {
+        Self {
+            resume_checkpoint: None,
+            resume_account: None,
+            worker: None,
+            stop: Arc::new(AtomicBool::new(false)),
+            logs: VecDeque::new(),
+            navigation: VecDeque::new(),
+            last_action: None,
+            last_action_log_at: None,
+            last_error: None,
+            stop_reason: None,
+            worker_phase: EnginePhaseProbe::default(),
+            running: false,
+            matches_done: 0,
+            key_matches: 0,
+            skipped_matches: 0,
+            active_scenario: None,
+            last_screen: None,
+            paused: false,
+            pending_pause: None,
+            pause_signal: Arc::new(AtomicBool::new(false)),
+            pending_step: false,
+            pending_hot_config: None,
+            config_pending: false,
+            config_revision: 0,
+            config_applied: None,
+            session_generation: 0,
+            worker_activity: WorkerActivity::Waiting,
+            task_status: Default::default(),
+            capture_active: None,
+            ocr_tier_active: None,
+            inference_backend_active: None,
+            inference_threads_active: None,
+            inference_fallback_cpu: false,
+            pending_scenario: None,
+            engine_stopped: false,
+            game_muted_by_bot: false,
+            maxed_count: 0,
+            division: 0,
+            rating: 0,
+            current_match_id: None,
+            recent_matches: VecDeque::new(),
+            starting: false,
+            stopping: false,
+            updating: false,
+            collection: None,
+            rotation_owner: None,
+            #[cfg(windows)]
+            rotation_game_account: None,
+            rotation_view: rotation::QueueView::default(),
+            #[cfg(windows)]
+            rotation_completed: false,
+            hotkey_available: false,
+            hotkey_active: None,
+            resume_hotkey_active: None,
+            #[cfg(target_os = "windows")]
+            hotkey: None,
+            session_start: None,
+            session_terminal_written: false,
+            warnings: Vec::new(),
+            emitter: None,
+        }
+    }
+}
+
+/// B2 结构化日志字段（`push_log_full` 的入参包；直接传 7 个参数会触发
+/// clippy `too_many_arguments`）。未填的字段序列化时跳过。
+#[derive(Default)]
+pub(super) struct LogFields<'a> {
+    pub(super) module: Option<&'a str>,
+    pub(super) kind: Option<&'a str>,
+    pub(super) action: Option<&'a str>,
+    pub(super) session_id: Option<String>,
+    pub(super) match_id: Option<String>,
+}
+
+/// 运行栏只显示进度和异常。文件保留原始日志用于排查。
+pub(super) fn runtime_log_text<'a>(level: &str, message: &'a str) -> Option<&'a str> {
+    if matches!(level, "debug" | "trace") {
+        return None;
+    }
+    if level != "info" {
+        return Some(message);
+    }
+    let (tag, body) = message.strip_prefix('[')
+        .and_then(|text| text.split_once("] "))
+        .unwrap_or(("", message));
+    if matches!(
+        tag,
+        "OCR原文" | "决策" | "比赛页定位" | "性能" | "性能分布" | "PerfTrace" | "v2-vision"
+            | "sidecar" | "sidecar 耗时"
+    ) || body.starts_with("手柄 ")
+        || (body.starts_with("等待 ") && body.ends_with("ms"))
+        || body.starts_with("动作：")
+        || body.starts_with("认不出的界面（")
+        || (body.starts_with("界面=") && body.contains(" · 词"))
+        || (tag == "周活动" && body.starts_with("界面：") && body.contains(" · 阶段="))
+    {
+        return None;
+    }
+    if message.starts_with("定位到游戏窗口 hwnd=") {
+        return Some("已定位到游戏窗口");
+    }
+    if message.starts_with("界面：") {
+        return Some(message.split("（OCR ").next().unwrap_or(message));
+    }
+    Some(message.split("（目标可见=").next().unwrap_or(message))
+}
+
+impl HostState {
+    pub(super) fn session_phase(&self) -> &'static str {
+        if self.updating {
+            "updating"
+        } else if self.stop_pending() {
+            "stopping"
+        } else if self.starting {
+            "starting"
+        } else if self.running && self.paused {
+            "paused"
+        } else if self.running {
+            match self.worker_activity {
+                WorkerActivity::Waiting => "waiting_for_game",
+                WorkerActivity::Running => "running",
+                WorkerActivity::Restarting => "restarting",
+                WorkerActivity::Degraded => "degraded",
+            }
+        } else if self.rotation_owner.is_some() {
+            "restarting"
+        } else if self.last_error.is_some() {
+            "failed"
+        } else {
+            "idle"
+        }
+    }
+
+    pub(super) fn worker_live(&self) -> bool {
+        self.worker.as_ref().is_some_and(|worker| !worker.is_finished())
+    }
+
+    pub(super) fn stop_pending(&self) -> bool {
+        self.stopping || (self.stop.load(Ordering::Acquire) && (self.starting || self.worker_live()))
+            || self.rotation_owner.as_ref().is_some_and(|cancel| cancel.load(Ordering::Acquire))
+    }
+
+    pub(super) fn confirm_scenario_switch(&mut self, next: &str, from: Option<&str>) {
+        self.active_scenario = Some(next.to_string());
+        self.task_status = Default::default();
+        self.matches_done = 0;
+        self.key_matches = 0;
+        self.skipped_matches = 0;
+        self.last_action = None;
+        self.last_screen = None;
+        self.current_match_id = None;
+        self.navigation.clear();
+        self.push_log_full(
+            "info",
+            LogFields {
+                module: Some("bot_host"),
+                kind: Some("lifecycle"),
+                action: Some("switch_scenario"),
+                session_id: Some(next.to_string()),
+                ..Default::default()
+            },
+            format!("切换场景：{} → {next}", from.unwrap_or("无")),
+        );
+    }
+
+    /// 记一条生命周期日志（启动/停止/暂停/恢复/切场景/错误/边信道动作）。
+    /// 每节拍的动作不记，只在 `last_action` 里滚动更新。
+    pub(super) fn push_log(&mut self, level: &str, message: impl Into<String>) {
+        self.push_log_full(level, LogFields::default(), message);
+    }
+
+    /// 带结构化字段的日志：进环形缓冲的同时以 `bot-event` 事件发给前端
+    ///（`emitter` 已置入时；事件发不出去静默丢弃——`get_logs` 仍是兜底口），
+    /// 并写一份进文件日志（G31 单入口原则：`push_log` / `note_error` 的
+    /// 全部调用点自动双写，不再需要调用方各自补 `file_log::write`）。
+    /// 前端契约：事件名 `bot-event`，载荷 = `LogEntry` 的 JSON；
+    /// 未填的 `Option` 字段不出现在 JSON 里，旧前端按原来三个字段消费即可。
+    pub(super) fn push_log_full(&mut self, level: &str, fields: LogFields<'_>, message: impl Into<String>) {
+        let message = message.into();
+        file_log::write(level, &message);
+        let Some(message) = runtime_log_text(level, &message) else {
+            return;
+        };
+        // G-match_id：调用方没填 match_id 时，默认取当前对局 id——
+        // 对局期间的日志全带 match_id；对局外为 None。
+        let match_id = fields.match_id.or_else(|| self.current_match_id.clone());
+        self.logs.push_back(LogEntry {
+            ts: Local::now().to_rfc3339(),
+            level: level.to_string(),
+            module: fields.module.map(str::to_string),
+            kind: fields.kind.map(str::to_string),
+            action: fields.action.map(str::to_string),
+            session_id: fields.session_id,
+            match_id,
+            message: message.to_string(),
+        });
+        while self.logs.len() > LOG_CAP {
+            self.logs.pop_front();
+        }
+        if let (Some(app), Some(entry)) = (&self.emitter, self.logs.back()) {
+            let _ = app.emit("bot-event", entry);
+        }
+    }
+
+    /// 记一次错误：更新 `last_error`；只有错误文本变化时才进环形缓冲，
+    /// 同一条错误不每 200ms 刷屏。
+    /// 停机原因留在运行日志和状态；正常完成是提醒，不进入「最近异常」。
+    pub(super) fn note_stop_reason(&mut self, message: String) {
+        if self.stop_reason.as_deref() != Some(message.as_str()) {
+            self.stop_reason = Some(message.clone());
+            let level = if message == v2_bot::scenarios::weekly::WEEKLY_COMPLETED_STOP_REASON {
+                "info"
+            } else {
+                "warn"
+            };
+            self.push_log(level, format!("停止挂机：{message}"));
+        }
+    }
+
+    pub(super) fn note_error(&mut self, message: String) {
+        if self.last_error.as_deref() != Some(message.as_str()) {
+            self.last_error = Some(message.clone());
+            self.push_log("error", message);
+        }
+    }
+}

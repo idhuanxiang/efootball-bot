@@ -2269,3 +2269,75 @@ fn capture_freeze_followed_by_popup_never_confirms_stale_focus() {
     let act = engine.tick(&popup_obs);
     assert_ne!(act, BotAction::Confirm);
 }
+
+#[test]
+fn supports_incremental_ocr_allows_static_pages_and_blocks_dialogs_and_match() {
+    for page in [
+        PageKind::MainMenu,
+        PageKind::MatchHub,
+        PageKind::LeaguePage,
+        PageKind::PointsPage,
+        PageKind::FullTime,
+        PageKind::ItemList,
+        PageKind::DifficultyPage,
+        PageKind::MatchStartPage,
+        PageKind::LeagueSquadPage,
+        PageKind::MatchHistory,
+        PageKind::CampaignGridPage,
+    ] {
+        assert!(
+            super::observation::supports_incremental_ocr(page),
+            "{page:?} should allow incremental OCR"
+        );
+    }
+    for page in [
+        PageKind::InMatch,
+        PageKind::HasConfirm,
+        PageKind::PurchaseDialog,
+        PageKind::KeyMatchDialog,
+        PageKind::PaymentConfirmDialog,
+        PageKind::TitleScreen,
+        PageKind::NotLoggedIn,
+        PageKind::Unknown,
+        PageKind::Watermark,
+        PageKind::Black,
+        PageKind::BootSplash,
+        PageKind::MatchPause,
+        PageKind::GachaPage,
+        PageKind::LeagueInfoPage,
+        PageKind::AnnouncementPage,
+    ] {
+        assert!(
+            !super::observation::supports_incremental_ocr(page),
+            "{page:?} must not allow incremental OCR"
+        );
+    }
+}
+
+#[test]
+fn fulltime_incremental_ocr_reuses_exact_lines_without_text_drift() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let mut vision = Vision::from_models_dir(
+        repo.join("src/EfootballBot/models"),
+        v2_vision::Ep::Cpu,
+        v2_vision::VisionOptions::default(),
+    )
+    .unwrap();
+    let mut frame = match_wake_fixture("fulltime_user_1.png");
+    let cold = vision.recognize_frame(&frame.as_bgra(), false).unwrap();
+    let cold_text: Vec<String> = cold.iter().map(|w| w.text.clone()).collect();
+    assert!(!cold_text.is_empty());
+
+    // First incremental call seeds the line cache for FullTime.
+    let seeded = vision.recognize_frame(&frame.as_bgra(), true).unwrap();
+    let seeded_text: Vec<String> = seeded.iter().map(|w| w.text.clone()).collect();
+    assert_eq!(seeded_text, cold_text);
+
+    // Second incremental call on an unchanged/near-identical FullTime frame must reuse lines with zero drift.
+    frame.bgra[0] ^= 1;
+    let reused = vision.recognize_frame(&frame.as_bgra(), true).unwrap();
+    let reused_text: Vec<String> = reused.iter().map(|w| w.text.clone()).collect();
+    assert_eq!(reused_text, cold_text);
+    let timings = vision.ocr_timings().unwrap();
+    assert!(timings.cached > 0, "expected incremental line reuse on FullTime, got {timings:?}");
+}

@@ -1,0 +1,457 @@
+//! 手柄输出、Steam 账号守卫、物理手柄恢复与重建/代理诊断（从 `worker.rs` 拆出，v2.9.0）。
+
+use super::*;
+#[cfg(target_os = "windows")]
+use super::worker::WindowsTickState;
+
+/// R1-① XInputProxy 看门狗：会话开始后多久查一次 `proxy_seen`，以及“新鲜”的判定窗口。
+#[cfg(target_os = "windows")]
+pub(super) const PROXY_SEEN_CHECK_DELAY: Duration = Duration::from_secs(30);
+#[cfg(target_os = "windows")]
+pub(super) const PROXY_SEEN_FRESH_MS: u64 = 5_000;
+
+/// 工作循环里的手柄输出（W3-B(b)）：按 `AppConfig.Pad.Backend` 二选一，
+/// 引擎只认 `PadSink`，不知道具体后端。
+#[cfg(target_os = "windows")]
+pub(super) enum WorkerPad<'m> {
+    /// XInputProxy：写共享内存，游戏目录里的代理 DLL 消费。
+    Proxy(v2_input::PadWriter<'m>),
+    /// ViGEmBus：直连虚拟手柄驱动。
+    Vigem(VigemPad),
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn sample_proxy_reply(
+    read: impl FnOnce() -> v2_input::pad::ProxyReply,
+    clock: impl FnOnce() -> u64,
+) -> (v2_input::pad::ProxyReply, u64) {
+    // A game poll may update the heartbeat during the read. Compare it
+    // against a clock sample taken after that read, never against an older one.
+    let reply = read();
+    (reply, clock())
+}
+
+#[cfg(test)]
+mod proxy_heartbeat_sampling_tests {
+    use super::sample_proxy_reply;
+    use std::cell::Cell;
+    use v2_input::pad::ProxyReply;
+
+    #[test]
+    fn concurrent_heartbeat_is_not_compared_to_an_older_clock() {
+        let time = Cell::new(100);
+        let (reply, checked_at) = sample_proxy_reply(
+            || {
+                time.set(101);
+                ProxyReply { seen_at_ms: Some(101), pid: 21528, calls: 103 }
+            },
+            || time.get(),
+        );
+        assert_eq!(reply.age_ms(checked_at), Some(0));
+        assert!(reply.fresh(checked_at, 5_000));
+        assert!(reply.observed_after(100, checked_at));
+        assert!(!reply.fresh(checked_at + 5_001, 5_000));
+        assert!(!reply.fresh(100, 5_000));
+        assert!(!ProxyReply::default().fresh(checked_at, 5_000));
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl WorkerPad<'_> {
+    pub(super) fn timed_proxy_reply(&self) -> Option<(v2_input::pad::ProxyReply, u64)> {
+        match self {
+            Self::Proxy(w) => Some(sample_proxy_reply(|| w.proxy_reply(), v2_input::shm::tick_ms)),
+            Self::Vigem(_) => None,
+        }
+    }
+
+    /// G32：取走本拍 ViGEm 提交失败次数（宿主按拍折叠成一次失败事件
+    /// 喂给 `PadRebuildTracker`）；代理提交永不失败，恒 0。
+    pub(super) fn take_pad_submit_failures(&mut self) -> u32 {
+        match self {
+            Self::Proxy(_) => 0,
+            Self::Vigem(v) => v.take_submit_failures(),
+        }
+    }
+
+    /// G32：最近一次提交失败的原文（日志行「连续第 N 次：…」用；
+    /// 代理恒 `None`，日志改用 `proxy_seen` 陈旧说明）。
+    pub(super) fn last_pad_submit_error(&self) -> Option<String> {
+        match self {
+            Self::Proxy(_) => None,
+            Self::Vigem(v) => v.last_submit_error_text(),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl PadSink for WorkerPad<'_> {
+    fn publish(&mut self, state: &v2_input::PadState) {
+        match self {
+            Self::Proxy(w) => {
+                let _ = w.publish(state);
+            }
+            Self::Vigem(v) => v.publish(state),
+        }
+    }
+    fn heartbeat(&mut self, now_ms: u64) {
+        match self {
+            Self::Proxy(w) => w.heartbeat(now_ms),
+            Self::Vigem(v) => v.heartbeat(now_ms),
+        }
+    }
+    fn panic_release(&mut self) {
+        match self {
+            Self::Proxy(w) => w.panic_release(),
+            Self::Vigem(v) => v.panic_release(),
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(super) struct SteamGuardedPad<'a> {
+    pub(super) inner: &'a mut dyn PadSink,
+    pub(super) verified: &'a dyn Fn() -> bool,
+    pub(super) stop: &'a AtomicBool,
+    pub(super) blocked: bool,
+}
+
+#[cfg(any(windows, test))]
+impl PadSink for SteamGuardedPad<'_> {
+    fn publish(&mut self, pad: &v2_input::PadState) {
+        if *pad == v2_input::PadState::neutral() {
+            self.inner.publish(pad);
+        } else if !self.blocked && !self.stop.load(Ordering::Acquire) {
+            if (self.verified)() {
+                self.inner.publish(pad);
+            } else {
+                self.blocked = true;
+                self.stop.store(true, Ordering::Release);
+                self.inner.panic_release();
+            }
+        }
+    }
+    fn heartbeat(&mut self, now_ms: u64) { self.inner.heartbeat(now_ms); }
+    fn panic_release(&mut self) { self.inner.panic_release(); }
+}
+
+#[cfg(test)]
+mod steam_input_gate_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn account_change_releases_controller_and_blocks_all_following_buttons() {
+        #[derive(Default)]
+        struct Pad(Vec<v2_input::PadState>);
+        impl PadSink for Pad {
+            fn publish(&mut self, state: &v2_input::PadState) { self.0.push(*state); }
+            fn heartbeat(&mut self, _: u64) {}
+            fn panic_release(&mut self) { self.0.push(v2_input::PadState::neutral()); }
+        }
+        let valid = Cell::new(true);
+        let stop = AtomicBool::new(false);
+        let mut pad = Pad::default();
+        let down = v2_input::PadState::neutral().with_button(1);
+        let verify = || valid.get();
+        let mut gate = SteamGuardedPad { inner: &mut pad, verified: &verify, stop: &stop, blocked: false };
+        gate.publish(&down);
+        valid.set(false);
+        gate.publish(&down);
+        assert!(gate.blocked);
+        assert!(stop.load(Ordering::Acquire));
+        valid.set(true);
+        gate.publish(&down);
+        assert_eq!(pad.0, [down, v2_input::PadState::neutral()]);
+    }
+}
+
+/// 恢复真实手柄禁用记录并记日志（G10-③；`BotHost::restore_pending_pads`
+/// 与工作循环共用同一份实现）。触发条件与原版一致（`MainWindow.Navigation.cs`
+/// `EnsurePadEnvironmentAsync` / `MainWindow.xaml.cs:566`
+/// `RestoreDisabledPadsIfNeeded`）：禁用记录 **或** 实机扫描到已禁用手柄
+/// 任一成立即恢复——记录丢失时扫描兜底（`has_disabled_gamepad`）。
+/// 恢复前先推原版检测行（触发点文案与原版一致：启动时 / 停止后 /
+/// Worker 断开时）。无记录且无已禁用节点时直接返回；恢复失败时记录保留、
+/// 缺失节点正常留待重试，只记日志；实际恢复错误继续告警。
+#[cfg(target_os = "windows")]
+pub(super) fn restore_pads_logged(state: &Arc<Mutex<HostState>>, data_dir: &Path, trigger: &str) {
+    if !has_pending_restore(data_dir) && !has_disabled_gamepad().unwrap_or(false) {
+        return;
+    }
+    lock(state).push_log(
+        "info",
+        format!("检测到仍被禁用的真实手柄，正在恢复（{trigger}）…"),
+    );
+    match restore_physical_pads(data_dir) {
+        Ok(r) => {
+            let level = if r.success || r.deferred_missing_devices { "info" } else { "warn" };
+            lock(state).push_log(level, r.message);
+        }
+        Err(e) => lock(state).push_log(
+            "warn",
+            format!(
+                "恢复真实手柄失败（{e}）：禁用记录已保留，请以管理员身份运行一次 eFootball Bot 后重试"
+            ),
+        ),
+    }
+}
+
+/// G32：一次重建尝试的结果。ViGEm 当场可判（`IsConnected`）；代理
+/// `reclaim` 无返回值，裁决延迟到下次 `proxy_seen` 周期检查。
+#[cfg(target_os = "windows")]
+enum PadRebuildOutcome {
+    /// ViGEm 重建已出结果（`true` = 已重连且 `IsConnected`）。
+    Rebuilt(bool),
+    /// 代理夺回已发出，待下次 `proxy_seen` 检查裁决。
+    VerdictPending,
+}
+
+/// G32：按 C# `BotEngine.ReconnectPadAsync`（`:1592`）重建手柄。
+///
+/// - ViGEm：`Disconnect` → 配了隐藏物理手柄则重藏一次（+300ms）
+///   → 等 500ms → `Connect`，`IsConnected` 真即成功；
+///   （C# 只判 `IsConnected`，不重做 slot0 见证——与原版同口径；
+///   阻塞约 500–800ms，节拍顺延一拍，C# 异步等待同理。）
+/// - 代理：`PadWriter::reclaim` 夺回映射（写头 + 发布中性状态），
+///   返回 [`PadRebuildOutcome::VerdictPending`]。
+#[cfg(target_os = "windows")]
+fn rebuild_pad(pad: &mut WorkerPad, hide_physical: bool, data_dir: &Path) -> PadRebuildOutcome {
+    match pad {
+        WorkerPad::Vigem(_) => {
+            if let WorkerPad::Vigem(old) = pad {
+                old.disconnect();
+            }
+            if hide_physical {
+                if let Err(e) = hide_physical_pads(data_dir) {
+                    eprintln!("[v2-input] ViGEm 重建时重藏物理手柄失败：{e}");
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            match VigemPad::connect() {
+                Ok(new_pad) => {
+                    let ok = new_pad.is_connected();
+                    *pad = WorkerPad::Vigem(new_pad);
+                    PadRebuildOutcome::Rebuilt(ok)
+                }
+                Err(e) => {
+                    eprintln!("[v2-input] ViGEm 重建连接失败：{e}");
+                    PadRebuildOutcome::Rebuilt(false)
+                }
+            }
+        }
+        WorkerPad::Proxy(w) => {
+            w.reclaim(
+                std::process::id(),
+                v2_input::pad::TARGET_GLOBAL,
+                &v2_input::PadState::neutral(),
+            );
+            PadRebuildOutcome::VerdictPending
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn proxy_diagnostic(
+    reply: v2_input::pad::ProxyReply,
+    now_ms: u64,
+    game_pid: Option<u32>,
+    loaded: Option<bool>,
+) -> String {
+    let module = match (game_pid, loaded) {
+        (_, Some(true)) => "已加载",
+        (_, Some(false)) => "未加载",
+        (None, None) => "未定位到游戏进程",
+        (_, None) => "加载状态无法确认",
+    };
+    let age = match (reply.seen_at_ms, reply.age_ms(now_ms)) {
+        (None, _) => "无回报".to_string(),
+        (_, Some(age)) => format!("{age}ms"),
+        _ => "时间戳无效".to_string(),
+    };
+    let game = game_pid.map_or_else(|| "未知".to_string(), |pid| pid.to_string());
+    format!("DLL={module} · 游戏PID={game} · 回报PID={} · 距上次回报={age} · 读取次数={}", reply.pid, reply.calls)
+}
+
+/// G32：每拍的手柄提交失败处理（C# 提交失败分支 `:929` 的宿主侧）。
+///
+/// 信号源：ViGEm 每拍取走的提交失败计数（已折叠成一拍一次事件）；
+/// 代理每 30s 的 `proxy_seen` 周期检查（陈旧 = 一次失败事件，
+/// fresh = 成功复位；待裁决的重建由本次检查判胜负）。
+/// 返回 `true` = 重建连续失败 2 次，调用方应记错并停机。
+#[cfg(target_os = "windows")]
+pub(super) fn handle_pad_rebuild(
+    engine: &Arc<Mutex<Option<BotEngine>>>,
+    state: &Arc<Mutex<HostState>>,
+    pad: &mut WorkerPad,
+    tick: &mut WindowsTickState,
+    now: Instant,
+) -> bool {
+    let uses_proxy = matches!(pad, WorkerPad::Proxy(_));
+    let give_up = |action: PadRebuildAction, state: &Arc<Mutex<HostState>>| -> bool {
+        if action == PadRebuildAction::GiveUp {
+            let message = if uses_proxy {
+                "手柄代理重建失败，请查看最近的代理诊断后重试"
+            } else {
+                "虚拟手柄重建失败，请检查 ViGEmBus 驱动后重试"
+            };
+            lock(state).note_error(message.to_string());
+            true
+        } else {
+            false
+        }
+    };
+
+    let mut failures = pad.take_pad_submit_failures();
+    let mut proxy_failure = None;
+    // 代理周期性检查（每 30s）：待裁决的重建由本次检查判胜负；
+    // 无待裁决时 fresh 复位、stale 按加载状态裁决（P1-5）。
+    if let Some(next) = tick.proxy_seen_next_check {
+        if now >= next {
+            tick.proxy_seen_next_check = Some(now + PROXY_SEEN_CHECK_DELAY);
+            let (reply, now_ms) = pad.timed_proxy_reply()
+                .unwrap_or_else(|| (v2_input::pad::ProxyReply::default(), v2_input::shm::tick_ms()));
+            let fresh = reply.fresh(now_ms, PROXY_SEEN_FRESH_MS);
+            let pending = tick.proxy_rebuild_pending_verdict.take();
+            // Normal heartbeat polls need no process enumeration. A failed or
+            // post-rebuild check records the module verdict separately from the heartbeat.
+            let (game_pid, loaded, deployed_after_start) = if !fresh || pending.is_some() {
+                let pid = game_pid_from_window();
+                let (loaded, deployed) = pid.map(probe_proxy_module).unwrap_or((None, false));
+                (pid, loaded, deployed)
+            } else {
+                (None, None, false)
+            };
+            let verdict = v2_bot::pad_rebuild::classify_proxy_seen(fresh, loaded, deployed_after_start);
+            // 游戏启动早于代理投放：运行中的进程永远不会加载新 DLL，
+            // 立即失败并明说完全退出游戏重开，不进重建循环。
+            if verdict == ProxySeenVerdict::FailDeployedAfterStart {
+                let detail = proxy_diagnostic(reply, now_ms, game_pid, loaded);
+                lock(state).note_error(format!(
+                    "游戏启动早于手柄代理投放。请完全退出 eFootball，重启后再开始挂机。{STEAM_INPUT_HELP}（{detail}）"
+                ));
+                return true;
+            }
+            if let Some(marker) = pending {
+                // Preserve the existing recovery policy, but do not claim a
+                // successful input round-trip if only the module was observed.
+                let ok = matches!(
+                    verdict,
+                    ProxySeenVerdict::Ok | ProxySeenVerdict::WaitLoadedNotPolling
+                );
+                let action = lock(engine)
+                    .as_mut()
+                    .map(|e| e.note_pad_rebuilt(ok))
+                    .unwrap_or(PadRebuildAction::None);
+                let detail = proxy_diagnostic(reply, now_ms, game_pid, loaded);
+                let response = if reply.observed_after(marker, now_ms) {
+                    if game_pid == Some(reply.pid) {
+                        "收到当前游戏进程的新回报"
+                    } else {
+                        "收到新回报，但未确认来自当前游戏进程"
+                    }
+                } else {
+                    "未收到可确认的重建后新回报"
+                };
+                lock(state).push_log(
+                    if ok { "info" } else { "warn" },
+                    format!("[手柄代理] 重建复查：{response}（{detail}）"),
+                );
+                if give_up(action, state) {
+                    return true;
+                }
+            } else {
+                match verdict {
+                    ProxySeenVerdict::Ok | ProxySeenVerdict::WaitLoadedNotPolling => {
+                        if let Some(e) = lock(engine).as_mut() {
+                            e.note_pad_submit_ok();
+                        }
+                    }
+                    ProxySeenVerdict::Failure => {
+                        failures += 1;
+                        proxy_failure = Some(format!("[手柄代理] 未收到近期回报（{}）", proxy_diagnostic(reply, now_ms, game_pid, loaded)));
+                    }
+                    // 已在上面处理（直接停机）。
+                    ProxySeenVerdict::FailDeployedAfterStart => unreachable!(),
+                }
+            }
+            // 已加载未轮询：60s 节流记一条“继续等待”，不刷屏、不计失败。
+            if verdict == ProxySeenVerdict::WaitLoadedNotPolling {
+                let due = tick.last_proxy_loaded_wait_log.is_none_or(|t| {
+                    now.duration_since(t) >= Duration::from_secs(60)
+                });
+                if due {
+                    tick.last_proxy_loaded_wait_log = Some(now);
+                    lock(state).push_log(
+                        "info",
+                        format!(
+                            "[手柄代理] DLL 已加载，但未收到近期回报；继续等待，不计失败（{}）",
+                            proxy_diagnostic(reply, now_ms, game_pid, loaded)
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    if failures == 0 {
+        if matches!(pad, WorkerPad::Vigem(_)) {
+            if let Some(e) = lock(engine).as_mut() {
+                e.note_pad_submit_ok();
+            }
+        }
+        return false;
+    }
+    let action = lock(engine)
+        .as_mut()
+        .map(|e| e.note_pad_submit_failure())
+        .unwrap_or(PadRebuildAction::None);
+    let streak = lock(engine)
+        .as_ref()
+        .map(|e| e.pad_fail_streak())
+        .unwrap_or(0);
+    let detail = pad
+        .last_pad_submit_error()
+        .or(proxy_failure)
+        .unwrap_or_else(|| "手柄回报状态未知".to_string());
+    lock(state).push_log(
+        "warn",
+        format!("虚拟手柄提交失败（连续第 {streak} 次）：{detail}"),
+    );
+    match action {
+        PadRebuildAction::None => false,
+        PadRebuildAction::Rebuild => {
+            // 待裁决期间不再重建；2s 节流（C# 重建失败后等 2000ms）。
+            if tick.proxy_rebuild_pending_verdict.is_some() {
+                return false;
+            }
+            if let Some(last) = tick.pad_last_rebuild_attempt {
+                if now.duration_since(last) < Duration::from_secs(2) {
+                    return false;
+                }
+            }
+            tick.pad_last_rebuild_attempt = Some(now);
+            lock(state).push_log(
+                "warn",
+                "虚拟手柄提交连续失败或玩家 1 归属漂移，正在重建控制器自愈…",
+            );
+            match rebuild_pad(pad, tick.hide_physical, &tick.data_dir) {
+                PadRebuildOutcome::Rebuilt(ok) => {
+                    let action = lock(engine)
+                        .as_mut()
+                        .map(|e| e.note_pad_rebuilt(ok))
+                        .unwrap_or(PadRebuildAction::None);
+                    if ok {
+                        lock(state).push_log("info", "虚拟手柄已重建，挂机继续。");
+                    }
+                    give_up(action, state)
+                }
+                PadRebuildOutcome::VerdictPending => {
+                    tick.proxy_rebuild_pending_verdict = Some(v2_input::shm::tick_ms());
+                    false
+                }
+            }
+        }
+        PadRebuildAction::GiveUp => give_up(action, state),
+    }
+}

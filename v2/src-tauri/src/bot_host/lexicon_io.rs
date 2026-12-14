@@ -1,0 +1,131 @@
+//! 外部词典覆盖文件与配置导入导出/合并辅助（从 `bot_host/mod.rs` 拆出，v2.9.0）。
+
+use super::*;
+
+pub(super) const LEXICON_SYNC_URLS: &[&str] = &[
+    "https://raw.githubusercontent.com/idhuanxiang/efootball-bot/main/v2/lexicon-overrides.json",
+    "https://cdn.jsdelivr.net/gh/idhuanxiang/efootball-bot@main/v2/lexicon-overrides.json",
+];
+const LEXICON_SYNC_MAX_BYTES: u64 = 256 * 1024;
+
+/// 写回配置（先校验、备份旧文件为 `config.json.bak` 再写盘）。
+pub(super) fn merge_config_fields(target: &mut serde_json::Value, patch: serde_json::Value) {
+    match (target, patch) {
+        (serde_json::Value::Object(target), serde_json::Value::Object(fields)) => {
+            for (key, value) in fields {
+                merge_config_fields(target.entry(key).or_insert(serde_json::Value::Null), value);
+            }
+        }
+        (target, value) => *target = value,
+    }
+}
+
+pub(crate) fn ensure_lexicon_override_template(data_dir: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(data_dir).map_err(|e| format!("创建数据目录失败：{e}"))?;
+    let path = data_dir.join("lexicon-overrides.json");
+    if !path.exists() {
+        let template = "{\n  \"phrase_aliases\": {},\n  \"extra_lexicon\": [],\n  \"never_rewrite\": []\n}\n";
+        std::fs::write(&path, template).map_err(|e| format!("创建词典模板失败：{e}"))?;
+    }
+    Ok(path)
+}
+
+pub(crate) fn lexicon_sync_urls() -> Vec<String> {
+    if let Some(custom) = std::env::var("EFOOTBALL_LEXICON_SYNC_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return vec![custom];
+    }
+    LEXICON_SYNC_URLS.iter().map(|s| (*s).to_string()).collect()
+}
+
+pub(crate) fn sync_lexicon_overrides_from_urls(
+    data_dir: &Path,
+    urls: &[String],
+) -> Result<(usize, String, bool), String> {
+    let mut errs = Vec::new();
+    for url in urls {
+        match crate::http_client::http_get_capped(url, 8, LEXICON_SYNC_MAX_BYTES) {
+            Ok(body) => match save_and_reload_lexicon_overrides_checked(data_dir, &body) {
+                Ok((count, changed)) => return Ok((count, url.clone(), changed)),
+                Err(e) => errs.push(format!("{url}: {e}")),
+            },
+            Err(e) => errs.push(format!("{url}: {e}")),
+        }
+    }
+    Err(format!(
+        "拉取在线词典补丁失败（已尝试 {} 个源）：{}",
+        urls.len(),
+        errs.join("；")
+    ))
+}
+
+pub(crate) fn save_and_reload_lexicon_overrides_checked(
+    data_dir: &Path,
+    raw: &str,
+) -> Result<(usize, bool), String> {
+    let _ = v2_bot::ocr_norm::validate_lexicon_overrides_json(raw)?;
+    std::fs::create_dir_all(data_dir).map_err(|e| format!("创建数据目录失败：{e}"))?;
+    let dest = data_dir.join("lexicon-overrides.json");
+    if let Ok(existing) = std::fs::read_to_string(&dest) {
+        if existing.trim() == raw.trim() {
+            let count = v2_bot::ocr_norm::load_lexicon_overrides(data_dir)?;
+            return Ok((count, false));
+        }
+    }
+    let tmp = data_dir.join("lexicon-overrides.json.tmp");
+    std::fs::write(&tmp, raw).map_err(|e| format!("写入临时词典文件失败：{e}"))?;
+    if let Err(rename_err) = std::fs::rename(&tmp, &dest) {
+        if let Err(copy_err) = std::fs::copy(&tmp, &dest) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!(
+                "替换词典覆盖文件失败（rename: {rename_err}; copy: {copy_err}）"
+            ));
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    let count = v2_bot::ocr_norm::load_lexicon_overrides(data_dir)?;
+    Ok((count, true))
+}
+
+#[cfg(test)]
+pub(crate) fn save_and_reload_lexicon_overrides(data_dir: &Path, raw: &str) -> Result<usize, String> {
+    save_and_reload_lexicon_overrides_checked(data_dir, raw).map(|(count, _)| count)
+}
+
+pub(crate) fn sanitize_config_json(raw: &str) -> Result<String, String> {
+    let mut val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("解析配置 JSON 失败：{e}"))?;
+    if let Some(notify) = val.get_mut("Notify").and_then(|v| v.as_object_mut()) {
+        if notify.contains_key("WebhookUrl") {
+            notify.insert("WebhookUrl".into(), serde_json::Value::String(String::new()));
+        }
+    }
+    if let Some(monitor) = val.get_mut("Monitor").and_then(|v| v.as_object_mut()) {
+        if monitor.contains_key("Token") {
+            monitor.insert("Token".into(), serde_json::Value::String(String::new()));
+        }
+    }
+    serde_json::to_string_pretty(&val).map_err(|e| format!("序列化脱敏配置失败：{e}"))
+}
+
+pub(crate) fn import_config_json(data_dir: &Path, raw: &str) -> Result<String, String> {
+    let mut next = AppConfig::from_json(raw).map_err(|e| format!("配置文件格式无效：{e}"))?;
+    let path = config_path(data_dir);
+    if path.exists() {
+        if let Ok(prev) = AppConfig::load_from(&path, false) {
+            if next.notify.webhook_url.trim().is_empty() && !prev.notify.webhook_url.trim().is_empty() {
+                next.notify.webhook_url = prev.notify.webhook_url;
+            }
+            if next.monitor.token.trim().is_empty() && !prev.monitor.token.trim().is_empty() {
+                next.monitor.token = prev.monitor.token;
+            }
+        }
+        let bak = path.with_extension("json.bak");
+        let _ = std::fs::copy(&path, &bak);
+    }
+    next.save_to(&path).map_err(|e| format!("保存导入配置失败：{e}"))?;
+    Ok("配置已导入并自动保留本机密钥（如有），部分设置将在下次启动挂机时生效".to_string())
+}

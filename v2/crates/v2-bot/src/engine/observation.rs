@@ -270,7 +270,7 @@ impl BotEngine {
             let started = Instant::now();
             let incremental = !ocr_due_for_input && !self.collection_guard && !mostly_black
                 && !popup_or_transition && cue.is_none() && self.ocr_stale_failures == 0
-                && matches!(self.last_page, PageKind::MainMenu | PageKind::MatchHub | PageKind::LeaguePage);
+                && supports_incremental_ocr(self.last_page);
             let result = vision.recognize_frame(&frame.as_bgra(), incremental);
             self.last_ocr_cost = Some(started.elapsed());
             if self.perf_trace_sink.is_some() && result.is_ok() && self.last_ocr_cost.is_some_and(|d| d >= Duration::from_secs(1)) {
@@ -646,6 +646,23 @@ impl BotEngine {
 
 // Back off only periodic live-pitch reads. Popup, input and forced reads
 // still use the immediate path and reset pressure.
+pub(super) fn supports_incremental_ocr(page: PageKind) -> bool {
+    matches!(
+        page,
+        PageKind::MainMenu
+            | PageKind::MatchHub
+            | PageKind::LeaguePage
+            | PageKind::PointsPage
+            | PageKind::FullTime
+            | PageKind::ItemList
+            | PageKind::DifficultyPage
+            | PageKind::MatchStartPage
+            | PageKind::LeagueSquadPage
+            | PageKind::MatchHistory
+            | PageKind::CampaignGridPage
+    )
+}
+
 fn pitch_pressure(previous: u8, cost: Duration) -> u8 {
     match cost.as_millis() {
         150.. => previous.saturating_add(1).min(3),
