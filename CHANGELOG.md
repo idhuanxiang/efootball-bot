@@ -6,6 +6,11 @@
 > 本仓库自 v1.0.0 起独立维护，仅面向 Steam 国际服。v9.4.7 及更早的历史条目属于原始项目
 > （原作者 Dabao#1392，原始仓库 https://github.com/abababaaaa/efootball-bot），不在本仓库重复记录。
 
+## v2.8.1
+
+- 国际服「关于」页更新开发与维护署名；早期 C 版来源仍保留在仓库文档中。
+- 本次仅更新署名及文档表述，不改动挂机、识别或导航逻辑。
+
 ## v2.8.0
 
 - 安全增量 OCR 快路径扩展：新增 `supports_incremental_ocr` 将增量行复用安全覆盖至结算与列表页（`FullTime` / `PointsPage` / `ItemList` / `DifficultyPage` / `MatchStartPage` / `LeagueSquadPage` / `MatchHistory` / `CampaignGridPage`），严格隔离 `InMatch`、各类弹窗与黑屏/过渡帧；`ocr_matrix --release` 实测 90 行 `fulltime_user_1` 在 Small 上由 143.0–158.9ms 降至 1.44–2.65ms（90/90 行复用，100% 文本零漂移）。
