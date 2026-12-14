@@ -11,7 +11,7 @@ from time import sleep
 from urllib.parse import quote, urlsplit
 
 
-VERSION = re.compile(r"2\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.[0-9]+|-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?")
+VERSION = re.compile(r"[23]\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.[0-9]+|-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?")
 MISSING = re.compile(r"\((?:(?:HTTP )?404|NoSuchKey|NotFound)\)")
 READBACK_DELAYS = (0, 1, 2, 4, 8)
 POINTER_ALREADY_CURRENT = object()
@@ -62,8 +62,8 @@ ARCHIVE_NOTES = "notes.md"
 
 def release_identity(env):
     tag = env["GITHUB_REF_NAME"]
-    if not tag.startswith("v2."):
-        raise ValueError("Expected a v2.* tag")
+    if not (tag.startswith("v2.") or tag.startswith("v3.")):
+        raise ValueError("Expected a v2.* or v3.* tag")
     version_key(tag[1:])
     commit = env["GITHUB_SHA"]
     if not re.fullmatch(r"[0-9a-f]{40}", commit):

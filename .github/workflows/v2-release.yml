@@ -2,7 +2,7 @@ name: v2 Build & Release
 
 on:
   push:
-    tags: ['v2.*']
+    tags: ['v2.*', 'v3.*']
 
 concurrency:
   group: v2-release-publish
@@ -14,7 +14,7 @@ permissions:
 jobs:
   build:
     # Never replace the original byte snapshot when re-running an existing run.
-    if: startsWith(github.ref, 'refs/tags/v2.') && github.run_attempt == '1'
+    if: (startsWith(github.ref, 'refs/tags/v2.') || startsWith(github.ref, 'refs/tags/v3.')) && github.run_attempt == '1'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -24,8 +24,8 @@ jobs:
       - name: Verify release tag format
         shell: pwsh
         run: |
-          if ($env:GITHUB_REF_NAME -cnotmatch '^v2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.[0-9]+|-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
-            throw 'Expected a valid v2 release tag'
+          if ($env:GITHUB_REF_NAME -cnotmatch '^v[23]\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.[0-9]+|-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
+            throw 'Expected a valid v2/v3 release tag'
           }
 
       - name: Setup Node
@@ -128,7 +128,7 @@ jobs:
         shell: pwsh
         run: |
           $tag = $env:GITHUB_REF_NAME
-          if ($tag -like 'v2.*') {
+          if ($tag -like 'v2.*' -or $tag -like 'v3.*') {
             $appVer = $tag.TrimStart('v')
             $env:EFOOTBALL_APP_VERSION = $appVer
             if ($env:GITHUB_ENV) {
@@ -172,7 +172,7 @@ jobs:
       - name: Build delta patch from previous v2 release
         id: delta
         timeout-minutes: 5
-        if: startsWith(github.ref, 'refs/tags/v2.')
+        if: startsWith(github.ref, 'refs/tags/v2.') || startsWith(github.ref, 'refs/tags/v3.')
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -274,7 +274,7 @@ jobs:
     # On retry github.run_id stays the same. A missing archive must fail
     # at download, never triggering a new build here.
     if: >-
-      ${{ always() && !cancelled() && startsWith(github.ref, 'refs/tags/v2.')
+      ${{ always() && !cancelled() && (startsWith(github.ref, 'refs/tags/v2.') || startsWith(github.ref, 'refs/tags/v3.'))
           && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     runs-on: ubuntu-latest
     permissions:

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from publish_v2_release import Publisher, is_preview, previous_release_tag, seal_archive, verify_archive, version_key
+from publish_v2_release import Publisher, is_preview, previous_release_tag, release_identity, seal_archive, verify_archive, version_key
 
 
 class ReleaseTests(unittest.TestCase):
@@ -305,6 +305,20 @@ class ArchiveTests(unittest.TestCase):
             p.run()
             self.assertEqual(writes, ["v2/latest.json", "v2/latest-pre.json"])
             self.assertEqual(public_reads, ["v2/latest.json", "v2/latest.json", "v2/latest-pre.json"])
+
+    def test_v3_release_identity_and_previous_tag(self):
+        identity = release_identity({
+            "GITHUB_REF_NAME": "v3.0.3",
+            "GITHUB_SHA": "a" * 40,
+            "GITHUB_REPOSITORY": "idhuanxiang/efootball-bot",
+        })
+        self.assertEqual(identity["tag"], "v3.0.3")
+        self.assertGreater(version_key("3.0.3"), version_key("2.8.1"))
+        prev = previous_release_tag(
+            "3.0.3",
+            [{"tagName": "v2.8.1", "isDraft": False, "isPrerelease": False}],
+        )
+        self.assertEqual(prev, "v2.8.1")
 
 
 if __name__ == "__main__":
