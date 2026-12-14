@@ -6,6 +6,10 @@
 > 本仓库自 v1.0.0 起独立维护，仅面向 Steam 国际服。v9.4.7 及更早的历史条目属于原始项目
 > （原作者 Dabao#1392，原始仓库 https://github.com/abababaaaa/efootball-bot），不在本仓库重复记录。
 
+## v2.8.3
+
+- 修复旧版手柄代理 DLL 一键升级失败（`不属于当前代理且已有备份`）的问题：早于 `.eb-installed` 收据机制投放的旧版自家代理 DLL（含 PE 头及 `xinput_proxy.ini` + `EfootballBot_Pad_v1` 双重标记）现可安全原地升级并保留原始 `.bak` 备份，同时保持对第三方未知 DLL 的严格保护；同步支持 `proxy_remove` 识别撤回旧版自家代理。
+
 ## v2.8.2
 
 - 自动更新器跨大版本识别修复（R6）：`published_v2_version` 放开同时识别 `2.x` 与 `3.x` 正式版及预发布版本（如 `2.8.1`、`3.0.0`、`3.0.6-beta.1`），保持 R2 清单与 GitHub 回退校验、SHA-256 完整性检查与降级拦截不变。

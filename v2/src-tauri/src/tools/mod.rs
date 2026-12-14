@@ -734,6 +734,20 @@ fn is_own_proxy_dll(path: &Path) -> bool {
     bytes_contain_proxy_marker(&bytes)
 }
 
+#[cfg(any(test, target_os = "windows"))]
+fn bytes_contain_ascii_or_utf16(bytes: &[u8], marker: &str) -> bool {
+    if bytes
+        .windows(marker.len())
+        .any(|w| w == marker.as_bytes())
+    {
+        return true;
+    }
+    let marker_utf16: Vec<u8> = marker.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    bytes
+        .windows(marker_utf16.len())
+        .any(|w| w == marker_utf16.as_slice())
+}
+
 /// 内容里是否含自家代理标记：ASCII 与 UTF-16LE 两种形式都认
 ///（C 侧写的是宽字符串，DLL 里通常只有 UTF-16 形式；只搜 ASCII 会把自家
 /// 代理误判成游戏原版，导致二次投放时把代理备份成 .bak——
@@ -741,17 +755,24 @@ fn is_own_proxy_dll(path: &Path) -> bool {
 /// 纯函数，可单测（`PROXY_INI` 只在 Windows 下定义，这里用同值字面量）。
 #[cfg(any(test, target_os = "windows"))]
 fn bytes_contain_proxy_marker(bytes: &[u8]) -> bool {
-    const MARKER: &str = "xinput_proxy.ini"; // 与 PROXY_INI 同值
-    if bytes
-        .windows(MARKER.len())
-        .any(|w| w == MARKER.as_bytes())
-    {
-        return true;
+    bytes_contain_ascii_or_utf16(bytes, "xinput_proxy.ini")
+}
+
+/// 识别早于 `.eb-installed` 收据机制投放的旧版自家代理 DLL（含 PE 头及
+/// `xinput_proxy.ini` + `EfootballBot_Pad_v1` 双重标记），以便安全原地升级而不误覆盖 `.bak`。
+#[cfg(any(test, target_os = "windows"))]
+fn is_legacy_own_proxy_dll(path: &Path) -> bool {
+    if !proxy_regular_file(path).unwrap_or(false) {
+        return false;
     }
-    let marker_utf16: Vec<u8> = MARKER.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    bytes
-        .windows(marker_utf16.len())
-        .any(|w| w == marker_utf16.as_slice())
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    !bytes.is_empty()
+        && bytes.len() <= 2 * 1024 * 1024
+        && bytes.starts_with(b"MZ")
+        && bytes_contain_ascii_or_utf16(&bytes, "xinput_proxy.ini")
+        && bytes_contain_ascii_or_utf16(&bytes, "EfootballBot_Pad_v1")
 }
 
 #[cfg(any(test, target_os = "windows"))]
@@ -2416,7 +2437,9 @@ dir = dir.display()
                 fs::copy(&src, &staged).map_err(|e| format!("暂存 {name} 失败：{e}"))?;
                 let digest = sha256_file(&src)?;
                 verify_sha256(&staged, &digest, name)?;
-                if proxy_regular_file(&dst)? && !proxy_owned(&dst, &receipt, Some(&src))? {
+                let owned_or_legacy =
+                    proxy_owned(&dst, &receipt, Some(&src))? || is_legacy_own_proxy_dll(&dst);
+                if proxy_regular_file(&dst)? && !owned_or_legacy {
                     if proxy_regular_file(&bak)? {
                         return Err(format!("{name} 不属于当前代理且已有备份；未覆盖，请检查游戏目录"));
                     }
@@ -2534,7 +2557,7 @@ pub fn proxy_remove(host: State<'_, BotHost>, app: AppHandle) -> Result<OkMessag
                 let bak = bin.join(format!("{name}.bak"));
                 let receipt = bin.join(format!("{name}.eb-installed"));
                 let source = proxy_source(name, Some(&app));
-                if !proxy_owned(&dst, &receipt, source.as_deref())? {
+                if !proxy_owned(&dst, &receipt, source.as_deref())? && !is_legacy_own_proxy_dll(&dst) {
                     if proxy_regular_file(&dst)? {
                         retained.push(name);
                     }
@@ -3482,6 +3505,33 @@ mod tests {
         // 4. 两份均与随包新版一致时不再提示。
         fs::copy(&src14, bin.join("xinput1_4.dll")).unwrap();
         assert_eq!(check_proxy_outdated(&bin, Some(&src13), Some(&src14)), (false, None));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn is_legacy_own_proxy_dll_requires_pe_and_both_markers() {
+        let dir = std::env::temp_dir().join(format!("eb-proxy-legacy-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let ascii = dir.join("ascii.dll");
+        fs::write(&ascii, b"MZ\0xinput_proxy.ini\0Local\\EfootballBot_Pad_v1\0").unwrap();
+        assert!(is_legacy_own_proxy_dll(&ascii));
+
+        let mut utf16 = b"MZ\0".to_vec();
+        utf16.extend("xinput_proxy.ini".encode_utf16().flat_map(u16::to_le_bytes));
+        utf16.extend("EfootballBot_Pad_v1".encode_utf16().flat_map(u16::to_le_bytes));
+        let utf16_path = dir.join("utf16.dll");
+        fs::write(&utf16_path, utf16).unwrap();
+        assert!(is_legacy_own_proxy_dll(&utf16_path));
+
+        let third_party = dir.join("third_party.dll");
+        fs::write(&third_party, b"MZ\0xinput_proxy.ini\0unrelated").unwrap();
+        assert!(!is_legacy_own_proxy_dll(&third_party));
+
+        let non_pe = dir.join("non_pe.dll");
+        fs::write(&non_pe, b"ELF\0xinput_proxy.ini\0EfootballBot_Pad_v1").unwrap();
+        assert!(!is_legacy_own_proxy_dll(&non_pe));
 
         fs::remove_dir_all(dir).unwrap();
     }
