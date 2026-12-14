@@ -47,10 +47,10 @@ use crate::{BotAction, Observation};
 /// （C# `MatchBrain.Types.ConfirmEscapeStreak`，正常奖励弹窗链 9+ 页远到不了该值）。
 pub const CONFIRM_ESCAPE_STREAK: u32 = 30;
 
-/// 多按钮取消类弹窗每轮的等待时长（未稳定弹窗 650ms 快速复核，不盲按）。
-pub const MULTI_BUTTON_WAIT_MS: u64 = 650;
-/// Ordinary, verified confirm buttons keep a fixed post-action dwell (900ms).
-pub(crate) const ORDINARY_CONFIRM_WAIT_MS: u64 = 900;
+/// 多按钮取消类弹窗每轮的等待时长（未稳定弹窗 500ms 快速复核，不盲按）。
+pub const MULTI_BUTTON_WAIT_MS: u64 = 500;
+/// Ordinary, verified confirm buttons keep a fixed post-action dwell (700ms).
+pub(crate) const ORDINARY_CONFIRM_WAIT_MS: u64 = 700;
 pub(crate) const ORDINARY_CONFIRM_RETRY_WAIT_MS: u64 = 5000;
 
 /// Short observation wait for a known dialog whose target is not yet verified.
@@ -110,9 +110,11 @@ const CANCEL_WORDS: &[&str] = &[
     "取消", "返回", "关闭", "稍后", "否", "离开", "退出", "cancel", "back", "close", "no",
 ];
 
-/// 按钮候选纵向带：按钮在屏幕中部偏下（底栏 B/A 提示在 y>0.92，排除掉）。
+/// 按钮候选纵向带：按钮在屏幕中部偏下（底栏 B/A 提示在 y>0.92，排除掉；
+/// 窗口模式下「活动奖励 / 收件箱」等底部居中 OK/确定 按钮中心可达 y≈0.93，仅居中确认放宽至 0.96）。
 const MIN_BUTTON_Y: f32 = 0.30;
 const MAX_BUTTON_Y: f32 = 0.92;
+const CENTERED_CONFIRM_MAX_BUTTON_Y: f32 = 0.96;
 /// 按钮候选横向带：按钮居中，左右边缘的「奖励/条件」面板词不算。
 const MIN_BUTTON_X: f32 = 0.10;
 const MAX_BUTTON_X: f32 = 0.90;
@@ -285,7 +287,7 @@ impl PopupBrain {
         let merged = obs.merged_words();
         for w in obs.words.iter().chain(merged.iter()) {
             let (cx, cy) = center(w);
-            if !(MIN_BUTTON_Y..=MAX_BUTTON_Y).contains(&cy) {
+            if cy < MIN_BUTTON_Y || cy > CENTERED_CONFIRM_MAX_BUTTON_Y {
                 continue;
             }
             if !(MIN_BUTTON_X..=MAX_BUTTON_X).contains(&cx) {
@@ -303,6 +305,10 @@ impl PopupBrain {
                 || (c == "重试" && find_title_word(obs).is_some() && in_dialog_band(w));
             let is_cancel = CANCEL_WORDS.contains(&c.as_str());
             if !is_confirm && !is_cancel {
+                continue;
+            }
+            let allow_centered_bottom = is_confirm && (0.30..=0.70).contains(&cx);
+            if cy > MAX_BUTTON_Y && !allow_centered_bottom {
                 continue;
             }
             let hit = PopupButton {
@@ -1316,5 +1322,35 @@ mod tests {
         both_obs.probes.dialog_panel_on_black = true;
         let both_buttons = PopupBrain::find_buttons(&both_obs);
         assert_eq!(both_buttons.len(), 2);
+    }
+
+    #[test]
+    fn windowed_centered_ok_button_at_y_093_is_recognized_immediately() {
+        let mk = |text: &str, cx: f32, cy: f32| crate::Word {
+            text: text.to_string(),
+            x: cx - 0.04,
+            y: cy - 0.02,
+            w: 0.08,
+            h: 0.035,
+            score: 0.95,
+        };
+        let obs = Observation {
+            words: vec![
+                mk("活动奖励", 0.50, 0.27),
+                mk("奖励已发送至收件箱。", 0.50, 0.36),
+                mk("OK", 0.50, 0.93),
+                mk("返回", 0.12, 0.94),
+            ],
+            ..Default::default()
+        };
+        let buttons = PopupBrain::find_buttons(&obs);
+        assert_eq!(buttons.len(), 1);
+        assert_eq!(buttons[0].label, "ok");
+        assert!(buttons[0].is_confirm);
+        let mut brain = PopupBrain::new();
+        assert_eq!(
+            brain.decide(&obs),
+            BotAction::Confirm.with_wait(ORDINARY_CONFIRM_WAIT_MS)
+        );
     }
 }

@@ -6,6 +6,11 @@
 > 本仓库自 v1.0.0 起独立维护，仅面向 Steam 国际服。v9.4.7 及更早的历史条目属于原始项目
 > （原作者 Dabao#1392，原始仓库 https://github.com/abababaaaa/efootball-bot），不在本仓库重复记录。
 
+## v3.0.1
+
+- 修复窗口模式下底部居中 `OK` / `确定` 弹窗按钮被 `MAX_BUTTON_Y = 0.92` 裁掉导致识别慢或漏判的问题：带标题栏窗口下「活动奖励 / 奖励已发送至收件箱」的居中 `OK` 按钮中心落在 `y ≈ 0.93`，现放宽居中（`x ∈ [0.30, 0.70]`）确认按钮纵带上限至 `0.96`（角落 `返回/确认` 底栏提示仍按 `0.92` 严格排除）。
+- 进一步优化弹窗响应节奏：`ORDINARY_CONFIRM_WAIT_MS` 调至 `700ms`、`MULTI_BUTTON_WAIT_MS` 调至 `500ms`（不降低焦点核验门槛，卡住退避仍为 `5000ms`），并用仓库真实弹窗样本集（`myleague_gp_reward_popup`、`popup_inbox_ok_1109`、`inbox_popup`、`login_bonus_popup`、`keymatch_ok_focused`）回归验证通过。
+
 ## v3.0.0
 
 - 可替换感知与决策接口（`v2-bot::pipeline`）：新增 `PerceptionBackend`（含 `StaticPerceptionBackend` 离线回放后端）与 `DecisionPolicy`（含 `EngineDecisionPolicy` 包装现有 `BotEngine` 与 `MODULES` 场景注册表），在不破坏 2.x 场景与配置的前提下支持感知/决策策略替换。

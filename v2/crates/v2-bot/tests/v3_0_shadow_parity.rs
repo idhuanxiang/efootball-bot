@@ -122,3 +122,45 @@ fn v3_0_myleague_trajectory_zero_input_shadow_parity() {
     assert_eq!(report.action_divergences, 0, "{:?}", report.first_divergence);
     assert_eq!(report.stop_divergences, 0, "{:?}", report.first_divergence);
 }
+
+#[test]
+fn v3_0_1_real_popup_samples_confirm_fast() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let models = repo.join("src/EfootballBot/models");
+    let testdata = repo.join("tests/EfootballBot.Tests/TestData");
+    let mut vision = Vision::from_models_dir(&models, Ep::Cpu, VisionOptions::default())
+        .expect("load CPU vision");
+
+    let samples = [
+        "myleague_gp_reward_popup.png",
+        "weekly/popup_inbox_ok_1109.png",
+        "intlboot/inbox_popup.png",
+        "intlboot/login_bonus_popup.png",
+        "keymatch_ok_focused.png",
+    ];
+
+    for name in samples {
+        let (bgra, w, h) = load_image_bgra(&testdata.join(name)).expect("load popup sample");
+        let frame = v2_vision::Frame {
+            bgra,
+            w,
+            h,
+            stride: w * 4,
+            dbg: String::new(),
+        };
+        let mut engine = my_league_engine();
+        let obs = engine.observe(&frame, &mut vision).expect("observe popup sample");
+        let buttons = v2_bot::popup_brain::PopupBrain::find_buttons_with_frame(&obs, &frame);
+        assert!(
+            buttons.iter().any(|b| b.is_confirm),
+            "{name} should detect a confirm button, got buttons={buttons:?}, words={:?}",
+            obs.words
+        );
+        let mut popup = v2_bot::popup_brain::PopupBrain::new();
+        let action = popup.decide(&obs);
+        assert!(
+            action.is_confirm() && action.wait_ms() <= 700,
+            "{name} should confirm fast (<=700ms), got {action:?}, buttons={buttons:?}"
+        );
+    }
+}
