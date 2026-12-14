@@ -6,6 +6,15 @@
 > 本仓库自 v1.0.0 起独立维护，仅面向 Steam 国际服。v9.4.7 及更早的历史条目属于原始项目
 > （原作者 Dabao#1392，原始仓库 https://github.com/abababaaaa/efootball-bot），不在本仓库重复记录。
 
+## v3.0.2
+
+- 赛前一次定位与菜单切换提速（不放宽任何安全核验门槛）：
+  - 我的联赛比赛页（`my_league`）：`HUB_SCROLL_SETTLE_MS` 由 `1200ms` 降至 `450ms`（与 `FocusReview` 提前放行窗口衔接），兜底右移扫描等待由 `1800ms` 降至 `HUB_SCAN_SETTLE_MS = 750ms`，匹配后确认进入等待由 `2800ms` 降至 `HUB_CONFIRM_SETTLE_MS = 1500ms`。
+  - AI 天梯比赛页（`ai_ladder`）：`HUB_CONFIRM_SETTLE_MS` 由 `2800ms` 降至 `1500ms`。
+  - 通用页面切换（`match_brain`）：`LeaguePage` 确认进入等待由 `2500ms` 降至 `1500ms`，`FullTime` 正常确认等待由 `2000ms` 降至 `1200ms`（保留 `PAGE_CAPTURE_SETTLE = 1s` 防旧帧核验）。
+  - 周活动弹窗核验（`weekly`）：同步放宽居中确认按钮叠加态纵带至 `0.96`，首轮确认沉降由 `1300ms` 降至 `700ms`。
+- YOLO 训练/基准弹窗样本实测回归（`v3_0_2_yolo_popup_samples_confirm_fast`）：覆盖 `1282x759`、`1280x720` 与 `640x362` 真实弹窗样本，全部稳定识别 `OK` / `继续` 按钮并以 `700ms` 快确认通过。
+
 ## v3.0.1
 
 - 修复窗口模式下底部居中 `OK` / `确定` 弹窗按钮被 `MAX_BUTTON_Y = 0.92` 裁掉导致识别慢或漏判的问题：带标题栏窗口下「活动奖励 / 奖励已发送至收件箱」的居中 `OK` 按钮中心落在 `y ≈ 0.93`，现放宽居中（`x ∈ [0.30, 0.70]`）确认按钮纵带上限至 `0.96`（角落 `返回/确认` 底栏提示仍按 `0.92` 严格排除）。

@@ -1177,7 +1177,7 @@ impl WeeklyScenario {
                 | MenuScreen::InMatch | MenuScreen::FullTime);
         let still_overlay = obs.probes.unlabelled_popup_button || obs.probes.dialog_panel_on_black
             || obs.popup_buttons.iter().any(|b| b.is_confirm
-                && (0.32..=0.68).contains(&b.center_x) && (0.32..=0.80).contains(&b.center_y));
+                && (0.32..=0.68).contains(&b.center_x) && (0.32..=0.96).contains(&b.center_y));
         consistent_change || (main_page && (!still_overlay || is_event_difficulty_confirm_popup(obs)))
     }
 
@@ -1199,7 +1199,7 @@ impl WeeklyScenario {
             return Some(BotAction::Nothing);
         }
         let wait = BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
-        let settle = if matches!(previous.stage, PopupRetryStage::AfterMove { .. }) { 250 } else { 1300 };
+        let settle = if matches!(previous.stage, PopupRetryStage::AfterMove { .. }) { 250 } else { 700 };
         if !fresh || age < Duration::from_millis(settle) || !previous.id.is_known()
             || previous.title.is_none() || previous.title != Self::popup_title_fingerprint(obs)
             || previous.id != WeeklyPopupId::classify(wk, obs)

@@ -985,7 +985,7 @@ impl MatchBrain {
             PageKind::LeaguePage => self.decide_league_page(obs, &text, streak),
             PageKind::LeagueSquadPage => BotAction::Back.with_wait(2500),
             PageKind::FullTime => {
-                BotAction::Confirm.with_wait(if streak >= STUCK_STREAK { 5000 } else { 2000 })
+                BotAction::Confirm.with_wait(if streak >= STUCK_STREAK { 5000 } else { 1200 })
             }
             PageKind::KeyMatchDialog => unreachable!("handled before generic decisions"),
             PageKind::MatchStartPage => {
@@ -1249,10 +1249,10 @@ impl MatchBrain {
         )
         .is_some()
         {
-            return BotAction::Confirm.with_wait(2500);
+            return BotAction::Confirm.with_wait(1500);
         }
         if find_bottom_push_word(obs, 0.80).is_some() {
-            return BotAction::Confirm.with_wait(2500);
+            return BotAction::Confirm.with_wait(1500);
         }
         if streak >= STUCK_STREAK {
             BotAction::Back.with_wait(3000)

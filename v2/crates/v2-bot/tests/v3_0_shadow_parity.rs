@@ -164,3 +164,61 @@ fn v3_0_1_real_popup_samples_confirm_fast() {
         );
     }
 }
+
+#[test]
+fn v3_0_2_yolo_popup_samples_confirm_fast() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let models = repo.join("src/EfootballBot/models");
+    let mut vision = Vision::from_models_dir(&models, Ep::Cpu, VisionOptions::default())
+        .expect("load CPU vision");
+
+    let tracked_samples = [
+        "training/dataset/images/val/s20261127_HasConfirm_213103_689_HasConfirm_1282x759.jpg",
+        "training/dataset/images/train/popup_inbox_popup.png",
+        "training/dataset/images/train/popup_login_bonus_popup.png",
+    ];
+    let optional_samples = [
+        "training/benchmark/images/batch-20261214-bench__005759188586400_27184_000000000000007d.png",
+        "training/benchmark/images/batch-20261214-bench__005807648065500_27184_0000000000000081.png",
+        "training/benchmark/images/batch-20261214-bench__005716376416500_27184_000000000000006a.png",
+        "training/benchmark/images/batch-20261214-bench__005718490031900_27184_000000000000006b.png",
+    ];
+
+    let mut samples: Vec<(&str, bool)> = tracked_samples.into_iter().map(|p| (p, true)).collect();
+    samples.extend(optional_samples.into_iter().map(|p| (p, false)));
+
+    for (rel, required) in samples {
+        let path = repo.join(rel);
+        if !path.exists() {
+            assert!(!required, "required tracked YOLO popup sample missing: {}", path.display());
+            println!("skipping optional untracked sample: {rel}");
+            continue;
+        }
+        let (bgra, w, h) = load_image_bgra(&path).expect("load YOLO popup sample");
+        let frame = v2_vision::Frame {
+            bgra,
+            w,
+            h,
+            stride: w * 4,
+            dbg: String::new(),
+        };
+        let mut engine = my_league_engine();
+        let obs = engine.observe(&frame, &mut vision).expect("observe YOLO popup sample");
+        let page = v2_bot::match_brain::MatchBrain::new().classify(&obs);
+        let buttons = v2_bot::popup_brain::PopupBrain::find_buttons_with_frame(&obs, &frame);
+        let mut popup = v2_bot::popup_brain::PopupBrain::new();
+        let action = popup.decide(&obs);
+        println!(
+            "YOLO popup sample {rel}: {w}x{h} page={page:?} buttons={buttons:?} action={action:?}"
+        );
+        assert!(
+            buttons.iter().any(|b| b.is_confirm),
+            "{rel} should detect a confirm button, got buttons={buttons:?}, words={:?}",
+            obs.words
+        );
+        assert!(
+            action.is_confirm() && action.wait_ms() <= 700,
+            "{rel} should confirm fast (<=700ms), got {action:?}, page={page:?}, buttons={buttons:?}"
+        );
+    }
+}

@@ -669,7 +669,9 @@ pub const MAX_SKIP_RETRIES_PER_RUN: i32 = 30;
 pub const MAX_HUB_SCAN_STEPS: i32 = 6;
 const MAX_HUB_FOCUS_WAITS: u32 = 3;
 const MAX_HUB_SCROLL_MOVES: u32 = 8;
-const HUB_SCROLL_SETTLE_MS: u64 = 1200;
+const HUB_SCROLL_SETTLE_MS: u64 = 450;
+const HUB_SCAN_SETTLE_MS: u64 = 750;
+const HUB_CONFIRM_SETTLE_MS: u64 = 1500;
 
 /// 连续进错卡上限（C# `HubWrongEntryLimit = 6`）。
 pub const HUB_WRONG_ENTRY_LIMIT: i32 = 6;
@@ -1487,7 +1489,7 @@ impl MyLeagueScenario {
         if self.hub_force_right {
             self.hub_force_right = false;
             self.hub_scan_moves = self.hub_scan_moves.max(1) + 1;
-            return Some(BotAction::DpadRight.with_wait(1800));
+            return Some(BotAction::DpadRight.with_wait(HUB_SCAN_SETTLE_MS));
         }
         if self.hub_wrong_entries >= HUB_WRONG_ENTRY_LIMIT {
             self.hub_wrong_entries = 0;
@@ -1506,7 +1508,7 @@ impl MyLeagueScenario {
             self.entry_verify_rounds = 0;
             self.entry_loading_rounds = 0;
             self.entry_dialog_advances = 0;
-            return Some(BotAction::Confirm.with_wait(2800));
+            return Some(BotAction::Confirm.with_wait(HUB_CONFIRM_SETTLE_MS));
         }
         if self.hub_scroll_moves < MAX_HUB_SCROLL_MOVES {
             if let Some(plan) = plan.filter(|p| p.delta != 0 && (self.hub_scan_moves == 0 || (p.target_visible && p.delta < 0))) {
@@ -1526,7 +1528,7 @@ impl MyLeagueScenario {
             }
             self.hub_scan_moves += 1;
             self.hub_focus_waits = 0;
-            self.seq.push(BotAction::DpadRight.with_wait(1800));
+            self.seq.push(BotAction::DpadRight.with_wait(HUB_SCAN_SETTLE_MS));
             return self.seq.next();
         }
         self.reset_hub_navigation();
@@ -2413,7 +2415,7 @@ mod weekly_residual_tests {
         assert_eq!(s.handle_match_hub(&neighbor), Some(BotAction::DpadRight.with_wait(super::HUB_SCROLL_SETTLE_MS)));
         assert!(!s.entered_from_hub);
 
-        assert_eq!(s.handle_match_hub(&hub(Some(2))), Some(BotAction::Confirm.with_wait(2800)));
+        assert_eq!(s.handle_match_hub(&hub(Some(2))), Some(BotAction::Confirm.with_wait(super::HUB_CONFIRM_SETTLE_MS)));
         assert!(s.entered_from_hub);
         assert_eq!(s.hub_scroll_moves, 0);
     }
@@ -2434,9 +2436,9 @@ mod weekly_residual_tests {
         for _ in 0..5 {
             assert_eq!(s.seq.next(), Some(BotAction::DpadLeft));
         }
-        assert_eq!(s.seq.next(), Some(BotAction::DpadRight.with_wait(1800)));
+        assert_eq!(s.seq.next(), Some(BotAction::DpadRight.with_wait(super::HUB_SCAN_SETTLE_MS)));
         for _ in 1..super::MAX_HUB_SCAN_STEPS {
-            assert_eq!(s.handle_match_hub(&hub(Some(0))), Some(BotAction::DpadRight.with_wait(1800)));
+            assert_eq!(s.handle_match_hub(&hub(Some(0))), Some(BotAction::DpadRight.with_wait(super::HUB_SCAN_SETTLE_MS)));
         }
         assert_eq!(s.handle_match_hub(&hub(Some(0))), Some(BotAction::Back.with_wait(2600)));
     }

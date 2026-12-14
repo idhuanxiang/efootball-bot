@@ -193,7 +193,7 @@ pub const HUB_START_SLOT: i32 = 2;
 const HUB_TARGET: &str = "eFootball联赛";
 const HUB_RELOCATE_LIMIT: i32 = 4;
 const HUB_MOVE_SETTLE_MS: u64 = 350;
-const HUB_CONFIRM_SETTLE_MS: u64 = 2800;
+const HUB_CONFIRM_SETTLE_MS: u64 = 1500;
 
 /// AI 天梯联赛场景。
 pub struct AiLadderScenario {
