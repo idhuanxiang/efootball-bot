@@ -480,6 +480,7 @@ struct ItemAim {
     last_moved_from: Option<i32>,
     polls: u8,
     overshoot_corrections: u8,
+    stationary_retry_used: bool,
     skip_reason: Option<ItemSkipReason>,
 }
 
@@ -541,6 +542,15 @@ impl ItemAim {
                     && self
                         .last_moved_from
                         .is_some_and(|from| (from < want && row > want) || (from > want && row < want));
+                // Do not give up on the target because one navigation tap
+                // made no progress. Retry only after the normal fresh-frame
+                // wait budget proves that the same non-target row still owns
+                // focus. No retry on a lost focus, overlay, or overshoot.
+                if !self.stationary_retry_used && self.polls >= 4 && self.last_moved_from == Some(row) {
+                    self.stationary_retry_used = true;
+                    self.polls = 0;
+                    return if row < want { ItemStep::Down } else { ItemStep::Up };
+                }
                 if closer || overshoot {
                     if overshoot && !closer {
                         self.overshoot_corrections += 1;
@@ -2749,6 +2759,31 @@ mod points_entry_tests {
     }
 
     #[test]
+    fn exchange_highlight_missing_title_still_commits_one_a_before_any_fallback() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let path = root.join("tests/EfootballBot.Tests/TestData/user_focus_points.png");
+        let (bgra, w, h) = v2_vision::load_image_bgra(&path).unwrap();
+        let image = v2_vision::Frame { bgra, w, h, stride: w * 4, dbg: String::new() };
+        let box_word = |text: &str, x, y| crate::Word {
+            text: text.into(), x, y, w: 0.04, h: 0.03, score: 0.9,
+        };
+        let words = vec![box_word("前往比赛",0.10,0.23), box_word("赛程表",0.08,0.36),
+            box_word("赛季纪录",0.40,0.555), box_word("比赛记录",0.49,0.195)];
+        let obs = Observation { probes: crate::probes::compute_screen_probes(&image, &words),
+            words, ..Default::default() };
+        let mut s = MyLeagueScenario::new();
+        s.phase = PurchasePhase::GoingPoints;
+        s.home_purchase_entry.seen = (1 << crate::probes::LeaguePurchaseFocus::Go as u8)
+            | (1 << crate::probes::LeaguePurchaseFocus::Record as u8);
+        s.home_purchase_entry.waits = 4;
+        let mut cfg = AppConfig::default();
+        cfg.my_league.buy_exp_boost = true;
+        assert_eq!(s.handle_purchase(MenuScreen::LeaguePage, &obs, &cfg), Some(BotAction::Confirm));
+        assert!(s.seq.is_empty());
+        assert_eq!(s.handle_purchase(MenuScreen::LeaguePage, &obs, &cfg), Some(BotAction::Wait(250)));
+    }
+
+    #[test]
     fn home_purchase_help_text_is_not_a_use_item_dialog() {
         let home = |extra: &str| {
             let mut obs = Observation::default();
@@ -2842,6 +2877,10 @@ mod points_entry_tests {
         let mut stalled = MyLeagueScenario::new();
         stalled.phase = PurchasePhase::GoingItems;
         frame.probes.league_item_focus = Some(LeagueItemFocus { row:4, in_use:false });
+        assert_eq!(stalled.step(&frame,&cfg), BotAction::DpadDown);
+        for ms in [80, 120, 160, 160] {
+            assert_eq!(stalled.step(&frame,&cfg), BotAction::Wait(ms));
+        }
         assert_eq!(stalled.step(&frame,&cfg), BotAction::DpadDown);
         for ms in [80, 120, 160, 160, 250] {
             assert_eq!(stalled.step(&frame,&cfg), BotAction::Wait(ms));
@@ -2948,6 +2987,42 @@ mod points_entry_tests {
         let mut uncertain=ItemAim::default();
         for _ in 0..4 { assert_eq!(uncertain.step(&Observation::default(),6),ItemStep::Wait); }
         assert_eq!(uncertain.step(&Observation::default(),6),ItemStep::Skip);
+    }
+
+    #[test]
+    fn item_aim_retries_a_still_visible_row_once_and_does_not_reconfirm_purchase() {
+        let row = |n| {
+            let mut o = Observation::default();
+            o.probes.has_pixels = true;
+            o.probes.league_item_directional_row = Some(n);
+            o
+        };
+        let mut s = MyLeagueScenario::new();
+        s.phase = PurchasePhase::Buying;
+        let mut cfg = AppConfig::default();
+        cfg.my_league.buy_exp_boost = true;
+        cfg.my_league.exp_boost_level = "4x".into();
+        let mut tap = |o: &Observation| s.handle_purchase(MenuScreen::ItemList, o, &cfg);
+        assert_eq!(tap(&row(1)), Some(BotAction::DpadDown));
+        for _ in 0..4 {
+            assert!(matches!(tap(&row(1)), Some(BotAction::Wait(_))));
+        }
+        assert_eq!(tap(&row(1)), Some(BotAction::DpadDown));
+        for n in 2..=5 {
+            assert_eq!(tap(&row(n)), Some(BotAction::DpadDown));
+        }
+        let mut target = row(6);
+        target.probes.league_item_focus = Some(crate::probes::LeagueItemFocus { row: 6, in_use: false });
+        assert_eq!(tap(&target), Some(BotAction::Confirm));
+        assert!(matches!(tap(&target), Some(BotAction::Wait(_))));
+        assert!(matches!(tap(&target), Some(BotAction::Wait(_))));
+
+        let mut held = ItemAim::default();
+        assert_eq!(held.step(&row(1), 6), ItemStep::Down);
+        for _ in 0..4 { assert_eq!(held.step(&row(1), 6), ItemStep::Wait); }
+        assert_eq!(held.step(&row(1), 6), ItemStep::Down);
+        for _ in 0..4 { assert_eq!(held.step(&row(1), 6), ItemStep::Wait); }
+        assert_eq!(held.step(&row(1), 6), ItemStep::Skip);
     }
 
     #[test]

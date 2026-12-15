@@ -902,12 +902,10 @@ fn league_purchase_focus(v: &BgraView<'_>, words: &[Word]) -> Option<LeaguePurch
                 && (w.y + w.h * 0.5 - center_y).abs() < 0.042
         }).is_some())
     };
-    if league_home_button(words, "前往比赛").is_none()
-        || !label(&["兑换积分"], 0.43, 0.385)
-        || !label(&["赛程表"], 0.10, 0.385)
-    {
-        return None;
-    }
+    let go = league_home_button(words, "前往比赛");
+    let schedule_label = label(&["赛程表"], 0.10, 0.385);
+    let points_label = label(&["兑换积分"], 0.43, 0.385);
+    let record_label = label(&["赛季纪录", "赛季记录"], 0.43, 0.57);
     let fill = |x: f64, y: f64| {
         let mut count = 0;
         for dx in [-0.009, 0.0, 0.009] {
@@ -919,6 +917,20 @@ fn league_purchase_focus(v: &BgraView<'_>, words: &[Word]) -> Option<LeaguePurch
         }
         count >= 8
     };
+    // Confirming the already-highlighted exchange card is independent of OCR
+    // reading its title: its wide white fill is well inside the card, while
+    // the neighbouring record card below is still dark. The two OCR anchors
+    // tie that geometry to this specific league layout. Keep the original
+    // directional decisions for every other focus.
+    if go.is_some() && schedule_label && (points_label || record_label)
+        && fill(0.61, 0.380) && fill(0.61, 0.442)
+        && !fill(0.61, 0.600)
+    {
+        return Some(Points);
+    }
+    if go.is_none() || !schedule_label || !points_label {
+        return None;
+    }
     // The schedule card keeps its artwork when selected. Match its two
     // upright outline edges, allowing a small horizontal viewport offset.
     let fw = v.w as f64;
@@ -942,7 +954,7 @@ fn league_purchase_focus(v: &BgraView<'_>, words: &[Word]) -> Option<LeaguePurch
         (InfoIcon, fill(0.321, 0.279)),
         (Schedule, schedule),
         (Points, fill(0.54, 0.421)),
-        (Record, label(&["赛季纪录", "赛季记录"], 0.43, 0.57) && fill(0.54, 0.621)),
+        (Record, record_label && fill(0.54, 0.621)),
         (Info, label(&["赛事信息"], 0.11, 0.755) && fill(0.18, 0.796)),
         (Advice, label(&["建议"], 0.41, 0.755) && fill(0.54, 0.796)),
     ];
@@ -2737,6 +2749,28 @@ mod tests {
                 frame.bgra[i + 1] = g;
                 frame.bgra[i + 2] = r;
             }
+        }
+    }
+
+    #[test]
+    fn only_the_white_exchange_card_is_selected_even_without_its_ocr_label() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let word = |text: &str, x, y| Word { text: text.into(), x, y, w: 0.04, h: 0.03, score: 0.9 };
+        let anchors = [word("前往比赛", 0.10, 0.23), word("赛程表", 0.08, 0.36),
+            word("赛季纪录", 0.40, 0.555)];
+        for (name, expected) in [
+            ("user_focus_points.png", Some(LeaguePurchaseFocus::Points)),
+            ("focus_state_4.png", Some(LeaguePurchaseFocus::Points)),
+            ("user_focus_season.png", None),
+            ("user_focus_schedule.png", None),
+            ("user_focus_go.png", None),
+        ] {
+            let path = root.join("tests/EfootballBot.Tests/TestData").join(name);
+            let (bgra, w, h) = v2_vision::load_image_bgra(&path).unwrap();
+            let frame = Frame { bgra, w, h, stride: w * 4, dbg: String::new() };
+            let view = BgraView::from_frame(&frame).unwrap();
+            assert_eq!(league_purchase_focus(&view, &anchors), expected, "{name}");
+            assert_eq!(league_purchase_focus(&view, &anchors[..2]), None, "{name} without anchors");
         }
     }
 
