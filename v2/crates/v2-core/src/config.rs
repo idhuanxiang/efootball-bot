@@ -250,6 +250,9 @@ pub struct TimingConfig {
     pub idle_tap_max_ms: i32,
     /// 拟人节奏：按键时长/间隔改用对数正态分布随机化，并按小概率插入「犹豫」停顿。
     pub human_pacing_enabled: bool,
+    /// 兼容模式：老电脑/集显/低帧率挂机时开启，页面转换核验等待更久。
+    /// 核验成功即提前退出，快机开不开都不影响速度，默认关。
+    pub compat_mode: bool,
     /// 未知字段，往返保留。
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -267,12 +270,24 @@ impl Default for TimingConfig {
             idle_tap_min_ms: 1000,
             idle_tap_max_ms: 4000,
             human_pacing_enabled: true,
+            compat_mode: false,
             extra: Map::new(),
         }
     }
 }
 
 impl TimingConfig {
+    /// 难度确认后核验下一页的墙钟窗口。核验成功即提前退出，
+    /// 快机不受窗口长度影响；兼容模式给慢机更长的页面转换时间。
+    #[must_use]
+    pub fn verify_timeout(&self) -> Duration {
+        if self.compat_mode {
+            Duration::from_secs(25)
+        } else {
+            Duration::from_secs(12)
+        }
+    }
+
     /// 对应 `TimingConfig.TryParseSeconds`：解析秒数文本（支持小数）为毫秒并校验。
     /// 规则：0.2s ≤ min ≤ max ≤ 30s。先转毫秒整数再比较，规避二进制浮点边界误差；
     /// 舍入用 C# `Math.Round` 默认的 round-half-to-even（Rust `f64::round` 是

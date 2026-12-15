@@ -331,6 +331,7 @@ export interface TimingConfig {
   IdleTapMinMs?: number;
   IdleTapMaxMs?: number;
   HumanPacingEnabled?: boolean;
+  CompatMode?: boolean;
   [key: string]: unknown;
 }
 

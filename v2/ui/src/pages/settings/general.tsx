@@ -136,6 +136,25 @@ export const generalRows: RowDef[] = [
     ),
   },
   {
+    id: "compat-mode",
+    section: "重要设定",
+    title: "兼容模式",
+    desc: "老电脑、集显或低帧率（30 帧）挂机时开启：难度确认等页面转换核验等待更久，避免误判停机。核验成功即提前退出，快机开不开都不影响速度。",
+    keywords: "兼容 老电脑 集显 低帧率 30帧 省电 慢机 compat",
+    paths: ["Timing.CompatMode"],
+    render: (d, p) => (
+      <Toggle
+        label="兼容模式"
+        checked={d.Timing?.CompatMode ?? false}
+        onChange={(v) =>
+          p((c) => {
+            c.Timing = { ...(c.Timing ?? {}), CompatMode: v };
+          })
+        }
+      />
+    ),
+  },
+  {
     id: "human-pacing",
     section: "重要设定",
     title: "拟人节奏：按键时长/间隔对数正态随机化",

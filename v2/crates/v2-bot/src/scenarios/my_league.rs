@@ -613,7 +613,9 @@ pub struct MyLeagueScenario {
     home_label_misses: u8,
     difficulty_confirm_round: i32,
     difficulty_safe_attempts: u8,
-    difficulty_launch_waits: Option<u8>,
+    /// 难度确认后核验下一页的墙钟截止：快机核验成功即提前退出，
+    /// 慢机（30 帧老电脑）页面转换慢，给足等待而不是按次数判死。
+    difficulty_launch_deadline: Option<Instant>,
     difficulty_last_probe: Option<crate::probes::LeagueDifficultyProbe>,
     difficulty_same_reads: u8,
     swap_queued: bool,
@@ -713,7 +715,7 @@ impl MyLeagueScenario {
             home_label_misses: 0,
             difficulty_confirm_round: 0,
             difficulty_safe_attempts: 0,
-            difficulty_launch_waits: None,
+            difficulty_launch_deadline: None,
             difficulty_last_probe: None,
             difficulty_same_reads: 0,
             swap_queued: false,
@@ -1341,7 +1343,7 @@ impl MyLeagueScenario {
                 return match menu.focus {
                     Some(Confirm) if !repeated => {
                         self.logs.push(format!("[我的联赛] 已复核「{wanted}」已勾选且确认按钮高亮，开赛"));
-                        self.difficulty_launch_waits = Some(0);
+                        self.difficulty_launch_deadline = Some(Instant::now() + cfg.timing.verify_timeout());
                         BotAction::Confirm.with_wait(1200)
                     }
                     Some(Cancel) => BotAction::DpadRight.with_wait(350),
@@ -1747,7 +1749,7 @@ impl Scenario for MyLeagueScenario {
 
     fn prepare_hub_return(&mut self) -> bool {
         if self.phase != PurchasePhase::Idle || self.swap_active || self.pm.is_active()
-            || self.mode_id == "intlswaptest" || self.difficulty_launch_waits.is_some() {
+            || self.mode_id == "intlswaptest" || self.difficulty_launch_deadline.is_some() {
             return false;
         }
         self.entered_from_hub = false;
@@ -1888,7 +1890,7 @@ impl Scenario for MyLeagueScenario {
     // 确认一路静默按 A，本场景的启动引导（B 退回）就永远轮不到。
     fn wants_fresh_ocr(&self) -> bool {
         self.seq.wants_launch_ocr() || self.home_label_misses > 0
-            || self.seq.wants_main_menu_ocr() || self.difficulty_launch_waits.is_some()
+            || self.seq.wants_main_menu_ocr() || self.difficulty_launch_deadline.is_some()
             || (self.phase == PurchasePhase::GoingItems && self.points_entry.moved
                 && !self.points_entry.submitted && self.points_entry.polls == 0)
             || self.item_dialog_deadline.is_some()
@@ -1897,7 +1899,7 @@ impl Scenario for MyLeagueScenario {
     }
 
     fn suppress_popup_brain(&self, obs: &Observation) -> bool {
-        self.difficulty_launch_waits.is_some()
+        self.difficulty_launch_deadline.is_some()
             || self.item_dialog_deadline.is_some_and(|deadline| Instant::now() < deadline)
             || self.swap_active || is_weekly_residual(obs) || has_ai_ladder_evidence(obs)
             || (self.entered_from_hub && !crate::match_brain::has_ok_button(obs))
@@ -1935,7 +1937,7 @@ impl Scenario for MyLeagueScenario {
         let allow_page_refinement = self.mode_id == "intl"
             && self.phase == PurchasePhase::Idle
             && !self.swap_active && !self.swap_test_only && !self.pm.is_active()
-            && self.difficulty_launch_waits.is_none()
+            && self.difficulty_launch_deadline.is_none()
             && !self.entered_from_hub
             && (self.seq.wants_main_menu_ocr() || self.last_screen == MenuScreen::MainMenu
                 || self.last_screen == MenuScreen::MatchHub)
@@ -1949,7 +1951,7 @@ impl Scenario for MyLeagueScenario {
                 screen
             }
         };
-        let after_difficulty = self.difficulty_launch_waits.is_some();
+        let after_difficulty = self.difficulty_launch_deadline.is_some();
         let ordinary_navigation = self.mode_id == "intl"
             && self.phase == PurchasePhase::Idle
             && !self.swap_active && !self.swap_test_only && !self.pm.is_active()
@@ -2031,22 +2033,27 @@ impl Scenario for MyLeagueScenario {
                 words.join("|")
             ));
         }
-        if let Some(waits) = self.difficulty_launch_waits {
+        if let Some(deadline) = self.difficulty_launch_deadline {
             if obs.evidence_stale || obs.mostly_black {
                 return BotAction::Wait(300);
             }
+            // 难度面板确认后回到联赛主页（「前往比赛」在）也是正常落点：
+            // 慢机上帧帧都是干净主页，不认它就会把正常流程判死。
+            // 核验通过后落回正常导航，由主页逻辑按「前往比赛」。
+            let back_home = screen == MenuScreen::LeaguePage
+                && crate::probes::league_home_button(&obs.words, "前往比赛").is_some();
             if matches!(screen, MenuScreen::LeagueSquadPage | MenuScreen::MatchStartPage
                 | MenuScreen::InMatch | MenuScreen::KeyMatchDialog)
                 || (screen == MenuScreen::HasConfirm && crate::match_brain::has_ok_button(obs))
+                || back_home
             {
-                self.difficulty_launch_waits = None;
-            } else if waits >= 5 {
-                self.difficulty_launch_waits = None;
+                self.difficulty_launch_deadline = None;
+            } else if Instant::now() >= deadline {
+                self.difficulty_launch_deadline = None;
                 self.stop_requested = true;
                 self.stop_reason = Some("联赛难度确认后未核验到下一页，已停止，未重复按 A".into());
                 return BotAction::Nothing;
             } else {
-                self.difficulty_launch_waits = Some(waits + 1);
                 return BotAction::Wait(650);
             }
         }
@@ -2551,11 +2558,33 @@ mod league_difficulty_route_tests {
     #[test]
     fn difficulty_progress_accepts_the_next_screen_with_clipped_footer_ocr() {
         let mut s = MyLeagueScenario::new();
-        s.difficulty_launch_waits = Some(5);
+        s.difficulty_launch_deadline = Some(Instant::now());
         let obs = clipped_stadium_footer();
         assert_eq!(classify_menu(&obs), MenuScreen::Unknown);
         assert_eq!(s.step(&obs, &AppConfig::default()), BotAction::Confirm);
-        assert!(s.difficulty_launch_waits.is_none());
+        assert!(s.difficulty_launch_deadline.is_none());
+        assert!(!s.stop_requested);
+    }
+
+    #[test]
+    fn difficulty_progress_accepts_return_to_league_home() {
+        // 慢机实机：难度确认后面板关闭、回到联赛主页（前往比赛在），
+        // 即使墙钟窗口已过期也算核验通过，不停机。
+        let mut s = MyLeagueScenario::new();
+        s.difficulty_launch_deadline = Some(Instant::now());
+        let word = |text: &str, x: f32, y: f32| crate::Word {
+            text: text.into(), x, y, w: 0.08, h: 0.02, score: 0.9,
+        };
+        let mut home = Observation::default();
+        home.words = vec![
+            word("任务", 0.10, 0.10), word("排名", 0.20, 0.10),
+            word("比赛记录", 0.30, 0.10), word("最近5场比赛", 0.10, 0.30),
+            word("前往比赛", 0.10, 0.24), word("积分", 0.30, 0.30),
+            word("挑战", 0.50, 0.50),
+        ];
+        assert_eq!(classify_menu(&home), MenuScreen::LeaguePage);
+        let _ = s.step(&home, &AppConfig::default());
+        assert!(s.difficulty_launch_deadline.is_none());
         assert!(!s.stop_requested);
     }
 
@@ -2568,7 +2597,7 @@ mod league_difficulty_route_tests {
         assert!(!league_stadium_after_difficulty(&obs, MenuScreen::Unknown));
         obs.probes.pre_match_stadium_layout = true;
         let mut s = MyLeagueScenario::new();
-        s.difficulty_launch_waits = Some(5);
+        s.difficulty_launch_deadline = Some(Instant::now());
         assert_eq!(s.step(&obs, &AppConfig::default()), BotAction::Confirm);
         assert!(!s.stop_requested);
         obs.replace_words(Vec::new());

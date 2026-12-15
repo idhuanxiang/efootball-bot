@@ -726,8 +726,9 @@ pub struct WeeklyScenario {
     difficulty_active: bool,
     difficulty_attempts: u8,
     difficulty_modal_polls: u8,
+    difficulty_modal_deadline: Option<Instant>,
     difficulty_modal_submitted: bool,
-    difficulty_submit_polls: Option<u8>,
+    difficulty_submit_deadline: Option<Instant>,
     difficulty_moves: Seq,
     handoff_target: Option<String>,
     handoff_done: bool,
@@ -817,8 +818,9 @@ impl WeeklyScenario {
             difficulty_active: false,
             difficulty_attempts: 0,
             difficulty_modal_polls: 0,
+            difficulty_modal_deadline: None,
             difficulty_modal_submitted: false,
-            difficulty_submit_polls: None,
+            difficulty_submit_deadline: None,
             difficulty_moves: Seq::new(),
             handoff_target: None,
             handoff_done: false,
@@ -1769,7 +1771,7 @@ impl WeeklyScenario {
     }
 
     /// 单场周活动「选择赛事等级」整页导航，独立于活动设置下拉状态。
-    fn handle_event_difficulty(&mut self, obs: &Observation, wanted: &str) -> BotAction {
+    fn handle_event_difficulty(&mut self, obs: &Observation, wanted: &str, verify_timeout: Duration) -> BotAction {
         if obs.evidence_stale || obs.mostly_black {
             return BotAction::Wait(300);
         }
@@ -1778,6 +1780,7 @@ impl WeeklyScenario {
         }) {
             self.difficulty_moves.clear();
             self.difficulty_modal_polls = 0;
+            self.difficulty_modal_deadline = None;
             self.difficulty_modal_submitted = false;
             self.logs.push("[周活动] 选择赛事等级·说明弹窗 OK".to_string());
             return BotAction::Confirm.with_wait(2500);
@@ -1789,10 +1792,13 @@ impl WeeklyScenario {
             if action.is_confirm() && !self.difficulty_modal_submitted {
                 self.difficulty_modal_submitted = true;
                 self.difficulty_modal_polls = 0;
+                self.difficulty_modal_deadline = None;
                 self.logs.push("[周活动] 难度最终确认弹窗：「进入」高亮，按 A".into());
                 return action;
             }
-            if self.difficulty_modal_polls >= 6 {
+            let deadline = *self.difficulty_modal_deadline
+                .get_or_insert_with(|| Instant::now() + verify_timeout);
+            if Instant::now() >= deadline {
                 self.stop_requested = true;
                 self.stop_reason = Some(if self.difficulty_modal_submitted {
                     "赛事等级最终确认后未离开弹窗，已停止，未重复按 A".into()
@@ -1809,6 +1815,7 @@ impl WeeklyScenario {
             };
         }
         self.difficulty_modal_polls = 0;
+        self.difficulty_modal_deadline = None;
         self.difficulty_modal_submitted = false;
 
         let index = |difficulty| DIFFICULTIES.iter().position(|d| *d == difficulty);
@@ -1827,7 +1834,7 @@ impl WeeklyScenario {
             self.difficulty_moves.clear();
             self.difficulty_attempts = 0;
             self.logs.push(format!("[周活动] 赛事等级已选「{wanted}」，A 确认"));
-            self.difficulty_submit_polls = Some(0);
+            self.difficulty_submit_deadline = Some(Instant::now() + verify_timeout);
             return BotAction::Confirm.with_wait(2400);
         }
         if let Some(a) = self.difficulty_moves.next() {
@@ -2573,7 +2580,7 @@ impl Scenario for WeeklyScenario {
         self.seq.wants_launch_ocr() || self.seq.wants_main_menu_ocr()
             || matches!(self.challenge_probe, ChallengeProbe::Awaiting { .. })
             || self.challenge_right_scan_waits.is_some()
-            || self.difficulty_submit_polls.is_some()
+            || self.difficulty_submit_deadline.is_some()
             || self.difficulty_modal_polls != 0
             || self.difficulty_modal_submitted
             || (self.phase == WkPhase::ChallengeList && self.challenge_attempts != 0)
@@ -2618,7 +2625,7 @@ impl Scenario for WeeklyScenario {
             || self.intro_back_pending.is_some()
             || self.popup_focus_wait.is_some()
             || matches!(self.challenge_probe, ChallengeProbe::Awaiting { .. } | ChallengeProbe::BackSent)
-            || self.difficulty_submit_polls.is_some()
+            || self.difficulty_submit_deadline.is_some()
             || self.difficulty_modal_submitted
             || (self.hub_step > 0 && self.seq.is_empty()) || frame.weekly_page() != WkScreen::None
             || (self.difficulty_active && is_event_difficulty_confirm_popup(obs))
@@ -2712,7 +2719,11 @@ impl Scenario for WeeklyScenario {
             {
                 self.difficulty_modal_submitted = false;
                 self.difficulty_modal_polls = 0;
-            } else if self.difficulty_modal_polls >= 6 {
+                self.difficulty_modal_deadline = None;
+            } else if *self.difficulty_modal_deadline
+                .get_or_insert_with(|| Instant::now() + cfg.timing.verify_timeout())
+                <= Instant::now()
+            {
                 self.stop_requested = true;
                 self.stop_reason = Some("赛事等级最终确认后未核验到下一页，已停止，未重复按 A".into());
                 return BotAction::Nothing;
@@ -2721,7 +2732,7 @@ impl Scenario for WeeklyScenario {
                 return BotAction::Wait(450);
             }
         }
-        if let Some(polls) = self.difficulty_submit_polls {
+        if let Some(deadline) = self.difficulty_submit_deadline {
             if obs.evidence_stale || obs.mostly_black {
                 return BotAction::Wait(300);
             }
@@ -2730,14 +2741,13 @@ impl Scenario for WeeklyScenario {
                     | WkScreen::TeamSelect | WkScreen::TeamEffortHome | WkScreen::PlayerCardRestrictPopup)
                 || matches!(ml, MenuScreen::MatchStartPage | MenuScreen::InMatch)
             {
-                self.difficulty_submit_polls = None;
-            } else if polls >= 5 {
-                self.difficulty_submit_polls = None;
+                self.difficulty_submit_deadline = None;
+            } else if Instant::now() >= deadline {
+                self.difficulty_submit_deadline = None;
                 self.stop_requested = true;
                 self.stop_reason = Some("赛事等级确认后未识别到下一页，已停止，未重复按 A".into());
                 return BotAction::Nothing;
             } else {
-                self.difficulty_submit_polls = Some(polls + 1);
                 return BotAction::Wait(650);
             }
         }
@@ -2851,12 +2861,13 @@ impl Scenario for WeeklyScenario {
             self.slot_press_queued = false;
             self.seq_screen = None;
             self.difficulty_active = true;
-            return self.handle_event_difficulty(obs, &cfg.weekly.event_level);
+            return self.handle_event_difficulty(obs, &cfg.weekly.event_level, cfg.timing.verify_timeout());
         }
         if self.difficulty_active {
             self.difficulty_active = false;
             self.difficulty_attempts = 0;
             self.difficulty_modal_polls = 0;
+            self.difficulty_modal_deadline = None;
             self.difficulty_modal_submitted = false;
             self.difficulty_moves.clear();
         }
@@ -3459,9 +3470,12 @@ mod tests {
         cfg.weekly.event_level = "新手".into();
         let same = difficulty_obs(&[("新手", 0.20), ("业余", 0.31)], Some(0));
         assert_eq!(scenario.step(&same, &cfg), BotAction::Confirm.with_wait(2400));
+        // 墙钟窗口内只等不重复按 A（慢机页面转换慢）；窗口过期才停机。
         for _ in 0..5 {
             assert_eq!(scenario.step(&same, &cfg), BotAction::Wait(650));
         }
+        assert!(!scenario.should_stop());
+        scenario.difficulty_submit_deadline = Some(Instant::now());
         assert_eq!(scenario.step(&same, &cfg), BotAction::Nothing);
         assert!(scenario.should_stop());
     }
