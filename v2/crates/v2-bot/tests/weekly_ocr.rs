@@ -444,8 +444,10 @@ fn weekly_difficulty_modal_follows_real_highlight_in_both_tiers() {
         for _ in 0..6 {
             assert_eq!(scenario.step(&enter, &cfg), BotAction::Wait(450), "{tier:?}: no extra A/B");
         }
-        assert_eq!(scenario.step(&enter, &cfg), BotAction::Nothing, "{tier:?}: bounded stop");
-        assert!(scenario.should_stop());
+        // 核验窗口是墙钟（默认 12 秒），不是步进次数：窗口内只等不重复按键、
+        // 不停机；过期停机由 weekly 单元测试强制过期 deadline 覆盖。
+        assert_eq!(scenario.step(&enter, &cfg), BotAction::Wait(450), "{tier:?}: wall-clock window");
+        assert!(!scenario.should_stop());
     }
 }
 
