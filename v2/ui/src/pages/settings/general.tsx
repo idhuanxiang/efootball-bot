@@ -112,6 +112,30 @@ export const generalRows: RowDef[] = [
     ),
   },
   {
+    id: "menu-input-pace",
+    section: "重要设定",
+    title: "按键模式",
+    desc: "丝滑（默认）保持原速度。稳定在菜单按键松开后多等 100 毫秒，不影响比赛中按键。",
+    keywords: "丝滑 稳定 低帧率 按键 间隔 菜单",
+    paths: ["Timing.MenuInputPace"],
+    render: (d, p) => (
+      <Select
+        value={d.Timing?.MenuInputPace ?? "Smooth"}
+        ariaLabel="按键模式"
+        options={[
+          { value: "Smooth", label: "丝滑（默认）" },
+          { value: "Stable", label: "稳定" },
+        ]}
+        onChange={(v) => {
+          if (v !== "Smooth" && v !== "Stable") return;
+          p((c) => {
+            c.Timing = { ...(c.Timing ?? {}), MenuInputPace: v };
+          });
+        }}
+      />
+    ),
+  },
+  {
     id: "human-pacing",
     section: "重要设定",
     title: "拟人节奏：按键时长/间隔对数正态随机化",

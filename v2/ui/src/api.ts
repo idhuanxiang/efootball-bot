@@ -322,6 +322,7 @@ export interface AddTargetInput {
  * set_config 回传整份对象时未知字段不丢失。
  */
 export interface TimingConfig {
+  MenuInputPace?: "Smooth" | "Stable";
   TapHoldMs?: number;
   TapGapMs?: number;
   DpadHoldMs?: number;

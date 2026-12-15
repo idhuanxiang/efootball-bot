@@ -1,5 +1,7 @@
 use super::*;
 
+const STABLE_MENU_EXTRA_GAP_MS: u64 = 100;
+
 impl BotEngine {
     // ---- 执行：BotAction → PadState ----
 
@@ -74,7 +76,28 @@ impl BotEngine {
             BotAction::RsFlickLeft | BotAction::RsFlickRight => 200,
             _ => self.cfg.timing.tap_gap_ms.max(0) as u64,
         };
-        self.jitter_ms(base)
+        let existing_gap = self.jitter_ms(base);
+        existing_gap + self.menu_input_extra_gap_ms(action)
+    }
+
+    fn menu_input_extra_gap_ms(&self, action: &BotAction) -> u64 {
+        use v2_core::config::MenuInputPace;
+        if self.cfg.timing.menu_input_pace != MenuInputPace::Stable
+            || self.collection_guard
+            || self.match_active()
+            || self.match_popup_fast_context()
+            || matches!(action.inner(), BotAction::IdleTap | BotAction::Wait(_) | BotAction::Nothing)
+        {
+            return 0;
+        }
+        match self.last_page {
+            PageKind::MainMenu | PageKind::MatchHub | PageKind::LeaguePage
+            | PageKind::PointsPage | PageKind::ItemList | PageKind::PurchaseDialog
+            | PageKind::DifficultyPage | PageKind::LeagueSquadPage | PageKind::KeyMatchDialog
+            | PageKind::LeagueInfoPage | PageKind::MatchStartPage | PageKind::HasConfirm
+            | PageKind::MatchHistory | PageKind::CampaignGridPage => STABLE_MENU_EXTRA_GAP_MS,
+            _ => 0,
+        }
     }
 
     /// G18：一次抖动采样。`human_pacing_enabled=false` 时返回原值（固定间隔）；

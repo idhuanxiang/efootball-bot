@@ -222,10 +222,19 @@ int_enum!(
 // `extra` 收集未知字段，往返不丢（见模块文档）。
 // ---------------------------------------------------------------------------
 
+/// 国际服菜单输入节奏。旧配置缺少字段时保持原有节奏。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MenuInputPace {
+    #[default]
+    Smooth,
+    Stable,
+}
+
 /// 按键/识别时序，对应 C# `TimingConfig`。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct TimingConfig {
+    pub menu_input_pace: MenuInputPace,
     /// 单键保持时长。
     pub tap_hold_ms: i32,
     /// 按键间隔。
@@ -249,6 +258,7 @@ pub struct TimingConfig {
 impl Default for TimingConfig {
     fn default() -> Self {
         Self {
+            menu_input_pace: MenuInputPace::default(),
             tap_hold_ms: 130,
             tap_gap_ms: 220,
             dpad_hold_ms: 140,
@@ -2070,6 +2080,20 @@ mod tests {
             ..AppConfig::default()
         };
         assert_eq!(cfg, expected);
+    }
+
+    #[test]
+    fn menu_input_pace_preserves_legacy_defaults_and_round_trips_stable() {
+        let legacy = AppConfig::from_json(r#"{"Timing":{"TapGapMs":175}}"#).unwrap();
+        assert_eq!(legacy.timing.menu_input_pace, MenuInputPace::Smooth);
+        assert_eq!(legacy.timing.tap_gap_ms, 175);
+        let stable = AppConfig::from_json(
+            r#"{"Timing":{"MenuInputPace":"Stable","TapGapMs":175}}"#,
+        ).unwrap();
+        let saved = serde_json::to_string(&stable).unwrap();
+        let reloaded = AppConfig::from_json(&saved).unwrap();
+        assert_eq!(reloaded.timing.menu_input_pace, MenuInputPace::Stable);
+        assert_eq!(reloaded.timing.tap_gap_ms, 175);
     }
 
     #[test]

@@ -1,6 +1,42 @@
 use super::*;
 
 #[test]
+fn stable_menu_pace_only_adds_gap_to_menu_input_and_hot_applies() {
+    use v2_core::config::MenuInputPace;
+
+    let mut engine = test_engine();
+    engine.cfg.timing.human_pacing_enabled = false;
+    engine.cfg.timing.tap_gap_ms = 220;
+    engine.last_page = PageKind::PurchaseDialog;
+    let action = BotAction::DpadUp.with_wait(250);
+    assert_eq!(engine.press_gap_ms(&action), 220);
+    let directional_hold = engine.press_hold_ms(&action);
+
+    let mut stable = engine.cfg.clone();
+    stable.timing.menu_input_pace = MenuInputPace::Stable;
+    assert!(engine.apply_hot_config(&stable).applied.iter().any(|x| x == "timing"));
+    assert_eq!(engine.press_gap_ms(&action), 320);
+    assert_eq!(engine.press_hold_ms(&action), directional_hold);
+    assert_eq!(engine.press_gap_ms(&BotAction::RsFlickRight), 300);
+    assert_eq!(engine.press_gap_ms(&BotAction::Wait(250)), 220);
+    for page in [PageKind::InMatch, PageKind::MatchPause, PageKind::FullTime, PageKind::Unknown] {
+        engine.last_page = page;
+        assert_eq!(engine.press_gap_ms(&BotAction::Confirm), 220);
+    }
+    engine.last_page = PageKind::HasConfirm;
+    engine.match_active = true;
+    assert_eq!(engine.press_gap_ms(&BotAction::Confirm), 220);
+    engine.match_active = false;
+    engine.last_page = PageKind::MainMenu;
+    engine.collection_guard = true;
+    assert_eq!(engine.press_gap_ms(&BotAction::Confirm), 220);
+    engine.collection_guard = false;
+    stable.timing.menu_input_pace = MenuInputPace::Smooth;
+    engine.apply_hot_config(&stable);
+    assert_eq!(engine.press_gap_ms(&BotAction::Confirm), 220);
+}
+
+#[test]
 fn stagnation_diagnostic_records_evidence_without_guessing_the_cause() {
     let stable = stall_observation(PageKind::HasConfirm, 3, Duration::from_secs(45), false);
     assert!(stable.contains("45 秒") && stable.contains("3 次操作"));

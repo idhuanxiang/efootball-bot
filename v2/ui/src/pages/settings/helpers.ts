@@ -125,6 +125,7 @@ export const SCHEMA_DEFAULTS: AppConfig = {
   ShowRuntimeLog: true,
   DryRun: false,
   Timing: {
+    MenuInputPace: "Smooth",
     TapHoldMs: 130,
     TapGapMs: 220,
     OcrIntervalMs: 900,

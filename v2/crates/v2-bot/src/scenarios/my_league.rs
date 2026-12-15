@@ -593,6 +593,7 @@ pub struct MyLeagueScenario {
     item_miss: bool,
     /// 本轮尝试定位的目标；仅返回列表不能证明购买成功。
     pending_target: Option<MlItemTarget>,
+    item_dialog_deadline: Option<Instant>,
     purchase_satisfied: bool,
     insufficient_points: bool,
     verify_retries: i32,
@@ -692,6 +693,7 @@ impl MyLeagueScenario {
             item_aim: ItemAim::default(),
             item_miss: false,
             pending_target: None,
+            item_dialog_deadline: None,
             purchase_satisfied: false,
             insufficient_points: false,
             verify_retries: 0,
@@ -843,6 +845,7 @@ impl MyLeagueScenario {
         self.seq.clear();
         self.next_match_is_key = false;
         self.pending_target = None;
+        self.item_dialog_deadline = None;
         self.item_aim = ItemAim::default();
         self.panel_switch_attempts = 0;
         self.skip_blocked_this_match = false;
@@ -1159,6 +1162,23 @@ impl MyLeagueScenario {
                 Some(BotAction::Back)
             }
             PurchasePhase::Buying => {
+                if let Some(deadline) = self.item_dialog_deadline {
+                    let is_dialog = screen == MenuScreen::PurchaseDialog
+                        || (screen == MenuScreen::HasConfirm
+                            && (obs.contains_joined("使用物品")
+                                || obs.contains_joined("消耗我的联赛积分")));
+                    if is_dialog && !obs.evidence_stale && !obs.mostly_black {
+                        self.item_dialog_deadline = None;
+                    } else if Instant::now() < deadline {
+                        // The list can still be visible after A. Do not mark the item
+                        // attempted or send B while the game's dialog is opening.
+                        return Some(BotAction::Wait(100));
+                    } else {
+                        // Preserve the existing bounded recovery if the dialog
+                        // never opens; do not submit A a second time.
+                        self.item_dialog_deadline = None;
+                    }
+                }
                 // 「积分不足」弹窗：本场关弹窗回主页后跳过核验直接开赛，
                 // 不再反复进店空转。
                 if matches!(screen, MenuScreen::PurchaseDialog | MenuScreen::HasConfirm)
@@ -1217,6 +1237,7 @@ impl MyLeagueScenario {
                     ItemStep::Down => Some(BotAction::DpadDown),
                     ItemStep::Confirm => {
                         self.pending_target = Some(target);
+                        self.item_dialog_deadline = Some(Instant::now() + Duration::from_secs(2));
                         self.item_aim = ItemAim::default();
                         Some(BotAction::Confirm)
                     }
@@ -1870,12 +1891,14 @@ impl Scenario for MyLeagueScenario {
             || self.seq.wants_main_menu_ocr() || self.difficulty_launch_waits.is_some()
             || (self.phase == PurchasePhase::GoingItems && self.points_entry.moved
                 && !self.points_entry.submitted && self.points_entry.polls == 0)
+            || self.item_dialog_deadline.is_some()
             || (self.phase == PurchasePhase::Buying && (self.item_aim.last_moved_from.is_some()
                 || self.item_aim.polls > 0))
     }
 
     fn suppress_popup_brain(&self, obs: &Observation) -> bool {
         self.difficulty_launch_waits.is_some()
+            || self.item_dialog_deadline.is_some_and(|deadline| Instant::now() < deadline)
             || self.swap_active || is_weekly_residual(obs) || has_ai_ladder_evidence(obs)
             || (self.entered_from_hub && !crate::match_brain::has_ok_button(obs))
     }
@@ -2802,6 +2825,54 @@ mod points_entry_tests {
         assert!(stalled.purchase_satisfied);
         stalled.on_match_ended(&cfg);
         assert!(stalled.unverified_items.is_empty());
+    }
+
+    #[test]
+    fn purchase_waits_through_old_list_frames_before_handing_off_dialog() {
+        use crate::probes::LeagueItemFocus;
+        let mut cfg = AppConfig::default();
+        cfg.my_league.buy_exp_boost = true;
+        cfg.my_league.exp_boost_level = "4x".into();
+        let mut scenario = MyLeagueScenario::new();
+        scenario.phase = PurchasePhase::GoingItems;
+        let mut list = Observation::default();
+        list.words.push(crate::Word {
+            text: "我的联赛物品".into(), x: 0.14, y: 0.1, w: 0.2, h: 0.05, score: 1.0,
+        });
+        list.probes.has_pixels = true;
+        list.probes.league_item_focus = Some(LeagueItemFocus { row: 6, in_use: false });
+        assert_eq!(scenario.step(&list, &cfg), BotAction::Confirm);
+        assert!(scenario.suppress_popup_brain(&list));
+        for _ in 0..2 {
+            assert_eq!(scenario.step(&list, &cfg), BotAction::Wait(100));
+        }
+        assert!(matches!(scenario.step(&Observation::default(), &cfg), BotAction::Wait(_)));
+        let mut dialog = Observation::default();
+        dialog.evidence_stale = true;
+        assert_eq!(
+            scenario.handle_purchase(MenuScreen::PurchaseDialog, &dialog, &cfg),
+            Some(BotAction::Wait(100))
+        );
+        dialog.evidence_stale = false;
+        assert_eq!(scenario.handle_purchase(MenuScreen::PurchaseDialog, &dialog, &cfg), None);
+        assert!(!scenario.suppress_popup_brain(&list));
+        assert_eq!(scenario.step(&list, &cfg), BotAction::Back);
+    }
+
+    #[test]
+    fn purchase_dialog_timeout_can_leave_without_resubmitting() {
+        let mut cfg = AppConfig::default();
+        cfg.my_league.buy_exp_boost = true;
+        cfg.my_league.exp_boost_level = "4x".into();
+        let mut scenario = MyLeagueScenario::new();
+        scenario.phase = PurchasePhase::Buying;
+        scenario.pending_target = MyLeagueScenario::configured_items(&cfg).pop();
+        scenario.item_dialog_deadline = Some(Instant::now() - Duration::from_secs(1));
+        assert_eq!(
+            scenario.handle_purchase(MenuScreen::ItemList, &Observation::default(), &cfg),
+            Some(BotAction::Back)
+        );
+        assert!(scenario.item_dialog_deadline.is_none());
     }
 
     #[test]
