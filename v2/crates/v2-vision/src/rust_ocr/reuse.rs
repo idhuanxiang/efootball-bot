@@ -128,7 +128,7 @@ impl MenuCache {
             None => fresh.next(),
         }).collect()
     }
-    pub(super) fn batch(&self, frame: &Bgra<'_>, lines: &[Line]) -> Option<Vec<Word>> {
+    pub(super) fn batch(&self, frame: &Bgra<'_>, lines: &[Line]) -> Option<impl Iterator<Item = Word> + '_> {
         // Other width buckets can grow or shrink. Only the ordered inputs of
         // this inference batch must be identical, not its global offset.
         let first = lines.first()?;
@@ -147,7 +147,7 @@ impl MenuCache {
             }
             self.lookup(frame, line, entry)?;
         }
-        Some(entries.iter().map(|entry| entry.word.clone()).collect())
+        Some(entries.iter().map(|entry| entry.word.clone()))
     }
     fn lookup(&self, frame: &Bgra<'_>, line: &Line, entry: &Entry) -> Option<()> {
         if self.shape != (frame.w, frame.h) {
@@ -265,7 +265,7 @@ fn changed_neighbour_padding_shape_and_blank_results() {
     cache.store(&frame(&data), &lines, &[word(""), word("比赛")], 4);
     let mut changed = data.clone();
     changed[51] = 1;
-    let hits = cache.batch(&frame(&changed), &lines).unwrap();
+    let hits = cache.batch(&frame(&changed), &lines).unwrap().collect::<Vec<_>>();
     assert_eq!(hits[0].text, "");
     assert_eq!(hits[1].text, "比赛");
     assert!(cache.batch(&frame(&data), &lines[..1]).is_none());
@@ -319,13 +319,13 @@ fn changed_neighbour_padding_shape_and_blank_results() {
     let next = Word { score: 0.72, x: 0.45, ..word("活动") };
     cache.store(&frame(&data), &lines, &[word("新"), next], 4);
     assert_eq!(cache.entries[1].word.text.as_ptr(), ptr);
-    let hits = cache.batch(&frame(&data), &lines).unwrap();
+    let hits = cache.batch(&frame(&data), &lines).unwrap().collect::<Vec<_>>();
     assert_eq!(hits[1].text, "活动");
     assert_eq!((hits[1].score, hits[1].x), (0.72, 0.45));
     cache.store(&frame(&data), &lines[..1], &[word("")], 4);
     assert_eq!(cache.entries.len(), 1);
     assert!(cache.batch(&frame(&data), &lines).is_none());
-    assert!(cache.batch(&frame(&data), &lines[..1]).unwrap()[0].text.is_empty());
+    assert!(cache.batch(&frame(&data), &lines[..1]).unwrap().next().unwrap().text.is_empty());
 
     // An oversized second crop must not leave an unusable first crop behind.
     let mut oversized = lines;
@@ -342,7 +342,7 @@ fn changed_neighbour_padding_shape_and_blank_results() {
         &[word("前"), word(""), word("比赛")],
         4,
     );
-    assert_eq!(cache.batch(&frame(&data), &lines).unwrap()[1].text, "比赛");
+    assert_eq!(cache.batch(&frame(&data), &lines).unwrap().nth(1).unwrap().text, "比赛");
     assert!(cache.batch(&frame(&data), &[lines[1], lines[0]]).is_none());
     assert!(cache.batch(&frame(&changed), &lines).is_none());
 }

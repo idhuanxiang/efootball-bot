@@ -1,11 +1,22 @@
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'ocr_resource_guard.ps1')
 
-function Send-OcrTestSample($state, $seconds, $cpu, $threads, $memory) {
+function Send-OcrTestSample($state, $seconds, $cpu, $threads, $memory, $handles = 150) {
     Test-OcrResourceSample -State $state -Sample ([pscustomobject]@{
-        seconds=$seconds; cpu_percent=$cpu; threads=$threads; private_bytes=$memory
+        seconds=$seconds; cpu_percent=$cpu; threads=$threads; private_bytes=$memory; handles=$handles
     })
 }
+$handlesState = @{}
+foreach ($count in 150,279,279,278,279,279) {
+    Send-OcrTestSample $handlesState 300 10 40 500MB $count
+}
+try {
+    Send-OcrTestSample $handlesState 480 10 40 500MB 279
+    throw 'Missing handle alarm'
+} catch {
+    if (!$_.Exception.Message.StartsWith('Handle count')) { throw }
+}
+Write-Output 'Handle guard passed'
 foreach ($case in @('CPU','Thread','Private memory')) {
     $state = @{}
     Send-OcrTestSample $state 299 100 200 2GB

@@ -67,12 +67,37 @@ impl Snapshot {
     pub(super) fn under_pressure(&self) -> bool {
         self.pressure >= 2
     }
+    // Only speed up a post-input read after a stable, cheap menu.
+    // A repaint alone must not raise the background polling rate.
+    pub(super) fn navigation_ms(&self, requested: bool) -> u128 {
+        if requested && self.settled() && self.pressure == 0 && self.refresh_ms == 120 {
+            90
+        } else {
+            self.refresh_ms()
+        }
+    }
     pub(super) fn refresh_ms(&self) -> u128 {
         if self.settled() { 120 } else { self.refresh_ms }
     }
     pub(super) fn settled(&self) -> bool {
         self.repeats >= 2
     }
+}
+
+#[test]
+fn navigation_fast_path_needs_a_settled_low_cost_menu_and_input() {
+    let f = Frame { dbg: String::new(), w: 2, h: 2, stride: 8, bgra: vec![5; 16] };
+    let mut s = Snapshot::capture(&f, 1, Default::default(), None);
+    s.set_cost(std::time::Duration::from_millis(35));
+    assert_eq!(s.navigation_ms(true), 120);
+    s.exact_key(&f);
+    s.exact_key(&f);
+    assert_eq!(s.navigation_ms(false), 120);
+    assert_eq!(s.navigation_ms(true), 90);
+    s.set_cost(std::time::Duration::from_millis(100));
+    assert_eq!(s.navigation_ms(true), 120);
+    let s = s.refreshed(Default::default());
+    assert_eq!(s.navigation_ms(true), 220);
 }
 
 #[test]

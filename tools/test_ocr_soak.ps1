@@ -34,6 +34,7 @@ try {
             private_bytes = $proc.PrivateMemorySize64
             working_set = $proc.WorkingSet64
             threads = $proc.Threads.Count
+            handles = $proc.HandleCount
             cpu_seconds = $cpu
             cpu_percent = if ($interval -gt 1) { [math]::Round(100 * ($cpu - $lastCpu) / $interval / [Environment]::ProcessorCount, 2) }
         }

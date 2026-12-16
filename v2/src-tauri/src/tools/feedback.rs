@@ -83,6 +83,21 @@ pub(super) struct Snapshot {
     desktop_smooth_mode: bool,
 }
 
+// A task may return after switching scenarios. Never attribute an earlier
+// visit's divergence to the current one, even when the scenario names match.
+fn current_visit<T>(
+    history: &[T], started: Option<i64>, key: impl Fn(&T) -> (&str, u64),
+) -> &[T] {
+    let Some(last) = history.last() else { return history };
+    let scenario = key(last).0;
+    let since = started.unwrap_or_default().max(0) as u64;
+    let len = history.iter().rev().take_while(|n| {
+        let (name, at) = key(n);
+        name == scenario && at >= since
+    }).count();
+    &history[history.len() - len..]
+}
+
 impl Snapshot {
     pub fn capture(host: &BotHost) -> Self {
         let (preview, history) = host.feedback_frames();
@@ -287,9 +302,13 @@ impl Snapshot {
                 "member":image["member"], "decision":image["decision"]}));
         }
         events.sort_by_key(|e| e["at_ms"].as_i64().unwrap_or(i64::MAX));
-        let latest = self.navigation.last();
-        let unchanged = self
-            .navigation
+        let visit = current_visit(&self.navigation, status.started_at_ms, |n| {
+            (n.scenario.as_str(), n.captured_at_ms)
+        });
+        let latest = visit.last();
+        let ignored: u64 = visit.iter().map(|n| u64::from(n.ignored_frames)).sum();
+        let pending = visit.iter().filter(|n| n.observed.is_none()).count();
+        let unchanged = visit
             .iter()
             .rev()
             .take_while(|n| {
@@ -304,16 +323,7 @@ impl Snapshot {
             .count();
         // A changed screen or focus is evidence of movement, not proof of
         // success. Limit the search to the last contiguous scenario.
-        let progress = self
-            .navigation
-            .iter()
-            .rev()
-            .take_while(|n| {
-                latest.is_some_and(|last| last.scenario == n.scenario)
-                    && status
-                        .started_at_ms
-                        .is_none_or(|t| n.captured_at_ms >= t.max(0) as u64)
-            })
+        let progress = visit.iter().rev()
             .find(|n| {
                 n.observed.is_some_and(|page| {
                     page != n.from
@@ -322,15 +332,7 @@ impl Snapshot {
                             .is_some_and(|(a, b)| a != b)
                 })
             });
-        let first_divergence = self
-            .navigation
-            .iter()
-            .filter(|n| {
-                latest.is_some_and(|last| last.scenario == n.scenario)
-                    && status
-                        .started_at_ms
-                        .is_none_or(|t| n.captured_at_ms >= t.max(0) as u64)
-            })
+        let first_divergence = visit.iter()
             .find(|n| {
                 (n.observed == Some(n.from)
                     && n.focus_before.is_some()
@@ -408,7 +410,7 @@ impl Snapshot {
             current_version(), self.at.to_rfc3339(), status.active_scenario.as_deref().unwrap_or("未知"),
             status.session_phase, status.current_screen.as_deref().unwrap_or("未知"),
             status.capture_active.unwrap_or("未知"), status.ocr_tier_active.unwrap_or("未知"));
-        let recent = self.navigation.iter().rev().take(8).map(|n| {
+        let recent = visit.iter().rev().take(8).map(|n| {
             let delta = n.observed_at_ms.and_then(|t| t.checked_sub(n.captured_at_ms));
             let focus = |slot: Option<usize>| slot.map_or("未知".into(), |v| v.to_string());
             format!("#{} {} → {} · 目标 {} · 观测 {} · 焦点 {} → {} · 取帧到提交 {} · 两帧间隔 {} · 忽略 {} 帧 · OCR 词数 {}",
@@ -434,7 +436,8 @@ impl Snapshot {
             || "未采到".to_string(),
             |(cur, peak)| format!("当前 {cur:.1} MB / 峰值 {peak:.1} MB"),
         );
-        let guide = format!("{public}\n最近页面或焦点变化：{last_change}\n首个异常分歧帧：{first_divergence_line}\n用户说明：{}\n停止原因：{}\n已完成 {} 场 · 截图 {} · 性能记录 {}\n运行配置：停靠 {} · 桌面流畅优先 {} · 推理 {inference_label} · 内存 {mem_label}\n\n{summary}\n最近导航（新到旧，物品列表焦点为绝对行号，帧间隔不等于按键响应时间）\n{}\n\n最近警告和错误（新到旧，可能跨会话）\n{}\n\n按时间查 timeline.json，按帧号查 navigation.json。预览和日志独立采集，未校验为同一时刻。分享前请检查隐私。",
+        let visit_count = visit.len();
+        let guide = format!("{public}\n本段导航共 {visit_count} 次，待观测 {pending} 次，忽略 {ignored} 帧，末尾连续焦点未变 {unchanged} 次。\n最近页面或焦点变化：{last_change}\n首个异常分歧帧：{first_divergence_line}\n用户说明：{}\n停止原因：{}\n已完成 {} 场 · 截图 {} · 性能记录 {}\n运行配置：停靠 {} · 桌面流畅优先 {} · 推理 {inference_label} · 内存 {mem_label}\n\n{summary}\n最近导航（新到旧，物品列表焦点为绝对行号，帧间隔不等于按键响应时间）\n{}\n\n最近警告和错误（新到旧，可能跨会话）\n{}\n\n按时间查 timeline.json，按帧号查 navigation.json。预览和日志独立采集，未校验为同一时刻。分享前请检查隐私。",
             note.unwrap_or("无"), status.stop_reason.as_deref().unwrap_or("无"), status.matches_done,
             if has_screenshot {"有"} else {"无"}, if self.performance.is_some() {"有"} else {"无"},
             self.parking_mode, if self.desktop_smooth_mode {"开"} else {"关"},
@@ -444,6 +447,12 @@ impl Snapshot {
         save("00-start-here.txt", &guide)?;
         let timeline = redactor.config(json!({
             "schema":1, "group_id":group, "last_change_frame":progress.map(|n| n.frame),
+            "navigation_summary": {
+                "events": visit_count, "pending": pending, "ignored_frames": ignored,
+                "unchanged_focus_tail": unchanged,
+                "first_frame": visit.first().map(|n| n.frame),
+                "last_frame": latest.map(|n| n.frame),
+            },
             "first_divergence": first_divergence.map(|n| json!({
                 "frame": n.frame,
                 "from": n.from,
@@ -481,6 +490,16 @@ impl Snapshot {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn visit_excludes_prior_sessions_and_interleaved_tasks() {
+        let rows = [("league", 1u64), ("weekly", 2), ("league", 3), ("league", 4)];
+        fn key<'a>(row: &'a (&'static str, u64)) -> (&'a str, u64) { *row }
+        assert_eq!(current_visit(&rows, None, key), &rows[2..]);
+        assert_eq!(current_visit(&rows, Some(4), key), &rows[3..]);
+        assert!(current_visit(&rows, Some(5), key).is_empty());
+        assert!(current_visit(&rows[..0], None, key).is_empty());
+    }
 
     #[test]
     fn feedback_images_are_bounded_distinct_and_bound_to_their_own_decision() {
@@ -568,6 +587,7 @@ mod tests {
         assert_eq!(group.len(), 12);
         assert!(public.contains(group));
         assert!(timeline["last_change_frame"].is_null());
+        assert_eq!(timeline["navigation_summary"]["events"], 0);
         assert_eq!(timeline["has_screenshot"], false);
         assert!(timeline["parking_mode"].is_string());
         assert!(timeline["desktop_smooth_mode"].is_boolean());

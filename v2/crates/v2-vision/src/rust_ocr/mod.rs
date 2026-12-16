@@ -278,7 +278,9 @@ impl RustOcr {
         let identical = previous == Some(layout)
             && pixels.is_some_and(|p| p == self.menu_pixels);
         let len = 3 * iw * ih;
-        let tensor = tensor_view(&mut self.tensor, len);
+        // On an exact hit the detector never consumes a tensor. Leave the
+        // recognition buffer at its current size until a real miss.
+        let tensor = tensor_view(&mut self.tensor, if identical { 0 } else { len });
         // Parallel resize reduced preprocessing time on both tiers, but
         // increased end-to-end latency with the heavier Small detector.
         let resize_pool = self.pool.as_ref().filter(|_| self.profile.parallel_resize);
@@ -332,10 +334,19 @@ impl RustOcr {
         if retain {
             if !identical {
                 self.menu_pixels.clear();
-                // Only pay for a snapshot after a detector hit.
-                if let Some(bytes) = pixels.filter(|_| unchanged) {
-                    self.menu_pixels.reserve_exact(bytes.len());
-                    self.menu_pixels.extend_from_slice(bytes);
+                // Seed a packed snapshot on menu entry, then refresh it only
+                // after detector hits. Dynamic switches should not copy a full
+                // BGRA image every frame. An empty buffer cannot match a frame.
+                if let Some(bytes) = pixels {
+                    if self.menu_pixels.capacity() > bytes.len().saturating_mul(3) {
+                        self.menu_pixels = Vec::new();
+                    }
+                    if previous != Some(layout) || unchanged {
+                        self.menu_pixels.reserve_exact(bytes.len());
+                        self.menu_pixels.extend_from_slice(bytes);
+                    }
+                } else {
+                    self.menu_pixels = Vec::new();
                 }
             }
             self.menu_layout = Some(layout);

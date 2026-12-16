@@ -9,6 +9,7 @@ function Test-OcrResourceSample {
         $State.baseline = $Sample
         $State.cpuHigh = 0
         $State.threadHigh = 0
+        $State.handleHigh = 0
         return
     }
     if ($Sample.private_bytes -gt $State.baseline.private_bytes + 512MB) {
@@ -20,6 +21,12 @@ function Test-OcrResourceSample {
     if ($Sample.threads -gt $State.baseline.threads + 16) {
         $State.threadHigh++
     } else { $State.threadHigh = 0 }
+    # A rising handle count may precede visible private memory growth.
+    if ($null -ne $Sample.handles -and $null -ne $State.baseline.handles -and
+        $Sample.handles -gt $State.baseline.handles + 128) {
+        $State.handleHigh++
+    } else { $State.handleHigh = 0 }
+    if ($State.handleHigh -ge 3) { throw 'Handle count exceeded warm baseline by more than 128 for three consecutive samples' }
     if ($State.cpuHigh -ge 3) { throw 'CPU >= 85% for three consecutive samples' }
     if ($State.threadHigh -ge 3) { throw 'Thread count exceeded warm baseline by more than 16 for three consecutive samples' }
 }

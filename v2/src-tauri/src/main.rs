@@ -13,6 +13,8 @@ mod frame_ring;
 mod gpu;
 mod http_client;
 mod lan_server;
+#[cfg(any(windows, test))]
+mod legacy_pad;
 #[cfg(target_os = "windows")]
 mod main_window_dpi;
 mod notification;
@@ -367,6 +369,8 @@ fn main() {
                     );
                 }));
             }
+            #[cfg(windows)]
+            legacy_pad::on_startup();
             host.restore_pending_pads("启动时");
             host.spawn_startup_lexicon_sync();
             // (3)：onnxruntime.dll 路径在第一次建 ort 会话之前定好；

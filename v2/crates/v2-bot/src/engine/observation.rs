@@ -220,7 +220,7 @@ impl BotEngine {
             // Only accelerate a requested read on a changed, verified menu.
             // Forced reads, retries, collection and popup handling stay independent.
             if !self.collection_guard && !mostly_black && self.ocr_stale_failures == 0 {
-                self.static_ocr_pixels.as_ref().map_or(interval, |s| interval.min(s.refresh_ms()))
+                self.static_ocr_pixels.as_ref().map_or(interval, |s| interval.min(s.navigation_ms(self.pending_ui_refresh)))
             } else { interval },
             self.last_ocr_attempt_at,
         );
