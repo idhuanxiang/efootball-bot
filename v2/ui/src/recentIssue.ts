@@ -66,7 +66,7 @@ export function resolveRecentIssue(input: RecentIssueInput): RecentIssueView {
     canJumpToLog: hasIssue && showRuntimeLog,
     logsDisabledNote:
       hasIssue && !showRuntimeLog
-        ? "运行日志已在设置里关闭（设置 → 挂机与日志 → 显示运行日志）。文件日志照常写入。"
+        ? "运行日志已在设置里关闭（设置 → 通知与日志 → 显示运行日志）。文件日志照常写入。"
         : null,
   };
 }

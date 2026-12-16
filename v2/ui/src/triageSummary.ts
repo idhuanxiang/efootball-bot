@@ -5,11 +5,11 @@ export interface TriageHint {
 
 const RULES: { match: RegExp; hint: TriageHint }[] = [
   {
-    match: /透明穿透.*黑屏|透明穿透.*恢复|TransparentClickThrough/i,
+    match: /透明穿透.*(?:黑屏|黑帧|还原失败)|TransparentClickThrough.*(?:black|fail)/i,
     hint: {
-      title: "透明穿透停靠触发黑屏自动恢复",
+      title: "透明穿透停靠时出现黑屏",
       advice:
-        "透明穿透停靠后连续捕获到黑帧，程序已自动恢复窗口显示；若反复触发，建议在「设置 → 常规 → 后台静默停靠」关闭实验性的透明穿透模式。",
+        "若只有加载时短暂黑屏，可在「工具 → 设置 → 通用」开启兼容模式。若仍反复黑屏，请在同页的「后台停靠」下关闭「透明穿透停靠」。",
     },
   },
   {
@@ -17,7 +17,7 @@ const RULES: { match: RegExp; hint: TriageHint }[] = [
     hint: {
       title: "DirectML 不可用，已回退 CPU 推理",
       advice:
-        "当前显卡加速不可用，已自动回退到纯 CPU 推理；若感觉鼠标或桌面卡顿，建议开启「设置 → 捕获与识别 → 桌面流畅优先（低占用模式）」并检查显卡驱动。",
+        "当前显卡加速不可用，已自动回退到纯 CPU 推理；若感觉鼠标或桌面卡顿，建议开启「工具 → 设置 → 画面与识别 → 桌面流畅优先（低占用模式）」并检查显卡驱动。",
     },
   },
   {
@@ -25,15 +25,15 @@ const RULES: { match: RegExp; hint: TriageHint }[] = [
     hint: {
       title: "Steam 自动换号登录未确认或超时",
       advice:
-        "请确认该 Steam 账号已勾选记住密码、未触发令牌/二次验证弹窗，并在「工具 → Steam 换号」核对账号顺序与状态。",
+        "请确认该 Steam 账号已勾选记住密码、未触发令牌/二次验证弹窗，并在「换号」核对账号顺序与状态。",
     },
   },
   {
-    match: /黑屏|捕获停滞|无可用画面|捕获不可用|捕获失败|WGC.*失败|DXGI.*失败|GDI.*失败/i,
+    match: /黑屏|黑帧|捕获停滞|无可用画面|捕获不可用|捕获失败|WGC.*失败|DXGI.*失败|GDI.*失败/i,
     hint: {
       title: "画面捕获停滞或黑屏",
       advice:
-        "请确认游戏窗口未被最小化或遮挡；可在「设置 → 捕获与识别」切换 WGC / DXGI，并检查最近一次「窗口防卡死」恢复状态。",
+        "请确认游戏窗口未被最小化或遮挡；可在「工具 → 设置 → 画面与识别」切换 WGC / DXGI，并检查最近一次「窗口防卡死」恢复状态。",
     },
   },
   {
@@ -57,7 +57,7 @@ const RULES: { match: RegExp; hint: TriageHint }[] = [
     hint: {
       title: "OCR 识别或视觉模型异常",
       advice:
-        "请检查程序同级 models 目录文件是否完整，或在「设置 → 捕获与识别」切换 Tiny / Small 模型档位后重启挂机重试。",
+        "请检查程序同级 models 目录文件是否完整，或在「工具 → 设置 → 画面与识别」切换 Tiny / Small 模型档位后重启挂机重试。",
     },
   },
 ];

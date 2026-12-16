@@ -644,6 +644,8 @@ export interface ManualStopReport {
 }
 
 export interface DiagReport {
+  screenshot_count: number;
+  screenshot_requested: boolean;
   summary?: string;
   zip_path: string;
   file_count: number;
@@ -1062,8 +1064,9 @@ export async function measureGithubHostsCancel(): Promise<void> {
   return call<void>("measure_github_hosts_cancel");
 }
 
-export async function proxyInstall(gameDir?: string): Promise<OkMessage> {
+export async function proxyInstall(gameDir?: string, forceBackup = false): Promise<OkMessage> {
   return call<OkMessage>("proxy_install", {
+    force_backup: forceBackup,
     game_dir: gameDir && gameDir.trim() ? gameDir.trim() : null,
   });
 }
@@ -1094,8 +1097,9 @@ export async function manualStopReport(note?: string, includeScreenshot = true):
   });
 }
 
-export async function generateDiagReport(note?: string): Promise<DiagReport> {
+export async function generateDiagReport(note?: string, includeScreenshot = false): Promise<DiagReport> {
   return call<DiagReport>("generate_diag_report", {
+    include_screenshot: includeScreenshot,
     note: note && note.trim() ? note.trim() : null,
   });
 }

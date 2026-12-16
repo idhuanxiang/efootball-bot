@@ -1051,6 +1051,27 @@ fn config_export_strips_secrets_and_import_preserves_local_secrets() {
     assert_eq!(reloaded.monitor.token, "secret-lan-token");
     assert!(config_path(&dir).with_extension("json.bak").exists());
 
+    let mut external = local.clone();
+    external.notify.webhook_url = "https://example.com/other".into();
+    external.monitor.token = "other".into();
+    external.preview_interval_ms = 250;
+    let raw = serde_json::to_string(&external).unwrap();
+    import_config_json(&dir, &raw).unwrap();
+    let path = config_path(&dir);
+    let cfg = AppConfig::load_from(&path, false).unwrap();
+    assert_eq!(cfg.notify.webhook_url, local.notify.webhook_url);
+    assert_eq!(cfg.monitor.token, local.monitor.token);
+    assert_eq!(cfg.preview_interval_ms, 250);
+    let before = fs::read(&path).unwrap();
+    for wrong in ["null", "{}", r#"{"name":"unrelated"}"#, r#"{"SchemaVersion":999,"PreviewIntervalMs":50}"#] {
+        assert!(import_config_json(&dir, wrong).is_err());
+    }
+    let backup = path.with_extension("json.bak");
+    fs::remove_file(&backup).unwrap();
+    fs::create_dir(&backup).unwrap();
+    assert!(import_config_json(&dir, &exported).unwrap_err().contains("备份"));
+    assert_eq!(fs::read(&path).unwrap(), before);
+
     // Invalid JSON import is rejected without touching config.json.
     assert!(import_config_json(&dir, "{bad json").is_err());
 

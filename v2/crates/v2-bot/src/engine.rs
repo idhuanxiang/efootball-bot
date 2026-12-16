@@ -194,6 +194,7 @@ mod decision;
 mod side_channels;
 mod telemetry;
 mod execution;
+mod menu_labels;
 mod observation;
 mod progress;
 mod wait_watch;
@@ -741,6 +742,7 @@ pub struct BotEngine {
     perf_last_log_at: Option<Instant>,
     runtime_ocr_log_at: Option<Instant>,
     runtime_raw_ocr: Vec<String>,
+    menu_repairs: Vec<(&'static str, &'static str)>,
     runtime_stale_since: Option<Instant>,
     runtime_stale_reported: bool,
     last_ocr_cost: Option<Duration>,
@@ -877,6 +879,7 @@ impl BotEngine {
             perf_last_log_at: None,
             runtime_ocr_log_at: None,
             runtime_raw_ocr: Vec::new(),
+            menu_repairs: Vec::new(),
             runtime_stale_since: None,
             runtime_stale_reported: false,
             last_ocr_cost: None,
@@ -1669,6 +1672,7 @@ impl BotEngine {
             || self.page_transition.difficulty_review.is_some()) && !mostly_black;
         let force_ocr = scenario_force_ocr || foreground_notice_force_ocr || recovery_review || focus_review
             || (self.step_faults.count > 0 && !mostly_black);
+        let review_start = vision.small_line_reviews();
         let ObservedFrame { observation: obs, fresh_ocr, fresh_yolo } =
             self.observe_with_quality(frame, vision, force_ocr, Some(mostly_black))?;
         self.observed_live_frame(fresh_ocr, mostly_black);
@@ -1824,6 +1828,27 @@ impl BotEngine {
         let (action, submit_cost) =
             self.execute_on_observation(action, &obs, evidence, captured_at_ms, captured.source, pad);
         let execute_cost = t_exec.elapsed();
+        captured.source.annotate_preview(&|| {
+            // Restrict OCR evidence to known game controls. Never dump names or free text.
+            let markers = ["前往比赛", "比赛历史", "活动设置", "主要奖励", "进入", "详情",
+                "使用物品", "取消", "经验值", "4x", "4×", "积分不足", "下一步", "确认", "返回"];
+            let labels: Vec<_> = markers.iter().copied().filter(|s| {
+                obs.words.iter().any(|w| w.text.contains(*s))
+            }).collect();
+            let reviews = vision.small_line_reviews();
+            serde_json::json!({
+                "frame": self.observation_sequence, "captured_at_ms": captured_at_ms,
+                "page": self.last_page.describe(), "action": format!("{action:?}"),
+                "focus": navigation_focus(self.last_page, &obs), "evidence": evidence,
+                "ocr_tier": model, "ocr_words": obs.words.len(), "menu_labels": labels,
+                "menu_repairs": self.menu_repairs,
+                "small_line_attempts": reviews.0.saturating_sub(review_start.0),
+                "small_line_nonempty": reviews.1.saturating_sub(review_start.1),
+                "ocr_ms": self.last_ocr_cost.map(|t| t.as_millis()),
+                "yolo_ms": self.last_yolo_cost.map(|t| t.as_millis()),
+                "detections": obs.detects.len(), "stale": obs.evidence_stale,
+            }).to_string()
+        });
         let exec_ms = execute_cost.as_millis();
         if self.perf_trace_sink.is_some() {
             self.step_metrics.record(captured.source.backend_name(), model, self.last_page, [

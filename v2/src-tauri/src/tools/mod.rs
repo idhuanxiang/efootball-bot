@@ -130,6 +130,8 @@ pub struct DiagReport {
     pub summary: String,
     pub zip_path: String,
     pub file_count: usize,
+    pub screenshot_count: usize,
+    pub screenshot_requested: bool,
 }
 
 /// 日志文件条目（`list_log_files`）。
@@ -2304,6 +2306,26 @@ impl ProxyFileTransaction {
         Ok(Self { scratch, changes: vec![], retain: false })
     }
 
+    fn backup_foreign(&mut self, bin: &Path, name: &str, force: bool) -> Result<PathBuf, String> {
+        let dst = bin.join(name);
+        let mut bak = bin.join(format!("{name}.bak"));
+        if proxy_regular_file(&bak)? {
+            if !force {
+                return Err(format!("{name} 不属于当前代理且已有备份，请从更新弹窗选择备份并覆盖"));
+            }
+            let suffix = self.scratch.file_name().ok_or("缺少事务编号")?.to_string_lossy();
+            bak = bin.join(format!("{name}{suffix}.bak"));
+            if proxy_regular_file(&bak)? {
+                return Err(format!("备份名称冲突：{}", bak.display()));
+            }
+        }
+        let pending = self.scratch.join(format!("{name}.backup"));
+        fs::copy(&dst, &pending).map_err(|e| format!("备份 {name} 失败：{e}"))?;
+        verify_sha256(&pending, &sha256_file(&dst)?, name)?;
+        self.replace(&bak, Some(&pending))?;
+        Ok(bak)
+    }
+
     /// `staged` has already been written/verified. Nothing is written directly
     /// to the destination, and the previous file survives until commit.
     fn replace(&mut self, dst: &Path, staged: Option<&Path>) -> Result<(), String> {
@@ -2373,8 +2395,10 @@ fn proxy_owned(path: &Path, receipt: &Path, bundled: Option<&Path>) -> Result<bo
     }
     let actual = sha256_file(path)?;
     if proxy_regular_file(receipt)? {
-        let expected = fs::read_to_string(receipt).map_err(|e| format!("读取代理安装记录失败：{e}"))?;
-        return Ok(expected.trim() == actual);
+        let expected = fs::read(receipt).map_err(|e| format!("读取代理安装记录失败：{e}"))?;
+        // Invalid bytes cannot establish ownership. The forced installer backs
+        // this file up, while removal still requires proof of ownership.
+        return Ok(std::str::from_utf8(&expected).is_ok_and(|s| s.trim() == actual));
     }
     // Compatibility: an older install without an ownership record is accepted
     // only if its bytes exactly match the current packaged proxy.
@@ -2391,10 +2415,11 @@ fn proxy_owned(path: &Path, receipt: &Path, bundled: Option<&Path>) -> Result<bo
 pub async fn proxy_install(
     app: AppHandle,
     game_dir: Option<String>,
+    force_backup: Option<bool>,
 ) -> Result<OkMessage, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let host = app.state::<BotHost>();
-        proxy_install_inner(host.inner(), &app, game_dir.as_deref())
+        proxy_install_inner(host.inner(), &app, game_dir.as_deref(), force_backup.unwrap_or(false))
     })
     .await
     .map_err(|e| format!("后台任务失败：{e}"))?
@@ -2404,10 +2429,11 @@ fn proxy_install_inner(
     host: &BotHost,
     app: &AppHandle,
     game_dir: Option<&str>,
+    force_backup: bool,
 ) -> Result<OkMessage, String> {
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (host, app, game_dir);
+        let _ = (host, app, game_dir, force_backup);
         Err("投放代理 DLL 仅支持 Windows".to_string())
     }
     #[cfg(target_os = "windows")]
@@ -2453,7 +2479,6 @@ dir = dir.display()
         let result = (|| -> Result<(), String> {
             for (src, name) in sources {
                 let dst = bin.join(name);
-                let bak = bin.join(format!("{name}.bak"));
                 let receipt = bin.join(format!("{name}.eb-installed"));
                 let staged = txn.scratch.join(name);
                 fs::copy(&src, &staged).map_err(|e| format!("暂存 {name} 失败：{e}"))?;
@@ -2462,13 +2487,7 @@ dir = dir.display()
                 let owned_or_legacy =
                     proxy_owned(&dst, &receipt, Some(&src))? || is_legacy_own_proxy_dll(&dst);
                 if proxy_regular_file(&dst)? && !owned_or_legacy {
-                    if proxy_regular_file(&bak)? {
-                        return Err(format!("{name} 不属于当前代理且已有备份；未覆盖，请检查游戏目录"));
-                    }
-                    let pending_backup = txn.scratch.join(format!("{name}.backup"));
-                    fs::copy(&dst, &pending_backup).map_err(|e| format!("备份 {name} 失败：{e}"))?;
-                    verify_sha256(&pending_backup, &sha256_file(&dst)?, name)?;
-                    txn.replace(&bak, Some(&pending_backup))?;
+                    txn.backup_foreign(&bin, name, force_backup)?;
                 }
                 let pending_receipt = txn.scratch.join(format!("{name}.receipt"));
                 fs::write(&pending_receipt, digest).map_err(|e| format!("暂存代理安装记录失败：{e}"))?;
@@ -2789,7 +2808,7 @@ pub async fn manual_stop_report(app: AppHandle, note: Option<String>, include_sc
 }
 
 fn manual_stop_report_inner(host: &BotHost, note: Option<String>, include_screenshot: bool) -> Result<ManualStopReport, String> {
-    let snapshot = feedback::Snapshot::capture(host);
+    let mut snapshot = feedback::Snapshot::capture(host);
     host.stop();
     let dir = report_dir(host, "manual-stop")?;
     struct ReportStage(PathBuf);
@@ -2801,43 +2820,19 @@ fn manual_stop_report_inner(host: &BotHost, note: Option<String>, include_screen
     let _stage = ReportStage(dir.clone());
     let redactor = diagnostics::Redactor::new(&host.config_json());
     let mut files: Vec<PathBuf> = Vec::new();
-    let mut screenshot = None;
-    if let Some(frame) = snapshot.preview.as_ref().filter(|_| include_screenshot) {
-        if let Some(bytes) = frame.png().filter(|bytes| !bytes.is_empty()) {
-            let path = dir.join("screenshot.png");
-            fs::write(&path, bytes).map_err(|e| format!("写反馈截图失败：{e}"))?;
-            screenshot = Some(serde_json::json!({
-                "member": "screenshot.png",
-                "source": "cached_preview",
-                "preview_frame_at": chrono::DateTime::<chrono::Utc>::from(frame.at).to_rfc3339(),
-                "capture_time_source": "preview_frame_timestamp"
-            }));
-            files.push(path);
-        }
-    }
-    let summary = snapshot.write(&dir, &redactor, &mut files, "手动停止前", screenshot.is_some(), note.as_deref())?;
+    let screenshot_count = snapshot.attach_images(&dir, &redactor, &mut files, include_screenshot)?;
+    let has_screenshot = screenshot_count > 0;
+    let summary = snapshot.write(&dir, &redactor, &mut files, "手动停止前", has_screenshot, note.as_deref())?;
     let note_path = dir.join("note.txt");
     write_text(&note_path, &redactor.text(note.as_deref().unwrap_or("（无备注）")))?;
     files.push(note_path);
     let env_path = dir.join("env.txt");
     write_text(&env_path, &env_info())?;
     files.push(env_path);
-    let evidence_path = dir.join("evidence.json");
-    let has_screenshot = screenshot.is_some();
-    let evidence = serde_json::json!({
-        "screenshot": screenshot,
-        "screenshot_requested": include_screenshot,
-        "logs_read_at": snapshot.logs_read_at.to_rfc3339(),
-        "exported_at": chrono::Utc::now().to_rfc3339(),
-        "screenshot_log_pairing_verified": false
-    });
-    let metadata = serde_json::to_string_pretty(&evidence).map_err(|e| format!("序列化反馈时间信息失败：{e}"))?;
-    write_text(&evidence_path, &metadata)?;
-    files.push(evidence_path);
     let zip_path = dir.with_extension("zip");
     zip_files(&files, &zip_path)?;
     let message = if has_screenshot {
-        "已停止并生成反馈包（包内附缓存预览截图，截图和日志未校验为同一时刻）".to_string()
+        format!("已停止并生成反馈包，附 {screenshot_count} 张游戏预览图。")
     } else if !include_screenshot {
         "已停止并生成反馈包（未选择附图）".to_string()
     } else {
@@ -2855,19 +2850,23 @@ fn manual_stop_report_inner(host: &BotHost, note: Option<String>, include_screen
 /// 生成诊断包（`generate_diag_report`）：日志、导航时间线、环境与配置。
 /// 配置、日志、备注统一脱敏，普通诊断包不包含截图和原始内存转储。
 #[tauri::command(rename_all = "snake_case")]
-pub async fn generate_diag_report(app: AppHandle, note: Option<String>) -> Result<DiagReport, String> {
+pub async fn generate_diag_report(app: AppHandle, note: Option<String>, include_screenshot: Option<bool>) -> Result<DiagReport, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let host = app.state::<BotHost>();
-        generate_diag_report_inner(host.inner(), note)
+        generate_local_report(host.inner(), note, include_screenshot.unwrap_or(false))
     })
     .await
     .map_err(|e| format!("后台任务失败：{e}"))?
 }
 
 pub(crate) fn generate_diag_report_inner(host: &BotHost, note: Option<String>) -> Result<DiagReport, String> {
+    generate_local_report(host, note, false)
+}
+
+fn generate_local_report(host: &BotHost, note: Option<String>, include: bool) -> Result<DiagReport, String> {
     let dir = report_dir(host, "diag")?;
     let zip_path = dir.with_extension("zip");
-    let result = write_diag_report(host, note, &dir, &zip_path);
+    let result = write_diag_report(host, note, &dir, &zip_path, include);
     let _ = fs::remove_dir_all(&dir);
     // zip_files exclusively creates and cleans its own output. A collision
     // must never delete a pre-existing feedback package.
@@ -2879,12 +2878,14 @@ fn write_diag_report(
     note: Option<String>,
     dir: &Path,
     zip_path: &Path,
+    include: bool,
 ) -> Result<DiagReport, String> {
     let mut files: Vec<PathBuf> = Vec::new();
     let config = host.config_json();
     let redactor = diagnostics::Redactor::new(&config);
-    let summary = feedback::Snapshot::capture(host)
-        .write(dir, &redactor, &mut files, "普通诊断", false, note.as_deref())?;
+    let mut snapshot = feedback::Snapshot::capture(host);
+    let screenshot_count = snapshot.attach_images(dir, &redactor, &mut files, include)?;
+    let summary = snapshot.write(dir, &redactor, &mut files, "普通诊断", screenshot_count > 0, note.as_deref())?;
     let env_path = dir.join("env.txt");
     let mut env = env_info();
     if let Some(n) = note.as_deref() {
@@ -2906,6 +2907,8 @@ fn write_diag_report(
         summary,
         zip_path: zip_path.to_string_lossy().into_owned(),
         file_count: count,
+        screenshot_count,
+        screenshot_requested: include,
     })
 }
 
@@ -3314,6 +3317,16 @@ mod tests {
             assert!(archive.by_name(name).is_ok(), "{name}");
         }
         assert!(archive.by_name("screenshot.png").is_err());
+        assert_eq!(report.screenshot_count, 0);
+        let local = generate_local_report(&host, None, true).unwrap();
+        assert_eq!(local.screenshot_count, 1);
+        let mut with_image = zip::ZipArchive::new(fs::File::open(local.zip_path).unwrap()).unwrap();
+        assert!(with_image.by_name("screenshot.png").is_ok());
+        let timeline: serde_json::Value =
+            serde_json::from_reader(with_image.by_name("timeline.json").unwrap()).unwrap();
+        assert_eq!(timeline["has_screenshot"], true);
+        assert!(timeline["events"].as_array().unwrap().iter().any(|e| e["type"] == "preview_image"));
+        drop(with_image);
         assert!(zip_files(std::slice::from_ref(&zip), &zip).is_err());
         assert_eq!(fs::read(&zip).unwrap(), original);
         drop(host);
@@ -3473,6 +3486,39 @@ mod tests {
         assert!(is_non_game_window("eFootball - Google Chrome", "chrome.exe"));
         assert!(is_non_game_window("eFootball 挂机助手", ""));
         assert!(is_non_game_window("efootball-bot - VS Code", ""));
+    }
+
+    #[test]
+    fn force_update_preserves_both_generations_and_rolls_back() {
+        let dir = std::env::temp_dir().join(format!("eb-force-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let name = "xinput1_3.dll";
+        let dll = dir.join(name);
+        let old = dir.join(format!("{name}.bak"));
+        fs::write(&old, b"original").unwrap();
+        fs::write(&dll, b"foreign").unwrap();
+        let receipt = dir.join(format!("{name}.eb-installed"));
+        fs::write(&receipt, [0xff, 0xfe]).unwrap();
+        assert!(!proxy_owned(&dll, &receipt, None).unwrap());
+        for fail in [true, false] {
+            let mut txn = ProxyFileTransaction::new(&dir).unwrap();
+            assert!(txn.backup_foreign(&dir, name, false).is_err());
+            let saved = txn.backup_foreign(&dir, name, true).unwrap();
+            let staged = txn.scratch.join("new");
+            fs::write(&staged, b"new").unwrap();
+            txn.replace(&dll, Some(&staged)).unwrap();
+            if fail {
+                assert!(txn.finish(Err("second file".into())).is_err());
+                assert_eq!(fs::read(&dll).unwrap(), b"foreign");
+                assert!(!saved.exists());
+            } else {
+                txn.finish(Ok(())).unwrap();
+                assert_eq!(fs::read(&dll).unwrap(), b"new");
+                assert_eq!(fs::read(saved).unwrap(), b"foreign");
+            }
+            assert_eq!(fs::read(&old).unwrap(), b"original");
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

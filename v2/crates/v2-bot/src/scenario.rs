@@ -167,6 +167,11 @@ pub trait Scenario: Send {
         false
     }
 
+    /// Only a scenario with an outstanding item selection can authorize a points debit.
+    fn accepts_item_charge(&self, _price: u32, _cfg: &AppConfig) -> bool {
+        false
+    }
+
     /// 取走接力目标（周活动刷完后的 `AfterCompleteModule`），消费一次。
     fn take_handoff(&mut self) -> Option<String> {
         None

@@ -728,7 +728,7 @@ function Shell() {
         </main>
       </div>
       {/* A7：底部状态栏 */}
-      <StatusBar onGoUpdate={goUpdate} />
+      <StatusBar onGoUpdate={goUpdate} onFeedback={() => goTools("feedback")} />
       {themeOpen ? <ThemeDialog onClose={() => setThemeOpen(false)} /> : null}
       {!themeOpen && proxyUpdatePrompt ? (
         <ProxyUpdateDialog

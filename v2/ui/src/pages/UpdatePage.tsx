@@ -224,7 +224,7 @@ export default function UpdatePage({
           >
             <div className="text-xs" style={{ color: "var(--text-muted)" }}>下载通道</div>
             <div className="mt-0.5 text-xs leading-5" style={{ color: "var(--text-secondary)" }}>
-              R2 主源 → GitHub 兜底，SHA256 完整性校验；检查失败时如实展示失败原因。
+              首选下载源不可用时会尝试 GitHub。安装前会校验更新包是否完整。
             </div>
           </div>
         </div>
@@ -241,18 +241,18 @@ export default function UpdatePage({
               />
             </SettingRow>
             <SettingRow
-              title="包含测试版（pre-release）"
-              desc="切换后立即重新检查，可接收 alpha / beta 预发布版。"
+              title="接收测试版更新"
+              desc="开启后也会检查测试版。日常使用建议只接收正式版。"
             >
               <Toggle
-                label="包含测试版（pre-release）"
+                label="接收测试版更新"
                 checked={upd.IncludePrerelease}
                 onChange={(v) => onUpdToggle("IncludePrerelease", v)}
               />
             </SettingRow>
             <SettingRow
               title="发现更新后自动下载安装"
-              desc="发现可用更新时立即下载安装并重启，而非下次启动生效。"
+              desc="发现新版本后自动下载并安装，安装完成后重启助手。"
             >
               <Toggle
                 label="发现更新后自动下载安装"

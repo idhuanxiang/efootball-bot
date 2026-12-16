@@ -6,6 +6,14 @@ impl BotHost {
         self.frame_ring.lock().ok().and_then(|ring| ring.latest.clone())
     }
 
+    pub(crate) fn feedback_frames(&self) -> (
+        Option<Arc<frame_ring::LatestFrame>>, Vec<Arc<frame_ring::LatestFrame>>,
+    ) {
+        self.frame_ring.lock().ok().map(|ring| {
+            (ring.latest.clone(), ring.history())
+        }).unwrap_or_default()
+    }
+
     #[cfg(test)]
     pub(crate) fn with_report_test_frame(
         data_dir: PathBuf,

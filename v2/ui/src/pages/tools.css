@@ -1,0 +1,76 @@
+/* 布局以工具内容区为准，适配窄窗口和高 DPI。 */
+.tools-content {
+  container: tools / inline-size;
+  scrollbar-gutter: stable;
+}
+.tools-content > div {
+  max-width: 76rem;
+  margin-inline: auto;
+}
+.tools-shell [role="tab"], .tools-shell .bot-module-label {
+  font-size: .875rem;
+}
+.tools-shell :is(button, input, textarea, select):focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.tools-groups {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+}
+.tools-groups > .card {
+  grid-column: 1 / -1;
+  padding: 1rem 1.125rem .5rem;
+}
+.tools-groups [data-setting-row] {
+  padding-block: .125rem;
+  overflow-wrap: anywhere;
+}
+.tools-groups [data-setting-row] + [data-setting-row] {
+  border-top: 1px solid var(--border);
+}
+.tools-groups [data-setting-row] .break-words.text-xs,
+.tools-content .card p.text-xs {
+  font-size: .8125rem;
+  line-height: 1.65;
+}
+.tools-groups [data-setting-row] .text-sm.font-medium {
+  font-size: .9375rem;
+  line-height: 1.5rem;
+  font-weight: 600;
+}
+.tools-details {
+  background: var(--side-left);
+  padding: .75rem;
+  margin: 0 0 .75rem;
+  border-radius: .75rem;
+}
+@container tools (min-width: 56rem) {
+  .tools-groups {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .tools-groups > .tools-half:has(+ .tools-half),
+  .tools-groups > .tools-half + .tools-half {
+    grid-column: auto;
+  }
+}
+@container tools (max-width: 34rem) {
+  .tools-search > div { flex-basis: 100%; }
+  .tools-groups > .card { padding-inline: .875rem; }
+}
+
+@media (width < 64rem) {
+  .tools-shell > aside > div {
+    display: flex;
+    overflow-x: auto;
+    gap: .25rem;
+    margin: .375rem .75rem 0;
+  }
+  .tools-shell > aside .bot-module-title { display: none; }
+  .tools-shell > aside .sidelist-item {
+    min-width: max-content;
+    justify-content: center;
+  }
+}
+.tools-groups [data-setting-row="motion"] { padding-block: .875rem; }

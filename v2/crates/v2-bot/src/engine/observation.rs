@@ -127,6 +127,7 @@ impl BotEngine {
     ) -> Result<ObservedFrame, EngineError> {
         // Take the previous candidate before any early return or inference
         // failure. Only consecutive usable captures can corroborate a field.
+        self.menu_repairs.clear();
         let prior_field = std::mem::take(&mut self.field_review);
         let force_ocr = force_ocr || prior_field.pending();
         let base_interval = self.cfg.timing.ocr_interval_ms.max(0) as u128;
@@ -300,7 +301,8 @@ impl BotEngine {
                     // 先剔窗口标题栏装饰词，再剔 RTSS/Afterburner 性能浮层词。
                     // 两步都只过滤 OCR 词块，不裁切图像，YOLO/像素探针坐标不变。
                     let words = Self::filter_titlebar_words(Self::correct_words(words));
-                    let words = Self::filter_perf_osd(words);
+                    let mut words = Self::filter_perf_osd(words);
+                    super::menu_labels::repair_menu_labels(&mut words, &mut self.menu_repairs);
                     self.last_words = words.clone();
                     words
                 }

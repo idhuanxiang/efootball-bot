@@ -32,7 +32,7 @@ export function ProxyUpdateDialog({
     setBusy(true);
     setError(null);
     try {
-      const res = await proxyInstall(gameDir ?? undefined);
+      const res = await proxyInstall(gameDir ?? undefined, true);
       pushToast({ title: res.message, level: "success" });
       onUpdated?.(res.message);
       onClose();
@@ -68,7 +68,7 @@ export function ProxyUpdateDialog({
           {reason}
         </p>
         <p className="mt-2 text-xs leading-relaxed" style={{ color: "var(--text-muted)" }}>
-          新版代理仅在挂机期间临时接管手柄输入，停止挂机后立即恢复真实手柄，并支持完整的系统兼容回退。
+          更新将覆盖游戏目录里的手柄代理 DLL，包括其他来源的同名文件。原有 .bak 会保留，冲突文件另存为带编号的 .bak。
         </p>
         {gameRunning ? (
           <div className="mt-3">
@@ -92,7 +92,7 @@ export function ProxyUpdateDialog({
             </GhostButton>
           ) : null}
           <AccentButton onClick={() => void onUpdate()} disabled={busy}>
-            {busy ? "正在更新…" : "立即更新代理文件"}
+            {busy ? "正在更新…" : "备份并强制更新"}
           </AccentButton>
         </div>
       </div>

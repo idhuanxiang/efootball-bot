@@ -37,7 +37,7 @@ export function diagnosticsRows({
       id: "file-log",
       section: "日志",
       title: "文件日志",
-      desc: "把运行日志写入 data/logs 文件。",
+      desc: "将运行记录保存到 data/logs 文件夹，方便排查问题。",
       keywords: "日志 文件 log",
       paths: ["FileLogEnabled"],
       render: (d, p) => (
@@ -52,7 +52,7 @@ export function diagnosticsRows({
       id: "log-retention",
       section: "日志",
       title: "日志保留",
-      desc: "超出后自动删除最早的日志文件；文件日志级别低于所选级别的不写入文件。",
+      desc: "超过保留天数或文件数量上限时，自动清理最早的日志。",
       keywords: "日志 保留 天数 文件数 log",
       paths: ["MaxLogFiles", "LogRetentionDays"],
       render: (d, p) => (
@@ -116,9 +116,9 @@ export function diagnosticsRows({
     },
     {
       id: "preview-interval",
-      section: "画面与性能",
+      section: "画面捕获",
       title: "预览刷新间隔",
-      desc: "右侧实时画面的刷新间隔，50ms ≈ 20fps。",
+      desc: "数值越小，预览刷新越快。设为 50 毫秒时，每秒最多刷新约 20 次。",
       keywords: "预览 刷新 间隔 画面 preview",
       paths: ["PreviewIntervalMs"],
       render: (d, p) => (
@@ -138,7 +138,7 @@ export function diagnosticsRows({
       id: "show-runtime-log",
       section: "日志",
       title: "显示运行日志",
-      desc: "界面上显示实时运行日志。",
+      desc: "在挂机页显示实时日志。关闭后不影响文件日志设置。",
       keywords: "日志 显示 运行 runtime",
       paths: ["ShowRuntimeLog"],
       render: (d, p) => (

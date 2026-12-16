@@ -445,19 +445,25 @@ impl Parker {
 
     /// 还原窗口到原位并清理记录（`SetWindowPos` 失败且窗口仍活着时保留记录，供下次启动兜底）。
     pub fn stop(&mut self) {
+        self.stop_checked();
+    }
+
+    pub fn stop_checked(&mut self) -> bool {
         self.stop_flag
             .store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(h) = self.watchdog.take() {
             let _ = h.join();
         }
         if !self.parked {
-            return;
+            return true;
         }
         self.parked = false;
         if self.transparent_click_through {
-            restore_click_through_window(self.hwnd, self.orig_ex_style);
-            clear_park_record(&self.data_dir);
-            return;
+            let restored = restore_click_through_window(self.hwnd, self.orig_ex_style);
+            if restored {
+                clear_park_record(&self.data_dir);
+            }
+            return restored;
         }
         use windows::Win32::UI::WindowsAndMessaging::{
             IsWindow, SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOZORDER,
@@ -476,6 +482,7 @@ impl Parker {
         if res.is_ok() || !unsafe { IsWindow(Some(self.hwnd)).as_bool() } {
             clear_park_record(&self.data_dir);
         }
+        res.is_ok()
     }
 }
 
@@ -666,7 +673,7 @@ impl RestoreOutcome {
 fn restore_click_through_window(
     hwnd: windows::Win32::Foundation::HWND,
     orig_ex_style: Option<isize>,
-) {
+) -> bool {
     use windows::Win32::Foundation::COLORREF;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, IsWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
@@ -674,19 +681,15 @@ fn restore_click_through_window(
         SWP_NOACTIVATE, WS_EX_LAYERED, WS_EX_TRANSPARENT,
     };
     if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
-        return;
+        return false;
     }
-    if ACTIVE_TRANSPARENT_HWND.load(Ordering::Acquire) == hwnd.0 as isize {
-        ACTIVE_TRANSPARENT_HWND.store(0, Ordering::Release);
-        ACTIVE_TRANSPARENT_HAS_ORIG.store(false, Ordering::Release);
-    }
-    let _ = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) };
+    let opaque = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) }.is_ok();
     let next_ex = orig_ex_style.unwrap_or_else(|| {
         let cur = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
         cur & !(WS_EX_LAYERED.0 as isize) & !(WS_EX_TRANSPARENT.0 as isize)
     });
     unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex) };
-    let _ = unsafe {
+    let refreshed = unsafe {
         SetWindowPos(
             hwnd,
             Some(HWND_TOP),
@@ -696,7 +699,19 @@ fn restore_click_through_window(
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         )
-    };
+    }.is_ok();
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    let mask = (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize;
+    if !refreshed || (style & mask) != (next_ex & mask)
+        || (style & WS_EX_LAYERED.0 as isize != 0 && !opaque)
+    {
+        return false;
+    }
+    if ACTIVE_TRANSPARENT_HWND.load(Ordering::Acquire) == hwnd.0 as isize {
+        ACTIVE_TRANSPARENT_HWND.store(0, Ordering::Release);
+        ACTIVE_TRANSPARENT_HAS_ORIG.store(false, Ordering::Release);
+    }
+    true
 }
 
 /// 崩溃钩子紧急还原：把当前透明穿透停靠的游戏窗口摘掉透明属性并恢复可见。
@@ -752,8 +767,7 @@ pub fn rescue_ghost_game_window() -> bool {
     let has_layered = (cur & (WS_EX_LAYERED.0 as isize)) != 0;
     let has_transparent = (cur & (WS_EX_TRANSPARENT.0 as isize)) != 0;
     if has_layered && has_transparent {
-        restore_click_through_window(hwnd, None);
-        return true;
+        return restore_click_through_window(hwnd, None);
     }
     false
 }
@@ -842,7 +856,9 @@ pub fn restore_from_record(data_dir: &Path) -> RestoreOutcome {
         let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
     }
     if rec.transparent_click_through {
-        restore_click_through_window(hwnd, rec.orig_ex_style);
+        if !restore_click_through_window(hwnd, rec.orig_ex_style) {
+            return RestoreOutcome::Failed("未能确认透明停靠窗口已还原，已保留恢复记录。".into());
+        }
         clear_park_record(data_dir);
         return RestoreOutcome::Restored(rec.left, rec.top);
     }

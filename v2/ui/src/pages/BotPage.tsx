@@ -1624,12 +1624,12 @@ export default function BotPage({
               ) : null}
               {railTab === "log" ? (
                 <div className="flex min-h-0 flex-1 flex-col">
-                  {/* 设置 → 挂机与日志 → 显示运行日志（C 版同名开关）。 */}
+                  {/* 设置 → 通知与日志 → 显示运行日志（C 版同名开关）。 */}
                   {(config?.ShowRuntimeLog ?? true) ? (
                     <BotRailLog tall={railTab === "log"} />
                   ) : (
                     <p className="text-xs" style={{ color: "var(--text-muted)" }}>
-                      运行日志已在设置里关闭（设置 → 挂机与日志 → 显示运行日志）。文件日志照常写入。
+                      运行日志已在设置里关闭（设置 → 通知与日志 → 显示运行日志）。文件日志照常写入。
                     </p>
                   )}
                 </div>
@@ -1680,7 +1680,7 @@ export default function BotPage({
           extra={
             <label className="mt-2 flex items-start gap-2 text-sm">
               <input type="checkbox" checked={includeScreenshot} onChange={(e) => setIncludeScreenshot(e.target.checked)} />
-              附上最近的预览截图（可能含账号信息，画面可能有延迟）
+              附上最近的游戏预览（多帧故障回放开启时最多 3 张，可能含账号信息）
             </label>
           }
           placeholder="例如：画面卡在选队界面不动…"

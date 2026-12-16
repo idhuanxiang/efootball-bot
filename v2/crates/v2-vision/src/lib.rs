@@ -246,6 +246,10 @@ pub enum FrameCaptureSource {
 /// 捕获后端统一接口：DXGI（整屏/窗口裁剪）与 WGC（窗口级）都实现它。
 /// Windows-only：Linux 上没有实现，见 [`open_capturer`]。
 pub trait Capturer {
+    /// Optional metadata for the preview saved by this very capture call.
+    /// The default never evaluates the builder or allocates a trace.
+    fn annotate_preview(&self, _build: &dyn Fn() -> String) {}
+
     /// 取一帧；超时/无新帧返回 `Ok(None)`。
     fn next_frame(&mut self, timeout_ms: u32) -> io::Result<Option<Frame>>;
     /// Capture and check the same frame. A decorator that already inspected
@@ -825,6 +829,10 @@ impl Vision {
             engine.timings.reread = reread.elapsed();
         }
         Ok(words)
+    }
+
+    pub fn small_line_reviews(&self) -> (u64, u64) {
+        self.ocr.as_ref().map_or((0, 0), |engine| engine.review_counts)
     }
 
     pub fn ocr_timings(&self) -> Option<OcrTimings> {

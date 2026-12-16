@@ -203,7 +203,22 @@ fn decode_yolo_head(
             if transposed { data[c * rows + r] } else { data[r * cols + c] }
         };
         let nc = rows.saturating_sub(4).min(num_classes);
-        for c in 0..cols {
+        // Most grid cells are background. Check contiguous class planes in
+        // groups before decoding coordinates. Preserve ties and candidate order.
+        let mut c = 0;
+        while c < cols {
+            if !transposed && score_thresh > 0.0 && c % 16 == 0 && cols - c >= 16
+                && (0..nc).all(|k| {
+                    let base = (4 + k) * cols + c;
+                    !data[base..base + 16].iter().fold(false, |hit, &s| hit | (s >= score_thresh))
+                })
+            {
+                c += 16;
+                continue;
+            }
+            let current = c;
+            c += 1;
+            let c = current;
             let mut best = 0usize;
             let mut best_s = 0f32;
             for k in 0..nc {
@@ -793,6 +808,22 @@ mod tests {
         );
         assert_eq!(dets.len(), 1);
         assert_eq!(dets[0].c, 4);
+    }
+
+    #[test]
+    fn sparse_head_preserves_ties_threshold_and_tail() {
+        let pixels = vec![0; 640 * 640 * 4];
+        let img = Bgra { data: &pixels, w: 640, h: 640, stride: 2560 };
+        let (rows, cols) = (13, 35);
+        let mut data = vec![0.0; rows * cols];
+        for (col, x, score) in [(31, 100.0, 0.75), (34, 400.0, 0.25)] {
+            for (row, value) in [(0, x), (1, 100.0), (2, 30.0), (3, 30.0), (7, score), (12, score)] {
+                data[row * cols + col] = value;
+            }
+        }
+        let dets = decode_yolo_head(&[1, rows, cols], &data, 0.25, 0.45, 1.0, 0, 0, 640, 640, &img, 9);
+        assert_eq!(dets.len(), 2);
+        assert!(dets.iter().all(|d| d.c == 3));
     }
 
     #[test]

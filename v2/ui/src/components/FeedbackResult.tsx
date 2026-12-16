@@ -9,6 +9,12 @@ export default function FeedbackResult({ report }: { report: DiagReport | Manual
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const triageHint = extractTriageHint(report.summary);
+  const status = "file_count" in report
+    ? `已生成本地反馈包（${report.file_count} 个文件，${report.screenshot_count
+        ? `含 ${report.screenshot_count} 张游戏预览图`
+        : report.screenshot_requested ? "未取得缓存截图" : "无截图"}）`
+    : report.message;
+  const hasImages = "file_count" in report ? report.screenshot_count > 0 : report.has_screenshot;
   const run = async (action: "copy" | "folder" | "issue") => {
     setBusy(true);
     setMessage("");
@@ -32,7 +38,7 @@ export default function FeedbackResult({ report }: { report: DiagReport | Manual
 
   return (
     <section aria-label="反馈结果" className="mt-3 min-w-0 space-y-2 text-sm" style={{ color: "var(--text-secondary)" }}>
-      <p role="status">{"file_count" in report ? ("已生成本地反馈包（" + report.file_count + " 个文件，无截图）") : report.message}</p>
+      <p role="status">{status}</p>
       {report.summary && (
         <div className="select-text whitespace-pre-wrap break-words rounded-lg p-3" style={{ background: "var(--side-left)" }}>
           {report.summary}
@@ -55,7 +61,7 @@ export default function FeedbackResult({ report }: { report: DiagReport | Manual
         </div>
       )}
       <p className="select-text break-all">{report.zip_path}</p>
-      <p>解压后先看 00-start-here.txt。分享前请检查隐私，程序不会自动上传。</p>
+      <p>解压后先看 00-start-here.txt。{hasImages && "最近画面见 screenshot.png，截图与识别记录见 evidence.json。"}分享前请检查隐私，程序不会自动上传。</p>
       <div className="flex flex-wrap gap-2">
         {report.summary && <GhostButton disabled={busy} onClick={() => void run("copy")}>复制摘要</GhostButton>}
         <GhostButton disabled={busy} onClick={() => void run("folder")}>定位反馈包</GhostButton>

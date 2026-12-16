@@ -145,23 +145,22 @@ function LexiconOverridesControl({
           </span>
         )}
         <GhostButton disabled={busy} onClick={() => void handleOpen()}>
-          打开/生成模板
+          打开词典文件
         </GhostButton>
         <GhostButton disabled={busy} onClick={() => void handleReload()}>
           立即重载
         </GhostButton>
         <GhostButton disabled={busy} onClick={() => void handleSync()}>
-          在线同步补丁
+          在线同步词典
         </GhostButton>
         <GhostButton disabled={busy} onClick={() => void handleReset()}>
           恢复默认
         </GhostButton>
       </span>
-      <Toggle
-        label="启动时静默同步"
-        checked={autoSync}
-        onChange={onToggleAutoSync}
-      />
+      <label className="flex flex-wrap items-center gap-2 text-sm">
+        启动时自动同步词典
+        <Toggle label="启动时自动同步词典" checked={autoSync} onChange={onToggleAutoSync} />
+      </label>
       {lexStatus?.preview && lexStatus.preview.length > 0 && (
         <details className="w-full max-w-md text-right text-xs" style={{ color: "var(--text-muted)" }}>
           <summary className="cursor-pointer select-none">查看生效词条（前 {lexStatus.preview.length} 条）</summary>
@@ -185,9 +184,9 @@ export const recognitionRows: RowDef[] = [
   // ---- 捕获与识别 F8–F10 ----
   {
     id: "capture",
-    section: "捕获与识别",
+    section: "画面捕获",
     badge: "下次启动挂机",
-    title: "画面捕获后端",
+    title: "画面捕获方式",
     desc: (
       <>
         {CAPTURE_NOTES.map((note) => (
@@ -201,7 +200,7 @@ export const recognitionRows: RowDef[] = [
     render: (d, p) => (
       <Select
         value={d.CaptureMode ?? 1}
-        ariaLabel="画面捕获后端"
+        ariaLabel="画面捕获方式"
         options={[
           { value: 1, label: "窗口捕获 / WGC（默认）" },
           { value: 0, label: "屏幕捕获 / DXGI" },
@@ -216,16 +215,16 @@ export const recognitionRows: RowDef[] = [
   },
   {
     id: "ocr-engine",
-    section: "捕获与识别",
+    section: "文字识别",
     badge: "下次启动挂机",
-    title: "GoRustOcr 模型档位",
-    desc: "GoRustOcr 是 V2 内置的 Rust 离线识别引擎。Tiny 更快、更省资源（默认）；Small 优先保障小字和长文本的识别。保存后，下次开始挂机时生效。",
-    keywords: "ocr 瞬读 flashread rust 识别 引擎 模型 离线 tiny small",
+    title: "文字识别模型（OCR）",
+    desc: "日常使用选 Tiny，速度快、占用低。小字或长文本经常漏读时，可试用 Small。下次挂机生效。",
+    keywords: "ocr gorustocr 瞬读 flashread rust 识别 引擎 模型 离线 tiny small",
     paths: ["OcrTier", "OcrTierMigrated"],
     render: (d, patch) => (
       <Dropdown
         value={String(d.OcrTier ?? 0)}
-        ariaLabel="GoRustOcr 模型档位"
+        ariaLabel="文字识别模型（OCR）"
         width={230}
         options={[
           { value: "0", label: "PP-OCRv6 Tiny（更快，默认）" },
@@ -242,8 +241,8 @@ export const recognitionRows: RowDef[] = [
   },
   {
     id: "ocr-interval",
-    section: "捕获与识别",
-    title: "OCR 识别频率",
+    section: "文字识别",
+    title: "识别间隔",
     desc: (
       <>
         {OCR_INTERVAL_NOTES.map((note) => (
@@ -252,7 +251,7 @@ export const recognitionRows: RowDef[] = [
       </>
     ),
     descText: OCR_INTERVAL_NOTES.join(" "),
-    keywords: "识别 间隔 ocr 屏幕 帧率",
+    keywords: "识别 频率 间隔 ocr 屏幕 帧率",
     paths: ["Timing.OcrIntervalMs"],
     render: (d, p) => (
       <NumberField
@@ -271,9 +270,9 @@ export const recognitionRows: RowDef[] = [
   },
   {
     id: "ocr-perf",
-    section: "捕获与识别",
+    section: "性能调节",
     title: "OCR 性能档",
-    desc: "默认检测长边上限：Tiny 800、Small 832 像素。640 档只降低文字检测分辨率，不换模型；可能提速，也可能漏读小字。保存后，下次开始挂机时生效。",
+    desc: "默认检测长边上限为 Tiny 800 像素、Small 832 像素。选 640 可降低计算量，但小字更容易漏读。下次挂机生效。",
     keywords: "ocr 性能 提速 640 检测",
     paths: ["OcrPerf.DetLimitSideLength"],
     render: (d, p) => (
@@ -294,10 +293,10 @@ export const recognitionRows: RowDef[] = [
   },
   {
     id: "desktop-smooth-mode",
-    section: "捕获与识别",
+    section: "性能调节",
     badge: "下次启动挂机",
     title: "桌面流畅优先（低占用模式）",
-    desc: "纯 CPU 推理时关闭 ONNX 忙等自旋并将推理线程上限限制为 4，可显著减轻鼠标移动或切窗口时的卡顿感；单次识别耗时可能略增（约 20~40 ms）。保存后，下次开始挂机时生效。",
+    desc: "挂机时鼠标或切换窗口卡顿，可试用此模式。仅使用 CPU 时最多用 4 个推理线程，识别可能变慢。",
     keywords: "桌面 流畅 鼠标 卡顿 低占用 兼容 模式 cpu 自旋 线程 smooth",
     paths: ["OcrPerf.DesktopSmoothMode"],
     render: (d, p) => (
@@ -314,9 +313,9 @@ export const recognitionRows: RowDef[] = [
   },
   {
     id: "lexicon-overrides",
-    section: "捕获与识别",
-    title: "外部词典与纠错覆盖",
-    desc: "在数据目录维护 lexicon-overrides.json（支持 phrase_aliases、extra_lexicon、never_rewrite），游戏微调文案时无需重新编译，支持「在线同步补丁」或手动修改后点击「立即重载」即时生效。",
+    section: "识别词典",
+    title: "自定义纠错词典",
+    desc: "在线同步会替换本地词典。手动编辑 lexicon-overrides.json 后，点「立即重载」生效。",
     keywords: "词典 热更 覆盖 lexicon overrides phrase 别名 重载 同步 补丁 在线 自动 静默 启动",
     paths: ["OcrPerf.AutoSyncLexicon"],
     render: (d, p) => (

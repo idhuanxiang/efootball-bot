@@ -190,16 +190,18 @@ fn v3_0_2_yolo_popup_samples_confirm_fast() {
         "training/benchmark/images/batch-20261214-bench__005718490031900_27184_000000000000006b.png",
     ];
 
-    let mut samples: Vec<(&str, bool)> = tracked_samples.into_iter().map(|p| (p, true)).collect();
-    samples.extend(optional_samples.into_iter().map(|p| (p, false)));
-
-    for (rel, required) in samples {
-        let path = repo.join(rel);
-        if !path.exists() {
-            assert!(!required, "required tracked YOLO popup sample missing: {}", path.display());
-            println!("skipping optional untracked sample: {rel}");
+    let private = std::env::var_os("EFB_POPUP_DIR").map(std::path::PathBuf::from);
+    let mut skipped = 0;
+    for rel in tracked_samples.into_iter().chain(optional_samples) {
+        let path = match &private {
+            Some(dir) if optional_samples.contains(&rel) => dir.join(Path::new(rel).file_name().unwrap()),
+            _ => repo.join(rel),
+        };
+        if !path.exists() && optional_samples.contains(&rel) && private.is_none() {
+            skipped += 1;
             continue;
         }
+        assert!(path.is_file(), "missing requested popup fixture: {rel}");
         let (bgra, w, h) = load_image_bgra(&path).expect("load YOLO popup sample");
         let frame = v2_vision::Frame {
             bgra,
@@ -227,15 +229,15 @@ fn v3_0_2_yolo_popup_samples_confirm_fast() {
             "{rel} should confirm fast (<=700ms), got {action:?}, page={page:?}, buttons={buttons:?}"
         );
     }
+    println!("popup fixtures: tested={}, skipped={skipped}", tracked_samples.len()+optional_samples.len()-skipped);
 }
 
 #[test]
+#[ignore = "private fixture: set EFB_WEEKLY_SAMPLE and run with --include-ignored"]
 fn r1_real_weekly_event_main_reward_done_tiny_and_small() {
-    let sample = Path::new(r"C:\Users\20603\Documents\Codex\2026-12-12\t-b\outputs\weekly-r1\weekly-event-main-reward-done.png");
-    if !sample.exists() {
-        println!("skipping local-only R1 screenshot (not present): {}", sample.display());
-        return;
-    }
+    let sample = std::env::var_os("EFB_WEEKLY_SAMPLE").expect("set EFB_WEEKLY_SAMPLE");
+    let sample = Path::new(&sample);
+    assert!(sample.is_file(), "missing weekly sample");
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let models = repo.join("src/EfootballBot/models");
     let (bgra, w, h) = load_image_bgra(sample).expect("load weekly-event-main-reward-done.png");
@@ -288,6 +290,24 @@ fn scenario_engine(id: &str, stop_after_matches: i32) -> BotEngine {
     engine.register(Box::new(StudScenario::buy()));
     assert!(engine.set_active(id), "failed to activate scenario {id}");
     engine
+}
+
+#[test]
+fn four_scenarios_reject_interrupted_confirm_sequences() {
+    for id in ["intl", "intlweekly", "intlladder", "intlstudbuy"] {
+        let mut engine = scenario_engine(id, 1);
+        let mut stale = words_obs(&["设置", "球场", "下一步"]);
+        stale.evidence_stale = true;
+        let mut black = words_obs(&[]);
+        black.mostly_black = true;
+        let mut popup = words_obs(&["确认", "取消"]);
+        popup.evidence_stale = true;
+        for obs in [&stale, &black, &black, &popup, &stale] {
+            let action = engine.tick(obs);
+            assert!(!action.is_confirm(), "{id}: {action:?}");
+            assert_eq!(engine.matches_done(), 0, "{id}");
+        }
+    }
 }
 
 struct FaultInjectingPolicy {

@@ -1,4 +1,7 @@
-import { Suspense, lazy, useState } from "react";
+import { ROW_TAB, TAB_NAMES, type SettingsTabId } from "./settings/helpers";
+import "./tools.css";
+
+import { Suspense, lazy, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { botStepOnce, fastgithubApply, fastgithubRestore, fastgithubStatus, fastgithubVerify, friendlyInvokeError, openUrl } from "../api";
 import type { BotStatus } from "../api";
@@ -28,31 +31,15 @@ function SubpageFallback() {
   );
 }
 
-/**
- * 工具页（原版版式）：左栏 设置 / 开发者 / 更新 / GitHub / 网络监测 /
- * 日志历史 / 反馈；中栏顶部子页签（设置 7 个、更新 2 个、GitHub 2 个、
- * 反馈 2 个）。内容全部复用现有页面，只按原版切分子页签：
- * 设置子页签用 SettingsPage 的行级过滤（onlySections/onlyRowIds），
- * 更新与反馈用 view 分支；FastGithub 内核（单文件 44MB）与镜像测速/
- * 设为默认按钮原版有、v2 无等价物，保持缺失、不造假功能。
- */
-export type ToolItem =
-  | "settings"
-  | "network"
-  | "diagnostics"
-  | "update";
-
-export type SettingsTab =
-  | "anti"
-  | "capture"
-  | "pad"
-  | "log";
+export type ToolItem = "settings" | "feedback" | "network" | "diagnostics" | "update";
+export type SettingsTab = SettingsTabId;
 export type NetworkTab = "ping" | "monitor" | "line" | "accel" | "speed";
-export type DiagnosticsTab = "logs" | "diag" | "issues" | "developer";
+export type DiagnosticsTab = "logs" | "developer";
 export type UpdateTab = "auto" | "log";
 
 const TOOL_ITEMS: { id: ToolItem; name: string; icon: string }[] = [
   { id: "settings", name: "设置", icon: "sliders" },
+  { id: "feedback", name: "问题反馈", icon: "chat" },
   { id: "network", name: "网络与加速", icon: "globe" },
   { id: "diagnostics", name: "诊断与日志", icon: "doc" },
   { id: "update", name: "更新", icon: "download" },
@@ -107,107 +94,25 @@ function SubTabs({
   );
 }
 
-/**
- * 设置子页签 → SettingsPage 行过滤（原版六个子页的实际内容）：
- * - 防检测：重要设定 4 行（剔掉“赛后活动任务”，它独占一个子页签）+ 全局热键 2 行
- * - 赛后活动任务：仅 post-match-activity 一行
- * - 挂机节奏：仅 idle-tap 一行
- * - 画面与性能：捕获/侧车/OCR 引擎/识别频率/性能档/预览间隔/页面动效（F1 顺序）
- * - 手柄与输入：手柄后端/接管 2 行（热键行已移到防检测，G5）
- * - 挂机与日志：启动与结束/通知与远程监控/日志各行
- * - 外观：视觉世界/窗口材质/玻璃浓度/主题/页面动效（F10，独立成组）
- */
-const SETTINGS_TABS: {
-  id: SettingsTab;
-  name: string;
-  onlySections?: string[];
-  onlyRowIds?: string[];
-  excludeRowIds?: string[];
-}[] = [
-  {
-    id: "anti",
-    name: "重要设定",
-    // C# 1.2.6 的「重要设定」一页装四组：防检测保护 / 赛后活动任务 /
-    // 挂机节奏 / 全局热键。v2 之前拆成三个页签，同一件事要在三个页签之间
-    // 来回切，页签数也比原版多。
-    onlySections: ["重要设定", "赛后活动任务", "挂机节奏", "热键"],
-  },
-  {
-    id: "capture",
-    name: "画面与性能",
-    onlyRowIds: [
-      "capture",
-      "ocr-engine",
-      "ocr-interval",
-      "ocr-perf",
-      "preview-interval",
-      "motion",
-    ],
-  },
-  {
-    id: "pad",
-    name: "手柄与输入",
-    onlyRowIds: ["pad-backend", "pad-takeover"],
-  },
-  {
-    id: "log",
-    name: "挂机与日志",
-    onlyRowIds: [
-      "auto-close",
-      "minimize-tray",
-      "notify",
-      "lan",
-      "file-log",
-      "log-retention",
-      "file-log-level",
-      "show-runtime-log",
-    ],
-  },
-];
+// 搜索跳转和实际可见行共用一份归属表。
+const SETTINGS_TABS = (Object.keys(TAB_NAMES) as SettingsTab[]).map((id) => ({
+  id,
+  name: TAB_NAMES[id],
+  onlyRowIds: Object.keys(ROW_TAB).filter((row) => ROW_TAB[row] === id),
+}));
 
-/**
- * 卡片级标题/副标题/引言（按原版卡片标题；搜索模式下不生效）：
- * - 防检测：“重要设定”卡片标题改为“防检测保护”+ 引言 bullet（C1），
- *   “热键”卡片标题改为“全局热键”+ 副标题（G5/G6）
- * - 赛后活动任务：“重要设定”卡片标题改为“赛后活动任务”+ 副标题（D1/D2）
- * - 挂机节奏：“挂机节奏”卡片副标题（E1）
- * - 挂机与日志：“启动与结束”→“结束行为”、“日志与预览”→“日志”（H2）
- */
 const SETTINGS_CARD_META: Record<
   SettingsTab,
   Record<string, { title?: string; sub?: string; intro?: ReactNode }>
 > = {
-  anti: {
-    重要设定: {
-      title: "防检测保护",
-      intro: (
-        <>
-          • 封号风险来自服务端
-          <span style={{ color: "var(--warn)" }}>行为检测</span>
-          （7×24 在线、恒定节奏），与窗口摆放无关；三项保护建议保持开启
-        </>
-      ),
-    },
-    赛后活动任务: {
-      title: "赛后活动任务",
-      sub: "比赛结束后 / 开始前会出现的全屏活动地图（活动名与图标每周随服务器推送变化）",
-    },
-    挂机节奏: { sub: "比赛中挂机点按的间隔区间" },
-    热键: {
-      title: "全局热键",
-      sub: "单热键：第一次暂停，第二次终止；游戏全屏时也能响应",
-    },
+  anti: { 热键: { title: "全局热键" } },
+  tasks: {
+    结束行为: { title: "任务完成后" },
+    赛后活动任务: { title: "赛后活动" },
   },
   capture: {},
   pad: {},
-  log: {
-    结束行为: {
-      sub: "流程全部走完后程序做什么；与「完成后自动关闭」同时开启时以后者为准",
-    },
-    日志: {
-      sub: "所有改动自动保存。文件日志全量落盘，界面上的日志卡只做显示过滤",
-    },
-  },
+  log: {},
 };
 
 /** 开发者 > 单步排障（试走一步）：挂机暂停时点一下，只对当前画面做一拍「观察 + 决策」。 */
@@ -289,6 +194,10 @@ export default function ToolsPage({
   onGoUpdate: () => void;
 }) {
   const [focusSettingRowId, setFocusSettingRowId] = useState<string | null>(null);
+  const scroller = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    scroller.current?.scrollTo(0, 0);
+  }, [item, settingsTab, networkTab, diagnosticsTab, updateTab]);
   const settingsTabDef =
     SETTINGS_TABS.find((t) => t.id === settingsTab) ?? SETTINGS_TABS[0];
 
@@ -324,8 +233,8 @@ export default function ToolsPage({
   };
 
   return (
-    <div className="flex h-full min-h-0 flex-col lg:flex-row">
-      {/* 左栏：工具（196px 全高停靠，只列本页 7 项；选中为淡底+左竖条） */}
+    <div className="tools-shell flex h-full min-h-0 flex-col lg:flex-row">
+      {/* 宽屏侧栏，窄屏横向导航 */}
       <SideList
         title="工具"
         compact
@@ -366,8 +275,6 @@ export default function ToolsPage({
             label="诊断与日志子页签"
             tabs={[
               { id: "logs", name: "日志文件" },
-              { id: "diag", name: "诊断报告" },
-              { id: "issues", name: "问题反馈" },
               { id: "developer", name: "开发者工具" },
             ]}
             active={diagnosticsTab}
@@ -386,14 +293,12 @@ export default function ToolsPage({
           />
         ) : null}
 
-        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-[18px]">
+        <div ref={scroller} className="tools-content min-h-0 flex-1 overflow-y-auto px-5 py-4">
           <Suspense fallback={<SubpageFallback />}>
             <div className="flex min-w-0 flex-col gap-3">
           {item === "settings" ? (
             <SettingsPage
-              onlySections={settingsTabDef.onlySections ?? null}
               onlyRowIds={settingsTabDef.onlyRowIds ?? null}
-              excludeRowIds={settingsTabDef.excludeRowIds ?? null}
               cardMeta={SETTINGS_CARD_META[settingsTab]}
               focusRowId={focusSettingRowId}
               onFocusRowHandled={() => setFocusSettingRowId(null)}
@@ -403,6 +308,8 @@ export default function ToolsPage({
               }}
             />
           ) : null}
+
+          {item === "feedback" ? <FeedbackPage /> : null}
 
           {item === "update" ? (
             updateTab === "auto" ? (
@@ -505,10 +412,6 @@ export default function ToolsPage({
           {item === "diagnostics" ? (
             diagnosticsTab === "logs" ? (
               <LogViewerPage />
-            ) : diagnosticsTab === "diag" ? (
-              <FeedbackPage view="diag" />
-            ) : diagnosticsTab === "issues" ? (
-              <FeedbackPage view="issues" />
             ) : (
               <>
                 <StepCard />

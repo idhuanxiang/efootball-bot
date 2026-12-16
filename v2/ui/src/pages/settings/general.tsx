@@ -1,11 +1,16 @@
 import { useRef, useState } from "react";
-import { exportConfigSanitized, friendlyInvokeError, importConfigJson } from "../../api";
+import { friendlyInvokeError } from "../../api";
 import { recognitionRows } from "./recognition";
 import { GhostButton, NumberField, Toggle } from "../../components/ui";
 import type { RowDef } from "./helpers";
 import { DecimalField, Select, TextInput } from "./fields";
 
-function ConfigBackupControl() {
+interface ConfigTransfer {
+  exportSettings: () => Promise<string>;
+  importSettings: (file: File) => Promise<string>;
+}
+
+function ConfigBackupControl({ exportSettings, importSettings }: ConfigTransfer) {
   const [msg, setMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -13,7 +18,7 @@ function ConfigBackupControl() {
   const handleExport = async () => {
     setBusy(true);
     try {
-      const json = await exportConfigSanitized();
+      const json = await exportSettings();
       const blob = new Blob([json], { type: "application/json;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -21,7 +26,7 @@ function ConfigBackupControl() {
       a.download = "efootball-bot-config-sanitized.json";
       a.click();
       URL.revokeObjectURL(url);
-      setMsg("已导出脱敏配置（Webhook 与 LAN 令牌已自动清除）");
+      setMsg("导出文件不含通知地址和局域网监控令牌。");
     } catch (err) {
       setMsg(friendlyInvokeError(err));
     } finally {
@@ -32,9 +37,7 @@ function ConfigBackupControl() {
   const handleImport = async (file: File) => {
     setBusy(true);
     try {
-      const text = await file.text();
-      const res = await importConfigJson(text);
-      setMsg(res.message);
+      setMsg(await importSettings(file));
     } catch (err) {
       setMsg(friendlyInvokeError(err));
     } finally {
@@ -72,30 +75,32 @@ function ConfigBackupControl() {
   );
 }
 
-export const generalRows: RowDef[] = [
+export const generalRows = (transfer: ConfigTransfer): RowDef[] => [
   // ---- 重要设定 F1–F5 ----
   {
     id: "background-parking",
-    section: "重要设定",
+    section: "窗口与后台",
     title: "后台停靠",
-    desc: "挂机时窗口整体移出屏幕，停止时自动还原（异常退出下次启动也会还原）。",
+    desc: "挂机时将游戏窗口移到屏幕外。停止时自动还原，异常退出后会在下次启动时尝试还原。",
     badge: "建议保持",
     warn: "全屏模式无法移出，请用无边框窗口",
     keywords: "后台 停靠 移出屏幕 透明穿透 background parking",
     paths: ["BackgroundParking.Enabled", "BackgroundParking.TransparentClickThrough"],
     render: (d, p) => (
-      <span className="flex min-w-0 max-w-full flex-col items-end gap-2">
+      <Toggle
+        label="后台停靠"
+        checked={d.BackgroundParking?.Enabled ?? true}
+        onChange={(v) =>
+          p((c) => {
+            c.BackgroundParking = { ...(c.BackgroundParking ?? {}), Enabled: v };
+          })
+        }
+      />
+    ),
+    details: (d, p) => (d.BackgroundParking?.Enabled ?? true) && (
+      <div className="tools-details flex flex-wrap items-center justify-between gap-3 text-sm">
+        <span>透明穿透停靠 <span className="text-xs text-mut">实验功能 · 仅支持 WGC。持续黑屏时自动退出停靠。</span></span>
         <Toggle
-          label="后台停靠"
-          checked={d.BackgroundParking?.Enabled ?? true}
-          onChange={(v) =>
-            p((c) => {
-              c.BackgroundParking = { ...(c.BackgroundParking ?? {}), Enabled: v };
-            })
-          }
-        />
-        {(d.BackgroundParking?.Enabled ?? true) && (
-          <Toggle
             label="透明穿透停靠（实验性，不移窗、减少 Win11 恢复白边，需 WGC）"
             checked={d.BackgroundParking?.TransparentClickThrough ?? false}
             onChange={(v) =>
@@ -107,15 +112,14 @@ export const generalRows: RowDef[] = [
               })
             }
           />
-        )}
-      </span>
+      </div>
     ),
   },
   {
     id: "menu-input-pace",
-    section: "重要设定",
+    section: "按键响应",
     title: "按键模式",
-    desc: "丝滑（默认）保持原速度。稳定在菜单按键松开后多等 100 毫秒，不影响比赛中按键。",
+    desc: "菜单容易跳过选项时，选「稳定」。每次松开菜单按键后多等 100 毫秒，比赛中按键速度不变。",
     keywords: "丝滑 稳定 低帧率 按键 间隔 菜单",
     paths: ["Timing.MenuInputPace"],
     render: (d, p) => (
@@ -137,10 +141,10 @@ export const generalRows: RowDef[] = [
   },
   {
     id: "compat-mode",
-    section: "重要设定",
+    section: "界面与兼容性",
     title: "兼容模式",
-    desc: "老电脑、集显或低帧率（30 帧）挂机时开启：难度确认等页面转换核验等待更久，避免误判停机。核验成功即提前退出，快机开不开都不影响速度。",
-    keywords: "兼容 老电脑 集显 低帧率 30帧 省电 慢机 compat",
+    desc: "游戏加载较慢时建议开启。切换页面时会多等一会儿，连续黑屏的等待时间从 12 秒延长到 24 秒。",
+    keywords: "兼容 黑帧 黑屏 加载 老电脑 集显 低帧率 30帧 省电 慢机 compat",
     paths: ["Timing.CompatMode"],
     render: (d, p) => (
       <Toggle
@@ -156,9 +160,9 @@ export const generalRows: RowDef[] = [
   },
   {
     id: "human-pacing",
-    section: "重要设定",
-    title: "拟人节奏：按键时长/间隔对数正态随机化",
-    desc: "按键时长/间隔按真人节奏随机化，并随机插入「犹豫」停顿，消除恒定节奏这一机器签名。",
+    section: "按键响应",
+    title: "拟人节奏",
+    desc: "随机调整按键时长和间隔，偶尔短暂停顿。",
     badge: "建议保持",
     keywords: "拟人 节奏 抖动 human pacing",
     paths: ["Timing.HumanPacingEnabled"],
@@ -176,26 +180,26 @@ export const generalRows: RowDef[] = [
   },
   {
     id: "schedule",
-    section: "重要设定",
+    section: "运行计划",
     title: "作息调度",
-    stack: true,
-    desc: "只在活跃时段挂机，每日累计到上限自动休息；启停时间每日随机漂移，运行中会随机短暂离开。支持跨午夜时段（如 22:00–02:00）；到点自动暂停/恢复，无需人工干预。",
+    desc: "按时段自动暂停和恢复，可跨午夜。达到每日上限后休息，启停时间会随机偏移。",
     badge: "建议开启",
     keywords: "作息 调度 时间 上限 漂移 schedule 休息",
     paths: ["Schedule.Enabled", "Schedule.StartTime", "Schedule.EndTime", "Schedule.DailyCapHours", "Schedule.DriftMinutes"],
     render: (d, p) => (
-      <span className="flex min-w-0 max-w-full flex-col items-end gap-2">
-        <Toggle
-          label="作息调度"
-          checked={d.Schedule?.Enabled ?? false}
-          onChange={(v) =>
-            p((c) => {
-              c.Schedule = { ...(c.Schedule ?? {}), Enabled: v };
-            })
-          }
-        />
-        <span className="flex flex-wrap items-center gap-x-3 gap-y-2 text-sm">
-          <span className="flex items-center gap-1">
+      <Toggle
+        label="作息调度"
+        checked={d.Schedule?.Enabled ?? false}
+        onChange={(v) =>
+          p((c) => {
+            c.Schedule = { ...(c.Schedule ?? {}), Enabled: v };
+          })
+        }
+      />
+    ),
+    details: (d, p) => d.Schedule?.Enabled && (
+      <span className="tools-details flex flex-wrap items-center gap-x-4 gap-y-3 text-sm">
+          <span className="flex flex-wrap items-center gap-1">
             <span style={{ color: "var(--text-muted)" }}>活跃时段</span>
             <TextInput
               value={d.Schedule?.StartTime ?? "09:00"}
@@ -221,7 +225,7 @@ export const generalRows: RowDef[] = [
               }
             />
           </span>
-          <span className="flex items-center gap-1">
+          <span className="flex flex-wrap items-center gap-1">
             <span style={{ color: "var(--text-muted)" }}>每日上限</span>
             <DecimalField
               value={d.Schedule?.DailyCapHours ?? 6}
@@ -236,7 +240,7 @@ export const generalRows: RowDef[] = [
               }
             />
           </span>
-          <span className="flex items-center gap-1">
+          <span className="flex flex-wrap items-center gap-1">
             <span style={{ color: "var(--text-muted)" }}>启停漂移</span>
             <NumberField
               value={d.Schedule?.DriftMinutes ?? 20}
@@ -252,23 +256,13 @@ export const generalRows: RowDef[] = [
             />
           </span>
         </span>
-      </span>
     ),
   },
   {
     id: "virtual-display-park",
-    section: "重要设定",
+    section: "窗口与后台",
     title: "虚拟显示器后台",
-    desc: (
-      <>
-        游戏跑在
-        <span style={{ color: "var(--warn)" }}>控制台会话</span>
-        （非远程登录，游戏不拒绝），渲染/捕获/手柄全部正常，物理屏幕完全看不到。
-        仅测试版构建生效，正式版忽略该项；首次使用需安装 WHQL 签名的虚拟显示器驱动（自动静默安装）。
-      </>
-    ),
-    descText:
-      "游戏跑在控制台会话（非远程登录，游戏不拒绝），渲染/捕获/手柄全部正常，物理屏幕完全看不到。仅测试版构建生效，正式版忽略该项；首次使用需安装 WHQL 签名的虚拟显示器驱动（自动静默安装）。",
+    desc: "在虚拟显示器中运行游戏，需本机控制台会话。首次使用会自动安装签名驱动，正式版不生效。",
     badge: "仅测试版",
     keywords: "虚拟显示器 后台 virtual display",
     paths: ["VirtualDisplayPark.Enabled"],
@@ -287,8 +281,8 @@ export const generalRows: RowDef[] = [
   {
     id: "post-match-activity",
     section: "赛后活动任务",
-    title: "自动完成（推进）周任务",
-    desc: "开启后在活动地图上按 Y 回初始位置 → ↑ → 下一步，循环左侧小图标旁的数字次数并领取奖励后退出；关闭（默认）时只执行退出（→ 下一步），不推进任何任务。",
+    title: "自动推进周任务",
+    desc: "在活动地图上推进周任务并领取奖励。关闭时直接退出地图。",
     keywords: "赛后 活动 任务 周任务 post match activity",
     paths: ["PostMatchActivity.AutoAdvanceWeeklyTasks"],
     render: (d, p) => (
@@ -308,7 +302,7 @@ export const generalRows: RowDef[] = [
     id: "idle-tap",
     section: "挂机节奏",
     title: "比赛中点按间隔",
-    desc: "越小点得越勤，越大越像真人；必须立即响应的按钮不受影响。",
+    desc: "间隔越短，点按越频繁。需要立即响应的操作不受影响。",
     keywords: "点按 间隔 比赛 idle tap",
     paths: ["Timing.IdleTapMinMs", "Timing.IdleTapMaxMs"],
     render: (d, p) => (
@@ -394,13 +388,13 @@ export const generalRows: RowDef[] = [
   {
     id: "auto-close",
     section: "结束行为",
-    title: "完成后自动关闭",
-    desc: "挂机全部完成后自动关闭程序。",
+    title: "完成后退出助手",
+    desc: "达到目标后退出助手。同时开启最小化到托盘时，优先退出助手。",
     keywords: "关闭 完成 结束 自动 close",
     paths: ["AutoCloseWhenDone"],
     render: (d, p) => (
       <Toggle
-        label="完成后自动关闭"
+        label="完成后退出助手"
         checked={d.AutoCloseWhenDone ?? false}
         onChange={(v) => p((c) => { c.AutoCloseWhenDone = v; })}
       />
@@ -410,7 +404,7 @@ export const generalRows: RowDef[] = [
     id: "minimize-tray",
     section: "结束行为",
     title: "结束后最小化到托盘",
-    desc: "达标停机后将窗口最小化到系统托盘。",
+    desc: "达到目标后将助手收起到系统托盘。若选择退出助手、睡眠或关机，此项不生效。",
     keywords: "托盘 最小化 结束 tray minimize",
     paths: ["MinimizeToTrayOnDone"],
     render: (d, p) => (
@@ -425,7 +419,7 @@ export const generalRows: RowDef[] = [
     id: "close-game-done",
     section: "结束行为",
     title: "完成后关闭游戏",
-    desc: "挂机达标自动停止后，顺带关闭 eFootball 游戏进程。",
+    desc: "达到目标后关闭 eFootball。手动停止挂机不会关闭游戏。",
     keywords: "关闭 游戏 结束 退出 通宵 game close",
     paths: ["CloseGameWhenDone"],
     render: (d, p) => (
@@ -440,7 +434,7 @@ export const generalRows: RowDef[] = [
     id: "power-action-done",
     section: "结束行为",
     title: "完成后电源动作",
-    desc: "挂机达标自动停止后执行 60 秒倒计时睡眠或关机（关机倒计时内可用 shutdown /a 取消）。",
+    desc: "达到目标后倒计时 60 秒，再让电脑睡眠或关机。请提前保存其他工作。",
     keywords: "关机 睡眠 电源 通宵 完成 结束 shutdown sleep",
     paths: ["PowerActionWhenDone"],
     render: (d, p) => (
@@ -458,10 +452,10 @@ export const generalRows: RowDef[] = [
   },
   {
     id: "config-backup",
-    section: "结束行为",
+    section: "配置管理",
     title: "配置导出与导入",
-    desc: "导出配置会自动清除 Webhook 与 LAN 令牌方便换机或分享；导入时会校验格式、备份旧配置并保留本机私密字段。",
+    desc: "导出文件不含 Webhook 地址和监控令牌。导入会先备份当前配置，再替换设置并保留本机地址和令牌。",
     keywords: "导出 导入 备份 迁移 配置 json backup export import",
-    render: () => <ConfigBackupControl />,
+    render: () => <ConfigBackupControl {...transfer} />,
   },
 ];

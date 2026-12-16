@@ -1908,6 +1908,21 @@ impl Scenario for MyLeagueScenario {
                 || self.item_aim.polls > 0))
     }
 
+    fn accepts_item_charge(&self, price: u32, cfg: &AppConfig) -> bool {
+        let Some(target) = &self.pending_target else { return false; };
+        if self.phase != PurchasePhase::Buying || self.insufficient_points
+            || self.purchase_satisfied || !Self::configured_items(cfg).contains(target)
+        {
+            return false;
+        }
+        match expected_item_row(target) {
+            4 => price == 3_000,
+            5 => price == 6_000,
+            6 => price == 9_000,
+            _ => true,
+        }
+    }
+
     fn suppress_popup_brain(&self, obs: &Observation) -> bool {
         self.difficulty_launch_deadline.is_some()
             || self.item_dialog_deadline.is_some_and(|deadline| Instant::now() < deadline)

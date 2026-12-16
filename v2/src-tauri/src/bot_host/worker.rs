@@ -1071,6 +1071,8 @@ fn worker_loop_windows_tick(
     let mut recorder = checkpoint::Recorder::new(tick.collection.is_none() && lock(state).rotation_owner.is_none());
     let mut last_step_errored = false;
     let mut consecutive_tick_errors: u32 = 0;
+    let mut compat_mode = lock(engine).as_ref().is_some_and(|e| e.config().timing.compat_mode);
+    let mut verifying_unpark = false;
     // G31 心跳：每 30 分钟写一行（只写文件，不进内存环），定位死亡时间。
     let mut last_heartbeat = Instant::now();
     let reason = loop {
@@ -1153,16 +1155,39 @@ fn worker_loop_windows_tick(
         // 持续收到黑帧不等于捕获正常。短暂过场仍由引擎安全等待；
         // 超时才走同一套重建节流与熔断，避免一直显示运行中。
         let polled = tick.capturer.take_poll_attempt();
-        let (no_frames, persistent_black) = tick
+        // 低帧率设备的加载过场可能持续数秒。只有持续收到黑帧才延长等待，
+        // 断流、窗口更换和进程退出仍走各自的恢复路径。
+        let black_timeout = frame_ring::black_timeout(compat_mode, verifying_unpark);
+        let (no_frames, mut persistent_black) = tick
             .stale
             .lock()
             .map(|mut s| {
                 if !polled && !tick.rebind_required {
                     s.note_frame(now);
                 }
-                (s.is_stale(now), s.has_persistent_black())
+                (s.is_stale(now), s.has_persistent_black(black_timeout))
             })
             .unwrap_or_default();
+        if persistent_black && !no_frames && !tick.rebind_required
+            && matches!(tick.park_target, parker::ParkTarget::TransparentClickThrough)
+        {
+            if let Some(mut parked) = tick.parker.take() {
+                tick.blind_unparked = true;
+                if parked.stop_checked() {
+                    verifying_unpark = true;
+                    lock(state).push_log("info", format!(
+                        "透明穿透停靠期间连续黑屏 {} 秒。本次挂机已关闭停靠，正在检查画面。",
+                        black_timeout.as_secs()
+                    ));
+                    if let Ok(mut stale) = tick.stale.lock() {
+                        stale.note_frame(Instant::now());
+                    }
+                    persistent_black = false;
+                } else {
+                    lock(state).push_log("warn", "透明穿透停靠后持续黑屏，未能确认窗口已还原。请检查游戏窗口。");
+                }
+            }
+        }
         let ready = tick.capture_retry.ready(now);
         let menu_stall = ready && tick.collection.is_none()
             && lock(engine).as_mut().is_some_and(BotEngine::take_capture_reopen_request);
@@ -1351,6 +1376,7 @@ fn worker_loop_windows_tick(
                 hard_case = e.take_hard_case();
                 checkpoint_update = recorder.snapshot(e);
                 reload_requested = e.take_vision_reload_request();
+                compat_mode = e.config().timing.compat_mode;
                 let park_restore = e.take_park_restore_request();
                 let dump = e.take_failure_dump_request();
                 // 停机原因（用户可读）。只在真的停机那一拍取一次，
@@ -1439,23 +1465,13 @@ fn worker_loop_windows_tick(
                     format!("比赛开始（累计开赛 {} 场）", counters.9),
                 );
             }
-            // G24：契约 4 触发 → 还原停靠（盲视/黑帧），本会话不再重停靠；
-            // 普通 WGC 屏外停靠允许过场黑屏不误退，但实验性透明穿透停靠出现连续黑帧时自动还原。
-            let transparent_park =
-                matches!(tick.park_target, parker::ParkTarget::TransparentClickThrough);
-            if park_restore && (!tick.backend_wgc || transparent_park) {
-                if let Some(p) = tick.parker.take() {
-                    drop(p);
-                    tick.blind_unparked = true;
-                    lock(state).push_log(
-                        if transparent_park { "warn" } else { "info" },
-                        if transparent_park {
-                            "透明穿透停靠出现连续黑帧：已自动还原游戏窗口（本会话不再透明穿透停靠，建议切回普通屏外停靠）"
-                        } else {
-                            "停靠盲视：已还原游戏窗口（本会话不再停靠）"
-                        },
-                    );
-                }
+            // 透明穿透只使用上面的持续黑帧计时，避免三次慢采样提前解除停靠。
+            if park_restore && !tick.backend_wgc
+                && !matches!(tick.park_target, parker::ParkTarget::TransparentClickThrough)
+                && tick.parker.take().is_some()
+            {
+                tick.blind_unparked = true;
+                lock(state).push_log("info", "持续黑屏，本次挂机已关闭后台停靠。");
             }
             // G39 + G25-②: snapshot only. PNG encoding and all disk I/O
             // occur on the bounded diagnostic writer, even during a fault.
@@ -1549,6 +1565,10 @@ fn worker_loop_windows_tick(
                 // G24：停靠盲视看门狗（每拍检查，间隔 ≥1s 才计一次）。
                 let fresh_frame_black = tick.capturer.take_frame_black();
                 if fresh_frame_black == Some(false) {
+                    if verifying_unpark {
+                        verifying_unpark = false;
+                        lock(state).push_log("info", "游戏画面已恢复。本次挂机不再停靠，下次启动仍按原设置运行。");
+                    }
                     tick.last_hwnd_gone = None;
                     tick.capture_retry.recovered();
                     if capture_pending && !tick.rebind_required {
@@ -1557,6 +1577,7 @@ fn worker_loop_windows_tick(
                 }
                 if tick.parker.is_some()
                     && !tick.backend_wgc
+                    && !matches!(tick.park_target, parker::ParkTarget::TransparentClickThrough)
                     && !tick.blind_unparked
                     && fresh_frame_black
                         .is_some_and(|black| tick.blind.observe(true, false, black, now))

@@ -186,6 +186,7 @@ export function setByPath(obj: AppConfig, path: string, value: unknown): void {
 /** 设置子页签 id（与 ToolsPage 的 SettingsTab 同构；跳转用）。 */
 export type SettingsTabId =
   | "anti"
+  | "tasks"
   | "capture"
   | "pad"
   | "log";
@@ -193,14 +194,23 @@ export type SettingsTabId =
 /** 行 → 所属子页签（B2 全局搜索命中后“前往「X」”用；无页签的行不跳转）。 */
 export const ROW_TAB: Record<string, SettingsTabId> = {
   "background-parking": "anti",
-  "human-pacing": "anti",
-  schedule: "anti",
+  "compat-mode": "anti",
+  "config-backup": "anti",
+  "menu-input-pace": "pad",
+  "human-pacing": "pad",
+  "tap-hold": "pad",
+  "tap-gap": "pad",
+  schedule: "tasks",
+  "auto-close": "tasks",
+  "minimize-tray": "tasks",
+  "close-game-done": "tasks",
+  "power-action-done": "tasks",
   "virtual-display-park": "anti",
   "hotkey-enabled": "anti",
   "hotkey-main": "anti",
   "hotkey-resume": "anti",
-  "post-match-activity": "anti",
-  "idle-tap": "anti",
+  "post-match-activity": "tasks",
+  "idle-tap": "tasks",
   capture: "capture",
   "ocr-engine": "capture",
   "ocr-interval": "capture",
@@ -208,11 +218,10 @@ export const ROW_TAB: Record<string, SettingsTabId> = {
   "desktop-smooth-mode": "capture",
   "lexicon-overrides": "capture",
   "preview-interval": "capture",
-  motion: "capture",
+  motion: "anti",
   "pad-backend": "pad",
   "pad-takeover": "pad",
-  "auto-close": "log",
-  "minimize-tray": "log",
+
   notify: "log",
   lan: "log",
   "file-log": "log",
@@ -222,10 +231,11 @@ export const ROW_TAB: Record<string, SettingsTabId> = {
 };
 
 export const TAB_NAMES: Record<SettingsTabId, string> = {
-  anti: "重要设定",
-  capture: "画面与性能",
+  anti: "通用",
+  tasks: "作息与任务",
+  capture: "画面与识别",
   pad: "手柄与输入",
-  log: "挂机与日志",
+  log: "通知与日志",
 };
 
 export interface RowDef {
@@ -242,6 +252,7 @@ export interface RowDef {
   warn?: string;
   /** 宽表单条目：说明在上、控件在下（C# 版整块卡片形态）。 */
   stack?: boolean;
+  details?: RowDef["render"];
   keywords: string;
   /** 参与 dirty 比较与恢复默认的配置路径（点分，如 Timing.HumanPacingEnabled）。 */
   paths?: string[];

@@ -3,6 +3,8 @@ import type { ReactNode } from "react";
 import {
   friendlyInvokeError,
   getConfig,
+  exportConfigSanitized,
+  importConfigJson,
   listLogFiles,
   manualSampleStatus,
   notifyTest,
@@ -78,8 +80,7 @@ export default function SettingsPage({
   onlyRowIds?: string[] | null;
   excludeRowIds?: string[] | null;
   /**
-   * 卡片级标题/副标题/引言覆盖（按原版卡片标题，如防检测页签的
-   * “重要设定”卡片标题改为“防检测保护”；搜索模式下不生效）。
+   * 分组标题及说明仅在当前页签生效。
    */
   cardMeta?: Record<string, { title?: string; sub?: string; intro?: ReactNode }> | null;
   /** J4：开发者/更新页不显示搜索行（保存行保留，页内编辑仍可保存）。 */
@@ -94,6 +95,8 @@ export default function SettingsPage({
   const { mode: motionMode, setMode: setMotionMode } = useMotion();
   const { pushToast } = useToast();
   const [draft, setDraft] = useState<AppConfig | null>(null);
+  // 自动保存会更新 snapshot；筛选使用本次打开设置时的配置。
+  const [openedConfig, setOpenedConfig] = useState<AppConfig | null>(null);
   const [snapshot, setSnapshot] = useState<AppConfig | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saveMsg, setSaveMsg] = useState<string | null>(null);
@@ -124,7 +127,8 @@ export default function SettingsPage({
   const [logFolderMsg, setLogFolderMsg] = useState<string | null>(null);
   const [logFolderBusy, setLogFolderBusy] = useState(false);
 
-  const load = useCallback(async () => {
+  const [transferring, setTransferring] = useState(false);
+  const load = useCallback(async (afterImport = false) => {
     // P2-31：先等上一页卸载时刷出的保存落盘，再读盘（见 saveSettled）。
     // 保存链可能在等待期间又续一轮（如防抖窗口内又改了一笔触发补保存），
     // 所以循环等到信号不再变化为止；失败的保存也会 resolve，见 save()。
@@ -141,6 +145,7 @@ export default function SettingsPage({
           ? mergeDirty(cfg, cachedSnapshot, cachedDraft)
           : cfg;
       setDraft(next);
+      setOpenedConfig(structuredClone(cfg));
       setSnapshot(structuredClone(cfg));
       setLoadError(null);
       // 配置里的主题与动效和本地同步（配置为准，只在不一致时应用一次）。
@@ -159,7 +164,8 @@ export default function SettingsPage({
       const vk = cfg.Hotkey?.VirtualKey;
       if (typeof vk === "number") setHotkeyText(keyName(vk));
     } catch (err) {
-      setLoadError(friendlyInvokeError(err));
+      if (afterImport) setDraft(null);
+      setLoadError((afterImport ? "配置已导入，但界面未能刷新。请重试读取。" : "") + friendlyInvokeError(err));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -406,16 +412,52 @@ export default function SettingsPage({
   const saveIfDirtyRef = useRef(saveIfDirty);
   saveIfDirtyRef.current = saveIfDirty;
 
+  const transfer = useMemo(() => {
+    const flush = async () => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      if (!(await saveIfDirtyRef.current())) {
+        throw new Error("当前设置未能保存，已取消操作。请检查设置后重试。");
+      }
+    };
+    return {
+      exportSettings: async () => {
+        await flush();
+        return exportConfigSanitized();
+      },
+      importSettings: async (file: File) => {
+        setTransferring(true);
+        try {
+          const text = await file.text();
+          await flush();
+          const pending = importConfigJson(text);
+          // 切页后重新打开设置也要等本次导入完成，再读取配置。
+          saveSettled = pending.then(() => {}, () => {});
+          const result = await pending;
+          if (!result.ok) throw new Error(result.message);
+          cachedDraft = null;
+          cachedSnapshot = null;
+          await load(true);
+          return result.message;
+        } finally {
+          setTransferring(false);
+        }
+      },
+    };
+  }, [load]);
+
   const isDirty = useCallback(
     (row: RowDef): boolean => {
-      if (!draft || !snapshot || !row.paths) return false;
+      if (!draft || !openedConfig || !row.paths) return false;
       return row.paths.some(
         (p) =>
           JSON.stringify(getByPath(draft, p)) !==
-          JSON.stringify(getByPath(snapshot, p)),
+          JSON.stringify(getByPath(openedConfig, p)),
       );
     },
-    [draft, snapshot],
+    [draft, openedConfig],
   );
 
   const resetRow = useCallback(
@@ -557,7 +599,7 @@ export default function SettingsPage({
 
   const rows: RowDef[] = useMemo(
     () => [
-      ...generalRows,
+      ...generalRows(transfer),
       ...controllerRows({
         padStatus,
         padMsg,
@@ -605,7 +647,7 @@ export default function SettingsPage({
     ],
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [
-      hotkeyText, hotkeyInvalid, capturing, captureMsg,
+      transfer, hotkeyText, hotkeyInvalid, capturing, captureMsg,
       padStatus, padMsg, padBusy, gameDir,
       notifyMsg, notifyBusy, samplingMsg, samplingBusy, manualSampleBusy, manualSampleState,
       logFolderMsg, logFolderBusy,
@@ -617,7 +659,7 @@ export default function SettingsPage({
     () => [
       {
         id: "motion",
-        section: "画面与性能",
+        section: "界面与兼容性",
         title: "页面动效",
         desc: "三档可选：跟随系统 / 强制开启 / 强制关闭。",
         keywords: "减弱动态 动画 动效 motion 动画开关",
@@ -643,14 +685,9 @@ export default function SettingsPage({
     [debouncedQuery],
   );
 
-  const dirtyCount = useMemo(
-    () => (draft && snapshot ? allRows.filter((r) => isDirty(r)).length : 0),
-    [allRows, draft, snapshot, isDirty],
-  );
-
   const searching = tokens.length > 0;
 
-  const visibleRows = useMemo(() => {
+  const scopedRows = useMemo(() => {
     let list = allRows;
     // B2：搜索命中时忽略页签过滤（onlySections / onlyRowIds /
     // excludeRowIds / sectionOnly），搜全量行；否则按页签过滤。
@@ -664,15 +701,18 @@ export default function SettingsPage({
       if (sectionOnly) list = list.filter((r) => r.section === sectionOnly);
     }
     if (draft) list = list.filter((r) => !r.show || r.show(draft));
-    if (showDirtyOnly) list = list.filter((r) => isDirty(r));
     if (!searching) return list;
     return list.filter((r) => {
       const descText =
         r.descText ?? (typeof r.desc === "string" ? r.desc : "");
-      const hay = `${r.section} ${r.title} ${descText} ${r.keywords}`.toLowerCase();
+      const hay = `${TAB_NAMES[ROW_TAB[r.id]] ?? ""} ${r.section} ${r.title} ${descText} ${r.keywords}`.toLowerCase();
       return tokens.every((t) => hay.includes(t));
     });
-  }, [allRows, tokens, searching, showDirtyOnly, sectionOnly, draft, isDirty, onlySections, onlyRowIds, excludeRowIds]);
+  }, [allRows, tokens, searching, sectionOnly, draft, onlySections, onlyRowIds, excludeRowIds]);
+
+  const modifiedRows = useMemo(() => scopedRows.filter(isDirty), [scopedRows, isDirty]);
+  const dirtyCount = modifiedRows.length;
+  const visibleRows = showDirtyOnly ? modifiedRows : scopedRows;
 
   const sections = useMemo(() => {
     const order: string[] = [];
@@ -713,30 +753,33 @@ export default function SettingsPage({
   return (
     <PageContainer>
       {!onlySections && <SettingsApplyStatus />}
-      {/* B1：原版是子页签下的通栏搜索行，无“设置”卡片头、无说明文字；
-          搜索框通栏 + “仅看已修改”同行右；保存按钮保留在下方行
-          （自动保存是 Gap-B 的 T1/T2，不在本任务范围）。 */}
       {!hideSearch && (
-        <div className="flex items-center gap-3">
+        <div className="tools-search flex flex-wrap items-center gap-3">
+          <div className="relative flex min-w-0 flex-1 items-center">
+            <svg className="absolute left-3 text-mut" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+              <circle cx="10" cy="10" r="7" /><path d="m15 15 6 6" />
+            </svg>
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索设置，例如：热键 OCR 更新…"
+            type="search"
+            placeholder="搜索全部设置，如热键、OCR、更新"
             aria-label="搜索设置"
-            className="h-8 min-w-0 flex-1 rounded-lg px-3 py-1 text-sm outline-none"
+            className="h-9 min-w-0 flex-1 rounded-xl pl-9 pr-3 text-sm"
             style={{
               background: "var(--side-left)",
               color: "var(--text-primary)",
               border: "1px solid var(--border)",
             }}
           />
+          </div>
           <label className="flex shrink-0 cursor-pointer items-center gap-2 text-sm">
             <Toggle
-              label="仅显示改动"
+              label="仅看本次修改"
               checked={showDirtyOnly}
               onChange={setShowDirtyOnly}
             />
-            仅看已修改
+            仅看本次修改
             {dirtyCount > 0 ? (
               <span style={{ color: "var(--text-secondary)" }}>
                 （{dirtyCount} 项）
@@ -783,12 +826,13 @@ export default function SettingsPage({
           <Card>
             <Muted>
               {showDirtyOnly
-                ? "没有改动项（与加载时的配置一致）。"
+                ? "当前范围内没有本次修改的设置。"
                 : `没有匹配「${debouncedQuery || sectionOnly}」的设置。`}
             </Muted>
           </Card>
         ) : (
-          sections.map((sec) => {
+          <div className="tools-groups" inert={transferring} aria-busy={transferring}>
+          {sections.map((sec) => {
             // 搜索模式下不用 cardMeta（卡片来自多个页签，标题用原分组名）。
             const meta = searching ? undefined : cardMeta?.[sec.name];
             const title = meta?.title ?? sec.name;
@@ -803,7 +847,7 @@ export default function SettingsPage({
                 )
               : [];
             return (
-              <Card key={sec.name}>
+              <Card key={sec.name} className={["窗口与后台", "界面与兼容性", "挂机节奏", "赛后活动任务"].includes(sec.name) ? "tools-half" : ""}>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <SectionTitle>{title}</SectionTitle>
                   {jumpTabs.length > 0 && onJumpToTab ? (
@@ -857,7 +901,7 @@ export default function SettingsPage({
                       <div
                         key={r.id}
                         data-setting-row={r.id}
-                        className="border-b px-1.5 py-3 transition-colors last:border-b-0"
+                        className="py-3 transition-colors"
                         style={{ borderColor: "var(--border)", ...highlightStyle }}
                       >
                         {r.render(draft, patch)}
@@ -871,7 +915,7 @@ export default function SettingsPage({
                       >
                         <SettingRow title={r.title} desc={r.desc} badge={r.badge} warn={r.warn} stack={r.stack}>
                           {r.render(draft, patch)}
-                          {isDirty(r) ? (
+                          {isDirty(r) && r.paths?.every((path) => getByPath(SCHEMA_DEFAULTS, path) !== undefined) ? (
                             <GhostButton
                               onClick={() => resetRow(r)}
                               title="恢复为默认值"
@@ -880,13 +924,15 @@ export default function SettingsPage({
                             </GhostButton>
                           ) : null}
                         </SettingRow>
+                        {r.details?.(draft, patch)}
                       </div>
                     );
                   })}
                 </div>
               </Card>
             );
-          })
+          })}
+          </div>
         ))}
 
     </PageContainer>

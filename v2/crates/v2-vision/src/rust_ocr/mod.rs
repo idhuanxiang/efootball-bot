@@ -97,6 +97,7 @@ pub(crate) struct RustOcr {
     line_reuse: reuse::LineReuse,
     scratch: reuse::Scratch,
     reviewer: Option<Option<Box<Recognition>>>,
+    pub(super) review_counts: (u64, u64),
     detector: Session,
     recognizer: Recognition,
     batch_outputs: Vec<Vec<Word>>,
@@ -216,6 +217,7 @@ impl RustOcr {
             )),
             scratch: reuse::Scratch::default(),
             reviewer: None,
+            review_counts: (0, 0),
             detector,
             recognizer,
             batch_outputs: Vec::new(),
@@ -443,6 +445,7 @@ impl RustOcr {
         validate_frame(frame, image).ok()?;
         let [x0, y0, x1, y1] = bounds;
         let line = Line::new(TextBox { x0, y0, x1, y1 }, image, REREAD_MAX_W as usize, 16)?;
+        self.review_counts.0 = self.review_counts.0.saturating_add(1);
         let review = self.reviewer.get_or_insert_with(|| {
             let load = || -> Result<Box<Recognition>, Box<dyn Error>> {
                 let dict = load_dictionary(&dir.join("v6/ppocrv6_small_dict.txt"))?;
@@ -458,7 +461,9 @@ impl RustOcr {
         }).as_mut()?;
         let mut words = Vec::with_capacity(1);
         review.run(frame, image, &[line], &mut self.tensor, &mut words).ok()?;
-        words.pop().filter(|w| !w.text.trim().is_empty())
+        let word = words.pop().filter(|w| !w.text.trim().is_empty())?;
+        self.review_counts.1 = self.review_counts.1.saturating_add(1);
+        Some(word)
     }
 
     pub(crate) fn recognize_number(&mut self, frame: &Bgra<'_>) -> Result<Option<Word>, Box<dyn Error>> {

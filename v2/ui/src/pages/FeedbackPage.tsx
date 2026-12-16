@@ -29,11 +29,12 @@ export default function FeedbackPage({
   const [report, setReport] = useState<DiagReport | null>(null);
   const [urlMsg, setUrlMsg] = useState<string | null>(null);
 
-  const onGenerate = async () => {
+  const onGenerate = async (includeScreenshot: boolean) => {
+    if (busy) return;
     setBusy(true);
     setMsg(null);
     try {
-      const r = await generateDiagReport(note.trim() ? note : undefined);
+      const r = await generateDiagReport(note.trim() ? note : undefined, includeScreenshot);
       setReport(r);
     } catch (err) {
       setMsg(friendlyInvokeError(err) + (report ? " 上方仍是上次成功生成的反馈包。" : ""));
@@ -57,9 +58,9 @@ export default function FeedbackPage({
       {report && !busy && <Card><FeedbackResult key={report.zip_path} report={report} /></Card>}
       {view !== "issues" ? (
       <Card>
-        <SectionTitle>诊断报告</SectionTitle>
+        <SectionTitle>生成反馈包</SectionTitle>
         <Muted>
-          无需停止挂机。生成本地 ZIP，包含运行日志、脱敏配置、系统信息和导航时间线，不含截图。若正在卡住，可在挂机页选「发现问题手动停止」保留停止前的状态。
+          遇到问题时可直接生成，无需停止挂机。反馈包包含日志、脱敏配置、系统信息和操作记录，仅保存在本机。
         </Muted>
         <label
           className="mt-3 block text-sm"
@@ -82,10 +83,16 @@ export default function FeedbackPage({
             border: "1px solid var(--border)",
           }}
         />
+        <div className="mt-3">
+          <Muted>带图反馈会附上最近的游戏画面。开启多帧故障回放后最多附 3 张，无缓存时只生成文字报告。分享前请检查截图中的账号信息。</Muted>
+        </div>
         <div className="mt-3 flex flex-wrap gap-2">
-          <AccentButton onClick={() => void onGenerate()} disabled={busy}>
-            {busy ? "生成中…" : "生成反馈包"}
+          <AccentButton onClick={() => void onGenerate(true)} disabled={busy}>
+            {busy ? "生成中…" : "生成带图反馈包"}
           </AccentButton>
+          <GhostButton onClick={() => void onGenerate(false)} disabled={busy}>
+            仅生成文字报告
+          </GhostButton>
         </div>
         {msg ? (
           <p
@@ -100,7 +107,7 @@ export default function FeedbackPage({
 
       {view !== "diag" ? (
       <Card>
-        <SectionTitle>问题反馈</SectionTitle>
+        <SectionTitle>提交问题</SectionTitle>
         <Muted>
           请说明发生时间、复现步骤、实际表现和预期结果。公开提交前请检查摘要和附件中的个人信息。
         </Muted>
@@ -109,7 +116,7 @@ export default function FeedbackPage({
             新建 Issue
           </AccentButton>}
           <span className="break-all text-sm" style={{ color: "var(--text-secondary)" }}>
-            {NEW_ISSUE}
+            在 GitHub 上描述问题并附上检查过的反馈包。
           </span>
         </div>
         <div className="mt-3 flex flex-wrap items-center gap-3 [&>button]:h-10 [&>button]:w-28 [&>button]:shrink-0">

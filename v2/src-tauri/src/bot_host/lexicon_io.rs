@@ -112,20 +112,46 @@ pub(crate) fn sanitize_config_json(raw: &str) -> Result<String, String> {
 }
 
 pub(crate) fn import_config_json(data_dir: &Path, raw: &str) -> Result<String, String> {
-    let mut next = AppConfig::from_json(raw).map_err(|e| format!("配置文件格式无效：{e}"))?;
-    let path = config_path(data_dir);
-    if path.exists() {
-        if let Ok(prev) = AppConfig::load_from(&path, false) {
-            if next.notify.webhook_url.trim().is_empty() && !prev.notify.webhook_url.trim().is_empty() {
-                next.notify.webhook_url = prev.notify.webhook_url;
-            }
-            if next.monitor.token.trim().is_empty() && !prev.monitor.token.trim().is_empty() {
-                next.monitor.token = prev.monitor.token;
-            }
-        }
-        let bak = path.with_extension("json.bak");
-        let _ = std::fs::copy(&path, &bak);
+    // 普通启动允许空配置和未知扩展字段。手动导入还需防止误选其他 JSON。
+    let source: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("配置文件格式无效：{e}"))?;
+    let schema = serde_json::to_value(AppConfig::default()).map_err(|e| e.to_string())?;
+    if !source.as_object().is_some_and(|fields| {
+        fields.keys().any(|key| key != "SchemaVersion" && schema.get(key).is_some())
+    }) {
+        return Err("未找到可导入的设置，请选择助手导出的配置文件。".into());
     }
+    let mut next = AppConfig::from_json(raw).map_err(|e| format!("配置文件格式无效：{e}"))?;
+    if next.schema_version > v2_core::config::CURRENT_SCHEMA_VERSION {
+        return Err("配置来自更高版本，请先更新助手。".into());
+    }
+    let path = config_path(data_dir);
+    let prev = match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let prev = AppConfig::from_json(&text)
+                .map_err(|e| format!("无法读取本机设置，已取消导入：{e}"))?;
+            // 先完整写入临时文件，再替换备份，避免写入失败损坏上次备份。
+            let backup = path.with_extension("json.bak");
+            let tmp = path.with_extension(format!("json.bak.{}.tmp", std::process::id()));
+            let stage = || -> std::io::Result<()> {
+                use std::io::Write;
+                let mut file = std::fs::File::create_new(&tmp)?;
+                let result = file.write_all(text.as_bytes()).and_then(|_| file.sync_all());
+                drop(file);
+                let result = result.and_then(|_| std::fs::rename(&tmp, &backup));
+                if result.is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+                result
+            };
+            stage().map_err(|e| format!("无法备份本机配置，已取消导入：{e}"))?;
+            prev
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => AppConfig::default(),
+        Err(e) => return Err(format!("无法读取本机配置，已取消导入：{e}")),
+    };
+    next.notify.webhook_url = prev.notify.webhook_url;
+    next.monitor.token = prev.monitor.token;
     next.save_to(&path).map_err(|e| format!("保存导入配置失败：{e}"))?;
-    Ok("配置已导入并自动保留本机密钥（如有），部分设置将在下次启动挂机时生效".to_string())
+    Ok("配置已导入。本机通知地址和监控令牌已保留，部分设置将在下次挂机时生效。".to_string())
 }

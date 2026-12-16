@@ -67,6 +67,9 @@ Invoke-ReplaySuite -CargoArgs @(
 ) -ExpectedTests $expectedStabilityReplays
 
 $expectedShadowReplays = @(
+    'four_scenarios_reject_interrupted_confirm_sequences',
+    'v3_0_2_yolo_popup_samples_confirm_fast',
+    'r4_shadow_catches_single_side_and_both_wrong_faults',
     'v3_0_myleague_real_fixture_zero_input_shadow_parity',
     'v3_0_myleague_trajectory_zero_input_shadow_parity',
     'e_four_scenarios_zero_input_shadow_parity_with_expectations'

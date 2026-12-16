@@ -21,6 +21,18 @@ use std::time::{Duration, Instant, SystemTime};
 pub const STALE_AFTER: Duration = Duration::from_secs(10);
 /// 连续取得不可用黑帧的阈值，比短暂过场长；与无帧超时分别处理。
 pub const BLACK_AFTER: Duration = Duration::from_secs(12);
+
+/// 解除停靠时已等过一次加载期，只给窗口重绘留出短暂的验证时间。
+pub fn black_timeout(compat_mode: bool, verifying_unpark: bool) -> Duration {
+    if verifying_unpark {
+        Duration::from_secs(4)
+    } else if compat_mode {
+        BLACK_AFTER * 2
+    } else {
+        BLACK_AFTER
+    }
+}
+
 /// 熔断窗口：3 分钟内重建达到该次数即停机（C# 熔断口径）。
 pub const FUSE_WINDOW: Duration = Duration::from_secs(180);
 /// 熔断：窗口内重建次数上限。
@@ -35,20 +47,25 @@ pub const ENCODE_MIN_INTERVAL: Duration = Duration::from_millis(500);
 /// 最新一帧，按需编码并缓存 PNG。
 #[derive(Debug)]
 pub struct LatestFrame {
-    rgb: Vec<u8>,
-    png: std::sync::OnceLock<Option<Vec<u8>>>,
+    pixels: Arc<PreviewPixels>,
+    pub decision: std::sync::OnceLock<String>,
     pub width: u32,
     pub height: u32,
-    /// 是否基本全黑（`Frame::mostly_black` 同口径，供停靠盲视判断用）。
     pub black: bool,
     pub at: SystemTime,
+}
+
+#[derive(Debug)]
+struct PreviewPixels {
+    rgb: Vec<u8>,
+    png: std::sync::OnceLock<Option<Vec<u8>>>,
 }
 
 impl LatestFrame {
     pub fn new(rgb: Vec<u8>, width: u32, height: u32, black: bool, at: SystemTime) -> Self {
         Self {
-            rgb,
-            png: std::sync::OnceLock::new(),
+            decision: Default::default(),
+            pixels: Arc::new(PreviewPixels { rgb, png: Default::default() }),
             width,
             height,
             black,
@@ -65,8 +82,8 @@ impl LatestFrame {
     }
 
     pub fn png(&self) -> Option<&[u8]> {
-        self.png
-            .get_or_init(|| encode_rgb_png(&self.rgb, self.width, self.height))
+        self.pixels.png
+            .get_or_init(|| encode_rgb_png(&self.pixels.rgb, self.width, self.height))
             .as_deref()
     }
 }
@@ -107,7 +124,17 @@ impl FrameBuffer {
         }
     }
 
-    pub fn record(&mut self, frame: Arc<LatestFrame>) {
+    pub fn record(&mut self, mut frame: Arc<LatestFrame>) {
+        // Reuse only immutable pixels. Each capture keeps its own time and quality.
+        if self.history_enabled || self.preview_requested {
+            if let (Some(previous), Some(next)) = (&self.latest, Arc::get_mut(&mut frame)) {
+                if (next.width, next.height) == (previous.width, previous.height)
+                    && next.pixels.rgb == previous.pixels.rgb
+                {
+                    next.pixels = Arc::clone(&previous.pixels);
+                }
+            }
+        }
         if self.history_enabled {
             if self.history.len() == 8 {
                 self.history.pop_front();
@@ -244,9 +271,9 @@ impl StaleTracker {
 
     /// 仅由实际收到的连续黑帧推进：单张黑帧后断流仍走无帧恢复。
     #[must_use]
-    pub fn has_persistent_black(&self) -> bool {
+    pub fn has_persistent_black(&self, timeout: Duration) -> bool {
         self.black_since.zip(self.last_frame_at).is_some_and(|(start, last)| {
-            last.saturating_duration_since(start) >= BLACK_AFTER
+            last.saturating_duration_since(start) >= timeout
         })
     }
 
@@ -298,6 +325,7 @@ pub struct TappingCapturer {
     ring: FrameRing,
     stale: Arc<Mutex<StaleTracker>>,
     last_snapshot: Instant,
+    pending_preview: std::sync::Weak<LatestFrame>,
     polled: bool,
     fresh_frame_black: Option<bool>,
     diagnostic_source: bool,
@@ -342,6 +370,7 @@ impl TappingCapturer {
             ring,
             stale,
             last_snapshot: Instant::now() - ENCODE_MIN_INTERVAL,
+            pending_preview: Default::default(),
             polled: false,
             fresh_frame_black: None,
             diagnostic_source,
@@ -375,6 +404,7 @@ impl TappingCapturer {
 #[cfg(target_os = "windows")]
 impl v2_vision::Capturer for TappingCapturer {
     fn next_frame(&mut self, timeout_ms: u32) -> std::io::Result<Option<v2_vision::Frame>> {
+        self.pending_preview = Default::default();
         self.polled = true;
         self.fresh_frame_black = None;
         if self.diagnostic_source {
@@ -417,6 +447,9 @@ impl v2_vision::Capturer for TappingCapturer {
                         let frame = Arc::new(LatestFrame::new(rgb, w, h, black, SystemTime::now()));
                         if self.diagnostic_source {
                             ring.record(frame);
+                            if let Some(latest) = &ring.latest {
+                                self.pending_preview = Arc::downgrade(latest);
+                            }
                         } else {
                             ring.latest = Some(frame);
                         }
@@ -425,6 +458,12 @@ impl v2_vision::Capturer for TappingCapturer {
             }
         }
         Ok(frame)
+    }
+
+    fn annotate_preview(&self, build: &dyn Fn() -> String) {
+        if let Some(frame) = self.pending_preview.upgrade() {
+            frame.decision.get_or_init(build);
+        }
     }
 
     fn next_frame_with_quality(
@@ -461,6 +500,35 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(target_os = "windows")]
+    fn decision_metadata_never_follows_a_later_poll_or_session() {
+        use v2_vision::{Capturer, Frame};
+        struct Input;
+        impl Capturer for Input {
+            fn next_frame(&mut self, _: u32) -> std::io::Result<Option<Frame>> {
+                Ok(Some(Frame { bgra: vec![127; 64 * 64 * 4], w: 64, h: 64, stride: 256, dbg: String::new() }))
+            }
+            fn backend_name(&self) -> &'static str { "fixture" }
+            fn recycle(&mut self, _: Vec<u8>) {}
+        }
+        let ring = new_frame_ring();
+        let mut tap = TappingCapturer::new(Box::new(Input), Arc::clone(&ring));
+        tap.next_frame(0).unwrap().unwrap();
+        let first = ring.lock().unwrap().latest.clone().unwrap();
+        tap.annotate_preview(&|| "first".into());
+        assert_eq!(first.decision.get().unwrap(), "first");
+        tap.last_snapshot = Instant::now();
+        tap.next_frame(0).unwrap().unwrap();
+        tap.annotate_preview(&|| panic!("not a snapshot"));
+        ring.lock().unwrap().begin_session(2, true);
+        tap.last_snapshot = Instant::now() - ENCODE_MIN_INTERVAL;
+        tap.next_frame(0).unwrap().unwrap();
+        tap.annotate_preview(&|| "second".into());
+        assert_eq!(ring.lock().unwrap().latest.as_ref().unwrap().decision.get().unwrap(), "second");
+        assert_eq!(first.decision.get().unwrap(), "first");
+    }
+
+    #[test]
     fn capture_cadence_follows_preview_switch_across_session_start() {
         let mut frames = FrameBuffer::default();
         assert_eq!(session_capture_interval(frames.preview_requested), Duration::from_millis(200));
@@ -472,9 +540,28 @@ mod tests {
     }
 
     #[test]
+    fn static_history_shares_pixels_but_not_timestamps_or_sessions() {
+        let mut ring = FrameBuffer::default();
+        ring.begin_session(1, true);
+        let capture = |v, sec| Arc::new(LatestFrame::new(vec![v; 3], 1, 1, false,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(sec)));
+        for i in 0..10 { ring.record(capture(1, i)); }
+        let history = ring.history();
+        assert_eq!(history.len(), 8);
+        assert_ne!(history[0].at, history[7].at);
+        assert!(history.iter().all(|f| Arc::ptr_eq(&history[0].pixels, &f.pixels)));
+        ring.record(capture(2, 10));
+        assert_ne!(history[7].png(), ring.latest.as_ref().unwrap().png());
+        ring.begin_session(2, true);
+        ring.record(capture(1, 11));
+        assert_eq!(ring.history().len(), 1);
+        assert!(!Arc::ptr_eq(&history[0].pixels, &ring.history()[0].pixels));
+    }
+
+    #[test]
     fn preview_snapshot_encodes_once_on_demand() {
         let frame = LatestFrame::new(vec![1, 2, 3], 1, 1, false, SystemTime::now());
-        assert!(frame.png.get().is_none());
+        assert!(frame.pixels.png.get().is_none());
         let png = frame.png().unwrap();
         assert!(png.starts_with(b"\x89PNG"));
         assert_eq!(png.as_ptr(), frame.png().unwrap().as_ptr());
@@ -533,11 +620,51 @@ mod tests {
         t.note_frame_quality(start + Duration::from_secs(9), true);
         let stall = start + Duration::from_secs(20);
         assert!(t.is_stale(stall));
-        assert!(!t.has_persistent_black());
+        assert!(!t.has_persistent_black(BLACK_AFTER));
         // A second black frame after a long gap starts a new interval.
         t.note_frame_quality(stall, true);
         assert!(!t.is_stale(stall));
-        assert!(!t.has_persistent_black());
+        assert!(!t.has_persistent_black(BLACK_AFTER));
+    }
+
+    #[test]
+    fn slow_loading_respects_elapsed_time_and_resets_on_a_healthy_frame() {
+        let mut t = StaleTracker::new();
+        let start = Instant::now();
+        let slow = black_timeout(true, false);
+        for sec in [0, 2, 4, 10, 12, 18, 23] {
+            t.note_frame_quality(start + Duration::from_secs(sec), true);
+            assert_eq!(t.has_persistent_black(BLACK_AFTER), sec >= 12);
+            assert!(!t.has_persistent_black(slow));
+        }
+        t.note_frame_quality(start + slow, true);
+        assert!(t.has_persistent_black(slow));
+        t.note_frame_quality(start + slow + Duration::from_secs(1), false);
+        assert!(!t.has_persistent_black(BLACK_AFTER));
+    }
+
+    #[test]
+    fn healthy_frame_at_deadline_cancels_black_recovery_and_unpark_has_its_own_budget() {
+        for compat in [false, true] {
+            let timeout = black_timeout(compat, false);
+            assert_eq!(timeout.as_secs(), if compat { 24 } else { 12 });
+            let start = Instant::now();
+            let mut t = StaleTracker::new();
+            for sec in 0..timeout.as_secs() {
+                t.note_frame_quality(start + Duration::from_secs(sec), true);
+                assert!(!t.has_persistent_black(timeout));
+            }
+            let deadline = start + timeout;
+            t.note_frame_quality(deadline, false);
+            assert!(!t.has_persistent_black(timeout));
+            let verify = black_timeout(compat, true);
+            assert_eq!(verify.as_secs(), 4);
+            t.note_frame_quality(deadline + Duration::from_secs(1), true);
+            t.note_frame_quality(deadline + Duration::from_secs(4), true);
+            assert!(!t.has_persistent_black(verify));
+            t.note_frame_quality(deadline + Duration::from_secs(5), true);
+            assert!(t.has_persistent_black(verify));
+        }
     }
 
     #[test]
@@ -549,15 +676,15 @@ mod tests {
             for secs in [0, 4, 8, 11] {
                 let now = base + Duration::from_secs(secs);
                 t.note_frame_quality(now, true);
-                assert!(!t.has_persistent_black());
+                assert!(!t.has_persistent_black(BLACK_AFTER));
                 assert!(!t.is_stale(now));
             }
             let now = base + BLACK_AFTER;
             t.note_frame_quality(now, true);
             assert!(!t.is_stale(now));
-            assert!(t.has_persistent_black());
+            assert!(t.has_persistent_black(BLACK_AFTER));
             let outcome = t.note_rebuild(true, now);
-            assert!(!t.has_persistent_black(), "await new evidence after rebind");
+            assert!(!t.has_persistent_black(BLACK_AFTER), "await new evidence after rebind");
             assert_eq!(matches!(outcome, RebuildOutcome::Fuse(_)), attempt == 2);
         }
     }
@@ -570,9 +697,9 @@ mod tests {
             t.note_frame_quality(start + Duration::from_secs(secs), true);
         }
         assert_eq!(t.note_rebuild(false, start + BLACK_AFTER), RebuildOutcome::Ok);
-        assert!(t.has_persistent_black());
+        assert!(t.has_persistent_black(BLACK_AFTER));
         t.note_frame_quality(start + Duration::from_secs(13), false);
-        assert!(!t.has_persistent_black());
+        assert!(!t.has_persistent_black(BLACK_AFTER));
     }
 
     #[test]

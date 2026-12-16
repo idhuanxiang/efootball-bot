@@ -34,16 +34,16 @@ export function controllerRows({
     {
       id: "pad-backend",
       section: "手柄",
-      title: "手柄后端",
+      title: "手柄输入方式",
       stack: true,
-      desc: "进程内代理：不占真实手柄槽位，仅向目标游戏进程输入，其他应用不受影响；需将 xinput1_3.dll 投放到游戏 Binaries\\Win64 目录。ViGEmBus 接管：创建虚拟 Xbox 360 手柄并占用玩家 1。切换后下次开始挂机生效。",
+      desc: "进程内代理只向 eFootball 发送按键，需要先在游戏目录安装代理文件。ViGEmBus 会创建虚拟 Xbox 360 手柄，占用玩家 1。切换后下次挂机生效。",
       keywords: "手柄 后端 代理 vigem xinput pad",
       paths: ["Pad.Backend"],
       render: (d, p) => (
         <span className="flex w-full min-w-0 max-w-[56rem] flex-col items-start gap-2">
           <Select
             value={d.Pad?.Backend ?? 1}
-            ariaLabel="手柄后端"
+            ariaLabel="手柄输入方式"
             options={[
               { value: 1, label: "进程内代理（不占设备）" },
               { value: 0, label: "ViGEmBus 接管" },
@@ -81,7 +81,7 @@ export function controllerRows({
               className="max-w-full break-words text-left text-xs"
               style={{ color: "var(--text-secondary)" }}
             >
-              正在读取手柄后端状态…
+              正在读取手柄连接状态…
             </span>
           )}
           <span className="flex w-full min-w-0 flex-wrap items-center gap-2">
@@ -158,7 +158,7 @@ export function controllerRows({
       id: "pad-takeover",
       section: "手柄",
       title: "手柄接管",
-      desc: "虚拟手柄为 Xbox 360 形态，必须占用玩家 1：开始挂机时自动禁用真实手柄，停止挂机自动恢复；中途崩溃下次启动也会恢复。挂机运行中请勿同时玩其他手柄游戏——玩之前请先停止挂机，真实手柄立即恢复可用。",
+      desc: "仅对 ViGEmBus 生效。挂机时暂时禁用实体手柄，让虚拟手柄使用玩家 1。停止挂机后会尝试恢复实体手柄，异常退出后会在下次启动时重试。",
       warn: "首次启用需要管理员授权一次",
       keywords: "手柄 接管 真实手柄 禁用 hide pad takeover",
       paths: ["HidHide.HidePhysicalGamepad"],

@@ -269,6 +269,22 @@ impl BotEngine {
         // 比赛会话跟踪：开赛/终场/超时判定 + 场次记账（B3），与派发无关。
         // G01：分类走带探针的入口。
         let page = frame_page.get(&self.match_brain);
+        if matches!(page, PageKind::PurchaseDialog | PageKind::HasConfirm)
+            && super::menu_labels::spend_prompt(&obs.words)
+        {
+            if !fresh_ocr || obs.evidence_stale {
+                return BotAction::Wait(150);
+            }
+            let approved = page == PageKind::PurchaseDialog && self.active.is_some_and(|i| {
+                super::menu_labels::dialog_price(&obs.words)
+                    .is_some_and(|price| self.scenarios[i].accepts_item_charge(price, &self.cfg))
+            });
+            if !approved {
+                self.match_brain.clear_sequence();
+                self.popup.clear_regular_dialog();
+                return BotAction::Back.with_wait(1200);
+            }
+        }
         if !matches!(page, PageKind::Unknown | PageKind::Black | PageKind::HasConfirm)
             && !obs.probes.dialog_panel_on_black
         {

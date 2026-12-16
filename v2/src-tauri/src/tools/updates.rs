@@ -334,6 +334,13 @@ fn check_update_inner(host: &BotHost) -> Result<UpdateInfo, String> {
     )
 }
 
+fn update_notes(current: &str, latest: &str, notes: String) -> String {
+    if current.trim_start_matches('v').starts_with("3.") && latest.trim_start_matches('v').starts_with("2.") {
+        return format!("当前为 3.x，已阻止自动降级。若需迁移至 2.x，请先退出程序并备份整个数据目录，另行安装后逐项核对设置，保留原版和备份以便恢复。\n{notes}");
+    }
+    notes
+}
+
 fn check_update_sources(
     current: String,
     base: &str,
@@ -408,9 +415,9 @@ fn check_update_sources(
                 available,
                 can_install: available,
                 release_url: None,
+                notes: update_notes(&current, &latest, format!("v2 线最新版本 {latest}（{file}）")),
                 current_version: current,
                 latest_version: latest.clone(),
-                notes: format!("v2 线最新版本 {latest}（{file}）"),
                 is_prerelease,
                 channel: "v2".to_string(),
                 source: "R2（v2 清单）".to_string(),
@@ -456,9 +463,9 @@ fn check_update_sources(
                 available,
                 can_install: false,
                 release_url: (!url.is_empty()).then_some(url),
+                notes: update_notes(&current, &latest, notes.chars().take(2000).collect()),
                 current_version: current,
                 latest_version: latest,
-                notes: notes.chars().take(2000).collect(),
                 is_prerelease,
                 channel: "v2".to_string(),
                 source: "GitHub（v2 tag）".to_string(),
@@ -1220,6 +1227,29 @@ mod tests {
         assert!(calls[0].ends_with("/v2/latest.json"));
         assert!(calls[1].starts_with("https://api.github.com/"));
         result
+    }
+
+    #[test]
+    fn stable_upgrade_matrix_preserves_version_and_source_guards() {
+        for (current, available) in [("2.9.3", true), ("2.9.4", false), ("3.0.5", false)] {
+            for fallback in [false, true] {
+                let info = check_update_sources(
+                    current.into(), "https://test.invalid", "example/project", false, (false, 0),
+                    |url, _| {
+                        if url.contains("api.github.com") {
+                            Ok(r#"[{"tag_name":"v2.9.4","draft":false,"prerelease":false}]"#.into())
+                        } else if fallback {
+                            Err("503".to_string())
+                        } else {
+                            Ok(format!(r#"{{"version":"2.9.4","file":"v2/EfootballBot-2.9.4.exe","size":42,"sha256":"{}"}}"#, "a".repeat(64)))
+                        }
+                    },
+                ).unwrap();
+                assert_eq!(info.available, available);
+                assert_eq!(info.can_install, available && !fallback);
+                assert_eq!(info.notes.contains("阻止自动降级"), current == "3.0.5");
+            }
+        }
     }
 
     #[test]

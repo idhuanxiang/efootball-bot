@@ -1503,7 +1503,7 @@ impl MatchBrain {
             && (!probes.has_pixels || probes.skip_banner_green)
     }
 
-    fn clear_sequence(&mut self) {
+    pub(crate) fn clear_sequence(&mut self) {
         self.queue.clear();
         self.queue_ctx = None;
         self.queue_dialog_text = None;

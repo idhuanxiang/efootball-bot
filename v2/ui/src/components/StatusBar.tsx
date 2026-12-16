@@ -1,9 +1,7 @@
 import { useEffect, useState } from "react";
-import { friendlyInvokeError, getAppVersion, openUrl } from "../api";
+import { getAppVersion } from "../api";
 import { refreshReadiness, useReadiness } from "../readiness";
 import { READINESS_TIMEOUT_MESSAGE } from "../readinessPolling";
-import { useToast } from "./toast";
-import { FEEDBACK_GROUP_URL } from "../feedback";
 
 /**
  * 底部状态栏（按 C# 原版 StatusBarControl.xaml 布置）：
@@ -21,10 +19,11 @@ import { FEEDBACK_GROUP_URL } from "../feedback";
  */
 export function StatusBar({
   onGoUpdate,
+  onFeedback,
 }: {
   onGoUpdate: () => void;
+  onFeedback: () => void;
 }) {
-  const { pushToast } = useToast();
   const { ready, error, refreshing } = useReadiness();
   const [appVer, setAppVer] = useState<string | null>(null);
   const timedOut = error === READINESS_TIMEOUT_MESSAGE;
@@ -135,19 +134,15 @@ export function StatusBar({
       <span className="min-w-0 flex-1" />
       <button
         type="button"
-        onClick={() => {
-          void openUrl(FEEDBACK_GROUP_URL).catch((err: unknown) =>
-            pushToast({ title: "无法打开反馈Q群", body: friendlyInvokeError(err), level: "error" }),
-          );
-        }}
-        title="在默认浏览器打开反馈Q群"
+        onClick={onFeedback}
+        title="生成反馈包、提交问题或加入反馈群"
         className="mr-2 flex h-5 shrink-0 items-center whitespace-nowrap rounded-full px-2 outline-none transition-colors hover:brightness-125"
         style={{
           background: "var(--card)",
           border: "1px solid var(--border)",
         }}
       >
-        反馈Q群
+        问题反馈
       </button>
       <button
         type="button"

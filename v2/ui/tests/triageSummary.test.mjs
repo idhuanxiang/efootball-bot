@@ -39,3 +39,10 @@ test("extractTriageHint classifies transparent parking recovery, DirectML fallba
   const steam = extractTriageHint("Steam 自动换号登录未确认，已超时停止");
   assert.ok(steam?.title.includes("Steam"));
 });
+
+test("transparent parking advice uses actual black-frame evidence, not just a setting", () => {
+  const hint = extractTriageHint("透明穿透停靠出现连续黑帧：已自动还原游戏窗口");
+  assert.match(hint.advice, /通用.*兼容模式/);
+  assert.equal(extractTriageHint('{"TransparentClickThrough":true}'), null);
+  assert.doesNotMatch(extractTriageHint("透明穿透停靠后持续黑屏，未能确认窗口已还原").advice, /已自动恢复/);
+});
