@@ -418,11 +418,31 @@ impl HomePurchaseEntry {
 #[derive(Default)]
 struct PointsEntry {
     moved: bool,
+    quick_check: bool,
     submitted: bool,
     polls: u8,
 }
 
 impl PointsEntry {
+    fn new(cfg: &AppConfig) -> Self {
+        Self {
+            quick_check: !cfg.timing.compat_mode
+                && cfg.timing.menu_input_pace == v2_core::config::MenuInputPace::Smooth,
+            ..Default::default()
+        }
+    }
+
+    // After a verified move, sample early once. Return that time to the
+    // last poll so an unchanged page keeps the same total timeout.
+    fn poll_ms(&self, limit: u8) -> u64 {
+        if !self.quick_check || !(self.moved || self.submitted) { return 250; }
+        match self.polls {
+            1 => 120,
+            n if n == limit => 380,
+            _ => 250,
+        }
+    }
+
     fn step(&mut self, obs: &Observation) -> Option<BotAction> {
         use crate::probes::LeaguePointsFocus;
         if obs.evidence_stale || obs.mostly_black {
@@ -448,7 +468,7 @@ impl PointsEntry {
         }
         self.polls = self.polls.saturating_add(1);
         let limit = if self.submitted { 4 } else { 3 };
-        (self.polls <= limit).then_some(BotAction::Wait(250))
+        (self.polls <= limit).then_some(BotAction::Wait(self.poll_ms(limit)))
     }
 }
 
@@ -1117,7 +1137,7 @@ impl MyLeagueScenario {
                 if screen == MenuScreen::PointsPage {
                     self.phase = PurchasePhase::GoingItems;
                     self.nav_attempts = 0;
-                    self.points_entry = PointsEntry::default();
+                    self.points_entry = PointsEntry::new(cfg);
                     return self.points_entry.step(obs).or(Some(BotAction::Wait(300)));
                 }
                 if screen != MenuScreen::LeaguePage {
@@ -2842,6 +2862,30 @@ mod points_entry_tests {
         assert_eq!(entry.step(&frame(Some(Items))),Some(BotAction::Wait(250)));
         for _ in 0..4 { assert_ne!(entry.step(&frame(Some(Items))),Some(BotAction::Confirm)); }
         assert_eq!(entry.step(&frame(Some(Items))),None);
+    }
+
+    #[test]
+    fn points_quick_check_never_repeats_input_or_shortens_the_timeout() {
+        let mut cfg = AppConfig::default();
+        for (compat, stable, first) in [(false, false, 120), (true, false, 250), (false, true, 250)] {
+            cfg.timing.compat_mode = compat;
+            cfg.timing.menu_input_pace = if stable { v2_core::config::MenuInputPace::Stable }
+                else { v2_core::config::MenuInputPace::Smooth };
+            let mut entry = PointsEntry::new(&cfg);
+            assert_eq!(entry.step(&frame(Some(Loan))), Some(BotAction::DpadRight));
+            assert_eq!(entry.step(&frame(Some(Loan))), Some(BotAction::Wait(first)));
+            assert_eq!(entry.step(&frame(Some(Items))), Some(BotAction::Confirm));
+            let mut total = 0;
+            for poll in 0..4 {
+                let Some(BotAction::Wait(ms)) = entry.step(&frame(Some(Items))) else {
+                    panic!("entry repeated an input");
+                };
+                if poll == 0 { assert_eq!(ms, first); }
+                total += ms;
+            }
+            assert_eq!(total, 1000);
+            assert_eq!(entry.step(&frame(Some(Items))), None);
+        }
     }
 
     #[test]

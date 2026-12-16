@@ -63,14 +63,24 @@ impl Region {
     }
 
     pub(crate) fn crop(self, frame: &Frame) -> Option<(Bgra<'_>, u32, u32)> {
+        self.crop_checked(frame, 32, 20)
+    }
+
+    // Single-line recognition accepts a smaller source than text detection.
+    // Keep the original minimums for scoreboard and other detector crops.
+    pub(crate) fn crop_line(self, frame: &Frame) -> Option<Bgra<'_>> {
+        self.crop_checked(frame, 24, 14).map(|(img, _, _)| img)
+    }
+
+    fn crop_checked(self, frame: &Frame, min_w: u32, min_h: u32) -> Option<(Bgra<'_>, u32, u32)> {
         let x0 = (self.x0 * frame.w as f32).floor() as u32;
         let x1 = (self.x1 * frame.w as f32).ceil() as u32;
         let y0 = (self.y0 * frame.h as f32).floor() as u32;
         let y1 = (self.y1 * frame.h as f32).ceil() as u32;
         let w = x1.checked_sub(x0)?;
         let h = y1.checked_sub(y0)?;
-        if w < 32
-            || h < 20
+        if w < min_w
+            || h < min_h
             || x1 > frame.w
             || y1 > frame.h
             || frame.stride < frame.w.checked_mul(4)?

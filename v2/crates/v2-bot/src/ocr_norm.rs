@@ -390,12 +390,17 @@ fn is_cjk(ch: char) -> bool {
 ///（>8 字）、含非中文字符、精确命中、黑名单命中、多候选歧义时原样返回。
 #[must_use]
 pub fn correct_word(normalized_text: &str, confidence: f32) -> String {
+    replacement(normalized_text, confidence).unwrap_or_else(|| normalized_text.to_owned())
+}
+
+// The caller owns the original word. Only allocate for a unique correction.
+fn replacement(normalized_text: &str, confidence: f32) -> Option<String> {
     if confidence >= HIGH_CONFIDENCE_CUTOFF || normalized_text.is_empty() {
-        return normalized_text.to_string();
+        return None;
     }
     let len = normalized_text.chars().count();
     if !(4..=8).contains(&len) {
-        return normalized_text.to_string();
+        return None;
     }
     let guard = overrides_store().read().ok();
     let in_extra_lex = guard
@@ -409,12 +414,12 @@ pub fn correct_word(normalized_text: &str, confidence: f32) -> String {
         || in_extra_lex
         || in_extra_never
     {
-        return normalized_text.to_string();
+        return None;
     }
     if !normalized_text.chars().all(is_cjk) {
-        return normalized_text.to_string();
+        return None;
     }
-    let mut matched: Option<String> = None;
+    let mut matched = None;
     let extra_iter = guard
         .as_ref()
         .into_iter()
@@ -426,27 +431,25 @@ pub fn correct_word(normalized_text: &str, confidence: f32) -> String {
         let diff = normalized_text.chars().zip(cand.chars()).filter(|(a,b)| a != b).take(2).count();
         if diff == 1 {
             if matched.is_some() {
-                return normalized_text.to_string(); // 歧义：不猜测
+                return None; // 歧义：不猜测
             }
-            matched = Some(cand.to_string());
+            matched = Some(cand);
         }
     }
-    matched.unwrap_or_else(|| normalized_text.to_string())
+    matched.map(str::to_owned)
 }
 
 /// C# `OcrLexiconCorrector.CorrectRaw`：先归一再纠错，无改动时返回原文。
 #[must_use]
 pub fn correct_raw(raw_text: &str, confidence: f64) -> String {
+    raw_replacement(raw_text, confidence).unwrap_or_else(|| raw_text.to_owned())
+}
+
+pub(crate) fn raw_replacement(raw_text: &str, confidence: f64) -> Option<String> {
     if confidence >= f64::from(HIGH_CONFIDENCE_CUTOFF) || raw_text.is_empty() {
-        return raw_text.to_string();
+        return None;
     }
-    let norm = normalize_text(raw_text);
-    let fixed = correct_word(&norm, confidence as f32);
-    if fixed == norm {
-        raw_text.to_string()
-    } else {
-        fixed
-    }
+    replacement(&normalize_text(raw_text), confidence as f32)
 }
 
 // ---- Windows 窗口标题栏词过滤（C# `OcrResult.IsWindowTitlebarWord` 对齐） ----

@@ -11,7 +11,30 @@ fn in_band(w: &Word, x: (f32, f32), y: (f32, f32)) -> bool {
 pub(super) fn repair_menu_labels(words: &mut [Word], repairs: &mut Vec<(&'static str, &'static str)>) {
     for i in 0..words.len() {
         let w = &words[i];
+        let nav = || in_band(w, (0.08, 0.46), (0.75, 0.86))
+            && words.iter().any(|v| v.text == "任务" && in_band(v, (0.50, 0.63), (0.75, 0.86)))
+            && words.iter().any(|v| v.text == "每日小游戏" && in_band(v, (0.63, 0.80), (0.75, 0.86)));
+        let league = || words.iter().any(|v| v.text.contains("查看联赛排名")
+            && in_band(v, (0.04, 0.30), (0.78, 0.87)))
+            && words.iter().any(|v| v.text.contains("我的联赛积分"));
         let (source, label) = match w.text.trim() {
+            "我的队" if nav() && (0.22..0.32).contains(&w.x) => ("我的队", "我的球队"),
+            "我的求队" if nav() && (0.22..0.32).contains(&w.x) => ("我的求队", "我的球队"),
+            "比衰" if nav() && w.x < 0.17 => ("比衰", "比赛"),
+            "合約" if nav() && w.x > 0.36 => ("合約", "合约"),
+            "賽事信息" if in_band(w, (0.06, 0.24), (0.70, 0.78)) && league()
+                => ("賽事信息", "赛事信息"),
+            "堂獲事信息" if in_band(w, (0.06, 0.24), (0.70, 0.78)) && league()
+                => ("堂獲事信息", "赛事信息"),
+            "前往比賽" if in_band(w, (0.06, 0.26), (0.18, 0.32)) && league()
+                && words.iter().any(|v| v.text.contains("赛程表")) => ("前往比賽", "前往比赛"),
+            // Preserve the observed multiplier. Require the five-game subtitle on this row.
+            "经轮值:2x" if in_band(w, (0.21, 0.35), (0.18, 0.78))
+                && words.iter().any(|v| v.y < 0.15 && v.text == "我的联赛物品")
+                && words.iter().any(|v| (v.x-w.x).abs() < 0.035
+                    && (0.02..0.075).contains(&(v.y-w.y)) && v.text == "有效场数:5场")
+                && !words.iter().any(|v| matches!(v.text.trim(), "使用物品" | "付款确认" | "取消"))
+                => ("经轮值:2x", "经验值:2x"),
             "前往比臺" | "前往比賽" if in_band(w, (0.06, 0.26), (0.18, 0.32))
                 && words.iter().any(|v| in_band(v, (0.0, 0.32), (0.32, 0.57))
                     && v.text.contains("比赛历史"))
@@ -35,6 +58,55 @@ pub(super) fn repair_menu_labels(words: &mut [Word], repairs: &mut Vec<(&'static
         }
         words[i].text = label.to_owned();
     }
+}
+
+// Only reread an existing weak box on a recognized layout. A crop cannot
+// create a button, infer a missing row or decide which action to take.
+pub(super) fn review_weak_label(
+    frame: &v2_vision::Frame, words: &mut [Word], vision: &mut v2_vision::Vision,
+    repairs: &mut Vec<(&'static str, &'static str)>,
+) -> Option<std::time::Duration> {
+    use crate::match_numbers::Region;
+    let weak = |w: &Word| (0.0..0.60).contains(&w.score) && !w.text.is_empty();
+    let (idx, region, expected) = if let Some(idx) = words.iter().position(|w|
+        weak(w) && w.text != "返回" && in_band(w, (0.055, 0.105), (0.91, 0.96)))
+        .filter(|_| words.iter().any(|w| matches!(w.text.as_str(), "锦标赛" | "自定义锦标赛") && w.y > 0.60)
+            && words.iter().any(|w| w.text == "比赛" && w.y < 0.16))
+    {
+        (idx, Region { x0: 0.070, y0: 0.912, x1: 0.109, y1: 0.952 }, "返回")
+    } else {
+        let idx = words.iter().position(|w| weak(w) && w.text != "传奇"
+            && in_band(w, (0.25, 0.29), (0.72, 0.75)))?;
+        if !words.iter().any(|w| w.text == "选择赛事等级" && w.y < 0.15)
+            || !words.iter().any(|w| w.text == "顶尖球员"
+                && in_band(w, (0.24, 0.32), (0.57, 0.63))) { return None; }
+        (idx, Region { x0: 0.245, y0: 0.710, x1: 0.292, y1: 0.759 }, "传奇")
+    };
+    if words.iter().any(|w| w.text == expected || (w.y < 0.87 && matches!(w.text.trim(), "取消" | "确认" | "付款确认"))) {
+        return None;
+    }
+    let crop = region.crop_line(frame)?;
+    let start = std::time::Instant::now();
+    let result = if expected == "传奇" && vision.ocr_tier() == v2_core::config::OcrModelTier::Tiny {
+        vision.review_tiny_line(&crop)
+    } else {
+        let first = vision.recognize_text_line(&crop).ok().flatten();
+        // Never load the secondary model just for the hub footer. Tighten
+        // the vertical padding if the primary model found a weak exact match.
+        if expected == "返回" && first.as_ref().is_some_and(|v| v.text.trim() == expected && v.score < 0.80) {
+            let inner = Region { x0: 0.071, y0: 0.915, x1: 0.114, y1: 0.953 };
+            inner.crop_line(frame).and_then(|line| vision.recognize_text_line(&line).ok().flatten())
+        } else {
+            first
+        }
+    };
+    let threshold = if expected == "传奇" { 0.95 } else { 0.80 };
+    if let Some(read) = result.filter(|v| v.text.trim() == expected && v.score >= threshold) {
+        words[idx].text = expected.to_owned();
+        words[idx].score = read.score;
+        if repairs.len() < 8 { repairs.push(("局部复核", expected)); }
+    }
+    Some(start.elapsed())
 }
 
 pub(super) fn spend_prompt(words: &[Word]) -> bool {
@@ -93,6 +165,31 @@ mod tests {
         intro[1].x = 0.24;
         repair_menu_labels(&mut intro, &mut Vec::new());
         assert_eq!(intro[1].text, "详情");
+    }
+
+    #[test]
+    fn nav_labels_require_the_same_bar_and_exp_requires_its_own_subtitle() {
+        let mut nav = vec![word("我的求队", 0.24, 0.79), word("合約", 0.40, 0.79),
+            word("任务", 0.55, 0.79), word("每日小游戏", 0.68, 0.30)];
+        repair_menu_labels(&mut nav, &mut vec![]);
+        assert_eq!(nav[0].text, "我的求队");
+        nav[3].y = 0.79;
+        repair_menu_labels(&mut nav, &mut vec![]);
+        assert_eq!(nav[0].text, "我的球队");
+        assert_eq!(nav[1].text, "合约");
+
+        let mut shop = vec![word("我的联赛物品", 0.12, 0.07), word("经轮值:2x", 0.22, 0.72),
+            word("有效场数:5场", 0.22, 0.58), word("经轮值:4x", 0.22, 0.72)];
+        repair_menu_labels(&mut shop, &mut vec![]);
+        assert_eq!(shop[1].text, "经轮值:2x");
+        shop[2].y = 0.76;
+        shop.push(word("付款确认", 0.5, 0.5));
+        repair_menu_labels(&mut shop, &mut vec![]);
+        assert_eq!(shop[1].text, "经轮值:2x");
+        shop.pop();
+        repair_menu_labels(&mut shop, &mut vec![]);
+        assert_eq!(shop[1].text, "经验值:2x");
+        assert_eq!(shop[3].text, "经轮值:4x");
     }
 
     #[test]

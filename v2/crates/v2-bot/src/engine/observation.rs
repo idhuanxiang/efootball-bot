@@ -303,6 +303,13 @@ impl BotEngine {
                     let words = Self::filter_titlebar_words(Self::correct_words(words));
                     let mut words = Self::filter_perf_osd(words);
                     super::menu_labels::repair_menu_labels(&mut words, &mut self.menu_repairs);
+                    if !steady_match && !popup_or_transition {
+                        if let Some(cost) = super::menu_labels::review_weak_label(
+                            frame, &mut words, vision, &mut self.menu_repairs,
+                        ) {
+                            self.add_roi_ocr_cost(cost);
+                        }
+                    }
                     self.last_words = words.clone();
                     words
                 }
@@ -608,7 +615,9 @@ impl BotEngine {
             .map(|mut w| {
                 let s = f64::from(w.score);
                 if (0.0..f64::from(crate::ocr_norm::HIGH_CONFIDENCE_CUTOFF)).contains(&s) {
-                    w.text = crate::ocr_norm::correct_raw(&w.text, s);
+                    if let Some(fixed) = crate::ocr_norm::raw_replacement(&w.text, s) {
+                        w.text = fixed;
+                    }
                 }
                 w
             })
@@ -617,32 +626,21 @@ impl BotEngine {
 
     /// Windows 窗口标题栏词过滤（C# `IsWindowTitlebarWord` 对齐）。
     /// 必须早于 OSD 过滤：C# 的 OSD 候选也会先排除标题栏词。
-    pub(super) fn filter_titlebar_words(words: Vec<Word>) -> Vec<Word> {
-        let refs: Vec<(&str, f32, f32, f32, f32)> = words
-            .iter()
-            .map(|w| (w.text.as_str(), w.x, w.y, w.w, w.h))
-            .collect();
-        let keep = crate::ocr_norm::titlebar_keep_mask(&refs);
+    pub(super) fn filter_titlebar_words(mut words: Vec<Word>) -> Vec<Word> {
+        words.retain(|w| !crate::ocr_norm::is_window_titlebar_word(&w.text, w.x, w.y, w.w, w.h));
         words
-            .into_iter()
-            .zip(keep)
-            .filter_map(|(w, k)| k.then_some(w))
-            .collect()
     }
 
     /// 顶部性能监控浮层词过滤（C# `DetectTopBandPerfOsd` 精简移植）。
     /// 词文本此时已经过 `correct_words` 和标题栏过滤，与 C# 的过滤顺序一致。
-    pub(super) fn filter_perf_osd(words: Vec<Word>) -> Vec<Word> {
+    pub(super) fn filter_perf_osd(mut words: Vec<Word>) -> Vec<Word> {
         let refs: Vec<(&str, f32, f32, f32, f32)> = words
             .iter()
             .map(|w| (w.text.as_str(), w.x, w.y, w.w, w.h))
             .collect();
-        let keep = crate::ocr_norm::perf_osd_keep_mask(&refs);
+        let mut keep = crate::ocr_norm::perf_osd_keep_mask(&refs).into_iter();
+        words.retain(|_| keep.next().unwrap_or(true));
         words
-            .into_iter()
-            .zip(keep)
-            .filter_map(|(w, k)| k.then_some(w))
-            .collect()
     }
 }
 

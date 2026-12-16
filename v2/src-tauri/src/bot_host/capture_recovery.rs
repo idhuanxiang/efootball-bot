@@ -68,12 +68,19 @@ pub(super) fn valid_layout(frame: &v2_vision::Frame) -> bool {
             .is_some_and(|size| size <= frame.bgra.len())
 }
 
+// A menu probe keeps the current session. Only a real rebind may need
+// extra time for a low-end GPU to produce its first usable frame.
+pub(super) fn first_frame_budget(compat: bool, probe: bool) -> Duration {
+    Duration::from_millis(if compat && !probe { 3000 } else { 1500 })
+}
+
 #[cfg(target_os = "windows")]
 pub(super) fn validate_session(
     mut session: Box<dyn v2_vision::Capturer>,
+    budget: Duration,
     cancelled: impl FnMut() -> bool,
 ) -> io::Result<Box<dyn v2_vision::Capturer>> {
-    require_usable_frame(Duration::from_millis(1500), cancelled, |timeout| {
+    require_usable_frame(budget, cancelled, |timeout| {
         let Some((frame, black)) = session.next_frame_with_quality(timeout)? else {
             return Ok(None);
         };
@@ -91,6 +98,7 @@ pub(super) fn require_usable_frame(
 ) -> io::Result<()> {
     let deadline = Instant::now() + budget;
     let mut received_unusable = false;
+    let mut poll_floor_ms = 16;
     loop {
         if cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "抓屏恢复已取消"));
@@ -119,9 +127,12 @@ pub(super) fn require_usable_frame(
             None => {}
         }
         // Some backends immediately return None. Do not spin a CPU core.
-        let sleep = Duration::from_millis(16)
+        // Immediate black/empty replies are common during slow scene loads.
+        // Back off to 16 Hz without extending the deadline or blocking stop.
+        let sleep = Duration::from_millis(poll_floor_ms)
             .saturating_sub(started.elapsed())
             .min(deadline.saturating_duration_since(Instant::now()));
+        poll_floor_ms = (poll_floor_ms * 2).min(64);
         if !sleep.is_zero() {
             thread::sleep(sleep);
         }
@@ -131,6 +142,21 @@ pub(super) fn require_usable_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_rebind_only_extends_the_deadline_and_accepts_first_good_frame() {
+        for (compat, probe, ms) in [(false, false, 1500), (true, true, 1500), (true, false, 3000)] {
+            let budget = first_frame_budget(compat, probe);
+            assert_eq!(budget.as_millis(), ms);
+            let mut calls = 0;
+            require_usable_frame(budget, || false, |timeout| {
+                assert!(timeout <= 120);
+                calls += 1;
+                Ok(Some(true))
+            }).unwrap();
+            assert_eq!(calls, 1);
+        }
+    }
 
     #[test]
     fn retry_order_survives_cause_changes_and_menu_probes() {

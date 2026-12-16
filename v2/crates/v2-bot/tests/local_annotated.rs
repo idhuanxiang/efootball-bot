@@ -42,7 +42,9 @@ fn annotated_local_replay() {
                 engine.register(Box::new(MyLeagueScenario::new()));
                 assert!(engine.set_active("intl"));
             }
+            let started = std::time::Instant::now();
             let obs = engine.observe(&frame, &mut vision).unwrap();
+            let elapsed_us = started.elapsed().as_micros();
             match case["id"].as_u64() {
                 Some(278..=281) => {
                     let a = live.tick(&obs);
@@ -102,7 +104,7 @@ fn annotated_local_replay() {
                 _ => panic!("invalid action")
             };
             results.push(serde_json::json!({"id":case["id"],"tier":format!("{tier:?}"),"page":page,
-                "page_ok":case["page"]==page,"missed":missed,"done":done,
+                "elapsed_us": elapsed_us,"page_ok":case["page"]==page,"missed":missed,"done":done,
                 "reward_ok":case["done"].is_null() || case["done"]==done,
                 "actions":format!("{actions:?}"),"safe":ok}));
         }

@@ -1212,7 +1212,7 @@ fn worker_loop_windows_tick(
                         tick.blind_unparked = true;
                     }
                     let result = v2_vision::open_capturer_with_data_dir(backend, hwnd, tick.data_dir.clone())
-                        .and_then(|session| capture_recovery::validate_session(session, || {
+                        .and_then(|session| capture_recovery::validate_session(session, capture_recovery::first_frame_budget(compat_mode, probe_only), || {
                             stop.load(Ordering::Acquire)
                                 || tick.collection.as_ref().is_some_and(|run| run.is_cancelled())
                         }))

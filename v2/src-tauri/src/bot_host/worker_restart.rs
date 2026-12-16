@@ -124,14 +124,18 @@ pub(super) fn do_restart_game(
         return (false, tick.hwnd);
     }
     // ⑤ 重绑捕获/停靠（偏好文件落真实数据目录，与首选打开同口径）。
-    let rebuilt = {
+    let (opened, budget) = {
         let guard = lock(engine);
         match guard.as_ref() {
-            Some(e) => e.open_capturer_with_data_dir(new_hwnd, &tick.data_dir),
+            Some(e) => (
+                e.open_capturer_with_data_dir(new_hwnd, &tick.data_dir),
+                capture_recovery::first_frame_budget(e.config().timing.compat_mode, false),
+            ),
             None => return (false, tick.hwnd),
         }
-    }.and_then(|session| {
-        capture_recovery::validate_session(session, || stop.load(Ordering::Acquire))
+    };
+    let rebuilt = opened.and_then(|session| {
+        capture_recovery::validate_session(session, budget, || stop.load(Ordering::Acquire))
             .map_err(Into::into)
     });
     let capture_rebound = rebuilt.is_ok();
