@@ -501,6 +501,7 @@ struct ItemAim {
     polls: u8,
     overshoot_corrections: u8,
     stationary_retry_used: bool,
+    stationary_frames: u8,
     skip_reason: Option<ItemSkipReason>,
 }
 
@@ -525,6 +526,9 @@ impl ItemAim {
     }
 
     fn step(&mut self, obs: &Observation, want: i32) -> ItemStep {
+        // Only consecutive fresh views of the same row justify a second tap.
+        // Keep the overall wait budget independent of that evidence.
+        let stationary = std::mem::take(&mut self.stationary_frames);
         if obs.evidence_stale || obs.mostly_black {
             return ItemStep::Wait;
         }
@@ -566,7 +570,10 @@ impl ItemAim {
                 // made no progress. Retry only after the normal fresh-frame
                 // wait budget proves that the same non-target row still owns
                 // focus. No retry on a lost focus, overlay, or overshoot.
-                if !self.stationary_retry_used && self.polls >= 4 && self.last_moved_from == Some(row) {
+                if self.last_moved_from == Some(row) {
+                    self.stationary_frames = stationary.saturating_add(1);
+                }
+                if !self.stationary_retry_used && self.stationary_frames >= 5 {
                     self.stationary_retry_used = true;
                     self.polls = 0;
                     return if row < want { ItemStep::Down } else { ItemStep::Up };
@@ -3082,6 +3089,33 @@ mod points_entry_tests {
         assert_eq!(held.step(&row(1), 6), ItemStep::Down);
         for _ in 0..4 { assert_eq!(held.step(&row(1), 6), ItemStep::Wait); }
         assert_eq!(held.step(&row(1), 6), ItemStep::Skip);
+    }
+
+    #[test]
+    fn release_replay_item_aim_interrupted_scroll_does_not_retry_on_weak_evidence() {
+        let mut row = Observation::default();
+        row.probes.has_pixels = true;
+        row.probes.league_item_directional_row = Some(5);
+        for fault in 0..4 {
+            let mut aim = ItemAim::default();
+            assert_eq!(aim.step(&row, 6), ItemStep::Down);
+            for _ in 0..3 { assert_eq!(aim.step(&row, 6), ItemStep::Wait); }
+            let mut interrupted = row.clone();
+            match fault {
+                0 => interrupted.evidence_stale = true,
+                1 => interrupted.mostly_black = true,
+                2 => interrupted.probes.dialog_panel_on_black = true,
+                _ => interrupted.probes.league_item_directional_row = None,
+            }
+            assert_eq!(aim.step(&interrupted, 6), ItemStep::Wait);
+            assert!(matches!(aim.step(&row, 6), ItemStep::Wait | ItemStep::Skip));
+            if fault < 2 {
+                let mut target = row.clone();
+                target.probes.league_item_directional_row = Some(6);
+                target.probes.league_item_focus = Some(crate::probes::LeagueItemFocus { row: 6, in_use: false });
+                assert_eq!(aim.step(&target, 6), ItemStep::Confirm);
+            }
+        }
     }
 
     #[test]

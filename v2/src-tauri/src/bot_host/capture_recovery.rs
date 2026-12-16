@@ -4,6 +4,24 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Evaluate the poll and the frame under one tracker lock. No frame and
+/// continuous black have different recovery paths and cannot both win.
+pub(super) fn capture_health(
+    tracker: &mut crate::frame_ring::StaleTracker,
+    now: Instant,
+    polled: bool,
+    rebind: bool,
+    compat: bool,
+    verifying: bool,
+) -> (bool, bool, Duration) {
+    if !polled && !rebind {
+        tracker.note_frame(now);
+    }
+    let timeout = tracker.recovery_budget(compat, verifying);
+    let stale = tracker.is_stale(now);
+    (stale, !stale && tracker.has_persistent_black(timeout), timeout)
+}
+
 /// Keep throttling and backend rotation independent of the worker's I/O.
 /// A menu-only probe never consumes a failure or changes the fallback order.
 #[derive(Default)]
@@ -142,6 +160,25 @@ pub(super) fn require_usable_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_loss_takes_priority_over_black_history() {
+        let start = Instant::now();
+        let mut tracker = crate::frame_ring::StaleTracker::new();
+        for s in [0, 6, 12] {
+            tracker.note_frame_quality(start + Duration::from_secs(s), true);
+        }
+        let health = |tracker: &mut _, s, polled, rebind| {
+            let (lost, black, _) = capture_health(
+                tracker, start + Duration::from_secs(s), polled, rebind, false, false,
+            );
+            (lost, black)
+        };
+        assert_eq!(health(&mut tracker, 12, true, false), (false, true));
+        assert_eq!(health(&mut tracker, 22, true, false), (true, false));
+        assert_eq!(health(&mut tracker, 23, false, true), (true, false));
+        assert_eq!(health(&mut tracker, 24, false, false), (false, false));
+    }
 
     #[test]
     fn slow_rebind_only_extends_the_deadline_and_accepts_first_good_frame() {

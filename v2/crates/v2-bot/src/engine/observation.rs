@@ -136,6 +136,10 @@ impl BotEngine {
         self.last_full_ocr_cost = None;
         self.last_roi_ocr_cost = None;
         self.last_yolo_cost = None;
+        let mostly_black = captured_black.unwrap_or_else(|| frame.mostly_black());
+        if mostly_black && !force_ocr && !self.collection_guard && !self.step_once {
+            return Ok(self.black_transition(frame, vision));
+        }
         let was_steady = self.steady_in_match_streak >= STEADY_IN_MATCH_MIN_STREAK;
         // Only apply the faster popup path around active/recent match pages,
         // never to the game startup/login flow.
@@ -196,7 +200,6 @@ impl BotEngine {
         let exact = self.static_ocr_pixels.as_mut().and_then(|s| s.exact_key(frame));
         let frame_key = exact.unwrap_or_else(|| Self::evidence_frame_key(frame));
         let menu_woke = exact.is_none() && self.static_ocr_pixels.as_ref().is_some_and(|s| s.settled());
-        let mostly_black = captured_black.unwrap_or_else(|| frame.mostly_black());
         let detect_enabled = self.cfg.yolo.enabled && vision.yolo.is_some();
         let ocr_changed = self.last_ocr_frame != Some(frame_key);
         let popup_or_transition = quick.is_some_and(|q| {
@@ -334,52 +337,18 @@ impl BotEngine {
         } else {
             self.last_words.clone()
         };
-        let skip_pitch_yolo = self.last_page == PageKind::InMatch
-            && !ocr_due
-            && !force_ocr
-            && !popup_or_transition
-            && quick.is_some_and(|q| q.ordinary_pitch);
-        // Keep exact-frame hits, but never attach old boxes to a changed pitch.
-        // Black transition frames cannot authorize an action. A forced read,
-        // training capture or manual step retains its original inference path.
-        let same_frame = self.last_detect_frame == Some(frame_key);
-        let skip_black = mostly_black && !force_ocr && !self.collection_guard && !self.step_once;
-        let skip = skip_black || (skip_pitch_yolo && !same_frame);
-        let fresh_yolo = detect_enabled && !skip && !same_frame;
-        let detects = if !detect_enabled {
-            Vec::new()
-        } else if skip {
-            if let Some(perf) = &self.session_performance { perf.yolo_skip(skip_black); }
-            Vec::new()
-        } else if fresh_yolo {
-            let score_thresh = if self.cfg.yolo.score_threshold > 0.0 {
-                self.cfg.yolo.score_threshold as f32
-            } else {
-                YOLO_DEFAULT_SCORE_THRESH
-            };
-            let iou_thresh = if self.cfg.yolo.nms_iou > 0.0 {
-                self.cfg.yolo.nms_iou as f32
-            } else {
-                YOLO_DEFAULT_IOU_THRESH
-            };
-            let started = Instant::now();
-            let result = vision.detect(&frame.as_bgra(), score_thresh, iou_thresh);
-            self.last_yolo_cost = Some(started.elapsed());
-            let mut detects = result.map_err(|e| EngineError::Inference(format!("YOLO 推理失败：{e}")))?;
-            detects.retain(crate::perception::is_finite_detect);
-            if let (Some(perf), Some(model)) = (&self.session_performance, &vision.yolo) {
-                perf.yolo_stages([model.last_prep_ms, model.last_infer_ms, model.last_post_ms]);
-            }
-            self.last_detect_frame = Some(frame_key);
-            self.last_detects = detects.clone();
-            detects
-        } else {
-            if let Some(perf) = &self.session_performance { perf.yolo_hit(); }
-            // 像素未变：复用当前帧的检测，不因 OCR 到期重复推理。
-            self.last_detects.clone()
+        let skip_pitch = self.last_page == PageKind::InMatch
+            && !ocr_due && !force_ocr && !self.step_once && !self.collection_guard
+            && !popup_or_transition && quick.is_some_and(|q| q.ordinary_pitch);
+        use super::detection::DetectionRead;
+        let read = self.observe_detections(frame, vision, frame_key, detect_enabled, skip_pitch)?;
+        let fresh_yolo = matches!(read, DetectionRead::Fresh(_));
+        let skipped = matches!(read, DetectionRead::Skipped);
+        let detects = match read {
+            DetectionRead::Fresh(boxes) | DetectionRead::Cached(boxes) => boxes,
+            DetectionRead::Disabled | DetectionRead::Skipped => Vec::new(),
         };
-        let evidence_stale = (detect_enabled && skip) || self.evidence_is_stale(frame_key, detect_enabled);
-        // G01：像素探针（2px 步进）+ 磁贴焦点格 + 弹窗按钮探针。
+        let evidence_stale = skipped || self.evidence_is_stale(frame_key, detect_enabled);
         let probes = self.static_ocr_pixels.as_ref()
             .filter(|_| exact.is_some() && !evidence_stale && !mostly_black && !ocr_changed)
             .map_or_else(|| compute_screen_probes(frame, &words), |s| s.probes);

@@ -355,6 +355,21 @@ impl RustOcr {
             let mut cached_count = 0;
             let batches = active.chunk_by(|a,b| a.padded_width == b.padded_width)
                 .flat_map(|bucket| bucket.chunks(self.profile.batch_size));
+            // Serial reads can decode straight into the final vector. This also
+            // covers short ROI reads on machines with a recognition pool.
+            if self.pool.is_none() || batches.clone().nth(1).is_none() {
+                let mut words = Vec::with_capacity(active.len());
+                for batch in batches {
+                    if let Some(hit) = allow_batch_hits.then(|| self.cache.batch(frame, batch)).flatten() {
+                        cached_count += batch.len();
+                        words.extend(hit);
+                    } else {
+                        self.recognizer.run(frame, image, batch, &mut self.tensor, &mut words)?;
+                    }
+                }
+                if words.len() != active.len() { return Err("Missing OCR line".into()); }
+                return Ok((words, cached_count));
+            }
             // Count batches without allocating a second job list. Reuse only
             // vector capacity, never text or partial results from a failed run.
             let count = batches.clone().count();

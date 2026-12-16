@@ -191,6 +191,7 @@ pub const INPUT_DEAD_NOTE: &str = "进度保护已停止挂机：持续未确认
 mod faults;
 mod match_session;
 mod decision;
+mod detection;
 mod side_channels;
 mod telemetry;
 mod execution;

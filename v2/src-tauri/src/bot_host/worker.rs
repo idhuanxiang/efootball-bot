@@ -1157,16 +1157,10 @@ fn worker_loop_windows_tick(
         let polled = tick.capturer.take_poll_attempt();
         // 低帧率设备的加载过场可能持续数秒。只有持续收到黑帧才延长等待，
         // 断流、窗口更换和进程退出仍走各自的恢复路径。
-        let black_timeout = frame_ring::black_timeout(compat_mode, verifying_unpark);
-        let (no_frames, mut persistent_black) = tick
-            .stale
-            .lock()
-            .map(|mut s| {
-                if !polled && !tick.rebind_required {
-                    s.note_frame(now);
-                }
-                (s.is_stale(now), s.has_persistent_black(black_timeout))
-            })
+        let (no_frames, mut persistent_black, black_timeout) = tick.stale.lock()
+            .map(|mut tracker| capture_recovery::capture_health(
+                &mut tracker, now, polled, tick.rebind_required, compat_mode, verifying_unpark,
+            ))
             .unwrap_or_default();
         if persistent_black && !no_frames && !tick.rebind_required
             && matches!(tick.park_target, parker::ParkTarget::TransparentClickThrough)
@@ -1251,6 +1245,7 @@ fn worker_loop_windows_tick(
                         st.capture_active = Some(c.backend_name());
                         st.push_log("info", format!("捕获已恢复：{} 已收到可用画面", c.backend_name()));
                     }
+                    verifying_unpark = false;
                     tick.backend_wgc = c.backend_name() == "wgc";
                     if !matches!(c.backend_name(), "wgc" | "gdi") {
                         let _ = tick.parker.take();

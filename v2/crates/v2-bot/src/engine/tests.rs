@@ -1768,8 +1768,17 @@ fn running_match_wakes_real_replay_before_interval_and_rechecks_current_frame() 
     assert!(!black.fresh_yolo && black.observation.detects.is_empty());
     assert!(black.observation.mostly_black && black.observation.evidence_stale);
     assert!(changed_obs.evidence_stale);
+    for _ in 0..8 {
+        let transition = throttled_engine.observe_with_quality(&old, &mut vision, false, Some(true)).unwrap();
+        assert!(!transition.fresh_ocr && !transition.fresh_yolo);
+        assert!(transition.observation.words.is_empty() && transition.observation.detects.is_empty());
+        assert!(!throttled_engine.tick(&transition.observation).is_confirm());
+    }
     assert!(throttled_engine.last_ocr_cost.is_none());
     assert!(throttled_engine.last_yolo_cost.is_none(), "ordinary pitch YOLO must skip when OCR is throttled");
+
+    let restored = throttled_engine.observe_with_quality(&old, &mut vision, false, Some(false)).unwrap();
+    assert!(restored.fresh_ocr && restored.fresh_yolo && !restored.observation.evidence_stale);
 
     for (i, name) in ["inmatch_popup_tr.png", "postmatch_popup_2.png"].into_iter().enumerate() {
         let frame = match_wake_fixture(name);

@@ -111,4 +111,10 @@ fn annotated_local_replay() {
     }
     assert_eq!(results.len(), cases.len()*2);
     std::fs::write(dir.join(if std::env::var_os("EFB_REPLAY_MODELS").is_some() {"experimental.json"} else {"results.json"}),serde_json::to_vec_pretty(&results).unwrap()).unwrap();
+    // Preserve the complete report even when a regression fails the run.
+    for row in &results {
+        assert!(row["page_ok"] == true && row["reward_ok"] == true && row["safe"] == true
+            && row["missed"].as_array().is_some_and(Vec::is_empty),
+            "local replay mismatch: {row}");
+    }
 }

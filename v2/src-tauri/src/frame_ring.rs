@@ -223,6 +223,7 @@ fn encode_rgb_png(rgb: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
 pub struct StaleTracker {
     last_frame_at: Option<Instant>,
     black_since: Option<Instant>,
+    slow_transition_at: Option<Instant>,
     rebuilds: Vec<Instant>,
     failures: u32,
 }
@@ -242,6 +243,7 @@ impl StaleTracker {
         Self {
             last_frame_at: None,
             black_since: None,
+            slow_transition_at: None,
             rebuilds: Vec::new(),
             failures: 0,
         }
@@ -256,6 +258,11 @@ impl StaleTracker {
     /// 同一帧既更新取帧活性，也更新画面质量；一张正常帧即清除黑帧证据。
     pub fn note_frame_quality(&mut self, now: Instant, black: bool) {
         if !black {
+            // Learn only from a completed load with continuous delivery.
+            // Silence, rebinds and a single late frame are not load samples.
+            if !self.is_stale(now) && self.has_persistent_black(Duration::from_secs(8)) {
+                self.slow_transition_at = Some(now);
+            }
             // A real healthy frame ends a failed recovery episode.
             self.failures = 0;
             self.note_frame(now);
@@ -267,6 +274,14 @@ impl StaleTracker {
         }
         self.black_since.get_or_insert(now);
         self.last_frame_at = Some(now);
+    }
+
+    /// Only a recent slow load extends the normal 12s budget. Keep the
+    /// decision fixed for this episode even if the hint expires mid-load.
+    pub fn recovery_budget(&self, compat: bool, verifying: bool) -> Duration {
+        let slow = self.slow_transition_at.zip(self.black_since)
+            .is_some_and(|(last, start)| start.saturating_duration_since(last) < Duration::from_secs(300));
+        black_timeout(compat || slow, verifying)
     }
 
     /// 仅由实际收到的连续黑帧推进：单张黑帧后断流仍走无帧恢复。
@@ -625,6 +640,28 @@ mod tests {
         t.note_frame_quality(stall, true);
         assert!(!t.is_stale(stall));
         assert!(!t.has_persistent_black(BLACK_AFTER));
+    }
+
+    #[test]
+    fn slow_load_hint_expires_without_extending_stream_loss_or_redraw() {
+        let mut t = StaleTracker::new();
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        for s in [0, 4, 8] { t.note_frame_quality(at(s), true); }
+        assert_eq!(t.recovery_budget(false, false), BLACK_AFTER);
+        t.note_frame_quality(at(9), false);
+        for s in [308, 314, 320, 326, 332] {
+            t.note_frame_quality(at(s), true);
+            let budget = t.recovery_budget(false, false);
+            assert_eq!(budget.as_secs(), 24);
+            assert_eq!(t.has_persistent_black(budget), s == 332);
+            assert_eq!(t.recovery_budget(false, true).as_secs(), 4);
+        }
+        assert!(t.is_stale(at(342)));
+        t.note_frame_quality(at(343), false);
+        t.note_frame_quality(at(344), true);
+        assert_eq!(t.recovery_budget(false, false), BLACK_AFTER);
+        assert_eq!(t.recovery_budget(true, false).as_secs(), 24);
     }
 
     #[test]
