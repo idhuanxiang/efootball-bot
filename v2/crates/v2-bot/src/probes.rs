@@ -124,6 +124,8 @@ pub struct ScreenProbes {
     pub dialog_panel_on_black: bool,
     /// Current pixels show a second button beside the only recognized confirm label.
     pub unlabelled_popup_button: bool,
+    /// Missing sibling in the extended footer band; consumed only by weekly fallback.
+    pub weekly_footer_unlabelled_button: bool,
     /// 右上角非黑占比（0..1）。
     pub corner_content_share: f32,
     /// 中央亮色占比（0..1）。
@@ -291,9 +293,18 @@ impl<'a> BgraView<'a> {
 
 /// Confirm an adjacent rectangular button fill, independently of its OCR.
 pub(crate) fn popup_has_unlabelled_button(frame: &Frame, anchor_x: f32, anchor_y: f32) -> bool {
+    popup_has_unlabelled_in_band(frame, anchor_x, anchor_y, false)
+}
+
+pub(crate) fn weekly_footer_has_unlabelled_button(frame: &Frame, anchor_x: f32, anchor_y: f32) -> bool {
+    popup_has_unlabelled_in_band(frame, anchor_x, anchor_y, true)
+}
+
+fn popup_has_unlabelled_in_band(frame: &Frame, anchor_x: f32, anchor_y: f32, footer: bool) -> bool {
     let Some(view) = BgraView::from_frame(frame) else { return false };
     let (x, y) = (f64::from(anchor_x), f64::from(anchor_y));
-    if !(0.16..=0.84).contains(&x) || !(0.36..=0.96).contains(&y) {
+    let y_band = if footer { 0.88..=0.96 } else { 0.36..=0.83 };
+    if !(0.16..=0.84).contains(&x) || !y_band.contains(&y) {
         return false;
     }
 
@@ -302,9 +313,9 @@ pub(crate) fn popup_has_unlabelled_button(frame: &Frame, anchor_x: f32, anchor_y
     // parallel lines to avoid treating isolated text or a focus glow as a button.
     for vertical in [true, false] {
         let (main, cross) = if vertical { (y, x) } else { (x, y) };
-        let bands = popup_button_bands(&view, main, cross, vertical);
+        let bands = popup_button_bands(&view, main, cross, vertical, footer);
         for anchor in bands.iter().filter(|b| (b.center() - main).abs() <= 0.018) {
-            let anchor_cross = popup_button_bands(&view, cross, anchor.center(), !vertical);
+            let anchor_cross = popup_button_bands(&view, cross, anchor.center(), !vertical, footer);
             for other in bands.iter().filter(|b| {
                 let gap = (b.start - anchor.end).max(anchor.start - b.end);
                 let ratio = b.size() / anchor.size();
@@ -312,7 +323,7 @@ pub(crate) fn popup_has_unlabelled_button(frame: &Frame, anchor_x: f32, anchor_y
                     && (b.center() - anchor.center()).abs() <= if vertical { 0.178 } else { 0.39 }
                     && (0.65..=1.55).contains(&ratio)
             }) {
-                let other_cross = popup_button_bands(&view, cross, other.center(), !vertical);
+                let other_cross = popup_button_bands(&view, cross, other.center(), !vertical, footer);
                 if anchor_cross.iter().filter(|b| (b.center() - cross).abs() <= 0.035)
                     .any(|a| other_cross.iter().any(|b| {
                         (a.center() - b.center()).abs() <= 0.026
@@ -338,7 +349,7 @@ impl ButtonBand {
     fn size(self) -> f64 { self.end - self.start }
 }
 
-fn popup_button_bands(v: &BgraView<'_>, main: f64, cross: f64, vertical: bool) -> Vec<ButtonBand> {
+fn popup_button_bands(v: &BgraView<'_>, main: f64, cross: f64, vertical: bool, footer: bool) -> Vec<ButtonBand> {
     let (step, reach, min, max, offset) = if vertical {
         (0.004, 0.235, 0.034, 0.102, 0.043)
     } else {
@@ -346,7 +357,7 @@ fn popup_button_bands(v: &BgraView<'_>, main: f64, cross: f64, vertical: bool) -
     };
     let first = (main - reach).max(if vertical { 0.29 } else { 0.08 });
     let last = (main + reach).min(if vertical {
-        if main > 0.83 { 0.99 } else { 0.89 }
+        if footer { 0.99 } else { 0.89 }
     } else { 0.92 });
     let mut strips = Vec::with_capacity(((last - first) / step) as usize + 1);
     let mut pos = first;
@@ -1205,6 +1216,7 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         skip_banner_green: skip_banner_has_check(frame, words),
         dialog_panel_on_black: is_dialog_panel_on_black(frame),
         unlabelled_popup_button: false,
+        weekly_footer_unlabelled_button: false,
         corner_content_share: corner,
         light_share: light,
         pitch_share: pitch,

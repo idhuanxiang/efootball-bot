@@ -371,6 +371,10 @@ impl PopupBrain {
         obs.probes.unlabelled_popup_button = !obs.evidence_stale && !obs.mostly_black
             && buttons.len() == 1 && buttons[0].is_confirm
             && crate::probes::popup_has_unlabelled_button(frame, buttons[0].center_x, buttons[0].center_y);
+        obs.probes.weekly_footer_unlabelled_button = !obs.evidence_stale && !obs.mostly_black
+            && matches!(buttons.as_slice(), [button] if button.is_confirm
+                && (0.43..=0.57).contains(&button.center_x)
+                && crate::probes::weekly_footer_has_unlabelled_button(frame, button.center_x, button.center_y));
         obs.popup_buttons = buttons;
     }
 

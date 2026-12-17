@@ -421,6 +421,7 @@ fn activity_points_award_amount(obs: &Observation) -> Option<u32> {
 fn verified_footer_notice(obs: &Observation) -> bool {
     if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels
         || obs.probes.pitch_like || obs.probes.unlabelled_popup_button
+        || obs.probes.weekly_footer_unlabelled_button
         || obs.contains_any(&["选择要使用的物品", "购买", "付款", "覆盖"])
         || obs.words.len() > 12
     {
@@ -3591,6 +3592,9 @@ mod tests {
             assert!(!verified_footer_notice(&stale));
             let mut blank_sibling = frame.clone();
             blank_sibling.probes.unlabelled_popup_button = true;
+            assert!(!verified_footer_notice(&blank_sibling));
+            blank_sibling.probes.unlabelled_popup_button = false;
+            blank_sibling.probes.weekly_footer_unlabelled_button = true;
             assert!(!verified_footer_notice(&blank_sibling));
             let mut pair = frame;
             pair.words.push(w("取消", 0.76, 0.91));
