@@ -2900,6 +2900,15 @@ impl Scenario for WeeklyScenario {
         {
             return action;
         }
+        // After a match, LaunchReady can persist while a receipt covers
+        // the next event home. Let only the verified single-OK receipt own input.
+        if self.phase == WkPhase::LaunchReady && wk == WkScreen::EntryPopup
+            && is_verified_activity_points_award(obs)
+        {
+            self.seq.clear();
+            self.seq_screen = None;
+            return self.handle_popup_with_page(obs, Some(raw_wk));
+        }
         // A fallback, not a replacement for a known modal's handler.
         let popup_id = WeeklyPopupId::classify(wk, obs);
         if popup_id.footer_notice && !popup_id.activity_points_award && !popup_id.setup_notice
@@ -3373,6 +3382,35 @@ mod tests {
         next.probes.weekly_intro_focus = crate::probes::WeeklyIntroFocus::Enter;
         assert_eq!(scenario.step(&next, &cfg), BotAction::Confirm.with_wait(INTRO_RECHECK_MS));
         assert!(scenario.popup_submitted.is_none());
+    }
+
+    #[test]
+    fn launch_ready_routes_verified_receipt_before_queued_navigation() {
+        let cfg = AppConfig::default();
+        let mut receipt = obs(vec![
+            w("前往比赛", 0.15, 0.25), w("胜场积分", 0.76, 0.25),
+            Word { w: 0.27, h: 0.20, ..w("2030", 0.36, 0.25) },
+            Word { w: 0.20, h: 0.06, ..w("获得的活动积分", 0.40, 0.50) },
+            w("OK", 0.45, 0.71),
+            w("返回", 0.09, 0.93),
+        ]);
+        receipt.probes.has_pixels = true;
+        receipt.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&receipt);
+        receipt.popup_buttons[0].luma = 255;
+        assert!(is_verified_activity_points_award(&receipt));
+
+        let mut s = WeeklyScenario::new();
+        s.set_phase(WkPhase::LaunchReady);
+        s.seq.push(BotAction::DpadUp);
+        assert_eq!(s.step(&receipt, &cfg), BotAction::Confirm);
+        assert!(s.seq.is_empty());
+        assert!(s.popup_submitted.is_some_and(|popup| popup.id.activity_points_award));
+        assert_eq!(s.step(&receipt, &cfg), BotAction::Wait(220));
+        let mut stale = receipt.clone();
+        stale.evidence_stale = true;
+        s.popup_submitted.as_mut().unwrap().since -= Duration::from_secs(1);
+        assert_eq!(s.step(&stale, &cfg), BotAction::Wait(220));
+        assert_eq!(s.step(&receipt, &cfg), BotAction::Confirm);
     }
 
     #[test]
