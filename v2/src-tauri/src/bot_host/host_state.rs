@@ -129,6 +129,7 @@ pub(crate) struct HostState {
     pub(super) rotation_view: rotation::QueueView,
     #[cfg(windows)]
     pub(super) rotation_completed: bool,
+    pub(super) finish_current_pending: bool,
     /// N17：全局热键是否已注册成功（`GlobalHotkey::register` 的结果）。
     pub(super) hotkey_available: bool,
     pub(super) hotkey_active: Option<String>,
@@ -256,6 +257,7 @@ impl Default for HostState {
             rotation_view: rotation::QueueView::default(),
             #[cfg(windows)]
             rotation_completed: false,
+            finish_current_pending: false,
             hotkey_available: false,
             hotkey_active: None,
             resume_hotkey_active: None,

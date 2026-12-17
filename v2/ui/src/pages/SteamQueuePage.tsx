@@ -15,7 +15,6 @@ const panelBorder = "1px solid var(--border)";
 export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => void }) {
   const [cfg, setCfg] = useState<AppConfig>();
   const [enabled, setEnabled] = useState(false);
-  const [manualOrder, setManualOrder] = useState(true);
   const [accounts, setAccounts] = useState<SteamAccountCard[]>([]);
   const [accountIds, setAccountIds] = useState<string[]>([]);
   const [view, setView] = useState<SteamQueueView>();
@@ -31,7 +30,7 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
   const accountsById = new Map(accounts.map((a) => [a.id, a]));
   const validSelected = accountIds.filter((id) => accountsById.get(id)?.remembered);
   const canEnable = !accountLoading && !loadError && validSelected.length >= MIN_QUEUE_ACCOUNTS;
-  const pinned = manualOrder ? undefined : accounts.find((a) => a.current && validSelected.includes(a.id))?.id;
+  const pinned = accounts.find((a) => a.current && validSelected.includes(a.id))?.id;
   const skipped = view?.skipped_accounts ?? [];
   const progress = view && queueProgress(view.completed_accounts.length, view.total_accounts,
     skipped.length, view.login_unconfirmed_accounts?.length ?? 0);
@@ -54,7 +53,6 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
       if (gone) return;
       setCfg(data);
       setEnabled(data.SteamRotationEnabled ?? false);
-      setManualOrder(data.SteamRotationManualOrder ?? true);
       const savedIds = (data.SteamRotationAccounts ?? "").split(/[\s,，]+/).filter(Boolean);
       savedPlan.current = { ids: savedIds, manual: data.SteamRotationManualOrder ?? true };
       setAccountIds(savedIds);
@@ -82,7 +80,7 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
   }, [view?.phase, view?.account_id]);
 
   useEffect(() => {
-    if (manualOrder || active) return;
+    if (active) return;
     let gone = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const updateCurrent = async () => {
@@ -96,22 +94,20 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
     };
     void updateCurrent();
     return () => { gone = true; clearTimeout(timer); };
-  }, [manualOrder, active]);
+  }, [active]);
 
   useEffect(() => {
     const baseline = savedPlan.current;
     if (!baseline || active || saving || saveFailed) return;
     const idsChanged = JSON.stringify(baseline.ids) !== JSON.stringify(accountIds);
-    const manualChanged = baseline.manual !== manualOrder;
-    if (!idsChanged && !manualChanged) return;
+    if (!idsChanged) return;
     setSaving(true);
     setError("");
-    void steamQueueSave(undefined, idsChanged ? accountIds : undefined, undefined,
-      manualChanged ? manualOrder : undefined, baseline)
-      .then(() => { savedPlan.current = { ids: accountIds, manual: manualOrder }; })
+    void steamQueueSave(undefined, accountIds, undefined, undefined, baseline)
+      .then(() => { savedPlan.current = { ids: accountIds, manual: baseline.manual }; })
       .catch((e) => { setSaveFailed(true); setError(friendlyInvokeError(e)); })
       .finally(() => setSaving(false));
-  }, [accountIds, manualOrder, active, saving, saveFailed]);
+  }, [accountIds, active, saving, saveFailed]);
 
   const refreshAccounts = async () => {
     setAccountLoading(true); setLoadError("");
@@ -225,12 +221,10 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
           accounts={accounts}
           displayedIds={displayedIds}
           pinned={pinned}
-          manualOrder={manualOrder}
           locked={locked || accountLoading || Boolean(loadError)}
           running={active}
           loading={accountLoading}
           saving={saving}
-          onManualOrderChange={(value) => { setSaveFailed(false); setManualOrder(value); }}
           onMove={moveAccount}
         />
         {saveFailed && <GhostButton disabled={locked} onClick={() => setSaveFailed(false)}>重试保存账号设置</GhostButton>}

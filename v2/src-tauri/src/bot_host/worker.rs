@@ -1071,7 +1071,11 @@ fn worker_loop_windows_tick(
     let mut recorder = checkpoint::Recorder::new(tick.collection.is_none() && lock(state).rotation_owner.is_none());
     let mut last_step_errored = false;
     let mut consecutive_tick_errors: u32 = 0;
-    let mut compat_mode = lock(engine).as_ref().is_some_and(|e| e.config().timing.compat_mode);
+    let (mut compat_mode, allow_screen_capture) = lock(engine).as_ref().map_or((false, false), |e| {
+        let cfg = e.config();
+        (cfg.timing.compat_mode, cfg.capture_mode == v2_core::config::CaptureMode::Dxgi
+            && !cfg.background_parking.enabled)
+    });
     let mut verifying_unpark = false;
     // G31 心跳：每 30 分钟写一行（只写文件，不进内存环），定位死亡时间。
     let mut last_heartbeat = Instant::now();
@@ -1208,7 +1212,7 @@ fn worker_loop_windows_tick(
                     let hwnd = h.0 as isize;
                     tick.last_hwnd_gone = None;
                     let backend = tick.capture_retry.backend(
-                        tick.capturer.backend_name(), recover_black, probe_only,
+                        tick.capturer.backend_name(), recover_black, probe_only, allow_screen_capture,
                     );
                     let cause = if tick.rebind_required { "窗口已更换" }
                         else if probe_only { "菜单停滞" }
@@ -1520,6 +1524,12 @@ fn worker_loop_windows_tick(
                 apply_finished_match(engine, state, tick.archive.as_ref());
                 if let Some(value) = checkpoint_update { recorder.persist(&tick.data_dir, value); }
                 if stopped {
+                    if lock(engine).as_ref().is_some_and(BotEngine::finish_current_match_stopped) {
+                        let st = lock(state);
+                        if let Some(owner) = st.rotation_owner.as_ref() {
+                            owner.store(true, Ordering::Release);
+                        }
+                    }
                     engine_stopped = true;
                     break StopReason::EngineStop;
                 }

@@ -49,14 +49,14 @@ impl RetryPolicy {
         self.last_attempt = Some(now);
     }
 
-    pub(super) fn backend<'a>(&mut self, current: &'a str, black: bool, probe: bool) -> &'a str {
-        if probe {
+    pub(super) fn backend<'a>(&mut self, current: &'a str, black: bool, probe: bool, allow_screen: bool) -> &'a str {
+        if probe && (current != "dxgi" || allow_screen) {
             return current;
         }
         if self.failures == 0 {
             self.started_black = black;
         }
-        candidate(current, self.started_black, self.failures)
+        candidate(current, self.started_black, self.failures, allow_screen)
     }
 
     pub(super) fn failed(&mut self) {
@@ -68,7 +68,11 @@ impl RetryPolicy {
     }
 }
 
-fn candidate(current: &str, black: bool, failure: usize) -> &'static str {
+fn candidate(current: &str, black: bool, failure: usize, allow_screen: bool) -> &'static str {
+    if !allow_screen {
+        let window_only = if current == "wgc" { ["gdi", "wgc"] } else { ["wgc", "gdi"] };
+        return window_only[failure % window_only.len()];
+    }
     let order = match (current, black) {
         ("wgc", true) => ["gdi", "dxgi", "wgc"],
         ("wgc", false) => ["dxgi", "gdi", "wgc"],
@@ -201,16 +205,16 @@ mod tests {
         let now = Instant::now();
         assert!(policy.ready(now));
         policy.begin(now);
-        assert_eq!(policy.backend("wgc", true, false), "gdi");
+        assert_eq!(policy.backend("wgc", true, false, true), "gdi");
         policy.failed();
         assert!(!policy.ready(now + Duration::from_millis(4999)));
         assert!(policy.ready(now + Duration::from_secs(5)));
-        assert_eq!(policy.backend("wgc", false, true), "wgc");
-        assert_eq!(policy.backend("wgc", false, false), "dxgi");
+        assert_eq!(policy.backend("wgc", false, true, true), "wgc");
+        assert_eq!(policy.backend("wgc", false, false, true), "dxgi");
         policy.failed();
-        assert_eq!(policy.backend("wgc", false, false), "wgc");
+        assert_eq!(policy.backend("wgc", false, false, true), "wgc");
         policy.recovered();
-        assert_eq!(policy.backend("wgc", false, false), "dxgi");
+        assert_eq!(policy.backend("wgc", false, false, true), "dxgi");
         assert!(!policy.ready(now), "recovery must not bypass the cooldown");
     }
 
@@ -218,12 +222,26 @@ mod tests {
     fn no_frame_rotates_away_from_the_current_backend() {
         assert_eq!(
             (0..3)
-                .map(|i| candidate("wgc", false, i))
+                .map(|i| candidate("wgc", false, i, true))
                 .collect::<Vec<_>>(),
             ["dxgi", "gdi", "wgc"]
         );
-        assert_eq!(candidate("wgc", true, 0), "gdi");
-        assert_eq!(candidate("gdi", false, 0), "wgc");
+        assert_eq!(candidate("wgc", true, 0, true), "gdi");
+        assert_eq!(candidate("gdi", false, 0, true), "wgc");
+    }
+
+    #[test]
+    fn window_mode_never_recovers_by_reading_the_desktop() {
+        for current in ["wgc", "gdi", "dxgi", "unknown"] {
+            for black in [false, true] {
+                for failure in 0..24 {
+                    assert!(matches!(candidate(current, black, failure, false), "wgc" | "gdi"));
+                }
+            }
+        }
+        let mut policy = RetryPolicy::default();
+        assert_eq!(policy.backend("dxgi", false, true, false), "wgc");
+        assert_eq!(policy.backend("dxgi", false, true, true), "dxgi");
     }
 
     #[test]

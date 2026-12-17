@@ -63,13 +63,29 @@ fn fresh_game_never_reuses_old_window_or_launches_after_failed_close_or_identity
 
 const STEAM_ID_BASE: u64 = 76561197960265728;
 
-/// Effective run order. Never add an account that wasn't selected.
-pub fn prioritize_current(ids: &mut [u32], manual_order: bool, current: u32) {
-    if !manual_order {
-        if let Some(index) = ids.iter().position(|id| *id == current) {
-            ids[..=index].rotate_right(1);
-        }
+/// Keep the selected, currently logged-in account first. When logged out,
+/// or when that identity is not selected, preserve the saved order.
+pub fn prioritize_current(ids: &mut [u32], current: Option<u32>) {
+    if let Some(index) = current.and_then(|id| ids.iter().position(|candidate| *candidate == id)) {
+        ids[..=index].rotate_right(1);
     }
+}
+
+#[cfg(any(windows, test))]
+fn reuse_game_or_launch(
+    mut verify: impl FnMut() -> Result<(), String>,
+    game_running: impl FnOnce() -> Result<bool, String>,
+    wait_for_window: impl FnOnce() -> Result<(), String>,
+    launch: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    verify()?;
+    if game_running()? {
+        wait_for_window()?;
+    } else {
+        verify()?;
+        launch()?;
+    }
+    verify()
 }
 
 /// Stable separation of selected accounts; never enroll an unselected identity.
@@ -352,7 +368,7 @@ fn read_cached_avatar_png(dir: &std::path::Path, id: &str) -> Option<Vec<u8>> {
 mod platform;
 #[cfg(windows)]
 pub use platform::{
-    active_user, cached_avatar, list_saved, prepare_game, remembered_ids, switch_and_launch,
+    active_user, cached_avatar, list_saved, prepare_game, prepare_current_game, remembered_ids, switch_and_launch,
     SteamInputSession,
 };
 
@@ -404,15 +420,38 @@ mod tests {
     }
 
     #[test]
-    fn optional_priority_is_stable_and_never_adds_an_unselected_id() {
+    fn current_priority_is_stable_and_never_adds_an_unselected_id() {
         let original = [2, 3, 1, 4];
         let mut ids = original;
-        prioritize_current(&mut ids, true, 1);
+        prioritize_current(&mut ids, None);
         assert_eq!(ids, original);
-        prioritize_current(&mut ids, false, 8);
+        prioritize_current(&mut ids, Some(8));
         assert_eq!(ids, original);
-        prioritize_current(&mut ids, false, 1);
+        prioritize_current(&mut ids, Some(1));
         assert_eq!(ids, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn reuse_waits_for_the_open_game_and_launches_only_if_missing() {
+        use std::cell::RefCell;
+        for running in [true, false] {
+            let actions = RefCell::new(Vec::new());
+            reuse_game_or_launch(
+                || { actions.borrow_mut().push("verify"); Ok(()) },
+                || Ok(running),
+                || { actions.borrow_mut().push("wait"); Ok(()) },
+                || { actions.borrow_mut().push("launch"); Ok(()) },
+            ).unwrap();
+            let expected = if running { &["verify", "wait", "verify"][..] }
+                else { &["verify", "verify", "launch", "verify"][..] };
+            assert_eq!(actions.into_inner(), expected);
+        }
+        assert!(reuse_game_or_launch(
+            || Err("Steam 账号已变化".into()),
+            || panic!("must not inspect or use a game after identity verification fails"),
+            || panic!("must not reuse a game after identity verification fails"),
+            || panic!("must not launch after identity verification fails"),
+        ).is_err());
     }
 
     #[test]

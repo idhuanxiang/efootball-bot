@@ -10,6 +10,7 @@ import {
 import type { ReactNode } from "react";
 import { useBotEvents } from "../events";
 import type { BotEvent } from "../api";
+import { collectNewToastEvents } from "./toastEventHistory";
 
 /**
  * B5 应用内 toast：顶层轻量反馈层（C# 只有模态弹窗 + 日志 + 状态行，
@@ -255,11 +256,9 @@ export function EventToastBridge({
   const lastPushedRef = useRef<Map<string, number>>(new Map());
 
   useEffect(() => {
-    for (const e of events) {
-      const key = `${e.ts}|${e.level}|${e.kind ?? ""}|${e.message}`;
-      if (seenRef.current.has(key)) continue;
-      seenRef.current.add(key);
-      if (seenRef.current.size > 500) seenRef.current = new Set([key]);
+    const { nextKeys, freshEvents } = collectNewToastEvents(events, seenRef.current, Date.now());
+    seenRef.current = nextKeys;
+    for (const e of freshEvents) {
       const level = e.level.toLowerCase();
       const notableKind = e.kind !== undefined && NOTABLE_KINDS.has(e.kind);
       if (level !== "error" && level !== "fatal" && level !== "warn" && level !== "warning" && !notableKind) {

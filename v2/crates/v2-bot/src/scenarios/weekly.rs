@@ -390,6 +390,32 @@ fn is_verified_activity_points_award(obs: &Observation) -> bool {
     }).is_some_and(|label| label.right - label.left >= 0.10 && ok.center_y - label.center_y >= 0.08)
 }
 
+// Read only the prominent, centered receipt amount, never the underlying
+// event's win points or the small “points remaining” on the receipt.
+fn activity_points_award_amount(obs: &Observation) -> Option<u32> {
+    let mut candidates = obs.words.iter().filter_map(|w| {
+        if !crate::perception::is_finite_word(w)
+            || !(0.42..=0.58).contains(&cx(w)) || !(0.26..=0.45).contains(&cy(w))
+            || !(0.095..=0.25).contains(&w.h) || !(0.035..=0.43).contains(&w.w)
+        {
+            return None;
+        }
+        let text: String = w.text.chars().map(crate::ocr_norm::normalize_char)
+            .filter(|c| !c.is_whitespace()).collect();
+        let mut groups = text.split(',');
+        let first = groups.next()?;
+        let mut digits = first.to_owned();
+        for group in groups {
+            if !(1..=3).contains(&first.len()) || group.len() != 3 { return None; }
+            digits.push_str(group);
+        }
+        ((1..=7).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| digits.parse().ok()).flatten()
+    });
+    let amount = candidates.next()?;
+    candidates.next().is_none().then_some(amount)
+}
+
 /// 周活动界面分类（C# `WeeklyBrain.Classify` 的 OCR+YOLO 移植；
 /// 判定顺序与原版一致，像素探针分支除外，见模块文档）。
 #[must_use]
@@ -683,6 +709,8 @@ enum PopupRetryStage {
 struct WeeklyPopupSubmission {
     id: WeeklyPopupId,
     title: Option<u64>,
+    receipt_amount: Option<u32>,
+    receipt_second_a_at: Option<Instant>,
     requires_multiple: bool,
     since: Instant,
     stage: PopupRetryStage,
@@ -1184,9 +1212,12 @@ impl WeeklyScenario {
             self.popup_focus_wait.as_ref().is_some_and(|state| state.requires_multiple));
         if action.is_confirm() {
             self.popup_focus_wait = None;
+            let id = WeeklyPopupId::classify(raw_page.unwrap_or_else(|| classify_weekly(obs)), obs);
             self.popup_submitted = Some(WeeklyPopupSubmission {
-                id: WeeklyPopupId::classify(raw_page.unwrap_or_else(|| classify_weekly(obs)), obs),
+                id,
                 title: Self::popup_title_fingerprint(obs),
+                receipt_amount: if id.activity_points_award { activity_points_award_amount(obs) } else { None },
+                receipt_second_a_at: None,
                 requires_multiple,
                 since: Instant::now(),
                 stage: PopupRetryStage::FirstA,
@@ -1251,13 +1282,24 @@ impl WeeklyScenario {
         consistent_change || (main_page && (!still_overlay || is_event_difficulty_confirm_popup(obs)))
     }
 
+    fn pending_popup_destination(previous: WeeklyPopupSubmission, wk: WkScreen, ml: MenuScreen, obs: &Observation) -> bool {
+        // Missing OCR of the title/OK does not make the dimmed home a new page
+        // when the same centered receipt amount is still visible.
+        if wk == WkScreen::EventHome && previous.receipt_amount.is_some_and(|a| {
+            activity_points_award_amount(obs) == Some(a)
+        }) {
+            return false;
+        }
+        Self::popup_destination(previous.id, wk, ml, obs)
+    }
+
     fn verify_popup_submission(
         &mut self, wk: WkScreen, ml: MenuScreen, obs: &Observation,
     ) -> Option<BotAction> {
         use crate::popup_brain::VERIFIED_POPUP_RECHECK_MS;
         let previous = self.popup_submitted?;
         let fresh = !obs.evidence_stale && !obs.mostly_black;
-        if fresh && Self::popup_destination(previous.id, wk, ml, obs) {
+        if fresh && Self::pending_popup_destination(previous, wk, ml, obs) {
             self.popup_submitted = None;
             return None;
         }
@@ -1269,10 +1311,26 @@ impl WeeklyScenario {
             return Some(BotAction::Nothing);
         }
         let wait = BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
-        // The receipt is a one-shot acknowledgment: after A, keep the existing
-        // bounded observation window, but never send another key to the receipt.
+        // Only a positively re-identified receipt can get two extra A presses.
+        // No generic Up/B recovery; keep the original timeout unchanged.
         if previous.id.activity_points_award {
-            return Some(wait);
+            if !fresh || wk != WkScreen::EntryPopup || !is_verified_activity_points_award(obs)
+                || !previous.receipt_amount.is_some_and(|a| activity_points_award_amount(obs) == Some(a))
+            {
+                return Some(wait);
+            }
+            let now = Instant::now();
+            let (stage, receipt_second_a_at, note) = match previous.stage {
+                PopupRetryStage::FirstA if age >= Duration::from_secs(1) =>
+                    (PopupRetryStage::SecondA, Some(now), "[周活动] 同一活动积分弹窗未关闭，核验唯一 OK 后补按 A（第 2 次）"),
+                PopupRetryStage::SecondA if previous.receipt_second_a_at.is_some_and(|t|
+                    now.saturating_duration_since(t) >= Duration::from_secs(1)) =>
+                    (PopupRetryStage::ThirdA, previous.receipt_second_a_at, "[周活动] 同一活动积分弹窗仍未关闭，间隔约 1 秒再按 A（第 3 次，最后一次）"),
+                _ => return Some(wait),
+            };
+            self.popup_submitted = Some(WeeklyPopupSubmission { stage, receipt_second_a_at, ..previous });
+            self.logs.push(note.into());
+            return Some(BotAction::Confirm);
         }
         let settle = if matches!(previous.stage, PopupRetryStage::AfterMove { .. }) { 250 } else { 700 };
         if !fresh || age < Duration::from_millis(settle) || !previous.id.is_known()
@@ -2679,7 +2737,7 @@ impl Scenario for WeeklyScenario {
         let wk = frame.weekly_page();
         let ml = if wk == WkScreen::None { classify_menu(obs) } else { MenuScreen::Unknown };
         if let Some(previous) = self.popup_submitted {
-            Self::popup_destination(previous.id, wk, ml, obs)
+            Self::pending_popup_destination(previous, wk, ml, obs)
         } else if self.slot_submitted.is_some() {
             wk == WkScreen::EventIntro || is_intro_destination(wk)
         } else if self.hub_submitted.is_some() {
@@ -3217,6 +3275,82 @@ mod tests {
         next.probes.weekly_intro_focus = crate::probes::WeeklyIntroFocus::Enter;
         assert_eq!(scenario.step(&next, &cfg), BotAction::Confirm.with_wait(INTRO_RECHECK_MS));
         assert!(scenario.popup_submitted.is_none());
+    }
+
+    #[test]
+    fn same_weekly_points_receipt_stops_after_three_a_presses_and_keeps_the_original_deadline() {
+        let cfg = AppConfig::default();
+        let mut receipt = obs(vec![
+            w("前往比赛", 0.15, 0.25), w("胜场积分", 0.76, 0.25),
+            Word { w: 0.27, h: 0.20, ..w("2030", 0.36, 0.25) },
+            Word { w: 0.20, h: 0.06, ..w("获得的活动积分", 0.40, 0.50) },
+            w("OK", 0.45, 0.71),
+            Word { w: 0.095, h: 0.07, ..w("2,030", 0.82, 0.24) },
+        ]);
+        receipt.probes.has_pixels = true;
+        receipt.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&receipt);
+        assert_eq!(receipt.popup_buttons.len(), 1);
+        receipt.popup_buttons[0].luma = 255;
+        assert_eq!(activity_points_award_amount(&receipt), Some(2030));
+        assert!(is_verified_activity_points_award(&receipt));
+
+        let mut s = WeeklyScenario::new();
+        assert_eq!(s.step(&receipt, &cfg), BotAction::Confirm);
+        assert_eq!(s.step(&receipt, &cfg), BotAction::Wait(220));
+        let first = Instant::now() - Duration::from_millis(1150);
+        s.popup_submitted.as_mut().unwrap().since = first;
+        for case in 0..7 {
+            let mut candidate = receipt.clone();
+            match case {
+                0 => candidate.words[2].text = "2300".into(),
+                1 => candidate.evidence_stale = true,
+                2 => candidate.mostly_black = true,
+                3 => candidate.probes.unlabelled_popup_button = true,
+                4 => candidate.popup_buttons[0].luma = 30,
+                5 => { candidate.words.remove(2); }
+                6 => {
+                    candidate.words.truncate(3);
+                    candidate.popup_buttons.clear();
+                    assert_eq!(classify_weekly(&candidate), WkScreen::EventHome);
+                    assert!(!s.ui_transition_reached(&candidate));
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(s.step(&candidate, &cfg), BotAction::Wait(220), "case {case}");
+        }
+        let mut same = receipt.clone();
+        same.words[2].text = "２，０３０".into();
+        assert_eq!(s.step(&same, &cfg), BotAction::Confirm);
+        assert_eq!(s.popup_submitted.unwrap().since, first);
+        // Even if the first A was long ago, the third A waits from the second.
+        s.popup_submitted.as_mut().unwrap().since = Instant::now() - Duration::from_secs(3);
+        assert_eq!(s.step(&receipt, &cfg), BotAction::Wait(220));
+        s.popup_submitted.as_mut().unwrap().receipt_second_a_at = Some(Instant::now() - Duration::from_millis(1100));
+        let mut wrong = receipt.clone();
+        wrong.words[2].text = "2300".into();
+        assert_eq!(s.step(&wrong, &cfg), BotAction::Wait(220));
+        assert_eq!(s.step(&receipt, &cfg), BotAction::Confirm);
+        assert_eq!(s.popup_submitted.unwrap().stage, PopupRetryStage::ThirdA);
+        assert_eq!(s.step(&receipt, &cfg), BotAction::Wait(220));
+        let home = obs(vec![w("前往比赛", 0.15, 0.25), w("胜场积分", 0.76, 0.25)]);
+        assert!(s.ui_transition_reached(&home));
+        assert_eq!(s.step(&home, &cfg), BotAction::Wait(800));
+        assert!(s.popup_submitted.is_none());
+
+        let mut timeout = WeeklyScenario::new();
+        assert_eq!(timeout.step(&receipt, &cfg), BotAction::Confirm);
+        timeout.popup_submitted.as_mut().unwrap().since = Instant::now() - Duration::from_secs(1);
+        assert_eq!(timeout.step(&receipt, &cfg), BotAction::Confirm);
+        timeout.popup_submitted.as_mut().unwrap().since = Instant::now() - Duration::from_secs(8);
+        assert_eq!(timeout.step(&receipt, &cfg), BotAction::Nothing);
+        assert!(timeout.should_stop());
+
+        let mut cleared = WeeklyScenario::new();
+        assert_eq!(cleared.step(&receipt, &cfg), BotAction::Confirm);
+        cleared.popup_submitted.as_mut().unwrap().since = Instant::now() - Duration::from_secs(1);
+        assert_eq!(cleared.step(&receipt, &cfg), BotAction::Confirm);
+        assert_eq!(cleared.step(&home, &cfg), BotAction::Wait(800));
+        assert!(cleared.popup_submitted.is_none());
     }
 
     #[test]

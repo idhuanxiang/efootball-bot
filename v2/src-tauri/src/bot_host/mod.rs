@@ -264,6 +264,7 @@ fn status_snapshot(state: &Arc<Mutex<HostState>>) -> BotStatus {
         pause_pending: st.pending_pause,
         scenario_pending: st.pending_scenario.clone(),
         stop_pending: st.stop_pending(),
+        finish_current_pending: st.running && st.finish_current_pending,
         session_phase: st.session_phase(),
         session_generation: st.session_generation,
         task_status: st.running.then_some(st.task_status),
@@ -1525,6 +1526,7 @@ fn finish_worker(state: &Arc<Mutex<HostState>>, stop: &Arc<AtomicBool>, reason: 
         return;
     }
     st.running = false;
+    st.finish_current_pending = false;
     st.paused = false;
     st.resume_account = None;
     st.pending_pause = None;
@@ -1627,6 +1629,31 @@ pub async fn bot_start(app: AppHandle, scenario_id: String, resume_checkpoint: O
         Ok(status)
     })
     .await?
+}
+
+/// Finish the match without turning it into task completion or advancing the queue.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn bot_finish_current_match(app: AppHandle) -> Result<BotStatus, String> {
+    run_blocking(app, |host| {
+        {
+            let mut engine = lock(&host.engine);
+            let mut st = host.state.try_lock().map_err(|_| "挂机状态正在更新，请再点一次")?;
+            if !st.running || st.starting || st.stopping || st.stop.load(Ordering::Acquire)
+                || st.paused || st.pending_pause == Some(true) || st.pending_scenario.is_some()
+            {
+                return Err("请在比赛运行中使用；如果已暂停，请先继续".into());
+            }
+            if !st.finish_current_pending {
+                let Some(e) = engine.as_mut() else { return Err("挂机尚未就绪".into()) };
+                if !e.request_finish_current_match() {
+                    return Err("没有可继续结算的当前比赛".into());
+                }
+                st.finish_current_pending = true;
+                st.push_log("info", "收到请求：本场结算后停止挂机，不再开赛或换号");
+            }
+        }
+        Ok(host.status())
+    }).await?
 }
 
 /// 停止挂机。

@@ -91,6 +91,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     statusRef.current = null;
     statusReadAt.current = null;
     setStatus(null);
+    setFrame(null);
     setError(null);
   }, [captureEpoch, frameReader]);
 
@@ -104,6 +105,10 @@ export const PreviewPanel = memo(function PreviewPanel({
       try {
         const next = await previewStatus();
         if (!isCurrent()) return;
+        if (!next.has_frame) {
+          lastAtRef.current = null;
+          setFrame(null);
+        }
         const prev = statusRef.current;
         if (
           !prev ||

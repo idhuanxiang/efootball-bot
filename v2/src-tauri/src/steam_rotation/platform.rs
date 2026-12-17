@@ -1,5 +1,5 @@
 use super::{
-    check_login_progress, parse_users, prepare_fresh_game, select_saved, steam_id64, LoginProgress,
+    check_login_progress, parse_users, prepare_fresh_game, reuse_game_or_launch, select_saved, steam_id64, LoginProgress,
     SwitchOutcome,
 };
 use std::{
@@ -158,7 +158,7 @@ pub fn active_user() -> Result<Option<u32>, String> {
     let Some(user) = reg_dword(w!("ActiveUser")) else {
         return Ok(None);
     };
-    Ok((pids("steam.exe")?.contains(&pid)
+    Ok((user != 0 && pids("steam.exe")?.contains(&pid)
         && reg_dword(w!("pid")) == Some(pid)
         && reg_dword(w!("ActiveUser")) == Some(user))
     .then_some(user))
@@ -494,6 +494,26 @@ pub fn prepare_game(target: u32, stop: &AtomicBool) -> Result<(), String> {
     )
 }
 
+/// The initial, already logged-in account keeps its running game. Identity
+/// is pinned and rechecked before and after waiting; a partial startup
+/// never causes us to close or start another instance.
+pub fn prepare_current_game(target: u32, stop: &AtomicBool) -> Result<(), String> {
+    check_cancel(stop)?;
+    let session = SteamInputSession::bind(target)?;
+    reuse_game_or_launch(
+        || {
+            check_cancel(stop)?;
+            if !session.verified() {
+                return Err("Steam 登录会话已变化，未启动任务".into());
+            }
+            Ok(())
+        },
+        || Ok(!pids(crate::restart::GAME_EXE)?.is_empty()),
+        || wait_for_game_window(&session, stop),
+        || launch_game_in_session(&session, stop, &steam_exe()?),
+    )
+}
+
 fn launch_game(target: u32, stop: &AtomicBool, exe: &Path) -> Result<(), String> {
     let session = SteamInputSession::bind(target)?;
     launch_game_in_session(&session, stop, exe)
@@ -508,6 +528,10 @@ fn launch_game_in_session(
         return Err("开游戏前发现游戏已运行，已停止换号".into());
     }
     session.request_game_launch(stop, exe)?;
+    wait_for_game_window(session, stop)
+}
+
+fn wait_for_game_window(session: &SteamInputSession, stop: &AtomicBool) -> Result<(), String> {
     wait(
         stop,
         120,

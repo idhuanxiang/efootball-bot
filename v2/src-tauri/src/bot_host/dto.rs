@@ -24,6 +24,7 @@ pub struct BotStatus {
     pub pause_pending: Option<bool>,
     pub scenario_pending: Option<String>,
     pub stop_pending: bool,
+    pub finish_current_pending: bool,
     pub session_phase: &'static str,
     pub session_generation: u64,
     pub task_status: Option<task_status::TaskStatus>,

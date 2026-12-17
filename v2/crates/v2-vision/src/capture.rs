@@ -6,7 +6,7 @@
 //! 后端选择（[`create_capturer`]）：
 //! - `"wgc"` / `"dxgi"` / `"gdi"` 走指定后端；
 //! - 其它（= auto）先读偏好文件（见 [`crate::backend_memory`]）：
-//!   未过期的 GDI 判定直连 GDI，否则 WGC → DXGI → GDI 依次尝试；
+//!   未过期的 GDI 判定直连 GDI，否则只尝试 WGC → GDI；
 //! - GDI 首次出帧正常时把偏好落盘（[`crate::backend_memory::save`]），
 //!   下次启动直连 GDI；偏好文件损坏即忽略，走完整探测链。
 
@@ -156,7 +156,6 @@ impl Capturer for WgcCapturer {
 // ---------------- GDI PrintWindow 兜底后端 ----------------
 
 const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
-const SRCCOPY: u32 = 0x00CC_0020;
 const DIB_RGB_COLORS: u32 = 0;
 const BI_RGB: u32 = 0;
 /// 抓帧最小间隔（与 C# `GdiWindowCapture` 的 33ms 一致）。
@@ -206,9 +205,6 @@ extern "system" {
     fn IsHungAppWindow(hwnd: Hwnd) -> i32;
     fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
     fn PrintWindow(hwnd: Hwnd, hdc_blt: Hdc, flags: u32) -> i32;
-    fn GetDC(hwnd: Hwnd) -> Hdc;
-    fn GetWindowDC(hwnd: Hwnd) -> Hdc;
-    fn ReleaseDC(hwnd: Hwnd, hdc: Hdc) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -225,17 +221,7 @@ extern "system" {
     fn SelectObject(hdc: Hdc, obj: Hgdiobj) -> Hgdiobj;
     fn DeleteObject(obj: Hgdiobj) -> i32;
     fn DeleteDC(hdc: Hdc) -> i32;
-    fn BitBlt(
-        hdc_dest: Hdc,
-        x: i32,
-        y: i32,
-        cx: i32,
-        cy: i32,
-        hdc_src: Hdc,
-        x1: i32,
-        y1: i32,
-        rop: u32,
-    ) -> i32;
+
 }
 
 /// GDI 兜底捕获器（C# `GdiWindowCapture` 的移植）：
@@ -246,7 +232,7 @@ extern "system" {
 ///
 /// 与 C# 的差异：C# 用后台线程 + 最新帧缓存，本实现是同步抓帧
 ///（每次 `next_frame` 做一次 `PrintWindow`），调用方按 200ms 节拍取帧即可；
-/// 黑帧兜底（屏幕区域 BitBlt）、陈旧帧指纹（FNV-1a）、≤720 降采样均与 C# 同口径。
+/// 黑帧不回退桌面；保留陈旧帧指纹（FNV-1a）与 ≤720 降采样。
 pub struct GdiCapturer {
     hwnd: Hwnd,
     hdc_mem: Hdc,
@@ -290,18 +276,7 @@ impl GdiCapturer {
         if let Some(err) = game_window_error(hwnd) {
             return Err(err);
         }
-        let hdc_mem = unsafe {
-            let screen = GetDC(0);
-            let mem = if screen != 0 {
-                CreateCompatibleDC(screen)
-            } else {
-                0
-            };
-            if screen != 0 {
-                ReleaseDC(0, screen);
-            }
-            mem
-        };
+        let hdc_mem = unsafe { CreateCompatibleDC(0) };
         if hdc_mem == 0 {
             return Err(io::Error::other(
                 "CreateCompatibleDC 失败（GDI 内存 DC 建不出）",
@@ -363,45 +338,21 @@ fn capture_once(&mut self) -> Result<Frame, String> {
             return Err(format!("窗口尺寸异常 {w}×{h}"));
         }
         self.ensure_dib(w, h)?;
-        let printed = unsafe { PrintWindow(self.hwnd, self.hdc_mem, PW_RENDERFULLCONTENT) };
-        if printed == 0 {
-            // 个别老窗口不支持 PrintWindow：仅前台可见时 BitBlt 兜底。
-            let wdc = unsafe { GetWindowDC(self.hwnd) };
-            let blitted = if wdc != 0 {
-                let r = unsafe { BitBlt(self.hdc_mem, 0, 0, w, h, wdc, 0, 0, SRCCOPY) };
-                unsafe { ReleaseDC(self.hwnd, wdc) };
-                r
-            } else {
-                0
-            };
-            if blitted == 0 {
-                return Err("PrintWindow 与 BitBlt 均失败".to_string());
-            }
+        let len = (w as usize) * (h as usize) * 4;
+        // A partial PrintWindow draw must not retain pixels from the prior frame.
+        unsafe { std::ptr::write_bytes(self.bits as *mut u8, 0, len) };
+        if unsafe { PrintWindow(self.hwnd, self.hdc_mem, PW_RENDERFULLCONTENT) } == 0 {
+            return Err("PrintWindow 无法读取游戏窗口，未回退到桌面".to_string());
         }
-        let mut full = self.take_buf((w as usize) * (h as usize) * 4);
+        let mut full = self.take_buf(len);
         unsafe {
             std::ptr::copy_nonoverlapping(self.bits as *const u8, full.as_mut_ptr(), full.len());
         }
-        let mut copied_at = Instant::now();
-        // PrintWindow 黑帧（全屏 D3D 交换链下客户区全黑、仅标题栏可见）→
-        // 退化为屏幕区域 BitBlt：窗口矩形所对的屏幕内容（全屏游戏即游戏画面）。
         if is_mostly_black(&full, w, h) {
-            let sdc = unsafe { GetDC(0) };
-            if sdc != 0 {
-                let r = unsafe { BitBlt(self.hdc_mem, 0, 0, w, h, sdc, rc.left, rc.top, SRCCOPY) };
-                unsafe { ReleaseDC(0, sdc) };
-                if r != 0 {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            self.bits as *const u8,
-                            full.as_mut_ptr(),
-                            full.len(),
-                        );
-                    }
-                    copied_at = Instant::now();
-                }
-            }
+            self.recycle(full);
+            return Err("PrintWindow 返回黑帧，等待游戏窗口出图（不读取桌面）".to_string());
         }
+        let copied_at = Instant::now();
         self.update_frame_signature(&full);
         let (data, ow, oh) = downscale_if_needed(full, w, h);
         self.last_capture_stamp = Some(FrameCaptureStamp {
@@ -417,7 +368,7 @@ fn capture_once(&mut self) -> Result<Frame, String> {
                 backend_memory::save(
                     &dir,
                     CaptureBackendKind::Gdi,
-                    "GDI 出帧正常（WGC/DXGI 链路走不通时的兜底）",
+                    "GDI 窗口出帧正常（窗口捕获兜底）",
                 );
             }
         }
@@ -693,7 +644,7 @@ fn default_data_dir() -> PathBuf {
 
 /// 打开捕获器（vision-svc `Capturer::new` 的同语义薄封装 + GDI 链路）：
 /// `"wgc"` / `"dxgi"` / `"gdi"` 走指定后端；其它（= auto）先读偏好文件，
-/// 未过期的 GDI 判定直连 GDI，否则 WGC → DXGI → GDI 依次尝试。
+/// 未过期的 GDI 判定直连 GDI，否则只尝试 WGC → GDI。
 pub fn create_capturer(backend: &str, hwnd: isize) -> io::Result<Box<dyn Capturer>> {
     create_capturer_with_data_dir(backend, hwnd, default_data_dir())
 }
@@ -717,11 +668,15 @@ pub fn create_capturer_with_data_dir(
 }
 
 fn create_auto(hwnd: isize, data_dir: PathBuf) -> io::Result<Box<dyn Capturer>> {
+    if hwnd == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput,
+            "自动窗口捕获需要游戏窗口；屏幕捕获必须显式选择 DXGI"));
+    }
     // 偏好直连：未过期的 GDI 判定跳过 WGC/DXGI 探测（C# `CaptureBackendMemory` 同款）。
     if let Some(entry) = backend_memory::load(&data_dir) {
         if entry.kind == CaptureBackendKind::Gdi
             && !entry.should_reprobe(std::time::SystemTime::now())
-            && hwnd != 0
+
         {
             match GdiWorker::open(hwnd, data_dir.clone()) {
                 Ok(cap) => {
@@ -734,22 +689,11 @@ fn create_auto(hwnd: isize, data_dir: PathBuf) -> io::Result<Box<dyn Capturer>> 
             }
         }
     }
-    // 完整探测链：WGC → DXGI → GDI（与 C# 熔断降级链同顺序）。
-    if hwnd != 0 {
-        match WgcCapturer::new(hwnd) {
-            Ok(c) => return Ok(Box::new(c)),
-            Err(e) => eprintln!("[v2-vision] WGC 不可用（{e}），回退 DXGI"),
-        }
-    }
-    match DxgiCapturer::new(hwnd) {
+    // Never sample the desktop as an implicit fallback for a game window.
+    match WgcCapturer::new(hwnd) {
         Ok(c) => Ok(Box::new(c)),
         Err(e) => {
-            eprintln!("[v2-vision] DXGI 不可用（{e}），回退 GDI");
-            if hwnd == 0 {
-                return Err(io::Error::other(format!(
-                    "DXGI 不可用（{e}）；GDI 需要窗口句柄，整屏无兜底后端"
-                )));
-            }
+            eprintln!("[v2-vision] WGC 不可用（{e}），仅尝试 GDI 窗口捕获");
             Ok(Box::new(GdiWorker::open(hwnd, data_dir)?))
         }
     }
@@ -779,7 +723,7 @@ mod tests {
         assert_eq!(hung.kind(), io::ErrorKind::TimedOut);
         assert!(hung.to_string().contains("无响应"));
         let capture_failure = window_status_error(true, || false)
-            .unwrap_or_else(|| io::Error::other("PrintWindow 与 BitBlt 均失败"));
+            .unwrap_or_else(|| io::Error::other("PrintWindow 无法读取游戏窗口"));
         assert_eq!(capture_failure.kind(), io::ErrorKind::Other);
         assert!(capture_failure.to_string().contains("PrintWindow"));
     }

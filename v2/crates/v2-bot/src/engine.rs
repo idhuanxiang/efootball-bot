@@ -692,6 +692,9 @@ pub struct BotEngine {
     match_need_menu_since: Option<Instant>,
     /// 场次已计满、但仍在赛后结算链/等待回菜单，暂缓停机（防止切模式时卡在完赛页）。
     pending_match_stop: bool,
+    finish_current_requested: bool,
+    finish_current_settling_at: Option<Instant>,
+    finish_current_stopped: bool,
     /// `pending_match_stop` 的起始时间（90s 安全超时兜底）。
     pending_match_stop_since: Option<Instant>,
     /// 上次关场时间（90s 重开冷却用）。
@@ -862,6 +865,9 @@ impl BotEngine {
             match_need_menu: false,
             match_need_menu_since: None,
             pending_match_stop: false,
+            finish_current_requested: false,
+            finish_current_settling_at: None,
+            finish_current_stopped: false,
             pending_match_stop_since: None,
             match_last_end_at: None,
             current_match_id: None,
@@ -1231,6 +1237,10 @@ impl BotEngine {
         self.matches_done += 1;
         if key_match {
             self.key_matches += 1;
+        }
+        if self.finish_current_requested {
+            self.finish_current_settling_at = Some(Instant::now());
+            return;
         }
         if self.collection_guard && self.waiting_post_match_exit() {
             self.pending_match_stop = true;

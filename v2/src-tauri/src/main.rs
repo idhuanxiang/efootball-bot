@@ -412,6 +412,7 @@ fn main() {
             bot_host::rotation::steam_queue_status,
             bot_host::rotation::steam_queue_stop,
             bot_host::bot_stop,
+            bot_host::bot_finish_current_match,
             bot_host::bot_cancel_power_action,
             bot_host::bot_pause,
             bot_host::bot_resume,

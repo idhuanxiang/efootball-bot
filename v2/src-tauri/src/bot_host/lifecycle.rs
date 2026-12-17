@@ -626,6 +626,9 @@ impl BotHost {
             return Err(format!("未注册的场景 id：{scenario_id}"));
         }
         let mut st = lock(&self.state);
+        if st.finish_current_pending {
+            return Err("正在等待本场结束，请等结算后再切换场景。".into());
+        }
         if st.rotation_owner.is_some() {
             return Err("自动换号期间请先停止，再切换场景。".into());
         }

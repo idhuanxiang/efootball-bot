@@ -2206,6 +2206,48 @@ fn navigation_faults_only_escalate_on_verified_repeated_round_trips() {
 }
 
 #[test]
+fn finish_current_keeps_settlement_and_does_not_complete_the_task() {
+    let mut cfg = AppConfig::default();
+    cfg.weekly.stop_after_matches = 1;
+    let mut e = BotEngine::new(cfg);
+    e.register(Box::new(crate::scenarios::weekly::WeeklyScenario::new()));
+    assert!(e.set_active("intlweekly"));
+    assert!(!e.request_finish_current_match(), "do not arm before a match");
+    e.force_match_started_secs_ago(120);
+    assert!(e.request_finish_current_match());
+    let full_time = words_obs(&["全场比赛结束"]);
+    e.observe_match_session(PageKind::FullTime, &full_time);
+    assert_eq!(e.matches_done(), 1);
+    assert!(!e.is_stopped(), "do not stop before settlement even when a match limit is reached");
+    let mut covered_menu = words_obs(&["比赛", "合约", "我的球队"]);
+    covered_menu.probes.unlabelled_popup_button = true;
+    e.observe_match_session(PageKind::MainMenu, &covered_menu);
+    assert!(!e.is_stopped(), "do not stop under a modal");
+    covered_menu.probes.unlabelled_popup_button = false;
+    covered_menu.evidence_stale = true;
+    e.observe_match_session(PageKind::MainMenu, &covered_menu);
+    assert!(!e.is_stopped(), "do not use a stale home frame");
+    covered_menu.evidence_stale = false;
+    e.observe_match_session(PageKind::MainMenu, &covered_menu);
+    assert!(e.is_stopped() && e.finish_current_match_stopped());
+    assert!(!e.task_completed(), "a user stop must not advance the queue or trigger power actions");
+    assert_eq!(e.tick(&covered_menu), BotAction::Nothing);
+}
+
+#[test]
+fn finish_current_will_not_start_another_match_if_settlement_is_uncertain() {
+    let mut e = BotEngine::new(AppConfig::default());
+    e.register(Box::new(crate::scenarios::weekly::WeeklyScenario::new()));
+    assert!(e.set_active("intlweekly"));
+    e.force_match_started_secs_ago(120);
+    assert!(e.request_finish_current_match());
+    e.observe_match_session(PageKind::FullTime, &words_obs(&["全场比赛结束"]));
+    e.observe_match_session(PageKind::MatchStartPage, &Observation::default());
+    assert!(e.is_stopped() && e.finish_current_match_stopped());
+    assert!(!e.task_completed());
+}
+
+#[test]
 fn ai_ladder_stop_after_match_waits_for_post_match_menu_exit() {
     let mut cfg = AppConfig::default();
     cfg.ai_ladder.stop_after_matches = 1;

@@ -9,6 +9,30 @@ impl BotEngine {
         self.match_active
     }
 
+    /// Stop at the verified end of the match already in progress.
+    pub fn request_finish_current_match(&mut self) -> bool {
+        if self.finish_current_requested { return true; }
+        if self.stopped || self.cfg.dry_run || self.collection_guard
+            || !(self.match_active || self.waiting_post_match_exit())
+        {
+            return false;
+        }
+        self.finish_current_requested = true;
+        self.finish_current_settling_at = (!self.match_active).then(Instant::now);
+        true
+    }
+
+    pub fn finish_current_match_stopped(&self) -> bool {
+        self.finish_current_stopped
+    }
+
+    fn stop_at_match_boundary(&mut self, note: &str) {
+        self.finish_current_stopped = true;
+        self.stopped = true;
+        self.task_completed = false;
+        self.stop_note = Some(note.into());
+    }
+
     /// MatchBrain 当前连续同界面帧数（测试与诊断用）。
     #[must_use]
     pub fn match_brain_screen_streak(&self) -> u32 {
@@ -38,6 +62,9 @@ impl BotEngine {
         self.match_need_menu = false;
         self.match_need_menu_since = None;
         self.pending_match_stop = false;
+        self.finish_current_requested = false;
+        self.finish_current_settling_at = None;
+        self.finish_current_stopped = false;
         self.pending_match_stop_since = None;
         self.match_last_end_at = None;
         self.current_match_id = None;
@@ -98,7 +125,23 @@ impl BotEngine {
         if at_menu {
             self.match_need_menu = false;
         }
-        if self.pending_match_stop
+        let clean_menu = at_menu && !obs.evidence_stale && !obs.mostly_black
+            && !obs.probes.unlabelled_popup_button && !obs.probes.dialog_panel_on_black
+            && !obs.popup_buttons.iter().any(|b| (0.32..=0.68).contains(&b.center_x)
+                && (0.32..=0.96).contains(&b.center_y));
+        if let Some(since) = self.finish_current_settling_at {
+            if clean_menu {
+                self.stop_at_match_boundary("本场已结算，已按请求停止挂机");
+                return;
+            }
+            if (!obs.evidence_stale && !obs.mostly_black && page == PageKind::MatchStartPage)
+                || now.duration_since(since) >= MATCH_STOP_SETTLEMENT_MAX_WAIT
+            {
+                self.stop_at_match_boundary("本场已结束，未核验结算返回；已停止且不再开赛");
+                return;
+            }
+        }
+        if self.pending_match_stop && !self.finish_current_requested
             && (!self.waiting_post_match_exit()
                 || self
                     .pending_match_stop_since
@@ -198,6 +241,9 @@ impl BotEngine {
                 MatchTimeoutCause::Stuck
             };
             self.match_last_timeout_cause = Some(cause);
+            if self.finish_current_requested {
+                self.stop_at_match_boundary("比赛画面长时间未确认，已停止且未记为结算完成");
+            }
             eprintln!(
                 "{}",
                 Self::match_timeout_line(
@@ -224,6 +270,9 @@ impl BotEngine {
             });
         }
         self.note_match_done(was_key);
+        if self.finish_current_requested && clean_menu {
+            self.stop_at_match_boundary("本场已结算，已按请求停止挂机");
+        }
         if let Some(i) = self.active {
             let cfg = self.cfg.clone();
             self.scenarios[i].on_match_ended(&cfg);

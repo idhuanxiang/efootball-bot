@@ -354,9 +354,7 @@ mod runner {
                     }
                     return Err(message);
                 }
-                if let Some(current) = current {
-                    steam::prioritize_current(&mut ids, cfg.steam_rotation_manual_order, current);
-                }
+                steam::prioritize_current(&mut ids, current);
                 (ids, skipped_accounts)
             } else {
                 (
@@ -510,6 +508,7 @@ mod runner {
             mut saved: super::super::queue_progress::Progress,
             cancel: &Arc<AtomicBool>,
         ) -> Result<(), String> {
+            let initially_logged_in = current;
             for (idx, target) in ids.iter().copied().enumerate() {
                 if cancel.load(Ordering::Acquire) {
                     return Ok(());
@@ -576,7 +575,10 @@ mod runner {
                         return Ok(());
                     }
                     lock(&self.state).rotation_view.task_id = Some(task.clone());
-                    if !game_ready || task_idx > completed {
+                    if switch_accounts && initially_logged_in == Some(target) && idx == 0 {
+                        self.queue_message("preparing", "先处理当前已登录的账号：复用已打开的游戏");
+                        steam::prepare_current_game(target, cancel)?;
+                    } else if !game_ready || task_idx > completed {
                         self.queue_message(
                             "preparing",
                             if task_idx > 0 {

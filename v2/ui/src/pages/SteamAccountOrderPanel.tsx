@@ -1,25 +1,22 @@
 import { useRef, useState } from "react";
 import SteamAccountAvatar from "../components/SteamAccountAvatar";
 import type { SteamAccountCard } from "../api";
-import { Card, Muted, SectionTitle, Toggle } from "../components/ui";
+import { Card, Muted, SectionTitle } from "../components/ui";
 
 const panelBorder = "1px solid var(--border)";
 type Props = {
   accounts: SteamAccountCard[];
   displayedIds: string[];
   pinned?: string;
-  manualOrder: boolean;
   locked: boolean;
   running: boolean;
   loading: boolean;
   saving: boolean;
-  onManualOrderChange: (value: boolean) => void;
   onMove: (from: string, to: string) => void;
 };
 
 export default function SteamAccountOrderPanel({
-  accounts, displayedIds, pinned, manualOrder, locked, running, loading, saving,
-  onManualOrderChange, onMove,
+  accounts, displayedIds, pinned, locked, running, loading, saving, onMove,
 }: Props) {
   const draggedAccount = useRef<string | null>(null);
   const [hoverAccount, setHoverAccount] = useState<string | null>(null);
@@ -33,16 +30,7 @@ export default function SteamAccountOrderPanel({
   return (
     <Card>
       <SectionTitle>账号顺序</SectionTitle>
-      <Muted>仅显示上方已勾选且有效的账号。拖动或用箭头排序，改动会自动保存，用于下一轮。</Muted>
-      <div className="my-3 flex flex-wrap items-start gap-2">
-        <Toggle label="完全按拖动顺序" checked={manualOrder} disabled={locked}
-          onChange={onManualOrderChange} />
-        <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
-          <p>开：已勾选的账号都能拖，完全按拖动顺序执行。</p>
-          <p>关：当前登录的账号若已勾选，就固定第一且不能拖；其余照拖动顺序执行。</p>
-          <p>只影响账号顺序，不启停自动换号。</p>
-        </div>
-      </div>
+      <Muted>当前已登录且勾选的账号固定第 1；其他账号可以拖动或用箭头排序。未登录时按保存的顺序运行。</Muted>
       {!loading && selectedAccounts.length === 0 && <Muted>请先在上方勾选有效账号。</Muted>}
       {selectedAccounts.length > 0 && <div className="grid grid-cols-1 gap-2 xl:grid-cols-2">
             {selectedAccounts.map((account) => {

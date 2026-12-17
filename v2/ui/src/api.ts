@@ -43,6 +43,7 @@ export interface BotStatus {
   running: boolean;
   paused: boolean;
   pause_pending?: boolean | null;
+  finish_current_pending?: boolean;
   scenario_pending?: string | null;
   stop_pending?: boolean;
   session_phase?: string;
@@ -732,6 +733,10 @@ export async function botStart(scenarioId: string, resumeCheckpoint = false, res
     }
   }
   return call<BotStatus>("bot_start", { scenario_id: scenarioId, resume_checkpoint: resumeCheckpoint, resume_queue: resumeQueue });
+}
+
+export async function botFinishCurrentMatch(): Promise<BotStatus> {
+  return invoke<BotStatus>("bot_finish_current_match");
 }
 
 export async function botStop(): Promise<BotStatus> {

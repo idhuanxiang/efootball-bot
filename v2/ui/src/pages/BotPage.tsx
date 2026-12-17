@@ -11,6 +11,7 @@ import {
   botResume,
   botStart,
   botStop,
+  botFinishCurrentMatch,
   botSwitchScenario,
   friendlyInvokeError,
   getConfig,
@@ -1378,6 +1379,14 @@ export default function BotPage({
                       {busy === "pause" || pausePending ? "暂停中…" : pauseKey ? `暂停（${pauseKey}）` : "暂停"}
                     </GhostButton>
                   ))}
+                  {running && (status?.match_id || status?.finish_current_pending) && (
+                    <GhostButton
+                      disabled={busy !== null || paused || pausePending || status?.finish_current_pending}
+                      onClick={() => void run("finish-current", botFinishCurrentMatch, "本场结束后停止")}
+                    >
+                      {status?.finish_current_pending ? "本场踢完后停止" : "踢完这场停止"}
+                    </GhostButton>
+                  )}
                   {running && <button
                     type="button"
                     onClick={() => setShowManualStop(true)}

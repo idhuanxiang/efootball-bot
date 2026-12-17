@@ -105,6 +105,9 @@ impl BotHost {
                     Ok("预览已在运行".to_string())
                 };
             }
+            // An independent preview cannot display a frame left by the
+            // previous backend, including an explicit DXGI run.
+            lock(&self.frame_ring).latest = None;
             let stop = Arc::new(AtomicBool::new(false));
             let last_error = Arc::new(Mutex::new(None));
             let ring = Arc::clone(&self.frame_ring);
