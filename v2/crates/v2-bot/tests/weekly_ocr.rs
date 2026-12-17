@@ -50,7 +50,7 @@ fn weekly_reward_and_intro_screen_regression_in_both_shipping_tiers() {
         assert_eq!(vision.ocr_tier(), tier, "do not silently test Small twice");
 
         for name in ["weekly_home_titani_done.png", "weekly_reward_done.png"] {
-            let mut done = observe(&mut vision, &config, &root, name);
+            let done = observe(&mut vision, &config, &root, name);
             assert_eq!(
                 classify_weekly(&done),
                 WkScreen::EventHome,
@@ -60,8 +60,9 @@ fn weekly_reward_and_intro_screen_regression_in_both_shipping_tiers() {
                 done.probes.weekly_main_reward_green_check,
                 "{tier:?} {name}"
             );
-            // Exercise the text path, not a pass caused by the already-good pixel probe.
-            done.probes.weekly_main_reward_green_check = false;
+            let mut no_check = done.clone();
+            no_check.probes.weekly_main_reward_green_check = false;
+            assert!(!is_main_reward_done(&no_check), "{tier:?} {name}: text is not a green check");
             assert!(
                 done.contains_joined("获得的主要奖励"),
                 "{tier:?} {name}: {}",

@@ -543,9 +543,11 @@ fn e_four_scenarios_zero_input_shadow_parity_with_expectations() {
     let mut wk_done_home = make_obs(vec![
         w_at("前往比赛", 0.15, 0.24),
         w_at("获得的主要奖励", 0.75, 0.66),
-        w_at("100 GP", 0.70, 0.58),
+        w_at("距离下个奖励还差910点积分", 0.67, 0.41),
+        Word { w: 0.049, ..w_at("100 GP", 0.73, 0.49) },
     ]);
     wk_done_home.probes.league_go_match_focused = true;
+    wk_done_home.probes.weekly_main_reward_green_check = true;
     let mut wk_stale = make_obs(vec![
         w_at("对阵AI", 0.20, 0.08),
         w_at("对阵玩家", 0.40, 0.08),

@@ -64,9 +64,12 @@ fn gate_a_stop_conditions_duplicate_fulltime_and_popup_at_boundary() {
     let mut wk_done = obs_from(&[
         ("前往比赛", 0.15, 0.24),
         ("获得的主要奖励", 0.75, 0.66),
-        ("100 GP", 0.70, 0.58),
+        ("距离下个奖励还差910点积分", 0.67, 0.41),
+        ("100 GP", 0.73, 0.49),
     ]);
     wk_done.probes.league_go_match_focused = true;
+    wk_done.words[3].w = 0.049;
+    wk_done.probes.weekly_main_reward_green_check = true;
     let wk_cfg = AppConfig::default();
     let mut actions = Vec::new();
     for _ in 0..4 {

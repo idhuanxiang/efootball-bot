@@ -18,7 +18,7 @@
 //! - 界面分类用 [`classify_weekly`]（`WeeklyBrain.Classify` 的 OCR+YOLO
 //!   移植；像素探针——列表绿勾、挑战卡锁/勾、侧边栏/介绍页按钮焦点、
 //!   比赛计划红点、主要奖励绿勾——不在 `Observation` 里，故：
-//!   绿勾完成态只认 OCR「获得的主要奖励」；挑战卡锁/勾读不出，
+//!   普通活动以主页主奖绿勾和下个奖励小额 GP 同时成立为准；挑战卡锁/勾读不出，
 //!   清单扫描按卡号顺序进卡、进过即记已尝试；介绍页/侧边栏焦点
 //!   改用固定归位导航）；
 //! - 赛后活动任务页（`PostMatchActivityController`，全屏活动地图）
@@ -165,11 +165,49 @@ pub fn is_team_effort_home(obs: &Observation) -> bool {
             || is_activity_completed(obs))
 }
 
-/// 活动主页右栏「主要奖励已获得」
-///（C# `WeeklyBrain.IsMainRewardDone`：OCR「获得的主要奖励」或右栏绿勾像素备份）。
+/// 普通活动仅在主页右栏主奖绿勾与下个奖励 < 500 GP 同帧成立时完成。
 #[must_use]
 pub fn is_main_reward_done(obs: &Observation) -> bool {
-    obs.contains_joined("获得的主要奖励") || obs.probes.weekly_main_reward_green_check
+    if obs.evidence_stale || obs.mostly_black || !obs.probes.weekly_main_reward_green_check {
+        return false;
+    }
+    let merged = obs.merged_words();
+    let Some(next_reward) = obs.words.iter().chain(&merged).find(|w| {
+        (0.64..=0.71).contains(&w.x) && (0.39..=0.47).contains(&cy(w))
+            && norm(&w.text).starts_with("距离下个奖励")
+    }) else {
+        return false;
+    };
+    let mut row: Vec<_> = obs.words.iter().filter(|w| {
+        crate::perception::is_finite_word(w)
+            && (0.715..=0.89).contains(&w.x)
+            && (0.055..=0.102).contains(&(cy(w) - cy(next_reward)))
+    }).collect();
+    row.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let [first, .., last] = row.as_slice() else {
+        return row.first().is_some_and(|word| {
+            (0.715..=0.751).contains(&word.x) && (0.024..=0.057).contains(&word.w)
+                && is_small_weekly_gp(&word.text)
+        });
+    };
+    // Read the entire amount, including adjacent fragments, never a suffix.
+    // A cropped OCR result retaining the wide thousands box is not a small GP amount.
+    (0.715..=0.751).contains(&first.x)
+        && (0.024..=0.057).contains(&(last.x + last.w - first.x))
+        && row.windows(2).all(|pair| {
+            (-0.008..=0.021).contains(&(pair[1].x - pair[0].x - pair[0].w))
+                && (cy(pair[0]) - cy(pair[1])).abs() <= 0.018
+        })
+        && is_small_weekly_gp(&row.iter().map(|w| w.text.as_str()).collect::<String>())
+}
+
+fn is_small_weekly_gp(text: &str) -> bool {
+    let compact: String = text.chars().map(crate::ocr_norm::normalize_char)
+        .filter(|c| !c.is_whitespace()).map(|c| c.to_ascii_uppercase()).collect();
+    compact.strip_suffix("GP").is_some_and(|digits| {
+        (1..=3).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+            && digits.parse::<u16>().is_ok_and(|amount| amount < 500)
+    })
 }
 
 /// 阵容挑战入场弹窗「球员卡限制 / OK」（C# `IsPlayerCardRestrictPopup`）。
@@ -1075,34 +1113,15 @@ impl WeeklyScenario {
         BotAction::Nothing
     }
 
-    /// 结合列表卡右上角绿勾探针跳过已完成槽位（C# `ResolveNextEventSlot`）。
-    fn resolve_next_slot_with_obs(&mut self, obs: &Observation) -> i32 {
-        let mut slot = self.slot_index;
-        while slot < 4 {
-            if self.done_slots.contains(&slot) {
-                slot += 1;
-                continue;
-            }
-            if obs.probes.weekly_card_green_checks[slot as usize] {
-                self.done_slots.insert(slot);
-                self.logs.push(format!(
-                    "[周活动] 卡位 {} 右上角绿勾（主要奖励已完成），跳过不进入",
-                    slot + 1
-                ));
-                slot += 1;
-                continue;
-            }
-            break;
-        }
-        slot
-    }
-
     /// 进入当前槽位活动（C# `EnterNextEventAsync`）：
-    /// 下×1（页签行→卡行）→ 饱和左移 → 跳过绿勾/已拉黑槽位 → 右×槽位 → A。
+    /// 下×1（页签行→卡行）→ 饱和左移 → 略过已核验槽位 → 右×槽位 → A。
     fn enter_next_event(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
         self.plan_fix_attempts = 0;
         self.completed_retreats = 0;
-        self.slot_index = self.resolve_next_slot_with_obs(obs);
+        // List checks alone do not verify the next reward on the activity home.
+        while self.slot_index < 4 && self.done_slots.contains(&self.slot_index) {
+            self.slot_index += 1;
+        }
         if self.slot_index >= 4 {
             return self.finish_all_events(cfg);
         }
@@ -3964,7 +3983,8 @@ mod tests {
         assert_eq!(scenario.handle_challenge_retreat(WkScreen::EventSettings), Some(BotAction::Back));
         scenario.handle_challenge_retreat(WkScreen::EventsList);
         assert!(scenario.challenge_tried.is_empty());
-        assert_eq!(scenario.resolve_next_slot_with_obs(&obs(vec![])), 2);
+        scenario.enter_next_event(&obs(vec![]), &AppConfig::default());
+        assert_eq!(scenario.slot_index(), 2);
     }
 
     #[test]
@@ -3977,46 +3997,83 @@ mod tests {
     }
 
     #[test]
-    fn events_list_all_green_checks_stops_immediately() {
+    fn list_green_checks_cannot_complete_an_unverified_slot() {
         let mut s = WeeklyScenario::new();
         let cfg = AppConfig::default();
         let mut o = obs(vec![w("对阵AI", 0.2, 0.08), w("对阵玩家", 0.4, 0.08)]);
-        o.probes.weekly_card_green_checks = [true, true, true, true];
-        assert_eq!(s.step(&o, &cfg), BotAction::Nothing);
-        assert!(s.should_stop());
-        assert_eq!(s.done_slots().len(), 4);
+        o.probes.weekly_card_green_checks = [true; 4];
+        assert_eq!(s.step(&o, &cfg), BotAction::DpadDown);
+        assert_eq!(s.slot_index(), 0);
+        assert!(!s.should_stop());
+        assert!(s.done_slots().is_empty());
     }
 
     #[test]
-    fn events_list_all_green_checks_handoffs_when_configured() {
-        let mut s = WeeklyScenario::new();
+    fn all_verified_slots_can_stop_or_handoff() {
+        let list = obs(vec![w("对阵AI", 0.2, 0.08), w("对阵玩家", 0.4, 0.08)]);
         let mut cfg = AppConfig::default();
+        let mut s = WeeklyScenario::new();
+        s.done_slots.extend(0..4);
+        assert_eq!(s.step(&list, &cfg), BotAction::Nothing);
+        assert!(s.should_stop());
+
+        let mut s = WeeklyScenario::new();
+        s.done_slots.extend(0..4);
         cfg.weekly.after_complete_module = "intl".to_string();
-        let mut o = obs(vec![w("对阵AI", 0.2, 0.08), w("对阵玩家", 0.4, 0.08)]);
-        o.probes.weekly_card_green_checks = [true, true, true, true];
-        assert_eq!(s.step(&o, &cfg), BotAction::Back);
+        assert_eq!(s.step(&list, &cfg), BotAction::Back);
         assert!(!s.should_stop());
         let hub = obs(vec![
-            w("比赛", 0.15, 0.08),
-            w("锦标赛", 0.2, 0.6),
-            w("活动", 0.5, 0.6),
-            w("我的联赛", 0.8, 0.6),
+            w("比赛", 0.15, 0.08), w("锦标赛", 0.2, 0.6),
+            w("活动", 0.5, 0.6), w("我的联赛", 0.8, 0.6),
         ]);
         assert_eq!(s.step(&hub, &cfg), BotAction::Nothing);
         assert_eq!(s.take_handoff(), Some("intl".to_string()));
     }
 
+    fn event_reward_home(next: &str, amount_width: f32, green: bool) -> Observation {
+        let mut o = obs(vec![
+            w("前往比赛", 0.15, 0.20), w("总活动积分", 0.37, 0.20),
+            w("距离下个奖励还差910点积分", 0.67, 0.41),
+            Word { w: amount_width, ..w(next, 0.73, 0.49) },
+        ]);
+        o.probes.weekly_main_reward_green_check = green;
+        o
+    }
+
     #[test]
-    fn event_home_green_check_retires_without_ocr_text() {
-        let mut s = WeeklyScenario::new();
+    fn event_home_retires_only_for_a_fresh_main_check_and_small_right_side_gp() {
         let cfg = AppConfig::default();
-        let mut o = obs(vec![w("前往比赛", 0.15, 0.2), w("主要奖励", 0.75, 0.6)]);
-        o.probes.weekly_main_reward_green_check = true;
-        // 第 1 帧 streak=0 等待；第 2 帧进入 AtHome；第 3 帧触发 retire → Back。
-        assert_eq!(s.step(&o, &cfg), BotAction::Wait(800));
-        assert_eq!(s.step(&o, &cfg), BotAction::Wait(600));
-        assert_eq!(s.step(&o, &cfg), BotAction::Back);
-        assert!(s.done_slots().contains(&0));
+        for (reward, width, green, completed) in [
+            ("100 GP", 0.049, true, true), ("４９９ ＧＰ", 0.049, true, true),
+            ("500 GP", 0.049, true, false), ("10,000 GP", 0.070, true, false),
+            ("100 GP", 0.070, true, false), ("1,000 GP", 0.049, true, false),
+            ("随机位置代币×1", 0.095, true, false), ("随机技巧代币×1", 0.095, true, false),
+            ("100 GP", 0.049, false, false),
+        ] {
+            let mut o = event_reward_home(reward, width, green);
+            if !completed {
+                o.words.push(w("获得的主要奖励", 0.67, 0.59));
+                o.words.push(Word { w: 0.049, ..w("100 GP", 0.73, 0.66) });
+                o.words.push(Word { w: 0.049, ..w("100 GP", 0.23, 0.49) });
+            }
+            assert_eq!(is_main_reward_done(&o), completed, "{reward} green={green}");
+            let mut s = WeeklyScenario::new();
+            assert_eq!(s.step(&o, &cfg), BotAction::Wait(800));
+            assert_eq!(s.step(&o, &cfg), BotAction::Wait(600));
+            assert_eq!(s.step(&o, &cfg), if completed { BotAction::Back } else { BotAction::PressX });
+            assert_eq!(s.done_slots().contains(&0), completed);
+        }
+        let mut fragmented = event_reward_home("100", 0.022, true);
+        fragmented.words.push(Word { w: 0.018, ..w("GP", 0.758, 0.492) });
+        assert!(is_main_reward_done(&fragmented));
+        fragmented.words.push(Word { w: 0.020, ..w("1,", 0.716, 0.49) });
+        assert!(!is_main_reward_done(&fragmented), "must not take a subset of the amount row");
+        let mut stale = event_reward_home("100 GP", 0.049, true);
+        stale.evidence_stale = true;
+        assert!(!is_main_reward_done(&stale));
+        stale.evidence_stale = false;
+        stale.mostly_black = true;
+        assert!(!is_main_reward_done(&stale));
     }
 
     #[test]
@@ -4038,23 +4095,32 @@ mod tests {
     }
 
     #[test]
-    fn launch_ready_retires_event_immediately_when_main_reward_is_done() {
+    fn launch_and_queued_launch_recheck_the_same_verified_reward_gate() {
         let cfg = AppConfig::default();
-        for use_green_check in [false, true] {
-            let mut s = WeeklyScenario::new();
-            s.set_phase(WkPhase::LaunchReady);
-            let mut words = vec![w("前往比赛", 0.15, 0.2), w("主要奖励", 0.75, 0.6)];
-            if !use_green_check {
-                words.push(w("获得的主要奖励", 0.75, 0.7));
-            }
-            let mut o = obs(words);
-            o.probes.has_pixels = true;
-            o.probes.league_go_match_focused = true;
-            o.probes.weekly_main_reward_green_check = use_green_check;
-            assert_eq!(s.step(&o, &cfg), BotAction::Back);
-            assert_eq!(s.phase, WkPhase::Retreating);
-            assert!(s.done_slots().contains(&0));
-        }
+        let mut done = event_reward_home("100 GP", 0.049, true);
+        done.probes.has_pixels = true;
+        done.probes.league_go_match_focused = true;
+        let mut s = WeeklyScenario::new();
+        s.set_phase(WkPhase::LaunchReady);
+        assert_eq!(s.step(&done, &cfg), BotAction::Back);
+        assert_eq!(s.phase, WkPhase::Retreating);
+        assert!(s.done_slots().contains(&0));
+
+        let mut s = WeeklyScenario::new();
+        s.set_phase(WkPhase::LaunchReady);
+        assert_eq!(s.seq.align_launch(0, 1), BotAction::DpadUp);
+        s.seq_screen = Some((WkScreen::EventHome, MenuScreen::Unknown));
+        assert_eq!(s.step(&done, &cfg), BotAction::Wait(350));
+        assert_eq!(s.step(&done, &cfg), BotAction::Back);
+        assert!(s.done_slots().contains(&0));
+
+        let mut pending = event_reward_home("10,000 GP", 0.070, true);
+        pending.probes.has_pixels = true;
+        pending.probes.league_go_match_focused = true;
+        let mut s = WeeklyScenario::new();
+        s.set_phase(WkPhase::LaunchReady);
+        assert_eq!(s.step(&pending, &cfg), BotAction::Confirm);
+        assert!(s.done_slots().is_empty());
     }
 
     #[test]
@@ -4072,59 +4138,6 @@ mod tests {
         assert_eq!(s.step(&o, &cfg), BotAction::Back);
         assert_eq!(s.phase, WkPhase::Retreating);
         assert!(s.done_slots().contains(&0));
-    }
-
-    #[test]
-    fn r1_event_home_separates_main_reward_from_remaining_points_and_single_100gp() {
-        let cfg = AppConfig::default();
-        let word_box = |text: &str, x: f32, y: f32, w: f32, h: f32| crate::Word {
-            text: text.to_string(),
-            x,
-            y,
-            w,
-            h,
-            score: 0.96,
-        };
-
-        // 1) 普通周活动仅剩余积分 + 单处 100 GP，无“获得的主要奖励”也无绿勾 -> 未完成。
-        let pending = obs(vec![
-            w("前往比赛", 0.15, 0.2),
-            w("主要奖励", 0.75, 0.6),
-            w("距离下个奖励还差910点积分", 0.75, 0.52),
-            word_box("100 GP", 0.70, 0.58, 0.09, 0.04),
-        ]);
-        assert!(!super::is_main_reward_done(&pending));
-
-        // 2) 文字单独命中“获得的主要奖励”（即使只有一处 100 GP + 剩余 910 分）-> 完成并在 AtHome/LaunchReady/排队中退槽。
-        let text_only = obs(vec![
-            w("前往比赛", 0.15, 0.2),
-            w("距离下个奖励还差910点积分", 0.75, 0.52),
-            word_box("100 GP", 0.70, 0.58, 0.09, 0.04),
-            w("获得的主要奖励", 0.75, 0.66),
-        ]);
-        assert!(super::is_main_reward_done(&text_only));
-
-        let mut s_launch = WeeklyScenario::new();
-        s_launch.set_phase(WkPhase::LaunchReady);
-        let mut text_launch = text_only.clone();
-        text_launch.probes.has_pixels = true;
-        text_launch.probes.league_go_match_focused = true;
-        assert_eq!(s_launch.step(&text_launch, &cfg), BotAction::Back);
-        assert_eq!(s_launch.phase, WkPhase::Retreating);
-        assert!(s_launch.done_slots().contains(&0));
-
-        // 排队里的 Confirm 也不得打在已完成的 EventHome 上。
-        let mut s_queued = WeeklyScenario::new();
-        s_queued.set_phase(WkPhase::LaunchReady);
-        s_queued.seq.push(BotAction::Confirm);
-        s_queued.seq_screen = Some((WkScreen::EventHome, super::classify_menu(&text_launch)));
-        assert_eq!(s_queued.step(&text_launch, &cfg), BotAction::Back);
-        assert_eq!(s_queued.phase, WkPhase::Retreating);
-
-        // 3) 仅绿勾命中（无“获得的主要奖励”文字）-> 完成；非主要奖励区绿勾/单独 100 GP 不算。
-        let mut green_only = pending.clone();
-        green_only.probes.weekly_main_reward_green_check = true;
-        assert!(super::is_main_reward_done(&green_only));
     }
 
     #[test]
