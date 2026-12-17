@@ -574,3 +574,64 @@ fn real_fulltime_with_missing_score_advances_only_on_current_evidence() {
         assert_eq!(engine.matches_done(), 1);
     }
 }
+
+#[test]
+#[ignore = "WEEKLY_POINTS, WEEKLY_REWARD and WEEKLY_TRACK: 1280x759 local window screenshots"]
+fn local_weekly_reward_chain() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    common::ensure_ort_dylib();
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let mut config = AppConfig::default();
+        config.ocr_tier = tier;
+        let mut vision = Vision::from_models_dir(root.join("src/EfootballBot/models"), default_ep(), VisionOptions { tier, ..Default::default() }).unwrap();
+        let mut engine = BotEngine::new(config.clone());
+        engine.register(Box::new(WeeklyScenario::new()));
+        for key in ["WEEKLY_POINTS", "WEEKLY_REWARD", "WEEKLY_TRACK"] {
+            let path = std::env::var(key).unwrap();
+            let (pixels, w, h) = load_image_bgra(Path::new(&path)).unwrap();
+            let stride = w * 4;
+            assert_eq!((w, h), (1280, 759));
+            let frame = Frame {
+                w, h: 720, stride,
+                bgra: pixels[38 * stride as usize..758 * stride as usize].to_vec(),
+                dbg: String::new(),
+            };
+            let o = engine.observe(&frame, &mut vision).unwrap();
+            if key == "WEEKLY_TRACK" {
+                assert_eq!(classify_weekly(&o), WkScreen::RewardTrack,
+                    "{tier:?} {:?} {:?}", o.probes, o.popup_buttons);
+                let mut standalone = BotEngine::new(config.clone());
+                standalone.register(Box::new(WeeklyScenario::new()));
+                assert_eq!(standalone.tick(&o), BotAction::Confirm, "{tier:?} standalone track");
+                assert_eq!(engine.tick(&o), BotAction::Confirm, "{tier:?} track");
+                assert_eq!(engine.tick(&o), BotAction::Wait(220));
+                continue;
+            }
+            assert_eq!(classify_weekly(&o), WkScreen::EntryPopup);
+            if key == "WEEKLY_POINTS" {
+                let home = Observation {
+                    words: vec![
+                        v2_bot::Word { text: "前往比赛".into(), x: 0.1, y: 0.23, w: 0.10, h: 0.03, score: 0.95 },
+                        v2_bot::Word { text: "总活动积分".into(), x: 0.6, y: 0.54, w: 0.10, h: 0.03, score: 0.95 },
+                    ],
+                    ..Default::default()
+                };
+                for count in 0..=3 {
+                    let mut e = BotEngine::new(config.clone());
+                    e.register(Box::new(WeeklyScenario::new()));
+                    for _ in 0..count {
+                        let _ = e.tick(&home);
+                    }
+                    assert_eq!(e.tick(&o), BotAction::Confirm, "{tier:?} homes={count}");
+                    assert_eq!(e.tick(&o), BotAction::Wait(220));
+                }
+                assert_eq!(engine.tick(&o), BotAction::Confirm);
+            } else {
+                assert_eq!(engine.tick(&o), BotAction::Wait(220));
+                std::thread::sleep(std::time::Duration::from_millis(1050));
+                assert_eq!(engine.tick(&o), BotAction::Confirm, "{tier:?} reward");
+                assert_eq!(engine.tick(&o), BotAction::Wait(220));
+            }
+        }
+    }
+}
