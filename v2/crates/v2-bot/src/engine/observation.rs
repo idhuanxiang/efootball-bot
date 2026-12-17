@@ -129,7 +129,9 @@ impl BotEngine {
         // failure. Only consecutive usable captures can corroborate a field.
         self.menu_repairs.clear();
         let prior_field = std::mem::take(&mut self.field_review);
-        let force_ocr = force_ocr || prior_field.pending();
+        let review = self.active.filter(|&i| self.scenarios[i].needs_frame_review());
+        let force_ocr = force_ocr || prior_field.pending() || review.is_some()
+            || self.page_transition.focus_review.as_ref().is_some_and(|r| r.needs_refresh());
         let base_interval = self.cfg.timing.ocr_interval_ms.max(0) as u128;
         self.steady_observation_skipped = false;
         self.last_ocr_cost = None;
@@ -515,6 +517,16 @@ impl BotEngine {
                 }
             }
         }
+        if let Some(i) = review {
+            let start = Instant::now();
+            self.scenarios[i].review_frame(&obs, fresh_ocr, &mut |[x0, y0, x1, y1]| {
+                let crop = crate::match_numbers::Region { x0, y0, x1, y1 }.crop_line(frame)?;
+                vision.review_tiny_line(&crop)
+                    .or_else(|| vision.recognize_text_line(&crop).ok().flatten())
+                    .map(|w| w.text)
+            });
+            self.add_roi_ocr_cost(start.elapsed());
+        }
         // Limit this cache to unambiguous menu frames, and bound retained
         // memory to at most one normal 4K BGRA capture. Recheck hub focus on each poll.
         if cacheable_menu && obs.popup_buttons.is_empty() && frame.bgra.len() <= 32 * 1024 * 1024 {
@@ -523,7 +535,7 @@ impl BotEngine {
                 previous => static_menu::Snapshot::capture(frame, frame_key, probes, previous),
             };
             if let Some(cost) = self.last_ocr_cost {
-                snapshot.set_cost(cost);
+                snapshot.set_cost(cost.saturating_add(self.last_yolo_cost.unwrap_or_default()));
             }
             snapshot.hub_focus = Some((focused_hub_slot, hub_focus_needs_retry));
             self.static_ocr_pixels = Some(snapshot);

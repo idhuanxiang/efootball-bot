@@ -21,6 +21,12 @@ def performance(raw):
     values = {}
     detector = {}
     for line in raw.decode("utf-8", errors="replace").splitlines():
+        rejected = re.fullmatch(r"无效检测框：([0-9]{1,18}) 个", line)
+        if rejected:
+            detector["rejected_boxes"] = int(rejected[1])
+            if detector["rejected_boxes"]:
+                detector["hint"] = "检测框已过滤，请核对模型类别、输出坐标和分数范围。"
+            continue
         counts = re.fullmatch(
             r"检测调度：同帧复用 ([0-9]{1,18}) 次，草地跳过 ([0-9]{1,18}) 次（含稳态），黑屏跳过 ([0-9]{1,18}) 次", line)
         if counts:
@@ -42,6 +48,8 @@ def performance(raw):
 
 SUGGESTIONS = {
     "black_preview": "核对预览时间及窗口状态，单张黑帧不能证明捕获冻结。",
+    "lost_focus": "同一页面连续三次方向输入后无法读取焦点，请检查高亮、遮挡或画面裁切。",
+    "repeated_empty_ocr": "连续三次收到当前帧空识别结果，请对照截图检查加载画面和 OCR 后端。",
     "pending": "核对按键释放后的首个有效画面及被忽略帧数。",
     "empty_ocr": "核对该帧是否应有文字，再检查 OCR 模型与画面。",
     "invalid_order": "时间或帧号顺序异常，不能据此判断响应速度。",
@@ -182,6 +190,15 @@ def diagnose(raw, *, case=None):
             prev, last = (decisions[row["frame"]] for row in trace[-2:])
             if prev.get("from") == last.get("from") and prev.get("focus") == last.get("focus"):
                 signals.append("repeated_stationary_focus")
+    if len(trace) >= 3:
+        recent = trace[-3:]
+        if all(row["result"] == "empty_ocr" for row in recent):
+            signals.append("repeated_empty_ocr")
+        if (recent[0]["action"].startswith("Dpad")
+                and all(row["result"] == "focus_unknown" and row["action"] == recent[0]["action"]
+                        and not _number(observations[row["frame"]].get("focus")) for row in recent)
+                and len({decisions[row["frame"]]["from"] for row in recent}) == 1):
+            signals.append("lost_focus")
     tail = trace[-6:]
     if len(tail) == 6 and all(t["result"] == "changed" for t in tail):
         pages = [decisions[t["frame"]]["from"] for t in tail]
@@ -289,8 +306,18 @@ def main() -> None:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--save-case", type=Path, help="Write a new anonymized diagnostic replay JSON")
     mode.add_argument("--check-case", action="store_true", help="Check a saved diagnostic replay JSON")
+    mode.add_argument("--check-suite", action="store_true", help="Check a directory of saved navigation cases")
     args = parser.parse_args()
     try:
+        if args.check_suite:
+            paths = sorted(args.archive.glob("*.json"))
+            if not paths:
+                parser.exit(1, "No diagnostic cases found.\n")
+            for index, path in enumerate(paths, 1):
+                if path.is_symlink() or not path.is_file() or not check_case(path):
+                    parser.exit(1, f"Diagnostic replay mismatch at case {index}.\n")
+            print(f"Diagnostic replays passed: {len(paths)}")
+            return
         if args.check_case:
             if not check_case(args.archive):
                 parser.exit(1, "Diagnostic replay mismatch or invalid case.\n")

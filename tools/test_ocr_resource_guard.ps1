@@ -59,3 +59,16 @@ foreach ($case in @(
 }
 Test-OcrReplayProgress $progressState 360 '360,360,,,,complete' 360
 Write-Output 'Replay progress and completion guards passed'
+$growth = @{}
+$plateau = @{}
+for ($i = 0; $i -le 11; $i++) {
+    Send-OcrTestSample $plateau (300 + 30*$i) 5 8 (500MB + [Math]::Min(1,$i)*200MB)
+    if ($i -lt 11) { Send-OcrTestSample $growth (300 + 30*$i) 5 8 (500MB + $i*14MB) }
+}
+try {
+    Send-OcrTestSample $growth 630 5 8 654MB
+    throw 'Missing memory growth alarm'
+} catch {
+    if (!$_.Exception.Message.StartsWith('Sustained private')) { throw }
+}
+Write-Output 'Sustained growth and stable plateau checks passed'

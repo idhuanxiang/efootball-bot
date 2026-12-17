@@ -86,8 +86,10 @@ fn annotated_local_replay() {
             let done = weekly::is_main_reward_done(&obs);
             let mut actions = vec![];
             if case["action"] == "back" {
-                let mut s = WeeklyScenario::new();
-                for _ in 0..3 { actions.push(s.step(&obs,&cfg)); }
+                for _ in 0..3 { actions.push(engine.tick(&obs)); }
+                assert!(matches!(actions[2], v2_bot::BotAction::Wait(150)), "{tier:?} {actions:?}");
+                let reviewed = engine.observe(&frame, &mut vision).unwrap();
+                actions.push(engine.tick(&reviewed));
             } else if case["action"] == "scroll" || case["action"] == "target" {
                 actions.push(shop.step(&obs,&cfg));
             } else if case["action"] == "hold" {

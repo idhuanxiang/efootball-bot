@@ -71,7 +71,7 @@ impl Snapshot {
     // A repaint alone must not raise the background polling rate.
     pub(super) fn navigation_ms(&self, requested: bool) -> u128 {
         if requested && self.settled() && self.pressure == 0 && self.refresh_ms == 120 {
-            90
+            if self.repeats >= 4 { 75 } else { 90 }
         } else {
             self.refresh_ms()
         }
@@ -94,6 +94,12 @@ fn navigation_fast_path_needs_a_settled_low_cost_menu_and_input() {
     s.exact_key(&f);
     assert_eq!(s.navigation_ms(false), 120);
     assert_eq!(s.navigation_ms(true), 90);
+    s.exact_key(&f);
+    s.exact_key(&f);
+    assert_eq!(s.navigation_ms(true), 75);
+    assert_eq!(s.navigation_ms(false), 120);
+    s.set_cost(std::time::Duration::from_millis(100));
+    assert_eq!(s.navigation_ms(true), 120);
     s.set_cost(std::time::Duration::from_millis(100));
     assert_eq!(s.navigation_ms(true), 120);
     let s = s.refreshed(Default::default());

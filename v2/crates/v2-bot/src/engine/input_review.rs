@@ -73,6 +73,8 @@ impl FocusReview {
         (from != target).then_some(target)
     }
 
+    pub(super) fn needs_refresh(&self) -> bool { self.waited }
+
     pub(super) fn defer(&mut self, title: String, until: Instant) {
         self.settle = Some((until, title));
     }
@@ -222,6 +224,7 @@ mod tests {
             FocusReview::check(&mut p, MatchHub, &obs, now),
             Outcome::Wait
         );
+        assert!(p.as_ref().unwrap().needs_refresh());
         assert_eq!(
             FocusReview::check(&mut p, MatchHub, &obs, now),
             Outcome::Unchanged

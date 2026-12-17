@@ -165,50 +165,8 @@ pub fn is_team_effort_home(obs: &Observation) -> bool {
             || is_activity_completed(obs))
 }
 
-/// 普通活动仅在主页右栏主奖绿勾与下个奖励 < 500 GP 同帧成立时完成。
-#[must_use]
-pub fn is_main_reward_done(obs: &Observation) -> bool {
-    if obs.evidence_stale || obs.mostly_black || !obs.probes.weekly_main_reward_green_check {
-        return false;
-    }
-    let merged = obs.merged_words();
-    let Some(next_reward) = obs.words.iter().chain(&merged).find(|w| {
-        (0.64..=0.71).contains(&w.x) && (0.39..=0.47).contains(&cy(w))
-            && norm(&w.text).starts_with("距离下个奖励")
-    }) else {
-        return false;
-    };
-    let mut row: Vec<_> = obs.words.iter().filter(|w| {
-        crate::perception::is_finite_word(w)
-            && (0.715..=0.89).contains(&w.x)
-            && (0.055..=0.102).contains(&(cy(w) - cy(next_reward)))
-    }).collect();
-    row.sort_by(|a, b| a.x.total_cmp(&b.x));
-    let [first, .., last] = row.as_slice() else {
-        return row.first().is_some_and(|word| {
-            (0.715..=0.751).contains(&word.x) && (0.024..=0.057).contains(&word.w)
-                && is_small_weekly_gp(&word.text)
-        });
-    };
-    // Read the entire amount, including adjacent fragments, never a suffix.
-    // A cropped OCR result retaining the wide thousands box is not a small GP amount.
-    (0.715..=0.751).contains(&first.x)
-        && (0.024..=0.057).contains(&(last.x + last.w - first.x))
-        && row.windows(2).all(|pair| {
-            (-0.008..=0.021).contains(&(pair[1].x - pair[0].x - pair[0].w))
-                && (cy(pair[0]) - cy(pair[1])).abs() <= 0.018
-        })
-        && is_small_weekly_gp(&row.iter().map(|w| w.text.as_str()).collect::<String>())
-}
-
-fn is_small_weekly_gp(text: &str) -> bool {
-    let compact: String = text.chars().map(crate::ocr_norm::normalize_char)
-        .filter(|c| !c.is_whitespace()).map(|c| c.to_ascii_uppercase()).collect();
-    compact.strip_suffix("GP").is_some_and(|digits| {
-        (1..=3).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
-            && digits.parse::<u16>().is_ok_and(|amount| amount < 500)
-    })
-}
+mod reward;
+pub use reward::is_main_reward_done;
 
 /// 阵容挑战入场弹窗「球员卡限制 / OK」（C# `IsPlayerCardRestrictPopup`）。
 #[must_use]
@@ -790,6 +748,7 @@ enum EntryLogState {
 
 /// 周活动场景。
 pub struct WeeklyScenario {
+    reward: reward::Review,
     seq: Seq,
     phase: WkPhase,
     attempts: i32,
@@ -883,6 +842,7 @@ impl WeeklyScenario {
     pub fn new() -> Self {
         Self {
             seq: Seq::new(),
+            reward: Default::default(),
             phase: WkPhase::Flow,
             attempts: 0,
             hub_step: 0,
@@ -1087,6 +1047,7 @@ impl WeeklyScenario {
     }
 
     fn set_phase(&mut self, phase: WkPhase) {
+        self.reward = Default::default();
         self.phase = phase;
         self.attempts = 0;
         self.entry_log_state = None;
@@ -1846,7 +1807,7 @@ impl WeeklyScenario {
             }
             WkScreen::EventHome => {
                 if is_main_reward_done(obs) {
-                    return Some(self.retire_completed_event());
+                    return Some(self.review_reward(obs));
                 }
                 self.set_phase(WkPhase::Settings);
                 Some(BotAction::PressX)
@@ -2095,8 +2056,10 @@ impl WeeklyScenario {
                 return Some(BotAction::Wait(800));
             }
             WkScreen::TeamEffortHome | WkScreen::EventHome => {
-                if (wk == WkScreen::EventHome && is_main_reward_done(obs))
-                    || (wk == WkScreen::TeamEffortHome && is_activity_completed(obs))
+                if wk == WkScreen::EventHome && is_main_reward_done(obs) {
+                    return Some(self.review_reward(obs));
+                }
+                if wk == WkScreen::TeamEffortHome && is_activity_completed(obs)
                 {
                     return Some(self.retire_completed_event());
                 }
@@ -2591,6 +2554,16 @@ impl Scenario for WeeklyScenario {
         true
     }
 
+    fn needs_frame_review(&self) -> bool { self.reward.pending() }
+
+    fn review_frame(&mut self, obs: &Observation, fresh: bool,
+        read: &mut dyn FnMut([f32; 4]) -> Option<String>) {
+        if self.reward.check(obs, self.slot_index, fresh, read) {
+            self.stop_requested = true;
+            self.stop_reason = Some("周活动奖励金额复核冲突 3 次，已停止操作，请检查奖励栏".into());
+        }
+    }
+
     fn ui_ocr_request(&self, obs: &Observation, cfg: &AppConfig) -> Option<crate::ui_ocr::UiOcrRequest> {
         use crate::ui_ocr::UiOcrRequest;
         let page = classify_weekly(obs);
@@ -2757,6 +2730,10 @@ impl Scenario for WeeklyScenario {
         _reread: &mut crate::scenario::FragmentReread<'_>,
     ) -> BotAction {
         let obs = frame.observation;
+        if self.stop_requested { return BotAction::Nothing; }
+        if self.reward.pending() && (frame.weekly_page() != WkScreen::EventHome || !is_main_reward_done(obs)) {
+            self.reward = Default::default();
+        }
         if let Some(action) = self.seq.dismiss_startup_overlay(obs) {
             return action;
         }
@@ -4060,6 +4037,7 @@ mod tests {
             let mut s = WeeklyScenario::new();
             assert_eq!(s.step(&o, &cfg), BotAction::Wait(800));
             assert_eq!(s.step(&o, &cfg), BotAction::Wait(600));
+            if completed { assert_eq!(s.step(&o, &cfg), BotAction::Wait(150)); }
             assert_eq!(s.step(&o, &cfg), if completed { BotAction::Back } else { BotAction::PressX });
             assert_eq!(s.done_slots().contains(&0), completed);
         }
@@ -4095,6 +4073,35 @@ mod tests {
     }
 
     #[test]
+    fn release_replay_weekly_reward_conflict_never_retires() {
+        let cfg = AppConfig::default();
+        let done = event_reward_home("100 GP", 0.049, true);
+        let mut s = WeeklyScenario::new();
+        s.set_phase(WkPhase::LaunchReady);
+        assert_eq!(s.step(&done, &cfg), BotAction::Wait(150));
+        s.review_frame(&done, false, &mut |_| panic!("stale crop"));
+        assert!(!s.needs_frame_review());
+        assert_eq!(s.step(&done, &cfg), BotAction::Wait(150));
+        for i in 1..=3 {
+            s.review_frame(&done, true, &mut |_| Some("1,000 GP".into()));
+            let action = s.step(&done, &cfg);
+            assert_eq!(action, if i == 3 { BotAction::Nothing } else { BotAction::Wait(150) });
+            assert!(s.done_slots().is_empty());
+        }
+        assert!(s.should_stop());
+        s.reset();
+        assert!(!s.needs_frame_review());
+        let mut tiny = event_reward_home("100 GP", 0.049, true);
+        tiny.words[2].text = "距离下个奖助还差910点积分".into();
+        assert!(is_main_reward_done(&tiny));
+        tiny.words[2].text = "距离下个奖助".into();
+        assert!(!is_main_reward_done(&tiny));
+        for bad in ["0 GP", "000 GP", "050 GP"] {
+            assert!(!is_main_reward_done(&event_reward_home(bad, 0.049, true)));
+        }
+    }
+
+    #[test]
     fn launch_and_queued_launch_recheck_the_same_verified_reward_gate() {
         let cfg = AppConfig::default();
         let mut done = event_reward_home("100 GP", 0.049, true);
@@ -4102,6 +4109,7 @@ mod tests {
         done.probes.league_go_match_focused = true;
         let mut s = WeeklyScenario::new();
         s.set_phase(WkPhase::LaunchReady);
+        assert_eq!(s.step(&done, &cfg), BotAction::Wait(150));
         assert_eq!(s.step(&done, &cfg), BotAction::Back);
         assert_eq!(s.phase, WkPhase::Retreating);
         assert!(s.done_slots().contains(&0));
@@ -4111,6 +4119,7 @@ mod tests {
         assert_eq!(s.seq.align_launch(0, 1), BotAction::DpadUp);
         s.seq_screen = Some((WkScreen::EventHome, MenuScreen::Unknown));
         assert_eq!(s.step(&done, &cfg), BotAction::Wait(350));
+        assert_eq!(s.step(&done, &cfg), BotAction::Wait(150));
         assert_eq!(s.step(&done, &cfg), BotAction::Back);
         assert!(s.done_slots().contains(&0));
 

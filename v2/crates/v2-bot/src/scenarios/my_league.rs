@@ -1943,6 +1943,9 @@ impl Scenario for MyLeagueScenario {
             return false;
         }
         match expected_item_row(target) {
+            1 => price == 1_000,
+            2 => price == 3_000,
+            3 => price == 5_000,
             4 => price == 3_000,
             5 => price == 6_000,
             6 => price == 9_000,
@@ -2959,6 +2962,25 @@ mod points_entry_tests {
         assert!(stalled.purchase_satisfied);
         stalled.on_match_ended(&cfg);
         assert!(stalled.unverified_items.is_empty());
+    }
+
+    #[test]
+    fn condition_charge_must_match_the_selected_row() {
+        for (level, price) in [("普通+", 1000), ("好+", 3000), ("杰出", 5000)] {
+            let mut cfg = AppConfig::default();
+            cfg.my_league.buy_condition_boost = true;
+            cfg.my_league.condition_level = level.into();
+            let mut scenario = MyLeagueScenario::new();
+            scenario.phase = PurchasePhase::Buying;
+            scenario.pending_target = Some(MlItemTarget {
+                kind: MlItemKind::ConditionBoost,
+                level: level.into(),
+            });
+            assert!(scenario.accepts_item_charge(price, &cfg));
+            assert!(!scenario.accepts_item_charge(9000, &cfg));
+            cfg.my_league.buy_condition_boost = false;
+            assert!(!scenario.accepts_item_charge(price, &cfg));
+        }
     }
 
     #[test]

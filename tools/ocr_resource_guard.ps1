@@ -7,6 +7,7 @@ function Test-OcrResourceSample {
     if ($Sample.seconds -lt 300) { return }
     if (!$State.ContainsKey('baseline')) {
         $State.baseline = $Sample
+        $State.memoryTail = @()
         $State.cpuHigh = 0
         $State.threadHigh = 0
         $State.handleHigh = 0
@@ -14,6 +15,18 @@ function Test-OcrResourceSample {
     }
     if ($Sample.private_bytes -gt $State.baseline.private_bytes + 512MB) {
         throw 'Private memory grew over 512 MiB after warmup'
+    }
+    # A steady leak can stay below the hard ceiling for an entire replay.
+    # Require 10 consecutive rises over at least five minutes; ignore a single allocation.
+    $State.memoryTail = @(@($State.memoryTail) + $Sample | Select-Object -Last 11)
+    $tail = $State.memoryTail
+    if ($tail.Count -eq 11 -and $Sample.seconds - $tail[0].seconds -ge 300 -and
+        $Sample.private_bytes - $tail[0].private_bytes -gt 128MB) {
+        $rising = $true
+        for ($i = 1; $i -lt $tail.Count; $i++) {
+            if ($tail[$i].private_bytes -le $tail[$i-1].private_bytes) { $rising = $false; break }
+        }
+        if ($rising) { throw 'Sustained private memory growth over 128 MiB in 10 intervals' }
     }
     if ($null -ne $Sample.cpu_percent -and $Sample.cpu_percent -ge 85) {
         $State.cpuHigh++

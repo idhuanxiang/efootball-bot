@@ -61,12 +61,33 @@ impl BotEngine {
         let result = vision.detect(&frame.as_bgra(), score_thresh, iou_thresh);
         self.last_yolo_cost = Some(started.elapsed());
         let mut detects = result.map_err(|e| EngineError::Inference(format!("YOLO 推理失败：{e}")))?;
-        detects.retain(crate::perception::is_finite_detect);
+        let raw = detects.len();
+        detects.retain(valid_box);
+        if let Some(perf) = &self.session_performance {
+            perf.yolo_rejected(raw - detects.len());
+        }
         if let (Some(perf), Some(model)) = (&self.session_performance, &vision.yolo) {
             perf.yolo_stages([model.last_prep_ms, model.last_infer_ms, model.last_post_ms]);
         }
         self.last_detect_frame = Some(frame_key);
-        self.last_detects = detects.clone();
+        self.last_detects.clone_from(&detects);
         Ok(DetectionRead::Fresh(detects))
+    }
+}
+
+// Only normalized boxes from the nine shipped classes may influence a decision.
+fn valid_box(d: &Detect) -> bool {
+    crate::perception::is_finite_detect(d) && (0..9).contains(&d.c)
+        && (0.0..=1.0).contains(&d.s) && d.w > 0.0 && d.h > 0.0
+        && d.x < 1.0 && d.y < 1.0 && d.x + d.w > 0.0 && d.y + d.h > 0.0
+}
+
+#[test]
+fn reject_invalid_detections_before_cache() {
+    let d = Detect { c: 8, s: 0.9, x: 0.1, y: 0.1, w: 0.1, h: 0.1 };
+    assert!(valid_box(&d));
+    for bad in [Detect { c: 9, ..d }, Detect { x: 1.1, ..d }, Detect { s: f32::NAN, ..d },
+                Detect { w: 0.0, ..d }, Detect { y: -1.0, ..d }] {
+        assert!(!valid_box(&bad));
     }
 }

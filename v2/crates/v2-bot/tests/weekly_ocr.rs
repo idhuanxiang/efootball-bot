@@ -72,8 +72,26 @@ fn weekly_reward_and_intro_screen_regression_in_both_shipping_tiers() {
             let mut scenario = WeeklyScenario::new();
             assert_eq!(scenario.step(&done, &config), BotAction::Wait(800));
             assert_eq!(scenario.step(&done, &config), BotAction::Wait(600));
+            assert_eq!(scenario.step(&done, &config), BotAction::Wait(150));
             assert_eq!(scenario.step(&done, &config), BotAction::Back);
             assert!(scenario.done_slots().contains(&scenario.slot_index()));
+
+            // Production review must force OCR even for a byte-identical capture.
+            let mut engine = BotEngine::new(config.clone());
+            engine.register(Box::new(WeeklyScenario::new()));
+            let path = root.join("tests/EfootballBot.Tests/TestData/weekly").join(name);
+            let (bgra, w, h) = load_image_bgra(&path).unwrap();
+            let frame = Frame { w, h, bgra, stride: w * 4, dbg: String::new() };
+            let first = engine.observe(&frame, &mut vision).unwrap();
+            for delay in [800, 600, 150] {
+                assert_eq!(engine.tick(&first), BotAction::Wait(delay));
+            }
+            let before = vision.small_line_reviews();
+            let reviewed = engine.observe(&frame, &mut vision).unwrap();
+            if tier == OcrModelTier::Tiny {
+                assert!(vision.small_line_reviews().0 > before.0);
+            }
+            assert_eq!(engine.tick(&reviewed), BotAction::Back, "{tier:?} {name}");
         }
 
         let pending = observe(&mut vision, &config, &root, "weekly_event_home.png");

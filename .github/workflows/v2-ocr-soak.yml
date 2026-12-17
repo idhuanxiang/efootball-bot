@@ -2,6 +2,10 @@ name: v2 OCR soak
 on:
   workflow_dispatch:
     inputs:
+      endurance:
+        description: Run six independent four-hour replays (overrides minutes)
+        type: boolean
+        default: false
       minutes:
         description: Offline replay duration in minutes (10 to 300)
         type: number
@@ -34,11 +38,16 @@ permissions:
 
 jobs:
   replay:
+    strategy:
+      fail-fast: true
+      max-parallel: 2
+      matrix:
+        segment: ${{ fromJSON(((github.event_name == 'push' && contains(github.event.head_commit.message, '[soak-24h]')) || inputs.endurance) && '[1,2,3,4,5,6]' || '[0]') }}
     runs-on: windows-latest
     timeout-minutes: 350
     env:
       ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
-      SOAK_MINUTES: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.minutes || (github.event_name == 'schedule' && '60' || '10') }}
+      SOAK_MINUTES: ${{ matrix.segment != 0 && '240' || github.event_name == 'workflow_dispatch' && github.event.inputs.minutes || (github.event_name == 'schedule' && '60' || '10') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -75,7 +84,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: ocr-soak-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ocr-soak-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.segment }}
           path: ocr-soak/
           retention-days: 14
           if-no-files-found: warn

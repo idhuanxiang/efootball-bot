@@ -28,6 +28,7 @@ function Invoke-ReplaySuite {
 }
 
 $expectedLibReplays = @(
+    'scenarios::weekly::tests::release_replay_weekly_reward_conflict_never_retires',
     'engine::visual_policy::tests::release_replay_priority_and_pressure_never_delay_review',
     'scenarios::my_league::points_entry_tests::release_replay_item_aim_interrupted_scroll_does_not_retry_on_weak_evidence',
     'engine::recovery::tests::release_replay_rebind_rejects_old_evidence_in_every_scenario',
@@ -94,3 +95,35 @@ Invoke-ReplaySuite -CargoArgs @(
     'test', '--locked', '--manifest-path', $manifest, '-p', 'v2-bot', '--test', 'v2_8_4_next_plan_gate',
     '--', '--test-threads=1', '--format', 'pretty', '--color', 'never'
 ) -ExpectedTests $expectedNextPlanReplays
+
+Invoke-ReplaySuite -CargoArgs @(
+    'test', '--locked', '--manifest-path', $manifest, '-p', 'v2-bot', '--test', 'weekly_popup_pause_regression',
+    '--', '--test-threads=1', '--format', 'pretty', '--color', 'never'
+) -ExpectedTests @(
+    'verified_weekly_receipt_replaces_old_generic_popup_once_but_cannot_self_transition',
+    'stale_ambiguous_or_unfocused_receipt_keeps_the_old_protection',
+    'weekly_no_skip_pause_never_presses_confirm_and_preserves_other_routes'
+)
+
+Invoke-ReplaySuite -CargoArgs @(
+    'test', '--locked', '--manifest-path', $manifest, '-p', 'v2-bot', '--test', 'weekly_settings_row_regression',
+    '--', '--test-threads=1', '--format', 'pretty', '--color', 'never'
+) -ExpectedTests @(
+    'ordinary_offsets_follow_the_visible_team_row_and_read_back_one_switch_at_a_time',
+    'three_row_variant_keeps_old_offsets_and_challenge_uses_its_two_settings_rows',
+    'a_missed_team_label_does_not_make_a_four_row_layout_three_rows'
+)
+
+Invoke-ReplaySuite -CargoArgs @(
+    'test', '--locked', '--manifest-path', $manifest, '-p', 'v2-bot', '--test', 'weekly_ocr',
+    '--', '--test-threads=1', '--format', 'pretty', '--color', 'never'
+) -ExpectedTests @(
+    'weekly_reward_and_intro_screen_regression_in_both_shipping_tiers',
+    'sampling_consumer_gets_exact_capture_and_rejects_cached_evidence',
+    'weekly_challenge_unreadable_first_card_replays_visual_focus_and_bounded_recovery',
+    'weekly_difficulty_layout_allows_navigation_with_only_the_title',
+    'weekly_difficulty_modal_follows_real_highlight_in_both_tiers',
+    'weekly_intro_and_next_screen_replay_without_back_or_second_confirm',
+    'weekly_team_confirmation_rechecks_real_dialog_focus_in_both_tiers',
+    'real_fulltime_with_missing_score_advances_only_on_current_evidence'
+)

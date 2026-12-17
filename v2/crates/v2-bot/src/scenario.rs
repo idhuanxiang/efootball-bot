@@ -60,6 +60,11 @@ pub trait Scenario: Send {
     /// Opt in to a same-frame focused-row reread in the league item list.
     fn wants_league_exp_reread(&self, _cfg: &AppConfig) -> bool { false }
 
+    /// A pending decision needs another capture with uncached OCR.
+    fn needs_frame_review(&self) -> bool { false }
+    fn review_frame(&mut self, _obs: &Observation, _fresh: bool,
+        _read: &mut dyn FnMut([f32; 4]) -> Option<String>) {}
+
     /// Optional same-frame OCR request for a known menu and one missing field.
     fn ui_ocr_request(&self, _obs: &Observation, _cfg: &AppConfig) -> Option<crate::ui_ocr::UiOcrRequest> {
         None

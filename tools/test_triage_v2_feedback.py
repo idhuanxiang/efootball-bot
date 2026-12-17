@@ -21,16 +21,44 @@ class TriageTests(unittest.TestCase):
 
     def test_detector_stats_keep_top_level_bottleneck_and_drop_invalid_lines(self):
         result = self.review(("performance.txt",
+            "无效检测框：7 个\n"
             "YOLO 最近 8 次 P50/P95/P99：10.00/13.00/15.00 ms\n"
             "检测调度：同帧复用 7 次，草地跳过 20 次（含稳态），黑屏跳过 1 次\n"
             "检测推理 最近 6 次 P50/P95/P99：11.00/14.00/18.00 ms\n"
             "检测预处理 最近 257 次 P50/P95/P99：1.00/2.00/3.00 ms\n"
             "检测后处理 最近 6 次 P50/P95/P99：2.00/1.00/3.00 ms\nSECRET"))
         perf = result["performance"]
+        self.assertEqual(perf["detector"]["rejected_boxes"], 7)
+        self.assertIn("hint", perf["detector"])
         self.assertEqual(perf["largest_sampled_p95"], "YOLO")
         self.assertEqual(perf["detector"]["counts"], dict(reused=7, pitch=20, black=1))
         self.assertEqual(list(perf["detector"]["stage_ms"]), ["检测推理"])
         self.assertNotIn("SECRET", str(result))
+
+    def test_repeat_diagnosis_needs_three_actions_and_current_evidence(self):
+        events = []
+        for i in range(3):
+            events.extend([dict(type="decision_frame", frame=i, at_ms=10*i, action="DpadDown",
+                                **{"from": "page"}),
+                           dict(type="observation", frame=i+1, decision_frame=i, at_ms=10*i+1,
+                                screen="page", ocr_words=0, evidence={"ocr": "cached"})])
+        def signals():
+            case = {}
+            return diagnose(json.dumps(dict(schema=1, events=events)), case=case)["signals"]
+        self.assertEqual(signals(), ["lost_focus"])
+        events[-1]["focus"] = 1
+        self.assertEqual(signals(), [])
+        del events[-1]["focus"]
+        events[-2]["action"] = "DpadUp"
+        self.assertEqual(signals(), [])
+        events[-2]["action"] = "DpadDown"
+        events[0]["action"] = "Confirm"
+        self.assertEqual(signals(), [])
+        for row in events[1::2]:
+            row["evidence"]["ocr"] = "current_frame"
+        self.assertEqual(signals(), ["empty_ocr", "repeated_empty_ocr"])
+        events[1]["ocr_words"] = 1
+        self.assertEqual(signals(), ["empty_ocr"])
 
     def test_log_only_is_never_a_replay(self):
         result = self.review(

@@ -272,6 +272,7 @@ fn r1_real_weekly_event_main_reward_done_tiny_and_small() {
         // Verify AtHome and LaunchReady both retire with Back, never Confirm.
         assert_eq!(weekly.step(&obs, &cfg), v2_bot::BotAction::Wait(800));
         assert_eq!(weekly.step(&obs, &cfg), v2_bot::BotAction::Wait(600));
+        assert_eq!(weekly.step(&obs, &cfg), v2_bot::BotAction::Wait(150));
         assert_eq!(weekly.step(&obs, &cfg), v2_bot::BotAction::Back);
         assert!(weekly.done_slots().contains(&0));
     }
@@ -557,11 +558,13 @@ fn e_four_scenarios_zero_input_shadow_parity_with_expectations() {
     let weekly_frames = vec![
         ("wk_done_1".into(), wk_done_home.clone()),
         ("wk_done_2".into(), wk_done_home.clone()),
+        ("wk_done_review".into(), wk_done_home.clone()),
         ("wk_done_retire".into(), wk_done_home),
         ("wk_popup".into(), cancel_popup.clone()),
         ("wk_stale".into(), wk_stale),
     ];
     let weekly_exp = vec![
+        ExpectedStep { page: None, action: ExpectedAction::Wait, stopped: Some(false), matches_done: Some(0) },
         ExpectedStep { page: None, action: ExpectedAction::Wait, stopped: Some(false), matches_done: Some(0) },
         ExpectedStep { page: None, action: ExpectedAction::Wait, stopped: Some(false), matches_done: Some(0) },
         ExpectedStep { page: None, action: ExpectedAction::AnyBack, stopped: Some(false), matches_done: Some(0) },
