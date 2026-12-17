@@ -348,6 +348,52 @@ fn challenge_list_visual_evidence(obs: &Observation) -> bool {
         && !has_ocr_ok_button(obs)
 }
 
+/// A pause menu with no readable skip command still has the left action list,
+/// team-statistics panel, and the explicit B/Back footer. A real replay does not.
+pub(crate) fn is_pause_without_skip(obs: &Observation) -> bool {
+    if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels
+        || obs.probes.dialog_panel_on_black || obs.probes.unlabelled_popup_button
+        || obs.popup_buttons.iter().any(|b| (0.30..=0.70).contains(&b.center_x)
+            && (0.30..=0.87).contains(&b.center_y))
+        || obs.contains_any(&["跳过比赛", "确认", "确定", "取消", "关闭"])
+    {
+        return false;
+    }
+    use crate::perception::find_local_label;
+    let left = |label: &str| find_local_label(&obs.words, label, |w| {
+        cx(w) <= 0.34 && (0.08..=0.81).contains(&cy(w))
+    }).is_some();
+    let stats = |label: &str| find_local_label(&obs.words, label, |w| {
+        cx(w) >= 0.35 && (0.18..=0.83).contains(&cy(w))
+    }).is_some();
+    (left("重新开始") || left("放弃"))
+        && ["指令表", "比赛回放", "重新开始", "放弃"].into_iter().filter(|label| left(label)).count() >= 2
+        && (stats("球队数据") || ["控球率", "射门", "射正", "成功传球"].into_iter().filter(|label| stats(label)).count() >= 2)
+        && find_local_label(&obs.words, "返回", |w| cx(w) <= 0.30 && cy(w) >= 0.84).is_some()
+}
+
+/// Only fresh, same-frame evidence for the one-button activity points receipt.
+/// Its title is below the generic popup title band, and the dimmed event home
+/// behind it also has a selectable-looking "前往比赛" card.
+fn is_verified_activity_points_award(obs: &Observation) -> bool {
+    if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels
+        || obs.probes.unlabelled_popup_button
+    {
+        return false;
+    }
+    let [ok] = obs.popup_buttons.as_slice() else { return false };
+    if !ok.is_confirm || ok.label != "ok"
+        || !(0.35..=0.65).contains(&ok.center_x) || !(0.64..=0.86).contains(&ok.center_y)
+        || (ok.luma < crate::popup_brain::FOCUSED_BUTTON_LUMA
+            && ok.accent < crate::popup_brain::FOCUSED_ACCENT_SHARE)
+    {
+        return false;
+    }
+    crate::perception::find_local_label(&obs.words, "获得的活动积分", |w| {
+        (0.35..=0.65).contains(&cx(w)) && (0.46..=0.61).contains(&cy(w))
+    }).is_some_and(|label| label.right - label.left >= 0.10 && ok.center_y - label.center_y >= 0.08)
+}
+
 /// 周活动界面分类（C# `WeeklyBrain.Classify` 的 OCR+YOLO 移植；
 /// 判定顺序与原版一致，像素探针分支除外，见模块文档）。
 #[must_use]
@@ -399,6 +445,9 @@ pub fn classify_weekly(obs: &Observation) -> WkScreen {
     }
     if is_event_difficulty_page(obs) {
         return WkScreen::EventDifficulty;
+    }
+    if is_verified_activity_points_award(obs) {
+        return WkScreen::EntryPopup;
     }
     // 盖层弹窗探测：主页词透过暗化背景仍可读，命中推进词/确认按钮即先清弹窗。
     let ocr_popup_on_top =
@@ -510,6 +559,28 @@ pub fn parse_activity_settings(obs: &Observation) -> WkActivitySettings {
     }
 }
 
+/// Zero-based offsets from the top of the visible right-side settings panel.
+/// C# single-match has a selectable team row; a challenge card has only the
+/// two switch rows. Do not infer a missing team row from a single OCR miss.
+fn activity_settings_switch_rows(obs: &Observation, challenge_card: bool) -> Option<(usize, usize)> {
+    let row = |label| crate::perception::find_local_label(&obs.words, label, |w| {
+        (0.50..=0.96).contains(&cx(w)) && (0.13..=0.78).contains(&cy(w))
+    }).map(|label| label.center_y);
+    let (auto, flexible) = (row("自动控制")?, row("弹性自动控制")?);
+    let row_pitch = flexible - auto;
+    if !(0.065..=0.25).contains(&row_pitch) {
+        return None;
+    }
+    match (row("赛事等级"), row("选择的球队")) {
+        (Some(level), Some(team)) if level < team && team < auto => Some((2, 3)),
+        (Some(level), None) if (0.75..=1.30).contains(&((auto - level) / row_pitch)) => Some((1, 2)),
+        (None, None) if auto <= 0.30 && (challenge_card || obs.contains_joined("完成的条件")) => {
+            Some((0, 1))
+        }
+        _ => None,
+    }
+}
+
 /// 挑战清单里一张可见卡的解析结果（C# `WkChallengeCard`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WkChallengeCard {
@@ -584,11 +655,17 @@ pub fn is_intro_detail_panel(obs: &Observation) -> bool {
 struct WeeklyPopupId {
     screen: WkScreen,
     setup_notice: bool,
+    activity_points_award: bool,
 }
 
 impl WeeklyPopupId {
     fn classify(screen: WkScreen, obs: &Observation) -> Self {
-        Self { screen, setup_notice: screen == WkScreen::EntryPopup && obs.contains_joined("专用比赛计划") }
+        let entry = screen == WkScreen::EntryPopup;
+        Self {
+            screen,
+            setup_notice: entry && obs.contains_joined("专用比赛计划"),
+            activity_points_award: entry && is_verified_activity_points_award(obs),
+        }
     }
 
     fn is_known(self) -> bool {
@@ -1175,8 +1252,10 @@ impl WeeklyScenario {
         let now = WeeklyPopupId::classify(wk, obs);
         let consistent_change = now.is_known()
             && if wk == WkScreen::EntryPopup {
-                // This catch-all classification also occurs when a modal loses its title.
-                now.setup_notice && !previous.setup_notice
+                // The generic class may just mean the current modal lost its title.
+                // Only a distinct, positively verified subtype proves a transition.
+                (now.setup_notice && !previous.setup_notice)
+                    || (now.activity_points_award && !previous.activity_points_award)
             } else {
                 now.screen != previous.screen
             };
@@ -1210,6 +1289,11 @@ impl WeeklyScenario {
             return Some(BotAction::Nothing);
         }
         let wait = BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
+        // The receipt is a one-shot acknowledgment: after A, keep the existing
+        // bounded observation window, but never send another key to the receipt.
+        if previous.id.activity_points_award {
+            return Some(wait);
+        }
         let settle = if matches!(previous.stage, PopupRetryStage::AfterMove { .. }) { 250 } else { 700 };
         if !fresh || age < Duration::from_millis(settle) || !previous.id.is_known()
             || previous.title.is_none() || previous.title != Self::popup_title_fingerprint(obs)
@@ -1879,7 +1963,7 @@ impl WeeklyScenario {
     }
 
     /// Settings 阶段：逐项核验修正（每轮最多一个动作），全部就绪 B 返回。
-    /// 设置行顺序：0 赛事等级 / 1 自动控制 / 2 弹性自动控制。
+    /// 开关行号由右侧设置布局确定，区分普通活动和挑战卡。
     fn handle_settings(
         &mut self,
         wk: WkScreen,
@@ -1910,17 +1994,16 @@ impl WeeklyScenario {
                 return self.seq.next();
             }
         }
-        // 自动控制强制开。
-        if settings.auto_control == Some(false) {
+        // 自动控制强制开，弹性自动控制强制关；先核对布局，再排原有按键。
+        let auto_needs_change = settings.auto_control == Some(false);
+        if auto_needs_change || settings.flexible_auto_control == Some(true) {
+            let Some((auto_row, flexible_row)) = activity_settings_switch_rows(obs, self.challenge_active.is_some())
+            else {
+                return Some(BotAction::Wait(600));
+            };
+            let offset = if auto_needs_change { auto_row } else { flexible_row };
             self.seq.push_n(BotAction::DpadUp, 9);
-            self.seq.push_n(BotAction::DpadDown, 1);
-            self.seq.push(BotAction::Confirm);
-            return self.seq.next();
-        }
-        // 弹性自动控制强制关。
-        if settings.flexible_auto_control == Some(true) {
-            self.seq.push_n(BotAction::DpadUp, 9);
-            self.seq.push_n(BotAction::DpadDown, 2);
+            self.seq.push_n(BotAction::DpadDown, offset);
             self.seq.push(BotAction::Confirm);
             return self.seq.next();
         }

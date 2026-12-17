@@ -187,7 +187,7 @@ impl BotEngine {
         &mut self, obs: &Observation, fresh_ocr: bool,
         reread: &mut crate::scenario::FragmentReread<'_>,
     ) -> BotAction {
-        self.tick_frame(&FramePage::new(obs), fresh_ocr, reread)
+        self.tick_frame(&FramePage::for_scenario(obs, self.active_scenario_id()), fresh_ocr, reread)
     }
 
     pub(super) fn tick_frame(
@@ -440,6 +440,23 @@ impl BotEngine {
         };
         if let Some(action) = self.teaching.tick(obs, pad) {
             return action;
+        }
+
+        // A verified weekly pause without a skip command has a visible Back
+        // footer. Do not give a pending popup or scenario queue a chance to A.
+        if page == PageKind::MatchPause && frame_page.weekly_pause_without_skip {
+            self.match_brain.clear_sequence();
+            let unverified_middle_button = obs.detects.iter().any(|d| {
+                d.c == crate::match_brain::CLASS_BTN_CONFIRM
+                    && d.s >= self.cfg.yolo.classify_score as f32
+                    && (0.32..=0.68).contains(&(d.x + d.w * 0.5))
+                    && (0.28..=0.86).contains(&(d.y + d.h * 0.5))
+            });
+            return if unverified_middle_button {
+                BotAction::Wait(VERIFIED_POPUP_RECHECK_MS)
+            } else {
+                BotAction::Back.with_wait(2600)
+            };
         }
 
         let active = self.active_scenario_id();

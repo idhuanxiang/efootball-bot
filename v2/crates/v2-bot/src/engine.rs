@@ -513,6 +513,7 @@ struct FramePage<'a> {
     obs: &'a Observation,
     scenario: crate::scenario::ScenarioFrame<'a>,
     known: Cell<Option<(PageClassifierContext, PageKind)>>,
+    weekly_pause_without_skip: bool,
     #[cfg(test)]
     bypass: bool,
 }
@@ -523,15 +524,34 @@ impl<'a> FramePage<'a> {
             obs,
             scenario: crate::scenario::ScenarioFrame::new(obs),
             known: Cell::new(None),
+            weekly_pause_without_skip: false,
             #[cfg(test)]
             bypass: false,
+        }
+    }
+
+    fn for_scenario(obs: &'a Observation, scenario: Option<&str>) -> Self {
+        Self {
+            weekly_pause_without_skip: scenario == Some("intlweekly")
+                && crate::scenarios::weekly::is_pause_without_skip(obs),
+            ..Self::new(obs)
+        }
+    }
+
+    fn with_weekly_pause(&self, page: PageKind) -> PageKind {
+        if self.weekly_pause_without_skip
+            && matches!(page, PageKind::HasConfirm | PageKind::Unknown | PageKind::InMatch)
+        {
+            PageKind::MatchPause
+        } else {
+            page
         }
     }
 
     fn get(&self, brain: &MatchBrain) -> PageKind {
         #[cfg(test)]
         if self.bypass {
-            return brain.classify_without_same_frame_reuse(self.obs, &self.obs.probes);
+            return self.with_weekly_pause(brain.classify_without_same_frame_reuse(self.obs, &self.obs.probes));
         }
         let context = brain.page_classifier_context();
         if let Some((known_context, page)) = self.known.get() {
@@ -539,7 +559,7 @@ impl<'a> FramePage<'a> {
                 return page;
             }
         }
-        let page = brain.classify_with_probes(self.obs, &self.obs.probes);
+        let page = self.with_weekly_pause(brain.classify_with_probes(self.obs, &self.obs.probes));
         // The two time-based contexts can expire during a classification.
         // Do not retain a result evaluated across that boundary.
         self.known.set((context == brain.page_classifier_context()).then_some((context, page)));
@@ -1678,7 +1698,7 @@ impl BotEngine {
         let ObservedFrame { observation: obs, fresh_ocr, fresh_yolo } =
             self.observe_with_quality(frame, vision, force_ocr, Some(mostly_black))?;
         self.observed_live_frame(fresh_ocr, mostly_black);
-        let frame_page = FramePage::new(&obs);
+        let frame_page = FramePage::for_scenario(&obs, self.active_scenario_id());
         let evidence = FrameEvidence::from_observation(
             &obs, fresh_ocr, fresh_yolo, self.cfg.yolo.enabled && vision.yolo.is_some(),
         );
