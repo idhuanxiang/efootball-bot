@@ -416,6 +416,43 @@ fn activity_points_award_amount(obs: &Observation) -> Option<u32> {
     candidates.next().is_none().then_some(amount)
 }
 
+/// Full-screen notices can place their only confirm button in the footer.
+/// The title is layout evidence, not a keyword; the actual button supplies the action.
+fn verified_footer_notice(obs: &Observation) -> bool {
+    if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels
+        || obs.probes.pitch_like || obs.probes.unlabelled_popup_button
+        || obs.contains_any(&["选择要使用的物品", "购买", "付款", "覆盖"])
+        || obs.words.len() > 12
+    {
+        return false;
+    }
+    let buttons = obs.popup_buttons.as_slice();
+    let is_confirm = |button: &crate::popup_brain::PopupButton|
+        button.is_confirm && matches!(button.label.as_str(),
+            "ok" | "确定" | "確定" | "确认" | "confirm" | "下一步" | "next");
+    if !obs.words.iter().any(|w| (0.35..=0.65).contains(&cx(w))
+        && (0.17..=0.65).contains(&cy(w)) && w.w >= 0.08 && w.h >= 0.045)
+    {
+        return false;
+    }
+    match buttons {
+        [button] => is_confirm(button)
+            && (0.43..=0.57).contains(&button.center_x)
+            && (0.88..=0.96).contains(&button.center_y)
+            && (button.luma >= crate::popup_brain::FOCUSED_BUTTON_LUMA
+                || button.accent >= crate::popup_brain::FOCUSED_ACCENT_SHARE)
+            // Footer Cancel/Back hints can be excluded from the ordinary OCR buttons.
+            && !obs.words.iter().any(|w| cy(w) >= 0.75 && cx(w) >= 0.12
+                && cx(w) <= 0.88 && (cy(w) - button.center_y).abs() <= 0.065
+                && (cx(w) - button.center_x).abs() >= 0.06),
+        [a, b] => (is_confirm(a) || is_confirm(b))
+            && buttons.iter().all(|b| b.luma >= 0 && (0.25..=0.75).contains(&b.center_x)
+                && (0.64..=0.96).contains(&b.center_y))
+            && a.center_y.max(b.center_y) >= 0.88,
+        _ => false,
+    }
+}
+
 /// 周活动界面分类（C# `WeeklyBrain.Classify` 的 OCR+YOLO 移植；
 /// 判定顺序与原版一致，像素探针分支除外，见模块文档）。
 #[must_use]
@@ -468,7 +505,7 @@ pub fn classify_weekly(obs: &Observation) -> WkScreen {
     if is_event_difficulty_page(obs) {
         return WkScreen::EventDifficulty;
     }
-    if is_verified_activity_points_award(obs) {
+    if is_verified_activity_points_award(obs) || verified_footer_notice(obs) {
         return WkScreen::EntryPopup;
     }
     // 盖层弹窗探测：主页词透过暗化背景仍可读，命中推进词/确认按钮即先清弹窗。
@@ -678,6 +715,7 @@ struct WeeklyPopupId {
     screen: WkScreen,
     setup_notice: bool,
     activity_points_award: bool,
+    footer_notice: bool,
 }
 
 impl WeeklyPopupId {
@@ -687,6 +725,7 @@ impl WeeklyPopupId {
             screen,
             setup_notice: entry && obs.contains_joined("专用比赛计划"),
             activity_points_award: entry && is_verified_activity_points_award(obs),
+            footer_notice: entry && verified_footer_notice(obs),
         }
     }
 
@@ -711,6 +750,7 @@ struct WeeklyPopupSubmission {
     title: Option<u64>,
     receipt_amount: Option<u32>,
     receipt_second_a_at: Option<Instant>,
+    footer_retry: Option<(u64, Instant)>,
     requires_multiple: bool,
     since: Instant,
     stage: PopupRetryStage,
@@ -797,6 +837,7 @@ pub struct WeeklyScenario {
     intro_back_pending: Option<Instant>,
     popup_focus_wait: Option<PopupFocusWait>,
     popup_submitted: Option<WeeklyPopupSubmission>,
+    footer_stall: Option<(String, Instant)>,
     slot_press_queued: bool,
     slot_submitted: Option<Instant>,
     hub_submitted: Option<Instant>,
@@ -890,6 +931,7 @@ impl WeeklyScenario {
             intro_back_pending: None,
             popup_focus_wait: None,
             popup_submitted: None,
+            footer_stall: None,
             slot_press_queued: false,
             slot_submitted: None,
             hub_submitted: None,
@@ -1190,6 +1232,16 @@ impl WeeklyScenario {
         Some(hasher.finish())
     }
 
+    fn footer_notice_key(obs: &Observation) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        obs.normalized_joined().hash(&mut hasher);
+        for button in &obs.popup_buttons {
+            button.label.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
     fn popup_direction(action: &BotAction) -> bool {
         matches!(action.inner(), BotAction::DpadUp | BotAction::DpadDown | BotAction::DpadLeft | BotAction::DpadRight)
     }
@@ -1218,6 +1270,7 @@ impl WeeklyScenario {
                 title: Self::popup_title_fingerprint(obs),
                 receipt_amount: if id.activity_points_award { activity_points_award_amount(obs) } else { None },
                 receipt_second_a_at: None,
+                footer_retry: id.footer_notice.then(|| (Self::footer_notice_key(obs), Instant::now())),
                 requires_multiple,
                 since: Instant::now(),
                 stage: PopupRetryStage::FirstA,
@@ -1241,7 +1294,7 @@ impl WeeklyScenario {
     fn verify_slot_entry(&mut self, wk: WkScreen, obs: &Observation) -> Option<BotAction> {
         let started = self.slot_submitted?;
         let fresh = !obs.evidence_stale && !obs.mostly_black;
-        if fresh && (wk == WkScreen::EventIntro || is_intro_destination(wk)) {
+        if fresh && (wk == WkScreen::EventIntro || is_intro_destination(wk) || verified_footer_notice(obs)) {
             self.slot_submitted = None;
             return None;
         }
@@ -1267,6 +1320,7 @@ impl WeeklyScenario {
                 // Only a distinct, positively verified subtype proves a transition.
                 (now.setup_notice && !previous.setup_notice)
                     || (now.activity_points_award && !previous.activity_points_award)
+                    || (now.footer_notice && !previous.footer_notice)
             } else {
                 now.screen != previous.screen
             };
@@ -1330,6 +1384,25 @@ impl WeeklyScenario {
             };
             self.popup_submitted = Some(WeeklyPopupSubmission { stage, receipt_second_a_at, ..previous });
             self.logs.push(note.into());
+            return Some(BotAction::Confirm);
+        }
+        if previous.id.footer_notice {
+            let Some((key, last_a)) = previous.footer_retry else { return Some(wait); };
+            if !fresh || !verified_footer_notice(obs) || wk != WkScreen::EntryPopup
+                || last_a.elapsed() < Duration::from_secs(2) || key != Self::footer_notice_key(obs)
+                || !Self::ordinary_popup_choice(obs, previous.requires_multiple).0.is_confirm()
+            {
+                return Some(wait);
+            }
+            let stage = match previous.stage {
+                PopupRetryStage::FirstA => PopupRetryStage::SecondA,
+                PopupRetryStage::SecondA => PopupRetryStage::ThirdA,
+                _ => return Some(wait),
+            };
+            self.popup_submitted = Some(WeeklyPopupSubmission {
+                stage, footer_retry: Some((key, Instant::now())), ..previous
+            });
+            self.logs.push("[周活动] 同一确认弹窗仍未关闭，复核确认项后补按 A（间隔至少 2 秒）".into());
             return Some(BotAction::Confirm);
         }
         let settle = if matches!(previous.stage, PopupRetryStage::AfterMove { .. }) { 250 } else { 700 };
@@ -2826,6 +2899,30 @@ impl Scenario for WeeklyScenario {
         {
             return action;
         }
+        // A fallback, not a replacement for a known modal's handler.
+        let popup_id = WeeklyPopupId::classify(wk, obs);
+        if popup_id.footer_notice && !popup_id.activity_points_award && !popup_id.setup_notice
+            && !self.difficulty_modal_submitted && self.difficulty_submit_deadline.is_none()
+        {
+            let wait = BotAction::Wait(crate::popup_brain::VERIFIED_POPUP_RECHECK_MS);
+            let key = obs.normalized_joined();
+            let Some((previous, since)) = self.footer_stall.as_ref() else {
+                self.footer_stall = Some((key.to_owned(), Instant::now()));
+                return wait;
+            };
+            if key != previous {
+                self.footer_stall = Some((key.to_owned(), Instant::now()));
+                return wait;
+            }
+            if since.elapsed() < Duration::from_secs(1)
+                || !Self::ordinary_popup_choice(obs, false).0.is_confirm()
+            {
+                return wait;
+            }
+            self.footer_stall = None;
+            return self.handle_popup_with_page(obs, Some(raw_wk));
+        }
+        self.footer_stall = None;
         if let Some(action) = self.verify_intro_entry(wk, obs) {
             return action;
         }
@@ -3468,6 +3565,94 @@ mod tests {
             assert_eq!(already_focused.handle_popup(&pair), BotAction::Confirm);
             assert_eq!(scenario.handle_popup(&pair), BotAction::Confirm);
         }
+    }
+
+    #[test]
+    fn full_screen_confirmation_uses_button_not_title() {
+        for (title, label) in [("本场获得的奖励", "OK"), ("本周福利发放完成", "确定"),
+            ("不固定的未来标题", "确认"), ("其他活动结算提示", "下一步")]
+        {
+            let mut frame = obs(vec![
+                Word { x: 0.36, y: 0.24, w: 0.28, h: 0.06, ..w(title, 0.36, 0.24) },
+                Word { x: 0.48, y: 0.91, w: 0.04, h: 0.04, ..w(label, 0.48, 0.91) },
+            ]);
+            frame.probes.has_pixels = true;
+            frame.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&frame);
+            frame.popup_buttons[0].luma = 255;
+            assert_eq!(classify_weekly(&frame), WkScreen::EntryPopup);
+            let cfg = AppConfig::default();
+            let mut scenario = WeeklyScenario::new();
+            assert_eq!(scenario.step(&frame, &cfg), BotAction::Wait(220));
+            scenario.footer_stall.as_mut().unwrap().1 -= Duration::from_secs(1);
+            assert_eq!(scenario.step(&frame, &cfg), BotAction::Confirm);
+            assert_eq!(scenario.step(&frame, &cfg), BotAction::Wait(220));
+            let mut stale = frame.clone();
+            stale.evidence_stale = true;
+            assert!(!verified_footer_notice(&stale));
+            let mut blank_sibling = frame.clone();
+            blank_sibling.probes.unlabelled_popup_button = true;
+            assert!(!verified_footer_notice(&blank_sibling));
+            let mut pair = frame;
+            pair.words.push(w("取消", 0.76, 0.91));
+            assert!(!verified_footer_notice(&pair));
+        }
+    }
+
+    #[test]
+    fn footer_fallback_restarts_when_screen_changes_and_waits_for_confirm_focus() {
+        let mut frame = obs(vec![
+            Word { x: 0.35, y: 0.25, w: 0.30, h: 0.06, ..w("结算通知标题", 0.35, 0.25) },
+            w("取消", 0.34, 0.88),
+            w("下一步", 0.57, 0.88),
+        ]);
+        frame.probes.has_pixels = true;
+        frame.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&frame);
+        assert_eq!(frame.popup_buttons.len(), 2);
+        frame.popup_buttons[0].luma = 255;
+        frame.popup_buttons[1].luma = 60;
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        assert_eq!(s.step(&frame, &cfg), BotAction::Wait(220));
+        s.footer_stall.as_mut().unwrap().1 -= Duration::from_secs(1);
+        assert_eq!(s.step(&frame, &cfg), BotAction::Wait(220));
+        let mut changed = obs(vec![
+            Word { text: "另一张结算通知".into(), ..frame.words[0].clone() },
+            frame.words[1].clone(), frame.words[2].clone(),
+        ]);
+        changed.popup_buttons = frame.popup_buttons.clone();
+        changed.probes = frame.probes.clone();
+        changed.popup_buttons[0].luma = 60;
+        changed.popup_buttons[1].luma = 255;
+        assert_eq!(s.step(&changed, &cfg), BotAction::Wait(220));
+        s.footer_stall.as_mut().unwrap().1 -= Duration::from_secs(1);
+        assert_eq!(s.step(&changed, &cfg), BotAction::Confirm);
+        // No immediate retry, no retry on changed text, no retry on Cancel.
+        assert_eq!(s.step(&changed, &cfg), BotAction::Wait(220));
+        s.popup_submitted.as_mut().unwrap().footer_retry.as_mut().unwrap().1 -= Duration::from_secs(2);
+        assert_eq!(s.step(&frame, &cfg), BotAction::Wait(220));
+        let mut wrong_focus = changed.clone();
+        wrong_focus.popup_buttons[0].luma = 255;
+        wrong_focus.popup_buttons[1].luma = 60;
+        assert_eq!(s.step(&wrong_focus, &cfg), BotAction::Wait(220));
+        assert_eq!(s.step(&changed, &cfg), BotAction::Confirm);
+        assert_eq!(s.step(&changed, &cfg), BotAction::Wait(220));
+        s.popup_submitted.as_mut().unwrap().footer_retry.as_mut().unwrap().1 -= Duration::from_secs(2);
+        assert_eq!(s.step(&changed, &cfg), BotAction::Confirm);
+        s.popup_submitted.as_mut().unwrap().footer_retry.as_mut().unwrap().1 -= Duration::from_secs(2);
+        assert_eq!(s.step(&changed, &cfg), BotAction::Wait(220));
+        let home = obs(vec![w("前往比赛", 0.10, 0.23), w("总活动积分", 0.65, 0.30)]);
+        assert!(!s.step(&home, &cfg).is_confirm());
+        assert!(s.popup_submitted.is_none());
+    }
+
+    #[test]
+    fn two_confirm_choices_need_distinct_confirm_focus() {
+        let mut frame = obs(vec![w("确定", 0.44, 0.55), w("继续", 0.44, 0.68)]);
+        frame.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&frame);
+        assert!(matches!(WeeklyScenario::ordinary_popup_choice(&frame, false).0, BotAction::Wait(_)));
+        frame.popup_buttons[0].luma = 240;
+        frame.popup_buttons[1].luma = 80;
+        assert_eq!(WeeklyScenario::ordinary_popup_choice(&frame, false).0, BotAction::Confirm);
     }
 
     #[test]

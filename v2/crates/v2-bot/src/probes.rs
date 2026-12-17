@@ -293,7 +293,7 @@ impl<'a> BgraView<'a> {
 pub(crate) fn popup_has_unlabelled_button(frame: &Frame, anchor_x: f32, anchor_y: f32) -> bool {
     let Some(view) = BgraView::from_frame(frame) else { return false };
     let (x, y) = (f64::from(anchor_x), f64::from(anchor_y));
-    if !(0.16..=0.84).contains(&x) || !(0.36..=0.83).contains(&y) {
+    if !(0.16..=0.84).contains(&x) || !(0.36..=0.96).contains(&y) {
         return false;
     }
 
@@ -345,7 +345,9 @@ fn popup_button_bands(v: &BgraView<'_>, main: f64, cross: f64, vertical: bool) -
         (0.006, 0.47, 0.100, 0.400, 0.012)
     };
     let first = (main - reach).max(if vertical { 0.29 } else { 0.08 });
-    let last = (main + reach).min(if vertical { 0.89 } else { 0.92 });
+    let last = (main + reach).min(if vertical {
+        if main > 0.83 { 0.99 } else { 0.89 }
+    } else { 0.92 });
     let mut strips = Vec::with_capacity(((last - first) / step) as usize + 1);
     let mut pos = first;
     while pos <= last {
