@@ -502,6 +502,7 @@ struct ItemAim {
     overshoot_corrections: u8,
     stationary_retry_used: bool,
     stationary_frames: u8,
+    four_x_reacquire_until: Option<Instant>,
     skip_reason: Option<ItemSkipReason>,
 }
 
@@ -593,6 +594,25 @@ impl ItemAim {
             }
         }
         self.polls = self.polls.saturating_add(1);
+        // After a move toward 4×, a scrolled list can lose the highlight
+        // without losing the item text. Give visual re-acquisition one bounded
+        // extra window, with no input until a row is observed again.
+        if self.polls > 4
+            && want == 6
+            && self.last_moved_from.is_some()
+            && obs.probes.has_pixels
+            && !obs.probes.dialog_panel_on_black
+            && !obs.probes.unlabelled_popup_button
+            && obs.probes.league_item_focus.is_none()
+            && obs.probes.league_item_directional_row.is_none()
+        {
+            let until = self.four_x_reacquire_until.get_or_insert_with(|| {
+                Instant::now() + Duration::from_millis(2000)
+            });
+            if Instant::now() < *until {
+                return ItemStep::Wait;
+            }
+        }
         if self.polls <= 4 {
             ItemStep::Wait
         } else {
@@ -3165,6 +3185,40 @@ mod points_entry_tests {
         }
         assert_eq!(bounded.step(&row(5), 6), ItemStep::Skip);
         assert_eq!(bounded.skip_reason, Some(ItemSkipReason::BoundaryOrNoMove));
+    }
+
+    #[test]
+    fn item_aim_four_x_reacquires_after_scroll_without_blind_input() {
+        use crate::probes::LeagueItemFocus;
+        let mut aim = ItemAim::default();
+        let mut obs = Observation::default();
+        obs.probes.has_pixels = true;
+        obs.words = vec![v2_vision::Word {
+            text: "经验值:4x".into(), x: 0.25, y: 0.40, w: 0.15, h: 0.03, score: 0.9,
+        }];
+        obs.probes.league_item_focus = Some(LeagueItemFocus { row: 4, in_use: false });
+        assert_eq!(aim.step(&obs, 6), ItemStep::Down);
+
+        obs.probes.league_item_focus = None;
+        for _ in 0..6 {
+            assert_eq!(aim.step(&obs, 6), ItemStep::Wait);
+        }
+        assert!(aim.four_x_reacquire_until.is_some());
+
+        obs.probes.league_item_focus = Some(LeagueItemFocus { row: 5, in_use: false });
+        assert_eq!(aim.step(&obs, 6), ItemStep::Down);
+
+        obs.probes.league_item_focus = Some(LeagueItemFocus { row: 6, in_use: false });
+        obs.evidence_stale = true;
+        assert_eq!(aim.step(&obs, 6), ItemStep::Wait);
+        obs.evidence_stale = false;
+        assert_eq!(aim.step(&obs, 6), ItemStep::Confirm);
+
+        obs.probes.league_item_focus = None;
+        aim.polls = 4;
+        aim.four_x_reacquire_until = Some(Instant::now() - Duration::from_millis(1));
+        assert_eq!(aim.step(&obs, 6), ItemStep::Skip);
+        assert_eq!(aim.skip_reason, Some(ItemSkipReason::FocusLost));
     }
 
     #[test]

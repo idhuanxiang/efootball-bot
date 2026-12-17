@@ -19,9 +19,9 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    # Never replace the original byte snapshot when re-running an existing run.
-    if: (startsWith(github.ref, 'refs/tags/v2.') || startsWith(github.ref, 'refs/tags/v3.')) && github.run_attempt == '1'
+  test:
+    # Separate Windows runner; the isolated timing gate remains sequential here.
+    if: startsWith(github.ref, 'refs/tags/v2.') || startsWith(github.ref, 'refs/tags/v3.')
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -57,6 +57,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: v2
+          key: release-test
 
       - name: Test weekly and league difficulty against real screenshots
         env:
@@ -104,6 +105,45 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --manifest-path v2/Cargo.toml -p efootball-bot --bin efootball-bot -- --skip cleanup_expired_only_deletes_old_files --skip cleanup_removes_old_and_excess_files
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  build:
+    # Never replace the original byte snapshot when re-running an existing run.
+    if: (startsWith(github.ref, 'refs/tags/v2.') || startsWith(github.ref, 'refs/tags/v3.')) && github.run_attempt == '1'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify release tag format
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_NAME -cnotmatch '^v[23]\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.[0-9]+|-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
+            throw 'Expected a valid v2/v3 release tag'
+          }
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: v2/ui/package-lock.json
+
+      - name: Install frontend deps
+        run: npm ci
+        working-directory: v2/ui
+
+      - name: Type-check and build frontend
+        run: npm run build
+        working-directory: v2/ui
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: v2
 
       - name: Setup MinGW for the V2 proxy DLL
         uses: msys2/setup-msys2@v2
@@ -281,11 +321,12 @@ jobs:
           retention-days: 30
 
   publish:
-    needs: build
+    needs: [test, build]
     # On retry github.run_id stays the same. A missing archive must fail
     # at download, never triggering a new build here.
     if: >-
       ${{ always() && !cancelled() && (startsWith(github.ref, 'refs/tags/v2.') || startsWith(github.ref, 'refs/tags/v3.'))
+          && needs.test.result == 'success'
           && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     runs-on: ubuntu-latest
     permissions:
