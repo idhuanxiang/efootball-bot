@@ -475,6 +475,7 @@ impl BotEngine {
             }
         }
         PopupBrain::observe_buttons(&mut obs, frame);
+        if fresh_ocr { self.review_cancel(&mut obs, frame, vision); }
         // The active scenario can ask for one missing UI label. The full frame
         // must still agree on the page; popup/transition frames never use this scenario crop.
         if (fresh_ocr || reuse_static)

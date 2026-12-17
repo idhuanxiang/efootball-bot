@@ -42,6 +42,21 @@ fn obs(words: Vec<Word>) -> Observation {
 }
 
 #[test]
+fn unknown_pixels_require_controls_and_never_escalate_into_a_blind_sequence() {
+    let visual = ScreenProbes { has_pixels: true, ..Default::default() };
+    for (text, expected) in [("活动", 2), ("购买", 0), ("退出比赛", 0)] {
+        let screen = obs(vec![w(text, 0.5, 0.3), w("返回", 0.1, 0.92)]);
+        let mut brain = MatchBrain::new();
+        let mut backs = 0;
+        for streak in 0..30 {
+            let action = brain.decide_unknown(&screen, &visual, PageKind::Unknown, streak);
+            if action.is_back() { backs += 1; } else { assert!(matches!(action, BotAction::Wait(_))); }
+        }
+        assert_eq!(backs, expected);
+    }
+}
+
+#[test]
 fn unknown_next_button_gets_one_earlier_attempt_not_a_popup_retry() {
     let screen = PageKind::Unknown;
     let footer = obs(vec![w("下一步", 0.88, 0.93)]);

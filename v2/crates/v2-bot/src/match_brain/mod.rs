@@ -1432,26 +1432,36 @@ impl MatchBrain {
         {
             return BotAction::Confirm.with_wait(400);
         }
-        // A visible ordinary Next button can be tried after the first repeated
-        // frame, before the generic unknown-page fallback or Back recovery.
-        if !in_match && page == PageKind::Unknown && streak < escape_at {
-            if self.unknown_early_confirm_used {
+        // On captured unknown pages use current controls only. A repeated
+        // frame must never escalate into a blind Up + Confirm sequence.
+        if !in_match && page == PageKind::Unknown && probes.has_pixels {
+            if obs.evidence_stale || obs.mostly_black || probes.pitch_like
+                || probes.dialog_panel_on_black || probes.unlabelled_popup_button
+                || probes.weekly_footer_unlabelled_button || !obs.popup_buttons.is_empty()
+                || has_live_match_hud(obs) || is_settlement_evidence(obs)
+                || is_difficulty_choice(obs) || is_game_settings_dialog(obs)
+                || has_cancel_words(obs) || has_ok_button(obs)
+                || obs.contains_any(&["付款", "购买", "兑换", "消耗", "使用物品", "使用的物品",
+                    "删除", "覆盖", "放弃", "确认", "确定", "合约"])
+            {
                 return BotAction::Wait(650);
             }
-            if streak >= 1
-                && !obs.evidence_stale && !obs.mostly_black
-                && probes.has_pixels && probes.blue_advance_button
-                && !probes.dialog_panel_on_black && !probes.unlabelled_popup_button
-                && !is_difficulty_choice(obs) && !is_game_settings_dialog(obs)
-                && !is_settlement_evidence(obs) && !has_live_match_hud(obs)
-                && !has_cancel_words(obs) && !has_ok_button(obs)
-                && !obs.contains_any(&["付款", "购买", "兑换", "使用物品", "选择要使用的物品"])
+            if streak >= escape_at {
+                let back = obs.words.iter().any(|w| word_cx(w) < 0.28 && word_cy(w) > 0.84
+                    && matches!(crate::ocr_norm::normalize_text(&w.text).as_str(), "返回" | "B返回" | "b返回"));
+                return if back && matches!(streak - escape_at, 0 | 5) {
+                    BotAction::Back.with_wait(1200)
+                } else { BotAction::Wait(1200) };
+            }
+            if self.unknown_early_confirm_used { return BotAction::Wait(650); }
+            if streak >= 1 && probes.blue_advance_button
                 && obs.words.iter().any(|w| word_cx(w) >= 0.78 && word_cy(w) > 0.84
                     && matches!(crate::ocr_norm::normalize_text(&w.text).as_str(), "下一步" | "继续"))
             {
                 self.unknown_early_confirm_used = true;
                 return BotAction::Confirm.with_wait(350);
             }
+            if streak >= UNKNOWN_PROBE_A_STREAK { return BotAction::Wait(650); }
         }
         // 认不出的普通界面（非比赛上下文）：等 3 轮还认不出，再按原逻辑试探。
         if !in_match

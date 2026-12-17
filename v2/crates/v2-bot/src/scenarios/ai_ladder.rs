@@ -612,6 +612,12 @@ impl Scenario for AiLadderScenario {
         "intlladder"
     }
 
+    fn prepare_activity_reward(&mut self) -> bool {
+        self.seq.clear();
+        self.seq_screen = None;
+        true
+    }
+
     fn reset(&mut self) {
         *self = Self::new();
     }
@@ -690,9 +696,9 @@ impl Scenario for AiLadderScenario {
 
     fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
         if (crate::post_match::verified_activity_center_reward(obs)
-                || crate::post_match::verified_campaign_progress(obs)) {
-            self.seq.clear();
-            self.seq_screen = None;
+            || crate::post_match::verified_campaign_progress(obs))
+            && self.prepare_activity_reward()
+        {
             return BotAction::Confirm.with_wait(2000);
         }
         if let Some(action) = self.seq.dismiss_startup_overlay(obs) {

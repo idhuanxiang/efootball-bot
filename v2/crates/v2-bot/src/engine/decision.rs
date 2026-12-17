@@ -467,6 +467,10 @@ impl BotEngine {
             }
         }
 
+        if let Some(action) = self.review_dialog(frame_page, page, fresh_ocr, now) {
+            return action;
+        }
+
         if let Some(action) = self.fast_match_transition_confirm(page, obs, fresh_ocr) {
             return action;
         }
@@ -693,7 +697,7 @@ impl BotEngine {
                 frame_page.get(&self.match_brain), obs, fresh_ocr, Instant::now())
         } else if self.page_transition.focus_review.is_some() {
             input_review::FocusReview::check(&mut self.page_transition.focus_review,
-                frame_page.get(&self.match_brain), obs, Instant::now())
+                frame_page.get(&self.match_brain), obs, fresh_ocr, Instant::now())
         } else { input_review::Outcome::Proceed };
         match focus_outcome {
             _ if self.field_review.pending() && !self.paused => BotAction::Wait(120),

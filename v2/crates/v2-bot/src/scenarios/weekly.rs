@@ -35,7 +35,7 @@ use crate::home_guide::ReturnToHomeGuide;
 use crate::match_brain::VisualSignature;
 use crate::scenarios::ai_ladder::{classify_ai_ladder, AlScreen};
 use crate::scenarios::my_league::looks_like_league_home;
-use crate::post_match::PostMatchActivityController;
+use crate::post_match::{is_reward_track, PostMatchActivityController};
 use crate::scenarios::{
     classify_menu, count_detect, cx, cy, detect_difficulty_options,
     has_ocr_ok_button, has_ok_button, norm, word_contains, MenuScreen, Seq, DIFFICULTIES,
@@ -417,50 +417,6 @@ fn activity_points_award_amount(obs: &Observation) -> Option<u32> {
     });
     let amount = candidates.next()?;
     candidates.next().is_none().then_some(amount)
-}
-
-fn is_reward_track(obs: &Observation) -> bool {
-    // This track has Y Details, not the old map's Y Current Location.
-    // "机会交易" is also printed on its cards and is not an action here.
-    if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels
-        || !obs.popup_buttons.is_empty() || obs.probes.unlabelled_popup_button
-        || obs.probes.dialog_panel_on_black || obs.probes.weekly_footer_unlabelled_button
-        || !obs.contains_joined("奖励")
-        || obs.contains_any(&["购买", "付款", "取消", "消耗", "前进步数", "当前位置", "活动中心奖励", "收件箱"])
-        || crate::post_match::is_popup(obs)
-    {
-        return false;
-    }
-    let label_in = |label, x: std::ops::RangeInclusive<f32>, y: std::ops::RangeInclusive<f32>| {
-        crate::perception::find_local_label(&obs.words, label, |w| {
-            x.contains(&cx(w)) && y.contains(&cy(w))
-        }).is_some()
-    };
-    // OCR often omits the controller glyph, or merges it into the label.
-    if !["下一步", "下一步A", "下一步a"].iter().any(|label| {
-        label_in(label, 0.80..=0.98, 0.87..=0.99)
-    }) {
-        return false;
-    }
-    if label_in("奖励", 0.70..=0.97, 0.02..=0.17) {
-        return true;
-    }
-    if !label_in("详情", 0.34..=0.60, 0.88..=0.98) {
-        return false;
-    }
-    // Card art, item names and the campaign title change each season.
-    // Require two distinct progress columns, or one plus a task to its left.
-    let progress = |left, right| obs.words.iter().any(|w| {
-        (left..right).contains(&cx(w)) && (0.20..=0.35).contains(&cy(w))
-            && word_contains(w, "奖励")
-            && (word_contains(w, "格子") || word_contains(w, "距离")
-                || word_contains(w, "还差") || word_contains(w, "剩余"))
-    });
-    let middle = progress(0.33, 0.64);
-    let right = progress(0.64, 0.95);
-    let task = obs.words.iter().any(|w| cx(w) < 0.32 && (0.20..=0.38).contains(&cy(w))
-        && (word_contains(w, "前进") || word_contains(w, "条件")));
-    (middle && right) || ((middle || right) && task)
 }
 
 /// Full-screen notices can place their only confirm button in the footer.
@@ -3051,19 +3007,12 @@ impl Scenario for WeeklyScenario {
             self.seq_screen = None;
             self.footer_stall = None;
             self.popup_focus_wait = None;
-            let attempts = match self.track_confirm {
-                Some((at, _)) if at.elapsed() < Duration::from_secs(2) => return BotAction::Wait(220),
-                Some((_, 3..)) => {
+            return crate::post_match::advance_reward_track(&mut self.track_confirm, Instant::now(),
+                &mut self.logs).unwrap_or_else(|reason| {
                     self.stop_requested = true;
-                    self.stop_reason = Some("每周活动：奖励进度页三次确认后仍未离开，已停止按键".into());
-                    return BotAction::Nothing;
-                }
-                Some((_, n)) => n,
-                None => 0,
-            };
-            self.track_confirm = Some((Instant::now(), attempts + 1));
-            self.logs.push(format!("[周活动] 奖励进度页已核验，按 A 下一步（第 {} 次）", attempts + 1));
-            return BotAction::Confirm;
+                    self.stop_reason = Some(format!("每周活动：{reason}"));
+                    BotAction::Nothing
+                });
         }
         if !obs.evidence_stale && !obs.mostly_black && (wk != WkScreen::None
             || matches!(ml, MenuScreen::InMatch | MenuScreen::MatchStartPage | MenuScreen::MainMenu))

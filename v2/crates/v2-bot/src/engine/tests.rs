@@ -856,6 +856,38 @@ fn league_fragment_reread_runs_only_after_fresh_observation_reaches_scenario() {
     assert_eq!(calls.get(), 1);
 }
 
+fn dialog_task(id: &str) -> BotEngine {
+    let mut engine = test_engine();
+    for task in crate::scenarios::all_scenarios() { engine.register(task); }
+    assert!(engine.set_active(id));
+    engine
+}
+
+#[test]
+fn ordinary_popup_requires_new_focus_and_remembers_the_sibling() {
+    for id in ["intl", "intlweekly", "intlladder", "intlstudbuy", "intlstudtrain"] {
+        let mut engine = dialog_task(id);
+        let mut obs = generic_popup_observation(false);
+        obs.popup_buttons[0].center_x = 0.63;
+        let mut cancel = obs.popup_buttons[0].clone();
+        cancel.label = "取消".into();
+        cancel.is_confirm = false;
+        cancel.center_x = 0.37;
+        obs.popup_buttons[0].accent = 0.0;
+        obs.popup_buttons.push(cancel);
+        assert_eq!(engine.tick(&obs).inner(), &BotAction::DpadRight, "{id}");
+        assert!(engine.dialog_review.needs_read(), "{id}");
+        obs.popup_buttons[0].luma = 245;
+        obs.popup_buttons[0].accent = 0.8;
+        let mut cancel = obs.popup_buttons.pop().unwrap();
+        assert!(!engine.tick(&obs).is_confirm(), "{id}");
+        cancel.accent = 0.0;
+        obs.popup_buttons.push(cancel);
+        assert!(engine.tick(&obs).is_confirm(), "{id}");
+        assert!(!engine.tick(&obs).is_confirm(), "{id}");
+    }
+}
+
 fn generic_popup_observation(ambiguous: bool) -> Observation {
     let mut obs = Observation {
         words: vec![Word {

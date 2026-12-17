@@ -81,6 +81,7 @@ impl BotEngine {
     /// Never transfer old pixels or a pending confirmation to a new capture.
     pub fn capture_rebound(&mut self) {
         self.progress.invalidate_read();
+        self.dialog_review.invalidate_frame();
         if let Some(i) = self.active { self.scenarios[i].discard_frame_review(); }
         self.page_transition.focus_review = None;
         self.page_transition.difficulty_review = None;
@@ -196,23 +197,23 @@ mod tests {
         let mut pending = FocusReview::begin(page, &o, &action, now);
         pending.as_mut().unwrap().defer(target, now + Duration::from_millis(1200));
         let mut timeout = pending.clone();
-        assert_eq!(FocusReview::check(&mut pending, page, &o, now), Outcome::Wait);
+        assert_eq!(FocusReview::check(&mut pending, page, &o, true, now), Outcome::Wait);
         o.focused_hub_slot = Some(2);
         assert!(FocusReview::destination(page, &o, &action).is_none());
         o.evidence_stale = true;
-        assert_eq!(FocusReview::check(&mut pending, page, &o, now), Outcome::Wait);
+        assert_eq!(FocusReview::check(&mut pending, page, &o, true, now), Outcome::Wait);
         o.evidence_stale = false;
         let mut ambiguous = o.clone();
         let mut conflicting = o.words[3].clone();
         conflicting.text = "锦标赛".into();
         ambiguous.words.push(conflicting);
-        assert_eq!(FocusReview::check(&mut pending, page, &ambiguous, now), Outcome::Wait);
+        assert_eq!(FocusReview::check(&mut pending, page, &ambiguous, true, now), Outcome::Wait);
         let mut wrong = o.clone();
         wrong.words[3].text = "活动".into();
-        assert_eq!(FocusReview::check(&mut pending, page, &wrong, now), Outcome::Wait);
-        assert_eq!(FocusReview::check(&mut pending, page, &o, now+Duration::from_millis(180)), Outcome::Proceed);
+        assert_eq!(FocusReview::check(&mut pending, page, &wrong, true, now), Outcome::Wait);
+        assert_eq!(FocusReview::check(&mut pending, page, &o, true, now+Duration::from_millis(180)), Outcome::Proceed);
         assert!(pending.is_none());
-        assert_eq!(FocusReview::check(&mut timeout, PageKind::Unknown, &o, now+Duration::from_millis(1200)), Outcome::Proceed);
+        assert_eq!(FocusReview::check(&mut timeout, PageKind::Unknown, &o, true, now+Duration::from_millis(1200)), Outcome::Proceed);
     }
 
     #[test]
@@ -250,10 +251,10 @@ mod tests {
         assert_eq!(pad.0, vec![BotEngine::action_to_pad_state(BotAction::DpadRight), PadState::neutral()]);
         let pending = &mut e.page_transition.focus_review;
         for ms in [0, 120, 240] {
-            assert_eq!(FocusReview::check(pending,page,&o,now+Duration::from_millis(ms)),Outcome::Wait);
+            assert_eq!(FocusReview::check(pending,page,&o, true, now+Duration::from_millis(ms)),Outcome::Wait);
         }
         o.focused_hub_slot=Some(2);
-        assert_eq!(FocusReview::check(pending,page,&o,now+Duration::from_millis(360)), Outcome::Proceed);
+        assert_eq!(FocusReview::check(pending,page,&o, true, now+Duration::from_millis(360)), Outcome::Proceed);
         assert!(pending.is_none());
     }
 

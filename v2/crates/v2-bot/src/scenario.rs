@@ -43,6 +43,9 @@ pub trait Scenario: Send {
     /// 复位到初始状态（对应 C# `IModuleLifecycle.Reset`）。
     fn reset(&mut self);
 
+    /// Clear pending input only if this task can yield to an activity reward.
+    fn prepare_activity_reward(&mut self) -> bool { false }
+
     /// Only an idle navigation flow may discard its outstanding moves and
     /// return from a positively identified match hub. Other tasks opt out.
     fn prepare_hub_return(&mut self) -> bool { false }

@@ -203,6 +203,7 @@ mod wait_watch;
 mod loop_watch;
 mod recovery;
 mod input_review;
+mod dialog_review;
 mod field_review;
 mod static_menu;
 #[cfg(test)]
@@ -617,6 +618,7 @@ pub struct BotEngine {
     collection_guard: bool,
     collection_needs_main_menu: bool,
     popup: PopupBrain,
+    dialog_review: dialog_review::DialogReview,
     replay_popup_fast_waits: u8,
     confirm_pacing: ConfirmPacing,
     confirm_watch: Option<ConfirmWatch>,
@@ -820,6 +822,7 @@ impl BotEngine {
             collection_needs_main_menu: false,
             match_brain,
             popup: PopupBrain::new(),
+            dialog_review: Default::default(),
             replay_popup_fast_waits: 0,
             confirm_pacing: ConfirmPacing::Ordinary,
             confirm_watch: None,
@@ -970,6 +973,7 @@ impl BotEngine {
                 self.hub_focus_waited = false;
                 self.scenarios[i].reset();
                 self.popup.reset();
+                self.dialog_review = Default::default();
                 self.confirm_pacing = ConfirmPacing::Ordinary;
                 self.confirm_watch = None;
                 self.confirmed_after_release = None;
@@ -1071,6 +1075,7 @@ impl BotEngine {
     /// 主热键（默认 Ctrl+T）按下：运行中 → 暂停；暂停中 → 彻底停止。
     /// 调用方须先做「同一主键未松开不重复触发」的去抖（见 `HotkeyState` 文档）。
     fn clear_liveness(&mut self) {
+        if self.paused { self.dialog_review = Default::default(); }
         self.page_transition.focus_review = None;
         self.page_transition.difficulty_review = None;
         self.field_review = field_review::FieldReview::default();
@@ -1159,6 +1164,7 @@ impl BotEngine {
         self.step_once = false;
         self.black_streak = 0;
         self.popup.reset();
+        self.dialog_review = Default::default();
         self.match_brain.reset();
         self.reconnect_watch.reset();
         self.reset_match_session();
@@ -1404,6 +1410,7 @@ impl BotEngine {
             self.reset_match_session();
             self.match_brain.reset();
             self.popup.reset();
+            self.dialog_review = Default::default();
             self.reconnect_watch.reset();
             self.title_grace.reset();
             self.last_fulltime_at = None;
@@ -1702,7 +1709,8 @@ impl BotEngine {
             && (std::mem::take(&mut self.wait_watch.force_read) || self.progress.needs_confirmation() || self.progress.review_due(Instant::now()));
         let focus_review = (self.page_transition.focus_review.is_some()
             || self.page_transition.difficulty_review.is_some()) && !mostly_black;
-        let force_ocr = scenario_force_ocr || foreground_notice_force_ocr || recovery_review || focus_review
+        let force_ocr = (!self.paused && !mostly_black && self.dialog_review.needs_read())
+            || scenario_force_ocr || foreground_notice_force_ocr || recovery_review || focus_review
             || (self.step_faults.count > 0 && !mostly_black);
         let review_start = vision.small_line_reviews();
         let ObservedFrame { observation: obs, fresh_ocr, fresh_yolo } =

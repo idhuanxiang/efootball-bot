@@ -1876,6 +1876,13 @@ impl Scenario for MyLeagueScenario {
         obs.contains_joined("前往比赛") || obs.contains_joined("下个赛季")
     }
 
+    fn prepare_activity_reward(&mut self) -> bool {
+        if self.mode_id != "intl" || self.phase != PurchasePhase::Idle || self.swap_active { return false; }
+        self.seq.clear();
+        self.seq_screen = None;
+        true
+    }
+
     fn reset(&mut self) {
         let swap_test_only = self.swap_test_only;
         let mode_id = self.mode_id;
@@ -2001,13 +2008,10 @@ impl Scenario for MyLeagueScenario {
         // This specific post-match reward can appear over the weekly-style
         // progress page even in My League. Handle it before residual-page
         // recovery or the shared confirm handler can send B.
-        if self.mode_id == "intl"
-            && self.phase == PurchasePhase::Idle
-            && (crate::post_match::verified_activity_center_reward(base)
-                || crate::post_match::verified_campaign_progress(base))
+        if (crate::post_match::verified_activity_center_reward(base)
+            || crate::post_match::verified_campaign_progress(base))
+            && self.prepare_activity_reward()
         {
-            self.seq.clear();
-            self.seq_screen = None;
             return BotAction::Confirm.with_wait(2000);
         }
         if let Some(action) = self.seq.dismiss_startup_overlay(base) {

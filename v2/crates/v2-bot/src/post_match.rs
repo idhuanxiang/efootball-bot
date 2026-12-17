@@ -20,6 +20,67 @@
 //!   的 wait 字段表达（Up 后 250ms，Confirm 后 2200ms，与 C# 同值）。
 
 use crate::{BotAction, Observation};
+use crate::scenarios::{cx, cy, word_contains};
+use std::time::{Duration, Instant};
+
+pub(crate) fn is_reward_track(obs: &Observation) -> bool {
+    // This track has Y Details, not the old map's Y Current Location.
+    // "机会交易" is also printed on its cards and is not an action here.
+    if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels
+        || !obs.popup_buttons.is_empty() || obs.probes.unlabelled_popup_button
+        || obs.probes.dialog_panel_on_black || obs.probes.weekly_footer_unlabelled_button
+        || !obs.contains_joined("奖励")
+        || obs.contains_any(&["购买", "付款", "取消", "消耗", "前进步数", "当前位置", "活动中心奖励", "收件箱"])
+        || crate::post_match::is_popup(obs)
+    {
+        return false;
+    }
+    let label_in = |label, x: std::ops::RangeInclusive<f32>, y: std::ops::RangeInclusive<f32>| {
+        crate::perception::find_local_label(&obs.words, label, |w| {
+            x.contains(&cx(w)) && y.contains(&cy(w))
+        }).is_some()
+    };
+    // OCR often omits the controller glyph, or merges it into the label.
+    if !["下一步", "下一步A", "下一步a"].iter().any(|label| {
+        label_in(label, 0.80..=0.98, 0.87..=0.99)
+    }) {
+        return false;
+    }
+    if label_in("奖励", 0.70..=0.97, 0.02..=0.17) {
+        return true;
+    }
+    if !label_in("详情", 0.34..=0.60, 0.88..=0.98) {
+        return false;
+    }
+    // Card art, item names and the campaign title change each season.
+    // Require two distinct progress columns, or one plus a task to its left.
+    let progress = |left, right| obs.words.iter().any(|w| {
+        (left..right).contains(&cx(w)) && (0.20..=0.35).contains(&cy(w))
+            && word_contains(w, "奖励")
+            && (word_contains(w, "格子") || word_contains(w, "距离")
+                || word_contains(w, "还差") || word_contains(w, "剩余"))
+    });
+    let middle = progress(0.33, 0.64);
+    let right = progress(0.64, 0.95);
+    let task = obs.words.iter().any(|w| cx(w) < 0.32 && (0.20..=0.38).contains(&cy(w))
+        && (word_contains(w, "前进") || word_contains(w, "条件")));
+    (middle && right) || ((middle || right) && task)
+}
+
+pub(crate) fn advance_reward_track(
+    last: &mut Option<(Instant, u8)>, now: Instant, logs: &mut Vec<String>,
+) -> Result<BotAction, &'static str> {
+    let attempts = match *last {
+        Some((at, _)) if now.saturating_duration_since(at) < Duration::from_secs(2) =>
+            return Ok(BotAction::Wait(220)),
+        Some((_, 3..)) => return Err("奖励进度页三次确认后仍未离开，已停止按键"),
+        Some((_, n)) => n,
+        None => 0,
+    };
+    *last = Some((now, attempts + 1));
+    logs.push(format!("[赛后活动] 奖励进度页已核验，按 A 下一步（第 {} 次）", attempts + 1));
+    Ok(BotAction::Confirm)
+}
 
 pub(crate) fn verified_activity_center_reward(obs: &Observation) -> bool {
     if !crate::scenarios::weekly::verified_footer_notice(obs)

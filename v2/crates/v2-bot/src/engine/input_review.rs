@@ -74,8 +74,11 @@ impl FocusReview {
     }
 
     pub(super) fn poll_ms(&self, now: Instant) -> u64 {
+        let limit = if now.saturating_duration_since(self.released) < Duration::from_millis(240) {
+            80
+        } else { 120 };
         self.settle.as_ref().filter(|(until, _)| *until > now)
-            .map_or(120, |(until, _)| until.duration_since(now).as_micros().div_ceil(1000).clamp(1, 120) as u64)
+            .map_or(120, |(until, _)| until.duration_since(now).as_micros().div_ceil(1000).clamp(1, limit) as u64)
     }
 
     pub(super) fn needs_refresh(&self) -> bool { self.waited }
@@ -88,11 +91,17 @@ impl FocusReview {
         pending: &mut Option<Self>,
         page: PageKind,
         obs: &Observation,
+        fresh: bool,
         now: Instant,
     ) -> Outcome {
         let Some(mut review) = pending.take() else {
             return Outcome::Proceed;
         };
+        if !fresh && review.settle.is_some() && now.saturating_duration_since(review.released) < Duration::from_secs(4) {
+            review.waited = true;
+            *pending = Some(review);
+            return Outcome::Wait;
+        }
         if let Some((until, title)) = &review.settle {
             if now < *until {
                 if page == PageKind::MatchHub
@@ -219,6 +228,22 @@ mod tests {
     use PageKind::MatchHub;
 
     #[test]
+    fn deferred_move_requires_fresh_evidence_and_polls_early() {
+        let now = Instant::now();
+        let mut obs = Observation::default();
+        obs.probes.has_pixels = true;
+        obs.focused_hub_slot = Some(1);
+        let mut p = FocusReview::begin(MatchHub, &obs, &DpadRight, now);
+        let review = p.as_mut().unwrap();
+        review.defer("活动".into(), now + Duration::from_millis(500));
+        assert_eq!(review.poll_ms(now), 80);
+        assert_eq!(review.poll_ms(now + Duration::from_millis(470)), 30);
+        obs.focused_hub_slot = Some(2);
+        assert_eq!(FocusReview::check(&mut p, MatchHub, &obs, false, now + Duration::from_millis(510)), Outcome::Wait);
+        assert!(p.unwrap().needs_refresh());
+    }
+
+    #[test]
     fn a_still_hub_waits_once_but_a_verified_move_never_waits() {
         let now = Instant::now();
         let mut obs = Observation::default();
@@ -226,19 +251,19 @@ mod tests {
         obs.focused_hub_slot = Some(1);
         let mut p = FocusReview::begin(MatchHub, &obs, &DpadRight.with_wait(800), now);
         assert_eq!(
-            FocusReview::check(&mut p, MatchHub, &obs, now),
+            FocusReview::check(&mut p, MatchHub, &obs, true, now),
             Outcome::Wait
         );
         assert!(p.as_ref().unwrap().needs_refresh());
         assert_eq!(
-            FocusReview::check(&mut p, MatchHub, &obs, now),
+            FocusReview::check(&mut p, MatchHub, &obs, true, now),
             Outcome::Unchanged
         );
         assert!(p.is_none());
         p = FocusReview::begin(MatchHub, &obs, &DpadLeft, now);
         obs.focused_hub_slot = Some(0);
         assert_eq!(
-            FocusReview::check(&mut p, MatchHub, &obs, now),
+            FocusReview::check(&mut p, MatchHub, &obs, true, now),
             Outcome::Proceed
         );
         assert!(p.is_none());
@@ -255,8 +280,8 @@ mod tests {
         let mut watch = FocusReview::begin(MatchHub, &obs, &DpadRight, now);
         watch.as_mut().unwrap().defer("我的联赛".into(), now);
         obs.focused_hub_slot = Some(1);
-        assert_eq!(FocusReview::check(&mut watch, MatchHub, &obs, now), Outcome::Wait);
-        assert_eq!(FocusReview::check(&mut watch, MatchHub, &obs, now), Outcome::Unexpected);
+        assert_eq!(FocusReview::check(&mut watch, MatchHub, &obs, true, now), Outcome::Wait);
+        assert_eq!(FocusReview::check(&mut watch, MatchHub, &obs, true, now), Outcome::Unexpected);
         assert!(watch.is_none());
     }
 
@@ -270,17 +295,17 @@ mod tests {
         let mut next = obs.clone();
         next.focused_hub_slot = Some(0);
         assert_eq!(
-            FocusReview::check(&mut p, MatchHub, &next, now),
+            FocusReview::check(&mut p, MatchHub, &next, true, now),
             Outcome::Wait
         );
         assert_eq!(
-            FocusReview::check(&mut p, MatchHub, &next, now),
+            FocusReview::check(&mut p, MatchHub, &next, true, now),
             Outcome::Unexpected
         );
         for page in [PageKind::HasConfirm, PageKind::InMatch, PageKind::Unknown] {
             p = FocusReview::begin(MatchHub, &obs, &DpadLeft, now);
             assert_eq!(
-                FocusReview::check(&mut p, page, &obs, now),
+                FocusReview::check(&mut p, page, &obs, true, now),
                 Outcome::Proceed
             );
             assert!(p.is_none());
@@ -288,7 +313,7 @@ mod tests {
         p = FocusReview::begin(MatchHub, &obs, &DpadLeft, now);
         obs.probes.dialog_panel_on_black = true;
         assert_eq!(
-            FocusReview::check(&mut p, MatchHub, &obs, now),
+            FocusReview::check(&mut p, MatchHub, &obs, true, now),
             Outcome::Proceed
         );
         assert!(p.is_none());

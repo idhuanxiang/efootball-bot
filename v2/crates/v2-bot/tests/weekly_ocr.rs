@@ -604,6 +604,13 @@ fn local_weekly_reward_chain() {
                 standalone.register(Box::new(WeeklyScenario::new()));
                 assert_eq!(standalone.tick(&o), BotAction::Confirm, "{tier:?} standalone track");
                 assert_eq!(engine.tick(&o), BotAction::Confirm, "{tier:?} track");
+                for id in ["intl", "intlladder", "intlstudbuy", "intlstudtrain"] {
+                    let mut task = BotEngine::new(config.clone());
+                    for scenario in v2_bot::scenarios::all_scenarios() { task.register(scenario); }
+                    assert!(task.set_active(id), "{id}");
+                    assert!(task.tick(&o).is_confirm(), "{tier:?} {id} track");
+                    assert_eq!(task.tick(&o), BotAction::Wait(220), "{tier:?} {id}");
+                }
                 assert_eq!(engine.tick(&o), BotAction::Wait(220));
                 continue;
             }
@@ -630,6 +637,13 @@ fn local_weekly_reward_chain() {
                 assert_eq!(engine.tick(&o), BotAction::Wait(220));
                 std::thread::sleep(std::time::Duration::from_millis(1050));
                 assert_eq!(engine.tick(&o), BotAction::Confirm, "{tier:?} reward");
+                for id in ["intl", "intlladder"] {
+                    let mut task = BotEngine::new(config.clone());
+                    for scenario in v2_bot::scenarios::all_scenarios() { task.register(scenario); }
+                    assert!(task.set_active(id));
+                    assert!(task.tick(&o).is_confirm(), "{tier:?} {id} receipt");
+                    assert!(!task.tick(&o).is_confirm(), "{tier:?} {id} repeat");
+                }
                 assert_eq!(engine.tick(&o), BotAction::Wait(220));
             }
         }
